@@ -29,7 +29,7 @@ def commands(data, offset):
         pos += length
 
 
-def inspect(data, bundle, pattern):
+def inspect(data, bundle, pattern, callers_of=None):
     entry = None
     for cmd, pos, length in commands(data, 0):
         if cmd == 0x80000035:
@@ -72,9 +72,12 @@ def inspect(data, bundle, pattern):
     addresses = sorted({s['address'] for s in symbols if text['address'] <= s['address'] < text['address'] + text['size']})
     names = {s['address']: s['name'] for s in symbols if s['address']}
     traces = []
+    incoming = []
+    target_addresses = {s['address'] for s in symbols if s['name'] == callers_of}
     for symbol in symbols:
         start = symbol['address']
-        if not re.search(pattern, symbol['name']) or start not in addresses:
+        selected = bool(re.search(pattern, symbol['name']))
+        if (not selected and not target_addresses) or start not in addresses:
             continue
         following = next((a for a in addresses if a > start), text['address'] + text['size'])
         limit = min(following, start + 4096, text['address'] + text['size'])
@@ -86,12 +89,18 @@ def inspect(data, bundle, pattern):
             if insn.mnemonic in ('call', 'jmp') and insn.op_str.startswith('0x'):
                 target = int(insn.op_str, 16)
                 row['direct_target_symbol'] = names.get(target)
+                if target in target_addresses:
+                    incoming.append({'caller': symbol['name'], 'instruction': hex(insn.address),
+                                     'target': names.get(target), 'kind': insn.mnemonic})
             instructions.append(row)
+        if not selected:
+            continue
         traces.append({**symbol, 'code_sha256': hashlib.sha256(code).hexdigest(),
                        'bounded_at_next_symbol_or_4096_bytes': True, 'instructions': instructions})
     return {'bundle': bundle, 'uuid': identity, 'entry_file_offset': entry,
             'sections': sections, 'matching_symbols': [s for s in symbols if re.search(pattern, s['name'])],
-            'traces': traces, 'limitations': ['Symbol boundaries are approximate; stripped functions and indirect calls require further analysis.',
+            'traces': traces, 'incoming_direct_edges': incoming, 'callers_of': callers_of,
+            'requested_target_found': bool(target_addresses) if callers_of else None, 'limitations': ['Symbol boundaries are approximate; stripped functions and indirect calls require further analysis.',
                                            'Static instructions do not prove runtime execution or mailbox ownership.']}
 
 
@@ -99,12 +108,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--collection', type=Path, required=True)
     parser.add_argument('--bundle', default='com.apple.kext.AMDSupport')
+    parser.add_argument('--callers-of', help='find bounded direct call/jump edges to this exact symbol')
     parser.add_argument('--expected-uuid', help='require this binary UUID before producing a report')
     parser.add_argument('--pattern', default='getSmuClockInfo|createSmuInfo')
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     with args.collection.open('rb') as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
-        report = inspect(data, args.bundle, args.pattern)
+        report = inspect(data, args.bundle, args.pattern, args.callers_of)
         if args.expected_uuid and report['uuid'] != args.expected_uuid.upper():
             parser.error('binary UUID does not match requested identity')
     with args.output.open('x') as out:
