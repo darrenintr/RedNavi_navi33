@@ -22,6 +22,10 @@
 #include <string.h>
 #include <time.h>
 
+/* The prototype of the function below is in ac_apple_iokit.h. In the Mesa tree that header stands in for ac_linux_drm.h and carries no prototype of the bridge's own
+ * functions, so it is repeated here and the file compiles in both places. */
+int ac_apple_pci_bus_info(ac_drm_device *dev, uint16_t *domain, uint8_t *bus, uint8_t *device, uint8_t *function);
+
 #define RN_WAIT_SLICE_MS 5000u                                /* the kext waits at most 10 s per call; longer waits are made of slices */
 
 struct amdgpu_bo {

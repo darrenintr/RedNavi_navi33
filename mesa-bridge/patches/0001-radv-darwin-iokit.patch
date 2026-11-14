@@ -24,10 +24,10 @@ index 356df4d..fff4be6 100644
  
 diff --git a/src/amd/common/apple/ac_apple_iokit.c b/src/amd/common/apple/ac_apple_iokit.c
 new file mode 100644
-index 0000000..7b08e38
+index 0000000..77dd9b9
 --- /dev/null
 +++ b/src/amd/common/apple/ac_apple_iokit.c
-@@ -0,0 +1,1272 @@
+@@ -0,0 +1,1276 @@
 +/*
 + * ac_apple_iokit: Mesa's ac_drm_* layer over the RedNavi user client.
 + *
@@ -52,6 +52,10 @@ index 0000000..7b08e38
 +#include <stdlib.h>
 +#include <string.h>
 +#include <time.h>
++
++/* The prototype of the function below is in ac_apple_iokit.h. In the Mesa tree that header stands in for ac_linux_drm.h and carries no prototype of the bridge's own
++ * functions, so it is repeated here and the file compiles in both places. */
++int ac_apple_pci_bus_info(ac_drm_device *dev, uint16_t *domain, uint8_t *bus, uint8_t *device, uint8_t *function);
 +
 +#define RN_WAIT_SLICE_MS 5000u                                /* the kext waits at most 10 s per call; longer waits are made of slices */
 +
