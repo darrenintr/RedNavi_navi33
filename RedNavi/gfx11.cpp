@@ -364,6 +364,8 @@ void rn_gart_map_page(struct rn_device *adev, const struct rn_gmc *gmc, u32 page
 }
 
 #define VMR(reg, off) (gfxSoc15Offset(adev, RN_GC_HWIP, 0, reg##_BASE_IDX, reg) + (off))
+// The same for the second memory hub: the MMHUB keeps its own register map, and the contexts of its user VMIDs sit at the same strides as the ones of the GFXHUB.
+#define MMR(reg, off) (gfxSoc15Offset(adev, RN_MMHUB_HWIP, 0, reg##_BASE_IDX, reg) + (off))
 
 // The user VMIDs (1 and up, the ones the MES does not own): a page table each in VRAM. Linux's setup_vmid_config (gmc_v11_0: amdgpu_vm_adjust_size(256 TB, 9, 3, 48))
 // gives them PAGE_TABLE_DEPTH 3 and PAGE_TABLE_BLOCK_SIZE 0 over the 48-bit space: three directory levels of 512 entries (PDB2, PDB1, PDB0) above 512-entry page tables.
@@ -618,6 +620,66 @@ void rn_mmhub_enable(struct rn_device *adev, const struct rn_gmc *gmc) {
     WREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR_HI32, 0);
     WREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_LO32, 0);
     WREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_HI32, 0);
+}
+
+// The user VMIDs on the second memory hub: the page table contexts of the
+// GFXHUB, one for the MMHUB as well.
+//
+// Linux programs both hubs for every VMID: gfxhub_v3_0_setup_vm_pt_regs and
+// mmhub_v3_0_setup_vm_pt_regs are the same function for the two hubs, and
+// amdgpu_gc_set_user_gpu_addr walks the hubs of the device. The reason is
+// the path of the write: the command processor reaches memory through the
+// MMHUB, so the write of the fence of a job (the RELEASE_MEM packet) belongs
+// to the context of the MMHUB of that job's VMID. Without it the write
+// cannot be translated: the card answers with a fault of the virtual memory
+// (client 0x12), the fence never reaches the page and the wait for it ends
+// on the timeout (checkpoint 0.0.92).
+//
+// The strides are the ones of the register map: the control of a context is
+// one dword after the one before it, the page table base, the start and the
+// end of the range are two dwords each (the mmhub_3_0_2 headers).
+void rn_mmhub_enable_user_contexts(struct rn_device *adev, u64 startVa, u64 endVa, u32 depth, u32 firstVmid, u32 lastVmid) {
+    for (u32 vmid = firstVmid; vmid <= lastVmid; vmid++) {
+        const u32 c = vmid - 1, a = 2 * (vmid - 1);      // ctx_distance 1, ctx_addr_distance 2 (LO32 and HI32)
+        u32 tmp = rn_rreg32(adev, MMR(regMMVM_CONTEXT1_CNTL, c));
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, ENABLE_CONTEXT, 1);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, PAGE_TABLE_DEPTH, depth);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, RANGE_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, DUMMY_PAGE_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, PDE0_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, VALID_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, READ_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, WRITE_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, EXECUTE_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, PAGE_TABLE_BLOCK_SIZE, 0);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, RETRY_PERMISSION_OR_INVALID_PAGE_FAULT, 0);   // no retry: a fault must not stall the L2
+        rn_wreg32(adev, MMR(regMMVM_CONTEXT1_CNTL, c), tmp);
+        rn_wreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_START_ADDR_LO32, a), (u32)(startVa >> 12));
+        rn_wreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_START_ADDR_HI32, a), (u32)(startVa >> 44));
+        rn_wreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_END_ADDR_LO32, a), (u32)(endVa >> 12));
+        rn_wreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_END_ADDR_HI32, a), (u32)(endVa >> 44));
+        rn_wreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32, a), 0);
+        rn_wreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_HI32, a), 0);
+    }
+}
+
+// What the second memory hub says about a user VMID: the page table base of
+// its context, the control of the context, and the fault each of the two
+// hubs latched (the GFXHUB for the engines, the MMHUB for the command
+// processor). The fault of the MMHUB is what a job of a connection produced
+// before the context of the MMHUB existed (checkpoint 0.0.92).
+void rn_mmhub_vm_state(struct rn_device *adev, u32 vmid, u32 out[10]) {
+    const u32 c = vmid - 1, a = 2 * (vmid - 1);
+    out[0] = rn_rreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32, a));
+    out[1] = rn_rreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_HI32, a));
+    out[2] = rn_rreg32(adev, MMR(regMMVM_CONTEXT1_CNTL, c));
+    out[3] = RREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_PROTECTION_FAULT_STATUS);
+    out[4] = RREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_PROTECTION_FAULT_ADDR_LO32);
+    out[5] = RREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_PROTECTION_FAULT_ADDR_HI32);
+    out[6] = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_STATUS);
+    out[7] = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_ADDR_LO32);
+    out[8] = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_ADDR_HI32);
+    out[9] = 0;
 }
 
 // The registers rn_mmhub_enable changes, for a before/after look: context 0 control, TLB control, L2 control, page table base, start and end.
@@ -2419,6 +2481,12 @@ int rn_navi33_vm_bind(struct rn_device *adev, u32 vmid, u64 tableVramOffset,
     const u64 base = tableVramOffset ? (tableVramOffset | 1ull) : 0;
     rn_wreg32(adev, VMR(regGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32, a), lower_32_bits(base));
     rn_wreg32(adev, VMR(regGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_HI32, a), upper_32_bits(base));
+    // The second memory hub has a context of its own for every VMID, and the
+    // command processor reaches memory through it: the write of the fence of a
+    // job is a write of the command processor (the RELEASE_MEM packet), so it
+    // belongs to the tree of that VMID there as well (checkpoint 0.0.92).
+    rn_wreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32, a), lower_32_bits(base));
+    rn_wreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_HI32, a), upper_32_bits(base));
     return rn_navi33_vm_invalidate_probe(adev, vmid, out);
 }
 

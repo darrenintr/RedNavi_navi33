@@ -704,6 +704,7 @@ class RedNaviProbe : public IOService {
     uint32_t navi33VramPoolError {0};              // why there is no pool
     void publishNavi33VramPool();
     void publishNavi33Vm();
+    void publishNavi33MmhubVm();       // the context of the VMID on the second memory hub, and the fault of each hub
     bool navi33VmTake(uint32_t *vmid);           // a VMID with a tree and a bound context, or none
     void navi33VmGive(uint32_t vmid);
     bool navi33VmMap(uint32_t vmid, int boIdx, uint32_t boPage, uint64_t vaPage, uint32_t pages);
@@ -3914,6 +3915,7 @@ public:
                 o->queue_resets = gpuOwner->queueResets; o->gfx_queue_resets = gpuOwner->gfxQueueResets;
                 rn_gfx_ring_pointers(&gpuOwner->gpu, &o->gfx_rptr, &o->gfx_wptr);
                 if (req->flags & RN_UC_DIAG_CLEAR_FAULT) rn_vm_clear_fault(&gpuOwner->gpu);
+                gpuOwner->publishNavi33MmhubVm();      // the fault of the MMHUB is latched until it is cleared: read it here, after the work
                 rc = kIOReturnSuccess;
             }
             break;
@@ -4299,6 +4301,23 @@ void RedNaviProbe::publishNavi33Vm() {
         static_cast<uint32_t>(navi33VmLastRoot), navi33VmAckOk, navi33VmMapped,
         navi33VmFail, navi33NativeReady ? 1u : 0u};
     rnPublish(this, "navi33-vm", n, v, sizeof(v) / sizeof(v[0]));
+    publishNavi33MmhubVm();
+}
+
+// What the second memory hub says about the VMID of the last connection: the
+// page table base of its context there, the control of that context, and the
+// fault that each of the two hubs latched. The write of the fence of a job
+// belongs to the context of the MMHUB (the command processor reaches memory
+// through it), so the fault of the MMHUB is the one that says whether the
+// write could be translated (checkpoint 0.0.92).
+void RedNaviProbe::publishNavi33MmhubVm() {
+    const char *const n[] = {"vmid", "base_lo", "base_hi", "cntl",
+                             "fault_status", "fault_addr_lo", "fault_addr_hi",
+                             "gfx_fault_status", "gfx_fault_addr_lo", "gfx_fault_addr_hi"};
+    u32 s[10] = {0};
+    if (navi33Card && navi33VmLastVmid) rn_mmhub_vm_state(&gpu, navi33VmLastVmid, s);
+    const u32 v[10] = {navi33VmLastVmid, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8]};
+    rnPublish(this, "navi33-mmhub-vm", n, v, 10);
 }
 
 // The pool of local VRAM the card hands out (checkpoint 0.0.91): where it
@@ -10705,6 +10724,14 @@ bool RedNaviProbe::start(IOService *provider) {
                         rn_vm_enable_contexts(&gpu, 0, kVmEnd - 1, 3,
                                               rn_navi33::vm::kFirstVmid,
                                               rn_navi33::vm::kLastVmid);
+                        // The second memory hub has a context of its own for
+                        // every VMID, and the command processor reaches memory
+                        // through it: the write of the fence of a job belongs
+                        // to the tree of that VMID there as well, or it cannot
+                        // be translated (checkpoint 0.0.92).
+                        rn_mmhub_enable_user_contexts(&gpu, 0, kVmEnd - 1, 3,
+                                                     rn_navi33::vm::kFirstVmid,
+                                                     rn_navi33::vm::kLastVmid);
                         navi33VmReady = true;
                     }
                     publishNavi33Vm();
