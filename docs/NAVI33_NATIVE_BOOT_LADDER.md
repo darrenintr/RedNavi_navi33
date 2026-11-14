@@ -2216,6 +2216,53 @@ Nothing else changes, and the user VM of 0.0.88 is still not on the card: the
 ladder of that boot never reached the point where a connection could take a
 VMID.
 
+### What the twenty-ninth rnsmu=5 boot showed (0.0.89, 2026-11-14)
+
+The boot of 2026-11-14 at 19:57:09 (0.0.89, sha256
+62577abc9020ef973517fca7cb95da709bdc00655223fba9c446d301041b92cc) puts the ladder
+back where it was, and then the bridge finds no device.
+
+The ladder is whole again. The carve is verified (`navi33-p6-allocator-carve`:
+`error` 0, `carve_verified` 1, `reservation_start` 0xfdfe000,
+`reservation_bytes` 0x202000, `reserved_pages` 0x202), the PSP chain is loaded
+again (`navi33-p7-psp-runtime`: `chain_done` 4, `psp_ok` 1, `gart_ready` 1),
+and the compute, the invalidation of the VM ladder, the write of a register
+through the firmware, the graphics queue and the buffer the GPU computed into
+are **identical to the boot of 0.0.87, field for field**. The VM is armed on top
+of it: `navi33-vm` has `ready` 1 and `pool` 0xfdfe000, and the ledger
+publishes the range it owns (`reserved_offset` 0xfdfe000, `reserved_bytes`
+0x202000).
+
+But the loader finds **no physical device** (`vkEnumeratePhysicalDevices` returns
+`VK_ERROR_INITIALIZATION_FAILED`, zero devices), and the VM telemetry says why:
+`navi33-vm` has `vmid` 0, `vmid_used` 0, `root` 0, `mapped` 0. No connection
+ever took a VMID.
+
+The reason is in the gate of the take. It asked for `gpuLive`, and that flag
+belongs to the other card: the code says so where it is used ("gpuLive belongs
+to the Navi 32 path and is never set on this card"), and the SDMA test that sets
+it is behind `rednavi_sdma_test=1`, which is not in the boot arguments of this
+card. So the gate was never true, every connection was refused, the open of the
+user client failed, and the bridge built no device. The failure was clean: no
+screen, no hang, and the ladder itself was untouched.
+
+### What 0.0.90 does about it
+
+The gate of the take is the native path of this card (`navi33NativeReady`, the
+flag the fence page of the connection already needs), and not the flag of the
+other card.
+
+The telemetry says why a connection did not get a VMID: `navi33-vm` has
+`fail` (1 the ladder, the pool or the native path is not there, 2 the pool of
+the VMID is empty, 3 the firmware did not acknowledge the invalidation of the
+tree) and `native_ready`.
+
+What is still open after this: the invalidation of a tree has been measured for
+VMID 9, the one inside the mask the MES was told the hub has (0xff00). A
+connection of the bridge gets a VMID from 1 to 7, outside that mask, so whether
+the firmware acknowledges the invalidation of such a VMID is not known yet. The
+request is written by the firmware and the wait for the acknowledge is bounded,
+so a firmware that does not answer costs a failed connection, not a screen.
 ### Why the bridge cannot run yet, and what that says about this rung
 
 The path a Vulkan program takes on this card is the one of M4 and M5: the bridge
@@ -2389,7 +2436,11 @@ then owned queue memory, then the doorbell, then a GPU-produced fence.
   CPU reaches, `vmid_used` the bit mask of the lease of the VMIDs,
   `vmid` the VMID the last connection took, `root` the root of its tree,
   `ack_ok` whether the firmware acknowledged the invalidation of that
-  tree, and `mapped` the pages a connection has mapped. The ledger
+  tree, and `mapped` the pages a connection has mapped. `fail` says why
+  the last connection did not get a VMID (1 the ladder, the pool or the
+  native path is not there, 2 the pool of the VMID is empty, 3 the firmware
+  did not acknowledge the invalidation of the tree) and `native_ready`
+  whether the native path of the card is up. The ledger
   publishes the range the pool is in: `navi33-vram-reservation-ledger` has
   `vm_trees_offset` and `vm_enabled` next to the fields it had before, and
   `reserved_offset` and `reserved_bytes` for the whole range the ledger
