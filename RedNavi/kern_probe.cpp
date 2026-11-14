@@ -6072,6 +6072,7 @@ bool RedNaviProbe::start(IOService *provider) {
                     "console_verified", "allocator_inactive",
                     "page_table_offset", "page_table_bytes",
                     "scratch_offset", "dummy_offset", "reserved_bytes",
+                    "reserved_offset",
                     "ledger_owned", "allocator_carve_required",
                     "may_write_vram", "may_install_gart_ptes",
                     "vm_trees_offset", "vm_enabled"
@@ -6087,6 +6088,7 @@ bool RedNaviProbe::start(IOService *provider) {
                     static_cast<uint32_t>(navi33VramScratchOffset),
                     static_cast<uint32_t>(navi33VramDummyOffset),
                     static_cast<uint32_t>(ledger.reservedBytes),
+                    static_cast<uint32_t>(ledger.reserved.offset),
                     static_cast<uint32_t>(navi33VramLedgerOwned),
                     static_cast<uint32_t>(ledger.allocatorCarveRequired),
                     static_cast<uint32_t>(ledger.mayWriteVram),
@@ -6116,9 +6118,15 @@ bool RedNaviProbe::start(IOService *provider) {
                 carveInput.rednaviFramebufferReady = fbReady;
                 carveInput.boCount = boCount;
                 carveInput.vmidUsed = vmidUsed;
+                // The whole range the ledger owns, from the pool of the
+                // table pages of the user VMIDs to the end of the page
+                // table of the GART. It starts below the two probe pages,
+                // not at them: the range has to end at the top of the
+                // visible window, and a range that starts one mebibyte too
+                // high runs past it (0.0.89).
                 carveInput.reservation = {
-                    navi33VramScratchOffset,
-                    ledger.reservedBytes
+                    ledger.reserved.offset,
+                    ledger.reserved.bytes
                 };
                 const auto carve =
                     rn_navi33::allocator_carve::inspect(carveInput);
@@ -6894,7 +6902,7 @@ bool RedNaviProbe::start(IOService *provider) {
                     reservePlan.console.offset, reservePlan.console.bytes
                 };
                 p72TmrInput.priorReservation = {
-                    navi33VramScratchOffset, ledger.reservedBytes
+                    ledger.reserved.offset, ledger.reserved.bytes
                 };
                 const auto p72Tmr =
                     rn_navi33::p7_tmr::inspect(p72TmrInput);
@@ -13494,6 +13502,7 @@ void RedNaviProbe::stop(IOService *provider) {
     navi33VramPtOffset = 0;
     navi33VramScratchOffset = 0;
     navi33VramDummyOffset = 0;
+    navi33VramVmTreesOffset = 0;
     if (regs) { regs->release(); regs = nullptr; }
     IOService::stop(provider);
 }

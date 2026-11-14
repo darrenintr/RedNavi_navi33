@@ -34,6 +34,12 @@ int main() {
     assert(!r.mayInstallGartPtes);
     assert(r.vmTrees.offset == in.vmTrees.offset);
     assert(r.vmTrees.bytes == l::kVmTreeBytes);
+    // The whole range the ledger owns starts at the pool of the table pages
+    // of the user VMIDs and ends at the end of the page table of the GART.
+    assert(r.reserved.offset == in.vmTrees.offset);
+    assert(r.reserved.bytes == r.reservedBytes);
+    assert(r.reserved.offset + r.reserved.bytes ==
+           in.pageTable.offset + l::kPageTableBytes);
 
     in = good(); in.requested = false;
     assert(l::inspect(in).error == l::Error::Disabled);

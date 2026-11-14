@@ -51,6 +51,11 @@ struct Report {
     Error error = Error::Disabled;
     uint64_t reservedBytes = 0;
     Range vmTrees{};
+    // The whole range the ledger owns, from the pool of the table pages of
+    // the user VMIDs to the end of the page table of the GART. Everything
+    // that has to be carved out of the visible window uses this range, not
+    // a part of it.
+    Range reserved{};
     bool ledgerOwned = false;
     bool allocatorCarveRequired = false;
     bool mayWriteVram = false;
@@ -118,6 +123,7 @@ inline Report inspect(const Input &in) {
     r.error = Error::Ok;
     r.reservedBytes = kPageTableBytes + 2u * kPage + kVmTreeBytes;
     r.vmTrees = in.vmTrees;
+    r.reserved = {in.vmTrees.offset, r.reservedBytes};
     r.ledgerOwned = true;
     // The ledger owns these offsets in RedNavi's own bookkeeping and has
     // checked them against the boot framebuffer, so the driver may write
