@@ -2156,6 +2156,66 @@ allocate a buffer in.
 
 Nothing of this has run on the card yet.
 
+### What the twenty-eighth rnsmu=5 boot showed (0.0.88, 2026-11-14)
+
+The boot of 2026-11-14 at 19:49:42 (0.0.88, sha256
+27c76c1ff228170b07f1092129ba19ddc5865f7eb6fc34e6adbee9ca9d569ac9) loads the kext
+and arms the user VM, but the ladder stops before the first firmware image, so
+nothing of the VM was ever used.
+
+What the boot says:
+
+* The VM is armed: `navi33-vm` has `enabled` 1, `ready` 1 and `pool` 0xfdfe000,
+  the range the ledger owns for the table pages of the user VMIDs, and the ledger
+  says the same (`navi33-vram-reservation-ledger`: `vm_trees_offset` 0xfdfe000,
+  `vm_enabled` 1, `ledger_owned` 1, `may_write_vram` 1, `reserved_bytes`
+  0x202000). No connection took a VMID (`vmid` 0), because nothing opened the
+  driver.
+* The ladder stopped at the PSP chain: `navi33-p7-psp-runtime` has `chain_done`
+  0 (four components in the boot of 0.0.87), `psp_ok` 0, `gart_ready` 0,
+  `may_issue_psp_bootloader` 0, and the four C2PMSG replies of the chain are
+  all zero. The SMU version was never asked (`navi33-native-smu-version`:
+  `command_sent` 0, `transport_rc` -EAGAIN, the value it starts with), the RLC
+  chain was never loaded (`navi33-native-rlc`: `blocker` 3, "the SMU handshake
+  is not verified"), and everything behind them (the compute, the MES, the
+  graphics queue) is zero.
+* The reason is in the allocator carve, which is software only and runs before
+  the chain: `navi33-p6-allocator-carve` has `error` 6,
+  `ReservationOutsidePool`, and `carve_verified` 0.
+
+The chain of the failure is this one. The visible window the allocator may use
+ends at 0x10000000. The range the driver gave it as "reserved" started at the
+scratch page (0xfefe000) with the length of the whole owned range (0x202000),
+so it ended at 0x10100000, one mebibyte past the end of the window. The carve
+refuses a reservation that leaves the pool, so `carve_verified` was 0, and the
+execution gate of P7 needs it (`navi33_p7_runtime.h`: no carve, no gate). The
+gate stopped before it may program the GART, so the GART was never ready, and
+the PSP chain, which the gate holds back with the GART, was never loaded.
+
+This is a fault of 0.0.88 itself, not of the card: the pool of the table pages
+of the user VMIDs was added below the two probe pages, so the owned range grew
+by a mebibyte and grew downwards, while the two places that take the owned
+range as the reserved range still started it at the scratch page.
+
+### What 0.0.89 does about it
+
+The ledger reports the range it owns as one range, from the pool of the table
+pages of the user VMIDs to the end of the page table of the GART
+(`navi33-vram-reservation-ledger`: `reserved_offset` 0xfdfe000,
+`reserved_bytes` 0x202000), and the two places that need it — the carve of the
+visible allocator and the plan of the TMR — take that range instead of
+building one from the scratch page. The range ends exactly at the top of the
+window now, which is what the carve needs.
+
+The host tests say the same: the ledger test checks that the owned range
+starts at the pool of the table pages and ends at the end of the page table of
+the GART, and the carve test cuts the range the ledger reports out of the
+visible window and refuses the range that starts one mebibyte too high.
+
+Nothing else changes, and the user VM of 0.0.88 is still not on the card: the
+ladder of that boot never reached the point where a connection could take a
+VMID.
+
 ### Why the bridge cannot run yet, and what that says about this rung
 
 The path a Vulkan program takes on this card is the one of M4 and M5: the bridge
@@ -2331,7 +2391,10 @@ then owned queue memory, then the doorbell, then a GPU-produced fence.
   `ack_ok` whether the firmware acknowledged the invalidation of that
   tree, and `mapped` the pages a connection has mapped. The ledger
   publishes the range the pool is in: `navi33-vram-reservation-ledger` has
-  `vm_trees_offset` and `vm_enabled` next to the fields it had before.
+  `vm_trees_offset` and `vm_enabled` next to the fields it had before, and
+  `reserved_offset` and `reserved_bytes` for the whole range the ledger
+  owns (the pool of the table pages of the user VMIDs, the two probe pages
+  and the page table of the GART).
 
 `AUTOLOAD_RLC` starts hardware. It is compiled out unless the build is made
 with `NAVI33_RLC_AUTOLOAD_UNSAFE=1`, and the Makefile does not track
@@ -2339,11 +2402,13 @@ compiler flag changes: a clean rebuild is mandatory.
 
 ## Not verified on hardware
 
-Checkpoint 0.0.88 — the user VM of the connections — is built and tested offline,
-but it has not run on the card. Everything about the tree is read from the
-Linux sources and checked against the shapes of this card, not measured: the
-page table tree of a VMID, the base of its context, the VMID in the indirect
-buffer packet and the fence of a job in the address space of that job. The
+Checkpoint 0.0.88 — the user VM of the connections — was armed on the card
+(the pool of the table pages and the contexts of the VMIDs are there), but no
+connection took a VMID, so nothing of the tree has run. Everything about the
+tree is read from the Linux sources and checked against the shapes of this
+card, not measured: the page table tree of a VMID, the base of its context,
+the VMID in the indirect buffer packet and the fence of a job in the address
+space of that job. The
 invalidation of a tree through the firmware is measured (0.0.86), but only for
 a VMID whose page table is the one of the native path; a tree the driver built
 itself has never been walked by the hardware.
