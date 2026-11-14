@@ -693,6 +693,7 @@ class RedNaviProbe : public IOService {
     uint32_t navi33VmLastVmid {0};                // the VMID of the last connection that took one
     uint64_t navi33VmLastRoot {0};                // and the root of its tree
     uint32_t navi33VmAckOk {0};                   // did the firmware acknowledge the invalidation of the tree
+    uint32_t navi33VmFail {0};                     // why the last connection did not get a VMID
     void publishNavi33Vm();
     bool navi33VmTake(uint32_t *vmid);           // a VMID with a tree and a bound context, or none
     void navi33VmGive(uint32_t vmid);
@@ -4178,16 +4179,25 @@ bool RedNaviProbe::navi33VmTake(uint32_t *outVmid) {
     if (!outVmid) return false;
     *outVmid = 0;
     RNLockGuard g(boLock);
-    if (!navi33Card || !navi33VmEnabled || !navi33VmReady || !gpuLive) return false;
+    // The gate is the native path of this card, not gpuLive: that flag
+    // belongs to the other card and is never set here (the SDMA test of
+    // the other card sets it).
+    if (!navi33Card || !navi33VmEnabled || !navi33VmReady || !navi33NativeReady) {
+        navi33VmFail = 1;   // the ladder, the pool or the native path is not there
+        publishNavi33Vm();
+        return false;
+    }
     for (uint32_t v = rn_navi33::vm::kFirstVmid; v <= rn_navi33::vm::kLastVmid; v++) {
         if (!navi33VmLease.take(v)) continue;
         const uint64_t root = navi33VmPageAlloc(v);
-        if (!root) { navi33VmLease.give(v); return false; }
+        if (!root) { navi33VmLease.give(v); navi33VmFail = 2; publishNavi33Vm(); return false; }   // the pool of the VMID is empty
         navi33VmRoot[v] = root;
         static struct rn_navi33_vm_invalidate_result inv;   // static: the kernel stack is 16 KB
         if (rn_navi33_vm_bind(&gpu, v, root, &inv) != 0) {
             navi33VmRoot[v] = 0;
             navi33VmLease.give(v);
+            navi33VmFail = 3;   // the firmware did not acknowledge the invalidation
+            publishNavi33Vm();
             return false;
         }
         navi33VmLastVmid = v;
@@ -4206,7 +4216,7 @@ bool RedNaviProbe::navi33VmTake(uint32_t *outVmid) {
 void RedNaviProbe::navi33VmGive(uint32_t vmid) {
     RNLockGuard g(boLock);
     if (vmid < rn_navi33::vm::kFirstVmid || vmid > rn_navi33::vm::kLastVmid) return;
-    if (navi33VmRoot[vmid] && gpuLive) {
+    if (navi33VmRoot[vmid] && navi33NativeReady) {
         static struct rn_navi33_vm_invalidate_result inv;   // static: the kernel stack is 16 KB
         rn_navi33_vm_bind(&gpu, vmid, 0, &inv);
     }
@@ -4256,14 +4266,16 @@ void RedNaviProbe::navi33VmUnmap(uint32_t vmid, uint64_t vaPage, uint32_t pages)
 // firmware acknowledged the invalidation of that tree.
 void RedNaviProbe::publishNavi33Vm() {
     const char *const n[] = {"enabled", "ready", "pool", "visible", "vmid_used",
-                             "vmid", "root", "ack_ok", "mapped"};
+                             "vmid", "root", "ack_ok", "mapped", "fail",
+                             "native_ready"};
     const uint32_t v[] = {
         navi33VmEnabled ? 1u : 0u, navi33VmReady ? 1u : 0u,
         static_cast<uint32_t>(navi33VmPool),
         static_cast<uint32_t>(navi33CpuVisible),
         navi33VmLease.used(), navi33VmLastVmid,
-        static_cast<uint32_t>(navi33VmLastRoot), navi33VmAckOk, navi33VmMapped};
-    rnPublish(this, "navi33-vm", n, v, 9);
+        static_cast<uint32_t>(navi33VmLastRoot), navi33VmAckOk, navi33VmMapped,
+        navi33VmFail, navi33NativeReady ? 1u : 0u};
+    rnPublish(this, "navi33-vm", n, v, sizeof(v) / sizeof(v[0]));
 }
 
 
