@@ -1663,6 +1663,59 @@ test (`make -C mesa-bridge test`, then `./bridge_test`), which now takes
 the card it runs on out of the device info instead of expecting the numbers
 of one of the two cards.
 
+### What the twenty-second boot showed (0.0.83, 2026-11-14)
+
+The boot of 0.0.83 with the graphics queue on (`rednavi_navi33_gfx_queue=1`,
+`rnsmu=5`, the interrupt owner on) and without the VM stage
+(`rednavi_navi33_vm` not set) answered three things.
+
+**The card answers as itself.** The properties of the PCI node carry
+`model` "AMD Radeon RX 7600" and `VRAM,totalMB` 8176, the size the card
+reports in `RCC_CONFIG_MEMSIZE`. The bridge sees the card the way Linux
+would: asic 0x7480, family 145, two shader engines of two shader arrays, 32
+compute units, `GB_ADDR_CONFIG` 0x343, the ME firmware 2390, and the place
+of the card on the bus (0:9:0.0 in the numbering macOS gives it). Before
+this boot every one of those numbers was the number of the RX 7800 XT.
+
+**The compute path still works.** The program of user space built its own
+command buffer, the card ran it, the end-of-pipe interrupt of the compute
+pipe arrived (client 0x14, source 181), the wait ended on it, and the result
+word was the one the card was asked to write.
+
+**The graphics queue runs the command buffer of user space, but its fence
+does not come back.** The program submitted a command buffer of one
+WRITE_DATA to the graphics queue, the driver took it (sequence
+0x80000001), and the card wrote the word: the buffer of the program holds
+0x5eed1234, the value it was asked to write. The fence did not come: the
+wait ended after its five seconds with the sequence not reached, and the
+driver did not take the queue for stuck (no stall, no reset, no work marked
+lost).
+
+So the queue of the driver takes the packets of user space and runs them,
+and what is missing is the write that tells the program that the work is
+done. That write is the `RELEASE_MEM` packet of
+`gfx_v11_0_ring_emit_fence`. The driver builds the packet the way Linux
+builds it, with one difference: Linux asks for the interrupt with the fence
+(`INT_SEL 2`, `AMDGPU_FENCE_FLAG_INT` in every driver fence), and the
+graphics fence of this driver asks for none (`INT_SEL 0`). The compute
+fence of the driver asks for it when the driver owns the interrupt, and the
+compute fence works. Whether that difference is the reason is not known;
+the graphics queue of Linux also gets a PFP_SYNC_ME and a whole preamble
+that this driver does not send.
+
+Two more things are worth writing down:
+
+* The faults of the virtual memory are still there. The ring of the
+  interrupt handler holds eight entries of the memory controller (client
+  0x12, source 0 = `UTCL2_FAULT`, status 0x5010), the same signature as
+  in every boot before, and the address of the first one is another one
+  (0x8e34ed2f). The identity of 0.0.83 does not touch the card, so this is
+  what was expected.
+* The program that reads the ring prints "the entries the card wrote: 0":
+  it reads keys the driver does not publish under those names. The numbers
+  that matter are in the property `navi33-irq`: nine entries, eight of
+  them from the memory controller and one from the command processor.
+
 ### The control boot of 0.0.80, and what the faults are not
 
 The faults of the virtual memory (`UTCL2_FAULT`) were not explained after
