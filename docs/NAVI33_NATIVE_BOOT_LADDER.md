@@ -2078,19 +2078,32 @@ bits 27 to 24 of the indirect buffer packet. The page table of the VMID goes to
 `GCVM_CONTEXT<vmid>_PAGE_TABLE_BASE_ADDR` (0x16f3 + 2 vmid, two dwords per VMID), and
 the TLB of that VMID is dropped through the firmware, the way 0.0.86 proved it can.
 
-The second thing is still open: where the tree lives in VRAM. What the card says about
-its memory is known now (the boot of 0.0.87 publishes it): the usable VRAM is 8176 MiB
-(`navi33-address-space-audit`: `usable_mib` 0x1ff0), the CPU sees 256 MiB of it
-(`bar0_mib` 0x100), the framebuffer starts at 0x80_0000_0000 and ends at 0x81FE_FFFF_FFF,
-and the framebuffer offset of a page table entry is 0, so a local entry holds the bare
-VRAM offset. The GART page table is a candidate at 0xff00000
-(`navi33-gart-owner-plan`: `candidate_pt_offset`), which is the last MiB of the visible
-window, and the model of the visible allocator already carves the tail of that window
-around it (`navi33_allocator_carve.h`: 0x0d000000 to 0x10000000). The four tables of a
-VMID need four pages of VRAM the CPU can write, so they have to come out of the visible
-window and the carve has to leave the GART page table alone. The base of that window in
-VRAM is not measured yet (`CpuVramAperture.bar0VramStart`), so the placement is not
-decided yet either.
+The second thing is still open: where the tree lives in VRAM, and how the CPU writes it.
+What the card says about its memory is known now (the boot of 0.0.87 publishes it): the
+usable VRAM is 8176 MiB (`navi33-address-space-audit`: `usable_mib` 0x1ff0), the CPU
+sees 256 MiB of it (`bar0_mib` 0x100), the framebuffer starts at 0x80_0000_0000 and
+ends at 0x81FE_FFFF_FFF, and the framebuffer offset of a page table entry is 0, so a
+local entry holds the bare VRAM offset.
+
+The reservation of that VRAM is already done and checked: the ledger of the boot owns
+the GART page table at 0xff00000, a page of it for a probe and a page for a scratch
+(`navi33-vram-reservation-ledger`: `page_table_offset` 0xff00000, `dummy_offset`
+0xfeff000, `scratch_offset` 0xfefe000, `reserved_bytes` 0x102000, `ledger_owned` 1,
+`geometry_verified` 1, `console_verified` 1). What the ledger does not allow yet is
+the writing: `may_write_vram` is 0, `may_install_gart_ptes` is 0, and
+`allocator_inactive` is 1 with `allocator_carve_required` 1. The model of the
+allocator that would carve the visible window around that reservation exists
+(`navi33_allocator_carve.h`: the tail from 0x0d000000 to 0x10000000, with
+`kHardwareWritesEnabled` false).
+
+So the tree cannot be written yet, and 0.0.88 has to open that gate first. Two ways
+to write a page of VRAM are in reach: the memory-mapped index and data registers of the
+memory hub (`rn_vram_wr32` of the compatibility layer, the way the driver of the other
+card writes the page tables), and the visible window of BAR0. The second one needs the
+base of that window in VRAM, which is not measured yet
+(`CpuVramAperture.bar0VramStart`). The first one needs the ledger to allow the write.
+Either way the four tables of a VMID need four pages, and they have to be pages the
+ledger owns.
 
 The invalidation of the new tree goes through the firmware, the way 0.0.86 proved it
 can: the CPU path (`rn_vm_bind` writes `PAGE_TABLE_BASE_ADDR` and then invalidates)
