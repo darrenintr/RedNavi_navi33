@@ -2355,6 +2355,7 @@ int rn_navi33_vm_invalidate_probe(struct rn_device *adev, u32 vmid, struct rn_na
     out->cpStatBefore = RREG32_SOC15(RN_GC, 0, regCP_STAT);
     out->rangeLo = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_ADDR_RANGE_LO32);
     out->rangeHi = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_ADDR_RANGE_HI32);
+    out->reqBefore = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_REQ);
     out->schedRptrBefore = gMesCtx.schedRptr;
     union MESAPI__MISC frame;
     memset(&frame, 0, sizeof(frame));
@@ -2374,6 +2375,7 @@ int rn_navi33_vm_invalidate_probe(struct rn_device *adev, u32 vmid, struct rn_na
     out->semAfter = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_SEM);
     out->ackAfter = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_ACK);
     out->cpStatAfter = RREG32_SOC15(RN_GC, 0, regCP_STAT);
+    out->reqAfter = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_REQ);
     out->ackOk = (out->ackAfter & (1u << vmid)) ? 1u : 0u;
     // How far the firmware got: the read pointer of the scheduler ring and the
     // program counter of the pipe that runs it. One selection of the pipe,
@@ -2385,6 +2387,43 @@ int rn_navi33_vm_invalidate_probe(struct rn_device *adev, u32 vmid, struct rn_na
     // The first words of the MES event log: what the firmware wrote down itself.
     for (u32 i = 0; i < 8; i++) out->log[i] = mesRd32(adev, rn_mes::kEventLog + i * 4);
     return (out->sent && out->ackOk) ? 0 : 1;
+}
+
+// Asks the MES to write one register of the hub, the way Linux does it
+// (amdgpu_mes_wreg, a MESAPI__MISC frame with the opcode
+// MESAPI_MISC__WRITE_REG): the frame carries the register offset and the
+// value, the firmware writes it and the frame completes like any other. It
+// says whether the firmware can write the registers of the hub at all, which
+// the invalidate frame needs as well. The scratch register is the one the
+// graphics queue self test already writes and reads back, so its offset on
+// this chip is known to be right.
+int rn_navi33_mes_write_reg(struct rn_device *adev, u32 reg, u32 value, struct rn_mes_wreg_result *out) {
+    if (!adev || !out) return 2;
+    memset(out, 0, sizeof(*out));
+    out->reg = reg;
+    out->value = value;
+    out->before = rn_rreg32(adev, adev->reg_offset[RN_GC_HWIP][0][0] + reg);
+    union MESAPI__MISC frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.header.type = MES_API_TYPE_SCHEDULER;
+    frame.header.opcode = MES_SCH_API_MISC;
+    frame.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
+    frame.opcode = MESAPI_MISC__WRITE_REG;
+    frame.write_reg.reg_offset = reg;
+    frame.write_reg.reg_value = value;
+    u32 status = 0;
+    MesSendDetail detail;
+    out->sent = mesSendLate(adev, &frame, rn_navi33::vm_invalidate::kApiStatusDword, &status, &detail) ? 1u : 0u;
+    out->apiStatus = status;
+    out->frameSubmitted = detail.frameSubmitted;
+    out->querySubmitted = detail.querySubmitted;
+    out->seq = detail.seq;
+    out->fenceBefore = detail.fenceBefore;
+    out->fenceAfter = detail.fenceAfter;
+    out->polls = detail.polls;
+    out->after = rn_rreg32(adev, adev->reg_offset[RN_GC_HWIP][0][0] + reg);
+    out->ok = (out->after == value) ? 1u : 0u;
+    return out->ok ? 0 : 1;
 }
 
 static void mesStart(struct rn_device *adev, const rn_mes::Workspace &workspace,

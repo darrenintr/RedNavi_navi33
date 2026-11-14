@@ -1808,6 +1808,72 @@ firmware never got to the frame. If it moved by the two frames and the
 acknowledge did not change, the firmware had the frame and the invalidate
 engine did not answer it.
 
+### What the twenty-fourth rnsmu=5 boot showed (0.0.84, 2026-11-14)
+
+The boot of 2026-11-14 at 16:55:19 with the three attempts of the ladder answered all three
+questions, and every answer is a "no".
+
+* The attempt before the graphics queue, with VMID 9 (inside the mask the MES was told the
+  hub has): the frame went into the scheduler ring (`frame_submitted` 1, `query_submitted`
+  1) and the firmware took it (the read pointer of the ring moved from 0x180 to 0x200, the
+  two frames of the attempt), but nothing answered it: the api status stayed 0, the
+  completion fence stayed at 3 and the acknowledge of the engine stayed 0x10000.
+* The attempt after the graphics queue, with the same VMID: the read pointer did not move at
+  all (still 0x200). The two frames of this attempt were never taken.
+* The attempt with VMID 7, outside the mask: the same, the read pointer stayed at 0x200.
+
+So the firmware took the first frame and stopped there. The program counter of the pipe that
+runs the scheduler moved between the two readings (0x36c7 and 0x36c3), which is what a wait
+loop looks like, and the read pointer of the ring never moved again: the scheduler was stuck
+inside the frame.
+
+The boot confirms this from the other side. The graphics queue, which comes after the first
+attempt, did not get its `ADD_QUEUE` answered any more (`navi33-gfx-queue`: `add_ok` 0,
+`add_status` 0, `step` 3). The compute path of the boot was fine (`verified` 1, the
+marker 0x600dc0de), because it runs before the first attempt.
+
+Three hypotheses are out:
+
+* **The mask.** VMID 9 is inside the mask 0xff00 and it fails exactly like VMID 7, which is
+  outside it.
+* **The graphics queue.** The first attempt runs before the graphics queue and fails the
+  same way.
+* **The range of the engine.** `range_lo` 0xffffffff and `range_hi` 0x1f, the full range,
+  as Linux programs it.
+
+What is left is the frame itself and the state of the engine. The next boot asks the
+firmware to write a register, the way Linux writes one through the firmware
+(`amdgpu_mes_wreg`), and reads the request register of the engine before and after the
+attempt.
+
+### What 0.0.85 does about it
+
+One measurement and one change:
+
+* The probe asks the MES to write SCRATCH_REG0, the register the graphics queue self test
+  already writes and reads back, so that its offset on this chip is known to be right
+  (`navi33-mes-wreg`). Linux writes a register through the firmware the same way
+  (`amdgpu_mes_wreg`, a `MESAPI__MISC` frame with the opcode
+  `MESAPI_MISC__WRITE_REG`). If the firmware writes it, the register write of the firmware
+  works and the invalidate frame differs from it only in the wait. If it does not, the
+  firmware writes the registers of the hub somewhere else, and the base it was given in
+  `SET_HW_RESOURCES` is the place to look.
+* The attempt reads the request register of the engine before and after (`req_before`,
+  `req_after`): the value the firmware wrote, if it wrote one.
+* The context of VMID 9 is enabled before the request (`rn_vm_enable_contexts`). The
+  invalidate engine acknowledges a VMID that has a context, and on Linux every invalidation
+  names a VMID that has one, because the KFD creates the context before it maps anything.
+* The attempt runs after the graphics queue, not before it: a frame the firmware does not
+  finish takes the scheduler with it, and the graphics queue needs a frame of its own.
+  0.0.84 paid for that: the graphics queue of that boot never got its `ADD_QUEUE`.
+
+One more thing is worth writing down, because it is a decision for the whole ladder. Linux
+gives the VMIDs of the userspace to the KFD from the eighth on
+(`amdgpu_vmid_uq_mask_init`: the mask is the pool at or above `first_kfd_vmid`), which is
+why the mask of the MES is 0xff00 on this card. The VMIDs 1 to 7 that this driver hands out
+are the VMIDs of the kernel there, so the design of the VM ladder has to follow: the
+connections get the VMIDs 8 to 15.
+
 ### The control boot of 0.0.80, and what the faults are not
 
 The faults of the virtual memory (`UTCL2_FAULT`) were not explained after

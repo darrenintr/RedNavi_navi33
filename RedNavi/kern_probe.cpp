@@ -356,6 +356,23 @@ static void rnPublishOne(OSDictionary *d, const char *key, uint64_t v) {
     if (n) { d->setObject(key, n); n->release(); }
 }
 
+// The result of the MES writing one register, under the name of the
+// property it belongs to.
+static void publishMesWreg(IOService *svc, const char *property,
+                           const struct rn_mes_wreg_result *r) {
+    const char *const n[] = {
+        "reg", "value", "before", "after", "ok", "api_status", "sent",
+        "frame_submitted", "query_submitted", "seq", "fence_before",
+        "fence_after", "polls"
+    };
+    const uint32_t v[] = {
+        r->reg, r->value, r->before, r->after, r->ok, r->apiStatus, r->sent,
+        r->frameSubmitted, r->querySubmitted, r->seq, r->fenceBefore,
+        r->fenceAfter, r->polls
+    };
+    rnPublish(svc, property, n, v, sizeof(v) / sizeof(v[0]));
+}
+
 // The result of one invalidate attempt, under the name of the property it
 // belongs to. The VM ladder runs the attempt more than once in a boot (before
 // and after the graphics queue, with a VMID inside and outside the mask the
@@ -369,8 +386,8 @@ static void publishVmInvalidate(IOService *svc, const char *property,
         "sent", "ack_ok", "ok", "ctx_valid", "mem_valid",
         "frame_submitted", "query_submitted", "seq", "fence_before",
         "fence_after", "polls", "sched_rptr_before", "sched_rptr_after",
-        "mes_pc", "range_lo", "range_hi", "log0", "log1", "log2", "log3",
-        "log4", "log5", "log6", "log7"
+        "mes_pc", "range_lo", "range_hi", "req_before", "req_after",
+        "log0", "log1", "log2", "log3", "log4", "log5", "log6", "log7"
     };
     const uint32_t v[] = {
         r->vmid, r->request, r->apiStatus, r->semBefore, r->ackBefore,
@@ -379,7 +396,7 @@ static void publishVmInvalidate(IOService *svc, const char *property,
         r->ctxValid, r->memValid, r->frameSubmitted, r->querySubmitted,
         r->seq, r->fenceBefore, r->fenceAfter, r->polls,
         r->schedRptrBefore, r->schedRptrAfter, r->mesPc,
-        r->rangeLo, r->rangeHi,
+        r->rangeLo, r->rangeHi, r->reqBefore, r->reqAfter,
         r->log[0], r->log[1], r->log[2], r->log[3],
         r->log[4], r->log[5], r->log[6], r->log[7]
     };
@@ -10312,19 +10329,18 @@ bool RedNaviProbe::start(IOService *provider) {
                                            sizeof(navi33VmArg)) &&
                         navi33VmArg == 1;
 
-                    // 6a. The first attempt of the ladder: the MES has just
-                    //     come up and the graphics queue has not run yet.
-                    //     VMID 9 is inside the mask the MES was told the hub
-                    //     has (0xff00, the value Linux reports for this card
-                    //     in docs/logs/linux-reference/mes_dmesg_linux.txt),
-                    //     so a failure here is the MES path itself and not
-                    //     the VMID that was asked for.
+                    // 6a-1. Can the MES write a register of the hub at all?
+                    //      The frame of the ladder is a register write that
+                    //      the firmware waits for, so this says whether the
+                    //      write path of the firmware works before the
+                    //      ladder asks for a write that the hardware has to
+                    //      acknowledge. Linux writes a register through the
+                    //      firmware the same way (amdgpu_mes_wreg).
                     if (navi33VmEnabled) {
-                        static struct rn_navi33_vm_invalidate_result vmInvEarly;   // static: the kernel stack is 16 KB
-                        const int vmInvEarlyRc =
-                            rn_navi33_vm_invalidate_probe(&gpu, 9, &vmInvEarly);
-                        publishVmInvalidate(this, "navi33-vm-invalidate-early",
-                                            &vmInvEarly, vmInvEarlyRc);
+                        static struct rn_mes_wreg_result wregResult;   // static: the kernel stack is 16 KB
+                        rn_navi33_mes_write_reg(&gpu, regSCRATCH_REG0,
+                                               0xCAFEBABEu, &wregResult);
+                        publishMesWreg(this, "navi33-mes-wreg", &wregResult);
                     }
 
                     // 7. The graphics queue (checkpoint 0.0.80). The MES maps
@@ -10401,13 +10417,19 @@ bool RedNaviProbe::start(IOService *provider) {
                     //    acknowledge that never comes cannot take the two
                     //    other attempts with it.
                     if (navi33VmEnabled) {
-                        static struct rn_navi33_vm_invalidate_result vmInvLate;   // static: the kernel stack is 16 KB
-                        const int vmInvLateRc =
-                            rn_navi33_vm_invalidate_probe(&gpu, 9, &vmInvLate);
-                        publishVmInvalidate(this, "navi33-vm-invalidate-late",
-                                            &vmInvLate, vmInvLateRc);
-
-                        constexpr uint32_t kProbeVmid = 7;   // the user VMIDs are 1 to 7 and none is in use
+                        // The attempt of the ladder. It runs last, after the
+                        // graphics queue: a frame that the firmware does not
+                        // finish takes the scheduler with it, and the
+                        // graphics queue needs a frame of its own.
+                        //
+                        // VMID 9 is inside the mask the MES was told the hub
+                        // has (0xff00, the value Linux reports for this card
+                        // in docs/logs/linux-reference/mes_dmesg_linux.txt),
+                        // and its context is enabled before the request: the
+                        // invalidate engine acknowledges a VMID that has one.
+                        constexpr uint32_t kProbeVmid = 9;
+                        rn_vm_enable_contexts(&gpu, 0, kVmEnd - 1, 3,
+                                              kProbeVmid, kProbeVmid);
                         static struct rn_navi33_vm_invalidate_result vmInvResult;   // static: the kernel stack is 16 KB
                         const int vmInvRc = rn_navi33_vm_invalidate_probe(&gpu, kProbeVmid, &vmInvResult);
                         publishVmInvalidate(this, "navi33-vm-invalidate",

@@ -266,13 +266,27 @@ struct rn_navi33_vm_invalidate_result {
     u32 seq, fenceBefore, fenceAfter, polls;
     u32 schedRptrBefore, schedRptrAfter, mesPc;
     u32 rangeLo, rangeHi;      // the address range of the invalidate engine 17
+    u32 reqBefore, reqAfter;   // the request register: did the firmware write it?
     u32 log[8];                // the first words of the MES event log
+};
+// What the card answered when the MES was asked to write one register, the
+// way Linux does it (amdgpu_mes_wreg, a MESAPI__MISC frame with the opcode
+// MESAPI_MISC__WRITE_REG). It says whether the firmware can write the
+// registers of the hub at all, which the invalidate frame needs as well.
+struct rn_mes_wreg_result {
+    u32 reg, value, before, after, ok;
+    u32 apiStatus, sent, frameSubmitted, querySubmitted;
+    u32 seq, fenceBefore, fenceAfter, polls;
 };
 // Asks the firmware to invalidate the TLB of one VMID (the frame of
 // rn_navi33::vm_invalidate, sent through the MES scheduler ring). 0 when the
 // frame was answered and the acknowledge holds the bit of the VMID, 1 when
 // it was not answered, 2 when the card could not be asked at all.
 int rn_navi33_vm_invalidate_probe(struct rn_device *adev, u32 vmid, struct rn_navi33_vm_invalidate_result *out);
+// Asks the MES to write one register of the hub and reads it back: the
+// firmware's own register write, the way Linux writes a register through the
+// firmware (amdgpu_mes_wreg). 0 when the firmware wrote it.
+int rn_navi33_mes_write_reg(struct rn_device *adev, u32 reg, u32 value, struct rn_mes_wreg_result *out);
 int rn_gfx_queue_reset(struct rn_device *adev, u32 info[4]);   // see gfx11.cpp; info as for rn_compute_queue_reset
 // An indirect buffer on the graphics queue followed by a fence write (the same two packets rn_compute_submit_ib sends); 0, -EAGAIN when the ring stayed full for 2 s without the
 // read position moving (nothing was written), -ENODEV when the queue/doorbell is unavailable, -EIO for a workspace access failure.

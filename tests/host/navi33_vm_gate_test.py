@@ -64,6 +64,8 @@ class Navi33VmGateTests(unittest.TestCase):
 
     def test_every_attempt_is_inside_the_gate(self):
         blocks = self.guarded_blocks()
+        # Two blocks: the write of one register through the firmware and the
+        # attempt of the ladder, which runs after the graphics queue.
         self.assertEqual(len(blocks), 2)
         for call in self.calls:
             self.assertTrue(
@@ -74,20 +76,21 @@ class Navi33VmGateTests(unittest.TestCase):
 
     def test_the_probe_uses_a_vmid_that_nothing_uses(self):
         block = self.stage()
-        # VMID 7 is free on this card: the user VMIDs are 1 to 7 and no
-        # connection has one yet. VMID 9 is free as well and is the one
-        # inside the mask the MES was told the hub has (0xff00).
-        self.assertRegex(block, r"kProbeVmid\s*=\s*7")
-        self.assertRegex(self.source, r"rn_navi33_vm_invalidate_probe\(&gpu, 9,")
+        # VMID 9 is free on this card: it is inside the mask the MES was told
+        # the hub has (0xff00, the value Linux reports for this card) and no
+        # connection has one yet.
+        self.assertRegex(block, r"kProbeVmid\s*=\s*9")
 
     def test_the_probe_is_called_a_bounded_number_of_times(self):
-        # Three attempts, each of them a measurement of the same frame.
-        self.assertEqual(len(self.calls), 3)
+        # One attempt, and it runs after the graphics queue: a frame that the
+        # firmware does not finish takes the scheduler with it.
+        self.assertEqual(len(self.calls), 1)
+        self.assertLess(self.source.index("navi33-vm-invalidate"),
+                        self.source.index("// The buffer the GPU computed into"))
 
     def test_the_result_is_published(self):
         block = self.stage()
-        for name in ("navi33-vm-invalidate", "navi33-vm-invalidate-early",
-                     "navi33-vm-invalidate-late"):
+        for name in ("navi33-vm-invalidate", "navi33-mes-wreg"):
             self.assertIn(f'"{name}"', self.source)
         head = self.source.index("static void publishVmInvalidate(")
         helper = self.source[head:self.source.index("\n}\n", head)]
