@@ -2050,6 +2050,33 @@ The invalidation of the new tree goes through the firmware, the way 0.0.86 prove
 can: the CPU path (`rn_vm_bind` writes `PAGE_TABLE_BASE_ADDR` and then invalidates)
 takes the translation unit of the hub and never gives it back (0.0.59).
 
+### Why the bridge cannot run yet, and what that says about this rung
+
+The path a Vulkan program takes on this card is the one of M4 and M5: the bridge
+asks the driver for a buffer (`RN_UC_BO_CREATE`), for a place to put it
+(`RN_UC_VA_MAP`) and then submits work (`RN_UC_SUBMIT`). On this card the first
+of those is the only one that is safe, and the second one is the reason:
+
+* the client of a connection on the Navi 33 does not take a VMID of its own. The
+  open path of the client says so (`vmid = 0`, one address space, the fence page
+  is a buffer of its own in the GART window) and the comment next to it says that
+  the GPU VM of the other card is not set up here and that none of that path may be
+  called. The open path keeps to it: it never calls `vmAlloc`.
+* `RN_UC_VA_MAP` has no such guard. It calls `vmMap`, which walks the page table
+  machinery of the other card (the tables at 0x60000000, a layout this card does
+  not have) and ends in `rn_vm_flush`, which is the CPU invalidation of 0.0.59:
+  the request is written from the CPU, the engine takes the translation unit of the
+  hub and never gives it back, and the command processor stays busy from then on.
+
+So a Vulkan program on this card does not fail, it takes the screen down. The
+driver has to refuse the mapping of a connection until the VM of 0.0.88 exists,
+and the bridge needs that VM to have anything to map. This is why the rung is the
+rung, and why the loader finding a device (0.0.87) was as far as the bridge could
+go: the device exists, the memory under it does not.
+
+Nothing of this was found by running it. It was found by reading the path of the
+user client before running a program on it.
+
 ### The control boot of 0.0.80, and what the faults are not
 
 The faults of the virtual memory (`UTCL2_FAULT`) were not explained after
