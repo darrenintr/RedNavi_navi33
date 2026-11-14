@@ -2,6 +2,8 @@
 
 Status: plan, 2026-11-02. M4 (command submission) and M5 (RADV through the kext) work in test programs. M6 is "Metal plugin on RADV plus an accelerator kext for WindowServer" (docs/ROADMAP.md). This page orders the work. Nothing in the sections after "Order" is done unless it says so.
 
+**Update 2026-11-14**: the accelerator kext and the Metal plug-in exist and have run, on the RX 7800 XT: WindowServer picked the Metal compositor up and the desktop was composited on the GPU, but WindowServer came down within seconds of the mouse moving (docs/M6_DISPLAY_ACCEL.md). Items 2 and 3 of "What M6 needs that does not exist yet" are therefore done, and the page below describes the plan as it was written before that work. The plug-in needs the AIR translator (`librn_air2spirv.dylib`), which is not in this repository.
+
 ## What M6 needs that does not exist yet
 
 1. **A way to show a rendered image that is not "write the visible surface".** Today `vk_present` copies into the one surface the display scans out, so there is tearing, the program and WindowServer fight over the same memory, and the surface has to sit in the 256 MB the CPU can map. A compositor needs at least two surfaces and a flip at the vertical blank, and then a Vulkan swapchain (Mesa's WSI) on top of that. This is also what a `CAMetalLayer` drawable ends up as.

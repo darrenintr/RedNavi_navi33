@@ -1619,6 +1619,50 @@ gave:
 Nothing has run on the card yet: this section says what 0.0.82 does, not
 what it answered.
 
+### What 0.0.83 does about it
+
+The driver was answering as the other card. The DRM device info, the IP
+version, the firmware versions and the register RADV reads for the card were
+the capture of a Linux run of the RX 7800 XT
+(`RedNavi/linux_info_navi32.h`), so a bridge on this card built a Vulkan
+device out of the numbers of that card: 60 compute units instead of 32, the
+IP version 11.0.3 instead of 11.0.2, the firmware of the other card, and the
+name of the other card. Mesa identifies a gfx11 card by the family and the
+external revision and refuses a card it does not know, so the answer has to
+be the one of the card in the machine.
+
+0.0.83 answers with the identity of this card:
+
+* the device info of the RX 7600 (`RedNavi/navi33_dev_info.h`, the values
+  Mesa's device table holds for the PCI id 1002:7480): the device id, the
+  family (145, the one of the RDNA 3 chips), the external revision 0x10 (in
+  the range of the Navi 33 and not in the one of the Navi 32), two shader
+  engines of two shader arrays of eight compute units, the render backends,
+  the address space (47 bits) and the caches;
+* the IP version of this card (GC 11.0.2, `ip_discovery_version`
+  0x000b0002), with the rings the driver can submit to;
+* the firmware versions Mesa asks for (the ME, the PFP and the MEC). The
+  firmware of this card that is not known here is refused rather than
+  answered with the numbers of the other card;
+* `GB_ADDR_CONFIG`, 0x343 for this card;
+* the name of the card and its VRAM size as properties of the PCI node, so
+  System Information shows the RX 7600 and 8176 MB, the size the card
+  reports in `RCC_CONFIG_MEMSIZE` and not the 16 GiB of the other card.
+
+The Navi 32 card keeps its own capture. The bridge no longer names the card
+by a constant: it reads the PCI device id out of the device info and takes
+the name from it, and it reads the place of the card on the bus from the
+registry (the `pcidebug` property of the PCI node), so no number of one
+card is reported for the other.
+
+Nothing of this touches the card: no register is written and no queue is
+touched, so it rides along with the 0.0.82 boots. What has to be read back
+after a boot: the `model` and `VRAM,totalMB` properties of the PCI node
+(`ioreg -rn RedNaviProbe -l -x`), and the device info through the bridge
+test (`make -C mesa-bridge test`, then `./bridge_test`), which now takes
+the card it runs on out of the device info instead of expecting the numbers
+of one of the two cards.
+
 ### The control boot of 0.0.80, and what the faults are not
 
 The faults of the virtual memory (`UTCL2_FAULT`) were not explained after

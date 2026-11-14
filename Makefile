@@ -211,7 +211,7 @@ navi33-p4: $(P4KEXT)
 MTLBUNDLE := $(OUT)/RedNaviMTLDriver.bundle
 $(MTLBUNDLE): RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c $(wildcard RedNaviMTL/*.h) RedNaviMTL/Info.plist
 	@mkdir -p $(MTLBUNDLE)/Contents/MacOS
-	clang -bundle -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -I/opt/local/include -framework Foundation -framework Metal -framework IOKit RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c -framework IOSurface -framework ImageIO -framework CoreGraphics -o $(MTLBUNDLE)/Contents/MacOS/RedNaviMTLDriver
+	clang -bundle -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -I/opt/local/include -Ibuild/toolchain/vulkan-headers/include -framework Foundation -framework Metal -framework IOKit RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c -framework IOSurface -framework ImageIO -framework CoreGraphics -o $(MTLBUNDLE)/Contents/MacOS/RedNaviMTLDriver
 	cp RedNaviMTL/Info.plist $(MTLBUNDLE)/Contents/Info.plist
 	xattr -cr $(MTLBUNDLE)
 	$(call SIGN,$(MTLBUNDLE))
@@ -374,6 +374,8 @@ test:
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -Wno-gnu-anonymous-struct -Wno-nested-anon-types -IRedNavi tests/host/navi33_vm_invalidate_test.cpp -o build/navi33_vm_invalidate_test
 	./build/navi33_vm_invalidate_test
 	python3 tests/host/navi33_vm_gate_test.py
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -Wno-gnu-anonymous-struct -Wno-nested-anon-types -IRedNavi tests/host/navi33_dev_info_test.cpp -o build/navi33_dev_info_test
+	./build/navi33_dev_info_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -DRN_HOST_TEST -Itests/host/stubs -Icompat/include -IRedNavi \
 		tests/host/mes_runtime_reject_test.cpp RedNavi/gfx11.cpp -o build/mes_runtime_reject_test
 	./build/mes_runtime_reject_test

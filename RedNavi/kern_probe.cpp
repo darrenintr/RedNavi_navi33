@@ -102,6 +102,7 @@
 #include "navi33_irq_eop.h"
 #include "splash_1920x1080.h"
 #include "linux_info_navi32.h"
+#include "navi33_dev_info.h"
 #include "gc_regs.h"
 #include "navi33_runtime.h"
 #include "navi33_bootstrap.h"
@@ -747,6 +748,7 @@ private:
 
     void dumpPci();
     void dumpDiscovery();
+    void publishCardIdentity();          // the name and the VRAM size of this card, for System Information
     void dumpVbios();
     void loadDmcub();
     void loadSmuFw();
@@ -1232,6 +1234,18 @@ bool RedNaviProbe::pspSubmitP7(
             cmd + 864 + n * 4);
     p7SubmitTransportError = 0u;
     return true;
+}
+
+// System Information reads the GPU name and the VRAM size from these properties of the PCI node. The
+// size is the one this card reports (RCC_CONFIG_MEMSIZE, read with the discovery table), not the size of the
+// other card this driver drives.
+void RedNaviProbe::publishCardIdentity() {
+    const char *name = rn_navi33::cardName();
+    const uint32_t vramMb = vramMbytes;
+    OSData *m = OSData::withBytes(name, static_cast<uint32_t>(strlen(name) + 1));
+    OSData *v = OSData::withBytes(&vramMb, sizeof(vramMb));
+    if (m) { pci->setProperty("model", m); m->release(); }
+    if (v) { pci->setProperty("VRAM,totalMB", v); v->release(); }
 }
 
 void RedNaviProbe::dumpPci() {
@@ -3007,7 +3021,20 @@ class IOAccelRedNaviClient : public IOUserClient {
         const uint64_t gttTotal = gpuOwner->boBudget, gttUsed = gpuOwner->boBytes;      // the host memory that can be wired for buffers, and what is
         switch (r->query) {
         case AMDGPU_INFO_ACCEL_WORKING: { const uint32_t v = 1; putOut(out, outSize, &v, sizeof(v)); return kIOReturnSuccess; }
-        case AMDGPU_INFO_DEV_INFO: putOut(out, outSize, kRNLinuxDevInfo, sizeof(kRNLinuxDevInfo)); return kIOReturnSuccess;
+        case AMDGPU_INFO_DEV_INFO: {
+            // The card answers with its own identity. The Navi 32 keeps the capture of its kernel run
+            // (RedNavi/linux_info_navi32.h); the Navi 33 has its own values (RedNavi/navi33_dev_info.h).
+            // Answering the capture of the other card would tell the bridge that this card is a
+            // 7800 XT with 60 CUs and 16 GiB, and Mesa would build the device on that.
+            if (gpuOwner->navi33Card) {
+                drm_amdgpu_info_device d;
+                rn_navi33::fillDevInfo(d);
+                putOut(out, outSize, &d, sizeof(d));
+            } else {
+                putOut(out, outSize, kRNLinuxDevInfo, sizeof(kRNLinuxDevInfo));
+            }
+            return kIOReturnSuccess;
+        }
         case AMDGPU_INFO_HW_IP_COUNT: {                                      // only what the kext can submit to: one compute queue (Linux says 4 compute, 1 graphics, 2 SDMA)
             const uint32_t v = r->query_hw_ip.type == AMDGPU_HW_IP_COMPUTE ? 1 : (r->query_hw_ip.type == AMDGPU_HW_IP_GFX && gpuOwner->gfxQueueOk) ? 1 : 0;
             putOut(out, outSize, &v, sizeof(v));
@@ -3016,17 +3043,34 @@ class IOAccelRedNaviClient : public IOUserClient {
         case AMDGPU_INFO_HW_IP_INFO: {
             uint8_t ip[sizeof(kRNLinuxHwIpInfo[0])];
             memset(ip, 0, sizeof(ip));
-            if (r->query_hw_ip.type == AMDGPU_HW_IP_COMPUTE && r->query_hw_ip.ip_instance == 0) {
-                memcpy(ip, kRNLinuxHwIpInfo[AMDGPU_HW_IP_COMPUTE], sizeof(ip));
-                reinterpret_cast<drm_amdgpu_info_hw_ip *>(ip)->available_rings = 1;       // Linux: 0xf, four compute rings
-            }
-            if (r->query_hw_ip.type == AMDGPU_HW_IP_GFX && r->query_hw_ip.ip_instance == 0 && gpuOwner->gfxQueueOk) {
-                memcpy(ip, kRNLinuxHwIpInfo[AMDGPU_HW_IP_GFX], sizeof(ip));                 // one graphics ring, as Linux (available_rings 1)
+            if (gpuOwner->navi33Card) {
+                // The IP version of this card (GC 11.0.2), not the one of the other card.
+                drm_amdgpu_info_hw_ip h;
+                rn_navi33::fillHwIpInfo(h, 1);
+                memcpy(ip, &h, sizeof(h));
+            } else {
+                if (r->query_hw_ip.type == AMDGPU_HW_IP_COMPUTE && r->query_hw_ip.ip_instance == 0) {
+                    memcpy(ip, kRNLinuxHwIpInfo[AMDGPU_HW_IP_COMPUTE], sizeof(ip));
+                    reinterpret_cast<drm_amdgpu_info_hw_ip *>(ip)->available_rings = 1;       // Linux: 0xf, four compute rings
+                }
+                if (r->query_hw_ip.type == AMDGPU_HW_IP_GFX && r->query_hw_ip.ip_instance == 0 && gpuOwner->gfxQueueOk) {
+                    memcpy(ip, kRNLinuxHwIpInfo[AMDGPU_HW_IP_GFX], sizeof(ip));                 // one graphics ring, as Linux (available_rings 1)
+                }
             }
             putOut(out, outSize, ip, sizeof(ip));
             return kIOReturnSuccess;
         }
         case AMDGPU_INFO_FW_VERSION: {
+            if (gpuOwner->navi33Card) {
+                // The firmware versions of this card. The ones that are not known here are refused:
+                // the numbers of the other card would be worse than no answer.
+                uint32_t version = 0, feature = 0;
+                if (!rn_navi33::firmwareVersion(r->query_fw.fw_type, version, feature))
+                    return kIOReturnBadArgument;
+                drm_amdgpu_info_firmware f = {version, feature};
+                putOut(out, outSize, &f, sizeof(f));
+                return kIOReturnSuccess;
+            }
             for (uint32_t i = 0; i < kRNLinuxFwCount; i++) {
                 if (kRNLinuxFw[i].type != r->query_fw.fw_type) continue;
                 drm_amdgpu_info_firmware f;
@@ -3039,7 +3083,7 @@ class IOAccelRedNaviClient : public IOUserClient {
         }
         case AMDGPU_INFO_READ_MMR_REG: {                                     // what RADV reads for the gpu info: GB_ADDR_CONFIG, offset 0x263e as the DRM interface numbers it (Linux answered 0x444 on this card)
             if (r->read_mmr_reg.dword_offset != 0x263e || r->read_mmr_reg.count != 1) return kIOReturnUnsupported;
-            const uint32_t v = 0x00000444;
+            const uint32_t v = gpuOwner->navi33Card ? rn_navi33::kGbAddrConfig : 0x00000444;
             putOut(out, outSize, &v, sizeof(v));
             return kIOReturnSuccess;
         }
@@ -12955,6 +12999,7 @@ bool RedNaviProbe::start(IOService *provider) {
         // GC, SDMA, DCN, framebuffer or Metal acceleration runs on Navi33.
         // End the initialization window before publishing or scheduling
         // work that could wait on another driver's attach/start.
+        publishCardIdentity();
         nativeInit.release();
         registerService();
         // Capture real host-open state after matching has settled, not

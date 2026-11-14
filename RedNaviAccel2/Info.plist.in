@@ -39,6 +39,25 @@
 			<key>MetalPluginClassName</key>
 			<string>RedNaviMTLDevice</string>
 		</dict>
+		<key>RedNaviAccel2Navi33</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>org.rednavi.RedNaviAccel2</string>
+			<key>IOClass</key>
+			<string>RedNaviAccel2</string>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+			<key>IOPCIPrimaryMatch</key>
+			<string>0x74801002</string>
+			<key>IOMatchCategory</key>
+			<string>IOAccelerator</string>
+			<key>IOProbeScore</key>
+			<integer>200</integer>
+			<key>MetalPluginName</key>
+			<string>../../../Library/GPUBundles/RedNaviMTLDriver</string>
+			<key>MetalPluginClassName</key>
+			<string>RedNaviMTLDevice</string>
+		</dict>
 	</dict>
 	<key>OSBundleLibraries</key>
 	<dict>

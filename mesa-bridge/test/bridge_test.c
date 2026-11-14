@@ -89,13 +89,36 @@ int main(void)
    }
    printf("device %s, interface %u.%u\n", ac_drm_get_marketing_name(dev), major, minor);
 
+   /* The driver answers with the identity of the card it found, so the test takes the card it runs on
+    * out of the device info instead of expecting the numbers of one of the two cards. */
+   struct { uint32_t asic; uint32_t cu; uint32_t gb; uint32_t me; const char *name; } const cards[] = {
+      {0x747E, 60, 0x444, 0x9a6, "AMD Radeon RX 7800 XT"},
+      {0x7480, 32, 0x343, 0x956, "AMD Radeon RX 7600"},
+   };
+   const size_t ncards = sizeof(cards) / sizeof(cards[0]);
+
    /* queries, as RADV's ac_query_gpu_info asks them */
    struct amdgpu_gpu_info gi;
    r = ac_drm_query_gpu_info(dev, &gi);
    CHECK(r == 0, "query_gpu_info %d", r);
    printf("gpu info: asic 0x%x family %u, %u SE x %u SA, %u CU, GB_ADDR_CONFIG 0x%x, clock %llu kHz\n", gi.asic_id, gi.family_id, gi.num_shader_engines,
           gi.num_shader_arrays_per_engine, gi.cu_active_number, gi.gb_addr_cfg, (unsigned long long)gi.max_engine_clk);
-   CHECK(gi.asic_id == 0x747e && gi.family_id == 145 && gi.cu_active_number == 60 && gi.gb_addr_cfg == 0x444, "gpu info values");
+   size_t card = ncards;
+   for (size_t i = 0; i < ncards; i++)
+      if (cards[i].asic == gi.asic_id)
+         card = i;
+   CHECK(card < ncards, "unknown card 0x%x", gi.asic_id);
+   if (card < ncards) {
+      CHECK(gi.family_id == 145, "family %u", gi.family_id);
+      CHECK(gi.cu_active_number == cards[card].cu, "cu %u", gi.cu_active_number);
+      CHECK(gi.gb_addr_cfg == cards[card].gb, "gb_addr_cfg 0x%x", gi.gb_addr_cfg);
+      CHECK(strcmp(ac_drm_get_marketing_name(dev), cards[card].name) == 0, "marketing name %s", ac_drm_get_marketing_name(dev));
+   }
+   uint16_t domain = 0xff;
+   uint8_t bus = 0xff, pci_device = 0xff, function = 0xff;
+   r = ac_apple_pci_bus_info(dev, &domain, &bus, &pci_device, &function);
+   CHECK(r == 0, "pci bus info %d", r);
+   printf("pci location %u:%u:%u.%u\n", domain, bus, pci_device, function);
    struct amdgpu_heap_info heap;
    r = ac_drm_query_heap_info(dev, AMDGPU_GEM_DOMAIN_VRAM, 0, &heap);
    CHECK(r == 0 && heap.heap_size > (1ull << 30), "vram heap %d", r);
@@ -111,7 +134,7 @@ int main(void)
    CHECK(r == 0 && ip.hw_ip_version_major == 11 && ip.available_rings == 1, "hw ip info %d", r);
    uint32_t ver, feat;
    r = ac_drm_query_firmware_version(dev, AMDGPU_INFO_FW_GFX_ME, 0, 0, &ver, &feat);
-   CHECK(r == 0 && ver == 0x9a6 && feat == 29, "ME firmware %d 0x%x %u", r, ver, feat);
+   CHECK(r == 0 && feat == 29 && card < ncards && ver == cards[card].me, "ME firmware %d 0x%x %u", r, ver, feat);
    uint32_t hi = 0;
    r = ac_drm_query_sw_info(dev, amdgpu_sw_info_address32_hi, &hi);
    CHECK(r == 0 && hi == 0xffff8000u, "address32_hi %d 0x%x", r, hi);

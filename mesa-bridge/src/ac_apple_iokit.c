@@ -52,6 +52,8 @@ struct ac_drm_device {
    io_connect_t conn;
    struct rn_uc_info info;
    struct drm_amdgpu_info_device dev_info;
+   uint16_t pci_domain;                                         /* where the card sits on the bus, as macOS numbers it */
+   uint8_t pci_bus, pci_device, pci_function;
    pthread_mutex_t lock;
    struct vamgr low, high32;
    struct amdgpu_bo **bos;                                    /* indexed by the kext's buffer handle, 1 to info.bo_limit */
@@ -332,6 +334,8 @@ static int info_query(struct ac_drm_device *dev, unsigned id, unsigned size, voi
    return call(dev, RN_UC_INFO_QUERY, &req, sizeof(req), value, size);
 }
 
+static void card_location(io_service_t svc, uint16_t *domain, uint8_t *bus, uint8_t *device, uint8_t *function);
+
 int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major_version, uint32_t *minor_version, ac_drm_device **device_handle)
 {
    (void)fd;
@@ -345,6 +349,7 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major_version, ui
       return -ENOMEM;
    }
    kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &dev->conn);
+   card_location(svc, &dev->pci_domain, &dev->pci_bus, &dev->pci_device, &dev->pci_function);
    IOObjectRelease(svc);
    if (kr != KERN_SUCCESS) {
       free(dev);
@@ -410,19 +415,61 @@ static void dev_release(struct ac_drm_device *dev)
    free(dev);
 }
 
+/* The name the card is sold under. The PCI device id the kext answers with in the device info says which
+ * card this is; the name follows from it, so the name of one card is never reported for another. */
+static const char *card_name(uint32_t device_id)
+{
+   switch (device_id) {
+   case 0x747E: return "AMD Radeon RX 7800 XT";
+   case 0x7480: return "AMD Radeon RX 7600";
+   default: return "AMD Radeon";
+   }
+}
+
 const char *ac_drm_get_marketing_name(ac_drm_device *device)
 {
-   (void)device;
-   return "AMD Radeon RX 7800 XT";
+   if (!device)
+      return "AMD Radeon";
+   return card_name(device->dev_info.device_id);
+}
+
+/* Where the card sits on the bus. macOS numbers the buses behind the bridges on its own, so these are not the
+ * numbers Linux prints: they are the ones macOS gives the device, in the "pcidebug" property of the PCI node
+ * ("bus:device:function"). The domain is 0, macOS has no PCI domains. */
+static void card_location(io_service_t svc, uint16_t *domain, uint8_t *bus, uint8_t *device, uint8_t *function)
+{
+   *domain = 0;
+   *bus = 0;
+   *device = 0;
+   *function = 0;
+   io_registry_entry_t parent = 0;
+   if (IORegistryEntryGetParentEntry(svc, kIOServicePlane, &parent) != KERN_SUCCESS)
+      return;
+   CFTypeRef v = IORegistryEntryCreateCFProperty(parent, CFSTR("pcidebug"), kCFAllocatorDefault, 0);
+   if (v) {
+      if (CFGetTypeID(v) == CFStringGetTypeID()) {
+         char buf[64] = {0};
+         CFStringGetCString((CFStringRef)v, buf, sizeof(buf), kCFStringEncodingUTF8);
+         unsigned b = 0, d = 0, f = 0;
+         if (sscanf(buf, "%u:%u:%u", &b, &d, &f) == 3) {
+            *bus = (uint8_t)b;
+            *device = (uint8_t)d;
+            *function = (uint8_t)f;
+         }
+      }
+      CFRelease(v);
+   }
+   IOObjectRelease(parent);
 }
 
 int ac_apple_pci_bus_info(ac_drm_device *dev, uint16_t *domain, uint8_t *bus, uint8_t *device, uint8_t *function)
 {
-   (void)dev;
-   *domain = 0;                                               /* the kext does not publish the location yet (the Linux run had 0000:03:00.0) */
-   *bus = 3;
-   *device = 0;
-   *function = 0;
+   if (!dev)
+      return -EINVAL;
+   *domain = dev->pci_domain;
+   *bus = dev->pci_bus;
+   *device = dev->pci_device;
+   *function = dev->pci_function;
    return 0;
 }
 
