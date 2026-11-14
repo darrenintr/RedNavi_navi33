@@ -2089,25 +2089,72 @@ The reservation of that VRAM is already done and checked: the ledger of the boot
 the GART page table at 0xff00000, a page of it for a probe and a page for a scratch
 (`navi33-vram-reservation-ledger`: `page_table_offset` 0xff00000, `dummy_offset`
 0xfeff000, `scratch_offset` 0xfefe000, `reserved_bytes` 0x102000, `ledger_owned` 1,
-`geometry_verified` 1, `console_verified` 1). What the ledger does not allow yet is
-the writing: `may_write_vram` is 0, `may_install_gart_ptes` is 0, and
+`geometry_verified` 1, `console_verified` 1). What the ledger did not allow yet was
+the writing: `may_write_vram` was 0, `may_install_gart_ptes` is 0, and
 `allocator_inactive` is 1 with `allocator_carve_required` 1. The model of the
 allocator that would carve the visible window around that reservation exists
 (`navi33_allocator_carve.h`: the tail from 0x0d000000 to 0x10000000, with
 `kHardwareWritesEnabled` false).
 
-So the tree cannot be written yet, and 0.0.88 has to open that gate first. Two ways
-to write a page of VRAM are in reach: the memory-mapped index and data registers of the
-memory hub (`rn_vram_wr32` of the compatibility layer, the way the driver of the other
-card writes the page tables), and the visible window of BAR0. The second one needs the
-base of that window in VRAM, which is not measured yet
-(`CpuVramAperture.bar0VramStart`). The first one needs the ledger to allow the write.
-Either way the four tables of a VMID need four pages, and they have to be pages the
-ledger owns.
+The second question — where the tree lives in VRAM and how the CPU writes it — is
+settled by the boot of 0.0.87 and by the ledger:
 
-The invalidation of the new tree goes through the firmware, the way 0.0.86 proved it
-can: the CPU path (`rn_vm_bind` writes `PAGE_TABLE_BASE_ADDR` and then invalidates)
-takes the translation unit of the hub and never gives it back (0.0.59).
+* The pool of the table pages is a range the ledger owns. The reservation planner puts
+  the 1 MiB page table of the GART at the top of the window the CPU reaches
+  (0xff00000 on this card), the two probe pages right below it (0xfeff000, 0xfefe000)
+  and, new in 0.0.88, the pool of the table pages of the user VMIDs below those two
+  pages: a mebibyte at 0x0fdfe000. It is inside the window the CPU reaches, above the
+  boot console (8294528 bytes at offset 0) and below the page table of the GART, and
+  the ledger checks it against the console the way it checks the other ranges.
+* The tables are written through the index and data registers of the memory hub
+  (`rn_vram_wr32`). That path is neither new nor untested: the SDMA test writes
+  0xa1a1a1a1 into the VRAM at 0x0c000000 and reads it back, and the IP discovery
+  table is read through it at every boot.
+* The write gate opens, but only over the range the ledger owns: `may_write_vram` is
+  1 from this rung on, `may_install_gart_ptes` stays 0, and the number of reserved
+  bytes grows from 0x102000 to 0x202000.
+
+What the rung does, in order:
+
+1. The boot argument `rednavi_navi33_vm=1` is read at the start of `start()`, before
+   the ledger, because the ledger has to own the pool of the tables.
+2. The ledger runs when the ladder is on, not only when the owner probe is on, and it
+   reports the offset of the pool (`vm_trees_offset`).
+3. When the native path is up, the contexts of the VMIDs 1 to 7 are enabled the way
+   Linux enables them (`PAGE_TABLE_DEPTH` 3 over the 48-bit space, the pool of 1 to 7
+   for the processes) and the pool is armed.
+4. A connection takes a VMID from the lease of the seven, takes a page of the pool for
+   the root of its tree, writes the tree through the memory hub and points the context
+   of the VMID at it. The invalidation of the tree goes through the firmware, the way
+   0.0.86 proved it can: the CPU path (`rn_vm_bind` writes `PAGE_TABLE_BASE_ADDR` and
+   then invalidates) takes the translation unit of the hub and never gives it back
+   (0.0.59).
+5. The fence page of the connection is mapped into the tree of its VMID. The page is a
+   page of host memory in the window of the GART, but the work of the connection runs
+   in the address space of its own VMID — the VMID of a job travels in the indirect
+   buffer packet, and the fence of a job belongs to the address space of the job
+   (`amdgpu_ib.c`) — so the page is mapped into the tree at the same address.
+6. `RN_UC_VA_MAP` is refused for a connection without a VMID (`kIOReturnUnsupported`),
+   instead of walking the page table machinery of the other card and ending in the CPU
+   invalidation of 0.0.59.
+7. The command buffer of a connection with a VMID has to be inside the tree of that
+   VMID: the check of the submit path changes from "inside a buffer of the GART" to
+   "inside a mapping of the connection".
+
+The telemetry is `navi33-vm`: `enabled` (the boot argument), `ready` (the pool and
+the contexts), `pool` (the base of the pool in VRAM), `visible` (the window the CPU
+reaches), `vmid_used` (the bit mask of the lease), `vmid` (the VMID of the last
+connection that took one), `root` (the root of its tree), `ack_ok` (whether the
+firmware acknowledged the invalidation of that tree) and `mapped` (the pages a
+connection has mapped).
+
+The pool of one VMID is sixteen pages: the root, the three directories and thirteen
+page tables of 2 MB, so a connection can map about 26 MB of its own address space
+before the pool of that VMID is empty. The card has no pool of VRAM of its own yet,
+which is the next rung (0.0.89) and the reason the bridge still has no memory to
+allocate a buffer in.
+
+Nothing of this has run on the card yet.
 
 ### Why the bridge cannot run yet, and what that says about this rung
 
@@ -2275,12 +2322,31 @@ then owned queue memory, then the doorbell, then a GPU-produced fence.
   step 7.
 * `navi33-gfx-queue-progress`: the step that is about to run, published
   before it runs. A boot that stops inside the stage says where it stopped.
+* `navi33-vm`: the user VM of the connections (checkpoint 0.0.88). `enabled`
+  says whether the boot argument `rednavi_navi33_vm=1` was set, `ready`
+  whether the pool of the table pages and the contexts of the VMIDs are
+  there, `pool` the base of the pool in VRAM, `visible` the window the
+  CPU reaches, `vmid_used` the bit mask of the lease of the VMIDs,
+  `vmid` the VMID the last connection took, `root` the root of its tree,
+  `ack_ok` whether the firmware acknowledged the invalidation of that
+  tree, and `mapped` the pages a connection has mapped. The ledger
+  publishes the range the pool is in: `navi33-vram-reservation-ledger` has
+  `vm_trees_offset` and `vm_enabled` next to the fields it had before.
 
 `AUTOLOAD_RLC` starts hardware. It is compiled out unless the build is made
 with `NAVI33_RLC_AUTOLOAD_UNSAFE=1`, and the Makefile does not track
 compiler flag changes: a clean rebuild is mandatory.
 
 ## Not verified on hardware
+
+Checkpoint 0.0.88 — the user VM of the connections — is built and tested offline,
+but it has not run on the card. Everything about the tree is read from the
+Linux sources and checked against the shapes of this card, not measured: the
+page table tree of a VMID, the base of its context, the VMID in the indirect
+buffer packet and the fence of a job in the address space of that job. The
+invalidation of a tree through the firmware is measured (0.0.86), but only for
+a VMID whose page table is the one of the native path; a tree the driver built
+itself has never been walked by the hardware.
 
 The graphics queue of checkpoint 0.0.80 has run on the card: the MES mapped
 it, the queue is active, the clear state went out and the three self tests

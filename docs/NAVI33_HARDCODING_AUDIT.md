@@ -48,6 +48,7 @@ gfx11 cards apart.
 | `RedNaviAccel2/kern_accel2.cpp` (`VRAM,totalMB`) | 16384 | System Information shows twice the real size | open: the accelerator kext is not deployed on this machine (the display is on this GPU, and an accelerator that WindowServer picks up can take the screen down), and the size should come from the driver instead of a constant |
 | `RedNaviMTL/compute.m` (the limits table) | the limits of the RX 7800 XT | the numbers of a card of the same family | open, on purpose: the limits describe what the plug-in and the translator can do, not what the card can do. The Metal path does not run on this card yet |
 | `RedNavi/kern_probe.cpp` (the device-local pool) | the pool ends at 0x3D0000000 (15.25 GB) | the card has 8 GB, so the pool would reach past the end of the VRAM | open: the Navi 33 path does not use that pool yet. It has to be derived from the size the card reports when the Navi 33 VRAM pool is built |
+| `RedNavi/kern_probe.cpp` (`kVmTables`, `kVmPoolPages`) | the page table pool of the Navi 32: 32 MB per VMID at 0x60000000, 224 MB for the seven VMIDs | the Navi 33 has no such layout: the trees of the VMIDs live in the range the VRAM ledger owns | **fixed in 0.0.88**: the Navi 33 path takes the pool of the table pages from the ledger (`navi33_vram_ledger.h`), the pool of the Navi 32 is left alone |
 | `RedNavi/Info.plist.in` | `IOPCIPrimaryMatch` 0x747e1002 0x744c1002 | the probe kext does not attach to this card | by design: the Navi 33 is served by `RedNaviP4` (`RedNaviP4/Info.plist.in`, 0x74801002), which is experimental (match category `RedNaviP4Experimental`, score 0) and is built by `make navi33-p4`, not by `make all` |
 | `RedNavi/gfx11.cpp` (`kGfxDoorbell`) | 0x8B << 1 | the audit called this the doorbell of the other card | **wrong**: 0x8B is the doorbell index and 0x8B << 1 is the dword 0x116, which is the value the Navi 33 profile holds (`navi33_m4_asic.h`) and the value the boot of 0.0.80 saw programmed |
 | `RedNaviAccel2/kern_accel2.cpp` (`vendorID`) | 0x1002 | the same on both cards | fine: the vendor id is the same for every AMD card |
@@ -107,7 +108,10 @@ on this machine, so the plug-in cannot do anything here yet.
 * the copy of the bridge inside the Mesa patch carries the prototype of
   `ac_apple_pci_bus_info`, without which the tree RADV builds did not compile
   (the dylib had not been rebuilt since the name of the card began to follow
-  the device id, and it was still naming the card after the other one).
+  the device id, and it was still naming the card after the other one);
+* the trees of the user VMIDs on the Navi 33 live in the range the VRAM
+  ledger owns and not in the page table pool of the Navi 32 at 0x60000000
+  (0.0.88), and the write gate of the ledger opens over that range only.
 
 ## What is not verified on hardware
 
