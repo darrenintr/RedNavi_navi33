@@ -9,10 +9,20 @@
 namespace rn_navi33 { namespace vm_plan {
 constexpr uint64_t kPage = 4096ull, kVaLimit = 1ull << 47;
 constexpr uint64_t kPteValid = 1ull << 0, kPteSystem = 1ull << 1,
-                   kPteExecute = 1ull << 4, kPteRead = 1ull << 5,
-                   kPteWrite = 1ull << 6;
+                   kPteSnoop = 1ull << 2, kPteExecute = 1ull << 4,
+                   kPteRead = 1ull << 5, kPteWrite = 1ull << 6;
 constexpr uint64_t kPteVram = kPteValid | kPteExecute | kPteRead | kPteWrite;
-constexpr uint64_t kAllowedPteFlags = 0x7full | (7ull << 48);
+// The memory type of the entry, in bits 50:48 (navi10_enum.h). A page of
+// host memory carries one (MTYPE_UC is 3, the value the GART of this card
+// uses for host pages), a page of local VRAM carries none (MTYPE_NC).
+constexpr uint64_t kMtypeShift = 48, kMtypeMask = 7ull << 48, kMtypeUc = 3ull;
+// A page of host memory: valid, system, snooped, executable, readable,
+// writeable and uncached. The same bits rn_system_pte() builds in gfx11.cpp,
+// which the GART of this card maps host pages with.
+constexpr uint64_t kPteSystemUc = kPteValid | kPteSystem | kPteSnoop |
+                                 kPteExecute | kPteRead | kPteWrite |
+                                 (kMtypeUc << kMtypeShift);
+constexpr uint64_t kAllowedPteFlags = 0x7full | kMtypeMask;
 constexpr bool kHardwareWritesEnabled = false;
 constexpr unsigned kEntriesPerTable = 512u;
 constexpr unsigned slot(uint64_t va, unsigned level) {
@@ -47,24 +57,36 @@ inline Plan build(uint64_t va, const Pages &p, const Bounds &b, uint64_t flags =
         b.forbiddenBegin > b.forbiddenEnd || b.forbiddenEnd > b.vramBytes) {
         plan.error = Error::BadBounds; return plan;
     }
+    const bool system = (flags & kPteSystem) != 0;
+    const bool hasMtype = (flags & kMtypeMask) != 0;
     if ((flags & kPteValid) == 0 || (flags & ~kAllowedPteFlags) != 0 ||
-        (flags & kPteSystem) != 0) {
-        // No system pages here: they need IOMMU and a different mapping path.
+        system != hasMtype) {
+        // A page of host memory and a page of local VRAM are the two forms
+        // this card uses: the first is system and carries a memory type, the
+        // second is neither (rn_system_pte and rn_vram_pte in gfx11.cpp).
         plan.error = Error::BadFlags; return plan;
     }
     const uint64_t off[5] = {p.pdb2, p.pdb1, p.pdb0, p.ptb, p.data};
     for (unsigned i = 0; i < 5u; ++i) {
-        if (!aligned(off[i]) || b.vramBytes < kPage ||
-            off[i] > b.vramBytes - kPage) {
-            plan.error = Error::PageOutsideVram; return plan;
-        }
-        if (i < 4u && (b.cpuVisibleBytes < kPage ||
-            off[i] > b.cpuVisibleBytes - kPage)) {
-            plan.error = Error::NotCpuVisible; return plan;
+        if (!aligned(off[i])) { plan.error = Error::PageOutsideVram; return plan; }
+        if (i < 4u) {
+            // The four tables live in VRAM and the driver writes them, so
+            // they have to be inside the part of it the CPU reaches.
+            if (b.vramBytes < kPage || off[i] > b.vramBytes - kPage) {
+                plan.error = Error::PageOutsideVram; return plan;
+            }
+            if (b.cpuVisibleBytes < kPage ||
+                off[i] > b.cpuVisibleBytes - kPage) {
+                plan.error = Error::NotCpuVisible; return plan;
+            }
         }
         if (off[i] < b.forbiddenEnd && off[i] + kPage > b.forbiddenBegin) {
             plan.error = Error::ReservedOverlap; return plan;
         }
+        // The fifth address is the page the entry points at, not a table: a
+        // page of local VRAM by its offset, a page of host memory by its bus
+        // address (which is not inside the VRAM at all). The caller owns it,
+        // and the flags say which of the two it is.
         for (unsigned j = 0; j < i; ++j) {
             if (off[i] == off[j]) { plan.error = Error::PageAlias; return plan; }
         }

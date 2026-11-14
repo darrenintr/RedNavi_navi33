@@ -3096,6 +3096,17 @@ class IOAccelRedNaviClient : public IOUserClient {
                 // The IP version of this card (GC 11.0.2), not the one of the other card.
                 drm_amdgpu_info_hw_ip h;
                 rn_navi33::fillHwIpInfo(h, 1);
+                // The rings of the IP that is asked for: this card has one
+                // compute queue, one graphics queue and no other queue at
+                // all. Answering the same descriptor for every IP type
+                // would tell the bridge that the card has a video queue as
+                // well, and Mesa counts those rings into the queues of that
+                // IP and then asks for its firmware version
+                // (ac_gpu_info_init), which this driver refuses to answer:
+                // the card would have no Vulkan device at all.
+                h.available_rings = (r->query_hw_ip.type == AMDGPU_HW_IP_COMPUTE) ? 1u
+                                  : (r->query_hw_ip.type == AMDGPU_HW_IP_GFX && gpuOwner->gfxQueueOk) ? 1u
+                                  : 0u;
                 memcpy(ip, &h, sizeof(h));
             } else {
                 if (r->query_hw_ip.type == AMDGPU_HW_IP_COMPUTE && r->query_hw_ip.ip_instance == 0) {
