@@ -285,6 +285,15 @@ struct rn_mes_wreg_result {
 // frame was answered and the acknowledge holds the bit of the VMID, 1 when
 // it was not answered, 2 when the card could not be asked at all.
 int rn_navi33_vm_invalidate_probe(struct rn_device *adev, u32 vmid, struct rn_navi33_vm_invalidate_result *out);
+// Points the context of a VMID at its page table in VRAM and drops what the
+// TLBs hold for it. The invalidation goes through the GFX firmware, the way
+// Linux asks for it once the MES runs (gmc_v11_0_flush_gpu_tlb hands the
+// request to the firmware). The CPU path is not used on this card: a request
+// written by the CPU takes the translation unit of the hub and never gives it
+// back (docs/NAVI33_NATIVE_BOOT_LADDER.md, 0.0.59). 0 when the firmware
+// acknowledged the invalidation.
+int rn_navi33_vm_bind(struct rn_device *adev, u32 vmid, u64 table_vram_offset,
+                      struct rn_navi33_vm_invalidate_result *out);
 // The absolute offset of a register of the hub, the way Linux hands it to
 // the firmware (SOC15_REG_OFFSET): the base of the IP segment from the
 // discovery plus the offset of the register inside the segment. The MES

@@ -375,6 +375,8 @@ test:
 	./build/navi33_vm_invalidate_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_vm_plan_test.cpp -o build/navi33_vm_plan_test
 	./build/navi33_vm_plan_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_vm_test.cpp -o build/navi33_vm_test
+	./build/navi33_vm_test
 	python3 tests/host/navi33_vm_gate_test.py
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -Wno-gnu-anonymous-struct -Wno-nested-anon-types -IRedNavi tests/host/navi33_dev_info_test.cpp -o build/navi33_dev_info_test
 	./build/navi33_dev_info_test

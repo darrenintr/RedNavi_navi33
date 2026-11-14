@@ -58,7 +58,8 @@ class Navi33VmGateTests(unittest.TestCase):
         self.assertEqual(
             len(re.findall(r'PE_parse_boot_argn\("rednavi_navi33_vm"', self.source)), 1)
         parse = self.source.index('PE_parse_boot_argn("rednavi_navi33_vm"')
-        self.assertIn("navi33VmArg == 1", self.source[parse:parse + 400])
+        # The argument has to be exactly 1 to turn the ladder on.
+        self.assertRegex(self.source[parse:parse + 400], r"vmArg == 1u?")
         for call in self.calls:
             self.assertGreater(call, parse)
 

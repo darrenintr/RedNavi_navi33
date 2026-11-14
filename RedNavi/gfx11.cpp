@@ -2408,6 +2408,20 @@ int rn_navi33_vm_invalidate_probe(struct rn_device *adev, u32 vmid, struct rn_na
     return (out->sent && out->ackOk) ? 0 : 1;
 }
 
+// Points the context of a VMID at its page table in VRAM and drops what
+// the TLBs hold for it. The invalidation goes through the firmware: a request
+// written by the CPU takes the translation unit of the hub and never gives it
+// back on this card (docs/NAVI33_NATIVE_BOOT_LADDER.md, 0.0.59).
+int rn_navi33_vm_bind(struct rn_device *adev, u32 vmid, u64 tableVramOffset,
+                      struct rn_navi33_vm_invalidate_result *out) {
+    if (!adev || vmid < 1 || vmid > 15) return 2;
+    const u32 a = 2 * (vmid - 1);                            // ctx_addr_distance 2 (LO32 and HI32)
+    const u64 base = tableVramOffset ? (tableVramOffset | 1ull) : 0;
+    rn_wreg32(adev, VMR(regGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32, a), lower_32_bits(base));
+    rn_wreg32(adev, VMR(regGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_HI32, a), upper_32_bits(base));
+    return rn_navi33_vm_invalidate_probe(adev, vmid, out);
+}
+
 // Asks the MES to write one register of the hub, the way Linux does it
 // (amdgpu_mes_wreg, a MESAPI__MISC frame with the opcode
 // MESAPI_MISC__WRITE_REG): the frame carries the register offset and the

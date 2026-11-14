@@ -15,6 +15,8 @@ namespace rn_navi33 { namespace vram_ledger {
 
 constexpr uint64_t kPage = 4096ull;
 constexpr uint64_t kPageTableBytes = 1ull << 20;
+// The pool of the table pages of the user VMIDs (checkpoint 0.0.88).
+constexpr uint64_t kVmTreeBytes = 1ull << 20;
 constexpr bool kHardwareWritesEnabled = false;
 
 enum class Error : uint8_t {
@@ -42,11 +44,13 @@ struct Input {
     Range pageTable{};
     Range scratch{};
     Range dummy{};
+    Range vmTrees{};
 };
 
 struct Report {
     Error error = Error::Disabled;
     uint64_t reservedBytes = 0;
+    Range vmTrees{};
     bool ledgerOwned = false;
     bool allocatorCarveRequired = false;
     bool mayWriteVram = false;
@@ -85,27 +89,42 @@ inline Report inspect(const Input &in) {
         !aligned(in.scratch.offset, kPage) ||
         !aligned(in.dummy.offset, kPage) ||
         in.scratch.bytes != kPage || in.dummy.bytes != kPage ||
+        !aligned(in.vmTrees.offset, kPage) ||
+        in.vmTrees.bytes != kVmTreeBytes ||
         !validRange(in.pageTable, in.cpuVisibleBytes) ||
         !validRange(in.scratch, in.cpuVisibleBytes) ||
         !validRange(in.dummy, in.cpuVisibleBytes) ||
+        !validRange(in.vmTrees, in.cpuVisibleBytes) ||
         in.scratch.offset + kPage != in.dummy.offset ||
-        in.dummy.offset + kPage != in.pageTable.offset) {
+        in.dummy.offset + kPage != in.pageTable.offset ||
+        in.vmTrees.offset + in.vmTrees.bytes != in.scratch.offset) {
         r.error = Error::BadCandidate;
         return r;
     }
     if (overlaps(in.console, in.pageTable) ||
         overlaps(in.console, in.scratch) ||
         overlaps(in.console, in.dummy) ||
+        overlaps(in.console, in.vmTrees) ||
         overlaps(in.pageTable, in.scratch) ||
         overlaps(in.pageTable, in.dummy) ||
-        overlaps(in.scratch, in.dummy)) {
+        overlaps(in.pageTable, in.vmTrees) ||
+        overlaps(in.scratch, in.dummy) ||
+        overlaps(in.scratch, in.vmTrees) ||
+        overlaps(in.dummy, in.vmTrees)) {
         r.error = Error::Overlap;
         return r;
     }
 
     r.error = Error::Ok;
-    r.reservedBytes = kPageTableBytes + 2u * kPage;
+    r.reservedBytes = kPageTableBytes + 2u * kPage + kVmTreeBytes;
+    r.vmTrees = in.vmTrees;
     r.ledgerOwned = true;
+    // The ledger owns these offsets in RedNavi's own bookkeeping and has
+    // checked them against the boot framebuffer, so the driver may write
+    // them. The pages of the table trees of the user VMIDs are in that
+    // range (checkpoint 0.0.88). Nothing outside the owned range may be
+    // written.
+    r.mayWriteVram = true;
     // The future visible-VRAM allocator currently treats the top part of the
     // 256 MiB aperture as free. Integration MUST carve this owned range out
     // before that allocator becomes active.

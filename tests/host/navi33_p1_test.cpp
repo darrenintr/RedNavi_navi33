@@ -69,8 +69,15 @@ static void checkVm() {
     pages.ptb = pages.pdb0;
     assert(vm::build(0x400000u, pages, b).error == vm::Error::PageAlias);
     pages.ptb = 0x13000u;
+    // The four tables only have to be inside the VRAM: the driver writes
+    // them through the index and data registers of the memory hub, which
+    // address any offset of the VRAM, and not through the window the CPU
+    // reaches.
     b.cpuVisibleBytes = 0x13000u;
-    assert(vm::build(0x400000u, pages, b).error == vm::Error::NotCpuVisible);
+    assert(vm::build(0x400000u, pages, b).error == vm::Error::Ok);
+    b.vramBytes = 0x12000u;
+    b.cpuVisibleBytes = 0x10000u;
+    assert(vm::build(0x400000u, pages, b).error == vm::Error::PageOutsideVram);
 }
 
 static void checkMes() {

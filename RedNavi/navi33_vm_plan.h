@@ -38,7 +38,7 @@ struct Pages {
     uint64_t pdb2 = 0, pdb1 = 0, pdb0 = 0, ptb = 0, data = 0;
 };
 enum class Error : uint8_t {
-    Ok, NotOwned, BadVa, BadBounds, PageOutsideVram, NotCpuVisible,
+    Ok, NotOwned, BadVa, BadBounds, PageOutsideVram,
     ReservedOverlap, PageAlias, BadFlags
 };
 struct Entry { uint64_t tableByteOffset = 0, value = 0; unsigned slot = 0; };
@@ -70,17 +70,19 @@ inline Plan build(uint64_t va, const Pages &p, const Bounds &b, uint64_t flags =
     for (unsigned i = 0; i < 5u; ++i) {
         if (!aligned(off[i])) { plan.error = Error::PageOutsideVram; return plan; }
         if (i < 4u) {
-            // The four tables live in VRAM and the driver writes them, so
-            // they have to be inside the part of it the CPU reaches.
+            // The four tables live in VRAM. The driver writes them through
+            // the index and data registers of the memory hub, and that path
+            // addresses any offset of the VRAM, so they do not have to be
+            // inside the window the CPU reaches.
             if (b.vramBytes < kPage || off[i] > b.vramBytes - kPage) {
                 plan.error = Error::PageOutsideVram; return plan;
             }
-            if (b.cpuVisibleBytes < kPage ||
-                off[i] > b.cpuVisibleBytes - kPage) {
-                plan.error = Error::NotCpuVisible; return plan;
-            }
         }
-        if (off[i] < b.forbiddenEnd && off[i] + kPage > b.forbiddenBegin) {
+        // The reserved range is a range of the VRAM. The page the entry
+        // points at is inside it only when it is a page of local VRAM; a
+        // page of host memory is a bus address and is not inside the VRAM.
+        const bool inVram = (i < 4u) || (flags & kPteSystem) == 0;
+        if (inVram && off[i] < b.forbiddenEnd && off[i] + kPage > b.forbiddenBegin) {
             plan.error = Error::ReservedOverlap; return plan;
         }
         // The fifth address is the page the entry points at, not a table: a

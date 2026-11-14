@@ -15,6 +15,9 @@ namespace rn_navi33 { namespace vram_reservation {
 
 constexpr uint64_t kPage = 4096ull;
 constexpr uint64_t kPageTableBytes = 1ull << 20;
+// The pool of the table pages of the user VMIDs (checkpoint 0.0.88): seven
+// VMIDs with sixteen pages each is 112 pages, and a mebibyte is 256 of them.
+constexpr uint64_t kVmTreeBytes = 1ull << 20;
 constexpr uint64_t kAuxBytes = kPage;
 constexpr bool kMayWriteVram = false;
 
@@ -50,6 +53,7 @@ struct Plan {
     Range pageTable{};
     Range scratch{};
     Range dummy{};
+    Range vmTrees{};
     uint64_t consoleBytes = 0;
     uint64_t consolePhys = 0;       // decoded physical address
     bool consolePhysicalEncoded = false;
@@ -134,12 +138,21 @@ inline Plan inspect(const Input &in) {
     p.pageTable = {pt, kPageTableBytes};
     p.scratch = {pt - 2u * kPage, kPage};
     p.dummy = {pt - kPage, kPage};
+    // The pool of the table pages of the user VMIDs goes below the two pages
+    // of the probes, in the window the CPU reaches.
+    if (pt < 2u * kPage + kVmTreeBytes) {
+        p.error = Error::TooLittleVisibleVram;
+        return p;
+    }
+    p.vmTrees = {pt - 2u * kPage - kVmTreeBytes, kVmTreeBytes};
 
     if (!validRange(p.pageTable.offset, p.pageTable.bytes,
                     in.cpuVisibleBytes) ||
         !validRange(p.scratch.offset, p.scratch.bytes,
                     in.cpuVisibleBytes) ||
         !validRange(p.dummy.offset, p.dummy.bytes,
+                    in.cpuVisibleBytes) ||
+        !validRange(p.vmTrees.offset, p.vmTrees.bytes,
                     in.cpuVisibleBytes)) {
         p.error = Error::TooLittleVisibleVram;
         return p;
@@ -147,7 +160,8 @@ inline Plan inspect(const Input &in) {
 
     if (overlaps(p.console, p.pageTable) ||
         overlaps(p.console, p.scratch) ||
-        overlaps(p.console, p.dummy)) {
+        overlaps(p.console, p.dummy) ||
+        overlaps(p.console, p.vmTrees)) {
         p.error = Error::CandidateOverlap;
         return p;
     }
