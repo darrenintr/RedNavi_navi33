@@ -2345,6 +2345,124 @@ and from the address of the table of the discovery, and nothing in it has
 been written or read yet. The first use of it is a buffer of the bridge, and
 the first thing that proves it is the bridge test passing the heap of the
 VRAM and allocating a buffer out of it.
+
+### What the thirty-first rnsmu=5 boot showed (0.0.91, 2026-11-14)
+
+The boot of 2026-11-14 at 20:16:36 (0.0.91, sha256
+de2a3a4c15a0f7a27f8f6bb6b930e5265a42c5609871883cefb3a39054963f6c, UUID
+A82A04DE-D7F8-3B7D-B8F9-6DB5D907B688) is the first boot in which the hardware
+walks a tree of a user VMID.
+
+* The pool of local VRAM is there: `navi33-vram-pool` has `enabled` 1,
+  `ready` 1, `error` 0, `base` 0x10000000 (above the 256 MiB the CPU
+  reaches) and `pages` 2027504. The pool is 7919 MiB and 960 KiB. Two of
+  its fields are cut to 32 bits (`bytes` is 0xeeff0000 and `discovery` is
+  0xfeff0000, the low halves of 0x1eeff0000 and 0x1feff0000), so `pages` is
+  the field to read; the addresses above 4 GiB want a wider field, and that
+  is a job for a later rung.
+* The bridge finds the memory it asked for: the heap of the VRAM domain is
+  7919 MB (the device-local pool; there is no visible pool on this card yet)
+  and the heap of the GTT is 2048 MB. The bridge allocates its hundred
+  buffers, maps them, creates its context and its sync objects, and
+  submits.
+* **The hardware walks the tree of the VMID for the first time**: the
+  dispatch of the bridge test gives the right answer, `0x600dc0de`, in the
+  buffer of the test. The shader read its code and wrote its result through
+  the tree of VMID 1, so the four levels of the tree, the shape of the
+  directory entries and the form of the system entries are the ones the card
+  expects.
+* The ladder is untouched. The compute of the native path is verified, the
+  graphics queue passed its three self tests, the buffer of the user holds
+  the marker, and the queue never stalled (`navi33-queue-stall`: 0). The
+  telemetry of the VM is published when the tree is complete now: after the
+  run `navi33-vm` has `vmid` 1, `vmid_used` 0 (the VMID is back in the pool),
+  `root` 0xfdfe000, `ack_ok` 1, `mapped` 5 and `fail` 0.
+
+What this does not say: **the fence of the connection does not come back.**
+The job runs (the result is right), but the wait for the sequence number ends
+on the timeout (-101), the query of the fence answers `expired = 0`, the wait
+for the sync object times out, and the timeline stays at 0. The queue itself
+is not stuck: the write pointer of the end-of-pipe buffer moved, and the card
+raised ten interrupts, nine of them from the memory controller (client 0x12,
+the faults of the virtual memory) and none from the command processor (no
+end-of-pipe interrupt, which is what the fence asks for once the write is
+confirmed).
+
+Two more things the boot says, both beside the fence:
+
+* A buffer of 64 MB cannot be mapped: the pool of the table pages of a VMID
+  has 16 pages, and a buffer of that size needs 32 page tables, so the
+  mapping is refused (-102). The pool has to grow, or the buffer has to be
+  split.
+* A command buffer in the upper half of the address space is refused, as it
+  always was (-102).
+
+### What the fence of a connection does not come back, and what 0.0.92 does about it
+
+The work of a connection runs in the address space of its own VMID, and the
+fence of that work never reaches the page of the connection. The diagnosis
+of 0.0.92 was made from user space, without a boot of its own:
+`tools/native_boot/navi33_uc_vm_probe.c` takes a VMID of its own, maps a
+buffer of host memory into the tree of that VMID, reads the tree back out of
+the VRAM, builds a command buffer in it, submits it and waits for the fence.
+
+What the card said on the boot of 0.0.91 (the program ran on it):
+
+* The tree is the one the driver built, and the hardware walks it. The four
+  levels are at the addresses of the pool of the VMID (the root at
+  0xfdfe000, then 0xfe02000, 0xfe03000 and 0xfe04000), and the entry of the
+  page the program mapped is a system entry with the bus address of that
+  page (flags 0x77, MTYPE_UC).
+* The fence page of the connection is in that tree, at the address of the
+  GART window that the driver mapped it at (VA 0x7fff04324000, entry
+  0x00030003d6b5b077), and the RELEASE_MEM packet of the submit carries
+  exactly that address. The two agree.
+* The dispatch runs: the shader stored 0x600dc0de in the buffer of the
+  program, which is the value the card writes in its own compute.
+* The fence does not move: `seq_signaled` stays 0, the wait ends on the
+  timeout, and the card raises no end-of-pipe interrupt (the fence asks for
+  it once the write is confirmed).
+* Every dispatch of a connection costs the card five faults of the virtual
+  memory (the count of the client 0x12 of the interrupt ring grew by five
+  per dispatch), and the status of those faults is the same 0x5010 the
+  faults of 0.0.79 and 0.0.80 have.
+
+So the tree is not the problem, and the address of the fence is not the
+problem either. What is missing is the other side of the memory path.
+
+Linux's gfx11 has two memory hubs, and each of them has a page table base
+of its own for every VMID: the GFXHUB has
+`GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR` and the MMHUB has
+`MMVM_CONTEXT0_PAGE_TABLE_BASE_ADDR` (gfxhub_v3_0.c and mmhub_v3_0.c:
+`gfxhub_v3_0_setup_vm_pt_regs` and `mmhub_v3_0_setup_vm_pt_regs` are the
+same function for the two hubs, and the VMID walks the hubs of the device).
+The engines reach memory through the GFXHUB and the command processor
+reaches it through the MMHUB, so the write of the fence of a job - the
+RELEASE_MEM packet - belongs to the context of the MMHUB of that job's
+VMID.
+
+This driver pointed only the GFXHUB at the tree of a connection
+(`rn_navi33_vm_bind`), and the MMHUB had only the VMID 0 of the GART
+(`rn_mmhub_enable`). The write of the fence therefore had no page table to
+be translated with, and the card answered with a fault of the virtual
+memory instead of with the value.
+
+0.0.92 gives the MMHUB the same contexts the GFXHUB has: the control of the
+context (enabled, PAGE_TABLE_DEPTH 3 over the 48-bit space, the fault
+defaults, no retry), the range of addresses, and the page table base, which
+is set when the VMID is bound and cleared when it is given back. The state
+of the context and the fault of each of the two hubs are published as
+`navi33-mmhub-vm`, so a boot that still does not write the fence says
+which hub could not translate what.
+
+What is still open: the invalidation of the TLB of the MMHUB for a VMID.
+The GFXHUB is invalidated through the firmware (0.0.86), the MMHUB is not,
+so a connection that takes a VMID again can meet the entries of the tree
+before it. The addresses of the GART window are never reused, so the fence
+page of a new connection has an address of its own and is not affected;
+the buffers of a program are mapped at the addresses the program picks, and
+those can be. That is the next rung.
+
 ### Why the bridge cannot run yet, and what that says about this rung
 
 The path a Vulkan program takes on this card is the one of M4 and M5: the bridge
