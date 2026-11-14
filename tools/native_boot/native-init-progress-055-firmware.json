@@ -1,0 +1,24 @@
+{
+  "phase": "firmware-hardware-verified",
+  "label": "055-firmware",
+  "mode": 3,
+  "backup": "/Volumes/HACKINTOSH/EFI/OC/native-init-recovery-055-firmware",
+  "version": "0.0.55",
+  "boot_args": [
+    "agdpmod=pikera",
+    "amfi=0x80",
+    "ipc_control_port_options=0",
+    "-v",
+    "keepsyms=1",
+    "debug=0x100",
+    "alcid=1",
+    "rednavi_navi33_unsafe_p4=1",
+    "rednavi_navi33_dma_owner_probe=1",
+    "rednavi_navi33_vram_owner_probe=1",
+    "rnsmu=3"
+  ],
+  "preboot_time": "{ sec = 1794563141, usec = 31996 } Fri Nov 13 17:45:41 2026",
+  "evidence": "docs/logs/navi33/native-init-055-firmware.json",
+  "automatic_reboots_allowed": false,
+  "next": "Prepare remaining native initialization; ask user before any further reboot."
+}

@@ -1,7 +1,11 @@
 # Navi 33 P4 — real-device discovery gate for compute bring-up
 
-Status: implemented in `feature/navi33-p4-runtime`; **does not yet submit
-GPU commands**.
+Status: implemented in `feature/navi33-p4-runtime`. On the card (RX 7600,
+2026-11-14): the GPU computed a 32-bit marker into a buffer and the fence
+completed, and a user process read the value back (the ladder is in
+[NAVI33_NATIVE_BOOT_LADDER.md](NAVI33_NATIVE_BOOT_LADDER.md)). As of 0.0.71 the submit comes
+from user space as well: the program builds the command buffer itself
+and the GPU runs it. **A 65,536-value kernel is not done yet**.
 
 ## Why this is on the path to GPU compute
 
@@ -49,6 +53,14 @@ GitHub Actions builds Kexts on macOS and runs the host tests on Linux.
 4. **Compute acceptance**: one GPU-written 32-bit marker and a fence,
    then a 65,536-value kernel with correct GPU read-back. CPU writes into
    scanout/VRAM do not count as physical GPU compute.
+   *Done on the card (0.0.69, 2026-11-14): the marker 0x600dc0de and the fence
+   0xf00df00d, read back by a user process. The 65,536-value kernel is not
+   done.*
+   *The queue announces its fence with a hardware interrupt (0.0.75): the
+   driver owns the end-of-pipe interrupt of the compute pipe, and the wait
+   for the fence ends on it. 0.0.74 tried this and the owner never came up
+   (the setup asked the policy before the ring existed); 0.0.75 drives the
+   setup from the policy and reports what it did. Not yet run on the card.*
 5. **RADV/Metal**: bind the gfx1102 backend and new UAPI after these lower
    hardware steps are verified.
 

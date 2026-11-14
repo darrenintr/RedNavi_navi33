@@ -1,0 +1,10 @@
+# Navi33 0.0.69: a user process reads the value the GPU wrote
+# 2026-11-13T23:49:48Z
+# boot: { sec = 1794613731, usec = 251087 } Sat Nov 14 07:48:51 2026
+# build: 94ec56363ff816cbbe053e3d44e7ca1982d91eae6751a652101e12334b7a1091
+
+driver: version 11, gart 0x7fff00000000, doorbell 1, vmid 0
+mapped 4096 bytes at 0x101f4a000
+first dword: 0x600dc0de (expected 0x600dc0de)
+PASS: the GPU's own result is in the program's address space
+exit=0

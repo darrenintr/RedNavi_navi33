@@ -1,0 +1,1784 @@
+# Navi33 native boot ladder (`rnsmu=N`)
+
+**Experimental. Not for automatic injection.** One checkpoint per boot, each
+one strictly after the one before it was verified on the card. A checkpoint
+that has not been read back from a boot is not a result.
+
+Pinned Linux source: torvalds/linux
+7475ea8b58616b33c04afb976cf0fbaad9dd63fb.
+
+## Why a ladder and not one boot
+
+The probe executes these stages at boot time only. Every step that writes to
+the card is opt-in through a `rednavi_*` boot argument, and the native path
+adds one more: `rnsmu=N` on the Navi33 PCI device `1002:7480` (RX 7600).
+
+| `rnsmu` | What the boot does | Verified on hardware |
+|---|---|---|
+| 1 | PSP chain, PMFW, SMU `GetSmuVersion` | yes, 2026-11-13 |
+| 2 | the same plus `SETUP_TMR` | yes, 2026-11-13 |
+| 3 | the same plus the 20 remaining firmware loads, PSP fence 4 to 23 | yes, 2026-11-13 |
+| 4 | the native-order tail: RLC supplements, RLC-G, `AUTOLOAD_RLC`, the SMU bring-up, `DisallowGfxOff`, then the RLC boot status | yes, 2026-11-13 (0.0.57): the PSP took all thirteen images and the autoload, and the RLC reported `BOOTLOAD_COMPLETE` |
+| 5 | checkpoint 4 plus the GFXHUB, the RS64 entry points, the MES and one bounded dispatch | yes, 2026-11-13 (0.0.67): the GPU wrote the magic 0x600dc0de into a buffer of its own and the fence 0xf00df00d, read back by the CPU; the GFXHUB, the queue memory, the MMHUB invalidation, the doorbell, the RS64 entry points, the MES and the legacy compute queue are all in place (0.0.63 to 0.0.67 tell what each step showed) |
+
+Each checkpoint keeps every earlier step. A checkpoint stops at its own
+prerequisite: nothing is written past a stage that was not observed.
+
+## The order the firmware is loaded in
+
+Linux walks `adev->firmware.ucode[]` by index and loads each entry with its
+own `LOAD_IP_FW`, so the order is the order of the `AMDGPU_UCODE_ID_*` enum
+(`amdgpu_ucode.h`):
+
+    CP_MES, CP_MES_DATA, CP_MES1, CP_MES1_DATA,
+    IMU_I, IMU_D,
+    RLC_RESTORE_LIST_CNTL, RLC_RESTORE_LIST_GPM_MEM, RLC_RESTORE_LIST_SRM_MEM,
+    RLC_IRAM, RLC_DRAM, RLC_P, RLC_V, RLC_G
+    -> psp_rlc_autoload_start right after RLC_G
+
+`amdgpu_ucode.c` gives each of those entries its own source range and its own
+size: the restore lists and the IRAM, DRAM, RLC-P and RLC-V images live
+inside the *same* `gc_11_0_2_rlc.bin` container and are addressed by the
+offsets of the common header v2.x. The container is one file, the PSP
+requests are thirteen.
+
+`RLC_RESTORE_LIST_CNTL` is only loaded when the header gives it a size. The
+pinned Navi33 container leaves it empty, so the effective order is GPM, SRM,
+IRAM, DRAM, P, V, RLC-G. The driver checks the count (six supplements) before
+it loads anything; a different count stops the sequence.
+
+The PSP firmware types (`psp_gfx_if.h`):
+
+| Image | Type | | Image | Type |
+|---|---:|---|---|---:|
+| MES scheduler code | 33 | | RLC restore list CNTL | 22 |
+| MES scheduler data | 34 | | RLC restore list GPM | 20 |
+| MES KIQ code | 81 | | RLC restore list SRM | 21 |
+| MES KIQ data | 82 | | RLC IRAM | 26 |
+| IMU I | 68 | | RLC DRAM boot | 48 |
+| IMU D | 69 | | RLC P | 25 |
+| RLC-G | 8 | | RLC V | 7 |
+
+## The entry points come from the headers
+
+Nothing in the native path invents a program counter.
+
+* The RS64 CP entry points are the `ucode_start_addr_lo/hi` of the
+  `gfx_firmware_header_v2_0` of the PFP, ME and MEC images. Linux writes
+  `(hi << 30) | (lo >> 2)` to `CP_*_PRGRM_CNTR_START` and `hi >> 2` to
+  `CP_*_PRGRM_CNTR_START_HI` (`gfx_v11_0_config_gfx_rs64`).
+* The MES program counters are the `mes_uc_start_addr_lo/hi` of the
+  `mes_firmware_header_v1_0`. Linux writes `uc_start_addr >> 2` to
+  `CP_MES_PRGRM_CNTR_START` (`mes_v11_0_enable`). Both the scheduler and the
+  KIQ of the pinned images start at `0xfffffffff0005000`.
+* In the PSP load path Linux writes **no** `CP_MES_IC_BASE`, `CP_MES_MIBASE`
+  or `CP_MES_MDBASE`: those belong to the direct (backdoor) load only
+  (`mes_v11_0_load_microcode`, called for `AMDGPU_FW_LOAD_DIRECT` alone).
+  RedNavi's MES start follows the PSP path and writes the program counter
+  and `CP_MES_CNTL` only.
+
+The generators emit these values
+(`kRNNavi33GcPfpStartLo`, `kRNNavi33MesSchedStartLo`, ...) and the probe
+passes them to the native adapter; a build without the generated headers has
+no entry points at all and the adapter refuses to touch the GC.
+
+## The GC 11.0.2 register map
+
+GC 11.0.2 uses `gfxhub_v3_0`, which includes `gc_11_0_0_offset.h`. GC 11.0.3
+uses `gfxhub_v3_0_3` with `gc_11_0_3_offset.h`, where the memory hub
+registers sit at different addresses (`docs/COMPAT.md`). `RedNavi/gc_regs.h`
+is generated from the 11.0.3 headers, so the native path resolves the
+registers that differ per ASIC (`nativeGcRegister` in `RedNavi/gfx11.cpp`).
+
+Of the 199 registers the driver programs, **44 have a different offset in
+11.0.0 and 11.0.3**, and all 44 are resolved that way, with the values of
+`gc_11_0_0_offset.h` checked one by one. The base indices of those 44
+registers are the same in both headers. `GCVM_L2_CNTL3_DEFAULT` is
+`0x80120007` for 11.0.0 and `0x80100007` for 11.0.3; the driver picks the
+one of the ASIC it runs on.
+
+## Checkpoint 4 on the card: the RLC booted
+
+The 0.0.57 boot (2026-11-13 20:04:33,
+`docs/logs/navi33/native-init-057-smu.json`) closed checkpoint 4:
+
+* all thirteen images accepted by the PSP (`status = 0`, fence 16 to 29), the
+  `AUTOLOAD_RLC` accepted (fence 29 to 30), `DisallowGfxOff` accepted;
+* every step of the Linux `smu_smc_hw_setup` sequence answered with
+  `PPSMC_Result_OK` (`navi33-native-smu-setup`, six steps, no timeout);
+* `bootload_status = 0xc00000bf`: bit 31 `BOOTLOAD_COMPLETE`, bit 0
+  `GFX_INIT_DONE`, bit 3 `RLC_GPM_IRAM_LOADED` and bit 4 `RLC_GPM_IRAM_DONE`
+  are all set;
+* `cp_stat = 0`, the idle state Linux waits for;
+* `rlc_bootload_complete = 1`, `blocker = 0`.
+
+The RLC was already complete at the **first** poll, one millisecond after the
+SMU bring-up.
+
+### What this does and does not prove
+
+It proves that the RLC boots on this card with this firmware set, and that the
+whole of checkpoint 4 is reproducible. It does **not** yet separate the cause:
+the 0.0.56 boot polled for 250 ms without the SMU bring-up and saw nothing,
+while the 0.0.57 boot polls for the first time after the SMU bring-up has run
+(whose duration was not measured). The RLC may need the SMU bring-up, or it may
+simply need longer than 250 ms. Nothing in the ladder depends on the answer:
+Linux performs the SMU bring-up anyway.
+
+### The earlier attempt
+
+The 0.0.56 boot (2026-11-13 19:34:47,
+`docs/logs/navi33/native-init-056-rlc.json`) loaded all thirteen images in the
+Linux order, the PSP accepted every one of them
+(`status = 0`, `fence_ok = 1`, fence 16 to 29), and the `AUTOLOAD_RLC` command
+was accepted as well (fence 29 to 30, `status = 0`). `DisallowGfxOff` was
+accepted. Then:
+
+* `cp_stat = 0`: the CP is idle, which is the normal state.
+* `bootload_status = 0`: not `0xffffffff`, so the register is readable, but
+  **every** bit is clear, including `GFX_INIT_DONE` (bit 0),
+  `RLC_GPM_IRAM_LOADED` (bit 3) and `RLC_GPM_IRAM_DONE` (bit 4). The GPM
+  microcode never ran.
+* `imu_scratch0 = 0x0b200000`: a live value, so the graphics block is out of
+  reset and its registers are readable.
+
+The two facts are kept apart: the PSP confirmed the autoload command, the RLC
+never confirmed the boot. A PSP acknowledgement is not a running engine.
+
+### What was checked against Linux and eliminated
+
+* The register addresses. Linux reads `adev->reg_offset[GC][0][seg] + reg`,
+  with `seg` taken from `reg##_BASE_IDX` (`soc15.h`). For this card that is
+  `gc0 = 0x1260` and `gc1 = 0xa000`, giving byte offsets 34432 (`CP_STAT`,
+  base index 0), 244232 (`RLC_RLCS_BOOTLOAD_STATUS`, base index 1) and 229792
+  (`GFX_IMU_SCRATCH_0`, base index 1). The probe reads exactly those three
+  addresses.
+* The command. `GFX_CMD_ID_AUTOLOAD_RLC = 0x21` (`psp_gfx_if.h`), the
+  `psp_gfx_cmd_load_ip_fw` layout, and every firmware type (33, 34, 81, 82, 68,
+  69, 20, 21, 26, 48, 25, 7, 8) are the Linux ones.
+* The order. The thirteen images follow the declaration order of
+  `enum amdgpu_ucode_id` (`amdgpu_ucode.h`), which is what Linux walks.
+* The wait. Linux waits `adev->usec_timeout` (`AMDGPU_MAX_USEC_TIMEOUT`, 100 ms;
+  only multiplied in emulation mode). The 0.0.56 boot waited 250 ms, so the
+  window was not the problem.
+* The clear state buffer. Linux programs `RLC_CSIB_ADDR_HI/LO` in
+  `gfx_v11_0_rlc_resume`, which runs **after** the wait, so the CSB is not a
+  precondition for `BOOTLOAD_COMPLETE`.
+
+### The gap that was left, and what closed it
+
+Linux's wait sits inside `gfx_v11_0_hw_init`, and `amdgpu_smu_init` runs
+before it. Between the PSP autoload and the wait Linux therefore brings the
+SMU up: `smu_smc_hw_setup` tells the power firmware where its driver and tool
+tables are in VRAM, runs the DC BTC and enables the SMU features.
+
+The native path never did any of that. It asked for the SMU version and
+disallowed GFXOFF, and nothing else; the 0.0.56 telemetry says so in
+`smu_feature_setup_performed = 0`. That is the one difference left between the
+two runs, and the 0.0.57 run, which has it, boots the RLC.
+
+### What 0.0.57 does about it
+
+One checkpoint, one new hardware action, in Linux's order:
+
+1. the same thirteen images and the same `AUTOLOAD_RLC`;
+2. **new**: the `smu_smc_hw_setup` sequence, between the autoload and the wait:
+   `SetDriverDramAddrHigh/Low`, `SetToolsDramAddrHigh/Low`, `RunDcBtc`,
+   `EnableAllSmuFeatures`. The allowed feature mask is not sent: the firmware
+   rejects it here (SCPM) and Linux does not send it either. The enable
+   without the two table addresses made the power firmware stop answering
+   messages a few seconds later, which is why the tables come first;
+3. `DisallowGfxOff`, as before;
+4. the wait, now 1000 ms instead of 250 ms, with `BOOTLOAD_STATUS` sampled at
+   1, 100, 250, 500, 750 and 1000 ms.
+
+The reply of every SMU step is published, so a boot that still does not boot
+the RLC says which step the firmware refused.
+
+## Checkpoint 5 on the card: the GFXHUB invalidation
+
+The first `rnsmu=5` boot ran on 2026-11-13 with 0.0.57. Checkpoint 4 was
+reproduced exactly (the RLC reported `BOOTLOAD_COMPLETE` on the first poll,
+`blocker` 0), and the GFXHUB was written for the first time without hanging
+the machine. The step the checkpoint stopped at was the TLB invalidation:
+`rn_gart_flush()` returned -1, so no acknowledge came for the invalidation
+request of engine 17.
+
+Everything around that step worked. The queue memory was allocated, its DMA
+pages were mapped into the GART, and every page table entry was read back and
+compared with the value the driver wrote. The MMHUB invalidation of the same
+page table was acknowledged (`0x10001`: the VMID 0 bit and the semaphore
+bit). The missing acknowledge is specific to the GFXHUB.
+
+### What was checked against Linux and eliminated
+
+* The addresses. Linux computes the engine 17 registers from
+  `regGCVM_INVALIDATE_ENG0_REQ` plus `hub->eng_distance` (1) times the
+  engine number, and the address window from `eng_addr_distance` (2):
+  request 0x16bc, acknowledge 0x16ce, semaphore 0x16aa, range 0x16f1 and
+  0x16f2. Those are the values written at run time; the header holds the
+  11.0.3 addresses and `nativeGcRegister()` maps the ones that differ to
+  their 11.0.0 values.
+* The field masks. The masks of the invalidate registers are the same in
+  `gc_11_0_0_sh_mask.h` and `gc_11_0_3_sh_mask.h`, and every mask the
+  driver uses is equal in both.
+* The request. `gfxhub_v3_0_get_invalidate_req()` sets the same fields to
+  the same values, `1 << vmid` for the per VMID mask.
+* The engine and the window. Engine 17 is the one Linux reserves for the
+  GART ("Use register 17 for GART"), and the whole 48 bit address window is
+  programmed.
+* The semaphore. Linux takes the invalidate semaphore on MMHUB0 only
+  (`gmc_v11_0_use_invalidate_semaphore`); the GFXHUB never takes it.
+* The write path. Linux writes the request with `WREG32_RLC_NO_KIQ`, which
+  on bare metal ends in `amdgpu_rlc_wreg()` and is a plain MMIO write
+  (`amdgpu_device_wreg` with no flags), the same write the driver makes.
+  The indirect RLC path is only taken for an SRIOV virtual function.
+* The wait. Linux waits `adev->usec_timeout` (100 ms) for the acknowledge;
+  the driver waits the same.
+
+What is left is structural. Linux does not drive the GFXHUB invalidation from
+the CPU once the GFX runs: `gmc_v11_0_flush_gpu_tlb()` hands the request to
+the GFX firmware (`amdgpu_gmc_fw_reg_write_reg_wait`, a write and a wait
+emitted into the KIQ or the MES ring) as soon as the KIQ or the MES is
+ready, and it skips the GFXHUB entirely while the GFX is off. The CPU path
+is the one that exists before the KIQ and the MES do, and that is the path
+the driver is on, because the MES is what the next step of the ladder
+brings up.
+
+### What 0.0.58 does about it
+
+Two things: one change of behaviour, and the measurement around it.
+
+* The acknowledge is no longer a gate. Linux does not treat it as one
+  (`gmc_v11_0_flush_gpu_tlb()` returns void and only logs), and the mapping
+  does not depend on it: the page table was read back page by page, and the
+  flush invalidates the whole L1 TLB and the L2 cache of the GFXHUB, which
+  is what a stale translation would need. `gfxhub_flush_rc` still carries
+  the missing acknowledge, and `gfxhub_ack_ok` says whether it came.
+* Every step of the request is published in `navi33-native-gfxhub-flush`: the
+  semaphore before and after (bit 0 says whether the engine was busy), the
+  request that was written and what read back, the acknowledge before and
+  after, the programmed address window, and the state of the GFXHUB
+  registers that `rn_gfxhub_enable()` wrote. The MMHUB numbers are in the
+  same property, so the hub that answers and the hub that does not can be
+  compared inside one boot.
+
+The mapping itself is not in doubt: the pages were mapped by this driver for
+the first time and every entry was read back. What is left to prove is that
+the GPU can reach that memory, and that is what the MES step does.
+
+### What the first rnsmu=5 boot showed (0.0.58)
+
+Checkpoint 4 was reproduced exactly, the GFXHUB was written for the first
+time without hanging the machine, the queue memory was mapped and read back
+page by page, the MMHUB invalidation of the same page table was acknowledged
+(`0x10001`: the VMID 0 bit and the semaphore bit), and the doorbell was
+mapped. The step that did not work was the GFXHUB invalidation, and the
+measurement says exactly how it failed:
+
+* the engine was **free** before the request (the semaphore read 1), so
+  nothing else was holding it;
+* the request was written and **stayed in the register** (the read back
+  equals the value written, `0xf80001`, the same value
+  `gfxhub_v3_0_get_invalidate_req()` builds);
+* the engine went **busy** afterwards (the semaphore reads 0) and never came
+  back: the acknowledge stayed `0x10000` (the semaphore bit only, no per VMID
+  bit) for the whole poll, and even the global `INVALIDATE_ALL_L1_TLBS` and
+  `INVALIDATE_L2_CACHE` bits of `GCVM_L2_CNTL2` were still set after the
+  write, so **the invalidation machinery of the GFXHUB did not run at all**;
+* the GFXHUB register block itself is alive: every register the driver wrote
+  reads back exactly (the L1 TLB control, the L2 control, the context 0
+  control, the page table base), and no MMU fault is recorded;
+* the command processor was **busy**: `CP_STAT` read `0x80002000`, which is
+  `CP_BUSY` and `DC_BUSY`.
+
+Linux puts the command processor to rest before it touches the GC:
+`gfx_v11_0_cp_gfx_enable(adev, false)` halts the ME and the PFP and then
+waits for `CP_STAT` to become 0, and only then does it program the RS64
+entry points. The driver did neither, so it wrote the invalidation request
+into a GC that was busy.
+
+### What 0.0.59 does about it
+
+* The invalidation is watched over time: the command processor, the
+  acknowledge and the engine semaphore are sampled every 100 ms while the
+  request waits, and published in `navi33-native-gfxhub-trail`. The question
+  the first boot could not answer is whether the acknowledge ever arrives
+  when the command processor falls idle.
+* When the request is not acknowledged and the command processor is still
+  busy, the driver does what Linux does: it halts the ME and the PFP, waits
+  for `CP_STAT` to become 0, sends the request again, and then gives the
+  command processor back what it took. The result of the second request, the
+  wait and the state of the command processor are published next to the first
+  one.
+* The driver still does not program the RS64 entry points while the command
+  processor is busy: the check stays, because the CP status is the only thing
+  that says the GC is quiet enough to write to.
+
+### What the second rnsmu=5 boot showed (0.0.59)
+
+The time series turned a guess into a measurement. Before the request was
+sent the command processor was **idle**: `CP_STAT` read `0x00000000`. From
+5 µs after the write it read `0x80004000`, which is `CP_BUSY` and
+`UTCL2IU_BUSY`, and it stayed there for the whole 800 ms window. The
+request did not arrive into a busy hub: the request is what makes the
+translation unit busy, and it never comes free again.
+
+* the semaphore went from 1 to 0 and stayed 0;
+* the acknowledge stayed `0x10000` (the semaphore bit only, no per VMID
+  bit);
+* the request stayed in the register;
+* `GCVM_L2_CNTL2` still held the invalidation bits.
+
+The way out did not work either. The driver halted the ME and the PFP the
+way `gfx_v11_0_cp_gfx_enable(adev, false)` does and waited 100 ms for
+`CP_STAT` to become 0; it never did (`cp_stat_after_halt` was
+`0x80004000`), so the second request was never sent. Halting the command
+processor does not release the translation unit.
+
+One detail points the same way: `rn_gfxhub_enable()` writes the same global
+L1 TLB and L2 cache invalidation pulse into `GCVM_L2_CNTL2` before this
+request is sent, and the command processor was idle at that moment. The
+global pulse does not wedge anything. The per VMID request of the invalidate
+engine does.
+
+### What 0.0.60 does about it
+
+* The per VMID request is not sent on this path any more. It stays behind
+  the boot argument `rednavi_navi33_native_gart_flush=1`, which is a
+  diagnostic only. What runs instead is the global invalidation: the
+  `INVALIDATE_ALL_L1_TLBS` and `INVALIDATE_L2_CACHE` bits of
+  `GCVM_L2_CNTL2`, the same bits `gfxhub_v3_0_init_cache_regs()` writes.
+  The register is read back afterwards to see whether the hardware cleared
+  them (`gfxhub_l2cntl2_cleared`), and `gfxhub_flush_mode` says which of
+  the two paths ran.
+* The command processor is no longer a precondition for the RS64 entry
+  points. What is checked instead is that the RLC is still the one that
+  reported `BOOTLOAD_COMPLETE` at checkpoint 4. The status of the command
+  processor is recorded, not waited for: a request written by the driver can
+  leave the command processor busy for good, and a driver that waits for it
+  can block itself.
+* The RS64 entry points are read back before they are written: the program
+  counter start of the PFP, the ME and the MEC, low and high. Linux does
+  not program them in the PSP load path (`gfx_v11_0_cp_resume` skips the
+  microcode load), so the firmware may have done it already. The driver
+  writes them only when all six registers read zero, and
+  `navi33-native-compute:rs64_programmed` says which of the two happened.
+* The compute still stops after the GC, because `mes_step` defaults to 0.
+  This boot starts no MES firmware and sends no dispatch.
+
+### What the third rnsmu=5 boot showed (0.0.60)
+
+The global invalidation does not wedge the hub, and the compute reached the
+RS64 entry points for the first time.
+
+* The global invalidation ran (`gfxhub_flush_mode` 0) and the command
+  processor was idle before it (`CP_STAT` 0) and idle after it
+  (`CP_STAT` 0), for the whole 61 ms the driver waited for the bits. The
+  per VMID request did the opposite: it took the translation unit and never
+  gave it back.
+* The invalidation bits of `GCVM_L2_CNTL2` were **not** cleared by the
+  hardware (`gfxhub_l2cntl2_after` reads 3, `gfxhub_l2cntl2_cleared` is
+  0). They were not cleared by the same pulse that `rn_gfxhub_enable()`
+  writes either, so the bit is not a self-clearing "the invalidation ran"
+  flag on this chip. The queue memory does not need it here: those pages
+  were mapped for the first time and were never accessed, so there is no
+  stale translation to throw away.
+* The compute stopped at step 2 with no error, and the command processor
+  was idle before and after the GC constants were written.
+* **The RS64 entry points were not programmed.** The PFP and the ME program
+  counter read 0, which is the reset default of `CP_PFP_PRGRM_CNTR_START`
+  and `CP_ME_PRGRM_CNTR_START`, and the MEC read `0x800`, which is the
+  reset default of `CP_MEC_RS64_PRGRM_CNTR_START` (the register default in
+  the ASIC headers is `0x00000800`). All three were at their reset value:
+  nothing had programmed them.
+
+Linux answers that last point. `gfx_v11_0_gfx_init` calls
+`gfx_v11_0_config_gfx_rs64()` when the load type is
+`AMDGPU_FW_LOAD_PSP` and `rs64_enable` is set, so in the PSP load path
+**the driver** programs the entry points, not the firmware. The microcode
+load inside `gfx_v11_0_cp_resume` is a different thing and does not run in
+that path.
+
+The guard of 0.0.60 was wrong in two ways: it compared the six registers
+against zero, and the MEC default is `0x800` and not zero, so a card
+without any entry point was taken for one that had them; and it read the
+MEC from instance 0, while Linux writes it to instance 1.
+
+### What 0.0.61 does about it
+
+* The driver programs the entry points, the way Linux does in the PSP load
+  path. `CP_PFP_PRGRM_CNTR_START` gets `(hi << 30) | (lo >> 2)` and
+  `CP_PFP_PRGRM_CNTR_START_HI` gets `hi >> 2`, and the same for the ME
+  and the MEC, followed by the pipe resets of the three processors. The
+  addresses come from the firmware headers the PSP loaded: the PFP, the ME
+  and the MEC all start at `0x7000000003000`.
+* The values are read back before the write and compared against the
+  **reset defaults** of the six registers, not against zero, and the MEC is
+  read from the instance Linux writes it to. `rs64_previously_programmed`
+  says whether the card already held them.
+* After the write the six registers are read back again and compared with
+  the values that were written: `rs64_write_ok`.
+* The command processor is watched for 50 ms once the entry points and the
+  GC constants are in place: `cp_stat_final` and `cp_busy_polls` say
+  whether it started and whether it stayed busy. The GC fault registers are
+  read at that point too, so a processor that faults right away is visible
+  even though the MES is not started.
+* The compute still stops after the GC (`mes_step` defaults to 0), so no
+  MES firmware is started and no dispatch is sent.
+
+### What the fourth rnsmu=5 boot showed (0.0.61)
+
+The driver programmed the entry points, the read back after the write is the
+value that was written, and nothing broke.
+
+* `rs64_previously_programmed` is 0: the card held nothing before.
+* `rs64_programmed` is 1 and `rs64_write_ok` is 1: the six registers read
+  back exactly what was written, so the write landed.
+* The command processor was idle before the write, after the write and at
+  the end of the 50 ms watch (`CP_STAT` 0 in all three, `cp_busy_polls` 0),
+  and the GC fault registers are clear.
+* Checkpoint 4 reproduced, the GFXHUB, the queue memory and the doorbell
+  are unchanged, and the compute stopped at step 2 with no error.
+
+The command processor staying idle is the expected state, not a problem:
+the command processor is started by the RLC and the MES, not by having an
+entry point.
+
+### What 0.0.62 does about it
+
+* The MES is started. `rednavi_navi33_native_mes_step=1` makes the compute
+  step run the first MES checkpoint: the MES area is cleared, the event log
+  is cleared, the scratch address of the log is programmed, both MES pipes
+  are reset, each pipe gets its program counter and both pipes are
+  activated.
+* Both pipes are right for this chip. `amdgpu_discovery.c` sets
+  `enable_mes_kiq` for GC 11.0.2, so Linux resets and activates the KIQ
+  pipe as well, and it takes the program counters from the CP_MES image
+  (firmware type 33) and the CP_MES1 image (type 81), which is what the
+  headers of this project hold.
+* The MES bring-up gets a property of its own, `navi33-native-mes`: the
+  program counter of both pipes and the version each pipe reports say
+  whether the image the PSP loaded is running at all, next to the state
+  the card was in before the MES was touched.
+
+### What the fifth rnsmu=5 boot showed (0.0.62)
+
+The MES is alive. Both of its pipes run an image the PSP loaded, and they
+report different versions, which is what two different images look like.
+
+* `mes_fw_ver0` is `0x01024075` and `mes_fw_ver1` is `0x06034122`:
+  the scheduler image on pipe 0 and the KIQ image on pipe 1, each writing
+  its own version into `CP_MES_GP3_LO`. The version is written by the
+  firmware itself, so the firmware ran.
+* `CP_MES_CNTL` reads `0x0c000000`: `MES_PIPE0_ACTIVE` and
+  `MES_PIPE1_ACTIVE` are set and `MES_HALT` is clear, and the same
+  register read `0x40000000` (the MES halted) before the step. Both pipes
+  were started.
+* The program counter of pipe 0 moved from `0x800` to `0x704c` and the
+  program counter of pipe 1 moved from `0x800` to `0x4f74`, and then
+  both stood still. A program counter that stands still is the state of a
+  firmware that waits for work.
+* No GC fault: the fault status and the fault address are clear.
+* The command processor was idle before the MES start, and the compute
+  stopped at step 2 with no error.
+
+Two numbers in the same boot looked like problems and are not:
+
+* `CP_ME_CNTL` reads `0x01000000`, and bit 24 of that register is
+  `CE_HALT`, the compute engine. Linux does not write that bit either; it
+  is the state the firmware leaves the card in before a compute queue
+  exists. `CP_MEC_RS64_CNTL` reads `0x3c000000`, the value Linux has
+  after its bring-up, and `MEC_HALT` is clear in it.
+* `RLC_CP_SCHEDULERS` reads `0x00003038` before the MES starts, and
+  `0x000030e8` is what the KIQ setting writes into it: the low byte is
+  `(me << 5) | (pipe << 3) | queue` plus `0x80`. The card's value and
+  Linux's value are the same register with the KIQ selected.
+
+### What 0.0.63 does about it
+
+* The KIQ queue is registered. `rednavi_navi33_native_mes_step=2` runs the
+  second MES checkpoint: the RLC is told which queue is the KIQ, the
+  compute MQD is written, the KIQ ring is filled with the NOP `0xffff1000`
+  and the queue is registered through the `CP_HQD` registers. The
+  `RLC_CP_SCHEDULERS` write is the same as Linux's
+  `gfx_v11_0_kiq_setting`, down to the `(me << 5) | (pipe << 3) | queue`
+  and the `| 0x80`.
+* The result is read back. The queue is registered, so the command
+  processor may pick it up on its own: after a short wait the read pointer
+  of the KIQ ring, the active bit of the queue and the program counter of
+  both MES pipes are read again. A read pointer that moved says the ring is
+  being consumed, and a program counter that moved says the firmware is
+  running. `mes_kiq_rptr`, `mes_kiq_active` and `mes_p0_pc_after` and
+  `mes_p1_pc_after` are published.
+
+### What the sixth rnsmu=5 boot showed (0.0.63)
+
+The KIQ queue is registered, and nothing consumed it, which is the right
+state before anything has been submitted to it.
+
+* `mes_kiq_active` is 1: the queue is active.
+* `mes_kiq_doorbell_ctl` is `0x40000060`: the doorbell is enabled and its
+  offset is 24 dwords. That is `AMDGPU_NAVI10_DOORBELL_MES_RING1` (0x0c)
+  doubled, the same value Linux gives the KIQ of the MES pipe, so the queue
+  and the doorbell agree.
+* `mes_kiq_rptr` is 0 and the program counter of both pipes did not move
+  between the start and 50 ms later. Nothing had been submitted to the ring
+  yet, so nothing consumed it.
+
+### What 0.0.64 does about it
+
+* The scheduler is mapped. `rednavi_navi33_native_mes_step=3` runs the
+  third MES checkpoint: the scheduler's MQD is written and a
+  `MAP_QUEUES` packet is submitted to the KIQ ring, with the NOP padding
+  the KIQ ring needs. The result is the active bit of the scheduler queue,
+  the read pointer of the KIQ ring, the HQD the KIQ made of the scheduler's
+  MQD and the program counter of both pipes.
+* The MES event log is read out. The firmware writes into that log ring, so
+  its first sixteen words are published as `mes_log0` to `mes_log15`.
+  When the firmware does not do what it is told, that is where it says why.
+
+### What the seventh rnsmu=5 boot showed (0.0.64)
+
+The `MAP_QUEUES` packet was submitted and the KIQ did not take it. The KIQ
+did not consume anything at all: neither the map nor the ring test.
+
+* `mes_step` is 3, so the third checkpoint ran to its end.
+* `mes_sched_active` is 0: the scheduler queue was not loaded.
+* `mes_kiq_rptr` is 0: the KIQ ring was not consumed. On the 7800 XT the
+  same packet left the read pointer at 8.
+* `mes_ktest0` is `0xca87edead`: the marker the driver wrote into
+  `SCRATCH_REG0` is still there, so the `WRITE_DATA` packet that was to
+  put `0xdeadbeef` into it through the ring did not run.
+* `mes_ktest1` is `0x4f74`, the value the KIQ pipe had before the test:
+  the pipe never left its idle loop.
+* `mes_log0` to `mes_log15` are all 0: the MES event log is empty.
+* No GC fault: `mes_fault_status` is 0.
+
+A packet the firmware had rejected would still have been consumed, and the
+queue would have moved on. Nothing moved at all, which points at the
+doorbell: it is written into the BAR, and the queue never hears of it.
+
+### What 0.0.65 does about it
+
+The doorbell steering entries are written, the way Linux writes them.
+
+* Linux writes the two S2A doorbell entries in `gfx_v11_0_gfx_init`
+  (`nbio_v4_3_gc_doorbell_init`), for every gfx11 chip:
+  `S2A_DOORBELL_ENTRY_0_CTRL` 0x30000007 and `S2A_DOORBELL_ENTRY_3_CTRL`
+  0x3000000d. They are what points the doorbell BAR at the GC. On the
+  7800 XT they read 0 before the driver writes them, so the card does not
+  come up with them, and the Navi32 bring-up had to write them to get a
+  doorbell through. The native Navi33 path enabled the aperture but never
+  wrote the entries: a write into BAR2 stayed in the BAR and no queue was
+  woken.
+* The values before and after the write are published as
+  `navi33-native-doorbell`: `aper_en_before`, `s2a0_before`,
+  `s2a3_before`, `aper_en_after`, `s2a0_after`, `s2a3_after` and
+  `length_kb`.
+* The chain that wakes the KIQ is read from its own ends and published in
+  `navi33-native-mes`: the doorbell word read back from the BAR
+  (`mes_db_readback`), the write pointer of the KIQ queue
+  (`mes_kiq_wptr_lo`), its queue status (`mes_kiq_pq_status`) and the
+  first eight dwords of the KIQ ring (`mes_kiq_ring0` to
+  `mes_kiq_ring7`), which hold the `MAP_QUEUES` packet exactly as the
+  firmware finds it.
+
+### What the eighth rnsmu=5 boot showed (0.0.65)
+
+The doorbell arrived and the KIQ took the packet. The scheduler queue is
+loaded.
+
+* `navi33-native-doorbell`: `aper_en_before`, `s2a0_before` and
+  `s2a3_before` are all 0, so the card comes up with the doorbell
+  steering entries unset, exactly as on the 7800 XT. After the write they
+  read 0x30000007 and 0x3000000d, the values Linux writes.
+* `mes_kiq_rptr` is 256: the KIQ consumed the `MAP_QUEUES` packet and its
+  padding. It was 0 before.
+* `mes_ktest0` is `0xdeadbeef`: the ring test wrote the value into
+  `SCRATCH_REG0` through the KIQ ring, so the marker `0xcafedead` the
+  driver wrote before it is gone.
+* `mes_sched_active` is 1: the scheduler queue is loaded.
+* `mes_kiq_doorbell_ctl` is `0xc0000060`: `DOORBELL_HIT` is set, so the
+  hardware took the doorbell. It was `0x40000060` before.
+* `mes_kiq_pq_status` is 2: `CP_PQ_STATUS.DOORBELL_ENABLE` is set on the
+  KIQ queue.
+* `mes_kiq_ring0` to `mes_kiq_ring7` are the `MAP_QUEUES` packet as it
+  lies in the ring: `0xc005a200` (PACKET3, MAP_QUEUES, five dwords),
+  `0x34080000` (ME 2, engine select 5, one queue), `0x58` (the doorbell
+  offset, 22 dwords), the MQD and write pointer addresses, and the NOP
+  padding. That is the encoding of the `nvd.h` macros bit for bit.
+* `mes_db_readback` is `0xffffffff`: the doorbell aperture reads back as
+  all ones, so the doorbell word cannot be read from the host side.
+* `compute_error` is 0 and `blocker` is 0. `policy_blocker` is 9, the
+  interrupt owner: the policy asks for an owner of the interrupt before
+  a queue may start, and that is the next gate after the MES.
+
+So the cause of the lost `MAP_QUEUES` was that the doorbell BAR was never
+pointed at the GC: the entries that do that were not written, and the card
+does not come up with them.
+
+### What 0.0.66 does about it
+
+The fourth MES checkpoint runs.
+
+* `rednavi_navi33_native_mes_step=4` sends `SET_HW_RESOURCES` and, since
+  the scheduler firmware is 0x475 and not below 0x52,
+  `SET_HW_RESOURCES_1`. Each frame is followed by a
+  `QUERY_SCHEDULER_STATUS` whose fence proves that the scheduler got
+  through it. The frame is the one of `mes_v11_0_set_hw_resources`:
+  the VMID masks 0xff00, the compute, graphics and SDMA queue masks
+  0xc, 0x2 and 0xfc, one aggregated doorbell per priority level, the
+  five GC, MMHUB and OSSSYS register bases, and the event log area.
+* The proof is published: `mes_hw_res_ok`, `mes_ring_fence` (the fence
+  the scheduler wrote), `mes_api_status` and `mes_hw_res1_status`.
+* The HQD the firmware made of the scheduler's MQD is published
+  (`mes_sched_hqd0` to `mes_sched_hqd9`): the queue base, the MQD base,
+  the queue control, the doorbell control, the read and write pointers,
+  the active bit and the two address registers. It says what the
+  firmware understood of the MQD image this driver wrote.
+* When the scheduler does not answer, the state it saw is published as
+  `mes_ring_head0` to `mes_ring_head7`: the first words of the scheduler
+  ring, its read and write pointer words, the fence and the completion
+  word.
+
+### What the ninth rnsmu=5 boot showed (0.0.66)
+
+The scheduler took the hardware resources and answered both frames.
+
+* `mes_hw_res_ok` is 1: `SET_HW_RESOURCES` was accepted.
+* `mes_ring_fence` is 2: the fence of the second frame, the
+  `QUERY_SCHEDULER_STATUS` that follows `SET_HW_RESOURCES_1`, reached its
+  value. The scheduler ran through both frames.
+* `mes_api_status` and `mes_hw_res1_status` are 1: both frames wrote
+  their completion word.
+* `mes_sched_active` is still 1 and `mes_ktest0` is still `0xdeadbeef`:
+  the scheduler queue is loaded and the KIQ ring still works.
+* `mes_sched_hqd0` to `mes_sched_hqd9` are the ten registers of the
+  scheduler queue as the firmware programmed them: the ring base
+  `0xff010000` and its high word `0x7f`, the MQD base `0x222000` (ours),
+  the queue control `0xd82000ac` (queue size 44, read pointer block
+  size 10, unordered dispatch, private state, kernel queue, no read
+  pointer update), the doorbell control `0x60000018` (offset 6 dwords),
+  the read and write pointers 0, the active bit 1, and the two address
+  registers `0x221000` and `0x221008` (ours).
+
+The firmware took the two address words of our MQD and the MQD base, but
+programmed the ring base, the queue size and the doorbell of the queue
+itself. Its ring base is not the one we gave it (our ring is at
+`0x7fff00225000`, so the queue base would be `0x7fff002250`), and it is
+not inside the window our page table maps. Why the firmware puts the
+scheduler queue somewhere else is not known; the frames the driver sends
+are still answered, so the scheduler reads them from the ring we gave it.
+
+* `mes_log0` to `mes_log15` are still 0 and there is no GC fault.
+* `compute_error` and `blocker` are 0, `policy_blocker` is still 9: the
+  interrupt owner. The bring-up policy is a report, and it asks for an
+  owner of the interrupt before a queue may start.
+
+### What 0.0.67 does about it
+
+The fifth MES checkpoint runs: a legacy kernel compute queue is mapped
+through the scheduler.
+
+* `rednavi_navi33_native_mes_step=5` sends `SET_RESOURCES` on the KIQ
+  ring (the queue mask of every queue, as `amdgpu_gfx_mes_enable_kcq`
+  does), the ring test again, and then the `ADD_QUEUE` frame of
+  `mes_v11_0_map_legacy_queue`: the pipe and the queue, the doorbell
+  offset 6 dwords, the MQD and write pointer addresses, the compute queue
+  type and `map_legacy_kq`. The frame is answered with a
+  `QUERY_SCHEDULER_STATUS` whose fence proves it.
+* The ten registers of the queue the scheduler mapped are published
+  (`mes_q_hqd0` to `mes_q_hqd9`), with `mes_q_pipe` and `mes_q_queue`:
+  they say what the firmware made of the MQD of the compute queue, and
+  whether it took our ring base the way it took the two address words of
+  the scheduler's MQD.
+* When the queue is mapped, the dispatch follows: a shader in the
+  workspace, an indirect buffer, and a fence that the GPU has to write.
+  That fence is the last proof checkpoint 5 asks for.
+
+### What 0.0.68 does about it
+
+The tenth rung: the result of the compute leaves the driver and reaches a
+user process.
+
+* The native path allocates a second host buffer next to the queue memory: one
+  page of its own, at GART page 692 (the workspace ends at 691). It is mapped
+  into the VMID 0 page table like the workspace and its PTE is read back
+  before the invalidation that follows, so the hub sees both pages.
+* The dispatch writes into that buffer instead of into a slot of the
+  workspace. What the GPU writes (0x600dc0de) is therefore in a buffer a
+  program can map and read.
+* The user client works on this card now. It did not before: the driver kept
+  the doorbell BAR of the Navi 32 path, which this card does not have, and
+  the buffers of a connection were wired into the Navi 32 GART window (base
+  0x2000000000, page table at VRAM 0x0c100000), which this card does not have
+  either. On Navi 33 a connection has one address space (VMID 0), no
+  per-connection fence, and one memory type that is not a handle:
+  `RN_UC_MEMORY_COMPUTE_OUT`, the buffer the native path computed into.
+  Nothing of the Navi 32 path is called on this card: no GPU VM, no Navi 32
+  GART window, no doorbell keep.
+* `RN_UC_BO_CREATE` is refused on this card (`kIOReturnUnsupported`): a
+  buffer of a connection needs the GART side of the driver, which is the next
+  rung.
+
+What it does not do: it submits nothing from user space and gives a
+connection no buffer of its own. The program reads a buffer the driver owns.
+
+### What the tenth rnsmu=5 boot showed (0.0.68)
+
+The buffer the GPU wrote into is a buffer of its own, and the card filled it:
+`navi33-native-user-buffer` says `mapped = 1`, `verified = 1`,
+`page = 0x2b4` (692, the page after the workspace) and
+`gpu_va = 0x7fff002b4000`, the address in the GART window. The dword in it is
+`0x600dc0de`, the value the shader was told to write; the pre-fill was
+`0xdead0000`, and the dispatch's own fence is still 0xf00df00d with
+`output_before = 0xdead0000` and `fault_status = 0`. So the GPU wrote into
+the user-visible page, and the driver read it back from the same host memory.
+
+The user program could not open the connection, though: `IOServiceOpen`
+answered 0xe00002c7. That is `kIOReturnUnsupported`, and it is what IOKit
+reports when `newUserClient` did not answer with success. The reason is
+`gpuLive`: that flag says the memory hub is on and the GART window is set
+up, and it is set in the Navi 32 path only. On Navi 33 the native path never
+sets it, so the guard at the top of `newUserClient` refused every connection
+before the Navi 33 branch was even reached.
+
+### What 0.0.69 does about it
+
+The guard at the top of `newUserClient` is now the card's own: on Navi 33 a
+connection is refused until the native path is up (`navi33NativeReady`), and
+on Navi 32 nothing changes (`gpuLive` and `doorbellKeep`).
+
+Nothing else of the 0.0.68 boot needed a change: the buffer, its mapping, the
+PTE read back and the value the GPU wrote into it were all as intended.
+
+### What the eleventh rnsmu=5 boot showed (0.0.69)
+
+The connection opens now, and a program reads the GPU's own result out of the
+buffer the driver computed into.
+
+* `tools/native_boot/navi33_uc_read.c` opened the user client, called
+  `RN_UC_INFO` (version 11, `gart_base` 0x7fff00000000, `doorbell_mapped`
+  1, `vmid` 0), mapped the buffer with `RN_UC_MEMORY_COMPUTE_OUT` (4096
+  bytes) and read its first dword: **0x600dc0de**, the value the shader was
+  told to write. The pre-fill was 0xdead0000, so the two cannot be mistaken
+  for each other. The program answered PASS, twice, in two separate processes
+  with two different mappings
+  (`docs/logs/navi33/navi33-uc-read-069.txt`).
+* `navi33-native-user-buffer` says the same from the kernel's side:
+  `mapped = 1`, `verified = 1`, `page = 0x2b4`,
+  `gpu_va = 0x7fff002b4000`, `value = 0x600dc0de`.
+* The dispatch itself is unchanged: `fence = 0xf00df00d`,
+  `fault_status = 0`, `output_before = 0xdead0000`.
+
+So on this card the chain a Mesa backend needs is there end to end: host
+memory a program owns, wired into the GART, written by the GPU, and read back
+by the program. What is not there yet: a buffer of the connection's own (the
+driver owns this one) and a submit from user space.
+
+### What 0.0.70 does about it
+
+The twelfth rung: the buffer is the connection's own, and the program asks for
+the compute.
+
+* The dispatch is now a function of its own (`rn_navi33_run_marker`): the
+  boot path and the user client's request path run the same code, so a buffer
+  of a program goes through exactly what the boot-time buffer went through.
+* A connection can ask for a buffer of its own (`RN_UC_BO_CREATE`). On Navi
+  33 it is wired into the GART window the native path opened, above the pages
+  the native path owns (the first is page 693), and its PTE is read back
+  before it is handed out. The pages are new to the hub, so they need no
+  invalidation, the same reason the queue memory needs none.
+* `RN_UC_NATIVE_COMPUTE` runs the diagnostic dispatch into that buffer and
+  waits for the GPU's fence: the answer is the value, the value before it,
+  the fence, how often the fence was read and where the GPU wrote.
+* The program (`tools/native_boot/navi33_uc_read.c own`) asks for a buffer,
+  asks for the compute, maps the buffer and reads it.
+
+What it still does not do: the program does not build the command buffer
+itself. The driver still builds the shader and the indirect buffer, so the
+program cannot yet choose what the GPU computes.
+
+### What the twelfth rnsmu=5 boot showed (0.0.70)
+
+The buffer is the connection's own now, and the program asks for the compute.
+
+* `RN_UC_BO_CREATE` answered a buffer of the connection: handle 1, `gpu_va`
+  0x7fff002b6000, 4096 bytes. The page is 0x2b6 (694), the one after the
+  native output buffer (692) and the first the allocator hands out. The next
+  run of the same program got 0x7fff002b7000 and the one after that
+  0x7fff002b8000: the addresses are never reused (docs/COMPAT.md on
+  remapping).
+* `RN_UC_NATIVE_COMPUTE` answered `status 0`, `value 0x600dc0de`,
+  `value_before 0xdead0000`, `fence 0xf00df00d`, `submit_rc 0`,
+  `polls 2`: the driver ran the same dispatch as the boot, on the queue the
+  native path mapped, into the buffer of the program.
+* The program mapped its own buffer and read 0x600dc0de out of it. PASS.
+* The boot-time buffer is unchanged: `navi33-native-user-buffer` says
+  `verified = 1`, `value = 0x600dc0de`.
+
+So the queue is not one-shot: the same compute queue took a second and a
+third dispatch, each into a different buffer, and each wrote the value the
+driver asked for.
+
+The program found one thing on the way, and it was in the program: the first
+run reported FAIL although the value was right, because its helper returned 0
+for success and the caller read 0 as failure. The kext and the card were
+never in question.
+
+### What 0.0.71 does about it
+
+The thirteenth rung: the program builds the command buffer itself.
+
+* A program has to know where the compute state registers are on this card,
+  and that is a property of the chip, not of the driver. `RN_UC_COMPUTE_CAPS`
+  (new in UAPI version 12) answers with the six addresses a `SET_SH_REG`
+  packet names for a compute state (`pgm_lo`, `pgm_rsrc1`, `pgm_rsrc3`,
+  `start_x`, `num_workgroups_x`, `resource_limits`) and the base of the GC
+  segment. The driver takes them from `rn_compute_state_addresses()`, the
+  same function its own dispatch uses, so the two cannot drift apart.
+* The program writes the GFX11 shader (the same diagnostic shader the driver
+  used, 11 dwords) and the PM4 that sets the state and dispatches (34 dwords)
+  into a buffer of its own, and hands the address of that buffer to
+  `RN_UC_SUBMIT`. Nothing of the command buffer is built by the driver
+  any more: the program chooses the shader, the address it writes to and the
+  workgroup count.
+* On Navi 33 a submitted command buffer has to lie inside one of the
+  connection's own GART buffers (`inGartBuffer`), not in a mapped address
+  space: this card has one address space (VMID 0) and no per-connection
+  mapping. On Navi 32 the same check is `inMap`.
+* The submit goes to the compute queue the native path mapped, with the same
+  packets the driver uses: the indirect buffer, then `RELEASE_MEM` of the
+  sequence number. The fence page of the connection is a buffer of the
+  connection's own on Navi 33 (on Navi 32 it is a buffer in the GPU VM), so
+  the GPU can write the sequence number into it.
+* The program (`tools/native_boot/navi33_uc_submit.c`) asks for the caps,
+  asks for a buffer, maps it, writes the shader and the command buffer into
+  it, submits it, waits for the fence and reads the result.
+
+What it still does not do: the shader is a fixed one, there is no assembler
+on this machine, the dispatch is one workgroup of one lane, and there is no
+command buffer parser, no queue scheduler and no more than one buffer in
+flight.
+
+One hazard to close in a later rung: the watchdog of `RN_UC_WAIT_SEQ` calls
+the **Navi 32** queue reset (`resetQueue`, which drives the Navi 32 SDMA
+queue) when the fence has not moved for `rednavi_hang_ms`. On this card the
+compute queue belongs to the MES, and that reset is not the right thing to
+run here. The program of this rung waits 2000 ms and the default hang time is
+8000 ms, so the watchdog cannot fire; a program that waits longer than
+`rednavi_hang_ms` would reach it. The gate belongs there before a program
+that waits long is written.
+
+### What the thirteenth rnsmu=5 boot showed (0.0.71)
+
+The program builds the command buffer itself, and the GPU runs it.
+
+* The boot is the usual one: `navi33-native-compute` says `verified = 1`,
+  `output = 0x600dc0de`, `output_before = 0xdead0000`,
+  `fence = 0xf00df00d`, `q_active = 1`, `add_queue_ok = 1`,
+  `mes_step = 5`, `submit_rc = 0`, `fault_status = 0`, and
+  `policy_blocker = 9` (the interrupt owner is still missing).
+* The driver answered `RN_UC_COMPUTE_CAPS` with the compute state of this
+  card: `pgm_lo 0x0000020c`, `pgm_rsrc1 0x00000212`,
+  `pgm_rsrc3 0x00000228`, `start_x 0x00000204`,
+  `num_workgroups_x 0x00000207`, `resource_limits 0x00000215`,
+  `gc_base 0x00001260`. The program needed no register map of its own.
+* The program asked for a buffer (handle 1, `gpu_va 0x7fff002b6000`, 4096
+  bytes), mapped it, wrote the GFX11 shader (11 dwords at offset 0x400) and
+  the PM4 (34 dwords at offset 0) into it, and gave the driver the address of
+  the command buffer. The result was to be at offset 0x300, the address the
+  program put into the shader itself.
+* `RN_UC_SUBMIT` took the buffer and answered seq 1; `RN_UC_WAIT_SEQ`
+  answered `reached 1`, `status 0`.
+* The program's own buffer holds **0x600dc0de** at the offset it chose. The
+  GPU ran the command buffer the program built. PASS
+  (`docs/logs/navi33/navi33-uc-submit-071.txt`).
+* The queue is not one-shot: the program ran six times in this boot, each
+  time with its own page (0x7fff002b6000, 0x7fff002bb000, 0x7fff002bd000,
+  0x7fff002bf000, 0x7fff002c1000, 0x7fff002c3000), each one a PASS. The
+  addresses are never reused, and each connection starts its own sequence
+  numbers at 1.
+* The older paths are unchanged: `navi33_uc_read` still reads 0x600dc0de
+  from the native output buffer, `navi33_uc_read own` still has the driver
+  compute into a buffer of its own. Both PASS.
+
+So the chain a Mesa backend needs is complete up to the shader: a program can
+ask the driver where the compute state is, build a command buffer in its own
+memory, submit it to the compute queue and wait for the GPU's fence. What is
+not there yet: a shader of the program's own (the one in the program is the
+diagnostic one; this machine has no GFX11 assembler), more than one workgroup
+of one lane, more than one buffer in flight, and the interrupt owner
+(`policy_blocker = 9`).
+
+### What 0.0.72 does about it
+
+The fourteenth rung: a queue that stops making progress must not be reset
+with the Navi 32 reset on this card.
+
+* The reset the driver has (`RedNaviProbe::resetQueue`) drives the Navi 32
+  SDMA queue. On Navi 33 the compute queue belongs to the MES and that reset
+  does not exist on the card: running it there would touch registers the
+  firmware owns.
+* The decision is pure policy in a new header,
+  `RedNavi/rn_queue_hang_policy.h`: `inspect()` says what may be done on a
+  card, `lostRange()` says which sequence numbers did not run, and
+  `countLost()` says how many. The header has no driver dependency, and the
+  kernel only applies what it decides.
+* Two call sites were open:
+  * The watchdog of `RN_UC_WAIT_SEQ`: when the fence has not moved for
+    `rednavi_hang_ms` the queue is stuck. On Navi 33 the reset is not run.
+    The work that was queued is reported as lost instead: the fence of the
+    connection moves to the last number it submitted and the numbers in
+    between are marked lost, so a program that waits is told
+    `RN_UC_SEQ_LOST` (the work did not run) instead of waiting for ever.
+  * `RN_UC_QUEUE_RESET`, which a client may ask for at any time: on Navi 33
+    it is refused with `RN_UC_RESET_UNSUPPORTED` (0xfe) and nothing is
+    touched.
+* The counters are a property, `navi33-queue-stall` (`stalls`, `lost`,
+  `seq`, `reset`, `refused_resets`), because IOLog does not always reach
+  the log and a stall that cannot be seen cannot be diagnosed.
+* The UAPI version is 13: a method can now answer that there is no reset on
+  this card.
+
+What it still does not do: there is no reset for the MES queue at all. A
+queue that is stuck on this card stays stuck until the next boot, and only
+the connections that wait learn that their work was lost. A reset for the MES
+queue (re-running `MAP_QUEUES` and the ring setup) is a later rung.
+
+The tests:
+
+* `tests/host/rn_queue_hang_policy_test.cpp`: the policy (Navi 32 may
+  reset, Navi 33 may not) and the arithmetic of the lost range (the compute
+  ring, the graphics ring with its bit 31, the empty range and the wrap at
+  2^31).
+* `tests/host/navi33_queue_hang_gate_test.py`: the kernel consults the
+  policy, the reset call sits behind the decision that allows it, the Navi 33
+  branch of the watchdog does not call it, and the explicit reset is refused
+  before the reset it keeps away from.
+
+### What the fourteenth rnsmu=5 boot showed (0.0.72)
+
+A queue that stops making progress is not reset with the Navi 32 reset on
+this card.
+
+* The boot is the usual one: `navi33-native-compute` says `verified = 1`,
+  `output = 0x600dc0de`, `fence = 0xf00df00d`, `q_active = 1`,
+  `add_queue_ok = 1`, `mes_step = 5`, `policy_blocker = 9`.
+* The new property is there at boot: `navi33-queue-stall` says
+  `stalls = 0`, `lost = 0`, `seq = 0`, `reset = 0`,
+  `refused_resets = 0`.
+* The refusal is real. `tools/native_boot/navi33_uc_reset.c` asked the
+  driver to reset the compute queue and got `status 254 (0xfe)`
+  (`RN_UC_RESET_UNSUPPORTED`), `resets 0`, `lost 1..0`: nothing was
+  reset and nothing was touched. The property counted it:
+  `refused_resets = 1`
+  (`docs/logs/navi33/navi33-uc-reset-072.txt`).
+* The three older paths are unchanged: `navi33_uc_submit` still has the GPU
+  run the command buffer the program built (0x600dc0de in its own buffer),
+  `navi33_uc_read` still reads the marker out of the native output buffer,
+  `navi33_uc_read own` still has the driver compute into a buffer of its
+  own. All PASS, and the driver reports version 13.
+
+What is **not** proven on the card is the watchdog branch itself: a queue that
+stops making progress cannot be produced on purpose without hanging the card,
+so the branch that reports the work as lost is covered by the host test of the
+policy and by the source audit, not by a run on the card.
+
+### What 0.0.73 does about it
+
+The fifteenth rung: the queue of this card has a reset of its own.
+
+* The Navi 32 reset drives the Navi 32 SDMA queue and does not exist on this
+  card. The Navi 33 queue belongs to the MES, and the MES has an API for
+  exactly this: the scheduler takes a queue away (`MES_SCH_API_REMOVE_QUEUE`,
+  what `amdgpu_mes_stop_queue` sends) and maps it again
+  (`MES_SCH_API_ADD_QUEUE`).
+* `rn_navi33_mes_reset()` (in `RedNavi/gfx11.cpp`) replays the mapping of
+  the bring-up without the rest of the bring-up:
+  1. the scheduler is asked to take the queue away (`REMOVE_QUEUE`, with
+     `unmap_legacy_queue`),
+  2. the MQD is written again. The same write empties the software ring and
+     puts its two pointers back to zero (`writeComputeMqdImage`), so the
+     queue ends up exactly as it was after the bring-up. Without that the GPU
+     would run the packets of the round before again, because the ring starts
+     at zero,
+  3. the KIQ is told about the queues again (`SET_RESOURCES` on the KIQ
+     ring, as `amdgpu_gfx_mes_enable_kcq` does before it maps the legacy
+     queue),
+  4. the queue is mapped again (`ADD_QUEUE`, with the MQD and the write
+     pointer of the queue),
+  5. the HQD that carries the queue is looked for again, because the
+     scheduler may have picked another one.
+* The policy (`RedNavi/rn_queue_hang_policy.h`) grew a third action:
+  `ResetMesQueue`. On Navi 33 the watchdog of `RN_UC_WAIT_SEQ` and the
+  explicit `RN_UC_QUEUE_RESET` now do this instead of refusing.
+* The work that was queued when the queue was reset did not run, so the
+  numbers between the fence and the last submitted one are marked lost and
+  the fence of the connection moves to the last submitted number, exactly as
+  the Navi 32 reset does it for every connection.
+* The counters of the resets are in the property `navi33-queue-stall`
+  (`mes_resets`).
+
+What it still does not do: it cannot recover a queue that is stuck in the
+hardware. The scheduler is asked to take the queue away, and if it does not
+answer, the reset fails (`RN_NAVI33_COMPUTE_REMOVE_FAILED`) and the work is
+reported as lost. A queue that hangs in the GPU's own machinery is still a
+card that has to be rebooted.
+
+The tests:
+
+* `tests/host/navi33_mes_reset_test.cpp`: the actual driver, compiled into
+  the test, is reset against a host-backed workspace. The test checks the
+  frames the driver sends (the opcode, the queue, the doorbell, the MQD and
+  the write pointer), the state of the ring afterwards (empty, both pointers
+  at zero, the MQD written), that the HQD is found again, and the two failure
+  paths: a scheduler that does not answer (the reset fails and the queue is
+  left untouched) and a card that is not a Navi 33.
+* `tests/host/rn_queue_hang_policy_test.cpp`: the policy of the three
+  actions and the arithmetic of the lost range.
+* `tests/host/navi33_queue_hang_gate_test.py`: the kernel consults the
+  policy, and the Navi 33 branches call the MES reset and not the Navi 32 one.
+
+### What the fifteenth rnsmu=5 boot showed (0.0.73)
+
+The queue of this card has a reset of its own, and the queue works again
+after it.
+
+* The boot is the usual one: `navi33-native-compute` says `verified = 1`,
+  `output = 0x600dc0de`, `fence = 0xf00df00d`, `q_active = 1`,
+  `add_queue_ok = 1`, `mes_step = 5`, `submit_rc = 0`,
+  `fault_status = 0`, `policy_blocker = 9`.
+* `tools/native_boot/navi33_uc_reset.c` ran a command buffer, asked for the
+  reset and ran another one:
+  * before the reset: the program built a command buffer, the GPU ran it, the
+    program's own buffer holds **0x600dc0de**,
+  * the reset: `status 0` (`rn_uc_reset_result.status` is 0 when the queue
+    was reset and mapped again), `resets 1`, `lost 2..1` (nothing was in
+    flight: the range is empty),
+  * after the reset: the program built a second command buffer, the GPU ran
+    it again, **0x600dc0de**.
+  The card did not hang: the scheduler took the queue away and mapped it
+  again.
+* The reset is repeatable: a second `navi33_uc_reset` answered `status 0`
+  again (`resets 2`) and the queue ran the work after it as well. The
+  property counted both: `navi33-queue-stall` says `mes_resets 0x1` after
+  the first and `mes_resets 0x2` after the second, with `stalls = 0` and
+  `lost = 0`.
+* The three older paths are unchanged: `navi33_uc_submit`,
+  `navi33_uc_read` and `navi33_uc_read own` all PASS
+  (`docs/logs/navi33/navi33-mes-reset-073.txt`).
+
+What is **not** proven on the card: the watchdog branch. A queue that stops
+making progress cannot be produced on purpose without hanging the card, so
+the branch that resets it is covered by the host test of the actual driver and
+by the source audit, not by a run on the card. And a queue that is stuck in
+the GPU's own machinery is still a card that has to be rebooted: the reset
+asks the scheduler to take the queue away, and it cannot make the firmware
+forget a queue that has hung.
+
+### What 0.0.75 does about it
+
+The sixteenth rung: the fence of the queue is announced by the card, not by a
+poll.
+
+0.0.74 tried this and the owner never came up. The reason was in the driver,
+not in the card: the setup asked the policy whether it might own the
+interrupt *before* the ring of the interrupt handler existed, and the policy
+rightly said no, so the setup stopped before it touched the card at all. The
+property `navi33-irq` was never published, which is what the boot showed.
+The platform was never asked for an interrupt source either, so 0.0.74
+cannot say whether macOS offers one for this card at all.
+
+0.0.75 fixes the order and makes the setup report what it did:
+
+* The policy is a state machine now (`RedNavi/navi33_irq_owner.h`): it says
+  which step comes next — map the ring, look for a source, program the
+  hardware — and the driver walks those steps in that order. The driver
+  cannot ask a question that the policy answers from a state which does not
+  exist yet.
+* Owning the interrupt and the delivery of the interrupt are two things now.
+  The driver owns the interrupt when the ring of the interrupt handler is
+  programmed and the pipe raises the end-of-pipe interrupt: the card writes
+  its entries into host memory and the driver reads them there. The
+  platform delivers the interrupt when macOS gives the card an interrupt
+  source. A card without a source is still owned; the wait then ends on the
+  entries the card wrote.
+* The three things Linux does, in the same order:
+  1. the ring of the interrupt handler of the OSSSYS block is programmed
+     (`ih_v6_0_enable_ring`: the ring in the address space of the card, the
+     write pointer written back to memory, the read pointer re-armed),
+  2. the interrupt is enabled in the pipe (`CP_ME1_PIPE0_INT_CNTL`,
+     `TIME_STAMP_INT_ENABLE` and `GENERIC0_INT_ENABLE`, the two bits
+     Linux sets in `gfx_v11_0_set_compute_eop_interrupt_state`),
+  3. an interrupt source is attached to the card, when the platform has one.
+* Two deviations from Linux, both written down in the code: the dummy read
+  of the NBIO is switched off (this driver has no dummy page for it; Linux
+  reads one when the interrupt is not message-signalled), and the read
+  pointer always re-arms the interrupt (this driver has no doorbell for the
+  read pointer; Linux rings one).
+* The entries arrive as the client `GRBM_CP` (0x14) with the source
+  `CP_EOP_INTERRUPT` (181), the pair Linux names in
+  `soc15_ih_clientid.h` and `irqsrcs_gfx_11_0_0.h`. The entry is 32
+  bytes: the client, the source and the ring of the interrupt in the first
+  word, the timestamp in the next three, and the doorbell offset of the
+  queue in the fifth (`amdgpu_ih_decode_iv_helper`).
+* The ring is in the GART window, so the card writes its entries into host
+  memory and the driver reads them through its own mapping. The ring and
+  the word the card writes the write pointer back to are two pages of that
+  window: the word must not lie in the ring, because the card writes the
+  entries over it. The queue
+  already carried an EOP buffer (the MQD has `cp_hqd_eop_base_addr` and
+  `cp_hqd_eop_control`), so the card had somewhere to write the end of the
+  pipe all along.
+* The wait of `RN_UC_WAIT_SEQ` ends on the interrupt: it watches the entries
+  the card wrote into the ring of the interrupt handler (the hardware
+  interrupt) and, when the platform delivers one, the interrupt the
+  platform delivered. The fence word is read to confirm it, and every
+  10 ms as the fallback for an interrupt that does not come, so a lost
+  interrupt cannot hang a program. The answer carries `served_by_irq`.
+* Everything is opt-in: boot-argument `rednavi_navi33_irq=1`. Without it
+  the boot is exactly the boot of 0.0.73: this card is the only display of
+  the machine, and a mistake in the interrupt registers is a black screen.
+* The telemetry is in the property `navi33-irq`, and it is published
+  whatever the setup does: `reason` (why the owner is where it is), `step`
+  (the step that was reached), `platform` (1 when the platform delivers the
+  interrupt), `source_index` and `source_type` (the source of the card the
+  driver attached to), `type0` … `type7` (what the platform offers for the
+  eight sources of the card, `0xffffffff` when it offers none), and the
+  counters `owner_up`, `interrupts` (the interrupts the platform
+  delivered), `ring_entries` (the entries the card wrote, whoever read
+  them), `eop`, `last_client`, `last_src`, `last_ring_id`, `last_data0`,
+  `waits_by_irq`, `waits_total`, `ih_rb_cntl` and `me_int_cntl`. The
+  difference between `interrupts` and `ring_entries` says whether the card
+  raised the interrupt and the platform did not deliver it, or the card did
+  not raise one at all.
+* The user client has a new method, `RN_UC_IRQ_STATE`, that answers the
+  same counters to a program, and `tools/native_boot/navi33_uc_irq.c`
+  prints the property of the owner as well, so that one run says why the
+  owner is where it is.
+
+What the card says (boot of 2026-11-14, 09:08, kext 0.0.75):
+
+* The owner is up: `owner_up 1`, `reason 0` (ready), `step 4` (done), and
+  `policy_blocker` fell from 9 to **0** — the gate that was closed is open.
+  The registers are the ones Linux writes, word for word: `ih_rb_cntl`
+  `0x40330115` (the ring on, the interrupts on, the write pointer written
+  back, the read pointer re-armed, the ring in the address space of the
+  card, 4 KB) and `me_int_cntl` `0x84000000` (both bits of
+  `CP_ME1_PIPE0_INT_CNTL`).
+* macOS gives the card a **message-signalled interrupt**: the source 1 with
+  the type `0x10000` (`kIOInterruptTypePCIMessaged`); the source 0 is a
+  pin (`0x1`) and the sources 2 to 7 do not exist. The driver attached to
+  the message-signalled one and the platform delivers it.
+* The card writes real entries into the ring and the platform delivers them:
+  28 entries and 28 interrupts after two submissions, none lost
+  (`overflow 0`). The IH ring and the platform delivery **work**.
+* But the entries are not the end-of-pipe interrupt of the compute queue:
+  the client is `0x12` (the virtual memory controller) and the source is
+  `0`, never `0x14` (the command processor) with `181`. So `eop` stays 0 and
+  the wait is never ended by an interrupt (`waits_by_irq 0`): it ends on the
+  fence word, as it did before.
+* The interrupts come with the work, not with the queue: nothing arrives
+  while the card is idle, 33 entries arrive with one submission, and the
+  wait itself sees none of them (the count does not change while the wait
+  runs).
+* The queue is on the pipe the driver enabled: `mes_q_pipe 0` and
+  `mes_q_queue 0`, and the MQD carries the end-of-pipe buffer of Linux
+  (`cp_hqd_eop_base_addr` and `cp_hqd_eop_control` with `EOP_SIZE 8`, the
+  2048 bytes of the buffer Linux uses).
+
+So the chain *card → interrupt handler ring → platform* is proven, and what
+is missing is the last step: the card does not raise the end-of-pipe
+interrupt of the compute queue.
+
+> The hypothesis this paragraph carried — that the dispatch has to be the
+> newer one (`PKT3_COMPUTE_DISPATCH`, which carries the address of the
+> end-of-pipe buffer) — is **wrong**, and 0.0.77 says why. The packet table
+> of gfx11 has no `COMPUTE_DISPATCH` at all: from gfx10 on, a computation
+> goes out as `DISPATCH_DIRECT`, and the packet this driver sends matches
+> `gfx_v11_0_ring_emit_fence` word for word. What the queue was missing is
+> the machinery that lets the card end the job with a timestamp, not a
+> different packet. Before changing the dispatch of a path that works, 0.0.76
+> measures what the card wrote:
+
+### What 0.0.76 does about it
+
+The seventeenth rung: no behaviour changes, only the two measurements that
+say whether the card ever wrote an end-of-pipe timestamp.
+
+* The raw words of the first entry the card wrote (`ent0` … `ent7`): the
+  client, the source and the ring of the interrupt, the timestamp and the
+  data of the source, exactly as the card put them there.
+* The end-of-pipe buffer of the compute queue (`eop_buf0` … `eop_buf3`) and
+  the end-of-pipe write pointer of the queue (`eop_wptr`, `eop_rptr`): the
+  CP puts the timestamp of every finished job into that buffer. When the
+  buffer stays empty, the fetcher that fills it never ran, and no interrupt
+  can come from it — 0.0.77 says which fetcher.
+* How many entries came from which client (`cli_gfx`, `cli_vmc`, `cli_cp`,
+  `cli_other`), and when the last entry arrived (`entry_ms`) against the
+  moment the last wait saw the fence (`wait_ms`).
+
+The rest of 0.0.75 stands: the owner is up, the interrupt handler ring is
+programmed the way Linux programs it, and the platform delivers the
+interrupts of the card.
+
+* `tests/host/navi33_irq_owner_test.cpp`: the actual driver, compiled into
+  the test, programs the interrupt owner against a register file. The test
+  checks the registers of the ring (enabled, the interrupts on, the write
+  pointer written back, the read pointer re-armed, the size of the ring), the
+  routing registers of the NBIO, the two bits in `CP_ME1_PIPE0_INT_CNTL`,
+  and the entries the card writes: the client, the source, the doorbell
+  offset, the acknowledgement of the read pointer, the overflow of the ring,
+  and the two refusals (a card that is not a Navi 33, a ring that is not a
+  power of two).
+* `tests/host/navi33_irq_owner_policy_test.cpp`: the policy of the owner —
+  the order of the steps, who may own the interrupt, what the platform
+  offers and which source the driver takes — and of the wait (poll or
+  interrupt, the ring or the platform).
+* `tests/host/navi33_irq_gate_test.py`: the default boot path does not
+  touch the interrupt registers, the setup follows the policy and nothing
+  else, a card without an interrupt source does not stop the owner, the
+  telemetry is published on every way out, and the wait consults the
+  policy.
+
+What is **not** proven on the card: 0.0.75 has not run on the card yet.
+The order of the setup is proven by the host tests and by the source audit,
+the registers are the ones Linux writes, but whether the card writes its
+entries into the ring of the interrupt handler on this machine, and whether
+macOS gives the card an interrupt source at all, is what the next boot
+answers.
+
+### What 0.0.77 does about it
+
+The eighteenth rung: the end-of-pipe machinery of the compute queue.
+
+The card raises the end-of-pipe interrupt of the compute pipe (the client of
+the command processor, source 181) when the queue has finished a job. Two
+things have to be in place for that, and 0.0.76 showed that neither was:
+a buffer the queue writes its end-of-pipe entries to, and the fetcher that
+writes them.
+
+Linux gives every queue a buffer of its own, 2048 bytes in the GTT domain
+(`mes_v11_0_allocate_eop_buf`), and it starts the fetcher when it loads the
+queue: "Start the EOP fetcher" in `amdgpu_amdkfd_gfx_v11.c`, the bit
+`INIT_FETCHER` (31) of `CP_HQD_EOP_RPTR`. This driver never started it.
+The seventeenth boot measured that: the write pointer of the buffer stayed
+where the reset left it (`CP_HQD_EOP_WPTR` = 0x01FF8008, with `EOP_EMPTY`
+set) and the register of the read pointer (`CP_HQD_EOP_RPTR` = 0x40000008)
+had bit 31 clear.
+
+0.0.77 does what Linux does:
+
+* The buffer is a page of its own in the GART window, like the ring of the
+  interrupt handler. It is **not** the region at +0x4000 of the workspace of
+  the firmware: that region holds structures of the firmware (the words
+  there are not a valid packet of gfx11 either), and the card would write
+  over them.
+* The address of the buffer, the size of the entries (`CP_HQD_EOP_CONTROL`,
+  `EOP_SIZE` = 8 for 2048 bytes) and the state of the fetcher go into the
+  queue context (the words 165 to 168 of `v11_compute_mqd`), so that the
+  firmware loads a queue whose machinery is armed, and into the registers of
+  the queue itself.
+* The fetcher starts with the bit `INIT_FETCHER` of `CP_HQD_EOP_RPTR`; the
+  read pointer of the queue stays where it is.
+
+The telemetry says what the card did with it: `eop_armed` (the driver armed
+the machinery), `eop_base_lo` and `eop_base_hi` (the address of the
+buffer), `eop_control` (the size of the entries) and `eop_fetch` (the
+register of the read pointer, with the bit that starts the fetcher), next to
+`eop_wptr`, `eop_rptr` and the first words of the buffer.
+
+What the boot has to show: an entry of the client 0x14 with the source 181
+among the entries of the ring of the interrupt handler (`cli_cp` grows), the
+write pointer of the buffer moves off its reset value, and the wait for a
+fence ends on the interrupt.
+
+`tests/host/navi33_irq_eop_test.cpp`: the fields of the registers of the
+end-of-pipe machinery — the size of the buffer in the control register, the
+bit that starts the fetcher, the read pointer that stays, the empty flag and
+the counters of the write pointer.
+
+### What the eighteenth rnsmu=5 boot showed (0.0.77)
+
+The card took the end-of-pipe machinery and used it.
+
+* The write pointer of the buffer of the queue moved off the value the reset
+  left it at (`CP_HQD_EOP_WPTR` 0x01FF8008 → 0x01FF8010) and the flag that
+  says the buffer is empty cleared: the command processor wrote one entry,
+  the timestamp of the job that finished. **The fetcher works.**
+* The end-of-pipe interrupt still did not come: no entry of the client 0x14
+  with the source 181 among the entries of the ring of the interrupt handler
+  (`cli_cp` 0), and the wait still ended on the fence word (`waits_by_irq`
+  0).
+* The entries the card did write are faults of the virtual memory: the
+  client 0x12 with the source 0 is `UTCL2_FAULT` in the source id table of
+  gfx11. They come with the work, and the address of the fault says which
+  page the card could not reach.
+
+The telemetry of that boot was wrong about the machinery:
+`rn_navi33_irq_owner_enable` clears the whole result it is given, and it
+ran after the arming, so the state of the end-of-pipe buffer was published
+as zero. 0.0.78 fixes that and measures the rest.
+
+### What 0.0.78 does about it
+
+The nineteenth rung: no change to the card, only the measurements that say
+where the end-of-pipe interrupt is lost.
+
+* The order of the setup is fixed: the ring and the interrupt of the pipe
+  first, the end-of-pipe machinery after them, because
+  `rn_navi33_irq_owner_enable` clears the result it is given. The state of
+  the machinery survives in the telemetry (`eop_armed`, `eop_base_lo`,
+  `eop_base_hi`, `eop_control`, `eop_fetch`).
+* The words of the buffer of the queue (`eop_buf0` … `eop_buf7`): the first
+  entry lands at the dword the write pointer started at, which is 8. The
+  words say whether the timestamp of the job is in the buffer of the driver
+  or somewhere else.
+* The register of the events the queue counts (`CP_HQD_EOP_EVENTS`) and the
+  register of the interrupt of the pipe (`CP_ME1_PIPE0_INT_CNTL`), read
+  again after the work: the first says which events raise the interrupt, the
+  second whether the pipe still has the timestamp interrupt on.
+* The last fault of the memory controller (`fault_status`,
+  `fault_addr_lo`, `fault_addr_hi`): the address of the fault says which
+  page the card could not reach.
+
+`tests/host/navi33_irq_eop_mask_test.py`: the constants the driver uses for
+the fields of the end-of-pipe registers must be the ones of the chip's own
+header (`CP_HQD_EOP_RPTR__INIT_FETCHER_MASK` and the rest).
+
+### What the nineteenth rnsmu=5 boot showed (0.0.78)
+
+The card kept the machinery of the queue, and the interrupt still did not
+come.
+
+* The machinery was armed and it stayed armed (`eop_armed` 1), the buffer of
+  the driver was a page of its own (`eop_base_lo` 0xFF0002B70, `eop_base_hi`
+  127), and the control register carried the size of the buffer (`eop_control`
+  8, `CP_HQD_EOP_SIZE` for 2048 bytes).
+* The pipe still had the timestamp interrupt on (`eop_me_int` 0x84000000, the
+  same value Linux writes: `TIME_STAMP_INT_ENABLE` and
+  `GENERIC0_INT_ENABLE`).
+* The write pointer of the buffer moved again (0x01FF8008 → 0x01FF8010): the
+  command processor wrote one more entry. The events the queue counts stayed
+  at zero (`eop_events` 0).
+* The first eight words of the buffer were all zero. **The timestamp of the
+  job is not in the buffer of the driver** — at least not in the words the
+  telemetry looked at, and the write pointer said the entry lands at the
+  dword 8, which the telemetry did not read.
+* No entry of the client 0x14 with the source 181, no interrupt of the
+  platform, and the wait ended on the fence word again.
+
+The read of the buffer was the weak point: the entry lands at the dword the
+write pointer started at, which is 8, and only the words 0 to 7 were read.
+
+### What 0.0.79 does about it
+
+The root cause is in the packet that writes the fence, and the Linux sources
+say so.
+
+Linux asks for the interrupt in every driver fence: `amdgpu_fence.c` emits
+it with `flags | AMDGPU_FENCE_FLAG_INT`, and `gfx_v11_0_ring_emit_fence`
+puts that into the packet as `INT_SEL 2`, "send interrupt after write
+confirm" (`cp_pm4_table_data_gfx11.json`). The card then raises the
+end-of-pipe interrupt of the pipe, and the entry lands in the ring of the
+interrupt handler, where `gfx_v11_0_eop_irq` turns it into a fence.
+
+This driver sent the same packet with `INT_SEL 0`: the fence word was
+written, and no interrupt was ever asked for. The card could not raise an
+interrupt that nothing requested. Everything else was in place: the ring of
+the interrupt handler, the interrupt of the pipe, the fetcher of the buffer.
+
+So the twentieth rung changes one thing: the fence of a job on the compute
+queue asks for the interrupt, and only when the driver owns it.
+
+* `RedNavi/navi33_irq_owner.h` decides it, as pure policy:
+  `releaseMemIntSel(ownerUp)` is 2 when the driver owns the interrupt and 0
+  when it does not. A boot without `rednavi_navi33_irq=1` sends the old
+  packet and behaves as it did before.
+* `RedNavi/gfx11.cpp` applies it: the word of the packet that carries
+  `DATA_SEL` and `INT_SEL` is `(1u << 29) | (releaseMemIntSel(...) << 24)`.
+  The flag that says the driver owns the interrupt follows the hardware: it is
+  cleared when the owner is programmed and set when the machinery of the
+  queue is armed, so a fence never asks for an interrupt that nobody reads.
+* The measurements of 0.0.78 are corrected and extended: the words 8 to 15 of
+  the buffer of the queue (`eop_buf8` … `eop_buf15`), where the entry
+  lands, and the registers of the queue read again (`eop_hw_base_lo`,
+  `eop_hw_base_hi`, `eop_hw_control`), which say whether the firmware
+  changed the address of the buffer behind the back of the driver.
+
+The next boot answers two things: whether the card writes the entry of the
+job into the buffer of the driver, and whether the entry of the client 0x14
+with the source 181 arrives at all.
+
+### What the twentieth rnsmu=5 boot showed (0.0.79)
+
+The card raised the end-of-pipe interrupt of the compute pipe, and the wait
+for the fence ended on it.
+
+* The entry of the interrupt arrived: the client 0x14 (GRBM_CP) with the
+  source 181 (CP_EOP_INTERRUPT) is the last entry the card wrote
+  (`last_client` 0x14, `last_src` 181), and the ring of the interrupt
+  handler counted it among the end-of-pipe interrupts (`eop` 1, `cli_cp` 1).
+  The ring of the interrupt handler did not overflow (`overflow` 0).
+* The wait ended on the hardware: `waits_total` 1, `waits_by_irq` 1, and the
+  program reports `served by the interrupt 1`. The fence word is only read to
+  confirm it.
+* The platform delivered the interrupt as well (`interrupts` 5 for five
+  entries): the card has a message-signalled source (`source_type` 0x10000).
+* **The timestamp of the job is in the buffer of the driver**, at the dwords
+  8 to 15 where the write pointer said it would land:
+  `eop_buf8` … `eop_buf15` = 0xC0060D10 0x06603514 0x22000000 0x002B8000
+  0x00007FFF 0x00000001 0 0. The write pointer moved from 0x01FF8008 to
+  0x01FF8010 and the read pointer from 0x40000008 to 0x40000010: one entry
+  of eight dwords, written and consumed.
+* The registers of the queue read back what the driver wrote
+  (`eop_hw_base_lo` 0xFF002B70, `eop_hw_base_hi` 0x7F, `eop_hw_control`
+  0x8): **the firmware did not change the address of the buffer behind the
+  back of the driver.** The idea that it restored the queue context from the
+  image it had at map time is wrong, and the read settles it.
+* The pipe still had the timestamp interrupt on (`eop_me_int` 0x84000000)
+  and the events the queue counts stayed at zero (`eop_events` 0).
+
+What is left is not the interrupt any more: four entries of the client 0x12
+with the source 0 (`UTCL2_FAULT`, data0 0x5010) come with the work of the
+boot, before the owner is even armed. They are a fault of the virtual memory,
+not of the interrupt path, and they are the next thing to look at.
+
+### What 0.0.80 does about it
+
+The compute queue is mapped, started and completes a job; the graphics queue
+is not there at all. The code for it exists in this driver and was verified
+on the 7800 XT, but it was cut off on this chip: `rn_gfx_queue_map` returned
+before it did anything on GC 11.0.2, because the block the graphics queue
+uses belongs to the Navi 32 M4 linear MES memory convention, and that
+convention puts the block inside the area the MES firmware owns.
+
+The twenty-first rung maps the graphics queue on Navi 33 and reports what
+the card says about it.
+
+* **The block of the queue moves into the driver's own area**, 0xA0000,
+  behind the firmware's. The area the firmware owns ends there: the KIQ, the
+  scheduler, the shared area, the queue area, the event log and the dbgext
+  buffer. The legacy Navi 32 block (0x9C000) lies inside that area — its
+  MQD would sit in the dbgext buffer — so that path keeps its block and
+  this one gets its own. A compile-time assertion in
+  `RedNavi/rn_mes_workspace.h` refuses a block that lies in the firmware's
+  area again, and the layout check of the native path validates the driver
+  block (`validateLayout(workspace, kGraphicsBlockDriver)`).
+* **The mapping itself is the implementation that was verified on the 7800
+  XT**, unchanged except for the block: it writes the graphics MQD, sends
+  the scheduler the ADD_QUEUE frame (`MES_QUEUE_TYPE_GFX` with
+  `map_legacy_kq`), reads the hardware queue back, sends the clear state
+  and runs the self test (a scratch register write, a write to memory and a
+  RELEASE_MEM fence). The doorbell is the one Linux uses:
+  `AMDGPU_NAVI10_DOORBELL_GFX_RING0` (0x8B) times two, in dwords, which is
+  what `gfx_v11_0_cp_set_doorbell_range` writes into the doorbell range of
+  the graphics engine, and the same NBIO steering entries (0x30000007 and
+  0x3000000d) that already carry the doorbell of the compute queue.
+* **The stage is opt-in** (`rednavi_navi33_gfx_queue=1`) and it waits for
+  the policy that allows a graphics queue to exist at all
+  (`RedNavi/navi33_gc_queue_bringup.h`, `mayExposeGraphicsQueue`). A boot
+  without the argument behaves exactly as 0.0.79.
+* **Every step publishes itself before it runs**
+  (`navi33-gfx-queue-progress`), and the result of the whole sequence is
+  published in `navi33-gfx-queue`: the step it reached, the answer of the
+  scheduler, the registers of the hardware queue, the three self tests and
+  the fault registers.
+
+This is a diagnostic queue: it is mapped, it is started, it runs a self test
+on its ring. It is not a display queue, nothing is scanned out of it, and
+nothing is submitted to it by a user program.
+
+The next boot answers two things: whether the scheduler maps the graphics
+queue on this chip at all, and whether the queue runs what it is given.
+
+### What the twenty-first rnsmu=5 boot showed (0.0.80)
+
+The scheduler mapped the graphics queue on the first try, and the queue ran
+everything it was given. The sequence reached its last step (`step` 7,
+`ok` 1).
+
+* **The scheduler answered.** The ADD_QUEUE frame of type GFX came back
+  with a status of 1 (`add_ok` 1, `add_status` 1), and the hardware queue
+  went from inactive (`hqd_active_before` 0) to active (`hqd_active` 1).
+* **The firmware programmed the queue out of our MQD.** `mqd_base` reads
+  0x2A2000 — the GPU address of the MQD we wrote at 0xA0000 + 0x2000 — and
+  `hqd_base` reads 0xFF002A50, the ring at 0xA5000. The doorbell register
+  of the queue (`doorbell_ctl` 0x40000458) has the enable bit (bit 30) set
+  and the offset 0x116, which is `AMDGPU_NAVI10_DOORBELL_GFX_RING0` (0x8B)
+  times two: the doorbell Linux programs.
+* **The clear state went out**: 960 dwords (5 + 934 + 2 x 7 + 7), the
+  default values of all context registers between the preamble and the
+  CLEAR_STATE, as `gfx_v11_0_cp_gfx_start` sends them.
+* **All three self tests passed.** The scratch register holds 0xDEADBEEF
+  (the queue executed the SET_UCONFIG_REG), the word in memory holds
+  0x600DC0DE (the WRITE_DATA), and the fence word holds 0x77 (the
+  RELEASE_MEM wrote it). The read pointer in memory stands at 976 dwords:
+  960 + 3 + 5 + 8, exactly the content of the ring. The queue consumed what
+  was written, nothing more and nothing less. (The register
+  `CP_GFX_HQD_RPTR` read back 0; the word in memory is the authoritative
+  one.)
+* **Nothing hung and nothing faulted**: the command processor is idle
+  (`cp_stat` 0), the memory controller has no fault (`fault_status` 0).
+
+The interrupt path of the compute queue is untouched: the program that
+submits a job of its own still ends its wait on the hardware interrupt
+(`eop` 1, the client 0x14 with the source 181, `waits_by_irq` 1 of
+`waits_total` 1, "served by the interrupt 1"), and the result is in the
+program's own buffer.
+
+The faults of the virtual memory are still not explained, and the graphics
+queue is not the cause of them: the queue's own work did not fault (the
+memory controller has no fault status, the three self tests passed) and the
+queue was idle the whole time. What is clear is that they follow the
+compute work and that the card reports them late. The job of the boot ran
+at about 20 s and the burst of eighteen entries arrived about 207 s after
+the boot; the count then stood still for 75 s, and the next job of the user
+program brought twenty-six more, minutes later. The status is the same
+every time (0x5010) and the address differs every time. The job itself
+still returns the right result. What causes them is still open.
+
+### What 0.0.81 does about it
+
+The graphics queue of 0.0.80 is mapped, started and passed its self test,
+but it is still a queue of the driver: the user client refuses a submission
+to it, because the flag that says "the graphics queue is up" is only set by
+the legacy Navi 32 path.
+
+The twenty-second rung opens the queue to user space. Nothing about the
+queue changes: the same MQD, the same clear state, the same ring. What
+changes is that the driver now says the queue is there, and the user client
+takes a command buffer for it.
+
+* The flag `gfxQueueOk` is set when the native stage reached step 7, the
+  same way the Navi 32 path sets it after its own graphics queue. With it,
+  `RN_UC_INFO` reports the graphics queue, the AMDGPU hardware-IP answers
+  report one graphics ring (the bridge hands RADV a graphics queue family
+  on its own), and `RN_UC_SUBMIT` with `RN_SUBMIT_GFX` is accepted.
+* A program of its own (`tools/native_boot/navi33_uc_gfx.c`) builds a
+  command buffer, submits it to the graphics queue, waits for the fence and
+  reads back what the card wrote. The command buffer is one WRITE_DATA: the
+  smallest thing the queue can execute without a shader. It is not a
+  picture, and it does not pretend to be one; it proves that work submitted
+  from user space runs on the graphics queue and that its fence comes back.
+* The address space is the one of Navi 33: the GART window in VMID 0, the
+  same one the compute queue uses.
+
+What is still missing for a picture: a vertex shader, a fragment shader, a
+render target and the gfx11 graphics descriptor that ties them together. The
+shaders are GFX11 ISA, and this driver has one hand-assembled GFX11 shader
+(the diagnostic compute shader in the user program), so the way is open; the
+descriptor is the layout Mesa's RADV uses, and that is what the next round
+reads out of the Mesa sources.
+
+### What 0.0.82 does about it
+
+The GFXHUB invalidation of one VMID is the one thing the Navi 33 path cannot
+do from the CPU. Measured in 0.0.59: the request took the translation unit of
+the hub (`UTCL2IU_BUSY`) and never gave it back, and the engine never
+acknowledged. Linux does not write that request from the CPU once the GFX
+runs: `gmc_v11_0_flush_gpu_tlb()` hands it to the GFX firmware through
+`amdgpu_gmc_fw_reg_write_reg_wait()`, which on a card with a running MES
+becomes `amdgpu_mes_reg_write_reg_wait()` and a `MESAPI__MISC` frame that
+writes the request and waits for the acknowledge. The MES has been running
+since 0.0.62, so that path is available now.
+
+The twenty-third rung asks the firmware to invalidate one VMID and publishes
+what the card answered.
+
+* The stage is behind `rednavi_navi33_vm=1`, the gate of the whole GPU VM
+  ladder (the design is in `docs/NAVI33_LINUX_GPU_VM_DESIGN.md`). Without
+  the argument the boot behaves exactly as 0.0.80 does.
+* The VMID asked for is 7. The user VMIDs are 1 to 7 and no connection has
+  one yet, so the request invalidates nothing that is in use. It is a
+  measurement, not a change of any mapping.
+* The frame is the one Linux builds: a scheduler frame
+  (`MES_SCH_API_MISC`) with `MESAPI_MISC__WAIT_REG_MEM` and
+  `WRM_OPERATION__WR_WAIT_WR_REG`, which writes
+  `GCVM_INVALIDATE_ENG17_REQ` (engine 17 is the one Linux uses for the
+  GART, "Use register 17 for GART") with the request
+  `gfxhub_v3_0_get_invalidate_req()` builds, and waits until
+  `GCVM_INVALIDATE_ENG17_ACK` holds the bit of the VMID.
+* The property `navi33-vm-invalidate` holds the request, the api status of
+  the frame, the semaphore, the acknowledge and `CP_STAT` before and after
+  the request, and whether the acknowledge holds the bit of the VMID.
+
+Three answers are possible, and the ladder document says which one the card
+gave:
+
+1. the acknowledge holds the bit of the VMID and the command processor stays
+   idle: the firmware path works, and the GPU VM can be built on it;
+2. the frame is not answered: the MES does not do this frame, and the ladder
+   takes the fallback of the design (a virtual address that is never reused,
+   or the global pulse of `GCVM_L2_CNTL2`);
+3. the frame is answered with an error: the MES refuses the opcode, and the
+   same fallback applies.
+
+Nothing has run on the card yet: this section says what 0.0.82 does, not
+what it answered.
+
+## What checkpoint 5 does, in order
+
+The order is the one the project's own policy demands
+(`RedNavi/navi33_gc_queue_bringup.h`): the RLC must have booted, then the
+GFXHUB, then the RS64 entry points, then the GC constants, then the MES,
+then owned queue memory, then the doorbell, then a GPU-produced fence.
+
+* The GFXHUB and the MMHUB get the GART aperture and the VMID 0 page table.
+  The page table is **not** cleared: the PSP runtime ring and the PMFW
+  staging pages are still mapped and still owned.
+* The queue memory is one retained host allocation. Its real DMA pages come
+  from an `IODMACommand` and are mapped into the GART pages above the PSP
+  staging pages (512 and up), then read back and compared with the PTEs the
+  driver wrote. The backing is never given back: the GPU may still hold a
+  translation for it.
+* The doorbell is the BAR2 mapping. Without it the queue would never be woken.
+* `rednavi_navi33_native_mes_step=N` (0..5) chooses how far the MES goes:
+  0 only the GC, 1..4 the existing MES checkpoints, 5 the dispatch. The
+  default is 0, so `rnsmu=5` stops after the GC unless the boot argument says
+  otherwise.
+* `rnsmu=5` has to be inside the range the probe accepts, otherwise the whole
+  native path stays off and the ladder silently stops at checkpoint 4. The
+  range is 1..5.
+
+## Properties to read after a boot
+
+    ioreg -rn RedNaviProbe -l -x
+
+* `navi33-native-smu-version`: the SMU handshake and its blocker.
+* `navi33-native-rlc`: the thirteen firmware replies, the autoload reply,
+  the `DisallowGfxOff` reply, `cp_stat` and `rlc_bootload_status`.
+  `blocker`: 0 ready, 1 not requested, 2 ownership, 3 SMU handshake,
+  4 firmware metadata, 5 prefix, 6 staging, 7 GC register addresses,
+  8 image command, 9 autoload compiled out, 10 autoload command,
+  11 DisallowGfxOff command, 12 RLC not boot complete.
+* `navi33-native-smu-setup`: the reply of every step of the Linux
+  `smu_smc_hw_setup` sequence and the `BOOTLOAD_STATUS` trail of the wait.
+* `navi33-native-compute`: the checkpoint 5 result, the policy blocker and
+  the fence, the output word and the fault registers. `gfxhub_ack_ok` and
+  `gfxhub_tlb_invalidated` say what the GFXHUB invalidation did.
+  `rs64_pfp_lo`, `rs64_pfp_hi`, `rs64_me_lo`, `rs64_me_hi`,
+  `rs64_mec_lo` and `rs64_mec_hi` are the RS64 entry points as they were
+  read back from the card before the driver wrote them,
+  `rs64_previously_programmed` says whether the card already held a value
+  that is not the reset default, `rs64_programmed` says that the driver
+  wrote them, `rs64_write_ok` that the read back after the write is the
+  value that was written, and `cp_stat_after`, `cp_stat_final` and
+  `cp_busy_polls` are the command processor after the GC constants were
+  written and after the 50 ms watch.
+* `navi33-native-gfxhub-flush`: every step of the GFXHUB invalidation
+  request (semaphore, request written and read back, acknowledge before and
+  after, the command processor before and after, programmed address window,
+  the GFXHUB registers that were written), the halt of the command processor
+  and the second request that follows it, and the MMHUB invalidation of the
+  same page table for comparison. `gfxhub_flush_mode` says whether the per
+  VMID request (1) or the global invalidation (0) ran, and
+  `gfxhub_l2cntl2_cleared` says whether the hardware cleared the invalidation
+  bits of `GCVM_L2_CNTL2`.
+* `navi33-native-gfxhub-trail`: the command processor, the acknowledge and
+  the semaphore of the GFXHUB invalidation, sampled every 100 ms while the
+  request waited.
+* `navi33-native-mes`: the MES bring-up. `mes_p0_pc` and `mes_p1_pc`
+  are the program counters of the two MES pipes, `mes_p0_pc10` and
+  `mes_p1_pc10` the same counters ten milliseconds later, and
+  `mes_fw_ver0` and `mes_fw_ver1` the version each pipe reports, which
+  is the version of the image that actually runs. `mes_init0` to
+  `mes_init9` are the registers the card held before the MES was
+  touched. `mes_kiq_rptr` is the read pointer of the KIQ ring and
+  `mes_p0_pc_after` and `mes_p1_pc_after` the program counters of both
+  pipes after the KIQ queue was registered. `mes_log0` to `mes_log15` are
+  the first words of the MES event log ring, the place the firmware writes
+  down what it did.
+* `navi33-native-doorbell`: the doorbell steering registers as they were
+  before and after the driver wrote them: the aperture enable
+  (`aper_en_before`, `aper_en_after`) and the two S2A entries
+  (`s2a0_before`, `s2a0_after`, `s2a3_before`, `s2a3_after`), plus the
+  length of the doorbell BAR in kilobytes.
+* `navi33-native-user-buffer`: the buffer the GPU computed into and what it
+  left there. `gpu_va_lo` and `gpu_va_hi` are its address in the GART
+  window, `page` its page in that window, `bytes` its size, `mapped` says
+  whether the page is mapped and `value` is the dword the GPU wrote
+  (`verified` repeats the verdict of the dispatch). A program maps the same
+  buffer with the memory type `RN_UC_MEMORY_COMPUTE_OUT`.
+* `navi33-gfx-queue`: the graphics queue of checkpoint 0.0.80. `block` is
+  the offset of the queue's block in the workspace, `step` the step the
+  sequence reached (1 the doorbell range, 2 the MQD, 3 the ADD_QUEUE frame,
+  4 the queue is active, 5 the scratch register, 6 the write to memory,
+  7 the fence), `add_status` the answer of the scheduler and `add_ok`
+  whether it answered at all, `hqd_active_before` and `hqd_active` the
+  state of the hardware queue before and after the map, `hqd_cntl`,
+  `hqd_base`, `mqd_base` and `doorbell_ctl` the registers of that queue,
+  `scratch`, `write_data` and `fence` the three self tests,
+  `csb_dwords` the number of dwords of the clear state, `cp_stat`,
+  `me_cntl` and the fault registers. `ok` is 1 when the sequence reached
+  step 7.
+* `navi33-gfx-queue-progress`: the step that is about to run, published
+  before it runs. A boot that stops inside the stage says where it stopped.
+
+`AUTOLOAD_RLC` starts hardware. It is compiled out unless the build is made
+with `NAVI33_RLC_AUTOLOAD_UNSAFE=1`, and the Makefile does not track
+compiler flag changes: a clean rebuild is mandatory.
+
+## Not verified on hardware
+
+The graphics queue of checkpoint 0.0.80 has run on the card: the MES mapped
+it, the queue is active, the clear state went out and the three self tests
+passed. What has not run is a draw: the queue carries no command buffer, no
+shader and no context but the diagnostic one, and nothing is scanned out of
+it.
+
+The faults of the virtual memory (`UTCL2_FAULT`) are still not explained:
+four of them in 0.0.79 and eighteen in 0.0.80, with the same status and a
+different address each time, in one burst minutes after the boot.
+
+Checkpoint 4 has run on the card: the PSP accepted all thirteen images and the
+autoload command, the SMU answered every step of its bring-up, and the RLC
+reported `BOOTLOAD_COMPLETE`. Checkpoint 5 has run as far as the GFXHUB: the
+hub was written, the queue memory was mapped into the GART and read back, the
+MMHUB invalidation of that page table was acknowledged, and the doorbell was
+mapped.
+
+The GFXHUB invalidation was not acknowledged, and the measurement of
+0.0.59 says why: the per VMID request of the invalidate engine takes the
+translation unit of the hub and never gives it back. The command processor
+was idle before the request and busy (`UTCL2IU_BUSY`) from 5 µs after it,
+for as long as it was watched, and halting the ME and the PFP does not
+release it. The GFXHUB register block itself answers every write, and the
+global L1 TLB and L2 cache invalidation pulse does not wedge anything, so
+the fault is in the per VMID path only.
+
+0.0.60 stops sending that request on this path and uses the global
+invalidation instead, and the boot confirmed it: the command processor
+stayed idle through it. The global invalidation bits of
+`GCVM_L2_CNTL2` are not cleared by the hardware on this chip, but the queue
+memory needs no invalidation, because those pages were mapped for the first
+time and were never accessed.
+
+The boot also answered the second question, and it was the wrong answer:
+the RS64 entry points were at their reset defaults, because in the PSP load
+path the driver programs them and not the firmware. 0.0.61 programs them
+the way Linux does, the read back after the write is the value that was
+written, and the command processor stayed idle, which is the state before
+the RLC and the MES have anything to run. 0.0.62 starts the MES.
+
+Still read from the Linux sources and checked against them offline, never run
+on the card: the dispatch and the GPU fence. The RS64 entry points are
+programmed by 0.0.61 the way Linux programs them in the PSP load path, and
+the card said they were at their reset defaults before that; the write
+landed and the command processor stayed idle. 0.0.62 started the MES: both
+pipes run an image the PSP loaded and each reports its own version, with
+their program counters standing still afterwards. 0.0.63 registered the KIQ
+queue with the doorbell Linux uses, and nothing consumed it because
+nothing was submitted. Whether the scheduler takes the queue is what
+0.0.64 measures: it does not, and the KIQ did not consume the packet or
+the ring test that followed it, so the doorbell never arrived. 0.0.65
+writes the S2A doorbell steering entries the way Linux writes them and
+publishes the state of the chain that wakes the KIQ. The boot answered:
+the steering entries were 0 before the write, the KIQ consumed the packet,
+the scheduler queue is active and the ring test wrote 0xdeadbeef through
+the ring. 0.0.66 gives the scheduler its hardware resources
+(`SET_HW_RESOURCES`, `SET_HW_RESOURCES_1`); the boot answered with the
+fence at 2, so both frames went through. 0.0.67 maps a legacy kernel
+compute queue through the scheduler (`SET_RESOURCES`, `ADD_QUEUE`).

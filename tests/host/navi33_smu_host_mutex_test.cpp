@@ -196,4 +196,43 @@ int main() {
     assert(concurrentResult == bus.result);
     assert(bus.messages == 2 && bus.complete == 2 && bus.maxActive == 1);
     assert(!mutex_is_locked(rn_smu_host_coordinator()));
+
+    // The actual native first-message sender must work with response=0
+    // after PMFW startup, and must never resubmit a consumed session.
+    d.rmmio = reinterpret_cast<volatile u8 *>(1);
+    d.rmmio_size = 4096;
+    {
+        std::lock_guard<std::mutex> guard(bus.lock);
+        bus.response = 0;
+        bus.parameter = 0;
+        bus.nextResponse = PPSMC_Result_OK;
+        bus.active = bus.messages = bus.complete = bus.polls = 0;
+    }
+    rn_smu13_version_state nativeState{};
+    rn_smu13_version_result nativeResult{};
+    assert(rn_smu13_get_version_once(&d, &nativeState, &nativeResult) == 0);
+    assert(nativeResult.response_before == 0 && nativeResult.response_after_clear == 0);
+    assert(nativeResult.response_clear_written && nativeResult.parameter_clear_written);
+    assert(nativeResult.command_sent && nativeResult.verified && nativeState.consumed);
+    assert(nativeResult.response == PPSMC_Result_OK && nativeResult.version == bus.result);
+    assert(bus.messages == 1);
+    assert(rn_smu13_get_version_once(&d, &nativeState, &nativeResult) != 0);
+    assert(!nativeResult.command_sent && bus.messages == 1);
+
+    // A missing fresh response consumes the session, leaves the mailbox
+    // at its real zero response, and releases both cooperative locks.
+    {
+        std::lock_guard<std::mutex> guard(bus.lock);
+        bus.response = 0;
+        bus.nextResponse = 0;
+        bus.active = bus.polls = 0;
+    }
+    rn_smu13_version_state timeoutState{};
+    assert(rn_smu13_get_version_once(&d, &timeoutState, &nativeResult) != 0);
+    assert(nativeResult.command_sent && nativeResult.timed_out && !nativeResult.verified);
+    assert(bus.response == 0 && timeoutState.consumed && bus.messages == 2);
+    assert(rn_smu13_get_version_once(&d, &timeoutState, &nativeResult) != 0);
+    assert(bus.messages == 2 && !nativeResult.command_sent);
+    assert(!mutex_is_locked(rn_smu_host_coordinator()));
+    assert(!mutex_is_locked(&d.smu_msg_lock));
 }

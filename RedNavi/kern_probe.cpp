@@ -95,7 +95,11 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include "gfx11.h"
 #include "rn_dma_pages.h"
+#include "navi33_native_compute_dma.h"
 #include "rn_uapi.h"
+#include "rn_queue_hang_policy.h"
+#include "navi33_irq_owner.h"
+#include "navi33_irq_eop.h"
 #include "splash_1920x1080.h"
 #include "linux_info_navi32.h"
 #include "gc_regs.h"
@@ -353,6 +357,41 @@ static void rnPublishOne(OSDictionary *d, const char *key, uint64_t v) {
 
 class IOAccelRedNaviClient;
 
+// Hold the PCI provider's recursive arbitration lock from the initial empty
+// client check through PSP/PMFW initialization and the first SMU transaction.
+// IOService::attach/open use this lock, so this is a bounded boot window, not
+// an isOpen() snapshot or a claim to revoke previously mapped registers.
+class RNNativeInitGuard {
+    IOPCIDevice *provider;
+    IOService *client;
+    bool locked {false};
+    bool opened {false};
+public:
+    RNNativeInitGuard(IOPCIDevice *p, IOService *c) : provider(p), client(c) {}
+    bool acquire() {
+        if (!provider->lockForArbitration(false)) return false;
+        locked = true;
+        if (provider->isOpen()) return false;
+        OSIterator *it = provider->getChildIterator(gIOServicePlane);
+        if (!it) return false;
+        bool empty = true;
+        while (OSObject *child = it->getNextObject())
+            if (child != client) empty = false;
+        it->release();
+        if (!empty) return false;
+        opened = provider->open(client);
+        return opened;
+    }
+    bool held() const { return locked && opened; }
+    void release() {
+        if (opened) { provider->close(client); opened = false; }
+        if (locked) { provider->unlockForArbitration(); locked = false; }
+    }
+    ~RNNativeInitGuard() { release(); }
+    RNNativeInitGuard(const RNNativeInitGuard &) = delete;
+    RNNativeInitGuard &operator=(const RNNativeInitGuard &) = delete;
+};
+
 class RedNaviProbe : public IOService {
     OSDeclareDefaultStructors(RedNaviProbe)
 
@@ -411,6 +450,98 @@ class RedNaviProbe : public IOService {
     // P7.30: persistent for the lifetime of THIS RedNaviProbe service.
     // Access while holding gpu.smu_msg_lock. Never reinitialize in start().
     rn_navi33::smu_mailbox_roundtrip::SessionState p730SmuSession {};
+    rn_smu13_version_state nativeSmuVersionState {};
+    struct NativePspResult {
+        uint32_t command {0};
+        uint32_t firmwareType {0};
+        uint32_t firmwareBytes {0};
+        uint32_t status {0xffffffffu};
+        uint32_t fenceBefore {0};
+        uint32_t fenceExpected {0};
+        uint32_t fenceObserved {0};
+        uint32_t fencePolls {0};
+        uint32_t wptrBefore {0};
+        uint32_t wptrAfter {0};
+        uint32_t rptrBefore {0};
+        uint32_t rptrAfterKick {0};
+        uint32_t rptrFinal {0};
+        uint32_t transportError {0};
+        bool submitted {false};
+        bool responseValid {false};
+        bool fenceOk {false};
+        bool accepted {false};
+        bool quarantined {false};
+    };
+    // Actual native-order firmware and RLC results, retained for a later
+    // GC/MES adapter. A PSP acknowledgement is separate from RLC readiness.
+    struct NativeRlcState {
+        bool smuVerified {false};
+        bool tailAttempted {false};
+        bool firmwareComplete {false};
+        bool autoloadAck {false};
+        bool bootComplete {false};
+        bool gfxoffDisabled {false};
+        bool transportQuarantined {false};
+        uint32_t blocker {1};
+        uint32_t lastPspFence {0};
+        uint32_t cpStat {0xffffffffu};
+        uint32_t bootloadStatus {0xffffffffu};
+        uint32_t imuScratch0 {0xffffffffu};
+        uint32_t gfxoffResponse {0};
+        int gfxoffRc {-EAGAIN};
+        uint32_t acceptedImages {0};
+        uint32_t failedImage {0xffffffffu};
+        // Linux runs amdgpu_smu_init between the PSP autoload and
+        // gfx_v11_0_wait_for_rlc_autoload_complete. The 0.0.56 run never
+        // performed that bring-up: it only asked for the SMU version and
+        // disallowed GFXOFF, so the power firmware was never told which
+        // tables to use and its features were never enabled.
+        bool smuFeatureSetup {false};
+        bool smuSetupTimedOut {false};
+        uint32_t featureEnableRc {0xffffffffu};
+        uint32_t featureEnableResponse {0};
+        // The Linux smu_smc_hw_setup sequence, in order. The reply of every
+        // step is kept: a firmware refusal is a fact, not a failure of ours.
+        static constexpr uint32_t kSmuSetupSteps = 6u;
+        uint32_t setupStepRc[kSmuSetupSteps] {};
+        uint32_t setupStepResponse[kSmuSetupSteps] {};
+        // BOOTLOAD_STATUS sampled at fixed points of the wait, so a boot that
+        // still does not boot the RLC says whether the status ever moved.
+        static constexpr uint32_t kBootTrailPoints = 6u;
+        uint32_t bootTrailPoll[kBootTrailPoints] {};
+        uint32_t bootTrailStatus[kBootTrailPoints] {};
+        // Thirteen actual LOAD_IP_FW replies and the AUTOLOAD reply.
+        NativePspResult commands[14] {};
+    } nativeRlc;
+    // Native checkpoint 5: the retained queue memory and the doorbell BAR.
+    // The backing of a published PTE is never given back: the GPU may still
+    // hold a translation for it. Both stay until the reboot.
+    RNNativeComputeDma nativeComputeDma {};
+    IOMemoryMap *nativeDoorbellMap {nullptr};
+    // This card is a Navi 33: the Navi 32 GPU VM, its GART window and its
+    // doorbell keep are not set up here, and nothing of that path may run.
+    bool navi33Card {false};
+    // The native path is up and owns a buffer a user process may map: the one
+    // the GPU wrote its result into.
+    bool navi33NativeReady {false};
+    struct rn_gmc navi33Gmc {};
+    IOBufferMemoryDescriptor *navi33UserBuffer {nullptr};
+    uint64_t navi33UserGpuVa {0};
+    uint32_t navi33UserPage {0};
+    uint64_t navi33UserValue {0};
+    // The buffers of the connections on this card: host pages wired into the
+    // Navi 33 GART window above the pages the native path owns. The GART
+    // addresses are never reused.
+    uint32_t navi33BoNextPage {RNNativeComputeDma::kOutPage + 1u};
+    struct rn_navi33_compute_result navi33UserCompute {};
+    // A queue that stopped making progress on this card: there is no reset
+    // for the MES queue, so the work that was queued is reported as lost.
+    // The counters are published as a property, because IOLog does not
+    // always reach the log.
+    uint32_t navi33QueueStalls {0};
+    uint32_t navi33QueueLost {0};
+    uint32_t navi33QueueResets {0};     // the MES queue was reset and mapped again
+    uint32_t navi33ResetRefused {0};
     // P6.5 software-only VRAM reservation. These offsets are bookkeeping
     // claims only; P4 never writes them or exposes them to the GPU.
     bool navi33VramLedgerOwned {false};
@@ -421,7 +552,7 @@ class RedNaviProbe : public IOService {
     // gpuVa: the buffer's address in the GART window (0 for a buffer that is not mapped there); bus: the bus address of each of its 4 KB pages, from which the user address spaces get their PTEs.
     // A VRAM buffer has no md/dma/bus: vramOff is its offset in VRAM (physically contiguous, 4 KB aligned), dom is RN_BO_VRAM or RN_BO_VRAM_VISIBLE, and a visible one has vmd, the
     // sub-range of the PCI aperture it occupies, which is what the caller maps. A slot is free when size is 0.
-    struct RNBo { IOBufferMemoryDescriptor *md; IODMACommand *dma; uint64_t gpuVa; uint32_t size; uint64_t *bus; bool gart; IOMemoryDescriptor *vmd; uint64_t vramOff; uint32_t dom; bool fixed; bool quarantined; };
+    struct RNBo { IOBufferMemoryDescriptor *md; IODMACommand *dma; uint64_t gpuVa; uint32_t size; uint64_t *bus; bool gart; IOMemoryDescriptor *vmd; uint64_t vramOff; uint32_t dom; bool fixed; bool quarantined; bool navi33; };
     // VRAM that no one else in the kext uses, handed out in 4 KB pages by first fit from a sorted list of free ranges that merge when they touch. A range allocator, not a buddy
     // system: buffers come in any size up to 1 GB, a buddy system would round a 640 MB buffer up to 1 GB, and the list stays short because a buffer's neighbours are merged on free.
     struct VramPool {
@@ -502,6 +633,9 @@ class RedNaviProbe : public IOService {
     int resetGfxQueue(uint32_t info[4]);           // the same for the graphics queue
     IOLock *boLock {nullptr};                      // the buffer table and the window allocator
     int createHostBo(uint32_t size, bool writeCombine = false, bool gart = true);
+    int createNavi33HostBo(uint32_t size);         // a buffer of a connection, wired into the Navi 33 GART window
+    u32 navi33RunMarker(uint64_t gpu_va, void *cpu);   // the diagnostic dispatch into a buffer the caller names
+    void publishNavi33QueueStall(uint32_t seq);        // the counters of the queues that stopped making progress, as a property
     void destroyBo(int idx);                       // invalidates the PTEs, flushes, then releases the pages; the slot is reused, the GPU addresses never are
     friend class IOAccelRedNaviClient;
 public:
@@ -549,6 +683,45 @@ private:
     volatile uint32_t msiLastWptr {0};
     static void msiHandler(OSObject *owner, IOInterruptEventSource *src, int count);
     static int waitMsi(void *ctx, uint32_t timeoutMs);
+    // 0.0.74: the interrupt owner of the compute queue on Navi 33. The card
+    // raises the end-of-pipe interrupt of the compute pipe when the queue has
+    // finished a job; the driver owns that interrupt (the ring of the
+    // interrupt handler in the GART window, the interrupt enabled in the
+    // pipe, an interrupt source on the card) and the wait for a fence ends on
+    // it. Everything here is opt-in: rednavi_navi33_irq=1.
+    static constexpr uint32_t kNavi33IrqRingBytes = 4096;    // the ring of the interrupt handler
+    static constexpr uint32_t kNavi33IrqWptrOffset = 4096;   // the write pointer word, in the page behind the ring
+    bool navi33IrqOwner {false};
+    bool navi33IrqPlatform {false};     // the platform delivers the interrupt to this driver
+    uint32_t navi33IrqInterrupts {0};   // the interrupts the platform delivered
+    uint32_t navi33IrqEop {0};
+    uint32_t navi33IrqRingEntries {0};  // the entries the card wrote, whoever read them
+    uint32_t navi33IrqTypes[8] = {rn_navi33::irq_owner::kTypeNone, rn_navi33::irq_owner::kTypeNone,
+                                  rn_navi33::irq_owner::kTypeNone, rn_navi33::irq_owner::kTypeNone,
+                                  rn_navi33::irq_owner::kTypeNone, rn_navi33::irq_owner::kTypeNone,
+                                  rn_navi33::irq_owner::kTypeNone, rn_navi33::irq_owner::kTypeNone};
+    int navi33IrqSourceIndex {-1};      // the source of the card the driver attached to
+    uint32_t navi33IrqSourceType {0};    // the type of that source
+    uint32_t navi33IrqStep {0};          // the step of the setup that was reached
+    uint32_t navi33IrqReason {0};        // why the owner is where it is
+    IOLock *navi33IrqLock {nullptr};   // the ring of the interrupt handler is read by the handler and by the wait
+    uint32_t navi33IrqLastClient {0}, navi33IrqLastSrc {0}, navi33IrqLastRingId {0}, navi33IrqLastData0 {0};
+    uint32_t navi33WaitByIrq {0};
+    uint32_t navi33WaitTotal {0};
+    uint32_t navi33IrqLastEntryMs {0};   // when the last entry of the ring was read
+    uint32_t navi33WaitDoneMs {0};       // when the last wait saw the fence
+    int navi33IrqRingIdx {-1};
+    volatile uint32_t *navi33IrqRing {nullptr};   // the host mapping of the ring
+    volatile uint32_t *navi33IrqWptr {nullptr};   // the host mapping of the write pointer word
+    uint64_t navi33IrqRingVa {0};
+    uint64_t navi33IrqWptrVa {0};
+    struct rn_navi33_irq_result navi33IrqState {};
+    IOInterruptEventSource *navi33IrqSrc {nullptr};
+    IOWorkLoop *navi33IrqWorkLoop {nullptr};
+    static void navi33IrqHandler(OSObject *owner, IOInterruptEventSource *src, int count);
+    uint32_t navi33IrqDrainRing();      // the entries the card wrote into the ring of the interrupt handler
+    bool setupNavi33IrqOwner();
+    void publishNavi33Irq();
     OSData *disc {nullptr};   // copy of the IP discovery table
     OSData *vbiosCopy {nullptr};   // VBIOS image read from the PCI ROM
     bool dmubUp {false};           // our DMCUB is running and its mailbox is set up
@@ -2411,6 +2584,270 @@ int RedNaviProbe::waitMsi(void *ctx, uint32_t timeoutMs) {
     return self->msiCount != 0;
 }
 
+// The interrupt of the compute queue (checkpoint 0.0.74). The card writes
+// the entry into the ring of the interrupt handler and raises the
+// message-signalled interrupt; the handler reads the entries out of the ring
+// and counts them. The wait for a fence watches that count.
+void RedNaviProbe::navi33IrqHandler(OSObject *owner, IOInterruptEventSource *, int) {
+    RedNaviProbe *self = OSDynamicCast(RedNaviProbe, owner);
+    if (!self) return;
+    if (self->navi33IrqDrainRing()) self->navi33IrqInterrupts++;
+}
+
+// The entries the card wrote into the ring of the interrupt handler. The
+// handler calls this when the platform delivers the interrupt; the wait calls
+// it when the message did not arrive, so that the telemetry tells the two
+// apart: entries without an interrupt mean the card raised one and the
+// platform did not deliver it.
+uint32_t RedNaviProbe::navi33IrqDrainRing() {
+    if (!navi33IrqRing || !navi33IrqLock) return 0;
+    IOLockLock(navi33IrqLock);
+    const u32 eopBefore = navi33IrqState.eop_entries;
+    const u32 n = rn_navi33_irq_drain(&gpu, navi33IrqRing, navi33IrqWptr, kNavi33IrqRingBytes, &navi33IrqState);
+    if (n) {
+        navi33IrqRingEntries += n;
+        navi33IrqEop += navi33IrqState.eop_entries - eopBefore;
+        navi33IrqLastClient = navi33IrqState.last_client;
+        navi33IrqLastSrc = navi33IrqState.last_src;
+        navi33IrqLastRingId = navi33IrqState.last_ring_id;
+        navi33IrqLastData0 = navi33IrqState.last_data0;
+        navi33IrqLastEntryMs = static_cast<uint32_t>(rn_now_ns() / 1000000ull);
+    }
+    IOLockUnlock(navi33IrqLock);
+    return n;
+}
+
+// The interrupt owner of the compute queue on Navi 33.
+//
+// The card raises the end-of-pipe interrupt of the compute pipe when the
+// queue has finished a job. The driver owns that interrupt: the ring of the
+// interrupt handler is programmed in the GART window, the interrupt is
+// enabled in the pipe, and an interrupt source is attached to the card. The
+// wait for a fence then ends on the interrupt instead of on a poll.
+//
+bool RedNaviProbe::setupNavi33IrqOwner() {
+    uint32_t arg = 0;
+    const bool optIn = PE_parse_boot_argn("rednavi_navi33_irq", &arg, sizeof(arg)) && arg == 1;
+    if (!optIn) return false;                 // the default boot path stays exactly as it was
+
+    // The policy says which step comes next; the driver only carries it out.
+    rn_navi33::irq_owner::Input input{};
+    input.navi33Card = navi33Card;
+    input.optIn = true;
+    input.queueMapped = navi33NativeReady;   // the native path mapped the queue and ran a dispatch on it
+
+    for (;;) {
+        const rn_navi33::irq_owner::Action action = rn_navi33::irq_owner::nextAction(input);
+        switch (action) {
+        case rn_navi33::irq_owner::Action::Stop:
+            // Not a Navi 33, or the MES did not map the compute queue.
+            navi33IrqReason = static_cast<uint32_t>(rn_navi33::irq_owner::reasonFor(input));
+            publishNavi33Irq();
+            IOLog("RedNavi: the interrupt owner is not up (reason %u)\n", navi33IrqReason);
+            return false;
+
+        case rn_navi33::irq_owner::Action::MapTheRing: {
+            // The ring of the interrupt handler, in the GART window: the card writes
+            // its entries into host memory, and the word it writes the write pointer
+            // back to is in the same page.
+            navi33IrqStep = static_cast<uint32_t>(action);
+            // Two pages: the ring, and the word the card writes the write
+            // pointer back to. The word must not lie in the ring: the card
+            // writes the entries over it.
+            const int ringIdx = createNavi33HostBo(kNavi33IrqRingBytes * 2);
+            void *host = nullptr;
+            if (ringIdx >= 0) {
+                navi33IrqRingIdx = ringIdx;
+                host = bos[ringIdx].md->getBytesNoCopy();
+            }
+            if (!host) {
+                navi33IrqReason = static_cast<uint32_t>(rn_navi33::irq_owner::Reason::NoRingMemory);
+                publishNavi33Irq();
+                IOLog("RedNavi: the interrupt owner has no page for its ring\n");
+                return false;
+            }
+            memset(host, 0, kNavi33IrqRingBytes * 2);
+            navi33IrqRing = static_cast<volatile uint32_t *>(host);
+            navi33IrqWptr = navi33IrqRing + kNavi33IrqWptrOffset / 4;
+            navi33IrqRingVa = bos[ringIdx].gpuVa;
+            navi33IrqWptrVa = navi33IrqRingVa + kNavi33IrqWptrOffset;
+            navi33IrqLock = IOLockAlloc();
+            if (!navi33IrqLock) {
+                navi33IrqReason = static_cast<uint32_t>(rn_navi33::irq_owner::Reason::NoRingMemory);
+                publishNavi33Irq();
+                return false;
+            }
+            input.ihRingMapped = true;
+            break;
+        }
+
+        case rn_navi33::irq_owner::Action::LookForASource: {
+            // The interrupt sources of the card. The platform may give it a
+            // message-signalled interrupt, a pin, or nothing at all; what it
+            // offers is reported, so that a card without a source is not a
+            // mystery. A missing source is not a failure: the owner is the ring
+            // of the interrupt handler, and the card writes its entries into it
+            // whether the platform delivers the message or not.
+            navi33IrqStep = static_cast<uint32_t>(action);
+            for (int i = 0; i < 8; i++) {
+                int type = -1;
+                const bool valid = pci->getInterruptType(i, &type) == kIOReturnSuccess;
+                navi33IrqTypes[i] = valid ? static_cast<uint32_t>(type) : rn_navi33::irq_owner::kTypeNone;
+            }
+            const int chosen = rn_navi33::irq_owner::chooseSource(navi33IrqTypes, 8);
+            navi33IrqSourceIndex = chosen;
+            navi33IrqSourceType = chosen >= 0 ? navi33IrqTypes[chosen] : 0;
+            input.sourceLookedUp = true;
+            if (chosen >= 0) {
+                IOWorkLoop *wl = getWorkLoop();
+                if (!wl) wl = IOWorkLoop::workLoop();   // the probe has no work loop of its own
+                if (wl) {
+                    wl->retain();                        // released in stop(), with the event source
+                    navi33IrqWorkLoop = wl;
+                    navi33IrqSrc = IOInterruptEventSource::interruptEventSource(this, &RedNaviProbe::navi33IrqHandler, pci, chosen);
+                    if (navi33IrqSrc && wl->addEventSource(navi33IrqSrc) == kIOReturnSuccess) {
+                        navi33IrqSrc->enable();
+                        input.sourceAttached = true;
+                        navi33IrqPlatform = true;
+                    } else {
+                        // The platform has the source but the driver cannot attach
+                        // to it: the owner is still up, and the wait ends on the
+                        // entries the card writes.
+                        if (navi33IrqSrc) { navi33IrqSrc->release(); navi33IrqSrc = nullptr; }
+                        wl->release();
+                        navi33IrqWorkLoop = nullptr;
+                    }
+                }
+            }
+            break;
+        }
+
+        case rn_navi33::irq_owner::Action::ProgramTheHardware: {
+            // The end-of-pipe machinery of the queue comes first: the buffer
+            // the card writes its end-of-pipe entries to, and the fetcher
+            // that writes them. Without them the pipe raises nothing when a
+            // job finishes, and the wait for a fence can only end on a poll.
+            // The buffer is a page of its own: the workspace of the firmware
+            // has structures of its own, and the card would write over them.
+            navi33IrqStep = static_cast<uint32_t>(action);
+            // The ring first, then the interrupt in the pipe: the card writes
+            // its entries into the ring as soon as it raises one.
+            //
+            // The order matters: rn_navi33_irq_owner_enable clears the whole
+            // result it is given, so the end-of-pipe machinery is armed after
+            // it, and its state survives in the telemetry.
+            const int rc = rn_navi33_irq_owner_enable(&gpu, navi33IrqRingVa, kNavi33IrqRingBytes, navi33IrqWptrVa, 1,
+                                                       &navi33IrqState);
+            if (rc != 0) {
+                navi33IrqReason = static_cast<uint32_t>(rn_navi33::irq_owner::Reason::ProgramFailed);
+                publishNavi33Irq();
+                IOLog("RedNavi: the interrupt owner could not be programmed: %d (error %u)\n", rc, navi33IrqState.error);
+                return false;
+            }
+            // The end-of-pipe machinery of the queue comes next: the buffer
+            // the card writes its end-of-pipe entries to, and the fetcher
+            // that writes them. Without them the pipe raises nothing when a
+            // job finishes, and the wait for a fence can only end on a poll.
+            // The buffer is a page of its own: the workspace of the firmware
+            // has structures of its own, and the card would write over them.
+            const int eopIdx = createNavi33HostBo(rn_navi33::irq_eop::kEopBytes);
+            void *eopHost = eopIdx >= 0 ? bos[eopIdx].md->getBytesNoCopy() : nullptr;
+            if (!eopHost) {
+                navi33IrqReason = static_cast<uint32_t>(rn_navi33::irq_owner::Reason::NoRingMemory);
+                publishNavi33Irq();
+                IOLog("RedNavi: the interrupt owner has no page for the end-of-pipe buffer\n");
+                return false;
+            }
+            const int eopRc = rn_navi33_irq_eop_arm(&gpu, bos[eopIdx].gpuVa,
+                                                   static_cast<volatile uint32_t *>(eopHost),
+                                                   rn_navi33::irq_eop::kEopBytes, &navi33IrqState);
+            if (eopRc != 0) {
+                navi33IrqReason = static_cast<uint32_t>(rn_navi33::irq_owner::Reason::ProgramFailed);
+                publishNavi33Irq();
+                IOLog("RedNavi: the end-of-pipe machinery of the queue could not be armed: %d\n", eopRc);
+                return false;
+            }
+            input.hardwareProgrammed = true;
+            // What the compute queue wrote into its end-of-pipe buffer: the CP puts
+            // the timestamp of every finished job there, and the end-of-pipe write
+            // pointer says how many it wrote.
+            rn_navi33_irq_eop_state(&gpu, &navi33IrqState);
+            break;
+        }
+
+        case rn_navi33::irq_owner::Action::Done:
+            navi33IrqOwner = rn_navi33::irq_owner::owns(input);
+            navi33IrqReason = static_cast<uint32_t>(rn_navi33::irq_owner::reasonFor(input));
+            navi33IrqStep = static_cast<uint32_t>(action);
+            publishNavi33Irq();
+            IOLog("RedNavi: the interrupt owner of the compute queue is up (ring 0x%llx, ih_rb_cntl 0x%x, me_int_cntl 0x%x, platform %u)\n",
+                  navi33IrqRingVa, navi33IrqState.ih_rb_cntl, navi33IrqState.me_int_cntl,
+                  static_cast<uint32_t>(navi33IrqPlatform));
+            return navi33IrqOwner;
+        }
+    }
+}
+
+// What the interrupt owner has seen, as a property.
+void RedNaviProbe::publishNavi33Irq() {
+    const char *const n[] = {
+        "owner_up", "platform", "interrupts", "eop", "ring_entries", "last_client", "last_src",
+        "last_ring_id", "last_data0", "waits_by_irq", "waits_total",
+        "ih_rb_cntl", "me_int_cntl", "entries", "other_entries", "overflow",
+        "ih_wptr", "ih_rptr", "ring_va_lo", "ring_va_hi",
+        "reason", "step", "source_index", "source_type",
+        "type0", "type1", "type2", "type3", "type4", "type5", "type6", "type7",
+        "ent0", "ent1", "ent2", "ent3", "ent4", "ent5", "ent6", "ent7",
+        "cli_gfx", "cli_vmc", "cli_cp", "cli_other",
+        "eop_wptr", "eop_rptr", "eop_buf0", "eop_buf1", "eop_buf2", "eop_buf3",
+        "eop_buf4", "eop_buf5", "eop_buf6", "eop_buf7",
+        "eop_buf8", "eop_buf9", "eop_buf10", "eop_buf11",
+        "eop_buf12", "eop_buf13", "eop_buf14", "eop_buf15",
+        "eop_base_lo", "eop_base_hi", "eop_control", "eop_fetch", "eop_armed",
+        "eop_events", "eop_me_int",
+        "eop_hw_base_lo", "eop_hw_base_hi", "eop_hw_control",
+        "fault_addr_lo", "fault_addr_hi", "fault_status",
+        "entry_ms", "wait_ms"
+    };
+    const uint32_t v[] = {
+        static_cast<uint32_t>(navi33IrqOwner), static_cast<uint32_t>(navi33IrqPlatform),
+        navi33IrqInterrupts, navi33IrqEop,
+        navi33IrqRingEntries,
+        navi33IrqLastClient, navi33IrqLastSrc, navi33IrqLastRingId, navi33IrqLastData0,
+        navi33WaitByIrq, navi33WaitTotal,
+        navi33IrqState.ih_rb_cntl, navi33IrqState.me_int_cntl,
+        navi33IrqState.entries, navi33IrqState.other_entries, navi33IrqState.overflow,
+        navi33IrqState.ih_wptr, navi33IrqState.ih_rptr,
+        static_cast<uint32_t>(navi33IrqRingVa), static_cast<uint32_t>(navi33IrqRingVa >> 32),
+        navi33IrqReason, navi33IrqStep,
+        static_cast<uint32_t>(navi33IrqSourceIndex), navi33IrqSourceType,
+        navi33IrqTypes[0], navi33IrqTypes[1], navi33IrqTypes[2], navi33IrqTypes[3],
+        navi33IrqTypes[4], navi33IrqTypes[5], navi33IrqTypes[6], navi33IrqTypes[7],
+        navi33IrqState.first_words[0], navi33IrqState.first_words[1],
+        navi33IrqState.first_words[2], navi33IrqState.first_words[3],
+        navi33IrqState.first_words[4], navi33IrqState.first_words[5],
+        navi33IrqState.first_words[6], navi33IrqState.first_words[7],
+        navi33IrqState.cli_gfx, navi33IrqState.cli_vmc, navi33IrqState.cli_cp, navi33IrqState.cli_other,
+        navi33IrqState.eop_wptr, navi33IrqState.eop_rptr,
+        navi33IrqState.eop_buf[0], navi33IrqState.eop_buf[1],
+        navi33IrqState.eop_buf[2], navi33IrqState.eop_buf[3],
+        navi33IrqState.eop_buf[4], navi33IrqState.eop_buf[5],
+        navi33IrqState.eop_buf[6], navi33IrqState.eop_buf[7],
+        navi33IrqState.eop_buf_hi[0], navi33IrqState.eop_buf_hi[1],
+        navi33IrqState.eop_buf_hi[2], navi33IrqState.eop_buf_hi[3],
+        navi33IrqState.eop_buf_hi[4], navi33IrqState.eop_buf_hi[5],
+        navi33IrqState.eop_buf_hi[6], navi33IrqState.eop_buf_hi[7],
+        navi33IrqState.eop_base_lo, navi33IrqState.eop_base_hi,
+        navi33IrqState.eop_control, navi33IrqState.eop_fetch, navi33IrqState.eop_armed,
+        navi33IrqState.eop_events, navi33IrqState.eop_me_int,
+        navi33IrqState.eop_hw_base_lo, navi33IrqState.eop_hw_base_hi,
+        navi33IrqState.eop_hw_control,
+        navi33IrqState.fault_addr_lo, navi33IrqState.fault_addr_hi, navi33IrqState.fault_status,
+        navi33IrqLastEntryMs, navi33WaitDoneMs
+    };
+    rnPublish(this, "navi33-irq", n, v, sizeof(v) / sizeof(v[0]));
+}
+
 // The door from user space (docs/COMPAT.md, "The user client", interface in rn_uapi.h): buffers in host memory that the GPU reaches
 // through the GART, a way to hand the compute queue a command buffer, and a fence wait. Every buffer belongs to the connection that
 // created it and goes away with it; command buffers and fences must lie inside the connection's own buffers. The caller is still trusted
@@ -2470,6 +2907,19 @@ class IOAccelRedNaviClient : public IOUserClient {
         }
         return false;
     }
+    // On Navi 33 a buffer of a connection is in the GART window and not in an
+    // address space of its own: a command buffer has to be inside one of the
+    // connection's own buffers.
+    bool inGartBuffer(uint64_t va, uint64_t len) const {
+        for (uint32_t i = 0; i < kMaxHandles; i++) {
+            const int idx = boIdx[i];
+            if (idx < 0) continue;
+            const RedNaviProbe::RNBo &b = gpuOwner->bos[idx];
+            if (!b.gart || !b.navi33) continue;
+            if (va >= b.gpuVa && len <= b.size && va - b.gpuVa <= b.size - len) return true;
+        }
+        return false;
+    }
     void unmapSlot(uint32_t i) {
         gpuOwner->vmUnmap(vmid, maps[i].va / 4096, static_cast<uint32_t>(maps[i].size / 4096));
         maps[i].used = false;
@@ -2494,6 +2944,17 @@ class IOAccelRedNaviClient : public IOUserClient {
     // Sequence numbers are 31-bit counters (bit 31 names the queue) compared modulo 2^31 against the fence of their queue.
     uint32_t fenceWord(uint32_t ring) const {
         return *reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(gpuOwner->bos[fenceIdx].md->getBytesNoCopy()) + ring * 8);
+    }
+    // The queue is stuck and this card has no reset for it: the work that was
+    // queued did not run. The numbers between the fence and the last
+    // submitted one are marked lost and the fence moves to the last submitted
+    // number, so a program that waits is told the work was lost instead of
+    // waiting for ever.
+    void markWorkLost(const rn_queue_hang::LostRange &r, uint32_t ring) {
+        if (ring) { gfxLostFrom = r.from; gfxLostTo = r.to; }
+        else { lostFrom = r.from; lostTo = r.to; }
+        if (fenceIdx >= 0)
+            *reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(gpuOwner->bos[fenceIdx].md->getBytesNoCopy()) + ring * 8) = r.fence;
     }
     static bool seqDone(uint32_t fenceValue, uint32_t seq) { return ((fenceValue - seq) & 0x7fffffffu) < 0x40000000u; }
     bool reached(uint32_t seq) const { return seqDone(fenceWord(seq >> 31), seq); }
@@ -2654,13 +3115,24 @@ public:
         if (!gpuOwner || !lock) return false;
         memset(maps, 0, sizeof(Map) * kMaxMaps);
         memset(sync, 0, sizeof(Syncobj) * kMaxSync);
-        vmid = gpuOwner->vmAlloc();
-        if (vmid < 0) { vmid = 0; return false; }      // all seven address spaces are in use
-        fenceIdx = gpuOwner->createHostBo(4096);
-        if (fenceIdx < 0) return false;
-        IOLockLock(gpuOwner->queueLock);
-        gpuOwner->vmClient[vmid] = this;
-        IOLockUnlock(gpuOwner->queueLock);
+        if (gpuOwner->navi33Card) {
+            // Navi 33: one address space (VMID 0). The fence page of the
+            // connection is a buffer of its own in the GART window, so the
+            // GPU can write the sequence number into it. The Navi 32 GPU VM
+            // and the Navi 32 GART window are not set up on this card, so none
+            // of that path may be called from here.
+            vmid = 0;
+            fenceIdx = gpuOwner->createNavi33HostBo(4096);
+            if (fenceIdx < 0) return false;
+        } else {
+            vmid = gpuOwner->vmAlloc();
+            if (vmid < 0) { vmid = 0; return false; }      // all seven address spaces are in use
+            fenceIdx = gpuOwner->createHostBo(4096);
+            if (fenceIdx < 0) return false;
+            IOLockLock(gpuOwner->queueLock);
+            gpuOwner->vmClient[vmid] = this;
+            IOLockUnlock(gpuOwner->queueLock);
+        }
         return IOUserClient::start(provider);
     }
     void free() APPLE_KEXT_OVERRIDE {
@@ -2685,6 +3157,16 @@ public:
     // The buffer with handle `type` as the memory to map into the caller (IOConnectMapMemory64 with that type).
     IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE {
         if (!gpuOwner || !lock) return kIOReturnBadArgument;
+        if (type == RN_UC_MEMORY_COMPUTE_OUT) {
+            // Navi 33: the buffer the native path computed into. It belongs to
+            // the driver, not to this connection, and it is not a handle.
+            IOMemoryDescriptor *md = gpuOwner->navi33UserBuffer;
+            if (!md) return kIOReturnBadArgument;
+            md->retain();
+            *options = 0;
+            *memory = md;
+            return kIOReturnSuccess;
+        }
         IOLockLock(lock);
         const int idx = boOf(type);
         IOMemoryDescriptor *md = idx < 0 ? nullptr : gpuOwner->bos[idx].dom ? gpuOwner->bos[idx].vmd : static_cast<IOMemoryDescriptor *>(gpuOwner->bos[idx].md);
@@ -2713,8 +3195,10 @@ public:
                 rn_uc_info *o = static_cast<rn_uc_info *>(args->structureOutput);
                 memset(o, 0, sizeof(*o));
                 o->version = RN_UAPI_VERSION;
-                o->doorbell_mapped = gpuOwner->doorbellKeep != nullptr;
-                o->gart_base = 0x2000000000ull;
+                o->doorbell_mapped = gpuOwner->doorbellKeep != nullptr ||
+                                       gpuOwner->navi33NativeReady;
+                o->gart_base = gpuOwner->navi33Card ? gpuOwner->navi33Gmc.gart_start
+                                                    : 0x2000000000ull;
                 o->gart_bytes = gpuOwner->boBudget;                // no longer a window: the host memory the kext may wire for buffers
                 o->max_bo_bytes = RedNaviProbe::kBoMaxBytes;
                 o->bo_count = boUsed;
@@ -2766,12 +3250,73 @@ public:
                 rc = kIOReturnSuccess;
             }
             break;
+        case RN_UC_COMPUTE_CAPS:
+            if (sized(args, 0, sizeof(rn_uc_compute_caps))) {
+                rn_uc_compute_caps *o = static_cast<rn_uc_compute_caps *>(args->structureOutput);
+                memset(o, 0, sizeof(*o));
+                u32 addr[6];
+                rn_compute_state_addresses(&gpuOwner->gpu, addr);
+                o->pgm_lo = addr[0];
+                o->pgm_rsrc1 = addr[1];
+                o->pgm_rsrc3 = addr[2];
+                o->start_x = addr[3];
+                o->num_workgroups_x = addr[4];
+                o->resource_limits = addr[5];
+                o->gc_base = gpuOwner->gpu.reg_offset[RN_GC_HWIP][0][0];
+                rc = kIOReturnSuccess;
+            }
+            break;
+        case RN_UC_IRQ_STATE:
+            if (sized(args, 0, sizeof(rn_uc_irq_state))) {
+                rn_uc_irq_state *o = static_cast<rn_uc_irq_state *>(args->structureOutput);
+                memset(o, 0, sizeof(*o));
+                o->owner_up = gpuOwner->navi33IrqOwner ? 1u : 0u;
+                o->msi = gpuOwner->navi33IrqPlatform ? 1u : 0u;   // the platform delivers it
+                o->interrupts = gpuOwner->navi33IrqInterrupts;
+                o->eop = gpuOwner->navi33IrqEop;
+                o->ring_entries = gpuOwner->navi33IrqRingEntries;
+                o->last_client = gpuOwner->navi33IrqLastClient;
+                o->last_src = gpuOwner->navi33IrqLastSrc;
+                o->last_ring_id = gpuOwner->navi33IrqLastRingId;
+                o->last_data0 = gpuOwner->navi33IrqLastData0;
+                o->waits_by_irq = gpuOwner->navi33WaitByIrq;
+                o->waits_total = gpuOwner->navi33WaitTotal;
+                o->ih_rb_cntl = gpuOwner->navi33IrqState.ih_rb_cntl;
+                o->me_int_cntl = gpuOwner->navi33IrqState.me_int_cntl;
+                rc = kIOReturnSuccess;
+            }
+            break;
+        case RN_UC_NATIVE_COMPUTE:
+            if (sized(args, sizeof(rn_uc_native_compute), sizeof(rn_uc_native_compute_result))) {
+                const rn_uc_native_compute *in = static_cast<const rn_uc_native_compute *>(args->structureInput);
+                rn_uc_native_compute_result *o = static_cast<rn_uc_native_compute_result *>(args->structureOutput);
+                memset(o, 0, sizeof(*o));
+                const int idx = boOf(in->handle);
+                if (idx < 0 || !gpuOwner->bos[idx].gart || !gpuOwner->bos[idx].navi33) {
+                    o->status = 2;             // not a buffer of this connection, or not one of this card
+                    rc = kIOReturnSuccess;
+                    break;
+                }
+                o->gpu_va = gpuOwner->bos[idx].gpuVa;
+                const u32 err = gpuOwner->navi33RunMarker(o->gpu_va,
+                    gpuOwner->bos[idx].md->getBytesNoCopy());
+                o->status = err == RN_NAVI33_COMPUTE_OK ? 0u
+                           : (err == RN_NAVI33_COMPUTE_NOT_READY ? 1u : 3u);
+                o->value = gpuOwner->navi33UserCompute.output;
+                o->value_before = gpuOwner->navi33UserCompute.output_before;
+                o->fence = gpuOwner->navi33UserCompute.fence;
+                o->submit_rc = static_cast<uint32_t>(gpuOwner->navi33UserCompute.submit_rc);
+                o->polls = gpuOwner->navi33UserCompute.polls;
+                rc = kIOReturnSuccess;
+            }
+            break;
         case RN_UC_SUBMIT:
             if (sized(args, sizeof(rn_uc_submit), sizeof(rn_uc_submit_result)) && fenceIdx >= 0) {
                 const rn_uc_submit *in = static_cast<const rn_uc_submit *>(args->structureInput);
                 uint64_t ibVa = 0;
                 const bool gfx = (in->flags & RN_SUBMIT_GFX) != 0;
-                if ((in->flags & ~RN_SUBMIT_GFX) != 0 || (gfx && !gpuOwner->gfxQueueOk) || in->ib_dwords == 0 || in->ib_dwords > 0xFFFFF || (in->ib_va & 3) || !canonical(in->ib_va, in->ib_dwords * 4ull, &ibVa) || !inMap(ibVa, in->ib_dwords * 4ull)) break;
+                if ((in->flags & ~RN_SUBMIT_GFX) != 0 || (gfx && !gpuOwner->gfxQueueOk) || in->ib_dwords == 0 || in->ib_dwords > 0xFFFFF || (in->ib_va & 3) || !canonical(in->ib_va, in->ib_dwords * 4ull, &ibVa) ||
+                    !(gpuOwner->navi33Card ? inGartBuffer(ibVa, in->ib_dwords * 4ull) : inMap(ibVa, in->ib_dwords * 4ull))) break;
                 // A command buffer in the upper half of the address space hangs the compute queue (docs/COMPAT.md): the command processor does not run it and later
                 // dispatches of every connection stay dead until the next boot, a reset does not bring them back. Data and shaders up there work, so only this is refused.
                 if (ibVa >= (1ull << 47)) { rc = kIOReturnUnsupported; break; }
@@ -2786,10 +3331,14 @@ public:
                 IOLockLock(gpuOwner->queueLock);
                 uint32_t seq = ((seqSubmitted + 1) & 0x7fffffffu) ? ((seqSubmitted + 1) & 0x7fffffffu) : 1;
                 if (gfx) seq = ((gfxSeqSubmitted + 1) & 0x7fffffffu) | 0x80000000u;
-                rn_gc_safe_mode(&gpuOwner->gpu, 1);                  // the graphics block stays awake until the wait returns
+                // The graphics block stays awake until the wait returns. Navi 33 asked the
+                // SMU to disallow GFXOFF at boot, so it does not need this.
+                if (!gpuOwner->navi33Card) rn_gc_safe_mode(&gpuOwner->gpu, 1);
                 int r = gfx ? rn_gfx_submit_ib(&gpuOwner->gpu, ibVa, in->ib_dwords, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, static_cast<uint32_t>(vmid))
-                            : rn_compute_submit_ib(&gpuOwner->gpu, kRNVramMcBase, gpuOwner->computeRingOff, 4096, ibVa, in->ib_dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, static_cast<uint32_t>(vmid));
-                if (r == -EAGAIN && !gfx) {                                  // the ring stayed full for about 2 s: the queue is not draining, it is stuck
+                            : gpuOwner->navi33Card
+                                ? rn_compute_submit_ib(&gpuOwner->gpu, 0, rn_mes::kComputeBlock, rn_mes::kComputeRingBytes, ibVa, in->ib_dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, 0u)
+                                : rn_compute_submit_ib(&gpuOwner->gpu, kRNVramMcBase, gpuOwner->computeRingOff, 4096, ibVa, in->ib_dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, static_cast<uint32_t>(vmid));
+                if (r == -EAGAIN && !gfx && !gpuOwner->navi33Card) {         // the ring stayed full for about 2 s: the queue is not draining, it is stuck
                     uint32_t info[4];
                     const int rr = gpuOwner->resetQueue(info);
                     IOLog("RedNavi: ring full and not draining, queue reset: %d (step %u)\n", rr, info[0]);
@@ -2822,16 +3371,85 @@ public:
                 if ((in->seq & 0x7fffffffu) == 0 || (ring && !gfxSeqSubmitted) || ((submitted - in->seq) & 0x7fffffffu) >= 0x40000000u) break;   // never submitted
                 const uint32_t timeout = in->timeout_ms > 10000 ? 10000 : in->timeout_ms;
                 const uint32_t fence0 = fenceWord(ring);
+                // The interrupt of the queue ends the wait when the driver owns it (checkpoint 0.0.74): the card raises it when the work
+                // is done, and the fence word is read to confirm it. Without the owner the wait reads the fence word as it always did.
+                const bool irqWait = gpuOwner->navi33IrqOwner && ring == 0;
+                const rn_navi33::irq_owner::WaitPlan plan = rn_navi33::irq_owner::waitPlan(irqWait, gpuOwner->navi33IrqPlatform);
+                uint32_t platformSeen = gpuOwner->navi33IrqInterrupts;
+                uint32_t servedByIrq = 0;
                 uint32_t ms = 0;
-                while (ms < timeout && !seqDone(fenceWord(ring), in->seq)) {
+                uint32_t lastFenceRead = 0;
+                gpuOwner->navi33WaitTotal++;
+                while (ms < timeout) {
+                    bool done = false;
+                    if (irqWait) {
+                        // Two signals end the wait: the entries the card wrote into the
+                        // ring of the interrupt handler (the hardware interrupt) and the
+                        // message the platform delivered (when it gives the card a source).
+                        bool signal = false;
+                        if (plan.watchPlatform) {
+                            const uint32_t now = gpuOwner->navi33IrqInterrupts;
+                            if (now != platformSeen) { platformSeen = now; signal = true; }
+                        }
+                        if (plan.watchRing && gpuOwner->navi33IrqDrainRing()) signal = true;
+                        if (signal) {
+                            servedByIrq = 1;
+                            gpuOwner->navi33WaitByIrq++;
+                            done = seqDone(fenceWord(ring), in->seq);
+                        }
+                        if (!done && ms - lastFenceRead >= plan.pollIntervalMs) {
+                            lastFenceRead = ms;
+                            done = seqDone(fenceWord(ring), in->seq);       // the fallback, for an interrupt that does not come
+                        }
+                    } else {
+                        done = seqDone(fenceWord(ring), in->seq);
+                    }
+                    if (done) break;
                     IOSleep(1);
                     ms++;
                     if (ms == gpuOwner->hangMs && fenceWord(ring) == fence0) {            // no progress for the whole hang time: the queue is stuck
-                        uint32_t info[4];
-                        IOLockLock(gpuOwner->queueLock);
-                        const int rr = ring ? gpuOwner->resetGfxQueue(info) : gpuOwner->resetQueue(info);
-                        IOLockUnlock(gpuOwner->queueLock);
-                        IOLog("RedNavi: queue hung while waiting for sequence %u, reset: %d (step %u)\n", in->seq, rr, info[0]);
+                        const rn_queue_hang::Decision decision = rn_queue_hang::inspect(
+                            {gpuOwner->navi33Card ? rn_queue_hang::Card::Navi33 : rn_queue_hang::Card::Navi32});
+                        if (decision.mayResetHardware) {
+                            if (decision.action == rn_queue_hang::Action::ResetMesQueue) {
+                                // Navi 33: the queue belongs to the MES. The
+                                // reset takes the queue away from the
+                                // scheduler, empties the software ring and
+                                // maps the queue again.
+                                struct rn_navi33_mes_reset_result reset;
+                                IOLockLock(gpuOwner->queueLock);
+                                const u32 err = rn_navi33_mes_reset(&gpuOwner->gpu,
+                                    gpuOwner->nativeComputeDma.workspace(), &reset);
+                                IOLockUnlock(gpuOwner->queueLock);
+                                gpuOwner->navi33QueueResets += err == RN_NAVI33_COMPUTE_OK ? 1u : 0u;
+                                IOLog("RedNavi: queue hung while waiting for sequence %u, MES reset: %u (step %u, removed %u, mapped %u)\n",
+                                      in->seq, err, reset.step, reset.remove_ok, reset.add_ok);
+                            } else {
+                                uint32_t info[4];
+                                IOLockLock(gpuOwner->queueLock);
+                                const int rr = ring ? gpuOwner->resetGfxQueue(info) : gpuOwner->resetQueue(info);
+                                IOLockUnlock(gpuOwner->queueLock);
+                                IOLog("RedNavi: queue hung while waiting for sequence %u, reset: %d (step %u)\n", in->seq, rr, info[0]);
+                            }
+                        }
+                        if (decision.mustReportLost) {
+                            // The work that was queued did not run: the fence
+                            // moves to the last number this connection
+                            // submitted and the numbers in between are
+                            // marked lost, so a program that waits is told
+                            // the work did not run instead of waiting for
+                            // ever. The Navi 32 reset does this itself, for
+                            // every connection; the Navi 33 reset does not
+                            // touch the fences, so it is done here.
+                            IOLockLock(gpuOwner->queueLock);
+                            const rn_queue_hang::LostRange r = rn_queue_hang::lostRange(
+                                fence0, ring ? gfxSeqSubmitted : seqSubmitted, ring != 0);
+                            markWorkLost(r, ring);
+                            gpuOwner->navi33QueueStalls++;
+                            gpuOwner->navi33QueueLost += rn_queue_hang::countLost(r);
+                            gpuOwner->publishNavi33QueueStall(in->seq);
+                            IOLockUnlock(gpuOwner->queueLock);
+                        }
                     }
                 }
                 rn_uc_wait_seq_result *o = static_cast<rn_uc_wait_seq_result *>(args->structureOutput);
@@ -2839,11 +3457,19 @@ public:
                 IOLockLock(gpuOwner->queueLock);
                 o->signaled = fenceWord(ring);
                 o->reached = seqDone(o->signaled, in->seq);
+                o->served_by_irq = servedByIrq;
                 {
                     const uint32_t from = ring ? gfxLostFrom : lostFrom, to = ring ? gfxLostTo : lostTo;
                     if (o->reached && static_cast<int32_t>(in->seq - from) >= 0 && static_cast<int32_t>(to - in->seq) >= 0) o->status = RN_UC_SEQ_LOST;
                 }
                 IOLockUnlock(gpuOwner->queueLock);
+                if (irqWait) {
+                    // what the owner has seen, and what the queue wrote into its
+                    // end-of-pipe buffer when the work was done
+                    gpuOwner->navi33WaitDoneMs = static_cast<uint32_t>(rn_now_ns() / 1000000ull);
+                    if (o->reached) rn_navi33_irq_eop_state(&gpuOwner->gpu, &gpuOwner->navi33IrqState);
+                    gpuOwner->publishNavi33Irq();
+                }
                 if (timeout) rn_gc_safe_mode(&gpuOwner->gpu, 0);
                 rc = kIOReturnSuccess;
             }
@@ -3047,11 +3673,38 @@ public:
             if ((sized(args, 0, sizeof(rn_uc_reset_result)) || sized(args, sizeof(uint32_t), sizeof(rn_uc_reset_result))) && fenceIdx >= 0) {
                 const bool gfx = args->structureInputSize != 0 && *static_cast<const uint32_t *>(args->structureInput) == 1;   // the optional input names the queue: 1 graphics, otherwise compute
                 if (gfx && !gpuOwner->gfxQueueOk) break;
+                rn_uc_reset_result *o = static_cast<rn_uc_reset_result *>(args->structureOutput);
+                memset(o, 0, sizeof(*o));
+                if (gpuOwner->navi33Card) {
+                    // Navi 33: the queue belongs to the MES and has a reset of
+                    // its own. The reset below drives the Navi 32 SDMA queue
+                    // and must not run on this card; this one takes the queue
+                    // away from the scheduler, empties the software ring and
+                    // maps the queue again.
+                    struct rn_navi33_mes_reset_result reset;
+                    IOLockLock(gpuOwner->queueLock);
+                    const u32 err = rn_navi33_mes_reset(&gpuOwner->gpu,
+                        gpuOwner->nativeComputeDma.workspace(), &reset);
+                    if (err == RN_NAVI33_COMPUTE_OK) {
+                        gpuOwner->navi33QueueResets++;
+                        // the work that was queued did not run
+                        const rn_queue_hang::LostRange r = rn_queue_hang::lostRange(
+                            fenceWord(0), seqSubmitted, false);
+                        markWorkLost(r, 0);
+                        gpuOwner->navi33QueueLost += rn_queue_hang::countLost(r);
+                    }
+                    IOLockUnlock(gpuOwner->queueLock);
+                    gpuOwner->publishNavi33QueueStall(0);
+                    o->status = err;
+                    o->resets = gpuOwner->navi33QueueResets;
+                    o->lost_from = lostFrom;
+                    o->lost_to = lostTo;
+                    rc = kIOReturnSuccess;
+                    break;
+                }
                 uint32_t info[4];
                 IOLockLock(gpuOwner->queueLock);
                 const int rr = gfx ? gpuOwner->resetGfxQueue(info) : gpuOwner->resetQueue(info);
-                rn_uc_reset_result *o = static_cast<rn_uc_reset_result *>(args->structureOutput);
-                memset(o, 0, sizeof(*o));
                 o->status = rr == 0 ? 0 : (info[0] ? info[0] : 0xff);
                 o->resets = gfx ? gpuOwner->gfxQueueResets : gpuOwner->queueResets;
                 o->lost_from = gfx ? gfxLostFrom : lostFrom;
@@ -3126,7 +3779,16 @@ int RedNaviProbe::resetGfxQueue(uint32_t info[4]) {
 }
 
 IOReturn RedNaviProbe::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) {
-    if (!gpuLive || !doorbellKeep || !handler) return kIOReturnNotReady;
+    if (!handler) return kIOReturnBadArgument;
+    // Navi 32: the memory hub is on, the GART window is set up and the
+    // doorbell BAR is kept for later submissions. Navi 33 has its own doorbell
+    // mapping and its own GART window, and the native path says when it is up:
+    // gpuLive belongs to the Navi 32 path and is never set on this card.
+    if (navi33Card) {
+        if (!navi33NativeReady) return kIOReturnNotReady;
+    } else if (!gpuLive || !doorbellKeep) {
+        return kIOReturnNotReady;
+    }
     uint32_t anyone = 0;
     if (!(PE_parse_boot_argn("rednavi_uc_anyone", &anyone, sizeof(anyone)) && anyone == 1) &&
         IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
@@ -3152,8 +3814,12 @@ void RedNaviProbe::destroyBo(int idx) {
     RNLockGuard g(boLock);
     if (!bos || idx < 0 || idx >= static_cast<int>(kBoCap) || !bos[idx].size || bos[idx].quarantined) return;
     if (bos[idx].gart) {
-        const uint32_t firstPage = static_cast<uint32_t>((bos[idx].gpuVa - 0x2000000000ull) / 4096);
-        for (uint32_t p = 0; p < bos[idx].size / 4096; p++) rn_gart_unmap_page(&gpu, &gmcLive, firstPage + p);
+        // The window a buffer lives in: the Navi 32 one on a Navi 32 card, the
+        // one the native path opened on a Navi 33.
+        const uint64_t base = bos[idx].navi33 ? navi33Gmc.gart_start : 0x2000000000ull;
+        const struct rn_gmc *gmc = bos[idx].navi33 ? &navi33Gmc : &gmcLive;
+        const uint32_t firstPage = static_cast<uint32_t>((bos[idx].gpuVa - base) / 4096);
+        for (uint32_t p = 0; p < bos[idx].size / 4096; p++) rn_gart_unmap_page(&gpu, gmc, firstPage + p);
         if (rn_gart_flush(&gpu) != 0) {
             // The device may still cache a valid translation. Retain its DMA
             // mapping and backing until reboot; never recycle this BO slot.
@@ -3276,6 +3942,9 @@ void RedNaviProbe::vmUnmap(int vmid, uint64_t vaPage, uint32_t pages) {
 }
 
 int RedNaviProbe::createHostBo(uint32_t size, bool writeCombine, bool gart) {
+    // Navi 33 has no Navi 32 GART window and no per-VMID address spaces: a
+    // buffer of a connection is wired into the window the native path opened.
+    if (navi33Card) return createNavi33HostBo(size);
     RNLockGuard g(boLock);
     if (!gpuLive || !bos || size == 0 || size > kBoMaxBytes) return -1;
     int slot = -1;
@@ -3347,6 +4016,95 @@ int RedNaviProbe::createHostBo(uint32_t size, bool writeCombine, bool gart) {
     if (gart) gartNextPage += pages;
     boBytes += size;
     return quarantined ? -1 : idx;
+}
+
+// A buffer of a connection on Navi 33: host pages wired into the GART window
+// the native path opened, above the pages the native path owns. The pages are
+// new to the hub, so no invalidation is needed for them (the same reason the
+// boot path does not need one for the queue memory).
+int RedNaviProbe::createNavi33HostBo(uint32_t size) {
+    RNLockGuard g(boLock);
+    if (!navi33Card || !navi33NativeReady || !bos || size == 0 || size > kBoMaxBytes) return -1;
+    int slot = -1;
+    for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
+    if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
+    if (slot < 0) return -1;
+    size = (size + 4095u) & ~4095u;
+    const uint32_t pages = size / 4096;
+    const uint64_t windowPages = (navi33Gmc.gart_end - navi33Gmc.gart_start) / 4096ull;
+    if (navi33BoNextPage + pages > windowPages) return -1;
+    if (boBytes + size > boBudget) return -1;
+    IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, size, 4096);
+    if (!md) return -1;
+    void *cpu = md->getBytesNoCopy();
+    if (!cpu) { md->release(); return -1; }
+    memset(cpu, 0, size);
+    IODMACommand *dma = IODMACommand::withSpecification(kIODMACommandOutputHost64, rn_dma::kGmc11DmaAddressBits, 0, IODMACommand::kMapped, 0, 4096, nullptr, 0);
+    if (!dma || dma->setMemoryDescriptor(md) != kIOReturnSuccess) {
+        if (dma) dma->release();
+        md->release();
+        return -1;
+    }
+    uint64_t *bus = static_cast<uint64_t *>(IOMalloc(sizeof(uint64_t) * pages));
+    if (!bus) {
+        dma->complete(); dma->clearMemoryDescriptor(); dma->release();
+        md->release();
+        return -1;
+    }
+    const rn_dma::Result mapping = rn_dma::collectPages<IODMACommand::Segment64>(bus, pages, size,
+        [dma](uint64_t *offset, IODMACommand::Segment64 *segments, uint32_t *count) {
+            UInt64 dmaOffset = *offset;
+            UInt32 dmaCount = *count;
+            const IOReturn status = dma->genIOVMSegments(&dmaOffset, segments, &dmaCount);
+            *offset = dmaOffset;
+            *count = dmaCount;
+            return status == kIOReturnSuccess;
+        });
+    if (!mapping.ok()) {
+        IOFree(bus, sizeof(uint64_t) * pages);
+        dma->complete(); dma->clearMemoryDescriptor(); dma->release();
+        md->release();
+        return -1;
+    }
+    for (uint32_t p = 0; p < pages; p++) rn_gart_map_page(&gpu, &navi33Gmc, navi33BoNextPage + p, bus[p]);
+    bool bad = false;
+    for (uint32_t p = 0; p < pages && !bad; p++)
+        if (rn_gart_read_pte(&gpu, &navi33Gmc, navi33BoNextPage + p) != rn_system_pte(bus[p])) bad = true;
+    if (bad) {
+        for (uint32_t p = 0; p < pages; p++) rn_gart_unmap_page(&gpu, &navi33Gmc, navi33BoNextPage + p);
+        IOFree(bus, sizeof(uint64_t) * pages);
+        dma->complete(); dma->clearMemoryDescriptor(); dma->release();
+        md->release();
+        return -1;
+    }
+    const int idx = slot;
+    if (static_cast<uint32_t>(slot) == boCount) boCount++;
+    bos[idx] = {md, dma, navi33Gmc.gart_start + static_cast<uint64_t>(navi33BoNextPage) * 4096, size, bus, true};
+    bos[idx].navi33 = true;
+    navi33BoNextPage += pages;
+    boBytes += size;
+    return idx;
+}
+
+// The diagnostic dispatch into a buffer the caller names, on the queue the
+// native path mapped. The boot path and this one run the same code.
+u32 RedNaviProbe::navi33RunMarker(uint64_t gpu_va, void *cpu) {
+    if (!navi33Card || !navi33NativeReady || !cpu || !gpu_va) return RN_NAVI33_COMPUTE_NOT_READY;
+    if (!queueLock) return RN_NAVI33_COMPUTE_NOT_READY;
+    IOLockLock(queueLock);
+    memset(&navi33UserCompute, 0, sizeof(navi33UserCompute));
+    const u32 err = rn_navi33_run_marker(&gpu, nativeComputeDma.workspace(), gpu_va, cpu, &navi33UserCompute);
+    IOLockUnlock(queueLock);
+    return err;
+}
+
+// The queues that stopped making progress, and the work that was lost. A
+// property, not a log line: IOLog does not always reach the log, and a stall
+// that cannot be seen cannot be diagnosed.
+void RedNaviProbe::publishNavi33QueueStall(uint32_t seq) {
+    const char *const names[] = {"stalls", "lost", "seq", "mes_resets", "refused_resets"};
+    const uint32_t vals[] = {navi33QueueStalls, navi33QueueLost, seq, navi33QueueResets, navi33ResetRefused};
+    rnPublish(this, "navi33-queue-stall", names, vals, 5);
 }
 
 // A buffer in VRAM, from the device-local pool or, for `visible`, from the part of the aperture the CPU can reach. A visible buffer is cleared through the aperture; a device-local
@@ -3440,7 +4198,6 @@ __attribute__((noinline)) void RedNaviProbe::publishMes(const struct rn_mes_resu
     rnPublish(this, "mes-ring-head", rn, mr.ring_head, 8);
     static const char *const ktn[] = {"a_scratch", "a_pc", "b_scratch", "b_pc", "c_scratch", "c_pc"};
     rnPublish(this, "mes-kiq-test", ktn, mr.ktest, 6);
-    static const char *const pn[] = {"cleaner", "flags"};
     static const char *const bn[] = {"gc0", "gc1", "gc2", "gc3", "mmhub0", "mmhub1", "mmhub2", "oss0", "oss1"};
     const uint32_t bv[] = {gpu.reg_offset[RN_GC_HWIP][0][0], gpu.reg_offset[RN_GC_HWIP][0][1], gpu.reg_offset[RN_GC_HWIP][0][2], gpu.reg_offset[RN_GC_HWIP][0][3],
                            gpu.reg_offset[RN_MMHUB_HWIP][0][0], gpu.reg_offset[RN_MMHUB_HWIP][0][1], gpu.reg_offset[RN_MMHUB_HWIP][0][2],
@@ -4494,7 +5251,16 @@ bool RedNaviProbe::start(IOService *provider) {
     // This is not a runtime safety certification even in an opt-in build.
     const uint16_t vendorId = pci->configRead16(kIOPCIConfigVendorID);
     const uint16_t deviceId = pci->configRead16(kIOPCIConfigDeviceID);
-    if (vendorId == 0x1002u && deviceId == 0x7480u) {
+    uint32_t nativeSmuArg = 0;
+    // Checkpoint 5 is the last step of the ladder: it adds the GFXHUB, the
+    // RS64 entry points, the MES and one bounded dispatch to checkpoint 4.
+    // The range has to include it, or the whole native path stays off and
+    // the ladder silently stops at checkpoint 4.
+    const bool nativeInitRequested = vendorId == 0x1002u && deviceId == 0x7480u &&
+        PE_parse_boot_argn("rnsmu", &nativeSmuArg, sizeof(nativeSmuArg)) &&
+        nativeSmuArg >= 1u && nativeSmuArg <= 5u;
+    navi33Card = vendorId == 0x1002u && deviceId == 0x7480u;
+    if (navi33Card) {
 #if defined(RN_ENABLE_NAVI33_UNSAFE_P4)
         constexpr bool kExperimentalP4Built = true;
 #else
@@ -4514,6 +5280,20 @@ bool RedNaviProbe::start(IOService *provider) {
         IOLog("RedNavi: WARNING unsafe Navi33 P4 explicitly enabled; "
               "this may hang the sole GPU/display\n");
     }
+
+    RNNativeInitGuard nativeInit(pci, this);
+    if (nativeInitRequested && !nativeInit.acquire()) {
+        // Never take over an already attached framebuffer or GPU driver.
+        IOLog("RedNavi: native SMU boot window unavailable; no GPU access\n");
+        nativeInit.release();
+        const char *const names[] = {"requested", "blocker", "command_sent",
+                                    "handshake_verified"};
+        const uint32_t values[] = {1u, 7u, 0u, 0u};
+        rnPublish(this, "navi33-native-smu-version", names, values, 4);
+        registerService();
+        return true;
+    }
+    setProperty("navi33-native-smu-requested", nativeInitRequested);
 
     modeLock = IOLockAlloc();
     boLock = IOLockAlloc();
@@ -4970,9 +5750,10 @@ bool RedNaviProbe::start(IOService *provider) {
                 uint32_t carveArg = 0;
                 const bool carveRequested =
                     navi33VramLedgerOwned &&
-                    PE_parse_boot_argn("rednavi_navi33_allocator_carve_probe",
-                                       &carveArg, sizeof(carveArg)) &&
-                    carveArg == 1u;
+                    (nativeInitRequested ||
+                     (PE_parse_boot_argn("rednavi_navi33_allocator_carve_probe",
+                                        &carveArg, sizeof(carveArg)) &&
+                      carveArg == 1u));
                 rn_navi33::allocator_carve::Input carveInput{};
                 carveInput.requested = carveRequested;
                 carveInput.ledgerOwned = navi33VramLedgerOwned;
@@ -5221,6 +6002,15 @@ bool RedNaviProbe::start(IOService *provider) {
                                    &p7StepArg, sizeof(p7StepArg));
                 p7StepArg =
                     rn_navi33::p7_runtime::sanitizeStep(p7StepArg);
+                // Native checkpoints: rnsmu=1 stops after the SMU query;
+                // rnsmu=2 adds SETUP_TMR; rnsmu=3 loads the remaining
+                // firmware through fence 23 without starting RLC/GC/MES.
+                // rnsmu=4 uses the validated common prefix through MEC P3
+                // (step 19/fence 16), then a separate native-order tail.
+                if (nativeInitRequested)
+                    p7StepArg = nativeSmuArg == 1u ? 5u :
+                                nativeSmuArg == 2u ? 6u :
+                                nativeSmuArg == 3u ? 26u : 19u;
 
                 rn_navi33::p7_runtime::Input p7Input{};
                 p7Input.step = p7StepArg;
@@ -5338,7 +6128,7 @@ bool RedNaviProbe::start(IOService *provider) {
                     sizeof(kRNPspChain) / sizeof(kRNPspChain[0]));
                 p7ChainTarget = p7ChainTotal;
                 uint32_t p7LimitArg = 0;
-                if (PE_parse_boot_argn(
+                if (!nativeInitRequested && PE_parse_boot_argn(
                         "rednavi_navi33_p7_psp_limit",
                         &p7LimitArg, sizeof(p7LimitArg)) &&
                     p7LimitArg > 0 && p7LimitArg < p7ChainTarget) {
@@ -5571,10 +6361,11 @@ bool RedNaviProbe::start(IOService *provider) {
                 // No command is authorized by this stage expansion alone.
                 uint32_t p713StageArgRaw = 0u;
                 const bool p713StageOptIn =
-                    PE_parse_boot_argn(
+                    (nativeInitRequested && nativeSmuArg >= 3u) ||
+                    (PE_parse_boot_argn(
                         "rednavi_navi33_p713_stage_expand",
                         &p713StageArgRaw, sizeof(p713StageArgRaw)) &&
-                    p713StageArgRaw == 1u;
+                    p713StageArgRaw == 1u);
                 rn_navi33::p713_stage_expand::Input p713StageInput{};
                 p713StageInput.requested = p7StepArg >= 15u;
                 p713StageInput.explicitOptIn = p713StageOptIn;
@@ -5938,6 +6729,99 @@ bool RedNaviProbe::start(IOService *provider) {
                           p73n, p73v,
                           sizeof(p73v) / sizeof(p73v[0]));
 
+                if (nativeInitRequested) {
+                    namespace fw = rn_navi33::mp1_fwflags_smn_probe;
+                    rn_smu13_version_result versionResult{};
+                    versionResult.version = 0xffffffffu;
+                    fw::Transcript flags{};
+                    uint32_t nbifBase = 0;
+                    uint32_t blocker = 1; // acknowledged PMFW required
+                    int versionRc = -EAGAIN;
+                    bool claim = false;
+                    const bool layout = check.observed.smu.major == 13u &&
+                        check.observed.smu.minor == 0u &&
+                        check.observed.smu.revision == 7u &&
+                        fw::supportedPf0RsmuVersion(check.nbio.major,
+                            check.nbio.minor, check.nbio.revision) &&
+                        ipBase(108, &nbifBase, 1);
+                    if (p73PmfwAccepted && !p7SubmitTransportQuarantined &&
+                        nativeInit.held()) {
+                        fw::Report flagsPlan{};
+                        if (!layout || !fw::checkedNbifOffsets(nbifBase,
+                                regs->getLength(), &flagsPlan.indexByteOffset,
+                                &flagsPlan.dataByteOffset)) {
+                            blocker = 2; // discovered NBIO/MP1 layout rejected
+                        } else {
+                            // This is a status read after real PMFW acceptance.
+                            // It has no dependency on the unrelated GC fence 23.
+                            flagsPlan.error = fw::Error::Ok;
+                            flagsPlan.mayProbe = true;
+                            flags = fw::sampleSerialized(flagsPlan,
+                                [&]() { spin_lock(&gpu.mmio_idx_lock); },
+                                [&]() { spin_unlock(&gpu.mmio_idx_lock); },
+                                [&](uint32_t off) { return rd(off); },
+                                [&](uint32_t off, uint32_t v) { wr(off, v); });
+                            if (!fw::validTranscript(flags)) {
+                                blocker = 3; // SMN selection/restore failed
+                            } else if (!fw::interruptsEnabled(flags.firmwareFlags, true)) {
+                                blocker = 4; // MP1 interrupts are not enabled
+                            } else {
+                                claim = rn_navi33::smu_lifetime_latch::claimOnce(
+                                    gNavi33SmuKextImageAttemptClaim);
+                                if (!claim) {
+                                    blocker = 5;
+                                    versionRc = -EBUSY;
+                                } else {
+                                    versionRc = rn_smu13_get_version_once(&gpu,
+                                        &nativeSmuVersionState, &versionResult);
+                                    blocker = versionRc == 0 ? 0u : 6u;
+                                }
+                            }
+                        }
+                    }
+                    const char *const names[] = {
+                        "requested", "bootstrap_step", "blocker", "transport_rc",
+                        "provider_arbitration_held", "provider_open_by_rednavi",
+                        "no_foreign_clients_at_acquire", "pmfw_accepted",
+                        "smn_status_valid", "fw_flags", "index_restored",
+                        "attempt_claimed", "response_before", "response_clear_written",
+                        "response_after_clear", "parameter_clear_written",
+                        "command_sent", "command_id", "response", "version",
+                        "polls", "elapsed_ns_lo", "elapsed_ns_hi", "timed_out",
+                        "handshake_verified", "gc_mes_rlc_started"
+                    };
+                    const uint32_t values[] = {
+                        1u, p7StepArg, blocker, static_cast<uint32_t>(versionRc),
+                        static_cast<uint32_t>(nativeInit.held()),
+                        static_cast<uint32_t>(nativeInit.held()),
+                        static_cast<uint32_t>(nativeInit.held()),
+                        static_cast<uint32_t>(p73PmfwAccepted),
+                        static_cast<uint32_t>(fw::validTranscript(flags)),
+                        flags.firmwareFlags,
+                        static_cast<uint32_t>(flags.restoreWritten &&
+                            flags.restoredIndex == flags.originalIndex),
+                        static_cast<uint32_t>(claim), versionResult.response_before,
+                        static_cast<uint32_t>(versionResult.response_clear_written),
+                        versionResult.response_after_clear,
+                        static_cast<uint32_t>(versionResult.parameter_clear_written),
+                        static_cast<uint32_t>(versionResult.command_sent),
+                        PPSMC_MSG_GetSmuVersion, versionResult.response,
+                        versionResult.version, versionResult.polls,
+                        static_cast<uint32_t>(versionResult.elapsed_ns),
+                        static_cast<uint32_t>(versionResult.elapsed_ns >> 32),
+                        static_cast<uint32_t>(versionResult.timed_out),
+                        static_cast<uint32_t>(versionResult.verified), 0u
+                    };
+                    rnPublish(this, "navi33-native-smu-version", names, values,
+                              sizeof(values) / sizeof(values[0]));
+                    IOLog("RedNavi: native SMU GetSmuVersion blocker=%u rc=%d "
+                          "sent=%u response=0x%x version=0x%x verified=%u\n",
+                          blocker, versionRc, versionResult.command_sent,
+                          versionResult.response, versionResult.version,
+                          versionResult.verified);
+                    nativeRlc.smuVerified = versionRc == 0 && versionResult.verified;
+                }
+
                 rn_navi33::p7_postpsp::Input postInput{};
                 postInput.pspAlive = p7SosAfter != 0;
                 postInput.gartReady = p7GartReady;
@@ -5965,10 +6849,11 @@ bool RedNaviProbe::start(IOService *provider) {
                     rn_navi33::p7_postpsp::inspect(postInput);
                 uint32_t p74OptInValue = 0;
                 const bool p74OptIn =
-                    PE_parse_boot_argn(
+                    (nativeInitRequested && nativeSmuArg >= 2u) ||
+                    (PE_parse_boot_argn(
                         "rednavi_navi33_p74_setup_tmr",
                         &p74OptInValue, sizeof(p74OptInValue)) &&
-                    p74OptInValue == 1u;
+                    p74OptInValue == 1u);
                 rn_navi33::p74_tmr::Input p74Input{};
                 p74Input.requested = p7StepArg >= 6u;
                 p74Input.explicitOptIn = p74OptIn;
@@ -6108,9 +6993,10 @@ bool RedNaviProbe::start(IOService *provider) {
                 // already-mapped PMFW stage only after completed fence 3.
                 uint32_t p75OptInRaw = 0u;
                 const bool p75OptIn =
-                    PE_parse_boot_argn("rednavi_navi33_p75_sdma_th0",
+                    (nativeInitRequested && nativeSmuArg >= 3u) ||
+                    (PE_parse_boot_argn("rednavi_navi33_p75_sdma_th0",
                         &p75OptInRaw, sizeof(p75OptInRaw)) &&
-                    p75OptInRaw == 1u;
+                    p75OptInRaw == 1u);
 
                 rn_navi33::p75_sdma::Input p75Input{};
                 p75Input.requested = p7StepArg >= 7u;
@@ -6288,10 +7174,11 @@ bool RedNaviProbe::start(IOService *provider) {
                 // PSP status 0, and matching Navi33 firmware source.
                 uint32_t p76OptInRaw = 0u;
                 const bool p76OptIn =
-                    PE_parse_boot_argn(
+                    (nativeInitRequested && nativeSmuArg >= 3u) ||
+                    (PE_parse_boot_argn(
                         "rednavi_navi33_p76_sdma_th1",
                         &p76OptInRaw, sizeof(p76OptInRaw)) &&
-                    p76OptInRaw == 1u;
+                    p76OptInRaw == 1u);
                 rn_navi33::p76_sdma::Input p76Input{};
                 p76Input.requested = p7StepArg >= 8u;
                 p76Input.explicitOptIn = p76OptIn;
@@ -6472,10 +7359,11 @@ bool RedNaviProbe::start(IOService *provider) {
                 // A separate boot arg is required even with Step 9.
                 uint32_t p77OptInRaw = 0u;
                 const bool p77OptIn =
-                    PE_parse_boot_argn(
+                    (nativeInitRequested && nativeSmuArg >= 3u) ||
+                    (PE_parse_boot_argn(
                         "rednavi_navi33_p77_gc_pfp",
                         &p77OptInRaw, sizeof(p77OptInRaw)) &&
-                    p77OptInRaw == 1u;
+                    p77OptInRaw == 1u);
                 rn_navi33::p77_gc_pfp::Input p77Input{};
                 p77Input.requested = p7StepArg >= 9u;
                 p77Input.explicitOptIn = p77OptIn;
@@ -6655,10 +7543,11 @@ bool RedNaviProbe::start(IOService *provider) {
                 // An explicit opt-in is required in addition to Step 10.
                 uint32_t p78OptInRaw = 0u;
                 const bool p78OptIn =
-                    PE_parse_boot_argn(
+                    (nativeInitRequested && nativeSmuArg >= 3u) ||
+                    (PE_parse_boot_argn(
                         "rednavi_navi33_p78_pfp_p0",
                         &p78OptInRaw, sizeof(p78OptInRaw)) &&
-                    p78OptInRaw == 1u;
+                    p78OptInRaw == 1u);
                 rn_navi33::p78_gc_pfp_p0::Input p78Input{};
                 p78Input.requested = p7StepArg >= 10u;
                 p78Input.explicitOptIn = p78OptIn;
@@ -6832,10 +7721,11 @@ bool RedNaviProbe::start(IOService *provider) {
                 // Independent explicit boot arg after seventh fence.
                 uint32_t p79OptInRaw = 0u;
                 const bool p79OptIn =
-                    PE_parse_boot_argn(
+                    (nativeInitRequested && nativeSmuArg >= 3u) ||
+                    (PE_parse_boot_argn(
                         "rednavi_navi33_p79_pfp_p1",
                         &p79OptInRaw, sizeof(p79OptInRaw)) &&
-                    p79OptInRaw == 1u;
+                    p79OptInRaw == 1u);
                 rn_navi33::p79_gc_pfp_p1::Input p79Input{};
                 p79Input.requested = p7StepArg >= 11u;
                 p79Input.explicitOptIn = p79OptIn;
@@ -7011,10 +7901,11 @@ bool RedNaviProbe::start(IOService *provider) {
                 // Do not stage ME data/stack or start any GC/MES queue.
                 uint32_t p710OptInRaw = 0u;
                 const bool p710OptIn =
-                    PE_parse_boot_argn(
+                    (nativeInitRequested && nativeSmuArg >= 3u) ||
+                    (PE_parse_boot_argn(
                         "rednavi_navi33_p710_gc_me",
                         &p710OptInRaw, sizeof(p710OptInRaw)) &&
-                    p710OptInRaw == 1u;
+                    p710OptInRaw == 1u);
                 rn_navi33::p710_gc_me::Input p710Input{};
                 p710Input.requested = p7StepArg >= 12u;
                 p710Input.explicitOptIn = p710OptIn;
@@ -7196,10 +8087,11 @@ bool RedNaviProbe::start(IOService *provider) {
                 // and all graphics engine/queue starts remain disabled.
                 uint32_t p711OptInRaw = 0u;
                 const bool p711OptIn =
-                    PE_parse_boot_argn(
+                    (nativeInitRequested && nativeSmuArg >= 3u) ||
+                    (PE_parse_boot_argn(
                         "rednavi_navi33_p711_gc_me_p0",
                         &p711OptInRaw, sizeof(p711OptInRaw)) &&
-                    p711OptInRaw == 1u;
+                    p711OptInRaw == 1u);
                 rn_navi33::p711_gc_me_p0::Input p711Input{};
                 p711Input.requested = p7StepArg >= 13u;
                 p711Input.explicitOptIn = p711OptIn;
@@ -7383,10 +8275,11 @@ bool RedNaviProbe::start(IOService *provider) {
                 // No MEC/RLC/MES or graphics engine/queue startup.
                 uint32_t p712OptInRaw = 0u;
                 const bool p712OptIn =
-                    PE_parse_boot_argn(
+                    (nativeInitRequested && nativeSmuArg >= 3u) ||
+                    (PE_parse_boot_argn(
                         "rednavi_navi33_p712_gc_me_p1",
                         &p712OptInRaw, sizeof(p712OptInRaw)) &&
-                    p712OptInRaw == 1u;
+                    p712OptInRaw == 1u);
                 rn_navi33::p712_gc_me_p1::Input p712Input{};
                 p712Input.requested = p7StepArg >= 14u;
                 p712Input.explicitOptIn = p712OptIn;
@@ -7573,10 +8466,11 @@ bool RedNaviProbe::start(IOService *provider) {
                 // MEC data stacks, RLC, MES and queues remain off.
                 uint32_t p713OptInRaw = 0u;
                 const bool p713OptIn =
-                    PE_parse_boot_argn(
+                    (nativeInitRequested && nativeSmuArg >= 3u) ||
+                    (PE_parse_boot_argn(
                         "rednavi_navi33_p713_gc_mec",
                         &p713OptInRaw, sizeof(p713OptInRaw)) &&
-                    p713OptInRaw == 1u;
+                    p713OptInRaw == 1u);
                 rn_navi33::p713_gc_mec::Input p713Input{};
                 p713Input.requested = p7StepArg >= 15u;
                 p713Input.explicitOptIn = p713OptIn;
@@ -7775,10 +8669,11 @@ bool RedNaviProbe::start(IOService *provider) {
                 // LOAD_IP_FW(type=94); no MEC engine/queue startup.
                 uint32_t p714OptInRaw = 0u;
                 const bool p714OptIn =
-                    PE_parse_boot_argn(
+                    (nativeInitRequested && nativeSmuArg >= 3u) ||
+                    (PE_parse_boot_argn(
                         "rednavi_navi33_p714_mec_p0",
                         &p714OptInRaw, sizeof(p714OptInRaw)) &&
-                    p714OptInRaw == 1u;
+                    p714OptInRaw == 1u);
                 rn_navi33::p714_gc_mec_p0::Input p714Input{};
                 p714Input.requested = p7StepArg >= 16u;
                 p714Input.explicitOptIn = p714OptIn;
@@ -7979,10 +8874,11 @@ bool RedNaviProbe::start(IOService *provider) {
                 // P0 accepted at fence13. No engine/queue startup.
                 uint32_t p715OptInRaw = 0u;
                 const bool p715OptIn =
-                    PE_parse_boot_argn(
+                    (nativeInitRequested && nativeSmuArg >= 3u) ||
+                    (PE_parse_boot_argn(
                         "rednavi_navi33_p715_mec_p1",
                         &p715OptInRaw, sizeof(p715OptInRaw)) &&
-                    p715OptInRaw == 1u;
+                    p715OptInRaw == 1u);
                 rn_navi33::p715_gc_mec_p1::Input p715Input{};
                 p715Input.requested = p7StepArg >= 17u;
                 p715Input.explicitOptIn = p715OptIn;
@@ -8186,10 +9082,11 @@ bool RedNaviProbe::start(IOService *provider) {
                 // P1 accepted at fence14. No engine/queue startup.
                 uint32_t p716OptInRaw = 0u;
                 const bool p716OptIn =
-                    PE_parse_boot_argn(
+                    (nativeInitRequested && nativeSmuArg >= 3u) ||
+                    (PE_parse_boot_argn(
                         "rednavi_navi33_p716_mec_p2",
                         &p716OptInRaw, sizeof(p716OptInRaw)) &&
-                    p716OptInRaw == 1u;
+                    p716OptInRaw == 1u);
                 rn_navi33::p716_gc_mec_p2::Input p716Input{};
                 p716Input.requested = p7StepArg >= 18u;
                 p716Input.explicitOptIn = p716OptIn;
@@ -8393,10 +9290,11 @@ bool RedNaviProbe::start(IOService *provider) {
                 // P2 accepted at fence15. No engine/queue startup.
                 uint32_t p717OptInRaw = 0u;
                 const bool p717OptIn =
-                    PE_parse_boot_argn(
+                    (nativeInitRequested && nativeSmuArg >= 3u) ||
+                    (PE_parse_boot_argn(
                         "rednavi_navi33_p717_mec_p3",
                         &p717OptInRaw, sizeof(p717OptInRaw)) &&
-                    p717OptInRaw == 1u;
+                    p717OptInRaw == 1u);
                 rn_navi33::p717_gc_mec_p3::Input p717Input{};
                 p717Input.requested = p7StepArg >= 19u;
                 p717Input.explicitOptIn = p717OptIn;
@@ -8593,14 +9491,1126 @@ bool RedNaviProbe::start(IOService *provider) {
                 rnPublish(this, "navi33-p7-gc-mec-p3-runtime",
                           p717Names, p717Values,
                           sizeof(p717Values) / sizeof(p717Values[0]));
+
+                // Native checkpoint 4 uses the Linux ucode-id order after
+                // the common MEC-P3 prefix. The old numbered diagnostic
+                // tail below remains disabled (p7StepArg=19); none of its
+                // fixed fences or acceptance flags describe these replies.
+                if (nativeInitRequested && nativeSmuArg >= 4u) {
+                    namespace rlc = rn_navi33::rlc_readonly_preflight;
+                    // blocker: 0 ready, 1 not requested, 2 ownership,
+                    // 3 SMU handshake, 4 firmware metadata, 5 prefix,
+                    // 6 staging, 7 GC register addresses, 8 image command,
+                    // 9 autoload compiled out, 10 autoload command,
+                    // 11 DisallowGfxOff command, 12 RLC not boot complete.
+                    uint32_t gc0 = 0, gc1 = 0;
+                    uint32_t cpOffset = 0, bootOffset = 0, imuOffset = 0;
+                    const bool gcAddresses = ipBase(kRNHwIdGc, &gc0, 0) &&
+                        ipBase(kRNHwIdGc, &gc1, 1) &&
+                        rlc::checkedRegister(gc0, rlc::kCpStatDword,
+                            regs->getLength(), &cpOffset) &&
+                        rlc::checkedRegister(gc1, rlc::kRlcBootloadDword,
+                            regs->getLength(), &bootOffset) &&
+                        rlc::checkedRegister(gc1, rlc::kImuScratchDword,
+                            regs->getLength(), &imuOffset);
+                    const bool prefixAccepted = p73PmfwAccepted &&
+                        p74Accepted && p75Accepted && p76Accepted &&
+                        p77Accepted && p78Accepted && p79Accepted &&
+                        p710Accepted && p711Accepted && p712Accepted &&
+                        p713Accepted && p714Accepted && p715Accepted &&
+                        p716Accepted && p717Accepted &&
+                        p717FenceExpected == 16u && p717FenceObserved == 16u &&
+                        pspFence == 16u && !p7SubmitTransportQuarantined;
+                    if (prefixAccepted)
+                        nativeRlc.lastPspFence = p717FenceObserved;
+                    const bool stageOwned = p717Input.stageOwnerRetained &&
+                        p713StagePlan.mayExpand && p73StagePrepared &&
+                        p73StageMapped && p73StagePteVerified &&
+                        navi33PmfwPrepared && navi33PmfwMapped &&
+                        navi33PmfwBuf && navi33PmfwBuf->getBytesNoCopy() &&
+                        navi33PmfwStageBytes == p713StagePlan.targetStageBytes &&
+                        navi33PmfwBuf->getLength() >= navi33PmfwStageBytes;
+                    bool metadataVerified = false;
+                    uint32_t imageCount = 0u;
+                    uint32_t autoloadCompiled = 0u;
+                    uint32_t bootPolls = 0u;
+#ifdef RN_ENABLE_NAVI33_RLC_AUTOLOAD_UNSAFE
+                    autoloadCompiled = 1u;
+#endif
+                    const auto capture = [&](NativePspResult &result,
+                                             bool fenceOk, uint32_t status) {
+                        result.submitted = p7SubmitWasIssued;
+                        result.responseValid = p7SubmitResponseValid;
+                        result.fenceOk = fenceOk;
+                        result.status = result.responseValid ? status : 0xffffffffu;
+                        result.fenceBefore = p7SubmitFenceBefore;
+                        result.fenceExpected = p7SubmitFenceExpected;
+                        result.fenceObserved = p7SubmitFenceObserved;
+                        result.fencePolls = p7SubmitPolls;
+                        result.wptrBefore = p7SubmitWptrBefore;
+                        result.wptrAfter = p7SubmitWptrAfter;
+                        result.rptrBefore = p7SubmitRptrBefore;
+                        result.rptrAfterKick = p7SubmitRptrAfterKick;
+                        result.rptrFinal = p7SubmitRptrFinal;
+                        result.transportError = p7SubmitTransportError;
+                        result.quarantined = p7SubmitTransportQuarantined;
+                        result.accepted = result.submitted && fenceOk &&
+                            result.responseValid && result.status == 0u &&
+                            result.fenceExpected == result.fenceBefore + 1u &&
+                            result.fenceObserved == result.fenceExpected &&
+                            !result.transportError && !result.quarantined;
+                        nativeRlc.lastPspFence = result.fenceObserved;
+                        nativeRlc.transportQuarantined = result.quarantined;
+                    };
+                    const auto publishCommand = [&](const char *name,
+                                                     const NativePspResult &r) {
+                        const char *const names[] = {
+                            "command_id", "fw_type", "firmware_bytes",
+                            "submitted", "response_valid", "status", "fence_ok",
+                            "fence_before", "fence_expected", "fence_observed",
+                            "fence_polls", "wptr_before", "wptr_after",
+                            "rptr_before", "rptr_after_kick", "rptr_final",
+                            "transport_error", "transport_quarantined", "accepted"
+                        };
+                        const uint32_t values[] = {
+                            r.command, r.firmwareType, r.firmwareBytes,
+                            static_cast<uint32_t>(r.submitted),
+                            static_cast<uint32_t>(r.responseValid), r.status,
+                            static_cast<uint32_t>(r.fenceOk), r.fenceBefore,
+                            r.fenceExpected, r.fenceObserved, r.fencePolls,
+                            r.wptrBefore, r.wptrAfter, r.rptrBefore,
+                            r.rptrAfterKick, r.rptrFinal, r.transportError,
+                            static_cast<uint32_t>(r.quarantined),
+                            static_cast<uint32_t>(r.accepted)
+                        };
+                        rnPublish(this, name, names, values,
+                                  sizeof(values) / sizeof(values[0]));
+                    };
+#if defined(RN_HAVE_NAVI33_MES_FW) && \
+    defined(RN_NAVI33_MES_FW_METADATA_V1) && \
+    defined(RN_NAVI33_MES_FW_SOURCE_VERIFIED) && \
+    defined(RN_HAVE_NAVI33_GC_IMU_FW) && \
+    defined(RN_NAVI33_GC_IMU_FW_METADATA_V1) && \
+    defined(RN_NAVI33_GC_IMU_FW_SOURCE_VERIFIED) && \
+    defined(RN_HAVE_NAVI33_GC_RLC_FW) && \
+    defined(RN_NAVI33_GC_RLC_FW_METADATA_V1) && \
+    defined(RN_NAVI33_GC_RLC_FW_COMPONENTS_V1) && \
+    defined(RN_NAVI33_GC_RLC_FW_SOURCE_VERIFIED)
+                    struct NativeImage {
+                        const char *property;
+                        const unsigned char *data;
+                        uint32_t bytes;
+                        uint32_t type;
+                        size_t arrayBytes;
+                    };
+                    // amdgpu_ucode.h / amdgpu_rlc.c v6.12: nonempty
+                    // supplements are PSP images too. RLC_G is LAST, and
+                    // psp_load_non_psp_fw starts autoload immediately after it.
+                    const NativeImage images[] = {
+                        {"navi33-native-fw-mes-sched-code", kRNNavi33MesSchedCodeFw, kRNNavi33MesSchedCodeBytes, 33u, sizeof(kRNNavi33MesSchedCodeFw)},
+                        {"navi33-native-fw-mes-sched-data", kRNNavi33MesSchedDataFw, kRNNavi33MesSchedDataBytes, 34u, sizeof(kRNNavi33MesSchedDataFw)},
+                        {"navi33-native-fw-mes-kiq-code", kRNNavi33MesKiqCodeFw, kRNNavi33MesKiqCodeBytes, 81u, sizeof(kRNNavi33MesKiqCodeFw)},
+                        {"navi33-native-fw-mes-kiq-data", kRNNavi33MesKiqDataFw, kRNNavi33MesKiqDataBytes, 82u, sizeof(kRNNavi33MesKiqDataFw)},
+                        {"navi33-native-fw-imu-i", kRNNavi33GcImuIFw, kRNNavi33GcImuIBytes, 68u, sizeof(kRNNavi33GcImuIFw)},
+                        {"navi33-native-fw-imu-d", kRNNavi33GcImuDFw, kRNNavi33GcImuDBytes, 69u, sizeof(kRNNavi33GcImuDFw)},
+                        {"navi33-native-fw-rlc-gpm", kRNNavi33GcRlcGpmFw, kRNNavi33GcRlcGpmBytes, kRNNavi33GcRlcGpmType, sizeof(kRNNavi33GcRlcGpmFw)},
+                        {"navi33-native-fw-rlc-srm", kRNNavi33GcRlcSrmFw, kRNNavi33GcRlcSrmBytes, kRNNavi33GcRlcSrmType, sizeof(kRNNavi33GcRlcSrmFw)},
+                        {"navi33-native-fw-rlc-iram", kRNNavi33GcRlcIramFw, kRNNavi33GcRlcIramBytes, kRNNavi33GcRlcIramType, sizeof(kRNNavi33GcRlcIramFw)},
+                        {"navi33-native-fw-rlc-dram", kRNNavi33GcRlcDramFw, kRNNavi33GcRlcDramBytes, kRNNavi33GcRlcDramType, sizeof(kRNNavi33GcRlcDramFw)},
+                        {"navi33-native-fw-rlc-p", kRNNavi33GcRlcPFw, kRNNavi33GcRlcPBytes, kRNNavi33GcRlcPType, sizeof(kRNNavi33GcRlcPFw)},
+                        {"navi33-native-fw-rlc-v", kRNNavi33GcRlcVFw, kRNNavi33GcRlcVBytes, kRNNavi33GcRlcVType, sizeof(kRNNavi33GcRlcVFw)},
+                        {"navi33-native-fw-rlc-g", kRNNavi33GcRlcGFw, kRNNavi33GcRlcGBytes, 8u, sizeof(kRNNavi33GcRlcGFw)}
+                    };
+                    imageCount = sizeof(images) / sizeof(images[0]);
+                    metadataVerified = p717Input.identityVerified &&
+                        check.observed.gc.major == 11u &&
+                        check.observed.gc.minor == 0u &&
+                        check.observed.gc.revision == 2u &&
+                        RN_NAVI33_MES_FW_SOURCE_VERIFIED == 1 &&
+                        RN_NAVI33_GC_IMU_FW_SOURCE_VERIFIED == 1 &&
+                        RN_NAVI33_GC_RLC_FW_SOURCE_VERIFIED == 1 &&
+                        kRNNavi33MesIpMajor == 11u && kRNNavi33MesIpMinor == 0u && kRNNavi33MesIpRevision == 2u &&
+                        kRNNavi33MesSchedSourceBytes == 256288u &&
+                        kRNNavi33MesKiqSourceBytes == 218400u &&
+                        kRNNavi33GcImuIpMajor == 11u && kRNNavi33GcImuIpMinor == 0u && kRNNavi33GcImuIpRevision == 2u &&
+                        kRNNavi33GcImuSourceBytes == 132352u &&
+                        kRNNavi33GcRlcIpMajor == 11u && kRNNavi33GcRlcIpMinor == 0u && kRNNavi33GcRlcIpRevision == 2u &&
+                        kRNNavi33GcRlcSourceBytes == 178848u &&
+                        kRNNavi33GcRlcHeaderMajor == 2u &&
+                        kRNNavi33GcRlcHeaderMinor == 3u &&
+                        kRNNavi33GcRlcSupplementCount == 6u && imageCount == 13u;
+                    for (uint32_t i = 0; i < imageCount; ++i)
+                        metadataVerified = metadataVerified && images[i].bytes &&
+                            images[i].bytes == images[i].arrayBytes &&
+                            (images[i].bytes & 3u) == 0u &&
+                            images[i].bytes <= navi33PmfwStageBytes;
+                    if (!nativeInit.held()) nativeRlc.blocker = 2u;
+                    else if (!nativeRlc.smuVerified) nativeRlc.blocker = 3u;
+                    else if (!metadataVerified) nativeRlc.blocker = 4u;
+                    else if (!prefixAccepted) nativeRlc.blocker = 5u;
+                    else if (!stageOwned) nativeRlc.blocker = 6u;
+                    else if (!gcAddresses) nativeRlc.blocker = 7u;
+                    else {
+                        nativeRlc.tailAttempted = true;
+                        uint8_t *const nativeStage = static_cast<uint8_t *>(
+                            navi33PmfwBuf->getBytesNoCopy());
+                        for (uint32_t i = 0; i < imageCount; ++i) {
+                            NativePspResult &result = nativeRlc.commands[i];
+                            result.command = kRNPspCmdLoadIpFw;
+                            result.firmwareType = images[i].type;
+                            result.firmwareBytes = images[i].bytes;
+                            if (!nativeInit.held() || p7SubmitTransportQuarantined ||
+                                pspFence != 16u + i) {
+                                nativeRlc.failedImage = i;
+                                nativeRlc.blocker = 8u;
+                                break;
+                            }
+                            memset(nativeStage, 0, navi33PmfwStageBytes);
+                            memcpy(nativeStage, images[i].data, images[i].bytes);
+                            __sync_synchronize();
+                            const uint32_t args[] = {
+                                static_cast<uint32_t>(p73StageGpuVa),
+                                static_cast<uint32_t>(p73StageGpuVa >> 32),
+                                images[i].bytes, images[i].type
+                            };
+                            uint32_t response[4] = {0xffffffffu, 0xffffffffu,
+                                                    0xffffffffu, 0xffffffffu};
+                            const bool fenceOk = pspSubmitP7(p71RingGpuVa,
+                                p71CmdGpuVa, p71FenceGpuVa, kRNPspCmdLoadIpFw,
+                                args, 4u, response, 4u);
+                            capture(result, fenceOk, response[0]);
+                            result.accepted = result.accepted &&
+                                result.fenceExpected == 17u + i;
+                            publishCommand(images[i].property, result);
+                            IOLog("RedNavi: native firmware %u/%u type=%u bytes=%u "
+                                  "fence=%u/%u status=0x%x accepted=%u\n",
+                                  i + 1u, imageCount, images[i].type, images[i].bytes,
+                                  result.fenceObserved, result.fenceExpected,
+                                  result.status, result.accepted);
+                            if (!result.accepted) {
+                                nativeRlc.failedImage = i;
+                                nativeRlc.blocker = 8u;
+                                break;
+                            }
+                            ++nativeRlc.acceptedImages;
+                        }
+                        nativeRlc.firmwareComplete =
+                            nativeRlc.acceptedImages == imageCount;
+                    }
+#else
+                    nativeRlc.blocker = 4u;
+#endif
+                    if (nativeRlc.firmwareComplete) {
+                        nativeRlc.blocker = 9u;
+#ifdef RN_ENABLE_NAVI33_RLC_AUTOLOAD_UNSAFE
+                        NativePspResult &result = nativeRlc.commands[13];
+                        result.command = kRNPspCmdAutoloadRlc;
+                        nativeRlc.blocker = 10u;
+                        if (nativeInit.held() && nativeRlc.smuVerified &&
+                            metadataVerified && gcAddresses &&
+                            pspFence == 16u + imageCount &&
+                            !p7SubmitTransportQuarantined) {
+                            uint32_t response = 0xffffffffu;
+                            const bool fenceOk = pspSubmitP7(p71RingGpuVa,
+                                p71CmdGpuVa, p71FenceGpuVa,
+                                kRNPspCmdAutoloadRlc, nullptr, 0u, &response, 1u);
+                            capture(result, fenceOk, response);
+                            result.accepted = result.accepted &&
+                                result.fenceExpected == 17u + imageCount;
+                            nativeRlc.autoloadAck = result.accepted;
+                            // Linux smu_v13_0_gfx_off_control(false) explicitly
+                            // supports MP1 13.0.7. Keep GFX powered while the
+                            // subsequent GC/MES initialization owns this window.
+                            // No PPT, allowed-feature mask or feature-enable
+                            // command is inferred from a firmware ACK.
+                            if (nativeRlc.autoloadAck && nativeInit.held()) {
+                                // Linux brings the SMU up between the PSP
+                                // autoload and the wait for the RLC:
+                                // amdgpu_smu_init runs before
+                                // gfx_v11_0_hw_init. This path never did that:
+                                // the 0.0.56 run recorded
+                                // smu_feature_setup_performed = 0 and the RLC
+                                // never reported BOOTLOAD_COMPLETE.
+                                //
+                                // The order is Linux's smu_smc_hw_setup: the
+                                // driver and tool table addresses in VRAM,
+                                // the DC BTC, then the feature enable. The
+                                // allowed feature mask is not sent: the
+                                // firmware rejects it here and Linux does not
+                                // send it either. The enable without the two
+                                // table addresses made the power firmware stop
+                                // answering messages a few seconds later (see
+                                // the rednavi_smu_enable experiment in
+                                // smuProbe).
+                                const uint64_t drvMc = kRNVramMcBase + 0x0C300000ull;
+                                const uint64_t toolMc = kRNVramMcBase + 0x0C320000ull;
+                                for (uint32_t o = 0; o < 0x40000u; o += 4)
+                                    vramWrite(0x0C300000ull + o, 0);
+                                struct { uint32_t msg; uint32_t arg; } setup[] = {
+                                    {PPSMC_MSG_SetDriverDramAddrHigh,
+                                     static_cast<uint32_t>(drvMc >> 32)},
+                                    {PPSMC_MSG_SetDriverDramAddrLow,
+                                     static_cast<uint32_t>(drvMc)},
+                                    {PPSMC_MSG_SetToolsDramAddrHigh,
+                                     static_cast<uint32_t>(toolMc >> 32)},
+                                    {PPSMC_MSG_SetToolsDramAddrLow,
+                                     static_cast<uint32_t>(toolMc)},
+                                    {PPSMC_MSG_RunDcBtc, 0u},
+                                    {PPSMC_MSG_EnableAllSmuFeatures, 0u},
+                                };
+                                static_assert(sizeof(setup) / sizeof(setup[0]) ==
+                                    NativeRlcState::kSmuSetupSteps,
+                                    "the SMU setup table and the recorded step count must agree");
+                                nativeRlc.smuFeatureSetup = true;
+                                for (uint32_t s = 0; s < NativeRlcState::kSmuSetupSteps; ++s) {
+                                    uint32_t arg = 0u, resp = 0u;
+                                    // The DC BTC can take seconds; the other
+                                    // steps are mailbox round trips.
+                                    const int rc = rn_smu13_send(&gpu, setup[s].msg,
+                                        setup[s].arg, &arg, &resp, 3000000u);
+                                    nativeRlc.setupStepRc[s] = static_cast<uint32_t>(rc);
+                                    nativeRlc.setupStepResponse[s] = resp;
+                                    if (setup[s].msg == PPSMC_MSG_EnableAllSmuFeatures) {
+                                        nativeRlc.featureEnableRc = static_cast<uint32_t>(rc);
+                                        nativeRlc.featureEnableResponse = resp;
+                                    }
+                                    IOLog("RedNavi: native SMU setup %u/%u msg=%u rc=%d resp=0x%x\n",
+                                          s + 1u, NativeRlcState::kSmuSetupSteps,
+                                          setup[s].msg, rc, resp);
+                                    if (rc == -ETIMEDOUT) {
+                                        nativeRlc.smuSetupTimedOut = true;
+                                        nativeRlc.transportQuarantined = true;
+                                        break;
+                                    }
+                                }
+                                uint32_t reply = 0u;
+                                nativeRlc.gfxoffRc = rn_smu13_send(&gpu,
+                                    PPSMC_MSG_DisallowGfxOff, 0u, &reply,
+                                    &nativeRlc.gfxoffResponse, 500000u);
+                                nativeRlc.gfxoffDisabled =
+                                    nativeRlc.gfxoffRc == 0 &&
+                                    nativeRlc.gfxoffResponse == 1u;
+                                nativeRlc.transportQuarantined =
+                                    nativeRlc.transportQuarantined ||
+                                    nativeRlc.gfxoffRc == -ETIMEDOUT;
+                                nativeRlc.blocker = nativeRlc.gfxoffDisabled ? 12u : 11u;
+                                // ACK and boot-ready remain independent facts.
+                                // A failed SMU command is never followed by a
+                                // fabricated response, retry or GC write.
+                                // Linux waits usec_timeout (100 ms) for the
+                                // autoload to complete; this window is ten
+                                // times that, so a slow RLC is still a fast
+                                // RLC by Linux's standard.
+                                static const uint32_t trailPolls[NativeRlcState::kBootTrailPoints] = {
+                                    1u, 100u, 250u, 500u, 750u, 1000u
+                                };
+                                for (uint32_t p = 0; p < NativeRlcState::kBootTrailPoints; ++p) {
+                                    nativeRlc.bootTrailPoll[p] = 0xffffffffu;
+                                    nativeRlc.bootTrailStatus[p] = 0xffffffffu;
+                                }
+                                for (uint32_t sample = 0; sample < 1000u; ++sample) {
+                                    nativeRlc.cpStat = rd(cpOffset);
+                                    nativeRlc.bootloadStatus = rd(bootOffset);
+                                    bootPolls = sample + 1u;
+                                    for (uint32_t p = 0; p < NativeRlcState::kBootTrailPoints; ++p) {
+                                        if (bootPolls == trailPolls[p]) {
+                                            nativeRlc.bootTrailPoll[p] = bootPolls;
+                                            nativeRlc.bootTrailStatus[p] = nativeRlc.bootloadStatus;
+                                        }
+                                    }
+                                    if (rn_navi33::p725_rlc_autoload::
+                                        hardwareBootComplete(nativeRlc.cpStat,
+                                            nativeRlc.bootloadStatus)) {
+                                        nativeRlc.bootComplete = true;
+                                        if (nativeRlc.gfxoffDisabled)
+                                            nativeRlc.blocker = 0u;
+                                        break;
+                                    }
+                                    IOSleep(1);
+                                }
+                                nativeRlc.imuScratch0 = rd(imuOffset);
+                            }
+                        }
+                        publishCommand("navi33-native-autoload-command", result);
+#endif
+                    }
+                    nativeRlc.transportQuarantined =
+                        nativeRlc.transportQuarantined || p7SubmitTransportQuarantined;
+                    const char *const names[] = {
+                        "checkpoint", "blocker", "provider_arbitration_held",
+                        "smu_handshake_verified", "prefix_accepted",
+                        "firmware_metadata_verified", "stage_owned",
+                        "gc_register_addresses_verified", "tail_attempted",
+                        "image_count", "accepted_images", "failed_image",
+                        "firmware_complete", "autoload_build_enabled",
+                        "autoload_psp_accepted", "last_psp_fence",
+                        "transport_quarantined", "gfxoff_command_id",
+                        "gfxoff_transport_rc", "gfxoff_response", "gfxoff_disabled",
+                        "cp_stat", "bootload_status", "imu_scratch0", "boot_polls",
+                        "rlc_bootload_complete", "smu_feature_setup_performed",
+                        "feature_enable_rc", "feature_enable_response",
+                        "gc_engine_started", "compute_verified"
+                    };
+                    const uint32_t values[] = {
+                        nativeSmuArg, nativeRlc.blocker,
+                        static_cast<uint32_t>(nativeInit.held()),
+                        static_cast<uint32_t>(nativeRlc.smuVerified),
+                        static_cast<uint32_t>(prefixAccepted),
+                        static_cast<uint32_t>(metadataVerified),
+                        static_cast<uint32_t>(stageOwned),
+                        static_cast<uint32_t>(gcAddresses),
+                        static_cast<uint32_t>(nativeRlc.tailAttempted),
+                        imageCount, nativeRlc.acceptedImages, nativeRlc.failedImage,
+                        static_cast<uint32_t>(nativeRlc.firmwareComplete),
+                        autoloadCompiled, static_cast<uint32_t>(nativeRlc.autoloadAck),
+                        nativeRlc.lastPspFence,
+                        static_cast<uint32_t>(nativeRlc.transportQuarantined),
+                        PPSMC_MSG_DisallowGfxOff,
+                        static_cast<uint32_t>(nativeRlc.gfxoffRc),
+                        nativeRlc.gfxoffResponse,
+                        static_cast<uint32_t>(nativeRlc.gfxoffDisabled),
+                        nativeRlc.cpStat, nativeRlc.bootloadStatus,
+                        nativeRlc.imuScratch0, bootPolls,
+                        static_cast<uint32_t>(nativeRlc.bootComplete),
+                        static_cast<uint32_t>(nativeRlc.smuFeatureSetup),
+                        nativeRlc.featureEnableRc, nativeRlc.featureEnableResponse,
+                        0u, 0u
+                    };
+                    rnPublish(this, "navi33-native-rlc", names, values,
+                              sizeof(values) / sizeof(values[0]));
+                    // What the SMU answered to each step of the Linux
+                    // smu_smc_hw_setup sequence, and what the RLC boot status
+                    // was at fixed points of the wait. A boot that still does
+                    // not boot the RLC has to say so with evidence.
+                    {
+                        const char *const sn[] = {
+                            "performed", "steps", "timed_out",
+                            "drv_hi_rc", "drv_hi_resp", "drv_lo_rc", "drv_lo_resp",
+                            "tool_hi_rc", "tool_hi_resp", "tool_lo_rc", "tool_lo_resp",
+                            "btc_rc", "btc_resp", "enable_rc", "enable_resp",
+                            "trail_poll_1", "trail_status_1",
+                            "trail_poll_2", "trail_status_2",
+                            "trail_poll_3", "trail_status_3",
+                            "trail_poll_4", "trail_status_4",
+                            "trail_poll_5", "trail_status_5",
+                            "trail_poll_6", "trail_status_6"
+                        };
+                        uint32_t sv[27] = {};
+                        sv[0] = static_cast<uint32_t>(nativeRlc.smuFeatureSetup);
+                        sv[1] = NativeRlcState::kSmuSetupSteps;
+                        sv[2] = static_cast<uint32_t>(nativeRlc.smuSetupTimedOut);
+                        for (uint32_t s = 0; s < NativeRlcState::kSmuSetupSteps; ++s) {
+                            sv[3 + s * 2] = nativeRlc.setupStepRc[s];
+                            sv[4 + s * 2] = nativeRlc.setupStepResponse[s];
+                        }
+                        for (uint32_t p = 0; p < NativeRlcState::kBootTrailPoints; ++p) {
+                            sv[15 + p * 2] = nativeRlc.bootTrailPoll[p];
+                            sv[16 + p * 2] = nativeRlc.bootTrailStatus[p];
+                        }
+                        rnPublish(this, "navi33-native-smu-setup", sn, sv,
+                                  sizeof(sv) / sizeof(sv[0]));
+                    }
+                    IOLog("RedNavi: native RLC blocker=%u images=%u/%u "
+                          "autoload_ack=%u gfxoff_rc=%d response=0x%x "
+                          "cp_stat=0x%x bootload=0x%x boot_complete=%u\n",
+                          nativeRlc.blocker, nativeRlc.acceptedImages, imageCount,
+                          nativeRlc.autoloadAck, nativeRlc.gfxoffRc,
+                          nativeRlc.gfxoffResponse, nativeRlc.cpStat,
+                          nativeRlc.bootloadStatus, nativeRlc.bootComplete);
+                }
+
+                // Native checkpoint 5: the GC, the MES and one bounded
+                // dispatch. The order is the one the project's own policy
+                // demands (navi33_gc_queue_bringup.h): the RLC must have
+                // booted, then the GFXHUB, then the RS64 entry points, then
+                // the GC constants, then the MES, then owned queue memory,
+                // then the doorbell, then a GPU-produced fence. Every step
+                // below is gated on what THIS boot observed; a PSP
+                // acknowledgement is never taken for a running engine.
+                if (nativeInitRequested && nativeSmuArg >= 5u) {
+                    namespace bringup = rn_navi33::gc_queue_bringup;
+                    bringup::Input bringupInput{};
+                    bringupInput.rlcBootComplete = nativeRlc.bootComplete;
+                    static struct rn_navi33_compute_result computeResult;
+                    struct rn_navi33_compute_boot boot {};
+                    uint32_t blocker = 0;
+                    uint32_t mappingError = 0xffffffffu;
+                    uint32_t badPte = 0xffffffffu;
+                    uint32_t doorbellLengthKb = 0;
+                    uint32_t gfxFlushRc = -1;
+                    struct rn_gart_flush_result gfxFlushResult {};
+                    struct rn_gart_flush_result gfxFlushRetryResult {};
+                    struct rn_gfxhub_state gfxHubState {};
+                    uint32_t gfxFlushRetryRc = -1;
+                    uint32_t cpHaltUs = 0xffffffffu;
+                    uint32_t cpStatAfterHalt = 0xffffffffu;
+                    bool gfxHubReady = false;
+                    bool workspaceReady = false;
+                    bool doorbellReady = false;
+                    uint32_t mesStep = 0;
+                    PE_parse_boot_argn("rednavi_navi33_native_mes_step",
+                                       &mesStep, sizeof(mesStep));
+                    if (mesStep > 5u) mesStep = 5u;
+                    // The per VMID request of the GFXHUB invalidate engine is a
+                    // diagnostic only: on this chip it wedges the translation
+                    // unit of the hub (see the checkpoint notes).
+                    uint32_t nativeGartFlush = 0;
+                    PE_parse_boot_argn("rednavi_navi33_native_gart_flush",
+                                       &nativeGartFlush,
+                                       sizeof(nativeGartFlush));
+
+                    // 1. The RLC has to be running, the SMU has to have
+                    //    answered, and the firmware has to have been
+                    //    accepted. These are four separate facts.
+                    const bool rlcBooted = nativeRlc.bootComplete &&
+                        nativeRlc.gfxoffDisabled && nativeRlc.firmwareComplete &&
+                        nativeRlc.smuVerified && nativeInit.held();
+                    if (!rlcBooted) {
+                        blocker = 1;
+                    } else {
+                        // 2. The GFXHUB and the MMHUB: the GART aperture and
+                        //    the VMID 0 page table. The page table is NOT
+                        //    cleared: the PSP staging and the PMFW staging
+                        //    pages are still mapped and still owned by the
+                        //    PSP runtime ring. The GFXHUB is only touched now
+                        //    that the RLC has booted and the GC is out of
+                        //    GFXOFF: before that it is not safe to write.
+                        navi33Gmc = p7Gmc;
+                        rn_gfxhub_enable(&gpu, &p7Gmc);
+                        rn_gart_prepare_invalidation(&gpu);
+                        rn_gfxhub_read_state(&gpu, &gfxHubState);
+                        rn_mmhub_enable(&gpu, &p7Gmc);
+                        gfxHubReady = true;
+                        bringupInput.gfxHubInitialized = true;
+
+                        // 3. The queue memory: one retained host allocation
+                        //    whose real DMA pages are mapped into the GART
+                        //    above the PSP staging pages.
+                        if (nativeComputeDma.prepare()) {
+                            if (nativeComputeDma.mapGart(&gpu, p7Gmc)) {
+                                // The GC reaches host memory through the
+                                // GFXHUB, which has its own TLB. It has to
+                                // see the new entries; the MMHUB flush above
+                                // only covers the other hub.
+                                if (nativeGartFlush) {
+                                    gfxFlushRc = rn_gart_flush_ex(&gpu, 1,
+                                                                  &gfxFlushResult);
+                                    // The engine takes the request (the
+                                    // semaphore goes busy) and cannot finish
+                                    // it: the translation unit of the GFXHUB
+                                    // stays busy and the command processor
+                                    // never becomes idle again. Linux halts the
+                                    // ME and the PFP and waits for the command
+                                    // processor to go idle before it touches
+                                    // the GC (gfx_v11_0_cp_gfx_enable); do the
+                                    // same and send the request again, then
+                                    // give the command processor back what was
+                                    // taken.
+                                    if (gfxFlushRc != 0 &&
+                                        gfxFlushResult.cpStatAfter != 0) {
+                                        u32 cpStat = 0xffffffffu;
+                                        cpHaltUs = rn_cp_halt(&gpu, 100000,
+                                                              &cpStat);
+                                        cpStatAfterHalt = cpStat;
+                                        if (cpStat == 0)
+                                            gfxFlushRetryRc = rn_gart_flush_ex(
+                                                &gpu, 1, &gfxFlushRetryResult);
+                                        rn_cp_unhalt(&gpu);
+                                    }
+                                } else {
+                                    // The per VMID request of the invalidate
+                                    // engine wedges the GFXHUB on this chip:
+                                    // the engine takes the request, the
+                                    // translation unit stays busy and the
+                                    // command processor reports UTCL2IU_BUSY
+                                    // from then on. The global invalidation
+                                    // is what a page table that was just
+                                    // written needs, and the hub answers it
+                                    // from the CPU, so that is what runs here.
+                                    gfxFlushRc = rn_gart_invalidate_global(
+                                        &gpu, &gfxFlushResult);
+                                }
+                                // The per VMID acknowledge of the GFXHUB
+                                // invalidation only arrives when the GFX
+                                // firmware writes the request (Linux
+                                // amdgpu_gmc_fw_reg_write_reg_wait); a request
+                                // written by the CPU is not acknowledged on
+                                // this chip, and Linux does not treat that as
+                                // a failure either (gmc_v11_0_flush_gpu_tlb
+                                // returns void). What the mapping needs is an
+                                // invalidated GFXHUB TLB: the whole L1 TLB and
+                                // the L2 cache are invalidated, and the page
+                                // table was read back page by page before this.
+                                workspaceReady =
+                                    gfxFlushResult.globalInvalidated != 0;
+                                if (workspaceReady)
+                                    bringupInput.queueMemoryOwnerVerified = true;
+                            } else {
+                                mappingError = nativeComputeDma.mappingError;
+                                badPte = nativeComputeDma.badPte;
+                            }
+                        } else {
+                            mappingError = nativeComputeDma.mappingError;
+                        }
+
+                        // 4. The doorbell BAR. The MES writes the queue's
+                        //    doorbell itself; without the mapping the queue
+                        //    would never be woken.
+                        if (workspaceReady) {
+                            if (!nativeDoorbellMap)
+                                nativeDoorbellMap = pci->mapDeviceMemoryWithRegister(
+                                    kIOPCIConfigBaseAddress0 + 2 * 4);
+                            if (nativeDoorbellMap) {
+                                uint32_t before[3] = {};
+                                // The two S2A doorbell steering entries are written here, the way
+                                // gfx_v11_0_gfx_init writes them for every gfx11 chip
+                                // (nbio_v4_3_gc_doorbell_init). Without them the doorbell BAR is
+                                // not pointed at the GC: the write stays in the BAR and no queue
+                                // is woken. On the 7800 XT they read 0 before the write, so the
+                                // card does not come up with them.
+                                rn_doorbell_aperture_enable(&gpu, 1, before);
+                                uint32_t after[3] = {};
+                                rn_doorbell_steering(&gpu, after);
+                                rn_set_doorbell(reinterpret_cast<volatile void *>(
+                                    nativeDoorbellMap->getVirtualAddress()), 6);
+                                doorbellReady = true;
+                                doorbellLengthKb = static_cast<uint32_t>(
+                                    nativeDoorbellMap->getLength() >> 10);
+                                bringupInput.doorbellMapped = true;
+                                const char *const dbn[7] = {"aper_en_before", "s2a0_before",
+                                                           "s2a3_before", "aper_en_after",
+                                                           "s2a0_after", "s2a3_after",
+                                                           "length_kb"};
+                                const uint32_t dbv[7] = {before[0], before[1], before[2],
+                                                        after[0], after[1], after[2],
+                                                        doorbellLengthKb};
+                                rnPublish(this, "navi33-native-doorbell", dbn, dbv, 7);
+                            }
+                        }
+
+                        // 5. The entry points come from the verified
+                        //    firmware headers, never from a value this
+                        //    driver invented: the RS64 CP program counters
+                        //    from the PFP/ME/MEC headers, the MES program
+                        //    counters from the MES headers. Without the
+                        //    headers the counters stay zero, and the
+                        //    adapter refuses them as invalid entry points
+                        //    before it touches the GC.
+                        boot.pci_device = 0x7480u;
+                        boot.gc_major = check.observed.gc.major;
+                        boot.gc_minor = check.observed.gc.minor;
+                        boot.gc_revision = check.observed.gc.revision;
+                        boot.mp1_major = check.observed.smu.major;
+                        boot.mp1_minor = check.observed.smu.minor;
+                        boot.mp1_revision = check.observed.smu.revision;
+                        boot.firmware_accepted = nativeRlc.firmwareComplete;
+                        boot.smu_verified = nativeRlc.smuVerified;
+                        boot.rlc_autoload_accepted = nativeRlc.autoloadAck;
+                        boot.vmid0_ready = gfxHubReady;
+                        boot.host_window_owned = workspaceReady;
+                        boot.gfxoff_disabled = nativeRlc.gfxoffDisabled;
+                        boot.cp_stat = nativeRlc.cpStat;
+                        boot.rlc_bootload_status = nativeRlc.bootloadStatus;
+#if defined(RN_HAVE_NAVI33_GC_PFP_FW) && \
+    defined(RN_HAVE_NAVI33_GC_ME_FW) && \
+    defined(RN_HAVE_NAVI33_GC_MEC_FW) && \
+    defined(RN_HAVE_NAVI33_MES_FW)
+                        boot.cp_start.pfp_lo = kRNNavi33GcPfpStartLo;
+                        boot.cp_start.pfp_hi = kRNNavi33GcPfpStartHi;
+                        boot.cp_start.me_lo = kRNNavi33GcMeStartLo;
+                        boot.cp_start.me_hi = kRNNavi33GcMeStartHi;
+                        boot.cp_start.mec_lo = kRNNavi33GcMecStartLo;
+                        boot.cp_start.mec_hi = kRNNavi33GcMecStartHi;
+                        boot.mes_start[0] = kRNNavi33MesSchedStartLo;
+                        boot.mes_start[1] = kRNNavi33MesSchedStartHi;
+                        boot.mes_start[2] = kRNNavi33MesKiqStartLo;
+                        boot.mes_start[3] = kRNNavi33MesKiqStartHi;
+#endif
+                    }
+
+                    // 6. The MES and the dispatch. The adapter refuses to
+                    //    touch the GC unless every prerequisite above was
+                    //    observed in this boot.
+                    if (!blocker && workspaceReady && doorbellReady) {
+                        rn_navi33_native_compute(&gpu, nativeComputeDma.workspace(),
+                            &p7Gmc, &boot, mesStep,
+                            nativeComputeDma.outGpuVa, nativeComputeDma.outCpu,
+                            [](void *ctx, uint32_t step) {
+                                RedNaviProbe *self = static_cast<RedNaviProbe *>(ctx);
+                                const char *pn[1] = {"about_to_run"};
+                                uint32_t pv[1] = {step};
+                                rnPublish(self, "navi33-native-compute-progress",
+                                          pn, pv, 1);
+                                IOLog("RedNavi: native compute step %u\n", step);
+                                IOSleep(100);
+                            }, this, &computeResult);
+                        navi33UserBuffer = nativeComputeDma.outBuffer;
+                        navi33UserGpuVa = nativeComputeDma.outGpuVa;
+                        navi33UserPage = RNNativeComputeDma::kOutPage;
+                        navi33UserValue = computeResult.output;
+                        navi33NativeReady = nativeComputeDma.outReady;
+                        if (computeResult.error == RN_NAVI33_COMPUTE_OK)
+                            blocker = 0;
+                        else
+                            blocker = 2;
+                    } else if (!blocker) {
+                        blocker = workspaceReady ? 3 : 4;
+                    }
+                    // The interrupt owner of the compute queue (checkpoint 0.0.74). The card raises the end-of-pipe interrupt of the
+                    // compute pipe when the queue has finished a job; the driver owns that interrupt only when the boot asked for it.
+                    setupNavi33IrqOwner();
+                    bringupInput.interruptOwnerVerified = navi33IrqOwner;
+                    bringupInput.rs64Configured = computeResult.step >= 2;
+                    bringupInput.gcRegistersInitialized = computeResult.step >= 2;
+                    bringupInput.mesSchedulerRunning = computeResult.mes.sched_active & 1u;
+                    bringupInput.mesKiqRunning = computeResult.mes.kiq_active & 1u;
+                    bringupInput.scratchGpuFenceCompleted =
+                        computeResult.verified != 0;
+                    const bringup::Report report = bringup::inspect(bringupInput);
+                    const char *const cn[] = {
+                        "checkpoint", "blocker", "policy_blocker", "may_start_queue",
+                        "may_expose_queue", "rlc_booted", "gfxhub_ready",
+                        "workspace_ready", "doorbell_ready", "doorbell_length_kb",
+                        "mapping_error", "bad_pte", "gfxhub_flush_rc",
+                        "gfxhub_ack_ok", "gfxhub_tlb_invalidated",
+                        "rs64_pfp_lo", "rs64_pfp_hi", "rs64_me_lo",
+                        "rs64_me_hi", "rs64_mec_lo", "rs64_mec_hi",
+                        "rs64_programmed", "rs64_write_ok",
+                        "rs64_previously_programmed", "cp_stat_after",
+                        "cp_stat_final", "cp_busy_polls",
+                        "mes_step_requested",
+                        "compute_error", "compute_step", "cp_stat_before",
+                        "rlc_bootload_before", "mec_control", "mes_step",
+                        "mes_fw_ver0", "mes_fw_ver1", "kiq_active", "sched_active",
+                        "hw_resources_ok", "add_queue_ok", "q_active",
+                        "submit_rc", "output", "output_before", "fence",
+                        "fence_before", "polls", "fault_status", "fault_addr_lo",
+                        "fault_addr_hi", "verified"
+                    };
+                    const uint32_t cv[] = {
+                        nativeSmuArg, blocker,
+                        static_cast<uint32_t>(report.blocker),
+                        static_cast<uint32_t>(report.mayStartDiagnosticQueue),
+                        static_cast<uint32_t>(report.mayExposeGraphicsQueue),
+                        static_cast<uint32_t>(rlcBooted),
+                        static_cast<uint32_t>(gfxHubReady),
+                        static_cast<uint32_t>(workspaceReady),
+                        static_cast<uint32_t>(doorbellReady), doorbellLengthKb,
+                        mappingError, badPte, static_cast<uint32_t>(gfxFlushRc),
+                        static_cast<uint32_t>(gfxFlushResult.rc == 0),
+                        gfxFlushResult.globalInvalidated,
+                        computeResult.rs64_pfp_lo, computeResult.rs64_pfp_hi,
+                        computeResult.rs64_me_lo, computeResult.rs64_me_hi,
+                        computeResult.rs64_mec_lo, computeResult.rs64_mec_hi,
+                        computeResult.rs64_programmed,
+                        computeResult.rs64_write_ok,
+                        computeResult.rs64_previously_programmed,
+                        computeResult.cp_stat_after,
+                        computeResult.cp_stat_final,
+                        computeResult.cp_busy_polls,
+                        mesStep, computeResult.error,
+                        computeResult.step, computeResult.cp_stat_before,
+                        computeResult.rlc_bootload_before,
+                        computeResult.mec_control, computeResult.mes.step,
+                        computeResult.mes.fw_ver0, computeResult.mes.fw_ver1,
+                        computeResult.mes.kiq_active, computeResult.mes.sched_active,
+                        static_cast<uint32_t>(computeResult.mes.hw_res_ok),
+                        static_cast<uint32_t>(computeResult.mes.add_ok),
+                        computeResult.mes.q_active,
+                        static_cast<uint32_t>(computeResult.submit_rc),
+                        computeResult.output, computeResult.output_before,
+                        computeResult.fence, computeResult.fence_before,
+                        computeResult.polls, computeResult.fault_status,
+                        computeResult.fault_addr_lo, computeResult.fault_addr_hi,
+                        static_cast<uint32_t>(computeResult.verified)
+                    };
+                    rnPublish(this, "navi33-native-compute", cn, cv,
+                              sizeof(cv) / sizeof(cv[0]));
+
+                    // 7. The graphics queue (checkpoint 0.0.80). The MES maps
+                    //    the kernel graphics queue (ME 0, pipe 0, queue 0)
+                    //    from an MQD, and the queue runs a self test on it:
+                    //    a scratch register write, a write to memory and a
+                    //    RELEASE_MEM fence. Opt-in: rednavi_navi33_gfx_queue=1,
+                    //    and only when the policy above allows a graphics
+                    //    queue to exist at all.
+                    uint32_t navi33GfxArg = 0;
+                    if (report.mayExposeGraphicsQueue &&
+                        PE_parse_boot_argn("rednavi_navi33_gfx_queue", &navi33GfxArg, sizeof(navi33GfxArg)) &&
+                        navi33GfxArg == 1) {
+                        static struct rn_gfxq_result gfxResult;   // static: the kernel stack is 16 KB
+                        rn_gfx_queue_map(&gpu, &gfxResult,
+                            [](void *ctx, uint32_t step) {
+                                RedNaviProbe *self = static_cast<RedNaviProbe *>(ctx);
+                                const char *const pn[1] = {"about_to_run"};
+                                const uint32_t pv[1] = {step};
+                                rnPublish(self, "navi33-gfx-queue-progress", pn, pv, 1);
+                                IOLog("RedNavi: Navi 33 graphics queue step %u\n", step);
+                                IOSleep(100);
+                            }, this);
+                        const char *const gn[] = {
+                            "block", "step", "add_status", "add_ok",
+                            "hqd_active_before", "hqd_active", "hqd_cntl",
+                            "hqd_base", "mqd_base", "doorbell_ctl", "rptr",
+                            "wptr", "cp_stat", "me_cntl", "scratch",
+                            "write_data", "fence", "rptr_word",
+                            "fault_status", "fault_lo", "fault_hi",
+                            "csb_dwords", "ok"
+                        };
+                        const uint32_t gv[] = {
+                            static_cast<uint32_t>(rn_mes::kGraphicsBlockDriver),
+                            gfxResult.step, gfxResult.add_status, gfxResult.add_ok,
+                            gfxResult.hqd_active_before, gfxResult.hqd_active,
+                            gfxResult.hqd_cntl, gfxResult.hqd_base,
+                            gfxResult.mqd_base, gfxResult.doorbell_ctl,
+                            gfxResult.rptr, gfxResult.wptr, gfxResult.cp_stat,
+                            gfxResult.me_cntl, gfxResult.scratch,
+                            gfxResult.write_data, gfxResult.fence,
+                            gfxResult.rptr_word, gfxResult.fault_status,
+                            gfxResult.fault_lo, gfxResult.fault_hi,
+                            gfxResult.csb_dwords,
+                            static_cast<uint32_t>(gfxResult.step >= 7)
+                        };
+                        rnPublish(this, "navi33-gfx-queue", gn, gv,
+                                  sizeof(gv) / sizeof(gv[0]));
+                        // The user client may submit to this queue from now
+                        // on: it is mapped, the hardware queue is active and
+                        // it passed its self test. The same flag the Navi 32
+                        // path sets after its graphics queue.
+                        gfxQueueOk = gfxResult.step >= 7;
+                    }
+
+                    // 8. The GPU VM ladder (checkpoint 0.0.82). The first
+                    //    stage asks the GFX firmware to invalidate the TLB
+                    //    of one VMID, the way Linux does it once the MES
+                    //    runs: the request is written by the firmware, not
+                    //    by the CPU. On this card the CPU path takes the
+                    //    translation unit of the hub and never gives it
+                    //    back (0.0.59), so the firmware path is the one
+                    //    that has to work. The VMID asked for holds no
+                    //    mapping: no connection has an address space yet.
+                    //    Opt-in: rednavi_navi33_vm=1.
+                    uint32_t navi33VmArg = 0;
+                    if (PE_parse_boot_argn("rednavi_navi33_vm", &navi33VmArg,
+                                           sizeof(navi33VmArg)) &&
+                        navi33VmArg == 1) {
+                        constexpr uint32_t kProbeVmid = 7;   // the user VMIDs are 1 to 7 and none is in use
+                        static struct rn_navi33_vm_invalidate_result vmInvResult;   // static: the kernel stack is 16 KB
+                        const int vmInvRc = rn_navi33_vm_invalidate_probe(&gpu, kProbeVmid, &vmInvResult);
+                        const char *const vn[] = {
+                            "vmid", "request", "api_status", "sem_before",
+                            "ack_before", "cp_stat_before", "sem_after",
+                            "ack_after", "cp_stat_after", "sent", "ack_ok", "ok"
+                        };
+                        const uint32_t vv[] = {
+                            vmInvResult.vmid, vmInvResult.request,
+                            vmInvResult.apiStatus, vmInvResult.semBefore,
+                            vmInvResult.ackBefore, vmInvResult.cpStatBefore,
+                            vmInvResult.semAfter, vmInvResult.ackAfter,
+                            vmInvResult.cpStatAfter, vmInvResult.sent,
+                            vmInvResult.ackOk,
+                            static_cast<uint32_t>(vmInvRc == 0)
+                        };
+                        rnPublish(this, "navi33-vm-invalidate", vn, vv,
+                                  sizeof(vv) / sizeof(vv[0]));
+                    }
+
+                    // The buffer the GPU computed into, and what it left
+                    // there: a user process maps this buffer and reads it.
+                    const char *const ubn[] = {
+                        "gpu_va_lo", "gpu_va_hi", "page", "bytes", "mapped",
+                        "value", "verified"
+                    };
+                    const uint32_t ubv[] = {
+                        static_cast<uint32_t>(navi33UserGpuVa),
+                        static_cast<uint32_t>(navi33UserGpuVa >> 32),
+                        navi33UserPage,
+                        RNNativeComputeDma::kOutBytes,
+                        static_cast<uint32_t>(navi33NativeReady),
+                        static_cast<uint32_t>(navi33UserValue),
+                        static_cast<uint32_t>(computeResult.verified)
+                    };
+                    rnPublish(this, "navi33-native-user-buffer", ubn, ubv,
+                              sizeof(ubv) / sizeof(ubv[0]));
+
+                    // The queues that stopped making progress, and the work
+                    // that was lost. On this card there is no reset for the
+                    // MES queue, so a stall is reported instead of recovered.
+                    publishNavi33QueueStall(0);
+
+                    // The MES bring-up on its own: the program counter of
+                    // both MES pipes and the version each pipe reports tell
+                    // whether the image the PSP loaded is running at all.
+                    // The state the card was in before the MES was touched
+                    // is in the same property.
+                    const char *const mn[] = {
+                        "mes_step", "mes_workspace_error", "mes_cntl",
+                        "mes_p0_pc", "mes_p0_pc10", "mes_p1_pc",
+                        "mes_p1_pc10", "mes_fw_ver0", "mes_fw_ver1",
+                        "mes_kiq_active", "mes_kiq_doorbell_ctl",
+                        "mes_kiq_rptr", "mes_sched_active",
+                        "mes_sched_cfg_ok", "mes_hw_res_ok",
+                        "mes_add_ok", "mes_cp_stat0", "mes_cp_me_cntl",
+                        "mes_mec_cntl", "mes_rlc_sched", "mes_rlc_srm",
+                        "mes_bootload", "mes_fault_status",
+                        "mes_fault_addr_lo", "mes_fault_addr_hi",
+                        "mes_hqd_active", "mes_q_active",
+                        "mes_q_doorbell_ctl", "mes_sched_version",
+                        "mes_kiq_version", "mes_sched_rptr",
+                        "mes_sched_wptr", "mes_mepc", "mes_mcause",
+                        "mes_p0_pc_end", "mes_ktest0", "mes_ktest1",
+                        "mes_ktest2", "mes_ktest3", "mes_init0",
+                        "mes_init1", "mes_init2", "mes_init3",
+                        "mes_init4", "mes_init5", "mes_init6",
+                        "mes_init7", "mes_init8", "mes_init9",
+                        "mes_p0_pc_after", "mes_p1_pc_after",
+                        "mes_db_readback", "mes_kiq_wptr_lo",
+                        "mes_kiq_pq_status", "mes_kiq_ring0",
+                        "mes_kiq_ring1", "mes_kiq_ring2",
+                        "mes_kiq_ring3", "mes_kiq_ring4",
+                        "mes_kiq_ring5", "mes_kiq_ring6",
+                        "mes_kiq_ring7", "mes_sched_hqd0",
+                        "mes_sched_hqd1", "mes_sched_hqd2",
+                        "mes_sched_hqd3", "mes_sched_hqd4",
+                        "mes_sched_hqd5", "mes_sched_hqd6",
+                        "mes_sched_hqd7", "mes_sched_hqd8",
+                        "mes_sched_hqd9", "mes_ring_fence",
+                        "mes_api_status", "mes_hw_res1_status",
+                        "mes_ring_head0", "mes_ring_head1",
+                        "mes_ring_head2", "mes_ring_head3",
+                        "mes_ring_head4", "mes_ring_head5",
+                        "mes_ring_head6", "mes_ring_head7",
+                        "mes_q_pipe", "mes_q_queue",
+                        "mes_q_hqd0", "mes_q_hqd1", "mes_q_hqd2",
+                        "mes_q_hqd3", "mes_q_hqd4", "mes_q_hqd5",
+                        "mes_q_hqd6", "mes_q_hqd7", "mes_q_hqd8",
+                        "mes_q_hqd9",
+                        "mes_log0", "mes_log1", "mes_log2", "mes_log3",
+                        "mes_log4", "mes_log5", "mes_log6", "mes_log7",
+                        "mes_log8", "mes_log9", "mes_log10", "mes_log11",
+                        "mes_log12", "mes_log13", "mes_log14", "mes_log15"
+                    };
+                    const uint32_t mv[] = {
+                        computeResult.mes.step,
+                        computeResult.mes.workspace_error,
+                        computeResult.mes.cntl, computeResult.mes.p0_pc,
+                        computeResult.mes.p0_pc10, computeResult.mes.p1_pc,
+                        computeResult.mes.p1_pc10, computeResult.mes.fw_ver0,
+                        computeResult.mes.fw_ver1,
+                        computeResult.mes.kiq_active,
+                        computeResult.mes.kiq_doorbell_ctl,
+                        computeResult.mes.kiq_rptr,
+                        computeResult.mes.sched_active,
+                        static_cast<uint32_t>(computeResult.mes.sched_cfg_ok),
+                        static_cast<uint32_t>(computeResult.mes.hw_res_ok),
+                        static_cast<uint32_t>(computeResult.mes.add_ok),
+                        computeResult.mes.cp_stat0,
+                        computeResult.mes.cp_me_cntl,
+                        computeResult.mes.mec_cntl,
+                        computeResult.mes.rlc_sched,
+                        computeResult.mes.rlc_srm,
+                        computeResult.mes.bootload,
+                        computeResult.mes.fault_status,
+                        computeResult.mes.fault_addr[0],
+                        computeResult.mes.fault_addr[1],
+                        computeResult.mes.hqd_active,
+                        computeResult.mes.q_active,
+                        computeResult.mes.q_doorbell_ctl,
+                        computeResult.mes.sched_version,
+                        computeResult.mes.kiq_version,
+                        computeResult.mes.sched_rptr,
+                        computeResult.mes.sched_wptr,
+                        computeResult.mes.mepc, computeResult.mes.mcause,
+                        computeResult.mes.p0_pc_end,
+                        computeResult.mes.ktest[0],
+                        computeResult.mes.ktest[1],
+                        computeResult.mes.ktest[2],
+                        computeResult.mes.ktest[3],
+                        computeResult.mes.init_state[0],
+                        computeResult.mes.init_state[1],
+                        computeResult.mes.init_state[2],
+                        computeResult.mes.init_state[3],
+                        computeResult.mes.init_state[4],
+                        computeResult.mes.init_state[5],
+                        computeResult.mes.init_state[6],
+                        computeResult.mes.init_state[7],
+                        computeResult.mes.init_state[8],
+                        computeResult.mes.init_state[9],
+                        computeResult.mes.p0_pc_after,
+                        computeResult.mes.p1_pc_after,
+                        computeResult.mes.db_readback,
+                        computeResult.mes.kiq_wptr_lo,
+                        computeResult.mes.kiq_pq_status,
+                        computeResult.mes.kiq_ring_head[0],
+                        computeResult.mes.kiq_ring_head[1],
+                        computeResult.mes.kiq_ring_head[2],
+                        computeResult.mes.kiq_ring_head[3],
+                        computeResult.mes.kiq_ring_head[4],
+                        computeResult.mes.kiq_ring_head[5],
+                        computeResult.mes.kiq_ring_head[6],
+                        computeResult.mes.kiq_ring_head[7],
+                        computeResult.mes.sched_hqd[0],
+                        computeResult.mes.sched_hqd[1],
+                        computeResult.mes.sched_hqd[2],
+                        computeResult.mes.sched_hqd[3],
+                        computeResult.mes.sched_hqd[4],
+                        computeResult.mes.sched_hqd[5],
+                        computeResult.mes.sched_hqd[6],
+                        computeResult.mes.sched_hqd[7],
+                        computeResult.mes.sched_hqd[8],
+                        computeResult.mes.sched_hqd[9],
+                        computeResult.mes.ring_fence,
+                        computeResult.mes.api_status,
+                        computeResult.mes.hw_res1_status,
+                        computeResult.mes.ring_head[0],
+                        computeResult.mes.ring_head[1],
+                        computeResult.mes.ring_head[2],
+                        computeResult.mes.ring_head[3],
+                        computeResult.mes.ring_head[4],
+                        computeResult.mes.ring_head[5],
+                        computeResult.mes.ring_head[6],
+                        computeResult.mes.ring_head[7],
+                        computeResult.mes.q_pipe,
+                        computeResult.mes.q_queue,
+                        computeResult.mes.q_hqd[0],
+                        computeResult.mes.q_hqd[1],
+                        computeResult.mes.q_hqd[2],
+                        computeResult.mes.q_hqd[3],
+                        computeResult.mes.q_hqd[4],
+                        computeResult.mes.q_hqd[5],
+                        computeResult.mes.q_hqd[6],
+                        computeResult.mes.q_hqd[7],
+                        computeResult.mes.q_hqd[8],
+                        computeResult.mes.q_hqd[9],
+                        computeResult.mes.log_head[0],
+                        computeResult.mes.log_head[1],
+                        computeResult.mes.log_head[2],
+                        computeResult.mes.log_head[3],
+                        computeResult.mes.log_head[4],
+                        computeResult.mes.log_head[5],
+                        computeResult.mes.log_head[6],
+                        computeResult.mes.log_head[7],
+                        computeResult.mes.log_head[8],
+                        computeResult.mes.log_head[9],
+                        computeResult.mes.log_head[10],
+                        computeResult.mes.log_head[11],
+                        computeResult.mes.log_head[12],
+                        computeResult.mes.log_head[13],
+                        computeResult.mes.log_head[14],
+                        computeResult.mes.log_head[15]
+                    };
+                    rnPublish(this, "navi33-native-mes", mn, mv,
+                              sizeof(mv) / sizeof(mv[0]));
+                    IOLog("RedNavi: native compute blocker=%u policy=%u "
+                          "step=%u error=%u verified=%u fence=0x%x output=0x%x\n",
+                          blocker, static_cast<unsigned>(report.blocker),
+                          computeResult.step, computeResult.error,
+                          computeResult.verified, computeResult.fence,
+                          computeResult.output);
+
+                    // Every step of the GFXHUB invalidation, so that a
+                    // missing acknowledge can be told apart from a request
+                    // that never reached the engine. The MMHUB numbers are
+                    // the same measurement on the hub that does answer.
+                    u32 mmhubStats[3] = {0, 0, 0};
+                    rn_mmhub_flush_stats(mmhubStats);
+                    const char *const gn[] = {
+                        "gfxhub_req_written", "gfxhub_req_readback",
+                        "gfxhub_ack_before", "gfxhub_ack_last",
+                        "gfxhub_sem_before", "gfxhub_sem_after",
+                        "gfxhub_polls", "gfxhub_range_lo",
+                        "gfxhub_range_hi", "gfxhub_l2cntl2_after",
+                        "gfxhub_global_invalidated", "gfxhub_ack_ok",
+                        "gfxhub_rc", "gfxhub_cp_stat_before",
+                        "gfxhub_cp_stat_after", "gfxhub_elapsed_us",
+                        "gfxhub_flush_mode", "gfxhub_l2cntl2_cleared",
+                        "mmhub_last_ack", "mmhub_last_sem",
+                        "mmhub_flush_failures", "hub_context0_cntl",
+                        "hub_l1tlb_cntl", "hub_l2_cntl", "hub_pt_base_lo",
+                        "hub_pt_base_hi", "hub_fault_status",
+                        "cp_halt_us", "cp_stat_after_halt", "retry_rc",
+                        "retry_ack", "retry_sem", "retry_polls",
+                        "retry_cp_stat_before", "retry_cp_stat_after"
+                    };
+                    const uint32_t gv[] = {
+                        gfxFlushResult.reqWritten, gfxFlushResult.reqReadback,
+                        gfxFlushResult.ackBefore, gfxFlushResult.ackLast,
+                        gfxFlushResult.semBefore, gfxFlushResult.semAfter,
+                        gfxFlushResult.polls, gfxFlushResult.rangeLo,
+                        gfxFlushResult.rangeHi, gfxFlushResult.l2Cntl2After,
+                        gfxFlushResult.globalInvalidated,
+                        static_cast<uint32_t>(gfxFlushResult.rc == 0),
+                        static_cast<uint32_t>(gfxFlushResult.rc),
+                        gfxFlushResult.cpStatBefore, gfxFlushResult.cpStatAfter,
+                        gfxFlushResult.elapsedUs, nativeGartFlush,
+                        gfxFlushResult.l2Cntl2Cleared,
+                        mmhubStats[1], mmhubStats[2], mmhubStats[0],
+                        gfxHubState.context0Cntl, gfxHubState.l1TlbCntl,
+                        gfxHubState.l2Cntl, gfxHubState.ptBaseLo,
+                        gfxHubState.ptBaseHi, gfxHubState.faultStatus,
+                        cpHaltUs, cpStatAfterHalt,
+                        static_cast<uint32_t>(gfxFlushRetryRc),
+                        gfxFlushRetryResult.ackLast,
+                        gfxFlushRetryResult.semAfter,
+                        gfxFlushRetryResult.polls,
+                        gfxFlushRetryResult.cpStatBefore,
+                        gfxFlushRetryResult.cpStatAfter
+                    };
+                    rnPublish(this, "navi33-native-gfxhub-flush", gn, gv,
+                              sizeof(gv) / sizeof(gv[0]));
+
+                    // The invalidation over time: the command processor, the
+                    // acknowledge and the engine semaphore, sampled every
+                    // 100 ms while the request was waiting.
+                    const char *const tn[] = {
+                        "sample_count",
+                        "cp_stat_0", "cp_stat_1", "cp_stat_2", "cp_stat_3",
+                        "cp_stat_4", "cp_stat_5", "cp_stat_6", "cp_stat_7",
+                        "ack_0", "ack_1", "ack_2", "ack_3",
+                        "ack_4", "ack_5", "ack_6", "ack_7",
+                        "us_0", "us_1", "us_2", "us_3",
+                        "us_4", "us_5", "us_6", "us_7"
+                    };
+                    const uint32_t tv[] = {
+                        gfxFlushResult.sampleCount,
+                        gfxFlushResult.cpStatSamples[0],
+                        gfxFlushResult.cpStatSamples[1],
+                        gfxFlushResult.cpStatSamples[2],
+                        gfxFlushResult.cpStatSamples[3],
+                        gfxFlushResult.cpStatSamples[4],
+                        gfxFlushResult.cpStatSamples[5],
+                        gfxFlushResult.cpStatSamples[6],
+                        gfxFlushResult.cpStatSamples[7],
+                        gfxFlushResult.ackSamples[0],
+                        gfxFlushResult.ackSamples[1],
+                        gfxFlushResult.ackSamples[2],
+                        gfxFlushResult.ackSamples[3],
+                        gfxFlushResult.ackSamples[4],
+                        gfxFlushResult.ackSamples[5],
+                        gfxFlushResult.ackSamples[6],
+                        gfxFlushResult.ackSamples[7],
+                        gfxFlushResult.sampleElapsedUs[0],
+                        gfxFlushResult.sampleElapsedUs[1],
+                        gfxFlushResult.sampleElapsedUs[2],
+                        gfxFlushResult.sampleElapsedUs[3],
+                        gfxFlushResult.sampleElapsedUs[4],
+                        gfxFlushResult.sampleElapsedUs[5],
+                        gfxFlushResult.sampleElapsedUs[6],
+                        gfxFlushResult.sampleElapsedUs[7]
+                    };
+                    rnPublish(this, "navi33-native-gfxhub-trail", tn, tv,
+                              sizeof(tv) / sizeof(tv[0]));
+                }
+
                 // P7.18: RLC-G PSP LOAD_IP_FW type8 after MEC P3 fence16.
                 // This loads RLC code but does NOT start RLC, IMU or GC.
                 uint32_t p718OptInRaw = 0u;
                 const bool p718OptIn =
-                    PE_parse_boot_argn(
+                    (nativeInitRequested && nativeSmuArg >= 3u) ||
+                    (PE_parse_boot_argn(
                         "rednavi_navi33_p718_rlc_g",
                         &p718OptInRaw, sizeof(p718OptInRaw)) &&
-                    p718OptInRaw == 1u;
+                    p718OptInRaw == 1u);
                 rn_navi33::p718_rlc_g::Input p718Input{};
                 p718Input.requested = p7StepArg >= 20u;
                 p718Input.explicitOptIn = p718OptIn;
@@ -8801,10 +10811,11 @@ bool RedNaviProbe::start(IOService *provider) {
                 // after RLC_G fence 17. No IMU execution.
                 uint32_t p719OptInRaw = 0u;
                 const bool p719OptIn =
-                    PE_parse_boot_argn(
+                    (nativeInitRequested && nativeSmuArg >= 3u) ||
+                    (PE_parse_boot_argn(
                         "rednavi_navi33_p719_imu_i",
                         &p719OptInRaw, sizeof(p719OptInRaw)) &&
-                    p719OptInRaw == 1u;
+                    p719OptInRaw == 1u);
                 rn_navi33::p719_imu_i::Input p719Input{};
                 p719Input.requested = p7StepArg >= 21u;
                 p719Input.explicitOptIn = p719OptIn;
@@ -9006,10 +11017,11 @@ bool RedNaviProbe::start(IOService *provider) {
                 // after IMU_I fence 18. No IMU execution.
                 uint32_t p720OptInRaw = 0u;
                 const bool p720OptIn =
-                    PE_parse_boot_argn(
+                    (nativeInitRequested && nativeSmuArg >= 3u) ||
+                    (PE_parse_boot_argn(
                         "rednavi_navi33_p720_imu_d",
                         &p720OptInRaw, sizeof(p720OptInRaw)) &&
-                    p720OptInRaw == 1u;
+                    p720OptInRaw == 1u);
                 rn_navi33::p720_imu_d::Input p720Input{};
                 p720Input.requested = p7StepArg >= 22u;
                 p720Input.explicitOptIn = p720OptIn;
@@ -9211,10 +11223,11 @@ bool RedNaviProbe::start(IOService *provider) {
                 // Stages MES firmware only; does not start GC or queues.
                 uint32_t p721OptInRaw = 0u;
                 const bool p721OptIn =
-                    PE_parse_boot_argn(
+                    (nativeInitRequested && nativeSmuArg >= 3u) ||
+                    (PE_parse_boot_argn(
                         "rednavi_navi33_p721_mes_sched_code",
                         &p721OptInRaw, sizeof(p721OptInRaw)) &&
-                    p721OptInRaw == 1u;
+                    p721OptInRaw == 1u);
                 rn_navi33::p721_mes_sched_code::Input p721Input{};
                 p721Input.requested = p7StepArg >= 23u;
                 p721Input.explicitOptIn = p721OptIn;
@@ -9418,10 +11431,11 @@ bool RedNaviProbe::start(IOService *provider) {
                 // Stages MES firmware only; does not start GC or queues.
                 uint32_t p722OptInRaw = 0u;
                 const bool p722OptIn =
-                    PE_parse_boot_argn(
+                    (nativeInitRequested && nativeSmuArg >= 3u) ||
+                    (PE_parse_boot_argn(
                         "rednavi_navi33_p722_mes_sched_data",
                         &p722OptInRaw, sizeof(p722OptInRaw)) &&
-                    p722OptInRaw == 1u;
+                    p722OptInRaw == 1u);
                 rn_navi33::p722_mes_sched_data::Input p722Input{};
                 p722Input.requested = p7StepArg >= 24u;
                 p722Input.explicitOptIn = p722OptIn;
@@ -9625,10 +11639,11 @@ bool RedNaviProbe::start(IOService *provider) {
                 // Stages MES firmware only; does not start GC or queues.
                 uint32_t p723OptInRaw = 0u;
                 const bool p723OptIn =
-                    PE_parse_boot_argn(
+                    (nativeInitRequested && nativeSmuArg >= 3u) ||
+                    (PE_parse_boot_argn(
                         "rednavi_navi33_p723_mes_kiq_code",
                         &p723OptInRaw, sizeof(p723OptInRaw)) &&
-                    p723OptInRaw == 1u;
+                    p723OptInRaw == 1u);
                 rn_navi33::p723_mes_kiq_code::Input p723Input{};
                 p723Input.requested = p7StepArg >= 25u;
                 p723Input.explicitOptIn = p723OptIn;
@@ -9832,10 +11847,11 @@ bool RedNaviProbe::start(IOService *provider) {
                 // Stages MES firmware only; does not start GC or queues.
                 uint32_t p724OptInRaw = 0u;
                 const bool p724OptIn =
-                    PE_parse_boot_argn(
+                    (nativeInitRequested && nativeSmuArg >= 3u) ||
+                    (PE_parse_boot_argn(
                         "rednavi_navi33_p724_mes_kiq_data",
                         &p724OptInRaw, sizeof(p724OptInRaw)) &&
-                    p724OptInRaw == 1u;
+                    p724OptInRaw == 1u);
                 rn_navi33::p724_mes_kiq_data::Input p724Input{};
                 p724Input.requested = p7StepArg >= 26u;
                 p724Input.explicitOptIn = p724OptIn;
@@ -10922,9 +12938,9 @@ bool RedNaviProbe::start(IOService *provider) {
                 // A valid IP Discovery / sOS mailbox does not establish a
                 // retained MES ring, usable GPUVM or exclusive GPU owner.
                 setProperty("navi33-linux-boot-hw-writes", false);
-                IOLog("RedNavi: Navi33 P6.1 PSP status %u (NO PSP GPU commands)\n",
+                IOLog("RedNavi: Navi33 initial PSP preflight status %u\n",
                       static_cast<unsigned>(gate.status));
-                IOLog("RedNavi: Navi33 PSP status: IFWI=0x%08x sOS=0x%08x SMU=0x%08x (no commands sent)\n",
+                IOLog("RedNavi: Navi33 initial PSP snapshot: IFWI=0x%08x sOS=0x%08x SMU=0x%08x\n",
                       pspInit, pspSos, smuResp);
             } else {
                 IOLog("RedNavi: Navi33 discovery valid but required GC/MMHUB/NBIO/OSSSYS IP bases missing\n");
@@ -10937,6 +12953,9 @@ bool RedNaviProbe::start(IOService *provider) {
         }
         // A failed identity can be inspected in IORegistry. No Navi32 PSP,
         // GC, SDMA, DCN, framebuffer or Metal acceleration runs on Navi33.
+        // End the initialization window before publishing or scheduling
+        // work that could wait on another driver's attach/start.
+        nativeInit.release();
         registerService();
         // Capture real host-open state after matching has settled, not
         // inside start() as P7.28 did. Does not grant any mailbox lease.
@@ -11026,6 +13045,14 @@ void RedNaviProbe::stop(IOService *provider) {
     rn_navi33::p737_passive_mailbox_triplet::stop(p737TripletState);
     if (watchTimer) { watchTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(watchTimer); watchTimer->release(); watchTimer = nullptr; }
     if (msiSrc) { msiSrc->disable(); if (getWorkLoop()) getWorkLoop()->removeEventSource(msiSrc); msiSrc->release(); msiSrc = nullptr; }
+    if (navi33IrqSrc) {
+        navi33IrqSrc->disable();
+        if (navi33IrqWorkLoop) navi33IrqWorkLoop->removeEventSource(navi33IrqSrc);
+        navi33IrqSrc->release();
+        navi33IrqSrc = nullptr;
+    }
+    if (navi33IrqWorkLoop) { navi33IrqWorkLoop->release(); navi33IrqWorkLoop = nullptr; }
+    if (navi33IrqLock) { IOLockFree(navi33IrqLock); navi33IrqLock = nullptr; }
     if (retainDma) rn_mes_forget_workspace();   // this provider's native path; software references only, not GPU quiescence
     if (modeLock) { IOLockFree(modeLock); modeLock = nullptr; }
     rn_compute_lock_free();
@@ -11044,6 +13071,10 @@ void RedNaviProbe::stop(IOService *provider) {
     if (boLock) { IOLockFree(boLock); boLock = nullptr; }
     if (queueLock) { IOLockFree(queueLock); queueLock = nullptr; }
     if (doorbellKeep) { rn_set_doorbell(nullptr, 0); doorbellKeep->release(); doorbellKeep = nullptr; }
+    // The native path's doorbell BAR. The queue memory behind it is not
+    // given back (the GPU may still hold a translation for it), but the
+    // mapping of the BAR itself is ours.
+    if (nativeDoorbellMap) { rn_set_doorbell(nullptr, 0); nativeDoorbellMap->release(); nativeDoorbellMap = nullptr; }
     if (!retainDma && hostDma) { hostDma->complete(); hostDma->clearMemoryDescriptor(); hostDma->release(); hostDma = nullptr; }
     if (!retainDma && hostBuf) { hostBuf->release(); hostBuf = nullptr; }
     if (!navi33PspRuntimeMapped) {

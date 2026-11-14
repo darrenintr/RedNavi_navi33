@@ -30,7 +30,9 @@ class SmuMailboxWriterAudit(unittest.TestCase):
                 if count:
                     found[str(path.relative_to(ROOT))] = count
         self.assertEqual(found, {
-            "RedNavi/smu13.cpp": 3,
+            # Legacy sender and first-message native GetSmuVersion each
+            # write response, argument and message under common locks.
+            "RedNavi/smu13.cpp": 6,
             # Legacy timeout recovery (Navi32 only), explicitly guarded.
             "RedNavi/kern_probe.cpp": 1,
         })

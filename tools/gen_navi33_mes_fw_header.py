@@ -59,6 +59,10 @@ def parse_mes(data):
         raise ValueError("MES data extends beyond image")
     if code_bytes > len(data) - code_offset:
         raise ValueError("MES code extends beyond image")
+    if not (code_pc_lo or code_pc_hi) or code_pc_lo & 3:
+        raise ValueError("MES instruction start address invalid")
+    if not (data_pc_lo or data_pc_hi) or data_pc_lo & 3:
+        raise ValueError("MES data start address invalid")
     # Some published MES v1 files have common_size differing from the
     # combined code+data byte lengths. Linux trusts the explicit MES spans.
     return {
@@ -98,6 +102,7 @@ def generate(sched_path, kiq_path, output):
         "// Locally generated from two pinned Navi33 MES firmware images.",
         "// Proprietary vendor data: NEVER COMMIT OR REDISTRIBUTE.",
         "#define RN_NAVI33_MES_FW_METADATA_V1 1",
+        "#define RN_NAVI33_MES_FW_PC_METADATA_V1 1",
         "#define RN_NAVI33_MES_FW_SOURCE_VERIFIED 1",
         "#define kRNNavi33MesIpMajor 11u",
         "#define kRNNavi33MesIpMinor 0u",
@@ -111,6 +116,10 @@ def generate(sched_path, kiq_path, output):
             f"#define {prefix}Version {p['version']}u",
             f"#define {prefix}CodeBytes {p['code_bytes']}u",
             f"#define {prefix}DataBytes {p['data_bytes']}u",
+            f"#define {prefix}StartLo 0x{p['code_pc'] & 0xffffffff:x}u",
+            f"#define {prefix}StartHi 0x{p['code_pc'] >> 32:x}u",
+            f"#define {prefix}DataStartLo 0x{p['data_pc'] & 0xffffffff:x}u",
+            f"#define {prefix}DataStartHi 0x{p['data_pc'] >> 32:x}u",
             f'#define {prefix}SourceBlob "{p["source_blob"]}"',
             f'#define {prefix}SourceSha256 "{p["source_sha256"]}"',
         ])

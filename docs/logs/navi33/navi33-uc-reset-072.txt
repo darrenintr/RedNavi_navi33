@@ -1,0 +1,41 @@
+# Navi33 0.0.72: a queue that stopped making progress is not reset with the Navi 32 reset
+# boot 2026-11-14 08:16:13, kext 0.0.72 (51564482-C9C6-391B-AC08-251AFA1810E3)
+# host: x86_64 macOS 24.6.0
+
+$ ioreg -rn RedNaviProbe -l -x | grep -m1 navi33-queue-stall   # at boot
+      "navi33-queue-stall" = {"stalls"=0x0,"seq"=0x0,"reset"=0x0,"refused_resets"=0x1,"lost"=0x0}
+
+$ ./build/navi33_uc_reset
+queue reset: 0x0, status 254 (0xfe), resets 0, lost 1..0
+expected status 254 (0xfe): this card has no reset for this queue
+PASS: the driver refused the reset and touched nothing
+exit=0
+
+$ ioreg -rn RedNaviProbe -l -x | grep -m1 navi33-queue-stall   # after the request
+      "navi33-queue-stall" = {"stalls"=0x0,"seq"=0x0,"reset"=0x0,"refused_resets"=0x2,"lost"=0x0}
+
+$ ./build/navi33_uc_submit     # 0.0.71 path, unchanged
+compute state: pgm_lo 0x0000020c, pgm_rsrc1 0x00000212, pgm_rsrc3 0x00000228, start_x 0x00000204, num_workgroups_x 0x00000207, resource_limits 0x00000215, gc_base 0x00001260
+buffer: handle 1, gpu_va 0x7fff002bd000, size 4096
+command buffer: 34 dwords at gpu_va 0x7fff002bd000, shader at 0x7fff002bd400, result at 0x7fff002bd300
+submitted: seq 1
+wait: 0x0, reached 1, status 0
+the result in the program's own buffer: 0x600dc0de (expected 0x600dc0de)
+PASS: the GPU ran the command buffer the program built
+exit=0
+
+$ ./build/navi33_uc_read       # 0.0.69 path, unchanged
+driver: version 13, gart 0x7fff00000000, doorbell 1, vmid 0
+mapped 4096 bytes at 0x1021f3000
+first dword: 0x600dc0de (expected 0x600dc0de)
+PASS: the GPU's own result is in the program's address space
+exit=0
+
+$ ./build/navi33_uc_read own   # 0.0.70 path, unchanged
+driver: version 13, gart 0x7fff00000000, doorbell 1, vmid 0
+buffer: handle 1, gpu_va 0x7fff002c0000, size 4096
+compute: status 0, value 0x600dc0de (before 0xdead0000), fence 0xf00df00d, submit_rc 0, polls 2, gpu_va 0x7fff002c0000
+mapped 4096 bytes at 0x10ac6d000
+the program's own buffer holds 0x600dc0de (expected 0x600dc0de)
+PASS: the GPU's own result is in the program's address space
+exit=0

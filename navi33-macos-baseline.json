@@ -1,0 +1,123 @@
+{
+  "schema": "rednavi.macos.baseline.v2",
+  "collected_at_utc": "2026-11-09T13:01:33.897319+00:00",
+  "note": "Userland-only observation. PCI visibility does not prove GPU compute or Metal.",
+  "macos": {
+    "version": "15.8.2",
+    "build": "24H232",
+    "kernel_release": "24.6.0",
+    "architecture": "x86_64",
+    "physical_cpu_cores": "6"
+  },
+  "security": {
+    "sip_status": "System Integrity Protection status: unknown (Custom Configuration).\n\nConfiguration:\n\tApple Internal: disabled\n\tKext Signing: disabled\n\tFilesystem Protections: disabled\n\tDebugging Restrictions: enabled\n\tDTrace Restrictions: enabled\n\tNVRAM Protections: enabled\n\tBaseSystem Verification: enabled\n\nThis is an unsupported configuration, likely to break in the future and leave your machine in an unknown state.",
+    "radvesa_present": false,
+    "rednavi_boot_args_present": false
+  },
+  "build_tools": {
+    "xcode_select": "/Library/Developer/CommandLineTools",
+    "clang_path": "/Library/Developer/CommandLineTools/usr/bin/clang",
+    "python3_version": "Python 3.9.6"
+  },
+  "rx7600": {
+    "status": "found",
+    "matching_devices": [
+      {
+        "vendor_id": "1002",
+        "device_id": "7480",
+        "class_code": "030000",
+        "io_name": "display",
+        "registry_name": "GFX0",
+        "pci_resources": {
+          "status": "ok",
+          "bars": [
+            {
+              "name": "BAR0",
+              "register": "0x10",
+              "cpu_physical_base": "0x830000000",
+              "cpu_physical_end_inclusive": "0x83fffffff",
+              "length_bytes": 268435456,
+              "address_space_code": 2,
+              "kind": "memory",
+              "prefetchable_flag": true,
+              "matches_iodevice_memory": null
+            },
+            {
+              "name": "BAR2",
+              "register": "0x18",
+              "cpu_physical_base": "0x840000000",
+              "cpu_physical_end_inclusive": "0x8401fffff",
+              "length_bytes": 2097152,
+              "address_space_code": 2,
+              "kind": "memory",
+              "prefetchable_flag": true,
+              "matches_iodevice_memory": null
+            },
+            {
+              "name": "BAR4",
+              "register": "0x20",
+              "cpu_physical_base": "0xe000",
+              "cpu_physical_end_inclusive": "0xe0ff",
+              "length_bytes": 256,
+              "address_space_code": 1,
+              "kind": "io",
+              "prefetchable_flag": false,
+              "matches_iodevice_memory": null
+            },
+            {
+              "name": "BAR5",
+              "register": "0x24",
+              "cpu_physical_base": "0xfc900000",
+              "cpu_physical_end_inclusive": "0xfc9fffff",
+              "length_bytes": 1048576,
+              "address_space_code": 2,
+              "kind": "memory",
+              "prefetchable_flag": false,
+              "matches_iodevice_memory": null
+            },
+            {
+              "name": "Expansion ROM",
+              "register": "0x30",
+              "cpu_physical_base": "0xfca00000",
+              "cpu_physical_end_inclusive": "0xfca1ffff",
+              "length_bytes": 131072,
+              "address_space_code": 2,
+              "kind": "memory",
+              "prefetchable_flag": false,
+              "matches_iodevice_memory": null
+            }
+          ],
+          "reported_pcie_link": {
+            "raw": "0x1084",
+            "reported_speed_code": 4,
+            "reported_width": 8,
+            "note": "OS register report only; root-port/BIOS validation needed"
+          },
+          "p4_p5_resource_gate": "pass",
+          "issues": [],
+          "warning": "Resource gate never authorizes GPU MMIO, firmware initialization or kext loading on the only display GPU."
+        }
+      }
+    ]
+  },
+  "display": [
+    "Type: GPU",
+    "Bus: PCIe",
+    "VRAM (Total): 7 MB",
+    "Vendor: AMD (0x1002)",
+    "Device ID: 0x7480",
+    "Resolution: 1920 x 1080 (1080p FHD - Full High Definition)",
+    "UI Looks like: 1920 x 1080"
+  ],
+  "root_volume": {
+    "File System Personality": "APFS",
+    "Protocol": "PCI-Express",
+    "Solid State": "Yes"
+  },
+  "relevant_loaded_kexts": [
+    "57    9 0xffffff8004015000 0x30000    0x30000    as.vit9696.Lilu (1.7.3) 38ACFA46-F60C-3795-B868-EF32F98C78ED <9 7 6 3 2 1>",
+    "58    0 0xffffff8004060000 0x82000    0x82000    as.vit9696.WhateverGreen (1.7.1) 1EAB6DC3-887F-37A7-82BB-F86E987ED5A3 <57 18 9 7 6 3 2 1>",
+    "59    0 0xffffff80040e2000 0x1d3000   0x1d3000   as.vit9696.AppleALC (1.9.8) 34DB8015-25BF-36A8-AA54-19C4C35CC625 <57 18 9 7 6 3 1>",
+    "71    1 0xffffff8004045000 0x1b000    0x1b000    as.vit9696.VirtualSMC (1.3.8) 5957E44C-374F-34FC-8190-ECF6ADA5E916 <57 17 9 7 6 3 1>"
+  ]
+}

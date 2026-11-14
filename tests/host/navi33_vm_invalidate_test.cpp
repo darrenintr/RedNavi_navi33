@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#include "navi33_vm_invalidate.h"
+
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+
+using namespace rn_navi33::vm_invalidate;
+
+int main() {
+    // The request of one VMID, as gfxhub_v3_0_get_invalidate_req builds it:
+    // the per VMID field is a bitmask of the VMIDs to invalidate, the flush
+    // type is 0, the five invalidate bits are set and the fault status
+    // address is not cleared.
+    const uint32_t req = request(7);
+    assert((req & kPerVmidMask) == (1u << 7));
+    assert((req & kFlushTypeMask) == 0);
+    assert((req & kInvalidateL2PtesMask) != 0);
+    assert((req & kInvalidateL2Pde0Mask) != 0);
+    assert((req & kInvalidateL2Pde1Mask) != 0);
+    assert((req & kInvalidateL2Pde2Mask) != 0);
+    assert((req & kInvalidateL1PtesMask) != 0);
+    assert((req & kClearProtectionFaultMask) == 0);
+    assert(request(0) != req);
+    assert(request(1) != request(2));
+    // Nothing above bit 24 is touched.
+    assert((req & ~0x01ffffffu) == 0);
+
+    // The frame: a scheduler frame that writes the request and waits for the
+    // acknowledge of the VMID bit.
+    union MESAPI__MISC frame;
+    for (unsigned i = 0; i < API_FRAME_SIZE_IN_DWORDS; ++i)
+        reinterpret_cast<uint32_t *>(&frame)[i] = 0;
+    fillFrame(&frame, 7);
+    assert(frame.header.type == MES_API_TYPE_SCHEDULER);
+    assert(frame.header.opcode == MES_SCH_API_MISC);
+    assert(frame.header.dwsize == API_FRAME_SIZE_IN_DWORDS);
+    assert(frame.opcode == MESAPI_MISC__WAIT_REG_MEM);
+    assert(frame.wait_reg_mem.op == WRM_OPERATION__WR_WAIT_WR_REG);
+    assert(frame.wait_reg_mem.reg_offset1 == kReqOffset);
+    assert(frame.wait_reg_mem.reg_offset2 == kAckOffset);
+    assert(frame.wait_reg_mem.reference == request(7));
+    assert(frame.wait_reg_mem.mask == (1u << 7));
+    // The api status of the frame sits behind the header and the opcode.
+    const uintptr_t base = reinterpret_cast<uintptr_t>(&frame);
+    assert(reinterpret_cast<uintptr_t>(&frame.api_status) - base ==
+           kApiStatusDword * sizeof(uint32_t));
+
+    std::printf("navi33_vm_invalidate: ok\n");
+    return 0;
+}

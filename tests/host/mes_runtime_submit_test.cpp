@@ -17,6 +17,11 @@ void IOLockUnlock(IOLock *) {}
 void IOLog(const char *, ...) {}
 void rn_delay_us(unsigned long) { ++delays; if (poisonOnDelay) gMesMemoryError = rn_mes::Error::OutsideWorkspace; }
 void rn_sleep_ms(unsigned long) { ++delays; if (poisonOnDelay) gMesMemoryError = rn_mes::Error::OutsideWorkspace; }
+uint64_t rn_now_ns(void) {          // a clock that moves, so that a bounded wait ends
+    static uint64_t now = 0;
+    now += 1000000ull;
+    return now;
+}
 u32 rn_rreg32(rn_device *, u32) { ++reads; return 0; }
 void rn_wreg32(rn_device *, u32, u32) { ++writes; }
 u32 rn_vram_rd32(rn_device *, u64) { assert(false); return 0; }

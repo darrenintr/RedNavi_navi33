@@ -47,6 +47,21 @@ extern "C" {
 // callers and service instances. Not a hardware mailbox lease.
 struct mutex *rn_smu_host_coordinator(void);
 
+// Native first-message transport after a same-boot, acknowledged PMFW load.
+// The caller must exclude other host drivers for the complete initialization
+// window. This state and the image-wide caller claim must never be reset to
+// retry a timed-out request. No mailbox ownership is inferred here.
+struct rn_smu13_version_state { bool consumed; };
+struct rn_smu13_version_result {
+    u32 response_before, response_after_clear, response, version, polls;
+    bool response_clear_written, parameter_clear_written, command_sent;
+    bool timed_out, verified;
+    u64 elapsed_ns;
+};
+int rn_smu13_get_version_once(struct rn_device *adev,
+                            struct rn_smu13_version_state *state,
+                            struct rn_smu13_version_result *result);
+
 // Sends one message and waits for the answer. Returns 0 and the answer argument in *out, or a negative errno:
 // -ETIMEDOUT (no answer, or the previous message never completed, nothing was sent in that case),
 // -EREMOTEIO (SMU failed the message), -EOPNOTSUPP (unknown command), -EBUSY / -EAGAIN (rejected).

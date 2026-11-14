@@ -1,0 +1,29 @@
+# Navi33 0.0.70: a user process asks for its own buffer, the driver computes into it
+# 2026-11-13T23:56:07Z
+# boot: { sec = 1794614090, usec = 332954 } Sat Nov 14 07:54:50 2026
+# build: cb284d79d1d922b4e8aaca60dea39131bdb3ac9747a0f3bb6eb23733cccbc3f0
+
+--- the buffer the native path computed into at boot ---
+driver: version 11, gart 0x7fff00000000, doorbell 1, vmid 0
+mapped 4096 bytes at 0x1089c0000
+first dword: 0x600dc0de (expected 0x600dc0de)
+PASS: the GPU's own result is in the program's address space
+exit=0
+
+--- a buffer of this connection, computed into on request ---
+driver: version 11, gart 0x7fff00000000, doorbell 1, vmid 0
+buffer: handle 1, gpu_va 0x7fff002b8000, size 4096
+compute: status 0, value 0x600dc0de (before 0xdead0000), fence 0xf00df00d, submit_rc 0, polls 2, gpu_va 0x7fff002b8000
+mapped 4096 bytes at 0x107f54000
+the program's own buffer holds 0x600dc0de (expected 0x600dc0de)
+PASS: the GPU's own result is in the program's address space
+exit=0
+
+--- the same again: a new page, a new dispatch ---
+driver: version 11, gart 0x7fff00000000, doorbell 1, vmid 0
+buffer: handle 1, gpu_va 0x7fff002b9000, size 4096
+compute: status 0, value 0x600dc0de (before 0xdead0000), fence 0xf00df00d, submit_rc 0, polls 2, gpu_va 0x7fff002b9000
+mapped 4096 bytes at 0x101702000
+the program's own buffer holds 0x600dc0de (expected 0x600dc0de)
+PASS: the GPU's own result is in the program's address space
+exit=0

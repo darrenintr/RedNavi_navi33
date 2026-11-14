@@ -28,13 +28,26 @@ enum class Error : uint32_t {
 
 constexpr uint64_t kWorkspaceBytes = 0xB0000;
 constexpr uint64_t kClearBytes = 0xA0000;
+// The MES firmware's own area: the KIQ, the scheduler, the shared area, the
+// queue area, the event log and the dbgext buffer live below this address.
+// Everything from here on belongs to the driver.
+constexpr uint64_t kFirmwareAreaBytes = 0xA0000;
 constexpr uint64_t kKiqBlock = 0;
 constexpr uint64_t kSchedulerBlock = 0x20000;
 constexpr uint64_t kSharedBlock = 0x30000;
 constexpr uint64_t kComputeBlock = 0x40000;
 constexpr uint64_t kEventLog = 0x50000;
 constexpr uint64_t kEventLogBytes = 0x44000; // 16 KiB log + 256 KiB scratch
+// The graphics queue block of the legacy Navi 32 M4 convention. It lies
+// inside the firmware's area; that path was verified with it and is left
+// alone.
 constexpr uint64_t kGraphicsBlock = 0x9C000;
+// The graphics queue block of the native Navi 33 path, in the driver's own
+// area: the legacy block would put the queue on top of the firmware's
+// dbgext buffer.
+constexpr uint64_t kGraphicsBlockDriver = kFirmwareAreaBytes;
+static_assert(kGraphicsBlockDriver >= kFirmwareAreaBytes,
+              "the driver's graphics queue block must not lie in the MES firmware's area");
 constexpr uint64_t kRingAt = 0x5000;
 constexpr uint64_t kRptrAt = 0x1000;
 constexpr uint64_t kWptrAt = 0x1008;
@@ -182,10 +195,12 @@ inline bool overlaps(const Region &a, const Region &b) {
 
 // Validate the exact native layout before any MMIO, CPU memory store or
 // firmware packet. The same regions are used by initial setup and resets.
-inline Error validateLayout(const Workspace &w) {
+// The graphics queue block is a parameter: the legacy Navi 32 convention and
+// the native Navi 33 path put it in different places.
+inline Error validateLayout(const Workspace &w, uint64_t graphicsBlock = kGraphicsBlock) {
     const Error error = w.validate();
     if (error != Error::Ok) return error;
-    const uint64_t blocks[] = {kKiqBlock, kSchedulerBlock, kComputeBlock, kGraphicsBlock};
+    const uint64_t blocks[] = {kKiqBlock, kSchedulerBlock, kComputeBlock, graphicsBlock};
     const uint32_t sizes[] = {kKiqRingBytes, kSchedulerRingBytes, kComputeRingBytes, kGraphicsRingBytes};
     Region regions[22];
     unsigned count = 0;

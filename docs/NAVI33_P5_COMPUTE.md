@@ -3,8 +3,14 @@
 Development branch: `feature/navi33-p5-compute`.
 
 **Status:** Linux/macOS compile and host-level tests are the first gates. A
-physical RX 7600 Compute Dispatch is **not yet implemented**. Do not equate
-successful PCI/IP Discovery or memory-register reads with GPU execution.
+physical RX 7600 Compute Dispatch **is implemented and verified on the card**
+(0.0.69, 2026-11-14: the GPU wrote the marker 0x600dc0de into a buffer, the
+fence 0xf00df00d completed, and a user process read the value back; the ladder
+is in [NAVI33_NATIVE_BOOT_LADDER.md](NAVI33_NATIVE_BOOT_LADDER.md)). As of
+0.0.71 the command buffer comes from user space: the program builds the PM4
+and the shader itself and the GPU runs them. The 65,536-element compute output
+is **not done yet**. Do not equate successful
+PCI/IP Discovery or memory-register reads with GPU execution.
 
 ## What this stage now does on real hardware
 
@@ -63,6 +69,10 @@ On Windows WSL2 these Mac IOKit properties cannot be collected.
    `MAP_QUEUES` completion and physical HQD `MAPPED=1`.
 4. One GPU shader writes a marker to VRAM, fence completes and CPU reads
    the value. Later validate a 65,536-element compute output.
+   *The marker and the fence are done on the card (0.0.69). The fence is to
+   be announced by the card's own interrupt instead of by a poll (0.0.75,
+   after 0.0.74 failed on the card); not run on the card yet. The
+   65,536-element output is not.*
 
 The only pass condition for real Compute is the **GPU's own output and
 completed fence**, not a synthetic register plan or a Kext build.

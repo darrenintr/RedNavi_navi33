@@ -20,7 +20,7 @@ class Navi33Mp1SourceInventoryTests(unittest.TestCase):
     def test_known_named_direct_and_dynamic_sites_are_both_counted(self):
         r = self.report
         self.assertTrue(r["known_sites_match_reviewed_baseline"])
-        self.assertEqual(len(r["named_direct_mp1_writes"]), 4)
+        self.assertEqual(len(r["named_direct_mp1_writes"]), 7)
         self.assertEqual(len(r["p727_dynamic_writes"]), 3)
         self.assertEqual({
             x["register"] for x in r["p727_dynamic_writes"]

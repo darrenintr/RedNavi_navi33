@@ -1,0 +1,76 @@
+# Navi33 0.0.73: the MES queue has a reset of its own
+# boot 2026-11-14 08:27:53, kext 0.0.73 (38E05DE3-315D-3EAE-A4A1-260C62289119)
+# host: x86_64 macOS 24.6.0
+
+$ ioreg -rn RedNaviProbe -l -x | grep -m1 navi33-queue-stall   # at boot
+      "navi33-queue-stall" = {"stalls"=0x0,"seq"=0x0,"mes_resets"=0x2,"refused_resets"=0x0,"lost"=0x0}
+
+$ ./build/navi33_uc_reset    # submit, reset, submit
+--- before the reset ---
+compute state: pgm_lo 0x0000020c, pgm_rsrc1 0x00000212, pgm_rsrc3 0x00000228, start_x 0x00000204, num_workgroups_x 0x00000207, resource_limits 0x00000215, gc_base 0x00001260
+buffer: handle 1, gpu_va 0x7fff002c3000, size 4096
+command buffer: 34 dwords at gpu_va 0x7fff002c3000, shader at 0x7fff002c3400, result at 0x7fff002c3300
+submitted: seq 1
+wait: 0x0, reached 1, status 0
+the result in the program's own buffer: 0x600dc0de (expected 0x600dc0de)
+queue reset: 0x0, status 0 (0 is a queue that was reset and mapped again), resets 3, lost 2..1
+--- after the reset ---
+compute state: pgm_lo 0x0000020c, pgm_rsrc1 0x00000212, pgm_rsrc3 0x00000228, start_x 0x00000204, num_workgroups_x 0x00000207, resource_limits 0x00000215, gc_base 0x00001260
+buffer: handle 2, gpu_va 0x7fff002c4000, size 4096
+command buffer: 34 dwords at gpu_va 0x7fff002c4000, shader at 0x7fff002c4400, result at 0x7fff002c4300
+submitted: seq 2
+wait: 0x0, reached 1, status 0
+the result in the program's own buffer: 0x600dc0de (expected 0x600dc0de)
+PASS: the queue was reset and runs work again
+exit=0
+
+$ ioreg -rn RedNaviProbe -l -x | grep -m1 navi33-queue-stall   # after one reset
+      "navi33-queue-stall" = {"stalls"=0x0,"seq"=0x0,"mes_resets"=0x3,"refused_resets"=0x0,"lost"=0x0}
+
+$ ./build/navi33_uc_reset    # a second reset: the queue takes it again
+--- before the reset ---
+compute state: pgm_lo 0x0000020c, pgm_rsrc1 0x00000212, pgm_rsrc3 0x00000228, start_x 0x00000204, num_workgroups_x 0x00000207, resource_limits 0x00000215, gc_base 0x00001260
+buffer: handle 1, gpu_va 0x7fff002c6000, size 4096
+command buffer: 34 dwords at gpu_va 0x7fff002c6000, shader at 0x7fff002c6400, result at 0x7fff002c6300
+submitted: seq 1
+wait: 0x0, reached 1, status 0
+the result in the program's own buffer: 0x600dc0de (expected 0x600dc0de)
+queue reset: 0x0, status 0 (0 is a queue that was reset and mapped again), resets 4, lost 2..1
+--- after the reset ---
+compute state: pgm_lo 0x0000020c, pgm_rsrc1 0x00000212, pgm_rsrc3 0x00000228, start_x 0x00000204, num_workgroups_x 0x00000207, resource_limits 0x00000215, gc_base 0x00001260
+buffer: handle 2, gpu_va 0x7fff002c7000, size 4096
+command buffer: 34 dwords at gpu_va 0x7fff002c7000, shader at 0x7fff002c7400, result at 0x7fff002c7300
+submitted: seq 2
+wait: 0x0, reached 1, status 0
+the result in the program's own buffer: 0x600dc0de (expected 0x600dc0de)
+PASS: the queue was reset and runs work again
+exit=0
+
+$ ioreg -rn RedNaviProbe -l -x | grep -m1 navi33-queue-stall
+      "navi33-queue-stall" = {"stalls"=0x0,"seq"=0x0,"mes_resets"=0x4,"refused_resets"=0x0,"lost"=0x0}
+
+$ ./build/navi33_uc_submit   # 0.0.71 path, unchanged
+compute state: pgm_lo 0x0000020c, pgm_rsrc1 0x00000212, pgm_rsrc3 0x00000228, start_x 0x00000204, num_workgroups_x 0x00000207, resource_limits 0x00000215, gc_base 0x00001260
+buffer: handle 1, gpu_va 0x7fff002c9000, size 4096
+command buffer: 34 dwords at gpu_va 0x7fff002c9000, shader at 0x7fff002c9400, result at 0x7fff002c9300
+submitted: seq 1
+wait: 0x0, reached 1, status 0
+the result in the program's own buffer: 0x600dc0de (expected 0x600dc0de)
+PASS: the GPU ran the command buffer the program built
+exit=0
+
+$ ./build/navi33_uc_read     # 0.0.69 path, unchanged
+driver: version 13, gart 0x7fff00000000, doorbell 1, vmid 0
+mapped 4096 bytes at 0x10adfd000
+first dword: 0x600dc0de (expected 0x600dc0de)
+PASS: the GPU's own result is in the program's address space
+exit=0
+
+$ ./build/navi33_uc_read own # 0.0.70 path, unchanged
+driver: version 13, gart 0x7fff00000000, doorbell 1, vmid 0
+buffer: handle 1, gpu_va 0x7fff002cc000, size 4096
+compute: status 0, value 0x600dc0de (before 0xdead0000), fence 0xf00df00d, submit_rc 0, polls 2, gpu_va 0x7fff002cc000
+mapped 4096 bytes at 0x103bd9000
+the program's own buffer holds 0x600dc0de (expected 0x600dc0de)
+PASS: the GPU's own result is in the program's address space
+exit=0

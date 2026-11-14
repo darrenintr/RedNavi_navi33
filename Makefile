@@ -360,6 +360,9 @@ test:
 	./build/navi33_mp1_fwflags_smn_probe_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_gc_queue_bringup_test.cpp -o build/navi33_gc_queue_bringup_test
 	./build/navi33_gc_queue_bringup_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_queue_hang_policy_test.cpp -o build/rn_queue_hang_policy_test
+	./build/rn_queue_hang_policy_test
+	python3 -m unittest discover -s tests/host -p navi33_queue_hang_gate_test.py
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p7_pmfw_test.cpp -o build/navi33_p7_pmfw_test
 	./build/navi33_p7_pmfw_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_linux_boot_parity_test.cpp -o build/navi33_linux_boot_parity_test
@@ -368,12 +371,28 @@ test:
 	./build/dma_pages_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/mes_workspace_test.cpp -o build/mes_workspace_test
 	./build/mes_workspace_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -Wno-gnu-anonymous-struct -Wno-nested-anon-types -IRedNavi tests/host/navi33_vm_invalidate_test.cpp -o build/navi33_vm_invalidate_test
+	./build/navi33_vm_invalidate_test
+	python3 tests/host/navi33_vm_gate_test.py
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -DRN_HOST_TEST -Itests/host/stubs -Icompat/include -IRedNavi \
 		tests/host/mes_runtime_reject_test.cpp RedNavi/gfx11.cpp -o build/mes_runtime_reject_test
 	./build/mes_runtime_reject_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -DRN_HOST_TEST -Itests/host/stubs -Icompat/include -IRedNavi \
 		tests/host/mes_runtime_submit_test.cpp -o build/mes_runtime_submit_test
 	./build/mes_runtime_submit_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -DRN_HOST_TEST -Itests/host/stubs -Icompat/include -IRedNavi \
+		tests/host/navi33_mes_reset_test.cpp -o build/navi33_mes_reset_test
+	./build/navi33_mes_reset_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_irq_owner_policy_test.cpp -o build/navi33_irq_owner_policy_test
+	./build/navi33_irq_owner_policy_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -DRN_HOST_TEST -Itests/host/stubs -Icompat/include -IRedNavi \
+		tests/host/navi33_irq_owner_test.cpp -o build/navi33_irq_owner_test
+	./build/navi33_irq_owner_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_irq_eop_test.cpp -o build/navi33_irq_eop_test
+	./build/navi33_irq_eop_test
+	python3 -m unittest discover -s tests/host -p navi33_irq_eop_mask_test.py
+	python3 -m unittest discover -s tests/host -p navi33_irq_gate_test.py
+	python3 -m unittest discover -s tests/host -p navi33_gfx_queue_gate_test.py
 	python3 -m unittest discover -s tests/host -p 'navi33_pci_resources_test.py'
 	python3 -m unittest discover -s tests/host -p 'navi33_diag_isolation_test.py'
 	python3 -m unittest discover -s tests/host -p 'navi33_p6_firmware_audit_test.py'

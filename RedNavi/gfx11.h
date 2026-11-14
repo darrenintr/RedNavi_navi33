@@ -110,6 +110,62 @@ int rn_gart_update_page(struct rn_device *adev, const struct rn_gmc *gmc, u32 pa
 int rn_gart_flush(struct rn_device *adev);
 void rn_gart_prepare_invalidation(struct rn_device *adev); // program engine 17 full-range invalidation window before first VMID0 flush
 
+// What one GFXHUB invalidation did: the request that was written, what the registers read back afterwards, and whether the per VMID
+// acknowledge arrived. Linux writes the request from the GFX firmware once the KIQ or the MES runs (amdgpu_gmc_fw_reg_write_reg_wait),
+// so a request written by the CPU is not acknowledged on Navi33 and every step of it has to be seen.
+// The invalidation cannot finish while the command processor is busy, so the
+// acknowledge is watched together with the CP status over the whole window.
+#define RN_GART_FLUSH_SAMPLES 8
+
+struct rn_gart_flush_result {
+    int rc;                 // 0 when the per VMID acknowledge arrived, -1 when it did not
+    u32 reqWritten;         // the value written to the request register
+    u32 reqReadback;        // what the request register read back right after the write
+    u32 ackBefore;          // the acknowledge register before the request
+    u32 ackLast;            // the last acknowledge register read
+    u32 semBefore;          // the engine semaphore before the request: bit 0 set means the engine was free
+    u32 semAfter;           // the engine semaphore after the poll
+    u32 polls;              // how many times the acknowledge register was read
+    u32 rangeLo;            // the programmed address range of engine 17, read back
+    u32 rangeHi;
+    u32 l2Cntl2After;       // the global L1 TLB and L2 cache invalidation register, read back
+    u32 l2Cntl2Cleared;     // 1 when the hardware cleared those bits, so the invalidation ran
+    u32 globalInvalidated;  // 1 when that global invalidation was written
+    u32 cpStatBefore;       // the command processor while the request was sent
+    u32 cpStatAfter;        // ... and when the poll gave up
+    u32 elapsedUs;          // how long the poll ran
+    u32 sampleCount;
+    u32 cpStatSamples[RN_GART_FLUSH_SAMPLES];
+    u32 ackSamples[RN_GART_FLUSH_SAMPLES];
+    u32 semSamples[RN_GART_FLUSH_SAMPLES];
+    u32 sampleElapsedUs[RN_GART_FLUSH_SAMPLES];
+};
+
+// The registers that rn_gfxhub_enable programs, read back, so that a later failure can be told apart from a hub that never answered.
+struct rn_gfxhub_state {
+    u32 context0Cntl;
+    u32 l1TlbCntl;
+    u32 l2Cntl;
+    u32 ptBaseLo;
+    u32 ptBaseHi;
+    u32 faultStatus;
+};
+
+int rn_gart_flush_ex(struct rn_device *adev, u32 mask, struct rn_gart_flush_result *out);
+
+// The global invalidation of the GFXHUB: the whole L1 TLB and the L2 cache. This is
+// the invalidation the GFXHUB answers from the CPU; the per VMID request of the
+// invalidate engine wedges the translation unit on Navi33.
+int rn_gart_invalidate_global(struct rn_device *adev, struct rn_gart_flush_result *out);
+void rn_gfxhub_read_state(struct rn_device *adev, struct rn_gfxhub_state *out);
+
+// gfx_v11_0_cp_gfx_enable(adev, false): halt the ME and the PFP and wait for the
+// command processor to go idle, the way Linux does before it touches the GC.
+// Returns the microseconds it waited, or 0xffffffff when the command processor
+// is still busy at the end of the wait.
+u32 rn_cp_halt(struct rn_device *adev, u32 timeoutUs, u32 *cpStatOut);
+void rn_cp_unhalt(struct rn_device *adev);
+
 // Runs a packet list on SDMA0's gfx ring (the setup of rn_sdma0_test, reprogrammed) and waits for the read pointer to reach its end.
 // Addresses inside the packets are whatever the SDMA can translate: MC addresses in the VRAM aperture, or GART addresses.
 void rn_sdma0_run(struct rn_device *adev, u64 va_base, u64 ring_vram_offset, u32 ring_bytes, const u32 *pkt, u32 dwords,
@@ -154,6 +210,9 @@ void rn_compute_dispatch_test(struct rn_device *adev, u64 va_base, u64 ring_vram
 // before[0..2] receive DOORBELL_APER_EN, S2A_DOORBELL_ENTRY_0_CTRL and _3_CTRL as they were; APER_EN is only written if it was 0, and the
 // two S2A entries (nbio_v4_3_gc_doorbell_init) only if write_s2a is set.
 void rn_doorbell_aperture_enable(struct rn_device *adev, int write_s2a, u32 before[3]);
+// The doorbell steering registers, read only: the aperture enable and the two S2A entries that point the
+// doorbell BAR at the GC (nbio_v4_3_gc_doorbell_init writes the latter two, on every gfx11 chip).
+void rn_doorbell_steering(struct rn_device *adev, u32 out[3]);
 void rn_set_doorbell(volatile void *base, u32 dword_index);
 
 // msi: IH_RB_CNTL.RPTR_REARM, the ring re-arms the message-signalled interrupt when the read pointer is written.
@@ -187,8 +246,23 @@ struct rn_gfxq_result {
     u32 hqd_active_before, hqd_active, hqd_cntl, hqd_base, mqd_base, doorbell_ctl, rptr, wptr;   // CP_GFX_HQD_* before the map and after it
     u32 cp_stat, me_cntl, scratch, write_data, fence, rptr_word, fault_status, fault_lo, fault_hi, csb_dwords;
 };
-void rn_gfx_queue_map(struct rn_device *adev, struct rn_gfxq_result *res);
+// progress (if set) is told the step that is about to run, before it runs:
+// a stage that stops the machine then says where it stopped.
+void rn_gfx_queue_map(struct rn_device *adev, struct rn_gfxq_result *res,
+                      void (*progress)(void *, u32) = nullptr, void *progressCtx = nullptr);
 void rn_gfx_ring_pointers(struct rn_device *adev, u32 *rptr, u32 *wptr);   // the graphics ring's read pointer word (in memory) and the write counter
+// What the card answered when the GFX firmware was asked to invalidate the TLB of one VMID.
+struct rn_navi33_vm_invalidate_result {
+    u32 vmid, request, apiStatus;
+    u32 semBefore, ackBefore, cpStatBefore;
+    u32 semAfter, ackAfter, cpStatAfter;
+    u32 sent, ackOk;
+};
+// Asks the firmware to invalidate the TLB of one VMID (the frame of
+// rn_navi33::vm_invalidate, sent through the MES scheduler ring). 0 when the
+// frame was answered and the acknowledge holds the bit of the VMID, 1 when
+// it was not answered, 2 when the card could not be asked at all.
+int rn_navi33_vm_invalidate_probe(struct rn_device *adev, u32 vmid, struct rn_navi33_vm_invalidate_result *out);
 int rn_gfx_queue_reset(struct rn_device *adev, u32 info[4]);   // see gfx11.cpp; info as for rn_compute_queue_reset
 // An indirect buffer on the graphics queue followed by a fence write (the same two packets rn_compute_submit_ib sends); 0, -EAGAIN when the ring stayed full for 2 s without the
 // read position moving (nothing was written), -ENODEV when the queue/doorbell is unavailable, -EIO for a workspace access failure.
@@ -210,7 +284,12 @@ struct rn_mes_result {
     u32 step;
     u32 workspace_error;                         // rn_mes::Error; rejected before GPU I/O when nonzero at step 0
     u32 cntl, p0_pc, p0_pc10, p1_pc, p1_pc10;     // CP_MES_CNTL and the instruction pointers of both pipes (the second 10 ms after the first)
+    u32 p0_pc_after, p1_pc_after;                    // the instruction pointers of both pipes after the KIQ queue was registered
+    u32 log_head[16];                                 // the first entries of the MES event log ring the firmware writes into
     u32 kiq_active, kiq_doorbell_ctl, kiq_rptr;   // the MES KIQ queue (ME 3, pipe 1)
+    u32 kiq_wptr_lo, kiq_pq_status;               // the KIQ queue's own write pointer and its queue status after the last doorbell
+    u32 db_readback;                              // the KIQ doorbell word read back from the doorbell BAR after the last write
+    u32 kiq_ring_head[8];                         // the first eight dwords of the KIQ ring: the MAP_QUEUES packet as the firmware finds it
     u32 sched_active;                              // the scheduler queue (ME 3, pipe 0) loaded through MAP_QUEUES
     u32 ring_fence, api_status;                    // QUERY_SCHEDULER_STATUS fence and the last frame's completion word
     int hw_res_ok, add_ok;
@@ -219,6 +298,7 @@ struct rn_mes_result {
     u32 fault_addr[2];                             // GCVM_L2_PROTECTION_FAULT_ADDR_LO32/HI32 (4 KB page number) at the end of the MES bring-up
     u32 ring_head[8];                              // when SET_HW_RESOURCES got no answer: scheduler ring dwords 0..3, rptr word, wptr word, ring fence, api status
     u32 sched_hqd[10];                             // the scheduler's HQD after the KIQ mapped it: PQ_BASE lo/hi, MQD_BASE, PQ_CONTROL, DOORBELL_CONTROL, RPTR, WPTR_LO, ACTIVE, RPTR_REPORT_ADDR, WPTR_POLL_ADDR
+    u32 q_hqd[10];                                  // the same ten registers of the legacy compute queue the scheduler mapped: what the firmware made of our MQD
     u32 ktest[6];                                  // KIQ ring test (WRITE_DATA to SCRATCH_REG0, 0xDEADBEEF expected) and the KIQ pc after it: after the scheduler queue map, after SET_RESOURCES, after the stuck map
     u32 hqd_active;                                // MEC queues with CP_HQD_ACTIVE set before the legacy map, bit pipe * 8 + queue
     u32 cp_me_cntl, mec_cntl, rlc_sched;           // CP_ME_CNTL, CP_MEC_RS64_CNTL, RLC_CP_SCHEDULERS before the MES start
@@ -229,6 +309,97 @@ struct rn_mes_result {
     u32 q_active, q_doorbell_ctl, fault_status;    // the legacy compute queue mapped by ADD_QUEUE
     u32 sched_version, kiq_version, sched_rptr, sched_wptr, mepc, mcause, ring_fence_late, p0_pc_end;   // diagnostics after the last stage
 };
+
+// Actual same-boot evidence supplied by the Navi33 PCI/DMA owner. Firmware
+// metadata alone cannot supply these prerequisites. The owner holds the PCI
+// initialization window, retains the mapped workspace and BAR2 until reboot,
+// and has already received DisallowGfxOff from SMU13.0.7.
+struct rn_navi33_compute_boot {
+    u32 pci_device;
+    u32 gc_major, gc_minor, gc_revision;
+    u32 mp1_major, mp1_minor, mp1_revision;
+    bool firmware_accepted, smu_verified, rlc_autoload_accepted;
+    bool vmid0_ready, host_window_owned, gfxoff_disabled;
+    u32 cp_stat, rlc_bootload_status;
+    struct rn_cp_start cp_start;
+    u32 mes_start[4];
+};
+
+enum rn_navi33_compute_error {
+    RN_NAVI33_COMPUTE_OK = 0,
+    RN_NAVI33_COMPUTE_WRONG_ASIC,
+    RN_NAVI33_COMPUTE_NOT_READY,
+    RN_NAVI33_COMPUTE_BAD_PC,
+    RN_NAVI33_COMPUTE_BAD_WORKSPACE,
+    RN_NAVI33_COMPUTE_NO_DOORBELL,
+    RN_NAVI33_COMPUTE_ALREADY_STARTED,
+    RN_NAVI33_COMPUTE_RLC_CHANGED,
+    RN_NAVI33_COMPUTE_MES_FAILED,
+    RN_NAVI33_COMPUTE_SUBMIT_FAILED,
+    RN_NAVI33_COMPUTE_FENCE_TIMEOUT,
+    RN_NAVI33_COMPUTE_OUTPUT_MISMATCH,
+    RN_NAVI33_COMPUTE_REMOVE_FAILED,   // the scheduler did not take the queue away
+    RN_NAVI33_COMPUTE_MAP_FAILED,       // the scheduler did not map the queue again
+    RN_NAVI33_IRQ_WRONG_ASIC,           // this card is not the Navi 33
+    RN_NAVI33_IRQ_BAD_RING,             // the ring of the interrupt handler is not usable
+};
+
+struct rn_navi33_compute_result {
+    u32 error, step;
+    u32 cp_stat_before, cp_stat_after, rlc_bootload_before, mec_control;
+    u32 rs64_pfp_lo, rs64_pfp_hi, rs64_me_lo, rs64_me_hi, rs64_mec_lo, rs64_mec_hi;
+    u32 rs64_programmed;   // 1 when the driver wrote the entry points
+    u32 rs64_write_ok;     // 1 when the read back after the write is the value that was written
+    u32 rs64_previously_programmed;   // 1 when the card held a value that is not the reset default
+    u32 cp_stat_final, cp_busy_polls;   // the command processor after the entry points were written
+    struct rn_mes_result mes;
+    u32 output_before, output, fence_before, fence, polls;
+    u32 fault_status, fault_addr_lo, fault_addr_hi;
+    int submit_rc, verified;
+};
+
+// One bounded native GC/MES initialization, followed at max_mes_step=5 by
+// a real 1x1x1 global-store shader and CPU readback. max_mes_step=0 only
+// configures GC; 1..4 stop at the existing MES checkpoints. This does not
+// expose a userspace queue or run a graphics-ring test. The caller must
+// allocate result outside the small kernel stack.
+// The shader writes its one dword into the buffer the caller names
+// (out_gpu_va is its address in the GART window, out_cpu the same page in
+// host memory): the output is a buffer of its own, so a user process can
+// map it and read what the GPU wrote.
+void rn_navi33_native_compute(struct rn_device *adev,
+    const rn_mes::Workspace &workspace, const struct rn_gmc *gmc,
+    const struct rn_navi33_compute_boot *boot, u32 max_mes_step,
+    u64 out_gpu_va, void *out_cpu,
+    void (*progress)(void *ctx, u32 step), void *ctx,
+    struct rn_navi33_compute_result *result);
+// The dispatch alone, into a buffer the caller names: the diagnostic shader
+// writes 0x600dc0de into the first dword of that buffer and the GPU writes a
+// fence behind it. The boot path and the user client's request path share it.
+// Returns RN_NAVI33_COMPUTE_OK or the reason it did not finish.
+u32 rn_navi33_run_marker(struct rn_device *adev, const rn_mes::Workspace &workspace,
+                         u64 out_gpu_va, void *out_cpu, struct rn_navi33_compute_result *result);
+// The reset of the compute queue on Navi 33. The queue belongs to the MES: the
+// scheduler maps it (ADD_QUEUE) and takes it away again (REMOVE_QUEUE). A
+// reset is the mapping of the bring-up without the rest of the bring-up: the
+// queue is removed from the scheduler, the software ring is emptied and its
+// two pointers are put back to zero, the MQD is written again, the KIQ is told
+// about the queues again and the queue is mapped again. The host side starts
+// at the beginning of the ring again.
+//
+// What it cannot do is recover a queue that is stuck in the hardware: the
+// scheduler is asked to take the queue away, and if it does not answer, the
+// reset fails and says so (RN_NAVI33_COMPUTE_REMOVE_FAILED).
+struct rn_navi33_mes_reset_result {
+    u32 error, step;
+    u32 remove_ok, remove_status;     // the scheduler took the queue away
+    u32 add_ok, add_status;           // the scheduler mapped it again
+    u32 q_active, q_doorbell_ctl, q_pipe, q_queue;
+    u32 ring_wptr, ring_rptr;
+    u32 fault_status;
+};
+u32 rn_navi33_mes_reset(struct rn_device *adev, const rn_mes::Workspace &workspace,
+                        struct rn_navi33_mes_reset_result *result);
 // Native legacy-queue MES bootstrap (steps 1..6). The caller retains a
 // kWorkspaceBytes allocation with a real VMID0 mapping for setup, submits and
 // resets. Host CPU pointers, VRAM offsets and GPU addresses remain separate.
@@ -241,6 +412,11 @@ void rn_mes_start(struct rn_device *adev, const rn_mes::Workspace &workspace,
                   struct rn_mes_result *res);
 void rn_gc_safe_mode(struct rn_device *adev, int enter);
 u32 rn_build_dispatch_ib(struct rn_device *adev, u32 *ib, u64 shader_va);
+// The addresses a SET_SH_REG packet names for the compute state: pgm_lo,
+// pgm_rsrc1, pgm_rsrc3, start_x, num_workgroups_x, resource_limits. A program
+// that builds its own command buffer needs them, and they are the ones the
+// driver writes itself.
+void rn_compute_state_addresses(struct rn_device *adev, u32 out[6]);
 
 // The way Linux runs compute queues (gfx_v11_0_kiq_* and gfx11_kiq_map_queues): the KIQ, a queue the firmware knows (ME 1, pipe 3,
 // queue 0, announced to the RLC with RLC_CP_SCHEDULERS), is programmed through the CP_HQD_* registers; the compute queue is then handed to
@@ -256,6 +432,89 @@ void rn_ih_enable(struct rn_device *adev, u64 va_base, u64 ring_vram_offset, u32
 // Acknowledge: the read pointer is set to the current write pointer (which re-arms the next MSI). Returns the write pointer.
 u32 rn_ih_ack(struct rn_device *adev, u32 ring_bytes);
 void rn_ih_read(struct rn_device *adev, u64 ring_vram_offset, u64 wptr_shadow_vram_offset, struct rn_ih_result *res);
+
+// The interrupt owner of the compute queue on Navi 33: the card raises the
+// end-of-pipe interrupt of the compute pipe when the queue has finished a
+// job, and the entry arrives in the interrupt handler ring of the OSSSYS
+// block. The driver owns that interrupt: the ring is programmed, the
+// interrupt is enabled in the pipe, and an interrupt source is attached to
+// the card.
+struct rn_navi33_irq_result {
+    u32 ih_rb_cntl;         // the ring control register after the setup
+    u32 ih_base_lo, ih_base_hi;
+    u32 ih_wptr, ih_rptr;
+    u32 me_int_cntl;        // CP_ME1_PIPE0_INT_CNTL
+    u32 entries;            // the entries the card wrote since the ring was armed
+    u32 eop_entries;        // the end-of-pipe interrupts among them
+    u32 other_entries;      // the rest
+    u32 last_client, last_src, last_ring_id, last_data0;
+    u32 overflow;           // the card overran the ring: an entry was lost
+    u32 processed;          // the byte pointer of the last entry that was read
+    u32 error;
+    // What the card wrote: the eight words of the first entry, and how many
+    // entries came from which client (the GFX block, the virtual memory
+    // controller, the command processor, and the rest).
+    u32 first_words[8];
+    u32 cli_gfx, cli_vmc, cli_cp, cli_other;
+    // What the compute queue wrote into its end-of-pipe buffer: the CP puts
+    // the timestamp of every finished job there, and the write pointer says
+    // how many it wrote. The first entry lands at the dword the write pointer
+    // started at, which is 8.
+    u32 eop_wptr, eop_rptr;
+    u32 eop_buf[8];
+    u32 eop_buf_hi[8];    // the words after them: the entry the queue wrote
+    // The end-of-pipe machinery of the queue: where its entries go, and
+    // whether the fetcher that writes them is started.
+    u32 eop_base_lo, eop_base_hi;
+    u32 eop_control;
+    u32 eop_fetch;        // CP_HQD_EOP_RPTR after the fetcher was started
+    u32 eop_armed;        // 1 when the driver armed the machinery
+    u32 eop_events;       // CP_HQD_EOP_EVENTS, the events the queue counts
+    u32 eop_me_int;       // CP_ME1_PIPE0_INT_CNTL, read again after the work
+    // The registers of the queue, read again: where the card writes its
+    // end-of-pipe entries, and whether the firmware changed them.
+    u32 eop_hw_base_lo, eop_hw_base_hi;
+    u32 eop_hw_control;
+    // The last fault of the memory controller: the card reports faults of
+    // the virtual memory as interrupts of the client 0x12.
+    u32 fault_addr_lo, fault_addr_hi;
+    u32 fault_status;
+};
+
+// Programs the interrupt handler ring in the GART window and enables the
+// end-of-pipe interrupt of the compute pipe, the way Linux does for a compute
+// queue (ih_v6_0_enable_ring, gfx_v11_0_set_compute_eop_interrupt_state).
+// ring_va is the address of the ring in the GART window, wptr_shadow_va the
+// address of the word the card writes the write pointer back to. rearm tells
+// whether writing the read pointer re-arms the interrupt: this driver has no
+// doorbell for the read pointer (Linux rings one), so it always re-arms.
+// Returns 0 when the owner is up.
+int rn_navi33_irq_owner_enable(struct rn_device *adev, u64 ring_va, u32 ring_bytes, u64 wptr_shadow_va, int rearm,
+                               struct rn_navi33_irq_result *out);
+
+// Reads the entries the card wrote since the last call. ring is the host
+// mapping of the ring, wptr_shadow the mapping of the word the card writes
+// the write pointer back to. Returns the number of new entries.
+u32 rn_navi33_irq_drain(struct rn_device *adev, const volatile u32 *ring, const volatile u32 *wptr_shadow,
+                        u32 ring_bytes, struct rn_navi33_irq_result *state);
+
+// What the compute queue wrote into its end-of-pipe buffer, and how far the
+// end-of-pipe write pointer went. When the buffer stays empty, the fetcher
+// that fills it never ran, and no interrupt can come from it.
+int rn_navi33_irq_eop_state(struct rn_device *adev, struct rn_navi33_irq_result *out);
+
+// Arms the end-of-pipe machinery of the compute queue: the buffer the card
+// writes its end-of-pipe entries to, and the fetcher that writes them.
+//
+// The card raises the end-of-pipe interrupt of the compute pipe when the
+// queue has finished a job, but only when the queue has a buffer for those
+// entries and the fetcher that fills it. Linux gives every queue a buffer of
+// its own (mes_v11_0_allocate_eop_buf) and starts the fetcher when it loads
+// the queue (amdgpu_amdkfd_gfx_v11.c). eop_va is the address of the buffer in
+// the GART window, eop_cpu its mapping for the driver, eop_bytes its size.
+// Returns 0 when the machinery is armed.
+int rn_navi33_irq_eop_arm(struct rn_device *adev, u64 eop_va, volatile u32 *eop_cpu,
+                          u32 eop_bytes, struct rn_navi33_irq_result *out);
 
 #ifdef __cplusplus
 }

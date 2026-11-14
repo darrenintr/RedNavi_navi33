@@ -1485,10 +1485,10 @@ index 0000000..70a4648
 +#include "drm-uapi/amdgpu_drm.h"
 diff --git a/src/amd/common/apple/rn_uapi.h b/src/amd/common/apple/rn_uapi.h
 new file mode 100644
-index 0000000..62e0308
+index 0000000..a768388
 --- /dev/null
 +++ b/src/amd/common/apple/rn_uapi.h
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,327 @@
 +// The user client interface of RedNaviProbe, shared by the kext and user space programs (tools/rn_test.c, later the Mesa backend).
 +// Every method takes and returns one struct through IOConnectCallStructMethod; the sizes are checked exactly, so a layout change
 +// means a new RN_UAPI_VERSION. Plain C, fixed-width types only. The method set mirrors the DRM_AMDGPU_* commands RADV uses
@@ -1500,7 +1500,7 @@ index 0000000..62e0308
 +
 +#include "rn_drm_uapi.h"
 +
-+#define RN_UAPI_VERSION 11
++#define RN_UAPI_VERSION 14
 +
 +enum {
 +    RN_UC_INFO = 0,        // out rn_uc_info
@@ -1523,10 +1523,17 @@ index 0000000..62e0308
 +    RN_UC_SYNCOBJ_TRANSFER = 17, // in rn_uc_syncobj_transfer
 +    RN_UC_PRESENT = 19,          // in rn_uc_present, out rn_uc_present_result: show a display surface (page flip)
 +    RN_UC_VRAM_PEEK = 18,        // in rn_uc_vram_peek, out rn_uc_vram_peek_result (debugging: reads VRAM through the index/data registers, any offset)
++    RN_UC_FB_OVERRIDE = 20,      // in: n x 24 bytes (kind, selector, result, unused, value), 0 to 16 entries: the answers RedNaviFB gives to framebuffer attributes (experiments; an empty input clears them)
++    RN_UC_NATIVE_COMPUTE = 21,   // in rn_uc_native_compute, out rn_uc_native_compute_result: the driver runs the native compute into a buffer of this connection
++    RN_UC_COMPUTE_CAPS = 22,     // out rn_uc_compute_caps: what a program needs to build a compute command buffer for this card
++    RN_UC_IRQ_STATE = 23,        // out rn_uc_irq_state: the interrupt the driver owns for the compute queue
 +    RN_UC_COUNT
 +};
 +
 +// A buffer is mapped into the caller with IOConnectMapMemory64(connection, handle, ...): the memory type is the handle.
++// On Navi 33 one memory type is not a handle: RN_UC_MEMORY_COMPUTE_OUT is the buffer the native path computed into, the one the
++// GPU wrote its result to. Its first dword holds what the GPU wrote (0x600dc0de after the native dispatch); a program that maps it
++// and reads that dword has the GPU's own result in its own address space.
 +//
 +// Every connection owns a GPU virtual address space (a VMID, 1 to 7, so at most 7 connections at a time) of 48 bits, four levels of page table as in
 +// Linux. Command buffers are addressed in it: a buffer is put there with RN_UC_VA_MAP at an address the caller picks, from the lower half
@@ -1556,7 +1563,7 @@ index 0000000..62e0308
 +    uint32_t fb_width;         // the display scanout (RN_BO_SCANOUT): size in pixels, row pitch in bytes; 0 when RedNaviFB has no surface
 +    uint32_t fb_height;
 +    uint32_t fb_pitch;
-+    uint32_t fb_surfaces;      // display surfaces that fit in the current mode (1 or 2)
++    uint32_t fb_surfaces;      // display surfaces that fit in the current mode (1 to 3)
 +};
 +
 +// Where a buffer lives. 0: wired host memory (the GTT domain), CPU cached, mapped by the GPU as system memory. RN_BO_VRAM: device-local VRAM, only the GPU reaches it
@@ -1567,10 +1574,16 @@ index 0000000..62e0308
 +// RN_BO_SCANOUT: not an allocation but the surface the display scans out (XRGB8888, linear, fb_pitch bytes per row, fb_height rows; docs/COMPAT.md). Any number of connections may
 +// hold one; the size asked for is ignored and the buffer is as large as the surface. The GPU writes it like any VRAM buffer and the CPU maps it write-combined. Freeing it frees nothing.
 +#define RN_BO_SCANOUT 3u
-+// With RN_BO_SCANOUT, rn_uc_bo_create.pad is the surface number: 0 is the surface the display scans out after a mode change, 1 a second one of the same size, 16 MB further, for
-+// double buffering (rn_uc_info.fb_surfaces says how many fit in the current mode). RN_UC_PRESENT makes the display scan out one of them.
++// With RN_BO_SCANOUT, rn_uc_bo_create.pad is the surface number: 0 is the desktop's surface, the one the display scans out after a mode change and that WindowServer draws into;
++// 1 and 2 are further surfaces of the same size, for a program that presents on its own (rn_uc_info.fb_surfaces says how many exist in the current mode, 1 to 3). RN_UC_PRESENT
++// makes the display scan out one of them; when the connection that did so closes, the display goes back to surface 0.
 +
 +#define RN_PRESENT_WAIT 1u     // return when the display uses the new surface (the next vertical blank), not before
++
++// The memory type of the buffer the Navi 33 native path computes into. It is
++// not a handle of the connection: the driver owns it and every connection may
++// map it.
++#define RN_UC_MEMORY_COMPUTE_OUT 0x8000u
 +
 +struct rn_uc_present {
 +    uint32_t surface;          // display surface number (rn_uc_bo_create.pad of the RN_BO_SCANOUT buffer)
@@ -1603,6 +1616,39 @@ index 0000000..62e0308
 +struct rn_uc_bo_free {
 +    uint32_t handle;
 +    uint32_t pad;
++};
++
++// Asks the driver to run its own compute into a buffer of this connection: the
++// GPU writes the magic 0x600dc0de into the first dword of the buffer and a
++// fence behind it, and the driver waits for that fence. On Navi 33 this is the
++// queue the native path mapped at boot, so the buffer of a program goes
++// through exactly what the boot-time buffer went through.
++struct rn_uc_native_compute {
++    uint32_t handle;            // a buffer of this connection
++    uint32_t pad;
++};
++
++// What a program needs to build a compute command buffer for this card: the
++// addresses the SET_SH_REG packets name. The driver publishes the ones it
++// uses, so a program never has to know the register map of the chip.
++struct rn_uc_compute_caps {
++    uint32_t pgm_lo;             // the shader program address
++    uint32_t pgm_rsrc1;          // its resources (two registers)
++    uint32_t pgm_rsrc3;
++    uint32_t start_x;            // the workgroup the dispatch starts at (three registers)
++    uint32_t num_workgroups_x;   // how many workgroups (three registers)
++    uint32_t resource_limits;    // the limits and the thread management (six registers)
++    uint32_t gc_base;            // the base of the GC segment
++};
++
++struct rn_uc_native_compute_result {
++    uint32_t status;            // 0 ok; 1 the native path is not up; 2 the buffer is not one of this card's; 3 the dispatch did not finish
++    uint32_t value;             // what the GPU wrote into the buffer
++    uint32_t value_before;      // what the buffer held before the dispatch
++    uint32_t fence;             // the fence the GPU wrote
++    uint32_t submit_rc;         // 0 when the queue took the work
++    uint32_t polls;             // how many times the fence was read while waiting
++    uint64_t gpu_va;            // where the GPU wrote it
 +};
 +
 +// Every connection has one context with one fence: each submit gets the next sequence number (1, 2, 3, ...) and the GPU writes it to a
@@ -1702,14 +1748,40 @@ index 0000000..62e0308
 +    uint32_t reached;
 +    uint32_t signaled;         // the fence value now: every sequence number up to it is done
 +    uint32_t status;           // RN_UC_SEQ_DONE, or RN_UC_SEQ_LOST: reached because the queue was reset, the work did not (all) run
-+    uint32_t pad;
++    uint32_t served_by_irq;    // 1 when the hardware interrupt of the queue ended the wait (the driver owns that interrupt)
 +};
 +
++// RN_UC_RESET_UNSUPPORTED: this card has no reset for this queue. On Navi 33 the compute queue belongs to the MES and the reset that drives the
++// Navi 32 SDMA queue does not exist on the card, so the request is refused and nothing is touched. The work that was queued is reported as lost
++// by RN_UC_WAIT_SEQ instead (RN_UC_SEQ_LOST).
++#define RN_UC_RESET_UNSUPPORTED 0xfeu
 +struct rn_uc_reset_result {
-+    uint32_t status;           // 0: the queue was reset and mapped again; otherwise the step that failed (see rn_compute_queue_reset in gfx11.cpp)
++    uint32_t status;           // 0: the queue was reset and mapped again; RN_UC_RESET_UNSUPPORTED: this card has no reset for it; otherwise the step that failed (see rn_compute_queue_reset in gfx11.cpp)
 +    uint32_t resets;           // resets since boot
 +    uint32_t lost_from;        // this connection's sequence numbers lost in the reset, from..to; none when lost_from > lost_to
 +    uint32_t lost_to;
++};
++
++// The interrupt the driver owns for the compute queue on Navi 33. The card
++// raises the end-of-pipe interrupt of the compute pipe when the queue has
++// finished a job. The driver owns that interrupt (the ring of the interrupt
++// handler in the GART window, the interrupt enabled in the pipe, an
++// interrupt source attached to the card), and the wait for a fence ends on
++// it. Without the owner the wait reads the fence word, as it always did.
++struct rn_uc_irq_state {
++    uint32_t owner_up;        // 1 when the driver owns the interrupt of the compute queue
++    uint32_t msi;             // 1 when it is delivered as a message-signalled interrupt
++    uint32_t interrupts;      // the interrupts the platform delivered
++    uint32_t eop;             // the end-of-pipe interrupts among them
++    uint32_t ring_entries;    // the entries the card wrote into the ring, whoever read them
++    uint32_t last_client;     // the client of the last entry (0x14: GRBM_CP)
++    uint32_t last_src;        // the source of the last entry (181: CP_EOP_INTERRUPT)
++    uint32_t last_ring_id;
++    uint32_t last_data0;      // the doorbell offset the interrupt carries
++    uint32_t waits_by_irq;    // the waits the interrupt served
++    uint32_t waits_total;     // the waits altogether
++    uint32_t ih_rb_cntl;      // the ring control register of the interrupt handler
++    uint32_t me_int_cntl;     // CP_ME1_PIPE0_INT_CNTL
 +};
 +
 +struct rn_uc_bo_wait {

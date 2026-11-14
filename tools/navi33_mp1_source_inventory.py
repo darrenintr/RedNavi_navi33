@@ -62,7 +62,7 @@ def inspect_sources(sources: dict[str, str]) -> dict[str, object]:
         path = str(site["path"])
         named_counts[path] = named_counts.get(path, 0) + 1
     expected_named = {
-        "RedNavi/smu13.cpp": 3,
+        "RedNavi/smu13.cpp": 6,
         "RedNavi/kern_probe.cpp": 1,
     }
     actual_dynamic = {str(s["register"]) for s in dynamic}
@@ -94,7 +94,8 @@ def inspect_sources(sources: dict[str, str]) -> dict[str, object]:
         "mailbox_exclusive_proven": False,
         "may_issue_smu_command": False,
         "interpretation": [
-            "The four named direct sites are not the only potential writes.",
+            "The seven named direct sites include the native first-message "
+            "transport and are not the only potential writes.",
             "P7.27 has three dynamic byte-offset writes via a caller-owned "
             "wr(offset,value) callback. Its physical lease is hardcoded off.",
             "Navi32 legacy timeout recovery writes C2PMSG_90=1; this "

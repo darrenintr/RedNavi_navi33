@@ -76,6 +76,32 @@ int main() {
     assert(host.queue(kComputeBlock, 3, &compute) == Error::InvalidRingSize);
     assert(host.queue(kComputeBlock + 4, kComputeRingBytes, &compute) == Error::BadAlignment);
 
+    // The native Navi 33 path puts the graphics queue into the driver's own
+    // area, behind the MES firmware's (kiq, scheduler, shared, queue, log and
+    // dbgext). The legacy Navi 32 block stays where it was.
+    assert(kGraphicsBlockDriver >= kFirmwareAreaBytes);
+    assert(kGraphicsBlock < kFirmwareAreaBytes);
+    std::vector<uint32_t> nativeMemory(0xb4000 / 4, 0);
+    const Workspace native = Workspace::host(GpuVa(0x2000200000ull), nativeMemory.data(), 0xb4000);
+    assert(native.valid());
+    assert(validateLayout(native, kGraphicsBlockDriver) == Error::Ok);
+    Queue driverGraphics;
+    assert(native.queue(kGraphicsBlockDriver, kGraphicsRingBytes, &driverGraphics) == Error::Ok);
+    assert(driverGraphics.mqd.gpu.value == 0x20002A2000ull);
+    assert(driverGraphics.ring.gpu.value == 0x20002A5000ull);
+    assert(driverGraphics.ring.offset + driverGraphics.ring.bytes == 0xAD000);
+    Region firmwareArea;
+    assert(native.region(0, kFirmwareAreaBytes, 4096, &firmwareArea) == Error::Ok);
+    assert(!overlaps(firmwareArea, driverGraphics.ring));
+    assert(!overlaps(firmwareArea, driverGraphics.mqd));
+    // The legacy block lies inside the area the MES firmware owns: its MQD
+    // would sit in the dbgext buffer. That is why the native path uses
+    // another block, and why the legacy one is left alone.
+    Queue legacyGraphics;
+    assert(native.queue(kGraphicsBlock, kGraphicsRingBytes, &legacyGraphics) == Error::Ok);
+    assert(overlaps(firmwareArea, legacyGraphics.mqd));
+    assert(overlaps(firmwareArea, legacyGraphics.rptr));
+
     // The old, validated Navi32 VRAM placement has exactly the same GPU
     // fields while CPU accesses use its VRAM offset, never the MC address.
     const Workspace local = Workspace::vram(GpuVa(0x800C400000ull), VramOffset(0x0C400000), kWorkspaceBytes);

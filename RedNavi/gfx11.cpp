@@ -5,11 +5,89 @@
 #include <string.h>
 
 #include <linux/delay.h>
+#include "rn/hooks.h"      // rn_now_ns(): the monotonic clock of the compat layer
 #include "gc_regs.h"
 #include "mes_v11_api_def.h"
+#include "navi33_vm_invalidate.h"
 #include "osssys_regs.h"
 #include "nbio_regs.h"
 #include "mmhub_regs.h"
+#include "navi33_irq_owner.h"
+#include "navi33_irq_eop.h"
+
+// The retained gc_regs.h values match the already exercised Navi32 v3_0_3
+// address layout. GC11.0.2 uses gfxhub_v3_0 and the gc_11_0_0 offsets below
+// (Linux v6.12 gfx_v11_0.c/gfxhub_v3_0.c include that header). CP, RLC, MES
+// and all field masks agree; only these GCMC/GCVM addresses differ. Resolve
+// the named register before adding VMID strides, never by subtracting from
+// an already combined MMIO address, where unrelated IPs can overlap.
+static u32 nativeGcRegister(u32 reg) {
+    switch (reg) {
+        case regGCMC_VM_AGP_BASE: return 0x167cu;
+        case regGCMC_VM_AGP_BOT: return 0x167bu;
+        case regGCMC_VM_AGP_TOP: return 0x167au;
+        case regGCMC_VM_FB_LOCATION_BASE: return 0x1678u;
+        case regGCMC_VM_FB_LOCATION_TOP: return 0x1679u;
+        case regGCMC_VM_MX_L1_TLB_CNTL: return 0x167fu;
+        case regGCMC_VM_SYSTEM_APERTURE_HIGH_ADDR: return 0x167eu;
+        case regGCMC_VM_SYSTEM_APERTURE_LOW_ADDR: return 0x167du;
+        case regGCVM_CONTEXT0_CNTL: return 0x1688u;
+        case regGCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32: return 0x16f4u;
+        case regGCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32: return 0x16f3u;
+        case regGCVM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32: return 0x1734u;
+        case regGCVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32: return 0x1733u;
+        case regGCVM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32: return 0x1714u;
+        case regGCVM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32: return 0x1713u;
+        case regGCVM_CONTEXT1_CNTL: return 0x1689u;
+        case regGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_HI32: return 0x16f6u;
+        case regGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32: return 0x16f5u;
+        case regGCVM_CONTEXT1_PAGE_TABLE_END_ADDR_HI32: return 0x1736u;
+        case regGCVM_CONTEXT1_PAGE_TABLE_END_ADDR_LO32: return 0x1735u;
+        case regGCVM_CONTEXT1_PAGE_TABLE_START_ADDR_HI32: return 0x1716u;
+        case regGCVM_CONTEXT1_PAGE_TABLE_START_ADDR_LO32: return 0x1715u;
+        case regGCVM_INVALIDATE_ENG17_ACK: return 0x16ceu;
+        case regGCVM_INVALIDATE_ENG17_ADDR_RANGE_HI32: return 0x16f2u;
+        case regGCVM_INVALIDATE_ENG17_ADDR_RANGE_LO32: return 0x16f1u;
+        case regGCVM_INVALIDATE_ENG17_REQ: return 0x16bcu;
+        case regGCVM_INVALIDATE_ENG17_SEM: return 0x16aau;
+        case regGCVM_L2_CNTL: return 0x15bcu;
+        case regGCVM_L2_CNTL2: return 0x15bdu;
+        case regGCVM_L2_CNTL3: return 0x15beu;
+        case regGCVM_L2_CNTL4: return 0x15d4u;
+        case regGCVM_L2_CNTL5: return 0x15dau;
+        case regGCVM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR_HI32: return 0x15d1u;
+        case regGCVM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR_LO32: return 0x15d0u;
+        case regGCVM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR_HI32: return 0x15cfu;
+        case regGCVM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR_LO32: return 0x15ceu;
+        case regGCVM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_HI32: return 0x15d3u;
+        case regGCVM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_LO32: return 0x15d2u;
+        case regGCVM_L2_PROTECTION_FAULT_ADDR_HI32: return 0x15cau;
+        case regGCVM_L2_PROTECTION_FAULT_ADDR_LO32: return 0x15c9u;
+        case regGCVM_L2_PROTECTION_FAULT_CNTL: return 0x15c4u;
+        case regGCVM_L2_PROTECTION_FAULT_CNTL2: return 0x15c5u;
+        case regGCVM_L2_PROTECTION_FAULT_DEFAULT_ADDR_HI32: return 0x15ccu;
+        case regGCVM_L2_PROTECTION_FAULT_DEFAULT_ADDR_LO32: return 0x15cbu;
+        case regGCVM_L2_PROTECTION_FAULT_STATUS: return 0x15c8u;
+        default: return reg;
+    }
+}
+
+static u32 gfxSoc15Offset(struct rn_device *adev, u32 ip, u32 inst,
+                         u32 baseIndex, u32 reg) {
+    if (ip == RN_GC_HWIP && baseIndex == 0u &&
+        adev->gfxhub_variant == RN_GFXHUB_NAVI33_V3_0)
+        reg = nativeGcRegister(reg);
+    return adev->reg_offset[ip][inst][baseIndex] + reg;
+}
+
+// Scope the translation to this GC implementation. Other drivers, discovery
+// reads, PSP and MMHUB retain their own register maps.
+#undef RREG32_SOC15
+#undef WREG32_SOC15
+#undef SOC15_REG_OFFSET
+#define SOC15_REG_OFFSET(ip, inst, reg) gfxSoc15Offset(adev, ip##_HWIP, inst, reg##_BASE_IDX, reg)
+#define RREG32_SOC15(ip, inst, reg) rn_rreg32(adev, gfxSoc15Offset(adev, ip##_HWIP, inst, reg##_BASE_IDX, reg))
+#define WREG32_SOC15(ip, inst, reg, value) rn_wreg32(adev, gfxSoc15Offset(adev, ip##_HWIP, inst, reg##_BASE_IDX, reg), value)
 
 // Native MES memory has one explicit backing and a separately supplied GPU
 // mapping. Every offset below is relative to that retained allocation. Legacy
@@ -72,8 +150,13 @@ static IOLock *gFlushLock;              // invalidation engine 17 is one request
 
 // Invalidates the TLBs of every VMID in `mask` (bit n = VMID n) through engine 17, the one Linux uses for flushes done by register (amdgpu_gmc_flush_gpu_tlb).
 static u32 gFlushFailures, gFlushLastAck;   // flushes whose acknowledge never came, and the last acknowledge register read
-static int flushVmids(struct rn_device *adev, u32 mask) {
+// Linux writes this request from the GFX firmware once the KIQ or the MES runs (amdgpu_gmc_fw_reg_write_reg_wait) and skips the
+// GFXHUB entirely while the GFX is off (gmc_v11_0_flush_gpu_tlb). A request written by the CPU is not acknowledged on Navi33, so every
+// step of it is recorded: the semaphore says whether the engine was busy, the request read back says whether the write was taken, and
+// the acknowledge says whether the invalidation ran.
+static int flushVmids(struct rn_device *adev, u32 mask, struct rn_gart_flush_result *out) {
     if (gFlushLock) IOLockLock(gFlushLock);
+    if (out) memset(out, 0, sizeof(*out));
     u32 req = 0;                                                             // gfxhub_v3_0_3_get_invalidate_req(flush type 0)
     req = REG_SET_FIELD(req, GCVM_INVALIDATE_ENG17_REQ, PER_VMID_INVALIDATE_REQ, mask);
     req = REG_SET_FIELD(req, GCVM_INVALIDATE_ENG17_REQ, FLUSH_TYPE, 0);
@@ -83,10 +166,41 @@ static int flushVmids(struct rn_device *adev, u32 mask) {
     req = REG_SET_FIELD(req, GCVM_INVALIDATE_ENG17_REQ, INVALIDATE_L2_PDE2, 1);
     req = REG_SET_FIELD(req, GCVM_INVALIDATE_ENG17_REQ, INVALIDATE_L1_PTES, 1);
     req = REG_SET_FIELD(req, GCVM_INVALIDATE_ENG17_REQ, CLEAR_PROTECTION_FAULT_STATUS_ADDR, 0);
+    if (out) {
+        out->semBefore = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_SEM);
+        out->ackBefore = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_ACK);
+        out->cpStatBefore = RREG32_SOC15(RN_GC, 0, regCP_STAT);
+        out->rangeLo = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_ADDR_RANGE_LO32);
+        out->rangeHi = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_ADDR_RANGE_HI32);
+    }
     WREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_REQ, req);
+    if (out) {
+        out->reqWritten = req;
+        out->reqReadback = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_REQ);
+    }
     int rc = -1;
-    for (int i = 0; i < 100000; i++) {                                       // up to ~100 ms
+    u32 polls = 0;
+    // The engine takes the request and works on it while the command processor
+    // is busy, so the acknowledge, the engine semaphore and the command
+    // processor are watched together over the whole window. Linux waits
+    // adev->usec_timeout (100 ms); the window is longer here because the
+    // answer to "does it ever finish" is worth more than the boot time.
+    const u64 startNs = rn_now_ns();
+    const u64 windowNs = 800ull * 1000000ull;
+    const u64 sampleNs = 100ull * 1000000ull;
+    u64 nextSampleNs = startNs;
+    while (rn_now_ns() - startNs < windowNs) {
         gFlushLastAck = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_ACK);
+        ++polls;
+        const u64 nowNs = rn_now_ns();
+        if (out && out->sampleCount < RN_GART_FLUSH_SAMPLES && nowNs >= nextSampleNs) {
+            const u32 n = out->sampleCount++;
+            out->cpStatSamples[n] = RREG32_SOC15(RN_GC, 0, regCP_STAT);
+            out->ackSamples[n] = gFlushLastAck;
+            out->semSamples[n] = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_SEM);
+            out->sampleElapsedUs[n] = (u32)((nowNs - startNs) / 1000ull);
+            nextSampleNs += sampleNs;
+        }
         if ((gFlushLastAck & mask) == mask) { rc = 0; break; }
         udelay(1);
     }
@@ -97,7 +211,18 @@ static int flushVmids(struct rn_device *adev, u32 mask) {
     tmp = REG_SET_FIELD(tmp, GCVM_L2_CNTL2, INVALIDATE_ALL_L1_TLBS, 1);
     tmp = REG_SET_FIELD(tmp, GCVM_L2_CNTL2, INVALIDATE_L2_CACHE, 1);
     WREG32_SOC15(RN_GC, 0, regGCVM_L2_CNTL2, tmp);
+    if (out) out->globalInvalidated = 1;
     udelay(100);
+    if (out) {
+        out->l2Cntl2After = RREG32_SOC15(RN_GC, 0, regGCVM_L2_CNTL2);
+        out->l2Cntl2Cleared = (out->l2Cntl2After & 3u) == 0u ? 1u : 0u;
+        out->semAfter = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_SEM);
+        out->ackLast = gFlushLastAck;
+        out->polls = polls;
+        out->rc = rc;
+        out->cpStatAfter = RREG32_SOC15(RN_GC, 0, regCP_STAT);
+        out->elapsedUs = (u32)((rn_now_ns() - startNs) / 1000ull);
+    }
     if (gFlushLock) IOLockUnlock(gFlushLock);
     return rc;
 }
@@ -113,7 +238,87 @@ void rn_gart_prepare_invalidation(struct rn_device *adev) {
                  0x1fu);
 }
 
-int rn_gart_flush(struct rn_device *adev) { return flushVmids(adev, 1); }
+int rn_gart_flush(struct rn_device *adev) { return flushVmids(adev, 1, nullptr); }
+
+int rn_gart_flush_ex(struct rn_device *adev, u32 mask, struct rn_gart_flush_result *out) {
+    return flushVmids(adev, mask, out);
+}
+
+// The global invalidation of the GFXHUB: the whole L1 TLB and the L2 cache, the
+// same bits Linux writes when it enables the hub (gfxhub_v3_0_init_cache_regs).
+// The per VMID request of the invalidate engine is a different path: on Navi33
+// it takes the engine and never comes back, and the translation unit stays busy
+// for good (the command processor reports UTCL2IU_BUSY from then on). The global
+// invalidation is what a page table that was just written needs, and the hub
+// answers it from the CPU.
+int rn_gart_invalidate_global(struct rn_device *adev, struct rn_gart_flush_result *out) {
+    if (out) memset(out, 0, sizeof(*out));
+    u32 tmp = RREG32_SOC15(RN_GC, 0, regGCVM_L2_CNTL2);
+    tmp = REG_SET_FIELD(tmp, GCVM_L2_CNTL2, INVALIDATE_ALL_L1_TLBS, 1);
+    tmp = REG_SET_FIELD(tmp, GCVM_L2_CNTL2, INVALIDATE_L2_CACHE, 1);
+    if (out) {
+        out->cpStatBefore = RREG32_SOC15(RN_GC, 0, regCP_STAT);
+        out->ackBefore = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_ACK);
+        out->semBefore = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_SEM);
+    }
+    WREG32_SOC15(RN_GC, 0, regGCVM_L2_CNTL2, tmp);
+    const u64 startNs = rn_now_ns();
+    for (u32 i = 0; i < 10000u; i++) {          // up to ~10 ms for the bits to clear
+        if ((RREG32_SOC15(RN_GC, 0, regGCVM_L2_CNTL2) & 3u) == 0u) break;
+        udelay(1);
+    }
+    if (out) {
+        out->globalInvalidated = 1;
+        out->l2Cntl2After = RREG32_SOC15(RN_GC, 0, regGCVM_L2_CNTL2);
+        out->l2Cntl2Cleared = (out->l2Cntl2After & 3u) == 0u ? 1u : 0u;
+        out->ackLast = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_ACK);
+        out->semAfter = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_SEM);
+        out->cpStatAfter = RREG32_SOC15(RN_GC, 0, regCP_STAT);
+        out->elapsedUs = (u32)((rn_now_ns() - startNs) / 1000ull);
+    }
+    return 0;
+}
+
+// gfx_v11_0_cp_gfx_enable(adev, false): the command processor is halted (the ME
+// and the PFP) and then waited for. Linux does this before it touches the GC,
+// and it is the only way the GC gets quiet enough for an invalidation to
+// finish.
+u32 rn_cp_halt(struct rn_device *adev, u32 timeoutUs, u32 *cpStatOut) {
+    u32 tmp = RREG32_SOC15(RN_GC, 0, regCP_ME_CNTL);
+    tmp = REG_SET_FIELD(tmp, CP_ME_CNTL, ME_HALT, 1);
+    tmp = REG_SET_FIELD(tmp, CP_ME_CNTL, PFP_HALT, 1);
+    WREG32_SOC15(RN_GC, 0, regCP_ME_CNTL, tmp);
+    const u64 startNs = rn_now_ns();
+    u32 elapsedUs = 0;
+    u32 stat = 0xffffffffu;
+    for (u32 i = 0; i < timeoutUs; i++) {
+        stat = RREG32_SOC15(RN_GC, 0, regCP_STAT);
+        if (stat == 0) break;
+        udelay(1);
+    }
+    elapsedUs = (u32)((rn_now_ns() - startNs) / 1000ull);
+    if (cpStatOut) *cpStatOut = stat;
+    return stat == 0 ? elapsedUs : 0xffffffffu;
+}
+
+// gfx_v11_0_cp_gfx_enable(adev, true): let the command processor run again.
+void rn_cp_unhalt(struct rn_device *adev) {
+    u32 tmp = RREG32_SOC15(RN_GC, 0, regCP_ME_CNTL);
+    tmp = REG_SET_FIELD(tmp, CP_ME_CNTL, ME_HALT, 0);
+    tmp = REG_SET_FIELD(tmp, CP_ME_CNTL, PFP_HALT, 0);
+    WREG32_SOC15(RN_GC, 0, regCP_ME_CNTL, tmp);
+}
+
+// Reads back the registers that rn_gfxhub_enable programs, so that a later failure can be told apart from a hub that never answered.
+void rn_gfxhub_read_state(struct rn_device *adev, struct rn_gfxhub_state *out) {
+    if (!out) return;
+    out->context0Cntl = RREG32_SOC15(RN_GC, 0, regGCVM_CONTEXT0_CNTL);
+    out->l1TlbCntl = RREG32_SOC15(RN_GC, 0, regGCMC_VM_MX_L1_TLB_CNTL);
+    out->l2Cntl = RREG32_SOC15(RN_GC, 0, regGCVM_L2_CNTL);
+    out->ptBaseLo = RREG32_SOC15(RN_GC, 0, regGCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32);
+    out->ptBaseHi = RREG32_SOC15(RN_GC, 0, regGCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32);
+    out->faultStatus = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_STATUS);
+}
 
 int rn_gart_update_page(struct rn_device *adev, const struct rn_gmc *gmc, u32 page, u64 bus) {
     if (bus) {
@@ -145,7 +350,7 @@ void rn_gart_map_page(struct rn_device *adev, const struct rn_gmc *gmc, u32 page
     rn_vram_wr32(adev, slot + 4, upper_32_bits(pte));
 }
 
-#define VMR(reg, off) (adev->reg_offset[RN_GC_HWIP][0][reg##_BASE_IDX] + (reg) + (off))
+#define VMR(reg, off) (gfxSoc15Offset(adev, RN_GC_HWIP, 0, reg##_BASE_IDX, reg) + (off))
 
 // The user VMIDs (1 and up, the ones the MES does not own): a page table each in VRAM. Linux's setup_vmid_config (gmc_v11_0: amdgpu_vm_adjust_size(256 TB, 9, 3, 48))
 // gives them PAGE_TABLE_DEPTH 3 and PAGE_TABLE_BLOCK_SIZE 0 over the 48-bit space: three directory levels of 512 entries (PDB2, PDB1, PDB0) above 512-entry page tables.
@@ -200,7 +405,7 @@ int rn_vm_bind(struct rn_device *adev, u32 vmid, u64 tableVramOffset) {
     const u64 base = tableVramOffset ? (tableVramOffset | 1ull) : 0;
     rn_wreg32(adev, VMR(regGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32, a), lower_32_bits(base));
     rn_wreg32(adev, VMR(regGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_HI32, a), upper_32_bits(base));
-    return flushVmids(adev, 1u << vmid);
+    return flushVmids(adev, 1u << vmid, nullptr);
 }
 
 void rn_vm_write_pte(struct rn_device *adev, u64 tableVramOffset, u32 index, u64 pte) {
@@ -208,7 +413,7 @@ void rn_vm_write_pte(struct rn_device *adev, u64 tableVramOffset, u32 index, u64
     rn_vram_wr32(adev, tableVramOffset + (u64)index * 8 + 4, upper_32_bits(pte));
 }
 
-int rn_vm_flush(struct rn_device *adev, u32 vmid) { return flushVmids(adev, 1u << vmid); }
+int rn_vm_flush(struct rn_device *adev, u32 vmid) { return flushVmids(adev, 1u << vmid, nullptr); }
 
 void rn_vm_flush_stats(u32 out[2]) { out[0] = gFlushFailures; out[1] = gFlushLastAck; }
 
@@ -613,15 +818,10 @@ static void grbmSelect(struct rn_device *adev, u32 me, u32 pipe, u32 vmid, u32 q
 #define RN_PACKET3_SET_UCONFIG_REG 0x79u
 #define RN_PACKET3_SET_UCONFIG_REG_START 0x0000c000u
 
-void rn_gfx_ring_test(struct rn_device *adev, u64 vaBase, u64 ringOff, u32 ringBytes, const struct rn_cp_start *pc,
-                      struct rn_gfx_result *res) {
-    memset(res, 0, sizeof(*res));
-    const u64 ringVa = vaBase + ringOff;
-    const u64 rptrOff = ringOff + 0x1000, wptrOff = ringOff + 0x1008;      // pointer shadows after the ring page
+// Firmware PCs are supplied by the verified payload headers, not by a
+// graphics-ring side effect. This is also used by the unchanged Navi32 test.
+static void configureCpRs64(struct rn_device *adev, const struct rn_cp_start *pc) {
     u32 tmp;
-    res->me_cntl_before = RREG32_SOC15(RN_GC, 0, regCP_ME_CNTL);
-    res->cp_stat_before = RREG32_SOC15(RN_GC, 0, regCP_STAT);
-
     // gfx_v11_0_config_gfx_rs64: the entry point of each RS64 processor, then a reset pulse of its pipes
     for (u32 pipe = 0; pipe < 2; pipe++) {
         grbmSelect(adev, 0, pipe, 0, 0);
@@ -666,6 +866,18 @@ void rn_gfx_ring_test(struct rn_device *adev, u64 vaBase, u64 ringOff, u32 ringB
     tmp = REG_SET_FIELD(tmp, CP_MEC_RS64_CNTL, MEC_PIPE2_RESET, 0);
     tmp = REG_SET_FIELD(tmp, CP_MEC_RS64_CNTL, MEC_PIPE3_RESET, 0);
     WREG32_SOC15(RN_GC, 0, regCP_MEC_RS64_CNTL, tmp);
+}
+
+void rn_gfx_ring_test(struct rn_device *adev, u64 vaBase, u64 ringOff, u32 ringBytes, const struct rn_cp_start *pc,
+                      struct rn_gfx_result *res) {
+    memset(res, 0, sizeof(*res));
+    const u64 ringVa = vaBase + ringOff;
+    const u64 rptrOff = ringOff + 0x1000, wptrOff = ringOff + 0x1008;      // pointer shadows after the ring page
+    u32 tmp;
+    res->me_cntl_before = RREG32_SOC15(RN_GC, 0, regCP_ME_CNTL);
+    res->cp_stat_before = RREG32_SOC15(RN_GC, 0, regCP_STAT);
+
+    configureCpRs64(adev, pc);
     res->step = 1;
 
     // the packet of ring_test_ring: SET_UCONFIG_REG SCRATCH_REG0 = 0xDEADBEEF, padded with a NOP packet to 8 dwords
@@ -783,6 +995,7 @@ static const u32 kMappedDoorbellDword = 8;
 static u32 gMappedDoorbell = kMappedDoorbellDword;   // doorbell dword of the mapped queue: 8 through the KIQ, in the user queue range (26..276) for a MES process queue
 static IOLock *gSubmitLock;             // one writer at a time on the compute ring, its wptr and the doorbell (user clients, the watch timer)
 static u32 gComputeWptr;                // running write pointer of the compute queue, in dwords
+static bool gNavi33IrqOwned = false;     // the driver owns the interrupt of the compute queue: the fence of a job asks for it
 static volatile u8 *gDoorbellBase;      // mapped doorbell BAR, or null for plain register submission
 static u32 gDoorbellDword;              // the compute queue's doorbell, in dwords
 
@@ -804,6 +1017,14 @@ void rn_doorbell_aperture_enable(struct rn_device *adev, int writeS2a, u32 befor
         WREG32_SOC15(RN_NBIO, 0, regS2A_DOORBELL_ENTRY_0_CTRL, 0x30000007);      // nbio_v4_3_gc_doorbell_init
         WREG32_SOC15(RN_NBIO, 0, regS2A_DOORBELL_ENTRY_3_CTRL, 0x3000000d);
     }
+}
+
+// The doorbell steering registers as they are now: the aperture enable and the two S2A entries.
+void rn_doorbell_steering(struct rn_device *adev, u32 out[3]) {
+    if (!out) return;
+    out[0] = RREG32_SOC15(RN_NBIO, 0, regRCC_DEV0_EPF0_RCC_DOORBELL_APER_EN);
+    out[1] = RREG32_SOC15(RN_NBIO, 0, regS2A_DOORBELL_ENTRY_0_CTRL);
+    out[2] = RREG32_SOC15(RN_NBIO, 0, regS2A_DOORBELL_ENTRY_3_CTRL);
 }
 
 // Tells the compute queue (selected by grbmSelect) that the ring now ends at wptr dwords.
@@ -1237,6 +1458,152 @@ void rn_ih_read(struct rn_device *adev, u64 ringOff, u64 wptrShadowOff, struct r
     for (u32 i = 0; i < 16; i++) res->entry[i] = rn_vram_rd32(adev, ringOff + i * 4);
 }
 
+// The interrupt owner of the compute queue on Navi 33 (checkpoint 0.0.74).
+//
+// The card raises the end-of-pipe interrupt of the compute pipe when the
+// queue has finished a job. Linux enables it in CP_ME1_PIPE0_INT_CNTL
+// (gfx_v11_0_set_compute_eop_interrupt_state) and reads the entry out of the
+// interrupt handler ring of the OSSSYS block (ih_v6_0_enable_ring,
+// amdgpu_ih_decode_iv_helper). The ring is in the GART window here, so the
+// card writes its entries into host memory and the driver reads them through
+// its own mapping.
+int rn_navi33_irq_owner_enable(struct rn_device *adev, u64 ringVa, u32 ringBytes, u64 wptrShadowVa, int rearm,
+                               struct rn_navi33_irq_result *out) {
+    if (!adev || !out) return -EINVAL;
+    memset(out, 0, sizeof(*out));
+    // The owner is programmed again from here: until the machinery of the
+    // queue is armed, the fence of a job asks for no interrupt.
+    gNavi33IrqOwned = false;
+    if (adev->gfxhub_variant != RN_GFXHUB_NAVI33_V3_0) {
+        out->error = RN_NAVI33_IRQ_WRONG_ASIC;
+        return -ENODEV;
+    }
+    if (ringBytes < rn_navi33::irq_owner::kEntryBytes || (ringBytes & (ringBytes - 1u))) {
+        out->error = RN_NAVI33_IRQ_BAD_RING;
+        return -EINVAL;
+    }
+    u32 tmp;
+
+    // Off first: the ring and the interrupts (ih_v6_0_toggle_interrupts(false)).
+    tmp = RREG32_SOC15(RN_OSSSYS, 0, regIH_RB_CNTL);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, RB_ENABLE, 0);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, ENABLE_INTR, 0);
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_CNTL, tmp);
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_WPTR, 0);
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_RPTR, 0);
+
+    // nbio_v4_3_ih_control: the dummy read is switched off (this driver has no
+    // dummy page for it; Linux reads one when the interrupt is not
+    // message-signalled), and the ring is in host memory, so the requests may
+    // snoop, as they do in Linux.
+    WREG32_SOC15(RN_NBIO, 0, regBIF_BX0_INTERRUPT_CNTL2, 0);
+    tmp = RREG32_SOC15(RN_NBIO, 0, regBIF_BX0_INTERRUPT_CNTL);
+    tmp = REG_SET_FIELD(tmp, BIF_BX0_INTERRUPT_CNTL, IH_DUMMY_RD_OVERRIDE, 1);
+    tmp = REG_SET_FIELD(tmp, BIF_BX0_INTERRUPT_CNTL, IH_DUMMY_RD_EN, 0);
+    tmp = REG_SET_FIELD(tmp, BIF_BX0_INTERRUPT_CNTL, IH_REQ_NONSNOOP_EN, 0);
+    WREG32_SOC15(RN_NBIO, 0, regBIF_BX0_INTERRUPT_CNTL, tmp);
+
+    // ih_v6_0_enable_ring: the ring in the address space of the card, the write pointer written back to memory.
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_BASE, (u32)(ringVa >> 8));
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_BASE_HI, (u32)((ringVa >> 40) & 0xffu));
+    u32 order = 0;
+    while ((4u << order) < ringBytes) order++;
+    tmp = RREG32_SOC15(RN_OSSSYS, 0, regIH_RB_CNTL);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, MC_SPACE, 4);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, WPTR_OVERFLOW_CLEAR, 1);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, WPTR_OVERFLOW_ENABLE, 1);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, RB_SIZE, order);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, WPTR_WRITEBACK_ENABLE, 1);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, MC_SNOOP, 1);     // the ring is in host memory
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, MC_RO, 0);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, MC_VMID, 0);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, RPTR_REARM, rearm ? 1 : 0);   // no doorbell for the read pointer here: it re-arms
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_CNTL, tmp);
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_WPTR_ADDR_LO, lower_32_bits(wptrShadowVa));
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_WPTR_ADDR_HI, upper_32_bits(wptrShadowVa) & 0xFFFFu);
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_WPTR, 0);
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_RPTR, 0);
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_DOORBELL_RPTR, 0);   // no doorbell for the read pointer
+
+    // ih_v6_0_toggle_interrupts(true): clear the overflow bit by pulsing it, then enable the ring and the interrupts.
+    tmp = RREG32_SOC15(RN_OSSSYS, 0, regIH_RB_CNTL);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, RB_ENABLE, 1);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, WPTR_OVERFLOW_CLEAR, 0);
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_CNTL, tmp);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, WPTR_OVERFLOW_CLEAR, 1);
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_CNTL, tmp);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, WPTR_OVERFLOW_CLEAR, 0);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, ENABLE_INTR, 1);
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_CNTL, tmp);
+
+    // gfx_v11_0_set_compute_eop_interrupt_state: the end-of-pipe interrupt of MEC 1 pipe 0, the pipe the native path mapped.
+    tmp = RREG32_SOC15(RN_GC, 0, regCP_ME1_PIPE0_INT_CNTL);
+    tmp = REG_SET_FIELD(tmp, CP_ME1_PIPE0_INT_CNTL, TIME_STAMP_INT_ENABLE, 1);
+    tmp = REG_SET_FIELD(tmp, CP_ME1_PIPE0_INT_CNTL, GENERIC0_INT_ENABLE, 1);
+    WREG32_SOC15(RN_GC, 0, regCP_ME1_PIPE0_INT_CNTL, tmp);
+
+    out->ih_rb_cntl = RREG32_SOC15(RN_OSSSYS, 0, regIH_RB_CNTL);
+    out->ih_base_lo = RREG32_SOC15(RN_OSSSYS, 0, regIH_RB_BASE);
+    out->ih_base_hi = RREG32_SOC15(RN_OSSSYS, 0, regIH_RB_BASE_HI);
+    out->ih_wptr = RREG32_SOC15(RN_OSSSYS, 0, regIH_RB_WPTR);
+    out->ih_rptr = RREG32_SOC15(RN_OSSSYS, 0, regIH_RB_RPTR);
+    out->me_int_cntl = RREG32_SOC15(RN_GC, 0, regCP_ME1_PIPE0_INT_CNTL);
+    return 0;
+}
+
+// The entries the card wrote into the ring since the last call. The write
+// pointer comes from the word the card writes back (Linux reads the same
+// word first and only falls back to the register when the ring overflowed).
+u32 rn_navi33_irq_drain(struct rn_device *adev, const volatile u32 *ring, const volatile u32 *wptrShadow,
+                        u32 ringBytes, struct rn_navi33_irq_result *state) {
+    if (!adev || !ring || !wptrShadow || !state) return 0;
+    if (ringBytes < rn_navi33::irq_owner::kEntryBytes || (ringBytes & (ringBytes - 1u))) return 0;
+    u32 wptr = *wptrShadow;
+    if (wptr & IH_RB_WPTR__RB_OVERFLOW_MASK) {
+        state->overflow++;                                        // the card overran the ring
+        wptr = RREG32_SOC15(RN_OSSSYS, 0, regIH_RB_WPTR);
+    }
+    wptr &= ~IH_RB_WPTR__RB_OVERFLOW_MASK;
+    const u32 mask = ringBytes - 1u;
+    u32 rptr = state->processed & mask;
+    u32 count = 0;
+    while (rptr != (wptr & mask)) {
+        const volatile u32 *entry = ring + (rptr >> 2);
+        const u32 dw0 = entry[0];
+        const u32 client = dw0 & 0xffu;
+        const u32 src = (dw0 >> 8) & 0xffu;
+        state->last_client = client;
+        state->last_src = src;
+        state->last_ring_id = (dw0 >> 16) & 0xffu;
+        state->last_data0 = entry[4];
+        if (state->entries == 0) {
+            for (u32 i = 0; i < 8; i++) state->first_words[i] = entry[i];   // what the card wrote, word by word
+        }
+        state->entries++;
+        switch (client) {
+        case 0x0au: state->cli_gfx++; break;    // the GFX block
+        case 0x12u: state->cli_vmc++; break;    // the virtual memory controller
+        case 0x14u: state->cli_cp++; break;     // the command processor
+        default: state->cli_other++; break;
+        }
+        if (rn_navi33::irq_owner::classify(client, src) == rn_navi33::irq_owner::Source::EopInterrupt)
+            state->eop_entries++;
+        else
+            state->other_entries++;
+        rptr = (rptr + rn_navi33::irq_owner::kEntryBytes) & mask;
+        count++;
+        if (count > ringBytes / rn_navi33::irq_owner::kEntryBytes) break;   // a pointer that does not come back: stop
+    }
+    state->processed = rptr;
+    state->ih_wptr = wptr;
+    if (count) {
+        // Acknowledge the entries: the read pointer re-arms the next interrupt.
+        WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_RPTR, rptr);
+        state->ih_rptr = rptr;
+    }
+    return count;
+}
+
 void rn_sdma0_run(struct rn_device *adev, u64 vaBase, u64 ringOff, u32 ringBytes, const u32 *pkt, u32 dwords, struct rn_sdma_run_result *res) {
     memset(res, 0, sizeof(*res));
     const u64 ringMc = vaBase + ringOff;
@@ -1300,25 +1667,39 @@ void rn_sdma0_run(struct rn_device *adev, u64 vaBase, u64 ringOff, u32 ringBytes
     res->fault_addr_hi = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_ADDR_HI32);
 }
 
-u32 rn_build_dispatch_ib(struct rn_device *adev, u32 *ring, u64 shaderVa) {
+// The addresses a SET_SH_REG packet names for the compute state, the same
+// ones rn_build_dispatch_ib writes. A program that builds its own command
+// buffer needs them: the register map belongs to the chip, not to the driver.
+void rn_compute_state_addresses(struct rn_device *adev, u32 out[6]) {
     const u32 gcBase = adev->reg_offset[RN_GC_HWIP][0][0];
     #define SHREG(reg) (gcBase + (reg) - RN_PACKET3_SET_SH_REG_START)
+    out[0] = SHREG(RN_COMPUTE_PGM_LO);
+    out[1] = SHREG(RN_COMPUTE_PGM_RSRC1);
+    out[2] = SHREG(RN_COMPUTE_PGM_RSRC3);
+    out[3] = SHREG(RN_COMPUTE_START_X);
+    out[4] = SHREG(RN_COMPUTE_NUM_THREAD_X);
+    out[5] = SHREG(RN_COMPUTE_RESOURCE_LIMITS);
+    #undef SHREG
+}
+
+u32 rn_build_dispatch_ib(struct rn_device *adev, u32 *ring, u64 shaderVa) {
+    u32 addr[6];
+    rn_compute_state_addresses(adev, addr);
     u32 n = 0;
-    ring[n++] = RN_PACKET3(RN_PACKET3_SET_SH_REG, 2); ring[n++] = SHREG(RN_COMPUTE_PGM_LO);
+    ring[n++] = RN_PACKET3(RN_PACKET3_SET_SH_REG, 2); ring[n++] = addr[0];
     ring[n++] = lower_32_bits(shaderVa >> 8); ring[n++] = upper_32_bits(shaderVa >> 8);
-    ring[n++] = RN_PACKET3(RN_PACKET3_SET_SH_REG, 2); ring[n++] = SHREG(RN_COMPUTE_PGM_RSRC1);
+    ring[n++] = RN_PACKET3(RN_PACKET3_SET_SH_REG, 2); ring[n++] = addr[1];
     ring[n++] = 0x002C0000u; ring[n++] = 0x00000080u;
-    ring[n++] = RN_PACKET3(RN_PACKET3_SET_SH_REG, 1); ring[n++] = SHREG(RN_COMPUTE_PGM_RSRC3); ring[n++] = 0;
-    ring[n++] = RN_PACKET3(RN_PACKET3_SET_SH_REG, 3); ring[n++] = SHREG(RN_COMPUTE_START_X);
+    ring[n++] = RN_PACKET3(RN_PACKET3_SET_SH_REG, 1); ring[n++] = addr[2]; ring[n++] = 0;
+    ring[n++] = RN_PACKET3(RN_PACKET3_SET_SH_REG, 3); ring[n++] = addr[3];
     ring[n++] = 0; ring[n++] = 0; ring[n++] = 0;
-    ring[n++] = RN_PACKET3(RN_PACKET3_SET_SH_REG, 3); ring[n++] = SHREG(RN_COMPUTE_NUM_THREAD_X);
+    ring[n++] = RN_PACKET3(RN_PACKET3_SET_SH_REG, 3); ring[n++] = addr[4];
     ring[n++] = 1; ring[n++] = 1; ring[n++] = 1;
-    ring[n++] = RN_PACKET3(RN_PACKET3_SET_SH_REG, 6); ring[n++] = SHREG(RN_COMPUTE_RESOURCE_LIMITS);
+    ring[n++] = RN_PACKET3(RN_PACKET3_SET_SH_REG, 6); ring[n++] = addr[5];
     ring[n++] = 0; ring[n++] = 0xFFFFFFFFu; ring[n++] = 0xFFFFFFFFu; ring[n++] = 0; ring[n++] = 0xFFFFFFFFu; ring[n++] = 0xFFFFFFFFu;
     ring[n++] = RN_PACKET3(RN_PACKET3_DISPATCH_DIRECT, 3);
     ring[n++] = 1; ring[n++] = 1; ring[n++] = 1;
     ring[n++] = 0x00000001u | 0x00000004u | 0x00000040u | 0x00008000u;
-    #undef SHREG
     return n;
 }
 
@@ -1346,7 +1727,13 @@ static int computeSubmitLocked(struct rn_device *adev, u64 vaBase, u64 ringOff, 
     pk[n++] = (1u << 23) | (ibDwords & 0xFFFFFu) | ((vmid & 0xFu) << 24);
     pk[n++] = RN_PACKET3(RN_PACKET3_RELEASE_MEM, 6);
     pk[n++] = (1u << 22) | (1u << 21) | (1u << 13) | (1u << 12) | (3u << 25) | RN_CACHE_FLUSH_AND_INV_TS_EVENT | (5u << 8);
-    pk[n++] = (1u << 29);
+    // DATA_SEL 1: the 32-bit value. INT_SEL: Linux asks for the interrupt in
+    // every driver fence (amdgpu_fence.c: flags | AMDGPU_FENCE_FLAG_INT), and
+    // gfx_v11_0_ring_emit_fence puts INT_SEL 2 into the packet, "send
+    // interrupt after write confirm". The card then raises the end-of-pipe
+    // interrupt of the pipe. Without the owner the fence asks for nothing, as
+    // it always did.
+    pk[n++] = (1u << 29) | (rn_navi33::irq_owner::releaseMemIntSel(gNavi33IrqOwned) << 24);
     pk[n++] = lower_32_bits(fenceVa); pk[n++] = upper_32_bits(fenceVa);
     pk[n++] = fenceValue; pk[n++] = 0; pk[n++] = 0;
     // Pad to a multiple of 8 dwords with one NOP packet. (The earlier loop added two dwords at a time to an odd count, never reached a
@@ -1537,6 +1924,117 @@ static bool writeMesComputeMqd(struct rn_device *adev, u64 block, u32 ringBytes,
     if (!mesQueue(block, ringBytes, &queue)) return false;
     writeComputeMqdImage(adev, queue, doorbellDword, isMesQueue, true);
     return gMesMemoryError == rn_mes::Error::Ok;
+}
+
+// The end-of-pipe buffer of the compute queue, and the fetcher that fills
+// it. Set when the driver arms the machinery.
+static volatile u32 *gNavi33EopCpu = nullptr;
+
+// Arms the end-of-pipe machinery of the compute queue: the buffer the card
+// writes its end-of-pipe entries to, and the fetcher that writes them.
+//
+// The card raises the end-of-pipe interrupt of the compute pipe when the
+// queue has finished a job, but only when the queue has a buffer for those
+// entries and the fetcher that fills it. Linux gives every queue a buffer of
+// its own (mes_v11_0_allocate_eop_buf) and starts the fetcher when it loads
+// the queue (amdgpu_amdkfd_gfx_v11.c: "Start the EOP fetcher"). This driver
+// keeps the buffer out of the workspace of the firmware, which has
+// structures of its own there, and writes the address, the size and the
+// state of the fetcher into the queue context as well, so that a load of the
+// context by the firmware keeps them.
+int rn_navi33_irq_eop_arm(struct rn_device *adev, u64 eop_va, volatile u32 *eop_cpu,
+                          u32 eop_bytes, struct rn_navi33_irq_result *out) {
+    if (!adev || !out || !eop_va || !eop_cpu || eop_bytes < 8) return -EINVAL;
+    if (!gMapped) return -ENODEV;
+    rn_mes::Queue queue;
+    const bool mes = gMappedUsesMes && mesQueue(gMappedRingOff, rn_mes::kComputeRingBytes, &queue);
+    const u64 mqdOff = mes ? queue.mqd.offset : (gMappedRingOff + 0x2000);
+    const u64 eopBase = eop_va >> 8;
+    const u32 eopCtl = rn_navi33::irq_eop::eopControl(eop_bytes, regCP_HQD_EOP_CONTROL_DEFAULT);
+    grbmSelect(adev, 1, gMappedPipe, 0, gMappedQueue);
+    // The state of the fetcher of the queue, and the bit that starts it.
+    const u32 rptr = RREG32_SOC15(RN_GC, 0, regCP_HQD_EOP_RPTR);
+    const u32 started = rn_navi33::irq_eop::startFetcher(rptr);
+    // The queue context carries the address of the buffer, the size of the
+    // entries and the state of the fetcher, so that the firmware loads a
+    // queue whose end-of-pipe machinery is armed.
+    if (mes) {
+        mesWr32(adev, mqdOff + 165 * 4, lower_32_bits(eopBase));
+        mesWr32(adev, mqdOff + 166 * 4, upper_32_bits(eopBase));
+        mesWr32(adev, mqdOff + 167 * 4, eopCtl);
+        mesWr32(adev, mqdOff + 168 * 4, started);
+    } else {
+        rn_vram_wr32(adev, mqdOff + 165 * 4, lower_32_bits(eopBase));
+        rn_vram_wr32(adev, mqdOff + 166 * 4, upper_32_bits(eopBase));
+        rn_vram_wr32(adev, mqdOff + 167 * 4, eopCtl);
+        rn_vram_wr32(adev, mqdOff + 168 * 4, started);
+    }
+    WREG32_SOC15(RN_GC, 0, regCP_HQD_EOP_BASE_ADDR, lower_32_bits(eopBase));
+    WREG32_SOC15(RN_GC, 0, regCP_HQD_EOP_BASE_ADDR_HI, upper_32_bits(eopBase));
+    WREG32_SOC15(RN_GC, 0, regCP_HQD_EOP_CONTROL, eopCtl);
+    WREG32_SOC15(RN_GC, 0, regCP_HQD_EOP_RPTR, started);
+    out->eop_base_lo = lower_32_bits(eopBase);
+    out->eop_base_hi = upper_32_bits(eopBase);
+    out->eop_control = eopCtl;
+    out->eop_fetch = RREG32_SOC15(RN_GC, 0, regCP_HQD_EOP_RPTR);
+    out->eop_wptr = RREG32_SOC15(RN_GC, 0, regCP_HQD_EOP_WPTR);
+    out->eop_rptr = RREG32_SOC15(RN_GC, 0, regCP_HQD_EOP_RPTR);
+    out->eop_armed = 1;
+    grbmSelect(adev, 0, 0, 0, 0);
+    gNavi33EopCpu = eop_cpu;
+    // The ring of the interrupt handler is programmed and the machinery of the
+    // queue is armed: from here the fence of a job asks for the interrupt.
+    gNavi33IrqOwned = true;
+    return 0;
+}
+
+// What the compute queue wrote into its end-of-pipe buffer. The CP puts the
+// timestamp of every job that finishes into that buffer, and the end-of-pipe
+// write pointer says how many it wrote. When the buffer stays empty, the
+// fetcher that fills it never ran, and no interrupt can come from it: the
+// end-of-pipe interrupt of the pipe follows the write.
+int rn_navi33_irq_eop_state(struct rn_device *adev, struct rn_navi33_irq_result *out) {
+    if (!adev || !out) return -EINVAL;
+    if (!gMapped) return -ENODEV;
+    if (gNavi33EopCpu) {
+        // The buffer the driver armed: the card writes its end-of-pipe
+        // entries there. The first entry lands at the dword the write
+        // pointer started at, which is 8: the words before it are the ones
+        // the queue wrote before the driver gave it a buffer of its own.
+        for (u32 i = 0; i < 8; i++) out->eop_buf[i] = gNavi33EopCpu[i];
+        for (u32 i = 0; i < 8; i++) out->eop_buf_hi[i] = gNavi33EopCpu[8 + i];
+    } else {
+        u64 eopOff = gMappedRingOff + 0x4000;          // the queue block: the end-of-pipe buffer at +0x4000
+        bool mes = false;
+        rn_mes::Queue queue;
+        if (gMappedUsesMes && mesQueue(gMappedRingOff, rn_mes::kComputeRingBytes, &queue)) {
+            eopOff = queue.eop.offset;
+            mes = true;
+        }
+        for (u32 i = 0; i < 8; i++)
+            out->eop_buf[i] = mes ? mesRd32(adev, eopOff + i * 4) : rn_vram_rd32(adev, eopOff + i * 4);
+        for (u32 i = 0; i < 8; i++)
+            out->eop_buf_hi[i] = mes ? mesRd32(adev, eopOff + (8 + i) * 4) : rn_vram_rd32(adev, eopOff + (8 + i) * 4);
+    }
+    grbmSelect(adev, 1, gMappedPipe, 0, gMappedQueue);
+    out->eop_wptr = RREG32_SOC15(RN_GC, 0, regCP_HQD_EOP_WPTR);
+    out->eop_rptr = RREG32_SOC15(RN_GC, 0, regCP_HQD_EOP_RPTR);
+    out->eop_events = RREG32_SOC15(RN_GC, 0, regCP_HQD_EOP_EVENTS);
+    out->eop_me_int = RREG32_SOC15(RN_GC, 0, regCP_ME1_PIPE0_INT_CNTL);
+    // The registers of the queue, read again: where the card writes its
+    // end-of-pipe entries, and whether the firmware changed them behind the
+    // back of the driver.
+    out->eop_hw_base_lo = RREG32_SOC15(RN_GC, 0, regCP_HQD_EOP_BASE_ADDR);
+    out->eop_hw_base_hi = RREG32_SOC15(RN_GC, 0, regCP_HQD_EOP_BASE_ADDR_HI);
+    out->eop_hw_control = RREG32_SOC15(RN_GC, 0, regCP_HQD_EOP_CONTROL);
+    grbmSelect(adev, 0, 0, 0, 0);
+    // The last fault of the memory controller. The card reports faults of
+    // the virtual memory as interrupts of the client 0x12, and the address
+    // of the fault says which page it could not reach.
+    out->fault_status = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_STATUS);
+    out->fault_addr_lo = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_ADDR_LO32);
+    out->fault_addr_hi = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_ADDR_HI32);
+    return 0;
 }
 
 // gfx_v11_0_kiq_init_register: copy the MQD values into the CP_HQD_* registers of the queue selected by grbmSelect and activate it.
@@ -1780,7 +2278,7 @@ static void mesKiqRingTest(struct rn_device *adev, u64 kiqOff, u64 *kiqWptr, u32
 // written, the last completion number used, and the legacy queue that was mapped.
 static struct {
     bool valid;
-    u64 schedOff, qOff, ringFenceOff, apiStatusOff, schedWptr;
+    u64 schedOff, qOff, ringFenceOff, apiStatusOff, schedWptr, kiqWptr;
     u32 seq, doorbell, pipe, queue, schedVersion;
 } gMesCtx;
 
@@ -1816,19 +2314,49 @@ static bool mesSendLate(struct rn_device *adev, void *frame, u32 statusDwordOff,
     return gMesMemoryError == rn_mes::Error::Ok && fence >= seq && *apiStatus != 0;
 }
 
-void rn_mes_start(struct rn_device *adev, const rn_mes::Workspace &workspace,
-                  const struct rn_gmc *gmc, const u32 start[4], u32 maxStep,
-                  void (*progress)(void *, u32), void *ctx,
-                  struct rn_mes_result *res) {
+// Asks the GFX firmware to invalidate the TLB of one VMID, the way Linux
+// does it once the MES runs: gmc_v11_0_flush_gpu_tlb() hands the request to
+// amdgpu_gmc_fw_reg_write_reg_wait(), which becomes
+// amdgpu_mes_reg_write_reg_wait() and a MESAPI__MISC frame that writes the
+// request and waits for the acknowledge. The CPU path is the one Linux uses
+// before the KIQ and the MES exist; on Navi 33 it takes the translation unit
+// of the hub and never gives it back (0.0.59), so the firmware path is the
+// one this probe measures.
+int rn_navi33_vm_invalidate_probe(struct rn_device *adev, u32 vmid, struct rn_navi33_vm_invalidate_result *out) {
+    if (!adev || !out || vmid > 15) return 2;
+    memset(out, 0, sizeof(*out));
+    out->vmid = vmid;
+    out->request = rn_navi33::vm_invalidate::request(vmid);
+    out->semBefore = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_SEM);
+    out->ackBefore = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_ACK);
+    out->cpStatBefore = RREG32_SOC15(RN_GC, 0, regCP_STAT);
+    union MESAPI__MISC frame;
+    memset(&frame, 0, sizeof(frame));
+    rn_navi33::vm_invalidate::fillFrame(&frame, vmid);
+    u32 status = 0;
+    out->sent = mesSendLate(adev, &frame, rn_navi33::vm_invalidate::kApiStatusDword, &status) ? 1u : 0u;
+    out->apiStatus = status;
+    out->semAfter = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_SEM);
+    out->ackAfter = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_ACK);
+    out->cpStatAfter = RREG32_SOC15(RN_GC, 0, regCP_STAT);
+    out->ackOk = (out->ackAfter & (1u << vmid)) ? 1u : 0u;
+    return (out->sent && out->ackOk) ? 0 : 1;
+}
+
+static void mesStart(struct rn_device *adev, const rn_mes::Workspace &workspace,
+                     const struct rn_gmc *gmc, const u32 start[4], u32 maxStep,
+                     void (*progress)(void *, u32), void *ctx,
+                     struct rn_mes_result *res, bool nativeNavi33) {
     static_assert(sizeof(union MESAPI_SET_HW_RESOURCES) == 256 && sizeof(union MESAPI__ADD_QUEUE) == 256 &&
                   sizeof(union MESAPI__QUERY_MES_STATUS) == 256, "MES API frames are 64 dwords");
     memset(res, 0, sizeof(*res));
     (void)gmc;
     // No ownership or mappings are inferred from a matching ASIC or address.
-    // Navi33 still needs its PSP/GMC adapter; this refactor only changes the
-    // existing Navi32 runtime's memory contract.
-    rn_mes::Error error = rn_mes::validateLayout(workspace);
-    if (adev->gfxhub_variant == RN_GFXHUB_NAVI33_V3_0)
+    // Only the explicitly verified native adapter may start Navi33; the
+    // public MES API retains its default rejection for that ASIC.
+    rn_mes::Error error = rn_mes::validateLayout(workspace,
+        nativeNavi33 ? rn_mes::kGraphicsBlockDriver : rn_mes::kGraphicsBlock);
+    if ((adev->gfxhub_variant == RN_GFXHUB_NAVI33_V3_0) != nativeNavi33)
         error = rn_mes::Error::UnsupportedAsic;
     else if (maxStep >= 7)
         error = rn_mes::Error::UnsupportedProcessPath;
@@ -1916,6 +2444,9 @@ void rn_mes_start(struct rn_device *adev, const rn_mes::Workspace &workspace,
     res->fw_ver1 = RREG32_SOC15(RN_GC, 0, regCP_MES_GP3_LO);
     grbmSelect(adev, 0, 0, 0, 0);
     res->step = 1;
+    if (nativeNavi33 && (res->fw_ver0 == 0xffffffffu ||
+        res->fw_ver1 == 0xffffffffu || (res->fw_ver0 & 0xfffu) < 0x47u))
+        return;
     if (maxStep < 2) return;
 
     // step 2: tell the RLC which queue is the KIQ (ME 3, pipe 1, queue 0), then bring the KIQ queue up through the registers
@@ -1932,6 +2463,20 @@ void rn_mes_start(struct rn_device *adev, const rn_mes::Workspace &workspace,
     res->kiq_doorbell_ctl = RREG32_SOC15(RN_GC, 0, regCP_HQD_PQ_DOORBELL_CONTROL);
     grbmSelect(adev, 0, 0, 0, 0);
     res->step = 2;
+    // The queue is registered, so the command processor may pick it up on its
+    // own. The read pointer of the KIQ ring and the program counters of both
+    // MES pipes are read again a moment later: a read pointer that moved says
+    // the ring is being consumed, and a program counter that moved says the
+    // firmware is running.
+    msleep(50);
+    grbmSelect(adev, 3, 1, 0, 0);
+    res->kiq_rptr = RREG32_SOC15(RN_GC, 0, regCP_HQD_PQ_RPTR);
+    res->kiq_active = RREG32_SOC15(RN_GC, 0, regCP_HQD_ACTIVE);
+    grbmSelect(adev, 3, 0, 0, 0);
+    res->p0_pc_after = RREG32_SOC15(RN_GC, 0, regCP_MES_INSTR_PNTR);
+    grbmSelect(adev, 3, 1, 0, 0);
+    res->p1_pc_after = RREG32_SOC15(RN_GC, 0, regCP_MES_INSTR_PNTR);
+    grbmSelect(adev, 0, 0, 0, 0);
     if (maxStep < 3) return;
 
     // step 3: the scheduler's MQD, then MAP_QUEUES on the KIQ ring (MES engine, ME field 2, engine select 5) loads it into pipe 0
@@ -1957,6 +2502,9 @@ void rn_mes_start(struct rn_device *adev, const rn_mes::Workspace &workspace,
     // trace) redirects the firmware's HQD writes to another queue. Linux never touches it while the MES runs. So: no GRBM access at all until the KIQ has had
     // plenty of time to finish (a few milliseconds are enough for it); progress is then read once, not polled.
     msleep(300);
+    // The MES event log: the first entries of the ring the firmware writes
+    // into, so that a firmware that does not do what it is told can say why.
+    for (u32 i = 0; i < 16u; i++) res->log_head[i] = mesRd32(adev, logOff + i * 4);
     for (int i = 0; i < 1000; i++) {                                                   // until the firmware has loaded the scheduler queue
         grbmSelect(adev, 3, 0, 0, 0);
         res->sched_active = RREG32_SOC15(RN_GC, 0, regCP_HQD_ACTIVE);
@@ -1982,6 +2530,15 @@ void rn_mes_start(struct rn_device *adev, const rn_mes::Workspace &workspace,
     mesPcSample(adev, 0, &res->p0_pc, &res->p0_pc10);
     mesPcSample(adev, 1, &res->p1_pc, &res->p1_pc10);
     mesKiqRingTest(adev, kiqOff, &kiqWptr, &res->ktest[0], &res->ktest[1]);   // the KIQ right after it mapped the scheduler queue
+    // The chain that wakes the KIQ, read from its own ends: the doorbell word in the BAR, the
+    // queue's write pointer, the ring the firmware has to fetch, and the MAP_QUEUES packet that
+    // was put into it. A doorbell that never reached the card leaves every one of them as it was.
+    res->db_readback = gDoorbellBase ? *reinterpret_cast<volatile u32 *>(gDoorbellBase + kMesKiqDoorbell * 4) : 0u;
+    grbmSelect(adev, 3, 1, 0, 0);
+    res->kiq_wptr_lo = RREG32_SOC15(RN_GC, 0, regCP_HQD_PQ_WPTR_LO);
+    res->kiq_pq_status = RREG32_SOC15(RN_GC, 0, regCP_PQ_STATUS);
+    grbmSelect(adev, 0, 0, 0, 0);
+    for (u32 i = 0; i < 8u; i++) res->kiq_ring_head[i] = mesRd32(adev, kiqOff + kRingAt + i * 4);
     res->step = 3;
     if (maxStep < 4 || !(res->sched_active & 1u)) return;
 
@@ -2067,7 +2624,9 @@ void rn_mes_start(struct rn_device *adev, const rn_mes::Workspace &workspace,
         p.enable_level_process_quantum_check = 1;
         res->hw_res_ok = sendFrame(&p, offsetof(union MESAPI_SET_HW_RESOURCES, api_status) / 4);
     }
-    if (res->hw_res_ok) {                                  // scheduler versions from 0x52 want SET_HW_RESOURCES_1 as well (cleaner shader fence)
+    if (res->hw_res_ok && (!nativeNavi33 || (res->fw_ver0 & 0xfffu) >= 0x52u)) {
+        // Native firmware versions before 0x52 do not define resources_1.
+        // Preserve the previously verified Navi32 sequence unchanged.
         union MESAPI_SET_HW_RESOURCES_1 p1;
         memset(&p1, 0, sizeof(p1));
         p1.header.type = MES_API_TYPE_SCHEDULER;
@@ -2159,6 +2718,21 @@ void rn_mes_start(struct rn_device *adev, const rn_mes::Workspace &workspace,
             }
         }
     grbmSelect(adev, 0, 0, 0, 0);
+    // The ten registers of the queue the scheduler mapped, so that the firmware's version of our
+    // MQD can be compared with the MQD: the ring base, the queue control, the doorbell and the two
+    // address registers.
+    grbmSelect(adev, 1, foundPipe, 0, foundQueue);
+    res->q_hqd[0] = RREG32_SOC15(RN_GC, 0, regCP_HQD_PQ_BASE);
+    res->q_hqd[1] = RREG32_SOC15(RN_GC, 0, regCP_HQD_PQ_BASE_HI);
+    res->q_hqd[2] = RREG32_SOC15(RN_GC, 0, regCP_MQD_BASE_ADDR);
+    res->q_hqd[3] = RREG32_SOC15(RN_GC, 0, regCP_HQD_PQ_CONTROL);
+    res->q_hqd[4] = RREG32_SOC15(RN_GC, 0, regCP_HQD_PQ_DOORBELL_CONTROL);
+    res->q_hqd[5] = RREG32_SOC15(RN_GC, 0, regCP_HQD_PQ_RPTR);
+    res->q_hqd[6] = RREG32_SOC15(RN_GC, 0, regCP_HQD_PQ_WPTR_LO);
+    res->q_hqd[7] = RREG32_SOC15(RN_GC, 0, regCP_HQD_ACTIVE);
+    res->q_hqd[8] = RREG32_SOC15(RN_GC, 0, regCP_HQD_PQ_RPTR_REPORT_ADDR);
+    res->q_hqd[9] = RREG32_SOC15(RN_GC, 0, regCP_HQD_PQ_WPTR_POLL_ADDR);
+    grbmSelect(adev, 0, 0, 0, 0);
     res->q_pipe = foundPipe; res->q_queue = foundQueue;
     res->fault_status = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_STATUS);
     res->fault_addr[0] = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_ADDR_LO32);   // the address that faulted, with the status above
@@ -2179,7 +2753,393 @@ void rn_mes_start(struct rn_device *adev, const rn_mes::Workspace &workspace,
     grbmSelect(adev, 0, 0, 0, 0);
     res->step = 5;
     if ((res->q_active & 1u) || res->add_ok) { gMapped = true; gMappedUsesMes = true; gMappedRingOff = qOff; gMappedWptr = 0; gMappedRingAt = kRingAt; gMappedRingBytes = kKcqRingBytes; gMappedPipe = foundPipe; gMappedQueue = foundQueue; }   // later rn_compute_submit_ib calls use this queue
-    if (gMappedUsesMes) gMesCtx = {true, schedOff, qOff, ringFenceOff, apiStatusOff, schedWptr, seq, legDb, foundPipe, foundQueue, res->sched_version};
+    if (gMappedUsesMes) gMesCtx = {true, schedOff, qOff, ringFenceOff, apiStatusOff, schedWptr, kiqWptr, seq, legDb, foundPipe, foundQueue, res->sched_version};
+}
+
+void rn_mes_start(struct rn_device *adev, const rn_mes::Workspace &workspace,
+                  const struct rn_gmc *gmc, const u32 start[4], u32 maxStep,
+                  void (*progress)(void *, u32), void *ctx,
+                  struct rn_mes_result *res) {
+    mesStart(adev, workspace, gmc, start, maxStep, progress, ctx, res, false);
+}
+
+// The dispatch, on its own: the diagnostic shader in the workspace writes one
+// dword into the buffer the caller names, and the fence the GPU writes says
+// it is done. The boot path and the user client's request path run the same
+// code, so a buffer of a program goes through exactly what the boot-time
+// buffer went through. Returns RN_NAVI33_COMPUTE_OK or the reason.
+u32 rn_navi33_run_marker(struct rn_device *adev, const rn_mes::Workspace &workspace,
+                         u64 out_gpu_va, void *out_cpu, struct rn_navi33_compute_result *result) {
+    if (!adev || !result || !out_cpu || !out_gpu_va) return RN_NAVI33_COMPUTE_BAD_WORKSPACE;
+    if (workspace.backing != rn_mes::Backing::Host || !workspace.cpuBase ||
+        !workspace.gpuBase.value) return RN_NAVI33_COMPUTE_BAD_WORKSPACE;
+    constexpr u64 shaderOff = 0xb0000u, ibOff = 0xb1000u, fenceOff = 0xb2000u;
+    const u64 shaderVa = workspace.gpuBase.value + shaderOff;
+    const u64 ibVa = workspace.gpuBase.value + ibOff;
+    const u64 fenceVa = workspace.gpuBase.value + fenceOff;
+    // This is the existing GFX11 diagnostic shader, not vendor firmware:
+    // one active lane stores 0x600dc0de, waits for the store, then ends.
+    const u32 code[] = {
+        0xbe8000ffu, lower_32_bits(out_gpu_va),
+        0xbe8100ffu, upper_32_bits(out_gpu_va),
+        0x7e020280u, 0x7e0402ffu, 0x600dc0deu,
+        0xdc6a0000u, 0x00000201u, 0xbc7c0000u, 0xbfb00000u
+    };
+    volatile u32 *const shader = reinterpret_cast<volatile u32 *>(workspace.cpuBase + shaderOff);
+    volatile u32 *const ib = reinterpret_cast<volatile u32 *>(workspace.cpuBase + ibOff);
+    volatile u32 *const fence = reinterpret_cast<volatile u32 *>(workspace.cpuBase + fenceOff);
+    volatile u32 *const output = reinterpret_cast<volatile u32 *>(out_cpu);
+    for (u32 i = 0; i < sizeof(code) / sizeof(code[0]); ++i) shader[i] = code[i];
+    for (u32 i = sizeof(code) / sizeof(code[0]); i < 64u; ++i) shader[i] = 0xbf9f0000u;
+    u32 packet[64];
+    const u32 dwords = rn_build_dispatch_ib(adev, packet, shaderVa);
+    for (u32 i = 0; i < dwords; ++i) ib[i] = packet[i];
+    *output = 0xdead0000u;
+    *fence = 0x0badf00du;
+    result->output_before = *output;
+    result->fence_before = *fence;
+    __sync_synchronize();
+    result->submit_rc = rn_compute_submit_ib(adev, workspace.gpuBase.value,
+        rn_mes::kComputeBlock, rn_mes::kComputeRingBytes,
+        ibVa, dwords, fenceVa, 0xf00df00du, 0u);
+    if (result->submit_rc) return RN_NAVI33_COMPUTE_SUBMIT_FAILED;
+    result->step = 4;
+    // Poll only retained CPU memory while MES programs its HQDs; repeated
+    // GRBM_GFX_CNTL selection can redirect the firmware's register writes.
+    for (u32 i = 0; i < 2000u; ++i) {
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        result->fence = *fence;
+        ++result->polls;
+        if (result->fence == 0xf00df00du) break;
+        msleep(1);
+    }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    result->output = *output;
+    result->fault_status = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_STATUS);
+    result->fault_addr_lo = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_ADDR_LO32);
+    result->fault_addr_hi = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_ADDR_HI32);
+    if (result->fence != 0xf00df00du) return RN_NAVI33_COMPUTE_FENCE_TIMEOUT;
+    if (result->output != 0x600dc0deu || result->output_before != 0xdead0000u ||
+        result->fence_before != 0x0badf00du || result->fault_status != 0u)
+        return RN_NAVI33_COMPUTE_OUTPUT_MISMATCH;
+    return RN_NAVI33_COMPUTE_OK;
+}
+
+// The reset of the compute queue on Navi 33.
+//
+// The queue belongs to the MES: the scheduler maps it (ADD_QUEUE) and takes it
+// away again (REMOVE_QUEUE). A reset is the mapping of the bring-up without
+// the rest of the bring-up: the queue is removed from the scheduler, the
+// software ring is emptied and its two pointers are put back to zero, the MQD
+// is written again, the KIQ is told about the queues again and the queue is
+// mapped again. The host side starts at the beginning of the ring again.
+//
+// What it cannot do is recover a queue that is stuck in the hardware: the
+// scheduler is asked to take the queue away, and if it does not answer, the
+// reset fails and says so.
+u32 rn_navi33_mes_reset(struct rn_device *adev, const rn_mes::Workspace &workspace,
+                        struct rn_navi33_mes_reset_result *result) {
+    if (!adev || !result) return RN_NAVI33_COMPUTE_BAD_WORKSPACE;
+    memset(result, 0, sizeof(*result));
+    result->error = RN_NAVI33_COMPUTE_NOT_READY;
+    if (adev->gfxhub_variant != RN_GFXHUB_NAVI33_V3_0) {
+        result->error = RN_NAVI33_COMPUTE_WRONG_ASIC;
+        return result->error;
+    }
+    if (!gMappedUsesMes || !gMesCtx.valid || !gDoorbellBase ||
+        gMesMemoryError != rn_mes::Error::Ok || !gMesMemory.valid()) {
+        result->error = RN_NAVI33_COMPUTE_NOT_READY;
+        return result->error;
+    }
+    // The same workspace the bring-up used: the MQD and the ring of the queue
+    // are in it, and the scheduler knows those addresses.
+    if (workspace.backing != rn_mes::Backing::Host || !workspace.cpuBase ||
+        workspace.gpuBase.value != gMesMemory.gpuBase.value) {
+        result->error = RN_NAVI33_COMPUTE_BAD_WORKSPACE;
+        return result->error;
+    }
+    const u64 qOff = gMesCtx.qOff;
+    u32 apiStatus = 0;
+
+    // 1. the scheduler takes the queue away (MES_SCH_API_REMOVE_QUEUE, what
+    //    amdgpu_mes_stop_queue sends).
+    {
+        union MESAPI__REMOVE_QUEUE rq;
+        memset(&rq, 0, sizeof(rq));
+        rq.header.type = MES_API_TYPE_SCHEDULER;
+        rq.header.opcode = MES_SCH_API_REMOVE_QUEUE;
+        rq.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
+        rq.pipe_id = gMesCtx.pipe;
+        rq.queue_id = gMesCtx.queue;
+        rq.queue_type = MES_QUEUE_TYPE_COMPUTE;
+        rq.doorbell_offset = gMesCtx.doorbell;
+        rq.unmap_legacy_queue = 1;
+        result->remove_ok = mesSendLate(adev, &rq,
+            offsetof(union MESAPI__REMOVE_QUEUE, api_status) / 4, &apiStatus) ? 1u : 0u;
+        result->remove_status = apiStatus;
+    }
+    result->step = 1;
+    if (!result->remove_ok) {
+        result->error = RN_NAVI33_COMPUTE_REMOVE_FAILED;
+        return result->error;
+    }
+
+    // 2. the MQD again: the scheduler reads it when it maps the queue. The
+    //    same write empties the software ring and puts its two pointers back
+    //    to zero (writeComputeMqdImage), so the queue ends up exactly as it
+    //    was after the bring-up: without that the GPU would run the packets
+    //    of the round before again, because the ring starts at zero.
+    if (!writeMesComputeMqd(adev, qOff, kKcqRingBytes, gMesCtx.doorbell, false)) {
+        result->error = RN_NAVI33_COMPUTE_BAD_WORKSPACE;
+        return result->error;
+    }
+    gMappedWptr = 0;
+    result->step = 2;
+
+    // 3. the KIQ is told about the queues again, as amdgpu_gfx_mes_enable_kcq
+    //    does before it maps the legacy queue. The KIQ ring is written where
+    //    the bring-up left it.
+    {
+        u64 kiqWptr = gMesCtx.kiqWptr;
+        u32 pk[8];
+        pk[0] = RN_PACKET3(0xA0u, 6);
+        pk[1] = (0u << 0) | (0xau << 16) | (0u << 29);
+        pk[2] = 0xffffffffu; pk[3] = 0xffffffffu; pk[4] = 0; pk[5] = 0; pk[6] = 0; pk[7] = 0;
+        if (!mesRingSubmit(adev, rn_mes::kKiqBlock, kKiqRingBytes, 0xff, kKiqNop,
+                           rn_mes::kKiqBlock + 0x1008, kMesKiqDoorbell, &kiqWptr, pk, 8)) {
+            result->error = RN_NAVI33_COMPUTE_SUBMIT_FAILED;
+            return result->error;
+        }
+        gMesCtx.kiqWptr = kiqWptr;
+        msleep(300);                                  // no GRBM access while the KIQ handles it (see the step 3 comment in mesStart)
+    }
+    result->step = 3;
+
+    // 4. map it again.
+    {
+        union MESAPI__ADD_QUEUE aq;
+        memset(&aq, 0, sizeof(aq));
+        aq.header.type = MES_API_TYPE_SCHEDULER;
+        aq.header.opcode = MES_SCH_API_ADD_QUEUE;
+        aq.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
+        aq.pipe_id = gMesCtx.pipe;
+        aq.queue_id = gMesCtx.queue;
+        aq.doorbell_offset = gMesCtx.doorbell;
+        aq.mqd_addr = mesGpuAddress(qOff + rn_mes::kMqdAt, rn_mes::kMqdBytes, 4096);
+        aq.wptr_addr = mesGpuAddress(qOff + rn_mes::kWptrAt, 8, 8);
+        aq.queue_type = MES_QUEUE_TYPE_COMPUTE;
+        aq.map_legacy_kq = 1;
+        rn_gc_safe_mode(adev, 1);
+        result->add_ok = mesSendLate(adev, &aq,
+            offsetof(union MESAPI__ADD_QUEUE, api_status) / 4, &apiStatus) ? 1u : 0u;
+        rn_gc_safe_mode(adev, 0);
+        result->add_status = apiStatus;
+    }
+    result->step = 4;
+    if (!result->add_ok) {
+        result->error = RN_NAVI33_COMPUTE_MAP_FAILED;
+        return result->error;
+    }
+
+    // 5. the HQD that carries the queue: the scheduler may have picked
+    //    another one, so it is looked for again.
+    u32 foundPipe = gMesCtx.pipe, foundQueue = gMesCtx.queue;
+    for (u32 pipe = 0; pipe < 4 && !(result->q_active & 1u); pipe++)
+        for (u32 q = 0; q < 8; q++) {
+            grbmSelect(adev, 1, pipe, 0, q);
+            const u32 act = RREG32_SOC15(RN_GC, 0, regCP_HQD_ACTIVE);
+            const u32 db = RREG32_SOC15(RN_GC, 0, regCP_HQD_PQ_DOORBELL_CONTROL);
+            if ((act & 1u) && ((db >> 2) & 0x3ffffffu) == gMesCtx.doorbell) {
+                result->q_active = act;
+                result->q_doorbell_ctl = db;
+                foundPipe = pipe;
+                foundQueue = q;
+                break;
+            }
+        }
+    grbmSelect(adev, 0, 0, 0, 0);
+    result->q_pipe = foundPipe;
+    result->q_queue = foundQueue;
+    result->step = 5;
+    if (!(result->q_active & 1u)) {
+        result->error = RN_NAVI33_COMPUTE_MAP_FAILED;
+        return result->error;
+    }
+    gMappedPipe = foundPipe;
+    gMappedQueue = foundQueue;
+    gMesCtx.pipe = foundPipe;
+    gMesCtx.queue = foundQueue;
+    gMappedWptr = 0;
+    result->ring_wptr = mesRd32(adev, qOff + rn_mes::kWptrAt);
+    result->ring_rptr = mesRd32(adev, qOff + rn_mes::kRptrAt);
+    result->fault_status = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_STATUS);
+    result->error = RN_NAVI33_COMPUTE_OK;
+    return RN_NAVI33_COMPUTE_OK;
+}
+
+void rn_navi33_native_compute(struct rn_device *adev,
+    const rn_mes::Workspace &workspace, const struct rn_gmc *gmc,
+    const struct rn_navi33_compute_boot *boot, u32 maxMesStep,
+    u64 out_gpu_va, void *out_cpu,
+    void (*progress)(void *, u32), void *ctx,
+    struct rn_navi33_compute_result *result) {
+    if (!result) return;
+    memset(result, 0, sizeof(*result));
+    result->error = RN_NAVI33_COMPUTE_WRONG_ASIC;
+    result->submit_rc = -ENODEV;
+    if (!adev || !gmc || !boot ||
+        adev->gfxhub_variant != RN_GFXHUB_NAVI33_V3_0 ||
+        boot->pci_device != 0x7480u ||
+        boot->gc_major != 11u || boot->gc_minor != 0u || boot->gc_revision != 2u ||
+        boot->mp1_major != 13u || boot->mp1_minor != 0u || boot->mp1_revision != 7u)
+        return;
+    result->error = RN_NAVI33_COMPUTE_NOT_READY;
+    if (!boot->firmware_accepted || !boot->smu_verified ||
+        !boot->rlc_autoload_accepted || !boot->vmid0_ready ||
+        !boot->host_window_owned || !boot->gfxoff_disabled ||
+        boot->cp_stat != 0u || !(boot->rlc_bootload_status & 0x80000000u) ||
+        boot->rlc_bootload_status == 0xffffffffu || maxMesStep > 5u)
+        return;
+    const u32 cpLo[] = {boot->cp_start.pfp_lo, boot->cp_start.me_lo,
+                       boot->cp_start.mec_lo};
+    const u32 cpHi[] = {boot->cp_start.pfp_hi, boot->cp_start.me_hi,
+                       boot->cp_start.mec_hi};
+    result->error = RN_NAVI33_COMPUTE_BAD_PC;
+    for (u32 i = 0; i < 3; ++i)
+        if ((!cpLo[i] && !cpHi[i]) || (cpLo[i] & 3u)) return;
+    for (u32 i = 0; i < 2; ++i)
+        if ((!boot->mes_start[i * 2] && !boot->mes_start[i * 2 + 1]) ||
+            (boot->mes_start[i * 2] & 3u)) return;
+
+    result->error = RN_NAVI33_COMPUTE_BAD_WORKSPACE;
+    if (workspace.backing != rn_mes::Backing::Host ||
+        workspace.bytes < 0xb4000u ||
+        rn_mes::validateLayout(workspace, rn_mes::kGraphicsBlockDriver) != rn_mes::Error::Ok ||
+        workspace.gpuBase.value < gmc->gart_start ||
+        gmc->gart_end < workspace.gpuBase.value ||
+        workspace.bytes - 1u > gmc->gart_end - workspace.gpuBase.value ||
+        !out_gpu_va || !out_cpu || out_gpu_va < gmc->gart_start ||
+        gmc->gart_end < out_gpu_va)
+        return;
+    result->error = RN_NAVI33_COMPUTE_NO_DOORBELL;
+    if (!gDoorbellBase || !gSubmitLock || !gFlushLock) return;
+    result->error = RN_NAVI33_COMPUTE_ALREADY_STARTED;
+    if (gMesMemory.backing != rn_mes::Backing::None) return;
+    // The owner already serialized this initialization window. Consume a
+    // second image-wide slot before reading or changing live GC state; no
+    // same-image retry may reset processors after a partial MES startup.
+    static u32 attempted = 0;
+    u32 expected = 0;
+    if (!__atomic_compare_exchange_n(&attempted, &expected, 1u, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    result->step = 1;
+    result->cp_stat_before = RREG32_SOC15(RN_GC, 0, regCP_STAT);
+    result->rlc_bootload_before = RREG32_SOC15(RN_GC, 0, regRLC_RLCS_BOOTLOAD_STATUS);
+    result->error = RN_NAVI33_COMPUTE_RLC_CHANGED;
+    // The RLC has to be the one that was observed at checkpoint 4. The status of
+    // the command processor is not a precondition: the firmware starts it, and a
+    // driver written invalidation request can leave it busy for good.
+    if (result->rlc_bootload_before == 0xffffffffu ||
+        !(result->rlc_bootload_before & 0x80000000u)) return;
+
+    // The entry points of the three RS64 processors. Linux programs them in the
+    // PSP load path as well: gfx_v11_0_gfx_init calls gfx_v11_0_config_gfx_rs64
+    // when the load type is AMDGPU_FW_LOAD_PSP and rs64_enable is set, so the
+    // firmware does not do it. The card agrees: the PFP and the ME program
+    // counter read their reset default of 0 and the MEC reads its reset default
+    // of 0x800. The values are read back before the write so that a card that
+    // already had them can be told apart from one that did not. The MEC is read
+    // from the instance that Linux writes it to (instance 1).
+    grbmSelect(adev, 0, 0, 0, 0);
+    result->rs64_pfp_lo = RREG32_SOC15(RN_GC, 0, regCP_PFP_PRGRM_CNTR_START);
+    result->rs64_pfp_hi = RREG32_SOC15(RN_GC, 0, regCP_PFP_PRGRM_CNTR_START_HI);
+    result->rs64_me_lo = RREG32_SOC15(RN_GC, 0, regCP_ME_PRGRM_CNTR_START);
+    result->rs64_me_hi = RREG32_SOC15(RN_GC, 0, regCP_ME_PRGRM_CNTR_START_HI);
+    grbmSelect(adev, 1, 0, 0, 0);
+    result->rs64_mec_lo = RREG32_SOC15(RN_GC, 0, regCP_MEC_RS64_PRGRM_CNTR_START);
+    result->rs64_mec_hi = RREG32_SOC15(RN_GC, 0, regCP_MEC_RS64_PRGRM_CNTR_START_HI);
+    grbmSelect(adev, 0, 0, 0, 0);
+    // A register that still holds its reset default was never programmed. The
+    // MEC default is 0x800 and not 0, so a test against zero would have taken a
+    // card without entry points for one that had them.
+    const bool rs64Empty =
+        result->rs64_pfp_lo == regCP_PFP_PRGRM_CNTR_START_DEFAULT &&
+        result->rs64_pfp_hi == regCP_PFP_PRGRM_CNTR_START_HI_DEFAULT &&
+        result->rs64_me_lo == regCP_ME_PRGRM_CNTR_START_DEFAULT &&
+        result->rs64_me_hi == regCP_ME_PRGRM_CNTR_START_HI_DEFAULT &&
+        result->rs64_mec_lo == regCP_MEC_RS64_PRGRM_CNTR_START_DEFAULT &&
+        result->rs64_mec_hi == regCP_MEC_RS64_PRGRM_CNTR_START_HI_DEFAULT;
+    result->rs64_previously_programmed = rs64Empty ? 0u : 1u;
+
+    if (progress) progress(ctx, 0); // GC setup, before MES checkpoint 1
+    // The driver programs the entry points, the way Linux does in the PSP load
+    // path. The addresses come from the firmware headers the PSP loaded, never
+    // from a value this driver invented.
+    configureCpRs64(adev, &boot->cp_start);
+    result->rs64_programmed = 1;
+    {
+        grbmSelect(adev, 0, 0, 0, 0);
+        const u32 pfpLo = RREG32_SOC15(RN_GC, 0, regCP_PFP_PRGRM_CNTR_START);
+        const u32 pfpHi = RREG32_SOC15(RN_GC, 0, regCP_PFP_PRGRM_CNTR_START_HI);
+        const u32 meLo = RREG32_SOC15(RN_GC, 0, regCP_ME_PRGRM_CNTR_START);
+        const u32 meHi = RREG32_SOC15(RN_GC, 0, regCP_ME_PRGRM_CNTR_START_HI);
+        grbmSelect(adev, 1, 0, 0, 0);
+        const u32 mecLo = RREG32_SOC15(RN_GC, 0, regCP_MEC_RS64_PRGRM_CNTR_START);
+        const u32 mecHi = RREG32_SOC15(RN_GC, 0, regCP_MEC_RS64_PRGRM_CNTR_START_HI);
+        grbmSelect(adev, 0, 0, 0, 0);
+        result->rs64_write_ok =
+            (pfpLo == ((boot->cp_start.pfp_hi << 30) | (boot->cp_start.pfp_lo >> 2)) &&
+             pfpHi == (boot->cp_start.pfp_hi >> 2) &&
+             meLo == ((boot->cp_start.me_hi << 30) | (boot->cp_start.me_lo >> 2)) &&
+             meHi == (boot->cp_start.me_hi >> 2) &&
+             mecLo == ((boot->cp_start.mec_lo >> 2) | (boot->cp_start.mec_hi << 30)) &&
+             mecHi == (boot->cp_start.mec_hi >> 2)) ? 1u : 0u;
+    }
+    rn_gfx_constants_init(adev);
+    result->cp_stat_after = RREG32_SOC15(RN_GC, 0, regCP_STAT);
+    result->mec_control = RREG32_SOC15(RN_GC, 0, regCP_MEC_RS64_CNTL);
+    // The command processor can start now that it has an entry point. It is
+    // watched for a short while, so that a processor that starts and stays
+    // busy can be told apart from one that faults right away.
+    {
+        const u64 startNs = rn_now_ns();
+        const u64 windowNs = 50ull * 1000000ull;
+        while (rn_now_ns() - startNs < windowNs) {
+            const u32 stat = RREG32_SOC15(RN_GC, 0, regCP_STAT);
+            if (stat != 0u) ++result->cp_busy_polls;
+            result->cp_stat_final = stat;
+            udelay(100);
+        }
+    }
+    result->fault_status = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_STATUS);
+    result->fault_addr_lo = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_ADDR_LO32);
+    result->fault_addr_hi = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_ADDR_HI32);
+    result->step = 2;
+    result->error = RN_NAVI33_COMPUTE_OK;
+    if (!maxMesStep) return;
+    mesStart(adev, workspace, gmc, boot->mes_start, maxMesStep,
+             progress, ctx, &result->mes, true);
+    result->error = RN_NAVI33_COMPUTE_MES_FAILED;
+    if (result->mes.workspace_error != 0u || result->mes.step != maxMesStep ||
+        result->mes.fw_ver0 == 0xffffffffu || result->mes.fw_ver1 == 0xffffffffu ||
+        (result->mes.fw_ver0 & 0xfffu) < 0x47u ||
+        (maxMesStep >= 2u && !(result->mes.kiq_active & 1u)) ||
+        (maxMesStep >= 3u && !(result->mes.sched_active & 1u)) ||
+        (maxMesStep >= 4u && !result->mes.hw_res_ok))
+        return;
+    if (maxMesStep < 5u) {
+        result->error = RN_NAVI33_COMPUTE_OK;
+        return;
+    }
+    if (!result->mes.hw_res_ok || !result->mes.add_ok ||
+        !(result->mes.q_active & 1u) || !gMappedUsesMes || !gMesCtx.valid)
+        return;
+    result->step = 3;
+    if (progress) progress(ctx, 6); // actual shader dispatch
+    result->error = rn_navi33_run_marker(adev, workspace, out_gpu_va, out_cpu, result);
+    if (result->error != RN_NAVI33_COMPUTE_OK) return;
+    result->step = 5;
+    result->verified = 1;
 }
 
 // Gets a hung legacy compute queue going again, the way Linux resets a kernel compute queue through the MES (gfx_v11_0_reset_kcq, mes_v11_0_reset_queue_mmio,
@@ -2645,16 +3605,21 @@ out:
     return rc;
 }
 
-void rn_gfx_queue_map(struct rn_device *adev, struct rn_gfxq_result *res) {
+void rn_gfx_queue_map(struct rn_device *adev, struct rn_gfxq_result *res,
+                      void (*progress)(void *, u32), void *progressCtx) {
     memset(res, 0, sizeof(*res));
-    // The existing graphics-ring queue block is part of the Navi32 M4
-    // linear MES memory convention; do not reuse it on GC11.0.2.
-    if (adev->gfxhub_variant == RN_GFXHUB_NAVI33_V3_0) return;
     if (!gMesCtx.valid || !gDoorbellBase || gMesMemoryError != rn_mes::Error::Ok || !gMesMemory.valid()) return;
-    const u64 blk = rn_mes::kGraphicsBlock;       // after the MES event log (base + 0x50000 .. 0x94000)
+    // Where the queue's block lives: the legacy Navi 32 M4 linear MES memory
+    // convention keeps it after the MES event log, inside the area the MES
+    // firmware owns. On Navi 33 it goes into the driver's own area, where the
+    // firmware's dbgext buffer cannot reach it.
+    const u64 blk = adev->gfxhub_variant == RN_GFXHUB_NAVI33_V3_0
+        ? rn_mes::kGraphicsBlockDriver
+        : rn_mes::kGraphicsBlock;
     gGfxBlk = blk;
     gGfxWptr = 0;
     rn_gc_safe_mode(adev, 1);
+    if (progress) progress(progressCtx, 1);            // the doorbell range and the stale queue
     // gfx_v11_0_cp_set_doorbell_range: the graphics doorbells, from gfx_ring0 to the end of the graphics user queues (0x100)
     WREG32_SOC15(RN_GC, 0, regCP_RB_DOORBELL_RANGE_LOWER, (0x8B * 2) << 2);
     WREG32_SOC15(RN_GC, 0, regCP_RB_DOORBELL_RANGE_UPPER, (0x100 * 2) << 2);
@@ -2664,8 +3629,10 @@ void rn_gfx_queue_map(struct rn_device *adev, struct rn_gfxq_result *res) {
     res->hqd_active_before = RREG32_SOC15(RN_GC, 0, regCP_GFX_HQD_ACTIVE);
     WREG32_SOC15(RN_GC, 0, regCP_GFX_HQD_ACTIVE, 0);
     for (int i = 0; i < 1000 && (RREG32_SOC15(RN_GC, 0, regCP_GFX_HQD_ACTIVE) & 1u); i++) udelay(1);
+    if (progress) progress(progressCtx, 2);            // the MQD
     writeGfxMqd(adev, blk, kGfxRingBytes, kGfxDoorbell);
     res->step = 2;
+    if (progress) progress(progressCtx, 3);            // the ADD_QUEUE frame
     res->add_ok = gfxMesAdd(adev, gGfxBlk, &res->add_status);
     res->step = 3;
     grbmSelect(adev, 0, 0, 0, 0);
@@ -2678,8 +3645,10 @@ void rn_gfx_queue_map(struct rn_device *adev, struct rn_gfxq_result *res) {
     res->me_cntl = RREG32_SOC15(RN_GC, 0, regCP_ME_CNTL);
     if (!(res->hqd_active & 1u)) goto out;
     res->step = 4;
+    if (progress) progress(progressCtx, 4);            // the clear state
     res->csb_dwords = gfxEmitClearState(adev);
     if (!res->csb_dwords) goto out;
+    if (progress) progress(progressCtx, 5);            // the scratch register test
     {   // the ring test of Linux: SET_UCONFIG_REG SCRATCH_REG0
         const u32 scratchDw = 0xc000u + 0x40u;
         WREG32_SOC15(RN_GC, 0, regSCRATCH_REG0, 0xCAFEDEADu);
@@ -2690,6 +3659,7 @@ void rn_gfx_queue_map(struct rn_device *adev, struct rn_gfxq_result *res) {
     }
     if (res->scratch != 0xDEADBEEFu) goto out;
     res->step = 5;
+    if (progress) progress(progressCtx, 6);            // the write to memory
     {   // WRITE_DATA to memory (ME, DST_SEL 5, WR_CONFIRM)
         const u64 target = mesGpuAddress(blk + 0x1010, 4, 4);
         mesWr32(adev, blk + 0x1010, 0xCAFEDEADu);
@@ -2700,6 +3670,7 @@ void rn_gfx_queue_map(struct rn_device *adev, struct rn_gfxq_result *res) {
     }
     if (res->write_data != 0x600DC0DEu) goto out;
     res->step = 6;
+    if (progress) progress(progressCtx, 7);            // the fence
     {   // RELEASE_MEM, as the compute submit writes its fence
         const u64 fenceVa = mesGpuAddress(blk + 0x1018, 8, 8);
         mesWr32(adev, blk + 0x1018, 0);
