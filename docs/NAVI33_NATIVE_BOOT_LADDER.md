@@ -1950,6 +1950,49 @@ The measurement stays the same, so the next boot answers the question the frame 
 asks: the request register of engine 17 has to change from 0x2f80000 to the request
 that was sent, and the acknowledge has to hold the bit of the VMID.
 
+### What the twenty-sixth rnsmu=5 boot showed (0.0.86, 2026-11-14)
+
+The boot of 2026-11-14 at 17:39:43 (0.0.86, sha256
+4716211e2d3f042019abd783fd53cc91117a13e6569519d3bbe64c994a70c91a) answered the question the frame now asks, and the answer is yes.
+
+* The request register of invalidate engine 17 holds 0x2f80000 before the attempt
+  and 0xf80200 after it (`req_before`, `req_after`): the firmware wrote the request
+  that was sent, into the register it was meant to write. The frame carried 0x291c
+  and 0x292e (`req_offset`, `ack_offset`), the absolute offsets.
+* The acknowledge holds the bit of the VMID: 0x10000 before, 0x10200 after
+  (`ack_after`), so bit 9 is set (`ack_ok` 1).
+* The frame completed on the first poll (`polls` 1, where the failed attempts spent
+  2000 polls of a wait that never ended), the api status is 1 and the completion
+  fence moved from 5 to 6.
+* The scheduler ring moved by the two frames of the attempt (0x180 dwords) and the
+  program counter of the pipe stands at 0x703c, the idle value of a healthy MES,
+  not the 0x36c7 the failed attempts spun at.
+* The register write through the firmware works as well: the MES wrote 0xcafebabe
+  into the scratch register at 0xc040 (`absolute`) and the driver read 0xcafebabe
+  back (`after`, `ok` 1). The value before the write was 0xdeadbeef, the one the
+  graphics queue self test of 0.0.83 left there, which says the same address holds
+  the scratch register of this card.
+* The rest of the boot is unchanged and green: the compute path is verified (the
+  marker 0x600dc0de is in the user buffer) and the graphics queue mapped and passed
+  its three self tests (`navi33-gfx-queue`: `ok` 1, `add_ok` 1, `scratch`
+  0xdeadbeef).
+
+So the first rung of the VM ladder is done: the firmware invalidates the TLB of a
+VMID on this card, and the VMID it invalidates (9) is one of the VMIDs the userspace
+will get. What is left of the ladder is the mapping behind the VMID: a page table of
+its own, an address of the connection's own, and work that runs through it.
+
+### What 0.0.87 does about it
+
+One rung, one behaviour: a VMID with a page table of its own.
+
+The probe of 0.0.86 enabled the context of VMID 9 but the page table behind it is
+still the one of the native path. 0.0.87 builds a page table tree of its own for one
+VMID, maps one address of the connection's own through it, points the context of the
+VMID at that tree, and has the compute queue write through that address, so that the
+driver reads the marker back from the page the mapping names. That is the smallest
+step that shows the hardware walking a page table the driver built.
+
 ### The control boot of 0.0.80, and what the faults are not
 
 The faults of the virtual memory (`UTCL2_FAULT`) were not explained after
