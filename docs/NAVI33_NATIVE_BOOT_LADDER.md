@@ -2301,13 +2301,50 @@ the connection closed are not in it yet.
 
 ### What 0.0.91 does about it
 
-The card gets a pool of VRAM of its own, so that the bridge can allocate: the
-device-local pool and the visible pool are built from the geometry the card
-reports (8176 MiB of VRAM, 256 MiB of it in the aperture of the CPU), and the
-range the ledger owns is carved out of the visible one, the way the model of
-the carve of 0.0.89 says. The telemetry of the VM is published after the
-mapping of the fence page and after the release of the VMID, so that the
-state of the tree is complete.
+The card gets a pool of VRAM of its own, so that the bridge can allocate. The
+pool is the device-local range: the VRAM above the window the CPU reaches
+(256 MiB at the bottom of the VRAM, because FB_OFFSET is 0 on this card) and
+below the table of the discovery (64 KiB below the end of the VRAM the card
+reports, 0x1feff0000 here). That is 7919 MiB and 960 KiB, more than the
+gibibyte the bridge asks for before it builds a device
+(`ac_drm_query_heap_info`, the heap of the VRAM domain). The pool is planned
+in `RedNavi/navi33_vram_pool.h` (a host-only contract, with its own test),
+built only when the native path is up, and only behind the boot argument
+`rednavi_navi33_vram_pool=1`. `navi33-vram-pool` says where it is and
+whether the allocator hands out of it.
+
+Three places knew only about the other card, and are fixed with it:
+
+* `createVramBo` asked for `gpuLive`, a flag of the Navi 32 path that is
+  never set here (the same mistake as the gate of the take in 0.0.90). It
+  asks for the native path of this card now.
+* `navi33VmMap` only knew host pages: the entry of a page of host memory
+  carries the bus address of the page. A page of local VRAM carries its
+  offset in VRAM instead (the PTE of a local page takes the offset, not the
+  MC address), and a buffer of local VRAM is contiguous, so the entry of its
+  page i is the offset of the buffer plus i * 4096. Without this, a buffer of
+  the new pool could not be mapped into the tree of a connection.
+* The visible pool is not built at all in this rung, and a request for a
+  visible buffer is refused. The window the CPU reaches holds the boot
+  console, the images of the firmware (the PSP put them at 0xda2df00 to
+  0xe2d0000 and up), the plan of the TMR (0xd100000, 19 MiB) and the range
+  the ledger owns (0xfdfe000 to 0x10000000). The model of the carve of
+  0.0.89 only removes the last of them; nothing has measured the others, and
+  a pool that handed out a page of the firmware images would take the ladder
+  down with it. The device-local pool is enough for the bridge (the heap of
+  the VRAM domain is the sum of both pools) and the visible one can wait for
+  a measurement of its free parts.
+
+The telemetry of the VM is published when the state of the tree is complete:
+after the mapping of the fence page of the connection and after the release
+of the VMID. Before this, `mapped` and `vmid_used` were a snapshot of the
+moment the VMID was taken.
+
+What is still open: the pool is planned from the geometry the card reports
+and from the address of the table of the discovery, and nothing in it has
+been written or read yet. The first use of it is a buffer of the bridge, and
+the first thing that proves it is the bridge test passing the heap of the
+VRAM and allocating a buffer out of it.
 ### Why the bridge cannot run yet, and what that says about this rung
 
 The path a Vulkan program takes on this card is the one of M4 and M5: the bridge
