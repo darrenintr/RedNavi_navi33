@@ -1619,6 +1619,48 @@ gave:
 Nothing has run on the card yet: this section says what 0.0.82 does, not
 what it answered.
 
+### The control boot of 0.0.80, and what the faults are not
+
+The faults of the virtual memory (`UTCL2_FAULT`) were not explained after
+0.0.80: four of them in 0.0.79, eighteen in 0.0.80, the same status every
+time and a different address every time. The graphics queue was the obvious
+suspect, because it is the thing 0.0.80 added. So the same kext was booted
+again with the graphics queue switched off (`rednavi_navi33_gfx_queue=0`;
+the kext and every other boot argument unchanged: 0.0.80, sha256
+d1b48906895bea015077b1d2a04cda19f17bd1ce514c50e4f9de5e56ae22b1a9).
+
+What the card said (2026-11-14, boot 15:59:17):
+
+* the graphics queue was not mapped: the property `navi33-gfx-queue` is not
+  there at all, and the boot argument was read before the stage ran;
+* the compute path was whole: `navi33-native-compute` is verified, the
+  marker 0x600dc0de is in the user buffer, and the program that submits its
+  own command buffer gets the marker back and ends its wait on the
+  end-of-pipe interrupt;
+* **the faults are still there**: at boot+330 s the ring of the interrupt
+  handler was empty, and one second after the program's own compute job
+  arrived **forty-eight** entries from the memory controller (client 0x12,
+  source 0, `UTCL2_FAULT`) and one from the command processor (the
+  end-of-pipe interrupt). The first fault entry reads
+  `0x80990012 0xac516e7c 0x00000001 0x00000000 0x00005010 0x00000040`: the
+  same status 0x5010 as in 0.0.80 and a different address, as before;
+* the count did not grow over the following 200 s.
+
+So the graphics queue is not what makes the faults: with it off they still
+come, and they come with the compute work. What the control boot changes is
+the moment they are delivered. In 0.0.80 the eighteen arrived on their own
+at boot+207 s; here nothing had been delivered at boot+330 s, and the
+forty-eight came with the first job the user program submitted. The card
+seems to hold the faults until the next work, and the number of entries is
+not a fixed property of a boot: four in 0.0.79, eighteen in 0.0.80,
+forty-eight here, and 0.0.80's own user job brought twenty-six more.
+
+What stays open: why the memory controller faults at all, and why the
+delivery waits for the next work. The faults do not touch the result of the
+work: every program that ran got the right answer. The evidence is in
+`docs/logs/navi33/native-init-080-navi33-nogfx.json` and
+`docs/logs/navi33/080-navi33-nogfx-uc-irq.txt`.
+
 ## What checkpoint 5 does, in order
 
 The order is the one the project's own policy demands

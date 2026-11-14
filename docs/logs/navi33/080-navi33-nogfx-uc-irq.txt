@@ -1,0 +1,25 @@
+the owner: ready, the last step was done
+the owner: the platform delivers the interrupt: 1, the source of the card: 1 (type 0x10000)
+the interrupt types the platform offers for the card: 0x1 0x10000 0xffffffff 0xffffffff 0xffffffff 0xffffffff 0xffffffff 0xffffffff
+the entries the card wrote: 49, from the GFX block 0, from the memory controller 48, from the command processor 1, from the rest 0
+the first entry the card wrote: 0x80990012 0xac516e7c 0x00000001 0x00000000 0x00005010 0x00000040 0x00000000 0x00000000
+the end-of-pipe buffer of the queue: wptr 0x1ff8010, rptr 0x40000010, the first words: 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000
+the words after them, where the entry of the queue lands: 0xc0060d10 0x06603514 0x22000000 0x002b8000 0x00007fff 0x00000001 0x00000000 0x00000000
+the end-of-pipe machinery of the queue: armed 1, the buffer at 0x7f:0xff002b70, the control register 0x8, the fetcher 0x40000008, the events 0x0, the pipe interrupt 0x84000000
+the registers of the queue, read again: the buffer at 0x7f:0xff002b70, the control register 0x8
+the last fault of the memory controller: status 0x0, the address 0x00000000:0x00000000
+the times: the last entry at 330908 ms, the last wait at 330909 ms
+the interrupt owner: up 1, the platform delivers it 1
+the ring of the interrupt handler: ih_rb_cntl 0x40330115, me_int_cntl 0x84000000
+before: interrupts 102, ring entries 102, eop 1, last client 18, src 0, ring 153, data0 20496
+the waits so far: 1, of them 1 ended on the interrupt
+compute state: pgm_lo 0x0000020c, pgm_rsrc1 0x00000212, pgm_rsrc3 0x00000228, start_x 0x00000204, num_workgroups_x 0x00000207, resource_limits 0x00000215, gc_base 0x00001260
+buffer: handle 1, gpu_va 0x7fff002bb000, size 4096
+command buffer: 34 dwords at gpu_va 0x7fff002bb000, shader at 0x7fff002bb400, result at 0x7fff002bb300
+submitted: seq 1
+wait: 0x0, reached 1, status 0, served by the interrupt 1
+the result in the program's own buffer: 0x600dc0de (expected 0x600dc0de)
+after: interrupts 103, ring entries 103, eop 2, last client 20, src 181, ring 4, data0 0
+the waits now: 2, of them 2 ended on the interrupt
+the last wait: reached 1, served by the interrupt 1
+PASS: the card raised the end-of-pipe interrupt, the driver read the entry out of the ring of the interrupt handler, and it ended the wait
