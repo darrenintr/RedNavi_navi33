@@ -99,8 +99,24 @@ class Navi33VmGateTests(unittest.TestCase):
                     "sent", "ack_ok", "ok", "ctx_valid", "mem_valid",
                     "frame_submitted", "query_submitted", "seq", "fence_before",
                     "fence_after", "polls", "sched_rptr_before",
-                    "sched_rptr_after", "mes_pc", "range_lo", "range_hi"):
+                    "sched_rptr_after", "mes_pc", "range_lo", "range_hi",
+                    "req_offset", "ack_offset"):
             self.assertIn(f'"{key}"', helper)
+
+    def test_the_frame_carries_the_absolute_offsets(self):
+        # The firmware writes the offset it is given into the register file
+        # of the hub, so the frame has to carry the absolute offset of the
+        # request and of the acknowledge (the base of the segment from the
+        # discovery plus the offset inside it), the way Linux hands them over
+        # in SOC15_REG_OFFSET. The offset inside the segment alone sends the
+        # write to another register and the wait never ends.
+        head = self.gfx.index("int rn_navi33_vm_invalidate_probe(")
+        body = self.gfx[head:self.gfx.index("\n}\n", head)]
+        self.assertIn("rn_navi33_gc_offset(", body)
+        self.assertIn("fillFrame(&frame, vmid, reqOffset, ackOffset)", body)
+        header = (ROOT / "RedNavi/navi33_vm_invalidate.h").read_text(encoding="utf-8")
+        self.assertIn("uint32_t reqOffset, uint32_t ackOffset", header)
+        self.assertNotIn("kReqOffset", header)
 
     def test_the_probe_reads_the_registers_around_the_request(self):
         head = self.gfx.index("int rn_navi33_vm_invalidate_probe(")

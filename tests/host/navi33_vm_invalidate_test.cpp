@@ -31,14 +31,20 @@ int main() {
     union MESAPI__MISC frame;
     for (unsigned i = 0; i < API_FRAME_SIZE_IN_DWORDS; ++i)
         reinterpret_cast<uint32_t *>(&frame)[i] = 0;
-    fillFrame(&frame, 7);
+    // The frame carries the absolute offsets of the two registers: the base
+    // of the segment from the discovery plus the offset inside it, the way
+    // Linux hands them to the firmware (on this card 0x1260 + 0x16bc for the
+    // request and 0x1260 + 0x16ce for the acknowledge).
+    const uint32_t reqOffset = 0x1260u + 0x16bcu;
+    const uint32_t ackOffset = 0x1260u + 0x16ceu;
+    fillFrame(&frame, 7, reqOffset, ackOffset);
     assert(frame.header.type == MES_API_TYPE_SCHEDULER);
     assert(frame.header.opcode == MES_SCH_API_MISC);
     assert(frame.header.dwsize == API_FRAME_SIZE_IN_DWORDS);
     assert(frame.opcode == MESAPI_MISC__WAIT_REG_MEM);
     assert(frame.wait_reg_mem.op == WRM_OPERATION__WR_WAIT_WR_REG);
-    assert(frame.wait_reg_mem.reg_offset1 == kReqOffset);
-    assert(frame.wait_reg_mem.reg_offset2 == kAckOffset);
+    assert(frame.wait_reg_mem.reg_offset1 == reqOffset);
+    assert(frame.wait_reg_mem.reg_offset2 == ackOffset);
     assert(frame.wait_reg_mem.reference == request(7));
     assert(frame.wait_reg_mem.mask == (1u << 7));
     // The api status of the frame sits behind the header and the opcode.

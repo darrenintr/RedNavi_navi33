@@ -361,12 +361,12 @@ static void rnPublishOne(OSDictionary *d, const char *key, uint64_t v) {
 static void publishMesWreg(IOService *svc, const char *property,
                            const struct rn_mes_wreg_result *r) {
     const char *const n[] = {
-        "reg", "value", "before", "after", "ok", "api_status", "sent",
+        "reg", "value", "before", "after", "ok", "absolute", "api_status", "sent",
         "frame_submitted", "query_submitted", "seq", "fence_before",
         "fence_after", "polls"
     };
     const uint32_t v[] = {
-        r->reg, r->value, r->before, r->after, r->ok, r->apiStatus, r->sent,
+        r->reg, r->value, r->before, r->after, r->ok, r->absolute, r->apiStatus, r->sent,
         r->frameSubmitted, r->querySubmitted, r->seq, r->fenceBefore,
         r->fenceAfter, r->polls
     };
@@ -387,6 +387,7 @@ static void publishVmInvalidate(IOService *svc, const char *property,
         "frame_submitted", "query_submitted", "seq", "fence_before",
         "fence_after", "polls", "sched_rptr_before", "sched_rptr_after",
         "mes_pc", "range_lo", "range_hi", "req_before", "req_after",
+        "req_offset", "ack_offset",
         "log0", "log1", "log2", "log3", "log4", "log5", "log6", "log7"
     };
     const uint32_t v[] = {
@@ -397,6 +398,7 @@ static void publishVmInvalidate(IOService *svc, const char *property,
         r->seq, r->fenceBefore, r->fenceAfter, r->polls,
         r->schedRptrBefore, r->schedRptrAfter, r->mesPc,
         r->rangeLo, r->rangeHi, r->reqBefore, r->reqAfter,
+        r->reqOffset, r->ackOffset,
         r->log[0], r->log[1], r->log[2], r->log[3],
         r->log[4], r->log[5], r->log[6], r->log[7]
     };
@@ -10338,8 +10340,9 @@ bool RedNaviProbe::start(IOService *provider) {
                     //      firmware the same way (amdgpu_mes_wreg).
                     if (navi33VmEnabled) {
                         static struct rn_mes_wreg_result wregResult;   // static: the kernel stack is 16 KB
-                        rn_navi33_mes_write_reg(&gpu, regSCRATCH_REG0,
-                                               0xCAFEBABEu, &wregResult);
+                        rn_navi33_mes_write_reg(&gpu, regSCRATCH_REG0_BASE_IDX,
+                                               regSCRATCH_REG0, 0xCAFEBABEu,
+                                               &wregResult);
                         publishMesWreg(this, "navi33-mes-wreg", &wregResult);
                     }
 

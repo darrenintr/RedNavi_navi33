@@ -18,13 +18,14 @@
 
 namespace rn_navi33 { namespace vm_invalidate {
 
-// The invalidate engine Linux uses for the GART (gmc_v11_0_flush_gpu_tlb:
-// "Use register 17 for GART"), and the addresses of the request and of the
-// acknowledge of that engine on this chip. These are the gc_11_0_0 offsets
-// the driver programs; the gc_11_0_3 headers name the same registers at
-// other addresses and nativeGcRegister() in gfx11.cpp maps them.
-constexpr uint32_t kReqOffset = 0x16bc;
-constexpr uint32_t kAckOffset = 0x16ce;
+// The invalidate engine Linux uses for the GART is engine 17 (gmc_v11_0_flush_gpu_tlb:
+// "Use register 17 for GART"). Which address that engine has on this chip is
+// not a constant of this file: the gc_11_0_3 headers name the register at
+// another address than the gc_11_0_0 headers, and the address of the segment
+// it sits in comes from the IP discovery. The caller resolves both and hands
+// the result in, the way Linux does (gmc_v11_0_flush_gpu_tlb passes
+// SOC15_REG_OFFSET(GC, 0, regGCVM_INVALIDATE_ENG0_REQ) plus the distance
+// between the invalidate engines to amdgpu_gmc_fw_reg_write_reg_wait).
 
 // The fields of GCVM_INVALIDATE_ENG0_REQ (gc_11_0_3_sh_mask.h, lines 14119
 // to 14136). The per VMID field is a bitmask of the VMIDs to invalidate.
@@ -59,7 +60,16 @@ constexpr uint32_t request(uint32_t vmid) {
 // The scheduler frame that asks the firmware to write the request into the
 // request register and to wait until the acknowledge holds the VMID bit
 // (mes_v11_0_misc_op, MES_MISC_OP_WRM_REG_WR_WAIT).
-inline void fillFrame(union MESAPI__MISC *frame, uint32_t vmid) {
+//
+// The two offsets are absolute: the firmware writes the offset it is given
+// into the register file of the hub, so it has to be the offset of the
+// register in the whole aperture and not the offset inside the GC segment.
+// Linux hands the firmware the same value (SOC15_REG_OFFSET(GC, 0,
+// regGCVM_INVALIDATE_ENG0_REQ) plus the distance between the invalidate
+// engines), and on this card that is the base of the segment from the IP
+// discovery (0x1260 dwords) plus the offset of engine 17 inside it.
+inline void fillFrame(union MESAPI__MISC *frame, uint32_t vmid,
+                       uint32_t reqOffset, uint32_t ackOffset) {
     if (!frame) return;
     frame->header.type = MES_API_TYPE_SCHEDULER;
     frame->header.opcode = MES_SCH_API_MISC;
@@ -68,8 +78,8 @@ inline void fillFrame(union MESAPI__MISC *frame, uint32_t vmid) {
     frame->wait_reg_mem.op = WRM_OPERATION__WR_WAIT_WR_REG;
     frame->wait_reg_mem.reference = request(vmid);
     frame->wait_reg_mem.mask = 1u << vmid;
-    frame->wait_reg_mem.reg_offset1 = kReqOffset;
-    frame->wait_reg_mem.reg_offset2 = kAckOffset;
+    frame->wait_reg_mem.reg_offset1 = reqOffset;
+    frame->wait_reg_mem.reg_offset2 = ackOffset;
 }
 
 }} // namespace rn_navi33::vm_invalidate

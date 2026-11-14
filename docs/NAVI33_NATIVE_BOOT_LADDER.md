@@ -1874,6 +1874,82 @@ why the mask of the MES is 0xff00 on this card. The VMIDs 1 to 7 that this drive
 are the VMIDs of the kernel there, so the design of the VM ladder has to follow: the
 connections get the VMIDs 8 to 15.
 
+### What the twenty-fifth rnsmu=5 boot showed (0.0.85, 2026-11-14)
+
+The boot of 2026-11-14 at 17:27:36 (0.0.85, sha256
+0e77c542704f7d1fc82b2e08e5ab0492911f8a0a771ecc85b2cae275ccea19ba) answered the two
+questions of 0.0.85, and the answer is where the write went.
+
+The register write through the firmware (`navi33-mes-wreg`): the frame was
+accepted and the firmware answered it (`sent` 1, `api_status` 1, the completion
+fence moved from 3 to 4), but the register did not change: `before` 0 and `after` 0,
+`ok` 0. The frame carried 0x2040, the offset of the scratch register inside its
+segment, and the driver read 0x32a0, the base of segment 0 plus that offset. The
+scratch register of this card is at 0xa000 + 0x2040 = 0xc040 (the graphics queue
+self test of 0.0.83 writes and reads back that address), so the frame named one
+address and the driver read another.
+
+The invalidate attempt (`navi33-vm-invalidate`): the request register of engine 17
+holds 0x2f80000 before the attempt and 0x2f80000 after it. That is the reset
+default of the register (`regGCVM_INVALIDATE_ENG17_REQ_DEFAULT` 0x02f80000), and
+the request that was sent was 0xf80200. The request never reached the request
+register: the firmware wrote it somewhere else, and the acknowledge stayed at
+0x10000 through the 2000 polls of the wait.
+
+Both results point at the same thing: the offset the frame carried was not the
+offset of the register.
+
+### The offset the frame carried was the offset inside the segment
+
+Linux hands the firmware an absolute offset, and the firmware writes the offset it
+is given into the register file of the hub:
+
+* `gmc_v11_0_flush_gpu_tlb()` takes the request and the acknowledge from the hub
+  (`hub->vm_inv_eng0_req`, `hub->vm_inv_eng0_ack`), adds the distance between the
+  invalidate engines (`eng_distance`, one dword on this chip) times the engine
+  number 17, and gives both to `amdgpu_gmc_fw_reg_write_reg_wait()`;
+* `hub->vm_inv_eng0_req` is `SOC15_REG_OFFSET(GC, 0, regGCVM_INVALIDATE_ENG0_REQ)`,
+  the base of the segment from the IP discovery plus the offset of the register
+  inside the segment (`soc15_common.h`: `adev->reg_offset[ip][inst][BASE_IDX] + reg`);
+* `amdgpu_mes_reg_write_reg_wait()` puts those values into the frame unchanged
+  (`reg_offset1`, `reg_offset2`).
+
+The units are dwords: `soc15_common.h` multiplies the offset by four for the PCIe
+path, and `gfx_v11_0_rreg32` reads `ports[hwip].base + (reg << 2)`. The compat layer
+of this repository does the same (`rn_rreg32` multiplies by four).
+
+What the frame carried instead was the offset inside the segment alone: 0x16bc for
+the request and 0x16ce for the acknowledge. The base of segment 0 on this card is
+0x1260 dwords (the IP discovery of the boot), so the two addresses the firmware was
+given were 0x4980 bytes below the registers they were meant to be. The write went
+to an address of the aperture that this driver does not name, and the wait for an
+acknowledge that the request register never produced could not end.
+
+The numbers Linux would have given are 0x1260 + 0x16bc = 0x291c for the request
+and 0x1260 + 0x16ce = 0x292e for the acknowledge. The scratch register, whose base
+index is 1, is at 0xa000 + 0x2040 = 0xc040, and the graphics queue self test of
+0.0.83 already hands that absolute dword to the firmware
+(`pk[2] = 0xa000u + regSCRATCH_REG0`): the same rule, already working on this card.
+
+### What 0.0.86 does about it
+
+One change, in one place: the frame and the write-register probe carry the
+absolute offset of the register.
+
+* `fillFrame()` takes the two offsets as arguments instead of holding the offset
+  inside the segment (`navi33_vm_invalidate.h`).
+* The probe resolves them with `rn_navi33_gc_offset()`, which is the
+  `SOC15_REG_OFFSET` of this repository: the base of the segment from the IP
+  discovery plus the offset of the register inside it, with the translation of the
+  GC registers of this chip (`nativeGcRegister`) applied.
+* The write-register probe resolves its register the same way, and the CPU reads
+  the address it gave the firmware, so `before` and `after` are the register the
+  frame named and not another one.
+
+The measurement stays the same, so the next boot answers the question the frame now
+asks: the request register of engine 17 has to change from 0x2f80000 to the request
+that was sent, and the acknowledge has to hold the bit of the VMID.
+
 ### The control boot of 0.0.80, and what the faults are not
 
 The faults of the virtual memory (`UTCL2_FAULT`) were not explained after

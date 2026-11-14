@@ -141,6 +141,19 @@ inline u32 sdmaReg(struct rn_device *adev, u32 reg, u32 baseIdx) {
 
 extern "C" {
 
+// The absolute offset of a register of the hub, the way the MES needs it.
+// The firmware writes the offset it is given into the register file of the
+// hub, so it has to be the offset of the register in the whole aperture:
+// the base of the segment from the IP discovery plus the offset inside it.
+// Linux hands the firmware the same value (SOC15_REG_OFFSET), and the units
+// are dwords (soc15_common.h multiplies the offset by four, and
+// gfx_v11_0_rreg32 reads ports[hwip].base + (reg << 2)). On this card the
+// request register of invalidate engine 17 is at 0x1260 + 0x16bc = 0x291c.
+u32 rn_navi33_gc_offset(struct rn_device *adev, u32 baseIdx, u32 reg) {
+    if (!adev) return 0;
+    return gfxSoc15Offset(adev, RN_GC_HWIP, 0, baseIdx, reg);
+}
+
 void rn_gart_clear(struct rn_device *adev, const struct rn_gmc *gmc) {
     const u64 pages = ((gmc->gart_end - gmc->gart_start) >> 12) + 1;
     for (u64 o = 0; o < pages * 8; o += 4) rn_vram_wr32(adev, gmc->pt_vram_offset + o, 0);   // every PTE invalid
@@ -2350,6 +2363,12 @@ int rn_navi33_vm_invalidate_probe(struct rn_device *adev, u32 vmid, struct rn_na
     memset(out, 0, sizeof(*out));
     out->vmid = vmid;
     out->request = rn_navi33::vm_invalidate::request(vmid);
+    // The frame carries the absolute offsets of the request and of the
+    // acknowledge, the way Linux hands them to the firmware.
+    const u32 reqOffset = rn_navi33_gc_offset(adev, regGCVM_INVALIDATE_ENG17_REQ_BASE_IDX, regGCVM_INVALIDATE_ENG17_REQ);
+    const u32 ackOffset = rn_navi33_gc_offset(adev, regGCVM_INVALIDATE_ENG17_ACK_BASE_IDX, regGCVM_INVALIDATE_ENG17_ACK);
+    out->reqOffset = reqOffset;
+    out->ackOffset = ackOffset;
     out->semBefore = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_SEM);
     out->ackBefore = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_ACK);
     out->cpStatBefore = RREG32_SOC15(RN_GC, 0, regCP_STAT);
@@ -2359,7 +2378,7 @@ int rn_navi33_vm_invalidate_probe(struct rn_device *adev, u32 vmid, struct rn_na
     out->schedRptrBefore = gMesCtx.schedRptr;
     union MESAPI__MISC frame;
     memset(&frame, 0, sizeof(frame));
-    rn_navi33::vm_invalidate::fillFrame(&frame, vmid);
+    rn_navi33::vm_invalidate::fillFrame(&frame, vmid, reqOffset, ackOffset);
     u32 status = 0;
     MesSendDetail detail;
     out->sent = mesSendLate(adev, &frame, rn_navi33::vm_invalidate::kApiStatusDword, &status, &detail) ? 1u : 0u;
@@ -2397,19 +2416,24 @@ int rn_navi33_vm_invalidate_probe(struct rn_device *adev, u32 vmid, struct rn_na
 // the invalidate frame needs as well. The scratch register is the one the
 // graphics queue self test already writes and reads back, so its offset on
 // this chip is known to be right.
-int rn_navi33_mes_write_reg(struct rn_device *adev, u32 reg, u32 value, struct rn_mes_wreg_result *out) {
+int rn_navi33_mes_write_reg(struct rn_device *adev, u32 baseIdx, u32 reg, u32 value, struct rn_mes_wreg_result *out) {
     if (!adev || !out) return 2;
     memset(out, 0, sizeof(*out));
     out->reg = reg;
     out->value = value;
-    out->before = rn_rreg32(adev, adev->reg_offset[RN_GC_HWIP][0][0] + reg);
+    // The firmware writes the offset it is given into the register file of
+    // the hub, so it gets the absolute offset and not the one inside the
+    // segment (Linux calls amdgpu_mes_wreg with SOC15_REG_OFFSET).
+    const u32 absolute = rn_navi33_gc_offset(adev, baseIdx, reg);
+    out->absolute = absolute;
+    out->before = rn_rreg32(adev, absolute);
     union MESAPI__MISC frame;
     memset(&frame, 0, sizeof(frame));
     frame.header.type = MES_API_TYPE_SCHEDULER;
     frame.header.opcode = MES_SCH_API_MISC;
     frame.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
     frame.opcode = MESAPI_MISC__WRITE_REG;
-    frame.write_reg.reg_offset = reg;
+    frame.write_reg.reg_offset = absolute;
     frame.write_reg.reg_value = value;
     u32 status = 0;
     MesSendDetail detail;
@@ -2421,7 +2445,7 @@ int rn_navi33_mes_write_reg(struct rn_device *adev, u32 reg, u32 value, struct r
     out->fenceBefore = detail.fenceBefore;
     out->fenceAfter = detail.fenceAfter;
     out->polls = detail.polls;
-    out->after = rn_rreg32(adev, adev->reg_offset[RN_GC_HWIP][0][0] + reg);
+    out->after = rn_rreg32(adev, absolute);
     out->ok = (out->after == value) ? 1u : 0u;
     return out->ok ? 0 : 1;
 }
