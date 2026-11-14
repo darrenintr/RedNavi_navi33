@@ -2263,6 +2263,51 @@ connection of the bridge gets a VMID from 1 to 7, outside that mask, so whether
 the firmware acknowledges the invalidation of such a VMID is not known yet. The
 request is written by the firmware and the wait for the acknowledge is bounded,
 so a firmware that does not answer costs a failed connection, not a screen.
+### What the thirtieth rnsmu=5 boot showed (0.0.90, 2026-11-14)
+
+The boot of 2026-11-14 at 20:02:57 (0.0.90, sha256
+34386edf9fd7a01ba38461b7b9aac048adb0c6904b571f85d29baad6be9fcb77) is the first
+boot in which a connection of the bridge has an address space of its own.
+
+* The connection takes a VMID of its own and builds a tree: `navi33-vm` has
+  `vmid` 1, `root` 0xfdfe000 (the first page of the pool of the table pages,
+  in the range the ledger owns), `ack_ok` 1, `fail` 0 and `native_ready` 1.
+  The acknowledge is the answer of the firmware to the invalidation of the
+  tree of that VMID, and it is the first one outside the mask the MES was
+  told the hub has (0xff00, VMIDs 8 to 15): the invalidation of a VMID of
+  1 to 7 works.
+* The bridge builds a device again: `vkEnumeratePhysicalDevices` returns one
+  device (the vendor 0x1002 and the device id 0x7480 of this card), where the
+  boot of 0.0.89 returned none.
+* The ladder is untouched. Compared with the boot of 0.0.87, every property
+  that is not a timing or an address of the run is the same: the compute is
+  verified, the invalidation of the VM ladder is acknowledged, the register
+  write through the firmware works, the graphics queue passed its three self
+  tests, the buffer the GPU computed into holds the marker, and the queue
+  never stalled (`navi33-queue-stall`: 0). The only differences are the
+  ranges of the ledger (the pool of the table pages is in it now) and the
+  write gate, which is open over that range (`may_write_vram` 1).
+
+What this does not say: the tree has not been walked by the hardware yet. The
+driver wrote it, the firmware acknowledged the invalidation of it, but
+nothing has been fetched through it, because the command buffer of a
+connection has to be inside the tree of its VMID and the card has no pool of
+VRAM to allocate that command buffer in yet (the bridge test stops at the
+VRAM heap, which is 0 on this card).
+
+The telemetry is a snapshot of the moment the VMID was taken: the page the
+fence page of the connection was mapped at and the state of the lease after
+the connection closed are not in it yet.
+
+### What 0.0.91 does about it
+
+The card gets a pool of VRAM of its own, so that the bridge can allocate: the
+device-local pool and the visible pool are built from the geometry the card
+reports (8176 MiB of VRAM, 256 MiB of it in the aperture of the CPU), and the
+range the ledger owns is carved out of the visible one, the way the model of
+the carve of 0.0.89 says. The telemetry of the VM is published after the
+mapping of the fence page and after the release of the VMID, so that the
+state of the tree is complete.
 ### Why the bridge cannot run yet, and what that says about this rung
 
 The path a Vulkan program takes on this card is the one of M4 and M5: the bridge
@@ -2440,7 +2485,8 @@ then owned queue memory, then the doorbell, then a GPU-produced fence.
   the last connection did not get a VMID (1 the ladder, the pool or the
   native path is not there, 2 the pool of the VMID is empty, 3 the firmware
   did not acknowledge the invalidation of the tree) and `native_ready`
-  whether the native path of the card is up. The ledger
+  whether the native path of the card is up. The snapshot is the moment the
+  VMID was taken. The ledger
   publishes the range the pool is in: `navi33-vram-reservation-ledger` has
   `vm_trees_offset` and `vm_enabled` next to the fields it had before, and
   `reserved_offset` and `reserved_bytes` for the whole range the ledger
