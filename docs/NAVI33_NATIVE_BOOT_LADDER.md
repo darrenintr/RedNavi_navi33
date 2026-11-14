@@ -1984,14 +1984,71 @@ its own, an address of the connection's own, and work that runs through it.
 
 ### What 0.0.87 does about it
 
+The plan for this rung was the page table tree of a VMID. It was put aside before the
+boot, because the bridge could not build a Vulkan device at all and the reason was in
+the driver, so that was the rung.
+
+`AMDGPU_INFO_HW_IP_INFO` answered with the descriptor of the graphics IP for every IP
+type, whatever the caller asked for. Mesa turns the number of rings of an IP into the
+number of queues of that IP (`ac_fill_hw_ip_info`), so the card looked like it had a
+video queue as well. Mesa then asked for the firmware version of the VCN
+(`ac_gpu_info_init`), which this card does not have and which the driver refuses to
+answer, and it gave up: `vkEnumeratePhysicalDevices` returned
+`VK_ERROR_INITIALIZATION_FAILED` and zero devices.
+
+0.0.87 answers the query per IP type: the compute IP has one ring, the graphics IP has
+one when the graphics queue came up, and every other IP has none.
+
+The page table tree moves to 0.0.88.
+
+### What the twenty-seventh rnsmu=5 boot showed (0.0.87, 2026-11-14)
+
+The boot of 2026-11-14 at 17:53:16 (0.0.87, sha256
+0c153fac083924fd302892a29c8ef1d4ed92fb83e31c2c5868520e86e0502e41) builds a Vulkan
+device for the first time.
+
+* The loader (built from the Khronos sources, no patch) creates an instance and
+  `vkEnumeratePhysicalDevices` returns **one** device: the vendor 0x1002 and the
+  device id 0x7480 of this card. The same program on the boot of 0.0.86 returned
+  `VK_ERROR_INITIALIZATION_FAILED` and zero devices, and the driver printed
+  `amdgpu: ac_drm_query_firmware_version(vcn) failed.`; that message is gone.
+* The bridge names the card after the device id the driver answers with ("AMD Radeon
+  RX 7600"), reads the place of the card on the bus out of the registry (0:9:0.0,
+  macOS's own numbering) and reports the numbers of this card (family 145, 2 SE x 2
+  SA, 32 CU, `GB_ADDR_CONFIG` 0x343).
+* The rest of the boot is unchanged and green: the invalidation of the VM ladder still
+  works (`navi33-vm-invalidate`: `req_offset` 0x291c, `ack_ok` 1, `polls` 1, the
+  pipe of the MES at its idle value 0x703c), the compute path is verified (the marker
+  0x600dc0de is in the user buffer) and the graphics queue mapped and passed its three
+  self tests (`navi33-gfx-queue`: `ok` 1, `add_ok` 1, `scratch` 0xdeadbeef).
+* The bridge test still stops at the VRAM heap: `FAILED: vram heap 0`. The Navi 33 has
+  no pool of its own yet, so the driver has nothing to allocate a buffer in. That is
+  the next rung of the ladder, not a fault of this one.
+
+### What 0.0.88 does about it
+
 One rung, one behaviour: a VMID with a page table of its own.
 
 The probe of 0.0.86 enabled the context of VMID 9 but the page table behind it is
-still the one of the native path. 0.0.87 builds a page table tree of its own for one
+still the one of the native path. 0.0.88 builds a page table tree of its own for one
 VMID, maps one address of the connection's own through it, points the context of the
 VMID at that tree, and has the compute queue write through that address, so that the
 driver reads the marker back from the page the mapping names. That is the smallest
 step that shows the hardware walking a page table the driver built.
+
+Two things have to be settled before the code is written, and both are open:
+
+* which register carries the VMID of a dispatch: the one of the queue
+  (`CP_HQD_VMID`, the way Linux programs the MQD) or the one in the bits 24 to 27 of
+  the `INDIRECT_BUFFER` packet (`AMDGPU_JOB_GET_VMID`), or both;
+* where the tree lives in VRAM. The card has 8176 MB, the PSP keeps 0x40000000 for its
+  own staging, the GART page table is at 0xff00000 and the SMU tables are at
+  0x0c300000, and the CPU sees a hole of 16 MB. The carve has to come out of the
+  geometry the SMU reports, not out of a constant.
+
+The invalidation of the new tree goes through the firmware, the way 0.0.86 proved it
+can: the CPU path (`rn_vm_bind` writes `PAGE_TABLE_BASE_ADDR` and then invalidates)
+takes the translation unit of the hub and never gives it back (0.0.59).
 
 ### The control boot of 0.0.80, and what the faults are not
 

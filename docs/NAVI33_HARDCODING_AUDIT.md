@@ -37,6 +37,7 @@ gfx11 cards apart.
 |---|---|---|---|
 | `RedNavi/linux_info_navi32.h`, `kern_probe.cpp` (`AMDGPU_INFO_DEV_INFO`) | the device info of the RX 7800 XT: id 0x747e, 60 CUs, three shader engines, 16 GiB | RADV builds the Vulkan device out of the numbers of the other card | **fixed in 0.0.83** (`RedNavi/navi33_dev_info.h`) |
 | `kern_probe.cpp` (`AMDGPU_INFO_HW_IP_INFO`) | the IP version 11.0.3 of the other card | Mesa reads the version of the graphics and the compute IP from this field | **fixed in 0.0.83** (11.0.2) |
+| `kern_probe.cpp` (`AMDGPU_INFO_HW_IP_INFO`, the rings) | the descriptor of the graphics IP for every IP type, one ring each | Mesa turns the rings of an IP into the queues of that IP, so the card looks like it has a video queue as well, asks for the firmware version of the VCN, is refused and builds no Vulkan device at all | **fixed in 0.0.87**: the rings are answered per IP type (compute one, graphics one when the graphics queue came up, the rest none) |
 | `kern_probe.cpp` (`AMDGPU_INFO_FW_VERSION`) | the firmware versions of the other card | Mesa asks for the ME, the PFP and the MEC and refuses the device if the query fails | **fixed in 0.0.83** |
 | `kern_probe.cpp` (`AMDGPU_INFO_READ_MMR_REG`, 0x263e) | `GB_ADDR_CONFIG` 0x444 | the register of the other card | **fixed in 0.0.83** (0x343) |
 | `kern_probe.cpp` (`model`, `VRAM,totalMB`) | "AMD Radeon RX 7800 XT" and 16384 MB | the properties are not published at all on this card, so System Information shows nothing | **fixed in 0.0.83** |
@@ -99,19 +100,26 @@ on this machine, so the plug-in cannot do anything here yet.
 * the accelerator kexts match the Navi 33 as well;
 * `make mtl` builds again: the plug-in needs `vulkan/vulkan.h`, and the
   Vulkan headers are now fetched into `build/toolchain/vulkan-headers`.
+* the driver answers the rings of an IP per IP type (0.0.87): the card has one
+  compute queue and one graphics queue and no other queue, and Mesa has to
+  know that, or it asks for the firmware of a video engine this card does not
+  have and builds no device at all;
+* the copy of the bridge inside the Mesa patch carries the prototype of
+  `ac_apple_pci_bus_info`, without which the tree RADV builds did not compile
+  (the dylib had not been rebuilt since the name of the card began to follow
+  the device id, and it was still naming the card after the other one).
 
 ## What is not verified on hardware
 
-Everything above is a source change. The driver answers have not been read
-back from a boot of 0.0.83 yet, and the Metal plug-in has not run on this
-card at all.
+The Metal plug-in has not run on this card at all.
 
-What was run on this machine, against the kext of the boot that was running
-(0.0.80, which still answers as the other card): the bridge reads the place
-of the card on the bus out of the registry (0:9:0.0, macOS's own numbering)
-and names the card after the device id the driver answered with
-("AMD Radeon RX 7800 XT", because that is the id the old kext reports; after
-the boot of 0.0.83 it is the RX 7600). The test stops at the VRAM heap,
-which is 0 on this card: the Navi 33 path has no VRAM pool yet, and the pool
-is what the heap query answers with.
+The driver answers have been read back from the boot of 0.0.87: the bridge
+names the card after the device id the driver answers with ("AMD Radeon RX
+7600"), reads the place of the card on the bus out of the registry (0:9:0.0,
+macOS's own numbering) and reports the numbers of this card (family 145, 2 SE
+x 2 SA, 32 CU, `GB_ADDR_CONFIG` 0x343). The Vulkan device is built on top of
+them and the loader enumerates it (one device, the vendor 0x1002 and the device
+id 0x7480 of this card). The test still stops at the VRAM heap, which is 0 on
+this card: the Navi 33 path has no VRAM pool yet, and the pool is what the heap
+query answers with.
 
