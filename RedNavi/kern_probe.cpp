@@ -104,6 +104,7 @@
 #include "linux_info_navi32.h"
 #include "navi33_dev_info.h"
 #include "navi33_vm.h"
+#include "navi33_vram_pool.h"
 #include "gc_regs.h"
 #include "navi33_runtime.h"
 #include "navi33_bootstrap.h"
@@ -694,6 +695,14 @@ class RedNaviProbe : public IOService {
     uint64_t navi33VmLastRoot {0};                // and the root of its tree
     uint32_t navi33VmAckOk {0};                   // did the firmware acknowledge the invalidation of the tree
     uint32_t navi33VmFail {0};                     // why the last connection did not get a VMID
+    // The pool of local VRAM the card hands out (checkpoint 0.0.91).
+    bool navi33VramPoolEnabled {false};           // the boot-arg rednavi_navi33_vram_pool=1
+    bool navi33VramPoolReady {false};             // the allocator hands out of the pool
+    uint64_t navi33VramPoolBase {0};               // the first byte of the pool, in VRAM
+    uint64_t navi33VramPoolBytes {0};              // its size
+    uint64_t navi33VramPoolDiscovery {0};          // the table of the discovery, which ends the pool
+    uint32_t navi33VramPoolError {0};              // why there is no pool
+    void publishNavi33VramPool();
     void publishNavi33Vm();
     bool navi33VmTake(uint32_t *vmid);           // a VMID with a tree and a bound context, or none
     void navi33VmGive(uint32_t vmid);
@@ -4223,6 +4232,9 @@ void RedNaviProbe::navi33VmGive(uint32_t vmid) {
     navi33VmRoot[vmid] = 0;
     navi33VmPoolBits[vmid] = 0;
     navi33VmLease.give(vmid);
+    // The VMID is back in the pool and the tree is gone: the telemetry
+    // says so (checkpoint 0.0.91).
+    publishNavi33Vm();
 }
 
 // The entries of the pages of a buffer in the tree of a VMID. A page of host
@@ -4233,11 +4245,17 @@ bool RedNaviProbe::navi33VmMap(uint32_t vmid, int boIdx, uint32_t boPage, uint64
     if (vmid < rn_navi33::vm::kFirstVmid || vmid > rn_navi33::vm::kLastVmid) return false;
     if (boIdx < 0 || boIdx >= static_cast<int>(kBoCap)) return false;
     const RNBo &b = bos[boIdx];
-    if (!b.bus || !pages || boPage + pages > b.size / 4096) return false;
+    // A buffer of local VRAM is contiguous: its page i is at the offset of
+    // the buffer plus i * 4096, and the entry of the tree holds that offset
+    // (the PTE of a local page takes the offset in VRAM, not the MC
+    // address). A buffer of host memory holds the bus address of its page.
+    const bool vram = b.dom != 0;
+    if ((!vram && !b.bus) || !pages || boPage + pages > b.size / 4096) return false;
     for (uint32_t i = 0; i < pages; i++) {
         uint64_t ptb = 0;
         if (!navi33VmPtb(vmid, vaPage + i, true, &ptb)) return false;
-        const uint64_t pte = rn_system_pte(b.bus[boPage + i]);
+        const uint64_t pte = vram ? rn_vram_pte(b.vramOff + static_cast<uint64_t>(boPage + i) * 4096ull)
+                                  : rn_system_pte(b.bus[boPage + i]);
         const uint64_t slot = ptb + static_cast<uint64_t>(rn_navi33::vm_plan::slot((vaPage + i) * 4096ull, 0)) * 8ull;
         rn_vram_wr32(&gpu, slot, lower_32_bits(pte));
         rn_vram_wr32(&gpu, slot + 4, upper_32_bits(pte));
@@ -4245,7 +4263,12 @@ bool RedNaviProbe::navi33VmMap(uint32_t vmid, int boIdx, uint32_t boPage, uint64
     navi33VmMapped += pages;
     // The TLBs of the VMID have to forget what they held.
     static struct rn_navi33_vm_invalidate_result inv;   // static: the kernel stack is 16 KB
-    return rn_navi33_vm_bind(&gpu, vmid, navi33VmRoot[vmid], &inv) == 0;
+    const bool bound = rn_navi33_vm_bind(&gpu, vmid, navi33VmRoot[vmid], &inv) == 0;
+    // The telemetry of the VM is published when the tree is complete
+    // (checkpoint 0.0.91): the pages of the connection are in it and the
+    // firmware has been told about them.
+    publishNavi33Vm();
+    return bound;
 }
 
 void RedNaviProbe::navi33VmUnmap(uint32_t vmid, uint64_t vaPage, uint32_t pages) {
@@ -4276,6 +4299,22 @@ void RedNaviProbe::publishNavi33Vm() {
         static_cast<uint32_t>(navi33VmLastRoot), navi33VmAckOk, navi33VmMapped,
         navi33VmFail, navi33NativeReady ? 1u : 0u};
     rnPublish(this, "navi33-vm", n, v, sizeof(v) / sizeof(v[0]));
+}
+
+// The pool of local VRAM the card hands out (checkpoint 0.0.91): where it
+// is, how big it is, and whether the allocator hands out of it.
+void RedNaviProbe::publishNavi33VramPool() {
+    const char *const n[] = {"enabled", "ready", "error", "base", "bytes",
+                             "pages", "visible", "discovery"};
+    const uint32_t v[] = {
+        navi33VramPoolEnabled ? 1u : 0u, navi33VramPoolReady ? 1u : 0u,
+        navi33VramPoolError,
+        static_cast<uint32_t>(navi33VramPoolBase),
+        static_cast<uint32_t>(navi33VramPoolBytes),
+        static_cast<uint32_t>(navi33VramPoolBytes / 4096ull),
+        static_cast<uint32_t>(navi33CpuVisible),
+        static_cast<uint32_t>(navi33VramPoolDiscovery)};
+    rnPublish(this, "navi33-vram-pool", n, v, sizeof(v) / sizeof(v[0]));
 }
 
 
@@ -4452,7 +4491,14 @@ int RedNaviProbe::createVramBo(uint32_t size, bool visible) {
     int slot = -1;
     for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
     if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
-    if (!gpuLive || !bos || slot < 0 || size == 0 || size > kBoMaxBytes) return -1;
+    // The gate is the native path of this card, not gpuLive: that flag
+    // belongs to the other card and is never set here (checkpoint 0.0.91).
+    const bool live = navi33Card ? navi33NativeReady : gpuLive;
+    if (!live || !bos || slot < 0 || size == 0 || size > kBoMaxBytes) return -1;
+    // The Navi 33 has no pool of visible VRAM yet: the window the CPU
+    // reaches holds the console, the images of the firmware and the tables
+    // of the driver, and no part of it has been measured to be free.
+    if (navi33Card && visible) return -1;
     size = (size + 4095u) & ~4095u;
     VramPool &pool = visible ? visPool : devPool;
     uint64_t off = 0;
@@ -6110,6 +6156,35 @@ bool RedNaviProbe::start(IOService *provider) {
                 };
                 rnPublish(this, "navi33-vram-reservation-ledger", vln, vlv,
                           sizeof(vlv) / sizeof(vlv[0]));
+
+                // Checkpoint 0.0.91: the pool of local VRAM the card hands
+                // out. It is the range above the window the CPU reaches and
+                // below the table of the discovery. Nothing is written and
+                // nothing is handed out here: this only says where the pool
+                // would be. The allocator is built from it when the native
+                // path is up.
+                uint32_t vramPoolArg = 0;
+                navi33VramPoolEnabled =
+                    PE_parse_boot_argn("rednavi_navi33_vram_pool", &vramPoolArg,
+                                       sizeof(vramPoolArg)) && vramPoolArg == 1u;
+                rn_navi33::vram_pool::Input poolInput{};
+                poolInput.requested = navi33VramPoolEnabled;
+                poolInput.geometryVerified = stageGeometry.ok();
+                if (stageGeometry.ok()) {
+                    poolInput.usableVramBytes = stageGeometry.geometry.usableVramBytes;
+                    poolInput.cpuVisibleBytes = stageGeometry.geometry.cpuVisibleBytes;
+                }
+                // The table of the discovery is where this driver read it
+                // from at this boot (the signature matched): the memsize
+                // register minus DISCOVERY_TMR_OFFSET.
+                poolInput.discoveryOffset = vramMbytes ?
+                    ((static_cast<uint64_t>(vramMbytes) << 20) - kRNDiscoveryTmrOffset) : 0ull;
+                const auto poolPlan = rn_navi33::vram_pool::inspect(poolInput);
+                navi33VramPoolBase = poolPlan.base;
+                navi33VramPoolBytes = poolPlan.bytes;
+                navi33VramPoolDiscovery = poolInput.discoveryOffset;
+                navi33VramPoolError = static_cast<uint32_t>(poolPlan.error);
+                publishNavi33VramPool();
 
                 // P6.6: software-only allocator carve + runtime quiescence
                 // audit. This models removal of the owned tail range from the
@@ -10529,6 +10604,21 @@ bool RedNaviProbe::start(IOService *provider) {
                     } else if (!blocker) {
                         blocker = workspaceReady ? 3 : 4;
                     }
+                    // The pool of local VRAM (checkpoint 0.0.91). It is built
+                    // when the native path is up: a buffer of it is only
+                    // worth anything when the card computes. The pool is
+                    // above the window the CPU reaches, so nothing the
+                    // driver owns in that window is touched.
+                    if (navi33VramPoolEnabled && navi33NativeReady &&
+                        navi33VramPoolError == static_cast<uint32_t>(rn_navi33::vram_pool::Error::Ok) &&
+                        navi33VramPoolBytes) {
+                        devPool.init(navi33VramPoolBase, navi33VramPoolBytes);
+                        navi33VramPoolReady = true;
+                        IOLog("RedNavi: Navi33 local VRAM pool: base 0x%llx, %llu MiB\n",
+                              (uint64_t)navi33VramPoolBase,
+                              (uint64_t)(navi33VramPoolBytes >> 20));
+                    }
+                    publishNavi33VramPool();
                     // The interrupt owner of the compute queue (checkpoint 0.0.74). The card raises the end-of-pipe interrupt of the
                     // compute pipe when the queue has finished a job; the driver owns that interrupt only when the boot asked for it.
                     setupNavi33IrqOwner();
@@ -13515,6 +13605,14 @@ void RedNaviProbe::stop(IOService *provider) {
     navi33VramScratchOffset = 0;
     navi33VramDummyOffset = 0;
     navi33VramVmTreesOffset = 0;
+    // The pool of local VRAM is bookkeeping like the ledger: dropping the
+    // claim performs no hardware I/O.
+    navi33VramPoolEnabled = false;
+    navi33VramPoolReady = false;
+    navi33VramPoolBase = 0;
+    navi33VramPoolBytes = 0;
+    navi33VramPoolDiscovery = 0;
+    navi33VramPoolError = 0;
     if (regs) { regs->release(); regs = nullptr; }
     IOService::stop(provider);
 }
