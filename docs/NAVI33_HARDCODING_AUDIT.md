@@ -105,3 +105,13 @@ on this machine, so the plug-in cannot do anything here yet.
 Everything above is a source change. The driver answers have not been read
 back from a boot of 0.0.83 yet, and the Metal plug-in has not run on this
 card at all.
+
+What was run on this machine, against the kext of the boot that was running
+(0.0.80, which still answers as the other card): the bridge reads the place
+of the card on the bus out of the registry (0:9:0.0, macOS's own numbering)
+and names the card after the device id the driver answered with
+("AMD Radeon RX 7800 XT", because that is the id the old kext reports; after
+the boot of 0.0.83 it is the RX 7600). The test stops at the VRAM heap,
+which is 0 on this card: the Navi 33 path has no VRAM pool yet, and the pool
+is what the heap query answers with.
+
