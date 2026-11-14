@@ -1716,6 +1716,98 @@ Two more things are worth writing down:
   that matter are in the property `navi33-irq`: nine entries, eight of
   them from the memory controller and one from the command processor.
 
+### What the twenty-third rnsmu=5 boot showed (0.0.83 with the VM stage)
+
+The boot of 2026-11-14 at 16:40:14, with `rednavi_navi33_vm=1` on top of the
+arguments of the twenty-second boot, asked the GFX firmware to invalidate the
+TLB of VMID 7. The card did not answer:
+
+    "navi33-vm-invalidate" = {"vmid"=0x7,"request"=0xf80080,"api_status"=0x0,
+      "sem_before"=0x0,"ack_before"=0x10000,"sem_after"=0x0,
+      "ack_after"=0x10000,"cp_stat_before"=0x0,"cp_stat_after"=0x0,
+      "sent"=0x0,"ack_ok"=0x0,"ok"=0x0}
+
+The request is the one Linux builds (`gfxhub_v3_0_get_invalidate_req` with the
+five invalidate bits and the bit of the VMID), and it was handed to the MES as
+the `MESAPI__MISC` frame of `amdgpu_mes_reg_write_reg_wait`. Nothing
+answered it: the api status stayed zero, the completion fence never reached
+the value of the frame, and the acknowledge of the invalidate engine did not
+change.
+
+The acknowledge register needs a word of explanation, because its value looks
+like a VMID bitmask and is not one. `GCVM_INVALIDATE_ENG0_ACK` holds the
+per-VMID acknowledge in its bits 0 to 15 and the semaphore in its bit 16
+(`gc_11_0_0_sh_mask.h`). The value 0x10000 is the semaphore bit, so the
+engine acknowledged neither VMID 7 (bit 7) nor any other VMID.
+
+What the offline reading of the sources settled, and what it did not:
+
+* **The frame is the one Linux builds.** `mes_v11_0_misc_op` fills
+  `MESAPI__MISC` with the opcode `MESAPI_MISC__WAIT_REG_MEM`, the operation
+  `WRM_OPERATION__WR_WAIT_WR_REG`, the reference, the mask and the two
+  register offsets, and `mes_v11_0_submit_pkt_and_poll_completion` writes the
+  api status address at `offsetof(MESAPI__MISC, api_status)`, which is dword
+  2. The frame of this driver was compiled and dumped: dword 0 the header,
+  dword 1 the opcode, dwords 2 to 5 the api status, dword 6 the operation,
+  dword 7 the reference 0x00f80080, dword 8 the mask 0x80, dword 9 the
+  request register 0x16bc, dword 10 the acknowledge register 0x16ce. The
+  `mes_v11_api_def.h` of this repository is byte for byte the file of the
+  kernel tree.
+* **The registers are the ones of this chip.** `gc_11_0_0_offset.h` puts
+  `GCVM_INVALIDATE_ENG17_SEM` at 0x16aa, `..._REQ` at 0x16bc and `..._ACK`
+  at 0x16ce; Linux reaches the same three registers through
+  `hub->vm_inv_eng0_sem + hub->eng_distance * 17`. The engine 17 is the one
+  Linux uses for the GART ("Use register 17 for GART").
+* **The address range of the engine is programmed.**
+  `rn_gart_prepare_invalidation` writes the full 48-bit range into the
+  engine 17 before the MES comes up, as `gfxhub_v11_5_0_program_invalidation`
+  does for all eighteen engines.
+* **The path works.** The `ADD_QUEUE` frame of the graphics queue goes
+  through the same `mesSendLate`, the same scheduler ring and the same
+  doorbell, and the boot answered `add_ok` 1 with the api status 1. The
+  scheduler was alive and took frames when the graphics queue was mapped,
+  which was a few steps before the probe.
+
+Two things are left, and neither is settled:
+
+* The MES was told that the hub has the VMIDs of the mask 0xff00, the value
+  Linux reports for this card in
+  `docs/logs/linux-reference/mes_dmesg_linux.txt` (bits 8 to 15). VMID 7 is
+  outside it. The driver hands out the VMIDs 1 to 7, which that mask does not
+  cover: a real inconsistency of the driver, but not yet the cause of this
+  failure.
+* The graphics queue was mapped before the probe ran, and the command buffer
+  of user space did not come back with its fence. A scheduler that is busy
+  with a queue that never finishes may not take another frame.
+
+### What 0.0.84 does about it
+
+The probe now reports the layer that failed instead of one bit, and the boot
+runs it three times, so that one boot answers all of it:
+
+| property | VMID | when | what it answers |
+|---|---|---|---|
+| `navi33-vm-invalidate-early` | 9 | before the graphics queue | does the MES path work at all? VMID 9 is inside the mask 0xff00 |
+| `navi33-vm-invalidate-late` | 9 | after the graphics queue | does the graphics queue take the MES down? |
+| `navi33-vm-invalidate` | 7 | after the graphics queue | does the VMID have to be inside the mask? |
+
+The VMID 7 attempt is last, so that a firmware that waits for an acknowledge
+that never comes cannot take the two other attempts with it.
+
+Every attempt adds to its property: the guards of the send (`ctx_valid`,
+`mem_valid`), whether the two frames went into the scheduler ring
+(`frame_submitted`, `query_submitted`), the completion fence before and
+after (`fence_before`, `fence_after`, `polls`), the read pointer of the
+scheduler ring before and after (`sched_rptr_before`,
+`sched_rptr_after`), the program counter of the pipe that runs the scheduler
+(`mes_pc`), the address range of the engine (`range_lo`, `range_hi`) and
+the first words of the MES event log (`log0` to `log7`).
+
+The read pointer is what tells the two apart. If it did not move, the
+firmware never got to the frame. If it moved by the two frames and the
+acknowledge did not change, the firmware had the frame and the invalidate
+engine did not answer it.
+
 ### The control boot of 0.0.80, and what the faults are not
 
 The faults of the virtual memory (`UTCL2_FAULT`) were not explained after

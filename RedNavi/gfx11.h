@@ -257,6 +257,16 @@ struct rn_navi33_vm_invalidate_result {
     u32 semBefore, ackBefore, cpStatBefore;
     u32 semAfter, ackAfter, cpStatAfter;
     u32 sent, ackOk;
+    // The layers of the attempt, so that a failure names the step that failed
+    // instead of one bit. ctxValid and memValid are the guards of the send,
+    // the two submitted flags say that the frames went into the scheduler
+    // ring, the fence words say whether the scheduler answered them, and the
+    // read pointer says how far the firmware got with the ring.
+    u32 ctxValid, memValid, frameSubmitted, querySubmitted;
+    u32 seq, fenceBefore, fenceAfter, polls;
+    u32 schedRptrBefore, schedRptrAfter, mesPc;
+    u32 rangeLo, rangeHi;      // the address range of the invalidate engine 17
+    u32 log[8];                // the first words of the MES event log
 };
 // Asks the firmware to invalidate the TLB of one VMID (the frame of
 // rn_navi33::vm_invalidate, sent through the MES scheduler ring). 0 when the

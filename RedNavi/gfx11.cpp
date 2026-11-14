@@ -2280,11 +2280,25 @@ static struct {
     bool valid;
     u64 schedOff, qOff, ringFenceOff, apiStatusOff, schedWptr, kiqWptr;
     u32 seq, doorbell, pipe, queue, schedVersion;
+    u32 schedRptr;              // how far the firmware had read the scheduler ring when the MES came up
 } gMesCtx;
 
+// The steps of one scheduler frame. A failure has to name the step that
+// failed: the guards, the two frames that go into the ring, the fence the
+// scheduler answers with, and how far it read.
+struct MesSendDetail {
+    u32 ctxValid, memValid, frameSubmitted, querySubmitted;
+    u32 seq, fenceBefore, fenceAfter, polls;
+};
+
 // One scheduler frame after boot, as the sendFrame of rn_mes_start does it: the frame, then QUERY_SCHEDULER_STATUS whose fence proves the scheduler got through it.
-static bool mesSendLate(struct rn_device *adev, void *frame, u32 statusDwordOff, u32 *apiStatus) {
+static bool mesSendLate(struct rn_device *adev, void *frame, u32 statusDwordOff, u32 *apiStatus, MesSendDetail *detail = nullptr) {
     if (apiStatus) *apiStatus = 0;
+    if (detail) {
+        memset(detail, 0, sizeof(*detail));
+        detail->ctxValid = gMesCtx.valid ? 1u : 0u;
+        detail->memValid = gMesMemory.valid() ? 1u : 0u;
+    }
     if (!gMesCtx.valid || !frame || !apiStatus || statusDwordOff > API_FRAME_SIZE_IN_DWORDS - 4 ||
         !gDoorbellBase || gMesMemoryError != rn_mes::Error::Ok || !gMesMemory.valid()) return false;
     u32 *f = static_cast<u32 *>(frame);
@@ -2292,7 +2306,9 @@ static bool mesSendLate(struct rn_device *adev, void *frame, u32 statusDwordOff,
     f[statusDwordOff] = lower_32_bits(stAddr); f[statusDwordOff + 1] = upper_32_bits(stAddr);
     f[statusDwordOff + 2] = 1; f[statusDwordOff + 3] = 0;
     mesWr32(adev, gMesCtx.apiStatusOff, 0); mesWr32(adev, gMesCtx.apiStatusOff + 4, 0);
+    if (detail) detail->fenceBefore = mesRd32(adev, gMesCtx.ringFenceOff);
     const u32 seq = ++gMesCtx.seq;
+    if (detail) detail->seq = seq;
     union MESAPI__QUERY_MES_STATUS q;
     memset(&q, 0, sizeof(q));
     q.header.type = MES_API_TYPE_SCHEDULER;
@@ -2300,17 +2316,24 @@ static bool mesSendLate(struct rn_device *adev, void *frame, u32 statusDwordOff,
     q.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
     q.api_status.api_completion_fence_addr = mesGpuAddress(gMesCtx.ringFenceOff, 8, 8);
     q.api_status.api_completion_fence_value = seq;
-    if (!mesRingSubmit(adev, gMesCtx.schedOff, kSchedRingBytes, 1, 0, gMesCtx.schedOff + 0x1008, kMesSchedDoorbell, &gMesCtx.schedWptr, f, API_FRAME_SIZE_IN_DWORDS) ||
-        !mesRingSubmit(adev, gMesCtx.schedOff, kSchedRingBytes, 1, 0, gMesCtx.schedOff + 0x1008, kMesSchedDoorbell, &gMesCtx.schedWptr, reinterpret_cast<const u32 *>(&q), API_FRAME_SIZE_IN_DWORDS)) return false;
+    const bool frameSent = mesRingSubmit(adev, gMesCtx.schedOff, kSchedRingBytes, 1, 0, gMesCtx.schedOff + 0x1008, kMesSchedDoorbell, &gMesCtx.schedWptr, f, API_FRAME_SIZE_IN_DWORDS);
+    const bool querySent = frameSent && mesRingSubmit(adev, gMesCtx.schedOff, kSchedRingBytes, 1, 0, gMesCtx.schedOff + 0x1008, kMesSchedDoorbell, &gMesCtx.schedWptr, reinterpret_cast<const u32 *>(&q), API_FRAME_SIZE_IN_DWORDS);
+    if (detail) {
+        detail->frameSubmitted = frameSent ? 1u : 0u;
+        detail->querySubmitted = querySent ? 1u : 0u;
+    }
+    if (!frameSent || !querySent) return false;
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     for (int i = 0; i < 2000; i++) {
         const u32 fence = mesRd32(adev, gMesCtx.ringFenceOff);
         if (gMesMemoryError != rn_mes::Error::Ok) return false;
         if (fence >= seq) break;
         msleep(1);
+        if (detail) detail->polls = (u32)(i + 1);
     }
     *apiStatus = mesRd32(adev, gMesCtx.apiStatusOff);
     const u32 fence = mesRd32(adev, gMesCtx.ringFenceOff);
+    if (detail) detail->fenceAfter = fence;
     return gMesMemoryError == rn_mes::Error::Ok && fence >= seq && *apiStatus != 0;
 }
 
@@ -2330,16 +2353,37 @@ int rn_navi33_vm_invalidate_probe(struct rn_device *adev, u32 vmid, struct rn_na
     out->semBefore = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_SEM);
     out->ackBefore = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_ACK);
     out->cpStatBefore = RREG32_SOC15(RN_GC, 0, regCP_STAT);
+    out->rangeLo = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_ADDR_RANGE_LO32);
+    out->rangeHi = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_ADDR_RANGE_HI32);
+    out->schedRptrBefore = gMesCtx.schedRptr;
     union MESAPI__MISC frame;
     memset(&frame, 0, sizeof(frame));
     rn_navi33::vm_invalidate::fillFrame(&frame, vmid);
     u32 status = 0;
-    out->sent = mesSendLate(adev, &frame, rn_navi33::vm_invalidate::kApiStatusDword, &status) ? 1u : 0u;
+    MesSendDetail detail;
+    out->sent = mesSendLate(adev, &frame, rn_navi33::vm_invalidate::kApiStatusDword, &status, &detail) ? 1u : 0u;
     out->apiStatus = status;
+    out->ctxValid = detail.ctxValid;
+    out->memValid = detail.memValid;
+    out->frameSubmitted = detail.frameSubmitted;
+    out->querySubmitted = detail.querySubmitted;
+    out->seq = detail.seq;
+    out->fenceBefore = detail.fenceBefore;
+    out->fenceAfter = detail.fenceAfter;
+    out->polls = detail.polls;
     out->semAfter = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_SEM);
     out->ackAfter = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_ACK);
     out->cpStatAfter = RREG32_SOC15(RN_GC, 0, regCP_STAT);
     out->ackOk = (out->ackAfter & (1u << vmid)) ? 1u : 0u;
+    // How far the firmware got: the read pointer of the scheduler ring and the
+    // program counter of the pipe that runs it. One selection of the pipe,
+    // after the attempt, the way mesStart reads them.
+    grbmSelect(adev, 3, 0, 0, 0);
+    out->schedRptrAfter = RREG32_SOC15(RN_GC, 0, regCP_HQD_PQ_RPTR);
+    out->mesPc = RREG32_SOC15(RN_GC, 0, regCP_MES_INSTR_PNTR);
+    grbmSelect(adev, 0, 0, 0, 0);
+    // The first words of the MES event log: what the firmware wrote down itself.
+    for (u32 i = 0; i < 8; i++) out->log[i] = mesRd32(adev, rn_mes::kEventLog + i * 4);
     return (out->sent && out->ackOk) ? 0 : 1;
 }
 
@@ -2753,7 +2797,7 @@ static void mesStart(struct rn_device *adev, const rn_mes::Workspace &workspace,
     grbmSelect(adev, 0, 0, 0, 0);
     res->step = 5;
     if ((res->q_active & 1u) || res->add_ok) { gMapped = true; gMappedUsesMes = true; gMappedRingOff = qOff; gMappedWptr = 0; gMappedRingAt = kRingAt; gMappedRingBytes = kKcqRingBytes; gMappedPipe = foundPipe; gMappedQueue = foundQueue; }   // later rn_compute_submit_ib calls use this queue
-    if (gMappedUsesMes) gMesCtx = {true, schedOff, qOff, ringFenceOff, apiStatusOff, schedWptr, kiqWptr, seq, legDb, foundPipe, foundQueue, res->sched_version};
+    if (gMappedUsesMes) gMesCtx = {true, schedOff, qOff, ringFenceOff, apiStatusOff, schedWptr, kiqWptr, seq, legDb, foundPipe, foundQueue, res->sched_version, res->sched_rptr};
 }
 
 void rn_mes_start(struct rn_device *adev, const rn_mes::Workspace &workspace,

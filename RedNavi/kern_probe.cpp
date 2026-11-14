@@ -356,6 +356,36 @@ static void rnPublishOne(OSDictionary *d, const char *key, uint64_t v) {
     if (n) { d->setObject(key, n); n->release(); }
 }
 
+// The result of one invalidate attempt, under the name of the property it
+// belongs to. The VM ladder runs the attempt more than once in a boot (before
+// and after the graphics queue, with a VMID inside and outside the mask the
+// MES was told the hub has), so each attempt gets its own property.
+static void publishVmInvalidate(IOService *svc, const char *property,
+                                 const struct rn_navi33_vm_invalidate_result *r,
+                                 int rc) {
+    const char *const n[] = {
+        "vmid", "request", "api_status", "sem_before", "ack_before",
+        "cp_stat_before", "sem_after", "ack_after", "cp_stat_after",
+        "sent", "ack_ok", "ok", "ctx_valid", "mem_valid",
+        "frame_submitted", "query_submitted", "seq", "fence_before",
+        "fence_after", "polls", "sched_rptr_before", "sched_rptr_after",
+        "mes_pc", "range_lo", "range_hi", "log0", "log1", "log2", "log3",
+        "log4", "log5", "log6", "log7"
+    };
+    const uint32_t v[] = {
+        r->vmid, r->request, r->apiStatus, r->semBefore, r->ackBefore,
+        r->cpStatBefore, r->semAfter, r->ackAfter, r->cpStatAfter,
+        r->sent, r->ackOk, static_cast<uint32_t>(rc == 0),
+        r->ctxValid, r->memValid, r->frameSubmitted, r->querySubmitted,
+        r->seq, r->fenceBefore, r->fenceAfter, r->polls,
+        r->schedRptrBefore, r->schedRptrAfter, r->mesPc,
+        r->rangeLo, r->rangeHi,
+        r->log[0], r->log[1], r->log[2], r->log[3],
+        r->log[4], r->log[5], r->log[6], r->log[7]
+    };
+    rnPublish(svc, property, n, v, sizeof(v) / sizeof(v[0]));
+}
+
 class IOAccelRedNaviClient;
 
 // Hold the PCI provider's recursive arbitration lock from the initial empty
@@ -10271,6 +10301,32 @@ bool RedNaviProbe::start(IOService *provider) {
                     rnPublish(this, "navi33-native-compute", cn, cv,
                               sizeof(cv) / sizeof(cv[0]));
 
+                    // The opt-in of the GPU VM ladder (checkpoint 0.0.82).
+                    // It is read here because the first attempt of the
+                    // ladder runs before the graphics queue: the ladder
+                    // compares the card's answer with and without the
+                    // graphics queue in the way.
+                    uint32_t navi33VmArg = 0;
+                    const bool navi33VmEnabled =
+                        PE_parse_boot_argn("rednavi_navi33_vm", &navi33VmArg,
+                                           sizeof(navi33VmArg)) &&
+                        navi33VmArg == 1;
+
+                    // 6a. The first attempt of the ladder: the MES has just
+                    //     come up and the graphics queue has not run yet.
+                    //     VMID 9 is inside the mask the MES was told the hub
+                    //     has (0xff00, the value Linux reports for this card
+                    //     in docs/logs/linux-reference/mes_dmesg_linux.txt),
+                    //     so a failure here is the MES path itself and not
+                    //     the VMID that was asked for.
+                    if (navi33VmEnabled) {
+                        static struct rn_navi33_vm_invalidate_result vmInvEarly;   // static: the kernel stack is 16 KB
+                        const int vmInvEarlyRc =
+                            rn_navi33_vm_invalidate_probe(&gpu, 9, &vmInvEarly);
+                        publishVmInvalidate(this, "navi33-vm-invalidate-early",
+                                            &vmInvEarly, vmInvEarlyRc);
+                    }
+
                     // 7. The graphics queue (checkpoint 0.0.80). The MES maps
                     //    the kernel graphics queue (ME 0, pipe 0, queue 0)
                     //    from an MQD, and the queue runs a self test on it:
@@ -10334,29 +10390,28 @@ bool RedNaviProbe::start(IOService *provider) {
                     //    that has to work. The VMID asked for holds no
                     //    mapping: no connection has an address space yet.
                     //    Opt-in: rednavi_navi33_vm=1.
-                    uint32_t navi33VmArg = 0;
-                    if (PE_parse_boot_argn("rednavi_navi33_vm", &navi33VmArg,
-                                           sizeof(navi33VmArg)) &&
-                        navi33VmArg == 1) {
+                    //
+                    //    Two attempts run here. The second one asks for the
+                    //    same VMID as the first attempt of the ladder (9,
+                    //    inside the mask the MES was told the hub has) after
+                    //    the graphics queue has run: the pair says whether
+                    //    the graphics queue takes the MES down. The third
+                    //    one asks for VMID 7, outside that mask, and it runs
+                    //    last so that a firmware that waits for an
+                    //    acknowledge that never comes cannot take the two
+                    //    other attempts with it.
+                    if (navi33VmEnabled) {
+                        static struct rn_navi33_vm_invalidate_result vmInvLate;   // static: the kernel stack is 16 KB
+                        const int vmInvLateRc =
+                            rn_navi33_vm_invalidate_probe(&gpu, 9, &vmInvLate);
+                        publishVmInvalidate(this, "navi33-vm-invalidate-late",
+                                            &vmInvLate, vmInvLateRc);
+
                         constexpr uint32_t kProbeVmid = 7;   // the user VMIDs are 1 to 7 and none is in use
                         static struct rn_navi33_vm_invalidate_result vmInvResult;   // static: the kernel stack is 16 KB
                         const int vmInvRc = rn_navi33_vm_invalidate_probe(&gpu, kProbeVmid, &vmInvResult);
-                        const char *const vn[] = {
-                            "vmid", "request", "api_status", "sem_before",
-                            "ack_before", "cp_stat_before", "sem_after",
-                            "ack_after", "cp_stat_after", "sent", "ack_ok", "ok"
-                        };
-                        const uint32_t vv[] = {
-                            vmInvResult.vmid, vmInvResult.request,
-                            vmInvResult.apiStatus, vmInvResult.semBefore,
-                            vmInvResult.ackBefore, vmInvResult.cpStatBefore,
-                            vmInvResult.semAfter, vmInvResult.ackAfter,
-                            vmInvResult.cpStatAfter, vmInvResult.sent,
-                            vmInvResult.ackOk,
-                            static_cast<uint32_t>(vmInvRc == 0)
-                        };
-                        rnPublish(this, "navi33-vm-invalidate", vn, vv,
-                                  sizeof(vv) / sizeof(vv[0]));
+                        publishVmInvalidate(this, "navi33-vm-invalidate",
+                                            &vmInvResult, vmInvRc);
                     }
 
                     // The buffer the GPU computed into, and what it left

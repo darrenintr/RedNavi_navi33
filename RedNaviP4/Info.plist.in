@@ -8,8 +8,8 @@
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>RedNaviNavi33P4</string>
   <key>CFBundlePackageType</key><string>KEXT</string>
-  <key>CFBundleShortVersionString</key><string>0.0.83</string>
-  <key>CFBundleVersion</key><string>0.0.83</string>
+  <key>CFBundleShortVersionString</key><string>0.0.84</string>
+  <key>CFBundleVersion</key><string>0.0.84</string>
   <key>IOKitPersonalities</key>
   <dict>
     <key>RedNaviNavi33P4</key>
