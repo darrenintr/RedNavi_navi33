@@ -1874,6 +1874,24 @@ why the mask of the MES is 0xff00 on this card. The VMIDs 1 to 7 that this drive
 are the VMIDs of the kernel there, so the design of the VM ladder has to follow: the
 connections get the VMIDs 8 to 15.
 
+**Correction (2026-11-14, after 0.0.87): the last sentence is wrong.** The pool at or
+above `first_kfd_vmid` is the pool of the *user queues*, of the KFD and of the MES. It is
+not the pool of the processes. Linux says so in the same place (`gmc_v11_0.c`: "VMID 0
+is reserved for System, amdgpu graphics/compute will use VMIDs 1-7, amdkfd will use VMIDs
+8-15"), and the two pools are set apart there: the id manager of the processes gets the
+VMIDs 1 to 7 (`GENMASK(first_kfd_vmid - 1, 1)`), the user queue mask gets the ones from
+the eighth on. The bridge has the DRM shape, not the KFD shape: its connections are
+processes, so they get the VMIDs **1 to 7**, and VMID 0 stays the system VM that holds the
+GART window. The design document says this from the start
+(`docs/NAVI33_LINUX_GPU_VM_DESIGN.md`: "The user VMIDs 1 to 7 are new on this card. They
+do not collide with the KFD VMIDs 8 to 15"), and so does the code of the other card
+(`vmAlloc` hands out 1 to 7; `gfx11.h`: "The user VMIDs 1 to 7 (the MES owns 8 to 15)").
+Only this paragraph was wrong.
+
+The probes of 0.0.85 and 0.0.86 invalidated VMID 9, which was harmless: the engine
+invalidates any VMID that has a context, and those two boots were about the offset of the
+request register, not about the number of the VMID.
+
 ### What the twenty-fifth rnsmu=5 boot showed (0.0.85, 2026-11-14)
 
 The boot of 2026-11-14 at 17:27:36 (0.0.85, sha256
@@ -2036,15 +2054,43 @@ VMID at that tree, and has the compute queue write through that address, so that
 driver reads the marker back from the page the mapping names. That is the smallest
 step that shows the hardware walking a page table the driver built.
 
-Two things have to be settled before the code is written, and both are open:
+Two things had to be settled before the code was written. The first one is settled, by
+reading the kernel tree again for the shape the bridge has (a process, not a user queue):
 
-* which register carries the VMID of a dispatch: the one of the queue
-  (`CP_HQD_VMID`, the way Linux programs the MQD) or the one in the bits 24 to 27 of
-  the `INDIRECT_BUFFER` packet (`AMDGPU_JOB_GET_VMID`), or both;
-* where the tree lives in VRAM. The card has 8176 MB, the PSP keeps 0x40000000 for its
-  own staging, the GART page table is at 0xff00000 and the SMU tables are at
-  0x0c300000, and the CPU sees a hole of 16 MB. The carve has to come out of the
-  geometry the SMU reports, not out of a constant.
+* the VMID of a dispatch travels in the `INDIRECT_BUFFER` packet. Linux builds the
+  control dword of that packet as `INDIRECT_BUFFER_VALID | ib->length_dw | (vmid << 24)`
+  (`gfx_v11_0.c`), with the VMID of the job (`AMDGPU_JOB_GET_VMID`, the one the id
+  manager gave the process). The VMID sits in the bits 27 to 24 of the dword, four bits
+  wide (`AMDGPU_NUM_VMID` is 16).
+* `CP_HQD_VMID` (0x1fac) is the other thing, and it is not the same knob: it is the
+  VMID the command processor uses for the memory of the queue itself (the ring, the
+  end-of-pipe buffer, the doorbell, the fetch of the indirect buffer). On the DRM path
+  Linux leaves it at 0 (`gfx_v11_0.c`: `mqd->cp_hqd_vmid = 0`), because that memory is
+  in the GART window, which is the page table of VMID 0. The KFD sets it to the VMID of
+  the queue (`kfd_mqd_manager_v11.c`), because there the queue lives in the VMID of its
+  own.
+
+So the model of the bridge is the DRM one, and the driver of the other card already
+implements it (`docs/COMPAT.md`): a connection owns a VMID from 1 to 7, the tree of
+that VMID holds the buffers the connection maps, the memory of the queue stays in the
+GART window under VMID 0, and the dispatch carries the VMID of the connection in the
+bits 27 to 24 of the indirect buffer packet. The page table of the VMID goes to
+`GCVM_CONTEXT<vmid>_PAGE_TABLE_BASE_ADDR` (0x16f3 + 2 vmid, two dwords per VMID), and
+the TLB of that VMID is dropped through the firmware, the way 0.0.86 proved it can.
+
+The second thing is still open: where the tree lives in VRAM. What the card says about
+its memory is known now (the boot of 0.0.87 publishes it): the usable VRAM is 8176 MiB
+(`navi33-address-space-audit`: `usable_mib` 0x1ff0), the CPU sees 256 MiB of it
+(`bar0_mib` 0x100), the framebuffer starts at 0x80_0000_0000 and ends at 0x81FE_FFFF_FFF,
+and the framebuffer offset of a page table entry is 0, so a local entry holds the bare
+VRAM offset. The GART page table is a candidate at 0xff00000
+(`navi33-gart-owner-plan`: `candidate_pt_offset`), which is the last MiB of the visible
+window, and the model of the visible allocator already carves the tail of that window
+around it (`navi33_allocator_carve.h`: 0x0d000000 to 0x10000000). The four tables of a
+VMID need four pages of VRAM the CPU can write, so they have to come out of the visible
+window and the carve has to leave the GART page table alone. The base of that window in
+VRAM is not measured yet (`CpuVramAperture.bar0VramStart`), so the placement is not
+decided yet either.
 
 The invalidation of the new tree goes through the firmware, the way 0.0.86 proved it
 can: the CPU path (`rn_vm_bind` writes `PAGE_TABLE_BASE_ADDR` and then invalidates)
