@@ -1,0 +1,33 @@
+the Vulkan swapchain (VK_KHR_swapchain) on this card, the presentment primitive a window system needs
+the program knows nothing about the kext: it creates a headless surface and a swapchain on it
+
+--- 20 s of presenting ---
+surface formats (2): 44 50; present modes (1): 2; extent 1920x1080, images 2..2
+swapchain: 1920x1080, 2 images
+frame 1 (0.0 s), image 0
+frame 301 (5.0 s), image 0
+frame 601 (10.0 s), image 0
+frame 901 (15.0 s), image 0
+frame 1201 (20.0 s), image 0
+1201 frames in 20.01 s = 60.03 fps; vkQueuePresentKHR: min 4.09, mean 16.56, max 16.69 ms; swapchains made again: 0
+PASS
+exit=0
+
+--- 10 s with the swapchain made again every second ---
+surface formats (2): 44 50; present modes (1): 2; extent 1920x1080, images 2..2
+swapchain: 1920x1080, 2 images
+frame 1 (0.0 s), image 0
+swapchain recreated (2 images)
+swapchain recreated (2 images)
+frame 150 (5.0 s), image 1
+frame 257 (10.0 s), image 0
+257 frames in 10.01 s = 25.67 fps; vkQueuePresentKHR: min 3.00, mean 16.53, max 43.40 ms; swapchains made again: 9
+PASS
+exit=0
+
+the Vulkan layer under the Metal plug-in, on this card, without Metal and without the accelerator kext
+the directory: /Users/darren/RedNavi/build/lnx-ref/mesa-bd830ce/build/src/amd/vulkan
+
+rn_vk: device AMD Radeon RX 7600 (RADV NAVI33)
+rn_vk_selftest: 0 of 256 values wrong
+exit=0

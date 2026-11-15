@@ -4005,6 +4005,64 @@ Three things this program had to learn, all of them worth writing down:
   than its second one. The ribbon was not drawn at all until the edges were
   put in order.
 
+### The two layers under the accelerator, on this card (0.0.112, 2026-11-15): the presentment primitive and the layer of the Metal plug-in
+
+The accelerator kext is where this project is going: the window server
+composes the desktop with the GPU when it finds a device that answers as an
+accelerator, and the Metal plug-in is what that device is made of. Neither of
+them can be deployed on this machine (its display is the only one, and a GPU
+that stops takes the screen with it), so the two layers under them are what
+can be checked here. Both had only ever been run on the RX 7800 XT.
+
+**The Vulkan swapchain.** `mesa-bridge/test/vk_swapchain.c` is a plain
+Vulkan 1.1 program that knows nothing about the kext: it creates a headless
+surface, a `VK_KHR_swapchain` on it, acquires an image, renders two cubes
+with 4x MSAA and a depth buffer into it and presents. On this card, through
+the Mesa patch set that maps the headless surface onto the display of the
+card, the swapchain has two images (the two surfaces of the driver that are
+not the one of the system), the extent is the extent of the display, and the
+present mode is FIFO.
+
+On the card: 1201 frames in 20.01 seconds, 60.03 fps, the present waited
+16.56 ms on average and 16.69 ms at the most (the vertical blank of the
+pipe, so the program is paced by the display and not by itself), no frame
+failed and no frame was late. The path of the old swapchain was walked too:
+with the swapchain destroyed and made again every second, nine times in ten
+seconds, no error and no flicker back to the desktop in between. When the
+last swapchain went, the display went back to the surface of the system by
+itself (`held` 0, the address in use the one of the system again).
+
+This is the primitive the M6 plan asked for and the one the Metal plug-in
+needs underneath it: a drawable is a swapchain image, and presenting it is a
+page flip at the vertical blank. It had been read from the sources and run
+on the other card; on this card it had never run.
+
+**The Vulkan layer under the Metal plug-in.** `RedNaviMTL/rn_vk.c` is the
+layer the plug-in uses to reach the GPU: it opens RADV by hand (no Vulkan
+loader), talks to the card through the user client of the probe, and offers
+buffers, images, samplers and compute pipelines. It needs neither Metal nor
+the accelerator kext, so it can be run on its own. `tools/rn_mtl_selftest.c`
+does that and calls the check the plug-in's own test calls: one compute
+dispatch, every value checked.
+
+On the card: the device is `AMD Radeon RX 7600 (RADV NAVI33)`, and 0 of 256
+values are wrong. So the layer the Metal plug-in is made of works on this
+card, on its own, without the accelerator kext.
+
+What this is: the two foundations under the accelerator kext are sound on
+this card. What it is not: nothing of the accelerator itself ran here. The
+accelerator kext reads the geometry of the scanout from the provider of the
+framebuffer (`fb-scanout-phys`, `fb-pitch`, `fb-height`, `fb-timing`), and on
+this card the probe publishes none of those: the live surface is found from
+the registers of the display engine and published as `navi33-live-scanout`
+(the offset, the size, the width, the height and the pitch), and the address
+of the scanout is not published at all. That is the first thing the
+accelerator kext needs on this card, and it is a property of the probe and
+not of the accelerator. It is also the difference between the two cards: the
+RX 7800 XT drives its own framebuffer from `RedNaviFB` at a fixed place in
+the VRAM it chose, while on this card the surface the display scans belongs
+to the system of the day and its place in the VRAM is read, not chosen.
+
 ## What checkpoint 5 does, in order
 
 The order is the one the project's own policy demands
@@ -4166,6 +4224,19 @@ with `NAVI33_RLC_AUTOLOAD_UNSAFE=1`, and the Makefile does not track
 compiler flag changes: a clean rebuild is mandatory.
 
 ## Not verified on hardware
+
+Checkpoint 0.0.112 — the two layers under the accelerator — ran on the card
+(2026-11-15): the Vulkan swapchain presents at 60.03 fps, paced by the
+vertical blank of the pipe, and the layer of the Metal plug-in names the card
+(`AMD Radeon RX 7600 (RADV NAVI33)`) and computes right. What is still read
+from the sources and checked against the shapes of this card rather than
+measured: the mailbox and immediate present modes, the damage regions, a
+swapchain per window (there is one display and one owner), a mode change
+while a swapchain exists, and the swapchain of the Metal plug-in itself
+(the plug-in draws into its own images, not into a swapchain of this
+driver). Nothing of the accelerator kext ran on this card, and the plug-in
+itself did not either: it needs the accelerator kext to be found by the
+window server.
 
 Checkpoint 0.0.110 — the picture on the screen composed by the GPU — ran
 on the card (2026-11-15): the picture of the system is copied into a canvas,
