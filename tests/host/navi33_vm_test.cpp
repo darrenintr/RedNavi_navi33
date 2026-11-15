@@ -89,6 +89,30 @@ int main() {
     assert(pool2.alloc(3, &page2) && page2 == 1); // the page is handed out again
     assert(pool2.used(3) == 1 && pool2.used(2) == 1);
 
+    // The pages a connection has mapped: the count goes up when a mapping
+    // is made and down again when it is taken back, when it is unmapped and
+    // when the connection gives its VMID back (checkpoint 0.0.101).
+    Mapped mapped;
+    assert(mapped.get(1) == 0);
+    mapped.add(1, 16384);                    // 64 MB
+    mapped.add(1, 4096);                     // 16 MB more
+    assert(mapped.get(1) == 20480);
+    mapped.sub(1, 4096);                     // the 16 MB are unmapped
+    assert(mapped.get(1) == 16384);
+    // A count that is taken back twice does not go below zero.
+    mapped.sub(1, 99999);
+    assert(mapped.get(1) == 0);
+    // The counters of the VMIDs are apart.
+    mapped.add(2, 512);
+    assert(mapped.get(1) == 0 && mapped.get(2) == 512);
+    // The connection is gone: it has nothing mapped any more.
+    mapped.clear(2);
+    assert(mapped.get(2) == 0);
+    // A VMID outside the pool of the connections has no count.
+    mapped.add(0, 100);
+    mapped.add(8, 100);
+    assert(mapped.get(0) == 0 && mapped.get(8) == 0);
+
     // The four tables of a VMID are four pages of the pool.
     Tree t1{};
     t1.pdb2 = kPool;

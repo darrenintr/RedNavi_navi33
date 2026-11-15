@@ -152,6 +152,36 @@ constexpr vm_plan::Entry pteSlot(const vm_plan::Pages &p, uint64_t va) {
 // bit 0 set).
 constexpr uint64_t directoryEntry(uint64_t nextTable) { return nextTable | 1ull; }
 
+// The pages a connection has mapped, one counter per VMID. The count
+// goes up when a mapping is made and down again when the mapping is taken
+// back, when it is unmapped and when the connection gives its VMID back, so
+// that it says what the connection has mapped now and not what it has
+// mapped since it started (checkpoint 0.0.101).
+class Mapped {
+public:
+    void add(uint32_t vmid, uint32_t pages) {
+        if (vmid < kFirstVmid || vmid > kLastVmid) return;
+        pages_[vmid] += pages;
+    }
+    // The count never goes below zero: a mapping that is taken back twice
+    // must not turn the count of the connection into a huge number.
+    void sub(uint32_t vmid, uint32_t pages) {
+        if (vmid < kFirstVmid || vmid > kLastVmid) return;
+        pages_[vmid] = pages_[vmid] > pages ? pages_[vmid] - pages : 0;
+    }
+    // The connection is gone: it has nothing mapped any more.
+    void clear(uint32_t vmid) {
+        if (vmid < kFirstVmid || vmid > kLastVmid) return;
+        pages_[vmid] = 0;
+    }
+    uint32_t get(uint32_t vmid) const {
+        if (vmid < kFirstVmid || vmid > kLastVmid) return 0;
+        return pages_[vmid];
+    }
+private:
+    uint32_t pages_[kLastVmid + 1] {0};
+};
+
 // The lease of the VMIDs: seven of them, one per connection, the way the id
 // manager of Linux hands them to the processes.
 class Lease {

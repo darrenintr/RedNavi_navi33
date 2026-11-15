@@ -707,7 +707,7 @@ class RedNaviProbe : public IOService {
     rn_navi33::vm::Pool navi33VmPoolPages;          // the pool of the table pages, shared by the VMIDs
     bool navi33VmEnabled {false};                // the boot-arg rednavi_navi33_vm=1
     bool navi33VmReady {false};                  // the pool is there and the contexts are programmed
-    uint32_t navi33VmMapped {0};                 // the pages a connection has mapped
+    rn_navi33::vm::Mapped navi33VmMapped;      // the pages a connection has mapped, one counter per VMID
     uint32_t navi33VmMapRollbacks {0};           // the mappings that failed and were taken back (checkpoint 0.0.98)
     uint32_t navi33VmMapRollbackPages {0};       // the pages whose entries were taken back
     uint32_t navi33VmMapRollbackTables {0};      // the table pages that went back to the pool (checkpoint 0.0.100)
@@ -4334,6 +4334,7 @@ void RedNaviProbe::navi33VmGive(uint32_t vmid) {
     }
     navi33VmRoot[vmid] = 0;
     navi33VmTakenCount = 0;             // the tree of the connection goes with it
+    navi33VmMapped.clear(vmid);         // the connection has nothing mapped any more
     navi33VmPoolPages.release(vmid);   // the tables of the connection go back to the pool
     navi33VmLease.give(vmid);
     // The VMID is back in the pool and the tree is gone: the telemetry
@@ -4390,7 +4391,7 @@ bool RedNaviProbe::navi33VmMap(uint32_t vmid, int boIdx, uint32_t boPage, uint64
         rn_vram_wr32(&gpu, slot, lower_32_bits(pte));
         rn_vram_wr32(&gpu, slot + 4, upper_32_bits(pte));
     }
-    navi33VmMapped += pages;
+    navi33VmMapped.add(vmid, pages);
     // The TLBs of the VMID have to forget what they held.
     static struct rn_navi33_vm_invalidate_result inv;   // static: the kernel stack is 16 KB
     const bool bound = rn_navi33_vm_bind(&gpu, vmid, navi33VmRoot[vmid], &inv) == 0;
@@ -4399,7 +4400,7 @@ bool RedNaviProbe::navi33VmMap(uint32_t vmid, int boIdx, uint32_t boPage, uint64
         // something the program was not told: the entries go away again, and
         // so do the tables the mapping took (checkpoint 0.0.100).
         navi33VmClearEntries(vmid, vaPage, pages);
-        navi33VmMapped -= pages;
+        navi33VmMapped.sub(vmid, pages);
         const bool acked = navi33VmInvalidate(vmid);
         navi33VmMapRollbacks++;
         navi33VmMapRollbackPages += pages;
@@ -4423,6 +4424,11 @@ void RedNaviProbe::navi33VmUnmap(uint32_t vmid, uint64_t vaPage, uint32_t pages)
     RNLockGuard g(boLock);
     navi33VmClearEntries(vmid, vaPage, pages);
     navi33VmInvalidate(vmid);
+    // The pages the connection has mapped go down again: the count is what
+    // it has mapped now and not what it has mapped since it started
+    // (checkpoint 0.0.101).
+    navi33VmMapped.sub(vmid, pages);
+    publishNavi33Vm();
 }
 
 // The entries of a range of pages in the tree of a VMID go away. The caller
@@ -4487,7 +4493,7 @@ void RedNaviProbe::publishNavi33Vm() {
         static_cast<uint32_t>(navi33VmPool),
         static_cast<uint32_t>(navi33CpuVisible),
         navi33VmLease.used(), navi33VmLastVmid,
-        static_cast<uint32_t>(navi33VmLastRoot), navi33VmAckOk, navi33VmMapped,
+        static_cast<uint32_t>(navi33VmLastRoot), navi33VmAckOk, navi33VmMapped.get(navi33VmLastVmid),
         navi33VmFail, navi33NativeReady ? 1u : 0u,
         navi33VmPoolPages.used(navi33VmLastVmid), navi33VmPoolPages.free(),
         navi33VmMapRollbacks, navi33VmMapRollbackPages,
