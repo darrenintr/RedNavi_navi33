@@ -3646,6 +3646,55 @@ bridge answered it without a word.
 What is still missing is the same as before: the swap chain and the
 presentation, which need the framebuffer kext.
 
+### The display state of this card (0.0.104, 2026-11-15): the pipe the display is scanned out on
+
+The graphics path of the two sections above renders into memory the program
+owns. To get a picture onto the screen, the driver has to know where the
+display scans out and what that picture looks like. Nothing had read the
+display engine of this card: the display belongs to the driver of the system
+(the RX 7600 is the main display of this machine and the system profiler says
+no kext is loaded for it), and this driver is a probe.
+
+The stage reads the twelve registers of the primary pipe and writes nothing.
+It is behind `rednavi_navi33_dcn_state=<ms>`, because reading the registers of
+a pipe that is not clocked can hang the machine (the reason the register list
+of the display engine is only read on Linux), and the operator picks the
+moment: the boot of 0.0.104 read them 45 s after the boot stage, long after
+the display of the system was up.
+
+What the card said (the boot of 0.0.104, 2026-11-15 18:16:35, sha256
+64f9b2d68604990be182843c4906813fc2696a842d6bd1c66ede52ebd88e655f, UUID
+F89A2C85-C626-356A-807F-A2E42673D9A8):
+
+* the display engine of this card is DCN **3.2.1**: the version in the IP
+  discovery table of the card (the block with the hardware id 271, major 3,
+  minor 2, revision 1), the segment at 0x34c0 dwords in the register BAR
+  (BAR5, 1 MB). The offset list of the snapshot comes from the same version.
+* the pipe is live: the OTG is enabled, its clock is on, the frame counter
+  went from 0x1023 to 0x1024 in 20 ms, no update is locked and no flip is
+  pending.
+* the picture is the plain one: 1920x1080, a pitch of 1920 pixels, the
+  format 8 (XRGB8888), no swizzle, no rotation, no DCC and no TMZ. That is
+  the layout the flip planner of `RedNavi/navi33_dcn321.h` accepts, and the
+  planner itself was not run: it never authorizes a write.
+* the surface is at the MC address **0x8000000000**, the start of the VRAM
+  aperture: the driver of the system put its scanout surface at the very
+  beginning of the VRAM of the card.
+
+So the display of this machine is a 1920x1080 XRGB8888 surface in the VRAM of
+the card, and this driver now knows where it is. What it does not own is that
+surface: it belongs to the driver of the system, and the ledger of the VRAM of
+this driver starts 202 MiB into the VRAM. The next rung has to choose between
+two things, and the header says which one is safe: writing into the surface of
+the system is a race with its driver, and the flip planner refuses to plan a
+flip on a card that is the only display without a recovery path of its own.
+
+The rest of the boot is the boot of 0.0.101: the bridge test passes,
+`vk_dispatch` passes with 1 and 64 groups, `vk_draw` passes, the scene passes,
+and the fault of the second memory hub is **zero** at the start of the boot —
+the fault of the display side of 0.0.96 did not come this time, which is what
+the control boot of 0.0.80 already said about it.
+
 ## What checkpoint 5 does, in order
 
 The order is the one the project's own policy demands
