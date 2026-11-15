@@ -3226,6 +3226,104 @@ times in a row and the pages of the GART window come back every time
 (`free_pages` 0x1fd47 after each of them), `vk_dispatch` passes with 1 and
 64 groups, and the stress test of the bridge passes in every mode.
 
+### What 0.0.99 does about it: a buffer of VRAM that is refused says why
+
+The allocator of the buffers of VRAM refuses a request in several places,
+and all of them answered with the same -1: the card is not in its native
+state, the table of the buffers is full, the size is not allowed, the window
+the CPU reaches is not there, the pool of VRAM has no room for the request,
+the sub-range of the window has no memory descriptor, or the mapping of that
+sub-range does not come. A program that got no buffer could not tell which
+of them it was, and the driver kept no trace of it either.
+
+0.0.99 gives every one of those steps a number and counts them. The
+property `vram-bo` says how many buffers of VRAM were made (`ok`), how
+many were refused (`fail_total`), why the last one was refused
+(`last_reason`), how big that request was (`last_size`, in bytes) and how
+much room the pool had at that moment (`last_largest_mib`, the largest run
+of free pages, and `last_free_mib`, the free pages of the pool). Every
+reason has its own counter: `fail_not_live`, `fail_no_slot`,
+`fail_bad_size`, `fail_no_aperture`, `fail_pool_full`,
+`fail_vis_pool_full`, `fail_no_descriptor` and `fail_no_mapping`.
+
+    1  the card is not in its native state
+    2  the table of the buffers is full
+    3  the size is zero or above the limit
+    4  a visible buffer with no window to reach it
+    5  the pool of device-local VRAM has no room
+    6  the pool of CPU-visible VRAM has no room
+    7  the sub-range of the window has no descriptor
+    8  the sub-range of the window could not be mapped
+
+The property is written when a request is refused, every 64th buffer that
+was made, and once when the native path comes up, so that it is there from
+the boot. The numbers of the pool are in MiB, because the pool of local
+VRAM is larger than 32 bits of bytes. The counters of the refusals are
+exact; the counter of the buffers that were made is the one of the last
+write of the property.
+
+One of the reasons cannot be reached from a program: the user client
+refuses a size that is zero or above the limit before the driver sees it,
+so the counter of the reason 3 stays at zero. It is the guard of the
+allocator itself.
+
+The program `tools/native_boot/navi33_uc_vram_bo.c` is the test of it. It
+takes a small visible buffer, maps it into the program and reads it back
+through BAR0, and then asks for a visible buffer that is bigger than the
+largest range of the pool, which must be refused with the reason 6. The
+second half does the same with the pool of device-local VRAM: the buffers
+of 1 GiB fill the range of that pool, the one that does not fit is refused
+with the reason 5, and the pool has to be whole again when the buffers are
+given back.
+
+### What the thirty-ninth rnsmu=5 boot showed (0.0.99, 2026-11-15): a buffer of VRAM that is refused says why
+
+The boot of 0.0.99 (2026-11-15 17:08:51, sha256
+d90a230859dfe08c2b183f0a2eb1dcda1d917df9d7ef689336207338a7127f00, UUID
+97C30BDC-7B8C-3848-8C87-B20772AB404B) answers the question of the rung with
+the program that brings the refusals about
+(`tools/native_boot/navi33_uc_vram_bo.c`). Right after the boot, before
+anything else had run:
+
+    before: ok 0, refusals 0, last reason 0
+    visible buffer: handle 1, placement 2, size 1048576
+    the CPU wrote 0x600dc0de and reads 0x600dc0de
+    a visible buffer of 220 MiB: 0xe00002be
+    after: ok 1, refusals 1, last reason 6, last size 230686720, largest free 201 MiB, free 227 MiB
+    refused for the visible pool: 1
+
+The property is there from the boot, with its counters at zero, because the
+native path publishes it when it comes up. The visible buffer of 1 MiB is
+made and it is in the visible VRAM (placement 2), and the CPU reaches it:
+it writes 0x600dc0de into it and reads the same word back, over the
+aperture of BAR0 and write-combined. The request of 220 MiB is refused
+(kIOReturnNoResources) and the property says why: reason 6, the pool of
+CPU-visible VRAM has no room. The numbers agree with the plan of the pool:
+the request was 230686720 bytes, the largest run of free pages was 201 MiB
+(the first range of the pool, at 0x07ea000) and the whole pool had 227 MiB
+free. The allocator does not split a request, so a buffer has to fit in one
+range, and 220 MiB fits in neither of the two ranges of this card.
+
+The second half of the program ran after the tests of the bridge and of
+RADV, which is why the counters before it are higher:
+
+    the pools: device-local 7919 MiB free, visible 227 MiB free
+    a device-local buffer of 1 GiB: refused with 0xe00002be after 7 of them
+    after: ok 19, refusals 4, last reason 5, last size 1073741824, largest free 751 MiB, free 751 MiB
+    the pools after the buffers are given back: device-local 7919 MiB free, visible 227 MiB free
+
+Seven buffers of 1 GiB fit into the range of 7919 MiB and the eighth does
+not: the reason is 5 this time, the pool of device-local VRAM, the size of
+the request is 1073741824 and the room that was left is 751 MiB. When the
+buffers are given back, both pools are whole again (7919 MiB and 227 MiB).
+
+The rest of the boot is the boot of 0.0.98 and 0.0.97: the bridge test
+passes three times in a row and the pages of the GART window come back every
+time (`free_pages` 0x1fd47), `vk_dispatch` passes with 1 and 64 groups, and
+the stress test of the bridge passes in every mode. The fault of the second
+memory hub latched again at 0x933 and 0x5010, the same fault of the display
+engine as in 0.0.96.
+
 ### Why the bridge cannot run yet, and what that says about this rung
 
 The path a Vulkan program takes on this card is the one of M4 and M5: the bridge
@@ -3417,6 +3515,17 @@ then owned queue memory, then the doorbell, then a GPU-produced fence.
   owns (the pool of the table pages of the user VMIDs, the two probe pages
   and the page table of the GART).
 
+* `vram-bo`: why the buffers of VRAM are refused (checkpoint 0.0.99):
+  `ok` the buffers of VRAM that were made, `fail_total` the ones that were
+  refused, `last_reason` why the last one was refused, `last_size` how big
+  that request was (in bytes), `last_largest_mib` the largest run of free
+  pages of the pool at that moment and `last_free_mib` the free pages of
+  the pool. Every reason has its own counter: `fail_not_live`,
+  `fail_no_slot`, `fail_bad_size`, `fail_no_aperture`, `fail_pool_full`,
+  `fail_vis_pool_full`, `fail_no_descriptor` and `fail_no_mapping`. The
+  property is written when a request is refused, every 64th buffer that was
+  made, and when the native path comes up.
+
 `AUTOLOAD_RLC` starts hardware. It is compiled out unless the build is made
 with `NAVI33_RLC_AUTOLOAD_UNSAFE=1`, and the Makefile does not track
 compiler flag changes: a clean rebuild is mandatory.
@@ -3514,6 +3623,17 @@ the pages are given back is what makes it safe to hand them to another
 buffer. What this changes for a program, and is measured here, is that the
 address of a buffer in the window may be given to another buffer after the
 first one is freed; it was never given out twice before.
+
+Checkpoint 0.0.99 — the reasons of a refused buffer of VRAM — ran on the
+card (2026-11-15): the property is there from the boot, the visible branch
+makes a buffer that the CPU reads back through BAR0, a request that does
+not fit in a range of the pool of visible VRAM is refused with the reason of
+that pool (`fail_vis_pool_full`), the same happens with the pool of
+device-local VRAM (`fail_pool_full`), and both pools are whole again when
+the buffers are given back. What was not seen on the card: the reasons a
+program cannot bring about here (no window, no descriptor, a mapping that
+does not come, the table of the buffers full) and the reason of a size that
+is not allowed, which the user client refuses before the driver sees it.
 
 The graphics queue of checkpoint 0.0.80 has run on the card: the MES mapped
 it, the queue is active, the clear state went out and the three self tests
