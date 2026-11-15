@@ -710,6 +710,20 @@ class RedNaviProbe : public IOService {
     uint32_t navi33VmMapped {0};                 // the pages a connection has mapped
     uint32_t navi33VmMapRollbacks {0};           // the mappings that failed and were taken back (checkpoint 0.0.98)
     uint32_t navi33VmMapRollbackPages {0};       // the pages whose entries were taken back
+    uint32_t navi33VmMapRollbackTables {0};      // the table pages that went back to the pool (checkpoint 0.0.100)
+    uint32_t navi33VmMapRollbackTablesHeld {0};  // the table pages that stayed: the firmware did not acknowledge the invalidation
+    // The tables that a mapping takes from the pool, with the entry that
+    // points at them. A mapping that fails gives them back (checkpoint
+    // 0.0.100), in the reverse order of the creation, so that a table goes
+    // back after the tables below it. A mapping of 1 GiB needs 512 page
+    // tables of 2 MB and the directories above them.
+    struct VmTableRef {
+        uint64_t parentSlot;   // the entry of the parent that points at the table
+        uint32_t page;         // the page of the table in the pool
+    };
+    static constexpr uint32_t kVmTableRefMax = 520u;
+    VmTableRef navi33VmTaken[kVmTableRefMax];
+    uint32_t navi33VmTakenCount {0};
     uint32_t navi33VmLastVmid {0};                // the VMID of the last connection that took one
     uint64_t navi33VmLastRoot {0};                // and the root of its tree
     uint32_t navi33VmAckOk {0};                   // did the firmware acknowledge the invalidation of the tree
@@ -772,8 +786,9 @@ class RedNaviProbe : public IOService {
     void navi33VmUnmap(uint32_t vmid, uint64_t vaPage, uint32_t pages);
     // The entries of a range of pages in the tree of a VMID go away, and the TLBs of the VMID forget them. The caller holds the lock.
     void navi33VmClearEntries(uint32_t vmid, uint64_t vaPage, uint32_t pages);
-    void navi33VmInvalidate(uint32_t vmid);
-    uint64_t navi33VmPageAlloc(uint32_t vmid);    // a zeroed page of the pool of a VMID, 0 when the pool is empty
+    bool navi33VmInvalidate(uint32_t vmid);   // forgets what the TLBs held; false when the firmware did not take the request
+    uint64_t navi33VmPageAlloc(uint32_t vmid, uint32_t *pageIndex = nullptr);    // a zeroed page of the pool of a VMID, 0 when the pool is empty
+    void navi33VmGiveTables(uint32_t vmid);   // the tables that a mapping took go back to the pool (checkpoint 0.0.100)
     bool navi33VmPtb(uint32_t vmid, uint64_t vaPage, bool create, uint64_t *ptbOff);
     IOLock *queueLock {nullptr};                   // sequence numbers, submits and resets of the compute queue, in that order
     uint32_t queueResets {0};
@@ -4221,10 +4236,11 @@ void RedNaviProbe::vmUnmap(int vmid, uint64_t vaPage, uint32_t pages) {
 // contents over a warm reboot. The pages are written through the index and
 // data registers of the memory hub, the path the IP discovery table is read
 // through at every boot and the path the SDMA test writes through.
-uint64_t RedNaviProbe::navi33VmPageAlloc(uint32_t vmid) {
+uint64_t RedNaviProbe::navi33VmPageAlloc(uint32_t vmid, uint32_t *pageIndex) {
     if (vmid < rn_navi33::vm::kFirstVmid || vmid > rn_navi33::vm::kLastVmid) return 0;
     uint32_t page = 0;
     if (!navi33VmPoolPages.alloc(vmid, &page)) return 0;   // the pool is empty
+    if (pageIndex) *pageIndex = page;
     const uint64_t off = navi33VmPool + static_cast<uint64_t>(page) * 4096ull;
     for (uint32_t o = 0; o < 4096; o += 4) rn_vram_wr32(&gpu, off + o, 0);
     return off;
@@ -4244,11 +4260,19 @@ bool RedNaviProbe::navi33VmPtb(uint32_t vmid, uint64_t vaPage, bool create, uint
         uint64_t entry = rnRd64(&gpu, slot);
         if (!(entry & 1)) {
             if (!create) return false;
-            const uint64_t next = navi33VmPageAlloc(vmid);
+            uint32_t pageIndex = 0;
+            const uint64_t next = navi33VmPageAlloc(vmid, &pageIndex);
             if (!next) return false;
             entry = rn_navi33::vm::directoryEntry(next);
             rn_vram_wr32(&gpu, slot, lower_32_bits(entry));
             rn_vram_wr32(&gpu, slot + 4, upper_32_bits(entry));
+            // The table is remembered: a mapping that fails gives it back
+            // (checkpoint 0.0.100).
+            if (navi33VmTakenCount < kVmTableRefMax) {
+                navi33VmTaken[navi33VmTakenCount].parentSlot = slot;
+                navi33VmTaken[navi33VmTakenCount].page = pageIndex;
+                navi33VmTakenCount++;
+            }
         }
         table = entry & 0x0000FFFFFFFFF000ull;
     }
@@ -4309,6 +4333,7 @@ void RedNaviProbe::navi33VmGive(uint32_t vmid) {
         rn_navi33_vm_bind(&gpu, vmid, 0, &inv);
     }
     navi33VmRoot[vmid] = 0;
+    navi33VmTakenCount = 0;             // the tree of the connection goes with it
     navi33VmPoolPages.release(vmid);   // the tables of the connection go back to the pool
     navi33VmLease.give(vmid);
     // The VMID is back in the pool and the tree is gone: the telemetry
@@ -4330,19 +4355,32 @@ bool RedNaviProbe::navi33VmMap(uint32_t vmid, int boIdx, uint32_t boPage, uint64
     // address). A buffer of host memory holds the bus address of its page.
     const bool vram = b.dom != 0;
     if ((!vram && !b.bus) || !pages || boPage + pages > b.size / 4096) return false;
+    // The tables that this mapping takes are remembered, so that a
+    // failure can give them back (checkpoint 0.0.100).
+    navi33VmTakenCount = 0;
     for (uint32_t i = 0; i < pages; i++) {
         uint64_t ptb = 0;
         if (!navi33VmPtb(vmid, vaPage + i, true, &ptb)) {
             // The mapping failed in the middle of the range: the entries that
             // were written go away again. A page the program never got must
             // not stay reachable, and a buffer that is freed later must not
-            // stay reachable either (checkpoint 0.0.98). The tables of the
-            // tree stay: they are the structure of the VMID and they go back
-            // to the pool with it.
+            // stay reachable either (checkpoint 0.0.98). The tables that the
+            // mapping took go back to the pool as well, the way Linux gives
+            // the tables of a mapping that failed back (checkpoint 0.0.100):
+            // a connection that ran out of tables must not be dead after
+            // that.
             navi33VmClearEntries(vmid, vaPage, i);
-            navi33VmInvalidate(vmid);
+            const bool acked = navi33VmInvalidate(vmid);
             navi33VmMapRollbacks++;
             navi33VmMapRollbackPages += i;
+            if (acked) {
+                navi33VmGiveTables(vmid);
+            } else {
+                // The hardware may still hold a translation of the tables:
+                // they stay in the pool of the VMID.
+                navi33VmMapRollbackTablesHeld += navi33VmTakenCount;
+                navi33VmTakenCount = 0;
+            }
             publishNavi33Vm();
             return false;
         }
@@ -4358,12 +4396,19 @@ bool RedNaviProbe::navi33VmMap(uint32_t vmid, int boIdx, uint32_t boPage, uint64
     const bool bound = rn_navi33_vm_bind(&gpu, vmid, navi33VmRoot[vmid], &inv) == 0;
     if (!bound) {
         // The firmware did not take the invalidation, so the tree says
-        // something the program was not told: the entries go away again.
+        // something the program was not told: the entries go away again, and
+        // so do the tables the mapping took (checkpoint 0.0.100).
         navi33VmClearEntries(vmid, vaPage, pages);
         navi33VmMapped -= pages;
-        navi33VmInvalidate(vmid);
+        const bool acked = navi33VmInvalidate(vmid);
         navi33VmMapRollbacks++;
         navi33VmMapRollbackPages += pages;
+        if (acked) {
+            navi33VmGiveTables(vmid);
+        } else {
+            navi33VmMapRollbackTablesHeld += navi33VmTakenCount;
+            navi33VmTakenCount = 0;
+        }
         publishNavi33Vm();
         return false;
     }
@@ -4394,10 +4439,38 @@ void RedNaviProbe::navi33VmClearEntries(uint32_t vmid, uint64_t vaPage, uint32_t
 
 // The TLBs of a VMID forget what they held: the context of the VMID is
 // pointed at its tree again and the firmware is asked to invalidate it. The
-// caller holds the lock.
-void RedNaviProbe::navi33VmInvalidate(uint32_t vmid) {
+// caller holds the lock. The answer says whether the firmware took it: the
+// tables of a mapping that failed may only go back to the pool when it did,
+// because a translation of a table that is given to another buffer would
+// translate to the wrong place (checkpoint 0.0.100). Both hubs have to have
+// forgotten it: the command processor reaches memory through the second one.
+bool RedNaviProbe::navi33VmInvalidate(uint32_t vmid) {
     static struct rn_navi33_vm_invalidate_result inv;   // static: the kernel stack is 16 KB
     rn_navi33_vm_bind(&gpu, vmid, navi33VmRoot[vmid], &inv);
+    // The state of the second memory hub is only read for a VMID of a
+    // connection: the register of a context is addressed by the number of
+    // the VMID, and a VMID of zero would address a register that is not
+    // there.
+    if (vmid < rn_navi33::vm::kFirstVmid || vmid > rn_navi33::vm::kLastVmid) return false;
+    u32 mmhub[15] = {0};
+    rn_mmhub_vm_state(&gpu, vmid, mmhub);
+    return inv.ackOk != 0 && mmhub[10] != 0;
+}
+
+// The tables that a mapping took go back to the pool: the entry of the
+// parent goes away first, so that the tree does not point at a page that
+// belongs to somebody else now, and the tables below a table go back before
+// it. The caller holds the lock, and the firmware has to have taken the
+// invalidation of the VMID before this is called.
+void RedNaviProbe::navi33VmGiveTables(uint32_t vmid) {
+    for (uint32_t i = navi33VmTakenCount; i > 0; i--) {
+        const VmTableRef &t = navi33VmTaken[i - 1];
+        rn_vram_wr32(&gpu, t.parentSlot, 0);
+        rn_vram_wr32(&gpu, t.parentSlot + 4, 0);
+        if (navi33VmPoolPages.releasePage(vmid, t.page)) navi33VmMapRollbackTables++;
+        else navi33VmMapRollbackTablesHeld++;
+    }
+    navi33VmTakenCount = 0;
 }
 
 // What the VM of the card says: the pool of the table pages, the VMID of the
@@ -4407,7 +4480,8 @@ void RedNaviProbe::publishNavi33Vm() {
     const char *const n[] = {"enabled", "ready", "pool", "visible", "vmid_used",
                              "vmid", "root", "ack_ok", "mapped", "fail",
                              "native_ready", "pool_used", "pool_free",
-                             "map_rollbacks", "map_rollback_pages"};
+                             "map_rollbacks", "map_rollback_pages",
+                             "map_rollback_tables", "map_rollback_tables_held"};
     const uint32_t v[] = {
         navi33VmEnabled ? 1u : 0u, navi33VmReady ? 1u : 0u,
         static_cast<uint32_t>(navi33VmPool),
@@ -4416,7 +4490,8 @@ void RedNaviProbe::publishNavi33Vm() {
         static_cast<uint32_t>(navi33VmLastRoot), navi33VmAckOk, navi33VmMapped,
         navi33VmFail, navi33NativeReady ? 1u : 0u,
         navi33VmPoolPages.used(navi33VmLastVmid), navi33VmPoolPages.free(),
-        navi33VmMapRollbacks, navi33VmMapRollbackPages};
+        navi33VmMapRollbacks, navi33VmMapRollbackPages,
+        navi33VmMapRollbackTables, navi33VmMapRollbackTablesHeld};
     rnPublish(this, "navi33-vm", n, v, sizeof(v) / sizeof(v[0]));
     publishNavi33MmhubVm();
 }

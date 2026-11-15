@@ -75,6 +75,20 @@ int main() {
     assert(pool.free() == 0);
     assert(!pool.alloc(3, &page));
 
+    // One page of a VMID goes back to the pool when the table it held is not
+    // in the tree any more (checkpoint 0.0.100): a mapping that failed must
+    // not take the tables of the pool with it.
+    Pool pool2;
+    uint32_t page2 = 0;
+    assert(pool2.alloc(2, &page2) && page2 == 0);
+    assert(pool2.alloc(2, &page2) && page2 == 1);
+    assert(!pool2.releasePage(1, 0));            // another VMID does not own it
+    assert(!pool2.releasePage(2, kPoolPages));   // no such page
+    assert(pool2.releasePage(2, 1));
+    assert(pool2.free() == kPoolPages - 1 && pool2.used(2) == 1);
+    assert(pool2.alloc(3, &page2) && page2 == 1); // the page is handed out again
+    assert(pool2.used(3) == 1 && pool2.used(2) == 1);
+
     // The four tables of a VMID are four pages of the pool.
     Tree t1{};
     t1.pdb2 = kPool;

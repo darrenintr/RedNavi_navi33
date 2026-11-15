@@ -83,6 +83,15 @@ public:
         }
         return false;
     }
+    // One page of the VMID goes back to the pool: the table it held is not
+    // in the tree any more (checkpoint 0.0.100). Only the VMID that owns the
+    // page may give it back.
+    bool releasePage(uint32_t vmid, uint32_t page) {
+        if (vmid < kFirstVmid || vmid > kLastVmid || page >= kPoolPages) return false;
+        if (owner_[page] != static_cast<uint8_t>(vmid + 1)) return false;
+        owner_[page] = 0;
+        return true;
+    }
     // The pages of the VMID go back to the pool: the connection is gone and
     // its tree with it.
     void release(uint32_t vmid) {
