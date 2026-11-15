@@ -25,6 +25,11 @@
 // visible buffer that is bigger than the largest range of the pool, which
 // must be refused with the reason 6.
 //
+// The second half does the same with the pool of device-local VRAM: the
+// buffers of 1 GiB fill the range of the pool (7919 MiB on this card), the
+// one that does not fit is refused with the reason 5, and the pool has to
+// be whole again when the buffers are given back.
+//
 //     clang -O1 -mmacosx-version-min=12 -framework IOKit -framework CoreFoundation \
 //         tools/native_boot/navi33_uc_vram_bo.c -o build/navi33_uc_vram_bo
 //     ./build/navi33_uc_vram_bo
@@ -42,6 +47,7 @@
 
 #define SMALL_BUFFER  (1ull << 20)        // a visible buffer of 1 MiB: it fits in any range
 #define TOO_LARGE     (220ull << 20)      // bigger than the largest range of the pool of this card (201 MiB)
+#define DEV_BUFFER    (1ull << 30)        // a device-local buffer of 1 GiB: the largest one the driver takes
 #define PATTERN       0x600dc0deu         // the value the buffer is written with and read back with
 
 static io_connect_t gConn;
@@ -65,6 +71,7 @@ struct BoState {
     uint32_t lastLargest;
     uint32_t lastFree;
     uint32_t failVisPoolFull;
+    uint32_t failPoolFull;
 };
 
 static int dictNumber(CFDictionaryRef d, CFStringRef key, uint32_t *out)
@@ -76,6 +83,20 @@ static int dictNumber(CFDictionaryRef d, CFStringRef key, uint32_t *out)
     if (!CFNumberGetValue(n, kCFNumberSInt64Type, &v))
         return 0;
     *out = (uint32_t)v;
+    return 1;
+}
+
+// What is left of the two pools of VRAM.
+static int readVramFree(uint64_t *devFree, uint64_t *visFree)
+{
+    struct rn_uc_info info;
+    memset(&info, 0, sizeof(info));
+    size_t size = sizeof(info);
+    kern_return_t kr = IOConnectCallStructMethod(gConn, RN_UC_INFO, NULL, 0, &info, &size);
+    if (kr != KERN_SUCCESS)
+        return 0;
+    *devFree = info.vram_free;
+    *visFree = info.vram_vis_free;
     return 1;
 }
 
@@ -97,7 +118,8 @@ static int readBoState(struct BoState *s)
              dictNumber(d, CFSTR("last_size"), &s->lastSize) &&
              dictNumber(d, CFSTR("last_largest_mib"), &s->lastLargest) &&
              dictNumber(d, CFSTR("last_free_mib"), &s->lastFree) &&
-             dictNumber(d, CFSTR("fail_vis_pool_full"), &s->failVisPoolFull);
+             dictNumber(d, CFSTR("fail_vis_pool_full"), &s->failVisPoolFull) &&
+             dictNumber(d, CFSTR("fail_pool_full"), &s->failPoolFull);
     }
     CFRelease(prop);
     return ok;
@@ -108,12 +130,15 @@ int main(void)
     if (!openClient())
         return 1;
 
+    // The property is written when a buffer is refused, so on a boot where
+    // nothing has been refused yet it is not there: the counters before are
+    // then zero.
     struct BoState before;
-    if (!readBoState(&before)) {
-        printf("no vram-bo property\n");
-        return 1;
-    }
-    printf("before: ok %u, refusals %u, last reason %u\n", before.ok, before.failTotal, before.lastReason);
+    memset(&before, 0, sizeof(before));
+    if (!readBoState(&before))
+        printf("before: no vram-bo property yet (nothing has been refused)\n");
+    else
+        printf("before: ok %u, refusals %u, last reason %u\n", before.ok, before.failTotal, before.lastReason);
 
     // A small visible buffer must work.
     struct rn_uc_bo_create in = {SMALL_BUFFER, RN_BO_VRAM_VISIBLE, 0};
@@ -166,7 +191,11 @@ int main(void)
            after.ok, after.failTotal, after.lastReason, after.lastSize, after.lastLargest, after.lastFree);
     printf("refused for the visible pool: %u\n", after.failVisPoolFull);
 
-    if (after.ok != before.ok + 1) {
+    // The counters of the refusals are exact (a refusal writes the
+    // property at once), but the counter of the buffers that were made is
+    // the one of the last write of the property: it has to have grown, not
+    // to have grown by one.
+    if (after.ok < before.ok + 1) {
         printf("the buffer that was made was not counted\n");
         return 1;
     }
@@ -182,6 +211,72 @@ int main(void)
         printf("the size of the request was not kept\n");
         return 1;
     }
-    printf("PASS: the visible buffer that does not fit says why\n");
+    // The device-local pool: the buffers of 1 GiB fill the range of the pool
+    // of this card, and the one that does not fit is refused with the reason
+    // of that pool.
+    uint64_t devFree0 = 0, visFree0 = 0;
+    if (!readVramFree(&devFree0, &visFree0)) {
+        printf("no RN_UC_INFO\n");
+        return 1;
+    }
+    printf("the pools: device-local %llu MiB free, visible %llu MiB free\n",
+           (unsigned long long)(devFree0 >> 20), (unsigned long long)(visFree0 >> 20));
+
+    struct BoState beforeDev;
+    memset(&beforeDev, 0, sizeof(beforeDev));
+    readBoState(&beforeDev);
+
+    uint32_t handles[16];
+    uint32_t held = 0;
+    int refused = 0;
+    for (int i = 0; i < 12; i++) {
+        struct rn_uc_bo_create dev = {DEV_BUFFER, RN_BO_VRAM, 0};
+        struct rn_uc_bo_info devBo;
+        size_t devSize = sizeof(devBo);
+        kern_return_t r = IOConnectCallStructMethod(gConn, RN_UC_BO_CREATE, &dev, sizeof(dev), &devBo, &devSize);
+        if (r != KERN_SUCCESS) {
+            printf("a device-local buffer of 1 GiB: refused with 0x%x after %u of them\n", r, held);
+            refused = 1;
+            break;
+        }
+        handles[held++] = devBo.handle;
+    }
+    if (!refused) {
+        printf("the pool of local VRAM took twelve buffers of 1 GiB\n");
+        return 1;
+    }
+
+    struct BoState afterDev;
+    if (!readBoState(&afterDev)) {
+        printf("no vram-bo property\n");
+        return 1;
+    }
+    printf("after: ok %u, refusals %u, last reason %u, last size %u, largest free %u MiB, free %u MiB\n",
+           afterDev.ok, afterDev.failTotal, afterDev.lastReason, afterDev.lastSize,
+           afterDev.lastLargest, afterDev.lastFree);
+    if (afterDev.lastReason != 5) {
+        printf("the refusal was not the pool of device-local VRAM\n");
+        return 1;
+    }
+    if (afterDev.failPoolFull != beforeDev.failPoolFull + 1) {
+        printf("the refusal of the device-local pool was not counted\n");
+        return 1;
+    }
+
+    // The pool has to be whole again when the buffers are given back.
+    for (uint32_t i = 0; i < held; i++) {
+        struct rn_uc_bo_free f = {handles[i], 0};
+        IOConnectCallStructMethod(gConn, RN_UC_BO_FREE, &f, sizeof(f), NULL, NULL);
+    }
+    uint64_t devFree1 = 0, visFree1 = 0;
+    readVramFree(&devFree1, &visFree1);
+    printf("the pools after the buffers are given back: device-local %llu MiB free, visible %llu MiB free\n",
+           (unsigned long long)(devFree1 >> 20), (unsigned long long)(visFree1 >> 20));
+    if (devFree1 != devFree0) {
+        printf("the pool of local VRAM did not come back whole\n");
+        return 1;
+    }
+
+    printf("PASS: the buffers that do not fit say why\n");
     return 0;
 }

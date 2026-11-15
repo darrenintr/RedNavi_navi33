@@ -10916,6 +10916,8 @@ bool RedNaviProbe::start(IOService *provider) {
                         publishNavi33VisiblePool();
                     }
                     publishNavi33VramPool();
+                    // The counters of the buffers of VRAM, so that the property is there from the boot and not only after a refusal (checkpoint 0.0.99).
+                    publishVramBo();
                     // The interrupt owner of the compute queue (checkpoint 0.0.74). The card raises the end-of-pipe interrupt of the
                     // compute pipe when the queue has finished a job; the driver owns that interrupt only when the boot asked for it.
                     setupNavi33IrqOwner();
