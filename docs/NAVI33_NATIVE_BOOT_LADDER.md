@@ -2751,6 +2751,48 @@ the swap chain and the presentation, the memory in local VRAM (every
 buffer is host memory), and the fault status of the MMHUB is never
 cleared, the way Linux clears it when it handles a fault.
 
+### What 0.0.95 does about it: the CPU-visible VRAM of the card
+
+The bridge offers RADV a memory type that is device local and host
+visible, and on this card that heap was empty. The driver had no pool of
+visible VRAM: `createVramBo` refused a visible buffer on the Navi 33
+("the window the CPU reaches holds the console, the images of the
+firmware and the tables of the driver, and no part of it has been
+measured to be free"), so every buffer of a program ended up in host
+memory.
+
+0.0.95 measures that window and builds the pool out of what is left.
+
+The CPU reaches the first 256 MiB of the VRAM through BAR0. Three owners
+live in that window, and all three are measured in the boot:
+
+* the boot console of the card: the first thing BAR0 shows is the console
+  (`console_offset_lo` 0), and it is as large as the mode needs
+  (0x7e9080 bytes at the mode of this card);
+* the TMR of the GPU: the region the firmware uses as its scratch memory,
+  which the driver carves out of the window (0x0d100000, 19 MiB);
+* the tables of the driver: the pool of the trees of the user VMIDs, the
+  table of the GART and the two probe pages, at the end of the window
+  (0x0fdfe000, 2 MiB).
+
+What is left between them is the pool: 227 MiB in two ranges on this card
+(0x07ea000 for 201 MiB and 0x0e400000 for 25 MiB). The plan refuses when
+one of the owners of the window was not measured, because the window is
+handed out only when the whole of it is accounted for; a range that ends
+in the middle of a page takes that page with it, so the console keeps the
+page it ends in.
+
+A buffer of a visible range is mapped into the address space of the
+connection the way the other buffers are (the offset of the buffer in the
+VRAM, the way a local page takes its offset), and the CPU reaches it
+through the aperture of BAR0, write-combined, the way the other card does
+it. The driver already knew how to give such a buffer to a user program
+(`clientMemoryForType` returns the descriptor of the buffer and the
+write-combined option); what was missing was the pool behind it.
+
+The state of the pool is published as `navi33-visible-pool`: the ranges
+it hands out, their sizes, and why there is none when there is none.
+
 ### Why the bridge cannot run yet, and what that says about this rung
 
 The path a Vulkan program takes on this card is the one of M4 and M5: the bridge
@@ -2968,6 +3010,12 @@ the bridge passes in every mode, so the pool of 256 pages holds the tables
 of the connections at once. The invalidation of the second memory hub is
 measured as well (the request in the register of the hub, the acknowledge
 with the bit of the VMID, the api status of the frame).
+
+Checkpoint 0.0.95 — the pool of CPU-visible VRAM — has not run on the card
+yet. What is checked offline is the plan (the owners of the window the
+CPU reaches, the gaps between them and the refusals when an owner was
+not measured) and the arithmetic of the sizes, against the owners measured
+in the boot of 2026-11-15.
 
 What is still read from the Linux sources and checked against the shapes
 of this card rather than measured: the graphics path of the queue of the
