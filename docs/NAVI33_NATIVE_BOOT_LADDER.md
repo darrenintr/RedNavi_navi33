@@ -3602,6 +3602,50 @@ framebuffer kext, which is not on this machine (only the probe kext
 `org.rednavi.Navi33P4` is loaded), and the display engine of this card is not
 the one of the other card.
 
+### The scene on this card (the build of 0.0.101, 2026-11-15): the depth test, the texture and the multisampling
+
+The triangle above is the whole of the graphics path in its simplest shape:
+one colour attachment, one draw, no texture, no depth, one sample per pixel.
+What a Vulkan program does next is use a depth buffer, sample a texture and
+draw with more than one sample per pixel. Those three had never run on this
+card.
+
+The program is `mesa-bridge/test/vk_scene_test.c`: the scene of
+`vk_present.c` without the display. Three instances in three draws (a
+checkerboard quad whose depth rises to the right, a gradient quad whose depth
+falls to the right, and a thin slanted triangle at the right edge), a 4x
+multisampled colour attachment with a resolve into a single-sample image, a
+D32 depth attachment, and a 64x64 checkerboard texture that is uploaded into
+the image from a staging buffer with a copy. The resolved image is copied
+into a buffer of the program and checked pixel by pixel.
+
+What the card said (the same boot as the section above):
+
+* the depth test works. The two quads cross at the middle of the picture and
+  the nearer one wins on each side of it: the checkerboard of the textured quad
+  is where the depth test must keep it (1352 sampled pixels, none wrong), and
+  the gradient is where the quad drawn second must win because it is nearer
+  there (2888 sampled pixels, none wrong).
+* the texture sampling works: the cells of the checkerboard come out of the
+  sampler with the right colours.
+* the multisampling works: the slanted edge of the triangle has 16 pixels that
+  are partly covered, and every one of them is at one of the three levels of
+  the coverage of the four samples (2 at a quarter, 6 at half, 8 at three
+  quarters). A rasterisation with one sample per pixel cannot produce them.
+* the same program passed a second time, and at 512x512 as well, where the
+  counts are 4050, 11475 and 824 pixels checked and 210 partly covered pixels
+  (72 at a quarter, 64 at half, 74 at three quarters).
+* the card was not disturbed by it: no fault of the graphics queue, no stall,
+  and the fault of the second memory hub is the one of the display side that
+  was there before.
+
+The upload of the texture is the one part that came through a path the bridge
+had not used before: a copy from a buffer of the host into an image. The
+bridge answered it without a word.
+
+What is still missing is the same as before: the swap chain and the
+presentation, which need the framebuffer kext.
+
 ## What checkpoint 5 does, in order
 
 The order is the one the project's own policy demands

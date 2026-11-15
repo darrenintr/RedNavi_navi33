@@ -1,0 +1,38 @@
+The scene on the RX 7600 (Navi 33), on the build of 0.0.101.
+Boot: 2026-11-15 17:27:20, sha256 5a04d0cbf2120077903345616364399da14e78d3401b29d1f1d5aad8671b072b,
+UUID B44EC82C-01FF-3EA6-8EC2-88B3E613E7C0 (org.rednavi.Navi33P4 0.0.101).
+No change of the driver: this is what the build of 0.0.101 already does.
+
+### the scene at 256x256: depth test, texture sampling, 4x MSAA with a resolve
+graphics queue family 0 (flags 0xf)
+R8G8B8A8 colour attachment: 0, sample counts 0xf
+D32_SFLOAT depth attachment: 0, sample counts 0xf
+graphics pipeline compiled
+submitting
+wait for fence: 0
+texture: 0 of 1352 sampled pixels wrong (the checkerboard is where the depth test must keep it)
+gradient (right half, drawn later and nearer): 0 of 2888 wrong
+clear colour: 0 of 206 wrong
+edge of the triangle: 16 partly covered pixels, 0 not a 4-sample level; levels 1/4: 2, 2/4: 6, 3/4: 8
+PASS: the depth test, the texture sampling and the 4x MSAA resolve are right
+
+### the same scene a second time
+texture: 0 of 1352 sampled pixels wrong (the checkerboard is where the depth test must keep it)
+gradient (right half, drawn later and nearer): 0 of 2888 wrong
+clear colour: 0 of 206 wrong
+edge of the triangle: 16 partly covered pixels, 0 not a 4-sample level; levels 1/4: 2, 2/4: 6, 3/4: 8
+PASS: the depth test, the texture sampling and the 4x MSAA resolve are right
+
+### the same scene at 512x512
+texture: 0 of 4050 sampled pixels wrong (the checkerboard is where the depth test must keep it)
+gradient (right half, drawn later and nearer): 0 of 11475 wrong
+clear colour: 0 of 824 wrong
+edge of the triangle: 210 partly covered pixels, 0 not a 4-sample level; levels 1/4: 72, 2/4: 64, 3/4: 74
+PASS: the depth test, the texture sampling and the 4x MSAA resolve are right
+
+### the card after the scene
+navi33-gfx-queue: fault_status 0, fault_lo 0, fault_hi 0, ok 1, hqd_active 1
+navi33-queue-stall: stalls 0, lost 0, mes_resets 0
+navi33-mmhub-vm: fault_status 0x933 at 0x5010 (the fault of the display side, there before the draws), gfx_fault_status 0
+navi33-vm: mapped 0 and pool_free 256 after the connections are closed
+
