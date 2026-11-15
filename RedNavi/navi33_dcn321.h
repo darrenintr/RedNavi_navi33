@@ -32,6 +32,8 @@ constexpr uint32_t kOtgHSyncA[4] = {0x1b2cu,0x1bacu,0x1c2cu,0x1cacu};
 constexpr uint32_t kOtgVTotal[4] = {0x1b2fu,0x1bafu,0x1c2fu,0x1cafu};
 constexpr uint32_t kOtgVBlankStartEnd[4] = {0x1b36u,0x1bb6u,0x1c36u,0x1cb6u};
 constexpr uint32_t kOtgVSyncA[4] = {0x1b37u,0x1bb7u,0x1c37u,0x1cb7u};
+constexpr uint32_t kOtgHSyncCntl[4] = {0x1b2du,0x1badu,0x1c2du,0x1cadu};
+constexpr uint32_t kOtgVSyncCntl[4] = {0x1b38u,0x1bb8u,0x1c38u,0x1cb8u};
 constexpr uint32_t kHubpSurface[4] = {0x05e5u,0x06c1u,0x079du,0x0879u};
 constexpr uint32_t kHubpTiling[4] = {0x05e7u,0x06c3u,0x079fu,0x087bu};
 constexpr uint32_t kHubpViewport[4] = {0x05eau,0x06c6u,0x07a2u,0x087eu};
@@ -78,10 +80,20 @@ struct Snapshot {
     bool otgEnabled = false, clockOn = false, updateLocked = false,
          flipPending = false, dccEnabled = false, tmzEnabled = false,
          rotated = false;
-    // The timing of the pipe (checkpoint 0.0.113): the totals, the blanking and the sync of the timing generator.
-    // The active part of the picture comes from the viewport of the pipe, not from here.
-    uint32_t hTotal = 0, hBlankStart = 0, hBlankEnd = 0, hSyncStart = 0, hSyncEnd = 0, hSyncWidth = 0;
-    uint32_t vTotal = 0, vBlankStart = 0, vBlankEnd = 0, vSyncStart = 0, vSyncEnd = 0, vSyncWidth = 0;
+    // The timing of the pipe (checkpoint 0.0.113), worked out from the timing generator of the pipe. The register of
+    // the total holds the total one less than the real one (amdgpu reads the largest total it can program as
+    // OTG_H_TOTAL + 1). The start of the blanking is the total minus the front porch, the end of the blanking is the
+    // total minus the start of the sync, and the sync runs from its start up to its end, the end being the first pixel
+    // after it. The active part of the picture comes from the viewport of the pipe, not from here.
+    uint32_t hTotal = 0, vTotal = 0;
+    uint32_t hFrontPorch = 0, hSyncWidth = 0, hBackPorch = 0;
+    uint32_t vFrontPorch = 0, vSyncWidth = 0, vBackPorch = 0;
+    uint32_t hSyncStart = 0, hSyncEnd = 0, vSyncStart = 0, vSyncEnd = 0;
+    bool hSyncPositive = false, vSyncPositive = false;
+    // Whether the start of the sync, which the end of the blanking gives, is the same as the start of the sync in its own register.
+    bool timingAgrees = false;
+    // The registers as they stand, for the record.
+    uint32_t hTotalReg = 0, hBlankReg = 0, hSyncReg = 0, vTotalReg = 0, vBlankReg = 0, vSyncReg = 0;
 };
 
 constexpr bool frameAdvanced(uint32_t earlier, uint32_t later) {
@@ -131,7 +143,7 @@ inline Error snapshot(const Device &d, const Reader &reader,
     uint32_t ctl=0, clock=0, lock=0, flip=0, surface=0, tiling=0,
              viewport=0, pitch=0, extra=0, lo=0, hi=0;
     uint32_t earliest=0, earliestHi=0, inuse=0, inuseHi=0, meta=0, metaHi=0, flip2=0;
-    uint32_t hTotal=0, hBlank=0, hSync=0, vTotal=0, vBlank=0, vSync=0;
+    uint32_t hTotal=0, hBlank=0, hSync=0, vTotal=0, vBlank=0, vSync=0, hSyncCntl=0, vSyncCntl=0;
     // Explicitly read *only* the small set for an independently verified
     // live pipe. No broad DCN scan or automatic retries.
     struct ReadOne { const uint32_t *regs; uint32_t *value; };
@@ -147,7 +159,8 @@ inline Error snapshot(const Device &d, const Reader &reader,
         {kHubpreqMetaHigh, &metaHi}, {kHubpreqFlip2, &flip2},
         {kOtgHTotal, &hTotal}, {kOtgHBlankStartEnd, &hBlank},
         {kOtgHSyncA, &hSync}, {kOtgVTotal, &vTotal},
-        {kOtgVBlankStartEnd, &vBlank}, {kOtgVSyncA, &vSync}
+        {kOtgVBlankStartEnd, &vBlank}, {kOtgVSyncA, &vSync},
+        {kOtgHSyncCntl, &hSyncCntl}, {kOtgVSyncCntl, &vSyncCntl}
     };
     for (const ReadOne &r : regs) {
         uint64_t at=0;
@@ -174,21 +187,36 @@ inline Error snapshot(const Device &d, const Reader &reader,
     s.metaMcAddress = (uint64_t(metaHi) << 32u) | meta;
     s.flipControl2 = flip2;
     s.tripleBuffer = (flip2 & (1u << 10)) != 0u;
-    // The timing of the pipe. The totals are the whole line and the whole frame; the blanking and the sync carry their
-    // two ends, the start in the low half and the end in the high half. The width of the sync is the end minus the start
-    // plus one, which is how the timing generator counts it.
-    s.hTotal = hTotal & 0x7fffu;
-    s.hBlankStart = hBlank & 0x7fffu;
-    s.hBlankEnd = (hBlank >> 16) & 0x7fffu;
-    s.hSyncStart = hSync & 0x7fffu;
-    s.hSyncEnd = (hSync >> 16) & 0x7fffu;
-    s.hSyncWidth = s.hSyncEnd >= s.hSyncStart ? s.hSyncEnd - s.hSyncStart + 1u : 0u;
-    s.vTotal = vTotal & 0xffffu;
-    s.vBlankStart = vBlank & 0x7fffu;
-    s.vBlankEnd = (vBlank >> 16) & 0x7fffu;
-    s.vSyncStart = vSync & 0x7fffu;
-    s.vSyncEnd = (vSync >> 16) & 0x7fffu;
-    s.vSyncWidth = s.vSyncEnd >= s.vSyncStart ? s.vSyncEnd - s.vSyncStart + 1u : 0u;
+    // The timing of the pipe, worked out from the registers of the timing generator. The total of a line and of a frame
+    // is one more than the register holds. The blanking carries two ends: the low half is the total minus the front porch
+    // and the high half is the total minus the start of the sync. The sync carries its start in the low half and the first
+    // pixel after the sync in the high half, so its width is the difference of the two. The polarity bit of the control
+    // register is zero when the sync is positive, which is how amdgpu programs it.
+    s.hTotalReg = hTotal & 0x7fffu;
+    s.vTotalReg = vTotal & 0x7fffu;
+    s.hTotal = s.hTotalReg + 1u;
+    s.vTotal = s.vTotalReg + 1u;
+    s.hBlankReg = hBlank; s.hSyncReg = hSync; s.vBlankReg = vBlank; s.vSyncReg = vSync;
+    const uint32_t hBlankStart = hBlank & 0x7fffu;
+    const uint32_t hBlankEnd = (hBlank >> 16) & 0x7fffu;
+    const uint32_t hSyncStart = hSync & 0x7fffu;
+    const uint32_t hSyncEnd = (hSync >> 16) & 0x7fffu;
+    const uint32_t vBlankStart = vBlank & 0x7fffu;
+    const uint32_t vBlankEnd = (vBlank >> 16) & 0x7fffu;
+    const uint32_t vSyncStart = vSync & 0x7fffu;
+    const uint32_t vSyncEnd = (vSync >> 16) & 0x7fffu;
+    s.hFrontPorch = s.hTotal > hBlankStart ? s.hTotal - hBlankStart : 0u;
+    s.hBackPorch = s.hTotal > hSyncEnd ? s.hTotal - hSyncEnd : 0u;
+    s.hSyncWidth = hSyncEnd > hSyncStart ? hSyncEnd - hSyncStart : 0u;
+    s.hSyncStart = hSyncStart; s.hSyncEnd = hSyncEnd;
+    s.vFrontPorch = s.vTotal > vBlankStart ? s.vTotal - vBlankStart : 0u;
+    s.vBackPorch = s.vTotal > vSyncEnd ? s.vTotal - vSyncEnd : 0u;
+    s.vSyncWidth = vSyncEnd > vSyncStart ? vSyncEnd - vSyncStart : 0u;
+    s.vSyncStart = vSyncStart; s.vSyncEnd = vSyncEnd;
+    s.hSyncPositive = (hSyncCntl & 1u) == 0u;
+    s.vSyncPositive = (vSyncCntl & 1u) == 0u;
+    // The end of the blanking gives the start of the sync a second time: the total of the line minus it. It has to be the same as the start in the register of the sync.
+    s.timingAgrees = (s.hTotal - hBlankEnd == hSyncStart) && (s.vTotal - vBlankEnd == vSyncStart);
     out=s;
     return Error::Ok;
 }

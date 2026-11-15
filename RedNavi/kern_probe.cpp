@@ -682,6 +682,7 @@ class RedNaviProbe : public IOService {
         uint16_t vactive {0}, vfp {0}, vsync {0}, vbp {0}, vtotal {0};
         uint8_t hsyncPos {0}, vsyncPos {0};
         uint32_t refreshHz {0};
+        uint64_t framePeriodNs {0};
     };
     LiveTiming liveTiming;
     void publishScanoutGeometry();
@@ -1720,22 +1721,23 @@ void RedNaviProbe::navi33DcnState() {
         liveTiming.vactive = static_cast<uint16_t>(s.viewportHeight);
         liveTiming.htotal = static_cast<uint16_t>(s.hTotal);
         liveTiming.vtotal = static_cast<uint16_t>(s.vTotal);
-        liveTiming.hfp = s.hBlankStart > s.viewportWidth ? static_cast<uint16_t>(s.hBlankStart - s.viewportWidth) : 0;
-        liveTiming.hbp = s.hBlankEnd < s.hTotal ? static_cast<uint16_t>(s.hTotal - s.hBlankEnd) : 0;
-        liveTiming.vfp = s.vBlankStart > s.viewportHeight ? static_cast<uint16_t>(s.vBlankStart - s.viewportHeight) : 0;
-        liveTiming.vbp = s.vBlankEnd < s.vTotal ? static_cast<uint16_t>(s.vTotal - s.vBlankEnd) : 0;
+        liveTiming.hfp = static_cast<uint16_t>(s.hFrontPorch);
+        liveTiming.hbp = static_cast<uint16_t>(s.hBackPorch);
+        liveTiming.vfp = static_cast<uint16_t>(s.vFrontPorch);
+        liveTiming.vbp = static_cast<uint16_t>(s.vBackPorch);
         liveTiming.hsync = static_cast<uint16_t>(s.hSyncWidth);
         liveTiming.vsync = static_cast<uint16_t>(s.vSyncWidth);
-        liveTiming.hsyncPos = s.hSyncStart >= s.hBlankStart ? 1 : 0;
-        liveTiming.vsyncPos = s.vSyncStart >= s.vBlankStart ? 1 : 0;
+        liveTiming.hsyncPos = s.hSyncPositive ? 1 : 0;
+        liveTiming.vsyncPos = s.vSyncPositive ? 1 : 0;
         // The pixel clock is the refresh rate times the total of a line times the total of a frame. The refresh rate is
         // measured: the period of a frame is timed on the frame counter of the timing generator. It cannot be read out of
-        // the display engine, which holds only the divider of the clock and not its frequency.
+        // the display engine, which holds only the divider of the clock and not its frequency. The clock is worked out
+        // from the period itself and not from the refresh rate rounded to whole hertz, which would lose a percent of it.
         uint64_t periodNs = 0;
         const bool timed = measureFramePeriod(dev, reader, &periodNs);
-        const uint32_t hz = timed && periodNs ? static_cast<uint32_t>(1000000000ull / periodNs) : 0u;
-        liveTiming.refreshHz = hz;
-        liveTiming.pclkKhz = hz ? static_cast<uint32_t>((static_cast<uint64_t>(hz) * s.hTotal * s.vTotal + 500ull) / 1000ull) : 0;
+        liveTiming.refreshHz = timed && periodNs ? static_cast<uint32_t>((1000000000ull + periodNs / 2) / periodNs) : 0u;
+        liveTiming.pclkKhz = timed && periodNs ? static_cast<uint32_t>((static_cast<uint64_t>(s.hTotal) * s.vTotal * 1000ull + periodNs / 2) / periodNs) : 0u;
+        liveTiming.framePeriodNs = periodNs;
     } else {
         liveTiming.valid = false;
     }
@@ -1754,14 +1756,17 @@ void RedNaviProbe::navi33DcnState() {
               navi33Scan.ownCount, (unsigned long long)navi33Scan.ownOff[0],
               (unsigned long long)navi33Scan.ownOff[1], navi33Scan.ownBytes);
     }
-    const char *const pn[26] = {
+    const char *const pn[37] = {
         "dcn_version", "dcn_base", "bar_dwords", "pipe", "frame", "frame_again", "advancing",
         "otg_enabled", "clock_on", "update_locked", "flip_pending", "pixel_format", "swizzle",
         "rotated", "dcc_enabled", "tmz_enabled", "viewport_width", "viewport_height",
         "pitch_pixels", "surface_mc_address_low", "surface_mc_address_high",
-        "live_valid", "live_exposed", "live_offset_low", "live_offset_high", "live_bytes"
+        "live_valid", "live_exposed", "live_offset_low", "live_offset_high", "live_bytes",
+        // The registers of the timing generator as they stand, and what was worked out of them (checkpoint 0.0.113).
+        "otg_h_total", "otg_h_blank_start_end", "otg_h_sync_a", "otg_v_total", "otg_v_blank_start_end",
+        "otg_v_sync_a", "h_total", "v_total", "frame_period_ns", "pixel_clock_khz", "refresh_hz"
     };
-    const uint32_t pv[26] = {
+    const uint32_t pv[37] = {
         dev.dcnVersion, base, static_cast<uint32_t>(dev.barDwords), s.pipe, s.frame, again2 ? again.frame : 0u,
         advancing ? 1u : 0u, s.otgEnabled ? 1u : 0u, s.clockOn ? 1u : 0u,
         s.updateLocked ? 1u : 0u, s.flipPending ? 1u : 0u, s.pixelFormat, s.swizzle,
@@ -1772,7 +1777,11 @@ void RedNaviProbe::navi33DcnState() {
         liveSurface.valid ? 1u : 0u, liveScanoutEnabled ? 1u : 0u,
         static_cast<uint32_t>(liveSurface.off & 0xffffffffu),
         static_cast<uint32_t>(liveSurface.off >> 32),
-        liveSurface.bytes
+        liveSurface.bytes,
+        s.hTotalReg, s.hBlankReg, s.hSyncReg, s.vTotalReg, s.vBlankReg, s.vSyncReg,
+        s.hTotal, s.vTotal,
+        static_cast<uint32_t>(liveTiming.framePeriodNs & 0xffffffffu),
+        liveTiming.pclkKhz, liveTiming.refreshHz
     };
     rnPublish(this, "navi33-dcn-state", pn, pv, sizeof(pv) / sizeof(pv[0]));
     IOLog("RedNavi: DCN %u.%u.%u: pipe %u frame %u -> %u (%u), %ux%u pitch %u, MC 0x%llx, otg %u clock %u, format %u\n",

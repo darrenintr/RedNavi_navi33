@@ -102,26 +102,33 @@ static void dcnTests() {
     assign(bar,d,dc::kHubpreqFlip,pipe,0u);
     assign(bar,d,dc::kHubpreqHigh,pipe,static_cast<uint32_t>(mc >> 32u));
     assign(bar,d,dc::kHubpreqLow,pipe,static_cast<uint32_t>(mc));
-    // The timing of the pipe (checkpoint 0.0.113): the totals, the blanking and the sync. The blanking and the sync carry their two ends, the start in the low half and the end in the high half.
-    assign(bar,d,dc::kOtgHTotal,pipe,2200u);
-    assign(bar,d,dc::kOtgHBlankStartEnd,pipe,(2200u << 16u) | 1960u);
-    assign(bar,d,dc::kOtgHSyncA,pipe,(2016u << 16u) | 1984u);
-    assign(bar,d,dc::kOtgVTotal,pipe,1120u);
-    assign(bar,d,dc::kOtgVBlankStartEnd,pipe,(1120u << 16u) | 1080u);
-    assign(bar,d,dc::kOtgVSyncA,pipe,(1095u << 16u) | 1080u);
+    // The timing of the pipe (checkpoint 0.0.113): the totals, the blanking and the sync, as the timing generator holds them. The totals are one less than the real one, the low half of the
+    // blanking is the total minus the front porch and the high half is the total minus the start of the sync, and the sync runs from its start up to the first pixel after it.
+    assign(bar,d,dc::kOtgHTotal,pipe,2199u);
+    assign(bar,d,dc::kOtgHBlankStartEnd,pipe,(192u << 16u) | 2112u);
+    assign(bar,d,dc::kOtgHSyncA,pipe,(2052u << 16u) | 2008u);
+    assign(bar,d,dc::kOtgVTotal,pipe,1124u);
+    assign(bar,d,dc::kOtgVBlankStartEnd,pipe,(41u << 16u) | 1121u);
+    assign(bar,d,dc::kOtgVSyncA,pipe,(1089u << 16u) | 1084u);
+    assign(bar,d,dc::kOtgHSyncCntl,pipe,0u);   // zero means the sync is positive
+    assign(bar,d,dc::kOtgVSyncCntl,pipe,0u);
     assert(dc::snapshot(d,rd,pipe,output) == dc::Error::Ok);
-    assert(bar.reads == 25u && output.pipe == pipe);
+    assert(bar.reads == 27u && output.pipe == pipe);
     assert(output.otgEnabled && output.clockOn && !output.flipPending);
     assert(output.frame == 0x00fffffdu);
     assert(output.pixelFormat == 8u && !output.swizzle);
     assert(output.pitchPixels == 1920u);
     assert(output.viewportWidth == 1920u && output.viewportHeight == 1080u);
     assert(output.surfaceMcAddress == mc);
-    assert(output.hTotal == 2200u && output.vTotal == 1120u);
-    assert(output.hBlankStart == 1960u && output.hBlankEnd == 2200u);
-    assert(output.hSyncStart == 1984u && output.hSyncEnd == 2016u && output.hSyncWidth == 33u);
-    assert(output.vBlankStart == 1080u && output.vBlankEnd == 1120u);
-    assert(output.vSyncStart == 1080u && output.vSyncEnd == 1095u && output.vSyncWidth == 16u);
+    assert(output.hTotal == 2200u && output.vTotal == 1125u);
+    assert(output.hFrontPorch == 88u && output.hSyncWidth == 44u && output.hBackPorch == 148u);
+    assert(output.vFrontPorch == 4u && output.vSyncWidth == 5u && output.vBackPorch == 36u);
+    assert(output.hSyncStart == 2008u && output.hSyncEnd == 2052u);
+    assert(output.vSyncStart == 1084u && output.vSyncEnd == 1089u);
+    assert(output.hSyncPositive && output.vSyncPositive);
+    // The porch, the sync and the total have to fill the line: the front porch, the sync and the back porch are the blanking of the line.
+    assert(output.hFrontPorch + output.hSyncWidth + output.hBackPorch == output.hTotal - 1920u);
+    assert(output.vFrontPorch + output.vSyncWidth + output.vBackPorch == output.vTotal - 1080u);
     // The frame counter alone, for the loop that waits for the next frame.
     uint32_t frame = 0;
     const unsigned readsBefore = bar.reads;
