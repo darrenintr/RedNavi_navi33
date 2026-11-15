@@ -1,0 +1,37 @@
+# the scan source of this card: the takeover and the animation (2026-11-15, the build 0.0.106)
+
+## the survey at boot: the address the hardware had in use, and the two surfaces of this driver
+"navi33-scan-takeover" = {"status"=0x4,"known"=0x1,"gives"=0x2,"requests"=0x2d3,"earliest_low"=0x0,"own1_low"=0x7ea000,"earliest_high"=0x80,"takes"=0x2d1,"inuse_high"=0x80,"own2_low"=0xfd3000,"meta_high"=0x0,"saved_low"=0x0,"inuse_low"=0x0,"saved_high"=0x80,"own_count"=0x2,"own1_high"=0x0,"meta_low"=0x0,"held"=0x0,"own_bytes"=0x7e9000,"own2_high"=0x0}
+
+## the state of the pipe the display is scanned out on
+"navi33-dcn-state" = {"swizzle"=0x0,"surface_mc_address_high"=0x80,"frame"=0x1018,"dcc_enabled"=0x0,"pipe"=0x0,"live_valid"=0x1,"viewport_width"=0x780,"tmz_enabled"=0x0,"otg_enabled"=0x1,"pitch_pixels"=0x780,"dcn_version"=0x30201,"live_bytes"=0x7e9000,"live_exposed"=0x1,"pixel_format"=0x8,"surface_mc_address_low"=0x0,"frame_again"=0x1019,"dcn_base"=0x34c0,"flip_pending"=0x0,"viewport_height"=0x438,"live_offset_high"=0x0,"update_locked"=0x0,"live_offset_low"=0x0,"rotated"=0x0,"bar_dwords"=0x40000,"advancing"=0x1,"clock_on"=0x1}
+
+## vk_present: the program renders into a surface of its own, takes the display over, and gives it back
+display surface 1: 1920x1080, pitch 7680 bytes, 8294400 bytes mapped at 0x10450f000
+display surface imported as a buffer
+graphics pipeline compiled
+submitting
+wait for fence: 0
+PASS: 40956 pixels read back from the display surface: red upper-left half, blue the rest
+present surface 1 returned 0 (the display scans it now)
+leaving the picture up for 10 s
+present surface 0 returned 4 (the desktop is back)
+
+## the state after the program gave the display back
+"navi33-scan-takeover" = {"status"=0x4,"known"=0x1,"gives"=0x3,"requests"=0x2d5,"earliest_low"=0x0,"own1_low"=0x7ea000,"earliest_high"=0x80,"takes"=0x2d2,"inuse_high"=0x80,"own2_low"=0xfd3000,"meta_high"=0x0,"saved_low"=0x0,"inuse_low"=0x0,"saved_high"=0x80,"own_count"=0x2,"own1_high"=0x0,"meta_low"=0x0,"held"=0x0,"own_bytes"=0x7e9000,"own2_high"=0x0}
+
+## vk_present spin 12 60 flip: sixty frames a second between two surfaces of this driver
+spin: 1920x1080, 4x MSAA + D32, 60 fps for 12 s, 1 frames in flight, two display surfaces, vsync page flip per frame
+frame 0 (0.0 s)
+frame 300 (5.0 s)
+frame 600 (10.0 s)
+720 frames in 12.01 s = 59.96 fps (asked 60); wait for the previous frame of the same slot: min 0.00, mean 0.00, max 0.00 ms
+page flips: 720, present wait mean 11.44 ms, max 29.27 ms, flips not done within 50 ms: 0
+frames started more than 4 frame times late: 0 (worst start delay 21.1 ms); pixel checks: 24, wrong: 0 (the limit is 0)
+PASS
+
+## the state while the animation was on the screen
+"navi33-scan-takeover" = {"status"=0x0,"known"=0x1,"gives"=0x3,"requests"=0x44a,"earliest_low"=0x0,"own1_low"=0x7ea000,"earliest_high"=0x80,"takes"=0x447,"inuse_high"=0x80,"own2_low"=0xfd3000,"meta_high"=0x0,"saved_low"=0x0,"inuse_low"=0x7ea000,"saved_high"=0x80,"own_count"=0x2,"own1_high"=0x0,"meta_low"=0x0,"held"=0x1,"own_bytes"=0x7e9000,"own2_high"=0x0}
+
+## the state after the animation
+"navi33-scan-takeover" = {"status"=0x4,"known"=0x1,"gives"=0x4,"requests"=0x5a6,"earliest_low"=0x0,"own1_low"=0x7ea000,"earliest_high"=0x80,"takes"=0x5a2,"inuse_high"=0x80,"own2_low"=0xfd3000,"meta_high"=0x0,"saved_low"=0x0,"inuse_low"=0x0,"saved_high"=0x80,"own_count"=0x2,"own1_high"=0x0,"meta_low"=0x0,"held"=0x0,"own_bytes"=0x7e9000,"own2_high"=0x0}

@@ -3774,6 +3774,95 @@ that is the only display of this machine, and the flip planner of
 of its own: the planner has to learn the layout of the register of the surface
 address first, and that is a read.
 
+### The scan source of this card (0.0.106, 2026-11-15): the display scans a surface of ours
+
+The rung before this one ended with a question: which register holds the
+address the display reads the picture from? The sources answer it, and the
+card confirms the answer.
+
+In the register map of DCN 3.2.1 the address of the surface the pipe scans
+out is `HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS` (0x060a) and its high half
+(0x060b). The dump of a Linux run in this repository
+(`docs/logs/navi33/dcn_pipe_linux_hdmi_dig1_not_captured.txt`) shows what
+Linux puts there: 0xe4000000 with 0x81 in the high half, which is the address
+of the framebuffer of that run, and the same value in
+`HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE` (0x0624), the address the hardware
+has in use. The high half of the register of this card read 0x80 with 0 in the
+low half, which is the MC address 0x8000000000 in bytes; in units of sixteen
+bytes it would have read 0x08. So the register holds a byte address, the way
+Linux writes it, and the plan of `RedNavi/navi33_dcn321.h` follows.
+
+The flip is the one of `hubp1_program_surface_flip_and_addr`: the flip type
+is the vertical update (SURFACE_FLIP_TYPE 0, the value the pipe has), the high
+half of the address is written first and the low half after it, and the
+hardware latches the pair for the next vertical update. The write is done
+when SURFACE_FLIP_PENDING is clear and the earliest address in use is the new
+one, which is the self-check this driver uses: the address it wrote has to be
+the address the hardware says it has in use.
+
+The driver reads that address in the survey of the boot and keeps two
+surfaces of its own: surface 0 is the one of the system, surfaces 1 and 2 are
+the ones of this driver, the size of the live one, in the VRAM the CPU
+reaches and that belongs to nobody else. `RN_UC_PRESENT` points the display
+at one of them, and surface 0 gives the display back to the system. Nothing
+is written unless the survey proved that the display follows this pair of
+registers, and a write the hardware does not take is undone at once.
+
+The first boot of this rung (the build 0.0.105,
+`docs/logs/navi33/native-init-107-navi33-scan-takeover.json`) took the
+display over. The survey said what it had to say (`known` 1: the address the
+hardware had in use was the one of the system, 0x8000000000), the two
+surfaces of the driver were at 0x7ea000 and 0xfd3000, and the program
+(`vk_present`, the default mode of `mesa-bridge/test/vk_present.c`) drew
+the triangle into surface 1 and read 40956 pixels back, all of them right.
+After the request the address in use was 0x80007ea000: the display was
+scanning the surface of the driver. The picture on the screen was the
+triangle of the GPU, left red on the upper left half and blue on the lower
+right half, and the system could not paint over it: it draws into a surface
+nobody reads any more.
+
+One thing did not work, and it was the way back. The request for surface 0,
+which gives the display back to the system, went to the branch of the rung
+before, which says that there is nothing to flip because the display already
+scans that surface out. The count of the requests said one, not two, and the
+address in use stayed ours. The workaround is the program
+`tools/rn_mirror.c`: it copies the picture of the system into the surface
+the display scans out, once, with the CPU, and the desktop is on the screen
+again. It is a still frame, because the copy is a copy: the system keeps
+drawing into the surface nobody reads, and nothing carries that picture over
+again. The second boot of this rung (the build 0.0.106,
+`docs/logs/navi33/native-init-107-navi33-scan-takeover-fix.json`) has the
+way back: the request for surface 0 goes to the scan source, the address in
+use is 0x8000000000 again (`gives` 1, `held` 0), and the desktop of the
+system is live.
+
+### The animation on our own surfaces (0.0.107, 2026-11-15): sixty frames a second the system cannot paint over
+
+With the display scanning a surface of this driver, the system paints into a
+surface nobody reads, and what a program draws into the surface the display
+scans stays on the screen. The program `vk_present spin 12 60 flip` does
+that: it renders the two rotating cubes into a surface of its own and asks
+for the display to scan that surface out, and the next frame it does the
+same with the other one, so that the display flips between the two of them
+once per frame.
+
+On the card (the build 0.0.106): 720 frames in 12.01 seconds, 59.95 fps, 720
+page flips. The wait for the flip took 12.82 ms on average and 26.49 ms at
+the most, which is the vertical update the hardware waits for, and no flip
+was still pending after 50 ms. No frame started more than four frame times
+late (the worst delay was 24.3 ms), and the 24 pixel checks were all right
+with a limit of zero: the pictures of the GPU were in the surfaces, exactly
+as they were drawn, and nothing of the system was in them. The count of the
+requests says 723 (721 takeovers, two give-backs), and the address in use at
+the end is the one of the system again.
+
+What this is: the display of this machine is driven by the GPU now. What it
+is not: the desktop of the system is not on the screen while the program
+holds the display, because the picture of the system lives in the surface
+nobody reads. The next rung is the copy of that picture into the surface the
+display scans out, done by the GPU and done every frame: then the desktop is
+alive again and the GPU paints over it.
+
 ## What checkpoint 5 does, in order
 
 The order is the one the project's own policy demands
@@ -3913,12 +4002,39 @@ then owned queue memory, then the doorbell, then a GPU-produced fence.
   `fail_vis_pool_full`, `fail_no_descriptor` and `fail_no_mapping`. The
   property is written when a request is refused, every 64th buffer that was
   made, and when the native path comes up.
+* `navi33-scan-takeover`: the scan source of the card (checkpoint 0.0.106).
+  `known` says that the survey of the boot found the address of the system
+  in the address the hardware has in use, which is what allows the driver to
+  write that register at all. `earliest_low` and `earliest_high` are that
+  address, `saved_low` and `saved_high` the address of the surface of the
+  system (the one the display goes back to), and `inuse_low` and
+  `inuse_high` the address the hardware has in use now. `own_count` is the
+  number of surfaces the driver keeps of its own, `own1_low`, `own1_high`,
+  `own2_low` and `own2_high` their offsets in VRAM, and `own_bytes` their
+  size. `requests`, `takes` and `gives` count the requests, the takeovers
+  and the give-backs, and `held` says that the display is on one of the
+  surfaces of the driver right now. `status` is what the last request did:
+  0 the display scans the surface that was asked for, 1 the flip was still
+  pending, 2 the driver refused, 3 the hardware did not take the address and
+  the surface of the system was given back, 4 the display was given back to
+  the system.
 
 `AUTOLOAD_RLC` starts hardware. It is compiled out unless the build is made
 with `NAVI33_RLC_AUTOLOAD_UNSAFE=1`, and the Makefile does not track
 compiler flag changes: a clean rebuild is mandatory.
 
 ## Not verified on hardware
+
+Checkpoint 0.0.106 — the scan source of the card — ran on the card
+(2026-11-15): the survey named the surface of the system, the display took
+the address of a surface of the driver, the picture of the GPU was on the
+screen and the give-back works. What is still read from the Linux sources
+and checked against the shapes of this card rather than measured: the
+metadata address of the surface (the register reads zero on this card, so
+the metadata was never needed), the triple buffer and the second flip
+control register, and what the driver of the system does when it does a
+modeset: nothing of that has happened yet, and the display of the card may
+be taken back by the system at any time.
 
 Checkpoint 0.0.88 — the user VM of the connections — was armed on the card
 (the pool of the table pages and the contexts of the VMIDs are there), but no
