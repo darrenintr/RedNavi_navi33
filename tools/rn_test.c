@@ -335,6 +335,18 @@ gfxdone:;
         IOServiceClose(c);
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "fault")) {                // fault: the fault status of the hubs, the clear of the latched one, and the status again
+        struct rn_uc_diag d;
+        if (diag(c, 0, &d) == KERN_SUCCESS)
+            printf("before: fault status 0x%x, address 0x%x%08x\n", d.fault_status, d.fault_addr_hi, d.fault_addr_lo);
+        if (diag(c, RN_UC_DIAG_CLEAR_FAULT, &d) == KERN_SUCCESS)
+            printf("cleared: fault status 0x%x, address 0x%x%08x\n", d.fault_status, d.fault_addr_hi, d.fault_addr_lo);
+        if (diag(c, 0, &d) == KERN_SUCCESS)
+            printf("after: fault status 0x%x, address 0x%x%08x\n", d.fault_status, d.fault_addr_hi, d.fault_addr_lo);
+        printf("the fault of the second memory hub is in the property navi33-mmhub-vm (fault_status, fault_clears)\n");
+        IOServiceClose(c);
+        return 0;
+    }
     if (argc > 2 && !strcmp(argv[1], "rawib")) {                // rawib FILE: submit the command buffer in FILE (one hex dword per line, e.g. from RADV_DEBUG=dumpibs) as is, wait, report; a stuck queue is reset
         FILE *f = fopen(argv[2], "r");
         if (!f) { printf("cannot open %s\n", argv[2]); return 1; }
