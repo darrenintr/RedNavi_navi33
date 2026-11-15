@@ -2554,6 +2554,50 @@ the ones of the GFXHUB for both hubs; the registers of the MMHUB are in
 the headers of Linux (mmhub_3_0_2_offset.h), and the next rung has to
 read them and publish them next to the state of the context.
 
+### What 0.0.93 does about it: the second memory hub forgets the tree as well
+
+Linux drops what a hub translated for a VMID whenever the tree of that VMID
+changes, and it does it on both hubs of the device.
+`amdgpu_gpu_set_user_gpu_addr` walks the hubs of the device and
+`gmc_v11_0_flush_gpu_tlb` takes the hub as an argument, so the MMHUB gets
+the same request as the GFXHUB. The request goes to engine 17 of the hub
+(the comment of Linux says "Use register 17 for GART"), and it carries the
+bits of the VMID and the levels that are to be invalidated
+(`mmhub_v3_0_get_invalidate_req`).
+
+This driver invalidated only the GFXHUB when it bound the tree of a VMID
+(`rn_navi33_vm_bind`), and the MMHUB kept every translation it had made for
+that VMID. That is the shape of the failure of 0.0.92: the write of the
+fence went to a translation the hub had made before, the fault status of
+the MMHUB stayed 0, and the two page tables that could translate the write
+were both right.
+
+0.0.93 asks the firmware to invalidate the TLB of the MMHUB for the VMID
+that is bound, with the frame of the GFXHUB (MESAPI__MISC,
+MESAPI_MISC__WAIT_REG_MEM) and with the absolute offsets of the request and
+of the acknowledge of the MMHUB, the way Linux hands them to the firmware.
+The request goes through the firmware rather than through the CPU, because
+a request written by the CPU takes the translation unit of the hub and
+never gives it back (0.0.59). The private invalidation of the MMHUB (bit
+25 of `regMMVM_L2_BANK_SELECT_RESERVED_CID2`) is not done: Linux does it
+on the CPU path, and this card does not use that path.
+
+The result of the invalidation is published as `inv_sent`, `inv_ack_ok`
+and `inv_ack` next to the state of the context of the MMHUB, so that a
+boot can say whether the firmware took the request for the second hub and
+whether it acknowledged it for that VMID. This is the only behaviour change
+of the rung: the binding of a tree now invalidates the MMHUB as well, and
+the result of that invalidation is measured and published. The binding
+still reports the result of the GFXHUB, because Linux only logs the result
+of the second hub as well.
+
+What the rung cannot answer on its own: whether the second hub was the
+reason the fence did not land. The measurement of the rung is the
+acknowledgment of the hub, and an acknowledgment says that the request was
+carried out, not that the write of the fence was translated right
+afterwards. If the fence comes back, the gap against Linux was the gap. If
+it does not, the tree of the MMHUB is still to be looked at.
+
 ### Why the bridge cannot run yet, and what that says about this rung
 
 The path a Vulkan program takes on this card is the one of M4 and M5: the bridge
@@ -2755,6 +2799,15 @@ space of that job. The
 invalidation of a tree through the firmware is measured (0.0.86), but only for
 a VMID whose page table is the one of the native path; a tree the driver built
 itself has never been walked by the hardware.
+
+Checkpoint 0.0.93 — the invalidation of the TLB of the MMHUB for a user
+VMID — has not run on the card yet. What is read from the Linux sources and
+checked against the shapes of this card is the frame (the one of the GFXHUB),
+the absolute offsets of the request and of the acknowledge of the MMHUB, the
+bits of the VMID in the request and the acknowledge the hub gives for that
+VMID. Whether the firmware takes a request for the second hub at all, and
+whether the second hub acknowledges it for that VMID, is what the next boot
+answers.
 
 The graphics queue of checkpoint 0.0.80 has run on the card: the MES mapped
 it, the queue is active, the clear state went out and the three self tests
