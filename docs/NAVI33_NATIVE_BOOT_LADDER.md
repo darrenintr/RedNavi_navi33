@@ -2915,6 +2915,23 @@ for cannot happen yet. The bit makes the hub behave the way Linux makes it
 behave, and it is the bit that will matter when a page of a program is
 mapped without the write permission.
 
+What the boot cannot show: the control of the context of the VMID on the
+second hub does not give its value back. `navi33-mmhub-vm` publishes
+`cntl` (the control of the context), `base_lo` and `base_hi` (the base
+of the tree of the VMID), and on this card they read 0x1effe07, zero and
+zero: the control is the value the register has after a reset, and the base
+of the tree is zero although the driver wrote it when the VMID was bound.
+The write lands — the write of the fence of a job is translated with the tree
+of that VMID, and only the driver knows that tree — but the registers of the
+context do not give their value back. So the evidence that the context of a
+VMID is the right one is the fence that comes back and not the published
+control, and the evidence for the bit this rung fixes is the code and not a
+register. The statement of 0.0.92, that the published state of the context
+says which hub could not translate what, is too strong and is corrected here.
+The fault of the hub is read from a status register and that one does give
+its value back: it is the fault of 0.0.93, 0x933 at 0x5010, and it is what
+this rung clears.
+
 What this does not do either: it does not handle the fault. The driver has
 no interrupt handler for the protection faults of the second hub; the clear
 is something the ladder asks for, the way it asks for a reset of a queue.
