@@ -1,0 +1,8 @@
+the desktop of the system: 1920x1080, pitch 7680 bytes, 8294400 bytes
+the surface of the system and the two surfaces of the driver imported as buffers
+composing the picture on the GPU: 60 frames a second for 20 s
+1200 frames in 20.06 s = 59.82 fps; the wait for the copy of the picture 1.09 ms on average, 17.19 ms at the most; the flip 13.64 ms on average, 33.86 ms at the most; 0 flips refused, 0 frames late
+over the overlay: 0 of 5705 sampled pixels are not the blend of the desktop and the colour of the overlay
+away from the overlay: 57 of 193495 sampled pixels are not the picture of the system
+the display scans the surface of the system again
+PASS
