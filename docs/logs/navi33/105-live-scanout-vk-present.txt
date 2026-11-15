@@ -1,0 +1,61 @@
+The live scanout surface of the RX 7600, and a picture of the program on the screen
+2026-11-15, the build 0.0.104 (sha256 9a86cd7bf4e21200f1b6051ad9c778ace6861a0bd6928d28ac22bfcf9b95504a,
+UUID 1AB2ACED-DFAA-3105-B8D4-86C55DE6E504), boot args rednavi_navi33_dcn_state=45000
+rednavi_navi33_live_scanout=1. The two boots of this rung are in
+native-init-105-navi33-live-scanout.json (the build 0.0.103, the surface was found and the
+buffer that holds it was refused) and native-init-106-navi33-live-scanout-gate.json (the build
+0.0.104, the buffer was handed out).
+
+--- what the card says (ioreg -rn RedNaviProbe -l -x) ---
+
+"navi33-live-scanout" = {"enabled"=0x1,"valid"=0x1,"offset_low"=0x0,"offset_high"=0x0,
+  "bytes"=0x7e9000,"width"=0x780,"height"=0x438,"pitch"=0x1e00,"created"=0x2,"reason"=0x0}
+
+"navi33-dcn-state" = {"dcn_version"=0x30201,"dcn_base"=0x34c0,"bar_dwords"=0x40000,"pipe"=0x0,
+  "frame"=0x1005,"frame_again"=0x1006,"advancing"=0x1,"otg_enabled"=0x1,"clock_on"=0x1,
+  "update_locked"=0x0,"flip_pending"=0x0,"pixel_format"=0x8,"swizzle"=0x0,"rotated"=0x0,
+  "dcc_enabled"=0x0,"tmz_enabled"=0x0,"viewport_width"=0x780,"viewport_height"=0x438,
+  "pitch_pixels"=0x780,"surface_mc_address_low"=0x0,"surface_mc_address_high"=0x80,
+  "live_valid"=0x1,"live_exposed"=0x1,"live_offset_low"=0x0,"live_offset_high"=0x0,
+  "live_bytes"=0x7e9000}
+
+--- the program (build/vk_present live) ---
+
+display surface 0: 1920x1080, pitch 7680 bytes, 8294400 bytes mapped at 0x108f75000
+display surface imported as a buffer
+graphics pipeline compiled
+submitting
+wait for fence: 0
+waited for the copy to be done
+row    0: x=100 0xffff0000 x=1800 0xffff0000
+row   60: x=100 0xff171717 x=1800 0xff1c1c1c
+...
+row 1020: x=100 0xff171717 x=1800 0xffe8e8e8
+FAIL: 37768 of 40956 pixels wrong (the limit is 819), first at (0,28): 0xa9a9a9
+
+The read back is of the surface of the system: the picture of the system came back over the
+middle of ours while our copy was still running. The surface, dumped from the VRAM through
+the index and data registers of the memory hub, says the copy itself was right: the first row
+has 1919 red and 1 blue pixel, the rows 8, 16 and 24 have 1905, 1891 and 1876 red against 15,
+29 and 44 blue (the diagonal of the triangle walks down the surface), and the rows 1024 to
+1072 have 1821 down to 1907 blue against 99 down to 13 red.
+
+--- the surface over time (dumps two seconds apart, the program holding the picture up) ---
+
+dump 1: our pixels 21120/259200 (8.1%), desktop 238080
+dump 2: our pixels 21120/259200 (8.1%), bytes changed since the previous dump: 654
+dump 3: our pixels 21120/259200 (8.1%), bytes changed since the previous dump: 847
+dump 4: our pixels 21120/259200 (8.1%), bytes changed since the previous dump: 626
+
+The driver of the system paints over the picture of the program on damage, not every frame: the
+surface is stable between the dumps, and what changed is about 700 bytes, the cursor and the
+clock.
+
+--- the animation (build/vk_present spin 12 60) ---
+
+spin: 1920x1080, 4x MSAA + D32, 60 fps for 12 s, 2 frames in flight
+720 frames in 11.98 s = 60.08 fps (asked 60); wait for the previous frame of the same slot:
+  min 0.01, mean 0.01, max 0.04 ms
+frames started more than 4 frame times late: 0 (worst start delay 5.8 ms);
+  pixel checks: 23, wrong: 0
+PASS

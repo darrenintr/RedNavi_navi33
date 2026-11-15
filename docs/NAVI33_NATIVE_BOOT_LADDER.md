@@ -3695,6 +3695,85 @@ and the fault of the second memory hub is **zero** at the start of the boot —
 the fault of the display side of 0.0.96 did not come this time, which is what
 the control boot of 0.0.80 already said about it.
 
+### The surface the display scans out (0.0.105, 2026-11-15): a picture of the program on the screen
+
+The section above ends with a choice: write into the surface of the system, or
+take the display over. This rung takes the first road, and what the card says
+about it is what says how the second one has to be done.
+
+The surface the display scans out is at the MC address 0x8000000000, the start
+of the VRAM, and the driver of the system draws its picture into it. That was
+read out of the card, not out of the sources: the address is in
+`docs/logs/navi33/native-init-104-navi33-dcn-state.json`, and the tool
+`tools/rn_peek_dump.c`, which reads the VRAM through the index and data
+registers of the memory hub, dumped that surface into a picture. The picture is
+the desktop of this machine: the menu bar, the terminal window, the dock. Two
+dumps three seconds apart differ by 11326 of 1036800 bytes, about one percent:
+the cursor and the clock move, the rest of the picture does not.
+
+So the driver hands that surface to a program as the display surface it
+already has. The geometry goes into the answer of the user client (1920x1080,
+a pitch of 7680 bytes, one surface), the buffer that holds it is a range of the
+PCI aperture over the same memory, and the tree of the connection maps it as
+local VRAM, so the GPU writes into the memory the display reads. Not one
+register of the display engine is written: the display already scans that
+address out. The surface belongs to the system, which paints over it again, so
+the driver only exposes it when the operator asks for it
+(`rednavi_navi33_live_scanout=1`), and the state of the pipe has to be read
+first (`rednavi_navi33_dcn_state=<ms>`).
+
+The first boot of this rung (0.0.105, the build 0.0.103) found the surface and
+could not hand it out: the buffer that holds it was refused, and the reason
+was the gate of the other card. The code asked for `gpuLive`, the flag that
+says the memory hub of the Navi 32 is up; on the Navi 33 that flag is never
+set, and the gate of this card is the native path (`navi33NativeReady`), the
+way `createVramBo` has used it since checkpoint 0.0.91. The refusal had no
+reason of its own, only the number 12, so the driver says now which step
+refused (`navi33-live-scanout`, the reason).
+
+The second boot (0.0.106, the build 0.0.104) handed the surface out. The
+program (`vk_present live`, the live mode of `mesa-bridge/test/vk_present.c`)
+mapped it (1920x1080, a pitch of 7680 bytes, 8294400 bytes), imported it with
+VK_EXT_external_memory_host, drew the triangle of `vk_draw` into it and let
+the GPU copy it there, and read it back through the same memory. The picture
+came out as it was drawn: the first row has 1919 red pixels and 1 blue one,
+the diagonal of the triangle walks down the surface as the second and the
+third row have 1905 red and 15 blue, and the last row has 1907 blue and 13
+red. Nothing is turned upside down and nothing is in the wrong place. A red
+band was on the screen while the program held the picture up, and the
+animation of `vk_present spin` ran 720 frames at 60.08 fps over the desktop
+of the system with 23 of 23 pixel checks right.
+
+Two things the card said that the sources did not.
+
+The fence of the submit is written when the command processor has retired the
+command buffer, not when the copy engine has written the surface. The first
+read back of the surface found the first rows of ours and the desktop
+everywhere else: the copy of 8 MB was still running while the fence said the
+work was done. The read back has to wait for the copy (the program waits
+400 ms now).
+
+The driver of the system paints over the picture of the program on damage, not
+every frame. Three seconds of the surface changed by about one percent, so it
+does not paint the whole picture every frame; and the picture of the system
+came back over the middle of ours while our copy was still running, which is
+why the surface held our first rows and our last rows and the desktop in
+between. The system profiler says no kext is loaded for this card, so the
+picture of the system is drawn by the CPU into the aperture: a program that
+keeps painting wins, and a program that paints once loses the next time the
+system has something to draw.
+
+What this does not do is own the display. The surface is still the one of the
+system, and the system can paint over it at any time; the cursor of the system
+is drawn into it as well. The next rung takes the scanout over: the display is
+then the surface of this driver, the system draws into a surface nobody reads,
+and the copy of the picture of the system into the surface of the display
+becomes a job of the GPU. That is a write to the display engine, on a card
+that is the only display of this machine, and the flip planner of
+`RedNavi/navi33_dcn321.h` still refuses to plan one without a recovery path
+of its own: the planner has to learn the layout of the register of the surface
+address first, and that is a read.
+
 ## What checkpoint 5 does, in order
 
 The order is the one the project's own policy demands

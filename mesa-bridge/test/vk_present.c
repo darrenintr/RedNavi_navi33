@@ -191,6 +191,9 @@ static int triangle_main(int argc, char **argv)
    r = vkWaitForFences(dev, 1, &fence, VK_TRUE, 8000000000ull);
    printf("wait for fence: %d\n", (int)r);
    if (r != VK_SUCCESS) return 3;
+   // The fence is written when the command processor has retired the command buffer; the copy engine may still be writing the
+   // surface. The live surface is read back through the memory of the card, so the read has to wait for the copy to be done.
+   if (live) { usleep(400000); puts("waited for the copy to be done"); }
 
    /* read the surface back through the CPU mapping: blue everywhere except the red upper-left half (the diagonal x + y = W - 1 of vk_draw, here over the whole W x H) */
    const uint32_t RED = 0x00ff0000u, BLUE = 0x000000ffu;
