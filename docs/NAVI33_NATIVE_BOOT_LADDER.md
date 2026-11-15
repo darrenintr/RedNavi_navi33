@@ -3960,6 +3960,51 @@ The next two rungs, in order:
   The system draws on damage, and a copy that follows the damage would move
   a fraction of the bytes.
 
+### The ribbon of the GPU in the picture of the system (0.0.111, 2026-11-15): the desktop is not copied any more
+
+The program of checkpoint 0.0.110 composed the whole picture and the
+desktop on the screen was a copy of the desktop of the system: a frame
+behind, and dropped when a copy ran late. This program does not take the
+display over at all. The desktop stays in the surface the display scans, the
+system keeps drawing into it as it always does, and the GPU takes one band
+of that surface, blends its own ribbon over it with alpha and writes the
+band back. The band is 96 rows of 1080, the copy is a fraction of the
+picture, there is no page flip, and the desktop on the screen is the desktop
+of the system itself.
+
+On the card: 481 frames in 8.00 seconds, 60.12 fps, no frame more than four
+frame times late, the wait for the GPU 1.06 ms on average and 1.12 ms at the
+most. The check of the program: the ribbon is in 8 rows of the band and 27
+of its pixels are right of the window of the program (the coloured pixels of
+the window itself are at its left edge and are not the ribbon), and 22962
+of the sampled pixels are grey, which is the picture of the system showing
+through the ribbon.
+
+What this is: the GPU is in the picture of the desktop without taking the
+display away from the system, and the desktop keeps the speed it has on its
+own. What it is not: the desktop is still drawn by the system with the CPU,
+and the ribbon is drawn over a band of the picture of the system: when the
+system damages that band it paints over the ribbon, and the ribbon is over
+it again in the next frame. The band has to be one the system paints least.
+`tools/rn_watch.c` watches spots of the picture of the system through the
+probe and counts how often they change: in three seconds the menu bar, the
+toolbar, the file tree, the panel on the right and the dock did not change
+at all, and the chat changed twice. A band in one of the quiet places
+survives.
+
+Three things this program had to learn, all of them worth writing down:
+
+* The fence is written when the command processor retires the command
+  buffer, and the copy engine may still be writing. A program that reads
+  the picture right after the fence reads the picture of before the copy.
+* The window the CPU has into the VRAM of the card is cached and can be a
+  frame behind what the GPU has written, so the check of the picture reads
+  the pixels through the user client of the probe and not through that
+  window.
+* GLSL leaves `smoothstep` undefined when its first edge is not smaller
+  than its second one. The ribbon was not drawn at all until the edges were
+  put in order.
+
 ## What checkpoint 5 does, in order
 
 The order is the one the project's own policy demands
