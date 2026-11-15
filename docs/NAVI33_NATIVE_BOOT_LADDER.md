@@ -2860,6 +2860,65 @@ The evidence is in `docs/logs/navi33/native-init-095-navi33-visible-vram.json`
 (the telemetry of the boot) and in the test itself
 (`mesa-bridge/test/bridge_test.c`).
 
+### What 0.0.96 does about it: the protection faults of the second memory hub
+
+Two things kept the faults of the second memory hub from being usable.
+
+The first is that nothing cleared them. Linux clears the status and the
+address of a protection fault when it handles the fault — the hub keeps the
+first one until then — and this driver had the path for the first hub
+(`rn_vm_clear_fault`: the bit
+`GCVM_L2_PROTECTION_FAULT_CNTL.CLEAR_PROTECTION_FAULT_STATUS_ADDR`) but not
+for the second one. The fault of 0.0.93 — 0x933 at 0x5010 — has therefore
+been on the card ever since, and every fault after it looked like that one.
+0.0.96 clears the fault of the second hub the same way: the same bit of the
+same kind of register
+(`MMVM_L2_PROTECTION_FAULT_CNTL.CLEAR_PROTECTION_FAULT_STATUS_ADDR`, the
+first bit of the control of the fault of the hub), written once with the bit
+set and once without it, the way `rn_vm_clear_fault` does it for the first
+hub. The request that asks for it is the one the user client already has
+(`RN_UC_DIAG_CLEAR_FAULT`), and the number of clears is published as
+`fault_clears` in `navi33-mmhub-vm`.
+
+The register is the one of the 3.0.2 map, which is the map of this card
+only: on the 3.0.0 of the other card the same register is at 0x0708, so the
+clear is only done on the Navi 33. This is the trap the notes of the project
+warn about: the two maps of the hub are not the same.
+
+The second is that the context of a user VMID did not ask for the
+write-protection fault. Linux sets the seven protection fault enable bits of
+the context of every VMID (`mmhub_v3_0_setup_vmid_config`), and this driver
+sets six of them: the seventh, the write one, went to the wrong bit. The
+cause is in the generated register header, which had been edited by hand. The
+shift of `MMVM_CONTEXT1_CNTL.WRITE_PROTECTION_FAULT_ENABLE_DEFAULT` was
+0x13 while its mask is 0x00100000 (bit 20), and `REG_SET_FIELD` shifts the
+value by the shift and masks it with the mask:
+
+    #define REG_SET_FIELD(orig, reg, field, val) (((orig) & ~reg##__##field##_MASK) | (reg##__##field##_MASK & ((u32)(val) << reg##__##field##__SHIFT)))
+
+With the shift of 0x13 the expression is `0x00100000 & (1 << 0x13)`, which
+is zero: the bit was cleared instead of set. The write-protection fault of
+the second hub was therefore never asked for, where Linux asks for it.
+
+The header is generated (`tools/gen_gc_regs.py` with the spec of the MMHUB
+in `tools/mmhub_regs_spec.txt`) and it now is generated again, from the AMD
+mmhub_3_0_2 headers: the shift is the one of the headers (0x14) and the
+register of the clear is in it. A check of every field of the four
+generated headers — the mask has to fit in the bits that start at the shift —
+finds no other pair like this one.
+
+What this does not change: every mapping the driver makes is readable and
+writeable (`rn_system_pte` and `rn_vram_pte` both carry the read, write
+and execute bits, and the flags of the request of a mapping are not looked
+at), so no page of a program is write-protected and the fault this bit asks
+for cannot happen yet. The bit makes the hub behave the way Linux makes it
+behave, and it is the bit that will matter when a page of a program is
+mapped without the write permission.
+
+What this does not do either: it does not handle the fault. The driver has
+no interrupt handler for the protection faults of the second hub; the clear
+is something the ladder asks for, the way it asks for a reset of a queue.
+
 ### Why the bridge cannot run yet, and what that says about this rung
 
 The path a Vulkan program takes on this card is the one of M4 and M5: the bridge
@@ -3092,6 +3151,13 @@ The memory in local VRAM is measured in part: the device-local pool hands its
 buffers out and the GPU writes into them (a device-local heap of a Vulkan
 program lands there), but the CPU cannot map that pool, so nothing of it has
 ever been read back.
+
+Checkpoint 0.0.96 — the protection faults of the second memory hub — has not
+run on the card yet. What is checked offline is the map of the registers (the
+control of the fault of the hub at 0x0688 in the 3.0.2 map and the bit that
+clears it, the shift of the write-protection fault of the context, and the
+fact that the same register is at 0x0708 in the 3.0.0 map of the other card)
+and the arithmetic of the generated header.
 
 The graphics queue of checkpoint 0.0.80 has run on the card: the MES mapped
 it, the queue is active, the clear state went out and the three self tests

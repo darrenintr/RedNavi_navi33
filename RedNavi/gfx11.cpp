@@ -444,6 +444,14 @@ void rn_vm_clear_fault(struct rn_device *adev) {
     WREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_CNTL, REG_SET_FIELD(tmp, GCVM_L2_PROTECTION_FAULT_CNTL, CLEAR_PROTECTION_FAULT_STATUS_ADDR, 0));
 }
 
+// MMVM_L2_PROTECTION_FAULT_STATUS of the second memory hub keeps the first fault until this clears it, the way the first hub does: the same bit of the same kind of register, the
+// control of the fault of the hub (checkpoint 0.0.96). Without it the status of the fault of 0.0.93 stays on the card and every fault after it looks like that one.
+void rn_mmhub_clear_fault(struct rn_device *adev) {
+    u32 tmp = RREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_PROTECTION_FAULT_CNTL);
+    WREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_PROTECTION_FAULT_CNTL, REG_SET_FIELD(tmp, MMVM_L2_PROTECTION_FAULT_CNTL, CLEAR_PROTECTION_FAULT_STATUS_ADDR, 1));
+    WREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_PROTECTION_FAULT_CNTL, REG_SET_FIELD(tmp, MMVM_L2_PROTECTION_FAULT_CNTL, CLEAR_PROTECTION_FAULT_STATUS_ADDR, 0));
+}
+
 void rn_gart_unmap_page(struct rn_device *adev, const struct rn_gmc *gmc, u32 page) {
     const u64 slot = gmc->pt_vram_offset + (u64)page * 8;
     rn_vram_wr32(adev, slot, 0);

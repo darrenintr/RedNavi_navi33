@@ -718,6 +718,7 @@ class RedNaviProbe : public IOService {
     uint64_t navi33LedgerOffset {0};               // the tables of the driver, in VRAM
     uint64_t navi33LedgerBytes {0};
     IODeviceMemory *navi33Aperture {nullptr};      // BAR0: the window the CPU reaches
+    uint32_t navi33MmhubFaultClears {0};             // how often the fault status of the second memory hub was cleared (checkpoint 0.0.96)
     void publishNavi33VramPool();
     void publishNavi33VisiblePool();
     void publishNavi33Vm();
@@ -3931,7 +3932,18 @@ public:
                 { u32 fs[2]; rn_vm_flush_stats(fs); o->flush_failures = fs[0]; o->flush_last_ack = fs[1]; }
                 o->queue_resets = gpuOwner->queueResets; o->gfx_queue_resets = gpuOwner->gfxQueueResets;
                 rn_gfx_ring_pointers(&gpuOwner->gpu, &o->gfx_rptr, &o->gfx_wptr);
-                if (req->flags & RN_UC_DIAG_CLEAR_FAULT) rn_vm_clear_fault(&gpuOwner->gpu);
+                if (req->flags & RN_UC_DIAG_CLEAR_FAULT) {
+                    rn_vm_clear_fault(&gpuOwner->gpu);
+                    // The second memory hub keeps its fault status too, and the
+                    // one of 0.0.93 is still on the card (checkpoint 0.0.96).
+                    // The register is the one of the 3.0.2 map, which is the
+                    // map of this card only: on the 3.0.0 of the other card the
+                    // same register is at 0x0708.
+                    if (gpuOwner->navi33Card) {
+                        rn_mmhub_clear_fault(&gpuOwner->gpu);
+                        gpuOwner->navi33MmhubFaultClears++;
+                    }
+                }
                 gpuOwner->publishNavi33MmhubVm();      // the fault of the MMHUB is latched until it is cleared: read it here, after the work
                 rc = kIOReturnSuccess;
             }
@@ -4331,12 +4343,13 @@ void RedNaviProbe::publishNavi33MmhubVm() {
                              "fault_status", "fault_addr_lo", "fault_addr_hi",
                              "gfx_fault_status", "gfx_fault_addr_lo", "gfx_fault_addr_hi",
                              "inv_sent", "inv_ack_ok", "inv_ack",
-                             "inv_api", "inv_req", "inv_sem"};
+                             "inv_api", "inv_req", "inv_sem",
+                             "fault_clears"};
     u32 s[15] = {0};
     if (navi33Card && navi33VmLastVmid) rn_mmhub_vm_state(&gpu, navi33VmLastVmid, s);
-    const u32 v[16] = {navi33VmLastVmid, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8],
-                       s[9], s[10], s[11], s[12], s[13], s[14]};
-    rnPublish(this, "navi33-mmhub-vm", n, v, 16);
+    const u32 v[17] = {navi33VmLastVmid, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8],
+                       s[9], s[10], s[11], s[12], s[13], s[14], navi33MmhubFaultClears};
+    rnPublish(this, "navi33-mmhub-vm", n, v, 17);
 }
 
 // The pool of local VRAM the card hands out (checkpoint 0.0.91): where it
