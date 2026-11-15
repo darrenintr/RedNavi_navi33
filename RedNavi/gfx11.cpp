@@ -663,12 +663,22 @@ void rn_mmhub_enable_user_contexts(struct rn_device *adev, u64 startVa, u64 endV
     }
 }
 
+// What the last invalidation of the second memory hub did: whether the
+// request went to the firmware, whether the acknowledge came, and what the
+// acknowledge register held. The telemetry of the hub publishes it
+// (checkpoint 0.0.93).
+struct MmhubInvalidateState {
+    u32 sent, ackOk, ack;
+};
+static MmhubInvalidateState gMmhubInvalidate;
+
 // What the second memory hub says about a user VMID: the page table base of
 // its context, the control of the context, and the fault each of the two
 // hubs latched (the GFXHUB for the engines, the MMHUB for the command
 // processor). The fault of the MMHUB is what a job of a connection produced
-// before the context of the MMHUB existed (checkpoint 0.0.92).
-void rn_mmhub_vm_state(struct rn_device *adev, u32 vmid, u32 out[10]) {
+// before the context of the MMHUB existed (checkpoint 0.0.92). The last
+// three words are the invalidation of the hub (checkpoint 0.0.93).
+void rn_mmhub_vm_state(struct rn_device *adev, u32 vmid, u32 out[12]) {
     const u32 c = vmid - 1, a = 2 * (vmid - 1);
     out[0] = rn_rreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32, a));
     out[1] = rn_rreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_HI32, a));
@@ -679,7 +689,9 @@ void rn_mmhub_vm_state(struct rn_device *adev, u32 vmid, u32 out[10]) {
     out[6] = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_STATUS);
     out[7] = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_ADDR_LO32);
     out[8] = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_ADDR_HI32);
-    out[9] = 0;
+    out[9] = gMmhubInvalidate.sent;
+    out[10] = gMmhubInvalidate.ackOk;
+    out[11] = gMmhubInvalidate.ack;
 }
 
 // The registers rn_mmhub_enable changes, for a before/after look: context 0 control, TLB control, L2 control, page table base, start and end.
@@ -2470,6 +2482,55 @@ int rn_navi33_vm_invalidate_probe(struct rn_device *adev, u32 vmid, struct rn_na
     return (out->sent && out->ackOk) ? 0 : 1;
 }
 
+// Asks the GFX firmware to invalidate the TLB of one VMID on the second
+// memory hub. Linux invalidates both hubs of a device: amdgpu_gpu_set_user_gpu_addr
+// walks the hubs of the device and gmc_v11_0_flush_gpu_tlb takes the hub as
+// an argument, so the MMHUB gets the same request as the GFXHUB, on engine
+// 17 of the hub ("Use register 17 for GART"). The frame is the one of the
+// GFXHUB (MESAPI__MISC, MESAPI_MISC__WAIT_REG_MEM) with the absolute offsets
+// of the request and of the acknowledge of the MMHUB, the way Linux hands
+// them to the firmware.
+//
+// The request is the one of the GFXHUB: the request register of the MMHUB
+// has the same layout (MMVM_INVALIDATE_ENG17_REQ__* in mmhub_regs.h is the
+// layout of GCVM_INVALIDATE_ENG17_REQ__*, the bit of the VMID in the first
+// field and the five invalidate bits above it).
+//
+// The private invalidation of the MMHUB (bit 25 of
+// regMMVM_L2_BANK_SELECT_RESERVED_CID2) is not done here: Linux does it on
+// the CPU path, and the CPU path is not used on this card (0.0.59).
+static void rn_navi33_mmhub_vm_invalidate(struct rn_device *adev, u32 vmid) {
+    gMmhubInvalidate.sent = 0;
+    gMmhubInvalidate.ackOk = 0;
+    gMmhubInvalidate.ack = 0;
+    if (!adev || vmid > 15) return;
+    // The absolute offsets of the request and of the acknowledge, the way
+    // Linux hands them to the firmware (SOC15_REG_OFFSET of the MMHUB): the
+    // base of the segment from the discovery plus the offset inside it.
+    const u32 reqOffset = gfxSoc15Offset(adev, RN_MMHUB_HWIP, 0,
+                                         regMMVM_INVALIDATE_ENG17_REQ_BASE_IDX,
+                                         regMMVM_INVALIDATE_ENG17_REQ);
+    const u32 ackOffset = gfxSoc15Offset(adev, RN_MMHUB_HWIP, 0,
+                                         regMMVM_INVALIDATE_ENG17_ACK_BASE_IDX,
+                                         regMMVM_INVALIDATE_ENG17_ACK);
+    union MESAPI__MISC frame;
+    memset(&frame, 0, sizeof(frame));
+    rn_navi33::vm_invalidate::fillFrame(&frame, vmid, reqOffset, ackOffset);
+    u32 status = 0;
+    gMmhubInvalidate.sent =
+        mesSendLate(adev, &frame, rn_navi33::vm_invalidate::kApiStatusDword, &status) ? 1u : 0u;
+    // The firmware waits for the acknowledge inside the frame, so the bit of
+    // the VMID is there when the frame is through. The wait is bounded all
+    // the same, the way the GFXHUB path waits for its acknowledge: a card
+    // that does not answer must not keep the caller here.
+    for (u32 i = 0; i < 10000u; ++i) {
+        const u32 ack = RREG32_SOC15(RN_MMHUB, 0, regMMVM_INVALIDATE_ENG17_ACK);
+        gMmhubInvalidate.ack = ack;
+        if (ack & (1u << vmid)) { gMmhubInvalidate.ackOk = 1u; break; }
+        udelay(1);
+    }
+}
+
 // Points the context of a VMID at its page table in VRAM and drops what
 // the TLBs hold for it. The invalidation goes through the firmware: a request
 // written by the CPU takes the translation unit of the hub and never gives it
@@ -2487,7 +2548,15 @@ int rn_navi33_vm_bind(struct rn_device *adev, u32 vmid, u64 tableVramOffset,
     // belongs to the tree of that VMID there as well (checkpoint 0.0.92).
     rn_wreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32, a), lower_32_bits(base));
     rn_wreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_HI32, a), upper_32_bits(base));
-    return rn_navi33_vm_invalidate_probe(adev, vmid, out);
+    // Both hubs keep what they translated for the VMID, and Linux drops it on
+    // both of them when the tree of a VMID is bound (amdgpu_gpu_set_user_gpu_addr
+    // walks the hubs of the device). The write of the fence of a job is a
+    // write of the command processor, and the command processor reaches memory
+    // through the MMHUB, so the MMHUB has to forget the tree as well
+    // (checkpoint 0.0.93).
+    const int rc = rn_navi33_vm_invalidate_probe(adev, vmid, out);
+    rn_navi33_mmhub_vm_invalidate(adev, vmid);
+    return rc;
 }
 
 // Asks the MES to write one register of the hub, the way Linux does it

@@ -4309,15 +4309,20 @@ void RedNaviProbe::publishNavi33Vm() {
 // fault that each of the two hubs latched. The write of the fence of a job
 // belongs to the context of the MMHUB (the command processor reaches memory
 // through it), so the fault of the MMHUB is the one that says whether the
-// write could be translated (checkpoint 0.0.92).
+// write could be translated (checkpoint 0.0.92). The last three words are
+// the invalidation of the MMHUB: whether the request went to the firmware,
+// whether the acknowledge came, and what the acknowledge register held
+// (checkpoint 0.0.93).
 void RedNaviProbe::publishNavi33MmhubVm() {
     const char *const n[] = {"vmid", "base_lo", "base_hi", "cntl",
                              "fault_status", "fault_addr_lo", "fault_addr_hi",
-                             "gfx_fault_status", "gfx_fault_addr_lo", "gfx_fault_addr_hi"};
-    u32 s[10] = {0};
+                             "gfx_fault_status", "gfx_fault_addr_lo", "gfx_fault_addr_hi",
+                             "inv_sent", "inv_ack_ok", "inv_ack"};
+    u32 s[12] = {0};
     if (navi33Card && navi33VmLastVmid) rn_mmhub_vm_state(&gpu, navi33VmLastVmid, s);
-    const u32 v[10] = {navi33VmLastVmid, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8]};
-    rnPublish(this, "navi33-mmhub-vm", n, v, 10);
+    const u32 v[13] = {navi33VmLastVmid, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8],
+                       s[9], s[10], s[11]};
+    rnPublish(this, "navi33-mmhub-vm", n, v, 13);
 }
 
 // The pool of local VRAM the card hands out (checkpoint 0.0.91): where it
