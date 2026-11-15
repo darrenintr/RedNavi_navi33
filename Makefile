@@ -221,7 +221,13 @@ $(OUT)/mtl_probe: RedNaviMTL/mtl_probe.m
 	@mkdir -p $(OUT)
 	clang -arch x86_64 -mmacosx-version-min=12.0 -framework Metal -framework Foundation $< -o $@
 
-mtl: $(MTLBUNDLE) $(OUT)/mtl_probe
+# The Vulkan layer under the Metal plug-in, in a plain process: it needs neither Metal nor the accelerator kext, so it can be
+# checked on a machine where the accelerator cannot be deployed (docs/NAVI33_NATIVE_BOOT_LADDER.md, checkpoint 0.0.112).
+$(OUT)/rn_mtl_selftest: tools/rn_mtl_selftest.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_vk.h mesa-bridge/test/vk_dispatch_spv.h
+	@mkdir -p $(OUT)
+	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/vulkan-headers-install/include -IRedNaviMTL -Imesa-bridge/test tools/rn_mtl_selftest.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c -o $@
+
+mtl: $(MTLBUNDLE) $(OUT)/mtl_probe $(OUT)/rn_mtl_selftest
 
 clean:
 	rm -rf build
