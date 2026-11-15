@@ -30,9 +30,9 @@
 
 #define BIG_SIZE   (16ull << 20)      // 4096 pages
 #define SMALL_SIZE (4ull << 20)       // 1024 pages
-#define VA_A       0x10000ull
-#define VA_B       0x1000000ull
-#define VA_C       0x2000000ull
+#define VA_A       0x10000ull         // the first address of the window
+#define VA_B       0x2000000ull       // after the 16 MB of the first one
+#define VA_C       0x3000000ull       // after the 4 MB of the second one
 
 static io_connect_t gConn;
 
@@ -83,10 +83,10 @@ static int makeBuffer(uint64_t size, uint32_t *handle)
     return 1;
 }
 
-static int mapBuffer(uint32_t handle, uint64_t va, uint64_t size)
+static kern_return_t mapBuffer(uint32_t handle, uint64_t va, uint64_t size)
 {
     struct rn_uc_va_map map = {handle, 0, va, 0, size};
-    return IOConnectCallStructMethod(gConn, RN_UC_VA_MAP, &map, sizeof(map), NULL, NULL) == KERN_SUCCESS;
+    return IOConnectCallStructMethod(gConn, RN_UC_VA_MAP, &map, sizeof(map), NULL, NULL);
 }
 
 static int unmapBuffer(uint64_t va, uint64_t size)
@@ -105,13 +105,12 @@ int main(void)
         printf("no navi33-vm property\n");
         return 1;
     }
-    printf("the connection has VMID %u and %u pages mapped\n", vmid, mapped);
+    // A connection that has just started has the page of its fence in its
+    // tree (checkpoint 0.0.90), so the count starts at one and not at zero.
+    const uint32_t base = mapped;
+    printf("the connection has VMID %u and %u pages mapped (the page of its fence)\n", vmid, base);
     if (vmid == 0) {
         printf("the connection did not get a VMID\n");
-        return 1;
-    }
-    if (mapped != 0) {
-        printf("a connection that just started has nothing mapped\n");
         return 1;
     }
 
@@ -120,13 +119,21 @@ int main(void)
         printf("the buffers were refused\n");
         return 1;
     }
-    if (!mapBuffer(handleA, VA_A, BIG_SIZE) || !mapBuffer(handleB, VA_B, SMALL_SIZE)) {
+    kern_return_t kr = mapBuffer(handleA, VA_A, BIG_SIZE);
+    printf("the mapping of the first buffer: 0x%x\n", kr);
+    if (kr != KERN_SUCCESS) {
+        printf("the mapping was refused\n");
+        return 1;
+    }
+    kr = mapBuffer(handleB, VA_B, SMALL_SIZE);
+    printf("the mapping of the second buffer: 0x%x\n", kr);
+    if (kr != KERN_SUCCESS) {
         printf("the mapping was refused\n");
         return 1;
     }
     readMapped(&mapped, &vmid);
     printf("two mappings (4096 and 1024 pages): %u pages mapped\n", mapped);
-    if (mapped != 4096 + 1024) {
+    if (mapped != base + 4096 + 1024) {
         printf("the count does not follow the mappings\n");
         return 1;
     }
@@ -137,7 +144,7 @@ int main(void)
     }
     readMapped(&mapped, &vmid);
     printf("after the unmapping of the first one: %u pages mapped\n", mapped);
-    if (mapped != 1024) {
+    if (mapped != base + 1024) {
         printf("the count did not go down\n");
         return 1;
     }
@@ -148,20 +155,22 @@ int main(void)
     }
     readMapped(&mapped, &vmid);
     printf("after the unmapping of the second one: %u pages mapped\n", mapped);
-    if (mapped != 0) {
-        printf("the count did not go back to zero\n");
+    if (mapped != base) {
+        printf("the count did not go back to what it was\n");
         return 1;
     }
 
     // The connection gives its VMID back with the mapping still in it: the
     // count has to be zero afterwards.
-    if (!mapBuffer(handleA, VA_C, BIG_SIZE)) {
+    kr = mapBuffer(handleA, VA_C, BIG_SIZE);
+    printf("the mapping of the third buffer: 0x%x\n", kr);
+    if (kr != KERN_SUCCESS) {
         printf("the mapping was refused\n");
         return 1;
     }
     readMapped(&mapped, &vmid);
     printf("one mapping again: %u pages mapped\n", mapped);
-    if (mapped != 4096) {
+    if (mapped != base + 4096) {
         printf("the count does not follow the mappings\n");
         return 1;
     }
