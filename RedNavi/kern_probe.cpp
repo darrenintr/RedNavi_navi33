@@ -1699,6 +1699,7 @@ void RedNaviProbe::navi33DcnState() {
           s.viewportWidth, s.viewportHeight, s.pitchPixels, (unsigned long long)s.surfaceMcAddress,
           s.otgEnabled ? 1 : 0, s.clockOn ? 1 : 0, s.pixelFormat);
     publishLiveScanout();
+    publishNavi33Scan();
     if (liveSurface.valid)
         IOLog("RedNavi: the live surface: VRAM 0x%llx, %ux%u, pitch %u bytes, %u bytes, %s\n",
               (unsigned long long)liveSurface.off, liveSurface.width, liveSurface.height, liveSurface.pitchBytes, liveSurface.bytes,
@@ -5118,6 +5119,9 @@ int RedNaviProbe::presentNavi33(uint32_t surface, bool wait, bool check) {
         IODelay(10);
     }
     navi33Scan.inuseMc = (uint64_t(rd(earliestHi)) << 32u) | rd(earliest);
+    navi33Scan.held = 0;
+    for (uint32_t i = 0; i < navi33Scan.ownCount; i++)
+        if (navi33Scan.inuseMc == kRNVramMcBase + navi33Scan.ownOff[i]) navi33Scan.held = 1;
     if (!taken) {
         // The hardware did not take it: the system gets its surface back and the program is told.
         wr(addrHi, static_cast<uint32_t>(navi33Scan.savedMc >> 32u));
@@ -5131,9 +5135,11 @@ int RedNaviProbe::presentNavi33(uint32_t surface, bool wait, bool check) {
     if (surface == 0) {
         navi33Scan.gives++;
         navi33Scan.status = kScanRestored;
+        frontSurface = 0;
     } else {
         navi33Scan.takes++;
         navi33Scan.status = kScanOk;
+        frontSurface = surface;
     }
     if (check) {
         // A second later: is it still ours? The system may have taken the display back.
@@ -5153,10 +5159,9 @@ int RedNaviProbe::presentNavi33(uint32_t surface, bool wait, bool check) {
 int RedNaviProbe::present(uint32_t surface, bool wait, bool check) {
     uint32_t b2 = 0;
     if (!fbReady) {
-        // The live surface of the Navi 33 (checkpoint 0.0.105): the display already scans that surface out, so there is nothing to flip.
-        // Saying so is honest: the picture a program writes into that surface is on the screen, and the system paints over it.
-        if (navi33Card && liveScanoutEnabled && liveSurface.valid && surface == 0) return 0;
-        // The scan source of this card (checkpoint 0.0.107): the display can be pointed at a surface of ours.
+        // The scan source of this card (checkpoint 0.0.107). Surface 0 is the system's own: asking for it gives the display
+        // back to it. Surfaces 1 and 2 are ours: asking for one of them points the display at it, so that what a program
+        // renders into it is on the screen and the system cannot paint over it.
         if (navi33Card) return presentNavi33(surface, wait, check);
         return -EINVAL;
     }
