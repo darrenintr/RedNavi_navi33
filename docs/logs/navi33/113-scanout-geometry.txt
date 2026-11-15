@@ -1,0 +1,49 @@
+Checkpoint 0.0.113 - the geometry of the scanout, published for the accelerator kext.
+RX 7600 (Navi 33), macOS 15.8.2, build 0.0.109 of the probe, boot 2026-11-15 20:45.
+The probe reads the timing generator of the pipe and publishes the geometry of the live
+surface; the accelerator kext reads it from the provider of the framebuffer or from the probe.
+
+ioreg -rn RedNaviProbe -l -x
+
+  "fb-width"        = 0x780          1920
+  "fb-height"       = 0x438          1080
+  "fb-pitch"        = 0x1e00         7680 bytes
+  "fb-scanout-phys" = 0x830000000    BAR0 of the card plus the offset of the surface (0)
+  "fb-timing"       = <13440200 8007 5800 2c00 9400 9808 3804 0400 0500 2400 6504 0101 0000 3c00 0000>
+
+  struct rn_mode of the timing:
+    pclk_khz   148499      148.5 MHz
+    hactive    1920
+    hfp        88
+    hsync      44          positive
+    hbp        148
+    htotal     2200
+    vactive    1080
+    vfp        4
+    vsync      5           positive
+    vbp        36
+    vtotal     1125
+    refresh_hz 60
+
+  The registers of the timing generator, as they stand:
+    otg_h_total            0x897        2199, the total is one more
+    otg_h_blank_start_end  0xc00840     2112 (the first pixel of the front porch), 192 (the first pixel of the picture)
+    otg_h_sync_a           0x2c0000     0 (the sync starts the line), 44 (the first pixel after it)
+    otg_v_total            0x464        1124, the total is one more
+    otg_v_blank_start_end  0x290461     1121 (the first line of the front porch), 41 (the first line of the picture)
+    otg_v_sync_a           0x50000      0 (the sync starts the frame), 5 (the first line after it)
+
+  The measurement:
+    frame_period_ns        0xfe50a4     16666724 ns, one frame
+    refresh_hz             0x3c         60
+    pixel_clock_khz        0x24413      148499
+    h_total                0x898        2200
+    v_total                0x465        1125
+    timing_agrees          0x1          the front porch, the picture, the back porch and the sync fill the line
+
+  The live surface:
+    navi33-live-scanout    offset 0, 0x7e9000 bytes, 1920x1080, pitch 7680
+
+The mode is the standard CEA-861 1920x1080 at 60 hertz: 148.5 MHz, a line of 2200 pixels
+(88 of front porch, 1920 of picture, 148 of back porch, 44 of sync) and a frame of 1125 lines
+(4 of front porch, 1080 of picture, 36 of back porch, 5 of sync).

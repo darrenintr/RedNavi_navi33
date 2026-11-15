@@ -4063,6 +4063,78 @@ RX 7800 XT drives its own framebuffer from `RedNaviFB` at a fixed place in
 the VRAM it chose, while on this card the surface the display scans belongs
 to the system of the day and its place in the VRAM is read, not chosen.
 
+### The geometry of the scanout for the accelerator (0.0.113, 2026-11-15): the first thing the accelerator kext needs here
+
+The accelerator kext reads the geometry of the scanout from the provider of the
+framebuffer: `fb-scanout-phys`, `fb-pitch`, `fb-height`, `fb-width` and
+`fb-timing`, the timing of the head in the layout of `struct rn_mode`. On the RX
+7800 XT the driver owns the framebuffer (`RedNaviFB`) and says where it put it.
+On this card the framebuffer is the one of the system (`.Display_boot`, an
+`IONDRVFramebuffer`), its provider is the PCI device `GFX0`, and the surface the
+display scans belongs to the system of the day: its place in the VRAM is read
+from the registers of the display engine, not chosen. So the probe publishes the
+geometry itself, from what it read:
+
+* the width, the height and the pitch of the live surface (`HUBP_VIEWPORT` and
+  `HUBPREQ_PITCH` of the pipe);
+* the physical address of it: the base of BAR0 plus the offset of the surface in
+  the VRAM (on this card the live surface is at the start of the VRAM, the offset
+  0; the other card puts its surface at a fixed place of its own, 0x08000000);
+* the timing of the head.
+
+The accelerator kext looks in two places now: the provider of the framebuffer
+first (the path of the other card), and the probe of the card after it, found
+among the children of the PCI device (`GFX0` has `RedNaviProbe`, `AMDSupport`
+and the framebuffer of the system as children).
+
+**The timing of the head.** The timing generator of the pipe (DCN 3.2.1) holds
+the totals, the blanking and the sync. The line it counts does not begin with
+the picture: it begins with the sync pulse, then comes the back porch, then the
+picture and then the front porch. The register of the total holds the total one
+less than the real one (amdgpu reads the largest total it can program as
+`OTG_H_TOTAL + 1`), the low half of the blanking is the first pixel of the front
+porch and the high half is the first pixel of the picture, and the sync register
+holds the start of the pulse and the first pixel after it. The picture of the pipe
+is in its viewport, and the two have to be the same width.
+
+**The pixel clock** cannot be read out of the display engine: the register that
+holds it (`DENTIST_DISPCLK_CNTL`) holds a divider, and the frequency it divides
+is in the clock manager. It is worked out from the refresh rate instead, and the
+refresh rate is measured: the frame counter of the timing generator is read until
+it moves and the clock of the kernel (`clock_get_system_nanotime`, which the
+kernel exports) says how long it took. The time between two moves is the period
+of a frame, whatever phase of the frame the first reading fell on, so four
+periods are measured and averaged.
+
+On the card (2026-11-15, the build 0.0.109): the geometry is published, the
+width 1920, the height 1080, the pitch 7680 bytes, the physical address
+0x830000000 (BAR0 of the card, the live surface is at the start of the VRAM), and
+the timing of the head: 148499 kHz, 1920x1080, a front porch of 88, a sync of 44
+(positive), a back porch of 148, a line of 2200, a front porch of 4 lines, a sync
+of 5 lines (positive), a back porch of 36 lines and a frame of 1125 lines. The
+frame period measured 16666724 ns, which is 59.99987 hertz, and the driver says
+60. The check that the porch, the picture, the back porch and the sync fill the
+line exactly (`timing_agrees`) is 1. This is the standard CEA-861 1920x1080 at
+60 hertz, down to the pixel clock of 148.5 MHz.
+
+Three things this rung had to learn, all of them worth writing down:
+
+* The pixel clock was a thousand times too small in the build before this one
+  (148 kHz instead of 148500 kHz): the clock of a line of 2200 pixels at 60
+  hertz is 148.5 MHz and a factor of a thousand was missing.
+* The two halves of the blanking are the first pixel of the front porch and the
+  first pixel of the picture, not the two ends of the blanking. Reading them the
+  other way gave a back porch of 2156 pixels in a line of 2200.
+* The host test of the DCN snapshot asserted that twelve registers are read,
+  but the snapshot reads nineteen since the checkpoint that read the state of the
+  pipe, so `make test` has been failing since then.
+
+What this is: the accelerator kext can find the scanout on this card, with the
+timing of the head the window server asks for. What it is not: nothing of the
+accelerator kext ran here. It cannot be deployed on this machine (its display is
+the only one), so the part of it that reads these properties is checked by
+reading the code, not by running it.
+
 ## What checkpoint 5 does, in order
 
 The order is the one the project's own policy demands
@@ -4224,6 +4296,22 @@ with `NAVI33_RLC_AUTOLOAD_UNSAFE=1`, and the Makefile does not track
 compiler flag changes: a clean rebuild is mandatory.
 
 ## Not verified on hardware
+
+Checkpoint 0.0.113 — the geometry of the scanout for the accelerator — ran on
+the card (2026-11-15): the probe publishes the width, the height, the pitch, the
+physical address and the timing of the head, and the timing is the standard
+CEA-861 1920x1080 at 60 hertz (148.5 MHz, a line of 2200 pixels, a frame of
+1125 lines), with the refresh rate measured on the frame counter of the timing
+generator (16666724 ns a frame, 59.99987 hertz). What is still read from the
+sources and checked against the shapes of this card rather than measured: the
+accelerator kext reading those properties and answering the link configuration of
+the head with them (command 0x921), the scanout memory it builds out of the
+physical address, and the copy of a surface into it: the accelerator kext cannot
+be deployed on this machine, because its display is the only one. The pixel
+clock is worked out from the measured refresh rate and the totals of the timing
+generator, not read out of the display engine, which holds only the divider of
+the clock and not its frequency; that it comes out at the standard 148.5 MHz is
+the check that the four numbers are right.
 
 Checkpoint 0.0.112 — the two layers under the accelerator — ran on the card
 (2026-11-15): the Vulkan swapchain presents at 60.03 fps, paced by the
