@@ -2598,6 +2598,74 @@ carried out, not that the write of the fence was translated right
 afterwards. If the fence comes back, the gap against Linux was the gap. If
 it does not, the tree of the MMHUB is still to be looked at.
 
+### What the thirty-third rnsmu=5 boot showed (0.0.93, 2026-11-15)
+
+The boot of 0.0.93 answered the question the rung was built for: the second
+memory hub did not acknowledge the invalidation. The request went to the
+firmware (`inv_sent` 1), and the acknowledge of engine 17 of the MMHUB
+never held the bit of the VMID (`inv_ack_ok` 0, `inv_ack` 0). The
+request register of the MMHUB was not read back in this boot, so it is not
+known whether the firmware wrote the request into the hub at all; that is
+what the telemetry of 0.0.94 asks.
+
+The comparison with Linux came out the same for every part that could be
+checked offline: the MMHUB's invalidate engine 17 sits at the same address
+as in Linux (`mmhub_3_0_2_offset.h`: SEM 0x06e2, REQ 0x06f4, ACK 0x0706,
+and the address range of the engine at 0x0729 and 0x072a), the request
+value has the same layout as `mmhub_v3_0_get_invalidate_req` builds, and
+Linux writes the request of the MMHUB to the same register this driver
+writes it to (`gmc_v11_0_flush_gpu_tlb` takes the hub of the device and
+adds the distance between the invalidate engines to the base of engine 0;
+the base of the MMHUB is `regMMVM_INVALIDATE_ENG0_REQ`).
+
+What the boot showed about the bridge is the more useful part:
+
+* The fence of a connection comes back. The program of user space
+  (`tools/native_boot/navi33_uc_vm_probe.c`) submitted its dispatch, the
+  fence of the connection reached the sequence number, and the wait ended on
+  the end-of-pipe interrupt of the card.
+* The bridge's own fence comes back as well, as long as nothing faults:
+  `mesa-bridge/test/bridge_bisect` got the fence after the maps, after a
+  hundred buffers and after the buffer of 64 MB the driver refused, and the
+  value the shader stored was 0x600dc0de every time.
+* The faulting dispatch is what stops it. The fourth step of the bisect
+  dispatches into a page that is not mapped, and from then on no fence of
+  that card comes back: the fifth step, the sixth step and the whole of
+  `bridge_test` after it wait for a fence that never comes.
+
+So the chain of the failure of the bridge is: the driver refuses to map 64
+MB, the bridge dispatches into the buffer it was refused, the dispatch
+faults, and the fault takes the fence path of the card down with it.
+
+Why the driver refuses the 64 MB is a matter of arithmetic: the pool of the
+table pages had sixteen pages for each VMID, and a window of 64 MB needs
+thirty-two page tables of 2 MB and the three directories above them. The
+refusal was never a question of the size of the buffer but of the size of
+the pool.
+
+The fault of the virtual memory is latched on the GFXHUB and never cleared
+(`gfx_fault_status` 0x14115d, the address 0x8_0000_41ff), and Linux
+clears the status of a fault when it handles it. That is the next question
+after the pool.
+
+### What 0.0.94 does about it: the pool of the table pages is shared
+
+Linux takes the tables of a process from the pool of the device and gives
+them back when the process is gone (amdgpu_vm_ptb_alloc,
+amdgpu_vm_ptb_free). This driver gave every VMID a slice of its own, and
+the slice was too small for one window of 64 MB.
+
+0.0.94 makes the pool shared: a page belongs to one connection at a time
+and goes back to the pool when that connection gives its VMID back. The
+pool is the whole mebibyte the VRAM ledger owns for the trees, which is 256
+pages, and a connection that maps 64 MB takes 38 of them. The state of the
+pool is published (`pool_used`, `pool_free`).
+
+The rung also publishes what the invalidation of the second memory hub
+left behind: the api status of the frame, the request register of the hub
+after the frame and the semaphore of the engine, so that the next boot can
+say whether the request reached the hub at all.
+
 ### Why the bridge cannot run yet, and what that says about this rung
 
 The path a Vulkan program takes on this card is the one of M4 and M5: the bridge
@@ -2801,13 +2869,21 @@ a VMID whose page table is the one of the native path; a tree the driver built
 itself has never been walked by the hardware.
 
 Checkpoint 0.0.93 — the invalidation of the TLB of the MMHUB for a user
-VMID — has not run on the card yet. What is read from the Linux sources and
-checked against the shapes of this card is the frame (the one of the GFXHUB),
-the absolute offsets of the request and of the acknowledge of the MMHUB, the
-bits of the VMID in the request and the acknowledge the hub gives for that
-VMID. Whether the firmware takes a request for the second hub at all, and
-whether the second hub acknowledges it for that VMID, is what the next boot
-answers.
+VMID — ran on the card (2026-11-15): the firmware took the request and the
+second hub did not acknowledge it (`inv_sent` 1, `inv_ack_ok` 0). What
+is still read from the Linux sources and checked against the shapes of this
+card is the frame (the one of the GFXHUB), the absolute offsets of the
+request and of the acknowledge of the MMHUB, the bits of the VMID in the
+request and the acknowledge the hub gives for that VMID; whether the request
+reached the register of the hub at all is what 0.0.94 reads back.
+
+Checkpoint 0.0.94 — the pool of the table pages shared by the VMIDs — has
+not run on the card yet. What is checked offline is the size of the pool
+against the range the VRAM ledger owns (256 pages in the mebibyte of the
+trees), the number of the pages a window of 64 MB needs (38) and the
+bookkeeping of the pages: a page belongs to one connection at a time and
+goes back to the pool when that connection gives its VMID back, which the
+host test of the pool checks.
 
 The graphics queue of checkpoint 0.0.80 has run on the card: the MES mapped
 it, the queue is active, the clear state went out and the three self tests
