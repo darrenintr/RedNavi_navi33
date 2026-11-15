@@ -34,6 +34,23 @@ After these, `performTransaction` runs about 10 times a second with a 1920x1080 
 - `RunFullDisplayPipe` asserts when `m_combinedLUTTexture` is nil. It is a `R32Float` 1D array texture (16384 x 3 or 6). The plug-in accepted only 2D and 3D. 1D and 1D array textures are now one image row per slice (`RedNaviMTL/compute.m`), blits with a slice move the row.
 - Command buffers: `-commitAndWaitUntilSubmitted` is the private commit that SkyLight's `MetalContext::Flush` sends (found by counting the selectors sent inside `Flush` with `tools/ws_flush.sh` and decoding them with `tools/ws_msgs_decode.py`). It was not implemented, so every command buffer of CoreAnimation was enqueued, filled and released without ever running (the plug-in now logs "command buffer released without commit"). `commitAndWaitUntilSubmitted`, `...Scheduled` and `...Completed` now call `commit`, which is synchronous here. This was the last step to a non-black screen.
 
+## 5. The display machine of the family asks its pipe without checking it
+
+`IOAccelDisplayMachine::isFramebufferActive(0)` and `isDeferred(0)` answer
+the questions about a head by calling the pipe at that index, and they do not
+check it for null: with no pipe the family reads at pipe+0x298 and the
+machine panics. The family makes a pipe when the framebuffer of the card is
+opened, so a machine whose framebuffer is not the one of the system has no
+pipe until that framebuffer is opened. The accelerator kext therefore looks
+for the pipe before it asks any question about the head; when there is none,
+it finds the framebuffer of the card below the PCI device and gives it to
+the display machine, which makes the pipe; and a machine with neither is
+left alone.
+
+Measured on the RX 7600 (checkpoint 0.0.117, 2026-11-15): the panic report
+`Kernel-2026-11-15-220213.panic`, `IOAccelDisplayPipe::isActive()` at
+pipe+0x298, called from the delayed task of `RedNaviAccel2`.
+
 ## Installing kexts on this machine (lessons)
 
 - `rn_install.sh` only calls `kmutil load -p`, which loads the kext for the running kernel. The auxiliary kernel collection (`/Library/KernelCollections/AuxiliaryKernelExtensions.kc`) is rebuilt on the next boot only after the user approves the changed extension in System Settings (Privacy & Security). Until then the previous build keeps loading. Check the collection's date and a string of the new build in it (`grep -a`), and the size of the loaded kext in `kmutil showloaded`, before trusting a test.

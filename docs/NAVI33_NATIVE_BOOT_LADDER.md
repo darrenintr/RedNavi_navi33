@@ -4295,6 +4295,57 @@ of 0.0.113 and already answers the window server active attribute, becomes
 the display of index 0), and the Metal plug-in has to be installed and free of
 the crash that the M6 study found in it.
 
+### The framebuffer slot of this card, and the panic in the display machine (0.0.117, 2026-11-15)
+
+Checkpoint 0.0.116 left two things missing: the framebuffer of the card had
+to be ours, and the Metal plug-in had to be free of its crash. The first of
+them is this rung.
+
+**The slot.** IOKit gives a provider one client per match category, and the
+framebuffer of the system (`IONDRVFramebuffer` of `IONDRVSupport`) takes the
+`IOFramebuffer` category on the PCI device of a display controller. Two of
+the personalities of `IONDRVSupport` match the node name `display` with a
+probe score of 20000, and the node of this card is named `display` (the
+property `IOName` on `GFX0`). The class `RedNaviFbSlot` in the probe kext
+takes the same category on the same node with a probe score of 30000, so the
+framebuffer of the system is never created. The class does nothing else: it
+marks the PCI device with the property `rednavi-fb-slot` and asks the probe
+to publish the properties of the framebuffer. The probe publishes them only
+when the slot is ours and the geometry of the scanout is known (one mode,
+the one the pipe is lit for), and `RedNaviFB` matches the property
+`rednavi-fb-ready` and becomes the framebuffer of the card. Without the
+boot-arg `rednavi_navi33_fb=1` the class does not attach at all, and the
+machine is what it was.
+
+**The first boot: a panic in the display machine.** The window server did not
+come up, and the machine panicked 190 seconds into the boot. The report
+(`/Library/Logs/DiagnosticReports/Kernel-2026-11-15-220213.panic`) says
+`IOAccelDisplayPipe::isActive()` at pipe+0x298, called from the delayed task
+of `RedNaviAccel2`, the task that registers the accelerator 180 seconds
+after the boot. The cause is in the family: the display machine answers the
+questions about a head through its pipe, and it does not check the pipe for
+null. There was no pipe, because the family makes one when the framebuffer
+of the card is opened, and the framebuffer of the card was not the one of the
+system any more.
+
+**The fix.** The accelerator looks for the pipe first. When there is none, it
+finds the framebuffer of the card below the PCI device (the one of the
+system is a child of the PCI device, ours is a child of the probe, which is
+a child of the PCI device) and gives it to the display machine, which makes
+the pipe. A machine with neither a pipe nor a framebuffer is left alone, and
+every question about the head is asked only when a pipe is there.
+
+**What is verified**: the panic and its cause (the report, and the log of the
+accelerator, which stops at the line before the question that crashed), and
+the fix (the kext compiles, has no unresolved symbol of its own, and is in
+the auxiliary kernel collection). **What is not verified**: that the
+framebuffer of the card comes up, that the window server draws the desktop
+on it, and that the accelerator finds it: the boot with the fix has not run
+yet. The state of the display is collected from outside the kernel every
+second (the slot on the PCI node, what the probe published, the framebuffers
+in the registry, the window server) into
+`/Users/darren/rednavi-accel2-watch.log`, which survives a panic.
+
 ## What checkpoint 5 does, in order
 
 The order is the one the project's own policy demands
@@ -4456,6 +4507,19 @@ with `NAVI33_RLC_AUTOLOAD_UNSAFE=1`, and the Makefile does not track
 compiler flag changes: a clean rebuild is mandatory.
 
 ## Not verified on hardware
+
+Checkpoint 0.0.117 — the framebuffer slot of this card — was deployed and
+booted once, and the boot panicked in the display machine of the family
+before the window server came up (the report and the cause are in the
+section above). What is verified: the class that takes the slot, the
+properties the probe publishes for the framebuffer kext, the panic and its
+cause, and the fix of the accelerator kext (it compiles, has no unresolved
+symbol of its own, and is in the auxiliary kernel collection). What is not
+verified: that the slot is taken on this card, that the framebuffer of the
+card is created and that the window server draws the desktop on it: the boot
+with the fix of the accelerator has not run yet, and the state of the display
+is collected from outside the kernel into
+`/Users/darren/rednavi-accel2-watch.log` for that boot.
 
 Checkpoint 0.0.114 — the accelerator kext on this card — ran on the card
 (2026-11-15): the kext is loaded and its node is registered, the family runs

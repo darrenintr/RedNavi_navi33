@@ -25,6 +25,33 @@ buffer of the host into an image) and the bridge answered it without a word. 0.0
 
 0.0.115 and 0.0.116 are the display pipe of the accelerator on this card, and they are where the last missing piece of the chain shows itself. With `rednavi_accel2_pipe=1` the display machine of the family is armed (the framebuffer of the system is found, the mode change and `enableAccelerator` are told to it, the pipe is active at `pipe+0x298` = 1, the capabilities are published), and the window server opens the accelerator: 47 surface clients, 4 device clients and 4 memory clients, all answered successfully. Two CoreDisplay switches were needed for that and they are user defaults, not boot-args: `enableWSAA` and `useIOP` in the domain `com.apple.CoreDisplay`; the strings of CoreDisplay show that the vendor of a framebuffer is read from the substring of its class name and that the switches have a variant per vendor, and the framebuffer of the system is an `IONDRVFramebuffer` that matches none of them, so only the global switch opens the gate for it. The client of the display pipe (type 4) is the one the family refuses (0xe00002c7, the family has no case for it); the accelerator makes it itself with `rednavi_accel2_pipe_hand=1`, and then CoreDisplay asks the link configuration of the head 44 times, and the answer comes from the timing the probe published in 0.0.113. That is as far as the accelerator side goes, and then CoreDisplay asserts in `CoreDisplay_CreateDisplayForCGXDisplayDevice` and the window server crashes ten times in a row until the watchdog panics the kernel. The assert is in Apple's code and its text was not captured, but the order says what it is: it happens when the accelerator is ready before the window server starts, and not when it appears afterwards (in the boot after the panic, the window server started first, the accelerator registered 180 seconds later, and the link configuration was asked 44 times with no crash). The display is not ours: the framebuffer of the system does not answer the attribute of the window server active state the way the framebuffer of the other card does. So the desktop is still drawn by the window server with the CPU (197 per cent of it), and Metal has no device at all, the plug-in not being installed (`MTLCopyAllDevices` answers zero devices; the "Metal: Supported" of the system profiler is the property `MetalPluginName` of the accelerator, read without looking whether the bundle exists). The framebuffer has to be ours, and the plug-in has to be installed and free of its crash: two rungs, and the first of them is the framebuffer (the probe takes the IOFramebuffer slot on the PCI device with a probe score of 30000, so the framebuffer of the system is never created, and `RedNaviFB`, which already reads the geometry of 0.0.113 and already answers the window server active attribute, becomes the display of index 0).
 
+0.0.117 is the framebuffer slot of this card, the first of the two rungs the
+last paragraph names. The framebuffer of the system (`IONDRVFramebuffer` of
+`IONDRVSupport`) takes the `IOFramebuffer` match category on the PCI
+device, and the class `RedNaviFbSlot` in the probe kext takes the same
+category with a probe score of 30000 (the personalities of `IONDRVSupport`
+match the node name `display` with 20000, and the node of this card is
+named `display`), so the framebuffer of the system is never created. The
+probe publishes the mode of the pipe it lit and the property
+`rednavi-fb-ready` when the slot is ours and the geometry of the scanout is
+known, and `RedNaviFB` matches that property and becomes the framebuffer of
+the card; with the boot-arg `rednavi_navi33_fb=1` off, the class does not
+attach at all and the machine is what it was. The first boot of it
+(2026-11-15) did not come up: the window server never started and the
+machine panicked 190 seconds into the boot, in the display machine of the
+family, which answers the questions about a head through its pipe without
+checking it for null (`IOAccelDisplayPipe::isActive()` at pipe+0x298, from
+the delayed task of the accelerator). The family makes a pipe when the
+framebuffer of the card is opened, and the framebuffer of the card was not
+the one of the system any more, so there was none. The accelerator kext now
+looks for the pipe first, finds the framebuffer of the card below the PCI
+device when the family did not give one, and leaves the machine alone when
+there is neither; it is version 0.0.2 and it is in the auxiliary kernel
+collection. The boot with that fix has not run yet: whether the slot is
+taken, whether the framebuffer of the card comes up, and whether the window
+server draws the desktop on it are still open, and the state of the display
+is collected from outside the kernel for that boot.
+
 Notes:
 - The path from the running DMCUB to a first picture is laid out step by step in `DC_PLAN.md`.
 - PSP initialises before display and graphics; the display firmware (DMUB) is loaded through it.
