@@ -687,7 +687,7 @@ class RedNaviProbe : public IOService {
     uint64_t navi33VmPool {0};                   // the base of the pool of table pages, in VRAM
     uint64_t navi33CpuVisible {0};               // the window the CPU reaches, in VRAM
     uint64_t navi33VmRoot[8] {0};                // the root directory (PDB2) of a VMID
-    uint32_t navi33VmPoolBits[8] {0};            // bit n: page n of the pool of a VMID is in use
+    rn_navi33::vm::Pool navi33VmPoolPages;          // the pool of the table pages, shared by the VMIDs
     bool navi33VmEnabled {false};                // the boot-arg rednavi_navi33_vm=1
     bool navi33VmReady {false};                  // the pool is there and the contexts are programmed
     uint32_t navi33VmMapped {0};                 // the pages a connection has mapped
@@ -4141,16 +4141,11 @@ void RedNaviProbe::vmUnmap(int vmid, uint64_t vaPage, uint32_t pages) {
 // through at every boot and the path the SDMA test writes through.
 uint64_t RedNaviProbe::navi33VmPageAlloc(uint32_t vmid) {
     if (vmid < rn_navi33::vm::kFirstVmid || vmid > rn_navi33::vm::kLastVmid) return 0;
-    uint32_t &bits = navi33VmPoolBits[vmid];
-    for (uint32_t p = 0; p < rn_navi33::vm::kPoolPagesPerVmid; p++) {
-        if (bits & (1u << p)) continue;
-        bits |= (1u << p);
-        const uint64_t off = navi33VmPool +
-            (static_cast<uint64_t>(vmid - rn_navi33::vm::kFirstVmid) * rn_navi33::vm::kPoolPagesPerVmid + p) * 4096ull;
-        for (uint32_t o = 0; o < 4096; o += 4) rn_vram_wr32(&gpu, off + o, 0);
-        return off;
-    }
-    return 0;
+    uint32_t page = 0;
+    if (!navi33VmPoolPages.alloc(vmid, &page)) return 0;   // the pool is empty
+    const uint64_t off = navi33VmPool + static_cast<uint64_t>(page) * 4096ull;
+    for (uint32_t o = 0; o < 4096; o += 4) rn_vram_wr32(&gpu, off + o, 0);
+    return off;
 }
 
 // The page table that holds the entry of the page `vaPage`, walking PDB2,
@@ -4232,7 +4227,7 @@ void RedNaviProbe::navi33VmGive(uint32_t vmid) {
         rn_navi33_vm_bind(&gpu, vmid, 0, &inv);
     }
     navi33VmRoot[vmid] = 0;
-    navi33VmPoolBits[vmid] = 0;
+    navi33VmPoolPages.release(vmid);   // the tables of the connection go back to the pool
     navi33VmLease.give(vmid);
     // The VMID is back in the pool and the tree is gone: the telemetry
     // says so (checkpoint 0.0.91).
@@ -4292,14 +4287,15 @@ void RedNaviProbe::navi33VmUnmap(uint32_t vmid, uint64_t vaPage, uint32_t pages)
 void RedNaviProbe::publishNavi33Vm() {
     const char *const n[] = {"enabled", "ready", "pool", "visible", "vmid_used",
                              "vmid", "root", "ack_ok", "mapped", "fail",
-                             "native_ready"};
+                             "native_ready", "pool_used", "pool_free"};
     const uint32_t v[] = {
         navi33VmEnabled ? 1u : 0u, navi33VmReady ? 1u : 0u,
         static_cast<uint32_t>(navi33VmPool),
         static_cast<uint32_t>(navi33CpuVisible),
         navi33VmLease.used(), navi33VmLastVmid,
         static_cast<uint32_t>(navi33VmLastRoot), navi33VmAckOk, navi33VmMapped,
-        navi33VmFail, navi33NativeReady ? 1u : 0u};
+        navi33VmFail, navi33NativeReady ? 1u : 0u,
+        navi33VmPoolPages.used(navi33VmLastVmid), navi33VmPoolPages.free()};
     rnPublish(this, "navi33-vm", n, v, sizeof(v) / sizeof(v[0]));
     publishNavi33MmhubVm();
 }
@@ -4317,12 +4313,13 @@ void RedNaviProbe::publishNavi33MmhubVm() {
     const char *const n[] = {"vmid", "base_lo", "base_hi", "cntl",
                              "fault_status", "fault_addr_lo", "fault_addr_hi",
                              "gfx_fault_status", "gfx_fault_addr_lo", "gfx_fault_addr_hi",
-                             "inv_sent", "inv_ack_ok", "inv_ack"};
-    u32 s[12] = {0};
+                             "inv_sent", "inv_ack_ok", "inv_ack",
+                             "inv_api", "inv_req", "inv_sem"};
+    u32 s[15] = {0};
     if (navi33Card && navi33VmLastVmid) rn_mmhub_vm_state(&gpu, navi33VmLastVmid, s);
-    const u32 v[13] = {navi33VmLastVmid, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8],
-                       s[9], s[10], s[11]};
-    rnPublish(this, "navi33-mmhub-vm", n, v, 13);
+    const u32 v[16] = {navi33VmLastVmid, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8],
+                       s[9], s[10], s[11], s[12], s[13], s[14]};
+    rnPublish(this, "navi33-mmhub-vm", n, v, 16);
 }
 
 // The pool of local VRAM the card hands out (checkpoint 0.0.91): where it

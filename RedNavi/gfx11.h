@@ -92,8 +92,8 @@ void rn_gfxhub_enable(struct rn_device *adev, const struct rn_gmc *gmc);
 void rn_mmhub_enable(struct rn_device *adev, const struct rn_gmc *gmc);   // mmhub_v3_0_gart_enable: the same GART window and page table on the second memory hub (Linux does both)
 // The user VMIDs on the second memory hub: the same page table contexts the GFXHUB has. Linux programs both hubs for every VMID (gfxhub_v3_0_setup_vm_pt_regs and mmhub_v3_0_setup_vm_pt_regs are the same thing for the two hubs), and the command processor reaches memory through the MMHUB, so the write of a fence belongs to its context as well (checkpoint 0.0.92).
 void rn_mmhub_enable_user_contexts(struct rn_device *adev, u64 startVa, u64 endVa, u32 depth, u32 firstVmid, u32 lastVmid);
-// What the second memory hub says about a user VMID: the page table base of its context, the control of the context, the fault the hub latched (the MMHUB and the GFXHUB each have one), and what the last invalidation of the hub did (sent, acknowledge, acknowledge value).
-void rn_mmhub_vm_state(struct rn_device *adev, u32 vmid, u32 out[12]);
+// What the second memory hub says about a user VMID: the page table base of its context, the control of the context, the fault the hub latched (the MMHUB and the GFXHUB each have one), and what the last invalidation of the hub did (sent, acknowledge, acknowledge value, the api status of the frame, the request register after it and the semaphore of the engine).
+void rn_mmhub_vm_state(struct rn_device *adev, u32 vmid, u32 out[15]);
 void rn_mmhub_state(struct rn_device *adev, u32 out[8]);
 void rn_mmhub_prepare_invalidation(struct rn_device *adev);
 int rn_mmhub_gart_flush(struct rn_device *adev);

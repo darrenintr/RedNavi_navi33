@@ -668,7 +668,7 @@ void rn_mmhub_enable_user_contexts(struct rn_device *adev, u64 startVa, u64 endV
 // acknowledge register held. The telemetry of the hub publishes it
 // (checkpoint 0.0.93).
 struct MmhubInvalidateState {
-    u32 sent, ackOk, ack;
+    u32 sent, ackOk, ack, apiStatus, reqAfter, sem;
 };
 static MmhubInvalidateState gMmhubInvalidate;
 
@@ -678,7 +678,7 @@ static MmhubInvalidateState gMmhubInvalidate;
 // processor). The fault of the MMHUB is what a job of a connection produced
 // before the context of the MMHUB existed (checkpoint 0.0.92). The last
 // three words are the invalidation of the hub (checkpoint 0.0.93).
-void rn_mmhub_vm_state(struct rn_device *adev, u32 vmid, u32 out[12]) {
+void rn_mmhub_vm_state(struct rn_device *adev, u32 vmid, u32 out[15]) {
     const u32 c = vmid - 1, a = 2 * (vmid - 1);
     out[0] = rn_rreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32, a));
     out[1] = rn_rreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_HI32, a));
@@ -692,6 +692,9 @@ void rn_mmhub_vm_state(struct rn_device *adev, u32 vmid, u32 out[12]) {
     out[9] = gMmhubInvalidate.sent;
     out[10] = gMmhubInvalidate.ackOk;
     out[11] = gMmhubInvalidate.ack;
+    out[12] = gMmhubInvalidate.apiStatus;
+    out[13] = gMmhubInvalidate.reqAfter;
+    out[14] = gMmhubInvalidate.sem;
 }
 
 // The registers rn_mmhub_enable changes, for a before/after look: context 0 control, TLB control, L2 control, page table base, start and end.
@@ -2503,6 +2506,9 @@ static void rn_navi33_mmhub_vm_invalidate(struct rn_device *adev, u32 vmid) {
     gMmhubInvalidate.sent = 0;
     gMmhubInvalidate.ackOk = 0;
     gMmhubInvalidate.ack = 0;
+    gMmhubInvalidate.apiStatus = 0;
+    gMmhubInvalidate.reqAfter = 0;
+    gMmhubInvalidate.sem = 0;
     if (!adev || vmid > 15) return;
     // The absolute offsets of the request and of the acknowledge, the way
     // Linux hands them to the firmware (SOC15_REG_OFFSET of the MMHUB): the
@@ -2519,6 +2525,7 @@ static void rn_navi33_mmhub_vm_invalidate(struct rn_device *adev, u32 vmid) {
     u32 status = 0;
     gMmhubInvalidate.sent =
         mesSendLate(adev, &frame, rn_navi33::vm_invalidate::kApiStatusDword, &status) ? 1u : 0u;
+    gMmhubInvalidate.apiStatus = status;
     // The firmware waits for the acknowledge inside the frame, so the bit of
     // the VMID is there when the frame is through. The wait is bounded all
     // the same, the way the GFXHUB path waits for its acknowledge: a card
@@ -2529,6 +2536,13 @@ static void rn_navi33_mmhub_vm_invalidate(struct rn_device *adev, u32 vmid) {
         if (ack & (1u << vmid)) { gMmhubInvalidate.ackOk = 1u; break; }
         udelay(1);
     }
+    // What the request register holds after the frame: the request itself
+    // says that the firmware wrote it into the hub, and anything else says
+    // that it did not (checkpoint 0.0.94).
+    gMmhubInvalidate.reqAfter =
+        RREG32_SOC15(RN_MMHUB, 0, regMMVM_INVALIDATE_ENG17_REQ);
+    gMmhubInvalidate.sem =
+        RREG32_SOC15(RN_MMHUB, 0, regMMVM_INVALIDATE_ENG17_SEM);
 }
 
 // Points the context of a VMID at its page table in VRAM and drops what

@@ -40,15 +40,17 @@ namespace rn_navi33 { namespace vm {
 constexpr uint64_t kPage = 4096ull;
 constexpr uint32_t kFirstVmid = 1u;
 constexpr uint32_t kLastVmid = 7u;
-constexpr uint32_t kVmidCount = kLastVmid - kFirstVmid + 1u;
 
 // PDB2, PDB1, PDB0 and the page table of the window.
 constexpr unsigned kTablesPerVmid = 4u;
-// The pool of table pages, one VMID at a time: the first milestone needs one
-// window of 2 MB per connection, and a window that grows takes another page
-// table from the same pool.
-constexpr uint32_t kPoolPagesPerVmid = 16u;
-constexpr uint64_t kPoolBytes = static_cast<uint64_t>(kPoolPagesPerVmid) * kVmidCount * kPage;
+// The pool of the table pages is shared by the VMIDs, the way Linux takes the
+// tables of a process from the pool of the device and gives them back when
+// the process is gone (amdgpu_vm_ptb_alloc, amdgpu_vm_ptb_free). One
+// connection that maps 64 MB needs 32 page tables of 2 MB and the three
+// directories above them, so the pool has to hold more than the tables of one
+// connection: the mebibyte the ledger owns for the trees is 256 pages.
+constexpr uint32_t kPoolPages = 256u;
+constexpr uint64_t kPoolBytes = static_cast<uint64_t>(kPoolPages) * kPage;
 
 // The pool of the table pages is the range the VRAM ledger owns for the trees
 // of the user VMIDs: a mebibyte the ledger checked against the boot console.
@@ -63,16 +65,54 @@ struct Tree {
     uint64_t pdb2 = 0, pdb1 = 0, pdb0 = 0, ptb = 0;
 };
 
-constexpr Tree treeAt(uint64_t pool, uint32_t vmid) {
-    Tree t{};
-    if (vmid < kFirstVmid || vmid > kLastVmid) return t;
-    const uint64_t base = pool + static_cast<uint64_t>(vmid - kFirstVmid) * kPoolPagesPerVmid * kPage;
-    t.pdb2 = base;
-    t.pdb1 = base + kPage;
-    t.pdb0 = base + 2ull * kPage;
-    t.ptb = base + 3ull * kPage;
-    return t;
-}
+// The owner of every page of the pool: 0 when the page is free, otherwise
+// the VMID that took it plus one. The pool is shared, so a page belongs to
+// one connection at a time and goes back to the pool when that connection
+// gives its VMID back.
+class Pool {
+public:
+    // A free page of the pool, taken for the VMID. False when the pool is
+    // empty.
+    bool alloc(uint32_t vmid, uint32_t *page) {
+        if (!page || vmid < kFirstVmid || vmid > kLastVmid) return false;
+        for (uint32_t p = 0; p < kPoolPages; p++) {
+            if (owner_[p]) continue;
+            owner_[p] = static_cast<uint8_t>(vmid + 1);
+            *page = p;
+            return true;
+        }
+        return false;
+    }
+    // The pages of the VMID go back to the pool: the connection is gone and
+    // its tree with it.
+    void release(uint32_t vmid) {
+        if (vmid < kFirstVmid || vmid > kLastVmid) return;
+        for (uint32_t p = 0; p < kPoolPages; p++) {
+            if (owner_[p] == static_cast<uint8_t>(vmid + 1)) owner_[p] = 0;
+        }
+    }
+    // The pages the VMID holds, and the pages that are free.
+    uint32_t used(uint32_t vmid) const {
+        if (vmid < kFirstVmid || vmid > kLastVmid) return 0;
+        uint32_t n = 0;
+        for (uint32_t p = 0; p < kPoolPages; p++) {
+            if (owner_[p] == static_cast<uint8_t>(vmid + 1)) n++;
+        }
+        return n;
+    }
+    uint32_t free() const {
+        uint32_t n = 0;
+        for (uint32_t p = 0; p < kPoolPages; p++) {
+            if (!owner_[p]) n++;
+        }
+        return n;
+    }
+    void reset() {
+        for (uint32_t p = 0; p < kPoolPages; p++) owner_[p] = 0;
+    }
+private:
+    uint8_t owner_[kPoolPages] {0};
+};
 
 // The pages the planner takes: the four tables and the page the entry points
 // at. The planner keeps them apart (PageAlias) and inside the VRAM.

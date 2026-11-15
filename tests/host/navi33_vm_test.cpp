@@ -52,18 +52,35 @@ int main() {
     assert(!poolFits(kLedgerVmTrees + 4, kLedgerVmTreesBytes));   // not page aligned
     assert(!poolFits(kLedgerVmTrees, kPoolBytes - 1));           // too small
     assert(poolFits(kLedgerVmTrees, kPoolBytes));                // exactly enough
-    // The four tables of a VMID are four pages of the pool of that VMID, and
-    // the VMIDs do not share a page.
-    const Tree t1 = treeAt(kPool, 1);
-    const Tree t2 = treeAt(kPool, 2);
-    assert(t1.pdb2 == kPool);
-    assert(t1.pdb1 == kPool + 4096);
-    assert(t1.pdb0 == kPool + 8192);
-    assert(t1.ptb == kPool + 12288);
-    assert(t2.pdb2 == kPool + kPoolPagesPerVmid * 4096);
-    // A VMID outside the pool has no tree.
-    assert(treeAt(kPool, 0).pdb2 == 0);
-    assert(treeAt(kPool, 8).pdb2 == 0);
+    // The pool of the table pages is shared by the VMIDs: a page belongs to
+    // one connection at a time, and it goes back to the pool when that
+    // connection gives its VMID back.
+    Pool pool;
+    uint32_t page = 0;
+    assert(pool.alloc(1, &page) && page == 0);
+    assert(pool.alloc(2, &page) && page == 1);
+    assert(pool.alloc(1, &page) && page == 2);
+    assert(pool.used(1) == 2 && pool.used(2) == 1);
+    assert(pool.free() == kPoolPages - 3);
+    // A VMID outside the pool of the connections gets nothing.
+    assert(!pool.alloc(0, &page));
+    assert(!pool.alloc(8, &page));
+    // The pages of a VMID go back to the pool when it gives its VMID back.
+    pool.release(1);
+    assert(pool.used(1) == 0 && pool.used(2) == 1);
+    assert(pool.free() == kPoolPages - 1);
+    // The pool runs out: a connection that maps 64 MB needs 32 page tables
+    // of 2 MB and the three directories above them.
+    while (pool.alloc(1, &page)) {}
+    assert(pool.free() == 0);
+    assert(!pool.alloc(3, &page));
+
+    // The four tables of a VMID are four pages of the pool.
+    Tree t1{};
+    t1.pdb2 = kPool;
+    t1.pdb1 = kPool + 4096;
+    t1.pdb0 = kPool + 8192;
+    t1.ptb = kPool + 12288;
 
     // A directory entry is the offset of the next table with the valid bit.
     assert(directoryEntry(t1.pdb1) == (t1.pdb1 | kPteValid));
@@ -98,7 +115,11 @@ int main() {
 
     // The tables may sit above the window the CPU reaches: the driver writes
     // them through the memory hub, which addresses any offset of the VRAM.
-    Tree far = treeAt(0x20000000ull, 1);
+    Tree far{};
+    far.pdb2 = 0x20000000ull;
+    far.pdb1 = 0x20001000ull;
+    far.pdb0 = 0x20002000ull;
+    far.ptb = 0x20003000ull;
     const Pages farPages = pagesOf(far, kBus);
     Bounds farBounds = bounds();
     farBounds.vramBytes = 0x40000000ull;
