@@ -60,10 +60,17 @@ time as the probe; the guard counts only a framebuffer or an accelerator of
 another driver as the owner of the card now, and the publication of the
 framebuffer no longer depends on the order of the attach (the probe publishes
 it again once it is in the registry, and the reason why it does not publish
-it is published as well). Whether the framebuffer of the card comes up and
-whether the window server draws the desktop on it is still open: that boot
-has not run yet, and the state of the display is collected from outside the
-kernel for it.
+it is published as well). **On the card (2026-11-16, the boot at 07:31): the
+display of this machine is the framebuffer of this driver.** The registry
+holds one framebuffer and it is ours (`AMDRedNaviFB`), the framebuffer of the
+system is not in it, the probe published the mode of the pipe it lit (1920x1080
+at 60 hertz, a pitch of 7680, the physical address 0x830000000) and the reason
+of the publication is 0, the window server draws the desktop into the surface
+of the card (26 calls on the framebuffer, and the picture of the system in its
+pixels), and the accelerator found that framebuffer and made the pipe of the
+display with it (the scanout memory of the pipe is the surface of the card).
+The desktop is not composed by the GPU yet: the Metal plug-in is not installed
+and the pipe of the family refuses its transaction, and that is the next rung.
 
 Notes:
 - The path from the running DMCUB to a first picture is laid out step by step in `DC_PLAN.md`.

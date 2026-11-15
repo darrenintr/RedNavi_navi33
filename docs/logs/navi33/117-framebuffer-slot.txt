@@ -1,0 +1,43 @@
+0.0.117 the framebuffer slot of the Navi 33, on the card (2026-11-16, boot from the USB stick at 07:31:41)
+
+boot-args of the stick:
+agdpmod=pikera amfi=0x80 ipc_control_port_options=0 -v keepsyms=1 debug=0x100 alcid=1 rednavi_navi33_unsafe_p4=1 rednavi_navi33_dma_owner_probe=1 rednavi_navi33_vram_owner_probe=1 rednavi_navi33_native_mes_step=5 rednavi_uc_anyone=1 rednavi_navi33_irq=1 rednavi_navi33_gfx_queue=1 rednavi_navi33_vm=1 rednavi_navi33_vram_pool=1 rednavi_navi33_dcn_state=45000 rednavi_navi33_live_scanout=1 rnsmu=5 rednavi_accel2=3 rednavi_accel2_delay=180 rednavi_accel2_pipe=1 rednavi_accel2_pipe_class=1 rednavi_accel2_exp=35 rednavi_navi33_fb=1 rednavi_fb_exp=8
+
+the framebuffers in the registry (the one of the system is not there):
+| |   |           | |   |   "IOClass" = "AMDRedNaviFB"
+
+
+what the probe published for the framebuffer kext:
+|   "fb-timing" = <12440200800758002c009400980838040400050024006504010100003c000000>
+|   "fb-modes" = <80070000380400003c00000000000000>
+|   "fb-refresh" = 0x3c
+|   "fb-width" = 0x780
+|   "fb-scanout-phys" = 0x830000000
+|   "fb-height" = 0x438
+|   "fb-pitch" = 0x1e00
+|   "fb-current-mode" = 0x0
+|   "rednavi-fb-publish-reason" = 0x0
+|   "rednavi-fb-ready" = Yes
+|   "fb-diag" = {"attr-sel"=<6d616c6376727377434448737063646872737263767372766664726d6664726d6664726d64706163767273774344487370636468727372637673727672737263>,"attr-kind"=<02000000020000000100000001000000020000000200000002000000020000000200000001000000020000000100000001000000020000000200000002000000>,"hash"=0x52803a80,"count"=0x1a,"pixels"=<dadadafffafafaffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff>,"calls"=<0f000000050000000e0000000000000007000000020000000000000001000000>}
+|   "IOPropertyMatch" = {"rednavi-fb-ready"=Yes}
+
+
+the marker of the slot on the PCI node:
+|   "rednavi-fb-slot" = Yes
+
+
+the framebuffer kext:
+|   "IOFBDependentIndex" = 0x0
+|   "boot-fb-removal" = "the framebuffer slot of this card is ours, there is nothing to remove"
+|   "AAPL,DisplayPipe" = <00000000>
+|   "IOFBDependentID" = 0x100000304
+
+
+the display machine of the accelerator, with our framebuffer:
+|   "rednavi-accel2-log" = ("probe on GFX0, stage 3","configureDevice(GFX0)","populateAccelConfig(0xffffff9040910c88)","IOAccelConfig +0x0: 00000000 00000000 00000000 00000000 00000000 00000000 00000001 00000000","IOAccelConfig +0x20: 00000000 00000000 00000001 00000001 10001000 00004000 00040000 00000200","newEventMachine: RedNaviEventMachine size 3376 -> 0xffffff90402b5000","event machine init(0xffffff9040910000, 1000, 1) asked by the family, called with (1000, 64): family init true, stamp page 0xffffffe0e4899000","newDisplayMachine: RedNaviDisplayMachine size 376 -> 0xffffff8b74337e80","createKernelGPUTask: IOAccelTask 0xffffff99d8d83e00, init(0xffffff9040910000, 4, allocators) -> true","family start -> true","registerService in 180 s","createDisplayPipe(0xffffff9040d56000 AMDRedNaviFB, 0)","newDisplayPipe -> 0xffffff86a87f6c00 (RedNaviDisplayPipe, 792 bytes)","newResource: 384 bytes -> 0xffffff8b74335d80","RedNaviDisplayPipe::init(0xffffff9040910000, 0xffffff8b74337e80, 0xffffff9040d56000, 0) -> 1","createDisplayPipe -> 0xffffff86a87f6c00","pipe 0xffffff86a87f6c00 +0x88 holds the accelerator","pipe 0xffffff86a87f6c00 +0x90 holds the display machine","pipe 0xffffff86a87f6c00 +0x98 holds the framebuffer","pipe words +0x70: 0 0 0 ffffff9040910000 ffffff8b74337e80 ffffff9040d56000 ffffff99d84ddb40 ffffff99d9ad3e00","pipe words +0xb0: 0 0 0 0 0 0 ffffff8b74335d80 0","display machine displayModeWillChange","display machine displayModeDidChange","RedNaviDisplayPipe::initFramebufferResource(0, 0xffffff8b74335d80), scanout memory","scanout memory 0xffffff8b74333500 after init: +0x40 7e9000, +0xc0 0, +0xc8 0","scanout memory: physical 830000000, 8294400 bytes (pitch 7680 x height 1080)","newMemoryMap: 280 bytes -> 0xffffff8b74333680","MemoryMap::commitIntoGPUPageTable(0xffffff8b74333680): scanout, true (memory at +0x18, task ffffff99d8d83e00, gpu address word +0x98 100000)","MemoryMap::releaseFromGPUPageTable(0xffffff8b74333680)","RedNaviDisplayPipe::destroyFramebufferResource(0, 0xffffff8b74335d80)","display machine displayModeWillChange","display machine displayModeDidChange","RedNaviDisplayPipe::initFramebufferResource(0, 0xffffff8b74335d80), scanout memory","scanout memory 0xffffff8b74333800 after init: +0x40 7e9000, +0xc0 0, +0xc8 0","scanout memory: physical 830000000, 8294400 bytes (pitch 7680 x height 1080)","newMemoryMap: 280 bytes -> 0xffffff8b74333980","MemoryMap::commitIntoGPUPageTable(0xffffff8b74333980): scanout, true (memory at +0x18, task ffffff99d8d83e00, gpu address word +0x98 100000)","MemoryMap::releaseFromGPUPageTable(0xffffff8b74333980)","RedNaviDisplayPipe::destroyFramebufferResource(0, 0xffffff8b74335d80)","display machine displayModeWillChange","display machine displayModeDidChange","RedNaviDisplayPipe::initFramebufferResource(0, 0xffffff8b74335d80), scanout memory","scanout memory 0xffffff8b74333b00 after init: +0x40 7e9000, +0xc0 0, +0xc8 0","scanout memory: physical 830000000, 8294400 bytes (pitch 7680 x height 1080)","newMemoryMap: 280 bytes -> 0xffffff8b74333c80","MemoryMap::commitIntoGPUPageTable(0xffffff8b74333c80): scanout, true (memory at +0x18, task ffffff99d8d83e00, gpu address word +0x98 100000)")
+  |   "attached-gpu-control-path" = "IOService:/AppleACPIPlatformExpert/PCI0@0/AppleACPIPCI/GPP8@3,1/IOPP/X161@0/IOPP/pci-bridge@0/IOPP/GFX0@0/RedNaviProbe/AMDRedNaviFB/AGPM"
+  |   "reg" = <000009000000000000000000000000000000000010000942000000000000000000000000000000101800094200000000000000000000000000002000200009010000000000000000000000000001000024000902000000000000000000000000000010003000090200000000000000000000000000000200>
+  |   "IOReportLegend" = ({"IOReportGroupName"="Interrupt Statistics (by index)","IOReportChannels"=((5291294645182070784,4295098369,"               First Level Interrupt Handler Count"),(5291294645182070785,4295098369,"              Second Level Interrupt Handler Count"),(5291294645182070786,4295098369,"        First Level Interrupt Handler Time (MATUs)"),(5291294645182070787,4295098369,"   Second Level Interrupt Handler CPU Time (MATUs)"),(5291294645182070788,4295098369,"Second Level Interrupt Handler System Time (MATUs)")),"IOReportChannelInfo"={"IOReportChannelUnit"=0},"IOReportSubGroupName"="GFX0 1"})
+  |   "device-id" = <80740000>
+  |   "revision-id" = <cf000000>
+  |   "IOInterruptSpecifiers" = (<1e00000007000000>,<0600000000000100>)

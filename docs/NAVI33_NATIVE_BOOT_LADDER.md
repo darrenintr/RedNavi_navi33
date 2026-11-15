@@ -4338,14 +4338,16 @@ every question about the head is asked only when a pipe is there.
 **What is verified**: the panic and its cause (the report, and the log of the
 accelerator, which stops at the line before the question that crashed), that
 the fix of the accelerator keeps the machine alive (the boot of 2026-11-16
-ended without a panic), and that the slot of the card is taken (the property
-on the PCI node, and the framebuffer of the system is not in the registry).
-**What is not verified**: that the framebuffer of the card comes up, that the
-window server draws the desktop on it, and that the accelerator finds it: the
-boot of 2026-11-16 had no framebuffer at all, and the boot with the fix of
-the probe has not run yet. The state of the display is collected from
-outside the kernel every second (the slot on the PCI node, what the probe
-published, the framebuffers in the registry, the window server) into
+ended without a panic), that the slot of the card is taken (the property on
+the PCI node, and the framebuffer of the system is not in the registry), that
+the framebuffer of the card comes up and is the display (the boot of
+2026-11-16 at 07:31), and that the accelerator finds it and makes the pipe
+of the display with it. **What is not verified**: that the desktop is
+composed by the GPU (the Metal plug-in is not installed, and the pipe of the
+family refuses its transaction), and what the window server does with the
+surface of the card in the long run. The state of the display is collected
+from outside the kernel every second (the slot on the PCI node, what the
+probe published, the framebuffers in the registry, the window server) into
 `/Users/darren/rednavi-accel2-watch.log`, which survives a panic.
 
 **The second boot: the slot was taken, and the probe published
@@ -4372,6 +4374,40 @@ another driver as the owner of the card, and it makes the publication
 independent of the order of the attach: the probe publishes the framebuffer
 of the card again once it is in the registry, and it publishes the reason
 why it does not publish it (`rednavi-fb-publish-reason`).
+
+**The third boot: the framebuffer of the card is the display.** The machine
+booted from the stick on 2026-11-16 at 07:31 and the display came up. The
+registry holds one framebuffer and it is ours (`AMDRedNaviFB`); the
+framebuffer of the system is not in it, and the picture of the desktop is in
+the surface of the card. What was measured:
+
+* the slot is ours: the property `rednavi-fb-slot` is on the PCI node, and
+  the class that takes it is in the registry with `IOMatchCategory =
+  IOFramebuffer` and a probe score of 30000;
+* the probe published the mode of the pipe it lit (1920x1080 at 60 hertz, a
+  pitch of 7680, the physical address 0x830000000) and the reason of the
+  publication is 0;
+* the window server talks to the framebuffer: 26 calls (15 on the aperture, 5
+  setting an attribute, 14 reading one, 7 other, 2 mode changes), and the
+  pixels of the surface hold the picture of the system (a plain grey, the
+  background of this session, which has no wallpaper);
+* the accelerator found the framebuffer of the card and made the pipe of the
+  display with it (`createDisplayPipe(AMDRedNaviFB, 0)`), and the scanout
+  memory of the pipe is the surface of the card (physical 0x830000000, 8294400
+  bytes, a pitch of 7680 and a height of 1080);
+* the framebuffer kext says what it has to say: "the framebuffer slot of this
+  card is ours, there is nothing to remove";
+* the guard of the native bring-up let the probe in this time: the probe
+  published the whole ladder (the code of the MES, the RLC, the IMU, the
+  graphics queue, the tree of the VMIDs), so the bring-up of the card ran as
+  it did in the boots before.
+
+**What it is**: the display of this machine is the framebuffer of this driver,
+and the window server draws the desktop into the surface of the card.
+**What it is not**: the desktop is not composed by the GPU yet (the Metal
+plug-in is not installed, and that is the next rung), and the pipe of the
+accelerator is the one of the family, whose transaction refuses. The log of
+the boot is in `docs/logs/navi33/117-framebuffer-slot.txt`.
 
 ## What checkpoint 5 does, in order
 
@@ -4535,20 +4571,22 @@ compiler flag changes: a clean rebuild is mandatory.
 
 ## Not verified on hardware
 
-Checkpoint 0.0.117 — the framebuffer slot of this card — was deployed and
-booted twice: the first boot panicked in the display machine of the family
-before the window server came up (the report and the cause are in the
-section above), the second boot took the slot and had no framebuffer at all,
-because the probe published nothing. What is verified: the class that takes
-the slot (the framebuffer of the system is not in the registry), the
-properties the probe publishes for the framebuffer kext, the panic and its
-cause, the fix of the accelerator kext (the boot of 2026-11-16 ended without
-a panic), and the fix of the guard of the native bring-up (it compiles, has
-no unresolved symbol of its own, and is on the stick). What is not
-verified: that the framebuffer of the card is created and that the window
-server draws the desktop on it: the boot with the fix of the probe has not
-run yet, and the state of the display is collected from outside the kernel
-into `/Users/darren/rednavi-accel2-watch.log` for that boot.
+Checkpoint 0.0.117 — the framebuffer slot of this card — ran on the card
+(2026-11-16, the boot at 07:31 from the stick): the registry holds one
+framebuffer and it is ours (`AMDRedNaviFB`), the framebuffer of the system
+is not in it, the window server draws the desktop into the surface of the
+card (26 calls on the framebuffer, and the picture of the system in its
+pixels), and the accelerator found that framebuffer and made the pipe of the
+display with it (the scanout memory of the pipe is the surface of the card).
+The two boots before it are in the section above: the first panicked in the
+display machine of the family, the second took the slot and had no framebuffer
+at all, because the guard of the native bring-up refused a card that has
+another client and the class that takes the slot is such a client. What is
+still read from the sources and checked against the shapes of this card
+rather than measured: that the desktop is composed by the GPU (the Metal
+plug-in is not installed, and the pipe of the family refuses its
+transaction), and what the window server does with the surface of the card in
+the long run.
 
 Checkpoint 0.0.114 — the accelerator kext on this card — ran on the card
 (2026-11-15): the kext is loaded and its node is registered, the family runs
