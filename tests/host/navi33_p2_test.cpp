@@ -102,14 +102,31 @@ static void dcnTests() {
     assign(bar,d,dc::kHubpreqFlip,pipe,0u);
     assign(bar,d,dc::kHubpreqHigh,pipe,static_cast<uint32_t>(mc >> 32u));
     assign(bar,d,dc::kHubpreqLow,pipe,static_cast<uint32_t>(mc));
+    // The timing of the pipe (checkpoint 0.0.113): the totals, the blanking and the sync. The blanking and the sync carry their two ends, the start in the low half and the end in the high half.
+    assign(bar,d,dc::kOtgHTotal,pipe,2200u);
+    assign(bar,d,dc::kOtgHBlankStartEnd,pipe,(2200u << 16u) | 1960u);
+    assign(bar,d,dc::kOtgHSyncA,pipe,(2016u << 16u) | 1984u);
+    assign(bar,d,dc::kOtgVTotal,pipe,1120u);
+    assign(bar,d,dc::kOtgVBlankStartEnd,pipe,(1120u << 16u) | 1080u);
+    assign(bar,d,dc::kOtgVSyncA,pipe,(1095u << 16u) | 1080u);
     assert(dc::snapshot(d,rd,pipe,output) == dc::Error::Ok);
-    assert(bar.reads == 12u && output.pipe == pipe);
+    assert(bar.reads == 25u && output.pipe == pipe);
     assert(output.otgEnabled && output.clockOn && !output.flipPending);
     assert(output.frame == 0x00fffffdu);
     assert(output.pixelFormat == 8u && !output.swizzle);
     assert(output.pitchPixels == 1920u);
     assert(output.viewportWidth == 1920u && output.viewportHeight == 1080u);
     assert(output.surfaceMcAddress == mc);
+    assert(output.hTotal == 2200u && output.vTotal == 1120u);
+    assert(output.hBlankStart == 1960u && output.hBlankEnd == 2200u);
+    assert(output.hSyncStart == 1984u && output.hSyncEnd == 2016u && output.hSyncWidth == 33u);
+    assert(output.vBlankStart == 1080u && output.vBlankEnd == 1120u);
+    assert(output.vSyncStart == 1080u && output.vSyncEnd == 1095u && output.vSyncWidth == 16u);
+    // The frame counter alone, for the loop that waits for the next frame.
+    uint32_t frame = 0;
+    const unsigned readsBefore = bar.reads;
+    assert(dc::readFrameCounter(d,rd,pipe,&frame) == dc::Error::Ok);
+    assert(bar.reads == readsBefore + 1u && frame == 0x00fffffdu);
     dc::Surface s{};
     s.mcAddress=mc+0x100000ull;
     s.ownedVramBegin=0x8000000000ull;

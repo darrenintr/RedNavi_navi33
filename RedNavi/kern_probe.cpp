@@ -81,6 +81,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <pexpert/pexpert.h>
+#include <kern/clock.h>
 #include "dcn_reglist.h"
 #include "dcn_replay.h"
 #include <IOKit/IODeviceTreeSupport.h>
@@ -672,6 +673,18 @@ class RedNaviProbe : public IOService {
     };
     LiveSurface liveSurface;
     bool liveScanoutEnabled {false};   // rednavi_navi33_live_scanout=1
+    // The timing of the pipe, as the timing generator holds it (checkpoint 0.0.113). The accelerator kext asks the display
+    // for the timing of the head it drives (command 0x921) and the answer is built from this.
+    struct LiveTiming {
+        bool valid {false};
+        uint32_t pclkKhz {0};
+        uint16_t hactive {0}, hfp {0}, hsync {0}, hbp {0}, htotal {0};
+        uint16_t vactive {0}, vfp {0}, vsync {0}, vbp {0}, vtotal {0};
+        uint8_t hsyncPos {0}, vsyncPos {0};
+        uint32_t refreshHz {0};
+    };
+    LiveTiming liveTiming;
+    void publishScanoutGeometry();
     // Why a buffer of the live surface could not be made (checkpoint 0.0.105). The code says which step refused, so a program that
     // cannot get the surface is not a guess.
     enum LiveBoReason : uint32_t {
@@ -1007,6 +1020,7 @@ private:
     void dmcubSnapshot(const char *property);
     bool ipBase(uint16_t hwId, uint32_t *base, uint32_t idx = 0, uint32_t *major = nullptr, uint32_t *minor = nullptr, uint32_t *rev = nullptr);
     void navi33DcnState();
+    bool measureFramePeriod(rn_navi33::dcn321::Device &dev, rn_navi33::dcn321::Reader &reader, uint64_t *ns);
     bool loadComponent(uint32_t mp0, const char *name, uint32_t cmd, const uint8_t *data, uint32_t len, uint32_t version);
     void loadPspChain();
     bool createPspRing();
@@ -1596,6 +1610,43 @@ static void rnZeroApertureRange(IODeviceMemory *aperture, uint64_t off, uint32_t
 // Reading the registers of a pipe that is not clocked can hang the machine (the reason the register list of the display
 // engine is only read on Linux), so the stage is opt-in and the operator picks the moment: rednavi_navi33_dcn_state=<ms>
 // reads that many milliseconds after the boot stage, late enough for the display of the system to be up.
+// The time of the kernel in nanoseconds (checkpoint 0.0.113). The system clock is the one the kernel exports and it
+// counts from the boot; it never goes backwards.
+static uint64_t rnClockNanoseconds() {
+    clock_sec_t sec = 0;
+    clock_nsec_t nsec = 0;
+    clock_get_system_nanotime(&sec, &nsec);
+    return static_cast<uint64_t>(sec) * 1000000000ull + nsec;
+}
+
+// The period of one frame, measured (checkpoint 0.0.113). The frame counter of the timing generator is read until it moves and the clock of the kernel says how long it took. The time between two
+// moves is the period of a frame, whatever phase of the frame the first reading fell on, and the refresh rate is the reciprocal of it. The counter is read alone, so the loop that waits for the
+// next frame costs little next to the frame itself. Four periods are measured and averaged, so that the error of the two clock reads is a small part of the answer.
+bool RedNaviProbe::measureFramePeriod(rn_navi33::dcn321::Device &dev, rn_navi33::dcn321::Reader &reader, uint64_t *ns) {
+    *ns = 0;
+    uint32_t counter = 0;
+    if (rn_navi33::dcn321::readFrameCounter(dev, reader, 0, &counter) != rn_navi33::dcn321::Error::Ok) return false;
+    const uint64_t start = rnClockNanoseconds();
+    uint64_t lastMove = 0, total = 0;
+    unsigned periods = 0, spins = 0;
+    while (periods < 4u) {
+        uint32_t now = 0;
+        if (rn_navi33::dcn321::readFrameCounter(dev, reader, 0, &now) != rn_navi33::dcn321::Error::Ok) return false;
+        if (now != counter) {
+            // If the counter moved more than once between two readings, the time covers that many periods.
+            const uint32_t moved = (now - counter) & rn_navi33::dcn321::kFrameMask;
+            counter = now;
+            const uint64_t t = rnClockNanoseconds();
+            if (lastMove && moved) { total += (t - lastMove) / moved; periods++; }
+            lastMove = t;
+            continue;
+        }
+        if ((++spins & 0xfffu) == 0 && (rnClockNanoseconds() - start) > 500000000ull) return false;   // half a second without a frame: the display is not running
+    }
+    *ns = total / periods;
+    return true;
+}
+
 void RedNaviProbe::navi33DcnState() {
     uint32_t delayMs = 0;
     if (!PE_parse_boot_argn("rednavi_navi33_dcn_state", &delayMs, sizeof(delayMs))) return;
@@ -1658,6 +1709,36 @@ void RedNaviProbe::navi33DcnState() {
     navi33Scan.metaMc = s.metaMcAddress;
     navi33Scan.savedMc = s.surfaceMcAddress;
     navi33Scan.known = (liveSurface.valid && s.earliestMcAddress == s.surfaceMcAddress) ? 1u : 0u;
+    // The timing of the head (checkpoint 0.0.113). The totals and the blanking come from the timing generator of the pipe,
+    // the active part of the picture from the viewport of the pipe. The pixel clock is not in the display engine: the
+    // register that holds it (DENTIST_DISPCLK_CNTL) holds a divider, and the frequency it divides comes from the clock
+    // manager, which is not readable here. It is worked out from the refresh rate instead, which is measured from the
+    // frame counter of the pipe.
+    if (liveSurface.valid && s.hTotal && s.vTotal && s.viewportWidth && s.viewportHeight) {
+        liveTiming.valid = true;
+        liveTiming.hactive = static_cast<uint16_t>(s.viewportWidth);
+        liveTiming.vactive = static_cast<uint16_t>(s.viewportHeight);
+        liveTiming.htotal = static_cast<uint16_t>(s.hTotal);
+        liveTiming.vtotal = static_cast<uint16_t>(s.vTotal);
+        liveTiming.hfp = s.hBlankStart > s.viewportWidth ? static_cast<uint16_t>(s.hBlankStart - s.viewportWidth) : 0;
+        liveTiming.hbp = s.hBlankEnd < s.hTotal ? static_cast<uint16_t>(s.hTotal - s.hBlankEnd) : 0;
+        liveTiming.vfp = s.vBlankStart > s.viewportHeight ? static_cast<uint16_t>(s.vBlankStart - s.viewportHeight) : 0;
+        liveTiming.vbp = s.vBlankEnd < s.vTotal ? static_cast<uint16_t>(s.vTotal - s.vBlankEnd) : 0;
+        liveTiming.hsync = static_cast<uint16_t>(s.hSyncWidth);
+        liveTiming.vsync = static_cast<uint16_t>(s.vSyncWidth);
+        liveTiming.hsyncPos = s.hSyncStart >= s.hBlankStart ? 1 : 0;
+        liveTiming.vsyncPos = s.vSyncStart >= s.vBlankStart ? 1 : 0;
+        // The pixel clock is the refresh rate times the total of a line times the total of a frame. The refresh rate is
+        // measured: the period of a frame is timed on the frame counter of the timing generator. It cannot be read out of
+        // the display engine, which holds only the divider of the clock and not its frequency.
+        uint64_t periodNs = 0;
+        const bool timed = measureFramePeriod(dev, reader, &periodNs);
+        const uint32_t hz = timed && periodNs ? static_cast<uint32_t>(1000000000ull / periodNs) : 0u;
+        liveTiming.refreshHz = hz;
+        liveTiming.pclkKhz = hz ? static_cast<uint32_t>((static_cast<uint64_t>(hz) * s.hTotal * s.vTotal + 500ull) / 1000ull) : 0;
+    } else {
+        liveTiming.valid = false;
+    }
     // Two surfaces of our own, the size of the live one, in the VRAM that the CPU reaches and that belongs to nobody
     // else. A program that renders into one of them and asks for it to be shown gets the display to scan it out.
     if (liveScanoutEnabled && liveSurface.valid && navi33VisiblePoolReady) {
@@ -1700,6 +1781,7 @@ void RedNaviProbe::navi33DcnState() {
           s.otgEnabled ? 1 : 0, s.clockOn ? 1 : 0, s.pixelFormat);
     publishLiveScanout();
     publishNavi33Scan();
+    publishScanoutGeometry();
     if (liveSurface.valid)
         IOLog("RedNavi: the live surface: VRAM 0x%llx, %ux%u, pitch %u bytes, %u bytes, %s\n",
               (unsigned long long)liveSurface.off, liveSurface.width, liveSurface.height, liveSurface.pitchBytes, liveSurface.bytes,
@@ -5236,6 +5318,43 @@ void RedNaviProbe::publishLiveScanout() {
         liveBoCreated, liveBoReason
     };
     rnPublish(this, "navi33-live-scanout", n, v, sizeof(v) / sizeof(v[0]));
+}
+
+// The geometry of the scanout, in the properties the accelerator kext reads (checkpoint 0.0.113). The accelerator asks the
+// framebuffer's provider for fb-scanout-phys, fb-pitch, fb-height and fb-timing: the physical address of the surface the
+// display scans, the row pitch, the number of rows and the timing of the head. On the RX 7800 XT the probe publishes these
+// because it drives its own framebuffer from RedNaviFB and knows where it put it; here the surface belongs to the system of
+// the day and its place in the VRAM is read from the registers of the display engine, not chosen, so the probe has to
+// publish them from what it read. The physical address is the address of the aperture of the VRAM plus the offset of the
+// surface in it, which is not the fixed place the other card uses.
+void RedNaviProbe::publishScanoutGeometry() {
+    if (!liveSurface.valid || !liveTiming.valid || !navi33Aperture) return;
+    const uint64_t phys = static_cast<uint64_t>(navi33Aperture->getPhysicalAddress()) + liveSurface.off;
+    setProperty("fb-width", liveSurface.width, 32);
+    setProperty("fb-height", liveSurface.height, 32);
+    setProperty("fb-pitch", liveSurface.pitchBytes, 32);
+    setProperty("fb-scanout-phys", phys, 64);
+    // The timing of the head, in the layout of struct rn_mode of RedNavi/edid.h: the accelerator reads it as raw bytes and
+    // builds the detailed timing the window server reads from it.
+    rn_mode m {};
+    m.pclk_khz = liveTiming.pclkKhz;
+    m.hactive = liveTiming.hactive;
+    m.hfp = liveTiming.hfp;
+    m.hsync = liveTiming.hsync;
+    m.hbp = liveTiming.hbp;
+    m.htotal = liveTiming.htotal;
+    m.vactive = liveTiming.vactive;
+    m.vfp = liveTiming.vfp;
+    m.vsync = liveTiming.vsync;
+    m.vbp = liveTiming.vbp;
+    m.vtotal = liveTiming.vtotal;
+    m.hsync_pos = liveTiming.hsyncPos;
+    m.vsync_pos = liveTiming.vsyncPos;
+    m.refresh_hz = static_cast<uint16_t>(liveTiming.refreshHz);
+    { OSData *t = OSData::withBytes(&m, sizeof(m)); if (t) { setProperty("fb-timing", t); t->release(); } }
+    IOLog("RedNavi: the geometry of the scanout: physical 0x%llx, %ux%u, pitch %u bytes, %ux%u@%u, %u kHz\n",
+          (unsigned long long)phys, liveSurface.width, liveSurface.height, liveSurface.pitchBytes,
+          liveTiming.hactive, liveTiming.vactive, m.refresh_hz, liveTiming.pclkKhz);
 }
 
 // What the display of this card was told to scan out, and what it has in use now (checkpoint 0.0.107).

@@ -22,6 +22,16 @@ constexpr uint32_t kOtgControl[4] = {0x1b41u,0x1bc1u,0x1c41u,0x1cc1u};
 constexpr uint32_t kOtgClock[4] = {0x1b85u,0x1c05u,0x1c85u,0x1d05u};
 constexpr uint32_t kOtgLock[4] = {0x1b8au,0x1c0au,0x1c8au,0x1d0au};
 constexpr uint32_t kOtgFrame[4] = {0x1b4cu,0x1bccu,0x1c4cu,0x1cccu};
+// The timing of the pipe (checkpoint 0.0.113): what the display engine is told to scan out, in the layout of the
+// register of the timing generator. The offsets are the same in dcn_3_0_0_offset.h and dcn_3_2_1_offset.h
+// (regOTG0_OTG_H_TOTAL 0x1b2a, V_TOTAL 0x1b2f, H_BLANK_START_END 0x1b2b, V_BLANK_START_END 0x1b36,
+// H_SYNC_A 0x1b2c, V_SYNC_A 0x1b37), checked against both headers.
+constexpr uint32_t kOtgHTotal[4] = {0x1b2au,0x1baau,0x1c2au,0x1caau};
+constexpr uint32_t kOtgHBlankStartEnd[4] = {0x1b2bu,0x1babu,0x1c2bu,0x1cabu};
+constexpr uint32_t kOtgHSyncA[4] = {0x1b2cu,0x1bacu,0x1c2cu,0x1cacu};
+constexpr uint32_t kOtgVTotal[4] = {0x1b2fu,0x1bafu,0x1c2fu,0x1cafu};
+constexpr uint32_t kOtgVBlankStartEnd[4] = {0x1b36u,0x1bb6u,0x1c36u,0x1cb6u};
+constexpr uint32_t kOtgVSyncA[4] = {0x1b37u,0x1bb7u,0x1c37u,0x1cb7u};
 constexpr uint32_t kHubpSurface[4] = {0x05e5u,0x06c1u,0x079du,0x0879u};
 constexpr uint32_t kHubpTiling[4] = {0x05e7u,0x06c3u,0x079fu,0x087bu};
 constexpr uint32_t kHubpViewport[4] = {0x05eau,0x06c6u,0x07a2u,0x087eu};
@@ -68,6 +78,10 @@ struct Snapshot {
     bool otgEnabled = false, clockOn = false, updateLocked = false,
          flipPending = false, dccEnabled = false, tmzEnabled = false,
          rotated = false;
+    // The timing of the pipe (checkpoint 0.0.113): the totals, the blanking and the sync of the timing generator.
+    // The active part of the picture comes from the viewport of the pipe, not from here.
+    uint32_t hTotal = 0, hBlankStart = 0, hBlankEnd = 0, hSyncStart = 0, hSyncEnd = 0, hSyncWidth = 0;
+    uint32_t vTotal = 0, vBlankStart = 0, vBlankEnd = 0, vSyncStart = 0, vSyncEnd = 0, vSyncWidth = 0;
 };
 
 constexpr bool frameAdvanced(uint32_t earlier, uint32_t later) {
@@ -87,6 +101,24 @@ inline Error offset(const Device &d, unsigned pipe, const uint32_t *regs,
     return Error::Ok;
 }
 
+// The frame counter of the pipe, read alone (checkpoint 0.0.113). A loop that waits for the next frame reads
+// this and nothing else: the whole snapshot is too slow to sit in.
+inline Error readFrameCounter(const Device &d, const Reader &reader,
+                               unsigned pipe, uint32_t *frame) {
+    if (d.pciDevice != kDevice || d.dcnVersion != kDcnVersion)
+        return Error::NotNavi33;
+    if (!d.safeReadConfirmed || !d.livePipeKnown)
+        return Error::NotKnownLive;
+    if (!reader.read32) return Error::ReadFailure;
+    if (pipe >= kPipes) return Error::BadAddress;
+    uint64_t at = 0;
+    const Error e = offset(d, pipe, kOtgFrame, at);
+    if (e != Error::Ok) return e;
+    if (!reader.read32(reader.context, at, frame)) return Error::ReadFailure;
+    *frame &= kFrameMask;
+    return Error::Ok;
+}
+
 inline Error snapshot(const Device &d, const Reader &reader,
                       unsigned pipe, Snapshot &out) {
     if (d.pciDevice != kDevice || d.dcnVersion != kDcnVersion)
@@ -99,6 +131,7 @@ inline Error snapshot(const Device &d, const Reader &reader,
     uint32_t ctl=0, clock=0, lock=0, flip=0, surface=0, tiling=0,
              viewport=0, pitch=0, extra=0, lo=0, hi=0;
     uint32_t earliest=0, earliestHi=0, inuse=0, inuseHi=0, meta=0, metaHi=0, flip2=0;
+    uint32_t hTotal=0, hBlank=0, hSync=0, vTotal=0, vBlank=0, vSync=0;
     // Explicitly read *only* the small set for an independently verified
     // live pipe. No broad DCN scan or automatic retries.
     struct ReadOne { const uint32_t *regs; uint32_t *value; };
@@ -111,7 +144,10 @@ inline Error snapshot(const Device &d, const Reader &reader,
         {kHubpreqLow, &lo}, {kHubpreqEarliest, &earliest},
         {kHubpreqEarliestHigh, &earliestHi}, {kHubpreqInuse, &inuse},
         {kHubpreqInuseHigh, &inuseHi}, {kHubpreqMeta, &meta},
-        {kHubpreqMetaHigh, &metaHi}, {kHubpreqFlip2, &flip2}
+        {kHubpreqMetaHigh, &metaHi}, {kHubpreqFlip2, &flip2},
+        {kOtgHTotal, &hTotal}, {kOtgHBlankStartEnd, &hBlank},
+        {kOtgHSyncA, &hSync}, {kOtgVTotal, &vTotal},
+        {kOtgVBlankStartEnd, &vBlank}, {kOtgVSyncA, &vSync}
     };
     for (const ReadOne &r : regs) {
         uint64_t at=0;
@@ -138,6 +174,21 @@ inline Error snapshot(const Device &d, const Reader &reader,
     s.metaMcAddress = (uint64_t(metaHi) << 32u) | meta;
     s.flipControl2 = flip2;
     s.tripleBuffer = (flip2 & (1u << 10)) != 0u;
+    // The timing of the pipe. The totals are the whole line and the whole frame; the blanking and the sync carry their
+    // two ends, the start in the low half and the end in the high half. The width of the sync is the end minus the start
+    // plus one, which is how the timing generator counts it.
+    s.hTotal = hTotal & 0x7fffu;
+    s.hBlankStart = hBlank & 0x7fffu;
+    s.hBlankEnd = (hBlank >> 16) & 0x7fffu;
+    s.hSyncStart = hSync & 0x7fffu;
+    s.hSyncEnd = (hSync >> 16) & 0x7fffu;
+    s.hSyncWidth = s.hSyncEnd >= s.hSyncStart ? s.hSyncEnd - s.hSyncStart + 1u : 0u;
+    s.vTotal = vTotal & 0xffffu;
+    s.vBlankStart = vBlank & 0x7fffu;
+    s.vBlankEnd = (vBlank >> 16) & 0x7fffu;
+    s.vSyncStart = vSync & 0x7fffu;
+    s.vSyncEnd = (vSync >> 16) & 0x7fffu;
+    s.vSyncWidth = s.vSyncEnd >= s.vSyncStart ? s.vSyncEnd - s.vSyncStart + 1u : 0u;
     out=s;
     return Error::Ok;
 }

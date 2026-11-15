@@ -26,6 +26,7 @@
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
@@ -40,6 +41,7 @@ static OSArray *gLog;          // private; a copy is published (a collection tha
 static uint32_t gStage;
 
 static IOService *gProv;
+static IOService *gProbe;   // the probe of the card, where the geometry of the scanout is published when the framebuffer is not ours (checkpoint 0.0.113)
 class RedNaviAccel2;
 static class RedNaviDisplayMachine *gMachine;   // the display machine the family was given, for the power-on notification
 static IOFramebuffer *gFb;    // the framebuffer createDisplayPipe was given, retained, for found_framebuffer
@@ -384,6 +386,57 @@ struct RNModeTiming {                    // struct rn_mode of RedNavi/edid.h (th
     uint8_t hsync_pos, vsync_pos, preferred, vic;
     uint16_t refresh_hz;
 };
+
+// The probe of the card (checkpoint 0.0.113). The geometry of the scanout is published by the probe. On the 7800 XT the framebuffer is ours and its provider is the probe, so the property is
+// read there; on this machine the framebuffer is the system's own and its provider is the PCI device, so the probe is looked for among the children of the PCI device instead.
+static IOService *rnProbeService() {
+    if (gProbe) return gProbe;
+    if (!gProv) return nullptr;
+    OSIterator *it = gProv->getChildIterator(gIOServicePlane);
+    if (!it) return nullptr;
+    IOService *found = nullptr;
+    while (OSObject *entry = it->getNextObject()) {
+        IOService *s = OSDynamicCast(IOService, entry);
+        if (!s) continue;
+        const char *name = s->getName();
+        if (name && strcmp(name, "RedNaviProbe") == 0) { found = s; break; }
+    }
+    it->release();
+    gProbe = found;
+    if (!gProbe) rnNote("no RedNaviProbe among the children of the PCI device %p", (void *)gProv);
+    return gProbe;
+}
+
+// The property of the geometry: the provider of the framebuffer first, the probe of the card after it. The two are the same on the 7800 XT and different on this machine.
+static bool geometryProperty(const char *key, OSObject **out) {
+    IOService *where[2];
+    unsigned n = 0;
+    if (gFb) where[n++] = gFb->getProvider();
+    IOService *probe = rnProbeService();
+    if (probe) where[n++] = probe;
+    for (unsigned i = 0; i < n; i++) {
+        if (!where[i]) continue;
+        OSObject *value = where[i]->getProperty(key);
+        if (value) { if (out) *out = value; return true; }
+    }
+    return false;
+}
+
+static bool geometryNumber(const char *key, uint64_t *out) {
+    OSObject *value = nullptr;
+    if (!geometryProperty(key, &value)) return false;
+    OSNumber *n = OSDynamicCast(OSNumber, value);
+    if (!n) return false;
+    *out = n->unsigned64BitValue();
+    return true;
+}
+
+static OSData *geometryData(const char *key) {
+    OSObject *value = nullptr;
+    if (!geometryProperty(key, &value)) return nullptr;
+    return OSDynamicCast(OSData, value);
+}
+
 #pragma pack(push, 1)
 struct RNVendorInfo {                    // command 1, 0x2c bytes
     uint32_t version; char name[0x20]; uint32_t vendorID; uint32_t vendorClass;
@@ -434,8 +487,7 @@ IOReturn RedNaviGraphicsControl::vendor_doDeviceAttribute(unsigned int cmd, unsi
         uint8_t *o = reinterpret_cast<uint8_t *>(out);
         uint32_t idx = *reinterpret_cast<uint32_t *>(o);
         if (idx >= 1) return kIOReturnBadArgument;
-        IOService *prov = gFb ? gFb->getProvider() : nullptr;
-        OSData *td = prov ? OSDynamicCast(OSData, prov->getProperty("fb-timing")) : nullptr;
+        OSData *td = geometryData("fb-timing");
         if (!td || td->getLength() != sizeof(RNModeTiming)) return kIOReturnNotFound;
         const RNModeTiming *m = reinterpret_cast<const RNModeTiming *>(td->getBytesNoCopy());
         if (cmd == 0x921) {
@@ -513,21 +565,14 @@ bool RedNaviDisplayPipe::init(IOGraphicsAccelerator2 *accel, IOAccelDisplayMachi
     rnNote("RedNaviDisplayPipe::init(%p, %p, %p, %u) -> %d", (void *)accel, (void *)machine, (void *)fb, index, ok);
     return ok;
 }
-static bool provNumber(IOService *prov, const char *key, uint64_t *out) {
-    OSNumber *n = prov ? OSDynamicCast(OSNumber, prov->getProperty(key)) : nullptr;
-    if (!n) return false;
-    *out = n->unsigned64BitValue();
-    return true;
-}
 long RedNaviDisplayPipe::initFramebufferResource(unsigned int index, IOAccelResource2 *res) {
     uint32_t nores = 0;
     PE_parse_boot_argn("rednavi_accel2_pipe_nores", &nores, sizeof(nores));
     rnNote("RedNaviDisplayPipe::initFramebufferResource(%u, %p), %s", index, (void *)res, nores ? "no resource registered" : "scanout memory");
     if (nores) return 0;
-    // The scanout the probe published (physical address, pitch and height of the live mode) is read from the framebuffer's provider.
-    IOService *prov = gFb ? gFb->getProvider() : nullptr;
+    // The scanout the probe published (physical address, pitch and height of the live mode) is read from the framebuffer's provider, or from the probe of the card.
     uint64_t phys = 0, pitch = 0, height = 0;
-    if (!provNumber(prov, "fb-scanout-phys", &phys) || !provNumber(prov, "fb-pitch", &pitch) || !provNumber(prov, "fb-height", &height) || !phys || !pitch || !height) {
+    if (!geometryNumber("fb-scanout-phys", &phys) || !geometryNumber("fb-pitch", &pitch) || !geometryNumber("fb-height", &height) || !phys || !pitch || !height) {
         rnNote("initFramebufferResource: no usable scanout (phys %llx, pitch %llu, height %llu): NULL", phys, pitch, height);
         return 0;
     }
@@ -583,9 +628,8 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
     }
     if (!surfP) return 0;                                   // nothing to show on plane 0 (or a resource source, not handled yet)
     IOSurface *surf = static_cast<IOSurface *>(surfP);
-    IOService *prov = gFb ? gFb->getProvider() : nullptr;
     uint64_t phys = 0, pitch = 0, height = 0, width = 0;
-    if (!provNumber(prov, "fb-scanout-phys", &phys) || !provNumber(prov, "fb-pitch", &pitch) || !provNumber(prov, "fb-height", &height) || !provNumber(prov, "fb-width", &width)) return 0;
+    if (!geometryNumber("fb-scanout-phys", &phys) || !geometryNumber("fb-pitch", &pitch) || !geometryNumber("fb-height", &height) || !geometryNumber("fb-width", &width)) return 0;
     uint32_t sw = surf->getWidth(), sh = surf->getHeight(), sp = surf->getBytesPerRow(), fmt = surf->getPixelFormat();
     if (say) rnNote("  surface %ux%u pitch %u format %08x; scanout %llux%llu pitch %llu", sw, sh, sp, fmt, width, height, pitch);
     if (fmt != 0x42475241 || sw != width || sh != height || sp < sw * 4 || sp % 4) {
