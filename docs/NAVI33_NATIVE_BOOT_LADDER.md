@@ -2992,6 +2992,90 @@ is set in both. The published control therefore still does not show what
 the driver wrote, as the section above says; what the write does to the
 hub is not to be read from that register.
 
+### Who owns the fault of the second hub (read on the boot of 0.0.96, 2026-11-15)
+
+The status of the fault is a word that Linux decodes in
+`mmhub_v3_0_2_print_l2_protection_fault_status()`: the client that made the
+access, the direction of it, the VMID it used and three kinds of error. The
+status 0x932 of the boot of 0.0.96 says:
+
+| field | value | meaning |
+|---|---|---|
+| MORE_FAULTS | 0 | one fault since the clear |
+| WALKER_ERROR | 0x8 | the walker reported an error |
+| PERMISSION_FAULTS | 0x3 | the page did not allow the access |
+| MAPPING_ERROR | 1 | the address is not mapped at all |
+| CID | 4 | DCEDMC, the DMA of the display engine (`mmhub_client_ids_v3_0_2[]` of Linux) |
+| RW | 0 | a read |
+| ATOMIC | 0 | not an atomic access |
+| VMID | 0 | the context of the GART window, not the VMID of a connection (which is 1) |
+
+So the fault is not in the compute path at all: the GFXHUB has no fault
+(`gfx_fault_status` is zero), the queue of the compute IP runs, the bridge
+test and RADV pass, and the client that made the access is the display
+engine. The address 0x5010 is inside the console region of BAR0 (the
+console is at offset 0 and is 0x7e9080 bytes long,
+`navi33-boot-framebuffer`), so the display engine read the console
+framebuffer at offset 0x5010 and the second hub could not map it.
+
+What the earlier reading of this fault got wrong: the rung of 0.0.96 and the
+bisection that followed it said that the fault comes from the bridge test's
+timeline (a submit with a timeline point and a wait for it). That was an
+artifact of the measurement, not a property of the fault. The fault latches
+on the hub until it is cleared, so a fault that happened *before* a program
+started is still there when the program ends. A program that reads the fault
+at its start and again at its end cannot tell the two apart unless it
+clears it in between, and the bisection did clear it before every run — but
+the display engine reads the console in every one of those runs too, so the
+fault of the run before it was still latched when the next one started.
+
+The way out is a program that reads the fault between the steps of one run,
+and that is what a copy of the bridge test in /tmp does now (the repository's
+test is untouched): it reads the property `navi33-mmhub-vm` between the
+steps, and the result is that no step of the bridge test provokes the
+fault — the fault of 0x933 was already latched when the first of those runs
+started, and the runs that followed did not latch a new one.
+
+So the fault of the second hub is a fault of the display engine, it is not in
+the path of the GPU VM, and it does not stop the bridge test or RADV. What
+is still open is why the display engine's read of the console cannot be
+mapped: the system aperture of the second hub is programmed the way Linux
+programs it (`gfx11.cpp`) and the identity aperture is disabled the way
+Linux disables it, so what is left to look at is the address the display
+engine is given and the region it lives in.
+
+### What 0.0.97 does about it: the pages of the GART window come back
+
+The GART window of this card is 512 MB, 131072 pages of 4 KB, and a buffer
+of host memory takes a run of pages of it: the address of the buffer in the
+window is the start of the run and its pages are the run, because a buffer
+has one address and the run has to be in one piece. Until 0.0.97 the driver
+only ever handed out pages at the end of the window (`navi33BoNextPage`)
+and gave none of them back: `destroyBo` unmapped the pages of a buffer that
+was freed, but the counter did not go back, so the window was used up for
+good. The bridge test takes 64 MB of it plus a hundred small buffers, so
+after eight runs of the bridge test the driver refused every buffer of host
+memory with ENOMEM — and a Vulkan program, which allocates and frees buffers
+all the time, would have run into the same wall in minutes. That is what
+happened on the boot of 0.0.96: the ninth run of the bridge test could not
+get its 64 MB of host memory, and the run after it could not either.
+
+0.0.97 gives the pages of a freed buffer back. The window has a pool, the
+same range allocator as the pools of VRAM (a sorted list of free ranges that
+merge when they touch), a buffer takes a run of pages from it and gives the
+run back when it is freed. The pages are given back after the invalidation
+of the TLB of the hub has been acknowledged, so a later buffer may take them
+only when the hardware has let go of the old translation; a buffer whose
+invalidation did not come is kept until the reboot, as before. The property
+`navi33-gart-pool` says how many pages the window has, how many are free and
+how many a buffer holds.
+
+What this changes for a program: the address of a buffer in the GART window
+may be given to another buffer after the first one is freed. It did not
+before, because the pages were never given back. What it does not change:
+the pages the native path owns are not in the pool, and the buffers of
+device-local and CPU-visible VRAM do not live in the window at all.
+
 ### Why the bridge cannot run yet, and what that says about this rung
 
 The path a Vulkan program takes on this card is the one of M4 and M5: the bridge
@@ -3158,6 +3242,10 @@ then owned queue memory, then the doorbell, then a GPU-produced fence.
   step 7.
 * `navi33-gfx-queue-progress`: the step that is about to run, published
   before it runs. A boot that stops inside the stage says where it stopped.
+* `navi33-gart-pool`: the pages of the GART window of the card
+  (checkpoint 0.0.97): `total_pages`, `free_pages` and `used_pages`. The
+  pages of a buffer that is freed go back to the pool, so the window is used
+  over and over.
 * `navi33-vm`: the user VM of the connections (checkpoint 0.0.88). `enabled`
   says whether the boot argument `rednavi_navi33_vm=1` was set, `ready`
   whether the pool of the table pages and the contexts of the VMIDs are
@@ -3236,6 +3324,26 @@ at 0x0688 in the 3.0.2 map and the bit that clears it, the shift of the
 write-protection fault of the context, and the fact that the same register is
 at 0x0708 in the 3.0.0 map of the other card) and the arithmetic of the
 generated header.
+
+What the decoding of the status says about the fault itself is read from
+the Linux sources and checked against the shapes of this card, not
+measured: the client that made the access is the DMA of the display engine
+(CID 4 in `mmhub_client_ids_v3_0_2[]`), the access was a read in the context
+of the GART window (VMID 0) and the address 0x5010 is inside the console
+region of BAR0. That is the reading of a status word, not a measurement of
+what the display engine did; what has not been measured is why the second
+hub could not map that address, and whether the fault is provoked by the
+work of the driver at all (the earlier reading that it came from the
+timeline of the bridge test was an artifact of a latched fault, as the
+section above says).
+
+Checkpoint 0.0.97 — the pages of the GART window — has not run on the card
+yet: the driver is built, the tests of the host pass and the kext is
+deployed, but no boot with it has happened. What is verified offline is the
+allocation itself (a run of pages comes from the pool and goes back to it
+when the buffer is freed, after the invalidation of the TLB has been
+acknowledged) and that the addresses of the buffers in the window may now be
+given to another buffer, which they were not before.
 
 The graphics queue of checkpoint 0.0.80 has run on the card: the MES mapped
 it, the queue is active, the clear state went out and the three self tests
