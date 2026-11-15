@@ -109,6 +109,7 @@
 #include "gc_regs.h"
 #include "navi33_runtime.h"
 #include "navi33_bootstrap.h"
+#include "navi33_dcn321.h"
 #include "navi33_p6_psp_preflight.h"
 #include "navi33_p7_runtime.h"
 #include "navi33_p7_postpsp.h"
@@ -951,7 +952,8 @@ private:
     bool dpcdRead(uint32_t eng, uint32_t addr, uint8_t *d, uint32_t n);
     bool auxTransfer(uint32_t eng, uint32_t action, uint32_t addr, uint8_t *data, uint32_t len, uint32_t *status, uint32_t *reply);
     void dmcubSnapshot(const char *property);
-    bool ipBase(uint16_t hwId, uint32_t *base, uint32_t idx = 0);
+    bool ipBase(uint16_t hwId, uint32_t *base, uint32_t idx = 0, uint32_t *major = nullptr, uint32_t *minor = nullptr, uint32_t *rev = nullptr);
+    void navi33DcnState();
     bool loadComponent(uint32_t mp0, const char *name, uint32_t cmd, const uint8_t *data, uint32_t len, uint32_t version);
     void loadPspChain();
     bool createPspRing();
@@ -1486,7 +1488,7 @@ void RedNaviProbe::dumpDiscovery() {
 
 // Walk the discovery table (layout in include/discovery.h) and return the first base address of
 // instance 0 of the given hardware ID. Every read is bounds-checked against the copied table.
-bool RedNaviProbe::ipBase(uint16_t hwId, uint32_t *base, uint32_t idx) {
+bool RedNaviProbe::ipBase(uint16_t hwId, uint32_t *base, uint32_t idx, uint32_t *major, uint32_t *minor, uint32_t *rev) {
     if (!disc) return false;
     const uint8_t *b = static_cast<const uint8_t *>(disc->getBytesNoCopy());
     uint32_t len = disc->getLength();
@@ -1508,12 +1510,82 @@ bool RedNaviProbe::ipBase(uint16_t hwId, uint32_t *base, uint32_t idx) {
             if (u16(pos) == hwId && b[pos + 2] == 0 && idx < nbase) {
                 if (base64 && u32(pos + 8 + idx * 8 + 4) != 0) return false;   // above 4 GB, not a register offset we can use
                 *base = u32(pos + 8 + idx * (base64 ? 8 : 4));
+                // The version of the block: the three bytes after the number of the instance (include/discovery.h, ip_v4).
+                if (major) *major = b[pos + 4];
+                if (minor) *minor = b[pos + 5];
+                if (rev) *rev = b[pos + 6];
                 return true;
             }
             pos += 8 + nbase * (base64 ? 8 : 4);
         }
     }
     return false;
+}
+
+// The display state of this card (checkpoint 0.0.104), read only.
+// The Navi 33 drives its display through DCN 3.2.1: the version the IP discovery table gives for the DCN block. The
+// registers of the pipe that is lit say where the picture the display scans out is, how wide it is and in what format.
+// This stage reads those twelve registers of the primary pipe and writes nothing.
+// Reading the registers of a pipe that is not clocked can hang the machine (the reason the register list of the display
+// engine is only read on Linux), so the stage is opt-in and the operator picks the moment: rednavi_navi33_dcn_state=<ms>
+// reads that many milliseconds after the boot stage, late enough for the display of the system to be up.
+void RedNaviProbe::navi33DcnState() {
+    uint32_t delayMs = 0;
+    if (!PE_parse_boot_argn("rednavi_navi33_dcn_state", &delayMs, sizeof(delayMs))) return;
+    if (delayMs) IOSleep(delayMs);
+    uint32_t base = 0, major = 0, minor = 0, rev = 0;
+    if (!ipBase(kRNHwIdDmu, &base, 2, &major, &minor, &rev)) {
+        IOLog("RedNavi: DCN: the discovery table has no DMU base 2\n");
+        return;
+    }
+    rn_navi33::dcn321::Device dev;
+    dev.pciDevice = pci->configRead16(kIOPCIConfigDeviceID);
+    dev.dcnVersion = (major << 16) | (minor << 8) | rev;
+    dev.segment2Dwords = base;
+    dev.barDwords = static_cast<uint32_t>(regs->getLength() / 4);
+    dev.livePipeKnown = true;        // the primary pipe is the one the display is scanned out on
+    dev.safeReadConfirmed = true;
+    rn_navi33::dcn321::Reader reader;
+    reader.context = this;
+    reader.read32 = [](void *ctx, uint64_t off, uint32_t *value) -> bool {
+        RedNaviProbe *self = static_cast<RedNaviProbe *>(ctx);
+        if (!self->regs || off + 4 > self->regs->getLength()) return false;
+        *value = self->rd(static_cast<uint32_t>(off));
+        return true;
+    };
+    rn_navi33::dcn321::Snapshot s, again;
+    const auto err = rn_navi33::dcn321::snapshot(dev, reader, 0, s);
+    if (err != rn_navi33::dcn321::Error::Ok) {
+        IOLog("RedNavi: DCN: the snapshot of the primary pipe failed (error %u)\n", static_cast<unsigned>(err));
+        const char *const en[3] = {"error", "dcn_version", "dcn_base"};
+        const uint32_t ev[3] = {static_cast<uint32_t>(err), dev.dcnVersion, base};
+        rnPublish(this, "navi33-dcn-state", en, ev, 3);
+        return;
+    }
+    IOSleep(20);
+    const auto err2 = rn_navi33::dcn321::snapshot(dev, reader, 0, again);
+    const bool again2 = err2 == rn_navi33::dcn321::Error::Ok;
+    const bool advancing = again2 && rn_navi33::dcn321::frameAdvanced(s.frame, again.frame);
+    const char *const pn[21] = {
+        "dcn_version", "dcn_base", "bar_dwords", "pipe", "frame", "frame_again", "advancing",
+        "otg_enabled", "clock_on", "update_locked", "flip_pending", "pixel_format", "swizzle",
+        "rotated", "dcc_enabled", "tmz_enabled", "viewport_width", "viewport_height",
+        "pitch_pixels", "surface_mc_address_low", "surface_mc_address_high"
+    };
+    const uint32_t pv[21] = {
+        dev.dcnVersion, base, static_cast<uint32_t>(dev.barDwords), s.pipe, s.frame, again2 ? again.frame : 0u,
+        advancing ? 1u : 0u, s.otgEnabled ? 1u : 0u, s.clockOn ? 1u : 0u,
+        s.updateLocked ? 1u : 0u, s.flipPending ? 1u : 0u, s.pixelFormat, s.swizzle,
+        s.rotated ? 1u : 0u, s.dccEnabled ? 1u : 0u, s.tmzEnabled ? 1u : 0u,
+        s.viewportWidth, s.viewportHeight, s.pitchPixels,
+        static_cast<uint32_t>(s.surfaceMcAddress & 0xffffffffu),
+        static_cast<uint32_t>(s.surfaceMcAddress >> 32)
+    };
+    rnPublish(this, "navi33-dcn-state", pn, pv, sizeof(pv) / sizeof(pv[0]));
+    IOLog("RedNavi: DCN %u.%u.%u: pipe %u frame %u -> %u (%u), %ux%u pitch %u, MC 0x%llx, otg %u clock %u, format %u\n",
+          major, minor, rev, s.pipe, s.frame, again2 ? again.frame : 0u, advancing ? 1 : 0,
+          s.viewportWidth, s.viewportHeight, s.pitchPixels, (unsigned long long)s.surfaceMcAddress,
+          s.otgEnabled ? 1 : 0, s.clockOn ? 1 : 0, s.pixelFormat);
 }
 
 void RedNaviProbe::dumpRegs(const RNMailboxReg *list, size_t count, const char *property) {
@@ -11164,6 +11236,11 @@ bool RedNaviProbe::start(IOService *provider) {
                         // path sets after its graphics queue.
                         gfxQueueOk = gfxResult.step >= 7;
                     }
+                    // 7a. The display state of this card (checkpoint
+                    //     0.0.104), read only: the registers of the pipe
+                    //     that the display is scanned out on, and nothing
+                    //     else. Opt-in: rednavi_navi33_dcn_state=<ms>.
+                    navi33DcnState();
 
                     // 8. The GPU VM ladder (checkpoint 0.0.82). The first
                     //    stage asks the GFX firmware to invalidate the TLB
