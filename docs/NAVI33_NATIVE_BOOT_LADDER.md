@@ -4336,15 +4336,42 @@ the pipe. A machine with neither a pipe nor a framebuffer is left alone, and
 every question about the head is asked only when a pipe is there.
 
 **What is verified**: the panic and its cause (the report, and the log of the
-accelerator, which stops at the line before the question that crashed), and
-the fix (the kext compiles, has no unresolved symbol of its own, and is in
-the auxiliary kernel collection). **What is not verified**: that the
-framebuffer of the card comes up, that the window server draws the desktop
-on it, and that the accelerator finds it: the boot with the fix has not run
-yet. The state of the display is collected from outside the kernel every
-second (the slot on the PCI node, what the probe published, the framebuffers
-in the registry, the window server) into
+accelerator, which stops at the line before the question that crashed), that
+the fix of the accelerator keeps the machine alive (the boot of 2026-11-16
+ended without a panic), and that the slot of the card is taken (the property
+on the PCI node, and the framebuffer of the system is not in the registry).
+**What is not verified**: that the framebuffer of the card comes up, that the
+window server draws the desktop on it, and that the accelerator finds it: the
+boot of 2026-11-16 had no framebuffer at all, and the boot with the fix of
+the probe has not run yet. The state of the display is collected from
+outside the kernel every second (the slot on the PCI node, what the probe
+published, the framebuffers in the registry, the window server) into
 `/Users/darren/rednavi-accel2-watch.log`, which survives a panic.
+
+**The second boot: the slot was taken, and the probe published
+nothing.** The machine booted from the stick on 2026-11-16 at 07:08 and did
+not panic: the accelerator found neither a pipe nor a framebuffer, left the
+machine alone and said so in its log ("the machine is left alone"), and no
+panic report was written in that boot. The window server ran, but there was
+no display: the registry held no framebuffer at all (the framebuffer of the
+system was never created, and ours was never started), so the picture on the
+screen stayed the one the firmware had left in the boot framebuffer, which
+is the picture of the boot picker of OpenCore. The state was read from
+outside the kernel: the watcher writes the slot on the PCI node, what the
+probe published, the framebuffers of the registry and the window server into
+`/Users/darren/rednavi-accel2-watch.log`, and that file has the boot in it.
+
+What the log says: the slot is ours (`rednavi-fb-slot` is on the PCI node,
+and the framebuffer of the system was never created), and the probe
+published nothing. Two things can keep the probe from publishing: the guard
+of the native bring-up and the mapping of the register BAR. The guard refuses
+a card that has another client, and the class that takes the slot of the
+card is exactly such a client, attached to the card at the same time as the
+probe. The fix makes the guard count only a framebuffer or an accelerator of
+another driver as the owner of the card, and it makes the publication
+independent of the order of the attach: the probe publishes the framebuffer
+of the card again once it is in the registry, and it publishes the reason
+why it does not publish it (`rednavi-fb-publish-reason`).
 
 ## What checkpoint 5 does, in order
 
@@ -4509,17 +4536,19 @@ compiler flag changes: a clean rebuild is mandatory.
 ## Not verified on hardware
 
 Checkpoint 0.0.117 — the framebuffer slot of this card — was deployed and
-booted once, and the boot panicked in the display machine of the family
+booted twice: the first boot panicked in the display machine of the family
 before the window server came up (the report and the cause are in the
-section above). What is verified: the class that takes the slot, the
+section above), the second boot took the slot and had no framebuffer at all,
+because the probe published nothing. What is verified: the class that takes
+the slot (the framebuffer of the system is not in the registry), the
 properties the probe publishes for the framebuffer kext, the panic and its
-cause, and the fix of the accelerator kext (it compiles, has no unresolved
-symbol of its own, and is in the auxiliary kernel collection). What is not
-verified: that the slot is taken on this card, that the framebuffer of the
-card is created and that the window server draws the desktop on it: the boot
-with the fix of the accelerator has not run yet, and the state of the display
-is collected from outside the kernel into
-`/Users/darren/rednavi-accel2-watch.log` for that boot.
+cause, the fix of the accelerator kext (the boot of 2026-11-16 ended without
+a panic), and the fix of the guard of the native bring-up (it compiles, has
+no unresolved symbol of its own, and is on the stick). What is not
+verified: that the framebuffer of the card is created and that the window
+server draws the desktop on it: the boot with the fix of the probe has not
+run yet, and the state of the display is collected from outside the kernel
+into `/Users/darren/rednavi-accel2-watch.log` for that boot.
 
 Checkpoint 0.0.114 — the accelerator kext on this card — ran on the card
 (2026-11-15): the kext is loaded and its node is registered, the family runs

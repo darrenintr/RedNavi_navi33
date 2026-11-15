@@ -47,10 +47,23 @@ the one of the system any more, so there was none. The accelerator kext now
 looks for the pipe first, finds the framebuffer of the card below the PCI
 device when the family did not give one, and leaves the machine alone when
 there is neither; it is version 0.0.2 and it is in the auxiliary kernel
-collection. The boot with that fix has not run yet: whether the slot is
-taken, whether the framebuffer of the card comes up, and whether the window
-server draws the desktop on it are still open, and the state of the display
-is collected from outside the kernel for that boot.
+collection. The boot of 2026-11-16 07:08 from the stick took the slot (the property
+`rednavi-fb-slot` was on the PCI node and the framebuffer of the system was
+never created) and did not panic (the accelerator found neither a pipe nor a
+framebuffer, left the machine alone, and no panic report was written), but
+the probe published nothing, so the registry held no framebuffer at all and
+the picture on the screen stayed the one the firmware had left in the boot
+framebuffer: the picture of the boot picker of OpenCore. The guard of the
+native bring-up refuses a card that has another client, and the class that
+takes the slot of the card is such a client, attached to the card at the same
+time as the probe; the guard counts only a framebuffer or an accelerator of
+another driver as the owner of the card now, and the publication of the
+framebuffer no longer depends on the order of the attach (the probe publishes
+it again once it is in the registry, and the reason why it does not publish
+it is published as well). Whether the framebuffer of the card comes up and
+whether the window server draws the desktop on it is still open: that boot
+has not run yet, and the state of the display is collected from outside the
+kernel for it.
 
 Notes:
 - The path from the running DMCUB to a first picture is laid out step by step in `DC_PLAN.md`.
