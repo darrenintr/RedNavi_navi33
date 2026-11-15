@@ -82,15 +82,17 @@ struct Snapshot {
          rotated = false;
     // The timing of the pipe (checkpoint 0.0.113), worked out from the timing generator of the pipe. The register of
     // the total holds the total one less than the real one (amdgpu reads the largest total it can program as
-    // OTG_H_TOTAL + 1). The start of the blanking is the total minus the front porch, the end of the blanking is the
-    // total minus the start of the sync, and the sync runs from its start up to its end, the end being the first pixel
-    // after it. The active part of the picture comes from the viewport of the pipe, not from here.
+    // OTG_H_TOTAL + 1). The line of the timing generator does not begin with the picture: it begins with the sync pulse,
+    // then comes the back porch, then the picture and then the front porch. The low half of the blanking is the first
+    // pixel of the front porch and the high half is the first pixel of the picture; the sync runs from its start up to
+    // its end, the end being the first pixel after it.
     uint32_t hTotal = 0, vTotal = 0;
+    uint32_t hActive = 0, vActive = 0;
     uint32_t hFrontPorch = 0, hSyncWidth = 0, hBackPorch = 0;
     uint32_t vFrontPorch = 0, vSyncWidth = 0, vBackPorch = 0;
     uint32_t hSyncStart = 0, hSyncEnd = 0, vSyncStart = 0, vSyncEnd = 0;
     bool hSyncPositive = false, vSyncPositive = false;
-    // Whether the start of the sync, which the end of the blanking gives, is the same as the start of the sync in its own register.
+    // Whether the porch, the sync and the picture fill the line exactly, which is the check that the decode is right.
     bool timingAgrees = false;
     // The registers as they stand, for the record.
     uint32_t hTotalReg = 0, hBlankReg = 0, hSyncReg = 0, vTotalReg = 0, vBlankReg = 0, vSyncReg = 0;
@@ -188,35 +190,40 @@ inline Error snapshot(const Device &d, const Reader &reader,
     s.flipControl2 = flip2;
     s.tripleBuffer = (flip2 & (1u << 10)) != 0u;
     // The timing of the pipe, worked out from the registers of the timing generator. The total of a line and of a frame
-    // is one more than the register holds. The blanking carries two ends: the low half is the total minus the front porch
-    // and the high half is the total minus the start of the sync. The sync carries its start in the low half and the first
-    // pixel after the sync in the high half, so its width is the difference of the two. The polarity bit of the control
-    // register is zero when the sync is positive, which is how amdgpu programs it.
+    // is one more than the register holds. The line of the timing generator begins with the sync pulse, then comes the
+    // back porch, then the picture and then the front porch: the low half of the blanking is the first pixel of the
+    // front porch and the high half is the first pixel of the picture. The sync carries its start in the low half and
+    // the first pixel after it in the high half. The polarity bit of the control register is zero when the sync is
+    // positive, which is how amdgpu programs it.
     s.hTotalReg = hTotal & 0x7fffu;
     s.vTotalReg = vTotal & 0x7fffu;
     s.hTotal = s.hTotalReg + 1u;
     s.vTotal = s.vTotalReg + 1u;
     s.hBlankReg = hBlank; s.hSyncReg = hSync; s.vBlankReg = vBlank; s.vSyncReg = vSync;
-    const uint32_t hBlankStart = hBlank & 0x7fffu;
-    const uint32_t hBlankEnd = (hBlank >> 16) & 0x7fffu;
+    const uint32_t hFrontStart = hBlank & 0x7fffu;            // the first pixel of the front porch
+    const uint32_t hPictureStart = (hBlank >> 16) & 0x7fffu;  // the first pixel of the picture
     const uint32_t hSyncStart = hSync & 0x7fffu;
     const uint32_t hSyncEnd = (hSync >> 16) & 0x7fffu;
-    const uint32_t vBlankStart = vBlank & 0x7fffu;
-    const uint32_t vBlankEnd = (vBlank >> 16) & 0x7fffu;
+    const uint32_t vFrontStart = vBlank & 0x7fffu;
+    const uint32_t vPictureStart = (vBlank >> 16) & 0x7fffu;
     const uint32_t vSyncStart = vSync & 0x7fffu;
     const uint32_t vSyncEnd = (vSync >> 16) & 0x7fffu;
-    s.hFrontPorch = s.hTotal > hBlankStart ? s.hTotal - hBlankStart : 0u;
-    s.hBackPorch = s.hTotal > hSyncEnd ? s.hTotal - hSyncEnd : 0u;
     s.hSyncWidth = hSyncEnd > hSyncStart ? hSyncEnd - hSyncStart : 0u;
+    s.hBackPorch = hPictureStart > hSyncEnd ? hPictureStart - hSyncEnd : 0u;
+    s.hActive = hFrontStart > hPictureStart ? hFrontStart - hPictureStart : 0u;
+    s.hFrontPorch = s.hTotal > hFrontStart ? s.hTotal - hFrontStart : 0u;
     s.hSyncStart = hSyncStart; s.hSyncEnd = hSyncEnd;
-    s.vFrontPorch = s.vTotal > vBlankStart ? s.vTotal - vBlankStart : 0u;
-    s.vBackPorch = s.vTotal > vSyncEnd ? s.vTotal - vSyncEnd : 0u;
     s.vSyncWidth = vSyncEnd > vSyncStart ? vSyncEnd - vSyncStart : 0u;
+    s.vBackPorch = vPictureStart > vSyncEnd ? vPictureStart - vSyncEnd : 0u;
+    s.vActive = vFrontStart > vPictureStart ? vFrontStart - vPictureStart : 0u;
+    s.vFrontPorch = s.vTotal > vFrontStart ? s.vTotal - vFrontStart : 0u;
     s.vSyncStart = vSyncStart; s.vSyncEnd = vSyncEnd;
     s.hSyncPositive = (hSyncCntl & 1u) == 0u;
     s.vSyncPositive = (vSyncCntl & 1u) == 0u;
-    // The end of the blanking gives the start of the sync a second time: the total of the line minus it. It has to be the same as the start in the register of the sync.
-    s.timingAgrees = (s.hTotal - hBlankEnd == hSyncStart) && (s.vTotal - vBlankEnd == vSyncStart);
+    // The front porch, the picture, the back porch and the sync have to fill the line exactly. That is the check that the
+    // decode is the right one, and the card has to pass it.
+    s.timingAgrees = (s.hFrontPorch + s.hActive + s.hBackPorch + s.hSyncWidth == s.hTotal) &&
+                      (s.vFrontPorch + s.vActive + s.vBackPorch + s.vSyncWidth == s.vTotal);
     out=s;
     return Error::Ok;
 }

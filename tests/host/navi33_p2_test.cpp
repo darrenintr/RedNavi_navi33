@@ -102,14 +102,14 @@ static void dcnTests() {
     assign(bar,d,dc::kHubpreqFlip,pipe,0u);
     assign(bar,d,dc::kHubpreqHigh,pipe,static_cast<uint32_t>(mc >> 32u));
     assign(bar,d,dc::kHubpreqLow,pipe,static_cast<uint32_t>(mc));
-    // The timing of the pipe (checkpoint 0.0.113): the totals, the blanking and the sync, as the timing generator holds them. The totals are one less than the real one, the low half of the
-    // blanking is the total minus the front porch and the high half is the total minus the start of the sync, and the sync runs from its start up to the first pixel after it.
+    // The timing of the pipe (checkpoint 0.0.113): the totals, the blanking and the sync, as the timing generator of this card holds them for 1920x1080 at 60 hertz. The totals are one less than the real one,
+    // the line begins with the sync, then the back porch, then the picture and then the front porch.
     assign(bar,d,dc::kOtgHTotal,pipe,2199u);
     assign(bar,d,dc::kOtgHBlankStartEnd,pipe,(192u << 16u) | 2112u);
-    assign(bar,d,dc::kOtgHSyncA,pipe,(2052u << 16u) | 2008u);
+    assign(bar,d,dc::kOtgHSyncA,pipe,(44u << 16u) | 0u);
     assign(bar,d,dc::kOtgVTotal,pipe,1124u);
     assign(bar,d,dc::kOtgVBlankStartEnd,pipe,(41u << 16u) | 1121u);
-    assign(bar,d,dc::kOtgVSyncA,pipe,(1089u << 16u) | 1084u);
+    assign(bar,d,dc::kOtgVSyncA,pipe,(5u << 16u) | 0u);
     assign(bar,d,dc::kOtgHSyncCntl,pipe,0u);   // zero means the sync is positive
     assign(bar,d,dc::kOtgVSyncCntl,pipe,0u);
     assert(dc::snapshot(d,rd,pipe,output) == dc::Error::Ok);
@@ -121,14 +121,16 @@ static void dcnTests() {
     assert(output.viewportWidth == 1920u && output.viewportHeight == 1080u);
     assert(output.surfaceMcAddress == mc);
     assert(output.hTotal == 2200u && output.vTotal == 1125u);
+    assert(output.hActive == 1920u && output.vActive == 1080u);
     assert(output.hFrontPorch == 88u && output.hSyncWidth == 44u && output.hBackPorch == 148u);
     assert(output.vFrontPorch == 4u && output.vSyncWidth == 5u && output.vBackPorch == 36u);
-    assert(output.hSyncStart == 2008u && output.hSyncEnd == 2052u);
-    assert(output.vSyncStart == 1084u && output.vSyncEnd == 1089u);
+    assert(output.hSyncStart == 0u && output.hSyncEnd == 44u);
+    assert(output.vSyncStart == 0u && output.vSyncEnd == 5u);
     assert(output.hSyncPositive && output.vSyncPositive);
-    // The porch, the sync and the total have to fill the line: the front porch, the sync and the back porch are the blanking of the line.
-    assert(output.hFrontPorch + output.hSyncWidth + output.hBackPorch == output.hTotal - 1920u);
-    assert(output.vFrontPorch + output.vSyncWidth + output.vBackPorch == output.vTotal - 1080u);
+    // The front porch, the picture, the back porch and the sync have to fill the line exactly: that is the check that the decode is the right one.
+    assert(output.timingAgrees);
+    assert(output.hFrontPorch + output.hActive + output.hBackPorch + output.hSyncWidth == output.hTotal);
+    assert(output.vFrontPorch + output.vActive + output.vBackPorch + output.vSyncWidth == output.vTotal);
     // The frame counter alone, for the loop that waits for the next frame.
     uint32_t frame = 0;
     const unsigned readsBefore = bar.reads;
