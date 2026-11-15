@@ -3399,6 +3399,71 @@ time (`free_pages` 0x1fd47), `vk_dispatch` passes with 1 and 64 groups, and
 the stress test of the bridge passes in every mode. The pool of the table
 pages is whole again when the connections are gone (`pool_free` 256).
 
+### What 0.0.101 does about it: the count says what the connection has mapped now
+
+The property `navi33-vm` published `mapped`, the number of the pages a
+connection had mapped. The number was the sum of everything the connection
+had mapped since it started: it went up when a mapping was made and never
+came down, not when a mapping was unmapped and not when the connection gave
+its VMID back. The property said more than it meant, and a program that
+wanted to know what its address space holds had to count it itself.
+
+0.0.101 makes the count one counter per VMID. It goes up when a mapping is
+made, down when the mapping is taken back (0.0.98) or unmapped, and back to
+zero when the connection gives its VMID back with its tree. The count of a
+VMID never goes below zero: a mapping that is taken back twice must not
+turn it into a huge number.
+
+The counter lives in `RedNavi/navi33_vm.h` next to the pool of the table
+pages, so that the host test covers it: the counts of the VMIDs are apart,
+the count does not go below zero, the count of a connection that is gone is
+zero, and a VMID outside the pool of the connections has no count.
+
+The program `tools/native_boot/navi33_uc_vm_mapped.c` is the test of it on
+the card: it maps two buffers, unmaps them one after the other, and closes
+the connection with a mapping still in it.
+
+One thing the program found out about itself: a connection that has just
+started has one page mapped and not zero. The page is the fence of the
+connection, which is mapped into the tree of its VMID when the connection
+opens (checkpoint 0.0.90), because the fence of a job belongs to the
+address space of the job.
+
+### What the forty-first rnsmu=5 boot showed (0.0.101, 2026-11-15): the count says what the connection has mapped now
+
+The boot of 0.0.101 (2026-11-15 17:27:20, sha256
+5a04d0cbf2120077903345616364399da14e78d3401b29d1f1d5aad8671b072b, UUID
+B44EC82C-01FF-3EA6-8EC2-88B3E613E7C0) answers the question of the rung with
+the program that counts (`tools/native_boot/navi33_uc_vm_mapped.c`):
+
+    the connection has VMID 1 and 1 pages mapped (the page of its fence)
+    the mapping of the first buffer: 0x0
+    the mapping of the second buffer: 0x0
+    two mappings (4096 and 1024 pages): 5121 pages mapped
+    after the unmapping of the first one: 1025 pages mapped
+    after the unmapping of the second one: 1 pages mapped
+    the mapping of the third buffer: 0x0
+    one mapping again: 4097 pages mapped
+    after the connection is closed: 0 pages mapped
+    PASS: the count says what the connection has mapped now
+
+The count follows the mappings: it starts at one (the page of the fence of
+the connection), goes up to 5121 with the two mappings of 16 MB and 4 MB,
+comes down to 1025 when the first one is unmapped and back to one when the
+second one is, and it is zero when the connection is closed with a mapping
+still in it, because the VMID goes back to the pool with its tree.
+
+Before 0.0.101 the count of that program would have been 1, 5121, 5121,
+5121, 5121 and 5121: it never came down.
+
+The rest of the boot is the boot of 0.0.100 and 0.0.99: the program that
+brings the failed mapping about still passes (the pool of the table pages
+has its 25 free pages back, the 25 tables it took went back to the pool,
+and a mapping of 32 MiB after the failure works), the bridge test passes
+three times in a row and the pages of the GART window come back every time
+(`free_pages` 0x1fd47), `vk_dispatch` passes with 1 and 64 groups, and the
+stress test of the bridge passes in every mode.
+
 ### Why the bridge cannot run yet, and what that says about this rung
 
 The path a Vulkan program takes on this card is the one of M4 and M5: the bridge
@@ -3576,12 +3641,16 @@ then owned queue memory, then the doorbell, then a GPU-produced fence.
   CPU reaches, `vmid_used` the bit mask of the lease of the VMIDs,
   `vmid` the VMID the last connection took, `root` the root of its tree,
   `ack_ok` whether the firmware acknowledged the invalidation of that
-  tree, and `mapped` the pages a connection has mapped. `fail` says why
+  tree, and `mapped` the pages the connection of that VMID has mapped now:
+  the page of its fence is in it, and the count comes down again when a
+  mapping is unmapped and when the connection gives its VMID back
+  (checkpoint 0.0.101). `fail` says why
   the last connection did not get a VMID (1 the ladder, the pool or the
   native path is not there, 2 the pool of the VMID is empty, 3 the firmware
   did not acknowledge the invalidation of the tree) and `native_ready`
-  whether the native path of the card is up. The snapshot is the moment the
-  VMID was taken. `map_rollbacks` and `map_rollback_pages` say how many
+  whether the native path of the card is up. The property is published when
+  the tree of the VMID is complete and again whenever a mapping is made,
+  taken back or unmapped. `map_rollbacks` and `map_rollback_pages` say how many
   mappings failed and were taken back and how many pages were involved
   (checkpoint 0.0.98). `map_rollback_tables` and `map_rollback_tables_held`
   say how many table pages went back to the pool with a mapping that failed
@@ -3727,6 +3796,16 @@ back). The case where the firmware does not acknowledge the invalidation was
 not seen on the card (the counter of the tables that were held is zero), and
 the rule that the tables may only be given back after the acknowledge is the
 reading of the Linux sources, not a measurement of it.
+
+Checkpoint 0.0.101 — the count of the mapped pages — ran on the card
+(2026-11-15): the count of the property follows the mappings (1, 5121,
+1025, 1, 4097, 0), it comes down when a mapping is unmapped, and it is zero
+when the connection is closed with a mapping still in it. What is still read
+from the Linux sources and checked against the shapes of this card rather
+than measured: how Linux counts the pages a process has mapped, and whether
+the page of the fence of the connection belongs in that count. The count of
+this driver counts what the tree of the VMID holds, and the fence page is in
+it.
 
 The graphics queue of checkpoint 0.0.80 has run on the card: the MES mapped
 it, the queue is active, the clear state went out and the three self tests
