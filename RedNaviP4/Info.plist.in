@@ -9,7 +9,7 @@
   <key>CFBundleName</key><string>RedNaviNavi33P4</string>
   <key>CFBundlePackageType</key><string>KEXT</string>
   <key>CFBundleShortVersionString</key><string>0.0.88</string>
-  <key>CFBundleVersion</key><string>0.0.109</string>
+  <key>CFBundleVersion</key><string>0.0.110</string>
   <key>IOKitPersonalities</key>
   <dict>
     <key>RedNaviNavi33P4</key>
@@ -20,6 +20,15 @@
       <key>IOPCIPrimaryMatch</key><string>0x74801002</string>
       <key>IOMatchCategory</key><string>RedNaviP4Experimental</string>
       <key>IOProbeScore</key><integer>0</integer>
+    </dict>
+    <key>RedNaviFbSlot</key>
+    <dict>
+      <key>CFBundleIdentifier</key><string>org.rednavi.Navi33P4</string>
+      <key>IOClass</key><string>RedNaviFbSlot</string>
+      <key>IOProviderClass</key><string>IOPCIDevice</string>
+      <key>IOPCIPrimaryMatch</key><string>0x74801002</string>
+      <key>IOMatchCategory</key><string>IOFramebuffer</string>
+      <key>IOProbeScore</key><integer>30000</integer>
     </dict>
   </dict>
   <key>OSBundleLibraries</key>

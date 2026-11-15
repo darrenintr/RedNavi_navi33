@@ -111,6 +111,7 @@
 #include "navi33_runtime.h"
 #include "navi33_bootstrap.h"
 #include "navi33_dcn321.h"
+#include "navi33_fb.h"
 #include "navi33_p6_psp_preflight.h"
 #include "navi33_p7_runtime.h"
 #include "navi33_p7_postpsp.h"
@@ -687,6 +688,7 @@ class RedNaviProbe : public IOService {
     };
     LiveTiming liveTiming;
     void publishScanoutGeometry();
+    void publishNavi33Framebuffer();   // the properties the framebuffer kext matches on (checkpoint 0.0.117)
     // Why a buffer of the live surface could not be made (checkpoint 0.0.105). The code says which step refused, so a program that
     // cannot get the surface is not a guess.
     enum LiveBoReason : uint32_t {
@@ -1051,6 +1053,60 @@ public:
 };
 
 OSDefineMetaClassAndStructors(RedNaviProbe, IOService)
+
+// The framebuffer slot of a card (checkpoint 0.0.117). IOKit gives a provider one client per match category, and
+// the framebuffer of the system (IONDRVSupport) takes the IOFramebuffer category on a display controller with a
+// probe score of 20000. A driver that asks for the same category with a higher score takes the slot instead, and
+// the framebuffer of the system is never created (docs/TEST_MACHINES.md). This class does nothing else: it marks
+// the PCI device, so that the probe knows the slot is ours before it publishes the properties the framebuffer
+// kext matches on. Without the boot-arg rednavi_navi33_fb=1 it does not attach at all, and the machine is
+// exactly what it is today.
+class RedNaviFbSlot : public IOService {
+    OSDeclareDefaultStructors(RedNaviFbSlot)
+
+public:
+    IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
+    bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(RedNaviFbSlot, IOService)
+
+IOService *RedNaviFbSlot::probe(IOService *provider, SInt32 *score) {
+    (void)score;
+    uint32_t arg = 0;
+    if (!PE_parse_boot_argn("rednavi_navi33_fb", &arg, sizeof(arg)) || arg != 1) {
+        IOLog("RedNavi: the framebuffer slot is left to the system (boot-arg rednavi_navi33_fb=1 takes it)\n");
+        return nullptr;
+    }
+    IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+    if (!pci) return nullptr;
+    if (pci->configRead16(kIOPCIConfigVendorID) != 0x1002u ||
+        pci->configRead16(kIOPCIConfigDeviceID) != 0x7480u) {
+        IOLog("RedNavi: the framebuffer slot is left to the system (this is not the card of this project)\n");
+        return nullptr;
+    }
+    return this;
+}
+
+bool RedNaviFbSlot::start(IOService *provider) {
+    if (provider) provider->setProperty("rednavi-fb-slot", kOSBooleanTrue);
+    IOLog("RedNavi: the framebuffer slot of this card is ours\n");
+    // The probe publishes the properties of the framebuffer when it has read the geometry of the scanout. If it
+    // has read it already, ask it to publish now; if not, it will do that on its own.
+    if (provider) {
+        OSIterator *kids = provider->getChildIterator(gIOServicePlane);
+        OSObject *o = nullptr;
+        while (kids && (o = kids->getNextObject())) {
+            IOService *child = OSDynamicCast(IOService, o);
+            if (child && child->metaCast("RedNaviProbe")) {
+                child->callPlatformFunction("rednavi-fb-ready", false, nullptr, nullptr, nullptr, nullptr);
+                break;
+            }
+        }
+        if (kids) kids->release();
+    }
+    return IOService::start(provider);
+}
 
 void RedNaviProbe::releaseNavi33FwPriDma() {
     if (navi33FwPriDma) {
@@ -2650,6 +2706,7 @@ IOReturn RedNaviProbe::setModeLive(uint32_t index) {
 }
 
 IOReturn RedNaviProbe::callPlatformFunction(const OSSymbol *name, bool waitForFunction, void *p1, void *p2, void *p3, void *p4) {
+    if (name && name->isEqualTo("rednavi-fb-ready")) { publishNavi33Framebuffer(); return kIOReturnSuccess; }
     if (name && name->isEqualTo("rednavi-set-mode")) return setModeLive(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)));
     return IOService::callPlatformFunction(name, waitForFunction, p1, p2, p3, p4);
 }
@@ -5368,6 +5425,35 @@ void RedNaviProbe::publishScanoutGeometry() {
     IOLog("RedNavi: the geometry of the scanout: physical 0x%llx, %ux%u, pitch %u bytes, %ux%u@%u, %u kHz\n",
           (unsigned long long)phys, liveSurface.width, liveSurface.height, liveSurface.pitchBytes,
           liveTiming.hactive, liveTiming.vactive, m.refresh_hz, liveTiming.pclkKhz);
+    publishNavi33Framebuffer();
+}
+
+// The properties the framebuffer kext matches on (checkpoint 0.0.117). This card has one mode: the one the pipe
+// is lit for, which was read from the registers of the display engine. The framebuffer is published only when
+// the framebuffer slot of the card is ours (the marker is set by the class that took the slot): without it the
+// framebuffer of the system would be there as well, and the desktop would go to the wrong one.
+void RedNaviProbe::publishNavi33Framebuffer() {
+    uint32_t asked = 0;
+    const bool isAsked = PE_parse_boot_argn("rednavi_navi33_fb", &asked, sizeof(asked)) && asked == 1;
+    IOService *pciDevice = getProvider();
+    const bool slotTaken = pciDevice && pciDevice->getProperty("rednavi-fb-slot") != nullptr;
+    const bool geometryKnown = liveSurface.valid && liveTiming.valid;
+    const rn_navi33::fb::PublishReason reason =
+        rn_navi33::fb::decide(navi33Card, isAsked, slotTaken, geometryKnown);
+    if (reason != rn_navi33::fb::kPublishOk) {
+        IOLog("RedNavi: the framebuffer of this card is not published (reason %u)\n",
+              static_cast<uint32_t>(reason));
+        return;
+    }
+    const rn_navi33::fb::Mode list[1] = {{liveSurface.width, liveSurface.height, liveTiming.refreshHz, 0}};
+    OSData *d = OSData::withBytes(list, sizeof(list));
+    if (d) { setProperty("fb-modes", d); d->release(); }
+    setProperty("fb-current-mode", static_cast<uint64_t>(0), 32);
+    setProperty("fb-refresh", liveTiming.refreshHz, 32);
+    fbReady = true;
+    setProperty("rednavi-fb-ready", kOSBooleanTrue);
+    IOLog("RedNavi: the framebuffer of this card is ours: %ux%u at %u Hz\n",
+          liveSurface.width, liveSurface.height, liveTiming.refreshHz);
 }
 
 // What the display of this card was told to scan out, and what it has in use now (checkpoint 0.0.107).

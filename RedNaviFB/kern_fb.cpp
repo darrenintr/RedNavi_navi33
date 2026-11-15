@@ -19,8 +19,13 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <pexpert/pexpert.h>
+#include "navi33_fb.h"
 
 #define kRNFbMaxModes 32
+
+// The layout of a mode of the mode list is the one the probe writes (RedNavi/navi33_fb.h), so that the two
+// kexts cannot drift apart.
+typedef rn_navi33::fb::Mode RNFbMode;
 
 // Experiments that can be switched without reinstalling the kext: boot-arg rednavi_fb_exp=<bit mask> (the boot-args line has a 1024 character limit, one mask is shorter than one name
 // each). Bit 0: getTimingInfoForDisplayMode, bit 1: connectFlags, bit 2: IOFBDependentID/Index (also rednavi_fb_dependent=1), bit 3: the attribute answers of the reference
@@ -39,8 +44,7 @@ class AMDRedNaviFB : public IOFramebuffer {
     uint64_t scanoutPhys {0};          // CPU physical address of the surface (BAR0 + offset)
     uint32_t fbWidth {1920}, fbHeight {1080}, fbPitch {7680}, fbRefresh {60};   // the mode on the wire
 
-    struct ModeEntry { uint32_t w, h, refresh, probeIndex; };
-    ModeEntry modes[kRNFbMaxModes] {};
+    RNFbMode modes[kRNFbMaxModes] {};
     uint32_t modeCount {0};
     uint32_t ghostTries {0};
     uint32_t pmTries {0};
@@ -188,6 +192,12 @@ class AMDRedNaviFB : public IOFramebuffer {
         if (!kill) return 0;
         IOService *pci = probe ? probe->getProvider() : nullptr;
         if (!pci) return 0;
+        // The framebuffer slot of this card is ours (checkpoint 0.0.117): the framebuffer of the system was
+        // never created, and there is nothing to remove.
+        if (pci->getProperty("rednavi-fb-slot")) {
+            setProperty("boot-fb-removal", "the framebuffer slot of this card is ours, there is nothing to remove");
+            return 0;
+        }
         if (kill == 2) return removeBootDisplayConnect(pci);
         OSDictionary *match = IOService::serviceMatching("IONDRVFramebuffer");
         OSIterator *it = match ? IOService::getMatchingServices(match) : nullptr;
@@ -241,9 +251,9 @@ public:
         readNumber(provider, "fb-current-mode", &curIndex);
         OSData *list = OSDynamicCast(OSData, provider->getProperty("fb-modes"));
         if (list) {
-            modeCount = static_cast<uint32_t>(list->getLength() / sizeof(ModeEntry));
+            modeCount = static_cast<uint32_t>(list->getLength() / sizeof(RNFbMode));
             if (modeCount > kRNFbMaxModes) modeCount = kRNFbMaxModes;
-            memcpy(modes, list->getBytesNoCopy(), modeCount * sizeof(ModeEntry));
+            memcpy(modes, list->getBytesNoCopy(), modeCount * sizeof(RNFbMode));
             for (uint32_t i = 0; i < modeCount; i++) if (modes[i].probeIndex == curIndex) curMode = i;
         }
         if (modeCount == 0) {                                    // old probe: the one mode it lit
@@ -582,7 +592,7 @@ public:
 
     IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) APPLE_KEXT_OVERRIDE {
         if (mode < 1 || static_cast<uint32_t>(mode) > modeCount) return kIOReturnUnsupportedMode;
-        const ModeEntry &m = modes[mode - 1];
+        const RNFbMode &m = modes[mode - 1];
         bzero(info, sizeof(*info));
         info->nominalWidth = m.w;
         info->nominalHeight = m.h;
@@ -619,7 +629,7 @@ public:
     IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture,
                                  IOPixelInformation *pi) APPLE_KEXT_OVERRIDE {
         if (mode < 1 || static_cast<uint32_t>(mode) > modeCount || depth != 0 || aperture != kIOFBSystemAperture) return kIOReturnUnsupportedMode;
-        const ModeEntry &m = modes[mode - 1];
+        const RNFbMode &m = modes[mode - 1];
         bzero(pi, sizeof(*pi));
         strlcpy(pi->pixelFormat, IO32BitDirectPixels, sizeof(pi->pixelFormat));
         pi->flags = 0;
@@ -653,7 +663,7 @@ public:
         if (static_cast<uint32_t>(mode - 1) == curMode) return kIOReturnSuccess;
         IOService *probe = getProvider();
         if (!probe) return kIOReturnNotReady;
-        const ModeEntry &m = modes[mode - 1];
+        const RNFbMode &m = modes[mode - 1];
         IOLog("RedNaviFB: mode change to %ux%u@%u\n", m.w, m.h, m.refresh);
         IOReturn r = probe->callPlatformFunction("rednavi-set-mode", true, reinterpret_cast<void *>(static_cast<uintptr_t>(m.probeIndex)), nullptr, nullptr, nullptr);
         if (r != kIOReturnSuccess) {
