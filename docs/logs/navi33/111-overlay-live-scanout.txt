@@ -1,0 +1,10 @@
+the picture of the system: 1920x1080, pitch 7680 bytes; the band is the rows 30 to 126
+the picture of the system imported as a buffer the GPU can read and write
+drawing the ribbon into the picture of the system: 60 frames a second for 8 s
+check at frame 480: 72 coloured of 23040, rows: 40(3) 42(3) 44(9) 46(11) 48(13) 50(13) 52(13) 54(7)
+481 frames in 8.00 s = 60.12 fps; the wait for the GPU 1.06 ms on average, 1.12 ms at the most; 0 frames late
+in the band: 72 of 23040 sampled pixels are coloured (the ribbon), 22962 are grey (the picture of the system under it)
+the ribbon is in the rows: 40(3) 42(3) 44(9) 46(11) 48(13) 50(13) 52(13) 54(7)
+the ribbon is in 8 rows, and 27 of its pixels are right of the window of the program
+the display was never taken over: the picture of the system is the picture on the screen
+PASS
