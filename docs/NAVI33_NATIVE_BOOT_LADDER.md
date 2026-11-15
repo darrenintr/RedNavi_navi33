@@ -3863,6 +3863,103 @@ nobody reads. The next rung is the copy of that picture into the surface the
 display scans out, done by the GPU and done every frame: then the desktop is
 alive again and the GPU paints over it.
 
+### The desktop of the system, copied by the GPU (0.0.109, 2026-11-15): the picture on the screen stays alive
+
+The picture of the system lives in a surface the display does not scan any
+more, so the program has to carry it over. `vk_desktop` does that with the
+GPU: every frame it copies the whole surface of the system into the surface
+the display is not scanning, and then asks the display to scan that surface
+out. The two surfaces of the driver are used in turn, so the copy always
+runs into the surface the display is not reading, and the screen never shows
+half a picture.
+
+On the card: 719 frames in 12.01 seconds, 59.87 fps, the wait for the flip
+15.56 ms on average and 15.97 ms at the most, no flip still pending after
+50 ms. The picture of the system changed while the program ran (the checksum
+before and after is a different one), and 356 of 518400 sampled pixels of
+the surface of the display are not the picture of the system (0.069 %): that
+is the frame the system drew after the last copy. The desktop on the screen
+is alive again, and the pixels of the menu bar and of the clock move.
+
+What this is: the pixels of the desktop reach the screen through the GPU.
+What it is not: the GPU does not draw the desktop, it copies it. The system
+draws the desktop with the CPU into the surface of the system, and the GPU
+only moves the result. The export of that surface as a picture
+(`tools/rn_peek_dump.c`, read through the user client of the probe) shows
+the desktop of the system: the window of the program, the menu bar and the
+dock, in the XRGB8888 the display reads (the start of the VRAM, MC
+0x8000000000, 1920x1080, a pitch of 7680 bytes).
+
+Two things that are not the fault of the driver, found while this was
+measured:
+
+* The session of macOS has no wallpaper. The domain `com.apple.desktop`
+  does not exist, there is no `~/Library/Desktop Pictures`, and a
+  `screencapture` of the screen shows the same plain background the
+  framebuffer holds. There is no wallpaper on the screen because there is
+  none in the session.
+* The wait for the flip is the vertical update of the pipe: 12.8 ms without
+  a copy (checkpoint 0.0.107) and 15.6 ms with it. A frame is 16.7 ms, so
+  the copy and the flip together sit at the edge of the frame, and a frame
+  that runs late is a frame that is dropped.
+
+### The picture on the screen, composed by the GPU (0.0.110, 2026-11-15): the overlay and the desktop are blended by the GPU
+
+`vk_composite` does the whole picture, and the GPU does all of it:
+
+1. the surface of the system is copied into a canvas (a copy from a buffer
+   into an image),
+2. the canvas is the destination of a render pass that keeps what is in it
+   (`loadOp` LOAD) and draws the square of the program over it with alpha
+   (`SRC_ALPHA` over `ONE_MINUS_SRC_ALPHA`),
+3. the canvas is copied into the surface the display scans out, and the
+   display is asked to scan that surface out.
+
+The square is drawn by the GPU: the vertex shader turns it, the fragment
+shader gives it a colour and an alpha that falls off towards its edges, and
+the blend itself is the fixed function of the GPU.
+
+On the card: 1200 frames in 20.06 seconds, 59.82 fps, no flip refused, no
+frame more than four frame times late. The wait for the copy of the picture
+1.09 ms on average and 17.19 ms at the most; the wait for the flip 13.64 ms
+on average and 33.86 ms at the most.
+
+The check of the program is the interesting part. Over the square, 0 of 5705
+sampled pixels are not the blend of the picture of the system and the colour
+of the overlay (the limit is 2 %). The expected value is computed from the
+pixel of the system, the colour of the overlay and its alpha, and every one
+of the pixels is within 4 of the 8 bit value the GPU wrote: the alpha
+blending is exact, and the picture of the system shows through the overlay.
+Away from the square, 57 of 193495 sampled pixels are not the picture of the
+system (0.03 %), which is the frame the system drew while the program ran.
+
+What this is: the picture on the screen is composed by the GPU, out of the
+picture of the system and the picture of the program. What it is not: the
+desktop is still drawn by the system with the CPU. The GPU is the compositor
+of the picture, not the renderer of the desktop. For the GPU to render the
+desktop, the window server has to draw into a surface the GPU owns, and that
+is the Metal path (`RedNaviAccel2`, `RedNaviMTL`) and not the display
+path of this ladder. That kext cannot be deployed on this machine, because
+the display of this machine is the only one: a kext that hangs the card
+leaves a black screen and no way back but the USB copy of the EFI.
+
+What the hardware of this card cannot do: there is no second plane. Linux
+has no dcp for DCN 3.x (`drivers/gpu/drm/amd/display/dc/dcn10` has no
+`dcp.c`, and the only dcp left in the tree is in `hdcp`), so the display
+of this card scans one surface and nothing else. The overlay cannot be put
+over the desktop by the hardware: it has to be blended into the one surface
+the display reads, and that is what this rung does.
+
+The next two rungs, in order:
+
+* `presentNavi33` throws the flag that says whether the caller wants to
+  wait for the flip away (`(void)wait;` at the top of it), so every flip
+  waits for the vertical update even when the program asks not to. Honouring
+  the flag gives the frame room for the copy.
+* The copy of the picture of the system is the whole picture, every frame.
+  The system draws on damage, and a copy that follows the damage would move
+  a fraction of the bytes.
+
 ## What checkpoint 5 does, in order
 
 The order is the one the project's own policy demands
@@ -4024,6 +4121,20 @@ with `NAVI33_RLC_AUTOLOAD_UNSAFE=1`, and the Makefile does not track
 compiler flag changes: a clean rebuild is mandatory.
 
 ## Not verified on hardware
+
+Checkpoint 0.0.110 — the picture on the screen composed by the GPU — ran
+on the card (2026-11-15): the picture of the system is copied into a canvas,
+the overlay is drawn over that canvas with alpha and the result is copied
+into the surface the display scans, and the blend of the GPU is exact (0 of
+5705 sampled pixels over the overlay are not the blend the program computes).
+What is still read from the sources and checked against the shapes of this
+card rather than measured: the rate the display runs at (the frame counter
+of the pipe is published at the boot and never read again, so the rate of
+the panel is not known), the rate of the picture of the system (how much of
+the choppiness of the desktop is the compositor of the system and how much
+is this pipeline), and what the driver of the system does when it does a
+modeset: nothing of that has happened yet, and the display of the card may
+be taken back by the system at any time.
 
 Checkpoint 0.0.106 — the scan source of the card — ran on the card
 (2026-11-15): the survey named the surface of the system, the display took
