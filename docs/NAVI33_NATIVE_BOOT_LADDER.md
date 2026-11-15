@@ -3324,6 +3324,81 @@ the stress test of the bridge passes in every mode. The fault of the second
 memory hub latched again at 0x933 and 0x5010, the same fault of the display
 engine as in 0.0.96.
 
+### What 0.0.100 does about it: the tables of a failed mapping go back to the pool
+
+0.0.98 took the entries of a mapping that failed out of the tree, but the
+tables that the mapping had taken from the pool of the table pages stayed
+there: the tree of the connection pointed at them and the pool was smaller
+for every mapping that came after. A connection that ran out of tables was
+dead after that, and the pool is small (256 pages, shared by the VMIDs): the
+seventh mapping of 64 MB filled it, and the eighth was refused in the middle
+of its range with 25 pages of tables left in the tree of the connection.
+
+Linux gives the tables of a mapping that failed back
+(`amdgpu_vm_map_to_gpu` gives the pages of `vm_allocated_pages` back), so
+the driver does that now. The tables that a mapping takes are remembered,
+with the entry of the parent that points at them, and a mapping that fails
+gives them back: the entry of the parent goes away first, so that the tree
+does not point at a page that belongs to somebody else now, and the tables
+below a table go back before it (the order of the creation is the order of
+the walk of the tree, so the reverse of it is the other way round).
+
+The pages only go back when both hubs have taken the invalidation of the
+VMID: the GFXHUB has to have acknowledged it and the second memory hub as
+well, because the command processor reaches memory through it. A
+translation of a table that is given to another buffer would translate to
+the wrong place. When the firmware does not take the invalidation, the
+tables stay in the pool of the VMID, and the counter of the tables that
+were held says so.
+
+The property `navi33-vm` has two new fields: `map_rollback_tables` (the
+table pages that went back to the pool) and `map_rollback_tables_held` (the
+ones that stayed because the firmware did not acknowledge the invalidation).
+
+The program `tools/native_boot/navi33_uc_vm_rollback.c` checks it: the pool
+of the table pages has to be what it was before the failed mapping, and a
+smaller mapping has to work after it.
+
+### What the fortieth rnsmu=5 boot showed (0.0.100, 2026-11-15): the tables of a failed mapping go back to the pool
+
+The boot of 0.0.100 (2026-11-15 17:20:53, sha256
+7a08e1ebdea3df10d9b663c21e1b42784790a915ced2daa6bff3a6d0c3da5808, UUID
+48C7AC65-5D7A-32FA-B49D-76AB238D996D) answers the question of the rung with
+the program that brings the failure about
+(`tools/native_boot/navi33_uc_vm_rollback.c`):
+
+    before: rollbacks 0, rollback pages 0, rollback tables 0, pool free 252, mapped 1
+    mapping 0 at 0x10000: mapped, pool free 217, mapped 16385
+    mapping 1 at 0x4010000: mapped, pool free 185, mapped 32769
+    mapping 2 at 0x8010000: mapped, pool free 153, mapped 49153
+    mapping 3 at 0xc010000: mapped, pool free 121, mapped 65537
+    mapping 4 at 0x10010000: mapped, pool free 89, mapped 81921
+    mapping 5 at 0x14010000: mapped, pool free 57, mapped 98305
+    mapping 6 at 0x18010000: mapped, pool free 25, mapped 114689
+    mapping 7 at 0x1c010000: refused, pool free 25, mapped 114689
+    after:  rollbacks 1, rollback pages 13296, rollback tables 25, rollback tables held 0, pool free 25, mapped 114689
+    taken back: 1 mappings, 13296 pages, 25 tables
+    a mapping of 32 MiB after the failure: mapped
+    PASS: the mapping that failed left nothing behind and the connection lives on
+
+The line that matters is the eighth one: the pool of the table pages has 25
+free pages after the failed mapping, the same number it had before it. On
+the boot of 0.0.98 the same line said 0, because the 25 tables the mapping
+had taken stayed in the pool of the VMID and every mapping after that was
+refused. The driver counted what it gave back: 25 table pages, and none
+that was held, so both hubs took the invalidation of the VMID.
+
+The count of the mapped pages is the same as in 0.0.98 (114689, the seven
+mappings that worked), so the entries of the range that failed are gone as
+well. And the connection is not dead: a mapping of 32 MiB after the failure
+works, which it could not do before this rung.
+
+The rest of the boot is the boot of 0.0.99 and 0.0.97: the bridge test
+passes three times in a row and the pages of the GART window come back every
+time (`free_pages` 0x1fd47), `vk_dispatch` passes with 1 and 64 groups, and
+the stress test of the bridge passes in every mode. The pool of the table
+pages is whole again when the connections are gone (`pool_free` 256).
+
 ### Why the bridge cannot run yet, and what that says about this rung
 
 The path a Vulkan program takes on this card is the one of M4 and M5: the bridge
@@ -3508,7 +3583,10 @@ then owned queue memory, then the doorbell, then a GPU-produced fence.
   whether the native path of the card is up. The snapshot is the moment the
   VMID was taken. `map_rollbacks` and `map_rollback_pages` say how many
   mappings failed and were taken back and how many pages were involved
-  (checkpoint 0.0.98). The ledger
+  (checkpoint 0.0.98). `map_rollback_tables` and `map_rollback_tables_held`
+  say how many table pages went back to the pool with a mapping that failed
+  and how many stayed because the firmware did not acknowledge the
+  invalidation of the VMID (checkpoint 0.0.100). The ledger
   publishes the range the pool is in: `navi33-vram-reservation-ledger` has
   `vm_trees_offset` and `vm_enabled` next to the fields it had before, and
   `reserved_offset` and `reserved_bytes` for the whole range the ledger
@@ -3603,12 +3681,13 @@ card (2026-11-15): the program that brings the failure about mapped seven
 buffers of 64 MB of device-local VRAM and the eighth was refused in the
 middle of its range; the driver took 13296 pages of entries back
 (`map_rollbacks` 1, `map_rollback_pages` 13296) and the count of the pages
-that are mapped stayed at the seven mappings that worked. What is still
-read from the Linux sources and checked against the shapes of this card
-rather than measured: that Linux frees the page tables of a mapping that
-fails (`amdgpu_vm_map_to_gpu` gives the pages of `vm_allocated_pages` back),
-and that the invalidation of the TLB of the VMID has to be acknowledged
-before the pages of the tree may be used by another buffer.
+that are mapped stayed at the seven mappings that worked. The tables of the
+range stayed in the pool of the VMID, which is what 0.0.100 changes. What
+is still read from the Linux sources and checked against the shapes of this
+card rather than measured: that Linux frees the page tables of a mapping
+that fails (`amdgpu_vm_map_to_gpu` gives the pages of `vm_allocated_pages`
+back), and that the invalidation of the TLB of the VMID has to be
+acknowledged before the pages of the tree may be used by another buffer.
 
 Checkpoint 0.0.97 — the pages of the GART window — ran on the card
 (2026-11-15): the pool of the window is there (130378 pages, 130375 of them
@@ -3634,6 +3713,20 @@ the buffers are given back. What was not seen on the card: the reasons a
 program cannot bring about here (no window, no descriptor, a mapping that
 does not come, the table of the buffers full) and the reason of a size that
 is not allowed, which the user client refuses before the driver sees it.
+
+Checkpoint 0.0.100 — the tables of a failed mapping — ran on the card
+(2026-11-15): the pool of the table pages has the same number of free pages
+after the failed mapping as before it (25, it was 0 on the boot of 0.0.98),
+the driver counted the 25 table pages it gave back (`map_rollback_tables`
+25, `map_rollback_tables_held` 0), the count of the mapped pages is the
+same as before (114689), and a mapping of 32 MiB after the failure works.
+What is still read from the Linux sources and checked against the shapes of
+this card rather than measured: that Linux frees the tables of a mapping
+that fails (`amdgpu_vm_map_to_gpu` gives the pages of `vm_allocated_pages`
+back). The case where the firmware does not acknowledge the invalidation was
+not seen on the card (the counter of the tables that were held is zero), and
+the rule that the tables may only be given back after the acknowledge is the
+reading of the Linux sources, not a measurement of it.
 
 The graphics queue of checkpoint 0.0.80 has run on the card: the MES mapped
 it, the queue is active, the clear state went out and the three self tests
