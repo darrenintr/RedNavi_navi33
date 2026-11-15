@@ -102,6 +102,19 @@ Needs glslang (BVH shaders) from MacPorts. What the patch does: the `ac_drm_*` l
 
 Not done: the PCI location (placeholder 0000:03:00.0, so the device UUID is a placeholder too), memory in VRAM (all buffers are host memory), the graphics queue.
 
+### Vulkan on the RX 7600 (Navi 33), 2026-11-15
+
+The same loader and the same ICD run on the Navi 33, through the bridge of
+this card. `vk_dispatch` passes with 1 and 64 groups, and the stress test
+of the bridge passes in every mode (`burst 200`, `barrier 200`,
+`saturate 100`, `multi 3`). The details of the boot that made it
+possible are in [NAVI33_NATIVE_BOOT_LADDER.md](NAVI33_NATIVE_BOOT_LADDER.md).
+
+What is not done on this card: the graphics path (gfx11 has no separate
+program registers for a vertex shader, so a draw needs NGG), the swap chain
+and the presentation, and the memory in local VRAM (every buffer is host
+memory).
+
 ### First Vulkan compute dispatch, 2026-11-02 (verified on the desktop, 7800 XT)
 
 `mesa-bridge/test/vk_dispatch.c` (plain Vulkan 1.1: one storage buffer, a compute shader that writes `v[i] = i * 3 + push_constant`, `vkQueueSubmit`, fence wait, CPU check) passes with 1, 16, 1024 and 4096 workgroups of 64 (262144 values). The pipeline is compiled by ACO on the Mac. Three things stood in the way:

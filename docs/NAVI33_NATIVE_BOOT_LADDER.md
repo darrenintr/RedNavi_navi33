@@ -2666,6 +2666,91 @@ left behind: the api status of the frame, the request register of the hub
 after the frame and the semaphore of the engine, so that the next boot can
 say whether the request reached the hub at all.
 
+### What the thirty-fourth rnsmu=5 boot showed (0.0.94, 2026-11-15): the bridge runs, and RADV computes on this card
+
+The boot of 0.0.94 answered the two questions of the rung.
+
+The second memory hub acknowledges the invalidation now. The request
+register of engine 17 of the MMHUB holds the request the driver built
+(`inv_req` 0xf80002: the bit of the VMID 1 and the five invalidate bits),
+the acknowledge holds the bit of the VMID (`inv_ack` 0x10002), the api
+status of the frame is 1 and the semaphore of the engine is free. On the
+boot of 0.0.93 the same three words were zero. The registers, the request
+value and the frame are the ones of Linux, so the difference is in the
+state of the card and not in the request; what 0.0.93 lacked was the
+second hub with a tree of its own to invalidate.
+
+And the bridge runs. `mesa-bridge/bridge_test` ends with `PASS` for the
+first time on this card: the buffer of 64 MB is mapped (the driver refused
+it with -102 before), the fence of every dispatch comes back, the wait of
+the syncobj returns, the timeline reaches the point of the submitted work,
+and the command buffer at an address that is not mapped is refused, which
+is what the test asks for.
+
+`mesa-bridge/test/bridge_bisect` says the same step by step:
+
+    after the maps                    : seq 1, r 0, expired 1, value 0x600dc0de -> the fence is there
+    after the hundred buffers         : seq 2, r 0, expired 1, value 0x600dc0de -> the fence is there
+    map 64 MB: 0
+    after the 64 MB buffer            : seq 3, r 0, expired 1, value 0x600dc0de -> the fence is there
+    the dispatch into a page not mapped: seq 4, r 0, expired 1 -> the fence is there
+    the submit with the syncobj       : seq 6, syncobj wait 0, expired 1, value 0x600dc0de -> the fence is there
+    PASS
+
+The step that was the end of the road on 0.0.93, the dispatch into a page
+that is not mapped, no longer takes the fence path of the card down with
+it. The reason is the pool: the dispatch went into the buffer of 64 MB
+that the driver had refused, so it faulted, and the fault was the end of
+the fences of that card. With the pool shared, the buffer is mapped, the
+dispatch writes the last page of it (the value the shader stored is
+0x600dc0de), and there is no fault.
+
+### Vulkan on the RX 7600, 2026-11-15
+
+With the bridge running, RADV computes on this card. The loader is the
+one of the Khronos sources without a patch (1.4.368) and the ICD is the
+`libvulkan_radeon.dylib` of the Mesa tree with the Darwin patch (ACO as
+the compiler).
+
+    device: AMD Radeon RX 7600 (RADV NAVI33)
+    queue family 0: flags 0xf, 1 queue(s)
+    queue family 1: flags 0xe, 1 queue(s)
+    device and queue created
+    buffer 256 bytes, memory type 2 (flags 0x6)
+    buffer allocated, bound, mapped
+    pipeline compiled (ACO)
+    submitting
+    wait for fence: 0
+    PASS: 64 values right (v[63] = 196)
+
+The stress test of the bridge (`mesa-bridge/test/vk_stress.c`, plain
+Vulkan 1.1, compute only) passes in every mode that runs on the RX 7800 XT:
+
+* `burst 200`: 200 separate submits of one dispatch each, 12800 values,
+  0 wrong.
+* `barrier 200`: a chain of 200 dependent dispatches in one command
+  buffer, and the same chain over four submits tied by semaphores; 16384
+  values, 0 wrong in both.
+* `saturate 100`: 100 submits of 64 dependent dispatches over 2 M words,
+  6400 dispatches in 8.66 s, 0 of 2097152 values wrong.
+* `multi 3`: three rounds of 24 storage buffers alive at once (36 to
+  41 MB per round), every value right in every round. This is the mode
+  that uses more than one connection at a time, and it is the one that
+  shows the shared pool of the table pages (0.0.94) doing its work.
+
+The telemetry of the VM after the stress test: 64766 pages mapped in all,
+the pool of the table pages empty again (every connection gave its VMID
+back), the fault status of the MMHUB latched at 0x933 with the address
+0x5010 (the dispatch of the bridge into the page that is not mapped), and
+the fault status of the GFXHUB clear.
+
+What is not done on this card yet: the graphics path (the queue of the
+graphics IP is mapped and the compute path of it works, but gfx11 has no
+separate program registers for a vertex shader, so a draw needs NGG),
+the swap chain and the presentation, the memory in local VRAM (every
+buffer is host memory), and the fault status of the MMHUB is never
+cleared, the way Linux clears it when it handles a fault.
+
 ### Why the bridge cannot run yet, and what that says about this rung
 
 The path a Vulkan program takes on this card is the one of M4 and M5: the bridge
@@ -2877,13 +2962,19 @@ request and of the acknowledge of the MMHUB, the bits of the VMID in the
 request and the acknowledge the hub gives for that VMID; whether the request
 reached the register of the hub at all is what 0.0.94 reads back.
 
-Checkpoint 0.0.94 — the pool of the table pages shared by the VMIDs — has
-not run on the card yet. What is checked offline is the size of the pool
-against the range the VRAM ledger owns (256 pages in the mebibyte of the
-trees), the number of the pages a window of 64 MB needs (38) and the
-bookkeeping of the pages: a page belongs to one connection at a time and
-goes back to the pool when that connection gives its VMID back, which the
-host test of the pool checks.
+Checkpoint 0.0.94 — the pool of the table pages shared by the VMIDs — ran
+on the card (2026-11-15): the bridge test passes and the stress test of
+the bridge passes in every mode, so the pool of 256 pages holds the tables
+of the connections at once. The invalidation of the second memory hub is
+measured as well (the request in the register of the hub, the acknowledge
+with the bit of the VMID, the api status of the frame).
+
+What is still read from the Linux sources and checked against the shapes
+of this card rather than measured: the graphics path of the queue of the
+graphics IP (the code of the queue is the code of the other card, and
+gfx11 has no separate program registers for a vertex shader, so a draw
+needs NGG), the swap chain, the presentation, and the memory in local
+VRAM.
 
 The graphics queue of checkpoint 0.0.80 has run on the card: the MES mapped
 it, the queue is active, the clear state went out and the three self tests
