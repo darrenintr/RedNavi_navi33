@@ -3186,6 +3186,46 @@ out. The buffers are in VRAM on purpose, so that they take no page of the
 GART window and what runs out is the pool of the table pages, in the middle
 of a range.
 
+### What the thirty-eighth rnsmu=5 boot showed (0.0.98, 2026-11-15): a mapping that fails leaves nothing behind
+
+The boot of 0.0.98 (2026-11-15 16:55:15, sha256
+bd9f754a4f7314f5063c55ded0ab92cd4ccd5c3d1f301afaf39c038761bcf66f, UUID
+1239780B-F43D-3F51-8F98-977873AB7EED) answers the question of the rung with
+the program that brings the failure about
+(`tools/native_boot/navi33_uc_vm_rollback.c`):
+
+    before: rollbacks 0, rollback pages 0, pool free 252, mapped 1
+    mapping 0 at 0x10000: mapped, pool free 217, mapped 16385
+    mapping 1 at 0x4010000: mapped, pool free 185, mapped 32769
+    mapping 2 at 0x8010000: mapped, pool free 153, mapped 49153
+    mapping 3 at 0xc010000: mapped, pool free 121, mapped 65537
+    mapping 4 at 0x10010000: mapped, pool free 89, mapped 81921
+    mapping 5 at 0x14010000: mapped, pool free 57, mapped 98305
+    mapping 6 at 0x18010000: mapped, pool free 25, mapped 114689
+    mapping 7 at 0x1c010000: refused, pool free 0, mapped 114689
+    after:  rollbacks 1, rollback pages 13296, pool free 0, mapped 114689
+    taken back: 1 mappings, 13296 pages
+
+The eight mappings are of device-local VRAM, so they take no page of the
+GART window and what runs out is the pool of the table pages: 32 tables of
+2 MB and the directories above them for every 64 MB, 252 pages at the start
+and 25 before the last one. The last mapping fails in the middle of its
+range, the driver takes 13296 pages of entries back and says so
+(`map_rollbacks` 1, `map_rollback_pages` 13296), and the count of the
+pages that are mapped stays at 114689 — the seven mappings that worked.
+Before 0.0.98 the entries of the range that failed would have stayed in the
+tree, and the tree would have pointed at a buffer the program never got.
+
+The tables of the range stay in the pool until the connection closes (the
+pool is 0 pages free at that moment), because they are the structure of the
+VMID and they go back to the pool with it. When the connection closed, the
+pool was whole again: `pool_free` 256.
+
+The rest of the boot is the boot of 0.0.97: the bridge test passes three
+times in a row and the pages of the GART window come back every time
+(`free_pages` 0x1fd47 after each of them), `vk_dispatch` passes with 1 and
+64 groups, and the stress test of the bridge passes in every mode.
+
 ### Why the bridge cannot run yet, and what that says about this rung
 
 The path a Vulkan program takes on this card is the one of M4 and M5: the bridge
@@ -3449,15 +3489,17 @@ work of the driver at all (the earlier reading that it came from the
 timeline of the bridge test was an artifact of a latched fault, as the
 section above says).
 
-Checkpoint 0.0.98 — the rollback of a mapping that fails — has not run on
-the card yet: the driver is built, the tests of the host pass, the kext is
-deployed and the program that brings the failure about is written, but no
-boot with it has happened. What is verified offline is the code of the
-rollback (the entries of the pages that were written are taken back, the
-TLBs of the VMID are invalidated again, and the counters of the driver count
-what was taken back) and that the program reaches the failure: eight
-mappings of 64 MB of device-local VRAM need more page tables than the pool
-of 256 pages holds.
+Checkpoint 0.0.98 — the rollback of a mapping that fails — ran on the
+card (2026-11-15): the program that brings the failure about mapped seven
+buffers of 64 MB of device-local VRAM and the eighth was refused in the
+middle of its range; the driver took 13296 pages of entries back
+(`map_rollbacks` 1, `map_rollback_pages` 13296) and the count of the pages
+that are mapped stayed at the seven mappings that worked. What is still
+read from the Linux sources and checked against the shapes of this card
+rather than measured: that Linux frees the page tables of a mapping that
+fails (`amdgpu_vm_map_to_gpu` gives the pages of `vm_allocated_pages` back),
+and that the invalidation of the TLB of the VMID has to be acknowledged
+before the pages of the tree may be used by another buffer.
 
 Checkpoint 0.0.97 — the pages of the GART window — ran on the card
 (2026-11-15): the pool of the window is there (130378 pages, 130375 of them
