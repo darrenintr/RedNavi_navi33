@@ -2463,6 +2463,97 @@ page of a new connection has an address of its own and is not affected;
 the buffers of a program are mapped at the addresses the program picks, and
 those can be. That is the next rung.
 
+### What the thirty-second rnsmu=5 boot showed (0.0.92, 2026-11-14), and what the fence needs
+
+The boot of 0.0.92 answered the question of 0.0.91: the fence of a
+connection comes back. The program of user space
+(`tools/native_boot/navi33_uc_vm_probe.c`) submitted its dispatch, the
+fence of the connection reached the sequence number, and the wait ended on
+the end-of-pipe interrupt of the card. The MMHUB was given the contexts of
+the user VMIDs, and the write of the fence had a page table to be
+translated with.
+
+The bridge did not. `mesa-bridge/bridge_test` still ends with
+
+    FAILED: map 64 MB: -102
+    FAILED: wait for the syncobj -101
+    FAILED: fence 2 0 0
+    dispatch: sequence 2, result 0x600dc0de
+
+The dispatch is right (the shader stored 0x600dc0de in the buffer of the
+program) and the fence of that dispatch does not come back.
+
+The difference between the two programs was measured, from user space, on
+the card of the boot of 0.0.92 (no boot of its own was needed).
+`tools/native_boot/navi33_uc_fence_bisect.c` does the work of the bridge
+one step at a time and asks for the fence after every step, and
+`mesa-bridge/test/bridge_bisect.c` does the same through the functions the
+bridge itself uses. What came out of it:
+
+* The failure is not the layout of the bridge. A program that puts its
+  command buffer at 0x10000 and its data in the upper half
+  (0xffff800000000000), the way the bridge does, gets its fence back.
+* The failure is not the mapping of 64 MB that the pool of the tables
+  cannot hold. A program that asks for it, is refused with the same
+  `-102`, and then submits its dispatch, gets its fence back.
+* The failure follows the bridge's test and not the program: the same
+  program that worked a moment before the bridge's test fails after it, and
+  a program that failed a moment before works after a few more
+  connections. The card heals by itself.
+* The failure is not the address space of the VMID. A connection that holds
+  the VMID 1 open and a second connection that works in the VMID 2, which
+  the card has never seen, fails as well.
+* At the moment of the failure, everything the driver programs is right.
+  The MMHUB has the tree of the VMID (`base_lo` 0xfdfe001, the control
+  word 0x1effe07: the context is on, the depth is 3), the entry of the
+  fence page in the tree of the VMID is a system entry with the bus
+  address of that page, and the entry of the same page in the table of the
+  GART window of the card is the same entry, bit for bit
+  (0x00030005040e6077 in both, read back out of the VRAM in the same run).
+  The end-of-pipe interrupt of the job arrives, so the job ran.
+* The memory controller of the card reports faults of the virtual memory
+  while this happens (the count of the client 0x12 of the interrupt ring
+  grows), and the status of the faults of the GFXHUB that the driver reads
+  is 0.
+
+So the write of the fence - the RELEASE_MEM packet of the submit - does
+not land, although both page tables that could translate it hold the
+right entry, and although the job itself ran to the end.
+
+What was ruled out, and how:
+
+* "The address of the fence is wrong": the RELEASE_MEM carries the address
+  of the fence page of the connection, and that page is in the tree of the
+  VMID at exactly that address.
+* "The tree of the VMID is wrong": the whole tree was read back out of the
+  VRAM, page by page, and the entry of the fence page is right.
+* "The table of the GART window is wrong": the entry of the same page in
+  the table of the window is the same entry.
+* "The MMHUB has no context for this VMID": the context of the VMID is on
+  and points at the tree.
+* "The MMHUB holds the entries of an earlier tree": a VMID the card has
+  never used fails the same way.
+* "The work of the connection runs in the wrong address space": the shader
+  stored its result in the right page, so the GFXHUB translated it right.
+
+What is left is the state of the two hubs between the binding of a tree
+and the write of the fence: the TLB of the MMHUB is never invalidated by
+this driver (the GFXHUB is invalidated through the firmware, 0.0.86), and
+the TLB of the GART window of the VMID 0 is invalidated only when a buffer
+is released (`rn_gart_flush` in `destroyBo`), never when one is mapped.
+Both are gaps against Linux, which invalidates the TLB of both hubs for a
+VMID whenever its tree changes (amdgpu_vm_flush calls the flush of the
+gfxhub and the flush of the mmhub).
+
+What this rung does not do: it does not change the behaviour of the driver.
+The two programs of user space and the log of the boot are what it adds,
+and the question it leaves for the next one is narrow: does the write of
+the fence fault in the MMHUB, and where does it go when it does not fault.
+The MMHUB latches its faults in registers of its own, and the driver reads
+the ones of the GFXHUB for both hubs; the registers of the MMHUB are in
+the headers of Linux (mmhub_3_0_2_offset.h), and the next rung has to
+read them and publish them next to the state of the context.
+
 ### Why the bridge cannot run yet, and what that says about this rung
 
 The path a Vulkan program takes on this card is the one of M4 and M5: the bridge

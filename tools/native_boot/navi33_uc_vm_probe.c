@@ -40,6 +40,7 @@
 #define SHADER_OFFSET 0x400u
 
 static io_connect_t gConn;
+static uint64_t gFenceVa;                 // the page of the tree that lies in the GART window (the fence page)
 
 // Read up to 64 dwords of VRAM at a byte offset.
 static uint32_t peek(uint64_t offset, uint32_t count, uint32_t *out) {
@@ -98,6 +99,7 @@ static uint32_t dumpTree(uint64_t root) {
                     if (!(pte[s] & 1)) continue;
                     const uint64_t va = ((((uint64_t)i << 27) | ((uint64_t)j << 18) |
                                          ((uint64_t)k << 9) | s) * 4096ull);
+                    if (va >= 0x7fff00000000ull) gFenceVa = va;
                     printPte("page", va, pte[s]);
                     pages++;
                 }
@@ -195,6 +197,23 @@ int main(int argc, char **argv) {
     printf("the tree of the VMID (root at 0x%llx):\n", (unsigned long long)root);
     const uint32_t pages = dumpTree(root);
     printf("  %u page(s) in the tree\n", pages);
+
+    // The GART window's own table of the card: one entry of 8 bytes per page of
+    // the window, at the offset the VRAM ledger reserved for it. The fence page
+    // of the connection lives in that window, so its entry is what the card
+    // walks when the command processor writes the fence.
+    if (gFenceVa) {
+        const uint64_t page = (gFenceVa - 0x7fff00000000ull) / 4096ull;
+        uint32_t dw[2];
+        printf("  the fence page is the page %llu of the window; its entry in the table of the window:\n",
+               (unsigned long long)page);
+        if (peek(0xff00000ull + page * 8ull, 2, dw))
+            printf("    pte 0x%016llx (address %llx)\n",
+                   (unsigned long long)((uint64_t)dw[0] | ((uint64_t)dw[1] << 32)),
+                   (unsigned long long)((uint64_t)dw[0] | ((uint64_t)dw[1] << 32)) & 0x0000fffffffff000ull);
+        else
+            printf("    the table cannot be read\n");
+    }
 
     // The command buffer, in the tree.
     const uint64_t shaderVa = VA + SHADER_OFFSET;
