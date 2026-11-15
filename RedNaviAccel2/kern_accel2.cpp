@@ -80,6 +80,14 @@ static void rnNote(const char *fmt, ...) {
     s->release();
 }
 
+// The display machine of the family answers the questions about a head by asking its pipe: with no pipe at
+// that index the family dereferences a null pointer (the panic of 2026-11-15 22:02: IOAccelDisplayPipe::isActive()
+// with a null pipe, page fault at pipe+0x298). The questions are only asked when there is a pipe, and a machine
+// without one is reported as -1.
+static bool rnPipePresent(IOAccelDisplayMachine *m) { return m && m->getDisplayPipe(0) != nullptr; }
+static int rnFramebufferActive(IOAccelDisplayMachine *m) { return rnPipePresent(m) ? (m->isFramebufferActive(0) ? 1 : 0) : -1; }
+static int rnDeferred(IOAccelDisplayMachine *m) { return rnPipePresent(m) ? (m->isDeferred(0) ? 1 : 0) : -1; }
+
 // The words the display bring-up reads: accelerator +0xc78 (bit 0x02 enabled) and +0xcb0 (framebuffer ceiling), machine +0x108 count and +0x10c mode-change nesting,
 // pipe +0x282 (WSAA defer flag) and +0x298 (active). Offsets are measured on macOS 15.8.2 (24.6 kernels) from the family's code by a study of another driver: unverified here
 // until the log shows them change.
@@ -89,7 +97,7 @@ static void rnFlags(const char *when, IOService *acc, IOAccelDisplayMachine *m) 
     const uint8_t *pb = reinterpret_cast<const uint8_t *>(p);
     rnNote("flags %s: accel+0xc78 %02x, +0xcb0 %u; machine+0x108 %u, +0x10c %u; pipe+0x282 %02x, +0x298 %02x; active(0) %d", when,
            a[0xc78], *reinterpret_cast<const uint32_t *>(a + 0xcb0), *reinterpret_cast<const uint32_t *>(mb + 0x108), *reinterpret_cast<const uint32_t *>(mb + 0x10c),
-           pb ? pb[0x282] : 0xff, pb ? pb[0x298] : 0xff, m ? (int)m->isFramebufferActive(0) : -1);
+           pb ? pb[0x282] : 0xff, pb ? pb[0x298] : 0xff, rnFramebufferActive(m));
 }
 
 static void rnDumpWords(const char *what, const void *p, uint32_t bytes) {
@@ -405,6 +413,31 @@ static IOService *rnProbeService() {
     gProbe = found;
     if (!gProbe) rnNote("no RedNaviProbe among the children of the PCI device %p", (void *)gProv);
     return gProbe;
+}
+
+// The framebuffer of the card when the family did not give us one. The family makes the display pipe when the
+// framebuffer is opened; the framebuffer of the system is a child of the PCI device and ours is a child of the
+// probe, so the search goes two levels down. The first IOFramebuffer below the PCI device is the display.
+static IOFramebuffer *rnFindFramebufferBelow(IOService *parent, unsigned depth) {
+    if (!parent || depth > 3) return nullptr;
+    OSIterator *it = parent->getChildIterator(gIOServicePlane);
+    if (!it) return nullptr;
+    IOFramebuffer *found = nullptr;
+    while (OSObject *entry = it->getNextObject()) {
+        IOService *s = OSDynamicCast(IOService, entry);
+        if (!s) continue;
+        if (s->metaCast("IOFramebuffer")) { found = OSDynamicCast(IOFramebuffer, s); break; }
+        if (!found) found = rnFindFramebufferBelow(s, depth + 1);
+        if (found) break;
+    }
+    it->release();
+    return found;
+}
+
+static IOFramebuffer *rnFindFramebuffer() {
+    IOFramebuffer *fb = rnFindFramebufferBelow(gProv, 0);
+    rnNote("the framebuffer of the card: %p (class %s)", (void *)fb, fb ? fb->getMetaClass()->getClassName() : "-");
+    return fb;
 }
 
 // The property of the geometry: the provider of the framebuffer first, the probe of the card after it. The two are the same on the 7800 XT and different on this machine.
@@ -801,49 +834,70 @@ bool RedNaviAccel2::start(IOService *provider) {
         PE_parse_boot_argn("rednavi_accel2_pipe", &pipe, sizeof(pipe));
         if (pipe && gMachine) {
             RedNaviAccel2 *self = static_cast<RedNaviAccel2 *>(gSelf);
-            rnNote("display machine before: framebuffers %u, active(0) %d, deferred(0) %d", gMachine->getFramebufferCount(), gMachine->isFramebufferActive(0), gMachine->isDeferred(0));
-            // The display machine starts with no framebuffer (count 0) and registers a head through found_framebuffer (it makes the pipe and fills its table); isFramebufferActive stays 0 until then.
-            self->dumpWords("machine before", gMachine, 376);
-            if (IOAccelDisplayPipe *p0 = gMachine->getDisplayPipe(0)) self->dumpWords("pipe before", p0, 792);
-            if (gMachine->getFramebufferCount() == 0 && gFb) {
-                gMachine->found_framebuffer(gFb);
-                rnNote("found_framebuffer(%p) told to the display machine: framebuffers %u, active(0) %d", (void *)gFb, gMachine->getFramebufferCount(), gMachine->isFramebufferActive(0));
-            }
-            // Experiment 1: the family's own order after a head appears is display_mode_will_change, display_mode_did_change, then enableAccelerator (also after registerService).
-            rnFlags("before mode change", self, gMachine);
-            gMachine->display_mode_will_change(0);
-            rnFlags("after display_mode_will_change", self, gMachine);
-            gMachine->display_mode_did_change(0);
-            rnFlags("after display_mode_did_change", self, gMachine);
-            static_cast<IOGraphicsAccelerator2 *>(gSelf)->enableAccelerator();
-            rnFlags("after enableAccelerator", self, gMachine);
-            gMachine->framebuffer_did_power_on(0);
-            rnFlags("after framebuffer_did_power_on", self, gMachine);
-            rnNote("framebuffer_did_power_on(0) told to the display machine %p", (void *)gMachine);
-            rnNote("display machine after: active(0) %d, deferred(0) %d", gMachine->isFramebufferActive(0), gMachine->isDeferred(0));
-            // The pipe has its own hooks for the same event (IOAccelDisplayPipe virtual slots 304 framebuffer_did_power_on and 292 didPowerOn, docs/M6_ACCEL_ABI.md); the call goes through
-            // the vtable because the class is not declared here.
-            // Experiment (boot-arg rednavi_accel2_wsaa=1): the machine's own WindowServer-active transitions, in the order a framebuffer goes accelerated, the activity read after each.
-            uint32_t wsaa = 0;
-            PE_parse_boot_argn("rednavi_accel2_wsaa", &wsaa, sizeof(wsaa));
-            if (wsaa) {
-                for (int arg = 1; arg >= 0; arg--) {
-                    gMachine->wsaa_will_enter_defer(0, arg);  rnNote("wsaa_will_enter_defer(0,%d): active %d deferred %d", arg, gMachine->isFramebufferActive(0), gMachine->isDeferred(0));
-                    gMachine->wsaa_did_enter_defer(0, arg);   rnNote("wsaa_did_enter_defer(0,%d): active %d deferred %d", arg, gMachine->isFramebufferActive(0), gMachine->isDeferred(0));
-                    gMachine->wsaa_will_exit_defer(0, arg);   rnNote("wsaa_will_exit_defer(0,%d): active %d deferred %d", arg, gMachine->isFramebufferActive(0), gMachine->isDeferred(0));
-                    gMachine->wsaa_did_exit_defer(0, arg);    rnNote("wsaa_did_exit_defer(0,%d): active %d deferred %d", arg, gMachine->isFramebufferActive(0), gMachine->isDeferred(0));
+            // The pipe of the display: the family makes it when the framebuffer of the card is opened. With no pipe
+            // the family answers the questions about the head with a null pointer (the panic of 2026-11-15 22:02:
+            // IOAccelDisplayPipe::isActive() with a null pipe, page fault at pipe+0x298), so the pipe is looked for
+            // first, and when there is none the framebuffer of the card is looked for and given to the machine,
+            // which makes the pipe.
+            IOAccelDisplayPipe *p0 = gMachine->getDisplayPipe(0);
+            if (!p0) {
+                IOFramebuffer *fb = gFb ? gFb : rnFindFramebuffer();
+                if (fb) {
+                    if (!gFb) { fb->retain(); gFb = fb; }
+                    gMachine->found_framebuffer(fb);
+                    p0 = gMachine->getDisplayPipe(0);
+                    rnNote("the framebuffer %p was given to the display machine: pipe %p", (void *)fb, (void *)p0);
                 }
             }
-            IOAccelDisplayPipe *p = gMachine->getDisplayPipe(0);
-            rnNote("display pipe %p: machine active(0) %d", (void *)p, gMachine->isFramebufferActive(0));
-            if (p) {
-                void **vt = *reinterpret_cast<void ***>(p);
-                reinterpret_cast<void (*)(void *)>(vt[304])(p);
-                rnNote("after pipe framebuffer_did_power_on: machine active(0) %d", gMachine->isFramebufferActive(0));
-                reinterpret_cast<void (*)(void *)>(vt[292])(p);
-                rnNote("after pipe didPowerOn: machine active(0) %d", gMachine->isFramebufferActive(0));
-                self->dumpWords("machine after", gMachine, 376);
-                self->dumpWords("pipe after", p, 792);
+            if (!p0) {
+                rnNote("display machine: no display pipe and no framebuffer: the machine is left alone");
+            } else {
+                rnNote("display machine before: framebuffers %u, pipe %p, active(0) %d, deferred(0) %d",
+                       gMachine->getFramebufferCount(), (void *)p0, rnFramebufferActive(gMachine), rnDeferred(gMachine));
+                // The display machine starts with no framebuffer (count 0) and registers a head through found_framebuffer (it makes the pipe and fills its table); isFramebufferActive stays 0 until then.
+                self->dumpWords("machine before", gMachine, 376);
+                self->dumpWords("pipe before", p0, 792);
+                if (gMachine->getFramebufferCount() == 0 && gFb) {
+                    gMachine->found_framebuffer(gFb);
+                    rnNote("found_framebuffer(%p) told to the display machine: framebuffers %u, active(0) %d",
+                           (void *)gFb, gMachine->getFramebufferCount(), rnFramebufferActive(gMachine));
+                }
+                // Experiment 1: the family's own order after a head appears is display_mode_will_change, display_mode_did_change, then enableAccelerator (also after registerService).
+                rnFlags("before mode change", self, gMachine);
+                gMachine->display_mode_will_change(0);
+                rnFlags("after display_mode_will_change", self, gMachine);
+                gMachine->display_mode_did_change(0);
+                rnFlags("after display_mode_did_change", self, gMachine);
+                static_cast<IOGraphicsAccelerator2 *>(gSelf)->enableAccelerator();
+                rnFlags("after enableAccelerator", self, gMachine);
+                gMachine->framebuffer_did_power_on(0);
+                rnFlags("after framebuffer_did_power_on", self, gMachine);
+                rnNote("framebuffer_did_power_on(0) told to the display machine %p", (void *)gMachine);
+                rnNote("display machine after: active(0) %d, deferred(0) %d", rnFramebufferActive(gMachine), rnDeferred(gMachine));
+                // The pipe has its own hooks for the same event (IOAccelDisplayPipe virtual slots 304 framebuffer_did_power_on and 292 didPowerOn, docs/M6_ACCEL_ABI.md); the call goes through
+                // the vtable because the class is not declared here.
+                // Experiment (boot-arg rednavi_accel2_wsaa=1): the machine's own WindowServer-active transitions, in the order a framebuffer goes accelerated, the activity read after each.
+                uint32_t wsaa = 0;
+                PE_parse_boot_argn("rednavi_accel2_wsaa", &wsaa, sizeof(wsaa));
+                if (wsaa) {
+                    for (int arg = 1; arg >= 0; arg--) {
+                        gMachine->wsaa_will_enter_defer(0, arg);  rnNote("wsaa_will_enter_defer(0,%d): active %d deferred %d", arg, rnFramebufferActive(gMachine), rnDeferred(gMachine));
+                        gMachine->wsaa_did_enter_defer(0, arg);   rnNote("wsaa_did_enter_defer(0,%d): active %d deferred %d", arg, rnFramebufferActive(gMachine), rnDeferred(gMachine));
+                        gMachine->wsaa_will_exit_defer(0, arg);   rnNote("wsaa_will_exit_defer(0,%d): active %d deferred %d", arg, rnFramebufferActive(gMachine), rnDeferred(gMachine));
+                        gMachine->wsaa_did_exit_defer(0, arg);    rnNote("wsaa_did_exit_defer(0,%d): active %d deferred %d", arg, rnFramebufferActive(gMachine), rnDeferred(gMachine));
+                    }
+                }
+                IOAccelDisplayPipe *p = gMachine->getDisplayPipe(0);
+                rnNote("display pipe %p: machine active(0) %d", (void *)p, rnFramebufferActive(gMachine));
+                if (p) {
+                    void **vt = *reinterpret_cast<void ***>(p);
+                    reinterpret_cast<void (*)(void *)>(vt[304])(p);
+                    rnNote("after pipe framebuffer_did_power_on: machine active(0) %d", rnFramebufferActive(gMachine));
+                    reinterpret_cast<void (*)(void *)>(vt[292])(p);
+                    rnNote("after pipe didPowerOn: machine active(0) %d", rnFramebufferActive(gMachine));
+                    self->dumpWords("machine after", gMachine, 376);
+                    self->dumpWords("pipe after", p, 792);
+                }
             }
         }
         if (accelExp() & 32) rnPublishCaps(gSelf);
