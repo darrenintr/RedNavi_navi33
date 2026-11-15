@@ -105,6 +105,7 @@
 #include "navi33_dev_info.h"
 #include "navi33_vm.h"
 #include "navi33_vram_pool.h"
+#include "navi33_visible_pool.h"
 #include "gc_regs.h"
 #include "navi33_runtime.h"
 #include "navi33_bootstrap.h"
@@ -702,7 +703,23 @@ class RedNaviProbe : public IOService {
     uint64_t navi33VramPoolBytes {0};              // its size
     uint64_t navi33VramPoolDiscovery {0};          // the table of the discovery, which ends the pool
     uint32_t navi33VramPoolError {0};              // why there is no pool
+    // The pool of CPU-visible VRAM the card hands out (checkpoint 0.0.95):
+    // the parts of the window BAR0 shows that belong to nobody else. The
+    // console of the card, the TMR of the GPU and the tables of the driver
+    // are its owners; everything between them is ours.
+    bool navi33VisiblePoolReady {false};
+    uint32_t navi33VisiblePoolError {0};
+    uint32_t navi33VisiblePoolCount {0};
+    uint64_t navi33VisiblePoolRange[8] {0};        // the offset and the bytes of each range
+    uint64_t navi33ConsoleOffset {0};              // the boot console, in VRAM
+    uint64_t navi33ConsoleBytes {0};
+    uint64_t navi33TmrOffset {0};                  // the TMR of the GPU, in VRAM
+    uint64_t navi33TmrBytes {0};
+    uint64_t navi33LedgerOffset {0};               // the tables of the driver, in VRAM
+    uint64_t navi33LedgerBytes {0};
+    IODeviceMemory *navi33Aperture {nullptr};      // BAR0: the window the CPU reaches
     void publishNavi33VramPool();
+    void publishNavi33VisiblePool();
     void publishNavi33Vm();
     void publishNavi33MmhubVm();       // the context of the VMID on the second memory hub, and the fault of each hub
     bool navi33VmTake(uint32_t *vmid);           // a VMID with a tree and a bound context, or none
@@ -4338,6 +4355,31 @@ void RedNaviProbe::publishNavi33VramPool() {
     rnPublish(this, "navi33-vram-pool", n, v, sizeof(v) / sizeof(v[0]));
 }
 
+// The pool of CPU-visible VRAM (checkpoint 0.0.95): the ranges of the
+// window the CPU reaches that belong to nobody else, and why there is no
+// pool when there is none.
+void RedNaviProbe::publishNavi33VisiblePool() {
+    const char *const n[] = {"ready", "error", "count", "bytes", "r0_off", "r0_bytes",
+                             "r1_off", "r1_bytes", "r2_off", "r2_bytes",
+                             "r3_off", "r3_bytes"};
+    uint64_t bytes = 0;
+    for (uint32_t i = 0; i < navi33VisiblePoolCount && i < 4u; i++) {
+        bytes += navi33VisiblePoolRange[i * 2 + 1];
+    }
+    const uint32_t v[] = {
+        navi33VisiblePoolReady ? 1u : 0u, navi33VisiblePoolError,
+        navi33VisiblePoolCount, static_cast<uint32_t>(bytes),
+        static_cast<uint32_t>(navi33VisiblePoolRange[0]),
+        static_cast<uint32_t>(navi33VisiblePoolRange[1]),
+        static_cast<uint32_t>(navi33VisiblePoolRange[2]),
+        static_cast<uint32_t>(navi33VisiblePoolRange[3]),
+        static_cast<uint32_t>(navi33VisiblePoolRange[4]),
+        static_cast<uint32_t>(navi33VisiblePoolRange[5]),
+        static_cast<uint32_t>(navi33VisiblePoolRange[6]),
+        static_cast<uint32_t>(navi33VisiblePoolRange[7])};
+    rnPublish(this, "navi33-visible-pool", n, v, sizeof(v) / sizeof(v[0]));
+}
+
 
 int RedNaviProbe::createHostBo(uint32_t size, bool writeCombine, bool gart) {
     // Navi 33 has no Navi 32 GART window and no per-VMID address spaces: a
@@ -4516,17 +4558,18 @@ int RedNaviProbe::createVramBo(uint32_t size, bool visible) {
     // belongs to the other card and is never set here (checkpoint 0.0.91).
     const bool live = navi33Card ? navi33NativeReady : gpuLive;
     if (!live || !bos || slot < 0 || size == 0 || size > kBoMaxBytes) return -1;
-    // The Navi 33 has no pool of visible VRAM yet: the window the CPU
-    // reaches holds the console, the images of the firmware and the tables
-    // of the driver, and no part of it has been measured to be free.
-    if (navi33Card && visible) return -1;
+    // The window the CPU reaches: BAR0. The pool of the visible VRAM of
+    // this card is the part of it that belongs to nobody else
+    // (checkpoint 0.0.95).
+    IODeviceMemory *aperture = navi33Card ? navi33Aperture : bar0Mem;
+    if (visible && !aperture) return -1;
     size = (size + 4095u) & ~4095u;
     VramPool &pool = visible ? visPool : devPool;
     uint64_t off = 0;
     if (!pool.alloc(size, &off)) return -1;
     IOMemoryDescriptor *vmd = nullptr;
     if (visible) {
-        vmd = bar0Mem ? IODeviceMemory::withSubRange(bar0Mem, off, size) : nullptr;
+        vmd = aperture ? IODeviceMemory::withSubRange(aperture, off, size) : nullptr;
         IOMemoryMap *km = vmd ? vmd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
         if (!km) { if (vmd) vmd->release(); pool.release(off, size); return -1; }
         memset(reinterpret_cast<void *>(km->getVirtualAddress()), 0, size);
@@ -5874,6 +5917,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 uint32_t fbBase = 0, fbTop = 0, fbOffset = 0;
                 IODeviceMemory *aperture = pci->getDeviceMemoryWithRegister(
                     kIOPCIConfigBaseAddress0 + kRNVramBar * 4);
+                navi33Aperture = aperture;   // the window the CPU reaches (checkpoint 0.0.95)
                 const uint64_t bar0Bytes = aperture ? aperture->getLength() : 0;
                 const bool mmhubRead =
                     readBar(ips.mmhub.dwords[0], rn_navi33::mmhub_v3_0_2::kFbLocationBaseDword, &fbBase) &&
@@ -6034,6 +6078,17 @@ bool RedNaviProbe::start(IOService *provider) {
                 }
                 const auto reservePlan =
                     rn_navi33::vram_reservation::inspect(reserveInput);
+                // The owners of the window the CPU reaches, for the pool of
+                // the visible VRAM (checkpoint 0.0.95): the console of the
+                // card and the tables of the driver, which the reservation
+                // has just placed.
+                navi33ConsoleOffset = reservePlan.console.offset;
+                navi33ConsoleBytes = reservePlan.console.bytes;
+                navi33LedgerOffset = reservePlan.vmTrees.offset;
+                navi33LedgerBytes =
+                    reserveInput.cpuVisibleBytes > reservePlan.vmTrees.offset
+                        ? reserveInput.cpuVisibleBytes - reservePlan.vmTrees.offset
+                        : 0ull;
 
                 const char *const fbn[] = {
                     "error", "console_read", "bar_phys_lo", "bar_phys_hi",
@@ -7348,6 +7403,10 @@ bool RedNaviProbe::start(IOService *provider) {
                 p74Input.tocBytes = p71TmrBytes;
                 p74Input.tmrBytes = p72Tmr.candidate.bytes;
                 p74Input.tmrOffset = p72Tmr.candidate.offset;
+                // The TMR is an owner of the window the CPU reaches: the
+                // pool of the visible VRAM keeps out of it (0.0.95).
+                navi33TmrOffset = p72Tmr.candidate.offset;
+                navi33TmrBytes = p72Tmr.candidate.bytes;
                 p74Input.mc = p72Tmr.mc;
                 p74Input.pa = p72Tmr.pa;
                 p74Input.mcStart = p72TmrInput.mcStart;
@@ -10638,6 +10697,36 @@ bool RedNaviProbe::start(IOService *provider) {
                         IOLog("RedNavi: Navi33 local VRAM pool: base 0x%llx, %llu MiB\n",
                               (uint64_t)navi33VramPoolBase,
                               (uint64_t)(navi33VramPoolBytes >> 20));
+                        // The pool of CPU-visible VRAM (checkpoint 0.0.95):
+                        // the parts of the window BAR0 shows that belong to
+                        // nobody else. The plan refuses when one of the
+                        // owners of the window was not measured.
+                        rn_navi33::visible_pool::Input visInput{};
+                        visInput.requested = navi33VramPoolEnabled;
+                        visInput.cpuVisibleBytes = navi33CpuVisible;
+                        visInput.consoleOffset = navi33ConsoleOffset;
+                        visInput.consoleBytes = navi33ConsoleBytes;
+                        visInput.tmrOffset = navi33TmrOffset;
+                        visInput.tmrBytes = navi33TmrBytes;
+                        visInput.ledgerOffset = navi33LedgerOffset;
+                        visInput.ledgerBytes = navi33LedgerBytes;
+                        const auto visPlan = rn_navi33::visible_pool::inspect(visInput);
+                        navi33VisiblePoolError = static_cast<uint32_t>(visPlan.error);
+                        navi33VisiblePoolCount = visPlan.count;
+                        for (uint32_t i = 0; i < visPlan.count && i < 4u; i++) {
+                            navi33VisiblePoolRange[i * 2] = visPlan.range[i].offset;
+                            navi33VisiblePoolRange[i * 2 + 1] = visPlan.range[i].bytes;
+                        }
+                        if (visPlan.mayHandOut) {
+                            visPool.init(visPlan.range[0].offset, visPlan.range[0].bytes);
+                            for (uint32_t i = 1; i < visPlan.count; i++) {
+                                visPool.add(visPlan.range[i].offset, visPlan.range[i].bytes);
+                            }
+                            navi33VisiblePoolReady = true;
+                            IOLog("RedNavi: Navi33 CPU-visible VRAM pool: %llu MiB in %u range(s)\n",
+                                  (uint64_t)(visPool.totalPages >> 8), visPlan.count);
+                        }
+                        publishNavi33VisiblePool();
                     }
                     publishNavi33VramPool();
                     // The interrupt owner of the compute queue (checkpoint 0.0.74). The card raises the end-of-pipe interrupt of the
