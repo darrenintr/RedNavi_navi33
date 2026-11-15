@@ -4,7 +4,7 @@
 // Navi33 DCN 3.2.1: host-portable display-state inventory and flip preflight.
 // Offsets are from Linux dcn_3_2_1_offset.h (DCN segment BASE_IDX 2).
 // Referenced against Cobalt64's MIT DCN321 offsets and host tests.
-// Never included in the shipping Kext; no MMIO write callback exists.
+// Included in the probe kext (checkpoint 0.0.104); no MMIO write callback exists.
 // Reading a power-gated DCN register can still hang hardware: the caller
 // MUST independently identify a live, clocked pipe before invoking snapshot.
 #include <stdint.h>

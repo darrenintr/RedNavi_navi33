@@ -663,6 +663,15 @@ class RedNaviProbe : public IOService {
     IODeviceMemory *bar0Mem {nullptr};                    // the PCI aperture of VRAM (BAR0), whose first visPool.. bytes the CPU reaches
     int createVramBo(uint32_t size, bool visible);
     bool fbReady {false};                          // the display surface exists (rednavi_fb=1)
+    // The surface the display of this card scans out now (checkpoint 0.0.105): the picture the system draws into, at the address the
+    // pipe reads. It belongs to the system and not to this driver, and it is only exposed when the operator asks for it.
+    struct LiveSurface {
+        bool valid {false};
+        uint64_t off {0};         // the offset of the surface in VRAM
+        uint32_t width {0}, height {0}, pitchBytes {0}, bytes {0};
+    };
+    LiveSurface liveSurface;
+    bool liveScanoutEnabled {false};   // rednavi_navi33_live_scanout=1
     int createScanoutBo(uint32_t surface);
     uint32_t scanoutSurfaces() const;              // 1 to 3: how many surfaces of the current mode fit
     uint64_t scanoutStride() const;
@@ -1532,6 +1541,10 @@ bool RedNaviProbe::ipBase(uint16_t hwId, uint32_t *base, uint32_t idx, uint32_t 
 void RedNaviProbe::navi33DcnState() {
     uint32_t delayMs = 0;
     if (!PE_parse_boot_argn("rednavi_navi33_dcn_state", &delayMs, sizeof(delayMs))) return;
+    // The live surface (checkpoint 0.0.105) is only exposed when the operator asks for it: a program that writes into it paints over the
+    // desktop of the system.
+    uint32_t liveOptIn = 0;
+    liveScanoutEnabled = PE_parse_boot_argn("rednavi_navi33_live_scanout", &liveOptIn, sizeof(liveOptIn)) && liveOptIn != 0;
     if (delayMs) IOSleep(delayMs);
     uint32_t base = 0, major = 0, minor = 0, rev = 0;
     if (!ipBase(kRNHwIdDmu, &base, 2, &major, &minor, &rev)) {
@@ -1566,26 +1579,49 @@ void RedNaviProbe::navi33DcnState() {
     const auto err2 = rn_navi33::dcn321::snapshot(dev, reader, 0, again);
     const bool again2 = err2 == rn_navi33::dcn321::Error::Ok;
     const bool advancing = again2 && rn_navi33::dcn321::frameAdvanced(s.frame, again.frame);
-    const char *const pn[21] = {
+    // The surface the pipe scans out (checkpoint 0.0.105). The address is the one the hardware reads and the picture the system draws is in
+    // it, so a program that writes into it puts its picture on the screen. Only a plain XRGB8888 surface, without swizzle, without DCC
+    // and without rotation, is one a program can write into the way it reads it back.
+    if (s.surfaceMcAddress >= kRNVramMcBase && s.pixelFormat == 8u && !s.swizzle && !s.rotated && !s.dccEnabled && !s.tmzEnabled &&
+        s.viewportWidth && s.viewportHeight && s.pitchPixels >= s.viewportWidth) {
+        const uint64_t off = s.surfaceMcAddress - kRNVramMcBase;
+        const uint64_t bytes = (static_cast<uint64_t>(s.pitchPixels) * 4 * s.viewportHeight + 4095) & ~4095ull;
+        liveSurface.valid = true;
+        liveSurface.off = off;
+        liveSurface.width = s.viewportWidth;
+        liveSurface.height = s.viewportHeight;
+        liveSurface.pitchBytes = s.pitchPixels * 4;
+        liveSurface.bytes = static_cast<uint32_t>(bytes);
+    }
+    const char *const pn[26] = {
         "dcn_version", "dcn_base", "bar_dwords", "pipe", "frame", "frame_again", "advancing",
         "otg_enabled", "clock_on", "update_locked", "flip_pending", "pixel_format", "swizzle",
         "rotated", "dcc_enabled", "tmz_enabled", "viewport_width", "viewport_height",
-        "pitch_pixels", "surface_mc_address_low", "surface_mc_address_high"
+        "pitch_pixels", "surface_mc_address_low", "surface_mc_address_high",
+        "live_valid", "live_exposed", "live_offset_low", "live_offset_high", "live_bytes"
     };
-    const uint32_t pv[21] = {
+    const uint32_t pv[26] = {
         dev.dcnVersion, base, static_cast<uint32_t>(dev.barDwords), s.pipe, s.frame, again2 ? again.frame : 0u,
         advancing ? 1u : 0u, s.otgEnabled ? 1u : 0u, s.clockOn ? 1u : 0u,
         s.updateLocked ? 1u : 0u, s.flipPending ? 1u : 0u, s.pixelFormat, s.swizzle,
         s.rotated ? 1u : 0u, s.dccEnabled ? 1u : 0u, s.tmzEnabled ? 1u : 0u,
         s.viewportWidth, s.viewportHeight, s.pitchPixels,
         static_cast<uint32_t>(s.surfaceMcAddress & 0xffffffffu),
-        static_cast<uint32_t>(s.surfaceMcAddress >> 32)
+        static_cast<uint32_t>(s.surfaceMcAddress >> 32),
+        liveSurface.valid ? 1u : 0u, liveScanoutEnabled ? 1u : 0u,
+        static_cast<uint32_t>(liveSurface.off & 0xffffffffu),
+        static_cast<uint32_t>(liveSurface.off >> 32),
+        liveSurface.bytes
     };
     rnPublish(this, "navi33-dcn-state", pn, pv, sizeof(pv) / sizeof(pv[0]));
     IOLog("RedNavi: DCN %u.%u.%u: pipe %u frame %u -> %u (%u), %ux%u pitch %u, MC 0x%llx, otg %u clock %u, format %u\n",
           major, minor, rev, s.pipe, s.frame, again2 ? again.frame : 0u, advancing ? 1 : 0,
           s.viewportWidth, s.viewportHeight, s.pitchPixels, (unsigned long long)s.surfaceMcAddress,
           s.otgEnabled ? 1 : 0, s.clockOn ? 1 : 0, s.pixelFormat);
+    if (liveSurface.valid)
+        IOLog("RedNavi: the live surface: VRAM 0x%llx, %ux%u, pitch %u bytes, %u bytes, %s\n",
+              (unsigned long long)liveSurface.off, liveSurface.width, liveSurface.height, liveSurface.pitchBytes, liveSurface.bytes,
+              liveScanoutEnabled ? "exposed to a program" : "not exposed (rednavi_navi33_live_scanout=1 exposes it)");
 }
 
 void RedNaviProbe::dumpRegs(const RNMailboxReg *list, size_t count, const char *property) {
@@ -3527,6 +3563,12 @@ public:
                 o->va_map_limit = kMaxMaps;
                 o->gfx_queue = gpuOwner->gfxQueueOk ? 1 : 0;
                 if (gpuOwner->fbReady) { o->fb_width = gpuOwner->selMode.hactive; o->fb_height = gpuOwner->selMode.vactive; o->fb_pitch = gpuOwner->selPitch * 4; o->fb_surfaces = gpuOwner->scanoutSurfaces(); }
+                else if (gpuOwner->liveScanoutEnabled && gpuOwner->liveSurface.valid) {
+                    // The surface the display scans out now (checkpoint 0.0.105). The system draws its own picture into it, so a program that
+                    // writes into it paints over the desktop, and the system paints over the program.
+                    o->fb_width = gpuOwner->liveSurface.width; o->fb_height = gpuOwner->liveSurface.height;
+                    o->fb_pitch = gpuOwner->liveSurface.pitchBytes; o->fb_surfaces = 1;
+                }
                 o->vram_bytes = gpuOwner->devPool.totalPages * 4096; o->vram_free = gpuOwner->devPool.freePages * 4096;
                 o->vram_vis_bytes = gpuOwner->visPool.totalPages * 4096; o->vram_vis_free = gpuOwner->visPool.freePages * 4096;
                 rc = kIOReturnSuccess;
@@ -4935,7 +4977,13 @@ uint32_t RedNaviProbe::scanoutSurfaces() const {
 // (hubp1_is_flip_pending). The pitch, size and format of the surface are those of the mode, which is why only surfaces of the current mode exist.
 int RedNaviProbe::present(uint32_t surface, bool wait) {
     uint32_t b2 = 0;
-    if (!fbReady || liveSwitch || surface >= scanoutSurfaces() || !ipBase(kRNHwIdDmu, &b2, 2)) return -EINVAL;
+    if (!fbReady) {
+        // The live surface of the Navi 33 (checkpoint 0.0.105): the display already scans that surface out, so there is nothing to flip.
+        // Saying so is honest: the picture a program writes into that surface is on the screen, and the system paints over it.
+        if (navi33Card && liveScanoutEnabled && liveSurface.valid && surface == 0) return 0;
+        return -EINVAL;
+    }
+    if (liveSwitch || surface >= scanoutSurfaces() || !ipBase(kRNHwIdDmu, &b2, 2)) return -EINVAL;
     const uint64_t mc = kRNVramMcBase + scanoutOff(surface);
     const uint32_t flipCtl = (b2 + 0x61b) * 4, addr = (b2 + 0x60a) * 4, addrHi = (b2 + 0x60b) * 4, earliest = (b2 + 0x624) * 4, earliestHi = (b2 + 0x625) * 4;
     wr(flipCtl, rd(flipCtl) & ~(1u << 1));
@@ -4955,12 +5003,29 @@ int RedNaviProbe::createScanoutBo(uint32_t surface) {
     int slot = -1;
     for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
     if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
-    const uint64_t bytes = (static_cast<uint64_t>(selPitch) * 4 * selMode.vactive + 4095) & ~4095ull;
-    if (!gpuLive || !bos || slot < 0 || !bar0Mem || !fbReady || bytes == 0 || surface >= scanoutSurfaces() || scanoutOff(surface) + bytes > bar0Mem->getLength()) return -1;
-    IOMemoryDescriptor *vmd = IODeviceMemory::withSubRange(bar0Mem, scanoutOff(surface), bytes);
+    if (!gpuLive || !bos || slot < 0) return -1;
+    // Either a surface of the mode that RedNaviFB owns, or the surface the display of this card scans out now (checkpoint 0.0.105).
+    uint64_t off = 0, bytes = 0;
+    IODeviceMemory *aperture = nullptr;
+    if (fbReady) {
+        bytes = (static_cast<uint64_t>(selPitch) * 4 * selMode.vactive + 4095) & ~4095ull;
+        if (surface >= scanoutSurfaces()) return -1;
+        off = scanoutOff(surface);
+        aperture = navi33Card ? navi33Aperture : bar0Mem;
+    } else if (navi33Card && liveScanoutEnabled && liveSurface.valid) {
+        // The live surface is the system's own: surface 0 is the one the display scans out, and it is the only one there is.
+        if (surface != 0) return -1;
+        off = liveSurface.off;
+        bytes = liveSurface.bytes;
+        aperture = navi33Aperture;
+    } else {
+        return -1;
+    }
+    if (!aperture || bytes == 0 || off + bytes > aperture->getLength()) return -1;
+    IOMemoryDescriptor *vmd = IODeviceMemory::withSubRange(aperture, off, bytes);
     if (!vmd) return -1;
     if (static_cast<uint32_t>(slot) == boCount) boCount++;
-    bos[slot] = {nullptr, nullptr, 0, static_cast<uint32_t>(bytes), nullptr, false, vmd, scanoutOff(surface), RN_BO_VRAM_VISIBLE, true};
+    bos[slot] = {nullptr, nullptr, 0, static_cast<uint32_t>(bytes), nullptr, false, vmd, off, RN_BO_VRAM_VISIBLE, true};
     return slot;
 }
 
