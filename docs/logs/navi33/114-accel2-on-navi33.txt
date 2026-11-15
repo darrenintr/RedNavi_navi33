@@ -1,0 +1,93 @@
+Accelerator kext on the RX 7600 (Navi 33, 1002:7480), 2026-11-15
+Boot: rednavi_accel2=3 rednavi_accel2_delay=180 rednavi_accel2_pipe=0
+KeX version: RedNaviAccel2 0.0.1, in /Library/Extensions (the auxiliary kernel collection)
+
+== kmutil showloaded ==
+  100    0 0xffffff80061d4000 0x318000   0x318000   org.rednavi.Navi33P4 (0.0.109) C63498C8-0BE4-398C-AFFC-AB496E05224F <18 7 6 3>
+  140    0 0xffffff7f97174000 0x8000     0x8000     org.rednavi.RedNaviAccel2 (0.0.1) 3C716CDF-A4F1-3EFF-833E-17C5083F57B5 <139 131 130 90 18 7 6 3 1>
+
+== the accelerator node ==
+RedNaviAccel2  <class RedNaviAccel2, id 0x1000004c2, registered, matched, active, busy 0 (0 ms), retain 7>
+  "IOAccelRevision" = 0x2
+  "AccelCaps" = 0x0
+  "IOPCIPrimaryMatch" = "0x74801002"
+  "IOProbeScore" = 0xc8
+  "IOMatchCategory" = "IOAccelerator"
+  "IOCFPlugInTypes" = {"ACCF0000-0000-0000-0000-000a2789904e"="IOAccelerator2D.plugin"}
+  "MetalPluginName" = "../../../Library/GPUBundles/RedNaviMTLDriver" (the bundle is not installed)
+
+== the log of the kext (property rednavi-accel2-log of GFX0) ==
+probe on GFX0, stage 3
+configureDevice(GFX0)
+populateAccelConfig(0xffffff8b7b1b1c88)
+IOAccelConfig +0x0: 00000000 00000000 00000000 00000000 00000000 00000000 00000001 00000000
+IOAccelConfig +0x20: 00000000 00000000 00000001 00000001 10001000 00004000 00040000 00000200
+newEventMachine: RedNaviEventMachine size 3376 -> 0xffffff8b7b1b0000
+event machine init(0xffffff8b7b1b1000, 1000, 1) asked by the family, called with (1000, 64): family init true, stamp page 0xffffffd3dcc1e000
+newDisplayMachine: RedNaviDisplayMachine size 376 -> 0xffffff99dff70a80
+createKernelGPUTask: IOAccelTask 0xffffff9513be5200, init(0xffffff8b7b1b1000, 4, allocators) -> true
+family start -> true
+registerService in 180 s
+createDisplayPipe(0xffffff9513be4f00 IONDRVFramebuffer, 0)
+newDisplayPipe -> 0xffffff9047c3f800 (family), class IOAccelDisplayPipe
+newResource: 384 bytes -> 0xffffff99dff71500
+createDisplayPipe -> 0xffffff9047c3f800
+pipe 0xffffff9047c3f800 +0x88 holds the accelerator
+pipe 0xffffff9047c3f800 +0x90 holds the display machine
+pipe 0xffffff9047c3f800 +0x98 holds the framebuffer
+pipe words +0x70: 0 0 0 ffffff8b7b1b1000 ffffff99dff70a80 ffffff9513be4f00 ffffff86af810800 ffffff99e0631740
+pipe words +0xb0: 0 0 0 0 0 0 ffffff99dff71500 0
+display machine displayModeWillChange
+display machine displayModeDidChange
+display machine displayModeWillChange
+display machine displayModeDidChange
+registerService after the delay
+graphics control: command 0x1, in 0 bytes, out 0xfffffffbffb03d28, outSize 44
+graphics control: command 0x980, in 0 bytes, out 0xfffffffbffb03d54, outSize 220
+graphics control 0xffffff99def36f80: init/attach/start -> 1
+registerService returned
+graphics control: command 0x1, in 0 bytes, out 0xfffffffbff75fe40, outSize 44
+graphics control: command 0x3, in 0 bytes, out 0xfffffffbff75fe0c, outSize 4
+graphics control: command 0x1, in 0 bytes, out 0xfffffffbff847e00, outSize 44
+graphics control: command 0x980, in 0 bytes, out 0xfffffffbff847d0c, outSize 220
+graphics control: command 0x1, in 0 bytes, out 0xfffffffbff8479b8, outSize 44
+graphics control: command 0x980, in 0 bytes, out 0xfffffffbff8478b8, outSize 220
+graphics control: command 0x980, in 220 bytes, out 0xffffffc1918111e4, outSize 220
+graphics control: command 0x941, in 48 bytes, out 0xffffffc1918112c0, outSize 48
+graphics control: command 0x1, in 44 bytes, out 0xffffffc1918111b8, outSize 44
+
+== what the OS asked the graphics control ==
+  5 x command 0x1
+  4 x command 0x980
+  1 x command 0x3
+  1 x command 0x941
+
+== the display is unchanged: the geometry of the live surface ==
+"fb-timing" = <13440200800758002c009400980838040400050024006504010100003c000000>
+"fb-width" = 0x780
+"fb-scanout-phys" = 0x830000000
+"frame_period_ns"=0xfe5067
+"pixel_clock_khz"=0x24413
+"timing_agrees"=0x1
+"otg_h_total"=0x897
+"otg_enabled"=0x1
+"otg_v_total"=0x464
+"fb-height" = 0x438
+"fb-pitch" = 0x1e00
+
+== the framebuffer of the system ==
+|   "IOClass" = "IONDRVFramebuffer"
+|   "IOAccelIndex" = 0x0
+|   "CFBundleIdentifier" = "com.apple.iokit.IONDRVSupport"
+|   "IOAccelTypes" = "IOService:/AppleACPIPlatformExpert/PCI0@0/AppleACPIPCI/GPP8@3,1/IOPP/X161@0/IOPP/pci-bridge@0/IOPP/GFX0@0/RedNaviAccel2"
+| |   "CFBundleIdentifier" = "com.apple.driver.AppleMCCSControl"
+| |   "IOClass" = "AppleMCCSControlModule"
+|       "CFBundleIdentifier" = "com.apple.driver.AppleMCCSControl"
+|       "IOClass" = "AppleMCCSParameterHandler"
+|     "CFBundleIdentifier" = "com.apple.driver.AppleUpstreamUserClient"
+|     "IOClass" = "AppleUpstreamUserClientDriver"
+|       "IOClass" = "AppleDisplay"
+|       "CFBundleIdentifier" = "com.apple.iokit.IOGraphicsFamily"
+
+== accelerator user clients ==
+  count: 0

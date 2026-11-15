@@ -4135,6 +4135,83 @@ accelerator kext ran here. It cannot be deployed on this machine (its display is
 the only one), so the part of it that reads these properties is checked by
 reading the code, not by running it.
 
+### The accelerator kext on this card (0.0.114, 2026-11-15): the operating system has an accelerator
+
+Until now the accelerator kext had only ever run on the RX 7800 XT, and every
+rung above ended by saying that it could not run here, because the display of
+this machine is the only one and a kext that takes the display over takes the
+picture with it. That was a judgement about the risk and not a property of the
+kext, and this rung is the answer to it: the accelerator kext runs here, the
+operating system has an accelerator, and the display was not touched.
+
+**How it is deployed.** `RedNaviAccel2` links `IOGraphicsFamily` and
+`IOAcceleratorFamily2`, and those two are not in the boot kernel collection,
+so OpenCore cannot inject the kext (the same reason `RedNaviFB` is a sibling
+kext). It goes into `/Library/Extensions` instead, and macOS puts it into the
+auxiliary kernel collection. The three conditions that route asks for were all
+met already and none of them had to be arranged: the kext signing and the
+filesystem protections are off in `csr-active-config` (0x030A0000),
+`amfi=0x80` and `ipc_control_port_options=0` are in the boot-args, and
+`/Library/Extensions` is there. Copying the kext in and signing it ad hoc put
+it into the collection at once (`kmutil load` answered "requires a reboot"),
+so no approval in System Settings was needed.
+
+**The switch that makes it safe.** `RedNaviAccel2::probe()` returns NULL when
+the boot-arg `rednavi_accel2` is not there, so a kext that is installed but
+not asked for does nothing at all: it never reaches `start()` and it cannot
+touch the card. That boot-arg lives in the OpenCore config on the stick this
+machine boots from, and that file can be written without root, so the
+accelerator can be switched off from a running machine without anyone
+touching the machine. The way back was prepared before the boot that tried
+it: the config from before the change was kept beside it, and the steps to
+put it back were written on the stick itself (`ACCEL2-RECOVERY.txt`).
+
+**What the boot was asked for.** One boot, `rednavi_accel2=3`,
+`rednavi_accel2_delay=180` and `rednavi_accel2_pipe=0`. The delay is the one
+the kext has for it: the service is registered 180 seconds after the kext
+starts, so the machine is up and reachable when it happens and a fault at
+that point does not take the way back with it. `pipe=0` is what keeps the
+display out of it: the kext does not claim the display pipe, does not publish
+the display pipe capabilities and does not touch the display machine.
+
+On the card (2026-11-15): the kext is loaded (`org.rednavi.RedNaviAccel2`,
+0.0.1, in `kmutil showloaded`) and its node is registered
+(`RedNaviAccel2 <class RedNaviAccel2, id 0x1000004c2, registered, matched,
+active>`), so the operating system has an accelerator. The family ran to the
+end: `probe on GFX0, stage 3`, `configureDevice(GFX0)`,
+`populateAccelConfig`, the event machine (`family init true`), the display
+machine, and the task factory (`createKernelGPUTask ... init ... -> true`),
+which is the place that used to panic on the other card, and then
+`family start -> true`. The personality that matched is the one of this card
+(`IOPCIPrimaryMatch` 0x74801002) and nothing competes with it: the machine had
+no accelerator of its own before this (`"IOAccelerator"=0` in the diagnostics
+of the kernel), so nothing was displaced.
+
+The operating system answered. The graphics control of the kext was attached to
+the PCI device and the system asked it questions at once: command 0x1 five
+times, 0x980 four times, 0x941 once and 0x3 once.
+
+**Who writes the link between the framebuffer and the accelerator.** The
+framebuffer of the system (`.Display_boot`, an `IONDRVFramebuffer` of
+`com.apple.iokit.IONDRVSupport`) carries `IOAccelTypes` pointing at
+`.../GFX0@0/RedNaviAccel2` and `IOAccelIndex` 0. The accelerator kext writes
+neither (its source does not mention them), and the skeleton accelerator that
+does write them is not installed on this machine: the framebuffer driver of the
+system found the accelerator of its own PCI device and linked to it, the way
+the drivers of Apple do. The question the M6 study left open (who writes
+`IOAccelTypes`) is answered for this card, and the answer is that the link is
+not ours to make.
+
+What this is: the accelerator kext runs on the RX 7600, the operating system
+has an accelerator, the framebuffer of the system is linked to it, and the
+display did not change. What it is not: the desktop is not accelerated yet.
+Three things are missing and each of them is a rung of its own: the Metal
+plug-in is not installed (`/Library/GPUBundles` is empty), the window server
+has not opened a client of the accelerator (it decides once at its own start,
+and the accelerator registered long after it), and the display pipe of the
+accelerator is the one of the family (whose `performTransaction` refuses), not
+the one of this driver (which copies the composited picture into the scanout).
+
 ## What checkpoint 5 does, in order
 
 The order is the one the project's own policy demands
@@ -4296,6 +4373,19 @@ with `NAVI33_RLC_AUTOLOAD_UNSAFE=1`, and the Makefile does not track
 compiler flag changes: a clean rebuild is mandatory.
 
 ## Not verified on hardware
+
+Checkpoint 0.0.114 — the accelerator kext on this card — ran on the card
+(2026-11-15): the kext is loaded and its node is registered, the family runs
+to the end, the operating system asks the graphics control of the kext, and
+the display is unchanged. What is still read from the sources and checked
+against the shapes of this card rather than measured: the display pipe of
+this driver (the one that copies the composited picture into the scanout) as
+the pipe the window server composes through, the answer of command 0x921
+with the timing of the head, and the copy of a surface into the scanout. The
+window server has not opened a client of the accelerator at all, because it
+decides once at its own start and the accelerator registered 180 seconds
+after the boot; and the Metal plug-in is not installed, so the desktop is
+still composed by the system.
 
 Checkpoint 0.0.113 — the geometry of the scanout for the accelerator — ran on
 the card (2026-11-15): the probe publishes the width, the height, the pitch, the
