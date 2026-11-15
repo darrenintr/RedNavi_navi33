@@ -583,9 +583,11 @@ class RedNaviProbe : public IOService {
     uint32_t navi33UserPage {0};
     uint64_t navi33UserValue {0};
     // The buffers of the connections on this card: host pages wired into the
-    // Navi 33 GART window above the pages the native path owns. The GART
-    // addresses are never reused.
-    uint32_t navi33BoNextPage {RNNativeComputeDma::kOutPage + 1u};
+    // Navi 33 GART window above the pages the native path owns. The pages of
+    // a buffer that is freed go back to the pool of the window
+    // (navi33GartPool), so that a program that allocates and frees buffers
+    // does not run the window out: it is 512 MB, and before the pool it was
+    // eight 64 MB buffers away from refusing every further one.
     struct rn_navi33_compute_result navi33UserCompute {};
     // A queue that stopped making progress on this card: there is no reset
     // for the MES queue, so the work that was queued is reported as lost.
@@ -643,6 +645,13 @@ class RedNaviProbe : public IOService {
         }
     };
     VramPool devPool, visPool;
+    // The pages of the Navi 33 GART window: the same range allocator as the
+    // VRAM pools, over the pages above the ones the native path owns. A
+    // buffer takes a run of pages and gives it back when it is freed, so the
+    // window is used over and over instead of being used up (checkpoint
+    // 0.0.97).
+    VramPool navi33GartPool;
+    static constexpr uint64_t kNavi33GartFirstPage = RNNativeComputeDma::kOutPage + 1u;   // the first page the pool hands out
     IODeviceMemory *bar0Mem {nullptr};                    // the PCI aperture of VRAM (BAR0), whose first visPool.. bytes the CPU reaches
     int createVramBo(uint32_t size, bool visible);
     bool fbReady {false};                          // the display surface exists (rednavi_fb=1)
@@ -723,6 +732,7 @@ class RedNaviProbe : public IOService {
     void publishNavi33VisiblePool();
     void publishNavi33Vm();
     void publishNavi33MmhubVm();       // the context of the VMID on the second memory hub, and the fault of each hub
+    void publishNavi33GartPool();     // the pages of the GART window that are free and that are in use
     bool navi33VmTake(uint32_t *vmid);           // a VMID with a tree and a bound context, or none
     void navi33VmGive(uint32_t vmid);
     bool navi33VmMap(uint32_t vmid, int boIdx, uint32_t boPage, uint64_t vaPage, uint32_t pages);
@@ -4039,6 +4049,13 @@ void RedNaviProbe::destroyBo(int idx) {
             IOLog("RedNavi: BO %d GART invalidation timed out; backing retained until reboot\n", idx);
             return;
         }
+        if (bos[idx].navi33) {
+            // The pages of the window go back to the pool: the flush above has
+            // told the hardware that the translations are gone, so a later
+            // buffer may take them again (checkpoint 0.0.97).
+            navi33GartPool.release(bos[idx].gpuVa - navi33Gmc.gart_start, bos[idx].size);
+            publishNavi33GartPool();
+        }
     }
     if (bos[idx].dom) {
         if (!bos[idx].fixed) (bos[idx].dom == RN_BO_VRAM_VISIBLE ? visPool : devPool).release(bos[idx].vramOff, bos[idx].size);
@@ -4352,6 +4369,17 @@ void RedNaviProbe::publishNavi33MmhubVm() {
     rnPublish(this, "navi33-mmhub-vm", n, v, 17);
 }
 
+// The pages of the GART window: how many it has, how many are free and how
+// many a buffer holds. The pages of a buffer that is freed go back to the
+// pool, so the window is used over and over (checkpoint 0.0.97).
+void RedNaviProbe::publishNavi33GartPool() {
+    const char *const n[] = {"total_pages", "free_pages", "used_pages"};
+    const uint32_t v[] = {static_cast<uint32_t>(navi33GartPool.totalPages),
+                          static_cast<uint32_t>(navi33GartPool.freePages),
+                          static_cast<uint32_t>(navi33GartPool.totalPages - navi33GartPool.freePages)};
+    rnPublish(this, "navi33-gart-pool", n, v, 3);
+}
+
 // The pool of local VRAM the card hands out (checkpoint 0.0.91): where it
 // is, how big it is, and whether the allocator hands out of it.
 void RedNaviProbe::publishNavi33VramPool() {
@@ -4484,8 +4512,14 @@ int RedNaviProbe::createNavi33HostBo(uint32_t size) {
     if (slot < 0) return -1;
     size = (size + 4095u) & ~4095u;
     const uint32_t pages = size / 4096;
-    const uint64_t windowPages = (navi33Gmc.gart_end - navi33Gmc.gart_start) / 4096ull;
-    if (navi33BoNextPage + pages > windowPages) return -1;
+    // The pages of the window a buffer may take: the pool over the pages above
+    // the ones the native path owns. It is set up the first time a buffer is
+    // made, when the window is known.
+    if (navi33GartPool.totalPages == 0) {
+        const uint64_t windowPages = (navi33Gmc.gart_end - navi33Gmc.gart_start) / 4096ull;
+        if (windowPages <= kNavi33GartFirstPage) return -1;
+        navi33GartPool.init(kNavi33GartFirstPage * 4096, (windowPages - kNavi33GartFirstPage) * 4096);
+    }
     if (boBytes + size > boBudget) return -1;
     IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, size, 4096);
     if (!md) return -1;
@@ -4519,12 +4553,23 @@ int RedNaviProbe::createNavi33HostBo(uint32_t size) {
         md->release();
         return -1;
     }
-    for (uint32_t p = 0; p < pages; p++) rn_gart_map_page(&gpu, &navi33Gmc, navi33BoNextPage + p, bus[p]);
+    // The run of pages of the window the buffer takes. It comes from the
+    // pool, so that the pages of a buffer that is freed are used again.
+    uint64_t pageOff = 0;
+    if (!navi33GartPool.alloc(size, &pageOff)) {
+        IOFree(bus, sizeof(uint64_t) * pages);
+        dma->complete(); dma->clearMemoryDescriptor(); dma->release();
+        md->release();
+        return -1;
+    }
+    const uint32_t firstPage = static_cast<uint32_t>(pageOff / 4096);
+    for (uint32_t p = 0; p < pages; p++) rn_gart_map_page(&gpu, &navi33Gmc, firstPage + p, bus[p]);
     bool bad = false;
     for (uint32_t p = 0; p < pages && !bad; p++)
-        if (rn_gart_read_pte(&gpu, &navi33Gmc, navi33BoNextPage + p) != rn_system_pte(bus[p])) bad = true;
+        if (rn_gart_read_pte(&gpu, &navi33Gmc, firstPage + p) != rn_system_pte(bus[p])) bad = true;
     if (bad) {
-        for (uint32_t p = 0; p < pages; p++) rn_gart_unmap_page(&gpu, &navi33Gmc, navi33BoNextPage + p);
+        for (uint32_t p = 0; p < pages; p++) rn_gart_unmap_page(&gpu, &navi33Gmc, firstPage + p);
+        navi33GartPool.release(pageOff, size);
         IOFree(bus, sizeof(uint64_t) * pages);
         dma->complete(); dma->clearMemoryDescriptor(); dma->release();
         md->release();
@@ -4532,10 +4577,10 @@ int RedNaviProbe::createNavi33HostBo(uint32_t size) {
     }
     const int idx = slot;
     if (static_cast<uint32_t>(slot) == boCount) boCount++;
-    bos[idx] = {md, dma, navi33Gmc.gart_start + static_cast<uint64_t>(navi33BoNextPage) * 4096, size, bus, true};
+    bos[idx] = {md, dma, navi33Gmc.gart_start + pageOff, size, bus, true};
     bos[idx].navi33 = true;
-    navi33BoNextPage += pages;
     boBytes += size;
+    publishNavi33GartPool();
     return idx;
 }
 
