@@ -631,6 +631,13 @@ class RedNaviProbe : public IOService {
             }
             return false;
         }
+        // The largest run of free pages: what a request that does not fit
+        // can be told about.
+        uint64_t largestPages() const {
+            uint64_t best = 0;
+            for (uint32_t i = 0; i < n; i++) if (seg[i].pages > best) best = seg[i].pages;
+            return best;
+        }
         void release(uint64_t off, uint64_t bytes) {
             const uint64_t first = off / 4096, pages = bytes / 4096;
             uint32_t i = 0;
@@ -730,6 +737,30 @@ class RedNaviProbe : public IOService {
     uint64_t navi33LedgerBytes {0};
     IODeviceMemory *navi33Aperture {nullptr};      // BAR0: the window the CPU reaches
     uint32_t navi33MmhubFaultClears {0};             // how often the fault status of the second memory hub was cleared (checkpoint 0.0.96)
+    // Why a buffer of VRAM could not be made (checkpoint 0.0.99). The code
+    // says which step refused, the size says how big the request was, and
+    // the two numbers of the pool say how much room was left: without them
+    // a refusal of the visible branch looks the same as any other.
+    enum VramBoReason : uint32_t {
+        kVramBoOk = 0,
+        kVramBoNotLive = 1,        // the card is not in its native state
+        kVramBoNoSlot = 2,         // the table of the buffers is full
+        kVramBoBadSize = 3,        // the size is zero or above the limit
+        kVramBoNoAperture = 4,     // a visible buffer with no window to reach it
+        kVramBoPoolFull = 5,       // the pool of device-local VRAM has no room
+        kVramBoVisPoolFull = 6,    // the pool of CPU-visible VRAM has no room
+        kVramBoNoDescriptor = 7,   // the sub-range of the window has no descriptor
+        kVramBoNoMapping = 8,      // the sub-range of the window could not be mapped
+        kVramBoReasons
+    };
+    uint32_t vramBoOk {0};                 // the buffers of VRAM that were made
+    uint32_t vramBoFail[kVramBoReasons] {0};
+    uint32_t vramBoLastReason {0};         // why the last one was refused
+    uint32_t vramBoLastSize {0};           // the size of the last request, in bytes
+    uint32_t vramBoLastLargest {0};        // the largest free run of the pool, in MiB (a pool of 8 GB does not fit in 32 bits of bytes)
+    uint32_t vramBoLastFree {0};           // the free bytes of the pool, in MiB
+    void publishVramBo();
+    void vramBoRefused(uint32_t reason, uint32_t size, const VramPool *pool);
     void publishNavi33VramPool();
     void publishNavi33VisiblePool();
     void publishNavi33Vm();
@@ -4465,6 +4496,40 @@ void RedNaviProbe::publishNavi33VisiblePool() {
     rnPublish(this, "navi33-visible-pool", n, v, sizeof(v) / sizeof(v[0]));
 }
 
+// Why the buffers of VRAM are refused (checkpoint 0.0.99): the counter of
+// every step that can refuse, the reason of the last refusal, the size that
+// was asked for, and how much room the pool had. The path is the one both
+// cards share, so the property is not named after one of them.
+void RedNaviProbe::publishVramBo() {
+    const char *const n[] = {"ok", "fail_total", "last_reason", "last_size",
+                             "last_largest_mib", "last_free_mib",
+                             "fail_not_live", "fail_no_slot", "fail_bad_size",
+                             "fail_no_aperture", "fail_pool_full",
+                             "fail_vis_pool_full", "fail_no_descriptor",
+                             "fail_no_mapping"};
+    uint32_t total = 0;
+    for (uint32_t i = kVramBoOk + 1; i < kVramBoReasons; i++) total += vramBoFail[i];
+    const uint32_t v[] = {vramBoOk, total, vramBoLastReason, vramBoLastSize,
+                          vramBoLastLargest, vramBoLastFree,
+                          vramBoFail[kVramBoNotLive], vramBoFail[kVramBoNoSlot],
+                          vramBoFail[kVramBoBadSize], vramBoFail[kVramBoNoAperture],
+                          vramBoFail[kVramBoPoolFull], vramBoFail[kVramBoVisPoolFull],
+                          vramBoFail[kVramBoNoDescriptor], vramBoFail[kVramBoNoMapping]};
+    rnPublish(this, "vram-bo", n, v, sizeof(v) / sizeof(v[0]));
+}
+
+// A buffer of VRAM was refused: the step is counted, the size of the
+// request and the room of the pool are kept, and the property is published
+// at once, so that a program that got nothing can be looked at afterwards.
+void RedNaviProbe::vramBoRefused(uint32_t reason, uint32_t size, const VramPool *pool) {
+    if (reason < kVramBoReasons) vramBoFail[reason]++;
+    vramBoLastReason = reason;
+    vramBoLastSize = size;
+    vramBoLastLargest = pool ? static_cast<uint32_t>(pool->largestPages() / 256ull) : 0;    // pages to MiB
+    vramBoLastFree = pool ? static_cast<uint32_t>(pool->freePages / 256ull) : 0;
+    publishVramBo();
+}
+
 
 int RedNaviProbe::createHostBo(uint32_t size, bool writeCombine, bool gart) {
     // Navi 33 has no Navi 32 GART window and no per-VMID address spaces: a
@@ -4650,7 +4715,7 @@ void RedNaviProbe::publishNavi33QueueStall(uint32_t seq) {
 }
 
 // A buffer in VRAM, from the device-local pool or, for `visible`, from the part of the aperture the CPU can reach. A visible buffer is cleared through the aperture; a device-local
-// one is not (nothing but the GPU can write it: rn_uapi.h).
+// one is not (nothing but the GPU can write it: rn_uapi.h). Every step that can refuse says which one it was (checkpoint 0.0.99).
 int RedNaviProbe::createVramBo(uint32_t size, bool visible) {
     RNLockGuard g(boLock);
     int slot = -1;
@@ -4659,26 +4724,46 @@ int RedNaviProbe::createVramBo(uint32_t size, bool visible) {
     // The gate is the native path of this card, not gpuLive: that flag
     // belongs to the other card and is never set here (checkpoint 0.0.91).
     const bool live = navi33Card ? navi33NativeReady : gpuLive;
-    if (!live || !bos || slot < 0 || size == 0 || size > kBoMaxBytes) return -1;
+    if (!live) { vramBoRefused(kVramBoNotLive, size, nullptr); return -1; }
+    if (!bos || slot < 0) { vramBoRefused(kVramBoNoSlot, size, nullptr); return -1; }
+    if (size == 0 || size > kBoMaxBytes) { vramBoRefused(kVramBoBadSize, size, nullptr); return -1; }
     // The window the CPU reaches: BAR0. The pool of the visible VRAM of
     // this card is the part of it that belongs to nobody else
     // (checkpoint 0.0.95).
     IODeviceMemory *aperture = navi33Card ? navi33Aperture : bar0Mem;
-    if (visible && !aperture) return -1;
+    if (visible && !aperture) { vramBoRefused(kVramBoNoAperture, size, nullptr); return -1; }
     size = (size + 4095u) & ~4095u;
     VramPool &pool = visible ? visPool : devPool;
     uint64_t off = 0;
-    if (!pool.alloc(size, &off)) return -1;
+    if (!pool.alloc(size, &off)) {
+        vramBoRefused(visible ? kVramBoVisPoolFull : kVramBoPoolFull, size, &pool);
+        return -1;
+    }
     IOMemoryDescriptor *vmd = nullptr;
     if (visible) {
         vmd = aperture ? IODeviceMemory::withSubRange(aperture, off, size) : nullptr;
-        IOMemoryMap *km = vmd ? vmd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
-        if (!km) { if (vmd) vmd->release(); pool.release(off, size); return -1; }
+        if (!vmd) {
+            pool.release(off, size);
+            vramBoRefused(kVramBoNoDescriptor, size, &pool);
+            return -1;
+        }
+        IOMemoryMap *km = vmd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+        if (!km) {
+            vmd->release();
+            pool.release(off, size);
+            vramBoRefused(kVramBoNoMapping, size, &pool);
+            return -1;
+        }
         memset(reinterpret_cast<void *>(km->getVirtualAddress()), 0, size);
         km->release();
     }
     if (static_cast<uint32_t>(slot) == boCount) boCount++;
     bos[slot] = {nullptr, nullptr, 0, size, nullptr, false, vmd, off, visible ? RN_BO_VRAM_VISIBLE : RN_BO_VRAM};
+    vramBoOk++;
+    // The property is written on every refusal, and every 64th buffer
+    // otherwise: a program that makes many of them should not write a
+    // property for each one.
+    if ((vramBoOk & 0x3fu) == 0) publishVramBo();
     return slot;
 }
 

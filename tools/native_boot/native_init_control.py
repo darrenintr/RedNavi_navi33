@@ -9,7 +9,7 @@ def capture(label):
  raw=call('/usr/sbin/ioreg','-rn','RedNaviProbe','-l','-x')
  t={}
  for line in raw.splitlines():
-  m=re.search(r'"(navi33-[^"]+)"\s*=\s*\{([^\n]*)\}',line)
+  m=re.search(r'"((?:navi33-|vram-)[^"]+)"\s*=\s*\{([^\n]*)\}',line)
   if m:t[m[1]]={k:int(v,16) for k,v in re.findall(r'"([^"]+)"\s*=\s*(0x[0-9a-fA-F]+)',m[2])}
  loaded=call('/usr/bin/kmutil','showloaded','--list-only')
  image=ROOT/'build/Release/RedNaviNavi33P4.kext/Contents/MacOS/RedNaviNavi33P4'
