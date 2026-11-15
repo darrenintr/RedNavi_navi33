@@ -85,7 +85,7 @@ static int triangle_main(int argc, char **argv)
    void *scan;
    size_t slen;
    int sr = scanout(surface, &W, &H, &pitch, &scan, &slen);
-   if (sr) { fprintf(stderr, "no display surface %u (rn_bridge_scanout %d): needs rednavi_fb=1, or rednavi_navi33_live_scanout=1 for the live surface\n", surface, sr); return 2; }
+   if (sr) { fprintf(stderr, "no display surface %u (rn_bridge_scanout %d): needs rednavi_fb=1, or rednavi_navi33_live_scanout=1 (surface 0 is the system's own, 1 and 2 are ours)\n", surface, sr); return 2; }
    printf("display surface %u: %ux%u, pitch %u bytes, %zu bytes mapped at %p\n", surface, W, H, pitch, slen, scan);
 
    PFN_vkGetMemoryHostPointerPropertiesEXT getHostProps = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(dev, "vkGetMemoryHostPointerPropertiesEXT");
@@ -229,9 +229,11 @@ static int triangle_main(int argc, char **argv)
    if (bad) printf("FAIL: %u of %u pixels wrong, first at (%u,%u): 0x%06x\n", bad, checked, firstX, firstY, firstGot);
    else printf("PASS: %u pixels read back from the display surface: red upper-left half, blue the rest\n", checked);
    if (seconds > 0) {
-      present_fn(1, 1);                                     /* surface 1 on the display; the desktop's surface 0 is WindowServer's and would be drawn over */
+      const int pr = present_fn(1, 1);                      /* surface 1 on the display; the desktop's surface 0 is WindowServer's and would be drawn over */
+      printf("present surface 1 returned %d (%s)\n", pr, pr ? "the display did not take it" : "the display scans it now");
       printf("leaving the picture up for %d s\n", seconds); fflush(stdout); sleep((unsigned)seconds);
-      present_fn(0, 1);
+      const int pr0 = present_fn(0, 1);
+      printf("present surface 0 returned %d (the desktop is back)\n", pr0);
    }
    return bad ? 1 : 0;
 }

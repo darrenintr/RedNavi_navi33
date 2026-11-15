@@ -86,8 +86,11 @@ struct rn_uc_info {
 // With RN_BO_SCANOUT, rn_uc_bo_create.pad is the surface number: 0 is the desktop's surface, the one the display scans out after a mode change and that WindowServer draws into;
 // 1 and 2 are further surfaces of the same size, for a program that presents on its own (rn_uc_info.fb_surfaces says how many exist in the current mode, 1 to 3). RN_UC_PRESENT
 // makes the display scan out one of them; when the connection that did so closes, the display goes back to surface 0.
+// On the Navi 33 without RedNaviFB (rednavi_navi33_live_scanout=1), surface 0 is the surface the system draws into and the display scans out, and surfaces 1 and 2 are the
+// driver's own: asking for one of them points the display at it, so that what a program renders into it is on the screen.
 
 #define RN_PRESENT_WAIT 1u     // return when the display uses the new surface (the next vertical blank), not before
+#define RN_PRESENT_CHECK 2u    // also say whether the display still has the surface a second later (the system may take it back)
 
 // The memory type of the buffer the Navi 33 native path computes into. It is
 // not a handle of the connection: the driver owns it and every connection may
@@ -99,8 +102,16 @@ struct rn_uc_present {
     uint32_t flags;            // RN_PRESENT_*
 };
 
+// rn_uc_present_result.status
+#define RN_PRESENT_OK 0u           // the display scans the surface that was asked for
+#define RN_PRESENT_PENDING 1u      // the flip was still pending when the wait gave up (50 ms)
+#define RN_PRESENT_REFUSED 2u      // the driver refused: the scan source of the card is not known, or the surface does not exist
+#define RN_PRESENT_FAILED 3u       // the address was written but the hardware did not take it; the system's surface was given back
+#define RN_PRESENT_RESTORED 4u     // the display was given back to the system's surface
+
 struct rn_uc_present_result {
-    uint32_t status;           // 0 ok; 1 the flip was still pending when the wait gave up (50 ms)
+    uint32_t status;           // RN_PRESENT_*: 0 ok; 1 the flip was still pending when the wait gave up (50 ms);
+                               // 2 refused; 3 the display did not take the surface; 4 the display was given back to the system
     uint32_t pad;
 };
 

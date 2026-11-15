@@ -688,11 +688,40 @@ class RedNaviProbe : public IOService {
     uint32_t liveBoCreated {0};
     void publishLiveScanout();
     int createScanoutBo(uint32_t surface);
+    // The scan source of this card (checkpoint 0.0.107): the address the display engine reads the picture from. The
+    // survey at boot says which address the hardware had in use, and two surfaces of our own are kept ready for it,
+    // so that a program which renders into one of them can have the display scan it out.
+    struct Navi33Scan {
+        uint64_t earliestMc {0};        // the address the hardware had in use when the survey ran
+        uint64_t inuseMc {0};           // the address it has in use now
+        uint64_t metaMc {0};            // the address of the metadata of the system's surface
+        uint64_t savedMc {0};           // the address of the system's surface, to give it back
+        uint64_t ownOff[2] {0, 0};      // our own surfaces, in VRAM
+        uint32_t ownBytes {0};
+        uint32_t ownCount {0};
+        uint32_t known {0};             // the survey named the surface the system draws into
+        uint32_t status {0};            // what the last request did
+        uint32_t requests {0};          // how many requests there were
+        uint32_t takes {0};             // how often the display was pointed at one of our surfaces
+        uint32_t gives {0};             // and how often it was given back to the system
+        uint32_t held {0};              // 1 when the surface was still ours a second later
+    };
+    Navi33Scan navi33Scan {};
+    // What the last request to the display did (checkpoint 0.0.107). The codes are the ones rn_uapi.h names.
+    enum ScanStatus : uint32_t {
+        kScanOk = 0,        // the display scans the surface that was asked for
+        kScanPending = 1,   // the flip was still pending when the wait gave up
+        kScanRefused = 2,   // the scan source of this card is not known, or the surface does not exist
+        kScanFailed = 3,    // the address was written but the hardware did not take it; the system got its surface back
+        kScanRestored = 4   // the display was given back to the system's surface
+    };
+    int presentNavi33(uint32_t surface, bool wait, bool check);
+    void publishNavi33Scan();
     uint32_t scanoutSurfaces() const;              // 1 to 3: how many surfaces of the current mode fit
     uint64_t scanoutStride() const;
     uint64_t scanoutOff(uint32_t surface) const { return kRNScanoutVramOff + static_cast<uint64_t>(surface) * scanoutStride(); }
     uint32_t frontSurface {0};                     // the one the display was last told to scan out
-    int present(uint32_t surface, bool wait);      // HUBP0 page flip at the next vertical blank; 0 ok, 1 still pending, <0 error                         // an alias of the display surface (fixed VRAM offset, never given back)
+    int present(uint32_t surface, bool wait, bool check = false);   // HUBP0 page flip at the next vertical blank; 0 ok, 1 still pending, <0 error                         // an alias of the display surface (fixed VRAM offset, never given back)
     static constexpr uint32_t kBoCap = 65536;             // buffers of the whole kext, the connections' and the kernel's
     static constexpr uint32_t kBoMaxBytes = 1u << 30;     // one buffer
     RNBo *bos {nullptr};
@@ -1546,6 +1575,20 @@ bool RedNaviProbe::ipBase(uint16_t hwId, uint32_t *base, uint32_t idx, uint32_t 
     return false;
 }
 
+// A range of the window the CPU reaches, emptied (checkpoint 0.0.107). The surfaces of our own start empty: the
+// display shows them the moment they are scanned out.
+static void rnZeroApertureRange(IODeviceMemory *aperture, uint64_t off, uint32_t bytes) {
+    if (!aperture || !bytes) return;
+    IOMemoryDescriptor *vmd = IODeviceMemory::withSubRange(aperture, off, bytes);
+    if (!vmd) return;
+    IOMemoryMap *km = vmd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+    if (km) {
+        memset(reinterpret_cast<void *>(km->getVirtualAddress()), 0, bytes);
+        km->release();
+    }
+    vmd->release();
+}
+
 // The display state of this card (checkpoint 0.0.104), read only.
 // The Navi 33 drives its display through DCN 3.2.1: the version the IP discovery table gives for the DCN block. The
 // registers of the pipe that is lit say where the picture the display scans out is, how wide it is and in what format.
@@ -1607,6 +1650,28 @@ void RedNaviProbe::navi33DcnState() {
         liveSurface.height = s.viewportHeight;
         liveSurface.pitchBytes = s.pitchPixels * 4;
         liveSurface.bytes = static_cast<uint32_t>(bytes);
+    }
+    // The scan source of this card (checkpoint 0.0.107). The hardware says which surface it has in use, and that is
+    // the address the display follows. When it is the surface the system draws into, the display can be given away.
+    navi33Scan.earliestMc = s.earliestMcAddress;
+    navi33Scan.inuseMc = s.inuseMcAddress;
+    navi33Scan.metaMc = s.metaMcAddress;
+    navi33Scan.savedMc = s.surfaceMcAddress;
+    navi33Scan.known = (liveSurface.valid && s.earliestMcAddress == s.surfaceMcAddress) ? 1u : 0u;
+    // Two surfaces of our own, the size of the live one, in the VRAM that the CPU reaches and that belongs to nobody
+    // else. A program that renders into one of them and asks for it to be shown gets the display to scan it out.
+    if (liveScanoutEnabled && liveSurface.valid && navi33VisiblePoolReady) {
+        navi33Scan.ownBytes = liveSurface.bytes;
+        for (uint32_t i = 0; i < 2; i++) {
+            uint64_t off = 0;
+            if (!visPool.alloc(navi33Scan.ownBytes, &off)) break;
+            navi33Scan.ownOff[i] = off;
+            navi33Scan.ownCount = i + 1;
+            rnZeroApertureRange(navi33Aperture, off, navi33Scan.ownBytes);
+        }
+        IOLog("RedNavi: the surfaces of our own: %u, at VRAM 0x%llx and 0x%llx, %u bytes each\n",
+              navi33Scan.ownCount, (unsigned long long)navi33Scan.ownOff[0],
+              (unsigned long long)navi33Scan.ownOff[1], navi33Scan.ownBytes);
     }
     const char *const pn[26] = {
         "dcn_version", "dcn_base", "bar_dwords", "pipe", "frame", "frame_again", "advancing",
@@ -3583,7 +3648,10 @@ public:
                     // The surface the display scans out now (checkpoint 0.0.105). The system draws its own picture into it, so a program that
                     // writes into it paints over the desktop, and the system paints over the program.
                     o->fb_width = gpuOwner->liveSurface.width; o->fb_height = gpuOwner->liveSurface.height;
-                    o->fb_pitch = gpuOwner->liveSurface.pitchBytes; o->fb_surfaces = 1;
+                    // Surface 0 is the system's own, surfaces 1 and 2 are ours (checkpoint 0.0.107): a program renders into one of
+                    // them and asks for it to be shown.
+                    o->fb_pitch = gpuOwner->liveSurface.pitchBytes;
+                    o->fb_surfaces = 1 + gpuOwner->navi33Scan.ownCount;
                 }
                 o->vram_bytes = gpuOwner->devPool.totalPages * 4096; o->vram_free = gpuOwner->devPool.freePages * 4096;
                 o->vram_vis_bytes = gpuOwner->visPool.totalPages * 4096; o->vram_vis_free = gpuOwner->visPool.freePages * 4096;
@@ -3861,8 +3929,9 @@ public:
         case RN_UC_PRESENT:
             if (sized(args, sizeof(rn_uc_present), sizeof(rn_uc_present_result))) {
                 const rn_uc_present *in = static_cast<const rn_uc_present *>(args->structureInput);
-                if ((in->flags & ~RN_PRESENT_WAIT) != 0) break;
-                const int pr = gpuOwner->present(in->surface, (in->flags & RN_PRESENT_WAIT) != 0);
+                if ((in->flags & ~(RN_PRESENT_WAIT | RN_PRESENT_CHECK)) != 0) break;
+                const int pr = gpuOwner->present(in->surface, (in->flags & RN_PRESENT_WAIT) != 0,
+                                                 (in->flags & RN_PRESENT_CHECK) != 0);
                 if (pr < 0) break;
                 rn_uc_present_result *o = static_cast<rn_uc_present_result *>(args->structureOutput);
                 memset(o, 0, sizeof(*o));
@@ -4989,15 +5058,106 @@ uint32_t RedNaviProbe::scanoutSurfaces() const {
     return n > 3 ? 3 : static_cast<uint32_t>(n);
 }
 
+// The scan source of this card (checkpoint 0.0.107). The picture on the screen comes from the address in
+// HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS: the hardware latches the pair (the high half first, then the low half) and
+// takes it at the next vertical update. Which surface it has in use is in HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE,
+// and the survey at boot read it: it named the surface the system draws into, so this pair is the one the display
+// follows.
+//
+// Surface 0 is the system's own: asking for it gives the display back to it. Surfaces 1 and 2 are ours: asking for
+// one of them points the display at it, so that what a program renders into it is on the screen, and the system,
+// which paints into its own surface, cannot paint over it.
+//
+// The address is written only when the survey proved that the display follows this pair, and a write the hardware does
+// not take is undone at once.
+int RedNaviProbe::presentNavi33(uint32_t surface, bool wait, bool check) {
+    (void)wait;
+    navi33Scan.requests++;
+    if (!liveScanoutEnabled || !liveSurface.valid || !navi33Scan.known) {
+        navi33Scan.status = kScanRefused;
+        publishNavi33Scan();
+        IOLog("RedNavi: the scan source of this card is not known: nothing was written\n");
+        return static_cast<int>(kScanRefused);
+    }
+    uint32_t b2 = 0;
+    if (!ipBase(kRNHwIdDmu, &b2, 2)) return -EINVAL;
+    const uint32_t flipCtl = (b2 + 0x61b) * 4, addr = (b2 + 0x60a) * 4, addrHi = (b2 + 0x60b) * 4;
+    const uint32_t earliest = (b2 + 0x624) * 4, earliestHi = (b2 + 0x625) * 4;
+    const uint64_t now = (uint64_t(rd(earliestHi)) << 32u) | rd(earliest);
+    // What the hardware has in use, and whether that is one of our surfaces: the system may have taken the display back.
+    navi33Scan.inuseMc = now;
+    navi33Scan.held = 0;
+    for (uint32_t i = 0; i < navi33Scan.ownCount; i++)
+        if (now == kRNVramMcBase + navi33Scan.ownOff[i]) navi33Scan.held = 1;
+    if (surface == 0 && now == navi33Scan.savedMc) {
+        // The display is already on the system's surface: there is nothing to give back.
+        navi33Scan.inuseMc = now;
+        navi33Scan.status = kScanRestored;
+        publishNavi33Scan();
+        return static_cast<int>(kScanRestored);
+    }
+    uint64_t mc = navi33Scan.savedMc;
+    if (surface != 0) {
+        if (surface > 2 || navi33Scan.ownCount < surface) {
+            navi33Scan.status = kScanRefused;
+            publishNavi33Scan();
+            return static_cast<int>(kScanRefused);
+        }
+        mc = kRNVramMcBase + navi33Scan.ownOff[surface - 1];
+    }
+    // The flip type is vsync (0), the value the pipe has; the high half of the address goes first and the low half
+    // after it, which is what latches the pair for the next vertical update.
+    wr(flipCtl, rd(flipCtl) & ~(1u << 1));
+    wr(addrHi, static_cast<uint32_t>(mc >> 32u));
+    wr(addr, static_cast<uint32_t>(mc));
+    // Done when the flip is no longer pending and the address in use is the new one.
+    bool taken = false;
+    for (int i = 0; i < 5000; i++) {                                  // up to 50 ms: three frames at 60 Hz
+        if (!(rd(flipCtl) & (1u << 8)) && rd(earliest) == static_cast<uint32_t>(mc) &&
+            rd(earliestHi) == static_cast<uint32_t>(mc >> 32u)) { taken = true; break; }
+        IODelay(10);
+    }
+    navi33Scan.inuseMc = (uint64_t(rd(earliestHi)) << 32u) | rd(earliest);
+    if (!taken) {
+        // The hardware did not take it: the system gets its surface back and the program is told.
+        wr(addrHi, static_cast<uint32_t>(navi33Scan.savedMc >> 32u));
+        wr(addr, static_cast<uint32_t>(navi33Scan.savedMc));
+        navi33Scan.status = kScanFailed;
+        publishNavi33Scan();
+        IOLog("RedNavi: the display did not take the address 0x%llx: the system's surface was given back\n",
+              (unsigned long long)mc);
+        return static_cast<int>(kScanFailed);
+    }
+    if (surface == 0) {
+        navi33Scan.gives++;
+        navi33Scan.status = kScanRestored;
+    } else {
+        navi33Scan.takes++;
+        navi33Scan.status = kScanOk;
+    }
+    if (check) {
+        // A second later: is it still ours? The system may have taken the display back.
+        IOSleep(1000);
+        navi33Scan.inuseMc = (uint64_t(rd(earliestHi)) << 32u) | rd(earliest);
+        navi33Scan.held = (navi33Scan.inuseMc == mc) ? 1u : 0u;
+        IOLog("RedNavi: the display scans 0x%llx now (%s)\n", (unsigned long long)navi33Scan.inuseMc,
+              navi33Scan.held ? "still ours" : "not ours any more");
+    }
+    publishNavi33Scan();
+    return static_cast<int>(navi33Scan.status);
+}
+
 // A page flip, as hubp1_program_surface_flip_and_addr does it: vsync flip type (SURFACE_FLIP_TYPE 0, the value the pipe has), the high half of the address first and then the low
 // half, which latches the pair for the next vertical update. Done when SURFACE_FLIP_PENDING is clear and the earliest address in use is the new one
 // (hubp1_is_flip_pending). The pitch, size and format of the surface are those of the mode, which is why only surfaces of the current mode exist.
-int RedNaviProbe::present(uint32_t surface, bool wait) {
+int RedNaviProbe::present(uint32_t surface, bool wait, bool check) {
     uint32_t b2 = 0;
     if (!fbReady) {
         // The live surface of the Navi 33 (checkpoint 0.0.105): the display already scans that surface out, so there is nothing to flip.
         // Saying so is honest: the picture a program writes into that surface is on the screen, and the system paints over it.
         if (navi33Card && liveScanoutEnabled && liveSurface.valid && surface == 0) return 0;
+        // The scan source of this card (checkpoint 0.0.107): the display can be pointed at a surface of ours.
+        if (navi33Card) return presentNavi33(surface, wait, check);
         return -EINVAL;
     }
     if (liveSwitch || surface >= scanoutSurfaces() || !ipBase(kRNHwIdDmu, &b2, 2)) return -EINVAL;
@@ -5034,10 +5194,17 @@ int RedNaviProbe::createScanoutBo(uint32_t surface) {
         off = scanoutOff(surface);
         aperture = navi33Card ? navi33Aperture : bar0Mem;
     } else if (navi33Card && liveScanoutEnabled && liveSurface.valid) {
-        // The live surface is the system's own: surface 0 is the one the display scans out, and it is the only one there is.
-        if (surface != 0) { liveBoReason = kLiveBoBadSurface; return -1; }
-        off = liveSurface.off;
-        bytes = liveSurface.bytes;
+        // The live surface is the system's own: surface 0 is the one the display scans out, and the system draws into it.
+        // Surfaces 1 and 2 are ours (checkpoint 0.0.107): a program renders into one of them and asks for it to be shown.
+        if (surface == 0) {
+            off = liveSurface.off;
+            bytes = liveSurface.bytes;
+        } else if (surface <= 2 && navi33Scan.ownCount >= surface) {
+            off = navi33Scan.ownOff[surface - 1];
+            bytes = navi33Scan.ownBytes;
+        } else {
+            liveBoReason = kLiveBoBadSurface; return -1;
+        }
         aperture = navi33Aperture;
     } else {
         liveBoReason = kLiveBoNotExposed;
@@ -5064,6 +5231,33 @@ void RedNaviProbe::publishLiveScanout() {
         liveBoCreated, liveBoReason
     };
     rnPublish(this, "navi33-live-scanout", n, v, sizeof(v) / sizeof(v[0]));
+}
+
+// What the display of this card was told to scan out, and what it has in use now (checkpoint 0.0.107).
+void RedNaviProbe::publishNavi33Scan() {
+    const char *const n[20] = {"known", "status", "requests", "takes", "gives", "held",
+                               "earliest_low", "earliest_high", "inuse_low", "inuse_high",
+                               "saved_low", "saved_high", "meta_low", "meta_high",
+                               "own_count", "own_bytes", "own1_low", "own1_high",
+                               "own2_low", "own2_high"};
+    const uint32_t v[20] = {
+        navi33Scan.known, navi33Scan.status, navi33Scan.requests, navi33Scan.takes,
+        navi33Scan.gives, navi33Scan.held,
+        static_cast<uint32_t>(navi33Scan.earliestMc & 0xffffffffu),
+        static_cast<uint32_t>(navi33Scan.earliestMc >> 32),
+        static_cast<uint32_t>(navi33Scan.inuseMc & 0xffffffffu),
+        static_cast<uint32_t>(navi33Scan.inuseMc >> 32),
+        static_cast<uint32_t>(navi33Scan.savedMc & 0xffffffffu),
+        static_cast<uint32_t>(navi33Scan.savedMc >> 32),
+        static_cast<uint32_t>(navi33Scan.metaMc & 0xffffffffu),
+        static_cast<uint32_t>(navi33Scan.metaMc >> 32),
+        navi33Scan.ownCount, navi33Scan.ownBytes,
+        static_cast<uint32_t>(navi33Scan.ownOff[0] & 0xffffffffu),
+        static_cast<uint32_t>(navi33Scan.ownOff[0] >> 32),
+        static_cast<uint32_t>(navi33Scan.ownOff[1] & 0xffffffffu),
+        static_cast<uint32_t>(navi33Scan.ownOff[1] >> 32)
+    };
+    rnPublish(this, "navi33-scan-takeover", n, v, sizeof(v) / sizeof(v[0]));
 }
 
 // The MES bring-up result as ioreg properties (ioreg -rn RedNaviProbe -l -x). Out of line so that its name tables do not sit in sdmaTest's frame.

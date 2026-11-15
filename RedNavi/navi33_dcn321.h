@@ -4,7 +4,7 @@
 // Navi33 DCN 3.2.1: host-portable display-state inventory and flip preflight.
 // Offsets are from Linux dcn_3_2_1_offset.h (DCN segment BASE_IDX 2).
 // Referenced against Cobalt64's MIT DCN321 offsets and host tests.
-// Included in the probe kext (checkpoint 0.0.104); no MMIO write callback exists.
+// Included in the probe kext (checkpoints 0.0.104 and 0.0.107); no MMIO write callback exists.
 // Reading a power-gated DCN register can still hang hardware: the caller
 // MUST independently identify a live, clocked pipe before invoking snapshot.
 #include <stdint.h>
@@ -30,6 +30,15 @@ constexpr uint32_t kHubpreqControl[4] = {0x061au,0x06f6u,0x07d2u,0x08aeu};
 constexpr uint32_t kHubpreqFlip[4] = {0x061bu,0x06f7u,0x07d3u,0x08afu};
 constexpr uint32_t kHubpreqHigh[4] = {0x060bu,0x06e7u,0x07c3u,0x089fu};
 constexpr uint32_t kHubpreqLow[4] = {0x060au,0x06e6u,0x07c2u,0x089eu};
+// The registers that say which surface the hardware reads the picture from (checkpoint 0.0.107): the address of the
+// surface, the address the hardware has in use, and the address of the metadata of the surface.
+constexpr uint32_t kHubpreqEarliest[4] = {0x0624u,0x0700u,0x07dcu,0x08b8u};
+constexpr uint32_t kHubpreqEarliestHigh[4] = {0x0625u,0x0701u,0x07ddu,0x08b9u};
+constexpr uint32_t kHubpreqInuse[4] = {0x0620u,0x06fcu,0x07d8u,0x08b4u};
+constexpr uint32_t kHubpreqInuseHigh[4] = {0x0621u,0x06fdu,0x07d9u,0x08b5u};
+constexpr uint32_t kHubpreqMeta[4] = {0x0612u,0x06eeu,0x07cau,0x08a6u};
+constexpr uint32_t kHubpreqMetaHigh[4] = {0x0613u,0x06efu,0x07cbu,0x08a7u};
+constexpr uint32_t kHubpreqFlip2[4] = {0x061cu,0x06f8u,0x07d4u,0x08b0u};
 
 enum class Error : uint8_t {
     Ok, NotNavi33, NotKnownLive, BadAddress, OutOfBAR,
@@ -49,6 +58,13 @@ struct Snapshot {
     uint32_t frame = 0, pitchPixels = 0, pixelFormat = 0, swizzle = 0;
     uint32_t viewportWidth = 0, viewportHeight = 0;
     uint64_t surfaceMcAddress = 0;
+    // The surface the hardware has in use, the address of its metadata and the second flip control
+    // register of the pipe (checkpoint 0.0.107).
+    uint64_t earliestMcAddress = 0;
+    uint64_t inuseMcAddress = 0;
+    uint64_t metaMcAddress = 0;
+    uint32_t flipControl2 = 0;
+    bool tripleBuffer = false;
     bool otgEnabled = false, clockOn = false, updateLocked = false,
          flipPending = false, dccEnabled = false, tmzEnabled = false,
          rotated = false;
@@ -82,6 +98,7 @@ inline Error snapshot(const Device &d, const Reader &reader,
     Snapshot s{}; s.pipe = pipe;
     uint32_t ctl=0, clock=0, lock=0, flip=0, surface=0, tiling=0,
              viewport=0, pitch=0, extra=0, lo=0, hi=0;
+    uint32_t earliest=0, earliestHi=0, inuse=0, inuseHi=0, meta=0, metaHi=0, flip2=0;
     // Explicitly read *only* the small set for an independently verified
     // live pipe. No broad DCN scan or automatic retries.
     struct ReadOne { const uint32_t *regs; uint32_t *value; };
@@ -91,7 +108,10 @@ inline Error snapshot(const Device &d, const Reader &reader,
         {kHubpTiling, &tiling}, {kHubpViewport, &viewport},
         {kHubpreqPitch, &pitch}, {kHubpreqControl, &extra},
         {kHubpreqFlip, &flip}, {kHubpreqHigh, &hi},
-        {kHubpreqLow, &lo}
+        {kHubpreqLow, &lo}, {kHubpreqEarliest, &earliest},
+        {kHubpreqEarliestHigh, &earliestHi}, {kHubpreqInuse, &inuse},
+        {kHubpreqInuseHigh, &inuseHi}, {kHubpreqMeta, &meta},
+        {kHubpreqMetaHigh, &metaHi}, {kHubpreqFlip2, &flip2}
     };
     for (const ReadOne &r : regs) {
         uint64_t at=0;
@@ -113,6 +133,11 @@ inline Error snapshot(const Device &d, const Reader &reader,
     s.dccEnabled = (extra & 2u) != 0u;
     s.tmzEnabled = (extra & 1u) != 0u;
     s.surfaceMcAddress = (uint64_t(hi) << 32u) | lo;
+    s.earliestMcAddress = (uint64_t(earliestHi) << 32u) | earliest;
+    s.inuseMcAddress = (uint64_t(inuseHi) << 32u) | inuse;
+    s.metaMcAddress = (uint64_t(metaHi) << 32u) | meta;
+    s.flipControl2 = flip2;
+    s.tripleBuffer = (flip2 & (1u << 10)) != 0u;
     out=s;
     return Error::Ok;
 }
