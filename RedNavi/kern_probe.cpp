@@ -672,6 +672,21 @@ class RedNaviProbe : public IOService {
     };
     LiveSurface liveSurface;
     bool liveScanoutEnabled {false};   // rednavi_navi33_live_scanout=1
+    // Why a buffer of the live surface could not be made (checkpoint 0.0.105). The code says which step refused, so a program that
+    // cannot get the surface is not a guess.
+    enum LiveBoReason : uint32_t {
+        kLiveBoOk = 0,
+        kLiveBoNotLive = 1,        // the native path of the card is not up
+        kLiveBoNoSlot = 2,         // the table of the buffers is full
+        kLiveBoNotExposed = 3,     // the live surface is not exposed (the boot arg is missing)
+        kLiveBoBadSurface = 4,     // there is only surface 0
+        kLiveBoNoAperture = 5,     // the window the CPU reaches is not there
+        kLiveBoBadSize = 6,        // the surface does not fit into the window
+        kLiveBoNoDescriptor = 7    // the range of the window could not be described
+    };
+    uint32_t liveBoReason {kLiveBoOk};
+    uint32_t liveBoCreated {0};
+    void publishLiveScanout();
     int createScanoutBo(uint32_t surface);
     uint32_t scanoutSurfaces() const;              // 1 to 3: how many surfaces of the current mode fit
     uint64_t scanoutStride() const;
@@ -1618,6 +1633,7 @@ void RedNaviProbe::navi33DcnState() {
           major, minor, rev, s.pipe, s.frame, again2 ? again.frame : 0u, advancing ? 1 : 0,
           s.viewportWidth, s.viewportHeight, s.pitchPixels, (unsigned long long)s.surfaceMcAddress,
           s.otgEnabled ? 1 : 0, s.clockOn ? 1 : 0, s.pixelFormat);
+    publishLiveScanout();
     if (liveSurface.valid)
         IOLog("RedNavi: the live surface: VRAM 0x%llx, %ux%u, pitch %u bytes, %u bytes, %s\n",
               (unsigned long long)liveSurface.off, liveSurface.width, liveSurface.height, liveSurface.pitchBytes, liveSurface.bytes,
@@ -3585,6 +3601,7 @@ public:
                 const int idx = scan ? gpuOwner->createScanoutBo(in->pad)
                                 : in->flags ? gpuOwner->createVramBo(static_cast<uint32_t>(in->size), in->flags == RN_BO_VRAM_VISIBLE)
                                           : gpuOwner->createHostBo(static_cast<uint32_t>(in->size), false, false);   // not in the GART window: the address spaces map it from its page list
+                if (scan) gpuOwner->publishLiveScanout();
                 if (idx < 0) { rc = kIOReturnNoResources; break; }
                 boIdx[h] = idx;
                 boUsed++;
@@ -5003,30 +5020,50 @@ int RedNaviProbe::createScanoutBo(uint32_t surface) {
     int slot = -1;
     for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
     if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
-    if (!gpuLive || !bos || slot < 0) return -1;
+    // The gate is the native path of this card, not gpuLive: that flag belongs to the other card and is never set here (checkpoint
+    // 0.0.91, the gate createVramBo uses).
+    const bool live = navi33Card ? navi33NativeReady : gpuLive;
+    if (!live) { liveBoReason = kLiveBoNotLive; return -1; }
+    if (!bos || slot < 0) { liveBoReason = kLiveBoNoSlot; return -1; }
     // Either a surface of the mode that RedNaviFB owns, or the surface the display of this card scans out now (checkpoint 0.0.105).
     uint64_t off = 0, bytes = 0;
     IODeviceMemory *aperture = nullptr;
     if (fbReady) {
         bytes = (static_cast<uint64_t>(selPitch) * 4 * selMode.vactive + 4095) & ~4095ull;
-        if (surface >= scanoutSurfaces()) return -1;
+        if (surface >= scanoutSurfaces()) { liveBoReason = kLiveBoBadSurface; return -1; }
         off = scanoutOff(surface);
         aperture = navi33Card ? navi33Aperture : bar0Mem;
     } else if (navi33Card && liveScanoutEnabled && liveSurface.valid) {
         // The live surface is the system's own: surface 0 is the one the display scans out, and it is the only one there is.
-        if (surface != 0) return -1;
+        if (surface != 0) { liveBoReason = kLiveBoBadSurface; return -1; }
         off = liveSurface.off;
         bytes = liveSurface.bytes;
         aperture = navi33Aperture;
     } else {
+        liveBoReason = kLiveBoNotExposed;
         return -1;
     }
-    if (!aperture || bytes == 0 || off + bytes > aperture->getLength()) return -1;
+    if (!aperture) { liveBoReason = kLiveBoNoAperture; return -1; }
+    if (bytes == 0 || off + bytes > aperture->getLength()) { liveBoReason = kLiveBoBadSize; return -1; }
     IOMemoryDescriptor *vmd = IODeviceMemory::withSubRange(aperture, off, bytes);
-    if (!vmd) return -1;
+    if (!vmd) { liveBoReason = kLiveBoNoDescriptor; return -1; }
     if (static_cast<uint32_t>(slot) == boCount) boCount++;
     bos[slot] = {nullptr, nullptr, 0, static_cast<uint32_t>(bytes), nullptr, false, vmd, off, RN_BO_VRAM_VISIBLE, true};
+    liveBoReason = kLiveBoOk;
+    liveBoCreated++;
     return slot;
+}
+
+// What the live surface is and whether a program could get it (checkpoint 0.0.105).
+void RedNaviProbe::publishLiveScanout() {
+    const char *const n[10] = {"enabled", "valid", "offset_low", "offset_high", "bytes", "width", "height", "pitch", "created", "reason"};
+    const uint32_t v[10] = {
+        liveScanoutEnabled ? 1u : 0u, liveSurface.valid ? 1u : 0u,
+        static_cast<uint32_t>(liveSurface.off & 0xffffffffu), static_cast<uint32_t>(liveSurface.off >> 32),
+        liveSurface.bytes, liveSurface.width, liveSurface.height, liveSurface.pitchBytes,
+        liveBoCreated, liveBoReason
+    };
+    rnPublish(this, "navi33-live-scanout", n, v, sizeof(v) / sizeof(v[0]));
 }
 
 // The MES bring-up result as ioreg properties (ioreg -rn RedNaviProbe -l -x). Out of line so that its name tables do not sit in sdmaTest's frame.
