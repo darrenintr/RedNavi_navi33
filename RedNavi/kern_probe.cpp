@@ -701,6 +701,8 @@ class RedNaviProbe : public IOService {
     bool navi33VmEnabled {false};                // the boot-arg rednavi_navi33_vm=1
     bool navi33VmReady {false};                  // the pool is there and the contexts are programmed
     uint32_t navi33VmMapped {0};                 // the pages a connection has mapped
+    uint32_t navi33VmMapRollbacks {0};           // the mappings that failed and were taken back (checkpoint 0.0.98)
+    uint32_t navi33VmMapRollbackPages {0};       // the pages whose entries were taken back
     uint32_t navi33VmLastVmid {0};                // the VMID of the last connection that took one
     uint64_t navi33VmLastRoot {0};                // and the root of its tree
     uint32_t navi33VmAckOk {0};                   // did the firmware acknowledge the invalidation of the tree
@@ -737,6 +739,9 @@ class RedNaviProbe : public IOService {
     void navi33VmGive(uint32_t vmid);
     bool navi33VmMap(uint32_t vmid, int boIdx, uint32_t boPage, uint64_t vaPage, uint32_t pages);
     void navi33VmUnmap(uint32_t vmid, uint64_t vaPage, uint32_t pages);
+    // The entries of a range of pages in the tree of a VMID go away, and the TLBs of the VMID forget them. The caller holds the lock.
+    void navi33VmClearEntries(uint32_t vmid, uint64_t vaPage, uint32_t pages);
+    void navi33VmInvalidate(uint32_t vmid);
     uint64_t navi33VmPageAlloc(uint32_t vmid);    // a zeroed page of the pool of a VMID, 0 when the pool is empty
     bool navi33VmPtb(uint32_t vmid, uint64_t vaPage, bool create, uint64_t *ptbOff);
     IOLock *queueLock {nullptr};                   // sequence numbers, submits and resets of the compute queue, in that order
@@ -4296,7 +4301,20 @@ bool RedNaviProbe::navi33VmMap(uint32_t vmid, int boIdx, uint32_t boPage, uint64
     if ((!vram && !b.bus) || !pages || boPage + pages > b.size / 4096) return false;
     for (uint32_t i = 0; i < pages; i++) {
         uint64_t ptb = 0;
-        if (!navi33VmPtb(vmid, vaPage + i, true, &ptb)) return false;
+        if (!navi33VmPtb(vmid, vaPage + i, true, &ptb)) {
+            // The mapping failed in the middle of the range: the entries that
+            // were written go away again. A page the program never got must
+            // not stay reachable, and a buffer that is freed later must not
+            // stay reachable either (checkpoint 0.0.98). The tables of the
+            // tree stay: they are the structure of the VMID and they go back
+            // to the pool with it.
+            navi33VmClearEntries(vmid, vaPage, i);
+            navi33VmInvalidate(vmid);
+            navi33VmMapRollbacks++;
+            navi33VmMapRollbackPages += i;
+            publishNavi33Vm();
+            return false;
+        }
         const uint64_t pte = vram ? rn_vram_pte(b.vramOff + static_cast<uint64_t>(boPage + i) * 4096ull)
                                   : rn_system_pte(b.bus[boPage + i]);
         const uint64_t slot = ptb + static_cast<uint64_t>(rn_navi33::vm_plan::slot((vaPage + i) * 4096ull, 0)) * 8ull;
@@ -4307,6 +4325,17 @@ bool RedNaviProbe::navi33VmMap(uint32_t vmid, int boIdx, uint32_t boPage, uint64
     // The TLBs of the VMID have to forget what they held.
     static struct rn_navi33_vm_invalidate_result inv;   // static: the kernel stack is 16 KB
     const bool bound = rn_navi33_vm_bind(&gpu, vmid, navi33VmRoot[vmid], &inv) == 0;
+    if (!bound) {
+        // The firmware did not take the invalidation, so the tree says
+        // something the program was not told: the entries go away again.
+        navi33VmClearEntries(vmid, vaPage, pages);
+        navi33VmMapped -= pages;
+        navi33VmInvalidate(vmid);
+        navi33VmMapRollbacks++;
+        navi33VmMapRollbackPages += pages;
+        publishNavi33Vm();
+        return false;
+    }
     // The telemetry of the VM is published when the tree is complete
     // (checkpoint 0.0.91): the pages of the connection are in it and the
     // firmware has been told about them.
@@ -4316,6 +4345,13 @@ bool RedNaviProbe::navi33VmMap(uint32_t vmid, int boIdx, uint32_t boPage, uint64
 
 void RedNaviProbe::navi33VmUnmap(uint32_t vmid, uint64_t vaPage, uint32_t pages) {
     RNLockGuard g(boLock);
+    navi33VmClearEntries(vmid, vaPage, pages);
+    navi33VmInvalidate(vmid);
+}
+
+// The entries of a range of pages in the tree of a VMID go away. The caller
+// holds the lock.
+void RedNaviProbe::navi33VmClearEntries(uint32_t vmid, uint64_t vaPage, uint32_t pages) {
     for (uint32_t p = 0; p < pages; p++) {
         uint64_t ptb = 0;
         if (!navi33VmPtb(vmid, vaPage + p, false, &ptb)) continue;
@@ -4323,6 +4359,12 @@ void RedNaviProbe::navi33VmUnmap(uint32_t vmid, uint64_t vaPage, uint32_t pages)
         rn_vram_wr32(&gpu, slot, 0);
         rn_vram_wr32(&gpu, slot + 4, 0);
     }
+}
+
+// The TLBs of a VMID forget what they held: the context of the VMID is
+// pointed at its tree again and the firmware is asked to invalidate it. The
+// caller holds the lock.
+void RedNaviProbe::navi33VmInvalidate(uint32_t vmid) {
     static struct rn_navi33_vm_invalidate_result inv;   // static: the kernel stack is 16 KB
     rn_navi33_vm_bind(&gpu, vmid, navi33VmRoot[vmid], &inv);
 }
@@ -4333,7 +4375,8 @@ void RedNaviProbe::navi33VmUnmap(uint32_t vmid, uint64_t vaPage, uint32_t pages)
 void RedNaviProbe::publishNavi33Vm() {
     const char *const n[] = {"enabled", "ready", "pool", "visible", "vmid_used",
                              "vmid", "root", "ack_ok", "mapped", "fail",
-                             "native_ready", "pool_used", "pool_free"};
+                             "native_ready", "pool_used", "pool_free",
+                             "map_rollbacks", "map_rollback_pages"};
     const uint32_t v[] = {
         navi33VmEnabled ? 1u : 0u, navi33VmReady ? 1u : 0u,
         static_cast<uint32_t>(navi33VmPool),
@@ -4341,7 +4384,8 @@ void RedNaviProbe::publishNavi33Vm() {
         navi33VmLease.used(), navi33VmLastVmid,
         static_cast<uint32_t>(navi33VmLastRoot), navi33VmAckOk, navi33VmMapped,
         navi33VmFail, navi33NativeReady ? 1u : 0u,
-        navi33VmPoolPages.used(navi33VmLastVmid), navi33VmPoolPages.free()};
+        navi33VmPoolPages.used(navi33VmLastVmid), navi33VmPoolPages.free(),
+        navi33VmMapRollbacks, navi33VmMapRollbackPages};
     rnPublish(this, "navi33-vm", n, v, sizeof(v) / sizeof(v[0]));
     publishNavi33MmhubVm();
 }

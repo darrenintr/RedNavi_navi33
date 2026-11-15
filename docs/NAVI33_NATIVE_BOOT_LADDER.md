@@ -3154,6 +3154,38 @@ bridge passes in every mode (`burst 200`, `barrier 200`, `saturate 100`,
 and latches 0x933 at 0x5010 later on, which is the fault of the display
 engine the section above describes.
 
+### What 0.0.98 does about it: a mapping that fails leaves nothing behind
+
+The VM of a connection is a tree of four levels in VRAM, and the pool of the
+table pages is 256 pages, shared by the VMIDs. A mapping that needs a table
+the pool does not have has to fail, and when it fails in the middle of a
+range the entries that were already written have to go away again: a page
+the program never got must not stay reachable by the GPU, and a buffer that
+is freed later must not stay reachable either. Before 0.0.98 the entries
+stayed: the function returned false, the program was told that the mapping
+failed, and the tree still pointed at the buffer. The comment of `vmMap`
+already said what should happen ("the pool ran out (nothing stays mapped)"),
+and the code did not do it.
+
+0.0.98 takes the entries back when the mapping fails in the middle, and also
+when the invalidation at the end of a mapping is not taken by the firmware
+(the tree would then say something the program was not told). The TLBs of the
+VMID are invalidated again after the entries are gone, so the hardware
+forgets them too. The tables of the tree stay: they are the structure of the
+VMID and they go back to the pool with it, which is what Linux does with the
+directories of a VM.
+
+The property `navi33-vm` has two new fields: `map_rollbacks` (the mappings
+that failed and were taken back) and `map_rollback_pages` (the pages whose
+entries were taken back).
+
+The program `tools/native_boot/navi33_uc_vm_rollback.c` brings the failure
+about on purpose: it maps buffers of device-local VRAM one after another,
+each of them at an address of its own, until the pool of the table pages runs
+out. The buffers are in VRAM on purpose, so that they take no page of the
+GART window and what runs out is the pool of the table pages, in the middle
+of a range.
+
 ### Why the bridge cannot run yet, and what that says about this rung
 
 The path a Vulkan program takes on this card is the one of M4 and M5: the bridge
@@ -3336,7 +3368,9 @@ then owned queue memory, then the doorbell, then a GPU-produced fence.
   native path is not there, 2 the pool of the VMID is empty, 3 the firmware
   did not acknowledge the invalidation of the tree) and `native_ready`
   whether the native path of the card is up. The snapshot is the moment the
-  VMID was taken. The ledger
+  VMID was taken. `map_rollbacks` and `map_rollback_pages` say how many
+  mappings failed and were taken back and how many pages were involved
+  (checkpoint 0.0.98). The ledger
   publishes the range the pool is in: `navi33-vram-reservation-ledger` has
   `vm_trees_offset` and `vm_enabled` next to the fields it had before, and
   `reserved_offset` and `reserved_bytes` for the whole range the ledger
@@ -3414,6 +3448,16 @@ hub could not map that address, and whether the fault is provoked by the
 work of the driver at all (the earlier reading that it came from the
 timeline of the bridge test was an artifact of a latched fault, as the
 section above says).
+
+Checkpoint 0.0.98 — the rollback of a mapping that fails — has not run on
+the card yet: the driver is built, the tests of the host pass, the kext is
+deployed and the program that brings the failure about is written, but no
+boot with it has happened. What is verified offline is the code of the
+rollback (the entries of the pages that were written are taken back, the
+TLBs of the VMID are invalidated again, and the counters of the driver count
+what was taken back) and that the program reaches the failure: eight
+mappings of 64 MB of device-local VRAM need more page tables than the pool
+of 256 pages holds.
 
 Checkpoint 0.0.97 — the pages of the GART window — ran on the card
 (2026-11-15): the pool of the window is there (130378 pages, 130375 of them
