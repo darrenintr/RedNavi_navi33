@@ -431,8 +431,22 @@ public:
         OSIterator *it = provider->getChildIterator(gIOServicePlane);
         if (!it) return false;
         bool empty = true;
-        while (OSObject *child = it->getNextObject())
-            if (child != client) empty = false;
+        while (OSObject *child = it->getNextObject()) {
+            IOService *const s = OSDynamicCast(IOService, child);
+            if (!s || s == client) continue;
+            // Only a framebuffer or an accelerator of another driver owns the card. The services of
+            // this project are the other half of the same driver: the class that takes the framebuffer
+            // slot of the card (checkpoint 0.0.117), the accelerator and its graphics control. AMDSupport
+            // is a service of the system and programs nothing. Before this, any other client of the card
+            // refused the whole bring-up, and the class that takes the slot is attached to the card at
+            // the same time as the probe.
+            if (s->metaCast("RedNaviFbSlot") || s->metaCast("RedNaviAccel2") ||
+                s->metaCast("RedNaviGraphicsControl")) continue;
+            if (s->metaCast("IOFramebuffer") || s->metaCast("IOAccelerator")) {
+                empty = false;
+                break;
+            }
+        }
         it->release();
         if (!empty) return false;
         opened = provider->open(client);
@@ -665,6 +679,7 @@ class RedNaviProbe : public IOService {
     IODeviceMemory *bar0Mem {nullptr};                    // the PCI aperture of VRAM (BAR0), whose first visPool.. bytes the CPU reaches
     int createVramBo(uint32_t size, bool visible);
     bool fbReady {false};                          // the display surface exists (rednavi_fb=1)
+    rn_navi33::fb::PublishReason fbPublishReason {rn_navi33::fb::kPublishOk};   // why it is not published, read from outside the kernel
     // The surface the display of this card scans out now (checkpoint 0.0.105): the picture the system draws into, at the address the
     // pipe reads. It belongs to the system and not to this driver, and it is only exposed when the operator asks for it.
     struct LiveSurface {
@@ -5441,16 +5456,26 @@ void RedNaviProbe::publishNavi33Framebuffer() {
     const rn_navi33::fb::PublishReason reason =
         rn_navi33::fb::decide(navi33Card, isAsked, slotTaken, geometryKnown);
     if (reason != rn_navi33::fb::kPublishOk) {
-        IOLog("RedNavi: the framebuffer of this card is not published (reason %u)\n",
-              static_cast<uint32_t>(reason));
+        // The reason is published as well, and the line is written once per change: the class that
+        // takes the slot of the card and the probe do not attach in a fixed order, and the state of
+        // the display is read from outside the kernel.
+        if (reason != fbPublishReason) {
+            IOLog("RedNavi: the framebuffer of this card is not published (reason %u)\n",
+                  static_cast<uint32_t>(reason));
+            fbPublishReason = reason;
+            setProperty("rednavi-fb-publish-reason", static_cast<uint64_t>(reason), 32);
+        }
         return;
     }
+    if (fbReady) return;          // the properties are published already
     const rn_navi33::fb::Mode list[1] = {{liveSurface.width, liveSurface.height, liveTiming.refreshHz, 0}};
     OSData *d = OSData::withBytes(list, sizeof(list));
     if (d) { setProperty("fb-modes", d); d->release(); }
     setProperty("fb-current-mode", static_cast<uint64_t>(0), 32);
     setProperty("fb-refresh", liveTiming.refreshHz, 32);
     fbReady = true;
+    fbPublishReason = rn_navi33::fb::kPublishOk;
+    setProperty("rednavi-fb-publish-reason", static_cast<uint64_t>(0), 32);
     setProperty("rednavi-fb-ready", kOSBooleanTrue);
     IOLog("RedNavi: the framebuffer of this card is ours: %ux%u at %u Hz\n",
           liveSurface.width, liveSurface.height, liveTiming.refreshHz);
@@ -14447,6 +14472,10 @@ bool RedNaviProbe::start(IOService *provider) {
         // Capture real host-open state after matching has settled, not
         // inside start() as P7.28 did. Does not grant any mailbox lease.
         scheduleNavi33LateOwnerAudit();
+        // The framebuffer of the card is published now that the probe is in the registry: the
+        // class that takes the slot of the card attaches at its own time, and the platform
+        // function that asks the probe to publish only reaches it once it is registered.
+        publishNavi33Framebuffer();
         return true;
     }
     // Other non-Navi32 devices retain the legacy diagnostic behaviour.
