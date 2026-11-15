@@ -3066,6 +3066,18 @@ CPU-visible VRAM (0.0.95) starts above it, so the read is not into a
 buffer of the pool. What is left to look at is the address the display
 engine is given and the region it lives in.
 
+The boot of 0.0.97 says more about the timing. The copy of the bridge test
+that reads the fault between the steps of one run was run three times with
+the fault cleared at the start of each run, and the fault was seen at a
+different place every time: after the section of the plain dispatch in the
+first run, not at all in the second, and during the fifty milliseconds of
+the wait for a point that nobody signals in the third. So it is not a step
+of the program that does it: the fault comes from the display engine while
+the program runs, and where it is noticed depends on when it is looked
+for. The rate is about one run in two or three of the bridge test, and the
+machine on its own does not do it at all (ninety seconds with nothing
+running).
+
 ### What 0.0.97 does about it: the pages of the GART window come back
 
 The GART window of this card is 512 MB, 131072 pages of 4 KB, and a buffer
@@ -3097,6 +3109,50 @@ may be given to another buffer after the first one is freed. It did not
 before, because the pages were never given back. What it does not change:
 the pages the native path owns are not in the pool, and the buffers of
 device-local and CPU-visible VRAM do not live in the window at all.
+
+### What the thirty-seventh rnsmu=5 boot showed (0.0.97, 2026-11-15): the pages of the GART window come back
+
+The boot of 0.0.97 (2026-11-15 10:50:39, sha256
+a95514483d77ecbeac39e421d0d27fe401c93efae8a105b39f290ece5ea107ac, UUID
+F653E340-A420-3715-8E36-DB98E1A04364) is the boot that answers the question
+the rung was built for: does the window of the GART survive a program that
+allocates and frees buffers?
+
+It does. The property of the pool says what the window has and what is
+free:
+
+    "navi33-gart-pool" = {"total_pages"=0x1fd4a,"free_pages"=0x1fd47,
+                          "used_pages"=0x3}
+
+That is 130378 pages of the window (the pool starts above the 694 pages
+the native path owns), 130375 of them free, and the three that are in use
+are the ring of the interrupt handler, the buffer of the end-of-pipe
+interrupt and the page the fence of the last connection had.
+
+The bridge test is run five times in a row, and every one of them ends with
+`PASS` and every one of them gets its 64 MB of host memory:
+
+    run 1: PASS  free_pages 0x1fd47  used_pages 3
+    run 2: PASS  free_pages 0x1fd47  used_pages 3
+    run 3: PASS  free_pages 0x1fd47  used_pages 3
+    run 4: PASS  free_pages 0x1fd47  used_pages 3
+    run 5: PASS  free_pages 0x1fd47  used_pages 3
+
+The pages of the 64 MB buffer and of the hundred small ones come back every
+time. On the boot of 0.0.96 the ninth run of the same test could not get
+its 64 MB any more (`FAILED: a 64 MB buffer: -12`) and neither could the
+tenth; here the hundredth run would get it. That was the point of the
+rung: a Vulkan program allocates and frees buffers all the time, and it
+would have run into that wall in minutes.
+
+The rest of the boot is the boot of 0.0.96: the pool of CPU-visible VRAM is
+there with its two ranges (227 MiB), the pages of the pool of the table
+pages are all back (`pool_free` 0x100), the bridge test ends with `PASS`,
+`vk_dispatch` passes with 1 and 64 groups, and the stress test of the
+bridge passes in every mode (`burst 200`, `barrier 200`, `saturate 100`,
+`multi 3`). The fault of the second hub is zero at the start of the boot
+and latches 0x933 at 0x5010 later on, which is the fault of the display
+engine the section above describes.
 
 ### Why the bridge cannot run yet, and what that says about this rung
 
@@ -3359,13 +3415,19 @@ work of the driver at all (the earlier reading that it came from the
 timeline of the bridge test was an artifact of a latched fault, as the
 section above says).
 
-Checkpoint 0.0.97 — the pages of the GART window — has not run on the card
-yet: the driver is built, the tests of the host pass and the kext is
-deployed, but no boot with it has happened. What is verified offline is the
-allocation itself (a run of pages comes from the pool and goes back to it
-when the buffer is freed, after the invalidation of the TLB has been
-acknowledged) and that the addresses of the buffers in the window may now be
-given to another buffer, which they were not before.
+Checkpoint 0.0.97 — the pages of the GART window — ran on the card
+(2026-11-15): the pool of the window is there (130378 pages, 130375 of them
+free), the bridge test is run five times in a row, every run gets its 64 MB
+of host memory and ends with `PASS`, and the pages come back every time
+(`free_pages` 0x1fd47 after each of the five runs). What is still read
+from the Linux sources and checked against the shapes of this card rather
+than measured: that Linux hands the pages of the GTT back the same way
+(`amdgpu_gtt.c` takes a page from a free list and puts it back when the
+buffer is freed), and that the invalidation of the TLB of the hub before
+the pages are given back is what makes it safe to hand them to another
+buffer. What this changes for a program, and is measured here, is that the
+address of a buffer in the window may be given to another buffer after the
+first one is freed; it was never given out twice before.
 
 The graphics queue of checkpoint 0.0.80 has run on the card: the MES mapped
 it, the queue is active, the clear state went out and the three self tests
