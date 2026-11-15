@@ -1,0 +1,74 @@
+The display pipe of the accelerator on the RX 7600 (Navi 33), 2026-11-15
+
+== the boot-args of the three rungs ==
+0.0.114  rednavi_accel2=3 rednavi_accel2_delay=180 rednavi_accel2_pipe=0
+0.0.115  rednavi_accel2=3 rednavi_accel2_delay=180 rednavi_accel2_pipe=1 rednavi_accel2_pipe_class=1 rednavi_accel2_exp=35
+0.0.116  the same plus rednavi_accel2_pipe_hand=1 (reverted after the crash)
+
+== the CoreDisplay defaults that were set (they are not in the OpenCore config) ==
+{
+    enableWSAA = 1;
+    "enableWSAA_onAMD" = 1;
+    useIOP = 1;
+    "useIOP_onAMD" = 1;
+    useMetal = 1;
+}
+
+== what the OS did with the accelerator ==
+newUserClient type 0 (surface)   : 47 times, all answered 0x0
+newUserClient type 2 (device)    : 4 times, all answered 0x0
+newUserClient type 33 (memory)   : 4 times, all answered 0x0
+newUserClient type 4 (display pipe): 8 times, all answered 0xe00002c7 (kIOReturnUnsupported)
+command 0x921 (link configuration): 44 times
+
+== with rednavi_accel2_pipe_hand=1 the client of the display pipe is made ==
+"display pipe client 0xffffff9977d0ec00: init -> 1"
+"display pipe client: attach -> 1"
+"display pipe client: start -> 1"
+"display pipe client: retain count 2"
+
+== the transaction never runs ==
+performTransaction: 0
+
+== the crash: WindowServer, ten times in a row ==
+/Library/Logs/DiagnosticReports/WindowServer-2026-11-15-213053.ips
+/Library/Logs/DiagnosticReports/WindowServer-2026-11-15-213058.ips
+/Library/Logs/DiagnosticReports/WindowServer-2026-11-15-213109.ips
+/Library/Logs/DiagnosticReports/WindowServer-2026-11-15-213119.ips
+/Library/Logs/DiagnosticReports/WindowServer-2026-11-15-213129.ips
+/Library/Logs/DiagnosticReports/WindowServer-2026-11-15-213139.ips
+/Library/Logs/DiagnosticReports/WindowServer-2026-11-15-213150.ips
+/Library/Logs/DiagnosticReports/WindowServer-2026-11-15-213200.ips
+/Library/Logs/DiagnosticReports/WindowServer-2026-11-15-213210.ips
+/Library/Logs/DiagnosticReports/WindowServer-2026-11-15-213220.ips
+/Library/Logs/DiagnosticReports/WindowServer-2026-11-15-213230.ips
+
+== the crash, from the report ==
+exception: {"codes": "0x0000000000000000, 0x0000000000000000", "rawCodes": [0, 0], "type": "EXC_CRASH", "signal": "SIGABRT"}
+termination: {"flags": 0, "code": 6, "namespace": "SIGNAL", "indicator": "Abort trap: 6", "byProc": "WindowServer", "byPid": 1640}
+consecutiveCrashCount: 10
+   __pthread_kill
+   pthread_kill
+   abort
+   __assert_rtn
+   CoreDisplay_CreateDisplayForCGXDisplayDevice
+   UpdateCGXDisplayDevice
+   AddCGXDisplayDeviceToDeviceList
+   CGXDisplayDriverInitialize
+   WS::Displays::CoreDisplayManager::initialize()
+
+== the display is untouched by all of this ==
+"fb-scanout-phys" = 0x830000000
+"pixel_clock_khz"=0x24413
+"timing_agrees"=0x1
+"otg_enabled"=0x1
+"fb-height" = 0x438
+"fb-pitch" = 0x1e00
+
+== WindowServer, still the only composer ==
+  162 192.8 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  718  66.7 /Applications/MiniMax Code.app/Contents/Frameworks/MiniMax Code Helper.app/Contents/MacOS/MiniMax Code Helper
+  720  29.9 /Applications/MiniMax Code.app/Contents/Frameworks/MiniMax Code Helper (Renderer).app/Contents/MacOS/MiniMax Code Helper (Renderer)
+
+== Metal: no device ==
+Metal devices: 0

@@ -4212,6 +4212,89 @@ and the accelerator registered long after it), and the display pipe of the
 accelerator is the one of the family (whose `performTransaction` refuses), not
 the one of this driver (which copies the composited picture into the scanout).
 
+### The display pipe of the accelerator on this card (0.0.115 and 0.0.116, 2026-11-15): the window server talks to the accelerator, and CoreDisplay asserts
+
+Checkpoint 0.0.114 left the accelerator running on this card and the operating
+system talking to its graphics control. Two rungs later the window server
+talks to the accelerator itself, and the answer of the link configuration
+(0x921) is used. The picture on the screen is still the one the system draws
+with the CPU, and the reason is now known.
+
+**What the window server does with the accelerator.** With
+`rednavi_accel2_pipe=1` the display machine of the family is armed: the
+framebuffer of the system is found, the mode change is told to it,
+`enableAccelerator` is called and `framebuffer_did_power_on` is told to it.
+The pipe is active afterwards (`pipe+0x298` is 1, the byte the M6 table names
+as the one whose zero made the family answer NotReady), the capabilities are
+published (`IOAccelDisplayPipeCapabilities`, `TransactionsSupported`,
+`AccelCaps` 15), and the scanout memory is built from the geometry the probe
+publishes (physical 830000000, 8294400 bytes, a pitch of 7680 and a height of
+1080).
+
+The window server then opens the accelerator: 47 surface clients (type 0), 4
+device clients (type 2) and 4 memory clients (type 33), all answered
+successfully. Two switches of CoreDisplay were needed for that, and they are
+user defaults and not boot-args: `enableWSAA` and `useIOP` in the domain
+`com.apple.CoreDisplay`. The strings of CoreDisplay show that the vendor of
+a framebuffer is read from the substring of its class name and that the
+switches have a variant per vendor (`enableWSAA_onNVIDIA`,
+`enableWSAA_onAMD`, `enableWSAA_onAPV`, `enableWSAA_onIG`, and the same
+for `useIOP`); the framebuffer of the system is an `IONDRVFramebuffer`,
+which matches none of them, so only the global switch can open the gate for
+it.
+
+The client of the display pipe (type 4) is the one the family refuses: it
+answers `kIOReturnUnsupported` (0xe00002c7), because the family has no case
+for it. The accelerator makes the client itself with the boot-arg
+`rednavi_accel2_pipe_hand=1`, and then it is accepted (init, attach and
+start all answer 1), and CoreDisplay asks the link configuration of the head
+44 times. The answer comes from the property `fb-timing` of the probe, which
+is what checkpoint 0.0.113 put there, and the timing in it is the standard
+CEA-861 1920x1080 at 60 hertz.
+
+**What CoreDisplay asserts.** With the client of the display pipe accepted and
+the window server restarted while the accelerator was already registered, the
+window server asserts in `CoreDisplay_CreateDisplayForCGXDisplayDevice`
+(called from `CGXDisplayDriverInitialize`), ten times in a row, and the
+watchdog panics the kernel after the tenth. The assert is in Apple's code and
+its text was not captured (it goes to stderr, which the crash report does not
+keep). The same boot without the client accepted has no crash at all, and the
+order matters: the assert happens when the accelerator is ready before the
+window server starts, not when it appears afterwards. In the boot that
+followed the panic the window server started first and the accelerator
+registered 180 seconds later, and the link configuration was asked 44 times
+with no crash: the window server had already built its display device in the
+unaccelerated way.
+
+What the assert says, in the only way it can: the display is not ours. The
+framebuffer of the system is an `IONDRVFramebuffer` of
+`com.apple.iokit.IONDRVSupport`, and it does not answer the attribute of
+the window server active state the way the framebuffer of the other card
+does (`RedNaviFB` answers `kIOWindowServerActiveAttribute`, and it is the
+one that carries the flag of a mode the accelerator scans out). The link
+between the framebuffer and the accelerator is not ours to make either: the
+framebuffer of the system carries `IOAccelTypes` pointing at
+`.../GFX0@0/RedNaviAccel2` and `IOAccelIndex` 0, and the accelerator kext
+writes neither, so the driver of the system found the accelerator of its own
+device and linked to it.
+
+**What this is**: the accelerator kext runs on the RX 7600, the window server
+opens its clients, and the link configuration of the head is answered from the
+timing of the probe. **What it is not**: the desktop is not composited by the
+GPU. The window server used 197 per cent of the CPU while it drew the desktop
+into the surface of the system, and Metal has no device at all (the plug-in is
+not installed, so `MTLCopyAllDevices` answers zero devices; the "Metal:
+Supported" of the system profiler is the property `MetalPluginName` of the
+accelerator, read without looking whether the bundle exists).
+
+Two things are missing, and both of them are rungs of the size of the ones
+above: the framebuffer has to be ours (the probe takes the IOFramebuffer slot
+on the PCI device with a probe score of 30000, so the framebuffer of the
+system is never created, and `RedNaviFB`, which already reads the geometry
+of 0.0.113 and already answers the window server active attribute, becomes
+the display of index 0), and the Metal plug-in has to be installed and free of
+the crash that the M6 study found in it.
+
 ## What checkpoint 5 does, in order
 
 The order is the one the project's own policy demands
