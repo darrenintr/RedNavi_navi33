@@ -2793,6 +2793,73 @@ write-combined option); what was missing was the pool behind it.
 The state of the pool is published as `navi33-visible-pool`: the ranges
 it hands out, their sizes, and why there is none when there is none.
 
+### What the thirty-fifth rnsmu=5 boot showed (0.0.95, 2026-11-15): the pool of visible VRAM, and the 64 MB the bridge takes out of it
+
+The boot of 0.0.95 (2026-11-15 09:56:51, sha256
+82ba11aadbddb5c0432c159e509b803a92831eeae49dc123388f4a718462fbb8) answered
+the question the rung was built for: the pool of CPU-visible VRAM is there,
+and the bridge takes 64 MB out of it, the GPU writes into that buffer and the
+CPU reads it back.
+
+The pool, read from the card after the boot:
+
+    "navi33-visible-pool" = {"bytes"=0xe314000,"count"=2,"error"=0,"ready"=1,
+                              "r0_bytes"=0xc916000,"r0_off"=0x7ea000,
+                              "r1_bytes"=0x19fe000,"r1_off"=0xe400000}
+
+227 MiB in two ranges, exactly what the plan of 0.0.95 says: 201 MiB at
+0x07ea000 and 25 MiB at 0x0e400000. All three owners of the window the CPU
+reaches (the console of the card, the TMR of the GPU and the tables of the
+driver) were measured in this boot, so the plan ran; had one of them been
+missing, the pool would have been refused as a whole and `ready` would be 0.
+
+The bridge asks the driver for the buffer in the VRAM domain (`preferred_heap`
+`AMDGPU_GEM_DOMAIN_VRAM`, `flags` `AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED`),
+and the driver takes it out of that pool. A request for VRAM alone is never
+served from host memory: the bridge asks the driver and refuses the allocation
+when there is none, so the size of the request has to fit the pool.
+
+    rn-bridge: bo 3, 67108864 bytes, domain 0x4 flags 0x1 -> placement 2
+    64 MB of visible vram: the pool of the cpu-visible vram is 227 MB, 64 MB of it in use
+    64 MB of visible vram at 0xffff800000200000: the shader stored 0x600dc0de in its last page, the cpu read it back
+
+Three things in those lines:
+
+* the placement is 2 (`RN_BO_VRAM_VISIBLE`): the buffer is in the VRAM inside
+  the aperture of BAR0, not in host memory;
+* the pool of the visible VRAM grew by exactly 64 MB, so the driver really
+  took the buffer out of that pool (the heap query of the driver answers with
+  the pages the pool has in use);
+* the shader stored 0x600dc0de in the last page of the 64 MB and the CPU read
+  the same value back through BAR0: the GPU wrote into the VRAM of the card
+  and the CPU saw it, over the same 64 MB.
+
+The whole test ends with `PASS`. The pages of the pool of the table pages are
+back in the pool (256 free, `fail` 0), the fault status of the MMHUB is the
+one latched in 0.0.93 (0x933 at 0x5010) and the fault status of the GFXHUB is
+clear. The stress test of the bridge passes in every mode again (`burst 200`,
+`barrier 200`, `saturate 100`, `multi 3`), so the pool of visible VRAM does
+not disturb the rest of the memory path.
+
+What this does not prove:
+
+* the buffer a Vulkan program asks for as *host visible* is still served from
+  host memory on purpose: a read of the visible VRAM is write-combined and
+  slow, and `RN_BRIDGE_VRAM_FIRST=1` is the switch that puts those in the
+  visible VRAM instead. What ran here is a request for the VRAM domain with
+  the CPU access required, the shape a program asks for when it wants VRAM
+  that the CPU may also touch;
+* the device-local pool (the VRAM above the window the CPU reaches, 7919 MB)
+  is untouched by this: a request that says `NO_CPU_ACCESS` goes there, and
+  the CPU cannot map it at all;
+* one buffer has to fit in one range of the pool. The allocator of the driver
+  does not split a request, so the largest visible buffer on this card is the
+  201 MiB of the first range, not the 227 MiB of the pool.
+
+The evidence is in `docs/logs/navi33/native-init-095-navi33-visible-vram.json`
+(the telemetry of the boot) and in the test itself
+(`mesa-bridge/test/bridge_test.c`).
+
 ### Why the bridge cannot run yet, and what that says about this rung
 
 The path a Vulkan program takes on this card is the one of M4 and M5: the bridge
@@ -3011,18 +3078,20 @@ of the connections at once. The invalidation of the second memory hub is
 measured as well (the request in the register of the hub, the acknowledge
 with the bit of the VMID, the api status of the frame).
 
-Checkpoint 0.0.95 — the pool of CPU-visible VRAM — has not run on the card
-yet. What is checked offline is the plan (the owners of the window the
-CPU reaches, the gaps between them and the refusals when an owner was
-not measured) and the arithmetic of the sizes, against the owners measured
-in the boot of 2026-11-15.
+Checkpoint 0.0.95 — the pool of CPU-visible VRAM — ran on the card
+(2026-11-15): the pool is there with the two ranges the plan says (201 MiB
+at 0x07ea000 and 25 MiB at 0x0e400000), the bridge takes 64 MB out of it,
+the GPU writes into that buffer and the CPU reads it back through BAR0. What
+is still read from the Linux sources and checked against the shapes of this
+card rather than measured: the graphics path of the queue of the graphics IP
+(the code of the queue is the code of the other card, and gfx11 has no
+separate program registers for a vertex shader, so a draw needs NGG), the
+swap chain, and the presentation.
 
-What is still read from the Linux sources and checked against the shapes
-of this card rather than measured: the graphics path of the queue of the
-graphics IP (the code of the queue is the code of the other card, and
-gfx11 has no separate program registers for a vertex shader, so a draw
-needs NGG), the swap chain, the presentation, and the memory in local
-VRAM.
+The memory in local VRAM is measured in part: the device-local pool hands its
+buffers out and the GPU writes into them (a device-local heap of a Vulkan
+program lands there), but the CPU cannot map that pool, so nothing of it has
+ever been read back.
 
 The graphics queue of checkpoint 0.0.80 has run on the card: the MES mapped
 it, the queue is active, the clear state went out and the three self tests

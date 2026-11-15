@@ -207,6 +207,60 @@ int main(void)
       CHECK(ac_drm_bo_alloc(dev, &huge, &nobo) != 0, "a 3 GB buffer is refused");
    }
 
+   /* The same 64 MB, but asked for in the VRAM domain: the buffer comes out of the pool of visible VRAM of the card (checkpoint 0.0.95), the GPU writes its far end and the
+    * CPU reads it back through the aperture of BAR0. A request for VRAM alone is never served from host memory: the bridge asks the driver for the VRAM and refuses
+    * the allocation when there is none, so the pool of the card has to be big enough. */
+   {
+      struct amdgpu_heap_info vheap;
+      r = ac_drm_query_heap_info(dev, AMDGPU_GEM_DOMAIN_VRAM, AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED, &vheap);
+      CHECK(r == 0 && vheap.heap_size > (64ull << 20), "the heap of the visible vram %d (%llu MB)", r, (unsigned long long)(vheap.heap_size >> 20));
+      const uint64_t visBefore = vheap.heap_usage;
+      struct amdgpu_bo_alloc_request vreq = {.alloc_size = 64ull << 20, .phys_alignment = 4096,
+                                             .preferred_heap = AMDGPU_GEM_DOMAIN_VRAM,
+                                             .flags = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED};
+      ac_drm_bo vbo;
+      r = ac_drm_bo_alloc(dev, &vreq, &vbo);
+      CHECK(r == 0, "a 64 MB buffer in the VRAM domain: %d", r);
+      if (r == 0) {
+         uint32_t vh;
+         r = ac_drm_bo_export(dev, vbo, amdgpu_bo_handle_type_kms, &vh);
+         CHECK(r == 0, "export the buffer of vram %d", r);
+         void *vp = 0;
+         r = ac_drm_bo_cpu_map(dev, vbo, &vp);
+         CHECK(r == 0 && vp, "map the buffer of vram %d", r);
+         volatile uint32_t *vcpu = (volatile uint32_t *)vp;
+         r = ac_drm_query_heap_info(dev, AMDGPU_GEM_DOMAIN_VRAM, AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED, &vheap);
+         CHECK(r == 0 && vheap.heap_usage - visBefore == (64ull << 20), "the pool of visible vram grew by %llu bytes (expect %llu)", (unsigned long long)(vheap.heap_usage - visBefore),
+               (unsigned long long)(64ull << 20));
+         printf("64 MB of visible vram: the pool of the cpu-visible vram is %llu MB, %llu MB of it in use\n", (unsigned long long)(vheap.heap_size >> 20),
+                (unsigned long long)(vheap.heap_usage >> 20));
+         /* the shader stores into the last page of the buffer, the CPU reads it back through BAR0 */
+         uint64_t vva;
+         amdgpu_va_handle vvah;
+         r = ac_drm_va_range_alloc(dev, amdgpu_gpu_va_range_general, 64ull << 20, 2ull << 20, 0, &vva, &vvah, AMDGPU_VA_RANGE_32_BIT);
+         CHECK(r == 0, "va for the 64 MB of vram %d", r);
+         r = ac_drm_bo_va_op_raw(dev, vh, 0, 64ull << 20, vva, AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE, AMDGPU_VA_OP_MAP);
+         CHECK(r == 0, "map the 64 MB of vram %d", r);
+         const uint64_t vfar = (64ull << 20) - 4096;
+         uint32_t vcz;
+         r = ac_drm_cs_ctx_create2(dev, 0, &vcz);
+         uint32_t vn = build_dispatch(code_cpu, code_va, vva + vfar);
+         vcpu[vfar / 4] = 0xDEAD0000u;
+         CHECK(vcpu[vfar / 4] == 0xDEAD0000u, "the cpu writes the last page of the visible vram: 0x%08x", vcpu[vfar / 4]);
+         uint64_t vseq = 0;
+         r = submit(dev, vcz, code_va, vn, 0, 0, &vseq);
+         uint32_t vexpired = 0;
+         if (r == 0)
+            r = ac_drm_cs_query_fence_status(dev, vcz, AMDGPU_HW_IP_COMPUTE, 0, 0, vseq, 2000000000ull, 0, &vexpired);
+         CHECK(r == 0 && vexpired && vcpu[vfar / 4] == 0x600DC0DEu, "the shader stores into the last page of the 64 MB of vram: %d expired %u value 0x%08x", r, vexpired, vcpu[vfar / 4]);
+         printf("64 MB of visible vram at 0x%llx: the shader stored 0x%08x in its last page, the cpu read it back\n", (unsigned long long)vva, vcpu[vfar / 4]);
+         ac_drm_bo_va_op_raw(dev, vh, 0, 64ull << 20, vva, 0, AMDGPU_VA_OP_UNMAP);
+         ac_drm_va_range_free(vvah);
+         ac_drm_cs_ctx_free(dev, vcz);
+         ac_drm_bo_free(dev, vbo);
+      }
+   }
+
    /* a context, a syncobj, a submit with chunks, the fence */
    uint32_t ctx, so;
    r = ac_drm_cs_ctx_create2(dev, 0, &ctx);

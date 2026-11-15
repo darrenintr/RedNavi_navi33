@@ -112,8 +112,16 @@ possible are in [NAVI33_NATIVE_BOOT_LADDER.md](NAVI33_NATIVE_BOOT_LADDER.md).
 
 What is not done on this card: the graphics path (gfx11 has no separate
 program registers for a vertex shader, so a draw needs NGG), the swap chain
-and the presentation, and the memory in local VRAM (every buffer is host
-memory).
+and the presentation.
+
+The memory of the card is there now: a device-local pool of 7919 MB and a
+pool of CPU-visible VRAM of 227 MB, the two ranges of the aperture of BAR0
+that belong to nobody else. The bridge takes 64 MB out of the second one,
+the GPU writes into that buffer and the CPU reads it back through BAR0. What
+a program still does not get is VRAM for its host-visible buffers: the
+bridge serves those from host memory on purpose (a read of the visible VRAM
+is write-combined and slow, and `RN_BRIDGE_VRAM_FIRST=1` is the switch that
+puts them in the visible VRAM instead).
 
 ### First Vulkan compute dispatch, 2026-11-02 (verified on the desktop, 7800 XT)
 
