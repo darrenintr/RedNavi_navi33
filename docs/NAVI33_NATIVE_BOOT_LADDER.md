@@ -2936,6 +2936,62 @@ What this does not do either: it does not handle the fault. The driver has
 no interrupt handler for the protection faults of the second hub; the clear
 is something the ladder asks for, the way it asks for a reset of a queue.
 
+### What the thirty-sixth rnsmu=5 boot showed (0.0.96, 2026-11-15): the fault of the second hub can be cleared, and it comes back with ordinary work
+
+The boot of 0.0.96 (2026-11-15 10:20:06, sha256
+d467a820dd084d283be300fc763fa8a68b03b1cb90f4f13bf99e4aef4f758d63, UUID
+96C8A4D1-591D-3979-8A61-A4346BE718A7) answered the question the rung was
+built for: the fault of the second memory hub can be cleared, and it comes
+back — from ordinary work, not only from a page that is not mapped.
+
+The first thing the boot gives is a clean slate, which no rung before it
+had: the status of the fault of the second hub is zero at the start of the
+boot, because nothing has latched on it yet. The fault of 0.0.93 has been
+on the card since that boot, and every fault after it looked like that one.
+
+The bridge test passes, and after it the status of the fault of the second
+hub is not zero:
+
+    "navi33-mmhub-vm" = {"fault_status"=0x932,"fault_addr_lo"=0x5010,...,
+                          "fault_clears"=0x0,...}
+
+The new command of the user space program asks the driver to clear it
+(`rn_test fault`), and the status and the address go to zero while the
+number of clears goes to one:
+
+    "navi33-mmhub-vm" = {"fault_status"=0x0,"fault_addr_lo"=0x0,...,
+                          "fault_clears"=0x1,...}
+
+And then a plain dispatch brings it back. `rn_test vram` is a compute
+dispatch into a buffer of device-local VRAM, nothing unusual, and after it
+the status is 0x933 at the same address 0x5010.
+
+So the fault of the second hub is provoked by the work itself. That is what
+the ladder could not see before: the latch of 0.0.93 was still on the card,
+so a new fault was indistinguishable from the old one. Now it can be
+cleared, and a fault that comes after a clear is a fault that happened
+after the clear.
+
+What is still not known: what the address 0x5010 is. It is the same address
+as the one of the fault of 0.0.93, and the same status appears in the
+entries of the interrupt ring of the boot of 0.0.80 (0x5010 there is the
+status of the entry, not an address). The fault is now clearable and
+reproducible, which is the position to look at it from.
+
+The rest of the boot is the same as the boot of 0.0.95: the pool of
+CPU-visible VRAM is there with its two ranges (227 MiB), the bridge test
+ends with `PASS` (the 64 MB of visible VRAM among it), `vk_dispatch` passes
+with 1 and 64 groups, and the stress test of the bridge passes in every
+mode (`burst 200`, `barrier 200`, `saturate 100`, `multi 3`).
+
+One thing the boot does not settle: the published control of the context of
+the VMID reads 0x1fffe07 here and 0x1effe07 in the boot of 0.0.95, so bit
+24 differs between the two boots while the driver never writes it, and the
+bit this rung fixed — the write-protection fault of the context, bit 20 —
+is set in both. The published control therefore still does not show what
+the driver wrote, as the section above says; what the write does to the
+hub is not to be read from that register.
+
 ### Why the bridge cannot run yet, and what that says about this rung
 
 The path a Vulkan program takes on this card is the one of M4 and M5: the bridge
@@ -3169,12 +3225,17 @@ buffers out and the GPU writes into them (a device-local heap of a Vulkan
 program lands there), but the CPU cannot map that pool, so nothing of it has
 ever been read back.
 
-Checkpoint 0.0.96 — the protection faults of the second memory hub — has not
-run on the card yet. What is checked offline is the map of the registers (the
-control of the fault of the hub at 0x0688 in the 3.0.2 map and the bit that
-clears it, the shift of the write-protection fault of the context, and the
-fact that the same register is at 0x0708 in the 3.0.0 map of the other card)
-and the arithmetic of the generated header.
+Checkpoint 0.0.96 — the protection faults of the second memory hub — ran on
+the card (2026-11-15): the fault status of the hub can be cleared (0x932 at
+0x5010 to zero, `fault_clears` 1) and a plain dispatch brings it back
+(0x933 at 0x5010), so the fault is reproducible and the diagnosis of the
+faults of the virtual memory starts from a clean slate. What is still read
+from the Linux sources and checked against the shapes of this card rather
+than measured: the map of the registers (the control of the fault of the hub
+at 0x0688 in the 3.0.2 map and the bit that clears it, the shift of the
+write-protection fault of the context, and the fact that the same register is
+at 0x0708 in the 3.0.0 map of the other card) and the arithmetic of the
+generated header.
 
 The graphics queue of checkpoint 0.0.80 has run on the card: the MES mapped
 it, the queue is active, the clear state went out and the three self tests
