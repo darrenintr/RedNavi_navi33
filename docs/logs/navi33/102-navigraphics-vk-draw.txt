@@ -1,0 +1,88 @@
+The graphics path on the RX 7600 (Navi 33), on the build of 0.0.101.
+Boot: 2026-11-15 17:27:20, sha256 5a04d0cbf2120077903345616364399da14e78d3401b29d1f1d5aad8671b072b,
+UUID B44EC82C-01FF-3EA6-8EC2-88B3E613E7C0 (org.rednavi.Navi33P4 0.0.101).
+No change of the driver: this is what the build of 0.0.101 already does.
+
+The loader: build/vulkan-loader-install/lib/libvulkan.1.4.368.dylib
+The driver: build/lnx-ref/mesa-bd830ce/build/src/amd/vulkan/libvulkan_radeon.dylib (RADV with ACO, no LLVM)
+The manifest: build/rn_radv_icd.json
+
+### the read-only probe: what RADV offers on this card
+physical devices: 1 (r 0)
+device: AMD Radeon RX 7600 (RADV NAVI33)
+api 1.4.366  driver 109457507  vendor 0x1002  device 0x7480  type 2
+queue families: 2
+  family 0: flags 0xf  graphics 1 compute 1 transfer 1  queues 1  timestamp bits 64
+  family 1: flags 0xe  graphics 0 compute 1 transfer 1  queues 1  timestamp bits 64
+heap 0: 8351825920 bytes  flags 0x1
+heap 1: 2147483648 bytes  flags 0x0
+heap 2: 238108672 bytes  flags 0x1
+type 0: heap 0  flags 0x1
+type 1: heap 0  flags 0x1
+type 2: heap 1  flags 0x6
+type 3: heap 2  flags 0x7
+type 4: heap 2  flags 0x7
+type 5: heap 1  flags 0xe
+type 6: heap 1  flags 0xe
+type 7: heap 0  flags 0xc1
+type 8: heap 1  flags 0xc6
+type 9: heap 2  flags 0xc7
+type 10: heap 1  flags 0xce
+limits: maxImageDimension2D 16384  maxFramebufferWidth 16384  maxColorAttachments 8  timestampPeriod 10.000000
+
+### the first graphics program: a triangle over the upper-left half of a 256x256 image
+graphics queue family 0 (flags 0xf)
+graphics pipeline compiled
+submitting
+wait for fence: 0
+PASS: 7140 pixels checked, red upper-left half, blue lower-right half (ff0000ff ffff0000)
+
+### the same program, a second time
+graphics queue family 0 (flags 0xf)
+graphics pipeline compiled
+submitting
+wait for fence: 0
+PASS: 7140 pixels checked, red upper-left half, blue lower-right half (ff0000ff ffff0000)
+
+### the same program, a third time
+graphics queue family 0 (flags 0xf)
+graphics pipeline compiled
+submitting
+wait for fence: 0
+PASS: 7140 pixels checked, red upper-left half, blue lower-right half (ff0000ff ffff0000)
+
+### the same picture in a linear image in host-visible memory
+graphics queue family 0 (flags 0xf)
+graphics pipeline compiled
+submitting
+wait for fence: 0
+PASS: 7140 pixels checked, red upper-left half, blue lower-right half (ff0000ff ffff0000)
+
+### the same picture through vkCmdClearColorImage instead of a render pass
+graphics queue family 0 (flags 0xf)
+graphics pipeline compiled
+submitting
+wait for fence: 0
+clear: first pixel 0xffff0000, last 0xffff0000
+PASS: 7140 pixels checked, red upper-left half, blue lower-right half (ffff0000 ffff0000)
+
+### the rest of the boot is the boot of 0.0.101: the bridge and the compute path
+64 MB of visible vram at 0xffff800000200000: the shader stored 0x600dc0de in its last page, the cpu read it back
+dispatch: sequence 3, result 0x600dc0de
+timeline: value 3, point 4 times out
+a command buffer at 0xffff800000001000: -102 (refused)
+PASS
+
+vk_dispatch 1: PASS: 64 values right (v[63] = 196)
+vk_dispatch 64: PASS: 4096 values right (v[4095] = 12292)
+vk_stress burst 200: 200 submits in 0.55 s (365/s); 0 of 12800 values wrong -- RESULT: PASS
+vk_stress barrier 200: single command buffer: 0 of 16384 values wrong; semaphore chain over 4 submits: 0 of 16384 values wrong -- RESULT: PASS
+vk_stress saturate 100: 100 submits, 6400 dispatches in 8.65 s; 0 of 2097152 values wrong -- RESULT: PASS
+vk_stress multi 3: round 1: 24 buffers, 36176 KB, 0 values wrong; round 2: 24 buffers, 41292 KB, 0 values wrong -- RESULT: PASS
+
+### the card after the draws
+navi33-gfx-queue: fault_status 0, fault_lo 0, fault_hi 0, ok 1, hqd_active 1
+navi33-queue-stall: stalls 0, lost 0, mes_resets 0
+navi33-mmhub-vm: fault_status 0x933 at 0x5010 (the fault of the display side, there before the draws)
+navi33-vm: mapped 0 and pool_free 256 after the connections are closed
+

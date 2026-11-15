@@ -3466,6 +3466,9 @@ stress test of the bridge passes in every mode.
 
 ### Why the bridge cannot run yet, and what that says about this rung
 
+(This was written when the bridge had nothing to map. It runs since 0.0.101,
+and the correction is in the section on the first triangle below.)
+
 The path a Vulkan program takes on this card is the one of M4 and M5: the bridge
 asks the driver for a buffer (`RN_UC_BO_CREATE`), for a place to put it
 (`RN_UC_VA_MAP`) and then submits work (`RN_UC_SUBMIT`). On this card the first
@@ -3532,6 +3535,72 @@ delivery waits for the next work. The faults do not touch the result of the
 work: every program that ran got the right answer. The evidence is in
 `docs/logs/navi33/native-init-080-navi33-nogfx.json` and
 `docs/logs/navi33/080-navi33-nogfx-uc-irq.txt`.
+
+### The first triangle on this card (the build of 0.0.101, 2026-11-15): the graphics path runs
+
+The rung that was missing was the graphics path: until now the bridge and RADV
+computed on this card and nothing drew. The question was whether RADV could
+build a draw for a gfx11 card at all. The answer turned out to be that the
+driver was never the problem.
+
+What the sources said before anything was run:
+
+* gfx11 has no separate program registers for a vertex shader, so a draw needs
+  NGG, and NGG cannot be turned off on gfx11.
+* NGG is a userspace artifact. The Linux driver provides nothing NGG-specific
+  for gfx11: there is no NGG buffer, no NGG register and no NGG ioctl in the
+  current amdgpu. The kernel provides the generic graphics queue machinery
+  (the clear state, the MQD, the KIQ packets, the GFXHUB, the
+  per-submission indirect buffer packet with the VMID), and the NGG program
+  itself is built by the ACO backend in user space and put into the command
+  buffer by RADV.
+* So the driver needs no graphics registers of its own: RADV writes the whole
+  gfx11 state into the command buffer (the NGG program registers, the GE
+  state, the depth state, the draw packets), and the driver only has to put
+  that buffer on the graphics ring.
+* The one buffer NGG needs that the kernel does not provide, the attribute
+  ring, is a buffer of the user space: RADV allocates it in the local VRAM
+  and programs it itself.
+
+What the card said (the build of 0.0.101, the boot of 2026-11-15 17:27:20,
+sha256 5a04d0cbf2120077903345616364399da14e78d3401b29d1f1d5aad8671b072b,
+UUID B44EC82C-01FF-3EA6-8EC2-88B3E613E7C0, the same boot as the rung above):
+
+* RADV offered two queue families: family 0 with the flags
+  GRAPHICS|COMPUTE|TRANSFER|SPARSE (0xf) and family 1 with
+  COMPUTE|TRANSFER|SPARSE (0xe). The device is the RX 7600 (RADV NAVI33,
+  device id 0x7480), with the 8.3 GB of the local VRAM, the 2 GB of the GTT
+  and the 227 MiB of the CPU-visible VRAM as its heaps.
+* The first graphics program (`mesa-bridge/test/vk_draw.c`: a triangle over the
+  upper-left half of a 256x256 image) passed three times in a row. The
+  pipeline compiled, the submission was taken, the fence was signalled and
+  all 7140 checked pixels had the right colour (the red triangle over the
+  blue half).
+* The same program passed in its two other modes: the image in linear tiling
+  in host-visible memory, and the same picture through `vkCmdClearColorImage`
+  instead of a render pass.
+* The draw ran in the address space of the connection: the graphics
+  submission carries the VMID of the connection (VMID 1) in the indirect
+  buffer packet, and the command buffer is checked in the tree of that VMID,
+  so the tree of 0.0.88 was walked by the hardware for the first time.
+* The card was not disturbed by it: the graphics queue reported no fault
+  (`fault_status` 0 in `navi33-gfx-queue`), the queue stalled 0 times, and
+  the only fault of the second memory hub was the one of the display side
+  that was there before (0x933 at 0x5010).
+
+A reading that was wrong, and why it was wrong. The bridge answers the query
+for the graphics IP with the value of the compute IP and with no rings,
+because the kext of the other card has no graphics queue. That branch is
+only taken when the answer of the driver has no IP discovery version, and
+the answer of this card has one (0x000b0002, GC 11.0.2, the same value as
+Mesa's own table for the Navi 33), so the bridge passes the answer of the
+card through and RADV sees the graphics IP of the card. The comment in the
+bridge is about the other card and was read as if it were about this one.
+
+What is still not here: the swap chain and the presentation. They need the
+framebuffer kext, which is not on this machine (only the probe kext
+`org.rednavi.Navi33P4` is loaded), and the display engine of this card is not
+the one of the other card.
 
 ## What checkpoint 5 does, in order
 
@@ -3711,10 +3780,10 @@ Checkpoint 0.0.95 — the pool of CPU-visible VRAM — ran on the card
 at 0x07ea000 and 25 MiB at 0x0e400000), the bridge takes 64 MB out of it,
 the GPU writes into that buffer and the CPU reads it back through BAR0. What
 is still read from the Linux sources and checked against the shapes of this
-card rather than measured: the graphics path of the queue of the graphics IP
-(the code of the queue is the code of the other card, and gfx11 has no
-separate program registers for a vertex shader, so a draw needs NGG), the
-swap chain, and the presentation.
+card rather than measured: the swap chain and the presentation. The graphics
+path of the queue of the graphics IP has run since, on the build of 0.0.101:
+a draw with NGG was measured on the card (see the section on the first
+triangle below).
 
 The memory in local VRAM is measured in part: the device-local pool hands its
 buffers out and the GPU writes into them (a device-local heap of a Vulkan
@@ -3809,9 +3878,9 @@ it.
 
 The graphics queue of checkpoint 0.0.80 has run on the card: the MES mapped
 it, the queue is active, the clear state went out and the three self tests
-passed. What has not run is a draw: the queue carries no command buffer, no
-shader and no context but the diagnostic one, and nothing is scanned out of
-it.
+passed. A draw has run on it as well since, on the build of 0.0.101
+(2026-11-15): the queue carries the command buffer, the shader and the
+context of a real draw, and nothing is scanned out of it yet.
 
 The faults of the virtual memory (`UTCL2_FAULT`) are still not explained:
 four of them in 0.0.79 and eighteen in 0.0.80, with the same status and a
