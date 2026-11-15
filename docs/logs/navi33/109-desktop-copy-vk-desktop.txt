@@ -1,0 +1,7 @@
+the desktop of the system: 1920x1080, pitch 7680 bytes, 8294400 bytes
+the surface of the system and the two surfaces of the driver imported as buffers
+719 frames in 12.01 s = 59.87 fps; the wait for the flip 15.56 ms on average, 15.97 ms at the most, 0 flips not done within 50 ms
+the picture of the system: 0x298b3b944866f465 before, 0x3454cefe3d6d201e now; it changed while the program ran: yes
+the picture in the surface of the display: 356 of 518400 sampled pixels are not the picture of the system (0.069%)
+the display scans the surface of the system again
+PASS
