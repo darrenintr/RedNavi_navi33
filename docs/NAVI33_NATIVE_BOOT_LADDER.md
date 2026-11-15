@@ -3044,6 +3044,28 @@ programs it (`gfx11.cpp`) and the identity aperture is disabled the way
 Linux disables it, so what is left to look at is the address the display
 engine is given and the region it lives in.
 
+What the experiments on the boot of 0.0.96 say about when it happens:
+
+* it does not happen while the machine is idle: the fault is cleared and the
+  machine is left alone for ninety seconds, and the status stays zero.
+* it does not happen when a buffer of host memory is made and freed without
+  any work on the GPU (a program that opens a connection, allocates a 4 MB
+  buffer, frees it and closes again). The GART pages are unmapped and the
+  TLB of the hub is invalidated in that case, and the fault does not come.
+* it does not happen when a dispatch writes into a buffer of device-local
+  VRAM (`rn_test vram`).
+* it came once with the smallest program of the driver (`rn_test`, the
+  dispatch into the buffer of the connection and the wait for its fence),
+  and once at the end of a run of the bridge test — after its last step, so
+  after the program had read the fault for the last time.
+
+So it is a rare event of the display side, not something a program of the
+GPU VM does. The address of the console is the one macOS gave (XNU's
+console, `PE_current_console`, at the start of BAR0), and the pool of
+CPU-visible VRAM (0.0.95) starts above it, so the read is not into a
+buffer of the pool. What is left to look at is the address the display
+engine is given and the region it lives in.
+
 ### What 0.0.97 does about it: the pages of the GART window come back
 
 The GART window of this card is 512 MB, 131072 pages of 4 KB, and a buffer
