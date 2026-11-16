@@ -146,7 +146,18 @@ static rn_vk *rn_vk_shared(void) {
 }
 
 // YES when this process is let in and RADV opens. A process that is not let in gets no device at all: with the native path a client sees an accelerator it cannot make a command queue on (WindowServer aborts and restarts forever).
-BOOL rn_compute_usable(void) { return rn_gate() && rn_vk_shared() != NULL; }
+BOOL rn_compute_usable(void) {
+    if (!rn_gate()) return NO;
+    if (!rn_vk_shared()) return NO;
+    // The translator is what turns the shader of a Metal library into SPIR-V, and every pipeline of a library goes through it. Without it a client that draws (the compositor of the
+    // window server) gets a device whose every pipeline fails: no device at all is the better answer, because then the client falls back to the software path. The test path
+    // (RN_METAL_COMPUTE) hands the SPIR-V in itself and does not need the translator.
+    if (getenv("RN_METAL_COMPUTE") == NULL && !rn_air_available(NULL)) {
+        rn_log("there is no AIR translator: no device for a client that draws");
+        return NO;
+    }
+    return YES;
+}
 
 #pragma clang diagnostic ignored "-Wprotocol"
 #pragma clang diagnostic ignored "-Wincomplete-implementation"

@@ -209,10 +209,15 @@ navi33-p4: $(P4KEXT)
 
 # The Metal plug-in stub (user space, docs/M6_ACCELERATOR_STUDY.md) and the program that makes Metal load it.
 MTLBUNDLE := $(OUT)/RedNaviMTLDriver.bundle
+# The RADV ICD the plug-in opens is built with Mesa (mesa-bridge/README.md), not here. A copy of it goes into the bundle, because the window server may only map
+# executable code under /Library/GPUBundles (System/Library/Sandbox/Profiles/com.apple.WindowServer.sb): the shared folder /Library/Application Support is readable
+# but not mappable, so the plug-in found no RADV there and the window server got no Metal device at all.
+RN_RADV_DYLIB ?= $(OUT)/vk/libvulkan_radeon.dylib
 $(MTLBUNDLE): RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c $(wildcard RedNaviMTL/*.h) RedNaviMTL/Info.plist
 	@mkdir -p $(MTLBUNDLE)/Contents/MacOS
 	clang -bundle -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -I/opt/local/include -Ibuild/toolchain/vulkan-headers/include -framework Foundation -framework Metal -framework IOKit RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c -framework IOSurface -framework ImageIO -framework CoreGraphics -o $(MTLBUNDLE)/Contents/MacOS/RedNaviMTLDriver
 	cp RedNaviMTL/Info.plist $(MTLBUNDLE)/Contents/Info.plist
+	@if [ -f $(RN_RADV_DYLIB) ]; then mkdir -p $(MTLBUNDLE)/Contents/Resources/vk; cp $(RN_RADV_DYLIB) $(MTLBUNDLE)/Contents/Resources/vk/libvulkan_radeon.dylib; $(call SIGN,$(MTLBUNDLE)/Contents/Resources/vk/libvulkan_radeon.dylib); else echo "no RADV at $(RN_RADV_DYLIB): the bundle gets no ICD"; fi
 	xattr -cr $(MTLBUNDLE)
 	$(call SIGN,$(MTLBUNDLE))
 	@echo "built $(MTLBUNDLE)"

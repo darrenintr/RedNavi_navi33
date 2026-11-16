@@ -146,6 +146,14 @@ static void cache_store(const char *cdir, uint64_t key, const rn_air_kernel_info
     if (ok) rename(tmp, path); else unlink(tmp);
 }
 
+// Whether the translator is there. The library is loaded once and kept: a device that cannot turn a shader into SPIR-V is of no use to a client that draws, and such a client
+// gets a black screen instead of the software path, so the plug-in asks this before it hands out a device.
+int rn_air_available(const char *dir) {
+    if (g_translate) return 1;
+    char err[200] = "";
+    return load(dir, err, sizeof(err)) == 0;
+}
+
 int rn_air_translate_stage(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
     return rn_air_translate_stage_fc(dir, stage, bitcode, bytes, entry, NULL, 0, info, spirv, spirv_bytes, err, errlen);
 }
