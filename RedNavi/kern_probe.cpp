@@ -3811,8 +3811,9 @@ public:
                 o->vmid = static_cast<uint32_t>(vmid);
                 o->va_map_limit = kMaxMaps;
                 o->gfx_queue = gpuOwner->gfxQueueOk ? 1 : 0;
-                if (gpuOwner->fbReady) { o->fb_width = gpuOwner->selMode.hactive; o->fb_height = gpuOwner->selMode.vactive; o->fb_pitch = gpuOwner->selPitch * 4; o->fb_surfaces = gpuOwner->scanoutSurfaces(); }
-                else if (gpuOwner->liveScanoutEnabled && gpuOwner->liveSurface.valid) {
+                if (gpuOwner->navi33Card && gpuOwner->liveSurface.valid) {
+                    // Navi 33: the geometry is the one the display engine was read to have (checkpoint 0.0.113). The mode of the
+                    // Navi 32 path (selMode) is empty on this card, and the stride of a surface is built from it.
                     // The surface the display scans out now (checkpoint 0.0.105). The system draws its own picture into it, so a program that
                     // writes into it paints over the desktop, and the system paints over the program.
                     o->fb_width = gpuOwner->liveSurface.width; o->fb_height = gpuOwner->liveSurface.height;
@@ -3821,6 +3822,7 @@ public:
                     o->fb_pitch = gpuOwner->liveSurface.pitchBytes;
                     o->fb_surfaces = 1 + gpuOwner->navi33Scan.ownCount;
                 }
+                else if (gpuOwner->fbReady) { o->fb_width = gpuOwner->selMode.hactive; o->fb_height = gpuOwner->selMode.vactive; o->fb_pitch = gpuOwner->selPitch * 4; o->fb_surfaces = gpuOwner->scanoutSurfaces(); }
                 o->vram_bytes = gpuOwner->devPool.totalPages * 4096; o->vram_free = gpuOwner->devPool.freePages * 4096;
                 o->vram_vis_bytes = gpuOwner->visPool.totalPages * 4096; o->vram_vis_free = gpuOwner->visPool.freePages * 4096;
                 rc = kIOReturnSuccess;
@@ -5222,7 +5224,10 @@ uint64_t RedNaviProbe::scanoutStride() const {
     return ((static_cast<uint64_t>(selPitch) * 4 * selMode.vactive) + 0xFFFFFull) & ~0xFFFFFull;
 }
 uint32_t RedNaviProbe::scanoutSurfaces() const {
-    const uint64_t n = 0x02200000ull / scanoutStride();
+    const uint64_t stride = scanoutStride();
+    if (!stride) return 0;              // the geometry of the mode is not known: no surface to offer (a division by zero here
+                                        // took the kernel down on this card, where selMode is empty: see the info path above)
+    const uint64_t n = 0x02200000ull / stride;
     return n > 3 ? 3 : static_cast<uint32_t>(n);
 }
 
