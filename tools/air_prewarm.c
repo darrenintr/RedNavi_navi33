@@ -49,7 +49,7 @@ int main(int argc, char **argv) {
         else { failed++; printf("  %s: %s\n", fn[i].name, err); }
     }
     printf("translated %u, failed %u, cache %s\n", ok, failed, cache);
-    if (ok) {
+    if (ok && !failed) {
         char path[1200];
         snprintf(path, sizeof(path), "%s/ready", cache);
         FILE *m = fopen(path, "w");

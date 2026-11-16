@@ -170,7 +170,7 @@ static void cache_store(const char *cdir, uint64_t key, const rn_air_kernel_info
     char path[1200], tmp[1260];
     snprintf(path, sizeof(path), "%s/%016llx.spv", cdir, (unsigned long long)key);
     snprintf(tmp, sizeof(tmp), "%s.%d.%p", path, (int)getpid(), (void *)&path);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);   // the window server reads the cache of another user
     if (fd < 0) return;
     rn_cache_head h = {RN_CACHE_MAGIC, (uint32_t)sizeof(*info), spirv_bytes, key};
     int ok = write(fd, &h, sizeof(h)) == (ssize_t)sizeof(h) && write(fd, info, sizeof(*info)) == (ssize_t)sizeof(*info) && write(fd, spirv, spirv_bytes) == (ssize_t)spirv_bytes;
