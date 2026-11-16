@@ -4473,6 +4473,16 @@ path. Whether the translation can be done outside the window server (the
 cache of `rn_air.c` is per user, and the window server is a user of its
 own) is the next question.
 
+**The reverter works.** The script that puts the switches of CoreDisplay
+back is run by launchd as root
+(`/Library/LaunchDaemons/com.rednavi.coredisplay-revert.plist`, every
+five seconds) and it waits for the flag file the watchdog leaves
+(`/Users/Shared/rednavi-cd-revert`). Tested on 2026-11-16 at 19:18: the
+flag was there, nine seconds later the five switches were false, the flag
+was gone and the log of the daemon had the line. So a window server that
+keeps crashing is stopped by the machine itself and not by the watchdog
+of the kernel.
+
 **The metallib of the compositor holds nothing else.** The `default.metallib`
 of QuartzCore (60 MB) is a Mach-O fat file with 13 slices: one for x86_64
 with an MTLB of 161 functions in LLVM bitcode (the AIR, the one the plug-in
