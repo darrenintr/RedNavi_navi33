@@ -4483,6 +4483,18 @@ translated and the translator cannot be left out. The tool that reads this
 is `tools/rn_metallib_slices.py` (the header of the fat file is big-endian,
 the MTLB inside it is not).
 
+**How the translator is checked without a compiler.** The harness has the
+case `RN_AIR_TEST`: it loads a metallib through the official API
+(`newLibraryWithData:`, `newFunctionWithName:`,
+`newComputePipelineStateWithFunction:`) and builds a pipeline from one of
+its kernels. The metallib of the compositor itself is the one to use
+(QuartzCore's `default.metallib`: 161 functions, 41 vertex, 102 fragment
+and 18 kernel, the kernels among them `tile_downsample_1` to
+`tile_downsample_8`, `compute_apl`, `rgb_to_420f`), because this
+machine has no compiler for Metal (no `xcrun metal`, only the command
+line tools). So the check needs no metallib of our own: a pipeline from one
+of those kernels says whether the translation worked.
+
 **The switches of CoreDisplay** belong in the domain of any user
 (`/Library/Preferences/com.apple.CoreDisplay.plist`), because the window
 server runs as `_windowserver` and does not read the domain of the console
