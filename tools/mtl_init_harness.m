@@ -15,6 +15,9 @@
 #include "../mesa-bridge/test/vk_copy2_spv.h"
 #include <signal.h>
 #include <execinfo.h>
+#include <sys/mman.h>
+#include <errno.h>
+#include <mach/vm_region.h>
 #include <sys/ucontext.h>
 #include <stdio.h>
 #include <string.h>
@@ -389,6 +392,81 @@ int main(int argc, char **argv) {
                 IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
                 printf("texture -> IOSurface texture: %d bytes wrong\n", bad); fails += bad != 0;
                 printf("blit encoder through Metal on RADV: %s\n", fails ? "FAILED" : "all checks passed");
+                return fails ? 1 : 0;
+            }
+            if (getenv("RN_NOCOPY_TEST")) {
+                // A buffer made over the caller's memory (newBufferWithBytesNoCopy): the plug-in copies what the caller wrote into it before a command buffer runs, and what the
+                // GPU wrote comes back after it. The caller may give the memory up before the buffer is gone (the window server's compositor does that with the client storage
+                // of an image), and the copy of memory that is not there any more took the window server down on the RX 7800 XT. Three cases: the memory is there (the bytes of
+                // the caller must arrive), the memory is there but cannot be read (the caller protected it against every access), and the memory is a hole (the caller unmapped
+                // it). In the last two the copy must be skipped and the process must stay alive.
+                id<MTLDevice> d = (id<MTLDevice>)r;
+                id<MTLCommandQueue> q = [d newCommandQueue];
+                const size_t len = 4096;
+                int fails = 0;
+                #define CHECK(cond, ...) do { if (!(cond)) { printf("  FAIL: " __VA_ARGS__); printf("\n"); fails++; } } while (0)
+                // 1. the memory is there: the bytes of the caller must arrive in the buffer of the plug-in
+                {
+                    void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                    if (p == MAP_FAILED) { printf("mmap failed\n"); return 110; }
+                    for (size_t i = 0; i < len; i++) ((uint8_t *)p)[i] = (uint8_t)(i * 7 + 3);
+                    id<MTLBuffer> b = [d newBufferWithBytesNoCopy:p length:len options:0 deallocator:^(void *mem, NSUInteger n) { munmap(mem, n); }];
+                    id<MTLBuffer> out = [d newBufferWithLength:len options:MTLResourceStorageModeShared];
+                    if (!b || !out) { printf("no buffer\n"); return 111; }
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+                    [be copyFromBuffer:b sourceOffset:0 toBuffer:out destinationOffset:0 size:len];
+                    [be endEncoding];
+                    [cb commit]; [cb waitUntilCompleted];
+                    const uint8_t *o = out.contents;
+                    int bad = 0;
+                    for (size_t i = 0; i < len; i++) if (o[i] != (uint8_t)(i * 7 + 3)) bad++;
+                    printf("the memory of the caller is there: status %ld, %d of %zu bytes wrong\n", (long)cb.status, bad, len);
+                    CHECK(bad == 0, "the bytes of the caller did not arrive in the buffer of the plug-in");
+                    CHECK(cb.status == MTLCommandBufferStatusCompleted, "the command buffer did not finish");
+                    b = nil;
+                    @autoreleasepool { }
+                    printf("the buffer is gone: the deallocator of the caller unmapped the memory\n");
+                }
+                // 2. the memory is there but cannot be read: the caller protected it against every access, and a copy of it would take the process down
+                {
+                    void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                    if (p == MAP_FAILED) { printf("mmap failed\n"); return 112; }
+                    id<MTLBuffer> b = [d newBufferWithBytesNoCopy:p length:len options:0 deallocator:^(void *mem, NSUInteger n) { munmap(mem, n); }];
+                    if (!b) { printf("no buffer\n"); return 113; }
+                    mprotect(p, len, PROT_NONE);
+                    id<MTLBuffer> out = [d newBufferWithLength:len options:MTLResourceStorageModeShared];
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+                    [be copyFromBuffer:b sourceOffset:0 toBuffer:out destinationOffset:0 size:len];
+                    [be endEncoding];
+                    [cb commit]; [cb waitUntilCompleted];
+                    printf("the memory of the caller cannot be read: status %ld, error %s\n", (long)cb.status, cb.error ? cb.error.localizedDescription.UTF8String : "none");
+                    CHECK(cb.status == MTLCommandBufferStatusCompleted, "the command buffer did not finish");
+                    b = nil;
+                    @autoreleasepool { }
+                }
+                // 3. the memory is a hole: the caller unmapped it, and the page above it is a guard, so that the hole cannot be given to somebody else
+                {
+                    void *p = mmap(NULL, len * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                    if (p == MAP_FAILED) { printf("mmap failed\n"); return 114; }
+                    void *guard = (uint8_t *)p + len;
+                    id<MTLBuffer> out = [d newBufferWithLength:len options:MTLResourceStorageModeShared];       // before the hole: an allocation of the same size would take it
+                    id<MTLBuffer> b = [d newBufferWithBytesNoCopy:p length:len options:0 deallocator:^(void *mem, NSUInteger n) { munmap(mem, n); }];
+                    if (!b) { printf("no buffer\n"); return 115; }
+                    munmap(p, len);
+                    mprotect(guard, len, PROT_NONE);
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+                    [be copyFromBuffer:b sourceOffset:0 toBuffer:out destinationOffset:0 size:len];
+                    [be endEncoding];
+                    [cb commit]; [cb waitUntilCompleted];
+                    printf("the memory of the caller is a hole: status %ld, error %s\n", (long)cb.status, cb.error ? cb.error.localizedDescription.UTF8String : "none");
+                    CHECK(cb.status == MTLCommandBufferStatusCompleted, "the command buffer did not finish");
+                    b = nil;
+                    @autoreleasepool { }
+                }
+                printf("the buffers over the caller's memory through Metal on RADV: %s\n", fails ? "FAILED" : "all checks passed");
                 return fails ? 1 : 0;
             }
             if (getenv("RN_RASTER_TEST")) {

@@ -9,7 +9,10 @@
 // Private entry for the shader bypass (until the AIR to SPIR-V translator exists): -[RedNaviMTLDevice rn_newComputePipelineWithSPIRV:bufferCount:pushBytes:] returns an
 // id<MTLComputePipelineState> built from raw SPIR-V (entry point "main"). Buffers are bound at indices 0..bufferCount-1 with -setBuffer:offset:atIndex: (offset must be 0),
 // -setBytes:length:atIndex: with an index >= bufferCount fills the push constants.
+#include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/mach_vm.h>
+#include <mach/vm_region.h>
 #include <os/lock.h>
 #import <Foundation/Foundation.h>
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"   // protocol methods newer than the deployment target are answered when Metal asks
@@ -55,6 +58,35 @@ static BOOL rn_gate(void) {
 }
 
 static _Atomic long g_tex_live, g_tex_made; static _Atomic unsigned long g_tex_bytes;      // live textures and their bytes (the host copy and the image each take that much), for the log
+static _Atomic long g_nocopy_copied, g_nocopy_gone, g_nocopy_ro, g_clientgone;   // the copies of the caller's memory that were made, the ones that were not (the memory was gone), and the ones that could not be written back
+
+// Is the memory of the caller still there? A buffer or a texture made over the caller's memory keeps a pointer to it, and the caller may free it before the object is gone: the
+// window server's compositor does that with the client storage of an image, and the copy of that memory took the window server down on the RX 7800 XT (a SIGSEGV and a SIGBUS in
+// the copy, docs/M6_DISPLAY_ACCEL.md). The copy is made only into memory that is still mapped, and the range is walked region by region: a range that is only half there is
+// not there.
+static bool rn_range_live(const void *addr, size_t len, bool needWrite) {
+    if (!addr || !len) return false;
+    mach_vm_address_t a = (mach_vm_address_t)addr;
+    mach_vm_size_t left = len;
+    while (left) {
+        mach_vm_address_t start = a;
+        mach_vm_size_t size = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t name = MACH_PORT_NULL;
+        if (mach_vm_region(mach_task_self(), &start, &size, (vm_region_flavor_t)VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &name) != KERN_SUCCESS) return false;
+        // The kernel answers with the region that holds the address, and with the next one when the address is in a hole between two regions: the address must lie inside
+        // the region it answered with, or there is nothing there.
+        if (start > a) return false;
+        if (!(info.protection & VM_PROT_READ)) return false;
+        if (needWrite && !(info.protection & VM_PROT_WRITE)) return false;
+        mach_vm_size_t covered = size - (a - start);
+        if (covered > left) covered = left;
+        a += covered;
+        left -= covered;
+    }
+    return true;
+}
 
 // Diagnosis of leaks (2026-11-07: `leaks WindowServer` found thousands of buffers and textures nobody references): every buffer and texture notes where it was created (a short call stack,
 // hashed), the log of the commit statistics lists the creation sites with the most objects still alive. Costs one backtrace per object; RN_SITES=0 in the environment turns it off.
@@ -129,10 +161,12 @@ BOOL rn_compute_usable(void) { return rn_gate() && rn_vk_shared() != NULL; }
     NSUInteger options;
     NSString *label_;
     void *userPtr;                                   // newBufferWithBytesNoCopy: the caller's memory, copied in before and out after each command buffer
+    BOOL userGone;                                   // the caller's memory is not there any more: nothing is copied into or out of it
     uint64_t site_;
     void (^userDealloc)(void *, NSUInteger);
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)d length:(NSUInteger)l options:(NSUInteger)o;
+- (void)markCallerMemoryGone;
 @end
 
 @implementation RedNaviMTLBuffer
@@ -156,10 +190,31 @@ BOOL rn_compute_usable(void) { return rn_gate() && rn_vk_shared() != NULL; }
     if (b) rn_vk_buffer_destroy(rn_vk_shared(), b);
 }
 + (NSHashTable *)noCopyBuffers { static NSHashTable *t; static dispatch_once_t o; dispatch_once(&o, ^{ t = [NSHashTable weakObjectsHashTable]; }); return t; }
-// The buffers made over the caller's memory: what the caller wrote goes into the RADV buffer before a command buffer runs, what the GPU wrote comes back after it.
-+ (void)syncNoCopyIn:(BOOL)in {
-    NSArray *all; @synchronized([RedNaviMTLBuffer class]) { all = [[RedNaviMTLBuffer noCopyBuffers] allObjects]; }
-    for (RedNaviMTLBuffer *x in all) { if (!x->userPtr || !x->b) continue; if (in) memcpy(rn_vk_buffer_contents(x->b), x->userPtr, x->len); else memcpy(x->userPtr, rn_vk_buffer_contents(x->b), x->len); }
+// The caller's memory of this buffer is gone: it is not copied into or out of any more, and the deallocator does not run on it (the memory may have been freed already, and a
+// second free would take the process down with it).
+- (void)markCallerMemoryGone {
+    if (userGone) return;
+    userGone = YES;
+    atomic_fetch_add(&g_nocopy_gone, 1);
+    rn_log("buffer over the caller's memory at %p (%lu bytes): the memory is not there any more, the copy is skipped", userPtr, (unsigned long)len);
+    @synchronized([RedNaviMTLBuffer class]) { [[RedNaviMTLBuffer noCopyBuffers] removeObject:self]; }
+    userPtr = NULL;
+    userDealloc = nil;
+}
+// The buffers made over the caller's memory: what the caller wrote goes into the RADV buffer before a command buffer runs, what the GPU wrote comes back after it. Only the
+// buffers the command buffer itself uses are copied: a buffer of another command buffer may be gone already, and the copy of it would take the process down.
++ (void)syncNoCopyIn:(BOOL)in forBuffers:(NSSet *)bufs {
+    for (RedNaviMTLBuffer *x in bufs) {
+        if (!x->userPtr || !x->b || x->userGone) continue;
+        if (!rn_range_live(x->userPtr, x->len, !in)) {
+            // The memory is not there any more, or it cannot be written: the first is the end of the buffer, the second only costs the result of the GPU, which stays in our copy.
+            if (in || !rn_range_live(x->userPtr, x->len, false)) { [x markCallerMemoryGone]; continue; }
+            atomic_fetch_add(&g_nocopy_ro, 1);
+            continue;
+        }
+        if (in) memcpy(rn_vk_buffer_contents(x->b), x->userPtr, x->len); else memcpy(x->userPtr, rn_vk_buffer_contents(x->b), x->len);
+        atomic_fetch_add(&g_nocopy_copied, 1);
+    }
 }
 - (void *)contents { return userPtr ? userPtr : rn_vk_buffer_contents(b); }
 - (NSUInteger)length { return len; }
@@ -316,6 +371,17 @@ static int rn_vk_format_of(MTLPixelFormat pf) {
 - (void)syncFromBuffer {
     if (!srcBuf && !srcRaw) return;
     const uint8_t *src = srcBuf ? (const uint8_t *)[(id<MTLBuffer>)srcBuf contents] + srcOff : srcRaw;
+    const size_t need = (h ? (h - 1) * srcBpr : 0) + w * texel;
+    if (!rn_range_live(src, need, false)) {
+        // The memory of the caller is not there any more: the image keeps what it had. A texture over the caller's own memory is of no use any more.
+        if (srcRaw) {
+            atomic_fetch_add(&g_clientgone, 1);
+            rn_log("texture over the caller's memory at %p (%lux%lu): the memory is not there any more, the copy is skipped", srcBase, (unsigned long)w, (unsigned long)h);
+            srcRaw = NULL;
+            srcDealloc = nil;       // the deallocator does not run on memory that may have been freed already
+        }
+        return;
+    }
     uint8_t *dst = rn_vk_image_staging(img);
     for (NSUInteger y = 0; y < h; y++) memcpy(dst + y * w * texel, src + y * srcBpr, w * texel);
     rn_vk_image_host_wrote(img);
@@ -862,6 +928,7 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
 - (void)runRenderPass:(RNRenderPass *)rp;
 - (void)fail:(NSString *)why;
 - (void)commitBody;
+- (NSSet *)noCopyBuffersUsed;
 @end
 
 @implementation RedNaviMTLComputeCommandEncoder
@@ -1219,7 +1286,7 @@ static void rn_commit_stats(uint64_t ticks) {
     const uint64_t now = mach_absolute_time();
     if (!since) since = now;
     if ((now - since) * tb.numer / tb.denom > 5000000000ull) {
-        rn_log("commit: %llu command buffers in 5 s, %.2f ms each on average, %.2f ms at worst; textures alive %ld (%lu MB), made so far %ld", count, (double)sum * tb.numer / tb.denom / 1e6 / count, (double)worst * tb.numer / tb.denom / 1e6, (long)g_tex_live, (unsigned long)g_tex_bytes >> 20, (long)g_tex_made);
+        rn_log("commit: %llu command buffers in 5 s, %.2f ms each on average, %.2f ms at worst; textures alive %ld (%lu MB), made so far %ld; copies of the caller's memory %ld, gone %ld, read-only %ld, textures gone %ld", count, (double)sum * tb.numer / tb.denom / 1e6 / count, (double)worst * tb.numer / tb.denom / 1e6, (long)g_tex_live, (unsigned long)g_tex_bytes >> 20, (long)g_tex_made, (long)g_nocopy_copied, (long)g_nocopy_gone, (long)g_nocopy_ro, (long)g_clientgone);
         sum = worst = count = 0; since = now;
         rn_sites_report();
     }
@@ -1417,6 +1484,26 @@ static void rn_trace_dump(RedNaviMTLTexture *t, unsigned draws) {
     err = [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey: why}];
     st = MTLCommandBufferStatusError;
 }
+// The buffers over the caller's memory that this command buffer uses: the ones bound in the dispatches and in the draws, and the ones a blit copies. A buffer that is not in
+// this set is not copied at all: the copy of a buffer of another command buffer may be the copy of memory that is gone.
+- (NSSet *)noCopyBuffersUsed {
+    NSMutableSet *out = [NSMutableSet set];
+    for (id rec in records) {
+        if ([rec isKindOfClass:[RNEventOp class]]) continue;                 // no resources
+        if ([rec isKindOfClass:[RNRenderPass class]]) {
+            RNRenderPass *rp = rec;
+            for (RNDraw *dw in rp->draws) for (int s = 0; s < 2; s++) for (int i = 0; i < 16; i++) if (dw->bufs[s][i]) [out addObject:dw->bufs[s][i]];
+        } else if ([rec isKindOfClass:[RNBlit class]]) {
+            RNBlit *bl = rec;
+            if (bl->sb) [out addObject:bl->sb];
+            if (bl->db) [out addObject:bl->db];
+        } else if ([rec isKindOfClass:[RNDispatch class]]) {
+            RNDispatch *d = rec;
+            for (int i = 0; i < 16; i++) if (d->bufs[i]) [out addObject:d->bufs[i]];
+        }
+    }
+    return out;
+}
 // The first version runs the recorded dispatches synchronously on the calling thread.
 - (void)commit {
     const uint64_t t0 = mach_absolute_time();
@@ -1491,7 +1578,8 @@ static void rn_trace_dump(RedNaviMTLTexture *t, unsigned draws) {
                 rn_log("  commit start: buffer %p offset %lu: %s", dw->bufs[0][1], (unsigned long)dw->offs[0][1], hx);
             }
         }
-    [RedNaviMTLBuffer syncNoCopyIn:YES];
+    NSSet *noCopy = [self noCopyBuffersUsed];       // the buffers over the caller's memory that this command buffer uses: only those are copied
+    [RedNaviMTLBuffer syncNoCopyIn:YES forBuffers:noCopy];
     for (id rec in records) {
         if (st == MTLCommandBufferStatusError) break;
         if ([rec isKindOfClass:[RNRenderPass class]]) { [self runRenderPass:rec]; continue; }
@@ -1523,7 +1611,7 @@ static void rn_trace_dump(RedNaviMTLTexture *t, unsigned draws) {
         if (stat("/Users/Shared/rednavi-trace", &tst2) == 0)
             for (id rec in records) if ([rec isKindOfClass:[RNRenderPass class]]) { RNRenderPass *rp = rec; if (rp->nt && rp->tex[0]) rn_trace_dump(rp->tex[0], (unsigned)rp->draws.count); }
     }
-    [RedNaviMTLBuffer syncNoCopyIn:NO];
+    [RedNaviMTLBuffer syncNoCopyIn:NO forBuffers:noCopy];
     if (st != MTLCommandBufferStatusError) st = MTLCommandBufferStatusCompleted;
     for (MTLCommandBufferHandler h in completed) h((id)self);
     for (id<MTLDrawable> dr in presents) [dr present];
