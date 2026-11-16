@@ -4409,6 +4409,86 @@ plug-in is not installed, and that is the next rung), and the pipe of the
 accelerator is the one of the family, whose transaction refuses. The log of
 the boot is in `docs/logs/navi33/117-framebuffer-slot.txt`.
 
+### The plug-in in the window server, and the copy of the caller's memory (0.0.118, 2026-11-16)
+
+Checkpoint 0.0.117 left the Metal plug-in to be installed and free of its
+crash. The crash came first, the rest of the rung came with it.
+
+**The crash of the window server.** On the 7800 XT the window server died
+a few seconds after the first movement of the mouse: `memmove` in
+`+[RedNaviMTLBuffer syncNoCopyIn:]`, called from `commitBody` (SIGSEGV
+once, SIGBUS once). It was the copy of a buffer made over the memory of the
+caller (`newBufferWithBytesNoCopy`) after that memory had gone. The
+plug-in now copies only the memory that is still mapped (`mach_vm_region`,
+and the region that answers has to contain the address: the kernel answers
+with the next region for an address in a hole), and only the buffers the
+command buffer itself uses. Memory that is gone is accounted, taken out of
+the table of the plug-in and not given to the deallocator of the caller a
+second time.
+
+The harness reproduces it (`tools/mtl_init_harness.m`, `RN_NOCOPY_TEST`,
+three cases: the memory of the caller is there, it is there but cannot be
+read, it is a hole). With the plug-in of before the change the second case
+takes the process down with a SIGSEGV and the stack of the window server
+(`+[RedNaviMTLBuffer syncNoCopyIn:]` <- `commitBody` <- `commit`); with
+the change of this checkpoint all three cases pass. The plug-in is version
+0.0.3.
+
+**What the window server found on this card.** The plug-in was installed in
+`/Library/GPUBundles` on 2026-11-16, and the window server loaded it
+(18:41:19 in the unified log, the subsystem `org.rednavi.metal`, with the
+accelerator as the argument of `initWithAcceleratorPort:`). It got no
+Metal device: `RADV not available: dlopen: dlopen(/Library/Application
+Support/RedNavi/vk/libvulkan_radeon.dylib, 0x0006): tried: ... (code
+signature in <11B1E298-EEDB-3E58-A863-7C66872FC4C9> ...)`. The UUID is the
+LC_UUID of our own library, and that library has no signature at all.
+
+The reason is not the signature. The sandbox of the window server
+(`/System/Library/Sandbox/Profiles/com.apple.WindowServer.sb`) lets it
+map executable code under `/Library/GPUBundles` only (the rule
+`file-map-executable`); the shared folder can be read but not mapped. The
+rule was checked with `sandbox-exec` and the same profile: with the shared
+folder the device is nil (`initWithAcceleratorPort: -> 0x0`), with a copy
+of the library inside the bundle it is there. The Makefile puts RADV into
+`Contents/Resources/vk` of the bundle now (the plug-in already looked for
+that place first) and signs it.
+
+**What the window server still cannot do.** Every pipeline of a Metal
+library goes through the AIR to SPIR-V translator (`librn_air2spirv.dylib`,
+a component of its own under the LGPL), and that library is not on this
+machine. A client that draws (the compositor of the window server) would
+get a device whose every pipeline fails, which is a black screen instead of
+the software path, so the plug-in asks whether the translator is there
+before it hands out a device. The test path (`RN_METAL_COMPUTE`) hands
+the SPIR-V in itself and does not need the translator.
+
+**The switches of CoreDisplay** belong in the domain of any user
+(`/Library/Preferences/com.apple.CoreDisplay.plist`), because the window
+server runs as `_windowserver` and does not read the domain of the console
+user. The write needs the administrator password and was not made yet: the
+accelerated path wants a device that can draw, and that is the next rung
+(the translator).
+
+**The order of the boot matters.** On this machine the window server starts
+four seconds after the boot and the accelerator registers 180 seconds later
+(`rednavi_accel2_delay=180`), so the window server builds its display
+device before the accelerator is there, and the desktop stays on the
+software path (the statistics of the accelerator say `surfaceCount` 0,
+`context2DCount` 0, `bufferSwapCount` 0). The accelerated path needs the
+accelerator to be registered when the window server starts, or the window
+server to be restarted once it is.
+
+**What is verified**: the crash of the window server and its cause (the
+signature of the harness with the plug-in of before the change), that the
+copy of the caller's memory is skipped now, that the window server loads the
+plug-in and that the reason it has no Metal device is the sandbox of the
+window server (the log, the profile of the sandbox, and the same rule under
+`sandbox-exec`). **What is not verified**: that the window server draws
+the desktop with the GPU (the translator is missing, and the switches of
+CoreDisplay are not written), and that the framebuffer of the card is the
+one CoreDisplay takes for the accelerated path (that is what the assert of
+0.0.116 was about).
+
 ## What checkpoint 5 does, in order
 
 The order is the one the project's own policy demands

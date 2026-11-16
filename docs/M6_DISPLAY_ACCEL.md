@@ -51,6 +51,18 @@ Measured on the RX 7600 (checkpoint 0.0.117, 2026-11-15): the panic report
 `Kernel-2026-11-15-220213.panic`, `IOAccelDisplayPipe::isActive()` at
 pipe+0x298, called from the delayed task of `RedNaviAccel2`.
 
+## The same chain on the RX 7600 (Navi 33), 2026-11-16
+
+The card of this machine is the RX 7600 (Navi 33, GC 11.0.2), and the display of the machine is the framebuffer of this driver (checkpoint 0.0.117). The plug-in was installed on 2026-11-16, and the window server loaded it (the unified log, the subsystem `org.rednavi.metal`, 18:41:19). Two things stopped it there, and both are new.
+
+**The window server cannot map the RADV library where it was.** The plug-in opened `/Library/Application Support/RedNavi/vk/libvulkan_radeon.dylib`, and the window server refused the mapping: `dlopen ... (code signature in <11B1E298-EEDB-3E58-A863-7C66872FC4C9> ...)`, the UUID being the LC_UUID of our own library. The signature is not the reason: the sandbox of the window server (`/System/Library/Sandbox/Profiles/com.apple.WindowServer.sb`) allows executable code to be mapped under `/Library/GPUBundles` only (the rule `file-map-executable`), and the shared folder can be read but not mapped. The same rule under `sandbox-exec` gives the same answer: with the shared folder the device is nil, with a copy of the library inside the bundle it is there. The Makefile puts the library into the bundle (`Contents/Resources/vk`, the place the plug-in already looked for first) and signs it.
+
+**The window server cannot draw without the translator.** Every pipeline of a Metal library goes through the AIR to SPIR-V translator (`librn_air2spirv.dylib`, a component of its own under the LGPL), and that library is not on this machine. A client that draws would get a device whose every pipeline fails, which is a black screen instead of the software path, so the plug-in asks whether the translator is there before it hands out a device (the test path, `RN_METAL_COMPUTE`, hands the SPIR-V in itself and does not need it).
+
+**The switches of CoreDisplay belong in another domain.** The window server runs as `_windowserver` (uid 88) and reads the domain of any user (`/Library/Preferences/com.apple.CoreDisplay.plist`), not the domain of the console user: the five switches that let the window server open the clients of the accelerator (`enableWSAA`, `enableWSAA_onAMD`, `useIOP`, `useIOP_onAMD`, `useMetal`) have to be written there, which needs the administrator password. They are not written yet: the accelerated path wants a device that can draw, and that is the next rung.
+
+**The order of the boot.** On this machine the window server starts four seconds after the boot and the accelerator registers 180 seconds later, so the window server builds its display device before the accelerator is there and the desktop stays on the software path (the statistics of the accelerator: `surfaceCount` 0, `context2DCount` 0, `bufferSwapCount` 0).
+
 ## Installing kexts on this machine (lessons)
 
 - `rn_install.sh` only calls `kmutil load -p`, which loads the kext for the running kernel. The auxiliary kernel collection (`/Library/KernelCollections/AuxiliaryKernelExtensions.kc`) is rebuilt on the next boot only after the user approves the changed extension in System Settings (Privacy & Security). Until then the previous build keeps loading. Check the collection's date and a string of the new build in it (`grep -a`), and the size of the loaded kext in `kmutil showloaded`, before trusting a test.
@@ -61,6 +73,7 @@ pipe+0x298, called from the delayed task of `RedNaviAccel2`.
 ## Open (not fixed yet)
 
 - WindowServer crashed a few seconds after the first mouse movement: `memmove` in `+[RedNaviMTLBuffer syncNoCopyIn:]`, called from `commitBody` (SIGSEGV once, SIGBUS once). It was the copy of buffers made over the caller's memory (`newBufferWithBytesNoCopy`) when the memory has gone. The plug-in copies now only the memory that is still mapped, and only the buffers the command buffer itself uses, so that copy is skipped. The harness (`tools/mtl_init_harness.m`, `RN_NOCOPY_TEST`) has the three cases (the memory of the caller is there, it is there but cannot be read, it is a hole) and reproduces the crash of the window server on the RX 7600 (2026-11-16) with the plug-in of before the change. The window server itself has not been run with the change yet, so the crash of the desktop is not known to be gone.
+- The desktop cannot be composed by the GPU on the RX 7600 until the AIR to SPIR-V translator (`librn_air2spirv.dylib`) is on the machine: it is not there, and without it every pipeline of a Metal library fails. Until then the plug-in hands no device to a client that draws, so the desktop stays on the software path (the window server used 175 per cent of the CPU).
 - Visible glitches on the first frames, and the frame rate is low: `performTransaction` and the plug-in copy whole surfaces on the CPU every time; each command buffer waits on RADV fences.
 - The compositor choice is still made at boot with no device (restart WindowServer by hand once the accelerator is attached).
 - `performTransaction` does not wait for the GPU to finish the surface (the reference driver waits up to 100 ms for a per-surface ready flag); it happens to be right because `commit` is synchronous.
