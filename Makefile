@@ -243,6 +243,10 @@ $(OUT)/air_translate_test: tools/air_translate_test.c RedNaviMTL/rn_air.c RedNav
 	@mkdir -p $(OUT)
 	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/vulkan-headers-install/include -IRedNaviMTL tools/air_translate_test.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c -ldl -lpthread -o $@
 
+$(OUT)/air_ll_cache: tools/air_ll_cache.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c RedNaviMTL/metallib.h RedNaviMTL/rn_vk.h
+	@mkdir -p $(OUT)
+	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/vulkan-headers-install/include -IRedNaviMTL tools/air_ll_cache.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c -ldl -lpthread -o $@
+
 $(OUT)/air_prewarm: tools/air_prewarm.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.h RedNaviMTL/metallib.h RedNaviMTL/rn_vk.h
 	@mkdir -p $(OUT)
 	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/vulkan-headers-install/include -IRedNaviMTL tools/air_prewarm.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c -ldl -lpthread -o $@

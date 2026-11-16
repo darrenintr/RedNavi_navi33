@@ -21,6 +21,8 @@ typedef int (*translate_fc_fn)(unsigned, const void *, size_t, const char *, con
 static translate_fc_fn g_translate_fc;
 static free_fn g_free;
 
+static int tools_ok(const char *dir);
+
 static int load(const char *dir, char *err, size_t errlen) {
     if (g_translate) return 0;
     if (!dir) dir = rn_vk_dir();
@@ -46,6 +48,9 @@ static int load(const char *dir, char *err, size_t errlen) {
         struct stat tst;
         if (!getenv(tools[i][0]) && stat(tp, &tst) == 0) setenv(tools[i][0], tp, 0);
     }
+    // The translator runs the two tools as child processes. A process that may not run them (the sandbox of the window server allows process-exec only for loginwindow and
+    // LockScreen) gets no verdict on the modules the translator makes, so the validator is turned off here: the Vulkan driver that runs the module still checks it.
+    if (!tools_ok(dir)) setenv("METAL2VULKAN_NO_VALIDATE", "1", 0);
     g_translate = (translate_stage_fn)dlsym(g_lib, "rn_air_translate_stage");
     g_translate_fc = (translate_fc_fn)dlsym(g_lib, "rn_air_translate_stage_fc");
     g_free = (free_fn)dlsym(g_lib, "rn_air_free");
@@ -101,24 +106,56 @@ static const char *cache_dir(void) {
     return ok ? dir : NULL;
 }
 
-// Whether the shared cache holds the translations of a whole library: the marker is written by the tool that made them (tools/air_prewarm.c), when it is done. A process that cannot
-// translate anything itself (the window server cannot run llvm-dis) may use the cache, but only when it is complete.
+// The libraries the compositor of the window server asks for. Their functions must be in the cache of texts, or the window server gets no device at all: a device whose every
+// pipeline fails draws nothing, and the compositor of the window server asserts and dies when a pipeline is nil.
+static const char *const RN_AIR_NEEDED[] = {
+    "/System/Library/Frameworks/CoreDisplay.framework/Resources/default.metallib",
+    "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/SkyLightShaders.air64.metallib",
+    "/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib",
+};
+
+// Whether the shared cache holds the texts of the libraries the compositor asks for: the marker is written by the tools that made them (tools/air_prewarm.c, tools/air_ll_cache.c),
+// one line per library and per kind of cache. A process that cannot translate anything itself (the window server cannot run llvm-dis) may use the cache, but only when it holds them all.
 static int cache_ready(void) {
     const char *cdir = cache_dir();
     if (!cdir) return 0;
     char path[1200];
     snprintf(path, sizeof(path), "%s/ready", cdir);
-    struct stat st;
-    return stat(path, &st) == 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[1024];
+    unsigned have = 0;
+    while (fgets(line, sizeof(line), f)) {
+        for (unsigned i = 0; i < sizeof(RN_AIR_NEEDED) / sizeof(RN_AIR_NEEDED[0]); i++) {
+            char want[1024];
+            snprintf(want, sizeof(want), "%s texts ", RN_AIR_NEEDED[i]);
+            if (!strncmp(line, want, strlen(want))) have |= 1u << i;
+        }
+    }
+    fclose(f);
+    const unsigned all = (1u << (sizeof(RN_AIR_NEEDED) / sizeof(RN_AIR_NEEDED[0]))) - 1;
+    return have == all;
 }
 
 static uint64_t lib_stamp;
+
+// The stamp of the translator library: the hash of its bytes. The time of the file is not enough: copying the same library into the bundle again changes the time and with it
+// every key of the cache, and then the window server misses every translation and has to make them itself, which it cannot (see the text cache below).
+static uint64_t translator_stamp(const char *dir) {
+    char path[1100];
+    snprintf(path, sizeof(path), "%s/librn_air2spirv.dylib", dir ? dir : rn_vk_dir());
+    FILE *f = fopen(path, "rb");
+    if (!f) return 1;
+    uint64_t h = 14695981039346656037ull;
+    uint8_t buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) h = fnv(h, buf, n);
+    fclose(f);
+    return h ? h : 1;
+}
+
 static uint64_t cache_key(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts) {
-    if (!lib_stamp) {
-        struct stat st; char path[1100];
-        snprintf(path, sizeof(path), "%s/librn_air2spirv.dylib", dir ? dir : rn_vk_dir());
-        lib_stamp = stat(path, &st) == 0 ? ((uint64_t)st.st_size << 20) ^ (uint64_t)st.st_mtimespec.tv_sec : 1;
-    }
+    if (!lib_stamp) lib_stamp = translator_stamp(dir);
     uint64_t h = 14695981039346656037ull;
     h = fnv(h, &lib_stamp, sizeof(lib_stamp));
     h = fnv(h, &stage, sizeof(stage));
@@ -186,19 +223,26 @@ static void cache_store(const char *cdir, uint64_t key, const rn_air_kernel_info
 // cannot translate anything must not get a device: a device whose every pipeline fails draws nothing, which is a black screen instead of the software path. The tools are
 // tried once here, in a child, and the answer is kept. A process that cannot run them may still use the translations of the shared cache, when the cache says it is complete.
 static int tools_ok(const char *dir) {
+    static int state;                              // 0 not tried, 1 usable, -1 not
+    if (state) return state == 1;
     char path[1024];
     snprintf(path, sizeof(path), "%s/llvm-dis", dir);
-    if (access(path, X_OK) != 0) return 0;
-    pid_t pid = fork();
-    if (pid < 0) return 0;
-    if (pid == 0) {
-        char *argv[3] = {path, "--version", NULL};
-        execv(path, argv);
-        _exit(127);
+    int ok = 0;
+    if (access(path, X_OK) == 0) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            char *argv[3] = {path, "--version", NULL};
+            execv(path, argv);
+            _exit(127);
+        }
+        if (pid > 0) {
+            int status = 0;
+            while (waitpid(pid, &status, 0) < 0) { if (errno != EINTR) break; }
+            ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        }
     }
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0) { if (errno != EINTR) return 0; }
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    state = ok ? 1 : -1;
+    return ok;
 }
 
 // Whether the translator is there. The library is loaded once and kept: a device that cannot turn a shader into SPIR-V is of no use to a client that draws, and such a client
@@ -211,7 +255,16 @@ int rn_air_available(const char *dir) {
         state = -1;
         if (!dir) dir = rn_vk_dir();
         char err[200] = "";
-        if (load(dir, err, sizeof(err)) == 0 && (tools_ok(dir) || cache_ready())) state = 1;
+        if (load(dir, err, sizeof(err)) == 0) {
+            if (tools_ok(dir)) state = 1;
+            else {
+                // The tools cannot be run in this process (the sandbox of the window server allows process-exec only for loginwindow and LockScreen). The translator then cannot have
+                // a verdict on the modules it makes, and refusing them would refuse every shader of the compositor: the validator is turned off and the Vulkan driver that runs the
+                // module still checks it.
+                setenv("METAL2VULKAN_NO_VALIDATE", "1", 0);
+                if (cache_ready()) state = 1;
+            }
+        }
     }
     pthread_mutex_unlock(&mu);
     return state == 1;
@@ -225,6 +278,13 @@ int rn_air_translate_stage_fc(const char *dir, int stage, const void *bitcode, s
     if (load(dir, err, errlen)) return 1;
     if (nconsts && !g_translate_fc) { snprintf(err, errlen, "the AIR translator library has no rn_air_translate_stage_fc (function constants)"); return 1; }
     const char *cdir = cache_dir();
+    // The text of the functions (the bitcode of llvm-dis) may be cached by another process: a process that may not run the tools (the window server) needs it, because the
+    // specialisation of a function and its lowering to SPIR-V are done in that process itself.
+    if (cdir && !getenv("RN_AIR_LL_DIR")) {
+        char ll_dir[1200];
+        snprintf(ll_dir, sizeof(ll_dir), "%s/ll", cdir);
+        setenv("RN_AIR_LL_DIR", ll_dir, 0);
+    }
     uint64_t key = 0;
     if (cdir) {
         key = cache_key(dir, stage, bitcode, bytes, entry, consts, nconsts);

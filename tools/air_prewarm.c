@@ -52,8 +52,8 @@ int main(int argc, char **argv) {
     if (ok && !failed) {
         char path[1200];
         snprintf(path, sizeof(path), "%s/ready", cache);
-        FILE *m = fopen(path, "w");
-        if (m) { fprintf(m, "%u functions of %s\n", ok, argv[1]); fclose(m); }
+        FILE *m = fopen(path, "a");       // the marker holds a line per library and per kind of cache, and the plug-in reads them
+        if (m) { fprintf(m, "%s translations %u\n", argv[1], ok); fclose(m); }
         else printf("cannot write the marker %s: the window server will not use the cache\n", path);
     }
     return failed ? 1 : 0;

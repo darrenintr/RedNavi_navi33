@@ -697,6 +697,7 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
     rn_vk_vattr vattr[16];
     rn_vk_vlayout vlayout[16];
     rn_vk_render *byKey[5 * 6];                     // by primitive type, cull mode and winding
+    BOOL dead;                                     // the pipeline could not be built: the draws of it do nothing
 
     id<MTLDevice> dev;
     NSString *label_;
@@ -715,6 +716,7 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
 - (BOOL)supportsIndirectCommandBuffers { return NO; }
 - (MTLResourceID)gpuResourceID { MTLResourceID r = {0}; return r; }
 - (rn_vk_render *)renderForPrimitive:(unsigned)prim cull:(unsigned)cull clockwise:(BOOL)cw {
+    if (dead) return NULL;
     if (prim > 4 || cull > 2) return NULL;
     const unsigned key = prim * 6 + cull * 2 + (cw ? 1 : 0);
     if (byKey[key]) return byKey[key];
@@ -1431,14 +1433,14 @@ static void rn_trace_dump(RedNaviMTLTexture *t, unsigned draws) {
             }
         }
         rn_vk_render *r = [p renderForPrimitive:d->prim cull:d->cull clockwise:d->clockwise];
-        if (!r) { bad = [NSString stringWithFormat:@"RADV has no pipeline for primitive type %u", d->prim]; break; }
+        if (!r) { bad = p->dead ? @"the pipeline could not be built, so the draw is skipped" : [NSString stringWithFormat:@"RADV has no pipeline for primitive type %u", d->prim]; break; }
         bad = rn_bind_args(dev, p->n[0], p->kind[0], p->mi[0], d->bufs[0], d->offs[0], d->bytesAt[0], d->texs[0], d->samps[0], va[k], temps);
         if (!bad) bad = rn_bind_args(dev, p->n[1], p->kind[1], p->mi[1], d->bufs[1], d->offs[1], d->bytesAt[1], d->texs[1], d->samps[1], fa[k], temps);
         for (unsigned i = 0; !bad && i < p->n[1]; i++)                    // [[color(n)]] inputs read the pass's render target n
             if ((p->kind[1][i] & 0xff) == RN_AIR_COLOR_INPUT) {
-                const unsigned m = p->mi[1][i];
-                if (m >= rp->nt) bad = [NSString stringWithFormat:@"the fragment function reads colour attachment %u, the pass has %u", m, rp->nt];
-                else fa[k][i].image = rp->tex[m]->img;
+                // Metal's framebuffer fetch: the shader reads a colour attachment of the pass. In Vulkan that is an input attachment of the
+                // same attachment, which makes the pass depend on itself; the driver hangs on that, so the draw is refused and not run.
+                bad = [NSString stringWithFormat:@"the fragment function reads colour attachment %u, which this plug-in cannot fetch", p->mi[1][i]];
             }
         for (unsigned i = 0; !bad && i < p->nvlayout; i++) {              // vertex buffers of the vertex descriptor, by buffer index
             const unsigned bi = p->vlayout[i].binding;
@@ -2020,7 +2022,11 @@ static id rn_render_pso_from_descriptor(id<MTLDevice> dev, MTLRenderPipelineDesc
     if (why) {
         rn_log("render pipeline failed: %s", why.UTF8String);
         if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorInternal userInfo:@{NSLocalizedDescriptionKey: why}];
-        return nil;
+        // The pipeline state is handed over even when it could not be built: the compositor of the window server aborts when it gets none (the crash of 2026-11-16 20:19,
+        // docs/M6_WINDOWSERVER_STUDY.md). A pipeline whose draws do nothing leaves a hole in the picture, a missing pipeline takes the window server down.
+        p->dead = YES;
+        p->dev = dev;
+        return p;
     }
     p->dev = dev;
     return p;
