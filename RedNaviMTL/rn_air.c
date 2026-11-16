@@ -52,10 +52,16 @@ static int load(const char *dir, char *err, size_t errlen) {
 
 // ---------------------------------------------------------------------------------------------------------------------------------- translation cache
 // Translating one function takes seconds (QuartzCore asks for a hundred specializations when WindowServer starts), so the result is kept on disk, keyed by a hash of everything that
-// goes into it: the translator library (size and time), the stage, the entry, the bitcode and the function constants. Only successes are kept. The directory is the user's own cache
-// directory (confstr), mode 0700, and is used only if it belongs to this user and nobody else can write it: SPIR-V from there goes to the GPU. RN_AIR_NO_CACHE=1 turns it off.
+// goes into it: the translator library (size and time), the stage, the entry, the bitcode and the function constants. Only successes are kept. The directory is the one
+// RN_AIR_CACHE_DIR names, or the shared one, or the user's own cache directory (confstr), mode 0700. It is used only if nobody else can write it: SPIR-V from there goes to the GPU.
+// RN_AIR_NO_CACHE=1 turns it off.
 #define RN_CACHE_MAGIC 0x31434e52u            // "RNC1"
 typedef struct { uint32_t magic; uint32_t info_size; uint64_t spirv_bytes; uint64_t key; } rn_cache_head;
+
+// The shared cache of the translations. The window server is the process that needs it the most, and it runs as _windowserver: its home is /var/empty, which it cannot write, and its
+// sandbox lets it exec only loginwindow and LockScreen, so it can never run llvm-dis. The translations are therefore made by another process and read from here.
+#define RN_AIR_SHARED_CACHE "/Users/Shared/rednavi-air-cache"
+#define RN_AIR_CACHE_READY "/Users/Shared/rednavi-air-cache/ready"
 
 static uint64_t fnv(uint64_t h, const void *p, size_t n) { const uint8_t *b = p; for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ull; return h; }
 
@@ -66,17 +72,41 @@ static const char *cache_dir(void) {
     pthread_mutex_lock(&mu);
     if (!state) {
         state = -1;
-        char base[900];
-        if (!getenv("RN_AIR_NO_CACHE") && confstr(_CS_DARWIN_USER_CACHE_DIR, base, sizeof(base))) {
-            snprintf(dir, sizeof(dir), "%sorg.rednavi.metal", base);
-            mkdir(dir, 0700);
+        if (!getenv("RN_AIR_NO_CACHE")) {
+            const char *named = getenv("RN_AIR_CACHE_DIR");
             struct stat st;
-            if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 022)) state = 1;
+            if (named && *named) {                  // the directory the caller names
+                snprintf(dir, sizeof(dir), "%s", named);
+                mkdir(dir, 0755);
+                if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode) && !(st.st_mode & 022)) state = 1;
+            } else {
+                snprintf(dir, sizeof(dir), "%s", RN_AIR_SHARED_CACHE);
+                if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode) && !(st.st_mode & 022)) state = 1;
+                else {                              // the user's own cache directory
+                    char base[900];
+                    if (confstr(_CS_DARWIN_USER_CACHE_DIR, base, sizeof(base))) {
+                        snprintf(dir, sizeof(dir), "%sorg.rednavi.metal", base);
+                        mkdir(dir, 0700);
+                        if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 022)) state = 1;
+                    }
+                }
+            }
         }
     }
     const int ok = state > 0;
     pthread_mutex_unlock(&mu);
     return ok ? dir : NULL;
+}
+
+// Whether the shared cache holds the translations of a whole library: the marker is written by the tool that made them (tools/air_prewarm.c), when it is done. A process that cannot
+// translate anything itself (the window server cannot run llvm-dis) may use the cache, but only when it is complete.
+static int cache_ready(void) {
+    const char *cdir = cache_dir();
+    if (!cdir) return 0;
+    char path[1200];
+    snprintf(path, sizeof(path), "%s/ready", cdir);
+    struct stat st;
+    return stat(path, &st) == 0;
 }
 
 static uint64_t lib_stamp;
@@ -151,7 +181,7 @@ static void cache_store(const char *cdir, uint64_t key, const rn_air_kernel_info
 // Whether the translator can work in this process. The translator runs llvm-dis and spirv-val as child processes, and the sandbox of the window server forbids
 // that: its profile (System/Library/Sandbox/Profiles/com.apple.WindowServer.sb) allows process-fork but process-exec only for loginwindow and LockScreen. A process that
 // cannot translate anything must not get a device: a device whose every pipeline fails draws nothing, which is a black screen instead of the software path. The tools are
-// tried once here, in a child, and the answer is kept.
+// tried once here, in a child, and the answer is kept. A process that cannot run them may still use the translations of the shared cache, when the cache says it is complete.
 static int tools_ok(const char *dir) {
     char path[1024];
     snprintf(path, sizeof(path), "%s/llvm-dis", dir);
@@ -178,7 +208,7 @@ int rn_air_available(const char *dir) {
         state = -1;
         if (!dir) dir = rn_vk_dir();
         char err[200] = "";
-        if (load(dir, err, sizeof(err)) == 0 && tools_ok(dir)) state = 1;
+        if (load(dir, err, sizeof(err)) == 0 && (tools_ok(dir) || cache_ready())) state = 1;
     }
     pthread_mutex_unlock(&mu);
     return state == 1;
