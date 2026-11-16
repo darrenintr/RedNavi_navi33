@@ -60,7 +60,7 @@ pipe+0x298, called from the delayed task of `RedNaviAccel2`.
 
 ## Open (not fixed yet)
 
-- WindowServer crashes a few seconds after the first mouse movement: `memmove` in `+[RedNaviMTLBuffer syncNoCopyIn:]`, called from `commitBody` (SIGSEGV once, SIGBUS once). It is the copy of buffers made over the caller's memory (`newBufferWithBytesNoCopy`) when the memory has gone.
+- WindowServer crashed a few seconds after the first mouse movement: `memmove` in `+[RedNaviMTLBuffer syncNoCopyIn:]`, called from `commitBody` (SIGSEGV once, SIGBUS once). It was the copy of buffers made over the caller's memory (`newBufferWithBytesNoCopy`) when the memory has gone. The plug-in copies now only the memory that is still mapped, and only the buffers the command buffer itself uses, so that copy is skipped. The harness (`tools/mtl_init_harness.m`, `RN_NOCOPY_TEST`) has the three cases (the memory of the caller is there, it is there but cannot be read, it is a hole) and reproduces the crash of the window server on the RX 7600 (2026-11-16) with the plug-in of before the change. The window server itself has not been run with the change yet, so the crash of the desktop is not known to be gone.
 - Visible glitches on the first frames, and the frame rate is low: `performTransaction` and the plug-in copy whole surfaces on the CPU every time; each command buffer waits on RADV fences.
 - The compositor choice is still made at boot with no device (restart WindowServer by hand once the accelerator is attached).
 - `performTransaction` does not wait for the GPU to finish the surface (the reference driver waits up to 100 ms for a per-surface ready flag); it happens to be right because `commit` is synchronous.
