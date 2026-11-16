@@ -32,3 +32,9 @@ RedNavi/navi33_gc_imu_fw.h
 
 # Locally generated pinned MES firmware (proprietary vendor bytes).
 RedNavi/navi33_mes_fw.h
+
+# Desktop clutter of macOS.
+.DS_Store
+
+# Scratch output of image generation, not part of the driver.
+spiderman-poster/
