@@ -41,7 +41,10 @@ static int load(const char *dir, char *err, size_t errlen) {
     for (unsigned i = 0; i < 2; i++) {
         char tp[1024];
         snprintf(tp, sizeof(tp), "%s/%s", dir, tools[i][1]);
-        if (!getenv(tools[i][0]) && access(tp, X_OK) == 0) setenv(tools[i][0], tp, 0);
+        // The tool is named by its path, so that it is found whatever the PATH of the process is. The check is stat and not access(X_OK): the sandbox of the window server
+        // refuses the execute permission of any file but the few it lets run, so access() says no even for a file that is there.
+        struct stat tst;
+        if (!getenv(tools[i][0]) && stat(tp, &tst) == 0) setenv(tools[i][0], tp, 0);
     }
     g_translate = (translate_stage_fn)dlsym(g_lib, "rn_air_translate_stage");
     g_translate_fc = (translate_fc_fn)dlsym(g_lib, "rn_air_translate_stage_fc");
