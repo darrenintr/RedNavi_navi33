@@ -4542,6 +4542,214 @@ CoreDisplay are not written), and that the framebuffer of the card is the
 one CoreDisplay takes for the accelerated path (that is what the assert of
 0.0.116 was about).
 
+### The translator of the shaders of the compositor (0.0.119, 2026-11-16)
+
+Checkpoint 0.0.118 left the plug-in without a translator, and the compositor of
+the window server needs one: the metallib of QuartzCore holds AIR, and every
+pipeline of it goes through the AIR to SPIR-V translator.
+
+**The translator is a component of its own, under the LGPL.**
+`/Users/Shared/rednavi-air/rn-air2spirv` has the history of NullMoth's
+`translator/` directory (LGPL-3.0-or-later, the original authors kept) and
+builds `librn_air2spirv.dylib`, which the plug-in loads with `dlopen` and
+talks to through four functions (`RedNaviMTL/rn_air.h`). Nothing of the
+translator is in this repository, and the plug-in side is written from that
+interface only.
+
+**The compositor asks for its shaders with function constants.** QuartzCore
+builds its shaders from one source with them, and the values are in the
+`MTLFunctionConstantValues` of the pipeline descriptor. There is no public
+way to read them back, but the class has two private accessors
+(`newIndexedConstantArray`, `newNamedConstantArray`), and the plug-in uses
+them when the object answers them. The translator specialises the function
+with the values.
+
+**The names of the constants did not match.** The module declares a constant
+under its C++ symbol name (`_Z10fc_generic`) and the compositor asks for it
+by its Metal name (`fc_generic`), so every shader of the compositor failed
+with `no function constant named fc_generic`. The translator compares the
+symbol and the symbol without its mangling now, and the error says which
+names the module declares.
+
+**The tools of the translator run as child processes.** The sandbox of the
+window server allows `process-fork` but `process-exec` only for loginwindow
+and LockScreen, so a process that may not run them gets no verdict of the
+validator on the module it makes: `METAL2VULKAN_NO_VALIDATE` turns the
+validator off, and the Vulkan driver that runs the module still checks it.
+
+**What is verified**: the three libraries the compositor asks for are
+translated, all of them (4 functions of CoreDisplay's `default.metallib`, 37
+of `SkyLightShaders.air64.metallib`, 161 of the `default.metallib` of
+QuartzCore), and every module passes `spirv-val`. The fragment shader of
+the compositor (`fixed_frag_lpf_cpf`) with the constants of the compositor
+translates to a module of 18364 bytes with one output (Location 0) and one
+sampled image. **What is not verified**: that the window server draws with
+the result.
+
+### The shared cache of the translations (0.0.120, 2026-11-16)
+
+The window server may not run the tools of the translator, so the
+translations are made by another process and read from a shared cache
+(`/Users/Shared/rednavi-air-cache`, the directory 0755 and the files 0644,
+because the window server runs as `_windowserver` and has to read them).
+
+**Two caches in one directory.** The text of the functions (the bitcode of
+llvm-dis) is keyed by the bitcode alone, so it survives a new translator; the
+translations are keyed by the translator, the stage, the entry, the bitcode
+and the constants. The key of the translator was the size and the time of
+the library, and copying the same library into the bundle again changes the
+time and with it every key: the window server then misses every translation
+and has to make them itself, which it cannot. It is the hash of the bytes of
+the library now.
+
+**The marker of the cache says what is in it.** `ready` holds one line per
+library and per kind of cache, and the plug-in hands out a device only when
+the texts of the three libraries the compositor asks for are all there: a
+device whose every pipeline fails draws nothing, and the compositor of the
+window server asserts and dies when a pipeline is nil.
+
+**The tools of the cache**: `tools/air_prewarm.c` puts the translations of a
+library into the cache, `tools/air_ll_cache.c` the texts,
+`tools/air_translate_test.c` translates one function of a metallib with the
+constants given by name, and `tools/air_cache_keys.py` says which function
+of a library hits the cache and which does not.
+
+**What is verified**: 202 functions translated into the cache with no
+failure, the marker holds the three libraries, and the key of a translation
+does not change when the same library is copied again.
+
+### The predicate of the destination, the crash of the compositor, and the graphics queue that does not run (0.0.121, 2026-11-16)
+
+**The window server died twice with the plug-in installed.** The crash
+reports of 2026-11-16 (20:19 and 20:31, in
+`/Library/Logs/DiagnosticReports/WindowServer-2026-11-16-20*`) are an abort
+in `CA::OGL::MetalContext::create_pipeline_state`: the compositor of
+QuartzCore asks for a render pipeline, and when the plug-in answers none,
+the compositor dies. The plug-in hands the pipeline over even when it could
+not build it: its draws do nothing, but the compositor is not killed. (The
+same mechanism is in the crash of 20:19, where the copy of a pipeline state
+of a shader whose library was not warm yet met a nil pipeline.)
+
+**The fragment shader of the compositor declares three destinations.**
+`fixed_frag_lpf_cpf` has the arguments `dest_0`, `dest_1` and `dest_2`
+with the role `air.render_target`, each of them with a predicate
+(`has_dest_0` and so on). The predicate is computed in the prologue of the
+shader from the constants the compositor asks with. With the values of the
+compositor (`fc_generic` 0, `fc_dest_count` 0, `fc_dest_index` 0,
+`fc_attachment_count` 1, `fc_framebuffer_fetch` 1, `fc_memoryless_index0`
+and `fc_memoryless_index1` 0; they are in the log of the plug-in with
+`RN_LOG_CONSTANTS`) all three predicates are false: **the shader reads no
+colour attachment**. The formula is in the prologue of the shader, at the
+lines 415 to 505 of its text.
+
+**The translator could not tell.** It read the value of a predicate only from
+a static initializer, and these are computed in the prologue. It now runs
+the static initializer (it already did, to fold the fields of the
+configuration struct) and uses the values it leaves in the globals of the
+module: an argument whose predicate is false is left out of the shader. The
+module of the fragment shader has **no input attachment at all** now (before:
+three, in set 3, bindings 192 to 194, with three `OpImageFetch`), and its
+only output (Location 0) is the same as before.
+
+**The plug-in makes no input attachment.** A draw whose shader reads a
+colour attachment is refused instead of run: the pass would have to read the
+attachment it writes, which the driver on this card does not survive.
+
+**The card stopped executing.** The second memory hub has a latched fault
+(`MMVM_L2_PROTECTION_FAULT_STATUS` 0x10153c at 0x3e959, and the display
+side fault 0x5010 before it), and the graphics queue takes no more work: its
+read pointer stands at 0x400 while its write pointer went to 0x730. The
+queue of the compute path still runs (`rn_test vram` writes the value it
+wants into VRAM and reads it back), the graphics queue does not (`rn_test
+gfx`: the fence is not reached, the result stays 0xdead0000). The fault
+was cleared and the queue was reset (`rn_test fault`, `rn_test reset`),
+which did not help: the compute queue belongs to the MES on this card and
+the reset that drives the SDMA queue of the Navi 32 does not exist here, so
+there is no way back but a boot. Which work faulted the card is not
+established (the reading of the attachment it writes is the obvious
+suspect, and the display side fault of 0x5010 is of the same family). The
+next section rules the attachment out: with the module of 0.0.121 in place,
+which reads no colour attachment at all, the draw still faults, and the
+fault is in the first hub and not in the second one.
+
+**What is verified**: the predicate of the destination is false for the
+constants of the compositor (the values of the log and the formula of the
+prologue); the module of the fragment shader has no input attachment after
+the change; the compositor does not die when the plug-in answers a pipeline
+that cannot draw; the graphics queue of this card does not run while the
+compute queue does. **What is not verified**: that the desktop is composed
+by the GPU. The picture is still empty, because the draw is submitted and
+the fence never comes: the card needs a boot before the change can be tried
+on the GPU.
+
+### The graphics queue after a boot, and the fault of the first hub (0.0.122, 2026-11-16)
+
+**The queue runs after a boot.** `rn_test gfx` submits a dispatch on the
+graphics queue, waits for its fence and reads the result back: the fence
+comes, the result is 0x600dc0de, and the run reports no failures. The queue
+of the graphics path is not dead by itself; 0.0.121 read it while it was
+already faulted.
+
+**The render pass of the plug-in faults it.** In the sandbox (the bundle
+copied out of the build directory, the tools of the translator made
+unexecutable as the sandbox of the window server does, the gate of the
+plug-in letting one process in), the compositor's draw is submitted: the
+pass with its clear, the draw with the vertex and the fragment shader of
+the compositor, six vertices, an indexed triangle. The fence never comes.
+The plug-in waits eight seconds for it and reports `render pass failed (3)`,
+once for every pass of the frame, and the picture stays empty.
+
+**The fault is in the first hub.** `GCVM_L2_PROTECTION_FAULT_STATUS` is
+0x101536, `GCVM_L2_PROTECTION_FAULT_ADDR_LO32` is 0xff868 and
+`GCVM_L2_PROTECTION_FAULT_ADDR_HI32` is 0x8. The address is therefore
+0x8000ff868, which is the MC address of the start of VRAM (0x8000000000, the
+`FB_LOCATION_BASE` 0x8000 of the card shifted by 24 bits) plus 0xff868: the
+graphics engine reached for VRAM through the MC aperture, and the hub could
+not translate it. Whether the register holds the address in bytes or in
+pages is not settled by the card; the reading in bytes is the one that fits
+this address, and the one the driver uses when it prints the page of a
+fault (its own convention was checked only with a fault whose high word is
+zero).
+
+**The buffer of the render target was never mapped.** The bridge can write
+the ranges it has mapped at every submit to a directory (`RN_BRIDGE_DUMP`).
+The run of the sandbox has eighteen of them: all in the low half below
+0x500000, and four of them in the half of the 32-bit addresses. The render
+target of the compositor, the buffer of 2.75 MB, is not among them. No
+mapping was made for it and no mapping failed: the draw used an address of
+VRAM that the address space of the connection does not hold.
+
+**What is not the cause.** The loop of the attachment is gone: the module of
+the fragment shader has no input attachment, the draw binds no texture at
+all, and the render pass has no input attachment and no dependency of its
+own. The queue does not run in the wrong address space by mistake either:
+the MQD holds VMID 0, which is what Linux writes ("0x0 to indicate the ring
+buffer's vmid"), and the VMID of the connection travels in the
+INDIRECT_BUFFER packet of the submit, where the driver puts it. Both hubs
+are bound to the tree of that VMID, and both are invalidated when it
+changes.
+
+**The queue stays dead.** The reset of the graphics queue (the reset of the
+VMID of the command processor, the ME and the PFP of pipe 0, the queue out
+of the MES and in again with a fresh MQD) reports success, and the queue
+takes nothing: `rn_test gfxreset` fails at its first step, and the ring
+stands still. The card needs a boot.
+
+**What is verified**: the graphics queue runs after a boot; the render pass
+of the plug-in faults it with the values above; the address of the fault is
+the MC address of VRAM; the buffer of the render target is not mapped in the
+address space of the connection; the loop of the attachment and the wrong
+VMID are both ruled out; the reset does not bring the queue back. **What is
+not verified**: where the address of the render target comes from (the
+driver of Vulkan or the bridge), whether the register of the fault holds a
+byte address or a page, and that the desktop is composed by the GPU.
+
+**The next experiment** is one variable: `RN_BRIDGE_NO_VRAM=1`, every buffer
+in host memory. If the pass then completes, the device-local VRAM is what
+the graphics path cannot reach and the picture comes; if it faults the same
+way, the address space of the graphics queue is broken in general and the
+render target is not the first thing to look at.
+
 ## What checkpoint 5 does, in order
 
 The order is the one the project's own policy demands
