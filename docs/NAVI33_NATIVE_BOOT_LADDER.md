@@ -4462,6 +4462,16 @@ the software path, so the plug-in asks whether the translator is there
 before it hands out a device. The test path (`RN_METAL_COMPUTE`) hands
 the SPIR-V in itself and does not need the translator.
 
+**The metallib of the compositor holds nothing else.** The `default.metallib`
+of QuartzCore (60 MB) is a Mach-O fat file with 13 slices: one for x86_64
+with an MTLB of 161 functions in LLVM bitcode (the AIR, the one the plug-in
+reads), and twelve for arm64 with the subtypes of the Apple GPUs, whose
+content is a Mach-O binary (the program for the Apple GPU) and not bitcode.
+There is no SPIR-V and no GLSL in it, so the AIR of the compositor has to be
+translated and the translator cannot be left out. The tool that reads this
+is `tools/rn_metallib_slices.py` (the header of the fat file is big-endian,
+the MTLB inside it is not).
+
 **The switches of CoreDisplay** belong in the domain of any user
 (`/Library/Preferences/com.apple.CoreDisplay.plist`), because the window
 server runs as `_windowserver` and does not read the domain of the console
