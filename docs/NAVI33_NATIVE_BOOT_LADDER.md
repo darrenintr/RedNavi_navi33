@@ -4701,15 +4701,11 @@ once for every pass of the frame, and the picture stays empty.
 
 **The fault is in the first hub.** `GCVM_L2_PROTECTION_FAULT_STATUS` is
 0x101536, `GCVM_L2_PROTECTION_FAULT_ADDR_LO32` is 0xff868 and
-`GCVM_L2_PROTECTION_FAULT_ADDR_HI32` is 0x8. The address is therefore
-0x8000ff868, which is the MC address of the start of VRAM (0x8000000000, the
-`FB_LOCATION_BASE` 0x8000 of the card shifted by 24 bits) plus 0xff868: the
-graphics engine reached for VRAM through the MC aperture, and the hub could
-not translate it. Whether the register holds the address in bytes or in
-pages is not settled by the card; the reading in bytes is the one that fits
-this address, and the one the driver uses when it prints the page of a
-fault (its own convention was checked only with a fault whose high word is
-zero).
+`GCVM_L2_PROTECTION_FAULT_ADDR_HI32` is 0x8. The register holds the address
+of a fault in pages and not in bytes (0.0.123 settles this), so the address
+of the fault is 0x8ff868000, which is in no address space of the card. The
+reading in bytes that was written here before, and the conclusion that the
+engine reached for VRAM through the MC aperture, were both wrong.
 
 **The buffer of the render target was never mapped.** The bridge can write
 the ranges it has mapped at every submit to a directory (`RN_BRIDGE_DUMP`).
@@ -4737,18 +4733,77 @@ stands still. The card needs a boot.
 
 **What is verified**: the graphics queue runs after a boot; the render pass
 of the plug-in faults it with the values above; the address of the fault is
-the MC address of VRAM; the buffer of the render target is not mapped in the
-address space of the connection; the loop of the attachment and the wrong
-VMID are both ruled out; the reset does not bring the queue back. **What is
-not verified**: where the address of the render target comes from (the
-driver of Vulkan or the bridge), whether the register of the fault holds a
-byte address or a page, and that the desktop is composed by the GPU.
+0x8ff868000 and is in no address space of the card; the buffer of the render
+target is not mapped in the address space of the connection; the loop of the
+attachment and the wrong VMID are both ruled out; the reset does not bring
+the queue back. **What is not verified**: where the address the shader read
+comes from (the driver of Vulkan, the bridge or the shaders), and that the
+desktop is composed by the GPU.
 
 **The next experiment** is one variable: `RN_BRIDGE_NO_VRAM=1`, every buffer
 in host memory. If the pass then completes, the device-local VRAM is what
 the graphics path cannot reach and the picture comes; if it faults the same
 way, the address space of the graphics queue is broken in general and the
 render target is not the first thing to look at.
+
+### The page of the fault, and the tables the driver wrote (0.0.123, 2026-11-17)
+
+**The register holds a page, not a byte.** `rn_test vmfault` makes the
+compute shader store to an address that is mapped nowhere: 0x310000, the page
+0x310 of the space of the connection. The low word of
+`GCVM_L2_PROTECTION_FAULT_ADDR_LO32` reads 0x310 and the high word reads 0.
+The low word is therefore the page number of the address and the high word
+its bits 63:32, and the address of a fault is `(hi << 32) | (lo << 12)`.
+The reading in bytes that 0.0.122 wrote is wrong, and the conclusion that
+went with it goes with it.
+
+**The address of the fault is nothing.** The status word is 0x10153c: the
+client is 10, "SQC (data)", the data of a shader; the mapping error is set
+and the access was a read. The address is 0 when every buffer is in host
+memory (`RN_BRIDGE_NO_VRAM=1`) and 0x8ff868000 when the buffers are in
+VRAM. The space of a connection starts at 0x10000 and reaches
+0x800000000000, so neither address is one of its own. The address is not
+the same from one run to the next, which says that what the shader read was
+not laid out by the driver either: in host memory it was zero, in VRAM it
+was whatever the buffer held.
+
+**The mappings are there, and the tables hold the addresses of the draw.**
+The dump of the bridge has twenty-one mapped ranges of the connection: the
+fence page, five command buffers, the data of the vertex and of the fragment
+buffers, and the tables the driver wrote for the shaders. Two of the ranges
+lie in the upper half, the 32-bit addresses, at 0xffff800000040000 and
+0xffff800000041000, and their words hold 0x140160, 0x140120 and 0x140000:
+the addresses of the first vertex buffer (the data at 352), of the second
+one (the data at 288) and of the fragment buffer (the data at 0) of the
+first draw, exactly as the plug-in logged them. The driver put the right
+addresses where the shader can read them.
+
+**What is not the cause.** Device-local VRAM: with every buffer in host
+memory the pass faults the same way, so the answer to the question 0.0.122
+asked is that VRAM is not what the graphics path cannot reach. The address
+of the fault is not the address of a buffer of the frame either: the tables
+of the shaders hold the addresses of the buffers of the draw. The fault is
+not a read of the attachment: the module of the fragment shader has no input
+attachment and the draw binds no texture.
+
+**The evidence that is still missing** is the log of the bridge: what it
+mapped, at which address, and which mapping failed. The run of the sandbox
+of this round wrote that log to the terminal, and the pipe the command had
+lost the end of it. The script of the sandbox writes everything the run
+prints to a file of its own now, whole and uncut.
+
+**What is verified**: the register of the fault holds a page; the address of
+the fault is 0 in host memory and 0x8ff868000 in VRAM, and neither is an
+address of the connection; the tables of the shaders hold the addresses of
+the buffers of the draw; the device-local VRAM is not the cause. **What is
+not verified**: where the address the shader read comes from, and that the
+desktop is composed by the GPU.
+
+**The next experiment** writes the whole log of the bridge and the command
+buffers of RADV (`RADV_DEBUG=dumpibs`) to a file, and compares the
+addresses in them with the ranges that are mapped. The graphics queue of
+Navi 33 does not come back from a fault (0.0.122), so the run needs a boot
+of its own.
 
 ## What checkpoint 5 does, in order
 
