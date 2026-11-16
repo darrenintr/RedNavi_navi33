@@ -9,6 +9,8 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
+#include <errno.h>
 
 typedef void (*free_fn)(void *, size_t);
 
@@ -146,12 +148,40 @@ static void cache_store(const char *cdir, uint64_t key, const rn_air_kernel_info
     if (ok) rename(tmp, path); else unlink(tmp);
 }
 
+// Whether the translator can work in this process. The translator runs llvm-dis and spirv-val as child processes, and the sandbox of the window server forbids
+// that: its profile (System/Library/Sandbox/Profiles/com.apple.WindowServer.sb) allows process-fork but process-exec only for loginwindow and LockScreen. A process that
+// cannot translate anything must not get a device: a device whose every pipeline fails draws nothing, which is a black screen instead of the software path. The tools are
+// tried once here, in a child, and the answer is kept.
+static int tools_ok(const char *dir) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/llvm-dis", dir);
+    if (access(path, X_OK) != 0) return 0;
+    pid_t pid = fork();
+    if (pid < 0) return 0;
+    if (pid == 0) {
+        char *argv[3] = {path, "--version", NULL};
+        execv(path, argv);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) { if (errno != EINTR) return 0; }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 // Whether the translator is there. The library is loaded once and kept: a device that cannot turn a shader into SPIR-V is of no use to a client that draws, and such a client
 // gets a black screen instead of the software path, so the plug-in asks this before it hands out a device.
 int rn_air_available(const char *dir) {
-    if (g_translate) return 1;
-    char err[200] = "";
-    return load(dir, err, sizeof(err)) == 0;
+    static int state;                              // 0 not tried, 1 usable, -1 not
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&mu);
+    if (!state) {
+        state = -1;
+        if (!dir) dir = rn_vk_dir();
+        char err[200] = "";
+        if (load(dir, err, sizeof(err)) == 0 && tools_ok(dir)) state = 1;
+    }
+    pthread_mutex_unlock(&mu);
+    return state == 1;
 }
 
 int rn_air_translate_stage(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {

@@ -213,11 +213,16 @@ MTLBUNDLE := $(OUT)/RedNaviMTLDriver.bundle
 # executable code under /Library/GPUBundles (System/Library/Sandbox/Profiles/com.apple.WindowServer.sb): the shared folder /Library/Application Support is readable
 # but not mappable, so the plug-in found no RADV there and the window server got no Metal device at all.
 RN_RADV_DYLIB ?= $(OUT)/vk/libvulkan_radeon.dylib
+# The AIR to SPIR-V translator and the tools it runs. They are built elsewhere (the translator is a component of its own under the LGPL,
+# docs/M6_AIR_TRANSLATOR_LICENCE.md) and are copied into the bundle when they are there: the window server may only map executable code under /Library/GPUBundles.
+RN_AIR_DIR ?= $(OUT)/vk
+RN_AIR_FILES := librn_air2spirv.dylib llvm-dis spirv-val libLLVM.dylib libSPIRV-Tools.dylib
 $(MTLBUNDLE): RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c $(wildcard RedNaviMTL/*.h) RedNaviMTL/Info.plist
 	@mkdir -p $(MTLBUNDLE)/Contents/MacOS
 	clang -bundle -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -I/opt/local/include -Ibuild/toolchain/vulkan-headers/include -framework Foundation -framework Metal -framework IOKit RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c -framework IOSurface -framework ImageIO -framework CoreGraphics -o $(MTLBUNDLE)/Contents/MacOS/RedNaviMTLDriver
 	cp RedNaviMTL/Info.plist $(MTLBUNDLE)/Contents/Info.plist
 	@if [ -f $(RN_RADV_DYLIB) ]; then mkdir -p $(MTLBUNDLE)/Contents/Resources/vk; cp $(RN_RADV_DYLIB) $(MTLBUNDLE)/Contents/Resources/vk/libvulkan_radeon.dylib; $(call SIGN,$(MTLBUNDLE)/Contents/Resources/vk/libvulkan_radeon.dylib); else echo "no RADV at $(RN_RADV_DYLIB): the bundle gets no ICD"; fi
+	@for f in $(RN_AIR_FILES); do if [ -f $(RN_AIR_DIR)/$$f ]; then cp $(RN_AIR_DIR)/$$f $(MTLBUNDLE)/Contents/Resources/vk/; $(call SIGN,$(MTLBUNDLE)/Contents/Resources/vk/$$f); echo "the bundle has $$f"; fi; done
 	xattr -cr $(MTLBUNDLE)
 	$(call SIGN,$(MTLBUNDLE))
 	@echo "built $(MTLBUNDLE)"

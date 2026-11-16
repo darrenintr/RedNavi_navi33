@@ -4462,6 +4462,17 @@ the software path, so the plug-in asks whether the translator is there
 before it hands out a device. The test path (`RN_METAL_COMPUTE`) hands
 the SPIR-V in itself and does not need the translator.
 
+**The window server may not run the translator.** Its sandbox allows
+`process-fork` but `process-exec` only for loginwindow and LockScreen
+(`com.apple.WindowServer.sb`, the rules at the end of the file), and the
+translator runs llvm-dis and spirv-val as child processes. The plug-in
+therefore asks whether the tools can be run at all before it hands out a
+device (`rn_air_available()` runs llvm-dis once, in a child): a process
+that cannot translate anything gets no device and stays on the software
+path. Whether the translation can be done outside the window server (the
+cache of `rn_air.c` is per user, and the window server is a user of its
+own) is the next question.
+
 **The metallib of the compositor holds nothing else.** The `default.metallib`
 of QuartzCore (60 MB) is a Mach-O fat file with 13 slices: one for x86_64
 with an MTLB of 161 functions in LLVM bitcode (the AIR, the one the plug-in
