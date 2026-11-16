@@ -4505,6 +4505,16 @@ machine has no compiler for Metal (no `xcrun metal`, only the command
 line tools). So the check needs no metallib of our own: a pipeline from one
 of those kernels says whether the translation worked.
 
+**The tools of the translator do not have to be big.** The release of LLVM
+for macOS (19.1.7) has a `llvm-dis` that links LLVM statically (it needs
+only libSystem, libz and libc++), so the 124 MB `libLLVM.dylib` of the
+MacPorts build that the M6 notes mention is not needed: the binary is
+4 MB and stands on its own. The validator of SPIRV-Tools has no binary in
+its release either, but it builds from the source in a few minutes (CMake
+4.5, clang of the command line tools, the headers of SPIRV-Headers checked
+out into `external/spirv-headers`) and is 2.4 MB. Both are put into the
+bundle by the Makefile (`RN_AIR_DIR`) and signed with it.
+
 **The switches of CoreDisplay** belong in the domain of any user
 (`/Library/Preferences/com.apple.CoreDisplay.plist`), because the window
 server runs as `_windowserver` and does not read the domain of the console
