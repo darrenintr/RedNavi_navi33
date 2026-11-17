@@ -5104,6 +5104,124 @@ the graphics path in general. The graphics queue of the run before is
 dead (there is no way to bring it back without a boot), so this needs
 a boot of its own.
 
+### The registers of the fault, the state of the round, and a switch that does nothing (0.0.128, 2026-11-17)
+
+**The registers the fault was read from are the right ones for this
+card.** The kext replaces the addresses of the GCMC and GCVM registers
+of Navi 32 with the addresses of GC 11.0.0 (`nativeGcRegister` in
+`RedNavi/gfx11.cpp`), because the card is GC 11.0.2 and Linux gives
+Navi 33 the gfxhub of 3.0, whose header is `gc_11_0_0_offset.h`.
+Every entry of that table agrees with that header:
+`GCVM_L2_PROTECTION_FAULT_STATUS` 0x15c8, `ADDR_LO32` 0x15c9,
+`ADDR_HI32` 0x15ca, `DEFAULT_ADDR_LO32` 0x15cb,
+`DEFAULT_ADDR_HI32` 0x15cc, `GCVM_L2_CNTL` 0x15bc,
+`GCVM_CONTEXT0_CNTL` 0x1688, `GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR`
+0x16f3 and 0x16f4, the start and the end of the range 0x1713 and
+0x1733. The fields of the status register are the same in the headers
+of 11.0.0 and 11.0.3 (MORE_FAULTS bit 0, WALKER_ERROR bits 1 to 3,
+PERMISSION_FAULTS bits 4 to 7, MAPPING_ERROR bit 8, CID bits 9 to 17,
+RW bit 18, ATOMIC bit 19, VMID bits 20 to 23, VF bit 24), so the
+reading of 0.0.127 stands. The header of 11.0.3, which the section
+before used, has the fault registers four words higher (0x15cc for the
+status); the header of the card is the one that counts.
+
+**The client of the fault is the data cache of the shader.** The table
+of the clients of the gfxhub of gfx11 (`gfxhub_v11_5_0.c` of the
+kernel tree of the reference) names 9 "SQC (inst)" and 10 "SQC
+(data)": the fault is a read of data by the shader, not a fetch of an
+instruction.
+
+**The address is in no range of the connection.** The two registers
+hold the page number of the address (Linux prints `addr << 12`): the
+page is 0xa5061 and the address 0xa5061000. The highest range of the
+round ends at 0x8c0000, so nothing of the connection maps that page.
+The range of the VMID covers it (0 to 2^48) and the page table of the
+VMID covers the low 36 bits, and 0xa5061000 fits in 32 bits, so the
+walk reaches a directory that has no entry for it: the walk error, the
+mapping error and the permission fault of the status all say the same
+thing.
+
+**The two rounds are one observation and not two.** The round of rn-s3
+(08:35) is the one that faulted; the round of rn-s4 (08:40) ran on a
+queue that was already dead, so its empty picture and its empty ring
+say nothing about the fault. The kext holds the first fault until it
+is cleared (`rn_test fault` clears it), so both rounds show the same
+values because it is one fault. Everything that was checked in the
+round of rn-s4 was checked again in the round of rn-s3 and holds there
+as well: the descriptors of the set at 0x11000, the vertex descriptors
+(base 0x180160, stride 48, 5454 records), the programs of the shaders
+inside the range at 0x106000.
+
+**The dump of the ranges is the view of the CPU.** `dump_maps` in the
+bridge writes the mapping of the buffer in the process (`b->cpu`),
+not what the GPU reads. Every byte that was checked so far is
+therefore the view of the CPU, and the view of the GPU was never
+checked. That is where the fault may be.
+
+**The ring of the attributes is the buffer of 2.75 MB at 0x600000.**
+Mesa programs it in the preamble of the graphics queue
+(`ac_emit_cp_gfx11_ge_rings` in `src/amd/common/ac_cmdbuf_cp.c`):
+`SPI_ATTRIBUTE_RING_BASE` holds the address in units of 64 KB, so
+the 96 of the command stream is the address 0x600000, and
+`SPI_ATTRIBUTE_RING_SIZE` holds the size of the ring of one shader
+engine (22 units of 64 KB, 1.375 MB; the card has two engines).
+RADV asks for the buffer in VRAM with a fallback to GTT
+(`RADEON_DOMAIN_VRAM`, `RADEON_FLAG_32BIT`,
+`RADEON_FLAG_DISCARDABLE`), and the bridge gives host memory to a
+buffer that asks for VRAM and GTT and that the CPU may map, so the
+ring is in host memory. That is not the cause: the round with
+everything in host memory (`RN_BRIDGE_NO_VRAM=1`) faulted the same
+way.
+
+**The number of records of the vertex descriptor is the one the
+arithmetic gives.** The block the shader reaches through
+`SPI_SHADER_USER_DATA_GS_0` (0x12040 in the round of rn-s4, 0x12000
+in the round of rn-s3) holds the four words of the descriptor of the
+vertex buffer: the address 0x180160, the stride 48, the number of
+records 5454 and the format. The buffer holds 262112 bytes and the
+attribute starts at 352, so (262112 - 352) / 48 + 1 = 5454.
+
+**The switch that was going to be tried does nothing on this card.**
+`RADV_DEBUG=nongg` cannot turn NGG off here:
+`radv_physical_device.c` sets `use_ngg` to true for every gfx level
+of 11 and more, whatever the switch says. The bisect between the NGG
+path and the old vertex path cannot be made from the outside; it
+would need a change in Mesa, and the path it would select is not the
+one this card uses.
+
+**The mitigation of the out of bounds access of the SMEM does not
+apply.** Mesa pads a buffer with one page more when the card has the
+bug of the out of bounds access of the SMEM
+(`RADEON_FLAG_VM_PAD_1PAGE`), and neither of the two bugs that set
+it is on this card (`has_smem_oob_access_bug` is for gfx7 and older,
+`has_smem_partial_oob_access_bug` for gfx9). The shaders of the round
+use no LDS at all (`SPI_SHADER_PGM_RSRC2_GS` and
+`SPI_SHADER_PGM_RSRC2_PS` have LDS_SIZE 0). The page the bridge does
+not map is not the cause.
+
+**What is verified**: the fault is a read by the data cache of the
+shader under VMID 1 at the address 0xa5061000, a page that no range
+of the connection maps; the registers the fault was read from are the
+ones of the card; the command stream programs the registers of the NGG
+stage the way Mesa's own source says it does; the vertex descriptors,
+the index buffer, the draw packet, the programs of the shaders and the
+ring of the attributes are all right in the view of the CPU.
+**What is not verified**: what the GPU reads, why the fetch reads that
+page, and that the desktop is composed by the GPU. The picture stays
+empty.
+
+**The next experiment** changes the tool and not the driver: the
+bridge dumps the ranges a second time after the command stream has
+run (`RN_BRIDGE_DUMP_AFTER=1`), and names the buffer behind every
+range. What the GPU wrote into the ring of the attributes in the draw
+that faulted says whether the fetch ran at all: an empty ring means
+the fetch never ran, a ring that holds the attributes means the fetch
+was right and the shader went wild afterwards. The fault is read and
+cleared before the round (`rn_test fault`), so the fault that is read
+after the round is the one of that round and not one of an earlier
+one. The graphics queue of the run before is dead (there is no way
+to bring it back without a boot), so this needs a boot of its own.
+
 ## What checkpoint 5 does, in order
 
 The order is the one the project's own policy demands
