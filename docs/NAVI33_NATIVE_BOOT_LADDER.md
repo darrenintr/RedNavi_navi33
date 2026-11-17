@@ -5341,6 +5341,112 @@ translator and without Mesa. The data of a round belongs in
 `/Users/Shared`, not in `/tmp`: a boot empties `/tmp`, and the
 round of rn-s5 is gone for that reason.
 
+### The fault of the graphics queue is a descriptor set that is never bound (0.0.130, 2026-11-17)
+
+**The round of rn-s7 faulted the graphics queue the same way, and
+nothing of it was in VRAM.** The status of the first hub was 0x10153c
+again (the client 10, the data cache of the shader, VMID 1, a read,
+the page of the address 0), the second hub had 0x933 at 0x5010 under
+VMID 1, and the wait of the fence failed after 8 s. The queue did not
+come back from an explicit reset either (`rn_test reset gfx` returns 0
+and the queue still does not run), so a fault of this kind costs a
+boot. Every buffer of that round is in the dump, because the round
+ran with all of them in host memory.
+
+**What the shader reads at the address 0 is known now.** The SPIR-V
+of the fragment stage of that round was taken out of the cache of the
+translations (the files of the cache are our own container, "RNC1",
+with the module behind the header) and read:
+
+    %247 = OpVariable %_ptr_UniformConstant__runtimearr_230 UniformConstant
+    %267 = OpAccessChain %_ptr_StorageBuffer_uint %242 %uint_0 %uint_67 %uint_0
+    %268 = OpLoad %uint %267
+    %269 = OpBitwiseAnd %uint %268 %uint_131071
+    %270 = OpAccessChain %_ptr_UniformConstant_230 %247 %269
+    %271 = OpLoad %230 %270
+
+The variable %247 is an array of descriptors: %230 is an `OpTypeImage`
+(float, 2D) and the array is a runtime array of it. The shader reads a
+number out of a buffer (the element 67), keeps the lower 17 bits of it
+and uses it as the index of that array. That array is the *bindless
+heap* of the translator, a table of 131072 textures that the shader
+can index at run time, and the load of %271 is the read of the address
+0.
+
+**The heap is in the set 2, and the set 2 is never bound.** The
+translator says so itself: `reflect/mod.rs` has
+`RESOURCE_DESCRIPTOR_SET` 0, `BINDLESS_HEAP_SET` 2 and
+`INPUT_ATTACHMENT_SET` 3, and `passes/stage_input/mod.rs` builds
+the array with `bindless_heap_var`, which decorates it with the set 2
+and the binding 0 (the samplers of the heap get the binding 1 of the
+same set). The plug-in builds a pipeline layout with four sets: set 0
+for the resources of the vertex stage, set 1 for the resources of the
+fragment stage, set 2 empty and set 3 for the colour inputs. It binds
+the sets 0 and 1, and the set 3 when the pipeline has colour inputs
+(`rn_vk.c`, `rn_vk_render_pass`). The set 2 is never bound, and
+nothing in the plug-in can fill it.
+
+**The register of the round says the same.** The user data of the
+stage of graphics is at `SPI_SHADER_USER_DATA_GS_0` to 3 (0xB230 to
+0xB23C): 0x12000 (the vertex descriptors), 0, 0x11000 (the descriptors
+of the fragment stage) and 0. The fourth one is the pointer of the set
+2, and it is 0 because the set was never bound. RADV writes the
+pointer of a set into the shader only when the set is bound
+(`radv_emit_descriptors_per_stage` in `radv_cmd_buffer.c` keeps the
+mask of the sets that are dirty and valid), and the shader then reads
+its descriptor at the pointer of the set plus the offset of the
+binding (`load_desc_ptr` and `visit_vulkan_resource_index` in
+`radv_nir_lower_descriptors.c`). Here that is 0 plus 0, which is the
+address 0 of the fault.
+
+**The reading of the descriptor with the address 0x4c00 of 0.0.129 was
+wrong.** The base of an image descriptor is the address of the texture
+shifted right by 8 (`ac_set_mutable_tex_desc_fields`), so 0x4c00 is
+the texture at 0x4c0000, and that address is in a range of the
+connection (the file `va_4c0000.bin` of the dump of the round). The
+descriptor is one of a 1 x 1 image: the format is 42, the width and
+the height are 0, so it is the texture of zeros that the translator
+adds where a texture is absent in that variant. The slots that are
+zero around it are the part of the pool of the descriptor sets that
+the set of the round does not use.
+
+**What is verified**: that the fault of the graphics queue is a read of
+a descriptor by the shader at the address 0; that the descriptor is
+the one of the bindless heap of the translator, in the set 2; that the
+plug-in binds no set 2 and that the pointer of the set 2 in the
+register of the stage is 0; that the descriptors of the fragment stage
+that the plug-in writes are right (the buffer at 0x180120 with the
+size 0x3fee0, the buffer at 0x180000 with the size 0x40000 and the
+texture of zeros at 0x4c0000, which is in a range of the connection).
+**What is not verified**: that the picture comes out when the heap is
+there. The heap is a table of 131072 descriptors that the shader
+indexes with a number it reads out of a buffer, and who fills that
+buffer, and with which numbers, is not known: the translator expects
+the plug-in to reserve the slots of the heap for the resources it
+binds (`typed_dummy_slots` in `passes/mod.rs`), and the plug-in
+has no such table.
+
+**The plug-in refuses a module that reads a set it does not bind.** The
+sets a module uses are read out of its SPIR-V (`rn_air_spirv_sets` in
+`rn_air.c`) and the pipeline is refused when one of them is not
+bound, so the draw is skipped instead of taking the queue of the card
+down. The colour inputs stay allowed, because a draw that reads them
+is refused already. The sets of the modules of the round of rn-s7:
+the vertex modules read the set 0, the fragment modules read the set 1,
+and three of the six fragment modules read the set 2 as well (the
+largest one reads the set 3 as well).
+
+**The next experiment** is the heap itself: what the translator
+expects of the plug-in (`bindless_heap_var`, the dummy slots, the
+`BINDLESS_HEAP_SLOTS` of 131072), what the compositor writes into
+the buffer the shader reads the number from, and whether a table of a
+handful of slots is enough for the numbers the compositor uses. A
+table of 131072 descriptors is more than Vulkan allows in one binding
+(`maxDescriptorSetSampledImages` is 4096 on this driver), so the heap
+cannot be a plain array of descriptors and the translator may have to
+lower it differently for this driver.
+
+
 ## What checkpoint 5 does, in order
 
 The order is the one the project's own policy demands
@@ -5503,24 +5609,32 @@ compiler flag changes: a clean rebuild is mandatory.
 
 ## Not verified on hardware
 
-Checkpoint 0.0.129 — the fault of the first hub of the graphics queue — was
-read on the card (2026-11-17, the boot at 08:32 and the sandboxes that
-followed it): the fault is a read by the data cache of the shader under
-VMID 1 at the address 0, in VRAM and in host memory alike, the page table
-of that VMID is the one Linux writes for this card item by item (three
-levels over the 48 bits, the same start and end of the range, the same
-bits of the page table entries and of the directories, no "translate
-further"), and the queue of graphics runs a dispatch and a shader on it
-with no fault at all. The command stream of Mesa programs the registers of
-the NGG stage of gfx11 the way its own source says it does, every address
-it reads is inside a range that was mapped, and the program of every
-shader of the run is inside a range that was mapped. What is still read
-from the sources rather than measured: what the shader reads at the
-address 0, and whether the descriptor whose address is 0x4c00 (in no range
-of the connection) or the user data of the fragment stage, which is 0, is
-the one the shader reached. The comparison with the card that works (the
-7800 XT) has not been made: it needs the same plug-in and the same command
-stream on that card.
+Checkpoint 0.0.130 — the fault of the graphics queue of the pipeline of
+Mesa — was read on the card (2026-11-17, the round of rn-s7 after the boot
+at 11:13): the fault is a read by the data cache of the shader under VMID 1
+at the address 0, and what the shader reads there is the descriptor of the
+bindless heap of the translator, which lives in the descriptor set 2. The
+plug-in binds the sets 0, 1 and 3, so the pointer of the set 2 in the
+register of the stage stays 0 and the shader reads its descriptor at the
+address 0. The page table of that VMID is the one Linux writes for this
+card item by item (three levels over the 48 bits, the same start and end of
+the range, the same bits of the page table entries and of the
+directories, no "translate further"), the queue of graphics runs a dispatch
+and a shader on it with no fault at all, and the descriptors of the
+fragment stage that the plug-in writes are right (the buffer at 0x180120
+with the size 0x3fee0, the buffer at 0x180000 with the size 0x40000 and the
+texture of zeros at 0x4c0000, which is in a range of the connection; the
+reading of 0.0.129, that the descriptor with the address 0x4c00 was in no
+range, was wrong: the base of an image descriptor is the address shifted
+right by 8). The queue of graphics does not come back from that fault, not
+even from an explicit reset, so a run that draws such a shader costs a
+boot; the plug-in now refuses a module that reads a set it does not bind,
+which has not been run on the card yet. What is still read from the sources
+rather than measured: what the heap has to hold (the translator expects the
+plug-in to reserve the slots of its table of 131072 descriptors for the
+resources it binds) and whether the picture comes out when the heap is
+there. The comparison with the card that works (the 7800 XT) has not been
+made: it needs the same plug-in and the same command stream on that card.
 
 Checkpoint 0.0.117 — the framebuffer slot of this card — ran on the card
 (2026-11-16, the boot at 07:31 from the stick): the registry holds one
