@@ -4892,6 +4892,61 @@ descriptors should be where the user data points, and the graphics queue
 should not fault. The graphics queue of Navi 33 does not come back from a
 fault (0.0.122), so the run needs a boot of its own.
 
+### The high dword of the address, and the pointer the shader builds (0.0.125, 2026-11-17)
+
+**The fix of 0.0.124 was one half of the work.** The bridge no longer
+hands out an address of the upper half, but the device still answered the
+query for the high dword of an address with 0xffff8000, the high dword of
+the upper half the kext publishes. That value is what the shader uses.
+
+**The shader builds the address of a buffer out of that value.** RADV
+writes the address of a descriptor set into the user data as one dword,
+the low word of the address (0.0.124), and the shader reads it as a 32-bit
+pointer. ACO turns such a pointer into the 64-bit address of the load
+with the constant `address32_hi`: `convert_pointer_to_64_bit` in
+`src/amd/compiler/instruction_selection/aco_isel_helpers.cpp` makes a
+64-bit vector out of the pointer and of `ctx->options->address32_hi`. The
+constant comes from RADV (`compiler_info->hw.address32_hi` in
+`radv_device.c`), which takes it from the driver (`ac_gpu_info.c`, the
+query `address32_hi`).
+
+So with 0xffff8000 the shader addressed the upper half whatever the
+bridge did: the descriptor set at 0x41000 of the lower half was read at
+0xffff8000_00041000, which is the page the walk of 0.0.124 cannot reach.
+Moving the ranges down without changing that value would have left the
+shader pointing at the half that does not work, and the aliasing of the
+walk would have decided what it read.
+
+**The fix (0.0.125) is in the bridge as well.** The bridge withdraws the
+upper half from what it reports: `high_va_offset` and `high_va_max` of
+DEV_INFO are set to zero right after the query, so the answer to
+`address32_hi` is zero, and every address the shader builds from a
+32-bit pointer is the address the bridge handed out. Linux answers zero
+here as well: a user VM of the graphics hub of gfx11 is in the low bits,
+and the checks of Mesa expect it (`ac_cmdbuf.h`: the high dword of an
+address must be `address32_hi`).
+
+**The driver was rebuilt for the first time on this machine.** Mesa
+27.0.0-devel (git-bd830ce2ee) wants Python 3.10 or newer, glslang 12.2 or
+newer for the shaders of the BVH, and the sources are at
+gitlab.freedesktop.org. The result is `libvulkan_radeon.dylib` of 19.6 MB
+in the bundle of the plug-in; the code in it is the code of the patch (the
+copy in the patch and the standalone copy are in step).
+
+**What is verified**: the shader builds the address of a 32-bit pointer
+out of the constant that the driver answers; the driver answered
+0xffff8000 and answers zero now; the driver is rebuilt with the patch of
+the bridge and the bundle of the plug-in holds it. **What is not
+verified**: that the graphics queue runs the draw, that the picture
+appears and that the desktop is composed by the GPU. The graphics queue
+of the round of 0.0.124 is faulted and does not come back without a boot,
+so the run needs a boot of its own.
+
+**The kext still publishes the upper half.** The bridge withdraws it from
+the device it presents to Mesa, but DEV_INFO of the kext and `rn_uapi.h`
+still promise the half that the walk cannot reach. That promise is
+withdrawn in the kext itself in a later checkpoint.
+
 ## What checkpoint 5 does, in order
 
 The order is the one the project's own policy demands
