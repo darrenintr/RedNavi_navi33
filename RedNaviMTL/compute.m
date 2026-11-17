@@ -1985,9 +1985,10 @@ static id rn_render_pso_from_descriptor(id<MTLDevice> dev, MTLRenderPipelineDesc
             unsigned allowed = s ? (1u << 1) : (1u << 0);
             for (unsigned i = 0; i < n; i++)
                 if (s && p->kind[1][i] == RN_AIR_COLOR_INPUT) allowed |= 1u << 3;    // the colour inputs are in set 3: such a draw is refused anyway
-            if (usedSets & ~allowed) {
+            const unsigned missing = usedSets & ~allowed;
+            if (missing) {
                 unsigned bad = 0;
-                for (unsigned k = 0; k < 32; k++) if (usedSets & (1u << k)) { bad = k; break; }
+                for (unsigned k = 0; k < 32; k++) if (missing & (1u << k)) { bad = k; break; }
                 why = [NSString stringWithFormat:@"%s function %s reads descriptor set %u, which this plug-in does not bind", s ? "fragment" : "vertex", fn[s]->name.UTF8String, bad];
                 break;
             }
