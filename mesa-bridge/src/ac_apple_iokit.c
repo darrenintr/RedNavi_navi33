@@ -59,7 +59,7 @@ struct ac_drm_device {
    uint16_t pci_domain;                                         /* where the card sits on the bus, as macOS numbers it */
    uint8_t pci_bus, pci_device, pci_function;
    pthread_mutex_t lock;
-   struct vamgr low, high32;
+   struct vamgr low;
    struct amdgpu_bo **bos;                                    /* indexed by the kext's buffer handle, 1 to info.bo_limit */
    uint32_t nbos;
    uint32_t next_ctx;
@@ -376,9 +376,8 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major_version, ui
       free(dev);
       return r;
    }
-   /* The lower range from where DEV_INFO says it starts to its maximum; the 32-bit range is the 4 GB of the upper half whose high dword is address32_hi. */
+   /* The lower range from where DEV_INFO says it starts to its maximum. The kext publishes an upper half as well, but no range goes there (see ac_drm_va_range_alloc). */
    vamgr_init(&dev->low, dev->dev_info.virtual_address_offset, dev->dev_info.virtual_address_max);
-   vamgr_init(&dev->high32, dev->dev_info.high_va_offset, dev->dev_info.high_va_offset + (1ull << 32));
    dev->next_ctx = 1;
    dev->refs = 1;
    last_dev = dev;
@@ -413,7 +412,6 @@ static void dev_release(struct ac_drm_device *dev)
       last_dev = NULL;
    IOServiceClose(dev->conn);                                 /* the kext frees the buffers, the address space and the syncobjs of a closed connection */
    free(dev->low.free_list);
-   free(dev->high32.free_list);
    free(dev->bos);
    pthread_mutex_destroy(&dev->lock);
    free(dev);
@@ -893,9 +891,11 @@ int ac_drm_va_range_alloc(ac_drm_device *dev, enum amdgpu_gpu_va_range va_range_
    size = (size + 4095) & ~4095ull;
    if (va_base_alignment < 4096)
       va_base_alignment = 4096;
-   /* Policy of the bridge, not of Linux: a buffer goes to the upper half only when it has to be reachable with a 32-bit pointer (AMDGPU_VA_RANGE_32_BIT). Everything else,
-    * AMDGPU_VA_RANGE_HIGH included, is placed in the lower half, because a command buffer in the upper half hangs the compute queue and a buffer's use is not known here. */
-   struct vamgr *m = (flags & AMDGPU_VA_RANGE_32_BIT) ? &dev->high32 : &dev->low;
+   /* Every range goes into the lower half. The upper half (the canonical form the kext publishes) cannot be reached on this card: the page table of a VMID of the Navi 33 covers
+    * the low 36 bits of an address only, so an address of the upper half is walked as the address of the lower half with the same low bits and the two alias each other. Linux
+    * keeps the addresses of a user VM in the low bits for the same reason, and the shader program of the upper half is fetched through those low bits as well. */
+   (void)flags;
+   struct vamgr *m = &dev->low;
    uint64_t va;
    pthread_mutex_lock(&dev->lock);
    int r = vamgr_alloc(m, size, va_base_alignment, va_base_required, &va);

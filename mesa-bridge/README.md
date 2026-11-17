@@ -15,7 +15,7 @@ Device open and interface check, the queries (`DEV_INFO` as the Linux kernel ans
 
 ## Differences from Linux, on purpose
 
-- **Address ranges**: a buffer goes to the upper half only with `AMDGPU_VA_RANGE_32_BIT`; everything else goes to the lower half, because a command buffer in the upper half hangs the queue (`docs/COMPAT.md`).
+- **Address ranges**: every range goes into the lower half. The upper half (the canonical form the kext publishes) is not used: the page table of a VMID of the Navi 33 covers the low 36 bits of an address only, so an address of the upper half is walked as the address of the lower half with the same low bits and the two alias each other. Linux keeps the addresses of a user VM in the low bits for the same reason (`docs/NAVI33_NATIVE_BOOT_LADDER.md`, checkpoint 0.0.124).
 - **Memory placement**: buffers the CPU never maps go to device-local VRAM; VRAM-only requests to the CPU-visible part; mappable VRAM|GTT buffers (command buffers, shaders, descriptors) to host memory unless `RN_BRIDGE_VRAM_FIRST=1`. `RN_BRIDGE_NO_VRAM=1` serves everything from host memory.
 - **Queues**: one compute queue and one graphics queue, shared by all contexts of a connection; no SDMA.
 - **Sparse resources** are off (`radv_sparse_enabled` is false on macOS).
