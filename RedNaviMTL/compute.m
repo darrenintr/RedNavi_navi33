@@ -1413,6 +1413,7 @@ static void rn_trace_dump(RedNaviMTLTexture *t, unsigned draws) {
     rn_vk_vbuf (*vbs)[16] = calloc(na, sizeof(*vbs));
     NSMutableArray *temps = [NSMutableArray new];
     NSString *bad = (dr && va && fa && vbs) ? nil : @"out of memory";
+    NSUInteger ndr = 0;                                  // the draws that are run: a draw that cannot be run is skipped and the rest of the pass is run
     for (NSUInteger k = 0; k < nd && !bad; k++) {
         RNDraw *d = rp->draws[k];
         RedNaviMTLRenderPipelineState *p = d->pso;
@@ -1432,37 +1433,47 @@ static void rn_trace_dump(RedNaviMTLTexture *t, unsigned draws) {
                 rn_log("  %c buffer %d (offset %lu, %lu bytes left, %s): %s", st ? 'f' : 'v', i, (unsigned long)d->offs[st][i], (unsigned long)len, d->bufs[st][i] ? "buffer" : "setBytes", hx);
             }
         }
+        // A draw that cannot be run is skipped and the rest of the pass is run: a draw of the compositor that this plug-in cannot do is not a
+        // reason to throw the whole frame away.
         rn_vk_render *r = [p renderForPrimitive:d->prim cull:d->cull clockwise:d->clockwise];
-        if (!r) { bad = p->dead ? @"the pipeline could not be built, so the draw is skipped" : [NSString stringWithFormat:@"RADV has no pipeline for primitive type %u", d->prim]; break; }
-        bad = rn_bind_args(dev, p->n[0], p->kind[0], p->mi[0], d->bufs[0], d->offs[0], d->bytesAt[0], d->texs[0], d->samps[0], va[k], temps);
-        if (!bad) bad = rn_bind_args(dev, p->n[1], p->kind[1], p->mi[1], d->bufs[1], d->offs[1], d->bytesAt[1], d->texs[1], d->samps[1], fa[k], temps);
-        for (unsigned i = 0; !bad && i < p->n[1]; i++)                    // [[color(n)]] inputs read the pass's render target n
+        if (!r) {
+            rn_log("draw %lu is skipped: %@", (unsigned long)k, p->dead ? @"the pipeline could not be built" : [NSString stringWithFormat:@"RADV has no pipeline for primitive type %u", d->prim]);
+            continue;
+        }
+        NSString *why = rn_bind_args(dev, p->n[0], p->kind[0], p->mi[0], d->bufs[0], d->offs[0], d->bytesAt[0], d->texs[0], d->samps[0], va[ndr], temps);
+        if (!why) why = rn_bind_args(dev, p->n[1], p->kind[1], p->mi[1], d->bufs[1], d->offs[1], d->bytesAt[1], d->texs[1], d->samps[1], fa[ndr], temps);
+        for (unsigned i = 0; !why && i < p->n[1]; i++)                    // [[color(n)]] inputs read the pass's render target n
             if ((p->kind[1][i] & 0xff) == RN_AIR_COLOR_INPUT) {
                 // Metal's framebuffer fetch: the shader reads a colour attachment of the pass. In Vulkan that is an input attachment of the
                 // same attachment, which makes the pass depend on itself; the driver hangs on that, so the draw is refused and not run.
-                bad = [NSString stringWithFormat:@"the fragment function reads colour attachment %u, which this plug-in cannot fetch", p->mi[1][i]];
+                why = [NSString stringWithFormat:@"the fragment function reads colour attachment %u, which this plug-in cannot fetch", p->mi[1][i]];
             }
-        for (unsigned i = 0; !bad && i < p->nvlayout; i++) {              // vertex buffers of the vertex descriptor, by buffer index
+        for (unsigned i = 0; !why && i < p->nvlayout; i++) {              // vertex buffers of the vertex descriptor, by buffer index
             const unsigned bi = p->vlayout[i].binding;
-            if (d->bufs[0][bi]) { vbs[k][bi] = (rn_vk_vbuf){d->bufs[0][bi]->b, d->offs[0][bi]}; continue; }
+            if (d->bufs[0][bi]) { vbs[ndr][bi] = (rn_vk_vbuf){d->bufs[0][bi]->b, d->offs[0][bi]}; continue; }
             if (d->bytesAt[0][bi]) {
                 RedNaviMTLBuffer *t = [[RedNaviMTLBuffer alloc] initWithDevice:dev length:d->bytesAt[0][bi].length options:0];
-                if (!t) { bad = @"no memory for vertex data"; break; }
+                if (!t) { why = @"no memory for vertex data"; break; }
                 memcpy(rn_vk_buffer_contents(t->b), d->bytesAt[0][bi].bytes, d->bytesAt[0][bi].length);
                 [temps addObject:t];
-                vbs[k][bi] = (rn_vk_vbuf){t->b, 0};
+                vbs[ndr][bi] = (rn_vk_vbuf){t->b, 0};
                 continue;
             }
-            bad = [NSString stringWithFormat:@"no vertex buffer bound at index %u", bi];
+            why = [NSString stringWithFormat:@"no vertex buffer bound at index %u", bi];
         }
-        dr[k] = (rn_vk_draw){.pipe = r, .vbufs = vbs[k], .has_blend_color = d->hasBlendColor, .vargs = va[k], .fargs = fa[k], .has_viewport = d->hasViewport, .has_scissor = d->hasScissor, .first_vertex = d->vertexStart, .vertex_count = d->vertexCount,
-                             .instance_count = d->instanceCount, .first_instance = d->baseInstance};
-        if (d->indexBuf) { dr[k].index_buffer = d->indexBuf->b; dr[k].index_offset = d->indexOffset; dr[k].index32 = d->index32; dr[k].base_vertex = d->baseVertex; }
-        memcpy(dr[k].blend_color, d->blendColor, sizeof(dr[k].blend_color));
-        memcpy(dr[k].viewport, d->viewport, sizeof(dr[k].viewport));
-        memcpy(dr[k].scissor, d->scissor, sizeof(dr[k].scissor));
+        if (why) {
+            rn_log("draw %lu is skipped: %@", (unsigned long)k, why);
+            continue;
+        }
+        dr[ndr] = (rn_vk_draw){.pipe = r, .vbufs = vbs[ndr], .has_blend_color = d->hasBlendColor, .vargs = va[ndr], .fargs = fa[ndr], .has_viewport = d->hasViewport, .has_scissor = d->hasScissor, .first_vertex = d->vertexStart, .vertex_count = d->vertexCount,
+                                .instance_count = d->instanceCount, .first_instance = d->baseInstance};
+        if (d->indexBuf) { dr[ndr].index_buffer = d->indexBuf->b; dr[ndr].index_offset = d->indexOffset; dr[ndr].index32 = d->index32; dr[ndr].base_vertex = d->baseVertex; }
+        memcpy(dr[ndr].blend_color, d->blendColor, sizeof(dr[ndr].blend_color));
+        memcpy(dr[ndr].viewport, d->viewport, sizeof(dr[ndr].viewport));
+        memcpy(dr[ndr].scissor, d->scissor, sizeof(dr[ndr].scissor));
+        ndr++;
     }
-    int rc = bad ? -1 : rn_vk_render_pass(vk, tg, rp->nt, dr, (unsigned)nd);
+    int rc = bad ? -1 : rn_vk_render_pass(vk, tg, rp->nt, dr, (unsigned)ndr);
     if (!bad && !rc && getenv("RN_DUMP_PASSES") && rp->nt && rp->tex[0]->texel == 4 && rp->store[0]) {   // debugging: every pass's first target as a PNG in the directory named by the variable
         static unsigned seq;
         RedNaviMTLTexture *t = rp->tex[0];
@@ -1870,6 +1881,34 @@ static unsigned rn_fc_array(NSArray<NSDictionary *> *fcs, rn_air_const *out, uns
 }
 @end
 
+// The check of the descriptors a module reads against the descriptors the plug-in binds.
+//
+// The plug-in binds one descriptor per binding: the resources of the vertex stage in set 0, those of the fragment stage in set 1, and the colour inputs of a framebuffer fetch in
+// set 3. A module that reads a descriptor the plug-in does not bind would take the address of it from a set that is never bound, which stays zero, and the shader would read its
+// descriptor at address zero: that faults the graphics queue of the card (the first hub reports a read of page zero by the data cache of the shader, 0x10153c) and no reset brings
+// the queue back. The check is on the (set, binding) pairs of the module and not on the sets alone: an array of textures at one binding (the plug-in binds one descriptor per
+// binding) and the table of the translator (which the plug-in does not bind at all) are caught by it.
+//
+// stage: 0 for a kernel or a vertex function, 1 for a fragment function. The reason of the refusal, or nil when the module reads nothing the plug-in does not bind.
+static NSString *rn_descriptors_ok(unsigned stage, const uint32_t *spv, size_t bytes, const rn_vk_binding *binds, unsigned n) {
+    rn_air_descriptor d[64];
+    const unsigned nd = rn_air_spirv_descriptors(spv, bytes, d, 64);
+    if (nd == (unsigned)-1) return @"has more descriptors than this plug-in can look at";
+    for (unsigned i = 0; i < nd; i++) {
+        const unsigned set = d[i].set, binding = d[i].binding;
+        unsigned found = 0;
+        for (unsigned k = 0; k < n; k++) {
+            if (binds[k].binding != binding) continue;
+            if (set == 3) found = binds[k].kind == RN_VK_INPUT_ATTACHMENT;      // the colour inputs of a fragment function
+            else found = set == stage;
+            break;
+        }
+        if (!found) return [NSString stringWithFormat:@"reads the descriptor %u of the set %u, which this plug-in does not bind", binding, set];
+        if (d[i].count != 1) return [NSString stringWithFormat:@"reads %u descriptors at the binding %u, which this plug-in binds one by one", d[i].count, binding];
+    }
+    return nil;
+}
+
 // A compute pipeline state from a function of a library: the function's bitcode goes to the translator (rn_air.h), the SPIR-V to RADV.
 static id rn_pso_from_function(id<MTLDevice> dev, id fobj, NSError **error) {
     if (error) *error = nil;
@@ -1901,9 +1940,9 @@ static id rn_pso_from_function(id<MTLDevice> dev, id fobj, NSError **error) {
                     binds[i].sampler = &sds[i];
                 }
             }
-            const unsigned usedSets = rn_air_spirv_sets(spv, spvBytes);
-            if (usedSets & ~1u) {                                     // the kernel reads a set the plug-in does not bind: the shader would read its descriptors from address zero
-                why = @"the kernel reads a descriptor set that this plug-in does not bind";
+            const NSString *bad = rn_descriptors_ok(0, spv, spvBytes, binds, n);    // the kernel reads a descriptor the plug-in does not bind: the shader would read it from address zero
+            if (bad) {
+                why = [NSString stringWithFormat:@"the kernel %@", bad];
                 rn_air_free(spv, spvBytes);
             } else {
                 rn_vk_compute *c = n ? rn_vk_compute_create(vk, spv, spvBytes, n, binds, info.dispatch_push_bytes, 2) : NULL;
@@ -1954,7 +1993,6 @@ static id rn_render_pso_from_descriptor(id<MTLDevice> dev, MTLRenderPipelineDesc
         }
         p->names[s] = fn[s]->name;
         p->spv[s] = [NSData dataWithBytes:spv length:spvBytes];
-        const unsigned usedSets = rn_air_spirv_sets(spv, spvBytes);
         if (getenv("RN_SPV_OVERRIDE_DIR") || getenv("RN_DUMP_SPV")) {              // debugging: a module is known by the FNV-1a hash of its SPIR-V; a file <hash>.spv in the override directory replaces it
             uint32_t h = 2166136261u; for (size_t b = 0; b < spvBytes; b++) h = (h ^ ((const uint8_t *)spv)[b]) * 16777619u;
             if (getenv("RN_DUMP_SPV")) rn_log("spv hash %08x: %s %s (%lu bytes)", h, s ? "fragment" : "vertex", fn[s]->name.UTF8String, (unsigned long)spvBytes);
@@ -1968,7 +2006,6 @@ static id rn_render_pso_from_descriptor(id<MTLDevice> dev, MTLRenderPipelineDesc
             NSString *f = [NSString stringWithFormat:@"%s/%02u_%s_%s.spv", getenv("RN_DUMP_SPV"), spvSeq++, s ? "frag" : "vert", fn[s]->name.UTF8String];
             [p->spv[s] writeToFile:f atomically:NO];
         }
-        rn_air_free(spv, spvBytes);
         unsigned n = info.binding_count < RN_VK_MAX_BINDINGS ? info.binding_count : RN_VK_MAX_BINDINGS;
         p->n[s] = n;
         for (unsigned i = 0; i < n; i++) {
@@ -1981,15 +2018,11 @@ static id rn_render_pso_from_descriptor(id<MTLDevice> dev, MTLRenderPipelineDesc
                 p->binds[s][i].sampler = &p->sampl[s][i];
             }
         }
-        {   // a module that reads a set the plug-in does not bind would read its descriptors from address zero, which faults the graphics queue of the card
-            unsigned allowed = s ? (1u << 1) : (1u << 0);
-            for (unsigned i = 0; i < n; i++)
-                if (s && p->kind[1][i] == RN_AIR_COLOR_INPUT) allowed |= 1u << 3;    // the colour inputs are in set 3: such a draw is refused anyway
-            const unsigned missing = usedSets & ~allowed;
-            if (missing) {
-                unsigned bad = 0;
-                for (unsigned k = 0; k < 32; k++) if (missing & (1u << k)) { bad = k; break; }
-                why = [NSString stringWithFormat:@"%s function %s reads descriptor set %u, which this plug-in does not bind", s ? "fragment" : "vertex", fn[s]->name.UTF8String, bad];
+        {   // a module that reads a descriptor the plug-in does not bind would read it from address zero, which faults the graphics queue of the card
+            const NSString *bad = rn_descriptors_ok(s, spv, spvBytes, p->binds[s], p->n[s]);
+            rn_air_free(spv, spvBytes);
+            if (bad) {
+                why = [NSString stringWithFormat:@"%s function %s %@", s ? "fragment" : "vertex", fn[s]->name.UTF8String, bad];
                 break;
             }
         }

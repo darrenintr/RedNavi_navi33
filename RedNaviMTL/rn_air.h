@@ -67,13 +67,21 @@ typedef struct { int32_t index; const char *name; uint32_t size; const void *dat
 // translator library without rn_air_translate_stage_fc fails here when nconsts is not 0.
 int rn_air_translate_stage_fc(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen);
 void rn_air_free(uint32_t *spirv, size_t bytes);
-// The descriptor sets a SPIR-V module reads from, as a bit per set number.
+// One descriptor a SPIR-V module reads: the set, the binding, and how many descriptors of it (0 when the array has no fixed length).
+typedef struct { uint32_t set; uint32_t binding; uint32_t count; } rn_air_descriptor;
+// The descriptors a SPIR-V module reads, one by one.
 //
-// The plug-in binds set 0 (the resources of the vertex stage), set 1 (the resources of the fragment stage) and set 3 (the colour inputs of a framebuffer fetch).
-// The translator puts its bindless heap in set 2: a module that reads it takes the address of its descriptors from a set that is never bound, which stays zero,
-// and the shader reads its descriptor at address zero. That faults the graphics queue of the card (the first hub reports a read of page zero by the data cache of
-// the shader, 0x10153c) and no reset brings the queue back, so a module that needs a set the plug-in does not bind is refused before it runs.
-unsigned rn_air_spirv_sets(const uint32_t *spirv, size_t bytes);
+// The plug-in binds one descriptor per binding: the resources of the vertex stage in set 0, those of the fragment stage in set 1, and the colour inputs of a
+// framebuffer fetch in set 3. A module that reads a descriptor the plug-in does not bind would take the address of it from a set that is never bound, which stays
+// zero, and the shader would read its descriptor at address zero. That faults the graphics queue of the card (the first hub reports a read of page zero by the
+// data cache of the shader, 0x10153c) and no reset brings the queue back, so a module that needs a descriptor the plug-in does not bind is refused before it runs.
+//
+// The check is on the (set, binding) pairs of the module and not on the sets alone: an array of textures at one binding (the plug-in binds one descriptor per
+// binding) and the table of the translator (which the plug-in does not bind at all) are caught by it.
+//
+// The number of the descriptors, or (unsigned)-1 when the module holds more of the types, of the constants or of the decorations than this function can look at,
+// which means that the plug-in does not know what the module reads.
+unsigned rn_air_spirv_descriptors(const uint32_t *spirv, size_t bytes, rn_air_descriptor *out, unsigned max);
 
 #ifdef __cplusplus
 }

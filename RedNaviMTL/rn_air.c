@@ -12,6 +12,13 @@
 #include <sys/wait.h>
 #include <errno.h>
 
+// The translator has two ways of giving a shader its textures. The ordinary one gives every texture its own descriptor in the set of its stage, which is what this plug-in
+// binds. The other one (the translator calls it bindless-all) puts the textures into a heap of 131072 slots in descriptor set 2 and lets the shader read the slot out of a
+// table. This plug-in does not bind that set: a module that reads it takes the address of its descriptors from a set that is never bound, which stays zero, and the shader
+// reads its descriptor at address zero. That faults the graphics queue of the card (the first hub reports a read of page zero by the data cache of the shader, 0x10153c)
+// and no reset brings the queue back. The switch turns the heap off; it is in the key of the cache, so the modules of the old cache (with the heap in them) are not used.
+#define RN_AIR_NO_BINDLESS_ALL 1
+
 typedef void (*free_fn)(void *, size_t);
 
 static void *g_lib;
@@ -158,6 +165,8 @@ static uint64_t cache_key(const char *dir, int stage, const void *bitcode, size_
     if (!lib_stamp) lib_stamp = translator_stamp(dir);
     uint64_t h = 14695981039346656037ull;
     h = fnv(h, &lib_stamp, sizeof(lib_stamp));
+    const uint64_t heap = RN_AIR_NO_BINDLESS_ALL;    // the mode of the translator is in the key: the modules of the two modes are not the same modules
+    h = fnv(h, &heap, sizeof(heap));
     h = fnv(h, &stage, sizeof(stage));
     h = fnv(h, entry, strlen(entry) + 1);
     h = fnv(h, bitcode, bytes);
@@ -276,6 +285,8 @@ int rn_air_translate_stage(const char *dir, int stage, const void *bitcode, size
 
 int rn_air_translate_stage_fc(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
     if (load(dir, err, errlen)) return 1;
+    // The heap of the translator is off (see RN_AIR_NO_BINDLESS_ALL): the textures of the module come back as the plain descriptors of the set of the stage.
+    setenv("NVMTL_NO_BINDLESS_ALL", "1", 1);
     if (nconsts && !g_translate_fc) { snprintf(err, errlen, "the AIR translator library has no rn_air_translate_stage_fc (function constants)"); return 1; }
     const char *cdir = cache_dir();
     // The text of the functions (the bitcode of llvm-dis) may be cached by another process: a process that may not run the tools (the window server) needs it, because the
@@ -305,16 +316,83 @@ void rn_air_free(uint32_t *spirv, size_t bytes) {
     if (g_free) g_free(spirv, bytes);
 }
 
-// The descriptor sets a module reads from (see rn_air.h).
-unsigned rn_air_spirv_sets(const uint32_t *spirv, size_t bytes) {
-    unsigned sets = 0;
-    if (!spirv || bytes < 20 || bytes % 4) return 0;
-    for (size_t i = 5; i * 4 + 4 <= bytes;) {
+// The descriptors a module reads (see rn_air.h).
+//
+// A module is a stream of instructions: the first word of one is its length in words (the upper half) and its opcode (the lower half), and the rest are its operands. The
+// ids of a module are dense but the number of the types, of the constants and of the decorations is small, so the instructions are looked at again for every descriptor:
+// a module of a hundred thousand words and a few dozen descriptors is read in a few milliseconds, and a pipeline is made once.
+#define RN_SPIRV_OP_DECORATE 71
+#define RN_SPIRV_OP_TYPE_ARRAY 28
+#define RN_SPIRV_OP_TYPE_POINTER 32
+#define RN_SPIRV_OP_TYPE_RUNTIME_ARRAY 29
+#define RN_SPIRV_OP_CONSTANT 43
+#define RN_SPIRV_OP_VARIABLE 59
+#define RN_SPIRV_DECORATION_BINDING 33
+#define RN_SPIRV_DECORATION_DESCRIPTOR_SET 34
+#define RN_SPIRV_SC_UNIFORM_CONSTANT 0          // the images and the samplers
+#define RN_SPIRV_SC_UNIFORM 2                  // the uniform buffers
+#define RN_SPIRV_SC_STORAGE_BUFFER 12          // the storage buffers
+
+// The first instruction of the module with this opcode whose result (or target) is this id, or NULL. The id sits at the given word of the instruction.
+static const uint32_t *spirv_find(const uint32_t *spirv, size_t words, unsigned op, unsigned idpos, uint32_t id) {
+    for (size_t i = 5; i + idpos < words;) {
         const uint32_t word = spirv[i];
         const unsigned count = word >> 16;
-        if (!count || (i + count) * 4 > bytes) break;
-        if ((word & 0xffff) == 71 && count >= 4 && spirv[i + 2] == 34 && spirv[i + 3] < 32) sets |= 1u << spirv[i + 3];   // OpDecorate, Decoration DescriptorSet
+        if (!count || i + count > words) break;
+        if ((word & 0xffff) == op && spirv[i + idpos] == id) return &spirv[i];
         i += count;
     }
-    return sets;
+    return NULL;
+}
+
+// The value of a decoration of an id (Decoration DescriptorSet or Binding), or (uint32_t)-1 when the id has no such decoration.
+static uint32_t spirv_decoration(const uint32_t *spirv, size_t words, uint32_t id, unsigned decoration) {
+    for (size_t i = 5; i + 3 < words;) {
+        const uint32_t word = spirv[i];
+        const unsigned count = word >> 16;
+        if (!count || i + count > words) break;
+        if ((word & 0xffff) == RN_SPIRV_OP_DECORATE && spirv[i + 1] == id && spirv[i + 2] == decoration && count >= 4) return spirv[i + 3];
+        i += count;
+    }
+    return (uint32_t)-1;
+}
+
+// How many descriptors a variable holds: one, or the length of the array it is, or 0 when the array has no fixed length.
+static uint32_t spirv_count(const uint32_t *spirv, size_t words, uint32_t pointee) {
+    const uint32_t *arr = spirv_find(spirv, words, RN_SPIRV_OP_TYPE_ARRAY, 1, pointee);
+    if (arr) {
+        const uint32_t *c = spirv_find(spirv, words, RN_SPIRV_OP_CONSTANT, 2, arr[3]);    // the length of an array is a constant
+        return c ? c[3] : 0;
+    }
+    if (spirv_find(spirv, words, RN_SPIRV_OP_TYPE_RUNTIME_ARRAY, 1, pointee)) return 0;  // an array without a length: the heap of the translator
+    return 1;
+}
+
+unsigned rn_air_spirv_descriptors(const uint32_t *spirv, size_t bytes, rn_air_descriptor *out, unsigned max) {
+    if (!spirv || bytes < 20 || bytes % 4) return (unsigned)-1;
+    const size_t words = bytes / 4;
+    unsigned n = 0;
+    for (size_t i = 5; i + 3 < words;) {
+        const uint32_t word = spirv[i];
+        const unsigned count = word >> 16;
+        if (!count || i + count > words) break;
+        // OpVariable: the type, the result, the storage class
+        if ((word & 0xffff) == RN_SPIRV_OP_VARIABLE && count >= 4) {
+            const uint32_t type = spirv[i + 1], id = spirv[i + 2], sc = spirv[i + 3];
+            if (sc == RN_SPIRV_SC_UNIFORM_CONSTANT || sc == RN_SPIRV_SC_UNIFORM || sc == RN_SPIRV_SC_STORAGE_BUFFER) {
+                const uint32_t *ptr = spirv_find(spirv, words, RN_SPIRV_OP_TYPE_POINTER, 1, type);
+                const uint32_t set = spirv_decoration(spirv, words, id, RN_SPIRV_DECORATION_DESCRIPTOR_SET);
+                const uint32_t binding = spirv_decoration(spirv, words, id, RN_SPIRV_DECORATION_BINDING);
+                if (ptr && set != (uint32_t)-1 && binding != (uint32_t)-1) {
+                    if (n >= max) return (unsigned)-1;
+                    out[n].set = set;
+                    out[n].binding = binding;
+                    out[n].count = spirv_count(spirv, words, ptr[3]);
+                    n++;
+                }
+            }
+        }
+        i += count;
+    }
+    return n;
 }
