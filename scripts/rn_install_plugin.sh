@@ -7,6 +7,7 @@
 set -e
 NEW=${1:-/Users/Shared/rnstage/RedNaviMTLDriver.bin}
 LIB=${2:-/Users/Shared/rnstage/librn_air2spirv.dylib}
+PLIST=${3:-/Users/Shared/rnstage/Info.plist}
 B=/Library/GPUBundles/RedNaviMTLDriver.bundle
 [ -f "$NEW" ] || { echo "$NEW not found"; exit 1; }
 [ -d "$B" ] || { echo "$B is not installed (scripts/install_mtl_stub.sh installs the whole bundle)"; exit 1; }
@@ -20,6 +21,12 @@ if [ -f "$LIB" ]; then
   echo "the translator library is replaced too (the key of the cache of the translations is its hash)"
 else
   echo "no translator library staged: the one of the bundle stays, and the window server will miss every translation of the cache"
+fi
+if [ -f "$PLIST" ]; then
+  cp "$PLIST" "$B/Contents/Info.plist"
+  chown root:wheel "$B/Contents/Info.plist"
+  chmod 644 "$B/Contents/Info.plist"
+  echo "the version of the bundle is $(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$B/Contents/Info.plist")"
 fi
 xattr -cr "$B"
 codesign -f -s - "$B"
