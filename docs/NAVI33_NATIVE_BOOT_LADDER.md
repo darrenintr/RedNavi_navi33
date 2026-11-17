@@ -4981,7 +4981,9 @@ latches a fault of the graphics queue: status 0x101536, the address
 (`gc_11_0_3_sh_mask.h`): the low word is the page number of the
 address and the high word the four bits above it, so the address of the
 fault is 0xa5061000. The status says what the fault is: a mapping
-error, a read, the client 10 (the data cache of the shader), the VMID 0.
+error, a read, the client 10 (the data cache of the shader), the VMID
+(the field is bits 20 to 23; 0.0.127 reads it as 1, this line read it
+as 0).
 The round of 0.0.124 had the status 0x101537 and the address
 0x853c91000, whose bit 47 is set: the upper half. The new address is in
 the lower half and the high word of the register is zero.
@@ -5010,6 +5012,97 @@ in the user data of the command stream (the words 0x002c0003,
 vertex shader reads, and the way the index reaches the shader. The
 comparison with the card that works (the 7800 XT) is the other way
 round: the same plug-in, the same command stream, the same state.
+
+### The fault of the first hub, read field by field, and the state of the command stream (0.0.127, 2026-11-17)
+
+**The VMID of the fault is 1, not 0.** The status of the first hub is
+0x101536, and the header of the card
+(`gc_11_0_3_sh_mask.h`, `GCVM_L2_PROTECTION_FAULT_STATUS`) says what
+the bits are: MORE_FAULTS is bit 0, WALKER_ERROR bits 1 to 3,
+PERMISSION_FAULTS bits 4 to 7, MAPPING_ERROR bit 8, CID bits 9 to 17,
+RW bit 18, ATOMIC bit 19, VMID bits 20 to 23, VF bit 24. Read that way
+the status says: no further fault, a walk error of 3, permission
+faults of 3, a mapping error, the client 10 (the data cache of the
+shader), a read and not an atomic, the VMID 1, and no virtual
+function. The round of 0.0.126 read the VMID as 0; the field is bits 20
+to 23 and it says 1.
+
+**VMID 1 is the user VMID with a page table of its own**, so the page
+table of the graphics queue is in place and the fault is not "the
+address is outside the space of the connection". The fault is a read of
+a page that the page table of VMID 1 does not have.
+
+**The command stream is the one of Mesa and it is right for this card.**
+The bridge copies the command buffer into the address space of the
+connection without touching it, so the bytes in
+`/tmp/rn-s4/maps/va_26000.bin` are the bytes Mesa built. Decoded by
+hand, the graphics part of the stream programs the registers of the
+NGG stage exactly as Mesa's `radv_precompute_registers_pgm` picks them
+for gfx11 (`AC_HW_NEXT_GEN_GEOMETRY_SHADER`): the program of the
+vertex shader at the register 0x00c8, which is
+`SPI_SHADER_PGM_LO_ES` (0xB320), with the value 0x108c; the resources
+at 0x008a (`SPI_SHADER_PGM_RSRC1_GS`, 0xB228) and 0x008b
+(`RSRC2_GS`, 0xB22C), at 0x0087 (`RSRC3_GS`, 0xB21C) and at 0x0081
+(`RSRC4_GS`, 0xB204). The user data of the stage is at 0x008c to
+0x008f (`SPI_SHADER_USER_DATA_GS_0` to 3, 0xB230 to 0xB23C): 0x12000
+in the first draw and 0x12040 in the failing one, 0, 0x11000 and 0.
+The descriptors in the set at 0x11000 are the ones of the plug-in, and
+the index buffer of the failing draw is at 0x540220 in that run, inside
+a range the bridge had mapped.
+
+**The program of the shaders is there.** Mesa writes the address of a
+program shifted right by 8 (`radeon_set_sh_reg(pgm_lo, va >> 8)`), so
+the program of the vertex shader is at 0x108c00, the one of the fragment
+shader at 0x108e00 and the one of the compute shader at 0x108f00. All
+three are inside the range at 0x106000 (256 KB) that the bridge mapped
+in that run. The program of the compute shader is in the same range and
+the compute queue works.
+
+**The fetch is the NGG one.** The program of the vertex shader is an
+ESGS on this card (`ACO shader stage: SW (VS), HW
+(NEXT_GEN_GEOMETRY_SHADER)`). It loads a descriptor with
+`s_load_dwordx4` and reads with `buffer_load_dwordx4 ... idxen`: the
+address of the read is the base of the descriptor plus the index times
+the stride of the descriptor.
+
+**Two things the address of the fault is not.** It is not an immediate
+in the program: a byte scan of the 256 KB of the program holds no
+0xa5061 and no 0xa5061000. And no descriptor of the two sets gives it
+as the base plus the offset plus the index times the stride.
+
+**The hub of the kext was compared with the kernel's.** The registers
+of `rn_gfxhub_enable` are the ones of `gfxhub_v11_5_0.c` one by one,
+and the page table of the user VMIDs sits where the kernel puts it:
+the kext writes the base of the page table of VMID 1 at the register
+`GCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32` with no offset, which is
+the same register as `GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32` with
+the offset `ctx_addr_distance` that
+`gfxhub_v11_5_0_setup_vm_pt_regs` uses for the same VMID. The hub is
+therefore not the one that is obviously wrong.
+
+**The tool now says what the address of a fault is.** The two registers
+of the address hold the page number of the address, not the address.
+The tool printed them as the address, so the fault at 0xa5061000 was
+shown as 0x000a5061; it now prints the page number and the address it
+stands for (commit `fc6d719`).
+
+**What is verified**: the fault is a read by the data cache of the
+shader under VMID 1 at the address 0xa5061000, a page that the page
+table does not have; the command stream of Mesa programs the registers
+of the NGG stage of gfx11 the way its own source says it does; the
+program of every shader of the run is inside a mapped range; the user
+data and the descriptors are right.
+**What is not verified**: why the fetch reads that page, and that the
+desktop is composed by the GPU. The picture stays empty.
+
+**The next experiment** changes one thing: `RADV_DEBUG=nongg`, which
+makes Mesa compile the vertex shader for the old path instead of the NGG
+one, and the fetch in the program is then the one of the hardware and
+not the one of the shader. If the picture comes out, the fault is in
+the NGG path of this card; if the fault is the same, the fault is in
+the graphics path in general. The graphics queue of the run before is
+dead (there is no way to bring it back without a boot), so this needs
+a boot of its own.
 
 ## What checkpoint 5 does, in order
 
@@ -5172,6 +5265,18 @@ with `NAVI33_RLC_AUTOLOAD_UNSAFE=1`, and the Makefile does not track
 compiler flag changes: a clean rebuild is mandatory.
 
 ## Not verified on hardware
+
+Checkpoint 0.0.127 — the fault of the first hub of the graphics queue — was
+read on the card (2026-11-17, the boot at 08:32 and the sandbox that
+followed it): the fault is a read by the data cache of the shader under
+VMID 1 at the address 0xa5061000, a page that the page table of that VMID
+does not have, the command stream of Mesa programs the registers of the NGG
+stage of gfx11 the way its own source says it does, and the program of
+every shader of the run is inside a range that was mapped. What is still
+read from the sources rather than measured: why the fetch of the vertex
+shader reads that page. The comparison with the card that works (the 7800
+XT) has not been made: it needs the same plug-in and the same command
+stream on that card.
 
 Checkpoint 0.0.117 — the framebuffer slot of this card — ran on the card
 (2026-11-16, the boot at 07:31 from the stick): the registry holds one
