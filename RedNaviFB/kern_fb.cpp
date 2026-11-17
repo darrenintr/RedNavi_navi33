@@ -614,18 +614,23 @@ public:
         return kIOReturnSuccess;
     }
 
+    // The family asks for the mode 0 as well as the modes it got from getDisplayModes (the probe of the 0.0.3 kext
+    // shows it ask for the pixel information of the mode 0, which this driver had no answer for, and that is the
+    // one call that failed: "Failed to obtain mode info from IOFBGetDisplayModeInformation()", after which CoreDisplay
+    // set the mode of the display to 0 and nothing was ever presented). The mode 0 is the mode on the wire.
     IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) APPLE_KEXT_OVERRIDE {
-        if (mode < 1 || static_cast<uint32_t>(mode) > modeCount) {
+        uint32_t index = mode ? static_cast<uint32_t>(mode) - 1 : curMode;
+        if (mode > modeCount || index >= modeCount) {
             noteMode(3, mode, modeCount, 0, 0, 0, 0, kIOReturnUnsupportedMode);
             return kIOReturnUnsupportedMode;
         }
-        const RNFbMode &m = modes[mode - 1];
+        const RNFbMode &m = modes[index];
         bzero(info, sizeof(*info));
         info->nominalWidth = m.w;
         info->nominalHeight = m.h;
         info->refreshRate = m.refresh << 16;
         info->maxDepthIndex = 0;
-        info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode == 1 ? kDisplayModeDefaultFlag : 0);
+        info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (index == curMode ? kDisplayModeDefaultFlag : 0);
         // Experiment (boot-arg rednavi_fb_accbacked=1): a mode the accelerator scans out carries kDisplayModeAcceleratorBackedFlag (IOGraphicsTypes.h); the accelerator's display machine
         // says "framebuffer active" (and its pipe accepts transactions) only for such a mode, if the guess of 2026-11-07 holds. Neither Intel's registry entry nor ours had it.
         static uint32_t accBacked = 0, accRead = 0;
@@ -640,7 +645,7 @@ public:
     // getInformationForDisplayMode. Unverified on hardware until the log shows what WindowServer does next.
     IOReturn getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info) APPLE_KEXT_OVERRIDE {
         if (!(fbExp() & 1)) return IOFramebuffer::getTimingInfoForDisplayMode(mode, info);
-        if (!info || mode < 1 || static_cast<uint32_t>(mode) > modeCount) return kIOReturnUnsupportedMode;
+        if (!info || mode > modeCount || (mode ? static_cast<uint32_t>(mode) - 1 : curMode) >= modeCount) return kIOReturnUnsupportedMode;
         bzero(info, sizeof(*info));
         info->appleTimingID = kIOTimingIDInvalid;
         info->flags = 0;
@@ -665,11 +670,12 @@ public:
 
     IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture,
                                  IOPixelInformation *pi) APPLE_KEXT_OVERRIDE {
-        if (mode < 1 || static_cast<uint32_t>(mode) > modeCount || depth != 0 || aperture != kIOFBSystemAperture) {
+        uint32_t index = mode ? static_cast<uint32_t>(mode) - 1 : curMode;
+        if (mode > modeCount || index >= modeCount || depth != 0 || aperture != kIOFBSystemAperture) {
             noteMode(5, mode, depth, aperture, 0, 0, 0, kIOReturnUnsupportedMode);
             return kIOReturnUnsupportedMode;
         }
-        const RNFbMode &m = modes[mode - 1];
+        const RNFbMode &m = modes[index];
         bzero(pi, sizeof(*pi));
         strlcpy(pi->pixelFormat, IO32BitDirectPixels, sizeof(pi->pixelFormat));
         pi->flags = 0;
