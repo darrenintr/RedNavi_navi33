@@ -203,10 +203,12 @@ int main(int argc, char **argv) {
     kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &c);
     if (kr != KERN_SUCCESS) { printf("IOServiceOpen: 0x%x (administrator or boot-arg rednavi_uc_anyone=1)\n", kr); return 1; }
 
-    if (argc > 1 && !strcmp(argv[1], "reset")) {               // reset the compute queue and nothing else (after a test left it stuck)
+    if (argc > 1 && !strcmp(argv[1], "reset")) {               // reset [gfx]: the compute queue, or the graphics queue when the word gfx follows, and nothing else (after a test left it stuck)
         struct rn_uc_reset_result rr; size_t rrSize = sizeof(rr);
-        kr = IOConnectCallStructMethod(c, RN_UC_QUEUE_RESET, NULL, 0, &rr, &rrSize);
-        printf("queue reset: 0x%x, status %u, resets so far %u\n", kr, rr.status, rr.resets);
+        const bool gfx = argc > 2 && !strcmp(argv[2], "gfx");
+        const uint32_t one = 1;
+        kr = IOConnectCallStructMethod(c, RN_UC_QUEUE_RESET, gfx ? (const void *)&one : NULL, gfx ? sizeof(one) : 0, &rr, &rrSize);
+        printf("%s queue reset: 0x%x, status %u, resets so far %u\n", gfx ? "graphics" : "compute", kr, rr.status, rr.resets);
         IOServiceClose(c);
         return kr || rr.status ? 2 : 0;
     }
