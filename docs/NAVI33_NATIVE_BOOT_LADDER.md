@@ -4947,6 +4947,70 @@ the device it presents to Mesa, but DEV_INFO of the kext and `rn_uapi.h`
 still promise the half that the walk cannot reach. That promise is
 withdrawn in the kext itself in a later checkpoint.
 
+### The addresses are in the lower half now, and the fault is somewhere else (0.0.126, 2026-11-17)
+
+**The upper half is gone.** The run of the sandbox with the driver of
+0.0.125 (Mesa 27.0.0-devel, git-bd830ce2ee, the patch of the bridge) has
+31 ranges of the connection and every one of them is in the lower half.
+The round of 0.0.124 had four of them in the upper half: the program of
+the shader at 0xffff800000000000, the two descriptor sets at
+0xffff800000040000 and 0xffff800000041000, and the table of the vertex
+fetch at 0xffff800000200000 (2.8 MB). The table of the vertex fetch is
+now at 0x600000, the two descriptor sets at 0x11000 and 0x12000, and the
+program of the shader with them.
+
+**The shader builds the address out of a zero.** The assembly of the
+fragment shader (RADV_DEBUG=asm) copies the user data into a pair of
+SGPRs and sets the second half of the pair to zero:
+`s_mov_b32 %31778:s[2]` and `s_mov_b32 0`. The high dword of the
+address is therefore zero, which is what the fix of 0.0.125 was for.
+
+**The descriptors are right.** The descriptor set of the fragment shader
+holds the addresses of the buffers of the plug-in: 0x180160, 0x180120
+and 0x180000, which are the data of the vertex buffer at 352 and at 288
+and at 0, the three offsets the plug-in logged. The draw is indexed, and
+the packet `PKT3_DRAW_INDEX_2` (0x27) of the command stream names the
+address of the index buffer (0x180220, high dword 0), the number of the
+indexes past it (130800, the rest of the buffer in 16-bit indexes) and
+the number of the indexes of the draw (6). The six indexes are in the
+buffer where they should be: 0, 1, 2, 2, 3, 0.
+
+**The fault is still there, and it is somewhere else.** The first hub
+latches a fault of the graphics queue: status 0x101536, the address
+0xa5061 in the low word. AMD names the two registers of the address
+(`gc_11_0_3_sh_mask.h`): the low word is the page number of the
+address and the high word the four bits above it, so the address of the
+fault is 0xa5061000. The status says what the fault is: a mapping
+error, a read, the client 10 (the data cache of the shader), the VMID 0.
+The round of 0.0.124 had the status 0x101537 and the address
+0x853c91000, whose bit 47 is set: the upper half. The new address is in
+the lower half and the high word of the register is zero.
+
+**The address is not in the address space of the connection and is not
+in it either.** No range of the connection covers the page 0xa5061, and
+no word of any range holds the value 0xa5061 or 0xa5061000. The
+arithmetic fits a vertex attribute read with a wrong index: 0xa5061000
+is 0x180000 plus 148421632 times 16, and the vertex shader reads its
+attributes at the address of the buffer plus the index times the stride
+(strides of 48, 12 and 16 in the assembly). But the index buffer and the
+vertex buffer are both right, so what the fetch does with them is not
+known yet.
+
+**What is verified**: every range of the connection is in the lower half;
+the shader builds the address of a 32-bit pointer with a high dword of
+zero; the descriptors, the index buffer and the draw packet are right;
+the fault is a read at 0xa5061000 and it is the same in two runs.
+**What is not verified**: why the fetch reads that page, and that the
+desktop is composed by the GPU. The plug-in encodes 44 draws and the
+last pass fails; the picture stays empty.
+
+**The next experiment** looks at the fetch itself: the state of the NGG
+in the user data of the command stream (the words 0x002c0003,
+0x00030006, 0x01bf0001 and 0x003ffffd), the vertex descriptor table the
+vertex shader reads, and the way the index reaches the shader. The
+comparison with the card that works (the 7800 XT) is the other way
+round: the same plug-in, the same command stream, the same state.
+
 ## What checkpoint 5 does, in order
 
 The order is the one the project's own policy demands
