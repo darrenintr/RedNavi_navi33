@@ -72,6 +72,21 @@ class AMDRedNaviFB : public IOFramebuffer {
         publishDiag();
     }
 
+    // The mode path. CoreDisplay asks the framebuffer for the mode of the display and gets nothing back: its own log
+    // says "Failed to obtain mode info from IOFBGetDisplayModeInformation()" and then sets the mode to 0 (2026-11-17),
+    // and the family publishes the framebuffer's configuration with a refresh of 0 Hz. Every call of this group is
+    // recorded here, with what was answered, and published as the property "fb-mode-log" (read with ioreg).
+    static const unsigned kRNFbModeLog = 48;
+    uint32_t modeLog[kRNFbModeLog][8] {};
+    uint32_t modePos {0};
+
+    void noteMode(uint32_t code, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5, uint32_t r) {
+        uint32_t *e = modeLog[modePos % kRNFbModeLog];
+        e[0] = code; e[1] = a0; e[2] = a1; e[3] = a2; e[4] = a3; e[5] = a4; e[6] = a5; e[7] = r;
+        modePos++;
+        publishDiag();
+    }
+
     void publishDiag() {
         uint32_t px[16] = {};
         uint32_t sum = 0;
@@ -91,9 +106,12 @@ class AMDRedNaviFB : public IOFramebuffer {
         OSData *p = OSData::withBytes(px, sizeof(px));
         OSNumber *h = OSNumber::withNumber(sum, 32);
         OSNumber *n = OSNumber::withNumber(attrPos, 32);
-        if (c && a && k && p && h && n) {
+        OSData *ml = OSData::withBytes(modeLog, sizeof(modeLog));
+        OSNumber *mc = OSNumber::withNumber(modePos, 32);
+        if (c && a && k && p && h && n && ml && mc) {
             d->setObject("calls", c); d->setObject("attr-sel", a); d->setObject("attr-kind", k);
             d->setObject("pixels", p); d->setObject("hash", h); d->setObject("count", n);
+            d->setObject("mode-log", ml); d->setObject("mode-count", mc);
             setProperty("fb-diag", d);
         }
         if (c) c->release();
@@ -102,6 +120,8 @@ class AMDRedNaviFB : public IOFramebuffer {
         if (p) p->release();
         if (h) h->release();
         if (n) n->release();
+        if (ml) ml->release();
+        if (mc) mc->release();
         d->release();
     }
 
@@ -583,15 +603,22 @@ public:
 
     const char *getPixelFormats() APPLE_KEXT_OVERRIDE { return IO32BitDirectPixels; }
 
-    IOItemCount getDisplayModeCount() APPLE_KEXT_OVERRIDE { return modeCount; }
+    IOItemCount getDisplayModeCount() APPLE_KEXT_OVERRIDE {
+        noteMode(1, modeCount, 0, 0, 0, 0, 0, 0);
+        return modeCount;
+    }
 
     IOReturn getDisplayModes(IODisplayModeID *ids) APPLE_KEXT_OVERRIDE {
         for (uint32_t i = 0; i < modeCount; i++) ids[i] = static_cast<IODisplayModeID>(i + 1);
+        noteMode(2, modeCount, ids ? ids[0] : 0, 0, 0, 0, 0, kIOReturnSuccess);
         return kIOReturnSuccess;
     }
 
     IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) APPLE_KEXT_OVERRIDE {
-        if (mode < 1 || static_cast<uint32_t>(mode) > modeCount) return kIOReturnUnsupportedMode;
+        if (mode < 1 || static_cast<uint32_t>(mode) > modeCount) {
+            noteMode(3, mode, modeCount, 0, 0, 0, 0, kIOReturnUnsupportedMode);
+            return kIOReturnUnsupportedMode;
+        }
         const RNFbMode &m = modes[mode - 1];
         bzero(info, sizeof(*info));
         info->nominalWidth = m.w;
@@ -604,6 +631,7 @@ public:
         static uint32_t accBacked = 0, accRead = 0;
         if (!accRead) { accRead = 1; PE_parse_boot_argn("rednavi_fb_accbacked", &accBacked, sizeof(accBacked)); }
         if (accBacked) info->flags |= kDisplayModeAcceleratorBackedFlag;
+        noteMode(3, mode, info->nominalWidth, info->nominalHeight, info->refreshRate, info->flags, info->maxDepthIndex, kIOReturnSuccess);
         return kIOReturnSuccess;
     }
 
@@ -624,11 +652,23 @@ public:
         return kIOReturnSuccess;
     }
 
-    UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) APPLE_KEXT_OVERRIDE { return 0; }
+    // The mask of the pixel formats a mode has. It was 0, which says "this mode has no pixel format at all", while
+    // getInformationForDisplayMode says maxDepthIndex = 0, that is, depth 0 exists, and getPixelInformation answers
+    // depth 0. A mode with no pixel format has no mode information to give, which is what CoreDisplay says it got
+    // ("Failed to obtain mode info from IOFBGetDisplayModeInformation()", 2026-11-17). The mask now has the bit of the
+    // one format this driver has (IO32BitDirectPixels is index 0).
+    UInt64 getPixelFormatsForDisplayMode(IODisplayModeID mode, IOIndex depth) APPLE_KEXT_OVERRIDE {
+        UInt64 formats = 1ULL;
+        noteMode(4, mode, depth, static_cast<uint32_t>(formats), 0, 0, 0, 0);
+        return formats;
+    }
 
     IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture,
                                  IOPixelInformation *pi) APPLE_KEXT_OVERRIDE {
-        if (mode < 1 || static_cast<uint32_t>(mode) > modeCount || depth != 0 || aperture != kIOFBSystemAperture) return kIOReturnUnsupportedMode;
+        if (mode < 1 || static_cast<uint32_t>(mode) > modeCount || depth != 0 || aperture != kIOFBSystemAperture) {
+            noteMode(5, mode, depth, aperture, 0, 0, 0, kIOReturnUnsupportedMode);
+            return kIOReturnUnsupportedMode;
+        }
         const RNFbMode &m = modes[mode - 1];
         bzero(pi, sizeof(*pi));
         strlcpy(pi->pixelFormat, IO32BitDirectPixels, sizeof(pi->pixelFormat));
@@ -643,24 +683,36 @@ public:
         pi->componentMasks[0] = 0x00ff0000;
         pi->componentMasks[1] = 0x0000ff00;
         pi->componentMasks[2] = 0x000000ff;
+        noteMode(5, mode, depth, aperture, pi->bitsPerPixel, pi->bytesPerRow, pi->flags, kIOReturnSuccess);
         return kIOReturnSuccess;
     }
 
     IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) APPLE_KEXT_OVERRIDE {
         if (mode) *mode = static_cast<IODisplayModeID>(curMode + 1);
         if (depth) *depth = 0;
+        noteMode(6, mode ? *mode : 0, depth ? *depth : 0, modeCount, 0, 0, 0, kIOReturnSuccess);
         return kIOReturnSuccess;
     }
 
-    IOReturn getStartupDisplayMode(IODisplayModeID *mode, IOIndex *depth) APPLE_KEXT_OVERRIDE { return getCurrentDisplayMode(mode, depth); }
+    IOReturn getStartupDisplayMode(IODisplayModeID *mode, IOIndex *depth) APPLE_KEXT_OVERRIDE {
+        IOReturn r = getCurrentDisplayMode(mode, depth);
+        noteMode(7, mode ? *mode : 0, depth ? *depth : 0, modeCount, 0, 0, 0, r);
+        return r;
+    }
     IOReturn setStartupDisplayMode(IODisplayModeID, IOIndex) APPLE_KEXT_OVERRIDE { return kIOReturnSuccess; }
 
     // A mode change: ask the probe to reprogram the pipe (quiesce, DISPCLK, link training if needed, mode registers),
     // then follow its geometry. WindowServer reads the aperture and pixel information again afterwards.
     IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) APPLE_KEXT_OVERRIDE {
         calls[5]++;
-        if (mode < 1 || static_cast<uint32_t>(mode) > modeCount || depth != 0) return kIOReturnUnsupportedMode;
-        if (static_cast<uint32_t>(mode - 1) == curMode) return kIOReturnSuccess;
+        if (mode < 1 || static_cast<uint32_t>(mode) > modeCount || depth != 0) {
+            noteMode(8, mode, depth, curMode, modeCount, 0, 0, kIOReturnUnsupportedMode);
+            return kIOReturnUnsupportedMode;
+        }
+        if (static_cast<uint32_t>(mode - 1) == curMode) {
+            noteMode(8, mode, depth, curMode, modeCount, 1, 0, kIOReturnSuccess);
+            return kIOReturnSuccess;
+        }
         IOService *probe = getProvider();
         if (!probe) return kIOReturnNotReady;
         const RNFbMode &m = modes[mode - 1];
@@ -675,6 +727,7 @@ public:
         if (diagMap) { diagMap->release(); diagMap = nullptr; }
         IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(scanoutPhys, fbPitch * fbHeight, kIODirectionInOut);
         if (md) { diagMap = md->map(kIOMapInhibitCache); md->release(); }
+        noteMode(8, mode, depth, curMode, modeCount, 2, 0, kIOReturnSuccess);
         return kIOReturnSuccess;
     }
 };

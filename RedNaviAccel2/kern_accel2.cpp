@@ -644,8 +644,10 @@ static uint8_t *scanoutCPU(uint64_t phys, uint64_t bytes) {    // caller holds g
     }
     return gScanMap ? reinterpret_cast<uint8_t *>(gScanMap->getVirtualAddress()) : nullptr;
 }
-long RedNaviDisplayPipe::validateTransaction(IOAccelDisplayPipeTransaction2 *) { return 0; }
-bool RedNaviDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *) { return true; }
+// The family calls these around the transaction. Their being called at all says that the family reached this pipe; the
+// log says the transaction never got this far (2026-11-17).
+long RedNaviDisplayPipe::validateTransaction(IOAccelDisplayPipeTransaction2 *tx) { static unsigned seen; if (seen++ < 5) rnNote("RedNaviDisplayPipe::validateTransaction(%p)", (void *)tx); return 0; }
+bool RedNaviDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *tx) { static unsigned seen; if (seen++ < 5) rnNote("RedNaviDisplayPipe::isTransactionComplete(%p)", (void *)tx); return true; }
 long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) {
     uint32_t n = ++gXferCount;
     bool say = n <= 6 || n % 600 == 0;
