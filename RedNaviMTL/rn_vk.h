@@ -20,6 +20,8 @@ const char *rn_vk_dir(void);
 const char *rn_vk_image_last_error(void);          // why the last rn_vk_image_create failed on this thread
 void rn_vk_close(rn_vk *vk);
 const char *rn_vk_device_name(const rn_vk *vk);
+// Why the last rn_vk_render_pass or rn_vk_dispatch was refused (which check refused it, with the numbers it saw), or an empty string when it was not refused.
+const char *rn_vk_last_error(const rn_vk *vk);
 
 // Host-visible, host-coherent storage buffer, mapped for good.
 rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes);

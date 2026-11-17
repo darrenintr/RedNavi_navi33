@@ -4,6 +4,7 @@
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <string.h>
 #include <vulkan/vulkan.h>
 
@@ -28,6 +29,7 @@ struct rn_vk {
     VkPhysicalDeviceMemoryProperties mp;
     VkDeviceSize storageAlign;
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+    char err[256];                                 // why the last pass or dispatch was refused
     VkDevice dev;
     VkQueue queue;
     uint32_t family;
@@ -52,6 +54,14 @@ struct rn_vk_compute {
 };
 
 static void seterr(char *err, size_t n, const char *what, long v) { if (err && n) snprintf(err, n, "%s (%ld)", what, v); }
+
+// Why the last pass or dispatch was refused: the check that refused it, with the numbers it saw. The plug-in reads it and writes it in its log.
+static void vk_err(rn_vk *vk, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(vk->err, sizeof(vk->err), fmt, ap);
+    va_end(ap);
+}
 
 // Where RADV and its libraries are: RN_VK_DIR, else Contents/Resources/vk of the bundle this code is in (WindowServer's sandbox maps code only from /Library/GPUBundles), else the shared folder.
 const char *rn_vk_dir(void) {
@@ -156,6 +166,7 @@ void rn_vk_close(rn_vk *vk) {
 }
 
 const char *rn_vk_device_name(const rn_vk *vk) { return vk->name; }
+const char *rn_vk_last_error(const rn_vk *vk) { return vk ? vk->err : ""; }
 
 rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes) {
     rn_vk_buffer *b = calloc(1, sizeof(*b));
@@ -445,7 +456,7 @@ typedef struct { uint32_t local[3], groups[3], pc[12]; } region;
 
 // Fills the descriptor writes of one set from the resources of a dispatch or a draw. Every image goes into `in` (it must be current on the card before the work), the ones the shader
 // may write into `out` (copied back afterwards). 0, or 4 (buffer offset) or 6 (resource missing or unusable).
-static int fill_writes(rn_vk *vk, unsigned n, const unsigned *kinds, const unsigned *binds, const VkSampler *statics, const rn_vk_arg *args, VkDescriptorSet set, VkDescriptorSet inset, VkDescriptorBufferInfo *bi,
+static int fill_writes(rn_vk *vk, const char *stage, unsigned n, const unsigned *kinds, const unsigned *binds, const VkSampler *statics, const rn_vk_arg *args, VkDescriptorSet set, VkDescriptorSet inset, VkDescriptorBufferInfo *bi,
                        VkDescriptorImageInfo *ii, VkWriteDescriptorSet *w, rn_vk_image **in, unsigned *nin, rn_vk_image **out, unsigned *nout) {
     for (unsigned i = 0; i < n; i++) {
         w[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = binds[i], .descriptorCount = 1, .descriptorType = desc_type(kinds[i])};
@@ -453,7 +464,14 @@ static int fill_writes(rn_vk *vk, unsigned n, const unsigned *kinds, const unsig
         switch (kinds[i]) {
         case RN_VK_BUFFER:
             if (!a->buffer) return 6;
-            if (a->offset % vk->storageAlign || a->offset >= a->buffer->size) return 4;
+            if (a->offset % vk->storageAlign) {
+                vk_err(vk, "the %s buffer at the binding %u has the offset %llu, which is not a multiple of the storage buffer offset alignment %llu", stage, binds[i], (unsigned long long)a->offset, (unsigned long long)vk->storageAlign);
+                return 4;
+            }
+            if (a->offset >= a->buffer->size) {
+                vk_err(vk, "the %s buffer at the binding %u has the offset %llu, which is beyond its %llu bytes", stage, binds[i], (unsigned long long)a->offset, (unsigned long long)a->buffer->size);
+                return 4;
+            }
             bi[i] = (VkDescriptorBufferInfo){.buffer = a->buffer->buf, .offset = a->offset, .range = a->buffer->size - a->offset};
             w[i].pBufferInfo = &bi[i];
             break;
@@ -530,7 +548,7 @@ static int dispatch_regions(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, 
     VkWriteDescriptorSet w[RN_VK_MAX_BINDINGS];
     rn_vk_image *up[RN_VK_MAX_BINDINGS], *down[RN_VK_MAX_BINDINGS];
     unsigned nup = 0, ndown = 0;
-    int fr = fill_writes(vk, c->nbind, c->kinds, c->binds, c->statics, args, c->ds, VK_NULL_HANDLE, bi, ii, w, up, &nup, down, &ndown);
+    int fr = fill_writes(vk, "compute", c->nbind, c->kinds, c->binds, c->statics, args, c->ds, VK_NULL_HANDLE, bi, ii, w, up, &nup, down, &ndown);
     if (fr) return fr;
     VkPipeline pipes[8];
     if (nregs > 8) return 5;
@@ -858,7 +876,7 @@ int rn_vk_render_pass(rn_vk *vk, const rn_vk_target *targets, unsigned nt, const
             if (!p->n[s]) continue;
             const rn_vk_arg *args = s ? draws[d].fargs : draws[d].vargs;
             if (!args) { rc = 6; goto done; }
-            const int fr = fill_writes(vk, p->n[s], p->kinds[s], p->binds[s], p->statics[s], args, sets[3 * d + s], sets[3 * d + 2], bi + nw, ii + nw, w + nw, in, &nin, out, &nout);
+            const int fr = fill_writes(vk, s ? "fragment" : "vertex", p->n[s], p->kinds[s], p->binds[s], p->statics[s], args, sets[3 * d + s], sets[3 * d + 2], bi + nw, ii + nw, w + nw, in, &nin, out, &nout);
             if (fr) { rc = fr; goto done; }
             nw += p->n[s];
         }
@@ -923,13 +941,19 @@ int rn_vk_render_pass(rn_vk *vk, const rn_vk_target *targets, unsigned nt, const
         vk->CmdSetBlendConstants(cb, dr->has_blend_color ? dr->blend_color : (const float[4]){0, 0, 0, 0});
         for (unsigned i = 0; i < dr->pipe->nvl; i++) {
             const rn_vk_vbuf *vbf = dr->vbufs ? &dr->vbufs[dr->pipe->vlbind[i]] : NULL;
-            if (!vbf || !vbf->buffer || vbf->offset >= vbf->buffer->size) { rc = 6; goto done; }
+            if (!vbf || !vbf->buffer || vbf->offset >= vbf->buffer->size) {
+                vk_err(vk, "the vertex buffer at the binding %u has the offset %llu, which is beyond its %llu bytes", dr->pipe->vlbind[i], vbf ? (unsigned long long)vbf->offset : 0ull, vbf && vbf->buffer ? (unsigned long long)vbf->buffer->size : 0ull);
+                rc = 6; goto done;
+            }
             VkBuffer vbuf = vbf->buffer->buf;
             VkDeviceSize voff = vbf->offset;
             vk->CmdBindVertexBuffers(cb, dr->pipe->vlbind[i], 1, &vbuf, &voff);
         }
         if (dr->index_buffer) {
-            if (dr->index_offset >= dr->index_buffer->size) { rc = 4; goto done; }
+            if (dr->index_offset >= dr->index_buffer->size) {
+                vk_err(vk, "the index buffer of a draw has the offset %llu, which is beyond its %llu bytes", (unsigned long long)dr->index_offset, (unsigned long long)dr->index_buffer->size);
+                rc = 4; goto done;
+            }
             vk->CmdBindIndexBuffer(cb, dr->index_buffer->buf, dr->index_offset, dr->index32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
             vk->CmdDrawIndexed(cb, dr->vertex_count, dr->instance_count ? dr->instance_count : 1, 0, dr->base_vertex, dr->first_instance);
         } else

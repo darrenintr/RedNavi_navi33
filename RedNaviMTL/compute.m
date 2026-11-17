@@ -581,7 +581,18 @@ static NSString *rn_bind_args(id<MTLDevice> dev, unsigned n, const unsigned *kin
         const unsigned m = mi[i];
         switch (kind[i] & 0xff) {
         case RN_VK_BUFFER:
-            if (m < 16 && bufs[m]) { av[i].buffer = bufs[m]->b; av[i].offset = offs[m]; break; }
+            if (m < 16 && bufs[m]) {
+                // Vulkan wants the offset of a storage buffer to be a multiple of the storage buffer offset alignment and the buffer to reach beyond it. A binding that cannot be
+                // made is a reason to skip the draw, not to throw the whole frame away.
+                rn_vk_buffer *vb = bufs[m]->b;
+                if (!vb) return [NSString stringWithFormat:@"the buffer bound at index %u has no memory of its own", m];
+                rn_vk *vk = rn_vk_shared();
+                const uint64_t al = vk ? rn_vk_storage_offset_alignment(vk) : 4;
+                const uint64_t len = rn_vk_buffer_length(vb);
+                if (offs[m] % al) return [NSString stringWithFormat:@"the buffer bound at index %u has the offset %lu, which is not a multiple of the storage buffer offset alignment %lu", m, (unsigned long)offs[m], (unsigned long)al];
+                if (offs[m] >= len) return [NSString stringWithFormat:@"the buffer bound at index %u has the offset %lu, which is beyond its %lu bytes", m, (unsigned long)offs[m], (unsigned long)len];
+                av[i].buffer = vb; av[i].offset = offs[m]; break;
+            }
             if (m < 16 && bytesAt[m]) {
                 RedNaviMTLBuffer *t = [[RedNaviMTLBuffer alloc] initWithDevice:dev length:bytesAt[m].length options:0];
                 if (!t) return @"no memory for constant data";
@@ -1437,7 +1448,7 @@ static void rn_trace_dump(RedNaviMTLTexture *t, unsigned draws) {
         // reason to throw the whole frame away.
         rn_vk_render *r = [p renderForPrimitive:d->prim cull:d->cull clockwise:d->clockwise];
         if (!r) {
-            rn_log("draw %lu is skipped: %@", (unsigned long)k, p->dead ? @"the pipeline could not be built" : [NSString stringWithFormat:@"RADV has no pipeline for primitive type %u", d->prim]);
+            rn_log("draw %lu is skipped: %s", (unsigned long)k, (p->dead ? @"the pipeline could not be built" : [NSString stringWithFormat:@"RADV has no pipeline for primitive type %u", d->prim]).UTF8String);
             continue;
         }
         NSString *why = rn_bind_args(dev, p->n[0], p->kind[0], p->mi[0], d->bufs[0], d->offs[0], d->bytesAt[0], d->texs[0], d->samps[0], va[ndr], temps);
@@ -1448,6 +1459,11 @@ static void rn_trace_dump(RedNaviMTLTexture *t, unsigned draws) {
                 // same attachment, which makes the pass depend on itself; the driver hangs on that, so the draw is refused and not run.
                 why = [NSString stringWithFormat:@"the fragment function reads colour attachment %u, which this plug-in cannot fetch", p->mi[1][i]];
             }
+        if (!why && d->indexBuf) {                                          // an index buffer whose offset is beyond it cannot be bound
+            const uint64_t ilen = d->indexBuf->b ? rn_vk_buffer_length(d->indexBuf->b) : 0;
+            if (!d->indexBuf->b) why = @"the index buffer has no memory of its own";
+            else if (d->indexOffset >= ilen) why = [NSString stringWithFormat:@"the index buffer has the offset %lu, which is beyond its %lu bytes", (unsigned long)d->indexOffset, (unsigned long)ilen];
+        }
         for (unsigned i = 0; !why && i < p->nvlayout; i++) {              // vertex buffers of the vertex descriptor, by buffer index
             const unsigned bi = p->vlayout[i].binding;
             if (d->bufs[0][bi]) { vbs[ndr][bi] = (rn_vk_vbuf){d->bufs[0][bi]->b, d->offs[0][bi]}; continue; }
@@ -1462,7 +1478,7 @@ static void rn_trace_dump(RedNaviMTLTexture *t, unsigned draws) {
             why = [NSString stringWithFormat:@"no vertex buffer bound at index %u", bi];
         }
         if (why) {
-            rn_log("draw %lu is skipped: %@", (unsigned long)k, why);
+            rn_log("draw %lu is skipped: %s", (unsigned long)k, why.UTF8String);
             continue;
         }
         dr[ndr] = (rn_vk_draw){.pipe = r, .vbufs = vbs[ndr], .has_blend_color = d->hasBlendColor, .vargs = va[ndr], .fargs = fa[ndr], .has_viewport = d->hasViewport, .has_scissor = d->hasScissor, .first_vertex = d->vertexStart, .vertex_count = d->vertexCount,
@@ -1474,6 +1490,7 @@ static void rn_trace_dump(RedNaviMTLTexture *t, unsigned draws) {
         ndr++;
     }
     int rc = bad ? -1 : rn_vk_render_pass(vk, tg, rp->nt, dr, (unsigned)ndr);
+    if (rc && !bad) rn_log("the render pass was refused: %s", rn_vk_last_error(vk));
     if (!bad && !rc && getenv("RN_DUMP_PASSES") && rp->nt && rp->tex[0]->texel == 4 && rp->store[0]) {   // debugging: every pass's first target as a PNG in the directory named by the variable
         static unsigned seq;
         RedNaviMTLTexture *t = rp->tex[0];
@@ -1617,6 +1634,7 @@ static void rn_trace_dump(RedNaviMTLTexture *t, unsigned draws) {
         }
         RNDispatch *d = rec;
         RedNaviMTLComputePipelineState *p = d->pso;
+        if (!p->c) { rn_log("a dispatch of a compute pipeline that could not be built does nothing"); continue; }
         rn_vk_arg av[RN_VK_MAX_BINDINGS];
         memset(av, 0, sizeof(av));
         NSMutableArray *temps = [NSMutableArray new];       // buffers made from setBytes data, alive until the dispatch is done
@@ -1626,6 +1644,7 @@ static void rn_trace_dump(RedNaviMTLTexture *t, unsigned draws) {
         const uint32_t local[3] = {(uint32_t)d->tpt.width, (uint32_t)d->tpt.height, (uint32_t)d->tpt.depth};
         const uint32_t grid[3] = {(uint32_t)d->threads.width, (uint32_t)d->threads.height, (uint32_t)d->threads.depth};
         int rc = p->dyn ? rn_vk_dispatch_threads(vk, p->c, av, grid, local) : rn_vk_dispatch(vk, p->c, av, d->pushLen ? d->push : NULL, groups, local);
+        if (rc) rn_log("the dispatch was refused: %s", rn_vk_last_error(vk));
         if (rc == 4) [self fail:@"a buffer offset is not a multiple of the storage buffer offset alignment, or beyond the buffer"];
         else if (rc == 6) [self fail:@"a resource of the pipeline is missing or cannot be used as bound (a texture whose format cannot be a storage image?)"];
         else if (rc) [self fail:[NSString stringWithFormat:@"dispatch failed (%d)", rc]];
@@ -1960,7 +1979,10 @@ static id rn_pso_from_function(id<MTLDevice> dev, id fobj, NSError **error) {
     }
     rn_log("compute pipeline for %s failed: %s", [f isKindOfClass:[RedNaviMTLFunction class]] ? f->name.UTF8String : "?", why.UTF8String);
     if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorInternal userInfo:@{NSLocalizedDescriptionKey: why}];
-    return nil;
+    // A nil pipeline state is an error the client asserts on (MPS does), so an empty one is given: it runs no work and the client goes on.
+    RedNaviMTLComputePipelineState *p = [RedNaviMTLComputePipelineState new];
+    p->c = NULL; p->nbind = 0; p->push = 0; p->pushIndex = 0xffffffffu; p->spec = NO; p->dyn = NO; p->dev = dev;
+    return p;
 }
 
 // A render pipeline state from a descriptor: both functions go to the translator (vertex module in set 0, fragment module in set 1) and the Vulkan pipeline for triangles is built.
