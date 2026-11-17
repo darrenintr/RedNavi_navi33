@@ -120,6 +120,16 @@ static kern_return_t vaUnmap(io_connect_t c, uint64_t va, uint64_t size) {
     return IOConnectCallStructMethod(c, RN_UC_VA_UNMAP, &in, sizeof(in), NULL, NULL);
 }
 
+// The two registers of the address of a fault hold the page number of the address and not the address: the low word is its low 32 bits and the high word the four
+// bits above them (GCVM_L2_PROTECTION_FAULT_ADDR_LO32 and _HI32 in the register header of the card). The address is the page number times 4096.
+static const char *fault_text(const struct rn_uc_diag *d)
+{
+   static char buf[96];
+   const uint64_t page = ((uint64_t)(d->fault_addr_hi & 0xf) << 32) | d->fault_addr_lo;
+   snprintf(buf, sizeof(buf), "page 0x%llx, address 0x%llx", page, page << 12);
+   return buf;
+}
+
 static kern_return_t diag(io_connect_t c, uint32_t flags, struct rn_uc_diag *d) {
     struct rn_uc_diag_req in = {flags, 0};
     size_t dSize = sizeof(*d);
@@ -242,7 +252,7 @@ int main(int argc, char **argv) {
         }
 gfxdone:;
         struct rn_uc_diag d;
-        if (diag(c, 0, &d) == KERN_SUCCESS) printf("fault status 0x%x, address 0x%x%08x\n", d.fault_status, d.fault_addr_hi, d.fault_addr_lo);
+        if (diag(c, 0, &d) == KERN_SUCCESS) printf("fault status 0x%x, %s\n", d.fault_status, fault_text(&d));
         printf("%d rounds, %d failures\n", rounds, fails);
         IOServiceClose(c);
         return fails ? 2 : 0;
@@ -306,7 +316,7 @@ gfxdone:;
             }
         }
         struct rn_uc_diag d;
-        if (diag(c, 0, &d) == KERN_SUCCESS) printf("fault status 0x%x, address 0x%x%08x\n", d.fault_status, d.fault_addr_hi, d.fault_addr_lo);
+        if (diag(c, 0, &d) == KERN_SUCCESS) printf("fault status 0x%x, %s\n", d.fault_status, fault_text(&d));
         printf("%s\n", ok ? "PASS" : "FAIL");
         IOServiceClose(c);
         return ok ? 0 : 2;
@@ -324,7 +334,7 @@ gfxdone:;
     if (argc > 1 && !strcmp(argv[1], "stats")) {                // counters of the queue: sequence numbers, ring-full waits, flush failures
         struct rn_uc_diag d;
         if (diag(c, 0, &d) == KERN_SUCCESS)
-            printf("rptr 0x%x wptr 0x%x, ring-full waits %u, fault status 0x%x address 0x%x%08x, TLB flush failures %u\n", d.hqd_rptr, d.hqd_wptr, d.ring_full_waits, d.fault_status, d.fault_addr_hi, d.fault_addr_lo, d.flush_failures);
+            printf("rptr 0x%x wptr 0x%x, ring-full waits %u, fault status 0x%x %s, TLB flush failures %u\n", d.hqd_rptr, d.hqd_wptr, d.ring_full_waits, d.fault_status, fault_text(&d), d.flush_failures);
         if (diag(c, 0, &d) == KERN_SUCCESS)
             printf("queue resets: compute %u, graphics %u; graphics ring rptr 0x%x wptr 0x%x\n", d.queue_resets, d.gfx_queue_resets, d.gfx_rptr, d.gfx_wptr);
         {
@@ -338,11 +348,11 @@ gfxdone:;
     if (argc > 1 && !strcmp(argv[1], "fault")) {                // fault: the fault status of the hubs, the clear of the latched one, and the status again
         struct rn_uc_diag d;
         if (diag(c, 0, &d) == KERN_SUCCESS)
-            printf("before: fault status 0x%x, address 0x%x%08x\n", d.fault_status, d.fault_addr_hi, d.fault_addr_lo);
+            printf("before: fault status 0x%x, %s\n", d.fault_status, fault_text(&d));
         if (diag(c, RN_UC_DIAG_CLEAR_FAULT, &d) == KERN_SUCCESS)
-            printf("cleared: fault status 0x%x, address 0x%x%08x\n", d.fault_status, d.fault_addr_hi, d.fault_addr_lo);
+            printf("cleared: fault status 0x%x, %s\n", d.fault_status, fault_text(&d));
         if (diag(c, 0, &d) == KERN_SUCCESS)
-            printf("after: fault status 0x%x, address 0x%x%08x\n", d.fault_status, d.fault_addr_hi, d.fault_addr_lo);
+            printf("after: fault status 0x%x, %s\n", d.fault_status, fault_text(&d));
         printf("the fault of the second memory hub is in the property navi33-mmhub-vm (fault_status, fault_clears)\n");
         IOServiceClose(c);
         return 0;
@@ -362,7 +372,7 @@ gfxdone:;
         printf("rawib: %u dwords, submit 0x%x, wait 0x%x, fence %s\n", n, kr, kw, r ? "reached" : "NOT reached");
         struct rn_uc_diag d;
         if (diag(c, RN_UC_DIAG_CLEAR_FAULT, &d) == KERN_SUCCESS)
-            printf("       rptr 0x%x wptr 0x%x CP_STAT 0x%x fault status 0x%x addr 0x%x%08x\n", d.hqd_rptr, d.hqd_wptr, d.cp_stat, d.fault_status, d.fault_addr_hi, d.fault_addr_lo);
+            printf("       rptr 0x%x wptr 0x%x CP_STAT 0x%x fault status 0x%x %s\n", d.hqd_rptr, d.hqd_wptr, d.cp_stat, d.fault_status, fault_text(&d));
         IOServiceClose(c);
         return r ? 0 : 2;
     }
@@ -408,7 +418,7 @@ gfxdone:;
                 printf("peek 0x%llx: 0x%08x 0x%08x 0x%08x 0x%08x\n", peek, maps[i].cpu[(peek - maps[i].va) / 4], maps[i].cpu[(peek - maps[i].va) / 4 + 1], maps[i].cpu[(peek - maps[i].va) / 4 + 2], maps[i].cpu[(peek - maps[i].va) / 4 + 3]);
         struct rn_uc_diag d;
         if (diag(c, RN_UC_DIAG_CLEAR_FAULT, &d) == KERN_SUCCESS)
-            printf("       rptr 0x%x wptr 0x%x CP_STAT 0x%x fault status 0x%x addr 0x%x%08x\n", d.hqd_rptr, d.hqd_wptr, d.cp_stat, d.fault_status, d.fault_addr_hi, d.fault_addr_lo);
+            printf("       rptr 0x%x wptr 0x%x CP_STAT 0x%x fault status 0x%x %s\n", d.hqd_rptr, d.hqd_wptr, d.cp_stat, d.fault_status, fault_text(&d));
         IOServiceClose(c);
         return ok ? 0 : 2;
     }
@@ -444,11 +454,11 @@ gfxdone:;
     if (!ok) {
         struct rn_uc_diag d;
         if (diag(c, 0, &d) == KERN_SUCCESS)
-            printf("queue: rptr 0x%x wptr 0x%x active %u, CP_STAT 0x%x, VM fault status 0x%x address 0x%x%08x, ring wptr 0x%x\n"
+            printf("queue: rptr 0x%x wptr 0x%x active %u, CP_STAT 0x%x, VM fault status 0x%x %s, ring wptr 0x%x\n"
                    "       SDMA0_VERSION 0x%x (0x600 = GC powered), GRBM_STATUS 0x%x, RLC_GPM_STAT 0x%x\n"
                    "       HQD doorbell control 0x%x, CP_PQ_STATUS 0x%x, MEC doorbell range 0x%x-0x%x, DOORBELL_APER_EN 0x%x,\n"
                    "       PQ base 0x%x, PQ control 0x%x, MQD base 0x%x\n",
-                   d.hqd_rptr, d.hqd_wptr, d.hqd_active, d.cp_stat, d.fault_status, d.fault_addr_hi, d.fault_addr_lo, d.ring_wptr,
+                   d.hqd_rptr, d.hqd_wptr, d.hqd_active, d.cp_stat, d.fault_status, fault_text(&d), d.ring_wptr,
                    d.sdma0_version, d.grbm_status, d.rlc_gpm_stat, d.hqd_doorbell_control, d.cp_pq_status, d.doorbell_range_lower,
                    d.doorbell_range_upper, d.doorbell_aper_en, d.pq_base, d.pq_control, d.mqd_base);
         if (diag(c, 0, &d) == KERN_SUCCESS) printf("       sequence %u submitted, %u signaled; TLB flush failures %u, last acknowledge 0x%x\n", d.seq_submitted, d.seq_signaled, d.flush_failures, d.flush_last_ack);
@@ -683,13 +693,13 @@ gfxdone:;
                 {
                     struct rn_uc_diag d;
                     diag(c, 0, &d);
-                    if (d.fault_status) printf("    VM fault 0x%x at page 0x%x%08x\n", d.fault_status, d.fault_addr_hi, d.fault_addr_lo);
+                    if (d.fault_status) printf("    VM fault 0x%x at %s\n", d.fault_status, fault_text(&d));
                 }
                 if (!r1) {
                     struct rn_uc_diag d;
                     diag(c, 0, &d);
-                    printf("    hqd rptr 0x%x wptr 0x%x active %u, pq control 0x%x, fault 0x%x at page 0x%x%08x, GRBM_STATUS 0x%x\n", d.hqd_rptr, d.hqd_wptr, d.hqd_active, d.pq_control,
-                           d.fault_status, d.fault_addr_hi, d.fault_addr_lo, d.grbm_status);
+                    printf("    hqd rptr 0x%x wptr 0x%x active %u, pq control 0x%x, fault 0x%x at %s, GRBM_STATUS 0x%x\n", d.hqd_rptr, d.hqd_wptr, d.hqd_active, d.pq_control,
+                           d.fault_status, fault_text(&d), d.grbm_status);
                     diag(c, RN_UC_DIAG_CLEAR_FAULT, &d);
                     struct rn_uc_reset_result rr; size_t rrSize = sizeof(rr);
                     kr = IOConnectCallStructMethod(c, RN_UC_QUEUE_RESET, NULL, 0, &rr, &rrSize);
@@ -844,7 +854,7 @@ gfxdone:;
             printf("the dispatch with the bad store finished after %ld ms: reached %u, data dword 0x%08x (expect 0xdead0000)\n",
                    (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000), r, data.cpu[0]);
             diag(c, 0, &d);
-            printf("fault status after: 0x%x, address page 0x%x%08x (the bad address is page 0x%llx), GRBM_STATUS 0x%x\n", d.fault_status, d.fault_addr_hi, d.fault_addr_lo, bad >> 12, d.grbm_status);
+            printf("fault status after: 0x%x, %s (the bad address is page 0x%llx), GRBM_STATUS 0x%x\n", d.fault_status, fault_text(&d), bad >> 12, d.grbm_status);
             if (data.cpu[0] != 0xDEAD0000u || d.fault_status == 0) ok = 0;   // isolation: nothing written, the fault latched
             const uint32_t badSeq = gSeq;
             diag(c, RN_UC_DIAG_CLEAR_FAULT, &d);
