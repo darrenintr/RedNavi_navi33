@@ -971,8 +971,11 @@ static void track_unmap(struct ac_drm_device *dev, uint64_t va)
    pthread_mutex_unlock(&dev->lock);
 }
 
-/* RN_BRIDGE_DUMP=dir: write every mapped range (up to 16 MB each) as dir/va_<hex>.bin at each submit, to replay a submission with tools/rn_test.c rawib */
-static void dump_maps(struct ac_drm_device *dev, const char *dir)
+/* RN_BRIDGE_DUMP=dir: write every mapped range (up to 16 MB each) as dir/va_<hex>.bin at each submit, to replay a submission with tools/rn_test.c rawib. The suffix tells the
+ * two dumps of a round apart: the first one is the state before the command stream runs, the second one (RN_BRIDGE_DUMP_AFTER=1) the state after it. The buffer behind every range
+ * is named as well, because a range says nothing about the buffer it belongs to. The bytes are the ones the CPU sees: the mapping of the buffer in this process, not what the GPU
+ * reads. */
+static void dump_maps(struct ac_drm_device *dev, const char *dir, const char *suffix)
 {
    pthread_mutex_lock(&dev->lock);
    for (uint32_t i = 0; i < dev->nmaps; i++) {
@@ -990,12 +993,14 @@ static void dump_maps(struct ac_drm_device *dev, const char *dir)
          mapped_here = 1;
       }
       char path[512];
-      snprintf(path, sizeof(path), "%s/va_%llx.bin", dir, (unsigned long long)dev->maps[i].va);
+      snprintf(path, sizeof(path), "%s/va_%llx%s.bin", dir, (unsigned long long)dev->maps[i].va, suffix);
       FILE *f = fopen(path, "wb");
       if (f) {
          fwrite((char *)cpu + dev->maps[i].offset, 1, dev->maps[i].size, f);
          fclose(f);
       }
+      if (getenv("RN_BRIDGE_DEBUG"))
+         fprintf(stderr, "rn-bridge: dump va 0x%llx, %llu bytes, bo %u, offset 0x%llx (%s)\n", (unsigned long long)dev->maps[i].va, (unsigned long long)dev->maps[i].size, dev->maps[i].handle, (unsigned long long)dev->maps[i].offset, suffix[0] ? suffix : "before");
       if (mapped_here)
          IOConnectUnmapMemory64(dev->conn, b->handle, mach_task_self(), addr);
    }
@@ -1224,7 +1229,7 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_
 
    uint32_t last_seq = 0;
    if (getenv("RN_BRIDGE_DUMP")) {
-      dump_maps(dev, getenv("RN_BRIDGE_DUMP"));
+      dump_maps(dev, getenv("RN_BRIDGE_DUMP"), "");
       for (unsigned i = 0; i < n_ibs; i++)
          fprintf(stderr, "rn-bridge: dumped, ib %u at 0x%llx, %u bytes\n", i, (unsigned long long)ibs[i]->va_start, ibs[i]->ib_bytes);
    }
@@ -1256,6 +1261,13 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_
       if (r)
          return r;
       last_seq = res.seq;
+   }
+   if (getenv("RN_BRIDGE_DUMP") && getenv("RN_BRIDGE_DUMP_AFTER")) {
+      /* What the GPU wrote while the command stream ran: the ring of the attributes above all. The fence of the queue cannot be waited for (the kext has no interrupt for it),
+       * so the wait is a pause. */
+      struct timespec wait = {0, 300000000};
+      nanosleep(&wait, NULL);
+      dump_maps(dev, getenv("RN_BRIDGE_DUMP"), "_after");
    }
    *seq_no = last_seq;
    return 0;
