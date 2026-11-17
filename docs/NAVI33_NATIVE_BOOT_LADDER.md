@@ -5447,6 +5447,82 @@ cannot be a plain array of descriptors and the translator may have to
 lower it differently for this driver.
 
 
+### The heap is not needed: the translator has a switch for it (0.0.131, 2026-11-17)
+
+**The translator gives every texture its own descriptor when it is told
+not to use the heap.** The switch is read from the environment:
+`NVMTL_NO_BINDLESS_ALL` (`bindless_all_on` in
+`src/passes/resources/buffer_addresses.rs`). With the heap off, the
+texture of a fragment function becomes a plain descriptor in the set
+of its stage (`ParamBinding::Image` in
+`src/passes/stage_input/mod.rs`, the binding of the texture is the
+number of the texture in the band of the textures, 32 and up), which is
+exactly what the plug-in binds. With the heap on, the same texture
+becomes an element of the heap of the set 2, and the shader reads the
+slot out of the table of the translator.
+
+**The slot of the heap is the number of the texture.** The slot comes
+from `metal_texture_index` (`stage_input/mod.rs`), the same number
+the plug-in uses to bind the texture, and the table of the translator
+holds it at the element `TEXTURE_INDEX_BASE + slot`, that is 64 and
+up (`buffer_addresses.rs`, `TEXTURE_INDEX_BASE`). The tables of the
+modules of the round of rn-s7 read the elements 67 to 78, that is the
+slots 3 to 14, and the textures of the fragment stage of that round
+are the textures 3 to 14. The two ways of giving a texture to the
+shader are the same textures, and the ordinary one is the one the
+plug-in can do.
+
+**What was measured.** The switch was set in the environment of the
+sandbox and the round was run with it (the round of rn-s11, then rn-s12
+with the switch made by the plug-in itself, then rn-s13 with the change
+of the draws below):
+
+* The sixteen modules of the round read the set 0 (the vertex stages),
+  the set 1 (the fragment stages) and the set 3 (the colour inputs of
+  one fragment module), and none of them reads the set 2.
+* Every pipeline of the round was built, and no pipeline was refused.
+* The status of the first hub stayed 0, the queue of graphics ran
+  every buffer of the round and the fence of every one of them came
+  back.
+* The picture came out: the scene of the compositor (the white square,
+  the orange square with the blue square in it, the red rounded
+  rectangle and the green and yellow gradient) is in the file
+  `out.png` of the round of rn-s13, in the right colours and in the
+  right places.
+
+**The switch is in the key of the cache.** The modules of the old
+cache (with the heap in them) are not the modules of this mode, so the
+key of the cache has the switch in it and the old entries are not
+used. The cache of the round of rn-s12 holds the modules of the new
+mode, and they are the ones the window server will find.
+
+**The check of what a module reads is on the (set, binding) pairs
+now.** `rn_air_spirv_descriptors` in `rn_air.c` reads the
+descriptors of a module out of its SPIR-V: the set, the binding and
+how many descriptors are at that binding. The pipeline is refused when
+the plug-in binds no descriptor at that (set, binding), and when the
+module reads more than one descriptor at a binding (the plug-in binds
+one descriptor per binding, and an array of textures at one binding is
+such a case). The table of the translator is such a case as well: the
+plug-in does not bind it, so a module that reads it is refused.
+
+**A draw that cannot be run does not take the whole frame with it.**
+One draw of the compositor reads the colour attachment of its own pass
+(Metal's framebuffer fetch, which the plug-in cannot do: in Vulkan
+that is an input attachment of the same attachment, and the pass would
+depend on itself), and that draw made the whole command buffer fail,
+so the frame was lost. The draw is now skipped and the rest of the
+pass is run, which is what the message of the plug-in said it did.
+
+**What is not verified**: that the window server draws the desktop with
+this plug-in (it is not installed yet); that the draw that reads the
+colour attachment of its own pass can be done at all; that the fault
+of the second hub (0x933 at 0x5010 under VMID 1, the read of the
+console of the display) is gone (it is still there, and it has nothing
+to do with the heap: it was there in the rounds that had no fault of
+the first hub); and that the plug-in can hold as many textures as it
+says it can (it holds sixteen per stage and reports 128).
+
 ## What checkpoint 5 does, in order
 
 The order is the one the project's own policy demands
@@ -5609,6 +5685,27 @@ compiler flag changes: a clean rebuild is mandatory.
 
 ## Not verified on hardware
 
+Checkpoint 0.0.131 — the heap of the translator — ran in the
+sandbox (2026-11-17, the rounds of rn-s11 to rn-s13, on the card of the
+boot at 11:41): the translator has a switch (`NVMTL_NO_BINDLESS_ALL`)
+that leaves every texture its own descriptor in the set of its stage
+instead of putting it in the heap of the set 2, and with it the sixteen
+modules of the round read the sets 0, 1 and 3 and none of them reads
+the set 2. Every pipeline of the round was built, the status of the
+first hub stayed 0, the queue of graphics ran every buffer and every
+fence came back, and the picture of the scene of the compositor came
+out in the right colours (`out.png` of the round of rn-s13). The
+switch is made by the plug-in itself and it is in the key of the cache,
+so the modules of the old cache are not used. A draw that cannot be run
+(the one that reads the colour attachment of its own pass) is now
+skipped and the rest of the pass is run; before, it took the whole
+command buffer with it. What is still read from the sources rather than
+measured: the framebuffer fetch itself, which the plug-in cannot do
+yet; that the window server draws the desktop with this plug-in (it is
+not installed); and the fault of the second hub (0x933 at 0x5010 under
+VMID 1), which was there in the rounds with no fault of the first hub
+and is therefore not the heap.
+
 Checkpoint 0.0.130 — the fault of the graphics queue of the pipeline of
 Mesa — was read on the card (2026-11-17, the round of rn-s7 after the boot
 at 11:13): the fault is a read by the data cache of the shader under VMID 1
@@ -5633,7 +5730,8 @@ which has not been run on the card yet. What is still read from the sources
 rather than measured: what the heap has to hold (the translator expects the
 plug-in to reserve the slots of its table of 131072 descriptors for the
 resources it binds) and whether the picture comes out when the heap is
-there. The comparison with the card that works (the 7800 XT) has not been
+there; the checkpoint 0.0.131 below answers the second question by
+turning the heap off. The comparison with the card that works (the 7800 XT) has not been
 made: it needs the same plug-in and the same command stream on that card.
 
 Checkpoint 0.0.117 — the framebuffer slot of this card — ran on the card
