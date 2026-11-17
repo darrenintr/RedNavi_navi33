@@ -936,6 +936,34 @@ IOReturn RedNaviAccel2::newUserClient(task_t owningTask, void *securityID, UInt3
                 ok = ok && uc->start(this);
                 rnNote("display pipe client: start -> %d", ok);
                 rnNote("display pipe client: retain count %d", uc->getRetainCount());
+                // The client is made by hand, so the family never wired it to the pipe, and the transaction of the
+                // display never reached the pipe (the log says so: no validateTransaction, no performTransaction). The
+                // words of the client are looked at to see whether it holds the pipe, the accelerator and the
+                // framebuffer, and where. The pipe is at +232 (the offset the fbt probe of 2026-11-06 read it from).
+                {
+                    IOAccelDisplayPipe *p0 = gMachine ? gMachine->getDisplayPipe(0) : nullptr;
+                    uint32_t bytes = mc ? mc->getClassSize() : 0;
+                    uint64_t *w = reinterpret_cast<uint64_t *>(uc);
+                    rnNote("display pipe client %p: %u bytes; the pipe %p, the accelerator %p, the framebuffer %p",
+                           (void *)uc, bytes, (void *)p0, (void *)this, (void *)gFb);
+                    for (uint32_t i = 0; i * 8 < bytes; i++)
+                        for (int k = 0; k < 3; k++) {
+                            const uint64_t want = k == 0 ? reinterpret_cast<uint64_t>(p0)
+                                           : (k == 1 ? reinterpret_cast<uint64_t>(this) : reinterpret_cast<uint64_t>(gFb));
+                            if (want && w[i] == want)
+                                rnNote("display pipe client %p: the word %u (+0x%x) holds the %s", (void *)uc, i, i * 8,
+                                       k == 0 ? "pipe" : (k == 1 ? "accelerator" : "framebuffer"));
+                        }
+                    // The pipe in the empty slot at +232: without it the family has no pipe to end a transaction on.
+                    uint32_t wire = 1;
+                    PE_parse_boot_argn("rednavi_accel2_pipe_wire", &wire, sizeof(wire));
+                    if (wire && p0 && bytes >= 240 && w[29] == 0) {
+                        w[29] = reinterpret_cast<uint64_t>(p0);
+                        rnNote("display pipe client %p: the pipe %p was put into the empty slot at +232", (void *)uc, (void *)p0);
+                    } else if (wire && p0) {
+                        rnNote("display pipe client %p: the slot at +232 holds %llx", (void *)uc, w[29]);
+                    }
+                }
                 // The kernel panicked when WindowServer died and the client was stopped: "A kext releasing a(n) IOAccelDisplayPipeUserClient2 has corrupted the registry" (OSObject.cpp:224,
                 // IOService::actionStop, 2026-11-07): the family's stop releases the client once more than this hand-over leaves it holding. One extra retain here (a leak of one object per
                 // open, the price of an experiment) tells whether that is the difference; rednavi_accel2_pipe_retain=0 leaves it out.
