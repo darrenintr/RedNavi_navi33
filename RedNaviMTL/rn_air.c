@@ -304,3 +304,17 @@ void rn_air_free(uint32_t *spirv, size_t bytes) {
     if (forget(spirv)) { free(spirv); return; }
     if (g_free) g_free(spirv, bytes);
 }
+
+// The descriptor sets a module reads from (see rn_air.h).
+unsigned rn_air_spirv_sets(const uint32_t *spirv, size_t bytes) {
+    unsigned sets = 0;
+    if (!spirv || bytes < 20 || bytes % 4) return 0;
+    for (size_t i = 5; i * 4 + 4 <= bytes;) {
+        const uint32_t word = spirv[i];
+        const unsigned count = word >> 16;
+        if (!count || (i + count) * 4 > bytes) break;
+        if ((word & 0xffff) == 71 && count >= 4 && spirv[i + 2] == 34 && spirv[i + 3] < 32) sets |= 1u << spirv[i + 3];   // OpDecorate, Decoration DescriptorSet
+        i += count;
+    }
+    return sets;
+}

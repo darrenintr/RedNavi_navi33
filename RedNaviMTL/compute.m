@@ -1901,15 +1901,21 @@ static id rn_pso_from_function(id<MTLDevice> dev, id fobj, NSError **error) {
                     binds[i].sampler = &sds[i];
                 }
             }
-            rn_vk_compute *c = n ? rn_vk_compute_create(vk, spv, spvBytes, n, binds, info.dispatch_push_bytes, 2) : NULL;
-            rn_air_free(spv, spvBytes);
-            if (!c) why = n ? @"RADV refused the translated module" : @"the kernel uses no resources";
-            else {
-                RedNaviMTLComputePipelineState *p = [RedNaviMTLComputePipelineState new];
-                p->c = c; p->nbind = n; p->push = 0; p->pushIndex = 0xffffffffu; p->spec = YES; p->dyn = YES; p->dev = dev;
-                for (unsigned i = 0; i < n; i++) { p->metalIndex[i] = info.bindings[i].metal_index; p->kind[i] = info.bindings[i].kind; }
-                for (int i = 0; i < 3; i++) p->localSize[i] = info.local_size[i];
-                return p;
+            const unsigned usedSets = rn_air_spirv_sets(spv, spvBytes);
+            if (usedSets & ~1u) {                                     // the kernel reads a set the plug-in does not bind: the shader would read its descriptors from address zero
+                why = @"the kernel reads a descriptor set that this plug-in does not bind";
+                rn_air_free(spv, spvBytes);
+            } else {
+                rn_vk_compute *c = n ? rn_vk_compute_create(vk, spv, spvBytes, n, binds, info.dispatch_push_bytes, 2) : NULL;
+                rn_air_free(spv, spvBytes);
+                if (!c) why = n ? @"RADV refused the translated module" : @"the kernel uses no resources";
+                else {
+                    RedNaviMTLComputePipelineState *p = [RedNaviMTLComputePipelineState new];
+                    p->c = c; p->nbind = n; p->push = 0; p->pushIndex = 0xffffffffu; p->spec = YES; p->dyn = YES; p->dev = dev;
+                    for (unsigned i = 0; i < n; i++) { p->metalIndex[i] = info.bindings[i].metal_index; p->kind[i] = info.bindings[i].kind; }
+                    for (int i = 0; i < 3; i++) p->localSize[i] = info.local_size[i];
+                    return p;
+                }
             }
         }
     }
@@ -1948,6 +1954,7 @@ static id rn_render_pso_from_descriptor(id<MTLDevice> dev, MTLRenderPipelineDesc
         }
         p->names[s] = fn[s]->name;
         p->spv[s] = [NSData dataWithBytes:spv length:spvBytes];
+        const unsigned usedSets = rn_air_spirv_sets(spv, spvBytes);
         if (getenv("RN_SPV_OVERRIDE_DIR") || getenv("RN_DUMP_SPV")) {              // debugging: a module is known by the FNV-1a hash of its SPIR-V; a file <hash>.spv in the override directory replaces it
             uint32_t h = 2166136261u; for (size_t b = 0; b < spvBytes; b++) h = (h ^ ((const uint8_t *)spv)[b]) * 16777619u;
             if (getenv("RN_DUMP_SPV")) rn_log("spv hash %08x: %s %s (%lu bytes)", h, s ? "fragment" : "vertex", fn[s]->name.UTF8String, (unsigned long)spvBytes);
@@ -1972,6 +1979,17 @@ static id rn_render_pso_from_descriptor(id<MTLDevice> dev, MTLRenderPipelineDesc
             if (ab->kind == RN_AIR_STATIC_SAMPLER) {
                 p->sampl[s][i] = (rn_vk_sampler_desc){ab->min_filter, ab->mag_filter, ab->mip_filter, {ab->address[0], ab->address[1], ab->address[2]}, ab->pixel_coords, ab->border, ab->lod_min, ab->lod_max};
                 p->binds[s][i].sampler = &p->sampl[s][i];
+            }
+        }
+        {   // a module that reads a set the plug-in does not bind would read its descriptors from address zero, which faults the graphics queue of the card
+            unsigned allowed = s ? (1u << 1) : (1u << 0);
+            for (unsigned i = 0; i < n; i++)
+                if (s && p->kind[1][i] == RN_AIR_COLOR_INPUT) allowed |= 1u << 3;    // the colour inputs are in set 3: such a draw is refused anyway
+            if (usedSets & ~allowed) {
+                unsigned bad = 0;
+                for (unsigned k = 0; k < 32; k++) if (usedSets & (1u << k)) { bad = k; break; }
+                why = [NSString stringWithFormat:@"%s function %s reads descriptor set %u, which this plug-in does not bind", s ? "fragment" : "vertex", fn[s]->name.UTF8String, bad];
+                break;
             }
         }
     }

@@ -67,6 +67,13 @@ typedef struct { int32_t index; const char *name; uint32_t size; const void *dat
 // translator library without rn_air_translate_stage_fc fails here when nconsts is not 0.
 int rn_air_translate_stage_fc(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen);
 void rn_air_free(uint32_t *spirv, size_t bytes);
+// The descriptor sets a SPIR-V module reads from, as a bit per set number.
+//
+// The plug-in binds set 0 (the resources of the vertex stage), set 1 (the resources of the fragment stage) and set 3 (the colour inputs of a framebuffer fetch).
+// The translator puts its bindless heap in set 2: a module that reads it takes the address of its descriptors from a set that is never bound, which stays zero,
+// and the shader reads its descriptor at address zero. That faults the graphics queue of the card (the first hub reports a read of page zero by the data cache of
+// the shader, 0x10153c) and no reset brings the queue back, so a module that needs a set the plug-in does not bind is refused before it runs.
+unsigned rn_air_spirv_sets(const uint32_t *spirv, size_t bytes);
 
 #ifdef __cplusplus
 }
