@@ -27,7 +27,7 @@ new file mode 100644
 index 0000000..77dd9b9
 --- /dev/null
 +++ b/src/amd/common/apple/ac_apple_iokit.c
-@@ -0,0 +1,1276 @@
+@@ -0,0 +1,1282 @@
 +/*
 + * ac_apple_iokit: Mesa's ac_drm_* layer over the RedNavi user client.
 + *
@@ -415,6 +415,12 @@ index 0000000..77dd9b9
 +      r = -EPROTO;                                            /* the kext and the bridge were built for different interfaces */
 +   if (r == 0)
 +      r = info_query(dev, AMDGPU_INFO_DEV_INFO, sizeof(dev->dev_info), &dev->dev_info, NULL);
++   /* The upper half of the address space that the kext publishes is withdrawn here. It cannot be reached on this card: the page table of a VMID of the Navi 33 covers the low 36
++    * bits of an address only, so an address of the upper half is walked as the address of the lower half with the same low bits and the two alias each other. Nothing is placed
++    * there (see ac_drm_va_range_alloc), and the shader builds the 64-bit address of a 32-bit pointer out of the high dword of that range (address32_hi), which then has to be
++    * the high dword of the addresses that are handed out: zero. */
++   dev->dev_info.high_va_offset = 0;
++   dev->dev_info.high_va_max = 0;
 +   if (r == 0) {
 +      dev->nbos = dev->info.bo_limit + 1;
 +      dev->bos = calloc(dev->nbos, sizeof(*dev->bos));
@@ -671,7 +677,7 @@ index 0000000..77dd9b9
 +{
 +   switch (info) {
 +   case amdgpu_sw_info_address32_hi:
-+      *(uint32_t *)value = (uint32_t)(dev->dev_info.high_va_offset >> 32);
++      *(uint32_t *)value = (uint32_t)(dev->dev_info.high_va_offset >> 32);   /* zero: every address of this device is in the lower half */
 +      return 0;
 +   case amdgpu_sw_info_address_prt_wa_control_bit:
 +      *(uint32_t *)value = ~0u;                                /* "ignore", as the docs of this query say: no half of the address space is reserved for sparse residency here */

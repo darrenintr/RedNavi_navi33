@@ -365,6 +365,12 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major_version, ui
       r = -EPROTO;                                            /* the kext and the bridge were built for different interfaces */
    if (r == 0)
       r = info_query(dev, AMDGPU_INFO_DEV_INFO, sizeof(dev->dev_info), &dev->dev_info, NULL);
+   /* The upper half of the address space that the kext publishes is withdrawn here. It cannot be reached on this card: the page table of a VMID of the Navi 33 covers the low 36
+    * bits of an address only, so an address of the upper half is walked as the address of the lower half with the same low bits and the two alias each other. Nothing is placed
+    * there (see ac_drm_va_range_alloc), and the shader builds the 64-bit address of a 32-bit pointer out of the high dword of that range (address32_hi), which then has to be
+    * the high dword of the addresses that are handed out: zero. */
+   dev->dev_info.high_va_offset = 0;
+   dev->dev_info.high_va_max = 0;
    if (r == 0) {
       dev->nbos = dev->info.bo_limit + 1;
       dev->bos = calloc(dev->nbos, sizeof(*dev->bos));
