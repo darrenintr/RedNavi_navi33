@@ -6,10 +6,28 @@
 # To remove it again: sudo rm -rf /Library/Extensions/RedNaviAccel2.kext, then reboot (if the desktop does not come up, remove the boot-arg from the internal EFI instead).
 set -e
 SRC=${1:?usage: install_accel2_kext.sh path/to/RedNaviAccel2.kext}
-rm -rf /Library/Extensions/RedNaviAccel2.kext
-cp -R "$SRC" /Library/Extensions/RedNaviAccel2.kext
-chown -R root:wheel /Library/Extensions/RedNaviAccel2.kext
-chmod -R 755 /Library/Extensions/RedNaviAccel2.kext
-codesign -f -s - /Library/Extensions/RedNaviAccel2.kext
-kmutil load -p /Library/Extensions/RedNaviAccel2.kext
-echo "Loaded into the AuxKC. After the boot-arg is set and the machine rebooted, read: ioreg -rc IOPCIDevice -n GFX0 -l | grep rednavi-accel2-log  (the log is a property of the PCI device)"
+[ "$(id -u)" = 0 ] || { echo 'run with sudo' >&2; exit 1; }
+DST=/Library/Extensions/RedNaviAccel2.kext
+[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$SRC/Contents/Info.plist")" = org.rednavi.RedNaviAccel2 ] || exit 1
+codesign --verify --strict "$SRC"
+STAGE=$(mktemp -d /private/tmp/rednavi-accel2-install.XXXXXX)
+ditto "$SRC" "$STAGE/RedNaviAccel2.kext"
+chown -R root:wheel "$STAGE/RedNaviAccel2.kext"
+chmod -R 755 "$STAGE/RedNaviAccel2.kext"
+codesign --verify --strict "$STAGE/RedNaviAccel2.kext"
+BACKUP=/Library/RedNavi/Backups/RedNaviAccel2-$(date '+%Y%m%d-%H%M%S').kext
+mkdir -p /Library/RedNavi/Backups
+if [ -e "$DST" ]; then
+    [ ! -e "$BACKUP" ] || { echo 'backup path already exists' >&2; exit 1; }
+    mv "$DST" "$BACKUP"
+    echo "Previous kext: $BACKUP"
+fi
+if ! mv "$STAGE/RedNaviAccel2.kext" "$DST"; then
+    [ ! -e "$BACKUP" ] || mv "$BACKUP" "$DST"
+    exit 1
+fi
+rmdir "$STAGE"
+echo "Installed version: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$DST/Contents/Info.plist")"
+kmutil load -p "$DST"
+echo 'Update requested. Approve in System Settings if prompted, then reboot.'
+echo 'The running accelerator is not hot-replaced; verify its loaded version after reboot.'

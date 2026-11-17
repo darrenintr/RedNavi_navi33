@@ -210,6 +210,7 @@ def write_class_header(path, cls, parent, base_slots, parent_size, size, derived
 CHAIN = [
     ('IOAccelMemory', 'OSObject', 35, 16, 176, ['IOAccelSysMemory'], False),
     ('IOAccelVidMemory', 'IOAccelMemory', None, 176, 272, ['AMDRadeonX6000_AMDAccelVidMemory', 'IOAccelSysMemory'], True),
+    ('IOAccelSysMemory', 'IOAccelMemory', None, 176, 408, ['IOAccelSysMemory'], False),
     ('IOAccelResource2', 'OSObject', 35, 16, 384, ['IGAccelResource'], True),
     ('IOAccelMemoryMap', 'OSObject', 35, 16, 280, ['IGAccelMemoryMap'], True),
     ('IOAccelSubmitter2', 'IOUserClient', 300, 216, 1384, ['IGAccelGLContext'], False),
@@ -218,6 +219,47 @@ CHAIN = [
     ('IOAccel2DContext2', 'IOAccelContext2', None, 4264, 4352, ['IGAccel2DContext'], True),
     ('IOAccelSurface', 'IOUserClient', 300, 216, 4920, ['IGAccelSurface'], True),
 ]
+
+# The return types that the symbol table does not hold, read from the code of this Mac's own family (2026-11-17):
+# IOAccelSurface::isSurfaceSizeSupported answers a bool (it compares the size with the words at accelerator+0xcb8 and +0xcba and
+# answers in al) and IOAccelSurface::set_id_mode answers an IOReturn.
+RETURN_TYPES = {
+    ('IOAccelResource2', 'initSurfaceBuffer'): 'bool',
+    ('IOAccelSurface', 'isSurfaceSizeSupported'): 'bool',
+    ('IOAccelSurface', 'set_id_mode'): 'long',
+    ('IOAccelSurface', 'set_scaling'): 'long',
+    ('IOAccelSurface', 'set_shape'): 'long',
+    ('IOAccelSurface', 'set_shape_backing_length_ext'): 'long',
+    ('IOAccelSurface', 'surface_lock_options'): 'long',
+}
+
+# The driver's own virtuals on the stub classes. The generator writes the declaration; the body is written by hand in
+# kern_accel2.cpp, next to the rest of the driver. The methods whose body the driver writes are named in DRIVER_IMPLEMENTED, so
+# that the generator writes no stub for them.
+DRIVER_FORWARD = ['class RedNaviSurface;   // the surface of the driver; the resource below gives its planes a buffer']
+DRIVER_VIRTUALS = {
+    'RedNaviResource2': [
+        'long initColourBuffer(RedNaviSurface*, unsigned short, unsigned short, unsigned int);   // RedNavi helper, not a family virtual',
+    ],
+    'RedNaviSurface': [
+        'long set_id_mode(unsigned int, unsigned int) override;   // slot 321, the family answers an IOReturn here',
+        'void update_shape() override;   // slot 315, the family calls it at the end of set_id_mode',
+        'void prune_buffers() override;   // slot 316',
+        'void reset_req_bits() override;   // slot 317',
+        'long set_scaling(unsigned int, IOAccelSurfaceScaling*) override;   // slot 318',
+        'long set_shape(eIOAccelSurfaceShapeBits, unsigned int, IOAccelDeviceRegion*, unsigned long long) override;   // slot 322',
+        'long set_shape_backing_length_ext(eIOAccelSurfaceShapeBits, unsigned int, unsigned long long, unsigned int, unsigned long long, IOAccelDeviceRegion*, unsigned long long) override;   // slot 323',
+        'long surface_lock_options(eLockType, unsigned int, IOAccelSurfaceInformation*, unsigned long long) override;   // slot 324',
+    ],
+}
+DRIVER_IMPLEMENTED = {
+    'RedNaviVidMemory': ['allocPhysical', 'deallocPhysical'],
+    'RedNaviResource2': ['rebuildPagingBuffer', 'getLevelOffset', 'getBackingLevelOffset', 'calculateIOSurfaceDeviceCacheVRAMBytes',
+                         'addToAperture', 'removeFromAperture', 'getApertureMemoryDescriptor'],
+    'RedNaviMemoryMap': ['commitIntoGPUPageTable', 'updateGPUPageTable', 'releaseFromGPUPageTable'],
+    'RedNaviSurface': ['shapeSurface', 'getDirtyBufferBitsFromPrivateModeBits', 'set_id_mode', 'update_shape', 'prune_buffers',
+                       'reset_req_bits', 'set_scaling', 'set_shape', 'set_shape_backing_length_ext', 'surface_lock_options'],
+}
 
 def write_chain(hpath, spath):
     """Declarations of the classes behind the family's memory, resource, context and surface factories, and a stub subclass of each one that has pure virtuals of its
@@ -243,6 +285,7 @@ def write_chain(hpath, spath):
                 if src is None: raise SystemExit('no name for pure slot %d of %s' % (i, cls))
             name, args, const = parse(dem(src))
             ret = 'long' if pure else 'void'
+            ret = RETURN_TYPES.get((cls, name), ret)
             mine[i] = (name, args, const, ret, pure)
             lines.append('    virtual %s %s(%s)%s%s;   // slot %d' % (ret, name, args, ' const' if const else '', ' = 0' if pure else '', i))
             for tt in re.findall(r'\b(IO[A-Za-z0-9_]+|vendevt[A-Za-z0-9]+|e[A-Z][A-Za-z0-9]+)\b', args): types.add(tt)
@@ -260,14 +303,16 @@ def write_chain(hpath, spath):
             sl += ['class %s : public %s {' % (sname, cls), '    OSDeclareDefaultStructors(%s)' % sname, 'public:']
             for i in pures:
                 name, args, const, ret, _ = mine[i]
-                if sname in ('RedNaviMemoryMap', 'RedNaviResource2'): continue     # defined by hand in kern_accel2.cpp: the scanout's memory map has to report success, the resource has real answers
                 sl.append('    %s %s(%s)%s override;' % (ret, name, args, ' const' if const else ''))
+            for dcl in DRIVER_VIRTUALS.get(sname, []):
+                sl.append('    ' + dcl)
             sl += ['    virtual void rnPad0(); virtual void rnPad1(); virtual void rnPad2(); virtual void rnPad3();', '};',
                    'static_assert(sizeof(%s) == %d, "%s is %d bytes in the registry");' % (sname, size, cls, size),
                    'OSDefineMetaClassAndStructors(%s, %s)' % (sname, cls),
                    'void %s::rnPad0() {} void %s::rnPad1() {} void %s::rnPad2() {} void %s::rnPad3() {}' % ((sname,) * 4)]
             for i in pures:
                 name, args, const, ret, _ = mine[i]
+                if name in DRIVER_IMPLEMENTED.get(sname, ()): continue    # the body is written by hand in kern_accel2.cpp
                 sl.append('%s %s::%s(%s)%s { static bool seen; if (!seen) { seen = true; rnNote("%s::%s called (stub, returns 0)"); } return 0; }' % (ret, sname, name, args, ' const' if const else '', sname, name))
             sl.append('')
     h = ['// Generated by tools/accel_vtable.py --header-chain from the symbol tables of this Mac\'s IOAcceleratorFamily2 (docs/M6_ACCEL_ABI.md). Do not edit.',
@@ -276,7 +321,10 @@ def write_chain(hpath, spath):
          '#pragma once', '#include <IOKit/IOService.h>', '#include <IOKit/IOUserClient.h>', '#include <IOKit/IOMemoryDescriptor.h>', '#include <IOKit/graphics/IOAccelTypes.h>', '']
     for tt in sorted(types - known - {c[0] for c in CHAIN}): h.append(('enum %s : int {};' if re.match(r'e[A-Z]', tt) else 'class %s;') % tt)
     open(hpath, 'w').write('\n'.join(h + [''] + hl))
-    open(spath, 'w').write('// Generated by tools/accel_vtable.py --header-chain: stub subclasses for the abstract classes of IOAccelClasses.h. Included by kern_accel2.cpp after rnNote.\n' + '\n'.join(sl))
+    sl.insert(0, '// Generated by tools/accel_vtable.py --header-chain: stub subclasses for the abstract classes of IOAccelClasses.h. Included by kern_accel2.cpp after rnNote.')
+    for dcl in DRIVER_FORWARD:
+        sl.insert(1, dcl)
+    open(spath, 'w').write('\n'.join(sl))
     print('chain: %d classes declared, %d stubs' % (len(CHAIN), sum(1 for c in CHAIN if c[6])))
 
 def write_markdown(path):

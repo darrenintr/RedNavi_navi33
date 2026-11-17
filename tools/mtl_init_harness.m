@@ -80,6 +80,12 @@ int main(int argc, char **argv) {
         if (r) {
             printf("class %s, conforms to MTLDevice: %d\n", class_getName(object_getClass(r)), [r conformsToProtocol:@protocol(MTLDevice)]);
             printf("name: %s\n", [[r name] UTF8String]);
+            if (getenv("RN_BINDING_RESET_TEST")) {
+                void *h = dlopen(b.executablePath.UTF8String, RTLD_NOLOAD | RTLD_NOW);
+                int (*test)(id<MTLDevice>) = h ? dlsym(h, "rn_test_binding_reset") : NULL;
+                if (!test) { printf("binding reset test entry missing\n"); return 1; }
+                return test(r);
+            }
             if (getenv("RN_STITCH_TEST")) {
                 // CoreImage builds stitched libraries (iconservicesagent crashed in the base class's newLibraryWithStitchedDescriptor:error: on this device). The plug-in cannot stitch yet:
                 // the call must return nil and a filled NSError, for the synchronous and the asynchronous form, with and without functions in the descriptor, and not crash.
@@ -151,6 +157,19 @@ int main(int argc, char **argv) {
                 id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
                 if (!enc) { printf("no render encoder\n"); return 53; }
                 [enc setRenderPipelineState:rps];
+                if (getenv("RN_SKIPPED_BINDING_TEST")) {
+                    // A skipped draw fills the vertex descriptor arguments with
+                    // nonzero offsets before its missing fragment buffer is found.
+                    // The following setBytes draw must start with fresh arguments.
+                    id<MTLBuffer> arena = [d newBufferWithLength:16384 options:MTLResourceStorageModeShared];
+                    if (!arena) return 54;
+                    memcpy((uint8_t *)arena.contents + 4096, pos, sizeof(pos));
+                    memcpy((uint8_t *)arena.contents + 8192, col, sizeof(col));
+                    [enc setVertexBuffer:arena offset:4096 atIndex:0];
+                    [enc setVertexBuffer:arena offset:8192 atIndex:1];
+                    [enc setFragmentBuffer:nil offset:0 atIndex:0];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                }
                 [enc setVertexBytes:pos length:sizeof(pos) atIndex:0];
                 [enc setVertexBytes:col length:sizeof(col) atIndex:1];
                 [enc setFragmentBytes:tint length:sizeof(tint) atIndex:0];

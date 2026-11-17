@@ -2,7 +2,9 @@
 // text) into a Metal texture. QuartzCore asks the device for its library (default.metallib), functions with function constants and pipelines, so the plug-in log
 // (/tmp/rednavi-metal-<uid>.log) shows what it needs; the picture is written as a PNG. Environment of QuartzCore (for instance CA_DISABLE_INPLACE_SHADERS=1) can be set when running it.
 // usage: ca_renderer_test <RedNaviMTLDriver.bundle|system> <out.png>   (RN_METAL_COMPUTE=1, RN_VK_DIR=..., DYLD_LIBRARY_PATH=... as for the harness)
+// RN_COMPOSITE_FRAMES=N measures N changing 1080p frames rendered into an IOSurface after warmup.
 #import <Cocoa/Cocoa.h>
+#import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
@@ -13,6 +15,58 @@
 #include <unistd.h>
 
 extern void instrumentObjcMessageSends(BOOL);
+static int compare_seconds(const void *a, const void *b) {
+    const double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+static int benchmark_compositor(CARenderer *renderer, CALayer *root, CALayer *moving,
+                                id<MTLCommandQueue> queue, IOSurfaceRef surface, unsigned frames) {
+    const unsigned warmup = 12;
+    double *seconds = calloc(frames, sizeof(*seconds));
+    if (!seconds) return 7;
+    double total = 0;
+    unsigned misses60 = 0, misses100 = 0, invalid = 0;
+    for (unsigned frame = 0; frame < warmup + frames; frame++) @autoreleasepool {
+        const CFTimeInterval start = CACurrentMediaTime();
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        const BOOL bright = (frame % 2) != 0;
+        CGColorRef colour = CGColorCreateGenericRGB(bright ? 0.8 : 0.2, 0.05, 0.05, 1);
+        root.backgroundColor = colour;
+        CGColorRelease(colour);
+        moving.position = CGPointMake(560 + frame % 50, 780);
+        [CATransaction commit];
+        [CATransaction flush];
+        [renderer beginFrameAtTime:start timeStamp:NULL];
+        [renderer addUpdateRect:renderer.bounds];
+        [renderer render];
+        [renderer endFrame];
+        id<MTLCommandBuffer> done = [queue commandBuffer];
+        [done commit];
+        [done waitUntilCompleted];
+        if (done.status != MTLCommandBufferStatusCompleted || IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
+            invalid++;
+        } else {
+            const uint8_t *pixel = IOSurfaceGetBaseAddress(surface);
+            if (!pixel || (bright ? pixel[2] < 160 : pixel[2] < 30 || pixel[2] >= 120) || pixel[3] != 255) invalid++;
+            IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+        }
+        const double elapsed = CACurrentMediaTime() - start;
+        if (frame < warmup) continue;
+        seconds[frame - warmup] = elapsed;
+        total += elapsed;
+        misses60 += elapsed > 1.0 / 60.0;
+        misses100 += elapsed > 1.0 / 100.0;
+    }
+    qsort(seconds, frames, sizeof(*seconds), compare_seconds);
+    printf("1080p offscreen IOSurface: %u measured, %u invalid (including warmup), %.2f fps, mean %.2f ms, p95 %.2f ms, max %.2f ms, over 60/100 fps budget %u/%u\n",
+           frames, invalid, frames / total, 1000 * total / frames, 1000 * seconds[(frames * 95 + 99) / 100 - 1],
+           1000 * seconds[frames - 1], misses60, misses100);
+    free(seconds);
+    return invalid ? 1 : 0;
+}
+
 static void on_crash(int sig, siginfo_t *si, void *uc) {
     char b[128];
     int n = snprintf(b, sizeof(b), "\nSIGNAL %d at address %p\n", sig, si->si_addr);
@@ -156,10 +210,29 @@ int main(int argc, char **argv) {
         printf("device %s (%s)\n", dev.name.UTF8String, class_getName(object_getClass(dev)));
         id<MTLCommandQueue> q = [dev newCommandQueue];
         if (getenv("RN_TRACE_ENC")) trace_install(dev, q);
-        const int W = 256, H = 256;
+        unsigned perfFrames = 0;
+        const char *perf = getenv("RN_COMPOSITE_FRAMES");
+        if (perf) {
+            char *end = NULL;
+            const unsigned long n = strtoul(perf, &end, 10);
+            if (!n || n > 10000 || *end) { fputs("RN_COMPOSITE_FRAMES must be 1–10000\n", stderr); return 2; }
+            perfFrames = (unsigned)n;
+        }
+        const int W = perfFrames ? 1920 : 256, H = perfFrames ? 1080 : 256;
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
         td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-        id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+        __attribute__((objc_precise_lifetime)) id surface = nil;
+        if (perfFrames) {
+            surface = CFBridgingRelease(IOSurfaceCreate((__bridge CFDictionaryRef)@{
+                (__bridge NSString *)kIOSurfaceWidth: @(W), (__bridge NSString *)kIOSurfaceHeight: @(H),
+                (__bridge NSString *)kIOSurfaceBytesPerElement: @4, (__bridge NSString *)kIOSurfaceBytesPerRow: @(W * 4),
+                (__bridge NSString *)kIOSurfacePixelFormat: @(0x42475241)
+            }));
+            if (!surface) { puts("no IOSurface"); return 5; }
+            td.storageMode = MTLStorageModeShared;
+        }
+        IOSurfaceRef io = (__bridge IOSurfaceRef)surface;
+        id<MTLTexture> tex = io ? [dev newTextureWithDescriptor:td iosurface:io plane:0] : [dev newTextureWithDescriptor:td];
         if (!q || !tex) { puts("no queue or texture"); return 5; }
 
         CALayer *root = [CALayer layer];
@@ -184,6 +257,13 @@ int main(int argc, char **argv) {
         im.frame = CGRectMake(150, 30, 64, 64);
         im.contents = (__bridge id)[img CGImageForProposedRect:NULL context:nil hints:nil];
         if (WANT('i')) [root addSublayer:im];
+        if (perfFrames) {
+            const CGFloat sx = W / 256.0, sy = H / 256.0;
+            for (CALayer *layer in root.sublayers) {
+                CGRect f = layer.frame;
+                layer.frame = CGRectMake(f.origin.x * sx, f.origin.y * sy, f.size.width * sx, f.size.height * sy);
+            }
+        }
 
         if (getenv("RN_TRACE_MSGS")) instrumentObjcMessageSends(YES);     // /tmp/msgSends-<pid>: every Objective-C message from here on
         CARenderer *r = [CARenderer rendererWithMTLTexture:tex options:@{kCARendererMetalCommandQueue: q}];
@@ -191,13 +271,48 @@ int main(int argc, char **argv) {
         r.layer = root;
         r.bounds = CGRectMake(0, 0, W, H);
         [CATransaction flush];
-        for (int frame = 0; frame < 3; frame++) {
+        if (perfFrames) {
             [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
+            return benchmark_compositor(r, root, a, q, io, perfFrames);
+        }
+        const BOOL animationTest = getenv("RN_ANIMATION_TEST") != NULL;
+        const int frameCount = animationTest ? 7 : 3;
+        uint64_t frameHashes[7] = {0};
+        unsigned previousRed = 0;
+        int animationFailures = 0;
+        for (int frame = 0; frame < frameCount; frame++) {
+            if (animationTest) {
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                CGColorRef colour = CGColorCreateGenericRGB(0.2 + frame * 0.1, 0.05, 0.05, 1);
+                root.backgroundColor = colour;
+                CGColorRelease(colour);
+                a.position = CGPointMake(70 + frame * 5, 185);
+                [CATransaction commit];
+                [CATransaction flush];
+            }
+            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
+            const CFTimeInterval renderStart = CACurrentMediaTime();
             [r beginFrameAtTime:CACurrentMediaTime() timeStamp:NULL];
             [r addUpdateRect:r.bounds];
             [r render];
             [r endFrame];
             printf("frame %d rendered\n", frame);
+            if (animationTest) {
+                id<MTLCommandBuffer> finished = [q commandBuffer];
+                [finished commit]; [finished waitUntilCompleted];
+                NSMutableData *pixels = [NSMutableData dataWithLength:W * H * 4];
+                [tex getBytes:pixels.mutableBytes bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+                const uint8_t *bytes = pixels.bytes;
+                uint64_t hash = 14695981039346656037ull;
+                for (NSUInteger i = 0; i < pixels.length; i++) { hash ^= bytes[i]; hash *= 1099511628211ull; }
+                for (int i = 0; i < frame; i++) if (frameHashes[i] == hash) animationFailures++;
+                frameHashes[frame] = hash;
+                if (bytes[2] <= previousRed || bytes[2] <= bytes[0] || bytes[2] <= bytes[1]) animationFailures++;
+                previousRed = bytes[2];
+                printf("  animation frame %d: hash %016llx, background BGRA %u %u %u %u, %.3f ms\n", frame,
+                       (unsigned long long)hash, bytes[0], bytes[1], bytes[2], bytes[3], (CACurrentMediaTime() - renderStart) * 1000.0);
+            }
         }
         // wait for the GPU work QuartzCore queued on our queue
         id<MTLCommandBuffer> cb = [q commandBuffer];
@@ -217,6 +332,10 @@ int main(int argc, char **argv) {
         NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:&px pixelsWide:W pixelsHigh:H bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:W * 4 bitsPerPixel:32];
         [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:@(argv[2]) atomically:YES];
         printf("wrote %s\n", argv[2]);
+        if (animationTest) {
+            printf("seven changing GPU frames: %s\n", animationFailures ? "FAILED" : "PASS");
+            if (animationFailures) return 1;
+        }
     }
     return 0;
 }

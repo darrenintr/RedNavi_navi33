@@ -160,6 +160,7 @@ $(OUT)/accel2_kern_info.o: RedNaviAccel2/kern_info.c
 $(ACCEL2KEXT): $(OUT)/accel2_kern_accel2.o $(OUT)/accel2_kern_info.o RedNaviAccel2/Info.plist.in
 	@mkdir -p $(ACCEL2KEXT)/Contents/MacOS
 	$(CXX) $(LDFLAGS) $(OUT)/accel2_kern_accel2.o $(OUT)/accel2_kern_info.o -o $(ACCEL2KEXT)/Contents/MacOS/RedNaviAccel2
+	@if nm -u $(ACCEL2KEXT)/Contents/MacOS/RedNaviAccel2 | grep -E "RedNavi|rn_|kRN|^ *_g[A-Z]" | grep -vE "_g(IO|OS)"; then echo "unresolved RedNavi symbols in the accel2 kext"; exit 1; fi
 	cp RedNaviAccel2/Info.plist.in $(ACCEL2KEXT)/Contents/Info.plist
 	$(call SIGN,$(ACCEL2KEXT))
 	@echo "built $(ACCEL2KEXT)"
@@ -467,4 +468,12 @@ check-kernel-psp-firmware:
 check-kernel-rlc-autoload:
 	$(CXX) $(CXXFLAGS) -DRN_HAVE_NAVI33_MES_FW -DRN_ENABLE_NAVI33_RLC_AUTOLOAD_UNSAFE -Itests/compile -fsyntax-only RedNavi/kern_probe.cpp
 
-.PHONY: all clean test mtl diag navi33-p4 check-kernel-firmware check-kernel-psp-firmware check-kernel-rlc-autoload
+# Optional Metal bridge unit test: needs the local Vulkan headers, no GPU.
+build/metal_descriptor_pool_test: tests/host/metal_descriptor_pool_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h
+	@mkdir -p build
+	clang -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include $< -o $@
+
+test-metal-descriptor-pool: build/metal_descriptor_pool_test
+	./build/metal_descriptor_pool_test
+
+.PHONY: all clean test mtl diag navi33-p4 check-kernel-firmware check-kernel-psp-firmware check-kernel-rlc-autoload test-metal-descriptor-pool

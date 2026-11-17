@@ -28,6 +28,10 @@ rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes);
 void *rn_vk_buffer_contents(rn_vk_buffer *b);
 size_t rn_vk_buffer_length(const rn_vk_buffer *b);
 void rn_vk_buffer_destroy(rn_vk *vk, rn_vk_buffer *b);
+// Small scratch buffers for setBytes. Release only after completion, and overwrite
+// the whole buffer before use. The buffer length is the requested size.
+rn_vk_buffer *rn_vk_upload_acquire(rn_vk *vk, size_t bytes);
+void rn_vk_upload_release(rn_vk *vk, rn_vk_buffer *buffer);
 
 // Images. A 2D, single-level image in RADV memory with a host copy ("staging") next to it, kept in step at the borders of a dispatch: what the host wrote (rn_vk_image_host_wrote)
 // is copied in before the dispatch that uses the image, and an image bound as a storage image is copied back after it, so the host copy is current once the dispatch has returned.
@@ -119,7 +123,13 @@ typedef struct {
 } rn_vk_draw;
 // One render pass over the targets with the draws in order (no draws: only the clears are done), submitted and waited for (0 on success; 5 pipeline not usable with these targets, 6 a resource is missing, 4 a buffer
 // offset is wrong). The targets' host copies are current afterwards.
-int rn_vk_render_pass(rn_vk *vk, const rn_vk_target *targets, unsigned ntargets, const rn_vk_draw *draws, unsigned ndraws);
+// Consecutive passes in one Metal command buffer share one Vulkan submission.
+// Finish the batch before CPU access, a compute dispatch, or an event.
+enum { RN_VK_RENDER_BATCH_LIMIT = 8 };
+typedef struct rn_vk_render_batch rn_vk_render_batch;
+rn_vk_render_batch *rn_vk_render_batch_begin(rn_vk *vk);
+int rn_vk_render_pass(rn_vk_render_batch *batch, const rn_vk_target *targets, unsigned ntargets, const rn_vk_draw *draws, unsigned ndraws);
+int rn_vk_render_batch_finish(rn_vk_render_batch *batch);
 
 // The test of tools/mtl_init_harness: the compute shader of mesa-bridge/test/vk_dispatch.comp (v[i] = i * 3 + 7, 64 invocations per group). Prints to stderr, returns 0 when every value is right.
 int rn_vk_selftest(const char *dir);

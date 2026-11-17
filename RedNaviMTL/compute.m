@@ -573,11 +573,31 @@ static id rn_new_sampler_state(id<MTLDevice> dev, MTLSamplerDescriptor *d) {
 - (BOOL)supportsIndirectCommandBuffers { return NO; }
 @end
 
+static rn_vk_buffer *rn_upload_bytes(rn_vk *vk, NSData *data, NSMutableArray<NSValue *> *temps) {
+    rn_vk_buffer *buffer = rn_vk_upload_acquire(vk, data.length ? data.length : 1);
+    if (!buffer) return NULL;
+    if (data.length) memcpy(rn_vk_buffer_contents(buffer), data.bytes, data.length);
+    else *(uint8_t *)rn_vk_buffer_contents(buffer) = 0;
+    [temps addObject:[NSValue valueWithPointer:buffer]];
+    return buffer;
+}
+
+static void rn_finish_uploads(rn_vk *vk, NSArray<NSValue *> *temps, BOOL completed) {
+    for (NSValue *entry in temps) {
+        rn_vk_buffer *buffer = entry.pointerValue;
+        if (completed) rn_vk_upload_release(vk, buffer);
+        else rn_vk_buffer_destroy(vk, buffer);
+    }
+}
+
 // The resources a Metal encoder has bound, turned into the rn_vk arguments of a pipeline's bindings (compute, vertex and fragment stages all use it). Returns an error text or nil.
-// setBytes data becomes a small buffer that is kept in `temps` until the work is done.
-static NSString *rn_bind_args(id<MTLDevice> dev, unsigned n, const unsigned *kind, const unsigned *mi, RedNaviMTLBuffer *const *bufs, const uint64_t *offs, NSData *const *bytesAt,
+static NSString *rn_bind_args(rn_vk *vk, unsigned n, const unsigned *kind, const unsigned *mi, RedNaviMTLBuffer *const *bufs, const uint64_t *offs, NSData *const *bytesAt,
                               RedNaviMTLTexture *const *texs, RedNaviMTLSamplerState *const *samps, rn_vk_arg *av, NSMutableArray *temps) {
     for (unsigned i = 0; i < n; i++) {
+        // A skipped draw reuses the same output row for the next draw. Replace
+        // the whole binding: setBytes has offset zero and must not inherit an
+        // arena offset (or an image/sampler) from the rejected draw.
+        av[i] = (rn_vk_arg){0};
         const unsigned m = mi[i];
         switch (kind[i] & 0xff) {
         case RN_VK_BUFFER:
@@ -586,7 +606,6 @@ static NSString *rn_bind_args(id<MTLDevice> dev, unsigned n, const unsigned *kin
                 // made is a reason to skip the draw, not to throw the whole frame away.
                 rn_vk_buffer *vb = bufs[m]->b;
                 if (!vb) return [NSString stringWithFormat:@"the buffer bound at index %u has no memory of its own", m];
-                rn_vk *vk = rn_vk_shared();
                 const uint64_t al = vk ? rn_vk_storage_offset_alignment(vk) : 4;
                 const uint64_t len = rn_vk_buffer_length(vb);
                 if (offs[m] % al) return [NSString stringWithFormat:@"the buffer bound at index %u has the offset %lu, which is not a multiple of the storage buffer offset alignment %lu", m, (unsigned long)offs[m], (unsigned long)al];
@@ -594,11 +613,8 @@ static NSString *rn_bind_args(id<MTLDevice> dev, unsigned n, const unsigned *kin
                 av[i].buffer = vb; av[i].offset = offs[m]; break;
             }
             if (m < 16 && bytesAt[m]) {
-                RedNaviMTLBuffer *t = [[RedNaviMTLBuffer alloc] initWithDevice:dev length:bytesAt[m].length options:0];
-                if (!t) return @"no memory for constant data";
-                memcpy(rn_vk_buffer_contents(t->b), bytesAt[m].bytes, bytesAt[m].length);
-                [temps addObject:t];
-                av[i].buffer = t->b;
+                av[i].buffer = rn_upload_bytes(vk, bytesAt[m], temps);
+                if (!av[i].buffer) return @"no memory for constant data";
                 break;
             }
             return [NSString stringWithFormat:@"no buffer bound at index %u", m];
@@ -1409,7 +1425,7 @@ static void rn_trace_dump(RedNaviMTLTexture *t, unsigned draws) {
     if (d.depthAttachment.texture || d.stencilAttachment.texture) rn_log("renderCommandEncoder: depth and stencil attachments are not implemented, ignored");
     return (id)[[RedNaviMTLRenderCommandEncoder alloc] initWithCommandBuffer:self pass:rp];
 }
-- (void)runRenderPass:(RNRenderPass *)rp {
+- (void)runRenderPass:(RNRenderPass *)rp batch:(rn_vk_render_batch *)batch uploads:(NSMutableArray<NSValue *> *)temps {
     rn_vk *vk = rn_vk_shared();
     NSUInteger nd = rp->draws.count;
     if (getenv("RN_MAX_DRAWS") && nd > (NSUInteger)atoi(getenv("RN_MAX_DRAWS"))) nd = (NSUInteger)atoi(getenv("RN_MAX_DRAWS"));   // debugging: only the first n draws of every pass
@@ -1422,7 +1438,6 @@ static void rn_trace_dump(RedNaviMTLTexture *t, unsigned draws) {
     rn_vk_arg (*va)[RN_VK_MAX_BINDINGS] = calloc(na, sizeof(*va));
     rn_vk_arg (*fa)[RN_VK_MAX_BINDINGS] = calloc(na, sizeof(*fa));
     rn_vk_vbuf (*vbs)[16] = calloc(na, sizeof(*vbs));
-    NSMutableArray *temps = [NSMutableArray new];
     NSString *bad = (dr && va && fa && vbs) ? nil : @"out of memory";
     NSUInteger ndr = 0;                                  // the draws that are run: a draw that cannot be run is skipped and the rest of the pass is run
     for (NSUInteger k = 0; k < nd && !bad; k++) {
@@ -1451,8 +1466,8 @@ static void rn_trace_dump(RedNaviMTLTexture *t, unsigned draws) {
             rn_log("draw %lu is skipped: %s", (unsigned long)k, (p->dead ? @"the pipeline could not be built" : [NSString stringWithFormat:@"RADV has no pipeline for primitive type %u", d->prim]).UTF8String);
             continue;
         }
-        NSString *why = rn_bind_args(dev, p->n[0], p->kind[0], p->mi[0], d->bufs[0], d->offs[0], d->bytesAt[0], d->texs[0], d->samps[0], va[ndr], temps);
-        if (!why) why = rn_bind_args(dev, p->n[1], p->kind[1], p->mi[1], d->bufs[1], d->offs[1], d->bytesAt[1], d->texs[1], d->samps[1], fa[ndr], temps);
+        NSString *why = rn_bind_args(vk, p->n[0], p->kind[0], p->mi[0], d->bufs[0], d->offs[0], d->bytesAt[0], d->texs[0], d->samps[0], va[ndr], temps);
+        if (!why) why = rn_bind_args(vk, p->n[1], p->kind[1], p->mi[1], d->bufs[1], d->offs[1], d->bytesAt[1], d->texs[1], d->samps[1], fa[ndr], temps);
         for (unsigned i = 0; !why && i < p->n[1]; i++)                    // [[color(n)]] inputs read the pass's render target n
             if ((p->kind[1][i] & 0xff) == RN_AIR_COLOR_INPUT) {
                 // Metal's framebuffer fetch: the shader reads a colour attachment of the pass. In Vulkan that is an input attachment of the
@@ -1468,11 +1483,9 @@ static void rn_trace_dump(RedNaviMTLTexture *t, unsigned draws) {
             const unsigned bi = p->vlayout[i].binding;
             if (d->bufs[0][bi]) { vbs[ndr][bi] = (rn_vk_vbuf){d->bufs[0][bi]->b, d->offs[0][bi]}; continue; }
             if (d->bytesAt[0][bi]) {
-                RedNaviMTLBuffer *t = [[RedNaviMTLBuffer alloc] initWithDevice:dev length:d->bytesAt[0][bi].length options:0];
-                if (!t) { why = @"no memory for vertex data"; break; }
-                memcpy(rn_vk_buffer_contents(t->b), d->bytesAt[0][bi].bytes, d->bytesAt[0][bi].length);
-                [temps addObject:t];
-                vbs[ndr][bi] = (rn_vk_vbuf){t->b, 0};
+                rn_vk_buffer *buffer = rn_upload_bytes(vk, d->bytesAt[0][bi], temps);
+                if (!buffer) { why = @"no memory for vertex data"; break; }
+                vbs[ndr][bi] = (rn_vk_vbuf){buffer, 0};
                 continue;
             }
             why = [NSString stringWithFormat:@"no vertex buffer bound at index %u", bi];
@@ -1489,9 +1502,23 @@ static void rn_trace_dump(RedNaviMTLTexture *t, unsigned draws) {
         memcpy(dr[ndr].scissor, d->scissor, sizeof(dr[ndr].scissor));
         ndr++;
     }
-    int rc = bad ? -1 : rn_vk_render_pass(vk, tg, rp->nt, dr, (unsigned)ndr);
+    int rc = bad ? -1 : rn_vk_render_pass(batch, tg, rp->nt, dr, (unsigned)ndr);
     if (rc && !bad) rn_log("the render pass was refused: %s", rn_vk_last_error(vk));
-    if (!bad && !rc && getenv("RN_DUMP_PASSES") && rp->nt && rp->tex[0]->texel == 4 && rp->store[0]) {   // debugging: every pass's first target as a PNG in the directory named by the variable
+    free(dr); free(va); free(fa); free(vbs);
+    if (bad) [self fail:bad];
+    else if (rc == 4) [self fail:@"a buffer offset is not a multiple of the storage buffer offset alignment, or beyond the buffer"];
+    else if (rc == 5) [self fail:@"the render pipeline does not match the attachments of the pass"];
+    else if (rc == 6) [self fail:@"a resource of the render pipeline is missing or cannot be used as bound"];
+    else if (rc) [self fail:[NSString stringWithFormat:@"render pass failed (%d)", rc]];
+}
+- (void)finishRenderBatch:(rn_vk_render_batch *)batch uploads:(NSMutableArray<NSValue *> *)uploads {
+    const int rc = rn_vk_render_batch_finish(batch);
+    rn_finish_uploads(rn_vk_shared(), uploads, rc == 0);
+    [uploads removeAllObjects];
+    if (rc && st != MTLCommandBufferStatusError) [self fail:[NSString stringWithFormat:@"render submission failed (%d)", rc]];
+}
+- (void)dumpRenderTarget:(RNRenderPass *)rp directory:(const char *)dir {
+    if (rp->nt && rp->tex[0]->texel == 4 && rp->store[0]) {
         static unsigned seq;
         RedNaviMTLTexture *t = rp->tex[0];
         const uint8_t *src = rn_vk_image_staging(t->img);
@@ -1504,17 +1531,11 @@ static void rn_trace_dump(RedNaviMTLTexture *t, unsigned draws) {
         CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
         CGDataProviderRef dp = CGDataProviderCreateWithData(NULL, px, n * 4, NULL);
         CGImageRef im = CGImageCreate(t->w, t->h, 8, 32, t->w * 4, cs, kCGImageAlphaLast | kCGBitmapByteOrderDefault, dp, NULL, false, kCGRenderingIntentDefault);
-        NSString *path = [NSString stringWithFormat:@"%s/pass%02u_%lux%lu.png", getenv("RN_DUMP_PASSES"), seq++, (unsigned long)t->w, (unsigned long)t->h];
+        NSString *path = [NSString stringWithFormat:@"%s/pass%02u_%lux%lu.png", dir, seq++, (unsigned long)t->w, (unsigned long)t->h];
         CGImageDestinationRef dst = CGImageDestinationCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], CFSTR("public.png"), 1, NULL);
         if (dst) { CGImageDestinationAddImage(dst, im, NULL); CGImageDestinationFinalize(dst); CFRelease(dst); }
         CGImageRelease(im); CGDataProviderRelease(dp); CGColorSpaceRelease(cs); free(px);
     }
-    free(dr); free(va); free(fa); free(vbs);
-    if (bad) [self fail:bad];
-    else if (rc == 4) [self fail:@"a buffer offset is not a multiple of the storage buffer offset alignment, or beyond the buffer"];
-    else if (rc == 5) [self fail:@"the render pipeline does not match the attachments of the pass"];
-    else if (rc == 6) [self fail:@"a resource of the render pipeline is missing or cannot be used as bound"];
-    else if (rc) [self fail:[NSString stringWithFormat:@"render pass failed (%d)", rc]];
 }
 - (void)dealloc {
     static unsigned said;
@@ -1621,9 +1642,33 @@ static void rn_trace_dump(RedNaviMTLTexture *t, unsigned draws) {
         }
     NSSet *noCopy = [self noCopyBuffersUsed];       // the buffers over the caller's memory that this command buffer uses: only those are copied
     [RedNaviMTLBuffer syncNoCopyIn:YES forBuffers:noCopy];
+    rn_vk_render_batch *renderBatch = NULL;
+    NSMutableArray<NSValue *> *renderUploads = nil;
+    unsigned passCount = 0;
+    const char *dumpPasses = getenv("RN_DUMP_PASSES");
+    const unsigned batchLimit = dumpPasses || getenv("RN_VK_DISABLE_RENDER_BATCH") ? 1 : RN_VK_RENDER_BATCH_LIMIT;
     for (id rec in records) {
+        const BOOL render = [rec isKindOfClass:[RNRenderPass class]];
+        if (renderBatch && !render) {
+            [self finishRenderBatch:renderBatch uploads:renderUploads];
+            renderBatch = NULL;
+        }
         if (st == MTLCommandBufferStatusError) break;
-        if ([rec isKindOfClass:[RNRenderPass class]]) { [self runRenderPass:rec]; continue; }
+        if (render) {
+            if (!renderBatch) {
+                renderBatch = rn_vk_render_batch_begin(vk);
+                if (!renderBatch) { [self fail:@"could not begin the render submission"]; break; }
+                if (!renderUploads) renderUploads = [NSMutableArray new];
+                passCount = 0;
+            }
+            [self runRenderPass:rec batch:renderBatch uploads:renderUploads];
+            if (++passCount == batchLimit || st == MTLCommandBufferStatusError) {
+                [self finishRenderBatch:renderBatch uploads:renderUploads];
+                renderBatch = NULL;
+                if (dumpPasses && st != MTLCommandBufferStatusError) [self dumpRenderTarget:rec directory:dumpPasses];
+            }
+            continue;
+        }
         if ([rec isKindOfClass:[RNBlit class]]) { NSString *why = rn_run_blit(rec); if (why) [self fail:why]; continue; }
         if ([rec isKindOfClass:[RNEventOp class]]) {
             RNEventOp *o = rec;
@@ -1637,18 +1682,20 @@ static void rn_trace_dump(RedNaviMTLTexture *t, unsigned draws) {
         if (!p->c) { rn_log("a dispatch of a compute pipeline that could not be built does nothing"); continue; }
         rn_vk_arg av[RN_VK_MAX_BINDINGS];
         memset(av, 0, sizeof(av));
-        NSMutableArray *temps = [NSMutableArray new];       // buffers made from setBytes data, alive until the dispatch is done
-        NSString *bad = rn_bind_args(dev, p->nbind, p->kind, p->metalIndex, d->bufs, d->offs, d->bytesAt, d->texs, d->samps, av, temps);
-        if (bad) { [self fail:bad]; break; }
+        NSMutableArray<NSValue *> *temps = [NSMutableArray new];
+        NSString *bad = rn_bind_args(vk, p->nbind, p->kind, p->metalIndex, d->bufs, d->offs, d->bytesAt, d->texs, d->samps, av, temps);
+        if (bad) { rn_finish_uploads(vk, temps, YES); [self fail:bad]; break; }
         const uint32_t groups[3] = {(uint32_t)d->groups.width, (uint32_t)d->groups.height, (uint32_t)d->groups.depth};
         const uint32_t local[3] = {(uint32_t)d->tpt.width, (uint32_t)d->tpt.height, (uint32_t)d->tpt.depth};
         const uint32_t grid[3] = {(uint32_t)d->threads.width, (uint32_t)d->threads.height, (uint32_t)d->threads.depth};
         int rc = p->dyn ? rn_vk_dispatch_threads(vk, p->c, av, grid, local) : rn_vk_dispatch(vk, p->c, av, d->pushLen ? d->push : NULL, groups, local);
+        rn_finish_uploads(vk, temps, rc == 0);
         if (rc) rn_log("the dispatch was refused: %s", rn_vk_last_error(vk));
         if (rc == 4) [self fail:@"a buffer offset is not a multiple of the storage buffer offset alignment, or beyond the buffer"];
         else if (rc == 6) [self fail:@"a resource of the pipeline is missing or cannot be used as bound (a texture whose format cannot be a storage image?)"];
         else if (rc) [self fail:[NSString stringWithFormat:@"dispatch failed (%d)", rc]];
     }
+    if (renderBatch) [self finishRenderBatch:renderBatch uploads:renderUploads];
     if (st != MTLCommandBufferStatusError) for (RedNaviMTLTexture *t in surfWritten) [t syncToSurface];
     {   struct stat tst2;
         if (stat("/Users/Shared/rednavi-trace", &tst2) == 0)
@@ -2368,7 +2415,7 @@ void rn_compute_install(Class k, Class sup) {
         static const struct { const char *name; BOOL value; } caps[] = {
             {"supportsBufferlessClientStorageTexture", YES}, {"isHeadless", NO},   /* WindowServer composes the display with Metal only if some device is not headless (WSSystemCanCompositeWithMetal asks isHeadless of every device); this one drives a display */ {"supportsExtendedXR10Formats", NO}, {"supportsMemorylessRenderTargets", NO}, {"supportsNativeHardwareFP16", NO},
             {"supportsRasterOrderGroups", NO}, {"supportsSIMDGroup", NO}, {"supportsSIMDReduction", NO}, {"supportsSIMDShuffleAndFill", NO}, {"supportsTileShaders", NO},
-            {"isFramebufferReadSupported", YES}, {"supportsProgrammableBlending", YES}, {"supportsYCBCRFormats12", NO}, {"supportsYCBCRPackedFormats12", NO}, {"supportsExpectedWakeupBeforeCommitDeadline", NO},
+            {"isFramebufferReadSupported", NO}, {"supportsProgrammableBlending", NO}, {"supportsYCBCRFormats12", NO}, {"supportsYCBCRPackedFormats12", NO}, {"supportsExpectedWakeupBeforeCommitDeadline", NO},
             // what a real device answers and RADV on Navi 32 can do too (tools/mtl_limits.m lists them): QuartzCore chooses data formats and shader variants from these
             {"supports32BitFloatFiltering", YES}, {"supportsFloat16InfNanFiltering", YES}, {"supportsTextureSwizzle", YES}, {"supportsQueryTextureLOD", YES}, {"supportsInt64", YES},
             {"supportsBaseVertexInstanceDrawing", YES}, {"supportsFragmentBufferWrites", YES}, {"supportsRenderTextureWrites", YES}, {"supportsExtendedVertexFormats", YES},

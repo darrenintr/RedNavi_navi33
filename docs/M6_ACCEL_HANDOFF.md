@@ -1,0 +1,535 @@
+# M6 handoff: transactions work; interactive desktop validation is pending
+
+## Current state after the bounded test (2026-11-18)
+
+The user confirmed that the desktop with Metal plug-in 0.0.9 was interactive
+(`can run, but rendering is very slow`). A root WindowServer sample proved
+that the main display used `CompositorMetal::CompositeLayersToDestination`.
+Successful scanout copies advanced at 2.6/s in one five-second sample.
+Command-buffer averages in that workload were about 85–132 ms. This closes
+the original no-transaction blocker, but it is not a smooth desktop.
+
+The sample showed repeated descriptor-pool allocation/destruction causing
+GPU buffer mappings through IOKit, plus synchronous fence waits. Metal
+plug-in 0.0.10 retains an idle descriptor pool and resets it only after a
+successful fence wait. A mutex protects exclusive checkout; capacity grows
+without dropping capacities needed by alternating layouts. A failed pass
+does not enter the cache. `RN_VK_DISABLE_DESCRIPTOR_CACHE=1` restores the
+allocation path for comparison. The lifecycle follows the requirements in
+the [Vulkan reset specification](https://docs.vulkan.org/refpages/latest/refpages/source/vkResetDescriptorPool.html).
+
+Validation:
+
+- `make test-metal-descriptor-pool` passed reuse, growth, exclusive checkout,
+  failed-pass exclusion and opt-out tests against the actual cache helpers.
+- Seven changing CoreAnimation frames passed with caching on and off. The
+  final cached and uncached PNGs were byte-identical. Intermediate hashes
+  varied across both cached and baseline runs; do not claim all frames
+  were byte-identical across independent runs.
+- In the 256x256 off-screen workload, frames 2–6 averaged 63.252 ms with
+  installed 0.0.9, 8.188 ms with the initial cache build, and 77.368 ms in
+  the new binary with its cache disabled. After retaining capacities across
+  layout changes, the final build averaged 12.931 ms in another run. These
+  are single-workload observations, not a desktop FPS claim.
+- The final signed plug-in 0.0.10 was installed and tested in a new
+  WindowServer at 22:25 on November 17. Copied-frame counts advanced; recent
+  command-buffer averages were about 41–67 ms, versus 85–132 ms before.
+  The user did not confirm retention before the 90-second timeout.
+
+The initial test's nohup watcher FAILED to start (`can't detach from console`).
+That was acknowledged to the user. The replacement watcher is a temporary
+system launchd job; start refuses to restart WindowServer until its `armed`
+marker exists. Its non-disruptive `probe` passed. During the second test the
+launchd job was observed running, and its timeout did revert the system:
+on November 18 the five CoreDisplay switches are false and
+`/Users/Shared/rednavi-off` exists with the rollback timestamp (22:26).
+
+**Current runtime is the software path.** Metal plug-in 0.0.10 remains
+installed; `local.rednavi.wsrestart` remains disabled. Do not silently
+reenable the experiment. Await the user's retention/next-test instruction.
+Remaining work includes full desktop performance, capture correctness
+(screencapture still omitted application windows despite the physical
+desktop), and eliminating the synchronous CPU scanout copy.
+
+## Hardware result and next fix (2026-11-17, after the 21:55 test)
+
+0.0.10 loaded on hardware and the system-wide CoreDisplay switches remained
+true. WindowServer restarted at 21:55:50. Its display transaction callbacks
+then ran: begun/validated/submitted/performed counts advanced, and 16 frames
+were copied into scanout during one five-second sample (3.2 copies/s in
+that workload, not a refresh-rate claim). Transactions are no longer absent.
+The first six copied IOSurfaces were 1920x1080 BGRA with pitch 7680 and
+their sampled pixels were black. A copied frame does not prove a usable
+GPU desktop.
+
+The user reported a moving cursor with unresponsive windows and repeated
+old frames, then rebooted. Their physical-monitor recording `IMG_1079.mov`
+shows the application alternating with a black rectangle through which
+desktop icons appear. This test FAILED interactive desktop acceptance.
+The `local.rednavi.wsrestart` launch daemon was disabled and booted out on
+the following boot; do not enable it automatically for the next test.
+
+WindowServer logged an exact rendering error: vertex binding 1 retained
+an offset around 128 KB while its replacement buffer held only 64 bytes.
+`runRenderPass` reuses the output argument row after skipping a draw;
+`rn_bind_args` filled a setBytes buffer without resetting the old offset.
+Metal plug-in 0.0.9 clears each complete argument before binding it. It
+also reports framebuffer read / programmable blending unsupported while
+this backend refuses framebuffer-fetch draws, selecting the existing
+texture-based compositor path instead of requesting draws it drops.
+
+Verified off screen on this RX 7600:
+
+- `metal_binding_reset_test.m`, built into a test bundle with the actual
+  `compute.m`, reproduced a 64-byte setBytes buffer at offset 8192 before
+  the fix; the same test returned offset 0 after the fix.
+- CoreAnimation rendered the rounded rectangle, gradient, image and white
+  square with the new plug-in. No command-buffer failure or skipped draw
+  appeared in that test's log. This is not a full visual parity claim.
+- `RN_ANIMATION_TEST=1` in `ca_renderer_test` rendered seven changing GPU
+  frames. All seven full-image hashes differed; sampled background red
+  values advanced 67, 96, 123, 148, 171, 194, 216. The test passed.
+
+The signed Metal plug-in 0.0.9 was installed without restarting the active
+WindowServer. Its previous bundle is backed up at
+`/Library/RedNavi/Backups/RedNaviMTLDriver-20261117-220855.bundle`.
+Whole-bundle replacement preserves executable inodes mapped by existing
+processes. The automatic restart daemon remains disabled. Actual desktop
+output with this plug-in is still unverified.
+
+`scripts/rn_test_display.sh start` is prepared but **has not been run**.
+It ends the GUI session and tests the GPU desktop for up to 90 seconds;
+without explicit acceptance it disables the Metal gate / CoreDisplay
+switches and restarts WindowServer onto the software path. It requires
+the user's go-ahead after saving work. Off-screen validation does not
+authorize claiming the interactive desktop is fixed.
+
+## Correction and 0.0.10 follow-up (2026-11-17)
+
+The original interpretation below of mode `24`, format `0x95` and resource
+offset `+0xd8` was incorrect. Do not use it as the ABI contract.
+
+- `set_id_mode` logs its mode with `%x`. `24` means **0x24**, windowed
+  32-bit colour, not decimal 24 / 0x18. The accepted primary surface mode
+  was already valid. Rejected secondary modes do not prove that the
+  primary presentment path failed because of mode validation.
+- The reference driver's `0x42421c95` lookup is guarded by plane mask
+  `0x700` (depth/stencil). Colour planes take `window_mode_to_ati_format`.
+  Its own resource then derives bytes per element from that format.
+- The family's `initSurfaceBuffer(surface, width, height, size, pitch,
+  bytesPerElement)` stores its final argument at resource `+0xd8` and
+  returns a **bool**, not void. Passing `0x95` as bytes per element was
+  wrong. 0.0.10 passes 4 for the desktop's packed 32-bit colour modes.
+  Fields `+0xac` / `+0xad` are derived from private mode bits and must
+  not be described as the desktop pixel byte size / bit depth.
+- `set_scaling`, `set_shape`, `set_shape_backing_length_ext` and
+  `surface_lock_options` return status codes. Their declarations and
+  forwarding overrides now preserve these returns.
+
+Measured before the change: 0.0.9 is loaded; WindowServer's three-second
+sample executes `CDDisplay::render_update -> CompositorSW`, with
+`CA::OGL::SWContext` beneath it. Some CoreAnimation work still uses Metal.
+This is not evidence of a GPU-composited desktop. No transaction callbacks
+were present in the retained driver log and no frame count was published.
+The PID DTrace provider refused to attach under current SIP settings;
+an empty FBT trace must not be treated as proof that every relevant probe
+was available and no transaction was called.
+
+The console user's CoreDisplay preferences were true, while all five
+system-wide switches in `/Library/Preferences/com.apple.CoreDisplay.plist`
+were false (`enableWSAA`, `enableWSAA_onAMD`, `useIOP`, `useIOP_onAMD`,
+`useMetal`). `scripts/rn_enable_display.sh` saved the original plist under
+`/private/tmp/rednavi-coredisplay.Dp8Sup` and changed these system-wide
+switches to true. This removes a known configuration blocker; it has not
+yet been verified against a newly started WindowServer.
+
+0.0.10 separates evidence of progress:
+
+| Property suffix after `rednavi-accel2-` | Meaning |
+| --- | --- |
+| `begun` | Family transaction-begin count, sampled for five minutes |
+| `validated` | Our validation callback ran |
+| `submitted` | Our submit callback ran |
+| `performed` | Our perform callback ran (may still fail to copy) |
+| `frames` | Pixels actually copied into scanout |
+| `display-ready` | At least one successful copy |
+| `display-test-requested` | Explicit force-ready experiment; no output claim |
+
+The restart daemon accepts the explicit experiment marker separately.
+The frame-rate reader now requests decimal ioreg output: its former `-x`
+plus decimal-only regex parsed `0x40` as 0. Its messages no longer equate
+an absent successful-copy counter with proof that no transaction began.
+
+Validation completed: Release kext built, signature/plist checked, no
+unresolved project-owned symbols; shell syntax passed. Mocked frame-rate
+runs covered advancing counts, stalled counts and missing successful-copy
+counts with a nonzero begin count. Hardware acceptance remains: load
+0.0.10 after approval/reboot, confirm the effective compositor in a
+WindowServer sample, observe increasing copied-frame counts, and inspect
+the physical monitor. GPU desktop output is **not verified yet**.
+
+The older notes below describe the earlier investigation and its now
+superseded hypotheses.
+
+Written on 2026-11-17, after the 0.0.8 boot. Everything below was read either from this
+machine's kernel collection (static, never executed) or from the logs of the boot of
+2026-11-17 20:52. The two are marked apart, because a disassembly is not a measurement.
+
+## 1. Where the work stands
+
+0.0.8 is installed and loaded (`kmutil showloaded` shows `org.rednavi.RedNaviAccel2 (0.0.8)`).
+The window server was restarted into the accelerated path at 20:54:25 by the daemon
+(`/Users/Shared/rnfb/wsrestart.log`). **The screen is black**: no wallpaper, no menu bar.
+
+The accelerated path is genuinely live. From the window server's own log:
+
+- `init_page_flip: page flip mode is on`
+- `IOPresentment: Successfully created presentment object type: 1024`
+- the GPU wrangler registers the card: `accel 0x1000004d8 /RedNaviAccel2`, `fb0:0 ... /AMDRedNaviFB`
+- our Metal plug-in is loaded into the window server and the bridge is open:
+  `RADV opened: AMD Radeon RX 7600 (RADV NAVI33)`
+- the display comes online with the right geometry:
+  `Display 0x5b81c5c0: ... online enabled, Bounds (0,0)[1920 x 1080]`
+- the window server renders into an IOSurface whose layout is exactly our scanout:
+  `iosurface texture #1: surface 2 1920x1080 fmt 0x42475241 bpr 7680 plane 0`
+
+So the window server has a Metal device on our card, a presentment object, an online
+display and a drawable. It never presents a frame to the pipe.
+
+## 2. What the 0.0.8 boot proves (measured)
+
+From the kext log ring (`ioreg -rn RedNaviAccel2 -l -x`, property `rednavi-accel2-log`):
+
+- The pipe reaches the client: the hand-made type 4 client (0xffffff9e52061800) has the
+  pipe at +0xe8 (0xffffff9e52051800). The family wired it, so `setPipeIndex` succeeded.
+- The display surface is accepted: `set_id_mode(id 4096, mode 24) -> 0x0`, the region of the
+  shape is `1 rectangle(s), the bounds 0 0 8192 4320`.
+- The plane gets a buffer: `plane 0: after initSurfaceBuffer: the buffer 8700000, 8192 by 4320,
+  the pitch 0, the memory 0xffffff9982e9ed00, the bytes per pixel 1, the depth 1`.
+  (8700000 is hexadecimal: 0x8700000 = 141557760 = 8192 x 4320 x 4. The size was right all
+  along.)
+- **Not one transaction.** No `validateTransaction`, no `performTransaction`, no
+  `isTransactionComplete`. The frame counter `rednavi-accel2-frames` was never published.
+
+From the window server's log:
+
+- `Unsupported sw composite destination` (SkyLight), repeatedly, from 20:54:48 on.
+- Our plug-in skips the draws whose fragment function reads the colour attachment:
+  `draw N is skipped: the fragment function reads colour attachment 0, which this plug-in cannot fetch`.
+  That is a separate limitation of the plug-in, not the cause of the black screen.
+
+## 3. The transaction chain of the family (static, read from the kernel collection)
+
+Bundle `com.apple.iokit.IOAcceleratorFamily2`, UUID 97A7305C-FB14-39FC-BC20-ED834ABCEB2D.
+Addresses are the collection's, not live pointers.
+
+| address | function |
+| --- | --- |
+| 0x14e62d18 | `IOAccelDisplayPipeUserClient2::setPipeIndex(unsigned int, bool*)` |
+| 0x14e6317c | `IOAccelDisplayPipeUserClient2::transactionBegin(unsigned int*)` |
+| 0x14e63620 | `IOAccelDisplayPipeUserClient2::transactionEnd(IOAccelDisplayPipeTransactionArgs*)` |
+| 0x14e5d602 | `IOAccelDisplayPipe::transaction_begin(IOAccelDisplayPipeUserClient2*, unsigned int*)` |
+| 0x14e5d92e | `IOAccelDisplayPipe::transaction_end(IOAccelDisplayPipeUserClient2*, args*)` |
+| 0x14e5f466 | `IOAccelDisplayPipe::transaction_queue_gated(IOAccelDisplayPipeTransaction2*)` |
+| 0x14e5f512 | `IOAccelDisplayPipe::submitTransaction(IOAccelDisplayPipeTransaction2*)` (the family's stub) |
+| 0x14e5ec22 | `IOAccelDisplayPipe::event_interrupt_gated()` |
+| 0x14e5f6ac | `IOAccelDisplayPipe::completeTransaction(IOAccelDisplayPipeTransaction2*)` |
+| 0x14e5f9ba | `IOAccelDisplayPipe::enableTransactionInterrupt()` |
+| 0x14e5f9fa | `IOAccelDisplayPipe::beginTransaction(IOAccelEvent*)` (stub) |
+| 0x14e60146 / 0x14e6014e / 0x14e6015a | the family's `validateTransaction` / `performTransaction` / `isTransactionComplete` (stubs) |
+| 0x14e355fc | `IOAccelResource2::initSurfaceBuffer(IOAccelSurface*, uint, uint, uint, uint, uint)` |
+
+The chain, as the code actually runs it:
+
+1. The window server opens the pipe client (type 4) and calls `setPipeIndex`. That call
+   takes the pipe from the display machine and writes it into the client at +0xe8, and
+   `set_user_client` writes the client into the pipe at +0xe8 (0x14e5f9c0 area).
+   It refuses with 0xe00002c2 when the index is beyond the framebuffer count, and with
+   0xe00002c5 when another client already owns the pipe.
+2. `transactionBegin` (client +0xe8 must not be null, else 0xe00002d5) calls
+   `pipe->transaction_begin`, which creates a transaction object (slot 275) and returns
+   its number.
+3. `transactionEnd` calls, in this order: slot 283 `beginTransaction`, then
+   `tx->set_transaction_args` (which calls slot 276 `validateTransaction` on the pipe),
+   then `tx->prepare()`, then `tx->build_barrier_event()`, then `pipe->transaction_queue(tx)`.
+4. The pipe's work loop runs `transaction_queue_gated`, which calls **slot 279
+   `submitTransaction`** and stores the answer in `tx->[0x58]`, puts the transaction in
+   the queue and signals the pipe's event source.
+5. `event_interrupt_gated` takes the transaction at the head of the queue and:
+   - if `tx->[0x58] == 0xe0014042` (the value the family's stub returns) it asks the object
+     at `accelerator+0x380`, slot 48, whether the display machine will take the transaction;
+     if that object says no, the transaction is dropped;
+   - it sets the live transaction (pipe+0x248), then, **unless `tx->[0x58]` is 0**, calls
+     slot 277 `performTransaction`, then slot 278 `isTransactionComplete`, and finally the
+     family's `completeTransaction`.
+   - if `tx->[0x58] == 0` the window server is told the driver did the work itself, and the
+     family only retires the transaction.
+
+The answer `submitTransaction` gives is therefore the switch between the two models:
+
+- **0** - "the driver has already done the work": the family does not call `performTransaction`.
+- **0xe00002d8** - "the driver is working on it": the family drives the transaction, calls our
+  `performTransaction` and completes it. This is the only value that reaches
+  `performTransaction` without the display machine's consent.
+- **0xe0014042** - the family's stub value ("not implemented"): the family asks the display
+  machine, and the object at `accelerator+0x380` decides.
+
+What the reference driver of this Mac does (bundle `com.apple.kext.AMDRadeonX5000`, UUID
+F185FFC6-DB22-3E7B-A33C-731BB958BAC5) - `AMDRadeonX5000_AMDAccelDisplayPipe`:
+
+| slot | function | address |
+| --- | --- | --- |
+| 266 | `init` | |
+| 267 | `initFramebufferResource` | |
+| 268 | `destroyFramebufferResource` | |
+| 273 | `enableTransactionInterrupt` | |
+| 276 | `validateTransaction` | 0x4366baa |
+| 277 | `performTransaction` | 0x4367982 |
+| 278 | `isTransactionComplete` | 0x43678a0 |
+| **279** | **`submitTransaction`** | **0x4367b72** |
+| **283** | **`beginTransaction`** | **0x4367b18** |
+| 284 | `signalTransactionComplete` | 0x4367bf4 |
+
+Its `submitTransaction` (0x4367b72) counts the transaction, and when `beginTransaction`
+has armed the pipe it hands the work to the object of the accelerator at
+`+0x1a78 + index*8` (slot 66), then tails into the base class's `enableTransactionInterrupt`.
+
+## 4. The three gaps
+
+**Gap 1 - slot 279 is not overridden by us.** `RedNaviDisplayPipe` overrides 276, 277 and
+278 but not 279. The family's stub returns 0xe0014042, which the family reads as "the driver
+did not submit this transaction" and hands to the display machine. The reference driver
+overrides it. This is a real gap, but it is downstream: no transaction arrived at all.
+
+**Gap 2 - the plane's format code is zero.** `IOAccelResource2::initSurfaceBuffer`
+(0x14e355fc) writes:
+
+```
+resource+0xb0 = width (word)        resource+0xc8 = size   (64 bit)
+resource+0xb2 = height (word)       resource+0xd0 = size   (64 bit)
+resource+0xb4 = 1                   resource+0xb8 = pitch (64 bit)
+resource+0xac = bytes per pixel     resource+0xc0 = pitch (64 bit)
+resource+0xad = depth in bits       resource+0xd8 = the sixth argument (word)
+```
+
+The bytes per pixel and the depth come from the **mode of the surface**
+(`surface+0x11b0`), not from the arguments: bytes per pixel is 5 when
+`mode & 0x700000 == 0x300000` and 1 otherwise, the depth is `((mode >> 0x10) & 0xf) + 1`.
+For the mode 0x18 of our display surface that gives 1 byte per pixel and a depth of 1 - the
+family does that for every driver, so it is not our mistake.
+
+The sixth argument is the **format code**, and it is ours to pass. The reference driver
+computes it in `AMDRadeonX4000_AMDAccelSurface::shapeSurface` (0x2edd88) and passes it down
+through `shapeSurfaceBuffer`:
+
+```
+eax = 0x42421c95 >> ((mode >> 0x15) & 0x18)      ; the low byte is the format code
+```
+
+For the mode 0x18 the format code is **0x95**. We pass 0, so the plane of the display
+surface carries no format. A plane without a format is what SkyLight answers with
+"Unsupported sw composite destination". This is the most likely reason for the black screen.
+
+**Gap 3 - the window server never submits a transaction.** The family's
+`set_transaction_args` calls slot 276 `validateTransaction` on the pipe. Our override
+logs the first five calls. It never logged one, so `transactionEnd` was never called, so
+the pipe's queue was never fed. This is the gap that has to close first, and it is upstream
+of gaps 1 and 2: the window server composites into the display surface, and if it cannot
+composite into it (gap 2), it never produces a frame to present.
+
+Gap 2 is the most probable cause of gap 3. The way to tell them apart is in the 0.0.9 boot:
+if `validateTransaction` appears, the window server is presenting and the pipe is the only
+thing in the way.
+
+## 5. What 0.0.9 does
+
+**0.0.9 is written, built and installed (in `/Library/Extensions`, waiting for the approval
+in the system settings and the reboot). None of it has run on the hardware yet.** The
+changes are in `RedNaviAccel2/kern_accel2.cpp` and the version in
+`RedNaviAccel2/Info.plist.in`. The plan and the code are the same; this is what was done.
+
+### 5.1 Give the plane its format, the way the reference driver does (done)
+
+In `RedNaviSurface::shapeSurface`: compute the format code from the mode of the surface and
+hand the work to the plane's resource, which is where the reference driver does it
+(`AMDRadeonX4000_AMDAccelSurface::shapeSurface` calls the resource's slot 81
+`shapeSurfaceBuffer` for every plane of the mask, with the format code in it):
+
+```
+const uint32_t mode = *reinterpret_cast<const uint32_t *>(b + 0x11b0);
+const uint8_t format = static_cast<uint8_t>(0x42421c95u >> ((mode >> 0x15) & 0x18));
+...
+res->shapeSurfaceBuffer(this, w, h, format, 0, 0, 0, false);
+```
+
+In `RedNaviResource2::shapeSurfaceBuffer` (our own slot 81): do what the reference driver
+does at the end of its own `shapeSurfaceBuffer` - call the family's `initSurfaceBuffer`
+with the size, the pitch and the format code:
+
+```
+const uint32_t pitch = static_cast<uint32_t>(w) * 4;
+const uint32_t size = pitch * h;
+initSurfaceBuffer(surface, w, h, size, pitch, format);
+```
+
+This also removes a bug of 0.0.8: 0.0.8 called `initSurfaceBuffer` from `shapeSurface`
+itself, on every shape, with its own arguments. The family re-shaped the display surface a
+second time (a 1 by 1 shape, the last shape of the boot), and that overwrote the
+description of the plane of the 8192 by 4320 surface. Calling it from
+`shapeSurfaceBuffer` keeps the call next to the shape it belongs to.
+
+### 5.2 Override slot 279 (done)
+
+Add to `RedNaviDisplayPipe`:
+
+```
+long submitTransaction(IOAccelDisplayPipeTransaction2 *tx) override;
+```
+
+and answer with the value the family understands. Which one is a decision, so make it a
+boot-argument (`rednavi_accel2_submit`, 0 = the driver does the work itself, 1 = the family
+drives it, 2 = the family's own value, the default is 1):
+
+```
+long RedNaviDisplayPipe::submitTransaction(IOAccelDisplayPipeTransaction2 *tx) {
+    static unsigned seen;
+    if (seen++ < 5) rnNote("RedNaviDisplayPipe::submitTransaction(%p)", (void *)tx);
+    uint32_t how = 1;
+    PE_parse_boot_argn("rednavi_accel2_submit", &how, sizeof(how));
+    if (how == 0) return 0;                        // the driver has done the work itself
+    if (how == 2) return static_cast<long>(0xe0014042);   // the family's own value
+    return static_cast<long>(0xe00002d8);          // the family drives the transaction
+}
+```
+
+With the default (1) the family calls our `performTransaction`, which copies the plane into
+the scanout, and then completes the transaction itself. With 0 the copy has to move into
+`submitTransaction`; keep the copy in `performTransaction` and do not use 0 until the
+default works.
+
+### 5.3 Log the transaction state (done)
+
+Log in `validateTransaction`, `performTransaction`, `isTransactionComplete` and
+`submitTransaction` (the first five calls of each, as now). In the watcher of the pipe
+client, also print the transaction counters of the pipe, so a boot that sees no transaction
+still says how far the window server got:
+
+```
+pipe+0x238  the head of the transaction queue
+pipe+0x23c  the number of transactions in the queue
+pipe+0x248  the live transaction
+pipe+0x288  the number of transactions begun
+pipe+0x2a4  the transaction interrupt is armed
+pipe+0x299  the pipe is active
+```
+
+### 5.4 What to measure in the 0.0.9 boot (the boot has not happened yet)
+
+- `validateTransaction` appears? The window server presents, and the pipe is the only thing
+  in the way (gap 1).
+- `submitTransaction` appears? The family reached the queue.
+- `performTransaction` appears, and the sampled pixels are not black? The copy works.
+- `rednavi-accel2-frames` is published, and `sh tools/rn_frame_rate.sh 5` gives a rate.
+- SkyLight still says "Unsupported sw composite destination"? The format code was not the
+  reason, and the next thing to look at is the surface's mode (0x18 gives one byte per pixel
+  and a depth of 1 in the family's own description - ask the window server for a different
+  mode through the surface's external method).
+
+## 6. The black screen, and how to get the picture back
+
+The screen is black because the window server composes into the display surface of the
+accelerator and never presents it, while the scanout of the card shows the framebuffer that
+the window server no longer writes to. The picture comes back when the window server is
+started on the CPU path again.
+
+The boot of 0.0.9 needs the kext to be approved first (system settings, general, login items
+and security, the blocked kext, allow) and a reboot after that. The command that removes
+the argument from the OpenCore configuration, when the picture is wanted back:
+
+```bash
+/usr/bin/python3 - <<'EOF'
+import plistlib, pathlib
+p = pathlib.Path('/Volumes/HACKINTOSH/EFI/OC/config.plist')
+d = plistlib.loads(p.read_bytes())
+k = '7C436110-AB2A-4BBB-A880-FE41995C9F82'
+a = d['NVRAM']['Add'][k]['boot-args'].split()
+d['NVRAM']['Add'][k]['boot-args'] = ' '.join(x for x in a if x != 'rednavi_accel2_force_ready=1')
+p.write_bytes(plistlib.dumps(d))
+print(d['NVRAM']['Add'][k]['boot-args'])
+EOF
+```
+
+The switch is the boot-argument `rednavi_accel2_force_ready=1` in the OpenCore
+configuration: it makes the kext publish `rednavi-accel2-display-ready` without waiting for
+a transaction, and the daemon (/Library/LaunchDaemons/local.rednavi.wsrestart.plist) restarts
+the window server, which then takes the accelerated path. Without that argument the daemon
+waits, the window server stays on the CPU path and the wallpaper is there - that is what
+0.0.7 showed.
+
+To go back to the CPU path, remove the argument from
+`/Volumes/HACKINTOSH/EFI/OC/config.plist` (the boot-arguments of the `boot-args` key) and
+reboot. The backups of the configuration are next to it:
+`config.plist.bak-20261117-wire0`, `config.plist.bak-20261117-cfg30`,
+`config.plist.bak-20261117-force`.
+
+A second way back is `rednavi_accel2_pipe=0`: it leaves out the properties the window
+server looks for when it looks for the display pipe of a framebuffer (without them the
+window server says "Unable to find display pipe for IOFB service" and the display has no
+Metal composite destination) and it skips the power-on notification to the display machine.
+The family still builds the pipe itself when the framebuffer of the card appears.
+
+Do not restart the window server by hand while the hand-made type 4 client exists: on
+2026-11-07 that froze the machine (the kernel was not spinning, the window server did not let
+go, and the machine had to be reset with the emergency stick).
+
+## 7. How to redo the analysis
+
+The disassembly of the family and of the reference driver, all read-only:
+
+```
+python3 -m venv /tmp/kctrace-venv && /tmp/kctrace-venv/bin/pip install capstone==5.0.7
+/tmp/kctrace-venv/bin/python tools/navi33_kc_trace.py \
+  --collection /System/Library/KernelCollections/SystemKernelExtensions.kc \
+  --bundle com.apple.iokit.IOAcceleratorFamily2 \
+  --expected-uuid 97A7305C-FB14-39FC-BC20-ED834ABCEB2D \
+  --pattern 'IOAccelDisplayPipe|Transaction|DisplayMachine' --output /tmp/fam-pipe2.json
+/tmp/kctrace-venv/bin/python tools/navi33_kc_trace.py \
+  --collection /System/Library/KernelCollections/SystemKernelExtensions.kc \
+  --bundle com.apple.kext.AMDRadeonX5000 \
+  --pattern 'AMDRadeonX5000_AMDAccelDisplayPipe' --output /tmp/amd-pipe3.json
+python3 tools/accel_vtable.py IOAccelDisplayPipe
+python3 tools/accel_vtable.py AMDRadeonX5000_AMDAccelDisplayPipe
+```
+
+The UUIDs of the bundles on this machine: IOAcceleratorFamily2
+97A7305C-FB14-39FC-BC20-ED834ABCEB2D, AMDRadeonX5000 F185FFC6-DB22-3E7B-A33C-731BB958BAC5,
+AMDRadeonX4000 CC1A298F-7C4D-3810-A48D-7A5BE48609BD. The tool refuses a bundle whose UUID
+does not match, and it writes its report with `open('x')`, so the output file must not
+exist.
+
+To find every place in a bundle that calls a given vtable slot, scan the text for the
+indirect calls with that displacement (`ff 90 <disp32>` and its variants): the slot number
+is the displacement divided by eight. The slots of the transaction chain are 275 to 284.
+
+The logs of the machine:
+
+```
+ioreg -rn RedNaviAccel2 -l -x | grep -o '"rednavi-accel2-[a-z-]*" = [^,]*'
+ioreg -l -x | grep -m1 -A2 'rednavi-accel2-log'
+log show --start '2026-11-17 20:54:25' --style compact --info --debug --predicate 'process == "WindowServer"'
+sh tools/rn_frame_rate.sh 5
+```
+
+## 8. Open questions
+
+- Does the window server present once the plane carries the format code 0x95? That is the
+  first thing the 0.0.9 boot answers.
+- What is the object at `accelerator+0x380`, and what does its slot 48 decide? It is what
+  the family asks when the driver answers 0xe0014042. Our display machine inherits slot 48
+  from `IOAccelDisplayMachine`, where it is one of the reserved `IORegistryEntry` slots -
+  a no-op whose return value is not ours to trust.
+- The mode 0x18 makes the family describe the plane as one byte per pixel with a depth of
+  one. Even the reference driver would get that. Does the window server want another mode
+  for the display surface, and which one?
+- The Metal plug-in cannot fetch the colour attachment, so the draws that read it are
+  skipped. That is the next wall after the transaction path works.

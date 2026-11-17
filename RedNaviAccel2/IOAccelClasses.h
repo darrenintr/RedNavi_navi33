@@ -64,29 +64,6 @@ public:
     virtual long decrement_wire_count() = 0;   // slot 59
 };
 
-class IOAccelSysMemory : public IOAccelMemory {
-    OSDeclareAbstractStructors(IOAccelSysMemory)
-public:
-    uint8_t rn_pad_IOAccelSysMemory[232];
-    virtual long getDirtySize() const;   // slot 37, implemented by the family
-    virtual long getResidentSize() const;   // slot 38, implemented by the family
-    virtual long getPhysicalSegment(unsigned long long, unsigned long long*);   // slot 43, implemented by the family
-    virtual long setPurgeable(unsigned int, unsigned int*);   // slot 44, implemented by the family
-    virtual long setTag(unsigned int);   // slot 45, implemented by the family
-    virtual long getTag();   // slot 46, implemented by the family
-    virtual long matchForReuse(void*, unsigned long long);   // slot 47, implemented by the family
-    virtual long wire();   // slot 54, implemented by the family
-    virtual long unwire();   // slot 55, implemented by the family
-    virtual long increment_wire_count();   // slot 58, implemented by the family
-    virtual long decrement_wire_count();   // slot 59, implemented by the family
-    virtual void _RESERVEDIOAccelSysMemory0();   // slot 60
-    virtual void _RESERVEDIOAccelSysMemory1();   // slot 61
-    virtual void _RESERVEDIOAccelSysMemory2();   // slot 62
-    virtual void _RESERVEDIOAccelSysMemory3();   // slot 63
-    virtual void _RESERVEDIOAccelSysMemory4();   // slot 64
-    virtual void _RESERVEDIOAccelSysMemory5();   // slot 65
-};
-
 class IOAccelVidMemory : public IOAccelMemory {
     OSDeclareAbstractStructors(IOAccelVidMemory)
 public:
@@ -112,11 +89,34 @@ public:
     virtual void _RESERVEDIOAccelVidMemory5();   // slot 68
 };
 
+class IOAccelSysMemory : public IOAccelMemory {
+    OSDeclareAbstractStructors(IOAccelSysMemory)
+public:
+    uint8_t rn_pad_IOAccelSysMemory[232];
+    virtual long getDirtySize() const;   // slot 37, implemented by the family
+    virtual long getResidentSize() const;   // slot 38, implemented by the family
+    virtual long getPhysicalSegment(unsigned long long, unsigned long long*);   // slot 43, implemented by the family
+    virtual long setPurgeable(unsigned int, unsigned int*);   // slot 44, implemented by the family
+    virtual long setTag(unsigned int);   // slot 45, implemented by the family
+    virtual long getTag();   // slot 46, implemented by the family
+    virtual long matchForReuse(void*, unsigned long long);   // slot 47, implemented by the family
+    virtual long wire();   // slot 54, implemented by the family
+    virtual long unwire();   // slot 55, implemented by the family
+    virtual long increment_wire_count();   // slot 58, implemented by the family
+    virtual long decrement_wire_count();   // slot 59, implemented by the family
+    virtual void _RESERVEDIOAccelSysMemory0();   // slot 60
+    virtual void _RESERVEDIOAccelSysMemory1();   // slot 61
+    virtual void _RESERVEDIOAccelSysMemory2();   // slot 62
+    virtual void _RESERVEDIOAccelSysMemory3();   // slot 63
+    virtual void _RESERVEDIOAccelSysMemory4();   // slot 64
+    virtual void _RESERVEDIOAccelSysMemory5();   // slot 65
+};
+
 class IOAccelResource2 : public OSObject {
     OSDeclareAbstractStructors(IOAccelResource2)
 public:
     uint8_t rn_pad_IOAccelResource2[368];
-    virtual void initSurfaceBuffer(IOAccelSurface*, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int);   // slot 35
+    virtual bool initSurfaceBuffer(IOAccelSurface*, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int);   // slot 35
     virtual void allocMemory(IOAccelShared2*);   // slot 36
     virtual void allocDataBufferMemory(IOAccelShared2*, bool, unsigned int);   // slot 37
     virtual void allocFallbackMemory();   // slot 38
@@ -309,7 +309,7 @@ public:
     virtual long submitSwapCopy(IOAccelEvent*, IOAccelResource2*, IOAccelResource2*) = 0;   // slot 302
     virtual void surfaceStart();   // slot 303
     virtual void surfaceStop();   // slot 304
-    virtual void isSurfaceSizeSupported(short, short);   // slot 305
+    virtual bool isSurfaceSizeSupported(short, short);   // slot 305
     virtual long shapeSurface(unsigned int, unsigned short, unsigned short) = 0;   // slot 306
     virtual long getDirtyBufferBitsFromPrivateModeBits(unsigned long long) = 0;   // slot 307
     virtual void orphanClientMappings(OSSet*);   // slot 308
@@ -322,13 +322,13 @@ public:
     virtual void update_shape();   // slot 315
     virtual void prune_buffers();   // slot 316
     virtual void reset_req_bits();   // slot 317
-    virtual void set_scaling(unsigned int, IOAccelSurfaceScaling*);   // slot 318
+    virtual long set_scaling(unsigned int, IOAccelSurfaceScaling*);   // slot 318
     virtual void add_context_to_list(IOAccelContext2*);   // slot 319
     virtual void remove_context_from_list(IOAccelContext2*);   // slot 320
-    virtual void set_id_mode(unsigned int, unsigned int);   // slot 321
-    virtual void set_shape(eIOAccelSurfaceShapeBits, unsigned int, IOAccelDeviceRegion*, unsigned long long);   // slot 322
-    virtual void set_shape_backing_length_ext(eIOAccelSurfaceShapeBits, unsigned int, unsigned long long, unsigned int, unsigned long long, IOAccelDeviceRegion*, unsigned long long);   // slot 323
-    virtual void surface_lock_options(eLockType, unsigned int, IOAccelSurfaceInformation*, unsigned long long);   // slot 324
+    virtual long set_id_mode(unsigned int, unsigned int);   // slot 321
+    virtual long set_shape(eIOAccelSurfaceShapeBits, unsigned int, IOAccelDeviceRegion*, unsigned long long);   // slot 322
+    virtual long set_shape_backing_length_ext(eIOAccelSurfaceShapeBits, unsigned int, unsigned long long, unsigned int, unsigned long long, IOAccelDeviceRegion*, unsigned long long);   // slot 323
+    virtual long surface_lock_options(eLockType, unsigned int, IOAccelSurfaceInformation*, unsigned long long);   // slot 324
     virtual void surface_unlock_options(eLockType, unsigned int);   // slot 325
     virtual void surface_control_with_lock(unsigned int, unsigned int, unsigned int*);   // slot 326
 };

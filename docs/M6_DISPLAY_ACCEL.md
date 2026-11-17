@@ -1,5 +1,15 @@
 # M6: WindowServer composes on the GPU (2026-11-07)
 
+**RX 7600 update, 2026-11-18:** accelerator 0.0.10 now receives and copies
+display transactions. Metal plug-in 0.0.9 fixed stale bindings after skipped
+draws; the user confirmed an interactive GPU desktop, but it was slow.
+Plug-in 0.0.10 caches descriptor pools; off-screen tests passed and a live
+test reduced command-buffer averages from about 85–132 ms to 41–67 ms.
+The bounded test timed out without retention confirmation and returned to
+software. Plug-in 0.0.10 is installed, the Metal gate is closed, and the
+automatic restart daemon is disabled. See `M6_ACCEL_HANDOFF.md` for evidence
+and remaining performance/capture limitations.
+
 State at the end of the day, measured on the RX 7800 XT desktop (macOS 15.8.2, 1920x1080). Everything below was run on that machine unless it says otherwise.
 
 **Result.** WindowServer picks the Metal compositor for the display, CoreAnimation renders through the RedNaviMTL plug-in (RADV), CoreDisplay's GPU display pipe runs its pass and hands the frame to the accelerator's display pipe, which copies it into the scanout. The user saw an accelerated desktop with transparency. It is not stable yet: WindowServer crashes within seconds of moving the mouse (see "Open"), and the frames glitch.
@@ -83,3 +93,200 @@ The card of this machine is the RX 7600 (Navi 33, GC 11.0.2), and the display of
 ## Tools added
 
 `tools/ws_*.sh`, `tools/k_*.sh`: dtrace scripts, run as root on the desktop, each a single question (comments at the top say what and how to run). `tools/ws_msgs_decode.py` turns selector addresses into names on the same boot. `tools/rn_iopmap.c` calls `IOPresentmentGetMap`. `tools/rn_peek*.c` read the scanout through the probe's user client: heavy, they stalled the desktop's network once; do not run them while the machine is in use. `scripts/rn_install.sh` and `scripts/rn_install_plugin.sh` install the kexts and the plug-in executable from `/Users/Shared`.
+## The display pipe client made by hand, on the RX 7600 (2026-11-17)
+
+Two failures of the same cause, one after the other, on this machine.
+
+**The freeze (the boot of 18:27, the accelerator kext 0.0.3).** The window server opened the client of type 4 at 18:27:04; the kext made it by hand and the log says the family took it: init, attach and start all true, retain count 2, the class of the client is `IOAccelDisplayPipeUserClient2`. The transaction of the display never reached the pipe (no `validateTransaction`, no `performTransaction`), the window server stopped answering, the screen froze, and the shutdown at 18:33:42 stalled: the spindump of the stall shows every kernel thread waiting, so the kernel was not spinning, the window server did not let go. The machine had to be reset by hand. The client made by hand is not the client of the family: the family never put the pipe into it, and the transaction of the display has nothing to reach.
+
+**The panic (the boot of 18:36, the accelerator kext 0.0.4).** The kext was given the pipe by writing it into the empty slot at +232 of that client. Four minutes into the boot the window server called `set_pipe_index` on the client and the family read a pipe that was not there: the kernel trapped with a page fault at 0x20 and a null pipe pointer, in `IOAccelDisplayPipeUserClient2::setPipeIndex` (`Kernel-2026-11-17-184043.panic`, the panicked task is the window server). The class is 424 bytes (`M6_ACCEL_ABI.md`), so the write was inside the object and the offset was not the mistake of a write out of bounds; where the family keeps the pipe in the client is still not known, and the offset of the fbt probe of 2026-11-06 is not that one.
+
+The write of the pipe is gone. What the family's own code says (docs/M6_ACCEL_ABI.md, the section of 2026-11-17): the pipe of the client is at +0xe8 and the family puts it there itself, from the display machine, so a pipe written into the client by hand is of no use and is not harmless: before it replaces the pointer the family detaches the client that pipe holds and calls into that pipe, and the pipe it holds may be one that was freed. The log of the kext of the panicking boot is not in the unified log (the panic came before it was flushed), so whether the write landed in the slot the family reads is not known.
+
+**What the freeze was.** The client of the window server is made by hand, and the family fills it in `start`: the
+accelerator at +0xd8 and the display machine at +0xe0. The pipe of the client comes from the machine, in `setPipeIndex`.
+The transaction of the display asks the client for the pipe of its index, and the client asks the machine for it. When
+the machine holds no pipe at that index, the transaction has no pipe and nothing is drawn; the window server waits for a
+transaction that never comes, and the screen freezes. The log of 2026-11-17 says it: neither validateTransaction nor
+performTransaction is ever called.
+
+The kext now holds the pipe the machine holds (a pipe that was freed leaves a pointer whose first word is zero, and the
+family calls into it), checks that the machine holds the pipe that was made here, and publishes the count of the
+transactions, so that the rate of the frames can be measured (`tools/rn_frame_rate.sh`).
+
+
+## The window server restarted (2026-11-17, 19:51 and 20:00): the display pipe is found, the display update is not
+
+The window server starts 6 s into the boot and the registration of the accelerator waits 180 s, so the first window server
+never saw it. Restarting it (`killall -9 WindowServer`) after the registration changed what it does: it no longer says
+"Unable to find display pipe for IOFB service" (that was in the log of the boot of 18:40), it registers the card
+(`[com.apple.GPUWrangler] (reg) gpu 0x6473 ... accel /RedNaviAccel2, fb0:0 /RedNaviProbe/AMDRedNaviFB`), it opens the
+display pipe client of type 4 (the kext makes it by hand, init, attach and start all true), and it asks the family for the
+surfaces of the display update. The family refuses them:
+
+```
+19:51:49.421 IOAccelSurface::set_shape_backing_length_ext: bounds width or height invalid, w=8192 h=4320
+19:51:49.421 IOAccelSurface::set_id_mode: Surface mode contains bad bits
+19:51:50.758 IOAccelSurface::set_id_mode: New id (0x00000001) less than 256, Assembly surfaces for display updates not supported
+19:52:11.179 WindowServer [com.apple.SkyLight] Unsupported sw composite destination.
+```
+
+The size is the one that matters first: the family compares the width and the height of the surface with the words at
+`accelerator+0xcb8` and `+0xcba`, which the family filled with the default 4096 by 4096 because the driver did not write
+the configuration. The reference of this Mac's own AMD driver writes 16384 by 16384 (docs/M6_ACCEL_ABI.md, the section of
+2026-11-17). The boot-arg `rednavi_accel2_cfg=30=40004000` now writes that one field of the configuration (the boot-args of
+the U disk EFI, backup `config.plist.bak-20261117-cfg30`); it has not been run yet.
+
+**What the screen shows now.** The wallpaper and the menu bar are there, every window is gone (the window of the agent
+included). The wallpaper and the menu bar are drawn by the window server and the wallpaper into the framebuffer itself;
+the layers of the applications have to be composed into the display update surface, and that surface is not made, so the
+compositor has no destination ("Unsupported sw composite destination") and drops them. The state is worse than the plain
+framebuffer path of before, where the window server composited on the CPU at 175 per cent of the CPU and every window was
+there. The way back is `rednavi_accel2_pipe=0`: the capabilities of the display pipe are not published, the window server
+takes the framebuffer path again.
+
+**No transaction has ever reached the pipe.** The count of the transactions (`rednavi-accel2-frames`) is not published and
+no `validateTransaction` and no `performTransaction` is in the log, on any of the boots of 2026-11-17. The display is served
+by the live scanout of the card at 60 Hz (`navi33-dcn-state`: `refresh_hz` 0x3c, `advancing` 1), not by the pipe.
+
+## The size limit is fixed, the surface of the driver is not (2026-11-17, 20:08)
+
+With `rednavi_accel2_cfg=30=40004000` in the boot-args (the configuration of the accelerator, the maximum width at +0x30 and the
+maximum height at +0x32, 16384 by 16384 as the AMD driver of this Mac writes it) the refusal of the family is gone:
+
+```
+20:08:46.330 RedNaviAccel2: display pipe client ...: init -> 1, attach -> 1, start -> 1
+20:08:46.824 (IOAcceleratorFamily2) IOAccelSurface::set_id_mode: Surface mode contains bad bits
+```
+
+The "bounds width or height invalid, w=8192 h=4320" is not in the log of that boot any more. The surface of the display
+update is now made (the log of the kext shows `shapeSurface` with 8192 by 4320), but the driver does not give it a buffer:
+`RedNaviSurface::shapeSurface` and `RedNaviSurface::getDirtyBufferBitsFromPrivateModeBits` are stubs that answer 0, and 0 is a
+refusal ("no pixel format", "nothing changed"). The reference of this Mac, `AMDRadeonX4000_AMDAccelSurface`:
+
+- `getDirtyBufferBitsFromPrivateModeBits` (0x2edfb6) answers 0x700, 0x1000 or 0x1700, depending on the private mode bits
+  (0xf8000000 and 0x3000000) and on the byte of the surface at +0x11b2.
+- `shapeSurface` (0x2edd88) clears the bit 0x800 of the first argument, looks the pixel format up (a table of seven words,
+  the index is the answer of a call to 0x2edf38 minus 2), and then walks the thirteen planes of the surface (the objects at
+  `surface+0x11c0+plane*8`); for every plane whose bit is set in the first argument it calls the virtual at +0x288 of that
+  plane with the surface, the width, the height, the pixel format and a few flags. That virtual is
+  `shapeSurfaceBuffer(IOAccelSurface*, uint16, uint16, uint16, uint8, uint8, uint8, bool)`, and the family does not have a
+  default for it: the AMD driver of this Mac has its own (`AMDRadeonX4000_AMDAccelResourceAddr1::shapeSurfaceBuffer`,
+  0x2e4f30). The resource of the driver has to allocate the backing of the surface.
+
+So the remaining work on the GPU path is the surface and the resource of the driver, not the pipe: the pipe is found, the
+client is opened, the size is accepted, and nothing reaches the pipe because no surface ever gets a buffer.
+
+**The desktop meanwhile.** The window server that is restarted after the registration takes the accelerated path and then
+loses every window (the wallpaper and the menu bar are drawn into the framebuffer itself and stay). A window server that
+starts before the accelerator is registered keeps the framebuffer path and the desktop works (the boot of 18:40: 175 per cent
+of the CPU in the window server, every window there). The launch daemon that restarted the window server
+(`local.rednavi.wsrestart`) is therefore taken away; the registration at +180 s stays, the window server is not restarted.
+
+## The desktop is on the screen; the capture is what is broken (2026-11-17, 20:13)
+
+A photograph of the monitor of this machine (2026-11-17 20:13) shows the whole desktop: the window of the agent, the dock, the
+wallpaper, the menu bar. A `screencapture` of the same moment shows the wallpaper and the menu bar and nothing else. The two
+are not the same path: the capture asks the window server for the composed picture of the screen, and that goes through the
+virtual framebuffer of CoreDisplay, which is built offline (`Setting offline display 0x00000000 main in
+CGXConstructVirtualFramebuffer`, 20:08:46). The picture on the monitor is the one the system draws into the framebuffer with
+the CPU, and that one is whole.
+
+**Why it is slower than the plain framebuffer path.** With the window server restarted after the registration, the compositor
+takes the accelerated path and tries the display update on every frame; the surface it needs is refused, so every frame pays
+for an attempt that cannot work ("Unsupported sw composite destination", many times a second) and the frame it presents is
+one frame late. The mark of that is not a crash but the delay. The window server that starts before the accelerator is
+registered never takes that path and the desktop is the one of 18:40.
+
+The launch daemon that restarted the window server now waits for the driver to publish `rednavi-accel2-display-ready`
+(instead of the mere registration of the accelerator) before it restarts the window server, so the desktop stays on the
+framebuffer path until the surface of the driver can be served.
+
+**What is left on the GPU path, in the order of the chain.** The pipe is found, the client of type 4 is opened, the size of the
+surface is accepted (16384 by 16384, the maximum of the configuration). Then:
+
+1. The surface of the driver answers 0 to `shapeSurface` and to `getDirtyBufferBitsFromPrivateModeBits`, which is a refusal.
+   The reference of this Mac (`AMDRadeonX4000_AMDAccelSurface::shapeSurface`, 0x2edd88) clears the bit 0x800 of the flags,
+   looks the pixel format up in a table of seven words (0x3d0e34: 0x10001, 0x20002, 0x20002, 3, 2, 4, 1; the index is the
+   answer of a call to 0x2edf38 minus 2) and walks the thirteen planes of the surface (the objects at
+   `surface+0x11c0+plane*8`), calling for every plane whose bit is set the virtual at +0x288 of that plane with the surface,
+   the width, the height, the pixel format and four flags. `getDirtyBufferBitsFromPrivateModeBits` (0x2edfb6) answers 0x700,
+   0x1000 or 0x1700.
+2. That virtual at +0x288 is `shapeSurfaceBuffer(IOAccelSurface*, uint16, uint16, uint16, uint8, uint8, uint8, bool)`. The
+   family has no default for it (IOAccelResource2 has 79 slots, 0x288 is the slot 81), so the driver has to have one: the AMD
+   driver of this Mac has `AMDRadeonX4000_AMDAccelResourceAddr1::shapeSurfaceBuffer` (0x2e4f30). It is the part that gives the
+   plane its buffer, and the memory behind it is what the user space writes the picture into.
+3. The legacy surface of the display update is refused twice more by the family: the mode it asks for has a bit of
+   0xff8073c0 in it ("Surface mode contains bad bits"), and its id is 1 ("New id less than 256"). The mode of the base class
+   (0x14e47cac) allows only the bits 0x007f8c3f and wants the bits 0xc00 and 0x20; the id of 255 or less is refused by the base
+   class and allowed by the legacy one (0x14e26202) when the accelerator has not the bit 0 of the byte at +0xc92 set.
+## 0.0.7: what the family asks of the driver, written out (2026-11-17)
+
+The two refusals above did not happen: the log of the boot of 20:04 shows that the family asked the surface for the
+shape twice (with the mask 1 and the size 8192 by 4320, and with the mask 0), and that it asked it for the dirty bits
+of the private mode (0x18 and 0). So the id and the mode the user space asks for are accepted, and the chain of the
+family runs up to the point where the driver is asked for the shape of the planes (docs/M6_ACCEL_ABI.md, "How the
+family asks the driver for the display update").
+
+0.0.7 answers those two questions and writes down what it is asked, so that the next boot says where the chain stops:
+
+- `set_id_mode` (slot 321) is answered by the family and the id, the mode, the mode the surface holds and the answer
+  of the family are written out.
+- `shapeSurface` (slot 306) writes out the mask, the size, the mode, the id, the byte of the private mode, the mask of
+  the planes the surface holds and, for every plane, its resource with its flags, the size of its buffer, its width,
+  its height, its pitch and its memory.
+- `getDirtyBufferBitsFromPrivateModeBits` (slot 307) is now the answer of the reference driver of this Mac
+  (`AMDRadeonX4000_AMDAccelSurface::getDirtyBufferBitsFromPrivateModeBits`, 0x2edfb6): the private mode marks the
+  planes that are dirty. With the bits this machine uses (0x18 and 0) the answer is 0, the same as the stub gave.
+- the calls of the family that the driver does not answer (`update_shape`, `prune_buffers`, `reset_req_bits`,
+  `set_scaling`, `set_shape`, `set_shape_backing_length_ext`, `surface_lock_options`) are written out and passed on.
+- the client of the display pipe is watched: the family writes the pipe into it (at +0xe8) when the window server asks
+  for it, and a client without a pipe never gets a transaction. The log says when the pipe arrives.
+
+**The boot-arg `rednavi_accel2_force_ready=1`** publishes the property `rednavi-accel2-display-ready` without a
+transaction. The daemon that restarts the window server waits for that property, so the flag is what puts the window
+server on the accelerated path for an experiment: the log of the surface is only written when the window server takes
+that path. Without the flag the desktop stays on the framebuffer path (slow, but every frame is drawn).
+
+**What the next boot has to show.** If the pipe arrives in the client, the family has a pipe and the window server
+has not used it. If the planes of the surface are empty, the resources of the display update are not made, and the
+resource of the driver is where they have to come from. If the planes are there and have a buffer, the chain stops
+between the shape of the surface and the transaction, and the client of the pipe says whether the window server ever
+asked for the pipe at all.
+## What the boot of 20:35 showed (0.0.7)
+
+The window server was restarted at 20:39:40 (the daemon found the property the driver published with the boot-arg
+`rednavi_accel2_force_ready=1`) and took the accelerated path. The log of the kext says:
+
+- **The pipe arrived in the client.** The family wrote the pipe into the client of the display pipe (at +0xe8):
+  `display pipe client 0xffffff8b6de1a000: the pipe at +0xe8 is 0xffffff950671c000`. The window server asked for the pipe
+  and the family gave it. The display pipe is ours.
+- **The id and the mode are accepted.** The user space asks for the id 4096 and the mode 24 (0x18), and the family
+  answers 0. The ids 4097 to 4100 with the mode 224 (0xe0) are refused with 0xe00002c2 (the mode has the bits 0x40 and
+  0x80, which the family calls bad bits), and the id 1 with the mode 8424 is refused with the same code (the id is
+  below 256). The surface of the display update is the one of the id 4096.
+- **The plane of the surface exists but has no buffer.** The family makes a resource for the plane (our
+  `newResource`, the hook of the family's `createResource`) and hangs it on the plane (`IOAccelSurface::prune_buffers`,
+  0x14e4a3de, calls `attach_buffer_at_index`), and then asks the driver for the shape of the plane. What the driver
+  answered was: `plane 0: the resource 0xffffff99d1823580, its flags 4, the buffer 0, 0 by 0, the pitch 0, the memory 0`.
+  The buffer of the plane (the word at resource+0xc8) is zero, and the geometry of it is zero.
+
+So the chain stops exactly where the driver has to work: **the driver has to give the plane its buffer.** The family
+has the method for it (`IOAccelResource2::initSurfaceBuffer`, the slot 35) and nobody in the family calls it: the driver
+has to. The reference driver of this Mac calls it at the end of its own `shapeSurfaceBuffer` (0x2e58f2).
+
+## 0.0.8: the driver gives the plane its buffer
+
+`RedNaviSurface::shapeSurface` now calls the family's `initSurfaceBuffer` for every plane whose bit is set in the mask,
+with the size and the pitch that the family itself computed for the shape (the fifth and the fourth argument of
+`set_shape_backing_length_ext`: 141557760 bytes and 32768 bytes for the 8192 by 4320 surface). The family fills the width,
+the height, the size, the pitch, the bytes per pixel and the depth of the resource out of that call, and asks the
+resource for its memory.
+
+The copy of the transaction takes the visible rectangle of the shape into account: the surface of the display update is
+8192 by 4320 and the display is 1920 by 1080, so the picture that is presented is a part of the surface. The region of
+the shape (the `IOAccelDeviceRegion` the family gives with `set_shape_backing_length_ext`) is kept, and the copy takes
+that rectangle out of the surface, with the nearest neighbour when the rectangle is bigger than the display.
+
+**Not verified on hardware.** Nothing of this has run yet: the boot with 0.0.8 has to show whether the plane gets its
+buffer, whether a transaction reaches the pipe, and what the surface of the transaction looks like.
