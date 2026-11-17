@@ -614,9 +614,7 @@ static int fill_writes(rn_vk *vk, const char *stage, unsigned n, const unsigned 
 static void images_in(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *const *im, unsigned n) {
     for (unsigned i = 0; i < n; i++) {
         rn_vk_image *r = im[i]->base ? im[i]->base : im[i];
-        int seen = 0;
-        for (unsigned j = 0; j < i; j++) seen |= (im[j]->base ? im[j]->base : im[j]) == r;
-        if (seen) continue;
+        // The first occurrence clears these flags for any views of this image.
         if (!r->initialized) {
             VkImageMemoryBarrier ib = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = 0, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
                                        .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = r->img,
@@ -958,6 +956,9 @@ static int batch_images_in(rn_vk_render_batch *batch, rn_vk_image *const *images
     for (unsigned i = 0; i < count; i++) {
         rn_vk_image *image = images[i]->base ? images[i]->base : images[i];
         if (image->initialized && !image->dirty) continue;
+        size_t j = previous;
+        while (j < batch->changedCount && batch->changed[j].image != image) j++;
+        if (j < batch->changedCount) continue;
         if (batch->changedCount == batch->changedCapacity) {
             const size_t capacity = batch->changedCapacity ? 2 * batch->changedCapacity : 16;
             rn_image_state *states = realloc(batch->changed, capacity * sizeof(*states));

@@ -962,13 +962,14 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
             }
         }
         asm volatile("sfence" ::: "memory");
+        uint64_t copyEnd = 0;
+        if (say) clock_get_uptime(&copyEnd);
         rnPublishFrames(++gPresentedCount);
         rnPublishDisplayReady();
         if (say) {   // a sample of the surface that was copied: how many of 4096 spread pixels are not black (alpha ignored), and a few values
-            uint64_t now, mapNs, copyNs;
-            clock_get_uptime(&now);
+            uint64_t mapNs, copyNs;
             absolutetime_to_nanoseconds(copyStart - mapStart, &mapNs);
-            absolutetime_to_nanoseconds(now - copyStart, &copyNs);
+            absolutetime_to_nanoseconds(copyEnd - copyStart, &copyNs);
             unsigned nz = 0; uint32_t v0 = 0, v1 = 0, v2 = 0;
             for (unsigned i = 0; i < 4096; i++) {
                 uint64_t y = (static_cast<uint64_t>(i) * 2654435761u) % height, x = (static_cast<uint64_t>(i) * 40503u) % width;

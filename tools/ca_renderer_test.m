@@ -271,12 +271,13 @@ int main(int argc, char **argv) {
         r.layer = root;
         r.bounds = CGRectMake(0, 0, W, H);
         [CATransaction flush];
+        int benchmarkResult = 0;
         if (perfFrames) {
             [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
-            return benchmark_compositor(r, root, a, q, io, perfFrames);
+            benchmarkResult = benchmark_compositor(r, root, a, q, io, perfFrames);
         }
-        const BOOL animationTest = getenv("RN_ANIMATION_TEST") != NULL;
-        const int frameCount = animationTest ? 7 : 3;
+        const BOOL animationTest = !perfFrames && getenv("RN_ANIMATION_TEST") != NULL;
+        const int frameCount = perfFrames ? 0 : animationTest ? 7 : 3;
         uint64_t frameHashes[7] = {0};
         unsigned previousRed = 0;
         int animationFailures = 0;
@@ -318,6 +319,7 @@ int main(int argc, char **argv) {
         id<MTLCommandBuffer> cb = [q commandBuffer];
         [cb commit]; [cb waitUntilCompleted];
         uint8_t *px = malloc(W * H * 4);
+        if (!px) return 7;
         [tex getBytes:px bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
         // BGRA to RGBA for the PNG
         unsigned distinct = 0; uint32_t seen[64]; unsigned nonbg = 0;
@@ -330,12 +332,15 @@ int main(int argc, char **argv) {
         }
         printf("picture: %u distinct colours (up to 64 counted), %u pixels differ from the background and from zero; pixel (30,200) = %u %u %u %u\n", distinct, nonbg, px[(56 * W + 30) * 4], px[(56 * W + 30) * 4 + 1], px[(56 * W + 30) * 4 + 2], px[(56 * W + 30) * 4 + 3]);
         NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:&px pixelsWide:W pixelsHigh:H bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:W * 4 bitsPerPixel:32];
-        [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:@(argv[2]) atomically:YES];
+        BOOL wrote = [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:@(argv[2]) atomically:YES];
+        free(px);
+        if (!wrote) return 8;
         printf("wrote %s\n", argv[2]);
         if (animationTest) {
             printf("seven changing GPU frames: %s\n", animationFailures ? "FAILED" : "PASS");
             if (animationFailures) return 1;
         }
+        return benchmarkResult;
     }
     return 0;
 }
