@@ -5222,6 +5222,125 @@ after the round is the one of that round and not one of an earlier
 one. The graphics queue of the run before is dead (there is no way
 to bring it back without a boot), so this needs a boot of its own.
 
+### The reference is the gfxhub of gfx10, the virtual memory is the same as Linux's, and the queue of graphics is good (0.0.129, 2026-11-17)
+
+**The file the comparison was made against is the wrong one.** Linux
+gives Navi 32 the gfxhub of 3.0 and not the gfxhub of 11.5.0:
+`gmc_v11_0_set_gfxhub_funcs` (`gmc_v11_0.c`) picks
+`gfxhub_v3_0_funcs` for GC 11.0.0, 11.0.1, 11.0.2 and 11.0.4, and
+`gfxhub_v11_5_0_funcs` only for GC 11.5.0 to 11.5.4, 11.5.6 and
+11.7.0. The card is GC 11.0.2. The two files have the same table of
+the clients of the hub (9 "SQC (inst)", 10 "SQC (data)", 11 "SQG"),
+so the reading of the fault of 0.0.127 and of 0.0.128 stands, but the
+comparison of the registers has to be made against `gfxhub_v3_0.c`.
+
+**The virtual memory of this driver is the same as Linux's, item by
+item.** Everything that decides how a page table is walked was read
+from `gfxhub_v3_0.c`, `mmhub_v3_0_1.c` and `gmc_v11_0.c`, and the
+driver agrees with all of it:
+
+* `translate_further` is false on this card. Linux sets it for gfx9
+  and for gfx12, and never for gfx11, so `gfxhub_v3_0_init_cache_regs`
+  writes `GCVM_L2_CNTL3` with BANK_SELECT 9 and
+  L2_CACHE_BIGK_FRAGMENT_SIZE 6, which is what the driver writes.
+  With the flag false, Linux does not put the size of the block
+  fragment into the directory of PDB1 and does not put the "translate
+  further" bit into the page table of PDB0 (`gmc_v11_0_get_vm_pde`),
+  and the driver puts neither.
+* The size of the memory is `amdgpu_vm_adjust_size(adev, 256 * 1024,
+  9, 3, 48)` for every GC 11.0.x, which gives three levels over the
+  48 bits and a block size of 9. So PAGE_TABLE_DEPTH is 3 and
+  PAGE_TABLE_BLOCK_SIZE is 0, which is what the driver programs.
+* The range of a user VMID starts at 0 and ends at `max_pfn - 1`,
+  which is 0xfffffffff: the start registers are 0 and the end
+  registers are 0xffffffff and 0xf. The driver writes the same
+  numbers (the start of the range 0, the end 2^48 - 1).
+* The fault-enable defaults of a user VMID are RANGE, DUMMY_PAGE,
+  PDE0, VALID, READ, WRITE and EXECUTE, and the retry bit is 0.
+  Linux writes the same list (`gfxhub_v3_0_setup_vmid_config`), and
+  the retry bit is 0 there too because `gmc_v11_0_early_init` sets
+  `noretry_flags = AMDGPU_VM_NORETRY_FLAGS_TF`: a fetch of a texture
+  is not retried.
+* The format of a page table entry, as the comment of
+  `gmc_v11_0.c` gives it: bit 0 valid, 1 system, 2 snooped, 4
+  executable, 5 readable, 6 writeable, the address in bits 47 to 12.
+  `rn_system_pte` and `rn_vram_pte` write exactly those bits.
+* The format of a directory entry: the address of the next table in
+  bits 47 to 6, the valid bit in bit 0. The driver writes the offset
+  of the next table in VRAM with the valid bit, and the tables are
+  4 KB apart, so the bits below 12 are zero.
+
+The base of a local page is the offset in VRAM and not the address of
+the memory controller, and that is right on this card:
+`FB_OFFSET` is 0 here (the property `navi33-memory-preflight` has
+`fb_offset_raw` 0), and the base of the frame buffer is
+`FB_LOCATION_BASE` 0x8000, which is the MC address and not the
+address of a page table entry.
+
+**The page table is therefore not the cause of the fault.**
+
+**The queue of graphics is good.** `rn_test gfx` submits a dispatch
+to the graphics queue and waits for it. On the card of this round it
+answered: the submit returned 0, the fence was reached, the result was
+0x600dc0de as it should be, and the fault status of the queue was 0.
+So the doorbell, the ring, the command processor and the execution of
+a shader work on that queue, and the fault belongs to the graphics
+pipeline of Mesa and not to the queue.
+
+**The fault is the same when the buffers are in VRAM.** The round of
+rn-s5 had everything in host memory (`RN_BRIDGE_NO_VRAM=1`). The
+round of rn-s6 is the real configuration and faulted the same way:
+the status of the first hub is 0x10153c, which is the client 10 (the
+data cache of the shader), VMID 1, a read, WALKER_ERROR 6,
+PERMISSION_FAULTS 3, MAPPING_ERROR 1, and the page of the address is
+0, so the address is 0. The second hub has the status 0x933 and the
+address 0x5010 under VMID 1 (it was VMID 0 in the round before).
+The ring of the attributes (the buffer of 2.75 MB, bo 26) was in the
+device local VRAM this time and in host memory before, and the fault
+did not change: the ring is not the cause either.
+
+**The kext sees the fault and fails the wait.** The bridge reports
+`RN_UC_SYNCOBJ_WAIT` (selector 13) returning kIOReturnError, and the
+program says "render pass failed (3)" after 8.4 s. The picture stays
+empty.
+
+**What the command stream of the round reads is inside the mapped
+ranges.** The five packets of DMA_DATA of the last main IB (the
+clears) read and write 0x106000, 0x106300, 0x108000, 0x108200 and
+0x108300, all of them inside the range of bo 7 (0x106000, 256 KB).
+The vertex buffer is set at 0x180220, inside bo 8 (0x180000). The set
+of descriptors at 0x11000 holds the address 0x180120 with the size
+0x3fee0 (the vertex buffer at the offset 288), the address 0x180000
+with the size 0x40000 (the fragment buffer at the offset 0), and a
+third descriptor whose address is 0x4c00, which is in no range of the
+connection. The user data of the graphics stage is 0x12000 (the vertex
+descriptors) and 0x11000 (the buffer descriptors); the user data of
+the fragment stage is 0.
+
+**What is verified**: that the page table, the ranges and the
+registers of the hub are the ones Linux writes for this card; that the
+queue of graphics runs a dispatch and a shader on it; that the fault
+of the graphics pipeline is a read of data by the shader under VMID 1
+at the address 0, in VRAM and in host memory alike.
+**What is not verified**: what the shader reads at the address 0. The
+descriptor with the address 0x4c00 is in no range of the connection,
+and the user data of the fragment stage is 0; which of the two the
+shader reached is not known. Nothing says yet that the fault is in the
+driver and not in Mesa, and the picture stays empty.
+
+**The next experiment takes the command stream out of Mesa.** The
+tool can already replay a submission from the dump of the bridge:
+`rn_test replay DIR VA:DWORDS ...` maps every `va_<hex>.bin` of the
+directory at its address and submits the command buffers in the order
+given. The round of rn-s5 is the one to use for it: every buffer of
+that round is in host memory, so every one of them is in the dump. A
+replay that does not fault leaves the queue alive, so the stream can
+be taken apart packet by packet in one boot, and a replay that faults
+gives the same registers as the round without Metal, without the
+translator and without Mesa. The data of a round belongs in
+`/Users/Shared`, not in `/tmp`: a boot empties `/tmp`, and the
+round of rn-s5 is gone for that reason.
+
 ## What checkpoint 5 does, in order
 
 The order is the one the project's own policy demands
@@ -5384,16 +5503,23 @@ compiler flag changes: a clean rebuild is mandatory.
 
 ## Not verified on hardware
 
-Checkpoint 0.0.127 — the fault of the first hub of the graphics queue — was
-read on the card (2026-11-17, the boot at 08:32 and the sandbox that
+Checkpoint 0.0.129 — the fault of the first hub of the graphics queue — was
+read on the card (2026-11-17, the boot at 08:32 and the sandboxes that
 followed it): the fault is a read by the data cache of the shader under
-VMID 1 at the address 0xa5061000, a page that the page table of that VMID
-does not have, the command stream of Mesa programs the registers of the NGG
-stage of gfx11 the way its own source says it does, and the program of
-every shader of the run is inside a range that was mapped. What is still
-read from the sources rather than measured: why the fetch of the vertex
-shader reads that page. The comparison with the card that works (the 7800
-XT) has not been made: it needs the same plug-in and the same command
+VMID 1 at the address 0, in VRAM and in host memory alike, the page table
+of that VMID is the one Linux writes for this card item by item (three
+levels over the 48 bits, the same start and end of the range, the same
+bits of the page table entries and of the directories, no "translate
+further"), and the queue of graphics runs a dispatch and a shader on it
+with no fault at all. The command stream of Mesa programs the registers of
+the NGG stage of gfx11 the way its own source says it does, every address
+it reads is inside a range that was mapped, and the program of every
+shader of the run is inside a range that was mapped. What is still read
+from the sources rather than measured: what the shader reads at the
+address 0, and whether the descriptor whose address is 0x4c00 (in no range
+of the connection) or the user data of the fragment stage, which is 0, is
+the one the shader reached. The comparison with the card that works (the
+7800 XT) has not been made: it needs the same plug-in and the same command
 stream on that card.
 
 Checkpoint 0.0.117 — the framebuffer slot of this card — ran on the card
