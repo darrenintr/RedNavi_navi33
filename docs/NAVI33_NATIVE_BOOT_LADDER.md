@@ -4805,6 +4805,93 @@ addresses in them with the ranges that are mapped. The graphics queue of
 Navi 33 does not come back from a fault (0.0.122), so the run needs a boot
 of its own.
 
+### The upper half of the address space, and the page table that cannot reach it (0.0.124, 2026-11-17)
+
+**The bridge hands out addresses of the upper half, and the page table of a
+VMID walks the low bits only.** The kext publishes two ranges: the lower
+half from 0x10000 to 0x800000000000 and the upper half in canonical form
+from 0xffff800000000000 (DEV_INFO). The bridge put the buffers of the
+shader program, of the descriptor sets and of the table of the vertex fetch
+in the upper half: the ranges at 0xffff800000000000,
+0xffff800000040000 and 0xffff800000041000 of the dump of this round. The
+page table of a VMID of the Navi 33 is four levels of nine bits (PDB2,
+PDB1, PDB0 and the page table, `navi33VmPtb` in
+`RedNavi/kern_probe.cpp`), so the walk of an address looks at its low 36
+bits and at nothing else. An address of the upper half is therefore walked
+as the address of the lower half with the same low bits:
+0xffff800000040000 and 0x40000 are one page to the graphics hub, and the
+connection had a range of its own at 0x40000 (256 KB, every word of it
+zero). The two alias each other, and which of them the hub reads depends on
+which was mapped last.
+
+**Linux keeps the addresses of a user VM in the low bits, for the same
+reason.** `gmc_v11_0.c` asks for `amdgpu_vm_adjust_size(adev, 256 * 1024,
+9, 3, 48)`: three directory levels of nine bits at most, so the user VM of
+the graphics hub covers 27 to 36 bits of an address and nothing above. The
+address of a shader program is in the same space: `SPI_SHADER_PGM_LO_PS`
+is 0x1e and `SPI_SHADER_PGM_HI_PS` is 0x80, that is the offset 0x1e00 of
+the program in the upper half (the `DMA_DATA` that copied it there names
+the same offset), and the high word is the bit 47 of the address, which the
+walk ignores. Everything the graphics hub of this chip reaches is reached
+through the low bits.
+
+**The command stream says the same thing.** The user data of the shader
+holds the addresses of the descriptor sets, and the raw command buffer
+writes them as one dword: 0x00041000 at index 429 and 0x00040000 at index
+432, with the next dword the header of the next packet. The high word
+(0xffff8000) is not there. That is how upstream RADV writes them
+(`radv_emit_descriptors_per_stage` in `src/amd/vulkan/radv_cmd_buffer.c`
+calls `radeon_emit`, which is `ac_cmdbuf_emit`, and that writes one
+dword), and on Linux it is right, because there every user address is in
+the low bits. On this card the address of a descriptor set is in the upper
+half, so the low word alone names another page.
+
+**The zero range is the page the descriptor set was read from.** The range
+at 0x40000 of the connection holds nothing but zeros, and the descriptors
+with the right addresses in them (0x140160, 0x140120 and 0x140000, the
+data of the vertex buffers and of the fragment buffer at 352, 288 and 0, as
+the plug-in logged them) sit in the range at 0xffff800000040000, whose low
+bits are 0x40000. The shader was pointed at the first and read the second.
+The fault follows: the address of the fault is in the upper half,
+0x853c91000, and its low bits, 0x53c91000, are a page the connection never
+mapped.
+
+**What was not the cause.** The attribute ring of the preamble
+(`SPI_ATTRIBUTE_RING_BASE` = 0x80000020, the same in every pass) is a
+constant of the preamble and dead on this chip. The truncation of the
+address of a descriptor set is not a bug of RADV: it writes what Linux
+gives it, and on Linux the address is in the low bits. The page table of
+the kext is not short of a level either: four levels of nine bits is what
+Linux uses.
+
+**What the kext still promises.** DEV_INFO publishes an upper half and
+`rn_uapi.h` says that data buffers and shader code work in both halves.
+Neither is true: the walk of the graphics hub reaches the low bits only.
+Nothing uses the upper half once the bridge is fixed, so the promise costs
+nothing for now; withdrawing it is the next checkpoint.
+
+**The fix (0.0.124) is in the bridge.** `ac_drm_va_range_alloc` no longer
+hands out an address of the upper half: every range goes into the lower
+half, and the manager of the upper half is gone. The copy of the bridge in
+the patch of Mesa and the standalone copy are in step.
+
+**What is verified**: the page table of a VMID covers the low 36 bits and
+Linux gives the user VM of this chip no more; the raw command buffer writes
+the address of a descriptor set as one dword; the descriptors themselves
+hold the addresses of the buffers of the draw; the upper half and the
+range at 0x40000 are one page to the hub. **What is not verified**: that
+the graphics queue runs the draw once the bridge hands out no address of
+the upper half, and that the desktop is composed by the GPU. The fix is
+not on the card: the driver has to be rebuilt.
+
+**The next experiment** rebuilds `libvulkan_radeon.dylib` with the patch
+of the bridge (Mesa 27.0.0-devel, git-bd830ce2ee; the sources are
+reachable at gitlab.freedesktop.org now) and runs the sandbox of the
+round: every range of the connection should be in the lower half, the
+descriptors should be where the user data points, and the graphics queue
+should not fault. The graphics queue of Navi 33 does not come back from a
+fault (0.0.122), so the run needs a boot of its own.
+
 ## What checkpoint 5 does, in order
 
 The order is the one the project's own policy demands
