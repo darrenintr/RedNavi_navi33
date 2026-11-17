@@ -51,6 +51,19 @@ static kern_return_t submitIb(io_connect_t c, uint64_t ibVa, uint32_t ibDwords) 
     return kr;
 }
 
+// The same submission on the graphics queue. A round of the sandbox is a
+// graphics round: its command stream has to run on the queue it was made
+// for, because the graphics queue and the compute queue are different
+// queues of the card.
+static kern_return_t submitIbGfx(io_connect_t c, uint64_t ibVa, uint32_t ibDwords) {
+    struct rn_uc_submit in = {ibVa, ibDwords, RN_SUBMIT_GFX};
+    struct rn_uc_submit_result out = {0, 0};
+    size_t outSize = sizeof(out);
+    kern_return_t kr = IOConnectCallStructMethod(c, RN_UC_SUBMIT, &in, sizeof(in), &out, &outSize);
+    if (kr == KERN_SUCCESS) gSeq = out.seq;
+    return kr;
+}
+
 static kern_return_t submitSync(io_connect_t c, uint64_t ibVa, uint32_t ibDwords, const rn_uc_sync_ref *in, uint32_t nIn, const rn_uc_sync_ref *out, uint32_t nOut) {
     struct rn_uc_submit sub;
     memset(&sub, 0, sizeof(sub));
@@ -407,7 +420,7 @@ gfxdone:;
             unsigned long long va; unsigned dw;
             if (sscanf(argv[i], "peek=%llx", &peek) == 1) continue;
             if (sscanf(argv[i], "%llx:%u", &va, &dw) != 2) continue;
-            kr = submitIb(c, va, dw);
+            kr = submitIbGfx(c, va, dw);
             uint32_t r = 0;
             kern_return_t kw = waitSeq(c, gSeq, 3000, &r, NULL);
             printf("submit ib 0x%llx, %u dwords: 0x%x, wait 0x%x, fence %s\n", va, dw, kr, kw, r ? "reached" : "NOT reached");
