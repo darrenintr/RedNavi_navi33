@@ -37,9 +37,18 @@ static int cache_only_process(void) {
     return !strcmp(getprogname(), "WindowServer") || getenv("RN_AIR_CACHE_ONLY") != NULL;
 }
 
+// The directory the translator is loaded from: the one RN_AIR_TRANSLATOR_DIR names, or the one the plug-in keeps its libraries in. Another build of the translator can be put in
+// a directory of its own and named there, so that it can be tried without repacking the bundle. The stamp of the library and the keys of the cache follow the directory, so that
+// a build in another directory has a cache of its own and never takes the modules of another one.
+static const char *air_dir(const char *dir) {
+    const char *d = getenv("RN_AIR_TRANSLATOR_DIR");
+    if (d && *d) return d;
+    return dir ? dir : rn_vk_dir();
+}
+
 static int load_translator(const char *dir, char *err, size_t errlen) {
     if (g_translate) return 0;
-    if (!dir) dir = rn_vk_dir();
+    dir = air_dir(dir);
     if (!dir) { snprintf(err, errlen, "no AIR translator directory"); return 1; }
     const int cache_only = cache_only_process();
     char path[1024];
@@ -214,7 +223,7 @@ static pthread_mutex_t g_stamp_mu = PTHREAD_MUTEX_INITIALIZER;
 // every key of the cache, and then the window server misses every translation and has to make them itself, which it cannot (see the text cache below).
 static uint64_t translator_stamp(const char *dir) {
     char path[1100];
-    snprintf(path, sizeof(path), "%s/librn_air2spirv.dylib", dir ? dir : rn_vk_dir());
+    snprintf(path, sizeof(path), "%s/librn_air2spirv.dylib", air_dir(dir));
     FILE *f = fopen(path, "rb");
     if (!f) return 1;
     uint64_t h = 14695981039346656037ull;
