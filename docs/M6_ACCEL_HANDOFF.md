@@ -1,5 +1,62 @@
 # M6 handoff: transactions work; interactive desktop validation is pending
 
+## The crashes of 2026-11-18, and where the time goes (2026-11-18)
+
+The machine panicked three times on 2026-11-18 and the window server
+aborted four times. Every one of them is accounted for.
+
+- 16:47, 17:05 and 17:53: the panic is the userspace watchdog: no check-in
+  from the window server for 120 seconds. It follows the abort of the
+  window server, it is not a cause of its own.
+- 17:05: the fault is ours. `rnWatchPipeClient` read the pipe at +0xe8 of
+  a client that the window server had already released. The diagnostic
+  timer of the client is gone (accelerator 0.0.13).
+- 16:43: the window server aborts in
+  `CoreDisplay_CreateDisplayForCGXDisplayDevice`, which is what it does
+  when it finds no display device. The probe of that boot was built
+  without `NAVI33_RLC_AUTOLOAD_UNSAFE=1`, so the card was not native and
+  RADV had no device. The build of the probe now carries the flag in the
+  name of its object file, so a probe without it cannot be built by
+  accident.
+- 17:47: the window server aborts when it cannot allocate the staging
+  buffer of a 1920x1080 capture. The probe 0.0.116 grows the shared user
+  page tables from 1 to 4 MiB and gives the tables of a failed mapping
+  back.
+- 20:31: the abort has no record that says why. The trial of 20:39 ended
+  with it, and the log of the shutdown only says SIGABRT.
+
+The trial of 21:13 was not a crash: it ended with the fallback to the
+software desktop and the boot into the CPU framebuffer, and the display
+came back. The confirmed flips of the display ran at 5.81, 22.40 and 24.67
+per second in the three samples, with no copy of the scanout on the CPU,
+against 0.75 per second of the trial of 20:39.
+
+The profile of the window server of that trial says where the time goes:
+1034 of its 2108 samples are in the commit of a command buffer, and 658 of
+those are in the preparation of the surfaces, 342 in the comparison of a
+surface against its host copy and 316 in the allocation of that host copy
+and of the memory of the image. The allocation is gone: the image of a
+surface is kept for that surface, with its host copy, so the comparison has
+a baseline and an unchanged surface is neither copied nor uploaded.
+
+This is checked off screen: the whole matrix of the preflight passes, 25 of
+25, and the selftest checks that the image of a surface comes back with its
+mirror and that another surface does not get it. It is not yet on the path
+of the window server; the next trial says what it does there.
+
+What comes next, in this order.
+
+1. The trial with the plug-in that carries the mirror of the surface: the
+   rate of the flips, and the number of the mappings of the probe.
+2. The seed of the surface as the fast path of the comparison. The
+   comparison reads every surface of every frame; the seed of the surface
+   would say which of them cannot have changed. It is not trusted now,
+   because a writer that leaves the seed alone was seen.
+3. The families that the plug-in advertises. It answers `supportsFamily:`
+   with Apple 1, Apple 2, the common families 1 to 3 and Metal 3. That is
+   a claim about the feature set of Metal 3, and it has not been audited
+   against the feature tables of Apple.
+
 ## Physical desktop trial with Metal 0.0.15 (2026-11-18)
 
 Probe 0.0.116 and Metal 0.0.15 were installed with the CPU framebuffer
