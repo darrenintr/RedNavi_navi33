@@ -1,5 +1,63 @@
 # M6 handoff: transactions work; interactive desktop validation is pending
 
+## The trial of 21:59, and the translator that the plug-in must ship (2026-11-18)
+
+The image of a surface is now kept for that surface, with its host copy, so
+that an unchanged surface is compared against a baseline and is neither copied
+nor uploaded. The trial of 21:59 ran with the plug-in 0.0.18 and measured it.
+
+**The plug-in is four times faster.** The window server spent 17.5 to 22.2 ms
+on each command buffer before and 5.5 ms now, and the worst case went from 51
+to 94 ms down to 9.3 ms. The rate of the command buffers went from 31 to 65
+per second. The profile says why: the allocation of the host copy and of the
+memory of the image (316 of the 2108 samples of the profile of 21:15) is not
+there any more.
+
+**The rate of the display did not follow.** The confirmed flips of the display
+ran at 7.06, 19.46 and 19.21 per second, where the trial of 21:13 ran at
+5.81, 22.40 and 24.67. The transactions of the display are 1717 in the ninety
+seconds of the trial, so the window server asks for them at that rate: the
+bottleneck is no longer the plug-in. The main thread of the window server is
+idle in the profile that was taken during the trial, so the compositor is not
+waiting for the plug-in any more either. What the rate of the display is
+waiting for is not known yet.
+
+**The machine came back.** The rollback put the CPU framebuffer back and the
+recovery was verified after the reboot, as it was on 21:13.
+
+**The translator of the bundle is the trap.** The first attempt of the trial
+of the evening ended the way the trial of 16:43 did: the window server
+aborted in `CoreDisplay_CreateDisplayForCGXDisplayDevice`, which is what it
+does when it finds no display device. The reason was not the probe this time:
+the log says "there is no AIR translator: no device for a client that draws".
+The key of a translation in the shared cache is a hash of the bytes of the
+translator library, and the window server may not translate anything itself
+(its sandbox allows it to run llvm-dis nowhere), so it needs the cache of the
+translator it ships. The bundle of the trial of 21:13 held the paired build of
+the translator (the one that reads prepared AIR text, 13386944 bytes, from
+`/Users/Shared/rednavi-air/rn-air2spirv`), and the cache was filled for it at
+21:12. The build of the plug-in takes the translator from `build/Release/vk`,
+which is the other one (13387328 bytes), and the cache holds nothing for it.
+The trial of 21:59 ran with the paired build again, and the cache of the
+shared directory was filled for it at 21:12.
+
+Every build of the plug-in therefore has to be checked against the translator
+it ships, and the cache of the translations has to be filled for it before
+the trial:
+`tools/air_prewarm` with the three libraries of the compositor
+(`QuartzCore`, `SkyLight`, `CoreDisplay`) and the directory of the
+translator in the bundle. The preflight does not do this: it runs with
+`RN_METAL_COMPUTE`, which skips the translator, so it never notices that the
+cache is empty for the translator of the bundle.
+
+**A frame of the concurrent compositor is blank now and then.** The offscreen
+matrix fails its concurrent case about one time in three: one frame of the
+240 is entirely transparent, not a frame that is late. The rate is the same
+with the cache of images off and on (two of six runs each), so it is not from
+the change of the mirror, and the counters of the driver are clean (no
+mapping rolled back, the pool of the page tables whole). The cause is not
+known.
+
 ## The crashes of 2026-11-18, and where the time goes (2026-11-18)
 
 The machine panicked three times on 2026-11-18 and the window server

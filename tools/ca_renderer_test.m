@@ -48,6 +48,7 @@ static int benchmark_compositor(CARenderer *renderer, CALayer *root, CALayer *mo
         [done waitUntilCompleted];
         if (done.status != MTLCommandBufferStatusCompleted || IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
             invalid++;
+            printf("  invalid frame %u: status %ld\n", frame, (long)done.status);
         } else {
             const uint8_t *base = IOSurfaceGetBaseAddress(surface);
             const size_t pitch = IOSurfaceGetBytesPerRow(surface);
@@ -57,7 +58,15 @@ static int benchmark_compositor(CARenderer *renderer, CALayer *root, CALayer *mo
                 const uint8_t *pixel = base + corners[i];
                 good = (bright ? pixel[2] >= 160 : pixel[2] >= 30 && pixel[2] < 120) && pixel[3] == 255;
             }
-            if (!good) invalid++;
+            if (!good) {
+                invalid++;
+                printf("  invalid frame %u: pixels", frame);
+                for (unsigned i = 0; i < sizeof(corners) / sizeof(*corners); i++) {
+                    const uint8_t *pixel = base + corners[i];
+                    printf(" [%u,%u,%u,%u]", pixel[0], pixel[1], pixel[2], pixel[3]);
+                }
+                printf(" expected red %u\n", bright ? 204 : 51);
+            }
             IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
         }
         const double elapsed = CACurrentMediaTime() - start;
