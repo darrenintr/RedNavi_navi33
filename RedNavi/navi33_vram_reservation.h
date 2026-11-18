@@ -10,14 +10,13 @@
 // IMPORTANT: a non-overlapping candidate is NOT ownership. This header never
 // reserves memory and never authorizes a write.
 #include <stdint.h>
+#include "navi33_vram_ledger.h"
 
 namespace rn_navi33 { namespace vram_reservation {
 
 constexpr uint64_t kPage = 4096ull;
 constexpr uint64_t kPageTableBytes = 1ull << 20;
-// The pool of the table pages of the user VMIDs (checkpoint 0.0.88): seven
-// VMIDs with sixteen pages each is 112 pages, and a mebibyte is 256 of them.
-constexpr uint64_t kVmTreeBytes = 1ull << 20;
+constexpr uint64_t kVmTreeBytes = vram_ledger::kVmTreeBytes;
 constexpr uint64_t kAuxBytes = kPage;
 constexpr bool kMayWriteVram = false;
 

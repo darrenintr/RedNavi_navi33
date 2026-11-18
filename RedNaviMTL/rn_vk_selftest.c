@@ -21,6 +21,25 @@ __attribute__((visibility("default"))) int rn_vk_selftest(const char *dir) {
     uint32_t bad = 0;
     for (uint32_t i = 0; i < count; i++) if (p[i] != i * 3u + add) bad++;
     fprintf(stderr, "rn_vk_selftest: %u of %u values wrong\n", bad, count);
+    // The image of a surface is reused for that surface, with its host copy: the mirror of the surface survives, so that an unchanged
+    // surface is compared and neither copied nor uploaded. Another surface does not get that image.
+    {
+        const uint32_t surface = 4242;
+        rn_vk_image *im = rn_vk_image_create_surface(vk, RN_VK_BGRA8, 64, 32, surface);
+        if (!im || !rn_vk_image_ensure_staging(vk, im)) { fprintf(stderr, "the image of the surface failed\n"); return 13; }
+        if (rn_vk_image_mirror_valid(im)) { fprintf(stderr, "a fresh mirror is not valid\n"); return 14; }
+        rn_vk_image_set_mirror_valid(im, 1);
+        rn_vk_image_destroy(vk, im);
+        rn_vk_image *again = rn_vk_image_create_surface(vk, RN_VK_BGRA8, 64, 32, surface);
+        if (again != im) { fprintf(stderr, "the image of the surface was not reused\n"); return 15; }
+        if (!rn_vk_image_mirror_valid(again)) { fprintf(stderr, "the mirror of the surface did not survive\n"); return 16; }
+        rn_vk_image_destroy(vk, again);
+        rn_vk_image *other = rn_vk_image_create_surface(vk, RN_VK_BGRA8, 64, 32, surface + 1);
+        if (other == im) { fprintf(stderr, "the image of a surface was given to another surface\n"); return 17; }
+        if (rn_vk_image_mirror_valid(other)) { fprintf(stderr, "another surface has a mirror\n"); return 18; }
+        rn_vk_image_destroy(vk, other);
+        fprintf(stderr, "rn_vk_selftest: the image of a surface is reused with its mirror\n");
+    }
     rn_vk_compute_destroy(vk, c);
     rn_vk_buffer_destroy(vk, b);
     rn_vk_close(vk);

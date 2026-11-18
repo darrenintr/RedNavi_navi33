@@ -17,7 +17,7 @@ static l::Input good() {
     in.scratch = {0x0fefe000ull, l::kPage};
     in.dummy = {0x0feff000ull, l::kPage};
     in.pageTable = {0x0ff00000ull, l::kPageTableBytes};
-    in.vmTrees = {0x0fdfe000ull, l::kVmTreeBytes};
+    in.vmTrees = {0x0fafe000ull, l::kVmTreeBytes};
     return in;
 }
 
@@ -59,7 +59,7 @@ int main() {
     // table of the GART and touch the scratch page.
     in = good(); in.vmTrees.offset = in.pageTable.offset;
     assert(l::inspect(in).error == l::Error::BadCandidate);
-    in = good(); in.console = {0x0fdfe000ull, 8192ull};
+    in = good(); in.console = {0x0fafe000ull, 8192ull};
     assert(l::inspect(in).error == l::Error::Overlap);
 
     std::puts("Navi33 P6.5 VRAM ledger tests passed (NO VRAM WRITE)");

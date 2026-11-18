@@ -98,6 +98,7 @@
 #include "rn_dma_pages.h"
 #include "navi33_native_compute_dma.h"
 #include "rn_uapi.h"
+#include "rn_dcn_scanout.h"
 #include "rn_queue_hang_policy.h"
 #include "navi33_irq_owner.h"
 #include "navi33_irq_eop.h"
@@ -753,7 +754,16 @@ class RedNaviProbe : public IOService {
     uint64_t scanoutStride() const;
     uint64_t scanoutOff(uint32_t surface) const { return kRNScanoutVramOff + static_cast<uint64_t>(surface) * scanoutStride(); }
     uint32_t frontSurface {0};                     // the one the display was last told to scan out
-    int present(uint32_t surface, bool wait, bool check = false);   // HUBP0 page flip at the next vertical blank; 0 ok, 1 still pending, <0 error                         // an alias of the display surface (fixed VRAM offset, never given back)
+    const IOUserClient *legacyScanoutOwner {nullptr};
+    const IOUserClient *directScanoutOwner {nullptr};
+    rn_dcn_scanout::Queue directScanout;
+    bool directFlipFailed {false};
+    int present(const IOUserClient *owner, uint32_t surface, bool wait, bool check = false);
+    IOReturn acquireDirectScanout(const IOUserClient *owner, const rn_uc_dcn_acquire &in, rn_uc_dcn_lease &out);
+    IOReturn finishDirectScanout(const IOUserClient *owner, const rn_uc_dcn_finish &in);
+    IOReturn presentDirectScanout(uint32_t id, uint32_t seed);
+    IOReturn restoreDirectScanout();
+    void closeScanout(const IOUserClient *owner);
     static constexpr uint32_t kBoCap = 65536;             // buffers of the whole kext, the connections' and the kernel's
     static constexpr uint32_t kBoMaxBytes = 1u << 30;     // one buffer
     RNBo *bos {nullptr};
@@ -798,17 +808,16 @@ class RedNaviProbe : public IOService {
     uint32_t navi33VmMapRollbackPages {0};       // the pages whose entries were taken back
     uint32_t navi33VmMapRollbackTables {0};      // the table pages that went back to the pool (checkpoint 0.0.100)
     uint32_t navi33VmMapRollbackTablesHeld {0};  // the table pages that stayed: the firmware did not acknowledge the invalidation
-    // The tables that a mapping takes from the pool, with the entry that
-    // points at them. A mapping that fails gives them back (checkpoint
-    // 0.0.100), in the reverse order of the creation, so that a table goes
-    // back after the tables below it. A mapping of 1 GiB needs 512 page
-    // tables of 2 MB and the directories above them.
+    uint32_t navi33VmMapPoolExhausted {0};
+    uint32_t navi33VmUnmapTables {0};
+    uint32_t navi33VmUnmapTablesHeld {0};
+    // Newly allocated tables during map, or newly empty leaves during unmap.
+    // The caller holds boLock, so one scratch list serves all VMIDs.
     struct VmTableRef {
         uint64_t parentSlot;   // the entry of the parent that points at the table
         uint32_t page;         // the page of the table in the pool
     };
-    static constexpr uint32_t kVmTableRefMax = 520u;
-    VmTableRef navi33VmTaken[kVmTableRefMax];
+    VmTableRef navi33VmTaken[rn_navi33::vm::kPoolPages];
     uint32_t navi33VmTakenCount {0};
     uint32_t navi33VmLastVmid {0};                // the VMID of the last connection that took one
     uint64_t navi33VmLastRoot {0};                // and the root of its tree
@@ -871,11 +880,11 @@ class RedNaviProbe : public IOService {
     bool navi33VmMap(uint32_t vmid, int boIdx, uint32_t boPage, uint64_t vaPage, uint32_t pages);
     void navi33VmUnmap(uint32_t vmid, uint64_t vaPage, uint32_t pages);
     // The entries of a range of pages in the tree of a VMID go away, and the TLBs of the VMID forget them. The caller holds the lock.
-    void navi33VmClearEntries(uint32_t vmid, uint64_t vaPage, uint32_t pages);
+    void navi33VmClearEntries(uint32_t vmid, uint64_t vaPage, uint32_t pages, bool retireEmptyLeaves = false);
     bool navi33VmInvalidate(uint32_t vmid);   // forgets what the TLBs held; false when the firmware did not take the request
     uint64_t navi33VmPageAlloc(uint32_t vmid, uint32_t *pageIndex = nullptr);    // a zeroed page of the pool of a VMID, 0 when the pool is empty
-    void navi33VmGiveTables(uint32_t vmid);   // the tables that a mapping took go back to the pool (checkpoint 0.0.100)
-    bool navi33VmPtb(uint32_t vmid, uint64_t vaPage, bool create, uint64_t *ptbOff);
+    void navi33VmRetireTables(uint32_t vmid, uint32_t &freed, uint32_t &held);
+    bool navi33VmPtb(uint32_t vmid, uint64_t vaPage, bool create, uint64_t *ptbOff, uint64_t *parentSlot = nullptr);
     IOLock *queueLock {nullptr};                   // sequence numbers, submits and resets of the compute queue, in that order
     uint32_t queueResets {0};
     uint32_t gfxQueueResets {0};
@@ -2723,6 +2732,10 @@ IOReturn RedNaviProbe::setModeLive(uint32_t index) {
 IOReturn RedNaviProbe::callPlatformFunction(const OSSymbol *name, bool waitForFunction, void *p1, void *p2, void *p3, void *p4) {
     if (name && name->isEqualTo("rednavi-fb-ready")) { publishNavi33Framebuffer(); return kIOReturnSuccess; }
     if (name && name->isEqualTo("rednavi-set-mode")) return setModeLive(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)));
+    if (name && name->isEqualTo("rednavi-dcn-present-surface"))
+        return presentDirectScanout(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)),
+                                    static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)));
+    if (name && name->isEqualTo("rednavi-dcn-restore-surface")) return restoreDirectScanout();
     return IOService::callPlatformFunction(name, waitForFunction, p1, p2, p3, p4);
 }
 
@@ -3751,7 +3764,7 @@ public:
             IOLockLock(lock);
             freeAll();                                  // the PTEs go invalid before the pages are released, so a late GPU access faults instead of corrupting memory
             IOLockUnlock(lock);
-            if (gpuOwner->frontSurface != 0) gpuOwner->present(0, false);   // a program that flipped to its own surface and went away: the desktop's surface is shown again
+            gpuOwner->closeScanout(this);
         }
         if (!isInactive()) terminate();
         return kIOReturnSuccess;
@@ -3820,7 +3833,7 @@ public:
                     // Surface 0 is the system's own, surfaces 1 and 2 are ours (checkpoint 0.0.107): a program renders into one of
                     // them and asks for it to be shown.
                     o->fb_pitch = gpuOwner->liveSurface.pitchBytes;
-                    o->fb_surfaces = 1 + gpuOwner->navi33Scan.ownCount;
+                    o->fb_surfaces = gpuOwner->liveScanoutEnabled ? 1 + gpuOwner->navi33Scan.ownCount : 0;
                 }
                 else if (gpuOwner->fbReady) { o->fb_width = gpuOwner->selMode.hactive; o->fb_height = gpuOwner->selMode.vactive; o->fb_pitch = gpuOwner->selPitch * 4; o->fb_surfaces = gpuOwner->scanoutSurfaces(); }
                 o->vram_bytes = gpuOwner->devPool.totalPages * 4096; o->vram_free = gpuOwner->devPool.freePages * 4096;
@@ -4100,7 +4113,7 @@ public:
             if (sized(args, sizeof(rn_uc_present), sizeof(rn_uc_present_result))) {
                 const rn_uc_present *in = static_cast<const rn_uc_present *>(args->structureInput);
                 if ((in->flags & ~(RN_PRESENT_WAIT | RN_PRESENT_CHECK)) != 0) break;
-                const int pr = gpuOwner->present(in->surface, (in->flags & RN_PRESENT_WAIT) != 0,
+                const int pr = gpuOwner->present(this, in->surface, (in->flags & RN_PRESENT_WAIT) != 0,
                                                  (in->flags & RN_PRESENT_CHECK) != 0);
                 if (pr < 0) break;
                 rn_uc_present_result *o = static_cast<rn_uc_present_result *>(args->structureOutput);
@@ -4108,6 +4121,17 @@ public:
                 o->status = static_cast<uint32_t>(pr);
                 rc = kIOReturnSuccess;
             }
+            break;
+        case RN_UC_DCN_ACQUIRE:
+            if (sized(args, sizeof(rn_uc_dcn_acquire), sizeof(rn_uc_dcn_lease))) {
+                const auto &in = *static_cast<const rn_uc_dcn_acquire *>(args->structureInput);
+                auto &out = *static_cast<rn_uc_dcn_lease *>(args->structureOutput);
+                rc = gpuOwner->acquireDirectScanout(this, in, out);
+            }
+            break;
+        case RN_UC_DCN_FINISH:
+            if (sized(args, sizeof(rn_uc_dcn_finish), 0))
+                rc = gpuOwner->finishDirectScanout(this, *static_cast<const rn_uc_dcn_finish *>(args->structureInput));
             break;
         case RN_UC_VRAM_PEEK:
             if (sized(args, sizeof(rn_uc_vram_peek), sizeof(rn_uc_vram_peek_result))) {
@@ -4621,7 +4645,7 @@ uint64_t RedNaviProbe::navi33VmPageAlloc(uint32_t vmid, uint32_t *pageIndex) {
 // directories and the table are taken from the pool of the VMID. A directory
 // entry is the offset of the next table with the valid bit, the way Linux
 // writes it (amdgpu_vm_pde_update).
-bool RedNaviProbe::navi33VmPtb(uint32_t vmid, uint64_t vaPage, bool create, uint64_t *ptbOff) {
+bool RedNaviProbe::navi33VmPtb(uint32_t vmid, uint64_t vaPage, bool create, uint64_t *ptbOff, uint64_t *parentSlot) {
     if (!ptbOff || vmid < rn_navi33::vm::kFirstVmid || vmid > rn_navi33::vm::kLastVmid) return false;
     uint64_t table = navi33VmRoot[vmid];
     if (!table) return false;
@@ -4632,18 +4656,18 @@ bool RedNaviProbe::navi33VmPtb(uint32_t vmid, uint64_t vaPage, bool create, uint
             if (!create) return false;
             uint32_t pageIndex = 0;
             const uint64_t next = navi33VmPageAlloc(vmid, &pageIndex);
-            if (!next) return false;
+            if (!next) {
+                navi33VmMapPoolExhausted++;
+                return false;
+            }
             entry = rn_navi33::vm::directoryEntry(next);
             rn_vram_wr32(&gpu, slot, lower_32_bits(entry));
             rn_vram_wr32(&gpu, slot + 4, upper_32_bits(entry));
             // The table is remembered: a mapping that fails gives it back
             // (checkpoint 0.0.100).
-            if (navi33VmTakenCount < kVmTableRefMax) {
-                navi33VmTaken[navi33VmTakenCount].parentSlot = slot;
-                navi33VmTaken[navi33VmTakenCount].page = pageIndex;
-                navi33VmTakenCount++;
-            }
+            navi33VmTaken[navi33VmTakenCount++] = {slot, pageIndex};
         }
+        if (shift == 9 && parentSlot) *parentSlot = slot;
         table = entry & 0x0000FFFFFFFFF000ull;
     }
     *ptbOff = table;
@@ -4729,59 +4753,35 @@ bool RedNaviProbe::navi33VmMap(uint32_t vmid, int boIdx, uint32_t boPage, uint64
     // The tables that this mapping takes are remembered, so that a
     // failure can give them back (checkpoint 0.0.100).
     navi33VmTakenCount = 0;
-    for (uint32_t i = 0; i < pages; i++) {
+    constexpr uint32_t leafEntries = rn_navi33::vm::kLeafEntries;
+    uint32_t done = 0;
+    while (done < pages) {
+        const uint64_t address = vaPage + done;
         uint64_t ptb = 0;
-        if (!navi33VmPtb(vmid, vaPage + i, true, &ptb)) {
-            // The mapping failed in the middle of the range: the entries that
-            // were written go away again. A page the program never got must
-            // not stay reachable, and a buffer that is freed later must not
-            // stay reachable either (checkpoint 0.0.98). The tables that the
-            // mapping took go back to the pool as well, the way Linux gives
-            // the tables of a mapping that failed back (checkpoint 0.0.100):
-            // a connection that ran out of tables must not be dead after
-            // that.
-            navi33VmClearEntries(vmid, vaPage, i);
-            const bool acked = navi33VmInvalidate(vmid);
-            navi33VmMapRollbacks++;
-            navi33VmMapRollbackPages += i;
-            if (acked) {
-                navi33VmGiveTables(vmid);
-            } else {
-                // The hardware may still hold a translation of the tables:
-                // they stay in the pool of the VMID.
-                navi33VmMapRollbackTablesHeld += navi33VmTakenCount;
-                navi33VmTakenCount = 0;
-            }
-            publishNavi33Vm();
-            return false;
+        if (!navi33VmPtb(vmid, address, true, &ptb)) break;
+        const uint32_t first = address & (leafEntries - 1);
+        const uint32_t count = rn_navi33::vm::leafRun(first, pages - done);
+        for (uint32_t j = 0; j < count; j++) {
+            const uint32_t index = boPage + done + j;
+            const uint64_t pte = vram ? rn_vram_pte(b.vramOff + static_cast<uint64_t>(index) * 4096ull)
+                                      : rn_system_pte(b.bus[index]);
+            rn_vm_write_pte(&gpu, ptb, first + j, pte);
         }
-        const uint64_t pte = vram ? rn_vram_pte(b.vramOff + static_cast<uint64_t>(boPage + i) * 4096ull)
-                                  : rn_system_pte(b.bus[boPage + i]);
-        const uint64_t slot = ptb + static_cast<uint64_t>(rn_navi33::vm_plan::slot((vaPage + i) * 4096ull, 0)) * 8ull;
-        rn_vram_wr32(&gpu, slot, lower_32_bits(pte));
-        rn_vram_wr32(&gpu, slot + 4, upper_32_bits(pte));
+        navi33VmPoolPages.addLeafEntries(static_cast<uint32_t>((ptb - navi33VmPool) / 4096ull), count);
+        done += count;
     }
-    navi33VmMapped.add(vmid, pages);
     // The TLBs of the VMID have to forget what they held.
     static struct rn_navi33_vm_invalidate_result inv;   // static: the kernel stack is 16 KB
-    const bool bound = rn_navi33_vm_bind(&gpu, vmid, navi33VmRoot[vmid], &inv) == 0;
+    const bool bound = done == pages && rn_navi33_vm_bind(&gpu, vmid, navi33VmRoot[vmid], &inv) == 0;
     if (!bound) {
-        // The firmware did not take the invalidation, so the tree says
-        // something the program was not told: the entries go away again, and
-        // so do the tables the mapping took (checkpoint 0.0.100).
-        navi33VmClearEntries(vmid, vaPage, pages);
-        navi33VmMapped.sub(vmid, pages);
-        const bool acked = navi33VmInvalidate(vmid);
+        // Remove the partial mapping before reusing any of its tables.
+        navi33VmClearEntries(vmid, vaPage, done);
         navi33VmMapRollbacks++;
-        navi33VmMapRollbackPages += pages;
-        if (acked) {
-            navi33VmGiveTables(vmid);
-        } else {
-            navi33VmMapRollbackTablesHeld += navi33VmTakenCount;
-            navi33VmTakenCount = 0;
-        }
-        publishNavi33Vm();
-        return false;
+        navi33VmMapRollbackPages += done;
+        navi33VmRetireTables(vmid, navi33VmMapRollbackTables, navi33VmMapRollbackTablesHeld);
+    } else {
+        navi33VmTakenCount = 0;
+        navi33VmMapped.add(vmid, pages);
     }
     // The telemetry of the VM is published when the tree is complete
     // (checkpoint 0.0.91): the pages of the connection are in it and the
@@ -4792,8 +4792,9 @@ bool RedNaviProbe::navi33VmMap(uint32_t vmid, int boIdx, uint32_t boPage, uint64
 
 void RedNaviProbe::navi33VmUnmap(uint32_t vmid, uint64_t vaPage, uint32_t pages) {
     RNLockGuard g(boLock);
-    navi33VmClearEntries(vmid, vaPage, pages);
-    navi33VmInvalidate(vmid);
+    navi33VmTakenCount = 0;
+    navi33VmClearEntries(vmid, vaPage, pages, true);
+    navi33VmRetireTables(vmid, navi33VmUnmapTables, navi33VmUnmapTablesHeld);
     // The pages the connection has mapped go down again: the count is what
     // it has mapped now and not what it has mapped since it started
     // (checkpoint 0.0.101).
@@ -4803,13 +4804,20 @@ void RedNaviProbe::navi33VmUnmap(uint32_t vmid, uint64_t vaPage, uint32_t pages)
 
 // The entries of a range of pages in the tree of a VMID go away. The caller
 // holds the lock.
-void RedNaviProbe::navi33VmClearEntries(uint32_t vmid, uint64_t vaPage, uint32_t pages) {
-    for (uint32_t p = 0; p < pages; p++) {
-        uint64_t ptb = 0;
-        if (!navi33VmPtb(vmid, vaPage + p, false, &ptb)) continue;
-        const uint64_t slot = ptb + static_cast<uint64_t>(rn_navi33::vm_plan::slot((vaPage + p) * 4096ull, 0)) * 8ull;
-        rn_vram_wr32(&gpu, slot, 0);
-        rn_vram_wr32(&gpu, slot + 4, 0);
+void RedNaviProbe::navi33VmClearEntries(uint32_t vmid, uint64_t vaPage, uint32_t pages, bool retireEmptyLeaves) {
+    constexpr uint32_t leafEntries = rn_navi33::vm::kLeafEntries;
+    for (uint32_t done = 0; done < pages;) {
+        const uint64_t address = vaPage + done;
+        const uint32_t first = address & (leafEntries - 1);
+        const uint32_t count = rn_navi33::vm::leafRun(first, pages - done);
+        uint64_t ptb = 0, parent = 0;
+        if (navi33VmPtb(vmid, address, false, &ptb, &parent)) {
+            for (uint32_t j = 0; j < count; j++) rn_vm_write_pte(&gpu, ptb, first + j, 0);
+            const uint32_t page = static_cast<uint32_t>((ptb - navi33VmPool) / 4096ull);
+            if (navi33VmPoolPages.removeLeafEntries(page, count) && retireEmptyLeaves)
+                navi33VmTaken[navi33VmTakenCount++] = {parent, page};
+        }
+        done += count;
     }
 }
 
@@ -4833,18 +4841,21 @@ bool RedNaviProbe::navi33VmInvalidate(uint32_t vmid) {
     return inv.ackOk != 0 && mmhub[10] != 0;
 }
 
-// The tables that a mapping took go back to the pool: the entry of the
-// parent goes away first, so that the tree does not point at a page that
-// belongs to somebody else now, and the tables below a table go back before
-// it. The caller holds the lock, and the firmware has to have taken the
-// invalidation of the VMID before this is called.
-void RedNaviProbe::navi33VmGiveTables(uint32_t vmid) {
+// Detach the entries, invalidate both hubs, then recycle the pages. If either
+// hub has not acknowledged the invalidation, leave the pages owned by the VMID.
+void RedNaviProbe::navi33VmRetireTables(uint32_t vmid, uint32_t &freed, uint32_t &held) {
     for (uint32_t i = navi33VmTakenCount; i > 0; i--) {
         const VmTableRef &t = navi33VmTaken[i - 1];
         rn_vram_wr32(&gpu, t.parentSlot, 0);
         rn_vram_wr32(&gpu, t.parentSlot + 4, 0);
-        if (navi33VmPoolPages.releasePage(vmid, t.page)) navi33VmMapRollbackTables++;
-        else navi33VmMapRollbackTablesHeld++;
+    }
+    if (navi33VmInvalidate(vmid)) {
+        for (uint32_t i = 0; i < navi33VmTakenCount; i++) {
+            if (navi33VmPoolPages.releasePage(vmid, navi33VmTaken[i].page)) freed++;
+            else held++;
+        }
+    } else {
+        held += navi33VmTakenCount;
     }
     navi33VmTakenCount = 0;
 }
@@ -4857,7 +4868,8 @@ void RedNaviProbe::publishNavi33Vm() {
                              "vmid", "root", "ack_ok", "mapped", "fail",
                              "native_ready", "pool_used", "pool_free",
                              "map_rollbacks", "map_rollback_pages",
-                             "map_rollback_tables", "map_rollback_tables_held"};
+                             "map_rollback_tables", "map_rollback_tables_held", "map_pool_exhausted",
+                             "unmap_tables", "unmap_tables_held"};
     const uint32_t v[] = {
         navi33VmEnabled ? 1u : 0u, navi33VmReady ? 1u : 0u,
         static_cast<uint32_t>(navi33VmPool),
@@ -4867,7 +4879,8 @@ void RedNaviProbe::publishNavi33Vm() {
         navi33VmFail, navi33NativeReady ? 1u : 0u,
         navi33VmPoolPages.used(navi33VmLastVmid), navi33VmPoolPages.free(),
         navi33VmMapRollbacks, navi33VmMapRollbackPages,
-        navi33VmMapRollbackTables, navi33VmMapRollbackTablesHeld};
+        navi33VmMapRollbackTables, navi33VmMapRollbackTablesHeld, navi33VmMapPoolExhausted,
+        navi33VmUnmapTables, navi33VmUnmapTablesHeld};
     rnPublish(this, "navi33-vm", n, v, sizeof(v) / sizeof(v[0]));
     publishNavi33MmhubVm();
 }
@@ -5262,8 +5275,9 @@ int RedNaviProbe::presentNavi33(uint32_t surface, bool wait, bool check) {
     navi33Scan.held = 0;
     for (uint32_t i = 0; i < navi33Scan.ownCount; i++)
         if (now == kRNVramMcBase + navi33Scan.ownOff[i]) navi33Scan.held = 1;
-    if (surface == 0 && now == navi33Scan.savedMc) {
+    if (surface == 0 && now == navi33Scan.savedMc && !(rd(flipCtl) & (1u << 8))) {
         // The display is already on the system's surface: there is nothing to give back.
+        frontSurface = 0;
         navi33Scan.inuseMc = now;
         navi33Scan.status = kScanRestored;
         publishNavi33Scan();
@@ -5328,28 +5342,96 @@ int RedNaviProbe::presentNavi33(uint32_t surface, bool wait, bool check) {
 // A page flip, as hubp1_program_surface_flip_and_addr does it: vsync flip type (SURFACE_FLIP_TYPE 0, the value the pipe has), the high half of the address first and then the low
 // half, which latches the pair for the next vertical update. Done when SURFACE_FLIP_PENDING is clear and the earliest address in use is the new one
 // (hubp1_is_flip_pending). The pitch, size and format of the surface are those of the mode, which is why only surfaces of the current mode exist.
-int RedNaviProbe::present(uint32_t surface, bool wait, bool check) {
-    uint32_t b2 = 0;
-    if (!fbReady) {
-        // The scan source of this card (checkpoint 0.0.107). Surface 0 is the system's own: asking for it gives the display
-        // back to it. Surfaces 1 and 2 are ours: asking for one of them points the display at it, so that what a program
-        // renders into it is on the screen and the system cannot paint over it.
-        if (navi33Card) return presentNavi33(surface, wait, check);
-        return -EINVAL;
+int RedNaviProbe::present(const IOUserClient *owner, uint32_t surface, bool wait, bool check) {
+    if (!owner || !modeLock) return -EINVAL;
+    RNLockGuard guard(modeLock);
+    if (directScanoutOwner || directFlipFailed || (legacyScanoutOwner && legacyScanoutOwner != owner)) return -EBUSY;
+    // Published framebuffer geometry does not populate selMode on Navi 33.
+    // Its scanout addresses must come from the live DCN state.
+    if (navi33Card) {
+        const int status = presentNavi33(surface, wait, check);
+        if (status == kScanOk) legacyScanoutOwner = owner;
+        if (status == kScanRestored) legacyScanoutOwner = nullptr;
+        return status;
     }
-    if (liveSwitch || surface >= scanoutSurfaces() || !ipBase(kRNHwIdDmu, &b2, 2)) return -EINVAL;
+    uint32_t b2 = 0;
+    if (!fbReady || liveSwitch || surface >= scanoutSurfaces() || !ipBase(kRNHwIdDmu, &b2, 2)) return -EINVAL;
     const uint64_t mc = kRNVramMcBase + scanoutOff(surface);
     const uint32_t flipCtl = (b2 + 0x61b) * 4, addr = (b2 + 0x60a) * 4, addrHi = (b2 + 0x60b) * 4, earliest = (b2 + 0x624) * 4, earliestHi = (b2 + 0x625) * 4;
     wr(flipCtl, rd(flipCtl) & ~(1u << 1));
     wr(addrHi, static_cast<uint32_t>(mc >> 32));
     wr(addr, static_cast<uint32_t>(mc));
     frontSurface = surface;
+    legacyScanoutOwner = surface ? owner : nullptr;
     if (!wait) return 0;
     for (int i = 0; i < 5000; i++) {                                         // up to 50 ms: three frames at 60 Hz
         if (!(rd(flipCtl) & (1u << 8)) && rd(earliest) == static_cast<uint32_t>(mc) && rd(earliestHi) == static_cast<uint32_t>(mc >> 32)) return 0;
         IODelay(10);
     }
     return 1;
+}
+
+IOReturn RedNaviProbe::acquireDirectScanout(const IOUserClient *owner, const rn_uc_dcn_acquire &in, rn_uc_dcn_lease &out) {
+    out = {};
+    if (!modeLock || !navi33Card || !navi33NativeReady || !liveScanoutEnabled || !liveSurface.valid ||
+        !navi33Scan.known || navi33Scan.ownCount != 2) return kIOReturnUnsupported;
+    if (in.reserved || !in.iosurface_id || in.width != liveSurface.width || in.height != liveSurface.height)
+        return kIOReturnBadArgument;
+    RNLockGuard guard(modeLock);
+    if (directFlipFailed || legacyScanoutOwner || (directScanoutOwner && directScanoutOwner != owner)) return kIOReturnBusy;
+    out.surface = directScanout.acquire(in.iosurface_id, frontSurface, out.token);
+    if (!out.surface) return kIOReturnNotReady;
+    directScanoutOwner = owner;
+    return kIOReturnSuccess;
+}
+
+IOReturn RedNaviProbe::finishDirectScanout(const IOUserClient *owner, const rn_uc_dcn_finish &in) {
+    if (!modeLock || in.reserved || in.ready > 1) return kIOReturnBadArgument;
+    RNLockGuard guard(modeLock);
+    if (!owner || owner != directScanoutOwner) return kIOReturnNotPermitted;
+    return directScanout.finish(in.surface, in.token, in.seed, in.ready != 0) ? kIOReturnSuccess : kIOReturnBadArgument;
+}
+
+IOReturn RedNaviProbe::presentDirectScanout(uint32_t id, uint32_t seed) {
+    if (!modeLock || !navi33Card || !liveScanoutEnabled || !navi33Scan.known) return kIOReturnUnsupported;
+    RNLockGuard guard(modeLock);
+    const uint32_t surface = directScanout.take(id, seed);
+    if (!surface || !directScanoutOwner || directFlipFailed) return kIOReturnNotReady;
+    if (presentNavi33(surface, true, false) == kScanOk) return kIOReturnSuccess;
+    directFlipFailed = true; // Do not allow recycling until DCN confirms surface 0.
+    return kIOReturnIOError;
+}
+
+IOReturn RedNaviProbe::restoreDirectScanout() {
+    if (!modeLock || !navi33Card) return kIOReturnUnsupported;
+    RNLockGuard guard(modeLock);
+    if (legacyScanoutOwner) return kIOReturnBusy;
+    if (!frontSurface && !directFlipFailed) return kIOReturnSuccess;
+    if (presentNavi33(0, true, false) != kScanRestored) return kIOReturnIOError;
+    directFlipFailed = false;
+    return kIOReturnSuccess;
+}
+
+void RedNaviProbe::closeScanout(const IOUserClient *owner) {
+    if (!modeLock) return;
+    if (navi33Card) {
+        RNLockGuard guard(modeLock);
+        if (owner == directScanoutOwner) {
+            if (frontSurface || directFlipFailed) directFlipFailed = presentNavi33(0, true, false) != kScanRestored;
+            directScanout.clear();
+            directScanoutOwner = nullptr;
+        } else if (owner == legacyScanoutOwner) {
+            if (frontSurface) directFlipFailed = presentNavi33(0, true, false) != kScanRestored;
+            legacyScanoutOwner = nullptr;
+        }
+        return;
+    }
+    bool restore = false;
+    {
+        RNLockGuard guard(modeLock);
+        restore = owner == legacyScanoutOwner && frontSurface != 0;
+    }
+    if (restore) present(owner, 0, false);
 }
 
 int RedNaviProbe::createScanoutBo(uint32_t surface) {
@@ -5365,12 +5447,8 @@ int RedNaviProbe::createScanoutBo(uint32_t surface) {
     // Either a surface of the mode that RedNaviFB owns, or the surface the display of this card scans out now (checkpoint 0.0.105).
     uint64_t off = 0, bytes = 0;
     IODeviceMemory *aperture = nullptr;
-    if (fbReady) {
-        bytes = (static_cast<uint64_t>(selPitch) * 4 * selMode.vactive + 4095) & ~4095ull;
-        if (surface >= scanoutSurfaces()) { liveBoReason = kLiveBoBadSurface; return -1; }
-        off = scanoutOff(surface);
-        aperture = navi33Card ? navi33Aperture : bar0Mem;
-    } else if (navi33Card && liveScanoutEnabled && liveSurface.valid) {
+    if (navi33Card) {
+        if (!liveScanoutEnabled || !liveSurface.valid) { liveBoReason = kLiveBoNotExposed; return -1; }
         // The live surface is the system's own: surface 0 is the one the display scans out, and the system draws into it.
         // Surfaces 1 and 2 are ours (checkpoint 0.0.107): a program renders into one of them and asks for it to be shown.
         if (surface == 0) {
@@ -5383,6 +5461,11 @@ int RedNaviProbe::createScanoutBo(uint32_t surface) {
             liveBoReason = kLiveBoBadSurface; return -1;
         }
         aperture = navi33Aperture;
+    } else if (fbReady) {
+        bytes = (static_cast<uint64_t>(selPitch) * 4 * selMode.vactive + 4095) & ~4095ull;
+        if (surface >= scanoutSurfaces()) { liveBoReason = kLiveBoBadSurface; return -1; }
+        off = scanoutOff(surface);
+        aperture = bar0Mem;
     } else {
         liveBoReason = kLiveBoNotExposed;
         return -1;
@@ -5424,6 +5507,8 @@ void RedNaviProbe::publishScanoutGeometry() {
     setProperty("fb-height", liveSurface.height, 32);
     setProperty("fb-pitch", liveSurface.pitchBytes, 32);
     setProperty("fb-scanout-phys", phys, 64);
+    if (liveScanoutEnabled && navi33Scan.known && navi33Scan.ownCount == 2)
+        setProperty("rednavi-dcn-direct-capable", kOSBooleanTrue);
     // The timing of the head, in the layout of struct rn_mode of RedNavi/edid.h: the accelerator reads it as raw bytes and
     // builds the detailed timing the window server reads from it.
     rn_mode m {};

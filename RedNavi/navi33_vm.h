@@ -25,8 +25,8 @@
 //     doorbell) stays in the GART window and is fetched with VMID 0
 //     (mqd->cp_hqd_vmid = 0).
 //
-// The tables live in the range the VRAM ledger owns for them: a mebibyte
-// below the page table of the GART, above the console and inside the window
+// The tables live in the range the VRAM ledger owns for them, below the
+// page table of the GART, above the console and inside the window
 // the CPU reaches. They are written through the index and data registers of
 // the memory hub (rn_vram_wr32), which address any offset of the VRAM; that
 // path is proven on this card, the IP discovery table is read through it at
@@ -34,6 +34,7 @@
 #include <stdint.h>
 
 #include "navi33_vm_plan.h"
+#include "navi33_vram_ledger.h"
 
 namespace rn_navi33 { namespace vm {
 
@@ -48,12 +49,18 @@ constexpr unsigned kTablesPerVmid = 4u;
 // the process is gone (amdgpu_vm_ptb_alloc, amdgpu_vm_ptb_free). One
 // connection that maps 64 MB needs 32 page tables of 2 MB and the three
 // directories above them, so the pool has to hold more than the tables of one
-// connection: the mebibyte the ledger owns for the trees is 256 pages.
-constexpr uint32_t kPoolPages = 256u;
-constexpr uint64_t kPoolBytes = static_cast<uint64_t>(kPoolPages) * kPage;
+// connection.
+constexpr uint64_t kPoolBytes = vram_ledger::kVmTreeBytes;
+constexpr uint32_t kPoolPages = kPoolBytes / kPage;
+constexpr uint32_t kLeafEntries = 512;
+
+constexpr uint32_t leafRun(uint32_t first, uint32_t remaining) {
+    const uint32_t available = kLeafEntries - first;
+    return remaining < available ? remaining : available;
+}
 
 // The pool of the table pages is the range the VRAM ledger owns for the trees
-// of the user VMIDs: a mebibyte the ledger checked against the boot console.
+// of the user VMIDs, checked by the ledger against the boot console.
 // The caller passes the offset of that range and its size; the pool of every
 // VMID has to fit into it, and the offset has to be a page.
 constexpr bool poolFits(uint64_t ledgerOffset, uint64_t ledgerBytes) {
@@ -78,10 +85,22 @@ public:
         for (uint32_t p = 0; p < kPoolPages; p++) {
             if (owner_[p]) continue;
             owner_[p] = static_cast<uint8_t>(vmid + 1);
+            leafEntries_[p] = 0;
             *page = p;
             return true;
         }
         return false;
+    }
+    // The client rejects overlapping VA mappings. Only PTEs actually written
+    // by a mapping contribute to the leaf count, including partial mappings.
+    void addLeafEntries(uint32_t page, uint32_t entries) {
+        leafEntries_[page] += static_cast<uint16_t>(entries);
+    }
+    bool removeLeafEntries(uint32_t page, uint32_t entries) {
+        uint16_t &used = leafEntries_[page];
+        if (entries > used) return false;
+        used -= static_cast<uint16_t>(entries);
+        return used == 0;
     }
     // One page of the VMID goes back to the pool: the table it held is not
     // in the tree any more (checkpoint 0.0.100). Only the VMID that owns the
@@ -121,6 +140,7 @@ public:
     }
 private:
     uint8_t owner_[kPoolPages] {0};
+    uint16_t leafEntries_[kPoolPages] {0};
 };
 
 // The pages the planner takes: the four tables and the page the entry points

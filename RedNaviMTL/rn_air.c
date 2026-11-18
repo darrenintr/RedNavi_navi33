@@ -5,12 +5,15 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <errno.h>
+
+extern void rn_log(const char *fmt, ...);
 
 // The translator has two ways of giving a shader its textures. The ordinary one gives every texture its own descriptor in the set of its stage, which is what this plug-in
 // binds. The other one (the translator calls it bindless-all) puts the textures into a heap of 131072 slots in descriptor set 2 and lets the shader read the slot out of a
@@ -21,7 +24,6 @@
 
 typedef void (*free_fn)(void *, size_t);
 
-static void *g_lib;
 typedef int (*translate_stage_fn)(unsigned, const void *, size_t, const char *, rn_air_kernel_info *, uint32_t **, size_t *, char *, size_t);
 static translate_stage_fn g_translate;
 typedef int (*translate_fc_fn)(unsigned, const void *, size_t, const char *, const rn_air_const *, unsigned, rn_air_kernel_info *, uint32_t **, size_t *, char *, size_t);
@@ -29,40 +31,101 @@ static translate_fc_fn g_translate_fc;
 static free_fn g_free;
 
 static int tools_ok(const char *dir);
+static const char *cache_dir(void);
 
-static int load(const char *dir, char *err, size_t errlen) {
+static int cache_only_process(void) {
+    return !strcmp(getprogname(), "WindowServer") || getenv("RN_AIR_CACHE_ONLY") != NULL;
+}
+
+static int load_translator(const char *dir, char *err, size_t errlen) {
     if (g_translate) return 0;
     if (!dir) dir = rn_vk_dir();
+    if (!dir) { snprintf(err, errlen, "no AIR translator directory"); return 1; }
+    const int cache_only = cache_only_process();
     char path[1024];
     snprintf(path, sizeof(path), "%s/librn_air2spirv.dylib", dir);
     // The translator runs llvm-dis and spirv-val from DIR; they find their libraries (libLLVM, libSPIRV-Tools) there only through the library path, which a child process takes from the
     // environment (inside a process that did not start with it, such as WindowServer, it is only for the children).
-    {
+    if (!cache_only) {
         const char *old = getenv("DYLD_LIBRARY_PATH");
         char lp[2048];
         snprintf(lp, sizeof(lp), "%s%s%s", dir, old && *old ? ":" : "", old && *old ? old : "");
         setenv("DYLD_LIBRARY_PATH", lp, 1);
     }
-    g_lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (!g_lib) { snprintf(err, errlen, "no AIR translator: %s", dlerror()); return 1; }
-    // tools next to the library, if any
-    static const char *const tools[][2] = {{"METAL2VULKAN_LLVM_DIS", "llvm-dis"}, {"METAL2VULKAN_SPIRV_VAL", "spirv-val"}};
-    for (unsigned i = 0; i < 2; i++) {
-        char tp[1024];
-        snprintf(tp, sizeof(tp), "%s/%s", dir, tools[i][1]);
-        // The tool is named by its path, so that it is found whatever the PATH of the process is. The check is stat and not access(X_OK): the sandbox of the window server
-        // refuses the execute permission of any file but the few it lets run, so access() says no even for a file that is there.
-        struct stat tst;
-        if (!getenv(tools[i][0]) && stat(tp, &tst) == 0) setenv(tools[i][0], tp, 0);
+    void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!lib) { snprintf(err, errlen, "no AIR translator: %s", dlerror()); return 1; }
+    if (cache_only) {
+        if (!dlsym(lib, "rn_air_cache_only_supported")) {
+            snprintf(err, errlen, "the AIR translator does not support cached-text-only input");
+            dlclose(lib);
+            return 1;
+        }
+        setenv("RN_AIR_CACHE_ONLY", "1", 1);
+        setenv("METAL2VULKAN_NO_VALIDATE", "1", 1);
+    } else {
+        static const char *const tools[][2] = {{"METAL2VULKAN_LLVM_DIS", "llvm-dis"}, {"METAL2VULKAN_SPIRV_VAL", "spirv-val"}};
+        for (unsigned i = 0; i < 2; i++) {
+            char tp[1024];
+            snprintf(tp, sizeof(tp), "%s/%s", dir, tools[i][1]);
+            struct stat tst;
+            if (!getenv(tools[i][0]) && stat(tp, &tst) == 0) setenv(tools[i][0], tp, 0);
+        }
+        if (!tools_ok(dir)) setenv("METAL2VULKAN_NO_VALIDATE", "1", 0);
     }
-    // The translator runs the two tools as child processes. A process that may not run them (the sandbox of the window server allows process-exec only for loginwindow and
-    // LockScreen) gets no verdict on the modules the translator makes, so the validator is turned off here: the Vulkan driver that runs the module still checks it.
-    if (!tools_ok(dir)) setenv("METAL2VULKAN_NO_VALIDATE", "1", 0);
-    g_translate = (translate_stage_fn)dlsym(g_lib, "rn_air_translate_stage");
-    g_translate_fc = (translate_fc_fn)dlsym(g_lib, "rn_air_translate_stage_fc");
-    g_free = (free_fn)dlsym(g_lib, "rn_air_free");
-    if (!g_translate || !g_free) { snprintf(err, errlen, "%s does not export rn_air_translate_stage and rn_air_free", path); g_translate = NULL; return 1; }
+    translate_stage_fn translate = (translate_stage_fn)dlsym(lib, "rn_air_translate_stage");
+    free_fn release = (free_fn)dlsym(lib, "rn_air_free");
+    if (!translate || !release) {
+        snprintf(err, errlen, "%s does not export rn_air_translate_stage and rn_air_free", path);
+        dlclose(lib);
+        return 1;
+    }
+    // Set translator options before publishing the entry points to other
+    // threads. Every translation uses ordinary stage-local descriptors.
+    setenv("NVMTL_NO_BINDLESS_ALL", "1", 1);
+    const char *cdir = cache_dir();
+    if (cdir && !getenv("RN_AIR_LL_DIR")) {
+        char ll_dir[1200];
+        snprintf(ll_dir, sizeof(ll_dir), "%s/ll", cdir);
+        setenv("RN_AIR_LL_DIR", ll_dir, 0);
+    }
+    g_translate = translate;
+    g_translate_fc = (translate_fc_fn)dlsym(lib, "rn_air_translate_stage_fc");
+    g_free = release;
     return 0;
+}
+
+static int load(const char *dir, char *err, size_t errlen) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&mu);
+    const int rc = load_translator(dir, err, errlen);
+    pthread_mutex_unlock(&mu);
+    return rc;
+}
+
+// Record the costly system compositor variants during a direct-display
+// trial so they can be prewarmed outside WindowServer on the next run.
+static void log_compositor_specialization(const char *entry, const rn_air_const *consts, unsigned count) {
+    if (!count || strcmp(entry, "fixed_frag_lpf_cpf") || strcmp(getprogname(), "WindowServer") ||
+        access("/Users/Shared/rednavi-dcn-direct", F_OK) != 0) return;
+    char values[768];
+    size_t used = 0;
+    for (unsigned i = 0; i < count; i++) {
+        const rn_air_const *c = &consts[i];
+        if (c->index < 0 || !c->size || c->size > 16 || !c->data) return;
+        int written = snprintf(values + used, sizeof(values) - used, "%s%d=", i ? "," : "", c->index);
+        if (written < 0 || (size_t)written + 2u * c->size >= sizeof(values) - used) return;
+        used += (size_t)written;
+        const uint8_t *data = c->data;
+        for (uint32_t byte = 0; byte < c->size; byte++) {
+            static const char hex[] = "0123456789abcdef";
+            values[used++] = hex[data[byte] >> 4];
+            values[used++] = hex[data[byte] & 15];
+        }
+    }
+    values[used] = '\0';
+    static atomic_uint logged;
+    if (atomic_fetch_add_explicit(&logged, 1, memory_order_relaxed) < 64)
+        rn_log("compositor AIR specialization %s %s", entry, values);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------- translation cache
@@ -145,6 +208,7 @@ static int cache_ready(void) {
 }
 
 static uint64_t lib_stamp;
+static pthread_mutex_t g_stamp_mu = PTHREAD_MUTEX_INITIALIZER;
 
 // The stamp of the translator library: the hash of its bytes. The time of the file is not enough: copying the same library into the bundle again changes the time and with it
 // every key of the cache, and then the window server misses every translation and has to make them itself, which it cannot (see the text cache below).
@@ -162,9 +226,12 @@ static uint64_t translator_stamp(const char *dir) {
 }
 
 static uint64_t cache_key(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts) {
+    pthread_mutex_lock(&g_stamp_mu);
     if (!lib_stamp) lib_stamp = translator_stamp(dir);
+    const uint64_t stamp = lib_stamp;
+    pthread_mutex_unlock(&g_stamp_mu);
     uint64_t h = 14695981039346656037ull;
-    h = fnv(h, &lib_stamp, sizeof(lib_stamp));
+    h = fnv(h, &stamp, sizeof(stamp));
     const uint64_t heap = RN_AIR_NO_BINDLESS_ALL;    // the mode of the translator is in the key: the modules of the two modes are not the same modules
     h = fnv(h, &heap, sizeof(heap));
     h = fnv(h, &stage, sizeof(stage));
@@ -182,11 +249,18 @@ static uint64_t cache_key(const char *dir, int stage, const void *bitcode, size_
 // Buffers handed out from the cache are malloc'd here, not by the translator: rn_air_free tells them apart.
 static void **g_cached; static size_t g_ncached, g_capcached;
 static pthread_mutex_t g_cmu = PTHREAD_MUTEX_INITIALIZER;
-static void remember(void *p) {
+static int remember(void *p) {
     pthread_mutex_lock(&g_cmu);
-    if (g_ncached == g_capcached) { g_capcached = g_capcached ? g_capcached * 2 : 64; g_cached = realloc(g_cached, g_capcached * sizeof(void *)); }
+    if (g_ncached == g_capcached) {
+        const size_t cap = g_capcached ? g_capcached * 2 : 64;
+        void **cached = realloc(g_cached, cap * sizeof(void *));
+        if (!cached) { pthread_mutex_unlock(&g_cmu); return 0; }
+        g_cached = cached;
+        g_capcached = cap;
+    }
     g_cached[g_ncached++] = p;
     pthread_mutex_unlock(&g_cmu);
+    return 1;
 }
 static int forget(void *p) {
     int found = 0;
@@ -194,6 +268,88 @@ static int forget(void *p) {
     for (size_t i = 0; i < g_ncached; i++) if (g_cached[i] == p) { g_cached[i] = g_cached[--g_ncached]; found = 1; break; }
     pthread_mutex_unlock(&g_cmu);
     return found;
+}
+
+// WindowServer can read the shared cache but cannot add new specializations
+// to it. Keep a bounded cache of successful translations in the process.
+#define RN_MEMORY_CACHE_SLOTS 128
+#define RN_MEMORY_CACHE_BYTES (16u << 20)
+typedef struct {
+    uint64_t key, last;
+    size_t bytes;
+    uint32_t *words;
+    rn_air_kernel_info info;
+} rn_memory_entry;
+static rn_memory_entry g_memory_cache[RN_MEMORY_CACHE_SLOTS];
+static size_t g_memory_bytes;
+static uint64_t g_memory_clock;
+static pthread_mutex_t g_memory_mu = PTHREAD_MUTEX_INITIALIZER;
+
+// Concurrent requests for one specialization share its completed cache
+// entry. Other keys can compile on separate threads.
+static pthread_mutex_t g_compile_mu[] = {
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+};
+
+static int memory_cache_load(uint64_t key, rn_air_kernel_info *info, uint32_t **spirv, size_t *bytes) {
+    int ok = 0;
+    pthread_mutex_lock(&g_memory_mu);
+    for (unsigned i = 0; i < RN_MEMORY_CACHE_SLOTS; i++) {
+        rn_memory_entry *entry = &g_memory_cache[i];
+        if (!entry->words || entry->key != key) continue;
+        uint32_t *copy = malloc(entry->bytes);
+        if (copy && remember(copy)) {
+            memcpy(copy, entry->words, entry->bytes);
+            *spirv = copy;
+            *bytes = entry->bytes;
+            *info = entry->info;
+            entry->last = ++g_memory_clock;
+            ok = 1;
+        } else free(copy);
+        break;
+    }
+    pthread_mutex_unlock(&g_memory_mu);
+    return ok;
+}
+
+static void memory_cache_store(uint64_t key, const rn_air_kernel_info *info, const uint32_t *spirv, size_t bytes) {
+    if (!bytes || bytes > RN_MEMORY_CACHE_BYTES) return;
+    uint32_t *copy = malloc(bytes);
+    if (!copy) return;
+    memcpy(copy, spirv, bytes);
+    pthread_mutex_lock(&g_memory_mu);
+    rn_memory_entry *slot = NULL;
+    for (unsigned i = 0; i < RN_MEMORY_CACHE_SLOTS; i++) {
+        rn_memory_entry *entry = &g_memory_cache[i];
+        if (!entry->words) slot = entry;
+        else if (entry->key == key) {
+            entry->last = ++g_memory_clock;
+            pthread_mutex_unlock(&g_memory_mu);
+            free(copy);
+            return;
+        }
+    }
+    while (!slot || g_memory_bytes + bytes > RN_MEMORY_CACHE_BYTES) {
+        rn_memory_entry *oldest = NULL;
+        for (unsigned i = 0; i < RN_MEMORY_CACHE_SLOTS; i++) {
+            rn_memory_entry *entry = &g_memory_cache[i];
+            if (entry->words && (!oldest || entry->last < oldest->last)) oldest = entry;
+        }
+        g_memory_bytes -= oldest->bytes;
+        free(oldest->words);
+        oldest->words = NULL;
+        slot = oldest;
+    }
+    *slot = (rn_memory_entry){key, ++g_memory_clock, bytes, copy, *info};
+    g_memory_bytes += bytes;
+    pthread_mutex_unlock(&g_memory_mu);
 }
 
 static int cache_load(const char *cdir, uint64_t key, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes) {
@@ -209,8 +365,7 @@ static int cache_load(const char *cdir, uint64_t key, rn_air_kernel_info *info, 
         if (buf && read(fd, info, sizeof(*info)) == (ssize_t)sizeof(*info) && read(fd, buf, h.spirv_bytes) == (ssize_t)h.spirv_bytes && buf[0] == 0x07230203u) ok = 1;
     }
     close(fd);
-    if (!ok) { free(buf); return 0; }
-    remember(buf);
+    if (!ok || !remember(buf)) { free(buf); return 0; }
     *spirv = buf; *spirv_bytes = h.spirv_bytes;
     return 1;
 }
@@ -232,6 +387,7 @@ static void cache_store(const char *cdir, uint64_t key, const rn_air_kernel_info
 // cannot translate anything must not get a device: a device whose every pipeline fails draws nothing, which is a black screen instead of the software path. The tools are
 // tried once here, in a child, and the answer is kept. A process that cannot run them may still use the translations of the shared cache, when the cache says it is complete.
 static int tools_ok(const char *dir) {
+    if (cache_only_process()) return 0;
     static int state;                              // 0 not tried, 1 usable, -1 not
     if (state) return state == 1;
     char path[1024];
@@ -285,25 +441,35 @@ int rn_air_translate_stage(const char *dir, int stage, const void *bitcode, size
 
 int rn_air_translate_stage_fc(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
     if (load(dir, err, errlen)) return 1;
-    // The heap of the translator is off (see RN_AIR_NO_BINDLESS_ALL): the textures of the module come back as the plain descriptors of the set of the stage.
-    setenv("NVMTL_NO_BINDLESS_ALL", "1", 1);
     if (nconsts && !g_translate_fc) { snprintf(err, errlen, "the AIR translator library has no rn_air_translate_stage_fc (function constants)"); return 1; }
     const char *cdir = cache_dir();
-    // The text of the functions (the bitcode of llvm-dis) may be cached by another process: a process that may not run the tools (the window server) needs it, because the
-    // specialisation of a function and its lowering to SPIR-V are done in that process itself.
-    if (cdir && !getenv("RN_AIR_LL_DIR")) {
-        char ll_dir[1200];
-        snprintf(ll_dir, sizeof(ll_dir), "%s/ll", cdir);
-        setenv("RN_AIR_LL_DIR", ll_dir, 0);
-    }
+    const int use_memory_cache = !getenv("RN_AIR_NO_CACHE") && !getenv("RN_AIR_NO_MEMORY_CACHE");
     uint64_t key = 0;
-    if (cdir) {
+    if (use_memory_cache || cdir) {
         key = cache_key(dir, stage, bitcode, bytes, entry, consts, nconsts);
-        if (cache_load(cdir, key, info, spirv, spirv_bytes)) return 0;
+        if (use_memory_cache && memory_cache_load(key, info, spirv, spirv_bytes)) return 0;
+        if (cdir && cache_load(cdir, key, info, spirv, spirv_bytes)) {
+            if (use_memory_cache) memory_cache_store(key, info, *spirv, *spirv_bytes);
+            return 0;
+        }
     }
+    pthread_mutex_t *flight = NULL;
+    if (use_memory_cache) {
+        flight = &g_compile_mu[key % (sizeof(g_compile_mu) / sizeof(g_compile_mu[0]))];
+        pthread_mutex_lock(flight);
+        if (memory_cache_load(key, info, spirv, spirv_bytes)) {
+            pthread_mutex_unlock(flight);
+            return 0;
+        }
+    }
+    log_compositor_specialization(entry, consts, nconsts);
     const int rc = nconsts ? g_translate_fc((unsigned)stage, bitcode, bytes, entry, consts, nconsts, info, spirv, spirv_bytes, err, errlen)
                            : g_translate((unsigned)stage, bitcode, bytes, entry, info, spirv, spirv_bytes, err, errlen);
-    if (!rc && cdir) cache_store(cdir, key, info, *spirv, *spirv_bytes);
+    if (!rc) {
+        if (use_memory_cache) memory_cache_store(key, info, *spirv, *spirv_bytes);
+        if (cdir && !cache_only_process()) cache_store(cdir, key, info, *spirv, *spirv_bytes);
+    }
+    if (flight) pthread_mutex_unlock(flight);
     return rc;
 }
 

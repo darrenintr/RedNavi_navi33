@@ -12,6 +12,7 @@ extern "C" {
 typedef struct rn_vk rn_vk;
 typedef struct rn_vk_buffer rn_vk_buffer;
 typedef struct rn_vk_compute rn_vk_compute;
+typedef struct rn_vk_heap rn_vk_heap;
 
 // dir: the directory with libvulkan_radeon.dylib (NULL: $RN_VK_DIR, else /Library/Application Support/RedNavi/vk). err receives a one-line reason on failure.
 rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen);
@@ -28,26 +29,61 @@ rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes);
 void *rn_vk_buffer_contents(rn_vk_buffer *b);
 size_t rn_vk_buffer_length(const rn_vk_buffer *b);
 void rn_vk_buffer_destroy(rn_vk *vk, rn_vk_buffer *b);
+typedef struct { uint64_t size, alignment; } rn_vk_size_alignment;
+rn_vk_heap *rn_vk_heap_create(rn_vk *vk, uint64_t bytes, int device_local);
+void rn_vk_heap_destroy(rn_vk *vk, rn_vk_heap *heap);
+uint64_t rn_vk_heap_size(const rn_vk_heap *heap);
+uint64_t rn_vk_heap_used(rn_vk_heap *heap);
+uint64_t rn_vk_heap_available(rn_vk_heap *heap, uint64_t alignment);
+rn_vk_size_alignment rn_vk_heap_buffer_requirements(rn_vk *vk, size_t bytes);
+// UINT64_MAX selects the first available offset.
+rn_vk_buffer *rn_vk_heap_buffer_create(rn_vk *vk, rn_vk_heap *heap, size_t bytes, uint64_t offset);
+uint64_t rn_vk_buffer_heap_offset(const rn_vk_buffer *buffer);
+int rn_vk_buffer_make_aliasable(rn_vk_buffer *buffer);
 // Small scratch buffers for setBytes. Release only after completion, and overwrite
 // the whole buffer before use. The buffer length is the requested size.
 rn_vk_buffer *rn_vk_upload_acquire(rn_vk *vk, size_t bytes);
 void rn_vk_upload_release(rn_vk *vk, rn_vk_buffer *buffer);
 
-// Images. A 2D, single-level image in RADV memory with a host copy ("staging") next to it, kept in step at the borders of a dispatch: what the host wrote (rn_vk_image_host_wrote)
-// is copied in before the dispatch that uses the image, and an image bound as a storage image is copied back after it, so the host copy is current once the dispatch has returned.
-// This is the first version of Metal textures (docs/M6_METAL_ON_RADV.md): an IOSurface or any host memory cannot be imported by RADV yet (the kext has no userptr).
+// Images reside in RADV memory. CPU access uses staging when the layout supports it.
+// The render batch and compute dispatcher synchronize staging before returning.
 typedef struct rn_vk_image rn_vk_image;
 typedef struct rn_vk_sampler rn_vk_sampler;
-enum { RN_VK_RGBA8 = 1, RN_VK_BGRA8, RN_VK_R8, RN_VK_RG8, RN_VK_R16F, RN_VK_RGBA16F, RN_VK_R32F, RN_VK_RG32F, RN_VK_RGBA32F, RN_VK_R32U, RN_VK_R32I, RN_VK_RGBA8U, RN_VK_RGBA8_SRGB, RN_VK_BGRA8_SRGB, RN_VK_RGB10A2, RN_VK_BGR10A2, RN_VK_RG16F, RN_VK_R16, RN_VK_RG16, RN_VK_RGBA16, RN_VK_A8 };
+enum { RN_VK_RGBA8 = 1, RN_VK_BGRA8, RN_VK_R8, RN_VK_RG8, RN_VK_R16F, RN_VK_RGBA16F, RN_VK_R32F, RN_VK_RG32F, RN_VK_RGBA32F, RN_VK_R32U, RN_VK_R32I, RN_VK_RGBA8U, RN_VK_RGBA8_SRGB, RN_VK_BGRA8_SRGB, RN_VK_RGB10A2, RN_VK_BGR10A2, RN_VK_RG16F, RN_VK_R16, RN_VK_RG16, RN_VK_RGBA16, RN_VK_A8, RN_VK_DEPTH16, RN_VK_DEPTH32, RN_VK_STENCIL8, RN_VK_DEPTH32_STENCIL8 };
 unsigned rn_vk_format_texel_bytes(int format);                      // 0: unknown format
 rn_vk_image *rn_vk_image_create(rn_vk *vk, int format, uint32_t width, uint32_t height);   // NULL: format not supported by the card or no memory
 rn_vk_image *rn_vk_image_create3d(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t depth);   // depth > 1: a 3D image (sampled only); staging is depth slices of width * height texels
+int rn_vk_supports_sample_count(rn_vk *vk, uint32_t samples);
+rn_vk_image *rn_vk_image_create_samples(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t depth, uint32_t samples);
+typedef enum { RN_IMAGE_2D, RN_IMAGE_2D_ARRAY, RN_IMAGE_3D, RN_IMAGE_CUBE, RN_IMAGE_CUBE_ARRAY } rn_vk_image_type;
+rn_vk_image *rn_vk_image_create_layout(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t depth,
+    uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type type);
+rn_vk_image *rn_vk_image_create_surface(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t surface_id);
+int rn_vk_image_ensure_staging(rn_vk *vk, rn_vk_image *image);
+// The host copy of a surface image holds the content of that surface as of the last sync: a surface that did not change is neither copied nor uploaded.
+int rn_vk_image_mirror_valid(const rn_vk_image *img);
+void rn_vk_image_set_mirror_valid(rn_vk_image *img, int valid);
+rn_vk_size_alignment rn_vk_heap_image_requirements(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t depth,
+    uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type type);
+rn_vk_image *rn_vk_heap_image_create(rn_vk *vk, rn_vk_heap *heap, uint64_t offset, int format,
+    uint32_t width, uint32_t height, uint32_t depth, uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type type);
+uint64_t rn_vk_image_heap_offset(const rn_vk_image *image);
+int rn_vk_image_make_aliasable(rn_vk_image *image);
 void *rn_vk_image_staging(rn_vk_image *img);                        // width * height texels, rows packed (width * texel bytes)
+void *rn_vk_image_subresource(rn_vk_image *img, uint32_t level, uint32_t layer, uint32_t extent[3]);
+void rn_vk_image_defer_readback(rn_vk_image *img, int enabled);
+int rn_vk_image_sync_to_host(rn_vk *vk, rn_vk_image *img);
 void rn_vk_image_host_wrote(rn_vk_image *img);
 // A view with another format of the same texel size (RN_VK_* as in rn_vk_image_create), components swizzled by VkComponentSwizzle values (NULL: as they are). It shares the image, its
 // memory and its host copy with `base`, which must outlive it; destroy it with rn_vk_image_destroy. NULL: sizes differ or the card cannot sample that format.
-rn_vk_image *rn_vk_image_view(rn_vk *vk, rn_vk_image *base, int format, const unsigned swizzle[4]);
+rn_vk_image *rn_vk_image_view_range(rn_vk *vk, rn_vk_image *image, int format, const unsigned swizzle[4],
+    uint32_t level, uint32_t levels, uint32_t layer, uint32_t layers, rn_vk_image_type type);
+int rn_vk_generate_mipmaps(rn_vk *vk, rn_vk_image *image);
 void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *img);
+// Copy a rendered BGRA image to the reserved VRAM scanout slot on the GPU.
+// Returns success only after the GPU completed the transfer. The caller owns
+// the slot until release or presentation.
+int rn_vk_scanout_copy(rn_vk *vk, rn_vk_image *img, uint32_t surface);
 
 // Sampler state as the translator reports it for a sampler written in the shader (RedNaviMTL/rn_air.h) and as MTLSamplerDescriptor has it.
 typedef struct {
@@ -80,6 +116,8 @@ typedef struct { rn_vk_buffer *buffer; uint64_t offset; rn_vk_image *image; rn_v
 // groups: threadgroups per grid; local: threads per threadgroup (used with specialize_local_size, else ignored; NULL: 1,1,1). Vulkan wants a buffer offset to be a multiple of
 // rn_vk_storage_offset_alignment(); a binding that is not is refused (return 4). Return 6: a resource is missing or of the wrong kind.
 int rn_vk_dispatch(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, const void *push, const uint32_t groups[3], const uint32_t local[3]);
+int rn_vk_dispatch_indirect(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, const void *push,
+    const uint32_t local[3], const rn_vk_buffer *indirect, uint64_t offset);
 // For specialize_local_size 2: a grid of `threads` threads in threadgroups of `tpt`, any size (the edges get smaller threadgroups, as with Metal's dispatchThreads:).
 // Returns what rn_vk_dispatch returns.
 int rn_vk_dispatch_threads(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, const uint32_t threads[3], const uint32_t tpt[3]);
@@ -94,6 +132,8 @@ typedef struct { int enabled; unsigned src_rgb, dst_rgb, op_rgb, src_a, dst_a, o
 typedef struct { unsigned location, binding, format, offset; } rn_vk_vattr;
 typedef struct { unsigned binding, stride, per_instance; } rn_vk_vlayout;
 typedef struct { rn_vk_buffer *buffer; uint64_t offset; } rn_vk_vbuf;
+typedef struct { uint32_t compare, fail, depth_fail, pass, read_mask, write_mask; } rn_vk_stencil_state;
+typedef struct { uint32_t depth_compare, depth_write, stencil_test; rn_vk_stencil_state front, back; } rn_vk_depth_state;
 typedef struct {
     const uint32_t *vs; size_t vs_bytes;
     const uint32_t *fs; size_t fs_bytes;
@@ -103,6 +143,9 @@ typedef struct {
     unsigned topology;                                 // 0 points, 1 lines, 2 line strip, 3 triangles, 4 triangle strip
     unsigned cull_mode;                                // VkCullModeFlags: 0 none, 1 front, 2 back
     int front_clockwise;                               // front-facing triangles wind clockwise on the screen (Metal's default)
+    unsigned samples;
+    int depth_stencil_format;
+    rn_vk_depth_state depth;
     rn_vk_blend blend[8];                              // per colour attachment; write_mask is Vulkan's (R 1, G 2, B 4, A 8): 15 writes all
     unsigned nvattr; const rn_vk_vattr *vattrs;        // vertex input of [[stage_in]] functions, locations as the shader declares them
     unsigned nvlayout; const rn_vk_vlayout *vlayouts;
@@ -110,7 +153,8 @@ typedef struct {
 rn_vk_render *rn_vk_render_create(rn_vk *vk, const rn_vk_render_desc *d);   // NULL: RADV refused it
 void rn_vk_render_destroy(rn_vk *vk, rn_vk_render *r);
 
-typedef struct { rn_vk_image *image; int clear; float color[4]; int discard; } rn_vk_target;   // clear: 1 clears to color first, else the contents are loaded; discard: the host copy is not updated afterwards (store action don't care)
+typedef struct { rn_vk_image *image; int clear; float color[4]; int discard; rn_vk_image *resolve; } rn_vk_target;
+typedef struct { rn_vk_image *image; int clear_depth, clear_stencil; float depth; uint32_t stencil; int discard; } rn_vk_depth_target;
 typedef struct {
     rn_vk_render *pipe;
     const rn_vk_arg *vargs, *fargs;                    // one per binding of the vertex and fragment module
@@ -119,17 +163,30 @@ typedef struct {
     uint32_t first_vertex, vertex_count, instance_count, first_instance;
     const rn_vk_vbuf *vbufs;                           // 16 entries, by vertex buffer binding (used for the bindings the pipeline declares)
     int has_blend_color; float blend_color[4];
+    int barrier_before;
+    float depth_bias[3];                               // constant, slope, clamp
     rn_vk_buffer *index_buffer; uint64_t index_offset; int index32; int32_t base_vertex;   // indexed draw: vertex_count is the index count
+    uint32_t stencil_ref[2];
+    rn_vk_buffer *indirect_buffer;
+    uint64_t indirect_offset;
 } rn_vk_draw;
-// One render pass over the targets with the draws in order (no draws: only the clears are done), submitted and waited for (0 on success; 5 pipeline not usable with these targets, 6 a resource is missing, 4 a buffer
-// offset is wrong). The targets' host copies are current afterwards.
 // Consecutive passes in one Metal command buffer share one Vulkan submission.
-// Finish the batch before CPU access, a compute dispatch, or an event.
+// Keep the referenced GPU resources alive through finish, which submits and
+// waits for the host copies before CPU access, a compute dispatch, or an event.
 enum { RN_VK_RENDER_BATCH_LIMIT = 8 };
 typedef struct rn_vk_render_batch rn_vk_render_batch;
+int rn_vk_render_batch_writes_image(const rn_vk_render_batch *batch, const rn_vk_image *image);
+// Records a copy after the batch's final use of an image it wrote.
+// The caller may publish the reserved scanout slot after finish succeeds.
+int rn_vk_render_batch_scanout(rn_vk_render_batch *batch, rn_vk_image *image, uint32_t surface);
 rn_vk_render_batch *rn_vk_render_batch_begin(rn_vk *vk);
+// Records one pass, or only its clears when there are no draws.
+// 0: success, 4: invalid buffer offset, 5: incompatible pipeline, 6: missing resource.
 int rn_vk_render_pass(rn_vk_render_batch *batch, const rn_vk_target *targets, unsigned ntargets, const rn_vk_draw *draws, unsigned ndraws);
+int rn_vk_render_pass_attachments(rn_vk_render_batch *batch, const rn_vk_target *targets, unsigned ntargets,
+    const rn_vk_depth_target *depth, const rn_vk_draw *draws, unsigned ndraws);
 int rn_vk_render_batch_finish(rn_vk_render_batch *batch);
+int rn_vk_resource_barrier(rn_vk *vk);
 
 // The test of tools/mtl_init_harness: the compute shader of mesa-bridge/test/vk_dispatch.comp (v[i] = i * 3 + 7, 64 invocations per group). Prints to stderr, returns 0 when every value is right.
 int rn_vk_selftest(const char *dir);

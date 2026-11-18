@@ -23,6 +23,7 @@ static int compare_seconds(const void *a, const void *b) {
 static int benchmark_compositor(CARenderer *renderer, CALayer *root, CALayer *moving,
                                 id<MTLCommandQueue> queue, IOSurfaceRef surface, unsigned frames) {
     const unsigned warmup = 12;
+    const size_t width = IOSurfaceGetWidth(surface), height = IOSurfaceGetHeight(surface);
     double *seconds = calloc(frames, sizeof(*seconds));
     if (!seconds) return 7;
     double total = 0;
@@ -35,7 +36,7 @@ static int benchmark_compositor(CARenderer *renderer, CALayer *root, CALayer *mo
         CGColorRef colour = CGColorCreateGenericRGB(bright ? 0.8 : 0.2, 0.05, 0.05, 1);
         root.backgroundColor = colour;
         CGColorRelease(colour);
-        moving.position = CGPointMake(560 + frame % 50, 780);
+        moving.position = CGPointMake((560 + frame % 50) * (width / 1920.0), 780 * (height / 1080.0));
         [CATransaction commit];
         [CATransaction flush];
         [renderer beginFrameAtTime:start timeStamp:NULL];
@@ -48,8 +49,15 @@ static int benchmark_compositor(CARenderer *renderer, CALayer *root, CALayer *mo
         if (done.status != MTLCommandBufferStatusCompleted || IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
             invalid++;
         } else {
-            const uint8_t *pixel = IOSurfaceGetBaseAddress(surface);
-            if (!pixel || (bright ? pixel[2] < 160 : pixel[2] < 30 || pixel[2] >= 120) || pixel[3] != 255) invalid++;
+            const uint8_t *base = IOSurfaceGetBaseAddress(surface);
+            const size_t pitch = IOSurfaceGetBytesPerRow(surface);
+            const size_t corners[] = {0, 4 * (width - 1), (height - 1) * pitch, (height - 1) * pitch + 4 * (width - 1)};
+            BOOL good = base != NULL;
+            for (unsigned i = 0; good && i < sizeof(corners) / sizeof(*corners); i++) {
+                const uint8_t *pixel = base + corners[i];
+                good = (bright ? pixel[2] >= 160 : pixel[2] >= 30 && pixel[2] < 120) && pixel[3] == 255;
+            }
+            if (!good) invalid++;
             IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
         }
         const double elapsed = CACurrentMediaTime() - start;
@@ -60,8 +68,11 @@ static int benchmark_compositor(CARenderer *renderer, CALayer *root, CALayer *mo
         misses100 += elapsed > 1.0 / 100.0;
     }
     qsort(seconds, frames, sizeof(*seconds), compare_seconds);
-    printf("1080p offscreen IOSurface: %u measured, %u invalid (including warmup), %.2f fps, mean %.2f ms, p95 %.2f ms, max %.2f ms, over 60/100 fps budget %u/%u\n",
-           frames, invalid, frames / total, 1000 * total / frames, 1000 * seconds[(frames * 95 + 99) / 100 - 1],
+    char size[32];
+    if (width == 1920 && height == 1080) strlcpy(size, "1080p", sizeof(size));
+    else snprintf(size, sizeof(size), "%zux%zu", width, height);
+    printf("%s offscreen IOSurface: %u measured, %u invalid (including warmup), %.2f fps, mean %.2f ms, p95 %.2f ms, max %.2f ms, over 60/100 fps budget %u/%u\n",
+           size, frames, invalid, frames / total, 1000 * total / frames, 1000 * seconds[(frames * 95 + 99) / 100 - 1],
            1000 * seconds[frames - 1], misses60, misses100);
     free(seconds);
     return invalid ? 1 : 0;
@@ -218,7 +229,15 @@ int main(int argc, char **argv) {
             if (!n || n > 10000 || *end) { fputs("RN_COMPOSITE_FRAMES must be 1–10000\n", stderr); return 2; }
             perfFrames = (unsigned)n;
         }
-        const int W = perfFrames ? 1920 : 256, H = perfFrames ? 1080 : 256;
+        unsigned W = perfFrames ? 1920 : 256, H = perfFrames ? 1080 : 256;
+        const char *resolution = getenv("RN_COMPOSITE_RESOLUTION");
+        if (resolution) {
+            char extra;
+            if (!perfFrames || sscanf(resolution, "%ux%u%c", &W, &H, &extra) != 2 || W < 320 || W > 3840 || H < 240 || H > 2160) {
+                fputs("RN_COMPOSITE_RESOLUTION must be WIDTHxHEIGHT within 320x240–3840x2160\n", stderr);
+                return 2;
+            }
+        }
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
         td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
         __attribute__((objc_precise_lifetime)) id surface = nil;
@@ -257,6 +276,20 @@ int main(int argc, char **argv) {
         im.frame = CGRectMake(150, 30, 64, 64);
         im.contents = (__bridge id)[img CGImageForProposedRect:NULL context:nil hints:nil];
         if (WANT('i')) [root addSublayer:im];
+        const char *assets = getenv("RN_COMPOSITE_ASSET_LAYERS");
+        if (assets) {
+            char *end = NULL;
+            const unsigned long count = strtoul(assets, &end, 10);
+            if (!count || count > 64 || *end) return 2;
+            for (unsigned i = 0; i < count; i++) {
+                CALayer *copy = [CALayer layer];
+                copy.contents = im.contents;
+                copy.frame = CGRectMake(20 + (i % 8) * 27, 20 + (i / 8) * 25, 19 + i % 4, 17 + i % 5);
+                copy.opacity = 0.55f + (i % 4) * 0.14f;
+                copy.transform = CATransform3DMakeRotation((i % 5) * 0.07, 0, 0, 1);
+                [root addSublayer:copy];
+            }
+        }
         if (perfFrames) {
             const CGFloat sx = W / 256.0, sy = H / 256.0;
             for (CALayer *layer in root.sublayers) {

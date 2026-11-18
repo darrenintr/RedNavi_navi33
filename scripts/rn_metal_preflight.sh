@@ -1,0 +1,84 @@
+#!/bin/sh
+set -eu
+
+OUT=$(cd "${1:?usage: rn_metal_preflight.sh build-directory}" && pwd)
+BUNDLE=$OUT/Offscreen/RedNaviMTLDriver.bundle
+HARNESS=$OUT/mtl_init_harness
+PREFLIGHT=$OUT/metal-preflight
+INSTALLED=/Library/GPUBundles/RedNaviMTLDriver.bundle
+TRIAL_SCRIPT=$(dirname "$0")/rn_test_display.sh
+[ "$(/usr/bin/plutil -extract CFBundleIdentifier raw "$BUNDLE/Contents/Info.plist")" = org.rednavi.RedNaviMTLPreflight ]
+mkdir -p "$PREFLIGHT"
+rm -f "$PREFLIGHT/ready"
+LOGS=$(mktemp -d "$PREFLIGHT/run-$(date +%Y%m%d-%H%M%S).XXXXXX")
+boot=$(/usr/sbin/sysctl -n kern.bootsessionuuid)
+installed_manifest=$(/bin/sh "$TRIAL_SCRIPT" metal-manifest "$INSTALLED" 2>/dev/null) || installed_manifest=
+/usr/bin/kmutil showloaded >"$LOGS/loaded-drivers.txt" 2>&1 || true
+/usr/sbin/ioreg -rn RedNaviProbe -d1 -l -w0 | /usr/bin/grep '"navi33-vm"' >"$LOGS/vm-before.txt" || true
+export RN_METAL_COMPUTE=1
+export RN_VK_DIR="$BUNDLE/Contents/Resources/vk"
+status=0
+
+run() {
+    name=$1
+    shift
+    if /usr/bin/perl -e 'alarm 60; exec @ARGV or die $!' "$@" >"$LOGS/$name.log" 2>&1; then
+        echo "PASS $name"
+    else
+        echo "FAIL $name ($LOGS/$name.log)"
+        tail -8 "$LOGS/$name.log"
+        status=1
+    fi
+}
+
+run vulkan "$OUT/rn_mtl_selftest" "$RN_VK_DIR"
+run compute env RN_COMPUTE_TEST=1 "$HARNESS" "$BUNDLE"
+run blit env RN_BLIT_TEST=1 "$HARNESS" "$BUNDLE"
+run events env RN_EVENT_TEST=1 "$HARNESS" "$BUNDLE"
+run gpu-fences env RN_FENCE_TEST=1 "$HARNESS" "$BUNDLE"
+run external-buffer env RN_NOCOPY_TEST=1 "$HARNESS" "$BUNDLE"
+run texture-formats env RN_FORMAT_TEST=1 "$HARNESS" "$BUNDLE"
+run texture-subresources env RN_SUBRESOURCE_TEST=1 "$HARNESS" "$BUNDLE"
+run cube-textures env RN_CUBE_TEST=1 "$HARNESS" "$BUNDLE"
+run resource-heaps env RN_HEAP_TEST=1 "$HARNESS" "$BUNDLE"
+run asset-reuse env RN_ASSET_REUSE_TEST=1 "$HARNESS" "$BUNDLE"
+run frames-in-flight env RN_MTL_ASYNC_FRAMES=1 RN_FRAMES_IN_FLIGHT_TEST=1 "$HARNESS" "$BUNDLE"
+run texture-capabilities env RN_TEXTURE_CAPS_TEST=1 "$HARNESS" "$BUNDLE"
+run depth-stencil-msaa "$OUT/rn_mtl_attachments_test" "$RN_VK_DIR"
+run metal-attachments env RN_ATTACHMENTS_TEST=1 "$HARNESS" "$BUNDLE"
+run texture-pressure env RN_CAPTURE_PRESSURE_TEST=1 "$HARNESS" "$BUNDLE"
+for profile in mixed active resize; do
+    run "texture-pressure-$profile" env RN_CAPTURE_PRESSURE_TEST=1 RN_CAPTURE_PRESSURE_PROFILE="$profile" "$HARNESS" "$BUNDLE"
+done
+run compositor env RN_COMPOSITE_FRAMES=360 "$OUT/ca_renderer_test" "$BUNDLE" "$LOGS/compositor.png"
+run compositor-4k env RN_COMPOSITE_FRAMES=120 RN_COMPOSITE_RESOLUTION=3840x2160 "$OUT/ca_renderer_test" "$BUNDLE" "$LOGS/compositor-4k.png"
+run compositor-assets env RN_COMPOSITE_FRAMES=180 RN_COMPOSITE_RESOLUTION=2560x1080 RN_COMPOSITE_ASSET_LAYERS=40 \
+    "$OUT/ca_renderer_test" "$BUNDLE" "$LOGS/compositor-assets.png"
+/usr/bin/perl -e 'alarm 60; exec @ARGV or die $!' env RN_CAPTURE_PRESSURE_TEST=1 RN_CAPTURE_PRESSURE_PROFILE=active \
+    "$HARNESS" "$BUNDLE" >"$LOGS/texture-pressure-concurrent.log" 2>&1 &
+capture_pid=$!
+run compositor-concurrent env RN_COMPOSITE_FRAMES=240 RN_COMPOSITE_ASSET_LAYERS=16 \
+    "$OUT/ca_renderer_test" "$BUNDLE" "$LOGS/compositor-concurrent.png"
+if wait "$capture_pid"; then
+    echo 'PASS texture-pressure-concurrent'
+else
+    echo "FAIL texture-pressure-concurrent ($LOGS/texture-pressure-concurrent.log)"
+    tail -8 "$LOGS/texture-pressure-concurrent.log"
+    status=1
+fi
+/usr/sbin/ioreg -rn RedNaviProbe -d1 -l -w0 | /usr/bin/grep '"navi33-vm"' >"$LOGS/vm-after.txt" || true
+
+if [ "$status" = 0 ] && [ -n "$boot" ]; then
+    production_manifest=$(/bin/sh "$TRIAL_SCRIPT" metal-manifest "$OUT/RedNaviMTLDriver.bundle")
+    offscreen_manifest=$(/bin/sh "$TRIAL_SCRIPT" metal-manifest "$BUNDLE")
+    if [ "$production_manifest" = "$installed_manifest" ] &&
+        [ "$(printf '%s\n' "$production_manifest" | tail -n +2)" = "$(printf '%s\n' "$offscreen_manifest" | tail -n +2)" ]; then
+        printf '%s\n' "$boot" "$installed_manifest" >"$LOGS/ready"
+        mv "$LOGS/ready" "$PREFLIGHT/ready"
+    else
+        echo 'The installed Metal bundle or the offscreen libraries differ from the paired production build.'
+    fi
+fi
+
+echo "Offscreen logs are in $LOGS"
+exit "$status"

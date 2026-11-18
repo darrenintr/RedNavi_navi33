@@ -190,7 +190,16 @@ diag: $(DIAGKEXT)
 # not released, not injected by CI. Does NOT enable PSP/MES/Metal.
 # Runtime additionally requires rednavi_navi33_unsafe_p4=1 at boot.
 P4KEXT := $(OUT)/RedNaviNavi33P4.kext
-$(OUT)/navi33_p4_kern_probe.o: RedNavi/kern_probe.cpp $(wildcard RedNavi/*.h compat/include/*/*.h)
+P4_FLAGS := $(OUT)/.navi33-p4-flags
+.PHONY: force-navi33-p4-flags
+force-navi33-p4-flags:
+
+$(P4_FLAGS): force-navi33-p4-flags
+	@mkdir -p $(OUT)
+	@printf '%s\n' 'rlc=$(filter 1,$(NAVI33_RLC_AUTOLOAD_UNSAFE))' 'smu=$(filter 1,$(NAVI33_SMU_MAILBOX_UNSAFE))' > "$@.new"
+	@if cmp -s "$@.new" "$@"; then rm "$@.new"; else mv "$@.new" "$@"; fi
+
+$(OUT)/navi33_p4_kern_probe.o: RedNavi/kern_probe.cpp $(P4_FLAGS) $(wildcard RedNavi/*.h compat/include/*/*.h)
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) -DRN_ENABLE_NAVI33_UNSAFE_P4 -c $< -o $@
 
@@ -210,6 +219,11 @@ navi33-p4: $(P4KEXT)
 
 # The Metal plug-in stub (user space, docs/M6_ACCELERATOR_STUDY.md) and the program that makes Metal load it.
 MTLBUNDLE := $(OUT)/RedNaviMTLDriver.bundle
+MTL_TEST_FLAGS :=
+ifeq ($(RN_MTL_OFFSCREEN_TEST),1)
+MTLBUNDLE := $(OUT)/Offscreen/RedNaviMTLDriver.bundle
+MTL_TEST_FLAGS := -DRN_MTL_OFFSCREEN_TEST
+endif
 # The RADV ICD the plug-in opens is built with Mesa (mesa-bridge/README.md), not here. A copy of it goes into the bundle, because the window server may only map
 # executable code under /Library/GPUBundles (System/Library/Sandbox/Profiles/com.apple.WindowServer.sb): the shared folder /Library/Application Support is readable
 # but not mappable, so the plug-in found no RADV there and the window server got no Metal device at all.
@@ -219,10 +233,11 @@ RN_RADV_DYLIB ?= $(OUT)/vk/libvulkan_radeon.dylib
 RN_AIR_DIR ?= $(OUT)/vk
 RN_AIR_FILES := librn_air2spirv.dylib llvm-dis spirv-val libLLVM.dylib libSPIRV-Tools.dylib
 # The licence of the translator travels with it: the library is LGPL-3.0-or-later, and section 4 of that licence asks for the texts to be there (RedNaviMTL/licenses).
-$(MTLBUNDLE): RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c $(wildcard RedNaviMTL/*.h) $(wildcard RedNaviMTL/licenses/*.txt) RedNaviMTL/Info.plist
+$(MTLBUNDLE): RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c $(wildcard RedNaviMTL/*.h) RedNavi/rn_uapi.h $(wildcard RedNaviMTL/licenses/*.txt) RedNaviMTL/Info.plist
 	@mkdir -p $(MTLBUNDLE)/Contents/MacOS
-	clang -bundle -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -I/opt/local/include -Ibuild/toolchain/vulkan-headers/include -framework Foundation -framework Metal -framework IOKit RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c -framework IOSurface -framework ImageIO -framework CoreGraphics -o $(MTLBUNDLE)/Contents/MacOS/RedNaviMTLDriver
+	clang -bundle -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc $(MTL_TEST_FLAGS) -I/opt/local/include -Ibuild/toolchain/vulkan-headers/include -framework Foundation -framework Metal -framework IOKit RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c -framework IOSurface -framework ImageIO -framework CoreGraphics -o $(MTLBUNDLE)/Contents/MacOS/RedNaviMTLDriver
 	cp RedNaviMTL/Info.plist $(MTLBUNDLE)/Contents/Info.plist
+	@if [ "$(RN_MTL_OFFSCREEN_TEST)" = 1 ]; then plutil -replace CFBundleIdentifier -string org.rednavi.RedNaviMTLPreflight $(MTLBUNDLE)/Contents/Info.plist; fi
 	@if [ -f $(RN_RADV_DYLIB) ]; then mkdir -p $(MTLBUNDLE)/Contents/Resources/vk; cp $(RN_RADV_DYLIB) $(MTLBUNDLE)/Contents/Resources/vk/libvulkan_radeon.dylib; $(call SIGN,$(MTLBUNDLE)/Contents/Resources/vk/libvulkan_radeon.dylib); else echo "no RADV at $(RN_RADV_DYLIB): the bundle gets no ICD"; fi
 	@for f in $(RN_AIR_FILES); do if [ -f $(RN_AIR_DIR)/$$f ]; then cp $(RN_AIR_DIR)/$$f $(MTLBUNDLE)/Contents/Resources/vk/; $(call SIGN,$(MTLBUNDLE)/Contents/Resources/vk/$$f); echo "the bundle has $$f"; fi; done
 	@mkdir -p $(MTLBUNDLE)/Contents/Resources/licenses; cp RedNaviMTL/licenses/*.txt $(MTLBUNDLE)/Contents/Resources/licenses/; echo "the bundle has the licence of the translator"
@@ -233,6 +248,20 @@ $(MTLBUNDLE): RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c Red
 $(OUT)/mtl_probe: RedNaviMTL/mtl_probe.m
 	@mkdir -p $(OUT)
 	clang -arch x86_64 -mmacosx-version-min=12.0 -framework Metal -framework Foundation $< -o $@
+
+$(OUT)/ca_renderer_test: tools/ca_renderer_test.m
+	@mkdir -p $(OUT)
+	clang -O2 -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -framework Cocoa -framework Metal -framework QuartzCore -framework IOKit -framework IOSurface $< -o $@
+
+$(OUT)/mtl_init_harness: tools/mtl_init_harness.m mesa-bridge/test/vk_dispatch_spv.h mesa-bridge/test/vk_copy2_spv.h
+	@mkdir -p $(OUT)
+	clang -O2 -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -framework Foundation -framework Metal -framework IOKit -framework IOSurface $< -o $@
+
+.PHONY: test-metal-desktop
+test-metal-desktop:
+	$(MAKE) RN_MTL_OFFSCREEN_TEST=0 OUT="$(OUT)" "$(OUT)/RedNaviMTLDriver.bundle"
+	$(MAKE) RN_MTL_OFFSCREEN_TEST=1 OUT="$(OUT)" "$(OUT)/Offscreen/RedNaviMTLDriver.bundle" "$(OUT)/mtl_init_harness" "$(OUT)/ca_renderer_test" "$(OUT)/rn_mtl_selftest" "$(OUT)/rn_mtl_attachments_test"
+	/bin/sh scripts/rn_metal_preflight.sh "$(OUT)"
 
 # The Vulkan layer under the Metal plug-in, in a plain process: it needs neither Metal nor the accelerator kext, so it can be
 # checked on a machine where the accelerator cannot be deployed (docs/NAVI33_NATIVE_BOOT_LADDER.md, checkpoint 0.0.112).
@@ -257,6 +286,10 @@ $(OUT)/air_prewarm: tools/air_prewarm.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.
 $(OUT)/rn_mtl_selftest: tools/rn_mtl_selftest.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_vk.h mesa-bridge/test/vk_dispatch_spv.h
 	@mkdir -p $(OUT)
 	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/vulkan-headers-install/include -IRedNaviMTL -Imesa-bridge/test tools/rn_mtl_selftest.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c -o $@
+
+$(OUT)/rn_mtl_attachments_test: tools/rn_mtl_attachments_test.c tools/rn_mtl_layer_spv.h RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h mesa-bridge/test/vk_draw_spv.h
+	@mkdir -p $(OUT)
+	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/toolchain/vulkan-headers/include -IRedNaviMTL -Imesa-bridge/test tools/rn_mtl_attachments_test.c RedNaviMTL/rn_vk.c -o $@
 
 mtl: $(MTLBUNDLE) $(OUT)/mtl_probe $(OUT)/rn_mtl_selftest
 

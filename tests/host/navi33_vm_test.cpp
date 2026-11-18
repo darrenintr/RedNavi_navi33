@@ -19,11 +19,10 @@ using rn_navi33::vm_plan::slot;
 namespace {
 
 // The window the CPU reaches on this card is 256 MiB. The pool of the table
-// pages is the range the VRAM ledger owns for the trees of the user VMIDs: a
-// mebibyte below the page table of the GART, at 0x0FDFE000 on this card.
+// pages begins 4 MiB below the two probe pages under the GART table.
 constexpr uint64_t kVisible = 0x10000000ull;
-constexpr uint64_t kLedgerVmTrees = 0x0FDFE000ull;
-constexpr uint64_t kLedgerVmTreesBytes = 0x00100000ull;
+constexpr uint64_t kLedgerVmTrees = 0x0FAFE000ull;
+constexpr uint64_t kLedgerVmTreesBytes = 0x00400000ull;
 constexpr uint64_t kPool = kLedgerVmTrees;
 constexpr uint64_t kBus = 0x0000000123456000ull;
 
@@ -88,6 +87,32 @@ int main() {
     assert(pool2.free() == kPoolPages - 1 && pool2.used(2) == 1);
     assert(pool2.alloc(3, &page2) && page2 == 1); // the page is handed out again
     assert(pool2.used(3) == 1 && pool2.used(2) == 1);
+
+    // Two disjoint mappings can share a leaf. A partial unmap keeps the
+    // table, while the final unmap makes it eligible for recycling.
+    assert(leafRun(508, 12) == 4);
+    assert(leafRun(0, 8) == 8);
+    pool2.addLeafEntries(page2, kLeafEntries - 8);
+    pool2.addLeafEntries(page2, 8);
+    assert(!pool2.removeLeafEntries(page2, 513));
+    assert(!pool2.removeLeafEntries(page2, 8));
+    assert(pool2.removeLeafEntries(page2, kLeafEntries - 8));
+    assert(pool2.releasePage(3, page2));
+    // Allocate and reclaim beyond the old 256-table ceiling, reusing the
+    // same slots for repeated texture and staging-buffer lifetimes.
+    Pool churn;
+    uint32_t leaves[640];
+    for (unsigned round = 0; round < 4; round++) {
+        for (auto &leaf : leaves) {
+            assert(churn.alloc(1, &leaf));
+            churn.addLeafEntries(leaf, kLeafEntries);
+        }
+        for (auto leaf : leaves) {
+            assert(churn.removeLeafEntries(leaf, kLeafEntries));
+            assert(churn.releasePage(1, leaf));
+        }
+        assert(churn.free() == kPoolPages);
+    }
 
     // The pages a connection has mapped: the count goes up when a mapping
     // is made and down again when it is taken back, when it is unmapped and

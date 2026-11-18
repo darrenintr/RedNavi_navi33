@@ -476,6 +476,8 @@ public:
     unsigned int getHeight() const;
     unsigned int getBytesPerRow() const;
     unsigned int getPixelFormat() const;
+    unsigned int getSurfaceID() const;
+    unsigned int getUnlockSeed() const;
     IOMemoryDescriptor *getMemoryDescriptor() const;
 };
 
@@ -762,7 +764,7 @@ long RedNaviDisplayPipe::destroyFramebufferResource(unsigned int index, IOAccelR
 static IOLock *gXferLock;
 static IOMemoryMap *gScanMap;
 static uint64_t gScanMapPhys, gScanMapBytes;
-static uint32_t gXferCount, gPresentedCount;
+static uint32_t gXferCount, gPresentedCount, gDirectCount;
 static void rnPublishCount(const char *name, uint32_t count) {
     if (gSelf) gSelf->setProperty(name, count, 32);
 }
@@ -818,65 +820,7 @@ static void rnPublishDisplayReady() {
     if (done || !gSelf) return;
     done = true;
     gSelf->setProperty("rednavi-accel2-display-ready", kOSBooleanTrue);
-    rnNote("rednavi-accel2-display-ready published: a frame was copied into scanout");
-}
-
-// The client of the display pipe. The family puts the pipe into it when the window server asks for it (IOAccelDisplayPipeUserClient2::setPipeIndex
-// takes the pipe from the display machine and writes it into the client at +0xe8; the index of the pipe is at +0x1a4). A client without a pipe
-// never gets a transaction, so the client is watched and the log says when the pipe arrives.
-static IOUserClient *gPipeClient;
-static uint64_t gPipeClientPipe;
-static uint32_t gPipeClientIndex;
-static uint32_t gPipeHead, gPipeCount, gPipeBegun, gPipeArmed;
-static uint64_t gPipeLive;
-static uint8_t gPipeActive;
-static thread_call_t gWatchCall;
-static unsigned gWatchCount;
-static void rnWatchPipeClient(thread_call_param_t, thread_call_param_t) {
-    if (gPipeClient) {
-        uint8_t *c = reinterpret_cast<uint8_t *>(gPipeClient);
-        const uint64_t pipe = *reinterpret_cast<uint64_t *>(c + 0xe8);
-        const uint32_t index = *reinterpret_cast<uint32_t *>(c + 0x1a4);
-        if (pipe != gPipeClientPipe) {
-            gPipeClientPipe = pipe;
-            rnNote("display pipe client %p: the pipe at +0xe8 is %p", (void *)gPipeClient, (void *)pipe);
-        }
-        if (index != gPipeClientIndex) {
-            gPipeClientIndex = index;
-            rnNote("display pipe client %p: the index of the pipe at +0x1a4 is %u", (void *)gPipeClient, index);
-        }
-        // The state of the transactions of the pipe: it says how far the window server got. The queue is at pipe+0x118, its head at +0x238 and
-        // its count at +0x23c, the live transaction at +0x248, the number of transactions begun at +0x288, the transaction interrupt at +0x2a4
-        // and the active flag at +0x298 (isActive), not the adjacent byte.
-        if (pipe) {
-            const uint8_t *pp = reinterpret_cast<const uint8_t *>(pipe);
-            const uint32_t head = *reinterpret_cast<const uint32_t *>(pp + 0x238);
-            const uint32_t count = *reinterpret_cast<const uint32_t *>(pp + 0x23c);
-            const uint64_t live = *reinterpret_cast<const uint64_t *>(pp + 0x248);
-            const uint32_t begun = *reinterpret_cast<const uint32_t *>(pp + 0x288);
-            const uint32_t armed = *reinterpret_cast<const uint32_t *>(pp + 0x2a4);
-            const uint8_t active = pp[0x298];
-            rnPublishCount("rednavi-accel2-begun", begun);
-            if (head != gPipeHead || count != gPipeCount || live != gPipeLive || begun != gPipeBegun || armed != gPipeArmed || active != gPipeActive) {
-                gPipeHead = head; gPipeCount = count; gPipeLive = live; gPipeBegun = begun; gPipeArmed = armed; gPipeActive = active;
-                rnNote("the pipe %p: the queue %u of %u, the live transaction %p, the transactions begun %u, the interrupt armed %u, the active %u",
-                       (void *)pipe, head, count, (void *)live, begun, armed, active);
-            }
-        }
-    }
-    if (++gWatchCount < 150) {              // five minutes
-        uint64_t deadline;
-        clock_interval_to_deadline(2, NSEC_PER_SEC, &deadline);
-        thread_call_enter_delayed(gWatchCall, deadline);
-    }
-}
-static void rnWatchPipeClientStart() {
-    if (gWatchCall) return;
-    gWatchCall = thread_call_allocate(&rnWatchPipeClient, nullptr);
-    if (!gWatchCall) { rnNote("the watch of the display pipe client: no thread call"); return; }
-    uint64_t deadline;
-    clock_interval_to_deadline(2, NSEC_PER_SEC, &deadline);
-    thread_call_enter_delayed(gWatchCall, deadline);
+    rnNote("rednavi-accel2-display-ready published: a frame reached scanout");
 }
 
 long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) {
@@ -923,10 +867,25 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
         }
         if (say) rnNote("  the visible rectangle of the shape: %llu by %llu at %llu %llu of the surface %ux%u", rw, rh, sx, sy, sw, sh);
     }
-    IOMemoryDescriptor *md = surf->getMemoryDescriptor();
-    if (!md) { if (say) rnNote("  surface has no memory descriptor"); return 0; }
     if (!gXferLock) return 0;
     IOLockLock(gXferLock);
+    IOService *probe = rnProbeService();
+    const bool direct = probe && probe->getProperty("rednavi-dcn-direct-capable");
+    if (direct && sw == width && sh == height &&
+        probe->callPlatformFunction("rednavi-dcn-present-surface", false,
+            reinterpret_cast<void *>(static_cast<uintptr_t>(surf->getSurfaceID())),
+            reinterpret_cast<void *>(static_cast<uintptr_t>(surf->getUnlockSeed())), nullptr, nullptr) == kIOReturnSuccess) {
+        rnPublishCount("rednavi-accel2-dcn-flips", ++gDirectCount);
+        rnPublishDisplayReady();
+        IOLockUnlock(gXferLock);
+        return 0;
+    }
+    IOMemoryDescriptor *md = surf->getMemoryDescriptor();
+    if (!md) {
+        if (say) rnNote("  surface has no memory descriptor");
+        IOLockUnlock(gXferLock);
+        return 0;
+    }
     uint64_t mapStart = 0;
     if (say) clock_get_uptime(&mapStart);
     uint8_t *dst = phys ? scanoutCPU(phys, pitch * height) : nullptr;
@@ -964,6 +923,8 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
         asm volatile("sfence" ::: "memory");
         uint64_t copyEnd = 0;
         if (say) clock_get_uptime(&copyEnd);
+        if (direct && probe->callPlatformFunction("rednavi-dcn-restore-surface", false, nullptr, nullptr, nullptr, nullptr) == kIOReturnIOError)
+            rnPublishCount("rednavi-accel2-restore-failures", 1);
         rnPublishFrames(++gPresentedCount);
         rnPublishDisplayReady();
         if (say) {   // a sample of the surface that was copied: how many of 4096 spread pixels are not black (alpha ignored), and a few values
@@ -1268,9 +1229,6 @@ IOReturn RedNaviAccel2::newUserClient(task_t owningTask, void *securityID, UInt3
                 if (ok && extra) uc->retain();
                 if (ok) {
                     *handler = uc; r = kIOReturnSuccess;
-                    // The client is watched for the pipe: the family writes the pipe into it when the window server asks for it, and a
-                    // client without a pipe never gets a transaction. The extra retain above keeps the client alive for the watch.
-                    if (extra) { gPipeClient = uc; rnWatchPipeClientStart(); }
                 }
                 else { uc->detach(this); uc->release(); r = kIOReturnError; }
             } else if (o) o->release();

@@ -9,7 +9,7 @@
 	<key>CFBundleName</key><string>RedNaviMTLDriver</string>
 	<key>CFBundlePackageType</key><string>BNDL</string>
 	<key>CFBundleShortVersionString</key><string>0.0.1</string>
-	<key>CFBundleVersion</key><string>0.0.11</string>
+	<key>CFBundleVersion</key><string>0.0.17</string>
 	<key>NSPrincipalClass</key><string>RedNaviMTLDevice</string>
 </dict>
 </plist>

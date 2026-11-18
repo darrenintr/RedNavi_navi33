@@ -18,7 +18,7 @@ static l::Input ledgerInput() {
     li.allocatorInactive = true;
     li.cpuVisibleBytes = 256ull << 20;
     li.console = {0, 8294528ull};
-    li.vmTrees = {0x0fdfe000ull, l::kVmTreeBytes};
+    li.vmTrees = {0x0fafe000ull, l::kVmTreeBytes};
     li.scratch = {0x0fefe000ull, l::kPage};
     li.dummy = {0x0feff000ull, l::kPage};
     li.pageTable = {0x0ff00000ull, l::kPageTableBytes};
@@ -81,19 +81,19 @@ int main() {
 
     // The range the ledger owns has to carve out of the visible window: it
     // starts at the pool of the table pages of the user VMIDs and ends at
-    // the top of the window. A range that starts one mebibyte too high
+    // the top of the window. A range that starts too high
     // runs past the window and the carve is refused (the boot of 0.0.88).
     const auto lr = l::inspect(ledgerInput());
     assert(lr.error == l::Error::Ok);
-    assert(lr.reserved.offset == 0x0fdfe000ull);
+    assert(lr.reserved.offset == 0x0fafe000ull);
     assert(lr.reserved.bytes == lr.reservedBytes);
     in = good(); in.reservation = {lr.reserved.offset, lr.reserved.bytes};
     r = a::inspect(in);
     assert(r.error == a::Error::Ok);
     assert(r.carveVerified);
-    assert(r.reservedPages == 0x202u);
+    assert(r.reservedPages == 0x502u);
     assert(r.left.offset == 0x0d000000ull);
-    assert(r.left.bytes == 0x02dfe000ull);
+    assert(r.left.bytes == 0x02afe000ull);
     assert(r.right.bytes == 0);
     in = good(); in.reservation = {0x0fefe000ull, lr.reservedBytes};
     assert(a::inspect(in).error == a::Error::ReservationOutsidePool);

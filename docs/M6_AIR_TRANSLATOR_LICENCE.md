@@ -18,6 +18,10 @@ repository.** The translator that is used is the one built from `Helemen7/rn-air
 
 The library is loaded by path from the directory the plug-in finds next to itself (`RedNaviMTL/rn_vk.c`: the bundle's own `Contents/Resources/vk`, or
 `/Library/Application Support/RedNavi/vk`). The plug-in looks up three names in it: `rn_air_translate_stage`, `rn_air_translate_stage_fc` and `rn_air_free`.
+Metal 0.0.16 also checks for `rn_air_cache_only_supported` in WindowServer.
+The paired `rn-air2spirv` build reads prepared AIR text with `RN_AIR_CACHE_ONLY=1`.
+WindowServer reads the prewarmed SPIR-V cache, retains new modules in memory
+and leaves shared cache writes to the prewarm tool.
 
 ## Where the code comes from
 

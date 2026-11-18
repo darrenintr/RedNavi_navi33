@@ -36,6 +36,8 @@ enum {
     RN_UC_NATIVE_COMPUTE = 21,   // in rn_uc_native_compute, out rn_uc_native_compute_result: the driver runs the native compute into a buffer of this connection
     RN_UC_COMPUTE_CAPS = 22,     // out rn_uc_compute_caps: what a program needs to build a compute command buffer for this card
     RN_UC_IRQ_STATE = 23,        // out rn_uc_irq_state: the interrupt the driver owns for the compute queue
+    RN_UC_DCN_ACQUIRE = 24,      // reserve an off-screen VRAM scanout slot for a known display IOSurface
+    RN_UC_DCN_FINISH = 25,       // publish a GPU-complete scanout slot or release a failed transfer
     RN_UC_COUNT
 };
 
@@ -113,6 +115,18 @@ struct rn_uc_present_result {
     uint32_t status;           // RN_PRESENT_*: 0 ok; 1 the flip was still pending when the wait gave up (50 ms);
                                // 2 refused; 3 the display did not take the surface; 4 the display was given back to the system
     uint32_t pad;
+};
+
+struct rn_uc_dcn_acquire {
+    uint32_t iosurface_id, width, height, reserved;
+};
+struct rn_uc_dcn_lease {
+    uint64_t token;
+    uint32_t surface, reserved;
+};
+struct rn_uc_dcn_finish {
+    uint64_t token;
+    uint32_t surface, seed, ready, reserved;
 };
 
 struct rn_uc_bo_create {

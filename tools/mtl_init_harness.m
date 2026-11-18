@@ -44,6 +44,487 @@ static void handler(int sig, siginfo_t *si, void *uc_) {
     _exit(139);
 }
 
+static id<MTLCommandBuffer> clearFrame(id<MTLCommandQueue> queue, id<MTLTexture> texture, MTLClearColor color) {
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = texture;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor = color;
+    id<MTLCommandBuffer> frame = [queue commandBuffer];
+    id<MTLRenderCommandEncoder> render = [frame renderCommandEncoderWithDescriptor:pass];
+    if (!render) return nil;
+    [render endEncoding];
+    return frame;
+}
+
+static int framesInFlightTest(id<MTLDevice> device) {
+    if (!getenv("RN_MTL_ASYNC_FRAMES")) return 1;
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:1920 height:1080 mipmapped:NO];
+    desc.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> targets[] = {[device newTextureWithDescriptor:desc], [device newTextureWithDescriptor:desc]};
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    if (!queue || !targets[0] || !targets[1]) return 2;
+    dispatch_semaphore_t started = dispatch_semaphore_create(0), release = dispatch_semaphore_create(0);
+    id<MTLCommandBuffer> red = clearFrame(queue, targets[0], MTLClearColorMake(1, 0, 0, 1));
+    if (!red) return 3;
+    [red addScheduledHandler:^(id<MTLCommandBuffer> command) {
+        dispatch_semaphore_signal(started);
+        dispatch_semaphore_wait(release, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+    }];
+    NSMutableArray *completionOrder = [NSMutableArray array];
+    [red addCompletedHandler:^(id<MTLCommandBuffer> command) { [completionOrder addObject:@0]; }];
+    [red commit];
+    if (dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC))) return 4;
+    id<MTLCommandBuffer> blue = clearFrame(queue, targets[1], MTLClearColorMake(0, 0, 1, 1));
+    [blue addCompletedHandler:^(id<MTLCommandBuffer> command) { [completionOrder addObject:@1]; }];
+    [blue commit];
+    const BOOL queued = red.status == MTLCommandBufferStatusScheduled && blue.status == MTLCommandBufferStatusCommitted;
+    dispatch_semaphore_signal(release);
+    [blue waitUntilScheduled];
+    [blue waitUntilCompleted];
+    [red waitUntilCompleted];
+    if (!queued || red.status != MTLCommandBufferStatusCompleted || blue.status != MTLCommandBufferStatusCompleted ||
+        ![completionOrder isEqualToArray:@[@0, @1]]) return 5;
+    for (unsigned slot = 0; slot < 2; slot++) {
+        uint32_t pixel = 0;
+        [targets[slot] getBytes:&pixel bytesPerRow:4 fromRegion:MTLRegionMake2D(1919, 1079, 1, 1) mipmapLevel:0];
+        if (pixel != (slot ? 0xff0000ff : 0xffff0000)) return 6;
+    }
+    enum { kFrames = 48 };
+    id<MTLCommandBuffer> pending[2] = {nil};
+    uint32_t expected[2] = {0};
+    const MTLRegion corner = MTLRegionMake2D(1919, 1079, 1, 1);
+    for (unsigned i = 0; i < kFrames + 2; i++) @autoreleasepool {
+        const unsigned slot = i % 2;
+        if (pending[slot]) {
+            [pending[slot] waitUntilCompleted];
+            uint32_t pixel = 0;
+            [targets[slot] getBytes:&pixel bytesPerRow:4 fromRegion:corner mipmapLevel:0];
+            if (pending[slot].status != MTLCommandBufferStatusCompleted || pixel != expected[slot]) return 7;
+        }
+        if (i >= kFrames) continue;
+        const unsigned green = (i / 2) % 4;
+        pending[slot] = clearFrame(queue, targets[slot], MTLClearColorMake(slot == 0, green / 3.0, slot == 1, 1));
+        if (!pending[slot]) return 8;
+        expected[slot] = 0xff000000u | (slot ? 0xffu : 0xff0000u) | (green * 85u << 8);
+        [pending[slot] commit];
+    }
+    puts("Two 1080p frames queued before completion, followed by 48 changing frames through a two-slot ring");
+    return 0;
+}
+
+static int textureReuseTest(id<MTLDevice> device) {
+    const NSUInteger width = 1024, height = 4, pitch = width * 4 + 64;
+    NSDictionary *properties = @{(__bridge NSString *)kIOSurfaceWidth: @(width), (__bridge NSString *)kIOSurfaceHeight: @(height),
+        (__bridge NSString *)kIOSurfaceBytesPerElement: @4, (__bridge NSString *)kIOSurfaceBytesPerRow: @(pitch),
+        (__bridge NSString *)kIOSurfacePixelFormat: @0x42475241u};
+    __attribute__((objc_precise_lifetime)) id keepSurface = CFBridgingRelease(IOSurfaceCreate((__bridge CFDictionaryRef)properties));
+    IOSurfaceRef surface = (__bridge IOSurfaceRef)keepSurface;
+    if (!surface) return 1;
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:width height:height mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> source = [device newTextureWithDescriptor:desc iosurface:surface plane:0];
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLBuffer> result = [device newBufferWithLength:4 options:MTLResourceStorageModeShared];
+    if (!source || !queue || !result) return 2;
+    const uint32_t seed = IOSurfaceGetSeed(surface);
+    uint32_t *endPixel = (uint32_t *)((uint8_t *)IOSurfaceGetBaseAddress(surface) + (height - 1) * pitch + (width - 1) * 4);
+    for (unsigned run = 0; run < 4; run++) {
+        // Simulate a producer that changes pixels without advancing the seed.
+        const uint32_t value = run < 2 ? 0xff112233 : 0xff446677;
+        *endPixel = value;
+        id<MTLCommandBuffer> frame = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> copy = [frame blitCommandEncoder];
+        [copy copyFromTexture:source sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(width - 1, height - 1, 0)
+                   sourceSize:MTLSizeMake(1, 1, 1) toBuffer:result destinationOffset:0 destinationBytesPerRow:4 destinationBytesPerImage:4];
+        [copy endEncoding];
+        [frame commit];
+        [frame waitUntilCompleted];
+        if (frame.status != MTLCommandBufferStatusCompleted || IOSurfaceGetSeed(surface) != seed ||
+            *(const uint32_t *)result.contents != value) return 3;
+    }
+    id<MTLBuffer> shared = [device newBufferWithLength:pitch * height options:MTLResourceStorageModeShared];
+    id<MTLTexture> backed = [shared newTextureWithDescriptor:desc offset:0 bytesPerRow:pitch];
+    if (!shared.contents || !backed) return 4;
+    const MTLRegion corner = MTLRegionMake2D(width - 1, height - 1, 1, 1);
+    uint32_t *backedPixel = (uint32_t *)((uint8_t *)shared.contents + (height - 1) * pitch + (width - 1) * 4);
+    for (unsigned i = 0; i < 4; i++) {
+        const uint32_t value = i < 2 ? 0xff007733 : 0xff000044;
+        *backedPixel = value;
+        uint32_t seen = 0;
+        [backed getBytes:&seen bytesPerRow:4 fromRegion:corner mipmapLevel:0];
+        if (seen != value) return 5;
+    }
+    puts("IOSurface and buffer-backed assets reused padded rows and refreshed changed pixels at the same address");
+    return 0;
+}
+
+static int capturePressure(id<MTLDevice> device) {
+    const char *profile = getenv("RN_CAPTURE_PRESSURE_PROFILE");
+    if (!profile) profile = "legacy";
+    enum { kMaxLive = 48 };
+    static const unsigned mixed[][2] = {{640, 480}, {1920, 1080}, {1280, 720}, {3840, 2160},
+        {800, 600}, {1913, 996}, {2560, 1440}, {1023, 767}, {1366, 768}};
+    static const unsigned active[][2] = {{1920, 1080}, {1373, 797}, {2560, 1080}, {800, 600}};
+    static const unsigned resize[][2] = {{3840, 2160}, {1913, 996}, {2560, 1440}, {641, 479}, {3440, 1440}};
+    const unsigned (*sizes)[2] = NULL;
+    unsigned sizeCount = 0, peak = 36, cycles = 200, stride = 10, rowAlignment = 64;
+    if (!strcmp(profile, "mixed")) {
+        sizes = mixed; sizeCount = sizeof(mixed) / sizeof(*mixed);
+        peak = 40; cycles = 240; stride = 5; rowAlignment = 256;
+    } else if (!strcmp(profile, "active")) {
+        sizes = active; sizeCount = sizeof(active) / sizeof(*active);
+        peak = 18; cycles = 180; stride = 1; rowAlignment = 128;
+    } else if (!strcmp(profile, "resize")) {
+        sizes = resize; sizeCount = sizeof(resize) / sizeof(*resize);
+        peak = 3; cycles = 80; stride = 1; rowAlignment = 256;
+    } else if (strcmp(profile, "legacy")) {
+        fprintf(stderr, "Unknown capture pressure profile %s\n", profile);
+        return 2;
+    }
+    id<MTLTexture> live[kMaxLive] = {nil};
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    if (!queue) return 1;
+    unsigned failures = 0, checked = 0;
+    for (unsigned i = 0; i < cycles; i++) @autoreleasepool {
+        const unsigned slot = i % peak;
+        const size_t width = sizes ? sizes[i % sizeCount][0] : i % 2 ? 1913 : 1920;
+        const size_t height = sizes ? sizes[i % sizeCount][1] : i % 2 ? 996 : 1080;
+        const size_t pitch = (width * 4 + rowAlignment - 1) & ~(size_t)(rowAlignment - 1);
+        live[slot] = nil;
+        NSDictionary *properties = @{(__bridge NSString *)kIOSurfaceWidth: @(width), (__bridge NSString *)kIOSurfaceHeight: @(height),
+            (__bridge NSString *)kIOSurfaceBytesPerElement: @4, (__bridge NSString *)kIOSurfaceBytesPerRow: @(pitch),
+            (__bridge NSString *)kIOSurfacePixelFormat: @0x42475241u};
+        IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+        if (!surface) { failures++; continue; }
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:width height:height mipmapped:NO];
+        desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        live[slot] = [device newTextureWithDescriptor:desc iosurface:surface plane:0];
+        if (!live[slot]) {
+            if (++failures <= 6) printf("IOSurface texture allocation %u failed\n", i);
+        } else if (i % stride == 0) {
+            const unsigned marker = i / stride;
+            const BOOL red = (marker & 1) == 0, green = (marker & 2) != 0;
+            id<MTLCommandBuffer> commands = clearFrame(queue, live[slot], MTLClearColorMake(red, green, !red, 1));
+            [commands commit];
+            [commands waitUntilCompleted];
+            if (commands.status != MTLCommandBufferStatusCompleted || IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL)) failures++;
+            else {
+                const uint8_t *base = IOSurfaceGetBaseAddress(surface);
+                const uint32_t want = 0xff000000u | (red ? 0xff0000u : 0xffu) | (green ? 0xff00u : 0);
+                const size_t coords[][2] = {{0, 0}, {width - 1, 0}, {width / 2, height / 2}, {0, height - 1}, {width - 1, height - 1}};
+                BOOL correct = base != NULL;
+                for (unsigned j = 0; correct && j < sizeof(coords) / sizeof(*coords); j++) {
+                    const uint32_t *pixel = (const uint32_t *)(base + coords[j][1] * pitch + coords[j][0] * 4);
+                    correct = *pixel == want;
+                }
+                checked++;
+                if (!correct) failures++;
+                IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+            }
+        }
+        CFRelease(surface);
+    }
+    const unsigned planned = (cycles + stride - 1) / stride;
+    printf("IOSurface capture pressure [%s]: %u cycles, up to %u live, %u of %u output checks, %u failures\n",
+        profile, cycles, peak, checked, planned, failures);
+    return failures || checked != planned;
+}
+
+static int attachmentTest(id<MTLDevice> device) {
+    const NSUInteger samples = [device supportsTextureSampleCount:4] ? 4 : 2;
+    if (![device supportsTextureSampleCount:samples]) return 1;
+    MTLTextureDescriptor *colorDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:16 height:16 mipmapped:NO];
+    colorDesc.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> resolved = [device newTextureWithDescriptor:colorDesc];
+    colorDesc.storageMode = MTLStorageModePrivate;
+    colorDesc.textureType = MTLTextureType2DMultisample;
+    colorDesc.sampleCount = samples;
+    id<MTLTexture> color = [device newTextureWithDescriptor:colorDesc];
+    MTLTextureDescriptor *depthDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:16 height:16 mipmapped:NO];
+    depthDesc.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> depth = [device newTextureWithDescriptor:depthDesc];
+    if (!resolved || !color || !depth || color.sampleCount != samples) return 2;
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLCommandBuffer> commands = [queue commandBuffer];
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.depthAttachment.texture = depth;
+    pass.depthAttachment.loadAction = MTLLoadActionClear;
+    pass.depthAttachment.storeAction = MTLStoreActionStore;
+    pass.depthAttachment.clearDepth = 0.25;
+    id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+    if (!encoder) return 3;
+    [encoder endEncoding];
+    pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = color;
+    pass.colorAttachments[0].resolveTexture = resolved;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(1, 0, 0, 1);
+    encoder = [commands renderCommandEncoderWithDescriptor:pass];
+    if (!encoder) return 4;
+    [encoder endEncoding];
+    [commands commit];
+    [commands waitUntilCompleted];
+    if (commands.status != MTLCommandBufferStatusCompleted) return 5;
+    const MTLRegion pixel = MTLRegionMake2D(15, 15, 1, 1);
+    uint32_t rgba = 0;
+    float z = 0;
+    [resolved getBytes:&rgba bytesPerRow:4 fromRegion:pixel mipmapLevel:0];
+    [depth getBytes:&z bytesPerRow:4 fromRegion:pixel mipmapLevel:0];
+    printf("Metal attachment output: %lux MSAA resolved to %08x, depth %.2f\n", (unsigned long)samples, rgba, z);
+    return rgba != 0xffff0000 || z != 0.25f;
+}
+
+static int fenceTest(id<MTLDevice> device) {
+    id<MTLCommandQueue> first = [device newCommandQueue], second = [device newCommandQueue];
+    id<MTLFence> fence = [device newFence];
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:8 height:8 mipmapped:NO];
+    desc.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> texture = [device newTextureWithDescriptor:desc];
+    id<MTLBuffer> destination = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    if (!first || !second || !fence || !texture || !destination || fence.device != device) return 1;
+    id<MTLCommandBuffer> producer = [first commandBuffer];
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = texture;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 1, 0, 1);
+    id<MTLRenderCommandEncoder> render = [producer renderCommandEncoderWithDescriptor:pass];
+    [render updateFence:fence afterStages:MTLRenderStageFragment];
+    [render endEncoding];
+    id<MTLCommandBuffer> consumer = [second commandBuffer];
+    id<MTLBlitCommandEncoder> copy = [consumer blitCommandEncoder];
+    [copy waitForFence:fence];
+    [copy copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(8, 8, 1)
+                  toBuffer:destination destinationOffset:0 destinationBytesPerRow:32 destinationBytesPerImage:256];
+    [copy endEncoding];
+    dispatch_semaphore_t started = dispatch_semaphore_create(0), done = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        dispatch_semaphore_signal(started);
+        [consumer commit];
+        dispatch_semaphore_signal(done);
+    });
+    dispatch_semaphore_wait(started, DISPATCH_TIME_FOREVER);
+    const BOOL premature = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_MSEC)) == 0;
+    [producer commit];
+    if (premature || dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC))) return 2;
+    if (producer.status != MTLCommandBufferStatusCompleted || consumer.status != MTLCommandBufferStatusCompleted) return 3;
+    const uint32_t *pixels = destination.contents;
+    for (unsigned i = 0; i < 64; i++) if (pixels[i] != 0xff00ff00) return 4;
+    id<MTLCommandBuffer> invalid = [first commandBuffer];
+    id<MTLComputeCommandEncoder> compute = [invalid computeCommandEncoder];
+    [compute waitForFence:[device newFence]];
+    [compute endEncoding];
+    [invalid commit];
+    printf("render-to-blit fence ordered 64 pixels across queues, unsignaled fence status %ld\n", (long)invalid.status);
+    return invalid.status != MTLCommandBufferStatusError;
+}
+
+static int textureSubresourceTest(id<MTLDevice> device) {
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:8 height:8 mipmapped:YES];
+    desc.textureType = MTLTextureType2DArray;
+    desc.arrayLength = 2;
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+    id<MTLTexture> texture = [device newTextureWithDescriptor:desc];
+    if (!texture || texture.textureType != MTLTextureType2DArray || texture.mipmapLevelCount != 4 || texture.arrayLength != 2) return 1;
+    uint32_t colors[64];
+    const uint32_t want[] = {0xffff0000, 0xff00ff00};
+    for (NSUInteger slice = 0; slice < 2; slice++) {
+        for (unsigned i = 0; i < 64; i++) colors[i] = want[slice];
+        [texture replaceRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0 slice:slice withBytes:colors bytesPerRow:32 bytesPerImage:256];
+    }
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLCommandBuffer> commands = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+    [blit generateMipmapsForTexture:texture];
+    [blit endEncoding];
+    [commands commit];
+    if (commands.status != MTLCommandBufferStatusCompleted) return 2;
+    const MTLRegion pixel = MTLRegionMake2D(0, 0, 1, 1);
+    for (NSUInteger slice = 0; slice < 2; slice++) for (NSUInteger level = 0; level < 4; level++) {
+        uint32_t word = 0;
+        [texture getBytes:&word bytesPerRow:4 bytesPerImage:4 fromRegion:pixel mipmapLevel:level slice:slice];
+        if (word != want[slice]) return 3;
+    }
+    id<MTLTexture> view = [texture newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm textureType:MTLTextureType2D
+                                                        levels:NSMakeRange(1, 2) slices:NSMakeRange(1, 1)];
+    if (!view || view.width != 4 || view.height != 4 || view.mipmapLevelCount != 2 || view.arrayLength != 1) return 4;
+    id<MTLTexture> nested = [view newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm textureType:MTLTextureType2D
+                                                        levels:NSMakeRange(1, 1) slices:NSMakeRange(0, 1)];
+    uint32_t nestedPixel = 0;
+    [nested getBytes:&nestedPixel bytesPerRow:4 fromRegion:pixel mipmapLevel:0];
+    if (!nested || nestedPixel != want[1]) return 5;
+    commands = [queue commandBuffer];
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = texture;
+    pass.colorAttachments[0].level = 1;
+    pass.colorAttachments[0].slice = 1;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 1, 1);
+    id<MTLRenderCommandEncoder> render = [commands renderCommandEncoderWithDescriptor:pass];
+    if (!render) return 6;
+    [render endEncoding];
+    id<MTLBuffer> result = [device newBufferWithLength:4 options:MTLResourceStorageModeShared];
+    blit = [commands blitCommandEncoder];
+    [blit copyFromTexture:texture sourceSlice:1 sourceLevel:1 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(1, 1, 1)
+                  toBuffer:result destinationOffset:0 destinationBytesPerRow:4 destinationBytesPerImage:4];
+    [blit endEncoding];
+    [commands commit];
+    uint32_t untouched = 0;
+    [texture getBytes:&untouched bytesPerRow:4 bytesPerImage:4 fromRegion:pixel mipmapLevel:1 slice:0];
+    if (commands.status != MTLCommandBufferStatusCompleted || !result || *(const uint32_t *)result.contents != 0xff0000ff || untouched != want[0]) return 7;
+    desc.textureType = MTLTextureType3D;
+    desc.arrayLength = 1;
+    desc.depth = 1;
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+    id<MTLTexture> volume = [device newTextureWithDescriptor:desc];
+    id<MTLTexture> volumeMips = [volume newTextureViewWithPixelFormat:desc.pixelFormat textureType:MTLTextureType3D
+                                                              levels:NSMakeRange(1, 3) slices:NSMakeRange(0, 1)];
+    if (!volume || !volumeMips || volumeMips.textureType != MTLTextureType3D || volumeMips.depth != 1) return 8;
+    [volume replaceRegion:MTLRegionMake3D(0, 0, 0, 8, 8, 1) mipmapLevel:0 slice:0 withBytes:colors bytesPerRow:32 bytesPerImage:256];
+    commands = [queue commandBuffer];
+    blit = [commands blitCommandEncoder];
+    [blit generateMipmapsForTexture:volume];
+    [blit endEncoding];
+    [commands commit];
+    uint32_t voxel = 0;
+    [volumeMips getBytes:&voxel bytesPerRow:4 bytesPerImage:4 fromRegion:MTLRegionMake3D(0, 0, 0, 1, 1, 1) mipmapLevel:2 slice:0];
+    if (commands.status != MTLCommandBufferStatusCompleted || voxel != want[1]) return 9;
+    puts("Metal texture arrays, 4 mip levels, nested views, isolated attachment slice and depth-one 3D images passed");
+    return 0;
+}
+
+static int cubeTextureTest(id<MTLDevice> device) {
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm size:4 mipmapped:YES];
+    id<MTLTexture> cube = [device newTextureWithDescriptor:desc];
+    if (!cube || cube.textureType != MTLTextureTypeCube || cube.arrayLength != 1) return 1;
+    desc.textureType = MTLTextureTypeCubeArray;
+    desc.arrayLength = 2;
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+    id<MTLTexture> cubes = [device newTextureWithDescriptor:desc];
+    if (!cubes || cubes.arrayLength != 2 || cubes.mipmapLevelCount != 3) return 2;
+    for (NSUInteger slice = 0; slice < 12; slice++) {
+        uint32_t colors[16];
+        for (unsigned i = 0; i < 16; i++) colors[i] = 0xff008000 | (uint32_t)(slice + 1);
+        [cubes replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 slice:slice withBytes:colors bytesPerRow:16 bytesPerImage:64];
+    }
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLCommandBuffer> commands = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+    [blit generateMipmapsForTexture:cubes];
+    [blit endEncoding];
+    [commands commit];
+    if (commands.status != MTLCommandBufferStatusCompleted) return 3;
+    id<MTLTexture> second = [cubes newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm textureType:MTLTextureTypeCube
+                                                           levels:NSMakeRange(1, 2) slices:NSMakeRange(6, 6)];
+    if (!second || second.arrayLength != 1 || second.width != 2 || second.parentRelativeSlice != 6) return 4;
+    const MTLRegion pixel = MTLRegionMake2D(0, 0, 1, 1);
+    for (NSUInteger face = 0; face < 6; face++) {
+        uint32_t word = 0;
+        [second getBytes:&word bytesPerRow:4 bytesPerImage:4 fromRegion:pixel mipmapLevel:1 slice:face];
+        if (word != (0xff008000 | (uint32_t)(face + 7))) return 5;
+    }
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.renderTargetArrayLength = 3;
+    pass.colorAttachments[0].texture = cubes;
+    pass.colorAttachments[0].level = 1;
+    pass.colorAttachments[0].slice = 7;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(1, 0, 0, 1);
+    commands = [queue commandBuffer];
+    id<MTLRenderCommandEncoder> render = [commands renderCommandEncoderWithDescriptor:pass];
+    if (!render) return 6;
+    [render endEncoding];
+    [commands commit];
+    if (commands.status != MTLCommandBufferStatusCompleted) return 7;
+    for (NSUInteger slice = 0; slice < 12; slice++) {
+        uint32_t word = 0;
+        [cubes getBytes:&word bytesPerRow:4 bytesPerImage:4 fromRegion:pixel mipmapLevel:1 slice:slice];
+        if (word != (slice >= 7 && slice < 10 ? 0xffff0000 : 0xff008000 | (uint32_t)(slice + 1))) return 8;
+    }
+    id<MTLTexture> copy = [device newTextureWithDescriptor:desc];
+    if (!copy) return 9;
+    commands = [queue commandBuffer];
+    blit = [commands blitCommandEncoder];
+    [blit copyFromTexture:cubes toTexture:copy];
+    [blit endEncoding];
+    [commands commit];
+    if (commands.status != MTLCommandBufferStatusCompleted) return 10;
+    for (NSUInteger slice = 0; slice < 12; slice++) {
+        uint32_t word = 0;
+        [copy getBytes:&word bytesPerRow:4 bytesPerImage:4 fromRegion:pixel mipmapLevel:2 slice:slice];
+        if (word != (0xff008000 | (uint32_t)(slice + 1))) return 11;
+    }
+    puts("Metal cube-array mipmaps, cube views, whole-array copies and isolated clear of three layers passed");
+    return 0;
+}
+
+static int heapTest(id<MTLDevice> device) {
+    MTLHeapDescriptor *config = [MTLHeapDescriptor new];
+    config.size = 2 * 1024 * 1024;
+    config.storageMode = MTLStorageModePrivate;
+    MTLTextureDescriptor *texDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:16 height:16 mipmapped:NO];
+    texDesc.storageMode = MTLStorageModePrivate;
+    texDesc.usage = MTLTextureUsageRenderTarget;
+    const MTLSizeAndAlign textureLayout = [device heapTextureSizeAndAlignWithDescriptor:texDesc];
+    const MTLSizeAndAlign bufferLayout = [device heapBufferSizeAndAlignWithLength:1024 options:MTLResourceStorageModePrivate];
+    if (!textureLayout.size || !textureLayout.align || !bufferLayout.size || !bufferLayout.align) return 1;
+    id<MTLHeap> heap = [device newHeapWithDescriptor:config];
+    SEL protection = sel_registerName("protectionOptions");
+    if (![heap respondsToSelector:protection] || ((NSUInteger (*)(id, SEL))objc_msgSend)(heap, protection) != 0) return 8;
+    SEL setProtection = sel_registerName("setProtectionOptions:");
+    if ([config respondsToSelector:setProtection]) {
+        MTLHeapDescriptor *protectedConfig = [config copy];
+        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(protectedConfig, setProtection, 1);
+        if (((NSUInteger (*)(id, SEL))objc_msgSend)(protectedConfig, protection) != 1 ||
+            [device newHeapWithDescriptor:protectedConfig]) return 9;
+    }
+    id<MTLBuffer> buffer = [heap newBufferWithLength:1024 options:MTLResourceStorageModePrivate];
+    id<MTLTexture> texture = [heap newTextureWithDescriptor:texDesc];
+    if (!heap || !buffer || !texture || buffer.heap != heap || texture.heap != heap || buffer.contents ||
+        heap.usedSize != bufferLayout.size + textureLayout.size || texture.heapOffset == buffer.heapOffset) return 2;
+    id<MTLCommandBuffer> commands = [[device newCommandQueue] commandBuffer];
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = texture;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 1, 0, 1);
+    id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+    [encoder endEncoding];
+    id<MTLBuffer> output = [device newBufferWithLength:4 options:MTLResourceStorageModeShared];
+    id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+    [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(1, 1, 1)
+                 toBuffer:output destinationOffset:0 destinationBytesPerRow:4 destinationBytesPerImage:4];
+    [blit endEncoding];
+    [commands commit];
+    if (!encoder || !blit || !output || commands.status != MTLCommandBufferStatusCompleted || *(uint32_t *)output.contents != 0xff00ff00) return 3;
+    const NSUInteger priorOffset = buffer.heapOffset;
+    [buffer makeAliasable];
+    if (!buffer.isAliasable || heap.usedSize != textureLayout.size) return 4;
+    id<MTLBuffer> replacement = [heap newBufferWithLength:1024 options:MTLResourceStorageModePrivate];
+    if (!replacement || replacement.heapOffset != priorOffset) return 5;
+    config.type = MTLHeapTypePlacement;
+    id<MTLHeap> placed = [device newHeapWithDescriptor:config];
+    id<MTLTexture> t0 = [placed newTextureWithDescriptor:texDesc offset:0];
+    const NSUInteger bufferOffset = (textureLayout.size + bufferLayout.align - 1) & ~(bufferLayout.align - 1);
+    id<MTLBuffer> b1 = [placed newBufferWithLength:1024 options:MTLResourceStorageModePrivate offset:bufferOffset];
+    id<MTLBuffer> occupied = [placed newBufferWithLength:1024 options:MTLResourceStorageModePrivate offset:0];
+    if (!t0 || !b1 || occupied || b1.heapOffset != bufferOffset) return 6;
+    config.type = MTLHeapTypeAutomatic;
+    config.storageMode = MTLStorageModeShared;
+    id<MTLHeap> shared = [device newHeapWithDescriptor:config];
+    id<MTLBuffer> sharedBuffer = [shared newBufferWithLength:1024 options:MTLResourceStorageModeShared];
+    if (!sharedBuffer.contents || sharedBuffer.heap != shared || sharedBuffer.storageMode != MTLStorageModeShared) return 7;
+    printf("Metal heap placed buffer and texture at distinct offsets, rendered a pixel, and reclaimed %lu bytes\n", (unsigned long)bufferLayout.size);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         struct sigaction sa = {0};
@@ -77,9 +558,33 @@ int main(int argc, char **argv) {
         id dev = ((id (*)(id, SEL))objc_msgSend)((id)k, sel_registerName("alloc"));
         id r = ((id (*)(id, SEL, unsigned))objc_msgSend)(dev, sel_registerName("initWithAcceleratorPort:"), s);
         printf("initWithAcceleratorPort: -> %p\n", (__bridge void *)r);
+        if (s) IOObjectRelease(s);
+        if (!r) return 1;
         if (r) {
             printf("class %s, conforms to MTLDevice: %d\n", class_getName(object_getClass(r)), [r conformsToProtocol:@protocol(MTLDevice)]);
             printf("name: %s\n", [[r name] UTF8String]);
+            if (getenv("RN_CAPTURE_PRESSURE_TEST")) return capturePressure(r);
+            if (getenv("RN_ATTACHMENTS_TEST")) return attachmentTest(r);
+            if (getenv("RN_FENCE_TEST")) return fenceTest(r);
+            if (getenv("RN_SUBRESOURCE_TEST")) return textureSubresourceTest(r);
+            if (getenv("RN_CUBE_TEST")) return cubeTextureTest(r);
+            if (getenv("RN_HEAP_TEST")) return heapTest(r);
+            if (getenv("RN_FRAMES_IN_FLIGHT_TEST")) return framesInFlightTest(r);
+            if (getenv("RN_ASSET_REUSE_TEST")) return textureReuseTest(r);
+            if (getenv("RN_TEXTURE_CAPS_TEST")) {
+                id<MTLDevice> device = r;
+                BOOL valid = [device supportsTextureSampleCount:1] && ![device supportsTextureSampleCount:0] &&
+                    ![device supportsTextureSampleCount:3] && ![device supportsTextureSampleCount:128];
+                const char *unsupported[] = {"supportsSharedTextureHandles", "supportsCountingOcclusionQuery"};
+                for (unsigned i = 0; i < sizeof(unsupported) / sizeof(unsupported[0]); i++) {
+                    const SEL selector = sel_registerName(unsupported[i]);
+                    const BOOL correct = [device respondsToSelector:selector] && !((BOOL (*)(id, SEL))objc_msgSend)(device, selector);
+                    printf("%s reports unavailable: %s\n", unsupported[i], correct ? "PASS" : "FAIL");
+                    valid = valid && correct;
+                }
+                printf("texture capability checks: %s\n", valid ? "PASS" : "FAIL");
+                return !valid;
+            }
             if (getenv("RN_BINDING_RESET_TEST")) {
                 void *h = dlopen(b.executablePath.UTF8String, RTLD_NOLOAD | RTLD_NOW);
                 int (*test)(id<MTLDevice>) = h ? dlsym(h, "rn_test_binding_reset") : NULL;
@@ -1157,6 +1662,23 @@ int main(int argc, char **argv) {
                 for (uint32_t i = 0; i < 256; i++) if (p[i] != i * 3u + add) bad++;
                 printf("command buffer status %ld, completion handler %d, error %s\n", (long)cb.status, completed, cb.error ? cb.error.localizedDescription.UTF8String : "none");
                 printf("compute through Metal on RADV: %u of 256 values wrong (v[255] = %u)\n", bad, p[255]);
+                id<MTLBuffer> indirect = [d newBufferWithLength:16 options:MTLResourceStorageModeShared];
+                if (!indirect) return 21;
+                const MTLDispatchThreadgroupsIndirectArguments arguments = {{4, 1, 1}};
+                memcpy((uint8_t *)indirect.contents + 4, &arguments, sizeof(arguments));
+                memset(p, 0, 256 * sizeof(*p));
+                cb = [q commandBuffer];
+                enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:buf offset:0 atIndex:0];
+                [enc setBytes:&add length:4 atIndex:1];
+                [enc dispatchThreadgroupsWithIndirectBuffer:indirect indirectBufferOffset:4 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [enc endEncoding];
+                [cb commit];
+                unsigned indirectBad = 0;
+                for (uint32_t i = 0; i < 256; i++) if (p[i] != i * 3u + add) indirectBad++;
+                printf("indirect Metal compute: %u of 256 values wrong\n", indirectBad);
+                if (indirectBad || cb.status != MTLCommandBufferStatusCompleted) return 22;
                 // Two buffers with offsets, bound with -setBuffers:offsets:withRange:. A (2048 bytes) holds a[i] = i from byte 512 on, B (2048 bytes) is written from byte 1024 on:
                 // B[256 + i] = A[128 + i] * 2 + 5 for i < 128 (two threadgroups); everything else of B must keep its marker.
                 id<MTLBuffer> A = [d newBufferWithLength:2048 options:MTLResourceStorageModeShared];

@@ -15,8 +15,9 @@ namespace rn_navi33 { namespace vram_ledger {
 
 constexpr uint64_t kPage = 4096ull;
 constexpr uint64_t kPageTableBytes = 1ull << 20;
-// The pool of the table pages of the user VMIDs (checkpoint 0.0.88).
-constexpr uint64_t kVmTreeBytes = 1ull << 20;
+// Shared table pool for user VMIDs. The 1 MiB pool ran out during desktop
+// texture and staging-buffer allocation at 1080p.
+constexpr uint64_t kVmTreeBytes = 4ull << 20;
 constexpr bool kHardwareWritesEnabled = false;
 
 enum class Error : uint8_t {

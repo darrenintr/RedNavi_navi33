@@ -1,5 +1,247 @@
 # M6 handoff: transactions work; interactive desktop validation is pending
 
+## Physical desktop trial with Metal 0.0.15 (2026-11-18)
+
+Probe 0.0.116 and Metal 0.0.15 were installed with the CPU framebuffer
+enabled for boot. The complete offscreen matrix passed after the first
+reboot. The display trial restarted WindowServer at 20:29, before
+`rednavi_accel2_delay=180` elapsed. IORegistry still showed the accelerator as
+unregistered and unmatched. WindowServer used the software compositor. The
+test window appeared on the CPU scanout at 0.86 pixel updates per second and
+the sampled marker never appeared on a GPU scanout slot.
+
+The direct-trial launcher now checks accelerator registration and the
+driver's readiness marker before changing display settings. The window is
+labelled and starts after WindowServer reports opening RADV. The trial
+watchdog stores its logs across reboot. An opt-in recovery mode restores
+the CPU gate and reboots directly, which avoids re-entering WindowServer
+with the accelerator still registered during fallback.
+
+The 20:39 retry waited for registration. WindowServer opened RADV and the
+animation marker was read from the active DCN VRAM slot. The complete
+8.035-second sample recorded six confirmed flips (0.75 flips/s) and zero
+CPU scanout copies. WindowServer terminated with SIGABRT. The watchdog
+restored the CPU gate and verified a stable CPU desktop after reboot. The
+trial and recovery logs are in `/Library/RedNavi/DisplayTrials/20261118-203840`.
+
+WindowServer encountered repeated denied `llvm-dis` launches and denied
+shared cache writes during shader specialization. Metal 0.0.16 and its
+paired `rn-air2spirv` build use prepared AIR text and a read-only shared
+SPIR-V cache in WindowServer. Its resident cache still holds newly compiled
+specializations. A cold-cache test translated all 202 compositor functions
+without launching the external tools. The full offscreen RX 7600 suite
+passed. A sample specialization of `fixed_frag_lpf_cpf` still took about
+1.6 seconds cold. The prewarmed module matched byte for byte and loaded in
+about 17 ms in a new process, including hashing the translator library.
+The shutdown log confirms SIGABRT and the available records leave its
+cause undetermined. The 0.0.16 candidate is staged for further hardware
+validation. The machine is using the CPU framebuffer.
+
+## Compositor pipeline and frame preparation (2026-11-18)
+
+Metal 0.0.15 compares buffer-backed texture rows against their staging
+contents. Unchanged pixels keep the existing GPU image. The IOSurface
+comparison also detects writes that leave the seed unchanged. Raw client
+memory continues to refresh on use. A full-frame pixel comparison caught
+intermittent changes in a Core Animation image when skipping raw client
+uploads, and refreshing those uploads restored parity across three runs.
+Texture views use the same source and mirror as their backing texture.
+The IOSurface's GPU allocation and staging are prepared on first use. The
+loaded 0.0.115 kernel passed the legacy, mixed-resolution, continuously
+active, resize and concurrent-capture profiles. The eager staging path
+had 40 allocation failures in the legacy profile. Delaying staging alone
+still failed six allocations in the mixed-resolution profile before GPU
+allocation was also deferred.
+
+Single-color passes can clear through Vulkan's attachment load operation.
+The GPU keeps intermediate images resident and reads them back when a CPU
+consumer requests pixels. IOSurface output keeps its mirror for macOS
+consumers and CPU fallback. When the final render batch writes a leased
+display surface, it records the GPU copy to scanout VRAM in that same
+submission. The lease is published after GPU completion and IOSurface
+writeback. The spare-VRAM test verified 26,624 pixels per run in VRAM and
+staging. Across three pairs it averaged 2.09–2.12 ms per frame with the
+combined submission and 3.16–3.20 ms with separate submissions.
+For large IOSurfaces, four CPU workers compare and copy separate ranges of
+rows. Three 4K A/B comparisons measured 53.25–58.57 FPS with serial copies
+and 65.96–68.43 FPS with four workers. All final images were pixel-identical.
+The profiled p95 with four workers ranged from 15.46 to 16.75 ms. The 4K
+60 FPS budget was missed seven times in one run and zero times in the other
+two runs.
+
+The opt-in `RN_MTL_ASYNC_FRAMES=1` mode lets the caller prepare the next frame
+while the command queue executes the previous one. The tests verify two
+separate 1080p render targets, completion order and output pixels over 48
+changing frames. QuartzCore also passes its offscreen animation in this
+mode. The compositor submits through one Vulkan graphics queue. A read-only
+probe of the installed RADV ICD reported one graphics-capable queue and one
+dedicated compute queue. A dedicated compute dispatch then returned all
+1,048,576 expected values. Physical presentation still needs testing with
+the installed build and the independent CPU fallback.
+
+## Black-screen repair and offscreen measurements (2026-11-18)
+
+The 17:47 WindowServer trial confirmed 271 hardware flips. Three five-second
+animation samples measured 0.79–2.17 flips/s, with zero CPU scanout copies.
+The trial WindowServer aborted when it failed to allocate an image staging
+buffer for a 1920×1080 BGRA screen capture. The next WindowServer also
+aborted in CoreDisplay initialization after the scanout returned to the CPU.
+The system watchdog rebooted at 17:53 and the CPU desktop recovered.
+
+An offscreen reproduction using the installed probe 0.0.115 alternated
+1913×996 and 1920×1080 BGRA images with up to 36 live allocations. It had 35
+allocation failures and 35 additional GPU VM mapping rollbacks in 200 cycles.
+Probe 0.0.116 grows the shared user page-table reservation from 1 to 4 MiB,
+walks the page-table tree once per 2 MiB portion of a mapping, and reclaims
+empty leaves after both GPU hubs acknowledge invalidation. The reservation
+and pool tests exercise reuse across 640 leaves and partial unmaps that share
+a leaf. The signed kernel build still needs hardware validation after boot.
+
+Metal 0.0.13 reuses a bounded set of idle Vulkan texture and staging pairs.
+After recycling, the staging bytes are zeroed and uploaded before use. A
+failed allocation discards idle images and tries again. With the same loaded
+kernel and 24 live textures, 144 allocation cycles averaged 106.67 ms with
+recycling disabled and 11.47 ms with recycling enabled. Both runs completed
+without allocation failures. A separate recycled-image test made 64 GPU
+copies to spare scanout VRAM. All 13,312 pixel checks matched, and the copy
+averaged 1.07 ms after warmup. DCN remained on the existing CPU desktop.
+
+The WindowServer sample spent 1,870 of 1,907 samples on the shadow pipeline
+creation path in AIR translation. A bounded cache now retains
+successful SPIR-V translations in each process, including specializations
+WindowServer cannot write to the shared cache. With a read-only disk cache,
+24 repeated calls per SkyLight shadow fragment averaged 0.120–0.125 ms
+with the resident cache and 292.758–302.410 ms without it. The first
+translation still took hundreds of milliseconds. The generated SPIR-V and
+reflection matched with the cache on and off.
+
+The direct trial watcher now verifies a new CPU WindowServer PID survives
+30 seconds after rollback. If hot recovery repeatedly fails, it requests a
+clean boot with the CPU switches already restored. Mock tests cover stable
+recovery, repeating crashes, and an unstarted trial. Replacing WindowServer
+interrupts Codex on this machine. No trial or restart was scheduled during
+the offscreen validation. The real desktop still has to pass the 60 FPS gate.
+
+## Metal desktop prerequisites
+
+`make test-metal-desktop` builds a separate, signed test bundle and exercises
+the GPU on the running CPU desktop. The test bundle has its own bundle ID
+and can enable Metal inside the two test programs. The shipping bundle still
+honors the system-wide CPU gate. Direct display trials require a passing
+record for the current boot and matching hashes for the installed Metal
+plug-in, AIR translator and RADV driver. Each preflight keeps its logs and
+before/after GPU VM counters in a dated run directory.
+
+| Layer | Current evidence |
+| --- | --- |
+| GPU initialization and execution | Metal and Vulkan compute, indirect dispatch, indirect and indexed indirect draws, buffer offsets and alignment errors |
+| Resource creation and sharing | Pixel formats, buffer blits, IOSurface copies, inaccessible external buffers, and cross-process shared events |
+| Texture subresources | 2D arrays, cube arrays, 3D image type, mipmap generation on the GPU, nested texture views, independent face and mip writes, and rendering to array layers |
+| Render state and synchronization | BGRA color resolve at 4× MSAA, depth and stencil, depth bias, render barriers, and render-to-blit fences across command queues |
+| Resource heaps | Shared and private Vulkan allocations, automatic and explicit placements, rendering into a placed texture, and automatic-heap space reuse |
+| Compositor and shader translation | 360 changing 1080p IOSurface frames at 127.28 FPS, with no invalid frames and a p95 of 8.77 ms. Translator inventory accepted all 161 functions in the selected QuartzCore slice and all 37 SkyLight functions |
+| Capture-sized resources | Up to 36 live IOSurface textures, 200 create/destroy cycles, and last-pixel checks on GPU output. Probe 0.0.115 still failed 40 allocations and added 40 GPU VM mapping rollbacks |
+| Presentation and recovery | GPU copies into spare VRAM and direct DCN flips verified separately. The direct trial watcher checks rollback and uses a clean CPU boot if the CPU WindowServer fails to stay up |
+
+Metal 0.0.14 reads each written backing image once at the end of a render
+batch, even when several passes write through different views. Earlier
+passes remain visible to later GPU work through Vulkan barriers. IOSurface
+mirroring still preserves pixels for existing macOS consumers and CPU
+fallback. The direct presentation path uses a GPU transfer to scanout VRAM
+followed by a DCN flip, and still depends on the IOSurface mirror for its
+current handoff and fallback protocol.
+
+Open Metal items include the argument-buffer ABI and binding tables, the
+full indirect command buffer API, sparse heaps, split depth/stencil
+attachments, depth/stencil resolve, and broader sharing semantics. The
+plug-in reports supported sample counts from Vulkan and reports shared
+texture handles and counting occlusion queries as unavailable. The
+feature-family advertisements still need an audit against the
+[Metal feature tables](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf).
+
+## 1080p compositor performance and scanout (2026-11-18)
+
+The 16:42 desktop trial failed during WindowServer initialization. The newly
+built probe omitted `NAVI33_RLC_AUTOLOAD_UNSAFE=1`, which this machine's
+existing native boot uses. IORegistry reported `autoload_build_enabled=0`
+and `native_ready=0`. WindowServer logged that RADV found no physical
+device and aborted in `CoreDisplay_CreateDisplayForCGXDisplayDevice`. The
+system watchdog rebooted the machine and the test job reasserted the CPU
+framebuffer gate. This run produced no desktop frame-rate result.
+
+Probe 0.0.114 was then built in a separate output directory with the
+previously used RLC flag and the Metal package was rebuilt with the
+previously working RADV library. After reboot, RADV identified the RX 7600
+and checked all 256 values. Graphics and compute submissions reached
+their fences with zero reported faults. The desktop trial now requires
+those checks before enabling CoreDisplay's GPU switches. Its watchdog
+restores CPU mode early if the trial WindowServer exits.
+
+The 17:01 trial verified `CompositorMetal::CompositeLayersToDestination`
+and detected the animation marker in the physical scanout buffer. The
+marker changed three to eight times per measured second. The first six
+CPU output copies took 93–105 ms per 1080p frame. Source mapping took
+116–315 µs. The samples also showed repeated pipeline compilation during
+shadow rendering. The watchdog restored the CPU framebuffer at 17:02:51.
+The next boot saved `Kernel-2026-11-18-170504.panic`. Its Accel2 0.0.11
+UUID matches the trial binary, and the fault at `rnWatchPipeClient + 0x81`
+matches the instruction reading `pipe + 0x238` from the private pipe pointer
+in the old client. Retaining the client for the experimental handoff did
+not keep that pointer valid across WindowServer teardown. Accel2 0.0.13
+removes the diagnostic timer and uses the existing validation, submission,
+copy and flip counts for trial diagnostics. The next hardware run checks
+the CPU WindowServer for 30 seconds after rollback before marking it complete.
+
+The standalone Vulkan compositor then presented 360 DCN-confirmed flips
+in six seconds at 1080p60. The GPU transfer took 1.09 ms on average. DCN
+restored the desktop's scanout on exit. This workload blended an overlay
+over the software desktop.
+
+Metal 0.0.12, Accel2 0.0.13 and probe 0.0.115 provide an opt-in path from the
+WindowServer Vulkan image to a VRAM scanout slot. The display pipe learns
+the IOSurface IDs used by actual display transactions. It flips at vertical
+blank only when the GPU transfer has completed and the IOSurface ID and
+seed match the transaction. CPU copies into the live scanout remain
+available for unmatched frames, and the plug-in still updates the
+IOSurface for its existing consumers. Release sends the display back to
+surface 0. The separate `rednavi-accel2-dcn-flips` counter counts
+confirmed flips. It excludes CPU copies.
+
+`scripts/rn_test_display.sh start-direct` enables this path during the
+rollback-protected trial. The candidate's Vulkan transfer wrote 64
+changing images into the two spare VRAM buffers, averaging 1.05 ms after
+warmup, with all 13,312 sampled pixels correct. Desktop performance on
+this path still requires an on-screen run.
+
+Metal 0.0.11 records up to eight consecutive render passes in one Vulkan
+command buffer. It waits before a CPU blit, compute dispatch, event, or
+IOSurface writeback. The 1080p QuartzCore benchmark issued six render
+passes per frame and sampled the changing IOSurface output every frame.
+
+On the RX 7600, three A/B runs of 360 measured frames each gave 75.73–77.01
+FPS with `RN_VK_DISABLE_RENDER_BATCH=1` and 129.75–130.23 FPS with batching.
+P95 dropped from 13.84–14.41 ms to 8.75–8.89 ms. All 1,080 batched frames
+were within 10 ms in these runs, and the six final PNGs were identical.
+Build the harness with `make build/Release/ca_renderer_test`. Run it with
+`RN_COMPOSITE_FRAMES=360`, the Metal bundle's absolute path, and a PNG
+output path. The bundle must enable the Metal path in that process. The
+measurements used private test copies of the bundle while the system-wide
+gate stayed on the CPU framebuffer. These figures measure offscreen
+rendering and IOSurface writeback.
+
+The current installation returned `kLiveBoBadSurface` when the standalone
+GPU compositor attempted to map surface 0. Publishing `RedNaviFB` sets
+`fbReady` without filling the Navi 32 mode fields. The probe now chooses the
+Navi 33 DCN path for mapping and flipping regardless of framebuffer
+publication. Accel2 0.0.11 also copies packed scanout pixels in one call,
+avoids per-pixel divisions for scaling, and logs map and copy durations.
+
+The running display exposes one 1920×1080 mode at 60 Hz. A desktop acceptance run
+requires loading the updated driver and observing the physical display
+under continuous animation. The frame-rate tool measures completed copies
+with a monotonic clock. GPU page flips and the WindowServer copy path need
+their own on-screen measurements before reporting physical output FPS.
+
 ## Current state after the bounded test (2026-11-18)
 
 The user confirmed that the desktop with Metal plug-in 0.0.9 was interactive
