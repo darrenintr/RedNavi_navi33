@@ -36,6 +36,8 @@ fi
 case "$MODE" in
     start|start-direct|probe)
         RECOVERY=${3:-hot-restart}
+        # The watchdog can be given more time: the desktop of a development session is to last.
+        LIMIT=${RN_DISPLAY_TEST_LIMIT:-90}
         case "$RECOVERY" in
             hot-restart) ;;
             reboot-to-cpu) [ "$MODE" = start-direct ] || exit 2 ;;
@@ -63,7 +65,7 @@ case "$MODE" in
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>Label</key><string>$LABEL</string>
-<key>ProgramArguments</key><array><string>/bin/sh</string><string>$SCRIPT</string><string>watch</string><string>$STATE</string><string>$MODE</string><string>$RECOVERY</string></array>
+<key>ProgramArguments</key><array><string>/bin/sh</string><string>$SCRIPT</string><string>watch</string><string>$STATE</string><string>$MODE</string><string>$RECOVERY</string><string>$LIMIT</string></array>
 <key>RunAtLoad</key><true/>
 <key>StandardOutPath</key><string>$STATE/watch.log</string>
 <key>StandardErrorPath</key><string>$STATE/watch.log</string>
@@ -110,7 +112,7 @@ PLIST
             exit 0
         fi
         touch "$STATE/armed"
-        LIMIT=90
+        LIMIT=${5:-90}
         [ "${3:-start}" != probe ] || LIMIT=2
         TEST_PID=
         TEST_EXITED=0

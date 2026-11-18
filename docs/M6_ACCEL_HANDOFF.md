@@ -1,5 +1,61 @@
 # M6 handoff: transactions work; interactive desktop validation is pending
 
+## The GPU desktop of a development session (2026-11-18)
+
+The plug-in 0.0.19 ran on the card that drives the display, so that the work
+goes on with the real compositor and the log of the plug-in can be watched
+while it runs.
+
+**The switch.** `scripts/rn_gpu_desktop.sh` has the four moves:
+
+```
+sudo sh scripts/rn_gpu_desktop.sh on [ready-file]   # the card takes the display
+sh scripts/rn_gpu_desktop.sh accept <state-dir>      # the desktop stays
+sudo sh scripts/rn_gpu_desktop.sh off                # the CPU framebuffer comes back
+sh scripts/rn_gpu_desktop.sh status                  # what the display is doing
+sh scripts/rn_gpu_desktop.sh follow                  # the live log of the plug-in
+sh scripts/rn_gpu_desktop.sh flip [seconds]          # the rate of the flips
+```
+
+`on` is the switch of the bounded trial (scripts/rn_test_display.sh
+start-direct), with a watchdog of an hour instead of 90 seconds, because the
+login of the user takes a while and the desktop is to last. It asks for the
+preflight to have passed for this boot and for the installed bundle, the
+accelerator to be registered and the probe to be able to write the scanout.
+The state directory it prints is the one `accept` takes: until it is accepted
+the watchdog returns the machine to the CPU framebuffer.
+
+**The way back** needs no password: the file /Users/Shared/rednavi-off, which
+the plug-in reads at the start of every process. `off` writes it, takes the
+switches of CoreDisplay back and restarts the display session; if the window
+server does not stay up, it asks for a boot into the CPU framebuffer.
+
+**The live log.** The plug-in writes to the subsystem org.rednavi.metal, so
+the log of a running desktop is:
+
+```
+log stream --style compact --level debug --predicate 'subsystem == "org.rednavi.metal"'
+```
+
+The capture of this session is at /Users/Shared/rednavi-live/metal.log.
+
+**The translator of the bundle is now checked.** The Makefile takes the paired
+build of the translator (the one that reads prepared AIR text) from
+/Users/Shared/rednavi-air/vk-paired, and refuses to build a bundle whose
+translator has another hash, because the stock build takes the window server
+down (the cache holds nothing for it). Another build can be tried with
+RN_AIR_ALLOWED_HASH, and then its cache must be warmed first.
+
+**The loop of a development session.** The hash of the driver binary changes
+with every link, so the bundle has to be installed again after every build,
+and the window server has to be started again to load it:
+
+```
+make
+sudo sh scripts/rn_stage_mtl_bundle.sh build/Release/RedNaviMTLDriver.bundle
+sudo killall -9 WindowServer
+```
+
 ## The trial of 21:59, and the translator that the plug-in must ship (2026-11-18)
 
 The image of a surface is now kept for that surface, with its host copy, so

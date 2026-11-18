@@ -230,7 +230,12 @@ endif
 RN_RADV_DYLIB ?= $(OUT)/vk/libvulkan_radeon.dylib
 # The AIR to SPIR-V translator and the tools it runs. They are built elsewhere (the translator is a component of its own under the LGPL,
 # docs/M6_AIR_TRANSLATOR_LICENCE.md) and are copied into the bundle when they are there: the window server may only map executable code under /Library/GPUBundles.
-RN_AIR_DIR ?= $(OUT)/vk
+# The translator the window server can use is the prepared one, in /Users/Shared/rednavi-air/vk-paired: the stock build in $(OUT)/vk makes the window server
+# crash, because its modules are not in the cache and the window server may not run the translator itself.
+RN_AIR_DIR ?= $(if $(wildcard /Users/Shared/rednavi-air/vk-paired/librn_air2spirv.dylib),/Users/Shared/rednavi-air/vk-paired,$(OUT)/vk)
+# The hash the translator in the bundle must have. Another build can be tried with RN_AIR_ALLOWED_HASH, but then the cache of that build must be warmed first.
+RN_AIR_PREPARED_HASH := b871502df63b64d1388bb6942563e2fb79a44c3c65705c062721a704500e4005
+RN_AIR_ALLOWED_HASH ?=
 RN_AIR_FILES := librn_air2spirv.dylib llvm-dis spirv-val libLLVM.dylib libSPIRV-Tools.dylib
 # The licence of the translator travels with it: the library is LGPL-3.0-or-later, and section 4 of that licence asks for the texts to be there (RedNaviMTL/licenses).
 $(MTLBUNDLE): RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c $(wildcard RedNaviMTL/*.h) RedNavi/rn_uapi.h $(wildcard RedNaviMTL/licenses/*.txt) RedNaviMTL/Info.plist
@@ -240,6 +245,13 @@ $(MTLBUNDLE): RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c Red
 	@if [ "$(RN_MTL_OFFSCREEN_TEST)" = 1 ]; then plutil -replace CFBundleIdentifier -string org.rednavi.RedNaviMTLPreflight $(MTLBUNDLE)/Contents/Info.plist; fi
 	@if [ -f $(RN_RADV_DYLIB) ]; then mkdir -p $(MTLBUNDLE)/Contents/Resources/vk; cp $(RN_RADV_DYLIB) $(MTLBUNDLE)/Contents/Resources/vk/libvulkan_radeon.dylib; $(call SIGN,$(MTLBUNDLE)/Contents/Resources/vk/libvulkan_radeon.dylib); else echo "no RADV at $(RN_RADV_DYLIB): the bundle gets no ICD"; fi
 	@for f in $(RN_AIR_FILES); do if [ -f $(RN_AIR_DIR)/$$f ]; then cp $(RN_AIR_DIR)/$$f $(MTLBUNDLE)/Contents/Resources/vk/; $(call SIGN,$(MTLBUNDLE)/Contents/Resources/vk/$$f); echo "the bundle has $$f"; fi; done
+	@if [ -f $(MTLBUNDLE)/Contents/Resources/vk/librn_air2spirv.dylib ]; then \
+	  h=`/usr/bin/shasum -a 256 $(MTLBUNDLE)/Contents/Resources/vk/librn_air2spirv.dylib | cut -d' ' -f1`; \
+	  if [ "$$h" != "$(RN_AIR_PREPARED_HASH)" ] && [ "$$h" != "$(RN_AIR_ALLOWED_HASH)" ]; then \
+	    echo "the translator in the bundle is $$h and not the prepared one $(RN_AIR_PREPARED_HASH): the window server may crash with it"; exit 1; \
+	  fi; \
+	  echo "the bundle has the translator $$h"; \
+	fi
 	@mkdir -p $(MTLBUNDLE)/Contents/Resources/licenses; cp RedNaviMTL/licenses/*.txt $(MTLBUNDLE)/Contents/Resources/licenses/; echo "the bundle has the licence of the translator"
 	xattr -cr $(MTLBUNDLE)
 	$(call SIGN,$(MTLBUNDLE))
