@@ -1,5 +1,51 @@
 # M6 handoff: transactions work; interactive desktop validation is pending
 
+## What the desktop of 22:15 showed, and the work it left (2026-11-18)
+
+The desktop ran on the card: the five switches of CoreDisplay on, the gate of
+the direct scanout in place, 19.6 flips a second, and the marker of the
+desktop in the VRAM of the scanout.
+
+**The rate of the display is the rate of the window server.** A frame took
+50.8 ms, and the main thread of the window server was on the processor 71% of
+it (36 samples of a millisecond a frame). The compositor asks for a display
+update 19.68 times a second (it asks whether the render targets can be
+memoryless once a frame), and the transactions follow at the same rate: 196
+transactions in ten seconds, every one of them a flip, none of them refused.
+
+**The hardware is not the limit.** The period of a frame of the display engine
+is 16.67 ms (60 Hz), read from the timing generator, and the flip is not
+pending when the display is looked at.
+
+**The plug-in has 26 ms of the 50 ms of a frame.** The profile of the main
+thread (2120 samples, one a millisecond):
+
+- the comparison of the pixels: 277 samples
+- the copy of the pixels: 264
+- the zeroing of a new host copy: 136
+- the round trips to the kernel for the image and for its host copy: about 157
+- the log of the plug-in: about 40
+
+**The cache of the images turns over.** The compositor asked for 259 different
+surfaces in the capture. The cache holds 96 items and 192 MB of host copies,
+which is 23 surfaces of 1920 by 1080, so the surfaces that come back are often
+not in it: the image is made again, its host copy is made again, and 8 MB are
+zeroed again, every frame. The GART window has 270 MB of its 509 MB free, so
+the budget of the host copies may grow.
+
+**What is left to do:**
+
+1. The comparison and the copy in one pass: `rn_copy_texture_rows` reads the
+   source twice for a surface that changed.
+2. A fresh host copy is not to be zeroed: the comparison is skipped while the
+   mirror is not valid, so the zeroing is thrown away.
+3. The cache: the surfaces that are the least used are the ones that go, and
+   the budget of the host copies may grow.
+4. The log: the capability of the device is written 233 times a second at the
+   debug level.
+5. The rate of the display will follow the frame of the window server; the
+   display engine can do 60.
+
 ## The GPU desktop of a development session (2026-11-18)
 
 The plug-in 0.0.19 ran on the card that drives the display, so that the work
@@ -55,6 +101,67 @@ make
 sudo sh scripts/rn_stage_mtl_bundle.sh build/Release/RedNaviMTLDriver.bundle
 sudo killall -9 WindowServer
 ```
+
+## Developing on the GPU desktop: the loop, the log and the way back
+
+The desktop of a development session runs on the card, so that the log of the
+plug-in can be watched while the work goes on.
+
+**The loop of a development session.** The hash of the driver binary changes
+with every link, so the bundle has to be installed again after every build,
+and the window server has to be started again to load it:
+
+```
+make
+sudo sh scripts/rn_stage_mtl_bundle.sh build/Release/RedNaviMTLDriver.bundle
+sudo killall -9 WindowServer
+```
+
+The user logs in again and the desktop is on the card. The switches of
+CoreDisplay and the gates stay as they are, so nothing else has to be done.
+
+**The preflight.** The switch asks for the preflight to have passed for this
+boot and for the installed bundle (`/bin/sh scripts/rn_metal_preflight.sh
+build/Release`). It runs the whole offscreen matrix and writes the ready
+marker; it takes four minutes. It is to be run after a change of the
+translator and before a switch of the display.
+
+**The translator of the bundle.** The Makefile takes the paired build of the
+translator from /Users/Shared/rednavi-air/vk-paired and refuses to build a
+bundle whose translator has another hash: the stock build takes the window
+server down, because the cache of the translations holds nothing for it. The
+cache is at /Users/Shared/rednavi-air-cache and is filled by
+`tools/air_prewarm` for the three libraries of the system (QuartzCore,
+SkyLight and CoreDisplay). A translator that is not in the cache means that
+the window server finds no device and aborts.
+
+**The live log.** The plug-in writes to the subsystem org.rednavi.metal:
+
+```
+log stream --style compact --level debug --predicate 'subsystem == "org.rednavi.metal"'
+```
+
+The capture of a session is at /Users/Shared/rednavi-live/metal.log and the
+rate of the flips is sampled into /Users/Shared/rednavi-live/flips.log.
+`scripts/rn_gpu_desktop.sh follow`, `status` and `flip` are the short
+cuts.
+
+**The way back.** The file /Users/Shared/rednavi-off makes the plug-in give
+no device to the clients: it can be made over SSH without a password, and it
+is read at the start of every process. `sudo sh scripts/rn_gpu_desktop.sh
+off` writes it, takes the switches of CoreDisplay back and restarts the
+display session; if the window server does not stay up, it asks for a boot
+into the CPU framebuffer.
+
+**The watchdog.** The daemon system/com.rednavi.gpu-watchdog runs every 15
+seconds (scripts/rn_gpu_watchdog.sh). It counts the times the window server
+has changed in ten minutes; when there are three, the desktop on the card did
+not stay up, and the software path comes back. It speaks only when the
+desktop is on the card.
+
+**The safety.** The display is on the card, so a crash of the driver leaves a
+dark screen: the USB copy of the OpenCore EFI without the kexts is the way
+in, and the machine is to be left with SSH enabled.
 
 ## The trial of 21:59, and the translator that the plug-in must ship (2026-11-18)
 
