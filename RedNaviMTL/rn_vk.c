@@ -26,7 +26,7 @@
     X(CreateComputePipelines) X(DestroyPipeline) X(CreatePipelineCache) X(DestroyPipelineCache) \
     X(CreateDescriptorPool) X(DestroyDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) X(CreateCommandPool) \
     X(DestroyCommandPool) X(AllocateCommandBuffers) X(FreeCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) X(CmdBindPipeline) X(CmdBindDescriptorSets) \
-    X(CmdPushConstants) X(CmdDispatch) X(CmdDispatchIndirect) X(CmdPipelineBarrier) X(CreateFence) X(DestroyFence) X(WaitForFences) X(QueueSubmit) X(QueueWaitIdle) X(ResetDescriptorPool) \
+    X(CmdPushConstants) X(CmdDispatch) X(CmdDispatchIndirect) X(CmdPipelineBarrier) X(CreateFence) X(DestroyFence) X(WaitForFences) X(QueueSubmit) X(ResetDescriptorPool) \
     X(CreateQueryPool) X(DestroyQueryPool) X(CmdResetQueryPool) X(CmdWriteTimestamp) X(GetQueryPoolResults) \
     X(CreateImage) X(DestroyImage) X(GetImageMemoryRequirements) X(BindImageMemory) X(CreateImageView) X(DestroyImageView) X(CreateSampler) X(DestroySampler) \
     X(CmdCopyBufferToImage) X(CmdCopyImageToBuffer) X(CmdClearColorImage) X(CmdClearDepthStencilImage) X(CmdResolveImage) X(CmdBlitImage) X(CreateRenderPass) X(DestroyRenderPass) X(CreateFramebuffer) X(DestroyFramebuffer) \
@@ -1443,7 +1443,7 @@ static void mark_deferred_outputs(rn_vk_image *const *im, size_t count) {
 
 // Both callers keep submitLock through cleanup. Splitting these calls lets a
 // host backend advance fences independently of submission. A later fence on
-// this queue confirms all earlier submissions; a successful idle drains all.
+// this queue confirms all earlier submissions.
 static _Thread_local rn_vk_submit_observer submitObserver;
 
 rn_vk_submit_observer rn_vk_observe_submits(rn_vk_submit_observer observer) {
@@ -1474,25 +1474,43 @@ static VkResult submit_command(rn_vk *vk, const char *path, VkCommandBuffer cb,
     return result;
 }
 
-static int wait_command(rn_vk *vk, const char *path, VkFence fence, uint64_t serial, int *executed) {
-    uint64_t start = rn_profile_start();
-    VkResult wait = vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, 8000000000ull);
-    if (wait == VK_ERROR_DEVICE_LOST) vk->deviceFailed = 1;
+static const uint64_t submit_timeout_ns = 8000000000ull;
+static const uint64_t recovery_timeout_ns = 1000000000ull;
+
+// Called with submitLock held. Recover the specific fence with another
+// bounded wait. QueueWaitIdle has no deadline and can wedge the caller.
+static int resolve_fence_wait(rn_vk *vk, const char *path, VkFence fence, uint64_t serial,
+                              VkResult wait, uint64_t start, uint64_t elapsed, int *executed) {
     *executed = wait == VK_SUCCESS;
     if (*executed && serial > vk->completed) vk->completed = serial;
-    if (start) rn_profile_emit("fence_wait", path, rn_profile_now() - start, 0, wait, vk->submitted - vk->completed);
-    if (!*executed && wait != VK_ERROR_DEVICE_LOST) {
-        start = rn_profile_start();
-        VkResult idle = vk->QueueWaitIdle(vk->queue);
-        if (idle == VK_ERROR_DEVICE_LOST) vk->deviceFailed = 1;
-        *executed = idle == VK_SUCCESS;
-        if (*executed) vk->completed = vk->submitted;
-        if (start) rn_profile_emit("drain", path, rn_profile_now() - start, 0, idle, vk->submitted - vk->completed);
-        if (!*executed && idle != VK_ERROR_DEVICE_LOST) {
-            vk->deviceFailed = vk->quarantined = 1;
-            return RN_VK_UNCONFIRMED;
+    if (start) rn_profile_emit("fence_wait", path, elapsed, 0, wait, vk->submitted - vk->completed);
+    if (wait != VK_SUCCESS) {
+        VkResult recovered = wait;
+        if (wait != VK_ERROR_DEVICE_LOST) {
+            start = rn_profile_start();
+            recovered = vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, recovery_timeout_ns);
+            *executed = recovered == VK_SUCCESS;
+            if (*executed && serial > vk->completed) vk->completed = serial;
+            if (start) rn_profile_emit("recovery_wait", path, rn_profile_now() - start, 0, recovered,
+                vk->submitted - vk->completed);
         }
+        if (!*executed) {
+            vk->deviceFailed = 1;
+            if (recovered != VK_ERROR_DEVICE_LOST) {
+                vk->quarantined = 1;
+                return RN_VK_UNCONFIRMED;
+            }
+        }
+        return 3;
     }
+    return vk->deviceFailed ? 3 : 0;
+}
+
+static int wait_command(rn_vk *vk, const char *path, VkFence fence, uint64_t serial, int *executed) {
+    uint64_t start = rn_profile_start();
+    VkResult wait = vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, submit_timeout_ns);
+    const int rc = resolve_fence_wait(vk, path, fence, serial, wait, start,
+        start ? rn_profile_now() - start : 0, executed);
     if (*executed && vk->sampledBytes) {
         uint64_t ticks[2];
         VkResult result = vk->GetQueryPoolResults(vk->dev, vk->readbackQueries, 0, 2, sizeof(ticks), ticks,
@@ -1502,7 +1520,7 @@ static int wait_command(rn_vk *vk, const char *path, VkFence fence, uint64_t ser
             ns = (uint64_t)(((ticks[1] - ticks[0]) & vk->timestampMask) * (double)vk->timestampPeriod);
         rn_profile_emit("readback_gpu_sample", path, ns, vk->sampledBytes, result, -1);
     }
-    return wait == VK_SUCCESS ? 0 : 3; // preserve the timeout/error even if the drain succeeded
+    return rc;
 }
 
 typedef struct {
@@ -1961,29 +1979,17 @@ int rn_vk_render_batch_retire(rn_vk_render_batch *batch) {
     rn_vk *vk = batch->vk;
     uint64_t start = rn_profile_start();
     VkResult waited = batch->serial ?
-        vk->WaitForFences(vk->dev, 1, &batch->fence, VK_TRUE, 8000000000ull) : VK_SUCCESS;
+        vk->WaitForFences(vk->dev, 1, &batch->fence, VK_TRUE, submit_timeout_ns) : VK_SUCCESS;
     uint64_t elapsed = start ? rn_profile_now() - start : 0;
     lock_submit(vk);
     if (!batch->serial) return retire_render_batch(batch, 0, 0);
-    int executed = waited == VK_SUCCESS;
-    if (executed && batch->serial > vk->completed) vk->completed = batch->serial;
-    if (start) rn_profile_emit("fence_wait", "render_async", elapsed, 0, waited, vk->submitted - vk->completed);
-    if (!executed) {
-        start = rn_profile_start();
-        VkResult idle = waited == VK_ERROR_DEVICE_LOST ? waited : vk->QueueWaitIdle(vk->queue);
-        executed = idle == VK_SUCCESS;
-        if (executed) vk->completed = vk->submitted;
-        if (start) rn_profile_emit("drain", "render_async", rn_profile_now() - start, 0, idle, vk->submitted - vk->completed);
-        if (!executed) {
-            vk->deviceFailed = 1;
-            if (idle != VK_ERROR_DEVICE_LOST) {
-                vk->quarantined = 1;
-                pthread_mutex_unlock(&vk->submitLock);
-                return RN_VK_UNCONFIRMED;
-            }
-        }
+    int executed;
+    int rc = resolve_fence_wait(vk, "render_async", batch->fence, batch->serial, waited, start, elapsed, &executed);
+    if (rc == RN_VK_UNCONFIRMED) {
+        pthread_mutex_unlock(&vk->submitLock);
+        return rc;
     }
-    return retire_render_batch(batch, executed, waited == VK_SUCCESS && !vk->deviceFailed ? 0 : 3);
+    return retire_render_batch(batch, executed, rc);
 }
 
 int rn_vk_image_sync_to_host(rn_vk *vk, rn_vk_image *image) {

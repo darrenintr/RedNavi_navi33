@@ -7,9 +7,9 @@
 static struct {
     pthread_mutex_t lock;
     pthread_cond_t changed;
-    unsigned created, pending, signaled, waits, drains, freed, destroyed, reset, discarded;
+    unsigned created, pending, signaled, waits, recoveries, freed, destroyed, reset, discarded;
     int timeout, reject;
-    VkResult drain_result;
+    VkResult recovery_result;
 } gpu = {.lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER};
 
 static VkResult create_fence(VkDevice dev, const VkFenceCreateInfo *info,
@@ -33,23 +33,21 @@ static VkResult submit(VkQueue q, uint32_t count, const VkSubmitInfo *info, VkFe
 static VkResult wait_fence(VkDevice dev, uint32_t count, const VkFence *fence, VkBool32 all, uint64_t timeout) {
     (void)dev;
     pthread_mutex_lock(&gpu.lock);
-    assert(count == 1 && all && timeout == 8000000000ull && (uintptr_t)*fence <= gpu.pending);
-    gpu.waits++;
+    assert(count == 1 && all && (uintptr_t)*fence <= gpu.pending);
+    VkResult result;
+    if (timeout == recovery_timeout_ns) {
+        gpu.recoveries++;
+        result = gpu.recovery_result;
+    } else {
+        assert(timeout == submit_timeout_ns);
+        gpu.waits++;
+        result = gpu.timeout ? VK_TIMEOUT : VK_SUCCESS;
+    }
     pthread_cond_broadcast(&gpu.changed);
-    while (!gpu.timeout && gpu.signaled < (uintptr_t)*fence)
+    while (result == VK_SUCCESS && gpu.signaled < (uintptr_t)*fence)
         pthread_cond_wait(&gpu.changed, &gpu.lock);
     pthread_mutex_unlock(&gpu.lock);
-    return gpu.timeout ? VK_TIMEOUT : VK_SUCCESS;
-}
-
-static VkResult drain(VkQueue q) {
-    (void)q;
-    pthread_mutex_lock(&gpu.lock);
-    gpu.drains++;
-    pthread_cond_broadcast(&gpu.changed);
-    while (gpu.drain_result == VK_SUCCESS && gpu.signaled < gpu.pending) pthread_cond_wait(&gpu.changed, &gpu.lock);
-    pthread_mutex_unlock(&gpu.lock);
-    return gpu.drain_result;
+    return result;
 }
 
 static void assert_idle(void) { assert(gpu.signaled == gpu.pending); }
@@ -134,14 +132,14 @@ static void *finish_batch(void *arg) {
 static void test_retirement(rn_vk *vk, int timeout) {
     gpu.timeout = timeout;
     unsigned retired = gpu.freed, resets = gpu.reset, discarded = gpu.discarded;
-    unsigned waits = gpu.waits, drains = gpu.drains;
+    unsigned waits = gpu.waits, recoveries = gpu.recoveries;
     worker_args work = {.vk = vk};
     pthread_t worker;
     assert(!pthread_create(&worker, NULL, finish_batch, &work));
     pthread_mutex_lock(&gpu.lock);
-    while (gpu.waits == waits || (timeout && gpu.drains == drains))
+    while (gpu.waits == waits || (timeout && gpu.recoveries == recoveries))
         pthread_cond_wait(&gpu.changed, &gpu.lock);
-    // QueueSubmit has returned. GPU work is still pending even after timeout.
+    // QueueSubmit has returned. Recovery still waits for this exact fence.
     assert(gpu.signaled < gpu.pending && gpu.freed == retired && gpu.destroyed == retired);
     assert(gpu.reset == resets && gpu.discarded == discarded);
     assert(pthread_mutex_trylock(&vk->submitLock) == EBUSY);
@@ -150,7 +148,7 @@ static void test_retirement(rn_vk *vk, int timeout) {
     pthread_mutex_unlock(&gpu.lock);
     assert(!pthread_join(worker, NULL));
     assert(work.result == (timeout ? 3 : 0));
-    assert(gpu.drains == drains + timeout && gpu.freed == retired + 1 && gpu.destroyed == gpu.freed);
+    assert(gpu.recoveries == recoveries + timeout && gpu.freed == retired + 1 && gpu.destroyed == gpu.freed);
     assert(gpu.reset == resets + !timeout && gpu.discarded == discarded + timeout);
     assert(vk->submitted == vk->completed);
     gpu.timeout = 0;
@@ -254,7 +252,7 @@ static void test_frame_ring(rn_vk *vk) {
     rn_vk_render_batch *stuck = record_frame(vk);
     assert(!rn_vk_render_batch_submit(stuck) && submissions == 4);
     freed = gpu.freed;
-    gpu.drain_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+    gpu.recovery_result = VK_ERROR_OUT_OF_HOST_MEMORY;
     assert(rn_vk_render_batch_retire(stuck) == RN_VK_UNCONFIRMED);
     assert(rn_vk_device_failed(vk) && rn_vk_device_quarantined(vk));
     assert(gpu.freed == freed && vk->frameSlots && !rn_vk_render_batch_begin(vk));
@@ -342,7 +340,7 @@ static void test_surface_rows(void) {
 
 int main(void) {
     alarm(15); // a missing wakeup must fail the test in CI
-    rn_vk vk = {.QueueSubmit = submit, .WaitForFences = wait_fence, .QueueWaitIdle = drain,
+    rn_vk vk = {.QueueSubmit = submit, .WaitForFences = wait_fence,
         .CreateFence = create_fence, .DestroyFence = destroy_fence, .EndCommandBuffer = end_buffer,
         .FreeCommandBuffers = free_buffer, .DestroyFramebuffer = destroy_framebuffer,
         .ResetDescriptorPool = reset_pool, .DestroyDescriptorPool = destroy_pool};
