@@ -8,6 +8,75 @@
 > Numbers, register offsets and firmware versions measured on the Navi 32 do **not**
 > hold for the Navi 33; `docs/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
 
+## The performance of the desktop, and the seed of the surfaces (2026-11-19, 20:35 to 21:00)
+
+The desktop of the card was running when this session started, and it was measured from the outside: the log of the
+plug-in, the properties of the probe, the rate of the flips and the frames of a screen recording.
+
+### What the machine said
+
+| 2026-11-19, 20:37, the desktop on the card | Measured |
+| --- | --- |
+| Command buffers of the compositor | 302 to 307 in 5 s (about 60 a second), 9.38 to 9.71 ms each on average, 19 to 21 ms at worst |
+| Textures of the plug-in | 432 to 434 alive (153 MB), about 60 made and 60 gone a second |
+| Confirmed flips of the display | about 23 to 31 a second (the display engine can do 60) |
+| The fault latches of the card | `navi33-mmhub-vm.fault_status=0x933`, `fault_addr_lo=0x5010` (the display engine in the console region, not the path of the GPU VM), `gfx_fault_status=0`, `navi33-queue-stall` all zero |
+
+The plug-in costs 9.4 ms of every command buffer and the compositor asks for 60 of them a second, so the plug-in
+holds about 56 percent of one core. The display does 23 to 31 flips: the rest of the frame is the work of the
+compositor itself, which is not ours to change.
+
+### The comparison is the cost, and the seed is what says whether it is needed
+
+The trace of the 19:00 measurement says the same about the cost: 104.4 GB were compared in 65 seconds against 6.4 GB
+of copy, and only six percent of the rows change. The win is in not comparing.
+
+The seed of an IOSurface says whether its content moved: a writer advances it when it writes. It is not trusted
+today, because a writer was seen changing the pixels without advancing it. The import path counts the three cases of
+that question now, and prints them in the line of the commit:
+
+    seed audit: N comparisons, M with the seed moved, K with the content changed and the seed still
+
+The third number is the one that decides. When it stays at zero, the comparison of a surface whose seed did not move
+can be skipped, and the fast path that does it is behind `RN_MTL_SURFACE_SEED=1` (`RedNaviMTL/rn_surface_seed.h`
+holds the decision, and the host test covers it). The fast path is off by default and is to be measured with the audit
+before it is trusted: a writer that changes the pixels without advancing the seed puts a stale frame on the screen.
+
+The GPU timestamps are a measurement and are only taken when the trace is on now. The desktop paid 1.84 ms of every
+command buffer for a sample that nothing read.
+
+### The capture of the screen reads a frame that is not the one on the screen
+
+`screencapture` of the display gives a picture of the wallpaper and of the menu bar of the frontmost application,
+and nothing else: no window, no dock. The screen recording of the same minutes (the file on the desktop of
+2026-11-19, 20:31) shows the windows, the dock and the launcher as they are. The two paths do not read the same
+thing, and the capture does not read the picture the card scans out.
+
+The cause is in the path of the direct scanout: `RedNaviDisplayPipe::performTransaction` takes the surface of the
+compositor out of the transaction and asks the probe to flip the display engine to the surface of the driver
+(`rednavi-dcn-present-surface`). The picture reaches the screen through the copy of the plug-in into that surface,
+and the front buffer that the capture path reads is the one the system drew into before the takeover: nothing
+updates it afterwards. This is not fixed yet. It is the same gap as the zero-copy sharing of the IOSurface that the
+README lists as not done: the framebuffer of the card (`RedNaviFB`) publishes no surface of its own, so there is
+nothing for the capture path to read.
+
+### The trial of the fast path
+
+The audit and the fast path are two runs of the same desktop, with the trace on:
+
+    # the first run: the audit, the comparison happens as it does today
+    launchctl setenv RN_PROFILE_PIPELINE 1
+    launchctl setenv RN_PROFILE_TRACE_FILE /private/tmp/rednavi-pipeline.log
+    sudo killall -9 WindowServer
+
+    # the second run: the fast path, the comparison of a surface whose seed did not move is skipped
+    launchctl setenv RN_MTL_SURFACE_SEED 1
+    sudo killall -9 WindowServer
+
+The line of the commit of the first run answers whether the fast path is safe: the third number of the audit is the
+count of the surfaces whose content changed while the seed stood still. The trace of the second run answers what it
+costs: the `compare` stage of the trace should be gone, and the `mirror_copy` stage should not grow.
+
 ## The desktop of the card, measured and repaired (2026-11-19, 19:00 to 19:35)
 
 The desktop of the RX 7600 ran on the card and was measured. The window server was started again three times in the
