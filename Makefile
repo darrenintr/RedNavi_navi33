@@ -521,3 +521,12 @@ build/metal_pipeline_test: tests/host/metal_pipeline_test.c RedNaviMTL/rn_vk.c R
 .PHONY: test-metal-pipeline
 test-metal-pipeline: build/metal_pipeline_test
 	python3 tests/host/metal_pipeline_trace_test.py $<
+
+build/metal_command_lifecycle_test: tests/host/metal_command_lifecycle_test.m RedNaviMTL/compute.m RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c $(wildcard RedNaviMTL/*.h)
+	@mkdir -p build
+	$(CC) -fobjc-arc -Ibuild/toolchain/vulkan-headers/include $< RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c \
+		-framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework CoreGraphics -framework ImageIO -o $@
+
+.PHONY: test-metal-command-lifecycle
+test-metal-command-lifecycle: build/metal_command_lifecycle_test
+	RN_MTL_ASYNC_FRAMES=1 ./build/metal_command_lifecycle_test

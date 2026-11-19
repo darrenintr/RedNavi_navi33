@@ -32,4 +32,4 @@ jobs:
       - name: Compile and link the x86_64 Metal plug-in
         run: make build/Release/RedNaviMTLDriver.bundle
       - name: Run native Metal host tests
-        run: make test-metal-pipeline test-metal-descriptor-pool
+        run: make test-metal-pipeline test-metal-descriptor-pool test-metal-command-lifecycle

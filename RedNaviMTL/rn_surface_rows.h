@@ -8,12 +8,15 @@ typedef struct {
     uint64_t compare_ns, copy_ns;
 } rn_row_times;
 
+typedef struct { size_t first, end; } rn_row_damage;
+
 // A packed span is compared/copied as a unit. For padded images each row
 // is independent. The return value counts the bytes actually copied.
 static inline size_t rn_copy_texture_rows(uint8_t *dst, size_t dst_pitch, const uint8_t *src,
                                           size_t src_pitch, size_t row, size_t rows, int compare,
-                                          rn_row_times *times) {
-    if (src_pitch == row && dst_pitch == row) {
+                                          rn_row_times *times, rn_row_damage *damage) {
+    if (damage) *damage = (rn_row_damage){rows, 0};
+    if (!damage && src_pitch == row && dst_pitch == row) {
         row *= rows;
         rows = 1;
     }
@@ -29,6 +32,10 @@ static inline size_t rn_copy_texture_rows(uint8_t *dst, size_t dst_pitch, const 
         memcpy(dst + y * dst_pitch, src + y * src_pitch, row);
         if (times) times->copy_ns += rn_profile_now() - start;
         copied += row;
+        if (damage) {
+            if (damage->first == rows) damage->first = y;
+            damage->end = y + 1;
+        }
     }
     return copied;
 }

@@ -79,9 +79,10 @@ static int framesInFlightTest(id<MTLDevice> device) {
     id<MTLCommandBuffer> blue = clearFrame(queue, targets[1], MTLClearColorMake(0, 0, 1, 1));
     [blue addCompletedHandler:^(id<MTLCommandBuffer> command) { [completionOrder addObject:@1]; }];
     [blue commit];
-    const BOOL queued = red.status == MTLCommandBufferStatusScheduled && blue.status == MTLCommandBufferStatusCommitted;
-    dispatch_semaphore_signal(release);
+    // The blocked scheduled callback must not stall later GPU submission.
     [blue waitUntilScheduled];
+    const BOOL queued = blue.status >= MTLCommandBufferStatusScheduled && blue.status != MTLCommandBufferStatusError;
+    dispatch_semaphore_signal(release);
     [blue waitUntilCompleted];
     [red waitUntilCompleted];
     if (!queued || red.status != MTLCommandBufferStatusCompleted || blue.status != MTLCommandBufferStatusCompleted ||

@@ -1,5 +1,57 @@
 # M6 handoff: transactions work; interactive desktop validation is pending
 
+## Issue #1 optimization build · 2026-11-19
+
+This build layers the three Issue #1 workstreams on the instrumentation PR.
+It keeps synchronous execution as the default. Offscreen test processes can
+set `RN_MTL_ASYNC_FRAMES=1`, `RN_MTL_SURFACE_DAMAGE=1`, and
+`RN_PROFILE_PIPELINE=1` independently for A/B captures.
+
+- **Submission and retirement.** Single-batch render-only command buffers
+  can have two accepted Vulkan submits pending. Each slot borrows a distinct
+  command pool. The retirement worker waits outside the submit lock and keeps
+  the Metal records, uploads, descriptor pools, framebuffers and scanout
+  leases through completion and handoff. A shared resource, IOSurface ID or
+  heap serializes the affected frames. Mixed buffers and externally backed
+  storage take the synchronous path. Event and fence waits let another queue
+  make progress. Timeout drains the queue before freeing anything. Device loss
+  stops admission. If the drain also fails without proving device loss, the
+  plug-in quarantines the affected device and storage through process teardown.
+- **Metal scheduling.** Vulkan acceptance schedules a GPU command buffer.
+  Software-only event operations schedule when they reach the software
+  executor. Completion follows the fence, writeback, seed handoff and
+  presentation. External waits include their respective handlers. From a
+  handler, waits use the execution milestone to allow reentrancy. The private
+  SkyLight submitted-wait selector retains its completion wait. The existing
+  Flush trace shows that SkyLight calls it. The visibility requirement at its
+  return has yet to be measured. [Apple Metal wait semantics](https://developer.apple.com/documentation/metal/mtlcommandbuffer/waituntilcompleted())
+- **IOSurface work.** The opt-in damage path compares pixel rows even when
+  the seed matches. It copies changed rows, uploads their bounding span and
+  writes back only changed rows. Cold or invalid mirrors take the full-upload
+  path. Output still receives a GPU readback and IOSurface lock/unlock for CPU
+  consumers and scanout seed publication. Cache entries are keyed by surface
+  ID, plane, format and layout, with both allocation budgets restored on
+  checkout and old idle entries evicted under pressure. Packed and padded
+  rows share the same correctness rules.
+
+Run `make test test-metal-pipeline test-metal-descriptor-pool`. On macOS,
+`make test-metal-command-lifecycle` also exercises callback reentrancy and
+failure wakeups, two-slot reservation conflicts and CPU read/write of a padded
+4K IOSurface. The mock records real calls to the bridge's submission code
+while advancing fake fences. Its timings and depth describe the test backend.
+
+For driver validation run the offscreen preflight with the existing lab ICD
+and driver, then compare the same scenes with the switches varied one at a
+time. Capture `render_async` submit depth, commit age percentiles, upload
+and writeback bytes, fence/queue drain outcomes, cache and mapping pressure.
+Check the 48-frame test and alternating 1080p targets, cross-queue events,
+seed-stable writes and 4K capture before the separate supervised live trial.
+The live acceptance target remains correct ordered 1080p content with
+60 confirmed DCN flips/s over at least 30 seconds and verified CPU recovery.
+The implementation has host validation. GPU-backed preflight, WindowServer
+visibility, physical flip throughput and automatic desktop recovery require
+the lab trial.
+
 ## Issue #1 phase 1 · 2026-11-19
 
 The instrumentation builds on `dea418a`. The code and host tests are in

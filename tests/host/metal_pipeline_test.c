@@ -9,6 +9,7 @@ static struct {
     pthread_cond_t changed;
     unsigned created, pending, signaled, waits, drains, freed, destroyed, reset, discarded;
     int timeout, reject;
+    VkResult drain_result;
 } gpu = {.lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER};
 
 static VkResult create_fence(VkDevice dev, const VkFenceCreateInfo *info,
@@ -22,15 +23,17 @@ static VkResult submit(VkQueue q, uint32_t count, const VkSubmitInfo *info, VkFe
     (void)q;
     assert(count == 1 && info->commandBufferCount == 1 && *info->pCommandBuffers);
     if (gpu.reject) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    pthread_mutex_lock(&gpu.lock);
     assert((uintptr_t)fence > gpu.pending);
     gpu.pending = (unsigned)(uintptr_t)fence;
+    pthread_mutex_unlock(&gpu.lock);
     return VK_SUCCESS;
 }
 
 static VkResult wait_fence(VkDevice dev, uint32_t count, const VkFence *fence, VkBool32 all, uint64_t timeout) {
     (void)dev;
-    assert(count == 1 && all && timeout == 8000000000ull && (uintptr_t)*fence <= gpu.pending);
     pthread_mutex_lock(&gpu.lock);
+    assert(count == 1 && all && timeout == 8000000000ull && (uintptr_t)*fence <= gpu.pending);
     gpu.waits++;
     pthread_cond_broadcast(&gpu.changed);
     while (!gpu.timeout && gpu.signaled < (uintptr_t)*fence)
@@ -44,15 +47,15 @@ static VkResult drain(VkQueue q) {
     pthread_mutex_lock(&gpu.lock);
     gpu.drains++;
     pthread_cond_broadcast(&gpu.changed);
-    while (gpu.signaled < gpu.pending) pthread_cond_wait(&gpu.changed, &gpu.lock);
+    while (gpu.drain_result == VK_SUCCESS && gpu.signaled < gpu.pending) pthread_cond_wait(&gpu.changed, &gpu.lock);
     pthread_mutex_unlock(&gpu.lock);
-    return VK_SUCCESS;
+    return gpu.drain_result;
 }
 
 static void assert_idle(void) { assert(gpu.signaled == gpu.pending); }
 static VkResult allocate_buffer(VkDevice dev, const VkCommandBufferAllocateInfo *info, VkCommandBuffer *out) {
     (void)dev; assert(info->commandBufferCount == 1);
-    *out = (VkCommandBuffer)(uintptr_t)1;
+    *out = (VkCommandBuffer)(uintptr_t)(gpu.created + 1);
     return VK_SUCCESS;
 }
 static VkResult begin_buffer(VkCommandBuffer cb, const VkCommandBufferBeginInfo *info) {
@@ -88,8 +91,11 @@ static void copy_to_buffer(VkCommandBuffer cb, VkImage image, VkImageLayout layo
 
 static VkResult end_buffer(VkCommandBuffer cb) { assert(cb); return VK_SUCCESS; }
 static void free_buffer(VkDevice dev, VkCommandPool pool, uint32_t count, const VkCommandBuffer *cb) {
-    (void)dev; (void)pool;
-    assert_idle(); assert(count == 1 && *cb); gpu.freed++;
+    (void)dev;
+    assert(count == 1 && *cb);
+    if (pool) assert((uintptr_t)*cb <= gpu.signaled || (uintptr_t)*cb > gpu.pending);
+    else assert_idle();
+    gpu.freed++;
 }
 static void destroy_framebuffer(VkDevice dev, VkFramebuffer fb, const VkAllocationCallbacks *a) {
     (void)dev; (void)a;
@@ -97,7 +103,7 @@ static void destroy_framebuffer(VkDevice dev, VkFramebuffer fb, const VkAllocati
 }
 static void destroy_fence(VkDevice dev, VkFence fence, const VkAllocationCallbacks *a) {
     (void)dev; (void)a;
-    assert_idle(); assert(fence);
+    assert(fence && ((uintptr_t)fence <= gpu.signaled || (uintptr_t)fence > gpu.pending));
 }
 static VkResult reset_pool(VkDevice dev, VkDescriptorPool pool, VkDescriptorPoolResetFlags flags) {
     (void)dev; (void)flags;
@@ -169,17 +175,126 @@ static void test_order(rn_vk *vk) {
     }
 }
 
+static VkResult create_pool(VkDevice dev, const VkCommandPoolCreateInfo *info,
+    const VkAllocationCallbacks *allocator, VkCommandPool *pool) {
+    (void)dev; (void)allocator;
+    static unsigned created;
+    assert(info->flags == VK_COMMAND_POOL_CREATE_TRANSIENT_BIT);
+    *pool = (VkCommandPool)(uintptr_t)++created;
+    return VK_SUCCESS;
+}
+
+typedef struct { rn_vk_render_batch *batch; int result; } retire_work;
+
+static void *retire_frame(void *context) {
+    retire_work *work = context;
+    work->result = rn_vk_render_batch_retire(work->batch);
+    return NULL;
+}
+
+static void signal_fence(unsigned fence) {
+    pthread_mutex_lock(&gpu.lock);
+    gpu.signaled = fence;
+    pthread_cond_broadcast(&gpu.changed);
+    pthread_mutex_unlock(&gpu.lock);
+}
+
+static rn_vk_render_batch *record_frame(rn_vk *vk) {
+    rn_vk_render_batch *frame = rn_vk_render_batch_begin_async(vk);
+    assert(frame);
+    frame->count = 1;
+    return frame;
+}
+
+static void accepted(void *context) { (*(unsigned *)context)++; }
+
+static void test_frame_ring(rn_vk *vk) {
+    vk->CreateCommandPool = create_pool;
+    unsigned submissions = 0;
+    rn_vk_submit_observer previous = rn_vk_observe_submits((rn_vk_submit_observer){accepted, &submissions});
+    rn_vk_render_batch *first = record_frame(vk);
+    assert(!submissions && rn_vk_render_batch_submit(first) == 0 && submissions == 1);
+    const unsigned first_fence = (unsigned)(uintptr_t)first->fence;
+    const VkCommandPool first_pool = first->pool;
+    unsigned freed = gpu.freed, waits = gpu.waits;
+    retire_work work = {.batch = first};
+    pthread_t worker;
+    assert(!pthread_create(&worker, NULL, retire_frame, &work));
+    pthread_mutex_lock(&gpu.lock);
+    while (gpu.waits == waits) pthread_cond_wait(&gpu.changed, &gpu.lock);
+    assert(gpu.freed == freed && gpu.signaled < first_fence);
+    pthread_mutex_unlock(&gpu.lock);
+
+    // The second frame can be recorded and accepted while the first wait blocks.
+    rn_vk_render_batch *second = record_frame(vk);
+    assert(second->pool != first_pool && rn_vk_render_batch_submit(second) == 0 && submissions == 2);
+    assert(!rn_vk_render_batch_begin_async(vk));
+    signal_fence(first_fence);
+    assert(!pthread_join(worker, NULL) && work.result == 0 && gpu.freed == freed + 1);
+    assert(vk->submitted - vk->completed == 1);
+    rn_vk_render_batch *recycled = record_frame(vk);
+    assert(recycled->pool == first_pool);
+    rn_vk_render_batch_abort(recycled);
+    signal_fence(gpu.pending);
+    assert(!rn_vk_render_batch_retire(second));
+
+    gpu.reject = 1;
+    assert(rn_vk_render_batch_submit(record_frame(vk)) == 2 && submissions == 2);
+    gpu.reject = 0;
+    assert(!vk->frameSlots);
+
+    rn_vk_render_batch *late = record_frame(vk);
+    assert(!rn_vk_render_batch_submit(late) && submissions == 3);
+    signal_fence(gpu.pending);
+    gpu.timeout = 1;
+    assert(rn_vk_render_batch_retire(late) == 3 && !vk->frameSlots && !rn_vk_device_failed(vk));
+
+    rn_vk_render_batch *stuck = record_frame(vk);
+    assert(!rn_vk_render_batch_submit(stuck) && submissions == 4);
+    freed = gpu.freed;
+    gpu.drain_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+    assert(rn_vk_render_batch_retire(stuck) == RN_VK_UNCONFIRMED);
+    assert(rn_vk_device_failed(vk) && rn_vk_device_quarantined(vk));
+    assert(gpu.freed == freed && vk->frameSlots && !rn_vk_render_batch_begin(vk));
+    // End the fake device lifetime. The production quarantine intentionally
+    // retains these objects until process teardown.
+    free(stuck);
+    rn_vk_observe_submits(previous);
+}
+
+static void copy_from_buffer(VkCommandBuffer cb, VkBuffer buffer, VkImage image, VkImageLayout layout,
+                             uint32_t count, const VkBufferImageCopy *copies) {
+    assert(cb && image && buffer && layout == VK_IMAGE_LAYOUT_GENERAL && count == 1);
+    assert(copies[0].bufferOffset == 36 && copies[0].imageOffset.y == 3 && copies[0].imageExtent.height == 2);
+}
+
+static void test_damage_upload(rn_vk *vk) {
+    rn_vk_buffer staging = {.buf = (VkBuffer)(uintptr_t)1};
+    rn_vk_image image = {.w = 3, .h = 6, .d = 1, .levels = 1, .layers = 1, .texel = 4,
+        .img = (VkImage)(uintptr_t)1, .stage = &staging, .surfId = 17, .initialized = 1, .mirrorValid = 1};
+    rn_vk_surface_host_wrote_rows(&image, 4, 5);
+    rn_vk_surface_host_wrote_rows(&image, 3, 4);
+    assert(image.dirty && image.dirtyFirst == 3 && image.dirtyEnd == 5);
+    vk->CmdCopyBufferToImage = copy_from_buffer;
+    transfer_image(vk, (VkCommandBuffer)(uintptr_t)1, &image, 1);
+    rn_vk_image_host_wrote(&image);
+    rn_vk_surface_host_wrote_rows(&image, 4, 5);
+    assert(image.dirty && !image.dirtyEnd);
+}
+
 static void test_surface_rows(void) {
     unsigned char surface[] = {1, 2, 99, 3, 4, 99};
     unsigned char mirror[] = {1, 2, 3, 4};
     rn_row_times times = {0};
-    assert(!rn_copy_texture_rows(mirror, 2, surface, 3, 2, 2, 1, &times));
+    assert(!rn_copy_texture_rows(mirror, 2, surface, 3, 2, 2, 1, &times, NULL));
+    rn_row_damage damage;
     surface[4]++; // writer changes pixels without a seed change
-    assert(rn_copy_texture_rows(mirror, 2, surface, 3, 2, 2, 1, &times) == 2 && mirror[3] == 5);
+    assert(rn_copy_texture_rows(mirror, 2, surface, 3, 2, 2, 1, &times, &damage) == 2 && mirror[3] == 5);
+    assert(damage.first == 1 && damage.end == 2);
     mirror[0]++;
-    assert(rn_copy_texture_rows(surface, 3, mirror, 2, 2, 2, 0, NULL) == 4);
+    assert(rn_copy_texture_rows(surface, 3, mirror, 2, 2, 2, 0, NULL, NULL) == 4);
     assert(surface[0] == 2 && surface[2] == 99 && surface[5] == 99);
-    assert(rn_copy_texture_rows(mirror, 2, (uint8_t[]){1, 2, 3, 4}, 2, 2, 2, 1, NULL) == 4);
+    assert(rn_copy_texture_rows(mirror, 2, (uint8_t[]){1, 2, 3, 4}, 2, 2, 2, 1, NULL, NULL) == 4);
 }
 
 int main(void) {
@@ -215,8 +330,10 @@ int main(void) {
     assert(vk.renderPoolCache[0].handle && vk.submitted == 4);
     assert(query_reads == (vk.readbackQueries ? 2u : 0u));
     test_surface_rows();
+    test_damage_upload(&vk);
+    test_frame_ring(&vk);
     pthread_mutex_destroy(&vk.renderPoolLock);
     pthread_mutex_destroy(&vk.submitLock);
-    puts("mock fence ordering, retirement, timeout recovery and IOSurface rows: PASS");
+    puts("mock frame ring, fence ordering, quarantine, recovery and IOSurface damage: PASS");
     return 0;
 }
