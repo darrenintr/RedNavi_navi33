@@ -76,8 +76,8 @@ fi
 
 # The first run: the audit. The comparison happens as it does today.
 echo "the first run: the audit, $SECONDS_PER_RUN seconds"
-/bin/launchctl setenv RN_PROFILE_PIPELINE 1
-/bin/launchctl setenv RN_PROFILE_TRACE_FILE "$TRACE_A"
+/bin/launchctl setenv RN_PROFILE_PIPELINE 1 || echo "the environment of the window server could not be set: no trace"
+/bin/launchctl setenv RN_PROFILE_TRACE_FILE "$TRACE_A" || echo "the trace file could not be set"
 /bin/launchctl unsetenv RN_MTL_SURFACE_SEED 2>/dev/null || true
 rm -f "$TRACE_A"
 restart_window_server
@@ -90,8 +90,8 @@ cp "$OUT"/run-a-trace/*/flips.txt "$OUT/flips-a.txt" 2>/dev/null || true
 # The second run: the fast path. The comparison of a surface whose seed did
 # not move is skipped.
 echo "the second run: the fast path, $SECONDS_PER_RUN seconds"
-/bin/launchctl setenv RN_MTL_SURFACE_SEED 1
-/bin/launchctl setenv RN_PROFILE_TRACE_FILE "$TRACE_B"
+/bin/launchctl setenv RN_MTL_SURFACE_SEED 1 || echo "the fast path could not be set: the second run is the same as the first"
+/bin/launchctl setenv RN_PROFILE_TRACE_FILE "$TRACE_B" || echo "the trace file could not be set"
 rm -f "$TRACE_B"
 restart_window_server
 wait_for_desktop || true
