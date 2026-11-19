@@ -142,7 +142,7 @@ what the kernel saw, so that the repair is a decision and not a guess.
 A new module, `RedNaviMTL/rn_hang.h` and `RedNaviMTL/rn_hang.c`, plain C with no
 Objective-C in it, so that the host can test it. It holds two things.
 
-**The ring.** A fixed array of four entries. Each entry describes one command buffer:
+**What is in flight.** The fence wait is inside the commit body (the default path is synchronous: `rn_vk_render_batch_finish` waits for the fence where the batch was submitted), so **the records of the command buffer that hung are alive at the moment the wait gives up**. The recorder therefore does not need to guess which command buffer it was: it holds the records of the command buffer that is in flight, and the dump describes them. What the recorder keeps besides that is a short digest of the last submissions (the names of the pipelines they drew with), so that the file also shows what the command buffers around the one that hung did.
 the serial of the submission, the number of render passes, and for each pass the colour
 attachments (width, height, pixel format, whether it is an IOSurface, whether it is
 cleared or loaded, whether it is stored), the depth attachment, and the draws. Each draw
@@ -151,12 +151,7 @@ count, the primitive type, the cull mode, the viewport and the scissor, and the 
 that were bound in each stage (width, height, format, texture type, whether it is an
 IOSurface, the pitch of its rows).
 
-The ring is filled in the commit body, where the records are alive: the same walk that
-`/Users/Shared/rednavi-trace` does today, but into memory instead of into the log. The
-capacities are fixed (sixty-four passes, two hundred and fifty-six draws, sixty-four
-textures per draw), so that no allocation happens on the path of a frame. Four entries
-cost about a hundred and forty kilobytes, which is nothing next to the hundred and
-seventy megabytes of mirrors the plug-in already holds.
+The records are put into the recorder at the start of the commit and taken out of it at the end, on every path out of the commit. The digests are kept in a ring of sixty-four entries, and nothing is allocated on the path of a frame: the recorder holds its memory from the moment it is made.
 
 **The dump.** A function that writes the ring to a file and returns the name of the file.
 The file is `/private/tmp/rednavi-hang-<pid>-<seconds since the epoch>.log`. It is
@@ -316,12 +311,9 @@ the question "does the seed move when the content moves?" is answered by measure
 rather than by the note in the code, and the comparison can then be skipped for the
 surfaces whose writer is known.
 
-Three changes are designed here, in the order they should be made:
+Three changes are designed here. The first one is **not** worth it, and the measurement says so: the comparison moved 104.4 GB and the copy 6.4 GB, so almost nothing changes. A pass that copied every row in order to save the second read of six percent of the rows would cost more than it saves. The win is in not comparing.
 
-1. **One pass instead of two.** `rn_copy_texture_rows` reads the source twice for a
-   surface that changed: once for the comparison, once for the copy. One pass over the
-   rows does both. This is a change of the shape of the work, not of the amount of it,
-   and it is the safest of the three.
+1. **Not merging the comparison and the copy.** `rn_copy_texture_rows` reads the source twice for a surface that changed: once for the comparison, once for the copy. Merging them looks like the cheapest of the three changes, but the measurement is against it: the comparison moved 104.4 GB and the copy 6.4 GB, so the rows that change are six percent of the rows and a pass that copies every row would cost more than the second read it saves. This change is dropped.
 2. **The comparison only for the surfaces that can have changed.** With the seed audit
    of the recorder, the surfaces whose writer always advances the seed are compared only
    when the seed moved. The surfaces whose writer does not are compared as they are now.
@@ -337,12 +329,15 @@ Three changes are designed here, in the order they should be made:
 
 | File | Change |
 | --- | --- |
-| `RedNaviMTL/rn_hang.h` | New. The recorder's interface: the ring, the dump, the latch snapshot, the seed audit counters. |
-| `RedNaviMTL/rn_hang.c` | New. The recorder. Plain C, no Objective-C, no IOKit except in the snapshot. |
+| `RedNaviMTL/rn_hang.h` | New. The recorder's interface: the records in flight, the digests of the submissions, the dump. |
+| `RedNaviMTL/rn_caps.h` | New. The switch of the capability answers: the three files under `/Users/Shared` and the answers they give. |
+| `RedNaviMTL/rn_hang.c` | New. The recorder. Plain C, no Objective-C, no IOKit. |
+| `RedNaviMTL/rn_caps.c` | New. The switch of the capability answers. Plain C. |
 | `RedNaviMTL/rn_vk.h` | New: `rn_vk_set_hang_reporter`, and the type of the callback. |
 | `RedNaviMTL/rn_vk.c` | The callback is called in `resolve_fence_wait` before `deviceFailed` is set. |
 | `RedNaviMTL/compute.m` | The ring is filled in the commit body; the reporter is installed; the capability answers come out of a table that the switch fills; the seed audit is written into the comparison. |
 | `tests/host/metal_hang_test.c` | New. The host test of the recorder. |
+| `tests/host/metal_caps_test.c` | New. The host test of the switch. |
 | `Makefile` | New target `test-metal-hang`. |
 
 Nothing outside `RedNaviMTL/` changes, and the interface version does not move: the
