@@ -10,6 +10,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include "air_spirv_validate.h"
 
 #define MAX_CONSTS 16
 
@@ -41,6 +43,8 @@ static const unsigned char *pick_slice(const unsigned char *d, size_t n, size_t 
 
 int main(int argc, char **argv) {
     if (argc < 5) { puts("usage: air_translate_test FILE.metallib FUNCTION DIR OUT.spv [vertex|fragment|kernel] [CONSTANT ...]"); return 2; }
+    // A test must not write an unvalidated output into the driver's cache.
+    setenv("RN_AIR_NO_CACHE", "1", 1);
     FILE *f = fopen(argv[1], "rb");
     if (!f) { perror(argv[1]); return 1; }
     fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
@@ -85,12 +89,22 @@ int main(int argc, char **argv) {
         int rc = rn_air_translate_stage_fc(argv[3], stage, slice + fn[i].bitcode_off, fn[i].bitcode_size, fn[i].name, consts, nconsts, &info, &spv, &bytes, err, sizeof(err));
         printf("rn_air_translate -> %d %s\n", rc, err);
         if (rc) return 1;
+        if (rn_air_validate_spirv(argv[3], spv, bytes, err, sizeof(err))) {
+            fprintf(stderr, "SPIR-V rejected: %s\n", err);
+            rn_air_free(spv, bytes);
+            return 1;
+        }
+        puts("spirv-val --target-env vulkan1.2: PASS");
         printf("stage %d, set %u, %u render targets (first location %u), vertex/instance index %u/%u\n", stage, info.set, info.render_target_count, info.render_target_locations[0], info.uses_vertex_index, info.uses_instance_index);
         printf("SPIR-V %zu bytes, %u bindings, local size %u %u %u (spec ids %u %u %u)\n", bytes, info.binding_count, info.local_size[0], info.local_size[1], info.local_size[2],
                info.local_size_spec_ids[0], info.local_size_spec_ids[1], info.local_size_spec_ids[2]);
         for (unsigned b = 0; b < info.binding_count; b++) printf("  Metal %s(%u) -> binding %u, %s, dim %u\n", (const char *[]){"buffer", "texture", "storage image", "sampler", "static sampler"}[info.bindings[b].kind % 5], info.bindings[b].metal_index, info.bindings[b].binding, info.bindings[b].writable ? "writable" : "read-only", info.bindings[b].dim);
-        FILE *o = fopen(argv[4], "wb"); fwrite(spv, 1, bytes, o); fclose(o);
+        FILE *o = fopen(argv[4], "wb");
+        if (!o) { perror(argv[4]); rn_air_free(spv, bytes); return 1; }
+        const int wrote = fwrite(spv, 1, bytes, o) == bytes;
+        const int closed = fclose(o) == 0;
         rn_air_free(spv, bytes);
+        if (!wrote || !closed) { perror(argv[4]); unlink(argv[4]); return 1; }
         return 0;
     }
     puts("function not found");

@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include "air_spirv_validate.h"
 
 void rn_log(const char *fmt, ...) { (void)fmt; }
 
@@ -27,6 +28,8 @@ static void normalise(const char *err, char *out, size_t n) {
 int main(int argc, char **argv) {
     if (argc < 3) { puts("usage: air_batch FILE.metallib DIR [stride [max]]"); return 2; }
     const unsigned stride = argc > 3 ? (unsigned)atoi(argv[3]) : 1, max = argc > 4 ? (unsigned)atoi(argv[4]) : 1u << 30;
+    // This is a coverage test, not a cache warmer. Never publish unvalidated modules.
+    setenv("RN_AIR_NO_CACHE", "1", 1);
     FILE *f = fopen(argv[1], "rb");
     if (!f) { perror(argv[1]); return 1; }
     fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
@@ -46,7 +49,7 @@ int main(int argc, char **argv) {
     unsigned total = 0;
     rn_mtl_func *fn = malloc(sizeof(*fn) * 200000);
     if (rn_metallib_parse(d, n, fn, 200000, &total)) { puts("not a metallib"); return 1; }
-    unsigned bytype[3] = {0, 0, 0}, ok[3] = {0, 0, 0}, tried = 0;
+    unsigned bytype[3] = {0, 0, 0}, ok[3] = {0, 0, 0}, tried = 0, invalid = 0;
     for (unsigned i = 0; i < total; i++) if (fn[i].type < 3) bytype[fn[i].type]++;
     printf("%s: %u functions (%u vertex, %u fragment, %u kernel)\n", argv[1], total, bytype[0], bytype[1], bytype[2]);
     if (getenv("AIR_DUMP")) {                       // AIR_DUMP=<function name>: write that function's bitcode to AIR_DUMP_OUT (default /tmp/air_dump.bc) and stop
@@ -63,16 +66,22 @@ int main(int argc, char **argv) {
         rn_air_kernel_info info; memset(&info, 0, sizeof(info));
         uint32_t *spv = NULL; size_t bytes = 0; char err[400] = "";
         const int stage = t == 0 ? RN_AIR_VERTEX : t == 1 ? RN_AIR_FRAGMENT : RN_AIR_KERNEL;
-        const int rc = rn_air_translate_stage(argv[2], stage, d + fn[i].bitcode_off, fn[i].bitcode_size, fn[i].name, &info, &spv, &bytes, err, sizeof(err));
+        int rc = rn_air_translate_stage(argv[2], stage, d + fn[i].bitcode_off, fn[i].bitcode_size, fn[i].name, &info, &spv, &bytes, err, sizeof(err));
         tried++;
-        if (!rc) { ok[t]++; rn_air_free(spv, bytes); continue; }
+        if (!rc) {
+            rc = rn_air_validate_spirv(argv[2], spv, bytes, err, sizeof(err));
+            if (rc) invalid++;
+            rn_air_free(spv, bytes);
+        }
+        if (!rc) { ok[t]++; continue; }
         char key[160]; normalise(err, key, sizeof(key));
         unsigned b = 0;
         while (b < nbuckets && strcmp(buckets[b].key, key)) b++;
         if (b == nbuckets && nbuckets < 200) { snprintf(buckets[b].key, sizeof(buckets[b].key), "%s", key); snprintf(buckets[b].example, sizeof(buckets[b].example), "%s: %.90s", fn[i].name, err); nbuckets++; }
         if (b < nbuckets) buckets[b].n++;
     }
-    printf("tried %u: translated %u vertex, %u fragment, %u kernel\n", tried, ok[0], ok[1], ok[2]);
+    printf("tried %u: validated %u vertex, %u fragment, %u kernel; %u failed external SPIR-V validation\n",
+           tried, ok[0], ok[1], ok[2], invalid);
     for (unsigned b = 0; b < nbuckets; b++) printf("  %5u x %s\n         e.g. %s\n", buckets[b].n, buckets[b].key, buckets[b].example);
     return 0;
 }

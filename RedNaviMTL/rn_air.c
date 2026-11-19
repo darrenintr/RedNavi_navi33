@@ -437,28 +437,35 @@ static void cache_store(const char *cdir, uint64_t key, const rn_air_kernel_info
 // that: its profile (System/Library/Sandbox/Profiles/com.apple.WindowServer.sb) allows process-fork but process-exec only for loginwindow and LockScreen. A process that
 // cannot translate anything must not get a device: a device whose every pipeline fails draws nothing, which is a black screen instead of the software path. The tools are
 // tried once here, in a child, and the answer is kept. A process that cannot run them may still use the translations of the shared cache, when the cache says it is complete.
+// Check both tools before trusting the dylib's own validation path. A
+// sandboxed/cache-only process cannot exec either tool and is not probed.
+static int tool_runs(const char *dir, const char *setting, const char *name) {
+    const char *path = getenv(setting);
+    char local[1024];
+    if (!path || !*path) {
+        if (snprintf(local, sizeof(local), "%s/%s", dir, name) >= (int)sizeof(local)) return 0;
+        path = access(local, X_OK) == 0 ? local : name;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        char *args[] = {(char *)path, "--version", NULL};
+        if (strchr(path, '/')) execv(path, args);
+        else execvp(path, args);
+        _exit(127);
+    }
+    if (pid < 0) return 0;
+    int status = 0;
+    pid_t done;
+    do { done = waitpid(pid, &status, 0); } while (done < 0 && errno == EINTR);
+    return done == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 static int tools_ok(const char *dir) {
     if (cache_only_process()) return 0;
-    static int state;                              // 0 not tried, 1 usable, -1 not
-    if (state) return state == 1;
-    char path[1024];
-    snprintf(path, sizeof(path), "%s/llvm-dis", dir);
-    int ok = 0;
-    if (access(path, X_OK) == 0) {
-        pid_t pid = fork();
-        if (pid == 0) {
-            char *argv[3] = {path, "--version", NULL};
-            execv(path, argv);
-            _exit(127);
-        }
-        if (pid > 0) {
-            int status = 0;
-            while (waitpid(pid, &status, 0) < 0) { if (errno != EINTR) break; }
-            ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
-        }
-    }
-    state = ok ? 1 : -1;
-    return ok;
+    static int state; // 0 unknown, 1 both usable, -1 missing a tool
+    if (!state) state = tool_runs(dir, "METAL2VULKAN_LLVM_DIS", "llvm-dis") &&
+                        tool_runs(dir, "METAL2VULKAN_SPIRV_VAL", "spirv-val") ? 1 : -1;
+    return state == 1;
 }
 
 // Whether the translator is there. The library is loaded once and kept: a device that cannot turn a shader into SPIR-V is of no use to a client that draws, and such a client
