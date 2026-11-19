@@ -275,6 +275,15 @@ test-metal-desktop:
 	$(MAKE) RN_MTL_OFFSCREEN_TEST=1 OUT="$(OUT)" "$(OUT)/Offscreen/RedNaviMTLDriver.bundle" "$(OUT)/mtl_init_harness" "$(OUT)/ca_renderer_test" "$(OUT)/rn_mtl_selftest" "$(OUT)/rn_mtl_attachments_test"
 	/bin/sh scripts/rn_metal_preflight.sh "$(OUT)"
 
+# The correlated isolated run of the concurrent case (docs/M6_ACCEL_HANDOFF.md, "The takeover of 2026-11-19"): one sequential control and one bounded
+# concurrent run, with the tracing of the plug-in and of the bridge on. The tracing lives in the bridge of the RADV patch, so the bundle has to carry the
+# ICD built from it; the run refuses an ICD that does not have it.
+#   make RN_RADV_DYLIB=<the ICD of the repository> test-metal-isolated
+.PHONY: test-metal-isolated
+test-metal-isolated:
+	$(MAKE) RN_MTL_OFFSCREEN_TEST=1 OUT="$(OUT)" "$(OUT)/Offscreen/RedNaviMTLDriver.bundle" "$(OUT)/mtl_init_harness" "$(OUT)/ca_renderer_test"
+	/bin/sh scripts/rn_m6_isolated_run.sh "$(OUT)"
+
 # The Vulkan layer under the Metal plug-in, in a plain process: it needs neither Metal nor the accelerator kext, so it can be
 # checked on a machine where the accelerator cannot be deployed (docs/NAVI33_NATIVE_BOOT_LADDER.md, checkpoint 0.0.112).
 # The tools of the AIR translator: what a library of the system holds that the translator covers (air_batch), and the translations of a library put into the cache (air_prewarm), so that a
