@@ -1,5 +1,14 @@
 # M6: Metal objects on RADV (the plug-in side)
 
+<!-- rn-card-note -->
+> **Which card this file is about.** The **RX 7800 XT** (Navi 32, `1002:747E`, GC 11.0.3)
+> named in this file is the **other** card: the one the older Navi 32 line of this
+> repository was written for. The card in the machine today is the **RX 7600**
+> (Navi 33, `1002:7480`, subsystem `1DA2:E452`, rev `0xCF`, 8 GB VRAM, GC 11.0.2).
+> Numbers, register offsets and firmware versions measured on the Navi 32 do **not**
+> hold for the Navi 33; `docs/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
+
+
 Status: started 2026-11-04. The kernel side makes Metal find a device (docs/M6_ACCELERATOR_STUDY.md, sections 9 and 10). This page is about what the plug-in
 (`RedNaviMTL/`, loaded by Metal.framework into every process that uses Metal) has to implement so that the device does work, and how RADV (M5) carries it.
 **V** = observed on the 7800 XT or in a shipped file; **I** = inferred, not checked.

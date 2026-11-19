@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Look at the SMU (MP1) mailbox of the RX 7800 XT on Linux, and optionally send the same harmless messages
+"""Look at the SMU (MP1) mailbox of the RX 7600 or the RX 7800 XT on Linux, and optionally send the same harmless messages
 RedNavi sends on macOS, to compare behaviour (run as root, amdgpu loaded, debugfs mounted).
 
     sudo python3 linux_smu_mailbox.py read  out.txt        # registers only
@@ -36,21 +36,21 @@ def find_card():
         try:
             if "amdgpu" in open(d + "/name").read() and os.path.exists(d + "/amdgpu_regs"):
                 dev = open(d + "/device/device").read().strip() if os.path.exists(d + "/device/device") else ""
-                if dev in ("", "0x747e"):
+                if dev in ("", "0x7480", "0x747e"):
                     return d
         except OSError:
             pass
-    raise SystemExit("no amdgpu debugfs for 1002:747e (amdgpu loaded? debugfs mounted? root?)")
+    raise SystemExit("no amdgpu debugfs for 1002:7480 or 1002:747e (amdgpu loaded? debugfs mounted? root?)")
 
 
 def find_bar5():
     for d in sorted(glob.glob("/sys/bus/pci/devices/*")):
         try:
-            if open(d + "/vendor").read().strip() == "0x1002" and open(d + "/device").read().strip() == "0x747e":
+            if open(d + "/vendor").read().strip() == "0x1002" and open(d + "/device").read().strip() in ("0x7480", "0x747e"):
                 return d
         except OSError:
             pass
-    raise SystemExit("no 1002:747e on the PCI bus")
+    raise SystemExit("no 1002:7480 or 1002:747e on the PCI bus")
 
 
 def main():

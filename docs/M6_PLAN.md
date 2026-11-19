@@ -1,5 +1,14 @@
 # M6: from Vulkan test programs to Metal and a GPU-composited desktop
 
+<!-- rn-card-note -->
+> **Which card this file is about.** The **RX 7800 XT** (Navi 32, `1002:747E`, GC 11.0.3)
+> named in this file is the **other** card: the one the older Navi 32 line of this
+> repository was written for. The card in the machine today is the **RX 7600**
+> (Navi 33, `1002:7480`, subsystem `1DA2:E452`, rev `0xCF`, 8 GB VRAM, GC 11.0.2).
+> Numbers, register offsets and firmware versions measured on the Navi 32 do **not**
+> hold for the Navi 33; `docs/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
+
+
 Status: plan, 2026-11-02. M4 (command submission) and M5 (RADV through the kext) work in test programs. M6 is "Metal plugin on RADV plus an accelerator kext for WindowServer" (docs/ROADMAP.md). This page orders the work. Nothing in the sections after "Order" is done unless it says so.
 
 **Update 2026-11-14**: the accelerator kext and the Metal plug-in exist and have run, on the RX 7800 XT: WindowServer picked the Metal compositor up and the desktop was composited on the GPU, but WindowServer came down within seconds of the mouse moving (docs/M6_DISPLAY_ACCEL.md). Items 2 and 3 of "What M6 needs that does not exist yet" are therefore done, and the page below describes the plan as it was written before that work. The plug-in needs the AIR translator (`librn_air2spirv.dylib`), which is not in this repository.

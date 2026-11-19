@@ -1,5 +1,14 @@
 # Navi 33: a Linux-shaped GPU VM
 
+<!-- rn-card-note -->
+> **Which card this file is about.** The **RX 7800 XT** (Navi 32, `1002:747E`, GC 11.0.3)
+> named in this file is the **other** card: the one the older Navi 32 line of this
+> repository was written for. The card in the machine today is the **RX 7600**
+> (Navi 33, `1002:7480`, subsystem `1DA2:E452`, rev `0xCF`, 8 GB VRAM, GC 11.0.2).
+> Numbers, register offsets and firmware versions measured on the Navi 32 do **not**
+> hold for the Navi 33; `docs/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
+
+
 Status: approved by the user on 2026-11-14. The first checkpoint (0.0.82,
 the firmware invalidation probe) has its plan in
 `docs/superpowers/plans/2026-11-14-navi33-vm-invalidate-probe.md`.

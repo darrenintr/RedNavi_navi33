@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs RedNaviAccel.kext (the accelerator skeleton, docs/M6_ACCELERATOR_STUDY.md) into /Library/Extensions so that macOS puts it in the auxiliary kernel collection.
 # Like RedNaviFB it depends on kexts of the system kernel collection (IOAcceleratorFamily2, IOGraphicsFamily), so OpenCore cannot inject it. Run on the machine with the
-# RX 7800 XT, needs sudo, SIP configured as for RedNaviFB (docs/DP_BRINGUP.md).
+# RX 7600, needs sudo, SIP configured as for RedNaviFB (docs/DP_BRINGUP.md).
 # usage: sudo scripts/install_accel_kext.sh path/to/RedNaviAccel.kext
 # To remove it again: sudo rm -rf /Library/Extensions/RedNaviAccel.kext, then reboot (boot-arg -rednavi... is not needed; nothing else depends on it).
 set -e

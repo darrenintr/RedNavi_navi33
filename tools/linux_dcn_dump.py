@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dump the DCN 3.2 display registers of an RX 7800 XT from a Linux live system (run as root, read-only).
+"""Dump the DCN 3.2 display registers of an RX 7600 or an RX 7800 XT from a Linux live system (run as root, read-only).
 
 Run it while the monitor is lit by amdgpu (for example the desktop of the live session). It reads every
 register of tools/dcn32_reglist.txt through amdgpu's debugfs register file and prints "NAME offset value".
@@ -20,11 +20,11 @@ def find_card():
         try:
             if "amdgpu" in open(d + "/name").read() and os.path.exists(d + "/amdgpu_regs"):
                 dev = open(d + "/device/device").read().strip() if os.path.exists(d + "/device/device") else ""
-                if dev in ("", "0x747e"):
+                if dev in ("", "0x7480", "0x747e"):
                     return d
         except OSError:
             pass
-    raise SystemExit("no amdgpu debugfs for 1002:747e (amdgpu loaded? debugfs mounted? root?)")
+    raise SystemExit("no amdgpu debugfs for 1002:7480 or 1002:747e (amdgpu loaded? debugfs mounted? root?)")
 
 
 def main():

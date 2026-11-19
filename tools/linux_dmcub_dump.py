@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dump the DMCUB registers of an RX 7800 XT from a Linux live system (run as root).
+"""Dump the DMCUB registers of an RX 7600 or an RX 7800 XT from a Linux live system (run as root).
 
 Reads through amdgpu's debugfs register file, so nothing is written. Compare the output with the
 "dmcub-snap-*" properties the RedNavi probe publishes on macOS (docs/logs).
@@ -37,11 +37,11 @@ def find_card():
             if "amdgpu" in open(d + "/name").read() and os.path.exists(d + "/amdgpu_regs"):
                 vendor = open(d + "/device/vendor").read().strip() if os.path.exists(d + "/device/vendor") else ""
                 dev = open(d + "/device/device").read().strip() if os.path.exists(d + "/device/device") else ""
-                if dev in ("", "0x747e"):
+                if dev in ("", "0x7480", "0x747e"):
                     return d
         except OSError:
             pass
-    raise SystemExit("no amdgpu debugfs for 1002:747e found (is amdgpu loaded, debugfs mounted, running as root?)")
+    raise SystemExit("no amdgpu debugfs for 1002:7480 or 1002:747e found (is amdgpu loaded, debugfs mounted, running as root?)")
 
 
 def main():

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run on Linux as root on the machine with the RX 7800 XT: asks the amdgpu kernel driver the DRM_AMDGPU_INFO queries RADV uses and prints
+"""Run on Linux as root on the machine with the RX 7600 or the RX 7800 XT: asks the amdgpu kernel driver the DRM_AMDGPU_INFO queries RADV uses and prints
 the answers as raw bytes, so that the kext (RedNavi/kern_probe.cpp, infoQuery) can answer them the way the Linux kernel does, field for field.
 
     sudo python3 tools/linux_amdgpu_info_raw.py > amdgpu_info_raw.txt
@@ -52,13 +52,13 @@ def main():
         except OSError:
             continue
         rc, data = answer(f, 0x16, 2048)                 # DEV_INFO: device_id first
-        if rc == 0 and struct.unpack_from("<I", data)[0] == 0x747E:
+        if rc == 0 and struct.unpack_from("<I", data)[0] in (0x7480, 0x747E):
             fd = f
             print("device", path)
             break
         os.close(f)
     if fd < 0:
-        sys.exit("no amdgpu render node with device id 0x747e (are you root?)")
+        sys.exit("no amdgpu render node with device id 0x7480 or 0x747e (are you root?)")
     show("ACCEL_WORKING", fd, 0x00, 64)
     show("DEV_INFO", fd, 0x16, 2048)
     show("VRAM_GTT", fd, 0x14, 64)

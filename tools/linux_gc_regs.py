@@ -41,12 +41,12 @@ def main():
         dev = None
         for d in sorted(glob.glob("/sys/bus/pci/devices/*")):
             try:
-                if open(d + "/vendor").read().strip() == "0x1002" and open(d + "/device").read().strip() == "0x747e":
+                if open(d + "/vendor").read().strip() == "0x1002" and open(d + "/device").read().strip() in ("0x7480", "0x747e"):
                     dev = d
             except OSError:
                 pass
         if not dev:
-            sys.exit("no 1002:747e")
+            sys.exit("no 1002:7480 or 1002:747e")
         with open(dev + "/enable", "w") as f:
             f.write("1")
         mm = mmap.mmap(os.open(dev + "/resource5", os.O_RDWR | os.O_SYNC), 512 * 1024)

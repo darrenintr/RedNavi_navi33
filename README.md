@@ -1,8 +1,17 @@
 # RedNavi
 
-A native macOS display driver for AMD **Navi 32 (RDNA 3)** GPUs, starting with the **Radeon RX 7800 XT** (`1002:747E`).
+<!-- rn-card-note -->
+> **Which card this file is about.** The **RX 7800 XT** (Navi 32, `1002:747E`, GC 11.0.3)
+> named in this file is the **other** card: the one the older Navi 32 line of this
+> repository was written for. The card in the machine today is the **RX 7600**
+> (Navi 33, `1002:7480`, subsystem `1DA2:E452`, rev `0xCF`, 8 GB VRAM, GC 11.0.2).
+> Numbers, register offsets and firmware versions measured on the Navi 32 do **not**
+> hold for the Navi 33; `docs/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
 
-> **For developers only.** This is a research prototype, not a driver you can install and use. It needs OpenCore, SIP turned off and boot-args, it writes to the GPU from the kernel, and it can hang or crash your machine. Run it only on a system whose display does not depend on this card, with a backup EFI. There is no Metal and WindowServer does not use the GPU; what does run on the card is Vulkan (Mesa's RADV, through a bridge to the kext) in test programs.
+
+A native macOS display driver for AMD **Navi 33 (RDNA 3)** GPUs, starting with the **Radeon RX 7600** (`1002:7480`). The older **Navi 32** line for the RX 7800 XT (`1002:747E`) is kept in this repository; the two cards are not interchangeable.
+
+> **For developers only.** This is a research prototype, not a driver you can install and use. It needs OpenCore, SIP turned off and boot-args, it writes to the GPU from the kernel, and it can hang or crash your machine. Run it only on a system whose display does not depend on this card, with a backup EFI. The Metal plug-in and the accelerator kext exist and have run (see the status below and [docs/M6_ACCEL_HANDOFF.md](docs/M6_ACCEL_HANDOFF.md)); outside them, what runs on the card is Vulkan (Mesa's RADV, through a bridge to the kext) in test programs.
 
 Goal: a real framebuffer on the card, driven by our own kext (DCN 3.2 display engine), with no GOP, VESA or firmware framebuffer in the way, and then acceleration: RADV (Vulkan) on top of the kext, which runs compute and 3D tests today, and Metal on top of RADV, which is the part that is not started and where we need help.
 
@@ -51,9 +60,9 @@ For AMD that means: **amdgpu in a kext, RADV (ACO) in userspace, Metal -> SPIR-V
 
 ## Hardware this is developed on
 
-ASUS ROG STRIX Z490-G GAMING, i7-10700K, **Intel UHD 630 as the primary display**, Sapphire RX 7800 XT as the development target (PCIe 4.0 x16). See [docs/TEST_MACHINES.md](docs/TEST_MACHINES.md).
+ASUS ROG STRIX Z490-G GAMING, i7-10700K, **Intel UHD 630** (present, but it does not drive the screen), and the **Sapphire RX 7600** (`1002:7480`, subsystem `1DA2:E452`, 8 GB) as the development target (PCIe 4.0 x16). The card drives the display in the GPU-desktop trials, so a panic takes the picture with it: keep SSH enabled and a USB copy of the EFI. See [docs/TEST_MACHINES.md](docs/TEST_MACHINES.md).
 
-Navi 32 boards (RX 7700 XT / 7800 XT) are in scope; reports from other 7000-series owners are welcome now that the probe works.
+Navi 33 boards (RX 7600 / 7600 XT) are in scope; reports from other 7000-series owners are welcome now that the probe works.
 
 ## Building
 
@@ -66,7 +75,7 @@ make DEBUG=1
 
 ## Trying it
 
-Load `RedNavi.kext` on a machine where the 7800 XT is **not** the display you depend on. By default the probe only reads:
+Load the kext on a machine where the RX 7600 is **not** the display you depend on (`RedNaviP4.kext`, built by `make navi33-p4`). By default the probe only reads:
 
 ```
 ioreg -rn RedNaviProbe -l -x > probe.txt

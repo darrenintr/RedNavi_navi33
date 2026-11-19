@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs RedNaviFB.kext into /Library/Extensions so macOS puts it in the auxiliary kernel collection.
 # RedNaviFB needs IOGraphicsFamily, which lives in the system kernel collection, so OpenCore cannot inject it
-# the way it does RedNavi.kext. Run on the machine with the RX 7800 XT, needs sudo.
+# the way it does RedNaviP4.kext. Run on the machine with the RX 7600, needs sudo.
 # usage: sudo scripts/install_fb_kext.sh path/to/RedNaviFB.kext
 set -e
 SRC=${1:?usage: install_fb_kext.sh path/to/RedNaviFB.kext}

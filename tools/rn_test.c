@@ -5,7 +5,7 @@
 //     clang -O1 -mmacosx-version-min=12 -framework IOKit -framework CoreFoundation tools/rn_test.c -o rn_test
 //     sudo ./rn_test            (or boot with rednavi_uc_anyone=1)
 //
-// The register offsets in the packets are those of the RX 7800 XT (GC segment 0 base 0x1260); another card needs its own base.
+// The register offsets in the packets are those of the GC segment 0 of the RX 7600 (the card in the machine, base 0x1260); a card of another family needs its own base.
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
 #include <stdint.h>
@@ -532,6 +532,14 @@ gfxdone:;
         }
     }
     if (ok && argc > 1 && !strcmp(argv[1], "info")) {          // the INFO queries, in the structures DRM_AMDGPU_INFO uses
+        // The two cards this driver knows. The test takes the card it runs on out of the device info, so it does
+        // not fail on the other one: the numbers of one card must never be expected of the other.
+        struct { uint32_t asic, se, sa, cu, gb, va, me, pfp, mec; } const cards[] = {
+            {0x747E, 3, 2, 60, 0x444, 0x10000, 0x9a6, 0xa50, 0xa78},   // Navi 32, the RX 7800 XT
+            {0x7480, 2, 2, 32, 0x343, 0x10000, 0x956, 0x9e2, 0xa28},   // Navi 33, the RX 7600
+        };
+        const size_t ncards = sizeof(cards) / sizeof(cards[0]);
+        size_t card = ncards;
         struct drm_amdgpu_info req;
         uint8_t buf[256];
         size_t bufSize;
@@ -565,7 +573,8 @@ gfxdone:;
         QUERY(AMDGPU_INFO_ACCEL_WORKING, 2);
         printf("a buffer of 2 bytes for a 4-byte answer: 0x%x, bytes %02x %02x then %02x (expect 01 00 then the fill byte aa)\n", kr, buf[0], buf[1], buf[2]);
         if (kr || buf[0] != 1 || buf[1] != 0 || buf[2] != 0xAA) ok = 0;
-        {   // DEV_INFO as Linux answered it on this card (RedNavi/linux_info_navi32.h), whole structure in one call
+        {   // DEV_INFO as Linux answered it on this card (RedNavi/navi33_dev_info.h for the RX 7600,
+            // RedNavi/linux_info_navi32.h for the RX 7800 XT), whole structure in one call
             uint8_t dev[sizeof(struct drm_amdgpu_info_device)];
             struct drm_amdgpu_info rq; size_t devSize = sizeof(dev);
             memset(&rq, 0, sizeof(rq)); rq.query = AMDGPU_INFO_DEV_INFO; rq.return_size = sizeof(dev);
@@ -574,16 +583,22 @@ gfxdone:;
             printf("DEV_INFO: 0x%x, device 0x%x, family %u, %u SE x %u SA, %u CU, rb mask 0x%x, clock %llu kHz, va 0x%llx-0x%llx, high va 0x%llx-0x%llx, mall %llu MB\n", kr, d->device_id,
                    d->family, d->num_shader_engines, d->num_shader_arrays_per_engine, d->cu_active_number, d->enabled_rb_pipes_mask, d->max_engine_clock, d->virtual_address_offset,
                    d->virtual_address_max, d->high_va_offset, d->high_va_max, d->mall_size >> 20);
-            if (kr || d->device_id != 0x747e || d->family != 145 || d->num_shader_engines != 3 || d->cu_active_number != 60 || d->virtual_address_offset != 0x10000) ok = 0;
+            for (size_t i = 0; i < ncards; i++)
+                if (cards[i].asic == d->device_id)
+                    card = i;
+            if (kr || card >= ncards || d->family != 145 || d->num_shader_engines != cards[card].se ||
+                d->num_shader_arrays_per_engine != cards[card].sa || d->cu_active_number != cards[card].cu ||
+                d->virtual_address_offset != cards[card].va)
+                ok = 0;
         }
         {   // firmware versions, as the kernel reports the ones it loaded (the kext loads the same set)
-            static const struct { uint32_t type, ver, feat; const char *name; } fw[] = {{AMDGPU_INFO_FW_GFX_ME, 0x9a6, 29, "ME"}, {AMDGPU_INFO_FW_GFX_PFP, 0xa50, 29, "PFP"},
-                                                                                       {AMDGPU_INFO_FW_GFX_MEC, 0xa78, 29, "MEC"}};
+            static const struct { uint32_t type; const char *name; } fw[] = {{AMDGPU_INFO_FW_GFX_ME, "ME"}, {AMDGPU_INFO_FW_GFX_PFP, "PFP"}, {AMDGPU_INFO_FW_GFX_MEC, "MEC"}};
+            const uint32_t ver[3] = {card < ncards ? cards[card].me : 0, card < ncards ? cards[card].pfp : 0, card < ncards ? cards[card].mec : 0};
             for (int i = 0; i < 3; i++) {
                 memset(&req, 0, sizeof(req)); req.query = AMDGPU_INFO_FW_VERSION; req.return_size = 8; req.query_fw.fw_type = fw[i].type; bufSize = 8;
                 kr = IOConnectCallStructMethod(c, RN_UC_INFO_QUERY, &req, sizeof(req), buf, &bufSize);
-                printf("FW_VERSION %s: 0x%x, version 0x%x feature %u (expect 0x%x and %u)\n", fw[i].name, kr, ((uint32_t *)buf)[0], ((uint32_t *)buf)[1], fw[i].ver, fw[i].feat);
-                if (kr || ((uint32_t *)buf)[0] != fw[i].ver || ((uint32_t *)buf)[1] != fw[i].feat) ok = 0;
+                printf("FW_VERSION %s: 0x%x, version 0x%x feature %u (expect 0x%x and 29)\n", fw[i].name, kr, ((uint32_t *)buf)[0], ((uint32_t *)buf)[1], ver[i]);
+                if (kr || ((uint32_t *)buf)[0] != ver[i] || ((uint32_t *)buf)[1] != 29) ok = 0;
             }
             memset(&req, 0, sizeof(req)); req.query = AMDGPU_INFO_FW_VERSION; req.return_size = 8; req.query_fw.fw_type = 0x7f; bufSize = 8;
             kr = IOConnectCallStructMethod(c, RN_UC_INFO_QUERY, &req, sizeof(req), buf, &bufSize);

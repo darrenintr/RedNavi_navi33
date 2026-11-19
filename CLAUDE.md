@@ -1,10 +1,23 @@
 # RedNavi: notes for coding agents and contributors
 
-Native macOS display driver for the AMD Radeon RX 7800 XT (Navi 32, RDNA 3, PCI `1002:747E`). Read `README.md` for the state, then `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`, `docs/TEST_MACHINES.md` and the bring-up notes in `docs/`.
+<!-- rn-card-note -->
+> **Which card this file is about.** The **RX 7800 XT** (Navi 32, `1002:747E`, GC 11.0.3)
+> named in this file is the **other** card: the one the older Navi 32 line of this
+> repository was written for. The card in the machine today is the **RX 7600**
+> (Navi 33, `1002:7480`, subsystem `1DA2:E452`, rev `0xCF`, 8 GB VRAM, GC 11.0.2).
+> Numbers, register offsets and firmware versions measured on the Navi 32 do **not**
+> hold for the Navi 33; `docs/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
+
+
+Native macOS display driver for the AMD Radeon **RX 7600** (Navi 33, RDNA 3, PCI `1002:7480`, 8 GB). Read `README.md` for the state, then `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`, `docs/TEST_MACHINES.md` and the bring-up notes in `docs/`.
+
+Two card lines live in this repository. The **Navi 33** line is the current one: it drives the RX 7600 (`1002:7480`) and lives in `RedNaviP4/`, `RedNaviFB/` and the Metal plug-in. The **Navi 32** line is the older one, written for the RX 7800 XT (`1002:747E`); it lives in `RedNavi/` and is kept because it works and because the bring-up notes of the other card were written against it. Never carry a number measured on one card over to the other; `docs/NAVI33_HARDCODING_AUDIT.md` lists what differs.
 
 ## Layout
 
-- `RedNavi/`: the probe kext (`kern_probe.cpp`, matches the GPU; every stage that writes to the card is opt-in through a `rednavi_*` boot-arg), `smu13.cpp`, the generated `dcn_reglist.h` and `dcn_replay.h`.
+- `RedNaviP4/`: the probe kext for the **RX 7600** (`kern_probe.cpp`; every stage that writes to the card is opt-in through a `rednavi_*` boot-arg), built by `make navi33-p4` and installed as `RedNaviNavi33P4.kext`. This is the kext on the machine today.
+- `RedNavi/`: the probe kext of the older **Navi 32** line (`kern_probe.cpp`, the RX 7800 XT; `smu13.cpp`, the generated `dcn_reglist.h` and `dcn_replay.h`).
+- `RedNaviAccel2/`: the accelerator kext that lets `IOAcceleratorFamily2` start on the card, so that WindowServer can composite through the Metal plug-in.
 - `RedNaviFB/`: the `IOFramebuffer` kext. It is separate because IOGraphicsFamily is in the system kernel collection, which OpenCore cannot link against; see `docs/DP_BRINGUP.md` for installing it.
 - `mesa-bridge/`: Mesa's `ac_drm_*` layer over the kext's user client, the RADV patch set and the Vulkan test programs (`mesa-bridge/README.md`, `docs/M5_MESA_BUILD.md`). `RedNavi/rn_uapi.h` is the kext's user interface and must stay in step with the bridge's copy.
 - `compat/`: LinuxKPI-style compatibility layer (`docs/COMPAT.md`). `tests/host/`: host tests, run with `make test`.

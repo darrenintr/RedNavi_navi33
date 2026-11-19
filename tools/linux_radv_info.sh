@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run on Linux (the live USB) on the machine with the RX 7800 XT, as root, to collect what the kext's INFO queries have to answer the way the Linux kernel does
+# Run on Linux (the live USB) on the machine with the RX 7600 or the RX 7800 XT, as root, to collect what the kext's INFO queries have to answer the way the Linux kernel does
 # (docs/M5_PLAN.md, "Not answered yet"): the numbers RADV gets from DRM_AMDGPU_INFO DEV_INFO and FW_VERSION, and what it derives from them.
 #
 #     sudo tools/linux_radv_info.sh > radv_info.txt 2>&1        (needs vulkan-tools and Mesa's RADV for the first part)

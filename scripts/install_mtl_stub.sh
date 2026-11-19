@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installs the Metal plug-in stub (RedNaviMTL/) where the accelerator kext's MetalPluginName points: /Library/GPUBundles/RedNaviMTLDriver.bundle.
-# Run on the machine with the RX 7800 XT, needs sudo. It logs (/tmp/rednavi-metal-<uid>.log): the methods Metal expects, the init methods of the device with the IOKit calls made inside them, and answers nil to what nobody implements.
+# Run on the machine with the RX 7600, needs sudo. It logs (/tmp/rednavi-metal-<uid>.log): the methods Metal expects, the init methods of the device with the IOKit calls made inside them, and answers nil to what nobody implements.
 # usage: sudo scripts/install_mtl_stub.sh path/to/RedNaviMTLDriver.bundle [directory with libvulkan_radeon.dylib and libzstd.1.dylib]
 # With the second argument the RADV libraries of the compute path (RedNaviMTL/rn_vk.c) are copied to /Library/Application Support/RedNavi/vk, where the plug-in looks for them.
 # Remove: sudo rm -rf /Library/GPUBundles/RedNaviMTLDriver.bundle

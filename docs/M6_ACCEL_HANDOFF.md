@@ -1,4 +1,13 @@
 # M6 handoff: transactions work; interactive desktop validation is pending
+
+<!-- rn-card-note -->
+> **Which card this file is about.** The **RX 7800 XT** (Navi 32, `1002:747E`, GC 11.0.3)
+> named in this file is the **other** card: the one the older Navi 32 line of this
+> repository was written for. The card in the machine today is the **RX 7600**
+> (Navi 33, `1002:7480`, subsystem `1DA2:E452`, rev `0xCF`, 8 GB VRAM, GC 11.0.2).
+> Numbers, register offsets and firmware versions measured on the Navi 32 do **not**
+> hold for the Navi 33; `docs/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
+
 ## The empty frame of the concurrent run: the cause, and the fix (2026-11-19)
 
 The concurrent case of the isolated run failed on the first try after the reboot: two frames of 240 came out

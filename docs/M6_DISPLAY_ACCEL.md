@@ -1,5 +1,14 @@
 # M6: WindowServer composes on the GPU (2026-11-07)
 
+<!-- rn-card-note -->
+> **Which card this file is about.** The **RX 7800 XT** (Navi 32, `1002:747E`, GC 11.0.3)
+> named in this file is the **other** card: the one the older Navi 32 line of this
+> repository was written for. The card in the machine today is the **RX 7600**
+> (Navi 33, `1002:7480`, subsystem `1DA2:E452`, rev `0xCF`, 8 GB VRAM, GC 11.0.2).
+> Numbers, register offsets and firmware versions measured on the Navi 32 do **not**
+> hold for the Navi 33; `docs/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
+
+
 **RX 7600 update, 2026-11-18:** accelerator 0.0.10 now receives and copies
 display transactions. Metal plug-in 0.0.9 fixed stale bindings after skipped
 draws; the user confirmed an interactive GPU desktop, but it was slow.

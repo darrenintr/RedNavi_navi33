@@ -1,6 +1,6 @@
 #!/bin/sh
 # Collects what Linux uses for its compute queues, to compare with RedNavi's writeComputeMqd (docs/COMPAT.md). Run as root on Linux with amdgpu
-# loaded on the RX 7800 XT and a GPU workload running (vkcube), then send the resulting file:
+# loaded on the RX 7600 or the RX 7800 XT and a GPU workload running (vkcube), then send the resulting file:
 #
 #     sudo sh tools/linux_mqd_dump.sh [output file]
 #
