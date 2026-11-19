@@ -35,6 +35,8 @@ static kern_return_t mock_call(mach_port_t connection, uint32_t selector, const 
       const struct rn_uc_submit *submit = input;
       assert(input_size == sizeof(*submit) && *output_size == sizeof(struct rn_uc_submit_result));
       assert(submit->flags == RN_SUBMIT_GFX && submit->ib_dwords == 16);
+      // The chain of a job: the preamble and the command stream are one submit, so that no job of another client can come between them.
+      assert(submit->ib_count == 2 && submit->chain_va[0] == 0x31000 && submit->chain_dwords[0] == 16);
       *(struct rn_uc_submit_result *)output = (struct rn_uc_submit_result){0x80000000u | ++submits, 0};
       return reply;
    }
@@ -83,7 +85,8 @@ int main(void)
    uint64_t seq = 0;
    assert(ac_drm_cs_submit_raw2(&dev, 8, 0, 2, chunks, &seq) == -EINVAL && submits == 0);
    ib[1].ib_bytes = 64;
-   assert(ac_drm_cs_submit_raw2(&dev, 8, 0, 2, chunks, &seq) == 0 && submits == 2 && seq == 0x80000002u);
-   puts("IOKit provider timeout errno, lost fence status, and multi-IB prevalidation: PASS");
+   // The two IBs are one job and one submit: the job of another client could not come between the preamble and the command stream.
+   assert(ac_drm_cs_submit_raw2(&dev, 8, 0, 2, chunks, &seq) == 0 && submits == 1 && seq == 0x80000001u);
+   puts("IOKit provider timeout errno, lost fence status, and the chain of a job in one submit: PASS");
    return 0;
 }

@@ -173,7 +173,7 @@ class IrqOwnerGateSourceTests(unittest.TestCase):
 
     def test_the_uapi_carries_the_new_method(self):
         text = UAPI.read_text(encoding="utf-8")
-        self.assertIn("#define RN_UAPI_VERSION 14", text)
+        self.assertIn("#define RN_UAPI_VERSION 15", text)
         self.assertIn("RN_UC_IRQ_STATE = 23", text)
         self.assertIn("struct rn_uc_irq_state", text)
         self.assertIn("served_by_irq", text)

@@ -1,4 +1,35 @@
 # M6 handoff: transactions work; interactive desktop validation is pending
+## The empty frame of the concurrent run: the cause, and the fix (2026-11-19)
+
+The concurrent case of the isolated run failed on the first try after the reboot: two frames of 240 came out
+entirely transparent, and the sequential control had none. The cause is not a guess any more.
+
+**What the frames showed.** The corner pixels of the staging buffer (the readback of the render target) were
+zero as well as the corners of the surface, so the failure was before the writeback to the CPU, on the card.
+Everything around it was clean: the comparison, the import, the upload, the submit, the fence wait, the
+readback and the writeback all reported success.
+
+**What separated those two frames from the other 250.** The bridge sent the preamble and the command stream of
+a frame as two submissions. On Linux they are one job: amdgpu_sched_run_job writes the whole chain into the
+ring under one lock, so that nothing of another client can come between them. Here they were two jobs, and the
+ring carries a CONTEXT_CONTROL per job, whose load flags are only set when the VMID changed since the last job:
+a job of another client between the two took the context of the command stream away, and the frame came out
+empty. Of the 252 frames of the run, exactly two had a job of the other client between the preamble and the
+command stream (the batches 223 and 234, the frames 222 and 233 of the renderer), and exactly those two frames
+were empty. The other 250 had no such job and none of them was empty.
+
+**The fix.** A submission carries the whole chain of the job now, and the driver writes it as one frame: one
+CONTEXT_CONTROL and one INDIRECT_BUFFER packet per IB of the chain (RedNavi/rn_uapi.h, RN_UC_SUBMIT_MAX_IB,
+the interface version 15). The bridge sends the preamble and the command stream in one submission
+(mesa-bridge/src/ac_apple_iokit.c); the compute queue keeps one IB per submission, as before. The host tests of
+both sides cover the chain: the ring of the driver gets 32 dwords for a chain of two IBs and one doorbell, and
+the mock of the bridge sees one submission with `ib_count` 2.
+
+**What is not verified yet.** The fix is not on the card. The driver that is installed speaks the interface
+version 14, and the bridge of version 15 refuses it (the two versions have to match exactly), so the run says
+nothing about the fix until the driver of version 15 is installed and the machine is booted again. The patch of
+Mesa carries the bridge and the header of the interface, and it applies cleanly to a pristine `bd830ce` tree
+(mesa-bridge/refresh_patch.py rebuilds the copies of the tree inside the patch).
 ## The takeover of 2026-11-19: the two lines are one, and the ICD is rebuilt
 
 The pipeline work and the desktop work were two lines from the same commit

@@ -41,7 +41,7 @@ Status (2026-11-05): **source port and host-tested implementation**, stacked **o
 ## What is NOT done
 
 1. Nothing is installed or loaded onto the RX 7600; no new PCI device match, kernel BAR writes, boot-args, KC injection, modified VBIOS or GPU reset.
-2. No actual RADV gfx1102 device enumeration through RedNavi. Current Mesa build and native RedNavi `RN_UAPI_VERSION=14` still serve the Navi32 path. Cobalt64's N48N donor transport is incompatible and is not cherry-picked.
+2. No actual RADV gfx1102 device enumeration through RedNavi. Current Mesa build and native RedNavi `RN_UAPI_VERSION=15` still serve the Navi32 path. Cobalt64's N48N donor transport is incompatible and is not cherry-picked.
 3. No DCN321 hardware writer, clock/DMUB/HPD/AUX/link training, safely owned scanout buffer, vblank/synchronization, surface flipping or native macOS framebuffer support.
 4. Caller-provided assertions such as `native_backend_verified`, `safeReadConfirmed` and `independentlyPinned` are **untrusted flags**, not actual proof. They must only be set by independently implemented, auditable runtime ownership and probe checks, with a separate recovery GPU/device.
 5. No Metal / AIR → SPIR-V port or verified offscreen pixel readback yet.

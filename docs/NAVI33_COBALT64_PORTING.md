@@ -28,7 +28,7 @@ Status: first-pass source audit, 2026-11-05. **No Navi 33 hardware support is en
 | P2 | `src/dcn321/dcn321_regs.h`, `dcn321.c`, DCN321 mock tests | A separate Navi 33 DCN register/mode module; later `RedNaviFB` | Port the host-tested bounds, timing and plane/flip guards after checking Linux definitions. Do not transplant Navi 32's DP4/DIG4 replay onto an HDMI/DIG1 board. No single-GPU modeset without a known recovery/display path. |
 | P3 | Cobalt64 Metal proof harness, `tools/native/navi33metal/` | RedNavi's existing `RedNaviMTL/` and acceptance tests | Prefer RedNavi's own newer Metal/RADV path. Adapt *proof conditions* (real gfx1102, compute, draw, IOSurface, WindowServer), not the Navi48-specific Metal bundle. Only publish a device after genuinely GPU-backed command submission. |
 
-The donor's C++ classes, kernel callbacks and user-client structs are not ABI-compatible with RedNavi's `RN_UAPI_VERSION=14`. This is a subsystem port, **not** a git-merge or cherry-pick of the Cobalt64 bring-up branch.
+The donor's C++ classes, kernel callbacks and user-client structs are not ABI-compatible with RedNavi's `RN_UAPI_VERSION=15`. This is a subsystem port, **not** a git-merge or cherry-pick of the Cobalt64 bring-up branch.
 
 ## First implementation slice in this fork
 

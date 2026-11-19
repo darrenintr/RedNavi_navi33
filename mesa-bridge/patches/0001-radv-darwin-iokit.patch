@@ -27,7 +27,7 @@ new file mode 100644
 index 0000000..7d54d47
 --- /dev/null
 +++ b/src/amd/common/apple/ac_apple_iokit.c
-@@ -0,0 +1,1373 @@
+@@ -0,0 +1,1408 @@
 +/*
 + * ac_apple_iokit: Mesa's ac_drm_* layer over the RedNavi user client.
 + *
@@ -42,7 +42,6 @@ index 0000000..7d54d47
 + *   - no external handles (dma-buf, sync files, opaque fds), no user queues, no sensors, no timestamp.
 + */
 +#include "ac_apple_iokit.h"
-+#include "ac_gpu_info.h"
 +
 +#include <IOKit/IOKitLib.h>
 +#include <errno.h>
@@ -110,25 +109,6 @@ index 0000000..7d54d47
 + * queries of a swapchain come in between. */
 +static struct { uint32_t width, height, pitch, surfaces; } display_info;
 +static struct ac_drm_device *last_dev;                        /* the device the scanout helper below works on: the process has one Vulkan device */
-+
-+int ac_drm_query_pci_bus_info(ac_drm_device *dev, struct radeon_info *info)
-+{
-+   uint16_t domain = 0;
-+   uint8_t bus = 0, device = 0, function = 0;
-+   ac_apple_pci_bus_info(dev, &domain, &bus, &device, &function);
-+   info->pci.domain = domain;
-+   info->pci.bus = bus;
-+   info->pci.dev = device;
-+   info->pci.func = function;
-+   return 0;
-+}
-+
-+void ac_drm_query_has_vm_always_valid(ac_drm_device *dev, struct radeon_info *info)
-+{
-+   (void)dev;
-+   info->has_vm_always_valid = true;
-+}
-+
 +
 +/* ---------------------------------------------------------------------------------------------------------------------------------------------- errors, time */
 +
@@ -730,7 +710,7 @@ index 0000000..7d54d47
 +{
 +   switch (info) {
 +   case amdgpu_sw_info_address32_hi:
-+      *(uint32_t *)value = (uint32_t)(dev->dev_info.high_va_offset >> 32);   /* zero: every address of this device is in the lower half */
++      *(uint32_t *)value = (uint32_t)(dev->dev_info.high_va_offset >> 32);
 +      return 0;
 +   case amdgpu_sw_info_address_prt_wa_control_bit:
 +      *(uint32_t *)value = ~0u;                                /* "ignore", as the docs of this query say: no half of the address space is reserved for sparse residency here */
@@ -1350,6 +1330,61 @@ index 0000000..7d54d47
 +
 +   const bool trace = sync_trace_enabled();
 +   const uint64_t batch = trace ? atomic_fetch_add_explicit(&trace_submit_id, 1, memory_order_relaxed) + 1 : 0;
++
++   /* The IBs of one job are one job (see RedNavi/rn_uapi.h): the preamble and the command stream go into the ring as one frame, so that no job
++    * of another client can come between them. Sent one by one, a job of another client came between the two, and the command stream then ran
++    * under the context of the other client: the ring carries a CONTEXT_CONTROL per job, and its load flags are only set when the VMID changed
++    * since the last job. The frame came out empty (252 frames of the concurrent run, the two that had such a job between them, both empty).
++    * The graphics queue takes the whole chain in one submit; the compute queue takes one IB per submit, as before. */
++   bool gfxChain = ibs[0]->ip_type == AMDGPU_HW_IP_GFX;
++   for (unsigned i = 1; i < n_ibs && gfxChain; i++)
++      if (ibs[i]->ip_type != AMDGPU_HW_IP_GFX)
++         gfxChain = false;
++   if (gfxChain && n_ibs > RN_UC_SUBMIT_MAX_IB)
++      return -EINVAL;                                   /* RADV sends a preamble and a command stream, at most */
++   if (gfxChain) {
++      struct rn_uc_submit sub;
++      memset(&sub, 0, sizeof(sub));
++      sub.ib_va = ibs[0]->va_start;
++      sub.ib_dwords = ibs[0]->ib_bytes / 4;
++      sub.flags = RN_SUBMIT_GFX;
++      sub.ib_count = n_ibs;
++      for (unsigned i = 1; i < n_ibs; i++) {
++         sub.chain_va[i - 1] = ibs[i]->va_start;
++         sub.chain_dwords[i - 1] = ibs[i]->ib_bytes / 4;
++      }
++      if (n_in > RN_UC_SUBMIT_SYNC_MAX || n_out > RN_UC_SUBMIT_SYNC_MAX)
++         return -EINVAL;
++      sub.in_count = n_in;
++      memcpy(sub.in, in, n_in * sizeof(in[0]));
++      sub.out_count = n_out;
++      memcpy(sub.out, out, n_out * sizeof(out[0]));
++      struct rn_uc_submit_result res;
++      if (getenv("RN_BRIDGE_DEBUG"))
++         fprintf(stderr, "rn-bridge: submit a chain of %u IBs, %u waits, %u signals\n", n_ibs, sub.in_count, sub.out_count);
++      if (trace) {
++         for (unsigned i = 0; i < n_ibs; i++)
++            fprintf(stderr, "rn_bridge stage=ib_begin pid=%d vmid=%u mono_ns=%" PRIu64
++                    " batch=%" PRIu64 " ctx=%u ib=%u count=%u ring=gfx va=0x%" PRIx64 " dwords=%u flags=0x%x\n",
++                    getpid(), dev->info.vmid, now_ns(), batch, ctx_id, i, n_ibs,
++                    i ? sub.chain_va[i - 1] : sub.ib_va, i ? sub.chain_dwords[i - 1] : sub.ib_dwords, ibs[i]->flags);
++         for (unsigned j = 0; j < sub.out_count; j++)
++            fprintf(stderr, "rn_bridge stage=ib_signal pid=%d vmid=%u mono_ns=%" PRIu64
++                    " batch=%" PRIu64 " ib=%u handle=%u point=%" PRIu64 "\n",
++                    getpid(), dev->info.vmid, now_ns(), batch, n_ibs - 1, sub.out[j].handle, sub.out[j].point);
++      }
++      int r = call(dev, RN_UC_SUBMIT, &sub, sizeof(sub), &res, sizeof(res));
++      if (trace)
++         for (unsigned i = 0; i < n_ibs; i++)
++            fprintf(stderr, "rn_bridge stage=ib_end pid=%d vmid=%u mono_ns=%" PRIu64
++                    " batch=%" PRIu64 " ib=%u seq=%u result=%d\n",
++                    getpid(), dev->info.vmid, now_ns(), batch, i, r ? 0 : res.seq, r);
++      if (r)
++         return r;
++      *seq_no = res.seq;
++      return 0;
++   }
++
 +   for (unsigned i = 0; i < n_ibs; i++) {
 +      /* The kext holds at most RN_UC_SUBMIT_SYNC_MAX = 8 of each per submit; more than that is split nowhere, it is refused. */
 +      struct rn_uc_submit sub;
@@ -1648,7 +1683,7 @@ new file mode 100644
 index 0000000..a768388
 --- /dev/null
 +++ b/src/amd/common/apple/rn_uapi.h
-@@ -0,0 +1,327 @@
+@@ -0,0 +1,363 @@
 +// The user client interface of RedNaviProbe, shared by the kext and user space programs (tools/rn_test.c, later the Mesa backend).
 +// Every method takes and returns one struct through IOConnectCallStructMethod; the sizes are checked exactly, so a layout change
 +// means a new RN_UAPI_VERSION. Plain C, fixed-width types only. The method set mirrors the DRM_AMDGPU_* commands RADV uses
@@ -1660,7 +1695,7 @@ index 0000000..a768388
 +
 +#include "rn_drm_uapi.h"
 +
-+#define RN_UAPI_VERSION 14
++#define RN_UAPI_VERSION 15
 +
 +enum {
 +    RN_UC_INFO = 0,        // out rn_uc_info
@@ -1687,6 +1722,8 @@ index 0000000..a768388
 +    RN_UC_NATIVE_COMPUTE = 21,   // in rn_uc_native_compute, out rn_uc_native_compute_result: the driver runs the native compute into a buffer of this connection
 +    RN_UC_COMPUTE_CAPS = 22,     // out rn_uc_compute_caps: what a program needs to build a compute command buffer for this card
 +    RN_UC_IRQ_STATE = 23,        // out rn_uc_irq_state: the interrupt the driver owns for the compute queue
++    RN_UC_DCN_ACQUIRE = 24,      // reserve an off-screen VRAM scanout slot for a known display IOSurface
++    RN_UC_DCN_FINISH = 25,       // publish a GPU-complete scanout slot or release a failed transfer
 +    RN_UC_COUNT
 +};
 +
@@ -1737,8 +1774,11 @@ index 0000000..a768388
 +// With RN_BO_SCANOUT, rn_uc_bo_create.pad is the surface number: 0 is the desktop's surface, the one the display scans out after a mode change and that WindowServer draws into;
 +// 1 and 2 are further surfaces of the same size, for a program that presents on its own (rn_uc_info.fb_surfaces says how many exist in the current mode, 1 to 3). RN_UC_PRESENT
 +// makes the display scan out one of them; when the connection that did so closes, the display goes back to surface 0.
++// On the Navi 33 without RedNaviFB (rednavi_navi33_live_scanout=1), surface 0 is the surface the system draws into and the display scans out, and surfaces 1 and 2 are the
++// driver's own: asking for one of them points the display at it, so that what a program renders into it is on the screen.
 +
 +#define RN_PRESENT_WAIT 1u     // return when the display uses the new surface (the next vertical blank), not before
++#define RN_PRESENT_CHECK 2u    // also say whether the display still has the surface a second later (the system may take it back)
 +
 +// The memory type of the buffer the Navi 33 native path computes into. It is
 +// not a handle of the connection: the driver owns it and every connection may
@@ -1750,9 +1790,29 @@ index 0000000..a768388
 +    uint32_t flags;            // RN_PRESENT_*
 +};
 +
++// rn_uc_present_result.status
++#define RN_PRESENT_OK 0u           // the display scans the surface that was asked for
++#define RN_PRESENT_PENDING 1u      // the flip was still pending when the wait gave up (50 ms)
++#define RN_PRESENT_REFUSED 2u      // the driver refused: the scan source of the card is not known, or the surface does not exist
++#define RN_PRESENT_FAILED 3u       // the address was written but the hardware did not take it; the system's surface was given back
++#define RN_PRESENT_RESTORED 4u     // the display was given back to the system's surface
++
 +struct rn_uc_present_result {
-+    uint32_t status;           // 0 ok; 1 the flip was still pending when the wait gave up (50 ms)
++    uint32_t status;           // RN_PRESENT_*: 0 ok; 1 the flip was still pending when the wait gave up (50 ms);
++                               // 2 refused; 3 the display did not take the surface; 4 the display was given back to the system
 +    uint32_t pad;
++};
++
++struct rn_uc_dcn_acquire {
++    uint32_t iosurface_id, width, height, reserved;
++};
++struct rn_uc_dcn_lease {
++    uint64_t token;
++    uint32_t surface, reserved;
++};
++struct rn_uc_dcn_finish {
++    uint64_t token;
++    uint32_t surface, seed, ready, reserved;
 +};
 +
 +struct rn_uc_bo_create {
@@ -1877,6 +1937,13 @@ index 0000000..a768388
 +// (or a syncobj it signals) before depending on it.
 +#define RN_SUBMIT_GFX 1u
 +
++// The IBs of one job. On Linux the preamble and the command stream are one job: amdgpu_sched_run_job writes every IB of the chain into the
++// ring under one lock, so that nothing of another client can come between them. Here they are one job too: one frame, one CONTEXT_CONTROL
++// and one INDIRECT_BUFFER packet per IB of the chain. Sent one by one, another client's job could come between the preamble and the command
++// stream, and the command stream then ran under the context of the other client: the ring carries a CONTEXT_CONTROL per job, and its load
++// flags are only set when the VMID changed since the last job, so the context of the first job was gone. The frame came out empty.
++#define RN_UC_SUBMIT_MAX_IB 4
++
 +struct rn_uc_submit {
 +    uint64_t ib_va;            // inside one mapping of this connection
 +    uint32_t ib_dwords;
@@ -1885,6 +1952,10 @@ index 0000000..a768388
 +    uint32_t out_count;        // syncobjs the IB signals when it is done (at their point)
 +    rn_uc_sync_ref in[RN_UC_SUBMIT_SYNC_MAX];
 +    rn_uc_sync_ref out[RN_UC_SUBMIT_SYNC_MAX];
++    uint64_t chain_va[RN_UC_SUBMIT_MAX_IB - 1];    // the rest of the chain, after the first IB
++    uint32_t chain_dwords[RN_UC_SUBMIT_MAX_IB - 1];
++    uint32_t ib_count;         // how many IBs the job has: 1 (only ib_va) to RN_UC_SUBMIT_MAX_IB
++    uint32_t pad;
 +};
 +
 +struct rn_uc_submit_result {

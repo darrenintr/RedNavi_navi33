@@ -1300,6 +1300,61 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_
 
    const bool trace = sync_trace_enabled();
    const uint64_t batch = trace ? atomic_fetch_add_explicit(&trace_submit_id, 1, memory_order_relaxed) + 1 : 0;
+
+   /* The IBs of one job are one job (see RedNavi/rn_uapi.h): the preamble and the command stream go into the ring as one frame, so that no job
+    * of another client can come between them. Sent one by one, a job of another client came between the two, and the command stream then ran
+    * under the context of the other client: the ring carries a CONTEXT_CONTROL per job, and its load flags are only set when the VMID changed
+    * since the last job. The frame came out empty (252 frames of the concurrent run, the two that had such a job between them, both empty).
+    * The graphics queue takes the whole chain in one submit; the compute queue takes one IB per submit, as before. */
+   bool gfxChain = ibs[0]->ip_type == AMDGPU_HW_IP_GFX;
+   for (unsigned i = 1; i < n_ibs && gfxChain; i++)
+      if (ibs[i]->ip_type != AMDGPU_HW_IP_GFX)
+         gfxChain = false;
+   if (gfxChain && n_ibs > RN_UC_SUBMIT_MAX_IB)
+      return -EINVAL;                                   /* RADV sends a preamble and a command stream, at most */
+   if (gfxChain) {
+      struct rn_uc_submit sub;
+      memset(&sub, 0, sizeof(sub));
+      sub.ib_va = ibs[0]->va_start;
+      sub.ib_dwords = ibs[0]->ib_bytes / 4;
+      sub.flags = RN_SUBMIT_GFX;
+      sub.ib_count = n_ibs;
+      for (unsigned i = 1; i < n_ibs; i++) {
+         sub.chain_va[i - 1] = ibs[i]->va_start;
+         sub.chain_dwords[i - 1] = ibs[i]->ib_bytes / 4;
+      }
+      if (n_in > RN_UC_SUBMIT_SYNC_MAX || n_out > RN_UC_SUBMIT_SYNC_MAX)
+         return -EINVAL;
+      sub.in_count = n_in;
+      memcpy(sub.in, in, n_in * sizeof(in[0]));
+      sub.out_count = n_out;
+      memcpy(sub.out, out, n_out * sizeof(out[0]));
+      struct rn_uc_submit_result res;
+      if (getenv("RN_BRIDGE_DEBUG"))
+         fprintf(stderr, "rn-bridge: submit a chain of %u IBs, %u waits, %u signals\n", n_ibs, sub.in_count, sub.out_count);
+      if (trace) {
+         for (unsigned i = 0; i < n_ibs; i++)
+            fprintf(stderr, "rn_bridge stage=ib_begin pid=%d vmid=%u mono_ns=%" PRIu64
+                    " batch=%" PRIu64 " ctx=%u ib=%u count=%u ring=gfx va=0x%" PRIx64 " dwords=%u flags=0x%x\n",
+                    getpid(), dev->info.vmid, now_ns(), batch, ctx_id, i, n_ibs,
+                    i ? sub.chain_va[i - 1] : sub.ib_va, i ? sub.chain_dwords[i - 1] : sub.ib_dwords, ibs[i]->flags);
+         for (unsigned j = 0; j < sub.out_count; j++)
+            fprintf(stderr, "rn_bridge stage=ib_signal pid=%d vmid=%u mono_ns=%" PRIu64
+                    " batch=%" PRIu64 " ib=%u handle=%u point=%" PRIu64 "\n",
+                    getpid(), dev->info.vmid, now_ns(), batch, n_ibs - 1, sub.out[j].handle, sub.out[j].point);
+      }
+      int r = call(dev, RN_UC_SUBMIT, &sub, sizeof(sub), &res, sizeof(res));
+      if (trace)
+         for (unsigned i = 0; i < n_ibs; i++)
+            fprintf(stderr, "rn_bridge stage=ib_end pid=%d vmid=%u mono_ns=%" PRIu64
+                    " batch=%" PRIu64 " ib=%u seq=%u result=%d\n",
+                    getpid(), dev->info.vmid, now_ns(), batch, i, r ? 0 : res.seq, r);
+      if (r)
+         return r;
+      *seq_no = res.seq;
+      return 0;
+   }
+
    for (unsigned i = 0; i < n_ibs; i++) {
       /* The kext holds at most RN_UC_SUBMIT_SYNC_MAX = 8 of each per submit; more than that is split nowhere, it is refused. */
       struct rn_uc_submit sub;

@@ -35,11 +35,12 @@ int main() {
     gMesMemory = rn_mes::Workspace::host(rn_mes::GpuVa(0x2000100000ull), memory.data(), rn_mes::kWorkspaceBytes);
     gGfxBlk = rn_mes::kGraphicsBlock;
     rn_set_doorbell(doorbells.data(), 6);
-    assert(rn_gfx_submit_ib(&device, 0x2000200000ull, 16, 0x2000201000ull, 1, 2) == 0);
+    const struct rn_gfx_ib one[1] = {{0x2000200000ull, 16}};
+    assert(rn_gfx_submit_chain(&device, one, 1, 0x2000201000ull, 1, 2) == 0);
     assert(gGfxWptr == 24 && doorbells[kGfxDoorbell / 2] == 24 && gGfxLastVmid == 2);
     const auto previous = memory;
     const auto previousDoorbells = doorbells;
-    auto gfxSubmit = [&]() { return rn_gfx_submit_ib(&device, 0x2000200000ull, 16, 0x2000201000ull, 1, 3); };
+    auto gfxSubmit = [&]() { return rn_gfx_submit_chain(&device, one, 1, 0x2000201000ull, 1, 3); };
     rn_set_doorbell(nullptr, 6);
     assert(gfxSubmit() == -ENODEV);
     rn_set_doorbell(doorbells.data(), 6);
@@ -97,5 +98,16 @@ int main() {
     delays = 0;
     assert(!mesSendLate(&device, &frame, offsetof(union MESAPI__ADD_QUEUE, api_status) / 4, &status));
     assert(status == 0 && delays == 0 && gMesCtx.schedWptr == 0 && doorbells == previousDoorbells);
-    std::puts("Actual runtime: submit errors, no false success/kick, immediate poll abort, late-frame rejection PASS");
+    // The chain of a job: the preamble and the command stream are one job, so that no job of another client can come between them. The packets
+    // of both IBs are written together, with one frame control around them: 24 dwords for one IB, 32 for two.
+    gGfxBlk = rn_mes::kGraphicsBlock;
+    gMesMemoryError = rn_mes::Error::Ok;
+    rn_set_doorbell(doorbells.data(), 6);
+    gGfxWptr = 0;
+    {
+        const struct rn_gfx_ib chain[2] = {{0x2000200000ull, 16}, {0x2000202000ull, 16}};
+        assert(rn_gfx_submit_chain(&device, chain, 2, 0x2000201000ull, 1, 2) == 0);
+        assert(gGfxWptr == 32 && doorbells[kGfxDoorbell / 2] == 32 && gGfxLastVmid == 2);
+    }
+    std::puts("Actual runtime: submit errors, no false success/kick, immediate poll abort, late-frame rejection, the chain of a job PASS");
 }

@@ -3941,20 +3941,33 @@ public:
         case RN_UC_SUBMIT:
             if (sized(args, sizeof(rn_uc_submit), sizeof(rn_uc_submit_result)) && fenceIdx >= 0) {
                 const rn_uc_submit *in = static_cast<const rn_uc_submit *>(args->structureInput);
-                uint64_t ibVa = 0;
                 const bool gfx = (in->flags & RN_SUBMIT_GFX) != 0;
-                if ((in->flags & ~RN_SUBMIT_GFX) != 0 || (gfx && !gpuOwner->gfxQueueOk) || in->ib_dwords == 0 || in->ib_dwords > 0xFFFFF || (in->ib_va & 3) || !canonical(in->ib_va, in->ib_dwords * 4ull, &ibVa) ||
-                    // The command buffer of a connection with a VMID of
-                    // its own is in that address space: the VMID travels in
-                    // the indirect buffer packet and the command processor
-                    // fetches the buffer in it. Without one the buffer is in
-                    // the GART window of the card.
-                    !(vmid > 0 ? inMap(ibVa, in->ib_dwords * 4ull)
-                               : (gpuOwner->navi33Card ? inGartBuffer(ibVa, in->ib_dwords * 4ull)
-                                                      : inMap(ibVa, in->ib_dwords * 4ull)))) break;
-                // A command buffer in the upper half of the address space hangs the compute queue (docs/COMPAT.md): the command processor does not run it and later
-                // dispatches of every connection stay dead until the next boot, a reset does not bring them back. Data and shaders up there work, so only this is refused.
-                if (ibVa >= (1ull << 47)) { rc = kIOReturnUnsupported; break; }
+                // The chain of the job: the preamble and the command stream are one job, so that no job of another client can come between them. The
+                // load flags of the CONTEXT_CONTROL are only set when the VMID changed since the last job, so a job of another client between the two
+                // took the context away from the command stream, and the frame came out empty (rn_uapi.h).
+                const uint32_t ibCount = in->ib_count ? in->ib_count : 1;
+                struct rn_gfx_ib chain[RN_UC_SUBMIT_MAX_IB];
+                bool badIb = (in->flags & ~RN_SUBMIT_GFX) != 0 || (gfx && !gpuOwner->gfxQueueOk) || ibCount > RN_UC_SUBMIT_MAX_IB || (!gfx && ibCount != 1);
+                for (uint32_t i = 0; i < ibCount && !badIb; i++) {
+                    const uint64_t va = i ? in->chain_va[i - 1] : in->ib_va;
+                    const uint32_t dwords = i ? in->chain_dwords[i - 1] : in->ib_dwords;
+                    uint64_t ibVa = 0;
+                    if (dwords == 0 || dwords > 0xFFFFF || (va & 3) || !canonical(va, dwords * 4ull, &ibVa) ||
+                        // The command buffer of a connection with a VMID of
+                        // its own is in that address space: the VMID travels in
+                        // the indirect buffer packet and the command processor
+                        // fetches the buffer in it. Without one the buffer is in
+                        // the GART window of the card.
+                        !(vmid > 0 ? inMap(ibVa, dwords * 4ull)
+                                   : (gpuOwner->navi33Card ? inGartBuffer(ibVa, dwords * 4ull)
+                                                          : inMap(ibVa, dwords * 4ull)))) { badIb = true; break; }
+                    // A command buffer in the upper half of the address space hangs the compute queue (docs/COMPAT.md): the command processor does not run it and later
+                    // dispatches of every connection stay dead until the next boot, a reset does not bring them back. Data and shaders up there work, so only this is refused.
+                    if (ibVa >= (1ull << 47)) { rc = kIOReturnUnsupported; badIb = true; break; }
+                    chain[i].va = ibVa;
+                    chain[i].dwords = dwords;
+                }
+                if (badIb) break;
                 if (in->in_count > RN_UC_SUBMIT_SYNC_MAX || in->out_count > RN_UC_SUBMIT_SYNC_MAX) break;
                 bool badSync = false;
                 for (uint32_t i = 0; i < in->in_count; i++) if (!findSync(in->in[i].handle)) badSync = true;
@@ -3969,21 +3982,21 @@ public:
                 // The graphics block stays awake until the wait returns. Navi 33 asked the
                 // SMU to disallow GFXOFF at boot, so it does not need this.
                 if (!gpuOwner->navi33Card) rn_gc_safe_mode(&gpuOwner->gpu, 1);
-                int r = gfx ? rn_gfx_submit_ib(&gpuOwner->gpu, ibVa, in->ib_dwords, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, static_cast<uint32_t>(vmid))
+                int r = gfx ? rn_gfx_submit_chain(&gpuOwner->gpu, chain, ibCount, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, static_cast<uint32_t>(vmid))
                             : gpuOwner->navi33Card
-                                ? rn_compute_submit_ib(&gpuOwner->gpu, 0, rn_mes::kComputeBlock, rn_mes::kComputeRingBytes, ibVa, in->ib_dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, static_cast<uint32_t>(vmid))
-                                : rn_compute_submit_ib(&gpuOwner->gpu, kRNVramMcBase, gpuOwner->computeRingOff, 4096, ibVa, in->ib_dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, static_cast<uint32_t>(vmid));
+                                ? rn_compute_submit_ib(&gpuOwner->gpu, 0, rn_mes::kComputeBlock, rn_mes::kComputeRingBytes, chain[0].va, chain[0].dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, static_cast<uint32_t>(vmid))
+                                : rn_compute_submit_ib(&gpuOwner->gpu, kRNVramMcBase, gpuOwner->computeRingOff, 4096, chain[0].va, chain[0].dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, static_cast<uint32_t>(vmid));
                 if (r == -EAGAIN && !gfx && !gpuOwner->navi33Card) {         // the ring stayed full for about 2 s: the queue is not draining, it is stuck
                     uint32_t info[4];
                     const int rr = gpuOwner->resetQueue(info);
                     IOLog("RedNavi: ring full and not draining, queue reset: %d (step %u)\n", rr, info[0]);
-                    if (rr == 0) r = rn_compute_submit_ib(&gpuOwner->gpu, kRNVramMcBase, gpuOwner->computeRingOff, 4096, ibVa, in->ib_dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, static_cast<uint32_t>(vmid));
+                    if (rr == 0) r = rn_compute_submit_ib(&gpuOwner->gpu, kRNVramMcBase, gpuOwner->computeRingOff, 4096, chain[0].va, chain[0].dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, static_cast<uint32_t>(vmid));
                 }
                 if (r == -EAGAIN && gfx) {
                     uint32_t info[4];
                     const int rr = gpuOwner->resetGfxQueue(info);
                     IOLog("RedNavi: graphics ring full and not draining, queue reset: %d (step %u)\n", rr, info[0]);
-                    if (rr == 0) r = rn_gfx_submit_ib(&gpuOwner->gpu, ibVa, in->ib_dwords, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, static_cast<uint32_t>(vmid));
+                    if (rr == 0) r = rn_gfx_submit_chain(&gpuOwner->gpu, chain, ibCount, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, static_cast<uint32_t>(vmid));
                 }
                 if (r == 0) { if (gfx) gfxSeqSubmitted = seq; else seqSubmitted = seq; }   // taken under the queue lock, in the order the packets reach the ring
                 IOLockUnlock(gpuOwner->queueLock);

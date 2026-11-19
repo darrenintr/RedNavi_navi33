@@ -10,7 +10,7 @@ Give the Navi 33 (RX 7600) native boot path the same GPU virtual memory model
 that the Navi 32 path already has, and make the Mesa bridge (RADV over the
 IOKit user client) run on the card.
 
-The bridge speaks `RN_UAPI_VERSION` 14 and the Linux model: buffers live in a
+The bridge speaks `RN_UAPI_VERSION` 15 and the Linux model: buffers live in a
 pool, the user space allocates virtual addresses, the driver maps them into
 an address space per connection, and each submission carries the VMID of its
 connection. On Navi 32 all of that exists. On Navi 33 the native path has

@@ -9,7 +9,7 @@
 
 #include "rn_drm_uapi.h"
 
-#define RN_UAPI_VERSION 14
+#define RN_UAPI_VERSION 15
 
 enum {
     RN_UC_INFO = 0,        // out rn_uc_info
@@ -251,6 +251,13 @@ typedef struct drm_amdgpu_cs_chunk_syncobj_ref rn_uc_sync_ref;
 // (or a syncobj it signals) before depending on it.
 #define RN_SUBMIT_GFX 1u
 
+// The IBs of one job. On Linux the preamble and the command stream are one job: amdgpu_sched_run_job writes every IB of the chain into the
+// ring under one lock, so that nothing of another client can come between them. Here they are one job too: one frame, one CONTEXT_CONTROL
+// and one INDIRECT_BUFFER packet per IB of the chain. Sent one by one, another client's job could come between the preamble and the command
+// stream, and the command stream then ran under the context of the other client: the ring carries a CONTEXT_CONTROL per job, and its load
+// flags are only set when the VMID changed since the last job, so the context of the first job was gone. The frame came out empty.
+#define RN_UC_SUBMIT_MAX_IB 4
+
 struct rn_uc_submit {
     uint64_t ib_va;            // inside one mapping of this connection
     uint32_t ib_dwords;
@@ -259,6 +266,10 @@ struct rn_uc_submit {
     uint32_t out_count;        // syncobjs the IB signals when it is done (at their point)
     rn_uc_sync_ref in[RN_UC_SUBMIT_SYNC_MAX];
     rn_uc_sync_ref out[RN_UC_SUBMIT_SYNC_MAX];
+    uint64_t chain_va[RN_UC_SUBMIT_MAX_IB - 1];    // the rest of the chain, after the first IB
+    uint32_t chain_dwords[RN_UC_SUBMIT_MAX_IB - 1];
+    uint32_t ib_count;         // how many IBs the job has: 1 (only ib_va) to RN_UC_SUBMIT_MAX_IB
+    uint32_t pad;
 };
 
 struct rn_uc_submit_result {
