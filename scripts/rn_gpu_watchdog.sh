@@ -15,6 +15,11 @@ LIMIT=3              # the restarts that mean the path of the card is not to be 
 say() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG"; }
 
 [ -e "$DIRECT" ] || exit 0          # the desktop is not on the card: nothing to watch
+trial=$(cat "$DIRECT" 2>/dev/null || true)
+case "$trial" in
+    /private/tmp/rn-display-test.*|/private/var/tmp/rn-display-test.*)
+        [ ! -f "$trial/manual-recovery" ] || exit 0 ;;
+esac
 pid=$(pgrep -x WindowServer | head -1 || true)
 now=$(date +%s)
 

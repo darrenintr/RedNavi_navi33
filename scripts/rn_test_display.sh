@@ -1,11 +1,10 @@
 #!/bin/sh
 # A manually requested, bounded desktop test. It logs out the GUI session.
-# If not accepted within 90 seconds, return to the software path and restart
-# WindowServer again. Roll back sooner if the test WindowServer exits.
-# A direct test may reboot into the software path if WindowServer cannot
-# start with the CPU framebuffer after rollback.
+# Unless accepted, roll back when the timeout expires or WindowServer exits.
+# A direct test reboots into the software path. Use manual to leave recovery
+# to the operator.
 # Usage: sudo sh scripts/rn_test_display.sh start
-#        sudo sh scripts/rn_test_display.sh start-direct /path/to/metal-preflight/ready [reboot-to-cpu]
+#        sudo sh scripts/rn_test_display.sh start-direct /path/to/metal-preflight/ready [reboot-to-cpu|manual]
 #        sh scripts/rn_test_display.sh ready
 #        sudo sh scripts/rn_test_display.sh accept /private/var/tmp/rn-display-test.XXXXXX
 set -eu
@@ -35,15 +34,14 @@ fi
 [ "$(id -u)" = 0 ] || { echo 'run with sudo' >&2; exit 1; }
 case "$MODE" in
     start|start-direct|probe)
-        RECOVERY=${3:-hot-restart}
         # The watchdog can be given more time: the desktop of a development session is to last.
         LIMIT=${RN_DISPLAY_TEST_LIMIT:-90}
-        case "$RECOVERY" in
-            hot-restart) ;;
-            reboot-to-cpu) [ "$MODE" = start-direct ] || exit 2 ;;
-            *) exit 2 ;;
-        esac
         if [ "$MODE" = start-direct ]; then
+            RECOVERY=${3:-reboot-to-cpu}
+            case "$RECOVERY" in
+                reboot-to-cpu|manual) ;;
+                *) echo "Direct display recovery must be reboot-to-cpu or manual." >&2; exit 2 ;;
+            esac
             accelerator_ready || { echo 'RedNaviAccel2 has not finished display registration; desktop test refused.' >&2; exit 1; }
             PREFLIGHT=${2:?run the offscreen Metal preflight before a direct display trial}
             boot=$(/usr/sbin/sysctl -n kern.bootsessionuuid)
@@ -55,12 +53,18 @@ case "$MODE" in
             fi
             /usr/sbin/ioreg -rn RedNaviProbe -d 1 -l -w0 | /usr/bin/grep -q '"rednavi-dcn-direct-capable" = Yes'
             [ ! -e "$DIRECT_GATE" ] && [ ! -L "$DIRECT_GATE" ]
+        else
+            RECOVERY=${3:-hot-restart}
+            [ "$RECOVERY" = hot-restart ] || exit 2
         fi
         STATE=$(mktemp -d /private/var/tmp/rn-display-test.XXXXXX)
         echo "Test state: $STATE"
-        SCRIPT=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
-        LABEL=local.rednavi.display-test.$(basename "$STATE")
-        cat > "$STATE/rollback.plist" <<PLIST
+        if [ "$RECOVERY" = manual ]; then
+            touch "$STATE/manual-recovery"
+        else
+            SCRIPT=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+            LABEL=local.rednavi.display-test.$(basename "$STATE")
+            cat > "$STATE/rollback.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -71,14 +75,15 @@ case "$MODE" in
 <key>StandardErrorPath</key><string>$STATE/watch.log</string>
 </dict></plist>
 PLIST
-        chmod 644 "$STATE/rollback.plist"
-        /bin/launchctl bootstrap system "$STATE/rollback.plist"
-        i=0
-        while [ ! -e "$STATE/armed" ] && [ "$i" -lt 30 ]; do sleep 0.1; i=$((i + 1)); done
-        if [ ! -e "$STATE/armed" ]; then
-            /bin/launchctl bootout "system/$LABEL" || true
-            echo 'Rollback watcher failed to arm; desktop test refused.' >&2
-            exit 1
+            chmod 644 "$STATE/rollback.plist"
+            /bin/launchctl bootstrap system "$STATE/rollback.plist"
+            i=0
+            while [ ! -e "$STATE/armed" ] && [ "$i" -lt 30 ]; do sleep 0.1; i=$((i + 1)); done
+            if [ ! -e "$STATE/armed" ]; then
+                /bin/launchctl bootout "system/$LABEL" || true
+                echo 'Rollback watcher failed to arm; desktop test refused.' >&2
+                exit 1
+            fi
         fi
         if [ "$MODE" = probe ]; then
             sleep 3
@@ -97,7 +102,11 @@ PLIST
             /usr/bin/defaults write "$DOMAIN" "$key" -bool true
         done
         if [ -e /Users/Shared/rednavi-off ]; then mv /Users/Shared/rednavi-off "$STATE/previous-gate"; fi
-        echo "Rollback watcher armed under launchd; timeout: 90 seconds"
+        if [ "$RECOVERY" = manual ]; then
+            echo "Manual recovery requested."
+        else
+            echo "Rollback watcher armed under launchd; timeout: $LIMIT seconds"
+        fi
         /usr/bin/killall -9 WindowServer
         ;;
     accept|watch)
@@ -111,6 +120,7 @@ PLIST
             echo 'Desktop test accepted; rollback cancelled.'
             exit 0
         fi
+        [ ! -e "$STATE/manual-recovery" ] || exit 0
         touch "$STATE/armed"
         LIMIT=${5:-90}
         [ "${3:-start}" != probe ] || LIMIT=2
@@ -153,7 +163,7 @@ PLIST
         done
         touch "$STATE/rolled-back"
         date '+%Y-%m-%d %H:%M:%S: returning to the software desktop'
-        if [ "${4:-hot-restart}" = reboot-to-cpu ]; then
+        if [ "${3:-start}" = start-direct ]; then
             if [ "$TEST_EXITED" = 1 ]; then
                 # Give ReportCrash time to commit the report after the CPU
                 # switches have been restored. Bound the wait if it is stuck.
@@ -169,36 +179,9 @@ PLIST
             echo 'Restarting into the CPU framebuffer with the fallback gate restored.'
             touch "$STATE/cpu-reboot-requested"
             /bin/sync
-            /sbin/shutdown -r now && exit 0
+            exec /sbin/shutdown -r now
         fi
-        rollback_pid=$(windowserver_pid)
         /usr/bin/killall -9 WindowServer 2>/dev/null || true
-        if [ "${3:-start}" = start-direct ]; then
-            candidate=
-            stable=0
-            i=0
-            while [ "$i" -lt 45 ]; do
-                current_pid=$(windowserver_pid)
-                if [ -n "$current_pid" ] && [ "$current_pid" != "$rollback_pid" ] && [ "$current_pid" = "$candidate" ]; then
-                    stable=$((stable + 1))
-                    if [ "$stable" -ge 30 ]; then
-                        echo "CPU WindowServer $candidate stayed up after rollback."
-                        exit 0
-                    fi
-                else
-                    candidate=$current_pid
-                    stable=0
-                fi
-                sleep 1
-                i=$((i + 1))
-            done
-            # The hot restart has failed before while the accelerator was still
-            # registered. The CPU boot path starts WindowServer before it.
-            echo 'CPU WindowServer could not stay up; requesting a clean CPU framebuffer boot.'
-            touch "$STATE/cpu-reboot-requested"
-            /bin/sync
-            /sbin/shutdown -r now
-        fi
         ;;
     *) exit 2;;
 esac
