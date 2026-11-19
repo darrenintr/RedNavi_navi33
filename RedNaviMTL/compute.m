@@ -2396,6 +2396,14 @@ static RedNaviMTLTexture *rn_attachment_view(id<MTLTexture> texture, NSUInteger 
     NSArray *handlers = completed;
     completed = nil;
     dispatch_group_leave(completion);
+    if (!handlers.count) {
+        if (!dispatch_group_wait(scheduledHandlersDone, DISPATCH_TIME_NOW))
+            dispatch_group_leave(completedHandlersDone);
+        else dispatch_group_notify(scheduledHandlersDone, completionHandlers, ^{
+            dispatch_group_leave(self->completedHandlersDone);
+        });
+        return;
+    }
     dispatch_async(completionHandlers, ^{
         dispatch_group_wait(self->scheduledHandlersDone, DISPATCH_TIME_FOREVER);
         rn_call_command_handlers(handlers, (id)self);

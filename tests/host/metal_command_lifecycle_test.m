@@ -67,6 +67,12 @@ static void test_callbacks(void) {
     [error waitUntilScheduled];
     [error waitUntilCompleted];
     assert(calls == 3);
+
+    RNHostCommand *sync = [[RNHostCommand alloc] initWithQueue:nil device:nil executionQueue:nil handlers:handlers];
+    [sync commit];
+    assert(sync.status == MTLCommandBufferStatusCompleted);
+    [sync waitUntilScheduled];
+    [sync waitUntilCompleted];
 }
 
 static void test_reservation(void) {
