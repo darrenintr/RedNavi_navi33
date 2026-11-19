@@ -1390,7 +1390,9 @@ static void transfer_image(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *root, int
         copies[level] = (VkBufferImageCopy){.bufferOffset = mip_offset(root, level),
             .imageSubresource = {root->aspect, level, 0, root->layers}, .imageExtent = mip_extent(root, level)};
     }
-    int sample = !upload && !vk->asyncRecording && vk->readbackQueries && !vk->sampledBytes && vk->submitted == vk->completed;
+    // The timestamps are only a measurement: they are taken when the trace is on, and never when it is off. The desktop paid 1.84 ms
+    // of every command buffer for a sample that nothing read.
+    int sample = start && !upload && !vk->asyncRecording && vk->readbackQueries && !vk->sampledBytes && vk->submitted == vk->completed;
     if (sample) {
         vk->sampledBytes = bytes;
         vk->CmdResetQueryPool(cb, vk->readbackQueries, 0, 2);

@@ -2,6 +2,7 @@
 // fences advance only when the test releases them. No ICD or GPU is opened.
 #include "../../RedNaviMTL/rn_vk.c"
 #include "../../RedNaviMTL/rn_surface_rows.h"
+#include "../../RedNaviMTL/rn_surface_seed.h"
 #include <assert.h>
 
 static struct {
@@ -338,6 +339,19 @@ static void test_surface_rows(void) {
     assert(rn_copy_texture_rows(mirror, 2, (uint8_t[]){1, 2, 3, 4}, 2, 2, 2, 1, NULL, NULL) == 4);
 }
 
+// The seed of a surface is what says whether its content moved. The comparison is skipped only when the seed did not move and
+// the last sync succeeded; the fast path is off unless the trial asks for it.
+static void test_surface_seed(void) {
+    unsetenv("RN_MTL_SURFACE_SEED");
+    assert(!rn_surface_seed_fast_path_enabled());
+    setenv("RN_MTL_SURFACE_SEED", "1", 1);
+    assert(rn_surface_seed_fast_path_enabled());
+    unsetenv("RN_MTL_SURFACE_SEED");
+    assert(rn_surface_seed_unchanged(1, 7, 7));
+    assert(!rn_surface_seed_unchanged(1, 8, 7));       // the seed moved: the surface is compared
+    assert(!rn_surface_seed_unchanged(0, 7, 7));       // the last sync failed: the seed is no baseline
+}
+
 int main(void) {
     alarm(15); // a missing wakeup must fail the test in CI
     rn_vk vk = {.QueueSubmit = submit, .WaitForFences = wait_fence,
@@ -371,6 +385,7 @@ int main(void) {
     assert(vk.renderPoolCache[0].handle && vk.submitted == 4);
     assert(query_reads == (vk.readbackQueries ? 2u : 0u));
     test_surface_rows();
+    test_surface_seed();
     test_damage_upload(&vk);
     test_surface_cache(&vk);
     test_frame_ring(&vk);
