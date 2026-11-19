@@ -558,8 +558,10 @@ static size_t rn_copy_surface_pixels(uint8_t *dst, size_t dstPitch, const uint8_
         return NO;
     }
     rn_row_damage damage;
-    const BOOL compare = rn_surface_damage_enabled() && !getenv("RN_DISABLE_ASSET_REUSE");
-    rn_copy_surface_pixels(dst, pitch, src, row, row, h, compare, "iosurface", YES, compare ? &damage : NULL);
+    const BOOL damageEnabled = rn_surface_damage_enabled() && !getenv("RN_DISABLE_ASSET_REUSE");
+    const BOOL compare = damageEnabled && rn_surface_writeback_compare(dst, pitch, src, row, row, h);
+    rn_copy_surface_pixels(dst, pitch, src, row, row, h, compare,
+        compare || !damageEnabled ? "iosurface" : "dense_output", YES, compare ? &damage : NULL);
     {   // measurement: how much of what the GPU wrote is not black (4096 sampled texels of a 4-byte format), for the first writes and then every 400th
         static atomic_uint n;
         const unsigned k = atomic_fetch_add(&n, 1);

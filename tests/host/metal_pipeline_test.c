@@ -325,6 +325,9 @@ static void test_surface_cache(rn_vk *vk) {
 static void test_surface_rows(void) {
     unsigned char surface[] = {1, 2, 99, 3, 4, 99};
     unsigned char mirror[] = {1, 2, 3, 4};
+    uint8_t previous[] = {0, 0, 0, 0}, dense[] = {1, 1, 1, 1}, sparse[] = {0, 0, 0, 1};
+    assert(!rn_surface_writeback_compare(previous, 1, dense, 1, 1, 4));
+    assert(rn_surface_writeback_compare(previous, 1, sparse, 1, 1, 4));
     rn_row_times times = {0};
     assert(!rn_copy_texture_rows(mirror, 2, surface, 3, 2, 2, 1, &times, NULL));
     rn_row_damage damage;

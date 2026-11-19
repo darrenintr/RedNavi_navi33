@@ -46,7 +46,11 @@ static int benchmark_compositor(CARenderer *renderer, CALayer *root, CALayer *mo
         id<MTLCommandBuffer> done = [queue commandBuffer];
         [done commit];
         [done waitUntilCompleted];
-        if (done.status != MTLCommandBufferStatusCompleted || IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
+        if (done.status != MTLCommandBufferStatusCompleted) {
+            fprintf(stderr, "frame %u: command status %lu, %s\n", frame, (unsigned long)done.status, done.error.localizedDescription.UTF8String ?: "unknown error");
+            invalid++;
+        } else if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
+            fprintf(stderr, "frame %u: IOSurface read lock failed\n", frame);
             invalid++;
         } else {
             const uint8_t *base = IOSurfaceGetBaseAddress(surface);
@@ -56,6 +60,8 @@ static int benchmark_compositor(CARenderer *renderer, CALayer *root, CALayer *mo
             for (unsigned i = 0; good && i < sizeof(corners) / sizeof(*corners); i++) {
                 const uint8_t *pixel = base + corners[i];
                 good = (bright ? pixel[2] >= 160 : pixel[2] >= 30 && pixel[2] < 120) && pixel[3] == 255;
+                if (!good) fprintf(stderr, "frame %u: %s background corner %u has BGRA %u %u %u %u\n",
+                    frame, bright ? "bright" : "dim", i, pixel[0], pixel[1], pixel[2], pixel[3]);
             }
             if (!good) invalid++;
             IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
@@ -71,8 +77,10 @@ static int benchmark_compositor(CARenderer *renderer, CALayer *root, CALayer *mo
     char size[32];
     if (width == 1920 && height == 1080) strlcpy(size, "1080p", sizeof(size));
     else snprintf(size, sizeof(size), "%zux%zu", width, height);
-    printf("%s offscreen IOSurface: %u measured, %u invalid (including warmup), %.2f fps, mean %.2f ms, p95 %.2f ms, max %.2f ms, over 60/100 fps budget %u/%u\n",
-           size, frames, invalid, frames / total, 1000 * total / frames, 1000 * seconds[(frames * 95 + 99) / 100 - 1],
+    printf("%s offscreen IOSurface: %u measured, %u invalid (including warmup), %.2f fps, mean %.2f ms, p50 %.2f ms, p95 %.2f ms, p99 %.2f ms, max %.2f ms, over 60/100 fps budget %u/%u\n",
+           size, frames, invalid, frames / total, 1000 * total / frames,
+           1000 * seconds[(frames * 50 + 99) / 100 - 1], 1000 * seconds[(frames * 95 + 99) / 100 - 1],
+           1000 * seconds[(frames * 99 + 99) / 100 - 1],
            1000 * seconds[frames - 1], misses60, misses100);
     free(seconds);
     return invalid ? 1 : 0;

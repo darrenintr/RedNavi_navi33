@@ -10,6 +10,18 @@ typedef struct {
 
 typedef struct { size_t first, end; } rn_row_damage;
 
+// Dense output is cheaper to copy in bulk. Sampling only chooses how to
+// copy: a row is skipped solely after a complete equality comparison.
+static inline int rn_surface_writeback_compare(const uint8_t *dst, size_t dst_pitch,
+                                               const uint8_t *src, size_t src_pitch,
+                                               size_t row, size_t rows) {
+    if (rows < 3) return 1;
+    const size_t mid = rows / 2, last = rows - 1;
+    return memcmp(dst, src, row) == 0 ||
+        memcmp(dst + mid * dst_pitch, src + mid * src_pitch, row) == 0 ||
+        memcmp(dst + last * dst_pitch, src + last * src_pitch, row) == 0;
+}
+
 // A packed span is compared/copied as a unit. For padded images each row
 // is independent. The return value counts the bytes actually copied.
 static inline size_t rn_copy_texture_rows(uint8_t *dst, size_t dst_pitch, const uint8_t *src,

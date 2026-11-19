@@ -125,7 +125,7 @@ static int textureReuseTest(id<MTLDevice> device) {
     if (!surface) return 1;
     MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                   width:width height:height mipmapped:NO];
-    desc.usage = MTLTextureUsageShaderRead;
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
     id<MTLTexture> source = [device newTextureWithDescriptor:desc iosurface:surface plane:0];
     id<MTLCommandQueue> queue = [device newCommandQueue];
     id<MTLBuffer> result = [device newBufferWithLength:4 options:MTLResourceStorageModeShared];
@@ -146,6 +146,25 @@ static int textureReuseTest(id<MTLDevice> device) {
         if (frame.status != MTLCommandBufferStatusCompleted || IOSurfaceGetSeed(surface) != seed ||
             *(const uint32_t *)result.contents != value) return 3;
     }
+    // Round-trip through Vulkan with a load/store pass. The first pass
+    // establishes the GPU baseline, then a seed-stable write changes one row.
+    uint32_t *firstPixel = IOSurfaceGetBaseAddress(surface);
+    *firstPixel = 0xff007733;
+    for (unsigned run = 0; run < 2; run++) {
+        const uint32_t value = run ? 0xff13579b : 0xff446677;
+        *endPixel = value;
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = source;
+        pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> frame = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [frame renderCommandEncoderWithDescriptor:pass];
+        if (!enc) return 6;
+        [enc endEncoding];
+        [frame commit];
+        [frame waitUntilCompleted];
+        if (frame.status != MTLCommandBufferStatusCompleted || *firstPixel != 0xff007733 || *endPixel != value) return 7;
+    }
     id<MTLBuffer> shared = [device newBufferWithLength:pitch * height options:MTLResourceStorageModeShared];
     id<MTLTexture> backed = [shared newTextureWithDescriptor:desc offset:0 bytesPerRow:pitch];
     if (!shared.contents || !backed) return 4;
@@ -158,7 +177,7 @@ static int textureReuseTest(id<MTLDevice> device) {
         [backed getBytes:&seen bytesPerRow:4 fromRegion:corner mipmapLevel:0];
         if (seen != value) return 5;
     }
-    puts("IOSurface and buffer-backed assets reused padded rows and refreshed changed pixels at the same address");
+    puts("IOSurface GPU round-trip and buffer-backed assets preserved padded rows and detected seed-stable writes");
     return 0;
 }
 
