@@ -16,8 +16,13 @@ cleanup. The mock can hold two submissions pending to exercise ordering.
 | WindowServer direct-display trials | 5.81, 22.40 and 24.67 confirmed flips/s in three samples. |
 | WindowServer CPU profile | Of 2,108 samples, 1,034 were in commit and 658 in surface preparation, including 342 in comparison and 316 in allocation/preparation. |
 
-These historical observations come from the trials below. This branch has
-host results only. The new stage timings and byte counts still need a capture
+These historical observations come from the trials below. The later local
+handoff at `1bf0d92` records a separate 22:15 WindowServer trial with the
+development plug-in. It observed 196 confirmed flips in 10 s (19.6/s), a
+50.8 ms frame period, and 259 distinct surfaces in the capture. Of 2,120
+CPU samples, 277 were in pixel comparison, 264 in copying and 136 in zeroing
+a new host copy. Use this as a separate baseline for cache turnover. This
+instrumentation branch has host results only. The new stage timings and byte counts still need a capture
 on the same workload. The prior offscreen mirror preflight covered correctness.
 Live mirror behavior on this build, physical frame ordering and flip rate
 remain open.
@@ -61,8 +66,8 @@ can affect elapsed time. Record trace settings and compare like runs.
    reads after its private submitted-wait selector before changing that
    selector. Exercise two independently changing 1080p targets, 48 async
    frames, cross-queue events, and teardown with outstanding work.
-3. **IOSurface ownership.** First validate cache identity and mappings for
-   this build. Key reuse by surface identity, plane, dimensions, format and
+3. **IOSurface ownership.** First validate cache identity, evictions and mappings
+   against the distinct-surface working set for this build. Key reuse by surface identity, plane, dimensions, format and
    pitch. Track a generation and dirty regions only for writers with observed
    ownership and damage. Compare or refresh after unknown writes, including
    equal-seed updates. Keep readback/writeback before capture, CPU reads,
