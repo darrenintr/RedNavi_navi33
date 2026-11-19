@@ -1,0 +1,38 @@
+old, fixed_vert_lpf_gen
+rn_air_translate -> 0
+SPIR-V 9932 bytes, 5 bindings, local size 0 0 0 (spec ids 0 1 2)
+  Metal buffer(1) -> binding 1, read-only, dim 0
+  Metal buffer(0) -> binding 0, read-only, dim 0
+  Metal buffer(2) -> binding 2, read-only, dim 0
+  Metal buffer(3) -> binding 3, read-only, dim 0
+  Metal buffer(4) -> binding 4, read-only, dim 0
+
+old, fixed_frag_lpf_cpf
+rn_air_translate -> 0
+SPIR-V 20576 bytes, 3 bindings, local size 0 0 0 (spec ids 0 1 2)
+  Metal buffer(1) -> binding 1, read-only, dim 0
+  Metal buffer(0) -> binding 32, read-only, dim 1
+  Metal buffer(1) -> binding 33, read-only, dim 2
+real 1.37
+user 1.28
+sys 0.08
+
+new, fixed_vert_lpf_gen
+rn_air_translate -> 0
+SPIR-V 9456 bytes, 3 bindings, local size 1 1 1 (spec ids 0 1 2)
+  Metal buffer(1) -> binding 1, read-only, dim 0
+  Metal buffer(0) -> binding 0, read-only, dim 0
+  Metal buffer(2) -> binding 2, read-only, dim 0
+
+new, fixed_frag_lpf_cpf
+rn_air_translate -> 0
+SPIR-V 586052 bytes, 6 bindings, local size 1 1 1 (spec ids 0 1 2)
+  Metal buffer(1) -> binding 1, read-only, dim 0
+  Metal static sampler(0) -> binding 160, writable, dim 0
+  Metal static sampler(1) -> binding 161, writable, dim 0
+  Metal static sampler(2) -> binding 162, writable, dim 0
+  Metal buffer(0) -> binding 32, read-only, dim 1
+  Metal buffer(1) -> binding 33, read-only, dim 2
+real 3.62
+user 3.34
+sys 0.16

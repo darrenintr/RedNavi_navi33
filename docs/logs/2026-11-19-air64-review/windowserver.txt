@@ -1,0 +1,96 @@
+2026-11-19 22:05:05.909 64-slot AIR translator ready with prepared text cache
+2026-11-19 22:05:05.915 render pipeline asked: vertex ViewportToNDC, fragment GPUPass
+2026-11-19 22:05:06.585 render pipeline asked: vertex ViewportToNDC, fragment ColorFill
+2026-11-19 22:05:06.662 render pipeline asked: vertex SimpleColorVertex, fragment SimpleColorFragment
+2026-11-19 22:05:06.667 render pipeline asked: vertex SimpleColorVertex, fragment SimpleColorFragment
+2026-11-19 22:05:06.678 render pipeline asked: vertex UberCompositeVertex, fragment UberCompositeFragment
+2026-11-19 22:05:06.696 render pipeline asked: vertex UberCompositeVertex, fragment UberCompositeFragment
+2026-11-19 22:05:06.806 render pipeline asked: vertex ViewportToNDC, fragment GPUPass
+2026-11-19 22:05:08.247 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:08.363 render pipeline asked: vertex fixed_vert_lpf_gen, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:08.376 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:10.727 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:13.008 render pipeline asked: vertex downsample_blur_vert_lpf, fragment downsample_4_frag_lpf
+2026-11-19 22:05:13.014 render pipeline asked: vertex downsample_blur_vert_lpf, fragment narrow_blur_11_frag_lpf
+2026-11-19 22:05:13.016 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:13.063 render pipeline asked: vertex downsample_blur_vert_lpf, fragment narrow_blur_23_frag_lpf
+2026-11-19 22:05:13.138 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:13.254 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:13.263 render pipeline asked: vertex downsample_blur_vert_lpf, fragment downsample_8_frag_lpf
+2026-11-19 22:05:13.279 render pipeline asked: vertex downsample_blur_vert_lpf, fragment narrow_blur_7_frag_lpf
+2026-11-19 22:05:13.434 commit: 15 command buffers in 5 s, 23.08 ms each on average, 87.05 ms at worst
+2026-11-19 22:05:13.470 render pipeline asked: vertex downsample_blur_vert_lpf, fragment narrow_blur_19_frag_lpf
+2026-11-19 22:05:15.686 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:16.239 render pipeline asked: vertex ViewportToNDC, fragment TextureCopy
+2026-11-19 22:05:18.115 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:18.461 commit: 51 command buffers in 5 s, 66.00 ms each on average, 2619.96 ms at worst
+2026-11-19 22:05:20.456 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:22.785 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:23.477 commit: 90 command buffers in 5 s, 14.55 ms each on average, 30.72 ms at worst
+2026-11-19 22:05:25.180 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:27.618 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:28.478 commit: 96 command buffers in 5 s, 15.07 ms each on average, 50.57 ms at worst
+2026-11-19 22:05:29.996 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:32.550 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:33.494 commit: 156 command buffers in 5 s, 13.68 ms each on average, 46.03 ms at worst
+2026-11-19 22:05:34.945 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:34.948 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:37.260 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:38.561 commit: 83 command buffers in 5 s, 13.10 ms each on average, 37.48 ms at worst
+2026-11-19 22:05:39.607 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:41.981 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:43.561 commit: 94 command buffers in 5 s, 14.73 ms each on average, 41.27 ms at worst
+2026-11-19 22:05:44.343 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:44.346 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:44.451 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:48.282 render pipeline asked: vertex SimpleVertex, fragment SimpleTextureFragment
+2026-11-19 22:05:49.094 commit: 231 command buffers in 5 s, 9.25 ms each on average, 55.36 ms at worst
+2026-11-19 22:05:50.696 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:50.719 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:52.323 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:52.600 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:54.066 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:55.104 commit: 140 command buffers in 5 s, 7.43 ms each on average, 146.16 ms at worst
+2026-11-19 22:05:56.051 render pipeline asked: vertex SimpleVertex, fragment AlphaTextureFragment
+2026-11-19 22:05:56.093 render pipeline asked: vertex SimpleVertexShadow, fragment ShadowHorizontalBlurFragment
+2026-11-19 22:05:56.347 render pipeline asked: vertex SimpleVertexShadow, fragment ShadowVerticalBlurRGBAFragment
+2026-11-19 22:05:56.748 render pipeline asked: vertex SimpleVertex, fragment ShadowCompositeFragment
+2026-11-19 22:05:56.949 render pipeline asked: vertex SimpleVertexShadow, fragment ShadowHorizontalBlurFragment
+2026-11-19 22:05:57.223 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:57.287 render pipeline asked: vertex SimpleVertexShadow, fragment ShadowVerticalBlurRGBAFragment
+2026-11-19 22:05:57.935 render pipeline asked: vertex SimpleVertex, fragment UberResampleLanczosFragmentBGRA
+2026-11-19 22:05:58.096 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:05:59.762 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:06:00.487 render pipeline asked: vertex downsample_blur_vert_lpf, fragment downsample_8_frag_lpf
+2026-11-19 22:06:00.495 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:06:02.271 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:06:02.273 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:06:02.975 render pipeline asked: vertex downsample_blur_vert_lpf, fragment narrow_blur_19_frag_lpf
+2026-11-19 22:06:02.982 commit: 38 command buffers in 5 s, 15.23 ms each on average, 149.46 ms at worst
+2026-11-19 22:06:03.228 render pipeline asked: vertex downsample_blur_vert_lpf, fragment narrow_blur_15_frag_lpf
+2026-11-19 22:06:05.592 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:06:08.000 commit: 186 command buffers in 5 s, 12.05 ms each on average, 101.80 ms at worst
+2026-11-19 22:06:10.038 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:06:10.043 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:06:13.011 commit: 284 command buffers in 5 s, 12.89 ms each on average, 102.03 ms at worst
+2026-11-19 22:06:14.307 render pipeline asked: vertex SimpleVertex, fragment UberResampleLanczosFragmentBGRA
+2026-11-19 22:06:15.593 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:06:16.910 render pipeline asked: vertex SimpleVertexShadow, fragment ShadowHorizontalBlurFragment
+2026-11-19 22:06:17.239 render pipeline asked: vertex SimpleVertexShadow, fragment ShadowVerticalBlurRGBAFragment
+2026-11-19 22:06:18.013 commit: 230 command buffers in 5 s, 14.24 ms each on average, 119.36 ms at worst
+2026-11-19 22:06:18.630 render pipeline asked: vertex downsample_blur_vert_lpf, fragment narrow_blur_11_frag_lpf
+2026-11-19 22:06:19.059 render pipeline asked: vertex SimpleVertex, fragment ShadowCompositeFragment
+2026-11-19 22:06:20.542 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:06:23.031 commit: 293 command buffers in 5 s, 12.23 ms each on average, 102.82 ms at worst
+2026-11-19 22:06:25.284 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:06:25.288 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:06:28.043 commit: 322 command buffers in 5 s, 10.39 ms each on average, 29.65 ms at worst
+2026-11-19 22:06:28.320 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:06:31.434 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:06:33.046 commit: 352 command buffers in 5 s, 9.65 ms each on average, 37.01 ms at worst
+2026-11-19 22:06:34.394 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+2026-11-19 22:06:34.398 render pipeline asked: vertex fixed_vert_lpf_spc, fragment fixed_frag_lpf_cpf
+
+First and last observations with a confirmed-flip counter
+22:05:08 pid=13285 flips=2 cpu=54.3
+22:06:34 pid=13285 flips=949 cpu=204.0

@@ -1,0 +1,45 @@
+Apple sample, 4 seconds at a 10 ms interval in each phase.
+Selected call tree nodes, with addresses removed.
+
+startup:
+ 111 samples  RedNaviMTLDriver  rn_vk_render_create
+ 110 samples  RedNaviMTLDriver  rn_air_translate_stage_fc
+ 110 samples  librn_air2spirv.dylib  rn_air_translate_stage_fc
+ 110 samples  librn_air2spirv.dylib  stage_impl
+ 109 samples  librn_air2spirv.dylib  translate_reflected_specialized
+  57 samples  librn_air2spirv.dylib  inline_pointer_select_consumers
+   6 samples  librn_air2spirv.dylib  infer_switch_merges
+   6 samples  librn_air2spirv.dylib  lower_switches
+   2 samples  RedNaviMTLDriver  rn_vk_render_batch_finish
+
+steady:
+ 375 samples  RedNaviMTLDriver  rn_air_translate_stage_fc
+ 375 samples  librn_air2spirv.dylib  rn_air_translate_stage_fc
+ 375 samples  librn_air2spirv.dylib  stage_impl
+ 373 samples  librn_air2spirv.dylib  translate_reflected_specialized
+ 118 samples  librn_air2spirv.dylib  inline_pointer_select_consumers
+  61 samples  RedNaviMTLDriver  rn_vk_render_batch_finish
+  16 samples  librn_air2spirv.dylib  lower_switches
+  13 samples  RedNaviMTLDriver  rn_vk_render_create
+  12 samples  librn_air2spirv.dylib  infer_switch_merges
+
+Pipeline trace in the full capture and the interval beginning 45 seconds after the first event.
+Entry counts and durations are per event. Some stages overlap, so stage totals cannot be added to get frame time.
+
+full
+stage/path                         count   median ms      p95 ms      max ms
+commit_age/metal                   2829       7.102      27.842    2619.947
+compare/valid_mirror               9603       2.056       5.093       9.032
+fence_wait/render                  4369       2.049      13.106      31.782
+readback_gpu_sample/render         3875       1.853       1.879       2.204
+record/render                      4369       0.241       4.708    2573.705
+writeback/iosurface                2814       2.281       2.870       3.881
+
+after 45 s
+stage/path                         count   median ms      p95 ms      max ms
+commit_age/metal                   1891       7.291      28.808     149.447
+compare/valid_mirror               8013       2.008       5.212       9.032
+fence_wait/render                  2884       2.053       8.156      20.368
+readback_gpu_sample/render         2870       1.853       1.855       2.187
+record/render                      2884       0.371       4.714     125.588
+writeback/iosurface                1879       2.291       2.932       3.841
