@@ -20,6 +20,11 @@
 # are comparable: the audit run has the comparison, the fast run does not.
 set -eu
 
+# The window server is started again in the middle of the run: the terminal that
+# started the script is closed with it. The script goes on (the hangup and the
+# broken pipe are ignored) and writes into its own log file.
+trap '' HUP PIPE
+
 SECONDS_PER_RUN=${1:-30}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 BUNDLE=${2:-$HERE/build/Release/RedNaviMTLDriver.bundle}
