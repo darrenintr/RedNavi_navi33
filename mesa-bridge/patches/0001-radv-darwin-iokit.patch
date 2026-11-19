@@ -27,7 +27,7 @@ new file mode 100644
 index 0000000..7d54d47
 --- /dev/null
 +++ b/src/amd/common/apple/ac_apple_iokit.c
-@@ -0,0 +1,1408 @@
+@@ -0,0 +1,1428 @@
 +/*
 + * ac_apple_iokit: Mesa's ac_drm_* layer over the RedNavi user client.
 + *
@@ -42,6 +42,7 @@ index 0000000..7d54d47
 + *   - no external handles (dma-buf, sync files, opaque fds), no user queues, no sensors, no timestamp.
 + */
 +#include "ac_apple_iokit.h"
++#include "ac_gpu_info.h"
 +
 +#include <IOKit/IOKitLib.h>
 +#include <errno.h>
@@ -109,6 +110,25 @@ index 0000000..7d54d47
 + * queries of a swapchain come in between. */
 +static struct { uint32_t width, height, pitch, surfaces; } display_info;
 +static struct ac_drm_device *last_dev;                        /* the device the scanout helper below works on: the process has one Vulkan device */
++
++int ac_drm_query_pci_bus_info(ac_drm_device *dev, struct radeon_info *info)
++{
++   uint16_t domain = 0;
++   uint8_t bus = 0, device = 0, function = 0;
++   ac_apple_pci_bus_info(dev, &domain, &bus, &device, &function);
++   info->pci.domain = domain;
++   info->pci.bus = bus;
++   info->pci.dev = device;
++   info->pci.func = function;
++   return 0;
++}
++
++void ac_drm_query_has_vm_always_valid(ac_drm_device *dev, struct radeon_info *info)
++{
++   (void)dev;
++   info->has_vm_always_valid = true;
++}
++
 +
 +/* ---------------------------------------------------------------------------------------------------------------------------------------------- errors, time */
 +
@@ -710,7 +730,7 @@ index 0000000..7d54d47
 +{
 +   switch (info) {
 +   case amdgpu_sw_info_address32_hi:
-+      *(uint32_t *)value = (uint32_t)(dev->dev_info.high_va_offset >> 32);
++      *(uint32_t *)value = (uint32_t)(dev->dev_info.high_va_offset >> 32);   /* zero: every address of this device is in the lower half */
 +      return 0;
 +   case amdgpu_sw_info_address_prt_wa_control_bit:
 +      *(uint32_t *)value = ~0u;                                /* "ignore", as the docs of this query say: no half of the address space is reserved for sparse residency here */

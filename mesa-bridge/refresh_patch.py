@@ -28,6 +28,13 @@ for k, start in enumerate(starts):
     end = starts[k + 1] if k + 1 < len(starts) else len(lines)
     blocks.append((start, end, m.group(1) if m else None))
 
+# The copy of the bridge in the tree carries the glue of Mesa: the two queries that ac_gpu_info.h needs and RADV links against. The standalone
+# copy of the repository builds without a Mesa tree and has no such glue, so the two copies differ by these lines on purpose. The tree is what the
+# ICD is built from, so a copy without the glue builds an ICD that the loader refuses (the symbol is not in the library).
+REQUIRED = {
+    'src/amd/common/apple/ac_apple_iokit.c': ('#include "ac_gpu_info.h"', 'ac_drm_query_has_vm_always_valid', 'ac_drm_query_pci_bus_info'),
+}
+
 refreshed = 0
 # From the last block to the first: a body that changes length moves the blocks after it, and their indices are already known.
 for start, end, path in reversed(blocks):
@@ -46,7 +53,12 @@ for start, end, path in reversed(blocks):
     m = re.match(r'(@@ -0,0 \+1,)(\d+)( @@.*)', lines[hunk])
     if not m:
         continue                                    # not a whole file: a change to a file of Mesa itself
-    body = open(src, errors='replace').read().split(NL)
+    text = open(src, errors='replace').read()
+    missing = [m for m in REQUIRED.get(path, ()) if m not in text]
+    if missing:
+        print(f'FAIL: {path} does not carry {missing}: the copy of the tree is not the one the build needs')
+        sys.exit(1)
+    body = text.split(NL)
     if body and body[-1] == '':
         body.pop()
     body = ['+' + l for l in body]
