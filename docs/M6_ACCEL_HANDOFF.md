@@ -15,10 +15,11 @@ set `RN_MTL_ASYNC_FRAMES=1`, `RN_MTL_SURFACE_DAMAGE=1`, and
   heap serializes the affected frames. Mixed buffers and externally backed
   storage take the synchronous path. Dependency boundaries publish IOSurface
   and caller-backed data before signaling and import the next segment after
-  its wait. Timeout drains the queue before freeing anything. A recoverable
-  submission error switches later command buffers to synchronous batches.
-  Device loss stops admission. If the drain also fails without proving device loss, the
-  plug-in quarantines the affected device and storage through process teardown.
+  its wait. An 8 s fence wait gets one 1 s retry for the same fence. A
+  confirmed recovery permits reclamation and switches later command buffers
+  to synchronous batches. Device loss stops admission. If the retry cannot
+  establish completion or device loss, the plug-in quarantines the device
+  and storage through process teardown.
 - **Metal scheduling.** Vulkan acceptance schedules a GPU command buffer.
   Software-only event operations schedule when they reach the software
   executor. Completion follows the fence, writeback, seed handoff and
@@ -29,8 +30,9 @@ set `RN_MTL_ASYNC_FRAMES=1`, `RN_MTL_SURFACE_DAMAGE=1`, and
   return has yet to be measured. [Apple Metal wait semantics](https://developer.apple.com/documentation/metal/mtlcommandbuffer/waituntilcompleted())
 - **IOSurface work.** The opt-in damage path compares pixel rows even when
   the seed matches. It copies changed rows, uploads their bounding span and
-  writes back only changed rows. Cold or invalid mirrors take the full-upload
-  path. Output still receives a GPU readback and IOSurface lock/unlock for CPU
+  writes back only changed rows for sparse output. When three sample rows
+  differ, it uses a bulk writeback to avoid per-row comparison overhead.
+  Cold or invalid mirrors take the full-upload path. Output still receives a GPU readback and IOSurface lock/unlock for CPU
   consumers and scanout seed publication. Cache entries are keyed by surface
   ID, plane, format and layout, with both allocation budgets restored on
   checkout and old idle entries evicted under pressure. Packed and padded
@@ -42,18 +44,52 @@ failure wakeups, two-slot reservation conflicts and CPU read/write of a padded
 4K IOSurface. The mock records real calls to the bridge's submission code
 while advancing fake fences. Its timings and depth describe the test backend.
 
-For driver validation run the offscreen preflight with the existing lab ICD
-and driver, then compare the same scenes with the switches varied one at a
-time. Capture `render_async` submit depth, commit age percentiles, upload
-and writeback bytes, fence/queue drain outcomes, cache and mapping pressure.
-GPU-side staging timestamps remain available on the synchronous path.
-Check the 48-frame test and alternating 1080p targets, cross-queue events,
-seed-stable writes and 4K capture before the separate supervised live trial.
-The live acceptance target remains correct ordered 1080p content with
-60 confirmed DCN flips/s over at least 30 seconds and verified CPU recovery.
-The implementation has host validation. GPU-backed preflight, WindowServer
-visibility, physical flip throughput and automatic desktop recovery require
-the lab trial.
+### RX 7600 offscreen validation
+
+The 17:05 local run used `9ff47e5`, the already-loaded Navi33 driver and
+the installed RADV library (SHA-256
+`3f8d8bd8706bba0c430ec3ff0e19c6fab90d2b1e6c2ded25e287f5b6722756b4`).
+It ran the isolated preflight bundle with `RN_PROFILE_PIPELINE=1`.
+The full `make test-metal-desktop` matrix passed 24 of 25 cases. Vulkan and
+Metal compute, GPU fences, cross-queue events, surface reuse in both modes,
+4K compositor and the 48 changing frames passed. The two-target test also
+rendered two initial frames. Six of its 50 accepted submissions reached
+observed depth 2. The padded IOSurface load/store test preserved the
+changed pixel and its untouched row. With damage enabled, the second upload
+dropped from 16 KiB to 4 KiB, and an identical GPU result reduced CPU
+writeback payload from 16 KiB to zero. Both modes still read back 16 KiB
+from the GPU for the CPU-visible surface.
+
+| QuartzCore offscreen default-mode workload | Rendered frames/s | Frame p50 / p95 / p99 | Invalid |
+| --- | ---: | --- | ---: |
+| 360 frames at 1080p | 206.90 | 4.71 / 6.10 / 7.29 ms | 0 |
+| 120 frames at 4K | 69.10 | 14.42 / 15.18 / 15.74 ms | 0 |
+| 180 frames at 2560×1080 with 40 assets | 146.28 | 6.77 / 7.57 / 8.23 ms | 0 |
+| 240 frames at 1080p with concurrent capture pressure | 173.14 | 5.27 / 8.91 / 10.40 ms | 1 |
+
+The concurrent test saw one zero-BGRA corner even though submit, fence,
+readback and export reported success. An isolated Phase 1 comparison
+(`bbbead9`, synchronous Vulkan submissions with its CPU worker enabled)
+also produced a zero-BGRA corner under the same pressure. A later Phase 1
+rerun with both switches removed returned `VK_ERROR_UNKNOWN` from fence
+wait and stalled in the previous unbounded queue drain. The two test
+processes exited after their watchdog alarms. With the bounded recovery
+change at `22c735b`, a fresh Vulkan self-test on the still-unresponsive
+driver returned the unconfirmed-submission error after about 8.08 s plus
+1.02 s of fence waits. Host tests cover successful retry and quarantine.
+Further hardware runs stopped at that point.
+
+The first 1080p A/B series, before the dense-output shortcut, showed
+212–215 offscreen FPS with damage disabled and 182–183 FPS with it enabled
+on an alternating full-screen scene. That motivated the bulk writeback
+shortcut. The updated code has sparse-payload measurements, and a
+same-workload A/B rerun of the dense case remains pending. GPU timestamp
+samples remain available on the synchronous path.
+
+The WindowServer visibility check for the private selector, physical DCN
+flips, and automatic desktop recovery still need a supervised live trial.
+The acceptance target remains correct ordered 1080p content with
+60 confirmed flips/s for at least 30 seconds and verified CPU recovery.
 
 ## Issue #1 phase 1 · 2026-11-19
 
