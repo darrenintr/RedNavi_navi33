@@ -1,4 +1,79 @@
 # M6 handoff: transactions work; interactive desktop validation is pending
+## The takeover of 2026-11-19: the two lines are one, and the ICD is rebuilt
+
+The pipeline work and the desktop work were two lines from the same commit
+(`dea418a`). They are one now: the pipeline branch is merged into the branch
+that carries the desktop loop (`d227c8f`), and this document holds both sets
+of notes, the newest first. Only one file conflicted, this one, because both
+sides had put their new sections at the top. The Makefile kept both halves of
+what it had to keep: the hash gate of the translator that the bundle ships
+(the prepared build, `b871502df63b64d1`) and the new host tests. The four
+host tests pass on the merged tree.
+
+**The bridge of the ICD had not been rebuilt.** The last commit of the
+pipeline work changed the bridge that the RADV patch carries (`ib_begin`,
+`ib_end`, `ib_signal`, `wait_begin`, `wait_end`, and the errno contract
+of the sync provider), but no ICD carried it: the one in the installed bundle
+was of 2026-11-18 22:13, the one under `/Library/Application Support/RedNavi/vk`
+of 2026-11-16, and the one in `build/Release/vk` of 2026-11-17. The ICD is
+rebuilt from `bd830ce` with the patch of the repository applied to a pristine
+tree; the bridge is the only file that patch changes in the tree, the patch
+applies cleanly, and the host test of the standalone copy passes ("IOKit
+provider timeout errno, lost fence status, and multi-IB prevalidation").
+
+| ICD | when | sha256 (first 16) | the new tracing |
+| --- | --- | --- | --- |
+| in the installed bundle | 2026-11-18 22:13 | `3f8d8bd8706bba0c` | no |
+| under `/Library/Application Support/RedNavi/vk` | 2026-11-16 19:17 | `b52192cb69ec408e` | no |
+| in `build/Release/vk` | 2026-11-17 08:27 | `911ed0b7a840e003` | no |
+| rebuilt from `bd830ce` | 2026-11-19 17:45 | `a6086cdd99cb070d` | yes |
+
+**The offscreen bundle is built and waiting** in
+`build/Release/Offscreen/RedNaviMTLDriver.bundle`: the prepared translator
+(the gate of the Makefile passed), `llvm-dis`, `spirv-val` and the new
+ICD, whose UUID is the same as the one of the build tree, signed in place.
+It is not installed; the trial installs what it stages.
+
+### What still needs the machine
+
+The boot that is up now is the one this handoff left in place: the driver
+answers no more, the fault latches are set (`gfx_fault_status=0x20153c`,
+`fault_status=0x933`) and the queue stall counters are at zero, so the stall
+of that boot was never counted. Nothing was run on it: the display is on the
+card, and the card does not answer. The machine has to be booted again, with
+the CPU framebuffer enabled for the boot, before the isolated run.
+
+### The isolated run, once the machine is up
+
+The offscreen bundle has to carry the ICD of the repository, so it is built
+with it:
+
+```
+make RN_MTL_OFFSCREEN_TEST=1 RN_RADV_DYLIB=/Users/Shared/rednavi-air/mesa-src/mesa-bd830ce2ee/build4/src/amd/vulkan/libvulkan_radeon.dylib     build/Release/Offscreen/RedNaviMTLDriver.bundle
+```
+
+One sequential control and one bounded `compositor-concurrent` run, the
+three switches on, the stdout and the stderr of each process apart, and the
+read-only properties of the probe before and immediately after a failure:
+
+```
+ioreg -rn RedNaviProbe -l -x | grep -E 'navi33-vm|navi33-mmhub-vm|navi33-queue-stall' > vm-before.txt
+RN_PROFILE_PIPELINE=1 RN_BRIDGE_TRACE_SYNC=1 RN_MTL_TRACE_SURFACE=1     build/Release/ca_renderer_test build/Release/Offscreen/RedNaviMTLDriver.bundle out.png 2>sequential.log
+RN_PROFILE_PIPELINE=1 RN_BRIDGE_TRACE_SYNC=1 RN_MTL_TRACE_SURFACE=1     build/Release/ca_renderer_test build/Release/Offscreen/RedNaviMTLDriver.bundle out.png 2>concurrent.log
+ioreg -rn RedNaviProbe -l -x | grep -E 'navi33-vm|navi33-mmhub-vm|navi33-queue-stall' > vm-after.txt
+```
+
+The three observations of the handoff still stand: the failing compositor
+line against the last `rn_surface` of that PID and IOSurface; the `ib_begin`
+and `ib_end` joined by PID, VMID, batch and IB index, to see whether a
+foreign IB comes between two of ours; and the fault latches against the
+timestamped map and unmap history.
+
+**The dense case is still to be rerun.** The A/B of the damage path was
+measured before the bulk writeback shortcut (212-215 frames a second with the
+damage off, 182-183 with it on, on an alternating full-screen scene); the
+same workload with the shortcut is to be measured again, with the damage off
+and on, on a healthy driver.
 
 ## Issue #1 concurrent capture investigation · 2026-11-19
 
