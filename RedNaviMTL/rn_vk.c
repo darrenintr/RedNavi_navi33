@@ -1,4 +1,7 @@
 // See rn_vk.h. Plain Vulkan 1.1, loaded by hand: the process may be any Metal client, so nothing here links against a Vulkan library.
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE // glibc exposes Dl_info and dladdr under this feature macro
+#endif
 #include "rn_vk.h"
 #include "rn_profile.h"
 #include <errno.h>

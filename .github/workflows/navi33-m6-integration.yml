@@ -10,7 +10,7 @@ jobs:
   host-tests:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Run all host tests
         run: make test
       - name: Install Vulkan headers for mock backends
@@ -21,9 +21,9 @@ jobs:
   metal-compile:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Fetch Vulkan headers
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: KhronosGroup/Vulkan-Headers
           ref: 29f979ee5aa58b7b005f805ea8df7a855c39ff37 # v1.3.296
