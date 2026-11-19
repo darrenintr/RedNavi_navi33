@@ -1,5 +1,262 @@
 # M6 handoff: transactions work; interactive desktop validation is pending
 
+## Issue #1 concurrent capture investigation · 2026-11-19
+
+The 17:05 concurrent run detected zero BGRA in corner 0 of frame 85. The
+preceding events in that process showed a successful render submit, a
+2.089 ms fence wait, an 8,294,400-byte staging readback, and successful
+IOSurface export. The Phase 1 comparison also saw a zero corner. These
+records establish a pixel failure with a successful fence and API handoff.
+They do not establish where the pixels first became zero.
+
+In the later Phase 1 run, both processes accepted new graphics work and
+returned Vulkan `VK_ERROR_UNKNOWN` after about 8.08 s in their first fence
+wait. Neither logged a return from the old queue-idle recovery. A new
+compute self-test on that boot failed too. The VM counters recorded no map
+rollback or page-table exhaustion. The later IORegistry snapshot reported
+zero queue stalls/resets in `navi33-queue-stall` and nonzero fault latches
+(`gfx_fault_status=0x20153c`, `gfx_fault_addr_lo=0x1d`,
+`fault_status=0x933`, `fault_addr_lo=0x5010`). The snapshot was taken after
+the test clients closed, so the latches cannot be attributed to frame 85 or
+to either fence request.
+
+Two error-reporting defects are confirmed in the source and covered by the
+IOKit mock:
+
+- The Apple sync provider returned negative errno values without setting
+  `errno`. The pinned Mesa `vk_drm_syncobj.c` recognizes `VK_TIMEOUT` only
+  when the callback returns a failure and leaves `errno == ETIME`. The
+  callback now follows that contract. The raw `ac_drm_cs_syncobj_*_wait`
+  wrappers keep their negative-errno interface. The old Vulkan result
+  `-13` alone could not distinguish a timeout from another provider error.
+- The direct sequence query used `reached` as success even if the kernel
+  tagged that sequence `RN_UC_SEQ_LOST`. It now returns an error and clears
+  completion. The kernel syncobj implementation is a separate path. Its
+  binary/timeline checks can still treat software-advanced fence words as
+  completion, and its wait loop does not run the `WAIT_SEQ` watchdog.
+  The old logs do not show that a synthetic completion occurred in this run.
+
+The main unresolved graphics question is interleaving between clients.
+RADV passes the preamble and main IBs together to `ac_drm_cs_submit_raw2`.
+The Apple bridge issues one kernel submit for each IB, releasing the
+kernel queue lock between calls. Each GFX IB is wrapped as a separate
+frame, and the ring applies `CONTEXT_CONTROL` load flags when VMID changes.
+An intervening client's IB is therefore possible between a preamble and
+the IB that uses it. This is a candidate for the bad pixels or stall.
+The previous logs did not record per-IB ordering or identify the faulting
+client. Another lifetime risk applies after a hang: closing a user client
+unmaps its VM while GPU completion can still be unconfirmed. It may explain
+later faults and is insufficient evidence for the initial stall.
+[Linux GFX11 context control](https://raw.githubusercontent.com/torvalds/linux/master/drivers/gpu/drm/amd/amdgpu/gfx_v11_0.c)
+
+### Correlating the next isolated run
+
+Build the patched Mesa ICD from `bd830ce` and use its path with
+`RN_RADV_DYLIB` when building a separate offscreen bundle. In the test
+processes set `RN_PROFILE_PIPELINE=1` and `RN_BRIDGE_TRACE_SYNC=1`, and set
+`RN_MTL_TRACE_SURFACE=1` on the compositor. Keep stdout and stderr of each
+process separate. Use one sequential control and one bounded
+`compositor-concurrent` run after confirming a standalone compute fence
+completes on the lab driver. Record these three observations:
+
+1. Pair the failing compositor line with the last `rn_surface` for that PID
+   and IOSurface. Matching zero staging and destination corners place the
+   failure before CPU writeback. A difference between those samples implicates
+   the copy. If both are correct, compare the pixel observed by the harness
+   and the IOSurface seed at the later lock.
+2. Join `ib_begin` and `ib_end` by PID, VMID, batch and IB index. A foreign
+   GFX IB accepted wholly between adjacent IB calls indicates actual
+   interleaving. Overlapping call intervals require kernel-side ordering
+   evidence. Pair `ib_signal` and `wait_begin` by PID, VMID, handle and point,
+   then check the raw bridge result against the Vulkan fence result.
+3. Save the read-only `navi33-vm`, `navi33-mmhub-vm` and
+   `navi33-queue-stall` IORegistry properties before and immediately after
+   a failure. Compare fault VMID and address with the timestamped map/unmap
+   history. A post-close latch cannot time the fault.
+
+The timeout and sequence-status changes are host-verified. The cross-client
+ordering hypothesis still requires a healthy lab runtime and a correlated
+capture. The known-stalled boot was left in place for read-only inspection.
+
+## Issue #1 optimization build · 2026-11-19
+
+This build layers the three Issue #1 workstreams on the instrumentation PR.
+It keeps synchronous execution as the default. Offscreen test processes can
+set `RN_MTL_ASYNC_FRAMES=1`, `RN_MTL_SURFACE_DAMAGE=1`, and
+`RN_PROFILE_PIPELINE=1` independently for A/B captures.
+
+- **Submission and retirement.** Single-batch render-only command buffers
+  can have two accepted Vulkan submits pending. Each slot borrows a distinct
+  command pool. The retirement worker waits outside the submit lock and keeps
+  the Metal records, uploads, descriptor pools, framebuffers and scanout
+  leases through completion and handoff. A shared resource, IOSurface ID or
+  heap serializes the affected frames. Mixed buffers and externally backed
+  storage take the synchronous path. Dependency boundaries publish IOSurface
+  and caller-backed data before signaling and import the next segment after
+  its wait. An 8 s fence wait gets one 1 s retry for the same fence. A
+  confirmed recovery permits reclamation and switches later command buffers
+  to synchronous batches. Device loss stops admission. If the retry cannot
+  establish completion or device loss, the plug-in quarantines the device
+  and storage through process teardown.
+- **Metal scheduling.** Vulkan acceptance schedules a GPU command buffer.
+  Software-only event operations schedule when they reach the software
+  executor. Completion follows the fence, writeback, seed handoff and
+  presentation. External waits include their respective handlers. From a
+  handler, waits use the execution milestone to allow reentrancy. The private
+  SkyLight submitted-wait selector retains its completion wait. The existing
+  Flush trace shows that SkyLight calls it. The visibility requirement at its
+  return has yet to be measured. [Apple Metal wait semantics](https://developer.apple.com/documentation/metal/mtlcommandbuffer/waituntilcompleted())
+- **IOSurface work.** The opt-in damage path compares pixel rows even when
+  the seed matches. It copies changed rows, uploads their bounding span and
+  writes back only changed rows for sparse output. When three sample rows
+  differ, it uses a bulk writeback to avoid per-row comparison overhead.
+  Cold or invalid mirrors take the full-upload path. Output still receives a GPU readback and IOSurface lock/unlock for CPU
+  consumers and scanout seed publication. Cache entries are keyed by surface
+  ID, plane, format and layout, with both allocation budgets restored on
+  checkout and old idle entries evicted under pressure. Packed and padded
+  rows share the same correctness rules.
+
+Run `make test test-metal-pipeline test-metal-descriptor-pool`. On macOS,
+`make test-metal-command-lifecycle` also exercises callback reentrancy and
+failure wakeups, two-slot reservation conflicts and CPU read/write of a padded
+4K IOSurface. The mock records real calls to the bridge's submission code
+while advancing fake fences. Its timings and depth describe the test backend.
+
+### RX 7600 offscreen validation
+
+The 17:05 local run used `9ff47e5`, the already-loaded Navi33 driver and
+the installed RADV library (SHA-256
+`3f8d8bd8706bba0c430ec3ff0e19c6fab90d2b1e6c2ded25e287f5b6722756b4`).
+It ran the isolated preflight bundle with `RN_PROFILE_PIPELINE=1`.
+The full `make test-metal-desktop` matrix passed 24 of 25 cases. Vulkan and
+Metal compute, GPU fences, cross-queue events, surface reuse in both modes,
+4K compositor and the 48 changing frames passed. The two-target test also
+rendered two initial frames. Six of its 50 accepted submissions reached
+observed depth 2. The padded IOSurface load/store test preserved the
+changed pixel and its untouched row. With damage enabled, the second upload
+dropped from 16 KiB to 4 KiB, and an identical GPU result reduced CPU
+writeback payload from 16 KiB to zero. Both modes still read back 16 KiB
+from the GPU for the CPU-visible surface.
+
+| QuartzCore offscreen default-mode workload | Rendered frames/s | Frame p50 / p95 / p99 | Invalid |
+| --- | ---: | --- | ---: |
+| 360 frames at 1080p | 206.90 | 4.71 / 6.10 / 7.29 ms | 0 |
+| 120 frames at 4K | 69.10 | 14.42 / 15.18 / 15.74 ms | 0 |
+| 180 frames at 2560×1080 with 40 assets | 146.28 | 6.77 / 7.57 / 8.23 ms | 0 |
+| 240 frames at 1080p with concurrent capture pressure | 173.14 | 5.27 / 8.91 / 10.40 ms | 1 |
+
+The concurrent test saw one zero-BGRA corner even though submit, fence,
+readback and export reported success. An isolated Phase 1 comparison
+(`bbbead9`, synchronous Vulkan submissions with its CPU worker enabled)
+also produced a zero-BGRA corner under the same pressure. A later Phase 1
+rerun with both switches removed returned `VK_ERROR_UNKNOWN` from fence
+wait and stalled in the previous unbounded queue drain. The two test
+processes exited after their watchdog alarms. With the bounded recovery
+change at `22c735b`, a fresh Vulkan self-test on the still-unresponsive
+driver returned the unconfirmed-submission error after about 8.08 s plus
+1.02 s of fence waits. Host tests cover successful retry and quarantine.
+Further hardware runs stopped at that point.
+
+The first 1080p A/B series, before the dense-output shortcut, showed
+212–215 offscreen FPS with damage disabled and 182–183 FPS with it enabled
+on an alternating full-screen scene. That motivated the bulk writeback
+shortcut. The updated code has sparse-payload measurements, and a
+same-workload A/B rerun of the dense case remains pending. GPU timestamp
+samples remain available on the synchronous path.
+
+The WindowServer visibility check for the private selector, physical DCN
+flips, and automatic desktop recovery still need a supervised live trial.
+The acceptance target remains correct ordered 1080p content with
+60 confirmed flips/s for at least 30 seconds and verified CPU recovery.
+
+## Issue #1 phase 1 · 2026-11-19
+
+The instrumentation builds on `dea418a`. The code and host tests are in
+`808dcd1` and `8c790b6`. Production continues to hold the submission mutex
+across recording, queue submit, fence wait, recovery drain and Vulkan resource
+cleanup. The mock can hold two submissions pending to exercise ordering.
+
+### Measurement baseline
+
+| 2026-11-18 workload at 1080p | Previously observed result |
+| --- | --- |
+| Standalone Vulkan compositor with DCN scanout | 360 confirmed flips in 6 s. Average scanout transfer 1.09 ms. |
+| Batched offscreen QuartzCore with IOSurface writeback | 129.75–130.23 rendered frames/s. |
+| WindowServer direct-display trials | 5.81, 22.40 and 24.67 confirmed flips/s in three samples. |
+| WindowServer CPU profile | Of 2,108 samples, 1,034 were in commit and 658 in surface preparation, including 342 in comparison and 316 in allocation/preparation. |
+
+These historical observations come from the trials below. The later local
+handoff at `1bf0d92` records a separate 22:15 WindowServer trial with the
+development plug-in. It observed 196 confirmed flips in 10 s (19.6/s), a
+50.8 ms frame period, and 259 distinct surfaces in the capture. Of 2,120
+CPU samples, 277 were in pixel comparison, 264 in copying and 136 in zeroing
+a new host copy. Use this as a separate baseline for cache turnover. This
+instrumentation branch has host results only. The new stage timings and byte counts still need a capture
+on the same workload. The prior offscreen mirror preflight covered correctness.
+Live mirror behavior on this build, physical frame ordering and flip rate
+remain open.
+
+### Collecting a trace
+
+Set `RN_PROFILE_PIPELINE=1` before starting a test process and capture stderr.
+For example, `RN_PROFILE_PIPELINE=1 ./build/metal_pipeline_test 2>mock.log`
+exercises the format without a Vulkan loader. Each `rn_pipeline` line is one
+event. Count lines by stage/path/result, sum bytes, and compute percentiles
+from the `ns` field within a single workload. Trace I/O and per-row clocks
+can affect elapsed time. Record trace settings and compare like runs.
+
+| Stage | Interpretation |
+| --- | --- |
+| `lock_wait` | Time to acquire the submission mutex, including image operations that share it. A busy trylock labels the event `contended`. |
+| `record`, `submit`, `fence_wait`, `drain`, `retire` | Host intervals by render/compute path. Queue events carry the Vulkan result and post-operation depth (accepted submits still awaiting observed completion). A successful idle can retire work after a timeout while the caller still receives an error. Other events have depth −1. |
+| `commit_age` | Metal commit to return from the command body, including dispatch backlog and surface handoff, before completion callbacks. One command buffer can contain several Vulkan batches. |
+| `compare`, `mirror_copy`, `writeback` | Bytes offered to memcmp, bytes copied into staging and bytes copied back to IOSurface respectively. A changed packed span copies the whole span. Pitched rows exclude padding. Times sum worker intervals across stripes. |
+| `surface_wall`, `import`, `export` | Elapsed copy operation and whole sync operation. Import distinguishes a valid mirror, disabled reuse, cold mirror, missing staging, lock/unlock failure and invalid layout. Compare results remain authoritative for writers that reuse a seed. |
+| `upload_encode`, `readback_encode` | Payload across image levels and layers, excluding staging alignment gaps, plus CPU encoding time. Includes commands recorded in a subsequently rejected submit. Scanout-buffer copies use a separate destination. |
+| `readback_gpu_sample`, `host_sync` | GPU transfer-stage timestamps bracket the first staging readback per command buffer on timestamp-capable queues. A result of zero means the sample succeeded. The host reads the pair only after confirmed completion. `host_sync` times a stale texture's explicit CPU synchronization, including any lock and fence wait. |
+| `allocation`, `map` | Requested Vulkan backing bytes and duration per attempt for images, buffers, heaps and scanout imports as applicable. Count failures by Vulkan result. Cache hits and heap suballocations require no new device allocation. |
+
+### Remaining implementation and acceptance
+
+1. **Vulkan submission and retirement.** Add an opt-in two-slot queue.
+   Give each slot its own command pool, fence, framebuffers and descriptor
+   pools. A ticket retains images/views, upload/staging buffers, caller-backed
+   storage and scanout leases. Backpressure waits on the oldest slot outside
+   the recording lock. Keep queue access externally synchronized and order
+   compute, render, blit and indirect-argument barriers on that queue. Retire
+   in submission order after completion. If both wait and drain fail, the
+   existing cleanup cannot prove completion. Before enabling overlap, stop
+   admissions and quarantine the ticket and its dependents through device
+   teardown. Test failed submit, device loss, slot reuse and teardown.
+2. **Metal scheduling.** Publish scheduled after accepted submission and
+   completed after GPU completion plus required IOSurface/scanout handoff.
+   Keep handlers exactly once and invoke them outside internal locks. Verify
+   failure wakeups and reentrant callbacks. Trace what WindowServer actually
+   reads after its private submitted-wait selector before changing that
+   selector. Exercise two independently changing 1080p targets, 48 async
+   frames, cross-queue events, and teardown with outstanding work.
+3. **IOSurface ownership.** First validate cache identity, evictions and mappings
+   against the distinct-surface working set for this build. Key reuse by surface identity, plane, dimensions, format and
+   pitch. Track a generation and dirty regions only for writers with observed
+   ownership and damage. Compare or refresh after unknown writes, including
+   equal-seed updates. Keep readback/writeback before capture, CPU reads,
+   fallback or seed publication. Test unchanged/changed rows, concurrent
+   surfaces, resize and ID reuse, 4K capture, mapping failure and rollback.
+4. **Physical acceptance requires a separately supervised trial.** Record
+   commit, build, mode, scene and resolution. Compare same-workload p50/p95/p99
+   commit age, queue depth, waits, allocations/maps, transfer bytes and sample
+   times. Count confirmed flips and CPU fallbacks separately over at least 30 s
+   of changing 1080p content. Verify pixels, frame order, desktop stability and
+   CPU recovery before enabling either optimization by default. The target is
+   60 confirmed flips/s.
+
+Run `make test` and, with Vulkan headers installed, `make test-metal-pipeline
+test-metal-descriptor-pool`. The macOS CI job also compiles and links the
+x86_64 plug-in. The desktop preflight (`make test-metal-desktop`) opens the
+RADV ICD and exercises the driver, including the offscreen compositor,
+frames-in-flight and IOSurface cases. Phase 1 leaves those runtime results
+and the physical trial unmeasured.
+
 ## What the desktop of 22:15 showed, and the work it left (2026-11-18)
 
 The desktop ran on the card: the five switches of CoreDisplay on, the gate of

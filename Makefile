@@ -516,11 +516,29 @@ check-kernel-rlc-autoload:
 	$(CXX) $(CXXFLAGS) -DRN_HAVE_NAVI33_MES_FW -DRN_ENABLE_NAVI33_RLC_AUTOLOAD_UNSAFE -Itests/compile -fsyntax-only RedNavi/kern_probe.cpp
 
 # Optional Metal bridge unit test: needs the local Vulkan headers, no GPU.
-build/metal_descriptor_pool_test: tests/host/metal_descriptor_pool_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h
+build/metal_descriptor_pool_test: tests/host/metal_descriptor_pool_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h RedNaviMTL/rn_profile.h
 	@mkdir -p build
-	clang -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include $< -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include $< -pthread -ldl -o $@
 
 test-metal-descriptor-pool: build/metal_descriptor_pool_test
 	./build/metal_descriptor_pool_test
 
 .PHONY: all clean test mtl diag navi33-p4 check-kernel-firmware check-kernel-psp-firmware check-kernel-rlc-autoload test-metal-descriptor-pool
+
+
+build/metal_pipeline_test: tests/host/metal_pipeline_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h RedNaviMTL/rn_profile.h RedNaviMTL/rn_surface_rows.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include $< -pthread -ldl -o $@
+
+.PHONY: test-metal-pipeline
+test-metal-pipeline: build/metal_pipeline_test
+	python3 tests/host/metal_pipeline_trace_test.py $<
+
+build/metal_command_lifecycle_test: tests/host/metal_command_lifecycle_test.m RedNaviMTL/compute.m RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c $(wildcard RedNaviMTL/*.h)
+	@mkdir -p build
+	$(CC) -fobjc-arc -Ibuild/toolchain/vulkan-headers/include $< RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c \
+		-framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework CoreGraphics -framework ImageIO -o $@
+
+.PHONY: test-metal-command-lifecycle
+test-metal-command-lifecycle: build/metal_command_lifecycle_test
+	RN_MTL_ASYNC_FRAMES=1 ./build/metal_command_lifecycle_test

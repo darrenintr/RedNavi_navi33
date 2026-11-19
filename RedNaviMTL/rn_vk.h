@@ -19,6 +19,7 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen);
 // The directory the libraries are looked for in: $RN_VK_DIR, else /Library/Application Support/RedNavi/vk.
 const char *rn_vk_dir(void);
 const char *rn_vk_image_last_error(void);          // why the last rn_vk_image_create failed on this thread
+// Join all retirement workers and retire their batches before closing.
 void rn_vk_close(rn_vk *vk);
 const char *rn_vk_device_name(const rn_vk *vk);
 // Why the last rn_vk_render_pass or rn_vk_dispatch was refused (which check refused it, with the numbers it saw), or an empty string when it was not refused.
@@ -59,6 +60,8 @@ typedef enum { RN_IMAGE_2D, RN_IMAGE_2D_ARRAY, RN_IMAGE_3D, RN_IMAGE_CUBE, RN_IM
 rn_vk_image *rn_vk_image_create_layout(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t depth,
     uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type type);
 rn_vk_image *rn_vk_image_create_surface(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t surface_id);
+rn_vk_image *rn_vk_image_create_surface_plane(rn_vk *vk, int format, uint32_t width, uint32_t height,
+    uint32_t surface_id, uint32_t plane, size_t pitch);
 int rn_vk_image_ensure_staging(rn_vk *vk, rn_vk_image *image);
 // The host copy of a surface image holds the content of that surface as of the last sync: a surface that did not change is neither copied nor uploaded.
 int rn_vk_image_mirror_valid(const rn_vk_image *img);
@@ -74,6 +77,7 @@ void *rn_vk_image_subresource(rn_vk_image *img, uint32_t level, uint32_t layer, 
 void rn_vk_image_defer_readback(rn_vk_image *img, int enabled);
 int rn_vk_image_sync_to_host(rn_vk *vk, rn_vk_image *img);
 void rn_vk_image_host_wrote(rn_vk_image *img);
+void rn_vk_surface_host_wrote_rows(rn_vk_image *img, uint32_t first, uint32_t end);
 // A view with another format of the same texel size (RN_VK_* as in rn_vk_image_create), components swizzled by VkComponentSwizzle values (NULL: as they are). It shares the image, its
 // memory and its host copy with `base`, which must outlive it; destroy it with rn_vk_image_destroy. NULL: sizes differ or the card cannot sample that format.
 rn_vk_image *rn_vk_image_view_range(rn_vk *vk, rn_vk_image *image, int format, const unsigned swizzle[4],
@@ -185,6 +189,19 @@ rn_vk_render_batch *rn_vk_render_batch_begin(rn_vk *vk);
 int rn_vk_render_pass(rn_vk_render_batch *batch, const rn_vk_target *targets, unsigned ntargets, const rn_vk_draw *draws, unsigned ndraws);
 int rn_vk_render_pass_attachments(rn_vk_render_batch *batch, const rn_vk_target *targets, unsigned ntargets,
     const rn_vk_depth_target *depth, const rn_vk_draw *draws, unsigned ndraws);
+enum { RN_VK_FRAME_SLOTS = 2, RN_VK_UNCONFIRMED = 7 };
+// Begin and submit on one thread. A successful submit transfers the batch
+// to the caller's retirement worker. Keep all referenced objects alive until
+// retire returns. On UNCONFIRMED, retain them until device/process teardown.
+rn_vk_render_batch *rn_vk_render_batch_begin_async(rn_vk *vk);
+int rn_vk_render_batch_submit(rn_vk_render_batch *batch);
+void rn_vk_render_batch_abort(rn_vk_render_batch *batch);
+int rn_vk_render_batch_retire(rn_vk_render_batch *batch);
+// Thread-local observer of successful queue acceptance, called under submitLock.
+typedef struct { void (*accepted)(void *); void *context; } rn_vk_submit_observer;
+rn_vk_submit_observer rn_vk_observe_submits(rn_vk_submit_observer observer);
+int rn_vk_device_failed(rn_vk *vk);
+int rn_vk_device_quarantined(rn_vk *vk);
 int rn_vk_render_batch_finish(rn_vk_render_batch *batch);
 int rn_vk_resource_barrier(rn_vk *vk);
 

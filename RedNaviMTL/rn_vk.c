@@ -1,5 +1,12 @@
 // See rn_vk.h. Plain Vulkan 1.1, loaded by hand: the process may be any Metal client, so nothing here links against a Vulkan library.
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE // glibc exposes Dl_info and dladdr under this feature macro
+#endif
 #include "rn_vk.h"
+#include "rn_profile.h"
+#include <errno.h>
+#include <inttypes.h>
+#include <time.h>
 #include <dlfcn.h>
 #include <unistd.h>
 #include <stdio.h>
@@ -19,7 +26,8 @@
     X(CreateComputePipelines) X(DestroyPipeline) X(CreatePipelineCache) X(DestroyPipelineCache) \
     X(CreateDescriptorPool) X(DestroyDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) X(CreateCommandPool) \
     X(DestroyCommandPool) X(AllocateCommandBuffers) X(FreeCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) X(CmdBindPipeline) X(CmdBindDescriptorSets) \
-    X(CmdPushConstants) X(CmdDispatch) X(CmdDispatchIndirect) X(CmdPipelineBarrier) X(CreateFence) X(DestroyFence) X(WaitForFences) X(QueueSubmit) X(QueueWaitIdle) X(ResetDescriptorPool) \
+    X(CmdPushConstants) X(CmdDispatch) X(CmdDispatchIndirect) X(CmdPipelineBarrier) X(CreateFence) X(DestroyFence) X(WaitForFences) X(QueueSubmit) X(ResetDescriptorPool) \
+    X(CreateQueryPool) X(DestroyQueryPool) X(CmdResetQueryPool) X(CmdWriteTimestamp) X(GetQueryPoolResults) \
     X(CreateImage) X(DestroyImage) X(GetImageMemoryRequirements) X(BindImageMemory) X(CreateImageView) X(DestroyImageView) X(CreateSampler) X(DestroySampler) \
     X(CmdCopyBufferToImage) X(CmdCopyImageToBuffer) X(CmdClearColorImage) X(CmdClearDepthStencilImage) X(CmdResolveImage) X(CmdBlitImage) X(CreateRenderPass) X(DestroyRenderPass) X(CreateFramebuffer) X(DestroyFramebuffer) \
     X(CreateGraphicsPipelines) X(CmdBeginRenderPass) X(CmdEndRenderPass) X(CmdSetViewport) X(CmdSetScissor) X(CmdDraw) X(CmdDrawIndirect) X(CmdDrawIndexedIndirect) X(CmdBindVertexBuffers) X(CmdSetBlendConstants) X(CmdSetStencilReference) X(CmdSetDepthBias) X(CmdBindIndexBuffer) X(CmdDrawIndexed)
@@ -58,13 +66,25 @@ struct rn_vk {
     VkPipelineCache pipelineCache;
     uint32_t family;
     VkCommandPool pool;
+    VkCommandPool framePools[RN_VK_FRAME_SLOTS];
+    unsigned frameSlots;
+    atomic_int quarantined;
+    atomic_int deviceFailed;
+    int asyncRecording;
     pthread_mutex_t submitLock;                     // serializes the queue and its command pool
+    // Serial numbers on this queue, protected by submitLock.
+    uint64_t submitted, completed;
+    // One timestamp pair for the first staging readback of a command buffer.
+    VkQueryPool readbackQueries;
+    uint64_t timestampMask, sampledBytes;
+    float timestampPeriod;
     pthread_mutex_t renderPoolLock;
     rn_descriptor_pool renderPoolCache[RN_VK_RENDER_BATCH_LIMIT];
     rn_vk_buffer *uploadCache[RN_VK_UPLOAD_CACHE_COUNT];
     rn_vk_image *imageCache[RN_VK_IMAGE_CACHE_COUNT];
     size_t imageCacheBytes;
     size_t imageCacheStageBytes;
+    uint64_t imageCacheClock;
     rn_bridge_scanout_fn bridgeScanout;
     PFN_vkGetMemoryHostPointerPropertiesEXT GetMemoryHostPointerPropertiesEXT;
     struct {
@@ -77,6 +97,58 @@ struct rn_vk {
     DFUNCS(X)
 #undef X
 };
+
+static pthread_once_t profile_once = PTHREAD_ONCE_INIT;
+static int profile_enabled;
+static void configure_profile(void) {
+    const char *value = getenv("RN_PROFILE_PIPELINE");
+    profile_enabled = value && strcmp(value, "1") == 0;
+}
+
+uint64_t rn_profile_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+uint64_t rn_profile_start(void) {
+    pthread_once(&profile_once, configure_profile);
+    return profile_enabled ? rn_profile_now() : 0;
+}
+
+void rn_profile_emit(const char *stage, const char *path, uint64_t duration,
+                     uint64_t bytes, int result, int64_t depth) {
+    fprintf(stderr, "rn_pipeline stage=%s path=%s ns=%" PRIu64 " bytes=%" PRIu64
+            " result=%d depth=%" PRId64 " pid=%d mono_ns=%" PRIu64 "\n",
+            stage, path, duration, bytes, result, depth, getpid(), rn_profile_now());
+}
+
+static void lock_submit(rn_vk *vk) {
+    uint64_t start = rn_profile_start();
+    if (!start) {
+        pthread_mutex_lock(&vk->submitLock);
+        return;
+    }
+    int attempt = pthread_mutex_trylock(&vk->submitLock);
+    if (attempt) pthread_mutex_lock(&vk->submitLock);
+    rn_profile_end("lock_wait", attempt == EBUSY ? "contended" : "uncontended", start, 0, 0);
+}
+
+static VkResult allocate_memory(rn_vk *vk, const char *kind, const VkMemoryAllocateInfo *info,
+                                VkDeviceMemory *memory) {
+    uint64_t start = rn_profile_start();
+    VkResult result = vk->AllocateMemory(vk->dev, info, NULL, memory);
+    rn_profile_end("allocation", kind, start, info->allocationSize, result);
+    return result;
+}
+
+static VkResult map_memory(rn_vk *vk, const char *kind, VkDeviceMemory memory,
+                           VkDeviceSize size, void **ptr) {
+    uint64_t start = rn_profile_start();
+    VkResult result = vk->MapMemory(vk->dev, memory, 0, VK_WHOLE_SIZE, 0, ptr);
+    rn_profile_end("map", kind, start, size, result);
+    return result;
+}
 
 typedef struct rn_heap_region {
     struct rn_heap_region *next;
@@ -109,6 +181,9 @@ struct rn_vk_image {
     int storage, color, initialized, dirty, format;
     int deferReadback, lazySurface;
     uint32_t surfId;                          // the IOSurface this image mirrors (0: not a surface image)
+    uint32_t surfPlane, dirtyFirst, dirtyEnd; // dirtyEnd == 0 denotes a full upload
+    size_t surfPitch;
+    uint64_t cacheAge;
     int mirrorValid;                          // the host copy holds the content of that surface as of the last sync
     atomic_int hostStale;
     VkDeviceSize allocationBytes;
@@ -215,7 +290,7 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
     if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || n < 1) { seterr(err, errlen, "no physical device", r); goto fail; }
     VkPhysicalDeviceProperties props;
     vk->GetPhysicalDeviceProperties(vk->pd, &props);
-    strlcpy(vk->name, props.deviceName, sizeof(vk->name));
+    snprintf(vk->name, sizeof(vk->name), "%s", props.deviceName);
     vk->storageAlign = props.limits.minStorageBufferOffsetAlignment ? props.limits.minStorageBufferOffsetAlignment : 4;
     vk->heapGranularity = props.limits.bufferImageGranularity ? props.limits.bufferImageGranularity : 1;
     vk->sampleCounts = props.limits.framebufferColorSampleCounts & props.limits.framebufferDepthSampleCounts & props.limits.framebufferStencilSampleCounts;
@@ -264,6 +339,18 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
     if (scanoutSupported)
         vk->GetMemoryHostPointerPropertiesEXT = (PFN_vkGetMemoryHostPointerPropertiesEXT)vk->GetDeviceProcAddr(vk->dev, "vkGetMemoryHostPointerPropertiesEXT");
     vk->GetDeviceQueue(vk->dev, vk->family, 0, &vk->queue);
+    if (rn_profile_start() && qf[fam].timestampValidBits) {
+        VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2};
+        VkResult result = vk->CreateQueryPool(vk->dev, &info, NULL, &vk->readbackQueries);
+        if (result == VK_SUCCESS) {
+            vk->timestampMask = UINT64_MAX >> (64 - qf[fam].timestampValidBits);
+            vk->timestampPeriod = props.limits.timestampPeriod;
+        } else {
+            vk->readbackQueries = VK_NULL_HANDLE;
+            rn_profile_emit("gpu_timer", "unavailable", 0, 0, result, -1);
+        }
+    }
     if (!getenv("RN_VK_DISABLE_PIPELINE_CACHE")) {
         VkPipelineCacheCreateInfo cache = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
         if (vk->CreatePipelineCache(vk->dev, &cache, NULL, &vk->pipelineCache) != VK_SUCCESS)
@@ -280,7 +367,11 @@ fail:
 
 void rn_vk_close(rn_vk *vk) {
     if (!vk) return;
+    // An unconfirmed submission owns storage through process teardown.
+    if (vk->quarantined || vk->frameSlots) return;
     image_cache_purge(vk);
+    for (unsigned i = 0; i < RN_VK_FRAME_SLOTS; i++)
+        if (vk->framePools[i]) vk->DestroyCommandPool(vk->dev, vk->framePools[i], NULL);
     for (unsigned i = 0; i < 2; i++) {
         if (vk->scanout[i].buffer) vk->DestroyBuffer(vk->dev, vk->scanout[i].buffer, NULL);
         if (vk->scanout[i].memory) vk->FreeMemory(vk->dev, vk->scanout[i].memory, NULL);
@@ -289,6 +380,7 @@ void rn_vk_close(rn_vk *vk) {
     for (unsigned i = 0; i < RN_VK_RENDER_BATCH_LIMIT; i++)
         if (vk->renderPoolCache[i].handle) vk->DestroyDescriptorPool(vk->dev, vk->renderPoolCache[i].handle, NULL);
     if (vk->dev && vk->pool) vk->DestroyCommandPool(vk->dev, vk->pool, NULL);
+    if (vk->readbackQueries) vk->DestroyQueryPool(vk->dev, vk->readbackQueries, NULL);
     if (vk->pipelineCache) vk->DestroyPipelineCache(vk->dev, vk->pipelineCache, NULL);
     if (vk->dev) vk->DestroyDevice(vk->dev, NULL);
     if (vk->inst) vk->DestroyInstance(vk->inst, NULL);
@@ -380,9 +472,9 @@ rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes) {
     const int mt = memory_type(vk, mr.memoryTypeBits, want);
     if (mt < 0) goto fail;
     VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)mt};
-    if (vk->AllocateMemory(vk->dev, &mai, NULL, &b->mem) != VK_SUCCESS) goto fail;
+    if (allocate_memory(vk, "buffer", &mai, &b->mem) != VK_SUCCESS) goto fail;
     if (vk->BindBufferMemory(vk->dev, b->buf, b->mem, 0) != VK_SUCCESS) goto fail;
-    if (vk->MapMemory(vk->dev, b->mem, 0, VK_WHOLE_SIZE, 0, &b->map) != VK_SUCCESS) goto fail;
+    if (map_memory(vk, "buffer", b->mem, mr.size, &b->map) != VK_SUCCESS) goto fail;
     return b;
 fail:
     rn_vk_buffer_destroy(vk, b);
@@ -430,8 +522,8 @@ rn_vk_heap *rn_vk_heap_create(rn_vk *vk, uint64_t size, int local) {
     heap->type = (uint32_t)type;
     heap->size = align_up(size, heap->granularity);
     const VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = heap->size, .memoryTypeIndex = heap->type};
-    if (heap->size == UINT64_MAX || vk->AllocateMemory(vk->dev, &alloc, NULL, &heap->memory) != VK_SUCCESS ||
-        vk->MapMemory(vk->dev, heap->memory, 0, VK_WHOLE_SIZE, 0, &heap->map) != VK_SUCCESS) {
+    if (heap->size == UINT64_MAX || allocate_memory(vk, "heap", &alloc, &heap->memory) != VK_SUCCESS ||
+        map_memory(vk, "heap", heap->memory, heap->size, &heap->map) != VK_SUCCESS) {
         rn_vk_heap_destroy(vk, heap);
         return NULL;
     }
@@ -439,7 +531,7 @@ rn_vk_heap *rn_vk_heap_create(rn_vk *vk, uint64_t size, int local) {
 }
 
 void rn_vk_heap_destroy(rn_vk *vk, rn_vk_heap *heap) {
-    if (!heap) return;
+    if (!heap || vk->quarantined) return;
     if (heap->memory) vk->FreeMemory(vk->dev, heap->memory, NULL);
     pthread_mutex_destroy(&heap->lock);
     free(heap);
@@ -530,7 +622,7 @@ uint64_t rn_vk_buffer_heap_offset(const rn_vk_buffer *buffer) { return buffer->r
 int rn_vk_buffer_make_aliasable(rn_vk_buffer *buffer) { return buffer->heap && heap_give(buffer->heap, &buffer->region); }
 
 void rn_vk_buffer_destroy(rn_vk *vk, rn_vk_buffer *b) {
-    if (!b) return;
+    if (!b || vk->quarantined) return;
     if (b->buf) vk->DestroyBuffer(vk->dev, b->buf, NULL);
     if (b->heap) heap_give(b->heap, &b->region);
     if (b->mem) vk->FreeMemory(vk->dev, b->mem, NULL);
@@ -553,6 +645,7 @@ rn_vk_buffer *rn_vk_upload_acquire(rn_vk *vk, size_t bytes) {
 }
 
 void rn_vk_upload_release(rn_vk *vk, rn_vk_buffer *buffer) {
+    if (vk->quarantined) return;
     if (buffer->size <= RN_VK_UPLOAD_CACHE_LIMIT) {
         pthread_mutex_lock(&vk->renderPoolLock);
         // Keep the most recent sizes if an alternating workload fills the cache.
@@ -596,7 +689,7 @@ rn_vk_sampler *rn_vk_sampler_create(rn_vk *vk, const rn_vk_sampler_desc *d) {
     return s;
 }
 void rn_vk_sampler_destroy(rn_vk *vk, rn_vk_sampler *s) {
-    if (!s) return;
+    if (!s || vk->quarantined) return;
     if (s->s) vk->DestroySampler(vk->dev, s->s, NULL);
     free(s);
 }
@@ -683,7 +776,7 @@ static VkPipeline pipeline_for(rn_vk *vk, rn_vk_compute *c, const uint32_t l[3])
 }
 
 void rn_vk_compute_destroy(rn_vk *vk, rn_vk_compute *c) {
-    if (!c) return;
+    if (!c || vk->quarantined) return;
     for (unsigned i = 0; i < c->nbind; i++) if (c->statics[i]) vk->DestroySampler(vk->dev, c->statics[i], NULL);
     if (c->dp) vk->DestroyDescriptorPool(vk->dev, c->dp, NULL);
     for (unsigned i = 0; i < c->nvariants; i++) if (c->variants[i].pipe) vk->DestroyPipeline(vk->dev, c->variants[i].pipe, NULL);
@@ -835,7 +928,7 @@ static int prepare_image_storage(rn_vk *vk, rn_vk_image *im, VkMemoryRequirement
             if (mt < 0) { g_image_err = "no device-local memory type"; return 0; }
             VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
                 .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)mt};
-            if (vk->AllocateMemory(vk->dev, &mai, NULL, &memory) != VK_SUCCESS) {
+            if (allocate_memory(vk, "image", &mai, &memory) != VK_SUCCESS) {
                 g_image_err = "vkAllocateMemory of the image";
                 return 0;
             }
@@ -953,6 +1046,7 @@ static rn_vk_image *init_image_contents(rn_vk_image *image) {
         if (!image->mirrorValid) {
             memset(rn_vk_buffer_contents(image->stage), 0, image->stage->size);
             image->dirty = 1;
+            image->dirtyEnd = 0;
         }
         image->deferReadback = image->hostStale = 0;
     }
@@ -960,7 +1054,7 @@ static rn_vk_image *init_image_contents(rn_vk_image *image) {
 }
 
 static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint32_t h, uint32_t d,
-    uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type image_type, int lazy_staging, uint32_t surfId) {
+    uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type image_type, int lazy_staging, uint32_t surfId, uint32_t plane, size_t pitch) {
     const unsigned texel = rn_vk_format_texel_bytes(format);
     g_image_err = "bad size or format";
     const VkImageViewType type = image_view_type(image_type);
@@ -973,27 +1067,37 @@ static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint3
             // The image of a surface is only reused for that surface: its host copy is the baseline of the comparison of that surface.
             if (!idle || idle->format != format || idle->w != w || idle->h != h || idle->d != d || idle->samples != samples ||
                 idle->levels != levels || idle->layers != layers || idle->viewType != type || idle->lazySurface != lazy_staging ||
-                idle->surfId != surfId) continue;
+                idle->surfId != surfId || idle->surfPlane != plane || idle->surfPitch != pitch) continue;
             im = idle;
             vk->imageCache[i] = NULL;
             vk->imageCacheBytes -= im->allocationBytes;
+            if (im->stage) vk->imageCacheStageBytes -= im->stage->size;
             break;
         }
         pthread_mutex_unlock(&vk->renderPoolLock);
     }
     if (!im) im = image_create(vk, format, w, h, d, texel, samples, levels, layers, type, NULL, 0, NULL, lazy_staging);
     if (!im && image_cache_purge(vk)) im = image_create(vk, format, w, h, d, texel, samples, levels, layers, type, NULL, 0, NULL, lazy_staging);
-    if (im && im->surfId != surfId) { im->surfId = surfId; im->mirrorValid = 0; }
+    if (im) {
+        im->surfId = surfId;
+        im->surfPlane = plane;
+        im->surfPitch = pitch;
+    }
     return init_image_contents(im);
 }
 
 rn_vk_image *rn_vk_image_create_layout(rn_vk *vk, int format, uint32_t w, uint32_t h, uint32_t d,
     uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type image_type) {
-    return create_image_layout(vk, format, w, h, d, samples, levels, layers, image_type, 0, 0);
+    return create_image_layout(vk, format, w, h, d, samples, levels, layers, image_type, 0, 0, 0, 0);
 }
 
 rn_vk_image *rn_vk_image_create_surface(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t surface_id) {
-    return create_image_layout(vk, format, width, height, 1, 1, 1, 1, RN_IMAGE_2D, 1, surface_id);
+    return rn_vk_image_create_surface_plane(vk, format, width, height, surface_id, 0, 0);
+}
+
+rn_vk_image *rn_vk_image_create_surface_plane(rn_vk *vk, int format, uint32_t width, uint32_t height,
+    uint32_t surface_id, uint32_t plane, size_t pitch) {
+    return create_image_layout(vk, format, width, height, 1, 1, 1, 1, RN_IMAGE_2D, 1, surface_id, plane, pitch);
 }
 
 rn_vk_size_alignment rn_vk_heap_image_requirements(rn_vk *vk, int format, uint32_t w, uint32_t h, uint32_t d,
@@ -1032,7 +1136,7 @@ rn_vk_image *rn_vk_image_view_range(rn_vk *vk, rn_vk_image *image, int format, c
     vk->GetPhysicalDeviceFormatProperties(vk->pd, vf, &fp);
     if (!(fp.optimalTilingFeatures & (VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))) return NULL;
     if (root->lazySurface && !root->stage) {
-        pthread_mutex_lock(&vk->submitLock);
+        lock_submit(vk);
         const int ready = realize_surface(vk, root);
         pthread_mutex_unlock(&vk->submitLock);
         if (!ready) return NULL;
@@ -1067,10 +1171,11 @@ void *rn_vk_image_subresource(rn_vk_image *im, uint32_t level, uint32_t layer, u
 
 void *rn_vk_image_staging(rn_vk_image *im) { return rn_vk_image_subresource(im, 0, 0, NULL); }
 int rn_vk_image_ensure_staging(rn_vk *vk, rn_vk_image *image) {
+    if (!vk || vk->deviceFailed || !image) return 0;
     rn_vk_image *root = image->base ? image->base : image;
     if (root->stage) return 1;
     if (!root->lazySurface) return 0;
-    pthread_mutex_lock(&vk->submitLock);
+    lock_submit(vk);
     if (!root->stage && realize_surface(vk, root)) {
         const size_t bytes = mip_offset(root, root->levels);
         rn_vk_buffer *stage = rn_vk_buffer_create(vk, bytes);
@@ -1096,28 +1201,58 @@ void rn_vk_image_host_wrote(rn_vk_image *im) {
     rn_vk_image *root = im->base ? im->base : im;
     if (root->stage) {
         root->dirty = 1;
+        root->dirtyEnd = 0;
         root->hostStale = 0;
     }
 }
-void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *im) {
-    if (!im) return;
-    if (!im->base && !im->heap && im->allocationBytes <= RN_VK_IMAGE_CACHE_BYTES && !getenv("RN_VK_DISABLE_IMAGE_CACHE")) {
-        const size_t stageBytes = im->stage ? im->stage->size : 0;
-        pthread_mutex_lock(&vk->renderPoolLock);
-        if (im->allocationBytes <= RN_VK_IMAGE_CACHE_BYTES - vk->imageCacheBytes &&
-            stageBytes <= RN_VK_IMAGE_CACHE_STAGE_BYTES - vk->imageCacheStageBytes) {
-            for (unsigned i = 0; i < RN_VK_IMAGE_CACHE_COUNT; i++) {
-                if (vk->imageCache[i]) continue;
-                vk->imageCache[i] = im;
-                vk->imageCacheBytes += im->allocationBytes;
-                vk->imageCacheStageBytes += stageBytes;
-                im = NULL;
-                break;
-            }
-        }
-        pthread_mutex_unlock(&vk->renderPoolLock);
+
+void rn_vk_surface_host_wrote_rows(rn_vk_image *im, uint32_t first, uint32_t end) {
+    if (!im || !im->stage || first >= end || end > im->h) return;
+    if (im->base || !im->surfId || im->levels != 1 || im->layers != 1 || !im->initialized || !im->mirrorValid || (im->dirty && !im->dirtyEnd)) {
+        rn_vk_image_host_wrote(im);
+        return;
     }
-    if (im) image_destroy(vk, im);
+    if (!im->dirty || first < im->dirtyFirst) im->dirtyFirst = first;
+    if (!im->dirty || end > im->dirtyEnd) im->dirtyEnd = end;
+    im->dirty = 1;
+    im->hostStale = 0;
+}
+
+void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *im) {
+    if (!im || vk->quarantined) return;
+    const size_t stageBytes = im->stage ? im->stage->size : 0;
+    if (im->base || im->heap || im->allocationBytes > RN_VK_IMAGE_CACHE_BYTES ||
+        stageBytes > RN_VK_IMAGE_CACHE_STAGE_BYTES || vk->deviceFailed || getenv("RN_VK_DISABLE_IMAGE_CACHE")) {
+        image_destroy(vk, im);
+        return;
+    }
+    rn_vk_image *evicted[RN_VK_IMAGE_CACHE_COUNT];
+    unsigned n = 0, slot;
+    pthread_mutex_lock(&vk->renderPoolLock);
+    for (;;) {
+        slot = RN_VK_IMAGE_CACHE_COUNT;
+        unsigned oldest = RN_VK_IMAGE_CACHE_COUNT;
+        for (unsigned i = 0; i < RN_VK_IMAGE_CACHE_COUNT; i++) {
+            rn_vk_image *idle = vk->imageCache[i];
+            if (!idle) slot = i;
+            else if (oldest == RN_VK_IMAGE_CACHE_COUNT || idle->cacheAge < vk->imageCache[oldest]->cacheAge)
+                oldest = i;
+        }
+        if (slot < RN_VK_IMAGE_CACHE_COUNT &&
+            im->allocationBytes <= RN_VK_IMAGE_CACHE_BYTES - vk->imageCacheBytes &&
+            stageBytes <= RN_VK_IMAGE_CACHE_STAGE_BYTES - vk->imageCacheStageBytes) break;
+        rn_vk_image *idle = vk->imageCache[oldest];
+        vk->imageCache[oldest] = NULL;
+        vk->imageCacheBytes -= idle->allocationBytes;
+        if (idle->stage) vk->imageCacheStageBytes -= idle->stage->size;
+        evicted[n++] = idle;
+    }
+    im->cacheAge = ++vk->imageCacheClock;
+    vk->imageCache[slot] = im;
+    vk->imageCacheBytes += im->allocationBytes;
+    vk->imageCacheStageBytes += stageBytes;
+    pthread_mutex_unlock(&vk->renderPoolLock);
+    for (unsigned i = 0; i < n; i++) image_destroy(vk, evicted[i]);
 }
 
 static int import_scanout(rn_vk *vk, uint32_t surface) {
@@ -1148,7 +1283,7 @@ static int import_scanout(rn_vk *vk, uint32_t surface) {
         .handleType = handleType, .pHostPointer = address};
     VkMemoryAllocateInfo allocation = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &import,
         .allocationSize = bytes, .memoryTypeIndex = (uint32_t)__builtin_ctz(types)};
-    if (vk->AllocateMemory(vk->dev, &allocation, NULL, &memory) != VK_SUCCESS) goto fail;
+    if (allocate_memory(vk, "scanout", &allocation, &memory) != VK_SUCCESS) goto fail;
     if (vk->BindBufferMemory(vk->dev, buffer, memory, 0) != VK_SUCCESS) goto fail;
     vk->scanout[slot].buffer = buffer;
     vk->scanout[slot].memory = memory;
@@ -1233,13 +1368,36 @@ static int fill_writes(rn_vk *vk, const char *stage, unsigned n, const unsigned 
 
 // The images of a submission: the first use takes an image out of UNDEFINED (its layout stays GENERAL, which sampling, storage and attachment use all accept) and what the host wrote goes in.
 static void transfer_image(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *root, int upload) {
+    uint64_t start = rn_profile_start();
+    uint64_t bytes = 0;
     VkBufferImageCopy copies[32];
     for (uint32_t level = 0; level < root->levels; level++) {
+        if (start) bytes += mip_slice_bytes(root, level) * root->layers;
         copies[level] = (VkBufferImageCopy){.bufferOffset = mip_offset(root, level),
             .imageSubresource = {root->aspect, level, 0, root->layers}, .imageExtent = mip_extent(root, level)};
     }
-    if (upload) vk->CmdCopyBufferToImage(cb, root->stage->buf, root->img, VK_IMAGE_LAYOUT_GENERAL, root->levels, copies);
+    int sample = !upload && !vk->asyncRecording && vk->readbackQueries && !vk->sampledBytes && vk->submitted == vk->completed;
+    if (sample) {
+        vk->sampledBytes = bytes;
+        vk->CmdResetQueryPool(cb, vk->readbackQueries, 0, 2);
+        vk->CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, vk->readbackQueries, 0);
+    }
+    if (upload) {
+        if (root->dirtyEnd) {
+            // Keep offsets suitable for drivers that prefer 4-byte alignment.
+            uint32_t first = root->dirtyFirst;
+            size_t row = (size_t)root->w * root->texel;
+            while ((first * row) & 3) first--;
+            copies[0].bufferOffset = first * row;
+            copies[0].imageOffset.y = first;
+            copies[0].imageExtent.height = root->dirtyEnd - first;
+            bytes = row * copies[0].imageExtent.height;
+        }
+        vk->CmdCopyBufferToImage(cb, root->stage->buf, root->img, VK_IMAGE_LAYOUT_GENERAL, root->levels, copies);
+    }
     else vk->CmdCopyImageToBuffer(cb, root->img, VK_IMAGE_LAYOUT_GENERAL, root->stage->buf, root->levels, copies);
+    if (sample) vk->CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, vk->readbackQueries, 1);
+    rn_profile_end(upload ? "upload_encode" : "readback_encode", root->surfId ? "surface" : "texture", start, bytes, 0);
 }
 
 static void images_in(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *const *im, unsigned n) {
@@ -1284,8 +1442,96 @@ static void mark_deferred_outputs(rn_vk_image *const *im, size_t count) {
     }
 }
 
+// Both callers keep submitLock through cleanup. Splitting these calls lets a
+// host backend advance fences independently of submission. A later fence on
+// this queue confirms all earlier submissions.
+static _Thread_local rn_vk_submit_observer submitObserver;
+
+rn_vk_submit_observer rn_vk_observe_submits(rn_vk_submit_observer observer) {
+    rn_vk_submit_observer previous = submitObserver;
+    submitObserver = observer;
+    return previous;
+}
+
+int rn_vk_device_quarantined(rn_vk *vk) {
+    return vk && vk->quarantined;
+}
+
+int rn_vk_device_failed(rn_vk *vk) {
+    return vk && vk->deviceFailed;
+}
+
+static VkResult submit_command(rn_vk *vk, const char *path, VkCommandBuffer cb,
+                               VkFence fence, uint64_t *serial) {
+    VkSubmitInfo info = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1,
+                         .pCommandBuffers = &cb};
+    uint64_t start = rn_profile_start();
+    VkResult result = vk->QueueSubmit(vk->queue, 1, &info, fence);
+    if (result == VK_SUCCESS) {
+        *serial = ++vk->submitted;
+        if (submitObserver.accepted) submitObserver.accepted(submitObserver.context);
+    } else if (result == VK_ERROR_DEVICE_LOST) vk->deviceFailed = 1;
+    if (start) rn_profile_emit("submit", path, rn_profile_now() - start, 0, result, vk->submitted - vk->completed);
+    return result;
+}
+
+static const uint64_t submit_timeout_ns = 8000000000ull;
+static const uint64_t recovery_timeout_ns = 1000000000ull;
+
+// Called with submitLock held. Recover the specific fence with another
+// bounded wait. QueueWaitIdle has no deadline and can wedge the caller.
+static int resolve_fence_wait(rn_vk *vk, const char *path, VkFence fence, uint64_t serial,
+                              VkResult wait, uint64_t start, uint64_t elapsed, int *executed) {
+    *executed = wait == VK_SUCCESS;
+    if (*executed && serial > vk->completed) vk->completed = serial;
+    if (start) rn_profile_emit("fence_wait", path, elapsed, 0, wait, vk->submitted - vk->completed);
+    if (wait != VK_SUCCESS) {
+        VkResult recovered = wait;
+        if (wait != VK_ERROR_DEVICE_LOST) {
+            start = rn_profile_start();
+            recovered = vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, recovery_timeout_ns);
+            *executed = recovered == VK_SUCCESS;
+            if (*executed && serial > vk->completed) vk->completed = serial;
+            if (start) rn_profile_emit("recovery_wait", path, rn_profile_now() - start, 0, recovered,
+                vk->submitted - vk->completed);
+        }
+        if (!*executed) {
+            vk->deviceFailed = 1;
+            if (recovered != VK_ERROR_DEVICE_LOST) {
+                vk->quarantined = 1;
+                return RN_VK_UNCONFIRMED;
+            }
+        }
+        return 3;
+    }
+    return vk->deviceFailed ? 3 : 0;
+}
+
+static int wait_command(rn_vk *vk, const char *path, VkFence fence, uint64_t serial, int *executed) {
+    uint64_t start = rn_profile_start();
+    VkResult wait = vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, submit_timeout_ns);
+    const int rc = resolve_fence_wait(vk, path, fence, serial, wait, start,
+        start ? rn_profile_now() - start : 0, executed);
+    if (*executed && vk->sampledBytes) {
+        uint64_t ticks[2];
+        VkResult result = vk->GetQueryPoolResults(vk->dev, vk->readbackQueries, 0, 2, sizeof(ticks), ticks,
+                                                  sizeof(ticks[0]), VK_QUERY_RESULT_64_BIT);
+        uint64_t ns = 0;
+        if (result == VK_SUCCESS)
+            ns = (uint64_t)(((ticks[1] - ticks[0]) & vk->timestampMask) * (double)vk->timestampPeriod);
+        rn_profile_emit("readback_gpu_sample", path, ns, vk->sampledBytes, result, -1);
+    }
+    return rc;
+}
+
+typedef struct {
+    rn_vk_image *image;
+    int initialized, dirty;
+} rn_image_state;
+
 static int dispatch_regions_locked(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, const void *push, const region *regs, unsigned nregs,
     const rn_vk_buffer *indirect, uint64_t offset) {
+    if (vk->deviceFailed) return 3;
     VkDescriptorBufferInfo bi[RN_VK_MAX_BINDINGS];
     VkDescriptorImageInfo ii[RN_VK_MAX_BINDINGS];
     VkWriteDescriptorSet w[RN_VK_MAX_BINDINGS];
@@ -1303,7 +1549,17 @@ static int dispatch_regions_locked(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg 
     VkCommandBufferBeginInfo cbb = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     int rc = 2;
     VkFence fence = VK_NULL_HANDLE;
+    uint64_t retire;
+    int executed = 0;
+    rn_image_state states[RN_VK_MAX_BINDINGS];
+    unsigned saved = 0;
+    vk->sampledBytes = 0;
+    uint64_t record = rn_profile_start();
     if (vk->BeginCommandBuffer(cb, &cbb) != VK_SUCCESS) goto done;
+    for (unsigned i = 0; i < nup; i++) {
+        rn_vk_image *root = up[i]->base ? up[i]->base : up[i];
+        states[saved++] = (rn_image_state){root, root->initialized, root->dirty};
+    }
     images_in(vk, cb, up, nup);
     VkMemoryBarrier in = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
@@ -1327,20 +1583,30 @@ static int dispatch_regions_locked(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg 
     vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
     images_out(vk, cb, down, ndown);
     if (vk->EndCommandBuffer(cb) != VK_SUCCESS) goto done;
+    rn_profile_end("record", "compute", record, 0, 0);
     VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     if (vk->CreateFence(vk->dev, &fci, NULL, &fence) != VK_SUCCESS) goto done;
-    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
-    if (vk->QueueSubmit(vk->queue, 1, &si, fence) != VK_SUCCESS) goto done;
-    rc = vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, 8000000000ull) == VK_SUCCESS ? 0 : 3;
-    if (!rc || vk->QueueWaitIdle(vk->queue) == VK_SUCCESS) mark_deferred_outputs(down, ndown);
+    uint64_t serial;
+    if (submit_command(vk, "compute", cb, fence, &serial) != VK_SUCCESS) goto done;
+    rc = wait_command(vk, "compute", fence, serial, &executed);
+    if (executed) mark_deferred_outputs(down, ndown);
 done:
+    if (rc == RN_VK_UNCONFIRMED) return rc;
+    if (!executed) {
+        for (unsigned i = 0; i < saved; i++) {
+            states[i].image->initialized = states[i].initialized;
+            states[i].image->dirty = states[i].dirty;
+        }
+    }
+    retire = rn_profile_start();
     if (fence) vk->DestroyFence(vk->dev, fence, NULL);
     vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &cb);
+    rn_profile_end("retire", "compute", retire, 0, rc);
     return rc;
 }
 
 static int dispatch_regions(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, const void *push, const region *regs, unsigned nregs) {
-    pthread_mutex_lock(&vk->submitLock);
+    lock_submit(vk);
     const int rc = dispatch_regions_locked(vk, c, args, push, regs, nregs, NULL, 0);
     pthread_mutex_unlock(&vk->submitLock);
     return rc;
@@ -1351,7 +1617,7 @@ int rn_vk_dispatch_indirect(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, 
     if (!indirect || offset % 4 || offset > indirect->size || sizeof(VkDispatchIndirectCommand) > indirect->size - offset) return 4;
     if (c->dyn) return 5;
     const region reg = {.local = {local[0], local[1], local[2]}};
-    pthread_mutex_lock(&vk->submitLock);
+    lock_submit(vk);
     const int result = dispatch_regions_locked(vk, c, args, push, &reg, 1, indirect, offset);
     pthread_mutex_unlock(&vk->submitLock);
     return result;
@@ -1549,7 +1815,7 @@ fail:
 }
 
 void rn_vk_render_destroy(rn_vk *vk, rn_vk_render *r) {
-    if (!r) return;
+    if (!r || vk->quarantined) return;
     if (r->pipe) vk->DestroyPipeline(vk->dev, r->pipe, NULL);
     if (r->clearColorPass) vk->DestroyRenderPass(vk->dev, r->clearColorPass, NULL);
     if (r->rp) vk->DestroyRenderPass(vk->dev, r->rp, NULL);
@@ -1574,14 +1840,13 @@ static void clear_value(const rn_vk_image *im, const float c[4], VkClearColorVal
     if (vb != rb) { out->float32[0] = c[2]; out->float32[2] = c[0]; }
 }
 
-typedef struct {
-    rn_vk_image *image;
-    int initialized, dirty;
-} rn_image_state;
-
 struct rn_vk_render_batch {
     rn_vk *vk;
     VkCommandBuffer cb;
+    VkCommandPool pool;
+    VkFence fence;
+    uint64_t serial;
+    unsigned slot; // 1-based for an asynchronous batch
     unsigned count;
     struct {
         VkFramebuffer framebuffer;
@@ -1591,53 +1856,74 @@ struct rn_vk_render_batch {
     size_t changedCount, changedCapacity;
     rn_vk_image **readback;
     size_t readbackCount, readbackCapacity;
+    uint64_t recordStart;
     rn_vk_image *hostSync;
 };
 
-rn_vk_render_batch *rn_vk_render_batch_begin(rn_vk *vk) {
+static rn_vk_render_batch *render_batch_begin(rn_vk *vk, int asynchronous) {
     rn_vk_render_batch *batch = calloc(1, sizeof(*batch));
     if (!batch) return NULL;
     batch->vk = vk;
-    pthread_mutex_lock(&vk->submitLock);
+    lock_submit(vk);
+    if (vk->deviceFailed) goto fail;
+    batch->pool = vk->pool;
+    if (asynchronous) {
+        unsigned i = 0;
+        while (i < RN_VK_FRAME_SLOTS && (vk->frameSlots & (1u << i))) i++;
+        if (i == RN_VK_FRAME_SLOTS) goto fail;
+        if (!vk->framePools[i]) {
+            VkCommandPoolCreateInfo create = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, .queueFamilyIndex = vk->family};
+            if (vk->CreateCommandPool(vk->dev, &create, NULL, &vk->framePools[i]) != VK_SUCCESS) goto fail;
+        }
+        batch->pool = vk->framePools[i];
+        batch->slot = i + 1;
+        vk->frameSlots |= 1u << i;
+    }
+    vk->asyncRecording = asynchronous;
+    vk->sampledBytes = 0;
+    batch->recordStart = rn_profile_start();
     VkCommandBufferAllocateInfo allocate = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool = vk->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+        .commandPool = batch->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     if (vk->AllocateCommandBuffers(vk->dev, &allocate, &batch->cb) == VK_SUCCESS) {
         if (vk->BeginCommandBuffer(batch->cb, &begin) == VK_SUCCESS) return batch;
-        vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &batch->cb);
+        vk->FreeCommandBuffers(vk->dev, batch->pool, 1, &batch->cb);
     }
+    if (batch->slot) vk->frameSlots &= ~(1u << (batch->slot - 1));
+fail:
+    vk->asyncRecording = 0;
     pthread_mutex_unlock(&vk->submitLock);
     free(batch);
     return NULL;
 }
 
-int rn_vk_render_batch_finish(rn_vk_render_batch *batch) {
+rn_vk_render_batch *rn_vk_render_batch_begin(rn_vk *vk) { return render_batch_begin(vk, 0); }
+rn_vk_render_batch *rn_vk_render_batch_begin_async(rn_vk *vk) { return render_batch_begin(vk, 1); }
+
+static int submit_render_batch(rn_vk_render_batch *batch) {
     rn_vk *vk = batch->vk;
-    VkFence fence = VK_NULL_HANDLE;
-    int rc = 0;
-    int executed = 0;
-    if (batch->count) {
-        if (batch->readbackCount) {
-            VkMemoryBarrier toTransfer = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
-            vk->CmdPipelineBarrier(batch->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                0, 1, &toTransfer, 0, NULL, 0, NULL);
-            images_out(vk, batch->cb, batch->readback, batch->readbackCount);
-        }
-        VkFenceCreateInfo fenceInfo = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-            .commandBufferCount = 1, .pCommandBuffers = &batch->cb};
-        rc = 2;
-        if (vk->EndCommandBuffer(batch->cb) == VK_SUCCESS &&
-            vk->CreateFence(vk->dev, &fenceInfo, NULL, &fence) == VK_SUCCESS &&
-            vk->QueueSubmit(vk->queue, 1, &submit, fence) == VK_SUCCESS) {
-            executed = vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, 8000000000ull) == VK_SUCCESS;
-            rc = executed ? 0 : 3;
-            // A timed-out fence is still pending. Drain before releasing anything it references.
-            if (!executed) executed = vk->QueueWaitIdle(vk->queue) == VK_SUCCESS;
-        }
+    if (!batch->count) return 0;
+    if (batch->readbackCount) {
+        VkMemoryBarrier toTransfer = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
+        vk->CmdPipelineBarrier(batch->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 1, &toTransfer, 0, NULL, 0, NULL);
+        images_out(vk, batch->cb, batch->readback, batch->readbackCount);
     }
+    VkFenceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkResult ended = vk->EndCommandBuffer(batch->cb);
+    const char *path = batch->slot ? "render_async" : "render";
+    rn_profile_end("record", path, batch->recordStart, 0, ended);
+    if (ended != VK_SUCCESS || vk->CreateFence(vk->dev, &info, NULL, &batch->fence) != VK_SUCCESS)
+        return 2;
+    return submit_command(vk, path, batch->cb, batch->fence, &batch->serial) == VK_SUCCESS ? 0 : 2;
+}
+
+static int retire_render_batch(rn_vk_render_batch *batch, int executed, int rc) {
+    rn_vk *vk = batch->vk;
+    uint64_t retire = rn_profile_start();
     if (executed) {
         mark_deferred_outputs(batch->readback, batch->readbackCount);
         if (batch->hostSync) batch->hostSync->hostStale = 0;
@@ -1648,26 +1934,76 @@ int rn_vk_render_batch_finish(rn_vk_render_batch *batch) {
             state.image->dirty = state.dirty;
         }
     }
-    if (fence) vk->DestroyFence(vk->dev, fence, NULL);
-    vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &batch->cb);
+    if (batch->fence) vk->DestroyFence(vk->dev, batch->fence, NULL);
+    vk->FreeCommandBuffers(vk->dev, batch->pool, 1, &batch->cb);
     for (unsigned i = 0; i < batch->count; i++) {
         if (batch->passes[i].framebuffer) vk->DestroyFramebuffer(vk->dev, batch->passes[i].framebuffer, NULL);
         render_pool_release(vk, i, &batch->passes[i].descriptors, rc == 0);
     }
+    const char *path = batch->slot ? "render_async" : "render";
+    if (batch->slot) vk->frameSlots &= ~(1u << (batch->slot - 1));
     pthread_mutex_unlock(&vk->submitLock);
     free(batch->changed);
     free(batch->readback);
     free(batch);
+    rn_profile_end("retire", path, retire, 0, rc);
     return rc;
 }
 
+int rn_vk_render_batch_finish(rn_vk_render_batch *batch) {
+    int rc = submit_render_batch(batch), executed = 0;
+    if (!rc && batch->serial)
+        rc = wait_command(batch->vk, "render", batch->fence, batch->serial, &executed);
+    batch->vk->asyncRecording = 0;
+    if (rc == RN_VK_UNCONFIRMED) {
+        pthread_mutex_unlock(&batch->vk->submitLock);
+        return rc;
+    }
+    return retire_render_batch(batch, executed, rc);
+}
+
+void rn_vk_render_batch_abort(rn_vk_render_batch *batch) {
+    batch->vk->asyncRecording = 0;
+    retire_render_batch(batch, 0, 2);
+}
+
+int rn_vk_render_batch_submit(rn_vk_render_batch *batch) {
+    rn_vk *vk = batch->vk;
+    int rc = submit_render_batch(batch);
+    vk->asyncRecording = 0;
+    if (rc) return retire_render_batch(batch, 0, rc);
+    pthread_mutex_unlock(&vk->submitLock);
+    return 0;
+}
+
+int rn_vk_render_batch_retire(rn_vk_render_batch *batch) {
+    rn_vk *vk = batch->vk;
+    uint64_t start = rn_profile_start();
+    VkResult waited = batch->serial ?
+        vk->WaitForFences(vk->dev, 1, &batch->fence, VK_TRUE, submit_timeout_ns) : VK_SUCCESS;
+    uint64_t elapsed = start ? rn_profile_now() - start : 0;
+    lock_submit(vk);
+    if (!batch->serial) return retire_render_batch(batch, 0, 0);
+    int executed;
+    int rc = resolve_fence_wait(vk, "render_async", batch->fence, batch->serial, waited, start, elapsed, &executed);
+    if (rc == RN_VK_UNCONFIRMED) {
+        pthread_mutex_unlock(&vk->submitLock);
+        return rc;
+    }
+    return retire_render_batch(batch, executed, rc);
+}
+
 int rn_vk_image_sync_to_host(rn_vk *vk, rn_vk_image *image) {
-    if (!vk || !image) return 0;
+    if (!vk || vk->deviceFailed || !image) return 0;
     rn_vk_image *root = image->base ? image->base : image;
     if (!root->stage) return 0;
     if (!root->hostStale) return 1;
+    uint64_t start = rn_profile_start();
     rn_vk_render_batch *batch = rn_vk_render_batch_begin(vk);
-    if (!batch) return 0;
+    if (!batch) {
+        rn_profile_end("host_sync", "texture", start, 0, -1);
+        return 0;
+    }
     if (root->hostStale) {
         VkMemoryBarrier read = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
@@ -1681,7 +2017,9 @@ int rn_vk_image_sync_to_host(rn_vk *vk, rn_vk_image *image) {
         batch->hostSync = root;
         batch->count = 1;
     }
-    return rn_vk_render_batch_finish(batch) == 0;
+    int result = rn_vk_render_batch_finish(batch);
+    rn_profile_end("host_sync", "texture", start, 0, result);
+    return result == 0;
 }
 
 int rn_vk_scanout_copy(rn_vk *vk, rn_vk_image *image, uint32_t surface) {
