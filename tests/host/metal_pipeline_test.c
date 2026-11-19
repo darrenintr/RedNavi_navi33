@@ -352,6 +352,38 @@ static void test_surface_seed(void) {
     assert(!rn_surface_seed_unchanged(0, 7, 7));       // the last sync failed: the seed is no baseline
 }
 
+// The audit of the seed counts the comparisons of a window. The counters are drained when the line of the plug-in is written: a
+// drain on every commit threw away the counts of the seconds in between, and the line showed a few comparisons instead of the thousand
+// of the window.
+static void *audit_thread(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 1000; i++) rn_seed_audit_count(i % 2, 0);
+    return NULL;
+}
+
+static void test_surface_seed_audit(void) {
+    rn_seed_audit audit;
+    rn_seed_audit_take(&audit);
+    assert(audit.compared == 0 && audit.seed_moved == 0 && audit.changed_wo_seed == 0);
+    rn_seed_audit_count(1, 0);   // the seed moved
+    rn_seed_audit_count(0, 1);   // the content changed and the seed did not move
+    rn_seed_audit_count(0, 0);   // nothing changed
+    rn_seed_audit_take(&audit);
+    assert(audit.compared == 3 && audit.seed_moved == 1 && audit.changed_wo_seed == 1);
+    rn_seed_audit_take(&audit);  // the counters are empty: the window is not counted twice
+    assert(audit.compared == 0 && audit.seed_moved == 0 && audit.changed_wo_seed == 0);
+    rn_seed_audit_count(1, 0);
+    rn_seed_audit_count(0, 0);
+    rn_seed_audit_take(&audit);
+    assert(audit.compared == 2 && audit.seed_moved == 1 && audit.changed_wo_seed == 0);
+    // the counters are shared by the threads of the compositor
+    pthread_t threads[4];
+    for (int i = 0; i < 4; i++) assert(!pthread_create(&threads[i], NULL, audit_thread, NULL));
+    for (int i = 0; i < 4; i++) assert(!pthread_join(threads[i], NULL));
+    rn_seed_audit_take(&audit);
+    assert(audit.compared == 4000 && audit.seed_moved == 2000 && audit.changed_wo_seed == 0);
+}
+
 int main(void) {
     alarm(15); // a missing wakeup must fail the test in CI
     rn_vk vk = {.QueueSubmit = submit, .WaitForFences = wait_fence,
@@ -386,6 +418,7 @@ int main(void) {
     assert(query_reads == (vk.readbackQueries ? 2u : 0u));
     test_surface_rows();
     test_surface_seed();
+    test_surface_seed_audit();
     test_damage_upload(&vk);
     test_surface_cache(&vk);
     test_frame_ring(&vk);

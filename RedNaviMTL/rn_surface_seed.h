@@ -10,6 +10,7 @@
 // it; the audit in the import path counts that case, and the fast path is
 // only used when the trial asks for it.
 #pragma once
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,4 +27,36 @@ static inline int rn_surface_seed_fast_path_enabled(void) {
 // leaves a seed that says nothing about the content.
 static inline int rn_surface_seed_unchanged(int seedValid, uint32_t seed, uint32_t lastSeed) {
     return seedValid && seed == lastSeed;
+}
+
+// The audit of the seed of the surfaces.
+//
+// The counters are drained when the log line is written and not before. The
+// commit of a command buffer runs sixty times a second and the line is
+// written every five seconds: draining on every commit threw away the
+// counts of the seconds in between, and the line showed the slice since the
+// last commit (a few comparisons instead of the thousand of the window).
+typedef struct {
+    long compared;         // the syncs that compared the surface against its host copy
+    long seed_moved;       // of those, the ones whose seed moved
+    long changed_wo_seed;  // of those, the ones whose content changed and whose seed did not move
+} rn_seed_audit;
+
+static _Atomic long rn_seed_audit_compared __attribute__((unused));
+static _Atomic long rn_seed_audit_moved __attribute__((unused));
+static _Atomic long rn_seed_audit_changed __attribute__((unused));
+
+// One comparison of a surface against its host copy: the seed says whether
+// the content moved, the copy says what changed.
+static inline void rn_seed_audit_count(int seed_moved, int content_changed) {
+    atomic_fetch_add(&rn_seed_audit_compared, 1);
+    if (seed_moved) atomic_fetch_add(&rn_seed_audit_moved, 1);
+    else if (content_changed) atomic_fetch_add(&rn_seed_audit_changed, 1);
+}
+
+// The counts of the window; the counters are empty again afterwards.
+static inline void rn_seed_audit_take(rn_seed_audit *out) {
+    out->compared = atomic_exchange(&rn_seed_audit_compared, 0);
+    out->seed_moved = atomic_exchange(&rn_seed_audit_moved, 0);
+    out->changed_wo_seed = atomic_exchange(&rn_seed_audit_changed, 0);
 }

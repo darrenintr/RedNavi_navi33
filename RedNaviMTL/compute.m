@@ -69,7 +69,6 @@ static BOOL rn_gate(void) {
 }
 
 static _Atomic long g_cap_queries;   // the capability questions of the compositor: hundreds a second, and the answer is the same
-static _Atomic long g_audit_compared, g_audit_seed_moved, g_audit_changed_wo_seed;   // the audit of the seed of the surfaces: does the seed move when the content moves?
 static _Atomic long g_tex_live, g_tex_made; static _Atomic unsigned long g_tex_bytes;      // live textures and their bytes (the host copy and the image each take that much), for the log
 static _Atomic long g_nocopy_copied, g_nocopy_gone, g_nocopy_ro, g_clientgone;   // the copies of the caller's memory that were made, the ones that were not (the memory was gone), and the ones that could not be written back
 
@@ -572,11 +571,7 @@ static void rn_trace_surface_export(IOSurfaceRef surface, NSUInteger plane, cons
     }
     // The audit of the seed: does the seed move when the content moves? The third case is the one that decides whether the comparison of a
     // surface can be skipped: a writer that changes the pixels without advancing the seed.
-    if (compare) {
-        atomic_fetch_add(&g_audit_compared, 1);
-        if (seed != surfSeed) atomic_fetch_add(&g_audit_seed_moved, 1);
-        else if (copied) atomic_fetch_add(&g_audit_changed_wo_seed, 1);
-    }
+    if (compare) rn_seed_audit_count(seed != surfSeed, copied != 0);
     surfSeed = seed;
     const BOOL unlocked = IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess;
     surfSeedValid = readable && unlocked;
@@ -2041,14 +2036,15 @@ static void rn_commit_stats(uint64_t ticks) {
     dispatch_once(&once, ^{ mach_timebase_info(&tb); });
     os_unfair_lock_lock(&lock);
     sum += ticks; count++; if (ticks > worst) worst = ticks;
-    const long capq = atomic_exchange(&g_cap_queries, 0);
-    const long audit_compared = atomic_exchange(&g_audit_compared, 0);
-    const long audit_moved = atomic_exchange(&g_audit_seed_moved, 0);
-    const long audit_wo_seed = atomic_exchange(&g_audit_changed_wo_seed, 0);
     const uint64_t now = mach_absolute_time();
     if (!since) since = now;
     if ((now - since) * tb.numer / tb.denom > 5000000000ull) {
-        rn_log("commit: %llu command buffers in 5 s, %.2f ms each on average, %.2f ms at worst; textures alive %ld (%lu MB), made so far %ld; copies of the caller's memory %ld, gone %ld, read-only %ld, textures gone %ld; capability questions %ld; seed audit: %ld comparisons, %ld with the seed moved, %ld with the content changed and the seed still", count, (double)sum * tb.numer / tb.denom / 1e6 / count, (double)worst * tb.numer / tb.denom / 1e6, (long)g_tex_live, (unsigned long)g_tex_bytes >> 20, (long)g_tex_made, (long)g_nocopy_copied, (long)g_nocopy_gone, (long)g_nocopy_ro, (long)g_clientgone, capq, audit_compared, audit_moved, audit_wo_seed);
+        // The counters are drained here and not on every commit: the commit runs sixty times a second and the line is written every five
+        // seconds, so a drain on every commit threw away the counts of the seconds in between.
+        rn_seed_audit audit;
+        rn_seed_audit_take(&audit);
+        const long capq = atomic_exchange(&g_cap_queries, 0);
+        rn_log("commit: %llu command buffers in 5 s, %.2f ms each on average, %.2f ms at worst; textures alive %ld (%lu MB), made so far %ld; copies of the caller's memory %ld, gone %ld, read-only %ld, textures gone %ld; capability questions %ld; seed audit: %ld comparisons, %ld with the seed moved, %ld with the content changed and the seed still", count, (double)sum * tb.numer / tb.denom / 1e6 / count, (double)worst * tb.numer / tb.denom / 1e6, (long)g_tex_live, (unsigned long)g_tex_bytes >> 20, (long)g_tex_made, (long)g_nocopy_copied, (long)g_nocopy_gone, (long)g_nocopy_ro, (long)g_clientgone, capq, audit.compared, audit.seed_moved, audit.changed_wo_seed);
         sum = worst = count = 0; since = now;
         rn_sites_report();
     }

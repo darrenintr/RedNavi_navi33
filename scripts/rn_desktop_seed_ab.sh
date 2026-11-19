@@ -43,15 +43,22 @@ flips_now() {
 # The window server has to come back with the desktop of the card: the boot
 # daemon waits for the accelerator and starts it again. The user logs in
 # again, and the flips of the display start.
+#
+# The counter of the flips has to grow at the rate of a desktop that is drawn
+# (a rate of about 30 a second): the login window also draws, and a run that
+# measured the login window would not be the run of the desktop.
 wait_for_desktop() {
     i=0
     before=$(flips_now || true)
     while [ "$i" -lt 300 ]; do
         sleep 2
         after=$(flips_now || true)
-        if [ -n "${after:-}" ] && [ -n "${before:-}" ] && [ "$after" -gt "$before" ] 2>/dev/null; then
-            echo "the desktop is up: $before to $after flips"
-            return 0
+        if [ -n "${after:-}" ] && [ -n "${before:-}" ]; then
+            rate=$(( (after - before) / 2 ))
+            if [ "$rate" -ge 10 ] 2>/dev/null; then
+                echo "the desktop is up: $before to $after flips, about $rate a second"
+                return 0
+            fi
         fi
         i=$((i + 1))
         if [ "$i" -eq 15 ]; then echo "waiting for the login of the user"; fi
@@ -82,10 +89,10 @@ echo "the first run: the audit, $SECONDS_PER_RUN seconds"
 rm -f "$TRACE_A"
 restart_window_server
 wait_for_desktop || true
-sh "$HERE/scripts/rn_desktop_trace.sh" "$SECONDS_PER_RUN" "$TRACE_A" >"$OUT/run-a-trace.txt" 2>&1 || true
-cp "$OUT"/run-a-trace/*/plug.log "$OUT/plug-a.log" 2>/dev/null || true
-cp "$OUT"/run-a-trace/*/pipeline.log "$OUT/pipeline-a.log" 2>/dev/null || true
-cp "$OUT"/run-a-trace/*/flips.txt "$OUT/flips-a.txt" 2>/dev/null || true
+sh "$HERE/scripts/rn_desktop_trace.sh" "$SECONDS_PER_RUN" "$TRACE_A" "$OUT/run-a-trace" >"$OUT/run-a-trace.txt" 2>&1 || true
+cp "$OUT"/run-a-trace/plug.log "$OUT/plug-a.log" 2>/dev/null || true
+cp "$OUT"/run-a-trace/pipeline.log "$OUT/pipeline-a.log" 2>/dev/null || true
+cp "$OUT"/run-a-trace/flips.txt "$OUT/flips-a.txt" 2>/dev/null || true
 
 # The second run: the fast path. The comparison of a surface whose seed did
 # not move is skipped.
@@ -95,10 +102,10 @@ echo "the second run: the fast path, $SECONDS_PER_RUN seconds"
 rm -f "$TRACE_B"
 restart_window_server
 wait_for_desktop || true
-sh "$HERE/scripts/rn_desktop_trace.sh" "$SECONDS_PER_RUN" "$TRACE_B" >"$OUT/run-b-trace.txt" 2>&1 || true
-cp "$OUT"/run-b-trace/*/plug.log "$OUT/plug-b.log" 2>/dev/null || true
-cp "$OUT"/run-b-trace/*/pipeline.log "$OUT/pipeline-b.log" 2>/dev/null || true
-cp "$OUT"/run-b-trace/*/flips.txt "$OUT/flips-b.txt" 2>/dev/null || true
+sh "$HERE/scripts/rn_desktop_trace.sh" "$SECONDS_PER_RUN" "$TRACE_B" "$OUT/run-b-trace" >"$OUT/run-b-trace.txt" 2>&1 || true
+cp "$OUT"/run-b-trace/plug.log "$OUT/plug-b.log" 2>/dev/null || true
+cp "$OUT"/run-b-trace/pipeline.log "$OUT/pipeline-b.log" 2>/dev/null || true
+cp "$OUT"/run-b-trace/flips.txt "$OUT/flips-b.txt" 2>/dev/null || true
 
 # The plug-in is left as it was: the fast path is off until the audit says
 # that the seed can be trusted.

@@ -5,7 +5,7 @@
 # the trace would be lost there. The file has to be writable by the window server (it runs as _windowserver): the sandbox of the window server
 # lets it write under /private/tmp and under /Library/Logs/WindowServer, and nowhere else.
 #
-#   sh scripts/rn_desktop_trace.sh [seconds] [trace-file]
+#   sh scripts/rn_desktop_trace.sh [seconds] [trace-file] [directory of the run]
 #
 # The trace is only written when the window server was started with RN_PROFILE_PIPELINE=1 in its environment (launchctl setenv). Without it the
 # script still measures the rate of the flips and collects the log of the plug-in.
@@ -13,7 +13,8 @@ set -eu
 
 SECONDS_TO_RUN=${1:-30}
 TRACE_FILE=${2:-/private/tmp/rednavi-pipeline.log}
-OUT=/Users/Shared/rednavi-live/trace-$(date '+%Y%m%d-%H%M%S')
+# The directory of the run: the caller names it, so that the A/B finds the logs of the run where it put them.
+OUT=${3:-/Users/Shared/rednavi-live/trace-$(date '+%Y%m%d-%H%M%S')}
 mkdir -p "$OUT"
 
 # the flip counter of the display, once a second
@@ -36,6 +37,15 @@ LOG_PID=$!
 
 sleep "$SECONDS_TO_RUN"
 kill "$LOG_PID" 2>/dev/null || true
+# The log stream did not die on the signal when the script runs as root: the script waited for it for ever and the run never ended. The wait
+# is bounded and the last resort is the signal that cannot be refused.
+i=0
+while [ "$i" -lt 20 ]; do
+    kill -0 "$LOG_PID" 2>/dev/null || break
+    sleep 0.25
+    i=$((i + 1))
+done
+kill -9 "$LOG_PID" 2>/dev/null || true
 wait 2>/dev/null || true
 
 # the pipeline trace of the window server, if it was written
