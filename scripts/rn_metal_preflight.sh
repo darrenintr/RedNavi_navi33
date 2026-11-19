@@ -5,14 +5,15 @@ OUT=$(cd "${1:?usage: rn_metal_preflight.sh build-directory}" && pwd)
 BUNDLE=$OUT/Offscreen/RedNaviMTLDriver.bundle
 HARNESS=$OUT/mtl_init_harness
 PREFLIGHT=$OUT/metal-preflight
-INSTALLED=/Library/GPUBundles/RedNaviMTLDriver.bundle
+PRODUCTION=$OUT/RedNaviMTLDriver.bundle
 TRIAL_SCRIPT=$(dirname "$0")/rn_test_display.sh
 [ "$(/usr/bin/plutil -extract CFBundleIdentifier raw "$BUNDLE/Contents/Info.plist")" = org.rednavi.RedNaviMTLPreflight ]
 mkdir -p "$PREFLIGHT"
 rm -f "$PREFLIGHT/ready"
 LOGS=$(mktemp -d "$PREFLIGHT/run-$(date +%Y%m%d-%H%M%S).XXXXXX")
 boot=$(/usr/sbin/sysctl -n kern.bootsessionuuid)
-installed_manifest=$(/bin/sh "$TRIAL_SCRIPT" metal-manifest "$INSTALLED" 2>/dev/null) || installed_manifest=
+production_manifest=$(/bin/sh "$TRIAL_SCRIPT" metal-manifest "$PRODUCTION")
+offscreen_manifest=$(/bin/sh "$TRIAL_SCRIPT" metal-manifest "$BUNDLE")
 /usr/bin/kmutil showloaded >"$LOGS/loaded-drivers.txt" 2>&1 || true
 /usr/sbin/ioreg -rn RedNaviProbe -d1 -l -w0 | /usr/bin/grep '"navi33-vm"' >"$LOGS/vm-before.txt" || true
 export RN_METAL_COMPUTE=1
@@ -70,14 +71,15 @@ fi
 /usr/sbin/ioreg -rn RedNaviProbe -d1 -l -w0 | /usr/bin/grep '"navi33-vm"' >"$LOGS/vm-after.txt" || true
 
 if [ "$status" = 0 ] && [ -n "$boot" ]; then
-    production_manifest=$(/bin/sh "$TRIAL_SCRIPT" metal-manifest "$OUT/RedNaviMTLDriver.bundle")
-    offscreen_manifest=$(/bin/sh "$TRIAL_SCRIPT" metal-manifest "$BUNDLE")
-    if [ "$production_manifest" = "$installed_manifest" ] &&
+    # start-direct checks this manifest against the installed bundle before restarting WindowServer.
+    if [ "$production_manifest" = "$(/bin/sh "$TRIAL_SCRIPT" metal-manifest "$PRODUCTION")" ] &&
+        [ "$offscreen_manifest" = "$(/bin/sh "$TRIAL_SCRIPT" metal-manifest "$BUNDLE")" ] &&
         [ "$(printf '%s\n' "$production_manifest" | tail -n +2)" = "$(printf '%s\n' "$offscreen_manifest" | tail -n +2)" ]; then
-        printf '%s\n' "$boot" "$installed_manifest" >"$LOGS/ready"
+        printf '%s\n' "$boot" "$production_manifest" >"$LOGS/ready"
         mv "$LOGS/ready" "$PREFLIGHT/ready"
     else
-        echo 'The installed Metal bundle or the offscreen libraries differ from the paired production build.'
+        echo 'The production and offscreen bundles changed during preflight or have different libraries.'
+        status=1
     fi
 fi
 

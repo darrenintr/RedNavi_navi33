@@ -23,6 +23,27 @@ The paired `rn-air2spirv` build reads prepared AIR text with `RN_AIR_CACHE_ONLY=
 WindowServer reads the prewarmed SPIR-V cache, retains new modules in memory
 and leaves shared cache writes to the prewarm tool.
 
+## The 64-slot upstream build
+
+The upstream x86_64 library with source SHA-256
+`58f28ad3c0695f2ed89b2a237f2affd13893173fd14edea2bf4a2b4c22bc4b96`
+is paired with RedNaviMTL 0.0.21. The packaged ad-hoc-signed library has SHA-256
+`9a0821bd1cd20e67eb680b93b781407e00ed11660937557fbebfc8192cc3386d`.
+Its 64-slot result has the same exported names as the 32-slot result, so the
+plug-in checks the Mach-O UUID before calling either translation entry point.
+The library remains external. The Makefile looks for it and the translator
+tools under `/Users/Shared/rednavi-air/vk-upstream64` or in `RN_AIR_DIR`.
+
+Run `make air-text-cache` to prewarm the x86_64 CoreDisplay, SkyLight,
+QuartzCore, MPSImage and MPSCore libraries before starting WindowServer.
+The two MPS libraries cover compute pipelines requested after login.
+The target uses `air_ll_cache FILE.metallib DIR`, which prepares
+`/Users/Shared/rednavi-air-cache/ll64/<entry>.ll` and writes a `texts64`
+marker for each library. Each entry links to the text keyed by its bitcode hash.
+The prewarm tool rejects names shared by different bitcode and the plug-in
+checks the link against the bitcode it receives. The older cache and its
+readiness markers can still be used with the 32-slot plug-in.
+
 ## Where the code comes from
 
 The library is built from two parts, and both are LGPL-3.0-or-later:

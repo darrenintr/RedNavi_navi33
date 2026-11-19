@@ -230,28 +230,29 @@ endif
 RN_RADV_DYLIB ?= $(OUT)/vk/libvulkan_radeon.dylib
 # The AIR to SPIR-V translator and the tools it runs. They are built elsewhere (the translator is a component of its own under the LGPL,
 # docs/M6_AIR_TRANSLATOR_LICENCE.md) and are copied into the bundle when they are there: the window server may only map executable code under /Library/GPUBundles.
-# The translator the window server can use is the prepared one, in /Users/Shared/rednavi-air/vk-paired: the stock build in $(OUT)/vk makes the window server
-# crash, because its modules are not in the cache and the window server may not run the translator itself.
-RN_AIR_DIR ?= $(if $(wildcard /Users/Shared/rednavi-air/vk-paired/librn_air2spirv.dylib),/Users/Shared/rednavi-air/vk-paired,$(OUT)/vk)
-# The hash the translator in the bundle must have. Another build can be tried with RN_AIR_ALLOWED_HASH, but then the cache of that build must be warmed first.
-RN_AIR_PREPARED_HASH := b871502df63b64d1388bb6942563e2fb79a44c3c65705c062721a704500e4005
+# The 64-slot plug-in is paired with the upstream build. Its prepared text cache uses function names.
+RN_AIR_DIR ?= $(if $(wildcard /Users/Shared/rednavi-air/vk-upstream64/librn_air2spirv.dylib),/Users/Shared/rednavi-air/vk-upstream64,$(OUT)/vk)
+RN_AIR_PREPARED_HASH := 58f28ad3c0695f2ed89b2a237f2affd13893173fd14edea2bf4a2b4c22bc4b96
+RN_AIR_ADHOC_HASH := 9a0821bd1cd20e67eb680b93b781407e00ed11660937557fbebfc8192cc3386d
 RN_AIR_ALLOWED_HASH ?=
 RN_AIR_FILES := librn_air2spirv.dylib llvm-dis spirv-val libLLVM.dylib libSPIRV-Tools.dylib
 # The licence of the translator travels with it: the library is LGPL-3.0-or-later, and section 4 of that licence asks for the texts to be there (RedNaviMTL/licenses).
-$(MTLBUNDLE): RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c $(wildcard RedNaviMTL/*.h) RedNavi/rn_uapi.h $(wildcard RedNaviMTL/licenses/*.txt) RedNaviMTL/Info.plist $(wildcard $(RN_RADV_DYLIB))
+$(MTLBUNDLE): Makefile RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c $(wildcard RedNaviMTL/*.h) RedNavi/rn_uapi.h $(wildcard RedNaviMTL/licenses/*.txt) RedNaviMTL/Info.plist $(wildcard $(RN_RADV_DYLIB) $(addprefix $(RN_AIR_DIR)/,$(RN_AIR_FILES)))
+	@if [ -f "$(RN_AIR_DIR)/librn_air2spirv.dylib" ]; then \
+	  h=$$(/usr/bin/shasum -a 256 "$(RN_AIR_DIR)/librn_air2spirv.dylib" | cut -d' ' -f1); \
+	  case "$$h" in "$(RN_AIR_PREPARED_HASH)"|"$(RN_AIR_ADHOC_HASH)"|"$(RN_AIR_ALLOWED_HASH)") ;; \
+	    *) echo "AIR translator $$h does not match the paired 64-slot build"; exit 1;; esac; \
+	fi
 	@mkdir -p $(MTLBUNDLE)/Contents/MacOS
 	clang -bundle -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc $(MTL_TEST_FLAGS) -I/opt/local/include -Ibuild/toolchain/vulkan-headers/include -framework Foundation -framework Metal -framework IOKit RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c -framework IOSurface -framework ImageIO -framework CoreGraphics -o $(MTLBUNDLE)/Contents/MacOS/RedNaviMTLDriver
 	cp RedNaviMTL/Info.plist $(MTLBUNDLE)/Contents/Info.plist
 	@if [ "$(RN_MTL_OFFSCREEN_TEST)" = 1 ]; then plutil -replace CFBundleIdentifier -string org.rednavi.RedNaviMTLPreflight $(MTLBUNDLE)/Contents/Info.plist; fi
 	@if [ -f $(RN_RADV_DYLIB) ]; then mkdir -p $(MTLBUNDLE)/Contents/Resources/vk; cp $(RN_RADV_DYLIB) $(MTLBUNDLE)/Contents/Resources/vk/libvulkan_radeon.dylib; $(call SIGN,$(MTLBUNDLE)/Contents/Resources/vk/libvulkan_radeon.dylib); else echo "no RADV at $(RN_RADV_DYLIB): the bundle gets no ICD"; fi
-	@for f in $(RN_AIR_FILES); do if [ -f $(RN_AIR_DIR)/$$f ]; then cp $(RN_AIR_DIR)/$$f $(MTLBUNDLE)/Contents/Resources/vk/; $(call SIGN,$(MTLBUNDLE)/Contents/Resources/vk/$$f); echo "the bundle has $$f"; fi; done
-	@if [ -f $(MTLBUNDLE)/Contents/Resources/vk/librn_air2spirv.dylib ]; then \
-	  h=`/usr/bin/shasum -a 256 $(MTLBUNDLE)/Contents/Resources/vk/librn_air2spirv.dylib | cut -d' ' -f1`; \
-	  if [ "$$h" != "$(RN_AIR_PREPARED_HASH)" ] && [ "$$h" != "$(RN_AIR_ALLOWED_HASH)" ]; then \
-	    echo "the translator in the bundle is $$h and not the prepared one $(RN_AIR_PREPARED_HASH): the window server may crash with it"; exit 1; \
-	  fi; \
-	  echo "the bundle has the translator $$h"; \
-	fi
+	@mkdir -p $(MTLBUNDLE)/Contents/Resources/vk
+	@for f in $(RN_AIR_FILES); do \
+	  rm -f $(MTLBUNDLE)/Contents/Resources/vk/$$f; \
+	  if [ -f "$(RN_AIR_DIR)/$$f" ]; then cp "$(RN_AIR_DIR)/$$f" $(MTLBUNDLE)/Contents/Resources/vk/ || exit 1; $(call SIGN,$(MTLBUNDLE)/Contents/Resources/vk/$$f); echo "the bundle has $$f"; fi; \
+	done
 	@mkdir -p $(MTLBUNDLE)/Contents/Resources/licenses; cp RedNaviMTL/licenses/*.txt $(MTLBUNDLE)/Contents/Resources/licenses/; echo "the bundle has the licence of the translator"
 	xattr -cr $(MTLBUNDLE)
 	$(call SIGN,$(MTLBUNDLE))
@@ -288,19 +289,33 @@ test-metal-isolated:
 # checked on a machine where the accelerator cannot be deployed (docs/NAVI33_NATIVE_BOOT_LADDER.md, checkpoint 0.0.112).
 # The tools of the AIR translator: what a library of the system holds that the translator covers (air_batch), and the translations of a library put into the cache (air_prewarm), so that a
 # process that may not run the translator (the window server) can use them.
-$(OUT)/air_batch: tools/air_batch.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.h RedNaviMTL/metallib.h RedNaviMTL/rn_vk.h
+$(OUT)/air_batch: tools/air_batch.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.h RedNaviMTL/rn_air_cache.h RedNaviMTL/metallib.h RedNaviMTL/rn_vk.h
 	@mkdir -p $(OUT)
 	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/vulkan-headers-install/include -IRedNaviMTL tools/air_batch.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c -ldl -lpthread -o $@
 
-$(OUT)/air_translate_test: tools/air_translate_test.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.h RedNaviMTL/metallib.h RedNaviMTL/rn_vk.h
+$(OUT)/air_translate_test: tools/air_translate_test.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.h RedNaviMTL/rn_air_cache.h RedNaviMTL/metallib.h RedNaviMTL/rn_vk.h
 	@mkdir -p $(OUT)
 	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/vulkan-headers-install/include -IRedNaviMTL tools/air_translate_test.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c -ldl -lpthread -o $@
 
-$(OUT)/air_ll_cache: tools/air_ll_cache.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c RedNaviMTL/metallib.h RedNaviMTL/rn_vk.h
+$(OUT)/air_ll_cache: tools/air_ll_cache.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air_cache.h RedNaviMTL/metallib.h RedNaviMTL/rn_vk.h
 	@mkdir -p $(OUT)
 	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/vulkan-headers-install/include -IRedNaviMTL tools/air_ll_cache.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c -ldl -lpthread -o $@
 
-$(OUT)/air_prewarm: tools/air_prewarm.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.h RedNaviMTL/metallib.h RedNaviMTL/rn_vk.h
+RN_AIR_CACHE_DIR ?= /Users/Shared/rednavi-air-cache
+RN_AIR_MPS_FRAMEWORKS := /System/Library/Frameworks/MetalPerformanceShaders.framework/Versions/A/Frameworks
+RN_AIR_DESKTOP_LIBRARIES := /System/Library/Frameworks/CoreDisplay.framework/Resources/default.metallib \
+	/System/Library/PrivateFrameworks/SkyLight.framework/Resources/SkyLightShaders.air64.metallib \
+	/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib \
+	$(RN_AIR_MPS_FRAMEWORKS)/MPSImage.framework/Resources/default.metallib \
+	$(RN_AIR_MPS_FRAMEWORKS)/MPSCore.framework/Resources/default.metallib
+
+.PHONY: air-text-cache
+air-text-cache: $(OUT)/air_ll_cache
+	@set -e; for file in $(RN_AIR_DESKTOP_LIBRARIES); do \
+	  AIR_SLICE=0 "$<" "$$file" "$(RN_AIR_DIR)" "$(RN_AIR_CACHE_DIR)"; \
+	done
+
+$(OUT)/air_prewarm: tools/air_prewarm.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.h RedNaviMTL/rn_air_cache.h RedNaviMTL/metallib.h RedNaviMTL/rn_vk.h
 	@mkdir -p $(OUT)
 	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/vulkan-headers-install/include -IRedNaviMTL tools/air_prewarm.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c -ldl -lpthread -o $@
 

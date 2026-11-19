@@ -1,6 +1,8 @@
 #include "rn_air.h"
+#include "rn_air_cache.h"
 #include "rn_vk.h"
 #include <dlfcn.h>
+#include <mach-o/loader.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -29,6 +31,7 @@ static translate_stage_fn g_translate;
 typedef int (*translate_fc_fn)(unsigned, const void *, size_t, const char *, const rn_air_const *, unsigned, rn_air_kernel_info *, uint32_t **, size_t *, char *, size_t);
 static translate_fc_fn g_translate_fc;
 static free_fn g_free;
+static char g_ll_dir[1200];
 
 static int tools_ok(const char *dir);
 static const char *cache_dir(void);
@@ -44,6 +47,27 @@ static const char *air_dir(const char *dir) {
     const char *d = getenv("RN_AIR_TRANSLATOR_DIR");
     if (d && *d) return d;
     return dir ? dir : rn_vk_dir();
+}
+
+// This upstream build has a 64-slot result but exports the same symbols as older builds.
+// The UUID survives code signing, so an old bundle or a directory override fails before any call.
+static int translator_matches_abi(void *translate) {
+    static const uint8_t uuid[] = {
+        0xb4, 0x27, 0xea, 0x8d, 0xab, 0xc4, 0x32, 0xfe, 0x83, 0x59, 0xa6, 0x2e, 0xa6, 0x58, 0x99, 0x38,
+    };
+    Dl_info image;
+    if (!dladdr(translate, &image)) return 0;
+    const struct mach_header_64 *header = image.dli_fbase;
+    if (header->magic != MH_MAGIC_64) return 0;
+    const unsigned char *command = (const unsigned char *)(header + 1);
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)command;
+        if (lc->cmd == LC_UUID && lc->cmdsize == sizeof(struct uuid_command)) {
+            return memcmp(((const struct uuid_command *)lc)->uuid, uuid, sizeof(uuid)) == 0;
+        }
+        command += lc->cmdsize;
+    }
+    return 0;
 }
 
 static int load_translator(const char *dir, char *err, size_t errlen) {
@@ -63,6 +87,13 @@ static int load_translator(const char *dir, char *err, size_t errlen) {
     }
     void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!lib) { snprintf(err, errlen, "no AIR translator: %s", dlerror()); return 1; }
+    void *translate = dlsym(lib, "rn_air_translate_stage");
+    free_fn release = (free_fn)dlsym(lib, "rn_air_free");
+    if (!translate || !release || !translator_matches_abi(translate)) {
+        snprintf(err, errlen, "%.150s does not match the 64-slot AIR translator ABI", path);
+        dlclose(lib);
+        return 1;
+    }
     if (cache_only) {
         if (!dlsym(lib, "rn_air_cache_only_supported")) {
             snprintf(err, errlen, "the AIR translator does not support cached-text-only input");
@@ -81,23 +112,24 @@ static int load_translator(const char *dir, char *err, size_t errlen) {
         }
         if (!tools_ok(dir)) setenv("METAL2VULKAN_NO_VALIDATE", "1", 0);
     }
-    translate_stage_fn translate = (translate_stage_fn)dlsym(lib, "rn_air_translate_stage");
-    free_fn release = (free_fn)dlsym(lib, "rn_air_free");
-    if (!translate || !release) {
-        snprintf(err, errlen, "%s does not export rn_air_translate_stage and rn_air_free", path);
-        dlclose(lib);
-        return 1;
-    }
     // Set translator options before publishing the entry points to other
     // threads. Every translation uses ordinary stage-local descriptors.
     setenv("NVMTL_NO_BINDLESS_ALL", "1", 1);
-    const char *cdir = cache_dir();
-    if (cdir && !getenv("RN_AIR_LL_DIR")) {
-        char ll_dir[1200];
-        snprintf(ll_dir, sizeof(ll_dir), "%s/ll", cdir);
-        setenv("RN_AIR_LL_DIR", ll_dir, 0);
+    if (cache_only) {
+        const char *cdir = cache_dir();
+        if (cdir && !getenv("RN_AIR_LL_DIR")) {
+            char ll_dir[1200];
+            snprintf(ll_dir, sizeof(ll_dir), "%s/" RN_AIR_LL_SUBDIR, cdir);
+            setenv("RN_AIR_LL_DIR", ll_dir, 0);
+        }
+        const char *ll_dir = getenv("RN_AIR_LL_DIR");
+        if (ll_dir && strlcpy(g_ll_dir, ll_dir, sizeof(g_ll_dir)) >= sizeof(g_ll_dir)) {
+            snprintf(err, errlen, "the AIR text cache path is too long");
+            dlclose(lib);
+            return 1;
+        }
     }
-    g_translate = translate;
+    g_translate = (translate_stage_fn)translate;
     g_translate_fc = (translate_fc_fn)dlsym(lib, "rn_air_translate_stage_fc");
     g_free = release;
     return 0;
@@ -147,11 +179,6 @@ typedef struct { uint32_t magic; uint32_t info_size; uint64_t spirv_bytes; uint6
 
 // The shared cache of the translations. The window server is the process that needs it the most, and it runs as _windowserver: its home is /var/empty, which it cannot write, and its
 // sandbox lets it exec only loginwindow and LockScreen, so it can never run llvm-dis. The translations are therefore made by another process and read from here.
-#define RN_AIR_SHARED_CACHE "/Users/Shared/rednavi-air-cache"
-#define RN_AIR_CACHE_READY "/Users/Shared/rednavi-air-cache/ready"
-
-static uint64_t fnv(uint64_t h, const void *p, size_t n) { const uint8_t *b = p; for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ull; return h; }
-
 static const char *cache_dir(void) {
     static char dir[1024];
     static int state;                              // 0 not tried, 1 usable, -1 not
@@ -207,13 +234,27 @@ static int cache_ready(void) {
     while (fgets(line, sizeof(line), f)) {
         for (unsigned i = 0; i < sizeof(RN_AIR_NEEDED) / sizeof(RN_AIR_NEEDED[0]); i++) {
             char want[1024];
-            snprintf(want, sizeof(want), "%s texts ", RN_AIR_NEEDED[i]);
+            snprintf(want, sizeof(want), "%s " RN_AIR_LL_MARKER " ", RN_AIR_NEEDED[i]);
             if (!strncmp(line, want, strlen(want))) have |= 1u << i;
         }
     }
     fclose(f);
     const unsigned all = (1u << (sizeof(RN_AIR_NEEDED) / sizeof(RN_AIR_NEEDED[0]))) - 1;
     return have == all;
+}
+
+// The translator opens <entry>.ll. Check that the entry aliases the cache object
+// for the input bitcode so a different library cannot use it by sharing a function name.
+static int prepared_text_matches(const char *entry, const void *bitcode, size_t bytes) {
+    if (!*g_ll_dir || !rn_air_cache_entry_name_ok(entry)) return 0;
+    char named[1600], object[1600];
+    const uint64_t hash = rn_air_hash(RN_AIR_HASH_SEED, bitcode, bytes);
+    if (snprintf(named, sizeof(named), "%s/%s.ll", g_ll_dir, entry) >= (int)sizeof(named) ||
+        snprintf(object, sizeof(object), "%s/" RN_AIR_LL_OBJECTS "/%016llx.ll",
+                 g_ll_dir, (unsigned long long)hash) >= (int)sizeof(object)) return 0;
+    struct stat n, o;
+    return lstat(named, &n) == 0 && lstat(object, &o) == 0 && S_ISREG(n.st_mode) &&
+           n.st_dev == o.st_dev && n.st_ino == o.st_ino;
 }
 
 static uint64_t lib_stamp;
@@ -226,10 +267,10 @@ static uint64_t translator_stamp(const char *dir) {
     snprintf(path, sizeof(path), "%s/librn_air2spirv.dylib", air_dir(dir));
     FILE *f = fopen(path, "rb");
     if (!f) return 1;
-    uint64_t h = 14695981039346656037ull;
+    uint64_t h = RN_AIR_HASH_SEED;
     uint8_t buf[65536];
     size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) h = fnv(h, buf, n);
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) h = rn_air_hash(h, buf, n);
     fclose(f);
     return h ? h : 1;
 }
@@ -239,18 +280,18 @@ static uint64_t cache_key(const char *dir, int stage, const void *bitcode, size_
     if (!lib_stamp) lib_stamp = translator_stamp(dir);
     const uint64_t stamp = lib_stamp;
     pthread_mutex_unlock(&g_stamp_mu);
-    uint64_t h = 14695981039346656037ull;
-    h = fnv(h, &stamp, sizeof(stamp));
+    uint64_t h = RN_AIR_HASH_SEED;
+    h = rn_air_hash(h, &stamp, sizeof(stamp));
     const uint64_t heap = RN_AIR_NO_BINDLESS_ALL;    // the mode of the translator is in the key: the modules of the two modes are not the same modules
-    h = fnv(h, &heap, sizeof(heap));
-    h = fnv(h, &stage, sizeof(stage));
-    h = fnv(h, entry, strlen(entry) + 1);
-    h = fnv(h, bitcode, bytes);
+    h = rn_air_hash(h, &heap, sizeof(heap));
+    h = rn_air_hash(h, &stage, sizeof(stage));
+    h = rn_air_hash(h, entry, strlen(entry) + 1);
+    h = rn_air_hash(h, bitcode, bytes);
     for (unsigned i = 0; i < nconsts; i++) {
-        h = fnv(h, &consts[i].index, sizeof(int32_t));
-        if (consts[i].name) h = fnv(h, consts[i].name, strlen(consts[i].name) + 1);
-        h = fnv(h, &consts[i].size, sizeof(uint32_t));
-        h = fnv(h, consts[i].data, consts[i].size);
+        h = rn_air_hash(h, &consts[i].index, sizeof(int32_t));
+        if (consts[i].name) h = rn_air_hash(h, consts[i].name, strlen(consts[i].name) + 1);
+        h = rn_air_hash(h, &consts[i].size, sizeof(uint32_t));
+        h = rn_air_hash(h, consts[i].data, consts[i].size);
     }
     return h;
 }
@@ -371,7 +412,8 @@ static int cache_load(const char *cdir, uint64_t key, rn_air_kernel_info *info, 
     uint32_t *buf = NULL;
     if (read(fd, &h, sizeof(h)) == (ssize_t)sizeof(h) && h.magic == RN_CACHE_MAGIC && h.key == key && h.info_size == sizeof(*info) && h.spirv_bytes && h.spirv_bytes < (64u << 20) && !(h.spirv_bytes & 3)) {
         buf = malloc(h.spirv_bytes);
-        if (buf && read(fd, info, sizeof(*info)) == (ssize_t)sizeof(*info) && read(fd, buf, h.spirv_bytes) == (ssize_t)h.spirv_bytes && buf[0] == 0x07230203u) ok = 1;
+        if (buf && read(fd, info, sizeof(*info)) == (ssize_t)sizeof(*info) && info->binding_count <= RN_AIR_MAX_BINDINGS &&
+            read(fd, buf, h.spirv_bytes) == (ssize_t)h.spirv_bytes && buf[0] == 0x07230203u) ok = 1;
     }
     close(fd);
     if (!ok || !remember(buf)) { free(buf); return 0; }
@@ -436,9 +478,12 @@ int rn_air_available(const char *dir) {
                 // a verdict on the modules it makes, and refusing them would refuse every shader of the compositor: the validator is turned off and the Vulkan driver that runs the
                 // module still checks it.
                 setenv("METAL2VULKAN_NO_VALIDATE", "1", 0);
-                if (cache_ready()) state = 1;
+                if (cache_ready()) {
+                    rn_log("64-slot AIR translator ready with prepared text cache");
+                    state = 1;
+                } else rn_log("64-slot AIR translator needs the prepared text cache");
             }
-        }
+        } else rn_log("AIR translator unavailable: %s", err);
     }
     pthread_mutex_unlock(&mu);
     return state == 1;
@@ -471,9 +516,21 @@ int rn_air_translate_stage_fc(const char *dir, int stage, const void *bitcode, s
             return 0;
         }
     }
+    if (cache_only_process() && !prepared_text_matches(entry, bitcode, bytes)) {
+        snprintf(err, errlen, "no prepared AIR text for %s and its bitcode", entry);
+        if (flight) pthread_mutex_unlock(flight);
+        return 1;
+    }
     log_compositor_specialization(entry, consts, nconsts);
-    const int rc = nconsts ? g_translate_fc((unsigned)stage, bitcode, bytes, entry, consts, nconsts, info, spirv, spirv_bytes, err, errlen)
-                           : g_translate((unsigned)stage, bitcode, bytes, entry, info, spirv, spirv_bytes, err, errlen);
+    int rc = nconsts ? g_translate_fc((unsigned)stage, bitcode, bytes, entry, consts, nconsts, info, spirv, spirv_bytes, err, errlen)
+                    : g_translate((unsigned)stage, bitcode, bytes, entry, info, spirv, spirv_bytes, err, errlen);
+    if (!rc && info->binding_count > RN_AIR_MAX_BINDINGS) {
+        snprintf(err, errlen, "%s reports %u AIR bindings (capacity %u)", entry, info->binding_count, RN_AIR_MAX_BINDINGS);
+        g_free(*spirv, *spirv_bytes);
+        *spirv = NULL;
+        *spirv_bytes = 0;
+        rc = 1;
+    }
     if (!rc) {
         if (use_memory_cache) memory_cache_store(key, info, *spirv, *spirv_bytes);
         if (cdir && !cache_only_process()) cache_store(cdir, key, info, *spirv, *spirv_bytes);

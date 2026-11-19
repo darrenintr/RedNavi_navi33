@@ -3141,8 +3141,8 @@ static unsigned rn_fc_array(NSArray<NSDictionary *> *fcs, rn_air_const *out, uns
 //
 // stage: 0 for a kernel or a vertex function, 1 for a fragment function. The reason of the refusal, or nil when the module reads nothing the plug-in does not bind.
 static NSString *rn_descriptors_ok(unsigned stage, const uint32_t *spv, size_t bytes, const rn_vk_binding *binds, unsigned n) {
-    rn_air_descriptor d[64];
-    const unsigned nd = rn_air_spirv_descriptors(spv, bytes, d, 64);
+    rn_air_descriptor d[RN_VK_MAX_BINDINGS];
+    const unsigned nd = rn_air_spirv_descriptors(spv, bytes, d, RN_VK_MAX_BINDINGS);
     if (nd == (unsigned)-1) return @"has more descriptors than this plug-in can look at";
     for (unsigned i = 0; i < nd; i++) {
         const unsigned set = d[i].set, binding = d[i].binding;
@@ -3158,6 +3158,8 @@ static NSString *rn_descriptors_ok(unsigned stage, const uint32_t *spv, size_t b
     }
     return nil;
 }
+
+_Static_assert(RN_AIR_MAX_BINDINGS <= RN_VK_MAX_BINDINGS, "The Vulkan path must hold every AIR binding");
 
 // A compute pipeline state from a function of a library: the function's bitcode goes to the translator (rn_air.h), the SPIR-V to RADV.
 static id rn_pso_from_function(id<MTLDevice> dev, id fobj, NSError **error) {
@@ -3181,7 +3183,7 @@ static id rn_pso_from_function(id<MTLDevice> dev, id fobj, NSError **error) {
         } else {
             rn_vk_binding binds[RN_VK_MAX_BINDINGS];
             rn_vk_sampler_desc sds[RN_VK_MAX_BINDINGS];
-            unsigned n = info.binding_count < RN_VK_MAX_BINDINGS ? info.binding_count : RN_VK_MAX_BINDINGS;
+            unsigned n = info.binding_count;
             for (unsigned i = 0; i < n; i++) {
                 const rn_air_binding *ab = &info.bindings[i];
                 binds[i] = (rn_vk_binding){ab->binding, ab->writable, ab->kind, NULL};
@@ -3269,7 +3271,7 @@ static id rn_render_pso_from_descriptor(id<MTLDevice> dev, MTLRenderPipelineDesc
             NSString *f = [NSString stringWithFormat:@"%s/%02u_%s_%s.spv", getenv("RN_DUMP_SPV"), spvSeq++, s ? "frag" : "vert", fn[s]->name.UTF8String];
             [p->spv[s] writeToFile:f atomically:NO];
         }
-        unsigned n = info.binding_count < RN_VK_MAX_BINDINGS ? info.binding_count : RN_VK_MAX_BINDINGS;
+        unsigned n = info.binding_count;
         p->n[s] = n;
         for (unsigned i = 0; i < n; i++) {
             const rn_air_binding *ab = &info.bindings[i];

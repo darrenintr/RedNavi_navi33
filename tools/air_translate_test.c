@@ -13,6 +13,8 @@
 
 #define MAX_CONSTS 16
 
+void rn_log(const char *fmt, ...) { (void)fmt; }
+
 static int hex_value(int c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
