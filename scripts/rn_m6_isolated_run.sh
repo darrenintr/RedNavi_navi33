@@ -36,6 +36,10 @@ export RN_PROFILE_PIPELINE=1
 export RN_BRIDGE_TRACE_SYNC=1
 export RN_MTL_TRACE_SURFACE=1
 export RN_VK_DIR="$BUNDLE/Contents/Resources/vk"
+# The gate of the plug-in lets a process in when its name is in /Users/Shared/rednavi-on or when RN_METAL_COMPUTE is set. On a machine that is
+# set up for the desktop on the card, that file names the window server alone, so the test processes need this switch to be let in at all.
+# The preflight sets it for the same reason.
+export RN_METAL_COMPUTE=1
 
 snapshot() {
     /usr/sbin/ioreg -rn RedNaviProbe -d1 -l -w0 2>/dev/null \
