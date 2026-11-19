@@ -31,6 +31,7 @@
 #include <stdlib.h>
 #include <time.h>
 #include "rn_vk.h"
+#include "rn_hang.h"
 #include "rn_surface_rows.h"
 #include "rn_surface_seed.h"
 #include "rn_air.h"
@@ -71,6 +72,8 @@ static _Atomic long g_cap_queries;   // the capability questions of the composit
 static _Atomic long g_audit_compared, g_audit_seed_moved, g_audit_changed_wo_seed;   // the audit of the seed of the surfaces: does the seed move when the content moves?
 static _Atomic long g_tex_live, g_tex_made; static _Atomic unsigned long g_tex_bytes;      // live textures and their bytes (the host copy and the image each take that much), for the log
 static _Atomic long g_nocopy_copied, g_nocopy_gone, g_nocopy_ro, g_clientgone;   // the copies of the caller's memory that were made, the ones that were not (the memory was gone), and the ones that could not be written back
+
+static rn_hang *g_hang;                            // the recorder of a hang, one per process
 
 // Is the memory of the caller still there? A buffer or a texture made over the caller's memory keeps a pointer to it, and the caller may free it before the object is gone: the
 // window server's compositor does that with the client storage of an image, and the copy of that memory took the window server down on the RX 7800 XT (a SIGSEGV and a SIGBUS in
@@ -1482,6 +1485,7 @@ static RNFenceOp *rn_fence_op(id<MTLDevice> device, id<MTLFence> fence, BOOL wai
 - (void)runRenderPass:(RNRenderPass *)rp;
 - (void)fail:(NSString *)why;
 - (BOOL)commitBodyWithFrame:(NSSet *)frame;
+- (BOOL)rn_commit_body:(NSSet *)frame;
 - (void)publishScheduled;
 - (void)publishCompletion;
 - (NSSet *)noCopyBuffersUsedFrom:(NSUInteger)index;
@@ -1587,6 +1591,112 @@ static RNFenceOp *rn_fence_op(id<MTLDevice> device, id<MTLFence> fence, BOOL wai
 @end
 @implementation RNBlit
 @end
+
+// ---------------------------------------------------------------------------------------------------------------------------------------- the file of a hang
+// The GPU of 2026-11-19 stopped in the middle of a frame and the state of the card died with the reboot, so the state of a hang has to be written down at the
+// moment the wait gives up. The recorder of the hang (RedNaviMTL/rn_hang.c) keeps the memory and writes the file; the Metal layer fills it in.
+
+// The description of a command buffer for the file that is written when the GPU stops: the passes, their targets and the draws.
+static void rn_describe_records(void *ctx, void *records, FILE *out) {
+    (void)ctx;
+    NSMutableArray *recs = (__bridge NSMutableArray *)records;
+    if (!recs) { fprintf(out, "no records\n"); return; }
+    for (id rec in recs) {
+        if ([rec isKindOfClass:[RNRenderPass class]]) {
+            RNRenderPass *rp = rec;
+            fprintf(out, "pass with %u draws\n", (unsigned)rp->draws.count);
+            for (unsigned i = 0; i < rp->nt; i++) {
+                RedNaviMTLTexture *t = rp->tex[i];
+                if (!t) { fprintf(out, "  target %u: none\n", i); continue; }
+                fprintf(out, "  target %u: %lux%lu format %lu%s\n", i, (unsigned long)t->w, (unsigned long)t->h,
+                        (unsigned long)t->pf, t->surf ? " (IOSurface)" : "");
+            }
+            for (RNDraw *dw in rp->draws)
+                fprintf(out, "  draw: %s / %s, %u vertices x %u instances\n",
+                        dw->pso && dw->pso->names[0] ? [dw->pso->names[0] UTF8String] : "-",
+                        dw->pso && dw->pso->names[1] ? [dw->pso->names[1] UTF8String] : "-",
+                        dw->vertexCount, dw->instanceCount);
+        } else if ([rec isKindOfClass:[RNBlit class]]) fprintf(out, "blit\n");
+        else if ([rec isKindOfClass:[RNDispatch class]]) fprintf(out, "compute dispatch\n");
+    }
+}
+
+// The digest of a command buffer: the names of the pipelines it draws with. It is kept for the last submissions, so that the file of a hang
+// shows what the command buffers around it did.
+static void rn_digest_records(id records, char *out, size_t len) {
+    out[0] = 0;
+    size_t used = 0;
+    for (id rec in records) {
+        if (![rec isKindOfClass:[RNRenderPass class]]) continue;
+        RNRenderPass *rp = rec;
+        for (RNDraw *dw in rp->draws) {
+            const char *v = dw->pso && dw->pso->names[0] ? [dw->pso->names[0] UTF8String] : "-";
+            const char *f = dw->pso && dw->pso->names[1] ? [dw->pso->names[1] UTF8String] : "-";
+            const int n = snprintf(out + used, len - used, "%s%s/%s", used ? " " : "", v, f);
+            if (n < 0 || (size_t)n >= len - used) { out[len - 1] = 0; return; }
+            used += (size_t)n;
+        }
+    }
+}
+
+// The state of the card, read out of the IORegistry of the probe: the latches of the hub, of the graphics queue and the counters of the
+// driver. The probe publishes them as dictionaries of numbers, and they die with the machine, so they are read at the moment the wait gives up.
+static void rn_hang_read_state(rn_hang *h) {
+    io_service_t probe = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RedNaviProbe"));
+    if (!probe) { rn_hang_state(h, "probe", "not found"); return; }
+    // The names of the properties that the probe publishes (RedNavi/kern_probe.cpp): the latches of the two memory hubs, the state of the
+    // graphics queue, the counters of the queues that stopped and the state of the virtual memory.
+    static const char *const props[] = {"navi33-mmhub-vm", "navi33-gfx-queue", "navi33-queue-stall", "navi33-vm"};
+    for (unsigned i = 0; i < sizeof(props) / sizeof(props[0]); i++) {
+        CFStringRef key = CFStringCreateWithCString(kCFAllocatorDefault, props[i], kCFStringEncodingUTF8);
+        if (!key) { rn_hang_state(h, props[i], "not published"); continue; }
+        CFTypeRef value = IORegistryEntryCreateCFProperty(probe, key, kCFAllocatorDefault, 0);
+        CFRelease(key);
+        if (!value) { rn_hang_state(h, props[i], "not published"); continue; }
+        if (CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+            CFIndex count = CFDictionaryGetCount((CFDictionaryRef)value);
+            if (count > 64) count = 64;                 // the arrays below hold 64 entries: a bigger dictionary would write over them
+            const void *keys[64], *values[64];
+            CFDictionaryGetKeysAndValues((CFDictionaryRef)value, keys, values);
+            for (CFIndex k = 0; k < count; k++) {
+                char name[96], text[96], line[192];
+                if (CFGetTypeID(keys[k]) != CFStringGetTypeID()) continue;
+                if (!CFStringGetCString((CFStringRef)keys[k], name, sizeof(name), kCFStringEncodingUTF8)) continue;
+                if (CFGetTypeID(values[k]) == CFNumberGetTypeID()) {
+                    int64_t number = 0;
+                    if (CFNumberGetValue((CFNumberRef)values[k], kCFNumberSInt64Type, &number))
+                        snprintf(text, sizeof(text), "0x%llx", (unsigned long long)number);
+                    else
+                        snprintf(text, sizeof(text), "?");
+                } else {
+                    snprintf(text, sizeof(text), "?");
+                }
+                snprintf(line, sizeof(line), "%s.%s", props[i], name);
+                rn_hang_state(h, line, text);
+            }
+        } else if (CFGetTypeID(value) == CFStringGetTypeID()) {
+            char text[96];
+            if (CFStringGetCString((CFStringRef)value, text, sizeof(text), kCFStringEncodingUTF8))
+                rn_hang_state(h, props[i], text);
+            else
+                rn_hang_state(h, props[i], "?");
+        } else {
+            rn_hang_state(h, props[i], "not a dictionary");
+        }
+        CFRelease(value);
+    }
+    IOObjectRelease(probe);
+}
+
+// What the plug-in does when the GPU stops: it writes down what the command buffer was doing and what the card said about it.
+static void rn_hang_report(void *ctx, const char *path, uint64_t serial, int wait_result, int recovered) {
+    (void)ctx;
+    if (!g_hang) return;
+    rn_hang_clear_state(g_hang);
+    rn_hang_read_state(g_hang);
+    const char *file = rn_hang_dump(g_hang, "/private/tmp", serial, path, wait_result, recovered, rn_describe_records, NULL);
+    rn_log("the GPU stopped: %s", file ? file : "the file could not be written");
+}
 
 static NSString *rn_run_blit(RNBlit *b) {
     switch (b->kind) {
@@ -2499,6 +2609,19 @@ static RedNaviMTLTexture *rn_attachment_view(id<MTLTexture> texture, NSUInteger 
     }
 }
 - (BOOL)commitBodyWithFrame:(NSSet *)frame {
+    // The recorder holds the records of the command buffer that is in flight: they are alive while the commit waits for the GPU, so the
+    // description of the command buffer that hung can be written at the moment the wait gives up.
+    rn_hang_set_current(g_hang, (__bridge void *)self->records);
+    // The digest of the command buffer is written before the body runs: the body is where the wait for the GPU happens, and the file of the
+    // hang is written while that wait gives up. A digest written after the body came back would be missing from the file.
+    char digest[RN_HANG_TEXT];
+    rn_digest_records(self->records, digest, sizeof(digest));
+    rn_hang_submit(g_hang, digest);
+    const BOOL ok = [self rn_commit_body:frame];
+    rn_hang_clear_current(g_hang);
+    return ok;
+}
+- (BOOL)rn_commit_body:(NSSet *)frame {
     const BOOL profile = getenv("RN_PROFILE_COMPOSITOR") != NULL;
     const uint64_t start = profile ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
     if (getenv("RN_LOG_BUFFERS")) rn_log("commit: command buffer %p, %lu records, thread %p", self, (unsigned long)records.count, (void *)pthread_self());
@@ -3238,6 +3361,11 @@ typedef uintptr_t (*imp_fn_err1)(id, SEL, id);
 typedef uintptr_t (*rn_imp_bytes)(id, SEL, const void *, NSUInteger, NSUInteger);
 
 void rn_compute_install(Class k, Class sup) {
+    // The recorder of a hang: one per process, made here, so that the path of a frame never allocates.
+    if (!g_hang) {
+        g_hang = rn_hang_create();
+        rn_vk_set_hang_reporter(rn_hang_report, NULL);
+    }
     {
         const char *classes[] = {"RedNaviMTLBuffer", "RedNaviMTLTexture", "RedNaviMTLSamplerState", "RedNaviMTLComputePipelineState", "RedNaviMTLRenderPipelineState", "RedNaviMTLComputeCommandEncoder",
                                  "RedNaviMTLRenderCommandEncoder", "RedNaviMTLBlitCommandEncoder", "RedNaviMTLCommandBuffer", "RedNaviMTLCommandQueue", "RedNaviMTLFunction", "RedNaviMTLLibrary",

@@ -200,6 +200,9 @@ int rn_vk_render_batch_retire(rn_vk_render_batch *batch);
 // Thread-local observer of successful queue acceptance, called under submitLock.
 typedef struct { void (*accepted)(void *); void *context; } rn_vk_submit_observer;
 rn_vk_submit_observer rn_vk_observe_submits(rn_vk_submit_observer observer);
+// Called when the plug-in gives up waiting for the GPU: the caller writes down what the command buffer was doing and what the card said.
+typedef void (*rn_vk_hang_reporter)(void *ctx, const char *path, uint64_t serial, int wait_result, int recovered);
+void rn_vk_set_hang_reporter(rn_vk_hang_reporter reporter, void *ctx);
 int rn_vk_device_failed(rn_vk *vk);
 int rn_vk_device_quarantined(rn_vk *vk);
 int rn_vk_render_batch_finish(rn_vk_render_batch *batch);

@@ -1494,6 +1494,15 @@ static VkResult submit_command(rn_vk *vk, const char *path, VkCommandBuffer cb,
 static const uint64_t submit_timeout_ns = 8000000000ull;
 static const uint64_t recovery_timeout_ns = 1000000000ull;
 
+// The plug-in writes down what the GPU was doing when it stopped: the recorder of the Metal layer, set by rn_vk_set_hang_reporter.
+static rn_vk_hang_reporter g_hang_reporter;
+static void *g_hang_ctx;
+
+void rn_vk_set_hang_reporter(rn_vk_hang_reporter reporter, void *ctx) {
+    g_hang_reporter = reporter;
+    g_hang_ctx = ctx;
+}
+
 // Called with submitLock held. Recover the specific fence with another
 // bounded wait. QueueWaitIdle has no deadline and can wedge the caller.
 static int resolve_fence_wait(rn_vk *vk, const char *path, VkFence fence, uint64_t serial,
@@ -1512,6 +1521,9 @@ static int resolve_fence_wait(rn_vk *vk, const char *path, VkFence fence, uint64
                 vk->submitted - vk->completed);
         }
         if (!*executed) {
+            // The GPU has stopped. The caller writes down what the command buffer was doing and what the card says about it, before the
+            // device is marked as failed: after that the plug-in answers everything with "RADV is not available" and the reason is gone.
+            if (g_hang_reporter) g_hang_reporter(g_hang_ctx, path, serial, (int)wait, (int)recovered);
             vk->deviceFailed = 1;
             if (recovered != VK_ERROR_DEVICE_LOST) {
                 vk->quarantined = 1;
