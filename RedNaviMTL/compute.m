@@ -31,6 +31,7 @@
 #include <stdlib.h>
 #include <time.h>
 #include "rn_vk.h"
+#include "rn_surface_rows.h"
 #include "rn_air.h"
 #include "metallib.h"
 #include "../RedNavi/rn_uapi.h"
@@ -394,33 +395,36 @@ static BOOL rn_texture_region_fits(MTLOrigin o, MTLSize n, MTLSize extent) {
 
 // Compare pixels rather than addresses. Client-storage arenas can reuse the
 // same address for newer content, and row padding is outside the image.
-static BOOL rn_copy_texture_rows(uint8_t *dst, size_t dstPitch, const uint8_t *src, size_t srcPitch, size_t row, size_t rows, BOOL compare) {
-    if (srcPitch == row && dstPitch == row) {
-        const size_t bytes = row * rows;
-        if (compare && memcmp(dst, src, bytes) == 0) return NO;
-        memcpy(dst, src, bytes);
-        return YES;
+static size_t rn_copy_surface_pixels(uint8_t *dst, size_t dstPitch, const uint8_t *src, size_t srcPitch,
+                                     size_t row, size_t rows, BOOL compare, const char *path, BOOL writeback) {
+    const uint64_t start = rn_profile_start();
+    size_t stripes = 1;
+    if (row * rows >= (16u << 20) && rows >= 4 && !getenv("RN_VK_SERIAL_SURFACE_COPY")) stripes = 4;
+    if (!start && stripes == 1) return rn_copy_texture_rows(dst, dstPitch, src, srcPitch, row, rows, compare, NULL);
+    // Disjoint stripe results, read only after dispatch_apply joins.
+    struct { size_t copied; rn_row_times times; } parts[4] = {0}, *part = parts;
+    void (^copy)(size_t) = ^(size_t i) {
+        size_t first = rows * i / stripes;
+        size_t count = rows * (i + 1) / stripes - first;
+        part[i].copied = rn_copy_texture_rows(dst + first * dstPitch, dstPitch, src + first * srcPitch,
+            srcPitch, row, count, compare, start ? &part[i].times : NULL);
+    };
+    if (stripes == 1) copy(0);
+    else dispatch_apply(stripes, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), copy);
+    size_t copied = 0;
+    rn_row_times total = {0};
+    for (size_t i = 0; i < stripes; i++) {
+        copied += parts[i].copied;
+        total.compare_ns += parts[i].times.compare_ns;
+        total.copy_ns += parts[i].times.copy_ns;
     }
-    BOOL changed = NO;
-    for (size_t y = 0; y < rows; y++) {
-        if (compare && memcmp(dst + y * dstPitch, src + y * srcPitch, row) == 0) continue;
-        memcpy(dst + y * dstPitch, src + y * srcPitch, row);
-        changed = YES;
+    if (start) {
+        uint64_t elapsed = rn_profile_now() - start;
+        if (compare) rn_profile_emit("compare", path, total.compare_ns, row * rows, 0, -1);
+        rn_profile_emit(writeback ? "writeback" : "mirror_copy", path, total.copy_ns, copied, 0, -1);
+        rn_profile_emit("surface_wall", path, elapsed, row * rows, 0, -1);
     }
-    return changed;
-}
-
-static BOOL rn_copy_surface_pixels(uint8_t *dst, size_t dstPitch, const uint8_t *src, size_t srcPitch, size_t row, size_t rows, BOOL compare) {
-    if (row * rows < (16u << 20) || rows < 4 || getenv("RN_VK_SERIAL_SURFACE_COPY"))
-        return rn_copy_texture_rows(dst, dstPitch, src, srcPitch, row, rows, compare);
-    __block atomic_uint changed = 0;
-    dispatch_apply(4, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t stripe) {
-        const size_t first = rows * stripe / 4;
-        const size_t count = rows * (stripe + 1) / 4 - first;
-        if (rn_copy_texture_rows(dst + first * dstPitch, dstPitch, src + first * srcPitch, srcPitch, row, count, compare))
-            atomic_store_explicit(&changed, 1, memory_order_relaxed);
-    });
-    return changed != 0;
+    return copied;
 }
 
 @implementation RedNaviMTLTexture
@@ -480,12 +484,19 @@ static BOOL rn_copy_surface_pixels(uint8_t *dst, size_t dstPitch, const uint8_t 
 - (BOOL)syncFromSurface {
     if (parent) return [parent syncFromSurface];
     if (!surf) return YES;
-    if (!rn_vk_image_ensure_staging(rn_vk_shared(), img)) return NO;
+    uint64_t start = rn_profile_start();
+    if (!rn_vk_image_ensure_staging(rn_vk_shared(), img)) {
+        rn_profile_end("import", "no_staging", start, 0, -1);
+        return NO;
+    }
     // The seed is used for DCN handoff. Pixel comparison also covers writers
     // that update an IOSurface without advancing its seed.
     const BOOL reuse = getenv("RN_DISABLE_ASSET_REUSE") == NULL;
     uint32_t seed = 0;
-    if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, &seed) != kIOReturnSuccess) return NO;
+    if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, &seed) != kIOReturnSuccess) {
+        rn_profile_end("import", "lock_failed", start, 0, -1);
+        return NO;
+    }
     const bool planar = IOSurfaceGetPlaneCount(surf) > 0;
     const uint8_t *src = planar ? IOSurfaceGetBaseAddressOfPlane(surf, surfPlane) : IOSurfaceGetBaseAddress(surf);
     const size_t pitch = planar ? IOSurfaceGetBytesPerRowOfPlane(surf, surfPlane) : IOSurfaceGetBytesPerRow(surf);
@@ -495,17 +506,24 @@ static BOOL rn_copy_surface_pixels(uint8_t *dst, size_t dstPitch, const uint8_t 
     // The host copy of the image is the content of this surface as of the last sync: an unchanged surface is compared against it and is
     // neither copied nor uploaded. The comparison is the authority; the seed is not trusted for it.
     const BOOL compare = reuse && rn_vk_image_mirror_valid(img);
-    if (readable && rn_copy_surface_pixels(dst, row, src, pitch, row, h, compare))
+    const char *path = !reuse ? "reuse_disabled" : compare ? "valid_mirror" : "cold_mirror";
+    if (readable && rn_copy_surface_pixels(dst, row, src, pitch, row, h, compare, path, NO))
         rn_vk_image_host_wrote(img);
     surfSeed = seed;
     const BOOL unlocked = IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess;
     surfSeedValid = readable && unlocked;
     rn_vk_image_set_mirror_valid(img, surfSeedValid);
+    rn_profile_end("import", !readable ? "invalid_layout" : !unlocked ? "unlock_failed" : path, start, 0, surfSeedValid ? 0 : -1);
     return surfSeedValid;
 }
 - (BOOL)syncToSurface {
     if (parent) return [parent syncToSurface];
-    if (!surf || IOSurfaceLock(surf, 0, NULL) != kIOReturnSuccess) return NO;
+    if (!surf) return NO;
+    uint64_t start = rn_profile_start();
+    if (IOSurfaceLock(surf, 0, NULL) != kIOReturnSuccess) {
+        rn_profile_end("export", "lock_failed", start, 0, -1);
+        return NO;
+    }
     const bool planar = IOSurfaceGetPlaneCount(surf) > 0;
     uint8_t *dst = planar ? IOSurfaceGetBaseAddressOfPlane(surf, surfPlane) : IOSurfaceGetBaseAddress(surf);
     const size_t pitch = planar ? IOSurfaceGetBytesPerRowOfPlane(surf, surfPlane) : IOSurfaceGetBytesPerRow(surf);
@@ -515,9 +533,10 @@ static BOOL rn_copy_surface_pixels(uint8_t *dst, size_t dstPitch, const uint8_t 
         IOSurfaceUnlock(surf, 0, NULL);
         surfSeedValid = NO;
         rn_vk_image_set_mirror_valid(img, 0);
+        rn_profile_end("export", "invalid_layout", start, 0, -1);
         return NO;
     }
-    rn_copy_surface_pixels(dst, pitch, src, row, row, h, NO);
+    rn_copy_surface_pixels(dst, pitch, src, row, row, h, NO, "iosurface", YES);
     {   // measurement: how much of what the GPU wrote is not black (4096 sampled texels of a 4-byte format), for the first writes and then every 400th
         static atomic_uint n;
         const unsigned k = atomic_fetch_add(&n, 1);
@@ -528,6 +547,7 @@ static BOOL rn_copy_surface_pixels(uint8_t *dst, size_t dstPitch, const uint8_t 
         }
     }
     surfSeedValid = IOSurfaceUnlock(surf, 0, &surfSeed) == kIOReturnSuccess;
+    rn_profile_end("export", surfSeedValid ? "iosurface" : "unlock_failed", start, 0, surfSeedValid ? 0 : -1);
     return surfSeedValid;
 }
 - (void)syncFromBuffer {
@@ -551,7 +571,7 @@ static BOOL rn_copy_surface_pixels(uint8_t *dst, size_t dstPitch, const uint8_t 
     if (!dst) return;
     const BOOL reuse = srcBuf && (usage_ & MTLTextureUsageShaderRead) && !(usage_ & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) &&
         getenv("RN_DISABLE_ASSET_REUSE") == NULL;
-    if (rn_copy_texture_rows(dst, w * texel, src, srcBpr, w * texel, h, reuse))
+    if (rn_copy_texture_rows(dst, w * texel, src, srcBpr, w * texel, h, reuse, NULL))
         rn_vk_image_host_wrote(img);
 }
 - (id<MTLDevice>)device { return dev; }
@@ -2145,6 +2165,7 @@ static RedNaviMTLTexture *rn_attachment_view(id<MTLTexture> texture, NSUInteger 
         submitted = YES;
         if (st != MTLCommandBufferStatusError) st = MTLCommandBufferStatusCommitted;
     }
+    const uint64_t commitStart = rn_profile_start();
     void (^execute)(void) = ^{
         @autoreleasepool {
             const uint64_t t0 = mach_absolute_time();
@@ -2154,6 +2175,7 @@ static RedNaviMTLTexture *rn_attachment_view(id<MTLTexture> texture, NSUInteger 
             }
             if (self->scheduling) dispatch_group_leave(self->scheduling);
             if (self->st != MTLCommandBufferStatusError) [self commitBody];
+            rn_profile_end("commit_age", "metal", commitStart, 0, self->st == MTLCommandBufferStatusError ? -1 : 0);
             for (MTLCommandBufferHandler handler in self->completed) handler((id)self);
             if (self->completion) dispatch_group_leave(self->completion);
             rn_commit_stats(mach_absolute_time() - t0);
