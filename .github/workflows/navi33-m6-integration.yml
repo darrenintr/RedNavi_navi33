@@ -33,3 +33,5 @@ jobs:
         run: make build/Release/RedNaviMTLDriver.bundle
       - name: Run native Metal host tests
         run: make test-metal-pipeline test-metal-descriptor-pool test-metal-command-lifecycle
+      - name: Run the IOKit bridge with mock replies
+        run: make -C mesa-bridge check-host

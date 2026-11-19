@@ -1,5 +1,83 @@
 # M6 handoff: transactions work; interactive desktop validation is pending
 
+## Issue #1 concurrent capture investigation · 2026-11-19
+
+The 17:05 concurrent run detected zero BGRA in corner 0 of frame 85. The
+preceding events in that process showed a successful render submit, a
+2.089 ms fence wait, an 8,294,400-byte staging readback, and successful
+IOSurface export. The Phase 1 comparison also saw a zero corner. These
+records establish a pixel failure with a successful fence and API handoff.
+They do not establish where the pixels first became zero.
+
+In the later Phase 1 run, both processes accepted new graphics work and
+returned Vulkan `VK_ERROR_UNKNOWN` after about 8.08 s in their first fence
+wait. Neither logged a return from the old queue-idle recovery. A new
+compute self-test on that boot failed too. The VM counters recorded no map
+rollback or page-table exhaustion. The later IORegistry snapshot reported
+zero queue stalls/resets in `navi33-queue-stall` and nonzero fault latches
+(`gfx_fault_status=0x20153c`, `gfx_fault_addr_lo=0x1d`,
+`fault_status=0x933`, `fault_addr_lo=0x5010`). The snapshot was taken after
+the test clients closed, so the latches cannot be attributed to frame 85 or
+to either fence request.
+
+Two error-reporting defects are confirmed in the source and covered by the
+IOKit mock:
+
+- The Apple sync provider returned negative errno values without setting
+  `errno`. The pinned Mesa `vk_drm_syncobj.c` recognizes `VK_TIMEOUT` only
+  when the callback returns a failure and leaves `errno == ETIME`. The
+  callback now follows that contract. The raw `ac_drm_cs_syncobj_*_wait`
+  wrappers keep their negative-errno interface. The old Vulkan result
+  `-13` alone could not distinguish a timeout from another provider error.
+- The direct sequence query used `reached` as success even if the kernel
+  tagged that sequence `RN_UC_SEQ_LOST`. It now returns an error and clears
+  completion. The kernel syncobj implementation is a separate path. Its
+  binary/timeline checks can still treat software-advanced fence words as
+  completion, and its wait loop does not run the `WAIT_SEQ` watchdog.
+  The old logs do not show that a synthetic completion occurred in this run.
+
+The main unresolved graphics question is interleaving between clients.
+RADV passes the preamble and main IBs together to `ac_drm_cs_submit_raw2`.
+The Apple bridge issues one kernel submit for each IB, releasing the
+kernel queue lock between calls. Each GFX IB is wrapped as a separate
+frame, and the ring applies `CONTEXT_CONTROL` load flags when VMID changes.
+An intervening client's IB is therefore possible between a preamble and
+the IB that uses it. This is a candidate for the bad pixels or stall.
+The previous logs did not record per-IB ordering or identify the faulting
+client. Another lifetime risk applies after a hang: closing a user client
+unmaps its VM while GPU completion can still be unconfirmed. It may explain
+later faults and is insufficient evidence for the initial stall.
+[Linux GFX11 context control](https://raw.githubusercontent.com/torvalds/linux/master/drivers/gpu/drm/amd/amdgpu/gfx_v11_0.c)
+
+### Correlating the next isolated run
+
+Build the patched Mesa ICD from `bd830ce` and use its path with
+`RN_RADV_DYLIB` when building a separate offscreen bundle. In the test
+processes set `RN_PROFILE_PIPELINE=1` and `RN_BRIDGE_TRACE_SYNC=1`, and set
+`RN_MTL_TRACE_SURFACE=1` on the compositor. Keep stdout and stderr of each
+process separate. Use one sequential control and one bounded
+`compositor-concurrent` run after confirming a standalone compute fence
+completes on the lab driver. Record these three observations:
+
+1. Pair the failing compositor line with the last `rn_surface` for that PID
+   and IOSurface. Matching zero staging and destination corners place the
+   failure before CPU writeback. A difference between those samples implicates
+   the copy. If both are correct, compare the pixel observed by the harness
+   and the IOSurface seed at the later lock.
+2. Join `ib_begin` and `ib_end` by PID, VMID, batch and IB index. A foreign
+   GFX IB accepted wholly between adjacent IB calls indicates actual
+   interleaving. Overlapping call intervals require kernel-side ordering
+   evidence. Pair `ib_signal` and `wait_begin` by PID, VMID, handle and point,
+   then check the raw bridge result against the Vulkan fence result.
+3. Save the read-only `navi33-vm`, `navi33-mmhub-vm` and
+   `navi33-queue-stall` IORegistry properties before and immediately after
+   a failure. Compare fault VMID and address with the timestamped map/unmap
+   history. A post-close latch cannot time the fault.
+
+The timeout and sequence-status changes are host-verified. The cross-client
+ordering hypothesis still requires a healthy lab runtime and a correlated
+capture. The known-stalled boot was left in place for read-only inspection.
+
 ## Issue #1 optimization build · 2026-11-19
 
 This build layers the three Issue #1 workstreams on the instrumentation PR.

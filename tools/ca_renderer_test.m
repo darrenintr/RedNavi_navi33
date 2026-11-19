@@ -60,8 +60,10 @@ static int benchmark_compositor(CARenderer *renderer, CALayer *root, CALayer *mo
             for (unsigned i = 0; good && i < sizeof(corners) / sizeof(*corners); i++) {
                 const uint8_t *pixel = base + corners[i];
                 good = (bright ? pixel[2] >= 160 : pixel[2] >= 30 && pixel[2] < 120) && pixel[3] == 255;
-                if (!good) fprintf(stderr, "frame %u: %s background corner %u has BGRA %u %u %u %u\n",
-                    frame, bright ? "bright" : "dim", i, pixel[0], pixel[1], pixel[2], pixel[3]);
+                if (!good) fprintf(stderr, "frame %u: %s background corner %u has BGRA %u %u %u %u "
+                    "pid=%d mono_ns=%llu surface=%u seed=%u\n",
+                    frame, bright ? "bright" : "dim", i, pixel[0], pixel[1], pixel[2], pixel[3],
+                    getpid(), clock_gettime_nsec_np(CLOCK_MONOTONIC), IOSurfaceGetID(surface), IOSurfaceGetSeed(surface));
             }
             if (!good) invalid++;
             IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);

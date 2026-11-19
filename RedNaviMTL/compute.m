@@ -441,6 +441,29 @@ static size_t rn_copy_surface_pixels(uint8_t *dst, size_t dstPitch, const uint8_
     return copied;
 }
 
+// Capture the same BGRA corners that the compositor harness validates.
+static void rn_trace_surface_export(IOSurfaceRef surface, NSUInteger plane, const uint8_t *stage,
+                                    const uint8_t *pixels, size_t row, size_t pitch, size_t rows) {
+    static dispatch_once_t once;
+    static BOOL enabled;
+    dispatch_once(&once, ^{
+        const char *setting = getenv("RN_MTL_TRACE_SURFACE");
+        enabled = setting && strcmp(setting, "1") == 0;
+    });
+    if (!enabled) return;
+    const size_t srcOff[] = {0, row - 4, (rows - 1) * row, rows * row - 4};
+    const size_t dstOff[] = {0, row - 4, (rows - 1) * pitch, (rows - 1) * pitch + row - 4};
+    uint32_t before[4], after[4];
+    for (unsigned i = 0; i < 4; i++) {
+        memcpy(&before[i], stage + srcOff[i], 4);
+        memcpy(&after[i], pixels + dstOff[i], 4);
+    }
+    fprintf(stderr, "rn_surface stage=export pid=%d mono_ns=%llu surface=%u plane=%lu "
+            "staging=%08x,%08x,%08x,%08x iosurface=%08x,%08x,%08x,%08x\n", getpid(),
+            (unsigned long long)rn_profile_now(), IOSurfaceGetID(surface), (unsigned long)plane,
+            before[0], before[1], before[2], before[3], after[0], after[1], after[2], after[3]);
+}
+
 @implementation RedNaviMTLTexture
 + (void)load { class_addProtocol(self, @protocol(MTLTexture)); class_addProtocol(self, @protocol(MTLResource)); }
 - (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLTextureDescriptor *)desc {
@@ -562,6 +585,7 @@ static size_t rn_copy_surface_pixels(uint8_t *dst, size_t dstPitch, const uint8_
     const BOOL compare = damageEnabled && rn_surface_writeback_compare(dst, pitch, src, row, row, h);
     rn_copy_surface_pixels(dst, pitch, src, row, row, h, compare,
         compare || !damageEnabled ? "iosurface" : "dense_output", YES, compare ? &damage : NULL);
+    if (texel == 4 && w && h) rn_trace_surface_export(surf, surfPlane, src, dst, row, pitch, h);
     {   // measurement: how much of what the GPU wrote is not black (4096 sampled texels of a 4-byte format), for the first writes and then every 400th
         static atomic_uint n;
         const unsigned k = atomic_fetch_add(&n, 1);

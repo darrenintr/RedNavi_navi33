@@ -24,10 +24,10 @@ index 356df4d..fff4be6 100644
  
 diff --git a/src/amd/common/apple/ac_apple_iokit.c b/src/amd/common/apple/ac_apple_iokit.c
 new file mode 100644
-index 0000000..77dd9b9
+index 0000000..7d54d47
 --- /dev/null
 +++ b/src/amd/common/apple/ac_apple_iokit.c
-@@ -0,0 +1,1294 @@
+@@ -0,0 +1,1373 @@
 +/*
 + * ac_apple_iokit: Mesa's ac_drm_* layer over the RedNavi user client.
 + *
@@ -46,6 +46,9 @@ index 0000000..77dd9b9
 +
 +#include <IOKit/IOKitLib.h>
 +#include <errno.h>
++#include <inttypes.h>
++#include <stdatomic.h>
++#include <unistd.h>
 +#include <mach/mach.h>
 +#include <pthread.h>
 +#include <stdio.h>
@@ -152,12 +155,41 @@ index 0000000..77dd9b9
 +   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 +}
 +
++static pthread_once_t trace_once = PTHREAD_ONCE_INIT;
++static bool trace_sync;
++static atomic_uint_least64_t trace_submit_id, trace_wait_id;
++
++static void configure_trace(void)
++{
++   const char *value = getenv("RN_BRIDGE_TRACE_SYNC");
++   trace_sync = value && strcmp(value, "1") == 0;
++}
++
++static bool sync_trace_enabled(void)
++{
++   pthread_once(&trace_once, configure_trace);
++   return trace_sync;
++}
++
 +static int call(struct ac_drm_device *dev, uint32_t selector, const void *in, size_t in_size, void *out, size_t out_size)
 +{
 +   size_t n = out_size;
 +   kern_return_t kr = IOConnectCallStructMethod(dev->conn, selector, in, in_size, out, out ? &n : NULL);
-+   if (kr != KERN_SUCCESS && getenv("RN_BRIDGE_DEBUG"))
-+      fprintf(stderr, "rn-bridge: selector %u returned 0x%x (errno %d)\n", selector, kr, errno_of(kr));
++   if (kr != KERN_SUCCESS && (getenv("RN_BRIDGE_DEBUG") ||
++       (sync_trace_enabled() && (selector == RN_UC_SUBMIT || selector == RN_UC_WAIT_SEQ ||
++                                (selector == RN_UC_SYNCOBJ_WAIT && kr != kIOReturnTimeout)))))
++      fprintf(stderr, "rn-bridge: pid=%d vmid=%u mono_ns=%" PRIu64 " selector %u returned 0x%x (errno %d)\n",
++              getpid(), dev->info.vmid, now_ns(), selector, kr, errno_of(kr));
++   if ((selector == RN_UC_VA_MAP || selector == RN_UC_VA_UNMAP) && sync_trace_enabled()) {
++      const struct rn_uc_va_map *map = in;
++      const struct rn_uc_va_unmap *unmap = in;
++      const bool mapped = selector == RN_UC_VA_MAP;
++      fprintf(stderr, "rn_bridge stage=%s pid=%d vmid=%u mono_ns=%" PRIu64
++              " va=0x%" PRIx64 " bytes=%" PRIu64 " bo=%u result=%d\n",
++              mapped ? "va_map" : "va_unmap", getpid(), dev->info.vmid, now_ns(),
++              mapped ? map->va : unmap->va, mapped ? map->size : unmap->size,
++              mapped ? map->handle : 0, errno_of(kr));
++   }
 +   return errno_of(kr);
 +}
 +
@@ -264,7 +296,18 @@ index 0000000..77dd9b9
 +         in.handles[i] = handles[i];
 +         in.points[i] = points ? points[i] : 0;
 +      }
++      const bool trace = sync_trace_enabled();
++      const uint64_t ticket = trace ? atomic_fetch_add_explicit(&trace_wait_id, 1, memory_order_relaxed) + 1 : 0;
++      if (trace) {
++         for (unsigned i = 0; i < n; i++)
++            fprintf(stderr, "rn_bridge stage=wait_begin pid=%d vmid=%u mono_ns=%" PRIu64
++                    " wait=%" PRIu64 " index=%u count=%u handle=%u point=%" PRIu64 " flags=%u timeout_ns=%" PRId64 "\n",
++                    getpid(), dev->info.vmid, now_ns(), ticket, i, n, handles[i], points ? points[i] : 0, in.flags, rel);
++      }
 +      int r = call(dev, RN_UC_SYNCOBJ_WAIT, &in, sizeof(in), &out, sizeof(out));
++      if (trace)
++         fprintf(stderr, "rn_bridge stage=wait_end pid=%d vmid=%u mono_ns=%" PRIu64 " wait=%" PRIu64 " result=%d first=%u\n",
++                 getpid(), dev->info.vmid, now_ns(), ticket, r, r ? UINT32_MAX : out.first_signaled);
 +      if (r == 0) {
 +         if (first_signaled)
 +            *first_signaled = out.first_signaled;
@@ -297,15 +340,25 @@ index 0000000..77dd9b9
 +static int sp_unsupported_fd_to_handle(struct util_sync_provider *p, int fd, uint32_t *handle) { (void)p; (void)fd; (void)handle; return -ENOSYS; }
 +static int sp_unsupported_import(struct util_sync_provider *p, uint32_t handle, int fd) { (void)p; (void)handle; (void)fd; return -ENOSYS; }
 +
++/* Vulkan's DRM syncobj code uses errno to recognize ETIME, following
++ * drmSyncobjWait. The native ac_drm_* wrappers still return negative errno. */
++static int sync_provider_result(int result)
++{
++   if (result == 0)
++      return 0;
++   errno = -result;
++   return -1;
++}
++
 +static int sp_wait(struct util_sync_provider *p, uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned flags, uint32_t *first)
 +{
-+   return syncobj_wait_points(PROVIDER_DEV(p), handles, NULL, n, timeout_nsec, flags, first);
++   return sync_provider_result(syncobj_wait_points(PROVIDER_DEV(p), handles, NULL, n, timeout_nsec, flags, first));
 +}
 +
 +static int sp_timeline_wait(struct util_sync_provider *p, uint32_t *handles, uint64_t *points, unsigned n, int64_t timeout_nsec, unsigned flags,
 +                            uint32_t *first)
 +{
-+   return syncobj_wait_points(PROVIDER_DEV(p), handles, points, n, timeout_nsec, flags, first);
++   return sync_provider_result(syncobj_wait_points(PROVIDER_DEV(p), handles, points, n, timeout_nsec, flags, first));
 +}
 +
 +static int sp_array(struct ac_drm_device *dev, uint32_t selector, const uint32_t *handles, const uint64_t *points, uint32_t count)
@@ -1171,8 +1224,16 @@ index 0000000..77dd9b9
 +      int r = call(dev, RN_UC_WAIT_SEQ, &in, sizeof(in), &out, sizeof(out));
 +      if (r)
 +         return r;
++      if (sync_trace_enabled())
++         fprintf(stderr, "rn_bridge stage=fence_status pid=%d vmid=%u mono_ns=%" PRIu64
++                 " seq=%u signaled=%u reached=%u status=%u\n", getpid(), dev->info.vmid, now_ns(),
++                 in.seq, out.signaled, out.reached, out.status);
++      if (out.status != RN_UC_SEQ_DONE) {
++         *expired = 0;
++         return -EIO;                                         /* a reset can advance the fence for work that did not run */
++      }
 +      if (out.reached) {
-+         *expired = 1;                                         /* a sequence lost in a queue reset counts as expired, out.status says it was not run */
++         *expired = 1;
 +         return 0;
 +      }
 +      if (now_ns() >= deadline) {
@@ -1217,7 +1278,7 @@ index 0000000..77dd9b9
 + * not needed (everything mapped stays mapped). */
 +int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_handle, int num_chunks, struct drm_amdgpu_cs_chunk *chunks, uint64_t *seq_no)
 +{
-+   (void)ctx_id; (void)bo_list_handle;
++   (void)bo_list_handle;
 +   const struct drm_amdgpu_cs_chunk_ib *ibs[8];
 +   unsigned n_ibs = 0, n_in = 0, n_out = 0;
 +   rn_uc_sync_ref in[RN_UC_SUBMIT_SYNC_MAX], out[RN_UC_SUBMIT_SYNC_MAX];
@@ -1283,9 +1344,13 @@ index 0000000..77dd9b9
 +      for (unsigned i = 0; i < n_ibs; i++)
 +         fprintf(stderr, "rn-bridge: dumped, ib %u at 0x%llx, %u bytes\n", i, (unsigned long long)ibs[i]->va_start, ibs[i]->ib_bytes);
 +   }
-+   for (unsigned i = 0; i < n_ibs; i++) {
++   for (unsigned i = 0; i < n_ibs; i++)
 +      if ((ibs[i]->ip_type != AMDGPU_HW_IP_COMPUTE && ibs[i]->ip_type != AMDGPU_HW_IP_GFX) || ibs[i]->ib_bytes == 0 || (ibs[i]->ib_bytes & 3))
 +         return -EINVAL;
++
++   const bool trace = sync_trace_enabled();
++   const uint64_t batch = trace ? atomic_fetch_add_explicit(&trace_submit_id, 1, memory_order_relaxed) + 1 : 0;
++   for (unsigned i = 0; i < n_ibs; i++) {
 +      /* The kext holds at most RN_UC_SUBMIT_SYNC_MAX = 8 of each per submit; more than that is split nowhere, it is refused. */
 +      struct rn_uc_submit sub;
 +      memset(&sub, 0, sizeof(sub));
@@ -1307,7 +1372,21 @@ index 0000000..77dd9b9
 +      struct rn_uc_submit_result res;
 +      if (getenv("RN_BRIDGE_DEBUG"))
 +         fprintf(stderr, "rn-bridge: submit ib_va 0x%llx, %u dwords, %u waits, %u signals (ib %u of %u)\n", (unsigned long long)sub.ib_va, sub.ib_dwords, sub.in_count, sub.out_count, i + 1, n_ibs);
++      if (trace) {
++         fprintf(stderr, "rn_bridge stage=ib_begin pid=%d vmid=%u mono_ns=%" PRIu64
++                 " batch=%" PRIu64 " ctx=%u ib=%u count=%u ring=%s va=0x%" PRIx64 " dwords=%u flags=0x%x\n",
++                 getpid(), dev->info.vmid, now_ns(), batch, ctx_id, i, n_ibs, sub.flags ? "gfx" : "compute",
++                 sub.ib_va, sub.ib_dwords, ibs[i]->flags);
++         for (unsigned j = 0; j < sub.out_count; j++)
++            fprintf(stderr, "rn_bridge stage=ib_signal pid=%d vmid=%u mono_ns=%" PRIu64
++                    " batch=%" PRIu64 " ib=%u handle=%u point=%" PRIu64 "\n",
++                    getpid(), dev->info.vmid, now_ns(), batch, i, sub.out[j].handle, sub.out[j].point);
++      }
 +      int r = call(dev, RN_UC_SUBMIT, &sub, sizeof(sub), &res, sizeof(res));
++      if (trace)
++         fprintf(stderr, "rn_bridge stage=ib_end pid=%d vmid=%u mono_ns=%" PRIu64
++                 " batch=%" PRIu64 " ib=%u seq=%u result=%d\n",
++                 getpid(), dev->info.vmid, now_ns(), batch, i, r ? 0 : res.seq, r);
 +      if (r)
 +         return r;
 +      last_seq = res.seq;

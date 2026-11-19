@@ -119,7 +119,8 @@ uint64_t rn_profile_start(void) {
 void rn_profile_emit(const char *stage, const char *path, uint64_t duration,
                      uint64_t bytes, int result, int64_t depth) {
     fprintf(stderr, "rn_pipeline stage=%s path=%s ns=%" PRIu64 " bytes=%" PRIu64
-            " result=%d depth=%" PRId64 "\n", stage, path, duration, bytes, result, depth);
+            " result=%d depth=%" PRId64 " pid=%d mono_ns=%" PRIu64 "\n",
+            stage, path, duration, bytes, result, depth, getpid(), rn_profile_now());
 }
 
 static void lock_submit(rn_vk *vk) {
