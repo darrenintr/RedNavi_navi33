@@ -64,6 +64,36 @@ fragment, 18 kernel), through the plug-in's own interface (`tools/air_batch.c`).
 verdict on. With that build the window server would get no module at all, and so no device, and the desktop would not be composed by the GPU. The author's build is kept
 at `/Users/Shared/rednavi-air/vk-upstream/` for the record.
 
+## The build of the upstream author of 2026-11-19
+
+On 2026-11-19 the author sent a new build of his tree (`librn_air2spirv.dylib`, 13118448 bytes, sha256 `b06af4ff2e1824b9ce35f57b4c2b42c2b08ded9545fdf5a1d7c5b5a511d08656`, built from a scratchpad of his machine). It was measured the same way as the build of 2026-11-17: the first 60 functions of the library of the compositor (`QuartzCore.framework/Resources/default.metallib`, the x86_64 slice), through the plug-in's own interface (`tools/air_batch.c`), with the cache off.
+
+| | ours (the prepared one, `vk-paired`) | the build of the author of 2026-11-17 | the build of the author of 2026-11-19 |
+|---|---|---|---|
+| the first 60 functions of that library | 22 vertex, 37 fragment, 1 kernel: all of them | 22 vertex, 33 fragment, 1 kernel: 4 refuse with "resource kind ColorInput (index #) is not supported yet" | 22 vertex, 34 fragment, 1 kernel: 3 refuse with "too many resources" |
+| the colour inputs | reported as binding kind 6, an input attachment of the fragment stage in set 3 at binding 192 + n | not supported | reported as binding kind 6, an input attachment of the fragment stage in set 3 at binding 192 + n |
+| `rn_air_cache_only_supported` | there | not there | not there |
+| the switch `METAL2VULKAN_NO_VALIDATE` | there | not there | not there |
+| the switch `RN_AIR_CACHE_ONLY` and the prepared text in `RN_AIR_LL_DIR` | there | not there | not there |
+| the install name | `@rpath/librn_air2spirv.dylib` | `@rpath/librn_air2spirv.dylib` | the absolute path of the machine that built it |
+
+**The colour inputs are what we needed.** On `edr_scale_lpf` (a fragment function of the library) the build of 2026-11-19 reports the `[[color(0)]]` argument as binding kind 6 with `metal_index` 0 and the descriptor binding 192, and the module reads the descriptor 192 of the set 3: the same as ours, and the same as the plug-in expects. The refusal "resource kind ColorInput (index #) is not supported yet" is gone.
+
+**Three shaders still do not come through, and the reason is ours as well.** The three fragment functions of the compositor that read their own colour attachment (`fixed_frag_lph_cph`, `fixed_frag_lph_cpf`, `fixed_frag_lpf_cpf`) use 33 resources, and the array of the interface holds 32 (`RN_AIR_MAX_BINDINGS` in `RedNaviMTL/rn_air.h`, and the same number in the crate that fills it). Our build drops the 33rd resource without a word: the module still reads the descriptor 48 of the set 1, and the check of the plug-in (`rn_descriptors_ok` in `RedNaviMTL/compute.m`) refuses the pipeline with "reads the descriptor 48 of the set 1, which this plug-in does not bind". The build of the author of 2026-11-19 refuses the same three functions at the translation, with "too many resources". Both fail; ours fails later and quietly.
+
+**The path the compositor takes does not reach that limit.** The compositor builds its shaders with function constants, and with the values of its own log (`fc_generic` 0, `fc_dest_count` 0, `fc_dest_index` 0, `fc_attachment_count` 1, `fc_framebuffer_fetch` 1, `fc_memoryless_index0` and `fc_memoryless_index1` 0) the predicate of the three destinations is false, the translator leaves the arguments out, and the module has 3 resources (ours) or 6 (the build of 2026-11-19) and no colour input at all. What the limit stops is the translation of those functions *without* constants: the count of `tools/air_batch`, the warming of the cache (`tools/air_prewarm` without constants), and any client that asks for the function without constants.
+
+## What the translator has to do to be used by the plug-in
+
+The plug-in loads the library by path and knows nothing of it but the interface of `RedNaviMTL/rn_air.h`. These are the conditions a build has to meet. The first is met by the build of 2026-11-19; the others are not.
+
+1. **A colour input is an input attachment of the fragment stage in set 3, at binding 192 + n**, reported as binding kind 6 (`RN_AIR_COLOR_INPUT`) with `metal_index` n. *Met by the build of 2026-11-19.*
+2. **The library exports `rn_air_cache_only_supported`, and accepts `RN_AIR_CACHE_ONLY=1`** with the prepared text in `RN_AIR_LL_DIR`. The window server may run no tool at all (its sandbox allows process-exec only for loginwindow and LockScreen), so it can only read texts that another process prepared. Without the export the plug-in refuses the library outright (`RedNaviMTL/rn_air.c`).
+3. **The library honours `METAL2VULKAN_NO_VALIDATE=1`.** The window server may not run `spirv-val`, and a module that has no verdict is a module the plug-in cannot accept; the Vulkan driver that runs the module checks it anyway.
+4. **The install name is `@rpath/librn_air2spirv.dylib`**, not the absolute path of the machine that built it.
+5. **Every resource a function uses is reported.** The array of the interface holds 32 and the compositor's three fragment functions need 33. Both sides of the interface have to change together (`RN_AIR_MAX_BINDINGS` in `RedNaviMTL/rn_air.h` and in the crate that fills it), because the structure carries no version and a mismatch between the two is a silent one. We propose 64.
+6. **Nothing is dropped quietly.** A function with more resources than the array holds must be refused with a reason that says so, not translated into a module that reads a descriptor nobody binds.
+
 ## What LGPL-3.0 asks of a BSD-3 project (my reading, not legal advice)
 
 - Our code stays ours under BSD-3 as long as the LGPL code is a **separate work that the user can replace**: a dynamically loaded library, which is how `rn_air.h` is
@@ -87,13 +117,24 @@ What we do about it:
   translator (LGPL-3.0-or-later), the shell (LGPL-3.0-or-later) and the two patches. The patches live in a clone of NullMoth's repository, whose root licence is
   PolyForm Noncommercial; they are our code and they should live in our own repository as patch files, applied to the tree at build time, so that what we publish is
   ours under a licence we choose.
-- **The tree of the upstream author.** The author's tree is the one the decision names. It is private, and the build that came from it is behind. The way forward is a build
-  of the current tree with the two changes above (and the support of `ColorInput`, which our tree has and that build does not), or the author's tree with our patches
-  applied.
+- **The tree of the upstream author.** The author's tree is the one the decision names. It is private. The build of 2026-11-19 has the support of `ColorInput`
+  and agrees with our interface on it, but it has neither the cached-text path nor the validator switch, so the window server could not use it. The way forward is
+  the author's tree with our two patches applied and the conditions of the list above that it does not meet yet, or our own build of the current tree with the
+  changes of the author. Either way both sides of the interface have to be the same build.
+- **The number of resources.** The array of the interface holds 32 (`RN_AIR_MAX_BINDINGS`) and the compositor's three fragment functions need 33. Our build
+  drops the 33rd and the module then reads a descriptor the plug-in does not bind, which the plug-in refuses; the build of the author refuses the translation
+  instead. Both sides have to grow, together: 64 is proposed. Nothing has been changed in the code for this yet.
+- **Two small things of ours.** `RedNaviMTL/rn_air.c` compares the name of the function against `fixed_frag_lpf_cph`, which is not a function of the
+  compositor's library (the three are `fixed_frag_lph_cph`, `fixed_frag_lph_cpf` and `fixed_frag_lpf_cpf`), so the log of the specialisation never fires.
+  `tools/air_translate_test.c` does not define `rn_log`, so its target does not link.
 
 ## Not verified
 
-- That the author's tree has the support of `ColorInput` and the cached-text path: the build that came from it does not, so what the tree holds now is not known.
+- That the author's tree has the cached-text path: the build of 2026-11-19 does not, so what the tree holds now is not known. The support of `ColorInput`
+  is in that build and was measured, on one function of the library.
+- That the three fragment functions of the compositor are refused by the plug-in as they stand: the refusal was reproduced by running the check of the plug-in
+  over the modules, not by running the plug-in.
+- That the counts of the tables hold for the whole library: they are the first 60 functions of the x86_64 slice, without constants.
 - That the plug-in can replace the library at run time: the plug-in takes the library from the directory next to itself, and a user who puts another build there has to
   put it in that directory (in the bundle, or in `/Library/Application Support/RedNavi/vk`). That is replaceable, but it has not been tried.
 - How much of Metal the translator covers: the count of 161 functions of the compositor's own library is a measure of the library, not of the translator.
