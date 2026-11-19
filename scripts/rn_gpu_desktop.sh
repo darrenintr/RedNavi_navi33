@@ -8,6 +8,7 @@
 #   sh scripts/rn_gpu_desktop.sh status                  # what the display is doing now
 #   sh scripts/rn_gpu_desktop.sh follow                  # the live log of the plug-in
 #   sh scripts/rn_gpu_desktop.sh flip [seconds]          # the flip rate of the display
+#   sudo sh scripts/rn_gpu_desktop.sh boot on|off|status   # the GPU desktop from the boot
 #
 # The switch to the GPU desktop is the same one the bounded trial uses (scripts/rn_test_display.sh),
 # with a longer watchdog: the login of the user may take a while, and the desktop is to stay.
@@ -62,27 +63,53 @@ off)
     touch "$OFF_GATE"
     rm -f "$DIRECT_GATE"
     switches_write false
-    echo 'The CPU framebuffer is armed; the display session restarts now.'
-    old=$(windowserver_pid)
-    killall -9 WindowServer 2>/dev/null || true
-    candidate=
-    stable=0
-    i=0
-    while [ "$i" -lt 45 ]; do
-        current=$(windowserver_pid)
-        if [ -n "$current" ] && [ "$current" != "$old" ] && [ "$current" = "$candidate" ]; then
-            stable=$((stable + 1))
-            [ "$stable" -ge 30 ] && { echo "The CPU WindowServer $candidate stayed up."; exit 0; }
-        else
-            candidate=$current
-            stable=0
-        fi
-        sleep 1
-        i=$((i + 1))
-    done
-    echo 'The CPU WindowServer did not stay up; a clean boot into the CPU framebuffer is asked for.'
+    # The window server cannot start while the accelerator of the card is registered and the display is not ours: CoreDisplay aborts in
+    # CoreDisplay_CreateDisplayForCGXDisplayDevice (docs/M6_DISPLAY_ACCEL.md). A restart of the window server here is a crash loop of four
+    # starts and a reboot anyway, so the machine reboots into the framebuffer of the firmware: the accelerator registers after the window
+    # server and the desktop of that boot is the software one.
+    echo 'The software path is armed; the machine reboots into it.'
     sync
     shutdown -r now
+    ;;
+boot)
+    # The GPU desktop from the boot: the daemon com.rednavi.gpu-desktop-boot waits for the accelerator of the card and starts the window
+    # server again with the switches of CoreDisplay on.
+    case "${2:-}" in
+    on)
+        [ "$(id -u)" = 0 ] || { echo 'run with sudo' >&2; exit 1; }
+        # A boot that failed before is tried again: the file of the failure is taken away.
+        rm -f /Users/Shared/rednavi-boot-failed
+        # The boot starts on the software desktop: the switches of CoreDisplay are off until the daemon of the GPU desktop turns them on
+        # with the accelerator of the card there.
+        switches_write false
+        # The direct scanout of the card belongs to the switch of the daemon: the boot starts on the software desktop.
+        rm -f /Users/Shared/rednavi-dcn-direct
+        cp "$HERE/com.rednavi.gpu-desktop-boot.plist" /Library/LaunchDaemons/com.rednavi.gpu-desktop-boot.plist
+        chown root:wheel /Library/LaunchDaemons/com.rednavi.gpu-desktop-boot.plist
+        chmod 644 /Library/LaunchDaemons/com.rednavi.gpu-desktop-boot.plist
+        /bin/launchctl bootout system/com.rednavi.gpu-desktop-boot 2>/dev/null || true
+        /bin/launchctl bootstrap system /Library/LaunchDaemons/com.rednavi.gpu-desktop-boot.plist
+        echo 'the daemon of the GPU desktop is armed: the next boot comes up on the card'
+        ;;
+    off)
+        [ "$(id -u)" = 0 ] || { echo 'run with sudo' >&2; exit 1; }
+        /bin/launchctl bootout system/com.rednavi.gpu-desktop-boot 2>/dev/null || true
+        rm -f /Library/LaunchDaemons/com.rednavi.gpu-desktop-boot.plist
+        echo 'the daemon of the GPU desktop is gone'
+        ;;
+    status)
+        if /bin/launchctl print system/com.rednavi.gpu-desktop-boot >/dev/null 2>&1; then
+            echo 'the daemon of the GPU desktop is armed'
+        else
+            echo 'the daemon of the GPU desktop is not armed'
+        fi
+        if [ -e /Users/Shared/rednavi-boot-failed ]; then
+            echo "the last boot failed: $(cat /Users/Shared/rednavi-boot-failed 2>/dev/null)"
+        fi
+        tail -3 /Users/Shared/rednavi-live/boot-gpu.log 2>/dev/null || true
+        ;;
+    *) echo 'usage: rn_gpu_desktop.sh boot on|off|status' >&2; exit 2;;
+    esac
     ;;
 status)
     echo '=== the display path ==='
@@ -102,7 +129,7 @@ follow)
     exec log stream --style compact --level debug --predicate 'subsystem == "org.rednavi.metal"'
     ;;
 flip)
-    seconds=${1:-10}
+    seconds=${2:-10}
     i=0
     while [ "$i" -lt "$seconds" ]; do
         flips=$(ioreg -rn RedNaviAccel2 -d1 -l -w0 2>/dev/null | sed -n 's/.*"rednavi-accel2-dcn-flips" = \([0-9]*\).*/\1/p' | head -1)
@@ -113,7 +140,7 @@ flip)
     done
     ;;
 *)
-    echo "usage: $0 on|accept|off|status|follow|flip" >&2
+    echo "usage: $0 on|accept|off|status|follow|flip|boot" >&2
     exit 2
     ;;
 esac

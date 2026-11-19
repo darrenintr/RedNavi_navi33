@@ -66,6 +66,7 @@ static BOOL rn_gate(void) {
     return on;
 }
 
+static _Atomic long g_cap_queries;   // the capability questions of the compositor: hundreds a second, and the answer is the same
 static _Atomic long g_tex_live, g_tex_made; static _Atomic unsigned long g_tex_bytes;      // live textures and their bytes (the host copy and the image each take that much), for the log
 static _Atomic long g_nocopy_copied, g_nocopy_gone, g_nocopy_ro, g_clientgone;   // the copies of the caller's memory that were made, the ones that were not (the memory was gone), and the ones that could not be written back
 
@@ -404,7 +405,10 @@ static size_t rn_copy_surface_pixels(uint8_t *dst, size_t dstPitch, const uint8_
                                      size_t row, size_t rows, BOOL compare, const char *path, BOOL writeback, rn_row_damage *damage) {
     const uint64_t start = rn_profile_start();
     size_t stripes = 1;
-    if (row * rows >= (16u << 20) && rows >= 4 && !getenv("RN_VK_SERIAL_SURFACE_COPY")) stripes = 4;
+    // The comparison and the copy of a frame are memory bound and are split over four threads when the frame is big enough to pay for the
+    // dispatch. A 1080p frame is 8.3 MB: it was below the threshold of 16 MB and was copied on one thread, which was a third of the time of
+    // a frame of the compositor.
+    if (row * rows >= (4u << 20) && rows >= 4 && !getenv("RN_VK_SERIAL_SURFACE_COPY")) stripes = 4;
     if (!start && stripes == 1) return rn_copy_texture_rows(dst, dstPitch, src, srcPitch, row, rows, compare, NULL, damage);
     // Disjoint stripe results, read only after dispatch_apply joins.
     struct { size_t copied; rn_row_times times; rn_row_damage damage; } parts[4] = {0}, *part = parts;
@@ -1909,10 +1913,11 @@ static void rn_commit_stats(uint64_t ticks) {
     dispatch_once(&once, ^{ mach_timebase_info(&tb); });
     os_unfair_lock_lock(&lock);
     sum += ticks; count++; if (ticks > worst) worst = ticks;
+    const long capq = atomic_exchange(&g_cap_queries, 0);
     const uint64_t now = mach_absolute_time();
     if (!since) since = now;
     if ((now - since) * tb.numer / tb.denom > 5000000000ull) {
-        rn_log("commit: %llu command buffers in 5 s, %.2f ms each on average, %.2f ms at worst; textures alive %ld (%lu MB), made so far %ld; copies of the caller's memory %ld, gone %ld, read-only %ld, textures gone %ld", count, (double)sum * tb.numer / tb.denom / 1e6 / count, (double)worst * tb.numer / tb.denom / 1e6, (long)g_tex_live, (unsigned long)g_tex_bytes >> 20, (long)g_tex_made, (long)g_nocopy_copied, (long)g_nocopy_gone, (long)g_nocopy_ro, (long)g_clientgone);
+        rn_log("commit: %llu command buffers in 5 s, %.2f ms each on average, %.2f ms at worst; textures alive %ld (%lu MB), made so far %ld; copies of the caller's memory %ld, gone %ld, read-only %ld, textures gone %ld; capability questions %ld", count, (double)sum * tb.numer / tb.denom / 1e6 / count, (double)worst * tb.numer / tb.denom / 1e6, (long)g_tex_live, (unsigned long)g_tex_bytes >> 20, (long)g_tex_made, (long)g_nocopy_copied, (long)g_nocopy_gone, (long)g_nocopy_ro, (long)g_clientgone, capq);
         sum = worst = count = 0; since = now;
         rn_sites_report();
     }
@@ -3263,7 +3268,7 @@ void rn_compute_install(Class k, Class sup) {
         b->userPtr = bytes; b->userDealloc = [dealloc copy];
         memcpy(rn_vk_buffer_contents(b->b), bytes, length);
         @synchronized([RedNaviMTLBuffer class]) { [[RedNaviMTLBuffer noCopyBuffers] addObject:b]; }
-        rn_log("buffer over caller memory: %lu bytes at %p", (unsigned long)length, bytes);
+        rn_log("a buffer over the caller's memory: %lu bytes at %p (the content is copied now and refreshed before each command buffer that uses it)", (unsigned long)length, bytes);
         return (uintptr_t)CFBridgingRetain(b);
     }), m2b ? method_getTypeEncoding(m2b) : "@48@0:8^v16Q24Q32@?40");
     // Textures and sampler states
@@ -3464,13 +3469,19 @@ void rn_compute_install(Class k, Class sup) {
             if (!rn_gate()) return ofam ? ofam(self, sfam, family) : NO;
             // MTLGPUFamilyMac1 2001, Mac2 2002, Common1..3 3001..3003, Metal3 5001
             const BOOL yes = family == 2001 || family == 2002 || (family >= 3001 && family <= 3003) || family == 5001;
-            rn_log("supportsFamily: %ld -> %d", (long)family, yes);
+            // The compositor asks the capabilities of the device hundreds of times a second. The answer is the same every time, so it is
+            // logged once and the number of the questions is counted: the log of the compositor keeps no line of its own for them.
+            static int said;
+            atomic_fetch_add(&g_cap_queries, 1);
+            if (!said++) rn_log("supportsFamily: %ld -> %d", (long)family, yes);
             return yes;
         }), mfam ? method_getTypeEncoding(mfam) : "B24@0:8q16");
         class_addMethod(k, sfs, imp_implementationWithBlock(^BOOL(id self, NSInteger set) {
             if (!rn_gate()) return ofs ? ofs(self, sfs, set) : NO;
             const BOOL yes = set >= 10000 && set <= 10005 && set != 10002;     // as the real Intel GPU answers: macOS GPUFamily1 v1, v2, v4, GPUFamily2 v1, v2 (10002 is not one of them)
-            rn_log("supportsFeatureSet: %ld -> %d", (long)set, yes);
+            static int said;
+            atomic_fetch_add(&g_cap_queries, 1);
+            if (!said++) rn_log("supportsFeatureSet: %ld -> %d", (long)set, yes);
             return yes;
         }), mfs ? method_getTypeEncoding(mfs) : "B24@0:8Q16");
         static const struct { const char *name; BOOL value; } caps[] = {
@@ -3485,15 +3496,18 @@ void rn_compute_install(Class k, Class sup) {
             {"supportsFixedLinePointFillDepthGradient", YES}, {"supportsRelaxedTextureViewRequirements", YES}, {"supportsTextureOutOfBoundsReads", YES}, {"supportsLinearTextureFromSharedBuffer", YES},
             {"supportsPullModelInterpolation", YES}, {"supportsSharedTextureHandles", NO}, {"supportsDynamicAttributeStride", YES}, {"supportsCountingOcclusionQuery", NO}};
         typedef BOOL (*imp_bool)(id, SEL);
+        static int caps_said[sizeof(caps) / sizeof(caps[0])];
         for (unsigned i = 0; i < sizeof(caps) / sizeof(caps[0]); i++) {
             SEL sc = sel_registerName(caps[i].name);
             Method mc = class_getInstanceMethod(sup, sc);
             imp_bool oc = mc ? (imp_bool)method_getImplementation(mc) : NULL;
             const BOOL v = caps[i].value;
             const char *nm = caps[i].name;
+            const unsigned index = i;
             class_addMethod(k, sc, imp_implementationWithBlock(^BOOL(id self) {
                 if (!rn_gate()) return oc ? oc(self, sc) : NO;
-                rn_log("%s -> %d", nm, v);
+                atomic_fetch_add(&g_cap_queries, 1);
+                if (!caps_said[index]++) rn_log("%s -> %d", nm, v);
                 return v;
             }), mc ? method_getTypeEncoding(mc) : "B16@0:8");
         }

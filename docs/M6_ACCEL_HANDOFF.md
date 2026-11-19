@@ -8,6 +8,191 @@
 > Numbers, register offsets and firmware versions measured on the Navi 32 do **not**
 > hold for the Navi 33; `docs/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
 
+## The desktop of the card, measured and repaired (2026-11-19, 19:00 to 19:35)
+
+The desktop of the RX 7600 ran on the card and was measured. The window server was started again three times in the
+session, once by hand and twice by the tools of this repository. One of them ended in a black screen and a reboot;
+the cause is in this section and it is not a guess any more.
+
+### The trace of the window server had nowhere to go
+
+The stderr of the window server is `/dev/null` and its sandbox lets it write to `/private/tmp`, to
+`/Library/Logs/WindowServer` and to two files under `/private/var`; `/Users/Shared` is not among them, so the
+trace of the pipeline was lost there. `RN_PROFILE_TRACE_FILE` names the file now, and the file of the measurement
+of this section is `/private/tmp/rednavi-pipeline.log`. `scripts/rn_desktop_trace.sh` collects the rate of the
+flips, the log of the plug-in and the trace, and prints the stages of the trace with their percentiles.
+
+### What the desktop does
+
+| 2026-11-19, the desktop on the card | Measured |
+| --- | --- |
+| Confirmed flips | 31.4 a second (596 in 19 s) |
+| Command buffers of the compositor | 300 in 5 s, 7.09 to 7.50 ms each on average, 10.86 to 14.22 ms at worst |
+| The stages of one command buffer | input 2.63 ms on average (1.05 to 4.08), execution 3.79 ms (2.17 to 5.37), IOSurface output 0.62 ms |
+| Textures of the plug-in | 237 to 240 alive (92 to 106 MB), about 30 made and 30 gone a second |
+
+The parallel copy of a frame (the threshold of 4 MB instead of 16 MB) took the command buffer of the compositor
+from 11.9 ms to 7.1 ms: the same work on four threads instead of one.
+
+### Where the time goes, stage by stage
+
+The trace of 65 seconds of the desktop (132547 events):
+
+| Stage | Count | Mean | p95 | Total | Bytes |
+| --- | --- | --- | --- | --- | --- |
+| `commit_age` | 4138 | 8.84 ms | 15.93 ms | 36.6 s | - |
+| `compare` | 13597 | 2.02 ms | 4.35 ms | 27.5 s | **104.4 GB** |
+| `fence_wait` | 4656 | 3.17 ms | 5.09 ms | 14.7 s | - |
+| `surface_wall` | 17808 | 0.65 ms | 1.27 ms | 11.5 s | 138.6 GB |
+| `import` | 13685 | 0.78 ms | 1.34 ms | 10.6 s | - |
+| `writeback` | 4123 | 2.24 ms | 2.66 ms | 9.2 s | 33.9 GB |
+| `readback_gpu_sample` | 4570 | 1.84 ms | 1.85 ms | 8.4 s | 37.6 GB |
+| `record` | 4657 | 1.14 ms | 4.76 ms | 5.3 s | - |
+| `allocation` | 1622 | 2.83 ms | 4.60 ms | 4.6 s | 780 MB |
+| `mirror_copy` | 13685 | 0.24 ms | 2.15 ms | 3.2 s | 6.4 GB |
+| `export` | 4123 | 0.70 ms | 0.93 ms | 2.9 s | - |
+| `submit` | 4657 | 36 us | 37 us | 0.2 s | - |
+
+**The comparison is the cost, not the copy.** The compositor imports 3.3 surfaces a frame, every one of them
+about 7.7 MB, and compares each of them against its host copy: 25.3 MB of comparison a frame, 104 GB in the
+measurement. The copy that follows moves 1.6 MB a frame, and the writeback of the surface the
+compositor draws into moves 8.2 MB. The damage tracking works (only the changed rows are copied), but the
+comparison that decides it reads everything.
+
+The comparison is the authority on purpose: the seed of an IOSurface is not trusted, because a writer may change
+the pixels without advancing it (the comment in `syncFromSurface`). Making the comparison cheaper by trusting the
+seed would put a stale frame on the screen, so the cost stays until the writers of the surfaces are known.
+
+The other three costs are clear and smaller: the allocation of an image takes 2.83 ms and the compositor asks for
+about 30 textures a second (the image of a client storage texture is made again and again), the fence wait of the
+completion takes 3.17 ms, and the readback of the timestamp of the GPU takes 1.84 ms every time.
+
+The plug-in is 7.1 ms of the 31.8 ms of a frame. The rest of the frame is the compositor's own work, which is
+not ours to change.
+
+### The black screen of 19:21, and what it teaches about the way back
+
+The window server was started again at 19:21 with the new bundle and the trace on. It died four times in a row
+and the machine rebooted. The report says it all:
+
+    SIGABRT in CoreDisplay_CreateDisplayForCGXDisplayDevice, with RedNaviMTLDriver loaded
+
+and the log of the plug-in, four times, one per start:
+
+    -[RedNaviMTLDevice initWithAcceleratorPort:] end: result 0x7f9758748000 class RedNaviMTLDevice, conforms to MTLDevice: yes
+    the plug-in is not let in or RADV is not usable in this process: no Metal device
+
+The cause is the rollback of the display test, not the bundle. The watcher of the trial saw the window server
+change and did what it does: it wrote `/Users/Shared/rednavi-off`, took the switches of CoreDisplay back and
+started the window server again. That leaves the machine in a state that cannot start a window server at all:
+the card drives the display (the framebuffer of the probe is published, the accelerator is registered), the
+switches of CoreDisplay are off, so the display is not ours, and the plug-in gives no Metal device for it.
+CoreDisplay asserts, and the machine ends in a reboot. `docs/M6_DISPLAY_ACCEL.md` says the same about the assert:
+it comes when the window server starts while the accelerator is already registered.
+
+Two states are safe: the card drives the display and the plug-in gives the window server a device (the desktop of
+the card), or the accelerator has not registered yet (the software desktop of the boot). The way back is a
+reboot: the accelerator registers 180 seconds after the boot, the window server starts before it, and the desktop
+of that boot is the software one. `scripts/rn_gpu_desktop.sh off` hot-restarts the window server into the state
+that cannot start, waits 45 seconds and reboots anyway. It reboots now, without the four starts in between.
+
+### The desktop of the card, from the boot
+
+The window server decides once, at its own start, whether the display of the card is the one of the machine.
+The accelerator registers 180 seconds after the boot (the boot-arg `rednavi_accel2_delay`), so the window
+server of the boot starts before it and the desktop is the software one. The desktop of the card is a second
+start of the window server, after the accelerator is there.
+
+That is what the new launch daemon `com.rednavi.gpu-desktop-boot` does: it waits for the accelerator, turns
+the switches of CoreDisplay on, opens the direct scanout and starts the window server again. It is armed with
+
+    sudo sh scripts/rn_gpu_desktop.sh boot on
+
+and taken away with `boot off`; `boot status` says whether it is armed and what it did. It does nothing while
+`/Users/Shared/rednavi-off` is there: that file is the way back and it can be made over SSH without a
+password. The daemon was armed and run on 2026-11-19: it found the accelerator at 19:33:07 and started the
+window server again, and the desktop of the card was up at 19:33.
+
+The user logs in again after it. Lowering `rednavi_accel2_delay` makes the window server of the boot come back
+before the login of the user, and the login is then the only one.
+
+## The desktop on the card, measured (2026-11-19, 19:00)
+
+The desktop of the RX 7600 runs on the card: the five switches of CoreDisplay are on, the direct scanout
+gate is on, the accelerator is registered and the display does about 31 confirmed flips a second. The
+plug-in is the development build 0.0.19 and the probe is 0.0.117. What follows is what the machine said.
+
+### What the display does
+
+| 2026-11-19, the desktop on the card | Measured |
+| --- | --- |
+| Confirmed flips | 30.8 a second (9067 to 9406 in 11 s, without a log stream attached) |
+| Command buffers of the compositor | 297 to 302 in 5 s, 11.87 to 12.18 ms each on average, 21.90 to 32.21 ms at worst |
+| Textures of the plug-in | 284 to 288 alive (123 to 137 MB), about 60 made and 60 gone a second |
+| The log of the plug-in | 10218 lines in 14 s, of which 10188 are the capability questions of the device |
+
+The rate of the display is the rate of the window server, as it was on 2026-11-18: the display engine can
+do 60, the compositor asks for about 31. The plug-in's own line says where the time goes:
+
+    commit: 302 command buffers in 5 s, 11.87 ms each on average, 32.21 ms at worst; textures alive 284 (123 MB), made so far 4665; copies of the caller's memory 6, gone 0, read-only 0, textures gone 0
+
+### The log of the compositor was mostly noise
+
+9780 of the 10218 lines in fourteen seconds were `supportsFamily: 1001 -> 0`, and 408 were
+`supportsMemorylessRenderTargets -> 0`: the compositor asks the capabilities of the device hundreds of
+times a second and the plug-in answered every one of them with a line. The lines cost little on their own
+(the rate of the flips was the same with a log stream attached and without), but they buried everything
+else. The answers are logged once per selector now, and the number of the questions is counted and
+reported in the five second line (`capability questions`).
+
+### The picture is right, the capture is not
+
+The screen of the card shows the windows of the applications. `screencapture` does not: the capture of
+1920x1080 holds the wallpaper and the menu bar of the frontmost application, and no window of Chrome,
+which is open with one window. This is the capture path, not the compositor: the desktop on the card is
+right, the copy the system takes of it is not. It was known from the trials of 2026-11-18 and it is still
+open.
+
+### The offscreen path, and the copy that was on one thread
+
+The dense case of the A/B (`scripts/rn_m6_damage_ab.sh`, 360 frames of 1080p, the whole screen changes
+every frame) was measured before and after the change of the threshold of the parallel copy:
+
+| 1080p, 360 frames | The copy on one thread | The copy on four threads |
+| --- | --- | --- |
+| The damage path off | 179.24 fps, mean 5.58 ms, p95 8.01 ms, max 10.72 ms | **213.35 fps, mean 4.69 ms, p95 7.14 ms, max 9.43 ms** |
+| The damage path on | 169.00 fps, mean 5.92 ms, p95 9.18 ms, max 18.61 ms | **211.58 fps, mean 4.73 ms, p95 6.98 ms, max 8.35 ms** |
+| The comparison and the writeback | 3085516800 bytes each | 3085516800 bytes each |
+| The frames over the budget of 60 and 100 fps | 0 and 1, then 1 and 5 | **0 and 0, then 0 and 0** |
+
+The threshold was 16 MB and a 1080p frame is 8.3 MB, so every frame of the compositor was compared and
+copied on one thread. It is 4 MB now. The damage path, which compares every row before it copies it, is
+nearly free with it (213.35 against 211.58 fps, where it cost 6 percent before).
+
+### The ICD of the build directory was a year old in the interface
+
+The offscreen matrix failed all the cases that need a device with `radv/amdgpu: failed to initialize
+device`, while the same tests against the ICD of the installed bundle passed. The cause is the interface
+version: `RN_UAPI_VERSION` went from 14 to 15 in `957280b` (the preamble and the command stream of a
+frame as one job), the kext speaks 15, and the ICD in `build/Release/vk` was built on 2026-11-17 and
+speaks 14. The bridge refuses the handshake (`-EPROTO`) and RADV says that the device could not be
+initialized; nothing says that the two sides are of different versions.
+
+The ICD of `build/Release/vk` was refreshed from the Mesa tree of `/Users/Shared/rednavi-air` (the
+build of 2026-11-19 18:32) and the matrix passes 25 of its 26 cases again. The one that fails,
+`texture-pressure`, fails because the card has no room for 36 live frames of 1080p while the desktop
+holds the card: the allocation of 8294400 bytes is refused and five of the twenty checks of the output
+fail with it. The other three profiles of the same case pass. The pool of the kext does not leak: it was
+482 and came back to 488 in half a minute.
+
+### The trace of the window server
+
+The stderr of the window server is `/dev/null`, so the pipeline trace of a client that cannot be read
+there was lost. `RN_PROFILE_TRACE_FILE` names a file the trace is written to as well (the file has to
+be writable by `_windowserver`, which runs the window server: `/Users/Shared` is world writable).
+`scripts/rn_desktop_trace.sh` collects the rate of the flips, the log of the plug-in and the trace, and
+prints the stages of the trace with their percentiles.
+
 ## The empty frame of the concurrent run: the cause, and the fix (2026-11-19)
 
 The concurrent case of the isolated run failed on the first try after the reboot: two frames of 240 came out

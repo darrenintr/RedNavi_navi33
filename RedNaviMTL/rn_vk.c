@@ -116,11 +116,25 @@ uint64_t rn_profile_start(void) {
     return profile_enabled ? rn_profile_now() : 0;
 }
 
+// The stderr of the window server is /dev/null, so the trace of a client that cannot be read there is written to a file when
+// RN_PROFILE_TRACE_FILE names one. The file is opened once and kept open, so that the trace does not pay for an open per line.
+static pthread_once_t trace_once = PTHREAD_ONCE_INIT;
+static FILE *trace_sink;
+static void open_trace_sink(void) {
+    const char *path = getenv("RN_PROFILE_TRACE_FILE");
+    if (path && *path) trace_sink = fopen(path, "a");
+}
+
 void rn_profile_emit(const char *stage, const char *path, uint64_t duration,
                      uint64_t bytes, int result, int64_t depth) {
-    fprintf(stderr, "rn_pipeline stage=%s path=%s ns=%" PRIu64 " bytes=%" PRIu64
+    char line[512];
+    const int n = snprintf(line, sizeof(line), "rn_pipeline stage=%s path=%s ns=%" PRIu64 " bytes=%" PRIu64
             " result=%d depth=%" PRId64 " pid=%d mono_ns=%" PRIu64 "\n",
             stage, path, duration, bytes, result, depth, getpid(), rn_profile_now());
+    if (n < 0) return;
+    fwrite(line, 1, (size_t)n, stderr);
+    pthread_once(&trace_once, open_trace_sink);
+    if (trace_sink) { fwrite(line, 1, (size_t)n, trace_sink); fflush(trace_sink); }
 }
 
 static void lock_submit(rn_vk *vk) {
