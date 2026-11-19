@@ -551,3 +551,11 @@ build/metal_command_lifecycle_test: tests/host/metal_command_lifecycle_test.m Re
 .PHONY: test-metal-command-lifecycle
 test-metal-command-lifecycle: build/metal_command_lifecycle_test
 	RN_MTL_ASYNC_FRAMES=1 ./build/metal_command_lifecycle_test
+
+build/metal_hang_test: tests/host/metal_hang_test.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_hang.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra $< -pthread -o $@
+
+.PHONY: test-metal-hang
+test-metal-hang: build/metal_hang_test
+	./build/metal_hang_test
