@@ -9,6 +9,10 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define RN_HANG_HISTORY 64            // the submissions whose digest is kept
 #define RN_HANG_TEXT 512              // the length of one digest
 #define RN_HANG_STATE_LINES 64        // the lines of the state of the card
@@ -41,5 +45,9 @@ void rn_hang_submit(rn_hang *h, const char *digest);
 // file under `dir`. The name of the file is returned, or NULL when the file could not be written.
 const char *rn_hang_dump(rn_hang *h, const char *dir, uint64_t serial, const char *wait_path, int wait_result, int recovered,
                          rn_hang_describe_fn describe, void *ctx);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif
