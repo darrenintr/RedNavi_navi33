@@ -36,8 +36,8 @@ run() {
     fi
     grep -E 'measured,' "$LOGS/$name.out" || true
     # The bytes the plug-in says it moved: the comparison and the writeback of the surface.
-    awk '/stage=compare / {for (i = 1; i <= NF; i++) if ($i ~ /^bytes=/) {split($i, b, "="); c += b[2]}} END {printf "    the comparison moved %d bytes\\n", c}' "$LOGS/$name.log"
-    awk '/stage=writeback / {for (i = 1; i <= NF; i++) if ($i ~ /^bytes=/) {split($i, b, "="); w += b[2]}} END {printf "    the writeback moved %d bytes\\n", w}' "$LOGS/$name.log"
+    awk '/stage=compare / {for (i = 1; i <= NF; i++) if ($i ~ /^bytes=/) {split($i, b, "="); c += b[2]}} END {printf "    the comparison moved %d bytes\n", c}' "$LOGS/$name.log"
+    awk '/stage=writeback / {for (i = 1; i <= NF; i++) if ($i ~ /^bytes=/) {split($i, b, "="); w += b[2]}} END {printf "    the writeback moved %d bytes\n", w}' "$LOGS/$name.log"
 }
 
 echo 'the dense case, the damage path off'
