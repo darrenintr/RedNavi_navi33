@@ -367,7 +367,7 @@ fail:
 void rn_vk_close(rn_vk *vk) {
     if (!vk) return;
     // An unconfirmed submission owns storage through process teardown.
-    if (vk->quarantined) return;
+    if (vk->quarantined || vk->frameSlots) return;
     image_cache_purge(vk);
     for (unsigned i = 0; i < RN_VK_FRAME_SLOTS; i++)
         if (vk->framePools[i]) vk->DestroyCommandPool(vk->dev, vk->framePools[i], NULL);
@@ -1170,6 +1170,7 @@ void *rn_vk_image_subresource(rn_vk_image *im, uint32_t level, uint32_t layer, u
 
 void *rn_vk_image_staging(rn_vk_image *im) { return rn_vk_image_subresource(im, 0, 0, NULL); }
 int rn_vk_image_ensure_staging(rn_vk *vk, rn_vk_image *image) {
+    if (!vk || vk->deviceFailed || !image) return 0;
     rn_vk_image *root = image->base ? image->base : image;
     if (root->stage) return 1;
     if (!root->lazySurface) return 0;
@@ -1205,8 +1206,8 @@ void rn_vk_image_host_wrote(rn_vk_image *im) {
 }
 
 void rn_vk_surface_host_wrote_rows(rn_vk_image *im, uint32_t first, uint32_t end) {
-    if (!im || first >= end || end > im->h) return;
-    if (!im->surfId || !im->initialized || !im->mirrorValid || (im->dirty && !im->dirtyEnd)) {
+    if (!im || !im->stage || first >= end || end > im->h) return;
+    if (im->base || !im->surfId || im->levels != 1 || im->layers != 1 || !im->initialized || !im->mirrorValid || (im->dirty && !im->dirtyEnd)) {
         rn_vk_image_host_wrote(im);
         return;
     }
@@ -1986,7 +1987,7 @@ int rn_vk_render_batch_retire(rn_vk_render_batch *batch) {
 }
 
 int rn_vk_image_sync_to_host(rn_vk *vk, rn_vk_image *image) {
-    if (!vk || !image) return 0;
+    if (!vk || vk->deviceFailed || !image) return 0;
     rn_vk_image *root = image->base ? image->base : image;
     if (!root->stage) return 0;
     if (!root->hostStale) return 1;

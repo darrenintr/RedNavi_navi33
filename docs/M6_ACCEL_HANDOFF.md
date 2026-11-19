@@ -13,9 +13,11 @@ set `RN_MTL_ASYNC_FRAMES=1`, `RN_MTL_SURFACE_DAMAGE=1`, and
   the Metal records, uploads, descriptor pools, framebuffers and scanout
   leases through completion and handoff. A shared resource, IOSurface ID or
   heap serializes the affected frames. Mixed buffers and externally backed
-  storage take the synchronous path. Event and fence waits let another queue
-  make progress. Timeout drains the queue before freeing anything. Device loss
-  stops admission. If the drain also fails without proving device loss, the
+  storage take the synchronous path. Dependency boundaries publish IOSurface
+  and caller-backed data before signaling and import the next segment after
+  its wait. Timeout drains the queue before freeing anything. A recoverable
+  submission error switches later command buffers to synchronous batches.
+  Device loss stops admission. If the drain also fails without proving device loss, the
   plug-in quarantines the affected device and storage through process teardown.
 - **Metal scheduling.** Vulkan acceptance schedules a GPU command buffer.
   Software-only event operations schedule when they reach the software
@@ -44,6 +46,7 @@ For driver validation run the offscreen preflight with the existing lab ICD
 and driver, then compare the same scenes with the switches varied one at a
 time. Capture `render_async` submit depth, commit age percentiles, upload
 and writeback bytes, fence/queue drain outcomes, cache and mapping pressure.
+GPU-side staging timestamps remain available on the synchronous path.
 Check the 48-frame test and alternating 1080p targets, cross-queue events,
 seed-stable writes and 4K capture before the separate supervised live trial.
 The live acceptance target remains correct ordered 1080p content with

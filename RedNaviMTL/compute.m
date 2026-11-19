@@ -1436,7 +1436,7 @@ static RNFenceOp *rn_fence_op(id<MTLDevice> device, id<MTLFence> fence, BOOL wai
 - (BOOL)commitBodyWithFrame:(NSSet *)frame;
 - (void)publishScheduled;
 - (void)publishCompletion;
-- (NSSet *)noCopyBuffersUsed;
+- (NSSet *)noCopyBuffersUsedFrom:(NSUInteger)index;
 @end
 
 @implementation RedNaviMTLComputeCommandEncoder
@@ -1926,6 +1926,7 @@ static NSMutableArray<NSSet *> *pendingFrames;
 static NSLock *frameRecording;
 static dispatch_queue_t frameRetirement;
 static unsigned synchronousUsers, synchronousWaiters;
+static atomic_bool frameOverlapDisabled;
 static _Thread_local unsigned inCommandHandler;
 
 static BOOL rn_async_frames_enabled(void) {
@@ -1951,10 +1952,11 @@ static BOOL rn_frame_available(NSSet *keys) {
     return YES;
 }
 
-static void rn_frame_enter(NSSet *keys) {
+static NSSet *rn_frame_enter(NSSet *keys) {
     [frameCondition lock];
+    while (keys && !frameOverlapDisabled && !rn_frame_available(keys)) [frameCondition wait];
+    if (frameOverlapDisabled) keys = nil;
     if (keys) {
-        while (!rn_frame_available(keys)) [frameCondition wait];
         [pendingFrames addObject:keys];
     } else {
         synchronousWaiters++;
@@ -1963,6 +1965,7 @@ static void rn_frame_enter(NSSet *keys) {
         synchronousUsers++;
     }
     [frameCondition unlock];
+    return keys;
 }
 
 static void rn_frame_leave(NSSet *keys) {
@@ -1991,7 +1994,7 @@ static BOOL rn_reserve_buffer(NSMutableSet *keys, RedNaviMTLBuffer *b) {
 }
 
 static NSSet *rn_frame_resources(NSArray *records) {
-    if (!records.count || records.count > RN_VK_RENDER_BATCH_LIMIT ||
+    if (frameOverlapDisabled || !records.count || records.count > RN_VK_RENDER_BATCH_LIMIT ||
         getenv("RN_DUMP_PASSES") || getenv("RN_VK_DISABLE_RENDER_BATCH")) return nil;
     NSMutableSet *keys = [NSMutableSet new];
     for (id record in records) {
@@ -2019,6 +2022,69 @@ static void rn_call_command_handlers(NSArray *handlers, id<MTLCommandBuffer> com
     inCommandHandler++;
     for (MTLCommandBufferHandler handler in handlers) handler(command);
     inCommandHandler--;
+}
+
+static BOOL rn_sync_record(id record) {
+    return [record isKindOfClass:[RNEventOp class]] || [record isKindOfClass:[RNFenceOp class]];
+}
+
+// Import the next segment after its event or fence dependencies have fired.
+// Publish its CPU-visible writes before signaling any later dependency.
+static BOOL rn_import_segment(NSArray *records, NSUInteger first, NSMutableOrderedSet<RedNaviMTLTexture *> *surfWritten) {
+    NSMutableOrderedSet<RedNaviMTLTexture *> *surfUsed = [NSMutableOrderedSet orderedSet];
+    [surfWritten removeAllObjects];
+    void (^note)(RedNaviMTLTexture *, BOOL) = ^(RedNaviMTLTexture *t, BOOL written) {
+        while (t && t->parent) t = t->parent;
+        if (!t || (!t->surf && !t->srcBuf && !t->srcRaw)) return;
+        [surfUsed addObject:t];
+        if (written) [surfWritten addObject:t];
+    };
+    for (; first < records.count; first++) {
+        id rec = records[first];
+        if (rn_sync_record(rec)) break;
+        if ([rec isKindOfClass:[RNRenderPass class]]) {
+            RNRenderPass *rp = rec;
+            for (unsigned i = 0; i < rp->nt; i++) { note(rp->tex[i], rp->store[i]); note(rp->resolve[i], YES); }
+            note(rp->depthTexture, !rp->depth.discard);
+            for (RNDraw *draw in rp->draws) {
+                RedNaviMTLRenderPipelineState *pipeline = draw->pso;
+                for (unsigned stage = 0; stage < 2; stage++) {
+                    for (unsigned i = 0; i < 16; i++) note(draw->texs[stage][i], NO);
+                    if (!pipeline) continue;
+                    for (unsigned i = 0; i < pipeline->n[stage]; i++) {
+                        unsigned index = pipeline->mi[stage][i];
+                        if ((pipeline->kind[stage][i] & 0xff) == RN_VK_STORAGE_IMAGE && index < 16)
+                            note(draw->texs[stage][index], YES);
+                    }
+                }
+            }
+        } else if ([rec isKindOfClass:[RNBlit class]]) {
+            RNBlit *bl = rec;
+            note(bl->st, NO);
+            note(bl->dt, YES);
+        } else {
+            RNDispatch *dp = rec;
+            for (unsigned i = 0; i < 16; i++) note(dp->texs[i], NO);
+            RedNaviMTLComputePipelineState *pipeline = dp->pso;
+            if (!pipeline) continue;
+            for (unsigned i = 0; i < pipeline->nbind; i++) {
+                unsigned index = pipeline->metalIndex[i];
+                if ((pipeline->kind[i] & 0xff) == RN_VK_STORAGE_IMAGE && index < 16)
+                    note(dp->texs[index], YES);
+            }
+        }
+    }
+    for (RedNaviMTLTexture *texture in surfUsed) {
+        if (![texture syncFromSurface]) return NO;
+        [texture syncFromBuffer];
+    }
+    return YES;
+}
+
+static BOOL rn_writeback_surfaces(NSOrderedSet<RedNaviMTLTexture *> *textures) {
+    for (RedNaviMTLTexture *texture in textures)
+        if (texture->surf && ![texture syncToSurface]) return NO;
+    return YES;
 }
 
 @implementation RedNaviMTLCommandBuffer
@@ -2279,10 +2345,11 @@ static RedNaviMTLTexture *rn_attachment_view(id<MTLTexture> texture, NSUInteger 
 }
 // The buffers over the caller's memory that this command buffer uses: the ones bound in the dispatches and in the draws, and the ones a blit copies. A buffer that is not in
 // this set is not copied at all: the copy of a buffer of another command buffer may be the copy of memory that is gone.
-- (NSSet *)noCopyBuffersUsed {
+- (NSSet *)noCopyBuffersUsedFrom:(NSUInteger)index {
     NSMutableSet *out = [NSMutableSet set];
-    for (id rec in records) {
-        if ([rec isKindOfClass:[RNEventOp class]] || [rec isKindOfClass:[RNFenceOp class]]) continue;
+    for (; index < records.count; index++) {
+        id rec = records[index];
+        if (rn_sync_record(rec)) break;
         if ([rec isKindOfClass:[RNRenderPass class]]) {
             RNRenderPass *rp = rec;
             for (RNDraw *dw in rp->draws) {
@@ -2350,8 +2417,9 @@ static RedNaviMTLTexture *rn_attachment_view(id<MTLTexture> texture, NSUInteger 
         @autoreleasepool {
             const uint64_t t0 = mach_absolute_time();
             NSSet *frame = self->executionQueue ? rn_frame_resources(self->records) : nil;
-            if (frame) [frameRecording lock];
-            if (self->executionQueue) rn_frame_enter(frame);
+            const BOOL recording = frame != nil;
+            if (recording) [frameRecording lock];
+            if (self->executionQueue) frame = rn_frame_enter(frame);
             rn_vk_submit_observer previous = rn_vk_observe_submits((rn_vk_submit_observer){
                 rn_command_accepted, (__bridge void *)self});
             BOOL deferred = self->st != MTLCommandBufferStatusError && [self commitBodyWithFrame:frame];
@@ -2360,7 +2428,7 @@ static RedNaviMTLTexture *rn_attachment_view(id<MTLTexture> texture, NSUInteger 
                 [self publishCompletion];
                 if (self->executionQueue) rn_frame_leave(frame);
             }
-            if (frame) [frameRecording unlock];
+            if (recording) [frameRecording unlock];
             rn_commit_stats(mach_absolute_time() - t0);
         }
     };
@@ -2379,55 +2447,10 @@ static RedNaviMTLTexture *rn_attachment_view(id<MTLTexture> texture, NSUInteger 
         [self fail:@"RADV is not available"];
         return NO;
     }
-    // IOSurface-backed textures: what the surface holds goes to the images first, what the command buffer wrote goes back to the surface afterwards
-    NSMutableOrderedSet<RedNaviMTLTexture *> *surfUsed = [NSMutableOrderedSet orderedSet], *surfWritten = [NSMutableOrderedSet orderedSet];
-    void (^note)(RedNaviMTLTexture *, BOOL) = ^(RedNaviMTLTexture *t, BOOL written) {
-        while (t && t->parent) t = t->parent;
-        if (!t || (!t->surf && !t->srcBuf && !t->srcRaw)) return;
-        [surfUsed addObject:t];
-        if (written) [surfWritten addObject:t];
-    };
-    for (id rec in records) {
-        if ([rec isKindOfClass:[RNRenderPass class]]) {
-            RNRenderPass *rp = rec;
-            for (unsigned i = 0; i < rp->nt; i++) { note(rp->tex[i], rp->store[i]); note(rp->resolve[i], YES); }
-            note(rp->depthTexture, !rp->depth.discard);
-            for (RNDraw *draw in rp->draws) {
-                RedNaviMTLRenderPipelineState *pipeline = draw->pso;
-                for (unsigned stage = 0; stage < 2; stage++) {
-                    for (unsigned i = 0; i < 16; i++) note(draw->texs[stage][i], NO);
-                    if (!pipeline) continue;
-                    for (unsigned i = 0; i < pipeline->n[stage]; i++) {
-                        unsigned index = pipeline->mi[stage][i];
-                        if ((pipeline->kind[stage][i] & 0xff) == RN_VK_STORAGE_IMAGE && index < 16)
-                            note(draw->texs[stage][index], YES);
-                    }
-                }
-            }
-        } else if ([rec isKindOfClass:[RNEventOp class]] || [rec isKindOfClass:[RNFenceOp class]]) {
-            // no textures
-        } else if ([rec isKindOfClass:[RNBlit class]]) {
-            RNBlit *bl = rec;
-            note(bl->st, NO);
-            note(bl->dt, YES);
-        } else {
-            RNDispatch *dp = rec;
-            for (unsigned i = 0; i < 16; i++) note(dp->texs[i], NO);
-            RedNaviMTLComputePipelineState *pipeline = dp->pso;
-            if (!pipeline) continue;
-            for (unsigned i = 0; i < pipeline->nbind; i++) {
-                unsigned index = pipeline->metalIndex[i];
-                if ((pipeline->kind[i] & 0xff) == RN_VK_STORAGE_IMAGE && index < 16)
-                    note(dp->texs[index], YES);
-            }
-        }
-    }
-    for (RedNaviMTLTexture *t in surfUsed) {
-        if (![t syncFromSurface]) {
-            [self fail:@"the IOSurface could not be prepared for GPU use"];
-            return NO;
-        }
-        [t syncFromBuffer];
+    NSMutableOrderedSet<RedNaviMTLTexture *> *surfWritten = [NSMutableOrderedSet orderedSet];
+    if (!rn_import_segment(records, 0, surfWritten)) {
+        [self fail:@"the IOSurface could not be prepared for GPU use"];
+        return NO;
     }
     const uint64_t imported = profile ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
     {   // /Users/Shared/rednavi-trace: what each command buffer draws (a client such as WindowServer has no environment to set)
@@ -2467,28 +2490,56 @@ static RedNaviMTLTexture *rn_attachment_view(id<MTLTexture> texture, NSUInteger 
                 rn_log("  commit start: buffer %p offset %lu: %s", dw->bufs[0][1], (unsigned long)dw->offs[0][1], hx);
             }
         }
-    NSSet *noCopy = [self noCopyBuffersUsed];       // the buffers over the caller's memory that this command buffer uses: only those are copied
+    NSSet *noCopy = [self noCopyBuffersUsedFrom:0];
     [RedNaviMTLBuffer syncNoCopyIn:YES forBuffers:noCopy];
     rn_vk_render_batch *renderBatch = NULL;
     NSMutableArray<NSValue *> *renderUploads = nil;
     unsigned passCount = 0;
-    const io_connect_t direct = surfWritten.count ? rn_direct_scanout_connection() : 0;
+    io_connect_t direct = surfWritten.count ? rn_direct_scanout_connection() : 0;
     struct { RNScanoutCopy copies[2]; } scanout = {0};
     unsigned scanoutCount = 0;
     id lastRecord = records.lastObject;
     const char *dumpPasses = getenv("RN_DUMP_PASSES");
     const unsigned batchLimit = dumpPasses || getenv("RN_VK_DISABLE_RENDER_BATCH") ? 1 : RN_VK_RENDER_BATCH_LIMIT;
-    for (id rec in records) {
+    BOOL importSegment = NO;
+    for (NSUInteger index = 0; index < records.count; index++) {
+        id rec = records[index];
+        const BOOL syncRecord = rn_sync_record(rec);
+        if (importSegment && !syncRecord) {
+            if (st == MTLCommandBufferStatusError) break;
+            if (!rn_import_segment(records, index, surfWritten)) {
+                [self fail:@"the IOSurface could not be prepared after the dependency"];
+                break;
+            }
+            noCopy = [self noCopyBuffersUsedFrom:index];
+            [RedNaviMTLBuffer syncNoCopyIn:YES forBuffers:noCopy];
+            direct = surfWritten.count ? rn_direct_scanout_connection() : 0;
+            importSegment = NO;
+        }
         const BOOL render = [rec isKindOfClass:[RNRenderPass class]];
         if (renderBatch && !render) {
             [self finishRenderBatch:renderBatch uploads:renderUploads];
             renderBatch = NULL;
         }
         if (st == MTLCommandBufferStatusError) break;
+        if (syncRecord) {
+            if (!rn_writeback_surfaces(surfWritten)) {
+                [self fail:@"IOSurface writeback failed before the dependency"];
+                break;
+            }
+            [surfWritten removeAllObjects];
+            [RedNaviMTLBuffer syncNoCopyIn:NO forBuffers:noCopy];
+            noCopy = nil;
+            importSegment = YES;
+        }
         if (render) {
             if (!renderBatch) {
                 renderBatch = frame ? rn_vk_render_batch_begin_async(vk) : rn_vk_render_batch_begin(vk);
-                if (!renderBatch) { [self fail:@"could not begin the render submission"]; break; }
+                if (!renderBatch) {
+                    if (frame) frameOverlapDisabled = true;
+                    [self fail:@"could not begin the render submission"];
+                    break;
+                }
                 if (!renderUploads) renderUploads = [NSMutableArray new];
                 passCount = 0;
             }
@@ -2580,14 +2631,8 @@ static RedNaviMTLTexture *rn_attachment_view(id<MTLTexture> texture, NSUInteger 
             return;
         }
         const uint64_t rendered = profile ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
-        if (self->st != MTLCommandBufferStatusError) {
-            for (RedNaviMTLTexture *texture in surfWritten) {
-                if (texture->surf && ![texture syncToSurface]) {
-                    [self fail:@"the IOSurface could not be updated after GPU completion"];
-                    break;
-                }
-            }
-        }
+        if (self->st != MTLCommandBufferStatusError && !rn_writeback_surfaces(surfWritten))
+            [self fail:@"the IOSurface could not be updated after GPU completion"];
         const BOOL ready = self->st != MTLCommandBufferStatusError;
         for (unsigned i = 0; i < scanoutCount; i++)
             rn_scanout_finish(direct, scanout.copies[i].lease, scanout.copies[i].texture->surfSeed, ready);
@@ -2624,7 +2669,10 @@ static RedNaviMTLTexture *rn_attachment_view(id<MTLTexture> texture, NSUInteger 
             dispatch_async(frameRetirement, ^{
                 @autoreleasepool {
                     const int result = rn_vk_render_batch_retire(renderBatch);
-                    if (result) [self fail:[NSString stringWithFormat:@"render submission failed (%d)", result]];
+                    if (result) {
+                        frameOverlapDisabled = true;
+                        [self fail:[NSString stringWithFormat:@"render submission failed (%d)", result]];
+                    }
                     if (result == RN_VK_UNCONFIRMED) {
                         // Keep the recorded resources and raw uploads alive. The
                         // unconfirmed copy may still own its scanout reservation.
@@ -2639,6 +2687,7 @@ static RedNaviMTLTexture *rn_attachment_view(id<MTLTexture> texture, NSUInteger 
             });
             return YES;
         }
+        frameOverlapDisabled = true;
         rn_finish_uploads(vk, renderUploads, NO);
         [self fail:[NSString stringWithFormat:@"render submission failed (%d)", rc]];
     } else if (renderBatch) [self finishRenderBatch:renderBatch uploads:renderUploads];

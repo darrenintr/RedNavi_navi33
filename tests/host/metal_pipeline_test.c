@@ -99,7 +99,7 @@ static void free_buffer(VkDevice dev, VkCommandPool pool, uint32_t count, const 
 }
 static void destroy_framebuffer(VkDevice dev, VkFramebuffer fb, const VkAllocationCallbacks *a) {
     (void)dev; (void)a;
-    assert_idle(); assert(fb); gpu.destroyed++;
+    assert(fb && ((uintptr_t)fb <= gpu.signaled || (uintptr_t)fb > gpu.pending)); gpu.destroyed++;
 }
 static void destroy_fence(VkDevice dev, VkFence fence, const VkAllocationCallbacks *a) {
     (void)dev; (void)a;
@@ -107,11 +107,11 @@ static void destroy_fence(VkDevice dev, VkFence fence, const VkAllocationCallbac
 }
 static VkResult reset_pool(VkDevice dev, VkDescriptorPool pool, VkDescriptorPoolResetFlags flags) {
     (void)dev; (void)flags;
-    assert_idle(); assert(pool); gpu.reset++; return VK_SUCCESS;
+    assert(pool && (uintptr_t)pool <= gpu.signaled); gpu.reset++; return VK_SUCCESS;
 }
 static void destroy_pool(VkDevice dev, VkDescriptorPool pool, const VkAllocationCallbacks *a) {
     (void)dev; (void)a;
-    assert_idle(); assert(pool); gpu.discarded++;
+    assert(pool && ((uintptr_t)pool <= gpu.signaled || (uintptr_t)pool > gpu.pending)); gpu.discarded++;
 }
 
 typedef struct { rn_vk *vk; int result; } worker_args;
@@ -203,6 +203,8 @@ static rn_vk_render_batch *record_frame(rn_vk *vk) {
     rn_vk_render_batch *frame = rn_vk_render_batch_begin_async(vk);
     assert(frame);
     frame->count = 1;
+    frame->passes[0].framebuffer = (VkFramebuffer)(uintptr_t)(gpu.created + 1);
+    frame->passes[0].descriptors.handle = (VkDescriptorPool)(uintptr_t)(gpu.created + 1);
     return frame;
 }
 
@@ -282,6 +284,44 @@ static void test_damage_upload(rn_vk *vk) {
     assert(image.dirty && !image.dirtyEnd);
 }
 
+static rn_vk_image *cached_surface(uint32_t plane, size_t pitch, size_t size) {
+    rn_vk_image *image = calloc(1, sizeof(*image));
+    rn_vk_buffer *stage = calloc(1, sizeof(*stage));
+    assert(image && stage);
+    stage->size = size;
+    image->stage = stage;
+    image->allocationBytes = 2 * size;
+    image->surfId = 17;
+    image->surfPlane = plane;
+    image->surfPitch = pitch;
+    image->format = RN_VK_BGRA8;
+    image->viewType = VK_IMAGE_VIEW_TYPE_2D;
+    image->w = 3;
+    image->h = 6;
+    image->d = image->layers = image->levels = image->samples = 1;
+    image->lazySurface = image->mirrorValid = 1;
+    return image;
+}
+
+static void test_surface_cache(rn_vk *vk) {
+    vk->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    rn_vk_image *base = cached_surface(0, 16, 96);
+    rn_vk_image *plane = cached_surface(1, 16, 96);
+    rn_vk_image *pitch = cached_surface(0, 32, 96);
+    rn_vk_image_destroy(vk, base);
+    rn_vk_image_destroy(vk, plane);
+    rn_vk_image_destroy(vk, pitch);
+    assert(vk->imageCacheStageBytes == 288 && vk->imageCacheBytes == 576);
+    rn_vk_image *match = rn_vk_image_create_surface_plane(vk, RN_VK_BGRA8, 3, 6, 17, 1, 16);
+    assert(match == plane && rn_vk_image_mirror_valid(match));
+    assert(vk->imageCacheStageBytes == 192 && vk->imageCacheBytes == 384);
+    rn_vk_image_destroy(vk, match);
+    rn_vk_image *large = cached_surface(0, 64, RN_VK_IMAGE_CACHE_STAGE_BYTES);
+    rn_vk_image_destroy(vk, large);
+    assert(vk->imageCacheStageBytes == RN_VK_IMAGE_CACHE_STAGE_BYTES && vk->imageCacheBytes == RN_VK_IMAGE_CACHE_BYTES);
+    assert(image_cache_purge(vk) && !vk->imageCacheStageBytes && !vk->imageCacheBytes);
+}
+
 static void test_surface_rows(void) {
     unsigned char surface[] = {1, 2, 99, 3, 4, 99};
     unsigned char mirror[] = {1, 2, 3, 4};
@@ -331,6 +371,7 @@ int main(void) {
     assert(query_reads == (vk.readbackQueries ? 2u : 0u));
     test_surface_rows();
     test_damage_upload(&vk);
+    test_surface_cache(&vk);
     test_frame_ring(&vk);
     pthread_mutex_destroy(&vk.renderPoolLock);
     pthread_mutex_destroy(&vk.submitLock);

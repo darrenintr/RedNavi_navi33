@@ -85,6 +85,31 @@ static void test_reservation(void) {
     rn_frame_leave(nil);
 }
 
+@interface RNMockSurfaceTexture : RedNaviMTLTexture {
+@public
+    unsigned imports;
+}
+@end
+@implementation RNMockSurfaceTexture
+- (BOOL)syncFromSurface { imports++; return YES; }
+@end
+
+static void test_event_boundaries(void) {
+    RNMockSurfaceTexture *producer = [RNMockSurfaceTexture new], *consumer = [RNMockSurfaceTexture new];
+    static const uint8_t data;
+    // Use a client backing for import discovery without opening Vulkan.
+    producer->srcRaw = consumer->srcRaw = &data;
+    RNBlit *write = [RNBlit new], *read = [RNBlit new];
+    write->dt = producer;
+    read->st = consumer;
+    NSArray *work = @[write, [RNEventOp new], read];
+    NSMutableOrderedSet *written = [NSMutableOrderedSet new];
+    assert(rn_import_segment(work, 0, written));
+    assert(producer->imports == 1 && consumer->imports == 0 && [written containsObject:producer]);
+    assert(rn_import_segment(work, 2, written));
+    assert(producer->imports == 1 && consumer->imports == 1 && !written.count);
+}
+
 static void test_iosurface_rows(void) {
     const size_t width = 3840, rows = 2160, row = width * 4, pitch = row + 64;
     NSDictionary *properties = @{
@@ -128,8 +153,9 @@ int main(void) {
         assert(rn_async_frames_enabled());
         test_callbacks();
         test_reservation();
+        test_event_boundaries();
         test_iosurface_rows();
-        puts("Metal wait and callback ordering, frame conflicts, and 4K IOSurface damage: PASS");
+        puts("Metal callbacks, frame conflicts, event boundaries, and 4K IOSurface damage: PASS");
     }
     return 0;
 }
