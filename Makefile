@@ -262,9 +262,9 @@ $(OUT)/mtl_probe: RedNaviMTL/mtl_probe.m
 	@mkdir -p $(OUT)
 	clang -arch x86_64 -mmacosx-version-min=12.0 -framework Metal -framework Foundation $< -o $@
 
-$(OUT)/ca_renderer_test: tools/ca_renderer_test.m
+$(OUT)/ca_renderer_test: tools/ca_renderer_test.m tools/ca_dynamic_scene.m tools/ca_dynamic_scene.h
 	@mkdir -p $(OUT)
-	clang -O2 -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -framework Cocoa -framework Metal -framework QuartzCore -framework IOKit -framework IOSurface $< -o $@
+	clang -O2 -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -framework Cocoa -framework Metal -framework QuartzCore -framework IOKit -framework IOSurface $(filter %.m,$^) -o $@
 
 $(OUT)/mtl_init_harness: tools/mtl_init_harness.m tools/rn_mtl_color_planes.m mesa-bridge/test/vk_dispatch_spv.h mesa-bridge/test/vk_copy2_spv.h
 	@mkdir -p $(OUT)

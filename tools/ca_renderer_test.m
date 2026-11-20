@@ -13,6 +13,7 @@
 #include <execinfo.h>
 #include <signal.h>
 #include <unistd.h>
+#include "ca_dynamic_scene.h"
 
 extern void instrumentObjcMessageSends(BOOL);
 static int compare_seconds(const void *a, const void *b) {
@@ -250,6 +251,7 @@ int main(int argc, char **argv) {
         printf("device %s (%s)\n", dev.name.UTF8String, class_getName(object_getClass(dev)));
         id<MTLCommandQueue> q = [dev newCommandQueue];
         if (getenv("RN_TRACE_ENC")) trace_install(dev, q);
+        if (getenv("RN_DYNAMIC_UI_TEST")) return rn_ca_dynamic_scene(dev, q, @(argv[2]));
         unsigned perfFrames = 0;
         const char *perf = getenv("RN_COMPOSITE_FRAMES");
         if (perf) {

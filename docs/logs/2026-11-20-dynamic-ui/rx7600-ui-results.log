@@ -1,0 +1,171 @@
+RX 7600 / macOS 15.8.2 (24H232)
+Matched RADV SHA-256 a996126debbe402a85b64f388a41acd75b8ea24fd2f93a3112e12dbd100cb6f4
+
+exact-baseline
+dynamic 1200 frames: 23 failed, 30178 wrong pixels, 273 outside coverage, 70 in vacated pixels, first_failure=10
+dynamic steady frames: 0 over 30 FPS budget, 0 over 60 FPS budget, max 9.494 ms
+
+baseline
+dynamic 120 frames: 1 failed, 3102 wrong pixels, 24 outside coverage, first_failure=20
+dynamic steady frames: 0 over 30 FPS budget, 0 over 60 FPS budget, max 5.638 ms
+
+baseline-repeat
+dynamic 120 frames: 3 failed, 3854 wrong pixels, 7 outside coverage, first_failure=25
+dynamic steady frames: 0 over 30 FPS budget, 0 over 60 FPS budget, max 5.890 ms
+
+no-batch
+dynamic 120 frames: 2 failed, 2857 wrong pixels, 25 outside coverage, first_failure=25
+dynamic steady frames: 0 over 30 FPS budget, 0 over 60 FPS budget, max 6.656 ms
+
+no-descriptors
+dynamic 120 frames: 7 failed, 11352 wrong pixels, 133 outside coverage, first_failure=11
+dynamic steady frames: 0 over 30 FPS budget, 0 over 60 FPS budget, max 13.578 ms
+
+async
+dynamic 120 frames: 1 failed, 1677 wrong pixels, 15 outside coverage, first_failure=90
+dynamic steady frames: 0 over 30 FPS budget, 0 over 60 FPS budget, max 6.591 ms
+
+full-damage
+dynamic 120 frames: 5 failed, 7227 wrong pixels, 37 outside coverage, first_failure=35
+dynamic steady frames: 0 over 30 FPS budget, 0 over 60 FPS budget, max 6.123 ms
+
+no-mirror
+dynamic 120 frames: 1 failed, 1383 wrong pixels, 9 outside coverage, first_failure=20
+dynamic steady frames: 0 over 30 FPS budget, 0 over 60 FPS budget, max 5.844 ms
+
+no-pipeline-cache
+dynamic 120 frames: 1 failed, 1519 wrong pixels, 10 outside coverage, first_failure=80
+dynamic steady frames: 0 over 30 FPS budget, 0 over 60 FPS budget, max 5.915 ms
+
+no-dcc
+dynamic 120 frames: 2 failed, 3526 wrong pixels, 20 outside coverage, first_failure=35
+dynamic steady frames: 0 over 30 FPS budget, 0 over 60 FPS budget, max 5.801 ms
+
+trace
+dynamic 120 frames: 6 failed, 6246 wrong pixels, 49 outside coverage, first_failure=10
+dynamic steady frames: 0 over 30 FPS budget, 69 over 60 FPS budget, max 31.213 ms
+
+long-before-upload
+dynamic 1200 frames: 12 failed, 12984 wrong pixels, 94 outside coverage, 11 in vacated pixels, first_failure=25
+dynamic steady frames: 0 over 30 FPS budget, 0 over 60 FPS budget, max 5.995 ms
+
+long-readback
+dynamic 1200 frames: 8 failed, 8022 wrong pixels, 71 outside coverage, 14 in vacated pixels, first_failure=130
+dynamic steady frames: 0 over 30 FPS budget, 0 over 60 FPS budget, max 11.209 ms
+
+long-no-image-cache
+dynamic 1200 frames: 15 failed, 17921 wrong pixels, 125 outside coverage, 21 in vacated pixels, first_failure=70
+dynamic steady frames: 0 over 30 FPS budget, 0 over 60 FPS budget, max 6.122 ms
+
+long-split
+dynamic 1200 frames: 0 failed, 0 wrong pixels, 0 outside coverage, 0 in vacated pixels, first_failure=-1
+dynamic steady frames: 0 over 30 FPS budget, 0 over 60 FPS budget, max 6.101 ms
+
+long-syncshaders
+dynamic 1200 frames: 0 failed, 0 wrong pixels, 0 outside coverage, 0 in vacated pixels, first_failure=-1
+dynamic steady frames: 0 over 30 FPS budget, 0 over 60 FPS budget, max 6.564 ms
+
+subpass-baseline
+dynamic 1200 frames: 23 failed, 31201 wrong pixels, 206 outside coverage, 38 in vacated pixels, first_failure=25
+dynamic steady frames: 0 over 30 FPS budget, 0 over 60 FPS budget, max 7.270 ms
+
+subpass-color
+dynamic 1200 frames: 0 failed, 0 wrong pixels, 0 outside coverage, 0 in vacated pixels, first_failure=-1
+dynamic steady frames: 1 over 30 FPS budget, 2 over 60 FPS budget, max 62.030 ms
+
+subpass-frag
+dynamic 1200 frames: 0 failed, 0 wrong pixels, 0 outside coverage, 0 in vacated pixels, first_failure=-1
+dynamic steady frames: 0 over 30 FPS budget, 0 over 60 FPS budget, max 6.428 ms
+
+split-blend-start
+dynamic 1200 frames: 48 failed, 61929 wrong pixels, 598 outside coverage, 80 in vacated pixels, first_failure=49
+dynamic steady frames: 0 over 30 FPS budget, 0 over 60 FPS budget, max 8.731 ms
+
+fixed-default
+dynamic 1200 frames: 0 failed, 0 wrong pixels, 0 outside coverage, 0 in vacated pixels, first_failure=-1
+dynamic steady frames: 0 over 30 FPS budget, 0 over 60 FPS budget, max 6.850 ms
+
+fixed-default-repeat
+dynamic 1200 frames: 0 failed, 0 wrong pixels, 0 outside coverage, 0 in vacated pixels, first_failure=-1
+dynamic steady frames: 0 over 30 FPS budget, 0 over 60 FPS budget, max 7.122 ms
+
+fixed-no-batch
+dynamic 1200 frames: 0 failed, 0 wrong pixels, 0 outside coverage, 0 in vacated pixels, first_failure=-1
+dynamic steady frames: 0 over 30 FPS budget, 0 over 60 FPS budget, max 7.184 ms
+
+fixed-no-descriptors
+dynamic 1200 frames: 0 failed, 0 wrong pixels, 0 outside coverage, 0 in vacated pixels, first_failure=-1
+dynamic steady frames: 2 over 30 FPS budget, 2 over 60 FPS budget, max 53.234 ms
+
+fixed-async
+dynamic 1200 frames: 0 failed, 0 wrong pixels, 0 outside coverage, 0 in vacated pixels, first_failure=-1
+dynamic steady frames: 0 over 30 FPS budget, 0 over 60 FPS budget, max 11.755 ms
+
+fixed-full-damage
+dynamic 1200 frames: 0 failed, 0 wrong pixels, 0 outside coverage, 0 in vacated pixels, first_failure=-1
+dynamic steady frames: 0 over 30 FPS budget, 0 over 60 FPS budget, max 9.534 ms
+
+fixed-surface-damage
+dynamic 1200 frames: 0 failed, 0 wrong pixels, 0 outside coverage, 0 in vacated pixels, first_failure=-1
+dynamic steady frames: 0 over 30 FPS budget, 0 over 60 FPS budget, max 7.000 ms
+
+fixed-trace
+dynamic 120 frames: 0 failed, 0 wrong pixels, 0 outside coverage, 0 in vacated pixels, first_failure=-1
+dynamic steady frames: 0 over 30 FPS budget, 47 over 60 FPS budget, max 28.560 ms
+
+final-smoke
+dynamic 1200 frames: 0 failed, 0 wrong pixels, 0 outside coverage, 0 in vacated pixels, first_failure=-1
+dynamic steady frames: 0 over 30 FPS budget, 0 over 60 FPS budget, max 6.067 ms
+
+Frame 10, traced baseline and patch
+dynamic frame 10 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=14.846
+dynamic frame 10 wrong=1062 outside=0 first=64,79 max_delta=191 render_ms=10.278
+Exact RGBA comparison, pass dump vs IOSurface: 0 of 49,152 differing pixels in both runs.
+Exact RGBA comparison, before vs after: 1,164 changed pixels, max channel delta 191.
+Independent Vulkan 1.2 SPIR-V validation: 10 of 10 stage dumps per bundle passed.
+
+Vulkan/Metal tests
+4x MSAA resolve, depth/stencil tests, indirect and indexed indirect draws passed
+Vertex shader selected only layer 1 of three framebuffer layers
+Two passes preserved output through one backing-image readback
+Depth bias and the explicit barrier between draws passed
+Opaque and blended draws matched with clear, batched load and separate load
+attachment_status=0
+rn_vk: device AMD Radeon RX 7600 (RADV NAVI33)
+rn_vk_selftest: 0 of 256 values wrong
+rn_vk_selftest: the image of a surface is reused with its mirror
+selftest_status=0
+descriptor pool reuse, growth, exclusive checkout, failed-pass exclusion and opt-out: PASS
+mock frame ring, fence ordering, quarantine, recovery and IOSurface damage: PASS
+opt-in trace, queue depth, fence outcomes and recovery: PASS
+Metal callbacks, frame conflicts, event boundaries, and 4K IOSurface damage: PASS
+AIR external validator self-test: success, rejection and missing tool verified
+
+1080p frame budget
+
+profile-before-0
+1080p offscreen IOSurface: 360 measured, 0 invalid (including warmup), 153.60 fps, mean 6.51 ms, p50 6.12 ms, p95 10.66 ms, p99 11.27 ms, max 11.43 ms, over 60/100 fps budget 0/21, over 120 fps budget 48
+
+profile-fixed-0
+1080p offscreen IOSurface: 360 measured, 0 invalid (including warmup), 159.67 fps, mean 6.26 ms, p50 5.92 ms, p95 9.25 ms, p99 11.30 ms, max 11.64 ms, over 60/100 fps budget 0/9, over 120 fps budget 43
+
+profile-before-16
+1080p offscreen IOSurface: 360 measured, 0 invalid (including warmup), 125.39 fps, mean 7.97 ms, p50 7.52 ms, p95 11.78 ms, p99 12.24 ms, max 12.65 ms, over 60/100 fps budget 0/35, over 120 fps budget 114
+
+profile-fixed-16
+1080p offscreen IOSurface: 360 measured, 0 invalid (including warmup), 125.30 fps, mean 7.98 ms, p50 7.62 ms, p95 11.74 ms, p99 12.42 ms, max 12.59 ms, over 60/100 fps budget 0/39, over 120 fps budget 115
+
+profile-fixed-traced
+1080p offscreen IOSurface: 360 measured, 0 invalid (including warmup), 141.49 fps, mean 7.07 ms, p50 6.68 ms, p95 11.10 ms, p99 11.64 ms, max 11.93 ms, over 60/100 fps budget 0/24, over 120 fps budget 70
+
+Traced 1080p fixed, all 360 measured frames
+
+Stage / median / p95 (ms)
+
+Record 0.256 0.731
+
+Fence wait 3.100 8.205
+
+GPU render batch 2.754 2.868
+
+GPU readback 1.854 1.857

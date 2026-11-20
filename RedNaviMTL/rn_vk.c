@@ -59,6 +59,7 @@ struct rn_vk {
     VkSampleCountFlags sampleCounts;
     VkBool32 cubeArray;
     VkBool32 depthBiasClamp;
+    int orderedColorBlend;
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
     char err[256];                                 // why the last pass or dispatch was refused
     VkDevice dev;
@@ -308,6 +309,7 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
     VkPhysicalDeviceProperties props;
     vk->GetPhysicalDeviceProperties(vk->pd, &props);
     snprintf(vk->name, sizeof(vk->name), "%s", props.deviceName);
+    vk->orderedColorBlend = props.vendorID == 0x1002 && props.deviceID == 0x7480;   // RX 7600
     vk->storageAlign = props.limits.minStorageBufferOffsetAlignment ? props.limits.minStorageBufferOffsetAlignment : 4;
     vk->heapGranularity = props.limits.bufferImageGranularity ? props.limits.bufferImageGranularity : 1;
     vk->sampleCounts = props.limits.framebufferColorSampleCounts & props.limits.framebufferDepthSampleCounts & props.limits.framebufferStencilSampleCounts;
@@ -1719,6 +1721,7 @@ struct rn_vk_render {
     unsigned n[2], kinds[2][RN_VK_MAX_BINDINGS], binds[2][RN_VK_MAX_BINDINGS];
     VkSampler statics[2][RN_VK_MAX_BINDINGS];
     unsigned nt;
+    int blendEnabled;
     VkFormat fmts[8];
     VkFormat depthFormat;
     VkSampleCountFlagBits samples;
@@ -1775,8 +1778,19 @@ static VkRenderPass create_render_pass(rn_vk *vk, const rn_vk_render *r, int cle
             .initialLayout = VK_IMAGE_LAYOUT_GENERAL, .finalLayout = VK_IMAGE_LAYOUT_GENERAL};
         sub.pDepthStencilAttachment = &depth;
     }
+    // Both the LOAD and CLEAR variants must allow the same in-pass barrier.
+    // Include it for every color pipeline since one pass can mix blend states.
+    const VkSubpassDependency colorBlend = {
+        .srcSubpass = 0, .dstSubpass = 0,
+        .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT
+    };
     VkRenderPassCreateInfo info = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = count,
-        .pAttachments = attachments, .subpassCount = 1, .pSubpasses = &sub};
+        .pAttachments = attachments, .subpassCount = 1, .pSubpasses = &sub,
+        .dependencyCount = vk->orderedColorBlend && r->nt, .pDependencies = &colorBlend};
     VkRenderPass pass;
     return vk->CreateRenderPass(vk->dev, &info, NULL, &pass) == VK_SUCCESS ? pass : VK_NULL_HANDLE;
 }
@@ -1814,6 +1828,7 @@ rn_vk_render *rn_vk_render_create(rn_vk *vk, const rn_vk_render_desc *d) {
         r->fmts[i] = render_vkformat(d->target_formats[i]);
         if (r->fmts[i] == VK_FORMAT_UNDEFINED) goto fail;
         const rn_vk_blend *bl = &d->blend[i];
+        r->blendEnabled |= bl->enabled;
         cba[i] = (VkPipelineColorBlendAttachmentState){.blendEnable = bl->enabled ? VK_TRUE : VK_FALSE, .srcColorBlendFactor = bl->src_rgb, .dstColorBlendFactor = bl->dst_rgb, .colorBlendOp = bl->op_rgb,
                                                        .srcAlphaBlendFactor = bl->src_a, .dstAlphaBlendFactor = bl->dst_a, .alphaBlendOp = bl->op_a, .colorWriteMask = bl->write_mask};
     }
@@ -2466,6 +2481,16 @@ int rn_vk_render_pass_attachments(rn_vk_render_batch *batch, const rn_vk_target 
             vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
                 0, 1, &visible, 0, NULL, 0, NULL);
             vk->CmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        } else if (d && vk->orderedColorBlend && dr->pipe->blendEnabled) {
+            // Fixed-function blending should already order overlapping color
+            // writes. The RX 7600 with the Darwin RADV bridge needs an explicit
+            // dependency here to avoid rectangular corruption in blended draws.
+            const VkMemoryBarrier blend = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
+            vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_DEPENDENCY_BY_REGION_BIT,
+                1, &blend, 0, NULL, 0, NULL);
         }
         prevFeedback = feedback;
         vk->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, dr->pipe->pipe);

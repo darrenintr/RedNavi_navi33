@@ -20,6 +20,46 @@ static int interior(rn_vk_image *image, uint32_t want) {
     return matching >= 16;
 }
 
+// Mix opaque and blended pipelines in the same pass, including when that
+// pass loads color from an earlier pass in the same or a separate submission.
+static int test_ordered_blend(rn_vk *vk) {
+    enum { size = 16 };
+    rn_vk_image *image = rn_vk_image_create(vk, RN_VK_BGRA8, size, size);
+    rn_vk_render_desc desc = {.vs = (const uint32_t *)draw_vert_spv, .vs_bytes = sizeof(draw_vert_spv),
+        .fs = (const uint32_t *)draw_frag_spv, .fs_bytes = sizeof(draw_frag_spv),
+        .ntargets = 1, .target_formats = {RN_VK_BGRA8}, .topology = 3, .blend = {{.write_mask = 15}}};
+    rn_vk_render *opaque = rn_vk_render_create(vk, &desc);
+    desc.blend[0] = (rn_vk_blend){.enabled = 1, .src_rgb = 10, .dst_rgb = 11,
+        .src_a = 1, .write_mask = 15};
+    rn_vk_render *blended = rn_vk_render_create(vk, &desc);
+    rn_vk_draw draws[2] = {
+        {.pipe = opaque, .vertex_count = 3, .has_scissor = 1, .scissor = {0, 0, 4, size}},
+        {.pipe = blended, .vertex_count = 3, .has_blend_color = 1, .blend_color = {0.5f, 0.5f, 0.5f, 0.5f}},
+    };
+    int ok = image && opaque && blended;
+    uint32_t expected[size * size];
+    for (unsigned mode = 0; mode < 3 && ok; mode++) {
+        rn_vk_target color = {.image = image, .clear = 1, .color = {0, 0, 1, 1}};
+        if (mode == 2 && !render(vk, &color, NULL, NULL)) { ok = 0; break; }
+        rn_vk_render_batch *batch = rn_vk_render_batch_begin(vk);
+        if (!batch) { ok = 0; break; }
+        const int setup = mode == 1 ? rn_vk_render_pass(batch, &color, 1, NULL, 0) : 0;
+        color.clear = mode == 0;
+        const int pass = setup ? setup : rn_vk_render_pass(batch, &color, 1, draws, 2);
+        if (rn_vk_render_batch_finish(batch) || pass) { ok = 0; break; }
+        const uint32_t *pixels = rn_vk_image_staging(image);
+        if (!mode) {
+            memcpy(expected, pixels, sizeof(expected));
+            ok = interior(image, 0xffff0000) && interior(image, 0xff800080) && interior(image, 0xff0000ff);
+        } else ok = memcmp(expected, pixels, sizeof(expected)) == 0;
+    }
+    rn_vk_render_destroy(vk, blended);
+    rn_vk_render_destroy(vk, opaque);
+    rn_vk_image_destroy(vk, image);
+    if (ok) puts("Opaque and blended draws matched with clear, batched load and separate load");
+    return ok;
+}
+
 int main(int argc, char **argv) {
     char error[256];
     rn_vk *vk = rn_vk_open(argc > 1 ? argv[1] : NULL, error, sizeof(error));
@@ -130,6 +170,7 @@ int main(int argc, char **argv) {
     rn_vk_render_destroy(vk, pipe);
     rn_vk_image_destroy(vk, layerDepth);
     rn_vk_image_destroy(vk, layers);
+    const int blendOK = test_ordered_blend(vk);
     rn_vk_close(vk);
-    return 0;
+    return blendOK ? 0 : 22;
 }
