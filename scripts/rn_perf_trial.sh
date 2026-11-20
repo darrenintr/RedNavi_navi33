@@ -25,9 +25,32 @@ READY=$HERE/build/Release/metal-preflight/ready
 OFF=/Users/Shared/rednavi-off
 DIRECT=/Users/Shared/rednavi-dcn-direct
 STATE_FILE=/Users/Shared/rednavi-gpu-desktop-state
+LOG=/Users/Shared/rednavi-live/perf-trial.log
 
 [ "$(id -u)" = 0 ] || { echo 'run with sudo' >&2; exit 1; }
 [ -d "$BUNDLE" ] || { echo "the bundle is not built: $BUNDLE" >&2; exit 1; }
+
+# The trial restarts the window server, and the session that asked for it is logged out with it. The work is
+# given to launchd, which is not logged out.
+if [ "${RN_PERF_TRIAL_JOB:-0}" != 1 ]; then
+    PLIST=/private/var/tmp/rn-perf-trial.plist
+    mkdir -p /Users/Shared/rednavi-live
+    cat > "$PLIST" <<PLISTEOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>org.rednavi.perf-trial</string>
+<key>ProgramArguments</key><array><string>/bin/sh</string><string>$HERE/scripts/rn_perf_trial.sh</string></array>
+<key>EnvironmentVariables</key><dict><key>RN_PERF_TRIAL_JOB</key><string>1</string></dict>
+<key>RunAtLoad</key><true/>
+<key>StandardOutPath</key><string>$LOG</string>
+<key>StandardErrorPath</key><string>$LOG</string>
+</dict></plist>
+PLISTEOF
+    launchctl bootstrap system "$PLIST"
+    echo "the trial runs as a job of launchd; its log is $LOG"
+    exit 0
+fi
 
 echo '== 1. the plug-in is put in place =='
 sh "$HERE/scripts/rn_stage_mtl_bundle.sh" "$BUNDLE"
