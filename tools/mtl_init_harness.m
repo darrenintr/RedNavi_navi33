@@ -117,6 +117,21 @@ static int framesInFlightTest(id<MTLDevice> device) {
     return 0;
 }
 
+// One import of the corner of the surface: the value that the GPU holds of it is read back into the buffer.
+static BOOL importCorner(id<MTLCommandQueue> queue, id<MTLTexture> source, id<MTLBuffer> result, uint32_t width, uint32_t height, uint32_t *seen) {
+    id<MTLCommandBuffer> frame = [queue commandBuffer];
+    if (!frame) return NO;
+    id<MTLBlitCommandEncoder> copy = [frame blitCommandEncoder];
+    if (!copy) return NO;
+    [copy copyFromTexture:source sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(width - 1, height - 1, 0)
+               sourceSize:MTLSizeMake(1, 1, 1) toBuffer:result destinationOffset:0 destinationBytesPerRow:4 destinationBytesPerImage:4];
+    [copy endEncoding];
+    [frame commit]; [frame waitUntilCompleted];
+    if (frame.status != MTLCommandBufferStatusCompleted) return NO;
+    *seen = *(const uint32_t *)result.contents;
+    return YES;
+}
+
 static int textureReuseTest(id<MTLDevice> device) {
     const NSUInteger width = 1024, height = 4, pitch = width * 4 + 64;
     NSDictionary *properties = @{(__bridge NSString *)kIOSurfaceWidth: @(width), (__bridge NSString *)kIOSurfaceHeight: @(height),
@@ -134,19 +149,37 @@ static int textureReuseTest(id<MTLDevice> device) {
     if (!source || !queue || !result) return 2;
     const uint32_t seed = IOSurfaceGetSeed(surface);
     uint32_t *endPixel = (uint32_t *)((uint8_t *)IOSurfaceGetBaseAddress(surface) + (height - 1) * pitch + (width - 1) * 4);
+    // The contract of the plug-in depends on the mode it runs in. With the comparison of every surface (RN_MTL_SURFACE_SEED=0) a
+    // producer that changes the pixels without advancing the seed is seen on the next import. With the fast path the seed is trusted and
+    // the comparison is skipped: the write is seen when the audit of the seed samples the surface (one comparison in sixteen imports of
+    // the surfaces), and the surface is compared again from then on, so a write that comes after the audit is seen at once.
+    const char *seedMode = getenv("RN_MTL_SURFACE_SEED");
+    const int everySurface = seedMode && !strcmp(seedMode, "0");
+    uint32_t written = 0xff112233;
     for (unsigned run = 0; run < 4; run++) {
         // Simulate a producer that changes pixels without advancing the seed.
-        const uint32_t value = run < 2 ? 0xff112233 : 0xff446677;
-        *endPixel = value;
-        id<MTLCommandBuffer> frame = [queue commandBuffer];
-        id<MTLBlitCommandEncoder> copy = [frame blitCommandEncoder];
-        [copy copyFromTexture:source sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(width - 1, height - 1, 0)
-                   sourceSize:MTLSizeMake(1, 1, 1) toBuffer:result destinationOffset:0 destinationBytesPerRow:4 destinationBytesPerImage:4];
-        [copy endEncoding];
-        [frame commit];
-        [frame waitUntilCompleted];
-        if (frame.status != MTLCommandBufferStatusCompleted || IOSurfaceGetSeed(surface) != seed ||
-            *(const uint32_t *)result.contents != value) return 3;
+        written = run < 2 ? 0xff112233 : 0xff446677;
+        *endPixel = written;
+        uint32_t seen = 0;
+        if (!importCorner(queue, source, result, width, height, &seen)) return 3;
+        if (IOSurfaceGetSeed(surface) != seed) return 3;
+        if (everySurface && seen != written) return 3;
+    }
+    if (!everySurface) {
+        // The write comes to the screen when the audit of the seed samples the surface.
+        int caught = 0;
+        for (unsigned run = 0; run < 256 && !caught; run++) {
+            uint32_t seen = 0;
+            if (!importCorner(queue, source, result, width, height, &seen)) return 3;
+            caught = seen == written;
+        }
+        if (!caught) return 8;   // the audit of the seed did not come to the surface
+        // The surface is compared again from now on: a write that does not move the seed is seen at once.
+        written = 0xff778899;
+        *endPixel = written;
+        uint32_t seen = 0;
+        if (!importCorner(queue, source, result, width, height, &seen)) return 3;
+        if (seen != written) return 9;
     }
     // Round-trip through Vulkan with a load/store pass. The first pass
     // establishes the GPU baseline, then a seed-stable write changes one row.

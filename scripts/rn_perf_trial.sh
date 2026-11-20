@@ -47,6 +47,9 @@ if [ "${RN_PERF_TRIAL_JOB:-0}" != 1 ]; then
 <key>StandardErrorPath</key><string>$LOG</string>
 </dict></plist>
 PLISTEOF
+    # A job of an earlier run is still loaded (launchd keeps it until it is booted out): it is taken out of the way first,
+    # otherwise the bootstrap fails with "Bootstrap failed: 5: Input/output error".
+    launchctl bootout system/org.rednavi.perf-trial 2>/dev/null || true
     launchctl bootstrap system "$PLIST"
     echo "the trial runs as a job of launchd; its log is $LOG"
     exit 0
@@ -58,9 +61,12 @@ sh "$HERE/scripts/rn_stage_mtl_bundle.sh" "$BUNDLE"
 echo '== 2. the preflight of the Metal path =='
 rm -f "$READY"
 # The preflight runs as the user of the console: it writes into the build tree and it opens the card as that user does.
+# macOS has no su -s and no su -c (its su is "su [-] [-flm] [login [args]]"), so the user is switched with sudo, which asks
+# no password when the caller is root. launchctl asuser puts the work in the session of the user, not in the one of root.
 RUN_USER=${SUDO_USER:-$(stat -f%Su /dev/console)}
-echo "the preflight runs as $RUN_USER"
-su -s /bin/sh "$RUN_USER" -c "cd '$HERE' && sh scripts/rn_metal_preflight.sh build/Release" | tail -20
+RUN_UID=$(id -u "$RUN_USER")
+echo "the preflight runs as $RUN_USER (uid $RUN_UID)"
+launchctl asuser "$RUN_UID" sudo -u "$RUN_USER" /bin/sh -c "cd '$HERE' && sh scripts/rn_metal_preflight.sh build/Release" | tail -20
 [ -f "$READY" ] || { echo 'the preflight did not pass: the trial is not started.' >&2; exit 1; }
 echo "the preflight passed: $READY"
 

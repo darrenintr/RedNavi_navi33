@@ -44,6 +44,8 @@ run cube-textures env RN_CUBE_TEST=1 "$HARNESS" "$BUNDLE"
 run resource-heaps env RN_HEAP_TEST=1 "$HARNESS" "$BUNDLE"
 run asset-reuse env RN_ASSET_REUSE_TEST=1 "$HARNESS" "$BUNDLE"
 run asset-reuse-damage env RN_MTL_SURFACE_DAMAGE=1 RN_ASSET_REUSE_TEST=1 "$HARNESS" "$BUNDLE"
+# The audit run of the seed: every surface is compared, so a producer that changes the pixels without moving the seed is seen at once.
+run asset-reuse-audit env RN_MTL_SURFACE_SEED=0 RN_ASSET_REUSE_TEST=1 "$HARNESS" "$BUNDLE"
 run frames-in-flight env RN_MTL_ASYNC_FRAMES=1 RN_FRAMES_IN_FLIGHT_TEST=1 "$HARNESS" "$BUNDLE"
 run texture-capabilities env RN_TEXTURE_CAPS_TEST=1 "$HARNESS" "$BUNDLE"
 run depth-stencil-msaa "$OUT/rn_mtl_attachments_test" "$RN_VK_DIR"
