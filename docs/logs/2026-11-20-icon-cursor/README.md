@@ -34,6 +34,17 @@ The failure is intermittent in the baseline and never absent from it over 1200 f
 
 The other suites passed with the merged tree: the Vulkan self-test reported 0 of 256 values wrong, the attachment suite passed (4x MSAA resolve, depth and stencil tests, indirect draws, two passes over one backing image, depth bias, and opaque and blended draws with a clear, a batched load and a separate load), the Metal sRGB clear and the 420v and 420f plane fixtures matched the CPU reference, and the host tests of the compatibility layer passed.
 
+
+## The icons after the ordering fix
+
+The pointer is fixed; the icons are not. The Dock, the green traffic-light button and Launchpad still show extra fragments. What has been ruled out on the card, with the draw trace of the window server and with the code of the plug-in:
+
+- **The vertex data of the earlier draws of a pass.** The client encodes its draws into one arena and reuses the space; the plug-in copies the arena into its own memory when the command buffer is committed, so a draw would get the data of another draw if the arena were overwritten in between. It is not: the arena is 256 kB, and in the 484 passes of the trace the offsets of the vertex data never wrapped around inside a pass.
+- **The cache of the translations.** The key of the cache holds the constants of the function, and it is computed with the constants after the fix for the omitted ones of the QuartzCore generic vertex shader, so a translation made before that fix cannot be mistaken for one made after it.
+- **The pixel formats.** The alpha mask of the traffic-light button is `A8Unorm` and the icon itself is `BGRA8Unorm`; both are mapped to their own format.
+
+The Dock icons are drawn through `downsample_blur_vert_lpf` and `narrow_blur_*_frag_lpf` into a 64x64 surface, and then through `fixed_vert_lpf_gen`. The fix for the omitted constants of the QuartzCore vertex shader covers one payload of one entry point; the blur shaders are a different family and have not been checked yet.
+
 ## What is not verified yet
 
 The comparison above is offscreen. The physical display has to show the pointer and the icons without the extra fragments before the change is a result. That needs the new bundle in `/Library/GPUBundles` and a window server that runs it.
