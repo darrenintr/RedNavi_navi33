@@ -34,7 +34,10 @@ sh "$HERE/scripts/rn_stage_mtl_bundle.sh" "$BUNDLE"
 
 echo '== 2. the preflight of the Metal path =='
 rm -f "$READY"
-su -s /bin/sh "$SUDO_USER" -c "cd '$HERE' && sh scripts/rn_metal_preflight.sh build/Release" | tail -20
+# The preflight runs as the user of the console: it writes into the build tree and it opens the card as that user does.
+RUN_USER=${SUDO_USER:-$(stat -f%Su /dev/console)}
+echo "the preflight runs as $RUN_USER"
+su -s /bin/sh "$RUN_USER" -c "cd '$HERE' && sh scripts/rn_metal_preflight.sh build/Release" | tail -20
 [ -f "$READY" ] || { echo 'the preflight did not pass: the trial is not started.' >&2; exit 1; }
 echo "the preflight passed: $READY"
 
@@ -47,6 +50,11 @@ fi
 [ -e "$OFF" ] && echo 'the off gate is there: the trial moves it away'
 
 echo '== 4. the display test starts =='
+# A watcher of another trial is taken out of the way: the rollback of a trial that is not ours reboots the machine.
+for label in $(launchctl list 2>/dev/null | awk '$3 ~ /^local.rednavi.display-test/ {print $3}'); do
+    echo "the watcher of the trial $label is taken out of the way"
+    launchctl bootout "system/$label" 2>/dev/null || true
+done
 # The recovery is manual: the watcher of the trial rolls nothing back and reboots nothing. The watchdog of the
 # GPU desktop stays out of the way of an armed trial.
 state=$(sh "$HERE/scripts/rn_test_display.sh" start-direct "$READY" manual | tee /tmp/rn-perf-trial.txt | sed -n 's/^Test state: //p' | tail -1)
