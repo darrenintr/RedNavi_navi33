@@ -340,10 +340,12 @@ static void test_surface_rows(void) {
 }
 
 // The seed of a surface is what says whether its content moved. The comparison is skipped only when the seed did not move and
-// the last sync succeeded; the fast path is off unless the trial asks for it.
+// the last sync succeeded; the fast path is on, and RN_MTL_SURFACE_SEED=0 asks for the comparison of every surface (the audit run).
 static void test_surface_seed(void) {
     unsetenv("RN_MTL_SURFACE_SEED");
-    assert(!rn_surface_seed_fast_path_enabled());
+    assert(rn_surface_seed_fast_path_enabled());   // on by default: the audit says the seed moves with the content
+    setenv("RN_MTL_SURFACE_SEED", "0", 1);
+    assert(!rn_surface_seed_fast_path_enabled());  // the audit run: every surface is compared
     setenv("RN_MTL_SURFACE_SEED", "1", 1);
     assert(rn_surface_seed_fast_path_enabled());
     unsetenv("RN_MTL_SURFACE_SEED");

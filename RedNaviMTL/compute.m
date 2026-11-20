@@ -72,6 +72,12 @@ static _Atomic long g_cap_queries;   // the capability questions of the composit
 static _Atomic long g_tex_live, g_tex_made; static _Atomic unsigned long g_tex_bytes;      // live textures and their bytes (the host copy and the image each take that much), for the log
 static _Atomic long g_nocopy_copied, g_nocopy_gone, g_nocopy_ro, g_clientgone;   // the copies of the caller's memory that were made, the ones that were not (the memory was gone), and the ones that could not be written back
 
+// The seed of the surfaces. The comparison of every surface against its host copy is the largest cost of the plug-in, and the seed says
+// whether the content of a surface moved. One comparison in RN_SEED_SAMPLE is done even when the fast path would skip it: the audit of the
+// seed keeps running, and a writer that changes the pixels without moving the seed is caught.
+#define RN_SEED_SAMPLE 16
+static _Atomic unsigned long g_seed_sample;
+
 static rn_hang *g_hang;                            // the recorder of a hang, one per process
 
 // Is the memory of the caller still there? A buffer or a texture made over the caller's memory keeps a pointer to it, and the caller may free it before the object is gone: the
@@ -326,6 +332,7 @@ static int rn_vk_format_of(MTLPixelFormat pf) {
     uint64_t site_;
     uint32_t surfSeed;                            // the surface's seed when the image and the surface last agreed: an unchanged surface is not copied again
     BOOL surfSeedValid;
+    BOOL seedUntrusted;                          // the content of this surface moved without the seed: it is compared again from now on
     NSUInteger surfPlane;                         // the plane of a multi-planar surface this texture shows (0 for the others)                               // set for a texture made from an IOSurface: copied in and out at the borders of a command buffer
     RedNaviMTLTexture *parent;                       // a texture view: the texture it is a view of (it shares its image, memory and host copy)
     MTLTextureSwizzleChannels swz;
@@ -562,9 +569,13 @@ static void rn_trace_surface_export(IOSurfaceRef surface, NSUInteger plane, cons
     rn_row_damage damage;
     const BOOL track = compare && rn_surface_damage_enabled();
     // The seed of the surface says whether its content moved. When it did not move since the last sync, the comparison is skipped: the
-    // host copy is the content of the surface and the image holds it already. The fast path is off by default: the comparison is the
-    // authority until the audit says that the seed can be trusted.
-    if (compare && rn_surface_seed_fast_path_enabled() && rn_surface_seed_unchanged(surfSeedValid, seed, surfSeed)) {
+    // host copy is the content of the surface and the image holds it already. The fast path is on, and the audit of the seed keeps
+    // running on a sample of the surfaces: one comparison in RN_SEED_SAMPLE is done even when the fast path would skip it, so that a writer
+    // that changes the pixels without moving the seed is caught. The surface it happened on is compared again from then on.
+    const BOOL seedStayed = rn_surface_seed_unchanged(surfSeedValid, seed, surfSeed);
+    const BOOL fast = compare && seedStayed && !seedUntrusted && rn_surface_seed_fast_path_enabled();
+    const BOOL sampled = fast && (atomic_fetch_add(&g_seed_sample, 1) % RN_SEED_SAMPLE) == 0;
+    if (fast && !sampled) {
         const BOOL unlocked = IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess;
         rn_profile_end("import", "seed_unchanged", start, 0, unlocked ? 0 : -1);
         return unlocked;
@@ -576,7 +587,18 @@ static void rn_trace_surface_export(IOSurfaceRef surface, NSUInteger plane, cons
     }
     // The audit of the seed: does the seed move when the content moves? The third case is the one that decides whether the comparison of a
     // surface can be skipped: a writer that changes the pixels without advancing the seed.
-    if (compare) rn_seed_audit_count(seed != surfSeed, copied != 0);
+    if (compare) {
+        const int moved = seed != surfSeed;
+        const int changed = copied != 0;
+        rn_seed_audit_count(moved, changed);
+        if (!moved && changed && !seedUntrusted) {
+            // The content of this surface moved without the seed. The fast path would have left a stale frame on the screen, so this
+            // surface is compared again from now on. The other surfaces keep the fast path.
+            seedUntrusted = YES;
+            rn_log("seed audit: the content of surface %u (%lux%lu) moved without the seed: this surface is compared again",
+                   (unsigned)IOSurfaceGetID(surf), (unsigned long)w, (unsigned long)h);
+        }
+    }
     surfSeed = seed;
     const BOOL unlocked = IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess;
     surfSeedValid = readable && unlocked;

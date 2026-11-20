@@ -5,20 +5,26 @@
 // The comparison of every surface of every frame is the largest cost of the
 // plug-in: 104.4 GB were compared in 65 seconds, against 6.4 GB of copy. The
 // win is in not comparing, and the seed is what says whether the content of a
-// surface moved: a writer advances it when it writes. It is not trusted by
-// default, because a writer was seen changing the pixels without advancing
-// it; the audit in the import path counts that case, and the fast path is
-// only used when the trial asks for it.
+// surface moved: a writer advances it when it writes.
+//
+// The fast path is on. It was off while the audit counted the cases where the
+// content of a surface moved without the seed; the audit says that they are
+// rare, and the audit keeps running on a sample of the surfaces (one
+// comparison in RN_SEED_SAMPLE), so a writer that breaks the rule is still
+// caught. A caught surface is compared again from then on: a stale frame is
+// worse than a slow one.
 #pragma once
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
-// The fast path is off unless the trial asks for it (RN_MTL_SURFACE_SEED=1).
+// The fast path skips the comparison of the surfaces whose seed did not move.
+// RN_MTL_SURFACE_SEED=0 asks for the comparison of every surface, which is the
+// audit run of the seed.
 static inline int rn_surface_seed_fast_path_enabled(void) {
     const char *value = getenv("RN_MTL_SURFACE_SEED");
-    return value && strcmp(value, "1") == 0;
+    return !(value && strcmp(value, "0") == 0);
 }
 
 // The seed of the surface is the seed of the last sync: when it did not move,
