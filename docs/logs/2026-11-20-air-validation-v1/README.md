@@ -8,9 +8,25 @@ This branch addresses the upstream review of the 64-binding AIR wrapper. The in-
 - `tools_ok()` checks both `llvm-dis --version` and `spirv-val --version` and respects explicit `METAL2VULKAN_*` paths. The separate `tools/air_spirv_validate.c` helper launches the validator as a child of the normal test/prewarm process, never as a child of WindowServer.
 - `make test-air-spirv-validator` tests validator invocation, error capture and missing-tool failures with a mock; this is **not** a real SPIR-V validity test.
 
-## Hardware A/B still required
+## Results on the RX 7600
 
-The 19 November `fixed_frag_lpf_cpf` result (586,052 bytes, 6 bindings versus the old 20,576-byte/3-binding output) was **unvalidated**. No new macOS hardware run is claimed by this branch. Run the following on the original macOS 15.8.2 x86_64 system using the exact 64-slot translator SHA-256 `58f28ad3c0695f2ed89b2a237f2affd13893173fd14edea2bf4a2b4c22bc4b96`, the prepared LLVM text and a runnable `spirv-val`:
+The macOS 15.8.2 (24H232) x86_64 build and validator self-test passed at `399b776`. SPIRV-Tools v2026.4 accepted all four modules under Vulkan 1.2. Both wrappers used prepared LLVM text and disabled the SPIR-V caches. The 32-slot build at `f02f2d6` needed a local no-op `rn_log` definition to link. The old tool's output was validated separately with the same executable.
+
+| QuartzCore specialization | 32-slot | 64-slot |
+| --- | ---: | ---: |
+| `fixed_vert_lpf_gen`, `fc_generic=1` | 9,932 bytes, 5 bindings | 9,456 bytes, 3 bindings |
+| `fixed_frag_lpf_cpf`, seven constants | 20,576 bytes, 3 bindings | 586,052 bytes, 6 bindings |
+| Fragment translation, wall time (one run each) | 1.57 s | 3.89 s |
+
+The 64-slot fragment timing includes external validation. The 32-slot timing covers translation and output only. The validator accepted the vertex module despite the missing texture and chroma matrix bindings.
+
+The QuartzCore slice-0 inventory validated 152 of 161 functions. Six kernels failed external validation because they read a storage image without the required `StorageImageReadWithoutFormat` capability. Three kernels failed translation because threadgroup buffers are unsupported. The separate Vulkan self-test exercised the installed RADV ICD on the RX 7600 and reported zero wrong values out of 256. These shader A/B results were collected offline. A live display A/B remains pending.
+
+The [test log](rx7600-macos-validation.log) contains the environment, module hashes, exit codes and validator output.
+
+## Reproduce the shader A/B
+
+On macOS 15.8.2 x86_64, use the exact 64-slot translator SHA-256 `58f28ad3c0695f2ed89b2a237f2affd13893173fd14edea2bf4a2b4c22bc4b96`, prepared LLVM text and a runnable `spirv-val`.
 
 ```sh
 make build/Release/air_translate_test build/Release/air_batch test-air-spirv-validator

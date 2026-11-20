@@ -1,0 +1,131 @@
+RX 7600 / macOS 15.8.2 (24H232) / x86_64
+
+=== 64-slot environment ===
+399b7761a1bf4a71020e880b321b8175fd9f8ca1
+58f28ad3c0695f2ed89b2a237f2affd13893173fd14edea2bf4a2b4c22bc4b96  /Users/Shared/rednavi-air/vk-upstream64/librn_air2spirv.dylib
+692ef8896618080ff25b042127c90ab4078c809dbd94411551ce6a37c7e8eba9  /Users/Shared/rednavi-air/vk-upstream64/spirv-val
+c0a6a2941a6cf59ee75f1bc245fd281ace7d42d9538ebbd86b865dbdcbe7e63d  /System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib
+SPIRV-Tools v2026.4 unknown hash, 2026-11-16T11:44:08+00:00
+Targets:
+  SPIR-V 1.0
+  SPIR-V 1.1
+  SPIR-V 1.2
+  SPIR-V 1.3
+  SPIR-V 1.4
+  SPIR-V 1.5
+  SPIR-V 1.6
+  SPIR-V 1.2 (under OpenCL 2.2 Full Profile semantics)
+  SPIR-V 1.0 (under Vulkan 1.0 semantics)
+  SPIR-V 1.3 (under Vulkan 1.1 semantics)
+  SPIR-V 1.4 (under Vulkan 1.1 semantics)
+  SPIR-V 1.5 (under Vulkan 1.2 semantics)
+  SPIR-V 1.6 (under Vulkan 1.3 semantics) SPIR-V 1.6 (under Vulkan 1.4 semantics)
+
+=== 32-slot environment ===
+f02f2d6
+b871502df63b64d1388bb6942563e2fb79a44c3c65705c062721a704500e4005  /Users/Shared/rednavi-air/vk-paired/librn_air2spirv.dylib
+692ef8896618080ff25b042127c90ab4078c809dbd94411551ce6a37c7e8eba9  /Users/Shared/rednavi-air/vk-upstream64/spirv-val
+c0a6a2941a6cf59ee75f1bc245fd281ace7d42d9538ebbd86b865dbdcbe7e63d  /System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib
+
+=== Requested macOS build and self-test ===
+build/Release/air_spirv_validate_selftest
+AIR external validator self-test: success, rejection and missing tool verified
+make: `build/Release/air_translate_test' is up to date.
+make: `build/Release/air_batch' is up to date.
+make: `build/Release/air_prewarm' is up to date.
+
+=== 32-slot fixed_vert_lpf_gen ===
+/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib: 161 functions
+1 constant(s) given
+rn_air_translate -> 0
+stage 1, set 0, 0 render targets (first location 0), vertex/instance index 1/0
+SPIR-V 9932 bytes, 5 bindings, local size 0 0 0 (spec ids 0 1 2)
+  Metal buffer(1) -> binding 1, read-only, dim 0
+  Metal buffer(0) -> binding 0, read-only, dim 0
+  Metal buffer(2) -> binding 2, read-only, dim 0
+  Metal buffer(3) -> binding 3, read-only, dim 0
+  Metal buffer(4) -> binding 4, read-only, dim 0
+real 0.09
+user 0.03
+sys 0.06
+exit=0
+External spirv-val --target-env vulkan1.2: exit=0
+1909104a097ee50b514a4866c81cfd79fd554571342202934760973adebdc719  fixed_vert_lpf_gen.32.spv
+
+=== 32-slot fixed_frag_lpf_cpf ===
+/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib: 161 functions
+7 constant(s) given
+rn_air_translate -> 0
+stage 2, set 1, 1 render targets (first location 0), vertex/instance index 0/0
+SPIR-V 20576 bytes, 3 bindings, local size 0 0 0 (spec ids 0 1 2)
+  Metal buffer(1) -> binding 1, read-only, dim 0
+  Metal buffer(0) -> binding 32, read-only, dim 1
+  Metal buffer(1) -> binding 33, read-only, dim 2
+real 1.57
+user 1.45
+sys 0.10
+exit=0
+External spirv-val --target-env vulkan1.2: exit=0
+98a372afc464ef9f566a08c321ee639a8b5a31da8c87eff7a04677a94249127e  fixed_frag_lpf_cpf.32.spv
+
+=== 64-slot fixed_vert_lpf_gen ===
+/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib: 161 functions
+1 constant(s) given
+rn_air_translate -> 0
+spirv-val --target-env vulkan1.2: PASS
+stage 1, set 0, 0 render targets (first location 0), vertex/instance index 1/0
+SPIR-V 9456 bytes, 3 bindings, local size 1 1 1 (spec ids 0 1 2)
+  Metal buffer(1) -> binding 1, read-only, dim 0
+  Metal buffer(0) -> binding 0, read-only, dim 0
+  Metal buffer(2) -> binding 2, read-only, dim 0
+real 0.07
+user 0.02
+sys 0.04
+exit=0
+6c0d9f2f6e41c01cf3a2a88512375364277d81118e0ad4f8016bc058dd560250  fixed_vert_lpf_gen.64.spv
+
+=== 64-slot fixed_frag_lpf_cpf ===
+/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib: 161 functions
+7 constant(s) given
+rn_air_translate -> 0
+spirv-val --target-env vulkan1.2: PASS
+stage 2, set 1, 1 render targets (first location 0), vertex/instance index 0/0
+SPIR-V 586052 bytes, 6 bindings, local size 1 1 1 (spec ids 0 1 2)
+  Metal buffer(1) -> binding 1, read-only, dim 0
+  Metal static sampler(0) -> binding 160, writable, dim 0
+  Metal static sampler(1) -> binding 161, writable, dim 0
+  Metal static sampler(2) -> binding 162, writable, dim 0
+  Metal buffer(0) -> binding 32, read-only, dim 1
+  Metal buffer(1) -> binding 33, read-only, dim 2
+real 3.89
+user 3.65
+sys 0.18
+exit=0
+b11708c5d75875d2692b04e0ca73cd3e9ca876769d341125c811ebc8e328228b  fixed_frag_lpf_cpf.64.spv
+
+=== QuartzCore slice 0 inventory ===
+slice 0: cpu type 01000017 subtype 0000000b, offset 272, size 1286336  <- used
+slice 1: cpu type 01000013 subtype 000000b3, offset 1286608, size 5114272
+slice 2: cpu type 01000013 subtype 00000113, offset 6400880, size 5157840
+slice 3: cpu type 01000013 subtype 00000123, offset 11558720, size 5114272
+slice 4: cpu type 01000013 subtype 00000142, offset 16672992, size 4778464
+slice 5: cpu type 01000013 subtype 00000192, offset 21451456, size 4783120
+slice 6: cpu type 01000013 subtype 00000193, offset 26234576, size 5114272
+slice 7: cpu type 01000013 subtype 000001a3, offset 31348848, size 5114272
+slice 8: cpu type 01000013 subtype 000001b2, offset 36463120, size 4783120
+slice 9: cpu type 01000013 subtype 000001d3, offset 41246240, size 5114272
+slice 10: cpu type 01000013 subtype 000001f2, offset 46360512, size 4783120
+slice 11: cpu type 01000013 subtype 00000212, offset 51143632, size 4778464
+slice 12: cpu type 01000013 subtype 00000252, offset 55922096, size 4778464
+/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib: 161 functions (41 vertex, 102 fragment, 18 kernel)
+tried 161: validated 41 vertex, 102 fragment, 9 kernel; 6 failed external SPIR-V validation
+      3 x resource kind ThreadgroupBuffer (index #) is not supported yet
+         e.g. compute_apl: resource kind ThreadgroupBuffer (index 0) is not supported yet
+      6 x spirv-val failed (exit #): error: line #: Capability StorageImageReadWithoutFormat is required to read storage image   %
+         e.g. tile_downsample_1: spirv-val failed (exit 1): error: line 134: Capability StorageImageReadWithoutFormat is re
+
+=== Installed RADV Vulkan self-test ===
+rn_vk: device AMD Radeon RX 7600 (RADV NAVI33)
+rn_vk_selftest: 0 of 256 values wrong
+rn_vk_selftest: the image of a surface is reused with its mirror
+exit=0
