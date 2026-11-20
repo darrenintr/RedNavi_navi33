@@ -26,10 +26,13 @@ static int benchmark_compositor(CARenderer *renderer, CALayer *root, CALayer *mo
     const size_t width = IOSurfaceGetWidth(surface), height = IOSurfaceGetHeight(surface);
     double *seconds = calloc(frames, sizeof(*seconds));
     if (!seconds) return 7;
+    const char *trace_setting = getenv("RN_PROFILE_PIPELINE");
+    const BOOL trace = trace_setting && strcmp(trace_setting, "1") == 0;
     double total = 0;
-    unsigned misses60 = 0, misses100 = 0, invalid = 0;
+    unsigned misses60 = 0, misses100 = 0, misses120 = 0, invalid = 0;
     for (unsigned frame = 0; frame < warmup + frames; frame++) @autoreleasepool {
         const CFTimeInterval start = CACurrentMediaTime();
+        const uint64_t start_ns = trace ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         const BOOL bright = (frame % 2) != 0;
@@ -43,9 +46,11 @@ static int benchmark_compositor(CARenderer *renderer, CALayer *root, CALayer *mo
         [renderer addUpdateRect:renderer.bounds];
         [renderer render];
         [renderer endFrame];
+        const uint64_t render_end_ns = trace ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
         id<MTLCommandBuffer> done = [queue commandBuffer];
         [done commit];
         [done waitUntilCompleted];
+        const uint64_t drain_end_ns = trace ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
         if (done.status != MTLCommandBufferStatusCompleted) {
             fprintf(stderr, "frame %u: command status %lu, %s\n", frame, (unsigned long)done.status, done.error.localizedDescription.UTF8String ?: "unknown error");
             invalid++;
@@ -79,20 +84,25 @@ static int benchmark_compositor(CARenderer *renderer, CALayer *root, CALayer *mo
         }
         const double elapsed = CACurrentMediaTime() - start;
         if (frame < warmup) continue;
+        if (trace) {
+            fprintf(stderr, "rn_compositor_frame frame=%u start_ns=%llu render_end_ns=%llu drain_end_ns=%llu end_ns=%llu\n",
+                frame - warmup, start_ns, render_end_ns, drain_end_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC));
+        }
         seconds[frame - warmup] = elapsed;
         total += elapsed;
         misses60 += elapsed > 1.0 / 60.0;
         misses100 += elapsed > 1.0 / 100.0;
+        misses120 += elapsed > 1.0 / 120.0;
     }
     qsort(seconds, frames, sizeof(*seconds), compare_seconds);
     char size[32];
     if (width == 1920 && height == 1080) strlcpy(size, "1080p", sizeof(size));
     else snprintf(size, sizeof(size), "%zux%zu", width, height);
-    printf("%s offscreen IOSurface: %u measured, %u invalid (including warmup), %.2f fps, mean %.2f ms, p50 %.2f ms, p95 %.2f ms, p99 %.2f ms, max %.2f ms, over 60/100 fps budget %u/%u\n",
+    printf("%s offscreen IOSurface: %u measured, %u invalid (including warmup), %.2f fps, mean %.2f ms, p50 %.2f ms, p95 %.2f ms, p99 %.2f ms, max %.2f ms, over 60/100 fps budget %u/%u, over 120 fps budget %u\n",
            size, frames, invalid, frames / total, 1000 * total / frames,
            1000 * seconds[(frames * 50 + 99) / 100 - 1], 1000 * seconds[(frames * 95 + 99) / 100 - 1],
            1000 * seconds[(frames * 99 + 99) / 100 - 1],
-           1000 * seconds[frames - 1], misses60, misses100);
+           1000 * seconds[frames - 1], misses60, misses100, misses120);
     free(seconds);
     return invalid ? 1 : 0;
 }

@@ -1,0 +1,138 @@
+RX 7600 / macOS 15.8.2 (24H232) / x86_64
+
+=== Live desktop mode and passive flip counters ===
+Published modes: [(1920, 1080, 60)]
+DCN: {'frame_period_ns': 16667006, 'refresh_hz': 60, 'timing_agrees': 1}
+ 0.000s flips=43148 performed=43152
+ 1.025s flips=43179 performed=43183
+ 2.056s flips=43210 performed=43213
+ 3.081s flips=43239 performed=43243
+ 4.108s flips=43270 performed=43274
+ 5.141s flips=43301 performed=43304
+ 6.175s flips=43332 performed=43336
+ 7.203s flips=43363 performed=43366
+ 8.239s flips=43394 performed=43397
+ 9.266s flips=43414 performed=43417
+10.292s flips=43435 performed=43438
+11.318s flips=43463 performed=43467
+A passive sample reflects current display activity rather than a controlled workload.
+
+=== Offscreen benchmark output (12 warmup and 360 measured frames per run) ===
+base  1080p offscreen IOSurface: 360 measured, 0 invalid (including warmup), 166.92 fps, mean 5.99 ms, p50 5.61 ms, p95 8.77 ms, p99 10.27 ms, max 11.24 ms, over 60/100 fps budget 0/7, over 120 fps budget 36
+trace  1080p offscreen IOSurface: 360 measured, 0 invalid (including warmup), 164.31 fps, mean 6.09 ms, p50 5.69 ms, p95 8.75 ms, p99 10.94 ms, max 11.23 ms, over 60/100 fps budget 0/12, over 120 fps budget 29
+dense  1080p offscreen IOSurface: 360 measured, 0 invalid (including warmup), 131.02 fps, mean 7.63 ms, p50 7.24 ms, p95 11.44 ms, p99 12.14 ms, max 12.48 ms, over 60/100 fps budget 0/38, over 120 fps budget 83
+async  1080p offscreen IOSurface: 360 measured, 0 invalid (including warmup), 162.92 fps, mean 6.14 ms, p50 5.81 ms, p95 8.96 ms, p99 11.26 ms, max 12.03 ms, over 60/100 fps budget 0/14, over 120 fps budget 34
+damage  1080p offscreen IOSurface: 360 measured, 0 invalid (including warmup), 165.39 fps, mean 6.05 ms, p50 5.66 ms, p95 8.74 ms, p99 11.23 ms, max 11.41 ms, over 60/100 fps budget 0/10, over 120 fps budget 26
+small  1280x720 offscreen IOSurface: 360 measured, 0 invalid (including warmup), 224.71 fps, mean 4.45 ms, p50 4.01 ms, p95 7.18 ms, p99 9.10 ms, max 9.82 ms, over 60/100 fps budget 0/0, over 120 fps budget 7
+base-repeat  1080p offscreen IOSurface: 360 measured, 0 invalid (including warmup), 169.59 fps, mean 5.90 ms, p50 5.55 ms, p95 8.51 ms, p99 11.16 ms, max 11.35 ms, over 60/100 fps budget 0/9, over 120 fps budget 24
+bridge  1080p offscreen IOSurface: 360 measured, 0 invalid (including warmup), 165.61 fps, mean 6.04 ms, p50 5.68 ms, p95 8.45 ms, p99 10.67 ms, max 11.13 ms, over 60/100 fps budget 0/7, over 120 fps budget 26
+gpu  1080p offscreen IOSurface: 360 measured, 0 invalid (including warmup), 163.25 fps, mean 6.13 ms, p50 5.78 ms, p95 8.67 ms, p99 11.14 ms, max 11.53 ms, over 60/100 fps budget 0/11, over 120 fps budget 30
+gpu-dense  1080p offscreen IOSurface: 360 measured, 0 invalid (including warmup), 133.67 fps, mean 7.48 ms, p50 7.07 ms, p95 10.81 ms, p99 11.98 ms, max 12.27 ms, over 60/100 fps budget 0/28, over 120 fps budget 79
+gpu-small  1280x720 offscreen IOSurface: 360 measured, 0 invalid (including warmup), 214.83 fps, mean 4.65 ms, p50 4.23 ms, p95 7.45 ms, p99 8.82 ms, max 9.14 ms, over 60/100 fps budget 0/0, over 120 fps budget 6
+poll-A1  1080p offscreen IOSurface: 360 measured, 0 invalid (including warmup), 166.73 fps, mean 6.00 ms, p50 5.59 ms, p95 8.67 ms, p99 10.93 ms, max 16.18 ms, over 60/100 fps budget 0/10, over 120 fps budget 37
+poll-B1  1080p offscreen IOSurface: 360 measured, 0 invalid (including warmup), 182.22 fps, mean 5.49 ms, p50 5.21 ms, p95 8.67 ms, p99 10.54 ms, max 10.91 ms, over 60/100 fps budget 0/6, over 120 fps budget 29
+poll-B2  1080p offscreen IOSurface: 360 measured, 0 invalid (including warmup), 186.81 fps, mean 5.35 ms, p50 4.96 ms, p95 8.48 ms, p99 8.98 ms, max 11.36 ms, over 60/100 fps budget 0/3, over 120 fps budget 22
+poll-A2  1080p offscreen IOSurface: 360 measured, 0 invalid (including warmup), 166.21 fps, mean 6.02 ms, p50 5.67 ms, p95 8.59 ms, p99 10.52 ms, max 11.23 ms, over 60/100 fps budget 0/5, over 120 fps budget 38
+
+=== GPU timestamps and matched native sync waits ===
+bridge.trace met/missed 334 26 missing fields {'render_gpu_sample': 360} failed GPU timestamp reads 0 wait result counts {'0': 373}
+Stage                       All (p50/p95 ms)   Met (p50/p95 ms)   Missed (p50/p95 ms)
+frame                            5.683/8.446        5.616/7.925          8.781/10.923
+fence_wait                       3.102/6.202        3.095/5.187           6.221/8.265
+native_wait                      3.086/6.176        3.080/5.166           6.199/8.240
+render_gpu_sample                          -                  -                     -
+readback_gpu_sample              1.854/1.855        1.854/1.855           1.854/1.855
+fence_less_gpu                             -                  -                     -
+Native wait rounded to nearest ms (all frames): [(2, 1), (3, 278), (4, 18), (5, 36), (6, 18), (7, 5), (8, 4)]
+gpu.trace met/missed 330 30 missing fields {} failed GPU timestamp reads 0 wait result counts {'0': 373}
+Stage                       All (p50/p95 ms)   Met (p50/p95 ms)   Missed (p50/p95 ms)
+frame                            5.779/8.666        5.633/7.785          8.945/11.473
+fence_wait                       3.104/6.239        3.097/5.168           6.300/8.498
+native_wait                      3.088/6.190        3.083/5.155           6.208/8.285
+render_gpu_sample                2.320/2.369        2.320/2.369           2.318/2.361
+readback_gpu_sample              1.854/1.855        1.854/1.855           1.854/1.855
+fence_less_gpu                   0.777/3.908        0.774/2.840           3.982/6.181
+Native wait rounded to nearest ms (all frames): [(3, 271), (4, 20), (5, 40), (6, 16), (7, 4), (8, 9)]
+gpu-dense.trace met/missed 281 79 missing fields {} failed GPU timestamp reads 0 wait result counts {'0': 373}
+Stage                       All (p50/p95 ms)   Met (p50/p95 ms)   Missed (p50/p95 ms)
+frame                           7.080/10.806        6.777/8.041          9.333/11.980
+fence_wait                       4.087/8.188        4.075/5.089           6.224/9.210
+native_wait                      4.069/8.116        4.061/5.075           6.134/9.158
+render_gpu_sample                3.161/3.232        3.152/3.234           3.178/3.217
+readback_gpu_sample              1.854/1.855        1.854/1.855           1.854/1.856
+fence_less_gpu                   0.941/5.013        0.932/1.956           3.047/6.029
+Native wait rounded to nearest ms (all frames): [(2, 1), (4, 253), (5, 36), (6, 36), (7, 10), (8, 11), (9, 13)]
+gpu-small.trace met/missed 354 6 missing fields {} failed GPU timestamp reads 0 wait result counts {'0': 373}
+Stage                       All (p50/p95 ms)   Met (p50/p95 ms)   Missed (p50/p95 ms)
+frame                            4.231/7.445        4.210/7.192           8.896/9.144
+fence_wait                       2.063/5.117        2.060/5.110           7.115/7.136
+native_wait                      2.049/5.102        2.049/5.092           7.105/7.126
+render_gpu_sample                1.134/1.151        1.134/1.151           1.119/1.131
+readback_gpu_sample              0.825/0.826        0.825/0.826           0.825/0.825
+fence_less_gpu                   0.937/3.988        0.935/3.971           5.993/6.017
+Native wait rounded to nearest ms (all frames): [(2, 253), (3, 42), (4, 20), (5, 39), (7, 6)]
+
+=== CPU-stage timing for the 1080p trace ===
+trace.trace 360 frames 6759 events
+Stage                            Events   All p50/p95 ms   Met p50/p95 ms   Miss p50/p95 ms   MiB/event  met/miss=331/29
+frame                                 0   5.697 /  8.750   5.602 /  7.695    9.137 / 11.078           -
+CA render + setup                     0   5.662 /  8.667   5.564 /  7.640    9.084 / 11.033           -
+Queue drain                           0   0.031 /  0.074   0.030 /  0.072    0.039 /  0.131           -
+Pixel verification                    0   0.004 /  0.009   0.004 /  0.008    0.005 /  0.011           -
+commit_age/metal                    720   5.370 /  8.465   5.277 /  7.284    8.847 / 10.737           -
+record/render                       360   0.186 /  0.468   0.186 /  0.475    0.185 /  0.407           -
+fence_wait/render                   360   3.085 /  6.206   3.080 /  5.164    6.234 /  8.277           -
+readback_gpu_sample/render          360   1.854 /  1.855   1.854 /  1.855    1.854 /  1.855       7.910
+compare/valid_mirror                360   1.690 /  4.007   1.654 /  4.030    1.889 /  2.545       7.910
+import/valid_mirror                 360   0.549 /  1.256   0.545 /  1.292    0.579 /  0.766           -
+writeback/iosurface                 360   2.666 /  5.192   2.566 /  5.204    4.062 /  4.920       7.910
+export/iosurface                    360   0.841 /  1.559   0.792 /  1.491    1.274 /  1.874           -
+top stages by cumulative duration commit_age/metal 2075ms, fence_wait/render 1316ms, writeback/iosurface 1183ms, compare/valid_mirror 722ms, readback_gpu_sample/render 667ms, export/iosurface 357ms, surface_wall/iosurface 343ms, import/valid_mirror 231ms, surface_wall/valid_mirror 215ms, record/render 78ms, submit/render 9ms, upload_encode/texture 6ms
+
+
+=== Experimental ABBA polling results and GPU timestamps ===
+poll-A1.trace met/missed 323 37 missing fields {'native_wait': 360} failed GPU timestamp reads 0 wait result counts {}
+Stage                       All (p50/p95 ms)   Met (p50/p95 ms)   Missed (p50/p95 ms)
+frame                            5.590/8.668        5.421/7.763          8.668/11.135
+fence_wait                       3.047/6.132        3.045/5.054           6.132/8.180
+native_wait                                -                  -                     -
+render_gpu_sample                2.321/2.374        2.321/2.374           2.320/2.374
+readback_gpu_sample              1.854/1.856        1.854/1.856           1.855/1.857
+fence_less_gpu                   0.724/3.809        0.722/2.731           3.809/5.867
+Native wait rounded to nearest ms (all frames): []
+poll-A2.trace met/missed 322 38 missing fields {'native_wait': 360} failed GPU timestamp reads 0 wait result counts {}
+Stage                       All (p50/p95 ms)   Met (p50/p95 ms)   Missed (p50/p95 ms)
+frame                            5.675/8.586        5.541/7.485          8.579/10.809
+fence_wait                       3.053/6.122        3.048/5.059           6.121/8.101
+native_wait                                -                  -                     -
+render_gpu_sample                2.319/2.364        2.319/2.364           2.318/2.362
+readback_gpu_sample              1.854/1.856        1.854/1.856           1.854/1.856
+fence_less_gpu                   0.729/3.801        0.725/2.733           3.796/5.785
+Native wait rounded to nearest ms (all frames): []
+poll-B1.trace met/missed 331 29 missing fields {'native_wait': 360} failed GPU timestamp reads 0 wait result counts {}
+Stage                       All (p50/p95 ms)   Met (p50/p95 ms)   Missed (p50/p95 ms)
+frame                            5.214/8.674        5.022/7.314          8.777/10.791
+fence_wait                       2.409/6.085        2.393/4.497           6.180/7.851
+native_wait                                -                  -                     -
+render_gpu_sample                2.321/2.371        2.321/2.371           2.324/2.367
+readback_gpu_sample              1.854/1.857        1.854/1.857           1.854/1.860
+fence_less_gpu                   0.081/3.767        0.070/2.173           3.839/5.533
+Native wait rounded to nearest ms (all frames): []
+poll-B2.trace met/missed 337 23 missing fields {'native_wait': 360} failed GPU timestamp reads 0 wait result counts {}
+Stage                       All (p50/p95 ms)   Met (p50/p95 ms)   Missed (p50/p95 ms)
+frame                            4.976/8.485        4.855/7.613          8.688/10.081
+fence_wait                       2.377/6.092        2.371/4.528           6.190/7.822
+native_wait                                -                  -                     -
+render_gpu_sample                2.318/2.358        2.318/2.357           2.328/2.365
+readback_gpu_sample              1.854/1.856        1.854/1.856           1.855/1.856
+fence_less_gpu                   0.058/3.776        0.054/2.207           3.829/5.505
+Native wait rounded to nearest ms (all frames): []
+The frame markers are taken separately from the benchmark stopwatch. One B2 sample was close enough to 8.33 ms for the reported counts to differ by one.
+
+=== Host test tail ===
+python3 -m unittest discover -s tests/host -p 'navi33_mes_firmware_generator_test.py'
+......
+----------------------------------------------------------------------
+Ran 6 tests in 0.005s
+
+OK

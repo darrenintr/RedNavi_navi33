@@ -74,10 +74,11 @@ struct rn_vk {
     pthread_mutex_t submitLock;                     // serializes the queue and its command pool
     // Serial numbers on this queue, protected by submitLock.
     uint64_t submitted, completed;
-    // One timestamp pair for the first staging readback of a command buffer.
+    // Timestamp pairs for the first staging readback and optional full render batch.
     VkQueryPool readbackQueries;
     uint64_t timestampMask, sampledBytes;
     float timestampPeriod;
+    int profileRenderBatch;
     pthread_mutex_t renderPoolLock;
     rn_descriptor_pool renderPoolCache[RN_VK_RENDER_BATCH_LIMIT];
     rn_vk_buffer *uploadCache[RN_VK_UPLOAD_CACHE_COUNT];
@@ -354,8 +355,10 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
         vk->GetMemoryHostPointerPropertiesEXT = (PFN_vkGetMemoryHostPointerPropertiesEXT)vk->GetDeviceProcAddr(vk->dev, "vkGetMemoryHostPointerPropertiesEXT");
     vk->GetDeviceQueue(vk->dev, vk->family, 0, &vk->queue);
     if (rn_profile_start() && qf[fam].timestampValidBits) {
+        const char *batch_profile = getenv("RN_PROFILE_GPU_BATCH");
+        vk->profileRenderBatch = batch_profile && strcmp(batch_profile, "1") == 0;
         VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-            .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2};
+            .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = vk->profileRenderBatch ? 4u : 2u};
         VkResult result = vk->CreateQueryPool(vk->dev, &info, NULL, &vk->readbackQueries);
         if (result == VK_SUCCESS) {
             vk->timestampMask = UINT64_MAX >> (64 - qf[fam].timestampValidBits);
@@ -1535,20 +1538,23 @@ static int resolve_fence_wait(rn_vk *vk, const char *path, VkFence fence, uint64
     return vk->deviceFailed ? 3 : 0;
 }
 
+static void profile_gpu_time(rn_vk *vk, const char *stage, const char *path, uint32_t first_query, uint64_t bytes) {
+    uint64_t ticks[2];
+    VkResult result = vk->GetQueryPoolResults(vk->dev, vk->readbackQueries, first_query, 2, sizeof(ticks), ticks,
+                                              sizeof(ticks[0]), VK_QUERY_RESULT_64_BIT);
+    uint64_t ns = 0;
+    if (result == VK_SUCCESS)
+        ns = (uint64_t)(((ticks[1] - ticks[0]) & vk->timestampMask) * (double)vk->timestampPeriod);
+    rn_profile_emit(stage, path, ns, bytes, result, -1);
+}
+
 static int wait_command(rn_vk *vk, const char *path, VkFence fence, uint64_t serial, int *executed) {
     uint64_t start = rn_profile_start();
     VkResult wait = vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, submit_timeout_ns);
     const int rc = resolve_fence_wait(vk, path, fence, serial, wait, start,
         start ? rn_profile_now() - start : 0, executed);
-    if (*executed && vk->sampledBytes) {
-        uint64_t ticks[2];
-        VkResult result = vk->GetQueryPoolResults(vk->dev, vk->readbackQueries, 0, 2, sizeof(ticks), ticks,
-                                                  sizeof(ticks[0]), VK_QUERY_RESULT_64_BIT);
-        uint64_t ns = 0;
-        if (result == VK_SUCCESS)
-            ns = (uint64_t)(((ticks[1] - ticks[0]) & vk->timestampMask) * (double)vk->timestampPeriod);
-        rn_profile_emit("readback_gpu_sample", path, ns, vk->sampledBytes, result, -1);
-    }
+    if (*executed && vk->sampledBytes)
+        profile_gpu_time(vk, "readback_gpu_sample", path, 0, vk->sampledBytes);
     return rc;
 }
 
@@ -1885,6 +1891,7 @@ struct rn_vk_render_batch {
     rn_vk_image **readback;
     size_t readbackCount, readbackCapacity;
     uint64_t recordStart;
+    int gpuSample;
     rn_vk_image *hostSync;
 };
 
@@ -1916,7 +1923,14 @@ static rn_vk_render_batch *render_batch_begin(rn_vk *vk, int asynchronous) {
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     if (vk->AllocateCommandBuffers(vk->dev, &allocate, &batch->cb) == VK_SUCCESS) {
-        if (vk->BeginCommandBuffer(batch->cb, &begin) == VK_SUCCESS) return batch;
+        if (vk->BeginCommandBuffer(batch->cb, &begin) == VK_SUCCESS) {
+            batch->gpuSample = !asynchronous && vk->profileRenderBatch && vk->readbackQueries && vk->submitted == vk->completed;
+            if (batch->gpuSample) {
+                vk->CmdResetQueryPool(batch->cb, vk->readbackQueries, 2, 2);
+                vk->CmdWriteTimestamp(batch->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk->readbackQueries, 2);
+            }
+            return batch;
+        }
         vk->FreeCommandBuffers(vk->dev, batch->pool, 1, &batch->cb);
     }
     if (batch->slot) vk->frameSlots &= ~(1u << (batch->slot - 1));
@@ -1941,6 +1955,8 @@ static int submit_render_batch(rn_vk_render_batch *batch) {
         images_out(vk, batch->cb, batch->readback, batch->readbackCount);
     }
     VkFenceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (batch->gpuSample)
+        vk->CmdWriteTimestamp(batch->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk->readbackQueries, 3);
     VkResult ended = vk->EndCommandBuffer(batch->cb);
     const char *path = batch->slot ? "render_async" : "render";
     rn_profile_end("record", path, batch->recordStart, 0, ended);
@@ -1982,6 +1998,8 @@ int rn_vk_render_batch_finish(rn_vk_render_batch *batch) {
     int rc = submit_render_batch(batch), executed = 0;
     if (!rc && batch->serial)
         rc = wait_command(batch->vk, "render", batch->fence, batch->serial, &executed);
+    if (executed && batch->gpuSample)
+        profile_gpu_time(batch->vk, "render_gpu_sample", "render", 2, 0);
     batch->vk->asyncRecording = 0;
     if (rc == RN_VK_UNCONFIRMED) {
         pthread_mutex_unlock(&batch->vk->submitLock);
