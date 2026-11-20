@@ -59,6 +59,15 @@ echo '== 1. the plug-in is put in place =='
 sh "$HERE/scripts/rn_stage_mtl_bundle.sh" "$BUNDLE"
 
 echo '== 2. the preflight of the Metal path =='
+# The ready file is the certificate of the preflight: the boot it was made for and the manifest of the bundle it was made with. When it is
+# the certificate of this boot and of the bundle that is installed, the preflight is not run again: a run of it is at the mercy of what else
+# the card is doing (the pressure tests want memory that the desktop may be holding), and the certificate says the same thing.
+BOOT=$(/usr/sbin/sysctl -n kern.bootsessionuuid)
+INSTALLED=$(sh "$HERE/scripts/rn_test_display.sh" metal-manifest /Library/GPUBundles/RedNaviMTLDriver.bundle 2>/dev/null || true)
+if [ -f "$READY" ] && [ -n "$BOOT" ] && [ -n "$INSTALLED" ] &&
+   [ "$(sed -n '1p' "$READY")" = "$BOOT" ] && [ "$(sed -n '2,4p' "$READY")" = "$INSTALLED" ]; then
+    echo "the preflight of this boot and of the installed bundle has passed: $READY"
+else
 rm -f "$READY"
 # The preflight runs as the user of the console: it writes into the build tree and it opens the card as that user does.
 # macOS has no su -s and no su -c (its su is "su [-] [-flm] [login [args]]"), so the user is switched with sudo, which asks
@@ -69,6 +78,7 @@ echo "the preflight runs as $RUN_USER (uid $RUN_UID)"
 launchctl asuser "$RUN_UID" sudo -u "$RUN_USER" /bin/sh -c "cd '$HERE' && sh scripts/rn_metal_preflight.sh build/Release" | tail -20
 [ -f "$READY" ] || { echo 'the preflight did not pass: the trial is not started.' >&2; exit 1; }
 echo "the preflight passed: $READY"
+fi
 
 echo '== 3. the gate of a stale trial is taken away =='
 if [ -e "$DIRECT" ]; then
