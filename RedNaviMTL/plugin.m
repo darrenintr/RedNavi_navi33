@@ -52,10 +52,13 @@ void rn_log(const char *fmt, ...) {
     if (n >= (int)sizeof(line)) n = sizeof(line) - 1;
     char path[64];
     snprintf(path, sizeof(path), "/tmp/rednavi-metal-%d.log", (int)getuid());   // one file per user: a file made by a root process cannot be appended to by the others
-    mode_t old = umask(0);
-    int fd = open(path, O_WRONLY | O_APPEND | O_CREAT, 0666);
-    umask(old);
-    if (fd >= 0) { write(fd, line, n); close(fd); }
+    static int fd = -1;                                    // the file is kept open: opening and closing it for every line costs more than the line itself
+    if (fd < 0) {
+        mode_t old = umask(0);
+        fd = open(path, O_WRONLY | O_APPEND | O_CREAT, 0666);
+        umask(old);
+    }
+    if (fd >= 0 && write(fd, line, n) < 0) { close(fd); fd = -1; }   // the file was removed or the disk is full: open it again the next time
 }
 
 

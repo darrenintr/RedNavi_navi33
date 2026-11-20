@@ -593,7 +593,8 @@ static void rn_trace_surface_export(IOSurfaceRef surface, NSUInteger plane, cons
         rn_seed_audit_count(moved, changed);
         if (!moved && changed && !seedUntrusted) {
             // The content of this surface moved without the seed. The fast path would have left a stale frame on the screen, so this
-            // surface is compared again from now on. The other surfaces keep the fast path.
+            // surface is compared again from now on. The seed is not to be trusted at all after that: the audit only looks at one
+            // surface in RN_SEED_SAMPLE, so another surface may be in the same case and would keep a stale frame on the screen.
             seedUntrusted = YES;
             rn_log("seed audit: the content of surface %u (%lux%lu) moved without the seed: this surface is compared again",
                    (unsigned)IOSurfaceGetID(surf), (unsigned long)w, (unsigned long)h);
@@ -1900,6 +1901,15 @@ static NSString *rn_run_blit(RNBlit *b) {
 }
 - (instancetype)initWithCommandBuffer:(RedNaviMTLCommandBuffer *)c pass:(RNRenderPass *)p;
 @end
+
+// The snapshots of the vertex data of the draws of the pass that is being encoded, to tell whether the client rewrites the data of the earlier
+// draws while the rest of the pass is encoded. The list is cleared with every pass and holds at most RN_SNAPSHOT_MAX entries: an unbounded list made
+// every draw compare itself with every draw that came before it since the start of the process, which is quadratic in the number of draws and brought
+// the window server to a crawl (one frame took a minute).
+static NSMutableArray *rn_vertex_snapshots;
+#define RN_SNAPSHOT_MAX 32
+#define RN_LOG_DRAWS_MAX 16             // the draws of a pass whose buffers are written down: the dump of one draw is a kilobyte
+
 @implementation RedNaviMTLRenderCommandEncoder
 + (void)load { class_addProtocol(self, @protocol(MTLRenderCommandEncoder)); class_addProtocol(self, @protocol(MTLCommandEncoder)); }
 - (instancetype)initWithCommandBuffer:(RedNaviMTLCommandBuffer *)c pass:(RNRenderPass *)p { if ((self = [super init])) { cb = c; pass = p; } return self; }
@@ -1968,25 +1978,30 @@ static NSString *rn_run_blit(RNBlit *b) {
     d->hasBlendColor = hasBlendColor; memcpy(d->blendColor, blendColor, sizeof(blendColor));
     d->prim = (unsigned)type; d->vertexStart = (unsigned)start; d->vertexCount = (unsigned)count; d->instanceCount = (unsigned)instances; d->baseInstance = (unsigned)base;
     d->cull = cullMode; d->clockwise = !counterClockwise;
-    if (getenv("RN_LOG_BUFFERS")) {                                 // does anything rewrite the vertex data of the earlier draws while the rest is encoded?
-        static NSMutableArray *snaps; if (!snaps) snaps = [NSMutableArray new];
-        static unsigned drawNo;
-        for (NSMutableDictionary *sn in snaps) {
-            RedNaviMTLBuffer *sb = sn[@"buf"];
-            if (!sb || !sb->b) continue;
-            NSData *old = sn[@"data"]; const uint8_t *bp = (const uint8_t *)rn_vk_buffer_contents(sb->b) + [sn[@"off"] unsignedLongValue];
-            if (memcmp(bp, old.bytes, old.length)) {
-                rn_log("  REWRITTEN: draw #%u's vertex data (buffer %p offset %lu) changed before draw #%u was encoded", [sn[@"n"] unsignedIntValue], sb, [sn[@"off"] unsignedLongValue], drawNo);
-                sn[@"data"] = [NSData dataWithBytes:bp length:old.length];
-            }
-        }
-        if (d->bufs[0][1]) [snaps addObject:[@{@"buf": d->bufs[0][1], @"off": @(d->offs[0][1]), @"n": @(drawNo), @"data": [NSData dataWithBytes:(const uint8_t *)rn_vk_buffer_contents(d->bufs[0][1]->b) + d->offs[0][1] length:96]} mutableCopy]];
-        drawNo++;
+    static unsigned drawNo;
+    drawNo++;
+    if (getenv("RN_LOG_BUFFERS")) {                                 // what is bound at the draw
         char bl[400] = ""; int o2 = 0;
         for (int st = 0; st < 2; st++) for (int i = 0; i < 16; i++) { if (d->bufs[st][i] && o2 < 360) o2 += snprintf(bl + o2, sizeof(bl) - o2, " %c%d=%p+%lu", st ? 'f' : 'v', i, d->bufs[st][i], (unsigned long)d->offs[st][i]); else if (d->bytesAt[st][i] && o2 < 360) o2 += snprintf(bl + o2, sizeof(bl) - o2, " %c%d=bytes(%lu)", st ? 'f' : 'v', i, (unsigned long)d->bytesAt[st][i].length); }
         rn_log("  encode: draw #%u binds:%s", drawNo - 1, bl);
     }
-    if (getenv("RN_LOG_BUFFERS") && d->bufs[0][1]) {                // the same bytes as at run time, to tell whether the arena is rewritten in between
+    if (getenv("RN_LOG_REWRITE")) {                                 // does anything rewrite the vertex data of the earlier draws while the rest is encoded?
+        if (!rn_vertex_snapshots) rn_vertex_snapshots = [NSMutableArray new];
+        for (NSMutableDictionary *sn in rn_vertex_snapshots) {
+            RedNaviMTLBuffer *sb = sn[@"buf"];
+            if (!sb || !sb->b) continue;
+            NSData *old = sn[@"data"]; const uint8_t *bp = (const uint8_t *)rn_vk_buffer_contents(sb->b) + [sn[@"off"] unsignedLongValue];
+            if (memcmp(bp, old.bytes, old.length)) {
+                rn_log("  REWRITTEN: draw #%u's vertex data (buffer %p offset %lu) changed before draw #%u was encoded", [sn[@"n"] unsignedIntValue], sb, [sn[@"off"] unsignedLongValue], drawNo - 1);
+                sn[@"data"] = [NSData dataWithBytes:bp length:old.length];
+            }
+        }
+        if (d->bufs[0][1]) {
+            [rn_vertex_snapshots addObject:[@{@"buf": d->bufs[0][1], @"off": @(d->offs[0][1]), @"n": @(drawNo - 1), @"data": [NSData dataWithBytes:(const uint8_t *)rn_vk_buffer_contents(d->bufs[0][1]->b) + d->offs[0][1] length:96]} mutableCopy]];
+            while (rn_vertex_snapshots.count > RN_SNAPSHOT_MAX) [rn_vertex_snapshots removeObjectAtIndex:0];
+        }
+    }
+    if (getenv("RN_LOG_BUFFERS") && d->bufs[0][1] && pass->draws.count < RN_LOG_DRAWS_MAX) {  // the same bytes as at run time (the first draws of the pass: the dump of one draw is a line, but there are thousands of draws in a frame)
         const uint8_t *bp = (const uint8_t *)rn_vk_buffer_contents(d->bufs[0][1]->b) + d->offs[0][1];
         char hx[100] = ""; for (int j = 0; j < 32; j++) snprintf(hx + 2 * j, 4, "%02x", bp[j]);
         rn_log("  encode: draw %lu of the pass, v buffer 1 %p offset %lu: %s", (unsigned long)pass->draws.count, d->bufs[0][1], (unsigned long)d->offs[0][1], hx);
@@ -2351,6 +2366,7 @@ static RedNaviMTLTexture *rn_attachment_view(id<MTLTexture> texture, NSUInteger 
 
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
     if (getenv("RN_LOG_BUFFERS")) rn_log("render pass encoder on command buffer %p, thread %p", self, (void *)pthread_self());
+    if (rn_vertex_snapshots) [rn_vertex_snapshots removeAllObjects];    // the snapshots of the vertex data belong to the pass that is being encoded
     const NSUInteger layers = MAX(1, d.renderTargetArrayLength);
     RNRenderPass *rp = [RNRenderPass new];
     rp->draws = [NSMutableArray new];
@@ -2424,7 +2440,7 @@ static RedNaviMTLTexture *rn_attachment_view(id<MTLTexture> texture, NSUInteger 
             }
             rn_log("draw %lu: %s + %s, prim %u, %u vertices%s, blend %d, viewport %d (%g %g %g %g) scissor %d (%u %u %u %u) cull %d, textures:%s", (unsigned long)k, p->names[0].UTF8String, p->names[1].UTF8String, d->prim, d->vertexCount, d->indexBuf ? " (indexed)" : "", p->blend[0].enabled, d->hasViewport, d->viewport[0], d->viewport[1], d->viewport[2], d->viewport[3], d->hasScissor, (unsigned)d->scissor[0], (unsigned)d->scissor[1], (unsigned)d->scissor[2], (unsigned)d->scissor[3], (int)d->cull, tb);
         }
-        if (getenv("RN_LOG_BUFFERS")) {                       // debugging: what is bound at every buffer index, with the first bytes
+        if (getenv("RN_LOG_BUFFERS") && k < RN_LOG_DRAWS_MAX) { // debugging: what is bound at every buffer index, with the first bytes (the first draws of the pass: the dump of one draw is a kilobyte)
             for (int st = 0; st < 2; st++) for (int i = 0; i < 16; i++) {
                 const uint8_t *bp = NULL; NSUInteger len = 0;
                 if (d->bufs[st][i]) { bp = rn_vk_buffer_contents(d->bufs[st][i]->b) + d->offs[st][i]; len = d->bufs[st][i]->len - d->offs[st][i]; }
@@ -2688,15 +2704,18 @@ static RedNaviMTLTexture *rn_attachment_view(id<MTLTexture> texture, NSUInteger 
                 else if ([rec isKindOfClass:[RNDispatch class]]) rn_log("trace: compute dispatch");
             }
     }
-    if (getenv("RN_LOG_BUFFERS"))
+    if (getenv("RN_LOG_BUFFERS")) {
+        unsigned dumped = 0;
         for (id rec in records) if ([rec isKindOfClass:[RNRenderPass class]]) {
             RNRenderPass *rp = rec;
-            for (RNDraw *dw in rp->draws) if (dw->bufs[0][1]) {
+            for (RNDraw *dw in rp->draws) if (dw->bufs[0][1] && dumped < RN_LOG_DRAWS_MAX) {      // a bounded number of draws: the dump of one draw is a line, but there are thousands of draws in a frame
                 const uint8_t *bp = (const uint8_t *)rn_vk_buffer_contents(dw->bufs[0][1]->b) + dw->offs[0][1];
                 char hx[100] = ""; for (int j = 0; j < 32; j++) snprintf(hx + 2 * j, 4, "%02x", bp[j]);
                 rn_log("  commit start: buffer %p offset %lu: %s", dw->bufs[0][1], (unsigned long)dw->offs[0][1], hx);
+                dumped++;
             }
         }
+    }
     NSSet *noCopy = [self noCopyBuffersUsedFrom:0];
     [RedNaviMTLBuffer syncNoCopyIn:YES forBuffers:noCopy];
     rn_vk_render_batch *renderBatch = NULL;
