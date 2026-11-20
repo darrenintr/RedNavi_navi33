@@ -1,0 +1,206 @@
+RX 7600 / macOS 15.8.2 (24H232) / x86_64 / SPIRV-Tools v2026.4
+Fixture: RN_ONLY=agsi, 256x256 CARenderer, 3 frames, isolated RADV bundle
+Mode: RN_AIR_CACHE_ONLY=1 with ll64, fresh runtime process per run
+9a0821bd1cd20e67eb680b93b781407e00ed11660937557fbebfc8192cc3386d  matched-gpu/Offscreen/RedNaviMTLDriver.bundle/Contents/Resources/vk/librn_air2spirv.dylib
+a996126debbe402a85b64f388a41acd75b8ea24fd2f93a3112e12dbd100cb6f4  matched-gpu/Offscreen/RedNaviMTLDriver.bundle/Contents/Resources/vk/libvulkan_radeon.dylib
+
+=== Validated generic vertex module after the fix ===
+/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib: 161 functions
+1 constant(s) given
+rn_air_translate -> 0
+spirv-val --target-env vulkan1.2: PASS
+stage 1, set 0, 0 render targets (first location 0), vertex/instance index 1/0
+SPIR-V 9644 bytes, 5 bindings, local size 1 1 1 (spec ids 0 1 2)
+  Metal buffer(1) -> binding 1, read-only, dim 0
+  Metal buffer(0) -> binding 0, read-only, dim 0
+  Metal buffer(2) -> binding 2, read-only, dim 0
+  Metal buffer(3) -> binding 3, read-only, dim 0
+  Metal buffer(4) -> binding 4, read-only, dim 0
+6c0d9f2f6e41c01cf3a2a88512375364277d81118e0ad4f8016bc058dd560250  fixed_vert_lpf_gen.64.spv
+92c84f142d15f4a706cfee97cc5f5cd5fb3a46df848d9d59864942e67543cf84  vertex64-final.spv
+
+=== Decoded sRGB pixels, before fix -> after fix ===
+changed pixels 9219, bounds (20,140)–(235,229), max channel delta 253
+(160,145) [1, 249, 0, 255] -> [16, 249, 0, 255]
+(160,185) [0, 249, 0, 255] -> [128, 250, 0, 255]
+(160,225) [0, 249, 0, 255] -> [242, 251, 0, 255]
+(21,141) [211, 69, 71, 255] -> [34, 38, 95, 255]
+(40,145) [211, 69, 71, 255] -> [211, 69, 71, 255]
+(60,185) [211, 69, 71, 255] -> [211, 69, 71, 255]
+11a8cbaf91819ddc87065036c115d86c4cc569f7755b282dfa732a1fa64b79ff  scene-before.png
+39cd0c001a6aab51f0ee2c8a3c29d09fc31bd97649aca1665c1b28668414cf31  matched-cold.png
+
+=== Validated 25-constant fragment replay ===
+Ordinary prewarm, prepared-text prewarm, and cache-disabled prepared-text translation produced byte-identical SPIR-V.
+3a1531bb6c434233b898728329d29188d42664296cd40c61a66cb9ee5200238d  scene-fragment-cold-full.spv
+
+=== Prepared-text prewarm, six cold misses and one extra dithering variant ===
+=== fixed_vert_lpf_gen (3 constants) ===
+slice 0 of 13, 1286336 bytes
+/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib: 161 functions
+externally validated 1, failed 0, published 1 cache entries into matched-warm
+real 0.08
+user 0.04
+sys 0.04
+=== fixed_frag_lpf_cpf (25 constants) ===
+slice 0 of 13, 1286336 bytes
+/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib: 161 functions
+externally validated 1, failed 0, published 1 cache entries into matched-warm
+real 3.61
+user 3.43
+sys 0.16
+=== fixed_frag_lpf_cpf (59 constants) ===
+slice 0 of 13, 1286336 bytes
+/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib: 161 functions
+externally validated 1, failed 0, published 1 cache entries into matched-warm
+real 3.67
+user 3.50
+sys 0.16
+=== fixed_frag_lpf_cpf (59 constants) ===
+slice 0 of 13, 1286336 bytes
+/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib: 161 functions
+externally validated 1, failed 0, published 1 cache entries into matched-warm
+real 3.68
+user 3.49
+sys 0.18
+=== fixed_frag_lpf_cpf (59 constants) ===
+slice 0 of 13, 1286336 bytes
+/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib: 161 functions
+externally validated 1, failed 0, published 1 cache entries into matched-warm
+real 3.66
+user 3.46
+sys 0.18
+=== fixed_frag_lpf_cpf (59 constants) ===
+slice 0 of 13, 1286336 bytes
+/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib: 161 functions
+externally validated 1, failed 0, published 1 cache entries into matched-warm
+real 3.67
+user 3.47
+sys 0.18
+slice 0 of 13, 1286336 bytes
+/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib: 161 functions
+externally validated 1, failed 0, published 1 cache entries into matched-warm
+real 3.82
+user 3.59
+sys 0.19
+
+=== Runtime timings ===
+
+--- cold ---
+probe pid 8775
+bundle load: 1
+device Apple (RedNaviMTLDevice)
+frame 0 rendered
+frame 1 rendered
+frame 2 rendered
+picture: 64 distinct colours (up to 64 counted), 65536 pixels differ from the background and from zero; pixel (30,200) = 32 35 88 255
+wrote matched-cold.png
+real 16.02
+user 22.33
+sys 1.01
+Traced specialization misses: 6
+
+--- warm ---
+probe pid 9045
+bundle load: 1
+device Apple (RedNaviMTLDevice)
+frame 0 rendered
+frame 1 rendered
+frame 2 rendered
+picture: 64 distinct colours (up to 64 counted), 65536 pixels differ from the background and from zero; pixel (30,200) = 32 35 88 255
+wrote matched-warm.png
+real 6.26
+user 9.00
+sys 0.38
+Traced specialization misses: 1
+
+--- warm-repeat ---
+probe pid 9090
+bundle load: 1
+device Apple (RedNaviMTLDevice)
+frame 0 rendered
+frame 1 rendered
+frame 2 rendered
+picture: 64 distinct colours (up to 64 counted), 65536 pixels differ from the background and from zero; pixel (30,200) = 32 35 88 255
+wrote matched-warm-repeat.png
+real 6.14
+user 8.82
+sys 0.36
+Traced specialization misses: 1
+
+--- full-warm ---
+probe pid 9503
+bundle load: 1
+device Apple (RedNaviMTLDevice)
+frame 0 rendered
+frame 1 rendered
+frame 2 rendered
+picture: 64 distinct colours (up to 64 counted), 65536 pixels differ from the background and from zero; pixel (30,200) = 32 35 88 255
+wrote matched-full-warm.png
+real 5.21
+user 5.44
+sys 0.24
+Traced specialization misses: 0
+
+--- full-warm-repeat ---
+probe pid 9542
+bundle load: 1
+device Apple (RedNaviMTLDevice)
+frame 0 rendered
+frame 1 rendered
+frame 2 rendered
+picture: 64 distinct colours (up to 64 counted), 65536 pixels differ from the background and from zero; pixel (30,200) = 32 35 88 255
+wrote matched-full-warm-repeat.png
+real 5.42
+user 5.60
+sys 0.25
+Traced specialization misses: 0
+
+=== Decoded sRGB pixels, cold -> fully warmed ===
+changed pixels 6, bounds (24,144)–(118,228), max channel delta 1
+(160,145) [16, 249, 0, 255] -> [16, 249, 0, 255]
+(160,185) [128, 250, 0, 255] -> [128, 250, 0, 255]
+(160,225) [242, 251, 0, 255] -> [242, 251, 0, 255]
+(21,141) [34, 38, 95, 255] -> [34, 38, 95, 255]
+(40,145) [211, 69, 71, 255] -> [211, 69, 71, 255]
+(60,185) [211, 69, 71, 255] -> [211, 69, 71, 255]
+
+=== Decoded sRGB pixels, two fully warmed runs ===
+changed pixels 0, bounds (256,256)–(-1,-1), max channel delta 0
+(160,145) [16, 249, 0, 255] -> [16, 249, 0, 255]
+(160,185) [128, 250, 0, 255] -> [128, 250, 0, 255]
+(160,225) [242, 251, 0, 255] -> [242, 251, 0, 255]
+(21,141) [34, 38, 95, 255] -> [34, 38, 95, 255]
+(40,145) [211, 69, 71, 255] -> [211, 69, 71, 255]
+(60,185) [211, 69, 71, 255] -> [211, 69, 71, 255]
+f23f67628eaaf2370d8a56c96623a5b564b30d88c9dcdfe13c63b6b9ad406266  matched-full-warm.png
+f23f67628eaaf2370d8a56c96623a5b564b30d88c9dcdfe13c63b6b9ad406266  matched-full-warm-repeat.png
+
+=== 1080p steady offscreen IOSurface ===
+bundle load: 1
+device Apple (RedNaviMTLDevice)
+1080p offscreen IOSurface: 60 measured, 0 invalid (including warmup), 161.46 fps, mean 6.19 ms, p50 5.82 ms, p95 8.87 ms, p99 11.62 ms, max 11.62 ms, over 60/100 fps budget 0/3
+picture: 64 distinct colours (up to 64 counted), 2073600 pixels differ from the background and from zero; pixel (30,200) = 216 36 11 255
+wrote 1080p-steady.png
+
+=== Validator rejection, prepared-text prewarm ===
+slice 0 of 13, 1286336 bytes
+/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib: 161 functions
+  fixed_vert_lpf_gen: SPIR-V validation failed: spirv-val failed (exit 1):
+externally validated 0, failed 1, published 0 cache entries into validator-rejection
+exit=1
+The staging directory was cleaned and no entries or marker were published.
+
+=== Build and host tests ===
+build/Release/air_spirv_validate_selftest
+clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/vulkan-headers-install/include -IRedNaviMTL tools/air_translate_test.c tools/air_spirv_validate.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c -ldl -lpthread -o build/Release/air_translate_test
+clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/vulkan-headers-install/include -IRedNaviMTL tools/air_batch.c tools/air_spirv_validate.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c -ldl -lpthread -o build/Release/air_batch
+clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/vulkan-headers-install/include -IRedNaviMTL tools/air_prewarm.c tools/air_spirv_validate.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c -ldl -lpthread -o build/Release/air_prewarm
+AIR external validator self-test: success, rejection and missing tool verified
+python3 -m unittest discover -s tests/host -p 'navi33_mes_firmware_generator_test.py'
+......
+----------------------------------------------------------------------
+Ran 6 tests in 0.005s
+
+OK
+make test exit=0

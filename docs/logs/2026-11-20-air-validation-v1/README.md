@@ -49,4 +49,43 @@ Capture stdout, stderr, exit codes, file hashes, SPIR-V bytes, binding counts, a
 
 ## Limitations
 
-`spirv-val` validates structural/semantic SPIR-V rules for Vulkan 1.2; it cannot establish that the Metal shader's behavior is correct or that the Vulkan pipeline can be created. This branch does **not** fix missed `RN_AIR_COLOR_INPUT` framebuffer-fetch draws, shader specialization errors, IOSurface copies, or the live WindowServer performance bottleneck. Existing cache files written by previous builds may still be unvalidated; use a **fresh cache directory** for the full prewarm A/B before activating a display trial.
+`spirv-val` checks the structural and semantic SPIR-V rules for Vulkan 1.2. The rendered pixel tests below cover shader behavior and pipeline creation for the offscreen fixture. Existing cache files written by previous builds may still be unvalidated. Use a fresh cache directory for the full prewarm A/B before activating a display trial.
+
+## RX 7600 rendering and performance follow-up
+
+On 24H232, QuartzCore's generic vertex shader needs the texture and chroma matrices whenever `fc_generic=1`. The paired translator dropped both bindings while evaluating a predicate whose other operand was undefined. The wrapper supplies the omitted initializer inputs for this exact AIR payload. The validated generic vertex module went from three bindings to five. In the 256×256 CARenderer fixture, the gradient recovered its ramp and the top-left corner of the rounded rectangle returned to the background colour.
+
+Large fragment specializations compiled on cache misses. The old capture omitted named constants and dropped long lists. Capturing and prewarming seven validated specializations outside the renderer reduced launch plus three frames from 16.02 s to 5.21–5.42 s on the RX 7600. Both warm renders had identical decoded pixels. Cold and warm renders differed by one channel value across six pixels. A separate 60-frame 1080p IOSurface run measured 161.46 fps and 8.87 ms p95 with zero invalid frames.
+
+The sample with 25 constants produced identical SPIR-V in ordinary and prepared-text prewarm modes. An earlier comparison used the translation tool's old 16-constant limit. The tool now accepts 64 constants and rejects larger lists. The original validation log also used the old binding formatter, which labelled the fragment's null textures as buffers.
+
+The [rendering and performance log](rx7600-render-performance.log) includes pixel samples, cache results, timing and the validator rejection check. The desktop colour and frame latency still need a live WindowServer A/B with the updated bundle. The uncached fragment translation and IOSurface/fence costs remain open.
+
+### Reproduce the cache run
+
+Set `vk_dir` to the target bundle's `Contents/Resources/vk`. The cache key includes the translator bytes, so use the signed copy that the target process will load. Use a fresh cache directory with the validated prepared-text marker when testing an offscreen device. Capture one process's specialization log. The offscreen fixture uses `RN_AIR_LOG_SPECIALIZATIONS=1` and `RN_METAL_COMPUTE=1`. WindowServer captures misses during a direct-display trial. The following command assumes `capture.log` contains only the selected process's messages.
+
+```sh
+sed -n 's/^.*compositor AIR specialization //p' capture.log |
+  awk '
+    $1 != "chunk" { print $1, $2; next }
+    { entry[$2] = $5; count[$2] = $4; part[$2, $3] = $6 }
+    END {
+      for (id in count) {
+        record = ""
+        for (i = 1; i <= count[id]; i++) {
+          if (!((id, i) in part)) { record = ""; break }
+          record = record part[id, i]
+        }
+        if (length(record)) print entry[id], record
+      }
+    }
+  ' | sort -u > variants.txt
+
+while read -r entry constants; do
+  RN_AIR_CACHE_ONLY=1 RN_AIR_LL_DIR=/Users/Shared/rednavi-air-cache/ll64 \
+    build/Release/air_prewarm "$qc" "$vk_dir" "$cache_dir" "$entry" "$constants" || exit
+done < variants.txt
+```
+
+Run the same offscreen scene in a new process with `RN_AIR_CACHE_DIR="$cache_dir"`. The prewarm tool validates each module before publishing it. The runtime cache-only path loads the resulting entries before falling back to translation.

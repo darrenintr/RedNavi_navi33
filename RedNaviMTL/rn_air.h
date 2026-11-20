@@ -68,6 +68,9 @@ typedef struct { int32_t index; const char *name; uint32_t size; const void *dat
 // rn_air_translate_stage for a function specialized with constants: the module is specialized before it is translated, so what a constant switches off is not in the bindings. A
 // translator library without rn_air_translate_stage_fc fails here when nconsts is not 0.
 int rn_air_translate_stage_fc(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen);
+// Offline prewarm only. RN_AIR_CACHE_DIR must point to a private staging
+// directory. The caller validates the module before publishing that entry.
+int rn_air_stage_for_prewarm(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen);
 void rn_air_free(uint32_t *spirv, size_t bytes);
 // One descriptor a SPIR-V module reads: the set, the binding, and how many descriptors of it (0 when the array has no fixed length).
 typedef struct { uint32_t set; uint32_t binding; uint32_t count; } rn_air_descriptor;

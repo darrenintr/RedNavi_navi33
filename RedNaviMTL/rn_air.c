@@ -146,14 +146,21 @@ static int load(const char *dir, char *err, size_t errlen) {
 // Record the costly system compositor variants during a direct-display
 // trial so they can be prewarmed outside WindowServer on the next run.
 static void log_compositor_specialization(const char *entry, const rn_air_const *consts, unsigned count) {
-    if (!count || strcmp(entry, "fixed_frag_lpf_cpf") || strcmp(getprogname(), "WindowServer") ||
-        access("/Users/Shared/rednavi-dcn-direct", F_OK) != 0) return;
-    char values[768];
+    if (!count || (strcmp(entry, "fixed_frag_lpf_cpf") && strcmp(entry, "fixed_vert_lpf_gen"))) return;
+    if (!getenv("RN_AIR_LOG_SPECIALIZATIONS") &&
+        (strcmp(getprogname(), "WindowServer") || access("/Users/Shared/rednavi-dcn-direct", F_OK) != 0)) return;
+    char values[4096];
     size_t used = 0;
     for (unsigned i = 0; i < count; i++) {
         const rn_air_const *c = &consts[i];
-        if (c->index < 0 || !c->size || c->size > 16 || !c->data) return;
-        int written = snprintf(values + used, sizeof(values) - used, "%s%d=", i ? "," : "", c->index);
+        if (!c->size || c->size > 16 || !c->data) return;
+        const char *sep = i ? "," : "";
+        int written;
+        if (c->index >= 0 && !c->name) {
+            written = snprintf(values + used, sizeof(values) - used, "%s%d=", sep, c->index);
+        } else if (c->index == -1 && c->name && rn_air_fc_name_ok(c->name)) {
+            written = snprintf(values + used, sizeof(values) - used, "%s%s=", sep, c->name);
+        } else return;
         if (written < 0 || (size_t)written + 2u * c->size >= sizeof(values) - used) return;
         used += (size_t)written;
         const uint8_t *data = c->data;
@@ -165,8 +172,18 @@ static void log_compositor_specialization(const char *entry, const rn_air_const 
     }
     values[used] = '\0';
     static atomic_uint logged;
-    if (atomic_fetch_add_explicit(&logged, 1, memory_order_relaxed) < 64)
+    const unsigned id = atomic_fetch_add_explicit(&logged, 1, memory_order_relaxed);
+    if (id >= 64) return;
+    const unsigned chunk_size = 700;  // rn_log and unified logging use bounded message buffers
+    if (used <= chunk_size) {
         rn_log("compositor AIR specialization %s %s", entry, values);
+        return;
+    }
+    const unsigned chunks = (unsigned)(used + chunk_size - 1) / chunk_size;
+    for (unsigned i = 0; i < chunks; i++) {
+        rn_log("compositor AIR specialization chunk %u %u %u %s %.*s",
+            id, i + 1, chunks, entry, (int)chunk_size, values + i * chunk_size);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------- translation cache
@@ -500,9 +517,53 @@ int rn_air_translate_stage(const char *dir, int stage, const void *bitcode, size
     return rn_air_translate_stage_fc(dir, stage, bitcode, bytes, entry, NULL, 0, info, spirv, spirv_bytes, err, errlen);
 }
 
-int rn_air_translate_stage_fc(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
+// In the QuartzCore 24H232 generic vertex shader, both matrix predicates
+// are true when fc_generic is true. The paired translator loses that result
+// when the other operand of the OR is undefined. These three constants only
+// feed initializer expressions whose values are independent of them on
+// the generic path. Supply omitted values for this exact AIR payload.
+static unsigned quartzcore_matrix_constants(int stage, const void *bitcode, size_t bytes, const char *entry,
+        const rn_air_const *consts, unsigned count, rn_air_const *adjusted, unsigned capacity) {
+    static const struct { int32_t index; const char *name; } fields[] = {
+        {0, "fc_generic"}, {3, "fc_vertex_layout"}, {51, "fc_texcoord_count0"}, {52, "fc_texcoord_count1"},
+    };
+    const unsigned field_count = sizeof(fields) / sizeof(fields[0]);
+    if (stage != RN_AIR_VERTEX || !count || count > capacity - (field_count - 1) ||
+        strcmp(entry, "fixed_vert_lpf_gen") ||
+        rn_air_hash(RN_AIR_HASH_SEED, bitcode, bytes) != UINT64_C(0x81a09c4f51ecdad2)) return 0;
+
+    unsigned supplied = 0;
+    for (unsigned i = 0; i < count; i++) {
+        const rn_air_const *c = &consts[i];
+        for (unsigned j = 0; j < field_count; j++) {
+            if (c->index != fields[j].index && (!c->name || strcmp(c->name, fields[j].name))) continue;
+            const unsigned bit = 1u << j;
+            if (!j && ((supplied & bit) || c->size != 1 || !c->data || *(const uint8_t *)c->data != 1)) return 0;
+            supplied |= bit;
+        }
+    }
+    if (!(supplied & 1u) || supplied == (1u << field_count) - 1) return 0;
+
+    static const uint8_t zero = 0;
+    memcpy(adjusted, consts, count * sizeof(*consts));
+    for (unsigned j = 1; j < field_count; j++) {
+        if (!(supplied & (1u << j))) adjusted[count++] = (rn_air_const){fields[j].index, NULL, sizeof(zero), &zero};
+    }
+    return count;
+}
+
+static int translate_stage_fc(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen, int offline_staging) {
     if (load(dir, err, errlen)) return 1;
     if (nconsts && !g_translate_fc) { snprintf(err, errlen, "the AIR translator library has no rn_air_translate_stage_fc (function constants)"); return 1; }
+    const rn_air_const *requested_consts = consts;
+    const unsigned requested_count = nconsts;
+    rn_air_const adjusted[67];
+    const unsigned adjusted_count = quartzcore_matrix_constants(stage, bitcode, bytes, entry, consts, nconsts,
+        adjusted, sizeof(adjusted) / sizeof(adjusted[0]));
+    if (adjusted_count) {
+        consts = adjusted;
+        nconsts = adjusted_count;
+    }
     const char *cdir = cache_dir();
     const int use_memory_cache = !getenv("RN_AIR_NO_CACHE") && !getenv("RN_AIR_NO_MEMORY_CACHE");
     uint64_t key = 0;
@@ -528,7 +589,7 @@ int rn_air_translate_stage_fc(const char *dir, int stage, const void *bitcode, s
         if (flight) pthread_mutex_unlock(flight);
         return 1;
     }
-    log_compositor_specialization(entry, consts, nconsts);
+    log_compositor_specialization(entry, requested_consts, requested_count);
     int rc = nconsts ? g_translate_fc((unsigned)stage, bitcode, bytes, entry, consts, nconsts, info, spirv, spirv_bytes, err, errlen)
                     : g_translate((unsigned)stage, bitcode, bytes, entry, info, spirv, spirv_bytes, err, errlen);
     if (!rc && info->binding_count > RN_AIR_MAX_BINDINGS) {
@@ -540,10 +601,18 @@ int rn_air_translate_stage_fc(const char *dir, int stage, const void *bitcode, s
     }
     if (!rc) {
         if (use_memory_cache) memory_cache_store(key, info, *spirv, *spirv_bytes);
-        if (cdir && !cache_only_process()) cache_store(cdir, key, info, *spirv, *spirv_bytes);
+        if (cdir && (offline_staging || !cache_only_process())) cache_store(cdir, key, info, *spirv, *spirv_bytes);
     }
     if (flight) pthread_mutex_unlock(flight);
     return rc;
+}
+
+int rn_air_translate_stage_fc(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
+    return translate_stage_fc(dir, stage, bitcode, bytes, entry, consts, nconsts, info, spirv, spirv_bytes, err, errlen, 0);
+}
+
+int rn_air_stage_for_prewarm(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
+    return translate_stage_fc(dir, stage, bitcode, bytes, entry, consts, nconsts, info, spirv, spirv_bytes, err, errlen, 1);
 }
 
 int rn_air_translate(const char *dir, const void *bitcode, size_t bytes, const char *entry, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {

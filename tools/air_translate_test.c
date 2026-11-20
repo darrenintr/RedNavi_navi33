@@ -13,7 +13,7 @@
 #include <unistd.h>
 #include "air_spirv_validate.h"
 
-#define MAX_CONSTS 16
+#define MAX_CONSTS 64
 
 void rn_log(const char *fmt, ...) { (void)fmt; }
 
@@ -57,17 +57,21 @@ int main(int argc, char **argv) {
     printf("%s: %u functions\n", argv[1], cnt);
 
     // the function constants, given by name: the value is the hex bytes after the colon
+    if (argc > 6 + MAX_CONSTS) {
+        fprintf(stderr, "At most %d function constants can be supplied\n", MAX_CONSTS);
+        return 2;
+    }
     rn_air_const consts[MAX_CONSTS];
     unsigned char values[MAX_CONSTS][64];
     unsigned nconsts = 0;
-    for (int a = 6; a < argc && nconsts < MAX_CONSTS; a++) {
+    for (int a = 6; a < argc; a++) {
         char *spec = argv[a];
         char *colon = strchr(spec, ':');
         if (!colon) { printf("bad constant %s\n", spec); return 2; }
         *colon = 0;
         const char *hex = colon + 1;
         const size_t len = strlen(hex);
-        if (len % 2 || len / 2 > sizeof(values[0])) { printf("bad value of %s\n", spec); return 2; }
+        if (!len || len % 2 || len / 2 > sizeof(values[0])) { printf("bad value of %s\n", spec); return 2; }
         for (size_t i = 0; i < len / 2; i++) {
             const int hi = hex_value(hex[2 * i]), lo = hex_value(hex[2 * i + 1]);
             if (hi < 0 || lo < 0) { printf("bad value of %s\n", spec); return 2; }
@@ -98,7 +102,18 @@ int main(int argc, char **argv) {
         printf("stage %d, set %u, %u render targets (first location %u), vertex/instance index %u/%u\n", stage, info.set, info.render_target_count, info.render_target_locations[0], info.uses_vertex_index, info.uses_instance_index);
         printf("SPIR-V %zu bytes, %u bindings, local size %u %u %u (spec ids %u %u %u)\n", bytes, info.binding_count, info.local_size[0], info.local_size[1], info.local_size[2],
                info.local_size_spec_ids[0], info.local_size_spec_ids[1], info.local_size_spec_ids[2]);
-        for (unsigned b = 0; b < info.binding_count; b++) printf("  Metal %s(%u) -> binding %u, %s, dim %u\n", (const char *[]){"buffer", "texture", "storage image", "sampler", "static sampler"}[info.bindings[b].kind % 5], info.bindings[b].metal_index, info.bindings[b].binding, info.bindings[b].writable ? "writable" : "read-only", info.bindings[b].dim);
+        static const char *const binding_kinds[] = {
+            [RN_AIR_BUFFER] = "buffer", [RN_AIR_TEXTURE] = "texture", [RN_AIR_STORAGE_IMAGE] = "storage image",
+            [RN_AIR_SAMPLER] = "sampler", [RN_AIR_STATIC_SAMPLER] = "static sampler",
+            [RN_AIR_NULL_TEXTURE] = "null texture", [RN_AIR_COLOR_INPUT] = "colour input",
+        };
+        for (unsigned b = 0; b < info.binding_count; b++) {
+            const rn_air_binding *binding = &info.bindings[b];
+            const unsigned kind = binding->kind & 0xff;
+            const char *name = kind < sizeof(binding_kinds) / sizeof(binding_kinds[0]) ? binding_kinds[kind] : "unknown";
+            printf("  Metal %s(%u) -> binding %u, %s, dim %u\n", name, binding->metal_index, binding->binding,
+                binding->writable ? "writable" : "read-only", binding->dim);
+        }
         FILE *o = fopen(argv[4], "wb");
         if (!o) { perror(argv[4]); rn_air_free(spv, bytes); return 1; }
         const int wrote = fwrite(spv, 1, bytes, o) == bytes;

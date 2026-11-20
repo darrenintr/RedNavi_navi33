@@ -18,3 +18,8 @@ static inline uint64_t rn_air_hash(uint64_t h, const void *p, size_t n) {
 static inline int rn_air_cache_entry_name_ok(const char *entry) {
     return *entry && !strchr(entry, '/');
 }
+
+static inline int rn_air_fc_name_ok(const char *name) {
+    static const char characters[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_0123456789";
+    return *name && (*name < '0' || *name > '9') && name[strspn(name, characters)] == '\0';
+}

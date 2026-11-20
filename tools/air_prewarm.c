@@ -1,11 +1,12 @@
 // Translates every function of a .metallib into the cache of the translations, so that a process which cannot translate can use them: the window server may not run
 // llvm-dis (its sandbox allows process-exec only for loginwindow and LockScreen), so the translations of the library of the compositor are made here, by another process, and read
 // from the shared cache.
-//   tools/air_prewarm FILE.metallib DIR [CACHE_DIR [FUNCTION INDEX=HEX[,INDEX=HEX...]]]
+//   tools/air_prewarm FILE.metallib DIR [CACHE_DIR [FUNCTION CONSTANT=HEX[,CONSTANT=HEX...]]]
 // DIR is where the translator and its tools are. CACHE_DIR is the cache the plug-in uses (RN_AIR_CACHE_DIR); the default is the shared one. The marker "ready" is written into the
 // cache when the library is done: a process that cannot translate gets a device only when that marker is there.
 #include "../RedNaviMTL/metallib.h"
 #include "../RedNaviMTL/rn_air.h"
+#include "../RedNaviMTL/rn_air_cache.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -76,12 +77,22 @@ static int parse_constants(char *cursor, rn_air_const *constants, uint8_t values
     int count = 0;
     char *item;
     while ((item = strsep(&cursor, ",")) != NULL) {
-        if (count == MAX_CONSTANTS || !isdigit((unsigned char)*item)) return -1;
-        char *end;
-        errno = 0;
-        const unsigned long index = strtoul(item, &end, 10);
-        if (errno || index > INT32_MAX || *end != '=') return -1;
-        const char *hex = end + 1;
+        if (count == MAX_CONSTANTS) return -1;
+        const char *identifier = strsep(&item, "=");
+        const char *hex = item;
+        if (!hex || !*identifier) return -1;
+        int32_t index = -1;
+        const char *name = NULL;
+        if (isdigit((unsigned char)*identifier)) {
+            char *end;
+            errno = 0;
+            const unsigned long value = strtoul(identifier, &end, 10);
+            if (errno || value > INT32_MAX || *end) return -1;
+            index = (int32_t)value;
+        } else {
+            if (!rn_air_fc_name_ok(identifier)) return -1;
+            name = identifier;
+        }
         const size_t length = strlen(hex);
         if (!length || length % 2 || length / 2 > MAX_CONSTANT_BYTES) return -1;
         for (size_t i = 0; i < length / 2; ++i) {
@@ -90,7 +101,7 @@ static int parse_constants(char *cursor, rn_air_const *constants, uint8_t values
             if (high < 0 || low < 0) return -1;
             values[count][i] = (uint8_t)(high * 16 + low);
         }
-        constants[count] = (rn_air_const){(int32_t)index, NULL, (uint32_t)(length / 2), values[count]};
+        constants[count] = (rn_air_const){index, name, (uint32_t)(length / 2), values[count]};
         count++;
     }
     return count;
@@ -98,7 +109,7 @@ static int parse_constants(char *cursor, rn_air_const *constants, uint8_t values
 
 int main(int argc, char **argv) {
     if (argc != 3 && argc != 4 && argc != 6) {
-        puts("usage: air_prewarm FILE.metallib DIR [CACHE_DIR [FUNCTION INDEX=HEX[,INDEX=HEX...]]]");
+        puts("usage: air_prewarm FILE.metallib DIR [CACHE_DIR [FUNCTION CONSTANT=HEX[,CONSTANT=HEX...]]]");
         return 2;
     }
     const char *cache = argc > 3 ? argv[3] : SHARED_CACHE;
@@ -108,10 +119,15 @@ int main(int argc, char **argv) {
     int count = 0;
     if (function) {
         count = parse_constants(argv[5], constants, values);
-        if (count <= 0) { fputs("Invalid function constants. Use INDEX=HEX entries.\n", stderr); return 2; }
+        if (count <= 0) { fputs("Invalid function constants. Use INDEX=HEX or NAME=HEX entries.\n", stderr); return 2; }
     }
-    if (getenv("RN_AIR_NO_CACHE") || getenv("RN_AIR_CACHE_ONLY")) {
-        fputs("air_prewarm requires a writable cache and a normal (non-cache-only) process\n", stderr);
+    if (getenv("RN_AIR_NO_CACHE")) {
+        fputs("air_prewarm requires a writable cache\n", stderr);
+        return 2;
+    }
+    const char *ll_dir = getenv("RN_AIR_LL_DIR");
+    if (getenv("RN_AIR_CACHE_ONLY") && (!ll_dir || !*ll_dir)) {
+        fputs("Set RN_AIR_LL_DIR to the prepared AIR text directory in cache-only mode\n", stderr);
         return 2;
     }
     FILE *f = fopen(argv[1], "rb");
@@ -145,7 +161,7 @@ int main(int argc, char **argv) {
         rn_air_kernel_info info; memset(&info, 0, sizeof(info));
         uint32_t *spv = NULL; size_t bytes = 0; char err[400] = "";
         const int stage = t == 0 ? RN_AIR_VERTEX : t == 1 ? RN_AIR_FRAGMENT : RN_AIR_KERNEL;
-        const int rc = rn_air_translate_stage_fc(argv[2], stage, d + fn[i].bitcode_off, fn[i].bitcode_size, fn[i].name,
+        const int rc = rn_air_stage_for_prewarm(argv[2], stage, d + fn[i].bitcode_off, fn[i].bitcode_size, fn[i].name,
             constants, (unsigned)count, &info, &spv, &bytes, err, sizeof(err));
         if (!rc) {
             if (rn_air_validate_spirv(argv[2], spv, bytes, err, sizeof(err))) {
