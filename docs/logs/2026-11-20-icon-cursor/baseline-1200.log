@@ -1,0 +1,2404 @@
+bundle load: 1
+device Apple (RedNaviMTLDevice)
+dynamic frame 0 begin
+dynamic frame 0 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=673.847
+dynamic frame 1 begin
+dynamic frame 1 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=11.167
+dynamic frame 2 begin
+dynamic frame 2 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.388
+dynamic frame 3 begin
+dynamic frame 3 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.062
+dynamic frame 4 begin
+dynamic frame 4 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.393
+dynamic frame 5 begin
+dynamic frame 5 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.536
+dynamic frame 6 begin
+dynamic frame 6 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.357
+dynamic frame 7 begin
+dynamic frame 7 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.523
+dynamic frame 8 begin
+dynamic frame 8 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.816
+dynamic frame 9 begin
+dynamic frame 9 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.404
+dynamic frame 10 begin
+dynamic frame 10 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.469
+dynamic frame 11 begin
+dynamic frame 11 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.023
+dynamic frame 12 begin
+dynamic frame 12 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.424
+dynamic frame 13 begin
+dynamic frame 13 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.453
+dynamic frame 14 begin
+dynamic frame 14 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.905
+dynamic frame 15 begin
+dynamic frame 15 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.665
+dynamic frame 16 begin
+dynamic frame 16 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.625
+dynamic frame 17 begin
+dynamic frame 17 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.516
+dynamic frame 18 begin
+dynamic frame 18 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.372
+dynamic frame 19 begin
+dynamic frame 19 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.384
+dynamic frame 20 begin
+dynamic frame 20 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.708
+dynamic frame 21 begin
+dynamic frame 21 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.431
+dynamic frame 22 begin
+dynamic frame 22 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.208
+dynamic frame 23 begin
+dynamic frame 23 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=5.530
+dynamic frame 24 begin
+dynamic frame 24 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.468
+dynamic frame 25 begin
+dynamic frame 25 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.258
+dynamic frame 26 begin
+dynamic frame 26 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.863
+dynamic frame 27 begin
+dynamic frame 27 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.420
+dynamic frame 28 begin
+dynamic frame 28 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.698
+dynamic frame 29 begin
+dynamic frame 29 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.647
+dynamic frame 30 begin
+dynamic frame 30 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.246
+dynamic frame 31 begin
+dynamic frame 31 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.232
+dynamic frame 32 begin
+dynamic frame 32 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.418
+dynamic frame 33 begin
+dynamic frame 33 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.655
+dynamic frame 34 begin
+dynamic frame 34 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=41 render_ms=1.398
+dynamic frame 35 begin
+dynamic frame 35 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.238
+dynamic frame 36 begin
+dynamic frame 36 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.698
+dynamic frame 37 begin
+dynamic frame 37 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.425
+dynamic frame 38 begin
+dynamic frame 38 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.251
+dynamic frame 39 begin
+dynamic frame 39 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.457
+dynamic frame 40 begin
+dynamic frame 40 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.240
+dynamic frame 41 begin
+dynamic frame 41 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.249
+dynamic frame 42 begin
+dynamic frame 42 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.437
+dynamic frame 43 begin
+dynamic frame 43 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.384
+dynamic frame 44 begin
+dynamic frame 44 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.866
+dynamic frame 45 begin
+dynamic frame 45 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.541
+dynamic frame 46 begin
+dynamic frame 46 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.636
+dynamic frame 47 begin
+dynamic frame 47 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.478
+dynamic frame 48 begin
+dynamic frame 48 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.302
+dynamic frame 49 begin
+dynamic frame 49 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.231
+dynamic frame 50 begin
+dynamic frame 50 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.571
+dynamic frame 51 begin
+dynamic frame 51 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.419
+dynamic frame 52 begin
+dynamic frame 52 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.384
+dynamic frame 53 begin
+dynamic frame 53 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.586
+dynamic frame 54 begin
+dynamic frame 54 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.256
+dynamic frame 55 begin
+dynamic frame 55 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=48 render_ms=1.329
+dynamic frame 56 begin
+dynamic frame 56 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.675
+dynamic frame 57 begin
+dynamic frame 57 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.359
+dynamic frame 58 begin
+dynamic frame 58 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.445
+dynamic frame 59 begin
+dynamic frame 59 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.359
+dynamic frame 60 begin
+dynamic frame 60 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.299
+dynamic frame 61 begin
+dynamic frame 61 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.265
+dynamic frame 62 begin
+dynamic frame 62 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.878
+dynamic frame 63 begin
+dynamic frame 63 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.418
+dynamic frame 64 begin
+dynamic frame 64 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.247
+dynamic frame 65 begin
+dynamic frame 65 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.598
+dynamic frame 66 begin
+dynamic frame 66 wrong=1595 outside=30 vacated=0 first=128,100 max_delta=255 render_ms=1.681
+dynamic frame 67 begin
+dynamic frame 67 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.391
+dynamic frame 68 begin
+dynamic frame 68 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.890
+dynamic frame 69 begin
+dynamic frame 69 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.491
+dynamic frame 70 begin
+dynamic frame 70 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.549
+dynamic frame 71 begin
+dynamic frame 71 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.757
+dynamic frame 72 begin
+dynamic frame 72 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.355
+dynamic frame 73 begin
+dynamic frame 73 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.265
+dynamic frame 74 begin
+dynamic frame 74 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.235
+dynamic frame 75 begin
+dynamic frame 75 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.229
+dynamic frame 76 begin
+dynamic frame 76 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.223
+dynamic frame 77 begin
+dynamic frame 77 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.238
+dynamic frame 78 begin
+dynamic frame 78 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.558
+dynamic frame 79 begin
+dynamic frame 79 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.561
+dynamic frame 80 begin
+dynamic frame 80 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.376
+dynamic frame 81 begin
+dynamic frame 81 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.609
+dynamic frame 82 begin
+dynamic frame 82 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.594
+dynamic frame 83 begin
+dynamic frame 83 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.423
+dynamic frame 84 begin
+dynamic frame 84 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.370
+dynamic frame 85 begin
+dynamic frame 85 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.451
+dynamic frame 86 begin
+dynamic frame 86 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.819
+dynamic frame 87 begin
+dynamic frame 87 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.570
+dynamic frame 88 begin
+dynamic frame 88 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.551
+dynamic frame 89 begin
+dynamic frame 89 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.733
+dynamic frame 90 begin
+dynamic frame 90 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.375
+dynamic frame 91 begin
+dynamic frame 91 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.246
+dynamic frame 92 begin
+dynamic frame 92 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.225
+dynamic frame 93 begin
+dynamic frame 93 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.230
+dynamic frame 94 begin
+dynamic frame 94 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.238
+dynamic frame 95 begin
+dynamic frame 95 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.214
+dynamic frame 96 begin
+dynamic frame 96 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.524
+dynamic frame 97 begin
+dynamic frame 97 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.698
+dynamic frame 98 begin
+dynamic frame 98 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.433
+dynamic frame 99 begin
+dynamic frame 99 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.843
+dynamic frame 100 begin
+dynamic frame 100 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.361
+dynamic frame 101 begin
+dynamic frame 101 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.232
+dynamic frame 102 begin
+dynamic frame 102 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.235
+dynamic frame 103 begin
+dynamic frame 103 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.442
+dynamic frame 104 begin
+dynamic frame 104 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.704
+dynamic frame 105 begin
+dynamic frame 105 wrong=1012 outside=19 vacated=7 first=92,83 max_delta=255 render_ms=2.278
+dynamic frame 106 begin
+dynamic frame 106 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.064
+dynamic frame 107 begin
+dynamic frame 107 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.453
+dynamic frame 108 begin
+dynamic frame 108 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.384
+dynamic frame 109 begin
+dynamic frame 109 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.401
+dynamic frame 110 begin
+dynamic frame 110 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.356
+dynamic frame 111 begin
+dynamic frame 111 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.356
+dynamic frame 112 begin
+dynamic frame 112 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.343
+dynamic frame 113 begin
+dynamic frame 113 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.611
+dynamic frame 114 begin
+dynamic frame 114 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.628
+dynamic frame 115 begin
+dynamic frame 115 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.359
+dynamic frame 116 begin
+dynamic frame 116 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.086
+dynamic frame 117 begin
+dynamic frame 117 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.363
+dynamic frame 118 begin
+dynamic frame 118 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.245
+dynamic frame 119 begin
+dynamic frame 119 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.239
+dynamic frame 120 begin
+dynamic frame 120 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.352
+dynamic frame 121 begin
+dynamic frame 121 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.672
+dynamic frame 122 begin
+dynamic frame 122 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.407
+dynamic frame 123 begin
+dynamic frame 123 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.700
+dynamic frame 124 begin
+dynamic frame 124 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.270
+dynamic frame 125 begin
+dynamic frame 125 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.457
+dynamic frame 126 begin
+dynamic frame 126 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.298
+dynamic frame 127 begin
+dynamic frame 127 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.246
+dynamic frame 128 begin
+dynamic frame 128 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.230
+dynamic frame 129 begin
+dynamic frame 129 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.243
+dynamic frame 130 begin
+dynamic frame 130 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.226
+dynamic frame 131 begin
+dynamic frame 131 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.789
+dynamic frame 132 begin
+dynamic frame 132 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.454
+dynamic frame 133 begin
+dynamic frame 133 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.994
+dynamic frame 134 begin
+dynamic frame 134 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.280
+dynamic frame 135 begin
+dynamic frame 135 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.241
+dynamic frame 136 begin
+dynamic frame 136 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.251
+dynamic frame 137 begin
+dynamic frame 137 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.240
+dynamic frame 138 begin
+dynamic frame 138 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.469
+dynamic frame 139 begin
+dynamic frame 139 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.532
+dynamic frame 140 begin
+dynamic frame 140 wrong=687 outside=11 vacated=7 first=77,82 max_delta=191 render_ms=2.235
+dynamic frame 141 begin
+dynamic frame 141 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.262
+dynamic frame 142 begin
+dynamic frame 142 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.285
+dynamic frame 143 begin
+dynamic frame 143 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.540
+dynamic frame 144 begin
+dynamic frame 144 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.380
+dynamic frame 145 begin
+dynamic frame 145 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.308
+dynamic frame 146 begin
+dynamic frame 146 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=41 render_ms=1.256
+dynamic frame 147 begin
+dynamic frame 147 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.250
+dynamic frame 148 begin
+dynamic frame 148 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.246
+dynamic frame 149 begin
+dynamic frame 149 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.595
+dynamic frame 150 begin
+dynamic frame 150 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.688
+dynamic frame 151 begin
+dynamic frame 151 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.379
+dynamic frame 152 begin
+dynamic frame 152 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=26 render_ms=1.229
+dynamic frame 153 begin
+dynamic frame 153 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.301
+dynamic frame 154 begin
+dynamic frame 154 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.245
+dynamic frame 155 begin
+dynamic frame 155 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.504
+dynamic frame 156 begin
+dynamic frame 156 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.275
+dynamic frame 157 begin
+dynamic frame 157 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.494
+dynamic frame 158 begin
+dynamic frame 158 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.390
+dynamic frame 159 begin
+dynamic frame 159 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.364
+dynamic frame 160 begin
+dynamic frame 160 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.320
+dynamic frame 161 begin
+dynamic frame 161 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.249
+dynamic frame 162 begin
+dynamic frame 162 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.259
+dynamic frame 163 begin
+dynamic frame 163 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.345
+dynamic frame 164 begin
+dynamic frame 164 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.634
+dynamic frame 165 begin
+dynamic frame 165 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.269
+dynamic frame 166 begin
+dynamic frame 166 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.322
+dynamic frame 167 begin
+dynamic frame 167 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.276
+dynamic frame 168 begin
+dynamic frame 168 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.564
+dynamic frame 169 begin
+dynamic frame 169 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.663
+dynamic frame 170 begin
+dynamic frame 170 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.494
+dynamic frame 171 begin
+dynamic frame 171 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.561
+dynamic frame 172 begin
+dynamic frame 172 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.618
+dynamic frame 173 begin
+dynamic frame 173 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.356
+dynamic frame 174 begin
+dynamic frame 174 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.281
+dynamic frame 175 begin
+dynamic frame 175 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.647
+dynamic frame 176 begin
+dynamic frame 176 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.945
+dynamic frame 177 begin
+dynamic frame 177 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.477
+dynamic frame 178 begin
+dynamic frame 178 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.301
+dynamic frame 179 begin
+dynamic frame 179 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=45 render_ms=1.776
+dynamic frame 180 begin
+dynamic frame 180 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.888
+dynamic frame 181 begin
+dynamic frame 181 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.497
+dynamic frame 182 begin
+dynamic frame 182 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.057
+dynamic frame 183 begin
+dynamic frame 183 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=40 render_ms=1.387
+dynamic frame 184 begin
+dynamic frame 184 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.262
+dynamic frame 185 begin
+dynamic frame 185 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.217
+dynamic frame 186 begin
+dynamic frame 186 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.239
+dynamic frame 187 begin
+dynamic frame 187 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.310
+dynamic frame 188 begin
+dynamic frame 188 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.672
+dynamic frame 189 begin
+dynamic frame 189 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.903
+dynamic frame 190 begin
+dynamic frame 190 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.411
+dynamic frame 191 begin
+dynamic frame 191 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.454
+dynamic frame 192 begin
+dynamic frame 192 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.507
+dynamic frame 193 begin
+dynamic frame 193 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.358
+dynamic frame 194 begin
+dynamic frame 194 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.345
+dynamic frame 195 begin
+dynamic frame 195 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.685
+dynamic frame 196 begin
+dynamic frame 196 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.530
+dynamic frame 197 begin
+dynamic frame 197 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.757
+dynamic frame 198 begin
+dynamic frame 198 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.380
+dynamic frame 199 begin
+dynamic frame 199 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.351
+dynamic frame 200 begin
+dynamic frame 200 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.326
+dynamic frame 201 begin
+dynamic frame 201 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.722
+dynamic frame 202 begin
+dynamic frame 202 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.644
+dynamic frame 203 begin
+dynamic frame 203 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.350
+dynamic frame 204 begin
+dynamic frame 204 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.346
+dynamic frame 205 begin
+dynamic frame 205 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.366
+dynamic frame 206 begin
+dynamic frame 206 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.330
+dynamic frame 207 begin
+dynamic frame 207 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.254
+dynamic frame 208 begin
+dynamic frame 208 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.600
+dynamic frame 209 begin
+dynamic frame 209 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.379
+dynamic frame 210 begin
+dynamic frame 210 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.256
+dynamic frame 211 begin
+dynamic frame 211 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.476
+dynamic frame 212 begin
+dynamic frame 212 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.398
+dynamic frame 213 begin
+dynamic frame 213 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.433
+dynamic frame 214 begin
+dynamic frame 214 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.805
+dynamic frame 215 begin
+dynamic frame 215 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=40 render_ms=1.364
+dynamic frame 216 begin
+dynamic frame 216 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.657
+dynamic frame 217 begin
+dynamic frame 217 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.650
+dynamic frame 218 begin
+dynamic frame 218 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.598
+dynamic frame 219 begin
+dynamic frame 219 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.246
+dynamic frame 220 begin
+dynamic frame 220 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.282
+dynamic frame 221 begin
+dynamic frame 221 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.043
+dynamic frame 222 begin
+dynamic frame 222 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=41 render_ms=4.533
+dynamic frame 223 begin
+dynamic frame 223 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.956
+dynamic frame 224 begin
+dynamic frame 224 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.305
+dynamic frame 225 begin
+dynamic frame 225 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.340
+dynamic frame 226 begin
+dynamic frame 226 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.405
+dynamic frame 227 begin
+dynamic frame 227 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.355
+dynamic frame 228 begin
+dynamic frame 228 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.359
+dynamic frame 229 begin
+dynamic frame 229 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.351
+dynamic frame 230 begin
+dynamic frame 230 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.417
+dynamic frame 231 begin
+dynamic frame 231 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.771
+dynamic frame 232 begin
+dynamic frame 232 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.477
+dynamic frame 233 begin
+dynamic frame 233 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.598
+dynamic frame 234 begin
+dynamic frame 234 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.268
+dynamic frame 235 begin
+dynamic frame 235 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.222
+dynamic frame 236 begin
+dynamic frame 236 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.218
+dynamic frame 237 begin
+dynamic frame 237 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.245
+dynamic frame 238 begin
+dynamic frame 238 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.856
+dynamic frame 239 begin
+dynamic frame 239 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.551
+dynamic frame 240 begin
+dynamic frame 240 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.292
+dynamic frame 241 begin
+dynamic frame 241 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.263
+dynamic frame 242 begin
+dynamic frame 242 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.414
+dynamic frame 243 begin
+dynamic frame 243 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.476
+dynamic frame 244 begin
+dynamic frame 244 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.252
+dynamic frame 245 begin
+dynamic frame 245 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.226
+dynamic frame 246 begin
+dynamic frame 246 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.244
+dynamic frame 247 begin
+dynamic frame 247 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.337
+dynamic frame 248 begin
+dynamic frame 248 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.262
+dynamic frame 249 begin
+dynamic frame 249 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.647
+dynamic frame 250 begin
+dynamic frame 250 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.743
+dynamic frame 251 begin
+dynamic frame 251 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.394
+dynamic frame 252 begin
+dynamic frame 252 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=38 render_ms=1.250
+dynamic frame 253 begin
+dynamic frame 253 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.326
+dynamic frame 254 begin
+dynamic frame 254 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.246
+dynamic frame 255 begin
+dynamic frame 255 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.654
+dynamic frame 256 begin
+dynamic frame 256 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.300
+dynamic frame 257 begin
+dynamic frame 257 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.272
+dynamic frame 258 begin
+dynamic frame 258 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.220
+dynamic frame 259 begin
+dynamic frame 259 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.221
+dynamic frame 260 begin
+dynamic frame 260 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.228
+dynamic frame 261 begin
+dynamic frame 261 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.326
+dynamic frame 262 begin
+dynamic frame 262 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.236
+dynamic frame 263 begin
+dynamic frame 263 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.543
+dynamic frame 264 begin
+dynamic frame 264 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.521
+dynamic frame 265 begin
+dynamic frame 265 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=39 render_ms=2.473
+dynamic frame 266 begin
+dynamic frame 266 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.382
+dynamic frame 267 begin
+dynamic frame 267 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.612
+dynamic frame 268 begin
+dynamic frame 268 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.439
+dynamic frame 269 begin
+dynamic frame 269 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.300
+dynamic frame 270 begin
+dynamic frame 270 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.235
+dynamic frame 271 begin
+dynamic frame 271 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.222
+dynamic frame 272 begin
+dynamic frame 272 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.553
+dynamic frame 273 begin
+dynamic frame 273 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.454
+dynamic frame 274 begin
+dynamic frame 274 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.316
+dynamic frame 275 begin
+dynamic frame 275 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.766
+dynamic frame 276 begin
+dynamic frame 276 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.299
+dynamic frame 277 begin
+dynamic frame 277 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.709
+dynamic frame 278 begin
+dynamic frame 278 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.259
+dynamic frame 279 begin
+dynamic frame 279 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.260
+dynamic frame 280 begin
+dynamic frame 280 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.236
+dynamic frame 281 begin
+dynamic frame 281 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.240
+dynamic frame 282 begin
+dynamic frame 282 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.994
+dynamic frame 283 begin
+dynamic frame 283 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.749
+dynamic frame 284 begin
+dynamic frame 284 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.284
+dynamic frame 285 begin
+dynamic frame 285 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.877
+dynamic frame 286 begin
+dynamic frame 286 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.254
+dynamic frame 287 begin
+dynamic frame 287 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.240
+dynamic frame 288 begin
+dynamic frame 288 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.223
+dynamic frame 289 begin
+dynamic frame 289 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.230
+dynamic frame 290 begin
+dynamic frame 290 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.223
+dynamic frame 291 begin
+dynamic frame 291 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.237
+dynamic frame 292 begin
+dynamic frame 292 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.337
+dynamic frame 293 begin
+dynamic frame 293 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.363
+dynamic frame 294 begin
+dynamic frame 294 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.586
+dynamic frame 295 begin
+dynamic frame 295 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.851
+dynamic frame 296 begin
+dynamic frame 296 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.623
+dynamic frame 297 begin
+dynamic frame 297 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.478
+dynamic frame 298 begin
+dynamic frame 298 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.274
+dynamic frame 299 begin
+dynamic frame 299 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.364
+dynamic frame 300 begin
+dynamic frame 300 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.656
+dynamic frame 301 begin
+dynamic frame 301 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.713
+dynamic frame 302 begin
+dynamic frame 302 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.011
+dynamic frame 303 begin
+dynamic frame 303 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.320
+dynamic frame 304 begin
+dynamic frame 304 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=26 render_ms=1.232
+dynamic frame 305 begin
+dynamic frame 305 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.810
+dynamic frame 306 begin
+dynamic frame 306 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.064
+dynamic frame 307 begin
+dynamic frame 307 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.494
+dynamic frame 308 begin
+dynamic frame 308 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.721
+dynamic frame 309 begin
+dynamic frame 309 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.866
+dynamic frame 310 begin
+dynamic frame 310 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.233
+dynamic frame 311 begin
+dynamic frame 311 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.223
+dynamic frame 312 begin
+dynamic frame 312 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.241
+dynamic frame 313 begin
+dynamic frame 313 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.241
+dynamic frame 314 begin
+dynamic frame 314 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=41 render_ms=1.350
+dynamic frame 315 begin
+dynamic frame 315 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.263
+dynamic frame 316 begin
+dynamic frame 316 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.358
+dynamic frame 317 begin
+dynamic frame 317 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.809
+dynamic frame 318 begin
+dynamic frame 318 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.632
+dynamic frame 319 begin
+dynamic frame 319 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.245
+dynamic frame 320 begin
+dynamic frame 320 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.234
+dynamic frame 321 begin
+dynamic frame 321 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.232
+dynamic frame 322 begin
+dynamic frame 322 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.411
+dynamic frame 323 begin
+dynamic frame 323 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.696
+dynamic frame 324 begin
+dynamic frame 324 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.552
+dynamic frame 325 begin
+dynamic frame 325 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.543
+dynamic frame 326 begin
+dynamic frame 326 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.254
+dynamic frame 327 begin
+dynamic frame 327 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.243
+dynamic frame 328 begin
+dynamic frame 328 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.401
+dynamic frame 329 begin
+dynamic frame 329 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.405
+dynamic frame 330 begin
+dynamic frame 330 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.284
+dynamic frame 331 begin
+dynamic frame 331 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.378
+dynamic frame 332 begin
+dynamic frame 332 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.374
+dynamic frame 333 begin
+dynamic frame 333 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.746
+dynamic frame 334 begin
+dynamic frame 334 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.683
+dynamic frame 335 begin
+dynamic frame 335 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=48 render_ms=1.674
+dynamic frame 336 begin
+dynamic frame 336 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.382
+dynamic frame 337 begin
+dynamic frame 337 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.302
+dynamic frame 338 begin
+dynamic frame 338 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.478
+dynamic frame 339 begin
+dynamic frame 339 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.308
+dynamic frame 340 begin
+dynamic frame 340 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.238
+dynamic frame 341 begin
+dynamic frame 341 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.527
+dynamic frame 342 begin
+dynamic frame 342 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.346
+dynamic frame 343 begin
+dynamic frame 343 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.364
+dynamic frame 344 begin
+dynamic frame 344 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.781
+dynamic frame 345 begin
+dynamic frame 345 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.392
+dynamic frame 346 begin
+dynamic frame 346 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.450
+dynamic frame 347 begin
+dynamic frame 347 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.261
+dynamic frame 348 begin
+dynamic frame 348 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.265
+dynamic frame 349 begin
+dynamic frame 349 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.252
+dynamic frame 350 begin
+dynamic frame 350 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.212
+dynamic frame 351 begin
+dynamic frame 351 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.772
+dynamic frame 352 begin
+dynamic frame 352 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.400
+dynamic frame 353 begin
+dynamic frame 353 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.313
+dynamic frame 354 begin
+dynamic frame 354 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.352
+dynamic frame 355 begin
+dynamic frame 355 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.419
+dynamic frame 356 begin
+dynamic frame 356 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.292
+dynamic frame 357 begin
+dynamic frame 357 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.860
+dynamic frame 358 begin
+dynamic frame 358 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.970
+dynamic frame 359 begin
+dynamic frame 359 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.389
+dynamic frame 360 begin
+dynamic frame 360 wrong=939 outside=0 vacated=0 first=25,78 max_delta=128 render_ms=1.592
+dynamic frame 361 begin
+dynamic frame 361 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.844
+dynamic frame 362 begin
+dynamic frame 362 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.270
+dynamic frame 363 begin
+dynamic frame 363 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.231
+dynamic frame 364 begin
+dynamic frame 364 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.246
+dynamic frame 365 begin
+dynamic frame 365 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.251
+dynamic frame 366 begin
+dynamic frame 366 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.245
+dynamic frame 367 begin
+dynamic frame 367 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.243
+dynamic frame 368 begin
+dynamic frame 368 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.119
+dynamic frame 369 begin
+dynamic frame 369 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.592
+dynamic frame 370 begin
+dynamic frame 370 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.244
+dynamic frame 371 begin
+dynamic frame 371 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.776
+dynamic frame 372 begin
+dynamic frame 372 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.381
+dynamic frame 373 begin
+dynamic frame 373 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.365
+dynamic frame 374 begin
+dynamic frame 374 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.391
+dynamic frame 375 begin
+dynamic frame 375 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.054
+dynamic frame 376 begin
+dynamic frame 376 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.739
+dynamic frame 377 begin
+dynamic frame 377 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.362
+dynamic frame 378 begin
+dynamic frame 378 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.417
+dynamic frame 379 begin
+dynamic frame 379 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.242
+dynamic frame 380 begin
+dynamic frame 380 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.423
+dynamic frame 381 begin
+dynamic frame 381 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.384
+dynamic frame 382 begin
+dynamic frame 382 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.444
+dynamic frame 383 begin
+dynamic frame 383 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.354
+dynamic frame 384 begin
+dynamic frame 384 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.346
+dynamic frame 385 begin
+dynamic frame 385 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.267
+dynamic frame 386 begin
+dynamic frame 386 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.366
+dynamic frame 387 begin
+dynamic frame 387 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.615
+dynamic frame 388 begin
+dynamic frame 388 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.674
+dynamic frame 389 begin
+dynamic frame 389 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.262
+dynamic frame 390 begin
+dynamic frame 390 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.219
+dynamic frame 391 begin
+dynamic frame 391 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.225
+dynamic frame 392 begin
+dynamic frame 392 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.273
+dynamic frame 393 begin
+dynamic frame 393 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.591
+dynamic frame 394 begin
+dynamic frame 394 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.358
+dynamic frame 395 begin
+dynamic frame 395 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.371
+dynamic frame 396 begin
+dynamic frame 396 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.566
+dynamic frame 397 begin
+dynamic frame 397 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.536
+dynamic frame 398 begin
+dynamic frame 398 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.268
+dynamic frame 399 begin
+dynamic frame 399 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.239
+dynamic frame 400 begin
+dynamic frame 400 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.436
+dynamic frame 401 begin
+dynamic frame 401 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.228
+dynamic frame 402 begin
+dynamic frame 402 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.253
+dynamic frame 403 begin
+dynamic frame 403 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.250
+dynamic frame 404 begin
+dynamic frame 404 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.182
+dynamic frame 405 begin
+dynamic frame 405 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=5.653
+dynamic frame 406 begin
+dynamic frame 406 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.814
+dynamic frame 407 begin
+dynamic frame 407 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.356
+dynamic frame 408 begin
+dynamic frame 408 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.540
+dynamic frame 409 begin
+dynamic frame 409 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.251
+dynamic frame 410 begin
+dynamic frame 410 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.297
+dynamic frame 411 begin
+dynamic frame 411 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.132
+dynamic frame 412 begin
+dynamic frame 412 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.452
+dynamic frame 413 begin
+dynamic frame 413 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.776
+dynamic frame 414 begin
+dynamic frame 414 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.379
+dynamic frame 415 begin
+dynamic frame 415 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.416
+dynamic frame 416 begin
+dynamic frame 416 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.270
+dynamic frame 417 begin
+dynamic frame 417 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.238
+dynamic frame 418 begin
+dynamic frame 418 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.225
+dynamic frame 419 begin
+dynamic frame 419 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.240
+dynamic frame 420 begin
+dynamic frame 420 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.452
+dynamic frame 421 begin
+dynamic frame 421 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.725
+dynamic frame 422 begin
+dynamic frame 422 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.676
+dynamic frame 423 begin
+dynamic frame 423 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.347
+dynamic frame 424 begin
+dynamic frame 424 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.243
+dynamic frame 425 begin
+dynamic frame 425 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.400
+dynamic frame 426 begin
+dynamic frame 426 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=41 render_ms=1.598
+dynamic frame 427 begin
+dynamic frame 427 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.331
+dynamic frame 428 begin
+dynamic frame 428 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.373
+dynamic frame 429 begin
+dynamic frame 429 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.276
+dynamic frame 430 begin
+dynamic frame 430 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.236
+dynamic frame 431 begin
+dynamic frame 431 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.232
+dynamic frame 432 begin
+dynamic frame 432 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.242
+dynamic frame 433 begin
+dynamic frame 433 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.263
+dynamic frame 434 begin
+dynamic frame 434 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.578
+dynamic frame 435 begin
+dynamic frame 435 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.644
+dynamic frame 436 begin
+dynamic frame 436 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.365
+dynamic frame 437 begin
+dynamic frame 437 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.701
+dynamic frame 438 begin
+dynamic frame 438 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.378
+dynamic frame 439 begin
+dynamic frame 439 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.374
+dynamic frame 440 begin
+dynamic frame 440 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.400
+dynamic frame 441 begin
+dynamic frame 441 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.372
+dynamic frame 442 begin
+dynamic frame 442 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.238
+dynamic frame 443 begin
+dynamic frame 443 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.234
+dynamic frame 444 begin
+dynamic frame 444 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.370
+dynamic frame 445 begin
+dynamic frame 445 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.428
+dynamic frame 446 begin
+dynamic frame 446 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.654
+dynamic frame 447 begin
+dynamic frame 447 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.411
+dynamic frame 448 begin
+dynamic frame 448 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.684
+dynamic frame 449 begin
+dynamic frame 449 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.859
+dynamic frame 450 begin
+dynamic frame 450 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.279
+dynamic frame 451 begin
+dynamic frame 451 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.272
+dynamic frame 452 begin
+dynamic frame 452 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.755
+dynamic frame 453 begin
+dynamic frame 453 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.568
+dynamic frame 454 begin
+dynamic frame 454 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.332
+dynamic frame 455 begin
+dynamic frame 455 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.554
+dynamic frame 456 begin
+dynamic frame 456 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.233
+dynamic frame 457 begin
+dynamic frame 457 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.306
+dynamic frame 458 begin
+dynamic frame 458 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.302
+dynamic frame 459 begin
+dynamic frame 459 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.750
+dynamic frame 460 begin
+dynamic frame 460 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.326
+dynamic frame 461 begin
+dynamic frame 461 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.248
+dynamic frame 462 begin
+dynamic frame 462 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.243
+dynamic frame 463 begin
+dynamic frame 463 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=40 render_ms=1.323
+dynamic frame 464 begin
+dynamic frame 464 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.685
+dynamic frame 465 begin
+dynamic frame 465 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.562
+dynamic frame 466 begin
+dynamic frame 466 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.906
+dynamic frame 467 begin
+dynamic frame 467 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.239
+dynamic frame 468 begin
+dynamic frame 468 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.242
+dynamic frame 469 begin
+dynamic frame 469 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.238
+dynamic frame 470 begin
+dynamic frame 470 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.306
+dynamic frame 471 begin
+dynamic frame 471 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.862
+dynamic frame 472 begin
+dynamic frame 472 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.438
+dynamic frame 473 begin
+dynamic frame 473 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.698
+dynamic frame 474 begin
+dynamic frame 474 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.555
+dynamic frame 475 begin
+dynamic frame 475 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=39 render_ms=1.758
+dynamic frame 476 begin
+dynamic frame 476 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.551
+dynamic frame 477 begin
+dynamic frame 477 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.296
+dynamic frame 478 begin
+dynamic frame 478 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.227
+dynamic frame 479 begin
+dynamic frame 479 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.228
+dynamic frame 480 begin
+dynamic frame 480 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.227
+dynamic frame 481 begin
+dynamic frame 481 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.490
+dynamic frame 482 begin
+dynamic frame 482 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.818
+dynamic frame 483 begin
+dynamic frame 483 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.541
+dynamic frame 484 begin
+dynamic frame 484 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.747
+dynamic frame 485 begin
+dynamic frame 485 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.383
+dynamic frame 486 begin
+dynamic frame 486 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.445
+dynamic frame 487 begin
+dynamic frame 487 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.235
+dynamic frame 488 begin
+dynamic frame 488 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.980
+dynamic frame 489 begin
+dynamic frame 489 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=5.537
+dynamic frame 490 begin
+dynamic frame 490 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.498
+dynamic frame 491 begin
+dynamic frame 491 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.317
+dynamic frame 492 begin
+dynamic frame 492 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.319
+dynamic frame 493 begin
+dynamic frame 493 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.382
+dynamic frame 494 begin
+dynamic frame 494 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.415
+dynamic frame 495 begin
+dynamic frame 495 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=40 render_ms=1.439
+dynamic frame 496 begin
+dynamic frame 496 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.399
+dynamic frame 497 begin
+dynamic frame 497 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.409
+dynamic frame 498 begin
+dynamic frame 498 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.331
+dynamic frame 499 begin
+dynamic frame 499 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.867
+dynamic frame 500 begin
+dynamic frame 500 wrong=687 outside=11 vacated=7 first=77,82 max_delta=191 render_ms=4.432
+dynamic frame 501 begin
+dynamic frame 501 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.852
+dynamic frame 502 begin
+dynamic frame 502 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=41 render_ms=1.265
+dynamic frame 503 begin
+dynamic frame 503 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.246
+dynamic frame 504 begin
+dynamic frame 504 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.270
+dynamic frame 505 begin
+dynamic frame 505 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.804
+dynamic frame 506 begin
+dynamic frame 506 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.742
+dynamic frame 507 begin
+dynamic frame 507 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.390
+dynamic frame 508 begin
+dynamic frame 508 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.273
+dynamic frame 509 begin
+dynamic frame 509 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.496
+dynamic frame 510 begin
+dynamic frame 510 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.883
+dynamic frame 511 begin
+dynamic frame 511 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.628
+dynamic frame 512 begin
+dynamic frame 512 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.377
+dynamic frame 513 begin
+dynamic frame 513 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.325
+dynamic frame 514 begin
+dynamic frame 514 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.244
+dynamic frame 515 begin
+dynamic frame 515 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.216
+dynamic frame 516 begin
+dynamic frame 516 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.144
+dynamic frame 517 begin
+dynamic frame 517 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.732
+dynamic frame 518 begin
+dynamic frame 518 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.282
+dynamic frame 519 begin
+dynamic frame 519 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.603
+dynamic frame 520 begin
+dynamic frame 520 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.438
+dynamic frame 521 begin
+dynamic frame 521 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.357
+dynamic frame 522 begin
+dynamic frame 522 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.390
+dynamic frame 523 begin
+dynamic frame 523 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.372
+dynamic frame 524 begin
+dynamic frame 524 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.881
+dynamic frame 525 begin
+dynamic frame 525 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.677
+dynamic frame 526 begin
+dynamic frame 526 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.315
+dynamic frame 527 begin
+dynamic frame 527 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.302
+dynamic frame 528 begin
+dynamic frame 528 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.328
+dynamic frame 529 begin
+dynamic frame 529 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.270
+dynamic frame 530 begin
+dynamic frame 530 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.292
+dynamic frame 531 begin
+dynamic frame 531 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.488
+dynamic frame 532 begin
+dynamic frame 532 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.495
+dynamic frame 533 begin
+dynamic frame 533 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.345
+dynamic frame 534 begin
+dynamic frame 534 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.403
+dynamic frame 535 begin
+dynamic frame 535 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.405
+dynamic frame 536 begin
+dynamic frame 536 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.380
+dynamic frame 537 begin
+dynamic frame 537 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.380
+dynamic frame 538 begin
+dynamic frame 538 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.339
+dynamic frame 539 begin
+dynamic frame 539 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=45 render_ms=1.504
+dynamic frame 540 begin
+dynamic frame 540 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.233
+dynamic frame 541 begin
+dynamic frame 541 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.722
+dynamic frame 542 begin
+dynamic frame 542 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.271
+dynamic frame 543 begin
+dynamic frame 543 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.630
+dynamic frame 544 begin
+dynamic frame 544 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.363
+dynamic frame 545 begin
+dynamic frame 545 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=39 render_ms=1.225
+dynamic frame 546 begin
+dynamic frame 546 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.331
+dynamic frame 547 begin
+dynamic frame 547 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.489
+dynamic frame 548 begin
+dynamic frame 548 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.099
+dynamic frame 549 begin
+dynamic frame 549 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.439
+dynamic frame 550 begin
+dynamic frame 550 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.715
+dynamic frame 551 begin
+dynamic frame 551 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.311
+dynamic frame 552 begin
+dynamic frame 552 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.329
+dynamic frame 553 begin
+dynamic frame 553 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.305
+dynamic frame 554 begin
+dynamic frame 554 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.641
+dynamic frame 555 begin
+dynamic frame 555 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.359
+dynamic frame 556 begin
+dynamic frame 556 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.299
+dynamic frame 557 begin
+dynamic frame 557 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.711
+dynamic frame 558 begin
+dynamic frame 558 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.625
+dynamic frame 559 begin
+dynamic frame 559 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=5.446
+dynamic frame 560 begin
+dynamic frame 560 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.649
+dynamic frame 561 begin
+dynamic frame 561 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.261
+dynamic frame 562 begin
+dynamic frame 562 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.299
+dynamic frame 563 begin
+dynamic frame 563 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.255
+dynamic frame 564 begin
+dynamic frame 564 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.688
+dynamic frame 565 begin
+dynamic frame 565 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.710
+dynamic frame 566 begin
+dynamic frame 566 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.387
+dynamic frame 567 begin
+dynamic frame 567 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.340
+dynamic frame 568 begin
+dynamic frame 568 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.435
+dynamic frame 569 begin
+dynamic frame 569 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.475
+dynamic frame 570 begin
+dynamic frame 570 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.618
+dynamic frame 571 begin
+dynamic frame 571 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.313
+dynamic frame 572 begin
+dynamic frame 572 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.233
+dynamic frame 573 begin
+dynamic frame 573 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.253
+dynamic frame 574 begin
+dynamic frame 574 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.227
+dynamic frame 575 begin
+dynamic frame 575 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.214
+dynamic frame 576 begin
+dynamic frame 576 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.755
+dynamic frame 577 begin
+dynamic frame 577 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.658
+dynamic frame 578 begin
+dynamic frame 578 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.275
+dynamic frame 579 begin
+dynamic frame 579 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.736
+dynamic frame 580 begin
+dynamic frame 580 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.385
+dynamic frame 581 begin
+dynamic frame 581 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.341
+dynamic frame 582 begin
+dynamic frame 582 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.280
+dynamic frame 583 begin
+dynamic frame 583 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.248
+dynamic frame 584 begin
+dynamic frame 584 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=5.605
+dynamic frame 585 begin
+dynamic frame 585 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.574
+dynamic frame 586 begin
+dynamic frame 586 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.337
+dynamic frame 587 begin
+dynamic frame 587 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.463
+dynamic frame 588 begin
+dynamic frame 588 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=20.863
+dynamic frame 589 begin
+dynamic frame 589 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=3.271
+dynamic frame 590 begin
+dynamic frame 590 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=8.033
+dynamic frame 591 begin
+dynamic frame 591 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.512
+dynamic frame 592 begin
+dynamic frame 592 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.455
+dynamic frame 593 begin
+dynamic frame 593 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.236
+dynamic frame 594 begin
+dynamic frame 594 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.318
+dynamic frame 595 begin
+dynamic frame 595 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.489
+dynamic frame 596 begin
+dynamic frame 596 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.405
+dynamic frame 597 begin
+dynamic frame 597 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.491
+dynamic frame 598 begin
+dynamic frame 598 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.477
+dynamic frame 599 begin
+dynamic frame 599 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.243
+dynamic frame 600 begin
+dynamic frame 600 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.252
+dynamic frame 601 begin
+dynamic frame 601 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.250
+dynamic frame 602 begin
+dynamic frame 602 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.667
+dynamic frame 603 begin
+dynamic frame 603 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.710
+dynamic frame 604 begin
+dynamic frame 604 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.272
+dynamic frame 605 begin
+dynamic frame 605 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.430
+dynamic frame 606 begin
+dynamic frame 606 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.706
+dynamic frame 607 begin
+dynamic frame 607 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.498
+dynamic frame 608 begin
+dynamic frame 608 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.423
+dynamic frame 609 begin
+dynamic frame 609 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.274
+dynamic frame 610 begin
+dynamic frame 610 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.228
+dynamic frame 611 begin
+dynamic frame 611 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.218
+dynamic frame 612 begin
+dynamic frame 612 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.387
+dynamic frame 613 begin
+dynamic frame 613 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.811
+dynamic frame 614 begin
+dynamic frame 614 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.490
+dynamic frame 615 begin
+dynamic frame 615 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=48 render_ms=1.833
+dynamic frame 616 begin
+dynamic frame 616 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.527
+dynamic frame 617 begin
+dynamic frame 617 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.506
+dynamic frame 618 begin
+dynamic frame 618 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.448
+dynamic frame 619 begin
+dynamic frame 619 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.857
+dynamic frame 620 begin
+dynamic frame 620 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.387
+dynamic frame 621 begin
+dynamic frame 621 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.373
+dynamic frame 622 begin
+dynamic frame 622 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.638
+dynamic frame 623 begin
+dynamic frame 623 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.516
+dynamic frame 624 begin
+dynamic frame 624 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.252
+dynamic frame 625 begin
+dynamic frame 625 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.242
+dynamic frame 626 begin
+dynamic frame 626 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.239
+dynamic frame 627 begin
+dynamic frame 627 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=26 render_ms=1.249
+dynamic frame 628 begin
+dynamic frame 628 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.335
+dynamic frame 629 begin
+dynamic frame 629 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.419
+dynamic frame 630 begin
+dynamic frame 630 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.736
+dynamic frame 631 begin
+dynamic frame 631 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.634
+dynamic frame 632 begin
+dynamic frame 632 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.734
+dynamic frame 633 begin
+dynamic frame 633 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.264
+dynamic frame 634 begin
+dynamic frame 634 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.245
+dynamic frame 635 begin
+dynamic frame 635 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.227
+dynamic frame 636 begin
+dynamic frame 636 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.562
+dynamic frame 637 begin
+dynamic frame 637 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.656
+dynamic frame 638 begin
+dynamic frame 638 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.363
+dynamic frame 639 begin
+dynamic frame 639 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.761
+dynamic frame 640 begin
+dynamic frame 640 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.321
+dynamic frame 641 begin
+dynamic frame 641 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.507
+dynamic frame 642 begin
+dynamic frame 642 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.454
+dynamic frame 643 begin
+dynamic frame 643 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.302
+dynamic frame 644 begin
+dynamic frame 644 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.217
+dynamic frame 645 begin
+dynamic frame 645 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.224
+dynamic frame 646 begin
+dynamic frame 646 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.336
+dynamic frame 647 begin
+dynamic frame 647 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.212
+dynamic frame 648 begin
+dynamic frame 648 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.852
+dynamic frame 649 begin
+dynamic frame 649 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.304
+dynamic frame 650 begin
+dynamic frame 650 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.433
+dynamic frame 651 begin
+dynamic frame 651 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.663
+dynamic frame 652 begin
+dynamic frame 652 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.471
+dynamic frame 653 begin
+dynamic frame 653 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.380
+dynamic frame 654 begin
+dynamic frame 654 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.334
+dynamic frame 655 begin
+dynamic frame 655 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.849
+dynamic frame 656 begin
+dynamic frame 656 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.426
+dynamic frame 657 begin
+dynamic frame 657 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.337
+dynamic frame 658 begin
+dynamic frame 658 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.638
+dynamic frame 659 begin
+dynamic frame 659 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.534
+dynamic frame 660 begin
+dynamic frame 660 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.320
+dynamic frame 661 begin
+dynamic frame 661 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.216
+dynamic frame 662 begin
+dynamic frame 662 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.209
+dynamic frame 663 begin
+dynamic frame 663 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.257
+dynamic frame 664 begin
+dynamic frame 664 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.240
+dynamic frame 665 begin
+dynamic frame 665 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.557
+dynamic frame 666 begin
+dynamic frame 666 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.504
+dynamic frame 667 begin
+dynamic frame 667 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.404
+dynamic frame 668 begin
+dynamic frame 668 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.799
+dynamic frame 669 begin
+dynamic frame 669 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.352
+dynamic frame 670 begin
+dynamic frame 670 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.330
+dynamic frame 671 begin
+dynamic frame 671 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.356
+dynamic frame 672 begin
+dynamic frame 672 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.529
+dynamic frame 673 begin
+dynamic frame 673 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.620
+dynamic frame 674 begin
+dynamic frame 674 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.410
+dynamic frame 675 begin
+dynamic frame 675 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.788
+dynamic frame 676 begin
+dynamic frame 676 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.264
+dynamic frame 677 begin
+dynamic frame 677 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.284
+dynamic frame 678 begin
+dynamic frame 678 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.227
+dynamic frame 679 begin
+dynamic frame 679 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.212
+dynamic frame 680 begin
+dynamic frame 680 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.229
+dynamic frame 681 begin
+dynamic frame 681 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.227
+dynamic frame 682 begin
+dynamic frame 682 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.236
+dynamic frame 683 begin
+dynamic frame 683 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.226
+dynamic frame 684 begin
+dynamic frame 684 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=2.445
+dynamic frame 685 begin
+dynamic frame 685 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.469
+dynamic frame 686 begin
+dynamic frame 686 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.237
+dynamic frame 687 begin
+dynamic frame 687 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.403
+dynamic frame 688 begin
+dynamic frame 688 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.392
+dynamic frame 689 begin
+dynamic frame 689 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.557
+dynamic frame 690 begin
+dynamic frame 690 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.256
+dynamic frame 691 begin
+dynamic frame 691 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.280
+dynamic frame 692 begin
+dynamic frame 692 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.252
+dynamic frame 693 begin
+dynamic frame 693 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.247
+dynamic frame 694 begin
+dynamic frame 694 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.244
+dynamic frame 695 begin
+dynamic frame 695 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.220
+dynamic frame 696 begin
+dynamic frame 696 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.229
+dynamic frame 697 begin
+dynamic frame 697 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.050
+dynamic frame 698 begin
+dynamic frame 698 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.712
+dynamic frame 699 begin
+dynamic frame 699 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.444
+dynamic frame 700 begin
+dynamic frame 700 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.688
+dynamic frame 701 begin
+dynamic frame 701 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.252
+dynamic frame 702 begin
+dynamic frame 702 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.234
+dynamic frame 703 begin
+dynamic frame 703 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.231
+dynamic frame 704 begin
+dynamic frame 704 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.237
+dynamic frame 705 begin
+dynamic frame 705 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.227
+dynamic frame 706 begin
+dynamic frame 706 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=41 render_ms=1.234
+dynamic frame 707 begin
+dynamic frame 707 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.304
+dynamic frame 708 begin
+dynamic frame 708 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.520
+dynamic frame 709 begin
+dynamic frame 709 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.884
+dynamic frame 710 begin
+dynamic frame 710 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.443
+dynamic frame 711 begin
+dynamic frame 711 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.514
+dynamic frame 712 begin
+dynamic frame 712 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.482
+dynamic frame 713 begin
+dynamic frame 713 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.185
+dynamic frame 714 begin
+dynamic frame 714 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.220
+dynamic frame 715 begin
+dynamic frame 715 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.223
+dynamic frame 716 begin
+dynamic frame 716 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.460
+dynamic frame 717 begin
+dynamic frame 717 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.611
+dynamic frame 718 begin
+dynamic frame 718 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.455
+dynamic frame 719 begin
+dynamic frame 719 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.446
+dynamic frame 720 begin
+dynamic frame 720 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.254
+dynamic frame 721 begin
+dynamic frame 721 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.277
+dynamic frame 722 begin
+dynamic frame 722 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=2.401
+dynamic frame 723 begin
+dynamic frame 723 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.534
+dynamic frame 724 begin
+dynamic frame 724 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.287
+dynamic frame 725 begin
+dynamic frame 725 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.258
+dynamic frame 726 begin
+dynamic frame 726 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.339
+dynamic frame 727 begin
+dynamic frame 727 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.483
+dynamic frame 728 begin
+dynamic frame 728 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.675
+dynamic frame 729 begin
+dynamic frame 729 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.746
+dynamic frame 730 begin
+dynamic frame 730 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.625
+dynamic frame 731 begin
+dynamic frame 731 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.425
+dynamic frame 732 begin
+dynamic frame 732 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.376
+dynamic frame 733 begin
+dynamic frame 733 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.318
+dynamic frame 734 begin
+dynamic frame 734 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.164
+dynamic frame 735 begin
+dynamic frame 735 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=5.791
+dynamic frame 736 begin
+dynamic frame 736 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.761
+dynamic frame 737 begin
+dynamic frame 737 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.182
+dynamic frame 738 begin
+dynamic frame 738 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.643
+dynamic frame 739 begin
+dynamic frame 739 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.437
+dynamic frame 740 begin
+dynamic frame 740 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.533
+dynamic frame 741 begin
+dynamic frame 741 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.612
+dynamic frame 742 begin
+dynamic frame 742 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.950
+dynamic frame 743 begin
+dynamic frame 743 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=40 render_ms=1.863
+dynamic frame 744 begin
+dynamic frame 744 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.501
+dynamic frame 745 begin
+dynamic frame 745 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.645
+dynamic frame 746 begin
+dynamic frame 746 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.475
+dynamic frame 747 begin
+dynamic frame 747 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.454
+dynamic frame 748 begin
+dynamic frame 748 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.824
+dynamic frame 749 begin
+dynamic frame 749 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.024
+dynamic frame 750 begin
+dynamic frame 750 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.334
+dynamic frame 751 begin
+dynamic frame 751 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.761
+dynamic frame 752 begin
+dynamic frame 752 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.609
+dynamic frame 753 begin
+dynamic frame 753 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.649
+dynamic frame 754 begin
+dynamic frame 754 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.515
+dynamic frame 755 begin
+dynamic frame 755 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.450
+dynamic frame 756 begin
+dynamic frame 756 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.308
+dynamic frame 757 begin
+dynamic frame 757 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.272
+dynamic frame 758 begin
+dynamic frame 758 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.599
+dynamic frame 759 begin
+dynamic frame 759 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=5.521
+dynamic frame 760 begin
+dynamic frame 760 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=2.522
+dynamic frame 761 begin
+dynamic frame 761 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.456
+dynamic frame 762 begin
+dynamic frame 762 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.453
+dynamic frame 763 begin
+dynamic frame 763 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.023
+dynamic frame 764 begin
+dynamic frame 764 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.341
+dynamic frame 765 begin
+dynamic frame 765 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.700
+dynamic frame 766 begin
+dynamic frame 766 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.252
+dynamic frame 767 begin
+dynamic frame 767 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.334
+dynamic frame 768 begin
+dynamic frame 768 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.648
+dynamic frame 769 begin
+dynamic frame 769 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.692
+dynamic frame 770 begin
+dynamic frame 770 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.597
+dynamic frame 771 begin
+dynamic frame 771 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.524
+dynamic frame 772 begin
+dynamic frame 772 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.480
+dynamic frame 773 begin
+dynamic frame 773 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.300
+dynamic frame 774 begin
+dynamic frame 774 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.304
+dynamic frame 775 begin
+dynamic frame 775 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=40 render_ms=1.526
+dynamic frame 776 begin
+dynamic frame 776 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.815
+dynamic frame 777 begin
+dynamic frame 777 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.466
+dynamic frame 778 begin
+dynamic frame 778 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.280
+dynamic frame 779 begin
+dynamic frame 779 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.224
+dynamic frame 780 begin
+dynamic frame 780 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.233
+dynamic frame 781 begin
+dynamic frame 781 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.241
+dynamic frame 782 begin
+dynamic frame 782 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=41 render_ms=2.534
+dynamic frame 783 begin
+dynamic frame 783 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.926
+dynamic frame 784 begin
+dynamic frame 784 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.453
+dynamic frame 785 begin
+dynamic frame 785 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.379
+dynamic frame 786 begin
+dynamic frame 786 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.460
+dynamic frame 787 begin
+dynamic frame 787 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.292
+dynamic frame 788 begin
+dynamic frame 788 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.417
+dynamic frame 789 begin
+dynamic frame 789 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.516
+dynamic frame 790 begin
+dynamic frame 790 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.571
+dynamic frame 791 begin
+dynamic frame 791 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.246
+dynamic frame 792 begin
+dynamic frame 792 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.308
+dynamic frame 793 begin
+dynamic frame 793 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.488
+dynamic frame 794 begin
+dynamic frame 794 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.501
+dynamic frame 795 begin
+dynamic frame 795 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.662
+dynamic frame 796 begin
+dynamic frame 796 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.604
+dynamic frame 797 begin
+dynamic frame 797 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.919
+dynamic frame 798 begin
+dynamic frame 798 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=26 render_ms=1.373
+dynamic frame 799 begin
+dynamic frame 799 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.267
+dynamic frame 800 begin
+dynamic frame 800 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.256
+dynamic frame 801 begin
+dynamic frame 801 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.388
+dynamic frame 802 begin
+dynamic frame 802 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.541
+dynamic frame 803 begin
+dynamic frame 803 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.527
+dynamic frame 804 begin
+dynamic frame 804 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.378
+dynamic frame 805 begin
+dynamic frame 805 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.390
+dynamic frame 806 begin
+dynamic frame 806 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.792
+dynamic frame 807 begin
+dynamic frame 807 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.499
+dynamic frame 808 begin
+dynamic frame 808 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.705
+dynamic frame 809 begin
+dynamic frame 809 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.565
+dynamic frame 810 begin
+dynamic frame 810 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.404
+dynamic frame 811 begin
+dynamic frame 811 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.376
+dynamic frame 812 begin
+dynamic frame 812 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=38 render_ms=1.354
+dynamic frame 813 begin
+dynamic frame 813 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.460
+dynamic frame 814 begin
+dynamic frame 814 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.424
+dynamic frame 815 begin
+dynamic frame 815 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.400
+dynamic frame 816 begin
+dynamic frame 816 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.995
+dynamic frame 817 begin
+dynamic frame 817 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=5.541
+dynamic frame 818 begin
+dynamic frame 818 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.389
+dynamic frame 819 begin
+dynamic frame 819 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.538
+dynamic frame 820 begin
+dynamic frame 820 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.494
+dynamic frame 821 begin
+dynamic frame 821 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.691
+dynamic frame 822 begin
+dynamic frame 822 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.719
+dynamic frame 823 begin
+dynamic frame 823 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.816
+dynamic frame 824 begin
+dynamic frame 824 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.561
+dynamic frame 825 begin
+dynamic frame 825 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=39 render_ms=1.537
+dynamic frame 826 begin
+dynamic frame 826 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.505
+dynamic frame 827 begin
+dynamic frame 827 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.375
+dynamic frame 828 begin
+dynamic frame 828 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.426
+dynamic frame 829 begin
+dynamic frame 829 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.891
+dynamic frame 830 begin
+dynamic frame 830 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.611
+dynamic frame 831 begin
+dynamic frame 831 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.535
+dynamic frame 832 begin
+dynamic frame 832 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.556
+dynamic frame 833 begin
+dynamic frame 833 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.470
+dynamic frame 834 begin
+dynamic frame 834 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.508
+dynamic frame 835 begin
+dynamic frame 835 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=39 render_ms=1.369
+dynamic frame 836 begin
+dynamic frame 836 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.317
+dynamic frame 837 begin
+dynamic frame 837 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.304
+dynamic frame 838 begin
+dynamic frame 838 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.465
+dynamic frame 839 begin
+dynamic frame 839 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.277
+dynamic frame 840 begin
+dynamic frame 840 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.651
+dynamic frame 841 begin
+dynamic frame 841 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.463
+dynamic frame 842 begin
+dynamic frame 842 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.293
+dynamic frame 843 begin
+dynamic frame 843 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.302
+dynamic frame 844 begin
+dynamic frame 844 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.654
+dynamic frame 845 begin
+dynamic frame 845 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.303
+dynamic frame 846 begin
+dynamic frame 846 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.353
+dynamic frame 847 begin
+dynamic frame 847 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.036
+dynamic frame 848 begin
+dynamic frame 848 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.878
+dynamic frame 849 begin
+dynamic frame 849 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.436
+dynamic frame 850 begin
+dynamic frame 850 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.640
+dynamic frame 851 begin
+dynamic frame 851 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.450
+dynamic frame 852 begin
+dynamic frame 852 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.415
+dynamic frame 853 begin
+dynamic frame 853 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.845
+dynamic frame 854 begin
+dynamic frame 854 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.639
+dynamic frame 855 begin
+dynamic frame 855 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=3.447
+dynamic frame 856 begin
+dynamic frame 856 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.650
+dynamic frame 857 begin
+dynamic frame 857 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.371
+dynamic frame 858 begin
+dynamic frame 858 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.404
+dynamic frame 859 begin
+dynamic frame 859 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.471
+dynamic frame 860 begin
+dynamic frame 860 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.840
+dynamic frame 861 begin
+dynamic frame 861 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.526
+dynamic frame 862 begin
+dynamic frame 862 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.264
+dynamic frame 863 begin
+dynamic frame 863 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.375
+dynamic frame 864 begin
+dynamic frame 864 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.575
+dynamic frame 865 begin
+dynamic frame 865 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.306
+dynamic frame 866 begin
+dynamic frame 866 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.250
+dynamic frame 867 begin
+dynamic frame 867 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.299
+dynamic frame 868 begin
+dynamic frame 868 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.326
+dynamic frame 869 begin
+dynamic frame 869 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.440
+dynamic frame 870 begin
+dynamic frame 870 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.330
+dynamic frame 871 begin
+dynamic frame 871 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.310
+dynamic frame 872 begin
+dynamic frame 872 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.360
+dynamic frame 873 begin
+dynamic frame 873 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.342
+dynamic frame 874 begin
+dynamic frame 874 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.306
+dynamic frame 875 begin
+dynamic frame 875 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.337
+dynamic frame 876 begin
+dynamic frame 876 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.322
+dynamic frame 877 begin
+dynamic frame 877 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.343
+dynamic frame 878 begin
+dynamic frame 878 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.266
+dynamic frame 879 begin
+dynamic frame 879 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.336
+dynamic frame 880 begin
+dynamic frame 880 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.243
+dynamic frame 881 begin
+dynamic frame 881 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.336
+dynamic frame 882 begin
+dynamic frame 882 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.223
+dynamic frame 883 begin
+dynamic frame 883 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.205
+dynamic frame 884 begin
+dynamic frame 884 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.235
+dynamic frame 885 begin
+dynamic frame 885 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.214
+dynamic frame 886 begin
+dynamic frame 886 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.224
+dynamic frame 887 begin
+dynamic frame 887 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.878
+dynamic frame 888 begin
+dynamic frame 888 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=5.478
+dynamic frame 889 begin
+dynamic frame 889 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.393
+dynamic frame 890 begin
+dynamic frame 890 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.428
+dynamic frame 891 begin
+dynamic frame 891 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.252
+dynamic frame 892 begin
+dynamic frame 892 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.230
+dynamic frame 893 begin
+dynamic frame 893 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=2.249
+dynamic frame 894 begin
+dynamic frame 894 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.376
+dynamic frame 895 begin
+dynamic frame 895 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=48 render_ms=1.303
+dynamic frame 896 begin
+dynamic frame 896 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.429
+dynamic frame 897 begin
+dynamic frame 897 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.496
+dynamic frame 898 begin
+dynamic frame 898 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.485
+dynamic frame 899 begin
+dynamic frame 899 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=45 render_ms=1.487
+dynamic frame 900 begin
+dynamic frame 900 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.723
+dynamic frame 901 begin
+dynamic frame 901 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.920
+dynamic frame 902 begin
+dynamic frame 902 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.622
+dynamic frame 903 begin
+dynamic frame 903 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.428
+dynamic frame 904 begin
+dynamic frame 904 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.242
+dynamic frame 905 begin
+dynamic frame 905 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.223
+dynamic frame 906 begin
+dynamic frame 906 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.292
+dynamic frame 907 begin
+dynamic frame 907 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.452
+dynamic frame 908 begin
+dynamic frame 908 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.254
+dynamic frame 909 begin
+dynamic frame 909 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.928
+dynamic frame 910 begin
+dynamic frame 910 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.473
+dynamic frame 911 begin
+dynamic frame 911 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.241
+dynamic frame 912 begin
+dynamic frame 912 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.492
+dynamic frame 913 begin
+dynamic frame 913 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.259
+dynamic frame 914 begin
+dynamic frame 914 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.403
+dynamic frame 915 begin
+dynamic frame 915 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.632
+dynamic frame 916 begin
+dynamic frame 916 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.479
+dynamic frame 917 begin
+dynamic frame 917 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.408
+dynamic frame 918 begin
+dynamic frame 918 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.460
+dynamic frame 919 begin
+dynamic frame 919 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.572
+dynamic frame 920 begin
+dynamic frame 920 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.370
+dynamic frame 921 begin
+dynamic frame 921 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.428
+dynamic frame 922 begin
+dynamic frame 922 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.243
+dynamic frame 923 begin
+dynamic frame 923 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.267
+dynamic frame 924 begin
+dynamic frame 924 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.533
+dynamic frame 925 begin
+dynamic frame 925 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.276
+dynamic frame 926 begin
+dynamic frame 926 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.271
+dynamic frame 927 begin
+dynamic frame 927 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.254
+dynamic frame 928 begin
+dynamic frame 928 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.232
+dynamic frame 929 begin
+dynamic frame 929 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.518
+dynamic frame 930 begin
+dynamic frame 930 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.317
+dynamic frame 931 begin
+dynamic frame 931 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.274
+dynamic frame 932 begin
+dynamic frame 932 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.256
+dynamic frame 933 begin
+dynamic frame 933 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.235
+dynamic frame 934 begin
+dynamic frame 934 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.208
+dynamic frame 935 begin
+dynamic frame 935 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.213
+dynamic frame 936 begin
+dynamic frame 936 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.329
+dynamic frame 937 begin
+dynamic frame 937 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.272
+dynamic frame 938 begin
+dynamic frame 938 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.256
+dynamic frame 939 begin
+dynamic frame 939 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.242
+dynamic frame 940 begin
+dynamic frame 940 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.223
+dynamic frame 941 begin
+dynamic frame 941 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.242
+dynamic frame 942 begin
+dynamic frame 942 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.228
+dynamic frame 943 begin
+dynamic frame 943 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.221
+dynamic frame 944 begin
+dynamic frame 944 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.221
+dynamic frame 945 begin
+dynamic frame 945 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.216
+dynamic frame 946 begin
+dynamic frame 946 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.233
+dynamic frame 947 begin
+dynamic frame 947 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.215
+dynamic frame 948 begin
+dynamic frame 948 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.216
+dynamic frame 949 begin
+dynamic frame 949 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.237
+dynamic frame 950 begin
+dynamic frame 950 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=26 render_ms=1.237
+dynamic frame 951 begin
+dynamic frame 951 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.223
+dynamic frame 952 begin
+dynamic frame 952 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.241
+dynamic frame 953 begin
+dynamic frame 953 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.231
+dynamic frame 954 begin
+dynamic frame 954 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.225
+dynamic frame 955 begin
+dynamic frame 955 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.219
+dynamic frame 956 begin
+dynamic frame 956 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.225
+dynamic frame 957 begin
+dynamic frame 957 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.238
+dynamic frame 958 begin
+dynamic frame 958 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.225
+dynamic frame 959 begin
+dynamic frame 959 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.233
+dynamic frame 960 begin
+dynamic frame 960 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.216
+dynamic frame 961 begin
+dynamic frame 961 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.252
+dynamic frame 962 begin
+dynamic frame 962 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.257
+dynamic frame 963 begin
+dynamic frame 963 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.240
+dynamic frame 964 begin
+dynamic frame 964 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.240
+dynamic frame 965 begin
+dynamic frame 965 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.222
+dynamic frame 966 begin
+dynamic frame 966 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.219
+dynamic frame 967 begin
+dynamic frame 967 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.224
+dynamic frame 968 begin
+dynamic frame 968 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.213
+dynamic frame 969 begin
+dynamic frame 969 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.238
+dynamic frame 970 begin
+dynamic frame 970 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.278
+dynamic frame 971 begin
+dynamic frame 971 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.765
+dynamic frame 972 begin
+dynamic frame 972 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.423
+dynamic frame 973 begin
+dynamic frame 973 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.316
+dynamic frame 974 begin
+dynamic frame 974 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.264
+dynamic frame 975 begin
+dynamic frame 975 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.233
+dynamic frame 976 begin
+dynamic frame 976 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.246
+dynamic frame 977 begin
+dynamic frame 977 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.230
+dynamic frame 978 begin
+dynamic frame 978 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.225
+dynamic frame 979 begin
+dynamic frame 979 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.223
+dynamic frame 980 begin
+dynamic frame 980 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.241
+dynamic frame 981 begin
+dynamic frame 981 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.234
+dynamic frame 982 begin
+dynamic frame 982 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.244
+dynamic frame 983 begin
+dynamic frame 983 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.315
+dynamic frame 984 begin
+dynamic frame 984 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.403
+dynamic frame 985 begin
+dynamic frame 985 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.245
+dynamic frame 986 begin
+dynamic frame 986 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=41 render_ms=1.597
+dynamic frame 987 begin
+dynamic frame 987 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.300
+dynamic frame 988 begin
+dynamic frame 988 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=2.401
+dynamic frame 989 begin
+dynamic frame 989 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.416
+dynamic frame 990 begin
+dynamic frame 990 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.431
+dynamic frame 991 begin
+dynamic frame 991 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.400
+dynamic frame 992 begin
+dynamic frame 992 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.426
+dynamic frame 993 begin
+dynamic frame 993 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.315
+dynamic frame 994 begin
+dynamic frame 994 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.350
+dynamic frame 995 begin
+dynamic frame 995 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.999
+dynamic frame 996 begin
+dynamic frame 996 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.409
+dynamic frame 997 begin
+dynamic frame 997 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.243
+dynamic frame 998 begin
+dynamic frame 998 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.223
+dynamic frame 999 begin
+dynamic frame 999 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.216
+dynamic frame 1000 begin
+dynamic frame 1000 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.206
+dynamic frame 1001 begin
+dynamic frame 1001 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.211
+dynamic frame 1002 begin
+dynamic frame 1002 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.357
+dynamic frame 1003 begin
+dynamic frame 1003 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.744
+dynamic frame 1004 begin
+dynamic frame 1004 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.376
+dynamic frame 1005 begin
+dynamic frame 1005 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.278
+dynamic frame 1006 begin
+dynamic frame 1006 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.251
+dynamic frame 1007 begin
+dynamic frame 1007 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.235
+dynamic frame 1008 begin
+dynamic frame 1008 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.517
+dynamic frame 1009 begin
+dynamic frame 1009 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.360
+dynamic frame 1010 begin
+dynamic frame 1010 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.361
+dynamic frame 1011 begin
+dynamic frame 1011 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.313
+dynamic frame 1012 begin
+dynamic frame 1012 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.973
+dynamic frame 1013 begin
+dynamic frame 1013 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.296
+dynamic frame 1014 begin
+dynamic frame 1014 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.406
+dynamic frame 1015 begin
+dynamic frame 1015 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.264
+dynamic frame 1016 begin
+dynamic frame 1016 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.358
+dynamic frame 1017 begin
+dynamic frame 1017 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.269
+dynamic frame 1018 begin
+dynamic frame 1018 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.335
+dynamic frame 1019 begin
+dynamic frame 1019 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.228
+dynamic frame 1020 begin
+dynamic frame 1020 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.247
+dynamic frame 1021 begin
+dynamic frame 1021 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.317
+dynamic frame 1022 begin
+dynamic frame 1022 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.277
+dynamic frame 1023 begin
+dynamic frame 1023 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=40 render_ms=1.246
+dynamic frame 1024 begin
+dynamic frame 1024 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.230
+dynamic frame 1025 begin
+dynamic frame 1025 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.211
+dynamic frame 1026 begin
+dynamic frame 1026 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.416
+dynamic frame 1027 begin
+dynamic frame 1027 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.684
+dynamic frame 1028 begin
+dynamic frame 1028 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.399
+dynamic frame 1029 begin
+dynamic frame 1029 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.284
+dynamic frame 1030 begin
+dynamic frame 1030 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.448
+dynamic frame 1031 begin
+dynamic frame 1031 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.249
+dynamic frame 1032 begin
+dynamic frame 1032 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.257
+dynamic frame 1033 begin
+dynamic frame 1033 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.242
+dynamic frame 1034 begin
+dynamic frame 1034 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.231
+dynamic frame 1035 begin
+dynamic frame 1035 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.222
+dynamic frame 1036 begin
+dynamic frame 1036 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.247
+dynamic frame 1037 begin
+dynamic frame 1037 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.320
+dynamic frame 1038 begin
+dynamic frame 1038 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.355
+dynamic frame 1039 begin
+dynamic frame 1039 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.236
+dynamic frame 1040 begin
+dynamic frame 1040 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.238
+dynamic frame 1041 begin
+dynamic frame 1041 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.409
+dynamic frame 1042 begin
+dynamic frame 1042 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.259
+dynamic frame 1043 begin
+dynamic frame 1043 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.483
+dynamic frame 1044 begin
+dynamic frame 1044 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.293
+dynamic frame 1045 begin
+dynamic frame 1045 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.237
+dynamic frame 1046 begin
+dynamic frame 1046 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.265
+dynamic frame 1047 begin
+dynamic frame 1047 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.247
+dynamic frame 1048 begin
+dynamic frame 1048 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.242
+dynamic frame 1049 begin
+dynamic frame 1049 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.239
+dynamic frame 1050 begin
+dynamic frame 1050 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.234
+dynamic frame 1051 begin
+dynamic frame 1051 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.185
+dynamic frame 1052 begin
+dynamic frame 1052 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.446
+dynamic frame 1053 begin
+dynamic frame 1053 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.245
+dynamic frame 1054 begin
+dynamic frame 1054 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.246
+dynamic frame 1055 begin
+dynamic frame 1055 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=40 render_ms=1.231
+dynamic frame 1056 begin
+dynamic frame 1056 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.257
+dynamic frame 1057 begin
+dynamic frame 1057 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.240
+dynamic frame 1058 begin
+dynamic frame 1058 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.319
+dynamic frame 1059 begin
+dynamic frame 1059 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.282
+dynamic frame 1060 begin
+dynamic frame 1060 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.240
+dynamic frame 1061 begin
+dynamic frame 1061 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.305
+dynamic frame 1062 begin
+dynamic frame 1062 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=41 render_ms=1.292
+dynamic frame 1063 begin
+dynamic frame 1063 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.311
+dynamic frame 1064 begin
+dynamic frame 1064 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.383
+dynamic frame 1065 begin
+dynamic frame 1065 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.244
+dynamic frame 1066 begin
+dynamic frame 1066 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.233
+dynamic frame 1067 begin
+dynamic frame 1067 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.245
+dynamic frame 1068 begin
+dynamic frame 1068 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.236
+dynamic frame 1069 begin
+dynamic frame 1069 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.224
+dynamic frame 1070 begin
+dynamic frame 1070 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.248
+dynamic frame 1071 begin
+dynamic frame 1071 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.229
+dynamic frame 1072 begin
+dynamic frame 1072 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.260
+dynamic frame 1073 begin
+dynamic frame 1073 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.002
+dynamic frame 1074 begin
+dynamic frame 1074 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.448
+dynamic frame 1075 begin
+dynamic frame 1075 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.389
+dynamic frame 1076 begin
+dynamic frame 1076 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.269
+dynamic frame 1077 begin
+dynamic frame 1077 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.371
+dynamic frame 1078 begin
+dynamic frame 1078 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.250
+dynamic frame 1079 begin
+dynamic frame 1079 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.240
+dynamic frame 1080 begin
+dynamic frame 1080 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.251
+dynamic frame 1081 begin
+dynamic frame 1081 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.569
+dynamic frame 1082 begin
+dynamic frame 1082 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.360
+dynamic frame 1083 begin
+dynamic frame 1083 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.425
+dynamic frame 1084 begin
+dynamic frame 1084 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.225
+dynamic frame 1085 begin
+dynamic frame 1085 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.384
+dynamic frame 1086 begin
+dynamic frame 1086 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.392
+dynamic frame 1087 begin
+dynamic frame 1087 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.229
+dynamic frame 1088 begin
+dynamic frame 1088 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.224
+dynamic frame 1089 begin
+dynamic frame 1089 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.221
+dynamic frame 1090 begin
+dynamic frame 1090 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.763
+dynamic frame 1091 begin
+dynamic frame 1091 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.243
+dynamic frame 1092 begin
+dynamic frame 1092 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=38 render_ms=1.346
+dynamic frame 1093 begin
+dynamic frame 1093 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.264
+dynamic frame 1094 begin
+dynamic frame 1094 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.268
+dynamic frame 1095 begin
+dynamic frame 1095 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.287
+dynamic frame 1096 begin
+dynamic frame 1096 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.903
+dynamic frame 1097 begin
+dynamic frame 1097 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.401
+dynamic frame 1098 begin
+dynamic frame 1098 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.248
+dynamic frame 1099 begin
+dynamic frame 1099 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.245
+dynamic frame 1100 begin
+dynamic frame 1100 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.219
+dynamic frame 1101 begin
+dynamic frame 1101 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.230
+dynamic frame 1102 begin
+dynamic frame 1102 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.438
+dynamic frame 1103 begin
+dynamic frame 1103 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.755
+dynamic frame 1104 begin
+dynamic frame 1104 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.189
+dynamic frame 1105 begin
+dynamic frame 1105 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=39 render_ms=1.245
+dynamic frame 1106 begin
+dynamic frame 1106 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.432
+dynamic frame 1107 begin
+dynamic frame 1107 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.438
+dynamic frame 1108 begin
+dynamic frame 1108 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.825
+dynamic frame 1109 begin
+dynamic frame 1109 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.490
+dynamic frame 1110 begin
+dynamic frame 1110 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.519
+dynamic frame 1111 begin
+dynamic frame 1111 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.235
+dynamic frame 1112 begin
+dynamic frame 1112 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.248
+dynamic frame 1113 begin
+dynamic frame 1113 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.435
+dynamic frame 1114 begin
+dynamic frame 1114 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.640
+dynamic frame 1115 begin
+dynamic frame 1115 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.421
+dynamic frame 1116 begin
+dynamic frame 1116 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.451
+dynamic frame 1117 begin
+dynamic frame 1117 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.299
+dynamic frame 1118 begin
+dynamic frame 1118 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.442
+dynamic frame 1119 begin
+dynamic frame 1119 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.272
+dynamic frame 1120 begin
+dynamic frame 1120 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.406
+dynamic frame 1121 begin
+dynamic frame 1121 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=26 render_ms=1.221
+dynamic frame 1122 begin
+dynamic frame 1122 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.306
+dynamic frame 1123 begin
+dynamic frame 1123 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.249
+dynamic frame 1124 begin
+dynamic frame 1124 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.260
+dynamic frame 1125 begin
+dynamic frame 1125 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.579
+dynamic frame 1126 begin
+dynamic frame 1126 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.644
+dynamic frame 1127 begin
+dynamic frame 1127 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.428
+dynamic frame 1128 begin
+dynamic frame 1128 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.255
+dynamic frame 1129 begin
+dynamic frame 1129 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.387
+dynamic frame 1130 begin
+dynamic frame 1130 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.961
+dynamic frame 1131 begin
+dynamic frame 1131 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.363
+dynamic frame 1132 begin
+dynamic frame 1132 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.246
+dynamic frame 1133 begin
+dynamic frame 1133 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.228
+dynamic frame 1134 begin
+dynamic frame 1134 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.232
+dynamic frame 1135 begin
+dynamic frame 1135 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.227
+dynamic frame 1136 begin
+dynamic frame 1136 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.225
+dynamic frame 1137 begin
+dynamic frame 1137 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.591
+dynamic frame 1138 begin
+dynamic frame 1138 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.841
+dynamic frame 1139 begin
+dynamic frame 1139 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.386
+dynamic frame 1140 begin
+dynamic frame 1140 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.625
+dynamic frame 1141 begin
+dynamic frame 1141 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.348
+dynamic frame 1142 begin
+dynamic frame 1142 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.227
+dynamic frame 1143 begin
+dynamic frame 1143 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.215
+dynamic frame 1144 begin
+dynamic frame 1144 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.231
+dynamic frame 1145 begin
+dynamic frame 1145 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.228
+dynamic frame 1146 begin
+dynamic frame 1146 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.231
+dynamic frame 1147 begin
+dynamic frame 1147 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.355
+dynamic frame 1148 begin
+dynamic frame 1148 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.608
+dynamic frame 1149 begin
+dynamic frame 1149 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.643
+dynamic frame 1150 begin
+dynamic frame 1150 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=5.340
+dynamic frame 1151 begin
+dynamic frame 1151 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.238
+dynamic frame 1152 begin
+dynamic frame 1152 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.393
+dynamic frame 1153 begin
+dynamic frame 1153 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.619
+dynamic frame 1154 begin
+dynamic frame 1154 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.372
+dynamic frame 1155 begin
+dynamic frame 1155 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.220
+dynamic frame 1156 begin
+dynamic frame 1156 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.221
+dynamic frame 1157 begin
+dynamic frame 1157 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.418
+dynamic frame 1158 begin
+dynamic frame 1158 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.426
+dynamic frame 1159 begin
+dynamic frame 1159 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.722
+dynamic frame 1160 begin
+dynamic frame 1160 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.399
+dynamic frame 1161 begin
+dynamic frame 1161 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.285
+dynamic frame 1162 begin
+dynamic frame 1162 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.308
+dynamic frame 1163 begin
+dynamic frame 1163 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.324
+dynamic frame 1164 begin
+dynamic frame 1164 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.259
+dynamic frame 1165 begin
+dynamic frame 1165 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.246
+dynamic frame 1166 begin
+dynamic frame 1166 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.550
+dynamic frame 1167 begin
+dynamic frame 1167 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.676
+dynamic frame 1168 begin
+dynamic frame 1168 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=4.424
+dynamic frame 1169 begin
+dynamic frame 1169 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.787
+dynamic frame 1170 begin
+dynamic frame 1170 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.309
+dynamic frame 1171 begin
+dynamic frame 1171 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.426
+dynamic frame 1172 begin
+dynamic frame 1172 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.252
+dynamic frame 1173 begin
+dynamic frame 1173 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.247
+dynamic frame 1174 begin
+dynamic frame 1174 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.814
+dynamic frame 1175 begin
+dynamic frame 1175 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=48 render_ms=1.581
+dynamic frame 1176 begin
+dynamic frame 1176 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.392
+dynamic frame 1177 begin
+dynamic frame 1177 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.684
+dynamic frame 1178 begin
+dynamic frame 1178 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.388
+dynamic frame 1179 begin
+dynamic frame 1179 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.429
+dynamic frame 1180 begin
+dynamic frame 1180 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.369
+dynamic frame 1181 begin
+dynamic frame 1181 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.232
+dynamic frame 1182 begin
+dynamic frame 1182 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.223
+dynamic frame 1183 begin
+dynamic frame 1183 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.239
+dynamic frame 1184 begin
+dynamic frame 1184 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.235
+dynamic frame 1185 begin
+dynamic frame 1185 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.848
+dynamic frame 1186 begin
+dynamic frame 1186 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.700
+dynamic frame 1187 begin
+dynamic frame 1187 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.358
+dynamic frame 1188 begin
+dynamic frame 1188 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=2.707
+dynamic frame 1189 begin
+dynamic frame 1189 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.241
+dynamic frame 1190 begin
+dynamic frame 1190 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.228
+dynamic frame 1191 begin
+dynamic frame 1191 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.265
+dynamic frame 1192 begin
+dynamic frame 1192 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.929
+dynamic frame 1193 begin
+dynamic frame 1193 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.789
+dynamic frame 1194 begin
+dynamic frame 1194 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=3.453
+dynamic frame 1195 begin
+dynamic frame 1195 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.243
+dynamic frame 1196 begin
+dynamic frame 1196 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.331
+dynamic frame 1197 begin
+dynamic frame 1197 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=35 render_ms=1.288
+dynamic frame 1198 begin
+dynamic frame 1198 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.349
+dynamic frame 1199 begin
+dynamic frame 1199 wrong=0 outside=0 vacated=0 first=-1,-1 max_delta=36 render_ms=1.304
+dynamic 1200 frames: 5 failed, 4920 wrong pixels, 71 outside coverage, 21 in vacated pixels, first_failure=66
+dynamic steady frames: 0 over 30 FPS budget, 1 over 60 FPS budget, max 20.863 ms
