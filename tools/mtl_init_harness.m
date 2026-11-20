@@ -23,6 +23,8 @@
 #include <string.h>
 #include <unistd.h>
 
+int rn_mtl_color_planes(id<MTLDevice> device, const char *clip);
+
 static void handler(int sig, siginfo_t *si, void *uc_) {
     ucontext_t *uc = uc_;
     _STRUCT_X86_THREAD_STATE64 *s = &uc->uc_mcontext->__ss;
@@ -583,6 +585,7 @@ int main(int argc, char **argv) {
         if (r) {
             printf("class %s, conforms to MTLDevice: %d\n", class_getName(object_getClass(r)), [r conformsToProtocol:@protocol(MTLDevice)]);
             printf("name: %s\n", [[r name] UTF8String]);
+            if (getenv("RN_MTL_COLOR_PLANES")) return rn_mtl_color_planes(r, getenv("RN_COLOR_VIDEO"));
             if (getenv("RN_CAPTURE_PRESSURE_TEST")) return capturePressure(r);
             if (getenv("RN_ATTACHMENTS_TEST")) return attachmentTest(r);
             if (getenv("RN_FENCE_TEST")) return fenceTest(r);

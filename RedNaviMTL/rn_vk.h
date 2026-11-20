@@ -56,7 +56,7 @@ rn_vk_image *rn_vk_image_create(rn_vk *vk, int format, uint32_t width, uint32_t 
 rn_vk_image *rn_vk_image_create3d(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t depth);   // depth > 1: a 3D image (sampled only); staging is depth slices of width * height texels
 int rn_vk_supports_sample_count(rn_vk *vk, uint32_t samples);
 rn_vk_image *rn_vk_image_create_samples(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t depth, uint32_t samples);
-typedef enum { RN_IMAGE_2D, RN_IMAGE_2D_ARRAY, RN_IMAGE_3D, RN_IMAGE_CUBE, RN_IMAGE_CUBE_ARRAY } rn_vk_image_type;
+typedef enum { RN_IMAGE_2D, RN_IMAGE_2D_ARRAY, RN_IMAGE_3D, RN_IMAGE_CUBE, RN_IMAGE_CUBE_ARRAY, RN_IMAGE_1D, RN_IMAGE_1D_ARRAY } rn_vk_image_type;
 rn_vk_image *rn_vk_image_create_layout(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t depth,
     uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type type);
 rn_vk_image *rn_vk_image_create_surface(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t surface_id);

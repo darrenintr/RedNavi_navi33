@@ -266,9 +266,20 @@ $(OUT)/ca_renderer_test: tools/ca_renderer_test.m
 	@mkdir -p $(OUT)
 	clang -O2 -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -framework Cocoa -framework Metal -framework QuartzCore -framework IOKit -framework IOSurface $< -o $@
 
-$(OUT)/mtl_init_harness: tools/mtl_init_harness.m mesa-bridge/test/vk_dispatch_spv.h mesa-bridge/test/vk_copy2_spv.h
+$(OUT)/mtl_init_harness: tools/mtl_init_harness.m tools/rn_mtl_color_planes.m mesa-bridge/test/vk_dispatch_spv.h mesa-bridge/test/vk_copy2_spv.h
 	@mkdir -p $(OUT)
-	clang -O2 -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -framework Foundation -framework Metal -framework IOKit -framework IOSurface $< -o $@
+	clang -O2 -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework CoreVideo -framework CoreMedia -framework AVFoundation $(filter %.m,$^) -o $@
+
+$(OUT)/rn_mtl_color_test: tools/rn_mtl_color_test.c tools/rn_mtl_color_spv.h RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h mesa-bridge/test/vk_draw_spv.h
+	@mkdir -p $(OUT)
+	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12.0 -Ibuild/toolchain/vulkan-headers/include -IRedNaviMTL -Imesa-bridge/test $(filter %.c,$^) -o $@
+
+.PHONY: test-metal-color
+test-metal-color:
+	$(MAKE) RN_MTL_OFFSCREEN_TEST=1 OUT="$(OUT)" "$(OUT)/Offscreen/RedNaviMTLDriver.bundle" "$(OUT)/mtl_init_harness" "$(OUT)/rn_mtl_color_test"
+	"$(OUT)/rn_mtl_color_test" "$(abspath $(OUT)/Offscreen/RedNaviMTLDriver.bundle/Contents/Resources/vk)"
+	RN_METAL_COMPUTE=1 RN_MTL_COLOR_PLANES=1 RN_VK_DIR="$(abspath $(OUT)/Offscreen/RedNaviMTLDriver.bundle/Contents/Resources/vk)" \
+	  "$(OUT)/mtl_init_harness" "$(abspath $(OUT)/Offscreen/RedNaviMTLDriver.bundle)"
 
 .PHONY: test-metal-desktop
 test-metal-desktop:

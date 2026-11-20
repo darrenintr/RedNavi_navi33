@@ -184,6 +184,8 @@ struct rn_vk_image {
     rn_vk_image *base;
     VkImage img;
     VkImageView view;
+    VkRenderPass clearPass;
+    VkFramebuffer clearFramebuffer;
     VkDeviceMemory mem;
     _Atomic(rn_vk_buffer *) stage;
     VkFormat fmt;
@@ -862,6 +864,8 @@ rn_vk_image *rn_vk_image_create(rn_vk *vk, int format, uint32_t w, uint32_t h) {
 static __thread const char *g_image_err = "";
 const char *rn_vk_image_last_error(void) { return g_image_err; }
 static void image_destroy(rn_vk *vk, rn_vk_image *im) {
+    if (im->clearFramebuffer) vk->DestroyFramebuffer(vk->dev, im->clearFramebuffer, NULL);
+    if (im->clearPass) vk->DestroyRenderPass(vk->dev, im->clearPass, NULL);
     if (im->view) vk->DestroyImageView(vk->dev, im->view, NULL);
     if (!im->base) {
         if (im->img) vk->DestroyImage(vk->dev, im->img, NULL);
@@ -915,11 +919,21 @@ static VkImageSubresourceLayers image_subresource(const rn_vk_image *im) {
 
 static VkImageViewType image_view_type(rn_vk_image_type type) {
     switch (type) {
+    case RN_IMAGE_1D: return VK_IMAGE_VIEW_TYPE_1D;
+    case RN_IMAGE_1D_ARRAY: return VK_IMAGE_VIEW_TYPE_1D_ARRAY;
     case RN_IMAGE_2D_ARRAY: return VK_IMAGE_VIEW_TYPE_2D_ARRAY;
     case RN_IMAGE_3D: return VK_IMAGE_VIEW_TYPE_3D;
     case RN_IMAGE_CUBE: return VK_IMAGE_VIEW_TYPE_CUBE;
     case RN_IMAGE_CUBE_ARRAY: return VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
     default: return VK_IMAGE_VIEW_TYPE_2D;
+    }
+}
+
+static VkImageType image_storage_type(VkImageViewType view) {
+    switch (view) {
+    case VK_IMAGE_VIEW_TYPE_1D: case VK_IMAGE_VIEW_TYPE_1D_ARRAY: return VK_IMAGE_TYPE_1D;
+    case VK_IMAGE_VIEW_TYPE_3D: return VK_IMAGE_TYPE_3D;
+    default: return VK_IMAGE_TYPE_2D;
     }
 }
 
@@ -931,7 +945,7 @@ static int valid_view_layers(const rn_vk *vk, VkImageViewType type, uint32_t lay
     if (!layers) return 0;
     if (type == VK_IMAGE_VIEW_TYPE_CUBE) return layers == 6;
     if (type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) return vk->cubeArray && layers % 6 == 0;
-    return type == VK_IMAGE_VIEW_TYPE_2D_ARRAY || layers == 1;
+    return type == VK_IMAGE_VIEW_TYPE_1D_ARRAY || type == VK_IMAGE_VIEW_TYPE_2D_ARRAY || layers == 1;
 }
 
 static int prepare_image_storage(rn_vk *vk, rn_vk_image *im, VkMemoryRequirements mr, rn_vk_heap *heap, uint64_t offset) {
@@ -1001,7 +1015,7 @@ static rn_vk_image *image_create(rn_vk *vk, int format, uint32_t w, uint32_t h, 
     if ((f & need) != need) { g_image_err = "format features"; goto fail; }
     im->storage = color && samples == VK_SAMPLE_COUNT_1_BIT && (f & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
     im->color = color && type != VK_IMAGE_VIEW_TYPE_3D && format != RN_VK_A8 && (f & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
-    VkImageCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = type == VK_IMAGE_VIEW_TYPE_3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D, .format = im->fmt, .extent = {w, h, d}, .mipLevels = levels, .arrayLayers = im->layers,
+    VkImageCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = image_storage_type(type), .format = im->fmt, .extent = {w, h, d}, .mipLevels = levels, .arrayLayers = im->layers,
                              .samples = samples, .tiling = VK_IMAGE_TILING_OPTIMAL, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
                              .flags = (color ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0) | (heap || requirements ? VK_IMAGE_CREATE_ALIAS_BIT : 0) |
                                  (cube_view(type) ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0),
@@ -1052,6 +1066,7 @@ static int valid_image_layout(rn_vk *vk, int format, uint32_t w, uint32_t h, uin
     if (d > max_extent) max_extent = d;
     return rn_vk_format_texel_bytes(format) && w && h && d && levels && levels <= 32 && (max_extent >> (levels - 1)) &&
         rn_vk_supports_sample_count(vk, samples) && valid_view_layers(vk, type, layers) &&
+        (image_storage_type(type) != VK_IMAGE_TYPE_1D || (h == 1 && samples == 1)) &&
         (type == VK_IMAGE_VIEW_TYPE_3D ? samples == 1 && image_aspect(format) == VK_IMAGE_ASPECT_COLOR_BIT : d == 1) &&
         (!cube_view(type) || (w == h && samples == 1)) && (samples == 1 || levels == 1);
 }
@@ -1145,7 +1160,7 @@ rn_vk_image *rn_vk_image_view_range(rn_vk *vk, rn_vk_image *image, int format, c
         layer >= image->layers || layers > image->layers - layer || !valid_view_layers(vk, type, layers)) return NULL;
     rn_vk_image *root = image->base ? image->base : image;
     if (rn_vk_format_texel_bytes(format) != root->texel || image_aspect(format) != root->aspect ||
-        ((root->viewType == VK_IMAGE_VIEW_TYPE_3D) != (type == VK_IMAGE_VIEW_TYPE_3D)) ||
+        image_storage_type(root->viewType) != image_storage_type(type) ||
         (cube_view(type) && !cube_view(root->viewType)) ||
         (root->aspect != VK_IMAGE_ASPECT_COLOR_BIT && (format != root->format || swizzle))) return NULL;
     VkFormatProperties fp;
@@ -1865,15 +1880,6 @@ void rn_vk_render_destroy(rn_vk *vk, rn_vk_render *r) {
     free(r);
 }
 
-// vkCmdClearColorImage works in the format of the image, not of the view the pass uses: for a view whose red-blue order differs from the image's (BGRA8 over RGBA8) the two colour
-// components are swapped here so that the clear colour means what the view says. (sRGB views over UNORM images, or the reverse, are not corrected.)
-static void clear_value(const rn_vk_image *im, const float c[4], VkClearColorValue *out) {
-    memcpy(out->float32, c, sizeof(out->float32));
-    if (!im->base) return;
-    const int vb = im->fmt == VK_FORMAT_B8G8R8A8_UNORM || im->fmt == VK_FORMAT_B8G8R8A8_SRGB, rb = im->base->fmt == VK_FORMAT_B8G8R8A8_UNORM || im->base->fmt == VK_FORMAT_B8G8R8A8_SRGB;
-    if (vb != rb) { out->float32[0] = c[2]; out->float32[2] = c[0]; }
-}
-
 struct rn_vk_render_batch {
     rn_vk *vk;
     VkCommandBuffer cb;
@@ -2200,18 +2206,54 @@ int rn_vk_generate_mipmaps(rn_vk *vk, rn_vk_image *image) {
     return rn_vk_render_batch_finish(batch) == 0;
 }
 
+// A transfer clear converts in the backing image's format. A render pass
+// converts in the attachment view's format, including its channel order and sRGB.
+static int prepare_view_clears(rn_vk *vk, const rn_vk_target *targets, unsigned nt) {
+    for (unsigned i = 0; i < nt; i++) {
+        rn_vk_image *im = targets[i].image;
+        if (!targets[i].clear || !im->base || im->fmt == im->base->fmt || im->clearPass) continue;
+        const rn_vk_render desc = {.nt = 1, .fmts = {im->fmt}, .samples = im->samples};
+        VkRenderPass pass = create_render_pass(vk, &desc, 1);
+        if (!pass) { vk_err(vk, "could not create the clear pass for attachment view %u", i); return 0; }
+        VkFramebufferCreateInfo info = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+            .renderPass = pass, .attachmentCount = 1, .pAttachments = &im->view,
+            .width = im->w, .height = im->h, .layers = im->layers};
+        VkFramebuffer framebuffer;
+        if (vk->CreateFramebuffer(vk->dev, &info, NULL, &framebuffer) != VK_SUCCESS) {
+            vk->DestroyRenderPass(vk->dev, pass, NULL);
+            vk_err(vk, "could not create the clear framebuffer for attachment view %u", i);
+            return 0;
+        }
+        im->clearFramebuffer = framebuffer;
+        im->clearPass = pass;
+    }
+    return 1;
+}
+
 static void clear_attachments(rn_vk *vk, VkCommandBuffer cb, const rn_vk_target *targets, unsigned nt, const rn_vk_depth_target *depth) {
     int clears = depth && (depth->clear_depth || depth->clear_stencil);
     for (unsigned i = 0; i < nt; i++) clears |= targets[i].clear != 0;
     if (!clears) return;
-    VkMemoryBarrier tt = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
-    vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &tt, 0, NULL, 0, NULL);
+    VkMemoryBarrier before = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
+    vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 1, &before, 0, NULL, 0, NULL);
     for (unsigned i = 0; i < nt; i++) {
         if (!targets[i].clear) continue;
-        VkClearColorValue cc;
-        clear_value(targets[i].image, targets[i].color, &cc);
-        VkImageSubresourceRange rg = image_range(targets[i].image);
-        vk->CmdClearColorImage(cb, targets[i].image->img, VK_IMAGE_LAYOUT_GENERAL, &cc, 1, &rg);
+        const rn_vk_image *im = targets[i].image;
+        VkClearValue clear;
+        memcpy(clear.color.float32, targets[i].color, sizeof(clear.color.float32));
+        if (im->clearPass) {
+            VkRenderPassBeginInfo info = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                .renderPass = im->clearPass, .framebuffer = im->clearFramebuffer,
+                .renderArea = {{0, 0}, {im->w, im->h}}, .clearValueCount = 1, .pClearValues = &clear};
+            vk->CmdBeginRenderPass(cb, &info, VK_SUBPASS_CONTENTS_INLINE);
+            vk->CmdEndRenderPass(cb);
+        } else {
+            VkImageSubresourceRange rg = image_range(im);
+            vk->CmdClearColorImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &clear.color, 1, &rg);
+        }
     }
     if (depth && (depth->clear_depth || depth->clear_stencil)) {
         VkImageAspectFlags aspect = (depth->clear_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (depth->clear_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
@@ -2250,11 +2292,13 @@ static int clear_targets(rn_vk_render_batch *batch, const rn_vk_target *targets,
         else if (!targets[i].discard) out[nout++] = targets[i].image;
     }
     if (depth) { in[nin++] = depth->image; if (!depth->discard) out[nout++] = depth->image; }
-    if (!batch_prepare_render_images(batch, in, nin, out, nout)) return 2;
+    if (!prepare_view_clears(vk, targets, nt) || !batch_prepare_render_images(batch, in, nin, out, nout)) return 2;
     clear_attachments(vk, cb, targets, nt, depth);
-    VkMemoryBarrier fromClear = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+    VkMemoryBarrier fromClear = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
         .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
-    vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &fromClear, 0, NULL, 0, NULL);
+    vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &fromClear, 0, NULL, 0, NULL);
     resolve_attachments(vk, cb, targets, nt);
     batch->count++;
     return 0;
@@ -2379,16 +2423,17 @@ int rn_vk_render_pass_attachments(rn_vk_render_batch *batch, const rn_vk_target 
     if (depth) views[nt] = depth->image->view;
     VkFramebufferCreateInfo fbi = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = p0->rp, .attachmentCount = nt + (depth != NULL), .pAttachments = views, .width = W, .height = H, .layers = layers};
     if (vk->CreateFramebuffer(vk->dev, &fbi, NULL, &fb) != VK_SUCCESS) goto done;
-    if (!batch_prepare_render_images(batch, in, nin, out, nout)) goto done;
     VkRenderPass beginPass = p0->rp;
     VkClearValue clear;
     if (nt == 1 && !depth && targets[0].clear && !p0->n_in && !samples_target(&draws[0], targets, nt)) {
         if (!p0->clearColorPass) p0->clearColorPass = create_render_pass(vk, p0, 1);
         if (p0->clearColorPass) {
             beginPass = p0->clearColorPass;
-            clear_value(targets[0].image, targets[0].color, &clear.color);
+            memcpy(clear.color.float32, targets[0].color, sizeof(clear.color.float32));
         }
     }
+    if (beginPass == p0->rp && !prepare_view_clears(vk, targets, nt)) goto done;
+    if (!batch_prepare_render_images(batch, in, nin, out, nout)) goto done;
     if (beginPass == p0->rp) clear_attachments(vk, cb, targets, nt, depth);
     VkMemoryBarrier toGfx = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT |

@@ -1,0 +1,216 @@
+#include "rn_vk.h"
+#include "vk_draw_spv.h"
+#include "rn_mtl_color_spv.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static unsigned reference_channel(double linear, int srgb) {
+    linear = fmax(0, fmin(1, linear));
+    if (srgb)
+        linear = linear <= 0.0031308 ? 12.92 * linear : 1.055 * pow(linear, 1.0 / 2.4) - 0.055;
+    return (unsigned)lround(255.0 * linear);
+}
+
+static int render(rn_vk *vk, rn_vk_image *image, rn_vk_image *depth, rn_vk_render *pipe, const float color[4]) {
+    rn_vk_render_batch *batch = rn_vk_render_batch_begin(vk);
+    if (!batch) return 0;
+    rn_vk_target target = {.image = image, .clear = 1, .color = {color[0], color[1], color[2], color[3]}};
+    rn_vk_depth_target ds = {.image = depth, .clear_depth = 1, .depth = 1};
+    rn_vk_draw draw = {.pipe = pipe, .vertex_count = 3, .instance_count = 1,
+        .has_scissor = 1, .scissor = {0, 6, 2, 2}};
+    int result = rn_vk_render_pass_attachments(batch, &target, 1, depth ? &ds : NULL, pipe ? &draw : NULL, pipe != NULL);
+    if (result) {
+        fprintf(stderr, "render encoding failed (%d)\n", result);
+        rn_vk_render_batch_abort(batch);
+        return 0;
+    }
+    result = rn_vk_render_batch_finish(batch);
+    if (result) fprintf(stderr, "render submission failed (%d)\n", result);
+    return result == 0;
+}
+
+static int check_formats(rn_vk *vk, int storage, int format, int bgra, int srgb, const char *name) {
+    static const float colors[][4] = {
+        {1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1},
+        {0, 0, 0, 1}, {0.003f, 0.003f, 0.003f, 1}, {0.018f, 0.018f, 0.018f, 1},
+        {0.18f, 0.18f, 0.18f, 1}, {0.5f, 0.5f, 0.5f, 1}, {1, 1, 1, 1},
+        {0.12f, 0.30f, 0.70f, 0.40f},
+    };
+    rn_vk_image *root = rn_vk_image_create(vk, storage, 8, 8);
+    rn_vk_image *image = root && storage != format ?
+        rn_vk_image_view_range(vk, root, format, NULL, 0, 1, 0, 1, RN_IMAGE_2D) : root;
+    rn_vk_image *depth = rn_vk_image_create(vk, RN_VK_DEPTH32, 8, 8);
+    rn_vk_render_desc desc = {.vs = (const uint32_t *)draw_vert_spv, .vs_bytes = sizeof(draw_vert_spv),
+        .fs = (const uint32_t *)draw_frag_spv, .fs_bytes = sizeof(draw_frag_spv),
+        .ntargets = 1, .target_formats = {format}, .topology = 3, .blend = {{.write_mask = 15}}};
+    rn_vk_render *draw = rn_vk_render_create(vk, &desc);
+    desc.depth_stencil_format = RN_VK_DEPTH32;
+    desc.depth.depth_compare = 7; // VK_COMPARE_OP_ALWAYS
+    rn_vk_render *draw_depth = rn_vk_render_create(vk, &desc);
+    int ok = root && image && depth && draw && draw_depth;
+    if (!ok) fprintf(stderr, "%s could not create rendering resources\n", name);
+    unsigned mismatches = 0;
+    for (unsigned mode = 0; ok && mode < 3; mode++) {
+        static const char *paths[] = {"clear-only", "clear+draw", "clear+draw+depth"};
+        unsigned bad = 0;
+        for (unsigned i = 0; i < sizeof(colors) / sizeof(*colors); i++) {
+            if (!render(vk, image, mode == 2 ? depth : NULL, mode == 1 ? draw : mode == 2 ? draw_depth : NULL, colors[i])) {
+                bad++;
+                break;
+            }
+            const uint8_t *pixels = rn_vk_image_staging(root);
+            const uint8_t *actual = pixels + 63 * 4;
+            unsigned expected[4] = {reference_channel(colors[i][bgra ? 2 : 0], srgb),
+                reference_channel(colors[i][1], srgb), reference_channel(colors[i][bgra ? 0 : 2], srgb),
+                reference_channel(colors[i][3], 0)};
+            if (i == 6 || i == 9)
+                printf("%s %s sample=%u target=%u,%u,%u,%u cpu=%u,%u,%u,%u\n", name, paths[mode], i,
+                    actual[0], actual[1], actual[2], actual[3], expected[0], expected[1], expected[2], expected[3]);
+            for (unsigned px = 0; px < 64; px++) {
+                const unsigned red[4] = {bgra ? 0 : 255, 0, bgra ? 255 : 0, 255};
+                const unsigned *want = mode && px % 8 < 2 && px / 8 >= 6 ? red : expected;
+                for (unsigned c = 0; c < 4; c++) {
+                    if (abs((int)pixels[px * 4 + c] - (int)want[c]) <= 1) continue;
+                    bad++;
+                    break;
+                }
+            }
+        }
+        printf("%s %s mismatched pixels=%u\n", name, paths[mode], bad);
+        mismatches += bad;
+    }
+    if (draw_depth) rn_vk_render_destroy(vk, draw_depth);
+    if (draw) rn_vk_render_destroy(vk, draw);
+    if (depth) rn_vk_image_destroy(vk, depth);
+    if (image && image != root) rn_vk_image_destroy(vk, image);
+    if (root) rn_vk_image_destroy(vk, root);
+    return ok && !mismatches;
+}
+
+enum { WIDTH = 16, HEIGHT = 6 };
+typedef struct { float offsets[4], matrix[4], overlay[4]; } shader_params;
+
+static const uint8_t video_samples[][3] = {
+    {16, 128, 128}, {235, 128, 128}, {81, 90, 240}, {145, 54, 34},
+    {41, 240, 110}, {128, 128, 128}, {120, 100, 172}, {180, 202, 100},
+};
+
+static int render_fixture(rn_vk *vk, rn_vk_image *dst, rn_vk_render *pipe, const rn_vk_arg args[3], const float clear[4]) {
+    rn_vk_render_batch *batch = rn_vk_render_batch_begin(vk);
+    if (!batch) return 0;
+    const rn_vk_target target = {.image = dst, .clear = 1, .color = {clear[0], clear[1], clear[2], clear[3]}};
+    // Enlarge the fixture triangle so it covers the entire target.
+    const rn_vk_draw draw = {.pipe = pipe, .fargs = args, .vertex_count = 3, .instance_count = 1,
+        .has_viewport = 1, .viewport = {0, -3 * HEIGHT, 4 * WIDTH, 4 * HEIGHT, 0, 1}};
+    const int rc = rn_vk_render_pass(batch, &target, 1, &draw, 1);
+    if (rc) {
+        fprintf(stderr, "fixture render pass failed (%d)\n", rc);
+        rn_vk_render_batch_abort(batch);
+        return 0;
+    }
+    return rn_vk_render_batch_finish(batch) == 0;
+}
+
+static unsigned pixel_errors(const uint8_t *bgra, const unsigned rgba[4], int tolerance) {
+    return abs((int)bgra[2] - (int)rgba[0]) > tolerance || abs((int)bgra[1] - (int)rgba[1]) > tolerance ||
+        abs((int)bgra[0] - (int)rgba[2]) > tolerance || abs((int)bgra[3] - (int)rgba[3]) > tolerance;
+}
+
+static int check_conversion_and_blend(rn_vk *vk) {
+    rn_vk_image *luma = rn_vk_image_create(vk, RN_VK_R8, WIDTH, HEIGHT);
+    rn_vk_image *chroma = rn_vk_image_create(vk, RN_VK_RG8, WIDTH / 2, HEIGHT / 2);
+    rn_vk_image *video = rn_vk_image_create(vk, RN_VK_BGRA8, WIDTH, HEIGHT);
+    rn_vk_image *composite = rn_vk_image_create(vk, RN_VK_BGRA8_SRGB, WIDTH, HEIGHT);
+    rn_vk_buffer *params = rn_vk_buffer_create(vk, sizeof(shader_params));
+    static const rn_vk_binding bindings[] = {
+        {.binding = 0, .kind = RN_VK_SAMPLED_IMAGE}, {.binding = 1, .kind = RN_VK_SAMPLED_IMAGE},
+        {.binding = 2, .kind = RN_VK_BUFFER},
+    };
+    rn_vk_render_desc desc = {.vs = (const uint32_t *)draw_vert_spv, .vs_bytes = sizeof(draw_vert_spv),
+        .fs = (const uint32_t *)rn_mtl_color_frag_spv, .fs_bytes = sizeof(rn_mtl_color_frag_spv),
+        .fbinds = bindings, .nfbind = 3, .ntargets = 1, .target_formats = {RN_VK_BGRA8}, .topology = 3,
+        .blend = {{.write_mask = 15}}};
+    rn_vk_render *convert = rn_vk_render_create(vk, &desc);
+    desc.target_formats[0] = RN_VK_BGRA8_SRGB;
+    desc.blend[0] = (rn_vk_blend){.enabled = 1, .src_rgb = 1, .dst_rgb = 7, .src_a = 1, .dst_a = 7, .write_mask = 15};
+    rn_vk_render *blend = rn_vk_render_create(vk, &desc);
+    int ok = luma && chroma && video && composite && params && convert && blend;
+    if (!ok) fprintf(stderr, "could not create conversion/blend fixture resources\n");
+    else {
+        uint8_t *yp = rn_vk_image_staging(luma), *uv = rn_vk_image_staging(chroma);
+        for (unsigned y = 0; y < HEIGHT; y++) {
+            for (unsigned x = 0; x < WIDTH; x++) yp[y * WIDTH + x] = video_samples[(x / 2 + y / 2) % 8][0];
+        }
+        for (unsigned y = 0; y < HEIGHT / 2; y++) {
+            for (unsigned x = 0; x < WIDTH / 2; x++) memcpy(uv + y * WIDTH + x * 2, video_samples[(x + y) % 8] + 1, 2);
+        }
+        rn_vk_image_host_wrote(luma);
+        rn_vk_image_host_wrote(chroma);
+        const rn_vk_arg args[] = {{.image = luma}, {.image = chroma}, {.buffer = params}};
+        shader_params *p = rn_vk_buffer_contents(params);
+        static const struct { const char *name; double kr, kb; } matrices[] = {
+            {"BT.601", 0.299, 0.114}, {"BT.709", 0.2126, 0.0722}, {"BT.2020 NCL", 0.2627, 0.0593},
+        };
+        for (unsigned m = 0; m < sizeof(matrices) / sizeof(*matrices); m++) {
+            const double kr = matrices[m].kr, kb = matrices[m].kb, kg = 1.0 - kr - kb;
+            for (unsigned full = 0; full < 2; full++) {
+                const double bias = full ? 0 : 16, yr = full ? 255 : 219, cr = full ? 255 : 224;
+                *p = (shader_params){.offsets = {bias, 128, 1.0 / yr, 1.0 / cr},
+                    .matrix = {2 * (1 - kr), -2 * kb * (1 - kb) / kg, -2 * kr * (1 - kr) / kg, 2 * (1 - kb)}};
+                const int drawn = render_fixture(vk, video, convert, args, (const float[4]){0, 0, 0, 0});
+                unsigned errors = 0;
+                const uint8_t *px = rn_vk_image_staging(video);
+                if (drawn) for (unsigned i = 0; i < WIDTH * HEIGHT; i++) {
+                    const uint8_t *sample = video_samples[(i % WIDTH / 2 + i / WIDTH / 2) % 8];
+                    const double y = (sample[0] - bias) / yr;
+                    const double red = y + (sample[2] - 128) / cr * (2 - 2 * kr);
+                    const double blue = y + (sample[1] - 128) / cr * (2 - 2 * kb);
+                    const double green = (y - kr * red - kb * blue) / kg;
+                    const unsigned expected[] = {reference_channel(red, 0), reference_channel(green, 0),
+                        reference_channel(blue, 0), 255};
+                    errors += pixel_errors(px + i * 4, expected, 1);
+                }
+                printf("%s %s NV12 matrix conversion: rendered=%d mismatched pixels=%u\n",
+                    matrices[m].name, full ? "full" : "limited", drawn, errors);
+                ok &= drawn && !errors;
+            }
+        }
+        const float bg[] = {0.07f, 0.3f, 0.45f, 0.75f};
+        *p = (shader_params){.overlay = {0.32f, 0.04f, 0.17f, 0.4f}};
+        const int drawn = render_fixture(vk, composite, blend, args, bg);
+        unsigned errors = 0, expected[4];
+        for (unsigned c = 0; c < 4; c++) expected[c] = reference_channel(p->overlay[c] + bg[c] * 0.6, c != 3);
+        if (drawn) {
+            const uint8_t *px = rn_vk_image_staging(composite);
+            for (unsigned i = 0; i < WIDTH * HEIGHT; i++) errors += pixel_errors(px + i * 4, expected, 1);
+            printf("premultiplied source-over sRGB target BGRA=%u,%u,%u,%u cpu=%u,%u,%u,%u mismatched pixels=%u\n",
+                px[0], px[1], px[2], px[3], expected[2], expected[1], expected[0], expected[3], errors);
+        }
+        ok &= drawn && !errors;
+    }
+    if (blend) rn_vk_render_destroy(vk, blend);
+    if (convert) rn_vk_render_destroy(vk, convert);
+    if (params) rn_vk_buffer_destroy(vk, params);
+    rn_vk_image_destroy(vk, composite);
+    rn_vk_image_destroy(vk, video);
+    rn_vk_image_destroy(vk, chroma);
+    rn_vk_image_destroy(vk, luma);
+    return ok;
+}
+
+int main(int argc, char **argv) {
+    char error[256];
+    rn_vk *vk = rn_vk_open(argc > 1 ? argv[1] : NULL, error, sizeof(error));
+    if (!vk) { fprintf(stderr, "%s\n", error); return 1; }
+    int ok = check_formats(vk, RN_VK_RGBA8, RN_VK_RGBA8, 0, 0, "RGBA UNORM");
+    ok &= check_formats(vk, RN_VK_BGRA8, RN_VK_BGRA8, 1, 0, "BGRA UNORM");
+    ok &= check_formats(vk, RN_VK_BGRA8_SRGB, RN_VK_BGRA8_SRGB, 1, 1, "BGRA sRGB");
+    ok &= check_formats(vk, RN_VK_RGBA8, RN_VK_RGBA8_SRGB, 0, 1, "RGBA sRGB view of RGBA UNORM");
+    ok &= check_formats(vk, RN_VK_BGRA8_SRGB, RN_VK_BGRA8, 1, 0, "BGRA UNORM view of BGRA sRGB");
+    ok &= check_formats(vk, RN_VK_RGBA8, RN_VK_BGRA8_SRGB, 1, 1, "BGRA sRGB view of RGBA UNORM");
+    ok &= check_conversion_and_blend(vk);
+    rn_vk_close(vk);
+    return !ok;
+}

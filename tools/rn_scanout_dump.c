@@ -29,7 +29,7 @@ static int mapSurface(io_connect_t c, uint32_t surface, void **cpu, uint64_t *by
     if (IOConnectMapMemory64(c, out.handle, mach_task_self(), &addr, &len, kIOMapAnywhere) != KERN_SUCCESS)
         return -1;
     *cpu = (void *)(uintptr_t)addr;
-    *bytes = out.size;
+    *bytes = len < out.size ? len : out.size;
     return 0;
 }
 
@@ -62,19 +62,18 @@ static int writeBmp(const char *path, const uint8_t *pixels, uint32_t width, uin
     fwrite(header, 1, sizeof header, f);
     uint8_t *row = calloc(1, stride);
     if (!row) { fclose(f); return -1; }
+    int ok = !ferror(f);
     for (int32_t y = (int32_t)height - 1; y >= 0; y--) {
         const uint8_t *src = pixels + (size_t)y * pitch;
         for (uint32_t x = 0; x < width; x++) {
-            const uint32_t px = *(const uint32_t *)(src + (size_t)x * 4);
-            row[x * 3 + 0] = (uint8_t)(px >> 16);       // B
-            row[x * 3 + 1] = (uint8_t)(px >> 8);        // G
-            row[x * 3 + 2] = (uint8_t)(px);             // R
+            // Little-endian XRGB8888 and the BMP row both store B, G, R.
+            memcpy(row + x * 3, src + x * 4, 3);
         }
-        fwrite(row, 1, stride, f);
+        if (fwrite(row, 1, stride, f) != stride) { ok = 0; break; }
     }
     free(row);
-    fclose(f);
-    return 0;
+    if (fclose(f)) ok = 0;
+    return ok ? 0 : -1;
 }
 
 int main(int argc, char **argv) {
@@ -101,14 +100,22 @@ int main(int argc, char **argv) {
     }
     printf("display surface: %ux%u, pitch %u bytes, %u surfaces\n", info.fb_width, info.fb_height, info.fb_pitch, info.fb_surfaces);
 
+    int failed = 0;
     for (uint32_t i = 0; i < (info.fb_surfaces ? info.fb_surfaces : 1); i++) {
         void *cpu = NULL;
         uint64_t bytes = 0;
-        if (mapSurface(c, i, &cpu, &bytes)) { fprintf(stderr, "cannot map surface %u\n", i); continue; }
+        if (mapSurface(c, i, &cpu, &bytes) || bytes < (uint64_t)info.fb_pitch * info.fb_height ||
+            info.fb_pitch < (uint64_t)info.fb_width * 4) {
+            fprintf(stderr, "cannot map all pixels of surface %u\n", i);
+            failed = 1;
+            continue;
+        }
         char path[512];
         snprintf(path, sizeof path, "%s-%u.bmp", prefix, i);
-        const int ok = writeBmp(path, (const uint8_t *)cpu, info.fb_width, info.fb_height, info.fb_pitch);
+        const int ok = writeBmp(path, cpu, info.fb_width, info.fb_height, info.fb_pitch) == 0;
         printf("surface %u: %llu bytes -> %s (%s)\n", i, (unsigned long long)bytes, path, ok ? "written" : "failed");
+        failed |= !ok;
     }
-    return 0;
+    IOServiceClose(c);
+    return failed;
 }

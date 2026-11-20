@@ -311,7 +311,7 @@ static int rn_vk_format_of(MTLPixelFormat pf) {
     id<MTLDevice> dev;
     MTLPixelFormat pf;
     NSUInteger w, h, d;                              // d: depth of a 3D texture, else 1
-    MTLTextureType ttype;                            // the type asked for; a 1D texture is a one-row image, a 1D array one row per slice (CoreDisplay's gamma tables are R32Float 1D arrays)
+    MTLTextureType ttype;
     NSUInteger alen;                                 // Number of elements. A cube contributes six faces.
     NSUInteger samples;
     NSUInteger levels;
@@ -345,7 +345,11 @@ static int rn_vk_format_of(MTLPixelFormat pf) {
 @end
 
 static BOOL rn_texture_array_type(MTLTextureType type) {
-    return type == MTLTextureType2DArray || type == MTLTextureType2DMultisampleArray;
+    return type == MTLTextureType1DArray || type == MTLTextureType2DArray || type == MTLTextureType2DMultisampleArray;
+}
+
+static BOOL rn_texture_1d_type(MTLTextureType type) {
+    return type == MTLTextureType1D || type == MTLTextureType1DArray;
 }
 
 static BOOL rn_texture_cube_type(MTLTextureType type) {
@@ -358,6 +362,8 @@ static NSUInteger rn_texture_slice_count(id<MTLTexture> texture) {
 
 static rn_vk_image_type rn_image_type(MTLTextureType type) {
     switch (type) {
+    case MTLTextureType1D: return RN_IMAGE_1D;
+    case MTLTextureType1DArray: return RN_IMAGE_1D_ARRAY;
     case MTLTextureType2DArray: case MTLTextureType2DMultisampleArray: return RN_IMAGE_2D_ARRAY;
     case MTLTextureType3D: return RN_IMAGE_3D;
     case MTLTextureTypeCube: return RN_IMAGE_CUBE;
@@ -374,19 +380,18 @@ typedef struct {
 static BOOL rn_texture_layout(MTLTextureDescriptor *desc, RNTextureLayout *layout) {
     const MTLTextureType type = desc.textureType;
     const BOOL is3d = type == MTLTextureType3D;
-    const BOOL rowArray = type == MTLTextureType1DArray;
+    const BOOL oneDimensional = rn_texture_1d_type(type);
     const BOOL array = rn_texture_array_type(type) || type == MTLTextureTypeCubeArray;
     const BOOL cube = rn_texture_cube_type(type);
     const BOOL multisample = type == MTLTextureType2DMultisample || type == MTLTextureType2DMultisampleArray;
     const NSUInteger elements = desc.arrayLength;
-    if ((!array && !cube && !is3d && !rowArray && !multisample && type != MTLTextureType2D && type != MTLTextureType1D) ||
-        !elements || elements > (cube ? UINT32_MAX / 6 : UINT32_MAX) || (!array && !rowArray && elements != 1) ||
+    if ((!array && !cube && !is3d && !oneDimensional && !multisample && type != MTLTextureType2D) ||
+        !elements || elements > (cube ? UINT32_MAX / 6 : UINT32_MAX) || (!array && elements != 1) ||
         (multisample != (desc.sampleCount > 1)) || !desc.sampleCount || desc.sampleCount > UINT32_MAX ||
         desc.width > UINT32_MAX || desc.height > UINT32_MAX || desc.depth > UINT32_MAX ||
-        (!is3d && desc.depth != 1) || !desc.mipmapLevelCount || desc.mipmapLevelCount > 32 ||
-        (rowArray && desc.mipmapLevelCount != 1)) return NO;
+        (!is3d && desc.depth != 1) || !desc.mipmapLevelCount || desc.mipmapLevelCount > 32) return NO;
     *layout = (RNTextureLayout){(uint32_t)desc.width,
-        (uint32_t)(rowArray ? elements : type == MTLTextureType1D ? 1 : desc.height),
+        (uint32_t)(oneDimensional ? 1 : desc.height),
         (uint32_t)desc.depth, (uint32_t)(cube ? elements * 6 : array ? elements : 1),
         (uint32_t)desc.sampleCount, (uint32_t)desc.mipmapLevelCount, rn_image_type(type)};
     return YES;
@@ -673,7 +678,8 @@ static void rn_trace_surface_export(IOSurfaceRef surface, NSUInteger plane, cons
     return [self viewWithPixelFormat:newPf type:ttype levels:NSMakeRange(0, levels) slices:NSMakeRange(0, slices) swizzle:sw];
 }
 - (RedNaviMTLTexture *)viewWithPixelFormat:(MTLPixelFormat)newPf type:(MTLTextureType)type levels:(NSRange)mips slices:(NSRange)slices swizzle:(const MTLTextureSwizzleChannels *)sw {
-    if ((type != ttype && type != MTLTextureType2D && type != MTLTextureType2DMultisample && !rn_texture_array_type(type) && !rn_texture_cube_type(type)) ||
+    if ((type != ttype && type != MTLTextureType1D && type != MTLTextureType2D && type != MTLTextureType2DMultisample && !rn_texture_array_type(type) && !rn_texture_cube_type(type)) ||
+        rn_texture_1d_type(type) != rn_texture_1d_type(ttype) ||
         ((type == MTLTextureType3D) != (ttype == MTLTextureType3D)) ||
         ((type == MTLTextureType2DMultisample || type == MTLTextureType2DMultisampleArray) != (samples > 1)) ||
         mips.location >= levels || mips.length > levels - mips.location || !mips.length || !slices.length) return nil;
@@ -695,7 +701,7 @@ static void rn_trace_surface_export(IOSurfaceRef surface, NSUInteger plane, cons
     RedNaviMTLTexture *t = [[RedNaviMTLTexture alloc] init];
     t->img = v; t->dev = dev; t->pf = newPf;
     t->w = MAX(1, w >> mips.location); t->h = MAX(1, h >> mips.location); t->d = MAX(1, d >> mips.location);
-    t->ttype = type; t->alen = rn_texture_cube_type(type) ? slices.length / 6 : type == MTLTextureType1DArray ? alen : slices.length; t->levels = mips.length;
+    t->ttype = type; t->alen = rn_texture_cube_type(type) ? slices.length / 6 : slices.length; t->levels = mips.length;
     t->samples = samples; t->texel = texel; t->usage_ = usage_;
     t->parent = self;
     t->relativeLevel = mips.location;
@@ -722,7 +728,7 @@ static void rn_trace_surface_export(IOSurfaceRef surface, NSUInteger plane, cons
 - (MTLTextureType)textureType { return ttype; }
 - (MTLPixelFormat)pixelFormat { return pf; }
 - (NSUInteger)width { return w; }
-- (NSUInteger)height { return (alen && (ttype == MTLTextureType1D || ttype == MTLTextureType1DArray)) ? 1 : h; }
+- (NSUInteger)height { return h; }
 - (NSUInteger)depth { return d; }
 - (NSUInteger)mipmapLevelCount { return levels; }
 - (NSUInteger)sampleCount { return samples; }
@@ -738,11 +744,10 @@ static void rn_trace_surface_export(IOSurfaceRef surface, NSUInteger plane, cons
     if ([self isAliasable] || level >= levels || slice >= (rn_texture_cube_type(ttype) ? 6 * alen : alen)) return NULL;
     if (!rn_vk_image_sync_to_host(rn_vk_shared(), img)) return NULL;
     uint32_t dims[3];
-    BOOL rows = ttype == MTLTextureType1DArray;
-    uint8_t *storage = rn_vk_image_subresource(img, (uint32_t)level, rows ? 0 : (uint32_t)slice, dims);
+    void *storage = rn_vk_image_subresource(img, (uint32_t)level, (uint32_t)slice, dims);
     if (!storage) return NULL;
-    *extent = MTLSizeMake(dims[0], rows ? 1 : dims[1], dims[2]);
-    return rows ? storage + slice * dims[0] * texel : storage;
+    *extent = MTLSizeMake(dims[0], dims[1], dims[2]);
+    return storage;
 }
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi {
     if (![self syncFromSurface]) return;
@@ -2314,8 +2319,9 @@ static RedNaviMTLTexture *rn_attachment_view(id<MTLTexture> texture, NSUInteger 
     if (![texture isKindOfClass:[RedNaviMTLTexture class]] || plane || texture.textureType == MTLTextureType3D ||
         texture.textureType == MTLTextureType1DArray) return nil;
     RedNaviMTLTexture *source = (RedNaviMTLTexture *)texture;
-    if (!level && !slice && layers == 1 && source->levels == 1 && rn_image_type(source->ttype) == RN_IMAGE_2D) return source;
-    const MTLTextureType type = layers > 1
+    if (!level && !slice && layers == 1 && source->levels == 1 &&
+        (rn_image_type(source->ttype) == RN_IMAGE_2D || source->ttype == MTLTextureType1D)) return source;
+    const MTLTextureType type = source->ttype == MTLTextureType1D ? MTLTextureType1D : layers > 1
         ? (source->samples > 1 ? MTLTextureType2DMultisampleArray : MTLTextureType2DArray)
         : (source->samples > 1 ? MTLTextureType2DMultisample : MTLTextureType2D);
     return [source viewWithPixelFormat:source->pf type:type levels:NSMakeRange(level, 1) slices:NSMakeRange(slice, layers) swizzle:NULL];

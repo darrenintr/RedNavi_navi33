@@ -1,0 +1,125 @@
+Host: AMD Radeon RX 7600, macOS 15.8.2 (24H232), x86_64
+Baseline driver source: a8544b1, before this patch
+Matched RADV ICD SHA-256: a996126debbe402a85b64f388a41acd75b8ea24fd2f93a3112e12dbd100cb6f4
+
+Shared H.264 file SHA-256: 3b803c05e4339728b82321aea87ed953f0482bd8bb230e3b32a23a20f6725e99
+Decoder metadata and independently sampled NV12 luma
+duration 46.4
+size (640.0, 360.0) fps 30.0
+    CVImageBufferColorPrimaries = "ITU_R_709_2";
+    CVImageBufferTransferFunction = "ITU_R_709_2";
+    CVImageBufferYCbCrMatrix = "ITU_R_709_2";
+    FullRangeVideo = 0;
+pts=3.700  Y<=24 214067/230400  low Y plus near-neutral UV 213279/230400
+pts=12.967  Y<=24 191879/230400  low Y plus near-neutral UV 188841/230400
+pts=22.267  Y<=24 216034/230400  low Y plus near-neutral UV 215555/230400
+pts=31.532  Y<=24 215247/230400  low Y plus near-neutral UV 212791/230400
+pts=40.800  Y<=24 220980/230400  low Y plus near-neutral UV 220453/230400
+
+Vulkan render target baseline, test exit 1
+RGBA sRGB view of RGBA UNORM clear-only mismatched pixels=320
+RGBA sRGB view of RGBA UNORM clear+draw+depth mismatched pixels=300
+BGRA UNORM view of BGRA sRGB clear-only mismatched pixels=320
+BGRA UNORM view of BGRA sRGB clear+draw+depth mismatched pixels=300
+BGRA sRGB view of RGBA UNORM clear-only sample=6 target=46,46,46,255 cpu=118,118,118,255
+BGRA sRGB view of RGBA UNORM clear-only sample=9 target=178,76,31,102 cpu=218,149,97,102
+BGRA sRGB view of RGBA UNORM clear-only mismatched pixels=320
+BGRA sRGB view of RGBA UNORM clear+draw sample=6 target=118,118,118,255 cpu=118,118,118,255
+BGRA sRGB view of RGBA UNORM clear+draw sample=9 target=97,149,218,102 cpu=218,149,97,102
+BGRA sRGB view of RGBA UNORM clear+draw mismatched pixels=180
+BGRA sRGB view of RGBA UNORM clear+draw+depth sample=6 target=46,46,46,255 cpu=118,118,118,255
+BGRA sRGB view of RGBA UNORM clear+draw+depth sample=9 target=178,76,31,102 cpu=218,149,97,102
+BGRA sRGB view of RGBA UNORM clear+draw+depth mismatched pixels=300
+
+Vulkan render target after patch
+RGBA sRGB view of RGBA UNORM clear-only sample=6 target=118,118,118,255 cpu=118,118,118,255
+RGBA sRGB view of RGBA UNORM clear-only sample=9 target=97,149,218,102 cpu=97,149,218,102
+RGBA sRGB view of RGBA UNORM clear-only mismatched pixels=0
+RGBA sRGB view of RGBA UNORM clear+draw sample=6 target=118,118,118,255 cpu=118,118,118,255
+RGBA sRGB view of RGBA UNORM clear+draw sample=9 target=97,149,218,102 cpu=97,149,218,102
+RGBA sRGB view of RGBA UNORM clear+draw mismatched pixels=0
+RGBA sRGB view of RGBA UNORM clear+draw+depth sample=6 target=118,118,118,255 cpu=118,118,118,255
+RGBA sRGB view of RGBA UNORM clear+draw+depth sample=9 target=97,149,218,102 cpu=97,149,218,102
+RGBA sRGB view of RGBA UNORM clear+draw+depth mismatched pixels=0
+BGRA sRGB view of RGBA UNORM clear-only sample=6 target=118,118,118,255 cpu=118,118,118,255
+BGRA sRGB view of RGBA UNORM clear-only sample=9 target=218,149,97,102 cpu=218,149,97,102
+BGRA sRGB view of RGBA UNORM clear-only mismatched pixels=0
+BGRA sRGB view of RGBA UNORM clear+draw sample=6 target=118,118,118,255 cpu=118,118,118,255
+BGRA sRGB view of RGBA UNORM clear+draw sample=9 target=218,149,97,102 cpu=218,149,97,102
+BGRA sRGB view of RGBA UNORM clear+draw mismatched pixels=0
+BGRA sRGB view of RGBA UNORM clear+draw+depth sample=6 target=118,118,118,255 cpu=118,118,118,255
+BGRA sRGB view of RGBA UNORM clear+draw+depth sample=9 target=218,149,97,102 cpu=218,149,97,102
+BGRA sRGB view of RGBA UNORM clear+draw+depth mismatched pixels=0
+BT.601 limited NV12 matrix conversion: rendered=1 mismatched pixels=0
+BT.601 full NV12 matrix conversion: rendered=1 mismatched pixels=0
+BT.709 limited NV12 matrix conversion: rendered=1 mismatched pixels=0
+BT.709 full NV12 matrix conversion: rendered=1 mismatched pixels=0
+BT.2020 NCL limited NV12 matrix conversion: rendered=1 mismatched pixels=0
+BT.2020 NCL full NV12 matrix conversion: rendered=1 mismatched pixels=0
+premultiplied source-over sRGB target BGRA=177,129,162,217 cpu=177,129,162,217 mismatched pixels=0
+Metal sRGB view clear -> IOSurface BGRA=218,149,97,102 cpu=218,149,97,102 mismatched pixels=0
+
+Metal IOSurface clear baseline, test exit 1
+rn_surface stage=export pid=14601 mono_ns=1386312324000 surface=52 plane=0 staging=661f4cb2,661f4cb2,661f4cb2,661f4cb2 iosurface=661f4cb2,661f4cb2,661f4cb2,661f4cb2
+Metal sRGB view clear -> IOSurface BGRA=178,76,31,102 cpu=218,149,97,102 mismatched pixels=32
+
+Metal IOSurface clear after patch, test exit 0
+rn_surface stage=export pid=14606 mono_ns=1387015982000 surface=21 plane=0 staging=666195da,666195da,666195da,666195da iosurface=666195da,666195da,666195da,666195da
+Metal sRGB view clear -> IOSurface BGRA=218,149,97,102 cpu=218,149,97,102 mismatched pixels=0
+fixture 420v frame=0 plane=0 34x12 offset=4096 pitches=256/256/256 mismatch source=0 staging=0 export=0 padding=0
+fixture 420v frame=0 plane=1 17x6 offset=8192 pitches=256/256/256 mismatch source=0 staging=0 export=0 padding=0
+fixture 420v frame=1 plane=0 34x12 offset=4096 pitches=256/256/256 mismatch source=0 staging=0 export=0 padding=0
+fixture 420v frame=1 plane=1 17x6 offset=8192 pitches=256/256/256 mismatch source=0 staging=0 export=0 padding=0
+fixture 420f frame=0 plane=0 34x12 offset=4096 pitches=256/256/256 mismatch source=0 staging=0 export=0 padding=0
+fixture 420f frame=0 plane=1 17x6 offset=8192 pitches=256/256/256 mismatch source=0 staging=0 export=0 padding=0
+fixture 420f frame=1 plane=0 34x12 offset=4096 pitches=256/256/256 mismatch source=0 staging=0 export=0 padding=0
+fixture 420f frame=1 plane=1 17x6 offset=8192 pitches=256/256/256 mismatch source=0 staging=0 export=0 padding=0
+decoded frame pts=0.000 matrix=ITU_R_709_2 transfer=ITU_R_709_2 primaries=ITU_R_709_2
+decoded 420v frame=0 plane=0 640x360 offset=32 pitches=640/768/768 mismatch source=0 staging=0 export=0 padding=0
+decoded 420v frame=0 plane=1 320x180 offset=230432 pitches=640/768/768 mismatch source=0 staging=0 export=0 padding=0
+
+Standalone AVPlayerLayer under the already installed WindowServer
+onscreen=true playback-seconds=2.455507645 ready=true
+onscreen=true playback-seconds=5.458839329 ready=true
+onscreen=true playback-seconds=8.464999877 ready=true
+onscreen=true playback-seconds=11.469423939 ready=true
+onscreen=true playback-seconds=14.459562277 ready=true
+onscreen=true playback-seconds=17.459991614 ready=true
+onscreen=true playback-seconds=20.460763137 ready=true
+onscreen=true playback-seconds=23.458799818 ready=true
+
+Settled live desktop chart in DCN VRAM slot 1, RGB samples
+live-chart-repeat-dcn-1.bmp near_black=55685/2073600
+300 255,0,0 | 0,255,0 | 0,0,255 | 0,255,255 | 255,0,255 | 255,255,0 | 255,255,255 | 0,0,0
+418 0,0,0 | 36,36,36 | 73,73,73 | 109,109,109 | 146,146,146 | 182,182,182 | 219,219,219 | 255,255,255
+484 102,26,77 | 120,44,95 | 138,62,113 | 156,80,131 | 146,146,146 | 182,182,182 | 219,219,219 | 255,255,255
+Coordinates: x = 120 + 80*i, top-origin y = 300 (bars), 418 (ramp), 484 (ramp with source-over).
+Expected rows: primary/secondary colors plus black and white, rounded 255*i/7 gray levels.
+Y=484: for i<4, 50 percent encoded RGB (204,51,153) over the same gray ramp.
+
+Offscreen CARenderer before/after image diff
+changed pixels 6, bounds (24,144)–(118,228), max channel delta 1
+(160,30) [255, 128, 0, 255] -> [255, 128, 0, 255]
+(160,60) [0, 0, 255, 255] -> [0, 0, 255, 255]
+(160,100) [34, 38, 95, 255] -> [34, 38, 95, 255]
+(160,112) [34, 38, 95, 255] -> [34, 38, 95, 255]
+(35,28) [30, 33, 83, 255] -> [30, 33, 83, 255]
+(35,70) [27, 31, 76, 255] -> [27, 31, 76, 255]
+(60,185) [211, 69, 71, 255] -> [211, 69, 71, 255]
+
+Regression exit statuses
+test-metal-color-final 0
+host-tests 0
+regress-blit 0
+regress-formats 0
+regress-attachments 0
+compositor-after 0
+
+WindowServer process remained PID 967
+
+Deterministic 640×256 limited-range BT.709 NV12 bars encoded as H.264 and played in AVPlayerLayer
+Static inputs: 60 frames, 5 fps. On-screen playback ready and advanced to 12 seconds.
+Independent decoded reference converted to sRGB with CoreGraphics. Sample centers x = 40 + 80*i, y = 36 and 154.
+Scanout chart origin x = 80, y = 264. Four samples differed by one code value, twelve matched exactly.
+reference decoder RGB [[255, 1, 0], [0, 255, 1], [1, 0, 255], [0, 255, 253], [255, 0, 254], [254, 255, 0], [255, 255, 255], [0, 0, 0], [0, 0, 0], [40, 40, 40], [83, 83, 83], [120, 120, 120], [157, 157, 157], [190, 190, 190], [224, 224, 224], [255, 255, 255]]
+video-bars-dcn-1.bmp [[255, 0, 0], [0, 255, 1], [1, 0, 255], [0, 255, 253], [255, 0, 254], [254, 255, 0], [255, 255, 255], [0, 0, 0], [0, 0, 0], [40, 40, 40], [83, 83, 83], [121, 121, 121], [156, 156, 156], [190, 190, 190], [223, 223, 223], [255, 255, 255]] max channel differences [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 0]
