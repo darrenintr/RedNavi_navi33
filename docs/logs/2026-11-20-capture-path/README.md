@@ -140,6 +140,32 @@ second and the display engine has been making 28.8 flips a second since.
 Note that `launchctl unsetenv` does not reach a process that is already running: the environment of a process is
 fixed when it is started. The variable has to be cleared before the window server starts.
 
+## The recording works, the still capture does not
+
+The user recorded the screen from the interface on 2026-11-20 at 22:18 (Cmd+Shift+5, the whole screen, five seconds);
+the file is on the desktop. A frame of it, taken with `tools/rn_video_frame.swift`, is the whole desktop: the window
+of the agent, the Dock with its icons, the menu bar with the clock (11月20日 週五 下午10:18) and the status items on
+the right.
+
+| Path | Result |
+| --- | --- |
+| the recording (the stream of the window server, ScreenCaptureKit) | the live desktop: the window, the Dock, the clock |
+| the still capture (`screencapture`) | the frozen picture: the wallpaper and the menu bar of the frontmost application, without the clock |
+
+The two pictures differ by 38.4 code values on average, and 87.5 % of the pixels differ.
+
+So the composed picture of the window server is reachable, and the window server draws it into the surface of the
+display as it should. What is broken is the path of the still capture alone, and that is the path that goes through
+the virtual framebuffer of CoreDisplay (`Setting offline display 0x00000000 main in CGXConstructVirtualFramebuffer`
+in the log of the window server, the same path `docs/M6_DISPLAY_ACCEL.md` names). The virtual framebuffer is filled
+by the display pipe of CoreDisplay, and that pipe does not run on this card: its fallback says it has no surface
+("Can't run fallback without surface").
+
+That is the narrow statement of the defect: **the still capture reads a surface that nothing updates, because the
+present that would update it never happens.** The driver presents its own slot to the display engine instead of
+letting the display pipe of CoreDisplay run, and the surface the still capture reads stays with the picture of the
+first frame.
+
 ## What is not settled
 
 - Which CoreDisplay object the capture reads exactly: the front buffer of the online display or the virtual
@@ -183,6 +209,7 @@ swiftc -O tools/rn_capture_probe.swift -o build/rn_capture_probe
 ./build/rn_capture_probe --out /tmp/rn-cap-cmp --compare /tmp/rn-cap-a.png /tmp/rn-cap-b.png
 ```
 
-The scanout slots come from `tools/rn_scanout_dump.c`, and the pattern that says which buffer the capture
-reads comes from `tools/rn_surface_tag.c`; the program needs the permission to record the screen, and the
-ScreenCaptureKit part of the report needs it to be given to the tool itself.
+The scanout slots come from `tools/rn_scanout_dump.c`, the pattern that says which buffer the capture
+reads comes from `tools/rn_surface_tag.c`, and the frame of a recording comes from `tools/rn_video_frame.swift`;
+the program needs the permission to record the screen, and the ScreenCaptureKit part of the report needs it to be
+given to the tool itself.
