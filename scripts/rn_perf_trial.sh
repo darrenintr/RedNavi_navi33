@@ -1,0 +1,62 @@
+#!/bin/sh
+# The live trial of the performance work: the new plug-in on the desktop of the card, with no automatic
+# rollback and no reboot of the machine.
+#
+#   sudo sh scripts/rn_perf_trial.sh
+#
+# The steps, in this order, because each one needs the one before it:
+#
+#   1. the built plug-in is put into /Library/GPUBundles (the old one is kept in /Library/RedNavi/Backups);
+#   2. the preflight of the Metal path runs for this boot and this bundle (it is the gate of the trial);
+#   3. the direct scanout gate of a stale trial is taken away;
+#   4. the display test starts with the recovery of the operator: the window server is started again with the
+#      switches of CoreDisplay on, and nothing rolls back and nothing reboots the machine.
+#
+# The window server is killed in step 4, so the user logs in again. The desktop of the card comes up after the
+# login, and the trial is left armed (the watchdog of the GPU desktop stays out of the way of a trial that is
+# armed).
+#
+# The way back, if the desktop of the card does not come up: a deliberate reboot of the machine. The boot
+# daemon of the GPU desktop stays out of the way because the off gate is there.
+set -eu
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+BUNDLE=$HERE/build/Release/RedNaviMTLDriver.bundle
+READY=$HERE/build/Release/metal-preflight/ready
+OFF=/Users/Shared/rednavi-off
+DIRECT=/Users/Shared/rednavi-dcn-direct
+STATE_FILE=/Users/Shared/rednavi-gpu-desktop-state
+
+[ "$(id -u)" = 0 ] || { echo 'run with sudo' >&2; exit 1; }
+[ -d "$BUNDLE" ] || { echo "the bundle is not built: $BUNDLE" >&2; exit 1; }
+
+echo '== 1. the plug-in is put in place =='
+sh "$HERE/scripts/rn_stage_mtl_bundle.sh" "$BUNDLE"
+
+echo '== 2. the preflight of the Metal path =='
+rm -f "$READY"
+su -s /bin/sh "$SUDO_USER" -c "cd '$HERE' && sh scripts/rn_metal_preflight.sh build/Release" | tail -20
+[ -f "$READY" ] || { echo 'the preflight did not pass: the trial is not started.' >&2; exit 1; }
+echo "the preflight passed: $READY"
+
+echo '== 3. the gate of a stale trial is taken away =='
+if [ -e "$DIRECT" ]; then
+    trial=$(cat "$DIRECT" 2>/dev/null || true)
+    echo "the direct scanout gate names $trial"
+    rm -f "$DIRECT"
+fi
+[ -e "$OFF" ] && echo 'the off gate is there: the trial moves it away'
+
+echo '== 4. the display test starts =='
+# The recovery is manual: the watcher of the trial rolls nothing back and reboots nothing. The watchdog of the
+# GPU desktop stays out of the way of an armed trial.
+state=$(sh "$HERE/scripts/rn_test_display.sh" start-direct "$READY" manual | tee /tmp/rn-perf-trial.txt | sed -n 's/^Test state: //p' | tail -1)
+[ -n "$state" ] || { echo 'the display test did not start.' >&2; exit 1; }
+echo "$state" > "$STATE_FILE"
+
+echo
+echo 'The window server is started again: log in again.'
+echo 'Then, in this session:'
+echo "  sh scripts/rn_gpu_desktop.sh accept $state"
+echo 'and the measurement of the desktop:'
+echo '  sh scripts/rn_desktop_trace.sh 30 /private/tmp/rednavi-pipeline.log'
+echo 'The way back, if the desktop of the card does not come up: a deliberate reboot of the machine.'
