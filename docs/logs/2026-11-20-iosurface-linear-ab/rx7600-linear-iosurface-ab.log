@@ -1,0 +1,166 @@
+RX 7600 / macOS 15.8.2 (24H232) / x86_64
+Base revision a8544b1f38f7bf76aec6d5f69493dad85ef89f23
+A = tiled Vulkan image and staging buffer. B = mapped linear Vulkan image.
+Both used the same offscreen plug-in, RADV ICD, AIR text cache, and Vulkan shader translations.
+
+=== Program SHA-256 ===
+0eb859f126ba084ce235dbdefa827b4eedb49606f42928452d23c438213a394c  linear/RedNaviMTLDriver.bundle/Contents/MacOS/RedNaviMTLDriver
+a996126debbe402a85b64f388a41acd75b8ea24fd2f93a3112e12dbd100cb6f4  linear/RedNaviMTLDriver.bundle/Contents/Resources/vk/libvulkan_radeon.dylib
+3e4ff0a31e20e2857c4f868ff7bd928b01c4203503541410cfcde664cae0f2dc  aligned.2ur2oa/renderer
+a9f00319de50a25952c18b27ecd15030b89ed8c52b32e0f57effe3d3dd645fd8  paced.wWMA6w/renderer
+7748278965ff9b513cf13f233fe98c390ed6b46cb383e2e6289a7c361acc671e  pixels.kSxUAL/renderer
+
+=== Original unaligned pairs, common measurement intervals only ===
+test/process       frames    phase-valid   missed 8.33ms     p95 frame    p50 queue    p95 queue   p95 notify   p50 GPU
+pair-A1-bg                  357          346   78 (21.8%)       11.068        0.198        5.219        1.008        1.880
+pair-A1-fg                  359          352   72 (20.1%)       11.553        0.022        5.268        0.971        1.884
+  common interval: 2.588s
+pair-A2-bg                  358          352   69 (19.3%)       11.527        0.024        5.405        0.997        1.905
+pair-A2-fg                  358          354   80 (22.3%)       11.726        0.068        5.475        1.002        1.900
+  common interval: 2.569s
+pair-B1-bg                  349          340   52 (14.9%)       10.789        0.106        5.380        0.951        1.906
+pair-B1-fg                  350          345   51 (14.6%)       10.698        0.064        5.339        0.995        1.907
+  common interval: 2.124s
+pair-B2 bg no common interval
+pair-B2 fg no common interval
+  common interval: -1.875s
+A pooled                   1432         1404  299 (20.9%)       11.519        0.030        5.344        0.998        1.896
+B pooled                    699          685  103 (14.7%)       10.774        0.076        5.361        0.987        1.907
+
+=== Synchronized free-running pairs, common measurement intervals only ===
+test/process       frames    phase-valid   missed 8.33ms     p95 frame    p50 queue    p95 queue   p95 notify   p50 GPU
+A1-bg                       717          699  220 (30.7%)       11.033        0.875        4.981        1.002        1.967
+A1-fg                       719          705  208 (28.9%)       11.387        0.414        5.115        1.006        1.968
+  common interval: 5.531s
+A2-bg                       719          705  193 (26.8%)       10.980        0.629        4.974        0.978        1.967
+A2-fg                       709          694  212 (29.9%)       11.013        0.739        4.829        0.992        1.966
+  common interval: 5.510s
+A3-bg                       716          700  203 (28.4%)       10.659        0.531        4.891        1.000        1.966
+A3-fg                       719          702  219 (30.5%)       11.065        0.596        4.998        0.993        1.966
+  common interval: 5.555s
+B1-bg                       720          703  111 (15.4%)       10.932        0.579        5.339        0.996        1.959
+B1-fg                       717          704  105 (14.6%)       11.000        0.588        5.385        0.992        1.959
+  common interval: 4.880s
+B2-bg                       717          709  114 (15.9%)       11.133        0.549        5.442        1.005        1.959
+B2-fg                       719          711  101 (14.0%)       10.738        0.593        5.038        0.975        1.959
+  common interval: 4.906s
+B3-bg                       720          701   98 (13.6%)       10.831        0.584        5.207        0.997        1.959
+B3-fg                       716          707  108 (15.1%)       10.993        0.411        5.237        0.990        1.958
+  common interval: 4.775s
+A pooled                   4299         4205 1255 (29.2%)       10.980        0.627        4.976        0.999        1.967
+B pooled                   4309         4235  637 (14.8%)       10.952        0.552        5.295        0.993        1.959
+
+=== Synchronized 120 Hz paced pairs, common measurement intervals only ===
+test/process       frames    phase-valid   missed 8.33ms     p95 frame    p50 queue    p95 queue   p95 notify   p50 GPU
+A1-bg                       540          520  143 (26.5%)       11.389        0.336        4.258        0.978        1.967
+A1-fg                       537          518  144 (26.8%)       11.912        0.052        4.856        0.939        1.967
+  common interval: 4.635s
+A2-bg                       539          520  157 (29.1%)       11.720        0.018        4.830        0.992        1.970
+A2-fg                       539          512  155 (28.8%)       10.931        0.496        4.269        0.976        1.967
+  common interval: 4.494s
+B1-bg                       539          530   61 (11.3%)       10.708        0.077        5.370        0.970        1.959
+B1-fg                       539          532   94 (17.4%)       10.330        0.029        4.777        0.966        1.958
+  common interval: 4.491s
+B2-bg                       539          530    34 (6.3%)        8.621        0.192        2.466        0.987        1.959
+B2-fg                       539          536   86 (16.0%)       10.416        0.021        4.891        0.970        1.959
+  common interval: 4.494s
+A pooled                   2155         2070  599 (27.8%)       11.512        0.133        4.662        0.976        1.968
+B pooled                   2156         2128  275 (12.8%)       10.281        0.028        4.752        0.975        1.959
+
+=== Absolute deadline misses at 120 Hz ===
+A1-bg deadline misses 247/540 (45.7%)
+A1-fg deadline misses 238/540 (44.1%)
+A2-bg deadline misses 295/540 (54.6%)
+A2-fg deadline misses 296/540 (54.8%)
+B1-bg deadline misses 88/540 (16.3%)
+B1-fg deadline misses 125/540 (23.1%)
+B2-bg deadline misses 40/540 (7.4%)
+B2-fg deadline misses 112/540 (20.7%)
+A pooled deadline misses 1076/2160 (49.8%)
+B pooled deadline misses 365/2160 (16.9%)
+
+=== Renderer results across measured runs ===
+aligned
+A1-bg.log  1080p offscreen IOSurface: 720 measured, 0 invalid (including warmup), 130.20 fps, mean 7.68 ms, p50 7.48 ms, p95 10.86 ms, p99 12.74 ms, max 14.09 ms, over 60/100 fps budget 0/77, over 120 fps budget 219
+A1-fg.log  1080p offscreen IOSurface: 720 measured, 0 invalid (including warmup), 130.53 fps, mean 7.66 ms, p50 7.40 ms, p95 11.32 ms, p99 13.07 ms, max 13.92 ms, over 60/100 fps budget 0/75, over 120 fps budget 208
+A2-bg.log  1080p offscreen IOSurface: 720 measured, 0 invalid (including warmup), 130.90 fps, mean 7.64 ms, p50 7.45 ms, p95 10.90 ms, p99 13.06 ms, max 13.83 ms, over 60/100 fps budget 0/62, over 120 fps budget 192
+A2-fg.log  1080p offscreen IOSurface: 720 measured, 0 invalid (including warmup), 129.43 fps, mean 7.73 ms, p50 7.55 ms, p95 10.96 ms, p99 12.67 ms, max 13.33 ms, over 60/100 fps budget 0/78, over 120 fps budget 212
+A3-bg.log  1080p offscreen IOSurface: 720 measured, 0 invalid (including warmup), 129.38 fps, mean 7.73 ms, p50 7.53 ms, p95 10.66 ms, p99 12.77 ms, max 13.30 ms, over 60/100 fps budget 0/75, over 120 fps budget 205
+A3-fg.log  1080p offscreen IOSurface: 720 measured, 0 invalid (including warmup), 129.82 fps, mean 7.70 ms, p50 7.57 ms, p95 11.05 ms, p99 12.71 ms, max 13.59 ms, over 60/100 fps budget 0/70, over 120 fps budget 220
+B1-bg.log  1080p offscreen IOSurface: 720 measured, 0 invalid (including warmup), 147.83 fps, mean 6.76 ms, p50 6.37 ms, p95 10.93 ms, p99 12.08 ms, max 12.90 ms, over 60/100 fps budget 0/73, over 120 fps budget 111
+B1-fg.log  1080p offscreen IOSurface: 720 measured, 0 invalid (including warmup), 147.56 fps, mean 6.78 ms, p50 6.42 ms, p95 10.96 ms, p99 12.03 ms, max 12.80 ms, over 60/100 fps budget 0/69, over 120 fps budget 105
+B2-bg.log  1080p offscreen IOSurface: 720 measured, 0 invalid (including warmup), 146.48 fps, mean 6.83 ms, p50 6.47 ms, p95 11.12 ms, p99 12.21 ms, max 13.62 ms, over 60/100 fps budget 0/72, over 120 fps budget 114
+B2-fg.log  1080p offscreen IOSurface: 720 measured, 0 invalid (including warmup), 146.99 fps, mean 6.80 ms, p50 6.52 ms, p95 10.73 ms, p99 12.01 ms, max 12.84 ms, over 60/100 fps budget 0/67, over 120 fps budget 101
+B3-bg.log  1080p offscreen IOSurface: 720 measured, 0 invalid (including warmup), 151.03 fps, mean 6.62 ms, p50 6.29 ms, p95 10.83 ms, p99 12.24 ms, max 17.24 ms, over 60/100 fps budget 1/66, over 120 fps budget 98
+B3-fg.log  1080p offscreen IOSurface: 720 measured, 0 invalid (including warmup), 150.65 fps, mean 6.64 ms, p50 6.29 ms, p95 10.94 ms, p99 11.80 ms, max 13.41 ms, over 60/100 fps budget 0/67, over 120 fps budget 108
+paced
+A1-bg.log  1080p offscreen IOSurface: 540 measured, 0 invalid (including warmup), 130.83 fps, mean 7.64 ms, p50 7.21 ms, p95 11.39 ms, p99 13.58 ms, max 54.88 ms, over 60/100 fps budget 4/60, over 120 fps budget 143
+A1-fg.log  1080p offscreen IOSurface: 540 measured, 0 invalid (including warmup), 131.59 fps, mean 7.60 ms, p50 7.24 ms, p95 11.82 ms, p99 12.90 ms, max 72.50 ms, over 60/100 fps budget 4/64, over 120 fps budget 145
+A2-bg.log  1080p offscreen IOSurface: 540 measured, 0 invalid (including warmup), 130.51 fps, mean 7.66 ms, p50 7.32 ms, p95 11.72 ms, p99 12.92 ms, max 14.16 ms, over 60/100 fps budget 0/68, over 120 fps budget 157
+A2-fg.log  1080p offscreen IOSurface: 540 measured, 0 invalid (including warmup), 129.94 fps, mean 7.70 ms, p50 7.44 ms, p95 10.89 ms, p99 12.60 ms, max 14.15 ms, over 60/100 fps budget 0/49, over 120 fps budget 155
+B1-bg.log  1080p offscreen IOSurface: 540 measured, 0 invalid (including warmup), 156.52 fps, mean 6.39 ms, p50 6.20 ms, p95 10.67 ms, p99 12.09 ms, max 13.01 ms, over 60/100 fps budget 0/34, over 120 fps budget 61
+B1-fg.log  1080p offscreen IOSurface: 540 measured, 0 invalid (including warmup), 152.50 fps, mean 6.56 ms, p50 6.26 ms, p95 10.30 ms, p99 11.12 ms, max 12.02 ms, over 60/100 fps budget 0/38, over 120 fps budget 94
+B2-bg.log  1080p offscreen IOSurface: 540 measured, 0 invalid (including warmup), 166.19 fps, mean 6.02 ms, p50 6.01 ms, p95 8.52 ms, p99 9.87 ms, max 12.32 ms, over 60/100 fps budget 0/4, over 120 fps budget 34
+B2-fg.log  1080p offscreen IOSurface: 540 measured, 0 invalid (including warmup), 165.85 fps, mean 6.03 ms, p50 5.72 ms, p95 10.42 ms, p99 11.23 ms, max 11.98 ms, over 60/100 fps budget 0/60, over 120 fps budget 86
+
+=== Final image digest counts ===
+initial
+496efafbdd222b085048429bb07f150c49b891c7a678b509ba8ef9b0d6cd0ed6 1
+edbc249723c50eb6a2bb91c46ac939f269c0fa8d77d52fdb3a0e32b5722ee7e6 13
+aligned
+8cc981c6d2289ba03c6efd77a0b7be10d193adf7fb4ad446a8465d03e60f0c38 12
+paced
+ea630d74dae62793480fcb82f8f9944d1ba5c1567efe6ecb9a679f99cb14bad3 8
+pixels
+340155cbbb6a0e61290b73a9096300099c0c4e38d4862f423d8eb5b7ddca75ac 3
+c3b48c0872338e999e8ed8303b0047a18d6fec30b9ce63107eaf1206b05973af 1
+e3d19d1996e065a5988c2d3f330a3780edbe4686e232e99d3559eb9de0ac038c 2
+
+=== Standard-scene full BGRA hashes ===
+92 hashes per side, zero differences
+
+=== Dense-scene repeat and cross-layout comparisons ===
+
+=== dense A vs A2 ===
+changed pixels 10991, bounds (123,75)–(1750,287), max channel delta 69
+(160,30) [216, 36, 11, 255] -> [216, 36, 11, 255]
+(160,60) [216, 36, 11, 255] -> [216, 36, 11, 255]
+(160,100) [248, 112, 2, 255] -> [237, 86, 5, 255]
+(160,112) [248, 112, 2, 255] -> [237, 86, 5, 255]
+(35,28) [216, 36, 11, 255] -> [216, 36, 11, 255]
+(35,70) [216, 36, 11, 255] -> [216, 36, 11, 255]
+(60,185) [216, 36, 11, 255] -> [216, 36, 11, 255]
+Frame hash mismatches       92/92
+
+=== dense B vs B2 ===
+changed pixels 0, bounds (1920,1080)–(-1,-1), max channel delta 0
+(160,30) [216, 36, 11, 255] -> [216, 36, 11, 255]
+(160,60) [216, 36, 11, 255] -> [216, 36, 11, 255]
+(160,100) [237, 86, 5, 255] -> [237, 86, 5, 255]
+(160,112) [237, 86, 5, 255] -> [237, 86, 5, 255]
+(35,28) [216, 36, 11, 255] -> [216, 36, 11, 255]
+(35,70) [216, 36, 11, 255] -> [216, 36, 11, 255]
+(60,185) [216, 36, 11, 255] -> [216, 36, 11, 255]
+Frame hash mismatches        0/92
+
+=== dense A vs B ===
+changed pixels 10991, bounds (123,75)–(1750,287), max channel delta 69
+(160,30) [216, 36, 11, 255] -> [216, 36, 11, 255]
+(160,60) [216, 36, 11, 255] -> [216, 36, 11, 255]
+(160,100) [248, 112, 2, 255] -> [237, 86, 5, 255]
+(160,112) [248, 112, 2, 255] -> [237, 86, 5, 255]
+(35,28) [216, 36, 11, 255] -> [216, 36, 11, 255]
+(35,70) [216, 36, 11, 255] -> [216, 36, 11, 255]
+(60,185) [216, 36, 11, 255] -> [216, 36, 11, 255]
+Frame hash mismatches       92/92
+
+=== dense A2 vs B2 ===
+changed pixels 0, bounds (1920,1080)–(-1,-1), max channel delta 0
+(160,30) [216, 36, 11, 255] -> [216, 36, 11, 255]
+(160,60) [216, 36, 11, 255] -> [216, 36, 11, 255]
+(160,100) [237, 86, 5, 255] -> [237, 86, 5, 255]
+(160,112) [237, 86, 5, 255] -> [237, 86, 5, 255]
+(35,28) [216, 36, 11, 255] -> [216, 36, 11, 255]
+(35,70) [216, 36, 11, 255] -> [216, 36, 11, 255]
+(60,185) [216, 36, 11, 255] -> [216, 36, 11, 255]
+Frame hash mismatches        0/92
