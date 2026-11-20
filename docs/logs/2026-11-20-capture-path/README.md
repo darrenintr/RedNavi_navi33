@@ -65,12 +65,90 @@ the calling process (`checkEntitlementForToken:272 error copying entitlment from
 be the permission of the calling process rather than a defect of the path. **Not verified**: the recording made by
 the user from the interface, which runs under another process with its own permission.
 
+## The capture is a fixed picture, and it is none of the buffers of the driver
+
+Measured on 2026-11-20 after the reboot of 20:57 and after the restart of the window server at 21:49:34
+(pid 17957, Metal compositor, `rednavi-accel2-display-ready` Yes, `rednavi-dcn-direct-capable` Yes).
+
+The still capture was taken on three window servers, one of them across a reboot of the machine:
+
+| When | mean luma | histogram (16 buckets) |
+| --- | --- | --- |
+| 20:26, before the reboot | 104.1 | the same picture: wallpaper and menu bar, no window, no Dock |
+| 21:27, after the reboot | 104.1 | 0,0,0,0,2,45,27,12,5,2,1,1,0,0,0,0 |
+| 21:50, after the restart of the window server | 104.1 | 0,0,0,0,2,45,27,12,5,2,1,1,0,0,0,0 |
+
+The two captures that can be compared pixel by pixel (21:27 and 21:50) are **the same picture**: mean distance 0.0
+code values, 0.0 % of the pixels differ. A live picture cannot be the same across a reboot of the machine and a
+restart of the window server. The capture returns a **stored picture**, drawn once when the display came up.
+
+The picture holds the wallpaper and the menu bar of the frontmost application, and nothing else: no window, no
+Dock, and no clock or status item on the right of the menu bar.
+
+### The capture reads no buffer of the driver
+
+`tools/rn_surface_tag.c` writes a pattern into one of the scanout slots of the card, through the same mapping
+the user client hands out, so it is the memory the display engine reads:
+
+```sh
+clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -framework IOKit tools/rn_surface_tag.c -o build/rn_surface_tag
+./build/rn_surface_tag 0 0 300 256 256     # 256 by 256 of magenta and green at (0, 300) of surface 0
+/usr/sbin/screencapture -x /tmp/rn-cap-tag.png
+```
+
+Surface 0 is the surface the display engine scans out (`createScanoutBo`, `liveSurface.off`) and the buffer the
+accelerator copies the composed picture into when it does not use the direct scanout (`fb-scanout-phys`).
+
+* The capture did not change at all: mean distance 0.0 against the capture of 21:50, the same picture as before.
+* The pattern was still there when the slot was dumped again: nothing writes that buffer after the takeover. The
+  slot holds black and the mouse pointer.
+
+So the capture path reads neither the front buffer of the card nor the slot the display engine reads. It reads a
+surface of the system that only the present path fills.
+
+### What the log of the window server says
+
+```
+21:49:35.338 IOFBSetDisplayModeAndDepth: Mode has dimensions 1920x1080
+21:49:36.014 [com.apple.CoreDisplay:default] [WARN] - Can't run fallback without surface
+21:49:36.014 [com.apple.CoreDisplay:default] [WARN] - Can't run fallback without surface
+21:49:37.222 Display: 0x5b81c5c0 woke on GPU: AMD
+```
+
+The mode is right now (the mode validation that stopped the presentment path in the handoff is past). The fallback
+of the display pipe could not run, because it had no surface yet: the display surfaces are only created afterwards
+(the plug-in makes the first texture over surface 1 at 21:49:36.875).
+
+The window server composes into a pool of display-sized surfaces that rotates: 1, 2, 3, 4, 5, 7, 8, 12 (all
+1920x1080, BGRA, 7680 bytes a row), with the menu bar strips (1920x24) and the windows (1232x1047) apart. The
+capture is none of them: it is the picture of the first frame.
+
+### The desktop was slow because of the logging of the plug-in, not because of the card
+
+The window server of 21:15 wrote 1.5 MB a second into `/tmp/rednavi-metal-0.log`:
+
+```
+REWRITTEN: draw #71280's vertex data (buffer 0x60000329f6c0 offset 2016) changed before draw #92154 was encoded
+```
+
+The diagnostic that produced those lines is switched by `RN_LOG_REWRITE`, and it keeps a snapshot of the vertex
+data of every draw to compare it with the later ones: the comparison is against the whole history, so it gets
+slower as the history grows. The variable was cleared in the launchd domain, and the window server was restarted
+at 21:49:34 (it was started at 21:15 with the variable set). The rate went from 1.5 MB a second to 1.4 KB a
+second and the display engine has been making 28.8 flips a second since.
+
+Note that `launchctl unsetenv` does not reach a process that is already running: the environment of a process is
+fixed when it is started. The variable has to be cleared before the window server starts.
+
 ## What is not settled
 
 - Which CoreDisplay object the capture reads exactly: the front buffer of the online display or the virtual
   framebuffer that CoreDisplay builds offline. The trace of `docs/M6_DISPLAY_ACCEL.md` mentions both, and the
-  difference decides where the fix has to go.
-- Whether the present of IOPresentment is tried at all on this path and what it answers.
+  difference decides where the fix has to go. It is not a buffer of the driver: the tagging of the scanout slots
+  changed nothing in the capture.
+- Whether the present of IOPresentment is tried at all on this path and what it answers. The fallback of the
+  display pipe says it could not run without a surface, and the mode is right now, so the next step is to let the
+  family drive the present (`rednavi_accel2_submit`) and to see whether the capture follows.
 - Whether the picture has to reach the front buffer by a present (`IOPresentment`) or by making the IOSurface of
   the display live in VRAM, so that the display engine reads it and the capture reads the same memory. The second
   is the fix the README lists as not done (the zero-copy sharing of the IOSurface) and it also removes the copy of
@@ -105,5 +183,6 @@ swiftc -O tools/rn_capture_probe.swift -o build/rn_capture_probe
 ./build/rn_capture_probe --out /tmp/rn-cap-cmp --compare /tmp/rn-cap-a.png /tmp/rn-cap-b.png
 ```
 
-The scanout slots come from `tools/rn_scanout_dump.c`; the program needs the permission to record the screen, and
-the ScreenCaptureKit part of the report needs it to be given to the tool itself.
+The scanout slots come from `tools/rn_scanout_dump.c`, and the pattern that says which buffer the capture
+reads comes from `tools/rn_surface_tag.c`; the program needs the permission to record the screen, and the
+ScreenCaptureKit part of the report needs it to be given to the tool itself.
