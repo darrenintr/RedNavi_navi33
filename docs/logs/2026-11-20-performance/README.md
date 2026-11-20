@@ -73,6 +73,16 @@ surface without advancing its seed is not seen by the import, and the fast
 path would leave a stale frame on the screen. The audit counts that case, the
 sample keeps it counted, and the surface it happens on is compared again.
 
+The surfaces the plug-in writes itself are the ones that break the rule, and
+the log says so by name:
+
+    seed audit: the content of surface 177 (1920x1080) moved without the seed: this surface is compared again
+
+A surface the plug-in wrote is not compared at all on its next import: the
+writeback takes the host copy of the image out of the mirror, and the import
+copies the whole surface in. That is the cold mirror path, and it is the price
+of a surface that moves without a seed.
+
 ## The watchdog of the GPU desktop and the hard reset of 2026-11-20
 
 At 20:56:59 the watchdog of the GPU desktop rolled the desktop back to the
