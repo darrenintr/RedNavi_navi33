@@ -143,10 +143,12 @@ static int load(const char *dir, char *err, size_t errlen) {
     return rc;
 }
 
-// Record the costly system compositor variants during a direct-display
-// trial so they can be prewarmed outside WindowServer on the next run.
+// Record the specializations of the compositor: the constants it asks for, and the ones it leaves out.
+// The numbers of the constants are the indexes of the function, so the gaps between them are the constants that
+// the caller did not give: a translator that cannot live with an undefined initializer produces a shader that
+// reads a zero where the caller meant something else.
 static void log_compositor_specialization(const char *entry, const rn_air_const *consts, unsigned count) {
-    if (!count || (strcmp(entry, "fixed_frag_lpf_cpf") && strcmp(entry, "fixed_vert_lpf_gen"))) return;
+    if (!count) return;
     if (!getenv("RN_AIR_LOG_SPECIALIZATIONS") &&
         (strcmp(getprogname(), "WindowServer") || access("/Users/Shared/rednavi-dcn-direct", F_OK) != 0)) return;
     char values[4096];
@@ -173,7 +175,7 @@ static void log_compositor_specialization(const char *entry, const rn_air_const 
     values[used] = '\0';
     static atomic_uint logged;
     const unsigned id = atomic_fetch_add_explicit(&logged, 1, memory_order_relaxed);
-    if (id >= 64) return;
+    if (id >= 512) return;
     const unsigned chunk_size = 700;  // rn_log and unified logging use bounded message buffers
     if (used <= chunk_size) {
         rn_log("compositor AIR specialization %s %s", entry, values);
@@ -564,6 +566,9 @@ static int translate_stage_fc(const char *dir, int stage, const void *bitcode, s
         consts = adjusted;
         nconsts = adjusted_count;
     }
+    // The constants are recorded before the cache is looked at: a specialization that comes from the cache is
+    // a specialization that is used, and the ones the cache was filled with are the ones that matter.
+    log_compositor_specialization(entry, requested_consts, requested_count);
     const char *cdir = cache_dir();
     const int use_memory_cache = !getenv("RN_AIR_NO_CACHE") && !getenv("RN_AIR_NO_MEMORY_CACHE");
     uint64_t key = 0;
@@ -589,7 +594,6 @@ static int translate_stage_fc(const char *dir, int stage, const void *bitcode, s
         if (flight) pthread_mutex_unlock(flight);
         return 1;
     }
-    log_compositor_specialization(entry, requested_consts, requested_count);
     int rc = nconsts ? g_translate_fc((unsigned)stage, bitcode, bytes, entry, consts, nconsts, info, spirv, spirv_bytes, err, errlen)
                     : g_translate((unsigned)stage, bitcode, bytes, entry, info, spirv, spirv_bytes, err, errlen);
     if (!rc && info->binding_count > RN_AIR_MAX_BINDINGS) {
