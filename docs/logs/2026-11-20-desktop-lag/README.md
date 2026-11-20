@@ -27,3 +27,15 @@ The diagnostics were only the reason the desktop was slow. They were on because 
 - The detector only runs when `RN_LOG_REWRITE` is set. It used to run with `RN_LOG_BUFFERS`, which the compositor's own dump also uses, so the two could not be turned on separately.
 - The dump of the buffers of a draw is limited to the first `RN_LOG_DRAWS_MAX` (16) draws of a pass, and the dump of the vertex data at commit time to the same number of draws. One draw of the dump is a kilobyte, and a frame has thousands of draws.
 - The plug-in log keeps the file open instead of opening, writing and closing it for every line.
+## The seed of the surfaces: a fast path that the preflight caught
+
+The preflight failed on two of its checks after the tree gained commit `32e849b` (`Trust the seed of a surface, and keep the audit of it running`, 21:41), and the failure was not caused by the change above: the tree as it was, built without any of it, failed the same two checks the same way.
+
+That commit made the import path skip the comparison of a surface whose seed did not move since the last sync. The seed is what says whether the content of a surface moved: a writer advances it when it writes. The preflight's `asset-reuse` check writes to the pixels of an IOSurface without advancing its seed, which is exactly the case the fast path skips, and the audit that watches for such a writer compares one surface in `RN_SEED_SAMPLE` (16). The change in the check happens on the third sync, which was not the one that was sampled.
+
+The fix has two parts:
+
+- The seed is trusted only after `RN_SEED_WARMUP` (256) comparisons that found no violation. Before that every surface is compared, so a writer that breaks the rule is caught in its first changes and not in its sixteenth.
+- A violation, that is a surface whose content moved while its seed did not, distrusts the seed for the whole process. The audit looks at one surface in sixteen, so another surface may be in the same case, and it would keep a stale frame on the screen.
+
+The live desktop showed no violation at all: the window server's own counters read 1,457 comparisons per five seconds with 245 seeds moved and none with the content moved and the seed still. The fast path therefore stays on there.

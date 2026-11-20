@@ -77,6 +77,9 @@ static _Atomic long g_nocopy_copied, g_nocopy_gone, g_nocopy_ro, g_clientgone;  
 // seed keeps running, and a writer that changes the pixels without moving the seed is caught.
 #define RN_SEED_SAMPLE 16
 static _Atomic unsigned long g_seed_sample;
+static _Atomic int g_seed_distrusted;               // the content of a surface moved without the seed: the seed is not trusted any more, and every surface is compared
+#define RN_SEED_WARMUP 256                           // the comparisons the audit makes before the seed is trusted: the fast path waits for them
+static _Atomic unsigned long g_seed_trusted;         // the comparisons that found no violation
 
 static rn_hang *g_hang;                            // the recorder of a hang, one per process
 
@@ -573,7 +576,11 @@ static void rn_trace_surface_export(IOSurfaceRef surface, NSUInteger plane, cons
     // running on a sample of the surfaces: one comparison in RN_SEED_SAMPLE is done even when the fast path would skip it, so that a writer
     // that changes the pixels without moving the seed is caught. The surface it happened on is compared again from then on.
     const BOOL seedStayed = rn_surface_seed_unchanged(surfSeedValid, seed, surfSeed);
-    const BOOL fast = compare && seedStayed && !seedUntrusted && rn_surface_seed_fast_path_enabled();
+    // The fast path is used only after the audit compared a number of surfaces without finding a violation, and only while no violation
+    // was found at all: the seed of a surface is what says whether its content moved, and a writer that does not advance it would leave a
+    // stale frame on the screen.
+    const BOOL fast = compare && seedStayed && !seedUntrusted && !g_seed_distrusted &&
+        atomic_load(&g_seed_trusted) >= RN_SEED_WARMUP && rn_surface_seed_fast_path_enabled();
     const BOOL sampled = fast && (atomic_fetch_add(&g_seed_sample, 1) % RN_SEED_SAMPLE) == 0;
     if (fast && !sampled) {
         const BOOL unlocked = IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess;
@@ -593,11 +600,16 @@ static void rn_trace_surface_export(IOSurfaceRef surface, NSUInteger plane, cons
         rn_seed_audit_count(moved, changed);
         if (!moved && changed && !seedUntrusted) {
             // The content of this surface moved without the seed. The fast path would have left a stale frame on the screen, so this
-            // surface is compared again from now on. The seed is not to be trusted at all after that: the audit only looks at one
-            // surface in RN_SEED_SAMPLE, so another surface may be in the same case and would keep a stale frame on the screen.
+            // surface is compared again from now on. The other surfaces keep the fast path.
             seedUntrusted = YES;
-            rn_log("seed audit: the content of surface %u (%lux%lu) moved without the seed: this surface is compared again",
-                   (unsigned)IOSurfaceGetID(surf), (unsigned long)w, (unsigned long)h);
+            if (!atomic_exchange(&g_seed_distrusted, 1))
+                rn_log("seed audit: the content of surface %u (%lux%lu) moved without the seed: the seed is not trusted any more and every surface is compared",
+                       (unsigned)IOSurfaceGetID(surf), (unsigned long)w, (unsigned long)h);
+            else
+                rn_log("seed audit: the content of surface %u (%lux%lu) moved without the seed: this surface is compared again",
+                       (unsigned)IOSurfaceGetID(surf), (unsigned long)w, (unsigned long)h);
+        } else {
+            atomic_fetch_add(&g_seed_trusted, 1);     // a comparison that found no violation: the seed may be trusted after enough of them
         }
     }
     surfSeed = seed;

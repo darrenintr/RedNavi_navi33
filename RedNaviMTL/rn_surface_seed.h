@@ -8,11 +8,13 @@
 // surface moved: a writer advances it when it writes.
 //
 // The fast path is on. It was off while the audit counted the cases where the
-// content of a surface moved without the seed; the audit says that they are
-// rare, and the audit keeps running on a sample of the surfaces (one
-// comparison in RN_SEED_SAMPLE), so a writer that breaks the rule is still
-// caught. A caught surface is compared again from then on: a stale frame is
-// worse than a slow one.
+// content of a surface moved without the seed; the audit keeps running on a
+// sample of the surfaces (one comparison in RN_SEED_SAMPLE), so a writer that
+// breaks the rule is still caught. A caught surface is compared again from
+// then on, and the seed is not trusted any more at all: the audit looks at one
+// surface in RN_SEED_SAMPLE, so another surface may be in the same case and
+// would keep a stale frame on the screen. A stale frame is worse than a slow
+// one.
 #pragma once
 #include <stdatomic.h>
 #include <stdint.h>
