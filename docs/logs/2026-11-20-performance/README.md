@@ -98,6 +98,50 @@ running desktop alone; the machine comes back on the software desktop at the
 next deliberate reboot. The restarts that the tooling asked for are taken out
 of the count.
 
+## The desktop of the card presents 33 frames a second
+
+The desktop on the card of this morning (21 November 2026, the machine had been
+rebooted at 07:50) does not present sixty frames a second. The counter of the
+confirmed flips of the display says thirty-three a second, and the window
+server is at eighty percent of a core while it does that.
+
+    300 command buffers in 5 s, 7.29 ms each on average, 13.26 ms at worst
+    150 confirmed DCN flips in 5.017 s, 29.90 flips/s
+
+The display itself is at sixty hertz: the DCN is programmed with a frame period
+of 16,667,100 ns, the timing of the pipe agrees with it, and the framebuffer
+tells the system that the mode is 60 Hz (fb-refresh is 60). The compositor asks
+for a presentation thirty-three times a second and gets one every time: the
+accelerator's counter of the presentations it has done and the counter of the
+flips of the display are the same number.
+
+Opening the Launchpad makes it worse and not better. The animation of the
+Launchpad was asked for at 07:57:27 and the rate of the flips fell to twenty
+a second while it was on the screen:
+
+    07:57:25 flips/s=33
+    07:57:26 flips/s=32
+    07:57:28 flips/s=28     <- the Launchpad opens
+    07:57:29 flips/s=20
+    07:57:30 flips/s=33
+
+The same happened the evening before, when the desktop was taken off the card
+and put back (the trial of 21 November, 07:50). The frame rate of the desktop
+is not a property of the card but of the time a frame takes: a frame that is
+longer than the period of the display (16.67 ms) is presented on the next
+period, and a frame that takes twice that is presented thirty times a second.
+The plug-in's own part of a frame is 7.3 ms; where the rest of the thirty
+milliseconds goes is what the trace of the pipeline answers.
+
+Two places are known to be able to hold the compositor up:
+
+- the flip of the display waits in the kernel. presentNavi33 writes the
+  address of the new frame and then polls, up to fifty milliseconds, for the
+  hardware to take it, and that wait is in the call of the presentation, in
+  the thread of the compositor.
+- the import of a surface and the writeback of it are two stages of the frame
+  that the offscreen benchmark measured at 2.3 to 2.8 ms each.
+
 ## Not measured yet
 
 The numbers above are the offscreen path. The desktop of the card with the new
