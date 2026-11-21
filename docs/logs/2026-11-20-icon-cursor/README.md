@@ -59,6 +59,31 @@ The blur of the Dock's icons is a pass that writes a 64x64 image and a pass that
 
 The next step is to read the vertex data of that draw as the layout of its pipeline says and to see whether the direction and the step are the ones the blur needs.
 
+## The state on the card on 2026-11-21
+
+The bundle that was running on this day was 0.0.24. The defect is still on the screen, and it can be read out of the card itself.
+
+The three scanout slots were sampled with `build/rn_scanout_dump`. The first slot is the front buffer and is empty; the second and the third hold the live picture. The defect is in both of them, in the same place and with the same pixels, so it is part of the rendered picture and not a torn frame.
+
+- In the search field of the window in front, the button next to the magnifying glass is a grey circle with a solid black square in it. The circle is drawn, the picture inside it is not.
+- In the right hand section of the Dock, a blue quad carries a black bar and a small picture under it.
+
+A solid black square is what a BGRA8 texture that was never written looks like: every texel is zero, and zero in a BGRA8 texture is opaque black. The picture that should be there is missing, not moved.
+
+What the comparison against a correct picture cannot be done with: the still capture (`screencapture`) returns an old frame that holds the wallpaper only, without the Dock, and it does not change; ScreenCaptureKit refuses a command line tool (`用户已拒绝应用程序、窗口和显示器截取的TCC`). The only reference is what the user sees.
+
+### What this ruled out
+
+- **Uninitialised memory in the layer's backing store.** Every path that a texture can take wipes its host copy and marks the image for an upload: the heap path in `init_image_contents`, the surface path when the staging copy is realised, the plain path in the same place. The part of a 64x64 texture that the compositor does not draw is therefore transparent black and not the source of a picture.
+- **The cache of the translations.** The key of the cache holds the index, the name, the size and the data of every constant that the caller gave, and the translator bakes the constants into the module: the cached modules hold no `OpSpecConstant` at all. Two requests with different constants cannot share a module.
+- **The constants of the blur shaders.** They have no function constants.
+
+### What is left
+
+The elements that show the defect are small: the masks of the buttons are 25x25, 27x27 and 36x36 `A8Unorm`, the noise texture is 32x32, the backing store of a Dock icon is 64x64. The picture inside the circle is missing, which points at a texture that was never written rather than at a shader that draws the wrong thing.
+
+The next step is to read the content of those small textures on the live desktop: to have the plug-in dump every texture of 25x25, 27x27, 32x32, 36x36 and 64x64 that a draw samples, and to compare the dump with what the compositor drew into it. That needs a window server that runs the instrumented bundle.
+
 ## What is not verified yet
 
 The comparison above is offscreen. The physical display has to show the pointer and the icons without the extra fragments before the change is a result. That needs the new bundle in `/Library/GPUBundles` and a window server that runs it.
