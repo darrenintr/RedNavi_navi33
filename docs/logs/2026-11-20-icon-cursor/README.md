@@ -75,7 +75,7 @@ What the comparison against a correct picture cannot be done with: the still cap
 ### What this ruled out
 
 - **Uninitialised memory in the layer's backing store.** Every path that a texture can take wipes its host copy and marks the image for an upload: the heap path in `init_image_contents`, the surface path when the staging copy is realised, the plain path in the same place. The part of a 64x64 texture that the compositor does not draw is therefore transparent black and not the source of a picture.
-- **The cache of the translations.** The key of the cache holds the index, the name, the size and the data of every constant that the caller gave, and the translator bakes the constants into the module: the cached modules hold no `OpSpecConstant` at all. Two requests with different constants cannot share a module.
+- **The cache of the translations.** The key of the cache holds the index, the name, the size and the data of every constant that the caller gave, and the translator bakes the constants into the module: the cached modules hold no `OpSpecConstant` at all. Two requests with different constants cannot share a module. The requests that the compositor makes for `fixed_vert_lpf_spc` are three, and the cache holds four different modules for that entry point, so the requests do not collapse into one module either.
 - **The constants of the blur shaders.** They have no function constants.
 
 ### What is left
