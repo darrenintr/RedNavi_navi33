@@ -89,6 +89,13 @@ fi
 [ -e "$OFF" ] && echo 'the off gate is there: the trial moves it away'
 
 echo '== 4. the display test starts =='
+# The trace of the pipeline is asked for: it says what a frame of the desktop costs, stage by stage. The gap between the last stage of one
+# frame and the first stage of the next is the time the window server spends outside the plug-in, and that is where the flip of the display
+# happens (in the kernel). The file has to be writable by the window server (it runs as _windowserver): /private/tmp is one of the few
+# places it may write.
+launchctl setenv RN_PROFILE_PIPELINE 1
+launchctl setenv RN_PROFILE_TRACE_FILE /private/tmp/rednavi-pipeline.log
+rm -f /private/tmp/rednavi-pipeline.log
 # A watcher of another trial is taken out of the way: the rollback of a trial that is not ours reboots the machine.
 for label in $(launchctl list 2>/dev/null | awk '$3 ~ /^local.rednavi.display-test/ {print $3}'); do
     echo "the watcher of the trial $label is taken out of the way"
