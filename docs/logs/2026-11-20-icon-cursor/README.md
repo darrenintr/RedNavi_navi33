@@ -45,6 +45,20 @@ The pointer is fixed; the icons are not. The Dock, the green traffic-light butto
 
 The Dock icons are drawn through `downsample_blur_vert_lpf` and `narrow_blur_*_frag_lpf` into a 64x64 surface, and then through `fixed_vert_lpf_gen`. The fix for the omitted constants of the QuartzCore vertex shader covers one payload of one entry point; the blur shaders are a different family and have not been checked yet.
 
+### What the trace of the compositor ruled out, one by one
+
+- **The vertex data of the earlier draws of a pass.** The client encodes its draws into one arena of 256 kB and reuses the space; the plug-in copies the arena into its own memory when the command buffer is committed, so a draw would get the data of another draw if the arena were overwritten in between. It is not: in the 484 passes of the trace the offsets of the vertex data never wrapped around inside a pass.
+- **The cache of the translations.** The key of the cache holds the constants of the function, and it is computed with the constants after the fix for the omitted ones, so a translation made before that fix cannot be mistaken for one made after it.
+- **The pixel formats.** The alpha mask of the traffic-light button is `A8Unorm` and the icon itself is `BGRA8Unorm`; both are mapped to their own format.
+- **The constants of the blur shaders.** The Dock's icons are drawn through `downsample_blur_vert_lpf` and `narrow_blur_*_frag_lpf`, and the plug-in now records the constants of every specialization before it looks in the cache of the translations. Those entry points have no function constants at all, so the defect that the fix for the omitted constants of the QuartzCore generic vertex shader addresses cannot be at work in them.
+- **The dependencies between the passes.** Every pass of a batch is preceded by a barrier that makes the writes of the earlier passes visible to its shaders, and the blend of a draw on this card has its own dependency (the change `89fe991`). The order of the passes is the order the compositor asked for.
+
+### What is left
+
+The blur of the Dock's icons is a pass that writes a 64x64 image and a pass that reads it. The direction and the step of the blur are not constants: they are in the vertex data of that draw, and the vertex data of the blur draws has been taken out of the trace (the first bytes of the vertex buffer of every draw are in `/Users/Shared/dock-trace.log`, the pass of the blur is the one with the target 1938x42).
+
+The next step is to read the vertex data of that draw as the layout of its pipeline says and to see whether the direction and the step are the ones the blur needs.
+
 ## What is not verified yet
 
 The comparison above is offscreen. The physical display has to show the pointer and the icons without the extra fragments before the change is a result. That needs the new bundle in `/Library/GPUBundles` and a window server that runs it.
