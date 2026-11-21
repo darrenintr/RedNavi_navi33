@@ -275,6 +275,12 @@ static void copy_from_buffer(VkCommandBuffer cb, VkBuffer buffer, VkImage image,
     assert(copies[0].bufferOffset == 36 && copies[0].imageOffset.y == 3 && copies[0].imageExtent.height == 2);
 }
 
+static void noop_barrier(VkCommandBuffer cb, VkPipelineStageFlags s, VkPipelineStageFlags d, VkDependencyFlags f,
+                         uint32_t mc, const VkMemoryBarrier *m, uint32_t bc, const VkBufferMemoryBarrier *b,
+                         uint32_t ic, const VkImageMemoryBarrier *img) {
+    (void)cb; (void)s; (void)d; (void)f; (void)mc; (void)m; (void)bc; (void)b; (void)ic; (void)img;
+}
+
 static void test_damage_upload(rn_vk *vk) {
     rn_vk_buffer staging = {.buf = (VkBuffer)(uintptr_t)1};
     rn_vk_image image = {.w = 3, .h = 6, .d = 1, .levels = 1, .layers = 1, .texel = 4,
@@ -283,7 +289,10 @@ static void test_damage_upload(rn_vk *vk) {
     rn_vk_surface_host_wrote_rows(&image, 3, 4);
     assert(image.dirty && image.dirtyFirst == 3 && image.dirtyEnd == 5);
     vk->CmdCopyBufferToImage = copy_from_buffer;
-    transfer_image(vk, (VkCommandBuffer)(uintptr_t)1, &image, 1);
+    vk->CmdPipelineBarrier = noop_barrier;
+    rn_vk_image *list[1] = {&image};
+    images_in(vk, (VkCommandBuffer)(uintptr_t)1, list, 1);
+    assert(!image.dirty && !image.dirtyFirst && !image.dirtyEnd);
     rn_vk_image_host_wrote(&image);
     rn_vk_surface_host_wrote_rows(&image, 4, 5);
     assert(image.dirty && !image.dirtyEnd);
@@ -394,8 +403,8 @@ static void test_surface_seed_audit(void) {
 
 static struct {
     unsigned bufs, mems, freedMems, maps, imgs, views, submits, barriers, copies;
-    VkDeviceSize lastAllocSize, reqSize, reqAlign;
-    uint32_t lastAllocType;
+    VkDeviceSize lastAllocSize, reqSize, reqAlign, lastCopyOffset;
+    uint32_t lastAllocType, lastCopyRowLength;
     int allocFail;
     uint8_t dummyMap[RN_VK_BUF_SLAB_BYTES];
 } slabMock;
@@ -459,7 +468,11 @@ static void slab_pipeline_barrier(VkCommandBuffer cb, VkPipelineStageFlags s, Vk
 }
 static void slab_copy_buf_to_img(VkCommandBuffer cb, VkBuffer src, VkImage dst, VkImageLayout l,
                                  uint32_t count, const VkBufferImageCopy *regions) {
-    (void)cb; (void)src; (void)dst; (void)l; (void)count; (void)regions;
+    (void)cb; (void)src; (void)dst; (void)l;
+    if (count && regions) {
+        slabMock.lastCopyOffset = regions[count - 1].bufferOffset;
+        slabMock.lastCopyRowLength = regions[count - 1].bufferRowLength;
+    }
     slabMock.copies++;
 }
 static VkResult slab_sync_submit(VkQueue q, uint32_t count, const VkSubmitInfo *info, VkFence f) {
@@ -489,7 +502,9 @@ static void init_slab_mock_vk(rn_vk *svk) {
     assert(!pthread_mutex_init(&svk->submitLock, NULL));
     assert(!pthread_mutex_init(&svk->renderPoolLock, NULL));
     assert(!pthread_mutex_init(&svk->slabLock, NULL));
+    assert(!pthread_mutex_init(&svk->retireLock, NULL));
     svk->slabInit = 1;
+    svk->retireInit = 1;
     svk->storageAlign = 64;
     svk->mp.memoryTypeCount = 3;
     svk->mp.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
@@ -569,26 +584,205 @@ static void test_slab_suballoc(void) {
     slab_free(&svk, im1.slab, &im1.slabRegion);
     assert(image_cache_purge(&svk) == 1 && slabMock.freedMems == 4);
 
+    pthread_mutex_destroy(&svk.retireLock);
     pthread_mutex_destroy(&svk.slabLock);
     pthread_mutex_destroy(&svk.renderPoolLock);
     pthread_mutex_destroy(&svk.submitLock);
 }
 
+static VkResult mock_host_ptr_props(VkDevice dev, VkExternalMemoryHandleTypeFlagBits type, const void *ptr, VkMemoryHostPointerPropertiesEXT *props) {
+    (void)dev; (void)type; (void)ptr;
+    props->memoryTypeBits = 0x2;
+    return VK_SUCCESS;
+}
+static void mock_read_only_host_import(const void *addr, size_t bytes) { (void)addr; (void)bytes; }
+
 static void test_batched_host_copy(void) {
     rn_vk svk;
     init_slab_mock_vk(&svk);
     rn_vk_buffer src0 = {.buf = (VkBuffer)(uintptr_t)10, .size = 16384};
-    rn_vk_buffer src1 = {.buf = (VkBuffer)(uintptr_t)11, .size = 16384};
+    rn_vk_buffer src1 = {.buf = (VkBuffer)(uintptr_t)11, .size = 262144};
     rn_vk_image im0 = {.w = 64, .h = 64, .d = 1, .levels = 1, .layers = 1, .texel = 4, .samples = VK_SAMPLE_COUNT_1_BIT, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .img = (VkImage)(uintptr_t)1, .view = (VkImageView)(uintptr_t)1};
-    rn_vk_image im1 = {.w = 64, .h = 64, .d = 1, .levels = 1, .layers = 1, .texel = 4, .samples = VK_SAMPLE_COUNT_1_BIT, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .img = (VkImage)(uintptr_t)2, .view = (VkImageView)(uintptr_t)2};
-    const rn_vk_host_copy copies[2] = {{&im0, &src0, 256}, {&im1, &src1, 256}};
+    rn_vk_image im1 = {.w = 960, .h = 64, .d = 1, .levels = 1, .layers = 1, .texel = 2, .samples = VK_SAMPLE_COUNT_1_BIT, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .img = (VkImage)(uintptr_t)2, .view = (VkImageView)(uintptr_t)2};
+    const rn_vk_host_copy copies[2] = {{&im0, &src0, 256, 0}, {&im1, &src1, 1920, 4096}};
     assert(!rn_vk_image_is_initialized(&im0) && !rn_vk_image_is_initialized(&im1));
+    // Verify in-batch import records offset/rowLength and rolls back initialized state on abort.
+    rn_vk_render_batch *aborted = rn_vk_render_batch_begin(&svk);
+    assert(aborted && rn_vk_render_batch_import_host(aborted, copies, 2) == 1);
+    assert(rn_vk_image_is_initialized(&im0) && rn_vk_image_is_initialized(&im1));
+    assert(slabMock.lastCopyOffset == 4096 && slabMock.lastCopyRowLength == 960);
+    rn_vk_render_batch_abort(aborted);
+    assert(!rn_vk_image_is_initialized(&im0) && !rn_vk_image_is_initialized(&im1) && slabMock.submits == 0);
+    // Reject unaligned plane offset.
+    const rn_vk_host_copy badOffset = {&im1, &src1, 1920, 4098};
+    assert(rn_vk_surfaces_copy_from_host(&svk, &badOffset, 1) == -1);
+    // Full submission with both BGRA and offset NV12-style RG8 plane.
+    slabMock.barriers = 0;
+    slabMock.copies = 0;
     assert(rn_vk_surfaces_copy_from_host(&svk, copies, 2) == 1);
     assert(slabMock.submits == 1 && slabMock.barriers == 2 && slabMock.copies == 2);
+    assert(slabMock.lastCopyOffset == 4096 && slabMock.lastCopyRowLength == 960);
     assert(rn_vk_image_is_initialized(&im0) && rn_vk_image_is_initialized(&im1));
+    // Verify cached read-only hostImport survives image-cache reuse and is freed on destroy.
+    svk.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    svk.GetMemoryHostPointerPropertiesEXT = mock_host_ptr_props;
+    svk.bridgeReadOnlyHostImport = mock_read_only_host_import;
+    slabMock.reqSize = 4096;
+    slabMock.reqAlign = 4096;
+    rn_vk_image *surf = cached_surface(0, 16, 96);
+    void *addrA = (void *)(uintptr_t)0x100000;
+    rn_vk_buffer *imp0 = rn_vk_image_host_import(&svk, surf, addrA, 8192);
+    assert(imp0 && slabMock.mems == 1 && rn_vk_image_host_import(&svk, surf, addrA, 8192) == imp0 && slabMock.mems == 1);
+    rn_vk_image_set_host_imported(surf, 1);
+    rn_vk_image_destroy(&svk, surf);
+    rn_vk_image *reused = rn_vk_image_create_surface_plane(&svk, RN_VK_BGRA8, 3, 6, 17, 0, 16);
+    assert(reused == surf && rn_vk_image_host_imported(reused) && rn_vk_image_host_import(&svk, reused, addrA, 8192) == imp0 && slabMock.mems == 1);
+    const VkDeviceMemory oldMem = imp0->mem;
+    rn_vk_buffer *imp1 = rn_vk_image_host_import(&svk, reused, addrA, 16384);
+    assert(imp1 && imp1->mem != oldMem && slabMock.mems == 2 && slabMock.freedMems == 1 && !rn_vk_image_host_imported(reused));
+    reused->allocationBytes = RN_VK_IMAGE_CACHE_BYTES + 4096;
+    free(reused->stage);
+    reused->stage = NULL;
+    rn_vk_image_destroy(&svk, reused);
+    assert(slabMock.freedMems == 2);
+    pthread_mutex_destroy(&svk.retireLock);
     pthread_mutex_destroy(&svk.slabLock);
     pthread_mutex_destroy(&svk.renderPoolLock);
     pthread_mutex_destroy(&svk.submitLock);
+}
+
+static void test_render_fixes(void) {
+    // 1. A8 and custom swizzle component mapping.
+    const VkComponentMapping a8Default = image_view_components(RN_VK_A8, NULL, 0);
+    assert(a8Default.r == VK_COMPONENT_SWIZZLE_ZERO && a8Default.g == VK_COMPONENT_SWIZZLE_ZERO &&
+           a8Default.b == VK_COMPONENT_SWIZZLE_ZERO && a8Default.a == VK_COMPONENT_SWIZZLE_R);
+    const unsigned whiteAlpha[4] = {VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_A};
+    const VkComponentMapping a8White = image_view_components(RN_VK_A8, whiteAlpha, 1);
+    assert(a8White.r == VK_COMPONENT_SWIZZLE_ONE && a8White.g == VK_COMPONENT_SWIZZLE_ONE &&
+           a8White.b == VK_COMPONENT_SWIZZLE_ONE && a8White.a == VK_COMPONENT_SWIZZLE_R);
+    const unsigned r8Swz[4] = {VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R};
+    const VkComponentMapping r8Mapped = image_view_components(RN_VK_R8, r8Swz, 1);
+    assert(r8Mapped.r == VK_COMPONENT_SWIZZLE_ONE && r8Mapped.a == VK_COMPONENT_SWIZZLE_R);
+
+    // 2. Sampler NotMipmapped forces LOD 0; compareFunction enables compare.
+    rn_vk_sampler_desc sd = {.min_filter = 1, .mag_filter = 1, .mip_filter = 0, .lod_min = 0.0f, .lod_max = 1000.0f,
+                             .compare_enable = 1, .compare_op = VK_COMPARE_OP_LESS_OR_EQUAL};
+    const VkSamplerCreateInfo si = sampler_info(&sd);
+    assert(si.minLod == 0.0f && si.maxLod == 0.0f && si.compareEnable == VK_TRUE && si.compareOp == VK_COMPARE_OP_LESS_OR_EQUAL);
+    sd.mip_filter = 2;
+    const VkSamplerCreateInfo siMip = sampler_info(&sd);
+    assert(siMip.maxLod == 1000.0f);
+
+    // 3. Integer clear color conversion.
+    VkClearColorValue cc;
+    fill_clear_color(RN_VK_R32U, (const float[4]){42.0f, 0.0f, 0.0f, 1.0f}, &cc);
+    assert(cc.uint32[0] == 42u && cc.uint32[3] == 1u);
+    fill_clear_color(RN_VK_R32I, (const float[4]){-7.0f, 3.0f, 0.0f, 0.0f}, &cc);
+    assert(cc.int32[0] == -7 && cc.int32[1] == 3);
+
+    // 4. Cached surface preserves untrusted seed state and hostStale across reuse; view helpers delegate to root.
+    rn_vk svk;
+    init_slab_mock_vk(&svk);
+    svk.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    rn_vk_image *surf = cached_surface(0, 16, 96);
+    surf->mirrorValid = 0;
+    surf->hostStale = 1;
+    rn_vk_image_set_surface_seed(surf, 123, 1, 1, 0);
+    rn_vk_image view = {.base = surf};
+    surf->dirty = 1;
+    assert(rn_vk_image_has_host_upload(&view));
+    rn_vk_image_set_mirror_valid(&view, 1);
+    assert(rn_vk_image_mirror_valid(&view) && surf->mirrorValid);
+    rn_vk_image_set_mirror_valid(&view, 0);
+    rn_vk_image_destroy(&svk, surf);
+    rn_vk_image *reused = rn_vk_image_create_surface_plane(&svk, RN_VK_BGRA8, 3, 6, 17, 0, 16);
+    assert(reused == surf && reused->hostStale == 1);
+    uint32_t seed = 0; int untrusted = 0; unsigned clean = 99;
+    assert(rn_vk_image_surface_seed(reused, &seed, &untrusted, &clean) == 1 && seed == 123 && untrusted == 1 && clean == 0);
+    free(reused->stage);
+    free(reused);
+    pthread_mutex_destroy(&svk.retireLock);
+    pthread_mutex_destroy(&svk.slabLock);
+    pthread_mutex_destroy(&svk.renderPoolLock);
+    pthread_mutex_destroy(&svk.submitLock);
+}
+
+typedef struct { rn_vk *vk; rn_vk_buffer *buf; } destroy_work;
+static void *destroy_buf_thread(void *arg) {
+    destroy_work *w = arg;
+    rn_vk_buffer_destroy(w->vk, w->buf);
+    return NULL;
+}
+
+static void test_deferred_destroy_while_in_flight(rn_vk *vk) {
+    memset(&slabMock, 0, sizeof(slabMock));
+    vk->CreateCommandPool = create_pool;
+    vk->CreateBuffer = slab_create_buf;
+    vk->DestroyBuffer = slab_destroy_buf;
+    vk->GetBufferMemoryRequirements = slab_buf_reqs;
+    vk->GetImageMemoryRequirements = slab_img_reqs;
+    vk->AllocateMemory = slab_alloc_mem;
+    vk->FreeMemory = slab_free_mem;
+    vk->BindBufferMemory = slab_bind_buf;
+    vk->BindImageMemory = slab_bind_img;
+    vk->MapMemory = slab_map_mem;
+    vk->CreateImageView = slab_create_view;
+    vk->DestroyImageView = NULL;
+    vk->DestroyImage = NULL;
+    vk->storageAlign = 64;
+    vk->mp.memoryTypeCount = 3;
+    vk->mp.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    vk->mp.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    vk->mp.memoryTypes[2].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+    // Create a non-slab buffer and a non-cached image so destroying them calls vkFreeMemory directly.
+    slabMock.reqSize = RN_VK_BUF_SLAB_MAX + 4096;
+    slabMock.reqAlign = 256;
+    rn_vk_buffer *buf = rn_vk_buffer_create(vk, RN_VK_BUF_SLAB_MAX + 4096);
+    assert(buf && buf->mem && slabMock.mems == 1 && slabMock.freedMems == 0);
+
+    rn_vk_image *im = calloc(1, sizeof(*im));
+    assert(im);
+    im->mem = (VkDeviceMemory)(uintptr_t)++slabMock.mems;
+    im->allocationBytes = RN_VK_IMAGE_CACHE_BYTES + 4096;
+
+    // Submit an async batch and leave it in flight on the GPU.
+    rn_vk_render_batch *batch = record_frame(vk);
+    assert(batch && !rn_vk_render_batch_submit(batch));
+    const unsigned inFlight = (unsigned)(uintptr_t)batch->fence;
+
+    // Destroying resources while the GPU batch is in flight must NOT call
+    // vkFreeMemory (which unmaps VMID PTEs in the kext) until retirement.
+    rn_vk_buffer_destroy(vk, buf);
+    rn_vk_image_destroy(vk, im);
+    assert(slabMock.freedMems == 0);
+
+    // Once the in-flight fence completes and retires, both allocations are freed.
+    unsigned waits = gpu.waits;
+    retire_work work = {.batch = batch};
+    pthread_t waiter;
+    assert(!pthread_create(&waiter, NULL, retire_frame, &work));
+    pthread_mutex_lock(&gpu.lock);
+    while (gpu.waits == waits) pthread_cond_wait(&gpu.changed, &gpu.lock);
+    assert(slabMock.freedMems == 0);
+    pthread_mutex_unlock(&gpu.lock);
+    signal_fence(inFlight);
+    assert(!pthread_join(waiter, NULL) && work.result == 0);
+    assert(slabMock.freedMems == 2);
+
+    // Also verify a second thread destroying a buffer while this thread holds
+    // submitLock (recording a synchronous frame before QueueSubmit) defers
+    // vkFreeMemory until unlock_submit completes.
+    rn_vk_buffer *syncBuf = rn_vk_buffer_create(vk, RN_VK_BUF_SLAB_MAX + 4096);
+    assert(syncBuf && syncBuf->mem && slabMock.freedMems == 2);
+    lock_submit(vk);
+    destroy_work dw = {.vk = vk, .buf = syncBuf};
+    pthread_t destroyer;
+    assert(!pthread_create(&destroyer, NULL, destroy_buf_thread, &dw));
+    assert(!pthread_join(destroyer, NULL));
+    assert(slabMock.freedMems == 2);
+    unlock_submit(vk);
+    assert(slabMock.freedMems == 3);
 }
 
 int main(void) {
@@ -610,6 +804,8 @@ int main(void) {
     }
     assert(!pthread_mutex_init(&vk.submitLock, NULL));
     assert(!pthread_mutex_init(&vk.renderPoolLock, NULL));
+    assert(!pthread_mutex_init(&vk.retireLock, NULL));
+    vk.retireInit = 1;
     unsetenv("RN_VK_DISABLE_DESCRIPTOR_CACHE");
     test_order(&vk);
     test_retirement(&vk, 1);
@@ -630,7 +826,10 @@ int main(void) {
     test_surface_cache(&vk);
     test_slab_suballoc();
     test_batched_host_copy();
+    test_render_fixes();
+    test_deferred_destroy_while_in_flight(&vk);
     test_frame_ring(&vk);
+    pthread_mutex_destroy(&vk.retireLock);
     pthread_mutex_destroy(&vk.renderPoolLock);
     pthread_mutex_destroy(&vk.submitLock);
     puts("mock frame ring, fence ordering, quarantine, recovery and IOSurface damage: PASS");

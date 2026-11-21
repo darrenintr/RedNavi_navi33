@@ -114,6 +114,7 @@
 #include "navi33_bootstrap.h"
 #include "navi33_dcn321.h"
 #include "navi33_fb.h"
+#include "rn_dcn_lab.h"
 #include "navi33_p6_psp_preflight.h"
 #include "navi33_p7_runtime.h"
 #include "navi33_p7_postpsp.h"
@@ -708,6 +709,12 @@ class RedNaviProbe : public IOService {
     LiveTiming liveTiming;
     void publishScanoutGeometry();
     void publishNavi33Framebuffer();   // the properties the framebuffer kext matches on (checkpoint 0.0.117)
+    rn_mode navi33RnMode() const;      // the timing of the head as struct rn_mode of edid.h
+    bool navi33DcnDevice(rn_navi33::dcn321::Device &dev, rn_navi33::dcn321::Reader &reader);
+    void navi33DcnTiming(const rn_navi33::dcn321::Snapshot &s, bool advancing,
+                         rn_navi33::dcn321::Device &dev, rn_navi33::dcn321::Reader &reader, LiveTiming &t);
+    IOReturn dcnLab(const rn_uc_dcn_lab_op *ops, unsigned n, rn_uc_dcn_lab_result *out);
+    bool dcnLabRetime();
     // Why a buffer of the live surface could not be made (checkpoint 0.0.105). The code says which step refused, so a program that
     // cannot get the surface is not a guess.
     enum LiveBoReason : uint32_t {
@@ -1021,6 +1028,13 @@ private:
     bool dmubUp {false};           // our DMCUB is running and its mailbox is set up
     uint32_t dmubDmu {0};          // DMU base index 2
     uint64_t dmubMailbox {0};      // VRAM offset of the DMUB mailbox window (inbox1 ring)
+
+    // The laboratory switch of the display engine (checkpoint 0.0.118). The level comes from the boot-arg
+    // rednavi_dcn_lab once, on the first call: 0 is off, 1 is the register lab, 2 adds arbitrary VRAM writes.
+    uint32_t dcnLabLevel {0};
+    bool dcnLabLevelRead {false};
+    bool dcnLabWindowDone {false};       // the DMCUB mailbox window was read once
+    uint64_t dcnLabWindowStart {0}, dcnLabWindowBytes {0};
 
     uint32_t rd(uint32_t off) { return *reinterpret_cast<volatile uint32_t *>(regs->getVirtualAddress() + off); }
     void wr(uint32_t off, uint32_t v) { *reinterpret_cast<volatile uint32_t *>(regs->getVirtualAddress() + off) = v; }
@@ -1762,6 +1776,77 @@ bool RedNaviProbe::measureFramePeriod(rn_navi33::dcn321::Device &dev, rn_navi33:
     return true;
 }
 
+struct RNLockGuard {
+    IOLock *l;
+    explicit RNLockGuard(IOLock *lk) : l(lk) { if (l) IOLockLock(l); }
+    ~RNLockGuard() { if (l) IOLockUnlock(l); }
+};
+
+// The Device and Reader of the display engine for the DCN snapshots (checkpoint 0.0.118): the DMU base of the
+// discovery table fills the device, the register window of the probe fills the reader. False when the table has
+// no DMU base 2.
+bool RedNaviProbe::navi33DcnDevice(rn_navi33::dcn321::Device &dev, rn_navi33::dcn321::Reader &reader) {
+    uint32_t base = 0, major = 0, minor = 0, rev = 0;
+    if (!ipBase(kRNHwIdDmu, &base, 2, &major, &minor, &rev)) return false;
+    dev.pciDevice = pci->configRead16(kIOPCIConfigDeviceID);
+    dev.dcnVersion = (major << 16) | (minor << 8) | rev;
+    dev.segment2Dwords = base;
+    dev.barDwords = static_cast<uint32_t>(regs->getLength() / 4);
+    dev.livePipeKnown = true;        // the primary pipe is the one the display is scanned out on
+    dev.safeReadConfirmed = true;
+    reader.context = this;
+    reader.read32 = [](void *ctx, uint64_t off, uint32_t *value) -> bool {
+        RedNaviProbe *self = static_cast<RedNaviProbe *>(ctx);
+        if (!self->regs || off + 4 > self->regs->getLength()) return false;
+        *value = self->rd(static_cast<uint32_t>(off));
+        return true;
+    };
+    return true;
+}
+
+// The timing of the head from a snapshot of pipe 0 (checkpoint 0.0.118), the block navi33DcnState always ran,
+// into the LiveTiming it is given. The pixel clock is worked out from the measured period of a frame, as before.
+void RedNaviProbe::navi33DcnTiming(const rn_navi33::dcn321::Snapshot &s, bool advancing,
+                                   rn_navi33::dcn321::Device &dev, rn_navi33::dcn321::Reader &reader,
+                                   LiveTiming &t) {
+    // The timing of the head (checkpoint 0.0.113). The totals and the blanking come from the timing generator of the pipe,
+    // the active part of the picture from the viewport of the pipe. The pixel clock is not in the display engine: the
+    // register that holds it (DENTIST_DISPCLK_CNTL) holds a divider, and the frequency it divides comes from the clock
+    // manager, which is not readable here. It is worked out from the refresh rate instead, which is measured from the
+    // frame counter of the pipe.
+    if (liveSurface.valid && s.hTotal && s.vTotal && s.viewportWidth && s.viewportHeight) {
+        t.valid = true;
+        t.hactive = static_cast<uint16_t>(s.viewportWidth);
+        t.vactive = static_cast<uint16_t>(s.viewportHeight);
+        t.htotal = static_cast<uint16_t>(s.hTotal);
+        t.vtotal = static_cast<uint16_t>(s.vTotal);
+        t.hfp = static_cast<uint16_t>(s.hFrontPorch);
+        t.hbp = static_cast<uint16_t>(s.hBackPorch);
+        t.vfp = static_cast<uint16_t>(s.vFrontPorch);
+        t.vbp = static_cast<uint16_t>(s.vBackPorch);
+        t.hsync = static_cast<uint16_t>(s.hSyncWidth);
+        t.vsync = static_cast<uint16_t>(s.vSyncWidth);
+        // The picture of the pipe is in the viewport of the pipe; the timing generator says how wide it is, and the two
+        // have to be the same.
+        t.timingAgrees = s.timingAgrees && s.hActive == s.viewportWidth && s.vActive == s.viewportHeight;
+        t.hsyncPos = s.hSyncPositive ? 1 : 0;
+        t.vsyncPos = s.vSyncPositive ? 1 : 0;
+        // The pixel clock is the refresh rate times the total of a line times the total of a frame. The refresh rate is
+        // measured: the period of a frame is timed on the frame counter of the timing generator. It cannot be read out of
+        // the display engine, which holds only the divider of the clock and not its frequency. The clock is worked out
+        // from the period itself and not from the refresh rate rounded to whole hertz, which would lose a percent of it.
+        uint64_t periodNs = 0;
+        const bool timed = measureFramePeriod(dev, reader, &periodNs);
+        t.refreshHz = timed && periodNs ? static_cast<uint32_t>((1000000000ull + periodNs / 2) / periodNs) : 0u;
+        t.pclkKhz = timed && periodNs ? static_cast<uint32_t>((static_cast<uint64_t>(s.hTotal) * s.vTotal * 1000000ull + periodNs / 2) / periodNs) : 0u;
+        t.framePeriodNs = periodNs;
+        t.vBlankStart = s.vBlankReg & 0x7fffu;
+        t.phaseValid = timed && advancing && s.clockOn && s.otgEnabled && t.timingAgrees;
+    } else {
+        t.valid = false;
+    }
+}
+
 void RedNaviProbe::navi33DcnState() {
     uint32_t delayMs = 0;
     if (!PE_parse_boot_argn("rednavi_navi33_dcn_state", &delayMs, sizeof(delayMs))) return;
@@ -1770,26 +1855,14 @@ void RedNaviProbe::navi33DcnState() {
     uint32_t liveOptIn = 0;
     liveScanoutEnabled = PE_parse_boot_argn("rednavi_navi33_live_scanout", &liveOptIn, sizeof(liveOptIn)) && liveOptIn != 0;
     if (delayMs) IOSleep(delayMs);
-    uint32_t base = 0, major = 0, minor = 0, rev = 0;
-    if (!ipBase(kRNHwIdDmu, &base, 2, &major, &minor, &rev)) {
+    rn_navi33::dcn321::Device dev;
+    rn_navi33::dcn321::Reader reader;
+    if (!navi33DcnDevice(dev, reader)) {
         IOLog("RedNavi: DCN: the discovery table has no DMU base 2\n");
         return;
     }
-    rn_navi33::dcn321::Device dev;
-    dev.pciDevice = pci->configRead16(kIOPCIConfigDeviceID);
-    dev.dcnVersion = (major << 16) | (minor << 8) | rev;
-    dev.segment2Dwords = base;
-    dev.barDwords = static_cast<uint32_t>(regs->getLength() / 4);
-    dev.livePipeKnown = true;        // the primary pipe is the one the display is scanned out on
-    dev.safeReadConfirmed = true;
-    rn_navi33::dcn321::Reader reader;
-    reader.context = this;
-    reader.read32 = [](void *ctx, uint64_t off, uint32_t *value) -> bool {
-        RedNaviProbe *self = static_cast<RedNaviProbe *>(ctx);
-        if (!self->regs || off + 4 > self->regs->getLength()) return false;
-        *value = self->rd(static_cast<uint32_t>(off));
-        return true;
-    };
+    const uint32_t base = static_cast<uint32_t>(dev.segment2Dwords);
+    const uint32_t major = dev.dcnVersion >> 16, minor = (dev.dcnVersion >> 8) & 0xffu, rev = dev.dcnVersion & 0xffu;
     rn_navi33::dcn321::Snapshot s, again;
     const auto err = rn_navi33::dcn321::snapshot(dev, reader, 0, s);
     if (err != rn_navi33::dcn321::Error::Ok) {
@@ -1824,42 +1897,9 @@ void RedNaviProbe::navi33DcnState() {
     navi33Scan.metaMc = s.metaMcAddress;
     navi33Scan.savedMc = s.surfaceMcAddress;
     navi33Scan.known = (liveSurface.valid && s.earliestMcAddress == s.surfaceMcAddress) ? 1u : 0u;
-    // The timing of the head (checkpoint 0.0.113). The totals and the blanking come from the timing generator of the pipe,
-    // the active part of the picture from the viewport of the pipe. The pixel clock is not in the display engine: the
-    // register that holds it (DENTIST_DISPCLK_CNTL) holds a divider, and the frequency it divides comes from the clock
-    // manager, which is not readable here. It is worked out from the refresh rate instead, which is measured from the
-    // frame counter of the pipe.
-    if (liveSurface.valid && s.hTotal && s.vTotal && s.viewportWidth && s.viewportHeight) {
-        liveTiming.valid = true;
-        liveTiming.hactive = static_cast<uint16_t>(s.viewportWidth);
-        liveTiming.vactive = static_cast<uint16_t>(s.viewportHeight);
-        liveTiming.htotal = static_cast<uint16_t>(s.hTotal);
-        liveTiming.vtotal = static_cast<uint16_t>(s.vTotal);
-        liveTiming.hfp = static_cast<uint16_t>(s.hFrontPorch);
-        liveTiming.hbp = static_cast<uint16_t>(s.hBackPorch);
-        liveTiming.vfp = static_cast<uint16_t>(s.vFrontPorch);
-        liveTiming.vbp = static_cast<uint16_t>(s.vBackPorch);
-        liveTiming.hsync = static_cast<uint16_t>(s.hSyncWidth);
-        liveTiming.vsync = static_cast<uint16_t>(s.vSyncWidth);
-        // The picture of the pipe is in the viewport of the pipe; the timing generator says how wide it is, and the two
-        // have to be the same.
-        liveTiming.timingAgrees = s.timingAgrees && s.hActive == s.viewportWidth && s.vActive == s.viewportHeight;
-        liveTiming.hsyncPos = s.hSyncPositive ? 1 : 0;
-        liveTiming.vsyncPos = s.vSyncPositive ? 1 : 0;
-        // The pixel clock is the refresh rate times the total of a line times the total of a frame. The refresh rate is
-        // measured: the period of a frame is timed on the frame counter of the timing generator. It cannot be read out of
-        // the display engine, which holds only the divider of the clock and not its frequency. The clock is worked out
-        // from the period itself and not from the refresh rate rounded to whole hertz, which would lose a percent of it.
-        uint64_t periodNs = 0;
-        const bool timed = measureFramePeriod(dev, reader, &periodNs);
-        liveTiming.refreshHz = timed && periodNs ? static_cast<uint32_t>((1000000000ull + periodNs / 2) / periodNs) : 0u;
-        liveTiming.pclkKhz = timed && periodNs ? static_cast<uint32_t>((static_cast<uint64_t>(s.hTotal) * s.vTotal * 1000000ull + periodNs / 2) / periodNs) : 0u;
-        liveTiming.framePeriodNs = periodNs;
-        liveTiming.vBlankStart = s.vBlankReg & 0x7fffu;
-        liveTiming.phaseValid = timed && advancing && s.clockOn && s.otgEnabled && liveTiming.timingAgrees;
-    } else {
-        liveTiming.valid = false;
-    }
+    // The timing of the head (checkpoint 0.0.113), into liveTiming as always; the lab retime computes into a
+    // temporary first (checkpoint 0.0.118).
+    navi33DcnTiming(s, advancing, dev, reader, liveTiming);
     // Surfaces of our own (two, or three in Phase 3), the size of the live one, in the VRAM that the CPU reaches and that
     // belongs to nobody else. A program that renders into one of them and asks for it to be shown gets the display to scan
     // it out. With the flip not waited for, one is scanned, one is latched for the next vertical blank and the third is
@@ -1925,6 +1965,183 @@ void RedNaviProbe::navi33DcnState() {
         IOLog("RedNavi: the live surface: VRAM 0x%llx, %ux%u, pitch %u bytes, %u bytes, %s\n",
               (unsigned long long)liveSurface.off, liveSurface.width, liveSurface.height, liveSurface.pitchBytes, liveSurface.bytes,
               liveScanoutEnabled ? "exposed to a program" : "not exposed (rednavi_navi33_live_scanout=1 exposes it)");
+}
+
+// The laboratory switch of the display engine (checkpoint 0.0.118). One call runs a whole batch of register
+// reads and writes, waits and delays, VRAM reads and writes of the DMCUB mailbox, and retimes of the head, so
+// that a mode set can be prototyped from user space without a kext change for every experiment. modeLock is
+// held for the batch: it is the lock the page flips take (present() sleeps under it too), so a batch is atomic
+// against them, and it is the same order every display call uses, the client's lock and then modeLock. Reading
+// the registers of a display block that is not clocked can hang the machine; the level is the operator's choice.
+IOReturn RedNaviProbe::dcnLab(const rn_uc_dcn_lab_op *ops, unsigned n, rn_uc_dcn_lab_result *out) {
+    if (!dcnLabLevelRead) {
+        dcnLabLevelRead = true;
+        uint32_t v = 0;
+        if (PE_parse_boot_argn("rednavi_dcn_lab", &v, sizeof(v)) && (v == 1 || v == 2)) dcnLabLevel = v;
+    }
+    if (!navi33Card || dcnLabLevel == 0 || !regs || !modeLock) return kIOReturnUnsupported;
+    // modeLock covers the shared mailbox-window state too, not only the batch.
+    RNLockGuard guard(modeLock);
+    if (!ops || n < 1 || n > RN_DCN_LAB_MAX) return kIOReturnBadArgument;
+    uint32_t seg1 = 0, seg2 = 0;
+    if (!ipBase(kRNHwIdDmu, &seg1, 1) || !ipBase(kRNHwIdDmu, &seg2, 2)) return kIOReturnUnsupported;
+
+    rn_dcn_lab::Limits lim {};
+    lim.segBase[1] = seg1;
+    lim.segBase[2] = seg2;
+    lim.barDwords = static_cast<uint32_t>(regs->getLength() / 4);
+    lim.vramBytes = static_cast<uint64_t>(vramMbytes) << 20;
+    lim.anyVramWrite = dcnLabLevel == 2;
+
+    // The mailbox window of the DMCUB is only needed when a write may go there: at level 1 a VRAM_WRITE is
+    // refused anywhere else, and at level 2 the window does not limit anything. Its four registers are the CW4
+    // of the display engine, from Linux's dcn_3_2_1_offset.h; what they hold on this card is UNVERIFIED.
+    bool wantWindow = false;
+    if (dcnLabLevel == 1) {
+        for (unsigned i = 0; i < n; i++)
+            if (ops[i].op == RN_DCN_LAB_VRAM_WRITE) { wantWindow = true; break; }
+    }
+    if (wantWindow && !dcnLabWindowDone) {
+        dcnLabWindowDone = true;
+        bool found = false;
+        uint64_t start = 0, bytes = 0;
+        uint32_t offLo = 0, offHi = 0, cw4Base = 0, cw4Top = 0;
+        if (seg2 + 0x1be < lim.barDwords) {
+            offLo = rd((seg2 + 0x1bd) * 4);
+            offHi = rd((seg2 + 0x1be) * 4);
+            cw4Base = rd((seg2 + 0x1a9) * 4);
+            cw4Top = rd((seg2 + 0x1b1) * 4);
+            found = rn_dcn_lab::mailboxWindow(offLo, offHi, cw4Base, cw4Top,
+                                              kRNVramMcBase, lim.vramBytes, &start, &bytes);
+            if (found) {
+                dcnLabWindowStart = start;
+                dcnLabWindowBytes = bytes;
+            }
+            const char *const wn[9] = {"level", "cw4_offset_low", "cw4_offset_high", "cw4_base", "cw4_top",
+                                       "window_found", "window_offset_low", "window_offset_high", "window_bytes"};
+            const uint32_t wv[9] = {
+                dcnLabLevel, offLo, offHi, cw4Base, cw4Top, found ? 1u : 0u,
+                static_cast<uint32_t>(start & 0xffffffffu), static_cast<uint32_t>(start >> 32),
+                static_cast<uint32_t>(bytes)
+            };
+            rnPublish(this, "navi33-dcn-lab", wn, wv, 9);
+        }
+    }
+    if (wantWindow) {
+        lim.mailboxStart = dcnLabWindowStart;
+        lim.mailboxBytes = dcnLabWindowBytes;
+    }
+
+    unsigned bad = 0;
+    if (rn_dcn_lab::validate(ops, n, lim, &bad) != rn_dcn_lab::Check::Ok) return kIOReturnBadArgument;
+
+    out->done = 0;
+    out->status = 0;
+    for (unsigned i = 0; i < n; i++) {
+        const rn_uc_dcn_lab_op &o = ops[i];
+        switch (o.op) {
+        case RN_DCN_LAB_READ: {
+            uint32_t d = 0;
+            rn_dcn_lab::regIndex(lim, o.reg, &d);      // the batch was validated: this cannot fail
+            out->v[i] = rd(d * 4);
+            break;
+        }
+        case RN_DCN_LAB_WRITE: {
+            uint32_t d = 0;
+            rn_dcn_lab::regIndex(lim, o.reg, &d);
+            const uint32_t off = d * 4;
+            if (o.mask == 0xffffffffu) {
+                wr(off, o.value);
+                out->v[i] = o.value;
+            } else {
+                const uint32_t old = rd(off);
+                wr(off, (old & ~o.mask) | (o.value & o.mask));
+                out->v[i] = old;
+            }
+            break;
+        }
+        case RN_DCN_LAB_WAIT: {
+            uint32_t d = 0;
+            rn_dcn_lab::regIndex(lim, o.reg, &d);
+            const uint32_t off = d * 4;
+            const uint64_t deadline = rnClockNanoseconds() + static_cast<uint64_t>(o.timeout_us) * 1000ull;
+            uint32_t v = rd(off);
+            while ((v & o.mask) != (o.value & o.mask)) {
+                if (rnClockNanoseconds() >= deadline) {
+                    out->v[i] = v;
+                    out->status = 1;
+                    out->done = i;
+                    return kIOReturnSuccess;
+                }
+                IODelay(50);
+                v = rd(off);
+            }
+            out->v[i] = v;
+            break;
+        }
+        case RN_DCN_LAB_DELAY: {
+            const uint32_t ms = o.value / 1000, us = o.value % 1000;
+            if (ms) IOSleep(ms);
+            if (us) IODelay(us);
+            break;
+        }
+        case RN_DCN_LAB_VRAM_READ: {
+            const uint64_t off = (static_cast<uint64_t>(o.hi) << 32) | o.reg;
+            out->v[i] = vramRead(off);
+            break;
+        }
+        case RN_DCN_LAB_VRAM_WRITE: {
+            const uint64_t off = (static_cast<uint64_t>(o.hi) << 32) | o.reg;
+            vramWrite(off, o.value);
+            break;
+        }
+        case RN_DCN_LAB_RETIME:
+            if (!dcnLabRetime()) {
+                out->status = 2;
+                out->done = i;
+                return kIOReturnSuccess;
+            }
+            out->v[i] = static_cast<uint32_t>(liveTiming.framePeriodNs);
+            break;
+        default:
+            break;      // cannot happen: the batch was validated
+        }
+        out->done = i + 1;
+    }
+    return kIOReturnSuccess;
+}
+
+// The retime of the laboratory switch (checkpoint 0.0.118): the timing of pipe 0 is measured again, exactly as
+// navi33DcnState measures it, into a temporary. Only a result that is valid, whose phase agrees, and whose
+// geometry is still the one of the live surface is published; the lab changes timing, never geometry, so a
+// snapshot whose viewport or pitch moved is a failure and liveTiming keeps what it had.
+bool RedNaviProbe::dcnLabRetime() {
+    rn_navi33::dcn321::Device dev;
+    rn_navi33::dcn321::Reader reader;
+    if (!navi33DcnDevice(dev, reader)) return false;
+    rn_navi33::dcn321::Snapshot s, again;
+    if (rn_navi33::dcn321::snapshot(dev, reader, 0, s) != rn_navi33::dcn321::Error::Ok) return false;
+    IOSleep(20);
+    if (rn_navi33::dcn321::snapshot(dev, reader, 0, again) != rn_navi33::dcn321::Error::Ok) return false;
+    const bool advancing = rn_navi33::dcn321::frameAdvanced(s.frame, again.frame);
+    if (!liveSurface.valid || !s.otgEnabled || !s.clockOn || !advancing ||
+        s.viewportWidth != liveSurface.width || s.viewportHeight != liveSurface.height ||
+        s.pitchPixels * 4u != liveSurface.pitchBytes) return false;
+    LiveTiming t;
+    navi33DcnTiming(s, advancing, dev, reader, t);
+    if (!t.valid || !t.phaseValid || t.framePeriodNs == 0) return false;
+    liveTiming = t;
+    // The same answers the boot-time publish gives, now with the new timing.
+    const rn_mode m = navi33RnMode();
+    { OSData *d = OSData::withBytes(&m, sizeof(m)); if (d) { setProperty("fb-timing", d); d->release(); } }
+    setProperty("fb-refresh", liveTiming.refreshHz, 32);
+    const char *const rn[6] = {"refresh_hz", "frame_period_ns", "h_total", "v_total", "pixel_clock_khz", "timing_agrees"};
+    const uint32_t rv[6] = {liveTiming.refreshHz,
+                            static_cast<uint32_t>(liveTiming.framePeriodNs & 0xffffffffu),
+                            liveTiming.htotal, liveTiming.vtotal, liveTiming.pclkKhz,
+                            liveTiming.timingAgrees ? 1u : 0u};
+    rnPublish(this, "navi33-lab-retime", rn, rv, 6);
+    return true;
 }
 
 void RedNaviProbe::dumpRegs(const RNMailboxReg *list, size_t count, const char *property) {
@@ -3476,6 +3693,7 @@ class IOAccelRedNaviClient : public IOUserClient {
     int *boIdx {nullptr};                          // handle - 1 -> index in the probe's buffer table, -1 for a free handle
     uint32_t boUsed {0};
     task_t importTask {nullptr};
+    bool admin {false};                            // the opener is an administrator (the laboratory switch asks for it whatever rednavi_uc_anyone says)
     struct Map { uint64_t va; uint64_t size; uint32_t handle; bool used; };
     static constexpr uint32_t kMaxMaps = 65536;
     Map *maps {nullptr};                           // what is mapped in this connection's address space
@@ -4323,7 +4541,11 @@ public:
                 if (in->count == 0 || in->count > 64 || (in->offset & 3) || in->offset >= (static_cast<uint64_t>(gpuOwner->vramMbytes) << 20) - 256) break;
                 rn_uc_vram_peek_result *o = static_cast<rn_uc_vram_peek_result *>(args->structureOutput);
                 memset(o, 0, sizeof(*o));
-                for (uint32_t i = 0; i < in->count; i++) o->v[i] = gpuOwner->vramRead(in->offset + i * 4ull);
+                {
+                    // vramRead is an index/data pair: hold modeLock so a lab VRAM_WRITE cannot land between them.
+                    RNLockGuard guard(gpuOwner->modeLock);
+                    for (uint32_t i = 0; i < in->count; i++) o->v[i] = gpuOwner->vramRead(in->offset + i * 4ull);
+                }
                 rc = kIOReturnSuccess;
             }
             break;
@@ -4599,6 +4821,24 @@ public:
                 rc = kIOReturnSuccess;
             }
             break;
+        case RN_UC_DCN_LAB: {
+            // Checkpoint 0.0.118: the laboratory switch of the display engine, a batch of register and mailbox
+            // operations for prototyping a mode set from user space. Administrators only, whatever
+            // rednavi_uc_anyone says, and off without the boot-arg rednavi_dcn_lab. Reading the registers of a
+            // display block that is not clocked can hang the machine.
+            const size_t inSize = args->structureInputSize;
+            if (inSize == 0 || inSize % sizeof(rn_uc_dcn_lab_op) != 0 ||
+                inSize > RN_DCN_LAB_MAX * sizeof(rn_uc_dcn_lab_op) ||
+                args->structureOutputSize != sizeof(rn_uc_dcn_lab_result) ||
+                !args->structureInput || !args->structureOutput ||
+                args->scalarInputCount != 0 || args->scalarOutputCount != 0) break;
+            if (!admin) { rc = kIOReturnNotPrivileged; break; }
+            rn_uc_dcn_lab_result *o = static_cast<rn_uc_dcn_lab_result *>(args->structureOutput);
+            memset(o, 0, sizeof(*o));
+            rc = gpuOwner->dcnLab(static_cast<const rn_uc_dcn_lab_op *>(args->structureInput),
+                                  static_cast<unsigned>(inSize / sizeof(rn_uc_dcn_lab_op)), o);
+            break;
+        }
         }
         IOLockUnlock(lock);
         return rc;
@@ -4659,6 +4899,7 @@ IOReturn RedNaviProbe::newUserClient(task_t owningTask, void *securityID, UInt32
     IOAccelRedNaviClient *c = OSTypeAlloc(IOAccelRedNaviClient);
     if (!c) return kIOReturnNoMemory;
     c->importTask = owningTask;
+    c->admin = IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
     if (!c->initWithTask(owningTask, securityID, type) || !c->attach(this) || !c->start(this)) {
         c->detach(this);
         c->release();
@@ -4667,12 +4908,6 @@ IOReturn RedNaviProbe::newUserClient(task_t owningTask, void *securityID, UInt32
     *handler = c;
     return kIOReturnSuccess;
 }
-
-struct RNLockGuard {
-    IOLock *l;
-    explicit RNLockGuard(IOLock *lk) : l(lk) { if (l) IOLockLock(l); }
-    ~RNLockGuard() { if (l) IOLockUnlock(l); }
-};
 
 void RedNaviProbe::destroyBo(int idx) {
     RNLockGuard g(boLock);
@@ -5840,17 +6075,9 @@ void RedNaviProbe::publishLiveScanout() {
 // the day and its place in the VRAM is read from the registers of the display engine, not chosen, so the probe has to
 // publish them from what it read. The physical address is the address of the aperture of the VRAM plus the offset of the
 // surface in it, which is not the fixed place the other card uses.
-void RedNaviProbe::publishScanoutGeometry() {
-    if (!liveSurface.valid || !liveTiming.valid || !navi33Aperture) return;
-    const uint64_t phys = static_cast<uint64_t>(navi33Aperture->getPhysicalAddress()) + liveSurface.off;
-    setProperty("fb-width", liveSurface.width, 32);
-    setProperty("fb-height", liveSurface.height, 32);
-    setProperty("fb-pitch", liveSurface.pitchBytes, 32);
-    setProperty("fb-scanout-phys", phys, 64);
-    if (liveScanoutEnabled && navi33Scan.known && navi33Scan.ownCount >= 2)
-        setProperty("rednavi-dcn-direct-capable", kOSBooleanTrue);
-    // The timing of the head, in the layout of struct rn_mode of RedNavi/edid.h: the accelerator reads it as raw bytes and
-    // builds the detailed timing the window server reads from it.
+// The timing of the head in the layout of struct rn_mode of RedNavi/edid.h (checkpoint 0.0.118): the framebuffer's
+// provider for the timing reads it as raw bytes, and the lab retime publishes the same fill.
+rn_mode RedNaviProbe::navi33RnMode() const {
     rn_mode m {};
     m.pclk_khz = liveTiming.pclkKhz;
     m.hactive = liveTiming.hactive;
@@ -5866,6 +6093,21 @@ void RedNaviProbe::publishScanoutGeometry() {
     m.hsync_pos = liveTiming.hsyncPos;
     m.vsync_pos = liveTiming.vsyncPos;
     m.refresh_hz = static_cast<uint16_t>(liveTiming.refreshHz);
+    return m;
+}
+
+void RedNaviProbe::publishScanoutGeometry() {
+    if (!liveSurface.valid || !liveTiming.valid || !navi33Aperture) return;
+    const uint64_t phys = static_cast<uint64_t>(navi33Aperture->getPhysicalAddress()) + liveSurface.off;
+    setProperty("fb-width", liveSurface.width, 32);
+    setProperty("fb-height", liveSurface.height, 32);
+    setProperty("fb-pitch", liveSurface.pitchBytes, 32);
+    setProperty("fb-scanout-phys", phys, 64);
+    if (liveScanoutEnabled && navi33Scan.known && navi33Scan.ownCount >= 2)
+        setProperty("rednavi-dcn-direct-capable", kOSBooleanTrue);
+    // The timing of the head, in the layout of struct rn_mode of RedNavi/edid.h: the accelerator reads it as raw bytes and
+    // builds the detailed timing the window server reads from it.
+    const rn_mode m = navi33RnMode();
     { OSData *t = OSData::withBytes(&m, sizeof(m)); if (t) { setProperty("fb-timing", t); t->release(); } }
     IOLog("RedNavi: the geometry of the scanout: physical 0x%llx, %ux%u, pitch %u bytes, %ux%u@%u, %u kHz\n",
           (unsigned long long)phys, liveSurface.width, liveSurface.height, liveSurface.pitchBytes,

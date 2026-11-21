@@ -237,6 +237,9 @@ const char *rn_hang_dump(rn_hang *h, const char *dir, uint64_t serial, const cha
         // The file is not whole: say so in it, as far as the disk allows.
         rn_hang_truncated(f);
     }
+    if (fflush(f) != 0) failed = 1;
+    const int fd = fileno(f);
+    if (!failed && fd >= 0) (void)fsync(fd);
     if (fclose(f) != 0) failed = 1;
     if (failed) return NULL;
 

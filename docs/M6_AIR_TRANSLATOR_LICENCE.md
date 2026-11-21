@@ -17,7 +17,7 @@ repository.** The translator that is used is the one built from `Helemen7/rn-air
 - The texts of the licence: `LGPL-3.0-or-later.txt` and `GPL-3.0.txt`, in `RedNaviMTL/licenses/` and in the bundle under `Contents/Resources/licenses/`.
 
 The library is loaded by path from the directory the plug-in finds next to itself (`RedNaviMTL/rn_vk.c`: the bundle's own `Contents/Resources/vk`, or
-`/Library/Application Support/RedNavi/vk`). The plug-in looks up three names in it: `rn_air_translate_stage`, `rn_air_translate_stage_fc` and `rn_air_free`.
+`/Library/Application Support/RedNavi/vk`). The plug-in looks up four names in it: `rn_air_translate_stage`, `rn_air_translate_stage_fc`, `rn_air_translate_stage_tg` and `rn_air_free`.
 Metal 0.0.16 also checks for `rn_air_cache_only_supported` in WindowServer.
 The paired `rn-air2spirv` build reads prepared AIR text with `RN_AIR_CACHE_ONLY=1`.
 WindowServer reads the prewarmed SPIR-V cache, retains new modules in memory
@@ -26,18 +26,23 @@ and leaves shared cache writes to the prewarm tool.
 ## The 64-slot upstream build
 
 The upstream x86_64 library with source SHA-256
-`579cb1778c2ea85fa94953e7d9d126da699e732ef69e74c26cdf069653f386a3`
-(Mach-O UUID `AFD7456F-466C-3BBE-B405-9388CF873B26`) is the one paired with
-the plug-in now. It is the build of 2026-11-21; the build of 2026-11-19
-(`58f28ad3c0695f2ed89b2a237f2affd13893173fd14edea2bf4a2b4c22bc4b96`) is kept
-at `/Users/Shared/rednavi-air/vk-upstream64/librn_air2spirv.dylib.58f28ad3.bak`
-and is refused by the UUID check. The ad-hoc signature of the library is
+`ba36da596ab127676490b170f8fcfdaae905f0b2426f0d7850e8ec21f655fd33`
+(Mach-O UUID `E068F0CE-3E5E-3693-A659-0797BC1A64EF`) is the one paired with
+the plug-in now. It fixes `writable` reporting for samplers and sampled textures,
+folds omitted function constants as not defined (0) so the generic vertex shader
+workaround is no longer needed, and adds `ThreadgroupBuffer` support (binding
+kind 7, no descriptor, plus `rn_air_translate_stage_tg` for dynamic lengths from
+`setThreadgroupMemoryLength:atIndex:`). The earlier builds of 2026-11-21
+(`579cb1778c2ea85fa94953e7d9d126da699e732ef69e74c26cdf069653f386a3`) and
+2026-11-19 (`58f28ad3c0695f2ed89b2a237f2affd13893173fd14edea2bf4a2b4c22bc4b96`)
+are kept as `.bak` files in `/Users/Shared/rednavi-air/vk-upstream64` and are
+refused by the UUID check. The ad-hoc signature of the library is
 reproducible for the same bytes and the same file name (its identifier is the
 name of the file and the UUID of the library), so the SHA-256 of a signed copy
 (`RN_AIR_ADHOC_HASH` in the Makefile) names the copy that ships in the bundle.
 Its 64-slot result has the same exported names as the 32-slot result, so the
-plug-in checks the Mach-O UUID before calling either translation entry point.
-What the build of 2026-11-21 changes is measured in
+plug-in checks the Mach-O UUID before calling any translation entry point.
+The previous build's measurement is in
 [docs/logs/2026-11-21-air-upstream-579cb177](logs/2026-11-21-air-upstream-579cb177/README.md).
 The library remains external. The Makefile looks for it and the translator
 tools under `/Users/Shared/rednavi-air/vk-upstream64` or in `RN_AIR_DIR`.

@@ -106,6 +106,7 @@ int main(int argc, char **argv) {
             [RN_AIR_BUFFER] = "buffer", [RN_AIR_TEXTURE] = "texture", [RN_AIR_STORAGE_IMAGE] = "storage image",
             [RN_AIR_SAMPLER] = "sampler", [RN_AIR_STATIC_SAMPLER] = "static sampler",
             [RN_AIR_NULL_TEXTURE] = "null texture", [RN_AIR_COLOR_INPUT] = "colour input",
+            [RN_AIR_THREADGROUP_BUFFER] = "threadgroup buffer",
         };
         for (unsigned b = 0; b < info.binding_count; b++) {
             const rn_air_binding *binding = &info.bindings[b];

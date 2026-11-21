@@ -26,7 +26,7 @@ def outcomes(stage):
 assert outcomes("submit") == [(0, 1), (0, 2), (0, 1), (-2, 0), (0, 1), (0, 1)]
 assert outcomes("fence_wait") == [(0, 0), (0, 0), (2, 1), (0, 0), (0, 0)]
 assert outcomes("recovery_wait") == [(0, 0)]
-assert outcomes("retire") == [(3, -1), (2, -1), (0, -1), (0, -1)]
+assert outcomes("retire") == [(3, -1), (2, -1), (0, -1), (2, -1), (0, -1)]
 assert len(outcomes("record")) == 4
 assert [int(e["bytes"]) for e in events if e["stage"] == "readback_encode"] == [28] * 3
 assert [(int(e["ns"]), int(e["bytes"])) for e in events if e["stage"] == "readback_gpu_sample"] == [(125, 28)] * 2

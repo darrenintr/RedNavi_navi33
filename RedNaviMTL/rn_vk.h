@@ -59,18 +59,27 @@ rn_vk_image *rn_vk_image_create_samples(rn_vk *vk, int format, uint32_t width, u
 typedef enum { RN_IMAGE_2D, RN_IMAGE_2D_ARRAY, RN_IMAGE_3D, RN_IMAGE_CUBE, RN_IMAGE_CUBE_ARRAY, RN_IMAGE_1D, RN_IMAGE_1D_ARRAY } rn_vk_image_type;
 rn_vk_image *rn_vk_image_create_layout(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t depth,
     uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type type);
+rn_vk_image *rn_vk_image_create_layout_swizzle(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t depth,
+    uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type type, const unsigned swizzle[4]);
 rn_vk_image *rn_vk_image_create_surface(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t surface_id);
 rn_vk_image *rn_vk_image_create_surface_plane(rn_vk *vk, int format, uint32_t width, uint32_t height,
     uint32_t surface_id, uint32_t plane, size_t pitch);
+rn_vk_image *rn_vk_image_create_surface_plane_swizzle(rn_vk *vk, int format, uint32_t width, uint32_t height,
+    uint32_t surface_id, uint32_t plane, size_t pitch, const unsigned swizzle[4]);
 int rn_vk_image_ensure_staging(rn_vk *vk, rn_vk_image *image);
 // Realizes a lazy surface image and its staging buffer for a write-only render target without zeroing or marking it dirty.
 int rn_vk_image_prepare_target(rn_vk *vk, rn_vk_image *image);
 // The host copy of a surface image holds the content of that surface as of the last sync: a surface that did not change is neither copied nor uploaded.
 rn_vk_buffer *rn_vk_import_read_only_host(rn_vk *vk, void *address, size_t bytes);
+rn_vk_buffer *rn_vk_image_host_import(rn_vk *vk, rn_vk_image *img, void *address, size_t bytes);
+int rn_vk_image_host_import_refused(const rn_vk_image *img);
+int rn_vk_image_host_imported(const rn_vk_image *img);
+void rn_vk_image_set_host_imported(rn_vk_image *img, int imported);
 typedef struct {
     rn_vk_image *image;
     rn_vk_buffer *source;
     size_t pitch;
+    size_t offset;
 } rn_vk_host_copy;
 // 1 copied, 0 unavailable (use staging), -1 submission error.
 int rn_vk_surface_copy_from_host(rn_vk *vk, rn_vk_image *root, rn_vk_buffer *source, size_t pitch);
@@ -83,10 +92,14 @@ void rn_vk_image_set_mirror_valid(rn_vk_image *img, int valid);
 void rn_vk_image_set_gpu_seed(rn_vk_image *img, uint32_t seed);
 void rn_vk_image_clear_gpu_seed(rn_vk_image *img);
 int rn_vk_image_gpu_seed_matches(const rn_vk_image *img, uint32_t seed);
+int rn_vk_image_surface_seed(const rn_vk_image *img, uint32_t *seed, int *untrusted, unsigned *clean);
+void rn_vk_image_set_surface_seed(rn_vk_image *img, uint32_t seed, int valid, int untrusted, unsigned clean);
 rn_vk_size_alignment rn_vk_heap_image_requirements(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t depth,
     uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type type);
 rn_vk_image *rn_vk_heap_image_create(rn_vk *vk, rn_vk_heap *heap, uint64_t offset, int format,
     uint32_t width, uint32_t height, uint32_t depth, uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type type);
+rn_vk_image *rn_vk_heap_image_create_swizzle(rn_vk *vk, rn_vk_heap *heap, uint64_t offset, int format,
+    uint32_t width, uint32_t height, uint32_t depth, uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type type, const unsigned swizzle[4]);
 uint64_t rn_vk_image_heap_offset(const rn_vk_image *image);
 int rn_vk_image_make_aliasable(rn_vk_image *image);
 void *rn_vk_image_staging(rn_vk_image *img);                        // width * height texels, rows packed (width * texel bytes)
@@ -114,6 +127,7 @@ typedef struct {
     uint32_t pixel_coords;               // 1: unnormalized coordinates
     uint32_t border;                     // 0 transparent black, 1 opaque black, 2 opaque white
     float lod_min, lod_max;
+    uint32_t compare_enable, compare_op; // VkCompareOp when compare_enable != 0
 } rn_vk_sampler_desc;
 rn_vk_sampler *rn_vk_sampler_create(rn_vk *vk, const rn_vk_sampler_desc *d);
 void rn_vk_sampler_destroy(rn_vk *vk, rn_vk_sampler *s);
@@ -176,13 +190,14 @@ void rn_vk_render_destroy(rn_vk *vk, rn_vk_render *r);
 
 typedef struct { rn_vk_image *image; int clear; float color[4]; int discard; rn_vk_image *resolve; } rn_vk_target;
 typedef struct { rn_vk_image *image; int clear_depth, clear_stencil; float depth; uint32_t stencil; int discard; } rn_vk_depth_target;
+#define RN_VK_MAX_VERTEX_BINDINGS 32
 typedef struct {
     rn_vk_render *pipe;
     const rn_vk_arg *vargs, *fargs;                    // one per binding of the vertex and fragment module
     int has_viewport; double viewport[6];              // x, y, width, height, znear, zfar (Metal's); default: the whole target
     int has_scissor; uint32_t scissor[4];              // x, y, width, height; default: the whole target
     uint32_t first_vertex, vertex_count, instance_count, first_instance;
-    const rn_vk_vbuf *vbufs;                           // 16 entries, by vertex buffer binding (used for the bindings the pipeline declares)
+    const rn_vk_vbuf *vbufs;                           // RN_VK_MAX_VERTEX_BINDINGS entries, by vertex buffer binding (used for the bindings the pipeline declares)
     int has_blend_color; float blend_color[4];
     int barrier_before;
     float depth_bias[3];                               // constant, slope, clamp
@@ -196,6 +211,9 @@ typedef struct {
 // waits for the host copies before CPU access, a compute dispatch, or an event.
 enum { RN_VK_RENDER_BATCH_LIMIT = 64 };
 typedef struct rn_vk_render_batch rn_vk_render_batch;
+// Records read-only host-pointer copies at the start of an active render batch.
+// 1 recorded, 0 unavailable (use staging), -1 invalid arguments or allocation failure.
+int rn_vk_render_batch_import_host(rn_vk_render_batch *batch, const rn_vk_host_copy *copies, unsigned count);
 int rn_vk_render_batch_writes_image(const rn_vk_render_batch *batch, const rn_vk_image *image);
 // Records a copy after the batch's final use of an image it wrote.
 // The caller may publish the reserved scanout slot after finish succeeds.

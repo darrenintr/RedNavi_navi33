@@ -4,11 +4,11 @@
 
 int rn_test_binding_reset(id<MTLDevice> device) {
     const unsigned kinds[1] = {RN_VK_BUFFER}, indices[1] = {0};
-    RedNaviMTLBuffer *buffers[16] = {nil};
-    uint64_t offsets[16] = {8192};
-    NSData *bytes[16] = {nil};
-    RedNaviMTLTexture *textures[16] = {nil};
-    RedNaviMTLSamplerState *samplers[16] = {nil};
+    RedNaviMTLBuffer *buffers[RN_MTL_MAX_BUFFERS] = {nil};
+    uint64_t offsets[RN_MTL_MAX_BUFFERS] = {8192};
+    NSData *bytes[RN_MTL_MAX_BUFFERS] = {nil};
+    RedNaviMTLTexture *textures[RN_MTL_MAX_TEXTURES] = {nil};
+    RedNaviMTLSamplerState *samplers[RN_MTL_MAX_SAMPLERS] = {nil};
     rn_vk_arg args[1] = {{0}};
     NSMutableArray<NSValue *> *temporaries = [NSMutableArray new];
     rn_vk *vk = rn_vk_shared();

@@ -22,9 +22,37 @@ OFF=/Users/Shared/rednavi-off
 # The restarts that the local tooling asked for. The tooling appends a line before it kills the window
 # server; the watchdog takes them out of the count, because a restart that was asked for is not a crash.
 REQUESTED=/Users/Shared/rednavi-live/windowserver-restarts-requested
+HANG_DIR=/Users/Shared/rednavi-hangs
 WINDOW=600           # the seconds the restarts are counted in
 LIMIT=3              # the restarts that mean the path of the card is not to be trusted
 say() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG"; }
+
+find_hang_dump() {
+    ws_pid=$1
+    min_ts=$2
+    for d in "$HANG_DIR" /Users/Shared /private/tmp; do
+        for f in "$d/rednavi-hang-${ws_pid}-"*.log; do
+            [ -f "$f" ] || continue
+            base=${f##*/}
+            rest=${base#rednavi-hang-${ws_pid}-}
+            ts=${rest%%-*}
+            case "$ts" in
+                ''|*[!0-9]*) continue ;;
+            esac
+            if [ "$ts" -ge "$min_ts" ]; then
+                printf '%s\n' "$f"
+                return 0
+            fi
+        done
+    done
+    return 1
+}
+
+gfx_fault_status() {
+    /usr/sbin/ioreg -rn RedNaviProbe -d1 -l -w0 2>/dev/null \
+        | sed -n 's/.*"navi33-mmhub-vm" = {[^}]*"gfx_fault_status"=\([0-9][0-9]*\).*/\1/p' \
+        | head -1
+}
 
 [ -e "$DIRECT" ] || exit 0          # the desktop is not on the card: nothing to watch
 trial=$(cat "$DIRECT" 2>/dev/null || true)
@@ -57,6 +85,34 @@ changes=$(awk -v boot="$boot_start" -v now="$now" -v window="$WINDOW" '
 asked=$(awk -v boot="$boot_start" -v now="$now" -v window="$WINDOW" '$1 >= boot && $1 > now - window' "$REQUESTED" 2>/dev/null | wc -l | tr -d ' ')
 count=$((changes - asked))
 [ "$count" -lt 0 ] && count=0
+
+if [ -n "$pid" ]; then
+    hang_file=$(find_hang_dump "$pid" "$boot_start" || true)
+    if [ -n "$hang_file" ]; then
+        case "$hang_file" in
+            /private/tmp/*)
+                mkdir -p "$HANG_DIR" 2>/dev/null || true
+                chmod 1777 "$HANG_DIR" 2>/dev/null || true
+                saved="$HANG_DIR/${hang_file##*/}"
+                if [ ! -e "$saved" ] && cp "$hang_file" "$saved" 2>/dev/null; then
+                    hang_file=$saved
+                fi
+                ;;
+        esac
+        fault=$(gfx_fault_status || true)
+        fault=${fault:-0}
+        if [ "$fault" != "0" ] || [ "$((count + 1))" -ge "$LIMIT" ]; then
+            say "window server $pid hung (gfx_fault_status=$fault, restarts=$count, dump=$hang_file): arming software fallback and restarting WindowServer"
+            touch "$OFF"
+            rm -f "$DIRECT"
+            /usr/bin/killall -9 WindowServer 2>/dev/null || true
+            exit 0
+        fi
+        say "window server $pid hung (dump=$hang_file, gfx_fault_status=0): restarting WindowServer"
+        /usr/bin/killall -9 WindowServer 2>/dev/null || true
+        exit 0
+    fi
+fi
 
 if [ "$count" -ge "$LIMIT" ]; then
     say "the display session on the card did not stay up $count times in $WINDOW seconds: the software path is armed"

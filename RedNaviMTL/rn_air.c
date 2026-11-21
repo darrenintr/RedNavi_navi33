@@ -30,6 +30,8 @@ typedef int (*translate_stage_fn)(unsigned, const void *, size_t, const char *, 
 static translate_stage_fn g_translate;
 typedef int (*translate_fc_fn)(unsigned, const void *, size_t, const char *, const rn_air_const *, unsigned, rn_air_kernel_info *, uint32_t **, size_t *, char *, size_t);
 static translate_fc_fn g_translate_fc;
+typedef int (*translate_tg_fn)(unsigned, const void *, size_t, const char *, const rn_air_const *, unsigned, const rn_air_tg *, unsigned, rn_air_kernel_info *, uint32_t **, size_t *, char *, size_t);
+static translate_tg_fn g_translate_tg;
 static free_fn g_free;
 static char g_ll_dir[1200];
 
@@ -53,7 +55,7 @@ static const char *air_dir(const char *dir) {
 // The UUID survives code signing, so an old bundle or a directory override fails before any call.
 static int translator_matches_abi(void *translate) {
     static const uint8_t uuid[] = {
-        0xaf, 0xd7, 0x45, 0x6f, 0x46, 0x6c, 0x3b, 0xbe, 0xb4, 0x05, 0x93, 0x88, 0xcf, 0x87, 0x3b, 0x26,
+        0xe0, 0x68, 0xf0, 0xce, 0x3e, 0x5e, 0x36, 0x93, 0xa6, 0x59, 0x07, 0x97, 0xbc, 0x1a, 0x64, 0xef,
     };
     Dl_info image;
     if (!dladdr(translate, &image)) return 0;
@@ -129,9 +131,10 @@ static int load_translator(const char *dir, char *err, size_t errlen) {
             return 1;
         }
     }
-    g_translate = (translate_stage_fn)translate;
     g_translate_fc = (translate_fc_fn)dlsym(lib, "rn_air_translate_stage_fc");
+    g_translate_tg = (translate_tg_fn)dlsym(lib, "rn_air_translate_stage_tg");
     g_free = release;
+    g_translate = (translate_stage_fn)translate;
     return 0;
 }
 
@@ -294,7 +297,7 @@ static uint64_t translator_stamp(const char *dir) {
     return h ? h : 1;
 }
 
-static uint64_t cache_key(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts) {
+static uint64_t cache_key(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs) {
     pthread_mutex_lock(&g_stamp_mu);
     if (!lib_stamp) lib_stamp = translator_stamp(dir);
     const uint64_t stamp = lib_stamp;
@@ -306,11 +309,17 @@ static uint64_t cache_key(const char *dir, int stage, const void *bitcode, size_
     h = rn_air_hash(h, &stage, sizeof(stage));
     h = rn_air_hash(h, entry, strlen(entry) + 1);
     h = rn_air_hash(h, bitcode, bytes);
+    h = rn_air_hash(h, &nconsts, sizeof(nconsts));
     for (unsigned i = 0; i < nconsts; i++) {
         h = rn_air_hash(h, &consts[i].index, sizeof(int32_t));
         if (consts[i].name) h = rn_air_hash(h, consts[i].name, strlen(consts[i].name) + 1);
         h = rn_air_hash(h, &consts[i].size, sizeof(uint32_t));
         h = rn_air_hash(h, consts[i].data, consts[i].size);
+    }
+    h = rn_air_hash(h, &ntgs, sizeof(ntgs));
+    for (unsigned i = 0; i < ntgs; i++) {
+        h = rn_air_hash(h, &tgs[i].index, sizeof(uint32_t));
+        h = rn_air_hash(h, &tgs[i].bytes, sizeof(uint32_t));
     }
     return h;
 }
@@ -519,61 +528,19 @@ int rn_air_translate_stage(const char *dir, int stage, const void *bitcode, size
     return rn_air_translate_stage_fc(dir, stage, bitcode, bytes, entry, NULL, 0, info, spirv, spirv_bytes, err, errlen);
 }
 
-// In the QuartzCore 24H232 generic vertex shader, both matrix predicates
-// are true when fc_generic is true. The paired translator loses that result
-// when the other operand of the OR is undefined. These three constants only
-// feed initializer expressions whose values are independent of them on
-// the generic path. Supply omitted values for this exact AIR payload.
-static unsigned quartzcore_matrix_constants(int stage, const void *bitcode, size_t bytes, const char *entry,
-        const rn_air_const *consts, unsigned count, rn_air_const *adjusted, unsigned capacity) {
-    static const struct { int32_t index; const char *name; } fields[] = {
-        {0, "fc_generic"}, {3, "fc_vertex_layout"}, {51, "fc_texcoord_count0"}, {52, "fc_texcoord_count1"},
-    };
-    const unsigned field_count = sizeof(fields) / sizeof(fields[0]);
-    if (stage != RN_AIR_VERTEX || !count || count > capacity - (field_count - 1) ||
-        strcmp(entry, "fixed_vert_lpf_gen") ||
-        rn_air_hash(RN_AIR_HASH_SEED, bitcode, bytes) != UINT64_C(0x81a09c4f51ecdad2)) return 0;
-
-    unsigned supplied = 0;
-    for (unsigned i = 0; i < count; i++) {
-        const rn_air_const *c = &consts[i];
-        for (unsigned j = 0; j < field_count; j++) {
-            if (c->index != fields[j].index && (!c->name || strcmp(c->name, fields[j].name))) continue;
-            const unsigned bit = 1u << j;
-            if (!j && ((supplied & bit) || c->size != 1 || !c->data || *(const uint8_t *)c->data != 1)) return 0;
-            supplied |= bit;
-        }
-    }
-    if (!(supplied & 1u) || supplied == (1u << field_count) - 1) return 0;
-
-    static const uint8_t zero = 0;
-    memcpy(adjusted, consts, count * sizeof(*consts));
-    for (unsigned j = 1; j < field_count; j++) {
-        if (!(supplied & (1u << j))) adjusted[count++] = (rn_air_const){fields[j].index, NULL, sizeof(zero), &zero};
-    }
-    return count;
-}
-
-static int translate_stage_fc(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen, int offline_staging) {
+static int translate_stage_tg(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen, int offline_staging) {
     if (load(dir, err, errlen)) return 1;
     if (nconsts && !g_translate_fc) { snprintf(err, errlen, "the AIR translator library has no rn_air_translate_stage_fc (function constants)"); return 1; }
-    const rn_air_const *requested_consts = consts;
-    const unsigned requested_count = nconsts;
-    rn_air_const adjusted[67];
-    const unsigned adjusted_count = quartzcore_matrix_constants(stage, bitcode, bytes, entry, consts, nconsts,
-        adjusted, sizeof(adjusted) / sizeof(adjusted[0]));
-    if (adjusted_count) {
-        consts = adjusted;
-        nconsts = adjusted_count;
-    }
+    if (ntgs && !tgs) { snprintf(err, errlen, "missing threadgroup memory length array"); return 1; }
+    if (ntgs && !g_translate_tg) { snprintf(err, errlen, "the AIR translator library has no rn_air_translate_stage_tg (threadgroup memory)"); return 1; }
     // The constants are recorded before the cache is looked at: a specialization that comes from the cache is
     // a specialization that is used, and the ones the cache was filled with are the ones that matter.
-    log_compositor_specialization(entry, requested_consts, requested_count);
+    log_compositor_specialization(entry, consts, nconsts);
     const char *cdir = cache_dir();
     const int use_memory_cache = !getenv("RN_AIR_NO_CACHE") && !getenv("RN_AIR_NO_MEMORY_CACHE");
     uint64_t key = 0;
     if (use_memory_cache || cdir) {
-        key = cache_key(dir, stage, bitcode, bytes, entry, consts, nconsts);
+        key = cache_key(dir, stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs);
         if (use_memory_cache && memory_cache_load(key, info, spirv, spirv_bytes)) return 0;
         if (cdir && cache_load(cdir, key, info, spirv, spirv_bytes)) {
             if (use_memory_cache) memory_cache_store(key, info, *spirv, *spirv_bytes);
@@ -594,8 +561,9 @@ static int translate_stage_fc(const char *dir, int stage, const void *bitcode, s
         if (flight) pthread_mutex_unlock(flight);
         return 1;
     }
-    int rc = nconsts ? g_translate_fc((unsigned)stage, bitcode, bytes, entry, consts, nconsts, info, spirv, spirv_bytes, err, errlen)
-                    : g_translate((unsigned)stage, bitcode, bytes, entry, info, spirv, spirv_bytes, err, errlen);
+    int rc = ntgs ? g_translate_tg((unsigned)stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, info, spirv, spirv_bytes, err, errlen)
+                  : nconsts ? g_translate_fc((unsigned)stage, bitcode, bytes, entry, consts, nconsts, info, spirv, spirv_bytes, err, errlen)
+                            : g_translate((unsigned)stage, bitcode, bytes, entry, info, spirv, spirv_bytes, err, errlen);
     if (!rc && info->binding_count > RN_AIR_MAX_BINDINGS) {
         snprintf(err, errlen, "%s reports %u AIR bindings (capacity %u)", entry, info->binding_count, RN_AIR_MAX_BINDINGS);
         g_free(*spirv, *spirv_bytes);
@@ -611,12 +579,16 @@ static int translate_stage_fc(const char *dir, int stage, const void *bitcode, s
     return rc;
 }
 
+int rn_air_translate_stage_tg(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
+    return translate_stage_tg(dir, stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, info, spirv, spirv_bytes, err, errlen, 0);
+}
+
 int rn_air_translate_stage_fc(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
-    return translate_stage_fc(dir, stage, bitcode, bytes, entry, consts, nconsts, info, spirv, spirv_bytes, err, errlen, 0);
+    return translate_stage_tg(dir, stage, bitcode, bytes, entry, consts, nconsts, NULL, 0, info, spirv, spirv_bytes, err, errlen, 0);
 }
 
 int rn_air_stage_for_prewarm(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
-    return translate_stage_fc(dir, stage, bitcode, bytes, entry, consts, nconsts, info, spirv, spirv_bytes, err, errlen, 1);
+    return translate_stage_tg(dir, stage, bitcode, bytes, entry, consts, nconsts, NULL, 0, info, spirv, spirv_bytes, err, errlen, 1);
 }
 
 int rn_air_translate(const char *dir, const void *bitcode, size_t bytes, const char *entry, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {

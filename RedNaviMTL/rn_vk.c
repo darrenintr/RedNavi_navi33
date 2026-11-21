@@ -56,6 +56,15 @@ typedef int (*rn_bridge_scanout_fn)(uint32_t, uint32_t *, uint32_t *, uint32_t *
 #define RN_VK_IMAGE_CACHE_STAGE_BYTES (192u << 20)
 
 typedef struct rn_vk_slab rn_vk_slab;
+typedef struct rn_vk_retired rn_vk_retired;
+
+struct rn_vk_retired {
+    rn_vk_retired *next;
+    uint64_t afterSerial;
+    rn_vk_buffer *buffer;
+    rn_vk_image *image;
+    rn_vk_slab *slab;
+};
 
 struct rn_vk {
     void *lib;
@@ -101,6 +110,13 @@ struct rn_vk {
     pthread_mutex_t slabLock;
     int slabInit;
     rn_vk_slab *slabs;
+    pthread_mutex_t retireLock;
+    int retireInit;
+    uint64_t retireSubmitted;
+    uint64_t retireCompleted;
+    unsigned submitHolders;
+    pthread_t submitOwner;
+    rn_vk_retired *retiredHead, *retiredTail;
     // Reusable scratch arrays for rn_vk_render_pass_attachments (protected by submitLock).
     VkDescriptorSetLayout *passLayouts;
     VkDescriptorSet *passAllocSets, *passSets;
@@ -186,15 +202,33 @@ void rn_profile_emit(const char *stage, const char *path, uint64_t duration,
     }
 }
 
+static void drain_retired(rn_vk *vk);
+
 static void lock_submit(rn_vk *vk) {
     uint64_t start = rn_profile_start();
     if (!start) {
         pthread_mutex_lock(&vk->submitLock);
-        return;
+    } else {
+        int attempt = pthread_mutex_trylock(&vk->submitLock);
+        if (attempt) pthread_mutex_lock(&vk->submitLock);
+        rn_profile_end("lock_wait", attempt == EBUSY ? "contended" : "uncontended", start, 0, 0);
     }
-    int attempt = pthread_mutex_trylock(&vk->submitLock);
-    if (attempt) pthread_mutex_lock(&vk->submitLock);
-    rn_profile_end("lock_wait", attempt == EBUSY ? "contended" : "uncontended", start, 0, 0);
+    if (vk->retireInit) {
+        pthread_mutex_lock(&vk->retireLock);
+        vk->submitOwner = pthread_self();
+        vk->submitHolders++;
+        pthread_mutex_unlock(&vk->retireLock);
+    }
+}
+
+static void unlock_submit(rn_vk *vk) {
+    if (vk->retireInit) {
+        pthread_mutex_lock(&vk->retireLock);
+        if (vk->submitHolders) vk->submitHolders--;
+        pthread_mutex_unlock(&vk->retireLock);
+    }
+    pthread_mutex_unlock(&vk->submitLock);
+    drain_retired(vk);
 }
 
 static VkResult allocate_memory(rn_vk *vk, const char *kind, const VkMemoryAllocateInfo *info,
@@ -272,6 +306,17 @@ struct rn_vk_image {
     int mirrorValid;                          // the host copy holds the content of that surface as of the last sync
     uint32_t gpuSeed;                         // IOSurface seed when the GPU image holds authoritative pixels (direct scanout)
     uint8_t gpuSeedValid;
+    uint32_t surfSeed;                        // IOSurface seed state kept on the cached image across Metal texture wrappers
+    uint8_t surfSeedValid;
+    uint8_t seedUntrusted;
+    unsigned seedClean;
+    rn_vk_buffer *hostImport;
+    void *hostImportAddress;
+    size_t hostImportBytes;
+    uint8_t hostImportRefused;
+    uint8_t hostImported;
+    unsigned swizzle[4];                      // canonical VkComponentSwizzle (0s when identity)
+    int hasSwizzle;
     atomic_int hostStale;
     VkDeviceSize allocationBytes;
     rn_vk_heap *heap;
@@ -367,6 +412,15 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
         return NULL;
     }
     vk->slabInit = 1;
+    if (pthread_mutex_init(&vk->retireLock, NULL)) {
+        pthread_mutex_destroy(&vk->slabLock);
+        pthread_mutex_destroy(&vk->submitLock);
+        pthread_mutex_destroy(&vk->renderPoolLock);
+        dlclose(vk->lib);
+        free(vk);
+        return NULL;
+    }
+    vk->retireInit = 1;
     PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)dlsym(vk->lib, "vk_icdGetInstanceProcAddr");
     typedef VkResult (*negotiate_t)(uint32_t *);
     negotiate_t neg = (negotiate_t)dlsym(vk->lib, "vk_icdNegotiateLoaderICDInterfaceVersion");
@@ -416,6 +470,7 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
     want.drawIndirectFirstInstance = have.drawIndirectFirstInstance;
     want.imageCubeArray = vk->cubeArray = have.imageCubeArray;
     want.depthBiasClamp = vk->depthBiasClamp = have.depthBiasClamp;
+    want.dualSrcBlend = have.dualSrcBlend;
     want.shaderInt64 = have.shaderInt64;                        // the translated vertex shaders declare Int64
     want.vertexPipelineStoresAndAtomics = have.vertexPipelineStoresAndAtomics;
     want.fragmentStoresAndAtomics = have.fragmentStoresAndAtomics;
@@ -474,6 +529,7 @@ void rn_vk_close(rn_vk *vk) {
     if (!vk) return;
     // An unconfirmed submission owns storage through process teardown.
     if (vk->quarantined || vk->frameSlots) return;
+    drain_retired(vk);
     image_cache_purge(vk);
     for (unsigned i = 0; i < RN_VK_FRAME_SLOTS; i++)
         if (vk->framePools[i]) vk->DestroyCommandPool(vk->dev, vk->framePools[i], NULL);
@@ -486,6 +542,7 @@ void rn_vk_close(rn_vk *vk) {
         vk->uploadCache[i] = NULL;
     }
     slab_purge_empty(vk);
+    drain_retired(vk);
     for (unsigned i = 0; i < RN_VK_RENDER_BATCH_LIMIT; i++)
         if (vk->renderPoolCache[i].handle) vk->DestroyDescriptorPool(vk->dev, vk->renderPoolCache[i].handle, NULL);
     for (unsigned i = 0; i < vk->fenceCacheCount; i++)
@@ -505,6 +562,7 @@ void rn_vk_close(rn_vk *vk) {
     free(vk->passWrites);
     free(vk->passBufInfo);
     free(vk->passImgInfo);
+    if (vk->retireInit) pthread_mutex_destroy(&vk->retireLock);
     if (vk->slabInit) pthread_mutex_destroy(&vk->slabLock);
     pthread_mutex_destroy(&vk->renderPoolLock);
     pthread_mutex_destroy(&vk->submitLock);
@@ -704,6 +762,75 @@ static int slab_alloc(rn_vk *vk, VkMemoryRequirements mr, int mapped, rn_vk_slab
     return 1;
 }
 
+static void slab_destroy_now(rn_vk *vk, rn_vk_slab *slab) {
+    if (!slab) return;
+    if (slab->memory && !vk->quarantined) vk->FreeMemory(vk->dev, slab->memory, NULL);
+    free(slab);
+}
+
+static void buffer_destroy_now(rn_vk *vk, rn_vk_buffer *b);
+static void image_destroy_now(rn_vk *vk, rn_vk_image *im);
+
+static int retire_try_defer(rn_vk *vk, rn_vk_buffer *buffer, rn_vk_image *image, rn_vk_slab *slab) {
+    if (!vk || !vk->retireInit) return 0;
+    pthread_mutex_lock(&vk->retireLock);
+    const int inFlight = vk->retireSubmitted > vk->retireCompleted;
+    const int otherSubmitting = vk->submitHolders > 0 && !pthread_equal(vk->submitOwner, pthread_self());
+    if (!inFlight && !otherSubmitting) {
+        pthread_mutex_unlock(&vk->retireLock);
+        return 0;
+    }
+    const uint64_t afterSerial = inFlight ? vk->retireSubmitted : (vk->retireSubmitted + 1);
+    rn_vk_retired *node = calloc(1, sizeof(*node));
+    if (node) {
+        node->afterSerial = afterSerial;
+        node->buffer = buffer;
+        node->image = image;
+        node->slab = slab;
+        if (vk->retiredTail) vk->retiredTail->next = node;
+        else vk->retiredHead = node;
+        vk->retiredTail = node;
+    }
+    pthread_mutex_unlock(&vk->retireLock);
+    return 1;
+}
+
+static void drain_retired(rn_vk *vk) {
+    if (!vk || !vk->retireInit || vk->quarantined) return;
+    rn_vk_retired *ready = NULL, *readyTail = NULL;
+    pthread_mutex_lock(&vk->retireLock);
+    if (vk->retiredHead && (vk->submitHolders == 0 || pthread_equal(vk->submitOwner, pthread_self()))) {
+        const int canDrainAll = vk->retireSubmitted == vk->retireCompleted && vk->submitHolders == 0;
+        rn_vk_retired *prev = NULL, *cur = vk->retiredHead;
+        while (cur) {
+            rn_vk_retired *next = cur->next;
+            if (canDrainAll || cur->afterSerial <= vk->retireCompleted) {
+                if (prev) prev->next = next;
+                else vk->retiredHead = next;
+                if (vk->retiredTail == cur) vk->retiredTail = prev;
+                cur->next = NULL;
+                if (readyTail) readyTail->next = cur;
+                else ready = cur;
+                readyTail = cur;
+            } else {
+                prev = cur;
+            }
+            cur = next;
+        }
+    }
+    pthread_mutex_unlock(&vk->retireLock);
+    while (ready) {
+        rn_vk_retired *next = ready->next;
+        if (!vk->quarantined) {
+            if (ready->buffer) buffer_destroy_now(vk, ready->buffer);
+            if (ready->image) image_destroy_now(vk, ready->image);
+            if (ready->slab) slab_destroy_now(vk, ready->slab);
+        }
+        free(ready);
+        ready = next;
+    }
+}
+
 static void slab_free(rn_vk *vk, rn_vk_slab *slab, rn_heap_region *region) {
     if (!slab || !vk->slabInit) return;
     int destroy = 0;
@@ -730,10 +857,7 @@ static void slab_free(rn_vk *vk, rn_vk_slab *slab, rn_heap_region *region) {
         }
     }
     pthread_mutex_unlock(&vk->slabLock);
-    if (destroy) {
-        if (slab->memory && !vk->quarantined) vk->FreeMemory(vk->dev, slab->memory, NULL);
-        free(slab);
-    }
+    if (destroy && !retire_try_defer(vk, NULL, NULL, slab)) slab_destroy_now(vk, slab);
 }
 
 static int slab_purge_empty(rn_vk *vk) {
@@ -754,8 +878,7 @@ static int slab_purge_empty(rn_vk *vk) {
     int purged = 0;
     while (dead) {
         rn_vk_slab *next = dead->next;
-        if (dead->memory && !vk->quarantined) vk->FreeMemory(vk->dev, dead->memory, NULL);
-        free(dead);
+        if (!retire_try_defer(vk, NULL, NULL, dead)) slab_destroy_now(vk, dead);
         dead = next;
         purged = 1;
     }
@@ -926,13 +1049,19 @@ fail:
 uint64_t rn_vk_buffer_heap_offset(const rn_vk_buffer *buffer) { return buffer->region.offset; }
 int rn_vk_buffer_make_aliasable(rn_vk_buffer *buffer) { return buffer->heap && heap_give(buffer->heap, &buffer->region); }
 
-void rn_vk_buffer_destroy(rn_vk *vk, rn_vk_buffer *b) {
+static void buffer_destroy_now(rn_vk *vk, rn_vk_buffer *b) {
     if (!b || vk->quarantined) return;
     if (b->buf) vk->DestroyBuffer(vk->dev, b->buf, NULL);
     if (b->heap) heap_give(b->heap, &b->region);
     if (b->slab) slab_free(vk, b->slab, &b->slabRegion);
     if (b->mem) vk->FreeMemory(vk->dev, b->mem, NULL);
     free(b);
+}
+
+void rn_vk_buffer_destroy(rn_vk *vk, rn_vk_buffer *b) {
+    if (!b || vk->quarantined) return;
+    if (retire_try_defer(vk, b, NULL, NULL)) return;
+    buffer_destroy_now(vk, b);
 }
 
 rn_vk_buffer *rn_vk_upload_acquire(rn_vk *vk, size_t bytes) {
@@ -975,8 +1104,17 @@ static VkSamplerCreateInfo sampler_info(const rn_vk_sampler_desc *d) {
     // Metal's clamp_to_zero is a border of transparent black
     si.borderColor = d->border == 1 ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK : d->border == 2 ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
     for (int i = 0; i < 3; i++) if (d->address[i] == 0) si.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
-    si.minLod = d->lod_min;
-    si.maxLod = d->lod_max > 1000.0f ? 1000.0f : d->lod_max;
+    if (d->mip_filter == 0) {
+        si.minLod = 0.0f;
+        si.maxLod = 0.0f;
+    } else {
+        si.minLod = d->lod_min;
+        si.maxLod = d->lod_max > 1000.0f ? 1000.0f : d->lod_max;
+    }
+    if (d->compare_enable) {
+        si.compareEnable = VK_TRUE;
+        si.compareOp = (VkCompareOp)d->compare_op;
+    }
     if (d->pixel_coords) {                      // what Vulkan allows of unnormalized coordinates: one level, no repeat, same filter for magnification and minification
         si.unnormalizedCoordinates = VK_TRUE;
         si.minFilter = si.magFilter;
@@ -1150,7 +1288,8 @@ static VkImageAspectFlags image_aspect(int format) {
 rn_vk_image *rn_vk_image_create(rn_vk *vk, int format, uint32_t w, uint32_t h) { return rn_vk_image_create3d(vk, format, w, h, 1); }
 static __thread const char *g_image_err = "";
 const char *rn_vk_image_last_error(void) { return g_image_err; }
-static void image_destroy(rn_vk *vk, rn_vk_image *im) {
+static void image_destroy_now(rn_vk *vk, rn_vk_image *im) {
+    if (!im || vk->quarantined) return;
     if (im->singleFramebuffer) vk->DestroyFramebuffer(vk->dev, im->singleFramebuffer, NULL);
     if (im->clearFramebuffer) vk->DestroyFramebuffer(vk->dev, im->clearFramebuffer, NULL);
     if (im->clearPass) vk->DestroyRenderPass(vk->dev, im->clearPass, NULL);
@@ -1161,8 +1300,15 @@ static void image_destroy(rn_vk *vk, rn_vk_image *im) {
         if (im->slab) slab_free(vk, im->slab, &im->slabRegion);
         if (im->mem) vk->FreeMemory(vk->dev, im->mem, NULL);
         rn_vk_buffer_destroy(vk, im->stage);
+        rn_vk_buffer_destroy(vk, im->hostImport);
     }
     free(im);
+}
+
+static void image_destroy(rn_vk *vk, rn_vk_image *im) {
+    if (!im || vk->quarantined) return;
+    if (retire_try_defer(vk, NULL, im, NULL)) return;
+    image_destroy_now(vk, im);
 }
 
 static int image_cache_purge(rn_vk *vk) {
@@ -1238,6 +1384,49 @@ static int valid_view_layers(const rn_vk *vk, VkImageViewType type, uint32_t lay
     return type == VK_IMAGE_VIEW_TYPE_1D_ARRAY || type == VK_IMAGE_VIEW_TYPE_2D_ARRAY || layers == 1;
 }
 
+static int swizzle_is_identity(const unsigned swizzle[4]) {
+    if (!swizzle) return 1;
+    static const unsigned identity[4] = {
+        VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A
+    };
+    for (int i = 0; i < 4; i++)
+        if (swizzle[i] != VK_COMPONENT_SWIZZLE_IDENTITY && swizzle[i] != identity[i]) return 0;
+    return 1;
+}
+
+static int canonicalize_swizzle(const unsigned swizzle[4], unsigned out[4]) {
+    if (!swizzle || swizzle_is_identity(swizzle)) {
+        memset(out, 0, sizeof(unsigned) * 4);
+        return 0;
+    }
+    memcpy(out, swizzle, sizeof(unsigned) * 4);
+    return 1;
+}
+
+static VkComponentMapping image_view_components(int format, const unsigned swizzle[4], int has_swizzle) {
+    if (format != RN_VK_A8) {
+        if (!has_swizzle)
+            return (VkComponentMapping){VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+                                        VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
+        return (VkComponentMapping){swizzle[0], swizzle[1], swizzle[2], swizzle[3]};
+    }
+    static const VkComponentSwizzle base[4] = {
+        VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R
+    };
+    if (!has_swizzle) return (VkComponentMapping){base[0], base[1], base[2], base[3]};
+    VkComponentSwizzle mapped[4];
+    for (int i = 0; i < 4; i++) {
+        switch (swizzle[i]) {
+        case VK_COMPONENT_SWIZZLE_IDENTITY: mapped[i] = base[i]; break;
+        case VK_COMPONENT_SWIZZLE_ZERO: mapped[i] = VK_COMPONENT_SWIZZLE_ZERO; break;
+        case VK_COMPONENT_SWIZZLE_ONE: mapped[i] = VK_COMPONENT_SWIZZLE_ONE; break;
+        case VK_COMPONENT_SWIZZLE_A: mapped[i] = VK_COMPONENT_SWIZZLE_R; break;
+        default: mapped[i] = VK_COMPONENT_SWIZZLE_ZERO; break;
+        }
+    }
+    return (VkComponentMapping){mapped[0], mapped[1], mapped[2], mapped[3]};
+}
+
 static int prepare_image_storage(rn_vk *vk, rn_vk_image *im, VkMemoryRequirements mr, rn_vk_heap *heap, uint64_t offset) {
     if (!im->mem && !im->heap && !im->slab) {
         VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -1272,9 +1461,8 @@ static int prepare_image_storage(rn_vk *vk, rn_vk_image *im, VkMemoryRequirement
         else im->mem = memory;
     }
     VkImageViewCreateInfo vci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = im->img,
-        .viewType = im->viewType, .format = im->fmt, .subresourceRange = image_range(im)};
-    if (im->format == RN_VK_A8)
-        vci.components = (VkComponentMapping){VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R};
+        .viewType = im->viewType, .format = im->fmt, .subresourceRange = image_range(im),
+        .components = image_view_components(im->format, im->swizzle, im->hasSwizzle)};
     if (vk->CreateImageView(vk->dev, &vci, NULL, &im->view) != VK_SUCCESS) {
         g_image_err = "vkCreateImageView";
         return 0;
@@ -1293,10 +1481,11 @@ static int realize_surface(rn_vk *vk, rn_vk_image *root) {
 
 static rn_vk_image *image_create(rn_vk *vk, int format, uint32_t w, uint32_t h, uint32_t d, unsigned texel,
     VkSampleCountFlagBits samples, uint32_t levels, uint32_t layers, VkImageViewType type, rn_vk_heap *heap, uint64_t offset,
-    rn_vk_size_alignment *requirements, int lazy_staging) {
+    rn_vk_size_alignment *requirements, int lazy_staging, const unsigned swizzle[4]) {
     rn_vk_image *im = calloc(1, sizeof(*im));
     if (!im) return NULL;
     im->format = format;
+    im->hasSwizzle = canonicalize_swizzle(swizzle, im->swizzle);
     im->lazySurface = lazy_staging;
     im->samples = samples;
     im->aspect = image_aspect(format);
@@ -1311,8 +1500,8 @@ static rn_vk_image *image_create(rn_vk *vk, int format, uint32_t w, uint32_t h, 
     const VkFormatFeatureFlags need = (color ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT : VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) |
         VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     if ((f & need) != need) { g_image_err = "format features"; goto fail; }
-    im->storage = color && samples == VK_SAMPLE_COUNT_1_BIT && (f & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
-    im->color = color && type != VK_IMAGE_VIEW_TYPE_3D && format != RN_VK_A8 && (f & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
+    im->storage = color && samples == VK_SAMPLE_COUNT_1_BIT && !im->hasSwizzle && (f & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
+    im->color = color && type != VK_IMAGE_VIEW_TYPE_3D && format != RN_VK_A8 && !im->hasSwizzle && (f & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
     VkImageCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = image_storage_type(type), .format = im->fmt, .extent = {w, h, d}, .mipLevels = levels, .arrayLayers = im->layers,
                              .samples = samples, .tiling = VK_IMAGE_TILING_OPTIMAL, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
                              .flags = (color ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0) | (heap || requirements ? VK_IMAGE_CREATE_ALIAS_BIT : 0) |
@@ -1377,21 +1566,28 @@ static rn_vk_image *init_image_contents(rn_vk_image *image) {
         if (!image->mirrorValid && !image->surfId) {
             memset(rn_vk_buffer_contents(image->stage), 0, image->stage->size);
             image->dirty = 1;
+            image->dirtyFirst = 0;
             image->dirtyEnd = 0;
         }
-        if (!image->surfId || image->mirrorValid) image->gpuSeedValid = 0;
+        if (!image->surfId || image->mirrorValid) {
+            image->gpuSeedValid = 0;
+            image->hostStale = 0;
+        }
         image->deferReadback = 0;
-        if (!image->gpuSeedValid) image->hostStale = 0;
     }
     return image;
 }
 
 static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint32_t h, uint32_t d,
-    uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type image_type, int lazy_staging, uint32_t surfId, uint32_t plane, size_t pitch) {
+    uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type image_type, int lazy_staging, uint32_t surfId, uint32_t plane, size_t pitch,
+    const unsigned swizzle[4]) {
     const unsigned texel = rn_vk_format_texel_bytes(format);
     g_image_err = "bad size or format";
     const VkImageViewType type = image_view_type(image_type);
     if (!valid_image_layout(vk, format, w, h, d, samples, levels, layers, type)) return NULL;
+    unsigned canonical[4];
+    const int hasSwizzle = canonicalize_swizzle(swizzle, canonical);
+    if (hasSwizzle && image_aspect(format) != VK_IMAGE_ASPECT_COLOR_BIT) return NULL;
     rn_vk_image *im = NULL;
     pthread_once(&vk_env_once, configure_vk_env);
     if (!vk_disable_image_cache) {
@@ -1401,7 +1597,8 @@ static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint3
             // The image of a surface is only reused for that surface: its host copy is the baseline of the comparison of that surface.
             if (!idle || idle->format != format || idle->w != w || idle->h != h || idle->d != d || idle->samples != samples ||
                 idle->levels != levels || idle->layers != layers || idle->viewType != type || idle->lazySurface != lazy_staging ||
-                idle->surfId != surfId || idle->surfPlane != plane || idle->surfPitch != pitch) continue;
+                idle->surfId != surfId || idle->surfPlane != plane || idle->surfPitch != pitch ||
+                idle->hasSwizzle != hasSwizzle || memcmp(idle->swizzle, canonical, sizeof(canonical)) != 0) continue;
             im = idle;
             vk->imageCache[i] = NULL;
             vk->imageCacheBytes -= im->allocationBytes;
@@ -1410,8 +1607,8 @@ static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint3
         }
         pthread_mutex_unlock(&vk->renderPoolLock);
     }
-    if (!im) im = image_create(vk, format, w, h, d, texel, samples, levels, layers, type, NULL, 0, NULL, lazy_staging);
-    if (!im && image_cache_purge(vk)) im = image_create(vk, format, w, h, d, texel, samples, levels, layers, type, NULL, 0, NULL, lazy_staging);
+    if (!im) im = image_create(vk, format, w, h, d, texel, samples, levels, layers, type, NULL, 0, NULL, lazy_staging, hasSwizzle ? canonical : NULL);
+    if (!im && image_cache_purge(vk)) im = image_create(vk, format, w, h, d, texel, samples, levels, layers, type, NULL, 0, NULL, lazy_staging, hasSwizzle ? canonical : NULL);
     if (im) {
         im->surfId = surfId;
         im->surfPlane = plane;
@@ -1422,7 +1619,12 @@ static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint3
 
 rn_vk_image *rn_vk_image_create_layout(rn_vk *vk, int format, uint32_t w, uint32_t h, uint32_t d,
     uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type image_type) {
-    return create_image_layout(vk, format, w, h, d, samples, levels, layers, image_type, 0, 0, 0, 0);
+    return create_image_layout(vk, format, w, h, d, samples, levels, layers, image_type, 0, 0, 0, 0, NULL);
+}
+
+rn_vk_image *rn_vk_image_create_layout_swizzle(rn_vk *vk, int format, uint32_t w, uint32_t h, uint32_t d,
+    uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type image_type, const unsigned swizzle[4]) {
+    return create_image_layout(vk, format, w, h, d, samples, levels, layers, image_type, 0, 0, 0, 0, swizzle);
 }
 
 rn_vk_image *rn_vk_image_create_surface(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t surface_id) {
@@ -1431,7 +1633,12 @@ rn_vk_image *rn_vk_image_create_surface(rn_vk *vk, int format, uint32_t width, u
 
 rn_vk_image *rn_vk_image_create_surface_plane(rn_vk *vk, int format, uint32_t width, uint32_t height,
     uint32_t surface_id, uint32_t plane, size_t pitch) {
-    return create_image_layout(vk, format, width, height, 1, 1, 1, 1, RN_IMAGE_2D, 1, surface_id, plane, pitch);
+    return create_image_layout(vk, format, width, height, 1, 1, 1, 1, RN_IMAGE_2D, 1, surface_id, plane, pitch, NULL);
+}
+
+rn_vk_image *rn_vk_image_create_surface_plane_swizzle(rn_vk *vk, int format, uint32_t width, uint32_t height,
+    uint32_t surface_id, uint32_t plane, size_t pitch, const unsigned swizzle[4]) {
+    return create_image_layout(vk, format, width, height, 1, 1, 1, 1, RN_IMAGE_2D, 1, surface_id, plane, pitch, swizzle);
 }
 
 rn_vk_size_alignment rn_vk_heap_image_requirements(rn_vk *vk, int format, uint32_t w, uint32_t h, uint32_t d,
@@ -1439,16 +1646,24 @@ rn_vk_size_alignment rn_vk_heap_image_requirements(rn_vk *vk, int format, uint32
     rn_vk_size_alignment layout = {0};
     const VkImageViewType type = image_view_type(image_type);
     if (valid_image_layout(vk, format, w, h, d, samples, levels, layers, type))
-        image_create(vk, format, w, h, d, rn_vk_format_texel_bytes(format), samples, levels, layers, type, NULL, 0, &layout, 0);
+        image_create(vk, format, w, h, d, rn_vk_format_texel_bytes(format), samples, levels, layers, type, NULL, 0, &layout, 0, NULL);
     return layout;
 }
 
 rn_vk_image *rn_vk_heap_image_create(rn_vk *vk, rn_vk_heap *heap, uint64_t offset, int format, uint32_t w, uint32_t h, uint32_t d,
     uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type image_type) {
+    return rn_vk_heap_image_create_swizzle(vk, heap, offset, format, w, h, d, samples, levels, layers, image_type, NULL);
+}
+
+rn_vk_image *rn_vk_heap_image_create_swizzle(rn_vk *vk, rn_vk_heap *heap, uint64_t offset, int format, uint32_t w, uint32_t h, uint32_t d,
+    uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type image_type, const unsigned swizzle[4]) {
     g_image_err = "bad heap texture size or format";
     const VkImageViewType type = image_view_type(image_type);
     if (!heap || !valid_image_layout(vk, format, w, h, d, samples, levels, layers, type)) return NULL;
-    return init_image_contents(image_create(vk, format, w, h, d, rn_vk_format_texel_bytes(format), samples, levels, layers, type, heap, offset, NULL, 0));
+    unsigned canonical[4];
+    const int hasSwizzle = canonicalize_swizzle(swizzle, canonical);
+    if (hasSwizzle && image_aspect(format) != VK_IMAGE_ASPECT_COLOR_BIT) return NULL;
+    return init_image_contents(image_create(vk, format, w, h, d, rn_vk_format_texel_bytes(format), samples, levels, layers, type, heap, offset, NULL, 0, hasSwizzle ? canonical : NULL));
 }
 
 uint64_t rn_vk_image_heap_offset(const rn_vk_image *image) { return (image->base ? image->base : image)->region.offset; }
@@ -1461,10 +1676,12 @@ rn_vk_image *rn_vk_image_view_range(rn_vk *vk, rn_vk_image *image, int format, c
     if (!image || !levels || !layers || level >= image->levels || levels > image->levels - level ||
         layer >= image->layers || layers > image->layers - layer || !valid_view_layers(vk, type, layers)) return NULL;
     rn_vk_image *root = image->base ? image->base : image;
+    unsigned canonical[4];
+    const int hasSwizzle = canonicalize_swizzle(swizzle, canonical);
     if (rn_vk_format_texel_bytes(format) != root->texel || image_aspect(format) != root->aspect ||
         image_storage_type(root->viewType) != image_storage_type(type) ||
         (cube_view(type) && !cube_view(root->viewType)) ||
-        (root->aspect != VK_IMAGE_ASPECT_COLOR_BIT && (format != root->format || swizzle))) return NULL;
+        (root->aspect != VK_IMAGE_ASPECT_COLOR_BIT && (format != root->format || hasSwizzle))) return NULL;
     VkFormatProperties fp;
     const VkFormat vf = vk_format(format);
     vk->GetPhysicalDeviceFormatProperties(vk->pd, vf, &fp);
@@ -1472,23 +1689,25 @@ rn_vk_image *rn_vk_image_view_range(rn_vk *vk, rn_vk_image *image, int format, c
     if (root->lazySurface && !root->stage) {
         lock_submit(vk);
         const int ready = realize_surface(vk, root);
-        pthread_mutex_unlock(&vk->submitLock);
+        unlock_submit(vk);
         if (!ready) return NULL;
     }
     rn_vk_image *v = calloc(1, sizeof(*v));
     if (!v) return NULL;
     v->base = root; v->fmt = vf; v->img = root->img;
     v->format = format; v->aspect = root->aspect; v->texel = root->texel; v->samples = root->samples;
+    v->hasSwizzle = hasSwizzle;
+    memcpy(v->swizzle, canonical, sizeof(canonical));
     v->level = image->level + level; v->levels = levels;
     v->layer = image->layer + layer; v->layers = layers;
     v->viewType = type;
     const VkExtent3D e = mip_extent(root, v->level);
     v->w = e.width; v->h = e.height; v->d = e.depth;
-    v->storage = root->storage && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
-    v->color = root->color && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
+    v->storage = root->storage && !hasSwizzle && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
+    v->color = root->color && format != RN_VK_A8 && !hasSwizzle && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
     VkImageViewCreateInfo vci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = root->img, .viewType = v->viewType,
-                                 .format = vf, .subresourceRange = image_range(v)};
-    if (swizzle) vci.components = (VkComponentMapping){swizzle[0], swizzle[1], swizzle[2], swizzle[3]};
+                                 .format = vf, .subresourceRange = image_range(v),
+                                 .components = image_view_components(format, canonical, hasSwizzle)};
     if (vk->CreateImageView(vk->dev, &vci, NULL, &v->view) != VK_SUCCESS) { free(v); return NULL; }
     return v;
 }
@@ -1524,7 +1743,7 @@ int rn_vk_image_ensure_staging(rn_vk *vk, rn_vk_image *image) {
         } else g_image_err = "the host copy of the image (buffer allocation failed)";
     }
     const int ready = root->stage != NULL;
-    pthread_mutex_unlock(&vk->submitLock);
+    unlock_submit(vk);
     return ready;
 }
 int rn_vk_image_prepare_target(rn_vk *vk, rn_vk_image *image) {
@@ -1542,7 +1761,7 @@ int rn_vk_image_prepare_target(rn_vk *vk, rn_vk_image *image) {
             } else g_image_err = "the host copy of the image (buffer allocation failed)";
         }
         const int ready = root->stage != NULL;
-        pthread_mutex_unlock(&vk->submitLock);
+        unlock_submit(vk);
         if (!ready) return 0;
     }
     root->dirty = 0;
@@ -1551,9 +1770,21 @@ int rn_vk_image_prepare_target(rn_vk *vk, rn_vk_image *image) {
     root->gpuSeedValid = 0;
     return 1;
 }
-int rn_vk_image_has_host_upload(const rn_vk_image *img) { return img && img->stage && img->dirty; }
-int rn_vk_image_mirror_valid(const rn_vk_image *img) { return img ? img->mirrorValid : 0; }
-void rn_vk_image_set_mirror_valid(rn_vk_image *img, int valid) { if (img) img->mirrorValid = valid ? 1 : 0; }
+int rn_vk_image_has_host_upload(const rn_vk_image *img) {
+    if (!img) return 0;
+    const rn_vk_image *root = img->base ? img->base : img;
+    return root->stage && root->dirty;
+}
+int rn_vk_image_mirror_valid(const rn_vk_image *img) {
+    if (!img) return 0;
+    const rn_vk_image *root = img->base ? img->base : img;
+    return root->mirrorValid;
+}
+void rn_vk_image_set_mirror_valid(rn_vk_image *img, int valid) {
+    if (!img) return;
+    rn_vk_image *root = img->base ? img->base : img;
+    root->mirrorValid = valid ? 1 : 0;
+}
 void rn_vk_image_set_gpu_seed(rn_vk_image *img, uint32_t seed) {
     if (!img) return;
     rn_vk_image *root = img->base ? img->base : img;
@@ -1569,6 +1800,59 @@ int rn_vk_image_gpu_seed_matches(const rn_vk_image *img, uint32_t seed) {
     if (!img) return 0;
     const rn_vk_image *root = img->base ? img->base : img;
     return root->gpuSeedValid && root->initialized && !root->dirty && root->gpuSeed == seed;
+}
+int rn_vk_image_surface_seed(const rn_vk_image *img, uint32_t *seed, int *untrusted, unsigned *clean) {
+    if (!img) {
+        if (seed) *seed = 0;
+        if (untrusted) *untrusted = 0;
+        if (clean) *clean = 0;
+        return 0;
+    }
+    const rn_vk_image *root = img->base ? img->base : img;
+    if (seed) *seed = root->surfSeed;
+    if (untrusted) *untrusted = root->seedUntrusted;
+    if (clean) *clean = root->seedClean;
+    return root->surfSeedValid;
+}
+void rn_vk_image_set_surface_seed(rn_vk_image *img, uint32_t seed, int valid, int untrusted, unsigned clean) {
+    if (!img) return;
+    rn_vk_image *root = img->base ? img->base : img;
+    root->surfSeed = seed;
+    root->surfSeedValid = valid ? 1 : 0;
+    root->seedUntrusted = untrusted ? 1 : 0;
+    root->seedClean = clean;
+}
+rn_vk_buffer *rn_vk_image_host_import(rn_vk *vk, rn_vk_image *img, void *address, size_t bytes) {
+    if (!vk || !img || !address || !bytes) return NULL;
+    rn_vk_image *root = img->base ? img->base : img;
+    if (root->hostImportRefused) return NULL;
+    if (root->hostImport && (root->hostImportAddress != address || root->hostImportBytes != bytes)) {
+        rn_vk_buffer_destroy(vk, root->hostImport);
+        root->hostImport = NULL;
+        root->hostImported = 0;
+    }
+    if (!root->hostImport) {
+        root->hostImport = rn_vk_import_read_only_host(vk, address, bytes);
+        root->hostImportAddress = address;
+        root->hostImportBytes = bytes;
+        root->hostImportRefused = root->hostImport == NULL;
+    }
+    return root->hostImport;
+}
+int rn_vk_image_host_import_refused(const rn_vk_image *img) {
+    if (!img) return 1;
+    const rn_vk_image *root = img->base ? img->base : img;
+    return root->hostImportRefused != 0;
+}
+int rn_vk_image_host_imported(const rn_vk_image *img) {
+    if (!img) return 0;
+    const rn_vk_image *root = img->base ? img->base : img;
+    return root->hostImported != 0;
+}
+void rn_vk_image_set_host_imported(rn_vk_image *img, int imported) {
+    if (!img) return;
+    rn_vk_image *root = img->base ? img->base : img;
+    root->hostImported = imported ? 1 : 0;
 }
 int rn_vk_image_is_initialized(const rn_vk_image *img) {
     if (!img) return 0;
@@ -1837,6 +2121,8 @@ static void images_in(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *const *im, uns
             }
             transfer_image(vk, cb, r, 1);
             r->dirty = 0;
+            r->dirtyFirst = 0;
+            r->dirtyEnd = 0;
         }
     }
 }
@@ -1888,12 +2174,24 @@ static VkResult submit_command(rn_vk *vk, const char *path, VkCommandBuffer cb,
                                VkFence fence, uint64_t *serial) {
     VkSubmitInfo info = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1,
                          .pCommandBuffers = &cb};
+    if (vk->retireInit) {
+        pthread_mutex_lock(&vk->retireLock);
+        vk->retireSubmitted = vk->submitted + 1;
+        pthread_mutex_unlock(&vk->retireLock);
+    }
     uint64_t start = rn_profile_start();
     VkResult result = vk->QueueSubmit(vk->queue, 1, &info, fence);
     if (result == VK_SUCCESS) {
         *serial = ++vk->submitted;
         if (submitObserver.accepted) submitObserver.accepted(submitObserver.context);
-    } else if (result == VK_ERROR_DEVICE_LOST) vk->deviceFailed = 1;
+    } else {
+        if (vk->retireInit) {
+            pthread_mutex_lock(&vk->retireLock);
+            vk->retireSubmitted = vk->submitted;
+            pthread_mutex_unlock(&vk->retireLock);
+        }
+        if (result == VK_ERROR_DEVICE_LOST) vk->deviceFailed = 1;
+    }
     if (start) rn_profile_emit("submit", path, rn_profile_now() - start, 0, result, vk->submitted - vk->completed);
     return result;
 }
@@ -1915,7 +2213,14 @@ void rn_vk_set_hang_reporter(rn_vk_hang_reporter reporter, void *ctx) {
 static int resolve_fence_wait(rn_vk *vk, const char *path, VkFence fence, uint64_t serial,
                               VkResult wait, uint64_t start, uint64_t elapsed, int *executed) {
     *executed = wait == VK_SUCCESS;
-    if (*executed && serial > vk->completed) vk->completed = serial;
+    if (*executed && serial > vk->completed) {
+        vk->completed = serial;
+        if (vk->retireInit) {
+            pthread_mutex_lock(&vk->retireLock);
+            vk->retireCompleted = vk->completed;
+            pthread_mutex_unlock(&vk->retireLock);
+        }
+    }
     if (start) rn_profile_emit("fence_wait", path, elapsed, 0, wait, vk->submitted - vk->completed);
     if (wait != VK_SUCCESS) {
         VkResult recovered = wait;
@@ -1923,7 +2228,14 @@ static int resolve_fence_wait(rn_vk *vk, const char *path, VkFence fence, uint64
             start = rn_profile_start();
             recovered = vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, recovery_timeout_ns);
             *executed = recovered == VK_SUCCESS;
-            if (*executed && serial > vk->completed) vk->completed = serial;
+            if (*executed && serial > vk->completed) {
+                vk->completed = serial;
+                if (vk->retireInit) {
+                    pthread_mutex_lock(&vk->retireLock);
+                    vk->retireCompleted = vk->completed;
+                    pthread_mutex_unlock(&vk->retireLock);
+                }
+            }
             if (start) rn_profile_emit("recovery_wait", path, rn_profile_now() - start, 0, recovered,
                 vk->submitted - vk->completed);
         }
@@ -1965,6 +2277,7 @@ static int wait_command(rn_vk *vk, const char *path, VkFence fence, uint64_t ser
 typedef struct {
     rn_vk_image *image;
     int initialized, dirty;
+    uint32_t dirtyFirst, dirtyEnd;
 } rn_image_state;
 
 static int dispatch_regions_locked(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, const void *push, const region *regs, unsigned nregs,
@@ -1996,7 +2309,7 @@ static int dispatch_regions_locked(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg 
     if (vk->BeginCommandBuffer(cb, &cbb) != VK_SUCCESS) goto done;
     for (unsigned i = 0; i < nup; i++) {
         rn_vk_image *root = up[i]->base ? up[i]->base : up[i];
-        states[saved++] = (rn_image_state){root, root->initialized, root->dirty};
+        states[saved++] = (rn_image_state){root, root->initialized, root->dirty, root->dirtyFirst, root->dirtyEnd};
     }
     images_in(vk, cb, up, nup);
     VkMemoryBarrier in = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -2026,13 +2339,22 @@ static int dispatch_regions_locked(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg 
     uint64_t serial;
     if (submit_command(vk, "compute", cb, fence, &serial) != VK_SUCCESS) goto done;
     rc = wait_command(vk, "compute", fence, serial, &executed);
-    if (executed) mark_deferred_outputs(down, ndown);
+    if (executed) {
+        for (unsigned i = 0; i < ndown; i++) {
+            rn_vk_image *root = down[i]->base ? down[i]->base : down[i];
+            root->mirrorValid = 0;
+            root->gpuSeedValid = 0;
+        }
+        mark_deferred_outputs(down, ndown);
+    }
 done:
     if (rc == RN_VK_UNCONFIRMED) return rc;
     if (!executed) {
         for (unsigned i = 0; i < saved; i++) {
             states[i].image->initialized = states[i].initialized;
             states[i].image->dirty = states[i].dirty;
+            states[i].image->dirtyFirst = states[i].dirtyFirst;
+            states[i].image->dirtyEnd = states[i].dirtyEnd;
         }
     }
     retire = rn_profile_start();
@@ -2045,7 +2367,7 @@ done:
 static int dispatch_regions(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, const void *push, const region *regs, unsigned nregs) {
     lock_submit(vk);
     const int rc = dispatch_regions_locked(vk, c, args, push, regs, nregs, NULL, 0);
-    pthread_mutex_unlock(&vk->submitLock);
+    unlock_submit(vk);
     return rc;
 }
 
@@ -2056,7 +2378,7 @@ int rn_vk_dispatch_indirect(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, 
     const region reg = {.local = {local[0], local[1], local[2]}};
     lock_submit(vk);
     const int result = dispatch_regions_locked(vk, c, args, push, &reg, 1, indirect, offset);
-    pthread_mutex_unlock(&vk->submitLock);
+    unlock_submit(vk);
     return result;
 }
 
@@ -2111,7 +2433,7 @@ struct rn_vk_render {
     VkFormat fmts[8];
     VkFormat depthFormat;
     VkSampleCountFlagBits samples;
-    unsigned nvl, vlbind[16];                  // the vertex buffer bindings the pipeline reads
+    unsigned nvl, vlbind[RN_VK_MAX_VERTEX_BINDINGS];  // the vertex buffer bindings the pipeline reads
 };
 
 // A set layout from the bindings of one stage; the descriptors of each type are counted into `count` (buffers, sampled images, storage images, samplers).
@@ -2228,11 +2550,11 @@ rn_vk_render *rn_vk_render_create(rn_vk *vk, const rn_vk_render_desc *d) {
     VkPipelineShaderStageCreateInfo st[2] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = r->vs, .pName = "main"},
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = r->fs, .pName = "main"}};
-    VkVertexInputBindingDescription vb[16];
-    VkVertexInputAttributeDescription va[16];
-    if (d->nvlayout > 16 || d->nvattr > 16) goto fail;
+    VkVertexInputBindingDescription vb[RN_VK_MAX_VERTEX_BINDINGS];
+    VkVertexInputAttributeDescription va[RN_VK_MAX_VERTEX_BINDINGS];
+    if (d->nvlayout > RN_VK_MAX_VERTEX_BINDINGS || d->nvattr > RN_VK_MAX_VERTEX_BINDINGS) goto fail;
     for (unsigned i = 0; i < d->nvlayout; i++) {
-        if (d->vlayouts[i].binding >= 16) goto fail;
+        if (d->vlayouts[i].binding >= RN_VK_MAX_VERTEX_BINDINGS) goto fail;
         vb[i] = (VkVertexInputBindingDescription){d->vlayouts[i].binding, d->vlayouts[i].stride, d->vlayouts[i].per_instance ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
         r->vlbind[r->nvl++] = d->vlayouts[i].binding;
     }
@@ -2286,6 +2608,7 @@ void rn_vk_render_destroy(rn_vk *vk, rn_vk_render *r) {
 typedef struct {
     rn_vk_image *image;
     uint8_t skip;
+    uint8_t discard;
 } rn_batch_readback;
 
 struct rn_vk_render_batch {
@@ -2354,7 +2677,7 @@ static rn_vk_render_batch *render_batch_begin(rn_vk *vk, int asynchronous) {
     if (batch->slot) vk->frameSlots &= ~(1u << (batch->slot - 1));
 fail:
     vk->asyncRecording = 0;
-    pthread_mutex_unlock(&vk->submitLock);
+    unlock_submit(vk);
     free(batch);
     return NULL;
 }
@@ -2364,12 +2687,12 @@ rn_vk_render_batch *rn_vk_render_batch_begin_async(rn_vk *vk) { return render_ba
 
 static int submit_render_batch(rn_vk_render_batch *batch) {
     rn_vk *vk = batch->vk;
-    if (!batch->count) return 0;
+    if (!batch->count && !batch->hostUploadCount) return 0;
     if (batch->readbackCount && !batch->deferAllReadbacks) {
         unsigned needReadback = 0;
         for (size_t i = 0; i < batch->readbackCount; i++) {
             rn_vk_image *r = batch->readback[i].image;
-            if (!batch->readback[i].skip && r->stage && !r->deferReadback) needReadback++;
+            if (!batch->readback[i].skip && !batch->readback[i].discard && r->stage && !r->deferReadback) needReadback++;
         }
         if (needReadback) {
             VkMemoryBarrier toTransfer = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -2378,7 +2701,7 @@ static int submit_render_batch(rn_vk_render_batch *batch) {
                 0, 1, &toTransfer, 0, NULL, 0, NULL);
             for (size_t i = 0; i < batch->readbackCount; i++) {
                 rn_vk_image *r = batch->readback[i].image;
-                if (batch->readback[i].skip || !r->stage || r->deferReadback) continue;
+                if (batch->readback[i].skip || batch->readback[i].discard || !r->stage || r->deferReadback) continue;
                 transfer_image(vk, batch->cb, r, 0);
             }
             VkMemoryBarrier hb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -2403,10 +2726,10 @@ static int retire_render_batch(rn_vk_render_batch *batch, int executed, int rc) 
     if (executed) {
         for (size_t i = 0; i < batch->readbackCount; i++) {
             rn_vk_image *root = batch->readback[i].image;
-            if (batch->readback[i].skip) {
-                if (root->stage) root->hostStale = 1;
-                root->mirrorValid = 0;
-            } else if (batch->deferAllReadbacks || root->deferReadback) {
+            root->mirrorValid = 0;
+            root->gpuSeedValid = 0;
+            if (batch->readback[i].skip || batch->readback[i].discard ||
+                batch->deferAllReadbacks || root->deferReadback) {
                 if (root->stage) root->hostStale = 1;
             } else if (root->stage) {
                 root->hostStale = 0;
@@ -2417,6 +2740,7 @@ static int retire_render_batch(rn_vk_render_batch *batch, int executed, int rc) 
             rn_vk_image *root = batch->hostUploads[i];
             root->initialized = 1;
             root->dirty = 0;
+            root->dirtyFirst = 0;
             root->dirtyEnd = 0;
             root->mirrorValid = 0;
             root->hostStale = root->stage != NULL;
@@ -2426,6 +2750,8 @@ static int retire_render_batch(rn_vk_render_batch *batch, int executed, int rc) 
             rn_image_state state = batch->changed[i - 1];
             state.image->initialized = state.initialized;
             state.image->dirty = state.dirty;
+            state.image->dirtyFirst = state.dirtyFirst;
+            state.image->dirtyEnd = state.dirtyEnd;
         }
     }
     if (batch->fence) fence_release(vk, batch->fence, executed && rc != RN_VK_UNCONFIRMED);
@@ -2436,7 +2762,7 @@ static int retire_render_batch(rn_vk_render_batch *batch, int executed, int rc) 
     }
     const char *path = batch->slot ? "render_async" : "render";
     if (batch->slot) vk->frameSlots &= ~(1u << (batch->slot - 1));
-    pthread_mutex_unlock(&vk->submitLock);
+    unlock_submit(vk);
     if (batch->hostUploads && batch->hostUploads != batch->hostUploadInline) free(batch->hostUploads);
     free(batch->changed);
     free(batch->readback);
@@ -2453,7 +2779,7 @@ int rn_vk_render_batch_finish(rn_vk_render_batch *batch) {
         profile_gpu_time(batch->vk, "render_gpu_sample", "render", 2, 0);
     batch->vk->asyncRecording = 0;
     if (rc == RN_VK_UNCONFIRMED) {
-        pthread_mutex_unlock(&batch->vk->submitLock);
+        unlock_submit(batch->vk);
         return rc;
     }
     return retire_render_batch(batch, executed, rc);
@@ -2469,7 +2795,7 @@ int rn_vk_render_batch_submit(rn_vk_render_batch *batch) {
     int rc = submit_render_batch(batch);
     vk->asyncRecording = 0;
     if (rc) return retire_render_batch(batch, 0, rc);
-    pthread_mutex_unlock(&vk->submitLock);
+    unlock_submit(vk);
     return 0;
 }
 
@@ -2484,26 +2810,47 @@ int rn_vk_render_batch_retire(rn_vk_render_batch *batch) {
     int executed;
     int rc = resolve_fence_wait(vk, "render_async", batch->fence, batch->serial, waited, start, elapsed, &executed);
     if (rc == RN_VK_UNCONFIRMED) {
-        pthread_mutex_unlock(&vk->submitLock);
+        unlock_submit(vk);
         return rc;
     }
     return retire_render_batch(batch, executed, rc);
 }
 
-int rn_vk_surfaces_copy_from_host(rn_vk *vk, const rn_vk_host_copy *copies, unsigned count) {
-    if (!vk || !copies || !count) return -1;
+static int batch_record_image_state(rn_vk_render_batch *batch, rn_vk_image *image) {
+    size_t j = 0;
+    while (j < batch->changedCount && batch->changed[j].image != image) j++;
+    if (j < batch->changedCount) return 1;
+    if (batch->changedCount == batch->changedCapacity) {
+        const size_t capacity = batch->changedCapacity ? 2 * batch->changedCapacity : 16;
+        rn_image_state *states = realloc(batch->changed, capacity * sizeof(*states));
+        if (!states) return 0;
+        batch->changed = states;
+        batch->changedCapacity = capacity;
+    }
+    batch->changed[batch->changedCount++] = (rn_image_state){image, image->initialized, image->dirty, image->dirtyFirst, image->dirtyEnd};
+    return 1;
+}
+
+static int host_copies_valid(const rn_vk_host_copy *copies, unsigned count) {
+    if (!copies || !count) return 0;
     for (unsigned i = 0; i < count; i++) {
         rn_vk_image *root = copies[i].image;
         rn_vk_buffer *source = copies[i].source;
         const size_t pitch = copies[i].pitch;
+        const size_t offset = copies[i].offset;
         if (!root || root->base || !source || root->d != 1 || root->layers != 1 || root->levels != 1 ||
             root->samples != VK_SAMPLE_COUNT_1_BIT || root->aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
+            (offset & 3) || offset % root->texel || offset > source->size ||
             pitch % root->texel || pitch / root->texel > UINT32_MAX || pitch / root->texel < root->w ||
-            (uint64_t)(root->h - 1) * pitch + (uint64_t)root->w * root->texel > source->size)
-            return -1;
+            (uint64_t)(root->h - 1) * pitch + (uint64_t)root->w * root->texel > source->size - offset)
+            return 0;
     }
-    rn_vk_render_batch *batch = rn_vk_render_batch_begin(vk);
-    if (!batch) return -1;
+    return 1;
+}
+
+static int batch_encode_host_copies(rn_vk_render_batch *batch, const rn_vk_host_copy *copies, unsigned count) {
+    if (!batch || batch->hostUploadCount || !host_copies_valid(copies, count)) return -1;
+    rn_vk *vk = batch->vk;
     rn_vk_image **uploads = count <= sizeof(batch->hostUploadInline) / sizeof(batch->hostUploadInline[0])
         ? batch->hostUploadInline : calloc(count, sizeof(*uploads));
     VkImageMemoryBarrier stackBarriers[8];
@@ -2511,16 +2858,22 @@ int rn_vk_surfaces_copy_from_host(rn_vk *vk, const rn_vk_host_copy *copies, unsi
     if (!uploads || !barriers) {
         if (uploads && uploads != batch->hostUploadInline) free(uploads);
         if (barriers && barriers != stackBarriers) free(barriers);
-        rn_vk_render_batch_abort(batch);
         return -1;
     }
+    const size_t prevChanged = batch->changedCount;
     for (unsigned i = 0; i < count; i++) {
         rn_vk_image *root = copies[i].image;
         if (root->lazySurface && !realize_surface(vk, root)) {
+            batch->changedCount = prevChanged;
             if (uploads != batch->hostUploadInline) free(uploads);
             if (barriers != stackBarriers) free(barriers);
-            rn_vk_render_batch_abort(batch);
             return 0;
+        }
+        if (!batch_record_image_state(batch, root)) {
+            batch->changedCount = prevChanged;
+            if (uploads != batch->hostUploadInline) free(uploads);
+            if (barriers != stackBarriers) free(barriers);
+            return -1;
         }
         uploads[i] = root;
         // GENERAL is the layout shared by uploads, sampling and render targets.
@@ -2538,9 +2891,14 @@ int rn_vk_surfaces_copy_from_host(rn_vk *vk, const rn_vk_host_copy *copies, unsi
     if (barriers != stackBarriers) free(barriers);
     for (unsigned i = 0; i < count; i++) {
         rn_vk_image *root = copies[i].image;
-        const VkBufferImageCopy copy = {.bufferRowLength = (uint32_t)(copies[i].pitch / root->texel),
+        const VkBufferImageCopy copy = {.bufferOffset = copies[i].offset,
+            .bufferRowLength = (uint32_t)(copies[i].pitch / root->texel),
             .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {root->w, root->h, 1}};
         vk->CmdCopyBufferToImage(batch->cb, copies[i].source->buf, root->img, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+        root->initialized = 1;
+        root->dirty = 0;
+        root->dirtyFirst = 0;
+        root->dirtyEnd = 0;
     }
     const VkMemoryBarrier after = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
@@ -2548,12 +2906,27 @@ int rn_vk_surfaces_copy_from_host(rn_vk *vk, const rn_vk_host_copy *copies, unsi
         0, 1, &after, 0, NULL, 0, NULL);
     batch->hostUploads = uploads;
     batch->hostUploadCount = count;
-    batch->count = 1;
+    return 1;
+}
+
+int rn_vk_render_batch_import_host(rn_vk_render_batch *batch, const rn_vk_host_copy *copies, unsigned count) {
+    return batch_encode_host_copies(batch, copies, count);
+}
+
+int rn_vk_surfaces_copy_from_host(rn_vk *vk, const rn_vk_host_copy *copies, unsigned count) {
+    if (!vk || !host_copies_valid(copies, count)) return -1;
+    rn_vk_render_batch *batch = rn_vk_render_batch_begin(vk);
+    if (!batch) return -1;
+    const int encoded = batch_encode_host_copies(batch, copies, count);
+    if (encoded <= 0) {
+        rn_vk_render_batch_abort(batch);
+        return encoded;
+    }
     return rn_vk_render_batch_finish(batch) ? -1 : 1;
 }
 
 int rn_vk_surface_copy_from_host(rn_vk *vk, rn_vk_image *root, rn_vk_buffer *source, size_t pitch) {
-    const rn_vk_host_copy copy = {root, source, pitch};
+    const rn_vk_host_copy copy = {root, source, pitch, 0};
     return rn_vk_surfaces_copy_from_host(vk, &copy, 1);
 }
 
@@ -2598,7 +2971,8 @@ int rn_vk_scanout_copy(rn_vk *vk, rn_vk_image *image, uint32_t surface) {
 
 int rn_vk_render_batch_writes_image(const rn_vk_render_batch *batch, const rn_vk_image *image) {
     const rn_vk_image *root = image->base ? image->base : image;
-    for (size_t i = 0; i < batch->readbackCount; i++) if (batch->readback[i].image == root) return 1;
+    for (size_t i = 0; i < batch->readbackCount; i++)
+        if (batch->readback[i].image == root && !batch->readback[i].discard) return 1;
     return 0;
 }
 
@@ -2648,7 +3022,7 @@ static int batch_images_in(rn_vk_render_batch *batch, rn_vk_image *const *images
             batch->changed = states;
             batch->changedCapacity = capacity;
         }
-        batch->changed[batch->changedCount++] = (rn_image_state){image, image->initialized, image->dirty};
+        batch->changed[batch->changedCount++] = (rn_image_state){image, image->initialized, image->dirty, image->dirtyFirst, image->dirtyEnd};
     }
     if (batch->count) {
         // Separate Metal passes can use the same image as an attachment,
@@ -2665,14 +3039,17 @@ static int batch_images_in(rn_vk_render_batch *batch, rn_vk_image *const *images
 
 // Multiple passes in a Metal command buffer may draw into the same image.
 // Read each backing image once, after its last use in this GPU submission.
-static int batch_schedule_readback(rn_vk_render_batch *batch, rn_vk_image *const *images, unsigned count) {
+static int batch_schedule_readback_mode(rn_vk_render_batch *batch, rn_vk_image *const *images, unsigned count, uint8_t discard) {
     const size_t previous = batch->readbackCount;
     for (unsigned i = 0; i < count; i++) {
         rn_vk_image *root = images[i]->base ? images[i]->base : images[i];
-        if (!root->stage) continue;
+        if (!discard && !root->stage) continue;
         size_t j = 0;
         while (j < batch->readbackCount && batch->readback[j].image != root) j++;
-        if (j < batch->readbackCount) continue;
+        if (j < batch->readbackCount) {
+            if (!discard) batch->readback[j].discard = 0;
+            continue;
+        }
         if (batch->readbackCount == batch->readbackCapacity) {
             const size_t capacity = batch->readbackCapacity ? 2 * batch->readbackCapacity : 16;
             rn_batch_readback *list = realloc(batch->readback, capacity * sizeof(*list));
@@ -2683,7 +3060,7 @@ static int batch_schedule_readback(rn_vk_render_batch *batch, rn_vk_image *const
             batch->readback = list;
             batch->readbackCapacity = capacity;
         }
-        batch->readback[batch->readbackCount++] = (rn_batch_readback){root, 0};
+        batch->readback[batch->readbackCount++] = (rn_batch_readback){root, 0, discard};
     }
     return 1;
 }
@@ -2691,7 +3068,7 @@ static int batch_schedule_readback(rn_vk_render_batch *batch, rn_vk_image *const
 static int batch_prepare_render_images(rn_vk_render_batch *batch, rn_vk_image *const *in, unsigned nin,
     rn_vk_image *const *out, unsigned nout) {
     const size_t previous = batch->readbackCount;
-    if (!batch_schedule_readback(batch, out, nout)) return 0;
+    if (!batch_schedule_readback_mode(batch, out, nout, 0)) return 0;
     if (batch_images_in(batch, in, nin)) return 1;
     batch->readbackCount = previous;
     return 0;
@@ -2753,6 +3130,16 @@ static int prepare_view_clears(rn_vk *vk, const rn_vk_target *targets, unsigned 
     return 1;
 }
 
+static void fill_clear_color(int format, const float color[4], VkClearColorValue *out) {
+    if (format == RN_VK_R32U || format == RN_VK_RGBA8U) {
+        for (int c = 0; c < 4; c++) out->uint32[c] = color[c] > 0.0f ? (uint32_t)color[c] : 0u;
+    } else if (format == RN_VK_R32I) {
+        for (int c = 0; c < 4; c++) out->int32[c] = (int32_t)color[c];
+    } else {
+        memcpy(out->float32, color, sizeof(out->float32));
+    }
+}
+
 static void clear_attachments(rn_vk *vk, VkCommandBuffer cb, const rn_vk_target *targets, unsigned nt, const rn_vk_depth_target *depth) {
     int clears = depth && (depth->clear_depth || depth->clear_stencil);
     for (unsigned i = 0; i < nt; i++) clears |= targets[i].clear != 0;
@@ -2766,7 +3153,7 @@ static void clear_attachments(rn_vk *vk, VkCommandBuffer cb, const rn_vk_target 
         if (!targets[i].clear) continue;
         const rn_vk_image *im = targets[i].image;
         VkClearValue clear;
-        memcpy(clear.color.float32, targets[i].color, sizeof(clear.color.float32));
+        fill_clear_color(im->format, targets[i].color, &clear.color);
         if (im->clearPass) {
             VkRenderPassBeginInfo info = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
                 .renderPass = im->clearPass, .framebuffer = im->clearFramebuffer,
@@ -2807,15 +3194,21 @@ static void resolve_attachments(rn_vk *vk, VkCommandBuffer cb, const rn_vk_targe
 static int clear_targets(rn_vk_render_batch *batch, const rn_vk_target *targets, unsigned nt, const rn_vk_depth_target *depth) {
     rn_vk *vk = batch->vk;
     VkCommandBuffer cb = batch->cb;
-    rn_vk_image *in[17], *out[9];
-    unsigned nin = 0, nout = 0;
+    rn_vk_image *in[17], *out[9], *disc[9];
+    unsigned nin = 0, nout = 0, ndisc = 0;
     for (unsigned i = 0; i < nt; i++) {
         in[nin++] = targets[i].image;
-        if (targets[i].resolve) { in[nin++] = targets[i].resolve; out[nout++] = targets[i].resolve; }
+        if (targets[i].resolve) { in[nin++] = targets[i].resolve; out[nout++] = targets[i].resolve; disc[ndisc++] = targets[i].image; }
         else if (!targets[i].discard) out[nout++] = targets[i].image;
+        else disc[ndisc++] = targets[i].image;
     }
-    if (depth) { in[nin++] = depth->image; if (!depth->discard) out[nout++] = depth->image; }
-    if (!prepare_view_clears(vk, targets, nt) || !batch_prepare_render_images(batch, in, nin, out, nout)) return 2;
+    if (depth) { in[nin++] = depth->image; if (!depth->discard) out[nout++] = depth->image; else disc[ndisc++] = depth->image; }
+    const size_t prevReadback = batch->readbackCount;
+    if (!prepare_view_clears(vk, targets, nt) || !batch_schedule_readback_mode(batch, disc, ndisc, 1) ||
+        !batch_prepare_render_images(batch, in, nin, out, nout)) {
+        batch->readbackCount = prevReadback;
+        return 2;
+    }
     clear_attachments(vk, cb, targets, nt, depth);
     VkMemoryBarrier fromClear = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -2834,7 +3227,8 @@ static int samples_target(const rn_vk_draw *dr, const rn_vk_target *targets, uns
         const rn_vk_arg *args = s ? dr->fargs : dr->vargs;
         if (!args) continue;
         for (unsigned i = 0; i < dr->pipe->n[s]; i++) {
-            if (dr->pipe->kinds[s][i] != RN_VK_SAMPLED_IMAGE || !args[i].image) continue;
+            const unsigned k = dr->pipe->kinds[s][i];
+            if ((k != RN_VK_SAMPLED_IMAGE && k != RN_VK_STORAGE_IMAGE) || !args[i].image) continue;
             const rn_vk_image *r = args[i].image->base ? args[i].image->base : args[i].image;
             for (unsigned t = 0; t < nt; t++) if ((targets[t].image->base ? targets[t].image->base : targets[t].image) == r) return 1;
         }
@@ -2952,13 +3346,15 @@ int rn_vk_render_pass_attachments(rn_vk_render_batch *batch, const rn_vk_target 
     VkWriteDescriptorSet *w = vk->passWrites;
     VkDescriptorBufferInfo *bi = vk->passBufInfo;
     VkDescriptorImageInfo *ii = vk->passImgInfo;
-    unsigned nin = 0, nout = 0, nw = 0;
+    rn_vk_image *disc[9];
+    unsigned nin = 0, nout = 0, ndisc = 0, nw = 0;
     for (unsigned i = 0; i < nt; i++) {
         in[nin++] = targets[i].image;
-        if (targets[i].resolve) { in[nin++] = targets[i].resolve; out[nout++] = targets[i].resolve; }
+        if (targets[i].resolve) { in[nin++] = targets[i].resolve; out[nout++] = targets[i].resolve; disc[ndisc++] = targets[i].image; }
         else if (!targets[i].discard) out[nout++] = targets[i].image;
+        else disc[ndisc++] = targets[i].image;
     }
-    if (depth) { in[nin++] = depth->image; if (!depth->discard) out[nout++] = depth->image; }
+    if (depth) { in[nin++] = depth->image; if (!depth->discard) out[nout++] = depth->image; else disc[ndisc++] = depth->image; }
     // descriptor pool for every set of every draw (a set is written when the commands are recorded, so draws must not share one)
     uint32_t cnt[5] = {0, 0, 0, 0, 0};
     unsigned nalloc = 0;
@@ -3016,11 +3412,16 @@ int rn_vk_render_pass_attachments(rn_vk_render_batch *batch, const rn_vk_target 
         if (!p0->clearColorPass) p0->clearColorPass = create_render_pass(vk, p0, 1);
         if (p0->clearColorPass) {
             beginPass = p0->clearColorPass;
-            memcpy(clear.color.float32, targets[0].color, sizeof(clear.color.float32));
+            fill_clear_color(targets[0].image->format, targets[0].color, &clear.color);
         }
     }
+    const size_t prevReadback = batch->readbackCount;
     if (beginPass == p0->rp && !prepare_view_clears(vk, targets, nt)) goto done;
-    if (!batch_prepare_render_images(batch, in, nin, out, nout)) goto done;
+    if (!batch_schedule_readback_mode(batch, disc, ndisc, 1) ||
+        !batch_prepare_render_images(batch, in, nin, out, nout)) {
+        batch->readbackCount = prevReadback;
+        goto done;
+    }
     if (beginPass == p0->rp) clear_attachments(vk, cb, targets, nt, depth);
     VkMemoryBarrier toGfx = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT |

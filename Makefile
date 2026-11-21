@@ -233,12 +233,12 @@ RN_RADV_DYLIB ?= $(OUT)/vk/libvulkan_radeon.dylib
 # docs/M6_AIR_TRANSLATOR_LICENCE.md) and are copied into the bundle when they are there: the window server may only map executable code under /Library/GPUBundles.
 # The 64-slot plug-in is paired with the upstream build. Its prepared text cache uses function names.
 RN_AIR_DIR ?= $(if $(wildcard /Users/Shared/rednavi-air/vk-upstream64/librn_air2spirv.dylib),/Users/Shared/rednavi-air/vk-upstream64,$(OUT)/vk)
-RN_AIR_PREPARED_HASH := 579cb1778c2ea85fa94953e7d9d126da699e732ef69e74c26cdf069653f386a3
+RN_AIR_PREPARED_HASH := ba36da596ab127676490b170f8fcfdaae905f0b2426f0d7850e8ec21f655fd33
 # The ad-hoc signature is reproducible for the same bytes and the same file name (the identifier of an ad-hoc
 # signature is the name of the file and the UUID of the library), so this value names the signed copy that ships in
 # the bundle; it changes when the file is renamed. The prepared hash above is the gate that matters: the plug-in checks
 # the Mach-O UUID of the library it loads, and the UUID of the old translator is refused.
-RN_AIR_ADHOC_HASH := 5a0c96b93078cb7bfbeaf82016072db207170818bd418414c8e840a3f5106a57
+RN_AIR_ADHOC_HASH := e2bea7d552579145871b18d63bfe8b208559e5f02106040a2b8be4271fcee6a8
 RN_AIR_ALLOWED_HASH ?=
 RN_AIR_FILES := librn_air2spirv.dylib llvm-dis spirv-val libLLVM.dylib libSPIRV-Tools.dylib
 # The licence of the translator travels with it: the library is LGPL-3.0-or-later, and section 4 of that licence asks for the texts to be there (RedNaviMTL/licenses).
@@ -270,6 +270,10 @@ $(OUT)/mtl_probe: RedNaviMTL/mtl_probe.m
 $(OUT)/rn_display_rate: tools/rn_display_rate.m
 	@mkdir -p $(OUT)
 	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -fobjc-arc -framework Cocoa -framework CoreVideo -framework IOKit tools/rn_display_rate.m -o $@
+
+$(OUT)/rn_dcn_lab: tools/rn_dcn_lab.c
+	@mkdir -p $(OUT)
+	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -IRedNavi -framework IOKit -framework CoreFoundation tools/rn_dcn_lab.c -o $@
 
 $(OUT)/ca_renderer_test: tools/ca_renderer_test.m tools/ca_dynamic_scene.m tools/ca_dynamic_scene.h
 	@mkdir -p $(OUT)
@@ -385,6 +389,8 @@ test:
 	./build/navi33_fb_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_fb_interrupts_test.cpp -o build/rn_fb_interrupts_test
 	./build/rn_fb_interrupts_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_dcn_lab_test.cpp -o build/rn_dcn_lab_test
+	./build/rn_dcn_lab_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn_scanout_queue_test.cpp -o build/navi33_dcn_scanout_queue_test
 	./build/navi33_dcn_scanout_queue_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p1_test.cpp -o build/navi33_p1_test
