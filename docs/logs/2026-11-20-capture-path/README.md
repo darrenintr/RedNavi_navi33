@@ -195,18 +195,28 @@ without surface", the moment the display comes up). The virtual framebuffer ther
 first frame, which is why the capture is the same picture after a restart of the machine and after a restart of the
 window server.
 
-## The two experiments that are left
+## The gate away: the capture does not read the front buffer (2026-11-21, 08:01)
 
-1. **The gate away** (tools/rn_capture_ab.sh copy): the plug-in does not take the display over, the accelerator
-   copies the composed picture into the front buffer of the card with the CPU, and the display engine scans that
-   buffer. If the still capture follows, it reads the front buffer, and the fix is to keep that buffer up to date.
-   The picture is copied by the CPU, so the frame rate goes down while the experiment runs.
-2. **The family presents** (rednavi_accel2_submit=2 at the next boot): the transaction goes to the display
-   machine of the family, the display pipe of CoreDisplay runs, and the virtual framebuffer is filled again. This
-   one needs a restart of the machine, and the display may stay black if the family does not present.
+The other session took the direct scanout gate away for a trial of its own (plug-in 0.0.24, the window server
+restarted as pid 15032), and the desktop went to the copy path: the accelerator copies the composed picture into
+the front buffer of the card with the CPU, 1245 frames of it (`rednavi-accel2-frames` 0x4dd), and the display
+engine scans that buffer. The state was measured before the gate came back.
 
-Both are left until the trials of the other sessions are done: the first one slows the desktop down, and the
-second one restarts the machine.
+| Comparison | Result |
+| --- | --- |
+| the front buffer (slot 0) against the live scanout slot | mean distance 9.3 code values, 13.4 % of the pixels: the front buffer holds the live desktop, the copy path works |
+| the front buffer against the still capture | mean distance 198.4 code values, 95.3 % of the pixels |
+| the still capture of 08:01 against the one of 07:55 | **mean distance 0.0, 0.0 % of the pixels: the same picture** |
+
+So the still capture does not read the front buffer of the card: the front buffer holds the live desktop, frame
+after frame, and the capture is the same fixed picture it was before. Keeping the front buffer up to date does not
+bring the capture back.
+
+That leaves one road, and it is the one that needs a restart of the machine:
+
+**The family presents** (`rednavi_accel2_submit=2` at the next boot): the transaction goes to the display machine
+of the family, the display pipe of CoreDisplay runs, and the virtual framebuffer is filled again. The display may
+stay black if the family does not present, and the way back is a second boot with the default.
 
 ## What is not settled
 
