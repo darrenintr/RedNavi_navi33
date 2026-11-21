@@ -62,8 +62,21 @@ screencapture: recording failed. 無法完成操作
 
 `replayd` saw the capture start and stop and no frame. It also logged that it could not copy the entitlement of
 the calling process (`checkEntitlementForToken:272 error copying entitlment from SecTaskRef`), so this failure may
-be the permission of the calling process rather than a defect of the path. **Not verified**: the recording made by
-the user from the interface, which runs under another process with its own permission.
+be the permission of the calling process rather than a defect of the path.
+
+The recording made by the user from the interface (Cmd+Shift+5) works, and the picture of it is the live desktop:
+that path is the stream of the window server, and it does not go through the legacy capture device of the display.
+
+The same command was run again on 2026-11-21 at 08:05, on a machine that was healthy (the plug-in 0.0.24, no log
+spam, 30 flips a second):
+
+```
+screencapture: capture error 無法完成操作
+type any character (or ctrl-c) to stop screen recording
+```
+
+So the failure of the command line is not a consequence of the slow desktop of the day before: the legacy capture
+path of this display cannot deliver a video either, while the modern path of the interface does.
 
 ## The capture is a fixed picture, and it is none of the buffers of the driver
 
