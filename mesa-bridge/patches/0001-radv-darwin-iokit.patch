@@ -1761,7 +1761,7 @@ new file mode 100644
 index 0000000..eaa8f07
 --- /dev/null
 +++ b/src/amd/common/apple/rn_uapi.h
-@@ -0,0 +1,369 @@
+@@ -0,0 +1,398 @@
 +// The user client interface of RedNaviProbe, shared by the kext and user space programs (tools/rn_test.c, later the Mesa backend).
 +// Every method takes and returns one struct through IOConnectCallStructMethod; the sizes are checked exactly, so a layout change
 +// means a new RN_UAPI_VERSION. Plain C, fixed-width types only. The method set mirrors the DRM_AMDGPU_* commands RADV uses
@@ -1803,6 +1803,7 @@ index 0000000..eaa8f07
 +    RN_UC_DCN_ACQUIRE = 24,      // reserve an off-screen VRAM scanout slot for a known display IOSurface
 +    RN_UC_DCN_FINISH = 25,       // publish a GPU-complete scanout slot or release a failed transfer
 +    RN_UC_BO_IMPORT_HOST = 26,   // optional: pin a read-only range of the connection owner's task
++    RN_UC_DCN_LAB = 27,          // optional: a batch of display-engine register and mailbox operations (rednavi_dcn_lab, administrators only)
 +    RN_UC_COUNT
 +};
 +
@@ -2128,6 +2129,34 @@ index 0000000..eaa8f07
 +    uint32_t flush_failures, flush_last_ack;  // TLB flushes (engine 17) whose acknowledge never came, and the last acknowledge register read
 +    uint32_t queue_resets, gfx_queue_resets;  // resets of the compute and of the graphics queue since boot (all connections)
 +    uint32_t gfx_rptr, gfx_wptr;              // the graphics ring's read pointer word and the dwords written to it (modulo 2^32)
++};
++
++// The laboratory switch of the display engine (checkpoint 0.0.118): one call runs a batch of register reads and
++// writes, waits and delays, reads and writes of the DMCUB mailbox in VRAM, and a retime of the head. It exists so
++// that a mode set can be prototyped from user space without a kext change for every experiment. It is off unless
++// the boot-arg rednavi_dcn_lab names a level (1: registers, 2: plus arbitrary VRAM writes below the last 256 bytes
++// of VRAM), and every call needs an administrator whatever rednavi_uc_anyone says. Reading the registers of a
++// display block that is not clocked can hang the machine.
++#define RN_DCN_LAB_MAX 128
++#define RN_DCN_LAB_READ 0u        // v = the register
++#define RN_DCN_LAB_WRITE 1u       // mask 0xffffffff: plain write of value, v = value. Otherwise read, write (old & ~mask) | (value & mask), v = old. mask 0 is refused
++#define RN_DCN_LAB_WAIT 2u        // poll until (register & mask) == (value & mask), at most timeout_us (1 to 500000); v = the last value read. A timeout stops the batch (status 1)
++#define RN_DCN_LAB_DELAY 3u       // value = microseconds, at most 100000
++#define RN_DCN_LAB_VRAM_READ 4u   // v = the dword of VRAM at byte offset (hi << 32) | reg
++#define RN_DCN_LAB_VRAM_WRITE 5u  // value to the dword of VRAM at byte offset (hi << 32) | reg; only inside the mailbox window of the DMCUB
++#define RN_DCN_LAB_RETIME 6u      // measure the timing of pipe 0 again and publish it; v = the new frame period in ns (low 32 bits). A failure stops the batch (status 2)
++struct rn_uc_dcn_lab_op {
++    uint32_t op;
++    uint32_t reg;          // READ/WRITE/WAIT: (segment << 16) | offset in dwords; segment is 1 or 2 (the base index of the display engine in the discovery table), offset below 0x4000. VRAM_*: low half of the byte offset
++    uint32_t value;
++    uint32_t mask;
++    uint32_t timeout_us;   // WAIT only, else 0
++    uint32_t hi;           // VRAM_* only: high half of the byte offset, else 0
++};
++struct rn_uc_dcn_lab_result {
++    uint32_t done;         // how many operations completed
++    uint32_t status;       // 0: all done. 1: a WAIT timed out. 2: RETIME failed. The operation at index `done` is the one that failed
++    uint32_t v[RN_DCN_LAB_MAX];
 +};
 +
 +#endif
