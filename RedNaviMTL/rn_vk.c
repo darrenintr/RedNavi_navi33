@@ -1617,17 +1617,24 @@ void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *im) {
     for (;;) {
         slot = RN_VK_IMAGE_CACHE_COUNT;
         unsigned oldest = RN_VK_IMAGE_CACHE_COUNT;
+        unsigned oldestUnpinned = RN_VK_IMAGE_CACHE_COUNT;
         for (unsigned i = 0; i < RN_VK_IMAGE_CACHE_COUNT; i++) {
             rn_vk_image *idle = vk->imageCache[i];
             if (!idle) slot = i;
-            else if (oldest == RN_VK_IMAGE_CACHE_COUNT || idle->cacheAge < vk->imageCache[oldest]->cacheAge)
-                oldest = i;
+            else {
+                if (oldest == RN_VK_IMAGE_CACHE_COUNT || idle->cacheAge < vk->imageCache[oldest]->cacheAge)
+                    oldest = i;
+                if (!idle->gpuSeedValid &&
+                    (oldestUnpinned == RN_VK_IMAGE_CACHE_COUNT || idle->cacheAge < vk->imageCache[oldestUnpinned]->cacheAge))
+                    oldestUnpinned = i;
+            }
         }
         if (slot < RN_VK_IMAGE_CACHE_COUNT &&
             im->allocationBytes <= RN_VK_IMAGE_CACHE_BYTES - vk->imageCacheBytes &&
             stageBytes <= RN_VK_IMAGE_CACHE_STAGE_BYTES - vk->imageCacheStageBytes) break;
-        rn_vk_image *idle = vk->imageCache[oldest];
-        vk->imageCache[oldest] = NULL;
+        const unsigned victim = oldestUnpinned < RN_VK_IMAGE_CACHE_COUNT ? oldestUnpinned : oldest;
+        rn_vk_image *idle = vk->imageCache[victim];
+        vk->imageCache[victim] = NULL;
         vk->imageCacheBytes -= idle->allocationBytes;
         if (idle->stage) vk->imageCacheStageBytes -= idle->stage->size;
         evicted[n++] = idle;
