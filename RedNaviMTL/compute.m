@@ -77,9 +77,11 @@ static _Atomic long g_nocopy_copied, g_nocopy_gone, g_nocopy_ro, g_clientgone;  
 // seed keeps running, and a writer that changes the pixels without moving the seed is caught.
 #define RN_SEED_SAMPLE 16
 static _Atomic unsigned long g_seed_sample;
-static _Atomic int g_seed_distrusted;               // the content of a surface moved without the seed: the seed is not trusted any more, and every surface is compared
-#define RN_SEED_WARMUP 256                           // the comparisons the audit makes before the seed is trusted: the fast path waits for them
-static _Atomic unsigned long g_seed_trusted;         // the comparisons that found no violation
+// A violation distrusts the seed of every surface for a moment: the surfaces that break the rule at the same time are caught at once
+// instead of at the next sample of the audit. The distrust of the surface itself lasts as long as the surface lives.
+#define RN_SEED_DISTRUST_NS 500000000ull              // half a second
+static _Atomic unsigned long long g_seed_distrusted_until;
+#define RN_SEED_WARMUP 8                              // the comparisons of a surface that prove its seed: the fast path waits for them, per surface
 
 static rn_hang *g_hang;                            // the recorder of a hang, one per process
 
@@ -336,6 +338,7 @@ static int rn_vk_format_of(MTLPixelFormat pf) {
     uint32_t surfSeed;                            // the surface's seed when the image and the surface last agreed: an unchanged surface is not copied again
     BOOL surfSeedValid;
     BOOL seedUntrusted;                          // the content of this surface moved without the seed: it is compared again from now on
+    unsigned seedClean;                           // the comparisons of this surface that found no violation: the seed of the surface is trusted after enough of them
     NSUInteger surfPlane;                         // the plane of a multi-planar surface this texture shows (0 for the others)                               // set for a texture made from an IOSurface: copied in and out at the borders of a command buffer
     RedNaviMTLTexture *parent;                       // a texture view: the texture it is a view of (it shares its image, memory and host copy)
     MTLTextureSwizzleChannels swz;
@@ -576,11 +579,13 @@ static void rn_trace_surface_export(IOSurfaceRef surface, NSUInteger plane, cons
     // running on a sample of the surfaces: one comparison in RN_SEED_SAMPLE is done even when the fast path would skip it, so that a writer
     // that changes the pixels without moving the seed is caught. The surface it happened on is compared again from then on.
     const BOOL seedStayed = rn_surface_seed_unchanged(surfSeedValid, seed, surfSeed);
-    // The fast path is used only after the audit compared a number of surfaces without finding a violation, and only while no violation
-    // was found at all: the seed of a surface is what says whether its content moved, and a writer that does not advance it would leave a
+    // The seed of a surface is trusted only after that surface has been compared RN_SEED_WARMUP times without a violation: a surface
+    // is compared until it has proved itself, so a writer that breaks the rule is caught in its first changes and not in its sixteenth.
+    // A violation also distrusts the seed of every surface for a moment, so that the surfaces that break the rule at the same time are
+    // caught at once. The seed of a surface is what says whether its content moved, and a writer that does not advance it would leave a
     // stale frame on the screen.
-    const BOOL fast = compare && seedStayed && !seedUntrusted && !g_seed_distrusted &&
-        atomic_load(&g_seed_trusted) >= RN_SEED_WARMUP && rn_surface_seed_fast_path_enabled();
+    const BOOL fast = compare && seedStayed && !seedUntrusted && seedClean >= RN_SEED_WARMUP &&
+        rn_profile_now() >= atomic_load(&g_seed_distrusted_until) && rn_surface_seed_fast_path_enabled();
     const BOOL sampled = fast && (atomic_fetch_add(&g_seed_sample, 1) % RN_SEED_SAMPLE) == 0;
     if (fast && !sampled) {
         const BOOL unlocked = IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess;
@@ -600,16 +605,15 @@ static void rn_trace_surface_export(IOSurfaceRef surface, NSUInteger plane, cons
         rn_seed_audit_count(moved, changed);
         if (!moved && changed && !seedUntrusted) {
             // The content of this surface moved without the seed. The fast path would have left a stale frame on the screen, so this
-            // surface is compared again from now on. The other surfaces keep the fast path.
+            // surface is compared again from now on. The other surfaces keep the fast path, except for a moment: the surfaces that
+            // break the rule at the same time are caught at once.
             seedUntrusted = YES;
-            if (!atomic_exchange(&g_seed_distrusted, 1))
-                rn_log("seed audit: the content of surface %u (%lux%lu) moved without the seed: the seed is not trusted any more and every surface is compared",
-                       (unsigned)IOSurfaceGetID(surf), (unsigned long)w, (unsigned long)h);
-            else
-                rn_log("seed audit: the content of surface %u (%lux%lu) moved without the seed: this surface is compared again",
-                       (unsigned)IOSurfaceGetID(surf), (unsigned long)w, (unsigned long)h);
+            seedClean = 0;
+            atomic_store(&g_seed_distrusted_until, rn_profile_now() + RN_SEED_DISTRUST_NS);
+            rn_log("seed audit: the content of surface %u (%lux%lu) moved without the seed: this surface is compared again, and the seed of every surface for half a second",
+                   (unsigned)IOSurfaceGetID(surf), (unsigned long)w, (unsigned long)h);
         } else {
-            atomic_fetch_add(&g_seed_trusted, 1);     // a comparison that found no violation: the seed may be trusted after enough of them
+            seedClean++;                              // a comparison that found no violation: the seed of this surface may be trusted after enough of them
         }
     }
     surfSeed = seed;
