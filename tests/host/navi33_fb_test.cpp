@@ -6,6 +6,8 @@
 
 #include <cstddef>
 #include <cstdio>
+#include <cstring>
+#include <cstdint>
 
 static int failures = 0;
 
@@ -35,6 +37,43 @@ int main() {
           "without the slot nothing is published");
     check(rn_navi33::fb::decide(true, true, true, false) == rn_navi33::fb::kPublishNoGeometry,
           "without the geometry nothing is published");
+
+    // The detailed timing of the mode on the wire, from the "fb-timing" bytes of the RX 7600 (CEA 1080p60).
+    static const uint8_t wireTiming[32] = {
+        0x10, 0x44, 0x02, 0x00, 0x80, 0x07, 0x58, 0x00,
+        0x2c, 0x00, 0x94, 0x00, 0x98, 0x08, 0x38, 0x04,
+        0x04, 0x00, 0x05, 0x00, 0x24, 0x00, 0x65, 0x04,
+        0x01, 0x01, 0x00, 0x00, 0x3c, 0x00, 0x00, 0x00,
+    };
+    check(sizeof(rn_mode) == 32, "the wire timing is thirty-two bytes");
+    rn_navi33::fb::DetailedTiming t {};
+    check(rn_navi33::fb::detailedTiming(wireTiming, sizeof(wireTiming), 1920, 1080, &t),
+          "the timing of the wire is usable");
+    check(t.pixelClockHz == 148496000, "the pixel clock is 148.496 MHz");
+    check(t.hActive == 1920 && t.hBlanking == 280 && t.hSyncOffset == 88 && t.hSyncWidth == 44,
+          "the horizontal timing");
+    check(t.vActive == 1080 && t.vBlanking == 45 && t.vSyncOffset == 4 && t.vSyncWidth == 5,
+          "the vertical timing");
+    check(t.hSyncPositive && t.vSyncPositive, "both syncs are positive");
+
+    check(!rn_navi33::fb::detailedTiming(wireTiming, 31, 1920, 1080, &t), "a short blob is refused");
+    check(!rn_navi33::fb::detailedTiming(wireTiming, sizeof(wireTiming), 1280, 720, &t),
+          "a timing of another picture is refused");
+
+    rn_mode m;
+    memcpy(&m, wireTiming, sizeof(m));
+    m.pclk_khz = 0;
+    check(!rn_navi33::fb::detailedTiming(&m, sizeof(m), 1920, 1080, &t), "a zero pixel clock is refused");
+
+    memcpy(&m, wireTiming, sizeof(m));
+    m.htotal = m.hactive;
+    check(!rn_navi33::fb::detailedTiming(&m, sizeof(m), 1920, 1080, &t),
+          "a total not larger than the active size is refused");
+
+    memcpy(&m, wireTiming, sizeof(m));
+    m.hfp = static_cast<uint16_t>(m.htotal - m.hactive);
+    check(!rn_navi33::fb::detailedTiming(&m, sizeof(m), 1920, 1080, &t),
+          "a front porch and sync past the blanking is refused");
 
     if (failures) {
         std::printf("%d failures\n", failures);

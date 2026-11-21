@@ -60,7 +60,8 @@ static id<MTLCommandBuffer> clearFrame(id<MTLCommandQueue> queue, id<MTLTexture>
 }
 
 static int framesInFlightTest(id<MTLDevice> device) {
-    if (!getenv("RN_MTL_ASYNC_FRAMES")) return 1;
+    const char *asyncFrames = getenv("RN_MTL_ASYNC_FRAMES");
+    if (asyncFrames && !strcmp(asyncFrames, "0")) return 1;
     MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                   width:1920 height:1080 mipmapped:NO];
     desc.usage = MTLTextureUsageRenderTarget;
@@ -113,7 +114,27 @@ static int framesInFlightTest(id<MTLDevice> device) {
         expected[slot] = 0xff000000u | (slot ? 0xffu : 0xff0000u) | (green * 85u << 8);
         [pending[slot] commit];
     }
-    puts("Two 1080p frames queued before completion, followed by 48 changing frames through a two-slot ring");
+    desc.width = 16;
+    desc.height = 16;
+    id<MTLTexture> splitTarget = [device newTextureWithDescriptor:desc];
+    id<MTLCommandBuffer> split = [queue commandBuffer];
+    if (!splitTarget || !split) return 9;
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = splitTarget;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    for (unsigned i = 0; i < 65; i++) {
+        pass.colorAttachments[0].clearColor = i == 64 ? MTLClearColorMake(1, 0, 1, 1) : MTLClearColorMake(0, 1, 0, 1);
+        id<MTLRenderCommandEncoder> encoder = [split renderCommandEncoderWithDescriptor:pass];
+        if (!encoder) return 10;
+        [encoder endEncoding];
+    }
+    [split commit];
+    [split waitUntilCompleted];
+    uint32_t lastPixel = 0;
+    [splitTarget getBytes:&lastPixel bytesPerRow:4 fromRegion:MTLRegionMake2D(15, 15, 1, 1) mipmapLevel:0];
+    if (split.status != MTLCommandBufferStatusCompleted || lastPixel != 0xffff00ff) return 11;
+    puts("Two 1080p frames queued before completion, 48 changing frames through a two-slot ring, and 65 passes in one command buffer");
     return 0;
 }
 
@@ -133,10 +154,12 @@ static BOOL importCorner(id<MTLCommandQueue> queue, id<MTLTexture> source, id<MT
 }
 
 static int textureReuseTest(id<MTLDevice> device) {
-    const NSUInteger width = 1024, height = 4, pitch = width * 4 + 64;
-    NSDictionary *properties = @{(__bridge NSString *)kIOSurfaceWidth: @(width), (__bridge NSString *)kIOSurfaceHeight: @(height),
+    const BOOL aligned = getenv("RN_MTL_IOSURFACE_HOST_IMPORT_TEST") != NULL;
+    const NSUInteger width = 1024, height = 4, pitch = width * 4 + (aligned ? 256 : 64);
+    NSMutableDictionary *properties = [@{(__bridge NSString *)kIOSurfaceWidth: @(width), (__bridge NSString *)kIOSurfaceHeight: @(height),
         (__bridge NSString *)kIOSurfaceBytesPerElement: @4, (__bridge NSString *)kIOSurfaceBytesPerRow: @(pitch),
-        (__bridge NSString *)kIOSurfacePixelFormat: @0x42475241u};
+        (__bridge NSString *)kIOSurfacePixelFormat: @0x42475241u} mutableCopy];
+    if (aligned) properties[(__bridge NSString *)kIOSurfaceAllocSize] = @((pitch * height + 4095) & ~(NSUInteger)4095);
     __attribute__((objc_precise_lifetime)) id keepSurface = CFBridgingRelease(IOSurfaceCreate((__bridge CFDictionaryRef)properties));
     IOSurfaceRef surface = (__bridge IOSurfaceRef)keepSurface;
     if (!surface) return 1;
@@ -361,12 +384,14 @@ static int fenceTest(id<MTLDevice> device) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
         dispatch_semaphore_signal(started);
         [consumer commit];
+        [consumer waitUntilCompleted];
         dispatch_semaphore_signal(done);
     });
     dispatch_semaphore_wait(started, DISPATCH_TIME_FOREVER);
     const BOOL premature = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_MSEC)) == 0;
     [producer commit];
     if (premature || dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC))) return 2;
+    [producer waitUntilCompleted];
     if (producer.status != MTLCommandBufferStatusCompleted || consumer.status != MTLCommandBufferStatusCompleted) return 3;
     const uint32_t *pixels = destination.contents;
     for (unsigned i = 0; i < 64; i++) if (pixels[i] != 0xff00ff00) return 4;
@@ -375,6 +400,7 @@ static int fenceTest(id<MTLDevice> device) {
     [compute waitForFence:[device newFence]];
     [compute endEncoding];
     [invalid commit];
+    [invalid waitUntilCompleted];
     printf("render-to-blit fence ordered 64 pixels across queues, unsignaled fence status %ld\n", (long)invalid.status);
     return invalid.status != MTLCommandBufferStatusError;
 }
@@ -398,6 +424,7 @@ static int textureSubresourceTest(id<MTLDevice> device) {
     [blit generateMipmapsForTexture:texture];
     [blit endEncoding];
     [commands commit];
+    [commands waitUntilCompleted];
     if (commands.status != MTLCommandBufferStatusCompleted) return 2;
     const MTLRegion pixel = MTLRegionMake2D(0, 0, 1, 1);
     for (NSUInteger slice = 0; slice < 2; slice++) for (NSUInteger level = 0; level < 4; level++) {
@@ -430,6 +457,7 @@ static int textureSubresourceTest(id<MTLDevice> device) {
                   toBuffer:result destinationOffset:0 destinationBytesPerRow:4 destinationBytesPerImage:4];
     [blit endEncoding];
     [commands commit];
+    [commands waitUntilCompleted];
     uint32_t untouched = 0;
     [texture getBytes:&untouched bytesPerRow:4 bytesPerImage:4 fromRegion:pixel mipmapLevel:1 slice:0];
     if (commands.status != MTLCommandBufferStatusCompleted || !result || *(const uint32_t *)result.contents != 0xff0000ff || untouched != want[0]) return 7;
@@ -447,6 +475,7 @@ static int textureSubresourceTest(id<MTLDevice> device) {
     [blit generateMipmapsForTexture:volume];
     [blit endEncoding];
     [commands commit];
+    [commands waitUntilCompleted];
     uint32_t voxel = 0;
     [volumeMips getBytes:&voxel bytesPerRow:4 bytesPerImage:4 fromRegion:MTLRegionMake3D(0, 0, 0, 1, 1, 1) mipmapLevel:2 slice:0];
     if (commands.status != MTLCommandBufferStatusCompleted || voxel != want[1]) return 9;
@@ -474,6 +503,7 @@ static int cubeTextureTest(id<MTLDevice> device) {
     [blit generateMipmapsForTexture:cubes];
     [blit endEncoding];
     [commands commit];
+    [commands waitUntilCompleted];
     if (commands.status != MTLCommandBufferStatusCompleted) return 3;
     id<MTLTexture> second = [cubes newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm textureType:MTLTextureTypeCube
                                                            levels:NSMakeRange(1, 2) slices:NSMakeRange(6, 6)];
@@ -497,6 +527,7 @@ static int cubeTextureTest(id<MTLDevice> device) {
     if (!render) return 6;
     [render endEncoding];
     [commands commit];
+    [commands waitUntilCompleted];
     if (commands.status != MTLCommandBufferStatusCompleted) return 7;
     for (NSUInteger slice = 0; slice < 12; slice++) {
         uint32_t word = 0;
@@ -510,6 +541,7 @@ static int cubeTextureTest(id<MTLDevice> device) {
     [blit copyFromTexture:cubes toTexture:copy];
     [blit endEncoding];
     [commands commit];
+    [commands waitUntilCompleted];
     if (commands.status != MTLCommandBufferStatusCompleted) return 10;
     for (NSUInteger slice = 0; slice < 12; slice++) {
         uint32_t word = 0;
@@ -558,6 +590,7 @@ static int heapTest(id<MTLDevice> device) {
                  toBuffer:output destinationOffset:0 destinationBytesPerRow:4 destinationBytesPerImage:4];
     [blit endEncoding];
     [commands commit];
+    [commands waitUntilCompleted];
     if (!encoder || !blit || !output || commands.status != MTLCommandBufferStatusCompleted || *(uint32_t *)output.contents != 0xff00ff00) return 3;
     const NSUInteger priorOffset = buffer.heapOffset;
     [buffer makeAliasable];
@@ -1731,6 +1764,7 @@ int main(int argc, char **argv) {
                 [enc dispatchThreadgroupsWithIndirectBuffer:indirect indirectBufferOffset:4 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 [enc endEncoding];
                 [cb commit];
+                [cb waitUntilCompleted];
                 unsigned indirectBad = 0;
                 for (uint32_t i = 0; i < 256; i++) if (p[i] != i * 3u + add) indirectBad++;
                 printf("indirect Metal compute: %u of 256 values wrong\n", indirectBad);

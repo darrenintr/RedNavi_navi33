@@ -41,7 +41,7 @@ if [ "${RN_PERF_TRIAL_JOB:-0}" != 1 ]; then
 <plist version="1.0"><dict>
 <key>Label</key><string>org.rednavi.perf-trial</string>
 <key>ProgramArguments</key><array><string>/bin/sh</string><string>$HERE/scripts/rn_perf_trial.sh</string></array>
-<key>EnvironmentVariables</key><dict><key>RN_PERF_TRIAL_JOB</key><string>1</string></dict>
+<key>EnvironmentVariables</key><dict><key>RN_PERF_TRIAL_JOB</key><string>1</string><key>RN_TRIAL_TRACE</key><string>${RN_TRIAL_TRACE:-0}</string></dict>
 <key>RunAtLoad</key><true/>
 <key>StandardOutPath</key><string>$LOG</string>
 <key>StandardErrorPath</key><string>$LOG</string>
@@ -89,13 +89,16 @@ fi
 [ -e "$OFF" ] && echo 'the off gate is there: the trial moves it away'
 
 echo '== 4. the display test starts =='
-# The trace of the pipeline is asked for: it says what a frame of the desktop costs, stage by stage. The gap between the last stage of one
-# frame and the first stage of the next is the time the window server spends outside the plug-in, and that is where the flip of the display
-# happens (in the kernel). The file has to be writable by the window server (it runs as _windowserver): /private/tmp is one of the few
-# places it may write.
-launchctl setenv RN_PROFILE_PIPELINE 1
-launchctl setenv RN_PROFILE_TRACE_FILE /private/tmp/rednavi-pipeline.log
-rm -f /private/tmp/rednavi-pipeline.log
+# Pipeline tracing is opt-in (RN_TRIAL_TRACE=1): per-stage trace writes add measurable overhead on desktop frames.
+# When enabled, WindowServer (_windowserver) writes the log under /private/tmp.
+if [ "${RN_TRIAL_TRACE:-0}" = 1 ]; then
+    launchctl setenv RN_PROFILE_PIPELINE 1
+    launchctl setenv RN_PROFILE_TRACE_FILE /private/tmp/rednavi-pipeline.log
+    rm -f /private/tmp/rednavi-pipeline.log
+else
+    launchctl unsetenv RN_PROFILE_PIPELINE
+    launchctl unsetenv RN_PROFILE_TRACE_FILE
+fi
 # A watcher of another trial is taken out of the way: the rollback of a trial that is not ours reboots the machine.
 for label in $(launchctl list 2>/dev/null | awk '$3 ~ /^local.rednavi.display-test/ {print $3}'); do
     echo "the watcher of the trial $label is taken out of the way"

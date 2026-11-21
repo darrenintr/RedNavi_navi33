@@ -21,9 +21,16 @@ int main(void) {
     vk.CreateDescriptorPool = create_pool;
     vk.ResetDescriptorPool = reset_pool;
     vk.DestroyDescriptorPool = destroy_pool;
-    unsetenv("RN_VK_DISABLE_DESCRIPTOR_CACHE");
     uint32_t counts[5] = {3, 2, 0, 1, 0};
     rn_descriptor_pool a = {0}, b = {0};
+    if (getenv("RN_VK_DISABLE_DESCRIPTOR_CACHE")) {
+        assert(render_pool_acquire(&vk, 0, 6, counts, &a));
+        render_pool_release(&vk, 0, &a, 1);
+        assert(!vk.renderPoolCache[0].handle && creates == 1 && destroys == 1 && !resets);
+        pthread_mutex_destroy(&vk.renderPoolLock);
+        puts("descriptor pool cache opt-out: PASS");
+        return 0;
+    }
     assert(render_pool_acquire(&vk, 0, 6, counts, &a));
     VkDescriptorPool first = a.handle;
     render_pool_release(&vk, 0, &a, 1);
@@ -42,11 +49,7 @@ int main(void) {
     unsigned previousResets = resets;
     render_pool_release(&vk, 0, &a, 0);
     assert(!vk.renderPoolCache[0].handle && resets == previousResets && destroys == 3);
-    setenv("RN_VK_DISABLE_DESCRIPTOR_CACHE", "1", 1);
-    assert(render_pool_acquire(&vk, 0, 6, counts, &a));
-    render_pool_release(&vk, 0, &a, 1);
-    assert(!vk.renderPoolCache[0].handle && creates == 4 && destroys == 4 && resets == previousResets);
     pthread_mutex_destroy(&vk.renderPoolLock);
-    puts("descriptor pool reuse, growth, exclusive checkout, failed-pass exclusion and opt-out: PASS");
+    puts("descriptor pool reuse, growth, exclusive checkout, and failed-pass exclusion: PASS");
     return 0;
 }

@@ -347,9 +347,11 @@ u64 rn_vram_pte(u64 vram_offset) {            // a page of local VRAM at that of
     return (vram_offset & 0x0000FFFFFFFFF000ull) | 0x1ull | 0x10ull | 0x20ull | 0x40ull;
 }
 
-u64 rn_system_pte(u64 bus) {
+u64 rn_system_pte(u64 bus, bool read_only) {
     const u64 kMtypeUc = 3ull;
-    return (bus & 0x0000FFFFFFFFF000ull) | 0x1ull | 0x2ull | 0x4ull | 0x10ull | 0x20ull | 0x40ull | (kMtypeUc << 48);
+    const u64 executable = 1ull << 4, writable = 1ull << 6;
+    const u64 access = read_only ? 0 : executable | writable;
+    return (bus & 0x0000FFFFFFFFF000ull) | 0x1ull | 0x2ull | 0x4ull | 0x20ull | access | (kMtypeUc << 48);
 }
 
 void rn_gart_map_page(struct rn_device *adev, const struct rn_gmc *gmc, u32 page, u64 bus) {
@@ -2422,11 +2424,15 @@ static bool mesSendLate(struct rn_device *adev, void *frame, u32 statusDwordOff,
     }
     if (!frameSent || !querySent) return false;
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    for (int i = 0; i < 2000; i++) {
+    // Poll at 10 us for the first 2 ms so MES VM invalidations complete in
+    // tens of microseconds instead of hitting the 1-2 ms XNU msleep(1) floor,
+    // then fall back to 1 ms sleeps up to the same 2000 ms overall timeout.
+    for (int i = 0; i < 2198; i++) {
         const u32 fence = mesRd32(adev, gMesCtx.ringFenceOff);
         if (gMesMemoryError != rn_mes::Error::Ok) return false;
         if (fence >= seq) break;
-        msleep(1);
+        if (i < 200) udelay(10);
+        else msleep(1);
         if (detail) detail->polls = (u32)(i + 1);
     }
     *apiStatus = mesRd32(adev, gMesCtx.apiStatusOff);

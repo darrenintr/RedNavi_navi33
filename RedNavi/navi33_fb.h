@@ -5,7 +5,10 @@
 #ifndef RN_NAVI33_FB_H
 #define RN_NAVI33_FB_H
 
+#include <stddef.h>
 #include <stdint.h>
+#include <string.h>
+#include "edid.h"
 
 namespace rn_navi33 {
 namespace fb {
@@ -19,6 +22,43 @@ struct Mode {
     uint32_t probeIndex;
 };
 static_assert(sizeof(Mode) == 16, "the mode list is read as sixteen bytes per mode");
+
+// The timing of one mode of the probe's "fb-timing" property (struct rn_mode of edid.h, the mode on the wire),
+// in the units the detailed timing of IOFramebuffer's getTimingInfoForDisplayMode uses.
+struct DetailedTiming {
+    uint64_t pixelClockHz;
+    uint32_t hActive, hBlanking, hSyncOffset, hSyncWidth;
+    uint32_t vActive, vBlanking, vSyncOffset, vSyncWidth;
+    bool hSyncPositive, vSyncPositive;
+};
+
+// raw/len: the bytes of the probe's property "fb-timing" (struct rn_mode of edid.h, the mode on the wire).
+// False when len != sizeof(rn_mode), when the timing is not for a w x h picture, or when it is not usable:
+// zero pixel clock, a total not larger than its active size, or front porch + sync longer than the blanking.
+inline bool detailedTiming(const void *raw, size_t len, uint32_t w, uint32_t h, DetailedTiming *out) {
+    if (!raw || !out || len != sizeof(rn_mode)) return false;
+    rn_mode m;
+    memcpy(&m, raw, sizeof(m));
+    if (m.hactive != w || m.vactive != h) return false;
+    if (m.pclk_khz == 0) return false;
+    if (m.htotal <= m.hactive || m.vtotal <= m.vactive) return false;
+    const uint32_t hBlanking = static_cast<uint32_t>(m.htotal) - m.hactive;
+    const uint32_t vBlanking = static_cast<uint32_t>(m.vtotal) - m.vactive;
+    if (static_cast<uint32_t>(m.hfp) + m.hsync > hBlanking) return false;
+    if (static_cast<uint32_t>(m.vfp) + m.vsync > vBlanking) return false;
+    out->pixelClockHz = static_cast<uint64_t>(m.pclk_khz) * 1000;
+    out->hActive = m.hactive;
+    out->hBlanking = hBlanking;
+    out->hSyncOffset = m.hfp;
+    out->hSyncWidth = m.hsync;
+    out->vActive = m.vactive;
+    out->vBlanking = vBlanking;
+    out->vSyncOffset = m.vfp;
+    out->vSyncWidth = m.vsync;
+    out->hSyncPositive = m.hsync_pos != 0;
+    out->vSyncPositive = m.vsync_pos != 0;
+    return true;
+}
 
 // Why the framebuffer of the card is or is not published.
 enum PublishReason : uint32_t {

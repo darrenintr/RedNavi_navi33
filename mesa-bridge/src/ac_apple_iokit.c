@@ -69,9 +69,8 @@ struct ac_drm_device {
    struct { uint32_t handle; uint64_t va, offset, size; } maps[4096];   /* what is mapped where, for RN_BRIDGE_DUMP only */
    uint32_t nmaps;
    int refs;                                                  /* the device and every clone of its sync provider (vk_device keeps one past the winsys) */
-   void *scan_cpu[3];                                         /* the display surfaces, once rn_bridge_scanout mapped them: a host-pointer import of such a range gets the surface itself */
-   size_t scan_len[3];
-   int scan_index[3];
+   void *scan_cpu[4];                                         /* the display surfaces, once rn_bridge_scanout mapped them: a host-pointer import of such a range gets the surface itself */
+   size_t scan_len[4];
    struct util_sync_provider sync;
 };
 
@@ -413,7 +412,10 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major_version, ui
       return errno_of(kr);
    }
    pthread_mutex_init(&dev->lock, NULL);
-   int r = call(dev, RN_UC_INFO, NULL, 0, &dev->info, sizeof(dev->info));
+   const struct rn_uc_info_request info_request = {RN_INFO_SCANOUT_THIRD_SLOT};
+   int r = call(dev, RN_UC_INFO, &info_request, sizeof(info_request), &dev->info, sizeof(dev->info));
+   if (r == -EINVAL || r == -EOPNOTSUPP)
+      r = call(dev, RN_UC_INFO, NULL, 0, &dev->info, sizeof(dev->info));
    if (r == 0 && dev->info.version != RN_UAPI_VERSION)
       r = -EPROTO;                                            /* the kext and the bridge were built for different interfaces */
    if (r == 0)
@@ -836,7 +838,7 @@ __attribute__((visibility("default")))
 int rn_bridge_scanout(uint32_t surface, uint32_t *width, uint32_t *height, uint32_t *pitch_bytes, void **cpu, size_t *len)
 {
    struct ac_drm_device *dev = last_dev;
-   if (!dev || !dev->info.fb_pitch || surface >= dev->info.fb_surfaces)
+   if (!dev || !dev->info.fb_pitch || surface >= dev->info.fb_surfaces || surface >= ARRAY_SIZE(dev->scan_cpu))
       return -ENODEV;
    if (!dev->scan_cpu[surface]) {
       struct amdgpu_bo *b;
@@ -846,11 +848,12 @@ int rn_bridge_scanout(uint32_t surface, uint32_t *width, uint32_t *height, uint3
       ac_drm_bo bo = {.abo = b};
       void *p;
       r = ac_drm_bo_cpu_map(dev, bo, &p);
-      if (r)
+      if (r) {
+         ac_drm_bo_free(dev, bo);
          return r;
+      }
       dev->scan_cpu[surface] = p;
       dev->scan_len[surface] = b->size;
-      dev->scan_index[surface] = (int)surface;
    }
    *width = dev->info.fb_width;
    *height = dev->info.fb_height;
@@ -890,10 +893,23 @@ int rn_bridge_present(uint32_t surface, int wait)
    return r ? r : (int)out.status;
 }
 
+// Only the Metal transfer-source allocation may request a read-only import.
+// The public Vulkan host-allocation path must not receive read-only memory.
+static _Thread_local const void *read_only_host_pointer;
+static _Thread_local size_t read_only_host_bytes;
+
+__attribute__((visibility("default")))
+void rn_bridge_read_only_host_import(const void *cpu, size_t bytes);
+void rn_bridge_read_only_host_import(const void *cpu, size_t bytes)
+{
+   read_only_host_pointer = cpu;
+   read_only_host_bytes = bytes;
+}
+
 int ac_drm_create_bo_from_user_mem(ac_drm_device *dev, void *cpu, uint64_t size, ac_drm_bo *bo)
 {
-   /* Host memory cannot be imported (no userptr in the kext); the ranges that can are the display surfaces the program got from rn_bridge_scanout. */
-   for (uint32_t i = 0; i < 3; i++) {
+   /* Fixed VRAM surfaces use the scanout path even when host import is unavailable. */
+   for (uint32_t i = 0; i < ARRAY_SIZE(dev->scan_cpu); i++) {
       if (dev->scan_cpu[i] && cpu == dev->scan_cpu[i] && size != 0 && size <= dev->scan_len[i]) {
          struct amdgpu_bo *b;
          int r = scanout_bo_new(dev, i, &b);
@@ -903,7 +919,32 @@ int ac_drm_create_bo_from_user_mem(ac_drm_device *dev, void *cpu, uint64_t size,
          return 0;
       }
    }
-   return -EOPNOTSUPP;
+   if (!cpu || cpu != read_only_host_pointer || !size || size > read_only_host_bytes)
+      return -EOPNOTSUPP;
+
+   struct amdgpu_bo *b = calloc(1, sizeof(*b));
+   if (!b)
+      return -ENOMEM;
+   struct rn_uc_bo_import_host in = {(uintptr_t)cpu, size};
+   struct rn_uc_bo_info out;
+   int r = call(dev, RN_UC_BO_IMPORT_HOST, &in, sizeof(in), &out, sizeof(out));
+   if (r) {
+      free(b);
+      return r;
+   }
+   if (!out.handle || out.handle >= dev->nbos || out.size != size) {
+      struct rn_uc_bo_free release = {out.handle, 0};
+      call(dev, RN_UC_BO_FREE, &release, sizeof(release), NULL, 0);
+      free(b);
+      return -EINVAL;
+   }
+   b->handle = out.handle;
+   b->size = out.size;
+   pthread_mutex_lock(&dev->lock);
+   dev->bos[b->handle] = b;
+   pthread_mutex_unlock(&dev->lock);
+   bo->abo = b;
+   return 0;
 }
 
 int ac_drm_bo_set_metadata(ac_drm_device *dev, uint32_t bo_handle, struct amdgpu_bo_metadata *info)

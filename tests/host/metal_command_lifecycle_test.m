@@ -13,7 +13,7 @@ void rn_log(const char *format, ...) { (void)format; }
 @end
 
 @implementation RNHostCommand
-- (BOOL)commitBodyWithFrame:(NSSet *)frame {
+- (BOOL)commitBodyWithFrame:(RNFrameResources *)frame {
     assert(!frame && self->st == MTLCommandBufferStatusCommitted);
     if (runnable) dispatch_semaphore_wait(runnable, DISPATCH_TIME_FOREVER);
     if (reject) [self fail:@"mock rejected the submission"];
@@ -75,17 +75,48 @@ static void test_callbacks(void) {
     [sync waitUntilCompleted];
 }
 
+static void test_submitted(void) {
+    dispatch_queue_t worker = dispatch_queue_create("test.submitted", DISPATCH_QUEUE_SERIAL);
+    RNHostCommand *command = [[RNHostCommand alloc] initWithQueue:nil device:nil executionQueue:worker handlers:worker];
+    command->finish = dispatch_semaphore_create(0);
+    dispatch_semaphore_t submitted = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        [command commitAndWaitUntilSubmitted];
+        dispatch_semaphore_signal(submitted);
+    });
+    assert(!dispatch_semaphore_wait(submitted, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
+    assert(command.status == MTLCommandBufferStatusScheduled);
+    dispatch_semaphore_signal(command->finish);
+    [command waitUntilCompleted];
+    assert(command.status == MTLCommandBufferStatusCompleted);
+}
+
 static void test_reservation(void) {
-    NSSet *first = [NSSet setWithObjects:@100, @200, nil];
-    NSSet *second = [NSSet setWithObject:@300];
-    NSSet *conflict = [NSSet setWithObject:@200];
+    RNFrameResources *first = [RNFrameResources new];
+    [first->reads addObject:@100];
+    [first->writes addObject:@200];
+    [first->reads addObject:@400];
+    [first->stagingUploads addObject:@400];
+    RNFrameResources *second = [RNFrameResources new];
+    [second->reads addObject:@100];
+    [second->writes addObject:@300];
+    RNFrameResources *writer = [RNFrameResources new];
+    [writer->writes addObject:@100];
+    [writer->writes addObject:@200];
+    RNFrameResources *reader = [RNFrameResources new];
+    [reader->reads addObject:@200];
+    RNFrameResources *staging = [RNFrameResources new];
+    [staging->reads addObject:@400];
+
     rn_frame_enter(first);
-    assert(rn_frame_available(second) && !rn_frame_available(conflict));
+    assert(rn_frame_available(second)); // Read sharing is allowed.
+    assert(!rn_frame_available(writer) && !rn_frame_available(reader) && !rn_frame_available(staging));
     rn_frame_enter(second);
-    assert(!rn_frame_available([NSSet setWithObject:@400]));
+    assert(!rn_frame_available([RNFrameResources new]));
     rn_frame_leave(first);
-    assert(rn_frame_available(conflict));
+    assert(!rn_frame_available(writer) && rn_frame_available(reader) && rn_frame_available(staging));
     rn_frame_leave(second);
+    assert(rn_frame_available(writer));
     rn_frame_enter(nil);
     assert(!rn_frame_available(first));
     rn_frame_leave(nil);
@@ -153,12 +184,39 @@ static void test_iosurface_rows(void) {
     CFRelease(surface);
 }
 
+static void test_texture_idle_and_surface_reads(void) {
+    RedNaviMTLTexture *texture = [RedNaviMTLTexture new];
+    RedNaviMTLTexture *surfaceTexture = [RedNaviMTLTexture new];
+    RNFrameResources *first = [RNFrameResources new];
+    [first->reads addObject:texture];
+    [first->surfaceReads addObject:surfaceTexture];
+    RNFrameResources *second = [RNFrameResources new];
+    [second->surfaceReads addObject:surfaceTexture];
+
+    rn_frame_enter(first);
+    assert(!rn_frame_available(second));
+    dispatch_semaphore_t entered = dispatch_semaphore_create(0);
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        dispatch_semaphore_signal(entered);
+        rn_wait_for_texture_idle(texture);
+        dispatch_semaphore_signal(done);
+    });
+    assert(!dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
+    assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC)) != 0);
+    rn_frame_leave(first);
+    assert(!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
+    assert(rn_frame_available(second));
+}
+
 int main(void) {
     alarm(15);
     @autoreleasepool {
         assert(rn_async_frames_enabled());
         test_callbacks();
+        test_submitted();
         test_reservation();
+        test_texture_idle_and_surface_reads();
         test_event_boundaries();
         test_iosurface_rows();
         puts("Metal callbacks, frame conflicts, event boundaries, and 4K IOSurface damage: PASS");

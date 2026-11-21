@@ -104,6 +104,12 @@ static void destroy_fence(VkDevice dev, VkFence fence, const VkAllocationCallbac
     (void)dev; (void)a;
     assert(fence && ((uintptr_t)fence <= gpu.signaled || (uintptr_t)fence > gpu.pending));
 }
+static VkResult reset_fence(VkDevice dev, uint32_t count, const VkFence *fences) {
+    (void)dev;
+    assert(count == 1 && *fences && (uintptr_t)*fences <= gpu.signaled);
+    // This mock uses each fence ID as its monotonically increasing serial.
+    return VK_ERROR_FEATURE_NOT_PRESENT;
+}
 static VkResult reset_pool(VkDevice dev, VkDescriptorPool pool, VkDescriptorPoolResetFlags flags) {
     (void)dev; (void)flags;
     assert(pool && (uintptr_t)pool <= gpu.signaled); gpu.reset++; return VK_SUCCESS;
@@ -386,10 +392,209 @@ static void test_surface_seed_audit(void) {
     assert(audit.compared == 4000 && audit.seed_moved == 2000 && audit.changed_wo_seed == 0);
 }
 
+static struct {
+    unsigned bufs, mems, freedMems, maps, imgs, views, submits, barriers, copies;
+    VkDeviceSize lastAllocSize, reqSize, reqAlign;
+    uint32_t lastAllocType;
+    int allocFail;
+    uint8_t dummyMap[RN_VK_BUF_SLAB_BYTES];
+} slabMock;
+
+static VkResult slab_create_buf(VkDevice dev, const VkBufferCreateInfo *info, const VkAllocationCallbacks *a, VkBuffer *out) {
+    (void)dev; (void)a; (void)info;
+    *out = (VkBuffer)(uintptr_t)++slabMock.bufs;
+    return VK_SUCCESS;
+}
+static void slab_destroy_buf(VkDevice dev, VkBuffer buf, const VkAllocationCallbacks *a) {
+    (void)dev; (void)a; (void)buf;
+}
+static void slab_buf_reqs(VkDevice dev, VkBuffer buf, VkMemoryRequirements *req) {
+    (void)dev; (void)buf;
+    req->size = slabMock.reqSize;
+    req->alignment = slabMock.reqAlign;
+    req->memoryTypeBits = 0x6; // type 1 (host coherent+cached), type 2 (device_local + host_visible)
+}
+static void slab_img_reqs(VkDevice dev, VkImage img, VkMemoryRequirements *req) {
+    (void)dev; (void)img;
+    req->size = slabMock.reqSize;
+    req->alignment = slabMock.reqAlign;
+    req->memoryTypeBits = 0x5; // type 0 (device_local), type 2
+}
+static VkResult slab_alloc_mem(VkDevice dev, const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *a, VkDeviceMemory *mem) {
+    (void)dev; (void)a;
+    if (slabMock.allocFail) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    slabMock.lastAllocSize = info->allocationSize;
+    slabMock.lastAllocType = info->memoryTypeIndex;
+    *mem = (VkDeviceMemory)(uintptr_t)++slabMock.mems;
+    return VK_SUCCESS;
+}
+static void slab_free_mem(VkDevice dev, VkDeviceMemory mem, const VkAllocationCallbacks *a) {
+    (void)dev; (void)a;
+    if (mem) slabMock.freedMems++;
+}
+static VkResult slab_bind_buf(VkDevice dev, VkBuffer b, VkDeviceMemory m, VkDeviceSize off) {
+    (void)dev; (void)b; (void)m; (void)off;
+    return VK_SUCCESS;
+}
+static VkResult slab_bind_img(VkDevice dev, VkImage i, VkDeviceMemory m, VkDeviceSize off) {
+    (void)dev; (void)i; (void)m; (void)off;
+    return VK_SUCCESS;
+}
+static VkResult slab_map_mem(VkDevice dev, VkDeviceMemory m, VkDeviceSize o, VkDeviceSize s, VkMemoryMapFlags f, void **p) {
+    (void)dev; (void)m; (void)o; (void)s; (void)f;
+    slabMock.maps++;
+    *p = slabMock.dummyMap;
+    return VK_SUCCESS;
+}
+static VkResult slab_create_view(VkDevice dev, const VkImageViewCreateInfo *i, const VkAllocationCallbacks *a, VkImageView *out) {
+    (void)dev; (void)i; (void)a;
+    *out = (VkImageView)(uintptr_t)++slabMock.views;
+    return VK_SUCCESS;
+}
+static void slab_pipeline_barrier(VkCommandBuffer cb, VkPipelineStageFlags s, VkPipelineStageFlags d, VkDependencyFlags f,
+                                  uint32_t mc, const VkMemoryBarrier *m, uint32_t bc, const VkBufferMemoryBarrier *b,
+                                  uint32_t ic, const VkImageMemoryBarrier *img) {
+    (void)cb; (void)s; (void)d; (void)f; (void)mc; (void)m; (void)bc; (void)b; (void)ic; (void)img;
+    slabMock.barriers++;
+}
+static void slab_copy_buf_to_img(VkCommandBuffer cb, VkBuffer src, VkImage dst, VkImageLayout l,
+                                 uint32_t count, const VkBufferImageCopy *regions) {
+    (void)cb; (void)src; (void)dst; (void)l; (void)count; (void)regions;
+    slabMock.copies++;
+}
+static VkResult slab_sync_submit(VkQueue q, uint32_t count, const VkSubmitInfo *info, VkFence f) {
+    (void)q; (void)count; (void)info; (void)f;
+    slabMock.submits++;
+    return VK_SUCCESS;
+}
+static VkResult slab_sync_wait(VkDevice dev, uint32_t count, const VkFence *f, VkBool32 all, uint64_t timeout) {
+    (void)dev; (void)count; (void)f; (void)all; (void)timeout;
+    return VK_SUCCESS;
+}
+static VkResult slab_create_fence(VkDevice dev, const VkFenceCreateInfo *info, const VkAllocationCallbacks *a, VkFence *f) {
+    (void)dev; (void)info; (void)a;
+    *f = (VkFence)(uintptr_t)1;
+    return VK_SUCCESS;
+}
+static void slab_destroy_fence(VkDevice dev, VkFence f, const VkAllocationCallbacks *a) { (void)dev; (void)f; (void)a; }
+static VkResult slab_reset_fence(VkDevice dev, uint32_t c, const VkFence *f) { (void)dev; (void)c; (void)f; return VK_SUCCESS; }
+static void slab_free_cb(VkDevice dev, VkCommandPool p, uint32_t c, const VkCommandBuffer *cb) { (void)dev; (void)p; (void)c; (void)cb; }
+static VkResult slab_alloc_cb(VkDevice dev, const VkCommandBufferAllocateInfo *i, VkCommandBuffer *cb) {
+    (void)dev; (void)i; *cb = (VkCommandBuffer)(uintptr_t)1; return VK_SUCCESS;
+}
+
+static void init_slab_mock_vk(rn_vk *svk) {
+    memset(svk, 0, sizeof(*svk));
+    memset(&slabMock, 0, sizeof(slabMock));
+    assert(!pthread_mutex_init(&svk->submitLock, NULL));
+    assert(!pthread_mutex_init(&svk->renderPoolLock, NULL));
+    assert(!pthread_mutex_init(&svk->slabLock, NULL));
+    svk->slabInit = 1;
+    svk->storageAlign = 64;
+    svk->mp.memoryTypeCount = 3;
+    svk->mp.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    svk->mp.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    svk->mp.memoryTypes[2].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    svk->CreateBuffer = slab_create_buf;
+    svk->DestroyBuffer = slab_destroy_buf;
+    svk->GetBufferMemoryRequirements = slab_buf_reqs;
+    svk->GetImageMemoryRequirements = slab_img_reqs;
+    svk->AllocateMemory = slab_alloc_mem;
+    svk->FreeMemory = slab_free_mem;
+    svk->BindBufferMemory = slab_bind_buf;
+    svk->BindImageMemory = slab_bind_img;
+    svk->MapMemory = slab_map_mem;
+    svk->CreateImageView = slab_create_view;
+    svk->AllocateCommandBuffers = slab_alloc_cb;
+    svk->BeginCommandBuffer = begin_buffer;
+    svk->EndCommandBuffer = end_buffer;
+    svk->FreeCommandBuffers = slab_free_cb;
+    svk->CreateFence = slab_create_fence;
+    svk->DestroyFence = slab_destroy_fence;
+    svk->ResetFences = slab_reset_fence;
+    svk->QueueSubmit = slab_sync_submit;
+    svk->WaitForFences = slab_sync_wait;
+    svk->CmdPipelineBarrier = slab_pipeline_barrier;
+    svk->CmdCopyBufferToImage = slab_copy_buf_to_img;
+}
+
+static void test_slab_suballoc(void) {
+    rn_vk svk;
+    init_slab_mock_vk(&svk);
+    // Small host-visible buffers reuse a single cached GTT slab and keep disjoint aligned offsets.
+    slabMock.reqSize = 64 * 1024;
+    slabMock.reqAlign = 256;
+    rn_vk_buffer *b0 = rn_vk_buffer_create(&svk, 64 * 1024);
+    rn_vk_buffer *b1 = rn_vk_buffer_create(&svk, 64 * 1024);
+    rn_vk_buffer *b2 = rn_vk_buffer_create(&svk, 64 * 1024);
+    assert(b0 && b1 && b2 && slabMock.mems == 1 && slabMock.maps == 1);
+    assert(slabMock.lastAllocSize == RN_VK_BUF_SLAB_BYTES && slabMock.lastAllocType == 1);
+    assert(b0->slab == b1->slab && b1->slab == b2->slab);
+    assert(b0->slabRegion.offset == 0 && b1->slabRegion.offset == 64 * 1024 && b2->slabRegion.offset == 128 * 1024);
+    assert((uint8_t *)b1->map == (uint8_t *)b0->map + 64 * 1024);
+
+    // Oversized buffers (> RN_VK_BUF_SLAB_MAX) bypass the slab pool cleanly.
+    slabMock.reqSize = RN_VK_BUF_SLAB_MAX + 4096;
+    rn_vk_buffer *big = rn_vk_buffer_create(&svk, RN_VK_BUF_SLAB_MAX + 4096);
+    assert(big && !big->slab && slabMock.mems == 2 && slabMock.lastAllocType == 1);
+    rn_vk_buffer_destroy(&svk, big);
+    assert(slabMock.freedMems == 1);
+
+    // Fill slab #1 and spill into slab #2, then verify empty-slab retention keeps at most 1 idle slab.
+    slabMock.reqSize = RN_VK_BUF_SLAB_MAX;
+    const unsigned cap = (unsigned)((RN_VK_BUF_SLAB_BYTES - 3 * 64 * 1024) / RN_VK_BUF_SLAB_MAX);
+    rn_vk_buffer *fill[16] = {0};
+    for (unsigned i = 0; i <= cap; i++) fill[i] = rn_vk_buffer_create(&svk, RN_VK_BUF_SLAB_MAX);
+    assert(slabMock.mems == 3); // slab #2 allocated on spill
+    rn_vk_buffer_destroy(&svk, b0);
+    rn_vk_buffer_destroy(&svk, b1);
+    rn_vk_buffer_destroy(&svk, b2);
+    for (unsigned i = 0; i <= cap; i++) rn_vk_buffer_destroy(&svk, fill[i]);
+    // Two empty host slabs existed; 1 extra empty slab was freed automatically, 1 stays retained.
+    assert(slabMock.freedMems == 2);
+    // Purging reclaims even the last empty slab.
+    assert(image_cache_purge(&svk) == 1 && slabMock.freedMems == 3);
+
+    // Device-local images <= RN_VK_IMG_SLAB_MAX sub-allocate from type 0 VRAM slabs.
+    slabMock.reqSize = 256 * 1024;
+    slabMock.reqAlign = 4096;
+    rn_vk_image im0 = {.img = (VkImage)(uintptr_t)1, .fmt = VK_FORMAT_B8G8R8A8_UNORM, .viewType = VK_IMAGE_VIEW_TYPE_2D, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .levels = 1, .layers = 1};
+    rn_vk_image im1 = {.img = (VkImage)(uintptr_t)2, .fmt = VK_FORMAT_B8G8R8A8_UNORM, .viewType = VK_IMAGE_VIEW_TYPE_2D, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .levels = 1, .layers = 1};
+    VkMemoryRequirements mr0 = {.size = 256 * 1024, .alignment = 4096, .memoryTypeBits = 0x5};
+    assert(prepare_image_storage(&svk, &im0, mr0, NULL, 0));
+    assert(prepare_image_storage(&svk, &im1, mr0, NULL, 0));
+    assert(slabMock.mems == 4 && slabMock.lastAllocType == 0 && slabMock.lastAllocSize == RN_VK_IMG_SLAB_BYTES);
+    assert(im0.slab == im1.slab && im0.slabRegion.offset == 0 && im1.slabRegion.offset == 256 * 1024);
+    slab_free(&svk, im0.slab, &im0.slabRegion);
+    slab_free(&svk, im1.slab, &im1.slabRegion);
+    assert(image_cache_purge(&svk) == 1 && slabMock.freedMems == 4);
+
+    pthread_mutex_destroy(&svk.slabLock);
+    pthread_mutex_destroy(&svk.renderPoolLock);
+    pthread_mutex_destroy(&svk.submitLock);
+}
+
+static void test_batched_host_copy(void) {
+    rn_vk svk;
+    init_slab_mock_vk(&svk);
+    rn_vk_buffer src0 = {.buf = (VkBuffer)(uintptr_t)10, .size = 16384};
+    rn_vk_buffer src1 = {.buf = (VkBuffer)(uintptr_t)11, .size = 16384};
+    rn_vk_image im0 = {.w = 64, .h = 64, .d = 1, .levels = 1, .layers = 1, .texel = 4, .samples = VK_SAMPLE_COUNT_1_BIT, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .img = (VkImage)(uintptr_t)1, .view = (VkImageView)(uintptr_t)1};
+    rn_vk_image im1 = {.w = 64, .h = 64, .d = 1, .levels = 1, .layers = 1, .texel = 4, .samples = VK_SAMPLE_COUNT_1_BIT, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .img = (VkImage)(uintptr_t)2, .view = (VkImageView)(uintptr_t)2};
+    const rn_vk_host_copy copies[2] = {{&im0, &src0, 256}, {&im1, &src1, 256}};
+    assert(!rn_vk_image_is_initialized(&im0) && !rn_vk_image_is_initialized(&im1));
+    assert(rn_vk_surfaces_copy_from_host(&svk, copies, 2) == 1);
+    assert(slabMock.submits == 1 && slabMock.barriers == 2 && slabMock.copies == 2);
+    assert(rn_vk_image_is_initialized(&im0) && rn_vk_image_is_initialized(&im1));
+    pthread_mutex_destroy(&svk.slabLock);
+    pthread_mutex_destroy(&svk.renderPoolLock);
+    pthread_mutex_destroy(&svk.submitLock);
+}
+
 int main(void) {
     alarm(15); // a missing wakeup must fail the test in CI
     rn_vk vk = {.QueueSubmit = submit, .WaitForFences = wait_fence,
-        .CreateFence = create_fence, .DestroyFence = destroy_fence, .EndCommandBuffer = end_buffer,
+        .CreateFence = create_fence, .DestroyFence = destroy_fence, .ResetFences = reset_fence, .EndCommandBuffer = end_buffer,
         .FreeCommandBuffers = free_buffer, .DestroyFramebuffer = destroy_framebuffer,
         .ResetDescriptorPool = reset_pool, .DestroyDescriptorPool = destroy_pool};
     vk.AllocateCommandBuffers = allocate_buffer;
@@ -423,6 +628,8 @@ int main(void) {
     test_surface_seed_audit();
     test_damage_upload(&vk);
     test_surface_cache(&vk);
+    test_slab_suballoc();
+    test_batched_host_copy();
     test_frame_ring(&vk);
     pthread_mutex_destroy(&vk.renderPoolLock);
     pthread_mutex_destroy(&vk.submitLock);

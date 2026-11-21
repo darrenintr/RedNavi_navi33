@@ -6,9 +6,8 @@
 # after the boot (the boot-arg rednavi_accel2_delay), so the desktop of the boot is the software one and the switch to the card is a second
 # start of the window server.
 #
-# This runs as root from the launch daemon com.rednavi.gpu-desktop-boot. It waits for the accelerator, turns the switches of CoreDisplay on
-# and starts the window server again. The user logs in after it: the desktop of the card is the one of that login. The delay of the
-# accelerator is kept short enough for the switch to happen before the login of the user, so that the login is the only one.
+# This runs as root from com.rednavi.gpu-desktop-boot. After the accelerator registers, verify that the installed RADV can submit and
+# complete work before switching CoreDisplay and restarting WindowServer.
 #
 # The way back is the file /Users/Shared/rednavi-off: while that file is there, this does nothing at all. The file is read by the plug-in at
 # the start of every process, and it can be made over SSH without a password.
@@ -20,6 +19,9 @@ OFF_GATE=/Users/Shared/rednavi-off
 DIRECT_GATE=/Users/Shared/rednavi-dcn-direct
 FAILED_GATE=/Users/Shared/rednavi-boot-failed
 STATE_FILE=/Users/Shared/rednavi-gpu-desktop-state
+HERE=$(cd "$(dirname "$0")" && pwd)
+SELFTEST=$HERE/../build/Release/rn_mtl_selftest
+RADV=/Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/vk
 SWITCHES="enableWSAA enableWSAA_onAMD useIOP useIOP_onAMD useMetal"
 LIMIT=${RN_BOOT_GPU_LIMIT:-600}
 POLL=${RN_BOOT_GPU_POLL:-1}
@@ -51,20 +53,32 @@ flips() {
         | /usr/bin/sed -n 's/.*"rednavi-accel2-dcn-flips" = \([0-9]*\).*/\1/p' | /usr/bin/head -1
 }
 
+record_gpu_state() {
+    /usr/bin/kmutil showloaded 2>/dev/null | /usr/bin/grep -i 'org\.rednavi\.' >> "$LOG" || true
+    /usr/sbin/ioreg -rn RedNaviProbe -d1 -l -w0 2>/dev/null \
+        | /usr/bin/grep -E 'rednavi-dcn-direct-capable|navi33-vm|navi33-native' >> "$LOG" || true
+}
+
+software_path() {
+    switches_write false
+    rm -f "$DIRECT_GATE"
+}
+
+if [ -e "$FAILED_GATE" ]; then
+    software_path
+    say "the previous GPU desktop switch did not complete ($(cat "$FAILED_GATE" 2>/dev/null || echo 'unknown')): the software desktop stays"
+    exit 0
+fi
+
 if [ -e "$OFF_GATE" ]; then
+    software_path
     say 'the off gate is there: the software desktop is wanted, nothing is done'
     exit 0
 fi
 
-# The switches of CoreDisplay are off while the accelerator of the card is not there. A boot that left them on would start the window server
-# with the display of the card and the plug-in not ready for it, and CoreDisplay asserts on that (docs/M6_DISPLAY_ACCEL.md).
-switches_write false
-
-# A boot that failed to bring the desktop of the card up leaves this file behind. The machine then stays on the software desktop instead of
-# trying again and again: the way back has to be a working machine, not a loop of reboots.
-if [ -e "$FAILED_GATE" ]; then
-    say "the last boot did not bring the desktop of the card up ($(cat "$FAILED_GATE" 2>/dev/null || echo 'unknown')): nothing is done"
-    exit 0
+# A software boot with no direct-scanout state starts with the CoreDisplay switches off.
+if [ ! -e "$DIRECT_GATE" ]; then
+    switches_write false
 fi
 
 # The accelerator of the card: it registers itself and publishes that it is done.
@@ -79,6 +93,7 @@ while [ "$i" -lt "$LIMIT" ]; do
     i=$((i + 1))
 done
 if [ "$ready" != 1 ]; then
+    software_path
     say "the accelerator of the card did not register in $LIMIT s: the software desktop stays"
     exit 0
 fi
@@ -92,12 +107,32 @@ if [ -n "$a" ]; then
     b=$(flips)
     if [ -n "$b" ] && [ "$b" -gt "$a" ]; then
         say "the desktop of the card is already up ($a to $b flips): the window server is left alone"
-        rm -f "$FAILED_GATE"
         exit 0
     fi
 fi
 
-# the switches of CoreDisplay
+# Clear the direct-scanout gate left by an earlier boot before probing the new session.
+software_path
+record_gpu_state
+if ! /usr/sbin/ioreg -rn RedNaviProbe -d1 -l -w0 2>/dev/null \
+    | /usr/bin/grep -q '"rednavi-dcn-direct-capable" = Yes'; then
+    say 'the probe does not offer direct scanout: the software desktop stays'
+    exit 0
+fi
+if [ ! -x "$SELFTEST" ] || [ ! -r "$RADV/libvulkan_radeon.dylib" ]; then
+    say 'the RADV self-test or installed ICD is missing: the software desktop stays'
+    exit 0
+fi
+if ! /usr/bin/perl -e 'alarm 20; exec @ARGV or die $!;' "$SELFTEST" "$RADV" >> "$LOG" 2>&1; then
+    say 'the installed RADV did not complete a compute dispatch: the software desktop stays'
+    record_gpu_state
+    exit 0
+fi
+[ ! -e "$OFF_GATE" ] || exit 0
+
+# Persist the attempt before changing settings. A forced reboot can interrupt this process before the timeout handler runs.
+printf '%s\n' 'WindowServer did not confirm GPU flips' > "$FAILED_GATE"
+/bin/sync
 switches_write true
 
 # the direct scanout of the card
@@ -105,6 +140,7 @@ printf '%s\n' "$STATE_FILE" > "$DIRECT_GATE"
 
 # the window server starts again and finds the accelerator there: the display is ours
 say 'the window server starts again with the card driving the display'
+printf '%s %s\n' "$(date +%s)" 'boot GPU desktop switch' >> /Users/Shared/rednavi-live/windowserver-restarts-requested
 /usr/bin/killall -9 WindowServer || true
 
 # what the switch did: the counter of the flips grows when the desktop of the card runs
@@ -127,11 +163,7 @@ if [ "$up" = 1 ]; then
     exit 0
 fi
 
-# The display of the card did not come up. The switches go back and the machine reboots into the software desktop, and the file of the
-# failure keeps the next boot from trying it again.
-say 'the display of the card did not come up: the switches go back and the machine reboots into the software desktop'
-switches_write false
-rm -f "$DIRECT_GATE"
-printf '%s\n' 'the display of the card did not come up' > "$FAILED_GATE"
+# A shutdown with the accelerator still attached can stall. Leave software recovery armed for the next boot.
+say 'the display of the card did not come up: the next boot stays on the software desktop'
+software_path
 /bin/sync
-/sbin/shutdown -r now

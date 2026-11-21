@@ -3,6 +3,33 @@
 #include <stdio.h>
 #include "../mesa-bridge/test/vk_dispatch_spv.h"
 
+static int test_pitched_gpu_copy(rn_vk *vk) {
+    enum { width = 5, height = 3, pitch = 256 };
+    rn_vk_buffer *source = rn_vk_buffer_create(vk, height * pitch);
+    rn_vk_image *image = rn_vk_image_create_surface(vk, RN_VK_BGRA8, width, height, 0);
+    int passed = 0;
+    if (source && image) {
+        uint32_t *words = rn_vk_buffer_contents(source);
+        for (unsigned y = 0; y < height; y++) {
+            for (unsigned x = 0; x < pitch / sizeof(*words); x++)
+                words[y * pitch / sizeof(*words) + x] = x < width ? 0xff100000u | (y << 8) | x : 0xdeadbeefu;
+        }
+        rn_vk_image_set_mirror_valid(image, 1);
+        if (rn_vk_surface_copy_from_host(vk, image, source, pitch) == 1 &&
+            !rn_vk_image_mirror_valid(image) && rn_vk_image_sync_to_host(vk, image)) {
+            const uint32_t *readback = rn_vk_image_staging(image);
+            passed = readback != NULL;
+            for (unsigned y = 0; readback && y < height; y++)
+                for (unsigned x = 0; x < width; x++)
+                    passed &= readback[y * width + x] == (0xff100000u | (y << 8) | x);
+        }
+    }
+    rn_vk_image_destroy(vk, image);
+    rn_vk_buffer_destroy(vk, source);
+    fprintf(stderr, "rn_vk_selftest: GPU copy from padded host rows: %s\n", passed ? "PASS" : "FAIL");
+    return passed;
+}
+
 __attribute__((visibility("default"))) int rn_vk_selftest(const char *dir) {
     char err[200] = "";
     rn_vk *vk = rn_vk_open(dir, err, sizeof(err));
@@ -40,8 +67,9 @@ __attribute__((visibility("default"))) int rn_vk_selftest(const char *dir) {
         rn_vk_image_destroy(vk, other);
         fprintf(stderr, "rn_vk_selftest: the image of a surface is reused with its mirror\n");
     }
+    const int pitched_copy = test_pitched_gpu_copy(vk);
     rn_vk_compute_destroy(vk, c);
     rn_vk_buffer_destroy(vk, b);
     rn_vk_close(vk);
-    return bad ? 1 : 0;
+    return bad || !pitched_copy ? 1 : 0;
 }

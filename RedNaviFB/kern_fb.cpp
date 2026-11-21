@@ -3,8 +3,8 @@
 // The display hardware is lit by RedNaviProbe (linear XRGB8888). This class tells WindowServer where the surface
 // is: an aperture over BAR0, which macOS maps as 256 MB, so the surface lives in the first 256 MB of VRAM. It lists
 // the modes of the monitor's EDID (fb-modes, published by the probe) and a mode change is a platform function call
-// to the probe ("rednavi-set-mode"), which reprograms the pipe. There is no cursor plane, no gamma and no vertical
-// blank interrupt yet. The firmware boot framebuffer (IONDRVFramebuffer) on the same PCI device would be listed by macOS as a
+// to the probe ("rednavi-set-mode"), which reprograms the pipe. There is no cursor plane and no gamma; the vertical
+// blank interrupt is a timer of this kext behind bit 4 of rednavi_fb_exp, not a DCN interrupt. The firmware boot framebuffer (IONDRVFramebuffer) on the same PCI device would be listed by macOS as a
 // second display (see docs/DP_BRINGUP.md); it is removed by default (rednavi_kill_boot_fb, mode 4 below; =0 keeps it). IOFramebuffer::terminate panics
 // inside Apple's AppleUpstreamUserClient, so the removal bypasses it.
 //
@@ -17,9 +17,13 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <pexpert/pexpert.h>
+#include <kern/clock.h>
 #include "navi33_fb.h"
+#include "rn_dcn_scanout.h"
+#include "rn_fb_interrupts.h"
 
 #define kRNFbMaxModes 32
 
@@ -29,7 +33,7 @@ typedef rn_navi33::fb::Mode RNFbMode;
 
 // Experiments that can be switched without reinstalling the kext: boot-arg rednavi_fb_exp=<bit mask> (the boot-args line has a 1024 character limit, one mask is shorter than one name
 // each). Bit 0: getTimingInfoForDisplayMode, bit 1: connectFlags, bit 2: IOFBDependentID/Index (also rednavi_fb_dependent=1), bit 3: the attribute answers of the reference
-// driver ('wsrv' 1, power through handleEvent, colour and display attributes of the connection), bit 4: vertical blank interrupts with a 60 Hz timer, bit 5: getVRAMRange gives the
+// driver ('wsrv' 1, power through handleEvent, colour and display attributes of the connection), bit 4: vertical blank interrupts with a timer synchronized to DCN when available, bit 5: getVRAMRange gives the
 // whole aperture and setApertureEnable succeeds.
 static uint32_t fbExp() {
     static uint32_t v, read;
@@ -55,9 +59,34 @@ class AMDRedNaviFB : public IOFramebuffer {
 
     // Diagnostics, published as the fb-diag property: what WindowServer asks and whether the surface changes.
     IOTimerEventSource *diagTimer {nullptr};
-    IOTimerEventSource *vblTimer {nullptr};                          // 60 Hz while a vertical blank procedure is registered (bit 4)
-    IOFBInterruptProc vblProc {nullptr}; OSObject *vblTarget {nullptr}; void *vblRef {nullptr};
-    IOFBInterruptProc connProc {nullptr}; OSObject *connTarget {nullptr}; void *connRef {nullptr};
+    IOTimerEventSource *vblTimer {nullptr};                          // the vertical blank as a timer at the display rate while registrations exist (bit 4); every procedure of the snapshot is called, whatever its state
+    uint64_t vblDeadline {0};
+    uint32_t vblTicks {0};
+    uint32_t vblHardwareSamples {0};
+    bool vblDisplayAwake {true};
+    rn_fb::InterruptTable<IOFBInterruptProc, OSObject *> interrupts;
+    IOLock *interruptLock {nullptr};
+    uint32_t vblRegistered {0};        // registrations of the vertical blank type; written under interruptLock, read atomically
+    uint32_t vblDeliveries {0};        // procedures the VBL timer called
+    void scheduleVBlank() {
+        uint64_t delayNs = 0, periodNs = 1000000000ull / (fbRefresh ? fbRefresh : 60);
+        IOService *probe = getProvider();
+        // Without a registered PM driver, getPowerState() remains zero even
+        // while CoreDisplay is presenting. Follow its framebuffer power calls.
+        if (probe && __atomic_load_n(&vblRegistered, __ATOMIC_RELAXED) != 0 && __atomic_load_n(&vblDisplayAwake, __ATOMIC_RELAXED) &&
+            (!pmregOn() || getPowerState() >= 2))
+            probe->callPlatformFunction("rednavi-dcn-vblank-phase", false, &delayNs, &periodNs, nullptr, nullptr);
+        uint64_t now = 0, period = 0, delay = 0, correction = 0;
+        clock_get_uptime(&now);
+        nanoseconds_to_absolutetime(periodNs, &period);
+        if (delayNs) {
+            vblHardwareSamples++;
+            nanoseconds_to_absolutetime(delayNs, &delay);
+            nanoseconds_to_absolutetime(2000000ull, &correction);
+        }
+        vblDeadline = rn_dcn_scanout::nextVBlankDeadline(now, vblDeadline, period, delay, correction);
+        vblTimer->wakeAtTime(vblDeadline);
+    }
     IOMemoryMap *diagMap {nullptr};
     uint32_t calls[8] {};              // 0 aperture, 1 setAttr, 2 getAttr, 3 setConnAttr, 4 getConnAttr, 5 setMode, 6 cursor, 7 other
     uint32_t attrLog[16] {};           // ring of "kind << 28 | low 28 bits of selector"; selectors are fourcc, see attrRaw
@@ -258,6 +287,11 @@ class AMDRedNaviFB : public IOFramebuffer {
 
 public:
     bool start(IOService *provider) APPLE_KEXT_OVERRIDE {
+        if (!interruptLock) interruptLock = IOLockAlloc();
+        if (!interruptLock) {
+            IOLog("RedNaviFB: no lock for the interrupt table\n");
+            return false;
+        }
         if (!readNumber(provider, "fb-scanout-phys", &scanoutPhys)) {
             IOLog("RedNaviFB: provider has no fb-scanout-phys\n");
             return false;
@@ -320,6 +354,11 @@ public:
         if (vblTimer) { vblTimer->cancelTimeout(); getWorkLoop()->removeEventSource(vblTimer); vblTimer->release(); vblTimer = nullptr; }
         if (diagMap) { diagMap->release(); diagMap = nullptr; }
         IOFramebuffer::stop(provider);
+    }
+
+    void free() APPLE_KEXT_OVERRIDE {
+        if (interruptLock) { IOLockFree(interruptLock); interruptLock = nullptr; }
+        IOFramebuffer::free();
     }
 
     // Every distinct (kind, selector) WindowServer uses on the framebuffer with the last answer and value, published as attr-table (24 bytes each: kind, selector, result, count, value):
@@ -419,6 +458,7 @@ public:
 
     IOReturn setAttribute(IOSelect attr, uintptr_t value) APPLE_KEXT_OVERRIDE {
         note(1, attr);
+        if (attr == kIOPowerAttribute && value == 0) __atomic_store_n(&vblDisplayAwake, false, __ATOMIC_RELAXED);
         if (attr == kIOPowerAttribute && notifyOn() && value == 0 && !(fbExp() & 8)) notePower("WillPowerOff (powr 0)", handleEvent(kIOFBNotifyWillPowerOff));
         const AttrRec *ov = overrideFor(1, attr);
         IOReturn r;
@@ -431,6 +471,8 @@ public:
         }
         else r = IOFramebuffer::setAttribute(attr, value);
         if (attr == kIOPowerAttribute && notifyOn() && value != 0 && !(fbExp() & 8)) notePower("DidPowerOn (powr)", handleEvent(kIOFBNotifyDidPowerOn));
+        if (attr == kIOPowerAttribute && value != 0 && r == kIOReturnSuccess)
+            __atomic_store_n(&vblDisplayAwake, true, __ATOMIC_RELAXED);
         record(1, attr, r, value);
         return r;
     }
@@ -513,6 +555,18 @@ public:
                     if (self->removeBootFramebuffer(self->getProvider())) self->ghostGone = true;
                 }
                 self->publishDiag();
+                if (self->vblTimer) {
+                    self->setProperty("rednavi-vbl-callbacks", self->vblTicks, 32);
+                    self->setProperty("rednavi-vbl-hardware-samples", self->vblHardwareSamples, 32);
+                    uint32_t regs = 0, en = 0;
+                    IOLockLock(self->interruptLock);
+                    regs = self->interrupts.count(kIOFBVBLInterruptType);
+                    en = self->interrupts.enabledCount(kIOFBVBLInterruptType);
+                    IOLockUnlock(self->interruptLock);
+                    self->setProperty("rednavi-vbl-registrations", regs, 32);
+                    self->setProperty("rednavi-vbl-enabled", en, 32);
+                    self->setProperty("rednavi-vbl-deliveries", self->vblDeliveries, 32);
+                }
                 // Power: a framebuffer at power state 0 never tells the accelerator's display machine it is on ("isFramebufferActive" false: the display pipe is inactive and
                 // WindowServer's request for it, client type 4, is refused). A real framebuffer sits at its top state (2). The state is published and, while it is not 2, raised
                 // (rednavi_fb_pm=0 leaves it alone).
@@ -543,13 +597,22 @@ public:
                 t->setTimeoutMS(1000);
             });
             if (fbExp() & 16) {
-                vblTimer = IOTimerEventSource::timerEventSource(this, [](OSObject *o, IOTimerEventSource *t) {
+                vblTimer = IOTimerEventSource::timerEventSource(this, [](OSObject *o, IOTimerEventSource *) {
                     AMDRedNaviFB *self = static_cast<AMDRedNaviFB *>(o);
-                    static uint32_t ticks;
-                    if (self->vblProc) { ticks++; self->vblProc(self->vblTarget, self->vblRef); if (ticks == 1 || ticks % 3600 == 0) IOLog("RedNaviFB: vertical blank tick %u\n", ticks); }
-                    t->setTimeout(16667, kMicrosecondScale);
+                    self->scheduleVBlank();
+                    typedef rn_fb::InterruptTable<IOFBInterruptProc, OSObject *> FBInterrupts;
+                    FBInterrupts::Entry pending[FBInterrupts::kCapacity];
+                    IOLockLock(self->interruptLock);
+                    const unsigned deliveries = self->interrupts.snapshot(kIOFBVBLInterruptType, pending);
+                    IOLockUnlock(self->interruptLock);
+                    for (unsigned i = 0; i < deliveries; i++) pending[i].proc(pending[i].target, pending[i].ref);
+                    if (deliveries) {
+                        self->vblDeliveries += deliveries;
+                        const uint32_t ticks = ++self->vblTicks;
+                        if (ticks == 1 || ticks % 3600 == 0) IOLog("RedNaviFB: vertical blank tick %u\n", ticks);
+                    }
                 });
-                if (vblTimer) { wl->addEventSource(vblTimer); vblTimer->setTimeout(16667, kMicrosecondScale); }
+                if (vblTimer && wl->addEventSource(vblTimer) == kIOReturnSuccess) scheduleVBlank();
             }
             if (diagTimer && wl->addEventSource(diagTimer) == kIOReturnSuccess) diagTimer->setTimeoutMS(1000);
         }
@@ -558,25 +621,39 @@ public:
         return kIOReturnSuccess;
     }
 
-    // Interrupts (bit 4): the reference driver accepts the vertical blank and the connection-changed types and calls the vertical blank procedure from a 60 Hz timer; the other types are
-    // unsupported. The reference it is a handle only, so is this one (not a pointer to anything).
+    // Interrupts (bit 4): the vertical blank and the connection-changed types are accepted, the rest are unsupported. More than one client registers for the vertical blank type: the family itself
+    // (IOFramebuffer::open installs IOFramebuffer::handleVBL) and the accelerator's display pipe (IOAccelDisplayPipe installs signalVBLInterrupt). With the single slot this driver used to keep the
+    // second registration replaced the first, IOFramebuffer::handleVBL was never called and the shared memory of the framebuffer kept vblCount 0 / vblDelta 0 - measured 2026-11-21 on the RX 7600,
+    // where the window server then paced the display at 30 Hz. The table keeps every registration under interruptLock and the timer delivers to all of them; a new registration of the same
+    // procedure takes the place of the older one, as the single slot did for the display pipe, because whether a pipe unregisters before it is freed is not known. The procedures are called whatever
+    // their enabled state: that is the behaviour that has run on hardware so far (the old setInterruptState ignored the state, and IOAccelDisplayPipe disables its registration right after making
+    // it); honouring the state is a later experiment. This fix is not yet verified on hardware.
     IOReturn registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref, void **interruptRef) APPLE_KEXT_OVERRIDE {
         if (!(fbExp() & 16)) return IOFramebuffer::registerForInterruptType(type, proc, target, ref, interruptRef);
         IOLog("RedNaviFB: registerForInterruptType('%c%c%c%c')\n", (char)(type >> 24), (char)(type >> 16), (char)(type >> 8), (char)type);
-        if (type == kIOFBVBLInterruptType) { vblProc = proc; vblTarget = target; vblRef = ref; if (interruptRef) *interruptRef = reinterpret_cast<void *>(static_cast<uintptr_t>(1)); return kIOReturnSuccess; }
-        if (type == kIOFBConnectInterruptType) { connProc = proc; connTarget = target; connRef = ref; if (interruptRef) *interruptRef = reinterpret_cast<void *>(static_cast<uintptr_t>(2)); return kIOReturnSuccess; }
-        return kIOReturnUnsupported;
+        if (type != kIOFBVBLInterruptType && type != kIOFBConnectInterruptType) return kIOReturnUnsupported;
+        IOLockLock(interruptLock);
+        void *handle = interrupts.add(type, proc, target, ref);
+        if (handle) vblRegistered = interrupts.count(kIOFBVBLInterruptType);
+        IOLockUnlock(interruptLock);
+        if (!handle) return kIOReturnNoResources;
+        if (interruptRef) *interruptRef = handle;
+        return kIOReturnSuccess;
     }
     IOReturn unregisterInterrupt(void *interruptRef) APPLE_KEXT_OVERRIDE {
         if (!(fbExp() & 16)) return IOFramebuffer::unregisterInterrupt(interruptRef);
-        const uintptr_t h = reinterpret_cast<uintptr_t>(interruptRef);
-        if (h == 1) { vblProc = nullptr; vblTarget = nullptr; vblRef = nullptr; }
-        else if (h == 2) { connProc = nullptr; connTarget = nullptr; connRef = nullptr; }
-        return kIOReturnSuccess;
+        IOLockLock(interruptLock);
+        const bool removed = interrupts.remove(interruptRef);
+        vblRegistered = interrupts.count(kIOFBVBLInterruptType);
+        IOLockUnlock(interruptLock);
+        return removed ? kIOReturnSuccess : kIOReturnBadArgument;
     }
     IOReturn setInterruptState(void *interruptRef, UInt32 state) APPLE_KEXT_OVERRIDE {
         if (!(fbExp() & 16)) return IOFramebuffer::setInterruptState(interruptRef, state);
-        return kIOReturnSuccess;
+        IOLockLock(interruptLock);
+        const bool known = interrupts.setEnabled(interruptRef, state != kDisabledInterruptState);
+        IOLockUnlock(interruptLock);
+        return known ? kIOReturnSuccess : kIOReturnBadArgument;
     }
     IOReturn setApertureEnable(IOPixelAperture aperture, IOOptionBits enable) APPLE_KEXT_OVERRIDE {
         if (!(fbExp() & 32)) return IOFramebuffer::setApertureEnable(aperture, enable);
@@ -640,15 +717,37 @@ public:
         return kIOReturnSuccess;
     }
 
-    // The shipped framebuffer drivers answer these two; the base says unsupported. WindowServer asks getTimingInfoForDisplayMode twice while it starts (dtrace, 2026-11-07). The
-    // answer is a zeroed structure with kIOTimingIDInvalid and no flags (the timing itself is in the EDID and the mode list, not here); connectFlags gives the same flags as
-    // getInformationForDisplayMode. Unverified on hardware until the log shows what WindowServer does next.
+    // With bit 0 of rednavi_fb_exp this answers the timing of the mode on the wire: the probe publishes it as the property "fb-timing" (struct rn_mode of RedNavi/edid.h) and detailedTiming of
+    // navi33_fb.h turns it into the IODetailedTimingInformationV2 the family expects, for the current mode only. The min and max pixel clocks are set equal to the pixel clock: that is what lets
+    // IOFramebuffer::setVBLTiming compute the period of the blank from the timing (IOGraphics source, IOFramebuffer.cpp). Other modes, a missing or unusable timing and the base class's own
+    // answer are unchanged: a zeroed structure with kIOTimingIDInvalid and no flags. Unverified on hardware.
     IOReturn getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info) APPLE_KEXT_OVERRIDE {
         if (!(fbExp() & 1)) return IOFramebuffer::getTimingInfoForDisplayMode(mode, info);
-        if (!info || mode > modeCount || (mode ? static_cast<uint32_t>(mode) - 1 : curMode) >= modeCount) return kIOReturnUnsupportedMode;
+        const uint32_t index = mode ? static_cast<uint32_t>(mode) - 1 : curMode;
+        if (!info || mode > modeCount || index >= modeCount) return kIOReturnUnsupportedMode;
         bzero(info, sizeof(*info));
         info->appleTimingID = kIOTimingIDInvalid;
         info->flags = 0;
+        if (index == curMode) {
+            OSData *t = OSDynamicCast(OSData, getProvider() ? getProvider()->getProperty("fb-timing") : nullptr);
+            rn_navi33::fb::DetailedTiming dt;
+            if (t && rn_navi33::fb::detailedTiming(t->getBytesNoCopy(), t->getLength(), modes[index].w, modes[index].h, &dt)) {
+                info->flags = kIODetailedTimingValid;
+                IODetailedTimingInformationV2 &v = info->detailedInfo.v2;
+                v.pixelClock = v.minPixelClock = v.maxPixelClock = dt.pixelClockHz;
+                v.horizontalActive = dt.hActive;
+                v.horizontalBlanking = dt.hBlanking;
+                v.horizontalSyncOffset = dt.hSyncOffset;
+                v.horizontalSyncPulseWidth = dt.hSyncWidth;
+                v.verticalActive = dt.vActive;
+                v.verticalBlanking = dt.vBlanking;
+                v.verticalSyncOffset = dt.vSyncOffset;
+                v.verticalSyncPulseWidth = dt.vSyncWidth;
+                v.horizontalSyncConfig = dt.hSyncPositive ? kIOSyncPositivePolarity : 0;
+                v.verticalSyncConfig = dt.vSyncPositive ? kIOSyncPositivePolarity : 0;
+                v.numLinks = 1;
+            }
+        }
         return kIOReturnSuccess;
     }
     IOReturn connectFlags(IOIndex index, IODisplayModeID mode, IOOptionBits *flags) APPLE_KEXT_OVERRIDE {

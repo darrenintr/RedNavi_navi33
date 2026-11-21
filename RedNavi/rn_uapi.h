@@ -12,7 +12,7 @@
 #define RN_UAPI_VERSION 15
 
 enum {
-    RN_UC_INFO = 0,        // out rn_uc_info
+    RN_UC_INFO = 0,        // optional rn_uc_info_request, out rn_uc_info
     RN_UC_BO_CREATE = 1,   // in rn_uc_bo_create, out rn_uc_bo_info
     RN_UC_BO_FREE = 2,     // in rn_uc_bo_free
     RN_UC_SUBMIT = 3,      // in rn_uc_submit, out rn_uc_submit_result
@@ -38,6 +38,7 @@ enum {
     RN_UC_IRQ_STATE = 23,        // out rn_uc_irq_state: the interrupt the driver owns for the compute queue
     RN_UC_DCN_ACQUIRE = 24,      // reserve an off-screen VRAM scanout slot for a known display IOSurface
     RN_UC_DCN_FINISH = 25,       // publish a GPU-complete scanout slot or release a failed transfer
+    RN_UC_BO_IMPORT_HOST = 26,   // optional: pin a read-only range of the connection owner's task
     RN_UC_COUNT
 };
 
@@ -53,6 +54,9 @@ enum {
 // connection's command buffers. A command buffer (the IB of a submit) must lie in the lower half: submitting one from the upper half is refused
 // (kIOReturnUnsupported). Data buffers and shader code work in both halves. Mapping is read, write and execute. The gpu_va that RN_UC_BO_CREATE returns is the
 // buffer's address in the kernel's own window and is not valid in a connection's address space.
+
+#define RN_INFO_SCANOUT_THIRD_SLOT 1u
+struct rn_uc_info_request { uint32_t flags; };
 
 struct rn_uc_info {
     uint32_t version;          // RN_UAPI_VERSION
@@ -74,7 +78,7 @@ struct rn_uc_info {
     uint32_t fb_width;         // the display scanout (RN_BO_SCANOUT): size in pixels, row pitch in bytes; 0 when RedNaviFB has no surface
     uint32_t fb_height;
     uint32_t fb_pitch;
-    uint32_t fb_surfaces;      // display surfaces that fit in the current mode (1 to 3)
+    uint32_t fb_surfaces;      // display surfaces that fit in the current mode, including surface 0
 };
 
 // Where a buffer lives. 0: wired host memory (the GTT domain), CPU cached, mapped by the GPU as system memory. RN_BO_VRAM: device-local VRAM, only the GPU reaches it
@@ -151,6 +155,8 @@ struct rn_uc_bo_free {
     uint32_t handle;
     uint32_t pad;
 };
+
+struct rn_uc_bo_import_host { uint64_t address; uint64_t size; }; // page-aligned, out rn_uc_bo_info
 
 // Asks the driver to run its own compute into a buffer of this connection: the
 // GPU writes the magic 0x600dc0de into the first dword of the buffer and a

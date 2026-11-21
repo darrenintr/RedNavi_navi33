@@ -98,6 +98,7 @@
 #include "rn_dma_pages.h"
 #include "navi33_native_compute_dma.h"
 #include "rn_uapi.h"
+#include "rn_wait_policy.h"
 #include "rn_dcn_scanout.h"
 #include "rn_queue_hang_policy.h"
 #include "navi33_irq_owner.h"
@@ -626,7 +627,7 @@ class RedNaviProbe : public IOService {
     // gpuVa: the buffer's address in the GART window (0 for a buffer that is not mapped there); bus: the bus address of each of its 4 KB pages, from which the user address spaces get their PTEs.
     // A VRAM buffer has no md/dma/bus: vramOff is its offset in VRAM (physically contiguous, 4 KB aligned), dom is RN_BO_VRAM or RN_BO_VRAM_VISIBLE, and a visible one has vmd, the
     // sub-range of the PCI aperture it occupies, which is what the caller maps. A slot is free when size is 0.
-    struct RNBo { IOBufferMemoryDescriptor *md; IODMACommand *dma; uint64_t gpuVa; uint32_t size; uint64_t *bus; bool gart; IOMemoryDescriptor *vmd; uint64_t vramOff; uint32_t dom; bool fixed; bool quarantined; bool navi33; };
+    struct RNBo { IOBufferMemoryDescriptor *md; IODMACommand *dma; uint64_t gpuVa; uint32_t size; uint64_t *bus; bool gart; IOMemoryDescriptor *vmd; uint64_t vramOff; uint32_t dom; bool fixed; bool quarantined; bool navi33; IOMemoryDescriptor *imported; };
     // VRAM that no one else in the kext uses, handed out in 4 KB pages by first fit from a sorted list of free ranges that merge when they touch. A range allocator, not a buddy
     // system: buffers come in any size up to 1 GB, a buddy system would round a 640 MB buffer up to 1 GB, and the list stays short because a buffer's neighbours are merged on free.
     struct VramPool {
@@ -700,6 +701,8 @@ class RedNaviProbe : public IOService {
         uint8_t hsyncPos {0}, vsyncPos {0};
         uint32_t refreshHz {0};
         uint64_t framePeriodNs {0};
+        uint32_t vBlankStart {0};
+        bool phaseValid {false};
         bool timingAgrees {false};
     };
     LiveTiming liveTiming;
@@ -729,9 +732,22 @@ class RedNaviProbe : public IOService {
         uint64_t inuseMc {0};           // the address it has in use now
         uint64_t metaMc {0};            // the address of the metadata of the system's surface
         uint64_t savedMc {0};           // the address of the system's surface, to give it back
-        uint64_t ownOff[2] {0, 0};      // our own surfaces, in VRAM
+        uint64_t ownOff[rn_dcn_scanout::Queue::kMaxSlots] {};   // our own surfaces, in VRAM (Phase 3: up to three)
         uint32_t ownBytes {0};
         uint32_t ownCount {0};
+        // Phase 3: the flip of a direct scanout is not waited for. The surface last written stays "pending" until the
+        // HUBP confirms it (SURFACE_FLIP_PENDING clear); the next request or lease checks it, and a flip that stays
+        // pending for longer than kAsyncFlipStallNs gives the display back to the system.
+        uint32_t pendingSurface {0};    // our surface written but not yet confirmed (0: none)
+        uint64_t pendingSinceNs {0};    // when the oldest unconfirmed flip was written
+        uint32_t latched {0};           // flips the hardware confirmed (what the display really showed)
+        uint32_t superseded {0};        // pending flips replaced by a newer one before a vertical blank
+        uint32_t leaseMisses {0};       // requests with no free surface
+        uint32_t unknownDestinations {0};
+        uint32_t reusedFlips {0};
+        uint32_t presentMisses {0};
+        uint32_t asyncFallbacks {0};
+        uint64_t lastPublishNs {0};     // the properties are published at most every kScanPublishNs on the fast path
         uint32_t known {0};             // the survey named the surface the system draws into
         uint32_t status {0};            // what the last request did
         uint32_t requests {0};          // how many requests there were
@@ -750,6 +766,16 @@ class RedNaviProbe : public IOService {
     };
     int presentNavi33(uint32_t surface, bool wait, bool check);
     void publishNavi33Scan();
+    // Phase 3 (non-blocking flip). rednavi_dcn_async_flip=0 brings back the flip that waits for the vertical blank;
+    // An asynchronous trial requests three surfaces unless rednavi_dcn_slots overrides it.
+    bool asyncFlipEnabled {false};
+    rn_dcn_scanout::AsyncHealth asyncScanoutHealth {};
+    static constexpr uint64_t kAsyncFlipStallNs = 50000000ull;   // three frames at 60 Hz
+    static constexpr uint64_t kScanPublishNs = 250000000ull;     // the registry is not written on every frame
+    uint32_t navi33SurfaceAt(uint64_t mc) const;   // which of our surfaces has this address (0: none)
+    int refreshNavi33Flip(uint32_t base);          // caller holds modeLock
+    IOReturn navi33VBlankPhase(uint64_t *delayNs, uint64_t *periodNs);
+    void publishNavi33ScanMaybe(bool force);
     uint32_t scanoutSurfaces() const;              // 1 to 3: how many surfaces of the current mode fit
     uint64_t scanoutStride() const;
     uint64_t scanoutOff(uint32_t surface) const { return kRNScanoutVramOff + static_cast<uint64_t>(surface) * scanoutStride(); }
@@ -761,13 +787,16 @@ class RedNaviProbe : public IOService {
     int present(const IOUserClient *owner, uint32_t surface, bool wait, bool check = false);
     IOReturn acquireDirectScanout(const IOUserClient *owner, const rn_uc_dcn_acquire &in, rn_uc_dcn_lease &out);
     IOReturn finishDirectScanout(const IOUserClient *owner, const rn_uc_dcn_finish &in);
-    IOReturn presentDirectScanout(uint32_t id, uint32_t seed);
+    IOReturn presentDirectScanout(uint32_t id, uint32_t seed, bool *reused);
+    IOReturn recordDirectPresentation(IOReturn result);
     IOReturn restoreDirectScanout();
     void closeScanout(const IOUserClient *owner);
     static constexpr uint32_t kBoCap = 65536;             // buffers of the whole kext, the connections' and the kernel's
     static constexpr uint32_t kBoMaxBytes = 1u << 30;     // one buffer
     RNBo *bos {nullptr};
     uint64_t boBytes {0};                                 // host memory wired for buffers now
+    bool navi33HostImportEnabled {false};
+    uint64_t hostImportBytes {0};
     uint64_t boBudget {2048ull << 20};                    // and the most it may be: wired memory is not swappable (boot-arg rednavi_bo_budget_mb)
     uint32_t boCount {0};
     uint32_t gartNextPage {16};                    // the first pages of the window are used by the boot-time tests
@@ -789,7 +818,7 @@ class RedNaviProbe : public IOService {
     int vmAlloc();                                   // a VMID with an empty page table bound to it, or -1
     void vmFree(int vmid);
     bool vmMap(int vmid, int boIdx, uint32_t boPage, uint64_t vaPage, uint32_t pages);   // copies the buffer's GART PTEs into the VMID's tables; false: the pool ran out (nothing stays mapped)
-    void vmUnmap(int vmid, uint64_t vaPage, uint32_t pages);
+    void vmUnmap(int vmid, uint64_t vaPage, uint32_t pages, int boIdx);
     // Navi 33: the user VM of a connection. A VMID of its own (1 to 7, the
     // pool the id manager of Linux gives to the processes) and a page table
     // tree of its own, in the range the VRAM ledger owns, written through
@@ -878,22 +907,26 @@ class RedNaviProbe : public IOService {
     bool navi33VmTake(uint32_t *vmid);           // a VMID with a tree and a bound context, or none
     void navi33VmGive(uint32_t vmid);
     bool navi33VmMap(uint32_t vmid, int boIdx, uint32_t boPage, uint64_t vaPage, uint32_t pages);
-    void navi33VmUnmap(uint32_t vmid, uint64_t vaPage, uint32_t pages);
+    void navi33VmUnmap(uint32_t vmid, uint64_t vaPage, uint32_t pages, int boIdx);
     // The entries of a range of pages in the tree of a VMID go away, and the TLBs of the VMID forget them. The caller holds the lock.
     void navi33VmClearEntries(uint32_t vmid, uint64_t vaPage, uint32_t pages, bool retireEmptyLeaves = false);
     bool navi33VmInvalidate(uint32_t vmid);   // forgets what the TLBs held; false when the firmware did not take the request
     uint64_t navi33VmPageAlloc(uint32_t vmid, uint32_t *pageIndex = nullptr);    // a zeroed page of the pool of a VMID, 0 when the pool is empty
-    void navi33VmRetireTables(uint32_t vmid, uint32_t &freed, uint32_t &held);
+    bool navi33VmRetireTables(uint32_t vmid, uint32_t &freed, uint32_t &held);
     bool navi33VmPtb(uint32_t vmid, uint64_t vaPage, bool create, uint64_t *ptbOff, uint64_t *parentSlot = nullptr);
     IOLock *queueLock {nullptr};                   // sequence numbers, submits and resets of the compute queue, in that order
     uint32_t queueResets {0};
     uint32_t gfxQueueResets {0};
     uint32_t hangMs {8000};                        // a wait this long without the fence moving resets the queue (rednavi_hang_ms)
+    bool fastWaitEnabled {true};                   // hybrid us/sub-ms fence wait (rednavi_fast_wait, default 1; 0 reverts to IOSleep(1))
+    bool vmPublishMaps {false};                    // publish IORegistry VM telemetry on every map/unmap (rednavi_vm_publish_maps, default 0)
+    bool navi33LazyVmInv {false};                  // opt-in: skip MES TLB invalidate on pure invalid->valid leaf maps (rednavi_navi33_lazy_vm_inv, default 0)
     IOAccelRedNaviClient *vmClient[8] {};                 // the connection of each VMID
     int resetQueue(uint32_t info[4]);              // resets the compute queue and settles every connection's fence; with queueLock held by the caller
     int resetGfxQueue(uint32_t info[4]);           // the same for the graphics queue
     IOLock *boLock {nullptr};                      // the buffer table and the window allocator
     int createHostBo(uint32_t size, bool writeCombine = false, bool gart = true);
+    int importNavi33HostBo(task_t task, uint64_t address, uint32_t size);
     int createNavi33HostBo(uint32_t size);         // a buffer of a connection, wired into the Navi 33 GART window
     u32 navi33RunMarker(uint64_t gpu_va, void *cpu);   // the diagnostic dispatch into a buffer the caller names
     void publishNavi33QueueStall(uint32_t seq);        // the counters of the queues that stopped making progress, as a property
@@ -1822,23 +1855,36 @@ void RedNaviProbe::navi33DcnState() {
         liveTiming.refreshHz = timed && periodNs ? static_cast<uint32_t>((1000000000ull + periodNs / 2) / periodNs) : 0u;
         liveTiming.pclkKhz = timed && periodNs ? static_cast<uint32_t>((static_cast<uint64_t>(s.hTotal) * s.vTotal * 1000000ull + periodNs / 2) / periodNs) : 0u;
         liveTiming.framePeriodNs = periodNs;
+        liveTiming.vBlankStart = s.vBlankReg & 0x7fffu;
+        liveTiming.phaseValid = timed && advancing && s.clockOn && s.otgEnabled && liveTiming.timingAgrees;
     } else {
         liveTiming.valid = false;
     }
-    // Two surfaces of our own, the size of the live one, in the VRAM that the CPU reaches and that belongs to nobody
-    // else. A program that renders into one of them and asks for it to be shown gets the display to scan it out.
+    // Surfaces of our own (two, or three in Phase 3), the size of the live one, in the VRAM that the CPU reaches and that
+    // belongs to nobody else. A program that renders into one of them and asks for it to be shown gets the display to scan
+    // it out. With the flip not waited for, one is scanned, one is latched for the next vertical blank and the third is
+    // free for the renderer.
     if (liveScanoutEnabled && liveSurface.valid && navi33VisiblePoolReady) {
+        uint32_t asyncFlip = 0;
+        PE_parse_boot_argn("rednavi_dcn_async_flip", &asyncFlip, sizeof(asyncFlip));
+        uint32_t wantSlots = asyncFlip ? rn_dcn_scanout::Queue::kMaxSlots : 2;
+        PE_parse_boot_argn("rednavi_dcn_slots", &wantSlots, sizeof(wantSlots));
+        if (wantSlots < 2) wantSlots = 2;
+        if (wantSlots > rn_dcn_scanout::Queue::kMaxSlots) wantSlots = rn_dcn_scanout::Queue::kMaxSlots;
         navi33Scan.ownBytes = liveSurface.bytes;
-        for (uint32_t i = 0; i < 2; i++) {
+        for (uint32_t i = 0; i < wantSlots; i++) {
             uint64_t off = 0;
             if (!visPool.alloc(navi33Scan.ownBytes, &off)) break;
             navi33Scan.ownOff[i] = off;
             navi33Scan.ownCount = i + 1;
             rnZeroApertureRange(navi33Aperture, off, navi33Scan.ownBytes);
         }
-        IOLog("RedNavi: the surfaces of our own: %u, at VRAM 0x%llx and 0x%llx, %u bytes each\n",
-              navi33Scan.ownCount, (unsigned long long)navi33Scan.ownOff[0],
-              (unsigned long long)navi33Scan.ownOff[1], navi33Scan.ownBytes);
+        asyncFlipEnabled = asyncFlip && !s.tripleBuffer && navi33Scan.ownCount == rn_dcn_scanout::Queue::kMaxSlots;
+        directScanout.setCount(navi33Scan.ownCount);
+        IOLog("RedNavi: the surfaces of our own: %u of %u, at VRAM 0x%llx, 0x%llx and 0x%llx, %u bytes each; flip %s\n",
+              navi33Scan.ownCount, wantSlots, (unsigned long long)navi33Scan.ownOff[0],
+              (unsigned long long)navi33Scan.ownOff[1], (unsigned long long)navi33Scan.ownOff[2], navi33Scan.ownBytes,
+              asyncFlipEnabled ? "not waited for (async)" : "waited for (sync)");
     }
     const char *const pn[38] = {
         "dcn_version", "dcn_base", "bar_dwords", "pipe", "frame", "frame_again", "advancing",
@@ -2729,13 +2775,31 @@ IOReturn RedNaviProbe::setModeLive(uint32_t index) {
     return rc;
 }
 
+IOReturn RedNaviProbe::navi33VBlankPhase(uint64_t *delayNs, uint64_t *periodNs) {
+    using namespace rn_navi33::dcn321;
+    uint32_t base = 0;
+    if (!delayNs || !periodNs) return kIOReturnBadArgument;
+    if (!navi33Card || !liveTiming.valid || !liveTiming.phaseValid || !regs ||
+        !ipBase(kRNHwIdDmu, &base, 2)) return kIOReturnUnsupported;
+    const uint64_t offset = (uint64_t(base) + kOtg0Position) * 4;
+    if (offset + 4 > regs->getLength()) return kIOReturnNotReady;
+    const uint64_t delay = vblankDelayNs(rd(static_cast<uint32_t>(offset)), liveTiming.htotal,
+        liveTiming.vtotal, liveTiming.vBlankStart, liveTiming.framePeriodNs);
+    if (!delay) return kIOReturnNotReady;
+    *delayNs = delay;
+    *periodNs = liveTiming.framePeriodNs;
+    return kIOReturnSuccess;
+}
+
 IOReturn RedNaviProbe::callPlatformFunction(const OSSymbol *name, bool waitForFunction, void *p1, void *p2, void *p3, void *p4) {
     if (name && name->isEqualTo("rednavi-fb-ready")) { publishNavi33Framebuffer(); return kIOReturnSuccess; }
     if (name && name->isEqualTo("rednavi-set-mode")) return setModeLive(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)));
     if (name && name->isEqualTo("rednavi-dcn-present-surface"))
         return presentDirectScanout(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)),
-                                    static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)));
+                                    static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)), static_cast<bool *>(p3));
     if (name && name->isEqualTo("rednavi-dcn-restore-surface")) return restoreDirectScanout();
+    if (name && name->isEqualTo("rednavi-dcn-vblank-phase"))
+        return navi33VBlankPhase(static_cast<uint64_t *>(p1), static_cast<uint64_t *>(p2));
     return IOService::callPlatformFunction(name, waitForFunction, p1, p2, p3, p4);
 }
 
@@ -3406,8 +3470,12 @@ class IOAccelRedNaviClient : public IOUserClient {
     static constexpr uint32_t kMaxHandles = 32768;
     RedNaviProbe *gpuOwner {nullptr};
     IOLock *lock {nullptr};
+    uint32_t activeWaits {0};                      // threads currently waiting with `lock` released
+    bool closing {false};                          // set by clientClose() under `lock`; waiters abort and wake clientClose
+    uint8_t waitEvent {0};                         // sleep channel for bounded waits and close/signal wakeups
     int *boIdx {nullptr};                          // handle - 1 -> index in the probe's buffer table, -1 for a free handle
     uint32_t boUsed {0};
+    task_t importTask {nullptr};
     struct Map { uint64_t va; uint64_t size; uint32_t handle; bool used; };
     static constexpr uint32_t kMaxMaps = 65536;
     Map *maps {nullptr};                           // what is mapped in this connection's address space
@@ -3470,7 +3538,7 @@ class IOAccelRedNaviClient : public IOUserClient {
         return false;
     }
     void unmapSlot(uint32_t i) {
-        gpuOwner->vmUnmap(vmid, maps[i].va / 4096, static_cast<uint32_t>(maps[i].size / 4096));
+        gpuOwner->vmUnmap(vmid, maps[i].va / 4096, static_cast<uint32_t>(maps[i].size / 4096), boOf(maps[i].handle));
         maps[i].used = false;
     }
     void freeAll() {
@@ -3681,15 +3749,54 @@ class IOAccelRedNaviClient : public IOUserClient {
         }
     }
 
-    // Waits for one (object, point): until work is attached (when `forSubmit`, else an object nothing was ever attached to is an error), then until it is done.
-    IOReturn syncWaitOne(Syncobj &s, uint64_t point, uint32_t timeoutMs, bool forSubmit, bool availableOnly) {
-        uint32_t ms = 0;
-        for (;;) {
-            if (availableOnly ? isAttached(s, point) : isDone(s, point)) return kIOReturnSuccess;
-            if (!forSubmit && !isAttached(s, point)) return kIOReturnBadArgument;
-            if (ms >= timeoutMs) return kIOReturnTimeout;
+    // Waits one bounded step according to the hybrid wait policy, releasing `lock`
+    // while spinning or sleeping so other threads on this connection can submit,
+    // map, or create objects concurrently. Caller holds `lock`; `lock` is held on
+    // return. Returns kIOReturnSuccess to keep polling, kIOReturnTimeout when the
+    // timeout has elapsed, or kIOReturnAborted if the client is closing.
+    IOReturn waitStep(uint64_t startNs, uint64_t timeoutNs) {
+        if (closing) return kIOReturnAborted;
+        const uint64_t now = rn_now_ns();
+        const uint64_t elapsed = now >= startNs ? (now - startNs) : 0;
+        const rn_wait::Step step = rn_wait::nextStep(elapsed, timeoutNs, gpuOwner->fastWaitEnabled);
+        if (step.action == rn_wait::Action::DoneTimeout) return kIOReturnTimeout;
+        activeWaits++;
+        if (step.action == rn_wait::Action::SpinUs) {
+            IOLockUnlock(lock);
+            IODelay(step.durationUs);
+            IOLockLock(lock);
+        } else if (step.action == rn_wait::Action::SleepUs) {
+            AbsoluteTime deadline = 0;
+            clock_interval_to_deadline(step.durationUs, 1000u, &deadline);
+            IOLockSleepDeadline(lock, &waitEvent, deadline, THREAD_UNINT);
+        } else if (gpuOwner->fastWaitEnabled) {
+            AbsoluteTime deadline = 0;
+            clock_interval_to_deadline(step.durationUs, 1000u, &deadline);
+            IOLockSleepDeadline(lock, &waitEvent, deadline, THREAD_UNINT);
+        } else {
+            IOLockUnlock(lock);
             IOSleep(1);
-            ms++;
+            IOLockLock(lock);
+        }
+        activeWaits--;
+        if (closing) {
+            if (activeWaits == 0) IOLockWakeup(lock, &activeWaits, false);
+            return kIOReturnAborted;
+        }
+        return kIOReturnSuccess;
+    }
+
+    // Waits for one (object, point): until work is attached (when `forSubmit`, else an object nothing was ever attached to is an error), then until it is done.
+    IOReturn syncWaitOne(uint32_t handle, uint64_t point, uint32_t timeoutMs, bool forSubmit, bool availableOnly) {
+        const uint64_t startNs = rn_now_ns();
+        const uint64_t timeoutNs = static_cast<uint64_t>(timeoutMs) * 1000000ull;
+        for (;;) {
+            Syncobj *s = findSync(handle);
+            if (!s) return kIOReturnBadArgument;
+            if (availableOnly ? isAttached(*s, point) : isDone(*s, point)) return kIOReturnSuccess;
+            if (!forSubmit && !isAttached(*s, point)) return kIOReturnBadArgument;
+            const IOReturn wr = waitStep(startNs, timeoutNs);
+            if (wr != kIOReturnSuccess) return wr;
         }
     }
 
@@ -3700,10 +3807,9 @@ public:
         boIdx = static_cast<int *>(IOMalloc(sizeof(int) * kMaxHandles));
         maps = static_cast<Map *>(IOMalloc(sizeof(Map) * kMaxMaps));
         sync = static_cast<Syncobj *>(IOMalloc(sizeof(Syncobj) * kMaxSync));
-        if (!boIdx || !maps || !sync) return false;
-        for (uint32_t i = 0; i < kMaxHandles; i++) boIdx[i] = -1;
-        if (!gpuOwner || !lock) return false;
-        memset(maps, 0, sizeof(Map) * kMaxMaps);
+        if (boIdx) for (uint32_t i = 0; i < kMaxHandles; i++) boIdx[i] = -1;
+        if (maps) memset(maps, 0, sizeof(Map) * kMaxMaps);
+        if (!gpuOwner || !lock || !boIdx || !maps || !sync) return false;
         memset(sync, 0, sizeof(Syncobj) * kMaxSync);
         if (gpuOwner->navi33Card) {
             // Navi 33: one address space (VMID 0). The fence page of the
@@ -3713,7 +3819,10 @@ public:
             // of that path may be called from here.
             vmid = 0;
             fenceIdx = gpuOwner->createNavi33HostBo(4096);
-            if (fenceIdx < 0) return false;
+            if (fenceIdx < 0) {
+                IOLog("RedNavi: Navi33 user client could not allocate its fence page\n");
+                return false;
+            }
             // The user VM of the connection (checkpoint 0.0.88): a VMID of
             // its own and a page table tree of its own, when the ladder is
             // on. Without one the connection has no address space of its own,
@@ -3721,8 +3830,10 @@ public:
             // the address space of the other card.
             if (gpuOwner->navi33VmEnabled) {
                 uint32_t vm = 0;
-                if (!gpuOwner->navi33VmTake(&vm)) return false;
-                vmid = static_cast<int>(vm);
+                if (!gpuOwner->navi33VmTake(&vm)) {
+                    IOLog("RedNavi: Navi33 user client could not acquire a VMID\n");
+                    return false;
+                }
                 // The fence page of the connection is a page of host memory
                 // in the window of the GART, but the work of the
                 // connection runs in the address space of its own VMID: the
@@ -3731,11 +3842,14 @@ public:
                 // (amdgpu_ib.c: the fence of a job is in the address space
                 // of the job). So the page is mapped into the tree of the
                 // VMID at the same address.
-                if (!gpuOwner->navi33VmMap(static_cast<uint32_t>(vmid), fenceIdx, 0,
+                if (!gpuOwner->navi33VmMap(vm, fenceIdx, 0,
                                             gpuOwner->bos[fenceIdx].gpuVa / 4096, 1)) {
-                    gpuOwner->navi33VmGive(static_cast<uint32_t>(vmid));
+                    gpuOwner->navi33VmGive(vm);
+                    IOLog("RedNavi: Navi33 user client could not map its fence page\n");
                     return false;
                 }
+                // Once stored here, freeAll() owns the VMID and releases it exactly once.
+                vmid = static_cast<int>(vm);
                 IOLockLock(gpuOwner->queueLock);
                 gpuOwner->vmClient[vmid] = this;
                 IOLockUnlock(gpuOwner->queueLock);
@@ -3762,6 +3876,9 @@ public:
     IOReturn clientClose() APPLE_KEXT_OVERRIDE {
         if (lock && gpuOwner) {
             IOLockLock(lock);
+            closing = true;
+            IOLockWakeup(lock, &waitEvent, false);
+            while (activeWaits > 0) IOLockSleep(lock, &activeWaits, THREAD_UNINT);
             freeAll();                                  // the PTEs go invalid before the pages are released, so a late GPU access faults instead of corrupting memory
             IOLockUnlock(lock);
             gpuOwner->closeScanout(this);
@@ -3784,6 +3901,7 @@ public:
             return kIOReturnSuccess;
         }
         IOLockLock(lock);
+        if (closing) { IOLockUnlock(lock); return kIOReturnAborted; }
         const int idx = boOf(type);
         IOMemoryDescriptor *md = idx < 0 ? nullptr : gpuOwner->bos[idx].dom ? gpuOwner->bos[idx].vmd : static_cast<IOMemoryDescriptor *>(gpuOwner->bos[idx].md);
         const bool vis = idx >= 0 && gpuOwner->bos[idx].dom == RN_BO_VRAM_VISIBLE;
@@ -3804,10 +3922,14 @@ public:
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *, void *) APPLE_KEXT_OVERRIDE {
         if (!gpuOwner || !args || !lock) return kIOReturnBadArgument;
         IOLockLock(lock);
+        if (closing) { IOLockUnlock(lock); return kIOReturnAborted; }
         IOReturn rc = kIOReturnBadArgument;
         switch (selector) {
-        case RN_UC_INFO:
-            if (sized(args, 0, sizeof(rn_uc_info))) {
+        case RN_UC_INFO: {
+            const bool extended = sized(args, sizeof(rn_uc_info_request), sizeof(rn_uc_info));
+            if (extended || sized(args, 0, sizeof(rn_uc_info))) {
+                const uint32_t flags = extended ? static_cast<const rn_uc_info_request *>(args->structureInput)->flags : 0;
+                if (flags & ~RN_INFO_SCANOUT_THIRD_SLOT) break;
                 rn_uc_info *o = static_cast<rn_uc_info *>(args->structureOutput);
                 memset(o, 0, sizeof(*o));
                 o->version = RN_UAPI_VERSION;
@@ -3830,10 +3952,10 @@ public:
                     // The surface the display scans out now (checkpoint 0.0.105). The system draws its own picture into it, so a program that
                     // writes into it paints over the desktop, and the system paints over the program.
                     o->fb_width = gpuOwner->liveSurface.width; o->fb_height = gpuOwner->liveSurface.height;
-                    // Surface 0 is the system's own, surfaces 1 and 2 are ours (checkpoint 0.0.107): a program renders into one of
-                    // them and asks for it to be shown.
                     o->fb_pitch = gpuOwner->liveSurface.pitchBytes;
                     o->fb_surfaces = gpuOwner->liveScanoutEnabled ? 1 + gpuOwner->navi33Scan.ownCount : 0;
+                    // Earlier clients have fixed arrays for surfaces 0 through 2.
+                    if (!(flags & RN_INFO_SCANOUT_THIRD_SLOT) && o->fb_surfaces > 3) o->fb_surfaces = 3;
                 }
                 else if (gpuOwner->fbReady) { o->fb_width = gpuOwner->selMode.hactive; o->fb_height = gpuOwner->selMode.vactive; o->fb_pitch = gpuOwner->selPitch * 4; o->fb_surfaces = gpuOwner->scanoutSurfaces(); }
                 o->vram_bytes = gpuOwner->devPool.totalPages * 4096; o->vram_free = gpuOwner->devPool.freePages * 4096;
@@ -3841,6 +3963,7 @@ public:
                 rc = kIOReturnSuccess;
             }
             break;
+        }
         case RN_UC_BO_CREATE:
             if (sized(args, sizeof(rn_uc_bo_create), sizeof(rn_uc_bo_info))) {
                 const rn_uc_bo_create *in = static_cast<const rn_uc_bo_create *>(args->structureInput);
@@ -3863,6 +3986,34 @@ public:
                 o->size = gpuOwner->bos[idx].size;
                 o->flags = gpuOwner->bos[idx].dom;
                 if (gpuOwner->bos[idx].dom) o->gpu_va = gpuOwner->bos[idx].vramOff;           // a VRAM buffer: its offset in VRAM
+                rc = kIOReturnSuccess;
+            }
+            break;
+        case RN_UC_BO_IMPORT_HOST:
+            if (sized(args, sizeof(rn_uc_bo_import_host), sizeof(rn_uc_bo_info))) {
+                if (!gpuOwner->navi33Card || !gpuOwner->navi33HostImportEnabled || vmid <= 0) {
+                    rc = kIOReturnUnsupported;
+                    break;
+                }
+                if (!importTask || importTask == kernel_task || current_task() != importTask) {
+                    rc = kIOReturnNotPermitted;
+                    break;
+                }
+                const auto &in = *static_cast<const rn_uc_bo_import_host *>(args->structureInput);
+                constexpr uint64_t userLimit = 1ull << 47;
+                if (!in.address || !in.size || in.size > 64ull * 1024 * 1024 ||
+                    ((in.address | in.size) & 4095) || in.address >= userLimit || in.size > userLimit - in.address) break;
+                uint32_t h = 0;
+                while (h < kMaxHandles && boIdx[h] >= 0) h++;
+                if (h == kMaxHandles) { rc = kIOReturnNoResources; break; }
+                const int idx = gpuOwner->importNavi33HostBo(importTask, in.address, static_cast<uint32_t>(in.size));
+                if (idx < 0) { rc = kIOReturnNoResources; break; }
+                boIdx[h] = idx;
+                boUsed++;
+                auto &out = *static_cast<rn_uc_bo_info *>(args->structureOutput);
+                out = {};
+                out.handle = h + 1;
+                out.size = in.size;
                 rc = kIOReturnSuccess;
             }
             break;
@@ -3974,8 +4125,14 @@ public:
                 for (uint32_t i = 0; i < in->out_count; i++) { Syncobj *o = findSync(in->out[i].handle); if (!o || !canAttach(*o, in->out[i].point)) badSync = true; }
                 if (badSync) break;
                 IOReturn waitRc = kIOReturnSuccess;                                 // the objects this work waits for, before anything goes to the ring
-                for (uint32_t i = 0; i < in->in_count && waitRc == kIOReturnSuccess; i++) waitRc = syncWaitOne(*findSync(in->in[i].handle), in->in[i].point, 10000, true, false);
+                for (uint32_t i = 0; i < in->in_count && waitRc == kIOReturnSuccess; i++) waitRc = syncWaitOne(in->in[i].handle, in->in[i].point, 10000, true, false);
                 if (waitRc != kIOReturnSuccess) { rc = waitRc; break; }
+                // syncWaitOne may have released `lock`: re-verify out syncobjs and fence page.
+                if (in->in_count > 0) {
+                    if (fenceIdx < 0) { rc = kIOReturnAborted; break; }
+                    for (uint32_t i = 0; i < in->out_count; i++) { Syncobj *o = findSync(in->out[i].handle); if (!o || !canAttach(*o, in->out[i].point)) badSync = true; }
+                    if (badSync) break;
+                }
                 IOLockLock(gpuOwner->queueLock);
                 uint32_t seq = ((seqSubmitted + 1) & 0x7fffffffu) ? ((seqSubmitted + 1) & 0x7fffffffu) : 1;
                 if (gfx) seq = ((gfxSeqSubmitted + 1) & 0x7fffffffu) | 0x80000000u;
@@ -4001,7 +4158,10 @@ public:
                 if (r == 0) { if (gfx) gfxSeqSubmitted = seq; else seqSubmitted = seq; }   // taken under the queue lock, in the order the packets reach the ring
                 IOLockUnlock(gpuOwner->queueLock);
                 if (r == 0) {
-                    for (uint32_t i = 0; i < in->out_count; i++) attachWork(*findSync(in->out[i].handle), in->out[i].point, seq);
+                    for (uint32_t i = 0; i < in->out_count; i++) {
+                        if (Syncobj *o = findSync(in->out[i].handle)) attachWork(*o, in->out[i].point, seq);
+                    }
+                    if (in->out_count > 0 && activeWaits > 0) IOLockWakeup(lock, &waitEvent, false);
                     rn_uc_submit_result *o = static_cast<rn_uc_submit_result *>(args->structureOutput);
                     memset(o, 0, sizeof(*o));
                     o->seq = seq;
@@ -4018,17 +4178,21 @@ public:
                 const uint32_t submitted = ring ? gfxSeqSubmitted : seqSubmitted;
                 if ((in->seq & 0x7fffffffu) == 0 || (ring && !gfxSeqSubmitted) || ((submitted - in->seq) & 0x7fffffffu) >= 0x40000000u) break;   // never submitted
                 const uint32_t timeout = in->timeout_ms > 10000 ? 10000 : in->timeout_ms;
+                const uint64_t timeoutNs = static_cast<uint64_t>(timeout) * 1000000ull;
+                const uint64_t startNs = rn_now_ns();
                 const uint32_t fence0 = fenceWord(ring);
                 // The interrupt of the queue ends the wait when the driver owns it (checkpoint 0.0.74): the card raises it when the work
                 // is done, and the fence word is read to confirm it. Without the owner the wait reads the fence word as it always did.
                 const bool irqWait = gpuOwner->navi33IrqOwner && ring == 0;
                 const rn_navi33::irq_owner::WaitPlan plan = rn_navi33::irq_owner::waitPlan(irqWait, gpuOwner->navi33IrqPlatform);
+                const uint64_t pollIntervalNs = static_cast<uint64_t>(plan.pollIntervalMs) * 1000000ull;
                 uint32_t platformSeen = gpuOwner->navi33IrqInterrupts;
                 uint32_t servedByIrq = 0;
-                uint32_t ms = 0;
-                uint32_t lastFenceRead = 0;
+                uint64_t lastFenceReadNs = 0;
+                bool hangChecked = false;
+                bool waitAborted = false;
                 gpuOwner->navi33WaitTotal++;
-                while (ms < timeout) {
+                for (;;) {
                     bool done = false;
                     if (irqWait) {
                         // Two signals end the wait: the entries the card wrote into the
@@ -4045,17 +4209,23 @@ public:
                             gpuOwner->navi33WaitByIrq++;
                             done = seqDone(fenceWord(ring), in->seq);
                         }
-                        if (!done && ms - lastFenceRead >= plan.pollIntervalMs) {
-                            lastFenceRead = ms;
+                        const uint64_t curNs = rn_now_ns();
+                        const uint64_t elapsedNs = curNs >= startNs ? (curNs - startNs) : 0;
+                        if (!done && elapsedNs - lastFenceReadNs >= pollIntervalNs) {
+                            lastFenceReadNs = elapsedNs;
                             done = seqDone(fenceWord(ring), in->seq);       // the fallback, for an interrupt that does not come
                         }
                     } else {
                         done = seqDone(fenceWord(ring), in->seq);
                     }
                     if (done) break;
-                    IOSleep(1);
-                    ms++;
-                    if (ms == gpuOwner->hangMs && fenceWord(ring) == fence0) {            // no progress for the whole hang time: the queue is stuck
+                    const IOReturn wr = waitStep(startNs, timeoutNs);
+                    if (wr == kIOReturnAborted) { waitAborted = true; break; }
+                    if (wr == kIOReturnTimeout) break;
+                    const uint64_t curNs = rn_now_ns();
+                    const uint64_t elapsedMs = curNs >= startNs ? (curNs - startNs) / 1000000ull : 0;
+                    if (!hangChecked && elapsedMs >= gpuOwner->hangMs && fenceWord(ring) == fence0) {            // no progress for the whole hang time: the queue is stuck
+                        hangChecked = true;
                         const rn_queue_hang::Decision decision = rn_queue_hang::inspect(
                             {gpuOwner->navi33Card ? rn_queue_hang::Card::Navi33 : rn_queue_hang::Card::Navi32});
                         if (decision.mayResetHardware) {
@@ -4100,6 +4270,7 @@ public:
                         }
                     }
                 }
+                if (waitAborted) { rc = kIOReturnAborted; break; }
                 rn_uc_wait_seq_result *o = static_cast<rn_uc_wait_seq_result *>(args->structureOutput);
                 memset(o, 0, sizeof(*o));
                 IOLockLock(gpuOwner->queueLock);
@@ -4160,14 +4331,28 @@ public:
             if (sized(args, sizeof(rn_uc_bo_wait), sizeof(rn_uc_bo_wait_result))) {
                 const rn_uc_bo_wait *in = static_cast<const rn_uc_bo_wait *>(args->structureInput);
                 const int idx = boOf(in->handle);
-                if (idx < 0 || gpuOwner->bos[idx].dom || in->offset > gpuOwner->bos[idx].size - 4 || (in->offset & 3)) break;   // host buffers only
-                uint32_t timeout = in->timeout_ms > 10000 ? 10000 : in->timeout_ms;
-                volatile uint32_t *w = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(gpuOwner->bos[idx].md->getBytesNoCopy()) + in->offset);
-                uint32_t ms = 0;
-                while (ms < timeout && *w != in->value) { IOSleep(1); ms++; }
+                if (idx < 0 || gpuOwner->bos[idx].dom || !gpuOwner->bos[idx].md || in->offset > gpuOwner->bos[idx].size - 4 || (in->offset & 3)) break;   // host buffers only
+                IOBufferMemoryDescriptor *md = gpuOwner->bos[idx].md;
+                md->retain();
+                const uint32_t timeout = in->timeout_ms > 10000 ? 10000 : in->timeout_ms;
+                const uint64_t timeoutNs = static_cast<uint64_t>(timeout) * 1000000ull;
+                const uint64_t startNs = rn_now_ns();
+                volatile uint32_t *w = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(md->getBytesNoCopy()) + in->offset);
+                bool aborted = false;
+                while (*w != in->value) {
+                    const IOReturn wr = waitStep(startNs, timeoutNs);
+                    if (wr == kIOReturnAborted || boOf(in->handle) != idx) { aborted = true; break; }
+                    if (wr == kIOReturnTimeout) break;
+                }
+                if (aborted) {
+                    md->release();
+                    rc = kIOReturnAborted;
+                    break;
+                }
                 rn_uc_bo_wait_result *o = static_cast<rn_uc_bo_wait_result *>(args->structureOutput);
                 memset(o, 0, sizeof(*o));
                 o->reached = *w == in->value;
+                md->release();
                 rn_gc_safe_mode(&gpuOwner->gpu, 0);
                 rc = kIOReturnSuccess;
             }
@@ -4246,23 +4431,20 @@ public:
             if (sized(args, sizeof(rn_uc_syncobj_wait), sizeof(rn_uc_syncobj_wait_result))) {
                 const rn_uc_syncobj_wait *in = static_cast<const rn_uc_syncobj_wait *>(args->structureInput);
                 if (in->count == 0 || in->count > RN_UC_SYNC_MAX || in->timeout_nsec < 0 || (in->flags & ~7u)) break;
-                Syncobj *so[RN_UC_SYNC_MAX];
-                bool bad = false;
-                for (uint32_t i = 0; i < in->count; i++) { so[i] = findSync(in->handles[i]); if (!so[i]) bad = true; }
-                if (bad) break;
                 const bool all = in->flags & RN_UC_SYNCOBJ_WAIT_ALL, forSubmit = in->flags & RN_UC_SYNCOBJ_WAIT_FOR_SUBMIT, availOnly = in->flags & RN_UC_SYNCOBJ_WAIT_AVAILABLE;
-                const uint64_t ns = static_cast<uint64_t>(in->timeout_nsec) > 10000000000ull ? 10000000000ull : static_cast<uint64_t>(in->timeout_nsec);
-                const uint32_t timeoutMs = static_cast<uint32_t>(ns / 1000000);
-                uint32_t ms = 0;
+                const uint64_t timeoutNs = static_cast<uint64_t>(in->timeout_nsec) > 10000000000ull ? 10000000000ull : static_cast<uint64_t>(in->timeout_nsec);
+                const uint64_t startNs = rn_now_ns();
                 for (;;) {
                     uint32_t nDone = 0, first = 0xffffffffu;
-                    bool noWork = false;
+                    bool bad = false, noWork = false;
                     for (uint32_t i = 0; i < in->count; i++) {
-                        const bool ok = availOnly ? isAttached(*so[i], in->points[i]) : isDone(*so[i], in->points[i]);
+                        Syncobj *s = findSync(in->handles[i]);
+                        if (!s) { bad = true; break; }
+                        const bool ok = availOnly ? isAttached(*s, in->points[i]) : isDone(*s, in->points[i]);
                         if (ok) { nDone++; if (first == 0xffffffffu) first = i; }
-                        else if (!forSubmit && !isAttached(*so[i], in->points[i])) noWork = true;
+                        else if (!forSubmit && !isAttached(*s, in->points[i])) noWork = true;
                     }
-                    if (noWork) { rc = kIOReturnBadArgument; break; }       // as drm_syncobj_array_wait_timeout: an object nothing was ever attached to is an error unless the caller waits for a submit
+                    if (bad || noWork) { rc = kIOReturnBadArgument; break; }       // as drm_syncobj_array_wait_timeout: an object nothing was ever attached to is an error unless the caller waits for a submit
                     if (all ? nDone == in->count : nDone > 0) {
                         rn_uc_syncobj_wait_result *o = static_cast<rn_uc_syncobj_wait_result *>(args->structureOutput);
                         memset(o, 0, sizeof(*o));
@@ -4270,9 +4452,8 @@ public:
                         rc = kIOReturnSuccess;
                         break;
                     }
-                    if (ms >= timeoutMs) { rc = kIOReturnTimeout; break; }
-                    IOSleep(1);
-                    ms++;
+                    const IOReturn wr = waitStep(startNs, timeoutNs);
+                    if (wr != kIOReturnSuccess) { rc = wr; break; }
                 }
             }
             break;
@@ -4289,6 +4470,7 @@ public:
                     if (selector == RN_UC_SYNCOBJ_RESET) { so[i]->binSignaled = false; so[i]->binSeq = 0; }
                     else signalNow(*so[i], in->points[i]);
                 }
+                if (selector == RN_UC_SYNCOBJ_SIGNAL && activeWaits > 0) IOLockWakeup(lock, &waitEvent, false);
                 rc = kIOReturnSuccess;
             }
             break;
@@ -4310,12 +4492,13 @@ public:
                 const rn_uc_syncobj_transfer *in = static_cast<const rn_uc_syncobj_transfer *>(args->structureInput);
                 Syncobj *src = findSync(in->src_handle), *dst = findSync(in->dst_handle);
                 if (!src || !dst || in->flags != 0) break;
-                if (isDone(*src, in->src_point)) { signalNow(*dst, in->dst_point); rc = kIOReturnSuccess; break; }
+                if (isDone(*src, in->src_point)) { signalNow(*dst, in->dst_point); if (activeWaits > 0) IOLockWakeup(lock, &waitEvent, false); rc = kIOReturnSuccess; break; }
                 uint32_t seq = 0;                                                     // not done yet: the destination waits for the same work
                 if (in->src_point == 0) seq = src->binSeq;
                 else for (uint32_t i = 0; i < src->npend; i++) if (src->pend[i].point >= in->src_point) { seq = src->pend[i].seq; break; }
                 if (seq == 0 || !canAttach(*dst, in->dst_point)) break;
                 attachWork(*dst, in->dst_point, seq);
+                if (activeWaits > 0) IOLockWakeup(lock, &waitEvent, false);
                 rc = kIOReturnSuccess;
             }
             break;
@@ -4475,6 +4658,7 @@ IOReturn RedNaviProbe::newUserClient(task_t owningTask, void *securityID, UInt32
         return kIOReturnNotPrivileged;
     IOAccelRedNaviClient *c = OSTypeAlloc(IOAccelRedNaviClient);
     if (!c) return kIOReturnNoMemory;
+    c->importTask = owningTask;
     if (!c->initWithTask(owningTask, securityID, type) || !c->attach(this) || !c->start(this)) {
         c->detach(this);
         c->release();
@@ -4524,7 +4708,13 @@ void RedNaviProbe::destroyBo(int idx) {
     if (bos[idx].bus) IOFree(bos[idx].bus, sizeof(uint64_t) * (bos[idx].size / 4096));
     boBytes -= bos[idx].size;
     if (bos[idx].dma) { bos[idx].dma->complete(); bos[idx].dma->clearMemoryDescriptor(); bos[idx].dma->release(); }
-    bos[idx].md->release();
+    if (bos[idx].imported) {
+        hostImportBytes -= bos[idx].size;
+        bos[idx].imported->complete(kIODirectionOut);
+        bos[idx].imported->release();
+    } else {
+        bos[idx].md->release();
+    }
     bos[idx] = {};
 }
 
@@ -4625,8 +4815,8 @@ bool RedNaviProbe::vmMap(int vmid, int boIdx, uint32_t boPage, uint64_t vaPage, 
     return ok;
 }
 
-void RedNaviProbe::vmUnmap(int vmid, uint64_t vaPage, uint32_t pages) {
-    if (navi33Card) { navi33VmUnmap(static_cast<uint32_t>(vmid), vaPage, pages); return; }
+void RedNaviProbe::vmUnmap(int vmid, uint64_t vaPage, uint32_t pages, int boIdx) {
+    if (navi33Card) { navi33VmUnmap(static_cast<uint32_t>(vmid), vaPage, pages, boIdx); return; }
     RNLockGuard g(boLock);
     uint64_t ptb = 0;
     bool have = false;
@@ -4756,7 +4946,8 @@ bool RedNaviProbe::navi33VmMap(uint32_t vmid, int boIdx, uint32_t boPage, uint64
     RNLockGuard g(boLock);
     if (vmid < rn_navi33::vm::kFirstVmid || vmid > rn_navi33::vm::kLastVmid) return false;
     if (boIdx < 0 || boIdx >= static_cast<int>(kBoCap)) return false;
-    const RNBo &b = bos[boIdx];
+    RNBo &b = bos[boIdx];
+    if (b.quarantined) return false;
     // A buffer of local VRAM is contiguous: its page i is at the offset of
     // the buffer plus i * 4096, and the entry of the tree holds that offset
     // (the PTE of a local page takes the offset in VRAM, not the MC
@@ -4777,42 +4968,52 @@ bool RedNaviProbe::navi33VmMap(uint32_t vmid, int boIdx, uint32_t boPage, uint64
         for (uint32_t j = 0; j < count; j++) {
             const uint32_t index = boPage + done + j;
             const uint64_t pte = vram ? rn_vram_pte(b.vramOff + static_cast<uint64_t>(index) * 4096ull)
-                                      : rn_system_pte(b.bus[index]);
+                                      : rn_system_pte(b.bus[index], b.imported != nullptr);
             rn_vm_write_pte(&gpu, ptb, first + j, pte);
         }
         navi33VmPoolPages.addLeafEntries(static_cast<uint32_t>((ptb - navi33VmPool) / 4096ull), count);
         done += count;
     }
-    // The TLBs of the VMID have to forget what they held.
+    // The TLBs of the VMID have to forget what they held. When opt-in
+    // rednavi_navi33_lazy_vm_inv=1 is set and no new page-table directory or
+    // leaf table was allocated (pure invalid->valid leaf PTE fills into an
+    // existing PTB), skip the MES invalidation.
     static struct rn_navi33_vm_invalidate_result inv;   // static: the kernel stack is 16 KB
-    const bool bound = done == pages && rn_navi33_vm_bind(&gpu, vmid, navi33VmRoot[vmid], &inv) == 0;
+    const bool needInv = !(navi33LazyVmInv && navi33VmTakenCount == 0);
+    const bool bound = done == pages && (b.imported ? navi33VmInvalidate(vmid) :
+        (!needInv || rn_navi33_vm_bind(&gpu, vmid, navi33VmRoot[vmid], &inv) == 0));
     if (!bound) {
         // Remove the partial mapping before reusing any of its tables.
         navi33VmClearEntries(vmid, vaPage, done);
         navi33VmMapRollbacks++;
         navi33VmMapRollbackPages += done;
-        navi33VmRetireTables(vmid, navi33VmMapRollbackTables, navi33VmMapRollbackTablesHeld);
+        const bool acked = navi33VmRetireTables(vmid, navi33VmMapRollbackTables, navi33VmMapRollbackTablesHeld);
+        if (!acked && b.imported) b.quarantined = true;
     } else {
         navi33VmTakenCount = 0;
         navi33VmMapped.add(vmid, pages);
     }
-    // The telemetry of the VM is published when the tree is complete
-    // (checkpoint 0.0.91): the pages of the connection are in it and the
-    // firmware has been told about them.
-    publishNavi33Vm();
+    // Avoid rebuilding two IORegistry dictionaries + 15 MMHUB register reads
+    // under boLock on every routine map; always publish on rollback/error or
+    // when rednavi_vm_publish_maps=1 is set.
+    if (!bound || vmPublishMaps) publishNavi33Vm();
     return bound;
 }
 
-void RedNaviProbe::navi33VmUnmap(uint32_t vmid, uint64_t vaPage, uint32_t pages) {
+void RedNaviProbe::navi33VmUnmap(uint32_t vmid, uint64_t vaPage, uint32_t pages, int boIdx) {
     RNLockGuard g(boLock);
     navi33VmTakenCount = 0;
     navi33VmClearEntries(vmid, vaPage, pages, true);
-    navi33VmRetireTables(vmid, navi33VmUnmapTables, navi33VmUnmapTablesHeld);
+    const uint32_t heldBefore = navi33VmUnmapTablesHeld;
+    const bool acked = navi33VmRetireTables(vmid, navi33VmUnmapTables, navi33VmUnmapTablesHeld);
+    // A stale translation must never outlive the pinned caller-owned pages.
+    const bool importHeld = !acked && boIdx >= 0 && bos[boIdx].imported;
+    if (importHeld) bos[boIdx].quarantined = true;
     // The pages the connection has mapped go down again: the count is what
     // it has mapped now and not what it has mapped since it started
     // (checkpoint 0.0.101).
     navi33VmMapped.sub(vmid, pages);
-    publishNavi33Vm();
+    if (vmPublishMaps || importHeld || navi33VmUnmapTablesHeld != heldBefore) publishNavi33Vm();
 }
 
 // The entries of a range of pages in the tree of a VMID go away. The caller
@@ -4843,7 +5044,7 @@ void RedNaviProbe::navi33VmClearEntries(uint32_t vmid, uint64_t vaPage, uint32_t
 // forgotten it: the command processor reaches memory through the second one.
 bool RedNaviProbe::navi33VmInvalidate(uint32_t vmid) {
     static struct rn_navi33_vm_invalidate_result inv;   // static: the kernel stack is 16 KB
-    rn_navi33_vm_bind(&gpu, vmid, navi33VmRoot[vmid], &inv);
+    if (rn_navi33_vm_bind(&gpu, vmid, navi33VmRoot[vmid], &inv) != 0) return false;
     // The state of the second memory hub is only read for a VMID of a
     // connection: the register of a context is addressed by the number of
     // the VMID, and a VMID of zero would address a register that is not
@@ -4856,13 +5057,14 @@ bool RedNaviProbe::navi33VmInvalidate(uint32_t vmid) {
 
 // Detach the entries, invalidate both hubs, then recycle the pages. If either
 // hub has not acknowledged the invalidation, leave the pages owned by the VMID.
-void RedNaviProbe::navi33VmRetireTables(uint32_t vmid, uint32_t &freed, uint32_t &held) {
+bool RedNaviProbe::navi33VmRetireTables(uint32_t vmid, uint32_t &freed, uint32_t &held) {
     for (uint32_t i = navi33VmTakenCount; i > 0; i--) {
         const VmTableRef &t = navi33VmTaken[i - 1];
         rn_vram_wr32(&gpu, t.parentSlot, 0);
         rn_vram_wr32(&gpu, t.parentSlot + 4, 0);
     }
-    if (navi33VmInvalidate(vmid)) {
+    const bool acked = navi33VmInvalidate(vmid);
+    if (acked) {
         for (uint32_t i = 0; i < navi33VmTakenCount; i++) {
             if (navi33VmPoolPages.releasePage(vmid, navi33VmTaken[i].page)) freed++;
             else held++;
@@ -4871,6 +5073,7 @@ void RedNaviProbe::navi33VmRetireTables(uint32_t vmid, uint32_t &freed, uint32_t
         held += navi33VmTakenCount;
     }
     navi33VmTakenCount = 0;
+    return acked;
 }
 
 // What the VM of the card says: the pool of the table pages, the VMID of the
@@ -5089,6 +5292,50 @@ int RedNaviProbe::createHostBo(uint32_t size, bool writeCombine, bool gart) {
 // the native path opened, above the pages the native path owns. The pages are
 // new to the hub, so no invalidation is needed for them (the same reason the
 // boot path does not need one for the queue memory).
+// Import pinned user pages exclusively through the VMID's read-only PTEs.
+// The pages have no GART address and no driver-provided CPU mapping.
+int RedNaviProbe::importNavi33HostBo(task_t task, uint64_t address, uint32_t size) {
+    RNLockGuard guard(boLock);
+    if (!bos || boBytes + size > boBudget || hostImportBytes + size > 128ull * 1024 * 1024) return -1;
+    uint32_t slot = 0;
+    while (slot < boCount && bos[slot].size) slot++;
+    if (slot == kBoCap) return -1;
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(address, size, kIODirectionOut, task);
+    if (!md) return -1;
+    if (md->prepare(kIODirectionOut) != kIOReturnSuccess) { md->release(); return -1; }
+    IODMACommand *dma = IODMACommand::withSpecification(kIODMACommandOutputHost64, rn_dma::kGmc11DmaAddressBits,
+        0, IODMACommand::kMapped, 0, 4096, nullptr, nullptr);
+    const uint32_t pages = size / 4096;
+    const size_t busBytes = sizeof(uint64_t) * pages;
+    uint64_t *bus = static_cast<uint64_t *>(IOMalloc(busBytes));
+    bool ready = false;
+    if (bus && dma && dma->setMemoryDescriptor(md) == kIOReturnSuccess) {
+        ready = rn_dma::collectPages<IODMACommand::Segment64>(bus, pages, size,
+            [dma](uint64_t *offset, IODMACommand::Segment64 *segments, uint32_t *count) {
+                UInt64 dmaOffset = *offset;
+                UInt32 dmaCount = *count;
+                const IOReturn status = dma->genIOVMSegments(&dmaOffset, segments, &dmaCount);
+                *offset = dmaOffset;
+                *count = dmaCount;
+                return status == kIOReturnSuccess;
+            }).ok();
+    }
+    if (!ready) {
+        if (bus) IOFree(bus, busBytes);
+        if (dma) { dma->clearMemoryDescriptor(); dma->release(); }
+        md->complete(kIODirectionOut);
+        md->release();
+        return -1;
+    }
+    if (slot == boCount) boCount++;
+    bos[slot] = {nullptr, dma, 0, size, bus, false};
+    bos[slot].navi33 = true;
+    bos[slot].imported = md;
+    boBytes += size;
+    hostImportBytes += size;
+    return static_cast<int>(slot);
+}
+
 int RedNaviProbe::createNavi33HostBo(uint32_t size) {
     RNLockGuard g(boLock);
     if (!navi33Card || !navi33NativeReady || !bos || size == 0 || size > kBoMaxBytes) return -1;
@@ -5257,99 +5504,129 @@ uint32_t RedNaviProbe::scanoutSurfaces() const {
     return n > 3 ? 3 : static_cast<uint32_t>(n);
 }
 
-// The scan source of this card (checkpoint 0.0.107). The picture on the screen comes from the address in
-// HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS: the hardware latches the pair (the high half first, then the low half) and
-// takes it at the next vertical update. Which surface it has in use is in HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE,
-// and the survey at boot read it: it named the surface the system draws into, so this pair is the one the display
-// follows.
-//
-// Surface 0 is the system's own: asking for it gives the display back to it. Surfaces 1 and 2 are ours: asking for
-// one of them points the display at it, so that what a program renders into it is on the screen, and the system,
-// which paints into its own surface, cannot paint over it.
-//
-// The address is written only when the survey proved that the display follows this pair, and a write the hardware does
-// not take is undone at once.
+// These offsets name the live HUBP surveyed at boot. All observations and
+// writes of the scanout address are serialized with leases by modeLock.
+namespace {
+constexpr uint32_t kNavi33FlipPending = 1u << 8;
+constexpr uint32_t kNavi33FlipImmediate = 1u << 1;
+}
+
+uint32_t RedNaviProbe::navi33SurfaceAt(uint64_t mc) const {
+    for (uint32_t i = 0; i < navi33Scan.ownCount; i++)
+        if (mc == kRNVramMcBase + navi33Scan.ownOff[i]) return i + 1;
+    return 0;
+}
+
+void RedNaviProbe::publishNavi33ScanMaybe(bool force) {
+    const uint64_t now = rn_now_ns();
+    if (force || now - navi33Scan.lastPublishNs >= kScanPublishNs) {
+        navi33Scan.lastPublishNs = now;
+        publishNavi33Scan();
+    }
+}
+
+int RedNaviProbe::refreshNavi33Flip(uint32_t base) {
+    using namespace rn_navi33::dcn321;
+    const uint32_t flipCtl = (base + kHubpreqFlip[0]) * 4;
+    const bool pending = (rd(flipCtl) & kNavi33FlipPending) != 0;
+    const uint32_t hi = rd((base + kHubpreqEarliestHigh[0]) * 4);
+    const uint32_t lo = rd((base + kHubpreqEarliest[0]) * 4);
+    navi33Scan.inuseMc = (uint64_t(hi) << 32) | lo;
+    const uint32_t inUse = navi33SurfaceAt(navi33Scan.inuseMc);
+    navi33Scan.held = inUse != 0;
+    if (!navi33Scan.pendingSurface) {
+        if (!pending) frontSurface = inUse;
+        return pending ? kScanPending : kScanOk;
+    }
+    if (!pending && inUse == navi33Scan.pendingSurface) {
+        navi33Scan.latched++;
+        navi33Scan.pendingSurface = 0;
+        navi33Scan.pendingSinceNs = 0;
+        frontSurface = inUse;
+        return kScanOk;
+    }
+    if (rn_now_ns() - navi33Scan.pendingSinceNs < kAsyncFlipStallNs) return kScanPending;
+
+    // Quarantine the direct path until a synchronous restore confirms surface 0.
+    directFlipFailed = true;
+    wr(flipCtl, rd(flipCtl) & ~kNavi33FlipImmediate);
+    wr((base + kHubpreqHigh[0]) * 4, static_cast<uint32_t>(navi33Scan.savedMc >> 32));
+    wr((base + kHubpreqLow[0]) * 4, static_cast<uint32_t>(navi33Scan.savedMc));
+    navi33Scan.status = kScanFailed;
+    publishNavi33ScanMaybe(true);
+    return kScanFailed;
+}
+
 int RedNaviProbe::presentNavi33(uint32_t surface, bool wait, bool check) {
-    (void)wait;
+    using namespace rn_navi33::dcn321;
     navi33Scan.requests++;
-    if (!liveScanoutEnabled || !liveSurface.valid || !navi33Scan.known) {
+    if (!liveScanoutEnabled || !liveSurface.valid || !navi33Scan.known || surface > navi33Scan.ownCount) {
         navi33Scan.status = kScanRefused;
-        publishNavi33Scan();
-        IOLog("RedNavi: the scan source of this card is not known: nothing was written\n");
-        return static_cast<int>(kScanRefused);
+        publishNavi33ScanMaybe(true);
+        return kScanRefused;
     }
-    uint32_t b2 = 0;
-    if (!ipBase(kRNHwIdDmu, &b2, 2)) return -EINVAL;
-    const uint32_t flipCtl = (b2 + 0x61b) * 4, addr = (b2 + 0x60a) * 4, addrHi = (b2 + 0x60b) * 4;
-    const uint32_t earliest = (b2 + 0x624) * 4, earliestHi = (b2 + 0x625) * 4;
-    const uint64_t now = (uint64_t(rd(earliestHi)) << 32u) | rd(earliest);
-    // What the hardware has in use, and whether that is one of our surfaces: the system may have taken the display back.
-    navi33Scan.inuseMc = now;
-    navi33Scan.held = 0;
-    for (uint32_t i = 0; i < navi33Scan.ownCount; i++)
-        if (now == kRNVramMcBase + navi33Scan.ownOff[i]) navi33Scan.held = 1;
-    if (surface == 0 && now == navi33Scan.savedMc && !(rd(flipCtl) & (1u << 8))) {
-        // The display is already on the system's surface: there is nothing to give back.
-        frontSurface = 0;
-        navi33Scan.inuseMc = now;
-        navi33Scan.status = kScanRestored;
-        publishNavi33Scan();
-        return static_cast<int>(kScanRestored);
+    uint32_t base = 0;
+    if (!ipBase(kRNHwIdDmu, &base, 2)) return kScanRefused;
+    const uint32_t flipCtl = (base + kHubpreqFlip[0]) * 4;
+    const uint32_t addr = (base + kHubpreqLow[0]) * 4, addrHi = (base + kHubpreqHigh[0]) * 4;
+    const uint32_t earliest = (base + kHubpreqEarliest[0]) * 4, earliestHi = (base + kHubpreqEarliestHigh[0]) * 4;
+    const int previous = surface ? refreshNavi33Flip(base) : kScanOk;
+    if (previous == kScanFailed) return previous;
+    const uint64_t mc = surface ? kRNVramMcBase + navi33Scan.ownOff[surface - 1] : navi33Scan.savedMc;
+    const bool alreadyRestored = !surface && !(rd(flipCtl) & kNavi33FlipPending) &&
+        rd(earliest) == static_cast<uint32_t>(mc) && rd(earliestHi) == static_cast<uint32_t>(mc >> 32);
+    if (!alreadyRestored) {
+        // The low write latches the pair for vertical update.
+        wr(flipCtl, rd(flipCtl) & ~kNavi33FlipImmediate);
+        wr(addrHi, static_cast<uint32_t>(mc >> 32));
+        wr(addr, static_cast<uint32_t>(mc));
     }
-    uint64_t mc = navi33Scan.savedMc;
-    if (surface != 0) {
-        if (surface > 2 || navi33Scan.ownCount < surface) {
-            navi33Scan.status = kScanRefused;
-            publishNavi33Scan();
-            return static_cast<int>(kScanRefused);
-        }
-        mc = kRNVramMcBase + navi33Scan.ownOff[surface - 1];
-    }
-    // The flip type is vsync (0), the value the pipe has; the high half of the address goes first and the low half
-    // after it, which is what latches the pair for the next vertical update.
-    wr(flipCtl, rd(flipCtl) & ~(1u << 1));
-    wr(addrHi, static_cast<uint32_t>(mc >> 32u));
-    wr(addr, static_cast<uint32_t>(mc));
-    // Done when the flip is no longer pending and the address in use is the new one.
-    bool taken = false;
-    for (int i = 0; i < 5000; i++) {                                  // up to 50 ms: three frames at 60 Hz
-        if (!(rd(flipCtl) & (1u << 8)) && rd(earliest) == static_cast<uint32_t>(mc) &&
-            rd(earliestHi) == static_cast<uint32_t>(mc >> 32u)) { taken = true; break; }
-        IODelay(10);
-    }
-    navi33Scan.inuseMc = (uint64_t(rd(earliestHi)) << 32u) | rd(earliest);
-    navi33Scan.held = 0;
-    for (uint32_t i = 0; i < navi33Scan.ownCount; i++)
-        if (navi33Scan.inuseMc == kRNVramMcBase + navi33Scan.ownOff[i]) navi33Scan.held = 1;
-    if (!taken) {
-        // The hardware did not take it: the system gets its surface back and the program is told.
-        wr(addrHi, static_cast<uint32_t>(navi33Scan.savedMc >> 32u));
-        wr(addr, static_cast<uint32_t>(navi33Scan.savedMc));
-        navi33Scan.status = kScanFailed;
-        publishNavi33Scan();
-        IOLog("RedNavi: the display did not take the address 0x%llx: the system's surface was given back\n",
-              (unsigned long long)mc);
-        return static_cast<int>(kScanFailed);
-    }
-    if (surface == 0) {
-        navi33Scan.gives++;
-        navi33Scan.status = kScanRestored;
-        frontSurface = 0;
-    } else {
+    if (surface && asyncFlipEnabled && !wait && !check) {
+        if (!navi33Scan.pendingSurface) navi33Scan.pendingSinceNs = rn_now_ns();
+        else navi33Scan.superseded++;
+        navi33Scan.pendingSurface = surface;
         navi33Scan.takes++;
         navi33Scan.status = kScanOk;
-        frontSurface = surface;
+        publishNavi33ScanMaybe(false);
+        return kScanOk;
     }
+
+    bool taken = alreadyRestored;
+    const uint64_t deadlineNs = taken ? 0 : rn_now_ns() + 50000000ull;
+    for (int i = 0; !taken;) {
+        if (!(rd(flipCtl) & kNavi33FlipPending) && rd(earliest) == static_cast<uint32_t>(mc) &&
+            rd(earliestHi) == static_cast<uint32_t>(mc >> 32)) { taken = true; break; }
+        if (rn_now_ns() >= deadlineNs) break;
+        if (i++ < 50) IODelay(10);
+        else IOSleep(1);
+    }
+    if (!taken) {
+        wr(addrHi, static_cast<uint32_t>(navi33Scan.savedMc >> 32));
+        wr(addr, static_cast<uint32_t>(navi33Scan.savedMc));
+        directFlipFailed = true;
+        navi33Scan.status = kScanFailed;
+        publishNavi33ScanMaybe(true);
+        return kScanFailed;
+    }
+    navi33Scan.pendingSurface = 0;
+    navi33Scan.pendingSinceNs = 0;
+    navi33Scan.inuseMc = mc;
+    navi33Scan.held = surface != 0;
+    frontSurface = surface;
+    if (surface) {
+        navi33Scan.takes++;
+        navi33Scan.latched++;
+    } else if (!alreadyRestored) navi33Scan.gives++;
+    const bool changed = navi33Scan.status != (surface ? kScanOk : kScanRestored);
+    navi33Scan.status = surface ? kScanOk : kScanRestored;
     if (check) {
-        // A second later: is it still ours? The system may have taken the display back.
         IOSleep(1000);
-        navi33Scan.inuseMc = (uint64_t(rd(earliestHi)) << 32u) | rd(earliest);
-        navi33Scan.held = (navi33Scan.inuseMc == mc) ? 1u : 0u;
-        IOLog("RedNavi: the display scans 0x%llx now (%s)\n", (unsigned long long)navi33Scan.inuseMc,
-              navi33Scan.held ? "still ours" : "not ours any more");
+        const uint32_t hi = rd(earliestHi), lo = rd(earliest);
+        navi33Scan.inuseMc = (uint64_t(hi) << 32) | lo;
+        navi33Scan.held = surface && navi33Scan.inuseMc == mc;
     }
-    publishNavi33Scan();
-    return static_cast<int>(navi33Scan.status);
+    publishNavi33ScanMaybe(changed || !surface || check);
+    return navi33Scan.status;
 }
 
 // A page flip, as hubp1_program_surface_flip_and_addr does it: vsync flip type (SURFACE_FLIP_TYPE 0, the value the pipe has), the high half of the address first and then the low
@@ -5358,13 +5635,16 @@ int RedNaviProbe::presentNavi33(uint32_t surface, bool wait, bool check) {
 int RedNaviProbe::present(const IOUserClient *owner, uint32_t surface, bool wait, bool check) {
     if (!owner || !modeLock) return -EINVAL;
     RNLockGuard guard(modeLock);
-    if (directScanoutOwner || directFlipFailed || (legacyScanoutOwner && legacyScanoutOwner != owner)) return -EBUSY;
+    if (directScanoutOwner || (directFlipFailed && surface) || (legacyScanoutOwner && legacyScanoutOwner != owner)) return -EBUSY;
     // Published framebuffer geometry does not populate selMode on Navi 33.
     // Its scanout addresses must come from the live DCN state.
     if (navi33Card) {
         const int status = presentNavi33(surface, wait, check);
         if (status == kScanOk) legacyScanoutOwner = owner;
-        if (status == kScanRestored) legacyScanoutOwner = nullptr;
+        if (status == kScanRestored) {
+            legacyScanoutOwner = nullptr;
+            directFlipFailed = false;
+        }
         return status;
     }
     uint32_t b2 = 0;
@@ -5387,13 +5667,29 @@ int RedNaviProbe::present(const IOUserClient *owner, uint32_t surface, bool wait
 IOReturn RedNaviProbe::acquireDirectScanout(const IOUserClient *owner, const rn_uc_dcn_acquire &in, rn_uc_dcn_lease &out) {
     out = {};
     if (!modeLock || !navi33Card || !navi33NativeReady || !liveScanoutEnabled || !liveSurface.valid ||
-        !navi33Scan.known || navi33Scan.ownCount != 2) return kIOReturnUnsupported;
+        !navi33Scan.known || navi33Scan.ownCount < 2) return kIOReturnUnsupported;
     if (in.reserved || !in.iosurface_id || in.width != liveSurface.width || in.height != liveSurface.height)
         return kIOReturnBadArgument;
     RNLockGuard guard(modeLock);
     if (directFlipFailed || legacyScanoutOwner || (directScanoutOwner && directScanoutOwner != owner)) return kIOReturnBusy;
-    out.surface = directScanout.acquire(in.iosurface_id, frontSurface, out.token);
-    if (!out.surface) return kIOReturnNotReady;
+    if (!directScanout.knows(in.iosurface_id)) {
+        navi33Scan.unknownDestinations++;
+        publishNavi33ScanMaybe(false);
+        return kIOReturnNotFound;
+    }
+    uint32_t base = 0;
+    if (!ipBase(kRNHwIdDmu, &base, 2)) return kIOReturnNotReady;
+    const int status = refreshNavi33Flip(base);
+    if (status == kScanFailed) return kIOReturnIOError;
+    if (status == kScanPending && !navi33Scan.pendingSurface) return kIOReturnNotReady;
+    const uint32_t inUse = navi33SurfaceAt(navi33Scan.inuseMc);
+    out.surface = directScanout.acquire(in.iosurface_id,
+        rn_dcn_scanout::busyMask(inUse, navi33Scan.pendingSurface), out.token);
+    if (!out.surface) {
+        navi33Scan.leaseMisses++;
+        publishNavi33ScanMaybe(false);
+        return kIOReturnNotReady;
+    }
     directScanoutOwner = owner;
     return kIOReturnSuccess;
 }
@@ -5405,21 +5701,52 @@ IOReturn RedNaviProbe::finishDirectScanout(const IOUserClient *owner, const rn_u
     return directScanout.finish(in.surface, in.token, in.seed, in.ready != 0) ? kIOReturnSuccess : kIOReturnBadArgument;
 }
 
-IOReturn RedNaviProbe::presentDirectScanout(uint32_t id, uint32_t seed) {
+IOReturn RedNaviProbe::recordDirectPresentation(IOReturn result) {
+    const bool presented = result == kIOReturnSuccess;
+    if (!presented) navi33Scan.presentMisses++;
+    if (asyncFlipEnabled && asyncScanoutHealth.shouldFallBack(presented)) {
+        // Keep ownership and any outstanding flip. The next submission waits
+        // for a hardware latch, as it does when async mode is off at boot.
+        asyncFlipEnabled = false;
+        navi33Scan.asyncFallbacks++;
+        IOLog("RedNavi: repeated direct-scanout misses; using synchronous flips for this boot\n");
+        publishNavi33ScanMaybe(true);
+    } else {
+        publishNavi33ScanMaybe(false);
+    }
+    return result;
+}
+
+IOReturn RedNaviProbe::presentDirectScanout(uint32_t id, uint32_t seed, bool *reused) {
+    if (reused) *reused = false;
     if (!modeLock || !navi33Card || !liveScanoutEnabled || !navi33Scan.known) return kIOReturnUnsupported;
     RNLockGuard guard(modeLock);
     const uint32_t surface = directScanout.take(id, seed);
-    if (!surface || !directScanoutOwner || directFlipFailed) return kIOReturnNotReady;
-    if (presentNavi33(surface, true, false) == kScanOk) return kIOReturnSuccess;
+    if (!directScanoutOwner || directFlipFailed) return recordDirectPresentation(kIOReturnNotReady);
+    if (!surface) {
+        uint32_t base = 0;
+        if (!ipBase(kRNHwIdDmu, &base, 2)) return recordDirectPresentation(kIOReturnNotReady);
+        const int state = refreshNavi33Flip(base);
+        if (state == kScanFailed) return recordDirectPresentation(kIOReturnIOError);
+        const uint32_t target = state == kScanPending ? navi33Scan.pendingSurface : frontSurface;
+        if (!directScanout.alreadyPresented(id, seed, target)) return recordDirectPresentation(kIOReturnNotReady);
+        navi33Scan.reusedFlips++;
+        if (reused) *reused = true;
+        return recordDirectPresentation(kIOReturnSuccess);
+    }
+    if (presentNavi33(surface, false, false) == kScanOk) {
+        directScanout.didPresent(id, seed, surface);
+        return recordDirectPresentation(kIOReturnSuccess);
+    }
     directFlipFailed = true; // Do not allow recycling until DCN confirms surface 0.
-    return kIOReturnIOError;
+    return recordDirectPresentation(kIOReturnIOError);
 }
 
 IOReturn RedNaviProbe::restoreDirectScanout() {
     if (!modeLock || !navi33Card) return kIOReturnUnsupported;
     RNLockGuard guard(modeLock);
     if (legacyScanoutOwner) return kIOReturnBusy;
-    if (!frontSurface && !directFlipFailed) return kIOReturnSuccess;
+    if (!frontSurface && !navi33Scan.pendingSurface && !directFlipFailed) return kIOReturnSuccess;
     if (presentNavi33(0, true, false) != kScanRestored) return kIOReturnIOError;
     directFlipFailed = false;
     return kIOReturnSuccess;
@@ -5430,11 +5757,11 @@ void RedNaviProbe::closeScanout(const IOUserClient *owner) {
     if (navi33Card) {
         RNLockGuard guard(modeLock);
         if (owner == directScanoutOwner) {
-            if (frontSurface || directFlipFailed) directFlipFailed = presentNavi33(0, true, false) != kScanRestored;
+            if (frontSurface || navi33Scan.pendingSurface || directFlipFailed) directFlipFailed = presentNavi33(0, true, false) != kScanRestored;
             directScanout.clear();
             directScanoutOwner = nullptr;
         } else if (owner == legacyScanoutOwner) {
-            if (frontSurface) directFlipFailed = presentNavi33(0, true, false) != kScanRestored;
+            if (frontSurface || navi33Scan.pendingSurface || directFlipFailed) directFlipFailed = presentNavi33(0, true, false) != kScanRestored;
             legacyScanoutOwner = nullptr;
         }
         return;
@@ -5467,7 +5794,7 @@ int RedNaviProbe::createScanoutBo(uint32_t surface) {
         if (surface == 0) {
             off = liveSurface.off;
             bytes = liveSurface.bytes;
-        } else if (surface <= 2 && navi33Scan.ownCount >= surface) {
+        } else if (surface <= navi33Scan.ownCount) {
             off = navi33Scan.ownOff[surface - 1];
             bytes = navi33Scan.ownBytes;
         } else {
@@ -5520,7 +5847,7 @@ void RedNaviProbe::publishScanoutGeometry() {
     setProperty("fb-height", liveSurface.height, 32);
     setProperty("fb-pitch", liveSurface.pitchBytes, 32);
     setProperty("fb-scanout-phys", phys, 64);
-    if (liveScanoutEnabled && navi33Scan.known && navi33Scan.ownCount == 2)
+    if (liveScanoutEnabled && navi33Scan.known && navi33Scan.ownCount >= 2)
         setProperty("rednavi-dcn-direct-capable", kOSBooleanTrue);
     // The timing of the head, in the layout of struct rn_mode of RedNavi/edid.h: the accelerator reads it as raw bytes and
     // builds the detailed timing the window server reads from it.
@@ -5586,12 +5913,14 @@ void RedNaviProbe::publishNavi33Framebuffer() {
 
 // What the display of this card was told to scan out, and what it has in use now (checkpoint 0.0.107).
 void RedNaviProbe::publishNavi33Scan() {
-    const char *const n[20] = {"known", "status", "requests", "takes", "gives", "held",
+    const char *const n[] = {"known", "status", "requests", "takes", "gives", "held",
                                "earliest_low", "earliest_high", "inuse_low", "inuse_high",
                                "saved_low", "saved_high", "meta_low", "meta_high",
                                "own_count", "own_bytes", "own1_low", "own1_high",
-                               "own2_low", "own2_high"};
-    const uint32_t v[20] = {
+                               "own2_low", "own2_high", "own3_low", "own3_high", "async",
+                               "pending_surface", "latched", "superseded", "lease_misses",
+                               "unknown_destinations", "reused_flips", "present_misses", "async_fallbacks"};
+    const uint32_t v[] = {
         navi33Scan.known, navi33Scan.status, navi33Scan.requests, navi33Scan.takes,
         navi33Scan.gives, navi33Scan.held,
         static_cast<uint32_t>(navi33Scan.earliestMc & 0xffffffffu),
@@ -5606,8 +5935,14 @@ void RedNaviProbe::publishNavi33Scan() {
         static_cast<uint32_t>(navi33Scan.ownOff[0] & 0xffffffffu),
         static_cast<uint32_t>(navi33Scan.ownOff[0] >> 32),
         static_cast<uint32_t>(navi33Scan.ownOff[1] & 0xffffffffu),
-        static_cast<uint32_t>(navi33Scan.ownOff[1] >> 32)
+        static_cast<uint32_t>(navi33Scan.ownOff[1] >> 32),
+        static_cast<uint32_t>(navi33Scan.ownOff[2]),
+        static_cast<uint32_t>(navi33Scan.ownOff[2] >> 32),
+        asyncFlipEnabled ? 1u : 0u, navi33Scan.pendingSurface, navi33Scan.latched,
+        navi33Scan.superseded, navi33Scan.leaseMisses, navi33Scan.unknownDestinations, navi33Scan.reusedFlips,
+        navi33Scan.presentMisses, navi33Scan.asyncFallbacks
     };
+    static_assert(sizeof(n) / sizeof(n[0]) == sizeof(v) / sizeof(v[0]), "scanout property layout");
     rnPublish(this, "navi33-scan-takeover", n, v, sizeof(v) / sizeof(v[0]));
 }
 
@@ -6747,6 +7082,10 @@ bool RedNaviProbe::start(IOService *provider) {
     { uint32_t mb = 0; if (PE_parse_boot_argn("rednavi_bo_budget_mb", &mb, sizeof(mb)) && mb >= 16 && mb <= 8192) boBudget = static_cast<uint64_t>(mb) << 20; }
     queueLock = IOLockAlloc();
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_hang_ms", &v, sizeof(v)) && v >= 100 && v <= 9000) hangMs = v; }
+    { uint32_t v = 1; if (PE_parse_boot_argn("rednavi_fast_wait", &v, sizeof(v))) fastWaitEnabled = (v != 0); }
+    { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_vm_publish_maps", &v, sizeof(v))) vmPublishMaps = (v != 0); }
+    { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_lazy_vm_inv", &v, sizeof(v))) navi33LazyVmInv = (v != 0); }
+    { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_host_import", &v, sizeof(v))) navi33HostImportEnabled = (v == 1); }
     rn_compute_lock_init();
     pci->setMemoryEnable(true);
     dumpPci();
@@ -14679,9 +15018,10 @@ void RedNaviProbe::stop(IOService *provider) {
     if (vbiosCopy) { vbiosCopy->release(); vbiosCopy = nullptr; }
     if (retainDma) IOLog("RedNavi: GPU shutdown not verified; host DMA backing retained until reboot\n");
     for (uint32_t i = 0; bos && i < boCount; i++) {
-        if (bos[i].quarantined || (retainDma && bos[i].md)) continue;
+        if (bos[i].quarantined || (retainDma && bos[i].md) || (navi33NativeReady && bos[i].imported)) continue;
         if (bos[i].dma) { bos[i].dma->complete(); bos[i].dma->clearMemoryDescriptor(); bos[i].dma->release(); }
         if (bos[i].md) bos[i].md->release();
+        if (bos[i].imported) { bos[i].imported->complete(kIODirectionOut); bos[i].imported->release(); }
         if (bos[i].vmd) bos[i].vmd->release();
         if (bos[i].bus) IOFree(bos[i].bus, sizeof(uint64_t) * (bos[i].size / 4096));
     }

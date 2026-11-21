@@ -3,41 +3,72 @@
 
 namespace rn_dcn_scanout {
 
-// Surface numbers 1 and 2 name the two reserved VRAM buffers. Surface 0
-// is owned by the framebuffer. The caller serializes changes with DCN flips.
+// Surface numbers 1 to kMaxSlots name the reserved VRAM buffers. Surface 0 is
+// owned by the framebuffer. The caller serializes changes with DCN flips.
+//
+// With the flip of the display not waited for (Phase 3), two of our surfaces can
+// belong to the display at the same time: the one it scans out now and the one
+// latched for the next vertical blank. The caller passes them as a mask of busy
+// surfaces (bit s for surface s), and a third surface is what keeps the renderer
+// from waiting for either of them.
 class Queue {
+public:
+    static constexpr unsigned kMaxSlots = 3;
+
+private:
     static constexpr unsigned kDestinations = 8;
     struct Slot {
         uint32_t id, seed;
         uint64_t token;
         bool complete;
     };
-    Slot slots[2] {};
+    Slot slots[kMaxSlots] {};
+    unsigned count = 2;
     uint32_t known[kDestinations] {};
     unsigned nextKnown = 0;
     uint64_t nextToken = 0;
+    uint32_t presentedId = 0;
+    uint32_t presentedSeed = 0;
+    uint32_t presentedSurface = 0;
 
 public:
+    // How many surfaces exist (1 to kMaxSlots). Leases on a surface that no
+    // longer exists are dropped.
+    void setCount(unsigned n) {
+        if (n < 1) n = 1;
+        if (n > kMaxSlots) n = kMaxSlots;
+        for (unsigned i = n; i < kMaxSlots; i++) slots[i] = {};
+        if (presentedSurface > n) presentedSurface = 0;
+        count = n;
+    }
+    unsigned slotCount() const { return count; }
+
     void observe(uint32_t id) {
         if (!id) return;
-        for (uint32_t value : known) if (value == id) return;
+        if (knows(id)) return;
         known[nextKnown] = id;
         nextKnown = (nextKnown + 1) % kDestinations;
     }
+    bool knows(uint32_t id) const {
+        if (id)
+            for (uint32_t value : known) if (value == id) return true;
+        return false;
+    }
 
-    uint32_t acquire(uint32_t id, uint32_t front, uint64_t &token) {
-        if (!id) return 0;
-        bool learned = false;
-        for (uint32_t value : known) learned |= value == id;
-        if (!learned) return 0;
+    // busy: bit s set when surface s belongs to the display (scanned out now or
+    // latched for the next vertical blank) and must not be written.
+    uint32_t acquire(uint32_t id, uint32_t busy, uint64_t &token) {
+        // A new render may change the pixels even if its lease is refused.
+        if (presentedId == id) presentedSurface = 0;
+        if (!knows(id)) return 0;
         // A completed but superseded frame can be evicted. An in-flight
-        // transfer and the current scanout are never available for reuse.
-        unsigned best = 2;
-        for (unsigned i = 0; i < 2; i++) {
-            if (front == i + 1 || (slots[i].token && !slots[i].complete)) continue;
-            if (best == 2 || slots[i].token < slots[best].token) best = i;
+        // transfer and a surface the display owns are never available for reuse.
+        unsigned best = kMaxSlots;
+        for (unsigned i = 0; i < count; i++) {
+            if ((busy & (1u << (i + 1))) || (slots[i].token && !slots[i].complete)) continue;
+            if (best == kMaxSlots || slots[i].token < slots[best].token) best = i;
         }
-        if (best == 2) return 0;
+        if (best == kMaxSlots) return 0;
         token = ++nextToken;
         if (!token) token = ++nextToken;
         slots[best] = {id, 0, token, false};
@@ -45,7 +76,7 @@ public:
     }
 
     bool finish(uint32_t surface, uint64_t token, uint32_t seed, bool success) {
-        if (surface < 1 || surface > 2 || !token) return false;
+        if (surface < 1 || surface > count || !token) return false;
         Slot &slot = slots[surface - 1];
         if (slot.token != token || slot.complete) return false;
         if (success) {
@@ -61,7 +92,7 @@ public:
         observe(id);
         if (!id) return 0;
         uint32_t best = 0;
-        for (unsigned i = 0; i < 2; i++) {
+        for (unsigned i = 0; i < count; i++) {
             const Slot &slot = slots[i];
             if (slot.complete && slot.id == id && slot.seed == seed &&
                 (!best || slot.token > slots[best - 1].token))
@@ -69,19 +100,77 @@ public:
         }
         if (best) {
             const uint64_t consumed = slots[best - 1].token;
-            // An already superseded frame can no longer be selected. Preserve
-            // newer frames that have completed and every in-flight transfer.
-            for (Slot &slot : slots)
-                if (slot.complete && slot.token <= consumed) slot = {};
+            // CoreDisplay can present another IOSurface out of lease order.
+            // Retire only older completed copies of this destination.
+            for (unsigned i = 0; i < count; i++)
+                if (slots[i].complete && slots[i].id == id && slots[i].token <= consumed) slots[i] = {};
         }
         return best;
+    }
+
+    void didPresent(uint32_t id, uint32_t seed, uint32_t surface) {
+        presentedId = id;
+        presentedSeed = seed;
+        presentedSurface = surface;
+    }
+
+    bool alreadyPresented(uint32_t id, uint32_t seed, uint32_t target) const {
+        if (!target || target != presentedSurface || id != presentedId || seed != presentedSeed) return false;
+        for (const Slot &slot : slots) if (slot.token && slot.id == id) return false;
+        return true;
     }
 
     void clear() {
         for (Slot &slot : slots) slot = {};
         for (uint32_t &id : known) id = 0;
         nextKnown = 0;
+        presentedSurface = 0;
     }
 };
+
+// What the display owns, worked out from the registers of the HUBP (Phase 3).
+// inUse is the surface whose address is the earliest in use (0 when it is the
+// system's surface or unknown); pending is the surface last written when the
+// flip of it is not yet confirmed. Returns the busy mask for Queue::acquire.
+inline uint32_t busyMask(uint32_t inUse, uint32_t pending) {
+    uint32_t mask = 0;
+    if (inUse) mask |= 1u << inUse;
+    if (pending) mask |= 1u << pending;
+    return mask;
+}
+
+class AsyncHealth {
+    static constexpr unsigned kWindow = 32;
+    unsigned attempts = 0;
+    unsigned misses = 0;
+public:
+    // Count display transactions. Requests for intermediate render targets
+    // often fail because those IOSurfaces are never shown.
+    bool shouldFallBack(bool presented) {
+        if (!presented) misses++;
+        if (++attempts < kWindow) return false;
+        const bool copyingOften = misses >= kWindow / 2;
+        attempts = 0;
+        misses = 0;
+        return copyingOften;
+    }
+};
+
+// All times use the caller's clock units. Once a timer has fired, a nearby
+// measured blank can be the edge it just reported. Schedule the following edge.
+inline uint64_t nextVBlankDeadline(uint64_t now, uint64_t previous, uint64_t period,
+                                  uint64_t measuredDelay, uint64_t correction) {
+    const uint64_t nominal = previous ? previous + period : now + period;
+    const uint64_t halfPeriod = period / 2;
+    if (!measuredDelay) return nominal > now + halfPeriod ? nominal : now + period;
+    const uint64_t measured = now + measuredDelay +
+        (previous && measuredDelay < halfPeriod ? period : 0);
+    if (!previous || nominal <= now + halfPeriod ||
+        nominal > measured + halfPeriod || measured > nominal + halfPeriod)
+        return measured;
+    if (measured + correction < nominal) return nominal - correction;
+    if (measured > nominal + correction) return nominal + correction;
+    return measured;
+}
 
 }

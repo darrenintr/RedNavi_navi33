@@ -2,6 +2,7 @@
 // not exist on Navi 33, and the numbers that did not run have to be
 // reported. Pure logic, no card, no kernel.
 #include "rn_queue_hang_policy.h"
+#include "rn_wait_policy.h"
 #include <cassert>
 using namespace rn_queue_hang;
 
@@ -58,6 +59,52 @@ int main() {
     assert(w.to == 1);
     assert(w.fence == 1);
     assert(countLost(w) == 2);
+
+    // Hybrid fence wait policy (rn_wait_policy.h):
+    // 1. Zero timeout always returns DoneTimeout immediately.
+    {
+        const rn_wait::Step s0 = rn_wait::nextStep(0, 0, true);
+        assert(s0.action == rn_wait::Action::DoneTimeout && s0.durationUs == 0);
+        const rn_wait::Step s1 = rn_wait::nextStep(0, 0, false);
+        assert(s1.action == rn_wait::Action::DoneTimeout && s1.durationUs == 0);
+    }
+    // 2. fastWait=false reverts to 1 ms steps until elapsedNs >= timeoutNs.
+    {
+        const rn_wait::Step s0 = rn_wait::nextStep(0, 5000000ull, false);
+        assert(s0.action == rn_wait::Action::SleepMs1 && s0.durationUs == rn_wait::kFallbackStepUs);
+        const rn_wait::Step s1 = rn_wait::nextStep(100000ull, 5000000ull, false);
+        assert(s1.action == rn_wait::Action::SleepMs1);
+        const rn_wait::Step s2 = rn_wait::nextStep(5000000ull, 5000000ull, false);
+        assert(s2.action == rn_wait::Action::DoneTimeout);
+    }
+    // 3. fastWait=true: 0..kSpinCutoffNs spins in 10 us bursts, clamped to remaining time.
+    {
+        const rn_wait::Step s0 = rn_wait::nextStep(0, 10000000ull, true);
+        assert(s0.action == rn_wait::Action::SpinUs && s0.durationUs == rn_wait::kSpinStepUs);
+        const rn_wait::Step s1 = rn_wait::nextStep(rn_wait::kSpinCutoffNs - 1ull, 10000000ull, true);
+        assert(s1.action == rn_wait::Action::SpinUs && s1.durationUs == rn_wait::kSpinStepUs);
+        // Sub-10us remaining time clamps the spin duration.
+        const rn_wait::Step s2 = rn_wait::nextStep(5000ull, 8500ull, true);
+        assert(s2.action == rn_wait::Action::SpinUs && s2.durationUs == 4u);
+    }
+    // 4. fastWait=true: kSpinCutoffNs..kSubMsCutoffNs uses sub-ms sleep steps, clamped to remaining time.
+    {
+        const rn_wait::Step s0 = rn_wait::nextStep(rn_wait::kSpinCutoffNs, 10000000ull, true);
+        assert(s0.action == rn_wait::Action::SleepUs && s0.durationUs == rn_wait::kSubMsStepUs);
+        const rn_wait::Step s1 = rn_wait::nextStep(rn_wait::kSubMsCutoffNs - 1ull, rn_wait::kSubMsCutoffNs + 2000000ull, true);
+        assert(s1.action == rn_wait::Action::SleepUs && s1.durationUs == rn_wait::kSubMsStepUs);
+        const rn_wait::Step s2 = rn_wait::nextStep(rn_wait::kSpinCutoffNs + 100000ull, rn_wait::kSpinCutoffNs + 150000ull, true);
+        assert(s2.action == rn_wait::Action::SleepUs && s2.durationUs == 50u);
+    }
+    // 5. fastWait=true: >= kSubMsCutoffNs falls back to 1 ms sleeps until timeout.
+    {
+        const rn_wait::Step s0 = rn_wait::nextStep(rn_wait::kSubMsCutoffNs, 10000000ull, true);
+        assert(s0.action == rn_wait::Action::SleepMs1 && s0.durationUs == rn_wait::kFallbackStepUs);
+        const rn_wait::Step s1 = rn_wait::nextStep(10000000ull, 10000000ull, true);
+        assert(s1.action == rn_wait::Action::DoneTimeout && s1.durationUs == 0);
+        const rn_wait::Step s2 = rn_wait::nextStep(12000000ull, 10000000ull, true);
+        assert(s2.action == rn_wait::Action::DoneTimeout && s2.durationUs == 0);
+    }
 
     return 0;
 }

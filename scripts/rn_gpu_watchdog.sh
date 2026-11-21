@@ -35,13 +35,15 @@ case "$trial" in
 esac
 pid=$(pgrep -x WindowServer | head -1 || true)
 now=$(date +%s)
+boot_start=$(/usr/sbin/sysctl -n kern.boottime | sed -n 's/^{ sec = \([0-9][0-9]*\),.*/\1/p')
+case "$boot_start" in ''|*[!0-9]*) exit 0;; esac
 
-if [ ! -f "$STATE" ]; then
+last=$(awk -v boot="$boot_start" '$1 >= boot { pid = $2 } END { print pid }' "$STATE" 2>/dev/null || true)
+if [ -z "$last" ]; then
     printf '%s %s\n' "$now" "${pid:-0}" > "$STATE"
     exit 0
 fi
 
-last=$(tail -1 "$STATE" | cut -d' ' -f2 || echo 0)
 if [ "$last" != "${pid:-0}" ]; then
     printf '%s %s\n' "$now" "${pid:-0}" >> "$STATE"
     say "the window server changed (was $last, is ${pid:-none})"
@@ -49,10 +51,10 @@ fi
 
 # The restarts of the window server in the window of the count. The first line of the state file is the
 # first observation and not a restart, so a change is a line whose process is not the one of the line above.
-changes=$(awk -v now="$now" -v window="$WINDOW" '
-    { if (prev != "" && $2 != prev && $1 > now - window) c++; prev = $2 }
+changes=$(awk -v boot="$boot_start" -v now="$now" -v window="$WINDOW" '
+    $1 >= boot { if (prev != "" && $2 != prev && $1 > now - window) c++; prev = $2 }
     END { print c + 0 }' "$STATE")
-asked=$(awk -v now="$now" -v window="$WINDOW" '$1 > now - window' "$REQUESTED" 2>/dev/null | wc -l | tr -d ' ')
+asked=$(awk -v boot="$boot_start" -v now="$now" -v window="$WINDOW" '$1 >= boot && $1 > now - window' "$REQUESTED" 2>/dev/null | wc -l | tr -d ' ')
 count=$((changes - asked))
 [ "$count" -lt 0 ] && count=0
 

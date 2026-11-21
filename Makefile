@@ -117,7 +117,7 @@ $(KEXT): $(OUT)/kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/edid.o $(OUT)/
 	@echo "built $(KEXT)"
 
 # The framebuffer is its own kext: IOGraphicsFamily is not in the boot kernel collection OpenCore injects into.
-$(OUT)/fb_kern_fb.o: RedNaviFB/kern_fb.cpp RedNavi/navi33_fb.h
+$(OUT)/fb_kern_fb.o: RedNaviFB/kern_fb.cpp RedNavi/navi33_fb.h RedNavi/rn_dcn_scanout.h RedNavi/rn_fb_interrupts.h RedNavi/edid.h
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) -IRedNavi -c $< -o $@
 
@@ -128,6 +128,7 @@ $(OUT)/fb_kern_info.o: RedNaviFB/kern_info.c
 $(FBKEXT): $(OUT)/fb_kern_fb.o $(OUT)/fb_kern_info.o RedNaviFB/Info.plist.in
 	@mkdir -p $(FBKEXT)/Contents/MacOS
 	$(CXX) $(LDFLAGS) $(OUT)/fb_kern_fb.o $(OUT)/fb_kern_info.o -o $(FBKEXT)/Contents/MacOS/RedNaviFB
+	@if nm -u $(FBKEXT)/Contents/MacOS/RedNaviFB | grep -E "RedNavi|rn_|kRN|^ *_g[A-Z]" | grep -vE "_g(IO|OS)"; then echo "unresolved RedNavi symbols in the framebuffer kext"; exit 1; fi
 	cp RedNaviFB/Info.plist.in $(FBKEXT)/Contents/Info.plist
 	$(call SIGN,$(FBKEXT))
 	@echo "built $(FBKEXT)"
@@ -232,8 +233,12 @@ RN_RADV_DYLIB ?= $(OUT)/vk/libvulkan_radeon.dylib
 # docs/M6_AIR_TRANSLATOR_LICENCE.md) and are copied into the bundle when they are there: the window server may only map executable code under /Library/GPUBundles.
 # The 64-slot plug-in is paired with the upstream build. Its prepared text cache uses function names.
 RN_AIR_DIR ?= $(if $(wildcard /Users/Shared/rednavi-air/vk-upstream64/librn_air2spirv.dylib),/Users/Shared/rednavi-air/vk-upstream64,$(OUT)/vk)
-RN_AIR_PREPARED_HASH := 58f28ad3c0695f2ed89b2a237f2affd13893173fd14edea2bf4a2b4c22bc4b96
-RN_AIR_ADHOC_HASH := 9a0821bd1cd20e67eb680b93b781407e00ed11660937557fbebfc8192cc3386d
+RN_AIR_PREPARED_HASH := 579cb1778c2ea85fa94953e7d9d126da699e732ef69e74c26cdf069653f386a3
+# The ad-hoc signature is reproducible for the same bytes and the same file name (the identifier of an ad-hoc
+# signature is the name of the file and the UUID of the library), so this value names the signed copy that ships in
+# the bundle; it changes when the file is renamed. The prepared hash above is the gate that matters: the plug-in checks
+# the Mach-O UUID of the library it loads, and the UUID of the old translator is refused.
+RN_AIR_ADHOC_HASH := 5a0c96b93078cb7bfbeaf82016072db207170818bd418414c8e840a3f5106a57
 RN_AIR_ALLOWED_HASH ?=
 RN_AIR_FILES := librn_air2spirv.dylib llvm-dis spirv-val libLLVM.dylib libSPIRV-Tools.dylib
 # The licence of the translator travels with it: the library is LGPL-3.0-or-later, and section 4 of that licence asks for the texts to be there (RedNaviMTL/licenses).
@@ -244,7 +249,7 @@ $(MTLBUNDLE): Makefile RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metal
 	    *) echo "AIR translator $$h does not match the paired 64-slot build"; exit 1;; esac; \
 	fi
 	@mkdir -p $(MTLBUNDLE)/Contents/MacOS
-	clang -bundle -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc $(MTL_TEST_FLAGS) -I/opt/local/include -Ibuild/toolchain/vulkan-headers/include -framework Foundation -framework Metal -framework IOKit RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c -framework IOSurface -framework ImageIO -framework CoreGraphics -o $(MTLBUNDLE)/Contents/MacOS/RedNaviMTLDriver
+	clang -O2 -bundle -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc $(MTL_TEST_FLAGS) -I/opt/local/include -Ibuild/toolchain/vulkan-headers/include -framework Foundation -framework Metal -framework IOKit RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c -framework IOSurface -framework ImageIO -framework CoreGraphics -o $(MTLBUNDLE)/Contents/MacOS/RedNaviMTLDriver
 	cp RedNaviMTL/Info.plist $(MTLBUNDLE)/Contents/Info.plist
 	@if [ "$(RN_MTL_OFFSCREEN_TEST)" = 1 ]; then plutil -replace CFBundleIdentifier -string org.rednavi.RedNaviMTLPreflight $(MTLBUNDLE)/Contents/Info.plist; fi
 	@if [ -f $(RN_RADV_DYLIB) ]; then mkdir -p $(MTLBUNDLE)/Contents/Resources/vk; cp $(RN_RADV_DYLIB) $(MTLBUNDLE)/Contents/Resources/vk/libvulkan_radeon.dylib; $(call SIGN,$(MTLBUNDLE)/Contents/Resources/vk/libvulkan_radeon.dylib); else echo "no RADV at $(RN_RADV_DYLIB): the bundle gets no ICD"; fi
@@ -261,6 +266,10 @@ $(MTLBUNDLE): Makefile RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metal
 $(OUT)/mtl_probe: RedNaviMTL/mtl_probe.m
 	@mkdir -p $(OUT)
 	clang -arch x86_64 -mmacosx-version-min=12.0 -framework Metal -framework Foundation $< -o $@
+
+$(OUT)/rn_display_rate: tools/rn_display_rate.m
+	@mkdir -p $(OUT)
+	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -fobjc-arc -framework Cocoa -framework CoreVideo -framework IOKit tools/rn_display_rate.m -o $@
 
 $(OUT)/ca_renderer_test: tools/ca_renderer_test.m tools/ca_dynamic_scene.m tools/ca_dynamic_scene.h
 	@mkdir -p $(OUT)
@@ -340,7 +349,7 @@ $(OUT)/air_prewarm: tools/air_prewarm.c tools/air_spirv_validate.c tools/air_spi
 
 $(OUT)/rn_mtl_selftest: tools/rn_mtl_selftest.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_vk.h mesa-bridge/test/vk_dispatch_spv.h
 	@mkdir -p $(OUT)
-	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/vulkan-headers-install/include -IRedNaviMTL -Imesa-bridge/test tools/rn_mtl_selftest.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c -o $@
+	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/vulkan-headers-install/include -IRedNaviMTL -Imesa-bridge/test tools/rn_mtl_selftest.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c -framework IOSurface -framework CoreFoundation -o $@
 
 $(OUT)/rn_mtl_attachments_test: tools/rn_mtl_attachments_test.c tools/rn_mtl_layer_spv.h RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h mesa-bridge/test/vk_draw_spv.h
 	@mkdir -p $(OUT)
@@ -374,6 +383,8 @@ test:
 	./build/navi33_facts_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_fb_test.cpp -o build/navi33_fb_test
 	./build/navi33_fb_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_fb_interrupts_test.cpp -o build/rn_fb_interrupts_test
+	./build/rn_fb_interrupts_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn_scanout_queue_test.cpp -o build/navi33_dcn_scanout_queue_test
 	./build/navi33_dcn_scanout_queue_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p1_test.cpp -o build/navi33_p1_test
@@ -564,7 +575,8 @@ build/metal_descriptor_pool_test: tests/host/metal_descriptor_pool_test.c RedNav
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include $< -pthread -ldl -o $@
 
 test-metal-descriptor-pool: build/metal_descriptor_pool_test
-	./build/metal_descriptor_pool_test
+	env -u RN_VK_DISABLE_DESCRIPTOR_CACHE ./build/metal_descriptor_pool_test
+	RN_VK_DISABLE_DESCRIPTOR_CACHE=1 ./build/metal_descriptor_pool_test
 
 .PHONY: all clean test mtl diag navi33-p4 check-kernel-firmware check-kernel-psp-firmware check-kernel-rlc-autoload test-metal-descriptor-pool
 

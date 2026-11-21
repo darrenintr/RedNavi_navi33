@@ -768,6 +768,10 @@ static uint32_t gXferCount, gPresentedCount, gDirectCount;
 static void rnPublishCount(const char *name, uint32_t count) {
     if (gSelf) gSelf->setProperty(name, count, 32);
 }
+static void rnPublishFrameCount(const char *name, uint32_t count) {
+    // Bound registry writes while retaining sub-second resolution at desktop rates.
+    if (count == 1 || count % 8 == 0) rnPublishCount(name, count);
+}
 static uint8_t *scanoutCPU(uint64_t phys, uint64_t bytes) {    // caller holds gXferLock
     if (gScanMap && (gScanMapPhys != phys || gScanMapBytes != bytes)) { gScanMap->release(); gScanMap = nullptr; }
     if (!gScanMap) {
@@ -783,8 +787,8 @@ static uint8_t *scanoutCPU(uint64_t phys, uint64_t bytes) {    // caller holds g
 // log says the transaction never got this far (2026-11-17).
 long RedNaviDisplayPipe::validateTransaction(IOAccelDisplayPipeTransaction2 *tx) {
     static uint32_t seen;
-    const uint32_t count = ++seen;
-    rnPublishCount("rednavi-accel2-validated", count);
+    const uint32_t count = __atomic_add_fetch(&seen, 1, __ATOMIC_RELAXED);
+    rnPublishFrameCount("rednavi-accel2-validated", count);
     if (count <= 5) rnNote("RedNaviDisplayPipe::validateTransaction(%p)", (void *)tx);
     return 0;
 }
@@ -798,8 +802,8 @@ bool RedNaviDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *t
 // the family's own stub.
 long RedNaviDisplayPipe::submitTransaction(IOAccelDisplayPipeTransaction2 *tx) {
     static uint32_t seen;
-    const uint32_t count = ++seen;
-    rnPublishCount("rednavi-accel2-submitted", count);
+    const uint32_t count = __atomic_add_fetch(&seen, 1, __ATOMIC_RELAXED);
+    rnPublishFrameCount("rednavi-accel2-submitted", count);
     if (count <= 5) rnNote("RedNaviDisplayPipe::submitTransaction(%p)", (void *)tx);
     uint32_t how = 1;
     PE_parse_boot_argn("rednavi_accel2_submit", &how, sizeof(how));
@@ -810,7 +814,7 @@ long RedNaviDisplayPipe::submitTransaction(IOAccelDisplayPipeTransaction2 *tx) {
 // Count only frames whose pixels reached scanout. Attempts that fail or have no
 // IOSurface must not be reported as displayed frames.
 static void rnPublishFrames(uint32_t n) {
-    rnPublishCount("rednavi-accel2-frames", n);
+    rnPublishFrameCount("rednavi-accel2-frames", n);
 }
 
 // The property the daemon that restarts the window server waits for: the display update has to be served before the window server is put on
@@ -824,8 +828,8 @@ static void rnPublishDisplayReady() {
 }
 
 long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) {
-    uint32_t n = ++gXferCount;
-    rnPublishCount("rednavi-accel2-performed", n);
+    const uint32_t n = __atomic_add_fetch(&gXferCount, 1, __ATOMIC_RELAXED);
+    rnPublishFrameCount("rednavi-accel2-performed", n);
     bool say = n <= 6 || n % 600 == 0;
     void *surfP = tx->getPlaneIOSurface(0, 0), *resP = tx->getPlaneResource(0, 0);
     if (say) rnNote("performTransaction #%u: tx %p, plane(0,0) surface %p, resource %p", n, (void *)tx, surfP, resP);
@@ -871,11 +875,12 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
     IOLockLock(gXferLock);
     IOService *probe = rnProbeService();
     const bool direct = probe && probe->getProperty("rednavi-dcn-direct-capable");
+    bool reused = false;
     if (direct && sw == width && sh == height &&
         probe->callPlatformFunction("rednavi-dcn-present-surface", false,
             reinterpret_cast<void *>(static_cast<uintptr_t>(surf->getSurfaceID())),
-            reinterpret_cast<void *>(static_cast<uintptr_t>(surf->getUnlockSeed())), nullptr, nullptr) == kIOReturnSuccess) {
-        rnPublishCount("rednavi-accel2-dcn-flips", ++gDirectCount);
+            reinterpret_cast<void *>(static_cast<uintptr_t>(surf->getUnlockSeed())), &reused, nullptr) == kIOReturnSuccess) {
+        if (!reused) rnPublishFrameCount("rednavi-accel2-dcn-flips", ++gDirectCount);
         rnPublishDisplayReady();
         IOLockUnlock(gXferLock);
         return 0;

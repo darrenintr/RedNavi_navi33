@@ -98,6 +98,22 @@ struct Snapshot {
     uint32_t hTotalReg = 0, hBlankReg = 0, hSyncReg = 0, vTotalReg = 0, vBlankReg = 0, vSyncReg = 0;
 };
 
+// OTG0_STATUS_POSITION contains the vertical count in bits 14:0 and
+// the horizontal count in bits 30:16 (dcn_3_2_1_sh_mask.h).
+constexpr uint32_t kOtg0Position = 0x1b4au;
+constexpr uint64_t vblankDelayNs(uint32_t position, uint32_t hTotal, uint32_t vTotal,
+                                 uint32_t vBlankStart, uint64_t periodNs) {
+    const uint32_t v = position & 0x7fffu, h = (position >> 16) & 0x7fffu;
+    if (h >= hTotal || v >= vTotal || vBlankStart >= vTotal || !periodNs || periodNs > 100000000ull)
+        return 0;
+    const uint64_t framePixels = uint64_t(hTotal) * vTotal;
+    const uint64_t current = uint64_t(hTotal) * v + h;
+    // Deliver two lines after the blank begins to allow the update to latch.
+    const uint64_t edge = uint64_t(hTotal) * ((vBlankStart + 2) % vTotal);
+    const uint64_t remaining = edge > current ? edge - current : framePixels - current + edge;
+    return (remaining * periodNs + framePixels - 1) / framePixels;
+}
+
 constexpr bool frameAdvanced(uint32_t earlier, uint32_t later) {
     return ((later - earlier) & kFrameMask) != 0u;
 }

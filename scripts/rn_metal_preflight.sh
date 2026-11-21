@@ -12,6 +12,7 @@ mkdir -p "$PREFLIGHT"
 rm -f "$PREFLIGHT/ready"
 LOGS=$(mktemp -d "$PREFLIGHT/run-$(date +%Y%m%d-%H%M%S).XXXXXX")
 boot=$(/usr/sbin/sysctl -n kern.bootsessionuuid)
+boot_args=$(/usr/sbin/sysctl -n kern.bootargs)
 production_manifest=$(/bin/sh "$TRIAL_SCRIPT" metal-manifest "$PRODUCTION")
 offscreen_manifest=$(/bin/sh "$TRIAL_SCRIPT" metal-manifest "$BUNDLE")
 /usr/bin/kmutil showloaded >"$LOGS/loaded-drivers.txt" 2>&1 || true
@@ -46,6 +47,18 @@ run asset-reuse env RN_ASSET_REUSE_TEST=1 "$HARNESS" "$BUNDLE"
 run asset-reuse-damage env RN_MTL_SURFACE_DAMAGE=1 RN_ASSET_REUSE_TEST=1 "$HARNESS" "$BUNDLE"
 # The audit run of the seed: every surface is compared, so a producer that changes the pixels without moving the seed is seen at once.
 run asset-reuse-audit env RN_MTL_SURFACE_SEED=0 RN_ASSET_REUSE_TEST=1 "$HARNESS" "$BUNDLE"
+run iosurface-cpu-blit env RN_MTL_IOSURFACE_HOST_IMPORT=1 RN_MTL_IOSURFACE_HOST_IMPORT_TEST=1 \
+    RN_MTL_SURFACE_SEED=0 RN_ASSET_REUSE_TEST=1 RN_PROFILE_PIPELINE=1 RN_PROFILE_TRACE_FILE= "$HARNESS" "$BUNDLE"
+if /usr/bin/grep -q 'stage=import path=gpu_host_copy ' "$LOGS/iosurface-cpu-blit.log"; then
+    echo "FAIL iosurface-cpu-blit performed an unnecessary GPU copy"
+    status=1
+fi
+case " $boot_args " in
+    *" rednavi_host_import=1 "*)
+        run iosurface-gpu-dma "$OUT/rn_mtl_selftest" --iosurface-dma "$RN_VK_DIR"
+        ;;
+    *) echo "IOSurface GPU DMA requires rednavi_host_import=1." ;;
+esac
 run frames-in-flight env RN_MTL_ASYNC_FRAMES=1 RN_FRAMES_IN_FLIGHT_TEST=1 "$HARNESS" "$BUNDLE"
 run texture-capabilities env RN_TEXTURE_CAPS_TEST=1 "$HARNESS" "$BUNDLE"
 run depth-stencil-msaa "$OUT/rn_mtl_attachments_test" "$RN_VK_DIR"

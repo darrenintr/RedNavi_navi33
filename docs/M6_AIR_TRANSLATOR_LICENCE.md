@@ -26,11 +26,19 @@ and leaves shared cache writes to the prewarm tool.
 ## The 64-slot upstream build
 
 The upstream x86_64 library with source SHA-256
-`58f28ad3c0695f2ed89b2a237f2affd13893173fd14edea2bf4a2b4c22bc4b96`
-is paired with RedNaviMTL 0.0.21. The packaged ad-hoc-signed library has SHA-256
-`9a0821bd1cd20e67eb680b93b781407e00ed11660937557fbebfc8192cc3386d`.
+`579cb1778c2ea85fa94953e7d9d126da699e732ef69e74c26cdf069653f386a3`
+(Mach-O UUID `AFD7456F-466C-3BBE-B405-9388CF873B26`) is the one paired with
+the plug-in now. It is the build of 2026-11-21; the build of 2026-11-19
+(`58f28ad3c0695f2ed89b2a237f2affd13893173fd14edea2bf4a2b4c22bc4b96`) is kept
+at `/Users/Shared/rednavi-air/vk-upstream64/librn_air2spirv.dylib.58f28ad3.bak`
+and is refused by the UUID check. The ad-hoc signature of the library is
+reproducible for the same bytes and the same file name (its identifier is the
+name of the file and the UUID of the library), so the SHA-256 of a signed copy
+(`RN_AIR_ADHOC_HASH` in the Makefile) names the copy that ships in the bundle.
 Its 64-slot result has the same exported names as the 32-slot result, so the
 plug-in checks the Mach-O UUID before calling either translation entry point.
+What the build of 2026-11-21 changes is measured in
+[docs/logs/2026-11-21-air-upstream-579cb177](logs/2026-11-21-air-upstream-579cb177/README.md).
 The library remains external. The Makefile looks for it and the translator
 tools under `/Users/Shared/rednavi-air/vk-upstream64` or in `RN_AIR_DIR`.
 
@@ -100,20 +108,20 @@ On 2026-11-19 the author sent a new build of his tree (`librn_air2spirv.dylib`, 
 
 **The colour inputs are what we needed.** On `edr_scale_lpf` (a fragment function of the library) the build of 2026-11-19 reports the `[[color(0)]]` argument as binding kind 6 with `metal_index` 0 and the descriptor binding 192, and the module reads the descriptor 192 of the set 3: the same as ours, and the same as the plug-in expects. The refusal "resource kind ColorInput (index #) is not supported yet" is gone.
 
-**Three shaders still do not come through, and the reason is ours as well.** The three fragment functions of the compositor that read their own colour attachment (`fixed_frag_lph_cph`, `fixed_frag_lph_cpf`, `fixed_frag_lpf_cpf`) use 33 resources, and the array of the interface holds 32 (`RN_AIR_MAX_BINDINGS` in `RedNaviMTL/rn_air.h`, and the same number in the crate that fills it). Our build drops the 33rd resource without a word: the module still reads the descriptor 48 of the set 1, and the check of the plug-in (`rn_descriptors_ok` in `RedNaviMTL/compute.m`) refuses the pipeline with "reads the descriptor 48 of the set 1, which this plug-in does not bind". The build of the author of 2026-11-19 refuses the same three functions at the translation, with "too many resources". Both fail; ours fails later and quietly.
+**Three shaders still do not come through, and the reason is ours as well.** The three fragment functions of the compositor that read their own colour attachment (`fixed_frag_lph_cph`, `fixed_frag_lph_cpf`, `fixed_frag_lpf_cpf`) use 33 resources, and the array of the interface holds 32 (`RN_AIR_MAX_BINDINGS` in `RedNaviMTL/rn_air.h`, and the same number in the crate that fills it). Our build drops the 33rd resource without a word: the module still reads the descriptor 48 of the set 1, and the check of the plug-in (`rn_descriptors_ok` in `RedNaviMTL/compute.m`) refuses the pipeline with "reads the descriptor 48 of the set 1, which this plug-in does not bind". The build of the author of 2026-11-19 refuses the same three functions at the translation, with "too many resources". Both fail; ours fails later and quietly. The array of the interface has since grown to 64 on both sides, and the three functions come through with their 33 resources; see the section on the 64-slot build.
 
 **The path the compositor takes does not reach that limit.** The compositor builds its shaders with function constants, and with the values of its own log (`fc_generic` 0, `fc_dest_count` 0, `fc_dest_index` 0, `fc_attachment_count` 1, `fc_framebuffer_fetch` 1, `fc_memoryless_index0` and `fc_memoryless_index1` 0) the predicate of the three destinations is false, the translator leaves the arguments out, and the module has 3 resources (ours) or 6 (the build of 2026-11-19) and no colour input at all. What the limit stops is the translation of those functions *without* constants: the count of `tools/air_batch`, the warming of the cache (`tools/air_prewarm` without constants), and any client that asks for the function without constants.
 
 ## What the translator has to do to be used by the plug-in
 
-The plug-in loads the library by path and knows nothing of it but the interface of `RedNaviMTL/rn_air.h`. These are the conditions a build has to meet. The first is met by the build of 2026-11-19; the others are not.
+The plug-in loads the library by path and knows nothing of it but the interface of `RedNaviMTL/rn_air.h`. These are the conditions a build has to meet. The build of 2026-11-21 (`579cb177`) meets all of them; the build of 2026-11-19 met only the first.
 
-1. **A colour input is an input attachment of the fragment stage in set 3, at binding 192 + n**, reported as binding kind 6 (`RN_AIR_COLOR_INPUT`) with `metal_index` n. *Met by the build of 2026-11-19.*
-2. **The library exports `rn_air_cache_only_supported`, and accepts `RN_AIR_CACHE_ONLY=1`** with the prepared text in `RN_AIR_LL_DIR`. The window server may run no tool at all (its sandbox allows process-exec only for loginwindow and LockScreen), so it can only read texts that another process prepared. Without the export the plug-in refuses the library outright (`RedNaviMTL/rn_air.c`).
-3. **The library honours `METAL2VULKAN_NO_VALIDATE=1`.** The window server may not run `spirv-val`, and a module that has no verdict is a module the plug-in cannot accept; the Vulkan driver that runs the module checks it anyway.
-4. **The install name is `@rpath/librn_air2spirv.dylib`**, not the absolute path of the machine that built it.
-5. **Every resource a function uses is reported.** The array of the interface holds 32 and the compositor's three fragment functions need 33. Both sides of the interface have to change together (`RN_AIR_MAX_BINDINGS` in `RedNaviMTL/rn_air.h` and in the crate that fills it), because the structure carries no version and a mismatch between the two is a silent one. We propose 64.
-6. **Nothing is dropped quietly.** A function with more resources than the array holds must be refused with a reason that says so, not translated into a module that reads a descriptor nobody binds.
+1. **A colour input is an input attachment of the fragment stage in set 3, at binding 192 + n**, reported as binding kind 6 (`RN_AIR_COLOR_INPUT`) with `metal_index` n. *Met by the build of 2026-11-19, and by the build of 2026-11-21.*
+2. **The library exports `rn_air_cache_only_supported`, and accepts `RN_AIR_CACHE_ONLY=1`** with the prepared text in `RN_AIR_LL_DIR`. The window server may run no tool at all (its sandbox allows process-exec only for loginwindow and LockScreen), so it can only read texts that another process prepared. Without the export the plug-in refuses the library outright (`RedNaviMTL/rn_air.c`). *Met by the build of 2026-11-21.*
+3. **The library honours `METAL2VULKAN_NO_VALIDATE=1`.** The window server may not run `spirv-val`, and a module that has no verdict is a module the plug-in cannot accept; the Vulkan driver that runs the module checks it anyway. *Met by the build of 2026-11-21.*
+4. **The install name is `@rpath/librn_air2spirv.dylib`**, not the absolute path of the machine that built it. *Met by the build of 2026-11-21.*
+5. **Every resource a function uses is reported.** The array of the interface held 32 and the compositor's three fragment functions need 33; both sides hold 64 now (`RN_AIR_MAX_BINDINGS` in `RedNaviMTL/rn_air.h` and in the crate that fills it). The structure carries no version, so a mismatch between the two is a silent one: the plug-in checks the Mach-O UUID of the library before it calls it. *Met by the build of 2026-11-21.*
+6. **Nothing is dropped quietly.** A function with more resources than the array holds must be refused with a reason that says so, not translated into a module that reads a descriptor nobody binds. *Met by the build of 2026-11-21, which refuses instead of dropping.*
 
 ## What LGPL-3.0 asks of a BSD-3 project (my reading, not legal advice)
 

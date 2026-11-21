@@ -103,7 +103,7 @@ void rn_mmhub_flush_stats(u32 out[3]); // failures, last ACK, last semaphore rea
 // zeroes it; rn_gart_map_page then makes page `page` of the window point at a system memory page (bus address as the IOMMU or the
 // physical address gives it: valid, system, snooped, readable, writeable). Do this before rn_gfxhub_enable, which also flushes the TLBs.
 u64 rn_vram_pte(u64 vram_offset);   // the PTE of a page of local VRAM at that offset in VRAM (what the user address spaces map VRAM buffers with)
-u64 rn_system_pte(u64 bus_addr);   // the PTE of a page of system memory: VALID, SYSTEM, SNOOPED, readable, writeable, executable, MTYPE_UC (what the GART and the user address spaces map host memory with)
+u64 rn_system_pte(u64 bus_addr, bool read_only = false);   // the PTE of a page of system memory: VALID, SYSTEM, SNOOPED, readable, writeable, executable, MTYPE_UC (what the GART and the user address spaces map host memory with)
 void rn_gart_map_page(struct rn_device *adev, const struct rn_gmc *gmc, u32 page, u64 bus_addr);
 void rn_gart_unmap_page(struct rn_device *adev, const struct rn_gmc *gmc, u32 page);   // an invalid PTE; follow with rn_gart_flush
 void rn_gart_clear(struct rn_device *adev, const struct rn_gmc *gmc);

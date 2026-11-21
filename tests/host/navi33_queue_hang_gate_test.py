@@ -28,7 +28,7 @@ class QueueHangGateSourceTests(unittest.TestCase):
 
     def test_wait_seq_resets_only_where_the_policy_allows_it(self):
         block = self.case("case RN_UC_WAIT_SEQ:", "case RN_UC_PRESENT:")
-        hang = block[block.index("if (ms == gpuOwner->hangMs"):]
+        hang = block[block.index("if (!hangChecked && elapsedMs >= gpuOwner->hangMs"):]
         # The reset is behind the decision that says a reset exists on this
         # card, and nowhere else.
         self.assertLess(hang.index("mayResetHardware"), hang.index("resetGfxQueue("))
@@ -36,6 +36,13 @@ class QueueHangGateSourceTests(unittest.TestCase):
         tail = hang[hang.index("mustReportLost"):]
         self.assertNotIn("resetQueue(", tail)
         self.assertNotIn("resetGfxQueue(", tail)
+
+    def test_client_close_drains_active_waits(self):
+        block = self.case("IOReturn clientClose()", "IOReturn clientMemoryForType(")
+        self.assertIn("closing = true;", block)
+        self.assertIn("IOLockWakeup(lock, &waitEvent, false);", block)
+        self.assertIn("while (activeWaits > 0) IOLockSleep(lock, &activeWaits, THREAD_UNINT);", block)
+        self.assertLess(block.index("while (activeWaits > 0)"), block.index("freeAll();"))
 
     def test_wait_seq_reports_the_work_as_lost_on_navi33(self):
         block = self.case("case RN_UC_WAIT_SEQ:", "case RN_UC_PRESENT:")

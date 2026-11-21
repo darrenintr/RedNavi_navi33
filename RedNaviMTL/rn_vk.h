@@ -63,9 +63,26 @@ rn_vk_image *rn_vk_image_create_surface(rn_vk *vk, int format, uint32_t width, u
 rn_vk_image *rn_vk_image_create_surface_plane(rn_vk *vk, int format, uint32_t width, uint32_t height,
     uint32_t surface_id, uint32_t plane, size_t pitch);
 int rn_vk_image_ensure_staging(rn_vk *vk, rn_vk_image *image);
+// Realizes a lazy surface image and its staging buffer for a write-only render target without zeroing or marking it dirty.
+int rn_vk_image_prepare_target(rn_vk *vk, rn_vk_image *image);
 // The host copy of a surface image holds the content of that surface as of the last sync: a surface that did not change is neither copied nor uploaded.
+rn_vk_buffer *rn_vk_import_read_only_host(rn_vk *vk, void *address, size_t bytes);
+typedef struct {
+    rn_vk_image *image;
+    rn_vk_buffer *source;
+    size_t pitch;
+} rn_vk_host_copy;
+// 1 copied, 0 unavailable (use staging), -1 submission error.
+int rn_vk_surface_copy_from_host(rn_vk *vk, rn_vk_image *root, rn_vk_buffer *source, size_t pitch);
+int rn_vk_surfaces_copy_from_host(rn_vk *vk, const rn_vk_host_copy *copies, unsigned count);
+int rn_vk_image_is_initialized(const rn_vk_image *img);
+int rn_vk_image_has_host_upload(const rn_vk_image *img);
 int rn_vk_image_mirror_valid(const rn_vk_image *img);
 void rn_vk_image_set_mirror_valid(rn_vk_image *img, int valid);
+// Tracks the IOSurface seed when the GPU image holds authoritative rendered pixels (after skipping CPU writeback on direct scanout).
+void rn_vk_image_set_gpu_seed(rn_vk_image *img, uint32_t seed);
+void rn_vk_image_clear_gpu_seed(rn_vk_image *img);
+int rn_vk_image_gpu_seed_matches(const rn_vk_image *img, uint32_t seed);
 rn_vk_size_alignment rn_vk_heap_image_requirements(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t depth,
     uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type type);
 rn_vk_image *rn_vk_heap_image_create(rn_vk *vk, rn_vk_heap *heap, uint64_t offset, int format,
@@ -177,12 +194,16 @@ typedef struct {
 // Consecutive passes in one Metal command buffer share one Vulkan submission.
 // Keep the referenced GPU resources alive through finish, which submits and
 // waits for the host copies before CPU access, a compute dispatch, or an event.
-enum { RN_VK_RENDER_BATCH_LIMIT = 8 };
+enum { RN_VK_RENDER_BATCH_LIMIT = 64 };
 typedef struct rn_vk_render_batch rn_vk_render_batch;
 int rn_vk_render_batch_writes_image(const rn_vk_render_batch *batch, const rn_vk_image *image);
 // Records a copy after the batch's final use of an image it wrote.
 // The caller may publish the reserved scanout slot after finish succeeds.
 int rn_vk_render_batch_scanout(rn_vk_render_batch *batch, rn_vk_image *image, uint32_t surface);
+// Suppresses the staging readback for an image written by this batch (marks hostStale and invalidates the mirror on execution).
+void rn_vk_render_batch_skip_readback(rn_vk_render_batch *batch, rn_vk_image *image);
+// Suppresses staging readbacks for an intermediate split batch; marks written images hostStale on execution.
+void rn_vk_render_batch_defer_readbacks(rn_vk_render_batch *batch);
 rn_vk_render_batch *rn_vk_render_batch_begin(rn_vk *vk);
 // Records one pass, or only its clears when there are no draws.
 // 0: success, 4: invalid buffer offset, 5: incompatible pipeline, 6: missing resource.

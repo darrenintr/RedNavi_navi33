@@ -78,6 +78,10 @@ static void dcnTests() {
     static_assert(!dc::kHardwareWritesEnabled, "P2 DCN cannot write hardware");
     assert(dc::frameAdvanced(0x00fffffeu, 0x00000002u));
     assert(!dc::frameAdvanced(400u, 400u));
+    assert(dc::vblankDelayNs((50u << 16) | 19u, 100, 20, 18, 20000000) == 500000);
+    assert(dc::vblankDelayNs(0, 100, 20, 18, 20000000) == 20000000);
+    assert(dc::vblankDelayNs(20u, 100, 20, 18, 20000000) == 0);
+    assert(dc::vblankDelayNs(100u << 16, 100, 20, 18, 20000000) == 0);
     FakeBar bar{};
     dc::Device d{};
     d.pciDevice = 0x7480u;

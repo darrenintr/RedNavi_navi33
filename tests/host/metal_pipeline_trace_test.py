@@ -23,11 +23,11 @@ def outcomes(stage):
     return [(int(event["result"]), int(event["depth"])) for event in events if event["stage"] == stage and event["path"] != "render_async"]
 
 
-assert outcomes("submit") == [(0, 1), (0, 2), (0, 1), (-2, 0), (0, 1)]
-assert outcomes("fence_wait") == [(0, 0), (0, 0), (2, 1), (0, 0)]
+assert outcomes("submit") == [(0, 1), (0, 2), (0, 1), (-2, 0), (0, 1), (0, 1)]
+assert outcomes("fence_wait") == [(0, 0), (0, 0), (2, 1), (0, 0), (0, 0)]
 assert outcomes("recovery_wait") == [(0, 0)]
-assert outcomes("retire") == [(3, -1), (2, -1), (0, -1)]
-assert len(outcomes("record")) == 3
+assert outcomes("retire") == [(3, -1), (2, -1), (0, -1), (0, -1)]
+assert len(outcomes("record")) == 4
 assert [int(e["bytes"]) for e in events if e["stage"] == "readback_encode"] == [28] * 3
 assert [(int(e["ns"]), int(e["bytes"])) for e in events if e["stage"] == "readback_gpu_sample"] == [(125, 28)] * 2
 async_events = [e for e in events if e["path"] == "render_async"]
