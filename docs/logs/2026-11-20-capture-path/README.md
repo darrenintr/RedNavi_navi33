@@ -231,6 +231,24 @@ That leaves one road, and it is the one that needs a restart of the machine:
 of the family, the display pipe of CoreDisplay runs, and the virtual framebuffer is filled again. The display may
 stay black if the family does not present, and the way back is a second boot with the default.
 
+## The experiment is ready to run
+
+The configuration of OpenCore is on the stick at `/Volumes/HACKINTOSH/EFI/OC/config.plist`, and it can be written
+without administrator privilege. `tools/rn_accel2_submit.sh` puts the argument in and takes it away again, and it
+keeps a copy of the configuration beside it before every change:
+
+```sh
+sh tools/rn_accel2_submit.sh show      # print the arguments of the accelerator, change nothing
+sh tools/rn_accel2_submit.sh 2         # write rednavi_accel2_submit=2
+sh tools/rn_accel2_submit.sh default   # take the argument away again
+```
+
+The argument is not set today, so the family drives the transaction (`rednavi_accel2_submit=1`).
+
+One warning about the restart of the machine: on 2026-11-20 at 20:57 a `shutdown -r now` on this machine with the
+desktop of the card up did not finish, and the machine had to be restarted by hand
+(`shutdown_stall_2026-11-20-205706_DarrendeMac-Pro.shutdownStall`, `Previous shutdown cause: 5`). The restart of
+the experiment is therefore better done by hand from the menu, not by that command.
 ## What is not settled
 
 - Which CoreDisplay object the capture reads exactly: the front buffer of the online display or the virtual
