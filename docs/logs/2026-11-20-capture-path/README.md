@@ -166,6 +166,48 @@ present that would update it never happens.** The driver presents its own slot t
 letting the display pipe of CoreDisplay run, and the surface the still capture reads stays with the picture of the
 first frame.
 
+## The same after a restart of the machine and the new plug-in (2026-11-21, 07:55)
+
+The machine rebooted at 07:51 and the window server came back as pid 906 with the plug-in 0.0.23. The measurements
+of the three paths:
+
+| Path | Result |
+| --- | --- |
+| the still capture | mean luma 104.1, histogram 0,0,0,0,2,45,27,12,5,2,1,1,0,0,0,0: the same picture as on 2026-11-20, byte for byte |
+| the scanout slots 1 and 2 | the live desktop (the picture of 07:54, the light theme of the application, the Dock, the whole menu bar); the two slots differ by 0.9 code values |
+| the scanout slot 0 (the front buffer of the card) | not the source of the capture (54.8 code values, 98.0 % of the pixels) |
+
+Against the frame of the recording of the previous evening, the still capture is 38.4 code values and 87.5 % of the
+pixels away. So the new plug-in changes nothing here, as expected: it is not the buffer of the plug-in that the
+capture reads.
+
+The display is healthy: 30.2 flips a second, the window server at 80 per cent of a core, and the log of the plug-in
+is gone (the file of the window server no longer exists, the log of the login session is 52 KB).
+
+## What the still capture reads, in one paragraph
+
+The recording reads the picture that the window server composes, and it is correct. The still capture reads the
+virtual framebuffer that CoreDisplay builds for the capture (the log of the window server says
+CGXConstructVirtualFramebuffer, and docs/M6_DISPLAY_ACCEL.md names the same path). CoreDisplay fills that
+virtual framebuffer with its display pipe, and the display pipe of this card does not run: the driver presents its
+own slot to the display engine instead, and the fallback of the pipe says it has no surface ("Can't run fallback
+without surface", the moment the display comes up). The virtual framebuffer therefore keeps the picture of the
+first frame, which is why the capture is the same picture after a restart of the machine and after a restart of the
+window server.
+
+## The two experiments that are left
+
+1. **The gate away** (tools/rn_capture_ab.sh copy): the plug-in does not take the display over, the accelerator
+   copies the composed picture into the front buffer of the card with the CPU, and the display engine scans that
+   buffer. If the still capture follows, it reads the front buffer, and the fix is to keep that buffer up to date.
+   The picture is copied by the CPU, so the frame rate goes down while the experiment runs.
+2. **The family presents** (rednavi_accel2_submit=2 at the next boot): the transaction goes to the display
+   machine of the family, the display pipe of CoreDisplay runs, and the virtual framebuffer is filled again. This
+   one needs a restart of the machine, and the display may stay black if the family does not present.
+
+Both are left until the trials of the other sessions are done: the first one slows the desktop down, and the
+second one restarts the machine.
+
 ## What is not settled
 
 - Which CoreDisplay object the capture reads exactly: the front buffer of the online display or the virtual
@@ -210,6 +252,6 @@ swiftc -O tools/rn_capture_probe.swift -o build/rn_capture_probe
 ```
 
 The scanout slots come from `tools/rn_scanout_dump.c`, the pattern that says which buffer the capture
-reads comes from `tools/rn_surface_tag.c`, and the frame of a recording comes from `tools/rn_video_frame.swift`;
+reads comes from `tools/rn_surface_tag.c`, and the frame of a recording comes from `tools/rn_video_frame.swift`, and the two states of the machine come from `tools/rn_capture_ab.sh`;
 the program needs the permission to record the screen, and the ScreenCaptureKit part of the report needs it to be
 given to the tool itself.
