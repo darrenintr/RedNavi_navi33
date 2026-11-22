@@ -32,8 +32,11 @@ typedef int (*translate_fc_fn)(unsigned, const void *, size_t, const char *, con
 static translate_fc_fn g_translate_fc;
 typedef int (*translate_tg_fn)(unsigned, const void *, size_t, const char *, const rn_air_const *, unsigned, const rn_air_tg *, unsigned, rn_air_kernel_info *, uint32_t **, size_t *, char *, size_t);
 static translate_tg_fn g_translate_tg;
+typedef int (*translate_rp_fn)(unsigned, const void *, size_t, const char *, const rn_air_const *, unsigned, const rn_air_tg *, unsigned, const rn_air_render_state *, rn_air_kernel_info *, uint32_t **, size_t *, char *, size_t);
+static translate_rp_fn g_translate_rp;
 static free_fn g_free;
 static char g_ll_dir[1200];
+static int g_native_translator;
 
 static int tools_ok(const char *dir);
 static const char *cache_dir(void);
@@ -51,9 +54,15 @@ static const char *air_dir(const char *dir) {
     return dir ? dir : rn_vk_dir();
 }
 
-// This upstream build has a 64-slot result but exports the same symbols as older builds.
-// The UUID survives code signing, so an old bundle or a directory override fails before any call.
-static int translator_matches_abi(void *translate) {
+// The native translator (rn-air2spirv on metal2vulkan 0.2.0) exports rn_air_abi_version and reads the AIR bitcode
+// itself, so it is recognised by that symbol whatever its Mach-O UUID is. The older upstream build has a 64-slot
+// result but exports the same symbols as older builds and no version symbol; its UUID survives code signing, so an
+// old bundle or a directory override fails before any call.
+static int translator_matches_abi(void *lib, void *translate) {
+    g_native_translator = 0;
+    typedef int (*abi_fn)(void);
+    abi_fn abi = (abi_fn)dlsym(lib, "rn_air_abi_version");
+    if (abi && abi() == 2) { g_native_translator = 1; return 1; }
     static const uint8_t uuid[] = {
         0xe0, 0x68, 0xf0, 0xce, 0x3e, 0x5e, 0x36, 0x93, 0xa6, 0x59, 0x07, 0x97, 0xbc, 0x1a, 0x64, 0xef,
     };
@@ -79,8 +88,9 @@ static int load_translator(const char *dir, char *err, size_t errlen) {
     const int cache_only = cache_only_process();
     char path[1024];
     snprintf(path, sizeof(path), "%s/librn_air2spirv.dylib", dir);
-    // The translator runs llvm-dis and spirv-val from DIR; they find their libraries (libLLVM, libSPIRV-Tools) there only through the library path, which a child process takes from the
-    // environment (inside a process that did not start with it, such as WindowServer, it is only for the children).
+    // The upstream translator ran llvm-dis and spirv-val from DIR; it finds their libraries (libLLVM, libSPIRV-Tools) there only through the library path, which a child
+    // process takes from the environment (inside a process that did not start with it, such as WindowServer, it is only for the children). The native translator runs no
+    // external tool, so for it this is only a place optional validation tools may live.
     if (!cache_only) {
         const char *old = getenv("DYLD_LIBRARY_PATH");
         char lp[2048];
@@ -91,7 +101,7 @@ static int load_translator(const char *dir, char *err, size_t errlen) {
     if (!lib) { snprintf(err, errlen, "no AIR translator: %s", dlerror()); return 1; }
     void *translate = dlsym(lib, "rn_air_translate_stage");
     free_fn release = (free_fn)dlsym(lib, "rn_air_free");
-    if (!translate || !release || !translator_matches_abi(translate)) {
+    if (!translate || !release || !translator_matches_abi(lib, translate)) {
         snprintf(err, errlen, "%.150s does not match the 64-slot AIR translator ABI", path);
         dlclose(lib);
         return 1;
@@ -104,7 +114,8 @@ static int load_translator(const char *dir, char *err, size_t errlen) {
         }
         setenv("RN_AIR_CACHE_ONLY", "1", 1);
         setenv("METAL2VULKAN_NO_VALIDATE", "1", 1);
-    } else {
+    } else if (!g_native_translator) {
+        // Only the upstream translator runs llvm-dis and spirv-val; the native one parses the bitcode itself.
         static const char *const tools[][2] = {{"METAL2VULKAN_LLVM_DIS", "llvm-dis"}, {"METAL2VULKAN_SPIRV_VAL", "spirv-val"}};
         for (unsigned i = 0; i < 2; i++) {
             char tp[1024];
@@ -134,6 +145,7 @@ static int load_translator(const char *dir, char *err, size_t errlen) {
     }
     g_translate_fc = (translate_fc_fn)dlsym(lib, "rn_air_translate_stage_fc");
     g_translate_tg = (translate_tg_fn)dlsym(lib, "rn_air_translate_stage_tg");
+    g_translate_rp = (translate_rp_fn)dlsym(lib, "rn_air_translate_stage_rp");
     g_free = release;
     g_translate = (translate_stage_fn)translate;
     return 0;
@@ -201,7 +213,8 @@ static void log_compositor_specialization(const char *entry, const rn_air_const 
 typedef struct { uint32_t magic; uint32_t info_size; uint64_t spirv_bytes; uint64_t key; } rn_cache_head;
 
 // The shared cache of the translations. The window server is the process that needs it the most, and it runs as _windowserver: its home is /var/empty, which it cannot write, and its
-// sandbox lets it exec only loginwindow and LockScreen, so it can never run llvm-dis. The translations are therefore made by another process and read from here.
+// sandbox lets it exec only loginwindow and LockScreen, so the upstream translator could never run llvm-dis there. The native translator parses the bitcode itself, but the prepared-text
+// gate still applies: WindowServer only runs the specializations another process translated and cached. The translations are therefore made by another process and read from here.
 static const char *cache_dir(void) {
     static char dir[1024];
     static int state;                              // 0 not tried, 1 usable, -1 not
@@ -299,7 +312,7 @@ static uint64_t translator_stamp(const char *dir) {
     return h ? h : 1;
 }
 
-static uint64_t cache_key(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs) {
+static uint64_t cache_key(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs, const rn_air_render_state *rs) {
     pthread_mutex_lock(&g_stamp_mu);
     if (!lib_stamp) lib_stamp = translator_stamp(dir);
     const uint64_t stamp = lib_stamp;
@@ -322,6 +335,20 @@ static uint64_t cache_key(const char *dir, int stage, const void *bitcode, size_
     for (unsigned i = 0; i < ntgs; i++) {
         h = rn_air_hash(h, &tgs[i].index, sizeof(uint32_t));
         h = rn_air_hash(h, &tgs[i].bytes, sizeof(uint32_t));
+    }
+    // The render state is in the key: the module a fragment function lowers to depends on the
+    // attachments and the sample count it compiles for, so two pipelines of one function are two modules.
+    if (rs) {
+        h = rn_air_hash(h, &rs->nattachments, sizeof(rs->nattachments));
+        h = rn_air_hash(h, &rs->depth_or_stencil, sizeof(rs->depth_or_stencil));
+        h = rn_air_hash(h, &rs->alpha_to_coverage, sizeof(rs->alpha_to_coverage));
+        h = rn_air_hash(h, &rs->raster_sample_count, sizeof(rs->raster_sample_count));
+        h = rn_air_hash(h, &rs->rasterization_enabled, sizeof(rs->rasterization_enabled));
+        h = rn_air_hash(h, &rs->max_call_stack_depth, sizeof(rs->max_call_stack_depth));
+        h = rn_air_hash(h, &rs->texture_write_rounding, sizeof(rs->texture_write_rounding));
+        const uint32_t na = rs->nattachments < 8 ? rs->nattachments : 8;
+        for (uint32_t i = 0; i < na && rs->attachments; i++)
+            h = rn_air_hash(h, &rs->attachments[i], sizeof(rs->attachments[i]));
     }
     return h;
 }
@@ -463,10 +490,11 @@ static void cache_store(const char *cdir, uint64_t key, const rn_air_kernel_info
     if (ok) rename(tmp, path); else unlink(tmp);
 }
 
-// Whether the translator can work in this process. The translator runs llvm-dis and spirv-val as child processes, and the sandbox of the window server forbids
-// that: its profile (System/Library/Sandbox/Profiles/com.apple.WindowServer.sb) allows process-fork but process-exec only for loginwindow and LockScreen. A process that
-// cannot translate anything must not get a device: a device whose every pipeline fails draws nothing, which is a black screen instead of the software path. The tools are
-// tried once here, in a child, and the answer is kept. A process that cannot run them may still use the translations of the shared cache, when the cache says it is complete.
+// Whether the translator can work in this process. The upstream translator runs llvm-dis and spirv-val as child processes, and the sandbox of the window server forbids
+// that: its profile (System/Library/Sandbox/Profiles/com.apple.WindowServer.sb) allows process-fork but process-exec only for loginwindow and LockScreen. The native
+// translator parses the bitcode in-process and needs no exec at all. A process that cannot translate anything must not get a device: a device whose every pipeline fails
+// draws nothing, which is a black screen instead of the software path. For the upstream translator the tools are tried once here, in a child, and the answer is kept; a
+// process that cannot run them may still use the translations of the shared cache, when the cache says it is complete.
 // Check both tools before trusting the dylib's own validation path. A
 // sandboxed/cache-only process cannot exec either tool and is not probed.
 static int tool_runs(const char *dir, const char *setting, const char *name) {
@@ -509,7 +537,9 @@ int rn_air_available(const char *dir) {
         if (!dir) dir = rn_vk_dir();
         char err[200] = "";
         if (load(dir, err, sizeof(err)) == 0) {
-            if (tools_ok(dir)) state = 1;
+            // The native translator parses the bitcode in-process and needs no child tools, not even in a
+            // sandbox that forbids exec; the upstream one does, or the prepared text cache.
+            if (g_native_translator || tools_ok(dir)) state = 1;
             else {
                 // The tools cannot be run in this process (the sandbox of the window server allows process-exec only for loginwindow and LockScreen). The translator then cannot have
                 // a verdict on the modules it makes, and refusing them would refuse every shader of the compositor: the validator is turned off and the Vulkan driver that runs the
@@ -530,11 +560,12 @@ int rn_air_translate_stage(const char *dir, int stage, const void *bitcode, size
     return rn_air_translate_stage_fc(dir, stage, bitcode, bytes, entry, NULL, 0, info, spirv, spirv_bytes, err, errlen);
 }
 
-static int translate_stage_tg(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen, int offline_staging) {
+static int translate_stage_tg(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs, const rn_air_render_state *rs, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen, int offline_staging) {
     if (load(dir, err, errlen)) return 1;
     if (nconsts && !g_translate_fc) { snprintf(err, errlen, "the AIR translator library has no rn_air_translate_stage_fc (function constants)"); return 1; }
     if (ntgs && !tgs) { snprintf(err, errlen, "missing threadgroup memory length array"); return 1; }
     if (ntgs && !g_translate_tg) { snprintf(err, errlen, "the AIR translator library has no rn_air_translate_stage_tg (threadgroup memory)"); return 1; }
+    if (rs && !g_translate_rp) { snprintf(err, errlen, "the AIR translator library has no rn_air_translate_stage_rp (render state)"); return 1; }
     // The constants are recorded before the cache is looked at: a specialization that comes from the cache is
     // a specialization that is used, and the ones the cache was filled with are the ones that matter.
     log_compositor_specialization(entry, consts, nconsts);
@@ -542,7 +573,7 @@ static int translate_stage_tg(const char *dir, int stage, const void *bitcode, s
     const int use_memory_cache = !getenv("RN_AIR_NO_CACHE") && !getenv("RN_AIR_NO_MEMORY_CACHE");
     uint64_t key = 0;
     if (use_memory_cache || cdir) {
-        key = cache_key(dir, stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs);
+        key = cache_key(dir, stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, rs);
         if (use_memory_cache && memory_cache_load(key, info, spirv, spirv_bytes)) return 0;
         if (cdir && cache_load(cdir, key, info, spirv, spirv_bytes)) {
             if (use_memory_cache) memory_cache_store(key, info, *spirv, *spirv_bytes);
@@ -563,9 +594,10 @@ static int translate_stage_tg(const char *dir, int stage, const void *bitcode, s
         if (flight) pthread_mutex_unlock(flight);
         return 1;
     }
-    int rc = ntgs ? g_translate_tg((unsigned)stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, info, spirv, spirv_bytes, err, errlen)
-                  : nconsts ? g_translate_fc((unsigned)stage, bitcode, bytes, entry, consts, nconsts, info, spirv, spirv_bytes, err, errlen)
-                            : g_translate((unsigned)stage, bitcode, bytes, entry, info, spirv, spirv_bytes, err, errlen);
+    int rc = rs ? g_translate_rp((unsigned)stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, rs, info, spirv, spirv_bytes, err, errlen)
+                : ntgs ? g_translate_tg((unsigned)stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, info, spirv, spirv_bytes, err, errlen)
+                : nconsts ? g_translate_fc((unsigned)stage, bitcode, bytes, entry, consts, nconsts, info, spirv, spirv_bytes, err, errlen)
+                          : g_translate((unsigned)stage, bitcode, bytes, entry, info, spirv, spirv_bytes, err, errlen);
     if (!rc && info->binding_count > RN_AIR_MAX_BINDINGS) {
         snprintf(err, errlen, "%s reports %u AIR bindings (capacity %u)", entry, info->binding_count, RN_AIR_MAX_BINDINGS);
         g_free(*spirv, *spirv_bytes);
@@ -582,15 +614,19 @@ static int translate_stage_tg(const char *dir, int stage, const void *bitcode, s
 }
 
 int rn_air_translate_stage_tg(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
-    return translate_stage_tg(dir, stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, info, spirv, spirv_bytes, err, errlen, 0);
+    return translate_stage_tg(dir, stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, NULL, info, spirv, spirv_bytes, err, errlen, 0);
 }
 
 int rn_air_translate_stage_fc(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
-    return translate_stage_tg(dir, stage, bitcode, bytes, entry, consts, nconsts, NULL, 0, info, spirv, spirv_bytes, err, errlen, 0);
+    return translate_stage_tg(dir, stage, bitcode, bytes, entry, consts, nconsts, NULL, 0, NULL, info, spirv, spirv_bytes, err, errlen, 0);
+}
+
+int rn_air_translate_stage_rp(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs, const rn_air_render_state *rs, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
+    return translate_stage_tg(dir, stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, rs, info, spirv, spirv_bytes, err, errlen, 0);
 }
 
 int rn_air_stage_for_prewarm(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
-    return translate_stage_tg(dir, stage, bitcode, bytes, entry, consts, nconsts, NULL, 0, info, spirv, spirv_bytes, err, errlen, 1);
+    return translate_stage_tg(dir, stage, bitcode, bytes, entry, consts, nconsts, NULL, 0, NULL, info, spirv, spirv_bytes, err, errlen, 1);
 }
 
 int rn_air_translate(const char *dir, const void *bitcode, size_t bytes, const char *entry, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {

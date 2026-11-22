@@ -14,8 +14,9 @@
 // in push constants (info.dispatch_push_bytes at offset 0): the app's grid is split into regions of whole threadgroups and one smaller threadgroup per edge (rn_vk_dispatch_threads). Textures (sampled or storage images) and samplers set by the app are listed in the same array with their kind;
 // the Metal index spaces of buffers, textures and samplers are separate. A storage image has no format in the module (it is read and written without one). Multisampled textures and other resources are refused with an error, for now.
 //
-// The tools the translator runs: llvm-dis (bitcode to LLVM IR) and spirv-val. rn_air_translate points METAL2VULKAN_LLVM_DIS and METAL2VULKAN_SPIRV_VAL at copies in the
-// library's directory when there are some, and otherwise leaves the environment and PATH alone.
+// The native translator (rn-air2spirv on metal2vulkan) reads the AIR bitcode in-process and runs no external tool. The older upstream build ran llvm-dis and spirv-val as
+// child processes; rn_air_translate points METAL2VULKAN_LLVM_DIS and METAL2VULKAN_SPIRV_VAL at copies in the library's directory when there are some, and otherwise leaves
+// the environment and PATH alone.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -71,6 +72,31 @@ int rn_air_translate_stage_fc(const char *dir, int stage, const void *bitcode, s
 // A dynamic [[threadgroup(index)]] byte length requested via setThreadgroupMemoryLength:atIndex:.
 typedef struct { uint32_t index; uint32_t bytes; } rn_air_tg;
 int rn_air_translate_stage_tg(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen);
+// The state of one color attachment of the render pipeline (rn_air_translate_stage_rp): Metal's own enum values, MTLPixelFormatInvalid for an attachment the
+// descriptor leaves unset.
+typedef struct {
+    uint32_t pixel_format;       // MTLPixelFormat
+    uint32_t blending_enabled;   // the attachment's blending state is enabled
+    uint32_t write_mask;         // MTLColorWriteMask
+    uint32_t src_rgb, dst_rgb, src_a, dst_a;   // MTLBlendFactor
+    uint32_t op_rgb, op_a;                     // MTLBlendOperation
+} rn_air_attachment;
+// The render pipeline state a vertex or fragment function compiles under: the color attachments by index, whether a depth or stencil attachment is bound, alpha to
+// coverage, the raster sample count, whether rasterization is enabled, the fragment call depth, and the texture write rounding mode (MTLTextureWriteRoundingMode).
+typedef struct {
+    const rn_air_attachment *attachments;
+    uint32_t nattachments;
+    uint32_t depth_or_stencil;
+    uint32_t alpha_to_coverage;
+    uint32_t raster_sample_count;
+    uint32_t rasterization_enabled;
+    uint32_t max_call_stack_depth;
+    uint32_t texture_write_rounding;
+} rn_air_render_state;
+// rn_air_translate_stage_tg for a vertex or fragment function of a render pipeline: `rs` states the pipeline's color attachments, depth/stencil presence, alpha
+// to coverage, sample count and call depth, which the fragment's lowering (colour writes, framebuffer fetch, multisampled forms) is decided by. A NULL `rs` is
+// rn_air_translate_stage_tg. A translator library without rn_air_translate_stage_rp fails here when rs is not NULL.
+int rn_air_translate_stage_rp(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs, const rn_air_render_state *rs, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen);
 // Offline prewarm only. RN_AIR_CACHE_DIR must point to a private staging
 // directory. The caller validates the module before publishing that entry.
 int rn_air_stage_for_prewarm(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen);
