@@ -24,6 +24,7 @@
 #include <ImageIO/ImageIO.h>                    // RN_DUMP_PASSES
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <fcntl.h>
 #include <stdatomic.h>
 #include <unistd.h>
@@ -55,6 +56,21 @@ static BOOL rn_gate(void) {
 #endif
         struct stat st;
         if (stat("/Users/Shared/rednavi-off", &st) == 0) { on = NO; return; }
+        // rednavi_mtl_gate in the boot arguments: =0 refuses every process, =1 lets every process in, sandboxed or not.
+        // kern.bootargs is a sysctl, so it can be read where /Users/Shared cannot (the sandbox of a GPU process, for
+        // example, denies the file and not the sysctl). It is the switch for clients that can never read the file.
+        {
+            static char args[8192];
+            size_t argslen = sizeof(args);
+            if (sysctlbyname("kern.bootargs", args, &argslen, NULL, 0) == 0) {
+                const char *p = strstr(args, "rednavi_mtl_gate=");
+                if (p) {
+                    p += strlen("rednavi_mtl_gate=");
+                    if (*p == '0') { on = NO; return; }
+                    if (*p == '1') { on = YES; return; }
+                }
+            }
+        }
         if (getenv("RN_METAL_COMPUTE") != NULL) { on = YES; return; }
         // rednavi-on empty: every process; with lines in it: only the processes with these names (one per line), so a test can start with WindowServer alone
         FILE *f = fopen("/Users/Shared/rednavi-on", "r");
@@ -196,7 +212,7 @@ static const RNEnvFlags *rn_env_flags(void) {
         flags.logRewrite = getenv("RN_LOG_REWRITE") != NULL;
         flags.disableAssetReuse = getenv("RN_DISABLE_ASSET_REUSE") != NULL;
         v = getenv("RN_MTL_SURFACE_DAMAGE");
-        flags.surfaceDamage = !v || strcmp(v, "0") != 0;
+        flags.surfaceDamage = v && strcmp(v, "1") == 0;
         flags.disableRenderBatch = getenv("RN_VK_DISABLE_RENDER_BATCH") != NULL;
         flags.serialSurfaceCopy = getenv("RN_VK_SERIAL_SURFACE_COPY") != NULL;
         flags.eagerSurfaceAlloc = getenv("RN_VK_EAGER_SURFACE_ALLOCATION") != NULL;
