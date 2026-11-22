@@ -119,6 +119,31 @@ int main() {
     assert(grown.range[0].offset == 0x007ea000ull);
     assert(grown.range[0].bytes == 0x0fdfe000ull - 0x007ea000ull);
 
+    // The hardware cursor image is an owner of the window when it was measured (kRNCursorVramOff of the
+    // probe: 0x0A200000, 64 KiB): it splits the first gap and is never handed out. With cursorBytes == 0
+    // it is not an owner at all.
+    Input withCursor = measured();
+    withCursor.cursorOffset = 0x0A200000ull;
+    withCursor.cursorBytes = 0x10000ull;
+    const Report split = inspect(withCursor);
+    assert(split.error == Error::Ok);
+    assert(split.count == 3);
+    assert(split.range[0].offset == 0x007ea000ull);
+    assert(split.range[0].bytes == 0x0A200000ull - 0x007ea000ull);
+    assert(split.range[1].offset == 0x0A210000ull);
+    assert(split.range[1].bytes == 0x0d100000ull - 0x0A210000ull);
+    assert(split.range[2].offset == plan.range[1].offset);
+    assert(split.range[2].bytes == plan.range[1].bytes);
+    const Range cursor{0x0A200000ull, 0x10000ull};
+    for (uint32_t i = 0; i < split.count; i++) assert(!overlaps(split.range[i], cursor));
+
+    Input noCursor = measured();
+    noCursor.cursorOffset = 0x0A200000ull;
+    const Report samePlan = inspect(noCursor);
+    assert(samePlan.count == plan.count);
+    assert(samePlan.range[0].offset == plan.range[0].offset);
+    assert(samePlan.range[0].bytes == plan.range[0].bytes);
+
     std::printf("navi33_visible_pool: ok\n");
     return 0;
 }

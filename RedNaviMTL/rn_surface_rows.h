@@ -22,6 +22,17 @@ static inline int rn_surface_writeback_compare(const uint8_t *dst, size_t dst_pi
         memcmp(dst + last * dst_pitch, src + last * src_pitch, row) == 0;
 }
 
+// Every step-th row is compared (phase picks the residue class this check covers) and the first
+// difference ends it. step 0 compares every row. Returns 1 when all sampled rows are equal.
+#define RN_CLIENT_SAMPLE_STEP 4u
+static inline int rn_rows_sample_equal(const uint8_t *dst, size_t dst_pitch, const uint8_t *src,
+                                       size_t src_pitch, size_t row, size_t rows, unsigned step, unsigned phase) {
+    if (!step) step = 1;
+    for (size_t y = phase % step; y < rows; y += step)
+        if (memcmp(dst + y * dst_pitch, src + y * src_pitch, row) != 0) return 0;
+    return 1;
+}
+
 // A packed span is compared/copied as a unit. For padded images each row
 // is independent. The return value counts the bytes actually copied.
 static inline size_t rn_copy_texture_rows(uint8_t *dst, size_t dst_pitch, const uint8_t *src,

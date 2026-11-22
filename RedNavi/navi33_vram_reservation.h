@@ -15,7 +15,7 @@
 namespace rn_navi33 { namespace vram_reservation {
 
 constexpr uint64_t kPage = 4096ull;
-constexpr uint64_t kPageTableBytes = 1ull << 20;
+constexpr uint64_t kPageTableBytes = vram_ledger::kPageTableBytes;
 constexpr uint64_t kVmTreeBytes = vram_ledger::kVmTreeBytes;
 constexpr uint64_t kAuxBytes = kPage;
 constexpr bool kMayWriteVram = false;

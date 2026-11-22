@@ -285,6 +285,133 @@ static void test_swizzle_and_encoder_fixes(void) {
     assert(rn_collect_compute_bindings(&kinfo, vbinds, vsds, vmi, vkind, &ndesc, &tgMask) != nil);
 }
 
+static void test_tier1_metal_features(void) {
+    // 1. Expanded MTLPixelFormat mapping (Snorm, Int/Uint, packed, HDR, sRGB, BC1-BC7, X32_Stencil8).
+    const MTLPixelFormat formats[] = {
+        MTLPixelFormatR8Snorm, MTLPixelFormatRG8Snorm, MTLPixelFormatRGBA8Snorm,
+        MTLPixelFormatR16Snorm, MTLPixelFormatRG16Snorm, MTLPixelFormatRGBA16Snorm,
+        MTLPixelFormatR8Unorm_sRGB, MTLPixelFormatRG8Unorm_sRGB,
+        MTLPixelFormatR8Uint, MTLPixelFormatR8Sint, MTLPixelFormatRG8Uint, MTLPixelFormatRG8Sint,
+        MTLPixelFormatRGBA8Sint, MTLPixelFormatR16Uint, MTLPixelFormatR16Sint,
+        MTLPixelFormatRG16Uint, MTLPixelFormatRG16Sint, MTLPixelFormatRGBA16Uint, MTLPixelFormatRGBA16Sint,
+        MTLPixelFormatRG32Uint, MTLPixelFormatRG32Sint, MTLPixelFormatRGBA32Uint, MTLPixelFormatRGBA32Sint,
+        MTLPixelFormatRGB10A2Uint, MTLPixelFormatB5G6R5Unorm, MTLPixelFormatA1BGR5Unorm,
+        MTLPixelFormatABGR4Unorm, MTLPixelFormatBGR5A1Unorm, MTLPixelFormatRG11B10Float, MTLPixelFormatRGB9E5Float,
+        MTLPixelFormatBC1_RGBA, MTLPixelFormatBC1_RGBA_sRGB, MTLPixelFormatBC2_RGBA, MTLPixelFormatBC2_RGBA_sRGB,
+        MTLPixelFormatBC3_RGBA, MTLPixelFormatBC3_RGBA_sRGB, MTLPixelFormatBC4_RUnorm, MTLPixelFormatBC4_RSnorm,
+        MTLPixelFormatBC5_RGUnorm, MTLPixelFormatBC5_RGSnorm, MTLPixelFormatBC6H_RGBFloat, MTLPixelFormatBC6H_RGBUfloat,
+        MTLPixelFormatBC7_RGBAUnorm, MTLPixelFormatBC7_RGBAUnorm_sRGB, MTLPixelFormatX32_Stencil8
+    };
+    for (unsigned i = 0; i < sizeof(formats) / sizeof(formats[0]); i++) {
+        const int vkFmt = rn_vk_format_of(formats[i]);
+        assert(vkFmt != 0 && rn_vk_format_texel_bytes(vkFmt) > 0 && rn_vk_format_block_dim(vkFmt) > 0);
+    }
+
+    // 2. SPIR-V vertex integer input location detection + vertex format mapping.
+    // Loc 0: Input vec4 float; Loc 1: Input uvec4 uint; Loc 2: Input ivec2 int; Loc 3: Input scalar uint.
+    const uint32_t vsSpv[] = {
+        0x07230203u, 0x00010000u, 0u, 20u, 0u,
+        (4u << 16) | 71u, 11u, 30u, 0u, // Location 0
+        (4u << 16) | 71u, 12u, 30u, 1u, // Location 1
+        (4u << 16) | 71u, 13u, 30u, 2u, // Location 2
+        (4u << 16) | 71u, 14u, 30u, 3u, // Location 3
+        (3u << 16) | 22u, 1u, 32u,      // %1 = float
+        (4u << 16) | 21u, 2u, 32u, 0u,  // %2 = uint
+        (4u << 16) | 21u, 3u, 32u, 1u,  // %3 = int
+        (4u << 16) | 23u, 4u, 1u, 4u,   // %4 = vec4 float
+        (4u << 16) | 23u, 5u, 2u, 4u,   // %5 = uvec4
+        (4u << 16) | 23u, 6u, 3u, 2u,   // %6 = ivec2
+        (4u << 16) | 32u, 7u, 1u, 4u,   // %7 = ptr Input vec4
+        (4u << 16) | 32u, 8u, 1u, 5u,   // %8 = ptr Input uvec4
+        (4u << 16) | 32u, 9u, 1u, 6u,   // %9 = ptr Input ivec2
+        (4u << 16) | 32u, 10u, 1u, 2u,  // %10 = ptr Input uint
+        (4u << 16) | 59u, 7u, 11u, 1u,  // var loc 0
+        (4u << 16) | 59u, 8u, 12u, 1u,  // var loc 1
+        (4u << 16) | 59u, 9u, 13u, 1u,  // var loc 2
+        (4u << 16) | 59u, 10u, 14u, 1u  // var loc 3
+    };
+    const uint32_t intMask = rn_air_spirv_vertex_int_locations(vsSpv, sizeof(vsSpv));
+    assert(intMask == ((1u << 1) | (1u << 2) | (1u << 3)));
+    assert(rn_vk_vertex_format(MTLVertexFormatUChar4, 0) == 39);
+    assert(rn_vk_vertex_format(MTLVertexFormatUChar4, 1) == 41);
+    assert(rn_vk_vertex_format(MTLVertexFormatShort2, 0) == 80);
+    assert(rn_vk_vertex_format(MTLVertexFormatShort2, 1) == 82);
+    assert(rn_vk_vertex_format(MTLVertexFormatUShort, 1) == 74);
+    assert(rn_vk_vertex_format(MTLVertexFormatInt1010102Normalized, 0) == 65);
+    assert(rn_vk_vertex_format(MTLVertexFormatUInt1010102Normalized, 0) == 64);
+
+    // 3. SPIR-V OpName extraction + pipeline reflection (standard Metal and GLCoreIR naming).
+    // "my_ubo\0\0" -> 0x755f796d, 0x00006f62 (little endian)
+    const uint32_t reflSpv[] = {
+        0x07230203u, 0x00010000u, 0u, 10u, 0u,
+        (4u << 16) | 5u, 4u, 0x755f796du, 0x00006f62u, // OpName %4 "my_ubo"
+        (4u << 16) | 71u, 4u, 34u, 0u, // DescriptorSet 0
+        (4u << 16) | 71u, 4u, 33u, 0u, // Binding 0
+        (4u << 16) | 59u, 3u, 4u, 12u  // OpVariable StorageBuffer %4
+    };
+    char spvName[64] = "";
+    assert(rn_air_spirv_binding_name(reflSpv, sizeof(reflSpv), 0, 0, spvName, sizeof(spvName)) == 1);
+    assert(strcmp(spvName, "my_ubo") == 0);
+    rn_air_kernel_info rinfo;
+    memset(&rinfo, 0, sizeof(rinfo));
+    rinfo.binding_count = 4;
+    rinfo.bindings[0] = (rn_air_binding){.metal_index = 0, .binding = 0, .writable = 0, .kind = RN_AIR_BUFFER};
+    rinfo.bindings[1] = (rn_air_binding){.metal_index = 18, .binding = 18, .writable = 0, .kind = RN_AIR_BUFFER};
+    rinfo.bindings[2] = (rn_air_binding){.metal_index = 2, .binding = 34, .writable = 0, .kind = RN_AIR_TEXTURE, .dim = 1};
+    rinfo.bindings[3] = (rn_air_binding){.metal_index = 1, .binding = 161, .writable = 0, .kind = RN_AIR_SAMPLER};
+
+    NSArray<RedNaviMTLBinding *> *mtlBindings = rn_build_reflection_bindings(0, NO, &rinfo, reflSpv, sizeof(reflSpv));
+    assert(mtlBindings.count == 4);
+    assert([mtlBindings[0] isKindOfClass:[MTLArgument class]] && [mtlBindings[0] conformsToProtocol:@protocol(MTLBinding)]);
+    assert([mtlBindings[0].name isEqualToString:@"my_ubo"] && mtlBindings[0].index == 0);
+    assert([mtlBindings[2].name isEqualToString:@"vs_tex_2"] && mtlBindings[2].textureType == MTLTextureType2D);
+    assert([mtlBindings[3].name isEqualToString:@"vs_smp_1"] && mtlBindings[3].index == 1);
+
+    NSArray<RedNaviMTLBinding *> *glBindings = rn_build_reflection_bindings(0, YES, &rinfo, reflSpv, sizeof(reflSpv));
+    assert(glBindings.count == 4);
+    assert([glBindings[0].name isEqualToString:@"vs_uniform_buffer"]);
+    assert([glBindings[1].name isEqualToString:@"vs_ubo_0"] && glBindings[1].index == 18);
+    assert([glBindings[2].name isEqualToString:@"vs_tex_2"]);
+    assert([glBindings[3].name isEqualToString:@"vs_smp_1"]);
+
+    RedNaviMTLRenderPipelineReflection *rr = [RedNaviMTLRenderPipelineReflection new];
+    rr->vertex_ = glBindings;
+    rr->fragment_ = @[];
+    assert([rr isKindOfClass:[MTLRenderPipelineReflection class]] && rr.vertexBindings.count == 4 && rr.vertexArguments.count == 4);
+    RedNaviMTLComputePipelineReflection *cr = [RedNaviMTLComputePipelineReflection new];
+    cr->bindings_ = mtlBindings;
+    assert([cr isKindOfClass:[MTLComputePipelineReflection class]] && cr.bindings.count == 4 && cr.arguments.count == 4);
+
+    // 4. Sparse color attachments in renderCommandEncoderWithDescriptor:.
+    RedNaviMTLCommandBuffer *cb = [[RedNaviMTLCommandBuffer alloc] initWithQueue:nil device:nil executionQueue:nil handlers:nil];
+    RedNaviMTLTexture *t2 = [RedNaviMTLTexture new];
+    t2->w = 16; t2->h = 16; t2->d = 1; t2->levels = 1; t2->samples = 1; t2->ttype = MTLTextureType2D; t2->pf = MTLPixelFormatRGBA8Unorm; t2->texel = 4; t2->blockDim = 1;
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[2].texture = (id<MTLTexture>)t2;
+    rpd.colorAttachments[2].loadAction = MTLLoadActionClear;
+    rpd.colorAttachments[2].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    assert(enc != nil);
+    [enc endEncoding];
+    RNRenderPass *recordedPass = cb->records.lastObject;
+    assert(recordedPass && recordedPass->nt == 3 && recordedPass->tex[0] == nil && recordedPass->tex[1] == nil && recordedPass->tex[2] == t2);
+
+    // 5. Encoder supports up to RN_MTL_MAX_TEXTURES (64) texture slots.
+    RedNaviMTLRenderCommandEncoder *re = [[RedNaviMTLRenderCommandEncoder alloc] initWithCommandBuffer:cb pass:recordedPass];
+    RedNaviMTLRenderPipelineState *pso = [RedNaviMTLRenderPipelineState new];
+    [re setRenderPipelineState:(id<MTLRenderPipelineState>)pso];
+    [re setFragmentTexture:(id<MTLTexture>)t2 atIndex:63];
+    [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    RNDraw *lastDraw = recordedPass->draws.lastObject;
+    assert(lastDraw && lastDraw->texs[1][63] == t2);
+
+    // 6. Block-compressed texture allocatedSize and client-texture rejection.
+    RedNaviMTLTexture *bcTex = [RedNaviMTLTexture new];
+    bcTex->w = 10; bcTex->h = 6; bcTex->d = 1; bcTex->texel = 16; bcTex->blockDim = 4;
+    assert(bcTex.allocatedSize == 3 * 2 * 16);
+    assert(!rn_client_texture_fits(bcTex, 0, 48, 96));
+}
+
 int main(void) {
     alarm(15);
     @autoreleasepool {
@@ -296,6 +423,7 @@ int main(void) {
         test_event_boundaries();
         test_iosurface_rows();
         test_swizzle_and_encoder_fixes();
+        test_tier1_metal_features();
         puts("Metal callbacks, frame conflicts, event boundaries, and 4K IOSurface damage: PASS");
     }
     return 0;

@@ -14,7 +14,7 @@
 namespace rn_navi33 { namespace vram_ledger {
 
 constexpr uint64_t kPage = 4096ull;
-constexpr uint64_t kPageTableBytes = 1ull << 20;
+constexpr uint64_t kPageTableBytes = 2ull << 20; // 1 GiB GART window (262,144 8-byte PTEs)
 // Shared table pool for user VMIDs. The 1 MiB pool ran out during desktop
 // texture and staging-buffer allocation at 1080p.
 constexpr uint64_t kVmTreeBytes = 4ull << 20;

@@ -50,8 +50,32 @@ void rn_vk_upload_release(rn_vk *vk, rn_vk_buffer *buffer);
 // The render batch and compute dispatcher synchronize staging before returning.
 typedef struct rn_vk_image rn_vk_image;
 typedef struct rn_vk_sampler rn_vk_sampler;
-enum { RN_VK_RGBA8 = 1, RN_VK_BGRA8, RN_VK_R8, RN_VK_RG8, RN_VK_R16F, RN_VK_RGBA16F, RN_VK_R32F, RN_VK_RG32F, RN_VK_RGBA32F, RN_VK_R32U, RN_VK_R32I, RN_VK_RGBA8U, RN_VK_RGBA8_SRGB, RN_VK_BGRA8_SRGB, RN_VK_RGB10A2, RN_VK_BGR10A2, RN_VK_RG16F, RN_VK_R16, RN_VK_RG16, RN_VK_RGBA16, RN_VK_A8, RN_VK_DEPTH16, RN_VK_DEPTH32, RN_VK_STENCIL8, RN_VK_DEPTH32_STENCIL8 };
-unsigned rn_vk_format_texel_bytes(int format);                      // 0: unknown format
+enum {
+    RN_VK_RGBA8 = 1, RN_VK_BGRA8, RN_VK_R8, RN_VK_RG8, RN_VK_R16F, RN_VK_RGBA16F,
+    RN_VK_R32F, RN_VK_RG32F, RN_VK_RGBA32F, RN_VK_R32U, RN_VK_R32I, RN_VK_RGBA8U,
+    RN_VK_RGBA8_SRGB, RN_VK_BGRA8_SRGB, RN_VK_RGB10A2, RN_VK_BGR10A2, RN_VK_RG16F,
+    RN_VK_R16, RN_VK_RG16, RN_VK_RGBA16, RN_VK_A8,
+    RN_VK_DEPTH16, RN_VK_DEPTH32, RN_VK_STENCIL8, RN_VK_DEPTH32_STENCIL8,
+    RN_VK_X32_STENCIL8,
+    RN_VK_R8_SNORM, RN_VK_RG8_SNORM, RN_VK_RGBA8_SNORM,
+    RN_VK_R16_SNORM, RN_VK_RG16_SNORM, RN_VK_RGBA16_SNORM,
+    RN_VK_R8_SRGB, RN_VK_RG8_SRGB,
+    RN_VK_R8U, RN_VK_R8I, RN_VK_RG8U, RN_VK_RG8I, RN_VK_RGBA8I,
+    RN_VK_R16U, RN_VK_R16I, RN_VK_RG16U, RN_VK_RG16I, RN_VK_RGBA16U, RN_VK_RGBA16I,
+    RN_VK_RG32U, RN_VK_RG32I, RN_VK_RGBA32U, RN_VK_RGBA32I, RN_VK_RGB10A2U,
+    RN_VK_B5G6R5, RN_VK_A1BGR5, RN_VK_ABGR4, RN_VK_BGR5A1,
+    RN_VK_RG11B10F, RN_VK_RGB9E5F,
+    RN_VK_BC1_RGBA, RN_VK_BC1_RGBA_SRGB,
+    RN_VK_BC2_RGBA, RN_VK_BC2_RGBA_SRGB,
+    RN_VK_BC3_RGBA, RN_VK_BC3_RGBA_SRGB,
+    RN_VK_BC4_R, RN_VK_BC4_R_SNORM,
+    RN_VK_BC5_RG, RN_VK_BC5_RG_SNORM,
+    RN_VK_BC6H_RGBF, RN_VK_BC6H_RGBUF,
+    RN_VK_BC7_RGBA, RN_VK_BC7_RGBA_SRGB
+};
+unsigned rn_vk_format_texel_bytes(int format);                      // 0: unknown format (block bytes for BC formats)
+unsigned rn_vk_format_block_dim(int format);                        // 4 for BC formats, 1 for uncompressed, 0: unknown
+int rn_vk_supports_bc(const rn_vk *vk);
 rn_vk_image *rn_vk_image_create(rn_vk *vk, int format, uint32_t width, uint32_t height);   // NULL: format not supported by the card or no memory
 rn_vk_image *rn_vk_image_create3d(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t depth);   // depth > 1: a 3D image (sampled only); staging is depth slices of width * height texels
 int rn_vk_supports_sample_count(rn_vk *vk, uint32_t samples);
@@ -61,6 +85,8 @@ rn_vk_image *rn_vk_image_create_layout(rn_vk *vk, int format, uint32_t width, ui
     uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type type);
 rn_vk_image *rn_vk_image_create_layout_swizzle(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t depth,
     uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type type, const unsigned swizzle[4]);
+rn_vk_image *rn_vk_image_create_private_swizzle(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t depth,
+    uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type type, const unsigned swizzle[4]);
 rn_vk_image *rn_vk_image_create_surface(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t surface_id);
 rn_vk_image *rn_vk_image_create_surface_plane(rn_vk *vk, int format, uint32_t width, uint32_t height,
     uint32_t surface_id, uint32_t plane, size_t pitch);
@@ -69,8 +95,14 @@ rn_vk_image *rn_vk_image_create_surface_plane_swizzle(rn_vk *vk, int format, uin
 int rn_vk_image_ensure_staging(rn_vk *vk, rn_vk_image *image);
 // Realizes a lazy surface image and its staging buffer for a write-only render target without zeroing or marking it dirty.
 int rn_vk_image_prepare_target(rn_vk *vk, rn_vk_image *image);
+// Realizes a lazy surface image in device-local VRAM without allocating a host GART staging buffer.
+int rn_vk_image_prepare_gpu_target(rn_vk *vk, rn_vk_image *image);
 // The host copy of a surface image holds the content of that surface as of the last sync: a surface that did not change is neither copied nor uploaded.
 rn_vk_buffer *rn_vk_import_read_only_host(rn_vk *vk, void *address, size_t bytes);
+rn_vk_buffer *rn_vk_import_shared_vram(rn_vk *vk, uint64_t token, size_t bytes);
+rn_vk_buffer *rn_vk_image_shared_vram(rn_vk *vk, rn_vk_image *img, uint64_t token, size_t bytes);
+uint64_t rn_vk_image_shared_vram_gen(const rn_vk_image *img);
+void rn_vk_image_set_shared_vram_gen(rn_vk_image *img, uint64_t gen);
 rn_vk_buffer *rn_vk_image_host_import(rn_vk *vk, rn_vk_image *img, void *address, size_t bytes);
 int rn_vk_image_host_import_refused(const rn_vk_image *img);
 int rn_vk_image_host_imported(const rn_vk_image *img);
@@ -86,6 +118,8 @@ int rn_vk_surface_copy_from_host(rn_vk *vk, rn_vk_image *root, rn_vk_buffer *sou
 int rn_vk_surfaces_copy_from_host(rn_vk *vk, const rn_vk_host_copy *copies, unsigned count);
 int rn_vk_image_is_initialized(const rn_vk_image *img);
 int rn_vk_image_has_host_upload(const rn_vk_image *img);
+// The host copy of the image is not older than what the GPU holds: it has a staging buffer and no GPU write since the last host copy.
+int rn_vk_image_host_copy_current(const rn_vk_image *img);
 int rn_vk_image_mirror_valid(const rn_vk_image *img);
 void rn_vk_image_set_mirror_valid(rn_vk_image *img, int valid);
 // Tracks the IOSurface seed when the GPU image holds authoritative rendered pixels (after skipping CPU writeback on direct scanout).
@@ -94,6 +128,7 @@ void rn_vk_image_clear_gpu_seed(rn_vk_image *img);
 int rn_vk_image_gpu_seed_matches(const rn_vk_image *img, uint32_t seed);
 int rn_vk_image_surface_seed(const rn_vk_image *img, uint32_t *seed, int *untrusted, unsigned *clean);
 void rn_vk_image_set_surface_seed(rn_vk_image *img, uint32_t seed, int valid, int untrusted, unsigned clean);
+void rn_vk_invalidate_cached_surface(rn_vk *vk, uint32_t surface_id, uint32_t plane);
 rn_vk_size_alignment rn_vk_heap_image_requirements(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t depth,
     uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type type);
 rn_vk_image *rn_vk_heap_image_create(rn_vk *vk, rn_vk_heap *heap, uint64_t offset, int format,
@@ -108,6 +143,17 @@ void rn_vk_image_defer_readback(rn_vk_image *img, int enabled);
 int rn_vk_image_sync_to_host(rn_vk *vk, rn_vk_image *img);
 void rn_vk_image_host_wrote(rn_vk_image *img);
 void rn_vk_surface_host_wrote_rows(rn_vk_image *img, uint32_t first, uint32_t end);
+// The image's content is also copied to a scanout IOSurface after the frame (WindowServer's intermediate
+// surface): evidence for moving that writeback off the critical path. Set on the root, cleared on recycle.
+void rn_vk_image_set_scanout_source(rn_vk_image *img);
+int rn_vk_image_scanout_source(const rn_vk_image *img);
+// Tells rn_vk which IOSurface ids are still alive (1) or gone (0). A cached image of a gone surface can be
+// recycled for a new surface of the same shape, and its host copy for a new host copy of similar size.
+// NULL (the default) disables recycling; RN_VK_SURFACE_RECYCLE=0 disables it too.
+typedef int (*rn_vk_surface_alive_fn)(uint32_t surface_id);
+void rn_vk_set_surface_alive(rn_vk_surface_alive_fn fn);
+// Cumulative counts of recycled cached images and recycled host copies.
+void rn_vk_recycle_stats(rn_vk *vk, unsigned *images, unsigned *stages);
 // A view with another format of the same texel size (RN_VK_* as in rn_vk_image_create), components swizzled by VkComponentSwizzle values (NULL: as they are). It shares the image, its
 // memory and its host copy with `base`, which must outlive it; destroy it with rn_vk_image_destroy. NULL: sizes differ or the card cannot sample that format.
 rn_vk_image *rn_vk_image_view_range(rn_vk *vk, rn_vk_image *image, int format, const unsigned swizzle[4],
@@ -218,6 +264,8 @@ int rn_vk_render_batch_writes_image(const rn_vk_render_batch *batch, const rn_vk
 // Records a copy after the batch's final use of an image it wrote.
 // The caller may publish the reserved scanout slot after finish succeeds.
 int rn_vk_render_batch_scanout(rn_vk_render_batch *batch, rn_vk_image *image, uint32_t surface);
+// Records a VRAM->VRAM image-to-buffer copy after the batch's final write to `image` for cross-process IOSurface sharing.
+int rn_vk_render_batch_export_shared(rn_vk_render_batch *batch, rn_vk_image *image, rn_vk_buffer *dest);
 // Suppresses the staging readback for an image written by this batch (marks hostStale and invalidates the mirror on execution).
 void rn_vk_render_batch_skip_readback(rn_vk_render_batch *batch, rn_vk_image *image);
 // Suppresses staging readbacks for an intermediate split batch; marks written images hostStale on execution.

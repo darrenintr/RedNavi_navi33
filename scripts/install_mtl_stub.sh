@@ -14,6 +14,11 @@ chmod -R 755 /Library/GPUBundles/RedNaviMTLDriver.bundle
 xattr -cr /Library/GPUBundles/RedNaviMTLDriver.bundle
 codesign -f -s - /Library/GPUBundles/RedNaviMTLDriver.bundle
 if [ -n "$2" ]; then
+    # A RADV straight from the Mesa build links MacPorts' libraries (/opt/local/lib/libz.1.dylib, ...), which are not
+    # installed: WindowServer then gets no Metal device and CoreDisplay aborts at every start (upstream 0fe2153).
+    if otool -L "$2/libvulkan_radeon.dylib" | tail -n +2 | grep -qE '/opt/local/|/Users/'; then
+        echo "$2/libvulkan_radeon.dylib links libraries outside the bundle:"; otool -L "$2/libvulkan_radeon.dylib" | grep -E '/opt/local/|/Users/'; exit 1
+    fi
     mkdir -p "/Library/Application Support/RedNavi/vk"
     cp "$2/libvulkan_radeon.dylib" "$2/libzstd.1.dylib" "/Library/Application Support/RedNavi/vk/"
     chown -R root:wheel "/Library/Application Support/RedNavi"

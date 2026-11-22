@@ -18,10 +18,10 @@ namespace rn_navi33 { namespace gart_owner {
 constexpr uint64_t kPage = 4096ull;
 constexpr uint64_t kFourGiB = 1ull << 32;
 constexpr uint64_t kHoleStart = 1ull << 47;
-constexpr uint64_t kDefaultGartBytes = 512ull << 20;
+constexpr uint64_t kDefaultGartBytes = 1024ull << 20;
 constexpr uint64_t kPteBytesPerPage = 8ull;
 constexpr uint64_t kDefaultPtBytes =
-    (kDefaultGartBytes / kPage) * kPteBytesPerPage; // 1 MiB
+    (kDefaultGartBytes / kPage) * kPteBytesPerPage; // 2 MiB
 constexpr uint64_t kPspFwPriBytes = 1ull << 20;
 constexpr bool kHardwareWritesEnabled = false;
 

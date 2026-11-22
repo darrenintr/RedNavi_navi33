@@ -14,10 +14,10 @@ static l::Input good() {
     in.allocatorInactive = true;
     in.cpuVisibleBytes = 256ull << 20;
     in.console = {0, 8294528ull};
-    in.scratch = {0x0fefe000ull, l::kPage};
-    in.dummy = {0x0feff000ull, l::kPage};
-    in.pageTable = {0x0ff00000ull, l::kPageTableBytes};
-    in.vmTrees = {0x0fafe000ull, l::kVmTreeBytes};
+    in.scratch = {0x0fdfe000ull, l::kPage};
+    in.dummy = {0x0fdff000ull, l::kPage};
+    in.pageTable = {0x0fe00000ull, l::kPageTableBytes};
+    in.vmTrees = {0x0f9fe000ull, l::kVmTreeBytes};
     return in;
 }
 
@@ -25,7 +25,7 @@ int main() {
     auto in = good();
     auto r = l::inspect(in);
     assert(r.error == l::Error::Ok);
-    assert(r.reservedBytes == (1ull << 20) + 8192ull + l::kVmTreeBytes);
+    assert(r.reservedBytes == l::kPageTableBytes + 8192ull + l::kVmTreeBytes);
     assert(r.ledgerOwned);
     assert(r.allocatorCarveRequired);
     // Checkpoint 0.0.88: the driver may write the range the ledger owns. The
@@ -53,13 +53,13 @@ int main() {
     assert(l::inspect(in).error == l::Error::BadCandidate);
     in = good(); in.dummy.offset += l::kPage;
     assert(l::inspect(in).error == l::Error::BadCandidate);
-    in = good(); in.console = {0x0feff000ull, 8192ull};
+    in = good(); in.console = {0x0fdff000ull, 8192ull};
     assert(l::inspect(in).error == l::Error::Overlap);
     // The pool of the table pages of the user VMIDs has to sit below the page
     // table of the GART and touch the scratch page.
     in = good(); in.vmTrees.offset = in.pageTable.offset;
     assert(l::inspect(in).error == l::Error::BadCandidate);
-    in = good(); in.console = {0x0fafe000ull, 8192ull};
+    in = good(); in.console = {0x0f9fe000ull, 8192ull};
     assert(l::inspect(in).error == l::Error::Overlap);
 
     std::puts("Navi33 P6.5 VRAM ledger tests passed (NO VRAM WRITE)");

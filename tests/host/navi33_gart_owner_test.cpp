@@ -11,12 +11,12 @@ static g::Input good() {
     in.fbStart = 0x8000000000ull;
     in.fbBytes = 8176ull << 20;
     in.cpuVisibleBytes = 256ull << 20;
-    in.gartBytes = 512ull << 20;
+    in.gartBytes = g::kDefaultGartBytes;
 
     // Illustrative caller-owned offsets only. The planner does not allocate.
     in.pageTable = {0x02000000ull, g::kDefaultPtBytes};
-    in.scratch = {0x02100000ull, g::kPage};
-    in.dummy = {0x02101000ull, g::kPage};
+    in.scratch = {0x02200000ull, g::kPage};
+    in.dummy = {0x02201000ull, g::kPage};
     in.vramOwnershipVerified = true;
     in.reservationMapVerified = true;
 
@@ -28,16 +28,17 @@ static g::Input good() {
 }
 
 int main() {
-    static_assert(g::kDefaultPtBytes == (1ull << 20),
-                  "512 MiB GART needs a 1 MiB 64-bit PTE table");
+    static_assert(g::kDefaultPtBytes == (2ull << 20),
+                  "1 GiB GART needs a 2 MiB 64-bit PTE table");
     assert(g::linuxHighGartStart(512ull << 20) == 0x7fff00000000ull);
+    assert(g::linuxHighGartStart(1024ull << 20) == 0x7fff00000000ull);
 
     auto in = good();
     auto p = g::inspect(in);
     assert(p.error == g::Error::Ok);
     assert(p.gartStart == 0x7fff00000000ull);
-    assert(p.gartEnd == 0x7fff1fffffffull);
-    assert(p.pageTableBytes == 1ull << 20);
+    assert(p.gartEnd == 0x7fff3fffffffull);
+    assert(p.pageTableBytes == 2ull << 20);
     assert(p.fwPriGpuAddress == p.gartStart);
     assert(p.fwPriPageCount == 256);
     assert(p.ownershipVerified);

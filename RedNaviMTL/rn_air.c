@@ -112,7 +112,8 @@ static int load_translator(const char *dir, char *err, size_t errlen) {
             struct stat tst;
             if (!getenv(tools[i][0]) && stat(tp, &tst) == 0) setenv(tools[i][0], tp, 0);
         }
-        if (!tools_ok(dir)) setenv("METAL2VULKAN_NO_VALIDATE", "1", 0);
+        const char *validate = getenv("RN_AIR_VALIDATE");
+        if (!validate || strcmp(validate, "1") != 0 || !tools_ok(dir)) setenv("METAL2VULKAN_NO_VALIDATE", "1", 0);
     }
     // Set translator options before publishing the entry points to other
     // threads. Every translation uses ordinary stage-local descriptors.
@@ -217,7 +218,8 @@ static const char *cache_dir(void) {
                 if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode) && !(st.st_mode & 022)) state = 1;
             } else {
                 snprintf(dir, sizeof(dir), "%s", RN_AIR_SHARED_CACHE);
-                if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode) && !(st.st_mode & 022)) state = 1;
+                if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode) && !(st.st_mode & 022) &&
+                    (cache_only_process() || access(dir, W_OK) == 0)) state = 1;
                 else {                              // the user's own cache directory
                     char base[900];
                     if (confstr(_CS_DARWIN_USER_CACHE_DIR, base, sizeof(base))) {
@@ -605,15 +607,20 @@ void rn_air_free(uint32_t *spirv, size_t bytes) {
 // A module is a stream of instructions: the first word of one is its length in words (the upper half) and its opcode (the lower half), and the rest are its operands. The
 // ids of a module are dense but the number of the types, of the constants and of the decorations is small, so the instructions are looked at again for every descriptor:
 // a module of a hundred thousand words and a few dozen descriptors is read in a few milliseconds, and a pipeline is made once.
+#define RN_SPIRV_OP_NAME 5
+#define RN_SPIRV_OP_TYPE_INT 21
+#define RN_SPIRV_OP_TYPE_VECTOR 23
 #define RN_SPIRV_OP_DECORATE 71
 #define RN_SPIRV_OP_TYPE_ARRAY 28
 #define RN_SPIRV_OP_TYPE_POINTER 32
 #define RN_SPIRV_OP_TYPE_RUNTIME_ARRAY 29
 #define RN_SPIRV_OP_CONSTANT 43
 #define RN_SPIRV_OP_VARIABLE 59
+#define RN_SPIRV_DECORATION_LOCATION 30
 #define RN_SPIRV_DECORATION_BINDING 33
 #define RN_SPIRV_DECORATION_DESCRIPTOR_SET 34
 #define RN_SPIRV_SC_UNIFORM_CONSTANT 0          // the images and the samplers
+#define RN_SPIRV_SC_INPUT 1                     // shader stage inputs
 #define RN_SPIRV_SC_UNIFORM 2                  // the uniform buffers
 #define RN_SPIRV_SC_STORAGE_BUFFER 12          // the storage buffers
 
@@ -679,4 +686,71 @@ unsigned rn_air_spirv_descriptors(const uint32_t *spirv, size_t bytes, rn_air_de
         i += count;
     }
     return n;
+}
+
+uint32_t rn_air_spirv_vertex_int_locations(const uint32_t *spirv, size_t bytes) {
+    if (!spirv || bytes < 20 || (bytes & 3) || spirv[0] != 0x07230203u) return 0;
+    const size_t words = bytes / 4;
+    uint32_t mask = 0;
+    for (size_t i = 5; i + 3 < words;) {
+        const uint32_t word = spirv[i];
+        const unsigned count = word >> 16;
+        if (!count || i + count > words) break;
+        if ((word & 0xffff) == RN_SPIRV_OP_VARIABLE && count >= 4 && spirv[i + 3] == RN_SPIRV_SC_INPUT) {
+            const uint32_t type = spirv[i + 1], id = spirv[i + 2];
+            const uint32_t loc = spirv_decoration(spirv, words, id, RN_SPIRV_DECORATION_LOCATION);
+            if (loc < 32) {
+                const uint32_t *ptr = spirv_find(spirv, words, RN_SPIRV_OP_TYPE_POINTER, 1, type);
+                if (ptr && (ptr[0] >> 16) >= 4) {
+                    uint32_t elem = ptr[3];
+                    const uint32_t *vec = spirv_find(spirv, words, RN_SPIRV_OP_TYPE_VECTOR, 1, elem);
+                    if (vec && (vec[0] >> 16) >= 3) elem = vec[2];
+                    if (spirv_find(spirv, words, RN_SPIRV_OP_TYPE_INT, 1, elem)) mask |= 1u << loc;
+                }
+            }
+        }
+        i += count;
+    }
+    return mask;
+}
+
+int rn_air_spirv_binding_name(const uint32_t *spirv, size_t bytes, uint32_t set, uint32_t binding, char *out, size_t out_cap) {
+    if (!spirv || bytes < 20 || (bytes & 3) || spirv[0] != 0x07230203u || !out || !out_cap) return 0;
+    out[0] = '\0';
+    const size_t words = bytes / 4;
+    uint32_t target_id = 0;
+    for (size_t i = 5; i + 3 < words;) {
+        const uint32_t word = spirv[i];
+        const unsigned count = word >> 16;
+        if (!count || i + count > words) break;
+        if ((word & 0xffff) == RN_SPIRV_OP_VARIABLE && count >= 4) {
+            const uint32_t sc = spirv[i + 3], id = spirv[i + 2];
+            if ((sc == RN_SPIRV_SC_UNIFORM_CONSTANT || sc == RN_SPIRV_SC_UNIFORM || sc == RN_SPIRV_SC_STORAGE_BUFFER) &&
+                spirv_decoration(spirv, words, id, RN_SPIRV_DECORATION_DESCRIPTOR_SET) == set &&
+                spirv_decoration(spirv, words, id, RN_SPIRV_DECORATION_BINDING) == binding) {
+                target_id = id;
+                break;
+            }
+        }
+        i += count;
+    }
+    if (!target_id) return 0;
+    for (size_t i = 5; i + 2 < words;) {
+        const uint32_t word = spirv[i];
+        const unsigned count = word >> 16;
+        if (!count || i + count > words) break;
+        if ((word & 0xffff) == RN_SPIRV_OP_NAME && count >= 3 && spirv[i + 1] == target_id) {
+            const char *src = (const char *)&spirv[i + 2];
+            const size_t max_bytes = (size_t)(count - 2) * 4;
+            size_t len = 0;
+            while (len < max_bytes && src[len] != '\0') len++;
+            if (!len) return 0;
+            if (len >= out_cap) len = out_cap - 1;
+            memcpy(out, src, len);
+            out[len] = '\0';
+            return 1;
+        }
+        i += count;
+    }
+    return 0;
 }

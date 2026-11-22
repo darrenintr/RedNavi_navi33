@@ -38,10 +38,15 @@ enum {
     RN_UC_IRQ_STATE = 23,        // out rn_uc_irq_state: the interrupt the driver owns for the compute queue
     RN_UC_DCN_ACQUIRE = 24,      // reserve an off-screen VRAM scanout slot for a known display IOSurface
     RN_UC_DCN_FINISH = 25,       // publish a GPU-complete scanout slot or release a failed transfer
-    RN_UC_BO_IMPORT_HOST = 26,   // optional: pin a read-only range of the connection owner's task
+    RN_UC_BO_IMPORT_HOST = 26,   // optional: pin a read-only range of the connection owner's task (or import a shared VRAM surface token)
     RN_UC_DCN_LAB = 27,          // optional: a batch of display-engine register and mailbox operations (rednavi_dcn_lab, administrators only)
+    RN_UC_SHARED_SURFACE = 28,   // cross-process GPU-to-GPU IOSurface VRAM backing reserve/publish/query
     RN_UC_COUNT
 };
+
+// Connection open `type` passed to IOServiceOpen: RN_UC_TYPE_CONTROL opens a lightweight control/metadata
+// connection (DCN direct scanout leases, shared IOSurface metadata) without consuming a hardware VMID or GART fence page.
+#define RN_UC_TYPE_CONTROL 1u
 
 // A buffer is mapped into the caller with IOConnectMapMemory64(connection, handle, ...): the memory type is the handle.
 // On Navi 33 one memory type is not a handle: RN_UC_MEMORY_COMPUTE_OUT is the buffer the native path computed into, the one the
@@ -393,6 +398,38 @@ struct rn_uc_dcn_lab_result {
     uint32_t done;         // how many operations completed
     uint32_t status;       // 0: all done. 1: a WAIT timed out. 2: RETIME failed. The operation at index `done` is the one that failed
     uint32_t v[RN_DCN_LAB_MAX];
+};
+
+// Cross-process GPU-to-GPU IOSurface VRAM sharing.
+// A page-aligned synthetic host-import token (bit 62 set, above user canonical VA 1<<47)
+// lets RADV import the shared device-local VRAM BO through VK_EXT_external_memory_host -> RN_UC_BO_IMPORT_HOST
+// without modifying or rebuilding the Mesa RADV ICD.
+#define RN_SHARED_SURFACE_HOST_TAG (1ull << 62)
+static inline uint64_t rn_shared_surface_token(uint32_t iosurface_id, uint32_t plane) {
+    return RN_SHARED_SURFACE_HOST_TAG | ((uint64_t)(plane & 0xffu) << 44) | ((uint64_t)iosurface_id << 12);
+}
+
+enum {
+    RN_SHARED_SURF_QUERY   = 0u,
+    RN_SHARED_SURF_RESERVE = 1u,
+    RN_SHARED_SURF_PUBLISH = 2u,
+};
+
+struct rn_uc_shared_surface_req {
+    uint32_t op;
+    uint32_t iosurface_id;
+    uint32_t plane;
+    uint32_t format;
+    uint32_t width;
+    uint32_t height;
+    uint32_t bytes;
+    uint32_t iosurface_seed;
+};
+
+struct rn_uc_shared_surface_resp {
+    uint32_t status;
+    uint32_t bo_bytes;
+    uint64_t generation;
 };
 
 #endif

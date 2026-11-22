@@ -8,7 +8,7 @@
 // writes a page of VRAM and never hands out a buffer.
 //
 // The CPU reaches the first 256 MiB of the VRAM through BAR0, and the
-// driver owns three ranges of that window. All three are measured in the
+// driver owns four ranges of that window. All four are measured in the
 // boot:
 //
 //   - the boot console: the first thing BAR0 shows is the console of the
@@ -18,7 +18,12 @@
 //     memory, carved by the driver out of the window;
 //   - the tables of the driver: the pool of the trees of the user VMIDs,
 //     the table of the GART and the two probe pages, at the end of the
-//     window.
+//     window;
+//   - the hardware cursor image: 64 KB at kRNCursorVramOff, which the
+//     display engine reads directly (RedNaviFB feeds it through the
+//     probe's platform functions). It is an owner only when the boot
+//     measured it (cursorBytes != 0); the cursor pages must never be
+//     handed out as a buffer.
 //
 // What is left between them is what this pool hands out, the way Linux
 // hands out the part of the VRAM the CPU may map (amdgpu_bo with
@@ -35,7 +40,7 @@
 namespace rn_navi33 { namespace visible_pool {
 
 constexpr uint64_t kPage = 4096ull;
-constexpr uint32_t kMaxRanges = 4u;
+constexpr uint32_t kMaxRanges = 5u;   // four owners leave at most five gaps
 
 enum class Error : uint8_t {
     Ok = 0,
@@ -54,6 +59,8 @@ struct Input {
     uint64_t tmrBytes = 0;
     uint64_t ledgerOffset = 0;      // the tables of the driver
     uint64_t ledgerBytes = 0;
+    uint64_t cursorOffset = 0;      // the hardware cursor image (optional: cursorBytes == 0 means it is not an owner)
+    uint64_t cursorBytes = 0;
 };
 
 struct Range {
@@ -94,16 +101,20 @@ inline Report inspect(const Input &in) {
         return r;
     }
     const uint64_t limit = in.cpuVisibleBytes;
-    uint64_t ownStart[3] = {alignDown(in.consoleOffset), alignDown(in.tmrOffset),
-                            alignDown(in.ledgerOffset)};
-    uint64_t ownEnd[3] = {alignUp(in.consoleOffset + in.consoleBytes),
+    uint64_t ownStart[4] = {alignDown(in.consoleOffset), alignDown(in.tmrOffset),
+                            alignDown(in.ledgerOffset), alignDown(in.cursorOffset)};
+    uint64_t ownEnd[4] = {alignUp(in.consoleOffset + in.consoleBytes),
                           alignUp(in.tmrOffset + in.tmrBytes),
-                          alignUp(in.ledgerOffset + in.ledgerBytes)};
-    Range own[3];
+                          alignUp(in.ledgerOffset + in.ledgerBytes),
+                          alignUp(in.cursorOffset + in.cursorBytes)};
+    Range own[4];
+    const uint64_t ownLen[4] = {in.consoleBytes, in.tmrBytes, in.ledgerBytes, in.cursorBytes};
     // The owners that are outside the window are not owners of it, and the
-    // ones that reach past its end are cut there.
+    // ones that reach past its end are cut there. An owner of zero bytes
+    // (the cursor when it was not measured) is not an owner at all.
     uint32_t n = 0;
-    for (uint32_t i = 0; i < 3u; i++) {
+    for (uint32_t i = 0; i < 4u; i++) {
+        if (!ownLen[i]) continue;                        // empty
         if (ownEnd[i] <= ownStart[i]) continue;          // empty
         if (ownStart[i] >= limit) continue;
         if (ownEnd[i] > limit) ownEnd[i] = limit;

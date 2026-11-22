@@ -1063,6 +1063,19 @@ static void rnPublishCaps(IOService *a) {
 // The family's start() builds everything but does not register the service (the node stayed !registered and Metal saw no device), which the Intel subclass presumably does
 // after it; stage 3 and up do it here.
 bool RedNaviAccel2::start(IOService *provider) {
+    // The probe kext brings the card up inside its own start() and registers its service at the very end; the family's start can run on
+    // another thread while the probe is still working on the card. Wait for the probe to finish so the family never starts on a card that
+    // is still being brought up (upstream 4cfdb4c; on the RX 7600 it changed nothing, the wait stays as safe ordering).
+    // Boot-arg rednavi_accel2_wait=0 skips it.
+    uint32_t waitProbe = 1;
+    PE_parse_boot_argn("rednavi_accel2_wait", &waitProbe, sizeof(waitProbe));
+    if (waitProbe) {
+        OSDictionary *match = IOService::serviceMatching("RedNaviProbe");
+        IOService *probeSvc = match ? IOService::waitForMatchingService(match, 600ULL * 1000000000ULL) : nullptr;   // bounded so a missing probe does not block for ever
+        if (match) match->release();
+        rnNote("waited for the probe: %s", probeSvc ? "registered" : "not found within 600 s");
+        if (probeSvc) probeSvc->release();
+    }
     bool ok = IOGraphicsAccelerator2::start(provider);
     rnNote("family start -> %s", ok ? "true" : "false");
     if (!ok || gStage < 3) return ok;

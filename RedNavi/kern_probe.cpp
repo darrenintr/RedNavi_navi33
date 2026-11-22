@@ -180,6 +180,7 @@ static rn_navi33::p737_passive_mailbox_triplet::ImageBudget
 #include "navi33_address_spaces.h"
 #include "navi33_m4_asic.h"
 #include "navi33_probe_admission.h"
+#include "navi33_shared_surface.h"
 
 #ifdef RN_HAVE_PSP_FW
 #include "psp_fw.h"
@@ -264,6 +265,8 @@ static rn_navi33::p737_passive_mailbox_triplet::ImageBudget
 #define kRNMp0C2pmsg71        0x087
 #define kRNPspMboxMask        0x8000FFFFu      // response flag plus status bits
 #define kRNScanoutVramOff     0x08000000ull    // 128 MB into VRAM, inside the 256 MB macOS maps through BAR0: MC address 0x8008000000, the value in dcn_replay.h
+#define kRNCursorVramOff      0x0A200000ull    // the hardware cursor image: 64 KB right after the scanout surfaces (scanoutSurfaces() packs them below 0x0A200000); the CPU-visible pool starts behind it and counts it as an owner (navi33_visible_pool.h)
+#define kRNCursorVramSize     0x10000ull
 #define kRNPspBufSize         (1u << 20)
 #define kRNHwIdMp1            1
 #define kRNHwIdMmhub          34
@@ -628,7 +631,7 @@ class RedNaviProbe : public IOService {
     // gpuVa: the buffer's address in the GART window (0 for a buffer that is not mapped there); bus: the bus address of each of its 4 KB pages, from which the user address spaces get their PTEs.
     // A VRAM buffer has no md/dma/bus: vramOff is its offset in VRAM (physically contiguous, 4 KB aligned), dom is RN_BO_VRAM or RN_BO_VRAM_VISIBLE, and a visible one has vmd, the
     // sub-range of the PCI aperture it occupies, which is what the caller maps. A slot is free when size is 0.
-    struct RNBo { IOBufferMemoryDescriptor *md; IODMACommand *dma; uint64_t gpuVa; uint32_t size; uint64_t *bus; bool gart; IOMemoryDescriptor *vmd; uint64_t vramOff; uint32_t dom; bool fixed; bool quarantined; bool navi33; IOMemoryDescriptor *imported; };
+    struct RNBo { IOBufferMemoryDescriptor *md; IODMACommand *dma; uint64_t gpuVa; uint32_t size; uint64_t *bus; bool gart; IOMemoryDescriptor *vmd; uint64_t vramOff; uint32_t dom; bool fixed; bool quarantined; bool navi33; IOMemoryDescriptor *imported; uint32_t extraRefs; };
     // VRAM that no one else in the kext uses, handed out in 4 KB pages by first fit from a sorted list of free ranges that merge when they touch. A range allocator, not a buddy
     // system: buffers come in any size up to 1 GB, a buddy system would round a 640 MB buffer up to 1 GB, and the list stays short because a buffer's neighbours are merged on free.
     struct VramPool {
@@ -934,9 +937,15 @@ class RedNaviProbe : public IOService {
     IOLock *boLock {nullptr};                      // the buffer table and the window allocator
     int createHostBo(uint32_t size, bool writeCombine = false, bool gart = true);
     int importNavi33HostBo(task_t task, uint64_t address, uint32_t size);
+    int importNavi33SharedSurfaceBo(uint32_t iosurfaceId, uint32_t plane, uint64_t bytes);
+    IOReturn handleSharedSurface(const rn_uc_shared_surface_req &req, rn_uc_shared_surface_resp &resp);
+    void publishNavi33SharedSurfaces();
+    void releaseAllSharedSurfaces();
+    rn_navi33::shared_surface::Table sharedSurfaces {};
     int createNavi33HostBo(uint32_t size);         // a buffer of a connection, wired into the Navi 33 GART window
     u32 navi33RunMarker(uint64_t gpu_va, void *cpu);   // the diagnostic dispatch into a buffer the caller names
     void publishNavi33QueueStall(uint32_t seq);        // the counters of the queues that stopped making progress, as a property
+    void destroyBoLocked(int idx);
     void destroyBo(int idx);                       // invalidates the PTEs, flushes, then releases the pages; the slot is reused, the GPU addresses never are
     friend class IOAccelRedNaviClient;
 public:
@@ -1083,6 +1092,21 @@ private:
     void trace(const char *what);
     bool programLive(const rn_mode &m);
     IOReturn setModeLive(uint32_t index);
+    // Hardware cursor: the HUBP0 cursor plane and the DPP0 cursor input, fed by RedNaviFB through the platform functions "rednavi-cursor-image" and "rednavi-cursor-state". The image is
+    // 64x64 ARGB8888, pre-multiplied alpha, at kRNCursorVramOff. Register sequences are those of Linux's hubp32_cursor_set_attributes, dpp3_set_cursor_attributes and
+    // hubp1_cursor_set_position; the offsets are the same in dcn_3_2_0_offset.h and dcn_3_2_1_offset.h, not verified on the RX 7600 yet (upstream 712e22a, verified on the 7800 XT).
+    IOMemoryDescriptor *cursorMd {nullptr};
+    IOMemoryMap *cursorMap {nullptr};
+    bool cursorHave {false};                    // an image is loaded
+    bool cursorAttrsDone {false};               // the plane has its address, size and format (not before the pipe is up)
+    uint32_t cursorW {0}, cursorH {0};
+    int32_t curX {0}, curY {0};
+    bool curVisible {false};
+    uint32_t curImages {0}, curMoves {0};
+    IOReturn cursorImage(const uint32_t *argb, uint32_t w, uint32_t h);
+    IOReturn cursorState(int32_t x, int32_t y, bool visible);
+    void cursorProgram(bool attributes);        // modeLock held
+    void cursorPublish();
     int selIndex {-1};             // index of selMode in edidInfo.modes, -1 when it is the built-in 1080p60
     bool pipeReady {false};        // the pipe has been lit once, a live mode change is possible
     bool liveSwitch {false};       // dcnReplay is running for a mode change: do not repaint the test image
@@ -2667,6 +2691,12 @@ void RedNaviProbe::publishFramebuffer() {
     setProperty("fb-refresh", selMode.refresh_hz, 32);
     { OSData *t = OSData::withBytes(&selMode, sizeof(selMode)); if (t) { setProperty("fb-timing", t); t->release(); } }   // struct rn_mode of the mode in use: the graphics control answers (command 0x921) read it
     setProperty("fb-scanout-phys", phys + kRNScanoutVramOff, 64);
+    if (kRNCursorVramOff + kRNCursorVramSize <= len) {                          // the hardware cursor image, mapped write-combine
+        cursorMd = IODeviceMemory::withSubRange(bar0, kRNCursorVramOff, kRNCursorVramSize);
+        cursorMap = cursorMd ? cursorMd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+        if (cursorMap) setProperty("cursor-hw", kOSBooleanTrue);
+        else IOLog("RedNavi: framebuffer: no mapping for the cursor image, the software cursor stays\n");
+    }
     fbReady = true;
     setProperty("rednavi-fb-ready", kOSBooleanTrue);
 }
@@ -2987,6 +3017,7 @@ IOReturn RedNaviProbe::setModeLive(uint32_t index) {
         setProperty("fb-refresh", selMode.refresh_hz, 32);
         { OSData *t = OSData::withBytes(&selMode, sizeof(selMode)); if (t) { setProperty("fb-timing", t); t->release(); } }
         setProperty("fb-current-mode", static_cast<uint64_t>(selIndex < 0 ? 0 : selIndex), 32);
+        if (cursorHave) cursorProgram(true);                                // the pipe was reprogrammed: the cursor plane again, with the new clock ratio
     }
     IOLockUnlock(modeLock);
     return rc;
@@ -3008,7 +3039,89 @@ IOReturn RedNaviProbe::navi33VBlankPhase(uint64_t *delayNs, uint64_t *periodNs) 
     return kIOReturnSuccess;
 }
 
+// Registers of the cursor plane (HUBP0, base index 2 like the primary surface): CURSOR0_0_* 0x678.., HUBPREQ0_CURSOR_SETTINGS 0x65b; DPP0: CNVC_CUR0_CURSOR0_CONTROL 0xcf1.
+// The offsets are the same in dcn_3_2_0_offset.h and dcn_3_2_1_offset.h. attributes: also the image address, size, format and pitch (after a new image or a mode change);
+// otherwise only the position and the enable bits. (Ported from upstream 712e22a.)
+void RedNaviProbe::cursorProgram(bool attributes) {
+    uint32_t b2 = 0;
+    if (!cursorMap || !ipBase(kRNHwIdDmu, &b2, 2)) return;
+    // The pipe must be lit: pipeReady on the classic path, the live surface on Navi 33 (selMode is not populated there).
+    if (!pipeReady && !(navi33Card && liveSurface.valid)) return;
+    const rn_mode m = navi33Card ? navi33RnMode() : selMode;
+    const uint32_t ctlOff = (b2 + 0x678) * 4, cnvcOff = (b2 + 0xcf1) * 4;
+    if (attributes) {
+        const uint64_t mc = kRNVramMcBase + kRNCursorVramOff;
+        wr((b2 + 0x67a) * 4, static_cast<uint32_t>(mc >> 32));
+        wr((b2 + 0x679) * 4, static_cast<uint32_t>(mc));
+        wr((b2 + 0x67b) * 4, (64u << 16) | 64u);                                                 // CURSOR_SIZE: width 31:16, height 15:0 (the image is padded to 64x64)
+        uint32_t ctl = rd(ctlOff) & ~(0x00000700u | 0x00030000u | 0x1F000000u);
+        ctl |= (2u << 8)                                                                          // CURSOR_MODE: color, pre-multiplied alpha
+             | (0u << 16)                                                                         // CURSOR_PITCH: 64 pixels
+             | (3u << 24);                                                                        // CURSOR_LINES_PER_CHUNK: 8 (CURSOR_LINE_PER_CHUNK_8, 33 to 64 pixels wide)
+        wr(ctlOff, ctl);
+        wr((b2 + 0x65b) * 4, 0x00000300u);                                                       // HUBPREQ0_CURSOR_SETTINGS: DST_Y_OFFSET 0, CHUNK_HDL_ADJUST 3
+        uint32_t cn = rd(cnvcOff) & ~(0x00000070u | 0x00000002u | 0x00000008u);                  // CUR0_MODE, CUR0_EXPANSION_MODE 0, CUR0_ROM_EN 0
+        wr(cnvcOff, cn | (2u << 4));
+        cursorAttrsDone = true;
+    }
+    // As amdgpu_dm and hubp1_cursor_set_position do: the position is not negative, a cursor partly off the left or top edge moves its hot spot instead.
+    const int32_t w = static_cast<int32_t>(cursorW), h = static_cast<int32_t>(cursorH);
+    bool en = curVisible && cursorHave;
+    if (curX >= static_cast<int32_t>(m.hactive) || curX + w <= 0 || curY >= static_cast<int32_t>(m.vactive) || curY + h <= 0) en = false;
+    const uint32_t posX = curX < 0 ? 0u : static_cast<uint32_t>(curX), posY = curY < 0 ? 0u : static_cast<uint32_t>(curY);
+    const uint32_t hotX = curX < 0 ? static_cast<uint32_t>(-curX) : 0u, hotY = curY < 0 ? static_cast<uint32_t>(-curY) : 0u;
+    // CURSOR_DST_X_OFFSET: the visible x scaled from pixel clocks to DCHUB reference clocks (50 MHz: HUBPREQ0_REF_FREQ_TO_PIX_FREQ of the 1080p60 capture is 50000/148500 in 0.19 fixed point).
+    const uint32_t dstX = m.pclk_khz ? static_cast<uint32_t>(static_cast<uint64_t>(posX) * 50000u / m.pclk_khz) : 0u;
+    if (en) {
+        wr((b2 + 0x67c) * 4, (posX << 16) | posY);
+        wr((b2 + 0x67d) * 4, (hotX << 16) | hotY);
+        wr((b2 + 0x67f) * 4, dstX);
+    }
+    wr(ctlOff, (rd(ctlOff) & ~1u) | (en ? 1u : 0u));
+    wr(cnvcOff, (rd(cnvcOff) & ~1u) | (en ? 1u : 0u));
+}
+
+void RedNaviProbe::cursorPublish() {
+    uint32_t b2 = 0;
+    if (!ipBase(kRNHwIdDmu, &b2, 2)) return;
+    const char *names[] = {"images", "moves", "x", "y", "visible", "width", "height", "hubp_cursor_control", "hubp_cursor_addr", "hubp_cursor_addr_hi", "hubp_cursor_pos", "dpp_cursor_control", "settings"};
+    const uint32_t vals[] = {curImages, curMoves, static_cast<uint32_t>(curX), static_cast<uint32_t>(curY), curVisible, cursorW, cursorH,
+                             rd((b2 + 0x678) * 4), rd((b2 + 0x679) * 4), rd((b2 + 0x67a) * 4), rd((b2 + 0x67c) * 4), rd((b2 + 0xcf1) * 4), rd((b2 + 0x65b) * 4)};
+    rnPublish(this, "cursor-diag", names, vals, sizeof(vals) / sizeof(vals[0]));
+}
+
+// A new cursor image: argb holds w x h pixels with a pitch of 64 (RedNaviFB converts into that layout), copied into the cursor surface, then the plane is told about it.
+IOReturn RedNaviProbe::cursorImage(const uint32_t *argb, uint32_t w, uint32_t h) {
+    if (!cursorMap || !modeLock) return kIOReturnNotReady;
+    if (!argb || w == 0 || h == 0 || w > 64 || h > 64) return kIOReturnBadArgument;
+    IOLockLock(modeLock);
+    volatile uint32_t *dst = reinterpret_cast<volatile uint32_t *>(cursorMap->getVirtualAddress());
+    const bool wasOn = curVisible && cursorHave;
+    if (wasOn) { curVisible = false; cursorProgram(false); curVisible = true; }               // hide while the image changes
+    for (uint32_t i = 0; i < 64 * 64; i++) dst[i] = argb[i];
+    __asm__ volatile("sfence" ::: "memory");
+    cursorW = w; cursorH = h; cursorHave = true;
+    curImages++;
+    cursorProgram(true);
+    if (curImages <= 4 || (curImages & 63) == 0) cursorPublish();
+    IOLockUnlock(modeLock);
+    return kIOReturnSuccess;
+}
+
+IOReturn RedNaviProbe::cursorState(int32_t x, int32_t y, bool visible) {
+    if (!cursorMap || !modeLock) return kIOReturnNotReady;
+    IOLockLock(modeLock);
+    curX = x; curY = y; curVisible = visible;
+    curMoves++;
+    cursorProgram(!cursorAttrsDone && cursorHave);
+    if (curMoves == 1 || (curMoves & 1023) == 0) cursorPublish();
+    IOLockUnlock(modeLock);
+    return kIOReturnSuccess;
+}
+
 IOReturn RedNaviProbe::callPlatformFunction(const OSSymbol *name, bool waitForFunction, void *p1, void *p2, void *p3, void *p4) {
+    if (name && name->isEqualTo("rednavi-cursor-image")) return cursorImage(static_cast<const uint32_t *>(p1), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)) >> 16, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)) & 0xFFFF);
+    if (name && name->isEqualTo("rednavi-cursor-state")) return cursorState(static_cast<int32_t>(reinterpret_cast<intptr_t>(p1)), static_cast<int32_t>(reinterpret_cast<intptr_t>(p2)), p3 != nullptr);
     if (name && name->isEqualTo("rednavi-fb-ready")) { publishNavi33Framebuffer(); return kIOReturnSuccess; }
     if (name && name->isEqualTo("rednavi-set-mode")) return setModeLive(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)));
     if (name && name->isEqualTo("rednavi-dcn-present-surface"))
@@ -3703,6 +3816,7 @@ class IOAccelRedNaviClient : public IOUserClient {
     uint32_t gfxSeqSubmitted {0};                  // the graphics queue's: bit 31 set once something was submitted
     uint32_t lostFrom {1}, lostTo {0};             // sequence numbers dropped by the last queue reset (none when lostFrom > lostTo)
     uint32_t gfxLostFrom {1}, gfxLostTo {0};       // the same for the graphics queue (numbers with bit 31 set)
+    bool controlOnly {false};                      // RN_UC_TYPE_CONTROL: metadata/scanout client without VMID or GART fence page
     friend class RedNaviProbe;
 
     // Synchronisation objects (rn_uapi.h): the binary state and a timeline per object. Work that signals one is attached as a number of this connection's
@@ -3774,11 +3888,11 @@ class IOAccelRedNaviClient : public IOUserClient {
         if (fenceIdx >= 0) { gpuOwner->destroyBo(fenceIdx); fenceIdx = -1; }
     }
     uint32_t fenceNow() const {
-        return *reinterpret_cast<volatile uint32_t *>(gpuOwner->bos[fenceIdx].md->getBytesNoCopy());
+        return fenceIdx >= 0 ? *reinterpret_cast<volatile uint32_t *>(gpuOwner->bos[fenceIdx].md->getBytesNoCopy()) : 0;
     }
     // Sequence numbers are 31-bit counters (bit 31 names the queue) compared modulo 2^31 against the fence of their queue.
     uint32_t fenceWord(uint32_t ring) const {
-        return *reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(gpuOwner->bos[fenceIdx].md->getBytesNoCopy()) + ring * 8);
+        return fenceIdx >= 0 ? *reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(gpuOwner->bos[fenceIdx].md->getBytesNoCopy()) + ring * 8) : 0;
     }
     // The queue is stuck and this card has no reset for it: the work that was
     // queued did not run. The numbers between the fence and the last
@@ -4029,6 +4143,11 @@ public:
         if (maps) memset(maps, 0, sizeof(Map) * kMaxMaps);
         if (!gpuOwner || !lock || !boIdx || !maps || !sync) return false;
         memset(sync, 0, sizeof(Syncobj) * kMaxSync);
+        if (controlOnly) {
+            vmid = 0;
+            fenceIdx = -1;
+            return IOUserClient::start(provider);
+        }
         if (gpuOwner->navi33Card) {
             // Navi 33: one address space (VMID 0). The fence page of the
             // connection is a buffer of its own in the GART window, so the
@@ -4209,6 +4328,31 @@ public:
             break;
         case RN_UC_BO_IMPORT_HOST:
             if (sized(args, sizeof(rn_uc_bo_import_host), sizeof(rn_uc_bo_info))) {
+                const auto &in = *static_cast<const rn_uc_bo_import_host *>(args->structureInput);
+                if ((in.address & RN_SHARED_SURFACE_HOST_TAG) != 0) {
+                    if (!gpuOwner->navi33Card || vmid <= 0 || !in.size || (in.size & 4095) ||
+                        in.size > rn_navi33::shared_surface::kMaxSingleBytes || (in.address & 4095)) {
+                        rc = kIOReturnUnsupported;
+                        break;
+                    }
+                    uint32_t h = 0;
+                    while (h < kMaxHandles && boIdx[h] >= 0) h++;
+                    if (h == kMaxHandles) { rc = kIOReturnNoResources; break; }
+                    const uint32_t surfId = static_cast<uint32_t>((in.address >> 12) & 0xffffffffu);
+                    const uint32_t plane = static_cast<uint32_t>((in.address >> 44) & 0xffu);
+                    const int idx = gpuOwner->importNavi33SharedSurfaceBo(surfId, plane, in.size);
+                    if (idx < 0) { rc = kIOReturnNoResources; break; }
+                    boIdx[h] = idx;
+                    boUsed++;
+                    auto &out = *static_cast<rn_uc_bo_info *>(args->structureOutput);
+                    out = {};
+                    out.handle = h + 1;
+                    out.flags = RN_BO_VRAM;
+                    out.gpu_va = gpuOwner->bos[idx].vramOff;
+                    out.size = in.size;
+                    rc = kIOReturnSuccess;
+                    break;
+                }
                 if (!gpuOwner->navi33Card || !gpuOwner->navi33HostImportEnabled || vmid <= 0) {
                     rc = kIOReturnUnsupported;
                     break;
@@ -4217,7 +4361,6 @@ public:
                     rc = kIOReturnNotPermitted;
                     break;
                 }
-                const auto &in = *static_cast<const rn_uc_bo_import_host *>(args->structureInput);
                 constexpr uint64_t userLimit = 1ull << 47;
                 if (!in.address || !in.size || in.size > 64ull * 1024 * 1024 ||
                     ((in.address | in.size) & 4095) || in.address >= userLimit || in.size > userLimit - in.address) break;
@@ -4839,6 +4982,14 @@ public:
                                   static_cast<unsigned>(inSize / sizeof(rn_uc_dcn_lab_op)), o);
             break;
         }
+        case RN_UC_SHARED_SURFACE:
+            if (sized(args, sizeof(rn_uc_shared_surface_req), sizeof(rn_uc_shared_surface_resp))) {
+                const auto &in = *static_cast<const rn_uc_shared_surface_req *>(args->structureInput);
+                auto &out = *static_cast<rn_uc_shared_surface_resp *>(args->structureOutput);
+                out = {};
+                rc = gpuOwner->handleSharedSurface(in, out);
+            }
+            break;
         }
         IOLockUnlock(lock);
         return rc;
@@ -4899,6 +5050,7 @@ IOReturn RedNaviProbe::newUserClient(task_t owningTask, void *securityID, UInt32
     IOAccelRedNaviClient *c = OSTypeAlloc(IOAccelRedNaviClient);
     if (!c) return kIOReturnNoMemory;
     c->importTask = owningTask;
+    c->controlOnly = (type == RN_UC_TYPE_CONTROL);
     c->admin = IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
     if (!c->initWithTask(owningTask, securityID, type) || !c->attach(this) || !c->start(this)) {
         c->detach(this);
@@ -4911,7 +5063,15 @@ IOReturn RedNaviProbe::newUserClient(task_t owningTask, void *securityID, UInt32
 
 void RedNaviProbe::destroyBo(int idx) {
     RNLockGuard g(boLock);
+    destroyBoLocked(idx);
+}
+
+void RedNaviProbe::destroyBoLocked(int idx) {
     if (!bos || idx < 0 || idx >= static_cast<int>(kBoCap) || !bos[idx].size || bos[idx].quarantined) return;
+    if (bos[idx].extraRefs > 0) {
+        bos[idx].extraRefs--;
+        return;
+    }
     if (bos[idx].gart) {
         // The window a buffer lives in: the Navi 32 one on a Navi 32 card, the
         // one the native path opened on a Navi 33.
@@ -5531,7 +5691,7 @@ int RedNaviProbe::createHostBo(uint32_t size, bool writeCombine, bool gart) {
 // The pages have no GART address and no driver-provided CPU mapping.
 int RedNaviProbe::importNavi33HostBo(task_t task, uint64_t address, uint32_t size) {
     RNLockGuard guard(boLock);
-    if (!bos || boBytes + size > boBudget || hostImportBytes + size > 128ull * 1024 * 1024) return -1;
+    if (!bos || boBytes + size > boBudget || hostImportBytes + size > 512ull * 1024 * 1024) return -1;
     uint32_t slot = 0;
     while (slot < boCount && bos[slot].size) slot++;
     if (slot == kBoCap) return -1;
@@ -5569,6 +5729,86 @@ int RedNaviProbe::importNavi33HostBo(task_t task, uint64_t address, uint32_t siz
     boBytes += size;
     hostImportBytes += size;
     return static_cast<int>(slot);
+}
+
+void RedNaviProbe::publishNavi33SharedSurfaces() {
+    const char *const n[] = {"entries", "vram_bytes", "publishes", "hits", "misses", "imports", "evictions"};
+    const uint32_t v[] = {
+        sharedSurfaces.count,
+        static_cast<uint32_t>(sharedSurfaces.vramBytes),
+        sharedSurfaces.publishes,
+        sharedSurfaces.hits,
+        sharedSurfaces.misses,
+        sharedSurfaces.imports,
+        sharedSurfaces.evictions
+    };
+    rnPublish(this, "navi33-shared-surfaces", n, v, sizeof(v) / sizeof(v[0]));
+}
+
+IOReturn RedNaviProbe::handleSharedSurface(const rn_uc_shared_surface_req &req, rn_uc_shared_surface_resp &resp) {
+    if (!navi33Card || !navi33NativeReady || !navi33VramPoolReady) return kIOReturnUnsupported;
+    RNLockGuard g(boLock);
+    uint32_t boBytesOut = 0;
+    uint64_t genOut = 0;
+    bool ok = false;
+    if (req.op == RN_SHARED_SURF_RESERVE) {
+        auto allocBo = [this](uint32_t needBytes) -> int {
+            if (!bos) return -1;
+            int slot = -1;
+            for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
+            if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
+            if (slot < 0) return -1;
+            uint64_t off = 0;
+            if (!devPool.alloc(needBytes, &off)) return -1;
+            if (static_cast<uint32_t>(slot) == boCount) boCount++;
+            bos[slot] = {nullptr, nullptr, 0, needBytes, nullptr, false, nullptr, off, RN_BO_VRAM};
+            bos[slot].navi33 = true;
+            return slot;
+        };
+        auto freeBo = [this](int idx) { destroyBoLocked(idx); };
+        ok = sharedSurfaces.reserve(req.iosurface_id, req.plane, req.format, req.width, req.height,
+                                    req.bytes, allocBo, freeBo, &boBytesOut, &genOut);
+        if (ok && ((sharedSurfaces.count <= 8) || ((sharedSurfaces.evictions & 15u) == 1u)))
+            publishNavi33SharedSurfaces();
+    } else if (req.op == RN_SHARED_SURF_PUBLISH) {
+        ok = sharedSurfaces.publish(req.iosurface_id, req.plane, req.format, req.width, req.height,
+                                    req.bytes, req.iosurface_seed, &boBytesOut, &genOut);
+        if (ok && (sharedSurfaces.publishes <= 4 || (sharedSurfaces.publishes & 255u) == 0))
+            publishNavi33SharedSurfaces();
+    } else if (req.op == RN_SHARED_SURF_QUERY) {
+        ok = sharedSurfaces.query(req.iosurface_id, req.plane, req.format, req.width, req.height,
+                                  req.bytes, req.iosurface_seed, &boBytesOut, &genOut);
+        if (ok && (sharedSurfaces.hits <= 4 || (sharedSurfaces.hits & 255u) == 0))
+            publishNavi33SharedSurfaces();
+    } else {
+        return kIOReturnBadArgument;
+    }
+    resp.status = ok ? 1u : 0u;
+    resp.bo_bytes = ok ? boBytesOut : 0u;
+    resp.generation = ok ? genOut : 0u;
+    return kIOReturnSuccess;
+}
+
+int RedNaviProbe::importNavi33SharedSurfaceBo(uint32_t iosurfaceId, uint32_t plane, uint64_t bytes) {
+    RNLockGuard g(boLock);
+    if (!navi33Card || !navi33NativeReady || !bos) return -1;
+    const int idx = sharedSurfaces.lookupBoForImport(iosurfaceId, plane, bytes);
+    if (idx < 0 || idx >= static_cast<int>(kBoCap) || !bos[idx].size || bos[idx].dom != RN_BO_VRAM)
+        return -1;
+    bos[idx].extraRefs++;
+    if (sharedSurfaces.imports <= 4 || (sharedSurfaces.imports & 63u) == 0)
+        publishNavi33SharedSurfaces();
+    return idx;
+}
+
+void RedNaviProbe::releaseAllSharedSurfaces() {
+    if (!boLock) return;
+    RNLockGuard g(boLock);
+    for (uint32_t i = 0; i < rn_navi33::shared_surface::kCapacity; i++) {
+        if (!sharedSurfaces.entries[i].active) continue;
+        const int oldBo = sharedSurfaces.dropSlot(static_cast<int>(i));
+        if (oldBo >= 0) destroyBoLocked(oldBo);
+    }
 }
 
 int RedNaviProbe::createNavi33HostBo(uint32_t size) {
@@ -6109,6 +6349,13 @@ void RedNaviProbe::publishScanoutGeometry() {
     // builds the detailed timing the window server reads from it.
     const rn_mode m = navi33RnMode();
     { OSData *t = OSData::withBytes(&m, sizeof(m)); if (t) { setProperty("fb-timing", t); t->release(); } }
+    // The hardware cursor image (upstream 712e22a): 64 KB of VRAM the CPU-visible pool counts as an owner, mapped write-combine.
+    if (!cursorMap && kRNCursorVramOff + kRNCursorVramSize <= static_cast<uint64_t>(navi33Aperture->getLength())) {
+        cursorMd = IODeviceMemory::withSubRange(navi33Aperture, kRNCursorVramOff, kRNCursorVramSize);
+        cursorMap = cursorMd ? cursorMd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+        if (cursorMap) setProperty("cursor-hw", kOSBooleanTrue);
+        else IOLog("RedNavi: framebuffer: no mapping for the cursor image, the software cursor stays\n");
+    }
     IOLog("RedNavi: the geometry of the scanout: physical 0x%llx, %ux%u, pitch %u bytes, %ux%u@%u, %u kHz\n",
           (unsigned long long)phys, liveSurface.width, liveSurface.height, liveSurface.pitchBytes,
           liveTiming.hactive, liveTiming.vactive, m.refresh_hz, liveTiming.pclkKhz);
@@ -6658,7 +6905,7 @@ void RedNaviProbe::sdmaTest() {
         const uint64_t apLen = bar0Mem ? static_cast<uint64_t>(bar0Mem->getLength()) : 0;
         devPool.init(kVmTables + 7ull * kVmPoolPages * 4096, 0x3D0000000ull - (kVmTables + 7ull * kVmPoolPages * 4096));
         if (apLen >= 0x10000000ull) {
-            visPool.init(kRNScanoutVramOff + 0x02200000ull, 0x0C000000ull - (kRNScanoutVramOff + 0x02200000ull));
+            visPool.init(kRNCursorVramOff + kRNCursorVramSize, 0x0C000000ull - (kRNCursorVramOff + kRNCursorVramSize));
             visPool.add(0x0D000000ull, 0x10000000ull - 0x0D000000ull);
         }
         IOLog("RedNavi: VRAM allocator: %llu MB device-local, %llu MB CPU-visible\n", (uint64_t)(devPool.totalPages >> 8), (uint64_t)(visPool.totalPages >> 8));
@@ -12278,6 +12525,8 @@ bool RedNaviProbe::start(IOService *provider) {
                         visInput.tmrBytes = navi33TmrBytes;
                         visInput.ledgerOffset = navi33LedgerOffset;
                         visInput.ledgerBytes = navi33LedgerBytes;
+                        visInput.cursorOffset = kRNCursorVramOff;
+                        visInput.cursorBytes = kRNCursorVramSize;
                         const auto visPlan = rn_navi33::visible_pool::inspect(visInput);
                         navi33VisiblePoolError = static_cast<uint32_t>(visPlan.error);
                         navi33VisiblePoolCount = visPlan.count;
@@ -15258,6 +15507,7 @@ void RedNaviProbe::stop(IOService *provider) {
     rn_compute_lock_free();
     if (disc) { disc->release(); disc = nullptr; }
     if (vbiosCopy) { vbiosCopy->release(); vbiosCopy = nullptr; }
+    releaseAllSharedSurfaces();
     if (retainDma) IOLog("RedNavi: GPU shutdown not verified; host DMA backing retained until reboot\n");
     for (uint32_t i = 0; bos && i < boCount; i++) {
         if (bos[i].quarantined || (retainDma && bos[i].md) || (navi33NativeReady && bos[i].imported)) continue;

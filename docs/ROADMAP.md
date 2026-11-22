@@ -83,6 +83,7 @@ and the pipe of the family refuses its transaction, and that is the next rung.
 
 Notes:
 - The path from the running DMCUB to a first picture is laid out step by step in `DC_PLAN.md`.
+- Unsupported Metal characteristics on the current `RedNaviMTL/` path, ranked from most severe to lightest as a to-do list, are tracked in `M6_METAL_ROADMAP.md`.
 - PSP initialises before display and graphics; the display firmware (DMUB) is loaded through it.
 - The Navi 33 (RX 7600) bring-up is a separate ladder of one boot per checkpoint: `NAVI33_NATIVE_BOOT_LADDER.md`.
 - Each milestone should leave a test log format that users can paste into an issue.

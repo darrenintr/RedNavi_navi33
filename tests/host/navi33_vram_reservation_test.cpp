@@ -22,11 +22,11 @@ int main() {
     assert(p.consoleInsideBar);
     assert(p.console.offset == 0);
     assert(p.console.bytes == 8294400ull + 128ull);
-    assert(p.pageTable.offset == 255ull << 20);
-    assert(p.pageTable.bytes == 1ull << 20);
-    assert(p.scratch.offset == (255ull << 20) - 8192ull);
-    assert(p.dummy.offset == (255ull << 20) - 4096ull);
-    assert(p.vmTrees.offset == 0x0fafe000ull);
+    assert(p.pageTable.offset == 254ull << 20);
+    assert(p.pageTable.bytes == 2ull << 20);
+    assert(p.scratch.offset == (254ull << 20) - 8192ull);
+    assert(p.dummy.offset == (254ull << 20) - 4096ull);
+    assert(p.vmTrees.offset == 0x0f9fe000ull);
     assert(p.vmTrees.bytes == 4ull << 20);
     assert(p.candidateNonOverlapping);
     assert(!p.reservationOwned);
@@ -37,7 +37,7 @@ int main() {
     in.consoleHeight = 512;
     assert(v::inspect(in).error == v::Error::ConsoleOutsideBar);
 
-    in.consoleRawAddress = (in.barPhys + (254ull << 20)) | 1ull;
+    in.consoleRawAddress = (in.barPhys + (253ull << 20)) | 1ull;
     in.consoleRowBytes = 4096;
     in.consoleHeight = 256;
     assert(v::inspect(in).error == v::Error::CandidateOverlap);

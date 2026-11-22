@@ -90,6 +90,10 @@ typedef struct { uint32_t set; uint32_t binding; uint32_t count; } rn_air_descri
 // The number of the descriptors, or (unsigned)-1 when the module holds more of the types, of the constants or of the decorations than this function can look at,
 // which means that the plug-in does not know what the module reads.
 unsigned rn_air_spirv_descriptors(const uint32_t *spirv, size_t bytes, rn_air_descriptor *out, unsigned max);
+// Returns a 32-bit bitmask of vertex shader Input locations whose SPIR-V component type is OpTypeInt.
+uint32_t rn_air_spirv_vertex_int_locations(const uint32_t *spirv, size_t bytes);
+// Looks up the SPIR-V OpName of a descriptor variable at (set, binding). Returns 1 if found.
+int rn_air_spirv_binding_name(const uint32_t *spirv, size_t bytes, uint32_t set, uint32_t binding, char *out, size_t out_cap);
 
 #ifdef __cplusplus
 }

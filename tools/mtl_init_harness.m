@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
 
 int rn_mtl_color_planes(id<MTLDevice> device, const char *clip);
 
@@ -237,6 +238,181 @@ static int textureReuseTest(id<MTLDevice> device) {
     }
     puts("IOSurface GPU round-trip and buffer-backed assets preserved padded rows and detected seed-stable writes");
     return 0;
+}
+
+// The pipeline trace of the plug-in (RN_PROFILE_PIPELINE=1) is written to this process's stderr; the test counts
+// the upload_encode events of the texture through a pipe on stderr.
+static char clientErrBuf[1 << 20];
+static size_t clientErrLen;
+static int clientErrPipe[2] = {-1, -1};
+static int clientErrSaved = -1;
+
+static void clientCaptureStderr(void) {
+    if (clientErrPipe[0] >= 0 || pipe(clientErrPipe)) return;
+    clientErrSaved = dup(STDERR_FILENO);
+    dup2(clientErrPipe[1], STDERR_FILENO);
+    fcntl(clientErrPipe[0], F_SETFL, O_NONBLOCK);
+}
+
+static void clientRestoreStderr(void) {
+    if (clientErrPipe[0] < 0) return;
+    dup2(clientErrSaved, STDERR_FILENO);
+    close(clientErrSaved);
+    close(clientErrPipe[0]);
+    close(clientErrPipe[1]);
+    clientErrPipe[0] = clientErrPipe[1] = clientErrSaved = -1;
+}
+
+// Command buffers of the test upload only the client-memory texture: the destination is written by the GPU and
+// read back through getBytes, and a read-back is a readback_encode event, not an upload_encode one.
+static unsigned clientUploadCount(void) {
+    if (clientErrPipe[0] >= 0) {
+        char tmp[65536];
+        ssize_t n;
+        while ((n = read(clientErrPipe[0], tmp, sizeof(tmp))) > 0) {
+            if (clientErrLen + (size_t)n >= sizeof(clientErrBuf)) { clientErrLen = 0; continue; }
+            memcpy(clientErrBuf + clientErrLen, tmp, (size_t)n);
+            clientErrLen += (size_t)n;
+        }
+    }
+    const char *needle = "stage=upload_encode path=texture";
+    const size_t nl = strlen(needle);
+    unsigned count = 0;
+    for (size_t i = 0; i + nl <= clientErrLen; i++)
+        if (!memcmp(clientErrBuf + i, needle, nl)) count++;
+    return count;
+}
+
+// One command buffer that copies the client texture into the destination and reads the destination back.
+static MTLCommandBufferStatus clientRunCb(id<MTLCommandQueue> queue, id<MTLComputePipelineState> pso,
+                                        id<MTLTexture> tex, id<MTLTexture> dst, NSUInteger w, NSUInteger h,
+                                        NSUInteger bpr, uint8_t *out) {
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pso];
+    [enc setTexture:tex atIndex:0];
+    [enc setTexture:dst atIndex:1];
+    [enc dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    [enc endEncoding];
+    [cb commit]; [cb waitUntilCompleted];
+    [dst getBytes:out bytesPerRow:bpr fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+    return cb.status;
+}
+
+static int clientTextureTest(id<MTLDevice> device) {
+    // RN_CLIENT_TEXTURE_TEST: a texture over the caller's memory (the newTiledTextureWithBytesNoCopy:... entry point
+    // of CoreAnimation) is uploaded on the first command buffer that samples it and again only when its rows
+    // changed. The pixels are checked through a kernel that copies the texture into a second texture.
+    setenv("RN_PROFILE_PIPELINE", "1", 0);
+    id<MTLDevice> d = device;
+    NSString *source = @"#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        "kernel void client_copy(texture2d<float, access::read> src [[texture(0)]],\n"
+        "                        texture2d<float, access::write> dst [[texture(1)]],\n"
+        "                        uint2 gid [[thread_position_in_grid]]) {\n"
+        "    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;\n"
+        "    dst.write(src.read(gid), gid);\n"
+        "}\n";
+    NSError *e = nil;
+    id<MTLLibrary> lib = [d newLibraryWithSource:source options:nil error:&e];
+    if (!lib) { printf("client texture: no library: %s\n", e ? e.localizedDescription.UTF8String : "?"); return 1; }
+    MTLFunctionDescriptor *fd = [MTLFunctionDescriptor functionDescriptor];
+    fd.name = @"client_copy";
+    id<MTLFunction> fn = [lib newFunctionWithDescriptor:fd error:&e];
+    id<MTLComputePipelineState> pso = fn ? [d newComputePipelineStateWithFunction:fn error:&e] : nil;
+    if (!pso) { printf("client texture: no pipeline: %s\n", e ? e.localizedDescription.UTF8String : "?"); return 2; }
+    id<MTLCommandQueue> queue = [d newCommandQueue];
+    if (!queue) return 3;
+    clientCaptureStderr();
+    const BOOL noReuse = getenv("RN_DISABLE_ASSET_REUSE") != NULL;
+    const char *sampleEnv = getenv("RN_MTL_CLIENT_TEXTURE_SAMPLE");
+    const BOOL sampled = !noReuse && (!sampleEnv || strcmp(sampleEnv, "0") != 0);
+    SEL tiled = sel_registerName("newTiledTextureWithBytesNoCopy:length:descriptor:offset:bytesPerRow:");
+    int fails = 0;
+    const struct { NSUInteger w, h; } sizes[] = {{1280, 1024}, {64, 64}};
+    for (unsigned s = 0; s < 2; s++) {
+        const NSUInteger w = sizes[s].w, h = sizes[s].h, texel = 4, bpr = w * texel;
+        const NSUInteger len = (h - 1) * bpr + w * texel;
+        uint8_t *client = malloc(len), *out = malloc(len);
+        if (!client || !out) { free(client); free(out); fails++; break; }
+        for (NSUInteger i = 0; i < len; i++) client[i] = (uint8_t)(i * 131u + (i >> 3));
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> tex = ((id (*)(id, SEL, void *, NSUInteger, id, NSUInteger, NSUInteger))objc_msgSend)(
+            d, tiled, client, len, td, 0, bpr);
+        MTLTextureDescriptor *od = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
+        od.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        id<MTLTexture> dst = tex ? [d newTextureWithDescriptor:od] : nil;
+        if (!tex || !dst) {
+            printf("  FAIL: %lux%lu texture over client memory %p, destination %p\n",
+                   (unsigned long)w, (unsigned long)h, (__bridge void *)tex, (__bridge void *)dst);
+            fails++;
+        } else {
+            const unsigned base = clientUploadCount();
+            unsigned last = base;
+            // RN_CLIENT_SAMPLE_STEP of rn_surface_rows.h: the sampled check covers one residue class of rows.
+            enum { kSampleStep = 4 };
+            if (sampled && w * texel * h >= (4u << 20)) {
+                // An unchanged big texture costs one residue class of rows per command buffer: nothing uploads
+                // after the first sync; a change as tall as the step is seen by the next check; any other change
+                // within RN_CLIENT_SAMPLE_STEP command buffers.
+                for (unsigned step = 0; step < 10; step++) {
+                    if (step == 9) {
+                        const NSUInteger y0 = h / 3;
+                        for (unsigned r = 0; r < kSampleStep; r++) client[(y0 + r) * bpr + 8 * texel] ^= 0x5a;
+                    }
+                    const MTLCommandBufferStatus st = clientRunCb(queue, pso, tex, dst, w, h, bpr, out);
+                    const unsigned uploads = clientUploadCount();
+                    const unsigned want = last + (step == 0 || step == 9 ? 1 : 0);
+                    const int bad = st != MTLCommandBufferStatusCompleted || memcmp(out, client, len) != 0;
+                    printf("  %lux%lu cb%u: uploads %u -> %u (want %u), pixels %s\n",
+                           (unsigned long)w, (unsigned long)h, step + 1, last, uploads, want, bad ? "WRONG" : "match");
+                    if (bad || uploads != want) fails++;
+                    last = uploads;
+                }
+                // One byte in the middle of the texture: the check whose residue class covers its row uploads.
+                client[(h / 2) * bpr + (w / 2) * texel + 2] ^= 0x33;
+                int detected = 0;
+                for (unsigned attempt = 0; attempt < kSampleStep && !detected; attempt++) {
+                    const MTLCommandBufferStatus st = clientRunCb(queue, pso, tex, dst, w, h, bpr, out);
+                    const unsigned uploads = clientUploadCount();
+                    const int bad = st != MTLCommandBufferStatusCompleted;
+                    printf("  %lux%lu change cb%u: uploads %u -> %u%s\n", (unsigned long)w, (unsigned long)h,
+                           attempt + 1, last, uploads, uploads > last ? " (uploaded)" : "");
+                    if (uploads > last) {
+                        detected = 1;
+                        if (bad || memcmp(out, client, len) != 0) {
+                            printf("  %lux%lu change cb%u: pixels WRONG\n", (unsigned long)w, (unsigned long)h, attempt + 1);
+                            fails++;
+                        }
+                    }
+                    last = uploads;
+                }
+                if (!detected) {
+                    printf("  %lux%lu: the one-byte change was not uploaded within %u command buffers\n",
+                           (unsigned long)w, (unsigned long)h, kSampleStep);
+                    fails++;
+                }
+            } else {
+                for (unsigned step = 0; step < 4; step++) {
+                    // step 2 changes one byte of the last row before the command buffer.
+                    if (step == 2) client[(h - 1) * bpr + (w - 1) * texel + 1] ^= 0x5a;
+                    const MTLCommandBufferStatus st = clientRunCb(queue, pso, tex, dst, w, h, bpr, out);
+                    const unsigned uploads = clientUploadCount();
+                    const unsigned want = last + ((step == 0 || step == 2 || noReuse) ? 1 : 0);
+                    const int bad = st != MTLCommandBufferStatusCompleted || memcmp(out, client, len) != 0;
+                    printf("  %lux%lu cb%u: uploads %u -> %u (want %u), pixels %s\n",
+                           (unsigned long)w, (unsigned long)h, step + 1, last, uploads, want, bad ? "WRONG" : "match");
+                    if (bad || uploads != want) fails++;
+                    last = uploads;
+                }
+            }
+        }
+        free(client); free(out);
+    }
+    clientRestoreStderr();
+    printf("client-memory textures through Metal on RADV: %s\n", fails ? "FAILED" : "all checks passed");
+    return fails ? 1 : 0;
 }
 
 static int capturePressure(id<MTLDevice> device) {
@@ -660,6 +836,7 @@ int main(int argc, char **argv) {
             if (getenv("RN_HEAP_TEST")) return heapTest(r);
             if (getenv("RN_FRAMES_IN_FLIGHT_TEST")) return framesInFlightTest(r);
             if (getenv("RN_ASSET_REUSE_TEST")) return textureReuseTest(r);
+            if (getenv("RN_CLIENT_TEXTURE_TEST")) return clientTextureTest(r);
             if (getenv("RN_TEXTURE_CAPS_TEST")) {
                 id<MTLDevice> device = r;
                 BOOL valid = [device supportsTextureSampleCount:1] && ![device supportsTextureSampleCount:0] &&

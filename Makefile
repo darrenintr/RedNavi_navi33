@@ -417,6 +417,8 @@ test:
 	./build/navi33_vram_ledger_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_allocator_carve_test.cpp -o build/navi33_allocator_carve_test
 	./build/navi33_allocator_carve_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_shared_surface_test.cpp -o build/navi33_shared_surface_test
+	./build/navi33_shared_surface_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p7_runtime_test.cpp -o build/navi33_p7_runtime_test
 	./build/navi33_p7_runtime_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p7_postpsp_test.cpp -o build/navi33_p7_postpsp_test

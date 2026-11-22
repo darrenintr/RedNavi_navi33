@@ -34,6 +34,10 @@ run() {
 }
 
 run vulkan "$OUT/rn_mtl_selftest" "$RN_VK_DIR"
+# The same live round trips with the direct host<->image copies (RN_VK_DIRECT_TRANSFER=1 turns the bounce buffer off).
+run vulkan-direct env RN_VK_DIRECT_TRANSFER=1 "$OUT/rn_mtl_selftest" "$RN_VK_DIR"
+# And with the surface-image recycle off: a gone surface's image must not be handed to a new one.
+run vulkan-norecycle env RN_VK_SURFACE_RECYCLE=0 "$OUT/rn_mtl_selftest" "$RN_VK_DIR"
 run compute env RN_COMPUTE_TEST=1 "$HARNESS" "$BUNDLE"
 run blit env RN_BLIT_TEST=1 "$HARNESS" "$BUNDLE"
 run events env RN_EVENT_TEST=1 "$HARNESS" "$BUNDLE"
@@ -47,6 +51,12 @@ run asset-reuse env RN_ASSET_REUSE_TEST=1 "$HARNESS" "$BUNDLE"
 run asset-reuse-damage env RN_MTL_SURFACE_DAMAGE=1 RN_ASSET_REUSE_TEST=1 "$HARNESS" "$BUNDLE"
 # The audit run of the seed: every surface is compared, so a producer that changes the pixels without moving the seed is seen at once.
 run asset-reuse-audit env RN_MTL_SURFACE_SEED=0 RN_ASSET_REUSE_TEST=1 "$HARNESS" "$BUNDLE"
+# Textures over the caller's memory: uploaded once, again only when the rows changed, and every time with the comparison off.
+# The sampled run (default) checks the residue-class check of big client textures; the other two pin the exact
+# expectations with it off.
+run client-texture env RN_CLIENT_TEXTURE_TEST=1 RN_MTL_CLIENT_TEXTURE_SAMPLE=0 RN_PROFILE_PIPELINE=1 "$HARNESS" "$BUNDLE"
+run client-texture-sampled env RN_CLIENT_TEXTURE_TEST=1 RN_PROFILE_PIPELINE=1 "$HARNESS" "$BUNDLE"
+run client-texture-noreuse env RN_DISABLE_ASSET_REUSE=1 RN_MTL_CLIENT_TEXTURE_SAMPLE=0 RN_CLIENT_TEXTURE_TEST=1 RN_PROFILE_PIPELINE=1 "$HARNESS" "$BUNDLE"
 run iosurface-cpu-blit env RN_MTL_IOSURFACE_HOST_IMPORT=1 RN_MTL_IOSURFACE_HOST_IMPORT_TEST=1 \
     RN_MTL_SURFACE_SEED=0 RN_ASSET_REUSE_TEST=1 RN_PROFILE_PIPELINE=1 RN_PROFILE_TRACE_FILE= "$HARNESS" "$BUNDLE"
 if /usr/bin/grep -q 'stage=import path=gpu_host_copy ' "$LOGS/iosurface-cpu-blit.log"; then

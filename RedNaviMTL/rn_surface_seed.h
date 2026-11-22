@@ -37,6 +37,11 @@ static inline int rn_surface_seed_unchanged(int seedValid, uint32_t seed, uint32
     return seedValid && seed == lastSeed;
 }
 
+static inline int rn_surface_seed_wrapper_unchanged(int wrapperSeedValid, uint32_t wrapperSeed,
+                                                    int cacheSeedValid, uint32_t cacheSeed, uint32_t seed) {
+    return wrapperSeedValid && wrapperSeed == seed && rn_surface_seed_unchanged(cacheSeedValid, seed, cacheSeed);
+}
+
 // The audit of the seed of the surfaces.
 //
 // The counters are drained when the log line is written and not before. The

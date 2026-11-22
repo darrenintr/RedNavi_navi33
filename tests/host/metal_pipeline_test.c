@@ -3,7 +3,9 @@
 #include "../../RedNaviMTL/rn_vk.c"
 #include "../../RedNaviMTL/rn_surface_rows.h"
 #include "../../RedNaviMTL/rn_surface_seed.h"
+#include "../../RedNaviMTL/rn_ms_patch.h"
 #include <assert.h>
+#include <fcntl.h>
 
 static struct {
     pthread_mutex_t lock;
@@ -354,6 +356,34 @@ static void test_surface_rows(void) {
     assert(rn_copy_texture_rows(mirror, 2, (uint8_t[]){1, 2, 3, 4}, 2, 2, 2, 1, NULL, NULL) == 4);
 }
 
+static void test_rows_sample_equal(void) {
+    // Equal buffers: every phase reports equal, whatever the step.
+    uint8_t dst[8 * 8], src[8 * 8];
+    for (unsigned i = 0; i < sizeof(dst); i++) dst[i] = src[i] = (uint8_t)(i * 7 + 3);
+    for (unsigned step = 0; step <= 5; step++)
+        for (unsigned phase = 0; phase < 6; phase++)
+            assert(rn_rows_sample_equal(dst, 8, src, 8, 8, 8, step, phase));
+    // One changed row: only the phases whose residue class covers that row see it.
+    const size_t changed = 5;
+    src[changed * 8] ^= 0xFF;
+    for (unsigned step = 1; step <= 4; step++)
+        for (unsigned phase = 0; phase < step; phase++)
+            assert(rn_rows_sample_equal(dst, 8, src, 8, 8, 8, step, phase) == (phase != changed % step));
+    // Padded pitches: all 8 rows at their own stride, so the change in row 5 is seen.
+    uint8_t pdst[8 * 10], psrc[8 * 12];
+    memset(pdst, 0, sizeof(pdst)); memset(psrc, 0, sizeof(psrc));
+    for (unsigned y = 0; y < 8; y++) {
+        memcpy(pdst + y * 10, dst + y * 8, 8);
+        memcpy(psrc + y * 12, src + y * 8, 8);
+    }
+    assert(!rn_rows_sample_equal(pdst, 10, psrc, 12, 8, 8, 1, 0));
+    psrc[5 * 12] = pdst[5 * 10];
+    assert(rn_rows_sample_equal(pdst, 10, psrc, 12, 8, 8, 1, 0));
+    // The padding bytes are never read.
+    pdst[9] = 0xAA; psrc[11] = 0xBB;
+    assert(rn_rows_sample_equal(pdst, 10, psrc, 12, 8, 8, 1, 0));
+}
+
 // The seed of a surface is what says whether its content moved. The comparison is skipped only when the seed did not move and
 // the last sync succeeded; the fast path is on, and RN_MTL_SURFACE_SEED=0 asks for the comparison of every surface (the audit run).
 static void test_surface_seed(void) {
@@ -367,6 +397,9 @@ static void test_surface_seed(void) {
     assert(rn_surface_seed_unchanged(1, 7, 7));
     assert(!rn_surface_seed_unchanged(1, 8, 7));       // the seed moved: the surface is compared
     assert(!rn_surface_seed_unchanged(0, 7, 7));       // the last sync failed: the seed is no baseline
+    assert(rn_surface_seed_wrapper_unchanged(1, 1, 1, 1, 1));
+    assert(!rn_surface_seed_wrapper_unchanged(0, 0, 1, 1, 1));  // fresh wrapper over recycled IOSurfaceID with same seed
+    assert(!rn_surface_seed_wrapper_unchanged(1, 2, 1, 1, 1));  // wrapper saw a different seed than cached image
 }
 
 // The audit of the seed counts the comparisons of a window. The counters are drained when the line of the plug-in is written: a
@@ -699,6 +732,41 @@ static void test_render_fixes(void) {
     assert(reused == surf && reused->hostStale == 1);
     uint32_t seed = 0; int untrusted = 0; unsigned clean = 99;
     assert(rn_vk_image_surface_seed(reused, &seed, &untrusted, &clean) == 1 && seed == 123 && untrusted == 1 && clean == 0);
+    // 5. Invalidating a cached surface clears seed/GPU/host-import state on all matching cached siblings
+    //    (e.g. after syncToSurface or recycled IOSurfaceID), while preserving mirrorValid, untrusted, and other planes/IDs.
+    rn_vk_image *sib1 = cached_surface(0, 16, 96);
+    rn_vk_image *sib2 = cached_surface(0, 16, 96);
+    rn_vk_image *otherPlane = cached_surface(1, 16, 96);
+    rn_vk_image *otherId = cached_surface(0, 16, 96);
+    otherId->surfId = 99;
+    sib1->mirrorValid = 1; sib1->initialized = 1;
+    sib2->mirrorValid = 1; sib2->initialized = 1;
+    otherPlane->mirrorValid = 1; otherPlane->initialized = 1;
+    otherId->mirrorValid = 1; otherId->initialized = 1;
+    rn_vk_image_set_surface_seed(sib1, 1, 1, 0, 8);
+    rn_vk_image_set_gpu_seed(sib1, 1);
+    rn_vk_image_set_host_imported(sib1, 1);
+    rn_vk_image_set_shared_vram_gen(sib1, 42);
+    rn_vk_image_set_surface_seed(sib2, 1, 1, 1, 0);
+    rn_vk_image_set_surface_seed(otherPlane, 1, 1, 0, 8);
+    rn_vk_image_set_surface_seed(otherId, 1, 1, 0, 8);
+    rn_vk_image_destroy(&svk, sib1);
+    rn_vk_image_destroy(&svk, sib2);
+    rn_vk_image_destroy(&svk, otherPlane);
+    rn_vk_image_destroy(&svk, otherId);
+    rn_vk_invalidate_cached_surface(&svk, 17, 0);
+    assert(sib1->surfSeedValid == 0 && sib1->seedClean == 0 && sib1->gpuSeedValid == 0 &&
+           sib1->hostImported == 0 && sib1->sharedVramGen == 0 && sib1->mirrorValid == 1);
+    assert(sib2->surfSeedValid == 0 && sib2->seedUntrusted == 1 && sib2->mirrorValid == 1);
+    assert(otherPlane->surfSeedValid == 1 && otherPlane->seedClean == 8);
+    assert(otherId->surfSeedValid == 1 && otherId->seedClean == 8);
+    for (unsigned i = 0; i < RN_VK_IMAGE_CACHE_COUNT; i++) {
+        if (svk.imageCache[i]) {
+            free(svk.imageCache[i]->stage);
+            free(svk.imageCache[i]);
+            svk.imageCache[i] = NULL;
+        }
+    }
     free(reused->stage);
     free(reused);
     pthread_mutex_destroy(&svk.retireLock);
@@ -785,6 +853,438 @@ static void test_deferred_destroy_while_in_flight(rn_vk *vk) {
     assert(slabMock.freedMems == 3);
 }
 
+// Records the buffer copies of the bounce path: which buffers, offsets and sizes.
+static struct {
+    unsigned bufferCopies, bufToImg, imgToBuf, barriers;
+    VkBuffer lastSrc, lastDst, imgCopySrc, imgCopyDst;
+    VkDeviceSize lastSrcOff, lastDstOff, lastSize;
+} bounceMock;
+
+static void bounce_copy_buffer(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, uint32_t count, const VkBufferCopy *regions) {
+    assert(cb && count == 1 && regions);
+    bounceMock.bufferCopies++;
+    bounceMock.lastSrc = src; bounceMock.lastDst = dst;
+    bounceMock.lastSrcOff = regions[0].srcOffset; bounceMock.lastDstOff = regions[0].dstOffset; bounceMock.lastSize = regions[0].size;
+}
+static void bounce_buf_to_img(VkCommandBuffer cb, VkBuffer src, VkImage dst, VkImageLayout layout,
+                              uint32_t count, const VkBufferImageCopy *copies) {
+    (void)cb; (void)dst; (void)layout; (void)count; (void)copies;
+    bounceMock.bufToImg++;
+    bounceMock.imgCopySrc = src;
+}
+static void bounce_img_to_buf(VkCommandBuffer cb, VkImage img, VkImageLayout layout, VkBuffer dst,
+                              uint32_t count, const VkBufferImageCopy *copies) {
+    (void)cb; (void)img; (void)layout; (void)count; (void)copies;
+    bounceMock.imgToBuf++;
+    bounceMock.imgCopyDst = dst;
+}
+
+static void test_bounce_transfer(void) {
+    // The transfers below are not part of the traced pipeline; keep them out of the caller's event list.
+    unsetenv("RN_PROFILE_PIPELINE");
+    configure_profile();
+    rn_vk svk;
+    init_slab_mock_vk(&svk);
+    svk.CmdCopyBuffer = bounce_copy_buffer;
+    svk.CmdCopyBufferToImage = bounce_buf_to_img;
+    svk.CmdCopyImageToBuffer = bounce_img_to_buf;
+    slabMock.reqSize = RN_VK_BOUNCE_BYTES;
+    slabMock.reqAlign = 4096;
+    rn_vk_buffer staging = {.buf = (VkBuffer)(uintptr_t)0x5150, .size = 4u << 20};
+    rn_vk_image big = {.w = 1024, .h = 1024, .d = 1, .layers = 1, .levels = 1, .texel = 4,
+        .img = (VkImage)(uintptr_t)0x6161, .stage = &staging, .initialized = 1,
+        .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .viewType = VK_IMAGE_VIEW_TYPE_2D};
+    rn_vk_buffer smallStage = {.buf = (VkBuffer)(uintptr_t)0x5252, .size = 256u << 10};
+    rn_vk_image small = {.w = 256, .h = 256, .d = 1, .layers = 1, .levels = 1, .texel = 4,
+        .img = (VkImage)(uintptr_t)0x6262, .stage = &smallStage, .initialized = 1,
+        .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .viewType = VK_IMAGE_VIEW_TYPE_2D};
+    const VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)0x777;
+
+    // Default: a transfer over 1 MiB goes through the device-local bounce buffer, created once.
+    unsetenv("RN_VK_DIRECT_TRANSFER");
+    configure_vk_env();
+    memset(&bounceMock, 0, sizeof(bounceMock));
+    transfer_image(&svk, cb, &big, 1);
+    assert(svk.bounce && bounceMock.bufferCopies == 1 && bounceMock.bufToImg == 1);
+    assert(bounceMock.lastSrc == staging.buf && bounceMock.lastDst == svk.bounce);
+    assert(!bounceMock.lastSrcOff && !bounceMock.lastDstOff && bounceMock.lastSize == (VkDeviceSize)(4u << 20));
+    assert(bounceMock.imgCopySrc == svk.bounce);
+    const unsigned bufs = slabMock.bufs;
+    transfer_image(&svk, cb, &big, 1);
+    assert(slabMock.bufs == bufs && bounceMock.bufferCopies == 2);
+
+    // A dirty row range under 1 MiB stays on the direct copy.
+    big.dirtyFirst = 100; big.dirtyEnd = 200;
+    memset(&bounceMock, 0, sizeof(bounceMock));
+    transfer_image(&svk, cb, &big, 1);
+    assert(!bounceMock.bufferCopies && bounceMock.bufToImg == 1 && bounceMock.imgCopySrc == staging.buf);
+
+    // A dirty row range over 1 MiB bounces at the range's own offset.
+    big.dirtyFirst = 100; big.dirtyEnd = 400;
+    memset(&bounceMock, 0, sizeof(bounceMock));
+    transfer_image(&svk, cb, &big, 1);
+    assert(bounceMock.bufferCopies == 1 && bounceMock.bufToImg == 1);
+    assert(bounceMock.lastSrc == staging.buf && bounceMock.lastDst == svk.bounce);
+    assert(bounceMock.lastSrcOff == 100u * 4096 && bounceMock.lastDstOff == 100u * 4096 &&
+           bounceMock.lastSize == 300u * 4096);
+    assert(bounceMock.imgCopySrc == svk.bounce);
+    big.dirtyEnd = 0;
+
+    // Readback of a large image: image -> bounce -> staging, the whole range.
+    memset(&bounceMock, 0, sizeof(bounceMock));
+    transfer_image(&svk, cb, &big, 0);
+    assert(bounceMock.imgToBuf == 1 && bounceMock.imgCopyDst == svk.bounce && bounceMock.bufferCopies == 1);
+    assert(bounceMock.lastSrc == svk.bounce && bounceMock.lastDst == staging.buf &&
+           !bounceMock.lastSrcOff && !bounceMock.lastDstOff && bounceMock.lastSize == (VkDeviceSize)(4u << 20));
+
+    // A sub-1 MiB image keeps the direct copy in both directions.
+    memset(&bounceMock, 0, sizeof(bounceMock));
+    transfer_image(&svk, cb, &small, 1);
+    transfer_image(&svk, cb, &small, 0);
+    assert(!bounceMock.bufferCopies && bounceMock.bufToImg == 1 && bounceMock.imgToBuf == 1 &&
+           bounceMock.imgCopySrc == smallStage.buf && bounceMock.imgCopyDst == smallStage.buf);
+    pthread_mutex_destroy(&svk.retireLock);
+    pthread_mutex_destroy(&svk.slabLock);
+    pthread_mutex_destroy(&svk.renderPoolLock);
+    pthread_mutex_destroy(&svk.submitLock);
+
+    // RN_VK_DIRECT_TRANSFER=1: the direct copy is used even for the large image, and no bounce is made.
+    setenv("RN_VK_DIRECT_TRANSFER", "1", 1);
+    configure_vk_env();
+    rn_vk svk2;
+    init_slab_mock_vk(&svk2);
+    svk2.CmdCopyBuffer = bounce_copy_buffer;
+    svk2.CmdCopyBufferToImage = bounce_buf_to_img;
+    svk2.CmdCopyImageToBuffer = bounce_img_to_buf;
+    memset(&bounceMock, 0, sizeof(bounceMock));
+    transfer_image(&svk2, cb, &big, 1);
+    transfer_image(&svk2, cb, &big, 0);
+    assert(!svk2.bounce && !bounceMock.bufferCopies && bounceMock.bufToImg == 1 && bounceMock.imgToBuf == 1 &&
+           bounceMock.imgCopySrc == staging.buf && bounceMock.imgCopyDst == staging.buf);
+    pthread_mutex_destroy(&svk2.retireLock);
+    pthread_mutex_destroy(&svk2.slabLock);
+    pthread_mutex_destroy(&svk2.renderPoolLock);
+    pthread_mutex_destroy(&svk2.submitLock);
+
+    unsetenv("RN_VK_DIRECT_TRANSFER");
+    configure_vk_env();
+}
+
+// RN_PROFILE_PIPELINE_SECONDS stops the trace by itself: events flow until the deadline, then rn_profile_start
+// returns 0 and rn_profile_end emits nothing. The events also go to stderr; they are captured in a pipe so the
+// caller's own trace check sees none of them.
+static void test_profile_deadline(void) {
+    int pfd[2];
+    assert(pipe(pfd) == 0);
+    int savedErr = dup(STDERR_FILENO);
+    assert(savedErr >= 0);
+    assert(dup2(pfd[1], STDERR_FILENO) == STDERR_FILENO);
+    fcntl(pfd[0], F_SETFL, O_NONBLOCK);
+    setenv("RN_PROFILE_PIPELINE", "1", 1);
+    setenv("RN_PROFILE_PIPELINE_SECONDS", "1", 1);
+    configure_profile();
+    uint64_t start = rn_profile_start();
+    assert(start != 0);
+    rn_profile_end("test", "before_deadline", start, 0, -1);
+    sleep(2);
+    assert(rn_profile_start() == 0);
+    assert(rn_profile_start() == 0);   // switched off for good
+    rn_profile_end("test", "after_deadline", rn_profile_start(), 0, -1);   // start is 0: nothing is emitted
+    char buf[8192];
+    size_t n = 0;
+    ssize_t r;
+    while ((r = read(pfd[0], buf + n, sizeof(buf) - 1 - n)) > 0) n += (size_t)r;
+    buf[n] = 0;
+    assert(strstr(buf, "stage=test path=before_deadline"));
+    assert(!strstr(buf, "after_deadline"));
+    dup2(savedErr, STDERR_FILENO);
+    close(savedErr);
+    close(pfd[0]);
+    close(pfd[1]);
+    unsetenv("RN_PROFILE_PIPELINE");
+    unsetenv("RN_PROFILE_PIPELINE_SECONDS");
+    configure_profile();
+    assert(rn_profile_start() == 0);
+}
+
+static void test_ms_patch_and_shared_vram(void) {
+    const char *msl =
+        "struct S { texture2d_ms<float, access::read> m; };\n"
+        "fragment float4 f(texture2d<float> a [[texture(0)]], texture2d_ms<float, access::read> b [[texture(2)]]) {\n"
+        "  return b.read(uint2(0), 1u);\n"
+        "}\n";
+    uint32_t mask = 0;
+    char *rewritten = rn_msl_rewrite_texture2d_ms(msl, strlen(msl), &mask);
+    assert(rewritten && mask == (1u << 2));
+    assert(!strstr(rewritten, "texture2d_ms") && strstr(rewritten, "texture2d<float, access::read> b [[texture(2)]]"));
+    free(rewritten);
+
+    const uint32_t spv[] = {
+        0x07230203u, 0x00010000u, 0u, 14u, 0u,
+        (4u << 16) | 71u, 7u, 34u, 1u,
+        (4u << 16) | 71u, 7u, 33u, 32u,
+        (4u << 16) | 71u, 8u, 34u, 1u,
+        (4u << 16) | 71u, 8u, 33u, 34u,
+        (3u << 16) | 22u, 2u, 32u,
+        (4u << 16) | 23u, 3u, 2u, 4u,
+        (4u << 16) | 21u, 4u, 32u, 0u,
+        (9u << 16) | 25u, 5u, 2u, 1u, 0u, 0u, 0u, 1u, 0u,
+        (4u << 16) | 32u, 6u, 0u, 5u,
+        (4u << 16) | 59u, 6u, 7u, 0u,
+        (4u << 16) | 59u, 6u, 8u, 0u,
+        (4u << 16) | 43u, 4u, 10u, 1u,
+        (4u << 16) | 61u, 5u, 9u, 8u,
+        (7u << 16) | 95u, 3u, 11u, 9u, 12u, 0x02u, 10u,
+        (5u << 16) | 103u, 13u, 13u, 9u, 10u
+    };
+    const uint32_t msBind = 34u;
+    uint32_t *out = NULL;
+    size_t outBytes = 0;
+    assert(rn_spirv_patch_ms_textures(spv, sizeof(spv), 1u, &msBind, 1u, &out, &outBytes));
+    assert(out && out[3] == 16u);
+    free(out);
+
+    // Test cached shared VRAM buffer lifecycle on rn_vk_image.
+    rn_vk svk;
+    init_slab_mock_vk(&svk);
+    svk.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    svk.GetMemoryHostPointerPropertiesEXT = mock_host_ptr_props;
+    svk.bridgeReadOnlyHostImport = mock_read_only_host_import;
+    slabMock.reqSize = 4096;
+    slabMock.reqAlign = 4096;
+    rn_vk_image *surf = cached_surface(0, 16, 96);
+    const uint64_t tokA = (1ull << 62) | (17ull << 12);
+    rn_vk_buffer *sb0 = rn_vk_image_shared_vram(&svk, surf, tokA, 4096);
+    assert(sb0 && slabMock.mems == 1 && rn_vk_image_shared_vram(&svk, surf, tokA, 4096) == sb0 && slabMock.mems == 1);
+    rn_vk_image_set_shared_vram_gen(surf, 77);
+    assert(rn_vk_image_shared_vram_gen(surf) == 77);
+    // Survives imageCache round-trip without re-importing.
+    rn_vk_image_destroy(&svk, surf);
+    rn_vk_image *reused = rn_vk_image_create_surface_plane(&svk, RN_VK_BGRA8, 3, 6, 17, 0, 16);
+    assert(reused == surf && rn_vk_image_shared_vram_gen(reused) == 77 && rn_vk_image_shared_vram(&svk, reused, tokA, 4096) == sb0 && slabMock.mems == 1);
+    reused->allocationBytes = vk_image_cache_bytes_limit + 4096;
+    free(reused->stage);
+    reused->stage = NULL;
+    rn_vk_image_destroy(&svk, reused);
+    assert(slabMock.freedMems == 1);
+    pthread_mutex_destroy(&svk.slabLock);
+    pthread_mutex_destroy(&svk.retireLock);
+    pthread_mutex_destroy(&svk.renderPoolLock);
+    pthread_mutex_destroy(&svk.submitLock);
+}
+
+static struct {
+    unsigned rpCount, gpCount, fbCount;
+    uint32_t lastRpAttCount, lastSubpassColorCount, lastColorRef[8], lastDepthRef;
+    VkBool32 lastPrimRestart;
+    uint32_t lastBlendAttCount;
+    VkBool32 lastBlendEnable[8];
+    uint32_t lastFbAttCount;
+    VkImageView lastFbViews[9];
+    VkImageAspectFlags lastViewAspect;
+} tier1Mock;
+
+static VkResult t1_create_shader(VkDevice d, const VkShaderModuleCreateInfo *i, const VkAllocationCallbacks *a, VkShaderModule *o) {
+    (void)d; (void)i; (void)a; *o = (VkShaderModule)(uintptr_t)1; return VK_SUCCESS;
+}
+static void t1_destroy_shader(VkDevice d, VkShaderModule m, const VkAllocationCallbacks *a) { (void)d; (void)m; (void)a; }
+static VkResult t1_create_dsl(VkDevice d, const VkDescriptorSetLayoutCreateInfo *i, const VkAllocationCallbacks *a, VkDescriptorSetLayout *o) {
+    (void)d; (void)i; (void)a; *o = (VkDescriptorSetLayout)(uintptr_t)1; return VK_SUCCESS;
+}
+static void t1_destroy_dsl(VkDevice d, VkDescriptorSetLayout l, const VkAllocationCallbacks *a) { (void)d; (void)l; (void)a; }
+static VkResult t1_create_pl(VkDevice d, const VkPipelineLayoutCreateInfo *i, const VkAllocationCallbacks *a, VkPipelineLayout *o) {
+    (void)d; (void)i; (void)a; *o = (VkPipelineLayout)(uintptr_t)1; return VK_SUCCESS;
+}
+static void t1_destroy_pl(VkDevice d, VkPipelineLayout l, const VkAllocationCallbacks *a) { (void)d; (void)l; (void)a; }
+static VkResult t1_create_rp(VkDevice d, const VkRenderPassCreateInfo *info, const VkAllocationCallbacks *a, VkRenderPass *o) {
+    (void)d; (void)a;
+    tier1Mock.rpCount++;
+    tier1Mock.lastRpAttCount = info->attachmentCount;
+    tier1Mock.lastSubpassColorCount = info->pSubpasses[0].colorAttachmentCount;
+    for (uint32_t i = 0; i < tier1Mock.lastSubpassColorCount && i < 8; i++)
+        tier1Mock.lastColorRef[i] = info->pSubpasses[0].pColorAttachments[i].attachment;
+    tier1Mock.lastDepthRef = info->pSubpasses[0].pDepthStencilAttachment
+        ? info->pSubpasses[0].pDepthStencilAttachment->attachment : VK_ATTACHMENT_UNUSED;
+    *o = (VkRenderPass)(uintptr_t)1;
+    return VK_SUCCESS;
+}
+static void t1_destroy_rp(VkDevice d, VkRenderPass rp, const VkAllocationCallbacks *a) { (void)d; (void)rp; (void)a; }
+static VkResult t1_create_gp(VkDevice d, VkPipelineCache c, uint32_t n, const VkGraphicsPipelineCreateInfo *info, const VkAllocationCallbacks *a, VkPipeline *o) {
+    (void)d; (void)c; (void)n; (void)a;
+    tier1Mock.gpCount++;
+    tier1Mock.lastPrimRestart = info->pInputAssemblyState->primitiveRestartEnable;
+    tier1Mock.lastBlendAttCount = info->pColorBlendState->attachmentCount;
+    for (uint32_t i = 0; i < tier1Mock.lastBlendAttCount && i < 8; i++)
+        tier1Mock.lastBlendEnable[i] = info->pColorBlendState->pAttachments[i].blendEnable;
+    *o = (VkPipeline)(uintptr_t)1;
+    return VK_SUCCESS;
+}
+static void t1_destroy_pipe(VkDevice d, VkPipeline p, const VkAllocationCallbacks *a) { (void)d; (void)p; (void)a; }
+static VkResult t1_create_fb(VkDevice d, const VkFramebufferCreateInfo *info, const VkAllocationCallbacks *a, VkFramebuffer *o) {
+    (void)d; (void)a;
+    tier1Mock.fbCount++;
+    tier1Mock.lastFbAttCount = info->attachmentCount;
+    for (uint32_t i = 0; i < info->attachmentCount && i < 9; i++)
+        tier1Mock.lastFbViews[i] = info->pAttachments[i];
+    *o = (VkFramebuffer)(uintptr_t)1;
+    return VK_SUCCESS;
+}
+static void t1_destroy_fb(VkDevice d, VkFramebuffer fb, const VkAllocationCallbacks *a) { (void)d; (void)fb; (void)a; }
+static void t1_format_props(VkPhysicalDevice pd, VkFormat f, VkFormatProperties *p) {
+    (void)pd; (void)f;
+    memset(p, 0, sizeof(*p));
+    p->optimalTilingFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+}
+static VkResult t1_create_view(VkDevice d, const VkImageViewCreateInfo *info, const VkAllocationCallbacks *a, VkImageView *o) {
+    (void)d; (void)a;
+    tier1Mock.lastViewAspect = info->subresourceRange.aspectMask;
+    *o = (VkImageView)(uintptr_t)99;
+    return VK_SUCCESS;
+}
+static void t1_destroy_view(VkDevice d, VkImageView v, const VkAllocationCallbacks *a) { (void)d; (void)v; (void)a; }
+static VkResult t1_create_dp(VkDevice d, const VkDescriptorPoolCreateInfo *i, const VkAllocationCallbacks *a, VkDescriptorPool *o) {
+    (void)d; (void)i; (void)a; *o = (VkDescriptorPool)(uintptr_t)1; return VK_SUCCESS;
+}
+static void t1_destroy_dp(VkDevice d, VkDescriptorPool p, const VkAllocationCallbacks *a) { (void)d; (void)p; (void)a; }
+static VkResult t1_reset_dp(VkDevice d, VkDescriptorPool p, VkDescriptorPoolResetFlags f) { (void)d; (void)p; (void)f; return VK_SUCCESS; }
+static VkResult t1_alloc_ds(VkDevice d, const VkDescriptorSetAllocateInfo *i, VkDescriptorSet *o) {
+    (void)d; for (uint32_t k = 0; k < i->descriptorSetCount; k++) o[k] = (VkDescriptorSet)(uintptr_t)(k + 1); return VK_SUCCESS;
+}
+static void t1_noop_begin_rp(VkCommandBuffer cb, const VkRenderPassBeginInfo *i, VkSubpassContents c) { (void)cb; (void)i; (void)c; }
+static void t1_noop_end_rp(VkCommandBuffer cb) { (void)cb; }
+static void t1_noop_bind_pipe(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) { (void)cb; (void)bp; (void)p; }
+static void t1_noop_bind_ds(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout l, uint32_t f, uint32_t c, const VkDescriptorSet *s, uint32_t dc, const uint32_t *d) {
+    (void)cb; (void)bp; (void)l; (void)f; (void)c; (void)s; (void)dc; (void)d;
+}
+static void t1_noop_vp(VkCommandBuffer cb, uint32_t f, uint32_t c, const VkViewport *v) { (void)cb; (void)f; (void)c; (void)v; }
+static void t1_noop_sc(VkCommandBuffer cb, uint32_t f, uint32_t c, const VkRect2D *r) { (void)cb; (void)f; (void)c; (void)r; }
+static void t1_noop_bc(VkCommandBuffer cb, const float c[4]) { (void)cb; (void)c; }
+static void t1_noop_sr(VkCommandBuffer cb, VkStencilFaceFlags f, uint32_t r) { (void)cb; (void)f; (void)r; }
+static void t1_noop_db(VkCommandBuffer cb, float c, float cl, float s) { (void)cb; (void)c; (void)cl; (void)s; }
+static void t1_noop_draw(VkCommandBuffer cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) { (void)cb; (void)vc; (void)ic; (void)fv; (void)fi; }
+
+static void test_tier1_vk_features(void) {
+    // 1. Expanded pixel formats: block dims, bytes, VkFormat, aspect, and integer clear colors.
+    assert(rn_vk_format_block_dim(RN_VK_RGBA8) == 1 && rn_vk_format_texel_bytes(RN_VK_RGBA8) == 4);
+    assert(rn_vk_format_block_dim(RN_VK_BC1_RGBA) == 4 && rn_vk_format_texel_bytes(RN_VK_BC1_RGBA) == 8);
+    assert(rn_vk_format_block_dim(RN_VK_BC7_RGBA_SRGB) == 4 && rn_vk_format_texel_bytes(RN_VK_BC7_RGBA_SRGB) == 16);
+    assert(rn_vk_format_block_dim(RN_VK_BC6H_RGBF) == 4 && vk_format(RN_VK_BC6H_RGBF) == VK_FORMAT_BC6H_SFLOAT_BLOCK);
+    assert(vk_format(RN_VK_BC6H_RGBUF) == VK_FORMAT_BC6H_UFLOAT_BLOCK);
+    assert(vk_format(RN_VK_RG11B10F) == VK_FORMAT_B10G11R11_UFLOAT_PACK32);
+    assert(vk_format(RN_VK_RGB9E5F) == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32);
+    assert(vk_format(RN_VK_B5G6R5) == VK_FORMAT_R5G6B5_UNORM_PACK16);
+    assert(vk_format(RN_VK_A1BGR5) == VK_FORMAT_R5G5B5A1_UNORM_PACK16);
+    assert(vk_format(RN_VK_ABGR4) == VK_FORMAT_R4G4B4A4_UNORM_PACK16);
+    assert(vk_format(RN_VK_BGR5A1) == VK_FORMAT_A1R5G5B5_UNORM_PACK16);
+    assert(vk_format(RN_VK_X32_STENCIL8) == VK_FORMAT_D32_SFLOAT_S8_UINT && image_aspect(RN_VK_X32_STENCIL8) == VK_IMAGE_ASPECT_STENCIL_BIT);
+
+    // Block-compressed mip sizing including non-multiple-of-4 mip levels.
+    rn_vk_image bc = {.format = RN_VK_BC7_RGBA, .w = 10, .h = 10, .d = 1, .levels = 4, .layers = 1, .texel = 16};
+    assert(mip_slice_bytes(&bc, 0) == 3u * 3u * 16u); // 10x10 -> 3x3 blocks
+    assert(mip_slice_bytes(&bc, 1) == 2u * 2u * 16u); // 5x5 -> 2x2 blocks
+    assert(mip_slice_bytes(&bc, 2) == 1u * 1u * 16u); // 2x2 -> 1x1 block
+    assert(mip_slice_bytes(&bc, 3) == 1u * 1u * 16u); // 1x1 -> 1x1 block
+
+    // Integer clear color for newly added Uint/Sint formats.
+    VkClearColorValue cc;
+    fill_clear_color(RN_VK_RGBA16U, (const float[4]){1000.0f, -5.0f, 7.0f, 2.0f}, &cc);
+    assert(cc.uint32[0] == 1000u && cc.uint32[1] == 0u && cc.uint32[2] == 7u && cc.uint32[3] == 2u);
+    fill_clear_color(RN_VK_RG8I, (const float[4]){-12.0f, 34.0f, 0.0f, 0.0f}, &cc);
+    assert(cc.int32[0] == -12 && cc.int32[1] == 34);
+
+    // 2. Layout validation for BC and X32_Stencil8 + stencil-only view creation.
+    rn_vk svk;
+    init_slab_mock_vk(&svk);
+    svk.sampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
+    svk.textureCompressionBC = VK_FALSE;
+    assert(!rn_vk_supports_bc(&svk));
+    assert(!valid_image_layout(&svk, RN_VK_BC7_RGBA, 16, 16, 1, 1, 1, 1, VK_IMAGE_VIEW_TYPE_2D));
+    assert(!valid_image_layout(&svk, RN_VK_X32_STENCIL8, 16, 16, 1, 1, 1, 1, VK_IMAGE_VIEW_TYPE_2D));
+    svk.textureCompressionBC = VK_TRUE;
+    assert(rn_vk_supports_bc(&svk));
+    assert(valid_image_layout(&svk, RN_VK_BC7_RGBA, 16, 16, 1, 1, 5, 1, VK_IMAGE_VIEW_TYPE_2D));
+    assert(!valid_image_layout(&svk, RN_VK_BC7_RGBA, 16, 1, 1, 1, 1, 1, VK_IMAGE_VIEW_TYPE_1D));
+    assert(!valid_image_layout(&svk, RN_VK_BC7_RGBA, 16, 16, 1, 4, 1, 1, VK_IMAGE_VIEW_TYPE_2D));
+
+    memset(&tier1Mock, 0, sizeof(tier1Mock));
+    svk.GetPhysicalDeviceFormatProperties = t1_format_props;
+    svk.CreateImageView = t1_create_view;
+    svk.DestroyImageView = t1_destroy_view;
+    rn_vk_image dsRoot = {.img = (VkImage)(uintptr_t)5, .view = (VkImageView)(uintptr_t)6, .format = RN_VK_DEPTH32_STENCIL8,
+        .fmt = VK_FORMAT_D32_SFLOAT_S8_UINT, .aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D, .w = 32, .h = 32, .d = 1, .levels = 1, .layers = 1, .texel = 8, .samples = VK_SAMPLE_COUNT_1_BIT};
+    rn_vk_image *stencilView = rn_vk_image_view_range(&svk, &dsRoot, RN_VK_X32_STENCIL8, NULL, 0, 1, 0, 1, RN_IMAGE_2D);
+    assert(stencilView && stencilView->aspect == VK_IMAGE_ASPECT_STENCIL_BIT && tier1Mock.lastViewAspect == VK_IMAGE_ASPECT_STENCIL_BIT);
+    rn_vk_image_destroy(&svk, stencilView);
+
+    // 3. Sparse color attachments + independentBlend + primitiveRestartEnable.
+    svk.CreateShaderModule = t1_create_shader; svk.DestroyShaderModule = t1_destroy_shader;
+    svk.CreateDescriptorSetLayout = t1_create_dsl; svk.DestroyDescriptorSetLayout = t1_destroy_dsl;
+    svk.CreatePipelineLayout = t1_create_pl; svk.DestroyPipelineLayout = t1_destroy_pl;
+    svk.CreateRenderPass = t1_create_rp; svk.DestroyRenderPass = t1_destroy_rp;
+    svk.CreateGraphicsPipelines = t1_create_gp; svk.DestroyPipeline = t1_destroy_pipe;
+    svk.CreateFramebuffer = t1_create_fb; svk.DestroyFramebuffer = t1_destroy_fb;
+    svk.CreateDescriptorPool = t1_create_dp; svk.DestroyDescriptorPool = t1_destroy_dp;
+    svk.ResetDescriptorPool = t1_reset_dp; svk.AllocateDescriptorSets = t1_alloc_ds;
+    svk.CmdBeginRenderPass = t1_noop_begin_rp; svk.CmdEndRenderPass = t1_noop_end_rp;
+    svk.CmdBindPipeline = t1_noop_bind_pipe; svk.CmdBindDescriptorSets = t1_noop_bind_ds;
+    svk.CmdSetViewport = t1_noop_vp; svk.CmdSetScissor = t1_noop_sc;
+    svk.CmdSetBlendConstants = t1_noop_bc; svk.CmdSetStencilReference = t1_noop_sr;
+    svk.CmdSetDepthBias = t1_noop_db; svk.CmdDraw = t1_noop_draw;
+
+    const uint32_t dummySpv[5] = {0x07230203u, 0x00010000u, 0, 1, 0};
+    rn_vk_render_desc rdesc = {
+        .vs = dummySpv, .vs_bytes = sizeof(dummySpv), .fs = dummySpv, .fs_bytes = sizeof(dummySpv),
+        .ntargets = 4,
+        .target_formats = {0, RN_VK_RGBA8, 0, RN_VK_RGBA16F},
+        .topology = 4, // triangle strip
+        .samples = 1,
+        .depth_stencil_format = RN_VK_DEPTH32,
+        .blend = {[1] = {.enabled = 1, .src_rgb = 6, .dst_rgb = 7, .src_a = 1, .dst_a = 7, .write_mask = 15},
+                  [3] = {.enabled = 0, .src_rgb = 1, .src_a = 1, .write_mask = 15}},
+    };
+    rn_vk_render *rpStrip = rn_vk_render_create(&svk, &rdesc);
+    assert(rpStrip);
+    assert(tier1Mock.lastRpAttCount == 3 && tier1Mock.lastSubpassColorCount == 4);
+    assert(tier1Mock.lastColorRef[0] == VK_ATTACHMENT_UNUSED && tier1Mock.lastColorRef[1] == 0);
+    assert(tier1Mock.lastColorRef[2] == VK_ATTACHMENT_UNUSED && tier1Mock.lastColorRef[3] == 1);
+    assert(tier1Mock.lastDepthRef == 2);
+    assert(tier1Mock.lastPrimRestart == VK_TRUE);
+    assert(tier1Mock.lastBlendAttCount == 4 && tier1Mock.lastBlendEnable[0] == VK_FALSE &&
+           tier1Mock.lastBlendEnable[1] == VK_TRUE && tier1Mock.lastBlendEnable[3] == VK_FALSE);
+
+    // Non-strip topology must NOT enable primitiveRestartEnable.
+    rdesc.topology = 3; // triangle list
+    rn_vk_render *rpList = rn_vk_render_create(&svk, &rdesc);
+    assert(rpList && tier1Mock.lastPrimRestart == VK_FALSE);
+
+    // Sparse render pass attachments create a dense framebuffer with only populated views.
+    rn_vk_image c1 = {.img = (VkImage)(uintptr_t)11, .view = (VkImageView)(uintptr_t)101, .format = RN_VK_RGBA8,
+        .fmt = VK_FORMAT_R8G8B8A8_UNORM, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .w = 16, .h = 16, .d = 1, .levels = 1, .layers = 1, .texel = 4, .samples = VK_SAMPLE_COUNT_1_BIT, .color = 1, .initialized = 1};
+    rn_vk_image c3 = {.img = (VkImage)(uintptr_t)13, .view = (VkImageView)(uintptr_t)103, .format = RN_VK_RGBA16F,
+        .fmt = VK_FORMAT_R16G16B16A16_SFLOAT, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .w = 16, .h = 16, .d = 1, .levels = 1, .layers = 1, .texel = 8, .samples = VK_SAMPLE_COUNT_1_BIT, .color = 1, .initialized = 1};
+    rn_vk_image d0 = {.img = (VkImage)(uintptr_t)14, .view = (VkImageView)(uintptr_t)104, .format = RN_VK_DEPTH32,
+        .fmt = VK_FORMAT_D32_SFLOAT, .aspect = VK_IMAGE_ASPECT_DEPTH_BIT, .w = 16, .h = 16, .d = 1, .levels = 1, .layers = 1, .texel = 4, .samples = VK_SAMPLE_COUNT_1_BIT, .initialized = 1};
+    const rn_vk_target sparseTargets[4] = {{0}, {.image = &c1}, {0}, {.image = &c3}};
+    const rn_vk_depth_target dtarget = {.image = &d0};
+    const rn_vk_draw draw = {.pipe = rpStrip, .vertex_count = 3, .instance_count = 1};
+    rn_vk_render_batch *batch = rn_vk_render_batch_begin(&svk);
+    assert(batch && rn_vk_render_pass_attachments(batch, sparseTargets, 4, &dtarget, &draw, 1) == 0);
+    assert(tier1Mock.lastFbAttCount == 3 && tier1Mock.lastFbViews[0] == c1.view &&
+           tier1Mock.lastFbViews[1] == c3.view && tier1Mock.lastFbViews[2] == d0.view);
+    // Mismatched sparse slot returns 5.
+    const rn_vk_target wrongTargets[4] = {{.image = &c1}, {0}, {0}, {.image = &c3}};
+    assert(rn_vk_render_pass_attachments(batch, wrongTargets, 4, &dtarget, &draw, 1) == 5);
+    rn_vk_render_batch_abort(batch);
+    rn_vk_render_destroy(&svk, rpStrip);
+    rn_vk_render_destroy(&svk, rpList);
+    pthread_mutex_destroy(&svk.slabLock);
+    pthread_mutex_destroy(&svk.retireLock);
+    pthread_mutex_destroy(&svk.renderPoolLock);
+    pthread_mutex_destroy(&svk.submitLock);
+}
+
 int main(void) {
     alarm(15); // a missing wakeup must fail the test in CI
     rn_vk vk = {.QueueSubmit = submit, .WaitForFences = wait_fence,
@@ -820,6 +1320,7 @@ int main(void) {
     assert(vk.renderPoolCache[0].handle && vk.submitted == 4);
     assert(query_reads == (vk.readbackQueries ? 2u : 0u));
     test_surface_rows();
+    test_rows_sample_equal();
     test_surface_seed();
     test_surface_seed_audit();
     test_damage_upload(&vk);
@@ -827,8 +1328,12 @@ int main(void) {
     test_slab_suballoc();
     test_batched_host_copy();
     test_render_fixes();
+    test_ms_patch_and_shared_vram();
     test_deferred_destroy_while_in_flight(&vk);
     test_frame_ring(&vk);
+    test_bounce_transfer();
+    test_profile_deadline();
+    test_tier1_vk_features();
     pthread_mutex_destroy(&vk.retireLock);
     pthread_mutex_destroy(&vk.renderPoolLock);
     pthread_mutex_destroy(&vk.submitLock);
