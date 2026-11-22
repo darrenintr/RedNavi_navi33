@@ -97,6 +97,17 @@ typedef struct {
 // to coverage, sample count and call depth, which the fragment's lowering (colour writes, framebuffer fetch, multisampled forms) is decided by. A NULL `rs` is
 // rn_air_translate_stage_tg. A translator library without rn_air_translate_stage_rp fails here when rs is not NULL.
 int rn_air_translate_stage_rp(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs, const rn_air_render_state *rs, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen);
+// Returns 1 if the loaded translator exports rn_air_translate_render_pair (the native translator).
+int rn_air_has_render_pair(const char *dir);
+// Translates a vertex and fragment function of one render pipeline together so their cross-stage varyings match by exact VaryingKey, absent fragment inputs lower
+// to zero, and each stage keeps its own descriptor set (vertex 0, fragment 1, input attachments 3).
+int rn_air_translate_render_pair(const char *dir,
+    const void *vs_bitcode, size_t vs_bytes, const char *vs_entry, const rn_air_const *vs_consts, unsigned vs_nconsts,
+    const void *fs_bitcode, size_t fs_bytes, const char *fs_entry, const rn_air_const *fs_consts, unsigned fs_nconsts,
+    const rn_air_render_state *rs,
+    rn_air_kernel_info *vs_info, uint32_t **vs_spirv, size_t *vs_spirv_bytes,
+    rn_air_kernel_info *fs_info, uint32_t **fs_spirv, size_t *fs_spirv_bytes,
+    char *err, size_t errlen);
 // Offline prewarm only. RN_AIR_CACHE_DIR must point to a private staging
 // directory. The caller validates the module before publishing that entry.
 int rn_air_stage_for_prewarm(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen);

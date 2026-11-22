@@ -34,6 +34,14 @@ typedef int (*translate_tg_fn)(unsigned, const void *, size_t, const char *, con
 static translate_tg_fn g_translate_tg;
 typedef int (*translate_rp_fn)(unsigned, const void *, size_t, const char *, const rn_air_const *, unsigned, const rn_air_tg *, unsigned, const rn_air_render_state *, rn_air_kernel_info *, uint32_t **, size_t *, char *, size_t);
 static translate_rp_fn g_translate_rp;
+typedef int (*translate_pair_fn)(
+    const void *, size_t, const char *, const rn_air_const *, unsigned,
+    const void *, size_t, const char *, const rn_air_const *, unsigned,
+    const rn_air_render_state *,
+    rn_air_kernel_info *, uint32_t **, size_t *,
+    rn_air_kernel_info *, uint32_t **, size_t *,
+    char *, size_t);
+static translate_pair_fn g_translate_pair;
 static free_fn g_free;
 static char g_ll_dir[1200];
 static int g_native_translator;
@@ -146,6 +154,7 @@ static int load_translator(const char *dir, char *err, size_t errlen) {
     g_translate_fc = (translate_fc_fn)dlsym(lib, "rn_air_translate_stage_fc");
     g_translate_tg = (translate_tg_fn)dlsym(lib, "rn_air_translate_stage_tg");
     g_translate_rp = (translate_rp_fn)dlsym(lib, "rn_air_translate_stage_rp");
+    g_translate_pair = (translate_pair_fn)dlsym(lib, "rn_air_translate_render_pair");
     g_free = release;
     g_translate = (translate_stage_fn)translate;
     return 0;
@@ -537,13 +546,11 @@ int rn_air_available(const char *dir) {
         if (!dir) dir = rn_vk_dir();
         char err[200] = "";
         if (load(dir, err, sizeof(err)) == 0) {
-            // The native translator parses the bitcode in-process and needs no child tools, not even in a
-            // sandbox that forbids exec; the upstream one does, or the prepared text cache. A cache-only process
-            // (the window server) still gets its device only when the prepared cache says it is complete: it runs
-            // the specializations another process translated, not a cold translation of its own.
+            // The native translator parses the bitcode in-process and needs no child tools or
+            // prepared .ll text, even inside WindowServer's or Chrome's sandbox.
             if (g_native_translator) {
-                if (!cache_only_process() || cache_ready()) state = 1;
-                else rn_log("native AIR translator needs the prepared cache for this process");
+                rn_log("native AIR translator ready (in-process bitcode, pair-linked)");
+                state = 1;
             } else if (tools_ok(dir)) state = 1;
             else {
                 // The tools cannot be run in this process (the sandbox of the window server allows process-exec only for loginwindow and LockScreen). The translator then cannot have
@@ -594,7 +601,7 @@ static int translate_stage_tg(const char *dir, int stage, const void *bitcode, s
             return 0;
         }
     }
-    if (cache_only_process() && !prepared_text_matches(entry, bitcode, bytes)) {
+    if (!g_native_translator && cache_only_process() && !prepared_text_matches(entry, bitcode, bytes)) {
         snprintf(err, errlen, "no prepared AIR text for %s and its bitcode", entry);
         if (flight) pthread_mutex_unlock(flight);
         return 1;
@@ -636,6 +643,104 @@ int rn_air_stage_for_prewarm(const char *dir, int stage, const void *bitcode, si
 
 int rn_air_translate(const char *dir, const void *bitcode, size_t bytes, const char *entry, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
     return rn_air_translate_stage(dir, RN_AIR_KERNEL, bitcode, bytes, entry, info, spirv, spirv_bytes, err, errlen);
+}
+
+int rn_air_has_render_pair(const char *dir) {
+    char err[128] = "";
+    if (load(dir, err, sizeof(err))) return 0;
+    return g_translate_pair != NULL;
+}
+
+static uint64_t render_pair_key(const char *dir,
+    const void *vs_bc, size_t vs_len, const char *vs_entry, const rn_air_const *vs_c, unsigned vs_nc,
+    const void *fs_bc, size_t fs_len, const char *fs_entry, const rn_air_const *fs_c, unsigned fs_nc,
+    const rn_air_render_state *rs) {
+    uint64_t vh = cache_key(dir, RN_AIR_VERTEX, vs_bc, vs_len, vs_entry, vs_c, vs_nc, NULL, 0, NULL);
+    uint64_t fh = cache_key(dir, RN_AIR_FRAGMENT, fs_bc, fs_len, fs_entry, fs_c, fs_nc, NULL, 0, rs);
+    static const uint32_t tag = 0x50414952u; // "PAIR"
+    uint64_t h = rn_air_hash(RN_AIR_HASH_SEED, &tag, sizeof(tag));
+    h = rn_air_hash(h, &vh, sizeof(vh));
+    h = rn_air_hash(h, &fh, sizeof(fh));
+    return h;
+}
+
+int rn_air_translate_render_pair(const char *dir,
+    const void *vs_bitcode, size_t vs_bytes, const char *vs_entry, const rn_air_const *vs_consts, unsigned vs_nconsts,
+    const void *fs_bitcode, size_t fs_bytes, const char *fs_entry, const rn_air_const *fs_consts, unsigned fs_nconsts,
+    const rn_air_render_state *rs,
+    rn_air_kernel_info *vs_info, uint32_t **vs_spirv, size_t *vs_spirv_bytes,
+    rn_air_kernel_info *fs_info, uint32_t **fs_spirv, size_t *fs_spirv_bytes,
+    char *err, size_t errlen) {
+    if (load(dir, err, errlen)) return 1;
+    if (!g_translate_pair) {
+        snprintf(err, errlen, "the AIR translator library has no rn_air_translate_render_pair");
+        return 1;
+    }
+    log_compositor_specialization(vs_entry, vs_consts, vs_nconsts);
+    log_compositor_specialization(fs_entry, fs_consts, fs_nconsts);
+    const char *cdir = cache_dir();
+    const int use_memory_cache = !getenv("RN_AIR_NO_CACHE") && !getenv("RN_AIR_NO_MEMORY_CACHE");
+    uint64_t kbase = 0, vk = 0, fk = 0;
+    if (use_memory_cache || cdir) {
+        kbase = render_pair_key(dir, vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
+                                fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts, rs);
+        vk = kbase ^ 1ull;
+        fk = kbase ^ 2ull;
+        if (use_memory_cache &&
+            memory_cache_load(vk, vs_info, vs_spirv, vs_spirv_bytes)) {
+            if (memory_cache_load(fk, fs_info, fs_spirv, fs_spirv_bytes)) return 0;
+            rn_air_free(*vs_spirv, *vs_spirv_bytes);
+            *vs_spirv = NULL; *vs_spirv_bytes = 0;
+        }
+        if (cdir && cache_load(cdir, vk, vs_info, vs_spirv, vs_spirv_bytes)) {
+            if (cache_load(cdir, fk, fs_info, fs_spirv, fs_spirv_bytes)) {
+                if (use_memory_cache) {
+                    memory_cache_store(vk, vs_info, *vs_spirv, *vs_spirv_bytes);
+                    memory_cache_store(fk, fs_info, *fs_spirv, *fs_spirv_bytes);
+                }
+                return 0;
+            }
+            rn_air_free(*vs_spirv, *vs_spirv_bytes);
+            *vs_spirv = NULL; *vs_spirv_bytes = 0;
+        }
+    }
+    pthread_mutex_t *flight = NULL;
+    if (use_memory_cache) {
+        flight = &g_compile_mu[kbase % (sizeof(g_compile_mu) / sizeof(g_compile_mu[0]))];
+        pthread_mutex_lock(flight);
+        if (memory_cache_load(vk, vs_info, vs_spirv, vs_spirv_bytes)) {
+            if (memory_cache_load(fk, fs_info, fs_spirv, fs_spirv_bytes)) {
+                pthread_mutex_unlock(flight);
+                return 0;
+            }
+            rn_air_free(*vs_spirv, *vs_spirv_bytes);
+            *vs_spirv = NULL; *vs_spirv_bytes = 0;
+        }
+    }
+    int rc = g_translate_pair(vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
+                              fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts,
+                              rs, vs_info, vs_spirv, vs_spirv_bytes,
+                              fs_info, fs_spirv, fs_spirv_bytes, err, errlen);
+    if (!rc && (vs_info->binding_count > RN_AIR_MAX_BINDINGS || fs_info->binding_count > RN_AIR_MAX_BINDINGS)) {
+        snprintf(err, errlen, "%s+%s reports too many AIR bindings (capacity %u)", vs_entry, fs_entry, RN_AIR_MAX_BINDINGS);
+        g_free(*vs_spirv, *vs_spirv_bytes);
+        g_free(*fs_spirv, *fs_spirv_bytes);
+        *vs_spirv = NULL; *vs_spirv_bytes = 0;
+        *fs_spirv = NULL; *fs_spirv_bytes = 0;
+        rc = 1;
+    }
+    if (!rc) {
+        if (use_memory_cache) {
+            memory_cache_store(vk, vs_info, *vs_spirv, *vs_spirv_bytes);
+            memory_cache_store(fk, fs_info, *fs_spirv, *fs_spirv_bytes);
+        }
+        if (cdir && !cache_only_process()) {
+            cache_store(cdir, vk, vs_info, *vs_spirv, *vs_spirv_bytes);
+            cache_store(cdir, fk, fs_info, *fs_spirv, *fs_spirv_bytes);
+        }
+    }
+    if (flight) pthread_mutex_unlock(flight);
+    return rc;
 }
 
 void rn_air_free(uint32_t *spirv, size_t bytes) {

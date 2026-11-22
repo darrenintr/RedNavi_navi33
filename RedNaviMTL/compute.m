@@ -4762,71 +4762,101 @@ static id rn_render_pso_from_descriptor(id<MTLDevice> dev, MTLRenderPipelineDesc
     rn_log("render pipeline asked: vertex %s, fragment %s", fn[0] ? fn[0]->name.UTF8String : "-", fn[1] ? fn[1]->name.UTF8String : "-");
     if (!vk) why = @"RADV is not available";
     else if (!rawFn[0] || (!rawFn[1] && !p->depthFormat)) why = @"a render pipeline needs a vertex function and, for color, a fragment function";
-    else for (int s = 0; s < 2 && !why; s++) {
-        if (!rawFn[s]) continue;
-        if (!fn[s]) { why = @"the function is not from a RedNavi library"; break; }
-        if (fn[s]->type != (s ? MTLFunctionTypeFragment : MTLFunctionTypeVertex)) { why = @"the function has the wrong type for its stage"; break; }
-        char err[300] = "";
-        uint32_t *spv = NULL;
-        size_t spvBytes = 0;
-        rn_air_kernel_info info;
-        memset(&info, 0, sizeof(info));
-        rn_air_const fcc[RN_MTL_MAX_FC];
-        const unsigned nfc = rn_fc_array(fn[s]->fcs, fcc, RN_MTL_MAX_FC);
-        if (getenv("RN_DUMP_SPV")) {                         // debugging: the specialized LLVM module next to the SPIR-V (the translator writes it where RN_AIR_DEBUG_LL says)
-            static unsigned llSeq;
-            setenv("RN_AIR_DEBUG_LL", [NSString stringWithFormat:@"%s/%02u_%s_%s.ll", getenv("RN_DUMP_SPV"), llSeq++, s ? "frag" : "vert", fn[s]->name.UTF8String].UTF8String, 1);
-        }
-        if (rn_air_translate_stage_fc(NULL, s ? RN_AIR_FRAGMENT : RN_AIR_VERTEX, fn[s]->bitcode.bytes, fn[s]->bitcode.length, fn[s]->name.UTF8String, fcc, nfc, &info, &spv, &spvBytes, err, sizeof(err))) {
-            why = [NSString stringWithFormat:@"%s function %s: %s", s ? "fragment" : "vertex", fn[s]->name.UTF8String, err];
-            break;
-        }
-        uint32_t *patchedSpv = NULL;
-        size_t patchedBytes = 0;
-        if (!rn_patch_ms_if_needed((uint32_t)s, fn[s]->msTexMask, &info, spv, spvBytes, &patchedSpv, &patchedBytes)) {
-            rn_air_free(spv, spvBytes);
-            why = [NSString stringWithFormat:@"%s function %s: multisampled texture SPIR-V patch failed", s ? "fragment" : "vertex", fn[s]->name.UTF8String];
-            break;
-        }
-        const uint32_t *useSpv = patchedSpv ? patchedSpv : spv;
-        const size_t useBytes = patchedSpv ? patchedBytes : spvBytes;
-        p->names[s] = fn[s]->name;
-        p->spv[s] = [NSData dataWithBytes:useSpv length:useBytes];
-        if (getenv("RN_SPV_OVERRIDE_DIR") || getenv("RN_DUMP_SPV")) {              // debugging: a module is known by the FNV-1a hash of its SPIR-V; a file <hash>.spv in the override directory replaces it
-            uint32_t h = 2166136261u; for (size_t b = 0; b < useBytes; b++) h = (h ^ ((const uint8_t *)useSpv)[b]) * 16777619u;
-            if (getenv("RN_DUMP_SPV")) rn_log("spv hash %08x: %s %s (%lu bytes)", h, s ? "fragment" : "vertex", fn[s]->name.UTF8String, (unsigned long)useBytes);
-            if (getenv("RN_SPV_OVERRIDE_DIR")) {
-                NSData *o = [NSData dataWithContentsOfFile:[NSString stringWithFormat:@"%s/%08x.spv", getenv("RN_SPV_OVERRIDE_DIR"), h]];
-                if (o) { p->spv[s] = o; rn_log("spv hash %08x replaced by the override file (%lu bytes)", h, (unsigned long)o.length); }
+    else {
+        uint32_t *stageSpv[2] = {NULL, NULL};
+        size_t stageBytes[2] = {0, 0};
+        rn_air_kernel_info stageInfo[2];
+        memset(stageInfo, 0, sizeof(stageInfo));
+        BOOL pairTranslated = NO;
+        if (rawFn[0] && rawFn[1] && fn[0] && fn[1] &&
+            fn[0]->type == MTLFunctionTypeVertex && fn[1]->type == MTLFunctionTypeFragment &&
+            rn_air_has_render_pair(NULL)) {
+            char err[300] = "";
+            rn_air_const fcc0[RN_MTL_MAX_FC], fcc1[RN_MTL_MAX_FC];
+            const unsigned nfc0 = rn_fc_array(fn[0]->fcs, fcc0, RN_MTL_MAX_FC);
+            const unsigned nfc1 = rn_fc_array(fn[1]->fcs, fcc1, RN_MTL_MAX_FC);
+            if (rn_air_translate_render_pair(NULL,
+                    fn[0]->bitcode.bytes, fn[0]->bitcode.length, fn[0]->name.UTF8String, fcc0, nfc0,
+                    fn[1]->bitcode.bytes, fn[1]->bitcode.length, fn[1]->name.UTF8String, fcc1, nfc1,
+                    NULL,
+                    &stageInfo[0], &stageSpv[0], &stageBytes[0],
+                    &stageInfo[1], &stageSpv[1], &stageBytes[1],
+                    err, sizeof(err))) {
+                why = [NSString stringWithFormat:@"%s+%s: %s", fn[0]->name.UTF8String, fn[1]->name.UTF8String, err];
+            } else {
+                pairTranslated = YES;
             }
         }
-        if (getenv("RN_DUMP_SPV")) {                         // debugging: the SPIR-V of every translated stage, to read with spirv-dis
-            static unsigned spvSeq;
-            NSString *f = [NSString stringWithFormat:@"%s/%02u_%s_%s.spv", getenv("RN_DUMP_SPV"), spvSeq++, s ? "frag" : "vert", fn[s]->name.UTF8String];
-            [p->spv[s] writeToFile:f atomically:NO];
-        }
-        unsigned n = info.binding_count;
-        p->n[s] = n;
-        for (unsigned i = 0; i < n; i++) {
-            const rn_air_binding *ab = &info.bindings[i];
-            p->binds[s][i] = (rn_vk_binding){ab->binding, ab->writable, ab->kind == RN_AIR_NULL_TEXTURE ? RN_VK_SAMPLED_IMAGE : ab->kind, NULL};
-            p->kind[s][i] = ab->kind == RN_AIR_NULL_TEXTURE ? (RN_AIR_NULL_TEXTURE | (ab->dim << 8)) : ab->kind;   // the dimension of a placeholder texture rides in the upper bits
-            p->mi[s][i] = ab->metal_index;
-            if (ab->kind == RN_AIR_STATIC_SAMPLER) {
-                p->sampl[s][i] = (rn_vk_sampler_desc){ab->min_filter, ab->mag_filter, ab->mip_filter, {ab->address[0], ab->address[1], ab->address[2]}, ab->pixel_coords, ab->border, ab->lod_min, ab->lod_max};
-                p->binds[s][i].sampler = &p->sampl[s][i];
+        for (int s = 0; s < 2 && !why; s++) {
+            if (!rawFn[s]) continue;
+            if (!fn[s]) { why = @"the function is not from a RedNavi library"; break; }
+            if (fn[s]->type != (s ? MTLFunctionTypeFragment : MTLFunctionTypeVertex)) { why = @"the function has the wrong type for its stage"; break; }
+            uint32_t *spv = stageSpv[s];
+            size_t spvBytes = stageBytes[s];
+            rn_air_kernel_info info = stageInfo[s];
+            stageSpv[s] = NULL; stageBytes[s] = 0;
+            if (!pairTranslated) {
+                char err[300] = "";
+                memset(&info, 0, sizeof(info));
+                rn_air_const fcc[RN_MTL_MAX_FC];
+                const unsigned nfc = rn_fc_array(fn[s]->fcs, fcc, RN_MTL_MAX_FC);
+                if (getenv("RN_DUMP_SPV")) {                         // debugging: the specialized LLVM module next to the SPIR-V (the translator writes it where RN_AIR_DEBUG_LL says)
+                    static unsigned llSeq;
+                    setenv("RN_AIR_DEBUG_LL", [NSString stringWithFormat:@"%s/%02u_%s_%s.ll", getenv("RN_DUMP_SPV"), llSeq++, s ? "frag" : "vert", fn[s]->name.UTF8String].UTF8String, 1);
+                }
+                if (rn_air_translate_stage_fc(NULL, s ? RN_AIR_FRAGMENT : RN_AIR_VERTEX, fn[s]->bitcode.bytes, fn[s]->bitcode.length, fn[s]->name.UTF8String, fcc, nfc, &info, &spv, &spvBytes, err, sizeof(err))) {
+                    why = [NSString stringWithFormat:@"%s function %s: %s", s ? "fragment" : "vertex", fn[s]->name.UTF8String, err];
+                    break;
+                }
             }
-        }
-        if (reflection) stageBindings[s] = rn_build_reflection_bindings(s, fn[s]->isGL, &info, p->spv[s].bytes, p->spv[s].length);
-        {   // a module that reads a descriptor the plug-in does not bind would read it from address zero, which faults the graphics queue of the card
-            const NSString *bad = rn_descriptors_ok(s, useSpv, useBytes, p->binds[s], p->n[s]);
-            free(patchedSpv);
-            rn_air_free(spv, spvBytes);
-            if (bad) {
-                why = [NSString stringWithFormat:@"%s function %s %@", s ? "fragment" : "vertex", fn[s]->name.UTF8String, bad];
+            uint32_t *patchedSpv = NULL;
+            size_t patchedBytes = 0;
+            if (!rn_patch_ms_if_needed((uint32_t)s, fn[s]->msTexMask, &info, spv, spvBytes, &patchedSpv, &patchedBytes)) {
+                rn_air_free(spv, spvBytes);
+                why = [NSString stringWithFormat:@"%s function %s: multisampled texture SPIR-V patch failed", s ? "fragment" : "vertex", fn[s]->name.UTF8String];
                 break;
             }
+            const uint32_t *useSpv = patchedSpv ? patchedSpv : spv;
+            const size_t useBytes = patchedSpv ? patchedBytes : spvBytes;
+            p->names[s] = fn[s]->name;
+            p->spv[s] = [NSData dataWithBytes:useSpv length:useBytes];
+            if (getenv("RN_SPV_OVERRIDE_DIR") || getenv("RN_DUMP_SPV")) {              // debugging: a module is known by the FNV-1a hash of its SPIR-V; a file <hash>.spv in the override directory replaces it
+                uint32_t h = 2166136261u; for (size_t b = 0; b < useBytes; b++) h = (h ^ ((const uint8_t *)useSpv)[b]) * 16777619u;
+                if (getenv("RN_DUMP_SPV")) rn_log("spv hash %08x: %s %s (%lu bytes)", h, s ? "fragment" : "vertex", fn[s]->name.UTF8String, (unsigned long)useBytes);
+                if (getenv("RN_SPV_OVERRIDE_DIR")) {
+                    NSData *o = [NSData dataWithContentsOfFile:[NSString stringWithFormat:@"%s/%08x.spv", getenv("RN_SPV_OVERRIDE_DIR"), h]];
+                    if (o) { p->spv[s] = o; rn_log("spv hash %08x replaced by the override file (%lu bytes)", h, (unsigned long)o.length); }
+                }
+            }
+            if (getenv("RN_DUMP_SPV")) {                         // debugging: the SPIR-V of every translated stage, to read with spirv-dis
+                static unsigned spvSeq;
+                NSString *f = [NSString stringWithFormat:@"%s/%02u_%s_%s.spv", getenv("RN_DUMP_SPV"), spvSeq++, s ? "frag" : "vert", fn[s]->name.UTF8String];
+                [p->spv[s] writeToFile:f atomically:NO];
+            }
+            unsigned n = info.binding_count;
+            p->n[s] = n;
+            for (unsigned i = 0; i < n; i++) {
+                const rn_air_binding *ab = &info.bindings[i];
+                p->binds[s][i] = (rn_vk_binding){ab->binding, ab->writable, ab->kind == RN_AIR_NULL_TEXTURE ? RN_VK_SAMPLED_IMAGE : ab->kind, NULL};
+                p->kind[s][i] = ab->kind == RN_AIR_NULL_TEXTURE ? (RN_AIR_NULL_TEXTURE | (ab->dim << 8)) : ab->kind;   // the dimension of a placeholder texture rides in the upper bits
+                p->mi[s][i] = ab->metal_index;
+                if (ab->kind == RN_AIR_STATIC_SAMPLER) {
+                    p->sampl[s][i] = (rn_vk_sampler_desc){ab->min_filter, ab->mag_filter, ab->mip_filter, {ab->address[0], ab->address[1], ab->address[2]}, ab->pixel_coords, ab->border, ab->lod_min, ab->lod_max};
+                    p->binds[s][i].sampler = &p->sampl[s][i];
+                }
+            }
+            if (reflection) stageBindings[s] = rn_build_reflection_bindings(s, fn[s]->isGL, &info, p->spv[s].bytes, p->spv[s].length);
+            {   // a module that reads a descriptor the plug-in does not bind would read it from address zero, which faults the graphics queue of the card
+                const NSString *bad = rn_descriptors_ok(s, useSpv, useBytes, p->binds[s], p->n[s]);
+                free(patchedSpv);
+                rn_air_free(spv, spvBytes);
+                if (bad) {
+                    why = [NSString stringWithFormat:@"%s function %s %@", s ? "fragment" : "vertex", fn[s]->name.UTF8String, bad];
+                    break;
+                }
+            }
         }
+        for (int s = 0; s < 2; s++) if (stageSpv[s]) rn_air_free(stageSpv[s], stageBytes[s]);
     }
     if (!why) {
         for (NSUInteger i = 0; i < 8; i++) {

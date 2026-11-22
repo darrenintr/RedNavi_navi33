@@ -388,7 +388,8 @@ struct rn_vk_sampler { VkSampler s; };
 struct rn_vk_compute {
     VkShaderModule sm; VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkDescriptorPool dp; VkDescriptorSet ds;
     unsigned nbind, push, binds[RN_VK_MAX_BINDINGS], kinds[RN_VK_MAX_BINDINGS];
-    int dyn;                                  // threads-dynamic kernels: 48 bytes of push constants per region
+    int dyn;                                  // threads-dynamic kernels: 48 (upstream) or 32 (native m2v 0.2.0) bytes of push constants per region
+    int flat_spec_id;                         // SpecId of flattened WorkgroupSize.x (l[0]*l[1]*l[2]), or -1 for 3-axis (SpecId 0,1,2)
     VkSampler statics[RN_VK_MAX_BINDINGS];
     int spec;
     struct { uint32_t l[3]; VkPipeline pipe; } variants[16];
@@ -408,21 +409,26 @@ static void vk_err(rn_vk *vk, const char *fmt, ...) {
     va_end(ap);
 }
 
-static int supports_host_import(rn_vk *vk) {
+static int supports_extension(rn_vk *vk, const char *name) {
     uint32_t count = 0;
-    if ((!vk->bridgeScanout && !vk->bridgeReadOnlyHostImport) || vk->EnumerateDeviceExtensionProperties(vk->pd, NULL, &count, NULL) != VK_SUCCESS || !count) return 0;
+    if (vk->EnumerateDeviceExtensionProperties(vk->pd, NULL, &count, NULL) != VK_SUCCESS || !count) return 0;
     VkExtensionProperties *extensions = calloc(count, sizeof(*extensions));
     if (!extensions) return 0;
     int found = 0;
     if (vk->EnumerateDeviceExtensionProperties(vk->pd, NULL, &count, extensions) == VK_SUCCESS) {
         for (uint32_t i = 0; i < count; i++)
-            if (strcmp(extensions[i].extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) == 0) {
+            if (strcmp(extensions[i].extensionName, name) == 0) {
                 found = 1;
                 break;
             }
     }
     free(extensions);
     return found;
+}
+
+static int supports_host_import(rn_vk *vk) {
+    if (!vk->bridgeScanout && !vk->bridgeReadOnlyHostImport) return 0;
+    return supports_extension(vk, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
 }
 
 // Where RADV and its libraries are: RN_VK_DIR, else Contents/Resources/vk of the bundle this code is in (WindowServer's sandbox maps code only from /Library/GPUBundles), else the shared folder.
@@ -526,6 +532,7 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
     VkPhysicalDeviceFeatures have, want;
     vk->GetPhysicalDeviceFeatures(vk->pd, &have);
     memset(&want, 0, sizeof(want));
+    want.robustBufferAccess = have.robustBufferAccess;
     want.shaderStorageImageReadWithoutFormat = have.shaderStorageImageReadWithoutFormat;
     want.shaderStorageImageWriteWithoutFormat = have.shaderStorageImageWriteWithoutFormat;
     want.drawIndirectFirstInstance = have.drawIndirectFirstInstance;
@@ -535,22 +542,52 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
     want.textureCompressionBC = vk->textureCompressionBC = have.textureCompressionBC;
     want.dualSrcBlend = have.dualSrcBlend;
     want.shaderInt64 = have.shaderInt64;                        // the translated vertex shaders declare Int64
+    want.shaderInt16 = have.shaderInt16;
+    want.samplerAnisotropy = have.samplerAnisotropy;
+    want.shaderImageGatherExtended = have.shaderImageGatherExtended;
+    want.shaderClipDistance = have.shaderClipDistance;
+    want.sampleRateShading = have.sampleRateShading;
+    want.depthClamp = have.depthClamp;
+    want.fillModeNonSolid = have.fillModeNonSolid;
     want.vertexPipelineStoresAndAtomics = have.vertexPipelineStoresAndAtomics;
     want.fragmentStoresAndAtomics = have.fragmentStoresAndAtomics;
     vk->bridgeScanout = (rn_bridge_scanout_fn)dlsym(vk->lib, "rn_bridge_scanout");
     vk->bridgeReadOnlyHostImport = (rn_bridge_read_only_host_import_fn)dlsym(vk->lib, "rn_bridge_read_only_host_import");
     const char *importExtension = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
+    const char *scalarExtension = VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME;
     const int hostImportSupported = supports_host_import(vk);
+    const int scalarSupported = supports_extension(vk, scalarExtension);
+    const char *enabledExtensions[2];
+    unsigned enabledExtensionCount = 0;
+    if (hostImportSupported) enabledExtensions[enabledExtensionCount++] = importExtension;
+    if (scalarSupported) enabledExtensions[enabledExtensionCount++] = scalarExtension;
+    // The translated modules pack uniform arrays at their natural stride and scalar-align
+    // their blocks: both need the matching device features, which RADV exposes.
     VkPhysicalDeviceVulkan12Features layer = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceScalarBlockLayoutFeatures scalar = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES};
+    scalar.pNext = &layer;
     if (props.apiVersion >= VK_API_VERSION_1_2 && vk->GetPhysicalDeviceFeatures2) {
-        VkPhysicalDeviceVulkan12Features supported = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-        VkPhysicalDeviceFeatures2 query = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &supported};
+        VkPhysicalDeviceFeatures2 query = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &scalar};
         vk->GetPhysicalDeviceFeatures2(vk->pd, &query);
-        layer.shaderOutputLayer = supported.shaderOutputLayer;
+    } else {
+        memset(&scalar, 0, sizeof(scalar));
+        memset(&layer, 0, sizeof(layer));
+        scalar.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES;
+        layer.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    }
+    if (!scalarSupported) scalar.scalarBlockLayout = 0;
+    void *featureChain = NULL;
+    if (scalar.scalarBlockLayout || layer.shaderOutputLayer || layer.uniformBufferStandardLayout) {
+        if (scalar.scalarBlockLayout) {
+            scalar.pNext = (layer.shaderOutputLayer || layer.uniformBufferStandardLayout) ? &layer : NULL;
+            featureChain = &scalar;
+        } else {
+            featureChain = &layer;
+        }
     }
     VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci, .pEnabledFeatures = &want,
-        .pNext = layer.shaderOutputLayer ? &layer : NULL,
-        .enabledExtensionCount = hostImportSupported ? 1u : 0u, .ppEnabledExtensionNames = hostImportSupported ? &importExtension : NULL};
+        .pNext = featureChain,
+        .enabledExtensionCount = enabledExtensionCount, .ppEnabledExtensionNames = enabledExtensions};
     r = vk->CreateDevice(vk->pd, &dci, NULL, &vk->dev);
     if (r != VK_SUCCESS) { seterr(err, errlen, "vkCreateDevice", r); goto fail; }
 #define X(n) vk->n = (PFN_vk##n)vk->GetDeviceProcAddr(vk->dev, "vk" #n);
@@ -1233,11 +1270,57 @@ static VkDescriptorType desc_type(unsigned kind) {
     }
 }
 
+// Inspect a compute SPIR-V module for a flattened WorkgroupSize (OpSpecConstantComposite(sn, 1, 1)
+// where sn has a SpecId and y,z are plain constants): returns sn's SpecId, or -1 for 3-axis (0,1,2).
+static int spirv_flat_workgroup_spec_id(const uint32_t *words, size_t bytes) {
+    if (!words || bytes < 20 || (bytes & 3)) return -1;
+    const size_t nwords = bytes / 4;
+    uint32_t wg_id = 0;
+    struct { uint32_t id; uint32_t sid; } specs[64];
+    unsigned nspecs = 0;
+    size_t i = 5;
+    while (i < nwords) {
+        const uint32_t wc = words[i] >> 16;
+        if (wc == 0 || i + wc > nwords) break;
+        const uint32_t op = words[i] & 0xffffu;
+        if (op == 71 && wc >= 4) { // OpDecorate
+            if (words[i + 2] == 11 && words[i + 3] == 25) wg_id = words[i + 1]; // BuiltIn WorkgroupSize
+            else if (words[i + 2] == 1 && nspecs < 64) { // SpecId
+                specs[nspecs].id = words[i + 1];
+                specs[nspecs].sid = words[i + 3];
+                nspecs++;
+            }
+        }
+        i += wc;
+    }
+    if (!wg_id || !nspecs) return -1;
+    i = 5;
+    while (i < nwords) {
+        const uint32_t wc = words[i] >> 16;
+        if (wc == 0 || i + wc > nwords) break;
+        const uint32_t op = words[i] & 0xffffu;
+        if (op == 51 && wc >= 6 && words[i + 2] == wg_id) { // OpSpecConstantComposite
+            const uint32_t c0 = words[i + 3], c1 = words[i + 4], c2 = words[i + 5];
+            int s0 = -1, s1 = -1, s2 = -1;
+            for (unsigned k = 0; k < nspecs; k++) {
+                if (specs[k].id == c0) s0 = (int)specs[k].sid;
+                if (specs[k].id == c1) s1 = (int)specs[k].sid;
+                if (specs[k].id == c2) s2 = (int)specs[k].sid;
+            }
+            if (s0 >= 0 && s1 < 0 && s2 < 0) return s0;
+            return -1;
+        }
+        i += wc;
+    }
+    return -1;
+}
+
 rn_vk_compute *rn_vk_compute_create(rn_vk *vk, const uint32_t *spirv, size_t bytes, unsigned nbind, const rn_vk_binding *binds, unsigned push_bytes, int specialize_local_size) {
     if (nbind == 0 || nbind > RN_VK_MAX_BINDINGS) return NULL;
     rn_vk_compute *c = calloc(1, sizeof(*c));
     if (!c) return NULL;
     c->nbind = nbind; c->push = push_bytes; c->spec = specialize_local_size != 0; c->dyn = specialize_local_size == 2;
+    c->flat_spec_id = spirv_flat_workgroup_spec_id(spirv, bytes);
     VkShaderModuleCreateInfo smi = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = bytes, .pCode = spirv};
     if (vk->CreateShaderModule(vk->dev, &smi, NULL, &c->sm) != VK_SUCCESS) goto fail;
     VkDescriptorSetLayoutBinding b[RN_VK_MAX_BINDINGS];
@@ -1290,9 +1373,14 @@ static VkPipeline pipeline_for(rn_vk *vk, rn_vk_compute *c, const uint32_t l[3])
         if (!memcmp(c->variants[i].l, l, 12)) return c->variants[i].pipe;
     }
     if (c->nvariants >= 16) return VK_NULL_HANDLE;
-    VkSpecializationMapEntry entries[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
-    uint32_t data[3] = {l[0], l[1], l[2]};
-    VkSpecializationInfo si = {.mapEntryCount = 3, .pMapEntries = entries, .dataSize = sizeof(data), .pData = data};
+    VkSpecializationMapEntry entries[4] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {0, 12, 4}};
+    uint32_t data[4] = {l[0], l[1], l[2], l[0] * l[1] * l[2]};
+    uint32_t nentries = 3;
+    if (c->flat_spec_id >= 0) {
+        entries[3].constantID = (uint32_t)c->flat_spec_id;
+        nentries = 4;
+    }
+    VkSpecializationInfo si = {.mapEntryCount = nentries, .pMapEntries = entries, .dataSize = nentries * 4, .pData = data};
     VkComputePipelineCreateInfo cpi = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                                        .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = c->sm, .pName = "main", .pSpecializationInfo = &si},
                                        .layout = c->pl};
@@ -2853,8 +2941,10 @@ static int dispatch_regions_locked(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg 
     vk->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pl, 0, 1, &c->ds, 0, NULL);
     for (unsigned i = 0; i < nregs; i++) {
         vk->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[i]);
-        if (c->dyn) vk->CmdPushConstants(cb, c->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(regs[i].pc), regs[i].pc);
-        else if (c->push && push) vk->CmdPushConstants(cb, c->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, c->push, push);
+        if (c->dyn && c->push) {
+            const uint32_t pbytes = c->push <= sizeof(regs[i].pc) ? c->push : (uint32_t)sizeof(regs[i].pc);
+            vk->CmdPushConstants(cb, c->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, pbytes, regs[i].pc);
+        } else if (c->push && push) vk->CmdPushConstants(cb, c->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, c->push, push);
         if (indirect) vk->CmdDispatchIndirect(cb, indirect->buf, offset);
         else vk->CmdDispatch(cb, regs[i].groups[0], regs[i].groups[1], regs[i].groups[2]);
     }
@@ -2939,7 +3029,14 @@ int rn_vk_dispatch_threads(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, c
             if (!r.groups[d]) nonempty = 0;
         }
         if (!nonempty) continue;
-        memcpy(&r.pc[0], threads, 12); memcpy(&r.pc[3], tbase, 12); memcpy(&r.pc[6], gbase, 12); memcpy(&r.pc[9], tgg, 12);
+        if (c->push == 32) {
+            // Native metal2vulkan 0.2.0 DispatchRegion: uvec4[2] = {gbase.xyz, packed_L, threads.xyz, flags}.
+            r.pc[0] = gbase[0]; r.pc[1] = gbase[1]; r.pc[2] = gbase[2];
+            r.pc[3] = ((tpt[0] - 1u) & 0x3ffu) | (((tpt[1] - 1u) & 0x3ffu) << 10) | (((tpt[2] - 1u) & 0x3ffu) << 20);
+            r.pc[4] = threads[0]; r.pc[5] = threads[1]; r.pc[6] = threads[2]; r.pc[7] = 0;
+        } else {
+            memcpy(&r.pc[0], threads, 12); memcpy(&r.pc[3], tbase, 12); memcpy(&r.pc[6], gbase, 12); memcpy(&r.pc[9], tgg, 12);
+        }
         regs[n++] = r;
     }
     return dispatch_regions(vk, c, args, NULL, regs, n);
