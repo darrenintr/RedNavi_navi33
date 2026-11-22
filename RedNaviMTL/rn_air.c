@@ -538,8 +538,13 @@ int rn_air_available(const char *dir) {
         char err[200] = "";
         if (load(dir, err, sizeof(err)) == 0) {
             // The native translator parses the bitcode in-process and needs no child tools, not even in a
-            // sandbox that forbids exec; the upstream one does, or the prepared text cache.
-            if (g_native_translator || tools_ok(dir)) state = 1;
+            // sandbox that forbids exec; the upstream one does, or the prepared text cache. A cache-only process
+            // (the window server) still gets its device only when the prepared cache says it is complete: it runs
+            // the specializations another process translated, not a cold translation of its own.
+            if (g_native_translator) {
+                if (!cache_only_process() || cache_ready()) state = 1;
+                else rn_log("native AIR translator needs the prepared cache for this process");
+            } else if (tools_ok(dir)) state = 1;
             else {
                 // The tools cannot be run in this process (the sandbox of the window server allows process-exec only for loginwindow and LockScreen). The translator then cannot have
                 // a verdict on the modules it makes, and refusing them would refuse every shader of the compositor: the validator is turned off and the Vulkan driver that runs the
