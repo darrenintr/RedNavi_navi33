@@ -57,3 +57,41 @@ process, WindowServer) translates the same as an unsandboxed one.
 - Plug-in: `RedNaviMTL/rn_air.{c,h}` commits `4f91020`, `22add6f`.
 - Installed: `/Library/GPUBundles/RedNaviMTLDriver.bundle` (previous bundle
   kept as `.prev-native-*` is not present; `.prev` holds an older copy).
+
+## Field result: REVERTED — the native translator is not shippable yet
+
+WindowServer restarted onto the new plug-in + native dylib at 22:07 (PID 66100).
+The desktop was visibly broken: wrong/missing colours (mouse pointer affected),
+severe lag. WindowServer's own log shows why:
+
+- `render pipeline failed: vertex function SimpleVertexShadow: function constant 0 is not declared by the AIR`
+- `render pipeline failed: vertex function UberCompositeVertex: function constant 0 is not declared by the AIR`
+- then a continuous `draw N is skipped: the pipeline could not be built` storm
+  (draws 7 and 19 every frame) — missing compositor passes = the visual damage.
+
+Root cause identified: `function_constants()` in the shell requires every
+`rn_air_const` the caller passes to match an index (or name) declared in the
+AIR metadata. QuartzCore passes positional constants (`UberCompositeVertex`
+0..17, `SimpleVertexShadow` 0..56) whose indexes do not line up with the
+declarations the decoder reports, so translation hard-fails where the upstream
+translator tolerated the mismatch. Whether upstream ignored undeclared
+constants or matched them differently is unknown — its source is private.
+
+A second, unquantified risk: functions that DID translate may still produce
+wrong-but-valid SPIR-V (m2v 0.2.0 semantics differ from the upstream build in
+places the plug-in's ABI was tuned against). The corruption seen on screen is
+consistent with both skipped draws and subtly wrong shaders; the pipeline
+failures alone explain missing content but maybe not every artefact.
+
+Reverted by restoring `librn_air2spirv.dylib` in the installed bundle from
+`/Users/Shared/rednavi-air/vk-upstream64/` (the 64-slot upstream build, with
+llvm-dis/spirv-val still beside it). The new plug-in binary stays: it accepts
+the upstream dylib through the Mach-O UUID path.
+
+Lesson for the next attempt: the C ABI's function-constant contract is looser
+than "every passed index must be declared" — matching rules need to be
+recovered by experiment against the upstream dylib's observable behaviour
+(what it accepts, what it ignores, what it refuses), not assumed from the AIR
+metadata alone. A differential harness (same .bc + constants through both
+dylibs, compare SPIR-V and rn_air_kernel_info) is the right tool and does not
+need upstream source.
