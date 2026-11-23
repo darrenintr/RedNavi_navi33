@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Helemen7 and RedNavi contributors
+
 // Test program for the RedNavi user client (docs/COMPAT.md, "The user client"): two buffers in host memory shared with the GPU, a
 // shader and a command buffer written into the first, the result and the fence read back from the second. Everything between the two
 // writes below is done by the GPU.
@@ -10,6 +13,7 @@
 #include <mach/mach.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/mman.h>
 #include <dirent.h>
 #include <stdlib.h>
 #include <string.h>
@@ -241,6 +245,33 @@ int main(int argc, char **argv) {
         }
         IOServiceClose(c);
         return pr.v[0] == 0x600DC0DEu ? 0 : 2;
+    }
+    if (argc > 1 && !strcmp(argv[1], "userptr")) {              // userptr: the plain dispatch writes its result dword into memory this program allocated itself (a buffer over the caller's pages, RN_UC_BO_USERPTR), nothing copied
+        Bo code;
+        if (createBo(c, 4096, &code) || vaMap(c, code.handle, 0x10000, 0, 4096)) return 1;
+        const size_t bytes = 1u << 20;
+        void *mine = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        if (mine == MAP_FAILED) { printf("mmap failed\n"); return 1; }
+        memset(mine, 0xAB, bytes);
+        struct rn_uc_bo_userptr in = {(uint64_t)(uintptr_t)mine, bytes, 0, 0};
+        struct rn_uc_bo_info out;
+        size_t outSize = sizeof(out);
+        kr = IOConnectCallStructMethod(c, RN_UC_BO_USERPTR, &in, sizeof(in), &out, &outSize);
+        printf("userptr buffer over %p: 0x%x, handle %u, size 0x%llx\n", mine, kr, out.handle, out.size);
+        if (kr) return 1;
+        if (vaMap(c, out.handle, 0x20000, 0, bytes)) { printf("va map failed\n"); return 1; }
+        const uint32_t n = buildDispatch(code.cpu, 0x10000, 0x20000);
+        kr = submitIb(c, 0x10000, n);
+        uint32_t r = 0;
+        kern_return_t kw = waitSeq(c, gSeq, 3000, &r, NULL);
+        printf("submit 0x%x, wait 0x%x, fence %s\n", kr, kw, r ? "reached" : "NOT reached");
+        const uint32_t *w = mine;
+        printf("my memory: %08x %08x %08x %08x (want 600dc0de first, abababab after)\n", w[0], w[1], w[2], w[3]);
+        struct rn_uc_bo_free f = {out.handle, 0};
+        kr = IOConnectCallStructMethod(c, RN_UC_BO_FREE, &f, sizeof(f), NULL, NULL);
+        printf("free: 0x%x; my memory still readable: %08x\n", kr, w[0]);
+        IOServiceClose(c);
+        return w[0] == 0x600DC0DEu ? 0 : 2;
     }
     if (argc > 1 && !strcmp(argv[1], "gfx")) {                  // gfx [N]: the plain dispatch on the graphics queue (a compute dispatch is valid on it), N times, interleaved with the compute queue
         const int rounds = argc > 2 ? atoi(argv[2]) : 1;
@@ -552,7 +583,7 @@ gfxdone:;
         printf("HW_IP_COUNT compute: 0x%x, %u (expect 1)\n", kr, *(uint32_t *)buf); if (kr || *(uint32_t *)buf != 1) ok = 0;
         req.query_hw_ip.type = AMDGPU_HW_IP_GFX; bufSize = 4;
         kr = IOConnectCallStructMethod(c, RN_UC_INFO_QUERY, &req, sizeof(req), buf, &bufSize);
-        printf("HW_IP_COUNT gfx: 0x%x, %u (the kext submits to no graphics queue yet: expect 0)\n", kr, *(uint32_t *)buf); if (kr || *(uint32_t *)buf != 0) ok = 0;
+        printf("HW_IP_COUNT gfx: 0x%x, %u (1 when the graphics queue is mapped, 0 otherwise)\n", kr, *(uint32_t *)buf); if (kr || *(uint32_t *)buf > 1) ok = 0;
         memset(&req, 0, sizeof(req)); req.query = AMDGPU_INFO_HW_IP_INFO; req.return_size = sizeof(struct drm_amdgpu_info_hw_ip); req.query_hw_ip.type = AMDGPU_HW_IP_COMPUTE; bufSize = req.return_size;
         kr = IOConnectCallStructMethod(c, RN_UC_INFO_QUERY, &req, sizeof(req), buf, &bufSize);
         struct drm_amdgpu_info_hw_ip *ip = (struct drm_amdgpu_info_hw_ip *)buf;

@@ -98,6 +98,15 @@ meson setup build -Dvulkan-drivers=amd -Dgallium-drivers= -Dllvm=disabled -Dglx=
 ninja -C build
 ```
 
+### Which tree to build in (since 2026-11-23)
+
+Keep exactly one canonical Mesa tree and at most one development tree. On 2026-11-23 an unpatched RADV built from a stale second tree was installed and the BIG_PAGE attribute-ring fix silently regressed; the trees were consolidated to:
+
+- **Canonical:** `/Users/Shared/rednavi-air/mesa-src/mesa-bd830ce2ee` — the only tree `build/Release/vk/libvulkan_radeon.dylib` (the Makefile's `RN_RADV_DYLIB` default) is ever taken from. Its `.rednavi-patch-rev` records the sha256 of the patch last applied.
+- **Development:** `build/phase345-mesa` in this repository — for patch experiments (the `phase345-verification` harness). Its `src/` is rsynced from canonical before experiments; anything it produces stays inside `build/` and must not be copied to `vk/` or a bundle.
+
+Every other tree (`mesa-verify*-2026-11-19` snapshots) was deleted; reference file copies live in `/Users/Shared/rednavi-air/_attic/`. When the patch file changes, apply it to the canonical tree, update `.rednavi-patch-rev`, rebuild, and only then stage the dylib.
+
 Needs glslang (BVH shaders) from MacPorts. What the patch does: the `ac_drm_*` layer is `src/amd/common/apple/ac_apple_iokit.c` instead of `ac_linux_drm.c`; `apple/amdgpu.h` and `apple/xf86drm.h` stand in for libdrm; RADV enumerates its one device through `physical_devices.enumerate` with no DRM node (`RADV_DRM_DEVICE_APPLE_IOKIT`, fd -1); syncobjs come from the bridge's sync provider; buffers are mapped by `ac_drm_bo_cpu_map` as on virtio; addrlib is built with `-DHAVE_TSERVER` (the Apple branch wants a private header); weak layer entrypoints need `-Wl,-undefined,dynamic_lookup`. `libzstd` must be bundled next to the dylib (`tools/vk_run.sh` and `tools/rn_icd.json` run `vulkaninfo` with `VK_ICD_FILENAMES` and `DYLD_LIBRARY_PATH` pointing at the bundle).
 
 ### First `vulkaninfo`, 2026-11-02 (verified on the desktop, 7800 XT)

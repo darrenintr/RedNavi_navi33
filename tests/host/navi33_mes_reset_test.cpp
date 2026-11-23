@@ -18,6 +18,8 @@ static u32 gSelectedPipe = 0xffffffffu, gSelectedQueue = 0xffffffffu;
 static const u32 kTestDoorbell = 6;      // mec_ring0 << 1, the doorbell of the legacy queue
 static const u32 kTestPipe = 0, kTestQueue = 2;
 
+// asic.cpp owns the register-offset table pointer of the kext; the test device is the 11.0.3 variant, the primary table.
+const struct rn_gc_offsets *rn_gc = &kRNGcOffsets_primary;
 extern "C" {
 IOLock *IOLockAlloc(void) { return nullptr; }
 void IOLockFree(IOLock *) {}

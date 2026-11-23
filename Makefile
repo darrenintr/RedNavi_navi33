@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Helemen7 and RedNavi contributors
+
 # Builds build/<Config>/RedNavi.kext. Needs macOS + Xcode command-line tools and the
 # MacKernelSDK (scripts/bootstrap.sh fetches it).
 ifeq ($(DEBUG),1)
@@ -9,7 +12,9 @@ OPT := -Os
 endif
 
 SDK := MacKernelSDK
-OUT := build/$(CONFIG)
+# RN_OUT_SUFFIX keeps a build for another die (see RN_FW_DIR below) out of build/<Config>: make RN_OUT_SUFFIX=-navi33 ...
+RN_OUT_SUFFIX ?=
+OUT := build/$(CONFIG)$(RN_OUT_SUFFIX)
 # Every kext is signed at build time (ad hoc by default, no Team ID: an ad hoc signature is all the test machines need with SIP and AMFI relaxed), so nothing has to be signed
 # again where it is installed. RN_SIGN_ID=<identity> signs with a certificate instead (an Apple Development one gives a Team ID, but changes nothing for loading here).
 RN_SIGN_ID ?= -
@@ -26,10 +31,18 @@ CXXFLAGS := $(ARCH) $(OPT) -std=c++17 -fno-rtti -fno-exceptions -fno-builtin -fn
 	-nostdinc -isystem $(SDK)/Headers -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE \
 	-DAPPLE -DNeXT -mmacosx-version-min=12.0 -Wall -Icompat/include
 # Optional local firmware component (python3 tools/gen_psp_fw_header.py ... RedNavi/psp_fw.h).
-ifneq ($(wildcard RedNavi/psp_fw.h),)
+# A build for another die takes its generated headers from another directory and goes to its own output directory, so the headers of the first die are never touched:
+#   make RN_FW_DIR=/path/to/fw33 RN_FW_ASIC="Navi 33" RN_OUT_SUFFIX=-navi33        (docs/NAVI33_LADDER.md)
+RN_FW_DIR ?= RedNavi
+RN_FW_ASIC ?= Navi 32
+ifneq ($(RN_FW_DIR),RedNavi)
+CXXFLAGS += -DRN_PSP_FW_H='"$(abspath $(RN_FW_DIR))/psp_fw.h"' -DRN_SMU_FW_H='"$(abspath $(RN_FW_DIR))/smu_fw.h"' -DRN_GC_FW_H='"$(abspath $(RN_FW_DIR))/gc_fw.h"' -DRN_DMUB_FW_H='"$(abspath $(RN_FW_DIR))/dmub_fw.h"'
+endif
+CXXFLAGS += -DRN_FW_ASIC='"$(RN_FW_ASIC)"'
+ifneq ($(wildcard $(RN_FW_DIR)/psp_fw.h),)
 CXXFLAGS += -DRN_HAVE_PSP_FW
 endif
-ifneq ($(wildcard RedNavi/smu_fw.h),)
+ifneq ($(wildcard $(RN_FW_DIR)/smu_fw.h),)
 CXXFLAGS += -DRN_HAVE_SMU_FW
 endif
 # Local pinned Navi33 SDMA firmware. No blob is shipped in the repository.
@@ -64,10 +77,10 @@ endif
 ifeq ($(NAVI33_RLC_AUTOLOAD_UNSAFE),1)
 CXXFLAGS += -DRN_ENABLE_NAVI33_RLC_AUTOLOAD_UNSAFE
 endif
-ifneq ($(wildcard RedNavi/gc_fw.h),)
+ifneq ($(wildcard $(RN_FW_DIR)/gc_fw.h),)
 CXXFLAGS += -DRN_HAVE_GC_FW
 endif
-ifneq ($(wildcard RedNavi/dmub_fw.h),)
+ifneq ($(wildcard $(RN_FW_DIR)/dmub_fw.h),)
 CXXFLAGS += -DRN_HAVE_DMUB_FW
 endif
 LDFLAGS := $(ARCH) -Xlinker -kext -nostdlib -lkmod -L$(SDK)/Library -lkmodc++ -lcc_kext \
@@ -85,6 +98,18 @@ $(OUT)/edid.o: RedNavi/edid.cpp RedNavi/edid.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(OUT)/mode_regs.o: RedNavi/mode_regs.cpp RedNavi/mode_regs.h RedNavi/edid.h
+	@mkdir -p $(OUT)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(OUT)/asic.o: RedNavi/asic.cpp RedNavi/asic.h
+	@mkdir -p $(OUT)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(OUT)/asic_navi32.o: RedNavi/asic_navi32.cpp RedNavi/asic.h RedNavi/dcn_replay.h RedNavi/linux_info_navi32.h
+	@mkdir -p $(OUT)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(OUT)/asic_navi33.o: RedNavi/asic_navi33.cpp RedNavi/asic.h RedNavi/linux_info_navi33.h
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -108,9 +133,9 @@ $(OUT)/kern_info.o: RedNavi/kern_info.c
 	@mkdir -p $(OUT)
 	clang $(ARCH) $(OPT) -mkernel -nostdinc -isystem $(SDK)/Headers -DKERNEL -mmacosx-version-min=12.0 -c $< -o $@
 
-$(KEXT): $(OUT)/kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/edid.o $(OUT)/mode_regs.o $(COMPAT_OBJ) $(OUT)/kern_info.o RedNavi/Info.plist.in
+$(KEXT): $(OUT)/kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/edid.o $(OUT)/mode_regs.o $(OUT)/asic.o $(OUT)/asic_navi32.o $(OUT)/asic_navi33.o $(COMPAT_OBJ) $(OUT)/kern_info.o RedNavi/Info.plist.in
 	@mkdir -p $(KEXT)/Contents/MacOS
-	$(CXX) $(LDFLAGS) $(OUT)/kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/edid.o $(OUT)/mode_regs.o $(COMPAT_OBJ) $(OUT)/kern_info.o -o $(KEXT)/Contents/MacOS/RedNavi
+	$(CXX) $(LDFLAGS) $(OUT)/kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/edid.o $(OUT)/mode_regs.o $(OUT)/asic.o $(OUT)/asic_navi32.o $(OUT)/asic_navi33.o $(COMPAT_OBJ) $(OUT)/kern_info.o -o $(KEXT)/Contents/MacOS/RedNavi
 	@if nm -u $(KEXT)/Contents/MacOS/RedNavi | grep -E "RedNavi|rn_|kRN|^ *_g[A-Z]" | grep -vE "_g(IO|OS)"; then echo "unresolved RedNavi symbols in the kext"; exit 1; fi
 	cp RedNavi/Info.plist.in $(KEXT)/Contents/Info.plist
 	$(call SIGN,$(KEXT))
@@ -208,9 +233,9 @@ $(OUT)/navi33_p4_kern_info.o: RedNaviP4/kern_info.c
 	@mkdir -p $(OUT)
 	clang $(ARCH) $(OPT) -mkernel -nostdinc -isystem $(SDK)/Headers -DKERNEL -mmacosx-version-min=12.0 -c $< -o $@
 
-$(P4KEXT): $(OUT)/navi33_p4_kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/edid.o $(OUT)/mode_regs.o $(COMPAT_OBJ) $(OUT)/navi33_p4_kern_info.o RedNaviP4/Info.plist.in
+$(P4KEXT): $(OUT)/navi33_p4_kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/edid.o $(OUT)/mode_regs.o $(OUT)/asic.o $(OUT)/asic_navi32.o $(OUT)/asic_navi33.o $(COMPAT_OBJ) $(OUT)/navi33_p4_kern_info.o RedNaviP4/Info.plist.in
 	@mkdir -p $(P4KEXT)/Contents/MacOS
-	$(CXX) $(LDFLAGS) $(OUT)/navi33_p4_kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/edid.o $(OUT)/mode_regs.o $(COMPAT_OBJ) $(OUT)/navi33_p4_kern_info.o -o $(P4KEXT)/Contents/MacOS/RedNaviNavi33P4
+	$(CXX) $(LDFLAGS) $(OUT)/navi33_p4_kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/edid.o $(OUT)/mode_regs.o $(OUT)/asic.o $(OUT)/asic_navi32.o $(OUT)/asic_navi33.o $(COMPAT_OBJ) $(OUT)/navi33_p4_kern_info.o -o $(P4KEXT)/Contents/MacOS/RedNaviNavi33P4
 	@if nm -u $(P4KEXT)/Contents/MacOS/RedNaviNavi33P4 | grep -E "RedNavi|rn_|kRN|^ *_g[A-Z]" | grep -vE "_g(IO|OS)"; then echo "unresolved RedNavi P4 symbols"; exit 1; fi
 	cp RedNaviP4/Info.plist.in $(P4KEXT)/Contents/Info.plist
 	$(call SIGN,$(P4KEXT))
@@ -564,6 +589,10 @@ test:
 	python3 -m unittest discover -s tests/host -p 'navi33_gc_rlc_firmware_generator_test.py'
 	python3 -m unittest discover -s tests/host -p 'navi33_gc_imu_firmware_generator_test.py'
 	python3 -m unittest discover -s tests/host -p 'navi33_mes_firmware_generator_test.py'
+	clang++ -std=c++17 -Wall tests/host/asic_test.cpp RedNavi/asic.cpp RedNavi/asic_navi32.cpp RedNavi/asic_navi33.cpp -o build/asic_test
+	./build/asic_test
+	python3 -I tests/host/compare_discovery_test.py
+	python3 -I tests/host/decode_discovery_test.py
 
 # Exercise optional firmware call sites without embedding or linking any firmware.
 # The declaration-only fixture is visible exclusively to this syntax check.

@@ -23,6 +23,7 @@ Two card lines live in this repository. The **Navi 33** line is the current one:
 - `compat/`: LinuxKPI-style compatibility layer (`docs/COMPAT.md`). `tests/host/`: host tests, run with `make test`.
 - `tools/`: Python helpers (IP discovery decoder, VBIOS and EDID parsers, firmware header generators, Linux register-dump scripts).
 - `docs/logs/`: raw dumps from real runs, with vendor firmware and monitor serial numbers left out.
+- Mesa trees live outside the repository. There is exactly one canonical tree, `/Users/Shared/rednavi-air/mesa-src/mesa-bd830ce2ee` (patched with `mesa-bridge/patches/0001-radv-darwin-iokit.patch`; `.rednavi-patch-rev` records the applied patch's sha256), and one development tree, `build/phase345-mesa`, whose `src/` is rsynced from canonical before experiments. `libvulkan_radeon.dylib` for `build/Release/vk/` and any bundle comes from the canonical tree only — a dylib built anywhere else must not be staged or installed (see `docs/M5_MESA_BUILD.md`).
 
 ## Build
 

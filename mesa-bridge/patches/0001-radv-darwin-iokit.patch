@@ -23,6 +23,7 @@ index 356df4d..fff4be6 100644
  }
  
 diff --git a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
+index 9741b41..8e830c8 100644
 --- a/src/amd/common/ac_gpu_info.c
 +++ b/src/amd/common/ac_gpu_info.c
 @@ -1663,8 +1663,12 @@ ac_query_gpu_info(int fd, void *dev_p, struct radeon_info *info,
@@ -986,24 +987,37 @@ index 0000000..1265f56
 +         return 0;
 +      }
 +   }
-+   if (!cpu || cpu != read_only_host_pointer || !size || size > read_only_host_bytes)
-+      return -EOPNOTSUPP;
-+
 +   struct amdgpu_bo *b = calloc(1, sizeof(*b));
 +   if (!b)
 +      return -ENOMEM;
-+   struct rn_uc_bo_import_host in = {(uintptr_t)cpu, size};
 +   struct rn_uc_bo_info out;
-+   int r = call(dev, RN_UC_BO_IMPORT_HOST, &in, sizeof(in), &out, sizeof(out));
++   int r;
++   if (cpu && cpu == read_only_host_pointer && size && size <= read_only_host_bytes) {
++      struct rn_uc_bo_import_host in = {(uintptr_t)cpu, size};
++      r = call(dev, RN_UC_BO_IMPORT_HOST, &in, sizeof(in), &out, sizeof(out));
++      if (!r && (!out.handle || out.handle >= dev->nbos || out.size != size)) {
++         struct rn_uc_bo_free release = {out.handle, 0};
++         call(dev, RN_UC_BO_FREE, &release, sizeof(release), NULL, 0);
++         r = -EINVAL;
++      }
++   } else {
++      /* A page-aligned range of this process's own memory (an IOSurface's, for the Metal plug-in): the kext wires the pages and maps them for the GPU, nothing is copied. */
++      if (!cpu || ((uintptr_t)cpu & 4095) || (size & 4095) || size == 0) {
++         free(b);
++         return -EINVAL;
++      }
++      struct rn_uc_bo_userptr in = {(uint64_t)(uintptr_t)cpu, size, 0, 0};
++      r = call(dev, RN_UC_BO_USERPTR, &in, sizeof(in), &out, sizeof(out));
++   }
 +   if (r) {
 +      free(b);
 +      return r;
 +   }
-+   if (!out.handle || out.handle >= dev->nbos || out.size != size) {
-+      struct rn_uc_bo_free release = {out.handle, 0};
-+      call(dev, RN_UC_BO_FREE, &release, sizeof(release), NULL, 0);
++   if (!out.handle || out.handle >= dev->nbos) {
++      struct rn_uc_bo_free rel = {out.handle, 0};
++      call(dev, RN_UC_BO_FREE, &rel, sizeof(rel), NULL, 0);
 +      free(b);
-+      return -EINVAL;
++      return -ENOMEM;
 +   }
 +   b->handle = out.handle;
 +   b->size = out.size;
@@ -1805,6 +1819,7 @@ index 0000000..eaa8f07
 +    RN_UC_BO_IMPORT_HOST = 26,   // optional: pin a read-only range of the connection owner's task (or import a shared VRAM surface token)
 +    RN_UC_DCN_LAB = 27,          // optional: a batch of display-engine register and mailbox operations (rednavi_dcn_lab, administrators only)
 +    RN_UC_SHARED_SURFACE = 28,   // cross-process GPU-to-GPU IOSurface VRAM backing reserve/publish/query
++    RN_UC_BO_USERPTR = 29,       // in rn_uc_bo_userptr, out rn_uc_bo_info: a buffer over a page-aligned range of the caller's own memory (an IOSurface's), wired for the buffer's life
 +    RN_UC_COUNT
 +};
 +
@@ -1865,6 +1880,7 @@ index 0000000..eaa8f07
 +// On the Navi 33 without RedNaviFB (rednavi_navi33_live_scanout=1), surface 0 is the surface the system draws into and the display scans out, and surfaces 1 and 2 are the
 +// driver's own: asking for one of them points the display at it, so that what a program renders into it is on the screen.
 +
++#define RN_PRESENT_FRAME_DONE 0xFFFF0001u   // rn_uc_present.surface: not a flip. The caller rendered the desktop into display surface 0 itself; the accelerator's next display transaction does not copy its surface
 +#define RN_PRESENT_WAIT 1u     // return when the display uses the new surface (the next vertical blank), not before
 +#define RN_PRESENT_CHECK 2u    // also say whether the display still has the surface a second later (the system may take it back)
 +
@@ -1906,6 +1922,15 @@ index 0000000..eaa8f07
 +struct rn_uc_bo_create {
 +    uint64_t size;             // bytes, rounded up to 4 KB
 +    uint32_t flags;            // 0, RN_BO_VRAM or RN_BO_VRAM_VISIBLE
++    uint32_t pad;
++};
++
++// RN_UC_BO_USERPTR: `addr` and `size` are 4 KB aligned and lie in the caller's address space. The buffer lives in host memory (flags 0 in the answer, no CPU mapping is made: the caller has it already),
++// and is mapped with RN_UC_VA_MAP like any other. Freeing it unwires the memory; the memory itself stays the caller's.
++struct rn_uc_bo_userptr {
++    uint64_t addr;
++    uint64_t size;
++    uint32_t flags;            // 0
 +    uint32_t pad;
 +};
 +

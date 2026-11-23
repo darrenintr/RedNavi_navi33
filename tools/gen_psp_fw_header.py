@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Helemen7 and RedNavi contributors
+
 """Generate a local PSP boot-firmware header; firmware bytes are never committed.
 
 For Navi33 P6.2 use the exact upstream Linux firmware file:

@@ -9,6 +9,8 @@
 
 static unsigned reads, writes, delays;
 static bool poisonOnDelay;
+// asic.cpp owns the register-offset table pointer of the kext; the test device is the 11.0.3 variant, the primary table.
+const struct rn_gc_offsets *rn_gc = &kRNGcOffsets_primary;
 extern "C" {
 IOLock *IOLockAlloc(void) { return nullptr; }
 void IOLockFree(IOLock *) {}

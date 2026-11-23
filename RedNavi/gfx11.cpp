@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Helemen7 and RedNavi contributors
+
 #include <IOKit/IOLib.h>      // before the compat headers: their min() macro breaks libkern.h
 #include "gfx11.h"
 #include "gfx11_csb.h"
@@ -22,54 +25,52 @@
 // the named register before adding VMID strides, never by subtracting from
 // an already combined MMIO address, where unrelated IPs can overlap.
 static u32 nativeGcRegister(u32 reg) {
-    switch (reg) {
-        case regGCMC_VM_AGP_BASE: return 0x167cu;
-        case regGCMC_VM_AGP_BOT: return 0x167bu;
-        case regGCMC_VM_AGP_TOP: return 0x167au;
-        case regGCMC_VM_FB_LOCATION_BASE: return 0x1678u;
-        case regGCMC_VM_FB_LOCATION_TOP: return 0x1679u;
-        case regGCMC_VM_MX_L1_TLB_CNTL: return 0x167fu;
-        case regGCMC_VM_SYSTEM_APERTURE_HIGH_ADDR: return 0x167eu;
-        case regGCMC_VM_SYSTEM_APERTURE_LOW_ADDR: return 0x167du;
-        case regGCVM_CONTEXT0_CNTL: return 0x1688u;
-        case regGCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32: return 0x16f4u;
-        case regGCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32: return 0x16f3u;
-        case regGCVM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32: return 0x1734u;
-        case regGCVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32: return 0x1733u;
-        case regGCVM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32: return 0x1714u;
-        case regGCVM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32: return 0x1713u;
-        case regGCVM_CONTEXT1_CNTL: return 0x1689u;
-        case regGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_HI32: return 0x16f6u;
-        case regGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32: return 0x16f5u;
-        case regGCVM_CONTEXT1_PAGE_TABLE_END_ADDR_HI32: return 0x1736u;
-        case regGCVM_CONTEXT1_PAGE_TABLE_END_ADDR_LO32: return 0x1735u;
-        case regGCVM_CONTEXT1_PAGE_TABLE_START_ADDR_HI32: return 0x1716u;
-        case regGCVM_CONTEXT1_PAGE_TABLE_START_ADDR_LO32: return 0x1715u;
-        case regGCVM_INVALIDATE_ENG17_ACK: return 0x16ceu;
-        case regGCVM_INVALIDATE_ENG17_ADDR_RANGE_HI32: return 0x16f2u;
-        case regGCVM_INVALIDATE_ENG17_ADDR_RANGE_LO32: return 0x16f1u;
-        case regGCVM_INVALIDATE_ENG17_REQ: return 0x16bcu;
-        case regGCVM_INVALIDATE_ENG17_SEM: return 0x16aau;
-        case regGCVM_L2_CNTL: return 0x15bcu;
-        case regGCVM_L2_CNTL2: return 0x15bdu;
-        case regGCVM_L2_CNTL3: return 0x15beu;
-        case regGCVM_L2_CNTL4: return 0x15d4u;
-        case regGCVM_L2_CNTL5: return 0x15dau;
-        case regGCVM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR_HI32: return 0x15d1u;
-        case regGCVM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR_LO32: return 0x15d0u;
-        case regGCVM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR_HI32: return 0x15cfu;
-        case regGCVM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR_LO32: return 0x15ceu;
-        case regGCVM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_HI32: return 0x15d3u;
-        case regGCVM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_LO32: return 0x15d2u;
-        case regGCVM_L2_PROTECTION_FAULT_ADDR_HI32: return 0x15cau;
-        case regGCVM_L2_PROTECTION_FAULT_ADDR_LO32: return 0x15c9u;
-        case regGCVM_L2_PROTECTION_FAULT_CNTL: return 0x15c4u;
-        case regGCVM_L2_PROTECTION_FAULT_CNTL2: return 0x15c5u;
-        case regGCVM_L2_PROTECTION_FAULT_DEFAULT_ADDR_HI32: return 0x15ccu;
-        case regGCVM_L2_PROTECTION_FAULT_DEFAULT_ADDR_LO32: return 0x15cbu;
-        case regGCVM_L2_PROTECTION_FAULT_STATUS: return 0x15c8u;
-        default: return reg;
-    }
+    if (reg == regGCMC_VM_AGP_BASE) return 0x167cu;
+    if (reg == regGCMC_VM_AGP_BOT) return 0x167bu;
+    if (reg == regGCMC_VM_AGP_TOP) return 0x167au;
+    if (reg == regGCMC_VM_FB_LOCATION_BASE) return 0x1678u;
+    if (reg == regGCMC_VM_FB_LOCATION_TOP) return 0x1679u;
+    if (reg == regGCMC_VM_MX_L1_TLB_CNTL) return 0x167fu;
+    if (reg == regGCMC_VM_SYSTEM_APERTURE_HIGH_ADDR) return 0x167eu;
+    if (reg == regGCMC_VM_SYSTEM_APERTURE_LOW_ADDR) return 0x167du;
+    if (reg == regGCVM_CONTEXT0_CNTL) return 0x1688u;
+    if (reg == regGCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32) return 0x16f4u;
+    if (reg == regGCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32) return 0x16f3u;
+    if (reg == regGCVM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32) return 0x1734u;
+    if (reg == regGCVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32) return 0x1733u;
+    if (reg == regGCVM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32) return 0x1714u;
+    if (reg == regGCVM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32) return 0x1713u;
+    if (reg == regGCVM_CONTEXT1_CNTL) return 0x1689u;
+    if (reg == regGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_HI32) return 0x16f6u;
+    if (reg == regGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32) return 0x16f5u;
+    if (reg == regGCVM_CONTEXT1_PAGE_TABLE_END_ADDR_HI32) return 0x1736u;
+    if (reg == regGCVM_CONTEXT1_PAGE_TABLE_END_ADDR_LO32) return 0x1735u;
+    if (reg == regGCVM_CONTEXT1_PAGE_TABLE_START_ADDR_HI32) return 0x1716u;
+    if (reg == regGCVM_CONTEXT1_PAGE_TABLE_START_ADDR_LO32) return 0x1715u;
+    if (reg == regGCVM_INVALIDATE_ENG17_ACK) return 0x16ceu;
+    if (reg == regGCVM_INVALIDATE_ENG17_ADDR_RANGE_HI32) return 0x16f2u;
+    if (reg == regGCVM_INVALIDATE_ENG17_ADDR_RANGE_LO32) return 0x16f1u;
+    if (reg == regGCVM_INVALIDATE_ENG17_REQ) return 0x16bcu;
+    if (reg == regGCVM_INVALIDATE_ENG17_SEM) return 0x16aau;
+    if (reg == regGCVM_L2_CNTL) return 0x15bcu;
+    if (reg == regGCVM_L2_CNTL2) return 0x15bdu;
+    if (reg == regGCVM_L2_CNTL3) return 0x15beu;
+    if (reg == regGCVM_L2_CNTL4) return 0x15d4u;
+    if (reg == regGCVM_L2_CNTL5) return 0x15dau;
+    if (reg == regGCVM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR_HI32) return 0x15d1u;
+    if (reg == regGCVM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR_LO32) return 0x15d0u;
+    if (reg == regGCVM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR_HI32) return 0x15cfu;
+    if (reg == regGCVM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR_LO32) return 0x15ceu;
+    if (reg == regGCVM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_HI32) return 0x15d3u;
+    if (reg == regGCVM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_LO32) return 0x15d2u;
+    if (reg == regGCVM_L2_PROTECTION_FAULT_ADDR_HI32) return 0x15cau;
+    if (reg == regGCVM_L2_PROTECTION_FAULT_ADDR_LO32) return 0x15c9u;
+    if (reg == regGCVM_L2_PROTECTION_FAULT_CNTL) return 0x15c4u;
+    if (reg == regGCVM_L2_PROTECTION_FAULT_CNTL2) return 0x15c5u;
+    if (reg == regGCVM_L2_PROTECTION_FAULT_DEFAULT_ADDR_HI32) return 0x15ccu;
+    if (reg == regGCVM_L2_PROTECTION_FAULT_DEFAULT_ADDR_LO32) return 0x15cbu;
+    if (reg == regGCVM_L2_PROTECTION_FAULT_STATUS) return 0x15c8u;
+    return reg;
 }
 
 static u32 gfxSoc15Offset(struct rn_device *adev, u32 ip, u32 inst,
@@ -352,6 +353,13 @@ u64 rn_system_pte(u64 bus, bool read_only) {
     const u64 executable = 1ull << 4, writable = 1ull << 6;
     const u64 access = read_only ? 0 : executable | writable;
     return (bus & 0x0000FFFFFFFFF000ull) | 0x1ull | 0x2ull | 0x4ull | 0x20ull | access | (kMtypeUc << 48);
+}
+
+// A page of system memory that a program's data lives in (the IOSurfaces the compositor samples and renders into): the same as above with MTYPE_NC (0), what Linux maps GTT buffers
+// with by default, so the GPU's caches can hold the data (it stays coherent through SNOOPED). With MTYPE_UC every texel fetch is an uncached read over PCIe; measured 2026-11-08, a
+// compositor pass took 3 to 5 ms. The GART (the MES ring, kernel structures) keeps MTYPE_UC.
+u64 rn_system_pte_nc(u64 bus) {
+    return (bus & 0x0000FFFFFFFFF000ull) | 0x1ull | 0x2ull | 0x4ull | 0x10ull | 0x20ull | 0x40ull;
 }
 
 void rn_gart_map_page(struct rn_device *adev, const struct rn_gmc *gmc, u32 page, u64 bus) {

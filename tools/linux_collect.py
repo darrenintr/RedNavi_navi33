@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Helemen7 and RedNavi contributors
+
 """One-command data collection for a new AMD GPU on Linux: IP discovery, connectors, firmware log lines and the display pipe
 registers of the output that is lit. Read-only. Run as root, from a text console (Ctrl+Alt+F3), with amdgpu loaded and the
 monitor on:
@@ -59,8 +62,12 @@ def main():
         sys.exit("run as root: sudo python3 tools/linux_collect.py")
     dump = load("linux_dcn_pipe_dump")
     card, dev, bdf = dump.find_card()
-    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M")
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     out = "rednavi_report_%s_%s" % (dev, stamp)
+    n = 1
+    while os.path.exists(out):                        # two runs in the same second must not share (or overwrite) a directory
+        n += 1
+        out = "rednavi_report_%s_%s-%d" % (dev, stamp, n)
     os.makedirs(out)
     print("collecting into %s" % out)
 

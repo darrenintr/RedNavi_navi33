@@ -95,9 +95,50 @@ The card of this machine is the RX 7600 (Navi 33, GC 11.0.2), and the display of
 - The desktop cannot be composed by the GPU on the RX 7600 until the AIR to SPIR-V translator (`librn_air2spirv.dylib`) is on the machine: it is not there, and without it every pipeline of a Metal library fails. Until then the plug-in hands no device to a client that draws, so the desktop stays on the software path (the window server used 175 per cent of the CPU).
 - Visible glitches on the first frames, and the frame rate is low: `performTransaction` and the plug-in copy whole surfaces on the CPU every time; each command buffer waits on RADV fences.
 - The compositor choice is still made at boot with no device (restart WindowServer by hand once the accelerator is attached).
-- `performTransaction` does not wait for the GPU to finish the surface (the reference driver waits up to 100 ms for a per-surface ready flag); it happens to be right because `commit` is synchronous.
+- `performTransaction` does not wait for the GPU to finish the surface (the reference driver waits up to 100 ms for a per-surface ready flag). It used to be right because `commit` was synchronous; since the async commit below the plug-in reports the frame (RN_PRESENT_FRAME_DONE) when the scanout copy is done, but the kernel path is unchanged and this has not been re-checked.
 - `+0x08 = 0x30844300` of the accelerator configuration (shared events, bit 14) was not applied.
 - Video decode (no IOGVA* or VA driver) and AGDP are not implemented.
+
+## Performance work of 2026-11-09
+
+What changed in the Metal plug-in (`RedNaviMTL/compute.m`, `rn_vk.c`), with what was measured on the desktop (log in `/private/var/tmp/rednavi-metal-0.log`, written when `/Users/Shared/rednavi-log` exists; per-call chatter is left out of it):
+
+- **Async commit.** `commit` queues the command buffer on one serial queue and returns; handlers, presents and the semaphore run at the end of the body, on the queue. A buffer that waits for an event runs on the caller's thread after the queue is drained. `commitAndWait*` really wait. Verified: runs on the desktop; the effect alone was not isolated.
+- **One submit per command buffer.** `rn_vk_batch_begin/end` record the render passes into one Vulkan command buffer, with one submit and one fence wait. Anything that needs the card's results submits first: a dispatch, a copy, the host reading an image the batch uses, an image being destroyed, an event signal or wait. Framebuffers and the descriptor pool of the recorded passes live until the submit; `setBytes` buffers are kept until then (a freed one goes to the buffer cache and the next pass would overwrite it). The barrier at the end of a pass now also makes its writes visible to the next pass (sampling, blending, transfer). The scanout copy is recorded in the same submit (`rn_vk_batch_copy`). Verified: per command buffer 1 ms during window animation, down from 2.3 to 3.5 ms, about 300 command buffers a second, the plug-in about 30% busy. First build crashed WindowServer (a null framebuffer in `CmdBeginRenderPass`), fixed.
+- **Unchanged textures are not copied or uploaded again.** `syncFromSurface` and `syncFromBuffer` compare row by row and mark the image dirty only if something differs. Unverified in isolation.
+- **Format views of the card's copy of a scanout surface** (`rn_vram_as`): a texture view with another pixel format of the same texel size samples and renders through the card copy, not the texture's own old image. Whether this changed the glitches was not established.
+- **HOST_READ barrier** at the end of a pass: it removed the large black streaks in the dump of the rendered frame.
+- **Debug flags cost time.** `rednavi-scandump` (a GPU readback and a PNG every 2 s, up to 148 ms) and a file log with every call made idle commits take 35 ms. Both are off unless wanted.
+- **Frame counter** in the stats log (`frames: N reached the scanout in 5 s, longest gap, gaps over 12 ms`).
+
+Still open after this: about 10% of frames arrive more than 12 ms after the last (longest gaps 185 to 290 ms; the worst single commit is 127 ms, so part of it is outside the plug-in); RADV compiles a shader the first time an effect appears (the "pipelines" time, up to seconds in one 5 s interval), a pipeline cache on disk would remove that; 100 to 200 large buffers or textures are made every 5 s during animation; the scanout is copied 230 to 300 times a second, more than the refresh, into the one surface the display reads (no double buffer, no flip at vblank, so tearing is possible); corner radius and checkerboard glitches seen by the user are not explained: the dump of the rendered frame (`rednavi-scandump`) shows correct corners on the frames looked at.
+
+## Hardware cursor (2026-11-09)
+
+The cursor is no longer drawn into the scanout surface by the kernel. RedNaviFB answers `kIOHardwareCursorAttribute`, converts the image with `convertCursorImage` (32-bit ARGB, 64x64 descriptor) and hands it to the probe through the platform functions `rednavi-cursor-image` and `rednavi-cursor-state`. The probe copies the image (pre-multiplied alpha, pitch 64 pixels) to VRAM 0x0A200000 (64 KB, taken from the start of the CPU-visible pool) and programs the HUBP0 cursor plane (`CURSOR0_0_*`, `HUBPREQ0_CURSOR_SETTINGS`) and the DPP0 cursor input (`CNVC_CUR0_CURSOR0_CONTROL`). Sequences and field layouts are from Linux `hubp32_cursor_set_attributes`, `dpp3_set_cursor_attributes` and `hubp1_cursor_set_position`; position handling is as amdgpu_dm does it (a cursor partly off the left or top edge moves its hot spot, the position is never negative). The registers are written again after a live mode change. Properties: `cursor-hw` and `cursor-diag` on the probe node. Boot-arg `rednavi_hwcursor=0` keeps the software cursor.
+
+Verified on hardware (the desktop, 7800 XT): the cursor shows and follows the mouse. Not verified: other modes and sizes, `CURSOR_DST_X_OFFSET` scaling (reference clock of 50 MHz read off the 1080p60 capture), no OTG update lock around the register writes (Linux takes one), mono and inverted cursors (not used; the plane only takes the colour format).
+
+A lesson: the converter packs the rows with the cursor's own width, not with the descriptor's 64. Read as pitch 64, a 32-pixel cursor showed as two squashed copies side by side; RedNaviFB now spreads the rows out.
+
+## Old pixels on the screen: changes from reading the code (2026-11-10, unverified on hardware)
+
+Written while the test machine had no working display; none of this has run on the card.
+
+- The cache of card copies of CoreDisplay's scanout surfaces (16 entries) dropped its oldest entry whatever was still in use. A surface whose copy was gone was then sampled from the texture's own image, which direct scanout never draws into: old pixels in exactly the rectangles a frame carries over from the one before. The cache now drops the least recently used entry, and a sampled scanout surface without a copy gets one filled from the picture on the screen. How often the cache really turned over is not known (count the `direct scanout: card copy for IOSurface` lines per surface in the plug-in log).
+- A direct pass counted as a finished frame only if its first draw was not a `ColorFill`. A pass that fills and then draws would have been left out, and stayed off the screen until the next change. Now only a pass whose draws are all fills is left out.
+- A blit between display surfaces ended the open batch with a submit and a wait of its own; it is now recorded in the batch.
+- A host write into a scanout surface (`replaceRegion`, a blit from a buffer, a blit between different pixel formats) reaches only the texture's own image. Not handled: the plug-in logs `direct scanout: ... writes the host image of scanout IOSurface` when it happens, so the next run says whether a client does it.
+
+## Trails while a window minimizes: the attribute ring's BIG_PAGE (2026-11-21)
+
+During the Genie minimize animation a few small rectangles of old pixels flashed along the path of the window. On the RX 7800 XT the two compositor buffers differed exactly there and the rectangles lay outside CoreAnimation's damage, so they were wrong pixels drawn by the card, not missed updates; barriers, synchronous commits, depth/stencil and texture barriers were ruled out, and screenshots never show them because a capture composes the screen again.
+
+darrenintr found the cause on an RX 7600 (Navi 33, GC 11.0.2). Mesa's `ac_query_gpu_info` sets `discardable_allows_big_page` on GFX10.3 to GFX11 with dedicated VRAM, and `ac_emit_cp_gfx11_ge_rings` then sets `BIG_PAGE` in `SPI_ATTRIBUTE_RING_SIZE` (0x3111C). Our GPU page tables map 4 KB pages (fragment 0, L2 fragment processing off), so the attribute ring is not in big pages, and reads of the ring across shader engines go wrong whenever one draw spans more than one NGG workgroup (more than 256 line vertices or 252 triangle vertices): a Genie mesh or a `CAShapeLayer` ring. The RADV patch (`mesa-bridge/patches/0001-radv-darwin-iokit.patch`) now sets `discardable_allows_big_page = false` on macOS. On the RX 7600 he measured 0 bad results in multi-workgroup line (19 runs) and triangle (30 runs) draws, 60 animated `CAShapeLayer` runs and a 1200-frame dynamic UI test, and a clean live minimize.
+
+His commit also changes the eviction order of an image cache in `rn_vk.c` (keep GPU-authoritative scanout images longer); this tree has no such cache, so that part does not apply here.
+
+On the RX 7800 XT (GC 11.0.3, the same ring code), **verified 2026-11-21**: with RADV rebuilt with the change, the trails of the minimize animation are gone from the live desktop. The rebuilt library must be relinked before it goes into the plug-in's bundle (libz to `/usr/lib`, the others to `@loader_path`, as `scripts/package_metal_test.sh` does); straight from the Mesa build it links MacPorts' libraries, WindowServer gets no Metal device and CoreDisplay aborts at every start. `scripts/rn_install_plugin.sh` now refuses such a library.
 
 ## Tools added
 

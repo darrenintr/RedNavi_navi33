@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Helemen7 and RedNavi contributors
+
 // RedNaviMTLDriver.bundle: a stub Metal driver plug-in (docs/M6_ACCELERATOR_STUDY.md). The accelerator kext names it in MetalPluginName; Metal.framework loads the bundle in
 // every process that enumerates devices and asks it for the class named by MetalPluginClassName. This stub does nothing but write down what happens:
 //  - when it is loaded, in which process, and the whole method list of the superclass the plug-in class has to derive from (MTLIOAccelDevice, found through the Objective-C
@@ -27,7 +30,14 @@
 // The log goes to the unified log (subsystem org.rednavi.metal, category plugin: `log stream --predicate 'subsystem == "org.rednavi.metal"'`), which every process can write, WindowServer
 // and the other system daemons included. The long lists of selectors and capability answers a device is asked for go in at debug level (not kept unless asked). A process that was started
 // for testing (RN_METAL_COMPUTE or RN_LOG_FILE in its environment) also appends to /tmp/rednavi-metal-<uid>.log, which the test tools read.
+// Diagnostics (the log, the commit statistics, the creation sites, the trace switches) cost time on every frame, so they are off unless /Users/Shared/rednavi-log exists when the
+// plug-in loads, or the process was started for testing (RN_METAL_COMPUTE, RN_LOG_FILE or RN_DIAG in its environment). Without them rn_log returns at once.
+int rn_diag;
+__attribute__((constructor)) static void rn_diag_init(void) {
+    rn_diag = access("/Users/Shared/rednavi-log", F_OK) == 0 || getenv("RN_METAL_COMPUTE") != NULL || getenv("RN_LOG_FILE") != NULL || getenv("RN_DIAG") != NULL;
+}
 void rn_log(const char *fmt, ...) {
+    if (!rn_diag) return;
     static char name[64];
     if (!name[0]) { extern const char *getprogname(void); strlcpy(name, getprogname(), sizeof(name)); }
     static os_log_t log;
@@ -43,15 +53,16 @@ void rn_log(const char *fmt, ...) {
                        !strncmp(text, "isFramebuffer", 13) || !strncmp(text, "function requested", 18) || !strncmp(text, "unimplemented", 13);
     if (chatty) os_log_debug(log, "%{public}s", text); else os_log(log, "%{public}s", text);
     static int to_file = -1;
-    if (to_file < 0) to_file = getenv("RN_METAL_COMPUTE") != NULL || getenv("RN_LOG_FILE") != NULL;
-    if (!to_file) return;
+    static int var_tmp;      // /Users/Shared/rednavi-log: system daemons such as WindowServer log to /private/var/tmp as well (readable over ssh; the unified log needs root)
+    if (to_file < 0) { var_tmp = access("/Users/Shared/rednavi-log", F_OK) == 0; to_file = var_tmp || getenv("RN_METAL_COMPUTE") != NULL || getenv("RN_LOG_FILE") != NULL; }
+    if (!to_file || (chatty && var_tmp)) return;     // the per-call chatter would be most of the file and a file write each
     char line[1100];
     struct timeval tv;
     gettimeofday(&tv, NULL);
     int n = snprintf(line, sizeof(line), "%ld.%03d pid %d %s: %s\n", (long)tv.tv_sec, (int)(tv.tv_usec / 1000), getpid(), name, text);
     if (n >= (int)sizeof(line)) n = sizeof(line) - 1;
     char path[64];
-    snprintf(path, sizeof(path), "/tmp/rednavi-metal-%d.log", (int)getuid());   // one file per user: a file made by a root process cannot be appended to by the others
+    snprintf(path, sizeof(path), var_tmp ? "/private/var/tmp/rednavi-metal-%d.log" : "/tmp/rednavi-metal-%d.log", (int)getuid());   // one file per user: a file made by a root process cannot be appended to by the others
     static int fd = -1;                                    // the file is kept open: opening and closing it for every line costs more than the line itself
     if (fd < 0) {
         mode_t old = umask(0);
@@ -194,7 +205,7 @@ static id rn_generic(id self, SEL _cmd, ...) {
 
 static BOOL rn_resolve_instance(id self, SEL _cmd, SEL sel) {
     // -originalObject belongs to Metal's tool and capture wrappers, which answer the device they wrap. Callers ask respondsToSelector: first and then use the answer instead
-    // of the device: AppleMetalOpenGLRenderer (GLDDeviceRec::initWithDisplayMask) got nil from the generic stub and crashed in strdup of its name.
+    // of the device: AppleMetalOpenGLRenderer (GLDDeviceRec::initWithDisplayMask) got nil from the generic stub and crashed in strdup of its name (2026-11-21, every CGL client).
     if (sel == sel_registerName("originalObject")) return NO;
     class_addMethod((Class)self, sel, (IMP)rn_generic, "@@:");
     rn_log("resolveInstanceMethod: -%s", sel_getName(sel));

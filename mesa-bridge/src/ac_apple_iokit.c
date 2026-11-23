@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Helemen7 and RedNavi contributors
+
 /*
  * ac_apple_iokit: Mesa's ac_drm_* layer over the RedNavi user client.
  *
@@ -934,27 +937,41 @@ int ac_drm_create_bo_from_user_mem(ac_drm_device *dev, void *cpu, uint64_t size,
          return 0;
       }
    }
-   if (!cpu || cpu != read_only_host_pointer || !size || size > read_only_host_bytes)
-      return -EOPNOTSUPP;
-
    struct amdgpu_bo *b = calloc(1, sizeof(*b));
    if (!b)
       return -ENOMEM;
-   struct rn_uc_bo_import_host in = {(uintptr_t)cpu, size};
    struct rn_uc_bo_info out;
-   int r = call(dev, RN_UC_BO_IMPORT_HOST, &in, sizeof(in), &out, sizeof(out));
+   int r;
+   if (cpu && cpu == read_only_host_pointer && size && size <= read_only_host_bytes) {
+      struct rn_uc_bo_import_host in = {(uintptr_t)cpu, size};
+      r = call(dev, RN_UC_BO_IMPORT_HOST, &in, sizeof(in), &out, sizeof(out));
+      if (!r && (!out.handle || out.handle >= dev->nbos || out.size != size)) {
+         struct rn_uc_bo_free release = {out.handle, 0};
+         call(dev, RN_UC_BO_FREE, &release, sizeof(release), NULL, 0);
+         r = -EINVAL;
+      }
+   } else {
+      /* A page-aligned range of this process's own memory (an IOSurface's, for the Metal plug-in): the kext wires the pages and maps them for the GPU, nothing is copied. */
+      if (!cpu || ((uintptr_t)cpu & 4095) || (size & 4095) || size == 0) {
+         free(b);
+         return -EINVAL;
+      }
+      struct rn_uc_bo_userptr in = {(uint64_t)(uintptr_t)cpu, size, 0, 0};
+      r = call(dev, RN_UC_BO_USERPTR, &in, sizeof(in), &out, sizeof(out));
+   }
    if (r) {
       free(b);
       return r;
    }
-   if (!out.handle || out.handle >= dev->nbos || out.size != size) {
-      struct rn_uc_bo_free release = {out.handle, 0};
-      call(dev, RN_UC_BO_FREE, &release, sizeof(release), NULL, 0);
+   if (!out.handle || out.handle >= dev->nbos) {
+      struct rn_uc_bo_free rel = {out.handle, 0};
+      call(dev, RN_UC_BO_FREE, &rel, sizeof(rel), NULL, 0);
       free(b);
-      return -EINVAL;
+      return -ENOMEM;
    }
    b->handle = out.handle;
    b->size = out.size;
+   b->placement = out.flags;                                  /* 0: host memory; there is no kext mapping (b->cpu stays NULL: the caller has the memory) */
    pthread_mutex_lock(&dev->lock);
    dev->bos[b->handle] = b;
    pthread_mutex_unlock(&dev->lock);

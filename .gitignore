@@ -12,6 +12,7 @@ RedNavi/gc_*.h
 !RedNavi/gc_regs.h
 rn_test_x86
 mesa-bridge/bridge_test
+__pycache__/
 
 # Local Navi33 SDMA binary-derived header; never distribute source firmware.
 RedNavi/navi33_sdma_fw.h
@@ -39,3 +40,4 @@ RedNavi/navi33_mes_fw.h
 
 # Scratch output of image generation, not part of the driver.
 spiderman-poster/
+

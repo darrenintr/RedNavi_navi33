@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Helemen7 and RedNavi contributors
+
 // RedNavi probe (milestone M1): read-only. Matches the RX 7800 XT (Navi 32, 1002:747E),
 // maps the register BAR, and logs what the GPU tells us about itself: PCI config, BAR sizes
 // and the IP discovery table (the authoritative list of IP block versions).
@@ -87,6 +90,7 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include "edid.h"
 #include "mode_regs.h"
+#define RN_DIG(off) rn_dig_off((off), board ? board->dp.dig : 4)   // a DIG/DP back end register of the board's DIG instance (asic.h)
 #include "smu13.h"
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOInterruptEventSource.h>
@@ -181,12 +185,25 @@ static rn_navi33::p737_passive_mailbox_triplet::ImageBudget
 #include "navi33_m4_asic.h"
 #include "navi33_probe_admission.h"
 #include "navi33_shared_surface.h"
+#include "asic.h"
 
+
+// The firmware headers are generated locally and belong to one die. The Makefile can point these at another directory (make RN_FW_DIR=<dir> RN_FW_ASIC="Navi 33") so a build for a
+// second die does not touch the headers of the first; start() refuses the write stages when the card's die is not the one the headers were made for.
+#ifndef RN_PSP_FW_H
+#define RN_PSP_FW_H "psp_fw.h"
+#define RN_SMU_FW_H "smu_fw.h"
+#define RN_GC_FW_H "gc_fw.h"
+#define RN_DMUB_FW_H "dmub_fw.h"
+#endif
+#ifndef RN_FW_ASIC
+#define RN_FW_ASIC "Navi 32"
+#endif
 #ifdef RN_HAVE_PSP_FW
-#include "psp_fw.h"
+#include RN_PSP_FW_H
 #endif
 #ifdef RN_HAVE_SMU_FW
-#include "smu_fw.h"
+#include RN_SMU_FW_H
 #endif
 #ifdef RN_HAVE_NAVI33_SDMA_FW
 #include "navi33_sdma_fw.h"
@@ -210,11 +227,12 @@ static rn_navi33::p737_passive_mailbox_triplet::ImageBudget
 #include "navi33_mes_fw.h"
 #endif
 #ifdef RN_HAVE_GC_FW
-#include "gc_fw.h"
+#include RN_GC_FW_H
 #endif
 #ifdef RN_HAVE_DMUB_FW
-#include "dmub_fw.h"
+#include RN_DMUB_FW_H
 #endif
+extern const struct rn_asic kRNAsicNavi33;
 
 // Log a step and give the console time to print it, so a hang shows the last step reached on screen.
 #define RN_STEP(...) do { IOLog(__VA_ARGS__); IOSleep(40); } while (0)
@@ -264,6 +282,8 @@ static rn_navi33::p737_passive_mailbox_triplet::ImageBudget
 #define kRNMp0C2pmsg70        0x086
 #define kRNMp0C2pmsg71        0x087
 #define kRNPspMboxMask        0x8000FFFFu      // response flag plus status bits
+#define kRNCursorVramOff      0x0A200000ull    // the hardware cursor image: 64 KB right after the scanout surfaces (scanoutSurfaces() packs them below 0x0A200000), the CPU-visible pool starts behind it
+#define kRNCursorVramSize     0x10000ull
 #define kRNScanoutVramOff     0x08000000ull    // 128 MB into VRAM, inside the 256 MB macOS maps through BAR0: MC address 0x8008000000, the value in dcn_replay.h
 #define kRNCursorVramOff      0x0A200000ull    // the hardware cursor image: 64 KB right after the scanout surfaces (scanoutSurfaces() packs them below 0x0A200000); the CPU-visible pool starts behind it and counts it as an owner (navi33_visible_pool.h)
 #define kRNCursorVramSize     0x10000ull
@@ -323,6 +343,15 @@ static const RNMailboxReg kRNMmhubRegs[] = {
     {"MMHUB_AGP_BASE",         kRNHwIdMmhub, 0x8f0},
     {"MMHUB_AGP_BOT",          kRNHwIdMmhub, 0x8ef},
     {"MMHUB_AGP_TOP",          kRNHwIdMmhub, 0x8ee},
+};
+// MMHUB 3.0.2 (Navi 33, ip_discovery of the RX 7600): the same registers at an offset 0x80 lower than in 3.0.0/3.0.1 (Linux mmhub_3_0_2_offset.h: regMMMC_VM_FB_LOCATION_BASE 0x086c against 0x08ec). Read from the Linux headers, not yet run on a Navi 33: the first run read 0xffffffff with the 3.0.0 offsets.
+static const RNMailboxReg kRNMmhubRegs302[] = {
+    {"MMHUB_FB_LOCATION_BASE", kRNHwIdMmhub, 0x86c},
+    {"MMHUB_FB_LOCATION_TOP",  kRNHwIdMmhub, 0x86d},
+    {"MMHUB_FB_OFFSET",        kRNHwIdMmhub, 0x857},
+    {"MMHUB_AGP_BASE",         kRNHwIdMmhub, 0x870},
+    {"MMHUB_AGP_BOT",          kRNHwIdMmhub, 0x86f},
+    {"MMHUB_AGP_TOP",          kRNHwIdMmhub, 0x86e},
 };
 
 // DMCUB registers (dcn_3_2_0_offset.h), relative to base index 2 of the DMU block. DMCUB_SCRATCH0 is
@@ -631,7 +660,7 @@ class RedNaviProbe : public IOService {
     // gpuVa: the buffer's address in the GART window (0 for a buffer that is not mapped there); bus: the bus address of each of its 4 KB pages, from which the user address spaces get their PTEs.
     // A VRAM buffer has no md/dma/bus: vramOff is its offset in VRAM (physically contiguous, 4 KB aligned), dom is RN_BO_VRAM or RN_BO_VRAM_VISIBLE, and a visible one has vmd, the
     // sub-range of the PCI aperture it occupies, which is what the caller maps. A slot is free when size is 0.
-    struct RNBo { IOBufferMemoryDescriptor *md; IODMACommand *dma; uint64_t gpuVa; uint32_t size; uint64_t *bus; bool gart; IOMemoryDescriptor *vmd; uint64_t vramOff; uint32_t dom; bool fixed; bool quarantined; bool navi33; IOMemoryDescriptor *imported; uint32_t extraRefs; };
+    struct RNBo { IOBufferMemoryDescriptor *md; IODMACommand *dma; uint64_t gpuVa; uint32_t size; uint64_t *bus; bool gart; IOMemoryDescriptor *vmd; uint64_t vramOff; uint32_t dom; bool fixed; bool quarantined; bool navi33; IOMemoryDescriptor *imported; uint32_t extraRefs; IOMemoryDescriptor *umd; };   // umd: a buffer over a caller's memory (RN_UC_BO_USERPTR), wired by prepare(); md is then null
     // VRAM that no one else in the kext uses, handed out in 4 KB pages by first fit from a sorted list of free ranges that merge when they touch. A range allocator, not a buddy
     // system: buffers come in any size up to 1 GB, a buddy system would round a 640 MB buffer up to 1 GB, and the list stays short because a buffer's neighbours are merged on free.
     struct VramPool {
@@ -822,6 +851,8 @@ class RedNaviProbe : public IOService {
     uint32_t vmPool[8][kVmPoolPages / 32];           // bit set: pool page in use
     bool vmPtb(int vmid, uint64_t vaPage, bool create, uint64_t *ptbOff);
     uint64_t vmPageAlloc(int vmid);                  // a zeroed pool page (VRAM offset), 0 when the pool is empty
+    const struct rn_asic *asic {nullptr};            // the card's row of the ASIC table (RedNavi/asic.cpp); NULL: read-only
+    const struct rn_asic_board *board {nullptr};
     uint32_t vramMbytes {16384};                     // RCC_CONFIG_MEMSIZE (the INFO queries answer with it)
     uint32_t vmidUsed {0};                           // bit n: VMID n is a connection's
     bool vmReady {false};
@@ -1094,10 +1125,13 @@ private:
     uint32_t selRate {0x06};       // DisplayPort link rate code for that mode
     uint32_t selPitch {1920};      // scanout pitch in pixels
     void selectMode();
+    volatile uint32_t gpuDirect {0};   // 1 while the Metal plug-in puts the desktop into the scanout itself (RN_PRESENT_FRAME_DONE), cleared when its connection closes; the display pipe of RedNaviAccel2 reads it ("rednavi-gpu-frames")
     IOReturn callPlatformFunction(const OSSymbol *name, bool waitForFunction, void *p1, void *p2, void *p3, void *p4) APPLE_KEXT_OVERRIDE;
     void applyMode(const rn_mode &m);
     void quiescePipe();
     void trace(const char *what);
+    void runLadder33(uint32_t rung);
+    void publishAsic();
     bool programLive(const rn_mode &m);
     IOReturn setModeLive(uint32_t index);
     // Hardware cursor: the HUBP0 cursor plane and the DPP0 cursor input, fed by RedNaviFB through the platform functions "rednavi-cursor-image" and "rednavi-cursor-state". The image is
@@ -1679,6 +1713,8 @@ void RedNaviProbe::dumpDiscovery() {
         IOLog("RedNavi: memsize register unusable, assuming %u MB\n", vramMB);
     }
     vramMbytes = vramMB;
+    // The accelerator (RedNaviAccel2) publishes the card's memory size from this; it is on the PCI device because that is the one object both kexts have.
+    if (pci) pci->setProperty("rednavi-vram-mb", static_cast<uint64_t>(vramMB), 32);
 
     uint64_t base = ((uint64_t)vramMB << 20) - kRNDiscoveryTmrOffset;
     uint32_t sig = vramRead(base);
@@ -1723,31 +1759,50 @@ bool RedNaviProbe::ipBase(uint16_t hwId, uint32_t *base, uint32_t idx, uint32_t 
     auto u16 = [&](uint32_t o) -> uint32_t { return o + 2 <= len ? static_cast<uint32_t>(b[o] | (b[o + 1] << 8)) : 0u; };
     auto u32 = [&](uint32_t o) -> uint32_t { return o + 4 <= len ? u16(o) | (u16(o + 2) << 16) : 0; };
 
-    if (u16(4) >= 2) return false;                       // binary header v2 has another table layout
-    uint32_t ipOff = u16(12);                            // table_list[0].offset (IP_DISCOVERY)
-    uint32_t numDies = u16(ipOff + 12);
-    bool base64 = u16(ipOff + 4) == 4 && (ipOff + 78 < len) && (b[ipOff + 78] & 1);
-    if (numDies > 16) numDies = 16;
+    bool base64 = false;
+    uint32_t pos = rn_disc_find_ip(b, len, hwId, &base64);
+    if (!pos || idx >= b[pos + 3]) return false;
+    if (base64 && u32(pos + 8 + idx * 8 + 4) != 0) return false;   // above 4 GB, not a register offset we can use
+    *base = u32(pos + 8 + idx * (base64 ? 8 : 4));
+    // The version of the block: the three bytes after the number of the instance (include/discovery.h, ip_v4).
+    if (major) *major = b[pos + 4];
+    if (minor) *minor = b[pos + 5];
+    if (rev) *rev = b[pos + 6];
+    return true;
+}
 
-    for (uint32_t d = 0; d < numDies; d++) {
-        uint32_t pos = u16(ipOff + 14 + d * 4 + 2);      // die_info[d].die_offset, absolute
-        uint32_t numIps = u16(pos + 2);
-        pos += 4;
-        for (uint32_t i = 0; i < numIps && pos + 8 <= len; i++) {
-            uint32_t nbase = b[pos + 3];
-            if (u16(pos) == hwId && b[pos + 2] == 0 && idx < nbase) {
-                if (base64 && u32(pos + 8 + idx * 8 + 4) != 0) return false;   // above 4 GB, not a register offset we can use
-                *base = u32(pos + 8 + idx * (base64 ? 8 : 4));
-                // The version of the block: the three bytes after the number of the instance (include/discovery.h, ip_v4).
-                if (major) *major = b[pos + 4];
-                if (minor) *minor = b[pos + 5];
-                if (rev) *rev = b[pos + 6];
-                return true;
-            }
-            pos += 8 + nbase * (base64 ? 8 : 4);
-        }
+// The "asic" property: which row of the ASIC table the card matched, and the IP versions the lookup read. A card that matched
+// no row still gets the versions, which is what a new row is written from (docs/ADDING_A_GPU.md).
+void RedNaviProbe::publishAsic() {
+    OSDictionary *out = OSDictionary::withCapacity(12);
+    if (!out) return;
+    auto str = [&](const char *key, const char *value) {
+        OSString *s = OSString::withCString(value);
+        if (s) { out->setObject(key, s); s->release(); }
+    };
+    static const struct { const char *key; uint16_t hwId; } kBlocks[] = {
+        {"gc", RN_HWID_GC}, {"dcn", RN_HWID_DMU}, {"mp0", RN_HWID_MP0}, {"mp1", RN_HWID_MP1}, {"sdma", RN_HWID_SDMA0},
+    };
+    for (const auto &blk : kBlocks) {
+        struct rn_ip_version v;
+        char text[16];
+        if (disc && rn_disc_ip_version(static_cast<const uint8_t *>(disc->getBytesNoCopy()), disc->getLength(), blk.hwId, &v))
+            snprintf(text, sizeof(text), "%u.%u.%u", v.major, v.minor, v.rev);
+        else
+            snprintf(text, sizeof(text), "not found");
+        str(blk.key, text);
     }
-    return false;
+    str("name", asic ? asic->name : "not in the table");
+    if (asic) {
+        str("model", board->model);
+        str("write-stages", board->write_ok ? "yes" : "no (known from a Linux capture, constants of this board not in the kext)");
+        str("firmware", asic->firmware);
+        str("reg-headers", asic->reg_headers);
+        str("dev-info", asic->dev_info);
+        str("display-ref", asic->display_ref);
+    }
+    setProperty("asic", out);
+    out->release();
 }
 
 // A range of the window the CPU reaches, emptied (checkpoint 0.0.107). The surfaces of our own start empty: the
@@ -2316,17 +2371,19 @@ void RedNaviProbe::dpInit() {
         return;
     }
     if (!dmubUp) { IOLog("RedNavi: DP init: DMCUB not running\n"); return; }
+    if (!board) { IOLog("RedNavi: DP init: no board\n"); return; }
+    const struct rn_dp_path &dp = board->dp;
     uint8_t cmd[64] = {};
     // header: type DMUB_CMD__VBIOS (128), sub_type DIG1_TRANSMITTER_CONTROL (1), payload 16 bytes (<< 24)
     cmd[0] = 128; cmd[1] = 1; cmd[3] = 16;
     // struct dig_transmitter_control_parameters_v1_6 at offset 4
-    cmd[4 + 0] = 4;       // phyid: UNIPHY E
+    cmd[4 + 0] = dp.phy_id;          // phyid (the RX 7800 XT: 4, UNIPHY E)
     cmd[4 + 1] = 7;       // ATOM_TRANSMITTER_ACTION_INIT
     cmd[4 + 2] = 0;       // digmode: DP
-    cmd[4 + 3] = 4;       // lanenum
-    cmd[4 + 8] = 5;       // hpdsel: HPD5 (pin id 5)
+    cmd[4 + 3] = dp.lanes;           // lanenum
+    cmd[4 + 8] = dp.hpd_sel;         // hpdsel (the RX 7800 XT: pin id 5)
     cmd[4 + 9] = 0;       // digfe_sel
-    cmd[4 + 10] = 19;     // connector object id: DisplayPort
+    cmd[4 + 10] = dp.connector_id;   // connector object id (19: DisplayPort)
     uint32_t reply[16];
     bool ok = dmubSend(cmd, 20, reply);
     IOLog("RedNavi: DP transmitter INIT via DMUB: %s, slot %08x %08x %08x %08x %08x\n", ok ? "consumed" : "NOT consumed", reply[0], reply[1], reply[2], reply[3], reply[4]);
@@ -2348,13 +2405,14 @@ bool RedNaviProbe::dpcdRead(uint32_t eng, uint32_t addr, uint8_t *d, uint32_t n)
     return auxTransfer(eng, 0x90, addr, d, n, &st, &rep);
 }
 
-// DIG1_TRANSMITTER_CONTROL for path 0 (phy id 4, HPD 5, connector id 19) through the DMCUB.
+// DIG1_TRANSMITTER_CONTROL for the board's DisplayPort path (the RX 7800 XT: phy id 4, HPD 5, connector id 19) through the DMCUB.
 bool RedNaviProbe::dpTx(uint8_t action, uint8_t modeOrLane, uint8_t lanes, uint32_t symclk10k) {
+    if (!board) return false;
     uint8_t cmd[64] = {};
     cmd[0] = 128; cmd[1] = 1; cmd[3] = 16;
-    cmd[4 + 0] = 4; cmd[4 + 1] = action; cmd[4 + 2] = modeOrLane; cmd[4 + 3] = lanes;
+    cmd[4 + 0] = board->dp.phy_id; cmd[4 + 1] = action; cmd[4 + 2] = modeOrLane; cmd[4 + 3] = lanes;
     memcpy(cmd + 4 + 4, &symclk10k, 4);
-    cmd[4 + 8] = 5; cmd[4 + 9] = 0; cmd[4 + 10] = 19;
+    cmd[4 + 8] = board->dp.hpd_sel; cmd[4 + 9] = 0; cmd[4 + 10] = board->dp.connector_id;
     uint32_t reply[16];
     return dmubSend(cmd, 20, reply);
 }
@@ -2366,15 +2424,17 @@ void RedNaviProbe::dpTrain() {
         return;
     }
     if (!dmubUp) { IOLog("RedNavi: DP training: DMCUB not running\n"); return; }
+    if (!board) { IOLog("RedNavi: DP training: no board\n"); return; }
     // Link rate: RBR (0x06, 162000 kHz symbol clock) like Linux uses for 1080p60 8 bpc, which is also the state the replay table
     // was captured in (DP_DTO0, VID_M/N); rednavi_dp_rate=0x14 selects HBR2 as before.
     uint32_t rateArg = selRate;                                             // from the selected mode (RBR for 1080p60)
     PE_parse_boot_argn("rednavi_dp_rate", &rateArg, sizeof(rateArg));
-    const uint32_t aux = 4, lanes = 4, rateCode = rateArg, symclk10k = rateCode * 27000 / 10;
+    const uint32_t aux = board->dp.aux, lanes = board->dp.lanes, rateCode = rateArg, symclk10k = rateCode * 27000 / 10;
     uint32_t dmu = dmubDmu;
-    // DP4 back end and DIG4 registers (dcn_3_2_0_offset.h, base index 2)
-    const uint32_t DP_CONFIG = 0x250b, DP_LINK_CNTL = 0x2508, DP_DPHY_CNTL = 0x2517, DP_PATTERN_SEL = 0x2518, DP_SCRAM = 0x251e;
-    const uint32_t DIG_BE_CNTL = 0x24b1;
+    // DP and DIG back end registers of the board's DIG instance (dcn_3_2_0_offset.h, base index 2; the literals are the DP4/DIG4 ones, rn_dig_off moves them)
+    const uint8_t dig = board->dp.dig;
+    const uint32_t DP_CONFIG = rn_dig_off(0x250b, dig), DP_LINK_CNTL = rn_dig_off(0x2508, dig), DP_DPHY_CNTL = rn_dig_off(0x2517, dig), DP_PATTERN_SEL = rn_dig_off(0x2518, dig), DP_SCRAM = rn_dig_off(0x251e, dig);
+    const uint32_t DIG_BE_CNTL = rn_dig_off(0x24b1, dig);
     auto R = [&](uint32_t d) { return rd((dmu + d) * 4); };
     auto W = [&](uint32_t d, uint32_t v) { wr((dmu + d) * 4, v); };
     auto U = [&](uint32_t d, uint32_t mask, uint32_t v) { W(d, (R(d) & ~mask) | (v & mask)); };
@@ -2602,6 +2662,21 @@ void RedNaviProbe::smuProbe(const char *property, bool send) {
             snprintf(key, sizeof(key), "%s_sdma_version", st.name); rnPublishOne(out, key, rd(sdmaVersion));
             if (rc == -ETIMEDOUT) break;
         }
+        // Opt-in (rednavi_gfxclk=<MHz>): pin the graphics clock (PPCLK_GFX 0) with soft min and max, what Linux's smu_v13_0_set_soft_freq_limited_range sends for the
+        // 'high' performance level. Without it the DPM state is left to the firmware: measured 2026-11-08, a compositor render pass of a few draws takes 3 to 5 ms on the card
+        // (an empty submit and wait takes 34 us), and the DPM table of this card has GFX levels of 500 and 2675 MHz.
+        uint32_t gfxclk = 0;
+        // The kernel keeps only the first 1024 characters of the boot-args and the desktop's are at that limit, so the value can also be a property of the kext's personality.
+        if (!PE_parse_boot_argn("rednavi_gfxclk", &gfxclk, sizeof(gfxclk))) { OSNumber *n = OSDynamicCast(OSNumber, getProperty("rednavi_gfxclk")); if (n) gfxclk = n->unsigned32BitValue(); }
+        if (gfxclk >= 500 && gfxclk <= 2800) {
+            uint32_t result = 0, resp = 0;
+            int rc1 = rn_smu13_send(adev, PPSMC_MSG_SetSoftMaxByFreq, (0u << 16) | gfxclk, &result, &resp, 1000000);
+            int rc2 = rn_smu13_send(adev, PPSMC_MSG_SetSoftMinByFreq, (0u << 16) | gfxclk, &result, &resp, 1000000);
+            IOLog("RedNavi: SMU gfxclk %u MHz: soft max rc %d, soft min rc %d, response 0x%x\n", gfxclk, rc1, rc2, resp);
+            rnPublishOne(out, "gfxclk_request_mhz", gfxclk);
+            rnPublishOne(out, "gfxclk_soft_max_rc", static_cast<uint64_t>(static_cast<uint32_t>(rc1)));
+            rnPublishOne(out, "gfxclk_soft_min_rc", static_cast<uint64_t>(static_cast<uint32_t>(rc2)));
+        }
         // Opt-in (rednavi_smu_setup=1): the rest of what Linux's smu_smc_hw_setup/smu_hw_init/smu_late_init send after the features
         // are on and that we did not: the combo pptable transfer, the DPM tables (level count and frequency of every clock), the power
         // source. With SCPM the allowed mask is rejected by the firmware, as above, so Linux does not send it either.
@@ -2713,19 +2788,22 @@ void RedNaviProbe::dcnReplay() {
     uint32_t maxGroup = 0;
     if (!PE_parse_boot_argn("rednavi_dcn_replay", &maxGroup, sizeof(maxGroup)) || maxGroup == 0) return;
     if (maxGroup > 14) maxGroup = 14;
+    if (!board || !board->replay) { IOLog("RedNavi: replay: no register table for this board\n"); return; }
+    const RNReplayReg *const replay = board->replay;
+    const uint32_t replayCount = board->replay_count;
     uint32_t base[4] = {};
     for (uint32_t i = 0; i < 4; i++) if (!ipBase(kRNHwIdDmu, &base[i], i)) { IOLog("RedNavi: replay: no DMU base %u\n", i); return; }
     uint32_t regLen = static_cast<uint32_t>(regs->getLength());
     // State found before we touch anything (the VBIOS may have lit the pipe already), then quiesce it:
     // DC assumes the display is disabled before it programs the timing.
     {
-        const uint32_t pre[16][2] = {{2, 0x1b41}, {2, 0x1b2a}, {2, 0x1b2f}, {2, 0x250c}, {2, 0x248b}, {2, 0x24b1}, {2, 0x24b2}, {2, 0x2511}, {2, 0x2512}, {1, 0x81}, {1, 0x64}, {1, 0x99}, {1, 0xb6}, {2, 0x475}, {2, 0x476}, {2, 0x46f}};
+        const uint32_t pre[16][2] = {{2, 0x1b41}, {2, 0x1b2a}, {2, 0x1b2f}, {2, RN_DIG(0x250c)}, {2, RN_DIG(0x248b)}, {2, RN_DIG(0x24b1)}, {2, RN_DIG(0x24b2)}, {2, RN_DIG(0x2511)}, {2, RN_DIG(0x2512)}, {1, 0x81}, {1, 0x64}, {1, 0x99}, {1, 0xb6}, {2, 0x475}, {2, 0x476}, {2, 0x46f}};
         const char *pn[16] = {"otg_control", "h_total", "v_total", "vid_stream_cntl", "fe_cntl", "be_cntl", "be_en", "vid_n", "vid_m", "dp_dto0_phase", "dentist_dispclk", "dppclk0_dto", "dppclk_dto_ctrl", "vm_fb_base", "vm_fb_top", "sdpif_cfg0"};
         uint32_t pv[16];
         for (int i = 0; i < 16; i++) pv[i] = rd((base[pre[i][0]] + pre[i][1]) * 4);
         RN_STEP("RedNavi: replay before: OTG_CONTROL=0x%08x H_TOTAL=0x%x V_TOTAL=0x%x VID_STREAM=0x%08x FE=0x%08x BE=0x%08x BE_EN=0x%08x VID_N=0x%x VID_M=0x%x DTO0=0x%08x\n", pv[0], pv[1], pv[2], pv[3], pv[4], pv[5], pv[6], pv[7], pv[8], pv[9]);
         rnPublish(this, "dcn-replay-pre", pn, pv, 16);
-        uint32_t vidReg = (base[2] + 0x250c) * 4, otgReg = (base[2] + 0x1b41) * 4;
+        uint32_t vidReg = (base[2] + RN_DIG(0x250c)) * 4, otgReg = (base[2] + 0x1b41) * 4;
         if (maxGroup >= 3) {
             if (rd(vidReg) & 1) {                                           // stop the DP video stream first
                 wr(vidReg, rd(vidReg) & ~1u);
@@ -2769,7 +2847,8 @@ void RedNaviProbe::dcnReplay() {
         RN_STEP("RedNavi: replay group %u: %s\n", g, names[g]);
         if (liveSwitch) { char t[40]; snprintf(t, sizeof(t), "live: replay group %u", g); trace(t); }
         if (g == 13 && !liveSwitch) { RN_STEP("RedNavi: replay: writing the scanout image to VRAM\n"); fillScanout(); RN_STEP("RedNavi: replay: scanout image written\n"); }
-        for (const RNReplayReg &r : kRNReplay) {
+        for (uint32_t ri = 0; ri < replayCount; ri++) {
+            const RNReplayReg &r = replay[ri];
             if (r.group != g) continue;
             uint32_t off = (base[r.baseIdx] + r.dword) * 4;
             if (off + 4 > regLen) { IOLog("RedNavi: replay: %s outside the BAR\n", r.name); continue; }
@@ -2780,7 +2859,8 @@ void RedNaviProbe::dcnReplay() {
             for (; ms < 200; ms++) { if (rd(ctl) & (1u << 16)) break; IOSleep(1); }
             RN_STEP("RedNavi: replay: OTG_CONTROL = 0x%08x after %u ms\n", rd(ctl), ms);
         }
-        for (const RNReplayReg &r : kRNReplay) {                            // read back, ignoring status bits
+        for (uint32_t ri = 0; ri < replayCount; ri++) {
+            const RNReplayReg &r = replay[ri];                            // read back, ignoring status bits
             if (r.group != g) continue;
             uint32_t v = rd((base[r.baseIdx] + r.dword) * 4), want = valueFor(r);
             if (v != want) {
@@ -2799,7 +2879,8 @@ void RedNaviProbe::dcnReplay() {
     // Second pass: a few registers (line buffer partitions) do not take a write made early in the sequence. Write the
     // ones that read back wrong once more, now that the pipe runs.
     uint32_t fixed = 0;
-    for (const RNReplayReg &r : kRNReplay) {
+    for (uint32_t ri = 0; ri < replayCount; ri++) {
+        const RNReplayReg &r = replay[ri];
         if (r.group > maxGroup) continue;
         uint32_t want = valueFor(r), off = (base[r.baseIdx] + r.dword) * 4;
         if (off + 4 > regLen || rd(off) == want) continue;
@@ -2812,8 +2893,8 @@ void RedNaviProbe::dcnReplay() {
     IOSleep(2);
     uint32_t pos1 = rd((base[2] + 0x1b4a) * 4);
     uint32_t otgCtl = rd((base[2] + 0x1b41) * 4), otgStatus = rd((base[2] + 0x1b49) * 4);
-    uint32_t vid = rd((base[2] + 0x250c) * 4), dpg = rd((base[2] + 0x185b) * 4), link = rd((base[2] + 0x2508) * 4);
-    uint32_t beEn = rd((base[2] + 0x24b2) * 4), fe = rd((base[2] + 0x248b) * 4);
+    uint32_t vid = rd((base[2] + RN_DIG(0x250c)) * 4), dpg = rd((base[2] + 0x185b) * 4), link = rd((base[2] + RN_DIG(0x2508)) * 4);
+    uint32_t beEn = rd((base[2] + RN_DIG(0x24b2)) * 4), fe = rd((base[2] + RN_DIG(0x248b)) * 4);
     IOLog("RedNavi: replay done: %u mismatches; OTG_CONTROL=0x%08x STATUS=0x%08x POS 0x%08x -> 0x%08x; DP_VID_STREAM_CNTL=0x%08x DPG_STATUS=0x%08x DP_LINK_CNTL=0x%08x BE_EN=0x%08x FE=0x%08x\n",
           mismatches, otgCtl, otgStatus, pos0, pos1, vid, dpg, link, beEn, fe);
     const char *n[12] = {"groups", "mismatches", "otg_control", "otg_status", "pos0", "pos1", "vid_stream_cntl", "dpg_status", "dp_link_cntl", "be_en", "fe_cntl", "otg_moving"};
@@ -2831,9 +2912,14 @@ void RedNaviProbe::dcnDump() {
     uint32_t regLen = static_cast<uint32_t>(regs->getLength());
     OSData *blob = OSData::withCapacity(kRNDcnRegCount * 4);
     if (!blob) return;
+    // DCN 3.2.1 (Navi 33) does not define 17 registers of the list: they are not read there (the blob keeps its layout, the value stays 0xDEADBEEF).
+    const bool dcn321 = asic && asic->dcn.major == 3 && asic->dcn.minor == 2 && asic->dcn.rev == 1;
+    uint32_t nextAbsent = 0;
     for (uint32_t i = 0; i < kRNDcnRegCount; i++) {
         uint32_t off = (dmu + kRNDcnRegs[i]) * 4, v = 0xDEADBEEF;
-        if (off + 4 <= regLen) v = rd(off);
+        bool skip = false;
+        if (dcn321 && nextAbsent < kRNDcnRegAbsent321Count && kRNDcnRegAbsent321[nextAbsent] == i) { skip = true; nextAbsent++; }
+        if (!skip && off + 4 <= regLen) v = rd(off);
         blob->appendBytes(&v, 4);
     }
     setProperty("dcn-dump", blob);
@@ -2962,7 +3048,7 @@ void RedNaviProbe::trace(const char *what) {
 void RedNaviProbe::quiescePipe() {
     uint32_t b2 = 0;
     if (!ipBase(kRNHwIdDmu, &b2, 2)) return;
-    uint32_t vidReg = (b2 + 0x250c) * 4, otgReg = (b2 + 0x1b41) * 4;
+    uint32_t vidReg = (b2 + RN_DIG(0x250c)) * 4, otgReg = (b2 + 0x1b41) * 4;
     if (rd(vidReg) & 1) {
         wr(vidReg, rd(vidReg) & ~1u);
         for (int i = 0; i < 100 && (rd(vidReg) & (1u << 16)); i++) IOSleep(1);
@@ -2971,7 +3057,7 @@ void RedNaviProbe::quiescePipe() {
         wr(otgReg, rd(otgReg) & ~1u);
         for (int i = 0; i < 200 && (rd(otgReg) & (1u << 16)); i++) IOSleep(1);
     }
-    wr((b2 + 0x248b) * 4, 0);                   // DIG4_DIG_FE_CNTL: the VBIOS state the replay starts from has the front end off
+    wr((b2 + RN_DIG(0x248b)) * 4, 0);                   // DIG4_DIG_FE_CNTL: the VBIOS state the replay starts from has the front end off
     IOSleep(5);
 }
 
@@ -2992,7 +3078,7 @@ bool RedNaviProbe::programLive(const rn_mode &m) {
     uint32_t b2 = 0;
     if (!ipBase(kRNHwIdDmu, &b2, 2)) return false;
     for (int i = 0; i < 100; i++) {
-        if (rd((b2 + 0x250c) * 4) & (1u << 16)) return true;
+        if (rd((b2 + RN_DIG(0x250c)) * 4) & (1u << 16)) return true;
         IOSleep(2);
     }
     return false;
@@ -3322,7 +3408,17 @@ void RedNaviProbe::sendPspSetupTmr() {
     if (!pspTmrSize) { IOLog("RedNavi: PSP SETUP_TMR: no TMR size from LOAD_TOC\n"); return; }
     IODeviceMemory *bar0 = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNVramBar * 4);
     if (!bar0) { IOLog("RedNavi: PSP SETUP_TMR: no BAR0\n"); return; }
-    uint64_t tmrOff = arg == 2 ? 0x3e0000000ull : kRNPspTmrVramOffset;       // 2: where the Linux reference run put it
+    uint64_t tmrOff = kRNPspTmrVramOffset;
+    if (arg == 2) {
+        // 2: where the Linux run of the same board put it ("reserve ... from 0x8..." in dmesg, minus the VRAM MC base), kept in the
+        // board's row (psp_tmr_mb). A board without it (or a 7700 XT, which matches the 7800 XT row with less VRAM) needs the offset
+        // from its own Linux log in rednavi_psp_tmr_off_mb.
+        uint32_t offMb = 0;
+        if (PE_parse_boot_argn("rednavi_psp_tmr_off_mb", &offMb, sizeof(offMb)) && offMb) tmrOff = static_cast<uint64_t>(offMb) << 20;
+        else if (board && board->psp_tmr_mb && vramMbytes + 64 >= board->vram_mb && vramMbytes <= board->vram_mb + 64) tmrOff = static_cast<uint64_t>(board->psp_tmr_mb) << 20;
+        else { IOLog("RedNavi: PSP SETUP_TMR: %u MB of VRAM, offset unknown: set rednavi_psp_tmr_off_mb from the Linux log\n", vramMbytes); return; }
+        if (tmrOff + pspTmrSize > (static_cast<uint64_t>(vramMbytes) << 20)) { IOLog("RedNavi: PSP SETUP_TMR: TMR 0x%llx + 0x%x is past the end of VRAM, not sent\n", tmrOff, pspTmrSize); return; }
+    }
     uint64_t mc = kRNVramMcBase + tmrOff;                                      // GPU address
     uint64_t pa = static_cast<uint64_t>(bar0->getPhysicalAddress()) + tmrOff;  // CPU physical address of the same bytes (amdgpu_gmc_vram_pa)
     // cmd.cmd_setup_tmr: buf_phy_addr_lo/hi, buf_size, flags (bit 1 = virt_phy_addr), system_phy_addr_lo/hi
@@ -3805,9 +3901,14 @@ void RedNaviProbe::publishNavi33Irq() {
 // through the GART, a way to hand the compute queue a command buffer, and a fence wait. Every buffer belongs to the connection that
 // created it and goes away with it; command buffers and fences must lie inside the connection's own buffers. The caller is still trusted
 // with the whole GPU (one shared address space): it needs administrator privilege unless boot-arg rednavi_uc_anyone=1 is set.
+// A wait for the GPU polls: the first 2 ms in 20 us steps (a frame's fence is usually done within a few hundred microseconds; IOSleep(1) alone made every wait cost a millisecond or more,
+// several per frame), then in 1 ms sleeps as before. `ms` counts only the sleeps.
+#define RN_WAIT_STEP(spins, ms) do { if ((spins) < 100) { IODelay(20); (spins)++; } else { IOSleep(1); (ms)++; } } while (0)
+
 class IOAccelRedNaviClient : public IOUserClient {
     OSDeclareDefaultStructors(IOAccelRedNaviClient)
     static constexpr uint32_t kMaxHandles = 32768;
+    bool setDirect {false};                        // this connection set RedNaviProbe::gpuDirect
     RedNaviProbe *gpuOwner {nullptr};
     IOLock *lock {nullptr};
     uint32_t activeWaits {0};                      // threads currently waiting with `lock` released
@@ -3820,6 +3921,7 @@ class IOAccelRedNaviClient : public IOUserClient {
     struct Map { uint64_t va; uint64_t size; uint32_t handle; bool used; };
     static constexpr uint32_t kMaxMaps = 65536;
     Map *maps {nullptr};                           // what is mapped in this connection's address space
+    task_t ownerTask {nullptr};                    // the process that opened the connection (RN_UC_BO_USERPTR wires its memory)
     int vmid {0};
     int fenceIdx {-1};                             // the context's fence: a kernel-owned page, the GPU writes the sequence number of each finished submit to its first dword
     uint32_t seqSubmitted {0};                     // the compute queue's counter (bit 31 clear)
@@ -3958,12 +4060,14 @@ class IOAccelRedNaviClient : public IOUserClient {
         else if (point > s.tlValue) s.tlValue = point;
     }
     // INFO queries (DRM_AMDGPU_INFO), answered in the caller's buffer, min(size, what the query returns) bytes as Linux does. The device info, the IP info and
-    // the firmware versions are what the Linux kernel answered on this card (RedNavi/linux_info_navi32.h, tools/linux_amdgpu_info_raw.py), with the one thing the
+    // the firmware versions are what the Linux kernel answered on this card (the drm_info of its row in RedNavi/asic.cpp, tools/linux_amdgpu_info_raw.py), with the one thing the
     // kext does differently: it submits to one compute queue only. What it cannot say yet is refused (kIOReturnUnsupported): the timestamp, the sensors, the video
     // and user-queue queries.
     static void putOut(void *out, uint32_t outSize, const void *v, size_t n) { memcpy(out, v, n < outSize ? n : outSize); }
     IOReturn infoQuery(const drm_amdgpu_info *r, void *out, uint32_t outSize) {
         memset(out, 0, outSize);
+        const struct rn_drm_info *li = gpuOwner->asic ? gpuOwner->asic->drm_info : nullptr;
+        if (!li) return kIOReturnUnsupported;                                // a card outside the ASIC table: nothing to answer with
         const uint64_t gttTotal = gpuOwner->boBudget, gttUsed = gpuOwner->boBytes;      // the host memory that can be wired for buffers, and what is
         switch (r->query) {
         case AMDGPU_INFO_ACCEL_WORKING: { const uint32_t v = 1; putOut(out, outSize, &v, sizeof(v)); return kIOReturnSuccess; }
@@ -3977,7 +4081,7 @@ class IOAccelRedNaviClient : public IOUserClient {
                 rn_navi33::fillDevInfo(d);
                 putOut(out, outSize, &d, sizeof(d));
             } else {
-                putOut(out, outSize, kRNLinuxDevInfo, sizeof(kRNLinuxDevInfo));
+                putOut(out, outSize, kRNLinuxDevInfo_navi32, sizeof(kRNLinuxDevInfo_navi32));
             }
             return kIOReturnSuccess;
         }
@@ -3987,7 +4091,7 @@ class IOAccelRedNaviClient : public IOUserClient {
             return kIOReturnSuccess;
         }
         case AMDGPU_INFO_HW_IP_INFO: {
-            uint8_t ip[sizeof(kRNLinuxHwIpInfo[0])];
+            uint8_t ip[sizeof(li->hw_ip_info[0])];
             memset(ip, 0, sizeof(ip));
             if (gpuOwner->navi33Card) {
                 // The IP version of this card (GC 11.0.2), not the one of the other card.
@@ -4007,11 +4111,11 @@ class IOAccelRedNaviClient : public IOUserClient {
                 memcpy(ip, &h, sizeof(h));
             } else {
                 if (r->query_hw_ip.type == AMDGPU_HW_IP_COMPUTE && r->query_hw_ip.ip_instance == 0) {
-                    memcpy(ip, kRNLinuxHwIpInfo[AMDGPU_HW_IP_COMPUTE], sizeof(ip));
+                    memcpy(ip, kRNLinuxHwIpInfo_navi32[AMDGPU_HW_IP_COMPUTE], sizeof(ip));
                     reinterpret_cast<drm_amdgpu_info_hw_ip *>(ip)->available_rings = 1;       // Linux: 0xf, four compute rings
                 }
                 if (r->query_hw_ip.type == AMDGPU_HW_IP_GFX && r->query_hw_ip.ip_instance == 0 && gpuOwner->gfxQueueOk) {
-                    memcpy(ip, kRNLinuxHwIpInfo[AMDGPU_HW_IP_GFX], sizeof(ip));                 // one graphics ring, as Linux (available_rings 1)
+                    memcpy(ip, kRNLinuxHwIpInfo_navi32[AMDGPU_HW_IP_GFX], sizeof(ip));                 // one graphics ring, as Linux (available_rings 1)
                 }
             }
             putOut(out, outSize, ip, sizeof(ip));
@@ -4028,11 +4132,11 @@ class IOAccelRedNaviClient : public IOUserClient {
                 putOut(out, outSize, &f, sizeof(f));
                 return kIOReturnSuccess;
             }
-            for (uint32_t i = 0; i < kRNLinuxFwCount; i++) {
-                if (kRNLinuxFw[i].type != r->query_fw.fw_type) continue;
+            for (uint32_t i = 0; i < li->fw_count; i++) {
+                if (li->fw[i].type != r->query_fw.fw_type) continue;
                 drm_amdgpu_info_firmware f;
-                f.ver = kRNLinuxFw[i].version;
-                f.feature = kRNLinuxFw[i].feature;
+                f.ver = li->fw[i].version;
+                f.feature = li->fw[i].feature;
                 putOut(out, outSize, &f, sizeof(f));
                 return kIOReturnSuccess;
             }
@@ -4082,9 +4186,10 @@ class IOAccelRedNaviClient : public IOUserClient {
         }
         case AMDGPU_INFO_GTT_USAGE: putOut(out, outSize, &gttUsed, sizeof(gttUsed)); return kIOReturnSuccess;
         case AMDGPU_INFO_MAX_IBS: {                                          // IBs per submit, one value per IP type: a submit of the kext takes one IB (Linux: 192, 125, 49, ...)
-            uint32_t v[sizeof(kRNLinuxMaxIbs) / sizeof(kRNLinuxMaxIbs[0])];
-            for (uint32_t i = 0; i < sizeof(v) / sizeof(v[0]); i++) v[i] = (i == AMDGPU_HW_IP_COMPUTE || (i == AMDGPU_HW_IP_GFX && gpuOwner->gfxQueueOk)) ? 1 : 0;
-            putOut(out, outSize, v, sizeof(v));
+            uint32_t v[16];
+            const uint32_t nIbs = li->max_ibs_count < 16 ? li->max_ibs_count : 16;
+            for (uint32_t i = 0; i < nIbs; i++) v[i] = (i == AMDGPU_HW_IP_COMPUTE || (i == AMDGPU_HW_IP_GFX && gpuOwner->gfxQueueOk)) ? 1 : 0;
+            putOut(out, outSize, v, nIbs * sizeof(v[0]));
             return kIOReturnSuccess;
         }
         default:
@@ -5176,9 +5281,11 @@ uint64_t RedNaviProbe::vmPageAlloc(int vmid) {
 // and the table are made. A directory entry is the VRAM offset of the next table with the VALID bit (amdgpu_vm_pde_update, gmc_v11_0_get_vm_pde).
 bool RedNaviProbe::vmPtb(int vmid, uint64_t vaPage, bool create, uint64_t *ptbOff) {
     uint64_t table = kVmTables + static_cast<uint64_t>(vmid - 1) * kVmPoolPages * 4096;   // the root is the first pool page
+    uint64_t badSlot = 0, badEntry = 0; int badShift = 0;
     for (int shift = 27; shift >= 9; shift -= 9) {
         const uint64_t slot = table + ((vaPage >> shift) & 0x1ff) * 8;
         uint64_t entry = rnRd64(&gpu, slot);
+        if ((entry & 1) && ((entry & 0x0000FFFFFFFFF000ull) < kVmTables || (entry & 0x0000FFFFFFFFF000ull) >= kVmTables + 7ull * kVmPoolPages * 4096) && !badSlot) { badSlot = slot; badEntry = entry; badShift = shift; }
         if (!(entry & 1)) {
             if (!create) return false;
             const uint64_t next = vmPageAlloc(vmid);
@@ -5187,6 +5294,13 @@ bool RedNaviProbe::vmPtb(int vmid, uint64_t vaPage, bool create, uint64_t *ptbOf
             rn_vm_write_pte(&gpu, slot - ((vaPage >> shift) & 0x1ff) * 8, static_cast<uint32_t>((vaPage >> shift) & 0x1ff), entry);
         }
         table = entry & 0x0000FFFFFFFFF000ull;
+    }
+    // A table outside the page-table pools would have PTEs written over whatever lives there (the scanout, in the observed case): refused, and the first offenders are
+    // published as vm-bad-ptb so that the cause can be read off a boot.
+    if (table < kVmTables || table >= kVmTables + 7ull * kVmPoolPages * 4096) {
+        static uint32_t bad;
+        if (bad++ < 8) { char key[24]; snprintf(key, sizeof key, "vm-bad-ptb-%u", bad); char val[160]; snprintf(val, sizeof val, "vmid %d va page 0x%llx table 0x%llx shift %d slot 0x%llx entry 0x%llx", vmid, vaPage, table, badShift, badSlot, badEntry); setProperty(key, val); }
+        return false;
     }
     *ptbOff = table;
     return true;
@@ -5232,13 +5346,16 @@ bool RedNaviProbe::vmMap(int vmid, int boIdx, uint32_t boPage, uint64_t vaPage, 
     const uint64_t *bus = bos[boIdx].bus;
     const bool vram = bos[boIdx].dom != 0;                 // a VRAM buffer is contiguous: page i is at kRNVramMcBase + vramOff + i * 4096
     const uint64_t vramPa = bos[boIdx].vramOff;           // the PTE of a local page holds the offset in VRAM, not the MC address (measured 2026-11-02: with 0x80_0000_0000 added the GPU's writes vanish)
+    static int ucUserptr = -1;                             // boot-arg rednavi_userptr_uc=1: map the buffers over a program's memory uncached like the rest of system memory (the way before 2026-11-08)
+    if (ucUserptr < 0) { uint32_t v = 0; ucUserptr = PE_parse_boot_argn("rednavi_userptr_uc", &v, sizeof(v)) && v == 1; }
+    const bool ncData = bos[boIdx].umd && !ucUserptr;
     uint64_t ptb = 0;
     bool ok = true;
     uint32_t done = 0;
     for (; done < pages; done++) {
         const uint64_t vp = vaPage + done;
         if (done == 0 || (vp & 0x1ff) == 0) { if (!vmPtb(vmid, vp, true, &ptb)) { ok = false; break; } }
-        rn_vm_write_pte(&gpu, ptb, static_cast<uint32_t>(vp & 0x1ff), vram ? rn_vram_pte(vramPa + static_cast<uint64_t>(boPage + done) * 4096) : rn_system_pte(bus[boPage + done]));
+        rn_vm_write_pte(&gpu, ptb, static_cast<uint32_t>(vp & 0x1ff), vram ? rn_vram_pte(vramPa + static_cast<uint64_t>(boPage + done) * 4096) : ncData ? rn_system_pte_nc(bus[boPage + done]) : rn_system_pte(bus[boPage + done]));
     }
     if (!ok) {                                       // leave nothing half mapped
         for (uint32_t p = 0; p < done; p++) {
@@ -6820,11 +6937,11 @@ void RedNaviProbe::watchStep() {
 
 void RedNaviProbe::sdmaTest() {
     uint32_t arg = 0;
-    if (!PE_parse_boot_argn("rednavi_sdma_test", &arg, sizeof(arg)) || arg != 1) return;
+    if (!PE_parse_boot_argn("rednavi_sdma_test", &arg, sizeof(arg)) || arg != 1) { setProperty("sdma-skip", "rednavi_sdma_test is not 1"); return; }
     uint32_t gc1 = 0;
-    if (!ipBase(kRNHwIdGc, &gc1, 1)) return;
+    if (!ipBase(kRNHwIdGc, &gc1, 1)) { setProperty("sdma-skip", "no GC base in the discovery table"); return; }
     uint32_t boot = rd((gc1 + 0x4e82) * 4);
-    if (!(boot & 0x80000000u)) { IOLog("RedNavi: SDMA test: the RLC has not booted (BOOTLOAD_STATUS 0x%08x), skipping\n", boot); return; }
+    if (!(boot & 0x80000000u)) { IOLog("RedNavi: SDMA test: the RLC has not booted (BOOTLOAD_STATUS 0x%08x), skipping\n", boot); setProperty("sdma-skip", "the RLC has not booted (BOOTLOAD_STATUS bit 31 clear)"); return; }
     // With the SMU features on, GFXOFF powers the graphics block down when it is idle and its registers read back as zero (the SDMA
     // status did). Linux brackets register access with amdgpu_gfx_off_ctrl; here GFXOFF is simply disallowed for the test.
     struct rn_device *adev = &gpu;                                         // the RREG32 macros expect this name
@@ -6875,7 +6992,14 @@ void RedNaviProbe::sdmaTest() {
     // engines work at 192 MB: page table 0x0C100000, default and fault pages 0x0C200000/0x0C201000, SDMA ring 0x0C000000, target 0x0C002000.
     // The GART window: 16384 pages (64 MB) at GPU address 0x2000000000 (outside the VRAM aperture), the page table at VRAM 0x0C100000.
     const uint64_t kGartVa = 0x2000000000ull;
-    struct rn_gmc gmc = {kRNVramMcBase, kRNVramMcBase + 0x3FFFFFFFFull, kGartVa, kGartVa + 16384ull * 4096 - 1, 0x0C100000, 0x0C200000, 0x0C201000};
+    // End of the VRAM aperture: what the VBIOS left in FB_LOCATION_TOP (16 MB units; 0x83ff on the RX 7800 XT, which is base + 16 GB - 1), not a 16 GB constant, so that a board with
+    // less memory gets its own end. The 16 GB value stays as the fallback when the register reads back something that cannot be a top for this base.
+    uint64_t fbEnd = kRNVramMcBase + 0x3FFFFFFFFull;
+    {
+        const uint32_t top = RREG32_SOC15(RN_GC, 0, regGCMC_VM_FB_LOCATION_TOP);
+        if (top >= (kRNVramMcBase >> 24) && top != 0xFFFFFFFFu && ((static_cast<uint64_t>(top) + 1) << 24) - 1 <= fbEnd) fbEnd = ((static_cast<uint64_t>(top) + 1) << 24) - 1;
+    }
+    struct rn_gmc gmc = {kRNVramMcBase, fbEnd, kGartVa, kGartVa + 16384ull * 4096 - 1, 0x0C100000, 0x0C200000, 0x0C201000};
     
     // Does CPU access to VRAM through MM_INDEX/MM_DATA survive the memory hub being switched on? Two probe locations, read right
     // after writing and again 50 ms later, before and after rn_gfxhub_enable.
@@ -6944,7 +7068,10 @@ void RedNaviProbe::sdmaTest() {
         // kernel tables at 0x0C000000, and above those (the MES area and the GART table end well before 0x0D000000) up to the aperture's end.
         bar0Mem = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNVramBar * 4);
         const uint64_t apLen = bar0Mem ? static_cast<uint64_t>(bar0Mem->getLength()) : 0;
-        devPool.init(kVmTables + 7ull * kVmPoolPages * 4096, 0x3D0000000ull - (kVmTables + 7ull * kVmPoolPages * 4096));
+        // The pool ends 256 MB below the PSP TMR (the 7800 XT: TMR at 15.5 GB, pool end 0x3D0000000); a board without a known TMR offset keeps 768 MB free at the top.
+        const uint64_t devTop = (board && board->psp_tmr_mb ? static_cast<uint64_t>(board->psp_tmr_mb) << 20 : (static_cast<uint64_t>(vramMbytes) << 20) - 0x20000000ull) - 0x10000000ull;
+        const uint64_t devBase = kVmTables + 7ull * kVmPoolPages * 4096;
+        if (devTop > devBase) devPool.init(devBase, devTop - devBase);
         if (apLen >= 0x10000000ull) {
             visPool.init(kRNCursorVramOff + kRNCursorVramSize, 0x0C000000ull - (kRNCursorVramOff + kRNCursorVramSize));
             visPool.add(0x0D000000ull, 0x10000000ull - 0x0D000000ull);
@@ -7642,6 +7769,13 @@ bool RedNaviProbe::start(IOService *provider) {
     if (pci->configRead16(kIOPCIConfigVendorID) == 0x1002 &&
         pci->configRead16(kIOPCIConfigDeviceID) == 0x7480) {
         dumpDiscovery();
+        // The ASIC table (RedNavi/asic.cpp) knows this card: its row publishes the "asic" property and selects the
+        // GC register offsets of GC 11.0.2 (gc_regs.h).
+        asic = disc ? rn_asic_lookup(static_cast<const uint8_t *>(disc->getBytesNoCopy()), disc->getLength(),
+                                     pci->configRead16(kIOPCIConfigDeviceID), &board, vramMbytes) : nullptr;
+        if (!asic) board = nullptr;
+        if (asic) rn_gc_select(asic->gc);
+        publishAsic();
         const rn_navi33::RuntimeReport check =
             rn_navi33::inspectRuntimeDiscovery(0x1002, 0x7480,
                 disc ? static_cast<const uint8_t *>(disc->getBytesNoCopy()) : nullptr,
@@ -15458,28 +15592,46 @@ bool RedNaviProbe::start(IOService *provider) {
         IOLog("RedNavi: device 0x%04x is not a Navi 32: discovery diagnostic only\n",
               pci->configRead16(kIOPCIConfigDeviceID));
         dumpDiscovery();
+        asic = disc ? rn_asic_lookup(static_cast<const uint8_t *>(disc->getBytesNoCopy()), disc->getLength(),
+                                     pci->configRead16(kIOPCIConfigDeviceID), &board, vramMbytes) : nullptr;
+        if (!asic) board = nullptr;
+        if (asic) rn_gc_select(asic->gc);
+        publishAsic();
         registerService();
         return true;
     }
-
-    // System Information reads the GPU name and VRAM size from these properties of the PCI node.
+    dumpDiscovery();
+    // The card is looked up once in the ASIC table (RedNavi/asic.cpp) by the versions in its IP discovery table and its PCI device ID.
+    asic = disc ? rn_asic_lookup(static_cast<const uint8_t *>(disc->getBytesNoCopy()), disc->getLength(),
+                                 pci->configRead16(kIOPCIConfigDeviceID), &board, vramMbytes) : nullptr;
+    if (!asic) board = nullptr;
+    if (asic) rn_gc_select(asic->gc);                 // the GC register offsets of this ASIC's GC version (gc_regs.h)
+    publishAsic();
+    if (!asic) {
+        IOLog("RedNavi: device 0x%04x with %u MB of VRAM is not in the ASIC table, read-only: IP discovery and VBIOS only\n",
+              pci->configRead16(kIOPCIConfigDeviceID), vramMbytes);
+        dumpVbios();
+        registerService();
+        return true;
+    }
+    // System Information reads the GPU name and VRAM size from these properties of the PCI node. Published for every known board, before the read-only and
+    // RX 7600 ladder paths return: on the RX 7600 they were never set and System Information showed the 7 MB of the firmware framebuffer and no chipset.
     {
-        static const char kName[] = "AMD Radeon RX 7800 XT";
-        uint32_t vramMb = 16384;
-        OSData *m = OSData::withBytes(kName, sizeof(kName));
+        uint32_t vramMb = board->vram_mb;
+        OSData *m = OSData::withBytes(board->model, static_cast<unsigned int>(strlen(board->model) + 1));
         OSData *v = OSData::withBytes(&vramMb, sizeof(vramMb));
         if (m) { pci->setProperty("model", m); m->release(); }
         if (v) { pci->setProperty("VRAM,totalMB", v); v->release(); }
     }
 
-    dumpDiscovery();
     // IP bases cannot be resolved until the copied discovery table exists.
     for (uint32_t i = 0; i < 4; i++)
         ipBase(kRNHwIdGc, &gpu.reg_offset[RN_GC_HWIP][0][i], i);
     ipBase(kRNHwIdMp1, &gpu.reg_offset[RN_MP1_HWIP][0][0]);
     dumpVbios();
     dumpRegs(kRNMailboxRegs, sizeof(kRNMailboxRegs) / sizeof(kRNMailboxRegs[0]), "mailbox-regs");
-    dumpRegs(kRNMmhubRegs, sizeof(kRNMmhubRegs) / sizeof(kRNMmhubRegs[0]), "mmhub-regs");
+    if (asic == &kRNAsicNavi33) dumpRegs(kRNMmhubRegs302, sizeof(kRNMmhubRegs302) / sizeof(kRNMmhubRegs302[0]), "mmhub-regs");
+    else dumpRegs(kRNMmhubRegs, sizeof(kRNMmhubRegs) / sizeof(kRNMmhubRegs[0]), "mmhub-regs");
     dumpRegs(kRNDmcubRegs, sizeof(kRNDmcubRegs) / sizeof(kRNDmcubRegs[0]), "dmcub-regs");
     dumpRegs(kRNHpdRegs, sizeof(kRNHpdRegs) / sizeof(kRNHpdRegs[0]), "hpd-regs");
     smuProbe("smu-info-early", false);   // registers only, before any stage that writes to the card
@@ -15510,6 +15662,75 @@ bool RedNaviProbe::start(IOService *provider) {
     publishFramebuffer();
     registerService();
     return true;
+}
+
+// First rung of the RX 7600 (Navi 33) bring-up, opt-in with rednavi_ladder33=1 on top of the stage boot-args (rednavi_psp_load, rednavi_psp_ring, rednavi_psp_cmd, rednavi_psp_toc,
+// rednavi_psp_tmr=2, rednavi_smu_load, rednavi_smu). It is the start() sequence of the verified boards cut after the SMU: no DCN register is read or written (the display of the tester is on
+// another GPU, so the display blocks of this card are gated and reading them hangs it), and no GC, SDMA, MES or compute stage runs. Every step is written to the NVRAM variable
+// rednavi-trace first, so after a hang and a power cycle `nvram rednavi-trace` names the last step reached. Nothing here has run on a Navi 33: it is the Navi 32 sequence with the row's
+// TMR offset and the 13.0.7 firmware (docs/NAVI33_LADDER.md).
+void RedNaviProbe::runLadder33(uint32_t rung) {
+    IOLog("RedNavi: Navi 33 ladder, rung %u: %s\n", rung, rung == 4 ? "PSP, SMU, GC firmware, GFXHUB, SDMA0, the graphics and compute ring tests and the MES" : rung == 3 ? "PSP, SMU, GC firmware, GFXHUB and an SDMA0 write test" : rung == 2 ? "PSP, SMU, GC firmware and RLC autoload" : "PSP and SMU only");
+    setProperty("ladder33", rung == 4 ? "rung4-start" : rung == 3 ? "rung3-start" : rung == 2 ? "rung2-start" : "rung1-start");
+    trace("ladder33: vbios");
+    dumpVbios();
+    trace("ladder33: mailbox-regs");
+    dumpRegs(kRNMailboxRegs, sizeof(kRNMailboxRegs) / sizeof(kRNMailboxRegs[0]), "mailbox-regs");
+    trace("ladder33: mmhub-regs");
+    if (asic == &kRNAsicNavi33) dumpRegs(kRNMmhubRegs302, sizeof(kRNMmhubRegs302) / sizeof(kRNMmhubRegs302[0]), "mmhub-regs");
+    else dumpRegs(kRNMmhubRegs, sizeof(kRNMmhubRegs) / sizeof(kRNMmhubRegs[0]), "mmhub-regs");
+    trace("ladder33: smu-info-early");
+    smuProbe("smu-info-early", false);
+    trace("ladder33: psp chain");
+    loadPspChain();
+    trace("ladder33: psp ring");
+    if (createPspRing()) {
+        trace("ladder33: psp boot cfg");
+        sendPspBootCfgGet();
+        trace("ladder33: psp toc");
+        sendPspLoadToc();
+        trace("ladder33: psp tmr");
+        sendPspSetupTmr();
+        trace("ladder33: smu firmware");
+        loadSmuFw();
+        if (rung >= 2) {
+            // Rung 2 (opt-in with rednavi_ladder33=2, rednavi_gc_load=1 and rednavi_smu_enable=1, a build with the gc_11_0_2 firmware headers): the GC firmware goes in through the PSP and
+            // the RLC autoload is asked for, then the SMU features are enabled (the RLC boot waits for them on the 7800 XT) and the GC is only read: CP_STAT, RLC_RLCS_BOOTLOAD_STATUS, SDMA0_VERSION.
+            // No SDMA, MES, ring or memory hub register is written. Not run on a Navi 33 yet.
+            trace("ladder33: gc firmware");
+            loadGcFw();
+            trace("ladder33: smu messages");
+            smuProbe("smu-info", true);
+            trace("ladder33: gc status");
+            OSDictionary *gs = OSDictionary::withCapacity(16);
+            if (gs) { gcStatus(gs, "", 3000); setProperty("gc-status-late", gs); gs->release(); }
+            setProperty("ladder33", "rung2-done");
+            if (rung >= 3) {
+                // Rung 4 (rednavi_ladder33=4) is rung 3 with the later stages that sdmaTest() chains on their own boot-args: rednavi_gc_init, rednavi_gfx_test, rednavi_compute_test,
+                // rednavi_gc_awake, rednavi_mes_clean and rednavi_mes_step=5 (the 7800 XT order). "ladder33-args" publishes what the kernel parsed of them, so a typo in a name shows up as unset.
+                {
+                    static const char *const an[] = {"sdma_test", "gc_init", "gfx_test", "compute_test", "gc_awake", "mes_clean", "mes_step", "mmhub", "mes_host"};
+                    static const char *const bn[] = {"rednavi_sdma_test", "rednavi_gc_init", "rednavi_gfx_test", "rednavi_compute_test", "rednavi_gc_awake", "rednavi_mes_clean", "rednavi_mes_step", "rednavi_mmhub", "rednavi_mes_host"};
+                    uint32_t av[9];
+                    for (int i = 0; i < 9; i++) { uint32_t x = 0; av[i] = PE_parse_boot_argn(bn[i], &x, sizeof(x)) ? x : 0xffffffffu; }   // 0xffffffff: not set
+                    rnPublish(this, "ladder33-args", an, av, 9);
+                }
+                // Rung 3 (rednavi_ladder33=3 and rednavi_sdma_test=1): sdmaTest() as on the 7800 XT, without the MMHUB stage (rednavi_mmhub must stay unset: its register table is that of MMHUB 3.0.0,
+                // the Navi 33 one is MMHUB 3.0.2, kRNMmhubRegs302): the GC memory hub (GFXHUB) is switched on with the 11.0.0 offsets, SDMA0 gets a ring in VRAM and writes a magic value that the CPU reads.
+                // The device-local VRAM pool now ends 256 MB below the PSP TMR of the board (7.69 GB on the RX 7600).
+                trace("ladder33: sdma test");
+                sdmaTest();
+                setProperty("ladder33", getProperty("sdma-skip") ? "rung3-skipped: see sdma-skip" : rung == 4 ? "rung4-done" : "rung3-done");
+            }
+        } else {
+            trace("ladder33: smu messages");
+            smuProbe("smu-info", true);
+            setProperty("ladder33", "rung1-done");
+        }
+    } else {
+        setProperty("ladder33", "rung1-stopped: no PSP ring");
+    }
+    trace("ladder33: done");
 }
 
 void RedNaviProbe::stop(IOService *provider) {

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Helemen7 and RedNavi contributors
+
 """Generate a local SMU/PMFW C header from an AMD firmware image.
 
 The full source SHA-256 must be checked against a separately reviewed

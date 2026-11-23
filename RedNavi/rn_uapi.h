@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Helemen7 and RedNavi contributors
+
 // The user client interface of RedNaviProbe, shared by the kext and user space programs (tools/rn_test.c, later the Mesa backend).
 // Every method takes and returns one struct through IOConnectCallStructMethod; the sizes are checked exactly, so a layout change
 // means a new RN_UAPI_VERSION. Plain C, fixed-width types only. The method set mirrors the DRM_AMDGPU_* commands RADV uses
@@ -41,6 +44,7 @@ enum {
     RN_UC_BO_IMPORT_HOST = 26,   // optional: pin a read-only range of the connection owner's task (or import a shared VRAM surface token)
     RN_UC_DCN_LAB = 27,          // optional: a batch of display-engine register and mailbox operations (rednavi_dcn_lab, administrators only)
     RN_UC_SHARED_SURFACE = 28,   // cross-process GPU-to-GPU IOSurface VRAM backing reserve/publish/query
+    RN_UC_BO_USERPTR = 29,       // in rn_uc_bo_userptr, out rn_uc_bo_info: a buffer over a page-aligned range of the caller's own memory (an IOSurface's), wired for the buffer's life
     RN_UC_COUNT
 };
 
@@ -105,6 +109,7 @@ struct rn_uc_info {
 // On the Navi 33 without RedNaviFB (rednavi_navi33_live_scanout=1), surface 0 is the surface the system draws into and the display scans out, and surfaces 1 and 2 are the
 // driver's own: asking for one of them points the display at it, so that what a program renders into it is on the screen.
 
+#define RN_PRESENT_FRAME_DONE 0xFFFF0001u   // rn_uc_present.surface: not a flip. The caller rendered the desktop into display surface 0 itself; the accelerator's next display transaction does not copy its surface
 #define RN_PRESENT_WAIT 1u     // return when the display uses the new surface (the next vertical blank), not before
 #define RN_PRESENT_CHECK 2u    // also say whether the display still has the surface a second later (the system may take it back)
 
@@ -146,6 +151,15 @@ struct rn_uc_dcn_finish {
 struct rn_uc_bo_create {
     uint64_t size;             // bytes, rounded up to 4 KB
     uint32_t flags;            // 0, RN_BO_VRAM or RN_BO_VRAM_VISIBLE
+    uint32_t pad;
+};
+
+// RN_UC_BO_USERPTR: `addr` and `size` are 4 KB aligned and lie in the caller's address space. The buffer lives in host memory (flags 0 in the answer, no CPU mapping is made: the caller has it already),
+// and is mapped with RN_UC_VA_MAP like any other. Freeing it unwires the memory; the memory itself stays the caller's.
+struct rn_uc_bo_userptr {
+    uint64_t addr;
+    uint64_t size;
+    uint32_t flags;            // 0
     uint32_t pad;
 };
 

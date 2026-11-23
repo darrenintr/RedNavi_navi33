@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Helemen7 and RedNavi contributors
+
 // Takes one function of a .metallib through the plug-in's translator interface (RedNaviMTL/rn_air.c, metallib.c) and the librn_air2spirv.dylib in DIR, and writes the SPIR-V:
 //   tools/air_translate_test FILE.metallib FUNCTION DIR OUT.spv [vertex|fragment|kernel] [CONSTANT ...]
 // CONSTANT is a function constant of the function: its name, a colon, and the value in hex (the bytes in Metal's layout: a bool is one byte, an int or a float four).

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Helemen7 and RedNavi contributors
+
 // See rn_vk.h. Plain Vulkan 1.1, loaded by hand: the process may be any Metal client, so nothing here links against a Vulkan library.
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE // glibc exposes Dl_info and dladdr under this feature macro
@@ -14,6 +17,8 @@
 #include <stdarg.h>
 #include <string.h>
 #include <pthread.h>
+#include <sys/stat.h>
+#include <mach/mach_time.h>
 #include <vulkan/vulkan.h>
 #include <stdatomic.h>
 
@@ -21,15 +26,16 @@
     X(DestroyInstance) X(EnumeratePhysicalDevices) X(GetPhysicalDeviceProperties) X(GetPhysicalDeviceQueueFamilyProperties) X(GetPhysicalDeviceMemoryProperties) \
     X(CreateDevice) X(GetDeviceProcAddr) X(GetPhysicalDeviceFeatures) X(GetPhysicalDeviceFeatures2) X(GetPhysicalDeviceFormatProperties) X(GetPhysicalDeviceImageFormatProperties) X(EnumerateDeviceExtensionProperties)
 #define DFUNCS(X) \
+    X(CreatePipelineCache) X(GetPipelineCacheData) X(DestroyPipelineCache) \
     X(DestroyDevice) X(GetDeviceQueue) X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) X(AllocateMemory) X(FreeMemory) X(BindBufferMemory) X(MapMemory) \
     X(CreateShaderModule) X(DestroyShaderModule) X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout) X(CreatePipelineLayout) X(DestroyPipelineLayout) \
-    X(CreateComputePipelines) X(DestroyPipeline) X(CreatePipelineCache) X(DestroyPipelineCache) \
+    X(CreateComputePipelines) X(DestroyPipeline) \
     X(CreateDescriptorPool) X(DestroyDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) X(CreateCommandPool) \
-    X(DestroyCommandPool) X(AllocateCommandBuffers) X(FreeCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) X(CmdBindPipeline) X(CmdBindDescriptorSets) \
+    X(DestroyCommandPool) X(AllocateCommandBuffers) X(FreeCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) X(ResetCommandBuffer) X(CmdBindPipeline) X(CmdBindDescriptorSets) \
     X(CmdPushConstants) X(CmdDispatch) X(CmdDispatchIndirect) X(CmdPipelineBarrier) X(CreateFence) X(DestroyFence) X(ResetFences) X(WaitForFences) X(QueueSubmit) X(ResetDescriptorPool) \
     X(CreateQueryPool) X(DestroyQueryPool) X(CmdResetQueryPool) X(CmdWriteTimestamp) X(GetQueryPoolResults) \
-    X(CreateImage) X(DestroyImage) X(GetImageMemoryRequirements) X(BindImageMemory) X(CreateImageView) X(DestroyImageView) X(CreateSampler) X(DestroySampler) \
-    X(CmdCopyBuffer) X(CmdCopyBufferToImage) X(CmdCopyImageToBuffer) X(CmdClearColorImage) X(CmdClearDepthStencilImage) X(CmdResolveImage) X(CmdBlitImage) X(CreateRenderPass) X(DestroyRenderPass) X(CreateFramebuffer) X(DestroyFramebuffer) \
+    X(CreateImage) X(DestroyImage) X(GetImageMemoryRequirements) X(GetImageSubresourceLayout) X(BindImageMemory) X(CreateImageView) X(DestroyImageView) X(CreateSampler) X(DestroySampler) \
+    X(CmdCopyBuffer) X(CmdCopyBufferToImage) X(CmdCopyImageToBuffer) X(CmdCopyImage) X(CmdClearColorImage) X(CmdClearDepthStencilImage) X(CmdResolveImage) X(CmdBlitImage) X(CreateRenderPass) X(DestroyRenderPass) X(CreateFramebuffer) X(DestroyFramebuffer) \
     X(CreateGraphicsPipelines) X(CmdBeginRenderPass) X(CmdEndRenderPass) X(CmdSetViewport) X(CmdSetScissor) X(CmdDraw) X(CmdDrawIndirect) X(CmdDrawIndexedIndirect) X(CmdBindVertexBuffers) X(CmdSetBlendConstants) X(CmdSetStencilReference) X(CmdSetDepthBias) X(CmdBindIndexBuffer) X(CmdDrawIndexed)
 
 typedef struct {
@@ -93,7 +99,9 @@ struct rn_vk {
     char err[256];                                 // why the last pass or dispatch was refused
     VkDevice dev;
     VkQueue queue;
-    VkPipelineCache pipelineCache;
+    VkPipelineCache pcache; unsigned pcnew; uint64_t pcsaved; // the pipeline cache, kept on disk between runs (RADV compiles a shader the first time an effect shows up: hundreds of ms)
+    int eds;                                   // VK_EXT_extended_dynamic_state is enabled: the depth and stencil state of a draw is set with commands
+    int hostimport;                            // the device has VK_EXT_external_memory_host: host memory (an IOSurface's) can back an image
     uint32_t family;
     VkCommandPool pool;
     VkCommandPool framePools[RN_VK_FRAME_SLOTS];
@@ -354,6 +362,10 @@ struct rn_vk_image {
     unsigned texel;
     int storage, color, initialized, dirty, format;
     int deferReadback, lazySurface;
+    int gpudirty;                             // a render pass wrote the image after the host copy was taken: read back before the host reads it
+    int hostmem;                              // rn_vk_image_from_host: the image lives on the caller's host memory, no staging buffer
+    void *hostptr;                            // that memory (page aligned)
+    size_t hostpitch;                         // its row pitch
     uint32_t surfId;                          // the IOSurface this image mirrors (0: not a surface image)
     uint32_t surfPlane, dirtyFirst, dirtyEnd; // dirtyEnd == 0 denotes a full upload
     size_t surfPitch;
@@ -454,12 +466,53 @@ const char *rn_vk_dir(void) {
     return path;
 }
 
+// The pipeline cache: loaded from /private/var/tmp/rednavi-pipecache-<uid>.bin (the driver ignores data that is not its own or is from another version), saved after new pipelines were
+// compiled, at most every 20 s. A file written by one user is not readable by the same uid's other processes only if the mode says so, hence 0644 and a write through a temporary name.
+static void pipecache_path(char *path, size_t n) { snprintf(path, n, "/private/var/tmp/rednavi-pipecache-%d.bin", (int)getuid()); }
+static void pipecache_load(rn_vk *vk) {
+    char path[96]; pipecache_path(path, sizeof(path));
+    void *data = NULL; size_t len = 0;
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+        if (sz > 0 && sz < (64 << 20) && (data = malloc((size_t)sz)) && fread(data, 1, (size_t)sz, f) == (size_t)sz) len = (size_t)sz; else { free(data); data = NULL; }
+        fclose(f);
+    }
+    VkPipelineCacheCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = len, .pInitialData = data};
+    if (vk->CreatePipelineCache(vk->dev, &ci, NULL, &vk->pcache) != VK_SUCCESS) vk->pcache = VK_NULL_HANDLE;
+    free(data);
+}
+static void pipecache_note(rn_vk *vk) {
+    if (!vk->pcache) return;
+    const unsigned n = __atomic_add_fetch(&vk->pcnew, 1, __ATOMIC_RELAXED);
+    const uint64_t now = mach_absolute_time();
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    if (n < 4 || (vk->pcsaved && (now - vk->pcsaved) * tb.numer / tb.denom < 20000000000ull)) return;
+    vk->pcsaved = now; __atomic_store_n(&vk->pcnew, 0, __ATOMIC_RELAXED);
+    size_t len = 0;
+    if (vk->GetPipelineCacheData(vk->dev, vk->pcache, &len, NULL) != VK_SUCCESS || !len) return;
+    void *data = malloc(len);
+    if (!data) return;
+    if (vk->GetPipelineCacheData(vk->dev, vk->pcache, &len, data) == VK_SUCCESS || len) {
+        char path[96], tmp[112]; pipecache_path(path, sizeof(path)); snprintf(tmp, sizeof(tmp), "%s.%d", path, (int)getpid());
+        const mode_t old = umask(0);
+        FILE *f = fopen(tmp, "wb");
+        umask(old);
+        if (f) { const int ok = fwrite(data, 1, len, f) == len; fclose(f); if (ok) rename(tmp, path); else unlink(tmp); }
+    }
+    free(data);
+}
+
 rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
     if (!dir) dir = rn_vk_dir();
     char path[1024];
     snprintf(path, sizeof(path), "%s/libvulkan_radeon.dylib", dir);
     // RADV's on-disk shader cache returned wrong code for a pipeline compiled before (a QuartzCore scene drew differently on every run after the first, and right with the cache off): off.
     setenv("MESA_SHADER_CACHE_DISABLE", "true", 0);
+    // Experiment (2026-11-11): the first rows of the scanout held words that look like compression metadata (0xffffffff with two-bit fields cleared, 256-byte runs of zero), and the
+    // desktop shows black squares of tile size. RADV's DCC and fast clears are turned off unless /Users/Shared/rednavi-dcc exists. Unverified whether they are the cause.
+    if (access("/Users/Shared/rednavi-dcc", F_OK) != 0) setenv("RADV_DEBUG", "nodcc,nofastclears", 0);
     rn_vk *vk = calloc(1, sizeof(*vk));
     if (!vk) return NULL;
     vk->lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
@@ -555,40 +608,65 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
     vk->bridgeReadOnlyHostImport = (rn_bridge_read_only_host_import_fn)dlsym(vk->lib, "rn_bridge_read_only_host_import");
     const char *importExtension = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
     const char *scalarExtension = VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME;
+    const char *edsExtension = VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME;
     const int hostImportSupported = supports_host_import(vk);
     const int scalarSupported = supports_extension(vk, scalarExtension);
-    const char *enabledExtensions[2];
+    const int edsSupported = supports_extension(vk, edsExtension);
+    const char *enabledExtensions[3];
     unsigned enabledExtensionCount = 0;
     if (hostImportSupported) enabledExtensions[enabledExtensionCount++] = importExtension;
     if (scalarSupported) enabledExtensions[enabledExtensionCount++] = scalarExtension;
+    if (edsSupported) enabledExtensions[enabledExtensionCount++] = edsExtension;
     // The translated modules pack uniform arrays at their natural stride and scalar-align
-    // their blocks: both need the matching device features, which RADV exposes.
+    // their blocks: both need the matching device features, which RADV exposes. The depth
+    // and stencil state of a draw (Metal sets it on the encoder) is dynamic state of the
+    // pipeline, through VK_EXT_extended_dynamic_state.
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT edsf = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
     VkPhysicalDeviceVulkan12Features layer = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceScalarBlockLayoutFeatures scalar = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES};
-    scalar.pNext = &layer;
+    edsf.pNext = &scalar; scalar.pNext = &layer;
     if (props.apiVersion >= VK_API_VERSION_1_2 && vk->GetPhysicalDeviceFeatures2) {
-        VkPhysicalDeviceFeatures2 query = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &scalar};
+        VkPhysicalDeviceFeatures2 query = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &edsf};
         vk->GetPhysicalDeviceFeatures2(vk->pd, &query);
     } else {
+        memset(&edsf, 0, sizeof(edsf));
         memset(&scalar, 0, sizeof(scalar));
         memset(&layer, 0, sizeof(layer));
+        edsf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT;
         scalar.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES;
         layer.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     }
+    if (!edsSupported) edsf.extendedDynamicState = 0;
     if (!scalarSupported) scalar.scalarBlockLayout = 0;
     void *featureChain = NULL;
-    if (scalar.scalarBlockLayout || layer.shaderOutputLayer || layer.uniformBufferStandardLayout) {
-        if (scalar.scalarBlockLayout) {
-            scalar.pNext = (layer.shaderOutputLayer || layer.uniformBufferStandardLayout) ? &layer : NULL;
-            featureChain = &scalar;
-        } else {
-            featureChain = &layer;
-        }
-    }
+    if (layer.shaderOutputLayer || layer.uniformBufferStandardLayout) featureChain = &layer;
+    if (scalar.scalarBlockLayout) { scalar.pNext = featureChain; featureChain = &scalar; }
+    void *chainNoEds = featureChain;                // edsf goes first so a retry can drop it with one pointer
+    if (edsf.extendedDynamicState) { edsf.pNext = featureChain; featureChain = &edsf; }
     VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci, .pEnabledFeatures = &want,
         .pNext = featureChain,
         .enabledExtensionCount = enabledExtensionCount, .ppEnabledExtensionNames = enabledExtensions};
     r = vk->CreateDevice(vk->pd, &dci, NULL, &vk->dev);
+    vk->eds = r == VK_SUCCESS && edsf.extendedDynamicState;
+    if (r != VK_SUCCESS && edsSupported) {           // again without VK_EXT_extended_dynamic_state (no dynamic depth/stencil state)
+        unsigned n = 0;
+        for (unsigned i = 0; i < enabledExtensionCount; i++)
+            if (enabledExtensions[i] != edsExtension) enabledExtensions[n++] = enabledExtensions[i];
+        dci.enabledExtensionCount = n;
+        dci.pNext = chainNoEds;
+        r = vk->CreateDevice(vk->pd, &dci, NULL, &vk->dev);
+        vk->eds = 0;
+    }
+    vk->hostimport = r == VK_SUCCESS;
+    if (r != VK_SUCCESS && hostImportSupported) {    // without the host-import extension everything is copied as before
+        unsigned n = 0;
+        for (unsigned i = 0; i < dci.enabledExtensionCount; i++)
+            if (enabledExtensions[i] != importExtension) enabledExtensions[n++] = enabledExtensions[i];
+        dci.enabledExtensionCount = n;
+        r = vk->CreateDevice(vk->pd, &dci, NULL, &vk->dev);
+        vk->hostimport = r == VK_SUCCESS;
+    }
+    if (r != VK_SUCCESS) { dci.enabledExtensionCount = 0; dci.pNext = NULL; r = vk->CreateDevice(vk->pd, &dci, NULL, &vk->dev); }
     if (r != VK_SUCCESS) { seterr(err, errlen, "vkCreateDevice", r); goto fail; }
 #define X(n) vk->n = (PFN_vk##n)vk->GetDeviceProcAddr(vk->dev, "vk" #n);
     DFUNCS(X)
@@ -610,14 +688,10 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
             rn_profile_emit("gpu_timer", "unavailable", 0, 0, result, -1);
         }
     }
-    if (!getenv("RN_VK_DISABLE_PIPELINE_CACHE")) {
-        VkPipelineCacheCreateInfo cache = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-        if (vk->CreatePipelineCache(vk->dev, &cache, NULL, &vk->pipelineCache) != VK_SUCCESS)
-            vk->pipelineCache = VK_NULL_HANDLE;
-    }
     VkCommandPoolCreateInfo cpci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = vk->family};
     r = vk->CreateCommandPool(vk->dev, &cpci, NULL, &vk->pool);
     if (r != VK_SUCCESS) { seterr(err, errlen, "vkCreateCommandPool", r); goto fail; }
+    if (!getenv("RN_VK_DISABLE_PIPELINE_CACHE")) pipecache_load(vk);
     return vk;
 fail:
     rn_vk_close(vk);
@@ -652,9 +726,10 @@ void rn_vk_close(rn_vk *vk) {
     for (unsigned i = 0; i < vk->fenceCacheCount; i++)
         if (vk->fenceCache[i]) vk->DestroyFence(vk->dev, vk->fenceCache[i], NULL);
     vk->fenceCacheCount = 0;
+    if (vk->dev && vk->pcache) vk->DestroyPipelineCache(vk->dev, vk->pcache, NULL);
     if (vk->dev && vk->pool) vk->DestroyCommandPool(vk->dev, vk->pool, NULL);
     if (vk->readbackQueries) vk->DestroyQueryPool(vk->dev, vk->readbackQueries, NULL);
-    if (vk->pipelineCache) vk->DestroyPipelineCache(vk->dev, vk->pipelineCache, NULL);
+
     if (vk->dev) vk->DestroyDevice(vk->dev, NULL);
     if (vk->inst) vk->DestroyInstance(vk->inst, NULL);
     if (vk->lib) dlclose(vk->lib);
@@ -1016,7 +1091,28 @@ static int slab_purge_empty(rn_vk *vk) {
     return purged;
 }
 
+// Small buffers come and go at a high rate (every draw with setVertexBytes / setFragmentBytes makes one): each is a Vulkan buffer, a buffer object in the kernel, a CPU mapping and a GPU
+// address, and freeing it undoes all of that, a few kernel calls each way (the sample of the compositor showed them as the largest cost of a commit). Freed small buffers are kept, by exact
+// size class (a power of two, so a buffer is up to twice the size asked for), and handed out again zeroed.
+#define RN_BUF_CACHE_MAX_BYTES 65536
+#define RN_BUF_CACHE_SLOTS 1024
+static rn_vk_buffer *g_buf_cache[RN_BUF_CACHE_SLOTS];
+static unsigned g_buf_cache_n;
+static pthread_mutex_t g_buf_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+uint64_t rn_vk_bufstat[6];                                    // hit, miss (small), big, kept on free, dropped on free (cache full), largest big size; read by the commit statistics
 rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes) {
+    if (bytes > RN_BUF_CACHE_MAX_BYTES) { __atomic_fetch_add(&rn_vk_bufstat[2], 1, __ATOMIC_RELAXED); if (bytes > rn_vk_bufstat[5]) rn_vk_bufstat[5] = bytes; }
+    if (bytes <= RN_BUF_CACHE_MAX_BYTES) {                       // size classes (powers of two from 256 bytes): sizes of setBytes data vary, an exact match almost never hit
+        size_t cls = 256; while (cls < bytes) cls <<= 1;
+        bytes = cls;
+        rn_vk_buffer *hit = NULL;
+        pthread_mutex_lock(&g_buf_cache_lock);
+        for (unsigned i = 0; i < g_buf_cache_n; i++)
+            if (g_buf_cache[i]->size == bytes) { hit = g_buf_cache[i]; g_buf_cache[i] = g_buf_cache[--g_buf_cache_n]; break; }
+        pthread_mutex_unlock(&g_buf_cache_lock);
+        if (hit) { __atomic_fetch_add(&rn_vk_bufstat[0], 1, __ATOMIC_RELAXED); memset(hit->map, 0, bytes ? bytes : 1); return hit; }
+        __atomic_fetch_add(&rn_vk_bufstat[1], 1, __ATOMIC_RELAXED);
+    }
     rn_vk_buffer *b = calloc(1, sizeof(*b));
     if (!b) return NULL;
     b->size = bytes;
@@ -1178,6 +1274,14 @@ int rn_vk_buffer_make_aliasable(rn_vk_buffer *buffer) { return buffer->heap && h
 
 static void buffer_destroy_now(rn_vk *vk, rn_vk_buffer *b) {
     if (!b || vk->quarantined) return;
+    if (b->map && b->buf && b->mem && b->size <= RN_BUF_CACHE_MAX_BYTES) {
+        int kept = 0;
+        pthread_mutex_lock(&g_buf_cache_lock);
+        if (g_buf_cache_n < RN_BUF_CACHE_SLOTS) { g_buf_cache[g_buf_cache_n++] = b; kept = 1; }
+        pthread_mutex_unlock(&g_buf_cache_lock);
+        __atomic_fetch_add(&rn_vk_bufstat[kept ? 3 : 4], 1, __ATOMIC_RELAXED);
+        if (kept) return;
+    }
     if (b->buf) vk->DestroyBuffer(vk->dev, b->buf, NULL);
     if (b->heap) heap_give(b->heap, &b->region);
     if (b->slab) slab_free(vk, b->slab, &b->slabRegion);
@@ -1360,7 +1464,8 @@ rn_vk_compute *rn_vk_compute_create(rn_vk *vk, const uint32_t *spirv, size_t byt
         VkComputePipelineCreateInfo cpi = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                                            .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = c->sm, .pName = "main"},
                                            .layout = c->pl};
-        if (vk->CreateComputePipelines(vk->dev, vk->pipelineCache, 1, &cpi, NULL, &c->variants[0].pipe) != VK_SUCCESS) goto fail;
+        if (vk->CreateComputePipelines(vk->dev, vk->pcache, 1, &cpi, NULL, &c->variants[0].pipe) != VK_SUCCESS) goto fail;
+        pipecache_note(vk);
         memcpy(c->variants[0].l, own, sizeof(own));
         c->nvariants = 1;
     }
@@ -1390,7 +1495,8 @@ static VkPipeline pipeline_for(rn_vk *vk, rn_vk_compute *c, const uint32_t l[3])
                                        .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = c->sm, .pName = "main", .pSpecializationInfo = &si},
                                        .layout = c->pl};
     VkPipeline p;
-    if (vk->CreateComputePipelines(vk->dev, vk->pipelineCache, 1, &cpi, NULL, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
+    if (vk->CreateComputePipelines(vk->dev, vk->pcache, 1, &cpi, NULL, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
+    pipecache_note(vk);
     memcpy(c->variants[c->nvariants].l, l, 12);
     c->variants[c->nvariants].pipe = p;
     c->nvariants++;
@@ -1547,6 +1653,11 @@ static VkImageAspectFlags image_aspect(int format) {
 rn_vk_image *rn_vk_image_create(rn_vk *vk, int format, uint32_t w, uint32_t h) { return rn_vk_image_create3d(vk, format, w, h, 1); }
 static __thread const char *g_image_err = "";
 const char *rn_vk_image_last_error(void) { return g_image_err; }
+uint64_t rn_vk_imgstat[3];                                     // reused, made, kept on free; read by the commit statistics
+uint64_t rn_vk_fence_ticks;                                  // mach_absolute_time spent inside fence waits
+int rn_vk_snap_on, rn_vk_snap_small;                           // pass-capture switches, inert until the draw path honours them
+unsigned rn_vk_snap_seq;
+void (*rn_vk_snap_hook)(unsigned seq, unsigned draw, uint32_t w, uint32_t h, const uint8_t *bgra);
 static int stage_pool_put(rn_vk *vk, rn_vk_buffer *stage) {
     if (!stage || vk->closing || !vk_surface_recycle || vk->deviceFailed || vk->quarantined ||
         stage->size < (1u << 20) || stage->size > RN_VK_STAGE_POOL_BYTES) return 0;
@@ -1994,6 +2105,7 @@ static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint3
             vk->imageCache[i] = NULL;
             vk->imageCacheBytes -= im->allocationBytes;
             if (im->stage) vk->imageCacheStageBytes -= im->stage->size;
+            __atomic_fetch_add(&rn_vk_imgstat[0], 1, __ATOMIC_RELAXED);
             break;
         }
         pthread_mutex_unlock(&vk->renderPoolLock);
@@ -2057,8 +2169,9 @@ static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint3
             recycled->dirty = 1;
         } else recycled->dirty = 0;
         im = recycled;
+        if (im) __atomic_fetch_add(&rn_vk_imgstat[0], 1, __ATOMIC_RELAXED);
     }
-    if (!im) im = image_create(vk, format, w, h, d, texel, samples, levels, layers, type, NULL, 0, NULL, lazy_staging, hasSwizzle ? canonical : NULL);
+    if (!im) { im = image_create(vk, format, w, h, d, texel, samples, levels, layers, type, NULL, 0, NULL, lazy_staging, hasSwizzle ? canonical : NULL); if (im) __atomic_fetch_add(&rn_vk_imgstat[1], 1, __ATOMIC_RELAXED); }
     if (!im && image_cache_purge(vk)) im = image_create(vk, format, w, h, d, texel, samples, levels, layers, type, NULL, 0, NULL, lazy_staging, hasSwizzle ? canonical : NULL);
     if (im) {
         im->surfId = surfId;
@@ -2123,6 +2236,8 @@ rn_vk_image *rn_vk_heap_image_create_swizzle(rn_vk *vk, rn_vk_heap *heap, uint64
 }
 
 uint64_t rn_vk_image_heap_offset(const rn_vk_image *image) { return (image->base ? image->base : image)->region.offset; }
+uint32_t rn_vk_image_levels(const rn_vk_image *image) { return image->levels; }
+uint32_t rn_vk_image_layers(const rn_vk_image *image) { return image->layers; }
 int rn_vk_image_make_aliasable(rn_vk_image *image) { return !image->base && image->heap && heap_give(image->heap, &image->region); }
 // A view of an image with another format of the same texel size and optionally swizzled components: an alias that shares the image, its memory and its host copy with the root
 // (state that changes - dirty, initialized - is the root's). The root must outlive its views.
@@ -2181,7 +2296,7 @@ void *rn_vk_image_subresource(rn_vk_image *im, uint32_t level, uint32_t layer, u
     return (uint8_t *)rn_vk_buffer_contents(root->stage) + mip_offset(root, level) + mip_slice_bytes(root, level) * layer;
 }
 
-void *rn_vk_image_staging(rn_vk_image *im) { return rn_vk_image_subresource(im, 0, 0, NULL); }
+
 int rn_vk_image_ensure_staging(rn_vk *vk, rn_vk_image *image) {
     if (!vk || vk->deviceFailed || !image) return 0;
     rn_vk_image *root = image->base ? image->base : image;
@@ -2402,7 +2517,7 @@ void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *im) {
     if (!im || vk->quarantined) return;
     const size_t stageBytes = im->stage ? im->stage->size : 0;
     pthread_once(&vk_env_once, configure_vk_env);
-    if (im->base || im->heap || im->allocationBytes > vk_image_cache_bytes_limit ||
+    if (im->base || im->hostmem || im->heap || im->allocationBytes > vk_image_cache_bytes_limit ||
         stageBytes > vk_image_cache_stage_limit || vk->deviceFailed || vk_disable_image_cache) {
         image_destroy(vk, im);
         return;
@@ -2437,6 +2552,7 @@ void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *im) {
     }
     im->cacheAge = ++vk->imageCacheClock;
     vk->imageCache[slot] = im;
+    __atomic_fetch_add(&rn_vk_imgstat[2], 1, __ATOMIC_RELAXED);
     vk->imageCacheBytes += im->allocationBytes;
     vk->imageCacheStageBytes += stageBytes;
     pthread_mutex_unlock(&vk->renderPoolLock);
@@ -2566,6 +2682,64 @@ static int encode_scanout_copy(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *root,
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
     vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &after, 0, NULL, 0, NULL);
     return 1;
+}
+// An image over host memory the caller owns (an IOSurface's pixels): linear, in the pages the kext wires for the GPU (RN_UC_BO_USERPTR through VK_EXT_external_memory_host), so the GPU
+// samples and renders in them and nothing is copied. `pitch` is the surface's bytes per row and must be the one the driver gives the linear image; `bytes` its size. NULL (and
+// rn_vk_image_last_error says why): the caller keeps copying.
+rn_vk_image *rn_vk_image_from_host(rn_vk *vk, int format, uint32_t w, uint32_t h, void *ptr, size_t pitch, size_t bytes) {
+    g_image_err = "bad size or format";
+    const unsigned texel = rn_vk_format_texel_bytes(format);
+    if (!vk->hostimport) { g_image_err = "no VK_EXT_external_memory_host"; return NULL; }
+    if (!texel || !w || !h || !ptr || ((uintptr_t)ptr & 4095) || !bytes) return NULL;
+    rn_vk_image *im = calloc(1, sizeof(*im));
+    if (!im) return NULL;
+    im->fmt = vk_format(format); im->w = w; im->h = h; im->d = 1; im->texel = texel; im->hostmem = 1; im->hostptr = ptr; im->hostpitch = pitch;
+    VkFormatProperties fp;
+    vk->GetPhysicalDeviceFormatProperties(vk->pd, im->fmt, &fp);
+    const VkFormatFeatureFlags f = fp.linearTilingFeatures;
+    if (!(f & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) { g_image_err = "linear format features"; goto fail; }
+    im->storage = (f & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
+    im->color = (f & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
+    VkImageCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = im->fmt, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1,
+                             .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_LINEAR, .initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                             .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+                             .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | (im->color ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0) | (im->storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0)};
+    if (vk->CreateImage(vk->dev, &ici, NULL, &im->img) != VK_SUCCESS) { g_image_err = "vkCreateImage (linear)"; goto fail; }
+    VkImageSubresource sr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+    VkSubresourceLayout sl;
+    vk->GetImageSubresourceLayout(vk->dev, im->img, &sr, &sl);
+    if (sl.offset != 0 || sl.rowPitch != pitch) { g_image_err = "the surface's row pitch is not the linear image's"; goto fail; }
+    VkMemoryRequirements mr;
+    vk->GetImageMemoryRequirements(vk->dev, im->img, &mr);
+    if (mr.size > bytes) { g_image_err = "the image is larger than the surface"; goto fail; }
+    VkMemoryHostPointerPropertiesEXT hp = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+    if (vk->GetMemoryHostPointerPropertiesEXT(vk->dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, ptr, &hp) != VK_SUCCESS) { g_image_err = "vkGetMemoryHostPointerPropertiesEXT"; goto fail; }
+    int mt = -1;
+    for (uint32_t i = 0; i < vk->mp.memoryTypeCount; i++)
+        if ((mr.memoryTypeBits & hp.memoryTypeBits & (1u << i)) && (vk->mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) { mt = (int)i; break; }
+    if (mt < 0) { g_image_err = "no memory type for the host pointer"; goto fail; }
+    VkImportMemoryHostPointerInfoEXT imp = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, .pHostPointer = ptr};
+    VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &imp, .allocationSize = (bytes + 4095) & ~(size_t)4095, .memoryTypeIndex = (uint32_t)mt};
+    if (vk->AllocateMemory(vk->dev, &mai, NULL, &im->mem) != VK_SUCCESS) { g_image_err = "vkAllocateMemory of the host pointer"; goto fail; }
+    if (vk->BindImageMemory(vk->dev, im->img, im->mem, 0) != VK_SUCCESS) { g_image_err = "vkBindImageMemory (host)"; goto fail; }
+    VkImageViewCreateInfo vci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = im->img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = im->fmt,
+                                 .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS}};
+    if (format == RN_VK_A8) { vci.components = (VkComponentMapping){VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R}; im->color = 0; }
+    if (vk->CreateImageView(vk->dev, &vci, NULL, &im->view) != VK_SUCCESS) { g_image_err = "vkCreateImageView (host)"; goto fail; }
+    return im;
+fail:
+    rn_vk_image_destroy(vk, im);
+    return NULL;
+}
+int rn_vk_image_is_host(rn_vk_image *im) { return (im->base ? im->base : im)->hostmem; }
+size_t rn_vk_image_row_bytes(rn_vk_image *im) { rn_vk_image *r = im->base ? im->base : im; return r->hostmem ? r->hostpitch : (size_t)im->w * im->texel; }
+static rn_vk *g_readback_vk;                                    // the device of the last render pass, for the lazy readback below
+static void image_readback_now(rn_vk *vk, rn_vk_image *r);
+void *rn_vk_image_staging(rn_vk_image *im) {
+    rn_vk_image *r = im->base ? im->base : im;
+    // The readback uses the one command pool and queue: under the submit lock, because this is also reached from threads other than the one that commits (replaceRegion, getBytes).
+    if (r->gpudirty && !r->hostmem && g_readback_vk) { lock_submit(g_readback_vk); if (r->gpudirty) image_readback_now(g_readback_vk, r); unlock_submit(g_readback_vk); }
+    return r->hostmem ? r->hostptr : rn_vk_image_subresource(im, 0, 0, NULL);
 }
 
 typedef struct { uint32_t local[3], groups[3], pc[12]; } region;
@@ -2721,6 +2895,13 @@ static void transfer_image(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *root, int
 }
 
 static void images_in(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *const *im, unsigned n) {
+    // The host copies are written by the CPU and read by the card's transfer: the card's caches can hold older lines of the same host buffers (the same small copy is rewritten every frame),
+    // so the host writes are made visible to the transfer stage first.
+    if (n) {
+        VkMemoryBarrier hb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_MEMORY_READ_BIT};
+        vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &hb, 0, NULL, 0, NULL);
+    }
+    int copied = 0;
     for (unsigned i = 0; i < n; i++) {
         rn_vk_image *r = im[i]->base ? im[i]->base : im[i];
         // The first occurrence clears these flags for any views of this image.
@@ -2744,7 +2925,12 @@ static void images_in(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *const *im, uns
             r->dirty = 0;
             r->dirtyFirst = 0;
             r->dirtyEnd = 0;
+            copied = 1;
         }
+    }
+    if (copied) {                              // the uploads are made visible to every later stage
+        VkMemoryBarrier ub = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT};
+        vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &ub, 0, NULL, 0, NULL);
     }
 }
 // After the work: the images the shaders wrote are copied to their host copies. The caller has made the writes visible to the transfer stage.
@@ -2755,14 +2941,84 @@ static void images_out(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *const *im, un
         if (!r->stage || r->deferReadback) continue;
         int seen = 0;
         for (unsigned j = 0; j < i; j++) seen |= (im[j]->base ? im[j]->base : im[j]) == r;
-        if (seen) continue;
+        if (seen || r->hostmem) continue;                            // an image over host memory is already where the host reads it
         transfer_image(vk, cb, r, 0);
+        r->gpudirty = 0;
         done++;
     }
     if (done) {
         VkMemoryBarrier hb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
         vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, NULL, 0, NULL);
     }
+}
+// Render passes do not read their targets back: the host copy is only needed when the host asks for the pixels (rn_vk_image_staging), and a full-image copy after every pass was
+// a large part of the card time of a compositor frame. The image is marked and read back when the host looks at it.
+static void images_mark_gpu(rn_vk_image *const *im, unsigned n) {
+    for (unsigned i = 0; i < n; i++) { rn_vk_image *r = im[i]->base ? im[i]->base : im[i]; if (!r->hostmem) r->gpudirty = 1; }
+}
+static void image_readback_now(rn_vk *vk, rn_vk_image *r) {
+    VkCommandBuffer cb = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo cba = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = vk->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    if (vk->AllocateCommandBuffers(vk->dev, &cba, &cb) != VK_SUCCESS) return;
+    VkCommandBufferBeginInfo cbb = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    rn_vk_image *one[1] = {r};
+    if (vk->BeginCommandBuffer(cb, &cbb) == VK_SUCCESS) {
+        images_out(vk, cb, one, 1);                                  // clears gpudirty
+        if (vk->EndCommandBuffer(cb) == VK_SUCCESS && vk->CreateFence(vk->dev, &fci, NULL, &fence) == VK_SUCCESS) {
+            VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+            if (vk->QueueSubmit(vk->queue, 1, &si, fence) == VK_SUCCESS) vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, 8000000000ull);
+        }
+    }
+    if (fence) vk->DestroyFence(vk->dev, fence, NULL);
+    vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &cb);
+}
+// Debug aid for a pass capture: reads the image back from the card into a scratch buffer and compares it with the host copy it was uploaded from. 0 when compared (ndiff = bytes that differ,
+// first = offset of the first), 1 when not (a view, an image over host memory, a host copy not uploaded yet, or the card's own newer data).
+// The host copy at the last recorded upload and at its submit (only while a capture ran; NULL otherwise).
+int rn_vk_image_hist(rn_vk_image *im, const uint8_t **rec, const uint8_t **sub, const uint8_t **aft) {
+    *rec = *sub = *aft = NULL;
+    return 1;                                      // pass captures are not kept in this build
+}
+int rn_vk_image_verify(rn_vk *vk, rn_vk_image *im, size_t *ndiff, size_t *first, uint8_t **host, uint8_t **card) {
+    *ndiff = 0; *first = 0; if (host) *host = NULL; if (card) *card = NULL;
+    if (!im || im->base || im->hostmem || !im->stage || !im->img) return 1;
+    int rc = 1;
+    lock_submit(vk);
+    if (!im->dirty && !im->gpudirty && im->initialized) {
+        const size_t bytes = (size_t)im->w * im->h * im->d * im->texel;
+        rn_vk_buffer *tmp = rn_vk_buffer_create(vk, bytes);
+        VkCommandBuffer cb = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE;
+        VkCommandBufferAllocateInfo cba = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = vk->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+        VkCommandBufferBeginInfo cbb = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if (tmp && vk->AllocateCommandBuffers(vk->dev, &cba, &cb) == VK_SUCCESS) {
+            if (vk->BeginCommandBuffer(cb, &cbb) == VK_SUCCESS) {
+                VkBufferImageCopy bc = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, im->layers}, .imageExtent = {im->w, im->h, im->d}};
+                vk->CmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, tmp->buf, 1, &bc);
+                VkMemoryBarrier hb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+                vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, NULL, 0, NULL);
+                if (vk->EndCommandBuffer(cb) == VK_SUCCESS && vk->CreateFence(vk->dev, &fci, NULL, &fence) == VK_SUCCESS) {
+                    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+                    if (vk->QueueSubmit(vk->queue, 1, &si, fence) == VK_SUCCESS && vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, 8000000000ull) == VK_SUCCESS) {
+                        const uint8_t *a = rn_vk_buffer_contents(im->stage), *b = rn_vk_buffer_contents(tmp);
+                        size_t n = 0, f = 0;
+                        for (size_t k = 0; k < bytes; k++) if (a[k] != b[k]) { if (!n) f = k; n++; }
+                        *ndiff = n; *first = f; rc = 0;
+                        if (n && host && card) {        // copies of both, for the caller to look at (and free)
+                            *host = malloc(bytes); *card = malloc(bytes);
+                            if (*host && *card) { memcpy(*host, a, bytes); memcpy(*card, b, bytes); } else { free(*host); free(*card); *host = *card = NULL; }
+                        }
+                    }
+                }
+            }
+            if (fence) vk->DestroyFence(vk->dev, fence, NULL);
+            vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &cb);
+        }
+        if (tmp) rn_vk_buffer_destroy(vk, tmp);
+    }
+    unlock_submit(vk);
+    return rc;
 }
 
 static void mark_deferred_outputs(rn_vk_image *const *im, size_t count) {
@@ -2843,6 +3099,7 @@ static int resolve_fence_wait(rn_vk *vk, const char *path, VkFence fence, uint64
         }
     }
     if (start) rn_profile_emit("fence_wait", path, elapsed, 0, wait, vk->submitted - vk->completed);
+    if (elapsed) __atomic_fetch_add(&rn_vk_fence_ticks, elapsed, __ATOMIC_RELAXED);
     if (wait != VK_SUCCESS) {
         VkResult recovered = wait;
         if (wait != VK_ERROR_DEVICE_LOST) {
@@ -3169,6 +3426,9 @@ rn_vk_render *rn_vk_render_create(rn_vk *vk, const rn_vk_render_desc *d) {
     VkDescriptorSetLayout all[4] = {r->dsl[0], r->dsl[1], r->dsl_empty, r->dsl_in};
     VkPipelineLayoutCreateInfo plci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 4, .pSetLayouts = all};
     if (vk->CreatePipelineLayout(vk->dev, &plci, NULL, &r->pl) != VK_SUCCESS) goto fail;
+    // The pass the pipeline is made for: every attachment is loaded and stored and stays in GENERAL (clears are done by the caller before the pass).
+    VkAttachmentDescription att[9];
+    VkAttachmentReference ref[8];
     VkPipelineColorBlendAttachmentState cba[8];
     unsigned anyColor = 0;
     for (unsigned i = 0; i < r->nt; i++) {
@@ -3228,7 +3488,8 @@ rn_vk_render *rn_vk_render_create(rn_vk *vk, const rn_vk_render_desc *d) {
                                        .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pColorBlendState = &cb, .pDynamicState = &ds, .layout = r->pl,
                                        .pDepthStencilState = r->depthFormat != VK_FORMAT_UNDEFINED ? &zs : NULL,
                                        .renderPass = r->rp, .subpass = 0};
-    if (vk->CreateGraphicsPipelines(vk->dev, vk->pipelineCache, 1, &gp, NULL, &r->pipe) != VK_SUCCESS) goto fail;
+    if (vk->CreateGraphicsPipelines(vk->dev, vk->pcache, 1, &gp, NULL, &r->pipe) != VK_SUCCESS) goto fail;
+    pipecache_note(vk);
     return r;
 fail:
     rn_vk_render_destroy(vk, r);
@@ -4160,6 +4421,26 @@ int rn_vk_render_pass_attachments(rn_vk_render_batch *batch, const rn_vk_target 
                 VK_DEPENDENCY_BY_REGION_BIT, 1, &blend, 0, NULL, 0, NULL);
         }
         prevFeedback = feedback;
+        {   // An execution-only barrier between the draws of one pass. Without it the nine slice draws of a window shadow shape
+            // (one shared vertex buffer, one pipeline) can run with the previous draw's vertex data: the top edge came out as a
+            // stretched copy of the corner (RX 7800 XT, RADV; reproduced offline with tools/rn_replay.c, RN_ONEPASS). Any barrier
+            // fixes it, this is the cheapest tested one. EXPERIMENTAL: the root cause inside the driver is not known, the scope (every
+            // draw of every pass) and the cost are not measured. RN_VK_DRAWSYNC=0 turns it off.
+            static int ds = -1; if (ds < 0) ds = getenv("RN_VK_DRAWSYNC") ? atoi(getenv("RN_VK_DRAWSYNC")) : 1;
+            if (d && ds) vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 0, NULL, 0, NULL, 0, NULL);
+        }
+        {   // A colour barrier before a blended draw that follows other draws of the pass. Vulkan's rasterization order should already order
+            // overlapping blends; on Navi 33 with the Darwin RADV bridge they came out with rectangular corruption without it, and the barrier
+            // removed it (found by darrenintr, offscreen CoreAnimation test, 23 of 1200 frames bad before, 0 after). Here on every
+            // card, because the 7800 XT shows rectangular grey bars in the tab strip of Brave too: UNVERIFIED that it is the same defect.
+            // The root cause in the driver is not known. RN_VK_BLENDSYNC=0 turns it off.
+            static int bs = -1; if (bs < 0) bs = getenv("RN_VK_BLENDSYNC") ? atoi(getenv("RN_VK_BLENDSYNC")) : 1;
+            if (d && bs && dr->pipe->blendEnabled && !(feedback || prevFeedback)) {
+                VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                      .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
+                vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_DEPENDENCY_BY_REGION_BIT, 1, &mb, 0, NULL, 0, NULL);
+            }
+        }
         vk->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, dr->pipe->pipe);
         vk->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, dr->pipe->pl, 0, 2, &sets[3 * d], 0, NULL);
         if (dr->pipe->n_in) {                           // framebuffer fetch: the earlier draws' colour writes at this pixel are made visible to the input attachment read (same-subpass self dependency)
@@ -4214,5 +4495,144 @@ done:
         if (fbOwned && fb) vk->DestroyFramebuffer(vk->dev, fb, NULL);
         render_pool_release(vk, batch->count, &descriptors, 1);
     }
+    return rc;
+}
+
+// Latency of the submit and wait path with no work in the command buffer: what one render pass costs the compositor before the card has done anything. Logs min / average / max over n round trips.
+void rn_vk_latency_probe(rn_vk *vk, unsigned n, double *min_us, double *avg_us, double *max_us) {
+    *min_us = *avg_us = *max_us = 0;
+    VkCommandBuffer cb = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo cba = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = vk->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    if (vk->AllocateCommandBuffers(vk->dev, &cba, &cb) != VK_SUCCESS) return;
+    VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (vk->CreateFence(vk->dev, &fci, NULL, &fence) != VK_SUCCESS) goto out;
+    mach_timebase_info_data_t tb; mach_timebase_info(&tb);
+    double sum = 0, mn = 1e9, mx = 0; unsigned ok = 0;
+    for (unsigned i = 0; i < n; i++) {
+        VkCommandBufferBeginInfo cbb = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        vk->ResetCommandBuffer(cb, 0);
+        if (vk->BeginCommandBuffer(cb, &cbb) != VK_SUCCESS || vk->EndCommandBuffer(cb) != VK_SUCCESS) break;
+        vk->ResetFences(vk->dev, 1, &fence);
+        VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+        const uint64_t t0 = mach_absolute_time();
+        if (vk->QueueSubmit(vk->queue, 1, &si, fence) != VK_SUCCESS) break;
+        if (vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, 2000000000ull) != VK_SUCCESS) break;
+        const double us = (double)(mach_absolute_time() - t0) * tb.numer / tb.denom / 1e3;
+        sum += us; if (us < mn) mn = us; if (us > mx) mx = us; ok++;
+    }
+    if (ok) { *min_us = mn; *avg_us = sum / ok; *max_us = mx; }
+out:
+    if (fence) vk->DestroyFence(vk->dev, fence, NULL);
+    vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &cb);
+}
+
+// Bulk transfer time of a 1920 x 1080 BGRA image between host memory and the card (a copy command, not shader accesses): upload = host staging to the image, download = the image to
+// the host staging. Milliseconds per copy, averaged over n copies; compares with the 3 to 5 ms a compositor pass takes with its surfaces in system memory.
+void rn_vk_bandwidth_probe(rn_vk *vk, int format, unsigned n, double *up_ms, double *down_ms) {
+    *up_ms = *down_ms = 0;
+    rn_vk_image *im = rn_vk_image_create(vk, format, 1920, 1080);
+    if (!im) return;
+    mach_timebase_info_data_t tb; mach_timebase_info(&tb);
+    double up = 0, down = 0;
+    for (unsigned i = 0; i < n; i++) {
+        VkCommandBuffer cb = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE;
+        VkCommandBufferAllocateInfo cba = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = vk->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+        VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if (vk->AllocateCommandBuffers(vk->dev, &cba, &cb) != VK_SUCCESS) break;
+        VkCommandBufferBeginInfo cbb = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        rn_vk_image *one[1] = {im};
+        im->dirty = 1;
+        if (vk->BeginCommandBuffer(cb, &cbb) == VK_SUCCESS) {
+            images_in(vk, cb, one, 1);
+            if (vk->EndCommandBuffer(cb) == VK_SUCCESS && vk->CreateFence(vk->dev, &fci, NULL, &fence) == VK_SUCCESS) {
+                VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+                const uint64_t t0 = mach_absolute_time();
+                if (vk->QueueSubmit(vk->queue, 1, &si, fence) == VK_SUCCESS) vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, 2000000000ull);
+                up += (double)(mach_absolute_time() - t0) * tb.numer / tb.denom / 1e6;
+            }
+        }
+        if (fence) vk->DestroyFence(vk->dev, fence, NULL);
+        vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &cb);
+        im->gpudirty = 1;
+        const uint64_t t1 = mach_absolute_time();
+        image_readback_now(vk, im);
+        down += (double)(mach_absolute_time() - t1) * tb.numer / tb.denom / 1e6;
+    }
+    *up_ms = up / n; *down_ms = down / n;
+    rn_vk_image_destroy(vk, im);
+}
+
+// A symbol of the Vulkan driver library (it is loaded RTLD_LOCAL): the bridge's scanout and present helpers.
+void *rn_vk_symbol(rn_vk *vk, const char *name) { return vk && vk->lib ? dlsym(vk->lib, name) : NULL; }
+
+// Copies the whole of one image to another of the same format and size on the card (both stay in GENERAL layout), submitted and waited for. For a render result in VRAM into the
+// display's own surface: the copy runs at memory speed, with no PCIe traffic when the destination is VRAM. 0 on success.
+static void record_copy(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *src, rn_vk_image *dst) {
+    rn_vk_image *both[2] = {src, dst};
+    images_in(vk, cb, both, 2);
+    VkMemoryBarrier toCopy = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
+                              .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
+    vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &toCopy, 0, NULL, 0, NULL);
+    VkImageCopy rg = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {src->w, src->h, 1}};
+    vk->CmdCopyImage(cb, src->img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+    images_mark_gpu(&dst, 1);                    // the destination's host copy is older than the image now: without the mark a later host access worked on the old pixels and uploaded them again
+    VkMemoryBarrier done_ = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT};
+    vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &done_, 0, NULL, 0, NULL);
+}
+int rn_vk_image_copy(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst) {
+    if (!src || !dst || src->w != dst->w || src->h != dst->h || src->fmt != dst->fmt) return 6;
+    lock_submit(vk);                             // the command pool and the queue are single: also when the caller is not the committing thread
+    g_readback_vk = vk;                          // a copy can be the first thing a process does on the card: the destination must be readable afterwards
+    VkCommandBuffer cb = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE; int rc = 2;
+    VkCommandBufferAllocateInfo cba = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = vk->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    if (vk->AllocateCommandBuffers(vk->dev, &cba, &cb) != VK_SUCCESS) { unlock_submit(vk); return 2; }
+    VkCommandBufferBeginInfo cbb = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    if (vk->BeginCommandBuffer(cb, &cbb) != VK_SUCCESS) goto done;
+    record_copy(vk, cb, src, dst);
+    if (vk->EndCommandBuffer(cb) != VK_SUCCESS) goto done;
+    VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (vk->CreateFence(vk->dev, &fci, NULL, &fence) != VK_SUCCESS) goto done;
+    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+    if (vk->QueueSubmit(vk->queue, 1, &si, fence) != VK_SUCCESS) goto done;
+    rc = vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, 8000000000ull) == VK_SUCCESS ? 0 : 3;
+done:
+    if (fence) vk->DestroyFence(vk->dev, fence, NULL);
+    vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &cb);
+    unlock_submit(vk);
+    return rc;
+}
+
+static void record_copy_region(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *src, rn_vk_image *dst, uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h) {
+    rn_vk_image *both[2] = {src, dst};
+    images_in(vk, cb, both, 2);
+    VkMemoryBarrier toCopy = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
+                              .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
+    vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &toCopy, 0, NULL, 0, NULL);
+    VkImageCopy rg = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffset = {(int32_t)sx, (int32_t)sy, 0}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffset = {(int32_t)dx, (int32_t)dy, 0}, .extent = {w, h, 1}};
+    vk->CmdCopyImage(cb, src->img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+    images_mark_gpu(&dst, 1);
+    VkMemoryBarrier done_ = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT};
+    vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &done_, 0, NULL, 0, NULL);
+}
+// A rectangle of one image into another of the same format on the card (a blit between surfaces): both stay in GENERAL layout. Submitted and waited for; 0 on success.
+int rn_vk_image_copy_region(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst, uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h) {
+    if (!src || !dst || src->fmt != dst->fmt || sx + w > src->w || sy + h > src->h || dx + w > dst->w || dy + h > dst->h) return 6;
+    lock_submit(vk);
+    VkCommandBuffer cb = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE; int rc = 2;
+    VkCommandBufferAllocateInfo cba = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = vk->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    if (vk->AllocateCommandBuffers(vk->dev, &cba, &cb) != VK_SUCCESS) { unlock_submit(vk); return 2; }
+    VkCommandBufferBeginInfo cbb = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    if (vk->BeginCommandBuffer(cb, &cbb) != VK_SUCCESS) goto done;
+    record_copy_region(vk, cb, src, dst, sx, sy, dx, dy, w, h);
+    if (vk->EndCommandBuffer(cb) != VK_SUCCESS) goto done;
+    VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (vk->CreateFence(vk->dev, &fci, NULL, &fence) != VK_SUCCESS) goto done;
+    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+    if (vk->QueueSubmit(vk->queue, 1, &si, fence) != VK_SUCCESS) goto done;
+    rc = vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, 8000000000ull) == VK_SUCCESS ? 0 : 3;
+done:
+    if (fence) vk->DestroyFence(vk->dev, fence, NULL);
+    vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &cb);
+    unlock_submit(vk);
     return rc;
 }

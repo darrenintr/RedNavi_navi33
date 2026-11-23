@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Helemen7 and RedNavi contributors
+
 // A small layer over RADV for the Metal plug-in (docs/M6_METAL_ON_RADV.md). RADV's ICD library is opened directly with dlopen, without the Vulkan loader: the ICD only needs
 // the system libraries and libzstd next to it (@loader_path), and vk_icdGetInstanceProcAddr gives every entry point. Nothing is opened until rn_vk_open(), so a process that only
 // enumerates Metal devices (Dock, Core Animation clients that never encode) does not pay for it or open the kext's user client.
@@ -59,6 +62,7 @@ enum {
     RN_VK_RGBA8_SRGB, RN_VK_BGRA8_SRGB, RN_VK_RGB10A2, RN_VK_BGR10A2, RN_VK_RG16F,
     RN_VK_R16, RN_VK_RG16, RN_VK_RGBA16, RN_VK_A8,
     RN_VK_DEPTH16, RN_VK_DEPTH32, RN_VK_STENCIL8, RN_VK_DEPTH32_STENCIL8,
+    RN_VK_D16 = RN_VK_DEPTH16, RN_VK_D32 = RN_VK_DEPTH32, RN_VK_D32S8 = RN_VK_DEPTH32_STENCIL8,
     RN_VK_X32_STENCIL8,
     RN_VK_R8_SNORM, RN_VK_RG8_SNORM, RN_VK_RGBA8_SNORM,
     RN_VK_R16_SNORM, RN_VK_RG16_SNORM, RN_VK_RGBA16_SNORM,
@@ -139,11 +143,16 @@ rn_vk_image *rn_vk_heap_image_create(rn_vk *vk, rn_vk_heap *heap, uint64_t offse
 rn_vk_image *rn_vk_heap_image_create_swizzle(rn_vk *vk, rn_vk_heap *heap, uint64_t offset, int format,
     uint32_t width, uint32_t height, uint32_t depth, uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type type, const unsigned swizzle[4]);
 uint64_t rn_vk_image_heap_offset(const rn_vk_image *image);
+uint32_t rn_vk_image_levels(const rn_vk_image *image);   // mip count of the image (a view reports its own span)
+uint32_t rn_vk_image_layers(const rn_vk_image *image);   // array layer count (a cube image counts six per cube)
 int rn_vk_image_make_aliasable(rn_vk_image *image);
 void *rn_vk_image_staging(rn_vk_image *img);                        // width * height texels, rows packed (width * texel bytes)
 void *rn_vk_image_subresource(rn_vk_image *img, uint32_t level, uint32_t layer, uint32_t extent[3]);
 void rn_vk_image_defer_readback(rn_vk_image *img, int enabled);
 int rn_vk_image_sync_to_host(rn_vk *vk, rn_vk_image *img);
+rn_vk_image *rn_vk_image_from_host(rn_vk *vk, int format, uint32_t width, uint32_t height, void *ptr, size_t pitch, size_t bytes);   // linear image over page-aligned host memory (an IOSurface's), zero copy; NULL: keep copying
+int rn_vk_image_is_host(rn_vk_image *img);                          // 1: made by rn_vk_image_from_host, no host copy exists, rn_vk_image_staging is the memory itself
+size_t rn_vk_image_row_bytes(rn_vk_image *img);                     // width * texel bytes, except for a zero-copy image over an IOSurface: the surface's row pitch
 void rn_vk_image_host_wrote(rn_vk_image *img);
 void rn_vk_surface_host_wrote_rows(rn_vk_image *img, uint32_t first, uint32_t end);
 // The image's content is also copied to a scanout IOSurface after the frame (WindowServer's intermediate
@@ -233,10 +242,15 @@ typedef struct {
     rn_vk_blend blend[8];                              // per colour attachment; write_mask is Vulkan's (R 1, G 2, B 4, A 8): 15 writes all
     unsigned nvattr; const rn_vk_vattr *vattrs;        // vertex input of [[stage_in]] functions, locations as the shader declares them
     unsigned nvlayout; const rn_vk_vlayout *vlayouts;
+    int depth_format;                                  // RN_VK_D16, D32 or D32S8 when the pass has a depth (and stencil) attachment, else 0; needs VK_EXT_extended_dynamic_state (else ignored)
 } rn_vk_render_desc;
 rn_vk_render *rn_vk_render_create(rn_vk *vk, const rn_vk_render_desc *d);   // NULL: RADV refused it
 void rn_vk_render_destroy(rn_vk *vk, rn_vk_render *r);
 
+// Depth and stencil state of a draw, in Vulkan's numbers (VkCompareOp, VkStencilOp: Metal's MTLCompareFunction and MTLStencilOperation have the same values). All zero: no depth test, no depth
+// write, no stencil test (what Metal does when no depth stencil state is set).
+typedef struct { unsigned fail, pass, depth_fail, cmp; uint32_t read_mask, write_mask, ref; } rn_vk_stencil_face;
+typedef struct { int depth_test, depth_write; unsigned depth_cmp; int stencil_test; rn_vk_stencil_face front, back; } rn_vk_ds;
 typedef struct { rn_vk_image *image; int clear; float color[4]; int discard; rn_vk_image *resolve; } rn_vk_target;
 typedef struct { rn_vk_image *image; int clear_depth, clear_stencil; float depth; uint32_t stencil; int discard; } rn_vk_depth_target;
 #define RN_VK_MAX_VERTEX_BINDINGS 32
@@ -250,6 +264,7 @@ typedef struct {
     int has_blend_color; float blend_color[4];
     int barrier_before;
     float depth_bias[3];                               // constant, slope, clamp
+    rn_vk_ds ds;                                       // used when the pipeline and the pass have a depth attachment (upstream)
     rn_vk_buffer *index_buffer; uint64_t index_offset; int index32; int32_t base_vertex;   // indexed draw: vertex_count is the index count
     uint32_t stencil_ref[2];
     rn_vk_buffer *indirect_buffer;
@@ -296,6 +311,15 @@ void rn_vk_set_hang_reporter(rn_vk_hang_reporter reporter, void *ctx);
 int rn_vk_device_failed(rn_vk *vk);
 int rn_vk_device_quarantined(rn_vk *vk);
 int rn_vk_render_batch_finish(rn_vk_render_batch *batch);
+// Debug aid for a pass capture: while rn_vk_snap_on is set, a render pass into a window-sized BGRA8 target copies the target after some of its draws (the first six, every 16th, the last) and
+// hands the pixels to rn_vk_snap_hook once the batch has run. It shows which draw of a pass changes a given region.
+extern int rn_vk_snap_on, rn_vk_snap_small; extern unsigned rn_vk_snap_seq;
+extern void (*rn_vk_snap_hook)(unsigned seq, unsigned draw, uint32_t w, uint32_t h, const uint8_t *bgra);
+int rn_vk_image_hist(rn_vk_image *img, const uint8_t **rec, const uint8_t **sub, const uint8_t **aft);   // aft: the card's copy right after the upload, or NULL
+int rn_vk_image_verify(rn_vk *vk, rn_vk_image *im, size_t *ndiff, size_t *first, uint8_t **host, uint8_t **card);   // pass-capture aid: the image read back from the card against its host copy (0 = compared)
+void *rn_vk_symbol(rn_vk *vk, const char *name);   // dlsym in the Vulkan driver library
+int rn_vk_image_copy(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst);   // whole image to an image of the same size and format on the card, waited for
+int rn_vk_image_copy_region(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst, uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h);
 int rn_vk_resource_barrier(rn_vk *vk);
 
 // The test of tools/mtl_init_harness: the compute shader of mesa-bridge/test/vk_dispatch.comp (v[i] = i * 3 + 7, 64 invocations per group). Prints to stderr, returns 0 when every value is right.

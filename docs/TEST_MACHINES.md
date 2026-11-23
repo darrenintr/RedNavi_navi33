@@ -23,6 +23,10 @@
 
 macOS (Sequoia 15.8.2) is booted on this machine through OpenCore. The RX 7600 **is** the display, so a panic that takes the card down takes the picture with it: keep SSH (Remote Login) enabled and a USB copy of the EFI without the kexts. (The older Navi 32 notes of this file were written on a machine where the UHD 630 drove the screen and the RX 7800 XT was free.) The machine boots macOS first and auto-mounts the EFI, so kext updates and logs can be handled remotely. Boot-args: `-v debug=0x100 keepsyms=1` plus the `rednavi_*` ones (for acceleration also `rednavi_mes_step=5 rednavi_mes_clean=1 rednavi_gc_init=1 rednavi_gc_awake=1 rednavi_mmhub=1 rednavi_gfx_queue=1`) (no `-wegnoegpu`); OpenCore file logging is on. With `-wegnoigpu` the card is the only display: if the monitor is off at boot the machine does not come up on the network, so keep it on during tests. The internal EFI auto-mounts at `/Volumes/EFI` when booted from the internal disk, but its disk number moves when USB sticks are plugged in (`disk0s1` with none, `disk3s1` with the Linux and emergency sticks in). Before writing to it, identify it by what it is, not by its number: `diskutil info /Volumes/EFI` must say `Device Location: Internal` and `EFI/OC/config.plist` must carry the `rednavi_*` boot-args. The EFI of the stick is external; the EFI of the other internal disk (Windows) has no `EFI` folder. A kext that fails to link or load freezes the boot on the test screen: boot the stick, fix the internal EFI over SSH, reboot.
 
+## Monitor connection
+
+The monitor must be on a DisplayPort input, on the connector the board row names (`docs/ADDING_A_GPU.md`). With a passive DisplayPort to HDMI cable the screen stays black before the splash (2026-11-10, this machine): the DPCD read over AUX gets no answer, so there is no EDID and no link training. Such a cable needs the connector driven as TMDS (DP++ dual mode), which the driver does not do. SSH still works in that state.
+
 ## To collect before running anything on macOS
 
 - [x] Above 4G Decoding / Resizable BAR state in the BIOS: Resizable BAR ON. VRAM is 8 GB on the RX 7600 (16 GB on the RX 7800 XT of the older notes).
@@ -57,3 +61,55 @@ What was tried before, and why it is not the fix:
 | a user-level disable (`SLSConfigureDisplayEnabled`) or a mirror at login | not done: it hides the display, it does not stop it from existing |
 
 `rednavi_kill_boot_fb` (mode 4 by default, `=0` to keep) stays in `RedNaviFB` as a fallback for a machine where the match category does not work. To undo the category change in an installed EFI: put back `Info.plist` (`IOProbeScore` 1000, no `IOMatchCategory`); on the desktop the old file is `EFI/OC/Info.plist.RedNavi.pre-category`. `rednavi_keep_boot_fb` is read by nothing.
+
+## RX 7600 evidence machine (Linux only)
+
+| Item | Value |
+|---|---|
+| Board | GIGABYTE A620M S2H |
+| CPU | AMD Ryzen 5 7500F |
+| RAM | 32 GB DDR5 |
+| Target GPU | PowerColor Radeon RX 7600, Navi 33, 1002:7480, subsystem 148C:2421, rev CF |
+| OS | CachyOS Linux, x86_64 |
+| Kernel | 7.3.1-1-cachyos |
+| Role | Linux read-only IP Discovery and DRM_AMDGPU_INFO evidence only; no RedNavi macOS run has been performed on this machine |
+
+This machine is the contributor's hardware for the Navi 33 evidence under docs/logs/navi33/rx7600-frame121/. The monitor is connected over DisplayPort. No macOS probe, firmware bring-up, register writes or GPU queue submission is claimed for this machine.
+
+## RX 7600 macOS machine (Mac Pro SMBIOS)
+
+| Item | Value |
+|---|---|
+| Machine | Reports a Mac Pro SMBIOS; the real board, CPU and macOS version are not reported yet |
+| Target GPU | AMD Radeon RX 7600, Navi 33, `1002:7480`, subsystem `1458:242B` (Gigabyte), rev `CF`, PCI node `GFX0` at 3:0:0 |
+| PCIe | Link status 0x1084 read from the node: 16 GT/s (Gen 4), x8. BAR0 (VRAM aperture) is 256 MB at 0x4000000000: the card is not using a resizable BAR under macOS |
+| Display | HKM 27" 1920x1080 at 165 Hz over HDMI (as reported). The tester uses the Intel UHD 770 iGPU for display, so the screen does not depend on the RX 7600 |
+| BIOS | Above 4G Decoding enabled, Re-Size BAR disabled (as reported), which matches the 256 MB BAR0 |
+| Role | Contributor hardware for the first macOS run on Navi 33, under `docs/logs/navi33/rx7600-macos/`. Read-only probe only: no boot-arg set, no firmware bring-up, no register writes, no GPU queue submission is claimed. |
+
+Result (2026-11-16): `RedNavi.kext` loaded and matched, `asic` property Navi 33 / AMD Radeon RX 7600, and the IP discovery table read on macOS agrees with the Linux capture of the same board in all 39 blocks (`tools/compare_discovery.py`: SAME). The VBIOS property of the original `ioreg` output is left out of the committed log.
+
+## Ryzen AI Max+ 395 / Radeon 8060S test machine
+
+| Item | Value |
+|---|---|
+| Board | ASUS ROG Flow Z13 2025 (GZ302EA-DRU161W) |
+| CPU | AMD Ryzen AI Max+ 395 (16 cores, 32 threads, Zen 5) |
+| RAM | 128 GB LPDDR5X UMA @ 8000 MHz (256-bit bus, 256 GB/s) |
+| Target GPU | AMD Radeon 8060S Graphics (Strix Halo APU, GFX1151 / RDNA 3.5), `1002:1586`, subsystem `1043:1FB3`, rev `C1` |
+| Display | TL134ADXP03 (2560x1600 @ 60 Hz eDP internal panel, 16:10) |
+| OS | macOS Sequoia 15.8.2 (24H232), x86_64 |
+| Role | Contributor hardware for the Strix Halo RDNA 3.5 evidence under `docs/logs/strix-halo/flow-z13-naessah/`. Read-only IP Discovery capture only. No firmware bring-up, register writes or GPU queue submission is claimed for this capture. |
+
+## RX 7700 XT evidence machine (Linux only)
+
+| Item | Value |
+|---|---|
+| Target GPU | Gigabyte Radeon RX 7700 XT 12GB, Navi 32, `1002:747E`, subsystem `1458:2414`, rev `FF` (from `lspci` in `system.txt`, `ip_discovery.txt` header, and `amdgpu_dmesg.txt`), 54 active CUs (from `SE 3, SH per SE 2, CU per SH 10, active_cu_number 54` in `amdgpu_dmesg.txt` and `DEV_INFO` `0x36` in `amdgpu_info_raw.txt`), 12272M VRAM, 16384M BAR |
+| Displays | `DP-1` (3840x2160 @ 144 Hz -> `SYMCLKA` / `DIG0`, non-stock: booted with `drm.edid_firmware=DP-1:edid/custom_edid.bin amdgpu.dcfeaturemask=0x10`), `DP-2` (2560x1440 @ 144 Hz -> `SYMCLKB` / `DIG1`) |
+| Link | PCIe 4.0 x16 (bus 3, device 0, function 0) |
+| OS | Ubuntu 24.04.5 LTS, x86_64 |
+| Kernel | 7.0.0-43-generic |
+| Role | Linux read-only IP Discovery, DCN pipe and DRM_AMDGPU_INFO evidence only; no RedNavi macOS run has been performed on this machine |
+
+This machine is the contributor's hardware for the Navi 32 RX 7700 XT evidence under `docs/logs/navi32/rx7700xt-gigabyte/` (see `docs/logs/navi32/rx7700xt-gigabyte/README.md` for generation commands and privacy redactions). Both monitors are connected over DisplayPort. **Note:** the kernel command line in `amdgpu_dmesg.txt` includes `drm.edid_firmware=DP-1:edid/custom_edid.bin amdgpu.dcfeaturemask=0x10`, so the `DP-1` modes and pipe state may not be those of a stock boot and should not be used as default reference data. No macOS probe, firmware bring-up, register writes or GPU queue submission is claimed for this capture.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Helemen7 and RedNavi contributors
+
 // RedNaviAccel2: second attempt at the M6 accelerator (docs/M6_ACCELERATOR_STUDY.md). RedNaviAccel answers the device client call by call and gets nowhere; this kext
 // instead lets the family run: it subclasses IOGraphicsAccelerator2 and does NOT override start(), stop(), free(), requestProbe(), message() or newUserClient(), so the
 // family's own code runs them (the slot table says it implements all six). What the family needs from the subclass are its 17 pure virtuals; this file implements them.
@@ -45,6 +48,9 @@ static IOService *gProbe;   // the probe of the card, where the geometry of the 
 class RedNaviAccel2;
 static class RedNaviDisplayMachine *gMachine;   // the display machine the family was given, for the power-on notification
 static IOFramebuffer *gFb;    // the framebuffer createDisplayPipe was given, retained, for found_framebuffer
+static IOLock *gUpLock;
+static bool gStarted, gUpDone, gRegistered;   // start() finished / the bring-up was scheduled
+static void rnMaybeBringUp();
 static IOService *gSelf;     // the accelerator, retained, for the delayed registerService()       // the PCI device, set in probe(); it outlives every object of this kext
 
 // Alignment with the reference driver, switchable without reinstalling: boot-arg rednavi_accel2_exp=<bit mask>. Bit 0: the first megabyte of every GPU address space is reserved (the
@@ -63,7 +69,12 @@ static void rnNote(const char *fmt, ...) {
     char line[220];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(line, sizeof(line), fmt, ap);
+    int n = 0;
+    uint64_t now, ns;
+    clock_get_uptime(&now);
+    absolutetime_to_nanoseconds(now, &ns);
+    n = snprintf(line, sizeof(line), "[%llu.%03llu] ", ns / 1000000000ULL, (ns / 1000000ULL) % 1000);   // seconds since boot, to order the log against WindowServer's start
+    vsnprintf(line + n, sizeof(line) - n, fmt, ap);
     va_end(ap);
     IOLog("RedNaviAccel2: %s\n", line);
     if (!gLog || !gLogLock || !gProv) return;
@@ -843,6 +854,16 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
     }
     if (!surfP) return 0;                                   // nothing to show on plane 0 (or a resource source, not handled yet)
     IOSurface *surf = static_cast<IOSurface *>(surfP);
+    IOService *prov = gFb ? gFb->getProvider() : nullptr;
+    {   // The Metal plug-in renders CoreDisplay's passes on the card and copies each finished frame into the scanout itself (RN_PRESENT_FRAME_DONE): then the surface is not read here.
+        static const OSSymbol *framesSym;
+        if (!framesSym) framesSym = OSSymbol::withCString("rednavi-gpu-frames");
+        uint32_t direct = 0;
+        if (prov && framesSym && prov->callPlatformFunction(framesSym, true, &direct, nullptr, nullptr, nullptr) == kIOReturnSuccess && direct) {
+            if (say) rnNote("  the plug-in puts the frames into the scanout itself: not copied");
+            return 0;
+        }
+    }
     uint64_t phys = 0, pitch = 0, height = 0, width = 0;
     if (!geometryNumber("fb-scanout-phys", &phys) || !geometryNumber("fb-pitch", &pitch) || !geometryNumber("fb-height", &height) || !geometryNumber("fb-width", &width)) return 0;
     uint32_t sw = surf->getWidth(), sh = surf->getHeight(), sp = surf->getBytesPerRow(), fmt = surf->getPixelFormat();
@@ -954,6 +975,9 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
     return 0;
 }
 
+// Client type that opens the probe's compute connection through this accelerator; the plug-in's bridge (mesa-bridge/src/ac_apple_iokit.c) uses the same number.
+static const UInt32 kRNComputeClientType = 0x524e4301;
+
 class RedNaviAccel2 : public IOGraphicsAccelerator2 {
     OSDeclareDefaultStructors(RedNaviAccel2)
     void *allocByName(const char *hook, const char *cls);
@@ -1030,8 +1054,38 @@ IOService *RedNaviAccel2::probe(IOService *provider, SInt32 *score) {
     uint32_t arg = 0;
     if (!PE_parse_boot_argn("rednavi_accel2", &arg, sizeof(arg)) || arg == 0) return nullptr;
     gStage = arg;
+    // A card with no display here (no rednavi_fb=1) is attached only after the probe has brought it up and registered. On the RX 7600 (2026-11-22) this kext being attached
+    // during the bring-up was enough to break the probe's graphics ring (gfx-test ok 0, MES graphics queue at step 4); the same boot with this kext loaded but its probe
+    // refused gave ok 1 and step 7, and the wait in start() did not help. Until the probe is registered this refuses, and a thread call re-runs the matching of the PCI device
+    // once it is. A card that drives the display keeps the early attach: WindowServer decides in its first seconds whether Metal can composite.
+    uint32_t fb = 0;
+    PE_parse_boot_argn("rednavi_fb", &fb, sizeof(fb));
+    if (!fb && provider) {
+        OSDictionary *match = IOService::serviceMatching("RedNaviProbe");
+        IOService *probeSvc = match ? IOService::copyMatchingService(match) : nullptr;
+        if (match) match->release();
+        if (!probeSvc) {
+            static thread_call_t rematch;
+            if (!rematch) {
+                provider->retain();
+                rematch = thread_call_allocate([](thread_call_param_t p, thread_call_param_t) {
+                    IOService *pci = static_cast<IOService *>(p);
+                    OSDictionary *m = IOService::serviceMatching("RedNaviProbe");
+                    IOService *svc = m ? IOService::waitForMatchingService(m, 900ULL * 1000000000ULL) : nullptr;
+                    if (m) m->release();
+                    if (svc) { svc->release(); pci->registerService(); }      // matching runs again on the PCI device, and this probe() now accepts
+                    pci->release();
+                }, provider);
+                if (rematch) thread_call_enter(rematch);
+                else provider->release();
+            }
+            return nullptr;
+        }
+        probeSvc->release();
+    }
     if (!gLogLock) gLogLock = IOLockAlloc();
     if (!gXferLock) gXferLock = IOLockAlloc();
+    if (!gUpLock) gUpLock = IOLockAlloc();
     if (!gLog) gLog = OSArray::withCapacity(256);
     gProv = provider;
     rnNote("probe on %s, stage %u", provider ? provider->getName() : "?", gStage);
@@ -1073,6 +1127,11 @@ static uint32_t rnReadVramMB() {
 // IOAccelDisplayPipeCapabilities and AccelCaps. The reference driver publishes them only after the heads are registered and the transactions can be served; start() used to do it, before
 // any pipe existed (bit 5 of rednavi_accel2_exp moves it to the end of the display bring-up).
 static void rnPublishCaps(IOService *a) {
+    // A card that drives no display here (no boot-arg rednavi_fb=1: the tester's display is on another GPU) must not say it has a display pipe: WindowServer opens one for every
+    // accelerator that does, and there is no framebuffer, scanout or timing behind it on such a card (the first run on a Navi 33 froze when the desktop appeared).
+    uint32_t fbArg = 0;
+    PE_parse_boot_argn("rednavi_fb", &fbArg, sizeof(fbArg));
+    if (fbArg != 1) { rnNote("no rednavi_fb=1: no display pipe capabilities published (headless card)"); return; }
     OSDictionary *caps = OSDictionary::withCapacity(2);
     if (caps) {
         caps->setObject("DisplayPipeSupported", kOSBooleanTrue);
@@ -1097,49 +1156,20 @@ static void rnPublishCaps(IOService *a) {
     }
 }
 
-// The family's start() builds everything but does not register the service (the node stayed !registered and Metal saw no device), which the Intel subclass presumably does
-// after it; stage 3 and up do it here.
-bool RedNaviAccel2::start(IOService *provider) {
-    // The probe kext brings the card up inside its own start() and registers its service at the very end; the family's start can run on
-    // another thread while the probe is still working on the card. Wait for the probe to finish so the family never starts on a card that
-    // is still being brought up (upstream 4cfdb4c; on the RX 7600 it changed nothing, the wait stays as safe ordering).
-    // Boot-arg rednavi_accel2_wait=0 skips it.
-    uint32_t waitProbe = 1;
-    PE_parse_boot_argn("rednavi_accel2_wait", &waitProbe, sizeof(waitProbe));
-    if (waitProbe) {
-        OSDictionary *match = IOService::serviceMatching("RedNaviProbe");
-        IOService *probeSvc = match ? IOService::waitForMatchingService(match, 600ULL * 1000000000ULL) : nullptr;   // bounded so a missing probe does not block for ever
-        if (match) match->release();
-        rnNote("waited for the probe: %s", probeSvc ? "registered" : "not found within 600 s");
-        if (probeSvc) probeSvc->release();
-    }
-    bool ok = IOGraphicsAccelerator2::start(provider);
-    rnNote("family start -> %s", ok ? "true" : "false");
-    if (!ok || gStage < 3) return ok;
-    // What the Intel accelerator publishes and the family leaves to the subclass (docs/M6_ACCELERATOR_STUDY.md, section 3): WindowServer looks for the display pipe of each
-    // framebuffer through these ("Unable to find display pipe for IOFB service" otherwise, and the display has no Metal composite destination). Boot-arg rednavi_accel2_pipe=0 leaves them out.
-    uint32_t pipe = 1;
-    PE_parse_boot_argn("rednavi_accel2_pipe", &pipe, sizeof(pipe));
-    if (pipe && !(accelExp() & 32)) rnPublishCaps(this);
-    // Boot-arg rednavi_accel2_delay=<seconds>: register later, so that a panic after the registration comes when SSH is up and tools/accel2_watch.sh can follow the log
-    // (a panic loses the property; registration at once crashed 17 s into the boot, before SSH answers).
-    uint32_t delay = 0;
-    PE_parse_boot_argn("rednavi_accel2_delay", &delay, sizeof(delay));
-    if (!delay) { registerService(); rnNote("registerService called"); return ok; }
-    static thread_call_t call;
-    gSelf = this;
-    retain();
-    call = thread_call_allocate([](thread_call_param_t, thread_call_param_t) {
-        rnNote("registerService after the delay");
+// The display bring-up, in a thread: not in start() or createDisplayPipe, which hold the family's locks while they run.
+static void rnBringUp(thread_call_param_t, thread_call_param_t) {
+        rnNote("display bring-up");
         attachGraphicsControl();
-        gSelf->registerService();
-        rnNote("registerService returned");
+        if (!gRegistered) { gSelf->registerService(); gRegistered = true; rnNote("registerService returned"); }
         // The family made the display pipe when the framebuffer appeared (createDisplayPipe in the log) but the pipe is inactive ("isFramebufferActive" false) while the framebuffer
         // has not told the display machine it is powered on, and WindowServer's request for the pipe (client type 4) is refused until it is. RedNaviFB stays at power state 0
         // (no MaxPowerState in its IOPowerManagement: it never registers a power driver), so the notification is made here (rednavi_accel2_pipe=0 skips it).
         uint32_t pipe = 1;
         PE_parse_boot_argn("rednavi_accel2_pipe", &pipe, sizeof(pipe));
-        if (pipe && gMachine) {
+        // No framebuffer, no display pipe: every call below that reads the pipe (isFramebufferActive, getDisplayPipe(0)->...) dereferences null on a card that drives no display. The first
+        // Navi 33 run panicked here, IOAccelDisplayPipe::isActive with this = 0 (2026-11-20, CR2 0x298).
+        if (!gFb) rnNote("no framebuffer: display bring-up skipped (headless card)");
+        if (pipe && gMachine && gFb) {
             RedNaviAccel2 *self = static_cast<RedNaviAccel2 *>(gSelf);
             // The pipe of the display: the family makes it when the framebuffer of the card is opened. With no pipe
             // the family answers the questions about the head with a null pointer (the panic of 2026-11-15 22:02:
@@ -1216,11 +1246,74 @@ bool RedNaviAccel2::start(IOService *provider) {
             gSelf->setProperty("rednavi-accel2-display-test-requested", kOSBooleanTrue);
             rnNote("display experiment requested (rednavi_accel2_force_ready); readiness waits for a copied frame");
         }
-    }, nullptr);
+}
+
+static bool rnHeadless() {
+    uint32_t fbArg = 0;
+    PE_parse_boot_argn("rednavi_fb", &fbArg, sizeof(fbArg));
+    return fbArg != 1;
+}
+
+// Starts the bring-up once, when the accelerator has started and the framebuffer has a display pipe (or there is no framebuffer to wait for).
+static void rnMaybeBringUp() {
+    if (!gUpLock) return;
+    IOLockLock(gUpLock);
+    bool go = gStarted && !gUpDone && (gFb || rnHeadless());
+    if (go) gUpDone = true;
+    IOLockUnlock(gUpLock);
+    if (!go) return;
+    uint32_t delay = 0;
+    PE_parse_boot_argn("rednavi_accel2_delay", &delay, sizeof(delay));
+    thread_call_t call = thread_call_allocate(rnBringUp, nullptr);
+    if (!call) { rnNote("no thread call for the bring-up"); return; }
+    // 1 ms when no delay is asked: only to leave createDisplayPipe, which is still returning to the family when it calls this.
     uint64_t deadline;
-    clock_interval_to_deadline(delay, NSEC_PER_SEC, &deadline);
+    if (delay) clock_interval_to_deadline(delay, NSEC_PER_SEC, &deadline);
+    else clock_interval_to_deadline(1, NSEC_PER_MSEC, &deadline);
     thread_call_enter_delayed(call, deadline);
-    rnNote("registerService in %u s", delay);
+    rnNote("bring-up in %u ms", delay ? delay * 1000 : 1);
+}
+
+// The family's start() builds everything but does not register the service (the node stayed !registered and Metal saw no device), which the Intel subclass presumably does
+// after it; stage 3 and up do it here.
+bool RedNaviAccel2::start(IOService *provider) {
+    // The probe kext brings the card up inside its own start() (PSP, SMU, GC, the queues) and registers its service at the very end. On the RX 7600 (2026-11-21), with this kext
+    // installed, the probe's graphics ring was never executed (gfx-test ok 0, its scratch register never written, the MES graphics queue at step 4, so RADV saw no graphics queue);
+    // on the same machine without this kext the same boot gave ok 1 and the queue at step 7. The family's start runs on another thread while the probe is still working on the
+    // card. Waiting for the probe to finish (kext 0.0.3) did not change it: the next boot with the wait (the log shows it waited) gave ok 0 again, so this kext's start is not the cause.
+    // So the wait is off by default: the accelerator starts and registers at once, and WindowServer (which starts a few seconds into the boot and decides once whether Metal can composite)
+    // finds it. The compute connection waits for the probe instead (newUserClient). Boot-arg rednavi_accel2_wait=1 brings the old wait back.
+    uint32_t waitProbe = 0;
+    PE_parse_boot_argn("rednavi_accel2_wait", &waitProbe, sizeof(waitProbe));
+    if (waitProbe) {
+        OSDictionary *match = IOService::serviceMatching("RedNaviProbe");
+        IOService *probeSvc = match ? IOService::waitForMatchingService(match, 600ULL * 1000000000ULL) : nullptr;   // the 7800 XT bring-up takes minutes; bounded so a missing probe does not block for ever
+        if (match) match->release();
+        rnNote("waited for the probe: %s", probeSvc ? "registered" : "not found within 600 s");
+        if (probeSvc) probeSvc->release();
+    }
+    bool ok = IOGraphicsAccelerator2::start(provider);
+    rnNote("family start -> %s", ok ? "true" : "false");
+    if (!ok || gStage < 3) return ok;
+    // What the Intel accelerator publishes and the family leaves to the subclass (docs/M6_ACCELERATOR_STUDY.md, section 3): WindowServer looks for the display pipe of each
+    // framebuffer through these ("Unable to find display pipe for IOFB service" otherwise, and the display has no Metal composite destination). Boot-arg rednavi_accel2_pipe=0 leaves them out.
+    uint32_t pipe = 1;
+    PE_parse_boot_argn("rednavi_accel2_pipe", &pipe, sizeof(pipe));
+    if (pipe && !(accelExp() & 32)) rnPublishCaps(this);
+    // The display bring-up (registerService and the display machine's notifications) runs as soon as both halves exist: this start() and the framebuffer's display pipe
+    // (createDisplayPipe), so the accelerator is registered the moment the card and its display are ready and WindowServer, which decides once whether Metal can composite, finds it.
+    // A card with no display here (no rednavi_fb=1) has no framebuffer to wait for. Boot-arg rednavi_accel2_delay=<seconds> still adds a fixed wait (debugging: a panic after the
+    // registration then comes when SSH is up).
+    gSelf = this;
+    retain();
+    // Registered now, not after the display bring-up: the Metal plug-in and WindowServer need the accelerator to exist from the first seconds of the boot. Nothing it serves needs the
+    // display machine until a framebuffer appears, and the compute connection waits for the probe.
+    uint32_t delayArg = 0;
+    PE_parse_boot_argn("rednavi_accel2_delay", &delayArg, sizeof(delayArg));
+    if (!delayArg) { registerService(); gRegistered = true; rnNote("registerService called"); }
+    gStarted = true;
+    rnNote("started");
+    rnMaybeBringUp();
     return ok;
 }
 
@@ -1241,6 +1334,42 @@ IOReturn RedNaviAccel2::newUserClient(task_t owningTask, void *securityID, UInt3
         return probe->callPlatformFunction("rednavi-open-bridge-client", false, &req, nullptr, nullptr, nullptr);
     }
     IOReturn r;
+    if (type == kRNComputeClientType && handler) {
+        // The compute connection of the Metal plug-in and RADV, made by the probe. The probe's own class (IOAccelRedNaviClient) is not one a sandboxed process may open: the system
+        // graphics sandbox profile allows iokit-open-user-client for IOAccelerator services (iokit-connection "IOAccelerator"), and this service is one. So the plug-in opens this
+        // service with this type and the probe hands back its client. The probe still decides who may have one (administrator, or rednavi_uc_anyone=1).
+        // The probe is another client of the same PCI device. Found by walking the device's clients: only calls that the probe kext already links are used here (an unresolved
+        // symbol in this kext freezes the boot), so no serviceMatching or copyMatchingService.
+        // The accelerator registers before the probe has finished the card, and WindowServer opens this at the start of the boot: wait for the probe (bounded).
+        if (OSDictionary *match = IOService::serviceMatching("RedNaviProbe")) {
+            IOService *ready = IOService::waitForMatchingService(match, 120ULL * 1000000000ULL);
+            match->release();
+            if (ready) ready->release();
+        }
+        IOService *probe = nullptr;
+        OSIterator *it = gProv ? gProv->getClientIterator() : nullptr;
+        if (it) {
+            while (OSObject *o = it->getNextObject()) {
+                IOService *c = OSDynamicCast(IOService, o);
+                if (c && !strcmp(c->getMetaClass()->getClassName(), "RedNaviProbe")) { probe = c; probe->retain(); break; }
+            }
+            it->release();
+        }
+        r = kIOReturnNotReady;
+        if (probe) {
+            r = probe->newUserClient(owningTask, securityID, 0, handler);
+            // The sandbox decides on the client object: iokit-connection "IOAccelerator" matches a user client whose provider is an IOAccelerator, and the probe is not one (the denial was
+            // "iokit-open-user-client IOAccelRedNaviClient" even with the connection opened on this service). Attached to this accelerator as well it was still denied (the provider is
+            // the first parent), so the client moves here: this accelerator becomes its only provider. The client keeps its own pointer to the probe (gpuOwner), set in its start().
+            if (r == kIOReturnSuccess && *handler) {
+                (*handler)->attach(this);
+                (*handler)->detach(probe);
+            }
+            probe->release();
+        }
+        rnNote("compute client for task %p -> 0x%x", (void *)owningTask, (unsigned)r);
+        return r;
+    }
     if (type == 4 && gStage >= 3 && handler) {
         // Client type 4 is the display pipe. The family's newUserClient has no case for it (the dtrace of 2026-11-06: it counts the process's clients and answers kIOReturnUnsupported), so the
         // accelerator's own subclass makes it, as the Intel and AMD ones do: an IOAccelDisplayPipeUserClient2, init, attach, start. WindowServer then selects the pipe with its
@@ -1368,6 +1497,7 @@ void *RedNaviAccel2::createDisplayPipe(IOFramebuffer *fb, unsigned int index) {
         if (held && held != r) rnNote("the pipe the machine holds is not the one made here");
         if (held) { held->retain(); rnNote("the pipe %p is held by the kext", (void *)held); }
     }
+    if (r) rnMaybeBringUp();
     // Measurement: where, in the pipe object (792 bytes for IOAccelDisplayPipe, 896 for the legacy one), the family keeps the framebuffer, the display machine and the accelerator.
     if (r) {
         const uint64_t *w = static_cast<const uint64_t *>(r);

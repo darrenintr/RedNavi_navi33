@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Helemen7 and RedNavi contributors
+
 // RedNaviFB: IOFramebuffer on top of the DCN scanout the probe brings up.
 //
 // The display hardware is lit by RedNaviProbe (linear XRGB8888). This class tells WindowServer where the surface
@@ -62,6 +65,7 @@ class AMDRedNaviFB : public IOFramebuffer {
     // Diagnostics, published as the fb-diag property: what WindowServer asks and whether the surface changes.
     IOTimerEventSource *diagTimer {nullptr};
     IOTimerEventSource *vblTimer {nullptr};                          // the vertical blank as a timer at the display rate while registrations exist (bit 4); every procedure of the snapshot is called, whatever its state
+    volatile uint64_t vblLast {0}, vblPeriod {0};                    // the last tick and the period, as getVBLTime reports them (WindowServer's display link paces on them)
     uint64_t vblDeadline {0};
     uint32_t vblTicks {0};
     uint32_t vblHardwareSamples {0};
@@ -87,6 +91,7 @@ class AMDRedNaviFB : public IOFramebuffer {
             nanoseconds_to_absolutetime(2000000ull, &correction);
         }
         vblDeadline = rn_dcn_scanout::nextVBlankDeadline(now, vblDeadline, period, delay, correction);
+        if (vblDeadline && period) { vblLast = vblDeadline - period; vblPeriod = period; }
         vblTimer->wakeAtTime(vblDeadline);
     }
     IOMemoryMap *diagMap {nullptr};
@@ -371,10 +376,14 @@ public:
     void record(uint32_t kind, uint32_t sel, IOReturn r, uint64_t value) {
         AttrRec *e = nullptr;
         for (uint32_t i = 0; i < attrTableN; i++) if (attrTable[i].kind == kind && attrTable[i].sel == sel) { e = &attrTable[i]; break; }
-        if (!e && attrTableN < 48) { e = &attrTable[attrTableN++]; e->kind = kind; e->sel = sel; }
-        if (!e) return;
-        e->result = static_cast<int32_t>(r); e->count++; e->value = value;
-        OSData *d = OSData::withBytes(attrTable, sizeof(AttrRec) * attrTableN);
+        if (!e) {   // the slot is reserved atomically: two threads that both saw 47 entries must not both take the 48th
+            SInt32 slot = OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&attrTableN));
+            if (slot >= 48) { OSDecrementAtomic(reinterpret_cast<volatile SInt32 *>(&attrTableN)); return; }
+            e = &attrTable[slot]; e->kind = kind; e->sel = sel;
+        }
+        e->result = static_cast<int32_t>(r); OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&e->count)); e->value = value;
+        uint32_t n = attrTableN > 48 ? 48 : attrTableN;
+        OSData *d = OSData::withBytes(attrTable, sizeof(AttrRec) * n);
         if (d) { setProperty("attr-table", d); d->release(); }
     }
 
@@ -685,6 +694,12 @@ public:
         if (!handle) return kIOReturnNoResources;
         if (interruptRef) *interruptRef = handle;
         return kIOReturnSuccess;
+    }
+    // The family's own answer comes from state its vertical blank handler keeps; this driver calls the registered procedure from a timer, so report the timer's own tick and period.
+    void getVBLTime(AbsoluteTime *time, AbsoluteTime *delta) APPLE_KEXT_OVERRIDE {
+        if (!(fbExp() & 16) || !vblLast) { IOFramebuffer::getVBLTime(time, delta); return; }
+        if (time) AbsoluteTime_to_scalar(time) = vblLast;
+        if (delta) AbsoluteTime_to_scalar(delta) = vblPeriod;
     }
     IOReturn unregisterInterrupt(void *interruptRef) APPLE_KEXT_OVERRIDE {
         if (!(fbExp() & 16)) return IOFramebuffer::unregisterInterrupt(interruptRef);
