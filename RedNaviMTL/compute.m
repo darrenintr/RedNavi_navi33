@@ -118,6 +118,12 @@ static BOOL rn_gate(void) {
             }
         }
         if (getenv("RN_METAL_COMPUTE") != NULL) { on = YES; return; }
+        // Bundle-local allowlist is readable even inside Chrome's GPU sandbox (gpu.sb), which denies both
+        // /Users/Shared/rednavi-on and sysctlbyname("kern.bootargs").
+        if (rn_gate_name_in_file("/Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/allowlist.txt", name, NO)) {
+            on = YES;
+            return;
+        }
         // rednavi-on empty: every process; with lines in it: only the processes with these names (one per line), so a test can start with WindowServer alone
         on = rn_gate_name_in_file("/Users/Shared/rednavi-on", name, YES);
     });
