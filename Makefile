@@ -239,13 +239,14 @@ RN_AIR_PREPARED_HASH := ba36da596ab127676490b170f8fcfdaae905f0b2426f0d7850e8ec21
 # the bundle; it changes when the file is renamed. The prepared hash above is the gate that matters: the plug-in checks
 # the Mach-O UUID of the library it loads, and the UUID of the old translator is refused.
 RN_AIR_ADHOC_HASH := e2bea7d552579145871b18d63bfe8b208559e5f02106040a2b8be4271fcee6a8
+RN_AIR_FOR_DARREN_HASH := 54a9d15700f47d9fdd35a73bff2623ac22a6fdec3b3a4288fd4d6bb181998000
 RN_AIR_ALLOWED_HASH ?=
 RN_AIR_FILES := librn_air2spirv.dylib llvm-dis spirv-val libLLVM.dylib libSPIRV-Tools.dylib
 # The licence of the translator travels with it: the library is LGPL-3.0-or-later, and section 4 of that licence asks for the texts to be there (RedNaviMTL/licenses).
 $(MTLBUNDLE): Makefile RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c $(wildcard RedNaviMTL/*.h) RedNavi/rn_uapi.h $(wildcard RedNaviMTL/licenses/*.txt) RedNaviMTL/Info.plist $(wildcard $(RN_RADV_DYLIB) $(addprefix $(RN_AIR_DIR)/,$(RN_AIR_FILES)))
 	@if [ -f "$(RN_AIR_DIR)/librn_air2spirv.dylib" ]; then \
 	  h=$$(/usr/bin/shasum -a 256 "$(RN_AIR_DIR)/librn_air2spirv.dylib" | cut -d' ' -f1); \
-	  case "$$h" in "$(RN_AIR_PREPARED_HASH)"|"$(RN_AIR_ADHOC_HASH)"|"$(RN_AIR_ALLOWED_HASH)") ;; \
+	  case "$$h" in "$(RN_AIR_PREPARED_HASH)"|"$(RN_AIR_ADHOC_HASH)"|"$(RN_AIR_FOR_DARREN_HASH)"|"$(RN_AIR_ALLOWED_HASH)") ;; \
 	    *) echo "AIR translator $$h does not match the paired 64-slot build"; exit 1;; esac; \
 	fi
 	@mkdir -p $(MTLBUNDLE)/Contents/MacOS

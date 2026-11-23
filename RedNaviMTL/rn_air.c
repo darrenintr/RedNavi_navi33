@@ -74,8 +74,9 @@ static int translator_matches_abi(void *lib, void *translate) {
     typedef int (*abi_fn)(void);
     abi_fn abi = (abi_fn)dlsym(lib, "rn_air_abi_version");
     if (abi && abi() == 2) { g_native_translator = 1; return 1; }
-    static const uint8_t uuid[] = {
-        0xe0, 0x68, 0xf0, 0xce, 0x3e, 0x5e, 0x36, 0x93, 0xa6, 0x59, 0x07, 0x97, 0xbc, 0x1a, 0x64, 0xef,
+    static const uint8_t uuids[][16] = {
+        {0xe0, 0x68, 0xf0, 0xce, 0x3e, 0x5e, 0x36, 0x93, 0xa6, 0x59, 0x07, 0x97, 0xbc, 0x1a, 0x64, 0xef},
+        {0xec, 0xd8, 0x22, 0xda, 0x40, 0x2c, 0x3c, 0x8c, 0x9a, 0x51, 0x35, 0x6f, 0x49, 0x74, 0x68, 0xea},
     };
     Dl_info image;
     if (!dladdr(translate, &image)) return 0;
@@ -85,7 +86,9 @@ static int translator_matches_abi(void *lib, void *translate) {
     for (uint32_t i = 0; i < header->ncmds; i++) {
         const struct load_command *lc = (const struct load_command *)command;
         if (lc->cmd == LC_UUID && lc->cmdsize == sizeof(struct uuid_command)) {
-            return memcmp(((const struct uuid_command *)lc)->uuid, uuid, sizeof(uuid)) == 0;
+            for (size_t u = 0; u < sizeof(uuids) / sizeof(uuids[0]); u++)
+                if (memcmp(((const struct uuid_command *)lc)->uuid, uuids[u], sizeof(uuids[u])) == 0) return 1;
+            return 0;
         }
         command += lc->cmdsize;
     }
