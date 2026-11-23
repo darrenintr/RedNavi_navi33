@@ -42,6 +42,9 @@ typedef int (*translate_pair_fn)(
     rn_air_kernel_info *, uint32_t **, size_t *,
     char *, size_t);
 static translate_pair_fn g_translate_pair;
+typedef void (*set_vk_device_fn)(void *, void *, void *);
+static set_vk_device_fn g_set_vk_device;
+static void *g_vk_inst, *g_vk_pd, *g_vk_gipa;
 static free_fn g_free;
 static char g_ll_dir[1200];
 static int g_native_translator;
@@ -155,6 +158,9 @@ static int load_translator(const char *dir, char *err, size_t errlen) {
     g_translate_tg = (translate_tg_fn)dlsym(lib, "rn_air_translate_stage_tg");
     g_translate_rp = (translate_rp_fn)dlsym(lib, "rn_air_translate_stage_rp");
     g_translate_pair = (translate_pair_fn)dlsym(lib, "rn_air_translate_render_pair");
+    g_set_vk_device = (set_vk_device_fn)dlsym(lib, "rn_air_set_vk_device");
+    if (g_set_vk_device && g_vk_inst && g_vk_pd && g_vk_gipa)
+        g_set_vk_device(g_vk_inst, g_vk_pd, g_vk_gipa);
     g_free = release;
     g_translate = (translate_stage_fn)translate;
     return 0;
@@ -533,6 +539,14 @@ static int tools_ok(const char *dir) {
     if (!state) state = tool_runs(dir, "METAL2VULKAN_LLVM_DIS", "llvm-dis") &&
                         tool_runs(dir, "METAL2VULKAN_SPIRV_VAL", "spirv-val") ? 1 : -1;
     return state == 1;
+}
+
+void rn_air_set_vk_device(void *vk_instance, void *vk_physical_device, void *vk_get_instance_proc_addr) {
+    g_vk_inst = vk_instance;
+    g_vk_pd = vk_physical_device;
+    g_vk_gipa = vk_get_instance_proc_addr;
+    if (g_set_vk_device && g_vk_inst && g_vk_pd && g_vk_gipa)
+        g_set_vk_device(g_vk_inst, g_vk_pd, g_vk_gipa);
 }
 
 // Whether the translator is there. The library is loaded once and kept: a device that cannot turn a shader into SPIR-V is of no use to a client that draws, and such a client

@@ -57,6 +57,9 @@ enum { RN_AIR_KERNEL = 0, RN_AIR_VERTEX = 1, RN_AIR_FRAGMENT = 2 };
 // Whether the translator is there: the plug-in loads it from dir (NULL: rn_vk_dir()). A client that draws needs it (every pipeline of a Metal library goes through it), a client that
 // only moves buffers does not.
 int rn_air_available(const char *dir);
+// Register the plug-in's already-open Vulkan handles before loading/calling the native translator
+// so it queries device capabilities without opening a second RADV probe instance.
+void rn_air_set_vk_device(void *vk_instance, void *vk_physical_device, void *vk_get_instance_proc_addr);
 // 0 on success. dir: where to look for librn_air2spirv.dylib (NULL: rn_vk_dir()).
 int rn_air_translate(const char *dir, const void *bitcode, size_t bytes, const char *entry, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen);
 // The same for a vertex or fragment function (stage: RN_AIR_*). Vertex functions that read their input with [[stage_in]] attributes are refused for now; the varyings of a vertex

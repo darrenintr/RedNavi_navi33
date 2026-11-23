@@ -257,6 +257,9 @@ static rn_vk *rn_vk_shared(void) {
         char err[200] = "";
         vk = rn_vk_open(NULL, err, sizeof(err));
         if (vk) {
+            void *inst = NULL, *pd = NULL, *gipa = NULL;
+            rn_vk_vulkan_handles(vk, &inst, &pd, &gipa);
+            rn_air_set_vk_device(inst, pd, gipa);
             rn_log("RADV opened: %s", rn_vk_device_name(vk));
         } else rn_log("RADV not available: %s", err);
     });

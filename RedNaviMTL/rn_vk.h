@@ -22,6 +22,9 @@ const char *rn_vk_image_last_error(void);          // why the last rn_vk_image_c
 // Join all retirement workers and retire their batches before closing.
 void rn_vk_close(rn_vk *vk);
 const char *rn_vk_device_name(const rn_vk *vk);
+// Exposes the open Vulkan handles so the native AIR translator can query physical-device
+// capabilities on the same instance without opening a second RADV probe device.
+void rn_vk_vulkan_handles(const rn_vk *vk, void **instance, void **physical_device, void **gipa);
 // Why the last rn_vk_render_pass or rn_vk_dispatch was refused (which check refused it, with the numbers it saw), or an empty string when it was not refused.
 const char *rn_vk_last_error(const rn_vk *vk);
 

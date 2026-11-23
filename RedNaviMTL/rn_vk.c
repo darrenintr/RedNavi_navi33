@@ -754,6 +754,11 @@ static void fence_release(rn_vk *vk, VkFence fence, int reusable) {
 }
 
 const char *rn_vk_device_name(const rn_vk *vk) { return vk->name; }
+void rn_vk_vulkan_handles(const rn_vk *vk, void **instance, void **physical_device, void **gipa) {
+    if (instance) *instance = vk ? (void *)vk->inst : NULL;
+    if (physical_device) *physical_device = vk ? (void *)vk->pd : NULL;
+    if (gipa) *gipa = vk ? (void *)vk->gipa : NULL;
+}
 const char *rn_vk_last_error(const rn_vk *vk) { return vk ? vk->err : ""; }
 
 static VkBufferCreateInfo buffer_info(size_t bytes) {
