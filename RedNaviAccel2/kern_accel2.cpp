@@ -1038,6 +1038,38 @@ IOService *RedNaviAccel2::probe(IOService *provider, SInt32 *score) {
     return IOService::probe(provider, score);
 }
 
+static uint32_t rnReadVramMB() {
+    if (gProv) {
+        static const char *const keys[] = {"rednavi-vram-mb", "VRAM,totalMB"};
+        for (const char *key : keys) {
+            OSObject *v = gProv->copyProperty(key);
+            if (!v) continue;
+            uint32_t mb = 0;
+            if (OSNumber *n = OSDynamicCast(OSNumber, v)) {
+                mb = n->unsigned32BitValue();
+            } else if (OSData *d = OSDynamicCast(OSData, v)) {
+                if (d->getLength() >= sizeof(uint32_t) && d->getBytesNoCopy())
+                    memcpy(&mb, d->getBytesNoCopy(), sizeof(mb));
+            }
+            v->release();
+            if (mb) return mb;
+        }
+    }
+    if (IOService *probe = rnProbeService()) {
+        OSObject *pf = probe->copyProperty("navi33-memory-preflight");
+        if (pf) {
+            uint32_t mb = 0;
+            if (OSDictionary *dict = OSDynamicCast(OSDictionary, pf)) {
+                if (OSNumber *n = OSDynamicCast(OSNumber, dict->getObject("vram_mib")))
+                    mb = n->unsigned32BitValue();
+            }
+            pf->release();
+            if (mb) return mb;
+        }
+    }
+    return 0;
+}
+
 // IOAccelDisplayPipeCapabilities and AccelCaps. The reference driver publishes them only after the heads are registered and the transactions can be served; start() used to do it, before
 // any pipe existed (bit 5 of rednavi_accel2_exp moves it to the end of the display bring-up).
 static void rnPublishCaps(IOService *a) {
@@ -1054,9 +1086,14 @@ static void rnPublishCaps(IOService *a) {
     // Bit 6: what the reference driver sets at this point (IOGLBundleName) and a size the Intel accelerator publishes and the display code may read (VRAM,totalMB, in MB).
     if (accelExp() & 64) {
         a->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
-        OSNumber *vm = OSNumber::withNumber(16384ULL, 32);
-        if (vm) { a->setProperty("VRAM,totalMB", vm); vm->release(); }
-        rnNote("published IOGLBundleName and VRAM,totalMB (rednavi_accel2_exp bit 6)");
+        uint32_t vramMb = rnReadVramMB();
+        if (vramMb) {
+            OSNumber *vm = OSNumber::withNumber(static_cast<uint64_t>(vramMb), 32);
+            if (vm) { a->setProperty("VRAM,totalMB", vm); vm->release(); }
+            rnNote("published IOGLBundleName and VRAM,totalMB %u (rednavi_accel2_exp bit 6)", vramMb);
+        } else {
+            rnNote("published IOGLBundleName (no VRAM,totalMB from provider or probe, rednavi_accel2_exp bit 6)");
+        }
     }
 }
 
@@ -1188,6 +1225,21 @@ bool RedNaviAccel2::start(IOService *provider) {
 }
 
 IOReturn RedNaviAccel2::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties, IOUserClient **handler) {
+    // Allow sandboxed processes (whose MACF profile permits iokit-connection "IOAccelerator"
+    // but denies direct IOServiceOpen on RedNaviProbe) to open RedNavi's GPU/control user client
+    // attached to RedNaviAccel2.
+    if ((type == 0x524e0000u || type == 0x524e0001u) && handler) {
+        IOService *probe = rnProbeService();
+        if (!probe) return kIOReturnNotReady;
+        struct {
+            IOService *provider;
+            task_t owningTask;
+            void *securityID;
+            UInt32 type;
+            IOUserClient **handler;
+        } req = { this, owningTask, securityID, type, handler };
+        return probe->callPlatformFunction("rednavi-open-bridge-client", false, &req, nullptr, nullptr, nullptr);
+    }
     IOReturn r;
     if (type == 4 && gStage >= 3 && handler) {
         // Client type 4 is the display pipe. The family's newUserClient has no case for it (the dtrace of 2026-11-06: it counts the process's clients and answers kIOReturnUnsupported), so the

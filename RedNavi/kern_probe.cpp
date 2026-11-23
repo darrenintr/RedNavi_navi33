@@ -949,7 +949,15 @@ class RedNaviProbe : public IOService {
     void destroyBo(int idx);                       // invalidates the PTEs, flushes, then releases the pages; the slot is reused, the GPU addresses never are
     friend class IOAccelRedNaviClient;
 public:
+    struct BridgeUserClientOpen {
+        IOService *provider;
+        task_t owningTask;
+        void *securityID;
+        UInt32 type;
+        IOUserClient **handler;
+    };
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
+    IOReturn openBridgeUserClient(const BridgeUserClientOpen &req);
 private:
     IOMemoryMap *doorbellKeep {nullptr};           // the doorbell BAR mapping, kept while the compute queue is in use
     // rednavi_queue_watch=1: samples the compute queue every 250 ms for two minutes and records every change of its doorbell/control state.
@@ -3130,6 +3138,8 @@ IOReturn RedNaviProbe::callPlatformFunction(const OSSymbol *name, bool waitForFu
     if (name && name->isEqualTo("rednavi-dcn-restore-surface")) return restoreDirectScanout();
     if (name && name->isEqualTo("rednavi-dcn-vblank-phase"))
         return navi33VBlankPhase(static_cast<uint64_t *>(p1), static_cast<uint64_t *>(p2));
+    if (name && name->isEqualTo("rednavi-open-bridge-client") && p1)
+        return openBridgeUserClient(*static_cast<const BridgeUserClientOpen *>(p1));
     return IOService::callPlatformFunction(name, waitForFunction, p1, p2, p3, p4);
 }
 
@@ -3817,6 +3827,7 @@ class IOAccelRedNaviClient : public IOUserClient {
     uint32_t lostFrom {1}, lostTo {0};             // sequence numbers dropped by the last queue reset (none when lostFrom > lostTo)
     uint32_t gfxLostFrom {1}, gfxLostTo {0};       // the same for the graphics queue (numbers with bit 31 set)
     bool controlOnly {false};                      // RN_UC_TYPE_CONTROL: metadata/scanout client without VMID or GART fence page
+    bool retainedOwner {false};                    // true when attached to RedNaviAccel2 with a retained RedNaviProbe gpuOwner
     friend class RedNaviProbe;
 
     // Synchronisation objects (rn_uapi.h): the binary state and a timeline per object. Work that signals one is attached as a number of this connection's
@@ -4134,7 +4145,7 @@ class IOAccelRedNaviClient : public IOUserClient {
 
 public:
     bool start(IOService *provider) APPLE_KEXT_OVERRIDE {
-        gpuOwner = OSDynamicCast(RedNaviProbe, provider);
+        if (!gpuOwner) gpuOwner = OSDynamicCast(RedNaviProbe, provider);
         lock = IOLockAlloc();
         boIdx = static_cast<int *>(IOMalloc(sizeof(int) * kMaxHandles));
         maps = static_cast<Map *>(IOMalloc(sizeof(Map) * kMaxMaps));
@@ -4204,6 +4215,7 @@ public:
     }
     void free() APPLE_KEXT_OVERRIDE {
         if (lock && gpuOwner && boIdx && maps) freeAll();                // normally clientClose did it already
+        if (retainedOwner && gpuOwner) { gpuOwner->release(); gpuOwner = nullptr; retainedOwner = false; }
         if (lock) { IOLockFree(lock); lock = nullptr; }
         if (boIdx) { IOFree(boIdx, sizeof(int) * kMaxHandles); boIdx = nullptr; }
         if (maps) { IOFree(maps, sizeof(Map) * kMaxMaps); maps = nullptr; }
@@ -5058,6 +5070,35 @@ IOReturn RedNaviProbe::newUserClient(task_t owningTask, void *securityID, UInt32
         return kIOReturnError;
     }
     *handler = c;
+    return kIOReturnSuccess;
+}
+
+IOReturn RedNaviProbe::openBridgeUserClient(const BridgeUserClientOpen &req) {
+    if (!req.provider || !req.handler) return kIOReturnBadArgument;
+    if (navi33Card) {
+        if (!navi33NativeReady) return kIOReturnNotReady;
+    } else if (!gpuLive || !doorbellKeep) {
+        return kIOReturnNotReady;
+    }
+    uint32_t anyone = 0;
+    if (!(PE_parse_boot_argn("rednavi_uc_anyone", &anyone, sizeof(anyone)) && anyone == 1) &&
+        IOUserClient::clientHasPrivilege(req.securityID, kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
+        return kIOReturnNotPrivileged;
+    IOAccelRedNaviClient *c = OSTypeAlloc(IOAccelRedNaviClient);
+    if (!c) return kIOReturnNoMemory;
+    c->gpuOwner = this;
+    this->retain();
+    c->retainedOwner = true;
+    c->importTask = req.owningTask;
+    c->controlOnly = (req.type == RN_UC_TYPE_ACCEL_CONTROL);
+    c->admin = IOUserClient::clientHasPrivilege(req.securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+    const UInt32 ucType = c->controlOnly ? RN_UC_TYPE_CONTROL : 0u;
+    if (!c->initWithTask(req.owningTask, req.securityID, ucType) || !c->attach(req.provider) || !c->start(req.provider)) {
+        c->detach(req.provider);
+        c->release();
+        return kIOReturnError;
+    }
+    *req.handler = c;
     return kIOReturnSuccess;
 }
 

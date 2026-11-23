@@ -1413,24 +1413,31 @@ static io_connect_t rn_shared_surface_connection(void) {
     if (!tried) {
         tried = YES;
         io_service_t probe = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RedNaviProbe"));
+        kern_return_t openKr = kIOReturnError;
         if (probe) {
-            if (IOServiceOpen(probe, mach_task_self(), RN_UC_TYPE_CONTROL, &connection) == kIOReturnSuccess) {
-                // Probe RN_UC_SHARED_SURFACE once; if running against an older kext, close immediately so no VMID is held.
-                const struct rn_uc_shared_surface_req ping = {.op = RN_SHARED_SURF_QUERY, .iosurface_id = 0};
-                struct rn_uc_shared_surface_resp resp = {0};
-                size_t outSize = sizeof(resp);
-                const kern_return_t kr = IOConnectCallStructMethod(connection, RN_UC_SHARED_SURFACE, &ping, sizeof(ping), &resp, &outSize);
-                if (kr != kIOReturnSuccess) {
-                    IOServiceClose(connection);
-                    connection = 0;
-                    atomic_store_explicit(&g_shared_surface_unsupported, true, memory_order_relaxed);
-                }
-            } else {
+            openKr = IOServiceOpen(probe, mach_task_self(), RN_UC_TYPE_CONTROL, &connection);
+            IOObjectRelease(probe);
+        }
+        if (openKr != kIOReturnSuccess) {
+            io_service_t accel = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RedNaviAccel2"));
+            if (accel) {
+                openKr = IOServiceOpen(accel, mach_task_self(), RN_UC_TYPE_ACCEL_CONTROL, &connection);
+                IOObjectRelease(accel);
+            }
+        }
+        if (openKr == kIOReturnSuccess) {
+            // Probe RN_UC_SHARED_SURFACE once; if running against an older kext, close immediately so no VMID is held.
+            const struct rn_uc_shared_surface_req ping = {.op = RN_SHARED_SURF_QUERY, .iosurface_id = 0};
+            struct rn_uc_shared_surface_resp resp = {0};
+            size_t outSize = sizeof(resp);
+            const kern_return_t kr = IOConnectCallStructMethod(connection, RN_UC_SHARED_SURFACE, &ping, sizeof(ping), &resp, &outSize);
+            if (kr != kIOReturnSuccess) {
+                IOServiceClose(connection);
                 connection = 0;
                 atomic_store_explicit(&g_shared_surface_unsupported, true, memory_order_relaxed);
             }
-            IOObjectRelease(probe);
         } else {
+            connection = 0;
             atomic_store_explicit(&g_shared_surface_unsupported, true, memory_order_relaxed);
         }
     }

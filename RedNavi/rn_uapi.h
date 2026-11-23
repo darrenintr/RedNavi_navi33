@@ -47,6 +47,10 @@ enum {
 // Connection open `type` passed to IOServiceOpen: RN_UC_TYPE_CONTROL opens a lightweight control/metadata
 // connection (DCN direct scanout leases, shared IOSurface metadata) without consuming a hardware VMID or GART fence page.
 #define RN_UC_TYPE_CONTROL 1u
+// Connection open `type` passed to IOServiceOpen on RedNaviAccel2 (subclass of IOAccelerator) so sandboxed
+// processes whose MACF policy allows (iokit-connection "IOAccelerator") can open RedNavi's user client.
+#define RN_UC_TYPE_ACCEL_BRIDGE  0x524e0000u
+#define RN_UC_TYPE_ACCEL_CONTROL 0x524e0001u
 
 // A buffer is mapped into the caller with IOConnectMapMemory64(connection, handle, ...): the memory type is the handle.
 // On Navi 33 one memory type is not a handle: RN_UC_MEMORY_COMPUTE_OUT is the buffer the native path computed into, the one the

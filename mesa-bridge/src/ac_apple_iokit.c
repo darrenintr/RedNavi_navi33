@@ -30,6 +30,9 @@
 int ac_apple_pci_bus_info(ac_drm_device *dev, uint16_t *domain, uint8_t *bus, uint8_t *device, uint8_t *function);
 
 #define RN_WAIT_SLICE_MS 5000u                                /* the kext waits at most 10 s per call; longer waits are made of slices */
+#ifndef ARRAY_SIZE
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#endif
 
 struct amdgpu_bo {
    uint32_t handle;
@@ -397,19 +400,31 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major_version, ui
    (void)fd;
    (void)is_virtio;
    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RedNaviProbe"));
-   if (!svc)
-      return -ENODEV;
    struct ac_drm_device *dev = calloc(1, sizeof(*dev));
    if (!dev) {
-      IOObjectRelease(svc);
+      if (svc) IOObjectRelease(svc);
       return -ENOMEM;
    }
-   kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &dev->conn);
-   card_location(svc, &dev->pci_domain, &dev->pci_bus, &dev->pci_device, &dev->pci_function);
-   IOObjectRelease(svc);
+   kern_return_t kr = KERN_FAILURE;
+   if (svc) {
+      kr = IOServiceOpen(svc, mach_task_self(), 0, &dev->conn);
+      card_location(svc, &dev->pci_domain, &dev->pci_bus, &dev->pci_device, &dev->pci_function);
+      IOObjectRelease(svc);
+   }
+   if (kr != KERN_SUCCESS) {
+      /* Sandboxed GPU processes (Chrome, App Sandbox) allow (iokit-connection "IOAccelerator")
+       * on RedNaviAccel2 but deny direct IOServiceOpen on RedNaviProbe; retry via the bridge type. */
+      io_service_t accel = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RedNaviAccel2"));
+      if (accel) {
+         kr = IOServiceOpen(accel, mach_task_self(), RN_UC_TYPE_ACCEL_BRIDGE, &dev->conn);
+         if (kr == KERN_SUCCESS && dev->pci_bus == 0 && dev->pci_device == 0)
+            card_location(accel, &dev->pci_domain, &dev->pci_bus, &dev->pci_device, &dev->pci_function);
+         IOObjectRelease(accel);
+      }
+   }
    if (kr != KERN_SUCCESS) {
       free(dev);
-      return errno_of(kr);
+      return svc ? errno_of(kr) : -ENODEV;
    }
    pthread_mutex_init(&dev->lock, NULL);
    const struct rn_uc_info_request info_request = {RN_INFO_SCANOUT_THIRD_SLOT};
