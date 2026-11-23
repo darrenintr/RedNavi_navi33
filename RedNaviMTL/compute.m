@@ -45,6 +45,41 @@ extern void rn_log(const char *fmt, ...);
 // Which processes get the plug-in's queues, textures and the rest. Until now only the ones started with RN_METAL_COMPUTE in their environment, so WindowServer kept its software
 // compositor. The environment variable still works; for every process (WindowServer included) the files /Users/Shared/rednavi-on (switch it on) and /Users/Shared/rednavi-off (wins
 // over everything, the way back: it can be created over SSH without a password and is read at the next start of a process, or of the machine) decide. Both are looked at once per process.
+static BOOL rn_gate_name_in_file(const char *path, const char *name, BOOL emptyAllowsAll) {
+    FILE *f = fopen(path, "r");
+    if (!f) return NO;
+    char line[128];
+    BOOL listed = NO, any = NO;
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (!line[0] || line[0] == '#') continue;
+        any = YES;
+        if (!strcmp(line, name)) listed = YES;
+    }
+    fclose(f);
+    return listed || (emptyAllowsAll && !any);
+}
+
+static BOOL rn_gate_default_allowlist(const char *name) {
+    static const char *const allowed[] = {
+        "WindowServer",
+        "Google Chrome",
+        "Google Chrome Helper (GPU)",
+        "Google Chrome Helper (Aperitif)",
+        "Google Chrome Helper (Aperitif GPU)",
+        "Chromium",
+        "Chromium Helper (GPU)",
+        "Brave Browser",
+        "Brave Browser Helper (GPU)",
+        "Maps",
+        "com.apple.WebKit.GPU",
+    };
+    for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+        if (!strcmp(name, allowed[i])) return YES;
+    }
+    return rn_gate_name_in_file("/Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/allowlist.txt", name, NO);
+}
+
 static BOOL rn_gate(void) {
     static BOOL on;
     static dispatch_once_t once;
@@ -56,9 +91,14 @@ static BOOL rn_gate(void) {
 #endif
         struct stat st;
         if (stat("/Users/Shared/rednavi-off", &st) == 0) { on = NO; return; }
-        // rednavi_mtl_gate in the boot arguments: =0 refuses every process, =1 lets every process in, sandboxed or not.
-        // kern.bootargs is a sysctl, so it can be read where /Users/Shared cannot (the sandbox of a GPU process, for
-        // example, denies the file and not the sysctl). It is the switch for clients that can never read the file.
+        extern const char *getprogname(void);
+        char name[128];
+        strlcpy(name, getprogname(), sizeof(name));
+        // rednavi_mtl_gate in the boot arguments:
+        //   =0 refuses every process
+        //   =1 admits the GPU-rendering allowlist (preserving the 7 hardware VMIDs against background daemons)
+        //   =2 admits every process unconditionally
+        // kern.bootargs is a sysctl, so it can be read inside macOS App/GPU sandboxes that deny /Users/Shared.
         {
             static char args[8192];
             size_t argslen = sizeof(args);
@@ -67,20 +107,19 @@ static BOOL rn_gate(void) {
                 if (p) {
                     p += strlen("rednavi_mtl_gate=");
                     if (*p == '0') { on = NO; return; }
-                    if (*p == '1') { on = YES; return; }
+                    if (*p == '2') { on = YES; return; }
+                    if (*p == '1') {
+                        if (getenv("RN_METAL_COMPUTE") != NULL) { on = YES; return; }
+                        on = rn_gate_default_allowlist(name) ||
+                             rn_gate_name_in_file("/Users/Shared/rednavi-on", name, NO);
+                        return;
+                    }
                 }
             }
         }
         if (getenv("RN_METAL_COMPUTE") != NULL) { on = YES; return; }
         // rednavi-on empty: every process; with lines in it: only the processes with these names (one per line), so a test can start with WindowServer alone
-        FILE *f = fopen("/Users/Shared/rednavi-on", "r");
-        if (!f) return;
-        char line[128], name[64]; extern const char *getprogname(void);
-        strlcpy(name, getprogname(), sizeof(name));
-        BOOL listed = NO, any = NO;
-        while (fgets(line, sizeof(line), f)) { line[strcspn(line, "\r\n")] = 0; if (!line[0]) continue; any = YES; if (!strcmp(line, name)) listed = YES; }
-        fclose(f);
-        on = !any || listed;
+        on = rn_gate_name_in_file("/Users/Shared/rednavi-on", name, YES);
     });
     return on;
 }
