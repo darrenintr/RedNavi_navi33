@@ -1496,6 +1496,7 @@ typedef struct {
     unsigned nbind;
     unsigned metalIndex[RN_VK_MAX_BINDINGS];
     unsigned kind[RN_VK_MAX_BINDINGS];
+    unsigned count[RN_VK_MAX_BINDINGS];         // descriptors of each binding (array length; the elements take consecutive Metal indices)
 } RNComputeTGVariant;
 
 @interface RedNaviMTLComputePipelineState : NSObject {
@@ -1504,6 +1505,7 @@ typedef struct {
     unsigned nbind;                  // resources of the pipeline, in the order of its rn_vk bindings
     unsigned metalIndex[RN_VK_MAX_BINDINGS];   // the Metal index each of them takes (buffer, texture or sampler index, by kind)
     unsigned kind[RN_VK_MAX_BINDINGS];         // RN_VK_BUFFER, RN_VK_SAMPLED_IMAGE, RN_VK_STORAGE_IMAGE, RN_VK_SAMPLER or RN_VK_STATIC_SAMPLER
+    unsigned count[RN_VK_MAX_BINDINGS];        // descriptors of each binding (a Metal resource array is one binding of array-length descriptors)
     unsigned push;                   // bytes of push constants (the hand-made SPIR-V path; 0 for translated kernels)
     unsigned pushIndex;              // the Metal index that setBytes fills into the push constants (0xffffffff: none: setBytes data becomes a small buffer)
     BOOL spec;                       // the threadgroup size is specialized at dispatch (translated kernels)
@@ -1797,14 +1799,18 @@ static rn_vk_image *rn_null_image(unsigned dim) {
     os_unfair_lock_unlock(&lock);
     return img[k];
 }
-static NSString *rn_bind_args(rn_vk *vk, unsigned n, const unsigned *kind, const unsigned *mi, RedNaviMTLBuffer *const *bufs, const uint64_t *offs, NSData *const *bytesAt,
+static NSString *rn_bind_args(rn_vk *vk, unsigned n, const unsigned *kind, const unsigned *mi, const unsigned *counts, RedNaviMTLBuffer *const *bufs, const uint64_t *offs, NSData *const *bytesAt,
                               RedNaviMTLTexture *const *texs, RedNaviMTLSamplerState *const *samps, rn_vk_arg *av, NSMutableArray *temps) {
+    unsigned ai = 0;                                    // `av` is per descriptor: a binding of `counts[i]` array elements consumes that many consecutive entries
     for (unsigned i = 0; i < n; i++) {
+        const unsigned cnt = counts ? counts[i] : 1;
+        for (unsigned j = 0; j < cnt; j++, ai++) {
+        if (ai >= RN_VK_MAX_BINDINGS) return [NSString stringWithFormat:@"needs more than %u descriptors in one stage", (unsigned)RN_VK_MAX_BINDINGS];
         // A skipped draw reuses the same output row for the next draw. Replace
         // the whole binding: setBytes has offset zero and must not inherit an
         // arena offset (or an image/sampler) from the rejected draw.
-        av[i] = (rn_vk_arg){0};
-        const unsigned m = mi[i];
+        av[ai] = (rn_vk_arg){0};
+        const unsigned m = mi[i] + j;                   // the elements of a Metal array argument take consecutive indices
         switch (kind[i] & 0xff) {
         case RN_VK_BUFFER:
             if (m < RN_MTL_MAX_BUFFERS && bufs[m]) {
@@ -1816,17 +1822,17 @@ static NSString *rn_bind_args(rn_vk *vk, unsigned n, const unsigned *kind, const
                 const uint64_t len = rn_vk_buffer_length(vb);
                 if (offs[m] % al) return [NSString stringWithFormat:@"the buffer bound at index %u has the offset %lu, which is not a multiple of the storage buffer offset alignment %lu", m, (unsigned long)offs[m], (unsigned long)al];
                 if (offs[m] >= len) return [NSString stringWithFormat:@"the buffer bound at index %u has the offset %lu, which is beyond its %lu bytes", m, (unsigned long)offs[m], (unsigned long)len];
-                av[i].buffer = vb; av[i].offset = offs[m]; break;
+                av[ai].buffer = vb; av[ai].offset = offs[m]; break;
             }
             if (m < RN_MTL_MAX_BUFFERS && bytesAt[m]) {
-                av[i].buffer = rn_upload_bytes(vk, bytesAt[m], temps);
-                if (!av[i].buffer) return @"no memory for constant data";
+                av[ai].buffer = rn_upload_bytes(vk, bytesAt[m], temps);
+                if (!av[ai].buffer) return @"no memory for constant data";
                 break;
             }
-            if (m < RN_MTL_SLOTS && bufs[m]) { av[i].buffer = bufs[m]->b; av[i].offset = offs[m]; break; }
+            if (m < RN_MTL_SLOTS && bufs[m]) { av[ai].buffer = bufs[m]->b; av[ai].offset = offs[m]; break; }
             if (m < RN_MTL_SLOTS && bytesAt[m]) {
-                av[i].buffer = rn_upload_bytes(vk, bytesAt[m], temps);
-                if (!av[i].buffer) return @"no memory for constant data";
+                av[ai].buffer = rn_upload_bytes(vk, bytesAt[m], temps);
+                if (!av[ai].buffer) return @"no memory for constant data";
                 break;
             }
             {
@@ -1836,36 +1842,36 @@ static NSString *rn_bind_args(rn_vk *vk, unsigned n, const unsigned *kind, const
                 static dispatch_once_t once;
                 dispatch_once(&once, ^{ if (vk) { zeros = rn_vk_buffer_create(vk, 65536); if (zeros) memset(rn_vk_buffer_contents(zeros), 0, 65536); } });
                 if (!zeros) return [NSString stringWithFormat:@"no buffer bound at index %u", m];
-                av[i].buffer = zeros;
-                av[i].offset = 0;
+                av[ai].buffer = zeros;
+                av[ai].offset = 0;
                 break;
             }
         case RN_AIR_COLOR_INPUT: break;                      // framebuffer fetch: the render target, set by the pass (runRenderPass)
         case RN_AIR_NULL_TEXTURE: {
             // a placeholder the translator adds for a texture that is absent in this variant: a texture of zeros of the dimension the shader declares, made once
             // a placeholder the translator adds for a texture that is absent in this variant: a texture of zeros of the dimension the shader declares (2D 1 x 1, or 3D 1 x 1 x 2), made once
-            if (!(av[i].image = rn_null_image(kind[i] >> 8))) return @"no memory for a placeholder texture";
+            if (!(av[ai].image = rn_null_image(kind[i] >> 8))) return @"no memory for a placeholder texture";
             break;
         }
         case RN_VK_SAMPLED_IMAGE:
         case RN_VK_STORAGE_IMAGE:
-            if (m < RN_MTL_MAX_TEXTURES && texs[m]) { av[i].image = texs[m]->img; if (rn_env_flags()->expNullF0 && m == 0 && kind[i] == RN_VK_SAMPLED_IMAGE && texs[m]->w == 256) { static rn_vk_image *z; if (!z) z = rn_vk_image_create(rn_vk_shared(), RN_VK_BGRA8, 256, 256); av[i].image = z; } break; }
-            if (m < RN_MTL_SLOTS && texs[m]) { rn_vk_image *dv = rn_display_vram_peek((__bridge void *)texs[m]); av[i].image = dv ? dv : texs[m]->img; if (rn_diag && getenv("RN_EXP_NULL_F0") && m == 0 && (kind[i] & 0xff) == RN_VK_SAMPLED_IMAGE && texs[m]->w == 256) { static rn_vk_image *z; if (!z) z = rn_vk_image_create(rn_vk_shared(), RN_VK_BGRA8, 256, 256); av[i].image = z; } break; }
+            if (m < RN_MTL_MAX_TEXTURES && texs[m]) { av[ai].image = texs[m]->img; if (rn_env_flags()->expNullF0 && m == 0 && kind[i] == RN_VK_SAMPLED_IMAGE && texs[m]->w == 256) { static rn_vk_image *z; if (!z) z = rn_vk_image_create(rn_vk_shared(), RN_VK_BGRA8, 256, 256); av[ai].image = z; } break; }
+            if (m < RN_MTL_SLOTS && texs[m]) { rn_vk_image *dv = rn_display_vram_peek((__bridge void *)texs[m]); av[ai].image = dv ? dv : texs[m]->img; if (rn_diag && getenv("RN_EXP_NULL_F0") && m == 0 && (kind[i] & 0xff) == RN_VK_SAMPLED_IMAGE && texs[m]->w == 256) { static rn_vk_image *z; if (!z) z = rn_vk_image_create(rn_vk_shared(), RN_VK_BGRA8, 256, 256); av[ai].image = z; } break; }
             // Nothing bound: AppleMetalOpenGLRenderer leaves a texture unit of its fixed-function shaders unbound when no GL texture is there (2026-11-21); Metal does not check it.
             // A sampled image gets a texture of zeros of the shader's dimension.
-            if ((kind[i] & 0xff) == RN_VK_SAMPLED_IMAGE && (av[i].image = rn_null_image(kind[i] >> 8))) break;
+            if ((kind[i] & 0xff) == RN_VK_SAMPLED_IMAGE && (av[ai].image = rn_null_image(kind[i] >> 8))) break;
             return [NSString stringWithFormat:@"no texture bound at index %u", m];
         case RN_VK_SAMPLER:
-            if (m < RN_MTL_MAX_SAMPLERS && samps[m]) { av[i].sampler = samps[m]->s; break; }
-            if (m < RN_MTL_SLOTS && samps[m]) { av[i].sampler = samps[m]->s; break; }
+            if (m < RN_MTL_MAX_SAMPLERS && samps[m]) { av[ai].sampler = samps[m]->s; break; }
             {   // nothing bound (an unbound GL texture unit, as for textures above): a nearest, clamp-to-edge sampler, made once
                 static rn_vk_sampler *def;
                 static dispatch_once_t once;
                 dispatch_once(&once, ^{ rn_vk *vvv = rn_vk_shared(); rn_vk_sampler_desc sd = {0, 0, 0, {1, 1, 1}, 0, 0, 0.0f, 1000.0f}; def = vvv ? rn_vk_sampler_create(vvv, &sd) : NULL; });
-                if (def) { av[i].sampler = def; break; }
+                if (def) { av[ai].sampler = def; break; }
             }
             return [NSString stringWithFormat:@"no sampler state bound at index %u", m];
         default: break;
+        }
         }
     }
     return nil;
@@ -1994,7 +2000,7 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
 @interface RedNaviMTLRenderPipelineState : NSObject {
 @public
     NSData *spv[2];                                 // vertex, fragment
-    unsigned n[2], kind[2][RN_VK_MAX_BINDINGS], mi[2][RN_VK_MAX_BINDINGS];
+    unsigned n[2], kind[2][RN_VK_MAX_BINDINGS], mi[2][RN_VK_MAX_BINDINGS], count[2][RN_VK_MAX_BINDINGS];
     rn_vk_binding binds[2][RN_VK_MAX_BINDINGS];
     rn_vk_sampler_desc sampl[2][RN_VK_MAX_BINDINGS];
     unsigned nt, samples;
@@ -2444,7 +2450,6 @@ static RNFenceOp *rn_fence_op(id<MTLDevice> device, id<MTLFence> fence, BOOL wai
 }
 - (void)setSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
     if (index < RN_MTL_MAX_SAMPLERS) samps[index] = (RedNaviMTLSamplerState *)sampler;
-    if (rn_slot_ok(index, "sampler")) samps[index] = (RedNaviMTLSamplerState *)sampler;
 }
 - (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])samplers withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; i++) [self setSamplerState:samplers[i] atIndex:range.location + i];
@@ -2461,7 +2466,6 @@ static RNFenceOp *rn_fence_op(id<MTLDevice> device, id<MTLFence> fence, BOOL wai
     for (unsigned i = 0; i < RN_MTL_MAX_TEXTURES; i++) d->texs[i] = texs[i];
     for (unsigned i = 0; i < RN_MTL_MAX_SAMPLERS; i++) d->samps[i] = samps[i];
     memcpy(d->tgBytes, tgBytes, sizeof(tgBytes));
-    for (unsigned i = 0; i < RN_MTL_SLOTS; i++) { d->bufs[i] = bufs[i]; d->offs[i] = offs[i]; d->bytesAt[i] = bytesAt[i]; d->texs[i] = texs[i]; d->samps[i] = samps[i]; }
     memcpy(d->push, push, sizeof(push));
     d->pushLen = pushLen;
     d->groups = groups;
@@ -2957,7 +2961,6 @@ static NSMutableArray *rn_vertex_snapshots;
         for (int i = 0; i < RN_MTL_MAX_TEXTURES; i++) d->texs[s][i] = texs[s][i];
         for (int i = 0; i < RN_MTL_MAX_SAMPLERS; i++) d->samps[s][i] = samps[s][i];
     }
-    for (int s = 0; s < 2; s++) for (int i = 0; i < RN_MTL_SLOTS; i++) { d->bufs[s][i] = bufs[s][i]; d->offs[s][i] = offs[s][i]; d->bytesAt[s][i] = bytesAt[s][i]; d->texs[s][i] = texs[s][i]; d->samps[s][i] = samps[s][i]; }
     d->hasViewport = hasViewport; memcpy(d->viewport, viewport, sizeof(viewport));
     d->hasScissor = hasScissor; memcpy(d->scissor, scissor, sizeof(scissor));
     d->hasBlendColor = hasBlendColor; memcpy(d->blendColor, blendColor, sizeof(blendColor));
@@ -3705,11 +3708,13 @@ static RNFrameResources *rn_frame_resources(NSArray *records) {
                     if (!rn_reserve_buffer(frame, draw->bufs[stage][i], NO)) return nil;
                 if (!pipeline) continue;
                 for (unsigned i = 0; i < pipeline->n[stage]; i++) {
-                    const unsigned index = pipeline->mi[stage][i], kind = pipeline->kind[stage][i] & 0xff;
-                    if (kind == RN_VK_STORAGE_IMAGE && index < RN_MTL_MAX_TEXTURES &&
-                        !rn_reserve_texture(frame, draw->texs[stage][index], YES)) return nil;
-                    if (kind == RN_VK_BUFFER && index < RN_MTL_MAX_BUFFERS && (pipeline->binds[stage][i].writable || shaderOverrides) &&
-                        !rn_reserve_buffer(frame, draw->bufs[stage][index], YES)) return nil;
+                    const unsigned index = pipeline->mi[stage][i], kind = pipeline->kind[stage][i] & 0xff, cnt = pipeline->count[stage][i];
+                    for (unsigned e = 0; e < (cnt ? cnt : 1); e++) {
+                        if (kind == RN_VK_STORAGE_IMAGE && index + e < RN_MTL_MAX_TEXTURES &&
+                            !rn_reserve_texture(frame, draw->texs[stage][index + e], YES)) return nil;
+                        if (kind == RN_VK_BUFFER && index + e < RN_MTL_MAX_BUFFERS && (pipeline->binds[stage][i].writable || shaderOverrides) &&
+                            !rn_reserve_buffer(frame, draw->bufs[stage][index + e], YES)) return nil;
+                    }
                 }
             }
         }
@@ -3848,9 +3853,11 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
                 if (!pipeline) continue;
                 for (unsigned stage = 0; stage < 2; stage++) {
                     for (unsigned i = 0; i < pipeline->n[stage]; i++) {
-                        const unsigned index = pipeline->mi[stage][i], kind = pipeline->kind[stage][i] & 0xff;
-                        if (index < RN_MTL_MAX_TEXTURES && (kind == RN_VK_SAMPLED_IMAGE || kind == RN_VK_STORAGE_IMAGE))
-                            note(draw->texs[stage][index], YES, kind == RN_VK_STORAGE_IMAGE);
+                        const unsigned index = pipeline->mi[stage][i], kind = pipeline->kind[stage][i] & 0xff, cnt = pipeline->count[stage][i];
+                        if (kind != RN_VK_SAMPLED_IMAGE && kind != RN_VK_STORAGE_IMAGE) continue;
+                        for (unsigned e = 0; e < (cnt ? cnt : 1); e++)
+                            if (index + e < RN_MTL_MAX_TEXTURES)
+                                note(draw->texs[stage][index + e], YES, kind == RN_VK_STORAGE_IMAGE);
                     }
                 }
             }
@@ -3875,11 +3882,12 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
             RedNaviMTLComputePipelineState *pipeline = dp->pso;
             if (!pipeline) continue;
             for (unsigned i = 0; i < pipeline->nbind; i++) {
-                const unsigned index = pipeline->metalIndex[i], kind = pipeline->kind[i] & 0xff;
-                if (index < RN_MTL_MAX_TEXTURES && (kind == RN_VK_SAMPLED_IMAGE || kind == RN_VK_STORAGE_IMAGE)) {
-                    note(dp->texs[index], YES, kind == RN_VK_STORAGE_IMAGE);
-                    if (nonRenderWrites && kind == RN_VK_STORAGE_IMAGE && dp->texs[index]) {
-                        RedNaviMTLTexture *dest = dp->texs[index];
+                const unsigned index = pipeline->metalIndex[i], kind = pipeline->kind[i] & 0xff, cnt = pipeline->count[i];
+                for (unsigned e = 0; e < (cnt ? cnt : 1); e++) {
+                    if (index + e >= RN_MTL_MAX_TEXTURES || (kind != RN_VK_SAMPLED_IMAGE && kind != RN_VK_STORAGE_IMAGE)) continue;
+                    note(dp->texs[index + e], YES, kind == RN_VK_STORAGE_IMAGE);
+                    if (nonRenderWrites && kind == RN_VK_STORAGE_IMAGE && dp->texs[index + e]) {
+                        RedNaviMTLTexture *dest = dp->texs[index + e];
                         while (dest->parent) dest = dest->parent;
                         if (dest->surf) [nonRenderWrites addObject:dest];
                     }
@@ -4181,7 +4189,11 @@ static rn_vk_image *rn_display_vram_get(rn_vk *vk, RedNaviMTLTexture *rt, BOOL c
         {   // Experiment switch /Users/Shared/rednavi-magenta: a new ring surface starts as bright magenta instead of the picture on the screen, so that tiles CoreDisplay never draws show up.
             static int mag = -1;
             if (mag < 0) mag = access("/Users/Shared/rednavi-magenta", F_OK) == 0;
-            if (mag) { rn_vk_target t = {.image = img, .clear = 1, .color = {1.f, 0.f, 1.f, 1.f}}; rn_vk_render_pass(vk, &t, 1, NULL, 0); }
+            if (mag) {
+                rn_vk_target t = {.image = img, .clear = 1, .color = {1.f, 0.f, 1.f, 1.f}};
+                rn_vk_render_batch *mb = rn_vk_render_batch_begin(vk);
+                if (mb) { rn_vk_render_pass(mb, &t, 1, NULL, 0); rn_vk_render_batch_finish(mb); }
+            }
         }
         rn_log("direct scanout: card copy for IOSurface %u (%lux%lu)", (unsigned)IOSurfaceGetID(rt->surf), (unsigned long)rt->w, (unsigned long)rt->h);
         return img;
@@ -4557,16 +4569,16 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
             rn_log("draw %lu is skipped: %s", (unsigned long)k, (p->dead ? @"the pipeline could not be built" : [NSString stringWithFormat:@"RADV has no pipeline for primitive type %u", d->prim]).UTF8String);
             continue;
         }
-        NSString *why = rn_bind_args(vk, p->n[0], p->kind[0], p->mi[0], d->bufs[0], d->offs[0], d->bytesAt[0], d->texs[0], d->samps[0], va[ndr], temps);
-        if (!why) why = rn_bind_args(vk, p->n[1], p->kind[1], p->mi[1], d->bufs[1], d->offs[1], d->bytesAt[1], d->texs[1], d->samps[1], fa[ndr], temps);
-        for (unsigned i = 0; !why && i < p->n[1]; i++)                    // [[color(n)]] inputs read the pass's render target n
+        NSString *why = rn_bind_args(vk, p->n[0], p->kind[0], p->mi[0], p->count[0], d->bufs[0], d->offs[0], d->bytesAt[0], d->texs[0], d->samps[0], va[ndr], temps);
+        if (!why) why = rn_bind_args(vk, p->n[1], p->kind[1], p->mi[1], p->count[1], d->bufs[1], d->offs[1], d->bytesAt[1], d->texs[1], d->samps[1], fa[ndr], temps);
+        for (unsigned i = 0, aip = 0; !why && i < p->n[1]; aip += p->count[1][i] ? p->count[1][i] : 1, i++)   // [[color(n)]] inputs read the pass's render target n; `fa` is per element
             if ((p->kind[1][i] & 0xff) == RN_AIR_COLOR_INPUT) {
                 // Metal's framebuffer fetch: the shader reads a colour attachment of the pass. In Vulkan that is an input attachment of the
                 // same attachment, which makes the pass depend on itself; the driver hangs on that, so the draw is refused and not run.
                 why = [NSString stringWithFormat:@"the fragment function reads colour attachment %u, which this plug-in cannot fetch", p->mi[1][i]];
                 const unsigned m = p->mi[1][i];
                 if (m >= rp->nt) bad = [NSString stringWithFormat:@"the fragment function reads colour attachment %u, the pass has %u", m, rp->nt];
-                else fa[k][i].image = tg[m].image;
+                else fa[ndr][aip].image = tg[m].image;
             }
         if (!why && d->indexBuf) {                                          // an index buffer whose offset is beyond it cannot be bound
             const uint64_t ilen = d->indexBuf->b ? rn_vk_buffer_length(d->indexBuf->b) : 0;
@@ -5010,6 +5022,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
         unsigned nbind = p->nbind;
         const unsigned *kind = p->kind;
         const unsigned *metalIndex = p->metalIndex;
+        const unsigned *counts = p->count;
         if (p->tgMask) {
             rn_air_tg tgs[RN_MTL_MAX_THREADGROUP];
             unsigned ntgs = 0;
@@ -5024,12 +5037,13 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                 nbind = v->nbind;
                 kind = v->kind;
                 metalIndex = v->metalIndex;
+                counts = v->count;
             }
         }
         rn_vk_arg av[RN_VK_MAX_BINDINGS];
         memset(av, 0, sizeof(av));
         NSMutableArray<NSValue *> *temps = [NSMutableArray new];
-        NSString *bad = rn_bind_args(vk, nbind, kind, metalIndex, d->bufs, d->offs, d->bytesAt, d->texs, d->samps, av, temps);
+        NSString *bad = rn_bind_args(vk, nbind, kind, metalIndex, counts, d->bufs, d->offs, d->bytesAt, d->texs, d->samps, av, temps);
         if (bad) { rn_finish_uploads(vk, temps, YES); [self fail:bad]; break; }
         const uint32_t groups[3] = {(uint32_t)d->groups.width, (uint32_t)d->groups.height, (uint32_t)d->groups.depth};
         const uint32_t local[3] = {(uint32_t)d->tpt.width, (uint32_t)d->tpt.height, (uint32_t)d->tpt.depth};
@@ -5442,15 +5456,46 @@ static NSString *rn_descriptors_ok(unsigned stage, const uint32_t *spv, size_t b
     if (nd == (unsigned)-1) return @"has more descriptors than this plug-in can look at";
     for (unsigned i = 0; i < nd; i++) {
         const unsigned set = d[i].set, binding = d[i].binding;
-        unsigned found = 0;
+        unsigned found = 0, cap = 0;
         for (unsigned k = 0; k < n; k++) {
             if (binds[k].binding != binding) continue;
             if (set == 3) found = binds[k].kind == RN_VK_INPUT_ATTACHMENT;      // the colour inputs of a fragment function
             else found = set == stage;
+            cap = binds[k].count;
             break;
         }
         if (!found) return [NSString stringWithFormat:@"reads the descriptor %u of the set %u, which this plug-in does not bind", binding, set];
-        if (d[i].count != 1) return [NSString stringWithFormat:@"reads %u descriptors at the binding %u, which this plug-in binds one by one", d[i].count, binding];
+        if (d[i].count > cap) return [NSString stringWithFormat:@"reads %u descriptors at the binding %u, which this plug-in binds %u of", d[i].count, binding, cap];
+    }
+    return nil;
+}
+
+// Applies the array lengths the module declares to a binding list: the SPIR-V is the authority on how many descriptors each
+// binding has. `binds` gets `count` set; `counts` (may be NULL) the same values for the argument paths. A static sampler can
+// only ever be one descriptor, and the per-stage element total is bounded by the write arrays of rn_vk.c.
+static NSString *rn_apply_spv_counts(unsigned stage, const uint32_t *spv, size_t bytes, rn_vk_binding *binds, unsigned *counts, unsigned n) {
+    rn_air_descriptor d[RN_VK_MAX_BINDINGS];
+    const unsigned nd = rn_air_spirv_descriptors(spv, bytes, d, RN_VK_MAX_BINDINGS);
+    if (nd == (unsigned)-1) return @"has more descriptors than this plug-in can look at";
+    unsigned nelem = 0;
+    for (unsigned i = 0; i < n; i++) {
+        unsigned cnt = 1;
+        for (unsigned k = 0; k < nd; k++) {
+            if (d[k].binding != binds[i].binding) continue;
+            if (binds[i].kind == RN_VK_INPUT_ATTACHMENT ? d[k].set == 3 : d[k].set == stage) {
+                if (!d[k].count)
+                    return [NSString stringWithFormat:@"declares a runtime-sized array at the binding %u (a resource heap), which this plug-in cannot bind", binds[i].binding];
+                cnt = d[k].count;
+                break;
+            }
+        }
+        if (binds[i].kind == RN_VK_STATIC_SAMPLER && cnt != 1)
+            return [NSString stringWithFormat:@"declares an array of %u static samplers at the binding %u, which this plug-in cannot bind", cnt, binds[i].binding];
+        binds[i].count = cnt;
+        if (counts) counts[i] = cnt;
+        nelem += cnt;
+        if (nelem > RN_VK_MAX_BINDINGS)
+            return [NSString stringWithFormat:@"needs %u descriptors in one stage, more than the %u this plug-in can write", nelem, (unsigned)RN_VK_MAX_BINDINGS];
     }
     return nil;
 }
@@ -5459,7 +5504,7 @@ _Static_assert(RN_AIR_MAX_BINDINGS <= RN_VK_MAX_BINDINGS, "The Vulkan path must 
 
 static NSString *rn_collect_compute_bindings(const rn_air_kernel_info *info, rn_vk_binding binds[RN_VK_MAX_BINDINGS],
     rn_vk_sampler_desc sds[RN_VK_MAX_BINDINGS], unsigned metalIndex[RN_VK_MAX_BINDINGS],
-    unsigned kind[RN_VK_MAX_BINDINGS], unsigned *outDescCount, uint32_t *outTgMask) {
+    unsigned kind[RN_VK_MAX_BINDINGS], unsigned count[RN_VK_MAX_BINDINGS], unsigned *outDescCount, uint32_t *outTgMask) {
     unsigned ndesc = 0;
     uint32_t tgMask = 0;
     for (unsigned i = 0; i < info->binding_count; i++) {
@@ -5478,6 +5523,7 @@ static NSString *rn_collect_compute_bindings(const rn_air_kernel_info *info, rn_
         }
         metalIndex[ndesc] = ab->metal_index;
         kind[ndesc] = ab->kind == RN_AIR_NULL_TEXTURE ? (RN_AIR_NULL_TEXTURE | (ab->dim << 8)) : ab->kind;
+        count[ndesc] = 1;              // rn_apply_spv_counts raises it when the module declares an array at this binding
         ndesc++;
     }
     *outDescCount = ndesc;
@@ -5646,7 +5692,7 @@ static NSArray<RedNaviMTLBinding *> *rn_build_reflection_bindings(int stage, BOO
 }
 
 static rn_vk_compute *rn_build_compute_kernel(rn_vk *vk, RedNaviMTLFunction *f, const rn_air_tg *tgs, unsigned ntgs,
-    unsigned metalIndex[RN_VK_MAX_BINDINGS], unsigned kind[RN_VK_MAX_BINDINGS], unsigned *outNbind,
+    unsigned metalIndex[RN_VK_MAX_BINDINGS], unsigned kind[RN_VK_MAX_BINDINGS], unsigned count[RN_VK_MAX_BINDINGS], unsigned *outNbind,
     uint32_t *outTgMask, unsigned outLocalSize[3], NSArray<RedNaviMTLBinding *> * __autoreleasing *outReflBindings, NSString **outWhy) {
     char err[300] = "";
     uint32_t *spv = NULL;
@@ -5672,7 +5718,8 @@ static rn_vk_compute *rn_build_compute_kernel(rn_vk *vk, RedNaviMTLFunction *f, 
     rn_vk_binding binds[RN_VK_MAX_BINDINGS];
     rn_vk_sampler_desc sds[RN_VK_MAX_BINDINGS];
     unsigned ndesc = 0;
-    NSString *bad = rn_collect_compute_bindings(&info, binds, sds, metalIndex, kind, &ndesc, outTgMask);
+    NSString *bad = rn_collect_compute_bindings(&info, binds, sds, metalIndex, kind, count, &ndesc, outTgMask);
+    if (!bad) bad = rn_apply_spv_counts(0, useSpv, useBytes, binds, count, ndesc);   // the module's own array lengths, before it is checked and built
     if (!bad) {
         NSString *descBad = rn_descriptors_ok(0, useSpv, useBytes, binds, ndesc);    // the kernel reads a descriptor the plug-in does not bind: the shader would read it from address zero
         if (descBad) bad = [NSString stringWithFormat:@"the kernel %@", descBad];
@@ -5714,7 +5761,7 @@ static const RNComputeTGVariant *rn_compute_variant_for(RedNaviMTLComputePipelin
     if (!fresh) { *outWhy = @"out of memory"; return NULL; }
     memcpy(fresh->tgs, tgs, ntgs * sizeof(*tgs));
     fresh->ntgs = ntgs;
-    fresh->c = rn_build_compute_kernel(vk, p->fn, tgs, ntgs, fresh->metalIndex, fresh->kind, &fresh->nbind, NULL, NULL, NULL, outWhy);
+    fresh->c = rn_build_compute_kernel(vk, p->fn, tgs, ntgs, fresh->metalIndex, fresh->kind, fresh->count, &fresh->nbind, NULL, NULL, NULL, outWhy);
     if (!fresh->c) {
         rn_log("compute pipeline %s threadgroup variant failed: %s", p->fn->name.UTF8String, (*outWhy).UTF8String);
         free(fresh);
@@ -5811,16 +5858,17 @@ static id rn_pso_from_function(id<MTLDevice> dev, id fobj, MTLComputePipelineRef
     rn_vk *vk = why ? NULL : rn_vk_shared();
     if (!why && !vk) why = @"RADV is not available";
     if (!why) {
-        unsigned metalIndex[RN_VK_MAX_BINDINGS], kind[RN_VK_MAX_BINDINGS], n = 0, localSize[3] = {0};
+        unsigned metalIndex[RN_VK_MAX_BINDINGS], kind[RN_VK_MAX_BINDINGS], count[RN_VK_MAX_BINDINGS], n = 0, localSize[3] = {0};
         uint32_t tgMask = 0;
         NSArray<RedNaviMTLBinding *> *reflBindings = nil;
-        rn_vk_compute *c = rn_build_compute_kernel(vk, f, NULL, 0, metalIndex, kind, &n, &tgMask, localSize, reflection ? &reflBindings : NULL, &why);
+        rn_vk_compute *c = rn_build_compute_kernel(vk, f, NULL, 0, metalIndex, kind, count, &n, &tgMask, localSize, reflection ? &reflBindings : NULL, &why);
         if (c) {
             RedNaviMTLComputePipelineState *p = [RedNaviMTLComputePipelineState new];
             p->c = c; p->nbind = n; p->push = 0; p->pushIndex = 0xffffffffu; p->spec = YES; p->dyn = YES; p->dev = dev;
             p->tgMask = tgMask; p->fn = tgMask ? f : nil;
             memcpy(p->metalIndex, metalIndex, n * sizeof(*metalIndex));
             memcpy(p->kind, kind, n * sizeof(*kind));
+            memcpy(p->count, count, n * sizeof(*count));
             memcpy(p->localSize, localSize, sizeof(localSize));
             if (reflection) {
                 RedNaviMTLComputePipelineReflection *r = [RedNaviMTLComputePipelineReflection new];
@@ -6169,13 +6217,21 @@ static id rn_render_pso_from_descriptor(id<MTLDevice> dev, MTLRenderPipelineDesc
             p->n[s] = n;
             for (unsigned i = 0; i < n; i++) {
                 const rn_air_binding *ab = &info.bindings[i];
-                p->binds[s][i] = (rn_vk_binding){ab->binding, ab->writable, ab->kind == RN_AIR_NULL_TEXTURE ? RN_VK_SAMPLED_IMAGE : ab->kind, NULL};
+                p->binds[s][i] = (rn_vk_binding){ab->binding, ab->writable, ab->kind == RN_AIR_NULL_TEXTURE ? RN_VK_SAMPLED_IMAGE : ab->kind, NULL, 1};
                 p->kind[s][i] = ab->kind == RN_AIR_NULL_TEXTURE ? (RN_AIR_NULL_TEXTURE | (ab->dim << 8)) : ab->kind;   // the dimension of a placeholder texture rides in the upper bits
                 p->mi[s][i] = ab->metal_index;
+                p->count[s][i] = 1;
                 if (ab->kind == RN_AIR_STATIC_SAMPLER) {
                     p->sampl[s][i] = (rn_vk_sampler_desc){ab->min_filter, ab->mag_filter, ab->mip_filter, {ab->address[0], ab->address[1], ab->address[2]}, ab->pixel_coords, ab->border, ab->lod_min, ab->lod_max};
                     p->binds[s][i].sampler = &p->sampl[s][i];
                 }
+            }
+            why = rn_apply_spv_counts(s, useSpv, useBytes, p->binds[s], p->count[s], p->n[s]);   // the array lengths the module declares
+            if (why) {
+                free(patchedSpv);
+                rn_air_free(spv, spvBytes);
+                why = [NSString stringWithFormat:@"%s function %s %@", s ? "fragment" : "vertex", fn[s]->name.UTF8String, why];
+                break;
             }
             if (reflection) stageBindings[s] = rn_build_reflection_bindings(s, fn[s]->isGL, &info, p->spv[s].bytes, p->spv[s].length);
             {   // a module that reads a descriptor the plug-in does not bind would read it from address zero, which faults the graphics queue of the card

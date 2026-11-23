@@ -266,7 +266,24 @@ RN_AIR_PREPARED_HASH := ba36da596ab127676490b170f8fcfdaae905f0b2426f0d7850e8ec21
 RN_AIR_ADHOC_HASH := e2bea7d552579145871b18d63bfe8b208559e5f02106040a2b8be4271fcee6a8
 RN_AIR_FOR_DARREN_HASH := 54a9d15700f47d9fdd35a73bff2623ac22a6fdec3b3a4288fd4d6bb181998000
 RN_AIR_ALLOWED_HASH ?=
-RN_AIR_FILES := librn_air2spirv.dylib llvm-dis spirv-val libLLVM.dylib libSPIRV-Tools.dylib
+RN_AIR_FILES := librn_air2spirv.dylib libLLVM.dylib
+# The translator disassembles AIR bitcode in-process through the C API of this libLLVM shim: an
+# exec of llvm-dis is impossible inside the window server's sandbox. The shim links the bitcode
+# reader and the IR writer out of the LLVM 19 dist's static libraries and exports only the C
+# calls the translator names, so it cannot collide with any other LLVM in the process.
+RN_LLVM_DIR ?= /Users/Shared/rednavi-air/llvm/dist/LLVM-19.1.7-macOS-X64
+$(OUT)/vk/libLLVM.dylib: $(wildcard $(RN_LLVM_DIR)/lib/*.a)
+	@mkdir -p $(OUT)/vk
+	printf '%s\n' _LLVMContextCreate _LLVMContextDispose _LLVMCreateMemoryBufferWithMemoryRange _LLVMDisposeMemoryBuffer _LLVMParseBitcodeInContext2 _LLVMPrintModuleToString _LLVMDisposeMessage _LLVMDisposeModule > $(OUT)/vk/llvm_exports.txt
+	clang -dynamiclib -arch x86_64 -mmacosx-version-min=13.7 -install_name @rpath/libLLVM.dylib \
+	  -Wl,-exported_symbols_list,$(OUT)/vk/llvm_exports.txt \
+	  -Wl,-u,_LLVMContextCreate -Wl,-u,_LLVMContextDispose -Wl,-u,_LLVMCreateMemoryBufferWithMemoryRange -Wl,-u,_LLVMDisposeMemoryBuffer -Wl,-u,_LLVMParseBitcodeInContext2 -Wl,-u,_LLVMPrintModuleToString -Wl,-u,_LLVMDisposeMessage -Wl,-u,_LLVMDisposeModule \
+	  $(RN_LLVM_DIR)/lib/libLLVMBitReader.a $(RN_LLVM_DIR)/lib/libLLVMBitstreamReader.a $(RN_LLVM_DIR)/lib/libLLVMBinaryFormat.a $(RN_LLVM_DIR)/lib/libLLVMRemarks.a $(RN_LLVM_DIR)/lib/libLLVMCore.a $(RN_LLVM_DIR)/lib/libLLVMTargetParser.a $(RN_LLVM_DIR)/lib/libLLVMSupport.a $(RN_LLVM_DIR)/lib/libLLVMDemangle.a \
+	  -lz -lc++ -lSystem -o $@ 2>/dev/null
+	@echo "built $@"
+ifeq ($(RN_AIR_DIR),$(OUT)/vk)
+$(MTLBUNDLE): $(OUT)/vk/libLLVM.dylib
+endif
 # The licence of the translator travels with it: the library is LGPL-3.0-or-later, and section 4 of that licence asks for the texts to be there (RedNaviMTL/licenses).
 $(MTLBUNDLE): Makefile RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c $(wildcard RedNaviMTL/*.h) RedNavi/rn_uapi.h $(wildcard RedNaviMTL/licenses/*.txt) RedNaviMTL/Info.plist $(wildcard $(RN_RADV_DYLIB) $(addprefix $(RN_AIR_DIR)/,$(RN_AIR_FILES)))
 	@if [ -f "$(RN_AIR_DIR)/librn_air2spirv.dylib" ]; then \
@@ -615,6 +632,13 @@ build/metal_descriptor_pool_test: tests/host/metal_descriptor_pool_test.c RedNav
 test-metal-descriptor-pool: build/metal_descriptor_pool_test
 	env -u RN_VK_DISABLE_DESCRIPTOR_CACHE ./build/metal_descriptor_pool_test
 	RN_VK_DISABLE_DESCRIPTOR_CACHE=1 ./build/metal_descriptor_pool_test
+
+build/metal_descriptor_array_test: tests/host/metal_descriptor_array_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h RedNaviMTL/rn_profile.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include $< -pthread -ldl -o $@
+
+test-metal-descriptor-array: build/metal_descriptor_array_test
+	./build/metal_descriptor_array_test
 
 .PHONY: all clean test mtl diag navi33-p4 check-kernel-firmware check-kernel-psp-firmware check-kernel-rlc-autoload test-metal-descriptor-pool
 

@@ -196,13 +196,16 @@ void rn_vk_sampler_destroy(rn_vk *vk, rn_vk_sampler *s);
 // translator's threads-dynamic kernels, which also take 48 bytes of push constants (push_bytes) per dispatch region and are run with rn_vk_dispatch_threads.
 #define RN_VK_MAX_BINDINGS 64
 enum { RN_VK_BUFFER = 0, RN_VK_SAMPLED_IMAGE = 1, RN_VK_STORAGE_IMAGE = 2, RN_VK_SAMPLER = 3, RN_VK_STATIC_SAMPLER = 4, RN_VK_INPUT_ATTACHMENT = 6 };    // the numbers of rn_air.h
-typedef struct { uint32_t binding; uint32_t writable; uint32_t kind; const rn_vk_sampler_desc *sampler; } rn_vk_binding;   // sampler: for RN_VK_STATIC_SAMPLER
+// count: descriptors of this binding (1 or 0 for a single one): a Metal array of textures, buffers or samplers is one binding
+// whose descriptorCount is the array length; its elements take consecutive Metal indices metal_index..metal_index+count-1 and
+// consecutive rn_vk_arg entries in the args of a dispatch or draw.
+typedef struct { uint32_t binding; uint32_t writable; uint32_t kind; const rn_vk_sampler_desc *sampler; uint32_t count; } rn_vk_binding;   // sampler: for RN_VK_STATIC_SAMPLER
 rn_vk_compute *rn_vk_compute_create(rn_vk *vk, const uint32_t *spirv, size_t bytes, unsigned nbind, const rn_vk_binding *binds, unsigned push_bytes, int specialize_local_size);
 void rn_vk_compute_destroy(rn_vk *vk, rn_vk_compute *c);
 unsigned rn_vk_compute_binding_count(const rn_vk_compute *c);
 
-// What one binding gets in a dispatch: buffer (and the byte offset, covering the buffer from there to its end) for a buffer, image for either image kind, sampler for RN_VK_SAMPLER.
-// Static samplers take nothing.
+// What one descriptor gets in a dispatch or draw: buffer (and the byte offset, covering the buffer from there to its end) for a buffer, image for either image kind, sampler
+// for RN_VK_SAMPLER. Static samplers take nothing. A binding whose rn_vk_binding.count is N>1 consumes N consecutive entries here, one per array element.
 typedef struct { rn_vk_buffer *buffer; uint64_t offset; rn_vk_image *image; rn_vk_sampler *sampler; } rn_vk_arg;
 
 // Records one dispatch, submits it to the compute queue and waits for it (0 on success). The first synchronous version: a command buffer of the Metal side will batch these.

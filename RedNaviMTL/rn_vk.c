@@ -399,7 +399,7 @@ struct rn_vk_image {
 struct rn_vk_sampler { VkSampler s; };
 struct rn_vk_compute {
     VkShaderModule sm; VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkDescriptorPool dp; VkDescriptorSet ds;
-    unsigned nbind, push, binds[RN_VK_MAX_BINDINGS], kinds[RN_VK_MAX_BINDINGS];
+    unsigned nbind, push, binds[RN_VK_MAX_BINDINGS], kinds[RN_VK_MAX_BINDINGS], counts[RN_VK_MAX_BINDINGS];
     int dyn;                                  // threads-dynamic kernels: 48 (upstream) or 32 (native m2v 0.2.0) bytes of push constants per region
     int flat_spec_id;                         // SpecId of flattened WorkgroupSize.x (l[0]*l[1]*l[2]), or -1 for 3-axis (SpecId 0,1,2)
     VkSampler statics[RN_VK_MAX_BINDINGS];
@@ -1434,12 +1434,18 @@ rn_vk_compute *rn_vk_compute_create(rn_vk *vk, const uint32_t *spirv, size_t byt
     if (vk->CreateShaderModule(vk->dev, &smi, NULL, &c->sm) != VK_SUCCESS) goto fail;
     VkDescriptorSetLayoutBinding b[RN_VK_MAX_BINDINGS];
     VkDescriptorPoolSize ps[4] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 0}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 0}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 0}, {VK_DESCRIPTOR_TYPE_SAMPLER, 0}};
+    unsigned nelem = 0;
     for (unsigned i = 0; i < nbind; i++) {
         c->binds[i] = binds[i].binding;
         c->kinds[i] = binds[i].kind;
+        const unsigned cnt = binds[i].count ? binds[i].count : 1;
+        if (binds[i].kind == RN_VK_STATIC_SAMPLER && cnt != 1) goto fail;   // a static sampler has no elements the app can set: arrays of it are refused
+        nelem += cnt;
+        if (nelem > RN_VK_MAX_BINDINGS) goto fail;                          // the write arrays hold this many elements
+        c->counts[i] = cnt;
         const VkDescriptorType t = desc_type(binds[i].kind);
-        b[i] = (VkDescriptorSetLayoutBinding){.binding = binds[i].binding, .descriptorType = t, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
-        for (int k = 0; k < 4; k++) if (ps[k].type == t) ps[k].descriptorCount++;
+        b[i] = (VkDescriptorSetLayoutBinding){.binding = binds[i].binding, .descriptorType = t, .descriptorCount = cnt, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
+        for (int k = 0; k < 4; k++) if (ps[k].type == t) ps[k].descriptorCount += cnt;
         if (binds[i].kind == RN_VK_STATIC_SAMPLER) {
             if (!binds[i].sampler) goto fail;
             VkSamplerCreateInfo si = sampler_info(binds[i].sampler);
@@ -2746,49 +2752,56 @@ typedef struct { uint32_t local[3], groups[3], pc[12]; } region;
 
 // Fills the descriptor writes of one set from the resources of a dispatch or a draw. Every image goes into `in` (it must be current on the card before the work), the ones the shader
 // may write into `out` (copied back afterwards). 0, or 4 (buffer offset) or 6 (resource missing or unusable).
-static int fill_writes(rn_vk *vk, const char *stage, unsigned n, const unsigned *kinds, const unsigned *binds, const VkSampler *statics, const rn_vk_arg *args, VkDescriptorSet set, VkDescriptorSet inset, VkDescriptorBufferInfo *bi,
-                       VkDescriptorImageInfo *ii, VkWriteDescriptorSet *w, rn_vk_image **in, unsigned *nin, rn_vk_image **out, unsigned *nout) {
+static int fill_writes(rn_vk *vk, const char *stage, unsigned n, const unsigned *kinds, const unsigned *binds, const unsigned *counts, const VkSampler *statics, const rn_vk_arg *args, VkDescriptorSet set, VkDescriptorSet inset,
+                       VkDescriptorBufferInfo *bi, VkDescriptorImageInfo *ii, VkWriteDescriptorSet *w, rn_vk_image **in, unsigned *nin, rn_vk_image **out, unsigned *nout) {
+    // args, bi and ii are per element: a binding of `counts[i]` descriptors consumes that many consecutive entries.
+    unsigned ai = 0;
     for (unsigned i = 0; i < n; i++) {
-        w[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = binds[i], .descriptorCount = 1, .descriptorType = desc_type(kinds[i])};
-        const rn_vk_arg *a = &args[i];
-        switch (kinds[i]) {
-        case RN_VK_BUFFER:
-            if (!a->buffer) return 6;
-            if (a->offset % vk->storageAlign) {
-                vk_err(vk, "the %s buffer at the binding %u has the offset %llu, which is not a multiple of the storage buffer offset alignment %llu", stage, binds[i], (unsigned long long)a->offset, (unsigned long long)vk->storageAlign);
-                return 4;
+        const unsigned cnt = counts ? counts[i] : 1;
+        if (!cnt || ai + cnt > RN_VK_MAX_BINDINGS) return 6;
+        w[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = binds[i], .descriptorCount = cnt, .descriptorType = desc_type(kinds[i])};
+        for (unsigned j = 0; j < cnt; j++) {
+            const rn_vk_arg *a = &args[ai + j];
+            switch (kinds[i]) {
+            case RN_VK_BUFFER:
+                if (!a->buffer) return 6;
+                if (a->offset % vk->storageAlign) {
+                    vk_err(vk, "the %s buffer at the binding %u has the offset %llu, which is not a multiple of the storage buffer offset alignment %llu", stage, binds[i], (unsigned long long)a->offset, (unsigned long long)vk->storageAlign);
+                    return 4;
+                }
+                if (a->offset >= a->buffer->size) {
+                    vk_err(vk, "the %s buffer at the binding %u has the offset %llu, which is beyond its %llu bytes", stage, binds[i], (unsigned long long)a->offset, (unsigned long long)a->buffer->size);
+                    return 4;
+                }
+                bi[ai + j] = (VkDescriptorBufferInfo){.buffer = a->buffer->buf, .offset = a->offset, .range = a->buffer->size - a->offset};
+                w[i].pBufferInfo = &bi[ai];
+                break;
+            case RN_VK_SAMPLED_IMAGE:
+            case RN_VK_STORAGE_IMAGE:
+                if (!a->image || (kinds[i] == RN_VK_STORAGE_IMAGE && !a->image->storage)) return 6;
+                ii[ai + j] = (VkDescriptorImageInfo){.imageView = a->image->view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
+                w[i].pImageInfo = &ii[ai];
+                in[(*nin)++] = a->image;
+                if (kinds[i] == RN_VK_STORAGE_IMAGE) out[(*nout)++] = a->image;
+                break;
+            case RN_VK_INPUT_ATTACHMENT:                              // framebuffer fetch: the render target itself (already part of the pass), in the input attachment set
+                if (!a->image || !inset) return 6;
+                w[i].dstSet = inset;
+                ii[ai + j] = (VkDescriptorImageInfo){.imageView = a->image->view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
+                w[i].pImageInfo = &ii[ai];
+                break;
+            case RN_VK_SAMPLER:
+                if (!a->sampler) return 6;
+                ii[ai + j] = (VkDescriptorImageInfo){.sampler = a->sampler->s};
+                w[i].pImageInfo = &ii[ai];
+                break;
+            default:
+                ii[ai + j] = (VkDescriptorImageInfo){.sampler = statics[i]};
+                w[i].pImageInfo = &ii[ai];
+                break;
             }
-            if (a->offset >= a->buffer->size) {
-                vk_err(vk, "the %s buffer at the binding %u has the offset %llu, which is beyond its %llu bytes", stage, binds[i], (unsigned long long)a->offset, (unsigned long long)a->buffer->size);
-                return 4;
-            }
-            bi[i] = (VkDescriptorBufferInfo){.buffer = a->buffer->buf, .offset = a->offset, .range = a->buffer->size - a->offset};
-            w[i].pBufferInfo = &bi[i];
-            break;
-        case RN_VK_SAMPLED_IMAGE:
-        case RN_VK_STORAGE_IMAGE:
-            if (!a->image || (kinds[i] == RN_VK_STORAGE_IMAGE && !a->image->storage)) return 6;
-            ii[i] = (VkDescriptorImageInfo){.imageView = a->image->view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
-            w[i].pImageInfo = &ii[i];
-            in[(*nin)++] = a->image;
-            if (kinds[i] == RN_VK_STORAGE_IMAGE) out[(*nout)++] = a->image;
-            break;
-        case RN_VK_INPUT_ATTACHMENT:                              // framebuffer fetch: the render target itself (already part of the pass), in the input attachment set
-            if (!a->image || !inset) return 6;
-            w[i].dstSet = inset;
-            ii[i] = (VkDescriptorImageInfo){.imageView = a->image->view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
-            w[i].pImageInfo = &ii[i];
-            break;
-        case RN_VK_SAMPLER:
-            if (!a->sampler) return 6;
-            ii[i] = (VkDescriptorImageInfo){.sampler = a->sampler->s};
-            w[i].pImageInfo = &ii[i];
-            break;
-        default:
-            ii[i] = (VkDescriptorImageInfo){.sampler = statics[i]};
-            w[i].pImageInfo = &ii[i];
-            break;
         }
+        ai += cnt;
     }
     return 0;
 }
@@ -3166,7 +3179,7 @@ static int dispatch_regions_locked(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg 
     VkWriteDescriptorSet w[RN_VK_MAX_BINDINGS];
     rn_vk_image *up[RN_VK_MAX_BINDINGS], *down[RN_VK_MAX_BINDINGS];
     unsigned nup = 0, ndown = 0;
-    int fr = fill_writes(vk, "compute", c->nbind, c->kinds, c->binds, c->statics, args, c->ds, VK_NULL_HANDLE, bi, ii, w, up, &nup, down, &ndown);
+    int fr = fill_writes(vk, "compute", c->nbind, c->kinds, c->binds, c->counts, c->statics, args, c->ds, VK_NULL_HANDLE, bi, ii, w, up, &nup, down, &ndown);
     if (fr) return fr;
     VkPipeline pipes[8];
     if (nregs > 8) return 5;
@@ -3313,7 +3326,7 @@ struct rn_vk_render {
     VkPipelineLayout pl;
     VkRenderPass rp, clearColorPass;
     VkPipeline pipe;
-    unsigned n[2], kinds[2][RN_VK_MAX_BINDINGS], binds[2][RN_VK_MAX_BINDINGS];
+    unsigned n[2], kinds[2][RN_VK_MAX_BINDINGS], binds[2][RN_VK_MAX_BINDINGS], counts[2][RN_VK_MAX_BINDINGS];
     VkSampler statics[2][RN_VK_MAX_BINDINGS];
     unsigned nt;
     int blendEnabled;
@@ -3324,17 +3337,26 @@ struct rn_vk_render {
 };
 
 // A set layout from the bindings of one stage; the descriptors of each type are counted into `count` (buffers, sampled images, storage images, samplers).
-static int make_layout(rn_vk *vk, unsigned n, const rn_vk_binding *binds, VkShaderStageFlags stage, unsigned *kinds, unsigned *bn, VkSampler *statics, uint32_t count[4], VkDescriptorSetLayout *out) {
+// The per-binding descriptor counts (array lengths) go to `counts`.
+static int make_layout(rn_vk *vk, unsigned n, const rn_vk_binding *binds, VkShaderStageFlags stage, unsigned *kinds, unsigned *bn, unsigned *counts, VkSampler *statics, uint32_t count[4], VkDescriptorSetLayout *out) {
     if (n > RN_VK_MAX_BINDINGS) return 0;
     VkDescriptorSetLayoutBinding b[RN_VK_MAX_BINDINGS];
-    unsigned nb = 0;
+    unsigned nb = 0, nelem = 0;
     for (unsigned i = 0; i < n; i++) {
         kinds[i] = binds[i].kind;
         bn[i] = binds[i].binding;
-        if (binds[i].kind == RN_VK_INPUT_ATTACHMENT) continue;          // lives in set 3, see rn_vk_render_create
+        const unsigned cnt = binds[i].count ? binds[i].count : 1;
+        counts[i] = cnt;
+        nelem += cnt;
+        if (nelem > RN_VK_MAX_BINDINGS) return 0;
+        if (binds[i].kind == RN_VK_INPUT_ATTACHMENT) {
+            if (cnt != 1) return 0;               // a colour input is one attachment
+            continue;                             // lives in set 3, see rn_vk_render_create
+        }
+        if (binds[i].kind == RN_VK_STATIC_SAMPLER && cnt != 1) return 0;
         const VkDescriptorType t = desc_type(binds[i].kind);
-        b[nb++] = (VkDescriptorSetLayoutBinding){.binding = binds[i].binding, .descriptorType = t, .descriptorCount = 1, .stageFlags = stage};
-        count[t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ? 0 : t == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ? 1 : t == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? 2 : 3]++;
+        b[nb++] = (VkDescriptorSetLayoutBinding){.binding = binds[i].binding, .descriptorType = t, .descriptorCount = cnt, .stageFlags = stage};
+        count[t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ? 0 : t == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ? 1 : t == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? 2 : 3] += cnt;
         if (binds[i].kind == RN_VK_STATIC_SAMPLER) {
             if (!binds[i].sampler) return 0;
             VkSamplerCreateInfo si = sampler_info(binds[i].sampler);
@@ -3411,8 +3433,8 @@ rn_vk_render *rn_vk_render_create(rn_vk *vk, const rn_vk_render_desc *d) {
     sm.codeSize = d->fs_bytes; sm.pCode = d->fs;
     if (d->fs_bytes && vk->CreateShaderModule(vk->dev, &sm, NULL, &r->fs) != VK_SUCCESS) goto fail;
     r->n[0] = d->nvbind; r->n[1] = d->nfbind;
-    if (!make_layout(vk, d->nvbind, d->vbinds, VK_SHADER_STAGE_VERTEX_BIT, r->kinds[0], r->binds[0], r->statics[0], count, &r->dsl[0])) goto fail;
-    if (!make_layout(vk, d->nfbind, d->fbinds, VK_SHADER_STAGE_FRAGMENT_BIT, r->kinds[1], r->binds[1], r->statics[1], count, &r->dsl[1])) goto fail;
+    if (!make_layout(vk, d->nvbind, d->vbinds, VK_SHADER_STAGE_VERTEX_BIT, r->kinds[0], r->binds[0], r->counts[0], r->statics[0], count, &r->dsl[0])) goto fail;
+    if (!make_layout(vk, d->nfbind, d->fbinds, VK_SHADER_STAGE_FRAGMENT_BIT, r->kinds[1], r->binds[1], r->counts[1], r->statics[1], count, &r->dsl[1])) goto fail;
     {   // sets 2 (empty) and 3 (the input attachments of a framebuffer-fetch fragment shader, bindings as the translator numbers them)
         VkDescriptorSetLayoutBinding ib[RN_VK_MAX_BINDINGS];
         unsigned ni = 0;
@@ -4166,11 +4188,16 @@ static int samples_target(const rn_vk_draw *dr, const rn_vk_target *targets, uns
     for (int s = 0; s < 2; s++) {
         const rn_vk_arg *args = s ? dr->fargs : dr->vargs;
         if (!args) continue;
-        for (unsigned i = 0; i < dr->pipe->n[s]; i++) {
-            const unsigned k = dr->pipe->kinds[s][i];
-            if ((k != RN_VK_SAMPLED_IMAGE && k != RN_VK_STORAGE_IMAGE) || !args[i].image) continue;
-            const rn_vk_image *r = args[i].image->base ? args[i].image->base : args[i].image;
-            for (unsigned t = 0; t < nt; t++) if (targets[t].image && (targets[t].image->base ? targets[t].image->base : targets[t].image) == r) return 1;
+        for (unsigned i = 0, ai = 0; i < dr->pipe->n[s]; i++) {
+            const unsigned k = dr->pipe->kinds[s][i], cnt = dr->pipe->counts[s][i] ? dr->pipe->counts[s][i] : 1;
+            if (k == RN_VK_SAMPLED_IMAGE || k == RN_VK_STORAGE_IMAGE) {
+                for (unsigned j = 0; j < cnt; j++) {
+                    if (!args[ai + j].image) continue;
+                    const rn_vk_image *r = args[ai + j].image->base ? args[ai + j].image->base : args[ai + j].image;
+                    for (unsigned t = 0; t < nt; t++) if (targets[t].image && (targets[t].image->base ? targets[t].image->base : targets[t].image) == r) return 1;
+                }
+            }
+            ai += cnt;
         }
     }
     return 0;
@@ -4282,7 +4309,7 @@ int rn_vk_render_pass_attachments(rn_vk_render_batch *batch, const rn_vk_target 
                 bytes > draw->indirect_buffer->size - draw->indirect_offset) return 4;
             hasIndirect = 1;
         }
-        totalBindings += p->n[0] + p->n[1];
+        for (int s = 0; s < 2; s++) for (unsigned i = 0; i < p->n[s]; i++) totalBindings += p->counts[s][i] ? p->counts[s][i] : 1;
     }
     int rc = 2;
     rn_descriptor_pool descriptors = {0};
@@ -4298,7 +4325,7 @@ int rn_vk_render_pass_attachments(rn_vk_render_batch *batch, const rn_vk_target 
     VkDescriptorBufferInfo *bi = vk->passBufInfo;
     VkDescriptorImageInfo *ii = vk->passImgInfo;
     rn_vk_image *disc[9];
-    unsigned nin = 0, nout = 0, ndisc = 0, nw = 0;
+    unsigned nin = 0, nout = 0, ndisc = 0, nw = 0, ne = 0;
     for (unsigned i = 0; i < nt; i++) {
         if (!targets[i].image) continue;
         in[nin++] = targets[i].image;
@@ -4318,7 +4345,7 @@ int rn_vk_render_pass_attachments(rn_vk_render_batch *batch, const rn_vk_target 
         for (int s = 0; s < 2; s++)
             for (unsigned i = 0; i < p->n[s]; i++) {
                 const unsigned k = p->kinds[s][i];
-                cnt[k == RN_VK_BUFFER ? 0 : k == RN_VK_SAMPLED_IMAGE ? 1 : k == RN_VK_STORAGE_IMAGE ? 2 : k == RN_VK_INPUT_ATTACHMENT ? 4 : 3]++;
+                cnt[k == RN_VK_BUFFER ? 0 : k == RN_VK_SAMPLED_IMAGE ? 1 : k == RN_VK_STORAGE_IMAGE ? 2 : k == RN_VK_INPUT_ATTACHMENT ? 4 : 3] += p->counts[s][i] ? p->counts[s][i] : 1;
             }
     }
     if (!render_pool_acquire(vk, batch->count, nalloc, cnt, &descriptors)) goto done;
@@ -4336,9 +4363,10 @@ int rn_vk_render_pass_attachments(rn_vk_render_batch *batch, const rn_vk_target 
             if (!p->n[s]) continue;
             const rn_vk_arg *args = s ? draws[d].fargs : draws[d].vargs;
             if (!args) { rc = 6; goto done; }
-            const int fr = fill_writes(vk, s ? "fragment" : "vertex", p->n[s], p->kinds[s], p->binds[s], p->statics[s], args, sets[3 * d + s], sets[3 * d + 2], bi + nw, ii + nw, w + nw, in, &nin, out, &nout);
+            const int fr = fill_writes(vk, s ? "fragment" : "vertex", p->n[s], p->kinds[s], p->binds[s], p->counts[s], p->statics[s], args, sets[3 * d + s], sets[3 * d + 2], bi + ne, ii + ne, w + nw, in, &nin, out, &nout);
             if (fr) { rc = fr; goto done; }
             nw += p->n[s];
+            for (unsigned i = 0; i < p->n[s]; i++) ne += p->counts[s][i] ? p->counts[s][i] : 1;
         }
     }
     if (nw) vk->UpdateDescriptorSets(vk->dev, nw, w, 0, NULL);
