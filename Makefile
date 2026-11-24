@@ -217,17 +217,20 @@ diag: $(DIAGKEXT)
 # Runtime additionally requires rednavi_navi33_unsafe_p4=1 at boot.
 P4KEXT := $(OUT)/RedNaviNavi33P4.kext
 P4_FLAGS := $(OUT)/.navi33-p4-flags
+# Keep debug symbols, but optimize the P4 probe in every configuration.
+# At -O0 its start() frame alone exceeds the 16 KiB x86_64 kernel stack.
+P4_PROBE_FLAGS := -Os -Wframe-larger-than=12288 -Werror=frame-larger-than
 .PHONY: force-navi33-p4-flags
 force-navi33-p4-flags:
 
 $(P4_FLAGS): force-navi33-p4-flags
 	@mkdir -p $(OUT)
-	@printf '%s\n' 'rlc=$(filter 1,$(NAVI33_RLC_AUTOLOAD_UNSAFE))' 'smu=$(filter 1,$(NAVI33_SMU_MAILBOX_UNSAFE))' > "$@.new"
+	@printf '%s\n' 'rlc=$(filter 1,$(NAVI33_RLC_AUTOLOAD_UNSAFE))' 'smu=$(filter 1,$(NAVI33_SMU_MAILBOX_UNSAFE))' 'probe=$(P4_PROBE_FLAGS)' > "$@.new"
 	@if cmp -s "$@.new" "$@"; then rm "$@.new"; else mv "$@.new" "$@"; fi
 
 $(OUT)/navi33_p4_kern_probe.o: RedNavi/kern_probe.cpp $(P4_FLAGS) $(wildcard RedNavi/*.h compat/include/*/*.h)
 	@mkdir -p $(OUT)
-	$(CXX) $(CXXFLAGS) -DRN_ENABLE_NAVI33_UNSAFE_P4 -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(P4_PROBE_FLAGS) -DRN_ENABLE_NAVI33_UNSAFE_P4 -c $< -o $@
 
 $(OUT)/navi33_p4_kern_info.o: RedNaviP4/kern_info.c
 	@mkdir -p $(OUT)
@@ -256,8 +259,8 @@ endif
 RN_RADV_DYLIB ?= $(OUT)/vk/libvulkan_radeon.dylib
 # The AIR to SPIR-V translator and the tools it runs. They are built elsewhere (the translator is a component of its own under the LGPL,
 # docs/M6_AIR_TRANSLATOR_LICENCE.md) and are copied into the bundle when they are there: the window server may only map executable code under /Library/GPUBundles.
-# The 64-slot plug-in is paired with the upstream build. Its prepared text cache uses function names.
-RN_AIR_DIR ?= $(if $(wildcard /Users/Shared/rednavi-air/vk-upstream64/librn_air2spirv.dylib),/Users/Shared/rednavi-air/vk-upstream64,$(OUT)/vk)
+# Stage the paired in-process translator alongside RADV. RN_AIR_DIR can select a separate staging directory.
+RN_AIR_DIR ?= $(OUT)/vk
 RN_AIR_PREPARED_HASH := ba36da596ab127676490b170f8fcfdaae905f0b2426f0d7850e8ec21f655fd33
 # The ad-hoc signature is reproducible for the same bytes and the same file name (the identifier of an ad-hoc
 # signature is the name of the file and the UUID of the library), so this value names the signed copy that ships in
@@ -265,7 +268,10 @@ RN_AIR_PREPARED_HASH := ba36da596ab127676490b170f8fcfdaae905f0b2426f0d7850e8ec21
 # the Mach-O UUID of the library it loads, and the UUID of the old translator is refused.
 RN_AIR_ADHOC_HASH := e2bea7d552579145871b18d63bfe8b208559e5f02106040a2b8be4271fcee6a8
 RN_AIR_FOR_DARREN_HASH := 54a9d15700f47d9fdd35a73bff2623ac22a6fdec3b3a4288fd4d6bb181998000
+RN_AIR_ABI_V2_HASH := b5438bbd1d0d590109df3b4d9f98270bd566cb8a0a36235f215ef74cdafbcab7
+RN_AIR_ABI_V2_SIGNED_HASH := b7a0a779d07368148fdc0a108800b1efec377e0005d5d3cb66774ceb066dba8d
 RN_AIR_ALLOWED_HASH ?=
+RN_AIR_LEGACY_FILES := llvm-dis spirv-val libSPIRV-Tools.dylib
 RN_AIR_FILES := librn_air2spirv.dylib libLLVM.dylib
 # The translator disassembles AIR bitcode in-process through the C API of this libLLVM shim: an
 # exec of llvm-dis is impossible inside the window server's sandbox. The shim links the bitcode
@@ -282,13 +288,17 @@ $(OUT)/vk/libLLVM.dylib: $(wildcard $(RN_LLVM_DIR)/lib/*.a)
 	  -lz -lc++ -lSystem -o $@ 2>/dev/null
 	@echo "built $@"
 ifeq ($(RN_AIR_DIR),$(OUT)/vk)
+ifneq ($(and $(wildcard $(RN_AIR_DIR)/librn_air2spirv.dylib),$(wildcard $(RN_LLVM_DIR)/lib/libLLVMBitReader.a)),)
 $(MTLBUNDLE): $(OUT)/vk/libLLVM.dylib
 endif
+endif
 # The licence of the translator travels with it: the library is LGPL-3.0-or-later, and section 4 of that licence asks for the texts to be there (RedNaviMTL/licenses).
-$(MTLBUNDLE): Makefile RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c $(wildcard RedNaviMTL/*.h) RedNavi/rn_uapi.h $(wildcard RedNaviMTL/licenses/*.txt) RedNaviMTL/Info.plist $(wildcard $(RN_RADV_DYLIB) $(addprefix $(RN_AIR_DIR)/,$(RN_AIR_FILES)))
+$(MTLBUNDLE): Makefile RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c $(wildcard RedNaviMTL/*.h) RedNavi/rn_uapi.h $(wildcard RedNaviMTL/licenses/*.txt) RedNaviMTL/Info.plist $(wildcard $(RN_RADV_DYLIB) $(addprefix $(RN_AIR_DIR)/,$(RN_AIR_FILES) $(RN_AIR_LEGACY_FILES)))
 	@if [ -f "$(RN_AIR_DIR)/librn_air2spirv.dylib" ]; then \
 	  h=$$(/usr/bin/shasum -a 256 "$(RN_AIR_DIR)/librn_air2spirv.dylib" | cut -d' ' -f1); \
-	  case "$$h" in "$(RN_AIR_PREPARED_HASH)"|"$(RN_AIR_ADHOC_HASH)"|"$(RN_AIR_FOR_DARREN_HASH)"|"$(RN_AIR_ALLOWED_HASH)") ;; \
+	  case "$$h" in "$(RN_AIR_PREPARED_HASH)"|"$(RN_AIR_ADHOC_HASH)"|"$(RN_AIR_FOR_DARREN_HASH)") ;; \
+	    "$(RN_AIR_ABI_V2_HASH)"|"$(RN_AIR_ABI_V2_SIGNED_HASH)"|"$(RN_AIR_ALLOWED_HASH)") \
+	      test -f "$(RN_AIR_DIR)/libLLVM.dylib" || { echo "AIR translator needs libLLVM.dylib in $(RN_AIR_DIR)"; exit 1; } ;; \
 	    *) echo "AIR translator $$h does not match the paired 64-slot build"; exit 1;; esac; \
 	fi
 	@mkdir -p $(MTLBUNDLE)/Contents/MacOS
@@ -297,8 +307,13 @@ $(MTLBUNDLE): Makefile RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metal
 	@if [ "$(RN_MTL_OFFSCREEN_TEST)" = 1 ]; then plutil -replace CFBundleIdentifier -string org.rednavi.RedNaviMTLPreflight $(MTLBUNDLE)/Contents/Info.plist; fi
 	@if [ -f $(RN_RADV_DYLIB) ]; then mkdir -p $(MTLBUNDLE)/Contents/Resources/vk; cp $(RN_RADV_DYLIB) $(MTLBUNDLE)/Contents/Resources/vk/libvulkan_radeon.dylib; $(call SIGN,$(MTLBUNDLE)/Contents/Resources/vk/libvulkan_radeon.dylib); else echo "no RADV at $(RN_RADV_DYLIB): the bundle gets no ICD"; fi
 	@mkdir -p $(MTLBUNDLE)/Contents/Resources/vk
-	@for f in $(RN_AIR_FILES); do \
-	  rm -f $(MTLBUNDLE)/Contents/Resources/vk/$$f; \
+	@set -e; files="$(RN_AIR_FILES)"; \
+	if [ -f "$(RN_AIR_DIR)/librn_air2spirv.dylib" ]; then \
+	  h=$$(/usr/bin/shasum -a 256 "$(RN_AIR_DIR)/librn_air2spirv.dylib" | cut -d' ' -f1); \
+	  case "$$h" in "$(RN_AIR_PREPARED_HASH)"|"$(RN_AIR_ADHOC_HASH)"|"$(RN_AIR_FOR_DARREN_HASH)") files="$$files $(RN_AIR_LEGACY_FILES)";; esac; \
+	fi; \
+	for f in $(RN_AIR_FILES) $(RN_AIR_LEGACY_FILES); do rm -f "$(MTLBUNDLE)/Contents/Resources/vk/$$f"; done; \
+	for f in $$files; do \
 	  if [ -f "$(RN_AIR_DIR)/$$f" ]; then cp "$(RN_AIR_DIR)/$$f" $(MTLBUNDLE)/Contents/Resources/vk/ || exit 1; $(call SIGN,$(MTLBUNDLE)/Contents/Resources/vk/$$f); echo "the bundle has $$f"; fi; \
 	done
 	@mkdir -p $(MTLBUNDLE)/Contents/Resources/licenses; cp RedNaviMTL/licenses/*.txt $(MTLBUNDLE)/Contents/Resources/licenses/; echo "the bundle has the licence of the translator"
@@ -309,6 +324,15 @@ $(MTLBUNDLE): Makefile RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metal
 $(OUT)/mtl_probe: RedNaviMTL/mtl_probe.m
 	@mkdir -p $(OUT)
 	clang -arch x86_64 -mmacosx-version-min=12.0 -framework Metal -framework Foundation $< -o $@
+
+# A real window presented to the current WindowServer. Run in the GUI session.
+.PHONY: test-window-compositor
+test-window-compositor: $(OUT)/rn_window_compositor_test
+	RN_METAL_COMPUTE=1 /usr/bin/perl -e 'alarm 25; exec @ARGV or die $$!' "$<"
+
+$(OUT)/rn_window_compositor_test: tools/rn_window_compositor_test.m
+	@mkdir -p $(OUT)
+	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12 -fobjc-arc -framework Cocoa -framework Metal -framework QuartzCore $< -o $@
 
 $(OUT)/rn_display_rate: tools/rn_display_rate.m
 	@mkdir -p $(OUT)

@@ -6,13 +6,13 @@ set -eu
 SRC=${1:?usage: rn_stage_mtl_bundle.sh /absolute/RedNaviMTLDriver.bundle}
 [ "$(id -u)" = 0 ] || { echo 'run with sudo' >&2; exit 1; }
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$SRC/Contents/Info.plist")" = org.rednavi.RedNaviMTLDriver ] || exit 1
-codesign --verify --strict "$SRC"
+codesign --verify --deep --strict "$SRC"
 DST=/Library/GPUBundles/RedNaviMTLDriver.bundle
 STAGE=$(mktemp -d /private/tmp/rednavi-mtl-install.XXXXXX)
 ditto "$SRC" "$STAGE/RedNaviMTLDriver.bundle"
 chown -R root:wheel "$STAGE/RedNaviMTLDriver.bundle"
 chmod -R 755 "$STAGE/RedNaviMTLDriver.bundle"
-codesign --verify --strict "$STAGE/RedNaviMTLDriver.bundle"
+codesign --verify --deep --strict "$STAGE/RedNaviMTLDriver.bundle"
 mkdir -p /Library/RedNavi/Backups
 BACKUP=/Library/RedNavi/Backups/RedNaviMTLDriver-$(date '+%Y%m%d-%H%M%S').bundle
 if [ -e "$DST" ]; then
