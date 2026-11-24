@@ -861,6 +861,7 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
         uint32_t direct = 0;
         if (prov && framesSym && prov->callPlatformFunction(framesSym, true, &direct, nullptr, nullptr, nullptr) == kIOReturnSuccess && direct) {
             if (say) rnNote("  the plug-in puts the frames into the scanout itself: not copied");
+            rnPublishDisplayReady();
             return 0;
         }
     }

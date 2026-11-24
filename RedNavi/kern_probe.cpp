@@ -660,7 +660,7 @@ class RedNaviProbe : public IOService {
     // gpuVa: the buffer's address in the GART window (0 for a buffer that is not mapped there); bus: the bus address of each of its 4 KB pages, from which the user address spaces get their PTEs.
     // A VRAM buffer has no md/dma/bus: vramOff is its offset in VRAM (physically contiguous, 4 KB aligned), dom is RN_BO_VRAM or RN_BO_VRAM_VISIBLE, and a visible one has vmd, the
     // sub-range of the PCI aperture it occupies, which is what the caller maps. A slot is free when size is 0.
-    struct RNBo { IOBufferMemoryDescriptor *md; IODMACommand *dma; uint64_t gpuVa; uint32_t size; uint64_t *bus; bool gart; IOMemoryDescriptor *vmd; uint64_t vramOff; uint32_t dom; bool fixed; bool quarantined; bool navi33; IOMemoryDescriptor *imported; uint32_t extraRefs; IOMemoryDescriptor *umd; };   // umd: a buffer over a caller's memory (RN_UC_BO_USERPTR), wired by prepare(); md is then null
+    struct RNBo { IOBufferMemoryDescriptor *md; IODMACommand *dma; uint64_t gpuVa; uint32_t size; uint64_t *bus; bool gart; IOMemoryDescriptor *vmd; uint64_t vramOff; uint32_t dom; bool fixed; bool quarantined; bool navi33; IOMemoryDescriptor *imported; uint32_t extraRefs; bool importReadOnly; };
     // VRAM that no one else in the kext uses, handed out in 4 KB pages by first fit from a sorted list of free ranges that merge when they touch. A range allocator, not a buddy
     // system: buffers come in any size up to 1 GB, a buddy system would round a 640 MB buffer up to 1 GB, and the list stays short because a buffer's neighbours are merged on free.
     struct VramPool {
@@ -967,7 +967,7 @@ class RedNaviProbe : public IOService {
     int resetGfxQueue(uint32_t info[4]);           // the same for the graphics queue
     IOLock *boLock {nullptr};                      // the buffer table and the window allocator
     int createHostBo(uint32_t size, bool writeCombine = false, bool gart = true);
-    int importNavi33HostBo(task_t task, uint64_t address, uint32_t size);
+    int importHostBo(task_t task, uint64_t address, uint32_t size, bool readOnly);
     int importNavi33SharedSurfaceBo(uint32_t iosurfaceId, uint32_t plane, uint64_t bytes);
     IOReturn handleSharedSurface(const rn_uc_shared_surface_req &req, rn_uc_shared_surface_resp &resp);
     void publishNavi33SharedSurfaces();
@@ -1125,7 +1125,7 @@ private:
     uint32_t selRate {0x06};       // DisplayPort link rate code for that mode
     uint32_t selPitch {1920};      // scanout pitch in pixels
     void selectMode();
-    volatile uint32_t gpuDirect {0};   // 1 while the Metal plug-in puts the desktop into the scanout itself (RN_PRESENT_FRAME_DONE), cleared when its connection closes; the display pipe of RedNaviAccel2 reads it ("rednavi-gpu-frames")
+    const IOUserClient *gpuFrameOwner {nullptr};   // surface 0 is written by this client, under modeLock
     IOReturn callPlatformFunction(const OSSymbol *name, bool waitForFunction, void *p1, void *p2, void *p3, void *p4) APPLE_KEXT_OVERRIDE;
     void applyMode(const rn_mode &m);
     void quiescePipe();
@@ -3094,6 +3094,7 @@ IOReturn RedNaviProbe::setModeLive(uint32_t index) {
     IOLockLock(modeLock);
     IOReturn rc = kIOReturnSuccess;
     if (static_cast<int>(index) != selIndex) {
+        gpuFrameOwner = nullptr;
         const int prevIndex = selIndex;
         const rn_mode prevMode = selMode;
         IOLog("RedNavi: live mode change to %ux%u@%u\n", m.hactive, m.vactive, m.refresh_hz);
@@ -3224,6 +3225,12 @@ IOReturn RedNaviProbe::callPlatformFunction(const OSSymbol *name, bool waitForFu
     if (name && name->isEqualTo("rednavi-dcn-restore-surface")) return restoreDirectScanout();
     if (name && name->isEqualTo("rednavi-dcn-vblank-phase"))
         return navi33VBlankPhase(static_cast<uint64_t *>(p1), static_cast<uint64_t *>(p2));
+    if (name && name->isEqualTo("rednavi-gpu-frames") && p1 && modeLock) {
+        RNLockGuard guard(modeLock);
+        *static_cast<uint32_t *>(p1) = gpuFrameOwner && !frontSurface && !directScanoutOwner && !directFlipFailed &&
+            (navi33Card ? liveSurface.valid && !navi33Scan.pendingSurface : fbReady && !liveSwitch);
+        return kIOReturnSuccess;
+    }
     if (name && name->isEqualTo("rednavi-open-bridge-client") && p1)
         return openBridgeUserClient(*static_cast<const BridgeUserClientOpen *>(p1));
     return IOService::callPlatformFunction(name, waitForFunction, p1, p2, p3, p4);
@@ -3908,7 +3915,6 @@ void RedNaviProbe::publishNavi33Irq() {
 class IOAccelRedNaviClient : public IOUserClient {
     OSDeclareDefaultStructors(IOAccelRedNaviClient)
     static constexpr uint32_t kMaxHandles = 32768;
-    bool setDirect {false};                        // this connection set RedNaviProbe::gpuDirect
     RedNaviProbe *gpuOwner {nullptr};
     IOLock *lock {nullptr};
     uint32_t activeWaits {0};                      // threads currently waiting with `lock` released
@@ -3921,7 +3927,6 @@ class IOAccelRedNaviClient : public IOUserClient {
     struct Map { uint64_t va; uint64_t size; uint32_t handle; bool used; };
     static constexpr uint32_t kMaxMaps = 65536;
     Map *maps {nullptr};                           // what is mapped in this connection's address space
-    task_t ownerTask {nullptr};                    // the process that opened the connection (RN_UC_BO_USERPTR wires its memory)
     int vmid {0};
     int fenceIdx {-1};                             // the context's fence: a kernel-owned page, the GPU writes the sequence number of each finished submit to its first dword
     uint32_t seqSubmitted {0};                     // the compute queue's counter (bit 31 clear)
@@ -4484,7 +4489,32 @@ public:
                 uint32_t h = 0;
                 while (h < kMaxHandles && boIdx[h] >= 0) h++;
                 if (h == kMaxHandles) { rc = kIOReturnNoResources; break; }
-                const int idx = gpuOwner->importNavi33HostBo(importTask, in.address, static_cast<uint32_t>(in.size));
+                const int idx = gpuOwner->importHostBo(importTask, in.address, static_cast<uint32_t>(in.size), true);
+                if (idx < 0) { rc = kIOReturnNoResources; break; }
+                boIdx[h] = idx;
+                boUsed++;
+                auto &out = *static_cast<rn_uc_bo_info *>(args->structureOutput);
+                out = {};
+                out.handle = h + 1;
+                out.size = in.size;
+                rc = kIOReturnSuccess;
+            }
+            break;
+        case RN_UC_BO_USERPTR:
+            if (sized(args, sizeof(rn_uc_bo_userptr), sizeof(rn_uc_bo_info))) {
+                if (vmid <= 0) { rc = kIOReturnUnsupported; break; }
+                if (!importTask || importTask == kernel_task || current_task() != importTask) {
+                    rc = kIOReturnNotPermitted;
+                    break;
+                }
+                const auto &in = *static_cast<const rn_uc_bo_userptr *>(args->structureInput);
+                constexpr uint64_t userLimit = 1ull << 47;
+                if (in.flags || !in.addr || !in.size || in.size > RedNaviProbe::kBoMaxBytes ||
+                    ((in.addr | in.size) & 4095) || in.addr >= userLimit || in.size > userLimit - in.addr) break;
+                uint32_t h = 0;
+                while (h < kMaxHandles && boIdx[h] >= 0) h++;
+                if (h == kMaxHandles) { rc = kIOReturnNoResources; break; }
+                const int idx = gpuOwner->importHostBo(importTask, in.addr, static_cast<uint32_t>(in.size), false);
                 if (idx < 0) { rc = kIOReturnNoResources; break; }
                 boIdx[h] = idx;
                 boUsed++;
@@ -5251,7 +5281,7 @@ void RedNaviProbe::destroyBoLocked(int idx) {
     if (bos[idx].dma) { bos[idx].dma->complete(); bos[idx].dma->clearMemoryDescriptor(); bos[idx].dma->release(); }
     if (bos[idx].imported) {
         hostImportBytes -= bos[idx].size;
-        bos[idx].imported->complete(kIODirectionOut);
+        bos[idx].imported->complete(bos[idx].importReadOnly ? kIODirectionOut : kIODirectionInOut);
         bos[idx].imported->release();
     } else {
         bos[idx].md->release();
@@ -5348,7 +5378,7 @@ bool RedNaviProbe::vmMap(int vmid, int boIdx, uint32_t boPage, uint64_t vaPage, 
     const uint64_t vramPa = bos[boIdx].vramOff;           // the PTE of a local page holds the offset in VRAM, not the MC address (measured 2026-11-02: with 0x80_0000_0000 added the GPU's writes vanish)
     static int ucUserptr = -1;                             // boot-arg rednavi_userptr_uc=1: map the buffers over a program's memory uncached like the rest of system memory (the way before 2026-11-08)
     if (ucUserptr < 0) { uint32_t v = 0; ucUserptr = PE_parse_boot_argn("rednavi_userptr_uc", &v, sizeof(v)) && v == 1; }
-    const bool ncData = bos[boIdx].umd && !ucUserptr;
+    const bool ncData = bos[boIdx].imported && !ucUserptr;
     uint64_t ptb = 0;
     bool ok = true;
     uint32_t done = 0;
@@ -5521,7 +5551,7 @@ bool RedNaviProbe::navi33VmMap(uint32_t vmid, int boIdx, uint32_t boPage, uint64
         for (uint32_t j = 0; j < count; j++) {
             const uint32_t index = boPage + done + j;
             const uint64_t pte = vram ? rn_vram_pte(b.vramOff + static_cast<uint64_t>(index) * 4096ull)
-                                      : rn_system_pte(b.bus[index], b.imported != nullptr);
+                                      : rn_system_pte(b.bus[index], b.importReadOnly);
             rn_vm_write_pte(&gpu, ptb, first + j, pte);
         }
         navi33VmPoolPages.addLeafEntries(static_cast<uint32_t>((ptb - navi33VmPool) / 4096ull), count);
@@ -5845,17 +5875,17 @@ int RedNaviProbe::createHostBo(uint32_t size, bool writeCombine, bool gart) {
 // the native path opened, above the pages the native path owns. The pages are
 // new to the hub, so no invalidation is needed for them (the same reason the
 // boot path does not need one for the queue memory).
-// Import pinned user pages exclusively through the VMID's read-only PTEs.
-// The pages have no GART address and no driver-provided CPU mapping.
-int RedNaviProbe::importNavi33HostBo(task_t task, uint64_t address, uint32_t size) {
+// Pinned user pages have no GART address or driver-provided CPU mapping.
+int RedNaviProbe::importHostBo(task_t task, uint64_t address, uint32_t size, bool readOnly) {
     RNLockGuard guard(boLock);
     if (!bos || boBytes + size > boBudget || hostImportBytes + size > 512ull * 1024 * 1024) return -1;
     uint32_t slot = 0;
     while (slot < boCount && bos[slot].size) slot++;
     if (slot == kBoCap) return -1;
-    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(address, size, kIODirectionOut, task);
+    const IODirection direction = readOnly ? kIODirectionOut : kIODirectionInOut;
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(address, size, direction, task);
     if (!md) return -1;
-    if (md->prepare(kIODirectionOut) != kIOReturnSuccess) { md->release(); return -1; }
+    if (md->prepare(direction) != kIOReturnSuccess) { md->release(); return -1; }
     IODMACommand *dma = IODMACommand::withSpecification(kIODMACommandOutputHost64, rn_dma::kGmc11DmaAddressBits,
         0, IODMACommand::kMapped, 0, 4096, nullptr, nullptr);
     const uint32_t pages = size / 4096;
@@ -5876,14 +5906,15 @@ int RedNaviProbe::importNavi33HostBo(task_t task, uint64_t address, uint32_t siz
     if (!ready) {
         if (bus) IOFree(bus, busBytes);
         if (dma) { dma->clearMemoryDescriptor(); dma->release(); }
-        md->complete(kIODirectionOut);
+        md->complete(direction);
         md->release();
         return -1;
     }
     if (slot == boCount) boCount++;
     bos[slot] = {nullptr, dma, 0, size, bus, false};
-    bos[slot].navi33 = true;
+    bos[slot].navi33 = navi33Card;
     bos[slot].imported = md;
+    bos[slot].importReadOnly = readOnly;
     boBytes += size;
     hostImportBytes += size;
     return static_cast<int>(slot);
@@ -6269,12 +6300,20 @@ int RedNaviProbe::present(const IOUserClient *owner, uint32_t surface, bool wait
     if (!owner || !modeLock) return -EINVAL;
     RNLockGuard guard(modeLock);
     if (directScanoutOwner || (directFlipFailed && surface) || (legacyScanoutOwner && legacyScanoutOwner != owner)) return -EBUSY;
+    if (surface == RN_PRESENT_FRAME_DONE) {
+        if (wait || check || frontSurface || directFlipFailed ||
+            (navi33Card ? !liveSurface.valid || navi33Scan.pendingSurface : !fbReady || liveSwitch)) return -EINVAL;
+        if (gpuFrameOwner && gpuFrameOwner != owner) return -EBUSY;
+        gpuFrameOwner = owner;
+        return kScanOk;
+    }
     // Published framebuffer geometry does not populate selMode on Navi 33.
     // Its scanout addresses must come from the live DCN state.
     if (navi33Card) {
         const int status = presentNavi33(surface, wait, check);
-        if (status == kScanOk) legacyScanoutOwner = owner;
+        if (status == kScanOk) { legacyScanoutOwner = owner; gpuFrameOwner = nullptr; }
         if (status == kScanRestored) {
+            gpuFrameOwner = nullptr;
             legacyScanoutOwner = nullptr;
             directFlipFailed = false;
         }
@@ -6289,6 +6328,7 @@ int RedNaviProbe::present(const IOUserClient *owner, uint32_t surface, bool wait
     wr(addr, static_cast<uint32_t>(mc));
     frontSurface = surface;
     legacyScanoutOwner = surface ? owner : nullptr;
+    gpuFrameOwner = nullptr;
     if (!wait) return 0;
     for (int i = 0; i < 5000; i++) {                                         // up to 50 ms: three frames at 60 Hz
         if (!(rd(flipCtl) & (1u << 8)) && rd(earliest) == static_cast<uint32_t>(mc) && rd(earliestHi) == static_cast<uint32_t>(mc >> 32)) return 0;
@@ -6324,6 +6364,7 @@ IOReturn RedNaviProbe::acquireDirectScanout(const IOUserClient *owner, const rn_
         return kIOReturnNotReady;
     }
     directScanoutOwner = owner;
+    gpuFrameOwner = nullptr;
     return kIOReturnSuccess;
 }
 
@@ -6389,6 +6430,7 @@ void RedNaviProbe::closeScanout(const IOUserClient *owner) {
     if (!modeLock) return;
     if (navi33Card) {
         RNLockGuard guard(modeLock);
+        if (owner == gpuFrameOwner) gpuFrameOwner = nullptr;
         if (owner == directScanoutOwner) {
             if (frontSurface || navi33Scan.pendingSurface || directFlipFailed) directFlipFailed = presentNavi33(0, true, false) != kScanRestored;
             directScanout.clear();
@@ -6402,6 +6444,7 @@ void RedNaviProbe::closeScanout(const IOUserClient *owner) {
     bool restore = false;
     {
         RNLockGuard guard(modeLock);
+        if (owner == gpuFrameOwner) gpuFrameOwner = nullptr;
         restore = owner == legacyScanoutOwner && frontSurface != 0;
     }
     if (restore) present(owner, 0, false);
@@ -15772,10 +15815,10 @@ void RedNaviProbe::stop(IOService *provider) {
     releaseAllSharedSurfaces();
     if (retainDma) IOLog("RedNavi: GPU shutdown not verified; host DMA backing retained until reboot\n");
     for (uint32_t i = 0; bos && i < boCount; i++) {
-        if (bos[i].quarantined || (retainDma && bos[i].md) || (navi33NativeReady && bos[i].imported)) continue;
+        if (bos[i].quarantined || (retainDma && (bos[i].md || bos[i].imported)) || (navi33NativeReady && bos[i].imported)) continue;
         if (bos[i].dma) { bos[i].dma->complete(); bos[i].dma->clearMemoryDescriptor(); bos[i].dma->release(); }
         if (bos[i].md) bos[i].md->release();
-        if (bos[i].imported) { bos[i].imported->complete(kIODirectionOut); bos[i].imported->release(); }
+        if (bos[i].imported) { bos[i].imported->complete(bos[i].importReadOnly ? kIODirectionOut : kIODirectionInOut); bos[i].imported->release(); }
         if (bos[i].vmd) bos[i].vmd->release();
         if (bos[i].bus) IOFree(bos[i].bus, sizeof(uint64_t) * (bos[i].size / 4096));
     }

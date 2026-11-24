@@ -400,6 +400,10 @@ static void test_surface_seed(void) {
     assert(rn_surface_seed_wrapper_unchanged(1, 1, 1, 1, 1));
     assert(!rn_surface_seed_wrapper_unchanged(0, 0, 1, 1, 1));  // fresh wrapper over recycled IOSurfaceID with same seed
     assert(!rn_surface_seed_wrapper_unchanged(1, 2, 1, 1, 1));  // wrapper saw a different seed than cached image
+    assert(rn_surface_requires_pixel_check(1920, 24));
+    assert(rn_surface_requires_pixel_check(1876, 24));
+    assert(rn_surface_requires_pixel_check(3840, 48));
+    assert(!rn_surface_requires_pixel_check(1920, 1080));
 }
 
 // The audit of the seed counts the comparisons of a window. The counters are drained when the line of the plug-in is written: a

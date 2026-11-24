@@ -3,6 +3,7 @@
 #import "../../RedNaviMTL/compute.m"
 #include <assert.h>
 
+int rn_diag;
 void rn_log(const char *format, ...) { (void)format; }
 
 @interface RNHostCommand : RedNaviMTLCommandBuffer {
@@ -274,15 +275,16 @@ static void test_swizzle_and_encoder_fixes(void) {
     kinfo.bindings[3] = (rn_air_binding){.metal_index = 3, .binding = 0, .writable = 1, .kind = RN_AIR_THREADGROUP_BUFFER, .dim = 256};
     rn_vk_binding vbinds[RN_VK_MAX_BINDINGS];
     rn_vk_sampler_desc vsds[RN_VK_MAX_BINDINGS];
-    unsigned vmi[RN_VK_MAX_BINDINGS], vkind[RN_VK_MAX_BINDINGS], ndesc = 0;
+    unsigned vmi[RN_VK_MAX_BINDINGS], vkind[RN_VK_MAX_BINDINGS], counts[RN_VK_MAX_BINDINGS], ndesc = 0;
     uint32_t tgMask = 0;
-    NSString *err = rn_collect_compute_bindings(&kinfo, vbinds, vsds, vmi, vkind, &ndesc, &tgMask);
+    NSString *err = rn_collect_compute_bindings(&kinfo, vbinds, vsds, vmi, vkind, counts, &ndesc, &tgMask);
     assert(!err && ndesc == 2 && tgMask == ((1u << 0) | (1u << 3)));
+    assert(counts[0] == 1 && counts[1] == 1);
     assert(vbinds[0].binding == 0 && vbinds[0].kind == RN_VK_BUFFER && vmi[0] == 0 && vkind[0] == RN_AIR_BUFFER);
     assert(vbinds[1].binding == 32 && vbinds[1].kind == RN_VK_SAMPLED_IMAGE && vmi[1] == 0 && vkind[1] == (RN_AIR_NULL_TEXTURE | (1u << 8)));
 
     kinfo.bindings[1].metal_index = RN_MTL_MAX_THREADGROUP;
-    assert(rn_collect_compute_bindings(&kinfo, vbinds, vsds, vmi, vkind, &ndesc, &tgMask) != nil);
+    assert(rn_collect_compute_bindings(&kinfo, vbinds, vsds, vmi, vkind, counts, &ndesc, &tgMask) != nil);
 }
 
 static void test_tier1_metal_features(void) {

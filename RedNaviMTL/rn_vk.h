@@ -285,6 +285,8 @@ int rn_vk_render_batch_writes_image(const rn_vk_render_batch *batch, const rn_vk
 // Records a copy after the batch's final use of an image it wrote.
 // The caller may publish the reserved scanout slot after finish succeeds.
 int rn_vk_render_batch_scanout(rn_vk_render_batch *batch, rn_vk_image *image, uint32_t surface);
+// Records a full image copy in a batch, using its fence and failure handling.
+int rn_vk_render_batch_copy_image(rn_vk_render_batch *batch, rn_vk_image *src, rn_vk_image *dst);
 // Records a VRAM->VRAM image-to-buffer copy after the batch's final write to `image` for cross-process IOSurface sharing.
 int rn_vk_render_batch_export_shared(rn_vk_render_batch *batch, rn_vk_image *image, rn_vk_buffer *dest);
 // Suppresses the staging readback for an image written by this batch (marks hostStale and invalidates the mirror on execution).

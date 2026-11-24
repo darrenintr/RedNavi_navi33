@@ -29,6 +29,12 @@ static inline int rn_surface_seed_fast_path_enabled(void) {
     return !(value && strcmp(value, "0") == 0);
 }
 
+// WindowServer's menu bar strips can change pixels at the same IOSurface seed.
+// They are cheap to compare on each read, including at doubled resolution.
+static inline int rn_surface_requires_pixel_check(uint32_t width, uint32_t height) {
+    return width >= 256 && height != 0 && height <= 48;
+}
+
 // The seed of the surface is the seed of the last sync: when it did not move,
 // the host copy is the content of the surface and the image holds it already.
 // The baseline is only good when the last sync succeeded: a failed sync

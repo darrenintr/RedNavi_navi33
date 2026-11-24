@@ -4607,6 +4607,14 @@ static void record_copy(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *src, rn_vk_i
     VkMemoryBarrier done_ = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT};
     vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &done_, 0, NULL, 0, NULL);
 }
+int rn_vk_render_batch_copy_image(rn_vk_render_batch *batch, rn_vk_image *src, rn_vk_image *dst) {
+    if (!src || !dst || src->w != dst->w || src->h != dst->h || src->fmt != dst->fmt ||
+        !batch_record_image_state(batch, src) || !batch_record_image_state(batch, dst)) return 0;
+    record_copy(batch->vk, batch->cb, src, dst);
+    batch->count++;
+    return 1;
+}
+
 int rn_vk_image_copy(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst) {
     if (!src || !dst || src->w != dst->w || src->h != dst->h || src->fmt != dst->fmt) return 6;
     lock_submit(vk);                             // the command pool and the queue are single: also when the caller is not the committing thread
