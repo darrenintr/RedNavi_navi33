@@ -17,11 +17,15 @@ Two card lines live in this repository. The **Navi 33** line is the current one:
 
 - `RedNaviP4/`: the probe kext for the **RX 7600** (`kern_probe.cpp`; every stage that writes to the card is opt-in through a `rednavi_*` boot-arg), built by `make navi33-p4` and installed as `RedNaviNavi33P4.kext`. This is the kext on the machine today.
 - `RedNavi/`: the probe kext of the older **Navi 32** line (`kern_probe.cpp`, the RX 7800 XT; `smu13.cpp`, the generated `dcn_reglist.h` and `dcn_replay.h`).
-- `RedNaviAccel2/`: the accelerator kext that lets `IOAcceleratorFamily2` start on the card, so that WindowServer can composite through the Metal plug-in.
+- `RedNaviAccel2/`: the accelerator kext that lets `IOAcceleratorFamily2` start on the card, so that WindowServer can composite through the Metal plug-in. It attaches after the probe registers.
+- `RedNaviAccel/`: the first accelerator skeleton of the M6 study; still built by `make`, and its `IOGraphicsAccelerator2.h` is the family header `RedNaviAccel2` builds on.
+- `RedNaviDiag/`: a diagnostic-only Navi 33 observer kext, deliberately not in `all` — built by `make diag`.
+- `RedNaviMTL/`: the Metal plug-in (Metal on RADV), `RedNaviMTLDriver.bundle` under `/Library/GPUBundles`. `compute.m` is the driver; `rn_vk.c` is the Vulkan core; `rn_air.c` translates AIR to SPIR-V in-process through a libLLVM shim (WindowServer's sandbox cannot exec `llvm-dis`). Surfaces the shape of menu-bar strips are pixel-compared on every read — the IOSurface-seed fast path cannot skip them.
 - `RedNaviFB/`: the `IOFramebuffer` kext. It is separate because IOGraphicsFamily is in the system kernel collection, which OpenCore cannot link against; see `docs/DP_BRINGUP.md` for installing it.
 - `mesa-bridge/`: Mesa's `ac_drm_*` layer over the kext's user client, the RADV patch set and the Vulkan test programs (`mesa-bridge/README.md`, `docs/M5_MESA_BUILD.md`). `RedNavi/rn_uapi.h` is the kext's user interface and must stay in step with the bridge's copy.
 - `compat/`: LinuxKPI-style compatibility layer (`docs/COMPAT.md`). `tests/host/`: host tests, run with `make test`.
-- `tools/`: Python helpers (IP discovery decoder, VBIOS and EDID parsers, firmware header generators, Linux register-dump scripts).
+- `tools/`: Python helpers (IP discovery decoder, VBIOS and EDID parsers, firmware header generators, Linux register-dump scripts) and the host-built harnesses (`mtl_init_harness.m`, `rn_window_compositor_test.m`).
+- `scripts/`: install and boot helpers — `rn_gpu_desktop_boot.sh` (the GPU desktop takeover; it waits for loginwindow to arm its session before WindowServer is replaced), `rn_stage_mtl_bundle.sh`/`rn_install_plugin.sh` (bundle staging and swap; the install needs a reboot, not a `killall WindowServer`).
 - `docs/logs/`: raw dumps from real runs, with vendor firmware and monitor serial numbers left out.
 - Mesa trees live outside the repository. There is exactly one canonical tree, `/Users/Shared/rednavi-air/mesa-src/mesa-bd830ce2ee` (patched with `mesa-bridge/patches/0001-radv-darwin-iokit.patch`; `.rednavi-patch-rev` records the applied patch's sha256), and one development tree, `build/phase345-mesa`, whose `src/` is rsynced from canonical before experiments. `libvulkan_radeon.dylib` for `build/Release/vk/` and any bundle comes from the canonical tree only — a dylib built anywhere else must not be staged or installed (see `docs/M5_MESA_BUILD.md`).
 

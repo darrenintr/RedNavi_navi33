@@ -81,6 +81,29 @@ display with it (the scanout memory of the pipe is the surface of the card).
 The desktop is not composed by the GPU yet: the Metal plug-in is not installed
 and the pipe of the family refuses its transaction, and that is the next rung.
 
+That rung is done. On the card since then (verified on the RX 7600,
+2026-11-18 to 2026-11-24): the pipe of the family takes its transaction, the
+Metal plug-in composes the desktop and puts its frames into the scanout
+itself (the accelerator asks `rednavi-gpu-frames` and copies nothing), the
+grey rectangles of blended draws are gone (a colour barrier after the draws
+that share a pass, `RN_VK_BLENDSYNC=0` to dig), and the Metal test suite of
+the repository passes on four boots in a row with the accelerator attaching
+after the probe registers. The AIR-to-SPIR-V translation moved into the
+plug-in's own process (a libLLVM shim disassembles the bitcode through the C
+API — the window server's sandbox cannot exec `llvm-dis`), and the
+translator's ABI v2 pairs with that shim. Depth and stencil formats exist,
+cube textures are six-layer arrays, and OpenGL draws go through Apple's
+Metal GL renderer. The confirmed DCN flips sit at the vsync cap of the
+negotiated mode (58.8 to 59.9 per second on a 60 Hz boot) with no copy of
+the scanout on the CPU; the offscreen compositor path renders 354.7 fps at
+1080p. What is left between this and a fluid desktop is CPU cost per frame —
+the writeback of the frame into its IOSurface, the polling of every wait,
+the per-frame surface bookkeeping — and it is written down, workstream by
+workstream with the measurement that motivates each one, in
+`DESKTOP_PERFORMANCE.md`. The boot path of the GPU desktop now waits for
+loginwindow to arm its session before WindowServer is replaced; killing it
+mid-startup on a cold boot left a black screen.
+
 Notes:
 - The path from the running DMCUB to a first picture is laid out step by step in `DC_PLAN.md`.
 - Unsupported Metal characteristics on the current `RedNaviMTL/` path, ranked from most severe to lightest as a to-do list, are tracked in `M6_METAL_ROADMAP.md`.
