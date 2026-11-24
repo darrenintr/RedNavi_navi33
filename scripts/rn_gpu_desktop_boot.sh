@@ -13,24 +13,45 @@
 # the start of every process, and it can be made over SSH without a password.
 set -eu
 
-LOG=/Users/Shared/rednavi-live/boot-gpu.log
-DOMAIN=/Library/Preferences/com.apple.CoreDisplay
-OFF_GATE=/Users/Shared/rednavi-off
-DIRECT_GATE=/Users/Shared/rednavi-dcn-direct
-FAILED_GATE=/Users/Shared/rednavi-boot-failed
-STATE_FILE=/Users/Shared/rednavi-gpu-desktop-state
+LOG=${RN_BOOT_GPU_LOG:-/Users/Shared/rednavi-live/boot-gpu.log}
+DOMAIN=${RN_BOOT_GPU_DOMAIN:-/Library/Preferences/com.apple.CoreDisplay}
+OFF_GATE=${RN_BOOT_GPU_OFF_GATE:-/Users/Shared/rednavi-off}
+DIRECT_GATE=${RN_BOOT_GPU_DIRECT_GATE:-/Users/Shared/rednavi-dcn-direct}
+FAILED_GATE=${RN_BOOT_GPU_FAILED_GATE:-/Users/Shared/rednavi-boot-failed}
+STATE_FILE=${RN_BOOT_GPU_STATE_FILE:-/Users/Shared/rednavi-gpu-desktop-state}
+REQUESTED_LOG=${RN_BOOT_GPU_REQUESTED_LOG:-/Users/Shared/rednavi-live/windowserver-restarts-requested}
 HERE=$(cd "$(dirname "$0")" && pwd)
-SELFTEST=$HERE/../build/Release/rn_mtl_selftest
-RADV=/Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/vk
+SELFTEST=${RN_BOOT_GPU_SELFTEST:-$HERE/../build/Release/rn_mtl_selftest}
+RADV=${RN_BOOT_GPU_RADV:-/Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/vk}
 SWITCHES="enableWSAA enableWSAA_onAMD useIOP useIOP_onAMD useMetal"
 LIMIT=${RN_BOOT_GPU_LIMIT:-600}
 POLL=${RN_BOOT_GPU_POLL:-1}
+LW_PRE_WAIT=${RN_BOOT_GPU_LW_PRE_WAIT:-10}
+LW_SETTLE=${RN_BOOT_GPU_LW_SETTLE:-1}
+WS_RESPAWN_WAIT=${RN_BOOT_GPU_WS_RESPAWN_WAIT:-15}
+LW_RESTART_WAIT=${RN_BOOT_GPU_LW_RESTART_WAIT:-6}
+LW_RESPAWN_WAIT=${RN_BOOT_GPU_LW_RESPAWN_WAIT:-10}
+CONFIRM_ITER=${RN_BOOT_GPU_CONFIRM_ITER:-30}
+CONFIRM_PRE_SLEEP=${RN_BOOT_GPU_CONFIRM_PRE_SLEEP:-2}
+CONFIRM_SPAN_SLEEP=${RN_BOOT_GPU_CONFIRM_SPAN_SLEEP:-3}
+
+DEFAULTS=${RN_BOOT_GPU_DEFAULTS:-/usr/bin/defaults}
+IOREG=${RN_BOOT_GPU_IOREG:-/usr/sbin/ioreg}
+SYSCTL=${RN_BOOT_GPU_SYSCTL:-/usr/sbin/sysctl}
+KMUTIL=${RN_BOOT_GPU_KMUTIL:-/usr/bin/kmutil}
+PERL=${RN_BOOT_GPU_PERL:-/usr/bin/perl}
+PGREP=${RN_BOOT_GPU_PGREP:-/usr/bin/pgrep}
+PS=${RN_BOOT_GPU_PS:-/bin/ps}
+KILL=${RN_BOOT_GPU_KILL:-/bin/kill}
+KILLALL=${RN_BOOT_GPU_KILLALL:-/usr/bin/killall}
+SYNC=${RN_BOOT_GPU_SYNC:-/bin/sync}
+SLEEP=${RN_BOOT_GPU_SLEEP:-/bin/sleep}
 
 say() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG"; }
 
 switches_write() {
     for key in $SWITCHES; do
-        /usr/bin/defaults write "$DOMAIN" "$key" -bool "$1"
+        "$DEFAULTS" write "$DOMAIN" "$key" -bool "$1"
     done
 }
 
@@ -40,28 +61,155 @@ switches_write() {
 # is not used here: it is published when a frame has reached the scanout, and no frame reaches the scanout while the desktop is the software
 # one, so waiting for it waits for ever.
 accelerator_ready() {
-    registry=$(/usr/sbin/ioreg -rn RedNaviAccel2 -d1 -l -w0 2>/dev/null)
+    registry=$("$IOREG" -rn RedNaviAccel2 -d1 -l -w0 2>/dev/null)
     printf '%s\n' "$registry" | /usr/bin/grep -q '^+-o RedNaviAccel2 .*<class RedNaviAccel2,.* registered, matched, active,' || return 1
-    if /usr/sbin/sysctl -n kern.bootargs | /usr/bin/grep -Eq '(^| )rednavi_accel2_force_ready=1( |$)'; then
+    if "$SYSCTL" -n kern.bootargs | /usr/bin/grep -Eq '(^| )rednavi_accel2_force_ready=1( |$)'; then
         printf '%s\n' "$registry" | /usr/bin/grep -q '"rednavi-accel2-display-test-requested" = Yes' || return 1
     fi
 }
 
 # The number of the confirmed flips of the display of the card. It only moves while the desktop of the card runs.
 flips() {
-    /usr/sbin/ioreg -rn RedNaviAccel2 -d1 -l -w0 2>/dev/null \
+    "$IOREG" -rn RedNaviAccel2 -d1 -l -w0 2>/dev/null \
         | /usr/bin/sed -n 's/.*"rednavi-accel2-dcn-flips" = \([0-9]*\).*/\1/p' | /usr/bin/head -1
 }
 
 record_gpu_state() {
-    /usr/bin/kmutil showloaded 2>/dev/null | /usr/bin/grep -i 'org\.rednavi\.' >> "$LOG" || true
-    /usr/sbin/ioreg -rn RedNaviProbe -d1 -l -w0 2>/dev/null \
+    "$KMUTIL" showloaded 2>/dev/null | /usr/bin/grep -i 'org\.rednavi\.' >> "$LOG" || true
+    "$IOREG" -rn RedNaviProbe -d1 -l -w0 2>/dev/null \
         | /usr/bin/grep -E 'rednavi-dcn-direct-capable|navi33-vm|navi33-native' >> "$LOG" || true
 }
 
 software_path() {
     switches_write false
     rm -f "$DIRECT_GATE"
+}
+
+windowserver_pid() {
+    "$PGREP" -x WindowServer 2>/dev/null | /usr/bin/head -1 || true
+}
+
+loginwindow_pid() {
+    "$PGREP" -x loginwindow 2>/dev/null | /usr/bin/head -1 || true
+}
+
+securityagent_pids() {
+    "$PGREP" -x SecurityAgent 2>/dev/null | /usr/bin/tr '\n' ' ' || true
+}
+
+pid_uid() {
+    "$PS" -o uid= -p "$1" 2>/dev/null | /usr/bin/tr -d ' ' || true
+}
+
+# Wait for the initial boot loginwindow to finish prepareForSession and arm its
+# WindowServerExited handler before killing WindowServer. On a cold boot after
+# sitting powered off, cold caches delay loginwindow's early startup past the ~1 s
+# selftest; killing WindowServer mid-init leaves loginwindow alive on a dead Mach
+# port and the replacement WindowServer showing only a black screen and cursor.
+# SecurityAgent spawns once loginwindow enters StartedAuthCopy (after prepareForSession).
+wait_for_initial_loginwindow() {
+    w=0
+    while [ "$w" -lt "$LW_PRE_WAIT" ]; do
+        lw=$(loginwindow_pid)
+        if [ -n "$lw" ]; then
+            lw_uid=$(pid_uid "$lw")
+            if [ -n "$lw_uid" ] && [ "$lw_uid" != "0" ]; then
+                return 0
+            fi
+            sa=$(securityagent_pids)
+            case "$sa" in
+                *[0-9]*)
+                    if [ "$LW_SETTLE" -gt 0 ]; then
+                        "$SLEEP" "$LW_SETTLE"
+                    fi
+                    return 0
+                    ;;
+            esac
+        fi
+        "$SLEEP" "$POLL"
+        w=$((w + 1))
+    done
+    say "initial loginwindow did not spawn SecurityAgent within ${LW_PRE_WAIT} s; proceeding with switch"
+}
+
+wait_for_replacement_windowserver() {
+    old_ws_id=$1
+    w=0
+    while [ "$w" -lt "$WS_RESPAWN_WAIT" ]; do
+        "$SLEEP" "$POLL"
+        cur_ws=$(windowserver_pid)
+        if [ -n "$cur_ws" ] && [ "$cur_ws" != "$old_ws_id" ]; then
+            printf '%s\n' "$cur_ws"
+            return 0
+        fi
+        w=$((w + 1))
+    done
+    return 1
+}
+
+# Verify that loginwindow actually restarted onto the replacement WindowServer.
+# If the old root-owned boot loginwindow missed WindowServerExited, recycle it so
+# logind/launchd immediately spawns a fresh loginwindow attached to the new WindowServer.
+ensure_loginwindow_restarted() {
+    old_lw_id=$1
+    if [ -z "$old_lw_id" ]; then
+        w=0
+        while [ "$w" -lt "$LW_RESPAWN_WAIT" ]; do
+            cur_lw=$(loginwindow_pid)
+            if [ -n "$cur_lw" ]; then
+                say "loginwindow started ($cur_lw)"
+                return 0
+            fi
+            "$SLEEP" "$POLL"
+            w=$((w + 1))
+        done
+        say "loginwindow did not start within ${LW_RESPAWN_WAIT} s"
+        return 1
+    fi
+
+    w=0
+    while [ "$w" -lt "$LW_RESTART_WAIT" ]; do
+        cur_lw=$(loginwindow_pid)
+        if [ -n "$cur_lw" ] && [ "$cur_lw" != "$old_lw_id" ]; then
+            say "loginwindow restarted cleanly ($old_lw_id -> $cur_lw)"
+            return 0
+        fi
+        "$SLEEP" "$POLL"
+        w=$((w + 1))
+    done
+
+    if "$KILL" -0 "$old_lw_id" 2>/dev/null; then
+        lw_uid=$(pid_uid "$old_lw_id")
+        if [ "$lw_uid" = "0" ]; then
+            stale_sa=$(securityagent_pids)
+            flips_now=$(flips)
+            case "$flips_now" in
+                ''|*[!0-9]*) ;;
+                *) flips_before=$flips_now ;;
+            esac
+            say "loginwindow ($old_lw_id) stayed alive after WindowServer restart: recycling orphaned loginwindow"
+            "$KILL" -9 "$old_lw_id" 2>/dev/null || true
+            for sa_pid in $stale_sa; do
+                "$KILL" -9 "$sa_pid" 2>/dev/null || true
+            done
+        else
+            say "loginwindow ($old_lw_id) is owned by uid ${lw_uid:-?}: not force-killing"
+            return 0
+        fi
+    fi
+
+    w=0
+    while [ "$w" -lt "$LW_RESPAWN_WAIT" ]; do
+        "$SLEEP" "$POLL"
+        cur_lw=$(loginwindow_pid)
+        if [ -n "$cur_lw" ] && [ "$cur_lw" != "$old_lw_id" ]; then
+            say "loginwindow recovered ($old_lw_id -> $cur_lw)"
+            return 0
+        fi
+        w=$((w + 1))
+    done
+    say "loginwindow ($old_lw_id) did not respawn within ${LW_RESPAWN_WAIT} s"
+    return 1
 }
 
 if [ -e "$FAILED_GATE" ]; then
@@ -89,7 +237,7 @@ while [ "$i" -lt "$LIMIT" ]; do
         ready=1
         break
     fi
-    sleep "$POLL"
+    "$SLEEP" "$POLL"
     i=$((i + 1))
 done
 if [ "$ready" != 1 ]; then
@@ -103,7 +251,7 @@ say 'the accelerator of the card is there'
 # start the window server again, because that would log the user out of a desktop that is already the one of the card.
 a=$(flips)
 if [ -n "$a" ]; then
-    sleep 3
+    "$SLEEP" "$CONFIRM_SPAN_SLEEP"
     b=$(flips)
     if [ -n "$b" ] && [ "$b" -gt "$a" ]; then
         say "the desktop of the card is already up ($a to $b flips): the window server is left alone"
@@ -114,7 +262,7 @@ fi
 # Clear the direct-scanout gate left by an earlier boot before probing the new session.
 software_path
 record_gpu_state
-if ! /usr/sbin/ioreg -rn RedNaviProbe -d1 -l -w0 2>/dev/null \
+if ! "$IOREG" -rn RedNaviProbe -d1 -l -w0 2>/dev/null \
     | /usr/bin/grep -q '"rednavi-dcn-direct-capable" = Yes'; then
     say 'the probe does not offer direct scanout: the software desktop stays'
     exit 0
@@ -123,47 +271,86 @@ if [ ! -x "$SELFTEST" ] || [ ! -r "$RADV/libvulkan_radeon.dylib" ]; then
     say 'the RADV self-test or installed ICD is missing: the software desktop stays'
     exit 0
 fi
-if ! /usr/bin/perl -e 'alarm 20; exec @ARGV or die $!;' "$SELFTEST" "$RADV" >> "$LOG" 2>&1; then
+if ! "$PERL" -e 'alarm 20; exec @ARGV or die $!;' "$SELFTEST" "$RADV" >> "$LOG" 2>&1; then
     say 'the installed RADV did not complete a compute dispatch: the software desktop stays'
     record_gpu_state
     exit 0
 fi
 [ ! -e "$OFF_GATE" ] || exit 0
 
+wait_for_initial_loginwindow
+[ ! -e "$OFF_GATE" ] || exit 0
+
+flips_before=$(flips)
+case "$flips_before" in
+    ''|*[!0-9]*) flips_before=0 ;;
+esac
+old_ws=$(windowserver_pid)
+old_lw=$(loginwindow_pid)
+
 # Persist the attempt before changing settings. A forced reboot can interrupt this process before the timeout handler runs.
 printf '%s\n' 'WindowServer did not confirm GPU flips' > "$FAILED_GATE"
-/bin/sync
+"$SYNC"
 switches_write true
 
 # the direct scanout of the card
 printf '%s\n' "$STATE_FILE" > "$DIRECT_GATE"
 
 # the window server starts again and finds the accelerator there: the display is ours
-say 'the window server starts again with the card driving the display'
-printf '%s %s\n' "$(date +%s)" 'boot GPU desktop switch' >> /Users/Shared/rednavi-live/windowserver-restarts-requested
-/usr/bin/killall -9 WindowServer || true
+say "the window server starts again with the card driving the display (WindowServer=${old_ws:-none}, loginwindow=${old_lw:-none})"
+printf '%s %s\n' "$(date +%s)" 'boot GPU desktop switch' >> "$REQUESTED_LOG"
+"$KILLALL" -9 WindowServer || true
+
+new_ws=$(wait_for_replacement_windowserver "$old_ws" || true)
+if [ -n "$new_ws" ]; then
+    say "replacement WindowServer started ($new_ws)"
+else
+    say "replacement WindowServer did not appear within ${WS_RESPAWN_WAIT} s"
+fi
+
+lw_ok=0
+if ensure_loginwindow_restarted "$old_lw"; then
+    lw_ok=1
+fi
 
 # what the switch did: the counter of the flips grows when the desktop of the card runs
 i=0
 up=0
-while [ "$i" -lt 30 ]; do
-    sleep 2
+ws_b=
+cur_lw=
+while [ "$i" -lt "$CONFIRM_ITER" ]; do
+    "$SLEEP" "$CONFIRM_PRE_SLEEP"
+    ws_a=$(windowserver_pid)
     a=$(flips)
-    sleep 3
+    "$SLEEP" "$CONFIRM_SPAN_SLEEP"
+    ws_b=$(windowserver_pid)
     b=$(flips)
-    if [ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ]; then
-        up=1
-        break
+    cur_lw=$(loginwindow_pid)
+    case "$a" in ''|*[!0-9]*) a= ;; esac
+    case "$b" in ''|*[!0-9]*) b= ;; esac
+    if [ "$lw_ok" != 1 ] && [ -n "$cur_lw" ] && [ "$cur_lw" != "$old_lw" ]; then
+        lw_ok=1
+        say "loginwindow attached ($cur_lw)"
+    fi
+    if [ -n "$ws_a" ] && [ "$ws_a" = "$ws_b" ] && [ "$ws_b" != "$old_ws" ] && [ "$lw_ok" = 1 ]; then
+        if [ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ]; then
+            up=1
+            break
+        fi
+        if [ -n "$b" ] && [ "$b" -gt "$flips_before" ]; then
+            up=1
+            break
+        fi
     fi
     i=$((i + 1))
 done
 if [ "$up" = 1 ]; then
     rm -f "$FAILED_GATE"
-    say "the desktop of the card is up ($a to $b flips in three seconds)"
+    say "the desktop of the card is up (${a:-$flips_before} to $b flips; WindowServer=$ws_b, loginwindow=${cur_lw:-none})"
     exit 0
 fi
 
 # A shutdown with the accelerator still attached can stall. Leave software recovery armed for the next boot.
 say 'the display of the card did not come up: the next boot stays on the software desktop'
 software_path
-/bin/sync
+"$SYNC"
