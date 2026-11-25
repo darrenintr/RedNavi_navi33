@@ -106,12 +106,15 @@ int rn_vk_image_prepare_target(rn_vk *vk, rn_vk_image *image);
 int rn_vk_image_prepare_gpu_target(rn_vk *vk, rn_vk_image *image);
 // The host copy of a surface image holds the content of that surface as of the last sync: a surface that did not change is neither copied nor uploaded.
 rn_vk_buffer *rn_vk_import_read_only_host(rn_vk *vk, void *address, size_t bytes);
+rn_vk_buffer *rn_vk_import_writeback_host(rn_vk *vk, void *address, size_t bytes);
 rn_vk_buffer *rn_vk_import_shared_vram(rn_vk *vk, uint64_t token, size_t bytes);
 rn_vk_buffer *rn_vk_image_shared_vram(rn_vk *vk, rn_vk_image *img, uint64_t token, size_t bytes);
 uint64_t rn_vk_image_shared_vram_gen(const rn_vk_image *img);
 void rn_vk_image_set_shared_vram_gen(rn_vk_image *img, uint64_t gen);
 rn_vk_buffer *rn_vk_image_host_import(rn_vk *vk, rn_vk_image *img, void *address, size_t bytes);
 int rn_vk_image_host_import_refused(const rn_vk_image *img);
+rn_vk_buffer *rn_vk_image_host_writeback(rn_vk *vk, rn_vk_image *img, void *address, size_t bytes);
+int rn_vk_image_host_writeback_refused(const rn_vk_image *img);
 int rn_vk_image_host_imported(const rn_vk_image *img);
 void rn_vk_image_set_host_imported(rn_vk_image *img, int imported);
 typedef struct {
@@ -289,6 +292,8 @@ int rn_vk_render_batch_scanout(rn_vk_render_batch *batch, rn_vk_image *image, ui
 int rn_vk_render_batch_copy_image(rn_vk_render_batch *batch, rn_vk_image *src, rn_vk_image *dst);
 // Records a VRAM->VRAM image-to-buffer copy after the batch's final write to `image` for cross-process IOSurface sharing.
 int rn_vk_render_batch_export_shared(rn_vk_render_batch *batch, rn_vk_image *image, rn_vk_buffer *dest);
+// A successful export replaces staging readback. Keep the destination and its IOSurface write lock through completion.
+int rn_vk_render_batch_export_host(rn_vk_render_batch *batch, rn_vk_image *image, rn_vk_buffer *dest, size_t pitch, size_t offset);
 // Suppresses the staging readback for an image written by this batch (marks hostStale and invalidates the mirror on execution).
 void rn_vk_render_batch_skip_readback(rn_vk_render_batch *batch, rn_vk_image *image);
 // Suppresses staging readbacks for an intermediate split batch; marks written images hostStale on execution.

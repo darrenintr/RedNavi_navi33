@@ -383,6 +383,10 @@ struct rn_vk_image {
     size_t hostImportBytes;
     uint8_t hostImportRefused;
     uint8_t hostImported;
+    rn_vk_buffer *hostWriteback;
+    void *hostWritebackAddress;
+    size_t hostWritebackBytes;
+    uint8_t hostWritebackRefused;
     rn_vk_buffer *sharedVram;
     uint64_t sharedVramToken;
     size_t sharedVramBytes;
@@ -1722,6 +1726,7 @@ static void image_destroy_now(rn_vk *vk, rn_vk_image *im) {
         if (im->mem) vk->FreeMemory(vk->dev, im->mem, NULL);
         if (!stage_pool_put(vk, im->stage)) rn_vk_buffer_destroy(vk, im->stage);
         rn_vk_buffer_destroy(vk, im->hostImport);
+        rn_vk_buffer_destroy(vk, im->hostWriteback);
         rn_vk_buffer_destroy(vk, im->sharedVram);
     }
     free(im);
@@ -2147,12 +2152,17 @@ static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint3
     }
     if (recycled) {
         rn_vk_buffer_destroy(vk, recycled->hostImport);
+        rn_vk_buffer_destroy(vk, recycled->hostWriteback);
         rn_vk_buffer_destroy(vk, recycled->sharedVram);
         recycled->hostImport = NULL;
         recycled->hostImportAddress = NULL;
         recycled->hostImportBytes = 0;
         recycled->hostImportRefused = 0;
         recycled->hostImported = 0;
+        recycled->hostWriteback = NULL;
+        recycled->hostWritebackAddress = NULL;
+        recycled->hostWritebackBytes = 0;
+        recycled->hostWritebackRefused = 0;
         recycled->sharedVram = NULL;
         recycled->sharedVramToken = 0;
         recycled->sharedVramBytes = 0;
@@ -2458,6 +2468,27 @@ int rn_vk_image_host_import_refused(const rn_vk_image *img) {
     const rn_vk_image *root = img->base ? img->base : img;
     return root->hostImportRefused != 0;
 }
+rn_vk_buffer *rn_vk_image_host_writeback(rn_vk *vk, rn_vk_image *img, void *address, size_t bytes) {
+    if (!vk || !img || !address || !bytes) return NULL;
+    rn_vk_image *root = img->base ? img->base : img;
+    if (root->hostWritebackRefused) return NULL;
+    if (root->hostWriteback && (root->hostWritebackAddress != address || root->hostWritebackBytes != bytes)) {
+        rn_vk_buffer_destroy(vk, root->hostWriteback);
+        root->hostWriteback = NULL;
+    }
+    if (!root->hostWriteback) {
+        root->hostWriteback = rn_vk_import_writeback_host(vk, address, bytes);
+        root->hostWritebackAddress = address;
+        root->hostWritebackBytes = bytes;
+        root->hostWritebackRefused = root->hostWriteback == NULL;
+    }
+    return root->hostWriteback;
+}
+int rn_vk_image_host_writeback_refused(const rn_vk_image *img) {
+    if (!img) return 1;
+    const rn_vk_image *root = img->base ? img->base : img;
+    return root->hostWritebackRefused != 0;
+}
 int rn_vk_image_host_imported(const rn_vk_image *img) {
     if (!img) return 0;
     const rn_vk_image *root = img->base ? img->base : img;
@@ -2565,17 +2596,20 @@ void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *im) {
     for (unsigned i = 0; i < n; i++) image_destroy(vk, evicted[i]);
 }
 
-static int import_host_buffer(rn_vk *vk, void *address, size_t bytes, int readOnly,
+typedef enum { RN_IMPORT_SCANOUT, RN_IMPORT_READ_ONLY, RN_IMPORT_SHARED_VRAM, RN_IMPORT_WRITEBACK } rn_host_import;
+
+static int import_host_buffer(rn_vk *vk, void *address, size_t bytes, rn_host_import kind,
                               VkBuffer *outBuffer, VkDeviceMemory *outMemory) {
-    if (!vk->GetMemoryHostPointerPropertiesEXT || (readOnly && !vk->bridgeReadOnlyHostImport)) return 0;
+    const int privateImport = kind == RN_IMPORT_READ_ONLY || kind == RN_IMPORT_SHARED_VRAM;
+    if (!vk->GetMemoryHostPointerPropertiesEXT || (privateImport && !vk->bridgeReadOnlyHostImport)) return 0;
     const VkExternalMemoryHandleTypeFlagBits handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
     VkMemoryHostPointerPropertiesEXT pointer = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
     if (vk->GetMemoryHostPointerPropertiesEXT(vk->dev, handleType, address, &pointer) != VK_SUCCESS) return 0;
     VkExternalMemoryBufferCreateInfo external = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, .handleTypes = handleType};
     VkBufferCreateInfo info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &external,
         .size = bytes,
-        .usage = readOnly == 2 ? (VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)
-               : (readOnly ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+        .usage = kind == RN_IMPORT_SHARED_VRAM ? (VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)
+               : (kind == RN_IMPORT_READ_ONLY ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : VK_BUFFER_USAGE_TRANSFER_DST_BIT),
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -2584,13 +2618,16 @@ static int import_host_buffer(rn_vk *vk, void *address, size_t bytes, int readOn
     vk->GetBufferMemoryRequirements(vk->dev, buffer, &requirements);
     const uint32_t types = requirements.memoryTypeBits & pointer.memoryTypeBits;
     if (requirements.size > bytes || !types) goto fail;
+    const int type = kind == RN_IMPORT_WRITEBACK ? host_memory_type(vk, types) : __builtin_ctz(types);
+    if (type < 0) goto fail;
     VkImportMemoryHostPointerInfoEXT import = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
         .handleType = handleType, .pHostPointer = address};
     VkMemoryAllocateInfo allocation = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &import,
-        .allocationSize = bytes, .memoryTypeIndex = (uint32_t)__builtin_ctz(types)};
-    if (readOnly) vk->bridgeReadOnlyHostImport(address, bytes);
-    const VkResult allocated = allocate_memory(vk, readOnly == 2 ? "iosurface_vram" : (readOnly ? "iosurface_host" : "scanout"), &allocation, &memory);
-    if (readOnly) vk->bridgeReadOnlyHostImport(NULL, 0);
+        .allocationSize = bytes, .memoryTypeIndex = (uint32_t)type};
+    static const char *const labels[] = {"scanout", "iosurface_host", "iosurface_vram", "iosurface_writeback"};
+    if (privateImport) vk->bridgeReadOnlyHostImport(address, bytes);
+    const VkResult allocated = allocate_memory(vk, labels[kind], &allocation, &memory);
+    if (privateImport) vk->bridgeReadOnlyHostImport(NULL, 0);
     if (allocated != VK_SUCCESS || vk->BindBufferMemory(vk->dev, buffer, memory, 0) != VK_SUCCESS) goto fail;
     *outBuffer = buffer;
     *outMemory = memory;
@@ -2611,36 +2648,37 @@ static int import_scanout(rn_vk *vk, uint32_t surface) {
     if (vk->bridgeScanout(surface, &width, &height, &pitch, &address, &bytes) ||
         !address || !width || !height || pitch % 4 || pitch < (uint64_t)width * 4 || bytes < (uint64_t)pitch * height)
         return 0;
-    if (!import_host_buffer(vk, address, bytes, 0, &vk->scanout[slot].buffer, &vk->scanout[slot].memory)) return 0;
+    if (!import_host_buffer(vk, address, bytes, RN_IMPORT_SCANOUT, &vk->scanout[slot].buffer, &vk->scanout[slot].memory)) return 0;
     vk->scanout[slot].width = width;
     vk->scanout[slot].height = height;
     vk->scanout[slot].pitch = pitch;
     return 1;
 }
 
-rn_vk_buffer *rn_vk_import_read_only_host(rn_vk *vk, void *address, size_t bytes) {
-    if (!vk || vk->deviceFailed || !address || !bytes || !vk->bridgeReadOnlyHostImport) return NULL;
-    rn_vk_buffer *source = calloc(1, sizeof(*source));
-    if (!source) return NULL;
-    if (!import_host_buffer(vk, address, bytes, 1, &source->buf, &source->mem)) {
-        free(source);
+static rn_vk_buffer *import_surface_buffer(rn_vk *vk, void *address, size_t bytes, rn_host_import kind) {
+    if (!vk || vk->deviceFailed || !address || !bytes) return NULL;
+    rn_vk_buffer *buffer = calloc(1, sizeof(*buffer));
+    if (!buffer) return NULL;
+    if (!import_host_buffer(vk, address, bytes, kind, &buffer->buf, &buffer->mem)) {
+        free(buffer);
         return NULL;
     }
-    source->size = bytes;
-    return source;
+    buffer->size = bytes;
+    return buffer;
+}
+
+rn_vk_buffer *rn_vk_import_read_only_host(rn_vk *vk, void *address, size_t bytes) {
+    return import_surface_buffer(vk, address, bytes, RN_IMPORT_READ_ONLY);
+}
+
+rn_vk_buffer *rn_vk_import_writeback_host(rn_vk *vk, void *address, size_t bytes) {
+    if (((uintptr_t)address | bytes) & 4095) return NULL;
+    return import_surface_buffer(vk, address, bytes, RN_IMPORT_WRITEBACK);
 }
 
 rn_vk_buffer *rn_vk_import_shared_vram(rn_vk *vk, uint64_t token, size_t bytes) {
-    if (!vk || vk->deviceFailed || !token || (token & 4095) || !bytes || (bytes & 4095) || !vk->bridgeReadOnlyHostImport)
-        return NULL;
-    rn_vk_buffer *shared = calloc(1, sizeof(*shared));
-    if (!shared) return NULL;
-    if (!import_host_buffer(vk, (void *)(uintptr_t)token, bytes, 2, &shared->buf, &shared->mem)) {
-        free(shared);
-        return NULL;
-    }
-    shared->size = bytes;
-    return shared;
+    if ((token | bytes) & 4095) return NULL;
+    return import_surface_buffer(vk, (void *)(uintptr_t)token, bytes, RN_IMPORT_SHARED_VRAM);
 }
 
 rn_vk_buffer *rn_vk_image_shared_vram(rn_vk *vk, rn_vk_image *img, uint64_t token, size_t bytes) {
@@ -3770,9 +3808,10 @@ static int host_copies_valid(const rn_vk_host_copy *copies, unsigned count) {
         const size_t offset = copies[i].offset;
         if (!root || root->base || !source || root->d != 1 || root->layers != 1 || root->levels != 1 ||
             root->samples != VK_SAMPLE_COUNT_1_BIT || root->aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
-            (offset & 3) || offset % root->texel || offset > source->size ||
+            !root->texel || !root->h || !root->w || (offset & 3) || offset % root->texel || offset > source->size ||
             pitch % root->texel || pitch / root->texel > UINT32_MAX || pitch / root->texel < root->w ||
-            (uint64_t)(root->h - 1) * pitch + (uint64_t)root->w * root->texel > source->size - offset)
+            (size_t)root->w * root->texel > source->size - offset ||
+            root->h - 1 > (source->size - offset - (size_t)root->w * root->texel) / pitch)
             return 0;
     }
     return 1;
@@ -3922,25 +3961,57 @@ int rn_vk_render_batch_scanout(rn_vk_render_batch *batch, rn_vk_image *image, ui
         encode_scanout_copy(batch->vk, batch->cb, image->base ? image->base : image, surface);
 }
 
-int rn_vk_render_batch_export_shared(rn_vk_render_batch *batch, rn_vk_image *image, rn_vk_buffer *dest) {
-    if (!batch || !batch->count || !image || !dest || !rn_vk_render_batch_writes_image(batch, image)) return 0;
+static int batch_export_image(rn_vk_render_batch *batch, rn_vk_image *image, rn_vk_buffer *dest,
+                              size_t pitch, size_t offset, int toHost) {
+    if (!batch || !batch->count || !image || !rn_vk_render_batch_writes_image(batch, image)) return 0;
     rn_vk *vk = batch->vk;
     rn_vk_image *root = image->base ? image->base : image;
-    const uint64_t bytes = (uint64_t)root->w * root->h * root->texel;
-    if (root->d != 1 || root->layers != 1 || root->levels != 1 || root->samples != VK_SAMPLE_COUNT_1_BIT ||
-        root->aspect != VK_IMAGE_ASPECT_COLOR_BIT || !root->initialized || root->dirty || !bytes || bytes > dest->size)
-        return 0;
+    const rn_vk_host_copy layout = {root, dest, pitch, offset};
+    if (!root->initialized || root->dirty || rn_vk_format_block_dim(root->format) != 1 ||
+        !host_copies_valid(&layout, 1)) return 0;
+    const size_t rowBytes = (size_t)root->w * root->texel;
+    const size_t bytes = rowBytes * root->h;
+    VkBuffer bounce = VK_NULL_HANDLE;
+    const int useBounce = toHost && pitch == rowBytes && bytes >= RN_VK_BOUNCE_MIN_BYTES &&
+        bytes <= RN_VK_BOUNCE_BYTES && (bounce = bounce_buffer(vk)) != VK_NULL_HANDLE;
     VkMemoryBarrier before = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
+        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | (useBounce ? VK_ACCESS_TRANSFER_READ_BIT : 0),
+        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | (useBounce ? VK_ACCESS_TRANSFER_WRITE_BIT : 0)};
     vk->CmdPipelineBarrier(batch->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
         0, 1, &before, 0, NULL, 0, NULL);
-    VkBufferImageCopy copy = {.bufferOffset = 0, .bufferRowLength = root->w,
-        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {root->w, root->h, 1}};
-    vk->CmdCopyImageToBuffer(batch->cb, root->img, VK_IMAGE_LAYOUT_GENERAL, dest->buf, 1, &copy);
+    if (useBounce) {
+        const VkBufferImageCopy toBounce = {.bufferOffset = 0, .bufferRowLength = root->w,
+            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {root->w, root->h, 1}};
+        vk->CmdCopyImageToBuffer(batch->cb, root->img, VK_IMAGE_LAYOUT_GENERAL, bounce, 1, &toBounce);
+        const VkMemoryBarrier mid = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
+        vk->CmdPipelineBarrier(batch->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 1, &mid, 0, NULL, 0, NULL);
+        const VkBufferCopy step = {.srcOffset = 0, .dstOffset = offset, .size = bytes};
+        vk->CmdCopyBuffer(batch->cb, bounce, dest->buf, 1, &step);
+    } else {
+        VkBufferImageCopy copy = {.bufferOffset = offset, .bufferRowLength = (uint32_t)(pitch / root->texel),
+            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {root->w, root->h, 1}};
+        vk->CmdCopyImageToBuffer(batch->cb, root->img, VK_IMAGE_LAYOUT_GENERAL, dest->buf, 1, &copy);
+    }
     VkMemoryBarrier after = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
-    vk->CmdPipelineBarrier(batch->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-        0, 1, &after, 0, NULL, 0, NULL);
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = toHost ? VK_ACCESS_HOST_READ_BIT : (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT)};
+    vk->CmdPipelineBarrier(batch->cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        toHost ? VK_PIPELINE_STAGE_HOST_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &after, 0, NULL, 0, NULL);
+    return 1;
+}
+
+int rn_vk_render_batch_export_shared(rn_vk_render_batch *batch, rn_vk_image *image, rn_vk_buffer *dest) {
+    if (!image) return 0;
+    rn_vk_image *root = image->base ? image->base : image;
+    return batch_export_image(batch, root, dest, (size_t)root->w * root->texel, 0, 0);
+}
+
+int rn_vk_render_batch_export_host(rn_vk_render_batch *batch, rn_vk_image *image, rn_vk_buffer *dest,
+                                   size_t pitch, size_t offset) {
+    if (!batch_export_image(batch, image, dest, pitch, offset, 1)) return 0;
+    rn_vk_render_batch_skip_readback(batch, image);
     return 1;
 }
 

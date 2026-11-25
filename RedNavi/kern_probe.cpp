@@ -960,6 +960,7 @@ class RedNaviProbe : public IOService {
     uint32_t gfxQueueResets {0};
     uint32_t hangMs {8000};                        // a wait this long without the fence moving resets the queue (rednavi_hang_ms)
     bool fastWaitEnabled {true};                   // hybrid us/sub-ms fence wait (rednavi_fast_wait, default 1; 0 reverts to IOSleep(1))
+    bool irqSleepEnabled {true};                   // sleep in kernel wait queue on GPU EOP (rednavi_irq_sleep, default 1; 0 reverts to hybrid poll)
     bool vmPublishMaps {false};                    // publish IORegistry VM telemetry on every map/unmap (rednavi_vm_publish_maps, default 0)
     bool navi33LazyVmInv {false};                  // opt-in: skip MES TLB invalidate on pure invalid->valid leaf maps (rednavi_navi33_lazy_vm_inv, default 0)
     IOAccelRedNaviClient *vmClient[8] {};                 // the connection of each VMID
@@ -1041,6 +1042,10 @@ private:
     static constexpr uint32_t kNavi33IrqRingBytes = 4096;    // the ring of the interrupt handler
     static constexpr uint32_t kNavi33IrqWptrOffset = 4096;   // the write pointer word, in the page behind the ring
     bool navi33IrqOwner {false};
+    bool navi33GfxIrq {false};
+    uint32_t deliveredEops {0};
+    uint32_t irqWakeGen {0};
+    uint32_t irqPublishedMs {0};
     bool navi33IrqPlatform {false};     // the platform delivers the interrupt to this driver
     uint32_t navi33IrqInterrupts {0};   // the interrupts the platform delivered
     uint32_t navi33IrqEop {0};
@@ -1054,6 +1059,18 @@ private:
     uint32_t navi33IrqStep {0};          // the step of the setup that was reached
     uint32_t navi33IrqReason {0};        // why the owner is where it is
     IOLock *navi33IrqLock {nullptr};   // the ring of the interrupt handler is read by the handler and by the wait
+    IOLock *notifyLock {nullptr};
+    static constexpr uint32_t kMaxNotifyClients = 16;
+    struct NotifySlot {
+        IOAccelRedNaviClient *client;
+        mach_port_t port;
+        OSAsyncReference64 ref;
+        bool active;
+    };
+    NotifySlot notifySlots[kMaxNotifyClients] {};
+    IOReturn registerFenceNotify(IOAccelRedNaviClient *client, mach_port_t port, io_user_reference_t refCon);
+    void clearFenceNotify(IOAccelRedNaviClient *client);
+    void notifyFenceClients(uint32_t seq, uint32_t eops);
     uint32_t navi33IrqLastClient {0}, navi33IrqLastSrc {0}, navi33IrqLastRingId {0}, navi33IrqLastData0 {0};
     uint32_t navi33WaitByIrq {0};
     uint32_t navi33WaitTotal {0};
@@ -1068,7 +1085,7 @@ private:
     IOInterruptEventSource *navi33IrqSrc {nullptr};
     IOWorkLoop *navi33IrqWorkLoop {nullptr};
     static void navi33IrqHandler(OSObject *owner, IOInterruptEventSource *src, int count);
-    uint32_t navi33IrqDrainRing();      // the entries the card wrote into the ring of the interrupt handler
+    uint32_t navi33IrqDrainRing(bool delivered = false, uint32_t *outEopSeq = nullptr, uint32_t *outEopTotal = nullptr);      // the entries the card wrote into the ring of the interrupt handler
     bool setupNavi33IrqOwner();
     void publishNavi33Irq();
     OSData *disc {nullptr};   // copy of the IP discovery table
@@ -3647,7 +3664,9 @@ int RedNaviProbe::waitMsi(void *ctx, uint32_t timeoutMs) {
 void RedNaviProbe::navi33IrqHandler(OSObject *owner, IOInterruptEventSource *, int) {
     RedNaviProbe *self = OSDynamicCast(RedNaviProbe, owner);
     if (!self) return;
-    if (self->navi33IrqDrainRing()) self->navi33IrqInterrupts++;
+    uint32_t eopSeq = 0, eopTotal = 0;
+    self->navi33IrqDrainRing(true, &eopSeq, &eopTotal);
+    if (eopSeq) self->notifyFenceClients(eopSeq, eopTotal);
 }
 
 // The entries the card wrote into the ring of the interrupt handler. The
@@ -3655,7 +3674,7 @@ void RedNaviProbe::navi33IrqHandler(OSObject *owner, IOInterruptEventSource *, i
 // it when the message did not arrive, so that the telemetry tells the two
 // apart: entries without an interrupt mean the card raised one and the
 // platform did not deliver it.
-uint32_t RedNaviProbe::navi33IrqDrainRing() {
+uint32_t RedNaviProbe::navi33IrqDrainRing(bool delivered, uint32_t *outEopSeq, uint32_t *outEopTotal) {
     if (!navi33IrqRing || !navi33IrqLock) return 0;
     IOLockLock(navi33IrqLock);
     const u32 eopBefore = navi33IrqState.eop_entries;
@@ -3663,6 +3682,16 @@ uint32_t RedNaviProbe::navi33IrqDrainRing() {
     if (n) {
         navi33IrqRingEntries += n;
         navi33IrqEop += navi33IrqState.eop_entries - eopBefore;
+        if (delivered) {
+            navi33IrqInterrupts++;
+            if (navi33IrqState.eop_entries != eopBefore) {
+                deliveredEops++;
+                irqWakeGen++;
+                if (outEopSeq) *outEopSeq = deliveredEops;
+                if (outEopTotal) *outEopTotal = navi33IrqEop;
+                IOLockWakeup(navi33IrqLock, &irqWakeGen, false);
+            }
+        }
         navi33IrqLastClient = navi33IrqState.last_client;
         navi33IrqLastSrc = navi33IrqState.last_src;
         navi33IrqLastRingId = navi33IrqState.last_ring_id;
@@ -3865,6 +3894,7 @@ void RedNaviProbe::publishNavi33Irq() {
         "fault_addr_lo", "fault_addr_hi", "fault_status",
         "entry_ms", "wait_ms"
     };
+    if (navi33IrqLock) IOLockLock(navi33IrqLock);
     const uint32_t v[] = {
         static_cast<uint32_t>(navi33IrqOwner), static_cast<uint32_t>(navi33IrqPlatform),
         navi33IrqInterrupts, navi33IrqEop,
@@ -3901,6 +3931,7 @@ void RedNaviProbe::publishNavi33Irq() {
         navi33IrqState.fault_addr_lo, navi33IrqState.fault_addr_hi, navi33IrqState.fault_status,
         navi33IrqLastEntryMs, navi33WaitDoneMs
     };
+    if (navi33IrqLock) IOLockUnlock(navi33IrqLock);
     rnPublish(this, "navi33-irq", n, v, sizeof(v) / sizeof(v[0]));
 }
 
@@ -4202,19 +4233,100 @@ class IOAccelRedNaviClient : public IOUserClient {
         }
     }
 
+    struct CompletionWait {
+        bool armed;
+        bool wokeByEop;
+        uint32_t eopSeen;
+        uint32_t wakeSeen;
+    };
+
+    CompletionWait completionWait(bool irqCapable = true) {
+        CompletionWait wait {};
+        if (irqCapable && gpuOwner->irqSleepEnabled && gpuOwner->navi33IrqOwner && gpuOwner->navi33IrqPlatform && gpuOwner->navi33IrqLock) {
+            IOLockLock(gpuOwner->navi33IrqLock);
+            wait.armed = true;
+            wait.eopSeen = gpuOwner->deliveredEops;
+            wait.wakeSeen = gpuOwner->irqWakeGen;
+            IOLockUnlock(gpuOwner->navi33IrqLock);
+        }
+        return wait;
+    }
+
+    bool syncsIrqCapable(const uint32_t *handles, const uint64_t *points, uint32_t count, bool forSubmit, bool availOnly) {
+        if (availOnly || !gpuOwner->navi33IrqOwner || !gpuOwner->navi33IrqPlatform) return false;
+        if (gpuOwner->navi33GfxIrq) return true;
+        if (forSubmit) return false;
+        for (uint32_t i = 0; i < count; i++) {
+            Syncobj *s = findSync(handles[i]);
+            if (!s) return false;
+            const uint64_t pt = points ? points[i] : 0;
+            if (pt == 0) {
+                if (s->binSeq >> 31) return false;
+            } else {
+                for (uint32_t k = 0; k < s->npend; k++) {
+                    if (s->pend[k].point <= pt && (s->pend[k].seq >> 31)) return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    void wakeWaiters() {
+        if (!activeWaits) return;
+        IOLockWakeup(lock, &waitEvent, false);
+        if (gpuOwner->navi33IrqLock) {
+            IOLockLock(gpuOwner->navi33IrqLock);
+            gpuOwner->irqWakeGen++;
+            IOLockWakeup(gpuOwner->navi33IrqLock, &gpuOwner->irqWakeGen, false);
+            IOLockUnlock(gpuOwner->navi33IrqLock);
+        }
+    }
+
+    void recordCompletionWait(bool byEop) {
+        if (!gpuOwner->navi33IrqOwner || !gpuOwner->navi33IrqLock) return;
+        const uint32_t now = static_cast<uint32_t>(rn_now_ns() / 1000000ull);
+        IOLockLock(gpuOwner->navi33IrqLock);
+        gpuOwner->navi33WaitDoneMs = now;
+        gpuOwner->navi33WaitTotal++;
+        const bool firstEop = byEop && !gpuOwner->navi33WaitByIrq;
+        if (byEop) gpuOwner->navi33WaitByIrq++;
+        if (firstEop) rn_navi33_irq_eop_state(&gpuOwner->gpu, &gpuOwner->navi33IrqState);
+        const bool publish = firstEop || now - gpuOwner->irqPublishedMs >= 1000;
+        if (publish) gpuOwner->irqPublishedMs = now;
+        IOLockUnlock(gpuOwner->navi33IrqLock);
+        if (publish) gpuOwner->publishNavi33Irq();
+    }
+
     // Waits one bounded step according to the hybrid wait policy, releasing `lock`
     // while spinning or sleeping so other threads on this connection can submit,
     // map, or create objects concurrently. Caller holds `lock`; `lock` is held on
     // return. Returns kIOReturnSuccess to keep polling, kIOReturnTimeout when the
     // timeout has elapsed, or kIOReturnAborted if the client is closing.
-    IOReturn waitStep(uint64_t startNs, uint64_t timeoutNs) {
+    IOReturn waitStep(uint64_t startNs, uint64_t timeoutNs, CompletionWait *irq = nullptr) {
+        if (irq) irq->wokeByEop = false;
         if (closing) return kIOReturnAborted;
         const uint64_t now = rn_now_ns();
         const uint64_t elapsed = now >= startNs ? (now - startNs) : 0;
         const rn_wait::Step step = rn_wait::nextStep(elapsed, timeoutNs, gpuOwner->fastWaitEnabled);
         if (step.action == rn_wait::Action::DoneTimeout) return kIOReturnTimeout;
         activeWaits++;
-        if (step.action == rn_wait::Action::SpinUs) {
+        if (irq && irq->armed) {
+            IOLock *irqLock = gpuOwner->navi33IrqLock;
+            IOLockLock(irqLock);
+            IOLockUnlock(lock);
+            if (irq->wakeSeen == gpuOwner->irqWakeGen) {
+                const uint64_t remaining = timeoutNs - elapsed;
+                const uint32_t ns = remaining < 10000000ull ? static_cast<uint32_t>(remaining) : 10000000u;
+                AbsoluteTime deadline = 0;
+                clock_interval_to_deadline(ns, 1u, &deadline);
+                IOLockSleepDeadline(irqLock, &gpuOwner->irqWakeGen, deadline, THREAD_UNINT);
+            }
+            irq->wokeByEop = irq->eopSeen != gpuOwner->deliveredEops;
+            irq->eopSeen = gpuOwner->deliveredEops;
+            irq->wakeSeen = gpuOwner->irqWakeGen;
+            IOLockUnlock(irqLock);
+            IOLockLock(lock);
+        } else if (step.action == rn_wait::Action::SpinUs) {
             IOLockUnlock(lock);
             IODelay(step.durationUs);
             IOLockLock(lock);
@@ -4243,12 +4355,13 @@ class IOAccelRedNaviClient : public IOUserClient {
     IOReturn syncWaitOne(uint32_t handle, uint64_t point, uint32_t timeoutMs, bool forSubmit, bool availableOnly) {
         const uint64_t startNs = rn_now_ns();
         const uint64_t timeoutNs = static_cast<uint64_t>(timeoutMs) * 1000000ull;
+        CompletionWait irq = completionWait(syncsIrqCapable(&handle, &point, 1, forSubmit, availableOnly));
         for (;;) {
             Syncobj *s = findSync(handle);
             if (!s) return kIOReturnBadArgument;
             if (availableOnly ? isAttached(*s, point) : isDone(*s, point)) return kIOReturnSuccess;
             if (!forSubmit && !isAttached(*s, point)) return kIOReturnBadArgument;
-            const IOReturn wr = waitStep(startNs, timeoutNs);
+            const IOReturn wr = waitStep(startNs, timeoutNs, &irq);
             if (wr != kIOReturnSuccess) return wr;
         }
     }
@@ -4324,6 +4437,7 @@ public:
         return IOUserClient::start(provider);
     }
     void free() APPLE_KEXT_OVERRIDE {
+        if (gpuOwner) gpuOwner->clearFenceNotify(this);
         if (lock && gpuOwner && boIdx && maps) freeAll();                // normally clientClose did it already
         if (retainedOwner && gpuOwner) { gpuOwner->release(); gpuOwner = nullptr; retainedOwner = false; }
         if (lock) { IOLockFree(lock); lock = nullptr; }
@@ -4334,9 +4448,11 @@ public:
     }
     IOReturn clientClose() APPLE_KEXT_OVERRIDE {
         if (lock && gpuOwner) {
+            gpuOwner->clearFenceNotify(this);
             IOLockLock(lock);
             closing = true;
             IOLockWakeup(lock, &waitEvent, false);
+            wakeWaiters();
             while (activeWaits > 0) IOLockSleep(lock, &activeWaits, THREAD_UNINT);
             freeAll();                                  // the PTEs go invalid before the pages are released, so a late GPU access faults instead of corrupting memory
             IOLockUnlock(lock);
@@ -4344,6 +4460,26 @@ public:
         }
         if (!isInactive()) terminate();
         return kIOReturnSuccess;
+    }
+
+    using IOUserClient::registerNotificationPort;
+    IOReturn registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon) APPLE_KEXT_OVERRIDE {
+        if (!gpuOwner || !lock || type != RN_UC_NOTIFY_FENCE) return kIOReturnUnsupported;
+        IOLockLock(lock);
+        const bool isClosing = closing;
+        IOLockUnlock(lock);
+        // XNU's is_io_connect_set_notification_port releases `port` whenever registerNotificationPort returns != kIOReturnSuccess.
+        if (isClosing) return kIOReturnAborted;
+        return gpuOwner->registerFenceNotify(this, port, refCon);
+    }
+
+    static void initFenceNotifyRef(OSAsyncReference64 ref, mach_port_t port, io_user_reference_t refCon) {
+        IOUserClient::setAsyncReference64(ref, port, 0, refCon);
+    }
+
+    static void sendFenceNotify(OSAsyncReference64 ref, uint32_t seq, uint32_t eops) {
+        io_user_reference_t args[2] = {seq, eops};
+        IOUserClient::sendAsyncResult64WithOptions(ref, kIOReturnSuccess, args, 2, kIOUserNotifyOptionCanDrop);
     }
 
     // The buffer with handle `type` as the memory to map into the caller (IOConnectMapMemory64 with that type).
@@ -4356,6 +4492,21 @@ public:
             if (!md) return kIOReturnBadArgument;
             md->retain();
             *options = 0;
+            *memory = md;
+            return kIOReturnSuccess;
+        }
+        if (type == RN_UC_MEMORY_FENCE_PAGE) {
+            IOLockLock(lock);
+            if (closing || fenceIdx < 0) {
+                const IOReturn err = closing ? kIOReturnAborted : kIOReturnBadArgument;
+                IOLockUnlock(lock);
+                return err;
+            }
+            IOMemoryDescriptor *md = gpuOwner->bos[fenceIdx].md;
+            if (md) md->retain();
+            IOLockUnlock(lock);
+            if (!md) return kIOReturnBadArgument;
+            *options = kIOMapReadOnly;
             *memory = md;
             return kIOReturnSuccess;
         }
@@ -4647,7 +4798,7 @@ public:
                 // The graphics block stays awake until the wait returns. Navi 33 asked the
                 // SMU to disallow GFXOFF at boot, so it does not need this.
                 if (!gpuOwner->navi33Card) rn_gc_safe_mode(&gpuOwner->gpu, 1);
-                int r = gfx ? rn_gfx_submit_chain(&gpuOwner->gpu, chain, ibCount, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, static_cast<uint32_t>(vmid))
+                int r = gfx ? rn_gfx_submit_chain(&gpuOwner->gpu, chain, ibCount, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, static_cast<uint32_t>(vmid), gpuOwner->navi33GfxIrq)
                             : gpuOwner->navi33Card
                                 ? rn_compute_submit_ib(&gpuOwner->gpu, 0, rn_mes::kComputeBlock, rn_mes::kComputeRingBytes, chain[0].va, chain[0].dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, static_cast<uint32_t>(vmid))
                                 : rn_compute_submit_ib(&gpuOwner->gpu, kRNVramMcBase, gpuOwner->computeRingOff, 4096, chain[0].va, chain[0].dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, static_cast<uint32_t>(vmid));
@@ -4661,7 +4812,7 @@ public:
                     uint32_t info[4];
                     const int rr = gpuOwner->resetGfxQueue(info);
                     IOLog("RedNavi: graphics ring full and not draining, queue reset: %d (step %u)\n", rr, info[0]);
-                    if (rr == 0) r = rn_gfx_submit_chain(&gpuOwner->gpu, chain, ibCount, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, static_cast<uint32_t>(vmid));
+                    if (rr == 0) r = rn_gfx_submit_chain(&gpuOwner->gpu, chain, ibCount, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, static_cast<uint32_t>(vmid), gpuOwner->navi33GfxIrq);
                 }
                 if (r == 0) { if (gfx) gfxSeqSubmitted = seq; else seqSubmitted = seq; }   // taken under the queue lock, in the order the packets reach the ring
                 IOLockUnlock(gpuOwner->queueLock);
@@ -4669,7 +4820,7 @@ public:
                     for (uint32_t i = 0; i < in->out_count; i++) {
                         if (Syncobj *o = findSync(in->out[i].handle)) attachWork(*o, in->out[i].point, seq);
                     }
-                    if (in->out_count > 0 && activeWaits > 0) IOLockWakeup(lock, &waitEvent, false);
+                    if (in->out_count > 0) wakeWaiters();
                     rn_uc_submit_result *o = static_cast<rn_uc_submit_result *>(args->structureOutput);
                     memset(o, 0, sizeof(*o));
                     o->seq = seq;
@@ -4689,45 +4840,19 @@ public:
                 const uint64_t timeoutNs = static_cast<uint64_t>(timeout) * 1000000ull;
                 const uint64_t startNs = rn_now_ns();
                 const uint32_t fence0 = fenceWord(ring);
-                // The interrupt of the queue ends the wait when the driver owns it (checkpoint 0.0.74): the card raises it when the work
-                // is done, and the fence word is read to confirm it. Without the owner the wait reads the fence word as it always did.
-                const bool irqWait = gpuOwner->navi33IrqOwner && ring == 0;
+                const bool irqWait = gpuOwner->navi33IrqOwner && (ring == 0 || gpuOwner->navi33GfxIrq);
                 const rn_navi33::irq_owner::WaitPlan plan = rn_navi33::irq_owner::waitPlan(irqWait, gpuOwner->navi33IrqPlatform);
-                const uint64_t pollIntervalNs = static_cast<uint64_t>(plan.pollIntervalMs) * 1000000ull;
-                uint32_t platformSeen = gpuOwner->navi33IrqInterrupts;
+                CompletionWait irq = completionWait(irqWait && plan.watchPlatform);
                 uint32_t servedByIrq = 0;
-                uint64_t lastFenceReadNs = 0;
                 bool hangChecked = false;
                 bool waitAborted = false;
-                gpuOwner->navi33WaitTotal++;
-                for (;;) {
-                    bool done = false;
-                    if (irqWait) {
-                        // Two signals end the wait: the entries the card wrote into the
-                        // ring of the interrupt handler (the hardware interrupt) and the
-                        // message the platform delivered (when it gives the card a source).
-                        bool signal = false;
-                        if (plan.watchPlatform) {
-                            const uint32_t now = gpuOwner->navi33IrqInterrupts;
-                            if (now != platformSeen) { platformSeen = now; signal = true; }
-                        }
-                        if (plan.watchRing && gpuOwner->navi33IrqDrainRing()) signal = true;
-                        if (signal) {
-                            servedByIrq = 1;
-                            gpuOwner->navi33WaitByIrq++;
-                            done = seqDone(fenceWord(ring), in->seq);
-                        }
-                        const uint64_t curNs = rn_now_ns();
-                        const uint64_t elapsedNs = curNs >= startNs ? (curNs - startNs) : 0;
-                        if (!done && elapsedNs - lastFenceReadNs >= pollIntervalNs) {
-                            lastFenceReadNs = elapsedNs;
-                            done = seqDone(fenceWord(ring), in->seq);       // the fallback, for an interrupt that does not come
-                        }
-                    } else {
-                        done = seqDone(fenceWord(ring), in->seq);
+                while (!seqDone(fenceWord(ring), in->seq)) {
+                    if (irqWait && plan.watchRing && !plan.watchPlatform && gpuOwner->navi33IrqDrainRing()) {
+                        servedByIrq = 1;
+                        if (seqDone(fenceWord(ring), in->seq)) break;
                     }
-                    if (done) break;
-                    const IOReturn wr = waitStep(startNs, timeoutNs);
+                    const IOReturn wr = waitStep(startNs, timeoutNs, &irq);
+                    if (irq.wokeByEop) servedByIrq = 1;
                     if (wr == kIOReturnAborted) { waitAborted = true; break; }
                     if (wr == kIOReturnTimeout) break;
                     const uint64_t curNs = rn_now_ns();
@@ -4784,20 +4909,17 @@ public:
                 IOLockLock(gpuOwner->queueLock);
                 o->signaled = fenceWord(ring);
                 o->reached = seqDone(o->signaled, in->seq);
+                if (!o->reached) servedByIrq = 0;
                 o->served_by_irq = servedByIrq;
                 {
                     const uint32_t from = ring ? gfxLostFrom : lostFrom, to = ring ? gfxLostTo : lostTo;
                     if (o->reached && static_cast<int32_t>(in->seq - from) >= 0 && static_cast<int32_t>(to - in->seq) >= 0) o->status = RN_UC_SEQ_LOST;
                 }
                 IOLockUnlock(gpuOwner->queueLock);
-                if (irqWait) {
-                    // what the owner has seen, and what the queue wrote into its
-                    // end-of-pipe buffer when the work was done
-                    gpuOwner->navi33WaitDoneMs = static_cast<uint32_t>(rn_now_ns() / 1000000ull);
-                    if (o->reached) rn_navi33_irq_eop_state(&gpuOwner->gpu, &gpuOwner->navi33IrqState);
-                    gpuOwner->publishNavi33Irq();
+                if (timeout) {
+                    recordCompletionWait(o->served_by_irq != 0);
+                    rn_gc_safe_mode(&gpuOwner->gpu, 0);
                 }
-                if (timeout) rn_gc_safe_mode(&gpuOwner->gpu, 0);
                 rc = kIOReturnSuccess;
             }
             break;
@@ -4936,6 +5058,7 @@ public:
                 Syncobj *so = findSync(static_cast<const rn_uc_syncobj_destroy *>(args->structureInput)->handle);
                 if (!so) break;
                 so->used = false;
+                wakeWaiters();
                 rc = kIOReturnSuccess;
             }
             break;
@@ -4946,6 +5069,7 @@ public:
                 const bool all = in->flags & RN_UC_SYNCOBJ_WAIT_ALL, forSubmit = in->flags & RN_UC_SYNCOBJ_WAIT_FOR_SUBMIT, availOnly = in->flags & RN_UC_SYNCOBJ_WAIT_AVAILABLE;
                 const uint64_t timeoutNs = static_cast<uint64_t>(in->timeout_nsec) > 10000000000ull ? 10000000000ull : static_cast<uint64_t>(in->timeout_nsec);
                 const uint64_t startNs = rn_now_ns();
+                CompletionWait irq = completionWait(syncsIrqCapable(in->handles, in->points, in->count, forSubmit, availOnly));
                 for (;;) {
                     uint32_t nDone = 0, first = 0xffffffffu;
                     bool bad = false, noWork = false;
@@ -4961,10 +5085,11 @@ public:
                         rn_uc_syncobj_wait_result *o = static_cast<rn_uc_syncobj_wait_result *>(args->structureOutput);
                         memset(o, 0, sizeof(*o));
                         o->first_signaled = first == 0xffffffffu ? 0 : first;
+                        if (timeoutNs) recordCompletionWait(irq.wokeByEop && !availOnly);
                         rc = kIOReturnSuccess;
                         break;
                     }
-                    const IOReturn wr = waitStep(startNs, timeoutNs);
+                    const IOReturn wr = waitStep(startNs, timeoutNs, &irq);
                     if (wr != kIOReturnSuccess) { rc = wr; break; }
                 }
             }
@@ -4982,7 +5107,7 @@ public:
                     if (selector == RN_UC_SYNCOBJ_RESET) { so[i]->binSignaled = false; so[i]->binSeq = 0; }
                     else signalNow(*so[i], in->points[i]);
                 }
-                if (selector == RN_UC_SYNCOBJ_SIGNAL && activeWaits > 0) IOLockWakeup(lock, &waitEvent, false);
+                wakeWaiters();
                 rc = kIOReturnSuccess;
             }
             break;
@@ -5004,13 +5129,13 @@ public:
                 const rn_uc_syncobj_transfer *in = static_cast<const rn_uc_syncobj_transfer *>(args->structureInput);
                 Syncobj *src = findSync(in->src_handle), *dst = findSync(in->dst_handle);
                 if (!src || !dst || in->flags != 0) break;
-                if (isDone(*src, in->src_point)) { signalNow(*dst, in->dst_point); if (activeWaits > 0) IOLockWakeup(lock, &waitEvent, false); rc = kIOReturnSuccess; break; }
+                if (isDone(*src, in->src_point)) { signalNow(*dst, in->dst_point); wakeWaiters(); rc = kIOReturnSuccess; break; }
                 uint32_t seq = 0;                                                     // not done yet: the destination waits for the same work
                 if (in->src_point == 0) seq = src->binSeq;
                 else for (uint32_t i = 0; i < src->npend; i++) if (src->pend[i].point >= in->src_point) { seq = src->pend[i].seq; break; }
                 if (seq == 0 || !canAttach(*dst, in->dst_point)) break;
                 attachWork(*dst, in->dst_point, seq);
-                if (activeWaits > 0) IOLockWakeup(lock, &waitEvent, false);
+                wakeWaiters();
                 rc = kIOReturnSuccess;
             }
             break;
@@ -5144,6 +5269,61 @@ public:
 };
 OSDefineMetaClassAndStructors(IOAccelRedNaviClient, IOUserClient)
 
+IOReturn RedNaviProbe::registerFenceNotify(IOAccelRedNaviClient *client, mach_port_t port, io_user_reference_t refCon) {
+    if (!notifyLock || !client) return kIOReturnNotReady;
+    mach_port_t oldPort = MACH_PORT_NULL;
+    IOReturn rc = kIOReturnNoResources;
+    IOLockLock(notifyLock);
+    int freeSlot = -1;
+    int existing = -1;
+    for (uint32_t i = 0; i < kMaxNotifyClients; i++) {
+        if (notifySlots[i].active && notifySlots[i].client == client) { existing = static_cast<int>(i); break; }
+        if (!notifySlots[i].active && freeSlot < 0) freeSlot = static_cast<int>(i);
+    }
+    if (port == MACH_PORT_NULL) {
+        if (existing >= 0) {
+            oldPort = notifySlots[existing].port;
+            notifySlots[existing] = {};
+        }
+        rc = kIOReturnSuccess;
+    } else if (existing >= 0 || freeSlot >= 0) {
+        const int slot = existing >= 0 ? existing : freeSlot;
+        if (existing >= 0) oldPort = notifySlots[slot].port;
+        notifySlots[slot].client = client;
+        notifySlots[slot].port = port;
+        IOAccelRedNaviClient::initFenceNotifyRef(notifySlots[slot].ref, port, refCon);
+        notifySlots[slot].active = true;
+        rc = kIOReturnSuccess;
+    }
+    IOLockUnlock(notifyLock);
+    if (oldPort != MACH_PORT_NULL) IOUserClient::releaseNotificationPort(oldPort);
+    return rc;
+}
+
+void RedNaviProbe::clearFenceNotify(IOAccelRedNaviClient *client) {
+    if (!notifyLock || !client) return;
+    mach_port_t oldPort = MACH_PORT_NULL;
+    IOLockLock(notifyLock);
+    for (uint32_t i = 0; i < kMaxNotifyClients; i++) {
+        if (notifySlots[i].active && notifySlots[i].client == client) {
+            oldPort = notifySlots[i].port;
+            notifySlots[i] = {};
+            break;
+        }
+    }
+    IOLockUnlock(notifyLock);
+    if (oldPort != MACH_PORT_NULL) IOUserClient::releaseNotificationPort(oldPort);
+}
+
+void RedNaviProbe::notifyFenceClients(uint32_t seq, uint32_t eops) {
+    if (!notifyLock) return;
+    IOLockLock(notifyLock);
+    for (uint32_t i = 0; i < kMaxNotifyClients; i++) {
+        if (notifySlots[i].active) IOAccelRedNaviClient::sendFenceNotify(notifySlots[i].ref, seq, eops);
+    }
+    IOLockUnlock(notifyLock);
+}
+
 // The queue is shared by every connection, so a reset drops everybody's work. Each connection's numbers from the last fence value it saw to the last it
 // submitted are lost; the fence then jumps to the last submitted number so that no wait is left hanging (the work that finished before keeps its result).
 int RedNaviProbe::resetQueue(uint32_t info[4]) {
@@ -5159,6 +5339,16 @@ int RedNaviProbe::resetQueue(uint32_t info[4]) {
         c->lostTo = c->seqSubmitted;
         *reinterpret_cast<volatile uint32_t *>(bos[c->fenceIdx].md->getBytesNoCopy()) = c->seqSubmitted;
     }
+    uint32_t eopSeq = 0, eopTotal = 0;
+    if (navi33IrqLock) {
+        IOLockLock(navi33IrqLock);
+        irqWakeGen++;
+        eopSeq = deliveredEops;
+        eopTotal = navi33IrqEop;
+        IOLockWakeup(navi33IrqLock, &irqWakeGen, false);
+        IOLockUnlock(navi33IrqLock);
+    }
+    notifyFenceClients(eopSeq, eopTotal);
     return 0;
 }
 
@@ -5176,6 +5366,16 @@ int RedNaviProbe::resetGfxQueue(uint32_t info[4]) {
         c->gfxLostTo = c->gfxSeqSubmitted;
         *reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(bos[c->fenceIdx].md->getBytesNoCopy()) + 8) = c->gfxSeqSubmitted;
     }
+    uint32_t eopSeq = 0, eopTotal = 0;
+    if (navi33IrqLock) {
+        IOLockLock(navi33IrqLock);
+        irqWakeGen++;
+        eopSeq = deliveredEops;
+        eopTotal = navi33IrqEop;
+        IOLockWakeup(navi33IrqLock, &irqWakeGen, false);
+        IOLockUnlock(navi33IrqLock);
+    }
+    notifyFenceClients(eopSeq, eopTotal);
     return 0;
 }
 
@@ -7776,6 +7976,8 @@ bool RedNaviProbe::start(IOService *provider) {
 
     modeLock = IOLockAlloc();
     boLock = IOLockAlloc();
+    notifyLock = IOLockAlloc();
+    { uint32_t v = 1; if (PE_parse_boot_argn("rednavi_irq_sleep", &v, sizeof(v))) irqSleepEnabled = (v != 0); }
     bos = static_cast<RNBo *>(IOMalloc(sizeof(RNBo) * kBoCap));
     if (!bos) return false;
     memset(bos, 0, sizeof(RNBo) * kBoCap);
@@ -12930,6 +13132,10 @@ bool RedNaviProbe::start(IOService *provider) {
                         // it passed its self test. The same flag the Navi 32
                         // path sets after its graphics queue.
                         gfxQueueOk = gfxResult.step >= 7;
+                        uint32_t gfxIrq = 1;
+                        PE_parse_boot_argn("rednavi_navi33_gfx_irq", &gfxIrq, sizeof(gfxIrq));
+                        if (gfxQueueOk && navi33IrqOwner && gfxIrq)
+                            navi33GfxIrq = rn_gfx_enable_eop(&gpu);
                     }
                     // 7a. The display state of this card (checkpoint
                     //     0.0.104), read only: the registers of the pipe
@@ -15806,6 +16012,15 @@ void RedNaviProbe::stop(IOService *provider) {
         navi33IrqSrc = nullptr;
     }
     if (navi33IrqWorkLoop) { navi33IrqWorkLoop->release(); navi33IrqWorkLoop = nullptr; }
+    if (notifyLock) {
+        for (uint32_t i = 0; i < kMaxNotifyClients; i++) {
+            if (notifySlots[i].active && notifySlots[i].port != MACH_PORT_NULL)
+                IOUserClient::releaseNotificationPort(notifySlots[i].port);
+            notifySlots[i] = {};
+        }
+        IOLockFree(notifyLock);
+        notifyLock = nullptr;
+    }
     if (navi33IrqLock) { IOLockFree(navi33IrqLock); navi33IrqLock = nullptr; }
     if (retainDma) rn_mes_forget_workspace();   // this provider's native path; software references only, not GPU quiescence
     if (modeLock) { IOLockFree(modeLock); modeLock = nullptr; }

@@ -883,6 +883,50 @@ static void bounce_img_to_buf(VkCommandBuffer cb, VkImage img, VkImageLayout lay
     bounceMock.imgCopyDst = dst;
 }
 
+static void writeback_img_to_buf(VkCommandBuffer cb, VkImage img, VkImageLayout layout, VkBuffer dst,
+                                 uint32_t count, const VkBufferImageCopy *copies) {
+    assert(cb && img && dst && layout == VK_IMAGE_LAYOUT_GENERAL && count == 1);
+    assert(copies->bufferOffset == 4096 && copies->bufferRowLength == 80);
+    assert(copies->imageExtent.width == 64 && copies->imageExtent.height == 8);
+    slabMock.copies++;
+}
+
+static void test_host_writeback(void) {
+    rn_vk vk;
+    init_slab_mock_vk(&vk);
+    vk.CmdCopyImageToBuffer = writeback_img_to_buf;
+    vk.GetMemoryHostPointerPropertiesEXT = mock_host_ptr_props;
+    void *address = (void *)(uintptr_t)0x100000;
+    assert(!rn_vk_import_writeback_host(&vk, address, 8191));
+    vk.mp.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    assert(!rn_vk_import_writeback_host(&vk, address, 8192));
+    vk.mp.memoryTypes[1].propertyFlags |= VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    rn_vk_buffer *dest = rn_vk_import_writeback_host(&vk, address, 8192);
+    assert(dest);
+    rn_vk_buffer stage = {.buf = (VkBuffer)(uintptr_t)2};
+    rn_vk_image image = {.w = 64, .h = 8, .d = 1, .layers = 1, .levels = 1, .texel = 4, .format = RN_VK_BGRA8,
+        .img = (VkImage)(uintptr_t)1, .stage = &stage, .initialized = 1, .mirrorValid = 1,
+        .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .samples = VK_SAMPLE_COUNT_1_BIT};
+    rn_vk_render_batch *batch = rn_vk_render_batch_begin(&vk);
+    assert(batch);
+    rn_vk_image *out[] = {&image};
+    assert(batch_schedule_readback_mode(batch, out, 1, 0));
+    batch->count = 1;
+    assert(!rn_vk_render_batch_export_host(batch, &image, dest, 253, 4096));
+    assert(!rn_vk_render_batch_export_host(batch, &image, dest, 320, 6144));
+    assert(!batch->readback[0].skip && slabMock.copies == 0);
+    assert(rn_vk_render_batch_export_host(batch, &image, dest, 320, 4096));
+    assert(slabMock.copies == 1 && slabMock.barriers == 2 && !image.hostStale && image.mirrorValid);
+    assert(rn_vk_render_batch_finish(batch) == 0);
+    assert(slabMock.submits == 1 && slabMock.copies == 1 && image.hostStale && !image.mirrorValid);
+    rn_vk_buffer_destroy(&vk, dest);
+    assert(slabMock.freedMems == 1);
+    pthread_mutex_destroy(&vk.retireLock);
+    pthread_mutex_destroy(&vk.slabLock);
+    pthread_mutex_destroy(&vk.renderPoolLock);
+    pthread_mutex_destroy(&vk.submitLock);
+}
+
 static void test_bounce_transfer(void) {
     // The transfers below are not part of the traced pipeline; keep them out of the caller's event list.
     unsetenv("RN_PROFILE_PIPELINE");
@@ -1336,6 +1380,7 @@ int main(void) {
     test_deferred_destroy_while_in_flight(&vk);
     test_frame_ring(&vk);
     test_bounce_transfer();
+    test_host_writeback();
     test_profile_deadline();
     test_tier1_vk_features();
     pthread_mutex_destroy(&vk.retireLock);

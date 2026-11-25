@@ -246,6 +246,8 @@ typedef struct {
     BOOL logRewrite;
     BOOL disableAssetReuse;
     BOOL surfaceDamage;
+    BOOL gpuWriteback;
+    BOOL surfaceLockCache;
     BOOL disableRenderBatch;
     BOOL serialSurfaceCopy;
     BOOL eagerSurfaceAlloc;
@@ -254,6 +256,7 @@ typedef struct {
     BOOL expNullF0;
     BOOL skipScanoutReadback;
     BOOL skipScanoutSourceReadback;
+    BOOL skipScanoutSourceAggressive;
     BOOL gpuSharedSurface;
     BOOL clientTextureSample;
     NSUInteger maxDraws;
@@ -270,7 +273,11 @@ static const RNEnvFlags *rn_env_flags(void) {
         flags.logRewrite = getenv("RN_LOG_REWRITE") != NULL;
         flags.disableAssetReuse = getenv("RN_DISABLE_ASSET_REUSE") != NULL;
         v = getenv("RN_MTL_SURFACE_DAMAGE");
-        flags.surfaceDamage = v && strcmp(v, "1") == 0;
+        flags.surfaceDamage = !v || strcmp(v, "0") != 0;
+        v = getenv("RN_MTL_GPU_WRITEBACK");
+        flags.gpuWriteback = !v || strcmp(v, "0") != 0;
+        v = getenv("RN_MTL_SURFACE_LOCK_CACHE");
+        flags.surfaceLockCache = !v || strcmp(v, "0") != 0;
         flags.disableRenderBatch = getenv("RN_VK_DISABLE_RENDER_BATCH") != NULL;
         flags.serialSurfaceCopy = getenv("RN_VK_SERIAL_SURFACE_COPY") != NULL;
         flags.eagerSurfaceAlloc = getenv("RN_VK_EAGER_SURFACE_ALLOCATION") != NULL;
@@ -283,6 +290,8 @@ static const RNEnvFlags *rn_env_flags(void) {
         flags.skipScanoutReadback = !v || strcmp(v, "0") != 0;
         v = getenv("RN_MTL_SKIP_SCANOUT_SOURCE_READBACK");
         flags.skipScanoutSourceReadback = flags.skipScanoutReadback && (!v || strcmp(v, "0") != 0);
+        v = getenv("RN_MTL_SKIP_SCANOUT_AGGRESSIVE");
+        flags.skipScanoutSourceAggressive = flags.skipScanoutSourceReadback && v && strcmp(v, "1") == 0;
         v = getenv("RN_MTL_GPU_SURFACE_SHARE");
         flags.gpuSharedSurface = v && strcmp(v, "1") == 0;
         v = getenv("RN_MTL_CLIENT_TEXTURE_SAMPLE");
@@ -581,6 +590,10 @@ static int rn_depth_format_of(MTLPixelFormat pf) {
     uint64_t site_;
     uint32_t surfSeed;                            // the surface's seed when the image and the surface last agreed: an unchanged surface is not copied again
     BOOL surfSeedValid;
+    uint32_t surfId;
+    BOOL surfPlanar;
+    size_t surfPitch;
+    size_t surfAllocSize;
     BOOL seedUntrusted;                          // the content of this surface moved without the seed: it is compared again from now on
     unsigned seedClean;                           // the comparisons of this surface that found no violation: the seed of the surface is trusted after enough of them
     BOOL displayScan;                             // one of CoreDisplay's scanout surfaces (IOSurfaceName "CoreDisplay Scanout"): its render passes go straight into the display's own memory
@@ -597,7 +610,8 @@ static int rn_depth_format_of(MTLPixelFormat pf) {
                        backing:(rn_vk_heap *)backing offset:(uint64_t)offset surface:(BOOL)surface surfaceID:(uint32_t)surfaceID plane:(uint32_t)plane pitch:(size_t)pitch;
 - (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLTextureDescriptor *)desc iosurface:(IOSurfaceRef)io plane:(NSUInteger)plane;
 - (BOOL)syncFromSurface;
-- (BOOL)prepareHostImport:(rn_vk *)vk buffer:(rn_vk_buffer **)outBuf pitch:(size_t *)outPitch offset:(size_t *)outOffset bytes:(size_t *)outBytes;
+- (BOOL)syncFromLockedSurfaceWithSeed:(uint32_t)seed start:(uint64_t)start forceAudit:(BOOL)forceAudit;
+- (BOOL)prepareHostImport:(rn_vk *)vk writable:(BOOL)writable buffer:(rn_vk_buffer **)outBuf pitch:(size_t *)outPitch offset:(size_t *)outOffset bytes:(size_t *)outBytes;
 - (void)syncFromBuffer;
 - (BOOL)syncToSurface;
 - (BOOL)advanceSurfaceSeedOnly;
@@ -854,8 +868,9 @@ static BOOL rn_slice_rows(RedNaviMTLTexture *t, NSUInteger slice, MTLOrigin *o) 
     const size_t planes = IOSurfaceGetPlaneCount(io);
     if (plane >= (planes ? planes : 1)) { rn_log("texture from an IOSurface: plane %lu of a surface with %zu", (unsigned long)plane, planes); return nil; }
     const size_t pitch = planes ? IOSurfaceGetBytesPerRowOfPlane(io, plane) : IOSurfaceGetBytesPerRow(io);
+    const uint32_t sid = (uint32_t)IOSurfaceGetID(io);
     if ((self = [self initWithDevice:d descriptor:desc heap:nil backing:NULL offset:0 surface:YES
-        surfaceID:(uint32_t)IOSurfaceGetID(io) plane:(uint32_t)plane pitch:pitch])) {
+        surfaceID:sid plane:(uint32_t)plane pitch:pitch])) {
         const size_t sw = planes ? IOSurfaceGetWidthOfPlane(io, plane) : IOSurfaceGetWidth(io), sh = planes ? IOSurfaceGetHeightOfPlane(io, plane) : IOSurfaceGetHeight(io);
         const size_t sb = planes ? IOSurfaceGetBytesPerElementOfPlane(io, plane) : IOSurfaceGetBytesPerElement(io);
         if (w > sw || h > sh || texel != sb) {
@@ -863,28 +878,34 @@ static BOOL rn_slice_rows(RedNaviMTLTexture *t, NSUInteger slice, MTLOrigin *o) 
             return nil;
         }
         surfPlane = planes ? plane : 0;
+        surfId = sid;
+        surfPlanar = planes > 0;
+        surfPitch = pitch;
+        surfAllocSize = IOSurfaceGetAllocSize(io);
         surf = (IOSurfaceRef)CFRetain(io);
         if (IOSurfaceGetSeed(io) == 0) {
             rn_vk_image_clear_gpu_seed(img);
             rn_vk_image_set_host_imported(img, 0);
             rn_vk_image_set_shared_vram_gen(img, 0);
             rn_vk_image_set_surface_seed(img, 0, 0, 0, 0);
-            rn_vk_invalidate_cached_surface(rn_vk_shared(), (uint32_t)IOSurfaceGetID(io), (uint32_t)surfPlane);
+            rn_vk_invalidate_cached_surface(rn_vk_shared(), sid, (uint32_t)surfPlane);
         }
         if (rn_vk_image_scanout_source(img)) atomic_fetch_add(&g_late_rewrapped, 1);
     }
     return self;
 }
-- (BOOL)prepareHostImport:(rn_vk *)vk buffer:(rn_vk_buffer **)outBuf pitch:(size_t *)outPitch offset:(size_t *)outOffset bytes:(size_t *)outBytes {
-    if (!vk || !surf || !img || rn_vk_image_host_import_refused(img) ||
-        (pf != MTLPixelFormatBGRA8Unorm && pf != MTLPixelFormatBGRA8Unorm_sRGB &&
-         pf != MTLPixelFormatRGBA8Unorm && pf != MTLPixelFormatRGBA8Unorm_sRGB &&
-         pf != MTLPixelFormatR8Unorm && pf != MTLPixelFormatRG8Unorm)) return NO;
-    const bool planar = IOSurfaceGetPlaneCount(surf) > 0;
-    const size_t pitch = planar ? IOSurfaceGetBytesPerRowOfPlane(surf, surfPlane) : IOSurfaceGetBytesPerRow(surf);
-    const size_t allocation = IOSurfaceGetAllocSize(surf);
+static BOOL rn_pixel_format_supports_host_import(MTLPixelFormat pf) {
+    return pf == MTLPixelFormatBGRA8Unorm || pf == MTLPixelFormatBGRA8Unorm_sRGB ||
+           pf == MTLPixelFormatRGBA8Unorm || pf == MTLPixelFormatRGBA8Unorm_sRGB ||
+           pf == MTLPixelFormatR8Unorm || pf == MTLPixelFormatRG8Unorm;
+}
+- (BOOL)prepareHostImport:(rn_vk *)vk writable:(BOOL)writable buffer:(rn_vk_buffer **)outBuf pitch:(size_t *)outPitch offset:(size_t *)outOffset bytes:(size_t *)outBytes {
+    if (!vk || !surf || !img || (writable ? rn_vk_image_host_writeback_refused(img) : rn_vk_image_host_import_refused(img)) ||
+        !rn_pixel_format_supports_host_import(pf)) return NO;
+    const size_t pitch = surfPitch;
+    const size_t allocation = surfAllocSize;
     void *baseAddress = IOSurfaceGetBaseAddress(surf);
-    void *planeAddress = planar ? IOSurfaceGetBaseAddressOfPlane(surf, surfPlane) : baseAddress;
+    void *planeAddress = surfPlanar ? IOSurfaceGetBaseAddressOfPlane(surf, surfPlane) : baseAddress;
     if (!baseAddress || ((uintptr_t)baseAddress & 4095) || !planeAddress ||
         (uintptr_t)planeAddress < (uintptr_t)baseAddress) return NO;
     const size_t planeOffset = (size_t)((const uint8_t *)planeAddress - (const uint8_t *)baseAddress);
@@ -896,7 +917,9 @@ static BOOL rn_slice_rows(RedNaviMTLTexture *t, NSUInteger slice, MTLOrigin *o) 
         row > allocation - planeOffset - tail) return NO;
     const size_t bytes = (planeOffset + tail + row + 4095) & ~(size_t)4095;
     if (!bytes || bytes > allocation || bytes > 64u * 1024 * 1024) return NO;
-    rn_vk_buffer *hostImport = rn_vk_image_host_import(vk, img, baseAddress, bytes);
+    rn_vk_buffer *hostImport = writable
+        ? rn_vk_image_host_writeback(vk, img, baseAddress, bytes)
+        : rn_vk_image_host_import(vk, img, baseAddress, bytes);
     if (!hostImport) return NO;
     *outBuf = hostImport;
     *outPitch = pitch;
@@ -904,27 +927,13 @@ static BOOL rn_slice_rows(RedNaviMTLTexture *t, NSUInteger slice, MTLOrigin *o) 
     *outBytes = bytes;
     return YES;
 }
-- (BOOL)syncFromSurface {
-    if (parent) return [parent syncFromSurface];
-    if (!surf) return YES;
-    uint64_t start = rn_profile_start();
-    if (!rn_vk_image_ensure_staging(rn_vk_shared(), img)) {
-        rn_profile_end("import", "no_staging", start, 0, -1);
-        return NO;
-    }
-    // The seed is used for DCN handoff. Pixel comparison also covers writers
-    // that update an IOSurface without advancing its seed.
+- (BOOL)syncFromLockedSurfaceWithSeed:(uint32_t)seed start:(uint64_t)start forceAudit:(BOOL)forceAudit {
     const BOOL reuse = !rn_env_flags()->disableAssetReuse;
-    uint32_t seed = 0;
-    if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, &seed) != kIOReturnSuccess) {
-        rn_profile_end("import", "lock_failed", start, 0, -1);
-        return NO;
-    }
     uint32_t lastSeed = 0;
     int untrusted = 0;
     unsigned clean = 0;
     const int seedValid = rn_vk_image_surface_seed(img, &lastSeed, &untrusted, &clean);
-    // If our GPU image holds the authoritative pixels for this exact IOSurface seed (e.g. after a direct-scanout frame skipped CPU writeback),
+    // If our GPU image holds the authoritative pixels for this exact IOSurface seed (e.g. after direct-scanout or GPU writeback),
     // do not overwrite the GPU image with stale CPU IOSurface memory.
     if (!rn_surface_requires_pixel_check((uint32_t)w, (uint32_t)h) && rn_vk_image_gpu_seed_matches(img, seed)) {
         surfSeed = seed;
@@ -936,28 +945,24 @@ static BOOL rn_slice_rows(RedNaviMTLTexture *t, NSUInteger slice, MTLOrigin *o) 
     }
     rn_vk_image_set_host_imported(img, 0);
     rn_vk_image_clear_gpu_seed(img);
-    const bool planar = IOSurfaceGetPlaneCount(surf) > 0;
-    const uint8_t *src = planar ? IOSurfaceGetBaseAddressOfPlane(surf, surfPlane) : IOSurfaceGetBaseAddress(surf);
-    const size_t pitch = planar ? IOSurfaceGetBytesPerRowOfPlane(surf, surfPlane) : IOSurfaceGetBytesPerRow(surf);
+    if (!rn_vk_image_ensure_staging(rn_vk_shared(), img)) {
+        IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+        rn_profile_end("import", "no_staging", start, 0, -1);
+        return NO;
+    }
+    const uint8_t *src = surfPlanar ? IOSurfaceGetBaseAddressOfPlane(surf, surfPlane) : IOSurfaceGetBaseAddress(surf);
+    const size_t pitch = surfPitch;
     uint8_t *dst = rn_vk_image_staging(img);
     const size_t row = w * texel;
     const BOOL readable = dst && src && pitch >= row;
-    // The host copy of the image is the content of this surface as of the last sync: an unchanged surface is compared against it and is
-    // neither copied nor uploaded. The comparison is the authority; the seed is not trusted for it.
     const BOOL compare = reuse && rn_vk_image_mirror_valid(img);
     const char *path = !reuse ? "reuse_disabled" : compare ? "valid_mirror" : "cold_mirror";
     rn_row_damage damage;
     const BOOL track = compare && rn_surface_damage_enabled();
-    // The seed of the surface says whether its content moved. When it did not move since the last sync, the comparison is skipped: the
-    // host copy is the content of the surface and the image holds it already. The fast path is on, and the audit of the seed keeps
-    // running on a sample of the surfaces: one comparison in RN_SEED_SAMPLE is done even when the fast path would skip it, so that a writer
-    // that changes the pixels without moving the seed is caught. The surface it happened on is compared again from then on.
     const BOOL seedStayed = rn_surface_seed_wrapper_unchanged(surfSeedValid, surfSeed, seedValid, lastSeed, seed);
-    // The seed of a surface is trusted only after that surface has been compared RN_SEED_WARMUP times without a violation: a surface
-    // is compared until it has proved itself, so a writer that breaks the rule is caught in its first changes and not in its sixteenth.
     const BOOL fast = compare && seedStayed && !untrusted && clean >= RN_SEED_WARMUP &&
         !rn_surface_requires_pixel_check((uint32_t)w, (uint32_t)h) && rn_surface_seed_fast_path_enabled();
-    const BOOL sampled = fast && (atomic_fetch_add(&g_seed_sample, 1) % RN_SEED_SAMPLE) == 0;
+    const BOOL sampled = forceAudit || (fast && (atomic_fetch_add(&g_seed_sample, 1) % RN_SEED_SAMPLE) == 0);
     if (fast && !sampled) {
         const BOOL unlocked = IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess;
         surfSeed = seed;
@@ -973,22 +978,19 @@ static BOOL rn_slice_rows(RedNaviMTLTexture *t, NSUInteger slice, MTLOrigin *o) 
         if (track) rn_vk_surface_host_wrote_rows(img, (uint32_t)damage.first, (uint32_t)damage.end);
         else rn_vk_image_host_wrote(img);
     }
-    // The audit of the seed: does the seed move when the content moves? The third case is the one that decides whether the comparison of a
-    // surface can be skipped: a writer that changes the pixels without advancing the seed.
     if (compare && surfSeedValid && seedValid) {
         const int moved = seed != lastSeed || seed != surfSeed;
         const int changed = copied != 0;
         rn_seed_audit_count(moved, changed);
         if (!moved && changed) {
-            // The content of this surface moved without the seed. Only this surface is marked untrusted so other proven surfaces keep the fast path.
             if (!untrusted) {
                 untrusted = 1;
                 rn_log("seed audit: the content of surface %u (%lux%lu) moved without the seed: this surface is compared again",
-                       (unsigned)IOSurfaceGetID(surf), (unsigned long)w, (unsigned long)h);
+                       (unsigned)surfId, (unsigned long)w, (unsigned long)h);
             }
             clean = 0;
         } else if (!untrusted) {
-            clean++;                              // a comparison that found no violation: the seed of this surface may be trusted after enough of them
+            clean++;
         }
     } else if (!surfSeedValid && copied != 0) {
         clean = 0;
@@ -1002,6 +1004,44 @@ static BOOL rn_slice_rows(RedNaviMTLTexture *t, NSUInteger slice, MTLOrigin *o) 
     rn_vk_image_set_mirror_valid(img, surfSeedValid);
     rn_profile_end("import", !readable ? "invalid_layout" : !unlocked ? "unlock_failed" : path, start, 0, surfSeedValid ? 0 : -1);
     return surfSeedValid;
+}
+- (BOOL)syncFromSurface {
+    if (parent) return [parent syncFromSurface];
+    if (!surf) return YES;
+    uint64_t start = rn_profile_start();
+    BOOL forceAudit = NO;
+    if (rn_env_flags()->surfaceLockCache && !rn_surface_requires_pixel_check((uint32_t)w, (uint32_t)h)) {
+        const uint32_t quickSeed = IOSurfaceGetSeed(surf);
+        uint32_t lastSeed = 0;
+        int untrusted = 0;
+        unsigned clean = 0;
+        const int seedValid = rn_vk_image_surface_seed(img, &lastSeed, &untrusted, &clean);
+        if (rn_vk_image_gpu_seed_matches(img, quickSeed)) {
+            surfSeed = quickSeed;
+            surfSeedValid = YES;
+            rn_vk_image_set_surface_seed(img, quickSeed, 1, untrusted, clean);
+            rn_profile_end("import", "gpu_authoritative", start, 0, 0);
+            return YES;
+        }
+        const BOOL reuse = !rn_env_flags()->disableAssetReuse;
+        if (reuse && rn_vk_image_mirror_valid(img) && !untrusted && clean >= RN_SEED_WARMUP &&
+            rn_surface_seed_fast_path_enabled() &&
+            rn_surface_seed_wrapper_unchanged(surfSeedValid, surfSeed, seedValid, lastSeed, quickSeed)) {
+            if ((atomic_fetch_add(&g_seed_sample, 1) % RN_SEED_SAMPLE) != 0) {
+                surfSeed = quickSeed;
+                surfSeedValid = YES;
+                rn_profile_end("import", "seed_unchanged", start, 0, 0);
+                return YES;
+            }
+            forceAudit = YES;
+        }
+    }
+    uint32_t seed = 0;
+    if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, &seed) != kIOReturnSuccess) {
+        rn_profile_end("import", "lock_failed", start, 0, -1);
+        return NO;
+    }
+    return [self syncFromLockedSurfaceWithSeed:seed start:start forceAudit:forceAudit];
 }
 - (BOOL)syncToSurface {
     if (parent) return [parent syncToSurface];
@@ -1023,9 +1063,8 @@ static BOOL rn_slice_rows(RedNaviMTLTexture *t, NSUInteger slice, MTLOrigin *o) 
         rn_profile_end("export", "lock_failed", start, 0, -1);
         return NO;
     }
-    const bool planar = IOSurfaceGetPlaneCount(surf) > 0;
-    uint8_t *dst = planar ? IOSurfaceGetBaseAddressOfPlane(surf, surfPlane) : IOSurfaceGetBaseAddress(surf);
-    const size_t pitch = planar ? IOSurfaceGetBytesPerRowOfPlane(surf, surfPlane) : IOSurfaceGetBytesPerRow(surf);
+    uint8_t *dst = surfPlanar ? IOSurfaceGetBaseAddressOfPlane(surf, surfPlane) : IOSurfaceGetBaseAddress(surf);
+    const size_t pitch = surfPitch;
     const uint8_t *src = rn_vk_image_staging(img);
     const size_t row = w * texel;
     if (!src || !dst || pitch < row) {
@@ -1048,13 +1087,13 @@ static BOOL rn_slice_rows(RedNaviMTLTexture *t, NSUInteger slice, MTLOrigin *o) 
         if (texel == 4 && w >= 256 && (k < 24 || k % 400 == 0)) {
             unsigned nz = 0; uint32_t v0 = 0;
             for (unsigned i = 0; i < 4096; i++) { size_t yy = ((size_t)i * 2654435761u) % h, xx = ((size_t)i * 40503u) % w; uint32_t px = *(const uint32_t *)(src + (yy * w + xx) * 4); if (px & 0x00ffffff) nz++; if (i == 0) v0 = px; }
-            rn_log("syncToSurface #%u: surface %u %lux%lu, %u of 4096 sampled texels not black (first %08x)", k, (unsigned)IOSurfaceGetID(surf), (unsigned long)w, (unsigned long)h, nz, v0);
+            rn_log("syncToSurface #%u: surface %u %lux%lu, %u of 4096 sampled texels not black (first %08x)", k, (unsigned)surfId, (unsigned long)w, (unsigned long)h, nz, v0);
         }
     }
     surfSeedValid = IOSurfaceUnlock(surf, 0, &surfSeed) == kIOReturnSuccess;
     rn_vk_image_set_surface_seed(img, surfSeed, surfSeedValid, untrusted, clean);
     rn_vk_image_set_mirror_valid(img, surfSeedValid);
-    rn_vk_invalidate_cached_surface(rn_vk_shared(), (uint32_t)IOSurfaceGetID(surf), (uint32_t)surfPlane);
+    rn_vk_invalidate_cached_surface(rn_vk_shared(), surfId, (uint32_t)surfPlane);
     rn_profile_end("export", surfSeedValid ? "iosurface" : "unlock_failed", start, 0, surfSeedValid ? 0 : -1);
     return surfSeedValid;
 }
@@ -1078,7 +1117,7 @@ static BOOL rn_slice_rows(RedNaviMTLTexture *t, NSUInteger slice, MTLOrigin *o) 
     rn_vk_image_set_surface_seed(img, surfSeed, surfSeedValid, untrusted, clean);
     if (surfSeedValid) rn_vk_image_set_gpu_seed(img, surfSeed);
     else rn_vk_image_clear_gpu_seed(img);
-    rn_vk_invalidate_cached_surface(rn_vk_shared(), (uint32_t)IOSurfaceGetID(surf), (uint32_t)surfPlane);
+    rn_vk_invalidate_cached_surface(rn_vk_shared(), surfId, (uint32_t)surfPlane);
     rn_profile_end("export", surfSeedValid ? "scanout_seed" : "seed_unlock_failed", start, 0, surfSeedValid ? 0 : -1);
     return surfSeedValid;
 }
@@ -2200,9 +2239,65 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
 
 
 // ---------------------------------------------------------------------------------------------------------------------------------------- events
-// MTLEvent / MTLSharedEvent (docs/M6_WINDOWSERVER_STUDY.md: SkyLight and QuartzCore order GPU work with them). The value is a 64-bit integer in a POSIX shared memory object, so that a
-// second process that gets the event's handle sees the same value; waiting and listeners poll it. A command buffer runs synchronously at commit, so encodeSignalEvent:value: sets the
-// value at its place in the order of the work and encodeWaitForEvent:value: blocks the thread that commits until the value is reached (10 s at most, then the command buffer fails).
+#if __has_include(<os/os_sync_wait_on_address.h>)
+#include <os/os_sync_wait_on_address.h>
+#endif
+
+static BOOL rn_event_address_wait_enabled(void) {
+    static BOOL enabled;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+#if __has_include(<os/os_sync_wait_on_address.h>)
+        if (@available(macOS 14.4, *)) {
+            const char *v = getenv("RN_MTL_EVENT_ADDRESS_WAIT");
+            enabled = !v || strcmp(v, "0") != 0;
+        }
+#endif
+    });
+    return enabled;
+}
+
+typedef struct {
+    _Atomic uint64_t value;  // The first word is the shared-event ABI.
+    _Atomic uint32_t generation;
+    atomic_bool exported;
+} RNEventState;
+
+static void rn_wake_event(RNEventState *state, BOOL shared) {
+    atomic_fetch_add(&state->generation, 1);
+#if __has_include(<os/os_sync_wait_on_address.h>)
+    if (@available(macOS 14.4, *)) {
+        os_sync_wake_by_address_all(&state->generation, sizeof(state->generation),
+            shared ? OS_SYNC_WAKE_BY_ADDRESS_SHARED : OS_SYNC_WAKE_BY_ADDRESS_NONE);
+    }
+#endif
+}
+
+static BOOL rn_wait_event(RNEventState *state, uint64_t value, uint64_t timeoutMS, BOOL shared) {
+    const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const uint64_t budget = timeoutMS <= UINT64_MAX / NSEC_PER_MSEC ? timeoutMS * NSEC_PER_MSEC : UINT64_MAX;
+    for (;;) {
+        uint32_t generation = atomic_load(&state->generation);
+        if (atomic_load(&state->value) >= value) return YES;
+        uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+        if (elapsed >= budget) return NO;
+#if __has_include(<os/os_sync_wait_on_address.h>)
+        if (rn_event_address_wait_enabled()) {
+            if (@available(macOS 14.4, *)) {
+                // Older plug-ins store to the same shared word without waking its waiters.
+                uint64_t remaining = budget - elapsed;
+                if (atomic_load(&state->exported)) remaining = MIN(remaining, 16 * NSEC_PER_MSEC);
+                int ret = os_sync_wait_on_address_with_timeout(&state->generation, generation, sizeof(state->generation),
+                    shared ? OS_SYNC_WAIT_ON_ADDRESS_SHARED : OS_SYNC_WAIT_ON_ADDRESS_NONE,
+                    OS_CLOCK_MACH_ABSOLUTE_TIME, remaining);
+                if (ret >= 0 || errno == EINTR || errno == ETIMEDOUT || errno == EFAULT) continue;
+            }
+        }
+#endif
+        usleep(200);
+    }
+}
+
 @interface RedNaviSharedEventHandle : MTLSharedEventHandle <NSSecureCoding> {
 @public
     NSString *shmName;
@@ -2224,7 +2319,7 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
     id<MTLDevice> dev;
     NSString *label_;
     NSString *shmName;
-    _Atomic uint64_t *val;
+    RNEventState *state;
     BOOL owner;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)d shmName:(NSString *)name create:(BOOL)create;
@@ -2242,33 +2337,32 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
     void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (p == MAP_FAILED) { if (create) shm_unlink(name.UTF8String); return nil; }
-    val = p; shmName = name; owner = create; dev = d;
+    state = p; shmName = name; owner = create; dev = d;
+    if (!create && !atomic_exchange(&state->exported, true)) rn_wake_event(state, YES);
     return self;
 }
-- (void)dealloc { if (val) munmap((void *)val, 4096); if (owner) shm_unlink(shmName.UTF8String); }
+- (void)dealloc { if (state) munmap(state, 4096); if (owner) shm_unlink(shmName.UTF8String); }
 - (id<MTLDevice>)device { return dev; }
 - (NSString *)label { return label_; }
 - (void)setLabel:(NSString *)l { label_ = [l copy]; }
-- (uint64_t)signaledValue { return atomic_load(val); }
-- (void)setSignaledValue:(uint64_t)v { atomic_store(val, v); }
+- (uint64_t)signaledValue { return atomic_load(&state->value); }
+- (void)setSignaledValue:(uint64_t)v {
+    atomic_store(&state->value, v);
+    rn_wake_event(state, YES);
+}
 - (BOOL)waitFor:(uint64_t)value timeoutMS:(uint64_t)ms {
-    const uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + ms * 1000000ull;
-    while (atomic_load(val) < value) {
-        if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline) return NO;
-        usleep(200);
-    }
-    return YES;
+    return rn_wait_event(state, value, ms, YES);
 }
 - (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)milliseconds { return [self waitFor:value timeoutMS:milliseconds]; }
 - (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)value block:(MTLSharedEventNotificationBlock)block {
     dispatch_queue_t q = listener.dispatchQueue ?: dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
     MTLSharedEventNotificationBlock b = [block copy];
-    // a polling thread per notification; it ends when the value is reached or after a minute
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        if ([self waitFor:value timeoutMS:60000]) dispatch_async(q, ^{ b((id<MTLSharedEvent>)self, atomic_load(self->val)); });
+        if ([self waitFor:value timeoutMS:60000]) dispatch_async(q, ^{ b((id<MTLSharedEvent>)self, self.signaledValue); });
     });
 }
 - (MTLSharedEventHandle *)newSharedEventHandle {
+    if (!atomic_exchange(&state->exported, true)) rn_wake_event(state, YES);
     RedNaviSharedEventHandle *h = [RedNaviSharedEventHandle new];
     h->shmName = shmName; h->label_ = label_;
     return h;
@@ -2295,20 +2389,29 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
 
 @implementation RNFenceTicket {
     NSCondition *condition;
-    BOOL completed;
+    RNEventState completion;
 }
-- (instancetype)init { if ((self = [super init])) condition = [NSCondition new]; return self; }
+- (instancetype)init {
+    if ((self = [super init]) && !rn_event_address_wait_enabled()) condition = [NSCondition new];
+    return self;
+}
 - (void)signal {
+    if (!condition) {
+        atomic_store(&completion.value, 1);
+        rn_wake_event(&completion, NO);
+        return;
+    }
     [condition lock];
-    completed = YES;
+    atomic_store(&completion.value, 1);
     [condition broadcast];
     [condition unlock];
 }
 - (BOOL)wait {
+    if (!condition) return rn_wait_event(&completion, 1, 10000, NO);
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:10];
     [condition lock];
-    while (!completed && [condition waitUntilDate:deadline]) {}
-    BOOL result = completed;
+    while (!atomic_load(&completion.value) && [condition waitUntilDate:deadline]) {}
+    BOOL result = atomic_load(&completion.value) != 0;
     [condition unlock];
     return result;
 }
@@ -3799,7 +3902,7 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
     NSMutableOrderedSet<RedNaviMTLTexture *> *surfAll = [NSMutableOrderedSet orderedSet];
     NSMutableOrderedSet<RedNaviMTLTexture *> *surfRead = [NSMutableOrderedSet orderedSet];
     NSMutableSet<RedNaviMTLTexture *> *cpuReads = (hostImportEnabled || gpuShare || rn_env_flags()->skipScanoutSourceReadback) ? [NSMutableSet new] : nil;
-    NSMutableSet<RedNaviMTLTexture *> *nonRenderWrites = gpuShare ? [NSMutableSet new] : nil;
+    NSMutableSet<RedNaviMTLTexture *> *nonRenderWrites = (gpuShare || rn_env_flags()->skipScanoutSourceReadback) ? [NSMutableSet new] : nil;
     [surfWritten removeAllObjects];
     [outDisallowSharedExport removeAllObjects];
     void (^note)(RedNaviMTLTexture *, BOOL, BOOL) = ^(RedNaviMTLTexture *t, BOOL read, BOOL written) {
@@ -3868,6 +3971,7 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
             }
         }
     }
+    [outSurfaceReads removeAllObjects];
     if (outSurfaceReads) {
         for (RedNaviMTLTexture *texture in surfRead)
             if (texture->surf) [outSurfaceReads addObject:texture];
@@ -3897,13 +4001,67 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
         dma->sharedGen = dma->stackSharedGen;
     }
     BOOL ok = YES;
+    const BOOL lockCache = rn_env_flags()->surfaceLockCache;
+    const BOOL gpuWriteback = rn_env_flags()->gpuWriteback;
     for (RedNaviMTLTexture *texture in surfAll) {
         if ([surfRead containsObject:texture]) {
+            if (!texture->surf) {
+                if (![texture syncFromSurface]) { ok = NO; break; }
+                [texture syncFromBuffer];
+                continue;
+            }
             const BOOL readOnlyInSeg = ![surfWritten containsObject:texture] && ![cpuReads containsObject:texture];
+            const BOOL needPixelCheck = rn_surface_requires_pixel_check((uint32_t)texture->w, (uint32_t)texture->h);
+            const BOOL tryShared = gpuShare && readOnlyInSeg && rn_texture_supports_shared_surface(texture);
+            const BOOL useDMA = hostImportEnabled && readOnlyInSeg && !needPixelCheck &&
+                !rn_vk_image_host_import_refused(texture->img);
+            // Lock-free seed check: avoid an IOSurfaceLock/Unlock round-trip when the GPU or host mirror already matches.
+            BOOL forceAudit = NO;
+            if (lockCache && !needPixelCheck && !tryShared) {
+                const uint32_t quickSeed = IOSurfaceGetSeed(texture->surf);
+                uint32_t lastSeed = 0;
+                int untrusted = 0;
+                unsigned clean = 0;
+                const int seedValid = rn_vk_image_surface_seed(texture->img, &lastSeed, &untrusted, &clean);
+                if (rn_vk_image_gpu_seed_matches(texture->img, quickSeed)) {
+                    uint64_t importStart = rn_profile_start();
+                    texture->surfSeed = quickSeed;
+                    texture->surfSeedValid = YES;
+                    rn_vk_image_set_surface_seed(texture->img, quickSeed, 1, untrusted, clean);
+                    rn_profile_end("import", "gpu_authoritative", importStart, 0, 0);
+                    [texture syncFromBuffer];
+                    continue;
+                }
+                const BOOL fastSeed = !untrusted && clean >= RN_SEED_WARMUP && rn_surface_seed_fast_path_enabled() &&
+                    rn_surface_seed_wrapper_unchanged(texture->surfSeedValid, texture->surfSeed, seedValid, lastSeed, quickSeed);
+                if (useDMA && rn_vk_image_host_imported(texture->img) && rn_vk_image_is_initialized(texture->img) && fastSeed) {
+                    if ((atomic_fetch_add(&g_seed_sample, 1) % RN_SEED_SAMPLE) != 0) {
+                        [texture syncFromBuffer];
+                        continue;
+                    }
+                    forceAudit = YES;
+                } else if (!useDMA && !rn_env_flags()->disableAssetReuse && rn_vk_image_mirror_valid(texture->img) && fastSeed) {
+                    if ((atomic_fetch_add(&g_seed_sample, 1) % RN_SEED_SAMPLE) != 0) {
+                        uint64_t importStart = rn_profile_start();
+                        texture->surfSeed = quickSeed;
+                        texture->surfSeedValid = YES;
+                        rn_profile_end("import", "seed_unchanged", importStart, 0, 0);
+                        [texture syncFromBuffer];
+                        continue;
+                    }
+                    forceAudit = YES;
+                }
+            }
+            // Acquire one read lock per surface across shared-VRAM, host-DMA, and staging import.
+            uint64_t importStart = rn_profile_start();
+            uint32_t seed = 0;
+            if (IOSurfaceLock(texture->surf, kIOSurfaceLockReadOnly, &seed) != kIOReturnSuccess) {
+                rn_profile_end("import", "lock_failed", importStart, 0, -1);
+                ok = NO;
+                break;
+            }
             // 1. Cross-process GPU-to-GPU shared VRAM import (zero CPU copy, zero GART).
-            if (gpuShare && readOnlyInSeg && rn_texture_supports_shared_surface(texture)) {
-                uint32_t seed = 0;
-                if (IOSurfaceLock(texture->surf, kIOSurfaceLockReadOnly, &seed) != kIOReturnSuccess) { ok = NO; break; }
+            if (tryShared) {
                 uint32_t boBytes = 0;
                 uint64_t gen = 0;
                 if (rn_call_shared_surface(sharedConn, RN_SHARED_SURF_QUERY, texture, seed, &boBytes, &gen) && boBytes && gen) {
@@ -3919,7 +4077,7 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
                         rn_vk_image_set_surface_seed(texture->img, seed, 1, untrusted, clean);
                         continue;
                     }
-                    const uint64_t tok = rn_shared_surface_token((uint32_t)IOSurfaceGetID(texture->surf), (uint32_t)texture->surfPlane);
+                    const uint64_t tok = rn_shared_surface_token(texture->surfId, (uint32_t)texture->surfPlane);
                     rn_vk_buffer *vramBuf = rn_vk_image_shared_vram(vk, texture->img, tok, boBytes);
                     if (vramBuf) {
                         rn_vk_image_clear_gpu_seed(texture->img);
@@ -3931,17 +4089,11 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
                         dma->count++;
                         continue;
                     }
-                } else {
-                    if (IOSurfaceUnlock(texture->surf, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) { ok = NO; break; }
+                    if (IOSurfaceLock(texture->surf, kIOSurfaceLockReadOnly, &seed) != kIOReturnSuccess) { ok = NO; break; }
                 }
             }
             // 2. Read-only pinned host-memory DMA import (supports NV12 420v/420f even with usage=0x5).
-            // Keep a CPU pixel baseline for compositor strips, even when DMA is enabled.
-            const BOOL useDMA = hostImportEnabled && readOnlyInSeg &&
-                !rn_surface_requires_pixel_check((uint32_t)texture->w, (uint32_t)texture->h);
-            if (useDMA && texture->surf && !rn_vk_image_host_import_refused(texture->img)) {
-                uint32_t seed = 0;
-                if (IOSurfaceLock(texture->surf, kIOSurfaceLockReadOnly, &seed) != kIOReturnSuccess) { ok = NO; break; }
+            if (useDMA) {
                 uint32_t lastSeed = 0;
                 int untrusted = 0;
                 unsigned clean = 0;
@@ -3950,8 +4102,8 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
                 const BOOL hostMatches = rn_vk_image_host_imported(texture->img) && rn_vk_image_is_initialized(texture->img) &&
                     !untrusted && clean >= RN_SEED_WARMUP && rn_surface_seed_fast_path_enabled() &&
                     rn_surface_seed_wrapper_unchanged(texture->surfSeedValid, texture->surfSeed, seedValid, lastSeed, seed);
-                const BOOL hostSampled = hostMatches && !gpuMatches &&
-                    (atomic_fetch_add(&g_seed_sample, 1) % RN_SEED_SAMPLE) == 0;
+                const BOOL hostSampled = forceAudit || (hostMatches && !gpuMatches &&
+                    (atomic_fetch_add(&g_seed_sample, 1) % RN_SEED_SAMPLE) == 0);
                 if (gpuMatches || (hostMatches && !hostSampled)) {
                     const BOOL unlocked = IOSurfaceUnlock(texture->surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess;
                     if (gpuMatches) {
@@ -3964,7 +4116,7 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
                 }
                 rn_vk_buffer *buf = NULL;
                 size_t pitch = 0, offset = 0, bytes = 0;
-                if ([texture prepareHostImport:vk buffer:&buf pitch:&pitch offset:&offset bytes:&bytes]) {
+                if ([texture prepareHostImport:vk writable:NO buffer:&buf pitch:&pitch offset:&offset bytes:&bytes]) {
                     rn_vk_image_clear_gpu_seed(texture->img);
                     dma->tex[dma->count] = texture;
                     dma->copies[dma->count] = (rn_vk_host_copy){texture->img, buf, pitch, offset};
@@ -3974,9 +4126,8 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
                     dma->count++;
                     continue;
                 }
-                if (IOSurfaceUnlock(texture->surf, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) { ok = NO; break; }
             }
-            if (![texture syncFromSurface]) { ok = NO; break; }
+            if (![texture syncFromLockedSurfaceWithSeed:seed start:importStart forceAudit:forceAudit]) { ok = NO; break; }
             [texture syncFromBuffer];
         } else if (texture->surf) {
             rn_vk_image_set_host_imported(texture->img, 0);
@@ -3986,10 +4137,17 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
                 rn_texture_supports_shared_surface(texture)) {
                 uint32_t boBytes = 0;
                 if (rn_call_shared_surface(sharedConn, RN_SHARED_SURF_RESERVE, texture, 0, &boBytes, NULL) && boBytes) {
-                    const uint64_t tok = rn_shared_surface_token((uint32_t)IOSurfaceGetID(texture->surf), (uint32_t)texture->surfPlane);
+                    const uint64_t tok = rn_shared_surface_token(texture->surfId, (uint32_t)texture->surfPlane);
                     if (rn_vk_image_shared_vram(vk, texture->img, tok, boBytes))
                         preparedGpuOnly = rn_vk_image_prepare_gpu_target(vk, texture->img) != 0;
                 }
+            }
+            if (!preparedGpuOnly && gpuWriteback && !rn_env_flags()->dumpPasses && !texture->displayScan &&
+                rn_pixel_format_supports_host_import(texture->pf) &&
+                ![nonRenderWrites containsObject:texture] && ![cpuReads containsObject:texture] &&
+                !rn_surface_requires_pixel_check((uint32_t)texture->w, (uint32_t)texture->h) &&
+                !rn_vk_image_host_writeback_refused(texture->img)) {
+                preparedGpuOnly = rn_vk_image_prepare_gpu_target(vk, texture->img) != 0;
             }
             if (!preparedGpuOnly && !rn_vk_image_prepare_target(vk, texture->img)) { ok = NO; break; }
         }
@@ -4017,7 +4175,8 @@ static BOOL rn_import_segment(NSArray *records, NSUInteger first, NSMutableOrder
     return rn_import_segment_dma(records, first, surfWritten, NULL, nil, nil);
 }
 
-static BOOL rn_writeback_surfaces(NSOrderedSet<RedNaviMTLTexture *> *textures, NSSet<RedNaviMTLTexture *> *sharedExported, io_connect_t sharedConn) {
+static BOOL rn_writeback_surfaces(NSOrderedSet<RedNaviMTLTexture *> *textures, NSSet<RedNaviMTLTexture *> *sharedExported,
+                                  NSSet<RedNaviMTLTexture *> *scanoutSkipped, io_connect_t sharedConn) {
     for (RedNaviMTLTexture *texture in textures) {
         if (!texture->surf) continue;
         if ([sharedExported containsObject:texture]) {
@@ -4025,6 +4184,10 @@ static BOOL rn_writeback_surfaces(NSOrderedSet<RedNaviMTLTexture *> *textures, N
             uint64_t gen = 0;
             if (rn_call_shared_surface(sharedConn, RN_SHARED_SURF_PUBLISH, texture, texture->surfSeed, NULL, &gen) && gen)
                 rn_vk_image_set_shared_vram_gen(texture->img, gen);
+            continue;
+        }
+        if ([scanoutSkipped containsObject:texture]) {
+            if (![texture advanceSurfaceSeedOnly]) return NO;
             continue;
         }
         if (![texture syncToSurface]) return NO;
@@ -4751,6 +4914,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
     NSMutableSet<RedNaviMTLTexture *> *sharedExported = [NSMutableSet new];
     NSMutableSet<RedNaviMTLTexture *> *scanoutSourceSkipped = [NSMutableSet new];
     NSMutableSet<RedNaviMTLTexture *> *surfaceReads = [NSMutableSet new];
+    NSMutableSet<RedNaviMTLTexture *> *hostExported = [NSMutableSet new];
     const io_connect_t sharedConn = rn_shared_surface_connection();
     RNDmaImport deferredDma = {0};
     if (!rn_import_segment_dma(records, 0, surfWritten, !frame ? &deferredDma : NULL, disallowSharedExport, surfaceReads)) {
@@ -4820,6 +4984,91 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
     id lastRecord = records.lastObject;
     const char *dumpPasses = env->dumpPasses;
     const unsigned batchLimit = dumpPasses || env->disableRenderBatch ? 1 : RN_VK_RENDER_BATCH_LIMIT;
+    NSMutableArray<RedNaviMTLTexture *> *asyncExportTex = nil;
+    uint64_t asyncExportStart = 0;
+    NSMutableArray<RedNaviMTLTexture *> *(^encodeHostExports)(rn_vk_render_batch *, uint64_t *) =
+        ^NSMutableArray<RedNaviMTLTexture *> *(rn_vk_render_batch *batch, uint64_t *outStart) {
+        if (!env->gpuWriteback || dumpPasses || !batch || !surfWritten.count) return nil;
+        NSMutableArray<RedNaviMTLTexture *> *lockedList = nil;
+        uint64_t started = 0;
+        for (RedNaviMTLTexture *target in surfWritten) {
+            if (!target->surf || target->displayScan ||
+                rn_surface_requires_pixel_check((uint32_t)target->w, (uint32_t)target->h) ||
+                [sharedExported containsObject:target] || [scanoutSourceSkipped containsObject:target] ||
+                [disallowSharedExport containsObject:target] ||
+                !rn_vk_render_batch_writes_image(batch, target->img)) continue;
+            BOOL skip = NO;
+            for (unsigned i = 0; i < scanoutCount; i++)
+                if (scanout.copies[i].texture == target && scanout.copies[i].skipWriteback) { skip = YES; break; }
+            if (skip) continue;
+            BOOL alias = NO;
+            for (RedNaviMTLTexture *read in surfaceReads)
+                if (read != target && read->surfId == target->surfId) { alias = YES; break; }
+            if (!alias && lockedList) {
+                for (RedNaviMTLTexture *prev in lockedList)
+                    if (prev->surfId == target->surfId) { alias = YES; break; }
+            }
+            if (alias || !rn_pixel_format_supports_host_import(target->pf) ||
+                rn_vk_image_host_writeback_refused(target->img)) continue;
+            // Lock the IOSurface before querying IOSurfaceGetBaseAddress so the backing pointer is stable.
+            if (IOSurfaceLock(target->surf, 0, NULL) != kIOReturnSuccess) continue;
+            rn_vk_buffer *dest = NULL;
+            size_t pitch = 0, offset = 0, bytes = 0;
+            if (![target prepareHostImport:vk writable:YES buffer:&dest pitch:&pitch offset:&offset bytes:&bytes]) {
+                if (IOSurfaceUnlock(target->surf, 0, NULL) != kIOReturnSuccess) {
+                    [self fail:@"IOSurface write unlock failed"];
+                    break;
+                }
+                continue;
+            }
+            if (!started) started = rn_profile_start();
+            if (rn_vk_render_batch_export_host(batch, target->img, dest, pitch, offset)) {
+                if (!lockedList) lockedList = [NSMutableArray arrayWithCapacity:surfWritten.count];
+                [lockedList addObject:target];
+            } else if (IOSurfaceUnlock(target->surf, 0, NULL) != kIOReturnSuccess) {
+                [self fail:@"IOSurface write unlock failed"];
+                break;
+            }
+        }
+        if (outStart) *outStart = started;
+        return lockedList;
+    };
+    void (^finishHostExports)(NSArray<RedNaviMTLTexture *> *, uint64_t, BOOL) =
+        ^(NSArray<RedNaviMTLTexture *> *lockedList, uint64_t exportStart, BOOL succeeded) {
+        if (!lockedList.count) return;
+        if (rn_vk_device_quarantined(vk)) {
+            for (RedNaviMTLTexture *target in lockedList) (void)CFBridgingRetain(target);
+            return;
+        }
+        for (RedNaviMTLTexture *target in lockedList) {
+            int untrusted = 0;
+            unsigned clean = 0;
+            rn_vk_image_surface_seed(target->img, NULL, &untrusted, &clean);
+            uint64_t publishStart = rn_profile_start();
+            BOOL unlocked = IOSurfaceUnlock(target->surf, 0, &target->surfSeed) == kIOReturnSuccess;
+            target->surfSeedValid = unlocked && succeeded && self->st != MTLCommandBufferStatusError;
+            rn_vk_image_set_surface_seed(target->img, target->surfSeed, target->surfSeedValid, untrusted, clean);
+            rn_vk_image_set_mirror_valid(target->img, 0);
+            rn_vk_image_set_host_imported(target->img, 0);
+            if (target->surfSeedValid && !untrusted && !rn_surface_requires_pixel_check((uint32_t)target->w, (uint32_t)target->h))
+                rn_vk_image_set_gpu_seed(target->img, target->surfSeed);
+            else
+                rn_vk_image_clear_gpu_seed(target->img);
+            rn_vk_invalidate_cached_surface(vk, target->surfId, (uint32_t)target->surfPlane);
+            rn_profile_end("export", "gpu_writeback", publishStart, 0, unlocked ? 0 : -1);
+            if (exportStart)
+                rn_profile_end("gpu_export_latency", "iosurface", exportStart, target->w * target->h * target->texel, unlocked ? 0 : -1);
+            if (!unlocked) [self fail:@"IOSurface write unlock failed"];
+            if (target->surfSeedValid) [hostExported addObject:target];
+        }
+    };
+    void (^finishSegmentBatch)(rn_vk_render_batch *, NSMutableArray *, BOOL) =
+        ^(rn_vk_render_batch *batch, NSMutableArray *uploads, BOOL exportHost) {
+        uint64_t exportStart = 0;
+        NSMutableArray<RedNaviMTLTexture *> *lockedList = exportHost ? encodeHostExports(batch, &exportStart) : nil;
+        [self finishRenderBatch:batch uploads:uploads];
+        finishHostExports(lockedList, exportStart, self->st != MTLCommandBufferStatusError);
+    };
     BOOL importSegment = NO;
     for (NSUInteger index = 0; index < records.count; index++) {
         id rec = records[index];
@@ -4842,14 +5091,16 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
         if (renderBatch && !render) {
             if (syncRecord && st != MTLCommandBufferStatusError)
                 rn_encode_shared_surface_exports(renderBatch, sharedConn, surfWritten, scanout.copies, scanoutCount, disallowSharedExport, sharedExported);
-            [self finishRenderBatch:renderBatch uploads:renderUploads];
+            finishSegmentBatch(renderBatch, renderUploads, syncRecord && st != MTLCommandBufferStatusError);
             renderBatch = NULL;
             if (deferredDma.count && !rn_finish_dma_import(&deferredDma, st != MTLCommandBufferStatusError))
                 [self fail:@"the IOSurface read lock could not be released"];
         }
         if (st == MTLCommandBufferStatusError) break;
         if (syncRecord) {
-            if (!rn_writeback_surfaces(surfWritten, sharedExported, sharedConn)) {
+            for (RedNaviMTLTexture *published in hostExported) [surfWritten removeObject:published];
+            [hostExported removeAllObjects];
+            if (!rn_writeback_surfaces(surfWritten, sharedExported, scanoutSourceSkipped, sharedConn)) {
                 [self fail:@"IOSurface writeback failed before the dependency"];
                 break;
             }
@@ -4907,16 +5158,41 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
             if (++passCount == batchLimit || rec == lastRecord || st == MTLCommandBufferStatusError) {
                 if (direct && rec == lastRecord && st != MTLCommandBufferStatusError) {
                     scanoutCount = rn_encode_scanout_copies(renderBatch, direct, surfWritten, scanout.copies, unobserved);
-                    // A surface that is both sampled and copied to scanout is a candidate for a writeback off the critical path.
-                    if (scanoutCount)
-                        for (RedNaviMTLTexture *texture in surfaceReads)
-                            rn_vk_image_set_scanout_source(texture->img);
                     if (env->skipScanoutSourceReadback) {
+                        RNRenderPass *finalPass = rec;
+                        NSMutableSet *sampledForScanout = [NSMutableSet new];
+                        RedNaviMTLTexture *output = finalPass->nt == 1 ? finalPass->tex[0] : nil;
+                        while (output && output->parent) output = output->parent;
+                        for (unsigned copy = 0; copy < scanoutCount; copy++) {
+                            if (output != scanout.copies[copy].texture) continue;
+                            for (RNDraw *draw in finalPass->draws) {
+                                RedNaviMTLRenderPipelineState *pipeline = draw->pso;
+                                if (!pipeline) continue;
+                                for (unsigned stage = 0; stage < 2; stage++) {
+                                    for (unsigned i = 0; i < pipeline->n[stage]; i++) {
+                                        if ((pipeline->kind[stage][i] & 0xff) != RN_VK_SAMPLED_IMAGE) continue;
+                                        unsigned first = pipeline->mi[stage][i], count = MAX(1u, pipeline->count[stage][i]);
+                                        for (unsigned j = 0; j < count && first + j < RN_MTL_MAX_TEXTURES; j++) {
+                                            RedNaviMTLTexture *source = draw->texs[stage][first + j];
+                                            while (source && source->parent) source = source->parent;
+                                            if (source && source->surf && ![disallowSharedExport containsObject:source]) {
+                                                [sampledForScanout addObject:source];
+                                                rn_vk_image_set_scanout_source(source->img);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         for (RedNaviMTLTexture *texture in surfWritten) {
-                            if (!texture->surf || rn_surface_requires_pixel_check((uint32_t)texture->w, (uint32_t)texture->h) ||
-                                !rn_vk_image_scanout_source(texture->img) ||
-                                [disallowSharedExport containsObject:texture] ||
-                                !rn_vk_render_batch_writes_image(renderBatch, texture->img)) continue;
+                            int untrusted = 0;
+                            rn_vk_image_surface_seed(texture->img, NULL, &untrusted, NULL);
+                            if (!texture->surf || untrusted || rn_surface_requires_pixel_check((uint32_t)texture->w, (uint32_t)texture->h) ||
+                                !rn_vk_image_scanout_source(texture->img) || [disallowSharedExport containsObject:texture]) continue;
+                            // A source produced in an earlier batch can stay on the GPU through the final scanout draw (opt-in aggressive mode).
+                            if (!rn_vk_render_batch_writes_image(renderBatch, texture->img) &&
+                                !(env->skipScanoutSourceAggressive && [sampledForScanout containsObject:texture] &&
+                                  rn_vk_image_is_initialized(texture->img) && !rn_vk_image_has_host_upload(texture->img))) continue;
                             BOOL alreadyScanout = NO;
                             for (unsigned i = 0; i < scanoutCount; i++)
                                 if (scanout.copies[i].texture == texture && scanout.copies[i].skipWriteback) { alreadyScanout = YES; break; }
@@ -4929,11 +5205,15 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                 const BOOL endOfSeg = rec == lastRecord || (index + 1 < records.count && rn_sync_record(records[index + 1]));
                 if (endOfSeg && st != MTLCommandBufferStatusError)
                     rn_encode_shared_surface_exports(renderBatch, sharedConn, surfWritten, scanout.copies, scanoutCount, disallowSharedExport, sharedExported);
-                if (frame && (rec == lastRecord || st == MTLCommandBufferStatusError)) break;
+                if (frame && (rec == lastRecord || st == MTLCommandBufferStatusError)) {
+                    if (rec == lastRecord && st != MTLCommandBufferStatusError)
+                        asyncExportTex = encodeHostExports(renderBatch, &asyncExportStart);
+                    break;
+                }
                 if (!dumpPasses && rec != lastRecord && st != MTLCommandBufferStatusError &&
                     index + 1 < records.count && [records[index + 1] isKindOfClass:[RNRenderPass class]])
                     rn_vk_render_batch_defer_readbacks(renderBatch);
-                [self finishRenderBatch:renderBatch uploads:renderUploads];
+                finishSegmentBatch(renderBatch, renderUploads, endOfSeg && st != MTLCommandBufferStatusError);
                 renderBatch = NULL;
                 if (deferredDma.count && !rn_finish_dma_import(&deferredDma, st != MTLCommandBufferStatusError))
                     [self fail:@"the IOSurface read lock could not be released"];
@@ -5050,7 +5330,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
         const uint64_t rendered = profile ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
         if (self->st != MTLCommandBufferStatusError) {
             for (RedNaviMTLTexture *texture in surfWritten) {
-                if (!texture->surf) continue;
+                if (!texture->surf || [hostExported containsObject:texture]) continue;
                 BOOL skip = NO;
                 for (unsigned i = 0; i < scanoutCount; i++) {
                     if (scanout.copies[i].texture == texture && scanout.copies[i].skipWriteback) {
@@ -5112,6 +5392,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
 
     if (frame && renderBatch && st == MTLCommandBufferStatusError) {
         rn_vk_render_batch_abort(renderBatch);
+        finishHostExports(asyncExportTex, asyncExportStart, NO);
         rn_finish_uploads(vk, renderUploads, YES);
     } else if (frame && renderBatch) {
         rn_vk_submit_observer previous = rn_vk_observe_submits((rn_vk_submit_observer){
@@ -5129,8 +5410,10 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                     if (result == RN_VK_UNCONFIRMED) {
                         // Keep the recorded resources and raw uploads alive. The
                         // unconfirmed copy may still own its scanout reservation.
+                        for (RedNaviMTLTexture *target in asyncExportTex) (void)CFBridgingRetain(target);
                         (void)CFBridgingRetain(self);
                     } else {
+                        finishHostExports(asyncExportTex, asyncExportStart, result == 0);
                         rn_finish_uploads(vk, renderUploads, result == 0);
                         finishHandoff();
                     }
@@ -5141,6 +5424,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
             return YES;
         }
         frameOverlapDisabled = true;
+        finishHostExports(asyncExportTex, asyncExportStart, NO);
         rn_finish_uploads(vk, renderUploads, NO);
         [self fail:[NSString stringWithFormat:@"render submission failed (%d)", rc]];
     } else if (renderBatch) [self finishRenderBatch:renderBatch uploads:renderUploads];

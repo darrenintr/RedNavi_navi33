@@ -3775,7 +3775,15 @@ void rn_gfx_ring_pointers(struct rn_device *adev, u32 *rptr, u32 *wptr) {
     *wptr = gGfxBlk ? gGfxWptr : 0;
 }
 
-int rn_gfx_submit_chain(struct rn_device *adev, const struct rn_gfx_ib *ibs, u32 count, u64 fenceVa, u32 fenceValue, u32 vmid) {
+bool rn_gfx_enable_eop(struct rn_device *adev) {
+    if (!gNavi33IrqOwned || adev->gfxhub_variant != RN_GFXHUB_NAVI33_V3_0) return false;
+    const u32 mask = CP_INT_CNTL_RING0__TIME_STAMP_INT_ENABLE_MASK | CP_INT_CNTL_RING0__GENERIC0_INT_ENABLE_MASK;
+    const u32 value = RREG32_SOC15(RN_GC, 0, regCP_INT_CNTL_RING0);
+    WREG32_SOC15(RN_GC, 0, regCP_INT_CNTL_RING0, value | mask);
+    return (RREG32_SOC15(RN_GC, 0, regCP_INT_CNTL_RING0) & mask) == mask;
+}
+
+int rn_gfx_submit_chain(struct rn_device *adev, const struct rn_gfx_ib *ibs, u32 count, u64 fenceVa, u32 fenceValue, u32 vmid, bool interrupt) {
     if (!gGfxBlk || !gDoorbellBase) return -ENODEV;
     if (!gMesMemory.valid() || gMesMemoryError != rn_mes::Error::Ok) return -EIO;
     if (!count || count > 8) return -EINVAL;
@@ -3795,7 +3803,7 @@ int rn_gfx_submit_chain(struct rn_device *adev, const struct rn_gfx_ib *ibs, u32
     }
     pk[n++] = RN_PACKET3(RN_PACKET3_RELEASE_MEM, 6);
     pk[n++] = (1u << 22) | (1u << 21) | (1u << 13) | (1u << 12) | (3u << 25) | RN_CACHE_FLUSH_AND_INV_TS_EVENT | (5u << 8);
-    pk[n++] = (1u << 29);
+    pk[n++] = (1u << 29) | (rn_navi33::irq_owner::releaseMemIntSel(interrupt) << 24);
     pk[n++] = lower_32_bits(fenceVa); pk[n++] = upper_32_bits(fenceVa);
     pk[n++] = fenceValue; pk[n++] = 0; pk[n++] = 0;
     pk[n++] = RN_PACKET3(0x90u, 0); pk[n++] = 1u << 28;                       // FRAME_CMD(1) = end

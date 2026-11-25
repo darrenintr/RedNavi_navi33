@@ -77,6 +77,15 @@ struct ac_drm_device {
    int refs;                                                  /* the device and every clone of its sync provider (vk_device keeps one past the winsys) */
    void *scan_cpu[4];                                         /* the display surfaces, once rn_bridge_scanout mapped them: a host-pointer import of such a range gets the surface itself */
    size_t scan_len[4];
+   mach_port_t notify_port;                                   /* optional Mach port registered via RN_UC_NOTIFY_FENCE for EOP wakeups */
+   pthread_mutex_t notify_lock;
+   pthread_cond_t notify_cond;
+   bool notify_sync_init;
+   bool notify_waiting;
+   uint64_t notify_gen;
+   const volatile uint32_t *fence_page;                       /* optional read-only RN_UC_MEMORY_FENCE_PAGE mapping (dw0 compute, dw2 gfx) */
+   mach_vm_address_t fence_page_addr;
+   mach_vm_size_t fence_page_len;
    struct util_sync_provider sync;
 };
 
@@ -108,6 +117,69 @@ static uint64_t now_ns(void)
    struct timespec ts;
    clock_gettime(CLOCK_MONOTONIC, &ts);
    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static bool fence_seq_done(const struct ac_drm_device *dev, uint32_t seq)
+{
+   if (!dev || !dev->fence_page)
+      return false;
+   const uint32_t cur = dev->fence_page[(seq >> 31) ? 2u : 0u];
+   return ((int32_t)((cur - seq) << 1)) >= 0;
+}
+
+static void drain_notify_port_once(mach_port_t port, uint32_t timeout_ms)
+{
+   struct {
+      mach_msg_header_t hdr;
+      uint8_t body[128];
+   } msg;
+   memset(&msg, 0, sizeof(msg));
+   mach_msg_return_t mr = mach_msg(&msg.hdr, MACH_RCV_MSG | MACH_RCV_TIMEOUT | MACH_RCV_LARGE,
+                                   0, (mach_msg_size_t)sizeof(msg), port, timeout_ms, MACH_PORT_NULL);
+   if (mr == MACH_MSG_SUCCESS) {
+      for (unsigned i = 0; i < 8; i++) {
+         memset(&msg, 0, sizeof(msg));
+         if (mach_msg(&msg.hdr, MACH_RCV_MSG | MACH_RCV_TIMEOUT | MACH_RCV_LARGE,
+                      0, (mach_msg_size_t)sizeof(msg), port, 0, MACH_PORT_NULL) != MACH_MSG_SUCCESS)
+            break;
+      }
+   }
+}
+
+static void wait_notify_port(struct ac_drm_device *dev, uint32_t timeout_ms)
+{
+   if (!dev || dev->notify_port == MACH_PORT_NULL)
+      return;
+   if (!dev->notify_sync_init) {
+      drain_notify_port_once(dev->notify_port, timeout_ms);
+      return;
+   }
+   pthread_mutex_lock(&dev->notify_lock);
+   if (!dev->notify_waiting) {
+      dev->notify_waiting = true;
+      pthread_mutex_unlock(&dev->notify_lock);
+      drain_notify_port_once(dev->notify_port, timeout_ms);
+      pthread_mutex_lock(&dev->notify_lock);
+      dev->notify_gen++;
+      dev->notify_waiting = false;
+      pthread_cond_broadcast(&dev->notify_cond);
+      pthread_mutex_unlock(&dev->notify_lock);
+      return;
+   }
+   const uint64_t seen = dev->notify_gen;
+   struct timespec ts;
+   clock_gettime(CLOCK_REALTIME, &ts);
+   ts.tv_sec += timeout_ms / 1000u;
+   ts.tv_nsec += (long)(timeout_ms % 1000u) * 1000000L;
+   if (ts.tv_nsec >= 1000000000L) {
+      ts.tv_sec++;
+      ts.tv_nsec -= 1000000000L;
+   }
+   while (dev->notify_gen == seen) {
+      if (pthread_cond_timedwait(&dev->notify_cond, &dev->notify_lock, &ts) == ETIMEDOUT)
+         break;
+   }
+   pthread_mutex_unlock(&dev->notify_lock);
 }
 
 static pthread_once_t trace_once = PTHREAD_ONCE_INIT;
@@ -459,6 +531,35 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major_version, ui
    vamgr_init(&dev->low, dev->dev_info.virtual_address_offset, dev->dev_info.virtual_address_max);
    dev->next_ctx = 1;
    dev->refs = 1;
+   pthread_mutex_init(&dev->notify_lock, NULL);
+   pthread_cond_init(&dev->notify_cond, NULL);
+   dev->notify_sync_init = true;
+   const char *irq_wait_env = getenv("RN_BRIDGE_IRQ_WAIT");
+   if (!irq_wait_env || strcmp(irq_wait_env, "0") != 0) {
+      mach_port_t port = MACH_PORT_NULL;
+      if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port) == KERN_SUCCESS) {
+         mach_port_limits_t limits = {.mpl_qlimit = 4};
+         mach_port_set_attributes(mach_task_self(), port, MACH_PORT_LIMITS_INFO,
+                                  (mach_port_info_t)&limits, MACH_PORT_LIMITS_INFO_COUNT);
+         if (mach_port_insert_right(mach_task_self(), port, port, MACH_MSG_TYPE_MAKE_SEND) != KERN_SUCCESS) {
+            mach_port_destruct(mach_task_self(), port, 0, 0);
+         } else if (IOConnectSetNotificationPort(dev->conn, RN_UC_NOTIFY_FENCE, port, 0) == KERN_SUCCESS) {
+            dev->notify_port = port;
+            mach_port_deallocate(mach_task_self(), port);
+         } else {
+            mach_port_destruct(mach_task_self(), port, -1, 0);
+         }
+      }
+      mach_vm_address_t faddr = 0;
+      mach_vm_size_t flen = 0;
+      if (IOConnectMapMemory64(dev->conn, RN_UC_MEMORY_FENCE_PAGE, mach_task_self(),
+                               &faddr, &flen, kIOMapAnywhere | kIOMapReadOnly) == KERN_SUCCESS &&
+          faddr && flen >= 16) {
+         dev->fence_page = (const volatile uint32_t *)(uintptr_t)faddr;
+         dev->fence_page_addr = faddr;
+         dev->fence_page_len = flen;
+      }
+   }
    last_dev = dev;
    display_info.width = dev->info.fb_width; display_info.height = dev->info.fb_height; display_info.pitch = dev->info.fb_pitch; display_info.surfaces = dev->info.fb_surfaces;
    dev->sync = (struct util_sync_provider) {
@@ -489,7 +590,17 @@ static void dev_release(struct ac_drm_device *dev)
       return;
    if (last_dev == dev)
       last_dev = NULL;
+   if (dev->fence_page_addr)
+      IOConnectUnmapMemory64(dev->conn, RN_UC_MEMORY_FENCE_PAGE, mach_task_self(), dev->fence_page_addr);
+   if (dev->notify_port != MACH_PORT_NULL) {
+      IOConnectSetNotificationPort(dev->conn, RN_UC_NOTIFY_FENCE, MACH_PORT_NULL, 0);
+      mach_port_destruct(mach_task_self(), dev->notify_port, 0, 0);
+   }
    IOServiceClose(dev->conn);                                 /* the kext frees the buffers, the address space and the syncobjs of a closed connection */
+   if (dev->notify_sync_init) {
+      pthread_cond_destroy(&dev->notify_cond);
+      pthread_mutex_destroy(&dev->notify_lock);
+   }
    free(dev->low.free_list);
    free(dev->bos);
    pthread_mutex_destroy(&dev->lock);
@@ -1237,6 +1348,40 @@ int ac_drm_cs_query_fence_status(ac_drm_device *dev, uint32_t ctx_id, uint32_t i
       deadline = timeout_ns;
    else
       deadline = now_ns() + timeout_ns;
+   if (dev->fence_page && dev->notify_port != MACH_PORT_NULL) {
+      const uint64_t start = now_ns();
+      const uint64_t user_wait_cap = 2000000000ull; /* fall through to RN_UC_WAIT_SEQ for kernel validation & hang watchdog */
+      while (!fence_seq_done(dev, (uint32_t)fence_seq_no)) {
+         uint64_t now = now_ns();
+         if (now >= deadline || now - start >= user_wait_cap)
+            break;
+         uint64_t rem = deadline - now;
+         uint64_t cap_rem = user_wait_cap - (now - start);
+         if (rem > cap_rem)
+            rem = cap_rem;
+         uint64_t rem_ms = (rem + 999999ull) / 1000000ull;
+         if (rem_ms > 10u)
+            rem_ms = 10u;
+         wait_notify_port(dev, (uint32_t)rem_ms);
+      }
+      if (fence_seq_done(dev, (uint32_t)fence_seq_no) || now_ns() >= deadline) {
+         struct rn_uc_wait_seq in = {(uint32_t)fence_seq_no, 0};
+         struct rn_uc_wait_seq_result out;
+         int r = call(dev, RN_UC_WAIT_SEQ, &in, sizeof(in), &out, sizeof(out));
+         if (r)
+            return r;
+         if (sync_trace_enabled())
+            fprintf(stderr, "rn_bridge stage=fence_status pid=%d vmid=%u mono_ns=%" PRIu64
+                    " seq=%u signaled=%u reached=%u status=%u\n", getpid(), dev->info.vmid, now_ns(),
+                    in.seq, out.signaled, out.reached, out.status);
+         if (out.status != RN_UC_SEQ_DONE) {
+            *expired = 0;
+            return -EIO;
+         }
+         *expired = out.reached ? 1 : 0;
+         return 0;
+      }
+   }
    for (;;) {
       uint64_t now = now_ns();
       uint64_t rel_ms = deadline > now ? (deadline - now) / 1000000 : 0;

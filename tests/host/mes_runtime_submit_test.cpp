@@ -108,8 +108,13 @@ int main() {
     gGfxWptr = 0;
     {
         const struct rn_gfx_ib chain[2] = {{0x2000200000ull, 16}, {0x2000202000ull, 16}};
-        assert(rn_gfx_submit_chain(&device, chain, 2, 0x2000201000ull, 1, 2) == 0);
+        assert(rn_gfx_submit_chain(&device, chain, 2, 0x2000201000ull, 1, 2, false) == 0);
         assert(gGfxWptr == 32 && doorbells[kGfxDoorbell / 2] == 32 && gGfxLastVmid == 2);
+        const uint32_t *ring0 = &memory[(rn_mes::kGraphicsBlock + kRingAt) / 4];
+        assert(ring0[15] == (1u << 29));
+        assert(rn_gfx_submit_chain(&device, chain, 2, 0x2000201000ull, 2, 2, true) == 0);
+        assert(gGfxWptr == 64 && doorbells[kGfxDoorbell / 2] == 64);
+        assert(ring0[32 + 15] == ((1u << 29) | (2u << 24)));
     }
     std::puts("Actual runtime: submit errors, no false success/kick, immediate poll abort, late-frame rejection, the chain of a job PASS");
 }

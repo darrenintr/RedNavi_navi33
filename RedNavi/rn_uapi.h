@@ -117,6 +117,10 @@ struct rn_uc_info {
 // not a handle of the connection: the driver owns it and every connection may
 // map it.
 #define RN_UC_MEMORY_COMPUTE_OUT 0x8000u
+// Read-only mapping of this connection's 4 KB fence page (dword 0 compute, dword 2 graphics).
+#define RN_UC_MEMORY_FENCE_PAGE  0x8001u
+// Notification port type for IOConnectSetNotificationPort: wakes on GPU EOP / queue completion.
+#define RN_UC_NOTIFY_FENCE       0u
 
 struct rn_uc_present {
     uint32_t surface;          // display surface number (rn_uc_bo_create.pad of the RN_BO_SCANOUT buffer)

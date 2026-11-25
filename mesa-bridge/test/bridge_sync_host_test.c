@@ -87,6 +87,33 @@ int main(void)
    ib[1].ib_bytes = 64;
    // The two IBs are one job and one submit: the job of another client could not come between the preamble and the command stream.
    assert(ac_drm_cs_submit_raw2(&dev, 8, 0, 2, chunks, &seq) == 0 && submits == 1 && seq == 0x80000001u);
+
+   // Exercise the waitable Mach notification port + shared fence page path.
+   mach_port_t notify = MACH_PORT_NULL;
+   assert(mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &notify) == KERN_SUCCESS);
+   assert(mach_port_insert_right(mach_task_self(), notify, notify, MACH_MSG_TYPE_MAKE_SEND) == KERN_SUCCESS);
+   uint32_t fake_fence[4] = {0, 0, 0x80000007u, 0};
+   dev.notify_port = notify;
+   dev.fence_page = fake_fence;
+   fence = (struct rn_uc_wait_seq_result){1, 0x80000007u, RN_UC_SEQ_DONE, 1};
+   completed = 0;
+   assert(ac_drm_cs_query_fence_status(&dev, 0, AMDGPU_HW_IP_GFX, 0, 0, 0x80000007u, 100000000ull, 0, &completed) == 0);
+   assert(completed == 1);
+   // Send a Mach notification before waiting on an unsignaled fence to verify immediate wake.
+   fake_fence[2] = 0x80000006u;
+   mach_msg_header_t ping = {
+      .msgh_bits = MACH_MSGH_BITS_REMOTE(MACH_MSG_TYPE_COPY_SEND),
+      .msgh_size = sizeof(ping),
+      .msgh_remote_port = notify,
+      .msgh_id = 1,
+   };
+   assert(mach_msg(&ping, MACH_SEND_MSG, sizeof(ping), 0, MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL) == MACH_MSG_SUCCESS);
+   wait_notify_port(&dev, 1000u);
+   mach_port_deallocate(mach_task_self(), notify);
+   mach_port_destruct(mach_task_self(), notify, 0, 0);
+   dev.notify_port = MACH_PORT_NULL;
+   dev.fence_page = NULL;
+
    puts("IOKit provider timeout errno, lost fence status, and the chain of a job in one submit: PASS");
    return 0;
 }
