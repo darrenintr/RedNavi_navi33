@@ -234,32 +234,37 @@ static void test_frame_ring(rn_vk *vk) {
     assert(gpu.freed == freed && gpu.signaled < first_fence);
     pthread_mutex_unlock(&gpu.lock);
 
-    // The second frame can be recorded and accepted while the first wait blocks.
-    rn_vk_render_batch *second = record_frame(vk);
-    assert(second->pool != first_pool && rn_vk_render_batch_submit(second) == 0 && submissions == 2);
+    // Fill the remaining async frame slots while the first wait blocks.
+    rn_vk_render_batch *extra[RN_VK_FRAME_SLOTS - 1];
+    for (unsigned s = 0; s < RN_VK_FRAME_SLOTS - 1; s++) {
+        extra[s] = record_frame(vk);
+        assert(extra[s]->pool != first_pool && rn_vk_render_batch_submit(extra[s]) == 0 && submissions == 2 + s);
+    }
     assert(!rn_vk_render_batch_begin_async(vk));
     signal_fence(first_fence);
     assert(!pthread_join(worker, NULL) && work.result == 0 && gpu.freed == freed + 1);
-    assert(vk->submitted - vk->completed == 1);
+    assert(vk->submitted - vk->completed == RN_VK_FRAME_SLOTS - 1);
     rn_vk_render_batch *recycled = record_frame(vk);
     assert(recycled->pool == first_pool);
     rn_vk_render_batch_abort(recycled);
     signal_fence(gpu.pending);
-    assert(!rn_vk_render_batch_retire(second));
+    for (unsigned s = 0; s < RN_VK_FRAME_SLOTS - 1; s++)
+        assert(!rn_vk_render_batch_retire(extra[s]));
 
+    const unsigned base_submissions = submissions;
     gpu.reject = 1;
-    assert(rn_vk_render_batch_submit(record_frame(vk)) == 2 && submissions == 2);
+    assert(rn_vk_render_batch_submit(record_frame(vk)) == 2 && submissions == base_submissions);
     gpu.reject = 0;
     assert(!vk->frameSlots);
 
     rn_vk_render_batch *late = record_frame(vk);
-    assert(!rn_vk_render_batch_submit(late) && submissions == 3);
+    assert(!rn_vk_render_batch_submit(late) && submissions == base_submissions + 1);
     signal_fence(gpu.pending);
     gpu.timeout = 1;
     assert(rn_vk_render_batch_retire(late) == 3 && !vk->frameSlots && !rn_vk_device_failed(vk));
 
     rn_vk_render_batch *stuck = record_frame(vk);
-    assert(!rn_vk_render_batch_submit(stuck) && submissions == 4);
+    assert(!rn_vk_render_batch_submit(stuck) && submissions == base_submissions + 2);
     freed = gpu.freed;
     gpu.recovery_result = VK_ERROR_OUT_OF_HOST_MEMORY;
     assert(rn_vk_render_batch_retire(stuck) == RN_VK_UNCONFIRMED);
@@ -701,14 +706,21 @@ static void test_render_fixes(void) {
     const VkComponentMapping r8Mapped = image_view_components(RN_VK_R8, r8Swz, 1);
     assert(r8Mapped.r == VK_COMPONENT_SWIZZLE_ONE && r8Mapped.a == VK_COMPONENT_SWIZZLE_R);
 
-    // 2. Sampler NotMipmapped forces LOD 0; compareFunction enables compare.
-    rn_vk_sampler_desc sd = {.min_filter = 1, .mag_filter = 1, .mip_filter = 0, .lod_min = 0.0f, .lod_max = 1000.0f,
-                             .compare_enable = 1, .compare_op = VK_COMPARE_OP_LESS_OR_EQUAL};
-    const VkSamplerCreateInfo si = sampler_info(&sd);
-    assert(si.minLod == 0.0f && si.maxLod == 0.0f && si.compareEnable == VK_TRUE && si.compareOp == VK_COMPARE_OP_LESS_OR_EQUAL);
+    // 2. Sampler NotMipmapped forces LOD 0; compareFunction, anisotropy, and mirrorClampToEdge map properly.
+    rn_vk mockSamplerVk = {.maxAnisotropy = 16.0f, .mirrorClampToEdge = VK_TRUE};
+    rn_vk_sampler_desc sd = {.min_filter = 1, .mag_filter = 1, .mip_filter = 0, .address = {5, 1, 2},
+                             .lod_min = 0.0f, .lod_max = 1000.0f, .compare_enable = 1,
+                             .compare_op = VK_COMPARE_OP_LESS_OR_EQUAL, .max_anisotropy = 8.0f};
+    const VkSamplerCreateInfo si = sampler_info(&mockSamplerVk, &sd);
+    assert(si.minLod == 0.0f && si.maxLod == 0.0f && si.compareEnable == VK_TRUE &&
+           si.compareOp == VK_COMPARE_OP_LESS_OR_EQUAL && si.anisotropyEnable == VK_TRUE &&
+           si.maxAnisotropy == 8.0f && si.addressModeU == VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE);
     sd.mip_filter = 2;
-    const VkSamplerCreateInfo siMip = sampler_info(&sd);
-    assert(siMip.maxLod == 1000.0f);
+    sd.max_anisotropy = 32.0f;
+    const VkSamplerCreateInfo siMip = sampler_info(&mockSamplerVk, &sd);
+    assert(siMip.maxLod == 1000.0f && siMip.maxAnisotropy == 16.0f);
+    const VkSamplerCreateInfo siNoFeat = sampler_info(NULL, &sd);
+    assert(siNoFeat.anisotropyEnable == VK_FALSE && siNoFeat.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
 
     // 3. Integer clear color conversion.
     VkClearColorValue cc;

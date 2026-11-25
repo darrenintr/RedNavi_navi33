@@ -113,7 +113,15 @@ static void test_reservation(void) {
     assert(rn_frame_available(second)); // Read sharing is allowed.
     assert(!rn_frame_available(writer) && !rn_frame_available(reader) && !rn_frame_available(staging));
     rn_frame_enter(second);
+    NSMutableArray<RNFrameResources *> *fillers = [NSMutableArray new];
+    for (unsigned s = 2; s < RN_VK_FRAME_SLOTS; s++) {
+        RNFrameResources *extra = [RNFrameResources new];
+        assert(rn_frame_available(extra));
+        rn_frame_enter(extra);
+        [fillers addObject:extra];
+    }
     assert(!rn_frame_available([RNFrameResources new]));
+    for (RNFrameResources *extra in fillers) rn_frame_leave(extra);
     rn_frame_leave(first);
     assert(!rn_frame_available(writer) && rn_frame_available(reader) && rn_frame_available(staging));
     rn_frame_leave(second);
@@ -121,6 +129,19 @@ static void test_reservation(void) {
     rn_frame_enter(nil);
     assert(!rn_frame_available(first));
     rn_frame_leave(nil);
+
+    // W4/W5/W6: GPU blits and zero-copy buffers qualify for async frames; overlapping blits stay sync.
+    RedNaviMTLBuffer *srcBuf = [RedNaviMTLBuffer new], *dstBuf = [RedNaviMTLBuffer new];
+    srcBuf->b = (rn_vk_buffer *)(uintptr_t)0x10; srcBuf->len = 4096; srcBuf->userPtr = (void *)0x1000; srcBuf->userZeroCopy = YES;
+    dstBuf->b = (rn_vk_buffer *)(uintptr_t)0x20; dstBuf->len = 4096;
+    RNBlit *copyBlit = [RNBlit new];
+    copyBlit->kind = 3; copyBlit->sb = srcBuf; copyBlit->db = dstBuf; copyBlit->soff = 0; copyBlit->doff = 0; copyBlit->size = 256;
+    RNFrameResources *blitFrame = rn_frame_resources(@[copyBlit]);
+    assert(blitFrame && [blitFrame->reads containsObject:srcBuf] && [blitFrame->writes containsObject:dstBuf]);
+    RNBlit *overlap = [RNBlit new];
+    overlap->kind = 3; overlap->sb = dstBuf; overlap->db = dstBuf; overlap->soff = 0; overlap->doff = 64; overlap->size = 128;
+    assert(!rn_frame_resources(@[overlap]));
+    srcBuf->b = NULL; dstBuf->b = NULL; srcBuf->userPtr = NULL;
 }
 
 @interface RNMockSurfaceTexture : RedNaviMTLTexture {

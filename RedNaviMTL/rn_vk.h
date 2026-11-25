@@ -33,9 +33,13 @@ const char *rn_vk_last_error(const rn_vk *vk);
 
 // Host-visible, host-coherent storage buffer, mapped for good.
 rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes);
+// Device-local storage buffer (MTLStorageModePrivate); rn_vk_buffer_contents returns NULL.
+rn_vk_buffer *rn_vk_buffer_create_private(rn_vk *vk, size_t bytes);
+int rn_vk_buffer_is_private(const rn_vk_buffer *b);
 void *rn_vk_buffer_contents(rn_vk_buffer *b);
 size_t rn_vk_buffer_length(const rn_vk_buffer *b);
 void rn_vk_buffer_destroy(rn_vk *vk, rn_vk_buffer *b);
+int rn_vk_buffer_copy(rn_vk *vk, rn_vk_buffer *src, uint64_t src_off, rn_vk_buffer *dst, uint64_t dst_off, uint64_t size);
 typedef struct { uint64_t size, alignment; } rn_vk_size_alignment;
 rn_vk_heap *rn_vk_heap_create(rn_vk *vk, uint64_t bytes, int device_local);
 void rn_vk_heap_destroy(rn_vk *vk, rn_vk_heap *heap);
@@ -107,6 +111,7 @@ int rn_vk_image_prepare_gpu_target(rn_vk *vk, rn_vk_image *image);
 // The host copy of a surface image holds the content of that surface as of the last sync: a surface that did not change is neither copied nor uploaded.
 rn_vk_buffer *rn_vk_import_read_only_host(rn_vk *vk, void *address, size_t bytes);
 rn_vk_buffer *rn_vk_import_writeback_host(rn_vk *vk, void *address, size_t bytes);
+rn_vk_buffer *rn_vk_import_host_buffer_rw(rn_vk *vk, void *address, size_t bytes);
 rn_vk_buffer *rn_vk_import_shared_vram(rn_vk *vk, uint64_t token, size_t bytes);
 rn_vk_buffer *rn_vk_image_shared_vram(rn_vk *vk, rn_vk_image *img, uint64_t token, size_t bytes);
 uint64_t rn_vk_image_shared_vram_gen(const rn_vk_image *img);
@@ -115,6 +120,7 @@ rn_vk_buffer *rn_vk_image_host_import(rn_vk *vk, rn_vk_image *img, void *address
 int rn_vk_image_host_import_refused(const rn_vk_image *img);
 rn_vk_buffer *rn_vk_image_host_writeback(rn_vk *vk, rn_vk_image *img, void *address, size_t bytes);
 int rn_vk_image_host_writeback_refused(const rn_vk_image *img);
+void rn_vk_image_invalidate_host_bindings(rn_vk *vk, rn_vk_image *img);
 int rn_vk_image_host_imported(const rn_vk_image *img);
 void rn_vk_image_set_host_imported(rn_vk_image *img, int imported);
 typedef struct {
@@ -184,14 +190,16 @@ int rn_vk_scanout_copy(rn_vk *vk, rn_vk_image *img, uint32_t surface);
 typedef struct {
     uint32_t min_filter, mag_filter;     // 0 nearest, 1 linear
     uint32_t mip_filter;                 // 0 none, 1 nearest, 2 linear
-    uint32_t address[3];                 // 0 clamp to zero, 1 clamp to edge, 2 repeat, 3 mirrored repeat, 4 clamp to border
+    uint32_t address[3];                 // 0 clamp to zero, 1 clamp to edge, 2 repeat, 3 mirrored repeat, 4 clamp to border, 5 mirror clamp to edge
     uint32_t pixel_coords;               // 1: unnormalized coordinates
     uint32_t border;                     // 0 transparent black, 1 opaque black, 2 opaque white
     float lod_min, lod_max;
     uint32_t compare_enable, compare_op; // VkCompareOp when compare_enable != 0
+    float max_anisotropy;                // >1.0 enables anisotropic filtering when supported
 } rn_vk_sampler_desc;
 rn_vk_sampler *rn_vk_sampler_create(rn_vk *vk, const rn_vk_sampler_desc *d);
 void rn_vk_sampler_destroy(rn_vk *vk, rn_vk_sampler *s);
+int rn_vk_supports_mirror_clamp_to_edge(const rn_vk *vk);
 
 // A compute pipeline from SPIR-V (entry point "main"): descriptors at set 0 with the binding numbers and kinds given (at most RN_VK_MAX_BINDINGS) and push_bytes of push constants.
 // The resources of a dispatch are passed in the order the bindings were given here. With specialize_local_size the module's local size is the specialization constants 0, 1 and 2 (what
@@ -249,6 +257,11 @@ typedef struct {
     unsigned nvattr; const rn_vk_vattr *vattrs;        // vertex input of [[stage_in]] functions, locations as the shader declares them
     unsigned nvlayout; const rn_vk_vlayout *vlayouts;
     int depth_format;                                  // RN_VK_D16, D32 or D32S8 when the pass has a depth (and stencil) attachment, else 0; needs VK_EXT_extended_dynamic_state (else ignored)
+    uint8_t depth_clamp;                               // MTLDepthClipModeClamp
+    uint8_t polygon_line;                              // MTLTriangleFillModeLines
+    uint8_t alpha_to_coverage;                         // MTLRenderPipelineDescriptor.alphaToCoverageEnabled
+    uint8_t alpha_to_one;                              // MTLRenderPipelineDescriptor.alphaToOneEnabled
+    uint8_t rasterizer_discard;                        // !MTLRenderPipelineDescriptor.isRasterizationEnabled
 } rn_vk_render_desc;
 rn_vk_render *rn_vk_render_create(rn_vk *vk, const rn_vk_render_desc *d);   // NULL: RADV refused it
 void rn_vk_render_destroy(rn_vk *vk, rn_vk_render *r);
@@ -290,6 +303,17 @@ int rn_vk_render_batch_writes_image(const rn_vk_render_batch *batch, const rn_vk
 int rn_vk_render_batch_scanout(rn_vk_render_batch *batch, rn_vk_image *image, uint32_t surface);
 // Records a full image copy in a batch, using its fence and failure handling.
 int rn_vk_render_batch_copy_image(rn_vk_render_batch *batch, rn_vk_image *src, rn_vk_image *dst);
+// Records GPU-side blit commands directly into an active batch (works for both shared and device-local private resources).
+// Return: 1 recorded, 0 fallback needed (unrepresentable layout/overlap), -1 invalid arguments or error.
+int rn_vk_render_batch_copy_buffer(rn_vk_render_batch *batch, rn_vk_buffer *src, uint64_t src_off, rn_vk_buffer *dst, uint64_t dst_off, uint64_t size);
+int rn_vk_render_batch_fill_buffer(rn_vk_render_batch *batch, rn_vk_buffer *dst, uint64_t dst_off, uint64_t size, uint8_t value, rn_vk_buffer **out_scratch);
+int rn_vk_render_batch_copy_buffer_to_image(rn_vk_render_batch *batch, rn_vk_buffer *src, uint64_t src_off, uint64_t bpr, uint64_t bpi,
+    rn_vk_image *dst, uint32_t level, uint32_t slice, uint32_t ox, uint32_t oy, uint32_t oz, uint32_t w, uint32_t h, uint32_t d);
+int rn_vk_render_batch_copy_image_to_buffer(rn_vk_render_batch *batch, rn_vk_image *src, uint32_t level, uint32_t slice,
+    uint32_t ox, uint32_t oy, uint32_t oz, uint32_t w, uint32_t h, uint32_t d, rn_vk_buffer *dst, uint64_t dst_off, uint64_t bpr, uint64_t bpi);
+int rn_vk_render_batch_copy_image_subresource(rn_vk_render_batch *batch, rn_vk_image *src, uint32_t sl, uint32_t ss, uint32_t sx, uint32_t sy, uint32_t sz,
+    rn_vk_image *dst, uint32_t dl, uint32_t ds, uint32_t dx, uint32_t dy, uint32_t dz, uint32_t w, uint32_t h, uint32_t d);
+int rn_vk_render_batch_generate_mipmaps(rn_vk_render_batch *batch, rn_vk_image *image);
 // Records a VRAM->VRAM image-to-buffer copy after the batch's final write to `image` for cross-process IOSurface sharing.
 int rn_vk_render_batch_export_shared(rn_vk_render_batch *batch, rn_vk_image *image, rn_vk_buffer *dest);
 // A successful export replaces staging readback. Keep the destination and its IOSurface write lock through completion.
@@ -304,7 +328,7 @@ rn_vk_render_batch *rn_vk_render_batch_begin(rn_vk *vk);
 int rn_vk_render_pass(rn_vk_render_batch *batch, const rn_vk_target *targets, unsigned ntargets, const rn_vk_draw *draws, unsigned ndraws);
 int rn_vk_render_pass_attachments(rn_vk_render_batch *batch, const rn_vk_target *targets, unsigned ntargets,
     const rn_vk_depth_target *depth, const rn_vk_draw *draws, unsigned ndraws);
-enum { RN_VK_FRAME_SLOTS = 2, RN_VK_UNCONFIRMED = 7 };
+enum { RN_VK_FRAME_SLOTS = 3, RN_VK_UNCONFIRMED = 7 };
 // Begin and submit on one thread. A successful submit transfers the batch
 // to the caller's retirement worker. Keep all referenced objects alive until
 // retire returns. On UNCONFIRMED, retain them until device/process teardown.
