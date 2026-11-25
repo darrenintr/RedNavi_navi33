@@ -1,6 +1,6 @@
 # OpenGL on the RX 7800 XT
 
-Goal: OpenGL programs that need a 3.3 core context, Kitty first, run on the card. Status 2026-11-21: **a hardware OpenGL 4.1 context runs on the card; clears work, draws do not yet** (section "First run"). Status 2026-11-17 was research only. Marks: **V** = verified (on the laptop used for the research, an Intel UHD 617 Mac on macOS 15.7, or in a shipped file), **S** = read from sources or from strings, not run on our hardware, **U** = unknown.
+Goal: OpenGL programs that need a 3.3 core context, Kitty first, run on the card. Status 2026-11-24 (RX 7600): **gl_probe passes on the card** — hardware GL 4.1 context, the blended-instanced draw lands pixel for pixel (section "RX 7600, draws"). Status 2026-11-21: **a hardware OpenGL 4.1 context runs on the card; clears work, draws do not yet** (section "First run"). Status 2026-11-17 was research only. Marks: **V** = verified (on the laptop used for the research, an Intel UHD 617 Mac on macOS 15.7, or in a shipped file), **S** = read from sources or from strings, not run on our hardware, **U** = unknown.
 
 ## What macOS gives us
 
@@ -64,6 +64,18 @@ Kitty 0.47.4 now opens a 3.3 core context on the card and its window shows the s
 A pitfall on the way: a test bundle with a RADV library from before the attribute ring fix (BIG_PAGE, see `docs/M6_DISPLAY_ACCEL.md`) drew 8-row blocks of the cell grid with another cell's glyphs, different on every run. Kitty's 7399-instance cell draw spans many NGG workgroups, so it shows that bug at once; with the current RADV the frames are clean. The pass dump (`RN_DUMP_PASSES`) now waits for the batch before it reads the target, so a dump is never a half-copied image.
 
 Still unimplemented and logged by Kitty: `setProvokingVertexMode:` (Kitty's output looks right without it), `setPrimitiveRestartEnabled:index:` and `makeTextureViewRscIfNeeded`. Not checked: Kitty with the plug-in installed (it needs `kitty` in `/Users/Shared/rednavi-on`), typing and scrolling over time, other GL programs.
+
+## RX 7600, draws (2026-11-24, **V**)
+
+With `rednavi_accel2_exp=99` on the desktop's boot-args, `tools/gl_probe.m` passes on the RX 7600: renderer `0x01027f00`, accelerated, `GL_VENDOR AMD`, `GL_RENDERER AMD Radeon RX 7600 (RADV NAVI33)`, `GL_VERSION 4.1 Metal - 89.4`, GLSL 4.10, and the five probe pixels of the two alpha-blended quad instances are right. What it took on top of the 2026-11-21 state, all in `RedNaviMTL/compute.m`:
+
+1. This macOS's `AppleMetalOpenGLRenderer` does not use `newFunctionWithGLCoreIR:` to make its GL functions. The GL *program* functions arrive through the base class as objects whose `bitcodeData` is the GL request (`bitcodeType` 1 — `rn_ensure_function` now hands them to `rn_gl_function`, which the upstream merge had left unconnected), and the per-stage *specialized* functions are made by `newFunctionWithPluginData:bitcodeType:` **on those functions** — an SPI the plug-in answered with zero, so both stages were nil and every draw was skipped.
+2. `newFunctionWithPluginData:bitcodeType:` is implemented on `RedNaviMTLFunction`. The plugin data it gets is a specialization descriptor, not a GL request (128 bytes for the vertex program, 112 for the fragment one, first field `0x882a0` — not decoded); the answer is a sibling over the parent's module, whose AIR is already the right stage's program. A call on a non-GL function still treats the data as a GL request and runs it through `rn_gl_function`.
+3. `rn_gl_function` marks its product `isGL`, so the pipeline reflection names arguments the way the renderer's `processReflection` looks them up.
+
+The pipeline that then built ran the draw: `vertex 1304 bytes of SPIR-V (1 bindings), fragment 608 (1 bindings), 3 vertex attributes`. Logged but tolerated unimplemented on the way: `-[MTLDevice singleFPConfig]`, `-[MTLTexture swizzleKey]`, `-[MTLFunction streamReference]`, the `set{Color,Depth,Stencil}ResolveTexture:` family, `setLineWidth:`, `setPointSize:`, `setPrimitiveRestartEnabled:index:`, `setColorStoreAction:atIndex:`, `-[MTLTexture waitUntilComplete]`, `performanceStatistics`, `fragmentPluginReturnData` and `usageFlags` on the pipeline reflection. What the specialization descriptor selects is not decoded — a program that needs real specialization may draw wrong while looking like it works.
+
+**2026-11-25**: re-verified after a reboot (the installed bundle loaded from boot): `gl_probe` passes, and `tools/gl_probe_tex.m` — the same draw plus a sampled texture, a uniform and a fourth vertex attribute — passes with the exact expected pixels (`fs_tex_0`/`fs_smp_0` and `vs_uniform_buffer` all bound; fragment arguments logged as `b0(32) t0 s0`, the pipeline built with 3 fragment bindings). The specialization descriptors this run differed in size and head (128B starting `04` vertex / 116B fragment), which confirms they are not GL requests and the `isGL` receiver check is the right dispatch.
 
 ## If that fails: the options
 

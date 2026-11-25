@@ -2004,8 +2004,6 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
     NSMutableDictionary<NSData *, NSValue *> *depthVariants;
     BOOL dead;                                     // the pipeline could not be built: the draws of it do nothing
 
-    NSArray<NSDictionary *> *args[2];                // per stage: the arguments for the reflection (rn_render_reflection)
-
     id<MTLDevice> dev;
     NSString *label_;
 }
@@ -5291,8 +5289,25 @@ static unsigned rn_fc_array(NSArray<NSDictionary *> *fcs, rn_air_const *out, uns
     NSArray<NSDictionary *> *fcs;                    // function constants: @"index" (NSNumber) or @"name", and @"data" (NSData)
     uint32_t msTexMask;
     BOOL isGL;
-    NSArray<NSDictionary *> *args;                   // OpenGL functions: the buffers, textures and samplers of the AIR metadata (rn_gl_args), for the pipeline reflection
 }
+@end
+static RedNaviMTLFunction *rn_gl_function(id f, id<MTLDevice> dev, NSString **why);   // defined with the render pipeline: a GL request -> AIR through Apple's libGLVMPlugin
+// The carrier a GL request arrives in for rn_gl_function. AppleMetalOpenGLRenderer on this macOS (Metal -89.4) makes a GL function with
+// -[MTLFunction newFunctionWithPluginData:bitcodeType:]: the data is the front end's request (a uint32 kind, 1 vertex state, 2 fragment
+// state, 3 a GLSL program, 4 an ARB program), not bitcode.
+@interface RNGLPluginRequest : NSObject {
+@public
+    NSData *req;
+    MTLFunctionType type;
+    id<MTLDevice> dev;
+}
+@end
+@implementation RNGLPluginRequest
+- (id)bitcodeData { return req; }
+- (NSUInteger)bitcodeType { return 1; }
+- (MTLFunctionType)functionType { return type; }
+- (id<MTLDevice>)device { return dev; }
+- (NSString *)name { return @"#main"; }
 @end
 @implementation RedNaviMTLFunction
 + (void)load { class_addProtocol(self, @protocol(MTLFunction)); }
@@ -5307,6 +5322,46 @@ static unsigned rn_fc_array(NSArray<NSDictionary *> *fcs, rn_air_const *out, uns
 - (NSArray *)stageInputAttributes { return nil; }
 - (NSDictionary<NSString *, MTLFunctionConstant *> *)functionConstantsDictionary { return @{}; }
 - (MTLFunctionOptions)options { return MTLFunctionOptionNone; }
+// AppleMetalOpenGLRenderer builds its GL shader functions through this function-level SPI on this macOS (2026-11-22, RX 7600; on the
+// run of 2026-11-21 it used -newFunctionWithGLCoreIR: instead). Without it the renderer gets nil for both stages and every draw is skipped.
+- (id)newFunctionWithPluginData:(id)pluginData bitcodeType:(NSUInteger)bt {
+    NSData *req = [pluginData isKindOfClass:[NSData class]] ? (NSData *)pluginData : nil;
+    if (!req && [pluginData isKindOfClass:objc_getClass("OS_dispatch_data")]) {
+        const void *p0; size_t n;
+        dispatch_data_t m = dispatch_data_create_map((dispatch_data_t)pluginData, &p0, &n);
+        req = m ? [NSData dataWithBytes:p0 length:n] : nil;
+        (void)m;
+    }
+    {
+        char hex[225] = "";
+        const uint8_t *pb = req.bytes;
+        for (NSUInteger i = 0; i < req.length && i < 112; i++) snprintf(hex + 2 * i, 3, "%02x", pb[i]);
+        rn_log("newFunctionWithPluginData:bitcodeType:: on <%s %s type %lu gl %d bitcode %lu>, class %s, bitcodeType %lu, %lu bytes: %s",
+            class_getName(object_getClass(self)), name ? name.UTF8String : "-", (unsigned long)type, isGL ? 1 : 0, (unsigned long)bitcode.length,
+            class_getName(object_getClass(pluginData)), (unsigned long)bt, (unsigned long)req.length, hex);
+    }
+    if (bt != 1 || req.length < 4) {
+        rn_log("newFunctionWithPluginData:bitcodeType:: bitcodeType %lu with %lu bytes is not handled", (unsigned long)bt, (unsigned long)req.length);
+        return nil;
+    }
+    const uint32_t kind = *(const uint32_t *)req.bytes;
+    if (isGL || kind > 4) {
+        // A call on a GL function asks for a per-pipeline specialized variant of it (the plugin data is a specialization descriptor —
+        // 128 bytes for a vertex program here, 112 for a fragment one; not decoded). The parent's module is already the right stage's
+        // program, so the sibling shares it.
+        RedNaviMTLFunction *w = [RedNaviMTLFunction new];
+        w->name = name; w->type = type; w->bitcode = bitcode; w->fcs = fcs; w->isGL = isGL; w->msTexMask = msTexMask; w->dev = dev;
+        return w;
+    }
+    RNGLPluginRequest *c = [RNGLPluginRequest new];
+    c->req = req;
+    c->type = kind == 1 ? MTLFunctionTypeVertex : kind == 2 ? MTLFunctionTypeFragment : type;
+    c->dev = dev;
+    NSString *why = nil;
+    RedNaviMTLFunction *w = rn_gl_function(c, dev, &why);
+    if (!w) { rn_log("newFunctionWithPluginData:bitcodeType:: %s", why ? why.UTF8String : "the GL code generator failed"); return nil; }
+    return w;
+}
 @end
 
 @interface RedNaviMTLLibrary : NSObject {
@@ -5784,6 +5839,15 @@ static NSData *rn_extract_function_bitcode(id fobj) {
 static RedNaviMTLFunction *rn_ensure_function(id<MTLDevice> dev, id fobj) {
     if (!fobj) return nil;
     if ([fobj isKindOfClass:[RedNaviMTLFunction class]]) return (RedNaviMTLFunction *)fobj;
+    // A function of the OpenGL front end (bitcodeType 1: its bitcodeData is the GL request, not LLVM bitcode — what the base class
+    // answers to -newFunctionWithGLCoreIR:, and what a pluginData carrier carries): Apple's GL code generator makes the AIR of it.
+    if ([fobj respondsToSelector:@selector(bitcodeType)] && [fobj respondsToSelector:@selector(bitcodeData)] &&
+        ((NSUInteger (*)(id, SEL))objc_msgSend)(fobj, @selector(bitcodeType)) == 1) {
+        NSString *why = nil;
+        RedNaviMTLFunction *g = rn_gl_function(fobj, dev, &why);
+        if (!g) rn_log("OpenGL function: %s", why ? why.UTF8String : "conversion failed");
+        return g;
+    }
     if ([fobj respondsToSelector:@selector(name)] && [fobj respondsToSelector:@selector(functionType)]) {
         NSString *fname = [fobj name];
         NSData *bc = rn_extract_function_bitcode(fobj);
@@ -5858,70 +5922,6 @@ static id rn_pso_from_function(id<MTLDevice> dev, id fobj, MTLComputePipelineRef
     RedNaviMTLComputePipelineState *p = [RedNaviMTLComputePipelineState new];
     p->c = NULL; p->nbind = 0; p->push = 0; p->pushIndex = 0xffffffffu; p->spec = NO; p->dyn = NO; p->dev = dev;
     return p;
-}
-
-// The pipeline reflection (MTLRenderPipelineReflection): its vertexArguments and fragmentArguments, one RNArgument (an MTLArgument and MTLBinding look-alike) per buffer, texture and
-// sampler of the stage. AppleMetalOpenGLRenderer asks for it and binds only the arguments it lists.
-@interface RNArgument : NSObject { @public NSDictionary *d; NSString *name_; }
-@end
-@implementation RNArgument
-+ (void)initialize { if (self == [RNArgument class]) rn_add_default_resolver(self); }
-- (NSString *)name { return name_; }
-- (MTLArgumentType)type { return (MTLArgumentType)[d[@"type"] unsignedIntegerValue]; }
-- (NSUInteger)index { return [d[@"index"] unsignedIntegerValue]; }
-- (BOOL)isActive { return YES; }
-- (BOOL)isUsed { return YES; }
-- (BOOL)isArgument { return NO; }
-- (MTLBindingAccess)access { return [d[@"writable"] boolValue] ? MTLBindingAccessReadWrite : MTLBindingAccessReadOnly; }
-- (NSUInteger)bufferAlignment { return 16; }
-- (NSUInteger)bufferDataSize { return [d[@"size"] unsignedIntegerValue]; }
-- (MTLDataType)bufferDataType { return self.type == MTLArgumentTypeBuffer ? MTLDataTypeStruct : MTLDataTypeNone; }
-- (MTLStructType *)bufferStructType { return nil; }
-- (MTLPointerType *)bufferPointerType { return nil; }
-- (MTLTextureType)textureType { return (MTLTextureType)[d[@"textureType"] unsignedIntegerValue]; }
-- (MTLDataType)textureDataType { return self.type == MTLArgumentTypeTexture ? (MTLDataType)[d[@"dataType"] unsignedIntegerValue] : MTLDataTypeNone; }
-- (BOOL)isDepthTexture { return [d[@"depth"] boolValue]; }
-- (NSUInteger)arrayLength { return 1; }
-- (NSUInteger)threadgroupMemoryAlignment { return 0; }
-- (NSUInteger)threadgroupMemoryDataSize { return 0; }
-@end
-@interface RNRenderReflection : NSObject { @public NSArray *stage[2]; }
-@end
-@implementation RNRenderReflection
-+ (void)initialize { if (self == [RNRenderReflection class]) rn_add_default_resolver(self); }
-- (NSArray *)vertexArguments { return stage[0]; }
-- (NSArray *)fragmentArguments { return stage[1]; }
-- (NSArray *)vertexBindings { return stage[0]; }
-- (NSArray *)fragmentBindings { return stage[1]; }
-- (NSArray *)tileArguments { return @[]; }
-- (NSArray *)tileBindings { return @[]; }
-@end
-static id rn_render_reflection(id pso) {
-    if (![pso isKindOfClass:[RedNaviMTLRenderPipelineState class]]) return nil;
-    RedNaviMTLRenderPipelineState *p = pso;
-    RNRenderReflection *r = [RNRenderReflection new];
-    for (int s = 0; s < 2; s++) {
-        NSMutableArray *a = [NSMutableArray array];
-        for (NSDictionary *d in p->args[s]) {
-            RNArgument *x = [RNArgument new];
-            x->d = d;
-            const unsigned t = [d[@"type"] unsignedIntValue], idx = [d[@"index"] unsignedIntValue];
-            if ([d[@"gl"] boolValue]) {
-                // The names AppleMetalOpenGLRenderer's processReflection looks for (2026-11-21, read from its binary): a stage prefix (vs_, fs_), then tex_<n> and smp_<n> for the
-                // sampler of GL texture slot n (the AIR index), uniform_buffer for the program's default uniform block (AIR buffer 0) and ubo_<k> for uniform block k, which the
-                // GL code generator puts at AIR buffer 18 + k (seen with Kitty: block 0 ColorTable at 18, block 1 CellRenderData at 19). Other buffers keep a plain name.
-                const char *pf = s ? "fs_" : "vs_";
-                if (t == MTLArgumentTypeTexture) x->name_ = [NSString stringWithFormat:@"%stex_%u", pf, idx];
-                else if (t == MTLArgumentTypeSampler) x->name_ = [NSString stringWithFormat:@"%ssmp_%u", pf, idx];
-                else if (idx == 0) x->name_ = [NSString stringWithFormat:@"%suniform_buffer", pf];
-                else if (idx >= 18) x->name_ = [NSString stringWithFormat:@"%subo_%u", pf, idx - 18];
-            }
-            if (!x->name_) x->name_ = [NSString stringWithFormat:@"%s%u", t == MTLArgumentTypeBuffer ? "buffer" : t == MTLArgumentTypeTexture ? "texture" : "sampler", idx];
-            [a addObject:x];
-        }
-        r->stage[s] = a;
-    }
-    return r;
 }
 
 // A render pipeline state from a descriptor: both functions go to the translator (vertex module in set 0, fragment module in set 1) and the Vulkan pipeline for triangles is built.
@@ -6008,7 +6008,7 @@ static RedNaviMTLFunction *rn_gl_function(id f, id<MTLDevice> dev, NSString **wh
     static void *(*gen)(void *, const void *, uint32_t);
     static dispatch_once_t once;
     static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
-    static NSMutableDictionary<NSData *, NSArray *> *cache;     // request -> @[bitcode, arguments]
+    static NSMutableDictionary<NSData *, NSData *> *cache;      // request -> bitcode
     dispatch_once(&once, ^{
         void *gl = dlopen("/System/Library/Frameworks/OpenGL.framework/Versions/A/Libraries/libGLVMPlugin.dylib", RTLD_NOW | RTLD_LOCAL);
         void *ll = dlopen("/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/A/Libraries/libLLVMContainer.dylib", RTLD_NOW | RTLD_LOCAL);
@@ -6029,10 +6029,8 @@ static RedNaviMTLFunction *rn_gl_function(id f, id<MTLDevice> dev, NSString **wh
     if (!req && bd) { const void *p0; size_t len; dispatch_data_t m = dispatch_data_create_map((dispatch_data_t)bd, &p0, &len); req = [NSData dataWithBytes:p0 length:len]; (void)m; }
     if (req.length < 4) { *why = @"OpenGL function without a request"; return nil; }
     os_unfair_lock_lock(&lock);
-    NSArray *hit = cache[req];
+    NSData *bc = cache[req];
     os_unfair_lock_unlock(&lock);
-    NSData *bc = hit[0];
-    NSArray<NSDictionary *> *args = hit.count > 1 ? hit[1] : nil;
     if (!bc) {
         char path[PATH_MAX];
         if (!confstr(_CS_DARWIN_USER_TEMP_DIR, path, sizeof(path))) strlcpy(path, "/tmp/", sizeof(path));
@@ -6043,7 +6041,7 @@ static RedNaviMTLFunction *rn_gl_function(id f, id<MTLDevice> dev, NSString **wh
         void *ctx = ctx_create();
         void *mod = gen(ctx, req.bytes, (uint32_t)req.length);
         const int werr = mod ? to_fd(mod, fd, 0, 0) : -1;
-        args = mod ? rn_gl_args(mod) : nil;
+        NSArray<NSDictionary *> *args = mod ? rn_gl_args(mod) : nil;
         if (mod) mod_dispose(mod);
         ctx_dispose(ctx);
         const off_t n = lseek(fd, 0, SEEK_END);
@@ -6053,7 +6051,7 @@ static RedNaviMTLFunction *rn_gl_function(id f, id<MTLDevice> dev, NSString **wh
         if (!d) { *why = [NSString stringWithFormat:@"OpenGL function: the GL code generator failed (request kind %u, %lu bytes)", *(const uint32_t *)req.bytes, (unsigned long)req.length]; return nil; }
         bc = d;
         os_unfair_lock_lock(&lock);
-        cache[req] = args ? @[bc, args] : @[bc];
+        cache[req] = bc;
         os_unfair_lock_unlock(&lock);
         NSMutableString *al = [NSMutableString string];
         for (NSDictionary *a in args) [al appendFormat:@" %c%@%@", "b?ts"[[a[@"type"] intValue] & 3], a[@"index"], [a[@"size"] unsignedLongLongValue] ? [NSString stringWithFormat:@"(%@)", a[@"size"]] : @""];
@@ -6091,7 +6089,7 @@ static RedNaviMTLFunction *rn_gl_function(id f, id<MTLDevice> dev, NSString **wh
     w->name = @"#main";
     w->type = [(id<MTLFunction>)f functionType];
     w->bitcode = bc;
-    w->args = args;
+    w->isGL = YES;                                       // the reflection names its arguments the way the GL renderer looks them up (vs_tex_0, fs_uniform_buffer, ...)
     w->dev = dev;
     return w;
 }
