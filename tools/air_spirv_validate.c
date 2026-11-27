@@ -62,7 +62,7 @@ int rn_air_validate_spirv(const char *dir, const void *spv, size_t bytes,
 
     char path[1024];
     const char *tool = validator_path(dir, path);
-    char *argv[] = {(char *)tool, "--target-env", "vulkan1.2", tmp, NULL};
+    char *argv[] = {(char *)tool, "--target-env", "vulkan1.3", "--scalar-block-layout", tmp, NULL};
     int fds[2];
     if (pipe(fds) != 0) {
         diagnostic(err, errlen, "spirv-val: pipe: %s", strerror(errno));

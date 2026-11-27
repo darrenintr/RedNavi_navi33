@@ -268,11 +268,14 @@ RN_AIR_PREPARED_HASH := ba36da596ab127676490b170f8fcfdaae905f0b2426f0d7850e8ec21
 # the Mach-O UUID of the library it loads, and the UUID of the old translator is refused.
 RN_AIR_ADHOC_HASH := e2bea7d552579145871b18d63bfe8b208559e5f02106040a2b8be4271fcee6a8
 RN_AIR_FOR_DARREN_HASH := 54a9d15700f47d9fdd35a73bff2623ac22a6fdec3b3a4288fd4d6bb181998000
-RN_AIR_ABI_V2_HASH := b5438bbd1d0d590109df3b4d9f98270bd566cb8a0a36235f215ef74cdafbcab7
-RN_AIR_ABI_V2_SIGNED_HASH := b7a0a779d07368148fdc0a108800b1efec377e0005d5d3cb66774ceb066dba8d
+RN_AIR_ABI_V2_HASH := d9e4d606d3135cdae9ade9e743bdc5e478fc5030d522d17dc00f232fc3e9b867
+RN_AIR_ABI_V2_SIGNED_HASH := 4675f3b79044b4944c0d77d94a66aa45ad7a6d452f3972e1adcb393c88af44d6
+RN_AIR_NATIVE_VK13_HASH := c5ce5026f43315fbfaf7668edbf8cf18a1eb581581b259c47e5bffc719a617db
 RN_AIR_ALLOWED_HASH ?=
 RN_AIR_LEGACY_FILES := llvm-dis spirv-val libSPIRV-Tools.dylib
 RN_AIR_FILES := librn_air2spirv.dylib libLLVM.dylib
+RN_FFMPEG_DIR ?= /Users/Shared/rednavi-video/lgpl-shared
+MTL_VIDEO_CFLAGS := $(if $(wildcard $(RN_FFMPEG_DIR)/include/libavcodec/avcodec.h),-DRN_HAVE_FFMPEG_HEADERS=1 -I$(RN_FFMPEG_DIR)/include,-DRN_HAVE_FFMPEG_HEADERS=0)
 # The translator disassembles AIR bitcode in-process through the C API of this libLLVM shim: an
 # exec of llvm-dis is impossible inside the window server's sandbox. The shim links the bitcode
 # reader and the IR writer out of the LLVM 19 dist's static libraries and exports only the C
@@ -293,16 +296,16 @@ $(MTLBUNDLE): $(OUT)/vk/libLLVM.dylib
 endif
 endif
 # The licence of the translator travels with it: the library is LGPL-3.0-or-later, and section 4 of that licence asks for the texts to be there (RedNaviMTL/licenses).
-$(MTLBUNDLE): Makefile RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c $(wildcard RedNaviMTL/*.h) RedNavi/rn_uapi.h $(wildcard RedNaviMTL/licenses/*.txt) RedNaviMTL/Info.plist $(wildcard $(RN_RADV_DYLIB) $(addprefix $(RN_AIR_DIR)/,$(RN_AIR_FILES) $(RN_AIR_LEGACY_FILES)))
+$(MTLBUNDLE): Makefile RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h $(wildcard RedNaviMTL/*.h) RedNavi/rn_uapi.h $(wildcard RedNaviMTL/licenses/*.txt) RedNaviMTL/Info.plist RedNaviMTL/allowlist.txt $(wildcard $(RN_RADV_DYLIB) $(addprefix $(RN_AIR_DIR)/,$(RN_AIR_FILES) $(RN_AIR_LEGACY_FILES)))
 	@if [ -f "$(RN_AIR_DIR)/librn_air2spirv.dylib" ]; then \
 	  h=$$(/usr/bin/shasum -a 256 "$(RN_AIR_DIR)/librn_air2spirv.dylib" | cut -d' ' -f1); \
-	  case "$$h" in "$(RN_AIR_PREPARED_HASH)"|"$(RN_AIR_ADHOC_HASH)"|"$(RN_AIR_FOR_DARREN_HASH)") ;; \
+	  case "$$h" in "$(RN_AIR_PREPARED_HASH)"|"$(RN_AIR_ADHOC_HASH)"|"$(RN_AIR_FOR_DARREN_HASH)"|"$(RN_AIR_NATIVE_VK13_HASH)") ;; \
 	    "$(RN_AIR_ABI_V2_HASH)"|"$(RN_AIR_ABI_V2_SIGNED_HASH)"|"$(RN_AIR_ALLOWED_HASH)") \
 	      test -f "$(RN_AIR_DIR)/libLLVM.dylib" || { echo "AIR translator needs libLLVM.dylib in $(RN_AIR_DIR)"; exit 1; } ;; \
 	    *) echo "AIR translator $$h does not match the paired 64-slot build"; exit 1;; esac; \
 	fi
 	@mkdir -p $(MTLBUNDLE)/Contents/MacOS
-	clang -O2 -bundle -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc $(MTL_TEST_FLAGS) -I/opt/local/include -Ibuild/toolchain/vulkan-headers/include -framework Foundation -framework Metal -framework IOKit RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c -framework IOSurface -framework ImageIO -framework CoreGraphics -o $(MTLBUNDLE)/Contents/MacOS/RedNaviMTLDriver
+	clang -O2 -bundle -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc $(MTL_TEST_FLAGS) $(MTL_VIDEO_CFLAGS) -I/opt/local/include -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo -IRedNaviMTL -framework Foundation -framework Metal -framework IOKit RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c -framework IOSurface -framework ImageIO -framework CoreGraphics -framework VideoToolbox -framework CoreMedia -framework CoreVideo -o $(MTLBUNDLE)/Contents/MacOS/RedNaviMTLDriver
 	cp RedNaviMTL/Info.plist $(MTLBUNDLE)/Contents/Info.plist
 	@if [ "$(RN_MTL_OFFSCREEN_TEST)" = 1 ]; then plutil -replace CFBundleIdentifier -string org.rednavi.RedNaviMTLPreflight $(MTLBUNDLE)/Contents/Info.plist; fi
 	@if [ -f $(RN_RADV_DYLIB) ]; then mkdir -p $(MTLBUNDLE)/Contents/Resources/vk; cp $(RN_RADV_DYLIB) $(MTLBUNDLE)/Contents/Resources/vk/libvulkan_radeon.dylib; $(call SIGN,$(MTLBUNDLE)/Contents/Resources/vk/libvulkan_radeon.dylib); else echo "no RADV at $(RN_RADV_DYLIB): the bundle gets no ICD"; fi
@@ -310,13 +313,18 @@ $(MTLBUNDLE): Makefile RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metal
 	@set -e; files="$(RN_AIR_FILES)"; \
 	if [ -f "$(RN_AIR_DIR)/librn_air2spirv.dylib" ]; then \
 	  h=$$(/usr/bin/shasum -a 256 "$(RN_AIR_DIR)/librn_air2spirv.dylib" | cut -d' ' -f1); \
-	  case "$$h" in "$(RN_AIR_PREPARED_HASH)"|"$(RN_AIR_ADHOC_HASH)"|"$(RN_AIR_FOR_DARREN_HASH)") files="$$files $(RN_AIR_LEGACY_FILES)";; esac; \
+	  case "$$h" in "$(RN_AIR_PREPARED_HASH)"|"$(RN_AIR_ADHOC_HASH)"|"$(RN_AIR_FOR_DARREN_HASH)") files="$$files $(RN_AIR_LEGACY_FILES)";; \
+	    "$(RN_AIR_NATIVE_VK13_HASH)") files="librn_air2spirv.dylib";; esac; \
 	fi; \
 	for f in $(RN_AIR_FILES) $(RN_AIR_LEGACY_FILES); do rm -f "$(MTLBUNDLE)/Contents/Resources/vk/$$f"; done; \
 	for f in $$files; do \
 	  if [ -f "$(RN_AIR_DIR)/$$f" ]; then cp "$(RN_AIR_DIR)/$$f" $(MTLBUNDLE)/Contents/Resources/vk/ || exit 1; $(call SIGN,$(MTLBUNDLE)/Contents/Resources/vk/$$f); echo "the bundle has $$f"; fi; \
 	done
+	@for f in libavutil.59.dylib libavcodec.61.dylib; do \
+	  if [ -f "$(RN_FFMPEG_DIR)/lib/$$f" ]; then cp -L "$(RN_FFMPEG_DIR)/lib/$$f" "$(MTLBUNDLE)/Contents/Resources/vk/$$f" || exit 1; $(call SIGN,$(MTLBUNDLE)/Contents/Resources/vk/$$f); echo "the bundle has $$f"; fi; \
+	done
 	@mkdir -p $(MTLBUNDLE)/Contents/Resources/licenses; cp RedNaviMTL/licenses/*.txt $(MTLBUNDLE)/Contents/Resources/licenses/; echo "the bundle has the licence of the translator"
+	@cp RedNaviMTL/allowlist.txt $(MTLBUNDLE)/Contents/Resources/allowlist.txt
 	xattr -cr $(MTLBUNDLE)
 	$(call SIGN,$(MTLBUNDLE))
 	@echo "built $(MTLBUNDLE)"
@@ -675,10 +683,10 @@ build/metal_pipeline_test: tests/host/metal_pipeline_test.c RedNaviMTL/rn_vk.c R
 test-metal-pipeline: build/metal_pipeline_test
 	python3 tests/host/metal_pipeline_trace_test.py $<
 
-build/metal_command_lifecycle_test: tests/host/metal_command_lifecycle_test.m RedNaviMTL/compute.m RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c $(wildcard RedNaviMTL/*.h)
+build/metal_command_lifecycle_test: tests/host/metal_command_lifecycle_test.m RedNaviMTL/compute.m RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h $(wildcard RedNaviMTL/*.h)
 	@mkdir -p build
-	$(CC) -fobjc-arc -Ibuild/toolchain/vulkan-headers/include $< RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c \
-		-framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework CoreGraphics -framework ImageIO -o $@
+	$(CC) -fobjc-arc $(MTL_VIDEO_CFLAGS) -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo -IRedNaviMTL $< RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c \
+		-framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework CoreGraphics -framework ImageIO -framework VideoToolbox -framework CoreMedia -framework CoreVideo -o $@
 
 .PHONY: test-metal-command-lifecycle
 test-metal-command-lifecycle: build/metal_command_lifecycle_test

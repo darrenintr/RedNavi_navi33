@@ -1,0 +1,23 @@
+# Processes admitted by RedNaviMTLDriver when rednavi_mtl_gate=1 or inside
+# sandboxes (e.g., Chrome gpu.sb) that deny /Users/Shared and kern.bootargs.
+WindowServer
+Google Chrome
+Google Chrome Helper (GPU)
+Google Chrome Helper (Aperitif)
+Google Chrome Helper (Aperitif GPU)
+Chromium
+Chromium Helper (GPU)
+Brave Browser
+Brave Browser Helper (GPU)
+Microsoft Edge
+Microsoft Edge Helper (GPU)
+Arc
+Arc Helper (GPU)
+firefox
+plugin-container
+Orion
+Maps
+com.apple.WebKit.GPU
+Antigravity
+Antigravity Helper
+Antigravity Helper (GPU)

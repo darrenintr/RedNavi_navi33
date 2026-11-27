@@ -128,6 +128,41 @@ The plug-in loads the library by path and knows nothing of it but the interface 
 5. **Every resource a function uses is reported.** The array of the interface held 32 and the compositor's three fragment functions need 33; both sides hold 64 now (`RN_AIR_MAX_BINDINGS` in `RedNaviMTL/rn_air.h` and in the crate that fills it). The structure carries no version, so a mismatch between the two is a silent one: the plug-in checks the Mach-O UUID of the library before it calls it. *Met by the build of 2026-11-21.*
 6. **Nothing is dropped quietly.** A function with more resources than the array holds must be refused with a reason that says so, not translated into a module that reads a descriptor nobody binds. *Met by the build of 2026-11-21, which refuses instead of dropping.*
 
+## ABI v2 32-slot regression and pre-staging checklist (2026-11-26)
+
+Disassembly of the shipped ABI v2 library (`RN_AIR_ABI_V2_HASH = 2b076962faca4aa681c7b6c8d81e15b2f17c9ccbb0541c589f0770645a38c3e2`, signed `022ff034d18439a86e5d4689327e7f63707151cc164f115f3234b8edf7cbdc6b`, built from `shared-rn-air2spirv-abi-v2/src/lib.rs`) revealed a silent ABI mismatch against `RedNaviMTL/rn_air.h` plus four reflection mapping bugs:
+
+1. **`RN_AIR_MAX_BINDINGS` mismatch (32 in Rust vs 64 in C).** `shared-rn-air2spirv-abi-v2/src/lib.rs` kept `const RN_AIR_MAX_BINDINGS: usize = 32` while `RedNaviMTL/rn_air.h` defines `#define RN_AIR_MAX_BINDINGS 64`. Because `rn_air_abi_version() == 2` bypasses the Mach-O UUID table in `RedNaviMTL/rn_air.c` (`translator_matches_abi`) and `rn_air_kernel_info` carries no struct size field, the mismatch went undetected at `dlopen` time. In the shipped binary, `fill_info` writes `local_size` at `+0x784`, `local_size_spec_ids` at `+0x790`, `dispatch_push_bytes = 48 (0x30)` at `+0x79c`, `set` at `+0x7a0`, and `render_target_count` at `+0x7a4` — all inside C's `bindings[32]` slot — while C reads those fields at `+0xf04`, `+0xf10`, `+0xf1c`, `+0xf20`, and `+0xf24`, seeing zeroes. As a consequence, `compute.m` passes `dispatch_push_bytes == 0` to `rn_vk_compute_create`, `rn_vk.c` skips pushing the 48-byte grid push constants on compute dispatches, and shaders with more than 32 bindings are silently truncated instead of refused.
+2. **Dropped `ThreadgroupBuffer` bindings.** `fill_info` skipped `ResourceKind::ThreadgroupBuffer` (`_ => continue`) and also skipped any resource with `descriptor == None`, so kind 7 (`RN_AIR_THREADGROUP_BUFFER`) was never emitted and dynamic `[[threadgroup(n)]]` masks were never populated.
+3. **Missing `multisampled` bit in `dim`.** `fill_info` set bit 3 (`dim |= 8`) for arrayed textures but omitted bit 4 (`dim |= 16`) for `shape.multisampled`, hiding precompiled `.metallib` multisampled textures from the plug-in.
+4. **Wrong kind for `SynthesizedReadSampler`.** `fill_info` mapped `ResourceKind::SynthesizedReadSampler` to `RN_AIR_SAMPLER` (kind 3, application-bound) instead of `RN_AIR_STATIC_SAMPLER` (kind 4), even though `metal2vulkan`'s reflection populates `static_sampler` for it.
+5. **Wrong writability/kind for `ResourceAccess::Storage`.** `fill_info` checked only `WriteOnly | ReadWrite` for `writable` and mapped all `TextureArray`s to `RN_AIR_TEXTURE`, whereas `metal2vulkan` tags writable storage images and storage texture arrays with `ResourceAccess::Storage` (leaving `writable = 0` on `StorageImage`).
+
+**Fix (to apply before staging any ABI v2 rebuild).** In the Rust C ABI shell:
+- Set `RN_AIR_MAX_BINDINGS = 64` (exact layout match with `RedNaviMTL/rn_air.h`: `sizeof(rn_air_binding) == 60`, `sizeof(rn_air_kernel_info) == 3920`, `offsetof(rn_air_kernel_info, dispatch_push_bytes) == 0xf1c`), and return an explicit error instead of silently `break`ing if a module exceeds 64 bindings.
+- Handle `ResourceKind::ThreadgroupBuffer` before the `resource.descriptor` check, emitting kind `7` (`RN_AIR_THREADGROUP_BUFFER`) with `binding = 0`, `writable = 1`, and `dim` set to the requested threadgroup byte length (`0` if default).
+- Set `slot.dim |= 16` whenever `shape.multisampled` is true.
+- Map `ResourceKind::StaticSampler | ResourceKind::SynthesizedReadSampler` to `RN_AIR_STATIC_SAMPLER` (kind `4`).
+- Map `ResourceKind::TextureArray` with `ResourceAccess::Storage` to `RN_AIR_STORAGE_IMAGE` (kind `2`), and mark `StorageImage` writable unless `ReadOnly | Sampled` (and `Buffer` writable unless `ReadOnly`).
+- Set the dylib install name to `@rpath/librn_air2spirv.dylib` (not the build machine's `target/release/deps/...` path).
+
+**Pre-staging verification checklist (every new `librn_air2spirv.dylib` build).** Never pin a new hash in `Makefile` (`RN_AIR_ABI_V2_HASH` / `RN_AIR_ABI_V2_SIGNED_HASH`) without running all four checks:
+1. `otool -L librn_air2spirv.dylib` shows `@rpath/librn_air2spirv.dylib` as the install name and no build-tree paths.
+2. `nm -gU librn_air2spirv.dylib | grep rn_air` exports `rn_air_abi_version`, `rn_air_cache_only_supported`, `rn_air_free`, `rn_air_translate_stage`, `rn_air_translate_stage_fc`, `rn_air_translate_stage_tg`, and `rn_air_translate_stage_rp`.
+3. Verify the 64-slot `rn_air_kernel_info` layout against `RedNaviMTL/rn_air.h` (for example, translate a compute kernel through `tools/air_translate_test` or check disassembly of `fill_info` and confirm `dispatch_push_bytes = 48` is written at `+0xf1c`, never `+0x79c`, and that a kernel with `[[threadgroup(0)]]` reports kind `7`).
+4. Sign with `codesign -f -s -`, update both unsigned and signed SHA-256 hashes in `Makefile`, and verify the staged bundle with `codesign --verify --deep --strict`. (`RedNaviMTL/rn_air.c` hashes the dylib bytes into `translator_stamp()`, so on-disk SPIR-V cache entries automatically invalidate on swap.)
+
+## Native metal2vulkan 0.2.0 Vulkan 1.3 / ABI v3 build (2026-11-27)
+
+- **Source and licence.** Built from `/Users/darren/rn-translators-archive/rn-air2spirv-native` (dual-licensed `GPL-2.0-or-later OR LGPL-3.0-or-later`), which vendors `metal2vulkan 0.2.0` (`m2v/`). Its AIR front end parses LLVM bitcode natively in pure Rust, so neither `libLLVM.dylib` nor external `llvm-dis` / `spirv-val` processes are needed at runtime.
+- **Pinned build (`RN_AIR_NATIVE_VK13_HASH`).** Unsigned `librn_air2spirv.dylib` SHA-256 `c5ce5026f43315fbfaf7668edbf8cf18a1eb581581b259c47e5bffc719a617db` (ad-hoc signed copy `b67a451f776a9e38291ebc77c9e49990ec718839ff2092d34a18a0c086414631`). `Makefile` copies only `librn_air2spirv.dylib` (and omits `libLLVM.dylib` and `RN_AIR_LEGACY_FILES`) when this hash is staged.
+- **ABI v3 interface (`rn_air_abi_version() == 3`).** Extends ABI v2 (`RedNaviMTL/rn_air.h` / `RedNaviMTL/rn_air.c`) with:
+  - `rn_air_set_vk_device(inst, pd, gipa)` so `vkdesc.rs` queries the physical device through the plug-in's already-open `VkInstance` and `VkPhysicalDevice` without opening a second RADV probe device that would clobber RADV's `last_dev` scanout target.
+  - `RN_AIR_UNIFORM_BUFFER = 10` for read-only bounded constant buffers (`VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER`).
+  - `required_subgroup_size` and `requires_full_subgroups` in `rn_air_kernel_info` for Vulkan 1.3 `subgroupSizeControl` / `computeFullSubgroups`.
+  - Vulkan 1.3 + extension feature probing (`vkdesc.rs` `rn_vk_enables` matching `RedNaviMTL/rn_vk.c`).
+- **RX 7600 hardware verification (2026-11-27).** Booted and verified on live AMD Radeon RX 7600 with `/Library/GPUBundles/RedNaviMTLDriver.bundle` (`WindowServer` active, zero crash reports): `scripts/rn_metal_preflight.sh` passed 34/34 tests (`1080p` offscreen compositor `488.62 fps`, mean `2.05 ms`, p95 `3.03 ms`, max `4.38 ms`, `0` invalid). External `spirv-val` validation of QuartzCore `default.metallib` via `tools/air_batch` (`--target-env vulkan1.3 --scalar-block-layout` in `tools/air_spirv_validate.c`) passed 146/146 translated functions (`41` vertex, `100` fragment, `5` kernel; `0` failed external SPIR-V validation; the remaining `15` are known unsupported `TileAttachments` / `RasterOrderGroups`).
+
 ## What LGPL-3.0 asks of a BSD-3 project (my reading, not legal advice)
 
 - Our code stays ours under BSD-3 as long as the LGPL code is a **separate work that the user can replace**: a dynamically loaded library, which is how `rn_air.h` is

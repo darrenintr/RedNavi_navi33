@@ -10,9 +10,9 @@
 #include <string.h>
 
 int main(int argc, char **argv) {
-    if (argc == 4 && !strcmp(argv[1], "--target-env")) {
-        if (strcmp(argv[2], "vulkan1.2")) return 20;
-        FILE *f = fopen(argv[3], "rb");
+    if (argc == 5 && !strcmp(argv[1], "--target-env") && !strcmp(argv[3], "--scalar-block-layout")) {
+        if (strcmp(argv[2], "vulkan1.3")) return 20;
+        FILE *f = fopen(argv[4], "rb");
         if (!f) return 21;
         uint32_t magic = 0;
         const int ok = fread(&magic, sizeof(magic), 1, f) == 1;

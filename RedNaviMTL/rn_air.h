@@ -39,7 +39,7 @@ typedef struct {
     uint32_t min_filter, mag_filter, mip_filter, address[3], pixel_coords, border;
     float lod_min, lod_max;
 } rn_air_binding;
-enum { RN_AIR_BUFFER = 0, RN_AIR_TEXTURE = 1, RN_AIR_STORAGE_IMAGE = 2, RN_AIR_SAMPLER = 3, RN_AIR_STATIC_SAMPLER = 4, RN_AIR_NULL_TEXTURE = 5, RN_AIR_COLOR_INPUT = 6, RN_AIR_THREADGROUP_BUFFER = 7 };   // 5: a texture the translator adds where the real one is absent in this variant: the plug-in binds a 1 x 1 texture; 6: a [[color(n)]] framebuffer-fetch input (metal_index n): an input attachment of the fragment stage, descriptor set 3, the plug-in binds render target n; 7: a [[threadgroup(n)]] buffer (metal_index n, no descriptor, dim is the byte length built for or 0 if default)
+enum { RN_AIR_BUFFER = 0, RN_AIR_TEXTURE = 1, RN_AIR_STORAGE_IMAGE = 2, RN_AIR_SAMPLER = 3, RN_AIR_STATIC_SAMPLER = 4, RN_AIR_NULL_TEXTURE = 5, RN_AIR_COLOR_INPUT = 6, RN_AIR_THREADGROUP_BUFFER = 7, RN_AIR_UNIFORM_BUFFER = 10 };   // 5: placeholder 1x1 texture; 6: [[color(n)]] framebuffer-fetch input (set 3); 7: [[threadgroup(n)]] buffer (no descriptor); 10: read-only bounded constant uniform buffer (VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
 
 typedef struct {
     uint32_t binding_count;
@@ -52,6 +52,9 @@ typedef struct {
     uint32_t render_target_count;      // fragment: the colour attachments it writes (locations)
     uint32_t render_target_locations[8];
     uint32_t uses_vertex_index, uses_instance_index;   // vertex
+    // Vulkan 1.3 subgroup size control (ABI v3+; zero when loaded translator is ABI v2 or older).
+    uint32_t required_subgroup_size;   // 0: driver default, 32: Wave32, 64: Wave64
+    uint32_t requires_full_subgroups;  // 1: VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT
 } rn_air_kernel_info;
 enum { RN_AIR_KERNEL = 0, RN_AIR_VERTEX = 1, RN_AIR_FRAGMENT = 2 };
 
@@ -103,6 +106,8 @@ typedef struct {
 int rn_air_translate_stage_rp(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs, const rn_air_render_state *rs, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen);
 // Returns 1 if the loaded translator exports rn_air_translate_render_pair (the native translator).
 int rn_air_has_render_pair(const char *dir);
+// Returns 1 if the loaded translator exports rn_air_translate_stage_rp (render pipeline state lowering).
+int rn_air_has_render_state(const char *dir);
 // Translates a vertex and fragment function of one render pipeline together so their cross-stage varyings match by exact VaryingKey, absent fragment inputs lower
 // to zero, and each stage keeps its own descriptor set (vertex 0, fragment 1, input attachments 3).
 int rn_air_translate_render_pair(const char *dir,

@@ -706,21 +706,31 @@ static void test_render_fixes(void) {
     const VkComponentMapping r8Mapped = image_view_components(RN_VK_R8, r8Swz, 1);
     assert(r8Mapped.r == VK_COMPONENT_SWIZZLE_ONE && r8Mapped.a == VK_COMPONENT_SWIZZLE_R);
 
-    // 2. Sampler NotMipmapped forces LOD 0; compareFunction, anisotropy, and mirrorClampToEdge map properly.
-    rn_vk mockSamplerVk = {.maxAnisotropy = 16.0f, .mirrorClampToEdge = VK_TRUE};
+    // 2. Sampler NotMipmapped forces LOD 0; compareFunction, anisotropy, mirrorClampToEdge, and reductionMode map properly.
+    rn_vk mockSamplerVk = {.maxAnisotropy = 16.0f, .mirrorClampToEdge = VK_TRUE, .samplerFilterMinmax = VK_TRUE};
     rn_vk_sampler_desc sd = {.min_filter = 1, .mag_filter = 1, .mip_filter = 0, .address = {5, 1, 2},
                              .lod_min = 0.0f, .lod_max = 1000.0f, .compare_enable = 1,
-                             .compare_op = VK_COMPARE_OP_LESS_OR_EQUAL, .max_anisotropy = 8.0f};
-    const VkSamplerCreateInfo si = sampler_info(&mockSamplerVk, &sd);
+                             .compare_op = VK_COMPARE_OP_LESS_OR_EQUAL, .max_anisotropy = 8.0f,
+                             .reduction_mode = 1};
+    VkSamplerReductionModeCreateInfo red = {0};
+    const VkSamplerCreateInfo si = sampler_info(&mockSamplerVk, &sd, &red);
     assert(si.minLod == 0.0f && si.maxLod == 0.0f && si.compareEnable == VK_TRUE &&
            si.compareOp == VK_COMPARE_OP_LESS_OR_EQUAL && si.anisotropyEnable == VK_TRUE &&
-           si.maxAnisotropy == 8.0f && si.addressModeU == VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE);
+           si.maxAnisotropy == 8.0f && si.addressModeU == VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE &&
+           si.pNext == NULL);
+    sd.compare_enable = 0;
     sd.mip_filter = 2;
     sd.max_anisotropy = 32.0f;
-    const VkSamplerCreateInfo siMip = sampler_info(&mockSamplerVk, &sd);
-    assert(siMip.maxLod == 1000.0f && siMip.maxAnisotropy == 16.0f);
-    const VkSamplerCreateInfo siNoFeat = sampler_info(NULL, &sd);
-    assert(siNoFeat.anisotropyEnable == VK_FALSE && siNoFeat.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    const VkSamplerCreateInfo siMin = sampler_info(&mockSamplerVk, &sd, &red);
+    assert(siMin.maxLod == 1000.0f && siMin.maxAnisotropy == 16.0f &&
+           siMin.pNext == &red && red.reductionMode == VK_SAMPLER_REDUCTION_MODE_MIN);
+    sd.reduction_mode = 2;
+    const VkSamplerCreateInfo siMip = sampler_info(&mockSamplerVk, &sd, &red);
+    assert(siMip.maxLod == 1000.0f && siMip.maxAnisotropy == 16.0f &&
+           siMip.pNext == &red && red.reductionMode == VK_SAMPLER_REDUCTION_MODE_MAX);
+    const VkSamplerCreateInfo siNoFeat = sampler_info(NULL, &sd, &red);
+    assert(siNoFeat.anisotropyEnable == VK_FALSE && siNoFeat.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE &&
+           siNoFeat.pNext == NULL);
 
     // 3. Integer clear color conversion.
     VkClearColorValue cc;
@@ -1345,6 +1355,159 @@ static void test_tier1_vk_features(void) {
     pthread_mutex_destroy(&svk.submitLock);
 }
 
+static struct {
+    unsigned dynCalls;
+    VkDynamicState lastDynStates[24];
+    uint32_t lastDynCount;
+    VkBool32 lastPrimRestart;
+    VkPrimitiveTopology topo[4];
+    VkBool32 primRestart[4];
+    VkCullModeFlags cull[4];
+    VkFrontFace face[4];
+    VkBool32 depthTest[4], depthWrite[4], stencilTest[4];
+    VkCompareOp depthCmp[4];
+    uint32_t stencilCmpMask[4], stencilWriteMask[4];
+    unsigned drawIdx;
+} dynMock;
+
+static VkResult dyn_create_gp(VkDevice d, VkPipelineCache c, uint32_t n, const VkGraphicsPipelineCreateInfo *info, const VkAllocationCallbacks *a, VkPipeline *o) {
+    (void)d; (void)c; (void)n; (void)a;
+    dynMock.lastPrimRestart = info->pInputAssemblyState->primitiveRestartEnable;
+    dynMock.lastDynCount = info->pDynamicState ? info->pDynamicState->dynamicStateCount : 0;
+    for (uint32_t i = 0; i < dynMock.lastDynCount && i < 24; i++)
+        dynMock.lastDynStates[i] = info->pDynamicState->pDynamicStates[i];
+    *o = (VkPipeline)(uintptr_t)42;
+    return VK_SUCCESS;
+}
+static void dyn_set_cull(VkCommandBuffer cb, VkCullModeFlags m) { (void)cb; if (dynMock.drawIdx < 4) dynMock.cull[dynMock.drawIdx] = m; dynMock.dynCalls++; }
+static void dyn_set_face(VkCommandBuffer cb, VkFrontFace f) { (void)cb; if (dynMock.drawIdx < 4) dynMock.face[dynMock.drawIdx] = f; dynMock.dynCalls++; }
+static void dyn_set_topo(VkCommandBuffer cb, VkPrimitiveTopology t) { (void)cb; if (dynMock.drawIdx < 4) dynMock.topo[dynMock.drawIdx] = t; dynMock.dynCalls++; }
+static void dyn_set_restart(VkCommandBuffer cb, VkBool32 e) { (void)cb; if (dynMock.drawIdx < 4) dynMock.primRestart[dynMock.drawIdx] = e; dynMock.dynCalls++; }
+static void dyn_set_dtest(VkCommandBuffer cb, VkBool32 e) { (void)cb; if (dynMock.drawIdx < 4) dynMock.depthTest[dynMock.drawIdx] = e; dynMock.dynCalls++; }
+static void dyn_set_dwrite(VkCommandBuffer cb, VkBool32 e) { (void)cb; if (dynMock.drawIdx < 4) dynMock.depthWrite[dynMock.drawIdx] = e; dynMock.dynCalls++; }
+static void dyn_set_dcmp(VkCommandBuffer cb, VkCompareOp op) { (void)cb; if (dynMock.drawIdx < 4) dynMock.depthCmp[dynMock.drawIdx] = op; dynMock.dynCalls++; }
+static void dyn_set_stest(VkCommandBuffer cb, VkBool32 e) { (void)cb; if (dynMock.drawIdx < 4) dynMock.stencilTest[dynMock.drawIdx] = e; dynMock.dynCalls++; }
+static void dyn_set_sop(VkCommandBuffer cb, VkStencilFaceFlags f, VkStencilOp fa, VkStencilOp p, VkStencilOp df, VkCompareOp op) {
+    (void)cb; (void)f; (void)fa; (void)p; (void)df; (void)op; dynMock.dynCalls++;
+}
+static void dyn_set_scm(VkCommandBuffer cb, VkStencilFaceFlags f, uint32_t m) {
+    (void)cb; if ((f & VK_STENCIL_FACE_FRONT_BIT) && dynMock.drawIdx < 4) dynMock.stencilCmpMask[dynMock.drawIdx] = m; dynMock.dynCalls++;
+}
+static void dyn_set_swm(VkCommandBuffer cb, VkStencilFaceFlags f, uint32_t m) {
+    (void)cb; if ((f & VK_STENCIL_FACE_FRONT_BIT) && dynMock.drawIdx < 4) dynMock.stencilWriteMask[dynMock.drawIdx] = m; dynMock.dynCalls++;
+}
+static void dyn_draw(VkCommandBuffer cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
+    (void)cb; (void)vc; (void)ic; (void)fv; (void)fi; dynMock.drawIdx++;
+}
+static int dyn_has_state(VkDynamicState s) {
+    for (uint32_t i = 0; i < dynMock.lastDynCount; i++) if (dynMock.lastDynStates[i] == s) return 1;
+    return 0;
+}
+
+static void test_dynamic_render_state_and_pipecache(void) {
+    memset(&dynMock, 0, sizeof(dynMock));
+    rn_vk dvk;
+    init_slab_mock_vk(&dvk);
+    dvk.eds = 1;
+    dvk.eds2 = 1;
+    dvk.dynamicRenderState = 1;
+    dvk.dynamicPrimRestart = 1;
+    dvk.CreateShaderModule = t1_create_shader; dvk.DestroyShaderModule = t1_destroy_shader;
+    dvk.CreateDescriptorSetLayout = t1_create_dsl; dvk.DestroyDescriptorSetLayout = t1_destroy_dsl;
+    dvk.CreatePipelineLayout = t1_create_pl; dvk.DestroyPipelineLayout = t1_destroy_pl;
+    dvk.CreateRenderPass = t1_create_rp; dvk.DestroyRenderPass = t1_destroy_rp;
+    dvk.CreateGraphicsPipelines = dyn_create_gp; dvk.DestroyPipeline = t1_destroy_pipe;
+    dvk.CreateFramebuffer = t1_create_fb; dvk.DestroyFramebuffer = t1_destroy_fb;
+    dvk.CreateDescriptorPool = t1_create_dp; dvk.DestroyDescriptorPool = t1_destroy_dp;
+    dvk.ResetDescriptorPool = t1_reset_dp; dvk.AllocateDescriptorSets = t1_alloc_ds;
+    dvk.CmdBeginRenderPass = t1_noop_begin_rp; dvk.CmdEndRenderPass = t1_noop_end_rp;
+    dvk.CmdBindPipeline = t1_noop_bind_pipe; dvk.CmdBindDescriptorSets = t1_noop_bind_ds;
+    dvk.CmdSetViewport = t1_noop_vp; dvk.CmdSetScissor = t1_noop_sc;
+    dvk.CmdSetBlendConstants = t1_noop_bc; dvk.CmdSetStencilReference = t1_noop_sr;
+    dvk.CmdSetDepthBias = t1_noop_db; dvk.CmdDraw = dyn_draw;
+    dvk.CmdSetCullModeEXT = dyn_set_cull;
+    dvk.CmdSetFrontFaceEXT = dyn_set_face;
+    dvk.CmdSetPrimitiveTopologyEXT = dyn_set_topo;
+    dvk.CmdSetPrimitiveRestartEnableEXT = dyn_set_restart;
+    dvk.CmdSetDepthTestEnableEXT = dyn_set_dtest;
+    dvk.CmdSetDepthWriteEnableEXT = dyn_set_dwrite;
+    dvk.CmdSetDepthCompareOpEXT = dyn_set_dcmp;
+    dvk.CmdSetStencilTestEnableEXT = dyn_set_stest;
+    dvk.CmdSetStencilOpEXT = dyn_set_sop;
+    dvk.CmdSetStencilCompareMask = dyn_set_scm;
+    dvk.CmdSetStencilWriteMask = dyn_set_swm;
+    assert(rn_vk_supports_dynamic_render_state(&dvk));
+    assert(rn_vk_supports_dynamic_prim_restart(&dvk));
+
+    const uint32_t dummySpv[5] = {0x07230203u, 0x00010000u, 0, 1, 0};
+    rn_vk_render_desc rdesc = {
+        .vs = dummySpv, .vs_bytes = sizeof(dummySpv), .fs = dummySpv, .fs_bytes = sizeof(dummySpv),
+        .ntargets = 1, .target_formats = {RN_VK_RGBA8}, .topology = 3, .samples = 1,
+        .depth_stencil_format = RN_VK_DEPTH32_STENCIL8, .dynamic_state = 1,
+        .blend = {[0] = {.enabled = 0, .src_rgb = 1, .src_a = 1, .write_mask = 15}},
+    };
+    rn_vk_render *rp = rn_vk_render_create(&dvk, &rdesc);
+    assert(rp && rp->dynamicState && rp->dynamicPrimRestart);
+    assert(dynMock.lastPrimRestart == VK_FALSE);
+    assert(dyn_has_state(VK_DYNAMIC_STATE_CULL_MODE_EXT));
+    assert(dyn_has_state(VK_DYNAMIC_STATE_FRONT_FACE_EXT));
+    assert(dyn_has_state(VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY_EXT));
+    assert(dyn_has_state(VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE_EXT));
+    assert(dyn_has_state(VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT));
+    assert(dyn_has_state(VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT));
+    assert(dyn_has_state(VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT));
+    assert(dyn_has_state(VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE_EXT));
+    assert(dyn_has_state(VK_DYNAMIC_STATE_STENCIL_OP_EXT));
+    assert(dyn_has_state(VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK));
+    assert(dyn_has_state(VK_DYNAMIC_STATE_STENCIL_WRITE_MASK));
+
+    rn_vk_image c0 = {.img = (VkImage)(uintptr_t)21, .view = (VkImageView)(uintptr_t)121, .format = RN_VK_RGBA8,
+        .fmt = VK_FORMAT_R8G8B8A8_UNORM, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .w = 16, .h = 16, .d = 1, .levels = 1, .layers = 1, .texel = 4, .samples = VK_SAMPLE_COUNT_1_BIT, .color = 1, .initialized = 1};
+    rn_vk_image ds0 = {.img = (VkImage)(uintptr_t)22, .view = (VkImageView)(uintptr_t)122, .format = RN_VK_DEPTH32_STENCIL8,
+        .fmt = VK_FORMAT_D32_SFLOAT_S8_UINT, .aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, .w = 16, .h = 16, .d = 1, .levels = 1, .layers = 1, .texel = 8, .samples = VK_SAMPLE_COUNT_1_BIT, .initialized = 1};
+    const rn_vk_target tg = {.image = &c0};
+    const rn_vk_depth_target dt = {.image = &ds0};
+    const rn_vk_draw draws[2] = {
+        {
+            .pipe = rp, .vertex_count = 4, .instance_count = 1, .has_dyn_state = 1,
+            .dyn_topology = 4, .dyn_cull_mode = 2, .dyn_front_cw = 0,
+            .dyn_depth = {.depth_compare = VK_COMPARE_OP_LESS, .depth_write = 1, .stencil_test = 1,
+                          .front = {.compare = VK_COMPARE_OP_EQUAL, .read_mask = 0x55, .write_mask = 0xaa}},
+        },
+        {
+            .pipe = rp, .vertex_count = 3, .instance_count = 1, .has_dyn_state = 1,
+            .dyn_topology = 3, .dyn_cull_mode = 1, .dyn_front_cw = 1,
+            .dyn_depth = {.depth_compare = VK_COMPARE_OP_ALWAYS, .depth_write = 0, .stencil_test = 0,
+                          .front = {.compare = VK_COMPARE_OP_ALWAYS, .read_mask = 0xff, .write_mask = 0x00}},
+        },
+    };
+    rn_vk_render_batch *batch = rn_vk_render_batch_begin(&dvk);
+    assert(batch && rn_vk_render_pass_attachments(batch, &tg, 1, &dt, draws, 2) == 0);
+    assert(dynMock.drawIdx == 2);
+    assert(dynMock.topo[0] == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP && dynMock.primRestart[0] == VK_TRUE);
+    assert(dynMock.cull[0] == VK_CULL_MODE_BACK_BIT && dynMock.face[0] == VK_FRONT_FACE_COUNTER_CLOCKWISE);
+    assert(dynMock.depthTest[0] == VK_TRUE && dynMock.depthWrite[0] == VK_TRUE && dynMock.depthCmp[0] == VK_COMPARE_OP_LESS);
+    assert(dynMock.stencilTest[0] == VK_TRUE && dynMock.stencilCmpMask[0] == 0x55 && dynMock.stencilWriteMask[0] == 0xaa);
+    assert(dynMock.topo[1] == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && dynMock.primRestart[1] == VK_FALSE);
+    assert(dynMock.cull[1] == VK_CULL_MODE_FRONT_BIT && dynMock.face[1] == VK_FRONT_FACE_CLOCKWISE);
+    assert(dynMock.depthTest[1] == VK_TRUE && dynMock.depthWrite[1] == VK_FALSE && dynMock.depthCmp[1] == VK_COMPARE_OP_ALWAYS);
+    assert(dynMock.stencilTest[1] == VK_FALSE && dynMock.stencilCmpMask[1] == 0xff && dynMock.stencilWriteMask[1] == 0x00);
+    rn_vk_render_batch_abort(batch);
+    rn_vk_render_destroy(&dvk, rp);
+
+    // Per-app pipeline cache path contains sanitized progname and distinct legacy fallback.
+    char ppath[1024], lpath[1024];
+    pipecache_paths(ppath, sizeof(ppath), lpath, sizeof(lpath));
+    assert(strstr(ppath, "rednavi-pipecache-") != NULL && strstr(ppath, ".bin") != NULL);
+    assert(strstr(ppath, "metal_pipeline_test") != NULL);
+    assert(strcmp(ppath, lpath) != 0);
+
+    pthread_mutex_destroy(&dvk.slabLock);
+    pthread_mutex_destroy(&dvk.retireLock);
+    pthread_mutex_destroy(&dvk.renderPoolLock);
+    pthread_mutex_destroy(&dvk.submitLock);
+}
+
 int main(void) {
     alarm(15); // a missing wakeup must fail the test in CI
     rn_vk vk = {.QueueSubmit = submit, .WaitForFences = wait_fence,
@@ -1395,6 +1558,7 @@ int main(void) {
     test_host_writeback();
     test_profile_deadline();
     test_tier1_vk_features();
+    test_dynamic_render_state_and_pipecache();
     pthread_mutex_destroy(&vk.retireLock);
     pthread_mutex_destroy(&vk.renderPoolLock);
     pthread_mutex_destroy(&vk.submitLock);

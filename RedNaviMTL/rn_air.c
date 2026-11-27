@@ -51,12 +51,29 @@ static void *g_vk_inst, *g_vk_pd, *g_vk_gipa;
 static free_fn g_free;
 static char g_ll_dir[1200];
 static int g_native_translator;
+static int g_native_abi_version;
 
 static int tools_ok(const char *dir);
 static const char *cache_dir(void);
+static void resolve_cache_dirs(const char **out_write, const char **out_read);
+
+static int g_caller_cache_only;
+static pthread_once_t g_env_once = PTHREAD_ONCE_INIT;
+static void capture_caller_env(void) {
+    g_caller_cache_only = getenv("RN_AIR_CACHE_ONLY") != NULL;
+}
 
 static int cache_only_process(void) {
-    return !strcmp(getprogname(), "WindowServer") || getenv("RN_AIR_CACHE_ONLY") != NULL;
+    pthread_once(&g_env_once, capture_caller_env);
+    return !strcmp(getprogname(), "WindowServer") || g_caller_cache_only;
+}
+
+// Native in-process translation needs no child exec or pre-generated .ll text, so WindowServer
+// can persist its own translated SPIR-V unless the caller explicitly asked for RN_AIR_CACHE_ONLY.
+static int allow_disk_write(void) {
+    pthread_once(&g_env_once, capture_caller_env);
+    if (getenv("RN_AIR_NO_CACHE") || g_caller_cache_only) return 0;
+    return g_native_translator || strcmp(getprogname(), "WindowServer") != 0;
 }
 
 // The directory the translator is loaded from: the one RN_AIR_TRANSLATOR_DIR names, or the one the plug-in keeps its libraries in. Another build of the translator can be put in
@@ -74,9 +91,17 @@ static const char *air_dir(const char *dir) {
 // old bundle or a directory override fails before any call.
 static int translator_matches_abi(void *lib, void *translate) {
     g_native_translator = 0;
+    g_native_abi_version = 0;
     typedef int (*abi_fn)(void);
     abi_fn abi = (abi_fn)dlsym(lib, "rn_air_abi_version");
-    if (abi && abi() == 2) { g_native_translator = 1; return 1; }
+    if (abi) {
+        const int v = abi();
+        if (v == 2 || v == 3) {
+            g_native_translator = 1;
+            g_native_abi_version = v;
+            return 1;
+        }
+    }
     static const uint8_t uuids[][16] = {
         {0xe0, 0x68, 0xf0, 0xce, 0x3e, 0x5e, 0x36, 0x93, 0xa6, 0x59, 0x07, 0x97, 0xbc, 0x1a, 0x64, 0xef},
         {0xec, 0xd8, 0x22, 0xda, 0x40, 0x2c, 0x3c, 0x8c, 0x9a, 0x51, 0x35, 0x6f, 0x49, 0x74, 0x68, 0xea},
@@ -124,12 +149,12 @@ static int load_translator(const char *dir, char *err, size_t errlen) {
         return 1;
     }
     if (cache_only) {
-        if (!dlsym(lib, "rn_air_cache_only_supported")) {
+        if (!g_native_translator && !dlsym(lib, "rn_air_cache_only_supported")) {
             snprintf(err, errlen, "the AIR translator does not support cached-text-only input");
             dlclose(lib);
             return 1;
         }
-        setenv("RN_AIR_CACHE_ONLY", "1", 1);
+        if (!g_native_translator) setenv("RN_AIR_CACHE_ONLY", "1", 1);
         setenv("METAL2VULKAN_NO_VALIDATE", "1", 1);
     } else if (!g_native_translator) {
         // Only the upstream translator runs llvm-dis and spirv-val; the native one parses the bitcode itself.
@@ -146,8 +171,10 @@ static int load_translator(const char *dir, char *err, size_t errlen) {
     // Set translator options before publishing the entry points to other
     // threads. Every translation uses ordinary stage-local descriptors.
     setenv("NVMTL_NO_BINDLESS_ALL", "1", 1);
-    if (cache_only) {
-        const char *cdir = cache_dir();
+    if (cache_only && !g_native_translator) {
+        const char *wdir = NULL, *rdir = NULL;
+        resolve_cache_dirs(&wdir, &rdir);
+        const char *cdir = rdir ? rdir : wdir;
         if (cdir && !getenv("RN_AIR_LL_DIR")) {
             char ll_dir[1200];
             snprintf(ll_dir, sizeof(ll_dir), "%s/" RN_AIR_LL_SUBDIR, cdir);
@@ -233,41 +260,70 @@ static void log_compositor_specialization(const char *entry, const rn_air_const 
 #define RN_CACHE_MAGIC 0x31434e52u            // "RNC1"
 typedef struct { uint32_t magic; uint32_t info_size; uint64_t spirv_bytes; uint64_t key; } rn_cache_head;
 
-// The shared cache of the translations. The window server is the process that needs it the most, and it runs as _windowserver: its home is /var/empty, which it cannot write, and its
-// sandbox lets it exec only loginwindow and LockScreen, so the upstream translator could never run llvm-dis there. The native translator parses the bitcode itself, but the prepared-text
-// gate still applies: WindowServer only runs the specializations another process translated and cached. The translations are therefore made by another process and read from here.
-static const char *cache_dir(void) {
-    static char dir[1024];
+// Two-tier SPIR-V disk cache:
+// - write_dir: writable private or shared cache directory where newly translated SPIR-V is stored
+//   (including WindowServer under the native in-process translator, via /private/var/tmp/rednavi-air-cache-<euid>
+//   which survives reboots and is owned exclusively by geteuid()).
+// - read_dir: optional read-only fallback (/Users/Shared/rednavi-air-cache) when write_dir is a
+//   per-user or daemon-private directory, so prewarmed translations remain visible.
+static int ensure_private_cache_dir(const char *path) {
+    struct stat st;
+    if (mkdir(path, 0700) && errno != EEXIST) return 0;
+    return lstat(path, &st) == 0 && S_ISDIR(st.st_mode) &&
+           st.st_uid == geteuid() && !(st.st_mode & 022) && access(path, W_OK) == 0;
+}
+
+static void resolve_cache_dirs(const char **out_write, const char **out_read) {
+    static char write_dir[1024];
+    static char read_dir[1024];
     static int state;                              // 0 not tried, 1 usable, -1 not
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&mu);
     if (!state) {
         state = -1;
+        write_dir[0] = '\0';
+        read_dir[0] = '\0';
         if (!getenv("RN_AIR_NO_CACHE")) {
             const char *named = getenv("RN_AIR_CACHE_DIR");
             struct stat st;
             if (named && *named) {                  // the directory the caller names
-                snprintf(dir, sizeof(dir), "%s", named);
-                mkdir(dir, 0755);
-                if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode) && !(st.st_mode & 022)) state = 1;
+                snprintf(write_dir, sizeof(write_dir), "%s", named);
+                mkdir(write_dir, 0755);
+                if (stat(write_dir, &st) == 0 && S_ISDIR(st.st_mode) && !(st.st_mode & 022)) state = 1;
+                else write_dir[0] = '\0';
             } else {
-                snprintf(dir, sizeof(dir), "%s", RN_AIR_SHARED_CACHE);
-                if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode) && !(st.st_mode & 022) &&
-                    (cache_only_process() || access(dir, W_OK) == 0)) state = 1;
-                else {                              // the user's own cache directory
-                    char base[900];
-                    if (confstr(_CS_DARWIN_USER_CACHE_DIR, base, sizeof(base))) {
-                        snprintf(dir, sizeof(dir), "%sorg.rednavi.metal", base);
-                        mkdir(dir, 0700);
-                        if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 022)) state = 1;
+                const int shared_safe = stat(RN_AIR_SHARED_CACHE, &st) == 0 && S_ISDIR(st.st_mode) && !(st.st_mode & 022);
+                if (shared_safe && access(RN_AIR_SHARED_CACHE, W_OK) == 0) {
+                    snprintf(write_dir, sizeof(write_dir), "%s", RN_AIR_SHARED_CACHE);
+                    state = 1;
+                } else {
+                    if (shared_safe && access(RN_AIR_SHARED_CACHE, R_OK) == 0)
+                        snprintf(read_dir, sizeof(read_dir), "%s", RN_AIR_SHARED_CACHE);
+                    char base[900], cand[1024];
+                    if (confstr(_CS_DARWIN_USER_CACHE_DIR, base, sizeof(base)) && base[0] &&
+                        snprintf(cand, sizeof(cand), "%sorg.rednavi.metal", base) < (int)sizeof(cand) &&
+                        ensure_private_cache_dir(cand)) {
+                        strlcpy(write_dir, cand, sizeof(write_dir));
+                    } else if (snprintf(cand, sizeof(cand), "/private/var/tmp/rednavi-air-cache-%d", (int)geteuid()) < (int)sizeof(cand) &&
+                               ensure_private_cache_dir(cand)) {
+                        strlcpy(write_dir, cand, sizeof(write_dir));
                     }
+                    if (write_dir[0] || read_dir[0]) state = 1;
                 }
             }
         }
     }
-    const int ok = state > 0;
+    const char *w = (state > 0 && write_dir[0]) ? write_dir : NULL;
+    const char *r = (state > 0 && read_dir[0]) ? read_dir : NULL;
     pthread_mutex_unlock(&mu);
-    return ok ? dir : NULL;
+    if (out_write) *out_write = w;
+    if (out_read) *out_read = r;
+}
+
+static const char *cache_dir(void) {
+    const char *w = NULL, *r = NULL;
+    resolve_cache_dirs(&w, &r);
+    return w ? w : r;
 }
 
 // The libraries the compositor of the window server asks for. Their functions must be in the cache of texts, or the window server gets no device at all: a device whose every
@@ -281,7 +337,9 @@ static const char *const RN_AIR_NEEDED[] = {
 // Whether the shared cache holds the texts of the libraries the compositor asks for: the marker is written by the tools that made them (tools/air_prewarm.c, tools/air_ll_cache.c),
 // one line per library and per kind of cache. A process that cannot translate anything itself (the window server cannot run llvm-dis) may use the cache, but only when it holds them all.
 static int cache_ready(void) {
-    const char *cdir = cache_dir();
+    const char *wdir = NULL, *rdir = NULL;
+    resolve_cache_dirs(&wdir, &rdir);
+    const char *cdir = rdir ? rdir : wdir;
     if (!cdir) return 0;
     char path[1200];
     snprintf(path, sizeof(path), "%s/ready", cdir);
@@ -318,13 +376,38 @@ static int prepared_text_matches(const char *entry, const void *bitcode, size_t 
 static uint64_t lib_stamp;
 static pthread_mutex_t g_stamp_mu = PTHREAD_MUTEX_INITIALIZER;
 
-// The stamp of the translator library: the hash of its bytes. The time of the file is not enough: copying the same library into the bundle again changes the time and with it
-// every key of the cache, and then the window server misses every translation and has to make them itself, which it cannot (see the text cache below).
+// The stamp of the translator library: prefer its Mach-O LC_UUID so ad-hoc codesigning or copying
+// the same build into the bundle does not invalidate the entire SPIR-V disk cache. Fall back to
+// hashing the file bytes if no LC_UUID load command is present.
 static uint64_t translator_stamp(const char *dir) {
     char path[1100];
     snprintf(path, sizeof(path), "%s/librn_air2spirv.dylib", air_dir(dir));
     FILE *f = fopen(path, "rb");
     if (!f) return 1;
+    struct mach_header_64 hdr;
+    if (fread(&hdr, 1, sizeof(hdr), f) == sizeof(hdr) && hdr.magic == MH_MAGIC_64 &&
+        hdr.sizeofcmds > 0 && hdr.sizeofcmds <= (1u << 20)) {
+        unsigned char *cmds = malloc(hdr.sizeofcmds);
+        if (cmds && fread(cmds, 1, hdr.sizeofcmds, f) == hdr.sizeofcmds) {
+            size_t off = 0;
+            for (uint32_t i = 0; i < hdr.ncmds && off + sizeof(struct load_command) <= hdr.sizeofcmds; i++) {
+                const struct load_command *lc = (const struct load_command *)(cmds + off);
+                if (lc->cmdsize < sizeof(struct load_command) || lc->cmdsize > hdr.sizeofcmds - off) break;
+                if (lc->cmd == LC_UUID && lc->cmdsize == sizeof(struct uuid_command)) {
+                    const struct uuid_command *uc = (const struct uuid_command *)lc;
+                    static const uint32_t tag = 0x55554944u; // "UUID"
+                    uint64_t h = rn_air_hash(RN_AIR_HASH_SEED, &tag, sizeof(tag));
+                    h = rn_air_hash(h, uc->uuid, sizeof(uc->uuid));
+                    free(cmds);
+                    fclose(f);
+                    return h ? h : 1;
+                }
+                off += lc->cmdsize;
+            }
+        }
+        free(cmds);
+    }
+    fseek(f, 0, SEEK_SET);
     uint64_t h = RN_AIR_HASH_SEED;
     uint8_t buf[65536];
     size_t n;
@@ -398,10 +481,9 @@ static int forget(void *p) {
     return found;
 }
 
-// WindowServer can read the shared cache but cannot add new specializations
-// to it. Keep a bounded cache of successful translations in the process.
-#define RN_MEMORY_CACHE_SLOTS 128
-#define RN_MEMORY_CACHE_BYTES (16u << 20)
+// Keep a generous bounded in-process cache of successful translations (512 render pairs).
+#define RN_MEMORY_CACHE_SLOTS 1024
+#define RN_MEMORY_CACHE_BYTES (128u << 20)
 typedef struct {
     uint64_t key, last;
     size_t bytes;
@@ -592,6 +674,45 @@ int rn_air_translate_stage(const char *dir, int stage, const void *bitcode, size
     return rn_air_translate_stage_fc(dir, stage, bitcode, bytes, entry, NULL, 0, info, spirv, spirv_bytes, err, errlen);
 }
 
+// One translator call for a stage: the render state, the threadgroup sizes and the function constants pick the entry point.
+static int translate_once(unsigned stage, const void *bitcode, size_t bytes, const char *entry,
+                          const rn_air_const *consts, unsigned nconsts,
+                          const rn_air_tg *tgs, unsigned ntgs, const rn_air_render_state *rs,
+                          rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
+    if (info && g_native_abi_version < 3) {
+        info->required_subgroup_size = 0;
+        info->requires_full_subgroups = 0;
+    }
+    return rs ? g_translate_rp(stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, rs, info, spirv, spirv_bytes, err, errlen)
+              : ntgs ? g_translate_tg(stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, info, spirv, spirv_bytes, err, errlen)
+              : nconsts ? g_translate_fc(stage, bitcode, bytes, entry, consts, nconsts, info, spirv, spirv_bytes, err, errlen)
+                        : g_translate(stage, bitcode, bytes, entry, info, spirv, spirv_bytes, err, errlen);
+}
+
+// The name a "no function constant named X" error is about, or NULL when err does not say that.
+static const char *fc_error_name(const char *err, char *out, size_t cap) {
+    const char *p = err ? strstr(err, "no function constant named ") : NULL;
+    if (!p) return NULL;
+    p += strlen("no function constant named ");
+    size_t n = 0;
+    while (p[n] && p[n] != ' ' && n + 1 < cap) { out[n] = p[n]; n++; }
+    out[n] = '\0';
+    return n ? out : NULL;
+}
+
+// The Itanium spelling _Z<len><name> of the constant, when the "(the module declares ...)" part of the error lists it.
+static int fc_mangled_spelling(const char *err, const char *name, char *out, size_t cap) {
+    const char *d = strstr(err, "(the module declares");
+    if (!d) return 0;
+    const int n = snprintf(out, cap, "_Z%zu%s", strlen(name), name);
+    if (n <= 0 || (size_t)n >= cap) return 0;
+    const char *hit = strstr(d, out);
+    if (!hit || (hit > d && (hit[-1] == '_' || (hit[-1] >= '0' && hit[-1] <= '9') ||
+                              (hit[-1] >= 'A' && hit[-1] <= 'Z') || (hit[-1] >= 'a' && hit[-1] <= 'z')))) return 0;
+    const char after = hit[n];
+    return !(after == '_' || (after >= '0' && after <= '9') || (after >= 'A' && after <= 'Z') || (after >= 'a' && after <= 'z'));
+}
+
 static int translate_stage_tg(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs, const rn_air_render_state *rs, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen, int offline_staging) {
     if (load(dir, err, errlen)) return 1;
     if (nconsts && !g_translate_fc) { snprintf(err, errlen, "the AIR translator library has no rn_air_translate_stage_fc (function constants)"); return 1; }
@@ -601,13 +722,15 @@ static int translate_stage_tg(const char *dir, int stage, const void *bitcode, s
     // The constants are recorded before the cache is looked at: a specialization that comes from the cache is
     // a specialization that is used, and the ones the cache was filled with are the ones that matter.
     log_compositor_specialization(entry, consts, nconsts);
-    const char *cdir = cache_dir();
+    const char *wdir = NULL, *rdir = NULL;
+    resolve_cache_dirs(&wdir, &rdir);
     const int use_memory_cache = !getenv("RN_AIR_NO_CACHE") && !getenv("RN_AIR_NO_MEMORY_CACHE");
     uint64_t key = 0;
-    if (use_memory_cache || cdir) {
+    if (use_memory_cache || wdir || rdir) {
         key = cache_key(dir, stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, rs);
         if (use_memory_cache && memory_cache_load(key, info, spirv, spirv_bytes)) return 0;
-        if (cdir && cache_load(cdir, key, info, spirv, spirv_bytes)) {
+        if ((wdir && cache_load(wdir, key, info, spirv, spirv_bytes)) ||
+            (rdir && cache_load(rdir, key, info, spirv, spirv_bytes))) {
             if (use_memory_cache) memory_cache_store(key, info, *spirv, *spirv_bytes);
             return 0;
         }
@@ -626,10 +749,57 @@ static int translate_stage_tg(const char *dir, int stage, const void *bitcode, s
         if (flight) pthread_mutex_unlock(flight);
         return 1;
     }
-    int rc = rs ? g_translate_rp((unsigned)stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, rs, info, spirv, spirv_bytes, err, errlen)
-                : ntgs ? g_translate_tg((unsigned)stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, info, spirv, spirv_bytes, err, errlen)
-                : nconsts ? g_translate_fc((unsigned)stage, bitcode, bytes, entry, consts, nconsts, info, spirv, spirv_bytes, err, errlen)
-                          : g_translate((unsigned)stage, bitcode, bytes, entry, info, spirv, spirv_bytes, err, errlen);
+    int rc = translate_once((unsigned)stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, rs, info, spirv, spirv_bytes, err, errlen);
+    // A constant values object names every constant of the program for both stages (ANGLE hands WebGL one object
+    // for the vertex and the fragment function), but a stage's module declares only the constants that stage uses,
+    // and the translator refuses a name the module does not declare. Retry on a private copy of the constants with
+    // such a name dropped, or renamed to the mangled spelling the module declares when that is what it lists. The
+    // caller's array and the cache key keep the original constants; at most nconsts retries.
+    if (rc && nconsts && consts && err && errlen) {
+        char wanted[256];
+        if (fc_error_name(err, wanted, sizeof(wanted))) {
+            rn_air_const *work = malloc(nconsts * sizeof(*work));
+            char **slots = calloc(nconsts, sizeof(*slots));
+            if (work && slots) {
+                memcpy(work, consts, nconsts * sizeof(*work));
+                unsigned wcount = nconsts;
+                for (unsigned retry = 0; retry < nconsts; retry++) {
+                    char name[256], mangled[288];
+                    if (!fc_error_name(err, name, sizeof(name))) break;
+                    unsigned named = 0;
+                    for (unsigned i = 0; i < wcount; i++)
+                        if (work[i].index < 0 && work[i].name && !strcmp(work[i].name, name)) named++;
+                    if (!named) break;                       // no by-name constant of that name: the error stands
+                    if (fc_mangled_spelling(err, name, mangled, sizeof(mangled))) {
+                        unsigned renamed = 0;
+                        for (unsigned i = 0; i < wcount; i++)
+                            if (work[i].index < 0 && work[i].name && !strcmp(work[i].name, name) && !slots[i]) {
+                                slots[i] = malloc(strlen(mangled) + 1);
+                                if (slots[i]) { strcpy(slots[i], mangled); work[i].name = slots[i]; renamed++; }
+                            }
+                        if (!renamed) break;
+                        rn_log("AIR %s: function constant %s matched mangled declaration %s", entry, name, mangled);
+                    } else {
+                        unsigned out = 0;
+                        for (unsigned i = 0; i < wcount; i++) {
+                            rn_air_const *c = &work[i];
+                            if (c->index < 0 && c->name && !strcmp(c->name, name)) { free(slots[i]); continue; }
+                            work[out] = *c;
+                            slots[out] = slots[i];
+                            out++;
+                        }
+                        memset(slots + out, 0, (nconsts - out) * sizeof(*slots));
+                        wcount = out;
+                        rn_log("AIR %s: function constant %s ignored: not declared by this function", entry, name);
+                    }
+                    rc = translate_once((unsigned)stage, bitcode, bytes, entry, wcount ? work : NULL, wcount, tgs, ntgs, rs, info, spirv, spirv_bytes, err, errlen);
+                    if (!rc) { if (err && errlen) err[0] = '\0'; break; }
+                }
+            }
+            if (slots) { for (unsigned i = 0; i < nconsts; i++) free(slots[i]); free(slots); }
+            free(work);
+        }
+    }
     if (!rc && info->binding_count > RN_AIR_MAX_BINDINGS) {
         snprintf(err, errlen, "%s reports %u AIR bindings (capacity %u)", entry, info->binding_count, RN_AIR_MAX_BINDINGS);
         g_free(*spirv, *spirv_bytes);
@@ -639,7 +809,7 @@ static int translate_stage_tg(const char *dir, int stage, const void *bitcode, s
     }
     if (!rc) {
         if (use_memory_cache) memory_cache_store(key, info, *spirv, *spirv_bytes);
-        if (cdir && (offline_staging || !cache_only_process())) cache_store(cdir, key, info, *spirv, *spirv_bytes);
+        if (wdir && (offline_staging || allow_disk_write())) cache_store(wdir, key, info, *spirv, *spirv_bytes);
     }
     if (flight) pthread_mutex_unlock(flight);
     return rc;
@@ -671,6 +841,12 @@ int rn_air_has_render_pair(const char *dir) {
     return g_translate_pair != NULL;
 }
 
+int rn_air_has_render_state(const char *dir) {
+    char err[128] = "";
+    if (load(dir, err, sizeof(err))) return 0;
+    return g_translate_rp != NULL;
+}
+
 static uint64_t render_pair_key(const char *dir,
     const void *vs_bc, size_t vs_len, const char *vs_entry, const rn_air_const *vs_c, unsigned vs_nc,
     const void *fs_bc, size_t fs_len, const char *fs_entry, const rn_air_const *fs_c, unsigned fs_nc,
@@ -698,10 +874,11 @@ int rn_air_translate_render_pair(const char *dir,
     }
     log_compositor_specialization(vs_entry, vs_consts, vs_nconsts);
     log_compositor_specialization(fs_entry, fs_consts, fs_nconsts);
-    const char *cdir = cache_dir();
+    const char *wdir = NULL, *rdir = NULL;
+    resolve_cache_dirs(&wdir, &rdir);
     const int use_memory_cache = !getenv("RN_AIR_NO_CACHE") && !getenv("RN_AIR_NO_MEMORY_CACHE");
     uint64_t kbase = 0, vk = 0, fk = 0;
-    if (use_memory_cache || cdir) {
+    if (use_memory_cache || wdir || rdir) {
         kbase = render_pair_key(dir, vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
                                 fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts, rs);
         vk = kbase ^ 1ull;
@@ -712,16 +889,20 @@ int rn_air_translate_render_pair(const char *dir,
             rn_air_free(*vs_spirv, *vs_spirv_bytes);
             *vs_spirv = NULL; *vs_spirv_bytes = 0;
         }
-        if (cdir && cache_load(cdir, vk, vs_info, vs_spirv, vs_spirv_bytes)) {
-            if (cache_load(cdir, fk, fs_info, fs_spirv, fs_spirv_bytes)) {
-                if (use_memory_cache) {
-                    memory_cache_store(vk, vs_info, *vs_spirv, *vs_spirv_bytes);
-                    memory_cache_store(fk, fs_info, *fs_spirv, *fs_spirv_bytes);
+        const char *dirs[2] = {wdir, rdir};
+        for (int di = 0; di < 2; di++) {
+            if (!dirs[di]) continue;
+            if (cache_load(dirs[di], vk, vs_info, vs_spirv, vs_spirv_bytes)) {
+                if (cache_load(dirs[di], fk, fs_info, fs_spirv, fs_spirv_bytes)) {
+                    if (use_memory_cache) {
+                        memory_cache_store(vk, vs_info, *vs_spirv, *vs_spirv_bytes);
+                        memory_cache_store(fk, fs_info, *fs_spirv, *fs_spirv_bytes);
+                    }
+                    return 0;
                 }
-                return 0;
+                rn_air_free(*vs_spirv, *vs_spirv_bytes);
+                *vs_spirv = NULL; *vs_spirv_bytes = 0;
             }
-            rn_air_free(*vs_spirv, *vs_spirv_bytes);
-            *vs_spirv = NULL; *vs_spirv_bytes = 0;
         }
     }
     pthread_mutex_t *flight = NULL;
@@ -736,6 +917,10 @@ int rn_air_translate_render_pair(const char *dir,
             rn_air_free(*vs_spirv, *vs_spirv_bytes);
             *vs_spirv = NULL; *vs_spirv_bytes = 0;
         }
+    }
+    if (g_native_abi_version < 3) {
+        if (vs_info) { vs_info->required_subgroup_size = 0; vs_info->requires_full_subgroups = 0; }
+        if (fs_info) { fs_info->required_subgroup_size = 0; fs_info->requires_full_subgroups = 0; }
     }
     int rc = g_translate_pair(vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
                               fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts,
@@ -754,9 +939,9 @@ int rn_air_translate_render_pair(const char *dir,
             memory_cache_store(vk, vs_info, *vs_spirv, *vs_spirv_bytes);
             memory_cache_store(fk, fs_info, *fs_spirv, *fs_spirv_bytes);
         }
-        if (cdir && !cache_only_process()) {
-            cache_store(cdir, vk, vs_info, *vs_spirv, *vs_spirv_bytes);
-            cache_store(cdir, fk, fs_info, *fs_spirv, *fs_spirv_bytes);
+        if (wdir && allow_disk_write()) {
+            cache_store(wdir, vk, vs_info, *vs_spirv, *vs_spirv_bytes);
+            cache_store(wdir, fk, fs_info, *fs_spirv, *fs_spirv_bytes);
         }
     }
     if (flight) pthread_mutex_unlock(flight);
@@ -771,8 +956,8 @@ void rn_air_free(uint32_t *spirv, size_t bytes) {
 // The descriptors a module reads (see rn_air.h).
 //
 // A module is a stream of instructions: the first word of one is its length in words (the upper half) and its opcode (the lower half), and the rest are its operands. The
-// ids of a module are dense but the number of the types, of the constants and of the decorations is small, so the instructions are looked at again for every descriptor:
-// a module of a hundred thousand words and a few dozen descriptors is read in a few milliseconds, and a pipeline is made once.
+// descriptor variables, their types, decorations and names precede the first function in a Vulkan module.
+#define RN_SPIRV_OP_FUNCTION 54
 #define RN_SPIRV_OP_NAME 5
 #define RN_SPIRV_OP_TYPE_INT 21
 #define RN_SPIRV_OP_TYPE_VECTOR 23
@@ -790,13 +975,47 @@ void rn_air_free(uint32_t *spirv, size_t bytes) {
 #define RN_SPIRV_SC_UNIFORM 2                  // the uniform buffers
 #define RN_SPIRV_SC_STORAGE_BUFFER 12          // the storage buffers
 
+// Return the end of the global declarations, or zero if their framing or a required operand is invalid.
+static size_t spirv_global_words(const uint32_t *spirv, size_t bytes) {
+    if (!spirv || bytes < 20 || bytes % 4 || spirv[0] != 0x07230203u) return 0;
+    const size_t words = bytes / 4;
+    for (size_t i = 5; i < words;) {
+        const unsigned count = spirv[i] >> 16;
+        if (!count || count > words - i) return 0;
+        switch (spirv[i] & 0xffff) {
+        case RN_SPIRV_OP_FUNCTION:
+            return count == 5 ? i : 0;
+        case RN_SPIRV_OP_TYPE_POINTER:
+        case RN_SPIRV_OP_TYPE_ARRAY:
+        case RN_SPIRV_OP_TYPE_INT:
+        case RN_SPIRV_OP_TYPE_VECTOR:
+        case RN_SPIRV_OP_VARIABLE:
+        case RN_SPIRV_OP_CONSTANT:
+            if (count < 4) return 0;
+            break;
+        case RN_SPIRV_OP_DECORATE:
+            if (count < 3) return 0;
+            if (count == 3 && (spirv[i + 2] == RN_SPIRV_DECORATION_LOCATION ||
+                               spirv[i + 2] == RN_SPIRV_DECORATION_BINDING ||
+                               spirv[i + 2] == RN_SPIRV_DECORATION_DESCRIPTOR_SET)) return 0;
+            break;
+        case RN_SPIRV_OP_TYPE_RUNTIME_ARRAY:
+        case RN_SPIRV_OP_NAME:
+            if (count < 3) return 0;
+            break;
+        }
+        i += count;
+    }
+    return words;
+}
+
 // The first instruction of the module with this opcode whose result (or target) is this id, or NULL. The id sits at the given word of the instruction.
 static const uint32_t *spirv_find(const uint32_t *spirv, size_t words, unsigned op, unsigned idpos, uint32_t id) {
     for (size_t i = 5; i + idpos < words;) {
         const uint32_t word = spirv[i];
         const unsigned count = word >> 16;
         if (!count || i + count > words) break;
-        if ((word & 0xffff) == op && spirv[i + idpos] == id) return &spirv[i];
+        if ((word & 0xffff) == op && idpos < count && spirv[i + idpos] == id) return &spirv[i];
         i += count;
     }
     return NULL;
@@ -808,7 +1027,7 @@ static uint32_t spirv_decoration(const uint32_t *spirv, size_t words, uint32_t i
         const uint32_t word = spirv[i];
         const unsigned count = word >> 16;
         if (!count || i + count > words) break;
-        if ((word & 0xffff) == RN_SPIRV_OP_DECORATE && spirv[i + 1] == id && spirv[i + 2] == decoration && count >= 4) return spirv[i + 3];
+        if ((word & 0xffff) == RN_SPIRV_OP_DECORATE && count >= 4 && spirv[i + 1] == id && spirv[i + 2] == decoration) return spirv[i + 3];
         i += count;
     }
     return (uint32_t)-1;
@@ -826,8 +1045,8 @@ static uint32_t spirv_count(const uint32_t *spirv, size_t words, uint32_t pointe
 }
 
 unsigned rn_air_spirv_descriptors(const uint32_t *spirv, size_t bytes, rn_air_descriptor *out, unsigned max) {
-    if (!spirv || bytes < 20 || bytes % 4) return (unsigned)-1;
-    const size_t words = bytes / 4;
+    const size_t words = spirv_global_words(spirv, bytes);
+    if (!words) return (unsigned)-1;
     unsigned n = 0;
     for (size_t i = 5; i + 3 < words;) {
         const uint32_t word = spirv[i];
@@ -855,8 +1074,7 @@ unsigned rn_air_spirv_descriptors(const uint32_t *spirv, size_t bytes, rn_air_de
 }
 
 uint32_t rn_air_spirv_vertex_int_locations(const uint32_t *spirv, size_t bytes) {
-    if (!spirv || bytes < 20 || (bytes & 3) || spirv[0] != 0x07230203u) return 0;
-    const size_t words = bytes / 4;
+    const size_t words = spirv_global_words(spirv, bytes);
     uint32_t mask = 0;
     for (size_t i = 5; i + 3 < words;) {
         const uint32_t word = spirv[i];
@@ -881,9 +1099,9 @@ uint32_t rn_air_spirv_vertex_int_locations(const uint32_t *spirv, size_t bytes) 
 }
 
 int rn_air_spirv_binding_name(const uint32_t *spirv, size_t bytes, uint32_t set, uint32_t binding, char *out, size_t out_cap) {
-    if (!spirv || bytes < 20 || (bytes & 3) || spirv[0] != 0x07230203u || !out || !out_cap) return 0;
+    if (!out || !out_cap) return 0;
     out[0] = '\0';
-    const size_t words = bytes / 4;
+    const size_t words = spirv_global_words(spirv, bytes);
     uint32_t target_id = 0;
     for (size_t i = 5; i + 3 < words;) {
         const uint32_t word = spirv[i];

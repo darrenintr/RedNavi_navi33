@@ -435,6 +435,62 @@ static void test_tier1_metal_features(void) {
     assert(!rn_client_texture_fits(bcTex, 0, 48, 96));
 }
 
+static void test_dawn_events_and_async_compile(void) {
+    // 1. Antigravity processes are admitted by default allowlist.
+    assert(rn_gate_default_allowlist("Antigravity"));
+    assert(rn_gate_default_allowlist("Antigravity Helper"));
+    assert(rn_gate_default_allowlist("Antigravity Helper (GPU)"));
+
+    // 2. Monotonic atomic signalValueAtLeast:.
+    RedNaviMTLSharedEvent *ev = [[RedNaviMTLSharedEvent alloc] initLocalWithDevice:nil];
+    assert(ev && ev.signaledValue == 0);
+    [ev signalValueAtLeast:5];
+    assert(ev.signaledValue == 5);
+    [ev signalValueAtLeast:3];
+    assert(ev.signaledValue == 5);
+    [ev signalValueAtLeast:9];
+    assert(ev.signaledValue == 9);
+
+    // 3. Dawn/Graphite pattern: leading RNEventOp wait + GPU blit/render + trailing RNEventOp signals overlap cleanly.
+    RedNaviMTLBuffer *srcBuf = [RedNaviMTLBuffer new], *dstBuf = [RedNaviMTLBuffer new];
+    srcBuf->b = (rn_vk_buffer *)(uintptr_t)0x30; srcBuf->len = 4096;
+    dstBuf->b = (rn_vk_buffer *)(uintptr_t)0x40; dstBuf->len = 4096;
+    RNBlit *copyBlit = [RNBlit new];
+    copyBlit->kind = 3; copyBlit->sb = srcBuf; copyBlit->db = dstBuf; copyBlit->soff = 0; copyBlit->doff = 0; copyBlit->size = 256;
+
+    RNEventOp *waitOp = [RNEventOp new]; waitOp->event = ev; waitOp->value = 1; waitOp->wait = YES;
+    RNEventOp *sig1 = [RNEventOp new]; sig1->event = ev; sig1->value = 2; sig1->wait = NO;
+    RNEventOp *sig2 = [RNEventOp new]; sig2->event = ev; sig2->value = 3; sig2->wait = NO;
+
+    RNFrameResources *f1 = rn_frame_resources(@[waitOp, copyBlit, sig1, sig2]);
+    assert(f1 && f1->leadingWaits.count == 1 && f1->trailingSignals.count == 2);
+    assert(f1->firstWorkIndex == 1 && f1->lastWorkIndex == 1);
+
+    RNFrameResources *f2 = rn_frame_resources(@[copyBlit, sig1]);
+    assert(f2 && f2->leadingWaits.count == 0 && f2->trailingSignals.count == 1);
+    assert(f2->firstWorkIndex == 0 && f2->lastWorkIndex == 0);
+
+    // Mid-stream events, leading signals, trailing waits, and event-only buffers stay synchronous.
+    assert(!rn_frame_resources(@[sig1, copyBlit]));
+    assert(!rn_frame_resources(@[copyBlit, sig1, copyBlit]));
+    assert(!rn_frame_resources(@[copyBlit, waitOp]));
+    assert(!rn_frame_resources(@[waitOp, sig1]));
+    srcBuf->b = NULL; dstBuf->b = NULL;
+
+    // 4. Async compilation queue executes off the calling thread.
+    pthread_t caller = pthread_self();
+    __block pthread_t worker = caller;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    RedNaviMTLLibrary *emptyLib = [RedNaviMTLLibrary new];
+    [emptyLib newFunctionWithName:@"missing_fn" constantValues:nil completionHandler:^(id<MTLFunction> fn, NSError *err) {
+        assert(fn == nil && err != nil);
+        worker = pthread_self();
+        dispatch_semaphore_signal(done);
+    }];
+    assert(!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
+    assert(!pthread_equal(caller, worker));
+}
+
 int main(void) {
     alarm(15);
     @autoreleasepool {
@@ -447,6 +503,7 @@ int main(void) {
         test_iosurface_rows();
         test_swizzle_and_encoder_fixes();
         test_tier1_metal_features();
+        test_dawn_events_and_async_compile();
         puts("Metal callbacks, frame conflicts, event boundaries, and 4K IOSurface damage: PASS");
     }
     return 0;

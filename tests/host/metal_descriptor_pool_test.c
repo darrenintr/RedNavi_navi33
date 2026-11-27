@@ -21,7 +21,7 @@ int main(void) {
     vk.CreateDescriptorPool = create_pool;
     vk.ResetDescriptorPool = reset_pool;
     vk.DestroyDescriptorPool = destroy_pool;
-    uint32_t counts[5] = {3, 2, 0, 1, 0};
+    uint32_t counts[8] = {3, 2, 0, 1, 0, 0, 0, 2};
     rn_descriptor_pool a = {0}, b = {0};
     if (getenv("RN_VK_DISABLE_DESCRIPTOR_CACHE")) {
         assert(render_pool_acquire(&vk, 0, 6, counts, &a));
