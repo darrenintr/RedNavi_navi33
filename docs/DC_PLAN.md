@@ -6,7 +6,7 @@
 > repository was written for. The card in the machine today is the **RX 7600**
 > (Navi 33, `1002:7480`, subsystem `1DA2:E452`, rev `0xCF`, 8 GB VRAM, GC 11.0.2).
 > Numbers, register offsets and firmware versions measured on the Navi 32 do **not**
-> hold for the Navi 33; `docs/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
+> hold for the Navi 33; `docs/navi33/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
 
 
 State on 2026-10-28: the PSP is up, the DMCUB runs our firmware and answers inbox commands (see `PSP_BRINGUP.md`, `DMUB_BRINGUP.md`). Nothing drives the display pipeline yet. This document is the survey and the plan for that part. It is based on reading the Linux amdgpu display code (MIT); it has not been run. Items marked *(unverified)* are my reading, not something tested.

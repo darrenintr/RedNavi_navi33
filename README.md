@@ -10,7 +10,7 @@
 > repository was written for. The card in the machine today is the **RX 7600**
 > (Navi 33, `1002:7480`, subsystem `1DA2:E452`, rev `0xCF`, 8 GB VRAM, GC 11.0.2).
 > Numbers, register offsets and firmware versions measured on the Navi 32 do **not**
-> hold for the Navi 33; `docs/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
+> hold for the Navi 33; `docs/navi33/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
 
 
 A native macOS display driver for AMD **Navi 33 (RDNA 3)** GPUs, starting with the **Radeon RX 7600** (`1002:7480`). The older **Navi 32** line for the RX 7800 XT (`1002:747E`) is kept in this repository; the two cards are not interchangeable.
@@ -33,6 +33,8 @@ A native macOS display driver for AMD **Navi 33 (RDNA 3)** GPUs, starting with t
 
 Goal: a real framebuffer on the card, driven by our own kext (DCN 3.2 display engine), with no GOP, VESA or firmware framebuffer in the way, and then acceleration: RADV (Vulkan) on top of the kext, which runs compute and 3D tests today, and Metal on top of RADV, which has started (the desktop is composed on the GPU on the development machine) and is where we need help.
 
+[Documentation index](docs/README.md)
+
 ## Status
 
 **Navi33 development branch:** RX 7600 hardware initialization remains guarded.
@@ -52,7 +54,7 @@ verified on the hardware and what is not is written down in
 
 **Pre-alpha, 2026-11-10.** Display (2026-10-28): the macOS Sequoia desktop is shown on a real RX 7800 XT, over DisplayPort, through our own kext. The kext loads the card's PSP firmware chain and our own DMCUB display firmware, trains the DisplayPort link, lights the pipe in a mode read from the monitor's EDID (tested from 1024x768 to 1920x1080 at 144 Hz) and scans out a linear framebuffer in VRAM that WindowServer draws into; the resolution and refresh rate can be changed from System Settings while it runs. The picture does not come from the firmware's GOP/VESA framebuffer: without the kext the card's output stays dark.
 
-**Acceleration (2026-11-02):** the kext loads the GFX, MES, SDMA, IMU and RLC firmware through the PSP, starts the MES and maps a compute queue and a graphics queue through it, gives each user-space connection its own GPU address space, and manages 16 GB of VRAM. Mesa's RADV runs on top of it on macOS (a patch set and a bridge in [mesa-bridge/](mesa-bridge/), no libdrm): `vulkaninfo` lists the RX 7800 XT, and test programs run compute dispatches (a burst of 20000 submits, ring saturation, 20000 dependent barriers, five processes at once), draw triangles, and render a scene with a depth buffer, a sampled texture and 4x multisampling that is shown on the monitor through the display surface. A hung queue is reset by the kernel (compute and graphics). All of this is test programs run as administrator on a development machine; the numbers and what is not done are in [docs/COMPAT.md](docs/COMPAT.md) and [docs/M5_MESA_BUILD.md](docs/M5_MESA_BUILD.md).
+**Acceleration (2026-11-02):** the kext loads the GFX, MES, SDMA, IMU and RLC firmware through the PSP, starts the MES and maps a compute queue and a graphics queue through it, gives each user-space connection its own GPU address space, and manages 16 GB of VRAM. Mesa's RADV runs on top of it on macOS (a patch set and a bridge in [mesa-bridge/](mesa-bridge), no libdrm): `vulkaninfo` lists the RX 7800 XT, and test programs run compute dispatches (a burst of 20000 submits, ring saturation, 20000 dependent barriers, five processes at once), draw triangles, and render a scene with a depth buffer, a sampled texture and 4x multisampling that is shown on the monitor through the display surface. A hung queue is reset by the kernel (compute and graphics). All of this is test programs run as administrator on a development machine; the numbers and what is not done are in [docs/COMPAT.md](docs/COMPAT.md) and [docs/M5_MESA_BUILD.md](docs/M5_MESA_BUILD.md).
 
 **Desktop on the GPU (2026-11-07 to 2026-11-10):** with the accelerator kext (`RedNaviAccel2`) and the Metal plug-in (`RedNaviMTL`, Metal on RADV) installed, WindowServer picks its Metal compositor and the desktop is composed on the RX 7800 XT, at up to 144 Hz, with a hardware cursor (DCN cursor plane). This runs on one machine and is not stable: animations can leave old pixels on the screen, frames tear (each frame is copied into the surface the display is scanning), about one frame in ten is late, and a shader is compiled the first time an effect appears. The state, the measurements and the open problems are in [docs/M6_DISPLAY_ACCEL.md](docs/M6_DISPLAY_ACCEL.md).
 

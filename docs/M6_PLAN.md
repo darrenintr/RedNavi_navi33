@@ -6,7 +6,7 @@
 > repository was written for. The card in the machine today is the **RX 7600**
 > (Navi 33, `1002:7480`, subsystem `1DA2:E452`, rev `0xCF`, 8 GB VRAM, GC 11.0.2).
 > Numbers, register offsets and firmware versions measured on the Navi 32 do **not**
-> hold for the Navi 33; `docs/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
+> hold for the Navi 33; `docs/navi33/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
 
 
 Status: plan, 2026-11-02. M4 (command submission) and M5 (RADV through the kext) work in test programs. M6 is "Metal plugin on RADV plus an accelerator kext for WindowServer" (docs/ROADMAP.md). This page orders the work. Nothing in the sections after "Order" is done unless it says so.

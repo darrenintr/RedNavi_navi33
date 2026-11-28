@@ -14,5 +14,5 @@ Vendor firmware and monitor serial numbers are left out.
 A number in here is a number of that card. The RX 7600 has 32 CU where the
 RX 7800 XT has 60, its GC is 11.0.2 where the other is 11.0.3, its GB_ADDR_CONFIG
 is 0x343 where the other is 0x444, and its firmware versions are the ones in
-`RedNavi/navi33_dev_info.h`. `docs/NAVI33_HARDCODING_AUDIT.md` lists the
+`RedNavi/navi33_dev_info.h`. `docs/navi33/NAVI33_HARDCODING_AUDIT.md` lists the
 differences that cost a driver bug.

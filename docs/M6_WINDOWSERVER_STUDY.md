@@ -6,7 +6,7 @@
 > repository was written for. The card in the machine today is the **RX 7600**
 > (Navi 33, `1002:7480`, subsystem `1DA2:E452`, rev `0xCF`, 8 GB VRAM, GC 11.0.2).
 > Numbers, register offsets and firmware versions measured on the Navi 32 do **not**
-> hold for the Navi 33; `docs/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
+> hold for the Navi 33; `docs/navi33/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
 
 
 Read-only, done on the development Mac (macOS 15.7.3); nothing was changed on the test desktop. Method: the selectors a framework references (`tools/framework_selrefs.m` reads the framework's `__objc_selrefs` in memory and intersects them with the methods of the Metal protocols, marking those the plug-in's classes lack), the C strings of the loaded frameworks (`tools/framework_strings.c`), the imported symbols (`dyld_info -imports`), and the translator run over the shader libraries that ship in macOS (`tools/air_batch.c`). No code of Apple's was disassembled. A selector that appears in a framework is a reference, not proof of a call on the path that matters: what follows is a list of what to prepare, and what is verified is marked.

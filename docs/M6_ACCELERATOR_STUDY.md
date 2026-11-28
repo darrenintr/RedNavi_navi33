@@ -6,7 +6,7 @@
 > repository was written for. The card in the machine today is the **RX 7600**
 > (Navi 33, `1002:7480`, subsystem `1DA2:E452`, rev `0xCF`, 8 GB VRAM, GC 11.0.2).
 > Numbers, register offsets and firmware versions measured on the Navi 32 do **not**
-> hold for the Navi 33; `docs/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
+> hold for the Navi 33; `docs/navi33/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
 
 
 Status: study, 2026-11-02. Nothing here ran on the 7800 XT; no accelerator kext exists yet. Every statement is marked **V** (observed on a running Mac or in a shipped file, with the command that shows it) or **I** (inferred, not checked). The questions the study could not answer from public material are listed in section 6 together with a clean-room way to answer them.

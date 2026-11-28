@@ -84,7 +84,7 @@ share. A working desktop with `-radvesa` does not imply GPU acceleration.
 5. Confirm a shader-produced marker and completed fence; then test RADV
    compute, Vulkan graphics and Metal translation.
 
-See `docs/NAVI33_P4_RUNTIME.md`, `docs/NAVI33_P5_COMPUTE.md` and
+See `docs/navi33/checkpoints/NAVI33_P4_RUNTIME.md`, `docs/navi33/checkpoints/NAVI33_P5_COMPUTE.md` and
 `docs/INIT_RESOURCES.md`.
 
 **Hardware status:** Navi33 native Metal/compute are not yet validated on RX 7600.

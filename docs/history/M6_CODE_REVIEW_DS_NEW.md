@@ -3,7 +3,7 @@
 Reviewed commit: `587de1a` ("RedNaviMTL: IOSurface textures always re-read, new scanout ring copies start from the shown picture, file log for system daemons").
 Review date: 2026-11-09.
 
-This is a fresh review of the *current* tree, not a re-run of `docs/M6_CODE_REVIEW_DS.md` (which reviewed
+This is a fresh review of the *current* tree, not a re-run of `docs/history/M6_CODE_REVIEW_DS.md` (which reviewed
 `fa30c28`). The old review is used only as a checklist; every finding below was re-verified against the code
 that is in the tree now. Findings are ordered by how directly they explain the reported symptoms, not by file.
 

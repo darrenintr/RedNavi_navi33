@@ -5,7 +5,7 @@ Branch: `feature/navi33-p6-hw-bringup`.
 P6.1 has confirmed the exact **nine GC/SMU/MES/SDMA firmware files**
 from Ubuntu `linux-firmware-amd-graphics`
 `20260915.git1522c78a-0ubuntu1` (see
-`docs/NAVI33_P6_FIRMWARE_PROVENANCE.md`).
+`docs/navi33/checkpoints/NAVI33_P6_FIRMWARE_PROVENANCE.md`).
 That audit does not cover PSP secure OS/TA firmware images or any
 actual macOS PSP ring handshake.
 

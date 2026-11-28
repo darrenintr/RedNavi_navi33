@@ -6,7 +6,7 @@ Development branch: `feature/navi33-p5-compute`.
 physical RX 7600 Compute Dispatch **is implemented and verified on the card**
 (0.0.69, 2026-11-14: the GPU wrote the marker 0x600dc0de into a buffer, the
 fence 0xf00df00d completed, and a user process read the value back; the ladder
-is in [NAVI33_NATIVE_BOOT_LADDER.md](NAVI33_NATIVE_BOOT_LADDER.md)). As of
+is in [NAVI33_NATIVE_BOOT_LADDER.md](../../NAVI33_NATIVE_BOOT_LADDER.md)). As of
 0.0.71 the command buffer comes from user space: the program builds the PM4
 and the shader itself and the GPU runs them. The 65,536-element compute output
 is **not done yet**. Do not equate successful

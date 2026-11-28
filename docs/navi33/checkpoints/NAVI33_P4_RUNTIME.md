@@ -6,13 +6,13 @@
 > repository was written for. The card in the machine today is the **RX 7600**
 > (Navi 33, `1002:7480`, subsystem `1DA2:E452`, rev `0xCF`, 8 GB VRAM, GC 11.0.2).
 > Numbers, register offsets and firmware versions measured on the Navi 32 do **not**
-> hold for the Navi 33; `docs/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
+> hold for the Navi 33; `docs/navi33/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
 
 
 Status: implemented in `feature/navi33-p4-runtime`. On the card (RX 7600,
 2026-11-14): the GPU computed a 32-bit marker into a buffer and the fence
 completed, and a user process read the value back (the ladder is in
-[NAVI33_NATIVE_BOOT_LADDER.md](NAVI33_NATIVE_BOOT_LADDER.md)). As of 0.0.71 the submit comes
+[NAVI33_NATIVE_BOOT_LADDER.md](../../NAVI33_NATIVE_BOOT_LADDER.md)). As of 0.0.71 the submit comes
 from user space as well: the program builds the command buffer itself
 and the GPU runs it. **A 65,536-value kernel is not done yet**.
 

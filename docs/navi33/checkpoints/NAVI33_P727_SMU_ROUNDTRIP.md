@@ -100,4 +100,4 @@ read-only diagnostic is not a verified SMU command response.
 
 Reference: Linux `smu_v13_0.c`, `smu_cmn.c`,
 `smu_v13_0_7_ppsmc.h`; internal
-`docs/NAVI33_SMU_MAILBOX_ADMISSION.md`.
+`docs/navi33/NAVI33_SMU_MAILBOX_ADMISSION.md`.

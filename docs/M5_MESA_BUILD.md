@@ -6,7 +6,7 @@
 > repository was written for. The card in the machine today is the **RX 7600**
 > (Navi 33, `1002:7480`, subsystem `1DA2:E452`, rev `0xCF`, 8 GB VRAM, GC 11.0.2).
 > Numbers, register offsets and firmware versions measured on the Navi 32 do **not**
-> hold for the Navi 33; `docs/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
+> hold for the Navi 33; `docs/navi33/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
 
 
 The first sections are a read-only analysis of 2026-11-01 of Mesa `main` at commit `01bab93` (sparse checkout; the scan is reproducible with `tools/mesa_linux_scan.sh`), written before anything was built. The sections from "Build result" on (2026-11-02, Mesa `bd830ce`) record the real build and what ran on the 7800 XT; where the two differ, the later ones are right (for example the open questions under "Not known yet" are answered there).

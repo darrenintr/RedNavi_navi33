@@ -6,7 +6,7 @@
 > repository was written for. The card in the machine today is the **RX 7600**
 > (Navi 33, `1002:7480`, subsystem `1DA2:E452`, rev `0xCF`, 8 GB VRAM, GC 11.0.2).
 > Numbers, register offsets and firmware versions measured on the Navi 32 do **not**
-> hold for the Navi 33; `docs/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
+> hold for the Navi 33; `docs/navi33/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
 
 
 Status (2026-11-05): **source port and host-tested implementation**, stacked **on** `feature/navi33-p1-port`, not on `main`. This is intentionally not a functional RX 7600 macOS driver. The code is not wired into RedNavi's running Kext, Mesa DLL or the IOFramebuffer. It cannot enable Metal, provide accelerated desktop composition or replace the UEFI GOP framebuffer.

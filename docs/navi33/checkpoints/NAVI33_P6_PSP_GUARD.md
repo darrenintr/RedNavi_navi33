@@ -41,7 +41,7 @@ SMU13 firmware files and pins their expected uncompressed sizes and
 SHA-256 digests. The separate 2026-11-08 WSL verification found
 **all nine hashes match** the uncompressed firmware in Ubuntu package
 `20260915.git1522c78a-0ubuntu1` (see
-`docs/NAVI33_P6_FIRMWARE_PROVENANCE.md`). This does **not** verify the
+`docs/navi33/checkpoints/NAVI33_P6_FIRMWARE_PROVENANCE.md`). This does **not** verify the
 PSP secure-OS firmware itself, and the prior native Linux snapshot
 contained no firmware bytes.
 
@@ -87,7 +87,7 @@ working display is this GPU without a tested out-of-band recovery route.
 
 The nine GC/SMU/MES/SDMA hashes now match the 2026-09 reference.
 A **host-only staging and buffer validation plan** is implemented
-(see `docs/NAVI33_P6_STAGING.md`), but it does not allocate VRAM.
+(see `docs/navi33/checkpoints/NAVI33_P6_STAGING.md`), but it does not allocate VRAM.
 Before a PSP command can be added, independently verify PSP secure-OS
 firmware, implement an owned/reserved VRAM allocator, handle already-alive
 firmware without reloading, port PSP13.0.7 command/ring handshakes and

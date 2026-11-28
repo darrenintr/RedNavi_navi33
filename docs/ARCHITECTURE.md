@@ -6,7 +6,7 @@
 > repository was written for. The card in the machine today is the **RX 7600**
 > (Navi 33, `1002:7480`, subsystem `1DA2:E452`, rev `0xCF`, 8 GB VRAM, GC 11.0.2).
 > Numbers, register offsets and firmware versions measured on the Navi 32 do **not**
-> hold for the Navi 33; `docs/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
+> hold for the Navi 33; `docs/navi33/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
 
 
 ## Target stack
@@ -28,7 +28,7 @@ Read from their repository (`docs/HOW-IT-WORKS.md`, `plugin/`, `nvk/nvk-macos.pa
 
 Confirmed on the card in the machine: the **RX 7600** is Navi 33, gfx1102, PCI `1002:7480`, subsystem `1DA2:E452`, revision `0xCF`, 8 GB of VRAM, GC 11.0.2. Linux handles it through the generic IP-discovery path, not a dedicated ID entry.
 
-The other card, the **RX 7800 XT**, is Navi 32, gfx1101, PCI `1002:747E`, GC 11.0.3. The notes of that card are the ones in the files that carry the Navi 32 line; the two cards differ in nearly every field, and `docs/NAVI33_HARDCODING_AUDIT.md` lists what.
+The other card, the **RX 7800 XT**, is Navi 32, gfx1101, PCI `1002:747E`, GC 11.0.3. The notes of that card are the ones in the files that carry the Navi 32 line; the two cards differ in nearly every field, and `docs/navi33/NAVI33_HARDCODING_AUDIT.md` lists what.
 
 Where the MES keeps its memory (2026-11-01, verified on the 7800 XT; details in `docs/COMPAT.md`): the scheduler ring (32 KB), the KIQ ring (64 KB), the compute ring (8 KB), the write-back words, fences, scheduler context, event log with its scratch (0x44000 bytes), MQDs and EOP buffers sit in one 0xB0000-byte write-combined host buffer (it also holds the graphics queue's ring and MQD) behind the GART, as in Linux; the PTEs of that window are `VALID | SYSTEM | SNOOPED | EXECUTABLE | READABLE | WRITEABLE | MTYPE_UC << 48`. `rednavi_mes_host=0` puts the same area in VRAM at 0x0C400000. The MES takes its register bases (GC, MMHUB, OSSSYS) from `SET_HW_RESOURCES`, filled from the IP discovery table.
 

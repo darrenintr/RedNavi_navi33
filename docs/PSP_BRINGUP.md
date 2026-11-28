@@ -6,7 +6,7 @@
 > repository was written for. The card in the machine today is the **RX 7600**
 > (Navi 33, `1002:7480`, subsystem `1DA2:E452`, rev `0xCF`, 8 GB VRAM, GC 11.0.2).
 > Numbers, register offsets and firmware versions measured on the Navi 32 do **not**
-> hold for the Navi 33; `docs/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
+> hold for the Navi 33; `docs/navi33/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
 
 
 Source of truth: `psp_v13_0.c` and `amdgpu_psp.c` in the Linux kernel (MIT). State of the card after the VBIOS is in [ARCHITECTURE.md](ARCHITECTURE.md): bootloader ready (`C2PMSG_35` bit 31), sOS not running (`C2PMSG_81` = 0).

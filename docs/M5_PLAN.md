@@ -6,7 +6,7 @@
 > repository was written for. The card in the machine today is the **RX 7600**
 > (Navi 33, `1002:7480`, subsystem `1DA2:E452`, rev `0xCF`, 8 GB VRAM, GC 11.0.2).
 > Numbers, register offsets and firmware versions measured on the Navi 32 do **not**
-> hold for the Navi 33; `docs/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
+> hold for the Navi 33; `docs/navi33/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
 
 
 Status: the first sections below are the plan as read from the Mesa sources on 2026-11-01; the dated sections at the end record what was built and verified (as of 2026-11-02 RADV runs compute, 3D and multisampled rendering on the 7800 XT in test programs, see docs/M5_MESA_BUILD.md and docs/COMPAT.md). The goal of M5 is a Vulkan driver (RADV) that runs on the 7800 XT through our kext.

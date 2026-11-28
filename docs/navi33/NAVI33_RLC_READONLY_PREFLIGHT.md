@@ -1,6 +1,6 @@
 # Navi33 RLC / SMU / GC read-only preflight (experimental 0.0.40)
 
-Parent baseline: [feature/navi33-rlc-gc-mes-startup](../RedNaviP4/Info.plist.in)
+Parent baseline: [feature/navi33-rlc-gc-mes-startup](../../RedNaviP4/Info.plist.in)
 0.0.39 verified on RX 7600 (2026-11-12): Scheduler Code/Data fences 20/21,
 MES KIQ Code/Data fences 22/23; PSP accepted, RPTR reached 368.
 **No RLC, MES engine, graphics queue, WindowServer acceleration or Metal was started.**

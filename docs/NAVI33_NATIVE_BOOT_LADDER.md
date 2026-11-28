@@ -6,7 +6,7 @@
 > repository was written for. The card in the machine today is the **RX 7600**
 > (Navi 33, `1002:7480`, subsystem `1DA2:E452`, rev `0xCF`, 8 GB VRAM, GC 11.0.2).
 > Numbers, register offsets and firmware versions measured on the Navi 32 do **not**
-> hold for the Navi 33; `docs/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
+> hold for the Navi 33; `docs/navi33/NAVI33_HARDCODING_AUDIT.md` lists them one by one.
 
 
 **Experimental. Not for automatic injection.** One checkpoint per boot, each
@@ -1598,7 +1598,7 @@ The twenty-third rung asks the firmware to invalidate one VMID and publishes
 what the card answered.
 
 * The stage is behind `rednavi_navi33_vm=1`, the gate of the whole GPU VM
-  ladder (the design is in `docs/NAVI33_LINUX_GPU_VM_DESIGN.md`). Without
+  ladder (the design is in `docs/navi33/NAVI33_LINUX_GPU_VM_DESIGN.md`). Without
   the argument the boot behaves exactly as 0.0.80 does.
 * The VMID asked for is 7. The user VMIDs are 1 to 7 and no connection has
   one yet, so the request invalidates nothing that is in use. It is a
@@ -1892,7 +1892,7 @@ VMIDs 1 to 7 (`GENMASK(first_kfd_vmid - 1, 1)`), the user queue mask gets the on
 the eighth on. The bridge has the DRM shape, not the KFD shape: its connections are
 processes, so they get the VMIDs **1 to 7**, and VMID 0 stays the system VM that holds the
 GART window. The design document says this from the start
-(`docs/NAVI33_LINUX_GPU_VM_DESIGN.md`: "The user VMIDs 1 to 7 are new on this card. They
+(`docs/navi33/NAVI33_LINUX_GPU_VM_DESIGN.md`: "The user VMIDs 1 to 7 are new on this card. They
 do not collide with the KFD VMIDs 8 to 15"), and so does the code of the other card
 (`vmAlloc` hands out 1 to 7; `gfx11.h`: "The user VMIDs 1 to 7 (the MES owns 8 to 15)").
 Only this paragraph was wrong.
@@ -5532,6 +5532,89 @@ to do with the heap: it was there in the rounds that had no fault of
 the first hub); and that the plug-in can hold as many textures as it
 says it can (it holds sixteen per stage and reports 128).
 
+## Mode change on the RX 7600 (opt-in, unverified)
+
+The display of this card is lit by the firmware of the machine (GOP), not by
+this driver, and the display firmware (DMCUB) that the GOP started keeps
+running. A live mode change therefore does not reprogram the pipe from
+scratch: it starts from the registers as the GOP left them
+(`PipeBaseline`), asks the running DMCUB for the two things only it can do —
+the PHY PLL (`SET_PIXEL_CLOCK`) and the transmitter
+(`DIG1_TRANSMITTER_CONTROL`) — and rescales the delivery registers of the
+pipe (`computeModeRegs` in `RedNavi/navi33_modeset.h`).
+
+It is opt-in like every stage that writes: the boot argument
+`rednavi_navi33_modeset=1` turns it on, and only when the timing of the pipe
+decodes cleanly (`liveTiming.timingAgrees`). Without it nothing new is read
+or written; the `navi33-modeset` property still says `asked` 0 and `reason`
+1 (`NotAsked`). HDMI and DVI only: a lit DisplayPort output is recognised
+and refused (`reason` 3, `DisplayPort`) — nothing of DisplayPort was ever
+run on this card.
+
+What a boot with the argument does, in order (`navi33ProbeDisplayAndEdid`):
+
+* finds the lit output — the link encoder whose clock is on, fed by stream
+  encoder 0 alone, which is fed by OTG0 — and decodes it into an
+  `ActiveLink` (PHY, HPD select, DIG mode, connector and encoder object
+  ids);
+* captures the registers of pipe 0 as the baseline: the OTG and VTG
+  controls, the HUBPREQ delivery registers and `DENTIST_DISPCLK_CNTL` (the
+  DISPCLK the pipe runs at, which bounds the pixel clocks a mode may
+  have);
+* attaches to the DMCUB the GOP started (`navi33-dmub`): the inbox1
+  registers of segment 2 name the mailbox in VRAM, `resolveInbox` turns
+  them into an offset, and the slot before the write pointer must still
+  hold a command the firmware consumed — the proof it is the live mailbox;
+* finds the DDC line of the connector from the I2C registers the GOP left
+  (`pickDdcLine`) and reads the EDID through the I2C engine of the display
+  (`i2cReadBlock`, one transaction per 128-byte block with one retry);
+* publishes the EDID (`edid`, parsed into the mode list like the other
+  cards) and builds `navi33ModeTimings`/`navi33FbModes`: entry 0 is always
+  the mode on the wire, then every EDID mode `modeSupportedOnLink` accepts
+  — inside the TMDS limit of the monitor (`tmdsLimitKhz`, capped at 340 MHz
+  because scrambling is not done), inside the DISPCLK with 1.75% headroom,
+  and with a surface that fits the scanout slots.
+
+`RedNaviFB` then lists those modes and `setDisplayMode` calls the platform
+function `rednavi-set-mode` with the index of the entry; `navi33SetModeLive`
+programs the mode under `modeLock`: settle a pending flip, blank the plane,
+transmitter off through the DMCUB, OTG off, `SET_PIXEL_CLOCK`, the OTG
+timing, the HUBPREQ/DSCL delivery registers (the surface address and the
+viewport/pitch only when the size changes), OTG on, the DIG FIFO reset,
+transmitter on, unblank — then it checks for OPTC underflow, a FIFO error,
+a frame counter that moves, and measures the timing again and compares it
+with what was asked. On failure the previous mode is programmed back; when
+even that fails the guard stays armed and the phase stays invalid. Every
+step writes a `trace()` breadcrumb and the outcome lands in
+`navi33-modeset-last` (`ok`, `failed_step`, the HUBP and OTG registers
+after, the OPTC global control, the FIFO, the underflow and frame flags,
+the measured pixel clock and refresh).
+
+Properties: `navi33-modeset` (asked, ready, reason, the decoded link —
+type, DIG, HPD, DDC line, DIG mode — the TMDS and DISPCLK limits, the EDID
+size, the mode count and the current index), `navi33-dmub` (the
+`DmubAttach` result and the registers the resolution read), and
+`navi33-modeset-last` (the last switch attempt).
+
+The NVRAM guard `rednavi-modeset-guard` in `/options` is the same
+mechanism `trace()` uses: a stage writes `armed-edid` or `armed-switch`
+before it touches the hardware and `idle` after. A boot that finds a value
+starting with `armed` skips the whole feature (`reason` 6, `Guard`) — an
+attempt that hung the machine must not be repeated by the next boot. The
+operator clears it with `sudo nvram -d rednavi-modeset-guard`.
+
+What ran on the card and what did not: the DMCUB attach, the EDID read,
+the mode list and the whole switch sequence are UNVERIFIED on hardware.
+The three DMCUB commands themselves — `SET_PIXEL_CLOCK` moving the pixel
+clock and `DIG1_TRANSMITTER_CONTROL` disable/enable being consumed — were
+run on the RX 7600 on 2026-11-22 through the laboratory switch, for a clock
+change only; the timing change with the plane blanked, the OTG stopped and
+the HUBP registers rescaled is the part that has never run. Reading
+`DC_I2C_DATA` with the I2C engine not owned took the card off the bus on
+that day, so the EDID read owns the engine first and touches the data
+register only after a transaction that finished; that order is also
+unverified.
+
 ## What checkpoint 5 does, in order
 
 The order is the one the project's own policy demands
@@ -5687,6 +5770,24 @@ then owned queue memory, then the doorbell, then a GPU-produced fence.
   pending, 2 the driver refused, 3 the hardware did not take the address and
   the surface of the system was given back, 4 the display was given back to
   the system.
+* `navi33-modeset`: the live mode change of the card (opt-in,
+  `rednavi_navi33_modeset=1`, HDMI/DVI only). `asked` whether the boot
+  argument was set, `ready` whether the link and the monitor could be
+  read, `reason` why not when they could not (0 ok, 1 not asked, 2 no
+  link, 3 DisplayPort, 4 the timing disagrees, 5 no DMCUB mailbox, 6 the
+  NVRAM guard is armed, 7 no DDC line, 8 no EDID), `link_type`, `dig`,
+  `hpd`, `ddc_line`, `dig_mode`, `max_tmds_khz`, `dispclk_khz`,
+  `edid_bytes`, `modes` and `current`.
+* `navi33-dmub`: the attach to the DMCUB the GOP started — `result` the
+  `DmubAttach` code (0 ok, 1 dead registers, 2 not enabled, 3 mailbox not
+  ready, 4 bad ring, 5 busy, 6 no window, 7 outside VRAM, 8 no command
+  history), then `cntl`, `scratch0`, the inbox base, size, write and read
+  pointers, the region-4 window registers and the resolved mailbox offset.
+* `navi33-modeset-last`: the last mode-change attempt — `ok`,
+  `failed_step`, `hubp_before` and `hubp_after`, `otg_control`,
+  `optc_global`, `fifo`, `underflow`, `frames_advancing`, the measured
+  `measured_pclk_khz` and `measured_refresh`, and the `width`, `height`
+  and `pclk_khz` that were asked for.
 
 `AUTOLOAD_RLC` starts hardware. It is compiled out unless the build is made
 with `NAVI33_RLC_AUTOLOAD_UNSAFE=1`, and the Makefile does not track
