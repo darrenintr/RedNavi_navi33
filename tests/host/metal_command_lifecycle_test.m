@@ -588,6 +588,126 @@ static void test_vt_bridge_lazy_policy(void) {
     }
 }
 
+static void test_iosurface_alive_probe(void) {
+    const bool prevDisabled = atomic_exchange(&g_surface_alive_disabled, false);
+    assert(rn_iosurface_alive(0) == 0);
+    assert(rn_iosurface_lookup_probe());
+    NSDictionary *props = @{
+        (__bridge NSString *)kIOSurfaceWidth: @4,
+        (__bridge NSString *)kIOSurfaceHeight: @4,
+        (__bridge NSString *)kIOSurfaceBytesPerElement: @4,
+    };
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    assert(surface != NULL);
+    const uint32_t sid = (uint32_t)IOSurfaceGetID(surface);
+    assert(sid != 0 && rn_iosurface_alive(sid) == 1);
+    CFRelease(surface);
+    assert(rn_iosurface_alive(sid) == 0);
+    atomic_store(&g_surface_alive_disabled, true);
+    assert(rn_iosurface_alive(sid) == 1);
+    assert(!rn_iosurface_lookup_probe());
+    atomic_store(&g_surface_alive_disabled, prevDisabled);
+}
+
+static void test_pso_cache_keys_and_lru(void) {
+    rn_clear_pso_caches();
+    unsetenv("RN_MTL_PSO_CACHE");
+    unsetenv("RN_DUMP_SPV");
+    unsetenv("RN_SPV_OVERRIDE_DIR");
+    assert(rn_pso_cache_enabled());
+    setenv("RN_MTL_PSO_CACHE", "0", 1);
+    assert(!rn_pso_cache_enabled());
+    unsetenv("RN_MTL_PSO_CACHE");
+    setenv("RN_DUMP_SPV", "/tmp", 1);
+    assert(!rn_pso_cache_enabled());
+    unsetenv("RN_DUMP_SPV");
+
+    const char bcBytesA[] = "AIR-BITCODE-A";
+    const char bcBytesB[] = "AIR-BITCODE-B";
+    RedNaviMTLFunction *vs1 = [RedNaviMTLFunction new];
+    vs1->name = @"vert_main"; vs1->type = MTLFunctionTypeVertex;
+    vs1->bitcode = [NSData dataWithBytes:bcBytesA length:sizeof(bcBytesA)];
+    uint32_t fcVal1 = 1;
+    vs1->fcs = @[@{@"index": @0, @"data": [NSData dataWithBytes:&fcVal1 length:4]}];
+
+    RedNaviMTLFunction *vs2 = [RedNaviMTLFunction new];
+    vs2->name = @"vert_main"; vs2->type = MTLFunctionTypeVertex;
+    vs2->bitcode = [NSData dataWithBytes:bcBytesA length:sizeof(bcBytesA)];
+    vs2->fcs = @[@{@"index": @0, @"data": [NSData dataWithBytes:&fcVal1 length:4]}];
+
+    RedNaviMTLFunction *fs = [RedNaviMTLFunction new];
+    fs->name = @"frag_main"; fs->type = MTLFunctionTypeFragment;
+    fs->bitcode = [NSData dataWithBytes:bcBytesB length:sizeof(bcBytesB)];
+
+    MTLRenderPipelineDescriptor *d1 = [MTLRenderPipelineDescriptor new];
+    d1.label = @"AnimPass";
+    d1.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    d1.colorAttachments[0].blendingEnabled = YES;
+    d1.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+    d1.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    d1.vertexDescriptor.attributes[0].format = MTLVertexFormatFloat4;
+    d1.vertexDescriptor.attributes[0].offset = 0;
+    d1.vertexDescriptor.attributes[0].bufferIndex = 0;
+    d1.vertexDescriptor.layouts[0].stride = 16;
+
+    MTLRenderPipelineDescriptor *d2 = [d1 copy];
+    NSData *k1 = rn_render_pso_cache_key(nil, (rn_vk *)(uintptr_t)0x1234, d1, vs1, fs);
+    NSData *k2 = rn_render_pso_cache_key(nil, (rn_vk *)(uintptr_t)0x1234, d2, vs2, fs);
+    assert([k1 isEqualToData:k2]);
+
+    // Changing label, blend, color format, vertex layout, or function constant yields a distinct key.
+    MTLRenderPipelineDescriptor *dDiff = [d1 copy];
+    dDiff.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+    assert(![k1 isEqualToData:rn_render_pso_cache_key(nil, (rn_vk *)(uintptr_t)0x1234, dDiff, vs2, fs)]);
+    dDiff = [d1 copy];
+    dDiff.label = @"OtherPass";
+    assert(![k1 isEqualToData:rn_render_pso_cache_key(nil, (rn_vk *)(uintptr_t)0x1234, dDiff, vs2, fs)]);
+    uint32_t fcVal2 = 2;
+    vs2->fcs = @[@{@"index": @0, @"data": [NSData dataWithBytes:&fcVal2 length:4]}];
+    assert(![k1 isEqualToData:rn_render_pso_cache_key(nil, (rn_vk *)(uintptr_t)0x1234, d2, vs2, fs)]);
+    vs2->fcs = @[@{@"index": @0, @"data": [NSData dataWithBytes:&fcVal1 length:4]}];
+
+    // Store, lookup, reflection upgrade, and LRU eviction (cap = RN_MTL_RENDER_PSO_CACHE_CAP).
+    RedNaviMTLRenderPipelineState *p1 = [RedNaviMTLRenderPipelineState new];
+    rn_render_pso_cache_store(k1, p1);
+    assert(rn_render_pso_cache_lookup(k1, NO) == p1);
+    assert(rn_render_pso_cache_lookup(k1, YES) == nil); // upgrades cleanly when reflection is requested
+    RedNaviMTLRenderPipelineState *p1Refl = [RedNaviMTLRenderPipelineState new];
+    p1Refl->hasReflBindings = YES;
+    rn_render_pso_cache_store(k1, p1Refl);
+    assert(rn_render_pso_cache_lookup(k1, YES) == p1Refl);
+
+    // Fill remaining slots and one more to evict the oldest unused entry, while p1Refl stays hot.
+    NSMutableArray<NSData *> *extraKeys = [NSMutableArray new];
+    for (unsigned i = 1; i <= RN_MTL_RENDER_PSO_CACHE_CAP; i++) {
+        NSData *ek = [NSData dataWithBytes:&i length:sizeof(i)];
+        RedNaviMTLRenderPipelineState *ep = [RedNaviMTLRenderPipelineState new];
+        rn_render_pso_cache_store(ek, ep);
+        [extraKeys addObject:ek];
+        if (i == 1) (void)rn_render_pso_cache_lookup(k1, YES); // touch k1 so ek[0] becomes LRU
+    }
+    assert(rn_render_pso_cache_lookup(k1, YES) == p1Refl);
+    assert(rn_render_pso_cache_lookup(extraKeys[0], NO) == nil);
+
+    // Dead pipelines and null compute pipelines are never cached.
+    RedNaviMTLRenderPipelineState *dead = [RedNaviMTLRenderPipelineState new];
+    dead->dead = YES;
+    NSData *deadKey = [NSData dataWithBytes:"dead" length:4];
+    rn_render_pso_cache_store(deadKey, dead);
+    assert(rn_render_pso_cache_lookup(deadKey, NO) == nil);
+
+    NSData *ck1 = rn_compute_pso_cache_key(nil, (rn_vk *)(uintptr_t)0x1234, fs, @"CompPass", 256);
+    RedNaviMTLComputePipelineState *cpEmpty = [RedNaviMTLComputePipelineState new];
+    rn_compute_pso_cache_store(ck1, cpEmpty);
+    assert(rn_compute_pso_cache_lookup(ck1, NO) == nil);
+    RedNaviMTLComputePipelineState *cpOk = [RedNaviMTLComputePipelineState new];
+    cpOk->c = (rn_vk_compute *)(uintptr_t)0x1;
+    rn_compute_pso_cache_store(ck1, cpOk);
+    assert(rn_compute_pso_cache_lookup(ck1, NO) == cpOk);
+    cpOk->c = NULL;
+    rn_clear_pso_caches();
+}
+
 int main(void) {
     alarm(15);
     @autoreleasepool {
@@ -603,7 +723,9 @@ int main(void) {
         test_dawn_events_and_async_compile();
         test_gate_policy();
         test_vt_bridge_lazy_policy();
-        puts("Metal callbacks, frame conflicts, event boundaries, 4K IOSurface damage, gate policy, and lazy VT bridge: PASS");
+        test_iosurface_alive_probe();
+        test_pso_cache_keys_and_lru();
+        puts("Metal callbacks, frame conflicts, event boundaries, 4K IOSurface damage, gate policy, lazy VT bridge, and IOSurface alive probe: PASS");
     }
     return 0;
 }

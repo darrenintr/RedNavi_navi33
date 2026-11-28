@@ -405,6 +405,15 @@ static void test_surface_seed(void) {
     assert(rn_surface_seed_wrapper_unchanged(1, 1, 1, 1, 1));
     assert(!rn_surface_seed_wrapper_unchanged(0, 0, 1, 1, 1));  // fresh wrapper over recycled IOSurfaceID with same seed
     assert(!rn_surface_seed_wrapper_unchanged(1, 2, 1, 1, 1));  // wrapper saw a different seed than cached image
+    assert(rn_surface_seed_dma_next_clean(0, 0, 0, 1, 0) == 0);   // fresh wrapper keeps clean=0
+    assert(rn_surface_seed_dma_next_clean(0, 0, 1, 0, 0) == 0);   // missing cache seed keeps clean=0
+    assert(rn_surface_seed_dma_next_clean(0, 1, 1, 1, 3) == 3);   // untrusted surface stays at 3
+    assert(rn_surface_seed_dma_next_clean(1, 0, 1, 1, 3) == 3);   // shared VRAM stays at 3
+    unsigned dmaClean = 0;
+    for (unsigned step = 0; step < 8; step++)
+        dmaClean = rn_surface_seed_dma_next_clean(0, 0, 1, 1, dmaClean);
+    assert(dmaClean == 8);
+    assert(rn_surface_seed_dma_next_clean(0, 0, 1, 1, UINT32_MAX) == UINT32_MAX);
     assert(rn_surface_requires_pixel_check(1920, 24));
     assert(rn_surface_requires_pixel_check(1876, 24));
     assert(rn_surface_requires_pixel_check(3840, 48));
@@ -578,17 +587,17 @@ static void init_slab_mock_vk(rn_vk *svk) {
 static void test_slab_suballoc(void) {
     rn_vk svk;
     init_slab_mock_vk(&svk);
-    // Small host-visible buffers reuse a single cached GTT slab and keep disjoint aligned offsets.
-    slabMock.reqSize = 64 * 1024;
+    // Buffers > RN_BUF_CACHE_MAX_BYTES and <= RN_VK_BUF_SLAB_MAX reuse a single cached GTT slab and keep disjoint aligned offsets.
+    slabMock.reqSize = 128 * 1024;
     slabMock.reqAlign = 256;
-    rn_vk_buffer *b0 = rn_vk_buffer_create(&svk, 64 * 1024);
-    rn_vk_buffer *b1 = rn_vk_buffer_create(&svk, 64 * 1024);
-    rn_vk_buffer *b2 = rn_vk_buffer_create(&svk, 64 * 1024);
+    rn_vk_buffer *b0 = rn_vk_buffer_create(&svk, 128 * 1024);
+    rn_vk_buffer *b1 = rn_vk_buffer_create(&svk, 128 * 1024);
+    rn_vk_buffer *b2 = rn_vk_buffer_create(&svk, 128 * 1024);
     assert(b0 && b1 && b2 && slabMock.mems == 1 && slabMock.maps == 1);
     assert(slabMock.lastAllocSize == RN_VK_BUF_SLAB_BYTES && slabMock.lastAllocType == 1);
     assert(b0->slab == b1->slab && b1->slab == b2->slab);
-    assert(b0->slabRegion.offset == 0 && b1->slabRegion.offset == 64 * 1024 && b2->slabRegion.offset == 128 * 1024);
-    assert((uint8_t *)b1->map == (uint8_t *)b0->map + 64 * 1024);
+    assert(b0->slabRegion.offset == 0 && b1->slabRegion.offset == 128 * 1024 && b2->slabRegion.offset == 256 * 1024);
+    assert((uint8_t *)b1->map == (uint8_t *)b0->map + 128 * 1024);
 
     // Oversized buffers (> RN_VK_BUF_SLAB_MAX) bypass the slab pool cleanly.
     slabMock.reqSize = RN_VK_BUF_SLAB_MAX + 4096;
@@ -599,7 +608,7 @@ static void test_slab_suballoc(void) {
 
     // Fill slab #1 and spill into slab #2, then verify empty-slab retention keeps at most 1 idle slab.
     slabMock.reqSize = RN_VK_BUF_SLAB_MAX;
-    const unsigned cap = (unsigned)((RN_VK_BUF_SLAB_BYTES - 3 * 64 * 1024) / RN_VK_BUF_SLAB_MAX);
+    const unsigned cap = (unsigned)((RN_VK_BUF_SLAB_BYTES - 3 * 128 * 1024) / RN_VK_BUF_SLAB_MAX);
     rn_vk_buffer *fill[16] = {0};
     for (unsigned i = 0; i <= cap; i++) fill[i] = rn_vk_buffer_create(&svk, RN_VK_BUF_SLAB_MAX);
     assert(slabMock.mems == 3); // slab #2 allocated on spill
@@ -1508,20 +1517,135 @@ static void test_dynamic_render_state_and_pipecache(void) {
     pthread_mutex_destroy(&dvk.submitLock);
 }
 
+static VkResult test_mock_create_sampler(VkDevice d, const VkSamplerCreateInfo *ci,
+                                         const VkAllocationCallbacks *a, VkSampler *out) {
+    (void)d; (void)ci; (void)a;
+    *out = (VkSampler)(uintptr_t)(++slabMock.mems);
+    return VK_SUCCESS;
+}
+static void test_mock_destroy_sampler(VkDevice d, VkSampler s, const VkAllocationCallbacks *a) {
+    (void)d; (void)s; (void)a;
+    slabMock.freedMems++;
+}
+
+static void test_small_buffer_and_upload_cache(void) {
+    rn_vk svk;
+    init_slab_mock_vk(&svk);
+    slabMock.reqSize = 256;
+    slabMock.reqAlign = 256;
+
+    // Slab-backed small buffers (b->mem == NULL, b->slab != NULL) must hit bufCache and return zeroed.
+    rn_vk_buffer *small = rn_vk_buffer_create(&svk, 64);
+    assert(small && small->slab && !small->mem && slabMock.mems == 1 && slabMock.bufs == 1);
+    memset(rn_vk_buffer_contents(small), 0xa5, small->size);
+    rn_vk_buffer_destroy(&svk, small);
+    assert(svk.bufCacheCount == 1);
+
+    rn_vk_buffer *reused = rn_vk_buffer_create(&svk, 64);
+    assert(reused == small && slabMock.mems == 1 && slabMock.bufs == 1 && svk.bufCacheCount == 0);
+    const uint8_t *bytes = rn_vk_buffer_contents(reused);
+    for (size_t i = 0; i < reused->size; i++) assert(bytes[i] == 0);
+    rn_vk_buffer_destroy(&svk, reused);
+
+    // Non-power-of-two upload buffers reuse uploadCache via power-of-two size class.
+    rn_vk_buffer *up = rn_vk_upload_acquire(&svk, 80);
+    assert(up && up->size == 256 && slabMock.mems == 1);
+    rn_vk_upload_release(&svk, up);
+    rn_vk_buffer *upAgain = rn_vk_upload_acquire(&svk, 80);
+    assert(upAgain == up && slabMock.mems == 1);
+    rn_vk_upload_release(&svk, upAgain);
+
+    assert(image_cache_purge(&svk) == 1);
+    assert(svk.bufCacheCount == 0 && svk.bufCacheBytes == 0 && slabMock.freedMems == 1);
+    pthread_mutex_destroy(&svk.retireLock);
+    pthread_mutex_destroy(&svk.slabLock);
+    pthread_mutex_destroy(&svk.renderPoolLock);
+    pthread_mutex_destroy(&svk.submitLock);
+}
+
+static int test_all_dead_helper(uint32_t sid) { (void)sid; return 0; }
+
+static void test_stage_pool_sub_mb_and_lazy_zero(void) {
+    unsetenv("RN_VK_SURFACE_RECYCLE");
+    unsetenv("RN_VK_DISABLE_IMAGE_CACHE");
+    configure_vk_env();
+    rn_vk_set_surface_alive(NULL);
+
+    rn_vk svk;
+    init_slab_mock_vk(&svk);
+    svk.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+
+    // 1. Sub-1 MiB staging buffers above RN_VK_BUF_SLAB_MAX (e.g. 640 KiB) enter stagePool.
+    const size_t subMbBytes = RN_VK_BUF_SLAB_MAX + (128u << 10);
+    slabMock.reqSize = subMbBytes;
+    slabMock.reqAlign = 4096;
+    rn_vk_buffer *st = rn_vk_buffer_create(&svk, subMbBytes);
+    assert(st && stage_pool_put(&svk, st) == 1 && svk.stagePoolBytes == subMbBytes);
+    assert(stage_take_recycled(&svk, subMbBytes) == st && svk.stagePoolBytes == 0);
+    rn_vk_buffer_destroy(&svk, st);
+
+    // 2. Recycling a dead surface keeps stageNeedsZero=1 lazily until CPU requests staging.
+    uint8_t stageBuf[96];
+    memset(stageBuf, 0x5a, sizeof(stageBuf));
+    rn_vk_image *donor = cached_surface(0, 16, sizeof(stageBuf));
+    donor->surfId = 7001;
+    donor->stage->map = stageBuf;
+    rn_vk_image_destroy(&svk, donor);
+
+    rn_vk_set_surface_alive(test_all_dead_helper);
+    rn_vk_image *fresh = rn_vk_image_create_surface_plane(&svk, RN_VK_BGRA8, 3, 6, 7002, 0, 16);
+    assert(fresh == donor && fresh->stageNeedsZero == 1 && fresh->dirty == 1);
+    assert(stageBuf[0] == 0x5a);
+    uint8_t *freshBytes = rn_vk_image_staging(fresh);
+    assert(freshBytes == stageBuf && fresh->stageNeedsZero == 0);
+    for (size_t i = 0; i < sizeof(stageBuf); i++) assert(freshBytes[i] == 0);
+    rn_vk_set_surface_alive(NULL);
+    fresh->allocationBytes = RN_VK_IMAGE_CACHE_BYTES + 4096;
+    free(fresh->stage);
+    fresh->stage = NULL;
+    rn_vk_image_destroy(&svk, fresh);
+    assert(image_cache_purge(&svk) >= 0);
+
+    pthread_mutex_destroy(&svk.retireLock);
+    pthread_mutex_destroy(&svk.slabLock);
+    pthread_mutex_destroy(&svk.renderPoolLock);
+    pthread_mutex_destroy(&svk.submitLock);
+}
+
+static void test_sampler_cache(void) {
+    rn_vk svk;
+    init_slab_mock_vk(&svk);
+    svk.CreateSampler = test_mock_create_sampler;
+    svk.DestroySampler = test_mock_destroy_sampler;
+    svk.mirrorClampToEdge = VK_TRUE;
+    svk.maxAnisotropy = 16.0f;
+
+    rn_vk_sampler_desc a = {.min_filter = 1, .mag_filter = 1, .mip_filter = 0, .address = {1, 1, 1}, .lod_min = -0.0f, .lod_max = 1000.0f, .max_anisotropy = 1.0f};
+    rn_vk_sampler_desc b = {.min_filter = 1, .mag_filter = 1, .mip_filter = 0, .address = {1, 1, 1}, .lod_min = 0.0f, .lod_max = 4.0f, .max_anisotropy = 0.0f};
+    rn_vk_sampler *sa = rn_vk_sampler_create(&svk, &a);
+    rn_vk_sampler *sb = rn_vk_sampler_create(&svk, &b);
+    assert(sa && sb == sa && sa->refs == 2 && slabMock.mems == 1);
+    rn_vk_sampler_destroy(&svk, sb);
+    assert(sa->refs == 1 && slabMock.freedMems == 0);
+    rn_vk_sampler_destroy(&svk, sa);
+    assert(sa->refs == 0 && slabMock.freedMems == 0);
+    rn_vk_sampler *sc = rn_vk_sampler_create(&svk, &a);
+    assert(sc == sa && sc->refs == 1 && slabMock.mems == 1);
+    rn_vk_sampler_destroy(&svk, sc);
+    sampler_cache_clear(&svk);
+    assert(slabMock.freedMems == 1);
+
+    pthread_mutex_destroy(&svk.retireLock);
+    pthread_mutex_destroy(&svk.slabLock);
+    pthread_mutex_destroy(&svk.renderPoolLock);
+    pthread_mutex_destroy(&svk.submitLock);
+}
+
 #ifdef __APPLE__
 static void test_async_reclaim_drain(void) {
     gpu.timeout = 0;
     gpu.reject = 0;
     gpu.recovery_result = VK_SUCCESS;
-    // Drain any cached small buffers from earlier tests so cache hit/miss assertions are deterministic.
-    for (;;) {
-        rn_vk_buffer *drained = NULL;
-        pthread_mutex_lock(&g_buf_cache_lock);
-        if (g_buf_cache_n) drained = g_buf_cache[--g_buf_cache_n];
-        pthread_mutex_unlock(&g_buf_cache_lock);
-        if (!drained) break;
-        free(drained);
-    }
 
     rn_vk vk;
     init_slab_mock_vk(&vk);
@@ -1564,7 +1688,7 @@ static void test_async_reclaim_drain(void) {
     signal_fence(inFlight);
     assert(!rn_vk_render_batch_retire(batch));
 
-    // Small buffer must be immediately available in g_buf_cache with zero new VkDeviceMemory allocation.
+    // Small buffer must be immediately available in vk.bufCache with zero new VkDeviceMemory allocation.
     rn_vk_buffer *reused = rn_vk_buffer_create(&vk, 512);
     assert(reused == smallBuf && slabMock.mems == memsAfterSmall + 1);
 
@@ -1626,6 +1750,9 @@ int main(void) {
     test_damage_upload(&vk);
     test_surface_cache(&vk);
     test_slab_suballoc();
+    test_small_buffer_and_upload_cache();
+    test_stage_pool_sub_mb_and_lazy_zero();
+    test_sampler_cache();
     test_batched_host_copy();
     test_render_fixes();
     test_ms_patch_and_shared_vram();

@@ -50,13 +50,16 @@ typedef void (*rn_bridge_read_only_host_import_fn)(const void *, size_t);
 typedef int (*rn_bridge_scanout_fn)(uint32_t, uint32_t *, uint32_t *, uint32_t *, void **, size_t *);
 
 #define RN_VK_UPLOAD_CACHE_COUNT 64
-#define RN_VK_UPLOAD_CACHE_LIMIT 4096
+#define RN_VK_UPLOAD_CACHE_LIMIT 65536
+#define RN_BUF_CACHE_MAX_BYTES 65536
+#define RN_BUF_CACHE_SLOTS 256
+#define RN_BUF_CACHE_MAX_TOTAL_BYTES (4u << 20)
 #define RN_VK_FENCE_CACHE_COUNT 8
 #define RN_VK_RENDER_POOL_DEPTH (RN_VK_FRAME_SLOTS + 1)
 #define RN_VK_BUF_SLAB_BYTES (4u << 20)
 #define RN_VK_BUF_SLAB_MAX (512u << 10)
-#define RN_VK_IMG_SLAB_BYTES (16u << 20)
-#define RN_VK_IMG_SLAB_MAX (2u << 20)
+#define RN_VK_IMG_SLAB_BYTES (64u << 20)
+#define RN_VK_IMG_SLAB_MAX (16u << 20)
 #define RN_VK_SLAB_KEEP_EMPTY 1u
 // The compositor asks for a texture of every surface it draws, every frame. The image of a surface is kept, with its host copy, so that the
 // comparison of an unchanged surface has a baseline and no allocation is made per frame. The bytes cover the working set of the compositor;
@@ -66,8 +69,10 @@ typedef int (*rn_bridge_scanout_fn)(uint32_t, uint32_t *, uint32_t *, uint32_t *
 #define RN_VK_IMAGE_CACHE_STAGE_BYTES (48u << 20)
 // The alive check is a kernel call: a scan asks it about at most this many candidates that passed every cheap test.
 #define RN_VK_RECYCLE_LOOKUPS 16
-#define RN_VK_STAGE_POOL_COUNT 12
+#define RN_VK_STAGE_POOL_COUNT 24
+#define RN_VK_STAGE_POOL_MIN_BYTES (RN_VK_BUF_SLAB_MAX + 1u)
 #define RN_VK_STAGE_POOL_BYTES (96u << 20)
+#define RN_VK_SAMPLER_CACHE_SLOTS 128
 // Large image transfers run faster through a device-local buffer than straight
 // between host memory and the image. One fixed buffer serves every transfer; it
 // is never resized, so a command buffer in flight cannot lose its backing store.
@@ -177,6 +182,10 @@ struct rn_vk {
     VkFence fenceCache[RN_VK_FENCE_CACHE_COUNT];
     unsigned fenceCacheCount;
     rn_vk_buffer *uploadCache[RN_VK_UPLOAD_CACHE_COUNT];
+    rn_vk_buffer *bufCache[RN_BUF_CACHE_SLOTS];
+    unsigned bufCacheCount;
+    size_t bufCacheBytes;
+    rn_vk_sampler *samplerCache[RN_VK_SAMPLER_CACHE_SLOTS];
     VkBuffer bounce;
     VkDeviceMemory bounceMemory;
     int bounceTried;
@@ -285,7 +294,7 @@ static int vk_disable_descriptor_cache;
 static int vk_disable_suballoc;
 static int vk_direct_transfer;
 static int vk_surface_recycle;
-static rn_vk_surface_alive_fn surface_alive_fn;
+static _Atomic(rn_vk_surface_alive_fn) surface_alive_fn;
 static size_t vk_image_cache_bytes_limit = RN_VK_IMAGE_CACHE_BYTES;
 static size_t vk_image_cache_stage_limit = RN_VK_IMAGE_CACHE_STAGE_BYTES;
 static void configure_vk_env(void) {
@@ -428,6 +437,7 @@ struct rn_vk_buffer {
     uint8_t deviceLocal;
     uint8_t needsZero;
     uint8_t externalHost;
+    uint8_t noCache;
     rn_vk_heap *heap;
     rn_heap_region region;
     rn_vk_slab *slab;
@@ -491,8 +501,14 @@ struct rn_vk_image {
     VkBufferView bufView;                     // MTLTextureTypeTextureBuffer backing
     rn_vk_buffer *bufBacking;
     uint8_t isBufferView;
+    uint8_t stageNeedsZero;
 };
-struct rn_vk_sampler { VkSampler s; };
+struct rn_vk_sampler {
+    VkSampler s;
+    rn_vk_sampler_desc key;
+    uint32_t refs;
+    uint8_t cached;
+};
 typedef struct { uint32_t l[3]; VkPipeline pipe; } rn_vk_compute_variant;
 struct rn_vk_compute {
     VkShaderModule sm; VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkDescriptorPool dp; VkDescriptorSet ds;
@@ -511,6 +527,9 @@ static void seterr(char *err, size_t n, const char *what, long v) { if (err && n
 static int stage_pool_purge(rn_vk *vk);
 static int image_cache_purge(rn_vk *vk);
 static int slab_purge_empty(rn_vk *vk);
+static int buf_cache_purge(rn_vk *vk);
+static int upload_cache_purge(rn_vk *vk);
+static void sampler_cache_clear(rn_vk *vk);
 
 // Why the last pass or dispatch was refused: the check that refused it, with the numbers it saw. The plug-in reads it and writes it in its log.
 static void vk_err(rn_vk *vk, const char *fmt, ...) {
@@ -1646,6 +1665,7 @@ void rn_vk_close(rn_vk *vk) {
         rn_vk_buffer_destroy(vk, vk->uploadCache[i]);
         vk->uploadCache[i] = NULL;
     }
+    buf_cache_purge(vk);
     slab_purge_empty(vk);
     drain_retired(vk);
     stage_pool_purge(vk);
@@ -1656,6 +1676,7 @@ void rn_vk_close(rn_vk *vk) {
     for (unsigned i = 0; i < vk->fenceCacheCount; i++)
         if (vk->fenceCache[i]) vk->DestroyFence(vk->dev, vk->fenceCache[i], NULL);
     vk->fenceCacheCount = 0;
+    sampler_cache_clear(vk);
     pipecache_close(vk);
     if (vk->dev && vk->pcache) vk->DestroyPipelineCache(vk->dev, vk->pcache, NULL);
     if (vk->dev && vk->pool) vk->DestroyCommandPool(vk->dev, vk->pool, NULL);
@@ -1997,7 +2018,7 @@ static void slab_destroy_now(rn_vk *vk, rn_vk_slab *slab) {
 
 static void buffer_destroy_now(rn_vk *vk, rn_vk_buffer *b);
 static void image_destroy_now(rn_vk *vk, rn_vk_image *im);
-static int buffer_try_cache(rn_vk_buffer *b);
+static int buffer_try_cache(rn_vk *vk, rn_vk_buffer *b);
 static int stage_pool_put(rn_vk *vk, rn_vk_buffer *stage);
 
 static int retire_try_defer(rn_vk *vk, rn_vk_buffer *buffer, rn_vk_image *image, rn_vk_slab *slab) {
@@ -2069,7 +2090,7 @@ static void drain_retired(rn_vk *vk) {
         while (cur) {
             rn_vk_retired *next = cur->next;
             cur->next = NULL;
-            if (cur->buffer && buffer_try_cache(cur->buffer)) cur->buffer = NULL;
+            if (cur->buffer && buffer_try_cache(vk, cur->buffer)) cur->buffer = NULL;
             if (cur->image && !cur->image->base && cur->image->stage && stage_pool_put(vk, cur->image->stage))
                 cur->image->stage = NULL;
             if (!cur->buffer && !cur->image && !cur->slab) {
@@ -2149,24 +2170,30 @@ static int slab_purge_empty(rn_vk *vk) {
 }
 
 // Small buffers come and go at a high rate (every draw with setVertexBytes / setFragmentBytes makes one): each is a Vulkan buffer, a buffer object in the kernel, a CPU mapping and a GPU
-// address, and freeing it undoes all of that, a few kernel calls each way (the sample of the compositor showed them as the largest cost of a commit). Freed small buffers are kept, by exact
+// address, and freeing it undoes all of that, a few kernel calls each way (the sample of the compositor showed them as the largest cost of a commit). Freed small buffers are kept per-device, by exact
 // size class (a power of two, so a buffer is up to twice the size asked for), and handed out again zeroed.
-#define RN_BUF_CACHE_MAX_BYTES 65536
-#define RN_BUF_CACHE_SLOTS 1024
-static rn_vk_buffer *g_buf_cache[RN_BUF_CACHE_SLOTS];
-static unsigned g_buf_cache_n;
-static pthread_mutex_t g_buf_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 uint64_t rn_vk_bufstat[6];                                    // hit, miss (small), big, kept on free, dropped on free (cache full), largest big size; read by the commit statistics
+static size_t small_buf_size_class(size_t bytes) {
+    size_t cls = 256;
+    while (cls < bytes) cls <<= 1;
+    return cls;
+}
 rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes) {
     if (bytes > RN_BUF_CACHE_MAX_BYTES) { __atomic_fetch_add(&rn_vk_bufstat[2], 1, __ATOMIC_RELAXED); if (bytes > rn_vk_bufstat[5]) rn_vk_bufstat[5] = bytes; }
     if (bytes <= RN_BUF_CACHE_MAX_BYTES) {                       // size classes (powers of two from 256 bytes): sizes of setBytes data vary, an exact match almost never hit
-        size_t cls = 256; while (cls < bytes) cls <<= 1;
-        bytes = cls;
+        bytes = small_buf_size_class(bytes);
         rn_vk_buffer *hit = NULL;
-        pthread_mutex_lock(&g_buf_cache_lock);
-        for (unsigned i = 0; i < g_buf_cache_n; i++)
-            if (g_buf_cache[i]->size == bytes) { hit = g_buf_cache[i]; g_buf_cache[i] = g_buf_cache[--g_buf_cache_n]; break; }
-        pthread_mutex_unlock(&g_buf_cache_lock);
+        pthread_mutex_lock(&vk->renderPoolLock);
+        for (unsigned i = 0; i < vk->bufCacheCount; i++) {
+            if (vk->bufCache[i]->size == bytes) {
+                hit = vk->bufCache[i];
+                vk->bufCache[i] = vk->bufCache[--vk->bufCacheCount];
+                vk->bufCache[vk->bufCacheCount] = NULL;
+                vk->bufCacheBytes -= hit->size;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&vk->renderPoolLock);
         if (hit) { __atomic_fetch_add(&rn_vk_bufstat[0], 1, __ATOMIC_RELAXED); memset(hit->map, 0, bytes ? bytes : 1); return hit; }
         __atomic_fetch_add(&rn_vk_bufstat[1], 1, __ATOMIC_RELAXED);
     }
@@ -2370,20 +2397,60 @@ fail:
 uint64_t rn_vk_buffer_heap_offset(const rn_vk_buffer *buffer) { return buffer->region.offset; }
 int rn_vk_buffer_make_aliasable(rn_vk_buffer *buffer) { return buffer->heap && heap_give(buffer->heap, &buffer->region); }
 
-static int buffer_try_cache(rn_vk_buffer *b) {
-    if (!b || !b->map || b->externalHost || b->deviceLocal || !b->buf || !b->mem || b->size > RN_BUF_CACHE_MAX_BYTES)
+static int buffer_try_cache(rn_vk *vk, rn_vk_buffer *b) {
+    if (!vk || vk->closing || vk->quarantined || vk->deviceFailed || !b || b->noCache || !b->map ||
+        b->externalHost || b->deviceLocal || b->heap || !b->buf || (!b->mem && !b->slab) ||
+        b->size > RN_BUF_CACHE_MAX_BYTES)
         return 0;
     int kept = 0;
-    pthread_mutex_lock(&g_buf_cache_lock);
-    if (g_buf_cache_n < RN_BUF_CACHE_SLOTS) { g_buf_cache[g_buf_cache_n++] = b; kept = 1; }
-    pthread_mutex_unlock(&g_buf_cache_lock);
+    pthread_mutex_lock(&vk->renderPoolLock);
+    if (vk->bufCacheCount < RN_BUF_CACHE_SLOTS && b->size <= RN_BUF_CACHE_MAX_TOTAL_BYTES - vk->bufCacheBytes) {
+        vk->bufCache[vk->bufCacheCount++] = b;
+        vk->bufCacheBytes += b->size;
+        kept = 1;
+    }
+    pthread_mutex_unlock(&vk->renderPoolLock);
     __atomic_fetch_add(&rn_vk_bufstat[kept ? 3 : 4], 1, __ATOMIC_RELAXED);
     return kept;
 }
 
+static int buf_cache_purge(rn_vk *vk) {
+    if (!vk) return 0;
+    rn_vk_buffer *idle[RN_BUF_CACHE_SLOTS];
+    pthread_mutex_lock(&vk->renderPoolLock);
+    const unsigned n = vk->bufCacheCount;
+    if (n) memcpy(idle, vk->bufCache, n * sizeof(idle[0]));
+    memset(vk->bufCache, 0, sizeof(vk->bufCache));
+    vk->bufCacheCount = 0;
+    vk->bufCacheBytes = 0;
+    pthread_mutex_unlock(&vk->renderPoolLock);
+    for (unsigned i = 0; i < n; i++) {
+        idle[i]->noCache = 1;
+        rn_vk_buffer_destroy(vk, idle[i]);
+    }
+    return n > 0;
+}
+
+static int upload_cache_purge(rn_vk *vk) {
+    if (!vk) return 0;
+    rn_vk_buffer *idle[RN_VK_UPLOAD_CACHE_COUNT];
+    int had = 0;
+    pthread_mutex_lock(&vk->renderPoolLock);
+    memcpy(idle, vk->uploadCache, sizeof(idle));
+    memset(vk->uploadCache, 0, sizeof(vk->uploadCache));
+    for (unsigned i = 0; i < RN_VK_UPLOAD_CACHE_COUNT; i++) if (idle[i]) had = 1;
+    pthread_mutex_unlock(&vk->renderPoolLock);
+    for (unsigned i = 0; i < RN_VK_UPLOAD_CACHE_COUNT; i++) {
+        if (!idle[i]) continue;
+        idle[i]->noCache = 1;
+        rn_vk_buffer_destroy(vk, idle[i]);
+    }
+    return had;
+}
+
 static void buffer_destroy_now(rn_vk *vk, rn_vk_buffer *b) {
     if (!b || vk->quarantined) return;
-    if (buffer_try_cache(b)) return;
+    if (buffer_try_cache(vk, b)) return;
     if (b->buf) vk->DestroyBuffer(vk->dev, b->buf, NULL);
     if (b->heap) heap_give(b->heap, &b->region);
     if (b->slab) slab_free(vk, b->slab, &b->slabRegion);
@@ -2418,9 +2485,10 @@ static void buffer_destroy_async(rn_vk *vk, rn_vk_buffer *b) {
 rn_vk_buffer *rn_vk_upload_acquire(rn_vk *vk, size_t bytes) {
     rn_vk_buffer *buffer = NULL;
     if (bytes <= RN_VK_UPLOAD_CACHE_LIMIT) {
+        const size_t cls = small_buf_size_class(bytes);
         pthread_mutex_lock(&vk->renderPoolLock);
         for (unsigned i = 0; i < RN_VK_UPLOAD_CACHE_COUNT; i++) {
-            if (!vk->uploadCache[i] || vk->uploadCache[i]->size != bytes) continue;
+            if (!vk->uploadCache[i] || vk->uploadCache[i]->size != cls) continue;
             buffer = vk->uploadCache[i];
             vk->uploadCache[i] = NULL;
             break;
@@ -2431,8 +2499,8 @@ rn_vk_buffer *rn_vk_upload_acquire(rn_vk *vk, size_t bytes) {
 }
 
 void rn_vk_upload_release(rn_vk *vk, rn_vk_buffer *buffer) {
-    if (vk->quarantined) return;
-    if (buffer->size <= RN_VK_UPLOAD_CACHE_LIMIT) {
+    if (!vk || !buffer || vk->quarantined) return;
+    if (!vk->closing && !vk->deviceFailed && buffer->size <= RN_VK_UPLOAD_CACHE_LIMIT) {
         pthread_mutex_lock(&vk->renderPoolLock);
         // Keep the most recent sizes if an alternating workload fills the cache.
         rn_vk_buffer *evicted = vk->uploadCache[RN_VK_UPLOAD_CACHE_COUNT - 1];
@@ -2441,7 +2509,7 @@ void rn_vk_upload_release(rn_vk *vk, rn_vk_buffer *buffer) {
         pthread_mutex_unlock(&vk->renderPoolLock);
         buffer = evicted;
     }
-    rn_vk_buffer_destroy(vk, buffer);
+    if (buffer) rn_vk_buffer_destroy(vk, buffer);
 }
 
 static VkSamplerCreateInfo sampler_info(const rn_vk *vk, const rn_vk_sampler_desc *d, VkSamplerReductionModeCreateInfo *redOut) {
@@ -2536,18 +2604,110 @@ uint32_t rn_vk_max_texel_buffer_elements(const rn_vk *vk) { return vk ? vk->maxT
 float rn_vk_timestamp_period(const rn_vk *vk) { return vk ? vk->timestampPeriod : 0.0f; }
 uint32_t rn_vk_timestamp_valid_bits(const rn_vk *vk) { return vk ? vk->timestampValidBits : 0; }
 
+static rn_vk_sampler_desc canonical_sampler_desc(const rn_vk_sampler_desc *d) {
+    rn_vk_sampler_desc k;
+    memset(&k, 0, sizeof(k));
+    k.min_filter = d->min_filter != 0;
+    k.mag_filter = d->mag_filter != 0;
+    k.mip_filter = d->mip_filter <= 2 ? d->mip_filter : 0;
+    for (int i = 0; i < 3; i++) k.address[i] = d->address[i] < 6 ? d->address[i] : 1;
+    k.pixel_coords = d->pixel_coords != 0;
+    k.border = d->border <= 2 ? d->border : 0;
+    if (k.mip_filter == 0) {
+        k.lod_min = 0.0f;
+        k.lod_max = 0.0f;
+    } else {
+        k.lod_min = d->lod_min == 0.0f ? 0.0f : d->lod_min;
+        const float lmax = d->lod_max > 1000.0f ? 1000.0f : d->lod_max;
+        k.lod_max = lmax == 0.0f ? 0.0f : lmax;
+    }
+    k.compare_enable = d->compare_enable != 0;
+    k.compare_op = k.compare_enable ? d->compare_op : 0;
+    k.max_anisotropy = d->max_anisotropy <= 1.0f ? 0.0f : d->max_anisotropy;
+    k.reduction_mode = d->reduction_mode <= 2 ? d->reduction_mode : 0;
+    return k;
+}
+
 rn_vk_sampler *rn_vk_sampler_create(rn_vk *vk, const rn_vk_sampler_desc *d) {
+    if (!vk || !d) return NULL;
+    const rn_vk_sampler_desc key = canonical_sampler_desc(d);
+    pthread_mutex_lock(&vk->renderPoolLock);
+    for (unsigned i = 0; i < RN_VK_SAMPLER_CACHE_SLOTS; i++) {
+        rn_vk_sampler *e = vk->samplerCache[i];
+        if (e && memcmp(&e->key, &key, sizeof(key)) == 0) {
+            e->refs++;
+            pthread_mutex_unlock(&vk->renderPoolLock);
+            return e;
+        }
+    }
+    pthread_mutex_unlock(&vk->renderPoolLock);
+
     rn_vk_sampler *s = calloc(1, sizeof(*s));
     if (!s) return NULL;
     VkSamplerReductionModeCreateInfo red;
     VkSamplerCreateInfo si = sampler_info(vk, d, &red);
     if (vk->CreateSampler(vk->dev, &si, NULL, &s->s) != VK_SUCCESS) { free(s); return NULL; }
+    s->key = key;
+    s->refs = 1;
+
+    rn_vk_sampler *evicted = NULL;
+    if (!vk->closing) {
+        pthread_mutex_lock(&vk->renderPoolLock);
+        int freeSlot = -1;
+        int evictSlot = -1;
+        for (unsigned i = 0; i < RN_VK_SAMPLER_CACHE_SLOTS; i++) {
+            rn_vk_sampler *e = vk->samplerCache[i];
+            if (!e) {
+                if (freeSlot < 0) freeSlot = (int)i;
+            } else if (memcmp(&e->key, &key, sizeof(key)) == 0) {
+                e->refs++;
+                pthread_mutex_unlock(&vk->renderPoolLock);
+                if (!vk->quarantined && s->s) vk->DestroySampler(vk->dev, s->s, NULL);
+                free(s);
+                return e;
+            } else if (e->refs == 0 && evictSlot < 0) {
+                evictSlot = (int)i;
+            }
+        }
+        const int target = freeSlot >= 0 ? freeSlot : evictSlot;
+        if (target >= 0) {
+            evicted = vk->samplerCache[target];
+            vk->samplerCache[target] = s;
+            s->cached = 1;
+        }
+        pthread_mutex_unlock(&vk->renderPoolLock);
+    }
+    if (evicted) {
+        if (!vk->quarantined && evicted->s) vk->DestroySampler(vk->dev, evicted->s, NULL);
+        free(evicted);
+    }
     return s;
 }
+
 void rn_vk_sampler_destroy(rn_vk *vk, rn_vk_sampler *s) {
-    if (!s || vk->quarantined) return;
+    if (!vk || !s || vk->quarantined) return;
+    if (s->cached) {
+        pthread_mutex_lock(&vk->renderPoolLock);
+        if (s->refs > 0) s->refs--;
+        pthread_mutex_unlock(&vk->renderPoolLock);
+        return;
+    }
     if (s->s) vk->DestroySampler(vk->dev, s->s, NULL);
     free(s);
+}
+
+static void sampler_cache_clear(rn_vk *vk) {
+    if (!vk) return;
+    rn_vk_sampler *entries[RN_VK_SAMPLER_CACHE_SLOTS];
+    pthread_mutex_lock(&vk->renderPoolLock);
+    memcpy(entries, vk->samplerCache, sizeof(entries));
+    memset(vk->samplerCache, 0, sizeof(vk->samplerCache));
+    pthread_mutex_unlock(&vk->renderPoolLock);
+    for (unsigned i = 0; i < RN_VK_SAMPLER_CACHE_SLOTS; i++) {
+        if (!entries[i]) continue;
+        if (!vk->quarantined && entries[i]->s) vk->DestroySampler(vk->dev, entries[i]->s, NULL);
+        free(entries[i]);
+    }
 }
 
 static VkDescriptorType desc_type(unsigned kind) {
@@ -2907,7 +3067,7 @@ unsigned rn_vk_snap_seq;
 void (*rn_vk_snap_hook)(unsigned seq, unsigned draw, uint32_t w, uint32_t h, const uint8_t *bgra);
 static int stage_pool_put(rn_vk *vk, rn_vk_buffer *stage) {
     if (!stage || vk->closing || !vk_surface_recycle || vk->deviceFailed || vk->quarantined ||
-        stage->size < (1u << 20) || stage->size > RN_VK_STAGE_POOL_BYTES) return 0;
+        stage->size < RN_VK_STAGE_POOL_MIN_BYTES || stage->size > RN_VK_STAGE_POOL_BYTES) return 0;
     rn_vk_buffer *evicted[RN_VK_STAGE_POOL_COUNT];
     unsigned n = 0, slot;
     pthread_mutex_lock(&vk->renderPoolLock);
@@ -3004,9 +3164,11 @@ static int image_cache_purge(rn_vk *vk) {
     pthread_mutex_unlock(&vk->renderPoolLock);
     for (unsigned i = 0; i < RN_VK_IMAGE_CACHE_COUNT; i++) if (idle[i]) image_destroy(vk, idle[i]);
     const int had_stages = stage_pool_purge(vk);
+    const int had_bufs = buf_cache_purge(vk);
+    const int had_uploads = upload_cache_purge(vk);
     const int purged_slabs = slab_purge_empty(vk);
     const int drained = reclaim_drain(vk);
-    return had_images || had_stages || purged_slabs || drained;
+    return had_images || had_stages || had_bufs || had_uploads || purged_slabs || drained;
 }
 
 static uint32_t mip_size(uint32_t size, uint32_t level) {
@@ -3285,8 +3447,9 @@ static rn_vk_image *init_image_contents(rn_vk_image *image) {
 // A cached image whose surface is gone can be handed to a new surface. Recycling is off without the alive
 // callback or with RN_VK_SURFACE_RECYCLE=0, and only when the card has nothing left to finish: the donor's
 // last use must be retired.
-static int surface_recycle_enabled(void) {
-    return vk_surface_recycle && surface_alive_fn != NULL;
+static rn_vk_surface_alive_fn surface_recycle_alive(void) {
+    if (!vk_surface_recycle) return NULL;
+    return atomic_load_explicit(&surface_alive_fn, memory_order_acquire);
 }
 
 static int recycle_idle(rn_vk *vk) {
@@ -3305,7 +3468,7 @@ static int image_recyclable_candidate(const rn_vk_image *idle) {
 
 // The host copy of a retired or dead surface's image can serve a new image whose staging need is close to its size.
 static rn_vk_buffer *stage_take_recycled(rn_vk *vk, size_t bytes) {
-    if (bytes < (1u << 20) || !vk_surface_recycle) return NULL;
+    if (bytes < RN_VK_STAGE_POOL_MIN_BYTES || !vk_surface_recycle) return NULL;
     rn_vk_buffer *stage = NULL;
     int slot = -1;
     pthread_mutex_lock(&vk->renderPoolLock);
@@ -3326,7 +3489,8 @@ static rn_vk_buffer *stage_take_recycled(rn_vk *vk, size_t bytes) {
     }
     pthread_mutex_unlock(&vk->renderPoolLock);
     if (stage) return stage;
-    if (!surface_recycle_enabled() || !recycle_idle(vk)) return NULL;
+    const rn_vk_surface_alive_fn alive = surface_recycle_alive();
+    if (!alive || !recycle_idle(vk)) return NULL;
     rn_vk_image *donor = NULL;
     slot = -1;
     unsigned lookups = 0;
@@ -3339,7 +3503,7 @@ static rn_vk_buffer *stage_take_recycled(rn_vk *vk, size_t bytes) {
         if (stage && (have > stage->size || (have == stage->size && idle->cacheAge >= donor->cacheAge))) continue;
         if (lookups >= RN_VK_RECYCLE_LOOKUPS) continue;
         lookups++;
-        if (surface_alive_fn(idle->surfId)) continue;
+        if (alive(idle->surfId)) continue;
         stage = idle->stage;
         donor = idle;
         slot = (int)i;
@@ -3349,6 +3513,7 @@ static rn_vk_buffer *stage_take_recycled(rn_vk *vk, size_t bytes) {
         vk->imageCacheBytes -= donor->allocationBytes;
         vk->imageCacheStageBytes -= stage->size;
         atomic_store(&donor->stage, NULL);
+        donor->stageNeedsZero = 0;
         donor->allocationBytes -= stage->size;
         atomic_fetch_add(&vk->recycledStages, 1);
     }
@@ -3390,7 +3555,8 @@ static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint3
     // No image of this surface: a cached image of a surface that is gone can take its place. The donor is the
     // oldest matching one; its state is reset below, outside the lock.
     rn_vk_image *recycled = NULL;
-    if (!im && surfId && !vk_disable_image_cache && surface_recycle_enabled() && recycle_idle(vk)) {
+    const rn_vk_surface_alive_fn alive = surface_recycle_alive();
+    if (!im && surfId && !vk_disable_image_cache && alive && recycle_idle(vk)) {
         pthread_mutex_lock(&vk->renderPoolLock);
         int slot = -1;
         unsigned lookups = 0;
@@ -3404,7 +3570,7 @@ static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint3
             if (recycled && idle->cacheAge >= recycled->cacheAge) continue;
             if (lookups >= RN_VK_RECYCLE_LOOKUPS) continue;
             lookups++;
-            if (surface_alive_fn(idle->surfId)) continue;
+            if (alive(idle->surfId)) continue;
             recycled = idle;
             slot = (int)i;
         }
@@ -3447,9 +3613,12 @@ static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint3
         recycled->dirtyEnd = 0;
         recycled->scanoutSource = 0;
         if (recycled->stage) {
-            memset(rn_vk_buffer_contents(recycled->stage), 0, recycled->stage->size);
+            recycled->stageNeedsZero = 1;
             recycled->dirty = 1;
-        } else recycled->dirty = 0;
+        } else {
+            recycled->stageNeedsZero = 0;
+            recycled->dirty = 0;
+        }
         im = recycled;
         if (im) __atomic_fetch_add(&rn_vk_imgstat[0], 1, __ATOMIC_RELAXED);
     }
@@ -3630,10 +3799,19 @@ rn_vk_image *rn_vk_image_create_buffer_view(rn_vk *vk, rn_vk_buffer *buffer, int
     im->initialized = 1;
     return im;
 }
+static inline void ensure_stage_zeroed(rn_vk_image *root) {
+    rn_vk_buffer *stage = root ? atomic_load_explicit(&root->stage, memory_order_acquire) : NULL;
+    if (stage && root->stageNeedsZero) {
+        memset(rn_vk_buffer_contents(stage), 0, stage->size);
+        root->stageNeedsZero = 0;
+    }
+}
+
 void *rn_vk_image_subresource(rn_vk_image *im, uint32_t level, uint32_t layer, uint32_t extent[3]) {
     if (!im || level >= im->levels || layer >= im->layers) return NULL;
     rn_vk_image *root = im->base ? im->base : im;
     if (!root->stage) return NULL;
+    ensure_stage_zeroed(root);
     level += im->level;
     layer += im->layer;
     const VkExtent3D e = mip_extent(root, level);
@@ -3645,7 +3823,10 @@ void *rn_vk_image_subresource(rn_vk_image *im, uint32_t level, uint32_t layer, u
 int rn_vk_image_ensure_staging(rn_vk *vk, rn_vk_image *image) {
     if (!vk || vk->deviceFailed || !image) return 0;
     rn_vk_image *root = image->base ? image->base : image;
-    if (root->stage) return 1;
+    if (root->stage) {
+        ensure_stage_zeroed(root);
+        return 1;
+    }
     if (!root->lazySurface) return 0;
     lock_submit(vk);
     if (!root->stage && realize_surface(vk, root)) {
@@ -3655,12 +3836,15 @@ int rn_vk_image_ensure_staging(rn_vk *vk, rn_vk_image *image) {
         if (!stage && image_cache_purge(vk)) stage = rn_vk_buffer_create(vk, bytes);
         if (stage) {
             memset(rn_vk_buffer_contents(stage), 0, stage->size);
+            root->stageNeedsZero = 0;
             root->allocationBytes += stage->size;
             // A surface imported by the GPU can get a CPU mirror on its first readback.
             root->dirty = !root->initialized;
             root->hostStale = root->initialized;
             root->stage = stage;
         } else g_image_err = "the host copy of the image (buffer allocation failed)";
+    } else if (root->stage) {
+        ensure_stage_zeroed(root);
     }
     const int ready = root->stage != NULL;
     unlock_submit(vk);
@@ -3689,7 +3873,7 @@ int rn_vk_image_prepare_target(rn_vk *vk, rn_vk_image *image) {
             if (!stage) stage = rn_vk_buffer_create(vk, bytes);
             if (!stage && image_cache_purge(vk)) stage = rn_vk_buffer_create(vk, bytes);
             if (stage) {
-                if (recycled) memset(rn_vk_buffer_contents(stage), 0, stage->size);
+                root->stageNeedsZero = recycled ? 1 : 0;
                 root->allocationBytes += stage->size;
                 root->stage = stage;
             } else g_image_err = "the host copy of the image (buffer allocation failed)";
@@ -3894,7 +4078,7 @@ int rn_vk_image_scanout_source(const rn_vk_image *img) {
     return root->scanoutSource;
 }
 void rn_vk_set_surface_alive(rn_vk_surface_alive_fn fn) {
-    surface_alive_fn = fn;
+    atomic_store_explicit(&surface_alive_fn, fn, memory_order_release);
 }
 void rn_vk_recycle_stats(rn_vk *vk, unsigned *images, unsigned *stages) {
     if (!vk) { if (images) *images = 0; if (stages) *stages = 0; return; }
@@ -4351,6 +4535,7 @@ static void images_in(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *const *im, uns
                 vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                     0, 1, &overwrite, 0, NULL, 0, NULL);
             }
+            ensure_stage_zeroed(r);
             transfer_image(vk, cb, r, 1);
             r->dirty = 0;
             r->dirtyFirst = 0;
@@ -4374,6 +4559,7 @@ static void images_out(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *const *im, un
         if (seen || r->hostmem) continue;                            // an image over host memory is already where the host reads it
         transfer_image(vk, cb, r, 0);
         r->gpudirty = 0;
+        r->stageNeedsZero = 0;
         done++;
     }
     if (done) {
@@ -5192,6 +5378,7 @@ static int retire_render_batch(rn_vk_render_batch *batch, int executed, int rc) 
                 if (root->stage) root->hostStale = 1;
             } else if (root->stage) {
                 root->hostStale = 0;
+                root->stageNeedsZero = 0;
             }
         }
         if (batch->hostSync) batch->hostSync->hostStale = 0;

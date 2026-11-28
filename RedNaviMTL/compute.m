@@ -17,6 +17,7 @@
 #include <mach/mach_vm.h>
 #include <mach/vm_region.h>
 #include <os/lock.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
 #import <Foundation/Foundation.h>
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"   // protocol methods newer than the deployment target are answered when Metal asks
@@ -443,6 +444,33 @@ static rn_vk_image *rn_display_vram_peek(void *tex);
 static void rn_srcdump(IOSurfaceRef surf, const uint8_t *src, size_t pitch, size_t w, size_t h);
 static void rn_cmpdump(IOSurfaceRef surf, size_t w, size_t h, const uint8_t *gpu, unsigned seq);
 static void rn_display_host_write_note(void *tex, const char *how);
+static atomic_bool g_surface_alive_disabled;
+static atomic_uint g_surface_alive_verify_budget;
+
+static int rn_iosurface_alive(uint32_t surface_id) {
+    if (!surface_id) return 0;
+    if (atomic_load_explicit(&g_surface_alive_disabled, memory_order_acquire)) return 1;
+    IOSurfaceRef surface = IOSurfaceLookup((IOSurfaceID)surface_id);
+    if (!surface) return 0;
+    CFRelease(surface);
+    return 1;
+}
+
+static BOOL rn_iosurface_lookup_probe(void) {
+    NSDictionary *props = @{
+        (__bridge NSString *)kIOSurfaceWidth: @1,
+        (__bridge NSString *)kIOSurfaceHeight: @1,
+        (__bridge NSString *)kIOSurfaceBytesPerElement: @4,
+    };
+    IOSurfaceRef probe = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    if (!probe) return NO;
+    const uint32_t sid = (uint32_t)IOSurfaceGetID(probe);
+    const BOOL alive = sid != 0 && rn_iosurface_alive(sid) == 1;
+    CFRelease(probe);
+    const BOOL gone = sid != 0 && rn_iosurface_alive(sid) == 0;
+    return alive && gone;
+}
+
 static rn_vk *rn_vk_shared(void) {
     static rn_vk *vk;
     static dispatch_once_t once;
@@ -454,6 +482,14 @@ static rn_vk *rn_vk_shared(void) {
             rn_vk_vulkan_handles(vk, &inst, &pd, &gipa);
             rn_air_set_vk_device(inst, pd, gipa);
             rn_vt_bridge_install(vk);
+            if (rn_iosurface_lookup_probe()) {
+                atomic_store_explicit(&g_surface_alive_disabled, false, memory_order_release);
+                atomic_store_explicit(&g_surface_alive_verify_budget, 4u, memory_order_release);
+                rn_vk_set_surface_alive(rn_iosurface_alive);
+                rn_log("IOSurface recycling enabled");
+            } else {
+                rn_log("IOSurface recycling disabled: IOSurfaceLookup probe failed");
+            }
             rn_log("RADV opened: %s", rn_vk_device_name(vk));
         } else rn_log("RADV not available: %s", err);
     });
@@ -511,7 +547,7 @@ BOOL rn_compute_usable(void) {
 #pragma clang diagnostic ignored "-Wprotocol"
 #pragma clang diagnostic ignored "-Wincomplete-implementation"
 
-@class RedNaviMTLComputePipelineState, RedNaviMTLFunction, RNFrameResources;
+@class RedNaviMTLComputePipelineState, RedNaviMTLFunction, RedNaviMTLBinding, RNFrameResources;
 
 static void rn_heap_mark_aliased(id<MTLHeap> heap);
 static BOOL rn_heap_is_aliased(id<MTLHeap> heap);
@@ -1103,6 +1139,17 @@ static BOOL rn_slice_rows(RedNaviMTLTexture *t, NSUInteger slice, MTLOrigin *o) 
         surfPitch = pitch;
         surfAllocSize = IOSurfaceGetAllocSize(io);
         surf = (IOSurfaceRef)CFRetain(io);
+        if (sid != 0 && !atomic_load_explicit(&g_surface_alive_disabled, memory_order_acquire)) {
+            unsigned budget = atomic_load_explicit(&g_surface_alive_verify_budget, memory_order_relaxed);
+            while (budget > 0 && !atomic_compare_exchange_weak_explicit(
+                    &g_surface_alive_verify_budget, &budget, budget - 1u,
+                    memory_order_acq_rel, memory_order_relaxed)) {}
+            if (budget > 0 && !rn_iosurface_alive(sid)) {
+                if (!atomic_exchange_explicit(&g_surface_alive_disabled, true, memory_order_acq_rel))
+                    rn_log("IOSurface recycling disabled: IOSurfaceLookup failed on live surface %u", (unsigned)sid);
+                rn_vk_set_surface_alive(NULL);
+            }
+        }
         const uint32_t curSeed = IOSurfaceGetSeed(io);
         uint32_t prevSeed = 0;
         const int hadSeed = rn_vk_image_surface_seed(img, &prevSeed, NULL, NULL);
@@ -1859,6 +1906,9 @@ typedef struct {
     NSString *label_;
     NSUInteger maxTotalThreads_;
     NSUInteger staticTgBytes_;
+    NSArray<RedNaviMTLBinding *> *reflBindings;
+    BOOL hasReflBindings;
+    uint64_t psoCacheTick;
 }
 @end
 @implementation RedNaviMTLComputePipelineState
@@ -2407,6 +2457,9 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
     _Atomic(rn_vk_render *) byKey[5 * 6];           // by primitive type, cull mode and winding
     NSMutableDictionary<NSData *, NSValue *> *depthVariants;
     BOOL dead;                                     // the pipeline could not be built: the draws of it do nothing
+    NSArray<RedNaviMTLBinding *> *reflBindings[2];
+    BOOL hasReflBindings;
+    uint64_t psoCacheTick;
 
     id<MTLDevice> dev;
     NSString *label_;
@@ -4804,9 +4857,12 @@ static BOOL rn_finish_dma_import(RNDmaImport *dma, BOOL succeeded) {
         if (succeeded && unlocked) {
             int untrusted = 0;
             unsigned clean = 0;
-            (void)rn_vk_image_surface_seed(t->img, NULL, &untrusted, &clean);
+            const int hadSeed = rn_vk_image_surface_seed(t->img, NULL, &untrusted, &clean);
+            clean = rn_surface_seed_dma_next_clean(sgen != 0, untrusted, t->surfSeedValid ? 1 : 0, hadSeed, clean);
             t->surfSeed = dma->seeds[i];
             t->surfSeedValid = YES;
+            t->seedUntrusted = untrusted != 0;
+            t->seedClean = clean;
             if (sgen) {
                 rn_vk_image_set_shared_vram_gen(t->img, sgen);
                 rn_vk_image_set_host_imported(t->img, 0);
@@ -5003,6 +5059,8 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
                     rn_surface_seed_wrapper_unchanged(texture->surfSeedValid, texture->surfSeed, seedValid, lastSeed, quickSeed);
                 if (useDMA && rn_vk_image_host_imported(texture->img) && rn_vk_image_is_initialized(texture->img) && fastSeed) {
                     if ((atomic_fetch_add(&g_seed_sample, 1) % RN_SEED_SAMPLE) != 0) {
+                        uint64_t importStart = rn_profile_start();
+                        rn_profile_end("import", "host_seed_unchanged", importStart, 0, 0);
                         [texture syncFromBuffer];
                         continue;
                     }
@@ -6830,8 +6888,23 @@ static unsigned rn_fc_array(NSArray<NSDictionary *> *fcs, rn_air_const *out, uns
     NSArray<NSDictionary *> *fcs;                    // function constants: @"index" (NSNumber) or @"name", and @"data" (NSData)
     uint32_t msTexMask;
     BOOL isGL;
+    os_unfair_lock shaLock;
+    uint8_t bitcodeSha256[CC_SHA256_DIGEST_LENGTH];
+    BOOL hasBitcodeSha256;
 }
 @end
+
+static void rn_function_bitcode_sha256(RedNaviMTLFunction *fn, uint8_t out[CC_SHA256_DIGEST_LENGTH]) {
+    if (!fn) { memset(out, 0, CC_SHA256_DIGEST_LENGTH); return; }
+    os_unfair_lock_lock(&fn->shaLock);
+    if (!fn->hasBitcodeSha256) {
+        if (fn->bitcode.length) CC_SHA256(fn->bitcode.bytes, (CC_LONG)fn->bitcode.length, fn->bitcodeSha256);
+        else memset(fn->bitcodeSha256, 0, CC_SHA256_DIGEST_LENGTH);
+        fn->hasBitcodeSha256 = YES;
+    }
+    memcpy(out, fn->bitcodeSha256, CC_SHA256_DIGEST_LENGTH);
+    os_unfair_lock_unlock(&fn->shaLock);
+}
 static RedNaviMTLFunction *rn_gl_function(id f, id<MTLDevice> dev, NSString **why);   // defined with the render pipeline: a GL request -> AIR through Apple's libGLVMPlugin
 // The carrier a GL request arrives in for rn_gl_function. AppleMetalOpenGLRenderer on this macOS (Metal -89.4) makes a GL function with
 // -[MTLFunction newFunctionWithPluginData:bitcodeType:]: the data is the front end's request (a uint32 kind, 1 vertex state, 2 fragment
@@ -6974,6 +7047,8 @@ static RedNaviMTLFunction *rn_gl_function(id f, id<MTLDevice> dev, NSString **wh
     RedNaviMTLFunction *c = [RedNaviMTLFunction new];
     c->name = f->name; c->type = f->type; c->bitcode = f->bitcode; c->dev = f->dev;
     c->msTexMask = f->msTexMask ? f->msTexMask : msTexMask;
+    rn_function_bitcode_sha256(f, c->bitcodeSha256);
+    c->hasBitcodeSha256 = YES;
     return (id)c;
 }
 - (id<MTLFunction>)newFunctionWithName:(NSString *)functionName constantValues:(MTLFunctionConstantValues *)constantValues error:(NSError **)error {
@@ -7439,8 +7514,134 @@ static id rn_wrap_apple_library(id<MTLDevice> dev, id appleLib, NSError **error)
     return appleLib;
 }
 
+// In-process pipeline state cache so repeated animations/effects sharing identical shader & descriptor state
+// reuse the compiled RedNaviMTL*PipelineState without re-running AIR translation, SPIR-V validation, or Vulkan PSO creation.
+#define RN_MTL_RENDER_PSO_CACHE_CAP 256
+#define RN_MTL_COMPUTE_PSO_CACHE_CAP 128
+static os_unfair_lock g_render_pso_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableDictionary<NSData *, RedNaviMTLRenderPipelineState *> *g_render_pso_cache;
+static uint64_t g_render_pso_tick;
+static os_unfair_lock g_compute_pso_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableDictionary<NSData *, RedNaviMTLComputePipelineState *> *g_compute_pso_cache;
+static uint64_t g_compute_pso_tick;
+
+static BOOL rn_pso_cache_enabled(void) {
+    const char *v = getenv("RN_MTL_PSO_CACHE");
+    if (v && strcmp(v, "0") == 0) return NO;
+    if (getenv("RN_DUMP_SPV") || getenv("RN_SPV_OVERRIDE_DIR")) return NO;
+    return YES;
+}
+
+static void rn_clear_pso_caches(void) {
+    os_unfair_lock_lock(&g_render_pso_lock);
+    [g_render_pso_cache removeAllObjects];
+    g_render_pso_tick = 0;
+    os_unfair_lock_unlock(&g_render_pso_lock);
+    os_unfair_lock_lock(&g_compute_pso_lock);
+    [g_compute_pso_cache removeAllObjects];
+    g_compute_pso_tick = 0;
+    os_unfair_lock_unlock(&g_compute_pso_lock);
+}
+
+static void rn_append_string_key(NSMutableData *buf, NSString *s) {
+    const char *utf8 = s ? s.UTF8String : NULL;
+    const uint32_t len = utf8 ? (uint32_t)strlen(utf8) : 0;
+    [buf appendBytes:&len length:sizeof(len)];
+    if (len) [buf appendBytes:utf8 length:len];
+}
+
+static void rn_append_function_key(NSMutableData *buf, RedNaviMTLFunction *fn) {
+    const uint8_t present = fn != nil ? 1 : 0;
+    [buf appendBytes:&present length:sizeof(present)];
+    if (!fn) return;
+    struct {
+        uint64_t bitcodeLen;
+        uint32_t type;
+        uint32_t msTexMask;
+        uint32_t isGL;
+        uint32_t nfc;
+    } hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.bitcodeLen = (uint64_t)fn->bitcode.length;
+    hdr.type = (uint32_t)fn->type;
+    hdr.msTexMask = fn->msTexMask;
+    hdr.isGL = fn->isGL ? 1u : 0u;
+    hdr.nfc = (uint32_t)fn->fcs.count;
+    [buf appendBytes:&hdr length:sizeof(hdr)];
+    rn_append_string_key(buf, fn->name);
+    uint8_t sha[CC_SHA256_DIGEST_LENGTH];
+    rn_function_bitcode_sha256(fn, sha);
+    [buf appendBytes:sha length:sizeof(sha)];
+    for (NSDictionary *fc in fn->fcs) {
+        NSNumber *idxNum = fc[@"index"];
+        NSString *fcName = fc[@"name"];
+        NSData *fcData = fc[@"data"];
+        struct {
+            int32_t idxVal;
+            uint32_t hasIdx;
+            uint32_t dlen;
+            uint32_t pad;
+        } fcRec;
+        memset(&fcRec, 0, sizeof(fcRec));
+        fcRec.idxVal = idxNum ? (int32_t)[idxNum intValue] : -1;
+        fcRec.hasIdx = idxNum != nil ? 1u : 0u;
+        fcRec.dlen = (uint32_t)fcData.length;
+        [buf appendBytes:&fcRec length:sizeof(fcRec)];
+        rn_append_string_key(buf, fcName);
+        if (fcRec.dlen) [buf appendBytes:fcData.bytes length:fcRec.dlen];
+    }
+}
+
+static NSData *rn_compute_pso_cache_key(id<MTLDevice> dev, rn_vk *vk, RedNaviMTLFunction *fn, NSString *label, NSUInteger maxTotalThreads) {
+    NSMutableData *buf = [NSMutableData dataWithCapacity:256];
+    struct {
+        uintptr_t dev;
+        uintptr_t vk;
+        uint64_t maxThreads;
+    } hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.dev = (uintptr_t)(__bridge void *)dev;
+    hdr.vk = (uintptr_t)vk;
+    hdr.maxThreads = (uint64_t)maxTotalThreads;
+    [buf appendBytes:&hdr length:sizeof(hdr)];
+    rn_append_string_key(buf, label);
+    rn_append_function_key(buf, fn);
+    return buf;
+}
+
+static RedNaviMTLComputePipelineState *rn_compute_pso_cache_lookup(NSData *key, BOOL needRefl) {
+    os_unfair_lock_lock(&g_compute_pso_lock);
+    RedNaviMTLComputePipelineState *hit = g_compute_pso_cache[key];
+    if (hit && (!needRefl || hit->hasReflBindings)) {
+        hit->psoCacheTick = ++g_compute_pso_tick;
+        os_unfair_lock_unlock(&g_compute_pso_lock);
+        return hit;
+    }
+    os_unfair_lock_unlock(&g_compute_pso_lock);
+    return nil;
+}
+
+static void rn_compute_pso_cache_store(NSData *key, RedNaviMTLComputePipelineState *pso) {
+    if (!key || !pso || !pso->c) return;
+    os_unfair_lock_lock(&g_compute_pso_lock);
+    if (!g_compute_pso_cache) g_compute_pso_cache = [NSMutableDictionary new];
+    if (!g_compute_pso_cache[key] && g_compute_pso_cache.count >= RN_MTL_COMPUTE_PSO_CACHE_CAP) {
+        NSData *victimKey = nil;
+        uint64_t oldestTick = UINT64_MAX;
+        for (NSData *k in g_compute_pso_cache) {
+            RedNaviMTLComputePipelineState *entry = g_compute_pso_cache[k];
+            if (entry->psoCacheTick <= oldestTick) { oldestTick = entry->psoCacheTick; victimKey = k; }
+        }
+        if (victimKey) [g_compute_pso_cache removeObjectForKey:victimKey];
+    }
+    pso->psoCacheTick = ++g_compute_pso_tick;
+    g_compute_pso_cache[key] = pso;
+    os_unfair_lock_unlock(&g_compute_pso_lock);
+}
+
 // A compute pipeline state from a function of a library: the function's bitcode goes to the translator (rn_air.h), the SPIR-V to RADV.
-static id rn_pso_from_function(id<MTLDevice> dev, id fobj, MTLComputePipelineReflection * __autoreleasing *reflection, NSError **error) {
+static id rn_pso_from_function_opts(id<MTLDevice> dev, id fobj, NSString *label, NSUInteger maxTotalThreads,
+                                     MTLComputePipelineReflection * __autoreleasing *reflection, NSError **error) {
     if (error) *error = nil;
     if (reflection) *reflection = nil;
     RedNaviMTLFunction *f = rn_ensure_function(dev, fobj);
@@ -7449,6 +7650,22 @@ static id rn_pso_from_function(id<MTLDevice> dev, id fobj, MTLComputePipelineRef
     else if (f->type != MTLFunctionTypeKernel) why = @"only kernel functions are supported";
     rn_vk *vk = why ? NULL : rn_vk_shared();
     if (!why && !vk) why = @"RADV is not available";
+    const NSUInteger clampedMaxThreads = (maxTotalThreads > 0 && maxTotalThreads <= 1024) ? maxTotalThreads : 0;
+    NSData *cacheKey = nil;
+    if (!why && rn_pso_cache_enabled()) {
+        const uint64_t start = rn_profile_start();
+        cacheKey = rn_compute_pso_cache_key(dev, vk, f, label, clampedMaxThreads);
+        RedNaviMTLComputePipelineState *hit = rn_compute_pso_cache_lookup(cacheKey, reflection != NULL);
+        if (hit) {
+            if (reflection) {
+                RedNaviMTLComputePipelineReflection *r = [RedNaviMTLComputePipelineReflection new];
+                r->bindings_ = hit->reflBindings ?: @[];
+                *reflection = r;
+            }
+            rn_profile_end("pipeline", "compute_pso_hit", start, hit->nbind, 0);
+            return hit;
+        }
+    }
     if (!why) {
         unsigned metalIndex[RN_VK_MAX_BINDINGS], kind[RN_VK_MAX_BINDINGS], count[RN_VK_MAX_BINDINGS], n = 0, localSize[3] = {0};
         uint32_t tgMask = 0;
@@ -7458,15 +7675,20 @@ static id rn_pso_from_function(id<MTLDevice> dev, id fobj, MTLComputePipelineRef
             RedNaviMTLComputePipelineState *p = [RedNaviMTLComputePipelineState new];
             p->c = c; p->nbind = n; p->push = 0; p->pushIndex = 0xffffffffu; p->spec = YES; p->dyn = YES; p->dev = dev;
             p->tgMask = tgMask; p->fn = tgMask ? f : nil;
+            if (label) p->label_ = [label copy];
+            if (clampedMaxThreads) p->maxTotalThreads_ = clampedMaxThreads;
             memcpy(p->metalIndex, metalIndex, n * sizeof(*metalIndex));
             memcpy(p->kind, kind, n * sizeof(*kind));
             memcpy(p->count, count, n * sizeof(*count));
             memcpy(p->localSize, localSize, sizeof(localSize));
             if (reflection) {
+                p->reflBindings = reflBindings ?: @[];
+                p->hasReflBindings = YES;
                 RedNaviMTLComputePipelineReflection *r = [RedNaviMTLComputePipelineReflection new];
-                r->bindings_ = reflBindings ?: @[];
+                r->bindings_ = p->reflBindings;
                 *reflection = r;
             }
+            if (cacheKey) rn_compute_pso_cache_store(cacheKey, p);
             return p;
         }
     }
@@ -7475,18 +7697,18 @@ static id rn_pso_from_function(id<MTLDevice> dev, id fobj, MTLComputePipelineRef
     // A nil pipeline state is an error the client asserts on (MPS does), so an empty one is given: it runs no work and the client goes on.
     RedNaviMTLComputePipelineState *p = [RedNaviMTLComputePipelineState new];
     p->c = NULL; p->nbind = 0; p->push = 0; p->pushIndex = 0xffffffffu; p->spec = NO; p->dyn = NO; p->dev = dev;
+    if (label) p->label_ = [label copy];
+    if (clampedMaxThreads) p->maxTotalThreads_ = clampedMaxThreads;
     return p;
 }
 
+static id rn_pso_from_function(id<MTLDevice> dev, id fobj, MTLComputePipelineReflection * __autoreleasing *reflection, NSError **error) {
+    return rn_pso_from_function_opts(dev, fobj, nil, 0, reflection, error);
+}
+
 static id rn_pso_from_compute_descriptor(id<MTLDevice> dev, MTLComputePipelineDescriptor *desc, MTLComputePipelineReflection * __autoreleasing *reflection, NSError **error) {
-    id p = rn_pso_from_function(dev, desc ? desc.computeFunction : nil, reflection, error);
-    if ([p isKindOfClass:[RedNaviMTLComputePipelineState class]] && desc) {
-        RedNaviMTLComputePipelineState *cp = p;
-        if (desc.label) cp->label_ = [desc.label copy];
-        if (desc.maxTotalThreadsPerThreadgroup > 0 && desc.maxTotalThreadsPerThreadgroup <= 1024)
-            cp->maxTotalThreads_ = desc.maxTotalThreadsPerThreadgroup;
-    }
-    return p;
+    return rn_pso_from_function_opts(dev, desc ? desc.computeFunction : nil, desc ? desc.label : nil,
+        desc ? desc.maxTotalThreadsPerThreadgroup : 0, reflection, error);
 }
 
 // A render pipeline state from a descriptor: both functions go to the translator (vertex module in set 0, fragment module in set 1) and the Vulkan pipeline for triangles is built.
@@ -7658,6 +7880,129 @@ static RedNaviMTLFunction *rn_gl_function(id f, id<MTLDevice> dev, NSString **wh
     w->dev = dev;
     return w;
 }
+static NSData *rn_render_pso_cache_key(id<MTLDevice> dev, rn_vk *vk, MTLRenderPipelineDescriptor *desc,
+                                        RedNaviMTLFunction *vs, RedNaviMTLFunction *fs) {
+    NSMutableData *buf = [NSMutableData dataWithCapacity:512];
+    struct {
+        uintptr_t dev;
+        uintptr_t vk;
+        uint64_t depthFmt;
+        uint64_t stencilFmt;
+        uint64_t samples;
+        uint32_t flags;
+        uint32_t pad;
+    } hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.dev = (uintptr_t)(__bridge void *)dev;
+    hdr.vk = (uintptr_t)vk;
+    hdr.depthFmt = (uint64_t)desc.depthAttachmentPixelFormat;
+    hdr.stencilFmt = (uint64_t)desc.stencilAttachmentPixelFormat;
+    hdr.samples = (uint64_t)desc.rasterSampleCount;
+    hdr.flags = (desc.alphaToCoverageEnabled ? 1u : 0u) |
+                (desc.alphaToOneEnabled ? 2u : 0u) |
+                (desc.isRasterizationEnabled ? 4u : 0u) |
+                (desc.vertexDescriptor != nil ? 8u : 0u);
+    [buf appendBytes:&hdr length:sizeof(hdr)];
+    rn_append_string_key(buf, desc.label);
+    for (NSUInteger i = 0; i < 8; i++) {
+        MTLRenderPipelineColorAttachmentDescriptor *ca = desc.colorAttachments[i];
+        const MTLPixelFormat pf = ca.pixelFormat;
+        const BOOL blend = pf != MTLPixelFormatInvalid && ca.blendingEnabled;
+        struct {
+            uint64_t pixelFormat;
+            uint64_t writeMask;
+            uint64_t blendingEnabled;
+            uint64_t srcRgb, dstRgb, srcA, dstA, opRgb, opA;
+        } rec;
+        memset(&rec, 0, sizeof(rec));
+        rec.pixelFormat = (uint64_t)pf;
+        rec.writeMask = pf == MTLPixelFormatInvalid ? 0 : (uint64_t)ca.writeMask;
+        rec.blendingEnabled = blend ? 1u : 0u;
+        if (blend) {
+            rec.srcRgb = (uint64_t)ca.sourceRGBBlendFactor;
+            rec.dstRgb = (uint64_t)ca.destinationRGBBlendFactor;
+            rec.srcA = (uint64_t)ca.sourceAlphaBlendFactor;
+            rec.dstA = (uint64_t)ca.destinationAlphaBlendFactor;
+            rec.opRgb = (uint64_t)ca.rgbBlendOperation;
+            rec.opA = (uint64_t)ca.alphaBlendOperation;
+        }
+        [buf appendBytes:&rec length:sizeof(rec)];
+    }
+    MTLVertexDescriptor *vd = desc.vertexDescriptor;
+    if (vd) {
+        uint32_t usedMask = 0;
+        for (NSUInteger i = 0; i < 31; i++) {
+            MTLVertexAttributeDescriptor *a = vd.attributes[i];
+            if (a.format == MTLVertexFormatInvalid) continue;
+            struct {
+                uint64_t index;
+                uint64_t format;
+                uint64_t bufferIndex;
+                uint64_t offset;
+            } attr;
+            memset(&attr, 0, sizeof(attr));
+            attr.index = (uint64_t)i;
+            attr.format = (uint64_t)a.format;
+            attr.bufferIndex = (uint64_t)a.bufferIndex;
+            attr.offset = (uint64_t)a.offset;
+            [buf appendBytes:&attr length:sizeof(attr)];
+            if (a.bufferIndex < 31) usedMask |= 1u << (uint32_t)a.bufferIndex;
+        }
+        const uint32_t sentinel = UINT32_MAX;
+        [buf appendBytes:&sentinel length:sizeof(sentinel)];
+        [buf appendBytes:&usedMask length:sizeof(usedMask)];
+        for (NSUInteger i = 0; i < 31; i++) {
+            if (!(usedMask & (1u << (uint32_t)i))) continue;
+            MTLVertexBufferLayoutDescriptor *l = vd.layouts[i];
+            struct {
+                uint64_t index;
+                uint64_t stepFunction;
+                uint64_t stride;
+                uint64_t stepRate;
+            } lay;
+            memset(&lay, 0, sizeof(lay));
+            lay.index = (uint64_t)i;
+            lay.stepFunction = (uint64_t)l.stepFunction;
+            lay.stride = (uint64_t)l.stride;
+            lay.stepRate = (uint64_t)l.stepRate;
+            [buf appendBytes:&lay length:sizeof(lay)];
+        }
+    }
+    rn_append_function_key(buf, vs);
+    rn_append_function_key(buf, fs);
+    return buf;
+}
+
+static RedNaviMTLRenderPipelineState *rn_render_pso_cache_lookup(NSData *key, BOOL needRefl) {
+    os_unfair_lock_lock(&g_render_pso_lock);
+    RedNaviMTLRenderPipelineState *hit = g_render_pso_cache[key];
+    if (hit && (!needRefl || hit->hasReflBindings)) {
+        hit->psoCacheTick = ++g_render_pso_tick;
+        os_unfair_lock_unlock(&g_render_pso_lock);
+        return hit;
+    }
+    os_unfair_lock_unlock(&g_render_pso_lock);
+    return nil;
+}
+
+static void rn_render_pso_cache_store(NSData *key, RedNaviMTLRenderPipelineState *pso) {
+    if (!key || !pso || pso->dead) return;
+    os_unfair_lock_lock(&g_render_pso_lock);
+    if (!g_render_pso_cache) g_render_pso_cache = [NSMutableDictionary new];
+    if (!g_render_pso_cache[key] && g_render_pso_cache.count >= RN_MTL_RENDER_PSO_CACHE_CAP) {
+        NSData *victimKey = nil;
+        uint64_t oldestTick = UINT64_MAX;
+        for (NSData *k in g_render_pso_cache) {
+            RedNaviMTLRenderPipelineState *entry = g_render_pso_cache[k];
+            if (entry->psoCacheTick <= oldestTick) { oldestTick = entry->psoCacheTick; victimKey = k; }
+        }
+        if (victimKey) [g_render_pso_cache removeObjectForKey:victimKey];
+    }
+    pso->psoCacheTick = ++g_render_pso_tick;
+    g_render_pso_cache[key] = pso;
+    os_unfair_lock_unlock(&g_render_pso_lock);
+}
+
 static id rn_render_pso_from_descriptor(id<MTLDevice> dev, MTLRenderPipelineDescriptor *desc, MTLRenderPipelineReflection * __autoreleasing *reflection, NSError **error) {
     if (error) *error = nil;
     if (reflection) *reflection = nil;
@@ -7666,6 +8011,22 @@ static id rn_render_pso_from_descriptor(id<MTLDevice> dev, MTLRenderPipelineDesc
     RedNaviMTLFunction *fn[2] = {rn_ensure_function(dev, rawFn[0]), rn_ensure_function(dev, rawFn[1])};
     NSArray<RedNaviMTLBinding *> *stageBindings[2] = {nil, nil};
     rn_vk *vk = rn_vk_shared();
+    NSData *cacheKey = nil;
+    if (rn_pso_cache_enabled() && vk && fn[0]) {
+        const uint64_t start = rn_profile_start();
+        cacheKey = rn_render_pso_cache_key(dev, vk, desc, fn[0], fn[1]);
+        RedNaviMTLRenderPipelineState *hit = rn_render_pso_cache_lookup(cacheKey, reflection != NULL);
+        if (hit) {
+            if (reflection) {
+                RedNaviMTLRenderPipelineReflection *r = [RedNaviMTLRenderPipelineReflection new];
+                r->vertex_ = hit->reflBindings[0] ?: @[];
+                r->fragment_ = hit->reflBindings[1] ?: @[];
+                *reflection = r;
+            }
+            rn_profile_end("pipeline", "render_pso_hit", start, hit->n[0] + hit->n[1], 0);
+            return hit;
+        }
+    }
     RedNaviMTLRenderPipelineState *p = [RedNaviMTLRenderPipelineState new];
     const MTLPixelFormat zfmt = desc.depthAttachmentPixelFormat, sfmt = desc.stencilAttachmentPixelFormat;
     if (zfmt != MTLPixelFormatInvalid && zfmt != MTLPixelFormatDepth16Unorm && zfmt != MTLPixelFormatDepth32Float &&
@@ -7872,13 +8233,18 @@ static id rn_render_pso_from_descriptor(id<MTLDevice> dev, MTLRenderPipelineDesc
         p->dev = dev;
         return p;
     }
+    if (desc.label) p->label_ = [desc.label copy];
     if (reflection) {
+        p->reflBindings[0] = stageBindings[0] ?: @[];
+        p->reflBindings[1] = stageBindings[1] ?: @[];
+        p->hasReflBindings = YES;
         RedNaviMTLRenderPipelineReflection *r = [RedNaviMTLRenderPipelineReflection new];
-        r->vertex_ = stageBindings[0] ?: @[];
-        r->fragment_ = stageBindings[1] ?: @[];
+        r->vertex_ = p->reflBindings[0];
+        r->fragment_ = p->reflBindings[1];
         *reflection = r;
     }
     p->dev = dev;
+    if (cacheKey) rn_render_pso_cache_store(cacheKey, p);
     rn_log("render pipeline %p made: vertex %lu bytes of SPIR-V (%u bindings), fragment %lu (%u bindings), %u vertex attributes", p, (unsigned long)p->spv[0].length, p->n[0], (unsigned long)p->spv[1].length, p->n[1], p->nvattr);
     return p;
 }
