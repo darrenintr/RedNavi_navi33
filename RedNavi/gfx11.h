@@ -108,6 +108,8 @@ void rn_mmhub_flush_stats(u32 out[3]); // failures, last ACK, last semaphore rea
 u64 rn_vram_pte(u64 vram_offset);   // the PTE of a page of local VRAM at that offset in VRAM (what the user address spaces map VRAM buffers with)
 u64 rn_system_pte_nc(u64 bus_addr);   // the same with MTYPE_NC, for program data in system memory (userptr buffers)
 u64 rn_system_pte(u64 bus_addr, bool read_only = false);   // the PTE of a page of system memory: VALID, SYSTEM, SNOOPED, readable, writeable, executable, MTYPE_UC (what the GART and the user address spaces map host memory with)
+u64 rn_prt_pte(void);   // the PTE of an unbacked range of a user address space (Linux AMDGPU_VM_PAGE_PRT): the GPU reads it as zero and drops writes to it
+bool rn_gpu_clock_counter(struct rn_device *adev, u64 *out);   // the GPU clock counter AMDGPU_INFO_TIMESTAMP asks for; false when the SMUIO base is not known
 void rn_gart_map_page(struct rn_device *adev, const struct rn_gmc *gmc, u32 page, u64 bus_addr);
 void rn_gart_unmap_page(struct rn_device *adev, const struct rn_gmc *gmc, u32 page);   // an invalid PTE; follow with rn_gart_flush
 void rn_gart_clear(struct rn_device *adev, const struct rn_gmc *gmc);
@@ -305,6 +307,13 @@ int rn_navi33_vm_invalidate_probe(struct rn_device *adev, u32 vmid, struct rn_na
 // acknowledged the invalidation of the GFXHUB.
 int rn_navi33_vm_bind(struct rn_device *adev, u32 vmid, u64 table_vram_offset,
                       struct rn_navi33_vm_invalidate_result *out);
+// Invalidates VMID 0 (the GART window) on both hubs: GFXHUB via MES (CPU path
+// wedges UTCL2IU_BUSY, 0.0.59) and MMHUB via engine 17 SEM/REQ/ACK + private L2
+// invalidation (verified on Navi 33 in P7). 0 when both hubs acknowledged bit 0.
+int rn_navi33_gart_flush(struct rn_device *adev);
+// [0] calls, [1] gc_fails, [2] mm_fails, [3] last_gc_rc, [4] last_mm_rc,
+// [5] last_mm_ack, [6] last_mm_sem.
+void rn_navi33_gart_flush_stats(u32 out[7]);
 // The absolute offset of a register of the hub, the way Linux hands it to
 // the firmware (SOC15_REG_OFFSET): the base of the IP segment from the
 // discovery plus the offset of the register inside the segment. The MES

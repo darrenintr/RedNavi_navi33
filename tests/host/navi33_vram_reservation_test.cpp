@@ -26,8 +26,8 @@ int main() {
     assert(p.pageTable.bytes == 2ull << 20);
     assert(p.scratch.offset == (254ull << 20) - 8192ull);
     assert(p.dummy.offset == (254ull << 20) - 4096ull);
-    assert(p.vmTrees.offset == 0x0f9fe000ull);
-    assert(p.vmTrees.bytes == 4ull << 20);
+    assert(p.vmTrees.offset == 0x0edfe000ull);
+    assert(p.vmTrees.bytes == 16ull << 20);
     assert(p.candidateNonOverlapping);
     assert(!p.reservationOwned);
     assert(!p.mayWriteVram);

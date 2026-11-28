@@ -12,6 +12,7 @@ RedNavi/gc_*.h
 !RedNavi/gc_regs.h
 rn_test_x86
 mesa-bridge/bridge_test
+mesa-bridge/vm_model_test
 __pycache__/
 
 # Local Navi33 SDMA binary-derived header; never distribute source firmware.
@@ -34,6 +35,9 @@ RedNavi/navi33_gc_imu_fw.h
 
 # Locally generated pinned MES firmware (proprietary vendor bytes).
 RedNavi/navi33_mes_fw.h
+
+# Locally generated VCN 4.0.0 firmware (proprietary vendor bytes).
+RedNavi/navi33_vcn_fw.h
 
 # Desktop clutter of macOS.
 .DS_Store

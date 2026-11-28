@@ -13,7 +13,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define RN_EDID_MAX_MODES 32
+#define RN_EDID_MAX_MODES 64
 
 struct rn_mode {
     uint32_t pclk_khz;
@@ -30,6 +30,8 @@ struct rn_edid_info {
     uint16_t manufacturer;             // 3 letters packed as in the EDID
     uint16_t product;
     uint16_t width_mm, height_mm;
+    uint16_t max_tmds_mhz;             // highest TMDS clock the HDMI data blocks name, 0 if none
+    uint8_t hdmi;                      // 1 when a HDMI vendor data block is present
     unsigned mode_count;
     struct rn_mode modes[RN_EDID_MAX_MODES];
 };
@@ -41,6 +43,9 @@ extern "C" {
 // Returns 0 on success, a negative value if the header or the first block's checksum is wrong. Extension blocks
 // with a wrong checksum are ignored.
 int rn_edid_parse(const uint8_t *edid, size_t len, struct rn_edid_info *info);
+
+// Appends a mode if it is valid, not already present (same active size and refresh), and space remains.
+void rn_edid_add_mode(struct rn_edid_info *info, const struct rn_mode *m);
 
 // CVT reduced blanking (VESA CVT 1.2) for a standard timing entry; returns 0 on success.
 int rn_cvt_rb(unsigned hactive, unsigned vactive, unsigned refresh_hz, struct rn_mode *m);

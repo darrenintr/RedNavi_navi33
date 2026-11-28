@@ -27,6 +27,7 @@
 #define PPSMC_MSG_SetSoftMaxByFreq 0x1A
 #define PPSMC_MSG_AllowGfxOff 0x28
 #define PPSMC_MSG_DisallowGfxOff 0x29
+#define PPSMC_MSG_PowerUpVcn 0x2A          // the same number in smu_v13_0_0_ppsmc.h and smu_v13_0_7_ppsmc.h; argument instance << 16
 #define PPSMC_MSG_GetRunningSmuFeaturesLow 0xC
 #define PPSMC_MSG_GetRunningSmuFeaturesHigh 0xD
 

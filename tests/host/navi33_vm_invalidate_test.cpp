@@ -47,6 +47,14 @@ int main() {
     assert(frame.wait_reg_mem.reg_offset2 == ackOffset);
     assert(frame.wait_reg_mem.reference == request(7));
     assert(frame.wait_reg_mem.mask == (1u << 7));
+    // VMID 0 (GART window) is invalidated on GFXHUB via MES (MMHUB uses rn_mmhub_gart_flush).
+    const uint32_t req0 = request(0);
+    assert((req0 & kPerVmidMask) == 1u);
+    assert((req0 & kInvalidateL2PtesMask) != 0);
+    assert((req0 & kInvalidateL1PtesMask) != 0);
+    fillFrame(&frame, 0, reqOffset, ackOffset);
+    assert(frame.wait_reg_mem.reference == req0);
+    assert(frame.wait_reg_mem.mask == 1u);
     // The api status of the frame sits behind the header and the opcode.
     const uintptr_t base = reinterpret_cast<uintptr_t>(&frame);
     assert(reinterpret_cast<uintptr_t>(&frame.api_status) - base ==

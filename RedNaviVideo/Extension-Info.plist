@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>RedNavi VCN 4.0 MediaExtension Decoder</string>
+	<key>CFBundleExecutable</key>
+	<string>RedNaviVideoDecoderExt</string>
+	<key>CFBundleIdentifier</key>
+	<string>org.rednavi.RedNaviVideoDecoder.ext</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>RedNaviVideoDecoderExt</string>
+	<key>CFBundlePackageType</key>
+	<string>XPC!</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1.0.0</string>
+	<key>EXAppExtensionAttributes</key>
+	<dict>
+		<key>ClassImplementationID</key>
+		<string>org.rednavi.videodecoder.vcn4</string>
+		<key>EXExtensionPointIdentifier</key>
+		<string>com.apple.mediaextension.videodecoder</string>
+		<key>EXPrincipalClass</key>
+		<string>RedNaviMEVideoDecoderExtension</string>
+		<key>ObjectName</key>
+		<string>RedNavi AMD VCN 4.0 Hardware Video Decoder</string>
+		<key>CodecInfo</key>
+		<array>
+			<dict>
+				<key>CodecType</key>
+				<string>avc1</string>
+				<key>CodecName</key>
+				<string>H.264 / AVC (RedNavi VCN 4.0)</string>
+			</dict>
+			<dict>
+				<key>CodecType</key>
+				<string>hvc1</string>
+				<key>CodecName</key>
+				<string>HEVC / H.265 (RedNavi VCN 4.0)</string>
+			</dict>
+			<dict>
+				<key>CodecType</key>
+				<string>vp09</string>
+				<key>CodecName</key>
+				<string>VP9 (RedNavi VCN 4.0)</string>
+			</dict>
+			<dict>
+				<key>CodecType</key>
+				<string>av01</string>
+				<key>CodecName</key>
+				<string>AV1 (RedNavi VCN 4.0)</string>
+			</dict>
+		</array>
+	</dict>
+</dict>
+</plist>

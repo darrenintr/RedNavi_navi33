@@ -16,7 +16,7 @@ static void checksum(std::vector<uint8_t>& b) {
     for (size_t i = 10; i < b.size(); ++i) sum += b[i];
     wr16(b, 8, static_cast<uint16_t>(sum));
 }
-static std::vector<uint8_t> fixture(bool v2 = false) {
+static std::vector<uint8_t> fixture(bool v2 = false, bool withSmuio = true) {
     std::vector<uint8_t> b(512, 0);
     wr32(b, 0, 0x28211407u);
     wr16(b, 4, v2 ? 2 : 1);
@@ -29,7 +29,7 @@ static std::vector<uint8_t> fixture(bool v2 = false) {
     wr16(b, 0x66, 0x1A0);
     wr16(b, 0x6C, 1);
     wr16(b, 0x60 + 16, 0x100);
-    wr16(b, 0x102, 6);
+    wr16(b, 0x102, withSmuio ? 7 : 6);
     const uint16_t hw[] = {11, 42, 255, 1, 271, 34};
     const IpVersion versions[] = {kReference.gc, kReference.sdma, kReference.psp,
                                   kReference.smu, kReference.dcn, kReference.mmhub};
@@ -43,6 +43,17 @@ static std::vector<uint8_t> fixture(bool v2 = false) {
         b[p + 6] = versions[i].revision;
         wr32(b, p + 8, static_cast<uint32_t>(0x1000u * (i + 1u)));
     }
+    if (withSmuio) {
+        // SMUIO_HWID 4 as the RX 7600's discovery table lists it (13.0.8, four
+        // base segments; the golden TSC count registers sit at base index 1).
+        const size_t p = 0x104 + 6 * 12u;
+        wr16(b, p, 4);
+        b[p + 2] = 0;
+        b[p + 3] = 4;
+        b[p + 4] = 13; b[p + 5] = 0; b[p + 6] = 8;
+        const uint32_t smuioBases[] = {0x00016800u, 0x00016A00u, 0x02401000u, 0x03440000u};
+        for (unsigned i = 0; i < 4; ++i) wr32(b, p + 8 + i * 4u, smuioBases[i]);
+    }
     checksum(b);
     return b;
 }
@@ -52,8 +63,14 @@ int main() {
         auto p = inspectRuntimeDiscovery(0x1002, 0x7480, b.data(), b.size());
         assert(p.error == RuntimeError::Ok && p.eligibleForComputeBringup());
         assert(p.blocksFound == 6 && matches(p.observed));
+        assert(p.bases.smuio.count == 4 && p.bases.smuio.dwords[0] == 0x00016800u &&
+               p.bases.smuio.dwords[1] == 0x00016A00u);
         assert(p.nbio.major == 0u && p.nbio.minor == 0u &&
                p.nbio.revision == 0u);
+        // A table without an SMUIO entry still validates; the clock counter just stays off.
+        auto bNoSmuio = fixture(v2, false);
+        auto pNoSmuio = inspectRuntimeDiscovery(0x1002, 0x7480, bNoSmuio.data(), bNoSmuio.size());
+        assert(pNoSmuio.error == RuntimeError::Ok && pNoSmuio.bases.smuio.count == 0);
         assert(inspectRuntimeDiscovery(0x1002, 0x747e, b.data(), b.size()).error == RuntimeError::NotNavi33);
         assert(inspectRuntimeDiscovery(0x1002, 0x7480, b.data(), 10).error == RuntimeError::Truncated);
         b[400] ^= 1;

@@ -102,11 +102,46 @@ static void testLinkRate() {
     CHECK(rn_min_dp_link_rate(&m, 4) < 0);
 }
 
+// A copy of kEdid whose CTA data-block area (extension bytes 4..37, the dtdOffset of this EDID is 38)
+// is replaced by `blocks`, the rest padded with empty blocks, and the extension checksum recomputed.
+static void edidWithBlocks(uint8_t *out, const uint8_t *blocks, unsigned n) {
+    memcpy(out, kEdid, 256);
+    memset(out + 132, 0, 166 - 132);
+    memcpy(out + 132, blocks, n);
+    uint8_t sum = 0;
+    for (unsigned i = 128; i < 255; i++) sum = static_cast<uint8_t>(sum + out[i]);
+    out[255] = static_cast<uint8_t>(0 - sum);
+}
+
+static void testVendorBlocks() {
+    rn_edid_info info;
+    uint8_t ed[256];
+    // HDMI vendor specific data block (OUI 0x000C03): byte 6 is the maximum TMDS clock in 5 MHz units.
+    const uint8_t hdmi[] = {0x67, 0x03, 0x0C, 0x00, 0x11, 0x22, 0x33, 0x78};
+    edidWithBlocks(ed, hdmi, sizeof(hdmi));
+    CHECK(rn_edid_parse(ed, sizeof(ed), &info) == 0);
+    CHECK(info.hdmi == 1 && info.max_tmds_mhz == 600);
+    // HDMI Forum vendor specific data block (OUI 0xC45DD8): byte 4 is the maximum TMDS clock in 5 MHz units.
+    const uint8_t hf[] = {0x65, 0xD8, 0x5D, 0xC4, 0x00, 0x14};
+    edidWithBlocks(ed, hf, sizeof(hf));
+    CHECK(rn_edid_parse(ed, sizeof(ed), &info) == 0);
+    CHECK(info.hdmi == 0 && info.max_tmds_mhz == 100);
+    // When both name a clock the larger wins.
+    const uint8_t both[] = {0x67, 0x03, 0x0C, 0x00, 0x11, 0x22, 0x33, 0x18,
+                            0x65, 0xD8, 0x5D, 0xC4, 0x00, 0x28};
+    edidWithBlocks(ed, both, sizeof(both));
+    CHECK(rn_edid_parse(ed, sizeof(ed), &info) == 0);
+    CHECK(info.hdmi == 1 && info.max_tmds_mhz == 200);
+    // The monitor's own EDID carries no HDMI block.
+    CHECK(rn_edid_parse(kEdid, sizeof(kEdid), &info) == 0 && info.hdmi == 0 && info.max_tmds_mhz == 0);
+}
+
 int main() {
     testParse();
     testBad();
     testCvt();
     testLinkRate();
+    testVendorBlocks();
     printf(failures ? "%d FAILED\n" : "all edid tests passed\n", failures);
     return failures ? 1 : 0;
 }

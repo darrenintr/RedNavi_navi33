@@ -70,6 +70,10 @@ endif
 ifneq ($(wildcard RedNavi/navi33_mes_fw.h),)
 CXXFLAGS += -DRN_HAVE_NAVI33_MES_FW
 endif
+# Optional local Navi33 VCN 4.0.0 firmware (python3 tools/gen_navi33_vcn_fw_header.py).
+ifneq ($(wildcard RedNavi/navi33_vcn_fw.h),)
+CXXFLAGS += -DRN_HAVE_NAVI33_VCN_FW
+endif
 # PSP AUTOLOAD_RLC can START RLC hardware: never build active by default.
 ifeq ($(NAVI33_SMU_MAILBOX_UNSAFE),1)
 CXXFLAGS += -DRN_ENABLE_NAVI33_SMU_MAILBOX_UNSAFE
@@ -117,6 +121,10 @@ $(OUT)/gfx11.o: RedNavi/gfx11.cpp $(wildcard RedNavi/*.h compat/include/*/*.h)
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+$(OUT)/vcn4.o: RedNavi/vcn4.cpp RedNavi/vcn4.h RedNavi/navi33_vcn.h $(wildcard compat/include/*/*.h)
+	@mkdir -p $(OUT)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
 $(OUT)/smu13.o: RedNavi/smu13.cpp RedNavi/smu13.h $(wildcard compat/include/*/*.h)
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
@@ -133,9 +141,9 @@ $(OUT)/kern_info.o: RedNavi/kern_info.c
 	@mkdir -p $(OUT)
 	clang $(ARCH) $(OPT) -mkernel -nostdinc -isystem $(SDK)/Headers -DKERNEL -mmacosx-version-min=12.0 -c $< -o $@
 
-$(KEXT): $(OUT)/kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/edid.o $(OUT)/mode_regs.o $(OUT)/asic.o $(OUT)/asic_navi32.o $(OUT)/asic_navi33.o $(COMPAT_OBJ) $(OUT)/kern_info.o RedNavi/Info.plist.in
+$(KEXT): $(OUT)/kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/vcn4.o $(OUT)/edid.o $(OUT)/mode_regs.o $(OUT)/asic.o $(OUT)/asic_navi32.o $(OUT)/asic_navi33.o $(COMPAT_OBJ) $(OUT)/kern_info.o RedNavi/Info.plist.in
 	@mkdir -p $(KEXT)/Contents/MacOS
-	$(CXX) $(LDFLAGS) $(OUT)/kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/edid.o $(OUT)/mode_regs.o $(OUT)/asic.o $(OUT)/asic_navi32.o $(OUT)/asic_navi33.o $(COMPAT_OBJ) $(OUT)/kern_info.o -o $(KEXT)/Contents/MacOS/RedNavi
+	$(CXX) $(LDFLAGS) $(OUT)/kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/vcn4.o $(OUT)/edid.o $(OUT)/mode_regs.o $(OUT)/asic.o $(OUT)/asic_navi32.o $(OUT)/asic_navi33.o $(COMPAT_OBJ) $(OUT)/kern_info.o -o $(KEXT)/Contents/MacOS/RedNavi
 	@if nm -u $(KEXT)/Contents/MacOS/RedNavi | grep -E "RedNavi|rn_|kRN|^ *_g[A-Z]" | grep -vE "_g(IO|OS)"; then echo "unresolved RedNavi symbols in the kext"; exit 1; fi
 	cp RedNavi/Info.plist.in $(KEXT)/Contents/Info.plist
 	$(call SIGN,$(KEXT))
@@ -236,9 +244,9 @@ $(OUT)/navi33_p4_kern_info.o: RedNaviP4/kern_info.c
 	@mkdir -p $(OUT)
 	clang $(ARCH) $(OPT) -mkernel -nostdinc -isystem $(SDK)/Headers -DKERNEL -mmacosx-version-min=12.0 -c $< -o $@
 
-$(P4KEXT): $(OUT)/navi33_p4_kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/edid.o $(OUT)/mode_regs.o $(OUT)/asic.o $(OUT)/asic_navi32.o $(OUT)/asic_navi33.o $(COMPAT_OBJ) $(OUT)/navi33_p4_kern_info.o RedNaviP4/Info.plist.in
+$(P4KEXT): $(OUT)/navi33_p4_kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/vcn4.o $(OUT)/edid.o $(OUT)/mode_regs.o $(OUT)/asic.o $(OUT)/asic_navi32.o $(OUT)/asic_navi33.o $(COMPAT_OBJ) $(OUT)/navi33_p4_kern_info.o RedNaviP4/Info.plist.in
 	@mkdir -p $(P4KEXT)/Contents/MacOS
-	$(CXX) $(LDFLAGS) $(OUT)/navi33_p4_kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/edid.o $(OUT)/mode_regs.o $(OUT)/asic.o $(OUT)/asic_navi32.o $(OUT)/asic_navi33.o $(COMPAT_OBJ) $(OUT)/navi33_p4_kern_info.o -o $(P4KEXT)/Contents/MacOS/RedNaviNavi33P4
+	$(CXX) $(LDFLAGS) $(OUT)/navi33_p4_kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/vcn4.o $(OUT)/edid.o $(OUT)/mode_regs.o $(OUT)/asic.o $(OUT)/asic_navi32.o $(OUT)/asic_navi33.o $(COMPAT_OBJ) $(OUT)/navi33_p4_kern_info.o -o $(P4KEXT)/Contents/MacOS/RedNaviNavi33P4
 	@if nm -u $(P4KEXT)/Contents/MacOS/RedNaviNavi33P4 | grep -E "RedNavi|rn_|kRN|^ *_g[A-Z]" | grep -vE "_g(IO|OS)"; then echo "unresolved RedNavi P4 symbols"; exit 1; fi
 	cp RedNaviP4/Info.plist.in $(P4KEXT)/Contents/Info.plist
 	$(call SIGN,$(P4KEXT))
@@ -462,6 +470,8 @@ test:
 	./build/navi33_facts_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_fb_test.cpp -o build/navi33_fb_test
 	./build/navi33_fb_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_modeset_test.cpp -o build/navi33_modeset_test
+	./build/navi33_modeset_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_fb_interrupts_test.cpp -o build/rn_fb_interrupts_test
 	./build/rn_fb_interrupts_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_dcn_lab_test.cpp -o build/rn_dcn_lab_test
@@ -500,6 +510,8 @@ test:
 	./build/navi33_p7_postpsp_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p7_tmr_plan_test.cpp -o build/navi33_p7_tmr_plan_test
 	./build/navi33_p7_tmr_plan_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_vm_pool_layout_test.cpp -o build/navi33_vm_pool_layout_test
+	./build/navi33_vm_pool_layout_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p74_setup_tmr_test.cpp -o build/navi33_p74_setup_tmr_test
 	./build/navi33_p74_setup_tmr_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p75_sdma_test.cpp -o build/navi33_p75_sdma_test
@@ -600,6 +612,10 @@ test:
 	./build/navi33_vm_plan_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_vm_test.cpp -o build/navi33_vm_test
 	./build/navi33_vm_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_va_ranges_test.cpp -o build/rn_va_ranges_test
+	./build/rn_va_ranges_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_share_test.cpp -o build/rn_share_test
+	./build/rn_share_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_vram_pool_test.cpp -o build/navi33_vram_pool_test
 	./build/navi33_vram_pool_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_visible_pool_test.cpp -o build/navi33_visible_pool_test
@@ -642,6 +658,8 @@ test:
 	./build/asic_test
 	python3 -I tests/host/compare_discovery_test.py
 	python3 -I tests/host/decode_discovery_test.py
+	$(CC) -std=c11 -Wall -Wextra -Werror -DRN_HAVE_FFMPEG_HEADERS=0 -IRedNaviVideo tests/host/rn_vk_video_test.c RedNaviVideo/rn_vk_video.c -ldl -lpthread -o build/rn_vk_video_test
+	./build/rn_vk_video_test
 
 # Exercise optional firmware call sites without embedding or linking any firmware.
 # The declaration-only fixture is visible exclusively to this syntax check.
@@ -649,7 +667,7 @@ check-kernel-firmware:
 	$(CXX) $(CXXFLAGS) -DRN_HAVE_GC_FW -DRN_COMPILE_ONLY_FIRMWARE -Itests/compile -fsyntax-only RedNavi/kern_probe.cpp
 
 check-kernel-psp-firmware:
-	$(CXX) $(CXXFLAGS) -DRN_HAVE_PSP_FW -DRN_HAVE_SMU_FW -DRN_HAVE_NAVI33_SDMA_FW -DRN_HAVE_NAVI33_GC_PFP_FW -DRN_HAVE_NAVI33_GC_ME_FW -DRN_HAVE_NAVI33_GC_MEC_FW -DRN_HAVE_NAVI33_GC_RLC_FW -DRN_HAVE_NAVI33_GC_IMU_FW -DRN_HAVE_NAVI33_MES_FW -Itests/compile -fsyntax-only RedNavi/kern_probe.cpp
+	$(CXX) $(CXXFLAGS) -DRN_HAVE_PSP_FW -DRN_HAVE_SMU_FW -DRN_HAVE_NAVI33_SDMA_FW -DRN_HAVE_NAVI33_GC_PFP_FW -DRN_HAVE_NAVI33_GC_ME_FW -DRN_HAVE_NAVI33_GC_MEC_FW -DRN_HAVE_NAVI33_GC_RLC_FW -DRN_HAVE_NAVI33_GC_IMU_FW -DRN_HAVE_NAVI33_MES_FW -DRN_HAVE_NAVI33_VCN_FW -Itests/compile -fsyntax-only RedNavi/kern_probe.cpp
 
 # Force compilation of the dangerous opt-in path under a fake fixture;
 # no GPU hardware writes are performed by -fsyntax-only.

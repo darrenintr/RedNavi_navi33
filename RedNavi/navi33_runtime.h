@@ -21,7 +21,7 @@ struct RegisterBases {
     uint8_t count = 0;
 };
 struct RuntimeBases {
-    RegisterBases gc, sdma0, mp0, mp1, mmhub, osssys, nbif, dmu;
+    RegisterBases gc, sdma0, mp0, mp1, mmhub, osssys, nbif, dmu, vcn, smuio;
 };
 struct RuntimeReport {
     RuntimeError error = RuntimeError::Truncated;
@@ -31,6 +31,9 @@ struct RuntimeReport {
     // required compute identities; it must match a supported RSMU layout
     // before any NBIF indirect index write is authorized.
     IpVersion nbio{};
+    // Optional VCN 4.0.4 block (UVD_HWID = 12 in IP Discovery, instance 0).
+    // Recorded independently so compute/display fixtures remain unaffected.
+    IpVersion vcn{};
     RuntimeBases bases{};
     uint16_t binaryMajor = 0, binaryMinor = 0;
     uint16_t tableVersion = 0;
@@ -144,6 +147,7 @@ inline RuntimeReport inspectRuntimeDiscovery(uint16_t vendor, uint16_t device,
                 RegisterBases *selected = nullptr;
                 switch (hwId) {
                     case 11: selected = &out.bases.gc; break;
+                    case 12: selected = &out.bases.vcn; break;
                     case 42: selected = &out.bases.sdma0; break;
                     case 255: selected = &out.bases.mp0; break;
                     case 1: selected = &out.bases.mp1; break;
@@ -151,6 +155,7 @@ inline RuntimeReport inspectRuntimeDiscovery(uint16_t vendor, uint16_t device,
                     case 40: selected = &out.bases.osssys; break;
                     case 108: selected = &out.bases.nbif; break;
                     case 271: selected = &out.bases.dmu; break;
+                    case 4: selected = &out.bases.smuio; break;   // SMUIO_HWID (Linux soc15_hw_ip.h): the golden TSC lives here
                     default: break;
                 }
                 if (selected) {
@@ -172,6 +177,9 @@ inline RuntimeReport inspectRuntimeDiscovery(uint16_t vendor, uint16_t device,
                     if (hwId == 108u) {
                         out.nbio = {b[pos + 4], b[pos + 5],
                                     b[pos + 6]};
+                    } else if (hwId == 12u) {
+                        out.vcn = {b[pos + 4], b[pos + 5],
+                                   b[pos + 6]};
                     }
                 }
                 for (unsigned k = 0; k < 6; ++k) {

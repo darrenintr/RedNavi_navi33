@@ -19,10 +19,10 @@ using rn_navi33::vm_plan::slot;
 namespace {
 
 // The window the CPU reaches on this card is 256 MiB. The pool of the table
-// pages begins 4 MiB below the two probe pages under the GART table.
+// pages begins 16 MiB below the two probe pages under the GART table.
 constexpr uint64_t kVisible = 0x10000000ull;
-constexpr uint64_t kLedgerVmTrees = 0x0FAFE000ull;
-constexpr uint64_t kLedgerVmTreesBytes = 0x00400000ull;
+constexpr uint64_t kLedgerVmTrees = 0x0EDFE000ull;
+constexpr uint64_t kLedgerVmTreesBytes = kPoolBytes;
 constexpr uint64_t kPool = kLedgerVmTrees;
 constexpr uint64_t kBus = 0x0000000123456000ull;
 

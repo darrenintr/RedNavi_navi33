@@ -15,9 +15,10 @@ namespace rn_navi33 { namespace vram_ledger {
 
 constexpr uint64_t kPage = 4096ull;
 constexpr uint64_t kPageTableBytes = 2ull << 20; // 1 GiB GART window (262,144 8-byte PTEs)
-// Shared table pool for user VMIDs. The 1 MiB pool ran out during desktop
-// texture and staging-buffer allocation at 1080p.
-constexpr uint64_t kVmTreeBytes = 4ull << 20;
+// Shared table pool for user VMIDs. The 4 MiB pool (1024 table pages, about
+// 2 GiB of mappings) ran out with WindowServer plus a GPU-accelerated
+// browser; 16 MiB gives 4096 tables, about the 8 GiB of the card's VRAM.
+constexpr uint64_t kVmTreeBytes = 16ull << 20;
 constexpr bool kHardwareWritesEnabled = false;
 
 enum class Error : uint8_t {

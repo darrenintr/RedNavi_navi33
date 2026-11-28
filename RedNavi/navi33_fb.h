@@ -32,13 +32,16 @@ struct DetailedTiming {
     bool hSyncPositive, vSyncPositive;
 };
 
-// raw/len: the bytes of the probe's property "fb-timing" (struct rn_mode of edid.h, the mode on the wire).
-// False when len != sizeof(rn_mode), when the timing is not for a w x h picture, or when it is not usable:
-// zero pixel clock, a total not larger than its active size, or front porch + sync longer than the blanking.
-inline bool detailedTiming(const void *raw, size_t len, uint32_t w, uint32_t h, DetailedTiming *out) {
-    if (!raw || !out || len != sizeof(rn_mode)) return false;
-    rn_mode m;
-    memcpy(&m, raw, sizeof(m));
+// Exact 16.16 fixed-point refresh rate in Hz for IODisplayModeInformation::refreshRate.
+inline uint32_t refreshFixed1616(const rn_mode &m) {
+    const uint64_t total = static_cast<uint64_t>(m.htotal) * m.vtotal;
+    if (!m.pclk_khz || !total) return static_cast<uint32_t>(m.refresh_hz) << 16;
+    const uint64_t num = (static_cast<uint64_t>(m.pclk_khz) * 1000ull) << 16;
+    return static_cast<uint32_t>((num + total / 2) / total);
+}
+
+inline bool detailedTimingFromMode(const rn_mode &m, uint32_t w, uint32_t h, DetailedTiming *out) {
+    if (!out) return false;
     if (m.hactive != w || m.vactive != h) return false;
     if (m.pclk_khz == 0) return false;
     if (m.htotal <= m.hactive || m.vtotal <= m.vactive) return false;
@@ -58,6 +61,26 @@ inline bool detailedTiming(const void *raw, size_t len, uint32_t w, uint32_t h, 
     out->hSyncPositive = m.hsync_pos != 0;
     out->vSyncPositive = m.vsync_pos != 0;
     return true;
+}
+
+// raw/len: the bytes of the probe's property "fb-timing" (struct rn_mode of edid.h, the mode on the wire).
+// False when len != sizeof(rn_mode), when the timing is not for a w x h picture, or when it is not usable:
+// zero pixel clock, a total not larger than its active size, or front porch + sync longer than the blanking.
+inline bool detailedTiming(const void *raw, size_t len, uint32_t w, uint32_t h, DetailedTiming *out) {
+    if (!raw || !out || len != sizeof(rn_mode)) return false;
+    rn_mode m;
+    memcpy(&m, raw, sizeof(m));
+    return detailedTimingFromMode(m, w, h, out);
+}
+
+// raw/len: array of struct rn_mode ("fb-mode-timings"), indexed 1-to-1 with "fb-modes".
+inline bool detailedTimingAt(const void *raw, size_t len, uint32_t index, uint32_t w, uint32_t h, DetailedTiming *out) {
+    if (!raw || !out) return false;
+    const size_t count = len / sizeof(rn_mode);
+    if (index >= count) return false;
+    rn_mode m;
+    memcpy(&m, static_cast<const uint8_t *>(raw) + static_cast<size_t>(index) * sizeof(rn_mode), sizeof(m));
+    return detailedTimingFromMode(m, w, h, out);
 }
 
 // Why the framebuffer of the card is or is not published.

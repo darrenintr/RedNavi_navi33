@@ -52,6 +52,7 @@
 #define AMDGPU_INFO_FW_GFX_MEC		0x08
 #define AMDGPU_INFO_FW_SMC		0x0a
 #define AMDGPU_INFO_FW_SDMA		0x0b
+#define AMDGPU_INFO_FW_VCN		0x0e
 #define AMDGPU_INFO_FW_MES_KIQ		0x19
 #define AMDGPU_INFO_FW_MES		0x1a
 #define AMDGPU_INFO_FW_IMU		0x1b
@@ -87,6 +88,8 @@
 #define AMDGPU_INFO_RAS_ENABLED_MP1			(1 << 12)
 #define AMDGPU_INFO_RAS_ENABLED_FUSE			(1 << 13)
 #define AMDGPU_INFO_VIDEO_CAPS			0x21
+#define AMDGPU_INFO_VIDEO_CAPS_DECODE		0
+#define AMDGPU_INFO_VIDEO_CAPS_ENCODE		1
 #define AMDGPU_INFO_MAX_IBS			0x22
 #define AMDGPU_INFO_GPUVM_FAULT			0x23
 #define AMDGPU_INFO_UQ_FW_AREAS			0x24
@@ -118,6 +121,19 @@
 #define AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_VP9			6
 #define AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_AV1			7
 #define AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_COUNT			8
+
+struct drm_amdgpu_info_video_codec_info {
+	__u32 valid;
+	__u32 max_width;
+	__u32 max_height;
+	__u32 max_pixels_per_frame;
+	__u32 max_level;
+	__u32 pad;
+};
+
+struct drm_amdgpu_info_video_caps {
+	struct drm_amdgpu_info_video_codec_info codec_info[AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_COUNT];
+};
 #define AMDGPU_FAMILY_UNKNOWN			0
 #define AMDGPU_FAMILY_SI			110 /* Hainan, Oland, Verde, Pitcairn, Tahiti */
 #define AMDGPU_FAMILY_CI			120 /* Bonaire, Hawaii */

@@ -56,7 +56,7 @@ static IOService *gSelf;     // the accelerator, retained, for the delayed regis
 // Alignment with the reference driver, switchable without reinstalling: boot-arg rednavi_accel2_exp=<bit mask>. Bit 0: the first megabyte of every GPU address space is reserved (the
 // reference treats address 0 as "allocation failed"), bit 1: IOAccelResource2's seven pure virtuals answer instead of returning 0, bit 2: (free), bit 3: the event machine's progress
 // checks say "fine" and its timeout returns nothing, bit 4: populateAccelConfig fills the configuration as the reference does, bit 5: IOAccelDisplayPipeCapabilities is published after the
-// display bring-up, not in start(). Bit 6: also IOGLBundleName and VRAM,totalMB.
+// display bring-up, not in start(). Bit 6: also IOGLBundleName and VRAM,totalMB. Bit 7 (128): publish IOGVA / VideoToolbox VCN 4.0 decode capability properties (opt-in).
 static uint32_t accelExp() {
     static uint32_t v, read;
     if (!read) { read = 1; PE_parse_boot_argn("rednavi_accel2_exp", &v, sizeof(v)); }
@@ -1154,6 +1154,34 @@ static void rnPublishCaps(IOService *a) {
         } else {
             rnNote("published IOGLBundleName (no VRAM,totalMB from provider or probe, rednavi_accel2_exp bit 6)");
         }
+    }
+    // Bit 7 (128): opt-in IOGVA / VideoToolbox VCN 4.0 hardware decode capability advertisement.
+    if (accelExp() & 128) {
+        bool vcnReady = false;
+        if (IOService *probe = rnProbeService()) {
+            if (OSObject *vcnObj = probe->copyProperty("navi33-vcn")) {
+                if (OSDictionary *vcnDict = OSDynamicCast(OSDictionary, vcnObj)) {
+                    if (OSNumber *okNum = OSDynamicCast(OSNumber, vcnDict->getObject("ok")))
+                        vcnReady = (okNum->unsigned32BitValue() != 0);
+                }
+                vcnObj->release();
+            }
+        }
+        a->setProperty("IOGVAHEVCDecode", kOSBooleanTrue);
+        a->setProperty("IOGVAXDecode", kOSBooleanTrue);
+        a->setProperty("IOGVAProRes", kOSBooleanFalse);
+        a->setProperty("IOGVAHEVCEncode", kOSBooleanFalse);
+        a->setProperty("IOGVAVCN4Ready", vcnReady ? kOSBooleanTrue : kOSBooleanFalse);
+        if (OSDictionary *hevcCaps = OSDictionary::withCapacity(4)) {
+            if (OSNumber *mw = OSNumber::withNumber(8192ULL, 32)) { hevcCaps->setObject("MaxDecodeWidth", mw); mw->release(); }
+            if (OSNumber *mh = OSNumber::withNumber(4352ULL, 32)) { hevcCaps->setObject("MaxDecodeHeight", mh); mh->release(); }
+            if (OSNumber *bd = OSNumber::withNumber(10ULL, 32))   { hevcCaps->setObject("MaxBitDepth", bd); bd->release(); }
+            if (OSString *vv = OSString::withCString("4.0.4"))    { hevcCaps->setObject("VCNVersion", vv); vv->release(); }
+            a->setProperty("IOGVAHEVCDecodeCapabilities", hevcCaps);
+            a->setProperty("IOAVDHEVCDecodeCapabilities", hevcCaps);
+            hevcCaps->release();
+        }
+        rnNote("published IOGVA VCN 4.0 decode capabilities (vcnReady=%d, rednavi_accel2_exp bit 7)", (int)vcnReady);
     }
 }
 

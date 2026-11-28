@@ -98,16 +98,58 @@ inline void fillHwIpInfo(drm_amdgpu_info_hw_ip &ip, uint32_t rings)
    ip.ip_discovery_version = kIpDiscoveryVersion;
 }
 
-// The firmware versions Mesa asks for: the ME, the PFP and the MEC. The firmware of this card that is not
-// known here is refused rather than answered with the numbers of the other card.
-inline bool firmwareVersion(uint32_t type, uint32_t &version, uint32_t &feature)
+// The firmware versions Mesa asks for: the ME, the PFP and the MEC (and VCN when the opt-in VCN 4.0.4
+// unified queue is active). Firmware not known here is refused rather than answered with Navi 32 values.
+inline constexpr uint32_t kVcnIpDiscoveryVersion = 0x00040004u; // VCN 4.0.4 (UVD_HWID 12 on RX 7600)
+inline constexpr uint32_t kVcnFwVersion = 0x09118037u;          // Linux RX 7600 capture: DEC 9, ENC 1.24, rev 55
+
+inline bool firmwareVersion(uint32_t type, uint32_t &version, uint32_t &feature, bool includeVcn = false)
 {
    switch (type) {
    case AMDGPU_INFO_FW_GFX_ME: version = 2390; feature = 29; return true;
    case AMDGPU_INFO_FW_GFX_PFP: version = 2530; feature = 29; return true;
    case AMDGPU_INFO_FW_GFX_MEC: version = 2600; feature = 29; return true;
+   case AMDGPU_INFO_FW_VCN:
+      if (!includeVcn) return false;
+      version = kVcnFwVersion;
+      feature = 0;
+      return true;
    default: return false;
    }
+}
+
+// VCN 4.0.4 HW IP info matching the Linux RX 7600 capture (docs/logs/navi33/rx7600-frame121/amdgpu_info_raw.txt).
+// VCN 4.0 uses a single unified queue exposed on AMDGPU_HW_IP_VCN_ENC (available_rings = 1 when vcnReady).
+inline bool fillVcnHwIpInfo(drm_amdgpu_info_hw_ip &ip, uint32_t ipType, bool vcnReady)
+{
+   if (ipType != AMDGPU_HW_IP_VCN_DEC && ipType != AMDGPU_HW_IP_VCN_ENC && ipType != AMDGPU_HW_IP_VCN_JPEG)
+      return false;
+   memset(&ip, 0, sizeof(ip));
+   ip.hw_ip_version_major = 4;
+   ip.hw_ip_version_minor = 0;
+   ip.capabilities_flags = 0;
+   ip.ib_start_alignment = 256;
+   ip.ib_size_alignment = (ipType == AMDGPU_HW_IP_VCN_ENC) ? 4u : 64u;
+   ip.available_rings = (vcnReady && ipType == AMDGPU_HW_IP_VCN_ENC) ? 1u : 0u;
+   ip.ip_discovery_version = kVcnIpDiscoveryVersion;
+   return true;
+}
+
+// The video capabilities Linux reports for this card: the decode table is the 192-byte answer to query 0x21
+// in docs/logs/navi33/rx7600-frame121/amdgpu_info_raw.txt, entry by entry. No encode table was captured, so
+// none is claimed: every encode entry stays invalid.
+inline bool fillVcnVideoCaps(drm_amdgpu_info_video_caps &caps, uint32_t capType)
+{
+   memset(&caps, 0, sizeof(caps));
+   if (capType == AMDGPU_INFO_VIDEO_CAPS_DECODE) {
+      caps.codec_info[AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_MPEG4_AVC] = {1u, 4096u, 4096u, 0x01000000u, 52u, 0u};
+      caps.codec_info[AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_HEVC]      = {1u, 8192u, 4352u, 0x02200000u, 186u, 0u};
+      caps.codec_info[AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_JPEG]      = {1u, 16384u, 16384u, 0x10000000u, 0u, 0u};
+      caps.codec_info[AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_VP9]       = {1u, 8192u, 4352u, 0x02200000u, 0u, 0u};
+      caps.codec_info[AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_AV1]       = {1u, 8192u, 4352u, 0x02200000u, 0u, 0u};
+      return true;
+   }
+   return capType == AMDGPU_INFO_VIDEO_CAPS_ENCODE;
 }
 
 // GB_ADDR_CONFIG, the register RADV reads for this card (the dword at the offset the DRM interface numbers

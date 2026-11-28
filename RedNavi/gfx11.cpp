@@ -348,6 +348,26 @@ u64 rn_vram_pte(u64 vram_offset) {            // a page of local VRAM at that of
     return (vram_offset & 0x0000FFFFFFFFF000ull) | 0x1ull | 0x10ull | 0x20ull | 0x40ull;
 }
 
+u64 rn_prt_pte(void) {                        // the PTE of an unbacked range (Linux AMDGPU_VM_PAGE_PRT; the bit numbers are amdgpu_vm.h's): gmc_v11_0_get_vm_pte sets PRT|SNOOPED|LOG|SYSTEM and clears VALID on top of flags 0, amdgpu_vm_pte_update_flags adds nothing for an entry that already carries PRT (the EXECUTABLE workaround needs VALID and PRT both clear, and the no-retry fixup needs the NORETRY mask), and gmc_v11 has no set_prt. The GPU reads the range as zero and drops writes to it. Read from the Linux sources, never run here.
+    return (1ull << 51) | (1ull << 55) | (1ull << 1) | (1ull << 2);
+}
+
+bool rn_gpu_clock_counter(struct rn_device *adev, u64 *out) {
+    // gfx_v11_0_get_gpu_clock_counter, non-SRIOV path (gfx_v11_0.c): SMUIO regGOLDEN_TSC_COUNT_UPPER/LOWER at dword offsets 0x2d/0x2e, BASE_IDX 1
+    // (smuio_13_0_6_offset.h, the header gfx_v11_0.c includes for SMUIO below IP 15.0.0, which the Navi 33's SMUIO is). Read the upper, the lower, the upper
+    // again; when the upper changed between the two reads the lower is read once more, so the pair is consistent. The answer is lower | upper << 32.
+    // Read from the Linux sources, never run here.
+    if (!adev || !out) return false;
+    const u32 base = adev->reg_offset[RN_SMUIO_HWIP][0][1];
+    if (!base) return false;
+    const u64 hiPre = rn_rreg32(adev, base + 0x2d);
+    u64 lo = rn_rreg32(adev, base + 0x2e);
+    const u64 hiAfter = rn_rreg32(adev, base + 0x2d);
+    if (hiPre != hiAfter) lo = rn_rreg32(adev, base + 0x2e);
+    *out = lo | (hiAfter << 32);
+    return true;
+}
+
 u64 rn_system_pte(u64 bus, bool read_only) {
     const u64 kMtypeUc = 3ull;
     const u64 executable = 1ull << 4, writable = 1ull << 6;
@@ -727,18 +747,22 @@ void rn_mmhub_prepare_invalidation(struct rn_device *adev) {
                  0x1fu);
 }
 
-int rn_mmhub_gart_flush(struct rn_device *adev) {
-    // Mirrors the pre-KIQ/MES path in Linux gmc_v11_0_flush_gpu_tlb() for
-    // MMHUB0. On bare metal Linux acquires the MMHUB invalidate semaphore,
-    // writes ENG17_REQ, waits for VMID0 ACK, then releases the semaphore.
+static int mmhubFlushVmid(struct rn_device *adev, u32 vmid, u32 *outReq, u32 *outAck, u32 *outSem) {
+    // Mirrors the bare-metal path in Linux gmc_v11_0_flush_gpu_tlb() for
+    // MMHUB0: acquire MMVM_INVALIDATE_ENG17_SEM, write ENG17_REQ for the VMID,
+    // wait for ENG17_ACK bit (1u << vmid), release ENG17_SEM with 0, and pulse
+    // private L2 invalidation (CID2 bit 25). MMHUB 3.0.2 ignores ENG17_REQ
+    // writes when ENG17_SEM is not held, so both VMID 0 (GART) and user VMIDs
+    // 1..15 must use this semaphore-guarded path.
+    if (!adev || vmid > 15u) return -3;
     if (gFlushLock) IOLockLock(gFlushLock);
 
     int rc = -2; // semaphore timeout
     bool semHeld = false;
-    for (int i = 0; i < 100000; ++i) {
-        gMmhubFlushLastSem =
-            RREG32_SOC15(RN_MMHUB, 0, regMMVM_INVALIDATE_ENG17_SEM);
-        if (gMmhubFlushLastSem & 1u) {
+    u32 lastSem = 0, lastAck = 0, req = 0;
+    for (int i = 0; i < 10000; ++i) {
+        lastSem = RREG32_SOC15(RN_MMHUB, 0, regMMVM_INVALIDATE_ENG17_SEM);
+        if (lastSem & 1u) {
             semHeld = true;
             break;
         }
@@ -746,9 +770,8 @@ int rn_mmhub_gart_flush(struct rn_device *adev) {
     }
 
     if (semHeld) {
-        u32 req = 0;
         req = REG_SET_FIELD(req, MMVM_INVALIDATE_ENG17_REQ,
-                            PER_VMID_INVALIDATE_REQ, 1u);
+                            PER_VMID_INVALIDATE_REQ, 1u << vmid);
         req = REG_SET_FIELD(req, MMVM_INVALIDATE_ENG17_REQ,
                             FLUSH_TYPE, 0u);
         req = REG_SET_FIELD(req, MMVM_INVALIDATE_ENG17_REQ,
@@ -766,10 +789,9 @@ int rn_mmhub_gart_flush(struct rn_device *adev) {
 
         WREG32_SOC15(RN_MMHUB, 0, regMMVM_INVALIDATE_ENG17_REQ, req);
         rc = -1; // ACK timeout
-        for (int i = 0; i < 100000; ++i) {
-            gMmhubFlushLastAck =
-                RREG32_SOC15(RN_MMHUB, 0, regMMVM_INVALIDATE_ENG17_ACK);
-            if (gMmhubFlushLastAck & 1u) {
+        for (int i = 0; i < 10000; ++i) {
+            lastAck = RREG32_SOC15(RN_MMHUB, 0, regMMVM_INVALIDATE_ENG17_ACK);
+            if (lastAck & (1u << vmid)) {
                 rc = 0;
                 break;
             }
@@ -790,8 +812,19 @@ int rn_mmhub_gart_flush(struct rn_device *adev) {
             RN_MMHUB, 0, regMMVM_L2_BANK_SELECT_RESERVED_CID2);
     }
 
-    if (rc) ++gMmhubFlushFailures;
+    if (outReq) *outReq = req;
+    if (outAck) *outAck = lastAck;
+    if (outSem) *outSem = lastSem;
     if (gFlushLock) IOLockUnlock(gFlushLock);
+    return rc;
+}
+
+int rn_mmhub_gart_flush(struct rn_device *adev) {
+    u32 ack = 0, sem = 0;
+    const int rc = mmhubFlushVmid(adev, 0u, nullptr, &ack, &sem);
+    gMmhubFlushLastAck = ack;
+    gMmhubFlushLastSem = sem;
+    if (rc) ++gMmhubFlushFailures;
     return rc;
 }
 
@@ -2532,39 +2565,59 @@ static void rn_navi33_mmhub_vm_invalidate(struct rn_device *adev, u32 vmid) {
     gMmhubInvalidate.reqAfter = 0;
     gMmhubInvalidate.sem = 0;
     if (!adev || vmid > 15) return;
-    // The absolute offsets of the request and of the acknowledge, the way
-    // Linux hands them to the firmware (SOC15_REG_OFFSET of the MMHUB): the
-    // base of the segment from the discovery plus the offset inside it.
-    const u32 reqOffset = gfxSoc15Offset(adev, RN_MMHUB_HWIP, 0,
-                                         regMMVM_INVALIDATE_ENG17_REQ_BASE_IDX,
-                                         regMMVM_INVALIDATE_ENG17_REQ);
-    const u32 ackOffset = gfxSoc15Offset(adev, RN_MMHUB_HWIP, 0,
-                                         regMMVM_INVALIDATE_ENG17_ACK_BASE_IDX,
-                                         regMMVM_INVALIDATE_ENG17_ACK);
-    union MESAPI__MISC frame;
-    memset(&frame, 0, sizeof(frame));
-    rn_navi33::vm_invalidate::fillFrame(&frame, vmid, reqOffset, ackOffset);
-    u32 status = 0;
-    gMmhubInvalidate.sent =
-        mesSendLate(adev, &frame, rn_navi33::vm_invalidate::kApiStatusDword, &status) ? 1u : 0u;
-    gMmhubInvalidate.apiStatus = status;
-    // The firmware waits for the acknowledge inside the frame, so the bit of
-    // the VMID is there when the frame is through. The wait is bounded all
-    // the same, the way the GFXHUB path waits for its acknowledge: a card
-    // that does not answer must not keep the caller here.
-    for (u32 i = 0; i < 10000u; ++i) {
-        const u32 ack = RREG32_SOC15(RN_MMHUB, 0, regMMVM_INVALIDATE_ENG17_ACK);
-        gMmhubInvalidate.ack = ack;
-        if (ack & (1u << vmid)) { gMmhubInvalidate.ackOk = 1u; break; }
-        udelay(1);
-    }
-    // What the request register holds after the frame: the request itself
-    // says that the firmware wrote it into the hub, and anything else says
-    // that it did not (checkpoint 0.0.94).
-    gMmhubInvalidate.reqAfter =
-        RREG32_SOC15(RN_MMHUB, 0, regMMVM_INVALIDATE_ENG17_REQ);
-    gMmhubInvalidate.sem =
-        RREG32_SOC15(RN_MMHUB, 0, regMMVM_INVALIDATE_ENG17_SEM);
+    // Use the semaphore-guarded MMHUB engine 17 path directly (matching Linux
+    // gmc_v11_0_flush_gpu_tlb for MMHUB0): MMHUB 3.0.2 ignores ENG17_REQ writes
+    // when ENG17_SEM is released, so MES WAIT_REG_MEM (which does not take
+    // ENG17_SEM) timed out whenever rn_mmhub_gart_flush released the semaphore.
+    u32 req = 0, ack = 0, sem = 0;
+    const int rc = mmhubFlushVmid(adev, vmid, &req, &ack, &sem);
+    gMmhubInvalidate.sent = (sem & 1u) ? 1u : 0u;
+    gMmhubInvalidate.ackOk = (rc == 0) ? 1u : 0u;
+    gMmhubInvalidate.ack = ack;
+    gMmhubInvalidate.apiStatus = (rc == 0) ? 1u : 0u;
+    gMmhubInvalidate.reqAfter = RREG32_SOC15(RN_MMHUB, 0, regMMVM_INVALIDATE_ENG17_REQ);
+    gMmhubInvalidate.sem = (ack & MMVM_INVALIDATE_ENG17_ACK__SEMAPHORE_MASK) ? 1u : 0u;
+}
+
+static struct {
+    u32 calls;
+    u32 gcFails;
+    u32 mmFails;
+    u32 lastGcRc;
+    u32 lastMmRc;
+    u32 lastMmAck;
+    u32 lastMmSem;
+} gNavi33GartFlush;
+
+// Invalidates VMID 0 (the GART window) on both GFXHUB and MMHUB.
+// GFXHUB VMID 0 goes through MES (CPU invalidation wedges UTCL2IU_BUSY, 0.0.59).
+// MMHUB VMID 0 uses rn_mmhub_gart_flush() (engine 17 SEM/REQ/ACK + private L2
+// CID2 bit 25), which is already verified on Navi 33 in P7; MES WAIT_REG_MEM
+// for MMHUB VMID 0 did not acknowledge during boot.
+// Caller holds boLock and ensures MES is active (navi33NativeReady).
+int rn_navi33_gart_flush(struct rn_device *adev) {
+    if (!adev) return 2;
+    ++gNavi33GartFlush.calls;
+    static struct rn_navi33_vm_invalidate_result inv;   // static: small kernel stack (serialized by caller's boLock)
+    const int gcRc = rn_navi33_vm_invalidate_probe(adev, 0, &inv);
+    const int mmRc = rn_mmhub_gart_flush(adev);
+    gNavi33GartFlush.lastGcRc = static_cast<u32>(gcRc);
+    gNavi33GartFlush.lastMmRc = static_cast<u32>(mmRc);
+    gNavi33GartFlush.lastMmAck = gMmhubFlushLastAck;
+    gNavi33GartFlush.lastMmSem = gMmhubFlushLastSem;
+    if (gcRc != 0) ++gNavi33GartFlush.gcFails;
+    if (mmRc != 0) ++gNavi33GartFlush.mmFails;
+    return (gcRc == 0 && mmRc == 0) ? 0 : 1;
+}
+
+void rn_navi33_gart_flush_stats(u32 out[7]) {
+    out[0] = gNavi33GartFlush.calls;
+    out[1] = gNavi33GartFlush.gcFails;
+    out[2] = gNavi33GartFlush.mmFails;
+    out[3] = gNavi33GartFlush.lastGcRc;
+    out[4] = gNavi33GartFlush.lastMmRc;
+    out[5] = gNavi33GartFlush.lastMmAck;
+    out[6] = gNavi33GartFlush.lastMmSem;
 }
 
 // Points the context of a VMID at its page table in VRAM and drops what

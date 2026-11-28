@@ -11,33 +11,166 @@ static kern_return_t mock_call(mach_port_t connection, uint32_t selector, const 
 static kern_return_t reply;
 static struct rn_uc_wait_seq_result fence;
 static unsigned submits;
+static unsigned wait_calls;
+static unsigned transfer_calls;
+static uint32_t mock_caps;
+static uint32_t mock_next_bo = 1;
+static uint32_t mock_last_map_handle, mock_last_map_flags;
+static uint64_t mock_last_map_va, mock_last_map_offset, mock_last_map_size;
+static uint64_t mock_last_unmap_va, mock_last_unmap_size;
+static unsigned mock_va_map_calls, mock_va_unmap_calls;
+static unsigned mock_bo_export_calls, mock_bo_import_calls;
+static unsigned mock_syncobj_export_calls, mock_syncobj_import_calls;
+static unsigned mock_syncobj_export_fence_calls, mock_syncobj_import_fence_calls;
+static struct rn_uc_bo_export mock_last_bo_export;
+static struct rn_uc_share_token mock_bo_token = {0x1122334455667788ull, 0x99aabbccddeeff00ull};
+static struct rn_uc_share_token mock_sync_token = {0xaa00112233445566ull, 0xbb778899ccddeeffull};
+static struct rn_uc_syncobj_fence_import mock_last_import_fence;
+static struct rn_uc_fence_ref mock_export_fence = {0x42u, 0x1234u, RN_FENCE_PENDING, 0};
 
 static kern_return_t mock_call(mach_port_t connection, uint32_t selector, const void *input,
                                size_t input_size, void *output, size_t *output_size)
 {
-   assert(connection == 1 && input && output && output_size);
+   assert((connection == 1 || connection == 2) && (!input_size || input));
    switch (selector) {
    case RN_UC_SYNCOBJ_WAIT: {
       const struct rn_uc_syncobj_wait *wait = input;
+      assert(output && output_size);
       assert(input_size == sizeof(*wait) && *output_size == sizeof(struct rn_uc_syncobj_wait_result));
-      assert(wait->timeout_nsec == 0 && wait->count == 1 && wait->handles[0] == 2);
+      assert(wait->count >= 1 && wait->count <= RN_UC_SYNC_MAX);
+      wait_calls++;
       if (reply == KERN_SUCCESS) *(struct rn_uc_syncobj_wait_result *)output = (struct rn_uc_syncobj_wait_result){0};
       return reply;
+   }
+   case RN_UC_SYNCOBJ_TRANSFER: {
+      const struct rn_uc_syncobj_transfer *t = input;
+      assert(input_size == sizeof(*t));
+      assert(t->src_handle != 0 && t->dst_handle != 0);
+      transfer_calls++;
+      return reply;
+   }
+   case RN_UC_INFO_QUERY: {
+      const struct drm_amdgpu_info *req = input;
+      assert(input_size == sizeof(*req));
+      if (req->query == AMDGPU_INFO_VIDEO_CAPS) {
+         assert(req->video_cap.type == AMDGPU_INFO_VIDEO_CAPS_DECODE);
+         assert(*output_size == sizeof(struct drm_amdgpu_info_video_caps));
+         struct drm_amdgpu_info_video_caps caps;
+         memset(&caps, 0, sizeof(caps));
+         caps.codec_info[AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_MPEG4_AVC].valid = 1;
+         caps.codec_info[AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_HEVC].valid = 1;
+         caps.codec_info[AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_AV1].valid = 1;
+         memcpy(output, &caps, sizeof(caps));
+         return reply;
+      }
+      abort();
    }
    case RN_UC_WAIT_SEQ: {
       const struct rn_uc_wait_seq *wait = input;
       assert(input_size == sizeof(*wait) && *output_size == sizeof(fence));
-      assert(wait->seq == 0x80000007u && !wait->timeout_ms);
+      assert((wait->seq == 0x80000007u || wait->seq == 0xc0000001u) && !wait->timeout_ms);
       *(struct rn_uc_wait_seq_result *)output = fence;
       return reply;
    }
    case RN_UC_SUBMIT: {
       const struct rn_uc_submit *submit = input;
       assert(input_size == sizeof(*submit) && *output_size == sizeof(struct rn_uc_submit_result));
+      if (submit->flags == RN_SUBMIT_VCN) {
+         assert(submit->ib_dwords == 16 && submit->ib_count == 0);
+         *(struct rn_uc_submit_result *)output = (struct rn_uc_submit_result){0xc0000000u | ++submits, 0};
+         return reply;
+      }
       assert(submit->flags == RN_SUBMIT_GFX && submit->ib_dwords == 16);
       // The chain of a job: the preamble and the command stream are one submit, so that no job of another client can come between them.
       assert(submit->ib_count == 2 && submit->chain_va[0] == 0x31000 && submit->chain_dwords[0] == 16);
       *(struct rn_uc_submit_result *)output = (struct rn_uc_submit_result){0x80000000u | ++submits, 0};
+      return reply;
+   }
+   case RN_UC_CAPS: {
+      assert(input_size == 0 && output_size && *output_size == sizeof(struct rn_uc_caps));
+      memset(output, 0, sizeof(struct rn_uc_caps));
+      ((struct rn_uc_caps *)output)->caps = mock_caps;
+      return reply;
+   }
+   case RN_UC_BO_CREATE: {
+      const struct rn_uc_bo_create *in = input;
+      assert(input_size == sizeof(*in) && output_size && *output_size == sizeof(struct rn_uc_bo_info));
+      *(struct rn_uc_bo_info *)output = (struct rn_uc_bo_info){mock_next_bo++, in->flags, 0x10000000ull, in->size};
+      return reply;
+   }
+   case RN_UC_BO_FREE: {
+      assert(input_size == sizeof(struct rn_uc_bo_free) && (!output_size || *output_size == 0));
+      return reply;
+   }
+   case RN_UC_VA_MAP: {
+      const struct rn_uc_va_map *in = input;
+      assert(input_size == sizeof(*in) && (!output_size || *output_size == 0));
+      if (in->handle == 0 && !(in->flags & (RN_VA_MAP_PRT | RN_VA_MAP_CLEAR)))
+         return kIOReturnBadArgument;
+      mock_last_map_handle = in->handle;
+      mock_last_map_flags = in->flags;
+      mock_last_map_va = in->va;
+      mock_last_map_offset = in->offset;
+      mock_last_map_size = in->size;
+      mock_va_map_calls++;
+      return reply;
+   }
+   case RN_UC_VA_UNMAP: {
+      const struct rn_uc_va_unmap *in = input;
+      assert(input_size == sizeof(*in) && (!output_size || *output_size == 0));
+      mock_last_unmap_va = in->va;
+      mock_last_unmap_size = in->size;
+      mock_va_unmap_calls++;
+      return reply;
+   }
+   case RN_UC_BO_EXPORT: {
+      const struct rn_uc_bo_export *in = input;
+      assert(input_size == sizeof(*in) && output_size && *output_size == sizeof(struct rn_uc_share_token));
+      mock_last_bo_export = *in;
+      mock_bo_export_calls++;
+      *(struct rn_uc_share_token *)output = mock_bo_token;
+      return reply;
+   }
+   case RN_UC_BO_IMPORT: {
+      const struct rn_uc_share_token *in = input;
+      assert(input_size == sizeof(*in) && output_size && *output_size == sizeof(struct rn_uc_bo_import_result));
+      assert(memcmp(in, &mock_bo_token, sizeof(mock_bo_token)) == 0);
+      mock_bo_import_calls++;
+      struct rn_uc_bo_import_result r;
+      memset(&r, 0, sizeof(r));
+      r.bo.handle = mock_next_bo++;
+      r.bo.flags = 0;
+      r.bo.gpu_va = 0x20000000ull;
+      r.bo.size = 65536;
+      r.meta = mock_last_bo_export.meta;
+      *(struct rn_uc_bo_import_result *)output = r;
+      return reply;
+   }
+   case RN_UC_SYNCOBJ_EXPORT: {
+      assert(input_size == sizeof(struct rn_uc_syncobj_destroy) && output_size && *output_size == sizeof(struct rn_uc_share_token));
+      mock_syncobj_export_calls++;
+      *(struct rn_uc_share_token *)output = mock_sync_token;
+      return reply;
+   }
+   case RN_UC_SYNCOBJ_IMPORT: {
+      const struct rn_uc_share_token *in = input;
+      assert(input_size == sizeof(*in) && output_size && *output_size == sizeof(struct rn_uc_syncobj_create_result));
+      assert(memcmp(in, &mock_sync_token, sizeof(mock_sync_token)) == 0);
+      mock_syncobj_import_calls++;
+      *(struct rn_uc_syncobj_create_result *)output = (struct rn_uc_syncobj_create_result){77u, 0};
+      return reply;
+   }
+   case RN_UC_SYNCOBJ_EXPORT_FENCE: {
+      assert(input_size == sizeof(struct rn_uc_syncobj_fence_export) && output_size && *output_size == sizeof(struct rn_uc_fence_ref));
+      mock_syncobj_export_fence_calls++;
+      *(struct rn_uc_fence_ref *)output = mock_export_fence;
+      return reply;
+   }
+   case RN_UC_SYNCOBJ_IMPORT_FENCE: {
+      const struct rn_uc_syncobj_fence_import *in = input;
+      assert(input_size == sizeof(*in) && (!output_size || *output_size == 0));
+      mock_last_import_fence = *in;
+      mock_syncobj_import_fence_calls++;
       return reply;
    }
    default:
@@ -114,6 +247,159 @@ int main(void)
    dev.notify_port = MACH_PORT_NULL;
    dev.fence_page = NULL;
 
-   puts("IOKit provider timeout errno, lost fence status, and the chain of a job in one submit: PASS");
+   // Exercise VCN 4.0 video caps query, VCN unified queue submit, and VCN fence wait.
+   struct drm_amdgpu_info_video_caps vcaps;
+   memset(&vcaps, 0, sizeof(vcaps));
+   assert(ac_drm_query_video_caps_info(&dev, AMDGPU_INFO_VIDEO_CAPS_DECODE, sizeof(vcaps), &vcaps) == 0);
+   assert(vcaps.codec_info[AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_MPEG4_AVC].valid == 1);
+   assert(vcaps.codec_info[AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_HEVC].valid == 1);
+   assert(vcaps.codec_info[AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_AV1].valid == 1);
+   struct drm_amdgpu_cs_chunk_ib vcn_ib = {.ip_type = AMDGPU_HW_IP_VCN_ENC, .va_start = 0x40000, .ib_bytes = 64};
+   struct drm_amdgpu_cs_chunk vcn_chunk = {AMDGPU_CHUNK_ID_IB, sizeof(vcn_ib) / 4, (uintptr_t)&vcn_ib};
+   uint64_t vcn_seq = 0;
+   assert(ac_drm_cs_submit_raw2(&dev, 9, 0, 1, &vcn_chunk, &vcn_seq) == 0 && vcn_seq == 0xc0000002u);
+   fence = (struct rn_uc_wait_seq_result){1, 0xc0000001u, RN_UC_SEQ_DONE, 0};
+   completed = 0;
+   assert(ac_drm_cs_query_fence_status(&dev, 0, AMDGPU_HW_IP_VCN_ENC, 0, 0, 0xc0000001u, 0, 0, &completed) == 0 && completed == 1);
+
+   // Exercise chunked syncobj waits (>16) and multi-reference VCN submit (>8 waits and >8 signals).
+   uint32_t many_h[20];
+   uint64_t many_pt[20];
+   for (unsigned i = 0; i < 20; i++) { many_h[i] = 10 + i; many_pt[i] = i + 1; }
+   wait_calls = 0;
+   assert(ac_drm_cs_syncobj_timeline_wait(&dev, many_h, many_pt, 20, 0,
+                                          RN_UC_SYNCOBJ_WAIT_ALL | RN_UC_SYNCOBJ_WAIT_FOR_SUBMIT, &first) == 0);
+   assert(wait_calls == 2);
+
+   struct drm_amdgpu_cs_chunk_syncobj vcn_in[10], vcn_out[11];
+   for (unsigned i = 0; i < 10; i++) vcn_in[i] = (struct drm_amdgpu_cs_chunk_syncobj){20 + i, 0, i + 1};
+   for (unsigned i = 0; i < 11; i++) vcn_out[i] = (struct drm_amdgpu_cs_chunk_syncobj){40 + i, 0, i + 2};
+   struct drm_amdgpu_cs_chunk vcn_many_chunks[] = {
+      {AMDGPU_CHUNK_ID_IB, sizeof(vcn_ib) / 4, (uintptr_t)&vcn_ib},
+      {AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_WAIT, (uint32_t)(sizeof(vcn_in) / 4), (uintptr_t)vcn_in},
+      {AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_SIGNAL, (uint32_t)(sizeof(vcn_out) / 4), (uintptr_t)vcn_out},
+   };
+   wait_calls = 0;
+   transfer_calls = 0;
+   assert(ac_drm_cs_submit_raw2(&dev, 9, 0, 3, vcn_many_chunks, &vcn_seq) == 0 && vcn_seq == 0xc0000003u);
+   assert(wait_calls == 1 && transfer_calls == 3);
+
+   /* Zero-caps fallbacks and 1-byte prt_wa_bit write check */
+   reply = KERN_SUCCESS;
+   assert(ac_apple_caps(NULL) == 0 && ac_apple_caps(&dev) == 0);
+   uint8_t wa_buf[5] = {0, 0xaa, 0xaa, 0xaa, 0xaa};
+   dev.prt_wa_bit = 0xffu;
+   assert(ac_drm_query_sw_info(&dev, amdgpu_sw_info_address_prt_wa_control_bit, wa_buf) == 0);
+   assert(wa_buf[0] == 0xffu && wa_buf[1] == 0xaa && wa_buf[2] == 0xaa && wa_buf[3] == 0xaa && wa_buf[4] == 0xaa);
+   dev.prt_wa_bit = 46u;
+   memset(wa_buf, 0xaa, sizeof(wa_buf));
+   wa_buf[0] = 0;
+   assert(ac_drm_query_sw_info(&dev, amdgpu_sw_info_address_prt_wa_control_bit, wa_buf) == 0);
+   assert(wa_buf[0] == 46u && wa_buf[1] == 0xaa && wa_buf[2] == 0xaa && wa_buf[3] == 0xaa && wa_buf[4] == 0xaa);
+   assert(mock_va_map_calls == 0);
+   assert(ac_drm_bo_va_op_raw(&dev, 0, 0, 4096, 0x10000000ull, AMDGPU_VM_PAGE_PRT, AMDGPU_VA_OP_MAP) == 0);
+   assert(mock_va_map_calls == 0);
+   int bad_fd = -99;
+   uint32_t bad_h = 0;
+   assert(ac_drm_cs_syncobj_export_sync_file(&dev, 1, &bad_fd) == -ENOSYS && bad_fd == -99);
+   assert(ac_drm_cs_syncobj_import_sync_file(&dev, 1, -1) == -ENOSYS);
+   assert(ac_drm_cs_import_syncobj(&dev, 0, &bad_h) == -ENOSYS);
+   struct amdgpu_bo zero_bo = {.handle = 1, .size = 4096};
+   ac_drm_bo zero_h = {.abo = &zero_bo};
+   uint32_t zero_sh = 0;
+   struct ac_drm_bo_import_result zero_imp;
+   assert(ac_drm_bo_export(&dev, zero_h, amdgpu_bo_handle_type_dma_buf_fd, &zero_sh) == -EOPNOTSUPP);
+   assert(ac_drm_bo_import(&dev, amdgpu_bo_handle_type_dma_buf_fd, 0, &zero_imp) == -EOPNOTSUPP);
+
+   /* Properly initialized pair of connections for RN_UC_CAPS, RN_CAP_PRT, and RN_CAP_SHARE */
+   struct ac_drm_device dev1 = {0}, dev2 = {0};
+   dev1.conn = 1;
+   dev2.conn = 2;
+   pthread_mutex_init(&dev1.lock, NULL);
+   pthread_mutex_init(&dev2.lock, NULL);
+   dev1.nbos = 16;
+   dev2.nbos = 16;
+   dev1.bos = calloc(dev1.nbos, sizeof(*dev1.bos));
+   dev2.bos = calloc(dev2.nbos, sizeof(*dev2.bos));
+   assert(dev1.bos && dev2.bos);
+   dev1.caps = RN_CAP_PRT | RN_CAP_SHARE;
+   dev2.caps = RN_CAP_PRT | RN_CAP_SHARE;
+   dev1.sync = (struct util_sync_provider){
+      .handle_to_fd = sp_handle_to_fd, .fd_to_handle = sp_fd_to_handle,
+      .import_sync_file = sp_import_sync_file, .export_sync_file = sp_export_sync_file,
+   };
+   dev2.sync = dev1.sync;
+
+   mock_caps = RN_CAP_GPU_CLOCK | RN_CAP_PRT | RN_CAP_SHARE;
+   struct rn_uc_caps caps_out = {0};
+   assert(call(&dev1, RN_UC_CAPS, NULL, 0, &caps_out, sizeof(caps_out)) == 0 && caps_out.caps == mock_caps);
+
+   /* RN_CAP_PRT: map, split via PRT|REPLACE, partial CLEAR, and invalid bo+PRT check */
+   ac_drm_bo b1 = {0};
+   assert(ac_drm_bo_alloc(&dev2, &(struct amdgpu_bo_alloc_request){.alloc_size = 65536, .preferred_heap = AMDGPU_GEM_DOMAIN_GTT}, &b1) == 0);
+   assert(ac_drm_bo_va_op_raw(&dev2, b1.abo->handle, 0, 16384, 0x200000ull, AMDGPU_VM_PAGE_READABLE, AMDGPU_VA_OP_MAP) == 0);
+   assert(mock_last_map_flags == 0 && dev2.nmaps == 1);
+   assert(ac_drm_bo_va_op_raw(&dev2, 0, 0, 4096, 0x201000ull, AMDGPU_VM_PAGE_PRT, AMDGPU_VA_OP_REPLACE) == 0);
+   assert(mock_last_map_flags == (RN_VA_MAP_PRT | RN_VA_MAP_REPLACE) && dev2.nmaps == 2);
+   assert(dev2.maps[0].va == 0x200000ull && dev2.maps[0].offset == 0 && dev2.maps[0].size == 4096);
+   assert(dev2.maps[1].va == 0x202000ull && dev2.maps[1].offset == 8192 && dev2.maps[1].size == 8192);
+   assert(ac_drm_bo_va_op_raw(&dev2, 0, 0, 4096, 0x200000ull, 0, AMDGPU_VA_OP_CLEAR) == 0);
+   assert(mock_last_map_flags == RN_VA_MAP_CLEAR && dev2.nmaps == 1);
+   assert(dev2.maps[0].va == 0x202000ull && dev2.maps[0].size == 8192 && dev2.maps[0].offset == 0x2000);
+   assert(ac_drm_bo_va_op_raw(&dev2, b1.abo->handle, 0, 4096, 0x205000ull, AMDGPU_VM_PAGE_PRT, AMDGPU_VA_OP_MAP) == -EINVAL);
+   assert(ac_drm_bo_va_op_raw(&dev2, 0, 0, 4096, 0x206000ull, AMDGPU_VM_PAGE_PRT, AMDGPU_VA_OP_MAP) == 0);
+   assert(mock_last_map_flags == RN_VA_MAP_PRT);
+   assert(ac_drm_bo_va_op_raw(&dev2, 0, 0, 8192, 0x202000ull, 0, AMDGPU_VA_OP_UNMAP) == 0 && dev2.nmaps == 0);
+
+   /* RN_CAP_SHARE: BO metadata push + KMS + dma_buf_fd + MSG_PEEK double import + syncobj + sync-file */
+   struct amdgpu_bo_metadata meta = {.flags = 0x55ull, .tiling_info = 0x1234ull, .size_metadata = 8};
+   for (uint32_t i = 0; i < 2; i++)
+      meta.umd_metadata[i] = 0xa0u + i;
+   assert(ac_drm_bo_set_metadata(&dev2, b1.abo->handle, &meta) == 0 && mock_bo_export_calls == 0);
+   uint32_t kms_sh = 0, bo_fd = 0;
+   assert(ac_drm_bo_export(&dev2, b1, amdgpu_bo_handle_type_kms_noimport, &kms_sh) == 0 && kms_sh == b1.abo->handle);
+   struct ac_drm_bo_import_result kms_imp = {0};
+   assert(ac_drm_bo_import(&dev2, amdgpu_bo_handle_type_kms_noimport, kms_sh, &kms_imp) == 0 && kms_imp.bo.abo == b1.abo);
+   assert(ac_drm_bo_export(&dev2, b1, amdgpu_bo_handle_type_dma_buf_fd, &bo_fd) == 0 && (int)bo_fd >= 0);
+   assert(mock_bo_export_calls == 1 && mock_last_bo_export.flags == RN_BO_EXPORT_SET_META && mock_last_bo_export.meta.flags == 0x55ull);
+   meta.flags = 0x77ull;
+   assert(ac_drm_bo_set_metadata(&dev2, b1.abo->handle, &meta) == 0 && mock_bo_export_calls == 2 && mock_last_bo_export.meta.flags == 0x77ull);
+
+   struct ac_drm_bo_import_result imp1 = {0}, imp2 = {0};
+   assert(ac_drm_bo_import(&dev1, amdgpu_bo_handle_type_dma_buf_fd, bo_fd, &imp1) == 0 && imp1.alloc_size == 65536);
+   assert(ac_drm_bo_import(&dev1, amdgpu_bo_handle_type_dma_buf_fd, bo_fd, &imp2) == 0 && imp2.bo.abo->handle != imp1.bo.abo->handle);
+   assert(mock_bo_import_calls == 2);
+   struct amdgpu_bo_info qinfo = {0};
+   assert(ac_drm_bo_query_info(&dev1, imp1.bo.abo->handle, &qinfo) == 0);
+   assert(qinfo.metadata.flags == 0x77ull && qinfo.metadata.tiling_info == 0x1234ull && qinfo.metadata.size_metadata == 8 &&
+          qinfo.metadata.umd_metadata[0] == 0xa0u && qinfo.metadata.umd_metadata[1] == 0xa1u);
+   assert(ac_drm_cs_import_syncobj(&dev1, (int)bo_fd, &bad_h) == -EINVAL);
+
+   int sync_fd = -1, sf_fd = -1;
+   assert(dev2.sync.handle_to_fd(&dev2.sync, 5, &sync_fd) == 0 && sync_fd >= 0 && mock_syncobj_export_calls == 1);
+   assert(ac_drm_bo_import(&dev1, amdgpu_bo_handle_type_dma_buf_fd, (uint32_t)sync_fd, &zero_imp) == -EINVAL);
+   uint32_t imp_sync = 0;
+   assert(dev1.sync.fd_to_handle(&dev1.sync, sync_fd, &imp_sync) == 0 && imp_sync == 77u && mock_syncobj_import_calls == 1);
+
+   assert(dev2.sync.export_sync_file(&dev2.sync, 5, &sf_fd) == 0 && sf_fd >= 0 && mock_syncobj_export_fence_calls == 1);
+   assert(ac_drm_cs_import_syncobj(&dev1, sf_fd, &bad_h) == -EINVAL);
+   assert(dev1.sync.import_sync_file(&dev1.sync, 9, sf_fd) == 0 && mock_syncobj_import_fence_calls == 1);
+   assert(mock_last_import_fence.handle == 9 && mock_last_import_fence.fence.owner == 0x42u &&
+          mock_last_import_fence.fence.seq == 0x1234u && mock_last_import_fence.fence.state == RN_FENCE_PENDING);
+   assert(dev1.sync.import_sync_file(&dev1.sync, 9, -1) == 0 && mock_syncobj_import_fence_calls == 2 &&
+          mock_last_import_fence.fence.state == RN_FENCE_SIGNALED);
+
+   close((int)bo_fd);
+   close(sync_fd);
+   close(sf_fd);
+   assert(ac_drm_bo_free(&dev2, b1) == 0);
+   assert(ac_drm_bo_free(&dev1, imp1.bo) == 0);
+   assert(ac_drm_bo_free(&dev1, imp2.bo) == 0);
+   free(dev1.bos);
+   free(dev2.bos);
+   pthread_mutex_destroy(&dev1.lock);
+   pthread_mutex_destroy(&dev2.lock);
+
+   puts("IOKit provider timeout errno, lost fence status, VCN submit/caps, PRT/VA ops, and share tokens: PASS");
    return 0;
 }

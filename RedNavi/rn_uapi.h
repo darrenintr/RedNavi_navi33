@@ -45,6 +45,13 @@ enum {
     RN_UC_DCN_LAB = 27,          // optional: a batch of display-engine register and mailbox operations (rednavi_dcn_lab, administrators only)
     RN_UC_SHARED_SURFACE = 28,   // cross-process GPU-to-GPU IOSurface VRAM backing reserve/publish/query
     RN_UC_BO_USERPTR = 29,       // in rn_uc_bo_userptr, out rn_uc_bo_info: a buffer over a page-aligned range of the caller's own memory (an IOSurface's), wired for the buffer's life
+    RN_UC_CAPS = 30,             // out rn_uc_caps: which of the optional interfaces below this kext has switched on
+    RN_UC_BO_EXPORT = 31,        // in rn_uc_bo_export, out rn_uc_share_token
+    RN_UC_BO_IMPORT = 32,        // in rn_uc_share_token, out rn_uc_bo_import_result
+    RN_UC_SYNCOBJ_EXPORT = 33,   // in rn_uc_syncobj_destroy (handle), out rn_uc_share_token
+    RN_UC_SYNCOBJ_IMPORT = 34,   // in rn_uc_share_token, out rn_uc_syncobj_create_result
+    RN_UC_SYNCOBJ_EXPORT_FENCE = 35, // in rn_uc_syncobj_fence_export, out rn_uc_fence_ref
+    RN_UC_SYNCOBJ_IMPORT_FENCE = 36, // in rn_uc_syncobj_fence_import
     RN_UC_COUNT
 };
 
@@ -95,6 +102,20 @@ struct rn_uc_info {
     uint32_t fb_surfaces;      // display surfaces that fit in the current mode, including surface 0
 };
 
+// RN_UC_CAPS: which of the optional interfaces this kext has switched on. A
+// bit says the kext has the interface (and its boot-arg set); the selector a
+// bit names can still refuse a call, e.g. a connection without a VMID cannot
+// export a syncobj. 0 when nothing optional is on.
+#define RN_CAP_GPU_CLOCK 1u   // RN_UC_INFO_QUERY answers AMDGPU_INFO_TIMESTAMP
+#define RN_CAP_PRT 2u         // RN_UC_VA_MAP takes RN_VA_MAP_PRT / _REPLACE / _CLEAR
+#define RN_CAP_SHARE 4u       // RN_UC_BO_EXPORT/IMPORT and RN_UC_SYNCOBJ_EXPORT/IMPORT/EXPORT_FENCE/IMPORT_FENCE
+
+struct rn_uc_caps {
+    uint32_t caps;            // bitmask of RN_CAP_*
+    uint32_t pad;
+    uint64_t reserved[3];
+};
+
 // Where a buffer lives. 0: wired host memory (the GTT domain), CPU cached, mapped by the GPU as system memory. RN_BO_VRAM: device-local VRAM, only the GPU reaches it
 // (no CPU mapping, RN_UC_BO_WAIT is refused, the contents are not cleared). RN_BO_VRAM_VISIBLE: VRAM inside the PCI aperture, mapped write-combined into the caller,
 // cleared on allocation; that pool is small (see vram_vis_bytes). A VRAM buffer is physically contiguous.
@@ -117,7 +138,7 @@ struct rn_uc_info {
 // not a handle of the connection: the driver owns it and every connection may
 // map it.
 #define RN_UC_MEMORY_COMPUTE_OUT 0x8000u
-// Read-only mapping of this connection's 4 KB fence page (dword 0 compute, dword 2 graphics).
+// Read-only mapping of this connection's 4 KB fence page (dword 0 compute, dword 2 graphics, dword 4 VCN).
 #define RN_UC_MEMORY_FENCE_PAGE  0x8001u
 // Notification port type for IOConnectSetNotificationPort: wakes on GPU EOP / queue completion.
 #define RN_UC_NOTIFY_FENCE       0u
@@ -186,6 +207,39 @@ struct rn_uc_bo_free {
 
 struct rn_uc_bo_import_host { uint64_t address; uint64_t size; }; // page-aligned, out rn_uc_bo_info
 
+// Cross-connection buffer sharing (RN_CAP_SHARE, boot-arg rednavi_share=1): a
+// connection exports one of its buffers and another imports it by the token,
+// which then names a handle of the importing connection like RN_UC_BO_IMPORT_HOST
+// does. The token is valid while any connection holds the buffer; it does not
+// keep the buffer alive by itself — when the last connection frees its handle
+// the buffer is destroyed and the token stops working.
+struct rn_uc_share_token { uint64_t lo, hi; };
+
+// struct amdgpu_bo_metadata as libdrm has it, plus `valid`: the kernel's own
+// bookkeeping of a buffer (tiling, domains, metadata), carried across the
+// export/import so the importer sees what the exporter saw.
+struct rn_uc_bo_metadata {
+    uint64_t flags;
+    uint64_t tiling_info;
+    uint32_t size_metadata;
+    uint32_t valid;
+    uint32_t umd_metadata[64];
+};
+
+// RN_UC_BO_EXPORT flags: take the metadata of the request as the export's
+#define RN_BO_EXPORT_SET_META 1u
+
+struct rn_uc_bo_export {
+    uint32_t handle;          // a buffer of this connection
+    uint32_t flags;           // 0 or RN_BO_EXPORT_SET_META
+    struct rn_uc_bo_metadata meta;
+};
+
+struct rn_uc_bo_import_result {
+    struct rn_uc_bo_info bo;  // the new handle of this connection
+    struct rn_uc_bo_metadata meta;
+};
+
 // Asks the driver to run its own compute into a buffer of this connection: the
 // GPU writes the magic 0x600dc0de into the first dword of the buffer and a
 // fence behind it, and the driver waits for that fence. On Navi 33 this is the
@@ -224,11 +278,20 @@ struct rn_uc_native_compute_result {
 // compared modulo 2^32; a submit that is refused (ring full, bad address) does not use one.
 struct rn_uc_va_map {
     uint32_t handle;
-    uint32_t flags;            // 0
+    uint32_t flags;            // 0, or RN_VA_MAP_* (only with the rednavi_navi33_prt boot-arg on a connection with a VMID)
     uint64_t va;               // 4 KB aligned, inside the window, not overlapping another mapping
     uint64_t offset;           // into the buffer, 4 KB aligned
     uint64_t size;             // 4 KB aligned, offset + size within the buffer
 };
+
+// rn_uc_va_map.flags beyond 0 (RN_CAP_PRT in rn_uc_caps):
+//   RN_VA_MAP_PRT     handle 0, offset 0: an unbacked range; the GPU reads zero from it and its writes are dropped (Linux AMDGPU_VM_PAGE_PRT)
+//   RN_VA_MAP_REPLACE whatever is mapped inside [va, va+size) is removed first (mappings that straddle the range are trimmed or split), then this mapping is made
+//   RN_VA_MAP_CLEAR   handle 0, offset 0, alone: only the removal
+// Valid combinations are PRT, REPLACE, PRT|REPLACE and CLEAR.
+#define RN_VA_MAP_PRT     1u
+#define RN_VA_MAP_REPLACE 2u
+#define RN_VA_MAP_CLEAR   4u
 
 struct rn_uc_va_unmap {
     uint64_t va;               // exactly the va and size of one mapping
@@ -271,6 +334,39 @@ struct rn_uc_syncobj_transfer {
     uint32_t flags, pad;
 };
 
+// Cross-connection syncobj sharing and fence references (RN_CAP_SHARE,
+// boot-arg rednavi_share=1): a syncobj can be exported to a token another
+// connection imports, so that work submitted by either connection signals and
+// waits on the same object. The fence selectors are the sync-file stand-in:
+// RN_UC_SYNCOBJ_EXPORT_FENCE turns a point of an object into a reference to
+// the work behind it (owner connection + sequence number), and
+// RN_UC_SYNCOBJ_IMPORT_FENCE makes another object wait on that work. A forged
+// reference can only make the importer wait on another connection's progress
+// or see "done" — it cannot make work run.
+
+// rn_uc_fence_ref.state
+#define RN_FENCE_SIGNALED 0u
+#define RN_FENCE_PENDING 1u
+
+struct rn_uc_fence_ref {
+    uint32_t owner;           // the ownerTag of the connection the sequence number belongs to
+    uint32_t seq;             // that connection's fence sequence
+    uint32_t state;           // RN_FENCE_*
+    uint32_t pad;
+};
+
+struct rn_uc_syncobj_fence_export {
+    uint32_t handle;
+    uint32_t flags;           // 0
+    uint64_t point;           // 0: the binary state; above 0: the timeline at that point
+};
+
+struct rn_uc_syncobj_fence_import {
+    uint32_t handle;
+    uint32_t pad;
+    struct rn_uc_fence_ref fence;
+};
+
 struct drm_amdgpu_cs_chunk_syncobj_ref {                  // drm_amdgpu_cs_chunk_syncobj, field for field
     uint32_t handle;
     uint32_t flags;
@@ -279,11 +375,13 @@ struct drm_amdgpu_cs_chunk_syncobj_ref {                  // drm_amdgpu_cs_chunk
 typedef struct drm_amdgpu_cs_chunk_syncobj_ref rn_uc_sync_ref;
 
 #define RN_UC_SUBMIT_SYNC_MAX 8
-// rn_uc_submit.flags: RN_SUBMIT_GFX sends the command buffer to the graphics queue instead of the compute queue. Each queue has its own sequence numbers: those of the graphics
-// queue carry bit 31 (the counter is the low 31 bits), those of the compute queue have bit 31 clear, and a sequence number is compared modulo 2^31 against the fence of its queue
-// (a connection's fence page holds the compute fence in its first dword and the graphics fence in the third). Work on the two queues is not ordered: wait for the sequence number
-// (or a syncobj it signals) before depending on it.
+// rn_uc_submit.flags:
+//   0             compute queue (sequence numbers have bit 31 clear, fence at dword 0)
+//   RN_SUBMIT_GFX graphics queue (sequence numbers carry 0x80000000, bit 30 clear, fence at dword 2)
+//   RN_SUBMIT_VCN VCN 4.0 unified video queue (sequence numbers carry 0xc0000000, fence at dword 4; opt-in via rednavi_navi33_vcn=1)
+// Work on different queues is not ordered: wait for the sequence number (or a syncobj it signals) before depending on it.
 #define RN_SUBMIT_GFX 1u
+#define RN_SUBMIT_VCN 2u
 
 // The IBs of one job. On Linux the preamble and the command stream are one job: amdgpu_sched_run_job writes every IB of the chain into the
 // ring under one lock, so that nothing of another client can come between them. Here they are one job too: one frame, one CONTEXT_CONTROL
