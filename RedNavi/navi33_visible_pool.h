@@ -24,6 +24,10 @@
 //     probe's platform functions). It is an owner only when the boot
 //     measured it (cursorBytes != 0); the cursor pages must never be
 //     handed out as a buffer.
+//   - the SMU driver/tool DRAM tables: 256 KB at 0x0C300000 (128 KB driver
+//     table + 128 KB tools table), which PMFW reads and writes over DMA.
+//     It is an owner whenever smuTableBytes != 0 so visible VRAM buffers
+//     never collide with SMU table transfers.
 //
 // What is left between them is what this pool hands out, the way Linux
 // hands out the part of the VRAM the CPU may map (amdgpu_bo with
@@ -40,7 +44,7 @@
 namespace rn_navi33 { namespace visible_pool {
 
 constexpr uint64_t kPage = 4096ull;
-constexpr uint32_t kMaxRanges = 5u;   // four owners leave at most five gaps
+constexpr uint32_t kMaxRanges = 6u;   // five owners leave at most six gaps
 
 enum class Error : uint8_t {
     Ok = 0,
@@ -61,6 +65,8 @@ struct Input {
     uint64_t ledgerBytes = 0;
     uint64_t cursorOffset = 0;      // the hardware cursor image (optional: cursorBytes == 0 means it is not an owner)
     uint64_t cursorBytes = 0;
+    uint64_t smuTableOffset = 0;    // SMU driver/tool DRAM tables (optional: smuTableBytes == 0 means it is not an owner)
+    uint64_t smuTableBytes = 0;
 };
 
 struct Range {
@@ -101,19 +107,22 @@ inline Report inspect(const Input &in) {
         return r;
     }
     const uint64_t limit = in.cpuVisibleBytes;
-    uint64_t ownStart[4] = {alignDown(in.consoleOffset), alignDown(in.tmrOffset),
-                            alignDown(in.ledgerOffset), alignDown(in.cursorOffset)};
-    uint64_t ownEnd[4] = {alignUp(in.consoleOffset + in.consoleBytes),
+    uint64_t ownStart[5] = {alignDown(in.consoleOffset), alignDown(in.tmrOffset),
+                            alignDown(in.ledgerOffset), alignDown(in.cursorOffset),
+                            alignDown(in.smuTableOffset)};
+    uint64_t ownEnd[5] = {alignUp(in.consoleOffset + in.consoleBytes),
                           alignUp(in.tmrOffset + in.tmrBytes),
                           alignUp(in.ledgerOffset + in.ledgerBytes),
-                          alignUp(in.cursorOffset + in.cursorBytes)};
-    Range own[4];
-    const uint64_t ownLen[4] = {in.consoleBytes, in.tmrBytes, in.ledgerBytes, in.cursorBytes};
+                          alignUp(in.cursorOffset + in.cursorBytes),
+                          alignUp(in.smuTableOffset + in.smuTableBytes)};
+    Range own[5];
+    const uint64_t ownLen[5] = {in.consoleBytes, in.tmrBytes, in.ledgerBytes,
+                                in.cursorBytes, in.smuTableBytes};
     // The owners that are outside the window are not owners of it, and the
     // ones that reach past its end are cut there. An owner of zero bytes
-    // (the cursor when it was not measured) is not an owner at all.
+    // (the cursor or SMU table window when omitted) is not an owner at all.
     uint32_t n = 0;
-    for (uint32_t i = 0; i < 4u; i++) {
+    for (uint32_t i = 0; i < 5u; i++) {
         if (!ownLen[i]) continue;                        // empty
         if (ownEnd[i] <= ownStart[i]) continue;          // empty
         if (ownStart[i] >= limit) continue;

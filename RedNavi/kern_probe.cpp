@@ -153,6 +153,8 @@
 #include "navi33_smu_mailbox_admission.h"
 #include "navi33_smu_mailbox_roundtrip.h"
 #include "navi33_smu_dpm.h"
+#include "navi33_smu_telemetry.h"
+#include "navi33_smu_governor.h"
 
 // P7.31: one atomic attempt claim shared by *all* Navi33 service
 // instances in this loaded Kext image. Never reset in stop()/start().
@@ -296,6 +298,9 @@ extern const struct rn_asic kRNAsicNavi33;
 #define kRNScanoutVramOff     0x08000000ull    // 128 MB into VRAM, inside the 256 MB macOS maps through BAR0: MC address 0x8008000000, the value in dcn_replay.h
 #define kRNCursorVramOff      0x0A200000ull    // the hardware cursor image: 64 KB right after the scanout surfaces (scanoutSurfaces() packs them below 0x0A200000); the CPU-visible pool starts behind it and counts it as an owner (navi33_visible_pool.h)
 #define kRNCursorVramSize     0x10000ull
+#define kRNSmuDrvTableVramOff  0x0C300000ull   // 128 KB SMU driver DRAM table (SetDriverDramAddr*, TransferTableSmu2Dram)
+#define kRNSmuToolTableVramOff 0x0C320000ull   // 128 KB SMU tools DRAM table (SetToolsDramAddr*)
+#define kRNSmuTableVramBytes   0x40000ull      // 256 KB total SMU DRAM window reserved out of visPool
 #define kRNPspBufSize         (1u << 20)
 #define kRNHwIdMp1            1
 #define kRNHwIdMmhub          34
@@ -1251,6 +1256,39 @@ private:
     void publishFramebuffer();
     void smuProbe(const char *property, bool send);
     void configureNavi33SmuDpm(bool &transportQuarantined);
+    __attribute__((noinline)) void probeNavi33SmuTelemetryBoot(bool &transportQuarantined, uint32_t smuVersion);
+    __attribute__((noinline)) IOReturn queryNavi33SmuTelemetry(uint32_t flags, rn_uc_smu_telemetry &out);
+    __attribute__((noinline)) IOReturn setNavi33SmuDpmGfxRange(const rn_uc_smu_dpm_set_req &in, rn_uc_smu_dpm_set_resp &out);
+    __attribute__((noinline)) void initNavi33SmuGovernor();
+    __attribute__((noinline)) void tickNavi33SmuGovernor();
+    __attribute__((noinline)) void publishNavi33SmuGov();
+    void recordNavi33GovSubmit(uint32_t totalDwords);
+    void recordNavi33GovEop(uint32_t eopDelta);
+    IOLock *smuTableLock {nullptr};
+    IOLock *govStatLock {nullptr};
+    IOTimerEventSource *govTimer {nullptr};
+    IOWorkLoop *govWorkLoop {nullptr};
+    bool govStopping {false};
+    bool navi33SmuTelemetryReady {false};
+    bool navi33SmuTelemetryQuarantined {false};
+    uint32_t navi33SmuVersion {0};
+    uint32_t navi33SmuDriverIfVersion {0};
+    rn_navi33::smu_telemetry::StaticTablesSnapshot navi33SmuStaticTables {};
+    bool navi33SmuStaticTablesCached {false};
+    rn_navi33::smu_dpm::ClockRange navi33SmuDpmClocks[rn_navi33::smu_dpm::kClkCount] {};
+    bool navi33SmuDpmCached {false};
+    uint32_t navi33GfxSoftMinMhz {0};
+    uint32_t navi33GfxSoftMaxMhz {0};
+    rn_navi33::smu_governor::State navi33Gov {};
+    uint32_t govInFlight {0};
+    uint32_t govPeriodSubmits {0};
+    uint32_t govPeriodEops {0};
+    uint64_t govBusySinceNs {0};
+    uint64_t govPeriodBusyNs {0};
+    uint64_t govPeriodDwords {0};
+    uint64_t govLastSubmitNs {0};
+    uint64_t govLastEopNs {0};
+    uint64_t govLastTickNs {0};
     void publishModes(const uint8_t *edid, size_t len);
     rn_mode selMode {};            // the mode the pipe is programmed for (boot-arg rednavi_mode=WxH@R, else the EDID's preferred, else 1080p60)
     uint32_t selRate {0x06};       // DisplayPort link rate code for that mode
@@ -2937,11 +2975,14 @@ void RedNaviProbe::configureNavi33SmuDpm(bool &transportQuarantined) {
         }
     };
 
-    uint32_t dpmReq = 0, gfxclkReq = 0, uclkReq = 0, uclkLockArg = 0;
+    uint32_t dpmReq = 0, gfxclkReq = 0, gfxclkMinReq = 0, gfxclkMaxReq = 0;
+    uint32_t uclkReq = 0, uclkLockArg = 0;
     uint32_t liveScanoutArg = 0, fbArg = 0;
     bool hasUclkLockArg = false;
     readU32Arg("rednavi_navi33_smu_dpm", dpmReq);
     readU32Arg("rednavi_navi33_gfxclk", gfxclkReq);
+    readU32Arg("rednavi_navi33_gfxclk_min", gfxclkMinReq);
+    readU32Arg("rednavi_navi33_gfxclk_max", gfxclkMaxReq);
     readU32Arg("rednavi_navi33_uclk", uclkReq);
     readU32Arg("rednavi_navi33_uclk_lock", uclkLockArg, &hasUclkLockArg);
     readU32Arg("rednavi_navi33_live_scanout", liveScanoutArg);
@@ -2953,6 +2994,8 @@ void RedNaviProbe::configureNavi33SmuDpm(bool &transportQuarantined) {
     cfg.hasUclkLockArg = hasUclkLockArg;
     cfg.uclkLockArg = uclkLockArg;
     cfg.gfxclkReq = gfxclkReq;
+    cfg.gfxclkMinReq = gfxclkMinReq;
+    cfg.gfxclkMaxReq = gfxclkMaxReq;
     cfg.uclkReq = uclkReq;
 
     if (!resolvePolicy(cfg).shouldRun) return;
@@ -2966,6 +3009,21 @@ void RedNaviProbe::configureNavi33SmuDpm(bool &transportQuarantined) {
 
     const Result res = apply(cfg, tx);
     if (res.smuTimedOut) transportQuarantined = true;
+    if (!res.smuTimedOut) {
+        for (uint32_t c = 0; c < kClkCount; ++c) {
+            if (res.clocks[c].queried) {
+                navi33SmuDpmClocks[c] = res.clocks[c];
+                navi33SmuDpmCached = true;
+            }
+        }
+        if ((res.policy.pinGfxclk || res.policy.capGfxclk) && res.gfxclkSoftMaxRc == 0) {
+            navi33GfxSoftMinMhz = res.gfxclkMinRequestMhz;
+            navi33GfxSoftMaxMhz = res.gfxclkMaxRequestMhz;
+        } else if (navi33SmuDpmClocks[kClkGfx].queried) {
+            navi33GfxSoftMinMhz = navi33SmuDpmClocks[kClkGfx].minMhz;
+            navi33GfxSoftMaxMhz = navi33SmuDpmClocks[kClkGfx].maxMhz;
+        }
+    }
 
     OSDictionary *dpmOut = OSDictionary::withCapacity(44);
     if (dpmOut) {
@@ -2989,8 +3047,10 @@ void RedNaviProbe::configureNavi33SmuDpm(bool &transportQuarantined) {
             snprintf(key, sizeof(key), "%s_max_mhz", clkNames[c]);
             rnPublishOne(dpmOut, key, res.clocks[c].maxMhz);
         }
-        if (res.policy.pinGfxclk) {
-            rnPublishOne(dpmOut, "gfxclk_request_mhz", res.gfxclkRequestMhz);
+        if (res.policy.pinGfxclk || res.policy.capGfxclk) {
+            rnPublishOne(dpmOut, "gfxclk_request_mhz", res.gfxclkMaxRequestMhz);
+            rnPublishOne(dpmOut, "gfxclk_min_request_mhz", res.gfxclkMinRequestMhz);
+            rnPublishOne(dpmOut, "gfxclk_max_request_mhz", res.gfxclkMaxRequestMhz);
             rnPublishOne(dpmOut, "gfxclk_soft_max_rc", static_cast<uint64_t>(static_cast<uint32_t>(res.gfxclkSoftMaxRc)));
             rnPublishOne(dpmOut, "gfxclk_soft_min_rc", static_cast<uint64_t>(static_cast<uint32_t>(res.gfxclkSoftMinRc)));
         }
@@ -3020,6 +3080,626 @@ void RedNaviProbe::configureNavi33SmuDpm(bool &transportQuarantined) {
           res.uclkSoftMaxRc, res.uclkSoftMinRc, res.uclkHardMinRc,
           res.runningLo, res.runningHi,
           res.smuTimedOut ? 1u : 0u);
+}
+
+static void rnFillTelemetryStruct(const rn_navi33::smu_telemetry::MetricsSnapshot &m,
+                                  const rn_navi33::smu_telemetry::StaticTablesSnapshot &st,
+                                  uint32_t smuVersion,
+                                  rn_uc_smu_telemetry &out) {
+    using namespace rn_navi33::smu_telemetry;
+    memset(&out, 0, sizeof(out));
+    out.smu_version = smuVersion;
+    out.driver_if_version = m.driverIfVersion;
+    out.metrics_rc = m.metricsRc;
+    out.pptable_rc = st.pptableRc;
+    out.overdrive_rc = st.overdriveRc;
+    if (m.valid) {
+        out.valid_mask |= RN_SMU_TEL_METRICS;
+        if (m.ifVersionMatch) out.valid_mask |= RN_SMU_TEL_IF_VER_OK;
+        out.running_features_lo = m.runningFeaturesLo;
+        out.running_features_hi = m.runningFeaturesHi;
+        out.metrics_counter = m.metricsCounter;
+        out.throttler_mask = m.throttlerMask;
+        out.curr_gfxclk_mhz = m.currClockMhz[kClkGfx];
+        out.curr_socclk_mhz = m.currClockMhz[kClkSoc];
+        out.curr_uclk_mhz = m.currClockMhz[kClkUclk];
+        out.curr_fclk_mhz = m.currClockMhz[kClkFclk];
+        out.curr_vclk0_mhz = m.currClockMhz[kClkVclk0];
+        out.curr_dclk0_mhz = m.currClockMhz[kClkDclk0];
+        out.avg_gfxclk_target_mhz = m.avgGfxclkTargetMhz;
+        out.avg_gfxclk_pre_ds_mhz = m.avgGfxclkPreDsMhz;
+        out.avg_gfxclk_post_ds_mhz = m.avgGfxclkPostDsMhz;
+        out.avg_uclk_pre_ds_mhz = m.avgUclkPreDsMhz;
+        out.avg_uclk_post_ds_mhz = m.avgUclkPostDsMhz;
+        out.avg_fclk_pre_ds_mhz = m.avgFclkPreDsMhz;
+        out.gfx_activity_pct = m.gfxActivityPct;
+        out.uclk_activity_pct = m.uclkActivityPct;
+        out.vcn0_activity_pct = m.vcn0ActivityPct;
+        out.vcn1_activity_pct = m.vcn1ActivityPct;
+        out.avg_socket_power_w = m.avgSocketPowerW;
+        out.avg_board_power_w = m.avgBoardPowerW;
+        out.avg_vddgfx_mv = m.avgVoltageMv[kSviGfx];
+        out.avg_vddsoc_mv = m.avgVoltageMv[kSviSoc];
+        out.avg_vmemp_mv = m.avgVoltageMv[kSviVmemp];
+        out.temp_edge_c = m.avgTempC[kTempEdge];
+        out.temp_hotspot_c = m.avgTempC[kTempHotspot];
+        out.temp_mem_c = m.avgTempC[kTempMem];
+        out.temp_vrgfx_c = m.avgTempC[kTempVrGfx];
+        out.temp_vrsoc_c = m.avgTempC[kTempVrSoc];
+        out.temp_vrmem0_c = m.avgTempC[kTempVrMem0];
+        out.temp_vrmem1_c = m.avgTempC[kTempVrMem1];
+        out.temp_fan_intake_c = m.avgTempFanIntakeC;
+        out.avg_fan_rpm = m.avgFanRpm;
+        out.avg_fan_pwm_pct = m.avgFanPwmPct;
+        out.pcie_rate = m.pcieRate;
+        out.pcie_width = m.pcieWidth;
+    }
+    if (st.pptableValid) {
+        out.valid_mask |= RN_SMU_TEL_PPTABLE;
+        out.pp_sku_version = st.skuVersion;
+        out.pp_format_id = st.ppFormatId;
+        out.pp_table_size = st.ppTableSize;
+        out.pp_sw_shutdown_temp_c = st.ppSwShutdownTempC;
+        out.pp_ppt_limit_ac_w = st.pptLimitAcW;
+        out.pp_temp_limit_edge_c = st.tempLimitEdgeC;
+        out.pp_temp_limit_hotspot_c = st.tempLimitHotspotC;
+        out.pp_temp_limit_mem_c = st.tempLimitMemC;
+        out.pp_hw_ctf_limit_c = st.hwCtfLimitC;
+        out.pp_fan_stop_temp_edge_c = st.fanStopTempEdgeC;
+        out.pp_fan_start_temp_edge_c = st.fanStartTempEdgeC;
+        out.pp_fan_stop_temp_hotspot_c = st.fanStopTempHotspotC;
+        out.pp_fan_start_temp_hotspot_c = st.fanStartTempHotspotC;
+        out.pp_fan_pwm_min = st.fanPwmMin;
+        out.pp_fan_max_rpm = st.fanMaxRpm;
+        out.pp_acoustic_target_rpm = st.acousticTargetRpm;
+        out.pp_acoustic_limit_rpm = st.acousticLimitRpm;
+        out.pp_fan_target_temp_edge_c = st.fanTargetTempEdgeC;
+        out.pp_fan_target_temp_hotspot_c = st.fanTargetTempHotspotC;
+        out.pp_format_rev = st.ppFormatRev;
+        out.pp_table_rev = st.ppTableRev;
+        out.pp_fan_zero_rpm_en = st.fanZeroRpmEnable;
+    }
+    if (st.overdriveValid) {
+        out.valid_mask |= RN_SMU_TEL_OVERDRIVE;
+        out.od_feature_mask = st.odFeatureCtrlMask;
+        for (uint32_t i = 0; i < kNumOdFanMaxPoints; ++i) {
+            out.od_fan_pwm_points[i] = st.odFanLinearPwmPoints[i];
+            out.od_fan_temp_points[i] = st.odFanLinearTempPoints[i];
+        }
+        out.od_fan_min_pwm = st.odFanMinimumPwm;
+        out.od_acoustic_target_rpm = st.odAcousticTargetRpm;
+        out.od_acoustic_limit_rpm = st.odAcousticLimitRpm;
+        out.od_fan_target_temp_c = st.odFanTargetTempC;
+        out.od_fan_zero_rpm_en = st.odFanZeroRpmEnable;
+        out.od_fan_zero_rpm_stop_temp_c = st.odFanZeroRpmStopTempC;
+        out.od_fan_mode = st.odFanMode;
+        out.od_max_op_temp_c = st.odMaxOpTempC;
+    }
+}
+
+void RedNaviProbe::probeNavi33SmuTelemetryBoot(bool &transportQuarantined, uint32_t smuVersion) {
+    using namespace rn_navi33::smu_telemetry;
+    static_assert(kMsgGetDriverIfVersion == PPSMC_MSG_GetDriverIfVersion, "SMU telemetry msg mismatch");
+    static_assert(kMsgGetRunningSmuFeaturesLow == PPSMC_MSG_GetRunningSmuFeaturesLow, "SMU telemetry msg mismatch");
+    static_assert(kMsgGetRunningSmuFeaturesHigh == PPSMC_MSG_GetRunningSmuFeaturesHigh, "SMU telemetry msg mismatch");
+    static_assert(kMsgSetDriverDramAddrHigh == PPSMC_MSG_SetDriverDramAddrHigh, "SMU telemetry msg mismatch");
+    static_assert(kMsgSetDriverDramAddrLow == PPSMC_MSG_SetDriverDramAddrLow, "SMU telemetry msg mismatch");
+    static_assert(kMsgTransferTableSmu2Dram == PPSMC_MSG_TransferTableSmu2Dram, "SMU telemetry msg mismatch");
+
+    uint32_t metricsArg = 1u;
+    if (PE_parse_boot_argn("rednavi_navi33_smu_metrics", &metricsArg, sizeof(metricsArg)) && metricsArg == 0u) {
+        return;
+    }
+    if (!smuTableLock || !modeLock || !regs) return;
+
+    navi33SmuVersion = smuVersion;
+
+    Transport tx{};
+    tx.ctx = this;
+    tx.driverDramMc = kRNVramMcBase + kRNSmuDrvTableVramOff;
+    tx.timeoutErrno = -ETIMEDOUT;
+    tx.send = [](void *ctx, uint32_t msg, uint32_t arg, uint32_t *out, uint32_t *resp) -> int {
+        auto *self = static_cast<RedNaviProbe *>(ctx);
+        return rn_smu13_send(&self->gpu, msg, arg, out, resp, 1000000);
+    };
+    // Never hold modeLock across rn_smu13_send; take it only for the MM_INDEX/MM_DATA pair.
+    tx.readDword = [](void *ctx, uint32_t byteOffset) -> uint32_t {
+        auto *self = static_cast<RedNaviProbe *>(ctx);
+        RNLockGuard guard(self->modeLock);
+        return self->vramRead(kRNSmuDrvTableVramOff + byteOffset);
+    };
+
+    IOLockLock(smuTableLock);
+    const MetricsSnapshot m = queryMetrics(tx);
+    StaticTablesSnapshot st{};
+    if (!m.smuTimedOut) {
+        st = queryStaticTables(tx);
+    }
+    const bool timedOut = m.smuTimedOut || st.smuTimedOut;
+    if (m.ifVersionRc == 0) {
+        navi33SmuDriverIfVersion = m.driverIfVersion;
+    }
+    if (!timedOut && (st.pptableValid || st.overdriveValid)) {
+        navi33SmuStaticTables = st;
+        navi33SmuStaticTablesCached = true;
+    }
+    if (timedOut) {
+        transportQuarantined = true;
+        navi33SmuTelemetryQuarantined = true;
+    } else {
+        navi33SmuTelemetryReady = true;
+    }
+    IOLockUnlock(smuTableLock);
+
+    if (OSDictionary *mOut = OSDictionary::withCapacity(36)) {
+        rnPublishOne(mOut, "valid", m.valid ? 1u : 0u);
+        rnPublishOne(mOut, "smu_timed_out", timedOut ? 1u : 0u);
+        rnPublishOne(mOut, "smu_version", smuVersion);
+        rnPublishOne(mOut, "driver_if_version", m.driverIfVersion);
+        rnPublishOne(mOut, "driver_if_match", m.ifVersionMatch ? 1u : 0u);
+        rnPublishOne(mOut, "metrics_rc", static_cast<uint64_t>(static_cast<uint32_t>(m.metricsRc)));
+        rnPublishOne(mOut, "metrics_counter", m.metricsCounter);
+        rnPublishOne(mOut, "running_lo", m.runningFeaturesLo);
+        rnPublishOne(mOut, "running_hi", m.runningFeaturesHi);
+        rnPublishOne(mOut, "curr_gfxclk_mhz", m.currClockMhz[kClkGfx]);
+        rnPublishOne(mOut, "curr_socclk_mhz", m.currClockMhz[kClkSoc]);
+        rnPublishOne(mOut, "curr_uclk_mhz", m.currClockMhz[kClkUclk]);
+        rnPublishOne(mOut, "curr_fclk_mhz", m.currClockMhz[kClkFclk]);
+        rnPublishOne(mOut, "avg_gfxclk_target_mhz", m.avgGfxclkTargetMhz);
+        rnPublishOne(mOut, "avg_gfxclk_pre_ds_mhz", m.avgGfxclkPreDsMhz);
+        rnPublishOne(mOut, "avg_uclk_pre_ds_mhz", m.avgUclkPreDsMhz);
+        rnPublishOne(mOut, "avg_socket_power_w", m.avgSocketPowerW);
+        rnPublishOne(mOut, "avg_board_power_w", m.avgBoardPowerW);
+        rnPublishOne(mOut, "avg_vddgfx_mv", m.avgVoltageMv[kSviGfx]);
+        rnPublishOne(mOut, "temp_edge_c", m.avgTempC[kTempEdge]);
+        rnPublishOne(mOut, "temp_hotspot_c", m.avgTempC[kTempHotspot]);
+        rnPublishOne(mOut, "temp_mem_c", m.avgTempC[kTempMem]);
+        rnPublishOne(mOut, "temp_vrgfx_c", m.avgTempC[kTempVrGfx]);
+        rnPublishOne(mOut, "temp_vrsoc_c", m.avgTempC[kTempVrSoc]);
+        rnPublishOne(mOut, "avg_fan_rpm", m.avgFanRpm);
+        rnPublishOne(mOut, "avg_fan_pwm_pct", m.avgFanPwmPct);
+        rnPublishOne(mOut, "throttler_mask", m.throttlerMask);
+        setProperty("navi33-smu-metrics", mOut);
+        mOut->release();
+    }
+
+    if (OSDictionary *ppOut = OSDictionary::withCapacity(32)) {
+        rnPublishOne(ppOut, "pptable_valid", st.pptableValid ? 1u : 0u);
+        rnPublishOne(ppOut, "pptable_rc", static_cast<uint64_t>(static_cast<uint32_t>(st.pptableRc)));
+        rnPublishOne(ppOut, "overdrive_valid", st.overdriveValid ? 1u : 0u);
+        rnPublishOne(ppOut, "overdrive_rc", static_cast<uint64_t>(static_cast<uint32_t>(st.overdriveRc)));
+        rnPublishOne(ppOut, "format_rev", st.ppFormatRev);
+        rnPublishOne(ppOut, "format_id", st.ppFormatId);
+        rnPublishOne(ppOut, "table_size", st.ppTableSize);
+        rnPublishOne(ppOut, "sku_version", st.skuVersion);
+        rnPublishOne(ppOut, "ppt_limit_ac_w", st.pptLimitAcW);
+        rnPublishOne(ppOut, "sw_shutdown_temp_c", st.ppSwShutdownTempC);
+        rnPublishOne(ppOut, "hw_ctf_limit_c", st.hwCtfLimitC);
+        rnPublishOne(ppOut, "temp_limit_edge_c", st.tempLimitEdgeC);
+        rnPublishOne(ppOut, "temp_limit_hotspot_c", st.tempLimitHotspotC);
+        rnPublishOne(ppOut, "temp_limit_mem_c", st.tempLimitMemC);
+        rnPublishOne(ppOut, "fan_stop_edge_c", st.fanStopTempEdgeC);
+        rnPublishOne(ppOut, "fan_start_edge_c", st.fanStartTempEdgeC);
+        rnPublishOne(ppOut, "fan_target_edge_c", st.fanTargetTempEdgeC);
+        rnPublishOne(ppOut, "fan_stop_hotspot_c", st.fanStopTempHotspotC);
+        rnPublishOne(ppOut, "fan_start_hotspot_c", st.fanStartTempHotspotC);
+        rnPublishOne(ppOut, "fan_target_hotspot_c", st.fanTargetTempHotspotC);
+        rnPublishOne(ppOut, "fan_pwm_min", st.fanPwmMin);
+        rnPublishOne(ppOut, "fan_max_rpm", st.fanMaxRpm);
+        rnPublishOne(ppOut, "acoustic_target_rpm", st.acousticTargetRpm);
+        rnPublishOne(ppOut, "acoustic_limit_rpm", st.acousticLimitRpm);
+        rnPublishOne(ppOut, "fan_zero_rpm_enable", st.fanZeroRpmEnable);
+        rnPublishOne(ppOut, "od_feature_mask", st.odFeatureCtrlMask);
+        rnPublishOne(ppOut, "od_fan_mode", st.odFanMode);
+        rnPublishOne(ppOut, "od_fan_zero_rpm_enable", st.odFanZeroRpmEnable);
+        rnPublishOne(ppOut, "od_fan_zero_rpm_stop_temp_c", st.odFanZeroRpmStopTempC);
+        rnPublishOne(ppOut, "od_fan_target_temp_c", st.odFanTargetTempC);
+        rnPublishOne(ppOut, "od_max_op_temp_c", st.odMaxOpTempC);
+        setProperty("navi33-smu-pptable", ppOut);
+        ppOut->release();
+    }
+
+    IOLog("RedNavi: SMU telemetry ready=%u if_ver=0x%x(ok=%u) temp=(edge:%u hotspot:%u mem:%u) "
+          "fan=(%u rpm,%u%%) pwr=%uW clk=(gfx:%u uclk:%u) pp_ok=%u od_ok=%u timeout=%u\n",
+          navi33SmuTelemetryReady ? 1u : 0u,
+          m.driverIfVersion, m.ifVersionMatch ? 1u : 0u,
+          m.avgTempC[kTempEdge], m.avgTempC[kTempHotspot], m.avgTempC[kTempMem],
+          m.avgFanRpm, m.avgFanPwmPct, m.avgSocketPowerW,
+          m.currClockMhz[kClkGfx], m.currClockMhz[kClkUclk],
+          st.pptableValid ? 1u : 0u, st.overdriveValid ? 1u : 0u,
+          timedOut ? 1u : 0u);
+}
+
+IOReturn RedNaviProbe::queryNavi33SmuTelemetry(uint32_t flags, rn_uc_smu_telemetry &out) {
+    using namespace rn_navi33::smu_telemetry;
+    memset(&out, 0, sizeof(out));
+    if (!navi33Card || !navi33SmuTelemetryReady || !smuTableLock || !modeLock || !regs) {
+        return kIOReturnUnsupported;
+    }
+
+    IOLockLock(smuTableLock);
+    if (navi33SmuTelemetryQuarantined) {
+        out.valid_mask = RN_SMU_TEL_QUARANTINED;
+        out.smu_version = navi33SmuVersion;
+        out.driver_if_version = navi33SmuDriverIfVersion;
+        IOLockUnlock(smuTableLock);
+        return kIOReturnNotResponding;
+    }
+
+    Transport tx{};
+    tx.ctx = this;
+    tx.driverDramMc = kRNVramMcBase + kRNSmuDrvTableVramOff;
+    tx.timeoutErrno = -ETIMEDOUT;
+    tx.send = [](void *ctx, uint32_t msg, uint32_t arg, uint32_t *outVal, uint32_t *resp) -> int {
+        auto *self = static_cast<RedNaviProbe *>(ctx);
+        return rn_smu13_send(&self->gpu, msg, arg, outVal, resp, 1000000);
+    };
+    tx.readDword = [](void *ctx, uint32_t byteOffset) -> uint32_t {
+        auto *self = static_cast<RedNaviProbe *>(ctx);
+        RNLockGuard guard(self->modeLock);
+        return self->vramRead(kRNSmuDrvTableVramOff + byteOffset);
+    };
+
+    const MetricsSnapshot m = queryMetrics(tx, navi33SmuDriverIfVersion);
+    if (!m.smuTimedOut && m.ifVersionRc == 0 && navi33SmuDriverIfVersion == 0u) {
+        navi33SmuDriverIfVersion = m.driverIfVersion;
+    }
+
+    const bool wantTables = !navi33SmuStaticTablesCached || ((flags & RN_SMU_TELEMETRY_REFRESH_TABLES) != 0u);
+    StaticTablesSnapshot st = navi33SmuStaticTables;
+    if (!m.smuTimedOut && wantTables) {
+        st = queryStaticTables(tx);
+        if (!st.smuTimedOut && (st.pptableValid || st.overdriveValid)) {
+            navi33SmuStaticTables = st;
+            navi33SmuStaticTablesCached = true;
+        }
+    }
+
+    const bool timedOut = m.smuTimedOut || st.smuTimedOut;
+    if (timedOut) {
+        navi33SmuTelemetryQuarantined = true;
+    }
+    rnFillTelemetryStruct(m, st, navi33SmuVersion, out);
+    if (navi33SmuDpmCached) {
+        namespace dpm = rn_navi33::smu_dpm;
+        out.valid_mask |= RN_SMU_TEL_DPM;
+        out.dpm_gfx_min_mhz = static_cast<uint16_t>(navi33SmuDpmClocks[dpm::kClkGfx].minMhz);
+        out.dpm_gfx_max_mhz = static_cast<uint16_t>(navi33SmuDpmClocks[dpm::kClkGfx].maxMhz);
+        out.dpm_soc_min_mhz = static_cast<uint16_t>(navi33SmuDpmClocks[dpm::kClkSoc].minMhz);
+        out.dpm_soc_max_mhz = static_cast<uint16_t>(navi33SmuDpmClocks[dpm::kClkSoc].maxMhz);
+        out.dpm_uclk_min_mhz = static_cast<uint16_t>(navi33SmuDpmClocks[dpm::kClkUclk].minMhz);
+        out.dpm_uclk_max_mhz = static_cast<uint16_t>(navi33SmuDpmClocks[dpm::kClkUclk].maxMhz);
+        out.dpm_fclk_min_mhz = static_cast<uint16_t>(navi33SmuDpmClocks[dpm::kClkFclk].minMhz);
+        out.dpm_fclk_max_mhz = static_cast<uint16_t>(navi33SmuDpmClocks[dpm::kClkFclk].maxMhz);
+        out.dpm_gfx_count = static_cast<uint8_t>(navi33SmuDpmClocks[dpm::kClkGfx].count);
+        out.dpm_soc_count = static_cast<uint8_t>(navi33SmuDpmClocks[dpm::kClkSoc].count);
+        out.dpm_uclk_count = static_cast<uint8_t>(navi33SmuDpmClocks[dpm::kClkUclk].count);
+        out.dpm_fclk_count = static_cast<uint8_t>(navi33SmuDpmClocks[dpm::kClkFclk].count);
+        out.active_gfxclk_soft_min_mhz = static_cast<uint16_t>(navi33GfxSoftMinMhz);
+        out.active_gfxclk_soft_max_mhz = static_cast<uint16_t>(navi33GfxSoftMaxMhz);
+    }
+    if (navi33Gov.initialized) {
+        out.gov_enabled = navi33Gov.enabled ? 1u : 0u;
+        out.gov_tier = static_cast<uint8_t>(navi33Gov.currentTier);
+        out.gov_busy_pct = static_cast<uint8_t>(navi33Gov.lastBusyPct);
+        out.gov_target_mhz = static_cast<uint16_t>(navi33Gov.lastTargetMhz);
+        out.gov_transitions = static_cast<uint16_t>(
+            navi33Gov.transitions > 0xffffu ? 0xffffu : navi33Gov.transitions);
+    }
+    if (timedOut) {
+        out.valid_mask |= RN_SMU_TEL_QUARANTINED;
+    }
+    IOLockUnlock(smuTableLock);
+
+    return timedOut ? kIOReturnNotResponding : kIOReturnSuccess;
+}
+
+void RedNaviProbe::recordNavi33GovSubmit(uint32_t totalDwords) {
+    if (!govStatLock) return;
+    const uint64_t nowNs = rn_now_ns();
+    IOLockLock(govStatLock);
+    if (govInFlight == 0u) govBusySinceNs = nowNs;
+    govInFlight++;
+    govPeriodSubmits++;
+    govPeriodDwords += totalDwords;
+    govLastSubmitNs = nowNs;
+    IOLockUnlock(govStatLock);
+}
+
+void RedNaviProbe::recordNavi33GovEop(uint32_t eopDelta) {
+    if (!govStatLock || eopDelta == 0u) return;
+    const uint64_t nowNs = rn_now_ns();
+    IOLockLock(govStatLock);
+    if (govInFlight > 0u) {
+        if (eopDelta >= govInFlight) {
+            if (govBusySinceNs > 0ull && nowNs > govBusySinceNs) {
+                govPeriodBusyNs += nowNs - govBusySinceNs;
+            }
+            govInFlight = 0u;
+            govBusySinceNs = 0ull;
+        } else {
+            govInFlight -= eopDelta;
+        }
+    }
+    govPeriodEops += eopDelta;
+    govLastEopNs = nowNs;
+    IOLockUnlock(govStatLock);
+}
+
+void RedNaviProbe::publishNavi33SmuGov() {
+    if (!smuTableLock) return;
+    IOLockLock(smuTableLock);
+    const rn_navi33::smu_governor::State st = navi33Gov;
+    IOLockUnlock(smuTableLock);
+    static const char *const keys[] = {
+        "enabled", "tier", "busy_pct", "target_mhz",
+        "floor_mhz", "ceil_mhz", "transitions", "smu_errors"
+    };
+    const uint32_t values[] = {
+        st.enabled ? 1u : 0u,
+        st.currentTier,
+        st.lastBusyPct,
+        st.lastTargetMhz,
+        st.floorMhz,
+        st.ceilMhz,
+        st.transitions,
+        st.smuErrors
+    };
+    rnPublish(this, "navi33-smu-gov", keys, values, sizeof(values) / sizeof(values[0]));
+}
+
+void RedNaviProbe::initNavi33SmuGovernor() {
+    if (!navi33Card || !navi33SmuTelemetryReady || !navi33SmuDpmCached ||
+        !smuTableLock || !govStatLock || govTimer) {
+        return;
+    }
+
+    uint32_t govEnableArg = 0u;
+    uint32_t govMinArg = rn_navi33::smu_governor::kDefaultFloorMhz;
+    uint32_t govMaxArg = 0u;
+    uint32_t staticGfxMaxArg = 0u;
+    PE_parse_boot_argn("rednavi_navi33_gfx_gov", &govEnableArg, sizeof(govEnableArg));
+    PE_parse_boot_argn("rednavi_navi33_gfx_gov_min", &govMinArg, sizeof(govMinArg));
+    if (!PE_parse_boot_argn("rednavi_navi33_gfx_gov_max", &govMaxArg, sizeof(govMaxArg))) {
+        if (PE_parse_boot_argn("rednavi_navi33_gfxclk_max", &staticGfxMaxArg, sizeof(staticGfxMaxArg))) {
+            govMaxArg = staticGfxMaxArg;
+        }
+    }
+
+    rn_navi33::smu_governor::Config cfg{};
+    cfg.startEnabled = (govEnableArg == 1u);
+    cfg.hwMinMhz = navi33SmuDpmClocks[rn_navi33::smu_dpm::kClkGfx].minMhz;
+    cfg.hwMaxMhz = navi33SmuDpmClocks[rn_navi33::smu_dpm::kClkGfx].maxMhz;
+    cfg.floorMhz = govMinArg;
+    cfg.ceilMhz = govMaxArg;
+
+    IOWorkLoop *wl = IOWorkLoop::workLoop();
+    if (!wl) return;
+    IOTimerEventSource *timer = IOTimerEventSource::timerEventSource(
+        this, [](OSObject *owner, IOTimerEventSource *) {
+            RedNaviProbe *self = OSDynamicCast(RedNaviProbe, owner);
+            if (self) self->tickNavi33SmuGovernor();
+        });
+    if (!timer) {
+        wl->release();
+        return;
+    }
+    if (wl->addEventSource(timer) != kIOReturnSuccess) {
+        timer->release();
+        wl->release();
+        return;
+    }
+
+    govWorkLoop = wl;
+    govTimer = timer;
+    govStopping = false;
+
+    IOLockLock(govStatLock);
+    govLastTickNs = rn_now_ns();
+    IOLockUnlock(govStatLock);
+
+    IOLockLock(smuTableLock);
+    rn_navi33::smu_governor::init(navi33Gov, cfg);
+    const bool startNow = navi33Gov.enabled;
+    const uint32_t startFloor = navi33Gov.floorMhz;
+    const uint32_t startCeil = navi33Gov.ceilMhz;
+    const uint32_t startTgt = navi33Gov.lastTargetMhz;
+    IOLockUnlock(smuTableLock);
+
+    publishNavi33SmuGov();
+    if (startNow && !govStopping) {
+        govTimer->setTimeoutMS(rn_navi33::smu_governor::kTickMs);
+    }
+    IOLog("RedNavi: GFXCLK governor init enabled=%u range=%u..%u target=%u\n",
+          startNow ? 1u : 0u, startFloor, startCeil, startTgt);
+}
+
+void RedNaviProbe::tickNavi33SmuGovernor() {
+    if (govStopping || !navi33Card || !navi33SmuTelemetryReady || !smuTableLock || !govStatLock) {
+        return;
+    }
+
+    const uint64_t nowNs = rn_now_ns();
+    rn_navi33::smu_governor::Sample sample{};
+    IOLockLock(govStatLock);
+    const uint64_t prevTickNs = govLastTickNs;
+    const uint64_t dtNs = (prevTickNs > 0ull && nowNs > prevTickNs)
+        ? (nowNs - prevTickNs)
+        : (static_cast<uint64_t>(rn_navi33::smu_governor::kTickMs) * 1000000ull);
+    govLastTickNs = nowNs;
+    if (govInFlight > 0u) {
+        const uint64_t lastAct = (govLastSubmitNs > govLastEopNs) ? govLastSubmitNs : govLastEopNs;
+        if (lastAct > 0ull && nowNs > lastAct && (nowNs - lastAct) >= 1500000000ull) {
+            govInFlight = 0u;
+            govBusySinceNs = 0ull;
+        } else if (govBusySinceNs > 0ull && nowNs > govBusySinceNs) {
+            govPeriodBusyNs += nowNs - govBusySinceNs;
+            govBusySinceNs = nowNs;
+        }
+    }
+    sample.dtNs = dtNs;
+    sample.busyNs = govPeriodBusyNs;
+    sample.submits = govPeriodSubmits;
+    sample.eops = govPeriodEops;
+    sample.submitDwords = govPeriodDwords;
+    govPeriodBusyNs = 0ull;
+    govPeriodSubmits = 0u;
+    govPeriodEops = 0u;
+    govPeriodDwords = 0ull;
+    IOLockUnlock(govStatLock);
+
+    bool stillEnabled = false;
+    bool changed = false;
+    IOLockLock(smuTableLock);
+    if (!govStopping && navi33Gov.enabled && !navi33SmuTelemetryQuarantined) {
+        const auto decision = rn_navi33::smu_governor::step(navi33Gov, sample);
+        if (decision.shouldApply) {
+            rn_navi33::smu_dpm::Transport tx{};
+            tx.ctx = this;
+            tx.timeoutErrno = -ETIMEDOUT;
+            tx.send = [](void *ctx, uint32_t msg, uint32_t arg, uint32_t *outVal, uint32_t *resp) -> int {
+                auto *self = static_cast<RedNaviProbe *>(ctx);
+                return rn_smu13_send(&self->gpu, msg, arg, outVal, resp, 200000u);
+            };
+            const uint32_t hwMin = navi33SmuDpmClocks[rn_navi33::smu_dpm::kClkGfx].minMhz;
+            const uint32_t hwMax = navi33SmuDpmClocks[rn_navi33::smu_dpm::kClkGfx].maxMhz;
+            const auto res = decision.syncSoftMin
+                ? rn_navi33::smu_dpm::setGfxclkSoftRange(tx, 0u, decision.targetMaxMhz, hwMin, hwMax)
+                : rn_navi33::smu_dpm::setGfxclkSoftMaxOnly(tx, decision.targetMaxMhz, hwMin, hwMax);
+            if (res.smuTimedOut) {
+                navi33SmuTelemetryQuarantined = true;
+                navi33Gov.enabled = false;
+                rn_navi33::smu_governor::recordApplyResult(navi33Gov, false, 0u, decision.syncSoftMin);
+                changed = true;
+            } else {
+                const bool ok = (res.softMaxRc == 0 && (!decision.syncSoftMin || res.softMinRc == 0));
+                if (res.softMaxRc == 0) navi33GfxSoftMaxMhz = res.appliedMaxMhz;
+                if (decision.syncSoftMin && res.softMinRc == 0) navi33GfxSoftMinMhz = res.appliedMinMhz;
+                rn_navi33::smu_governor::recordApplyResult(
+                    navi33Gov, ok, res.appliedMaxMhz, decision.syncSoftMin);
+                changed = ok;
+            }
+        }
+        stillEnabled = navi33Gov.enabled && !navi33SmuTelemetryQuarantined;
+    }
+    IOLockUnlock(smuTableLock);
+
+    if (changed) {
+        publishNavi33SmuGov();
+    }
+    if (stillEnabled && !govStopping && govTimer) {
+        govTimer->setTimeoutMS(rn_navi33::smu_governor::kTickMs);
+    }
+}
+
+IOReturn RedNaviProbe::setNavi33SmuDpmGfxRange(const rn_uc_smu_dpm_set_req &in,
+                                               rn_uc_smu_dpm_set_resp &out) {
+    using namespace rn_navi33::smu_dpm;
+    memset(&out, 0, sizeof(out));
+    if (!navi33Card || !navi33SmuTelemetryReady || !smuTableLock || !regs) {
+        return kIOReturnUnsupported;
+    }
+    if (in.flags != RN_SMU_DPM_SET_GFX_RANGE &&
+        in.flags != RN_SMU_DPM_SET_GOV_ENABLE &&
+        in.flags != RN_SMU_DPM_SET_GOV_DISABLE) {
+        return kIOReturnBadArgument;
+    }
+
+    IOLockLock(smuTableLock);
+    const uint32_t hwMin = navi33SmuDpmClocks[kClkGfx].minMhz;
+    const uint32_t hwMax = navi33SmuDpmClocks[kClkGfx].maxMhz;
+    out.hw_min_mhz = hwMin;
+    out.hw_max_mhz = hwMax;
+    if (navi33SmuTelemetryQuarantined) {
+        out.quarantined = 1u;
+        IOLockUnlock(smuTableLock);
+        return kIOReturnNotResponding;
+    }
+
+    if (in.flags == RN_SMU_DPM_SET_GOV_DISABLE) {
+        navi33Gov.enabled = false;
+        out.applied_min_mhz = navi33GfxSoftMinMhz;
+        out.applied_max_mhz = navi33GfxSoftMaxMhz;
+        IOLockUnlock(smuTableLock);
+        if (govTimer) govTimer->cancelTimeout();
+        publishNavi33SmuGov();
+        IOLog("RedNavi: GFXCLK governor disabled via userclient\n");
+        return kIOReturnSuccess;
+    }
+
+    Transport tx{};
+    tx.ctx = this;
+    tx.timeoutErrno = -ETIMEDOUT;
+    tx.send = [](void *ctx, uint32_t msg, uint32_t arg, uint32_t *outVal, uint32_t *resp) -> int {
+        auto *self = static_cast<RedNaviProbe *>(ctx);
+        return rn_smu13_send(&self->gpu, msg, arg, outVal, resp, 1000000);
+    };
+
+    if (in.flags == RN_SMU_DPM_SET_GOV_ENABLE) {
+        if (!navi33Gov.initialized) {
+            IOLockUnlock(smuTableLock);
+            return kIOReturnNotReady;
+        }
+        rn_navi33::smu_governor::configure(navi33Gov, true, in.min_mhz, in.max_mhz);
+        const GfxSoftRangeResult res = setGfxclkSoftRange(tx, 0u, navi33Gov.lastTargetMhz, hwMin, hwMax);
+        out.soft_min_rc = res.softMinRc;
+        out.soft_max_rc = res.softMaxRc;
+        out.applied_min_mhz = res.appliedMinMhz;
+        out.applied_max_mhz = res.appliedMaxMhz;
+        if (res.smuTimedOut) {
+            navi33SmuTelemetryQuarantined = true;
+            navi33Gov.enabled = false;
+            out.quarantined = 1u;
+            IOLockUnlock(smuTableLock);
+            publishNavi33SmuGov();
+            return kIOReturnNotResponding;
+        }
+        if (res.softMaxRc == 0) navi33GfxSoftMaxMhz = res.appliedMaxMhz;
+        if (res.softMinRc == 0) navi33GfxSoftMinMhz = res.appliedMinMhz;
+        const bool ok = (res.softMinRc == 0 && res.softMaxRc == 0);
+        rn_navi33::smu_governor::recordApplyResult(navi33Gov, ok, res.appliedMaxMhz, ok);
+        const uint32_t floorMhz = navi33Gov.floorMhz;
+        const uint32_t ceilMhz = navi33Gov.ceilMhz;
+        IOLockUnlock(smuTableLock);
+        if (ok && !govStopping && govTimer) {
+            govTimer->setTimeoutMS(rn_navi33::smu_governor::kTickMs);
+        }
+        publishNavi33SmuGov();
+        IOLog("RedNavi: GFXCLK governor enabled range=%u..%u initial=(%u..%u) rc=(%d,%d)\n",
+              floorMhz, ceilMhz, res.appliedMinMhz, res.appliedMaxMhz, res.softMinRc, res.softMaxRc);
+        return ok ? kIOReturnSuccess : kIOReturnIOError;
+    }
+
+    // Manual GFXCLK range overrides and disables the dynamic governor cleanly.
+    const bool hadGov = navi33Gov.enabled;
+    if (hadGov) navi33Gov.enabled = false;
+    const GfxSoftRangeResult res = setGfxclkSoftRange(tx, in.min_mhz, in.max_mhz, hwMin, hwMax);
+    out.soft_min_rc = res.softMinRc;
+    out.soft_max_rc = res.softMaxRc;
+    out.applied_min_mhz = res.appliedMinMhz;
+    out.applied_max_mhz = res.appliedMaxMhz;
+    if (res.invalidArgs) {
+        if (hadGov) navi33Gov.enabled = true;
+        IOLockUnlock(smuTableLock);
+        return kIOReturnBadArgument;
+    }
+    if (res.smuTimedOut) {
+        navi33SmuTelemetryQuarantined = true;
+        out.quarantined = 1u;
+        IOLockUnlock(smuTableLock);
+        if (hadGov) publishNavi33SmuGov();
+        return kIOReturnNotResponding;
+    }
+    if (res.softMaxRc == 0) navi33GfxSoftMaxMhz = res.appliedMaxMhz;
+    if (res.softMinRc == 0) navi33GfxSoftMinMhz = res.appliedMinMhz;
+    IOLockUnlock(smuTableLock);
+
+    if (hadGov && govTimer) govTimer->cancelTimeout();
+    if (hadGov) publishNavi33SmuGov();
+    IOLog("RedNavi: SMU live GFXCLK range req=(%u..%u) applied=(%u..%u) rc=(%d,%d)\n",
+          in.min_mhz, in.max_mhz, res.appliedMinMhz, res.appliedMaxMhz,
+          res.softMinRc, res.softMaxRc);
+    return (res.softMinRc == 0 && res.softMaxRc == 0) ? kIOReturnSuccess : kIOReturnIOError;
 }
 
 // Opt-in (rednavi_fb=1): tell the RedNaviFB kext (a separate bundle, see RedNaviFB/kern_fb.cpp) where the lit
@@ -3950,12 +4630,14 @@ uint32_t RedNaviProbe::navi33IrqDrainRing(bool delivered, uint32_t *outEopSeq, u
     IOLockLock(navi33IrqLock);
     const u32 eopBefore = navi33IrqState.eop_entries;
     const u32 n = rn_navi33_irq_drain(&gpu, navi33IrqRing, navi33IrqWptr, kNavi33IrqRingBytes, &navi33IrqState);
+    u32 eopDelta = 0u;
     if (n) {
         navi33IrqRingEntries += n;
-        navi33IrqEop += navi33IrqState.eop_entries - eopBefore;
+        eopDelta = navi33IrqState.eop_entries - eopBefore;
+        navi33IrqEop += eopDelta;
         if (delivered) {
             navi33IrqInterrupts++;
-            if (navi33IrqState.eop_entries != eopBefore) {
+            if (eopDelta != 0u) {
                 deliveredEops++;
                 irqWakeGen++;
                 if (outEopSeq) *outEopSeq = deliveredEops;
@@ -3970,6 +4652,9 @@ uint32_t RedNaviProbe::navi33IrqDrainRing(bool delivered, uint32_t *outEopSeq, u
         navi33IrqLastEntryMs = static_cast<uint32_t>(rn_now_ns() / 1000000ull);
     }
     IOLockUnlock(navi33IrqLock);
+    if (eopDelta != 0u) {
+        recordNavi33GovEop(eopDelta);
+    }
     return n;
 }
 
@@ -5380,6 +6065,11 @@ public:
                     else seqSubmitted = seq;
                 }   // taken under the queue lock, in the order the packets reach the ring
                 IOLockUnlock(gpuOwner->queueLock);
+                if (r == 0 && !vcn && gpuOwner->navi33Card) {
+                    uint32_t totalDwords = 0u;
+                    for (uint32_t i = 0u; i < ibCount; i++) totalDwords += chain[i].dwords;
+                    gpuOwner->recordNavi33GovSubmit(totalDwords);
+                }
                 if (r == 0) {
                     for (uint32_t i = 0; i < in->out_count; i++) {
                         if (Syncobj *o = findSync(in->out[i].handle)) attachWork(*o, in->out[i].point, seq, ownerTag);
@@ -5824,6 +6514,10 @@ public:
                 // PRT is reported to any non-control connection when Navi 33 VM & PRT are active.
                 if (gpuOwner->navi33PrtEnabled && gpuOwner->navi33Card && vmCapable()) o->caps |= RN_CAP_PRT;
                 if (gpuOwner->shareEnabled) o->caps |= RN_CAP_SHARE;
+                if (gpuOwner->navi33Card && gpuOwner->navi33SmuTelemetryReady &&
+                    !gpuOwner->navi33SmuTelemetryQuarantined) {
+                    o->caps |= RN_CAP_SMU_TELEMETRY | RN_CAP_SMU_DPM_SET;
+                }
                 rc = kIOReturnSuccess;
             }
             break;
@@ -6072,6 +6766,27 @@ public:
                 rc = gpuOwner->handleSharedSurface(in, out);
             }
             break;
+        case RN_UC_SMU_TELEMETRY: {
+            const bool hasReq = sized(args, sizeof(rn_uc_smu_telemetry_req), sizeof(rn_uc_smu_telemetry));
+            if (hasReq || sized(args, 0, sizeof(rn_uc_smu_telemetry))) {
+                const uint32_t flags = hasReq
+                    ? static_cast<const rn_uc_smu_telemetry_req *>(args->structureInput)->flags
+                    : 0u;
+                if (flags & ~RN_SMU_TELEMETRY_REFRESH_TABLES) break;
+                auto &out = *static_cast<rn_uc_smu_telemetry *>(args->structureOutput);
+                rc = gpuOwner->queryNavi33SmuTelemetry(flags, out);
+            }
+            break;
+        }
+        case RN_UC_SMU_DPM_SET: {
+            if (sized(args, sizeof(rn_uc_smu_dpm_set_req), sizeof(rn_uc_smu_dpm_set_resp))) {
+                if (!admin) { rc = kIOReturnNotPrivileged; break; }
+                const auto &in = *static_cast<const rn_uc_smu_dpm_set_req *>(args->structureInput);
+                auto &out = *static_cast<rn_uc_smu_dpm_set_resp *>(args->structureOutput);
+                rc = gpuOwner->setNavi33SmuDpmGfxRange(in, out);
+            }
+            break;
+        }
         }
         if (shareHeld) IOLockUnlock(gpuOwner->shareLock);
         IOLockUnlock(lock);
@@ -9838,6 +10553,8 @@ bool RedNaviProbe::start(IOService *provider) {
     setProperty("navi33-native-smu-requested", nativeInitRequested);
 
     modeLock = IOLockAlloc();
+    smuTableLock = IOLockAlloc();
+    govStatLock = IOLockAlloc();
     boLock = IOLockAlloc();
     notifyLock = IOLockAlloc();
     { uint32_t v = 1; if (PE_parse_boot_argn("rednavi_irq_sleep", &v, sizeof(v))) irqSleepEnabled = (v != 0); }
@@ -11463,6 +12180,9 @@ bool RedNaviProbe::start(IOService *provider) {
                           versionResult.response, versionResult.version,
                           versionResult.verified);
                     nativeRlc.smuVerified = versionRc == 0 && versionResult.verified;
+                    if (nativeRlc.smuVerified) {
+                        navi33SmuVersion = versionResult.version;
+                    }
                 }
 
                 rn_navi33::p7_postpsp::Input postInput{};
@@ -14389,10 +15109,10 @@ bool RedNaviProbe::start(IOService *provider) {
                                 // answering messages a few seconds later (see
                                 // the rednavi_smu_enable experiment in
                                 // smuProbe).
-                                const uint64_t drvMc = kRNVramMcBase + 0x0C300000ull;
-                                const uint64_t toolMc = kRNVramMcBase + 0x0C320000ull;
-                                for (uint32_t o = 0; o < 0x40000u; o += 4)
-                                    vramWrite(0x0C300000ull + o, 0);
+                                const uint64_t drvMc = kRNVramMcBase + kRNSmuDrvTableVramOff;
+                                const uint64_t toolMc = kRNVramMcBase + kRNSmuToolTableVramOff;
+                                for (uint32_t o = 0; o < kRNSmuTableVramBytes; o += 4)
+                                    vramWrite(kRNSmuDrvTableVramOff + o, 0);
                                 struct { uint32_t msg; uint32_t arg; } setup[] = {
                                     {PPSMC_MSG_SetDriverDramAddrHigh,
                                      static_cast<uint32_t>(drvMc >> 32)},
@@ -14478,8 +15198,15 @@ bool RedNaviProbe::start(IOService *provider) {
                                 nativeRlc.imuScratch0 = rd(imuOffset);
                                 // Query Navi 33 SMU DPM state and pin UCLK on live-display boots to prevent
                                 // unsynchronized P-state switches from colliding with GOP DCN 3.2.1 scanout.
-                                if (!nativeRlc.transportQuarantined && nativeRlc.gfxoffDisabled && nativeRlc.bootComplete)
+                                if (!nativeRlc.transportQuarantined && nativeRlc.gfxoffDisabled && nativeRlc.bootComplete) {
                                     configureNavi33SmuDpm(nativeRlc.transportQuarantined);
+                                    if (!nativeRlc.transportQuarantined) {
+                                        probeNavi33SmuTelemetryBoot(nativeRlc.transportQuarantined, navi33SmuVersion);
+                                        if (!nativeRlc.transportQuarantined) {
+                                            initNavi33SmuGovernor();
+                                        }
+                                    }
+                                }
                             }
                         }
                         publishCommand("navi33-native-autoload-command", result);
@@ -14862,6 +15589,8 @@ bool RedNaviProbe::start(IOService *provider) {
                         visInput.ledgerBytes = navi33LedgerBytes;
                         visInput.cursorOffset = kRNCursorVramOff;
                         visInput.cursorBytes = kRNCursorVramSize;
+                        visInput.smuTableOffset = kRNSmuDrvTableVramOff;
+                        visInput.smuTableBytes = kRNSmuTableVramBytes;
                         const auto visPlan = rn_navi33::visible_pool::inspect(visInput);
                         navi33VisiblePoolError = static_cast<uint32_t>(visPlan.error);
                         navi33VisiblePoolCount = visPlan.count;
@@ -18137,6 +18866,18 @@ void RedNaviProbe::stop(IOService *provider) {
     // published host allocation. Dropping software state cannot revoke DMA.
     const bool retainDma = gpuLive;
     gpuLive = false;
+    govStopping = true;
+    if (govTimer) {
+        govTimer->cancelTimeout();
+        govTimer->disable();
+        if (govWorkLoop) govWorkLoop->removeEventSource(govTimer);
+        govTimer->release();
+        govTimer = nullptr;
+    }
+    if (govWorkLoop) {
+        govWorkLoop->release();
+        govWorkLoop = nullptr;
+    }
     if (lateOwnerTimer) {
         lateOwnerTimer->cancelTimeout();
         lateOwnerTimer->disable();
@@ -18175,6 +18916,8 @@ void RedNaviProbe::stop(IOService *provider) {
     if (retainDma) rn_mes_forget_workspace();   // this provider's native path; software references only, not GPU quiescence
     if (vcnQueueOk) { rn_vcn4_stop(&gpu, &vcnRing); vcnQueueOk = false; }
     if (modeLock) { IOLockFree(modeLock); modeLock = nullptr; }
+    if (smuTableLock) { IOLockFree(smuTableLock); smuTableLock = nullptr; }
+    if (govStatLock) { IOLockFree(govStatLock); govStatLock = nullptr; }
     rn_vcn4_lock_free();
     rn_compute_lock_free();
     if (disc) { disc->release(); disc = nullptr; }

@@ -107,10 +107,10 @@ void testHelpers() {
     assert(decodeDpmLevelCount(0x80000004u) == 4u);
     assert(decodeDpmLevelCount(0xf0000003u) == 3u);
     assert(decodeFreqMhz(0x80000465u) == 1125u);
-    assert(!validGfxclkMhz(499u));
-    assert(validGfxclkMhz(500u));
-    assert(validGfxclkMhz(2800u));
-    assert(!validGfxclkMhz(2801u));
+    assert(!validGfxclkMhz(199u));
+    assert(validGfxclkMhz(200u));
+    assert(validGfxclkMhz(3200u));
+    assert(!validGfxclkMhz(3201u));
     assert(!validUclkMhz(96u));
     assert(validUclkMhz(97u));
     assert(validUclkMhz(1500u));
@@ -126,11 +126,11 @@ void testPolicyBranches() {
     Result r1 = apply(c1, m1.transport());
     assert(m1.calls.empty() && !r1.uclkLockAttempted && !r1.uclkLocked);
 
-    // 2. Display boot auto-lock
+    // 2. Display boot auto-lock (queries all 4 clocks so telemetry has full DPM range)
     Config c2{};
     c2.displayActiveBoot = true;
     Policy p2 = resolvePolicy(c2);
-    assert(p2.shouldRun && p2.autoPinUclk && p2.pinUclk && p2.queryUclk && p2.queryFeatures && !p2.queryAllClocks);
+    assert(p2.shouldRun && p2.autoPinUclk && p2.pinUclk && p2.queryUclk && p2.queryFeatures && p2.queryAllClocks);
 
     // 3. Display boot explicit opt-out via uclk_lock=0
     Config c3{};
@@ -161,7 +161,7 @@ void testPolicyBranches() {
 
     // 6. Out-of-bounds uclk/gfxclk ignored cleanly on headless boot
     Config c6{};
-    c6.gfxclkReq = 499u;
+    c6.gfxclkReq = 199u;
     c6.uclkReq = 1501u;
     Policy p6 = resolvePolicy(c6);
     assert(!p6.pinGfxclk && !p6.explicitUclk && !p6.shouldRun);
@@ -171,6 +171,12 @@ void testPolicyBranches() {
     c7.dpmQueryRequested = true;
     Policy p7 = resolvePolicy(c7);
     assert(p7.queryAllClocks && p7.queryUclk && p7.queryFeatures && p7.shouldRun && !p7.pinUclk);
+
+    // 8. gfxclkMaxReq enables capGfxclk without pinning min=max
+    Config c8{};
+    c8.gfxclkMaxReq = 1500u;
+    Policy p8 = resolvePolicy(c8);
+    assert(p8.capGfxclk && !p8.pinGfxclk && p8.queryAllClocks && p8.queryFeatures && p8.shouldRun);
 }
 
 void testDisplayAutoPinNormalSequence() {
@@ -184,9 +190,9 @@ void testDisplayAutoPinNormalSequence() {
     assert(res.runningLoRc == 0 && res.runningLo == 0x000001ffu);
     assert(res.runningHiRc == 0 && res.runningHi == 0x00000201u);
     assert(res.powerSourceRc == 0);
-    assert(!res.clocks[kClkGfx].queried);
-    assert(!res.clocks[kClkSoc].queried);
-    assert(!res.clocks[kClkFclk].queried);
+    assert(res.clocks[kClkGfx].queried);
+    assert(res.clocks[kClkSoc].queried);
+    assert(res.clocks[kClkFclk].queried);
     assert(res.clocks[kClkUclk].queried);
     assert(res.clocks[kClkUclk].count == 4u);
     assert(res.clocks[kClkUclk].minMhz == 97u);
@@ -198,17 +204,18 @@ void testDisplayAutoPinNormalSequence() {
     assert(res.uclkRequestMhz == 1125u);
     assert(res.uclkSoftMaxRc == 0 && res.uclkSoftMinRc == 0 && res.uclkHardMinRc == 0);
 
-    // Check exact command sequence.
-    assert(smu.calls.size() == 9u);
+    // Check exact command sequence (features + power source + 4 clocks * 3 queries + 3 UCLK pin msgs = 18).
+    assert(smu.calls.size() == 18u);
     assert(smu.calls[0].msg == kMsgGetRunningSmuFeaturesLow);
     assert(smu.calls[1].msg == kMsgGetRunningSmuFeaturesHigh);
     assert(smu.calls[2].msg == kMsgNotifyPowerSource);
-    assert(smu.calls[3].msg == kMsgGetDpmFreqByIndex && smu.calls[3].arg == encodeClkArg(kClkUclk, 0xffu));
-    assert(smu.calls[4].msg == kMsgGetDpmFreqByIndex && smu.calls[4].arg == encodeClkArg(kClkUclk, 0u));
-    assert(smu.calls[5].msg == kMsgGetDpmFreqByIndex && smu.calls[5].arg == encodeClkArg(kClkUclk, 3u));
-    assert(smu.calls[6].msg == kMsgSetSoftMaxByFreq && smu.calls[6].arg == encodeClkArg(kClkUclk, 1125u));
-    assert(smu.calls[7].msg == kMsgSetSoftMinByFreq && smu.calls[7].arg == encodeClkArg(kClkUclk, 1125u));
-    assert(smu.calls[8].msg == kMsgSetHardMinByFreq && smu.calls[8].arg == encodeClkArg(kClkUclk, 1125u));
+    assert(smu.calls[3].msg == kMsgGetDpmFreqByIndex && smu.calls[3].arg == encodeClkArg(kClkGfx, 0xffu));
+    assert(smu.calls[9].msg == kMsgGetDpmFreqByIndex && smu.calls[9].arg == encodeClkArg(kClkUclk, 0xffu));
+    assert(smu.calls[10].msg == kMsgGetDpmFreqByIndex && smu.calls[10].arg == encodeClkArg(kClkUclk, 0u));
+    assert(smu.calls[11].msg == kMsgGetDpmFreqByIndex && smu.calls[11].arg == encodeClkArg(kClkUclk, 3u));
+    assert(smu.calls[15].msg == kMsgSetSoftMaxByFreq && smu.calls[15].arg == encodeClkArg(kClkUclk, 1125u));
+    assert(smu.calls[16].msg == kMsgSetSoftMinByFreq && smu.calls[16].arg == encodeClkArg(kClkUclk, 1125u));
+    assert(smu.calls[17].msg == kMsgSetHardMinByFreq && smu.calls[17].arg == encodeClkArg(kClkUclk, 1125u));
 }
 
 void testDirectMinMaxFallbackAndNoRangeSkip() {
@@ -269,23 +276,23 @@ void testPartialRejectionsAndTimeouts() {
     Result r3 = apply(cfg, failAll.transport());
     assert(!r3.smuTimedOut && r3.uclkLockAttempted && !r3.uclkLocked);
 
-    // 4. Timeout during SetSoftMaxByFreq (call index 6) stops immediately.
+    // 4. Timeout during SetSoftMaxByFreq (call index 15) stops immediately.
     MockSmu toPin;
-    toPin.failAtCallIndex = 6;
+    toPin.failAtCallIndex = 15;
     toPin.failRc = -60;
     Result r4 = apply(cfg, toPin.transport());
     assert(r4.smuTimedOut && !r4.uclkLocked);
     assert(r4.uclkSoftMaxRc == -60);
     assert(r4.uclkSoftMinRc == -1 && r4.uclkHardMinRc == -1);
-    assert(toPin.calls.size() == 7u);
+    assert(toPin.calls.size() == 16u);
 
-    // 5. Timeout during UCLK count query (call index 3) aborts without further calls.
+    // 5. Timeout during UCLK count query (call index 9) aborts without further calls.
     MockSmu toQuery;
-    toQuery.failAtCallIndex = 3;
+    toQuery.failAtCallIndex = 9;
     toQuery.failRc = -60;
     Result r5 = apply(cfg, toQuery.transport());
     assert(r5.smuTimedOut && !r5.uclkLockAttempted && !r5.uclkLocked);
-    assert(toQuery.calls.size() == 4u);
+    assert(toQuery.calls.size() == 10u);
 }
 
 void testAllClocksAndExplicitOverrides() {
@@ -310,6 +317,81 @@ void testAllClocksAndExplicitOverrides() {
     assert(res.uclkLocked);
 }
 
+void testGfxclkSoftCapAndRuntimeControl() {
+    // 1. Boot-time soft-max cap keeps min at queried hw min (500 MHz) and caps max at 1500 MHz.
+    MockSmu smu;
+    Config cfg{};
+    cfg.displayActiveBoot = true;
+    cfg.gfxclkMaxReq = 1500u;
+    Result res = apply(cfg, smu.transport());
+    assert(!res.smuTimedOut);
+    assert(res.policy.capGfxclk && !res.policy.pinGfxclk);
+    assert(res.gfxclkMinRequestMhz == 500u);
+    assert(res.gfxclkMaxRequestMhz == 1500u);
+    assert(res.gfxclkSoftMinRc == 0 && res.gfxclkSoftMaxRc == 0);
+
+    // 2. Runtime live range: cap max to 1200 with 0 for min (uses hwMin=500, hwMax=2890).
+    smu.calls.clear();
+    GfxSoftRangeResult r1 = setGfxclkSoftRange(smu.transport(), 0u, 1200u, 500u, 2890u);
+    assert(!r1.invalidArgs && !r1.smuTimedOut);
+    assert(r1.appliedMinMhz == 500u && r1.appliedMaxMhz == 1200u);
+    assert(r1.softMaxRc == 0 && r1.softMinRc == 0);
+    assert(smu.calls.size() == 2u);
+    assert(smu.calls[0].msg == kMsgSetSoftMaxByFreq && smu.calls[0].arg == encodeClkArg(kClkGfx, 1200u));
+    assert(smu.calls[1].msg == kMsgSetSoftMinByFreq && smu.calls[1].arg == encodeClkArg(kClkGfx, 500u));
+
+    // 3. Runtime reset: (0, 0) restores full hw range (500..2890).
+    smu.calls.clear();
+    GfxSoftRangeResult r2 = setGfxclkSoftRange(smu.transport(), 0u, 0u, 500u, 2890u);
+    assert(!r2.invalidArgs && !r2.smuTimedOut);
+    assert(r2.appliedMinMhz == 500u && r2.appliedMaxMhz == 2890u);
+
+    // 4. Out-of-bounds or inverted range rejected with zero SMU calls.
+    smu.calls.clear();
+    GfxSoftRangeResult rBad = setGfxclkSoftRange(smu.transport(), 1600u, 1200u, 500u, 2890u);
+    assert(rBad.invalidArgs && smu.calls.empty());
+    GfxSoftRangeResult rTooLow = setGfxclkSoftRange(smu.transport(), 400u, 1200u, 500u, 2890u);
+    assert(rTooLow.invalidArgs && smu.calls.empty());
+
+    // 5. Timeout on SetSoftMaxByFreq aborts before SetSoftMinByFreq.
+    MockSmu to;
+    to.failAtCallIndex = 0;
+    to.failRc = -60;
+    GfxSoftRangeResult rTo = setGfxclkSoftRange(to.transport(), 0u, 1200u, 500u, 2890u);
+    assert(rTo.smuTimedOut && rTo.softMaxRc == -60 && rTo.softMinRc == -1 && to.calls.size() == 1u);
+
+    // 6. RX 7600 hardware DPM range (255..2900 MHz) via setGfxclkSoftRange & setGfxclkSoftMaxOnly.
+    smu.calls.clear();
+    GfxSoftRangeResult r7600 = setGfxclkSoftRange(smu.transport(), 0u, 900u, 255u, 2900u);
+    assert(!r7600.invalidArgs && !r7600.smuTimedOut);
+    assert(r7600.boundMinMhz == 255u && r7600.boundMaxMhz == 2900u);
+    assert(r7600.appliedMinMhz == 255u && r7600.appliedMaxMhz == 900u);
+    assert(r7600.softMaxRc == 0 && r7600.softMinRc == 0);
+    assert(smu.calls.size() == 2u);
+    assert(smu.calls[0].msg == kMsgSetSoftMaxByFreq && smu.calls[0].arg == encodeClkArg(kClkGfx, 900u));
+    assert(smu.calls[1].msg == kMsgSetSoftMinByFreq && smu.calls[1].arg == encodeClkArg(kClkGfx, 255u));
+
+    smu.calls.clear();
+    GfxSoftRangeResult rMaxOnly = setGfxclkSoftMaxOnly(smu.transport(), 1400u, 255u, 2900u);
+    assert(!rMaxOnly.invalidArgs && !rMaxOnly.smuTimedOut);
+    assert(rMaxOnly.appliedMinMhz == 255u && rMaxOnly.appliedMaxMhz == 1400u);
+    assert(rMaxOnly.softMaxRc == 0 && rMaxOnly.softMinRc == 0);
+    assert(smu.calls.size() == 1u);
+    assert(smu.calls[0].msg == kMsgSetSoftMaxByFreq && smu.calls[0].arg == encodeClkArg(kClkGfx, 1400u));
+
+    smu.calls.clear();
+    GfxSoftRangeResult rMaxBad = setGfxclkSoftMaxOnly(smu.transport(), 200u, 255u, 2900u);
+    assert(rMaxBad.invalidArgs && smu.calls.empty());
+    GfxSoftRangeResult rMaxHigh = setGfxclkSoftMaxOnly(smu.transport(), 2950u, 255u, 2900u);
+    assert(rMaxHigh.invalidArgs && smu.calls.empty());
+
+    MockSmu toMax;
+    toMax.failAtCallIndex = 0;
+    toMax.failRc = -60;
+    GfxSoftRangeResult rMaxTo = setGfxclkSoftMaxOnly(toMax.transport(), 0u, 255u, 2900u);
+    assert(rMaxTo.smuTimedOut && rMaxTo.softMaxRc == -60 && rMaxTo.softMinRc == -1 && toMax.calls.size() == 1u);
+}
+
 } // namespace
 
 int main() {
@@ -319,5 +401,6 @@ int main() {
     testDirectMinMaxFallbackAndNoRangeSkip();
     testPartialRejectionsAndTimeouts();
     testAllClocksAndExplicitOverrides();
+    testGfxclkSoftCapAndRuntimeControl();
     return 0;
 }

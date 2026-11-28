@@ -452,6 +452,10 @@ $(OUT)/rn_mtl_attachments_test: tools/rn_mtl_attachments_test.c tests/host/metal
 	@mkdir -p $(OUT)
 	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/toolchain/vulkan-headers/include -IRedNaviMTL -Imesa-bridge/test -Itests/host tools/rn_mtl_attachments_test.c RedNaviMTL/rn_vk.c -o $@
 
+$(OUT)/rn_smu_metrics: tools/rn_smu_metrics.c RedNavi/rn_uapi.h RedNavi/rn_drm_uapi.h
+	@mkdir -p $(OUT)
+	clang -O2 -Wall -Wextra -Werror -arch x86_64 -mmacosx-version-min=12 -IRedNavi tools/rn_smu_metrics.c -framework IOKit -framework CoreFoundation -o $@
+
 mtl: $(MTLBUNDLE) $(OUT)/mtl_probe $(OUT)/rn_mtl_selftest
 
 clean:
@@ -602,6 +606,10 @@ test:
 	python3 -m unittest discover -s tests/host -p navi33_smu_writer_audit_test.py
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_smu_dpm_test.cpp -o build/navi33_smu_dpm_test
 	./build/navi33_smu_dpm_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_smu_telemetry_test.cpp -o build/navi33_smu_telemetry_test
+	./build/navi33_smu_telemetry_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_smu_governor_test.cpp -o build/navi33_smu_governor_test
+	./build/navi33_smu_governor_test
 	python3 -m unittest discover -s tests/host -p navi33_owner_snapshot_test.py
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_mp1_fwflags_smn_probe_test.cpp -o build/navi33_mp1_fwflags_smn_probe_test
 	./build/navi33_mp1_fwflags_smn_probe_test

@@ -144,6 +144,29 @@ int main() {
     assert(samePlan.range[0].offset == plan.range[0].offset);
     assert(samePlan.range[0].bytes == plan.range[0].bytes);
 
+    // SMU driver/tool DRAM tables (0x0C300000..0x0C340000, 256 KiB) split the post-cursor gap
+    // so visible VRAM allocations can never overlap PMFW DMA transfers.
+    Input withSmu = withCursor;
+    withSmu.smuTableOffset = 0x0C300000ull;
+    withSmu.smuTableBytes = 0x40000ull;
+    const Report smuSplit = inspect(withSmu);
+    assert(smuSplit.error == Error::Ok);
+    assert(smuSplit.mayHandOut);
+    assert(smuSplit.count == 4u);
+    assert(smuSplit.range[0].offset == 0x007ea000ull);
+    assert(smuSplit.range[0].bytes == 0x0A200000ull - 0x007ea000ull);
+    assert(smuSplit.range[1].offset == 0x0A210000ull);
+    assert(smuSplit.range[1].bytes == 0x0C300000ull - 0x0A210000ull);
+    assert(smuSplit.range[2].offset == 0x0C340000ull);
+    assert(smuSplit.range[2].bytes == 0x0D100000ull - 0x0C340000ull);
+    assert(smuSplit.range[3].offset == 0x0E400000ull);
+    assert(smuSplit.range[3].bytes == 0x0FDFEu * 4096ull - 0x0E400000ull);
+    const Range smuTable{0x0C300000ull, 0x40000ull};
+    for (uint32_t i = 0; i < smuSplit.count; i++) {
+        assert(!overlaps(smuSplit.range[i], cursor));
+        assert(!overlaps(smuSplit.range[i], smuTable));
+    }
+
     std::printf("navi33_visible_pool: ok\n");
     return 0;
 }

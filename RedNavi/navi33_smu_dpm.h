@@ -44,8 +44,8 @@ constexpr uint32_t kFeatureDpmFclkBit = 4u;
 constexpr uint32_t kFeatureDsUclkBit = 16u;
 
 // Clock validation bounds in MHz.
-constexpr uint32_t kMinGfxclkMhz = 500u;
-constexpr uint32_t kMaxGfxclkMhz = 2800u;
+constexpr uint32_t kMinGfxclkMhz = 200u;
+constexpr uint32_t kMaxGfxclkMhz = 3200u;
 constexpr uint32_t kMinUclkMhz = 97u;
 constexpr uint32_t kMaxUclkMhz = 1500u;
 constexpr uint32_t kMaxDpmLevels = 16u;
@@ -56,11 +56,14 @@ struct Config {
     bool hasUclkLockArg = false;
     uint32_t uclkLockArg = 0u;
     uint32_t gfxclkReq = 0u;
+    uint32_t gfxclkMinReq = 0u;
+    uint32_t gfxclkMaxReq = 0u;
     uint32_t uclkReq = 0u;
 };
 
 struct Policy {
     bool pinGfxclk = false;
+    bool capGfxclk = false;
     bool explicitUclk = false;
     bool autoPinUclk = false;
     bool pinUclk = false;
@@ -95,6 +98,8 @@ struct Result {
     ClockRange clocks[kClkCount]{};
     bool uclkMaxFromDirectMsg = false;
     uint32_t gfxclkRequestMhz = 0u;
+    uint32_t gfxclkMinRequestMhz = 0u;
+    uint32_t gfxclkMaxRequestMhz = 0u;
     int32_t gfxclkSoftMaxRc = -1;
     int32_t gfxclkSoftMinRc = -1;
     uint32_t uclkRequestMhz = 0u;
@@ -129,16 +134,17 @@ constexpr bool validUclkMhz(uint32_t mhz) {
     return mhz >= kMinUclkMhz && mhz <= kMaxUclkMhz;
 }
 
-/** Resolve whether to query DPM tables and pin GFXCLK / UCLK for a boot. */
+/** Resolve whether to query DPM tables and pin/cap GFXCLK / UCLK for a boot. */
 inline Policy resolvePolicy(const Config &cfg) {
     Policy p{};
     p.pinGfxclk = validGfxclkMhz(cfg.gfxclkReq);
+    p.capGfxclk = !p.pinGfxclk && validGfxclkMhz(cfg.gfxclkMaxReq);
     p.explicitUclk = validUclkMhz(cfg.uclkReq);
     p.autoPinUclk = cfg.hasUclkLockArg ? (cfg.uclkLockArg != 0u) : cfg.displayActiveBoot;
     p.pinUclk = p.explicitUclk || p.autoPinUclk;
-    p.queryAllClocks = cfg.dpmQueryRequested;
+    p.queryAllClocks = cfg.dpmQueryRequested || p.pinUclk || p.pinGfxclk || p.capGfxclk;
     p.queryUclk = cfg.dpmQueryRequested || p.pinUclk;
-    p.queryFeatures = cfg.dpmQueryRequested || p.pinUclk;
+    p.queryFeatures = cfg.dpmQueryRequested || p.pinUclk || p.capGfxclk;
     p.shouldRun = p.queryFeatures || p.pinGfxclk;
     return p;
 }
@@ -227,11 +233,38 @@ inline Result apply(const Config &cfg, const Transport &tx) {
 
     if (!res.smuTimedOut && res.policy.pinGfxclk) {
         res.gfxclkRequestMhz = cfg.gfxclkReq;
+        res.gfxclkMinRequestMhz = cfg.gfxclkReq;
+        res.gfxclkMaxRequestMhz = cfg.gfxclkReq;
         res.gfxclkSoftMaxRc = detail::sendChecked(
             tx, kMsgSetSoftMaxByFreq, encodeClkArg(kClkGfx, cfg.gfxclkReq), nullptr, res.smuTimedOut);
         if (!res.smuTimedOut) {
             res.gfxclkSoftMinRc = detail::sendChecked(
                 tx, kMsgSetSoftMinByFreq, encodeClkArg(kClkGfx, cfg.gfxclkReq), nullptr, res.smuTimedOut);
+        }
+    } else if (!res.smuTimedOut && res.policy.capGfxclk) {
+        const uint32_t hwMin = res.clocks[kClkGfx].minMhz;
+        const uint32_t hwMax = res.clocks[kClkGfx].maxMhz;
+        uint32_t targetMax = cfg.gfxclkMaxReq;
+        if (validGfxclkMhz(hwMin) && targetMax < hwMin) targetMax = hwMin;
+        if (hwMax >= kMinGfxclkMhz && hwMax <= 3200u && targetMax > hwMax) targetMax = hwMax;
+
+        uint32_t targetMin = 0u;
+        if (validGfxclkMhz(cfg.gfxclkMinReq) && cfg.gfxclkMinReq <= targetMax &&
+            (!validGfxclkMhz(hwMin) || cfg.gfxclkMinReq >= hwMin)) {
+            targetMin = cfg.gfxclkMinReq;
+        } else if (validGfxclkMhz(hwMin) && hwMin <= targetMax) {
+            targetMin = hwMin;
+        }
+
+        res.gfxclkMinRequestMhz = targetMin;
+        res.gfxclkMaxRequestMhz = targetMax;
+        if (targetMin != 0u) {
+            res.gfxclkSoftMinRc = detail::sendChecked(
+                tx, kMsgSetSoftMinByFreq, encodeClkArg(kClkGfx, targetMin), nullptr, res.smuTimedOut);
+        }
+        if (!res.smuTimedOut) {
+            res.gfxclkSoftMaxRc = detail::sendChecked(
+                tx, kMsgSetSoftMaxByFreq, encodeClkArg(kClkGfx, targetMax), nullptr, res.smuTimedOut);
         }
     }
 
@@ -258,6 +291,74 @@ inline Result apply(const Config &cfg, const Transport &tx) {
     }
 
     return res;
+}
+
+struct GfxSoftRangeResult {
+    bool smuTimedOut = false;
+    bool invalidArgs = false;
+    int32_t softMinRc = -1;
+    int32_t softMaxRc = -1;
+    uint32_t appliedMinMhz = 0u;
+    uint32_t appliedMaxMhz = 0u;
+    uint32_t boundMinMhz = 0u;
+    uint32_t boundMaxMhz = 0u;
+};
+
+/** Apply a runtime GFXCLK soft min/max range (0 restores hardware DPM min/max). */
+inline GfxSoftRangeResult setGfxclkSoftRange(const Transport &tx,
+                                             uint32_t reqMinMhz,
+                                             uint32_t reqMaxMhz,
+                                             uint32_t hwMinMhz,
+                                             uint32_t hwMaxMhz) {
+    GfxSoftRangeResult out{};
+    const uint32_t boundMin = (hwMinMhz >= kMinGfxclkMhz && hwMinMhz <= 3200u) ? hwMinMhz : kMinGfxclkMhz;
+    const uint32_t boundMax = (hwMaxMhz >= boundMin && hwMaxMhz <= 3200u) ? hwMaxMhz : kMaxGfxclkMhz;
+    out.boundMinMhz = boundMin;
+    out.boundMaxMhz = boundMax;
+
+    const uint32_t targetMin = (reqMinMhz == 0u) ? boundMin : reqMinMhz;
+    const uint32_t targetMax = (reqMaxMhz == 0u) ? boundMax : reqMaxMhz;
+    if (!tx.send || targetMin < boundMin || targetMax > boundMax || targetMin > targetMax) {
+        out.invalidArgs = true;
+        return out;
+    }
+
+    out.appliedMinMhz = targetMin;
+    out.appliedMaxMhz = targetMax;
+    out.softMaxRc = detail::sendChecked(
+        tx, kMsgSetSoftMaxByFreq, encodeClkArg(kClkGfx, targetMax), nullptr, out.smuTimedOut);
+    if (!out.smuTimedOut) {
+        out.softMinRc = detail::sendChecked(
+            tx, kMsgSetSoftMinByFreq, encodeClkArg(kClkGfx, targetMin), nullptr, out.smuTimedOut);
+    }
+    return out;
+}
+
+/** Fast runtime GFXCLK soft-max update without re-sending SetSoftMinByFreq. */
+inline GfxSoftRangeResult setGfxclkSoftMaxOnly(const Transport &tx,
+                                               uint32_t targetMaxMhz,
+                                               uint32_t hwMinMhz,
+                                               uint32_t hwMaxMhz) {
+    GfxSoftRangeResult out{};
+    const uint32_t boundMin = (hwMinMhz >= kMinGfxclkMhz && hwMinMhz <= kMaxGfxclkMhz) ? hwMinMhz : kMinGfxclkMhz;
+    const uint32_t boundMax = (hwMaxMhz >= boundMin && hwMaxMhz <= kMaxGfxclkMhz) ? hwMaxMhz : kMaxGfxclkMhz;
+    out.boundMinMhz = boundMin;
+    out.boundMaxMhz = boundMax;
+
+    const uint32_t targetMax = (targetMaxMhz == 0u) ? boundMax : targetMaxMhz;
+    if (!tx.send || targetMax < boundMin || targetMax > boundMax) {
+        out.invalidArgs = true;
+        return out;
+    }
+
+    out.appliedMinMhz = boundMin;
+    out.appliedMaxMhz = targetMax;
+    out.softMaxRc = detail::sendChecked(
+        tx, kMsgSetSoftMaxByFreq, encodeClkArg(kClkGfx, targetMax), nullptr, out.smuTimedOut);
+    if (!out.smuTimedOut && out.softMaxRc == 0) {
+        out.softMinRc = 0;
+    }
+    return out;
 }
 
 } // namespace smu_dpm
