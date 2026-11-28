@@ -3884,6 +3884,12 @@ int rn_gfx_submit_chain(struct rn_device *adev, const struct rn_gfx_ib *ibs, u32
     return rc;
 }
 
+void rn_gfx_invalidate_vmid_ctx(u32 vmid) {
+    if (gSubmitLock) IOLockLock(gSubmitLock);
+    if (gGfxLastVmid == vmid) gGfxLastVmid = 0xffffffffu;
+    if (gSubmitLock) IOLockUnlock(gSubmitLock);
+}
+
 // Does the graphics queue run what it is given? The scratch register ring test of Linux.
 static bool gfxQueueAlive(struct rn_device *adev) {
     const u32 scratchDw = 0xc000u + 0x40u;

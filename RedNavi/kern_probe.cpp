@@ -917,7 +917,7 @@ class RedNaviProbe : public IOService {
     bool vmReady {false};
     int vmAlloc();                                   // a VMID with an empty page table bound to it, or -1
     void vmFree(int vmid);
-    bool vmMap(int vmid, int boIdx, uint32_t boPage, uint64_t vaPage, uint32_t pages);   // copies the buffer's GART PTEs into the VMID's tables; false: the pool ran out (nothing stays mapped)
+    bool vmMap(int vmid, int boIdx, uint32_t boPage, uint64_t vaPage, uint32_t pages, bool reserveBypass = false);   // copies the buffer's GART PTEs into the VMID's tables; false: the pool ran out (nothing stays mapped)
     void vmUnmap(int vmid, uint64_t vaPage, uint32_t pages, int boIdx);
     // Navi 33: the user VM of a connection. A VMID of its own (1 to 7, the
     // pool the id manager of Linux gives to the processes) and a page table
@@ -925,14 +925,13 @@ class RedNaviProbe : public IOService {
     // the memory hub. The invalidation of the tree goes through the GFX
     // firmware: a request written by the CPU takes the translation unit of
     // the hub and never gives it back (0.0.59).
-    rn_navi33::vm::Lease navi33VmLease;
+    rn_navi33::vm::VmidMux navi33VmMux;          // 64 virtual VM slots multiplexed onto 7 HW VMIDs
     uint64_t navi33VmPool {0};                   // the base of the pool of table pages, in VRAM
     uint64_t navi33CpuVisible {0};               // the window the CPU reaches, in VRAM
-    uint64_t navi33VmRoot[8] {0};                // the root directory (PDB2) of a VMID
-    rn_navi33::vm::Pool navi33VmPoolPages;          // the pool of the table pages, shared by the VMIDs
+    rn_navi33::vm::VmPool navi33VmPoolPages;     // the pool of the table pages, shared by the virtual VMs
     bool navi33VmEnabled {false};                // the boot-arg rednavi_navi33_vm=1
     bool navi33VmReady {false};                  // the pool is there and the contexts are programmed
-    rn_navi33::vm::Mapped navi33VmMapped;      // the pages a connection has mapped, one counter per VMID
+    rn_navi33::vm::VmMapped navi33VmMapped;      // the pages a connection has mapped, one counter per virtual VM slot
     uint32_t navi33VmMapRollbacks {0};           // the mappings that failed and were taken back (checkpoint 0.0.98)
     uint32_t navi33VmMapRollbackPages {0};       // the pages whose entries were taken back
     uint32_t navi33VmMapRollbackTables {0};      // the table pages that went back to the pool (checkpoint 0.0.100)
@@ -948,10 +947,12 @@ class RedNaviProbe : public IOService {
     };
     VmTableRef navi33VmTaken[rn_navi33::vm::kPoolPages];
     uint32_t navi33VmTakenCount {0};
-    uint32_t navi33VmLastVmid {0};                // the VMID of the last connection that took one
+    uint32_t navi33VmLastSlot {0};               // the virtual VM slot of the last connection that took one
     uint64_t navi33VmLastRoot {0};                // and the root of its tree
     uint32_t navi33VmAckOk {0};                   // did the firmware acknowledge the invalidation of the tree
     uint32_t navi33VmFail {0};                     // why the last connection did not get a VMID
+    uint64_t navi33VmWaits {0};                    // submit waits while all 7 HW VMIDs were busy
+    uint64_t navi33VmBusyFails {0};                // submit failures after bounded wait for a HW VMID
     // The pool of local VRAM the card hands out (checkpoint 0.0.91).
     bool navi33VramPoolEnabled {false};           // the boot-arg rednavi_navi33_vram_pool=1
     bool navi33VramPoolReady {false};             // the allocator hands out of the pool
@@ -1002,21 +1003,29 @@ class RedNaviProbe : public IOService {
     void publishNavi33VramPool();
     void publishNavi33VisiblePool();
     void publishNavi33Vm();
+    void publishNavi33VmTelemetry();
     void publishNavi33MmhubVm();       // the context of the VMID on the second memory hub, and the fault of each hub
     void publishNavi33GartPool();     // the pages of the GART window that are free and that are in use
-    bool navi33VmTake(uint32_t *vmid);           // a VMID with a tree and a bound context, or none
-    void navi33VmGive(uint32_t vmid);
-    bool navi33VmMap(uint32_t vmid, int boIdx, uint32_t boPage, uint64_t vaPage, uint32_t pages);
-    bool navi33VmMapPrt(uint32_t vmid, uint64_t vaPage, uint32_t pages);   // an unbacked range of the connection's address space (RN_VA_MAP_PRT)
-    void navi33VmUnmap(uint32_t vmid, uint64_t vaPage, uint32_t pages, int boIdx);
-    // The done-ness of a fence that belongs to another connection (a shared syncobj's work): resolved through vmClient by ownerTag.
+    enum class VmBindStatus : uint8_t {
+        Bound = 0,
+        Busy,
+        Failed,
+    };
+    bool navi33VmCreate(uint32_t *slot);         // allocates a virtual VM slot + PDB2 root in VRAM, no HW VMID yet
+    void navi33VmGive(uint32_t slot);
+    VmBindStatus navi33VmBindForSubmit(uint32_t slot, uint32_t *outHwVmid);
+    uint32_t navi33VmCurrentHwVmid(uint32_t slot);
+    bool navi33VmMap(uint32_t slot, int boIdx, uint32_t boPage, uint64_t vaPage, uint32_t pages, bool reserveBypass = false);
+    bool navi33VmMapPrt(uint32_t slot, uint64_t vaPage, uint32_t pages);   // an unbacked range of the connection's address space (RN_VA_MAP_PRT)
+    void navi33VmUnmap(uint32_t slot, uint64_t vaPage, uint32_t pages, int boIdx);
+    // The done-ness of a fence that belongs to another connection (a shared syncobj's work): resolved through clients[] by ownerTag.
     bool foreignReached(uint32_t owner, uint32_t seq);
-    // The entries of a range of pages in the tree of a VMID go away, and the TLBs of the VMID forget them. The caller holds the lock.
-    void navi33VmClearEntries(uint32_t vmid, uint64_t vaPage, uint32_t pages, bool retireEmptyLeaves = false);
-    bool navi33VmInvalidate(uint32_t vmid);   // forgets what the TLBs held; false when the firmware did not take the request
-    uint64_t navi33VmPageAlloc(uint32_t vmid, uint32_t *pageIndex = nullptr);    // a zeroed page of the pool of a VMID, 0 when the pool is empty
-    bool navi33VmRetireTables(uint32_t vmid, uint32_t &freed, uint32_t &held);
-    bool navi33VmPtb(uint32_t vmid, uint64_t vaPage, bool create, uint64_t *ptbOff, uint64_t *parentSlot = nullptr);
+    // The entries of a range of pages in the tree of a VM slot go away, and if bound, the TLBs forget them. The caller holds boLock.
+    void navi33VmClearEntries(uint32_t slot, uint64_t vaPage, uint32_t pages, bool retireEmptyLeaves = false);
+    bool navi33VmInvalidate(uint32_t hwVmid, uint64_t rootOff);   // forgets what the TLBs held when hwVmid > 0; false when the firmware did not take the request
+    uint64_t navi33VmPageAlloc(uint32_t slot, uint32_t *pageIndex = nullptr, uint32_t reservePages = 0);    // a zeroed page of the pool of a VM slot, 0 when the pool is empty
+    bool navi33VmRetireTables(uint32_t slot, uint32_t hwVmid, uint32_t &freed, uint32_t &held);
+    bool navi33VmPtb(uint32_t slot, uint64_t vaPage, bool create, uint64_t *ptbOff, uint64_t *parentSlot = nullptr, uint32_t reservePages = 0);
     IOLock *queueLock {nullptr};                   // sequence numbers, submits and resets of the compute queue, in that order
     uint32_t queueResets {0};
     uint32_t gfxQueueResets {0};
@@ -1025,7 +1034,13 @@ class RedNaviProbe : public IOService {
     bool irqSleepEnabled {true};                   // sleep in kernel wait queue on GPU EOP (rednavi_irq_sleep, default 1; 0 reverts to hybrid poll)
     bool vmPublishMaps {false};                    // publish IORegistry VM telemetry on every map/unmap (rednavi_vm_publish_maps, default 0)
     bool navi33LazyVmInv {false};                  // opt-in: skip MES TLB invalidate on pure invalid->valid leaf maps (rednavi_navi33_lazy_vm_inv, default 0)
-    IOAccelRedNaviClient *vmClient[8] {};                 // the connection of each VMID
+    static constexpr uint32_t kMaxClients = 64;
+    IOAccelRedNaviClient *vmClient[8] {};                 // legacy Navi 32 connection of each VMID
+    IOAccelRedNaviClient *vmSlotClient[rn_navi33::vm::kMaxVms + 1] {}; // Navi 33 connection per virtual VM slot
+    IOAccelRedNaviClient *clients[kMaxClients] {};        // open user clients registered under queueLock
+    uint32_t activeClients {0};
+    bool registerClientLocked(IOAccelRedNaviClient *c, int *outIdx);
+    void unregisterClientLocked(IOAccelRedNaviClient *c, int idx);
     int resetQueue(uint32_t info[4]);              // resets the compute queue and settles every connection's fence; with queueLock held by the caller
     int resetGfxQueue(uint32_t info[4]);           // the same for the graphics queue
     IOLock *boLock {nullptr};                      // the buffer table and the window allocator
@@ -1143,7 +1158,7 @@ private:
     uint32_t navi33IrqReason {0};        // why the owner is where it is
     IOLock *navi33IrqLock {nullptr};   // the ring of the interrupt handler is read by the handler and by the wait
     IOLock *notifyLock {nullptr};
-    static constexpr uint32_t kMaxNotifyClients = 16;
+    static constexpr uint32_t kMaxNotifyClients = 64;
     struct NotifySlot {
         IOAccelRedNaviClient *client;
         mach_port_t port;
@@ -4089,7 +4104,8 @@ class IOAccelRedNaviClient : public IOUserClient {
     struct Map { uint64_t va; uint64_t size; uint32_t handle; bool used; bool prt; };   // prt: an unbacked range (RN_VA_MAP_PRT); handle 0, nothing may be submitted from it
     static constexpr uint32_t kMaxMaps = 65536;
     Map *maps {nullptr};                           // what is mapped in this connection's address space
-    int vmid {0};
+    int vmSlot {0};                                // 0: none yet; on Navi 33: virtual VM slot (1..64); on Navi 32: HW VMID (1..7)
+    int clientRegIdx {-1};                         // index in gpuOwner->clients[], or -1
     uint32_t ownerTag {0};                         // this connection's tag in the probe's owner counter: the work a shared syncobj waits for is found by it (0: none yet)
     int fenceIdx {-1};                             // the context's fence: a kernel-owned page, the GPU writes the sequence number of each finished submit to its first dword
     uint32_t seqSubmitted {0};                     // the compute queue's counter (bit 31 clear)
@@ -4144,8 +4160,61 @@ class IOAccelRedNaviClient : public IOUserClient {
         return false;
     }
     void unmapSlot(uint32_t i) {
-        gpuOwner->vmUnmap(vmid, maps[i].va / 4096, static_cast<uint32_t>(maps[i].size / 4096), boOf(maps[i].handle));
+        if (vmSlot > 0) {
+            gpuOwner->vmUnmap(vmSlot, maps[i].va / 4096, static_cast<uint32_t>(maps[i].size / 4096), boOf(maps[i].handle));
+        }
         maps[i].used = false;
+    }
+    bool vcnBusyLocked() const {
+        return vcnSeqSubmitted != 0 && (fenceIdx < 0 || !reached(vcnSeqSubmitted));
+    }
+    bool gpuIdleLocked() const {
+        return (seqSubmitted == 0 || (fenceIdx >= 0 && reached(seqSubmitted))) &&
+               (gfxSeqSubmitted == 0 || (fenceIdx >= 0 && reached(gfxSeqSubmitted))) &&
+               !vcnBusyLocked();
+    }
+    bool vmCapable() const {
+        return !controlOnly && (!gpuOwner->navi33Card || (gpuOwner->navi33VmEnabled && gpuOwner->navi33VmReady));
+    }
+    // Caller holds `lock`. Allocates the GART fence page lazily (and maps it
+    // into vmSlot if a virtual VM already exists).
+    bool ensureFencePage() {
+        if (fenceIdx >= 0) return true;
+        if (controlOnly || !gpuOwner) return false;
+        const int fIdx = gpuOwner->navi33Card ? gpuOwner->createNavi33HostBo(4096)
+                                              : gpuOwner->createHostBo(4096);
+        if (fIdx < 0) return false;
+        if (gpuOwner->navi33Card && vmSlot > 0) {
+            if (!gpuOwner->navi33VmMap(static_cast<uint32_t>(vmSlot), fIdx, 0,
+                                       gpuOwner->bos[fIdx].gpuVa / 4096, 1, true)) {
+                gpuOwner->destroyBo(fIdx);
+                return false;
+            }
+        }
+        IOLockLock(gpuOwner->queueLock);
+        fenceIdx = fIdx;
+        IOLockUnlock(gpuOwner->queueLock);
+        return true;
+    }
+    // Caller holds `lock`. Allocates a virtual VM slot (no HW VMID) lazily on
+    // first VM mapping and binds any already-allocated fence page into it.
+    bool ensureVm() {
+        if (vmSlot > 0) return true;
+        if (!vmCapable() || !gpuOwner || !gpuOwner->navi33Card) return false;
+        uint32_t slot = 0;
+        if (!gpuOwner->navi33VmCreate(&slot)) return false;
+        if (fenceIdx >= 0) {
+            if (!gpuOwner->navi33VmMap(slot, fenceIdx, 0,
+                                       gpuOwner->bos[fenceIdx].gpuVa / 4096, 1, true)) {
+                gpuOwner->navi33VmGive(slot);
+                return false;
+            }
+        }
+        IOLockLock(gpuOwner->queueLock);
+        gpuOwner->vmSlotClient[slot] = this;
+        vmSlot = static_cast<int>(slot);
+        IOLockUnlock(gpuOwner->queueLock);
+        return true;
     }
     void freeAll() {
         for (uint32_t i = 0; i < kMaxMaps; i++) if (maps[i].used) unmapSlot(i);   // the GPU must not reach a page after it is released
@@ -4156,13 +4225,31 @@ class IOAccelRedNaviClient : public IOUserClient {
             for (uint32_t i = 0; i < kMaxSync; i++) if (sync[i].sharedIdx) dropSharedSyncRef(i);
             IOLockUnlock(gpuOwner->shareLock);
         }
-        if (vmid > 0) {
-            IOLockLock(gpuOwner->queueLock);
-            if (gpuOwner->vmClient[vmid] == this) gpuOwner->vmClient[vmid] = nullptr;    // a reset must not look at this connection while its fence page goes away
-            IOLockUnlock(gpuOwner->queueLock);
+        bool unregistered = false;
+        IOLockLock(gpuOwner->queueLock);
+        if (clientRegIdx >= 0) {
+            gpuOwner->unregisterClientLocked(this, clientRegIdx);
+            clientRegIdx = -1;
+            unregistered = true;
+        }
+        const int releaseSlot = vmSlot;
+        if (releaseSlot > 0) {
+            if (gpuOwner->navi33Card) {
+                if (releaseSlot <= static_cast<int>(rn_navi33::vm::kMaxVms) &&
+                    gpuOwner->vmSlotClient[releaseSlot] == this) {
+                    gpuOwner->vmSlotClient[releaseSlot] = nullptr;
+                }
+            } else if (gpuOwner->vmClient[releaseSlot] == this) {
+                gpuOwner->vmClient[releaseSlot] = nullptr;    // a reset must not look at this connection while its fence page goes away
+            }
+            vmSlot = 0;
+        }
+        IOLockUnlock(gpuOwner->queueLock);
+        if (releaseSlot > 0) {
             wakeSharedWaiters();
-            gpuOwner->vmFree(vmid);
-            vmid = 0;
+            gpuOwner->vmFree(releaseSlot);
+        } else if (unregistered) {
+            gpuOwner->publishNavi33VmTelemetry();
         }
         for (uint32_t i = 0; i < kMaxHandles; i++)
             if (boIdx[i] >= 0) { gpuOwner->destroyBo(boIdx[i]); boIdx[i] = -1; }
@@ -4669,62 +4756,30 @@ public:
         IOLockLock(gpuOwner->queueLock);
         if (++gpuOwner->nextOwnerTag == 0) gpuOwner->nextOwnerTag = 1;   // the tag is never 0: 0 means "no owner"
         ownerTag = gpuOwner->nextOwnerTag;
+        const bool regOk = controlOnly || gpuOwner->registerClientLocked(this, &clientRegIdx);
         IOLockUnlock(gpuOwner->queueLock);
+        if (!regOk) return false;
         if (controlOnly) {
-            vmid = 0;
+            vmSlot = 0;
             fenceIdx = -1;
             return IOUserClient::start(provider);
         }
         if (gpuOwner->navi33Card) {
-            // Navi 33: one address space (VMID 0). The fence page of the
-            // connection is a buffer of its own in the GART window, so the
-            // GPU can write the sequence number into it. The Navi 32 GPU VM
-            // and the Navi 32 GART window are not set up on this card, so none
-            // of that path may be called from here.
-            vmid = 0;
-            fenceIdx = gpuOwner->createNavi33HostBo(4096);
-            if (fenceIdx < 0) {
-                IOLog("RedNavi: Navi33 user client could not allocate its fence page\n");
-                return false;
-            }
-            // The user VM of the connection (checkpoint 0.0.88): a VMID of
-            // its own and a page table tree of its own, when the ladder is
-            // on. Without one the connection has no address space of its own,
-            // and the mapping of a buffer is refused rather than done into
-            // the address space of the other card.
-            if (gpuOwner->navi33VmEnabled) {
-                uint32_t vm = 0;
-                if (!gpuOwner->navi33VmTake(&vm)) {
-                    IOLog("RedNavi: Navi33 user client could not acquire a VMID\n");
-                    return false;
-                }
-                // The fence page of the connection is a page of host memory
-                // in the window of the GART, but the work of the
-                // connection runs in the address space of its own VMID: the
-                // VMID of a job travels in the indirect buffer packet and
-                // the write of the fence belongs to that address space
-                // (amdgpu_ib.c: the fence of a job is in the address space
-                // of the job). So the page is mapped into the tree of the
-                // VMID at the same address.
-                if (!gpuOwner->navi33VmMap(vm, fenceIdx, 0,
-                                            gpuOwner->bos[fenceIdx].gpuVa / 4096, 1)) {
-                    gpuOwner->navi33VmGive(vm);
-                    IOLog("RedNavi: Navi33 user client could not map its fence page\n");
-                    return false;
-                }
-                // Once stored here, freeAll() owns the VMID and releases it exactly once.
-                vmid = static_cast<int>(vm);
-                IOLockLock(gpuOwner->queueLock);
-                gpuOwner->vmClient[vmid] = this;
-                IOLockUnlock(gpuOwner->queueLock);
-            }
+            // Lazy VMID & lazy GART fence allocation: opening a user client
+            // consumes zero GART fence pages, zero VRAM page tables, and zero
+            // hardware VMIDs. Fence pages allocate lazily on FENCE_PAGE map or
+            // SUBMIT; virtual VM slots (1..64) allocate lazily on first VA_MAP;
+            // hardware VMIDs (1..7) bind/evict dynamically inside SUBMIT.
+            vmSlot = 0;
+            fenceIdx = -1;
+            gpuOwner->publishNavi33VmTelemetry();
         } else {
-            vmid = gpuOwner->vmAlloc();
-            if (vmid < 0) { vmid = 0; return false; }      // all seven address spaces are in use
+            vmSlot = gpuOwner->vmAlloc();
+            if (vmSlot < 0) { vmSlot = 0; return false; }      // all seven address spaces are in use
             fenceIdx = gpuOwner->createHostBo(4096);
             if (fenceIdx < 0) return false;
             IOLockLock(gpuOwner->queueLock);
-            gpuOwner->vmClient[vmid] = this;
+            gpuOwner->vmClient[vmSlot] = this;
             IOLockUnlock(gpuOwner->queueLock);
         }
         return IOUserClient::start(provider);
@@ -4790,10 +4845,14 @@ public:
         }
         if (type == RN_UC_MEMORY_FENCE_PAGE) {
             IOLockLock(lock);
-            if (closing || fenceIdx < 0) {
+            if (closing || controlOnly) {
                 const IOReturn err = closing ? kIOReturnAborted : kIOReturnBadArgument;
                 IOLockUnlock(lock);
                 return err;
+            }
+            if (!ensureFencePage()) {
+                IOLockUnlock(lock);
+                return kIOReturnNoResources;
             }
             IOMemoryDescriptor *md = gpuOwner->bos[fenceIdx].md;
             if (md) md->retain();
@@ -4855,7 +4914,9 @@ public:
                 o->bo_limit = kMaxHandles;
                 o->vm_va_start = RedNaviProbe::kVmMin;
                 o->vm_va_bytes = (1ull << 47) - RedNaviProbe::kVmMin;                // the lower half; the upper half is 0xffff800000000000 up to 2^64 - 4 MB
-                o->vmid = static_cast<uint32_t>(vmid);
+                o->vmid = gpuOwner->navi33Card
+                              ? (vmSlot > 0 ? gpuOwner->navi33VmCurrentHwVmid(static_cast<uint32_t>(vmSlot)) : 0u)
+                              : static_cast<uint32_t>(vmSlot);
                 o->va_map_limit = kMaxMaps;
                 o->gfx_queue = gpuOwner->gfxQueueOk ? 1 : 0;
                 if (gpuOwner->navi33Card && gpuOwner->liveSurface.valid) {
@@ -4905,7 +4966,7 @@ public:
             if (sized(args, sizeof(rn_uc_bo_import_host), sizeof(rn_uc_bo_info))) {
                 const auto &in = *static_cast<const rn_uc_bo_import_host *>(args->structureInput);
                 if ((in.address & RN_SHARED_SURFACE_HOST_TAG) != 0) {
-                    if (!gpuOwner->navi33Card || vmid <= 0 || !in.size || (in.size & 4095) ||
+                    if (!gpuOwner->navi33Card || !vmCapable() || !in.size || (in.size & 4095) ||
                         in.size > rn_navi33::shared_surface::kMaxSingleBytes || (in.address & 4095)) {
                         rc = kIOReturnUnsupported;
                         break;
@@ -4928,7 +4989,7 @@ public:
                     rc = kIOReturnSuccess;
                     break;
                 }
-                if (!gpuOwner->navi33Card || !gpuOwner->navi33HostImportEnabled || vmid <= 0) {
+                if (!gpuOwner->navi33Card || !gpuOwner->navi33HostImportEnabled || !vmCapable()) {
                     rc = kIOReturnUnsupported;
                     break;
                 }
@@ -4955,7 +5016,7 @@ public:
             break;
         case RN_UC_BO_USERPTR:
             if (sized(args, sizeof(rn_uc_bo_userptr), sizeof(rn_uc_bo_info))) {
-                if (vmid <= 0) { rc = kIOReturnUnsupported; break; }
+                if (!vmCapable()) { rc = kIOReturnUnsupported; break; }
                 if (!importTask || importTask == kernel_task || current_task() != importTask) {
                     rc = kIOReturnNotPermitted;
                     break;
@@ -5051,7 +5112,7 @@ public:
             }
             break;
         case RN_UC_SUBMIT:
-            if (sized(args, sizeof(rn_uc_submit), sizeof(rn_uc_submit_result)) && fenceIdx >= 0) {
+            if (sized(args, sizeof(rn_uc_submit), sizeof(rn_uc_submit_result)) && !controlOnly) {
                 const rn_uc_submit *in = static_cast<const rn_uc_submit *>(args->structureInput);
                 const bool gfx = (in->flags & RN_SUBMIT_GFX) != 0;
                 const bool vcn = (in->flags & RN_SUBMIT_VCN) != 0;
@@ -5063,19 +5124,18 @@ public:
                 bool badIb = (in->flags & ~(RN_SUBMIT_GFX | RN_SUBMIT_VCN)) != 0 || (gfx && vcn) ||
                              (gfx && !gpuOwner->gfxQueueOk) || (vcn && !gpuOwner->vcnQueueOk) ||
                              ibCount > RN_UC_SUBMIT_MAX_IB || (!gfx && ibCount != 1);
+                const bool useVm = !gpuOwner->navi33Card || gpuOwner->navi33VmEnabled;
                 for (uint32_t i = 0; i < ibCount && !badIb; i++) {
                     const uint64_t va = i ? in->chain_va[i - 1] : in->ib_va;
                     const uint32_t dwords = i ? in->chain_dwords[i - 1] : in->ib_dwords;
                     uint64_t ibVa = 0;
                     if (dwords == 0 || dwords > 0xFFFFF || (va & 3) || !canonical(va, dwords * 4ull, &ibVa) ||
-                        // The command buffer of a connection with a VMID of
-                        // its own is in that address space: the VMID travels in
-                        // the indirect buffer packet and the command processor
-                        // fetches the buffer in it. Without one the buffer is in
-                        // the GART window of the card.
-                        !(vmid > 0 ? inMap(ibVa, dwords * 4ull)
-                                   : (gpuOwner->navi33Card ? inGartBuffer(ibVa, dwords * 4ull)
-                                                          : inMap(ibVa, dwords * 4ull)))) { badIb = true; break; }
+                        // The command buffer of a connection with a virtual VM is
+                        // in that address space: the bound hardware VMID travels in
+                        // the indirect buffer packet and the CP fetches through it.
+                        // Without user VM enabled on Navi 33 it stays in GART.
+                        !(useVm ? (vmSlot > 0 && inMap(ibVa, dwords * 4ull))
+                                : inGartBuffer(ibVa, dwords * 4ull))) { badIb = true; break; }
                     // A command buffer in the upper half of the address space hangs the compute queue (docs/COMPAT.md): the command processor does not run it and later
                     // dispatches of every connection stay dead until the next boot, a reset does not bring them back. Data and shaders up there work, so only this is refused.
                     if (ibVa >= (1ull << 47)) { rc = kIOReturnUnsupported; badIb = true; break; }
@@ -5091,13 +5151,75 @@ public:
                 IOReturn waitRc = kIOReturnSuccess;                                 // the objects this work waits for, before anything goes to the ring
                 for (uint32_t i = 0; i < in->in_count && waitRc == kIOReturnSuccess; i++) waitRc = syncWaitOne(in->in[i].handle, in->in[i].point, 10000, true, false, gpuOwner->shareEnabled);
                 if (waitRc != kIOReturnSuccess) { rc = waitRc; break; }
-                // syncWaitOne may have released `lock`: re-verify out syncobjs and fence page.
+                if (closing) { rc = kIOReturnAborted; break; }
+                // syncWaitOne may have released `lock`: re-verify maps and out syncobjs, then lazily allocate fence page.
                 if (in->in_count > 0) {
-                    if (fenceIdx < 0) { rc = kIOReturnAborted; break; }
-                    for (uint32_t i = 0; i < in->out_count; i++) { Syncobj *o = findSync(in->out[i].handle); if (!o || !canAttach(*o, in->out[i].point)) badSync = true; }
+                    for (uint32_t i = 0; i < ibCount; i++) {
+                        if (!(useVm ? (vmSlot > 0 && inMap(chain[i].va, chain[i].dwords * 4ull))
+                                    : inGartBuffer(chain[i].va, chain[i].dwords * 4ull))) { badSync = true; break; }
+                    }
+                    for (uint32_t i = 0; i < in->out_count && !badSync; i++) {
+                        Syncobj *o = findSync(in->out[i].handle);
+                        if (!o || !canAttach(*o, in->out[i].point)) badSync = true;
+                    }
                     if (badSync) break;
                 }
-                IOLockLock(gpuOwner->queueLock);
+                if (!ensureFencePage()) { rc = kIOReturnNoResources; break; }
+
+                uint32_t submitVmid = static_cast<uint32_t>(vmSlot);
+                const bool needMux = gpuOwner->navi33Card && vmSlot > 0;
+                const uint64_t bindStartNs = needMux ? rn_now_ns() : 0;
+                const uint64_t bindTimeoutNs = static_cast<uint64_t>(gpuOwner->hangMs > 0 ? gpuOwner->hangMs : 5000u) * 1000000ull;
+                bool waitedForVmid = false;
+                IOReturn bindRc = kIOReturnSuccess;
+                for (;;) {
+                    IOLockLock(gpuOwner->queueLock);
+                    if (!needMux) break;
+                    const RedNaviProbe::VmBindStatus bs = gpuOwner->navi33VmBindForSubmit(static_cast<uint32_t>(vmSlot), &submitVmid);
+                    if (bs == RedNaviProbe::VmBindStatus::Bound) break;
+                    if (bs == RedNaviProbe::VmBindStatus::Failed) {
+                        IOLockUnlock(gpuOwner->queueLock);
+                        bindRc = kIOReturnNoResources;
+                        break;
+                    }
+                    if (!waitedForVmid) {
+                        gpuOwner->navi33VmWaits++;
+                        waitedForVmid = true;
+                    }
+                    IOLockUnlock(gpuOwner->queueLock);
+                    const IOReturn wr = waitStep(bindStartNs, bindTimeoutNs, nullptr, shareHeld);
+                    if (wr == kIOReturnAborted) { bindRc = kIOReturnAborted; break; }
+                    if (wr == kIOReturnTimeout) {
+                        IOLockLock(gpuOwner->queueLock);
+                        gpuOwner->navi33VmBusyFails++;
+                        {
+                            RNLockGuard g(gpuOwner->boLock);
+                            gpuOwner->publishNavi33Vm();
+                        }
+                        IOLockUnlock(gpuOwner->queueLock);
+                        bindRc = kIOReturnBusy;
+                        break;
+                    }
+                    if (fenceIdx < 0) { bindRc = kIOReturnAborted; break; }
+                    // waitStep released `lock` (and `shareLock`): re-validate maps & out syncobjs before retrying bind.
+                    bool stillValid = true;
+                    for (uint32_t i = 0; i < ibCount; i++) {
+                        if (!(useVm ? (vmSlot > 0 && inMap(chain[i].va, chain[i].dwords * 4ull))
+                                    : inGartBuffer(chain[i].va, chain[i].dwords * 4ull))) {
+                            stillValid = false;
+                            break;
+                        }
+                    }
+                    for (uint32_t i = 0; i < in->out_count && stillValid; i++) {
+                        Syncobj *o = findSync(in->out[i].handle);
+                        if (!o || !canAttach(*o, in->out[i].point)) stillValid = false;
+                    }
+                    if (!stillValid) {
+                        bindRc = kIOReturnBadArgument;
+                        break;
+                    }
+                }
+                if (bindRc != kIOReturnSuccess) { rc = bindRc; break; }
                 uint32_t seq = ((seqSubmitted + 1) & 0x7fffffffu) ? ((seqSubmitted + 1) & 0x7fffffffu) : 1;
                 if (gfx) {
                     const uint32_t next = ((gfxSeqSubmitted + 1) & 0x3fffffffu) ? ((gfxSeqSubmitted + 1) & 0x3fffffffu) : 1;
@@ -5110,22 +5232,22 @@ public:
                 // SMU to disallow GFXOFF at boot, so it does not need this.
                 if (!gpuOwner->navi33Card) rn_gc_safe_mode(&gpuOwner->gpu, 1);
                 int r = vcn ? rn_vcn4_submit_ib(&gpuOwner->gpu, &gpuOwner->vcnRing, chain[0].va, chain[0].dwords,
-                                                gpuOwner->bos[fenceIdx].gpuVa + 16, seq, static_cast<uint32_t>(vmid))
-                            : gfx ? rn_gfx_submit_chain(&gpuOwner->gpu, chain, ibCount, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, static_cast<uint32_t>(vmid), gpuOwner->navi33GfxIrq)
+                                                gpuOwner->bos[fenceIdx].gpuVa + 16, seq, submitVmid)
+                            : gfx ? rn_gfx_submit_chain(&gpuOwner->gpu, chain, ibCount, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, submitVmid, gpuOwner->navi33GfxIrq)
                             : gpuOwner->navi33Card
-                                ? rn_compute_submit_ib(&gpuOwner->gpu, 0, rn_mes::kComputeBlock, rn_mes::kComputeRingBytes, chain[0].va, chain[0].dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, static_cast<uint32_t>(vmid))
-                                : rn_compute_submit_ib(&gpuOwner->gpu, kRNVramMcBase, gpuOwner->computeRingOff, 4096, chain[0].va, chain[0].dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, static_cast<uint32_t>(vmid));
+                                ? rn_compute_submit_ib(&gpuOwner->gpu, 0, rn_mes::kComputeBlock, rn_mes::kComputeRingBytes, chain[0].va, chain[0].dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, submitVmid)
+                                : rn_compute_submit_ib(&gpuOwner->gpu, kRNVramMcBase, gpuOwner->computeRingOff, 4096, chain[0].va, chain[0].dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, submitVmid);
                 if (r == -EAGAIN && !gfx && !vcn && !gpuOwner->navi33Card) {         // the ring stayed full for about 2 s: the queue is not draining, it is stuck
                     uint32_t info[4];
                     const int rr = gpuOwner->resetQueue(info);
                     IOLog("RedNavi: ring full and not draining, queue reset: %d (step %u)\n", rr, info[0]);
-                    if (rr == 0) r = rn_compute_submit_ib(&gpuOwner->gpu, kRNVramMcBase, gpuOwner->computeRingOff, 4096, chain[0].va, chain[0].dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, static_cast<uint32_t>(vmid));
+                    if (rr == 0) r = rn_compute_submit_ib(&gpuOwner->gpu, kRNVramMcBase, gpuOwner->computeRingOff, 4096, chain[0].va, chain[0].dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, submitVmid);
                 }
                 if (r == -EAGAIN && gfx) {
                     uint32_t info[4];
                     const int rr = gpuOwner->resetGfxQueue(info);
                     IOLog("RedNavi: graphics ring full and not draining, queue reset: %d (step %u)\n", rr, info[0]);
-                    if (rr == 0) r = rn_gfx_submit_chain(&gpuOwner->gpu, chain, ibCount, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, static_cast<uint32_t>(vmid), gpuOwner->navi33GfxIrq);
+                    if (rr == 0) r = rn_gfx_submit_chain(&gpuOwner->gpu, chain, ibCount, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, submitVmid, gpuOwner->navi33GfxIrq);
                 }
                 if (r == 0) {
                     if (vcn) vcnSeqSubmitted = seq;
@@ -5148,13 +5270,13 @@ public:
             }
             break;
         case RN_UC_WAIT_SEQ:
-            if (sized(args, sizeof(rn_uc_wait_seq), sizeof(rn_uc_wait_seq_result)) && fenceIdx >= 0) {
+            if (sized(args, sizeof(rn_uc_wait_seq), sizeof(rn_uc_wait_seq_result)) && !controlOnly) {
                 const rn_uc_wait_seq *in = static_cast<const rn_uc_wait_seq *>(args->structureInput);
                 const uint32_t ring = seqRing(in->seq);
                 const uint32_t submitted = ring == 2u ? vcnSeqSubmitted : (ring == 1u ? gfxSeqSubmitted : seqSubmitted);
                 const uint32_t seqMask = ring == 0u ? 0x7fffffffu : 0x3fffffffu;
                 const uint32_t seqHalf = ring == 0u ? 0x40000000u : 0x20000000u;
-                if ((in->seq & seqMask) == 0 || (ring && !submitted) || ((submitted - in->seq) & seqMask) >= seqHalf) break;   // never submitted
+                if (!submitted || (in->seq & seqMask) == 0 || ((submitted - in->seq) & seqMask) >= seqHalf || fenceIdx < 0) break;   // never submitted
                 const uint32_t timeout = in->timeout_ms > 10000 ? 10000 : in->timeout_ms;
                 const uint64_t timeoutNs = static_cast<uint64_t>(timeout) * 1000000ull;
                 const uint64_t startNs = rn_now_ns();
@@ -5341,9 +5463,11 @@ public:
                     if (va < RedNaviProbe::kVmMin || in->size > RedNaviProbe::kVmEnd - va) break;
                     if (in->offset > gpuOwner->bos[idx].size || in->size > gpuOwner->bos[idx].size - in->offset) break;
                     bool clash = false;
+                    bool hasMapped = false;
                     uint32_t slot = kMaxMaps;
                     for (uint32_t i = 0; i < kMaxMaps; i++) {
                         if (!maps[i].used) { if (slot == kMaxMaps) slot = i; continue; }
+                        if (!maps[i].prt) hasMapped = true;
                         if (va < maps[i].va + maps[i].size && maps[i].va < va + in->size) clash = true;
                     }
                     if (clash) break;
@@ -5355,8 +5479,11 @@ public:
                     // card does not have and would invalidate from the CPU,
                     // which takes the translation unit of the hub and never
                     // gives it back (0.0.59).
-                    if (gpuOwner->navi33Card && vmid <= 0) { rc = kIOReturnUnsupported; break; }
-                    if (!gpuOwner->vmMap(vmid, idx, static_cast<uint32_t>(in->offset / 4096), va / 4096, static_cast<uint32_t>(in->size / 4096))) { rc = kIOReturnNoResources; break; }
+                    if (!vmCapable()) { rc = kIOReturnUnsupported; break; }
+                    if (gpuOwner->navi33Card && !ensureVm()) { rc = kIOReturnNoResources; break; }
+                    if (vmSlot <= 0) { rc = kIOReturnUnsupported; break; }
+                    const bool reserveBypass = !hasMapped && in->size <= (2ull << 20);
+                    if (!gpuOwner->vmMap(vmSlot, idx, static_cast<uint32_t>(in->offset / 4096), va / 4096, static_cast<uint32_t>(in->size / 4096), reserveBypass)) { rc = kIOReturnNoResources; break; }
                     maps[slot] = {va, in->size, in->handle, true, false};
                     rc = kIOReturnSuccess;
                 } else {
@@ -5372,7 +5499,8 @@ public:
                     uint64_t va = 0;
                     if (!comboOk || in->size == 0 || ((in->va | in->offset | in->size) & 4095) || (in->size >> 12) > 0xffffffffull || !canonical(in->va, in->size, &va)) break;
                     if (va < RedNaviProbe::kVmMin || in->size > RedNaviProbe::kVmEnd - va) break;
-                    if (!gpuOwner->navi33PrtEnabled || !gpuOwner->navi33Card || vmid <= 0) { rc = kIOReturnUnsupported; break; }
+                    if (!gpuOwner->navi33PrtEnabled || !gpuOwner->navi33Card || !vmCapable()) { rc = kIOReturnUnsupported; break; }
+                    if (!isClear && !ensureVm()) { rc = kIOReturnNoResources; break; }
                     if (wantPrt || isClear) {
                         if (in->handle != 0 || in->offset != 0) break;
                     } else {
@@ -5396,7 +5524,7 @@ public:
                             const rn_va::Cut c = rn_va::cut({maps[i].va, maps[i].size}, R);
                             if (!c.overlaps) continue;
                             const int boIdx = boOf(maps[i].handle);
-                            gpuOwner->vmUnmap(vmid, c.overlap.va / 4096, static_cast<uint32_t>(c.overlap.size / 4096), boIdx);
+                            if (vmSlot > 0) gpuOwner->vmUnmap(vmSlot, c.overlap.va / 4096, static_cast<uint32_t>(c.overlap.size / 4096), boIdx);
                             if (!c.head && !c.tail) { maps[i].used = false; continue; }
                             uint32_t slot = kMaxMaps;
                             if (c.head && c.tail) {
@@ -5409,22 +5537,25 @@ public:
                     }
                     if (!isClear) {
                         bool clash = false;
+                        bool hasMapped = false;
                         uint32_t slot = kMaxMaps;
                         for (uint32_t i = 0; i < kMaxMaps; i++) {
                             if (!maps[i].used) { if (slot == kMaxMaps) slot = i; continue; }
+                            if (!maps[i].prt) hasMapped = true;
                             // REPLACE removed whatever overlapped; only a plain PRT mapping can still clash.
                             if (!wantReplace && va < maps[i].va + maps[i].size && maps[i].va < va + in->size) clash = true;
                         }
                         if (clash) break;
                         if (slot == kMaxMaps) { rc = kIOReturnNoResources; break; }
                         if (wantPrt) {
-                            if (!gpuOwner->navi33VmMapPrt(static_cast<uint32_t>(vmid), va / 4096, static_cast<uint32_t>(in->size / 4096))) {
+                            if (!gpuOwner->navi33VmMapPrt(static_cast<uint32_t>(vmSlot), va / 4096, static_cast<uint32_t>(in->size / 4096))) {
                                 rc = kIOReturnNoResources;
                                 break;
                             }
                             maps[slot] = {va, in->size, 0, true, true};
                         } else {
-                            if (!gpuOwner->vmMap(vmid, idx, static_cast<uint32_t>(in->offset / 4096), va / 4096, static_cast<uint32_t>(in->size / 4096))) {
+                            const bool reserveBypass = !hasMapped && in->size <= (2ull << 20);
+                            if (!gpuOwner->vmMap(vmSlot, idx, static_cast<uint32_t>(in->offset / 4096), va / 4096, static_cast<uint32_t>(in->size / 4096), reserveBypass)) {
                                 rc = kIOReturnNoResources;
                                 break;
                             }
@@ -5565,8 +5696,8 @@ public:
                 rn_uc_caps *o = static_cast<rn_uc_caps *>(args->structureOutput);
                 memset(o, 0, sizeof(*o));
                 if (gpuOwner->gpuClockEnabled && gpuOwner->navi33Card && gpuOwner->gpu.reg_offset[RN_SMUIO_HWIP][0][1]) o->caps |= RN_CAP_GPU_CLOCK;
-                // PRT is reported only to a connection with a VMID of its own: the VA_MAP flags are refused for vmid <= 0.
-                if (gpuOwner->navi33PrtEnabled && gpuOwner->navi33Card && gpuOwner->navi33VmEnabled && vmid > 0) o->caps |= RN_CAP_PRT;
+                // PRT is reported to any non-control connection when Navi 33 VM & PRT are active.
+                if (gpuOwner->navi33PrtEnabled && gpuOwner->navi33Card && vmCapable()) o->caps |= RN_CAP_PRT;
                 if (gpuOwner->shareEnabled) o->caps |= RN_CAP_SHARE;
                 rc = kIOReturnSuccess;
             }
@@ -5613,7 +5744,7 @@ public:
             break;
         case RN_UC_SYNCOBJ_EXPORT:
             if (sized(args, sizeof(rn_uc_syncobj_destroy), sizeof(rn_uc_share_token))) {
-                if (!gpuOwner->shareEnabled || vmid <= 0) { rc = kIOReturnUnsupported; break; }
+                if (!gpuOwner->shareEnabled || controlOnly) { rc = kIOReturnUnsupported; break; }
                 const uint32_t h = static_cast<const rn_uc_syncobj_destroy *>(args->structureInput)->handle;
                 if (h == 0 || h > kMaxSync || !sync[h - 1].used) break;
                 rn_share::Token tok {};
@@ -5627,7 +5758,7 @@ public:
             break;
         case RN_UC_SYNCOBJ_IMPORT:
             if (sized(args, sizeof(rn_uc_share_token), sizeof(rn_uc_syncobj_create_result))) {
-                if (!gpuOwner->shareEnabled || vmid <= 0) { rc = kIOReturnUnsupported; break; }
+                if (!gpuOwner->shareEnabled || controlOnly) { rc = kIOReturnUnsupported; break; }
                 const auto &in = *static_cast<const rn_uc_share_token *>(args->structureInput);
                 const rn_share::Token tok {in.lo, in.hi};
                 uint32_t h = 0;
@@ -5641,10 +5772,9 @@ public:
             break;
         case RN_UC_SYNCOBJ_EXPORT_FENCE:
             if (sized(args, sizeof(rn_uc_syncobj_fence_export), sizeof(rn_uc_fence_ref))) {
-                // The fence of another connection's sync-file: the work it would wait on, as (owner, seq). Only a connection
-                // with a VMID of its own may export one: the fence it describes is found through vmClient, which only such
-                // connections are registered in.
-                if (!gpuOwner->shareEnabled || vmid <= 0) { rc = kIOReturnUnsupported; break; }
+                // The fence of another connection's sync-file: the work it would wait on, as (owner, seq). Only a non-control
+                // connection (registered in clients[]) may export one.
+                if (!gpuOwner->shareEnabled || controlOnly) { rc = kIOReturnUnsupported; break; }
                 const auto &in = *static_cast<const rn_uc_syncobj_fence_export *>(args->structureInput);
                 if (in.flags != 0) break;
                 Syncobj *s = findSync(in.handle);
@@ -5713,7 +5843,7 @@ public:
             break;
         }
         case RN_UC_QUEUE_RESET:
-            if ((sized(args, 0, sizeof(rn_uc_reset_result)) || sized(args, sizeof(uint32_t), sizeof(rn_uc_reset_result))) && fenceIdx >= 0) {
+            if ((sized(args, 0, sizeof(rn_uc_reset_result)) || sized(args, sizeof(uint32_t), sizeof(rn_uc_reset_result))) && !controlOnly) {
                 const bool gfx = args->structureInputSize != 0 && *static_cast<const uint32_t *>(args->structureInput) == 1;   // the optional input names the queue: 1 graphics, otherwise compute
                 if (gfx && !gpuOwner->gfxQueueOk) break;
                 rn_uc_reset_result *o = static_cast<rn_uc_reset_result *>(args->structureOutput);
@@ -5732,7 +5862,7 @@ public:
                         gpuOwner->navi33QueueResets++;
                         // the work that was queued did not run
                         const rn_queue_hang::LostRange r = rn_queue_hang::lostRange(
-                            fenceWord(0), seqSubmitted, false);
+                            fenceIdx >= 0 ? fenceWord(0) : 0u, seqSubmitted, false);
                         markWorkLost(r, 0);
                         gpuOwner->navi33QueueLost += rn_queue_hang::countLost(r);
                     }
@@ -5883,17 +6013,22 @@ void RedNaviProbe::notifyFenceClients(uint32_t seq, uint32_t eops) {
 // The queue is shared by every connection, so a reset drops everybody's work. Each connection's numbers from the last fence value it saw to the last it
 // submitted are lost; the fence then jumps to the last submitted number so that no wait is left hanging (the work that finished before keeps its result).
 int RedNaviProbe::resetQueue(uint32_t info[4]) {
-    uint32_t before[8];
-    for (int v = 1; v <= 7; v++) before[v] = vmClient[v] ? vmClient[v]->fenceNow() : 0;
+    uint32_t before[kMaxClients] {};
+    for (uint32_t i = 0; i < kMaxClients; i++) {
+        IOAccelRedNaviClient *c = clients[i];
+        before[i] = (c && c->fenceIdx >= 0) ? c->fenceNow() : 0;
+    }
     const int rr = rn_compute_queue_reset(&gpu, info);
     queueResets++;
     if (rr != 0) return rr;
-    for (int v = 1; v <= 7; v++) {
-        IOAccelRedNaviClient *c = vmClient[v];
+    for (uint32_t i = 0; i < kMaxClients; i++) {
+        IOAccelRedNaviClient *c = clients[i];
         if (!c) continue;
-        c->lostFrom = before[v] + 1;
+        c->lostFrom = before[i] + 1;
         c->lostTo = c->seqSubmitted;
-        *reinterpret_cast<volatile uint32_t *>(bos[c->fenceIdx].md->getBytesNoCopy()) = c->seqSubmitted;
+        if (c->fenceIdx >= 0 && bos[c->fenceIdx].md) {
+            *reinterpret_cast<volatile uint32_t *>(bos[c->fenceIdx].md->getBytesNoCopy()) = c->seqSubmitted;
+        }
     }
     uint32_t eopSeq = 0, eopTotal = 0;
     if (navi33IrqLock) {
@@ -5910,17 +6045,22 @@ int RedNaviProbe::resetQueue(uint32_t info[4]) {
 
 // The graphics queue's reset: same bookkeeping, with the fence in dword 2 and sequence numbers that carry bit 31.
 int RedNaviProbe::resetGfxQueue(uint32_t info[4]) {
-    uint32_t before[8];
-    for (int v = 1; v <= 7; v++) before[v] = vmClient[v] ? vmClient[v]->fenceWord(1) : 0;
+    uint32_t before[kMaxClients] {};
+    for (uint32_t i = 0; i < kMaxClients; i++) {
+        IOAccelRedNaviClient *c = clients[i];
+        before[i] = (c && c->fenceIdx >= 0) ? c->fenceWord(1) : 0;
+    }
     const int rr = rn_gfx_queue_reset(&gpu, info);
     gfxQueueResets++;
     if (rr != 0) return rr;
-    for (int v = 1; v <= 7; v++) {
-        IOAccelRedNaviClient *c = vmClient[v];
+    for (uint32_t i = 0; i < kMaxClients; i++) {
+        IOAccelRedNaviClient *c = clients[i];
         if (!c) continue;
-        c->gfxLostFrom = (before[v] + 1) | 0x80000000u;
+        c->gfxLostFrom = (before[i] + 1) | 0x80000000u;
         c->gfxLostTo = c->gfxSeqSubmitted;
-        *reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(bos[c->fenceIdx].md->getBytesNoCopy()) + 8) = c->gfxSeqSubmitted;
+        if (c->fenceIdx >= 0 && bos[c->fenceIdx].md) {
+            *reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(bos[c->fenceIdx].md->getBytesNoCopy()) + 8) = c->gfxSeqSubmitted;
+        }
     }
     uint32_t eopSeq = 0, eopTotal = 0;
     if (navi33IrqLock) {
@@ -6127,12 +6267,12 @@ void RedNaviProbe::vmFree(int vmid) {
     vmidUsed &= ~(1u << vmid);
 }
 
-bool RedNaviProbe::vmMap(int vmid, int boIdx, uint32_t boPage, uint64_t vaPage, uint32_t pages) {
+bool RedNaviProbe::vmMap(int vmid, int boIdx, uint32_t boPage, uint64_t vaPage, uint32_t pages, bool reserveBypass) {
     // The Navi 33 has a tree of its own, written through the memory hub and
     // invalidated through the firmware. The path below belongs to the other
     // card: its tables are at an address this card does not have, and its
     // invalidation goes through the CPU, which wedges the hub here (0.0.59).
-    if (navi33Card) return navi33VmMap(static_cast<uint32_t>(vmid), boIdx, boPage, vaPage, pages);
+    if (navi33Card) return navi33VmMap(static_cast<uint32_t>(vmid), boIdx, boPage, vaPage, pages, reserveBypass);
     RNLockGuard g(boLock);
     const uint64_t *bus = bos[boIdx].bus;
     const bool vram = bos[boIdx].dom != 0;                 // a VRAM buffer is contiguous: page i is at kRNVramMcBase + vramOff + i * 4096
@@ -6173,14 +6313,14 @@ void RedNaviProbe::vmUnmap(int vmid, uint64_t vaPage, uint32_t pages, int boIdx)
 }
 // ---------------------------------------------------------------------------------------------------------------------------------------------- the VM of the Navi 33
 
-// A page of the pool of table pages of a VMID, zeroed: the VRAM keeps its
+// A page of the pool of table pages of a VM slot, zeroed: the VRAM keeps its
 // contents over a warm reboot. The pages are written through the index and
 // data registers of the memory hub, the path the IP discovery table is read
 // through at every boot and the path the SDMA test writes through.
-uint64_t RedNaviProbe::navi33VmPageAlloc(uint32_t vmid, uint32_t *pageIndex) {
-    if (vmid < rn_navi33::vm::kFirstVmid || vmid > rn_navi33::vm::kLastVmid) return 0;
+uint64_t RedNaviProbe::navi33VmPageAlloc(uint32_t slot, uint32_t *pageIndex, uint32_t reservePages) {
+    if (slot < rn_navi33::vm::kFirstSlot || slot > rn_navi33::vm::kMaxVms) return 0;
     uint32_t page = 0;
-    if (!navi33VmPoolPages.alloc(vmid, &page)) return 0;   // the pool is empty
+    if (!navi33VmPoolPages.alloc(slot, &page, reservePages)) return 0;   // the pool is empty or reserved
     if (pageIndex) *pageIndex = page;
     const uint64_t off = navi33VmPool + static_cast<uint64_t>(page) * 4096ull;
     for (uint32_t o = 0; o < 4096; o += 4) rn_vram_wr32(&gpu, off + o, 0);
@@ -6188,49 +6328,46 @@ uint64_t RedNaviProbe::navi33VmPageAlloc(uint32_t vmid, uint32_t *pageIndex) {
 }
 
 // The page table that holds the entry of the page `vaPage`, walking PDB2,
-// PDB1 and PDB0 from the root of the VMID; with `create` the missing
-// directories and the table are taken from the pool of the VMID. A directory
+// PDB1 and PDB0 from the root of the VM slot; with `create` the missing
+// directories and the table are taken from the pool of the VM slot. A directory
 // entry is the offset of the next table with the valid bit, the way Linux
 // writes it (amdgpu_vm_pde_update).
-bool RedNaviProbe::navi33VmPtb(uint32_t vmid, uint64_t vaPage, bool create, uint64_t *ptbOff, uint64_t *parentSlot) {
-    if (!ptbOff || vmid < rn_navi33::vm::kFirstVmid || vmid > rn_navi33::vm::kLastVmid) return false;
-    uint64_t table = navi33VmRoot[vmid];
+bool RedNaviProbe::navi33VmPtb(uint32_t slot, uint64_t vaPage, bool create, uint64_t *ptbOff, uint64_t *parentSlot, uint32_t reservePages) {
+    if (!ptbOff || slot < rn_navi33::vm::kFirstSlot || slot > rn_navi33::vm::kMaxVms) return false;
+    uint64_t table = navi33VmMux.root(slot);
     if (!table) return false;
     for (int shift = 27; shift >= 9; shift -= 9) {
-        const uint64_t slot = table + ((vaPage >> shift) & 0x1ff) * 8;
-        uint64_t entry = rnRd64(&gpu, slot);
+        const uint64_t slotOff = table + ((vaPage >> shift) & 0x1ff) * 8;
+        uint64_t entry = rnRd64(&gpu, slotOff);
         if (!(entry & 1)) {
             if (!create) return false;
             uint32_t pageIndex = 0;
-            const uint64_t next = navi33VmPageAlloc(vmid, &pageIndex);
+            const uint64_t next = navi33VmPageAlloc(slot, &pageIndex, reservePages);
             if (!next) {
                 navi33VmMapPoolExhausted++;
                 return false;
             }
             entry = rn_navi33::vm::directoryEntry(next);
-            rn_vram_wr32(&gpu, slot, lower_32_bits(entry));
-            rn_vram_wr32(&gpu, slot + 4, upper_32_bits(entry));
+            rn_vram_wr32(&gpu, slotOff, lower_32_bits(entry));
+            rn_vram_wr32(&gpu, slotOff + 4, upper_32_bits(entry));
             // The table is remembered: a mapping that fails gives it back
             // (checkpoint 0.0.100).
-            navi33VmTaken[navi33VmTakenCount++] = {slot, pageIndex};
+            navi33VmTaken[navi33VmTakenCount++] = {slotOff, pageIndex};
         }
-        if (shift == 9 && parentSlot) *parentSlot = slot;
+        if (shift == 9 && parentSlot) *parentSlot = slotOff;
         table = entry & 0x0000FFFFFFFFF000ull;
     }
     *ptbOff = table;
     return true;
 }
 
-// The VM of a connection on the Navi 33: a VMID of its own and a page table
-// tree of its own. The root of the tree is a page of the pool of the VMID,
-// which is a range of VRAM the ledger owns; the directories and the page
-// tables below it are taken from the same pool when a mapping needs them,
-// and the context of the VMID is pointed at the root. The invalidation goes
-// through the GFX firmware: a request written by the CPU takes the
-// translation unit of the hub and never gives it back (0.0.59).
-bool RedNaviProbe::navi33VmTake(uint32_t *outVmid) {
-    if (!outVmid) return false;
-    *outVmid = 0;
+// Lazy virtual VM creation on Navi 33: allocates a virtual VM slot (1..64)
+// and its PDB2 root page in VRAM without binding any hardware VMID yet.
+// Hardware VMID assignment happens dynamically on first RN_UC_SUBMIT via
+// navi33VmBindForSubmit().
+bool RedNaviProbe::navi33VmCreate(uint32_t *outSlot) {
+    if (!outSlot) return false;
+    *outSlot = 0;
     RNLockGuard g(boLock);
     // The gate is the native path of this card, not gpuLive: that flag
     // belongs to the other card and is never set here (the SDMA test of
@@ -6240,55 +6377,132 @@ bool RedNaviProbe::navi33VmTake(uint32_t *outVmid) {
         publishNavi33Vm();
         return false;
     }
-    for (uint32_t v = rn_navi33::vm::kFirstVmid; v <= rn_navi33::vm::kLastVmid; v++) {
-        if (!navi33VmLease.take(v)) continue;
-        const uint64_t root = navi33VmPageAlloc(v);
-        if (!root) { navi33VmLease.give(v); navi33VmFail = 2; publishNavi33Vm(); return false; }   // the pool of the VMID is empty
-        navi33VmRoot[v] = root;
-        static struct rn_navi33_vm_invalidate_result inv;   // static: the kernel stack is 16 KB
-        if (rn_navi33_vm_bind(&gpu, v, root, &inv) != 0) {
-            navi33VmRoot[v] = 0;
-            navi33VmLease.give(v);
-            navi33VmFail = 3;   // the firmware did not acknowledge the invalidation
-            publishNavi33Vm();
-            return false;
-        }
-        navi33VmLastVmid = v;
-        navi33VmLastRoot = root;
-        navi33VmAckOk = inv.ackOk;
+    const uint32_t slot = navi33VmMux.allocSlot();
+    if (!slot) {
+        navi33VmFail = 4;   // all virtual VM slots are in use
         publishNavi33Vm();
-        *outVmid = v;
-        return true;
+        return false;
     }
-    return false;
+    const uint64_t root = navi33VmPageAlloc(slot, nullptr, 0);
+    if (!root) {
+        navi33VmMux.releaseSlot(slot);
+        navi33VmFail = 2;   // the pool of the VM is empty
+        publishNavi33Vm();
+        return false;
+    }
+    navi33VmMux.setRoot(slot, root);
+    navi33VmLastSlot = slot;
+    navi33VmLastRoot = root;
+    navi33VmFail = 0;
+    publishNavi33Vm();
+    *outSlot = slot;
+    return true;
 }
 
-// The VMID goes back and the tree with it: the next connection that takes the
-// VMID builds one of its own. The context is pointed at nothing before that,
-// so the GPU cannot walk a tree that is not there any more.
-void RedNaviProbe::navi33VmGive(uint32_t vmid) {
+// Releases a virtual VM slot, unbinding its hardware VMID if currently bound,
+// clearing GFX/MMHUB TLBs, and returning all table pages to the shared pool.
+void RedNaviProbe::navi33VmGive(uint32_t slot) {
     RNLockGuard g(boLock);
-    if (vmid < rn_navi33::vm::kFirstVmid || vmid > rn_navi33::vm::kLastVmid) return;
-    if (navi33VmRoot[vmid] && navi33NativeReady) {
+    if (slot < rn_navi33::vm::kFirstSlot || slot > rn_navi33::vm::kMaxVms || !navi33VmMux.slotActive(slot)) return;
+    const uint32_t boundVmid = navi33VmMux.hwVmid(slot);
+    const uint64_t root = navi33VmMux.root(slot);
+    if (boundVmid >= rn_navi33::vm::kFirstVmid && boundVmid <= rn_navi33::vm::kLastVmid && root && navi33NativeReady) {
         static struct rn_navi33_vm_invalidate_result inv;   // static: the kernel stack is 16 KB
-        rn_navi33_vm_bind(&gpu, vmid, 0, &inv);
+        const int br = rn_navi33_vm_bind(&gpu, boundVmid, 0, &inv);
+        u32 mmhub[15] = {0};
+        rn_mmhub_vm_state(&gpu, boundVmid, mmhub);
+        rn_gfx_invalidate_vmid_ctx(boundVmid);
+        if (br != 0 || inv.ackOk == 0 || mmhub[10] == 0) navi33VmMux.taintHwVmid(boundVmid);
     }
-    navi33VmRoot[vmid] = 0;
+    navi33VmMux.releaseSlot(slot);
     navi33VmTakenCount = 0;             // the tree of the connection goes with it
-    navi33VmMapped.clear(vmid);         // the connection has nothing mapped any more
-    navi33VmPoolPages.release(vmid);   // the tables of the connection go back to the pool
-    navi33VmLease.give(vmid);
-    // The VMID is back in the pool and the tree is gone: the telemetry
-    // says so (checkpoint 0.0.91).
+    navi33VmMapped.clear(slot);         // the connection has nothing mapped any more
+    navi33VmPoolPages.release(slot);    // the tables of the connection go back to the pool
     publishNavi33Vm();
 }
 
-// The entries of the pages of a buffer in the tree of a VMID. A page of host
+bool RedNaviProbe::registerClientLocked(IOAccelRedNaviClient *c, int *outIdx) {
+    if (!c || !outIdx) return false;
+    for (uint32_t i = 0; i < kMaxClients; i++) {
+        if (clients[i]) continue;
+        clients[i] = c;
+        activeClients++;
+        *outIdx = static_cast<int>(i);
+        return true;
+    }
+    *outIdx = -1;
+    return false;
+}
+
+void RedNaviProbe::unregisterClientLocked(IOAccelRedNaviClient *c, int idx) {
+    if (idx >= 0 && idx < static_cast<int>(kMaxClients) && clients[idx] == c) {
+        clients[idx] = nullptr;
+        if (activeClients > 0) activeClients--;
+    }
+}
+
+uint32_t RedNaviProbe::navi33VmCurrentHwVmid(uint32_t slot) {
+    RNLockGuard g(boLock);
+    return navi33VmMux.hwVmid(slot);
+}
+
+// Ensures virtual VM `slot` holds a bound hardware VMID (1..7) before queue
+// submission. Caller holds queueLock; boLock is taken inside (queueLock -> boLock).
+RedNaviProbe::VmBindStatus RedNaviProbe::navi33VmBindForSubmit(uint32_t slot, uint32_t *outHwVmid) {
+    if (!outHwVmid) return VmBindStatus::Failed;
+    *outHwVmid = 0;
+    RNLockGuard g(boLock);
+    if (!navi33Card || !navi33VmEnabled || !navi33VmReady || !navi33NativeReady ||
+        !navi33VmMux.slotActive(slot) || !navi33VmMux.root(slot)) {
+        navi33VmFail = 1;
+        return VmBindStatus::Failed;
+    }
+    const rn_navi33::vm::MuxBindPlan plan = navi33VmMux.planBind(slot, [this](uint32_t ownerSlot) {
+        if (ownerSlot < rn_navi33::vm::kFirstSlot || ownerSlot > rn_navi33::vm::kMaxVms) return true;
+        IOAccelRedNaviClient *c = vmSlotClient[ownerSlot];
+        return !c || c->gpuIdleLocked();
+    });
+    if (plan.status == rn_navi33::vm::MuxPlanStatus::AlreadyBound) {
+        navi33VmMux.commitBind(slot, plan.hwVmid);
+        *outHwVmid = plan.hwVmid;
+        return VmBindStatus::Bound;
+    }
+    if (plan.status == rn_navi33::vm::MuxPlanStatus::AllBusy) return VmBindStatus::Busy;
+    if (plan.status == rn_navi33::vm::MuxPlanStatus::Invalid ||
+        plan.status == rn_navi33::vm::MuxPlanStatus::NoHwVmid) {
+        navi33VmFail = 3;
+        return VmBindStatus::Failed;
+    }
+    const uint64_t root = navi33VmMux.root(slot);
+    static struct rn_navi33_vm_invalidate_result inv;   // static: the kernel stack is 16 KB
+    const int br = rn_navi33_vm_bind(&gpu, plan.hwVmid, root, &inv);
+    u32 mmhub[15] = {0};
+    rn_mmhub_vm_state(&gpu, plan.hwVmid, mmhub);
+    rn_gfx_invalidate_vmid_ctx(plan.hwVmid);
+    if (br != 0 || inv.ackOk == 0 || mmhub[10] == 0) {
+        navi33VmMux.taintHwVmid(plan.hwVmid);
+        navi33VmAckOk = inv.ackOk;
+        navi33VmFail = 3;
+        publishNavi33Vm();
+        return VmBindStatus::Failed;
+    }
+    if (!navi33VmMux.commitBind(slot, plan.hwVmid)) return VmBindStatus::Failed;
+    navi33VmLastSlot = slot;
+    navi33VmLastRoot = root;
+    navi33VmAckOk = inv.ackOk;
+    navi33VmFail = 0;
+    publishNavi33Vm();
+    *outHwVmid = plan.hwVmid;
+    return VmBindStatus::Bound;
+}
+
+// The entries of the pages of a buffer in the tree of a VM slot. A page of host
 // memory is a system entry with the bus address of the page, the same form
 // the GART window of the card uses.
-bool RedNaviProbe::navi33VmMap(uint32_t vmid, int boIdx, uint32_t boPage, uint64_t vaPage, uint32_t pages) {
+bool RedNaviProbe::navi33VmMap(uint32_t slot, int boIdx, uint32_t boPage, uint64_t vaPage, uint32_t pages, bool reserveBypass) {
     RNLockGuard g(boLock);
-    if (vmid < rn_navi33::vm::kFirstVmid || vmid > rn_navi33::vm::kLastVmid) return false;
+    if (slot < rn_navi33::vm::kFirstSlot || slot > rn_navi33::vm::kMaxVms ||
+        !navi33VmMux.slotActive(slot) || !navi33VmMux.root(slot)) return false;
     if (boIdx < 0 || boIdx >= static_cast<int>(kBoCap)) return false;
     RNBo &b = bos[boIdx];
     if (b.quarantined) return false;
@@ -6301,12 +6515,13 @@ bool RedNaviProbe::navi33VmMap(uint32_t vmid, int boIdx, uint32_t boPage, uint64
     // The tables that this mapping takes are remembered, so that a
     // failure can give them back (checkpoint 0.0.100).
     navi33VmTakenCount = 0;
+    const uint32_t reservePages = reserveBypass ? 0u : rn_navi33::vm::kMapReservePages;
     constexpr uint32_t leafEntries = rn_navi33::vm::kLeafEntries;
     uint32_t done = 0;
     while (done < pages) {
         const uint64_t address = vaPage + done;
         uint64_t ptb = 0;
-        if (!navi33VmPtb(vmid, address, true, &ptb)) break;
+        if (!navi33VmPtb(slot, address, true, &ptb, nullptr, reservePages)) break;
         const uint32_t first = address & (leafEntries - 1);
         const uint32_t count = rn_navi33::vm::leafRun(first, pages - done);
         for (uint32_t j = 0; j < count; j++) {
@@ -6318,46 +6533,54 @@ bool RedNaviProbe::navi33VmMap(uint32_t vmid, int boIdx, uint32_t boPage, uint64
         navi33VmPoolPages.addLeafEntries(static_cast<uint32_t>((ptb - navi33VmPool) / 4096ull), count);
         done += count;
     }
-    // The TLBs of the VMID have to forget what they held. When opt-in
-    // rednavi_navi33_lazy_vm_inv=1 is set and no new page-table directory or
-    // leaf table was allocated (pure invalid->valid leaf PTE fills into an
-    // existing PTB), skip the MES invalidation.
+    // If this virtual VM is currently bound to a hardware VMID, invalidate its
+    // TLBs (unless opt-in rednavi_navi33_lazy_vm_inv=1 filled only new leaves).
+    // When unbound (hwVmid == 0), no TLBs hold stale translations for it yet;
+    // navi33VmBindForSubmit will bind and flush before any GPU submission.
     static struct rn_navi33_vm_invalidate_result inv;   // static: the kernel stack is 16 KB
-    const bool needInv = !(navi33LazyVmInv && navi33VmTakenCount == 0);
-    const bool bound = done == pages && (b.imported ? navi33VmInvalidate(vmid) :
-        (!needInv || rn_navi33_vm_bind(&gpu, vmid, navi33VmRoot[vmid], &inv) == 0));
-    if (!bound) {
+    const uint32_t hwVmid = navi33VmMux.hwVmid(slot);
+    const uint64_t root = navi33VmMux.root(slot);
+    const bool needInv = hwVmid != 0 && !(navi33LazyVmInv && navi33VmTakenCount == 0);
+    bool invOk = done == pages;
+    if (invOk && hwVmid != 0) {
+        if (b.imported) invOk = navi33VmInvalidate(hwVmid, root);
+        else if (needInv) invOk = rn_navi33_vm_bind(&gpu, hwVmid, root, &inv) == 0;
+    }
+    if (!invOk) {
         // Remove the partial mapping before reusing any of its tables.
-        navi33VmClearEntries(vmid, vaPage, done);
+        navi33VmClearEntries(slot, vaPage, done);
         navi33VmMapRollbacks++;
         navi33VmMapRollbackPages += done;
-        const bool acked = navi33VmRetireTables(vmid, navi33VmMapRollbackTables, navi33VmMapRollbackTablesHeld);
+        const bool acked = navi33VmRetireTables(slot, hwVmid, navi33VmMapRollbackTables, navi33VmMapRollbackTablesHeld);
         if (!acked && b.imported) b.quarantined = true;
     } else {
         navi33VmTakenCount = 0;
-        navi33VmMapped.add(vmid, pages);
+        navi33VmMapped.add(slot, pages);
+        navi33VmLastSlot = slot;
+        navi33VmLastRoot = root;
     }
     // Avoid rebuilding two IORegistry dictionaries + 15 MMHUB register reads
     // under boLock on every routine map; always publish on rollback/error or
     // when rednavi_vm_publish_maps=1 is set.
-    if (!bound || vmPublishMaps) publishNavi33Vm();
-    return bound;
+    if (!invOk || vmPublishMaps) publishNavi33Vm();
+    return invOk;
 }
 
 // A range of a connection's address space that is deliberately unbacked (RN_VA_MAP_PRT, rednavi_navi33_prt=1): every leaf entry is the PRT
 // PTE, which the GPU reads as zero and drops writes to. The same walk, leaf-entry accounting and taken-table rollback as navi33VmMap, but
-// there is no buffer whose pages could be rolled back into quarantine — only the entries and the tables they took. The invalidation is
-// always the bind of the non-imported branch, never the lazy skip.
-bool RedNaviProbe::navi33VmMapPrt(uint32_t vmid, uint64_t vaPage, uint32_t pages) {
+// there is no buffer whose pages could be rolled back into quarantine — only the entries and the tables they took.
+bool RedNaviProbe::navi33VmMapPrt(uint32_t slot, uint64_t vaPage, uint32_t pages) {
     RNLockGuard g(boLock);
-    if (vmid < rn_navi33::vm::kFirstVmid || vmid > rn_navi33::vm::kLastVmid || !pages) return false;
+    if (slot < rn_navi33::vm::kFirstSlot || slot > rn_navi33::vm::kMaxVms ||
+        !navi33VmMux.slotActive(slot) || !navi33VmMux.root(slot) || !pages) return false;
     navi33VmTakenCount = 0;
+    const uint32_t reservePages = navi33VmMapped.get(slot) == 0 ? 0u : rn_navi33::vm::kMapReservePages;
     constexpr uint32_t leafEntries = rn_navi33::vm::kLeafEntries;
     uint32_t done = 0;
     while (done < pages) {
         const uint64_t address = vaPage + done;
         uint64_t ptb = 0;
-        if (!navi33VmPtb(vmid, address, true, &ptb)) break;
+        if (!navi33VmPtb(slot, address, true, &ptb, nullptr, reservePages)) break;
         const uint32_t first = address & (leafEntries - 1);
         const uint32_t count = rn_navi33::vm::leafRun(first, pages - done);
         for (uint32_t j = 0; j < count; j++) rn_vm_write_pte(&gpu, ptb, first + j, rn_prt_pte());
@@ -6365,46 +6588,52 @@ bool RedNaviProbe::navi33VmMapPrt(uint32_t vmid, uint64_t vaPage, uint32_t pages
         done += count;
     }
     static struct rn_navi33_vm_invalidate_result inv;   // static: the kernel stack is 16 KB
-    const bool bound = done == pages && rn_navi33_vm_bind(&gpu, vmid, navi33VmRoot[vmid], &inv) == 0;
+    const uint32_t hwVmid = navi33VmMux.hwVmid(slot);
+    const uint64_t root = navi33VmMux.root(slot);
+    const bool bound = done == pages && (hwVmid == 0 || rn_navi33_vm_bind(&gpu, hwVmid, root, &inv) == 0);
     if (!bound) {
-        navi33VmClearEntries(vmid, vaPage, done);
+        navi33VmClearEntries(slot, vaPage, done);
         navi33VmMapRollbacks++;
         navi33VmMapRollbackPages += done;
-        navi33VmRetireTables(vmid, navi33VmMapRollbackTables, navi33VmMapRollbackTablesHeld);
+        navi33VmRetireTables(slot, hwVmid, navi33VmMapRollbackTables, navi33VmMapRollbackTablesHeld);
     } else {
         navi33VmTakenCount = 0;
-        navi33VmMapped.add(vmid, pages);
+        navi33VmMapped.add(slot, pages);
+        navi33VmLastSlot = slot;
+        navi33VmLastRoot = root;
     }
     if (!bound || vmPublishMaps) publishNavi33Vm();
     return bound;
 }
 
-void RedNaviProbe::navi33VmUnmap(uint32_t vmid, uint64_t vaPage, uint32_t pages, int boIdx) {
+void RedNaviProbe::navi33VmUnmap(uint32_t slot, uint64_t vaPage, uint32_t pages, int boIdx) {
     RNLockGuard g(boLock);
+    if (slot < rn_navi33::vm::kFirstSlot || slot > rn_navi33::vm::kMaxVms || !navi33VmMux.slotActive(slot)) return;
     navi33VmTakenCount = 0;
-    navi33VmClearEntries(vmid, vaPage, pages, true);
+    navi33VmClearEntries(slot, vaPage, pages, true);
+    const uint32_t hwVmid = navi33VmMux.hwVmid(slot);
     const uint32_t heldBefore = navi33VmUnmapTablesHeld;
-    const bool acked = navi33VmRetireTables(vmid, navi33VmUnmapTables, navi33VmUnmapTablesHeld);
+    const bool acked = navi33VmRetireTables(slot, hwVmid, navi33VmUnmapTables, navi33VmUnmapTablesHeld);
     // A stale translation must never outlive the pinned caller-owned pages.
     const bool importHeld = !acked && boIdx >= 0 && bos[boIdx].imported;
     if (importHeld) bos[boIdx].quarantined = true;
     // The pages the connection has mapped go down again: the count is what
     // it has mapped now and not what it has mapped since it started
     // (checkpoint 0.0.101).
-    navi33VmMapped.sub(vmid, pages);
+    navi33VmMapped.sub(slot, pages);
     if (vmPublishMaps || importHeld || navi33VmUnmapTablesHeld != heldBefore) publishNavi33Vm();
 }
 
-// The entries of a range of pages in the tree of a VMID go away. The caller
-// holds the lock.
-void RedNaviProbe::navi33VmClearEntries(uint32_t vmid, uint64_t vaPage, uint32_t pages, bool retireEmptyLeaves) {
+// The entries of a range of pages in the tree of a VM slot go away. The caller
+// holds boLock.
+void RedNaviProbe::navi33VmClearEntries(uint32_t slot, uint64_t vaPage, uint32_t pages, bool retireEmptyLeaves) {
     constexpr uint32_t leafEntries = rn_navi33::vm::kLeafEntries;
     for (uint32_t done = 0; done < pages;) {
         const uint64_t address = vaPage + done;
         const uint32_t first = address & (leafEntries - 1);
         const uint32_t count = rn_navi33::vm::leafRun(first, pages - done);
         uint64_t ptb = 0, parent = 0;
-        if (navi33VmPtb(vmid, address, false, &ptb, &parent)) {
+        if (navi33VmPtb(slot, address, false, &ptb, &parent)) {
             for (uint32_t j = 0; j < count; j++) rn_vm_write_pte(&gpu, ptb, first + j, 0);
             const uint32_t page = static_cast<uint32_t>((ptb - navi33VmPool) / 4096ull);
             if (navi33VmPoolPages.removeLeafEntries(page, count) && retireEmptyLeaves)
@@ -6414,38 +6643,32 @@ void RedNaviProbe::navi33VmClearEntries(uint32_t vmid, uint64_t vaPage, uint32_t
     }
 }
 
-// The TLBs of a VMID forget what they held: the context of the VMID is
-// pointed at its tree again and the firmware is asked to invalidate it. The
-// caller holds the lock. The answer says whether the firmware took it: the
-// tables of a mapping that failed may only go back to the pool when it did,
-// because a translation of a table that is given to another buffer would
-// translate to the wrong place (checkpoint 0.0.100). Both hubs have to have
-// forgotten it: the command processor reaches memory through the second one.
-bool RedNaviProbe::navi33VmInvalidate(uint32_t vmid) {
+// The TLBs of `hwVmid` forget what they held: the context of the VMID is
+// pointed at `rootOff` again and both hubs are asked to invalidate it.
+// When `hwVmid == 0`, the virtual VM has no live hardware VMID binding (never
+// submitted or already evicted after invalidation), so no TLB entries exist.
+bool RedNaviProbe::navi33VmInvalidate(uint32_t hwVmid, uint64_t rootOff) {
+    if (hwVmid == 0) return true;
+    if (hwVmid < rn_navi33::vm::kFirstVmid || hwVmid > rn_navi33::vm::kLastVmid || !rootOff) return false;
     static struct rn_navi33_vm_invalidate_result inv;   // static: the kernel stack is 16 KB
-    if (rn_navi33_vm_bind(&gpu, vmid, navi33VmRoot[vmid], &inv) != 0) return false;
-    // The state of the second memory hub is only read for a VMID of a
-    // connection: the register of a context is addressed by the number of
-    // the VMID, and a VMID of zero would address a register that is not
-    // there.
-    if (vmid < rn_navi33::vm::kFirstVmid || vmid > rn_navi33::vm::kLastVmid) return false;
+    if (rn_navi33_vm_bind(&gpu, hwVmid, rootOff, &inv) != 0) return false;
     u32 mmhub[15] = {0};
-    rn_mmhub_vm_state(&gpu, vmid, mmhub);
+    rn_mmhub_vm_state(&gpu, hwVmid, mmhub);
     return inv.ackOk != 0 && mmhub[10] != 0;
 }
 
-// Detach the entries, invalidate both hubs, then recycle the pages. If either
-// hub has not acknowledged the invalidation, leave the pages owned by the VMID.
-bool RedNaviProbe::navi33VmRetireTables(uint32_t vmid, uint32_t &freed, uint32_t &held) {
+// Detach the entries, invalidate both hubs if currently bound, then recycle the
+// pages to `slot`. If bound and either hub fails to ack, leave pages held.
+bool RedNaviProbe::navi33VmRetireTables(uint32_t slot, uint32_t hwVmid, uint32_t &freed, uint32_t &held) {
     for (uint32_t i = navi33VmTakenCount; i > 0; i--) {
         const VmTableRef &t = navi33VmTaken[i - 1];
         rn_vram_wr32(&gpu, t.parentSlot, 0);
         rn_vram_wr32(&gpu, t.parentSlot + 4, 0);
     }
-    const bool acked = navi33VmInvalidate(vmid);
+    const bool acked = navi33VmInvalidate(hwVmid, navi33VmMux.root(slot));
     if (acked) {
         for (uint32_t i = 0; i < navi33VmTakenCount; i++) {
-            if (navi33VmPoolPages.releasePage(vmid, navi33VmTaken[i].page)) freed++;
+            if (navi33VmPoolPages.releasePage(slot, navi33VmTaken[i].page)) freed++;
             else held++;
         }
     } else {
@@ -6455,9 +6678,8 @@ bool RedNaviProbe::navi33VmRetireTables(uint32_t vmid, uint32_t &freed, uint32_t
     return acked;
 }
 
-// What the VM of the card says: the pool of the table pages, the VMID of the
-// last connection that took one, the root of its tree, and whether the
-// firmware acknowledged the invalidation of that tree.
+// What the VM of the card says: the pool of the table pages, the virtual VM &
+// hardware VMID multiplexing telemetry, and whether firmware acknowledged invalidation.
 void RedNaviProbe::publishNavi33Vm() {
     const char *const n[] = {"enabled", "ready", "pool", "visible", "vmid_used",
                              "vmid", "root", "ack_ok", "mapped", "fail",
@@ -6466,23 +6688,40 @@ void RedNaviProbe::publishNavi33Vm() {
                              "map_rollback_tables", "map_rollback_tables_held", "map_pool_exhausted",
                              "unmap_tables", "unmap_tables_held",
                              "pool_v1", "pool_v2", "pool_v3", "pool_v4",
-                             "pool_v5", "pool_v6", "pool_v7"};
+                             "pool_v5", "pool_v6", "pool_v7",
+                             "lazy_vmid", "vm_active", "vm_peak", "vm_max",
+                             "clients_active", "vmid_binds", "vmid_evictions",
+                             "vmid_waits", "vmid_busy_fails", "vmid_tainted"};
+    const uint32_t curHwVmid = navi33VmMux.hwVmid(navi33VmLastSlot);
     const uint32_t v[] = {
         navi33VmEnabled ? 1u : 0u, navi33VmReady ? 1u : 0u,
         static_cast<uint32_t>(navi33VmPool),
         static_cast<uint32_t>(navi33CpuVisible),
-        navi33VmLease.used(), navi33VmLastVmid,
-        static_cast<uint32_t>(navi33VmLastRoot), navi33VmAckOk, navi33VmMapped.get(navi33VmLastVmid),
+        navi33VmMux.hwUsedMask(), curHwVmid,
+        static_cast<uint32_t>(navi33VmLastRoot), navi33VmAckOk, navi33VmMapped.get(navi33VmLastSlot),
         navi33VmFail, navi33NativeReady ? 1u : 0u,
-        navi33VmPoolPages.used(navi33VmLastVmid), navi33VmPoolPages.free(),
+        navi33VmPoolPages.used(navi33VmLastSlot), navi33VmPoolPages.free(),
         navi33VmMapRollbacks, navi33VmMapRollbackPages,
         navi33VmMapRollbackTables, navi33VmMapRollbackTablesHeld, navi33VmMapPoolExhausted,
         navi33VmUnmapTables, navi33VmUnmapTablesHeld,
         navi33VmPoolPages.used(1), navi33VmPoolPages.used(2), navi33VmPoolPages.used(3),
         navi33VmPoolPages.used(4), navi33VmPoolPages.used(5), navi33VmPoolPages.used(6),
-        navi33VmPoolPages.used(7)};
+        navi33VmPoolPages.used(7),
+        1u, navi33VmMux.activeCount(), navi33VmMux.peakCount(), rn_navi33::vm::kMaxVms,
+        activeClients,
+        static_cast<uint32_t>(navi33VmMux.binds()),
+        static_cast<uint32_t>(navi33VmMux.evictions()),
+        static_cast<uint32_t>(navi33VmWaits),
+        static_cast<uint32_t>(navi33VmBusyFails),
+        navi33VmMux.taintedMask()};
     rnPublish(this, "navi33-vm", n, v, sizeof(v) / sizeof(v[0]));
     publishNavi33MmhubVm();
+}
+
+void RedNaviProbe::publishNavi33VmTelemetry() {
+    if (!navi33Card || !navi33VmReady || !boLock) return;
+    RNLockGuard g(boLock);
+    publishNavi33Vm();
 }
 
 // What the second memory hub says about the VMID of the last connection: the
@@ -6502,8 +6741,11 @@ void RedNaviProbe::publishNavi33MmhubVm() {
                              "inv_api", "inv_req", "inv_sem",
                              "fault_clears"};
     u32 s[15] = {0};
-    if (navi33Card && navi33VmLastVmid) rn_mmhub_vm_state(&gpu, navi33VmLastVmid, s);
-    const u32 v[17] = {navi33VmLastVmid, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8],
+    const uint32_t hwVmid = navi33VmMux.hwVmid(navi33VmLastSlot);
+    if (navi33Card && hwVmid >= rn_navi33::vm::kFirstVmid && hwVmid <= rn_navi33::vm::kLastVmid) {
+        rn_mmhub_vm_state(&gpu, hwVmid, s);
+    }
+    const u32 v[17] = {hwVmid, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8],
                        s[9], s[10], s[11], s[12], s[13], s[14], navi33MmhubFaultClears};
     rnPublish(this, "navi33-mmhub-vm", n, v, 17);
 }
@@ -6861,8 +7103,8 @@ void RedNaviProbe::dropBoShare(int idx) {
 // above it: callers hold the client lock and shareLock.
 bool RedNaviProbe::foreignReached(uint32_t owner, uint32_t seq) {
     IOLockLock(queueLock);
-    for (uint32_t v = 1; v <= 7; v++) {
-        IOAccelRedNaviClient *c = vmClient[v];
+    for (uint32_t i = 0; i < kMaxClients; i++) {
+        IOAccelRedNaviClient *c = clients[i];
         if (c && c->ownerTag == owner) {
             const bool r = c->reached(seq);
             IOLockUnlock(queueLock);

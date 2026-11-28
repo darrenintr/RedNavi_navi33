@@ -68,8 +68,10 @@ enum {
 // GPU wrote its result to. Its first dword holds what the GPU wrote (0x600dc0de after the native dispatch); a program that maps it
 // and reads that dword has the GPU's own result in its own address space.
 //
-// Every connection owns a GPU virtual address space (a VMID, 1 to 7, so at most 7 connections at a time) of 48 bits, four levels of page table as in
-// Linux. Command buffers are addressed in it: a buffer is put there with RN_UC_VA_MAP at an address the caller picks, from the lower half
+// Every non-control connection gets its own 48-bit GPU virtual address space (four levels of page table as in Linux): on Navi 33, virtual VM slots
+// (up to 64) are created lazily on first RN_UC_VA_MAP and multiplexed onto the 7 hardware VMIDs (1..7) dynamically at RN_UC_SUBMIT; on Navi 32, a
+// hardware VMID (1..7) is bound directly. rn_uc_info.vmid reports the currently bound hardware VMID (0 before first submit or while evicted on Navi 33).
+// Command buffers are addressed in this VA space: a buffer is put there with RN_UC_VA_MAP at an address the caller picks, from the lower half
 // [vm_va_start, vm_va_start + vm_va_bytes) or from the upper half, which is given in canonical form (bits 63:47 all set: 0xffff800000000000 and up, as
 // DEV_INFO's high_va_offset and high_va_max say) and never crosses the hole between the halves. Only what is mapped is reachable by the GPU for this
 // connection's command buffers. A command buffer (the IB of a submit) must lie in the lower half: submitting one from the upper half is refused
@@ -104,8 +106,8 @@ struct rn_uc_info {
 
 // RN_UC_CAPS: which of the optional interfaces this kext has switched on. A
 // bit says the kext has the interface (and its boot-arg set); the selector a
-// bit names can still refuse a call, e.g. a connection without a VMID cannot
-// export a syncobj. 0 when nothing optional is on.
+// bit names can still refuse a call, e.g. control connections cannot use
+// compute VA/syncobj interfaces. 0 when nothing optional is on.
 #define RN_CAP_GPU_CLOCK 1u   // RN_UC_INFO_QUERY answers AMDGPU_INFO_TIMESTAMP
 #define RN_CAP_PRT 2u         // RN_UC_VA_MAP takes RN_VA_MAP_PRT / _REPLACE / _CLEAR
 #define RN_CAP_SHARE 4u       // RN_UC_BO_EXPORT/IMPORT and RN_UC_SYNCOBJ_EXPORT/IMPORT/EXPORT_FENCE/IMPORT_FENCE

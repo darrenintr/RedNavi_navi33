@@ -53,3 +53,38 @@ stale translation unreachable.
 bind, LRU eviction, busy-owner skipping, all-busy waiting, taint exclusion,
 pool reserves and mapping counters. It runs in `make test` and performs no
 GPU I/O.
+
+## Kernel integration
+
+`IOServiceOpen` now registers a control or compute client without allocating a
+VMID. A non-control Navi 33 connection creates its virtual VM only when the
+first buffer mapping or fence-page mapping needs one. Creation allocates the
+slot and zeroes only its PDB2 root in the VRAM table pool; it does not touch a
+hardware VMID.
+
+`RN_UC_SUBMIT` binds the slot before the indirect buffer is written. Binding
+reprograms the hardware context through the firmware-backed Navi 33
+invalidation path, invalidates the cached graphics-context state for that
+VMID, and only then commits the mux ownership. If all hardware VMIDs are held
+by busy clients, submission waits for the existing hang timeout and returns
+`kIOReturnBusy` rather than evicting live work. A failed bind taints that
+hardware VMID instead of putting it back into circulation.
+
+Unmapping and close follow the same ownership order: table entries are
+removed, a bound VMID is invalidated before empty leaves are recycled, and a
+hardware VMID that cannot be invalidated is tainted while its table pages are
+held. Imported host buffers whose stale translations cannot be proven gone are
+quarantined instead of being reused.
+
+The user-visible ABI is explicit: `rn_uc_info.vmid` is the currently bound
+hardware VMID, or zero before first submission and while the virtual VM is
+evicted. Control connections have no VM, fence page or compute VA interfaces.
+The `navi33-vm` registry property publishes the hardware-VMID mask, virtual
+slot counts, bind/eviction/wait/busy-failure counters, taint mask, page-pool
+state and rollback accounting. `navi33-mmhub-vm` continues to publish the hub
+fault and invalidation evidence for the most recently used binding.
+
+Queue resets no longer assume VMIDs 1 to 7 are the client table. The probe
+keeps a bounded registry of up to 64 open compute clients, so reset fencing,
+shared-syncobj owner lookup and close teardown cover every client independent
+of which hardware VMID it currently holds.

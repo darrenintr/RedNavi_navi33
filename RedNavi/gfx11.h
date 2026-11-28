@@ -334,6 +334,7 @@ struct rn_gfx_ib { u64 va; u32 dwords; };
 // job of another client between the preamble and the command stream of a job takes the context away from it, and the frame comes out empty.
 bool rn_gfx_enable_eop(struct rn_device *adev);
 int rn_gfx_submit_chain(struct rn_device *adev, const struct rn_gfx_ib *ibs, u32 count, u64 fence_va, u32 fence_value, u32 vmid, bool interrupt = false);
+void rn_gfx_invalidate_vmid_ctx(u32 vmid);
 int rn_compute_queue_reset(struct rn_device *adev, u32 info[4]);   // see gfx11.cpp; info: [0] failed step, [1] HQD_ACTIVE after the dequeue, [2] api status of the failing frame, [3] HQD_ACTIVE after the re-map
 void rn_compute_ring_state(struct rn_device *adev, u32 out[4]);   // [0] rptr write-back word, [1] wptr word, [2] driver wptr of the mapped compute ring, all in dwords, [3] submits that had to wait for room
 void rn_compute_diag2(struct rn_device *adev, u32 out[8]);
