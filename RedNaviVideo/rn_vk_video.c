@@ -9,6 +9,7 @@
 //   as well as opening a standalone RADV decode probe device.
 
 #include "rn_vk_video.h"
+#include "rn_video_layout.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -275,6 +276,7 @@ struct rn_vk_video_ctx {
     VkPhysicalDeviceVulkan13Features             owned_f13;
     VkPhysicalDeviceVideoMaintenance1FeaturesKHR owned_vm1;
     VkPhysicalDeviceVideoDecodeVP9FeaturesKHR owned_vp9;
+    size_t            host_addr_align, host_size_align;
 };
 
 struct rn_vk_video_session {
@@ -571,6 +573,28 @@ static int rn_init_ff_hwdevice(rn_vk_video_ctx_t *ctx,
         return err;
     }
     ctx->hw_dev_ref = hw_ref;
+#if LIBAVUTIL_VERSION_MAJOR == 60
+    for (uint32_t i = 0; i < enabled_ext_count; i++) {
+        if (strcmp(enabled_exts[i], VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) continue;
+        PFN_vkGetPhysicalDeviceProperties2 get = (PFN_vkGetPhysicalDeviceProperties2)
+            ((PFN_vkGetInstanceProcAddr)gipa)((VkInstance)instance, "vkGetPhysicalDeviceProperties2");
+        if (!get) break;
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT host = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT,
+        };
+        VkPhysicalDeviceProperties2 props = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = &host,
+        };
+        get((VkPhysicalDevice)physical_device, &props);
+        if (host.minImportedHostPointerAlignment <= SIZE_MAX &&
+            props.properties.limits.minMemoryMapAlignment <= SIZE_MAX) {
+            ctx->host_addr_align = (size_t)host.minImportedHostPointerAlignment;
+            ctx->host_size_align = (size_t)props.properties.limits.minMemoryMapAlignment;
+        }
+        break;
+    }
+#endif
     return 0;
 }
 
@@ -1075,8 +1099,13 @@ static void rn_plane_unref(void *opaque, uint8_t *data) {
     free(ref);
 }
 
+static void rn_copy_plane(uint8_t *dst, size_t dst_stride,
+                          const uint8_t *src, size_t src_stride,
+                          size_t row_bytes, uint32_t rows);
+
 int rn_vk_video_transfer_picture(rn_vk_video_picture_t *picture,
-                                 const rn_vk_video_frame_out_t *out, void *owner,
+                                 const rn_vk_video_frame_out_t *out,
+                                 void *allocation, size_t allocation_bytes, void *owner,
                                  void (*retain)(void *), void (*release)(void *)) {
     if (!picture || !out || !owner || !retain || !release) return -EINVAL;
     rn_vk_video_session_t *s = picture->session;
@@ -1085,10 +1114,42 @@ int rn_vk_video_transfer_picture(rn_vk_video_picture_t *picture,
     const unsigned depth = picture->format == AV_PIX_FMT_NV12 ? 8 : 10;
     if (out->width != (unsigned)s->hw_frame->width || out->height != (unsigned)s->hw_frame->height ||
         out->bit_depth != depth || !out->y_plane || !out->uv_plane) return -EINVAL;
-    size_t bytes = depth == 8 ? 1 : 2;
-    if (out->y_stride < out->width * bytes || out->y_stride > INT_MAX ||
-        out->uv_stride < ((out->width + 1u) / 2u) * 2 * bytes || out->uv_stride > INT_MAX)
-        return -EINVAL;
+    const size_t bytes = depth == 8 ? 1 : 2;
+    const size_t y_row = (size_t)out->width * bytes;
+    const size_t uv_row = ((size_t)out->width / 2 + out->width % 2u) * 2 * bytes;
+    const uint32_t uv_rows = out->height / 2u + out->height % 2u;
+
+    uintptr_t start = 0;
+    size_t span = 0;
+    int layout = rn_video_import_span((uintptr_t)allocation, allocation_bytes,
+                                      (uintptr_t)out->y_plane, out->y_stride,
+                                      (uintptr_t)out->uv_plane, out->uv_stride,
+                                      out->width, out->height, depth,
+                                      s->ctx->host_addr_align, s->ctx->host_size_align,
+                                      &start, &span);
+    if (layout < 0) return -EINVAL;
+
+    int rc;
+    if (layout == 0) {
+        dst->format = picture->format;
+        rc = ff->av_hwframe_transfer_data(dst, s->hw_frame, 0);
+        if (rc >= 0) {
+            if (dst->format != (int)picture->format || dst->width != (int)out->width ||
+                dst->height != (int)out->height || !dst->data[0] || !dst->data[1] ||
+                dst->linesize[0] <= 0 || dst->linesize[1] <= 0 ||
+                (size_t)dst->linesize[0] < y_row || (size_t)dst->linesize[1] < uv_row) {
+                rc = -EIO;
+            } else {
+                rn_copy_plane(out->y_plane, out->y_stride, dst->data[0], (size_t)dst->linesize[0],
+                              y_row, out->height);
+                rn_copy_plane(out->uv_plane, out->uv_stride, dst->data[1], (size_t)dst->linesize[1],
+                              uv_row, uv_rows);
+                rc = 0;
+            }
+        }
+        ff->av_frame_unref(dst);
+        return rc;
+    }
 
     dst->format = picture->format;
     dst->width = out->width;
@@ -1097,20 +1158,16 @@ int rn_vk_video_transfer_picture(rn_vk_video_picture_t *picture,
     dst->data[1] = out->uv_plane;
     dst->linesize[0] = (int)out->y_stride;
     dst->linesize[1] = (int)out->uv_stride;
-    int rc = -ENOMEM;
-    for (int plane = 0; plane < 2; plane++) {
-        size_t rows = plane ? (out->height + 1u) / 2u : out->height;
-        rn_plane_owner_t *ref = malloc(sizeof(*ref));
-        if (!ref) goto done;
-        ref->owner = owner;
-        ref->release = release;
-        retain(owner);
-        dst->buf[plane] = ff->av_buffer_create(dst->data[plane], rows * dst->linesize[plane],
-                                               rn_plane_unref, ref, 0);
-        if (!dst->buf[plane]) {
-            rn_plane_unref(ref, NULL);
-            goto done;
-        }
+    rc = -ENOMEM;
+    rn_plane_owner_t *ref = malloc(sizeof(*ref));
+    if (!ref) goto done;
+    ref->owner = owner;
+    ref->release = release;
+    retain(owner);
+    dst->buf[0] = ff->av_buffer_create((uint8_t *)start, span, rn_plane_unref, ref, 0);
+    if (!dst->buf[0]) {
+        rn_plane_unref(ref, NULL);
+        goto done;
     }
     rc = ff->av_hwframe_transfer_data(dst, s->hw_frame, 0);
 done:
@@ -1388,9 +1445,10 @@ void rn_vk_video_set_picture_output(rn_vk_video_session_t *session,
 }
 
 int rn_vk_video_transfer_picture(rn_vk_video_picture_t *picture,
-                                 const rn_vk_video_frame_out_t *out, void *owner,
+                                 const rn_vk_video_frame_out_t *out,
+                                 void *allocation, size_t allocation_bytes, void *owner,
                                  void (*retain)(void *), void (*release)(void *)) {
-    (void)picture; (void)out; (void)owner; (void)retain; (void)release;
+    (void)picture; (void)out; (void)allocation; (void)allocation_bytes; (void)owner; (void)retain; (void)release;
     return -ENOTSUP;
 }
 

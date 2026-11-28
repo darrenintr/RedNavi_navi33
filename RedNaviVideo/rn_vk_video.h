@@ -100,14 +100,20 @@ typedef struct {
 } rn_vk_video_frame_out_t;
 
 // Optional output for callers supplying their own planes. The picture is valid
-// for the duration of the callback. Each imported plane holds a reference to
-// its owner until the Vulkan backend releases that mapping.
+// for the duration of the callback. Supply allocation/allocation_bytes for two planes in one host
+// allocation, or NULL/0 for separate planes or unknown allocation bounds. When their layout and
+// the device's host-pointer alignments make a bounded import eligible, one
+// reference to the owner is held until the backend releases the mapping; the
+// backend may still stage the transfer if it declines the import. Otherwise
+// (or without alignment data) the frame is downloaded and copied row by row.
+// Eligibility does not imply the buffer is mapped as shared VRAM.
 typedef struct rn_vk_video_picture rn_vk_video_picture_t;
 typedef int (*rn_vk_video_picture_fn)(void *user_ctx, void *frame_opaque,
                                       rn_vk_video_picture_t *picture,
                                       uint32_t width, uint32_t height, uint32_t depth);
 int rn_vk_video_transfer_picture(rn_vk_video_picture_t *picture,
-                                 const rn_vk_video_frame_out_t *out, void *owner,
+                                 const rn_vk_video_frame_out_t *out,
+                                 void *allocation, size_t allocation_bytes, void *owner,
                                  void (*retain)(void *), void (*release)(void *));
 // Set before submitting packets. Applies to both submission and EOS drain,
 // taking precedence over the legacy plane callback.

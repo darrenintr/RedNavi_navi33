@@ -3,18 +3,30 @@
 #define RN_CV_VIDEO_H
 #include "rn_vk_video.h"
 #include <CoreVideo/CoreVideo.h>
+#include <IOSurface/IOSurface.h>
 #include <errno.h>
+#include <unistd.h>
 
 static inline void rn_cv_video_retain(void *owner) { CVPixelBufferRetain(owner); }
 static inline void rn_cv_video_release(void *owner) { CVPixelBufferRelease(owner); }
 
+// Rows of bottom padding that leave room for the page-rounded import of the
+// chroma tail. Only a hint: transfer checks the real surface bounds.
+static inline int rn_cv_video_padding_rows(uint32_t w, uint32_t depth) {
+    size_t pitch = (size_t)w * (depth == 10 ? 2 : 1);
+    size_t page = (size_t)getpagesize();
+    return pitch ? (int)(2 * (page / pitch + (page % pitch != 0))) : 0;
+}
+
 // av_hwframe_transfer_data waits for the Vulkan download before the CPU
-// mapping is unlocked. The AVBufferRefs separately retain the surface owner.
+// mapping is unlocked. The AVBufferRef separately retains the surface owner.
 static inline int rn_cv_transfer_picture(rn_vk_video_picture_t *picture, CVPixelBufferRef pb,
                                          uint32_t width, uint32_t height, uint32_t depth) {
-    if (!pb || CVPixelBufferGetPlaneCount(pb) != 2 ||
+    if (!pb || (depth != 8 && depth != 10) || CVPixelBufferGetPlaneCount(pb) != 2 ||
         CVPixelBufferGetWidth(pb) != width || CVPixelBufferGetHeight(pb) != height ||
-        CVPixelBufferGetHeightOfPlane(pb, 1) < (height + 1u) / 2u)
+        CVPixelBufferGetWidthOfPlane(pb, 0) < width || CVPixelBufferGetHeightOfPlane(pb, 0) < height ||
+        CVPixelBufferGetWidthOfPlane(pb, 1) < (width / 2u + width % 2u) ||
+        CVPixelBufferGetHeightOfPlane(pb, 1) < (height / 2u + height % 2u))
         return -EINVAL;
     OSType format = CVPixelBufferGetPixelFormatType(pb);
     if (depth == 8 ? (format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
@@ -30,7 +42,10 @@ static inline int rn_cv_transfer_picture(rn_vk_video_picture_t *picture, CVPixel
         .uv_plane = CVPixelBufferGetBaseAddressOfPlane(pb, 1),
         .uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
     };
-    int rc = rn_vk_video_transfer_picture(picture, &out, pb, rn_cv_video_retain, rn_cv_video_release);
+    IOSurfaceRef io = CVPixelBufferGetIOSurface(pb);
+    int rc = rn_vk_video_transfer_picture(picture, &out, io ? IOSurfaceGetBaseAddress(io) : NULL,
+                                          io ? IOSurfaceGetAllocSize(io) : 0, pb,
+                                          rn_cv_video_retain, rn_cv_video_release);
     CVReturn unlock = CVPixelBufferUnlockBaseAddress(pb, 0);
     return rc ? rc : (unlock == kCVReturnSuccess ? 0 : -EIO);
 }

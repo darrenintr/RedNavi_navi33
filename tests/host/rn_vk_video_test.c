@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Helemen7 and RedNavi contributors
 
 #include "rn_vk_video.h"
+#include "rn_video_layout.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -145,7 +146,32 @@ static void test_length_prefixed_to_annexb(void) {
     assert(memcmp(dst, exp4, sizeof(exp4)) == 0);
 }
 
+static void test_import_span(void) {
+    const uintptr_t base = 0x10000;
+    const uintptr_t y = base + 32, uv = base + 32 + 4 * 128;
+    uintptr_t start = 0;
+    size_t span = 0;
+    assert(rn_video_import_span(base, 4096, y, 128, uv, 128, 5, 4, 10, 4096, 64, &start, &span) == 1);
+    assert(start == base && span == 4096);
+    assert(rn_video_import_span(base, 4095, y, 128, uv, 128, 5, 4, 10, 4096, 64, &start, &span) == 0);
+    assert(rn_video_import_span(base, 32 + 4 * 128 + 255, y, 128, uv, 128, 5, 4, 10, 4096, 64,
+                                &start, &span) == 0);
+    assert(rn_video_import_span(base, 32 + 4 * 128 + 128 + 12 - 1, y, 128, uv, 128, 5, 4, 10, 4096, 64,
+                                &start, &span) == -EINVAL);
+    assert(rn_video_import_span(base, 4096, y, 128, y + 128, 128, 5, 4, 10, 4096, 64,
+                                &start, &span) == -EINVAL);
+    assert(rn_video_import_span(UINTPTR_MAX - 4095, 4096, UINTPTR_MAX - 63, 128, UINTPTR_MAX - 31, 128,
+                                5, 4, 10, 4096, 64, &start, &span) == -EINVAL);
+    assert(rn_video_import_span(base, 4096, y, 16, uv, 8, 5, 4, 10, 4096, 64, &start, &span) == -EINVAL);
+    assert(rn_video_import_span(base, 4096, y, 128, base + 8, 128, 5, 4, 10, 4096, 64,
+                                &start, &span) == -EINVAL);
+    assert(rn_video_import_span(base, 4096, uv, 128, base + 32, 128, 5, 2, 10, 4096, 64,
+                                &start, &span) == 0);
+    assert(rn_video_import_span(0, 0, y, 128, uv, 128, 5, 4, 10, 4096, 64, &start, &span) == 0);
+}
+
 int main(void) {
+    test_import_span();
     test_h264_avcc_parse();
     test_hevc_hvcc_parse();
     test_av1_av1c_parse();

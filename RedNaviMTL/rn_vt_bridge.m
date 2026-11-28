@@ -181,6 +181,7 @@ static RedNaviVTSession *rn_vt_lookup_session(CFTypeRef ref) {
             (__bridge NSString *)kCVPixelBufferHeightKey: @(h),
             (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
             (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
+            (__bridge NSString *)kCVPixelBufferExtendedPixelsBottomKey: @(rn_cv_video_padding_rows(w, bd)),
         };
         NSDictionary *poolAttrs = @{
             (__bridge NSString *)kCVPixelBufferPoolMinimumBufferCountKey: @4,

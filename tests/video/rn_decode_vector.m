@@ -4,6 +4,7 @@
 #import <AVFoundation/AVFoundation.h>
 #include "rn_cv_video.h"
 #include <stdio.h>
+#include <string.h>
 
 typedef struct {
     unsigned frames;
@@ -30,15 +31,21 @@ static void emit(void *ctx, void *opaque, uint32_t w, uint32_t h, uint32_t depth
     out->frames++;
 }
 
+static bool cpu_output;
+
 static int emit_surface(void *ctx, void *opaque, rn_vk_video_picture_t *picture,
                         uint32_t width, uint32_t height, uint32_t depth) {
-    NSDictionary *attrs = @{(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{}};
+    NSDictionary *attrs = cpu_output ? @{} : @{
+        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+        (__bridge NSString *)kCVPixelBufferExtendedPixelsBottomKey: @(rn_cv_video_padding_rows(width, depth)),
+    };
     OSType fmt = depth == 10 ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange :
                                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     CVPixelBufferRef pb = NULL;
     if (CVPixelBufferCreate(NULL, width, height, fmt, (__bridge CFDictionaryRef)attrs, &pb))
         return -ENOMEM;
-    int rc = rn_cv_transfer_picture(picture, pb, width, height, depth);
+    int rc = cpu_output && CVPixelBufferGetIOSurface(pb) ? -EIO :
+             rn_cv_transfer_picture(picture, pb, width, height, depth);
     if (!rc) {
         if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly)) rc = -EIO;
         else {
@@ -58,7 +65,8 @@ static int64_t stamp(CMTime t) {
 
 int main(int argc, const char **argv) {
     @autoreleasepool {
-        if (argc != 3) { fprintf(stderr, "usage: rn_decode_vector ICD_DIRECTORY INPUT.mp4 > output.yuv\n"); return 2; }
+        if (argc > 1 && !strcmp(argv[1], "--cpu-output")) { cpu_output = true; argc--; argv++; }
+        if (argc != 3) { fprintf(stderr, "usage: rn_decode_vector [--cpu-output] ICD_DIRECTORY INPUT.mp4 > output.yuv\n"); return 2; }
         AVAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:@(argv[2])] options:nil];
         AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
         if (!track) return 1;

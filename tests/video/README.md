@@ -25,3 +25,19 @@ On 2026-11-28 the RX 7600 passed byte comparisons for H.264 and HEVC 360p
 1920×1080 clip passed for 60 frames, and a VP9 profile 2 clip passed for 24
 P010 frames. The AV1 vector exercises displaying an existing reference frame.
 The bundled FFmpeg patch preserves the presenting packet's callback token.
+
+With FFmpeg 8.1.3 the decoder can download both planes into one imported
+IOSurface host allocation. The importer checks the device's alignment and the
+surface's actual allocation size, including both row strides. If it cannot
+use that layout, it copies visible rows from a software frame. FFmpeg can
+also stage a transfer if RADV rejects a host mapping. This is not decode into
+shared VRAM or proof of zero-copy presentation by a browser.
+
+To exercise the CPU destination without disabling VCN, run the same command
+with `--cpu-output` before the ICD directory and compare with the same reference.
+On the RX 7600, the 60-frame 1080p VP9 NV12 clip and the 24-frame VP9 P010
+clip each had one successful FFmpeg host mapping per frame, no staging copy,
+and no RedNavi CPU plane copy. This was checked in the standalone process by
+tracing `ff_vk_host_map_buffer`, `destroy_avvkbuf`, `copy_buffer_data`, and
+`rn_copy_plane` with symbols matched to the loaded libavutil's Mach-O UUID.
+Both outputs and the forced CPU P010 output matched software decode byte for byte.

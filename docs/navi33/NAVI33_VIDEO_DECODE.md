@@ -52,3 +52,25 @@ The FFmpeg libraries remain replaceable shared libraries. Their LGPL-2.1
 text is already carried in `RedNaviMTL/licenses/LGPL-2.1.txt`; `NOTICE`
 names the pinned build recipe and the AV1 metadata patch. No FFmpeg binary
 or source archive is committed.
+
+## IOSurface layout and host import
+
+`RedNaviVideo/rn_video_layout.h` is the pure boundary check for the two
+NV12/P010 planes. It rejects overlapping or truncated planes, rows narrower
+than the visible image, integer overflow, and planes outside the IOSurface
+allocation. A host import is used only when the complete FFmpeg stride image
+fits inside one allocation, the chroma plane follows the luma plane, the
+starting offset can satisfy both the device address alignment and the size
+alignment, and the plane strides have the byte granularity of the format.
+Otherwise FFmpeg is allowed to stage the transfer or the visible rows are
+copied on the CPU. The CoreVideo helper adds bottom padding only as a pool
+hint; the transfer still checks the real allocation size and both row
+strides.
+
+The host bitstream test covers the import-boundary arithmetic without
+FFmpeg headers. The standalone vector records the measured RX 7600 mapping
+behaviour in `tests/video/README.md`: one successful FFmpeg host mapping per
+frame for the tested VP9 NV12 and P010 clips, no staging copy and no RedNavi
+CPU plane copy, with byte-identical output. That measurement is specific to
+the tested layout; it is not a promise that every client can decode into
+shared VRAM.
