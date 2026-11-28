@@ -41,6 +41,11 @@ namespace rn_navi33 { namespace vm {
 constexpr uint64_t kPage = 4096ull;
 constexpr uint32_t kFirstVmid = 1u;
 constexpr uint32_t kLastVmid = 7u;
+constexpr uint32_t kFirstSlot = 1u;
+constexpr uint32_t kMaxVms = 64u;
+// Reserve enough page-table pages for 4 new VM root+fence trees so one heavy
+// client mapping cannot starve newly active VMs of their initial tables.
+constexpr uint32_t kMapReservePages = 16u;
 
 // PDB2, PDB1, PDB0 and the page table of the window.
 constexpr unsigned kTablesPerVmid = 4u;
@@ -73,19 +78,22 @@ struct Tree {
 };
 
 // The owner of every page of the pool: 0 when the page is free, otherwise
-// the VMID that took it plus one. The pool is shared, so a page belongs to
-// one connection at a time and goes back to the pool when that connection
-// gives its VMID back.
-class Pool {
+// the VM slot/VMID that took it plus one. The pool is shared, so a page belongs
+// to one VM at a time and goes back to the pool when that VM is released.
+template <uint32_t kMaxOwner>
+class PoolT {
+    static_assert(kMaxOwner + 1u <= 255u, "owner_ is uint8_t");
 public:
-    // A free page of the pool, taken for the VMID. False when the pool is
-    // empty.
-    bool alloc(uint32_t vmid, uint32_t *page) {
-        if (!page || vmid < kFirstVmid || vmid > kLastVmid) return false;
+    // A free page of the pool, taken for `owner`. False when the pool is empty
+    // or would dip into `reservePages`.
+    bool alloc(uint32_t owner, uint32_t *page, uint32_t reservePages = 0) {
+        if (!page || owner < kFirstVmid || owner > kMaxOwner) return false;
+        if (freePages_ <= reservePages) return false;
         for (uint32_t p = 0; p < kPoolPages; p++) {
             if (owner_[p]) continue;
-            owner_[p] = static_cast<uint8_t>(vmid + 1);
+            owner_[p] = static_cast<uint8_t>(owner + 1);
             leafEntries_[p] = 0;
+            freePages_--;
             *page = p;
             return true;
         }
@@ -102,46 +110,54 @@ public:
         used -= static_cast<uint16_t>(entries);
         return used == 0;
     }
-    // One page of the VMID goes back to the pool: the table it held is not
-    // in the tree any more (checkpoint 0.0.100). Only the VMID that owns the
+    // One page of `owner` goes back to the pool: the table it held is not
+    // in the tree any more (checkpoint 0.0.100). Only the owner of the
     // page may give it back.
-    bool releasePage(uint32_t vmid, uint32_t page) {
-        if (vmid < kFirstVmid || vmid > kLastVmid || page >= kPoolPages) return false;
-        if (owner_[page] != static_cast<uint8_t>(vmid + 1)) return false;
+    bool releasePage(uint32_t owner, uint32_t page) {
+        if (owner < kFirstVmid || owner > kMaxOwner || page >= kPoolPages) return false;
+        if (owner_[page] != static_cast<uint8_t>(owner + 1)) return false;
         owner_[page] = 0;
+        leafEntries_[page] = 0;
+        freePages_++;
         return true;
     }
-    // The pages of the VMID go back to the pool: the connection is gone and
+    // The pages of `owner` go back to the pool: the connection is gone and
     // its tree with it.
-    void release(uint32_t vmid) {
-        if (vmid < kFirstVmid || vmid > kLastVmid) return;
+    void release(uint32_t owner) {
+        if (owner < kFirstVmid || owner > kMaxOwner) return;
         for (uint32_t p = 0; p < kPoolPages; p++) {
-            if (owner_[p] == static_cast<uint8_t>(vmid + 1)) owner_[p] = 0;
+            if (owner_[p] == static_cast<uint8_t>(owner + 1)) {
+                owner_[p] = 0;
+                leafEntries_[p] = 0;
+                freePages_++;
+            }
         }
     }
-    // The pages the VMID holds, and the pages that are free.
-    uint32_t used(uint32_t vmid) const {
-        if (vmid < kFirstVmid || vmid > kLastVmid) return 0;
+    // The pages `owner` holds, and the pages that are free.
+    uint32_t used(uint32_t owner) const {
+        if (owner < kFirstVmid || owner > kMaxOwner) return 0;
         uint32_t n = 0;
         for (uint32_t p = 0; p < kPoolPages; p++) {
-            if (owner_[p] == static_cast<uint8_t>(vmid + 1)) n++;
+            if (owner_[p] == static_cast<uint8_t>(owner + 1)) n++;
         }
         return n;
     }
-    uint32_t free() const {
-        uint32_t n = 0;
-        for (uint32_t p = 0; p < kPoolPages; p++) {
-            if (!owner_[p]) n++;
-        }
-        return n;
-    }
+    uint32_t free() const { return freePages_; }
     void reset() {
-        for (uint32_t p = 0; p < kPoolPages; p++) owner_[p] = 0;
+        for (uint32_t p = 0; p < kPoolPages; p++) {
+            owner_[p] = 0;
+            leafEntries_[p] = 0;
+        }
+        freePages_ = kPoolPages;
     }
 private:
     uint8_t owner_[kPoolPages] {0};
     uint16_t leafEntries_[kPoolPages] {0};
+    uint32_t freePages_ = kPoolPages;
 };
+
+using Pool = PoolT<kLastVmid>;
+using VmPool = PoolT<kMaxVms>;
 
 // The pages the planner takes: the four tables and the page the entry points
 // at. The planner keeps them apart (PageAlias) and inside the VRAM.
@@ -172,35 +188,39 @@ constexpr vm_plan::Entry pteSlot(const vm_plan::Pages &p, uint64_t va) {
 // bit 0 set).
 constexpr uint64_t directoryEntry(uint64_t nextTable) { return nextTable | 1ull; }
 
-// The pages a connection has mapped, one counter per VMID. The count
+// The pages a connection has mapped, one counter per VM slot/VMID. The count
 // goes up when a mapping is made and down again when the mapping is taken
-// back, when it is unmapped and when the connection gives its VMID back, so
-// that it says what the connection has mapped now and not what it has
-// mapped since it started (checkpoint 0.0.101).
-class Mapped {
+// back, when it is unmapped and when the slot is released, so that it says
+// what the connection has mapped now and not what it has mapped since it
+// started (checkpoint 0.0.101).
+template <uint32_t kMaxOwner>
+class MappedT {
 public:
-    void add(uint32_t vmid, uint32_t pages) {
-        if (vmid < kFirstVmid || vmid > kLastVmid) return;
-        pages_[vmid] += pages;
+    void add(uint32_t owner, uint32_t pages) {
+        if (owner < kFirstVmid || owner > kMaxOwner) return;
+        pages_[owner] += pages;
     }
     // The count never goes below zero: a mapping that is taken back twice
     // must not turn the count of the connection into a huge number.
-    void sub(uint32_t vmid, uint32_t pages) {
-        if (vmid < kFirstVmid || vmid > kLastVmid) return;
-        pages_[vmid] = pages_[vmid] > pages ? pages_[vmid] - pages : 0;
+    void sub(uint32_t owner, uint32_t pages) {
+        if (owner < kFirstVmid || owner > kMaxOwner) return;
+        pages_[owner] = pages_[owner] > pages ? pages_[owner] - pages : 0;
     }
     // The connection is gone: it has nothing mapped any more.
-    void clear(uint32_t vmid) {
-        if (vmid < kFirstVmid || vmid > kLastVmid) return;
-        pages_[vmid] = 0;
+    void clear(uint32_t owner) {
+        if (owner < kFirstVmid || owner > kMaxOwner) return;
+        pages_[owner] = 0;
     }
-    uint32_t get(uint32_t vmid) const {
-        if (vmid < kFirstVmid || vmid > kLastVmid) return 0;
-        return pages_[vmid];
+    uint32_t get(uint32_t owner) const {
+        if (owner < kFirstVmid || owner > kMaxOwner) return 0;
+        return pages_[owner];
     }
 private:
-    uint32_t pages_[kLastVmid + 1] {0};
+    uint32_t pages_[kMaxOwner + 1] {0};
 };
+
+using Mapped = MappedT<kLastVmid>;
+using VmMapped = MappedT<kMaxVms>;
 
 // The lease of the VMIDs: seven of them, one per connection, the way the id
 // manager of Linux hands them to the processes.
@@ -222,6 +242,211 @@ public:
     uint32_t used() const { return used_; }
 private:
     uint32_t used_ = 0;
+};
+
+// Virtual VM slots (1..kMaxVms) multiplexed onto the 7 hardware VMIDs
+// (1..kLastVmid) using LRU eviction over GPU-idle owners.
+// Two-phase binding (planBind -> hardware bind/TLB inv -> commitBind) ensures
+// eviction only commits once hardware invalidation has been acked.
+enum class MuxPlanStatus : uint8_t {
+    Invalid = 0,
+    AlreadyBound,
+    FreeVmid,
+    EvictVmid,
+    AllBusy,
+    NoHwVmid,
+};
+
+struct MuxBindPlan {
+    MuxPlanStatus status = MuxPlanStatus::Invalid;
+    uint32_t hwVmid = 0;
+    uint32_t evictedSlot = 0;
+    uint64_t evictedRoot = 0;
+};
+
+class VmidMux {
+    static_assert(kMaxVms <= 254u, "hwOwner_ is uint8_t");
+public:
+    uint32_t allocSlot() {
+        for (uint32_t s = kFirstSlot; s <= kMaxVms; s++) {
+            if (slotActive_[s]) continue;
+            slotActive_[s] = true;
+            root_[s] = 0;
+            hwVmid_[s] = 0;
+            lastUse_[s] = ++seq_;
+            activeCount_++;
+            if (activeCount_ > peakCount_) peakCount_ = activeCount_;
+            return s;
+        }
+        return 0;
+    }
+
+    // Releases `slot` and returns any previously bound hardware VMID (0 if none).
+    uint32_t releaseSlot(uint32_t slot) {
+        if (slot < kFirstSlot || slot > kMaxVms || !slotActive_[slot]) return 0;
+        const uint32_t prevHw = hwVmid_[slot];
+        if (prevHw >= kFirstVmid && prevHw <= kLastVmid && hwOwner_[prevHw] == slot) {
+            hwOwner_[prevHw] = 0;
+        }
+        hwVmid_[slot] = 0;
+        root_[slot] = 0;
+        lastUse_[slot] = 0;
+        slotActive_[slot] = false;
+        if (activeCount_ > 0) activeCount_--;
+        return prevHw;
+    }
+
+    void setRoot(uint32_t slot, uint64_t pdb2) {
+        if (slot < kFirstSlot || slot > kMaxVms || !slotActive_[slot]) return;
+        root_[slot] = pdb2;
+    }
+
+    uint64_t root(uint32_t slot) const {
+        if (slot < kFirstSlot || slot > kMaxVms || !slotActive_[slot]) return 0;
+        return root_[slot];
+    }
+
+    uint32_t hwVmid(uint32_t slot) const {
+        if (slot < kFirstSlot || slot > kMaxVms || !slotActive_[slot]) return 0;
+        return hwVmid_[slot];
+    }
+
+    uint32_t ownerOfHw(uint32_t vmid) const {
+        if (vmid < kFirstVmid || vmid > kLastVmid) return 0;
+        return hwOwner_[vmid];
+    }
+
+    bool slotActive(uint32_t slot) const {
+        return slot >= kFirstSlot && slot <= kMaxVms && slotActive_[slot];
+    }
+
+    uint32_t hwUsedMask() const {
+        uint32_t mask = 0;
+        for (uint32_t v = kFirstVmid; v <= kLastVmid; v++) {
+            if (hwOwner_[v] != 0) mask |= (1u << v);
+        }
+        return mask;
+    }
+
+    void taintHwVmid(uint32_t vmid) {
+        if (vmid < kFirstVmid || vmid > kLastVmid) return;
+        taintedMask_ |= (1u << vmid);
+        const uint32_t owner = hwOwner_[vmid];
+        if (owner >= kFirstSlot && owner <= kMaxVms && hwVmid_[owner] == vmid) {
+            hwVmid_[owner] = 0;
+        }
+        hwOwner_[vmid] = 0;
+    }
+
+    template <typename IsIdleFn>
+    MuxBindPlan planBind(uint32_t slot, IsIdleFn &&isIdle) const {
+        MuxBindPlan p{};
+        if (slot < kFirstSlot || slot > kMaxVms || !slotActive_[slot]) {
+            p.status = MuxPlanStatus::Invalid;
+            return p;
+        }
+        const uint32_t cur = hwVmid_[slot];
+        if (cur >= kFirstVmid && cur <= kLastVmid && !(taintedMask_ & (1u << cur)) && hwOwner_[cur] == slot) {
+            p.status = MuxPlanStatus::AlreadyBound;
+            p.hwVmid = cur;
+            return p;
+        }
+        bool anyUntainted = false;
+        for (uint32_t v = kFirstVmid; v <= kLastVmid; v++) {
+            if (taintedMask_ & (1u << v)) continue;
+            anyUntainted = true;
+            if (hwOwner_[v] == 0) {
+                p.status = MuxPlanStatus::FreeVmid;
+                p.hwVmid = v;
+                return p;
+            }
+        }
+        if (!anyUntainted) {
+            p.status = MuxPlanStatus::NoHwVmid;
+            return p;
+        }
+        uint32_t victimVmid = 0;
+        uint32_t victimSlot = 0;
+        uint64_t bestSeq = ~0ull;
+        for (uint32_t v = kFirstVmid; v <= kLastVmid; v++) {
+            if (taintedMask_ & (1u << v)) continue;
+            const uint32_t owner = hwOwner_[v];
+            if (owner < kFirstSlot || owner > kMaxVms || !slotActive_[owner]) continue;
+            if (!isIdle(owner)) continue;
+            if (victimVmid == 0 || lastUse_[owner] < bestSeq) {
+                victimVmid = v;
+                victimSlot = owner;
+                bestSeq = lastUse_[owner];
+            }
+        }
+        if (victimVmid != 0) {
+            p.status = MuxPlanStatus::EvictVmid;
+            p.hwVmid = victimVmid;
+            p.evictedSlot = victimSlot;
+            p.evictedRoot = root_[victimSlot];
+            return p;
+        }
+        p.status = MuxPlanStatus::AllBusy;
+        return p;
+    }
+
+    bool commitBind(uint32_t slot, uint32_t vmid) {
+        if (slot < kFirstSlot || slot > kMaxVms || !slotActive_[slot]) return false;
+        if (vmid < kFirstVmid || vmid > kLastVmid || (taintedMask_ & (1u << vmid))) return false;
+        const uint32_t prevVmid = hwVmid_[slot];
+        if (prevVmid == vmid && hwOwner_[vmid] == slot) {
+            lastUse_[slot] = ++seq_;
+            return true;
+        }
+        if (prevVmid >= kFirstVmid && prevVmid <= kLastVmid && hwOwner_[prevVmid] == slot) {
+            hwOwner_[prevVmid] = 0;
+        }
+        const uint32_t prevOwner = hwOwner_[vmid];
+        if (prevOwner >= kFirstSlot && prevOwner <= kMaxVms && prevOwner != slot) {
+            if (hwVmid_[prevOwner] == vmid) hwVmid_[prevOwner] = 0;
+            evictions_++;
+        }
+        hwOwner_[vmid] = static_cast<uint8_t>(slot);
+        hwVmid_[slot] = static_cast<uint8_t>(vmid);
+        lastUse_[slot] = ++seq_;
+        binds_++;
+        return true;
+    }
+
+    void reset() {
+        for (uint32_t s = 0; s <= kMaxVms; s++) {
+            slotActive_[s] = false;
+            root_[s] = 0;
+            hwVmid_[s] = 0;
+            lastUse_[s] = 0;
+        }
+        for (uint32_t v = 0; v <= kLastVmid; v++) hwOwner_[v] = 0;
+        seq_ = 0;
+        activeCount_ = 0;
+        peakCount_ = 0;
+        taintedMask_ = 0;
+        binds_ = 0;
+        evictions_ = 0;
+    }
+
+    uint32_t activeCount() const { return activeCount_; }
+    uint32_t peakCount() const { return peakCount_; }
+    uint64_t binds() const { return binds_; }
+    uint64_t evictions() const { return evictions_; }
+    uint32_t taintedMask() const { return taintedMask_; }
+
+private:
+    bool slotActive_[kMaxVms + 1] {false};
+    uint64_t root_[kMaxVms + 1] {0};
+    uint8_t hwVmid_[kMaxVms + 1] {0};
+    uint8_t hwOwner_[kLastVmid + 1] {0};
+    uint64_t lastUse_[kMaxVms + 1] {0};
+    uint64_t seq_ {0};
+    uint32_t activeCount_ {0};
+    uint32_t peakCount_ {0};
+    uint32_t taintedMask_ {0};
+    uint64_t binds_ {0};
+    uint64_t evictions_ {0};
 };
 
 }} // namespace rn_navi33::vm

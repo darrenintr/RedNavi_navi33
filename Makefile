@@ -615,6 +615,8 @@ test:
 	./build/navi33_vm_plan_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_vm_test.cpp -o build/navi33_vm_test
 	./build/navi33_vm_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_vm_mux_test.cpp -o build/navi33_vm_mux_test
+	./build/navi33_vm_mux_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_va_ranges_test.cpp -o build/rn_va_ranges_test
 	./build/rn_va_ranges_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_share_test.cpp -o build/rn_share_test
