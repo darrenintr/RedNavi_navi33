@@ -238,6 +238,7 @@ struct rn_vk {
     VkPhysicalDeviceVulkan12Features videoFeatures12;
     VkPhysicalDeviceVulkan13Features videoFeatures13;
     VkPhysicalDeviceVideoMaintenance1FeaturesKHR videoMaint1;
+    VkPhysicalDeviceVideoDecodeVP9FeaturesKHR videoVP9;
 #define X(n) PFN_vk##n n;
     FUNCS(X)
     DFUNCS(X)
@@ -1230,7 +1231,14 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
                 VkPhysicalDeviceVulkan12Features q12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &q13};
                 VkPhysicalDeviceVulkan11Features q11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &q12};
                 VkPhysicalDeviceFeatures2 qf2Feat = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &q11};
+                const int vp9Sup = supports_extension(vk, VK_KHR_VIDEO_DECODE_VP9_EXTENSION_NAME);
+                vk->videoVP9.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_DECODE_VP9_FEATURES_KHR;
+                if (vp9Sup) {
+                    vk->videoVP9.pNext = q13.pNext;
+                    q13.pNext = &vk->videoVP9;
+                }
                 vk->GetPhysicalDeviceFeatures2(vk->pd, &qf2Feat);
+                if (!vk->videoVP9.videoDecodeVP9) vidOps &= ~VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
                 if (q12.timelineSemaphore && q13.synchronization2) {
                     vk->videoFeatures11 = want11;
                     vk->videoFeatures11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
@@ -1273,6 +1281,10 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
                     vk->videoFeatures12.pNext = &vk->videoFeatures13;
                     vk->videoFeatures13.pNext = (vm1Sup && vk->videoMaint1.videoMaintenance1) ? &vk->videoMaint1 : NULL;
                     vk->videoMaint1.pNext = NULL;
+                    if (vk->videoVP9.videoDecodeVP9) {
+                        vk->videoVP9.pNext = vk->videoFeatures13.pNext;
+                        vk->videoFeatures13.pNext = &vk->videoVP9;
+                    }
 
                     vk->videoFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
                     vk->videoFeatures2.features = want;

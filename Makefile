@@ -282,7 +282,9 @@ RN_AIR_NATIVE_VK13_HASH := c5ce5026f43315fbfaf7668edbf8cf18a1eb581581b259c47e5bf
 RN_AIR_ALLOWED_HASH ?=
 RN_AIR_LEGACY_FILES := llvm-dis spirv-val libSPIRV-Tools.dylib
 RN_AIR_FILES := librn_air2spirv.dylib libLLVM.dylib
-RN_FFMPEG_DIR ?= /Users/Shared/rednavi-video/lgpl-shared
+RN_FFMPEG_DIR ?= $(if $(wildcard build/ffmpeg-video/include/libavcodec/avcodec.h),$(abspath build/ffmpeg-video),/Users/Shared/rednavi-video/lgpl-shared)
+# FFmpeg installs a major-version symlink alongside each unversioned linker name.
+RN_FFMPEG_LIBS := $(wildcard $(RN_FFMPEG_DIR)/lib/libavutil.[0-9][0-9].dylib $(RN_FFMPEG_DIR)/lib/libavcodec.[0-9][0-9].dylib)
 MTL_VIDEO_CFLAGS := $(if $(wildcard $(RN_FFMPEG_DIR)/include/libavcodec/avcodec.h),-DRN_HAVE_FFMPEG_HEADERS=1 -I$(RN_FFMPEG_DIR)/include,-DRN_HAVE_FFMPEG_HEADERS=0)
 # The translator disassembles AIR bitcode in-process through the C API of this libLLVM shim: an
 # exec of llvm-dis is impossible inside the window server's sandbox. The shim links the bitcode
@@ -304,7 +306,7 @@ $(MTLBUNDLE): $(OUT)/vk/libLLVM.dylib
 endif
 endif
 # The licence of the translator travels with it: the library is LGPL-3.0-or-later, and section 4 of that licence asks for the texts to be there (RedNaviMTL/licenses).
-$(MTLBUNDLE): Makefile RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h $(wildcard RedNaviMTL/*.h) RedNavi/rn_uapi.h $(wildcard RedNaviMTL/licenses/*.txt) RedNaviMTL/Info.plist RedNaviMTL/allowlist.txt $(wildcard $(RN_RADV_DYLIB) $(addprefix $(RN_AIR_DIR)/,$(RN_AIR_FILES) $(RN_AIR_LEGACY_FILES)))
+$(MTLBUNDLE): Makefile $(RN_FFMPEG_LIBS) RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_cv_video.h $(wildcard RedNaviMTL/*.h) RedNavi/rn_uapi.h $(wildcard RedNaviMTL/licenses/*.txt) RedNaviMTL/Info.plist RedNaviMTL/allowlist.txt $(wildcard $(RN_RADV_DYLIB) $(addprefix $(RN_AIR_DIR)/,$(RN_AIR_FILES) $(RN_AIR_LEGACY_FILES)))
 	@if [ -f "$(RN_AIR_DIR)/librn_air2spirv.dylib" ]; then \
 	  h=$$(/usr/bin/shasum -a 256 "$(RN_AIR_DIR)/librn_air2spirv.dylib" | cut -d' ' -f1); \
 	  case "$$h" in "$(RN_AIR_PREPARED_HASH)"|"$(RN_AIR_ADHOC_HASH)"|"$(RN_AIR_FOR_DARREN_HASH)"|"$(RN_AIR_NATIVE_VK13_HASH)") ;; \
@@ -328,7 +330,8 @@ $(MTLBUNDLE): Makefile RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metal
 	for f in $$files; do \
 	  if [ -f "$(RN_AIR_DIR)/$$f" ]; then cp "$(RN_AIR_DIR)/$$f" $(MTLBUNDLE)/Contents/Resources/vk/ || exit 1; $(call SIGN,$(MTLBUNDLE)/Contents/Resources/vk/$$f); echo "the bundle has $$f"; fi; \
 	done
-	@for f in libavutil.59.dylib libavcodec.61.dylib; do \
+	@rm -f "$(MTLBUNDLE)/Contents/Resources/vk"/libavcodec.[0-9][0-9].dylib "$(MTLBUNDLE)/Contents/Resources/vk"/libavutil.[0-9][0-9].dylib
+	@for path in $(RN_FFMPEG_LIBS); do f=$$(basename "$$path"); \
 	  if [ -f "$(RN_FFMPEG_DIR)/lib/$$f" ]; then cp -L "$(RN_FFMPEG_DIR)/lib/$$f" "$(MTLBUNDLE)/Contents/Resources/vk/$$f" || exit 1; $(call SIGN,$(MTLBUNDLE)/Contents/Resources/vk/$$f); echo "the bundle has $$f"; fi; \
 	done
 	@mkdir -p $(MTLBUNDLE)/Contents/Resources/licenses; cp RedNaviMTL/licenses/*.txt $(MTLBUNDLE)/Contents/Resources/licenses/; echo "the bundle has the licence of the translator"
@@ -701,7 +704,7 @@ build/metal_pipeline_test: tests/host/metal_pipeline_test.c RedNaviMTL/rn_vk.c R
 test-metal-pipeline: build/metal_pipeline_test
 	python3 tests/host/metal_pipeline_trace_test.py $<
 
-build/metal_command_lifecycle_test: tests/host/metal_command_lifecycle_test.m RedNaviMTL/compute.m RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h $(wildcard RedNaviMTL/*.h)
+build/metal_command_lifecycle_test: tests/host/metal_command_lifecycle_test.m RedNaviMTL/compute.m RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_cv_video.h $(wildcard RedNaviMTL/*.h)
 	@mkdir -p build
 	$(CC) -fobjc-arc $(MTL_VIDEO_CFLAGS) -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo -IRedNaviMTL $< RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c \
 		-framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework CoreGraphics -framework ImageIO -framework VideoToolbox -framework CoreMedia -framework CoreVideo -o $@
@@ -717,3 +720,9 @@ build/metal_hang_test: tests/host/metal_hang_test.c RedNaviMTL/rn_hang.c RedNavi
 .PHONY: test-metal-hang
 test-metal-hang: build/metal_hang_test
 	./build/metal_hang_test
+
+# MP4 input via AVAssetReader passthrough. Redirect stdout to a raw reference file.
+build/rn_decode_vector: tests/video/rn_decode_vector.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_cv_video.h $(RN_FFMPEG_LIBS)
+	@mkdir -p build
+	clang -fobjc-arc -Wno-deprecated-declarations $(MTL_VIDEO_CFLAGS) -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo \
+	  tests/video/rn_decode_vector.m RedNaviVideo/rn_vk_video.c -framework AVFoundation -framework Foundation -framework CoreMedia -framework CoreVideo -o $@

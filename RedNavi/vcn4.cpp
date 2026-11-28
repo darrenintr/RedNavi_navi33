@@ -14,8 +14,8 @@
 // On the RX 7600 that path stops at the VCPU: the PSP owns the VCPU control register and the first cache
 // window on this part, and the driver's writes to them do not take (measured 2026-11-26: VCPU_CNTL stayed
 // 0x1ff00000, the cache window read back 0). rn_vcn4_dpg_prepare and rn_vcn4_dpg_finish follow the start
-// Linux really uses here, vcn_v4_0_start_dpg_mode with the indirect register list the PSP applies; that
-// one has not run on hardware yet. Everything is reached only with the boot-arg rednavi_navi33_vcn=1.
+// Linux really uses here, vcn_v4_0_start_dpg_mode with the indirect register list the PSP applies. On the
+// RX 7600 this reached step 16 with matching fence values and decoded H.264/HEVC reference frames. Everything is reached only with the boot-arg rednavi_navi33_vcn=1.
 
 #include <IOKit/IOLib.h>      // before compat headers: their min() macro breaks libkern.h
 #include <IOKit/IOLocks.h>

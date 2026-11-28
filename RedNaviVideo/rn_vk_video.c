@@ -3,7 +3,7 @@
 //
 // RedNaviVideo: Vulkan Video (RADV VCN 4.0) hardware decode backend.
 // - Pure BSD-3 bitstream helpers (avcC / hvcC / av1C / vpcC & AVCC/HVCC -> Annex-B).
-// - Dynamically loads pure-LGPL libavutil.59.dylib and libavcodec.61.dylib at runtime
+// - Dynamically loads LGPL FFmpeg libraries matching the build headers at runtime
 //   (no link-time FFmpeg dependency; user-replaceable shared libraries).
 // - Supports borrowing RedNaviMTL's open RADV VkDevice (zero extra hardware VMIDs)
 //   as well as opening a standalone RADV decode probe device.
@@ -240,6 +240,7 @@ typedef struct {
     void (*av_freep)(void *ptr);
     void (*av_log_set_level)(int level);
 
+    const AVCodecHWConfig *(*avcodec_get_hw_config)(const AVCodec *, int);
     const AVCodec *(*avcodec_find_decoder)(enum AVCodecID id);
     AVCodecContext *(*avcodec_alloc_context3)(const AVCodec *codec);
     int (*avcodec_open2)(AVCodecContext *avctx, const AVCodec *codec, AVDictionary **options);
@@ -273,6 +274,7 @@ struct rn_vk_video_ctx {
     VkPhysicalDeviceVulkan12Features             owned_f12;
     VkPhysicalDeviceVulkan13Features             owned_f13;
     VkPhysicalDeviceVideoMaintenance1FeaturesKHR owned_vm1;
+    VkPhysicalDeviceVideoDecodeVP9FeaturesKHR owned_vp9;
 };
 
 struct rn_vk_video_session {
@@ -283,6 +285,8 @@ struct rn_vk_video_session {
     AVPacket            *pkt;
     AVFrame             *hw_frame;
     AVFrame             *sw_frame;
+    rn_vk_video_picture_fn picture_output;
+    void                *picture_ctx;
     uint8_t             *pkt_buf;
     size_t               pkt_cap;
 };
@@ -305,8 +309,8 @@ static bool rn_try_open_ff_pair(rn_ff_api_t *ff, const char *dir) {
     if (!dir || !dir[0]) return false;
     char avu_path[1024];
     char avc_path[1024];
-    snprintf(avu_path, sizeof(avu_path), "%s/libavutil.59.dylib", dir);
-    snprintf(avc_path, sizeof(avc_path), "%s/libavcodec.61.dylib", dir);
+    snprintf(avu_path, sizeof(avu_path), "%s/libavutil.%d.dylib", dir, LIBAVUTIL_VERSION_MAJOR);
+    snprintf(avc_path, sizeof(avc_path), "%s/libavcodec.%d.dylib", dir, LIBAVCODEC_VERSION_MAJOR);
     if (access(avu_path, R_OK) != 0 || access(avc_path, R_OK) != 0) return false;
 
     void *lavu = dlopen(avu_path, RTLD_NOW | RTLD_LOCAL);
@@ -368,7 +372,7 @@ static bool rn_load_ffmpeg(rn_ff_api_t *ff, const char *av_dir_override) {
     if (!opened) {
         if (!ff->load_err[0]) {
             snprintf(ff->load_err, sizeof(ff->load_err),
-                     "libavcodec.61.dylib / libavutil.59.dylib not found");
+                     "libavcodec.%d / libavutil.%d not found", LIBAVCODEC_VERSION_MAJOR, LIBAVUTIL_VERSION_MAJOR);
         }
         return false;
     }
@@ -399,6 +403,7 @@ static bool rn_load_ffmpeg(rn_ff_api_t *ff, const char *av_dir_override) {
     RN_RESOLVE_AV(ff->lavu, av_freep);
     RN_RESOLVE_AV(ff->lavu, av_log_set_level);
 
+    RN_RESOLVE_AV(ff->lavc, avcodec_get_hw_config);
     RN_RESOLVE_AV(ff->lavc, avcodec_find_decoder);
     RN_RESOLVE_AV(ff->lavc, avcodec_alloc_context3);
     RN_RESOLVE_AV(ff->lavc, avcodec_open2);
@@ -418,32 +423,83 @@ static bool rn_load_ffmpeg(rn_ff_api_t *ff, const char *av_dir_override) {
     return true;
 }
 
-static void rn_populate_caps_from_ops(rn_vk_video_caps_t *caps, uint32_t video_ops) {
-    // Only advertise codecs supported by BOTH RADV VCN 4.0 and FFmpeg 7.1.1 Vulkan hwaccel.
-    // (FFmpeg 7.1.1 does not implement vp9_vulkan hwaccel, so VP9 stays on software/fallback.)
-    caps->codecs_mask = 0;
-    if (video_ops & VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR) {
-        caps->codecs_mask |= RN_VDEC_MASK_H264;
-        caps->max_width[RN_VDEC_H264] = 4096;
-        caps->max_height[RN_VDEC_H264] = 4096;
-        caps->max_dpb_slots[RN_VDEC_H264] = 17;
-        caps->nv12_supported[RN_VDEC_H264] = true;
-    }
-    if (video_ops & VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR) {
-        caps->codecs_mask |= RN_VDEC_MASK_HEVC;
-        caps->max_width[RN_VDEC_HEVC] = 8192;
-        caps->max_height[RN_VDEC_HEVC] = 4352;
-        caps->max_dpb_slots[RN_VDEC_HEVC] = 17;
-        caps->nv12_supported[RN_VDEC_HEVC] = true;
-        caps->p010_supported[RN_VDEC_HEVC] = true;
-    }
-    if (video_ops & VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR) {
-        caps->codecs_mask |= RN_VDEC_MASK_AV1;
-        caps->max_width[RN_VDEC_AV1] = 8192;
-        caps->max_height[RN_VDEC_AV1] = 4352;
-        caps->max_dpb_slots[RN_VDEC_AV1] = 9;
-        caps->nv12_supported[RN_VDEC_AV1] = true;
-        caps->p010_supported[RN_VDEC_AV1] = true;
+static const enum AVCodecID rn_codec_ids[] = {
+    [RN_VDEC_H264] = AV_CODEC_ID_H264, [RN_VDEC_HEVC] = AV_CODEC_ID_HEVC,
+    [RN_VDEC_VP9] = AV_CODEC_ID_VP9, [RN_VDEC_AV1] = AV_CODEC_ID_AV1,
+};
+
+static void rn_probe_video_caps(rn_vk_video_ctx_t *ctx, VkInstance inst, VkPhysicalDevice pd,
+                                PFN_vkGetInstanceProcAddr gipa, uint32_t ops,
+                                const char *const *exts, uint32_t ext_count) {
+    PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR query =
+        (PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR)gipa(inst, "vkGetPhysicalDeviceVideoCapabilitiesKHR");
+    if (!query) return;
+    const struct {
+        VkVideoCodecOperationFlagBitsKHR op;
+        const char *extension;
+    } codecs[] = {
+        [RN_VDEC_H264] = {VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR, VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME},
+        [RN_VDEC_HEVC] = {VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR, VK_KHR_VIDEO_DECODE_H265_EXTENSION_NAME},
+        [RN_VDEC_VP9] = {VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR, VK_KHR_VIDEO_DECODE_VP9_EXTENSION_NAME},
+        [RN_VDEC_AV1] = {VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR, VK_KHR_VIDEO_DECODE_AV1_EXTENSION_NAME},
+    };
+    rn_vk_video_caps_t *caps = &ctx->caps;
+    for (int c = 0; c < RN_VDEC_CODEC_COUNT; c++) {
+        if (!(ops & codecs[c].op)) continue;
+        uint32_t e = 0;
+        while (e < ext_count && strcmp(exts[e], codecs[c].extension)) e++;
+        if (e == ext_count) continue;
+        const AVCodec *codec = ctx->ff.avcodec_find_decoder(rn_codec_ids[c]);
+        if (!codec) continue;
+        const AVCodecHWConfig *hw;
+        int i = 0;
+        while ((hw = ctx->ff.avcodec_get_hw_config(codec, i++)) &&
+               hw->pix_fmt != AV_PIX_FMT_VULKAN) {}
+        if (!hw) continue;
+
+        for (unsigned depth = 8; depth <= 10; depth += 2) {
+            if (c == RN_VDEC_H264 && depth != 8) continue;
+            VkVideoDecodeH264ProfileInfoKHR h264 = {
+                .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PROFILE_INFO_KHR,
+                .stdProfileIdc = STD_VIDEO_H264_PROFILE_IDC_HIGH,
+                .pictureLayout = VK_VIDEO_DECODE_H264_PICTURE_LAYOUT_PROGRESSIVE_KHR};
+            VkVideoDecodeH265ProfileInfoKHR hevc = {
+                .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_PROFILE_INFO_KHR,
+                .stdProfileIdc = depth == 8 ? STD_VIDEO_H265_PROFILE_IDC_MAIN : STD_VIDEO_H265_PROFILE_IDC_MAIN_10};
+            VkVideoDecodeVP9ProfileInfoKHR vp9 = {
+                .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_VP9_PROFILE_INFO_KHR,
+                .stdProfile = depth == 8 ? STD_VIDEO_VP9_PROFILE_0 : STD_VIDEO_VP9_PROFILE_2};
+            VkVideoDecodeAV1ProfileInfoKHR av1 = {
+                .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR,
+                .stdProfile = STD_VIDEO_AV1_PROFILE_MAIN};
+            const void *profiles[] = {&h264, &hevc, &vp9, &av1};
+            VkVideoComponentBitDepthFlagsKHR bits = depth == 8 ? VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR :
+                                                                 VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR;
+            VkVideoProfileInfoKHR profile = {
+                .sType = VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR, .pNext = profiles[c],
+                .videoCodecOperation = codecs[c].op, .chromaSubsampling = VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR,
+                .lumaBitDepth = bits, .chromaBitDepth = bits};
+            VkVideoDecodeH264CapabilitiesKHR ch = {.sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_CAPABILITIES_KHR};
+            VkVideoDecodeH265CapabilitiesKHR ce = {.sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_CAPABILITIES_KHR};
+            VkVideoDecodeVP9CapabilitiesKHR cv = {.sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_VP9_CAPABILITIES_KHR};
+            VkVideoDecodeAV1CapabilitiesKHR ca = {.sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR};
+            void *details[] = {&ch, &ce, &cv, &ca};
+            VkVideoDecodeCapabilitiesKHR dec = {.sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR, .pNext = details[c]};
+            VkVideoCapabilitiesKHR cap = {.sType = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR, .pNext = &dec};
+            if (query(pd, &profile, &cap) != VK_SUCCESS) continue;
+            // Expose bounds common to all supported bit depths.
+            if (!caps->max_width[c] || cap.maxCodedExtent.width < caps->max_width[c])
+                caps->max_width[c] = cap.maxCodedExtent.width;
+            if (!caps->max_height[c] || cap.maxCodedExtent.height < caps->max_height[c])
+                caps->max_height[c] = cap.maxCodedExtent.height;
+            if (!caps->max_dpb_slots[c] || cap.maxDpbSlots < caps->max_dpb_slots[c])
+                caps->max_dpb_slots[c] = cap.maxDpbSlots;
+            caps->codecs_mask |= 1u << c;
+            if (depth == 8) caps->nv12_supported[c] = true;
+            else caps->p010_supported[c] = true;
+            caps->coincide_dpb[c] = !!(dec.flags & VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_COINCIDE_BIT_KHR);
+            caps->distinct_dpb[c] = !!(dec.flags & VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_DISTINCT_BIT_KHR);
+        }
     }
 }
 
@@ -507,8 +563,7 @@ static int rn_init_ff_hwdevice(rn_vk_video_ctx_t *ctx,
         .flags = VK_QUEUE_VIDEO_DECODE_BIT_KHR,
         .video_caps = (VkVideoCodecOperationFlagBitsKHR)video_ops,
     };
-    vk_hw->lock_queue = NULL;
-    vk_hw->unlock_queue = NULL;
+
 
     int err = ctx->ff.av_hwdevice_ctx_init(hw_ref);
     if (err < 0) {
@@ -576,7 +631,8 @@ rn_vk_video_ctx_t *rn_vk_video_open_shared(const rn_vk_video_shared_device_t *sh
 
     ctx->caps.device_opened = true;
     ctx->caps.has_video_queue = true;
-    rn_populate_caps_from_ops(&ctx->caps, shared->video_codec_ops);
+    rn_probe_video_caps(ctx, shared->instance, shared->physical_device, gipa, shared->video_codec_ops,
+                        shared->enabled_dev_extensions, shared->enabled_dev_extension_count);
     snprintf(ctx->caps.status_reason, sizeof(ctx->caps.status_reason), "ok (shared VkDevice)");
     if (caps_out) *caps_out = ctx->caps;
     return ctx;
@@ -742,6 +798,7 @@ rn_vk_video_ctx_t *rn_vk_video_open(const char *vk_dir_override, rn_vk_video_cap
         VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME,
         VK_KHR_VIDEO_DECODE_H265_EXTENSION_NAME,
         VK_KHR_VIDEO_DECODE_AV1_EXTENSION_NAME,
+        VK_KHR_VIDEO_DECODE_VP9_EXTENSION_NAME,
         VK_KHR_VIDEO_MAINTENANCE_1_EXTENSION_NAME,
         VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
     };
@@ -752,6 +809,7 @@ rn_vk_video_ctx_t *rn_vk_video_open(const char *vk_dir_override, rn_vk_video_cap
         }
     }
     int has_vm1 = exts ? rn_has_ext(exts, n_ext, VK_KHR_VIDEO_MAINTENANCE_1_EXTENSION_NAME) : 0;
+    bool has_vp9 = exts && rn_has_ext(exts, n_ext, VK_KHR_VIDEO_DECODE_VP9_EXTENSION_NAME);
     free(exts);
 
     VkPhysicalDeviceVideoMaintenance1FeaturesKHR qvm1 = {
@@ -773,7 +831,13 @@ rn_vk_video_ctx_t *rn_vk_video_open(const char *vk_dir_override, rn_vk_video_cap
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
         .pNext = &q11,
     };
+    ctx->owned_vp9.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_DECODE_VP9_FEATURES_KHR;
+    if (has_vp9) {
+        ctx->owned_vp9.pNext = q13.pNext;
+        q13.pNext = &ctx->owned_vp9;
+    }
     getFeat2(ctx->vk_pd, &qf2_feat);
+    if (!ctx->owned_vp9.videoDecodeVP9) vid_ops &= ~VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
 
     if (!q12.timelineSemaphore || !q13.synchronization2) {
         snprintf(ctx->caps.status_reason, sizeof(ctx->caps.status_reason),
@@ -802,6 +866,10 @@ rn_vk_video_ctx_t *rn_vk_video_open(const char *vk_dir_override, rn_vk_video_cap
     ctx->owned_f11.pNext = &ctx->owned_f12;
     ctx->owned_f12.pNext = &ctx->owned_f13;
     ctx->owned_f13.pNext = (has_vm1 && ctx->owned_vm1.videoMaintenance1) ? &ctx->owned_vm1 : NULL;
+    if (ctx->owned_vp9.videoDecodeVP9) {
+        ctx->owned_vp9.pNext = ctx->owned_f13.pNext;
+        ctx->owned_f13.pNext = &ctx->owned_vp9;
+    }
     ctx->owned_feat2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     ctx->owned_feat2.pNext = &ctx->owned_f11;
 
@@ -859,7 +927,7 @@ rn_vk_video_ctx_t *rn_vk_video_open(const char *vk_dir_override, rn_vk_video_cap
 
     ctx->caps.device_opened = true;
     ctx->caps.has_video_queue = true;
-    rn_populate_caps_from_ops(&ctx->caps, vid_ops);
+    rn_probe_video_caps(ctx, ctx->vk_inst, ctx->vk_pd, ctx->gipa, vid_ops, ctx->owned_dev_exts, ctx->owned_dev_ext_count);
     snprintf(ctx->caps.status_reason, sizeof(ctx->caps.status_reason), "ok");
     if (caps_out) *caps_out = ctx->caps;
     return ctx;
@@ -905,15 +973,14 @@ int rn_vk_video_session_create(rn_vk_video_ctx_t *ctx, const rn_vk_video_config_
     if (out_session) *out_session = NULL;
     if (!ctx || !cfg || !out_session) return -EINVAL;
     if (!ctx->caps.has_video_queue || !ctx->hw_dev_ref || !ctx->ff.loaded) return -ENODEV;
-    if (!(ctx->caps.codecs_mask & (1u << cfg->codec))) return -ENOTSUP;
+    if ((unsigned)cfg->codec >= RN_VDEC_CODEC_COUNT ||
+        cfg->extradata_size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE ||
+        (cfg->extradata_size && !cfg->extradata)) return -EINVAL;
+    if (!(ctx->caps.codecs_mask & (1u << cfg->codec)) ||
+        !cfg->width || cfg->width > ctx->caps.max_width[cfg->codec] ||
+        !cfg->height || cfg->height > ctx->caps.max_height[cfg->codec]) return -ENOTSUP;
 
-    enum AVCodecID cid = AV_CODEC_ID_NONE;
-    if (cfg->codec == RN_VDEC_H264) cid = AV_CODEC_ID_H264;
-    else if (cfg->codec == RN_VDEC_HEVC) cid = AV_CODEC_ID_HEVC;
-    else if (cfg->codec == RN_VDEC_AV1) cid = AV_CODEC_ID_AV1;
-    else return -ENOTSUP;
-
-    const AVCodec *codec = ctx->ff.avcodec_find_decoder(cid);
+    const AVCodec *codec = ctx->ff.avcodec_find_decoder(rn_codec_ids[cfg->codec]);
     if (!codec) return -ENOTSUP;
 
     rn_vk_video_session_t *s = (rn_vk_video_session_t *)calloc(1, sizeof(*s));
@@ -982,6 +1049,75 @@ void rn_vk_video_session_destroy(rn_vk_video_session_t *session) {
     free(session);
 }
 
+struct rn_vk_video_picture {
+    rn_vk_video_session_t *session;
+    enum AVPixelFormat format;
+};
+
+void rn_vk_video_set_picture_output(rn_vk_video_session_t *session,
+                                    rn_vk_video_picture_fn output, void *user_ctx) {
+    if (!session) return;
+    pthread_mutex_lock(&session->lock);
+    session->picture_output = output;
+    session->picture_ctx = user_ctx;
+    pthread_mutex_unlock(&session->lock);
+}
+
+typedef struct {
+    void *owner;
+    void (*release)(void *);
+} rn_plane_owner_t;
+
+static void rn_plane_unref(void *opaque, uint8_t *data) {
+    (void)data;
+    rn_plane_owner_t *ref = opaque;
+    ref->release(ref->owner);
+    free(ref);
+}
+
+int rn_vk_video_transfer_picture(rn_vk_video_picture_t *picture,
+                                 const rn_vk_video_frame_out_t *out, void *owner,
+                                 void (*retain)(void *), void (*release)(void *)) {
+    if (!picture || !out || !owner || !retain || !release) return -EINVAL;
+    rn_vk_video_session_t *s = picture->session;
+    rn_ff_api_t *ff = &s->ctx->ff;
+    AVFrame *dst = s->sw_frame;
+    const unsigned depth = picture->format == AV_PIX_FMT_NV12 ? 8 : 10;
+    if (out->width != (unsigned)s->hw_frame->width || out->height != (unsigned)s->hw_frame->height ||
+        out->bit_depth != depth || !out->y_plane || !out->uv_plane) return -EINVAL;
+    size_t bytes = depth == 8 ? 1 : 2;
+    if (out->y_stride < out->width * bytes || out->y_stride > INT_MAX ||
+        out->uv_stride < ((out->width + 1u) / 2u) * 2 * bytes || out->uv_stride > INT_MAX)
+        return -EINVAL;
+
+    dst->format = picture->format;
+    dst->width = out->width;
+    dst->height = out->height;
+    dst->data[0] = out->y_plane;
+    dst->data[1] = out->uv_plane;
+    dst->linesize[0] = (int)out->y_stride;
+    dst->linesize[1] = (int)out->uv_stride;
+    int rc = -ENOMEM;
+    for (int plane = 0; plane < 2; plane++) {
+        size_t rows = plane ? (out->height + 1u) / 2u : out->height;
+        rn_plane_owner_t *ref = malloc(sizeof(*ref));
+        if (!ref) goto done;
+        ref->owner = owner;
+        ref->release = release;
+        retain(owner);
+        dst->buf[plane] = ff->av_buffer_create(dst->data[plane], rows * dst->linesize[plane],
+                                               rn_plane_unref, ref, 0);
+        if (!dst->buf[plane]) {
+            rn_plane_unref(ref, NULL);
+            goto done;
+        }
+    }
+    rc = ff->av_hwframe_transfer_data(dst, s->hw_frame, 0);
+done:
+    ff->av_frame_unref(dst);
+    return rc;
+}
+
 static int rn_drain_frames_locked(rn_vk_video_session_t *s,
                                   rn_vk_video_emit_fn emit_cb,
                                   void *user_ctx,
@@ -1004,6 +1140,25 @@ static int rn_drain_frames_locked(rn_vk_video_session_t *s,
             return -ENOTSUP;
         }
 
+        void *opaque = NULL;
+        if (s->hw_frame->opaque_ref && s->hw_frame->opaque_ref->data) {
+            rn_opaque_box_t *box = (rn_opaque_box_t *)s->hw_frame->opaque_ref->data;
+            opaque = box->frame_opaque;
+        }
+
+        if (s->picture_output) {
+            AVHWFramesContext *frames = (AVHWFramesContext *)s->hw_frame->hw_frames_ctx->data;
+            rn_vk_video_picture_t picture = {s, frames->sw_format};
+            unsigned depth = frames->sw_format == AV_PIX_FMT_NV12 ? 8 :
+                             frames->sw_format == AV_PIX_FMT_P010LE ? 10 : 0;
+            rc = depth ? s->picture_output(s->picture_ctx, opaque, &picture,
+                                           s->hw_frame->width, s->hw_frame->height, depth) : -ENOTSUP;
+            ctx->ff.av_frame_unref(s->hw_frame);
+            if (rc < 0) return rc;
+            emitted++;
+            continue;
+        }
+
         rc = ctx->ff.av_hwframe_transfer_data(s->sw_frame, s->hw_frame, 0);
         if (rc < 0) {
             ctx->ff.av_frame_unref(s->sw_frame);
@@ -1018,12 +1173,6 @@ static int rn_drain_frames_locked(rn_vk_video_session_t *s,
             ctx->ff.av_frame_unref(s->sw_frame);
             ctx->ff.av_frame_unref(s->hw_frame);
             return -ENOTSUP;
-        }
-
-        void *opaque = NULL;
-        if (s->hw_frame->opaque_ref && s->hw_frame->opaque_ref->data) {
-            rn_opaque_box_t *box = (rn_opaque_box_t *)s->hw_frame->opaque_ref->data;
-            opaque = box->frame_opaque;
         }
 
         if (emit_cb) {
@@ -1042,14 +1191,14 @@ static int rn_drain_frames_locked(rn_vk_video_session_t *s,
     }
 }
 
-int rn_vk_video_decode_submit(rn_vk_video_session_t *session,
+int rn_vk_video_decode_submit_timed(rn_vk_video_session_t *session,
                               const uint8_t *sample_data, size_t sample_size,
-                              bool is_keyframe, int64_t pts,
+                              bool is_keyframe, int64_t pts, int64_t dts,
                               void *frame_opaque,
                               rn_vk_video_opaque_release_fn opaque_release,
                               rn_vk_video_emit_fn emit_cb,
                               void *user_ctx) {
-    if (!session || !session->avctx || !sample_data || sample_size == 0) {
+    if (!session || !session->avctx || !sample_data || sample_size == 0 || sample_size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) {
         if (opaque_release) opaque_release(frame_opaque);
         return -EINVAL;
     }
@@ -1075,7 +1224,7 @@ int rn_vk_video_decode_submit(rn_vk_video_session_t *session,
     session->pkt->data = session->pkt_buf;
     session->pkt->size = (int)sample_size;
     session->pkt->pts = pts;
-    session->pkt->dts = pts;
+    session->pkt->dts = dts;
     if (is_keyframe) session->pkt->flags |= AV_PKT_FLAG_KEY;
 
     if (frame_opaque || opaque_release) {
@@ -1125,6 +1274,10 @@ int rn_vk_video_decode_flush(rn_vk_video_session_t *session,
     rn_vk_video_ctx_t *ctx = session->ctx;
     pthread_mutex_lock(&session->lock);
     int rc = ctx->ff.avcodec_send_packet(session->avctx, NULL);
+    if (rc == AVERROR(EAGAIN)) {
+        rc = rn_drain_frames_locked(session, emit_cb, user_ctx, NULL);
+        if (rc == 0) rc = ctx->ff.avcodec_send_packet(session->avctx, NULL);
+    }
     if (rc == 0 || rc == AVERROR_EOF) {
         rc = rn_drain_frames_locked(session, emit_cb, user_ctx, NULL);
     }
@@ -1229,6 +1382,18 @@ int rn_vk_video_session_create(rn_vk_video_ctx_t *ctx, const rn_vk_video_config_
 
 void rn_vk_video_session_destroy(rn_vk_video_session_t *session) { free(session); }
 
+void rn_vk_video_set_picture_output(rn_vk_video_session_t *session,
+                                    rn_vk_video_picture_fn output, void *user_ctx) {
+    (void)session; (void)output; (void)user_ctx;
+}
+
+int rn_vk_video_transfer_picture(rn_vk_video_picture_t *picture,
+                                 const rn_vk_video_frame_out_t *out, void *owner,
+                                 void (*retain)(void *), void (*release)(void *)) {
+    (void)picture; (void)out; (void)owner; (void)retain; (void)release;
+    return -ENOTSUP;
+}
+
 int rn_vk_video_decode_frame(rn_vk_video_session_t *session,
                              const uint8_t *sample_data, size_t sample_size,
                              bool is_keyframe, uint64_t pts_ns,
@@ -1237,14 +1402,14 @@ int rn_vk_video_decode_frame(rn_vk_video_session_t *session,
     return -ENOTSUP;
 }
 
-int rn_vk_video_decode_submit(rn_vk_video_session_t *session,
+int rn_vk_video_decode_submit_timed(rn_vk_video_session_t *session,
                               const uint8_t *sample_data, size_t sample_size,
-                              bool is_keyframe, int64_t pts,
+                              bool is_keyframe, int64_t pts, int64_t dts,
                               void *frame_opaque,
                               rn_vk_video_opaque_release_fn opaque_release,
                               rn_vk_video_emit_fn emit_cb,
                               void *user_ctx) {
-    (void)session; (void)sample_data; (void)sample_size; (void)is_keyframe; (void)pts;
+    (void)session; (void)sample_data; (void)sample_size; (void)is_keyframe; (void)pts; (void)dts;
     (void)emit_cb; (void)user_ctx;
     if (opaque_release) opaque_release(frame_opaque);
     return -ENOTSUP;
@@ -1258,3 +1423,13 @@ int rn_vk_video_decode_flush(rn_vk_video_session_t *session,
 }
 
 #endif
+
+int rn_vk_video_decode_submit(rn_vk_video_session_t *session,
+                              const uint8_t *sample_data, size_t sample_size,
+                              bool is_keyframe, int64_t pts, void *frame_opaque,
+                              rn_vk_video_opaque_release_fn opaque_release,
+                              rn_vk_video_emit_fn emit_cb, void *user_ctx) {
+    return rn_vk_video_decode_submit_timed(session, sample_data, sample_size, is_keyframe,
+                                          pts, INT64_MIN, frame_opaque, opaque_release,
+                                          emit_cb, user_ctx);
+}

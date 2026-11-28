@@ -1,0 +1,54 @@
+# Navi 33 video decode through Vulkan Video
+
+<!-- rn-card-note -->
+> **Which card this file is about.** This file is about the **RX 7600**
+> (Navi 33, `1002:7480`, GC 11.0.2). Do not carry VCN, memory-hub or firmware
+> numbers from it to the RX 7800 XT (Navi 32, GC 11.0.3); the two card lines
+> are listed in `docs/navi33/NAVI33_HARDCODING_AUDIT.md`.
+
+Status: the decoder path and its standalone vector harness are implemented.
+The byte-for-byte RX 7600 results recorded by the change authors on
+2026-11-28 are in `tests/video/README.md`; they were not rerun while this
+series was being split.
+
+## Shape of the path
+
+- VCN 4.0 is reached through the Vulkan Video interface of the RADV device
+  that the Metal plug-in already opens. The video code does not open a second
+  user-client connection and does not take a second VMID.
+- `RedNaviVideo/rn_vk_video.c` dynamically loads user-replaceable LGPL
+  `libavcodec` and `libavutil` builds with `dlopen`; the plug-in has no
+  link-time dependency on FFmpeg.
+- `scripts/build_video_ffmpeg.sh` builds the pinned FFmpeg 8.1.3 decoder
+  pair into `build/ffmpeg-video`. It enables only Vulkan video decoding for
+  H.264, HEVC, VP9 and AV1, checks the archive's SHA-256, and requires the
+  four Vulkan hwaccel configuration symbols to be present before installing.
+- `RedNaviVideo/ffmpeg-av1-output-opaque.patch` is applied to that build.
+  It preserves the presenting packet's callback token when AV1 displays an
+  existing reference frame; without it the VideoToolbox callback can be
+  associated with the wrong packet.
+- `RedNaviMTL/rn_vt_bridge.m` accepts VideoToolbox decompression sessions
+  for the codecs the Vulkan device reports, submits their packets with their
+  presentation and decode timestamps, keeps callback metadata alive until the
+  backend has released it, and returns bi-planar NV12 or P010 pixel buffers.
+- `RedNaviMTL/rn_vk.c` carries the VP9 video feature struct in the device
+  feature chain so VP9 is enabled only when the driver actually exposes it.
+
+## Validation harness
+
+`tests/video/rn_decode_vector.m` reads an MP4 through AVAssetReader, submits
+compressed samples in order, drains delayed frames, checks callback ordering,
+and writes the visible rows of the two IOSurface planes. The exact comparison
+command is in `tests/video/README.md`; a software FFmpeg decode is the
+reference. A failed decode, an empty output or a timestamp regression exits
+nonzero.
+
+The harness needs a working VCN decode queue on real hardware. It is not a
+host-only test and it is not proof of browser zero-copy presentation.
+
+## Licence boundary
+
+The FFmpeg libraries remain replaceable shared libraries. Their LGPL-2.1
+text is already carried in `RedNaviMTL/licenses/LGPL-2.1.txt`; `NOTICE`
+names the pinned build recipe and the AV1 metadata patch. No FFmpeg binary
+or source archive is committed.

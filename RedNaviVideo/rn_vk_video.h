@@ -99,6 +99,21 @@ typedef struct {
     size_t   uv_stride;
 } rn_vk_video_frame_out_t;
 
+// Optional output for callers supplying their own planes. The picture is valid
+// for the duration of the callback. Each imported plane holds a reference to
+// its owner until the Vulkan backend releases that mapping.
+typedef struct rn_vk_video_picture rn_vk_video_picture_t;
+typedef int (*rn_vk_video_picture_fn)(void *user_ctx, void *frame_opaque,
+                                      rn_vk_video_picture_t *picture,
+                                      uint32_t width, uint32_t height, uint32_t depth);
+int rn_vk_video_transfer_picture(rn_vk_video_picture_t *picture,
+                                 const rn_vk_video_frame_out_t *out, void *owner,
+                                 void (*retain)(void *), void (*release)(void *));
+// Set before submitting packets. Applies to both submission and EOS drain,
+// taking precedence over the legacy plane callback.
+void rn_vk_video_set_picture_output(rn_vk_video_session_t *session,
+                                    rn_vk_video_picture_fn output, void *user_ctx);
+
 // Session lifecycle (requires caps->has_video_queue && codec supported).
 int rn_vk_video_session_create(rn_vk_video_ctx_t *ctx, const rn_vk_video_config_t *cfg,
                                rn_vk_video_session_t **out_session);
@@ -126,6 +141,15 @@ typedef void (*rn_vk_video_emit_fn)(void *user_ctx,
 int rn_vk_video_decode_submit(rn_vk_video_session_t *session,
                               const uint8_t *sample_data, size_t sample_size,
                               bool is_keyframe, int64_t pts,
+                              void *frame_opaque,
+                              rn_vk_video_opaque_release_fn opaque_release,
+                              rn_vk_video_emit_fn emit_cb,
+                              void *user_ctx);
+
+// PTS and DTS share a time base. INT64_MIN represents an unknown timestamp.
+int rn_vk_video_decode_submit_timed(rn_vk_video_session_t *session,
+                              const uint8_t *sample_data, size_t sample_size,
+                              bool is_keyframe, int64_t pts, int64_t dts,
                               void *frame_opaque,
                               rn_vk_video_opaque_release_fn opaque_release,
                               rn_vk_video_emit_fn emit_cb,
