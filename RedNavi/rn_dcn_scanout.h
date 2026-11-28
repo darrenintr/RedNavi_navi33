@@ -139,6 +139,12 @@ inline uint32_t busyMask(uint32_t inUse, uint32_t pending) {
     return mask;
 }
 
+// A known GPU destination may have stale host pixels after skipped readback.
+// Hold only while a reserved scanout surface is still owned by the display.
+inline bool holdLastFrame(bool knownDestination, uint32_t target) {
+    return knownDestination && target >= 1 && target <= Queue::kMaxSlots;
+}
+
 class AsyncHealth {
     static constexpr unsigned kWindow = 32;
     unsigned attempts = 0;

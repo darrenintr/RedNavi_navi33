@@ -898,14 +898,19 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
     IOService *probe = rnProbeService();
     const bool direct = probe && probe->getProperty("rednavi-dcn-direct-capable");
     bool reused = false;
-    if (direct && sw == width && sh == height &&
-        probe->callPlatformFunction("rednavi-dcn-present-surface", false,
+    if (direct && sw == width && sh == height) {
+        const IOReturn present = probe->callPlatformFunction("rednavi-dcn-present-surface", false,
             reinterpret_cast<void *>(static_cast<uintptr_t>(surf->getSurfaceID())),
-            reinterpret_cast<void *>(static_cast<uintptr_t>(surf->getUnlockSeed())), &reused, nullptr) == kIOReturnSuccess) {
-        if (!reused) rnPublishFrameCount("rednavi-accel2-dcn-flips", ++gDirectCount);
-        rnPublishDisplayReady();
-        IOLockUnlock(gXferLock);
-        return 0;
+            reinterpret_cast<void *>(static_cast<uintptr_t>(surf->getUnlockSeed())), &reused, nullptr);
+        // Busy means the probe retained a valid GPU frame because this
+        // destination's host copy may be stale. Do not copy or restore it.
+        if (present == kIOReturnSuccess || present == kIOReturnBusy) {
+            if (present == kIOReturnSuccess && !reused)
+                rnPublishFrameCount("rednavi-accel2-dcn-flips", ++gDirectCount);
+            rnPublishDisplayReady();
+            IOLockUnlock(gXferLock);
+            return 0;
+        }
     }
     IOMemoryDescriptor *md = surf->getMemoryDescriptor();
     if (!md) {

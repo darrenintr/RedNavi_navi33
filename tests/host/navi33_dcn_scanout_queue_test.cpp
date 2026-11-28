@@ -95,6 +95,11 @@ static void interleavedDestinations() {
 }
 
 int main() {
+    assert(!rn_dcn_scanout::holdLastFrame(false, 1));
+    assert(!rn_dcn_scanout::holdLastFrame(true, 0));
+    assert(!rn_dcn_scanout::holdLastFrame(true, 4));
+    for (uint32_t target = 1; target <= 3; ++target)
+        assert(rn_dcn_scanout::holdLastFrame(true, target));
     twoSlots();
     threeSlots();
     interleavedDestinations();

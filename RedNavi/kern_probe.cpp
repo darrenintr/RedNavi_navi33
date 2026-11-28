@@ -152,6 +152,7 @@
 #include "navi33_mp1_fwflags_smn_probe.h"
 #include "navi33_smu_mailbox_admission.h"
 #include "navi33_smu_mailbox_roundtrip.h"
+#include "navi33_smu_dpm.h"
 
 // P7.31: one atomic attempt claim shared by *all* Navi33 service
 // instances in this loaded Kext image. Never reset in stop()/start().
@@ -1249,6 +1250,7 @@ private:
     void fillScanout();
     void publishFramebuffer();
     void smuProbe(const char *property, bool send);
+    void configureNavi33SmuDpm(bool &transportQuarantined);
     void publishModes(const uint8_t *edid, size_t len);
     rn_mode selMode {};            // the mode the pipe is programmed for (boot-arg rednavi_mode=WxH@R, else the EDID's preferred, else 1080p60)
     uint32_t selRate {0x06};       // DisplayPort link rate code for that mode
@@ -2908,6 +2910,116 @@ void RedNaviProbe::smuProbe(const char *property, bool send) {
     }
     setProperty(property, out);
     out->release();
+}
+
+void RedNaviProbe::configureNavi33SmuDpm(bool &transportQuarantined) {
+    using namespace rn_navi33::smu_dpm;
+    static_assert(kMsgGetRunningSmuFeaturesLow == PPSMC_MSG_GetRunningSmuFeaturesLow, "SMU DPM msg mismatch");
+    static_assert(kMsgGetRunningSmuFeaturesHigh == PPSMC_MSG_GetRunningSmuFeaturesHigh, "SMU DPM msg mismatch");
+    static_assert(kMsgSetSoftMinByFreq == PPSMC_MSG_SetSoftMinByFreq, "SMU DPM msg mismatch");
+    static_assert(kMsgSetSoftMaxByFreq == PPSMC_MSG_SetSoftMaxByFreq, "SMU DPM msg mismatch");
+    static_assert(kMsgSetHardMinByFreq == PPSMC_MSG_SetHardMinByFreq, "SMU DPM msg mismatch");
+    static_assert(kMsgGetMinDpmFreq == PPSMC_MSG_GetMinDpmFreq, "SMU DPM msg mismatch");
+    static_assert(kMsgGetMaxDpmFreq == PPSMC_MSG_GetMaxDpmFreq, "SMU DPM msg mismatch");
+    static_assert(kMsgGetDpmFreqByIndex == PPSMC_MSG_GetDpmFreqByIndex, "SMU DPM msg mismatch");
+    static_assert(kMsgNotifyPowerSource == PPSMC_MSG_NotifyPowerSource, "SMU DPM msg mismatch");
+
+    auto readU32Arg = [&](const char *name, uint32_t &out, bool *present = nullptr) {
+        uint32_t val = 0;
+        if (PE_parse_boot_argn(name, &val, sizeof(val))) {
+            out = val;
+            if (present) *present = true;
+            return;
+        }
+        if (OSNumber *n = OSDynamicCast(OSNumber, getProperty(name))) {
+            out = n->unsigned32BitValue();
+            if (present) *present = true;
+        }
+    };
+
+    uint32_t dpmReq = 0, gfxclkReq = 0, uclkReq = 0, uclkLockArg = 0;
+    uint32_t liveScanoutArg = 0, fbArg = 0;
+    bool hasUclkLockArg = false;
+    readU32Arg("rednavi_navi33_smu_dpm", dpmReq);
+    readU32Arg("rednavi_navi33_gfxclk", gfxclkReq);
+    readU32Arg("rednavi_navi33_uclk", uclkReq);
+    readU32Arg("rednavi_navi33_uclk_lock", uclkLockArg, &hasUclkLockArg);
+    readU32Arg("rednavi_navi33_live_scanout", liveScanoutArg);
+    readU32Arg("rednavi_navi33_fb", fbArg);
+
+    Config cfg{};
+    cfg.dpmQueryRequested = (dpmReq == 1u);
+    cfg.displayActiveBoot = (liveScanoutArg != 0u) || (fbArg == 1u);
+    cfg.hasUclkLockArg = hasUclkLockArg;
+    cfg.uclkLockArg = uclkLockArg;
+    cfg.gfxclkReq = gfxclkReq;
+    cfg.uclkReq = uclkReq;
+
+    if (!resolvePolicy(cfg).shouldRun) return;
+
+    Transport tx{};
+    tx.ctx = &gpu;
+    tx.timeoutErrno = -ETIMEDOUT;
+    tx.send = [](void *ctx, uint32_t msg, uint32_t arg, uint32_t *out, uint32_t *resp) -> int {
+        return rn_smu13_send(static_cast<struct rn_device *>(ctx), msg, arg, out, resp, 1000000);
+    };
+
+    const Result res = apply(cfg, tx);
+    if (res.smuTimedOut) transportQuarantined = true;
+
+    OSDictionary *dpmOut = OSDictionary::withCapacity(44);
+    if (dpmOut) {
+        if (res.policy.queryFeatures) {
+            rnPublishOne(dpmOut, "running_lo_rc", static_cast<uint64_t>(static_cast<uint32_t>(res.runningLoRc)));
+            rnPublishOne(dpmOut, "running_lo", res.runningLo);
+            rnPublishOne(dpmOut, "running_hi_rc", static_cast<uint64_t>(static_cast<uint32_t>(res.runningHiRc)));
+            rnPublishOne(dpmOut, "running_hi", res.runningHi);
+            rnPublishOne(dpmOut, "power_source_rc", static_cast<uint64_t>(static_cast<uint32_t>(res.powerSourceRc)));
+        }
+        static const char *const clkNames[kClkCount] = {"gfx", "soc", "uclk", "fclk"};
+        for (uint32_t c = 0; c < kClkCount; ++c) {
+            if (!res.clocks[c].queried) continue;
+            char key[36];
+            snprintf(key, sizeof(key), "%s_count_rc", clkNames[c]);
+            rnPublishOne(dpmOut, key, static_cast<uint64_t>(static_cast<uint32_t>(res.clocks[c].countRc)));
+            snprintf(key, sizeof(key), "%s_count", clkNames[c]);
+            rnPublishOne(dpmOut, key, res.clocks[c].count);
+            snprintf(key, sizeof(key), "%s_min_mhz", clkNames[c]);
+            rnPublishOne(dpmOut, key, res.clocks[c].minMhz);
+            snprintf(key, sizeof(key), "%s_max_mhz", clkNames[c]);
+            rnPublishOne(dpmOut, key, res.clocks[c].maxMhz);
+        }
+        if (res.policy.pinGfxclk) {
+            rnPublishOne(dpmOut, "gfxclk_request_mhz", res.gfxclkRequestMhz);
+            rnPublishOne(dpmOut, "gfxclk_soft_max_rc", static_cast<uint64_t>(static_cast<uint32_t>(res.gfxclkSoftMaxRc)));
+            rnPublishOne(dpmOut, "gfxclk_soft_min_rc", static_cast<uint64_t>(static_cast<uint32_t>(res.gfxclkSoftMinRc)));
+        }
+        rnPublishOne(dpmOut, "uclk_lock_auto", res.policy.autoPinUclk ? 1u : 0u);
+        rnPublishOne(dpmOut, "uclk_lock_attempted", res.uclkLockAttempted ? 1u : 0u);
+        rnPublishOne(dpmOut, "uclk_locked", res.uclkLocked ? 1u : 0u);
+        rnPublishOne(dpmOut, "uclk_lock_skipped", res.uclkLockSkippedNoRange ? 1u : 0u);
+        rnPublishOne(dpmOut, "uclk_max_from_direct", res.uclkMaxFromDirectMsg ? 1u : 0u);
+        rnPublishOne(dpmOut, "uclk_request_mhz", res.uclkRequestMhz);
+        rnPublishOne(dpmOut, "uclk_soft_max_rc", static_cast<uint64_t>(static_cast<uint32_t>(res.uclkSoftMaxRc)));
+        rnPublishOne(dpmOut, "uclk_soft_min_rc", static_cast<uint64_t>(static_cast<uint32_t>(res.uclkSoftMinRc)));
+        rnPublishOne(dpmOut, "uclk_hard_min_rc", static_cast<uint64_t>(static_cast<uint32_t>(res.uclkHardMinRc)));
+        rnPublishOne(dpmOut, "smu_timed_out", res.smuTimedOut ? 1u : 0u);
+        setProperty("navi33-smu-dpm", dpmOut);
+        dpmOut->release();
+    }
+
+    IOLog("RedNavi: SMU DPM uclk_auto=%u attempted=%u locked=%u skipped=%u "
+          "uclk=%u..%u req=%u soft=(%d,%d) hard=%d feat=(0x%x,0x%x) timeout=%u\n",
+          res.policy.autoPinUclk ? 1u : 0u,
+          res.uclkLockAttempted ? 1u : 0u,
+          res.uclkLocked ? 1u : 0u,
+          res.uclkLockSkippedNoRange ? 1u : 0u,
+          res.clocks[kClkUclk].minMhz,
+          res.clocks[kClkUclk].maxMhz,
+          res.uclkRequestMhz,
+          res.uclkSoftMaxRc, res.uclkSoftMinRc, res.uclkHardMinRc,
+          res.runningLo, res.runningHi,
+          res.smuTimedOut ? 1u : 0u);
 }
 
 // Opt-in (rednavi_fb=1): tell the RedNaviFB kext (a separate bundle, see RedNaviFB/kern_fb.cpp) where the lit
@@ -7613,6 +7725,7 @@ IOReturn RedNaviProbe::presentDirectScanout(uint32_t id, uint32_t seed, bool *re
     if (reused) *reused = false;
     if (!modeLock || !navi33Card || !liveScanoutEnabled || !navi33Scan.known) return kIOReturnUnsupported;
     RNLockGuard guard(modeLock);
+    const bool knownDestination = directScanout.knows(id);
     const uint32_t surface = directScanout.take(id, seed);
     if (!directScanoutOwner) {
         // Early boot before WindowServer has acquired direct scanout: record
@@ -7628,7 +7741,13 @@ IOReturn RedNaviProbe::presentDirectScanout(uint32_t id, uint32_t seed, bool *re
         const int state = refreshNavi33Flip(base);
         if (state == kScanFailed) return recordDirectPresentation(kIOReturnIOError);
         const uint32_t target = state == kScanPending ? navi33Scan.pendingSurface : frontSurface;
-        if (!directScanout.alreadyPresented(id, seed, target)) return recordDirectPresentation(kIOReturnNotReady);
+        if (!directScanout.alreadyPresented(id, seed, target)) {
+            // GPU-only presentation can leave the host IOSurface at its boot
+            // contents. A missing frame must not restore that stale image.
+            recordDirectPresentation(kIOReturnNotReady);
+            return rn_dcn_scanout::holdLastFrame(knownDestination, target)
+                ? kIOReturnBusy : kIOReturnNotReady;
+        }
         navi33Scan.reusedFlips++;
         if (reused) *reused = true;
         return recordDirectPresentation(kIOReturnSuccess);
@@ -14357,97 +14476,10 @@ bool RedNaviProbe::start(IOService *provider) {
                                     IOSleep(1);
                                 }
                                 nativeRlc.imuScratch0 = rd(imuOffset);
-                                // W8 (opt-in, unverified on RX 7600 hardware): query Navi 33 SMU DPM tables
-                                // and optionally pin GFXCLK / UCLK soft frequency limits. Strictly gated so
-                                // normal boots send no additional SMU messages.
-                                uint32_t dpmReq = 0, gfxclkReq = 0, uclkReq = 0;
-                                if (!PE_parse_boot_argn("rednavi_navi33_smu_dpm", &dpmReq, sizeof(dpmReq))) {
-                                    if (OSNumber *n = OSDynamicCast(OSNumber, getProperty("rednavi_navi33_smu_dpm")))
-                                        dpmReq = n->unsigned32BitValue();
-                                }
-                                if (!PE_parse_boot_argn("rednavi_navi33_gfxclk", &gfxclkReq, sizeof(gfxclkReq))) {
-                                    if (OSNumber *n = OSDynamicCast(OSNumber, getProperty("rednavi_navi33_gfxclk")))
-                                        gfxclkReq = n->unsigned32BitValue();
-                                }
-                                if (!PE_parse_boot_argn("rednavi_navi33_uclk", &uclkReq, sizeof(uclkReq))) {
-                                    if (OSNumber *n = OSDynamicCast(OSNumber, getProperty("rednavi_navi33_uclk")))
-                                        uclkReq = n->unsigned32BitValue();
-                                }
-                                if (!nativeRlc.transportQuarantined && nativeRlc.gfxoffDisabled && nativeRlc.bootComplete &&
-                                    (dpmReq == 1 || (gfxclkReq >= 500 && gfxclkReq <= 2800) || (uclkReq >= 97 && uclkReq <= 1200))) {
-                                    OSDictionary *dpmOut = OSDictionary::withCapacity(32);
-                                    if (dpmOut) {
-                                        bool smuDead = false;
-                                        if (dpmReq == 1) {
-                                            uint32_t rlo = 0, rhi = 0, resp = 0;
-                                            int rcLo = rn_smu13_send(&gpu, PPSMC_MSG_GetRunningSmuFeaturesLow, 0, &rlo, &resp, 1000000);
-                                            rnPublishOne(dpmOut, "running_lo_rc", static_cast<uint64_t>(static_cast<uint32_t>(rcLo)));
-                                            rnPublishOne(dpmOut, "running_lo", rlo);
-                                            if (rcLo == -ETIMEDOUT) smuDead = true;
-                                            if (!smuDead) {
-                                                int rcHi = rn_smu13_send(&gpu, PPSMC_MSG_GetRunningSmuFeaturesHigh, 0, &rhi, &resp, 1000000);
-                                                rnPublishOne(dpmOut, "running_hi_rc", static_cast<uint64_t>(static_cast<uint32_t>(rcHi)));
-                                                rnPublishOne(dpmOut, "running_hi", rhi);
-                                                if (rcHi == -ETIMEDOUT) smuDead = true;
-                                            }
-                                            static const struct { const char *name; uint32_t id; } clks[] = {
-                                                {"gfx", 0}, {"soc", 1}, {"uclk", 2}, {"fclk", 3},
-                                            };
-                                            for (const auto &c : clks) {
-                                                if (smuDead) break;
-                                                uint32_t count = 0;
-                                                int rc = rn_smu13_send(&gpu, PPSMC_MSG_GetDpmFreqByIndex, (c.id << 16) | 0xffu, &count, &resp, 1000000);
-                                                char key[36];
-                                                snprintf(key, sizeof(key), "%s_count_rc", c.name);
-                                                rnPublishOne(dpmOut, key, static_cast<uint64_t>(static_cast<uint32_t>(rc)));
-                                                snprintf(key, sizeof(key), "%s_count", c.name);
-                                                rnPublishOne(dpmOut, key, count & 0x7fffffffu);
-                                                if (rc == -ETIMEDOUT) { smuDead = true; break; }
-                                                if (rc || (count & 0x7fffffffu) == 0 || (count & 0x7fffffffu) > 16) continue;
-                                                uint32_t minMhz = 0, maxMhz = 0;
-                                                const uint32_t topIdx = (count & 0x7fffffffu) - 1u;
-                                                int rcMin = rn_smu13_send(&gpu, PPSMC_MSG_GetDpmFreqByIndex, (c.id << 16) | 0u, &minMhz, &resp, 1000000);
-                                                if (rcMin == -ETIMEDOUT) { smuDead = true; break; }
-                                                int rcMax = rn_smu13_send(&gpu, PPSMC_MSG_GetDpmFreqByIndex, (c.id << 16) | topIdx, &maxMhz, &resp, 1000000);
-                                                if (rcMax == -ETIMEDOUT) { smuDead = true; break; }
-                                                snprintf(key, sizeof(key), "%s_min_mhz", c.name);
-                                                rnPublishOne(dpmOut, key, rcMin ? 0u : (minMhz & 0x7fffffffu));
-                                                snprintf(key, sizeof(key), "%s_max_mhz", c.name);
-                                                rnPublishOne(dpmOut, key, rcMax ? 0u : (maxMhz & 0x7fffffffu));
-                                            }
-                                            if (!smuDead) {
-                                                uint32_t res = 0;
-                                                int rcPwr = rn_smu13_send(&gpu, PPSMC_MSG_NotifyPowerSource, 0, &res, &resp, 1000000);
-                                                rnPublishOne(dpmOut, "power_source_rc", static_cast<uint64_t>(static_cast<uint32_t>(rcPwr)));
-                                                if (rcPwr == -ETIMEDOUT) smuDead = true;
-                                            }
-                                        }
-                                        if (!smuDead && gfxclkReq >= 500 && gfxclkReq <= 2800) {
-                                            uint32_t res = 0, resp = 0;
-                                            int rcMax = rn_smu13_send(&gpu, PPSMC_MSG_SetSoftMaxByFreq, (0u << 16) | gfxclkReq, &res, &resp, 1000000);
-                                            int rcMin = (rcMax == -ETIMEDOUT) ? -ETIMEDOUT
-                                                : rn_smu13_send(&gpu, PPSMC_MSG_SetSoftMinByFreq, (0u << 16) | gfxclkReq, &res, &resp, 1000000);
-                                            rnPublishOne(dpmOut, "gfxclk_request_mhz", gfxclkReq);
-                                            rnPublishOne(dpmOut, "gfxclk_soft_max_rc", static_cast<uint64_t>(static_cast<uint32_t>(rcMax)));
-                                            rnPublishOne(dpmOut, "gfxclk_soft_min_rc", static_cast<uint64_t>(static_cast<uint32_t>(rcMin)));
-                                            if (rcMax == -ETIMEDOUT || rcMin == -ETIMEDOUT) smuDead = true;
-                                        }
-                                        if (!smuDead && uclkReq >= 97 && uclkReq <= 1200) {
-                                            uint32_t res = 0, resp = 0;
-                                            int rcMax = rn_smu13_send(&gpu, PPSMC_MSG_SetSoftMaxByFreq, (2u << 16) | uclkReq, &res, &resp, 1000000);
-                                            int rcMin = (rcMax == -ETIMEDOUT) ? -ETIMEDOUT
-                                                : rn_smu13_send(&gpu, PPSMC_MSG_SetSoftMinByFreq, (2u << 16) | uclkReq, &res, &resp, 1000000);
-                                            rnPublishOne(dpmOut, "uclk_request_mhz", uclkReq);
-                                            rnPublishOne(dpmOut, "uclk_soft_max_rc", static_cast<uint64_t>(static_cast<uint32_t>(rcMax)));
-                                            rnPublishOne(dpmOut, "uclk_soft_min_rc", static_cast<uint64_t>(static_cast<uint32_t>(rcMin)));
-                                            if (rcMax == -ETIMEDOUT || rcMin == -ETIMEDOUT) smuDead = true;
-                                        }
-                                        if (smuDead) nativeRlc.transportQuarantined = true;
-                                        rnPublishOne(dpmOut, "smu_timed_out", smuDead ? 1u : 0u);
-                                        setProperty("navi33-smu-dpm", dpmOut);
-                                        dpmOut->release();
-                                    }
-                                }
+                                // Query Navi 33 SMU DPM state and pin UCLK on live-display boots to prevent
+                                // unsynchronized P-state switches from colliding with GOP DCN 3.2.1 scanout.
+                                if (!nativeRlc.transportQuarantined && nativeRlc.gfxoffDisabled && nativeRlc.bootComplete)
+                                    configureNavi33SmuDpm(nativeRlc.transportQuarantined);
                             }
                         }
                         publishCommand("navi33-native-autoload-command", result);
