@@ -37,6 +37,10 @@ typedef int (*translate_tg_fn)(unsigned, const void *, size_t, const char *, con
 static translate_tg_fn g_translate_tg;
 typedef int (*translate_rp_fn)(unsigned, const void *, size_t, const char *, const rn_air_const *, unsigned, const rn_air_tg *, unsigned, const rn_air_render_state *, rn_air_kernel_info *, uint32_t **, size_t *, char *, size_t);
 static translate_rp_fn g_translate_rp;
+typedef int (*translate_resources_fn)(const void *, size_t, const char *, const rn_air_const *, unsigned, const rn_air_tg *, unsigned, rn_air_kernel_info *, uint32_t **, size_t *, rn_air_compute_resources *, char *, size_t);
+static translate_resources_fn g_translate_compute_resources;
+typedef int (*inline_layout_fn)(const void *, size_t, const char *, const rn_air_const *, unsigned, unsigned, rn_air_inline_layout *, char *, size_t);
+static inline_layout_fn g_inline_layout;
 typedef int (*translate_pair_fn)(
     const void *, size_t, const char *, const rn_air_const *, unsigned,
     const void *, size_t, const char *, const rn_air_const *, unsigned,
@@ -47,7 +51,13 @@ typedef int (*translate_pair_fn)(
 static translate_pair_fn g_translate_pair;
 typedef void (*set_vk_device_fn)(void *, void *, void *);
 static set_vk_device_fn g_set_vk_device;
+typedef uint32_t (*set_vk_features_fn)(void *, void *, void *, uint32_t);
+static set_vk_features_fn g_set_vk_features;            // optional rn_air_set_vk_device_features_v1
 static void *g_vk_inst, *g_vk_pd, *g_vk_gipa;
+static uint32_t g_vk_features;
+static int g_vk_registered;                             // the first registration wins
+static _Atomic uint32_t g_features_accepted;            // what the translator reported as registered
+static pthread_mutex_t g_load_mu = PTHREAD_MUTEX_INITIALIZER;   // serializes loading and the registration of the device handles
 static free_fn g_free;
 static char g_ll_dir[1200];
 static int g_native_translator;
@@ -123,6 +133,18 @@ static int translator_matches_abi(void *lib, void *translate) {
     return 0;
 }
 
+// Hands the registered device to the translator: through the versioned setter when it has one (the accepted flags are what it reports), else through the old one with no features.
+// Caller holds g_load_mu.
+static void publish_vk_device(void) {
+    if (!g_vk_registered) return;
+    if (g_set_vk_features) {
+        atomic_store(&g_features_accepted, g_set_vk_features(g_vk_inst, g_vk_pd, g_vk_gipa, g_vk_features) & g_vk_features);
+    } else {
+        atomic_store(&g_features_accepted, 0);
+        if (g_set_vk_device) g_set_vk_device(g_vk_inst, g_vk_pd, g_vk_gipa);
+    }
+}
+
 static int load_translator(const char *dir, char *err, size_t errlen) {
     if (g_translate) return 0;
     dir = air_dir(dir);
@@ -190,20 +212,21 @@ static int load_translator(const char *dir, char *err, size_t errlen) {
     g_translate_fc = (translate_fc_fn)dlsym(lib, "rn_air_translate_stage_fc");
     g_translate_tg = (translate_tg_fn)dlsym(lib, "rn_air_translate_stage_tg");
     g_translate_rp = (translate_rp_fn)dlsym(lib, "rn_air_translate_stage_rp");
+    g_translate_compute_resources = (translate_resources_fn)dlsym(lib, "rn_air_translate_compute_resources");
     g_translate_pair = (translate_pair_fn)dlsym(lib, "rn_air_translate_render_pair");
+    g_inline_layout = (inline_layout_fn)dlsym(lib, "rn_air_inline_layout_v1");
     g_set_vk_device = (set_vk_device_fn)dlsym(lib, "rn_air_set_vk_device");
-    if (g_set_vk_device && g_vk_inst && g_vk_pd && g_vk_gipa)
-        g_set_vk_device(g_vk_inst, g_vk_pd, g_vk_gipa);
+    g_set_vk_features = (set_vk_features_fn)dlsym(lib, "rn_air_set_vk_device_features_v1");
+    publish_vk_device();
     g_free = release;
     g_translate = (translate_stage_fn)translate;
     return 0;
 }
 
 static int load(const char *dir, char *err, size_t errlen) {
-    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    pthread_mutex_lock(&mu);
+    pthread_mutex_lock(&g_load_mu);
     const int rc = load_translator(dir, err, errlen);
-    pthread_mutex_unlock(&mu);
+    pthread_mutex_unlock(&g_load_mu);
     return rc;
 }
 
@@ -416,6 +439,15 @@ static uint64_t translator_stamp(const char *dir) {
     return h ? h : 1;
 }
 
+// The accepted device features are in the key only when there are some: the keys of a translator without them are the old keys.
+uint64_t rn_air_mix_features(uint64_t h, uint32_t accepted) {
+    if (accepted & RN_AIR_VK_ORDERED_COLOR) {
+        static const char tag[4] = {'O', 'F', '0', '1'};
+        h = rn_air_hash(h, tag, sizeof(tag));
+    }
+    return h;
+}
+
 static uint64_t cache_key(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs, const rn_air_render_state *rs) {
     pthread_mutex_lock(&g_stamp_mu);
     if (!lib_stamp) lib_stamp = translator_stamp(dir);
@@ -425,6 +457,7 @@ static uint64_t cache_key(const char *dir, int stage, const void *bitcode, size_
     h = rn_air_hash(h, &stamp, sizeof(stamp));
     const uint64_t heap = RN_AIR_NO_BINDLESS_ALL;    // the mode of the translator is in the key: the modules of the two modes are not the same modules
     h = rn_air_hash(h, &heap, sizeof(heap));
+    h = rn_air_mix_features(h, atomic_load(&g_features_accepted));
     h = rn_air_hash(h, &stage, sizeof(stage));
     h = rn_air_hash(h, entry, strlen(entry) + 1);
     h = rn_air_hash(h, bitcode, bytes);
@@ -629,12 +662,35 @@ static int tools_ok(const char *dir) {
     return state == 1;
 }
 
+// The open device's handles and the optional features it enabled. The first registration wins (the translator freezes its device profile on it); later calls are ignored.
+void rn_air_bind_vk_device(void *vk_instance, void *vk_physical_device, void *vk_get_instance_proc_addr, uint32_t features) {
+    if (!vk_instance || !vk_physical_device || !vk_get_instance_proc_addr || (features & ~RN_AIR_VK_ORDERED_COLOR)) return;   // unknown feature bits: nothing is registered
+    pthread_mutex_lock(&g_load_mu);
+    if (!g_vk_registered) {
+        g_vk_inst = vk_instance;
+        g_vk_pd = vk_physical_device;
+        g_vk_gipa = vk_get_instance_proc_addr;
+        g_vk_features = features;
+        g_vk_registered = 1;
+        if (g_translate) publish_vk_device();
+    }
+    pthread_mutex_unlock(&g_load_mu);
+}
+
 void rn_air_set_vk_device(void *vk_instance, void *vk_physical_device, void *vk_get_instance_proc_addr) {
-    g_vk_inst = vk_instance;
-    g_vk_pd = vk_physical_device;
-    g_vk_gipa = vk_get_instance_proc_addr;
-    if (g_set_vk_device && g_vk_inst && g_vk_pd && g_vk_gipa)
-        g_set_vk_device(g_vk_inst, g_vk_pd, g_vk_gipa);
+    rn_air_bind_vk_device(vk_instance, vk_physical_device, vk_get_instance_proc_addr, 0);
+}
+
+// Whether the translator can take the ordered-colour contract: the optional symbol exists. No device is made.
+int rn_air_has_ordered_fetch_contract(const char *dir) {
+    char err[128] = "";
+    if (load(dir, err, sizeof(err))) return 0;
+    return g_set_vk_features != NULL;
+}
+
+// Whether the translator accepted the ordered-colour feature for the registered device.
+int rn_air_ordered_fetch_active(void) {
+    return (atomic_load(&g_features_accepted) & RN_AIR_VK_ORDERED_COLOR) != 0;
 }
 
 // Whether the translator is there. The library is loaded once and kept: a device that cannot turn a shader into SPIR-V is of no use to a client that draws, and such a client
@@ -678,11 +734,14 @@ int rn_air_translate_stage(const char *dir, int stage, const void *bitcode, size
 static int translate_once(unsigned stage, const void *bitcode, size_t bytes, const char *entry,
                           const rn_air_const *consts, unsigned nconsts,
                           const rn_air_tg *tgs, unsigned ntgs, const rn_air_render_state *rs,
-                          rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
+                          rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen,
+                          rn_air_compute_resources *blob) {
     if (info && g_native_abi_version < 3) {
         info->required_subgroup_size = 0;
         info->requires_full_subgroups = 0;
     }
+    if (blob && g_translate_compute_resources)
+        return g_translate_compute_resources(bitcode, bytes, entry, consts, nconsts, tgs, ntgs, info, spirv, spirv_bytes, blob, err, errlen);
     return rs ? g_translate_rp(stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, rs, info, spirv, spirv_bytes, err, errlen)
               : ntgs ? g_translate_tg(stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, info, spirv, spirv_bytes, err, errlen)
               : nconsts ? g_translate_fc(stage, bitcode, bytes, entry, consts, nconsts, info, spirv, spirv_bytes, err, errlen)
@@ -713,7 +772,13 @@ static int fc_mangled_spelling(const char *err, const char *name, char *out, siz
     return !(after == '_' || (after >= '0' && after <= '9') || (after >= 'A' && after <= 'Z') || (after >= 'a' && after <= 'z'));
 }
 
-static int translate_stage_tg(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs, const rn_air_render_state *rs, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen, int offline_staging) {
+static void resources_clear(rn_air_compute_resources *res) {
+    if (!res) return;
+    free(res->data);
+    memset(res, 0, sizeof(*res));
+}
+
+static int translate_stage_tg(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs, const rn_air_render_state *rs, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen, int offline_staging, rn_air_compute_resources *blob) {
     if (load(dir, err, errlen)) return 1;
     if (nconsts && !g_translate_fc) { snprintf(err, errlen, "the AIR translator library has no rn_air_translate_stage_fc (function constants)"); return 1; }
     if (ntgs && !tgs) { snprintf(err, errlen, "missing threadgroup memory length array"); return 1; }
@@ -749,7 +814,7 @@ static int translate_stage_tg(const char *dir, int stage, const void *bitcode, s
         if (flight) pthread_mutex_unlock(flight);
         return 1;
     }
-    int rc = translate_once((unsigned)stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, rs, info, spirv, spirv_bytes, err, errlen);
+    int rc = translate_once((unsigned)stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, rs, info, spirv, spirv_bytes, err, errlen, blob);
     // A constant values object names every constant of the program for both stages (ANGLE hands WebGL one object
     // for the vertex and the fragment function), but a stage's module declares only the constants that stage uses,
     // and the translator refuses a name the module does not declare. Retry on a private copy of the constants with
@@ -792,7 +857,7 @@ static int translate_stage_tg(const char *dir, int stage, const void *bitcode, s
                         wcount = out;
                         rn_log("AIR %s: function constant %s ignored: not declared by this function", entry, name);
                     }
-                    rc = translate_once((unsigned)stage, bitcode, bytes, entry, wcount ? work : NULL, wcount, tgs, ntgs, rs, info, spirv, spirv_bytes, err, errlen);
+                    rc = translate_once((unsigned)stage, bitcode, bytes, entry, wcount ? work : NULL, wcount, tgs, ntgs, rs, info, spirv, spirv_bytes, err, errlen, blob);
                     if (!rc) { if (err && errlen) err[0] = '\0'; break; }
                 }
             }
@@ -807,7 +872,9 @@ static int translate_stage_tg(const char *dir, int stage, const void *bitcode, s
         *spirv_bytes = 0;
         rc = 1;
     }
-    if (!rc) {
+    if (rc) resources_clear(blob);
+    // A module that needs a constant blob or mip chains is not cached: the cache holds SPIR-V and the bindings only.
+    if (!rc && (!blob || (!blob->data && !blob->mip_count))) {
         if (use_memory_cache) memory_cache_store(key, info, *spirv, *spirv_bytes);
         if (wdir && (offline_staging || allow_disk_write())) cache_store(wdir, key, info, *spirv, *spirv_bytes);
     }
@@ -816,23 +883,63 @@ static int translate_stage_tg(const char *dir, int stage, const void *bitcode, s
 }
 
 int rn_air_translate_stage_tg(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
-    return translate_stage_tg(dir, stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, NULL, info, spirv, spirv_bytes, err, errlen, 0);
+    return translate_stage_tg(dir, stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, NULL, info, spirv, spirv_bytes, err, errlen, 0, NULL);
+}
+
+int rn_air_translate_compute_resources(const char *dir, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, rn_air_compute_resources *blob, char *err, size_t errlen) {
+    if (!blob) {
+        if (err && errlen) snprintf(err, errlen, "the compute resources have no place for their answer");
+        return 1;
+    }
+    memset(blob, 0, sizeof(*blob));
+    return translate_stage_tg(dir, RN_AIR_KERNEL, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, NULL, info, spirv, spirv_bytes, err, errlen, 0, blob);
 }
 
 int rn_air_translate_stage_fc(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
-    return translate_stage_tg(dir, stage, bitcode, bytes, entry, consts, nconsts, NULL, 0, NULL, info, spirv, spirv_bytes, err, errlen, 0);
+    return translate_stage_tg(dir, stage, bitcode, bytes, entry, consts, nconsts, NULL, 0, NULL, info, spirv, spirv_bytes, err, errlen, 0, NULL);
 }
 
 int rn_air_translate_stage_rp(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs, const rn_air_render_state *rs, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
-    return translate_stage_tg(dir, stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, rs, info, spirv, spirv_bytes, err, errlen, 0);
+    return translate_stage_tg(dir, stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, rs, info, spirv, spirv_bytes, err, errlen, 0, NULL);
 }
 
 int rn_air_stage_for_prewarm(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
-    return translate_stage_tg(dir, stage, bitcode, bytes, entry, consts, nconsts, NULL, 0, NULL, info, spirv, spirv_bytes, err, errlen, 1);
+    return translate_stage_tg(dir, stage, bitcode, bytes, entry, consts, nconsts, NULL, 0, NULL, info, spirv, spirv_bytes, err, errlen, 1, NULL);
 }
 
 int rn_air_translate(const char *dir, const void *bitcode, size_t bytes, const char *entry, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
     return rn_air_translate_stage(dir, RN_AIR_KERNEL, bitcode, bytes, entry, info, spirv, spirv_bytes, err, errlen);
+}
+
+int rn_air_get_inline_layout(const char *dir, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *fcs, unsigned nfcs, unsigned index, rn_air_inline_layout *out, char *err, size_t errlen) {
+    if (err && errlen) err[0] = 0;
+    if (!out) {
+        if (err && errlen) snprintf(err, errlen, "the inline layout has no place for its answer");
+        return 1;
+    }
+    memset(out, 0, sizeof(*out));
+    char loadErr[200] = "";
+    if (load(dir, loadErr, sizeof(loadErr))) {
+        if (err && errlen) snprintf(err, errlen, "%s", loadErr);
+        return 1;
+    }
+    if (!g_inline_layout) {
+        if (err && errlen) snprintf(err, errlen, "the AIR translator library has no rn_air_inline_layout_v1 (inline argument layouts)");
+        return 1;
+    }
+    if (!bitcode || !bytes || !entry || (nfcs && !fcs)) {
+        if (err && errlen) snprintf(err, errlen, "invalid inline layout request");
+        return 1;
+    }
+    rn_air_inline_layout got;
+    memset(&got, 0, sizeof(got));
+    const int rc = g_inline_layout(bitcode, bytes, entry, fcs, nfcs, index, &got, err, errlen);
+    if (rc) {
+        free(got.spans);
+        return rc;
+    }
+    *out = got;
+    return 0;
 }
 
 int rn_air_has_render_pair(const char *dir) {
@@ -969,6 +1076,7 @@ void rn_air_free(uint32_t *spirv, size_t bytes) {
 #define RN_SPIRV_OP_VARIABLE 59
 #define RN_SPIRV_DECORATION_LOCATION 30
 #define RN_SPIRV_DECORATION_BINDING 33
+#define RN_SPIRV_DECORATION_INPUT_ATTACHMENT_INDEX 43
 #define RN_SPIRV_DECORATION_DESCRIPTOR_SET 34
 #define RN_SPIRV_SC_UNIFORM_CONSTANT 0          // the images and the samplers
 #define RN_SPIRV_SC_INPUT 1                     // shader stage inputs
@@ -997,7 +1105,8 @@ static size_t spirv_global_words(const uint32_t *spirv, size_t bytes) {
             if (count < 3) return 0;
             if (count == 3 && (spirv[i + 2] == RN_SPIRV_DECORATION_LOCATION ||
                                spirv[i + 2] == RN_SPIRV_DECORATION_BINDING ||
-                               spirv[i + 2] == RN_SPIRV_DECORATION_DESCRIPTOR_SET)) return 0;
+                               spirv[i + 2] == RN_SPIRV_DECORATION_DESCRIPTOR_SET ||
+                               spirv[i + 2] == RN_SPIRV_DECORATION_INPUT_ATTACHMENT_INDEX)) return 0;
             break;
         case RN_SPIRV_OP_TYPE_RUNTIME_ARRAY:
         case RN_SPIRV_OP_NAME:
@@ -1064,6 +1173,7 @@ unsigned rn_air_spirv_descriptors(const uint32_t *spirv, size_t bytes, rn_air_de
                     out[n].set = set;
                     out[n].binding = binding;
                     out[n].count = spirv_count(spirv, words, ptr[3]);
+                    out[n].input_attachment_index = set == 3 ? spirv_decoration(spirv, words, id, RN_SPIRV_DECORATION_INPUT_ATTACHMENT_INDEX) : (uint32_t)-1;
                     n++;
                 }
             }
@@ -1071,6 +1181,98 @@ unsigned rn_air_spirv_descriptors(const uint32_t *spirv, size_t bytes, rn_air_de
         i += count;
     }
     return n;
+}
+
+// The samplers of the depth comparisons (see rn_air.h). Unlike the descriptor list this walks the function bodies too.
+#define RN_SPIRV_OP_FUNCTION_PARAMETER 55
+#define RN_SPIRV_OP_FUNCTION_CALL 57
+#define RN_SPIRV_OP_LOAD 61
+#define RN_SPIRV_OP_ACCESS_CHAIN 65
+#define RN_SPIRV_OP_IN_BOUNDS_ACCESS_CHAIN 66
+#define RN_SPIRV_OP_COPY_OBJECT 83
+#define RN_SPIRV_OP_SAMPLED_IMAGE 86
+// OpImageSample[Proj]Dref{Implicit,Explicit}Lod, OpImageDrefGather and their sparse forms: the sampled image is the third word after the opcode word.
+static int spirv_is_dref(unsigned op) {
+    return op == 89 || op == 90 || op == 93 || op == 94 || op == 97 || op == 307 || op == 308 || op == 311 || op == 312 || op == 315;
+}
+typedef struct {
+    const uint32_t *spirv;
+    size_t words;
+    uint32_t bound;
+    uint32_t *src;       // per id: the id its value comes from (the pointer of a load, the base of an access chain, the operand of a copy, the sampler of a sampled image)
+    uint32_t *fn;        // per function parameter: the function it belongs to
+    uint32_t *idx;       // per function parameter: its position
+    uint8_t *kind;       // per id: 1 a variable, 2 a function parameter
+    rn_air_descriptor *out;
+    unsigned n, max;
+} spirv_compare_scan;
+// Follows a sampler value back to its variable(s) and records them. 0: it cannot be traced, or there are more than max.
+static int spirv_trace_sampler(spirv_compare_scan *c, uint32_t id, unsigned depth) {
+    for (unsigned steps = 0; steps < 64; steps++) {
+        if (!id || id >= c->bound) return 0;
+        if (c->kind[id] == 1) {
+            const uint32_t set = spirv_decoration(c->spirv, c->words, id, RN_SPIRV_DECORATION_DESCRIPTOR_SET);
+            const uint32_t binding = spirv_decoration(c->spirv, c->words, id, RN_SPIRV_DECORATION_BINDING);
+            if (set == (uint32_t)-1 || binding == (uint32_t)-1) return 0;
+            for (unsigned k = 0; k < c->n; k++) if (c->out[k].set == set && c->out[k].binding == binding) return 1;
+            if (c->n >= c->max) return 0;
+            c->out[c->n++] = (rn_air_descriptor){set, binding, 1, (uint32_t)-1};
+            return 1;
+        }
+        if (c->kind[id] == 2) {                      // a parameter: every call of its function passes a sampler that must be traced
+            if (depth >= 8) return 0;
+            for (size_t i = 5; i < c->words;) {
+                const unsigned count = c->spirv[i] >> 16;
+                if ((c->spirv[i] & 0xffff) == RN_SPIRV_OP_FUNCTION_CALL && count >= 4 && c->spirv[i + 3] == c->fn[id]) {
+                    if (c->idx[id] >= count - 4 || !spirv_trace_sampler(c, c->spirv[i + 4 + c->idx[id]], depth + 1)) return 0;
+                }
+                i += count;
+            }
+            return 1;
+        }
+        id = c->src[id];
+    }
+    return 0;
+}
+unsigned rn_air_spirv_compare_samplers(const uint32_t *spirv, size_t bytes, rn_air_descriptor *out, unsigned max) {
+    if (!spirv || bytes < 20 || bytes % 4 || spirv[0] != 0x07230203u) return (unsigned)-1;
+    const size_t words = bytes / 4;
+    const uint32_t bound = spirv[3];
+    if (!bound || bound > 0x400000u) return (unsigned)-1;        // SPIR-V's own limit on the id bound
+    int dref = 0;
+    for (size_t i = 5; i < words;) {                             // framing first: nothing below reads past an instruction
+        const unsigned count = spirv[i] >> 16;
+        if (!count || count > words - i) return (unsigned)-1;
+        if (spirv_is_dref(spirv[i] & 0xffff)) { if (count < 4) return (unsigned)-1; dref = 1; }
+        i += count;
+    }
+    if (!dref) return 0;
+    spirv_compare_scan c = {.spirv = spirv, .words = words, .bound = bound, .out = out, .max = max};
+    c.src = calloc(bound, sizeof(*c.src)); c.fn = calloc(bound, sizeof(*c.fn)); c.idx = calloc(bound, sizeof(*c.idx)); c.kind = calloc(bound, 1);
+    int ok = c.src && c.fn && c.idx && c.kind;
+    uint32_t function = 0, param = 0;
+    for (size_t i = 5; ok && i < words;) {
+        const unsigned count = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        const uint32_t result = count >= 3 ? spirv[i + 2] : 0;
+        switch (op) {
+        case RN_SPIRV_OP_FUNCTION: if (count >= 3) { function = result; param = 0; } break;
+        case RN_SPIRV_OP_FUNCTION_PARAMETER: if (count >= 3 && result < bound) { c.kind[result] = 2; c.fn[result] = function; c.idx[result] = param++; } break;
+        case RN_SPIRV_OP_VARIABLE: if (count >= 4 && result < bound) c.kind[result] = 1; break;
+        case RN_SPIRV_OP_LOAD: case RN_SPIRV_OP_ACCESS_CHAIN: case RN_SPIRV_OP_IN_BOUNDS_ACCESS_CHAIN: case RN_SPIRV_OP_COPY_OBJECT:
+            if (count >= 4 && result < bound) c.src[result] = spirv[i + 3];
+            break;
+        case RN_SPIRV_OP_SAMPLED_IMAGE: if (count >= 5 && result < bound) c.src[result] = spirv[i + 4]; break;
+        default: break;
+        }
+        i += count;
+    }
+    for (size_t i = 5; ok && i < words;) {
+        const unsigned count = spirv[i] >> 16;
+        if (spirv_is_dref(spirv[i] & 0xffff)) ok = spirv_trace_sampler(&c, spirv[i + 3], 0);
+        i += count;
+    }
+    free(c.src); free(c.fn); free(c.idx); free(c.kind);
+    return ok ? c.n : (unsigned)-1;
 }
 
 uint32_t rn_air_spirv_vertex_int_locations(const uint32_t *spirv, size_t bytes) {

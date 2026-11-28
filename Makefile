@@ -279,6 +279,13 @@ RN_AIR_FOR_DARREN_HASH := 54a9d15700f47d9fdd35a73bff2623ac22a6fdec3b3a4288fd4d6b
 RN_AIR_ABI_V2_HASH := d9e4d606d3135cdae9ade9e743bdc5e478fc5030d522d17dc00f232fc3e9b867
 RN_AIR_ABI_V2_SIGNED_HASH := 4675f3b79044b4944c0d77d94a66aa45ad7a6d452f3972e1adcb393c88af44d6
 RN_AIR_NATIVE_VK13_HASH := c5ce5026f43315fbfaf7668edbf8cf18a1eb581581b259c47e5bffc719a617db
+RN_AIR_NATIVE_SIM_HASH := 67ea54068526a572f114f866e2d8db55055b9be956393fc59a0e412dfba7d154
+RN_AIR_NATIVE_SIM_SIGNED_HASH := 5d69b73171a609dea5815318e574f862d742ab37b392fe61466db262f4112f48
+RN_AIR_NATIVE_MEMCPY_HASH := 626c3e3c4fb7773548ffa276e98e925ae28a05bc9ecec7cf3c33fa5933f9b1bc
+RN_AIR_NATIVE_MEMCPY_SIGNED_HASH := 4c521b7d938e993e7258473ff740ef6f932748f1afd04069aebde4141223b51e
+RN_AIR_NATIVE_ROADMAP_HASH := 52e77f183d383d0cf6e090c6e9bb90bb416129c7bb45e90904ee5038b418b249
+RN_AIR_NATIVE_ROADMAP_SIGNED_HASH := 9dc18a205e0ac9e5deb105056d12c8908a05331efb82a3cb09857bcbd7da5c5c
+RN_AIR_NATIVE_CASE := "$(RN_AIR_NATIVE_VK13_HASH)"|"$(RN_AIR_NATIVE_SIM_HASH)"|"$(RN_AIR_NATIVE_SIM_SIGNED_HASH)"|"$(RN_AIR_NATIVE_MEMCPY_HASH)"|"$(RN_AIR_NATIVE_MEMCPY_SIGNED_HASH)"|"$(RN_AIR_NATIVE_ROADMAP_HASH)"|"$(RN_AIR_NATIVE_ROADMAP_SIGNED_HASH)"
 RN_AIR_ALLOWED_HASH ?=
 RN_AIR_LEGACY_FILES := llvm-dis spirv-val libSPIRV-Tools.dylib
 RN_AIR_FILES := librn_air2spirv.dylib libLLVM.dylib
@@ -309,7 +316,7 @@ endif
 $(MTLBUNDLE): Makefile $(RN_FFMPEG_LIBS) RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_layout.h $(wildcard RedNaviMTL/*.h) RedNavi/rn_uapi.h $(wildcard RedNaviMTL/licenses/*.txt) RedNaviMTL/Info.plist RedNaviMTL/allowlist.txt $(wildcard $(RN_RADV_DYLIB) $(addprefix $(RN_AIR_DIR)/,$(RN_AIR_FILES) $(RN_AIR_LEGACY_FILES)))
 	@if [ -f "$(RN_AIR_DIR)/librn_air2spirv.dylib" ]; then \
 	  h=$$(/usr/bin/shasum -a 256 "$(RN_AIR_DIR)/librn_air2spirv.dylib" | cut -d' ' -f1); \
-	  case "$$h" in "$(RN_AIR_PREPARED_HASH)"|"$(RN_AIR_ADHOC_HASH)"|"$(RN_AIR_FOR_DARREN_HASH)"|"$(RN_AIR_NATIVE_VK13_HASH)") ;; \
+	  case "$$h" in "$(RN_AIR_PREPARED_HASH)"|"$(RN_AIR_ADHOC_HASH)"|"$(RN_AIR_FOR_DARREN_HASH)"|$(RN_AIR_NATIVE_CASE)) ;; \
 	    "$(RN_AIR_ABI_V2_HASH)"|"$(RN_AIR_ABI_V2_SIGNED_HASH)"|"$(RN_AIR_ALLOWED_HASH)") \
 	      test -f "$(RN_AIR_DIR)/libLLVM.dylib" || { echo "AIR translator needs libLLVM.dylib in $(RN_AIR_DIR)"; exit 1; } ;; \
 	    *) echo "AIR translator $$h does not match the paired 64-slot build"; exit 1;; esac; \
@@ -324,7 +331,7 @@ $(MTLBUNDLE): Makefile $(RN_FFMPEG_LIBS) RedNaviMTL/plugin.m RedNaviMTL/compute.
 	if [ -f "$(RN_AIR_DIR)/librn_air2spirv.dylib" ]; then \
 	  h=$$(/usr/bin/shasum -a 256 "$(RN_AIR_DIR)/librn_air2spirv.dylib" | cut -d' ' -f1); \
 	  case "$$h" in "$(RN_AIR_PREPARED_HASH)"|"$(RN_AIR_ADHOC_HASH)"|"$(RN_AIR_FOR_DARREN_HASH)") files="$$files $(RN_AIR_LEGACY_FILES)";; \
-	    "$(RN_AIR_NATIVE_VK13_HASH)") files="librn_air2spirv.dylib";; esac; \
+	    $(RN_AIR_NATIVE_CASE)) files="librn_air2spirv.dylib";; esac; \
 	fi; \
 	for f in $(RN_AIR_FILES) $(RN_AIR_LEGACY_FILES); do rm -f "$(MTLBUNDLE)/Contents/Resources/vk/$$f"; done; \
 	for f in $$files; do \
@@ -441,9 +448,9 @@ $(OUT)/rn_mtl_selftest: tools/rn_mtl_selftest.c RedNaviMTL/rn_vk.c RedNaviMTL/rn
 	@mkdir -p $(OUT)
 	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/vulkan-headers-install/include -IRedNaviMTL -Imesa-bridge/test tools/rn_mtl_selftest.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c -framework IOSurface -framework CoreFoundation -o $@
 
-$(OUT)/rn_mtl_attachments_test: tools/rn_mtl_attachments_test.c tools/rn_mtl_layer_spv.h RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h mesa-bridge/test/vk_draw_spv.h
+$(OUT)/rn_mtl_attachments_test: tools/rn_mtl_attachments_test.c tests/host/metal_swiftshader_guard.h tools/rn_mtl_layer_spv.h RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h mesa-bridge/test/vk_draw_spv.h
 	@mkdir -p $(OUT)
-	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/toolchain/vulkan-headers/include -IRedNaviMTL -Imesa-bridge/test tools/rn_mtl_attachments_test.c RedNaviMTL/rn_vk.c -o $@
+	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/toolchain/vulkan-headers/include -IRedNaviMTL -Imesa-bridge/test -Itests/host tools/rn_mtl_attachments_test.c RedNaviMTL/rn_vk.c -o $@
 
 mtl: $(MTLBUNDLE) $(OUT)/mtl_probe $(OUT)/rn_mtl_selftest
 
@@ -708,7 +715,7 @@ build/metal_pipeline_test: tests/host/metal_pipeline_test.c RedNaviMTL/rn_vk.c R
 test-metal-pipeline: build/metal_pipeline_test
 	python3 tests/host/metal_pipeline_trace_test.py $<
 
-build/metal_command_lifecycle_test: tests/host/metal_command_lifecycle_test.m RedNaviMTL/compute.m RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_cv_video.h $(wildcard RedNaviMTL/*.h)
+build/metal_command_lifecycle_test: tests/host/metal_command_lifecycle_test.m tests/host/metal_swiftshader_guard.h mesa-bridge/test/vk_draw_spv.h RedNaviMTL/compute.m RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_cv_video.h $(wildcard RedNaviMTL/*.h)
 	@mkdir -p build
 	$(CC) -fobjc-arc $(MTL_VIDEO_CFLAGS) -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo -IRedNaviMTL $< RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c \
 		-framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework CoreGraphics -framework ImageIO -framework VideoToolbox -framework CoreMedia -framework CoreVideo -o $@
@@ -716,6 +723,10 @@ build/metal_command_lifecycle_test: tests/host/metal_command_lifecycle_test.m Re
 .PHONY: test-metal-command-lifecycle
 test-metal-command-lifecycle: build/metal_command_lifecycle_test
 	RN_MTL_ASYNC_FRAMES=1 ./build/metal_command_lifecycle_test
+
+.PHONY: test-metal-software-vulkan
+test-metal-software-vulkan:
+	sh scripts/test_metal_software_vulkan.sh
 
 build/metal_hang_test: tests/host/metal_hang_test.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_hang.h
 	@mkdir -p build

@@ -1,0 +1,81 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+# Opt-in host tests that run real Vulkan work on a CPU ICD (SwiftShader) and never on a card: the visibility results, the translated inline_probe kernel and framebuffer fetch between draws and within a draw, synthetic AIR through the plug-in's builder and encoder (fetch, 4x MSAA, compute dispatch geometry, depth comparison), and depth/stencil buffer blits and passes.
+#
+#   RN_SWIFTSHADER_ICD=/path/to/libvk_swiftshader.dylib RN_AIR_TRANSLATOR_DIR=/path/to/dev/translator/dir RN_AIR_PINNED_TRANSLATOR_DIR=/path/to/pinned/dir make test-metal-software-vulkan
+#
+# The ICD is only symlinked (under the name the plug-in loader opens) into a fresh temporary directory; nothing is copied into a product or a bundle, and the temporary
+# directory is left in place for inspection. The tests run even when one fails; the exit status is nonzero if any did not pass.
+set -u
+cd "$(dirname "$0")/.." || exit 1
+icd=${RN_SWIFTSHADER_ICD:-}
+translator=${RN_AIR_TRANSLATOR_DIR:-}
+[ -n "$icd" ] && [ -f "$icd" ] || { echo "set RN_SWIFTSHADER_ICD to libvk_swiftshader.dylib" >&2; exit 2; }
+[ "$(basename "$icd")" = libvk_swiftshader.dylib ] || { echo "RN_SWIFTSHADER_ICD must be named libvk_swiftshader.dylib" >&2; exit 2; }
+[ -n "$translator" ] && [ -f "$translator/librn_air2spirv.dylib" ] || { echo "set RN_AIR_TRANSLATOR_DIR to a development build of the native translator" >&2; exit 2; }
+
+tmp=$(mktemp -d) || exit 1
+mkdir "$tmp/vk" "$tmp/out" || exit 1
+ln -s "$icd" "$tmp/vk/libvulkan_radeon.dylib" || exit 1
+echo "scratch directory: $tmp"
+
+make build/metal_command_lifecycle_test || exit 1
+make OUT="$tmp/out" "$tmp/out/rn_mtl_attachments_test" || exit 1
+xcrun clang -Wno-override-module -x ir -emit-llvm -c tests/host/metal_inline_args.ll -o "$tmp/inline.bc" || exit 1
+xcrun clang -Wno-override-module -x ir -emit-llvm -c tests/host/metal_fetch_args.ll -o "$tmp/fetch.bc" || exit 1
+xcrun clang -Wno-override-module -x ir -emit-llvm -c tests/host/metal_fetch_vertex.ll -o "$tmp/fetch_vertex.bc" || exit 1
+xcrun clang -Wno-override-module -x ir -emit-llvm -c tests/host/metal_msaa_samples.ll -o "$tmp/msaa.bc" || exit 1
+xcrun clang -Wno-override-module -x ir -emit-llvm -c tests/host/metal_compute_grid.ll -o "$tmp/grid.bc" || exit 1
+xcrun clang -Wno-override-module -x ir -emit-llvm -c tests/host/metal_depth_compare.ll -o "$tmp/compare.bc" || exit 1
+xcrun clang -Wno-override-module -x ir -emit-llvm -c tests/host/metal_kernel_facts.ll -o "$tmp/facts.bc" || exit 1
+
+status=0
+export RN_VK_DIR="$tmp/vk" RN_AIR_NO_CACHE=1 RN_VK_DISABLE_PIPELINE_CACHE=1 RN_VIDEO_DISABLE=1
+echo "== visibility"
+"$tmp/out/rn_mtl_attachments_test" --visibility "$tmp/vk" || { echo "visibility: FAILED ($?)"; status=1; }
+echo "== inline-execute"
+RN_AIR_TRANSLATOR_DIR="$translator" ./build/metal_command_lifecycle_test --inline-execute "$tmp/inline.bc" "$tmp/vk" || { echo "inline-execute: FAILED ($?)"; status=1; }
+echo "== fetch"
+glslang=build/toolchain/glslang/bin/glslangValidator
+if [ -x "$glslang" ] && "$glslang" -V --target-env vulkan1.1 -o "$tmp/fetch.spv" tools/rn_mtl_fetch.frag >"$tmp/glslang.log" 2>&1; then
+  RN_MTL_FRAMEBUFFER_FETCH=1 "$tmp/out/rn_mtl_attachments_test" --fetch "$tmp/vk" "$tmp/fetch.spv" || { echo "fetch: FAILED ($?)"; status=1; }
+else
+  echo "fetch: FAILED (no glslangValidator output; see $tmp/glslang.log)"; status=1
+fi
+echo "== air-fetch (synthetic AIR through the development translator)"
+RN_MTL_FRAMEBUFFER_FETCH=1 RN_AIR_TRANSLATOR_DIR="$translator" ./build/metal_command_lifecycle_test --air-fetch "$tmp/fetch.bc" "$tmp/vk" || { echo "air-fetch: FAILED ($?)"; status=1; }
+echo "== metal-fetch (synthetic AIR through the plug-in pipeline builder, encoder and readback)"
+RN_MTL_FRAMEBUFFER_FETCH=1 RN_AIR_TRANSLATOR_DIR="$translator" ./build/metal_command_lifecycle_test --metal-fetch "$tmp/fetch_vertex.bc" "$tmp/fetch.bc" "$tmp/vk" || { echo "metal-fetch: FAILED ($?)"; status=1; }
+echo "== metal-msaa (4x sample id, per-sample fetch and resolve through the plug-in)"
+RN_MTL_FRAMEBUFFER_FETCH=1 RN_AIR_TRANSLATOR_DIR="$translator" ./build/metal_command_lifecycle_test --metal-msaa "$tmp/fetch_vertex.bc" "$tmp/msaa.bc" "$tmp/vk" || { echo "metal-msaa: FAILED ($?)"; status=1; }
+# depth and stencil buffer blits: two fresh processes, with the GPU blit route (direct copies) and without it (the repacking route)
+for gpu in 1 0; do
+  echo "== depth-blit (RN_MTL_GPU_BLITS=$gpu)"
+  RN_MTL_GPU_BLITS=$gpu ./build/metal_command_lifecycle_test --depth-blit "$tmp/vk" || { echo "depth-blit (RN_MTL_GPU_BLITS=$gpu): FAILED ($?)"; status=1; }
+done
+echo "== compute-grid (dispatch geometry through a real compute encoder)"
+RN_AIR_TRANSLATOR_DIR="$translator" ./build/metal_command_lifecycle_test --compute-grid "$tmp/grid.bc" "$tmp/vk" || { echo "compute-grid: FAILED ($?)"; status=1; }
+echo "== depth-compare (comparison by the shader's use of a sampler, bound and constexpr)"
+RN_AIR_TRANSLATOR_DIR="$translator" ./build/metal_command_lifecycle_test --depth-compare "$tmp/compare.bc" "$tmp/vk" || { echo "depth-compare: FAILED ($?)"; status=1; }
+echo "== kernel-facts (static threadgroup memory and the function's thread cap)"
+RN_AIR_TRANSLATOR_DIR="$translator" ./build/metal_command_lifecycle_test --kernel-facts "$tmp/facts.bc" "$tmp/vk" || { echo "kernel-facts: FAILED ($?)"; status=1; }
+if [ -n "${RN_APPLE_MSAA_METALLIB:-}" ]; then
+  echo "== apple-msaa (an Apple-built texture2d_ms read shader from $RN_APPLE_MSAA_METALLIB, read in place, never copied)"
+  RN_MTL_FRAMEBUFFER_FETCH=0 RN_AIR_TRANSLATOR_DIR="$translator" ./build/metal_command_lifecycle_test --apple-msaa "$RN_APPLE_MSAA_METALLIB" "$tmp/msaa.bc" "$tmp/vk" || { echo "apple-msaa: FAILED ($?)"; status=1; }
+else
+  echo "== apple-msaa: not run (set RN_APPLE_MSAA_METALLIB to an absolute metallib path; the stock suite makes no claim about Apple shaders)"
+fi
+echo "== depth-pass (split layers, final store actions, refusals, depth/stencil and single-plane resolve)"
+./build/metal_command_lifecycle_test --depth-pass "$tmp/vk" || { echo "depth-pass: FAILED ($?)"; status=1; }
+# RN_AIR_PINNED_TRANSLATOR_DIR is REQUIRED: a translator without the optional export (the pinned build) for the negative check, which runs in its own process; without it the script reports a failure
+if [ -n "${RN_AIR_PINNED_TRANSLATOR_DIR:-}" ]; then
+  echo "== ordered-fetch-unavailable"
+  RN_MTL_FRAMEBUFFER_FETCH=1 RN_AIR_TRANSLATOR_DIR="$RN_AIR_PINNED_TRANSLATOR_DIR" ./build/metal_command_lifecycle_test --ordered-fetch-unavailable "$tmp/vk" || { echo "ordered-fetch-unavailable: FAILED ($?)"; status=1; }
+  echo "== depth-compare (a translator that does not report the constexpr compare function)"
+  RN_AIR_TRANSLATOR_DIR="$RN_AIR_PINNED_TRANSLATOR_DIR" ./build/metal_command_lifecycle_test --depth-compare "$tmp/compare.bc" "$tmp/vk" function-unreported || { echo "depth-compare (function unreported): FAILED ($?)"; status=1; }
+  echo "== kernel-facts (a translator that does not report them)"
+  RN_AIR_TRANSLATOR_DIR="$RN_AIR_PINNED_TRANSLATOR_DIR" ./build/metal_command_lifecycle_test --kernel-facts "$tmp/facts.bc" "$tmp/vk" unreported || { echo "kernel-facts (unreported): FAILED ($?)"; status=1; }
+else
+  echo "ordered-fetch-unavailable: FAILED (set RN_AIR_PINNED_TRANSLATOR_DIR to a translator without rn_air_set_vk_device_features_v1)"; status=1
+fi
+exit $status

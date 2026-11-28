@@ -18,6 +18,13 @@
 
 #define MAX_CONSTS 64
 
+// Whether the module declares a descriptor at set 0 binding `binding` with `count` elements.
+static int declares(const rn_air_descriptor *dsc, unsigned nd, uint32_t binding, uint32_t count) {
+    for (unsigned d = 0; d < nd; d++)
+        if (dsc[d].set == 0 && dsc[d].binding == binding && dsc[d].count == count) return 1;
+    return 0;
+}
+
 void rn_log(const char *fmt, ...) { (void)fmt; }
 
 static int hex_value(int c) {
@@ -93,15 +100,39 @@ int main(int argc, char **argv) {
         rn_air_kernel_info info; memset(&info, 0, sizeof(info));
         uint32_t *spv = NULL; size_t bytes = 0; char err[4096] = "";
         int stage = argc > 5 ? (!strcmp(argv[5], "vertex") ? RN_AIR_VERTEX : !strcmp(argv[5], "fragment") ? RN_AIR_FRAGMENT : RN_AIR_KERNEL) : RN_AIR_KERNEL;
-        int rc = rn_air_translate_stage_fc(argv[3], stage, slice + fn[i].bitcode_off, fn[i].bitcode_size, fn[i].name, consts, nconsts, &info, &spv, &bytes, err, sizeof(err));
+        rn_air_compute_resources res;
+        memset(&res, 0, sizeof(res));
+        int rc = stage == RN_AIR_KERNEL
+            ? rn_air_translate_compute_resources(argv[3], slice + fn[i].bitcode_off, fn[i].bitcode_size, fn[i].name, consts, nconsts, NULL, 0, &info, &spv, &bytes, &res, err, sizeof(err))
+            : rn_air_translate_stage_fc(argv[3], stage, slice + fn[i].bitcode_off, fn[i].bitcode_size, fn[i].name, consts, nconsts, &info, &spv, &bytes, err, sizeof(err));
         printf("rn_air_translate -> %d %s\n", rc, err);
         if (rc) return 1;
         if (rn_air_validate_spirv(argv[3], spv, bytes, err, sizeof(err))) {
             fprintf(stderr, "SPIR-V rejected: %s\n", err);
             rn_air_free(spv, bytes);
+            free(res.data);
             return 1;
         }
-        puts("spirv-val --target-env vulkan1.2: PASS");
+        const char *ubs = getenv("RN_SPIRV_UNIFORM_BUFFER_STANDARD_LAYOUT");
+        printf("spirv-val --target-env vulkan1.3 --scalar-block-layout%s: PASS\n",
+               ubs && !strcmp(ubs, "1") ? " --uniform-buffer-standard-layout" : "");
+        rn_air_descriptor dsc[RN_AIR_MAX_BINDINGS];
+        const unsigned nd = rn_air_spirv_descriptors(spv, bytes, dsc, RN_AIR_MAX_BINDINGS);
+        int declared = nd != (unsigned)-1;
+        if (res.data) declared = declared && declares(dsc, nd, res.binding, 1);
+        for (uint32_t m = 0; m < res.mip_count; m++)
+            declared = declared && declares(dsc, nd, res.mips[m].binding, res.mips[m].count);
+        if (!declared) {
+            fprintf(stderr, "a resource of the translator is not a descriptor of the module\n");
+            rn_air_free(spv, bytes);
+            free(res.data);
+            return 1;
+        }
+        if (res.data) printf("constant buffer: binding %u, %zu bytes\n", res.binding, res.size);
+        for (uint32_t m = 0; m < res.mip_count; m++)
+            printf("mip chain: binding %u, %u storage images (one per level), level count at push offset %u\n",
+                   res.mips[m].binding, res.mips[m].count, res.mips[m].push_offset);
+        free(res.data);
         printf("stage %d, set %u, %u render targets (first location %u), vertex/instance index %u/%u\n", stage, info.set, info.render_target_count, info.render_target_locations[0], info.uses_vertex_index, info.uses_instance_index);
         printf("SPIR-V %zu bytes, %u bindings, local size %u %u %u (spec ids %u %u %u)\n", bytes, info.binding_count, info.local_size[0], info.local_size[1], info.local_size[2],
                info.local_size_spec_ids[0], info.local_size_spec_ids[1], info.local_size_spec_ids[2]);
@@ -109,7 +140,7 @@ int main(int argc, char **argv) {
             [RN_AIR_BUFFER] = "buffer", [RN_AIR_TEXTURE] = "texture", [RN_AIR_STORAGE_IMAGE] = "storage image",
             [RN_AIR_SAMPLER] = "sampler", [RN_AIR_STATIC_SAMPLER] = "static sampler",
             [RN_AIR_NULL_TEXTURE] = "null texture", [RN_AIR_COLOR_INPUT] = "colour input",
-            [RN_AIR_THREADGROUP_BUFFER] = "threadgroup buffer",
+            [RN_AIR_THREADGROUP_BUFFER] = "threadgroup buffer", [RN_AIR_UNIFORM_BUFFER] = "uniform buffer",
         };
         for (unsigned b = 0; b < info.binding_count; b++) {
             const rn_air_binding *binding = &info.bindings[b];

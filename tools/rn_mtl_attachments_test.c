@@ -1,7 +1,9 @@
 #include "rn_vk.h"
 #include "vk_draw_spv.h"
 #include "rn_mtl_layer_spv.h"
+#include "metal_swiftshader_guard.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int render(rn_vk *vk, rn_vk_target *color, const rn_vk_depth_target *depth, const rn_vk_draw *draw) {
@@ -60,7 +62,228 @@ static int test_ordered_blend(rn_vk *vk) {
     return ok;
 }
 
+// Visibility results (occlusion queries) on the CPU ICD only: counting, boolean, disabled draws, guard words, and the passes that must be refused before anything is recorded.
+// The vertex shader draws the triangle (-1,-1), (1,-1), (-1,1); the pipeline flips the viewport as Metal does, so the scissor {1,12,2,2} lies inside the triangle and {13,1,2,2} outside.
+static uint64_t *visibility_slots(rn_vk_buffer *b) { return rn_vk_buffer_contents(b); }
+
+static int visibility_pass(rn_vk *vk, rn_vk_target *color, rn_vk_buffer *buffer, const rn_vk_draw *draws, unsigned nd, int expectRefused) {
+    rn_vk_render_batch *batch = rn_vk_render_batch_begin(vk);
+    if (!batch) { fprintf(stderr, "visibility: no render batch\n"); return 0; }
+    rn_vk_pass_extra extra = {.visibility_buffer = buffer};
+    const int pass = rn_vk_render_pass_ex(batch, color, 1, NULL, buffer ? &extra : NULL, draws, nd);
+    if (expectRefused) {
+        rn_vk_render_batch_abort(batch);
+        if (!pass) fprintf(stderr, "visibility: a pass that must be refused was accepted\n");
+        return pass != 0;
+    }
+    const int submit = pass ? 0 : rn_vk_render_batch_finish(batch);
+    if (pass) rn_vk_render_batch_abort(batch);
+    if (pass || submit) fprintf(stderr, "visibility pass %d, submission %d\n", pass, submit);
+    return !pass && !submit;
+}
+
+static int test_visibility(rn_vk *vk) {
+    if (!rn_vk_supports_occlusion_query(vk)) {
+        fprintf(stderr, "unsupported: this device has no precise occlusion queries; the visibility test cannot pass\n");
+        return 0;
+    }
+    enum { slots = 8 };
+    const uint64_t sentinel = 0xDEADBEEFDEADBEEFull;
+    rn_vk_image *image = rn_vk_image_create(vk, RN_VK_BGRA8, 16, 16);
+    rn_vk_buffer *buffer = rn_vk_buffer_create(vk, slots * 8);
+    rn_vk_render_desc desc = {.vs = (const uint32_t *)draw_vert_spv, .vs_bytes = sizeof(draw_vert_spv),
+        .fs = (const uint32_t *)draw_frag_spv, .fs_bytes = sizeof(draw_frag_spv),
+        .ntargets = 1, .target_formats = {RN_VK_BGRA8}, .topology = 3, .blend = {{.write_mask = 15}}};
+    rn_vk_render *pipe = rn_vk_render_create(vk, &desc);
+    uint64_t *v = buffer ? visibility_slots(buffer) : NULL;
+    if (!image || !buffer || !pipe || !v || rn_vk_buffer_length(buffer) != slots * 8) {
+        fprintf(stderr, "visibility setup failed\n");
+        if (buffer) rn_vk_buffer_destroy(vk, buffer);
+        if (pipe) rn_vk_render_destroy(vk, pipe);
+        if (image) rn_vk_image_destroy(vk, image);
+        return 0;
+    }
+    const uint32_t inside[4] = {1, 12, 2, 2}, outside[4] = {13, 1, 2, 2};
+    rn_vk_target color = {.image = image, .clear = 1, .color = {0, 0, 1, 1}};
+    int ok = 1;
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "visibility check failed at line %d: %s\n", __LINE__, #c); ok = 0; } } while (0)
+#define DRAW(m, off, box) {.pipe = pipe, .vertex_count = 3, .instance_count = 1, .has_scissor = 1, .scissor = {(box)[0], (box)[1], (box)[2], (box)[3]}, .visibility_mode = (m), .visibility_offset = (off)}
+    for (unsigned i = 0; i < slots; i++) v[i] = sentinel;
+
+    const rn_vk_draw counting[3] = {DRAW(2, 8, inside), DRAW(2, 8, inside), DRAW(0, 0, inside)};
+    CHECK(visibility_pass(vk, &color, buffer, counting, 3, 0));
+    CHECK(v[1] == 8);
+    const rn_vk_draw mixed[3] = {DRAW(1, 16, outside), DRAW(1, 24, inside), DRAW(2, 32, outside)};
+    CHECK(visibility_pass(vk, &color, buffer, mixed, 3, 0));
+    CHECK(v[1] == 8 && v[2] == 0 && v[3] != 0 && v[4] == 0);
+    CHECK(v[0] == sentinel && v[5] == sentinel && v[6] == sentinel && v[7] == sentinel);
+
+    // Refused before recording: nothing is submitted, the buffer keeps its words, and the batch machinery stays usable.
+    for (unsigned i = 0; i < slots; i++) v[i] = sentinel;
+    const rn_vk_draw one[1] = {DRAW(2, 8, inside)};
+    CHECK(visibility_pass(vk, &color, NULL, one, 1, 1));                                    // no buffer
+    const rn_vk_draw atEnd[1] = {DRAW(2, slots * 8, inside)};
+    CHECK(visibility_pass(vk, &color, buffer, atEnd, 1, 1));                                // the first word past the logical end
+    const rn_vk_draw wrap[1] = {DRAW(2, UINT64_MAX - 7, inside)};
+    CHECK(visibility_pass(vk, &color, buffer, wrap, 1, 1));                                 // offset that would overflow an addition
+    const rn_vk_draw misaligned[1] = {DRAW(2, 12, inside)};
+    CHECK(visibility_pass(vk, &color, buffer, misaligned, 1, 1));
+    const rn_vk_draw badMode[1] = {DRAW(3, 8, inside)};
+    CHECK(visibility_pass(vk, &color, buffer, badMode, 1, 1));
+    rn_vk_draw split[2] = {DRAW(2, 8, inside), DRAW(2, 8, inside)};
+    split[1].barrier_before = 1;
+    CHECK(visibility_pass(vk, &color, buffer, split, 2, 1));                                // a run the pass would split
+    const rn_vk_draw repeated[3] = {DRAW(2, 8, inside), DRAW(0, 0, inside), DRAW(2, 8, inside)};
+    CHECK(visibility_pass(vk, &color, buffer, repeated, 3, 1));                             // two runs at one offset
+    for (unsigned i = 0; i < slots; i++) CHECK(v[i] == sentinel);
+    CHECK(visibility_pass(vk, &color, buffer, counting, 3, 0) && v[1] == 8);                // still usable
+    const rn_vk_draw lastWord[1] = {DRAW(2, (slots - 1) * 8, inside)};
+    CHECK(visibility_pass(vk, &color, buffer, lastWord, 1, 0) && v[7] == 4);                // the last valid word of the logical length
+#undef DRAW
+#undef CHECK
+    rn_vk_buffer_destroy(vk, buffer);
+    rn_vk_render_destroy(vk, pipe);
+    rn_vk_image_destroy(vk, image);
+    if (ok) puts("Visibility: counting 8, disabled draw added nothing, boolean inside nonzero, outside 0, guards kept, seven refusals recorded nothing");
+    return ok;
+}
+
+// Framebuffer fetch (Vulkan backend evidence only: no Metal entry point and no AIR is involved, and there is no ordering guarantee inside one draw): colour target 2 is read through the
+// input attachment set by a fragment shader that writes targets 0 and 2, between plain draws, with a hole at slot 1. Needs RN_MTL_FRAMEBUFFER_FETCH=1 in the environment.
+static int fetch_pass(rn_vk *vk, rn_vk_target *targets, const rn_vk_draw *draws, unsigned nd, int expectRefused) {
+    rn_vk_render_batch *batch = rn_vk_render_batch_begin(vk);
+    if (!batch) { fprintf(stderr, "fetch: no render batch\n"); return 0; }
+    const int pass = rn_vk_render_pass_attachments(batch, targets, 3, NULL, draws, nd);
+    if (expectRefused) {
+        rn_vk_render_batch_abort(batch);
+        if (!pass) fprintf(stderr, "fetch: a pass that must be refused was accepted\n");
+        return pass != 0;
+    }
+    if (pass) { rn_vk_render_batch_abort(batch); fprintf(stderr, "fetch pass %d\n", pass); return 0; }
+    const int submit = rn_vk_render_batch_finish(batch);
+    if (submit) fprintf(stderr, "fetch submission %d\n", submit);
+    return !submit;
+}
+
+static int fetch_compare(const char *what, rn_vk_image *image, uint32_t outside, uint32_t inside) {
+    const uint32_t *p = rn_vk_image_staging(image);
+    if (!p) { fprintf(stderr, "%s: no staging copy\n", what); return 0; }
+    int bad = 0;
+    for (unsigned y = 0; y < 16; y++) for (unsigned x = 0; x < 16; x++) {
+        const uint32_t want = (x >= 1 && x <= 2 && y >= 12 && y <= 13) ? inside : outside;
+        if (p[y * 16 + x] != want) {
+            if (!bad) fprintf(stderr, "%s: pixel (%u,%u) is %08x, want %08x\n", what, x, y, p[y * 16 + x], want);
+            bad++;
+        }
+    }
+    return !bad;
+}
+
+static int test_fetch(rn_vk *vk, const char *spvPath) {
+    const char *gate = getenv("RN_MTL_FRAMEBUFFER_FETCH");
+    if (!gate || !strcmp(gate, "0")) { fprintf(stderr, "unsupported: RN_MTL_FRAMEBUFFER_FETCH is not set\n"); return 0; }
+    FILE *f = fopen(spvPath, "rb");
+    uint32_t *spv = NULL;
+    long bytes = 0;
+    if (f) { fseek(f, 0, SEEK_END); bytes = ftell(f); fseek(f, 0, SEEK_SET); }
+    if (!f || bytes <= 0 || bytes % 4 || !(spv = malloc((size_t)bytes)) || fread(spv, 1, (size_t)bytes, f) != (size_t)bytes) {
+        fprintf(stderr, "cannot read %s\n", spvPath);
+        if (f) fclose(f);
+        free(spv);
+        return 0;
+    }
+    fclose(f);
+    int ok = 1;
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "fetch check failed at line %d: %s\n", __LINE__, #c); ok = 0; } } while (0)
+    rn_vk_image *c0 = rn_vk_image_create(vk, RN_VK_BGRA8, 16, 16), *c2 = rn_vk_image_create(vk, RN_VK_BGRA8, 16, 16);
+    rn_vk_render_desc plain = {.vs = (const uint32_t *)draw_vert_spv, .vs_bytes = sizeof(draw_vert_spv),
+        .fs = (const uint32_t *)draw_frag_spv, .fs_bytes = sizeof(draw_frag_spv),
+        .ntargets = 3, .target_formats = {RN_VK_BGRA8, 0, RN_VK_BGRA8}, .topology = 3,
+        .blend = {[0] = {.write_mask = 15}, [2] = {.write_mask = 0}}};   // the plain shader writes target 0 only and leaves target 2 alone
+    rn_vk_render *plainPipe = rn_vk_render_create(vk, &plain);
+    const rn_vk_binding input = {.binding = 5, .kind = RN_VK_INPUT_ATTACHMENT, .count = 1, .input_attachment_index = 2};
+    rn_vk_render_desc fetch = plain;
+    fetch.fs = spv; fetch.fs_bytes = (size_t)bytes;
+    fetch.nfbind = 1; fetch.fbinds = &input;
+    fetch.blend[2] = (rn_vk_blend){.write_mask = 15};
+    rn_vk_render *fetchPipe = rn_vk_render_create(vk, &fetch);
+    rn_vk_binding hole = input;
+    hole.input_attachment_index = 1;                                   // the hole of the sparse targets
+    fetch.fbinds = &hole;
+    CHECK(!rn_vk_render_create(vk, &fetch));
+    hole.input_attachment_index = 3;                                   // beyond the targets
+    CHECK(!rn_vk_render_create(vk, &fetch));
+    if (!c0 || !c2 || !plainPipe || !fetchPipe) { fprintf(stderr, "fetch setup failed (%s)\n", rn_vk_image_last_error()); ok = 0; goto out; }
+    {
+        const uint32_t scissor[4] = {1, 12, 2, 2};
+        const rn_vk_arg viaC2[1] = {{.image = c2}}, viaC0[1] = {{.image = c0}};
+#define PLAIN {.pipe = plainPipe, .vertex_count = 3, .instance_count = 1, .has_scissor = 1, .scissor = {scissor[0], scissor[1], scissor[2], scissor[3]}}
+#define FETCH(a) {.pipe = fetchPipe, .vertex_count = 3, .instance_count = 1, .has_scissor = 1, .scissor = {scissor[0], scissor[1], scissor[2], scissor[3]}, .fargs = (a)}
+        rn_vk_target targets[3] = {{.image = c0, .clear = 1, .color = {0, 0, 0, 1}}, {0}, {.image = c2, .clear = 1, .color = {0, 1, 0, 1}}};
+        const uint32_t black = 0xff000000, green = 0xff00ff00, blue = 0xff0000ff, red = 0xffff0000;
+        const rn_vk_draw a[3] = {PLAIN, FETCH(viaC2), FETCH(viaC2)};
+        CHECK(fetch_pass(vk, targets, a, 3, 0));
+        CHECK(fetch_compare("A target 0", c0, black, green) && fetch_compare("A target 2", c2, green, blue));
+        const rn_vk_draw b[2] = {FETCH(viaC2), PLAIN};
+        CHECK(fetch_pass(vk, targets, b, 2, 0));
+        CHECK(fetch_compare("B target 0", c0, black, red) && fetch_compare("B target 2", c2, green, red));
+        const rn_vk_draw wrong[1] = {FETCH(viaC0)};                    // target 0 where target 2 is required
+        CHECK(fetch_pass(vk, targets, wrong, 1, 1));
+        const rn_vk_draw missing[1] = {{.pipe = fetchPipe, .vertex_count = 3, .instance_count = 1}};
+        CHECK(fetch_pass(vk, targets, missing, 1, 1));
+        CHECK(fetch_pass(vk, targets, b, 2, 0) && fetch_compare("after refusals, target 2", c2, green, red));
+        // One draw of overlapping instances is ordered only with VK_EXT_rasterization_order_attachment_access; without it this fails rather than passes.
+        if (!rn_vk_supports_ordered_fetch(vk)) {
+            fprintf(stderr, "unsupported: this device has no rasterization-order colour attachment access; only the draw-to-draw cases above passed\n");
+            ok = 0;
+        } else {
+            rn_vk_draw run = FETCH(viaC2);
+            run.instance_count = 3;                                    // start green: red, blue, green; target 0 gets the previous blue, then red
+            CHECK(fetch_pass(vk, targets, &run, 1, 0));
+            CHECK(fetch_compare("three instances, target 0", c0, black, red) && fetch_compare("three instances, target 2", c2, green, green));
+            run.instance_count = 2;                                    // distinguishes the clear colours from results: target 0 green, target 2 blue
+            CHECK(fetch_pass(vk, targets, &run, 1, 0));
+            CHECK(fetch_compare("two instances, target 0", c0, black, green) && fetch_compare("two instances, target 2", c2, green, blue));
+        }
+    }
+out:
+    if (fetchPipe) rn_vk_render_destroy(vk, fetchPipe);
+    if (plainPipe) rn_vk_render_destroy(vk, plainPipe);
+    if (c0) rn_vk_image_destroy(vk, c0);
+    if (c2) rn_vk_image_destroy(vk, c2);
+    free(spv);
+#undef CHECK
+    if (ok) puts("Fetch: plain/fetch/fetch, fetch/plain, and one draw of 3 and of 2 overlapping instances give the expected pixels in both staged images (sparse targets 0 and 2, input at set 3 binding 5); wrong or missing input target and hole/out-of-range input index refused");
+    return ok;
+}
+
 int main(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "--fetch") && argc != 4) {
+        fprintf(stderr, "usage: %s --fetch DIR fetch.spv\n", argv[0]);
+        return 2;
+    }
+    if (argc == 4 && !strcmp(argv[1], "--fetch")) {
+        if (!rn_test_swiftshader_dir(argv[2])) return 2;
+        char error[256];
+        rn_vk *vk = rn_vk_open(argv[2], error, sizeof(error));
+        if (!vk) { fprintf(stderr, "%s\n", error); return 1; }
+        const int ok = test_fetch(vk, argv[3]);
+        rn_vk_close(vk);
+        return ok ? 0 : 1;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "--visibility") && argc != 3) {
+        fprintf(stderr, "usage: %s --visibility DIR\n", argv[0]);
+        return 2;
+    }
+    if (argc == 3 && !strcmp(argv[1], "--visibility")) {
+        if (!rn_test_swiftshader_dir(argv[2])) return 2;
+        char error[256];
+        rn_vk *vk = rn_vk_open(argv[2], error, sizeof(error));
+        if (!vk) { fprintf(stderr, "%s\n", error); return 1; }
+        const int ok = test_visibility(vk);
+        rn_vk_close(vk);
+        return ok ? 0 : 1;
+    }
     char error[256];
     rn_vk *vk = rn_vk_open(argc > 1 ? argv[1] : NULL, error, sizeof(error));
     if (!vk) { fprintf(stderr, "%s\n", error); return 1; }

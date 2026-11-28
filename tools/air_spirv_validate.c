@@ -62,7 +62,11 @@ int rn_air_validate_spirv(const char *dir, const void *spv, size_t bytes,
 
     char path[1024];
     const char *tool = validator_path(dir, path);
-    char *argv[] = {(char *)tool, "--target-env", "vulkan1.3", "--scalar-block-layout", tmp, NULL};
+    // The device this plug-in runs on has uniformBufferStandardLayout; the flag is added where the environment says so.
+    const char *ubs = getenv("RN_SPIRV_UNIFORM_BUFFER_STANDARD_LAYOUT");
+    char *argv_default[] = {(char *)tool, "--target-env", "vulkan1.3", "--scalar-block-layout", tmp, NULL};
+    char *argv_ubs[] = {(char *)tool, "--target-env", "vulkan1.3", "--scalar-block-layout", "--uniform-buffer-standard-layout", tmp, NULL};
+    char **argv = ubs && !strcmp(ubs, "1") ? argv_ubs : argv_default;
     int fds[2];
     if (pipe(fds) != 0) {
         diagnostic(err, errlen, "spirv-val: pipe: %s", strerror(errno));

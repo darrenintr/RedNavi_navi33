@@ -1158,9 +1158,18 @@ static struct {
     VkBool32 lastPrimRestart;
     uint32_t lastBlendAttCount;
     VkBool32 lastBlendEnable[8];
+    VkColorComponentFlags lastWriteMask[8];
+    uint32_t lastStageCount;
     uint32_t lastFbAttCount;
     VkImageView lastFbViews[9];
     VkImageAspectFlags lastViewAspect;
+    uint32_t lastBindingCount, lastBindingStride[8];
+    unsigned bind1Calls, bind2Calls;
+    VkDeviceSize bind2Stride[8];
+    uint32_t divisorCount, divisorBinding[4], divisorValue[4];
+    uint32_t lastInputCount, lastInputRef[8], lastDependencyCount;
+    VkSubpassDescriptionFlags lastSubpassFlags;
+    VkPipelineColorBlendStateCreateFlags lastBlendFlags;
 } tier1Mock;
 
 static VkResult t1_create_shader(VkDevice d, const VkShaderModuleCreateInfo *i, const VkAllocationCallbacks *a, VkShaderModule *o) {
@@ -1184,6 +1193,10 @@ static VkResult t1_create_rp(VkDevice d, const VkRenderPassCreateInfo *info, con
         tier1Mock.lastColorRef[i] = info->pSubpasses[0].pColorAttachments[i].attachment;
     tier1Mock.lastDepthRef = info->pSubpasses[0].pDepthStencilAttachment
         ? info->pSubpasses[0].pDepthStencilAttachment->attachment : VK_ATTACHMENT_UNUSED;
+    tier1Mock.lastInputCount = info->pSubpasses[0].inputAttachmentCount;
+    for (uint32_t i = 0; i < tier1Mock.lastInputCount && i < 8; i++) tier1Mock.lastInputRef[i] = info->pSubpasses[0].pInputAttachments[i].attachment;
+    tier1Mock.lastDependencyCount = info->dependencyCount;
+    tier1Mock.lastSubpassFlags = info->pSubpasses[0].flags;
     *o = (VkRenderPass)(uintptr_t)1;
     return VK_SUCCESS;
 }
@@ -1192,9 +1205,26 @@ static VkResult t1_create_gp(VkDevice d, VkPipelineCache c, uint32_t n, const Vk
     (void)d; (void)c; (void)n; (void)a;
     tier1Mock.gpCount++;
     tier1Mock.lastPrimRestart = info->pInputAssemblyState->primitiveRestartEnable;
+    tier1Mock.lastStageCount = info->stageCount;
+    tier1Mock.lastBindingCount = info->pVertexInputState->vertexBindingDescriptionCount;
+    for (uint32_t i = 0; i < tier1Mock.lastBindingCount && i < 8; i++)
+        tier1Mock.lastBindingStride[i] = info->pVertexInputState->pVertexBindingDescriptions[i].stride;
+    tier1Mock.divisorCount = 0;
+    for (const VkBaseInStructure *n = info->pVertexInputState->pNext; n; n = n->pNext) {
+        if (n->sType != VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT) continue;
+        const VkPipelineVertexInputDivisorStateCreateInfoEXT *di = (const void *)n;
+        tier1Mock.divisorCount = di->vertexBindingDivisorCount;
+        for (uint32_t i = 0; i < di->vertexBindingDivisorCount && i < 4; i++) {
+            tier1Mock.divisorBinding[i] = di->pVertexBindingDivisors[i].binding;
+            tier1Mock.divisorValue[i] = di->pVertexBindingDivisors[i].divisor;
+        }
+    }
+    tier1Mock.lastBlendFlags = info->pColorBlendState->flags;
     tier1Mock.lastBlendAttCount = info->pColorBlendState->attachmentCount;
-    for (uint32_t i = 0; i < tier1Mock.lastBlendAttCount && i < 8; i++)
+    for (uint32_t i = 0; i < tier1Mock.lastBlendAttCount && i < 8; i++) {
         tier1Mock.lastBlendEnable[i] = info->pColorBlendState->pAttachments[i].blendEnable;
+        tier1Mock.lastWriteMask[i] = info->pColorBlendState->pAttachments[i].colorWriteMask;
+    }
     *o = (VkPipeline)(uintptr_t)1;
     return VK_SUCCESS;
 }
@@ -1242,6 +1272,340 @@ static void t1_noop_bc(VkCommandBuffer cb, const float c[4]) { (void)cb; (void)c
 static void t1_noop_sr(VkCommandBuffer cb, VkStencilFaceFlags f, uint32_t r) { (void)cb; (void)f; (void)r; }
 static void t1_noop_db(VkCommandBuffer cb, float c, float cl, float s) { (void)cb; (void)c; (void)cl; (void)s; }
 static void t1_noop_draw(VkCommandBuffer cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) { (void)cb; (void)vc; (void)ic; (void)fv; (void)fi; }
+
+static VkResult t1_create_qp(VkDevice d, const VkQueryPoolCreateInfo *i, const VkAllocationCallbacks *a, VkQueryPool *o) { (void)d; (void)i; (void)a; *o = (VkQueryPool)(uintptr_t)1; return VK_SUCCESS; }
+static void t1_destroy_qp(VkDevice d, VkQueryPool p, const VkAllocationCallbacks *a) { (void)d; (void)p; (void)a; }
+static void t1_reset_qp(VkCommandBuffer cb, VkQueryPool p, uint32_t f, uint32_t c) { (void)cb; (void)p; (void)f; (void)c; }
+static void t1_begin_q(VkCommandBuffer cb, VkQueryPool p, uint32_t q, VkQueryControlFlags f) { (void)cb; (void)p; (void)q; (void)f; }
+static void t1_end_q(VkCommandBuffer cb, VkQueryPool p, uint32_t q) { (void)cb; (void)p; (void)q; }
+static void t1_copy_q(VkCommandBuffer cb, VkQueryPool p, uint32_t f, uint32_t c, VkBuffer b, VkDeviceSize o, VkDeviceSize st, VkQueryResultFlags fl) {
+    (void)cb; (void)p; (void)f; (void)c; (void)b; (void)o; (void)st; (void)fl;
+}
+
+static void t1_bind_vb(VkCommandBuffer cb, uint32_t first, uint32_t count, const VkBuffer *b, const VkDeviceSize *o) {
+    (void)cb; (void)first; (void)count; (void)b; (void)o; tier1Mock.bind1Calls++;
+}
+static void t1_bind_vb2(VkCommandBuffer cb, uint32_t first, uint32_t count, const VkBuffer *b, const VkDeviceSize *o, const VkDeviceSize *sizes, const VkDeviceSize *strides) {
+    (void)cb; (void)b; (void)o; (void)sizes;
+    assert(count == 1 && first < 8 && strides);
+    tier1Mock.bind2Stride[first] = strides[0];
+    tier1Mock.bind2Calls++;
+}
+
+static struct { unsigned vpCalls, scCalls, vpCount, scCount; VkViewport vps[16]; VkRect2D scs[16]; } countMock;
+static void t1_vp_count(VkCommandBuffer cb, uint32_t n, const VkViewport *v) {
+    (void)cb; assert(n && n <= 16);
+    countMock.vpCalls++; countMock.vpCount = n; memcpy(countMock.vps, v, n * sizeof(*v));
+}
+static void t1_sc_count(VkCommandBuffer cb, uint32_t n, const VkRect2D *r) {
+    (void)cb; assert(n && n <= 16);
+    countMock.scCalls++; countMock.scCount = n; memcpy(countMock.scs, r, n * sizeof(*r));
+}
+
+// The direct buffer<->image layout of depth and stencil planes, judged against a view (its own level and slice, its own aspect), never against the root alone.
+// Depth/stencil resolve modes are exact: no substitute for a mode the device lacks, NONE for a disabled or absent plane, and the independent-resolve rules for combined formats.
+// Compute geometry against the stored device limits: product and per-axis layout, flattened shapes, no wrap, group counts, and rejection before any Vulkan callback.
+static size_t flat_module(uint32_t *w, uint32_t yValue, int ySpec, unsigned extraSpecs) {
+    size_t n = 0;
+    w[n++] = 0x07230203u; w[n++] = 0x00010300u; w[n++] = 0; w[n++] = 100; w[n++] = 0;
+    for (unsigned k = 0; k < extraSpecs; k++) { w[n++] = (4u << 16) | 71u; w[n++] = 1000 + k; w[n++] = 1; w[n++] = 50 + k; }   // unrelated SpecId decorations
+    w[n++] = (4u << 16) | 71u; w[n++] = 9; w[n++] = 11; w[n++] = 25;                  // %9 is BuiltIn WorkgroupSize
+    w[n++] = (4u << 16) | 71u; w[n++] = 10; w[n++] = 1; w[n++] = 7;                   // %10 (x) has SpecId 7
+    if (ySpec) { w[n++] = (4u << 16) | 71u; w[n++] = 11; w[n++] = 1; w[n++] = 8; }
+    w[n++] = (4u << 16) | 21u; w[n++] = 1; w[n++] = 32; w[n++] = 0;                   // %1 uint
+    w[n++] = (4u << 16) | 50u; w[n++] = 1; w[n++] = 10; w[n++] = 8;                   // x: OpSpecConstant
+    if (ySpec) { w[n++] = (4u << 16) | 50u; w[n++] = 1; w[n++] = 11; w[n++] = 1; }
+    else { w[n++] = (4u << 16) | 43u; w[n++] = 1; w[n++] = 11; w[n++] = yValue; }       // y: OpConstant
+    w[n++] = (4u << 16) | 43u; w[n++] = 1; w[n++] = 12; w[n++] = 1;                    // z: OpConstant 1
+    w[n++] = (6u << 16) | 51u; w[n++] = 2; w[n++] = 9; w[n++] = 10; w[n++] = 11; w[n++] = 12;
+    return n * 4;
+}
+
+static void test_compute_limits(void) {
+    uint32_t mod[1024];
+    assert(spirv_flat_workgroup_spec_id(mod, flat_module(mod, 1, 0, 0)) == 7);          // WorkgroupSize = (x, 1, 1)
+    assert(spirv_flat_workgroup_spec_id(mod, flat_module(mod, 4, 0, 0)) == -1);         // a fixed Y above 1 is not flattened
+    assert(spirv_flat_workgroup_spec_id(mod, flat_module(mod, 1, 1, 0)) == -1);         // Y with a SpecId is the three-axis form
+    assert(spirv_flat_workgroup_spec_id(mod, flat_module(mod, 1, 0, 200)) == 7);        // no cap on unrelated spec decorations
+    assert(spirv_flat_workgroup_spec_id(mod, 16) == -1);
+    rn_vk vk = {0};
+    assert(rn_vk_max_compute_threads(NULL) == 0 && rn_vk_max_compute_threads(&vk) == 0);   // unknown is zero, never 1024
+    vk.maxComputeInvocations = 1024;
+    vk.maxComputeLocalSize[0] = 1024; vk.maxComputeLocalSize[1] = 1024; vk.maxComputeLocalSize[2] = 64;
+    vk.maxComputeGroupCount[0] = vk.maxComputeGroupCount[1] = vk.maxComputeGroupCount[2] = 65535;
+    assert(rn_vk_max_compute_threads(&vk) == 1024);
+    vk.maxComputeInvocations = 256;
+    assert(rn_vk_max_compute_threads(&vk) == 256);
+    vk.maxComputeInvocations = 1024;
+    const uint32_t okShape[3] = {32, 32, 1}, line[3] = {1024, 1, 1}, wide[3] = {1025, 1, 1}, deep[3] = {1, 1, 65}, big[3] = {32, 32, 2}, zero[3] = {0, 1, 1}, wrap[3] = {65536, 65536, 1};
+    assert(compute_local_fits(&vk, okShape, 0) && compute_local_fits(&vk, line, 0));
+    assert(!compute_local_fits(&vk, wide, 0) && !compute_local_fits(&vk, deep, 0) && !compute_local_fits(&vk, big, 0) && !compute_local_fits(&vk, zero, 0) && !compute_local_fits(&vk, wrap, 0));
+    const uint32_t flatShape[3] = {512, 2, 1};
+    assert(compute_local_fits(&vk, flatShape, 1));
+    vk.maxComputeLocalSize[0] = 512;                                     // the product of a flattened shape must fit the first axis alone
+    assert(!compute_local_fits(&vk, flatShape, 1) && compute_local_fits(&vk, flatShape, 0));
+    vk.maxComputeLocalSize[0] = 1024;
+    rn_vk unknown = {0};
+    assert(!compute_local_fits(&unknown, okShape, 0));                   // unknown limits are not unlimited
+    const uint32_t fits[3] = {65535, 1, 1}, over[3] = {65536, 1, 1}, huge[3] = {UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    assert(compute_groups_fit(&vk, fits) && !compute_groups_fit(&vk, over) && !compute_groups_fit(&vk, huge));
+    // three 32-bit axes must not wrap in the product (2^22 * 2^21 * 2^21 is 2^64), flattened or not
+    const uint32_t wrapAxes[3] = {1u << 22, 1u << 21, 1u << 21};
+    assert(!compute_local_fits(&vk, wrapAxes, 1) && !compute_local_fits(&vk, wrapAxes, 0));
+    // the dispatcher refuses before recording anything: this vk has no Vulkan callback, so any call would crash
+    rn_vk_compute c = {.spec = 1, .flat_spec_id = -1};
+    region r = {.local = {1, 1, 1}, .groups = {65536, 1, 1}};
+    assert(dispatch_regions_locked(&vk, &c, NULL, NULL, &r, 1, NULL, 0) == 5);
+    r.groups[0] = UINT32_MAX;
+    assert(dispatch_regions_locked(&vk, &c, NULL, NULL, &r, 1, NULL, 0) == 5);
+    r.groups[0] = 1; r.local[0] = 2048;
+    assert(dispatch_regions_locked(&vk, &c, NULL, NULL, &r, 1, NULL, 0) == 5);
+    r.local[0] = 1; r.local[1] = 1; r.local[2] = 65;
+    assert(dispatch_regions_locked(&vk, &c, NULL, NULL, &r, 1, NULL, 0) == 5);
+    rn_vk_compute flatC = {.spec = 1, .flat_spec_id = 0};
+    memcpy(r.local, wrapAxes, 12); r.groups[0] = 1;
+    assert(dispatch_regions_locked(&vk, &flatC, NULL, NULL, &r, 1, NULL, 0) == 5);
+    // a dynamic dispatch checks the whole threadgroup shape and the group counts near UINT32_MAX without executing anything
+    pthread_mutex_init(&vk.submitLock, NULL);
+    rn_vk_compute dyn = {.spec = 1, .dyn = 1, .flat_spec_id = -1};
+    const uint32_t grid[3] = {UINT32_MAX, 1, 1}, tpt2[3] = {2, 1, 1}, tpt1[3] = {1, 1, 1}, tooBig[3] = {2048, 1, 1}, tpt10[3] = {1025, 1, 1};
+    assert(rn_vk_dispatch_threads(&vk, &dyn, NULL, grid, tpt2) == 5);    // ceil(UINT32_MAX / 2) groups: more than the device allows, no wrap
+    assert(rn_vk_dispatch_threads(&vk, &dyn, NULL, grid, tpt1) == 5);
+    assert(rn_vk_dispatch_threads(&vk, &dyn, NULL, grid, tooBig) == 5 && rn_vk_dispatch_threads(&vk, &dyn, NULL, grid, tpt10) == 5);
+    dyn.push = 32;
+    const uint32_t tpt1024[3] = {1024, 1, 1};
+    assert(compute_local_fits(&vk, tpt1024, 0));                          // 1024 is the largest the 10-bit field encodes; 1025 never gets there
+    pthread_mutex_destroy(&vk.submitLock);
+}
+
+static void test_depth_resolve_modes(void) {
+    rn_vk vk = {0};
+    vk.supportedDepthResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT | VK_RESOLVE_MODE_MAX_BIT;
+    vk.supportedStencilResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+    rn_vk_image both = {.aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, .samples = VK_SAMPLE_COUNT_4_BIT};
+    rn_vk_image depthOnly = {.aspect = VK_IMAGE_ASPECT_DEPTH_BIT, .samples = VK_SAMPLE_COUNT_4_BIT};
+    rn_vk_image stencilOnly = {.aspect = VK_IMAGE_ASPECT_STENCIL_BIT, .samples = VK_SAMPLE_COUNT_4_BIT};
+    rn_vk_image dst = {.fmt = VK_FORMAT_D32_SFLOAT_S8_UINT}, dstDepth = {.fmt = VK_FORMAT_D32_SFLOAT}, dstStencil = {.fmt = VK_FORMAT_S8_UINT};
+    rn_vk_depth_target t = {.image = &both, .resolve = &dst, .depth_resolve_mode = 0, .stencil_resolve_mode = 0};
+    VkResolveModeFlagBits d, s;
+    assert(depth_resolve_modes(&vk, &t, &d, &s) && d == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT && s == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT);   // equal modes need no independence
+    t.depth_resolve_mode = 1;                                                    // MIN: not supported, not replaced by sample 0
+    assert(!depth_resolve_modes(&vk, &t, &d, &s));
+    t.depth_resolve_mode = 2;                                                    // MAX with sample 0 stencil: different modes need independentResolve
+    assert(!depth_resolve_modes(&vk, &t, &d, &s));
+    vk.independentResolveNone = VK_TRUE;
+    assert(!depth_resolve_modes(&vk, &t, &d, &s));                               // independentResolveNone only covers one plane being NONE
+    vk.independentResolve = VK_TRUE;
+    assert(depth_resolve_modes(&vk, &t, &d, &s) && d == VK_RESOLVE_MODE_MAX_BIT && s == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT);
+    t.depth_resolve_mode = 9;                                                    // unknown
+    assert(!depth_resolve_modes(&vk, &t, &d, &s));
+    t.depth_resolve_mode = t.stencil_resolve_mode = RN_VK_RESOLVE_NONE;          // both disabled
+    assert(!depth_resolve_modes(&vk, &t, &d, &s));
+    // one plane disabled on a combined format: needs independentResolveNone or independentResolve
+    t.depth_resolve_mode = RN_VK_RESOLVE_NONE; t.stencil_resolve_mode = 0;
+    vk.independentResolve = VK_FALSE; vk.independentResolveNone = VK_FALSE;
+    assert(!depth_resolve_modes(&vk, &t, &d, &s));
+    vk.independentResolveNone = VK_TRUE;
+    assert(depth_resolve_modes(&vk, &t, &d, &s) && d == VK_RESOLVE_MODE_NONE && s == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT);
+    vk.independentResolveNone = VK_FALSE; vk.independentResolve = VK_TRUE;
+    assert(depth_resolve_modes(&vk, &t, &d, &s));
+    // a missing aspect is NONE whatever was asked; a single-plane format needs no independence
+    vk.independentResolve = VK_FALSE;
+    t.image = &depthOnly; t.resolve = &dstDepth; t.depth_resolve_mode = 0; t.stencil_resolve_mode = 2;
+    assert(depth_resolve_modes(&vk, &t, &d, &s) && d == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT && s == VK_RESOLVE_MODE_NONE);
+    t.image = &stencilOnly; t.resolve = &dstStencil; t.stencil_resolve_mode = 0;
+    assert(depth_resolve_modes(&vk, &t, &d, &s) && d == VK_RESOLVE_MODE_NONE && s == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT);
+    // a stencil-only view resolving into a combined format: the format's rule applies, one enabled plane needs the independent modes
+    t.resolve = &dst;
+    assert(!depth_resolve_modes(&vk, &t, &d, &s));
+    vk.independentResolveNone = VK_TRUE;
+    assert(depth_resolve_modes(&vk, &t, &d, &s) && d == VK_RESOLVE_MODE_NONE && s == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT);
+    vk.independentResolveNone = VK_FALSE;
+    t.resolve = &dstStencil;
+    t.stencil_resolve_mode = RN_VK_RESOLVE_NONE;
+    assert(!depth_resolve_modes(&vk, &t, &d, &s));                               // nothing left to resolve
+    t.resolve = NULL;
+    assert(!depth_resolve_modes(&vk, &t, &d, &s));
+
+    // the pass itself refuses an unsupported mode before recording anything: no Vulkan callback exists, so any call would crash
+    static rn_vk_render_batch batch;
+    memset(&batch, 0, sizeof(batch));
+    rn_vk pass_vk = {0};
+    pass_vk.depthStencilResolve = VK_TRUE;
+    pass_vk.supportedDepthResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;     // no MIN
+    pass_vk.supportedStencilResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+    batch.vk = &pass_vk;
+    rn_vk_image src4 = {.aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, .samples = VK_SAMPLE_COUNT_4_BIT, .fmt = VK_FORMAT_D32_SFLOAT_S8_UINT,
+        .format = RN_VK_DEPTH32_STENCIL8, .w = 3, .h = 2, .d = 1, .layers = 1, .levels = 1};
+    rn_vk_image dst1 = src4;
+    dst1.samples = VK_SAMPLE_COUNT_1_BIT;
+    rn_vk_depth_target depth = {.image = &src4, .resolve = &dst1, .depth_resolve_mode = 1, .stencil_resolve_mode = 0};
+    const unsigned count = batch.count, ops = batch.opCount;
+    assert(rn_vk_render_pass_ex(&batch, NULL, 0, &depth, NULL, NULL, 0) == 6);
+    assert(batch.count == count && batch.opCount == ops);
+    depth.depth_resolve_mode = 9;
+    assert(rn_vk_render_pass_ex(&batch, NULL, 0, &depth, NULL, NULL, 0) == 6 && batch.count == count);
+}
+
+// Image-to-image copy regions between views: planes, translated levels and slices, formats, samples, bounds and overlap, all judged before anything is recorded.
+static void test_image_copy_regions(void) {
+    rn_vk_image sroot = {.levels = 3, .layers = 4, .samples = VK_SAMPLE_COUNT_1_BIT, .aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, .format = RN_VK_DEPTH32_STENCIL8,
+        .fmt = VK_FORMAT_D32_SFLOAT_S8_UINT, .texel = 8, .w = 16, .h = 16, .d = 1, .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY, .img = (VkImage)(uintptr_t)1};
+    rn_vk_image droot = sroot;
+    droot.img = (VkImage)(uintptr_t)2;
+    rn_vk_image sv = sroot, dv = droot;
+    sv.base = &sroot; sv.level = 1; sv.layer = 1; sv.levels = 1; sv.layers = 2;
+    dv.base = &droot; dv.level = 2; dv.layer = 2; dv.levels = 1; dv.layers = 2;
+    VkImageCopy r[2];
+    uint32_t n;
+    // a combined view: one region per plane, in a single command, with the levels and slices translated into the roots
+    assert(image_copy_regions(&sv, 0, 1, 1, 1, 0, &dv, 0, 1, 1, 1, 0, 3, 2, 1, r, &n) == 1 && n == 2);
+    assert(r[0].srcSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT && r[1].srcSubresource.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT);
+    assert(r[0].dstSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT && r[1].dstSubresource.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT);
+    assert(r[0].srcSubresource.mipLevel == 1 && r[0].srcSubresource.baseArrayLayer == 2 && r[0].dstSubresource.mipLevel == 2 && r[0].dstSubresource.baseArrayLayer == 3);
+    assert(r[0].srcOffset.x == 1 && r[0].dstOffset.x == 1 && r[0].extent.width == 3 && r[1].extent.height == 2);
+    // a stencil-only view copies exactly the stencil plane, not the root's mask
+    rn_vk_image ss = sv, ds = dv;
+    ss.aspect = ds.aspect = VK_IMAGE_ASPECT_STENCIL_BIT; ss.format = ds.format = RN_VK_X32_STENCIL8;
+    assert(image_copy_regions(&ss, 0, 0, 0, 0, 0, &ds, 0, 0, 0, 0, 0, 4, 3, 1, r, &n) == 1 && n == 1 && r[0].srcSubresource.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT && r[0].dstSubresource.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT);
+    assert(image_copy_regions(&sv, 0, 0, 0, 0, 0, &ds, 0, 0, 0, 0, 0, 4, 3, 1, r, &n) == -1);       // a combined view to a stencil-only view
+    // formats: the emulated D24 is not D32, a matching emulated pair is fine
+    rn_vk_image d24 = dv;
+    d24.format = RN_VK_DEPTH24_STENCIL8;
+    droot.format = RN_VK_DEPTH24_STENCIL8; droot.fmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    assert(image_copy_regions(&sv, 0, 0, 0, 0, 0, &d24, 0, 0, 0, 0, 0, 4, 3, 1, r, &n) == -1);
+    sroot.format = RN_VK_DEPTH24_STENCIL8; sv.format = RN_VK_DEPTH24_STENCIL8;
+    assert(image_copy_regions(&sv, 0, 0, 0, 0, 0, &d24, 0, 0, 0, 0, 0, 4, 3, 1, r, &n) == 1);
+    sroot.format = droot.format = RN_VK_DEPTH32_STENCIL8; sv.format = d24.format = RN_VK_DEPTH32_STENCIL8; dv.format = RN_VK_DEPTH32_STENCIL8;
+    droot.fmt = VK_FORMAT_D24_UNORM_S8_UINT;                                                              // different backing formats
+    assert(image_copy_regions(&sv, 0, 0, 0, 0, 0, &dv, 0, 0, 0, 0, 0, 4, 3, 1, r, &n) == -1);
+    droot.fmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    // samples: 4x to 4x copies, a mismatch does not
+    sroot.samples = droot.samples = sv.samples = dv.samples = VK_SAMPLE_COUNT_4_BIT;
+    assert(image_copy_regions(&sv, 0, 0, 0, 0, 0, &dv, 0, 0, 0, 0, 0, 4, 3, 1, r, &n) == 1 && n == 2);
+    dv.samples = VK_SAMPLE_COUNT_1_BIT;
+    assert(image_copy_regions(&sv, 0, 0, 0, 0, 0, &dv, 0, 0, 0, 0, 0, 4, 3, 1, r, &n) == -1);
+    sroot.samples = droot.samples = sv.samples = dv.samples = VK_SAMPLE_COUNT_1_BIT;
+    // out of the view though inside the root, and wrapping additions
+    assert(image_copy_regions(&sv, 1, 0, 0, 0, 0, &dv, 0, 0, 0, 0, 0, 4, 3, 1, r, &n) == -1);
+    assert(image_copy_regions(&sv, 0, 2, 0, 0, 0, &dv, 0, 0, 0, 0, 0, 4, 3, 1, r, &n) == -1);
+    sv.level = UINT32_MAX;
+    assert(image_copy_regions(&sv, 1, 0, 0, 0, 0, &dv, 0, 0, 0, 0, 0, 4, 3, 1, r, &n) == -1);
+    sv.level = 1;
+    sv.layer = UINT32_MAX;
+    assert(image_copy_regions(&sv, 0, 1, 0, 0, 0, &dv, 0, 0, 0, 0, 0, 4, 3, 1, r, &n) == -1);
+    sv.layer = 1;
+    assert(image_copy_regions(&sv, 0, 0, 0, 0, 0, &dv, 0, 0, 0, 0, 0, 1000, 3, 1, r, &n) == -1);        // beyond the mip extent
+    // a 2D plane of a 3D image has no mapping here
+    rn_vk_image vol = {.levels = 1, .layers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .format = RN_VK_BGRA8, .fmt = VK_FORMAT_B8G8R8A8_UNORM,
+        .texel = 4, .w = 8, .h = 8, .d = 4, .viewType = VK_IMAGE_VIEW_TYPE_3D, .img = (VkImage)(uintptr_t)3};
+    rn_vk_image plane = vol;
+    plane.base = &vol; plane.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    rn_vk_image vol2 = vol;
+    vol2.img = (VkImage)(uintptr_t)4;
+    assert(image_copy_regions(&plane, 0, 0, 0, 0, 0, &vol2, 0, 0, 0, 0, 0, 2, 2, 1, r, &n) == -1);
+    assert(image_copy_regions(&vol, 0, 0, 0, 0, 0, &vol2, 0, 0, 0, 0, 0, 2, 2, 2, r, &n) == 1 && n == 1 && r[0].srcSubresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT);
+    // overlap: a colour copy falls back (0), depth, stencil and multisampled copies are invalid
+    assert(image_copy_regions(&vol, 0, 0, 0, 0, 0, &vol, 0, 0, 1, 1, 0, 3, 3, 1, r, &n) == 0);
+    rn_vk_image alias = vol;
+    alias.img = vol.img;                                                                                   // another object over the same backing
+    assert(image_copy_regions(&vol, 0, 0, 0, 0, 0, &alias, 0, 0, 1, 1, 0, 3, 3, 1, r, &n) == 0);
+    assert(image_copy_regions(&vol, 0, 0, 4, 4, 0, &vol, 0, 0, 0, 0, 0, 3, 3, 1, r, &n) == 1);
+    assert(image_copy_regions(&sv, 0, 0, 0, 0, 0, &sv, 0, 0, 1, 1, 0, 3, 3, 1, r, &n) == -1);
+    rn_vk_image ms = vol;
+    ms.samples = VK_SAMPLE_COUNT_4_BIT;
+    assert(image_copy_regions(&ms, 0, 0, 0, 0, 0, &ms, 0, 0, 1, 1, 0, 3, 3, 1, r, &n) == -1);
+    // a colour image is not a depth image
+    assert(image_copy_regions(&vol, 0, 0, 0, 0, 0, &sv, 0, 0, 0, 0, 0, 2, 2, 1, r, &n) == -1);
+}
+
+static void test_depth_copy_layout(void) {
+    rn_vk_image root = {.levels = 3, .layers = 4, .samples = VK_SAMPLE_COUNT_1_BIT, .aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+        .format = RN_VK_DEPTH32_STENCIL8, .fmt = VK_FORMAT_D32_SFLOAT_S8_UINT, .w = 16, .h = 16, .d = 1, .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY};
+    rn_vk_image view = root;
+    view.base = &root; view.level = 1; view.layer = 1; view.levels = 1; view.layers = 2;
+    rn_vk_buffer buf = {.size = 4096};
+    VkBufferImageCopy c;
+    assert(buffer_image_copy_layout_aspect(&view, 0, 1, 0, 0, 0, 3, 2, 1, &buf, 4, 16, 0, RN_VK_BLIT_ASPECT_DEPTH, &c) == 1);
+    assert(c.imageSubresource.mipLevel == 1 && c.imageSubresource.baseArrayLayer == 2 && c.imageSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT);
+    assert(buffer_image_copy_layout_aspect(&view, 0, 0, 0, 0, 0, 3, 2, 1, &buf, 4, 8, 0, RN_VK_BLIT_ASPECT_STENCIL, &c) == 1 && c.imageSubresource.mipLevel == 1);
+    // outside the view, though inside the root; wrapped indices
+    assert(buffer_image_copy_layout_aspect(&view, 1, 0, 0, 0, 0, 3, 2, 1, &buf, 4, 16, 0, RN_VK_BLIT_ASPECT_DEPTH, &c) == -1);
+    assert(buffer_image_copy_layout_aspect(&view, 0, 2, 0, 0, 0, 3, 2, 1, &buf, 4, 16, 0, RN_VK_BLIT_ASPECT_DEPTH, &c) == -1);
+    assert(buffer_image_copy_layout_aspect(&view, UINT32_MAX, 0, 0, 0, 0, 3, 2, 1, &buf, 4, 16, 0, RN_VK_BLIT_ASPECT_DEPTH, &c) == -1);
+    assert(buffer_image_copy_layout_aspect(&view, 0, UINT32_MAX, 0, 0, 0, 3, 2, 1, &buf, 4, 16, 0, RN_VK_BLIT_ASPECT_DEPTH, &c) == -1);
+    view.layer = UINT32_MAX;
+    assert(buffer_image_copy_layout_aspect(&view, 0, 1, 0, 0, 0, 3, 2, 1, &buf, 4, 16, 0, RN_VK_BLIT_ASPECT_DEPTH, &c) == -1);
+    view.layer = 1;
+    // unaligned offsets are not one direct copy (0), a missing, unknown or wrong plane is invalid (-1)
+    assert(buffer_image_copy_layout_aspect(&view, 0, 0, 0, 0, 0, 3, 2, 1, &buf, 1, 8, 0, RN_VK_BLIT_ASPECT_STENCIL, &c) == 0);
+    assert(buffer_image_copy_layout_aspect(&view, 0, 0, 0, 0, 0, 3, 2, 1, &buf, 2, 16, 0, RN_VK_BLIT_ASPECT_DEPTH, &c) == 0);
+    assert(buffer_image_copy_layout_aspect(&view, 0, 0, 0, 0, 0, 3, 2, 1, &buf, 4, 16, 0, RN_VK_BLIT_ASPECT_DEFAULT, &c) == -1);
+    assert(buffer_image_copy_layout_aspect(&view, 0, 0, 0, 0, 0, 3, 2, 1, &buf, 4, 16, 0, 7, &c) == -1);
+    rn_vk_image stencilOnly = view;
+    stencilOnly.aspect = VK_IMAGE_ASPECT_STENCIL_BIT;
+    assert(buffer_image_copy_layout_aspect(&stencilOnly, 0, 0, 0, 0, 0, 3, 2, 1, &buf, 4, 16, 0, RN_VK_BLIT_ASPECT_DEPTH, &c) == -1);
+    assert(buffer_image_copy_layout_aspect(&stencilOnly, 0, 0, 0, 0, 0, 3, 2, 1, &buf, 4, 8, 0, RN_VK_BLIT_ASPECT_STENCIL, &c) == 1);
+    // D24S8 emulated on D32S8: the stencil plane copies, the depth plane is refused; native D24 copies both
+    root.format = RN_VK_DEPTH24_STENCIL8;
+    assert(buffer_image_copy_layout_aspect(&view, 0, 0, 0, 0, 0, 3, 2, 1, &buf, 4, 16, 0, RN_VK_BLIT_ASPECT_DEPTH, &c) == -1);
+    assert(buffer_image_copy_layout_aspect(&view, 0, 0, 0, 0, 0, 3, 2, 1, &buf, 4, 8, 0, RN_VK_BLIT_ASPECT_STENCIL, &c) == 1);
+    root.fmt = VK_FORMAT_D24_UNORM_S8_UINT;
+    assert(buffer_image_copy_layout_aspect(&view, 0, 0, 0, 0, 0, 3, 2, 1, &buf, 4, 16, 0, RN_VK_BLIT_ASPECT_DEPTH, &c) == 1);
+    root.format = RN_VK_DEPTH32_STENCIL8; root.fmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    // multisampled and buffer views are never copied here; neither is an explicit plane of a colour image
+    rn_vk_image msaa = view;
+    msaa.samples = VK_SAMPLE_COUNT_4_BIT;
+    assert(buffer_image_copy_layout_aspect(&msaa, 0, 0, 0, 0, 0, 3, 2, 1, &buf, 4, 8, 0, RN_VK_BLIT_ASPECT_STENCIL, &c) == -1);
+    rn_vk_image color = {.levels = 1, .layers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .format = RN_VK_BGRA8, .texel = 4, .w = 8, .h = 8, .d = 1};
+    assert(buffer_image_copy_layout_aspect(&color, 0, 0, 0, 0, 0, 2, 2, 1, &buf, 0, 8, 0, RN_VK_BLIT_ASPECT_DEFAULT, &c) == 1);
+    assert(buffer_image_copy_layout_aspect(&color, 0, 0, 0, 0, 0, 2, 2, 1, &buf, 0, 8, 0, RN_VK_BLIT_ASPECT_DEPTH, &c) == -1);
+    // a 2D slice view of a 3D image has no Z mapping
+    rn_vk_image vol = {.levels = 1, .layers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .format = RN_VK_BGRA8, .texel = 4, .w = 8, .h = 8, .d = 4,
+        .viewType = VK_IMAGE_VIEW_TYPE_3D};
+    rn_vk_image slab = vol;
+    slab.base = &vol; slab.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    assert(buffer_image_copy_layout_aspect(&slab, 0, 0, 0, 0, 0, 2, 2, 1, &buf, 0, 8, 0, RN_VK_BLIT_ASPECT_DEFAULT, &c) == -1);
+    assert(buffer_image_copy_layout_aspect(&vol, 0, 0, 0, 0, 0, 2, 2, 1, &buf, 0, 8, 0, RN_VK_BLIT_ASPECT_DEFAULT, &c) == 1);
+
+    // No raw host path where the mirror would be wrong. The vk object has no callbacks at all: any call into the device would crash, and a fake stage would be dereferenced.
+    rn_vk vk = {0};
+    rn_vk_buffer *fakeStage = (rn_vk_buffer *)(uintptr_t)0x10;
+    vol.stage = fakeStage; vol.hostStale = 1;
+    assert(is_3d_slice_view(&slab) && !is_3d_slice_view(&vol));
+    assert(rn_vk_image_subresource(&slab, 0, 0, NULL) == NULL);
+    assert(rn_vk_image_sync_to_host(&vk, &slab) == 0);
+    vol.stage = NULL;
+    // a combined or multisampled image never gets a raw mirror, lazily or on demand
+    rn_vk_image priv = root;
+    priv.base = NULL; priv.lazySurface = 1; priv.stage = NULL;
+    assert(!image_allows_raw_mirror(&priv) && rn_vk_image_ensure_staging(&vk, &priv) == 0 && priv.stage == NULL);
+    assert(rn_vk_image_sync_to_host(&vk, &priv) == 0 && rn_vk_image_subresource(&priv, 0, 0, NULL) == NULL);
+    rn_vk_image priv4 = color;
+    priv4.samples = VK_SAMPLE_COUNT_4_BIT; priv4.lazySurface = 1;
+    assert(!image_allows_raw_mirror(&priv4) && rn_vk_image_ensure_staging(&vk, &priv4) == 0 && priv4.stage == NULL);
+    // but a realized GPU render target of those kinds is prepared without allocating one
+    priv.view = (VkImageView)(uintptr_t)0x20; priv4.view = (VkImageView)(uintptr_t)0x21;
+    priv.dirty = priv4.dirty = 1;
+    assert(rn_vk_image_prepare_target(&vk, &priv) == 1 && priv.stage == NULL && !priv.dirty);
+    assert(rn_vk_image_prepare_target(&vk, &priv4) == 1 && priv4.stage == NULL && !priv4.dirty);
+    assert(image_allows_raw_mirror(&color) && image_allows_raw_mirror(&vol));
+}
+
+static void test_pooled_buffer_ranges(void) {
+    rn_vk vk = {0};
+    vk.storageAlign = 4;
+    rn_vk_buffer pooled = {.buf = (VkBuffer)(uintptr_t)0x41, .size = 64, .capacity = 256};   // a 64-byte request served from a 256-byte class
+    const unsigned kinds[1] = {RN_VK_BUFFER}, binds[1] = {0}, counts[1] = {1};
+    VkDescriptorBufferInfo bi[1]; VkDescriptorImageInfo ii[1]; VkBufferView views[1]; VkWriteDescriptorSet w[1];
+    rn_vk_image *in[1], *out[1];
+    unsigned nin = 0, nout = 0;
+    rn_vk_arg a = {.buffer = &pooled, .offset = 64};
+    assert(fill_writes(&vk, "test", 1, kinds, binds, counts, NULL, &a, (VkDescriptorSet)1, VK_NULL_HANDLE, bi, ii, views, w, in, &nin, out, &nout) == 4);
+    a.offset = 60;
+    assert(fill_writes(&vk, "test", 1, kinds, binds, counts, NULL, &a, (VkDescriptorSet)1, VK_NULL_HANDLE, bi, ii, views, w, in, &nin, out, &nout) == 0);
+    assert(bi[0].offset == 60 && bi[0].range == 4);
+}
 
 static void test_tier1_vk_features(void) {
     // 1. Expanded pixel formats: block dims, bytes, VkFormat, aspect, and integer clear colors.
@@ -1323,6 +1687,17 @@ static void test_tier1_vk_features(void) {
         .blend = {[1] = {.enabled = 1, .src_rgb = 6, .dst_rgb = 7, .src_a = 1, .dst_a = 7, .write_mask = 15},
                   [3] = {.enabled = 0, .src_rgb = 1, .src_a = 1, .write_mask = 15}},
     };
+    // Simulator stencil masks omit the fragment stage while retaining colors.
+    rdesc.fs = NULL;
+    rdesc.fs_bytes = 0;
+    rn_vk_render *maskOnly = rn_vk_render_create(&svk, &rdesc);
+    assert(maskOnly && !maskOnly->fs);
+    assert(tier1Mock.lastStageCount == 1 && tier1Mock.lastDepthRef == 2 && !maskOnly->blendEnabled &&
+           tier1Mock.lastBlendAttCount == 4);
+    for (uint32_t i = 0; i < 4; i++) assert(!tier1Mock.lastBlendEnable[i] && !tier1Mock.lastWriteMask[i]);
+    rn_vk_render_destroy(&svk, maskOnly);
+    rdesc.fs = dummySpv;
+    rdesc.fs_bytes = sizeof(dummySpv);
     rn_vk_render *rpStrip = rn_vk_render_create(&svk, &rdesc);
     assert(rpStrip);
     assert(tier1Mock.lastRpAttCount == 3 && tier1Mock.lastSubpassColorCount == 4);
@@ -1332,6 +1707,7 @@ static void test_tier1_vk_features(void) {
     assert(tier1Mock.lastPrimRestart == VK_TRUE);
     assert(tier1Mock.lastBlendAttCount == 4 && tier1Mock.lastBlendEnable[0] == VK_FALSE &&
            tier1Mock.lastBlendEnable[1] == VK_TRUE && tier1Mock.lastBlendEnable[3] == VK_FALSE);
+    assert(tier1Mock.lastStageCount == 2 && tier1Mock.lastWriteMask[1] == 15 && tier1Mock.lastWriteMask[3] == 15);
 
     // Non-strip topology must NOT enable primitiveRestartEnable.
     rdesc.topology = 3; // triangle list
@@ -1356,6 +1732,245 @@ static void test_tier1_vk_features(void) {
     const rn_vk_target wrongTargets[4] = {{.image = &c1}, {0}, {0}, {.image = &c3}};
     assert(rn_vk_render_pass_attachments(batch, wrongTargets, 4, &dtarget, &draw, 1) == 5);
     rn_vk_render_batch_abort(batch);
+
+    // Vertex layouts: a zero static stride stays zero, and a constant step function keeps stride 0 when a draw overrides the stride.
+    svk.eds = 1;
+    svk.CmdBindVertexBuffers = t1_bind_vb;
+    svk.CmdBindVertexBuffers2EXT = t1_bind_vb2;
+    rn_vk_buffer vbuf = {.buf = (VkBuffer)(uintptr_t)0x77, .size = 4096};
+    const rn_vk_vattr vattrs[3] = {{0, 0, VK_FORMAT_R32_SFLOAT, 0}, {1, 1, VK_FORMAT_R32_SFLOAT, 0}, {2, 2, VK_FORMAT_R32_SFLOAT, 0}};
+    const rn_vk_vlayout vlayouts[3] = {
+        {.binding = 0, .stride = 0, .constant_step = 1},
+        {.binding = 1, .stride = 16},
+        {.binding = 2, .stride = 0}};
+    rn_vk_vbuf vbufs[RN_VK_MAX_VERTEX_BINDINGS];
+    for (unsigned i = 0; i < RN_VK_MAX_VERTEX_BINDINGS; i++) vbufs[i] = (rn_vk_vbuf){&vbuf, 0};
+    rdesc.topology = 3;
+    rdesc.nvattr = 3; rdesc.vattrs = vattrs;
+    rdesc.nvlayout = 3; rdesc.vlayouts = vlayouts;
+    rdesc.dynamic_vstride = 1;
+    rn_vk_render *dynPipe = rn_vk_render_create(&svk, &rdesc);
+    assert(dynPipe && dynPipe->dynamicVstride && tier1Mock.lastBindingCount == 3);
+    assert(tier1Mock.lastBindingStride[0] == 0 && tier1Mock.lastBindingStride[1] == 16 && tier1Mock.lastBindingStride[2] == 0);
+    rn_vk_draw vdraw = {.pipe = dynPipe, .vertex_count = 3, .instance_count = 1, .vbufs = vbufs};
+    batch = rn_vk_render_batch_begin(&svk);
+    assert(batch && rn_vk_render_pass_attachments(batch, sparseTargets, 4, &dtarget, &vdraw, 1) == 0);
+    assert(tier1Mock.bind2Calls == 3 && !tier1Mock.bind1Calls);
+    assert(tier1Mock.bind2Stride[0] == 0 && tier1Mock.bind2Stride[1] == 16 && tier1Mock.bind2Stride[2] == 0);
+    for (unsigned i = 0; i < 3; i++) { vdraw.has_vstride[i] = 1; vdraw.vstrides[i] = 64 - 16 * i; }
+    tier1Mock.bind2Calls = 0;
+    assert(rn_vk_render_pass_attachments(batch, sparseTargets, 4, &dtarget, &vdraw, 1) == 0);
+    assert(tier1Mock.bind2Calls == 3);
+    assert(tier1Mock.bind2Stride[0] == 0 && tier1Mock.bind2Stride[1] == 48 && tier1Mock.bind2Stride[2] == 32);
+    rn_vk_render_batch_abort(batch);
+    rn_vk_render_destroy(&svk, dynPipe);
+    rdesc.dynamic_vstride = 0;
+    rn_vk_render *staticPipe = rn_vk_render_create(&svk, &rdesc);
+    assert(staticPipe && !staticPipe->dynamicVstride && tier1Mock.lastBindingStride[2] == 0);
+    rn_vk_render_destroy(&svk, staticPipe);
+
+    // Dynamic viewport and scissor counts: the shorter side is broadcast, defaults are the 16x16 target, the viewport is flipped.
+    svk.multiViewport = VK_TRUE;
+    svk.CmdSetViewportWithCountEXT = t1_vp_count;
+    svk.CmdSetScissorWithCountEXT = t1_sc_count;
+    rdesc.nvattr = 0; rdesc.vattrs = NULL; rdesc.nvlayout = 0; rdesc.vlayouts = NULL;
+    rdesc.multi_viewport = 1;
+    rn_vk_render *multiPipe = rn_vk_render_create(&svk, &rdesc);
+    assert(multiPipe && multiPipe->multiViewport);
+    rdesc.multi_viewport = 0;
+    rn_vk_render *singlePipe = rn_vk_render_create(&svk, &rdesc);
+    assert(singlePipe && !singlePipe->multiViewport);
+    rn_vk_draw cdraw = {.pipe = multiPipe, .vertex_count = 3, .instance_count = 1};
+    batch = rn_vk_render_batch_begin(&svk);
+    assert(batch);
+    cdraw.nviewports = 2; cdraw.nscissors = 2;
+    cdraw.viewports[0][2] = 8; cdraw.viewports[0][3] = 8; cdraw.viewports[0][5] = 1;
+    cdraw.viewports[1][0] = 8; cdraw.viewports[1][1] = 2; cdraw.viewports[1][2] = 4; cdraw.viewports[1][3] = 6; cdraw.viewports[1][5] = 1;
+    cdraw.scissors[0][2] = 8; cdraw.scissors[0][3] = 8;
+    cdraw.scissors[1][0] = 8; cdraw.scissors[1][1] = 8; cdraw.scissors[1][2] = 4; cdraw.scissors[1][3] = 4;
+    memset(&countMock, 0, sizeof(countMock));
+    assert(rn_vk_render_pass_attachments(batch, sparseTargets, 4, &dtarget, &cdraw, 1) == 0);
+    assert(countMock.vpCalls == 1 && countMock.scCalls == 1 && countMock.vpCount == 2 && countMock.scCount == 2);
+    assert(countMock.vps[0].x == 0 && countMock.vps[0].y == 8 && countMock.vps[0].width == 8 && countMock.vps[0].height == -8);
+    assert(countMock.vps[1].x == 8 && countMock.vps[1].y == 8 && countMock.vps[1].width == 4 && countMock.vps[1].height == -6);
+    assert(countMock.scs[1].offset.x == 8 && countMock.scs[1].offset.y == 8 && countMock.scs[1].extent.width == 4);
+
+    cdraw.nscissors = 0;                                   // viewports only: the scissor defaults to the target, in every entry
+    memset(&countMock, 0, sizeof(countMock));
+    assert(rn_vk_render_pass_attachments(batch, sparseTargets, 4, &dtarget, &cdraw, 1) == 0);
+    assert(countMock.vpCount == 2 && countMock.scCount == 2);
+    for (unsigned i = 0; i < 2; i++) assert(countMock.scs[i].offset.x == 0 && countMock.scs[i].extent.width == 16 && countMock.scs[i].extent.height == 16);
+    assert(countMock.vps[1].x == 8);
+
+    cdraw.nviewports = 0; cdraw.nscissors = 2;             // scissors only: the viewport defaults to the target, flipped, in every entry
+    memset(&countMock, 0, sizeof(countMock));
+    assert(rn_vk_render_pass_attachments(batch, sparseTargets, 4, &dtarget, &cdraw, 1) == 0);
+    assert(countMock.vpCount == 2 && countMock.scCount == 2);
+    for (unsigned i = 0; i < 2; i++) assert(countMock.vps[i].x == 0 && countMock.vps[i].y == 16 && countMock.vps[i].width == 16 && countMock.vps[i].height == -16 && countMock.vps[i].maxDepth == 1.0f);
+    assert(countMock.scs[1].offset.x == 8);
+
+    cdraw.nviewports = 1; cdraw.nscissors = 3;             // one viewport and several scissors: the viewport repeats
+    memset(&countMock, 0, sizeof(countMock));
+    assert(rn_vk_render_pass_attachments(batch, sparseTargets, 4, &dtarget, &cdraw, 1) == 0);
+    assert(countMock.vpCount == 3 && countMock.scCount == 3);
+    for (unsigned i = 0; i < 3; i++) assert(countMock.vps[i].width == 8 && countMock.vps[i].y == 8);
+
+    memset(&countMock, 0, sizeof(countMock));
+    cdraw.nviewports = 2; cdraw.nscissors = 3;             // conflicting plural counts
+    assert(rn_vk_render_pass_attachments(batch, sparseTargets, 4, &dtarget, &cdraw, 1) == 5);
+    cdraw.nviewports = 17; cdraw.nscissors = 0;            // beyond the limit
+    assert(rn_vk_render_pass_attachments(batch, sparseTargets, 4, &dtarget, &cdraw, 1) == 5);
+    cdraw.pipe = singlePipe; cdraw.nviewports = 2; cdraw.nscissors = 2;   // a pipeline without multi viewport
+    assert(rn_vk_render_pass_attachments(batch, sparseTargets, 4, &dtarget, &cdraw, 1) == 5);
+    assert(!countMock.vpCalls && !countMock.scCalls);
+    rn_vk_render_batch_abort(batch);
+    rn_vk_render_destroy(&svk, multiPipe);
+    rn_vk_render_destroy(&svk, singlePipe);
+
+    // Instance divisors: bounded by the device maximum; zero needs the zero-divisor feature; 1 needs no feature.
+    rn_vk_vlayout dl[1] = {{.binding = 0, .stride = 16, .per_instance = 1, .divisor = 4, .has_divisor = 1}};
+    rdesc.nvattr = 1; rdesc.vattrs = vattrs; rdesc.nvlayout = 1; rdesc.vlayouts = dl;
+    svk.vertexDivisor = VK_TRUE; svk.vertexZeroDivisor = VK_FALSE; svk.maxVertexDivisor = 4;
+    rn_vk_render *divPipe = rn_vk_render_create(&svk, &rdesc);
+    assert(divPipe && tier1Mock.divisorCount == 1 && tier1Mock.divisorBinding[0] == 0 && tier1Mock.divisorValue[0] == 4);
+    rn_vk_render_destroy(&svk, divPipe);
+    dl[0].divisor = 5;
+    assert(!rn_vk_render_create(&svk, &rdesc));
+    dl[0].divisor = 0;
+    assert(!rn_vk_render_create(&svk, &rdesc));
+    svk.vertexZeroDivisor = VK_TRUE;
+    divPipe = rn_vk_render_create(&svk, &rdesc);
+    assert(divPipe && tier1Mock.divisorCount == 1 && tier1Mock.divisorBinding[0] == 0 && tier1Mock.divisorValue[0] == 0);
+    rn_vk_render_destroy(&svk, divPipe);
+    svk.vertexDivisor = VK_FALSE; svk.vertexZeroDivisor = VK_FALSE;
+    dl[0].divisor = 1;
+    divPipe = rn_vk_render_create(&svk, &rdesc);
+    assert(divPipe && tier1Mock.divisorCount == 0);
+    rn_vk_render_destroy(&svk, divPipe);
+    dl[0].divisor = 2;
+    assert(!rn_vk_render_create(&svk, &rdesc));
+
+    // Framebuffer fetch gate: every pass of a three-slot sparse pipeline (slot 1 a hole) has the same input attachments [0, UNUSED, 1], plain or fetch; without the gate there are none
+    // and a fetch pipeline is refused; an input at the hole or past the targets is refused.
+    rn_vk_render_desc fd = {.vs = dummySpv, .vs_bytes = sizeof(dummySpv), .fs = dummySpv, .fs_bytes = sizeof(dummySpv),
+        .ntargets = 3, .target_formats = {RN_VK_RGBA8, 0, RN_VK_RGBA8}, .topology = 3, .samples = 1, .blend = {[0] = {.write_mask = 15}, [2] = {.write_mask = 15}}};
+    rn_vk_binding finput = {.binding = 5, .kind = RN_VK_INPUT_ATTACHMENT, .count = 1, .input_attachment_index = 2};
+    assert(color_target_usage(&svk) == VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    svk.fetchInputLimit = 0;
+    rn_vk_render *offPlain = rn_vk_render_create(&svk, &fd);
+    assert(offPlain && tier1Mock.lastInputCount == 0);
+    rn_vk_render_destroy(&svk, offPlain);
+    fd.nfbind = 1; fd.fbinds = &finput;
+    assert(!rn_vk_render_create(&svk, &fd));
+    svk.fetchInputLimit = 4;
+    assert(color_target_usage(&svk) == (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT));
+    rn_vk_render *onFetch = rn_vk_render_create(&svk, &fd);
+    assert(onFetch && onFetch->n_in == 1 && onFetch->inputColor[0] == 2);
+    assert(tier1Mock.lastInputCount == 3 && tier1Mock.lastInputRef[0] == 0 && tier1Mock.lastInputRef[1] == VK_ATTACHMENT_UNUSED && tier1Mock.lastInputRef[2] == 1);
+    assert(tier1Mock.lastDependencyCount == 2);                                   // the framebuffer-local dependency and the draw-order one
+    rn_vk_render_destroy(&svk, onFetch);
+    fd.nfbind = 0; fd.fbinds = NULL;
+    rn_vk_render *onPlain = rn_vk_render_create(&svk, &fd);
+    assert(onPlain && onPlain->n_in == 0 && tier1Mock.lastInputCount == 3 && tier1Mock.lastInputRef[0] == 0 &&
+           tier1Mock.lastInputRef[1] == VK_ATTACHMENT_UNUSED && tier1Mock.lastInputRef[2] == 1);
+    rn_vk_render_destroy(&svk, onPlain);
+    fd.nfbind = 1; fd.fbinds = &finput;
+    finput.input_attachment_index = 1;                                            // the hole
+    assert(!rn_vk_render_create(&svk, &fd));
+    finput.input_attachment_index = 3;                                            // past the targets
+    assert(!rn_vk_render_create(&svk, &fd));
+    finput.input_attachment_index = 2;
+    svk.fetchInputLimit = 2;                                                      // fewer inputs than targets
+    assert(!rn_vk_render_create(&svk, &fd));
+    rn_vk_binding vinput = finput;
+    fd.nfbind = 0; fd.fbinds = NULL; fd.nvbind = 1; fd.vbinds = &vinput;          // not a fragment binding
+    svk.fetchInputLimit = 4;
+    assert(!rn_vk_render_create(&svk, &fd));
+    svk.fetchInputLimit = 0;
+
+    // Ordered fetch: the subpass flag only for the canonical fetch pass (plain and fetch pipelines, and the clear variant), the blend flag only for fetch pipelines, neither without the feature.
+    fd.nvbind = 0; fd.vbinds = NULL;
+    finput.input_attachment_index = 2;
+    svk.fetchInputLimit = 4;
+    svk.orderedFetch = VK_FALSE;
+    fd.nfbind = 1; fd.fbinds = &finput;
+    rn_vk_render *unorderedFetch = rn_vk_render_create(&svk, &fd);
+    assert(unorderedFetch && tier1Mock.lastSubpassFlags == 0 && tier1Mock.lastBlendFlags == 0);
+    rn_vk_render_destroy(&svk, unorderedFetch);
+    svk.orderedFetch = VK_TRUE;
+    assert(rn_vk_supports_ordered_fetch(&svk));
+    rn_vk_render *orderedFetch = rn_vk_render_create(&svk, &fd);
+    assert(orderedFetch && tier1Mock.lastSubpassFlags == VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT &&
+           tier1Mock.lastBlendFlags == VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT);
+    assert(create_render_pass(&svk, orderedFetch, 1) != VK_NULL_HANDLE &&
+           tier1Mock.lastSubpassFlags == VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT);   // the clear variant
+    rn_vk_render_destroy(&svk, orderedFetch);
+    fd.nfbind = 0; fd.fbinds = NULL;
+    rn_vk_render *orderedPlain = rn_vk_render_create(&svk, &fd);
+    assert(orderedPlain && tier1Mock.lastSubpassFlags == VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT && tier1Mock.lastBlendFlags == 0);
+    rn_vk_render_destroy(&svk, orderedPlain);
+    svk.fetchInputLimit = 0;                                                      // no gate: the feature is not used even when the device has it
+    assert(!rn_vk_supports_ordered_fetch(&svk));
+    svk.orderedFetch = VK_FALSE;
+
+    // The descriptor limit and a repeated binding number are checked apart from the target count.
+    svk.fetchInputLimit = 4;
+    rn_vk_binding twice[2] = {{.binding = 5, .kind = RN_VK_INPUT_ATTACHMENT, .count = 1, .input_attachment_index = 0},
+                              {.binding = 5, .kind = RN_VK_INPUT_ATTACHMENT, .count = 1, .input_attachment_index = 2}};
+    fd.nfbind = 2; fd.fbinds = twice;
+    assert(!rn_vk_render_create(&svk, &fd));                                      // the same binding twice in the input set
+    twice[1].binding = 6;
+    rn_vk_render *two = rn_vk_render_create(&svk, &fd);
+    assert(two && two->n_in == 2);
+    rn_vk_render_destroy(&svk, two);
+    svk.fetchInputLimit = 3;                                                      // three targets fit, and two inputs fit
+    two = rn_vk_render_create(&svk, &fd);
+    assert(two);
+    rn_vk_render_destroy(&svk, two);
+    rn_vk_binding many[3] = {{.binding = 1, .kind = RN_VK_INPUT_ATTACHMENT, .count = 1, .input_attachment_index = 0},
+                             {.binding = 2, .kind = RN_VK_INPUT_ATTACHMENT, .count = 1, .input_attachment_index = 0},
+                             {.binding = 3, .kind = RN_VK_INPUT_ATTACHMENT, .count = 1, .input_attachment_index = 2}};
+    svk.fetchInputLimit = 3;
+    fd.nfbind = 3; fd.fbinds = many;
+    two = rn_vk_render_create(&svk, &fd);
+    assert(two);                                                                  // three descriptors, three allowed
+    rn_vk_render_destroy(&svk, two);
+    rn_vk_binding four[4] = {many[0], many[1], many[2], {.binding = 4, .kind = RN_VK_INPUT_ATTACHMENT, .count = 1, .input_attachment_index = 0}};
+    fd.nfbind = 4; fd.fbinds = four;
+    assert(!rn_vk_render_create(&svk, &fd));                                      // four descriptors over a limit of three, though only two colours exist
+    svk.fetchInputLimit = 0;
+    fd.nfbind = 0; fd.fbinds = NULL;
+
+    // Visibility needs every query command and, for a counting result, the precise feature; without them the pass is refused before anything is recorded.
+    rdesc.nvattr = 0; rdesc.vattrs = NULL; rdesc.nvlayout = 0; rdesc.vlayouts = NULL;
+    rn_vk_render *visPipe = rn_vk_render_create(&svk, &rdesc);
+    assert(visPipe);
+    rn_vk_buffer visBuf = {.buf = (VkBuffer)(uintptr_t)0x66, .size = 64};
+    const rn_vk_pass_extra visExtra = {.visibility_buffer = &visBuf};
+    rn_vk_draw vdr = {.pipe = visPipe, .vertex_count = 3, .instance_count = 1, .visibility_mode = 1};
+    assert(!rn_vk_supports_occlusion_query(&svk));
+    batch = rn_vk_render_batch_begin(&svk);
+    assert(batch);
+    assert(rn_vk_render_pass_ex(batch, sparseTargets, 4, &dtarget, &visExtra, &vdr, 1) == 4);       // no query commands in the mock
+    assert(!occlusion_mode_ok(&svk, 1) && !occlusion_mode_ok(&svk, 2));
+    svk.CreateQueryPool = t1_create_qp; svk.DestroyQueryPool = t1_destroy_qp; svk.CmdResetQueryPool = t1_reset_qp;
+    svk.CmdBeginQuery = t1_begin_q; svk.CmdEndQuery = t1_end_q; svk.CmdCopyQueryPoolResults = t1_copy_q;
+    svk.occlusionQueryPrecise = VK_FALSE;                     // every command present: a boolean result is possible, a counting one is not
+    assert(occlusion_mode_ok(&svk, 1) && !occlusion_mode_ok(&svk, 2) && !occlusion_mode_ok(&svk, 3) && !occlusion_mode_ok(&svk, 0));
+    assert(!rn_vk_supports_occlusion_query(&svk));
+    vdr.visibility_mode = 2;
+    assert(rn_vk_render_pass_ex(batch, sparseTargets, 4, &dtarget, &visExtra, &vdr, 1) == 4);
+    vdr.visibility_mode = 3;
+    assert(rn_vk_render_pass_ex(batch, sparseTargets, 4, &dtarget, &visExtra, &vdr, 1) == 4);
+    svk.occlusionQueryPrecise = VK_TRUE;
+    assert(occlusion_mode_ok(&svk, 2) && rn_vk_supports_occlusion_query(&svk));
+    svk.CmdEndQuery = NULL;                                   // one missing command blocks both modes
+    assert(!occlusion_mode_ok(&svk, 1) && !occlusion_mode_ok(&svk, 2) && !rn_vk_supports_occlusion_query(&svk));
+    vdr.visibility_mode = 1;
+    assert(rn_vk_render_pass_ex(batch, sparseTargets, 4, &dtarget, &visExtra, &vdr, 1) == 4);
+    rn_vk_render_batch_abort(batch);
+    rn_vk_render_destroy(&svk, visPipe);
+
     rn_vk_render_destroy(&svk, rpStrip);
     rn_vk_render_destroy(&svk, rpList);
     pthread_mutex_destroy(&svk.slabLock);
@@ -1537,22 +2152,41 @@ static void test_small_buffer_and_upload_cache(void) {
     // Slab-backed small buffers (b->mem == NULL, b->slab != NULL) must hit bufCache and return zeroed.
     rn_vk_buffer *small = rn_vk_buffer_create(&svk, 64);
     assert(small && small->slab && !small->mem && slabMock.mems == 1 && slabMock.bufs == 1);
-    memset(rn_vk_buffer_contents(small), 0xa5, small->size);
+    assert(small->size == 64 && buffer_capacity(small) == 256 && rn_vk_buffer_length(small) == 64);
+    memset(rn_vk_buffer_contents(small), 0xa5, buffer_capacity(small));
     rn_vk_buffer_destroy(&svk, small);
-    assert(svk.bufCacheCount == 1);
+    assert(svk.bufCacheCount == 1 && svk.bufCacheBytes == 256);
 
     rn_vk_buffer *reused = rn_vk_buffer_create(&svk, 64);
     assert(reused == small && slabMock.mems == 1 && slabMock.bufs == 1 && svk.bufCacheCount == 0);
     const uint8_t *bytes = rn_vk_buffer_contents(reused);
-    for (size_t i = 0; i < reused->size; i++) assert(bytes[i] == 0);
+    for (size_t i = 0; i < buffer_capacity(reused); i++) assert(bytes[i] == 0);
+    // The same class recycled for another requested size: the logical size follows the request, the allocation stays, and the whole class is zeroed.
+    memset(rn_vk_buffer_contents(reused), 0xa5, buffer_capacity(reused));
     rn_vk_buffer_destroy(&svk, reused);
+    rn_vk_buffer *again = rn_vk_buffer_create(&svk, 72);
+    assert(again == small && again->size == 72 && buffer_capacity(again) == 256 && slabMock.mems == 1 && svk.bufCacheBytes == 0);
+    bytes = rn_vk_buffer_contents(again);
+    for (size_t i = 0; i < 256; i++) assert(bytes[i] == 0);
+    // A different size class is not merged with it, and a zero length stays zero while the allocation is a class.
+    rn_vk_buffer_destroy(&svk, again);
+    rn_vk_buffer *zero = rn_vk_buffer_create(&svk, 0);
+    assert(zero == small && zero->size == 0 && buffer_capacity(zero) == 256);
+    rn_vk_buffer_destroy(&svk, zero);
+    rn_vk_buffer *bigger = rn_vk_buffer_create(&svk, 300);
+    assert(bigger && bigger != small && bigger->size == 300 && buffer_capacity(bigger) == 512 && svk.bufCacheCount == 1);
+    rn_vk_buffer_destroy(&svk, bigger);
+    assert(svk.bufCacheCount == 2 && svk.bufCacheBytes == 256 + 512);
+    assert(buf_cache_purge(&svk) == 1);
+    slabMock.freedMems = 0;
 
     // Non-power-of-two upload buffers reuse uploadCache via power-of-two size class.
     rn_vk_buffer *up = rn_vk_upload_acquire(&svk, 80);
-    assert(up && up->size == 256 && slabMock.mems == 1);
+    const unsigned memsBefore = slabMock.mems;
+    assert(up && up->size == 80 && buffer_capacity(up) == 256);
     rn_vk_upload_release(&svk, up);
-    rn_vk_buffer *upAgain = rn_vk_upload_acquire(&svk, 80);
-    assert(upAgain == up && slabMock.mems == 1);
+    rn_vk_buffer *upAgain = rn_vk_upload_acquire(&svk, 96);       // same class, other length: the logical size follows
+    assert(upAgain == up && upAgain->size == 96 && buffer_capacity(upAgain) == 256 && slabMock.mems == memsBefore);
     rn_vk_upload_release(&svk, upAgain);
 
     assert(image_cache_purge(&svk) == 1);
@@ -1761,6 +2395,11 @@ int main(void) {
     test_bounce_transfer();
     test_host_writeback();
     test_profile_deadline();
+    test_pooled_buffer_ranges();
+    test_depth_copy_layout();
+    test_image_copy_regions();
+    test_depth_resolve_modes();
+    test_compute_limits();
     test_tier1_vk_features();
     test_dynamic_render_state_and_pipecache();
 #ifdef __APPLE__

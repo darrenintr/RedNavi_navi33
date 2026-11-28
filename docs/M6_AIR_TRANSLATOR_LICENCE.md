@@ -152,6 +152,12 @@ Disassembly of the shipped ABI v2 library (`RN_AIR_ABI_V2_HASH = 2b076962faca4aa
 3. Verify the 64-slot `rn_air_kernel_info` layout against `RedNaviMTL/rn_air.h` (for example, translate a compute kernel through `tools/air_translate_test` or check disassembly of `fill_info` and confirm `dispatch_push_bytes = 48` is written at `+0xf1c`, never `+0x79c`, and that a kernel with `[[threadgroup(0)]]` reports kind `7`).
 4. Sign with `codesign -f -s -`, update both unsigned and signed SHA-256 hashes in `Makefile`, and verify the staged bundle with `codesign --verify --deep --strict`. (`RedNaviMTL/rn_air.c` hashes the dylib bytes into `translator_stamp()`, so on-disk SPIR-V cache entries automatically invalidate on swap.)
 
+**Optional reports now pinned in the unified build (`RN_AIR_NATIVE_ROADMAP_HASH`).** Earlier pinned builds left these fields zero; the unified 2026-11-28 pin (`RN_AIR_NATIVE_ROADMAP_SIGNED_HASH`) now carries both without changing the layout or ABI version, while older translators still leave them zero, which the plug-in reads as "not reported":
+- A constexpr sampler's compare function, maximum anisotropy and reduction, in the `dim` of its `RN_AIR_STATIC_SAMPLER` binding with `RN_AIR_SAMPLER_EXT` set. Without it a constexpr sampler used for a depth comparison compares with `Never` (the plug-in logs it once).
+- A kernel's static threadgroup memory and its own thread cap, in `render_target_locations[0]` and `[1]` with `render_target_count == RN_AIR_KERNEL_FACTS`. Without it `staticThreadgroupMemoryLength` is 0 and only the descriptor and the device bound `maxTotalThreadsPerThreadgroup`.
+
+When the next build is pinned, add to the checklist above: `make test-metal-software-vulkan` with that build as `RN_AIR_TRANSLATOR_DIR` must pass its `depth-compare` and `kernel-facts` checks in the reporting form (constexpr `greater_equal` 0/1, static length 32 and a cap of 4).
+
 ## Native metal2vulkan 0.2.0 Vulkan 1.3 / ABI v3 build (2026-11-27)
 
 - **Source and licence.** Built from `/Users/darren/rn-translators-archive/rn-air2spirv-native` (dual-licensed `GPL-2.0-or-later OR LGPL-3.0-or-later`), which vendors `metal2vulkan 0.2.0` (`m2v/`). Its AIR front end parses LLVM bitcode natively in pure Rust, so neither `libLLVM.dylib` nor external `llvm-dis` / `spirv-val` processes are needed at runtime.
@@ -162,6 +168,53 @@ Disassembly of the shipped ABI v2 library (`RN_AIR_ABI_V2_HASH = 2b076962faca4aa
   - `required_subgroup_size` and `requires_full_subgroups` in `rn_air_kernel_info` for Vulkan 1.3 `subgroupSizeControl` / `computeFullSubgroups`.
   - Vulkan 1.3 + extension feature probing (`vkdesc.rs` `rn_vk_enables` matching `RedNaviMTL/rn_vk.c`).
 - **RX 7600 hardware verification (2026-11-27).** Booted and verified on live AMD Radeon RX 7600 with `/Library/GPUBundles/RedNaviMTLDriver.bundle` (`WindowServer` active, zero crash reports): `scripts/rn_metal_preflight.sh` passed 34/34 tests (`1080p` offscreen compositor `488.62 fps`, mean `2.05 ms`, p95 `3.03 ms`, max `4.38 ms`, `0` invalid). External `spirv-val` validation of QuartzCore `default.metallib` via `tools/air_batch` (`--target-env vulkan1.3 --scalar-block-layout` in `tools/air_spirv_validate.c`) passed 146/146 translated functions (`41` vertex, `100` fragment, `5` kernel; `0` failed external SPIR-V validation; the remaining `15` are known unsupported `TileAttachments` / `RasterOrderGroups`).
+
+### CoreSimulator compute resources (2026-11-28)
+
+The optional `rn_air_translate_compute_resources` export keeps the 64-slot v3 layout. It returns the constant bytes and binding for a kernel that reads program constants, or the binding, descriptor count and level-count push offset for a storage mip chain. The latter is one Metal texture, not consecutive Metal slots. SPIR-V without this metadata is insufficient; these results do not enter the plug-in's SPIR-V cache. The older native hash remains accepted.
+
+The iOS 26.3 `SiriBlur`, `VariableBlurrer::downsample`, `VariableBlurrer::fallbackCopy` and `astc` kernels reproduced the old refusals. All four produced validated SPIR-V and offscreen Metal pipeline states on the RX 7600. An offscreen dispatch of `fallbackCopy` copied all 16 pixels to mip 1 without changing mip 0. `astc` required 5888 bytes at binding 5; its pixels were not tested. The final packaging build also restores kind-7 reflection and validates threadgroup length specialization (17 bytes rounds to 32) without changing the v3 offsets. Neither the hardware replay nor signing the candidate bundle establishes Simulator or WindowServer recovery.
+
+For a `SimMetalHost` failure, replay the jailed app's cached function, not just the
+runtime's `default.metallib`. On the iOS 26.3 iPhone 16e, the single-function
+`MTLB` records in `data/Library/Caches/<bundle-id>/com.apple.metal/functions.data`
+were readable without restarting the device. Extract the matching `NAME` record's
+whole metallib using its header length and run `air_translate_test` with caches off.
+Keep the Apple shader bytes out of the repository.
+
+For example, PridePoster's `updateParticles` translated from `default.metallib`
+even with the previous translator. The cached record instead declares
+`llvm.memcpy.p1i8.p2i8.i64(dst, src, len, i32 align, i1 volatile)` and reproduced
+the worker's `DeclaredSignatureMismatch`. The follow-up translator preserves the
+alignment and volatile operands separately. The same cached kernel then produced
+15,536 bytes of validated SPIR-V with five bindings. The earlier `5d69b731`
+bundle does not contain this fix.
+
+The narrowly scoped release is `build/Release-simulator-memcpy/`. It retains
+the existing plug-in executable code, RADV, and ABI v3 exports. Only the
+translator payload changes (UUID `76A808B8-5A4E-3B51-A006-D72683F9485F`,
+`RN_AIR_NATIVE_MEMCPY_HASH` before signing and `RN_AIR_NATIVE_MEMCPY_SIGNED_HASH`
+after signing). Distribute the adjacent `rn-air2spirv-source.tar.gz` with the
+bundle; it holds the source used to build this library, without the separate
+inline-layout and ordered-fetch work.
+
+On SwiftShader the signed production bundle executed the cached `updateParticles`
+via Metal. One invocation copied the full 40-byte particle, including the
+nonuniform 14-byte field handled by the legacy memcpy. The render-state
+position, tag and extra field matched, and both neighboring records retained
+their sentinels. This proves dispatch for that input on the CPU ICD, not
+recovery of the Simulator surface or of the RX 7600 desktop.
+
+### Unified native ABI v3 roadmap + CoreSimulator pin (2026-11-28)
+
+- **Pinned release build (`RN_AIR_NATIVE_ROADMAP_HASH`).** Built offline in release mode from `/Users/darren/rn-translators-archive/rn-air2spirv-native` (combining the `RN_AIR_NATIVE_MEMCPY_*` Simulator fixes with the `Complete Metal Roadmap Tasks` additions: `rn_air_inline_layout_v1`, `rn_air_set_vk_device_features_v1`, `RN_AIR_SAMPLER_EXT`, and `RN_AIR_KERNEL_FACTS`). Install name rewritten to `@rpath/librn_air2spirv.dylib` (linking only `/usr/lib/libiconv.2.dylib` and `/usr/lib/libSystem.B.dylib`); Mach-O UUID `74B4C654-5F59-3023-8CB2-22674EAD9F6C`. Unsigned SHA-256 `52e77f183d383d0cf6e090c6e9bb90bb416129c7bb45e90904ee5038b418b249`, ad-hoc signed SHA-256 `9dc18a205e0ac9e5deb105056d12c8908a05331efb82a3cb09857bcbd7da5c5c`, staged in `build/Release/vk/librn_air2spirv.dylib` and deployed in `/Library/GPUBundles/RedNaviMTLDriver.bundle`.
+- **Exports (`nm -gU`).** All 14 symbols present: `rn_air_abi_version`, `rn_air_cache_only_supported`, `rn_air_free`, `rn_air_inline_layout_v1`, `rn_air_set_vk_device`, `rn_air_set_vk_device_features_v1`, `rn_air_stage_for_prewarm`, `rn_air_translate`, `rn_air_translate_compute_resources`, `rn_air_translate_render_pair`, `rn_air_translate_stage`, `rn_air_translate_stage_fc`, `rn_air_translate_stage_rp`, and `rn_air_translate_stage_tg`.
+- **Source tarball.** Matching LGPL source packaged at `build/Release/rn-air2spirv-source.tar.gz` (excluding `.git` and `target`).
+- **Verification.**
+  - Translator tests (`cargo test --offline --lib --test legacy_memcpy`): 4/4 passed (`metal2vulkan-air`'s standalone crate test target requires `metal2vulkan-devtools`, which is not vendored).
+  - Host suites (`make test`, `test-metal-descriptor-pool`, `test-metal-descriptor-array`, `test-metal-pipeline`, `test-metal-command-lifecycle`, `test-metal-hang`, `test-air-spirv-validator`), `--inline-air` / `--inline-air-unavailable`, and full `make test-metal-software-vulkan` on SwiftShader (including `depth-compare`, `kernel-facts`, `apple-msaa`, and the 3 negative checks against `build/Release-simulator-memcpy/`) all passed.
+  - QuartzCore `default.metallib` external `spirv-val` via `build/Release/air_batch`: 146/161 functions validated (`41` vertex, `100` fragment, `5` kernel; `0` failed external SPIR-V validation; remaining `15` are known `RasterOrderGroups` / `TileAttachments`).
+  - Live RX 7600 preflight (`make test-metal-desktop`: 34/34 tests `PASS`, `make test-metal-color` `PASS`) and headless iOS 26.3 `iPhone 16e` CoreSimulator verification passed with zero refused dispatches or crash reports.
 
 ## What LGPL-3.0 asks of a BSD-3 project (my reading, not legal advice)
 

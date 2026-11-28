@@ -21,3 +21,11 @@ com.apple.WebKit.GPU
 Antigravity
 Antigravity Helper
 Antigravity Helper (GPU)
+
+# CoreSimulator capability discovery and isolated Metal workers
+Xcode
+Simulator
+simctl
+com.apple.CoreSimulator.CoreSimulatorService
+SimRenderServer
+SimMetalHost

@@ -14,7 +14,7 @@ int rn_metallib_parse(const uint8_t *d, size_t n, rn_mtl_func *out, unsigned max
     const uint64_t fl_off = rd64(d + 0x18), fl_size = rd64(d + 0x20), bc_off = rd64(d + 0x48), bc_size = rd64(d + 0x50);
     if (fl_off > n || fl_size > n - fl_off || fl_size < 1 || bc_off > n || bc_size > n - bc_off) return 2;
     // the size at 0x20 counts the bytes after the u32 count
-    if (fl_size > n - fl_off - 4) return 2;
+    if (n - fl_off < 4 || fl_size > n - fl_off - 4) return 2;
     const uint32_t cnt = rd32(d + fl_off);
     const uint8_t *p = d + fl_off + 4, *fl_end = p + fl_size;
     unsigned found = 0;
@@ -40,8 +40,8 @@ int rn_metallib_parse(const uint8_t *d, size_t n, rn_mtl_func *out, unsigned max
             q = data + len;
         }
         if (!have_name || !have_offt || !have_size) return 4;
+        if (offt[2] > bc_size || fn.bitcode_size > bc_size - offt[2] || fn.bitcode_size < 4) return 5;
         fn.bitcode_off = bc_off + offt[2];
-        if (fn.bitcode_off > n || fn.bitcode_size > n - fn.bitcode_off || fn.bitcode_size < 4) return 5;
         // LLVM bitcode, plain ("BC" 0xC0DE) or in the wrapper (0x0B17C0DE)
         const uint8_t *bc = d + fn.bitcode_off;
         const int plain = bc[0] == 'B' && bc[1] == 'C' && bc[2] == 0xC0 && bc[3] == 0xDE;

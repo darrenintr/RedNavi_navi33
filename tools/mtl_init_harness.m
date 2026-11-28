@@ -871,8 +871,216 @@ static int fcUndeclaredTest(id<MTLDevice> device) {
     return fails;
 }
 
+// The sparse attachment fixture of the fluidity SDF pass: the fragment writes only its color slot 1 (slot 0 is absent), and the pass is
+// checked for the valid pair (BGRA8 in slot 1) and for a deliberately incompatible sRGB slot 1, which Metal's own validation refuses.
+// The vertices cover the target with identity projection and zero uniforms, and the UV is 0.5, 0.5, so the fragment is opaque green.
+static int simSdfPixels(id<MTLDevice> d, id<MTLFunction> vs, const char *fragmentPath) {
+    if (![vs.name isEqualToString:@"fluidity::sdfVertexShader"]) return 31;
+    NSData *data = [NSData dataWithContentsOfFile:@(fragmentPath)];
+    if (!data.length) return 30;
+    dispatch_data_t dd = dispatch_data_create(data.bytes, data.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    NSError *error = nil;
+    id<MTLLibrary> lib = [d newLibraryWithData:dd error:&error];
+    id<MTLFunction> fs = [lib newFunctionWithName:@"fluidity::sdfFragmentShader"];
+    if (!lib || error || !fs) return 30;
+    id<MTLCommandQueue> q = [d newCommandQueue];
+    const float vertices[3][4] = {{-.5f, -.5f, .5f, .5f}, {1.5f, -.5f, .5f, .5f}, {-.5f, 1.5f, .5f, .5f}};
+    const float matrix[16] = {[0] = 1, [5] = 1, [10] = 1, [15] = 1};
+    const uint32_t uniforms[7] = {0};
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = vs;
+    pd.fragmentFunction = fs;
+    pd.colorAttachments[1].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    error = nil;
+    id<MTLRenderPipelineState> pso = [d newRenderPipelineStateWithDescriptor:pd error:&error];
+    if (!q || !pso || error) {
+        fprintf(stderr, "SDF pipeline: %s\n", error.localizedDescription.UTF8String ?: "unavailable");
+        return 32;
+    }
+    for (int trial = 0; trial < 2; trial++) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:trial ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatBGRA8Unorm
+                                                                                       width:8 height:8 mipmapped:NO];
+        td.storageMode = MTLStorageModeShared;
+        td.usage = MTLTextureUsageRenderTarget;
+        id<MTLTexture> out = [d newTextureWithDescriptor:td];
+        if (!out) return 34;
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        MTLRenderPassColorAttachmentDescriptor *a = pass.colorAttachments[1];
+        a.texture = out;
+        a.loadAction = MTLLoadActionClear;
+        a.storeAction = MTLStoreActionStore;
+        a.clearColor = MTLClearColorMake(0, 0, 1, 1);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+        if (!cb || !enc) return 34;
+        [enc setRenderPipelineState:pso];
+        [enc setVertexBytes:vertices length:sizeof vertices atIndex:0];
+        [enc setVertexBytes:matrix length:sizeof matrix atIndex:1];
+        [enc setVertexBytes:uniforms length:sizeof uniforms atIndex:2];
+        [enc setFragmentBytes:uniforms length:sizeof uniforms atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (trial) {
+            NSString *reason = cb.error.localizedDescription;
+            printf("SDF mismatched pass: %s\n", reason.UTF8String ?: "no error");
+            if (cb.status != MTLCommandBufferStatusError || ![reason containsString:@"draw 0 color 1 pipeline/pass format 44/50"]) return 36;
+        } else {
+            if (cb.status != MTLCommandBufferStatusCompleted || cb.error) {
+                fprintf(stderr, "SDF draw: %s\n", cb.error.localizedDescription.UTF8String ?: "incomplete");
+                return 35;
+            }
+            uint8_t bytes[64][4] = {{0}};
+            const uint8_t green[4] = {0, 255, 0, 255};
+            [out getBytes:bytes bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+            unsigned bad = 0;
+            for (unsigned i = 0; i < 64; i++) bad += memcmp(bytes[i], green, 4) != 0;
+            printf("SDF slot 1: %u of 64 pixels differ from green\n", bad);
+            if (bad) return 36;
+        }
+    }
+    return 0;
+}
+
+// The wallpaper blur of the iOS simulator (VariableBlurrer::downsample) writes a BGRA8Unorm_sRGB texture, a format Vulkan cannot bind as a storage image. A uniform source must
+// come out as the same colour in the texels the kernel wrote (the write is linear and the texture encodes it), and the texels it did not write must keep their bytes.
+static int simSrgbBlur(id<MTLDevice> d, id<MTLComputePipelineState> pso) {
+    MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB width:8 height:8 mipmapped:NO];
+    sd.storageMode = MTLStorageModeShared;
+    sd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    // The kernel takes the target as fifteen storage levels; a device without null descriptors (SwiftShader) needs a texture that has them all: 16384 x 8 does.
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB width:16384 height:8 mipmapped:YES];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> src = [d newTextureWithDescriptor:sd], dst = [d newTextureWithDescriptor:td];
+    id<MTLCommandQueue> q = [d newCommandQueue];
+    if (!src || !dst || !q) return 34;
+    const uint8_t colour[4] = {10, 128, 200, 255}, sentinel[4] = {50, 60, 70, 255};
+    uint8_t in[8 * 8][4], out[4 * 4][4];
+    for (unsigned i = 0; i < 64; i++) memcpy(in[i], colour, 4);
+    for (unsigned i = 0; i < 16; i++) memcpy(out[i], sentinel, 4);
+    [src replaceRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0 withBytes:in bytesPerRow:32];
+    [dst replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:out bytesPerRow:16];
+    [dst replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:1 withBytes:out bytesPerRow:16];
+    const int16_t lods[2] = {0, 0};
+    unsigned bad = 0, kept = 0;
+    for (int round = 0; round < 2; round++) {                       // twice: the second dispatch reuses the stand-in of the first
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!cb || !enc) return 34;
+        [enc setComputePipelineState:pso];
+        [enc setTexture:src atIndex:0];
+        [enc setTexture:dst atIndex:1];
+        [enc setBytes:lods length:sizeof lods atIndex:0];
+        [enc dispatchThreads:MTLSizeMake(2, 4, 1) threadsPerThreadgroup:MTLSizeMake(2, 2, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error) {
+            fprintf(stderr, "sRGB blur dispatch status %ld: %s\n", (long)cb.status, cb.error.localizedDescription.UTF8String ?: "no error");
+            return 35;
+        }
+        memset(out, 0, sizeof out);
+        [dst getBytes:out bytesPerRow:16 fromRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0];
+        bad = kept = 0;
+        for (unsigned y = 0; y < 4; y++)
+            for (unsigned x = 0; x < 4; x++) {
+                const uint8_t *px = out[y * 4 + x];
+                if (x < 2) {
+                    int off = 0;
+                    for (int c = 0; c < 4; c++) off |= abs((int)px[c] - (int)colour[c]) > 1;
+                    if (off) { if (!bad) fprintf(stderr, "(%u,%u) got %u,%u,%u,%u want %u,%u,%u,%u\n", x, y, px[0], px[1], px[2], px[3], colour[0], colour[1], colour[2], colour[3]); bad++; }
+                } else if (memcmp(px, sentinel, 4)) { if (!kept) fprintf(stderr, "(%u,%u) changed to %u,%u,%u,%u\n", x, y, px[0], px[1], px[2], px[3]); kept++; }
+            }
+        uint8_t next[4 * 4][4];
+        memset(next, 0, sizeof next);
+        [dst getBytes:next bytesPerRow:16 fromRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:1];
+        unsigned level1 = 0;
+        for (unsigned i = 0; i < 16; i++) level1 += memcmp(next[i], sentinel, 4) != 0;
+        uint64_t (*standIns)(void) = dlsym(RTLD_DEFAULT, "rn_vk_store_proxies_made");
+        printf("sRGB blur round %d: %u of 8 written texels off, %u of 8 untouched texels changed, %u of 16 texels of level 1 changed, stand-ins made %lld\n", round, bad, kept, level1,
+               standIns ? (long long)standIns() : -1LL);
+        if (bad || kept || level1) return 36;
+    }
+    return 0;
+}
+
+// Dispatches the astc kernel over an ASTC fixture of two blocks (a void-extent RGBA block and a luminance block) with guard blocks
+// beyond them, and compares the decoded texels with the oracle: void extent, luminance alternating in x, and the guard.
+static int simAstcPixels(id<MTLDevice> d, id<MTLComputePipelineState> pso) {
+    // ASTC LDR: a void-extent RGBA block, then a normal 4x4 single-partition luminance block with 2-bit weights alternating min/max in x.
+    const uint32_t blocks[8] = {0xfffffdfc, 0xffffffff, 0x1111ffff, 0xffff8888, 0xfe000042, 1, 0, 0x33333333};
+    const uint32_t params[14] = {[0] = 8, [1] = 4, [2] = 32, [3] = 48, [12] = 4, [13] = 4};
+    // No per-partition lookup needed for these single-partition inputs; bind separate zero table buffers (>=16 bytes each) regardless.
+    uint32_t zeros[4] = {0};
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:12 height:8 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+    id<MTLTexture> tex = [d newTextureWithDescriptor:td];
+    id<MTLCommandQueue> q = [d newCommandQueue];
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (!tex || !q || !cb || !enc) return 34;
+    uint8_t pixels[8][12][4];
+    memset(pixels, 0x5a, sizeof pixels);
+    MTLRegion area = MTLRegionMake2D(0, 0, 12, 8);
+    [tex replaceRegion:area mipmapLevel:0 withBytes:pixels bytesPerRow:48];
+    [enc setComputePipelineState:pso];
+    [enc setBytes:blocks length:sizeof blocks atIndex:0];
+    [enc setBytes:zeros length:sizeof zeros atIndex:1];
+    [enc setBytes:params length:sizeof params atIndex:2];
+    [enc setBytes:zeros length:sizeof zeros atIndex:3];
+    [enc setTexture:tex atIndex:0];
+    [enc dispatchThreads:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted || cb.error) {
+        fprintf(stderr, "ASTC dispatch status %ld: %s\n", (long)cb.status, cb.error.localizedDescription.UTF8String ?: "no error");
+        return 35;
+    }
+    memset(pixels, 0, sizeof pixels);
+    [tex getBytes:pixels bytesPerRow:48 fromRegion:area mipmapLevel:0];
+    unsigned bad[3] = {0};
+    for (unsigned y = 0; y < 8; y++)
+        for (unsigned x = 0; x < 12; x++) {
+            unsigned cls = y >= 4 || x >= 8 ? 2 : x >= 4 ? 1 : 0;
+            uint8_t l = (x & 1) ? 255 : 0;
+            const uint8_t want[3][4] = {{255, 17, 136, 255}, {l, l, l, 255}, {90, 90, 90, 90}};
+            if (memcmp(pixels[y][x], want[cls], 4)) {
+                if (!bad[cls])
+                    fprintf(stderr, "(%u,%u) got %u,%u,%u,%u want %u,%u,%u,%u\n", x, y, pixels[y][x][0], pixels[y][x][1], pixels[y][x][2], pixels[y][x][3],
+                            want[cls][0], want[cls][1], want[cls][2], want[cls][3]);
+                bad[cls]++;
+            }
+        }
+    printf("ASTC differing pixels: void %u/16, luminance %u/16, guard %u/64\n", bad[0], bad[1], bad[2]);
+    return (bad[0] || bad[1] || bad[2]) ? 36 : 0;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
+        const char *sdf = getenv("RN_SIM_SDF_FRAGMENT");
+        const BOOL mask = getenv("RN_SIM_MASK_PSO") != NULL, astc = getenv("RN_SIM_ASTC_PIXELS") != NULL || getenv("RN_SIM_SRGB_BLUR") != NULL;
+        const BOOL simReplay = mask || astc || sdf;
+        if (mask + astc + (sdf != NULL) > 1) {
+            fprintf(stderr, "choose one simulator replay mode\n");
+            return 2;
+        }
+        if (simReplay) {
+            // The simulator replay runs only on the SwiftShader CPU ICD, never on the RX 7600.
+            const char *icd = getenv("RN_VK_DIR");
+            NSString *resolved = icd ? [[@(icd) stringByAppendingPathComponent:@"libvulkan_radeon.dylib"] stringByResolvingSymlinksInPath] : nil;
+            if (![resolved.lastPathComponent isEqualToString:@"libvk_swiftshader.dylib"]) {
+                fprintf(stderr, "Simulator replay requires the SwiftShader CPU ICD\n");
+                return 2;
+            }
+            if (!getenv("RN_AIR_TEST") || !*getenv("RN_AIR_TEST") || !getenv("RN_AIR_FUNC") || !*getenv("RN_AIR_FUNC")) {
+                fprintf(stderr, "Simulator replay needs RN_AIR_TEST and RN_AIR_FUNC\n");
+                return 2;
+            }
+        }
         struct sigaction sa = {0};
         sa.sa_sigaction = handler; sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
         static char altstack[65536]; stack_t ss = { altstack, sizeof(altstack), 0 }; sigaltstack(&ss, NULL);
@@ -2031,6 +2239,10 @@ int main(int argc, char **argv) {
                 // A kernel from a .metallib through the official API, no SPIR-V hook: newLibraryWithData:error:, newFunctionWithName:, newComputePipelineStateWithFunction:error:.
                 // With RN_AIR_FUNC the kernel is run like vk_dispatch.metal (buffer 0 = out, bytes at index 1 = add); without a translator the pipeline error is printed.
                 id<MTLDevice> d = (id<MTLDevice>)r;
+                if (simReplay && ![d.name containsString:@"SwiftShader"]) {
+                    fprintf(stderr, "device \"%s\" is not the SwiftShader CPU ICD\n", d.name ? d.name.UTF8String : "(nil)");
+                    return 2;
+                }
                 NSData *blob = [NSData dataWithContentsOfFile:@(getenv("RN_AIR_TEST"))];
                 dispatch_data_t dd = dispatch_data_create(blob.bytes, blob.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
                 NSError *e = nil;
@@ -2043,9 +2255,79 @@ int main(int argc, char **argv) {
                 id<MTLFunction> fn = [lib newFunctionWithName:want];
                 printf("function %s -> %p type %ld\n", want.UTF8String, (__bridge void *)fn, fn ? (long)fn.functionType : -1L);
                 if (!fn) return 31;
+                if (sdf) return simSdfPixels(d, fn, sdf);
+                if (getenv("RN_SIM_MASK_PSO")) {
+                    if (fn.functionType != MTLFunctionTypeVertex) return 31;
+                    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+                    pd.vertexFunction = fn;
+                    pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+                    pd.stencilAttachmentPixelFormat = MTLPixelFormatStencil8;
+                    e = nil;
+                    id<MTLRenderPipelineState> rp = [d newRenderPipelineStateWithDescriptor:pd error:&e];
+                    printf("vertex-only BGRA8/stencil8 %s: %s\n", want.UTF8String, e ? e.localizedDescription.UTF8String : (rp ? "created" : "nil"));
+                    return !rp || e ? 32 : 0;
+                }
+                e = nil;
                 id<MTLComputePipelineState> pso = [d newComputePipelineStateWithFunction:fn error:&e];
                 printf("pipeline %p, error: %s\n", (__bridge void *)pso, e ? e.localizedDescription.UTF8String : "none");
-                if (!pso || !fname) return pso ? 0 : 32;
+                if (!pso || e) return 32;
+                if (getenv("RN_SIM_SRGB_BLUR")) {
+                    if (strcmp(fname, "VariableBlurrer::downsample")) { fprintf(stderr, "RN_SIM_SRGB_BLUR needs VariableBlurrer::downsample, not %s\n", fname); return 33; }
+                    return simSrgbBlur(d, pso);
+                }
+                if (getenv("RN_SIM_ASTC_PIXELS")) {
+                    if (strcmp(fname, "astc")) {
+                        fprintf(stderr, "RN_SIM_ASTC_PIXELS needs astc, not %s\n", fname);
+                        return 33;
+                    }
+                    return simAstcPixels(d, pso);
+                }
+                if (!fname || getenv("RN_AIR_PSO_ONLY")) return 0;
+                if (getenv("RN_SIM_MIP_COPY_TEST")) {
+                    // VariableBlurrer::fallbackCopy: texture(0) at x,y is written to texture(1) at x,y, level buffer(0) (int16). Nothing else is bound.
+                    if (strcmp(fname, "VariableBlurrer::fallbackCopy")) { printf("RN_SIM_MIP_COPY_TEST needs VariableBlurrer::fallbackCopy\n"); return 33; }
+                    id<MTLCommandQueue> mq = [d newCommandQueue];
+                    MTLTextureDescriptor *std4 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:NO];
+                    std4.usage = MTLTextureUsageShaderRead;
+                    std4.storageMode = MTLStorageModeShared;
+                    MTLTextureDescriptor *tgt8 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:8 height:8 mipmapped:YES];
+                    tgt8.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+                    tgt8.storageMode = MTLStorageModeShared;
+                    id<MTLTexture> msrc = [d newTextureWithDescriptor:std4];
+                    id<MTLTexture> mdst = [d newTextureWithDescriptor:tgt8];
+                    if (!mq || !msrc || !mdst) return 34;
+                    uint8_t sp[4 * 4 * 4], dp0[8 * 8 * 4], dp1[4 * 4 * 4];
+                    for (int y = 0; y < 4; y++)
+                        for (int x = 0; x < 4; x++) {
+                            uint8_t *p = sp + (y * 4 + x) * 4;
+                            p[0] = x < 2 ? 255 : 0; p[1] = x < 2 ? 0 : 255; p[2] = 0; p[3] = 255;
+                        }
+                    memset(dp0, 7, sizeof(dp0));
+                    memset(dp1, 0, sizeof(dp1));
+                    [msrc replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:sp bytesPerRow:16];
+                    [mdst replaceRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0 withBytes:dp0 bytesPerRow:32];
+                    [mdst replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:1 withBytes:dp1 bytesPerRow:16];
+                    const int16_t lod = 1;
+                    id<MTLCommandBuffer> mcb = [mq commandBuffer];
+                    id<MTLComputeCommandEncoder> menc = [mcb computeCommandEncoder];
+                    [menc setComputePipelineState:pso];
+                    [menc setTexture:msrc atIndex:0];
+                    [menc setTexture:mdst atIndex:1];
+                    [menc setBytes:&lod length:sizeof(lod) atIndex:0];
+                    [menc dispatchThreads:MTLSizeMake(4, 4, 1) threadsPerThreadgroup:MTLSizeMake(2, 2, 1)];
+                    [menc endEncoding];
+                    [mcb commit];
+                    [mcb waitUntilCompleted];
+                    if (mcb.status != MTLCommandBufferStatusCompleted) { printf("RN_SIM_MIP_COPY_TEST: command buffer status %ld\n", (long)mcb.status); return 35; }
+                    uint8_t out1[4 * 4 * 4], out0[8 * 8 * 4];
+                    [mdst getBytes:out1 bytesPerRow:16 fromRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:1];
+                    [mdst getBytes:out0 bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+                    int badCopy = 0, badSentinel = 0;
+                    for (int i = 0; i < 16; i++) if (memcmp(out1 + i * 4, sp + i * 4, 4)) badCopy++;
+                    for (int i = 0; i < 8 * 8 * 4; i++) if (out0[i] != 7) badSentinel++;
+                    printf("RN_SIM_MIP_COPY_TEST: mip1 pixels differing from source %d of 16, mip0 bytes changed %d of 256\n", badCopy, badSentinel);
+                    return badCopy || badSentinel ? 36 : 0;
+                }
                 id<MTLCommandQueue> q = [d newCommandQueue];
                 id<MTLBuffer> buf = [d newBufferWithLength:256 * 4 options:MTLResourceStorageModeShared];
                 uint32_t *p = buf.contents;

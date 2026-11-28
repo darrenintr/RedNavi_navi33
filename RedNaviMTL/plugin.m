@@ -32,6 +32,36 @@
 // for testing (RN_METAL_COMPUTE or RN_LOG_FILE in its environment) also appends to /tmp/rednavi-metal-<uid>.log, which the test tools read.
 // Diagnostics (the log, the commit statistics, the creation sites, the trace switches) cost time on every frame, so they are off unless /Users/Shared/rednavi-log exists when the
 // plug-in loads, or the process was started for testing (RN_METAL_COMPUTE, RN_LOG_FILE or RN_DIAG in its environment). Without them rn_log returns at once.
+// The XPC services of CoreSimulator (SimRenderServer, SimMetalHost) are started by launchd with a fixed environment, so the RN_* switches cannot reach them the way they reach a
+// test program. /Users/Shared/rednavi-sim-env holds KEY=VALUE lines for them. It is read only in those processes (never in the window server), only when it belongs to the user
+// the process runs as and nobody else can write it, and only for RN_* names that do not name a directory or a library: no line of it can make the process load code.
+__attribute__((constructor(101))) static void rn_sim_env_init(void) {
+    extern const char *getprogname(void);
+    const char *prog = getprogname();
+    if (!prog || (strcmp(prog, "SimRenderServer") != 0 && strncmp(prog, "SimMetalHost", 12) != 0)) return;
+    int fd = open("/Users/Shared/rednavi-sim-env", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() || (st.st_mode & (S_IWGRP | S_IWOTH)) || st.st_size <= 0 || st.st_size > 8192) { close(fd); return; }
+    char text[8193];
+    const ssize_t n = read(fd, text, sizeof(text) - 1);
+    close(fd);
+    if (n <= 0) return;
+    text[n] = 0;
+    for (char *line = text, *next; line && *line; line = next) {
+        next = strchr(line, '\n');
+        if (next) *next++ = 0;
+        char *eq = strchr(line, '=');
+        if (!eq || line[0] == '#' || strncmp(line, "RN_", 3) != 0) continue;
+        *eq = 0;
+        size_t len = strlen(eq + 1);
+        while (len && (eq[len] == '\r' || eq[len] == ' ')) eq[len--] = 0;
+        // The one path that is let through is where the pipeline trace is appended, and only under the name the log already uses.
+        const int trace = strcmp(line, "RN_PROFILE_TRACE_FILE") == 0 && strncmp(eq + 1, "/private/var/tmp/rednavi-", 25) == 0 && !strstr(eq + 1, "..");
+        if (!trace && (strstr(line, "_DIR") || strstr(line, "_ICD") || strstr(line, "_PATH") || strstr(line, "LIB") || strstr(line, "_FILE"))) continue;
+        setenv(line, eq + 1, 0);
+    }
+}
 int rn_diag;
 __attribute__((constructor)) static void rn_diag_init(void) {
     rn_diag = access("/Users/Shared/rednavi-log", F_OK) == 0 || getenv("RN_METAL_COMPUTE") != NULL || getenv("RN_LOG_FILE") != NULL || getenv("RN_DIAG") != NULL;

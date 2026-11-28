@@ -34,6 +34,7 @@ typedef struct {
     int supports_dynamic_vstride;
     int supports_occlusion_query;
     int supports_multi_viewport;
+    int supports_ordered_fetch;
     int supports_d24s8;
     int supports_fp16;
     int supports_simd_group;
@@ -46,6 +47,10 @@ typedef struct {
 // physical-device properties/features only, without calling vkCreateDevice.
 int rn_vk_probe(const char *dir, rn_vk_probe_info *out, char *err, size_t errlen);
 int rn_vk_probe_supports_sample_count(const rn_vk_probe_info *info, uint32_t samples);
+// Framebuffer fetch ordered inside one draw (VK_EXT_rasterization_order_attachment_access colour access, with RN_MTL_FRAMEBUFFER_FETCH set): probe and open device.
+int rn_vk_probe_supports_ordered_fetch(const rn_vk_probe_info *info);
+int rn_vk_supports_ordered_fetch(const rn_vk *vk);
+int rn_vk_supports_sample_rate_shading(const rn_vk *vk);   // the core sampleRateShading feature is enabled (a shader that reads SampleId then runs per sample)
 
 // The directory the libraries are looked for in: $RN_VK_DIR, else /Library/Application Support/RedNavi/vk.
 const char *rn_vk_dir(void);
@@ -83,6 +88,7 @@ rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes);
 rn_vk_buffer *rn_vk_buffer_create_private(rn_vk *vk, size_t bytes);
 int rn_vk_buffer_is_private(const rn_vk_buffer *b);
 void *rn_vk_buffer_contents(rn_vk_buffer *b);
+// The length the caller asked for (not the rounded size class of a pooled host buffer behind it); every range check uses it.
 size_t rn_vk_buffer_length(const rn_vk_buffer *b);
 void rn_vk_buffer_destroy(rn_vk *vk, rn_vk_buffer *b);
 int rn_vk_buffer_copy(rn_vk *vk, rn_vk_buffer *src, uint64_t src_off, rn_vk_buffer *dst, uint64_t dst_off, uint64_t size);
@@ -141,6 +147,9 @@ int rn_vk_supports_multi_viewport(const rn_vk *vk);
 int rn_vk_supports_occlusion_query(const rn_vk *vk);
 int rn_vk_supports_sampler_reduction_mode(const rn_vk *vk);
 int rn_vk_supports_depth_stencil_resolve(const rn_vk *vk);
+// The most invocations of one compute threadgroup this device runs, at most 1024 (0 for no device); dispatches are checked against the stored limits.
+uint32_t rn_vk_max_compute_threads(const rn_vk *vk);
+int rn_vk_supports_independent_resolve_none(const rn_vk *vk);   // one plane of a combined format may resolve while the other is left alone
 int rn_vk_supports_dynamic_vstride(const rn_vk *vk);
 int rn_vk_supports_dynamic_render_state(const rn_vk *vk);
 int rn_vk_supports_dynamic_prim_restart(const rn_vk *vk);
@@ -280,14 +289,20 @@ int rn_vk_supports_mirror_clamp_to_edge(const rn_vk *vk);
 // translator's threads-dynamic kernels, which also take 48 bytes of push constants (push_bytes) per dispatch region and are run with rn_vk_dispatch_threads.
 #define RN_VK_MAX_BINDINGS 64
 enum { RN_VK_BUFFER = 0, RN_VK_SAMPLED_IMAGE = 1, RN_VK_STORAGE_IMAGE = 2, RN_VK_SAMPLER = 3, RN_VK_STATIC_SAMPLER = 4, RN_VK_INPUT_ATTACHMENT = 6, RN_VK_UNIFORM_TEXEL_BUFFER = 8, RN_VK_STORAGE_TEXEL_BUFFER = 9, RN_VK_UNIFORM_BUFFER = 10 };    // the numbers of rn_air.h
+// Internal: an array of storage images of one texture, one view per mip level (a STORAGE_IMAGE array in the descriptors); not a kind of rn_air.h.
+enum { RN_VK_STORAGE_MIP_CHAIN = 12 };
 // count: descriptors of this binding (1 or 0 for a single one): a Metal array of textures, buffers or samplers is one binding
 // whose descriptorCount is the array length; its elements take consecutive Metal indices metal_index..metal_index+count-1 and
 // consecutive rn_vk_arg entries in the args of a dispatch or draw.
-typedef struct { uint32_t binding; uint32_t writable; uint32_t kind; const rn_vk_sampler_desc *sampler; uint32_t count; } rn_vk_binding;   // sampler: for RN_VK_STATIC_SAMPLER
+typedef struct { uint32_t binding; uint32_t writable; uint32_t kind; const rn_vk_sampler_desc *sampler; uint32_t count; uint32_t level_count_offset; uint32_t input_attachment_index; } rn_vk_binding;   // sampler: for RN_VK_STATIC_SAMPLER; level_count_offset: push-constant byte offset of the level count of a RN_VK_STORAGE_MIP_CHAIN; input_attachment_index: the colour target a RN_VK_INPUT_ATTACHMENT reads
 rn_vk_compute *rn_vk_compute_create(rn_vk *vk, const uint32_t *spirv, size_t bytes, unsigned nbind, const rn_vk_binding *binds, unsigned push_bytes, int specialize_local_size);
 rn_vk_compute *rn_vk_compute_create_ex(rn_vk *vk, const uint32_t *spirv, size_t bytes, unsigned nbind, const rn_vk_binding *binds, unsigned push_bytes, int specialize_local_size, uint32_t required_subgroup_size, int require_full_subgroups);
 void rn_vk_compute_destroy(rn_vk *vk, rn_vk_compute *c);
 unsigned rn_vk_compute_binding_count(const rn_vk_compute *c);
+// The constant data of a compute module (the blob its SPIR-V reads through a binding of its own): one buffer, owned by c and released with it. Set once; 0 on success, non-zero
+// when refused (no data, a size of 0 or over 64 MiB, a buffer already set, or no memory). The bytes beyond size up to the buffer's length are zero.
+rn_vk_buffer *rn_vk_compute_constants(const rn_vk_compute *c);
+int rn_vk_compute_set_constants(rn_vk *vk, rn_vk_compute *c, const void *data, size_t size);
 
 // What one descriptor gets in a dispatch or draw: buffer (and the byte offset, covering the buffer from there to its end) for a buffer, image for either image kind, sampler
 // for RN_VK_SAMPLER. Static samplers take nothing. A binding whose rn_vk_binding.count is N>1 consumes N consecutive entries here, one per array element.
@@ -303,6 +318,10 @@ int rn_vk_dispatch_indirect(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, 
 // Returns what rn_vk_dispatch returns.
 int rn_vk_dispatch_threads(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, const uint32_t threads[3], const uint32_t tpt[3]);
 uint64_t rn_vk_storage_offset_alignment(const rn_vk *vk);
+// Whether the image can be bound as a storage image (its format, sample count and swizzle allow it).
+int rn_vk_image_can_store(const rn_vk_image *image);
+// The linear stand-ins made so far for kernels that write a texture whose format cannot be a storage image (the sRGB formats).
+uint64_t rn_vk_store_proxies_made(void);
 uint64_t rn_vk_uniform_offset_alignment(const rn_vk *vk);
 int rn_vk_supports_subgroup_size_control(const rn_vk *vk);
 
@@ -310,10 +329,10 @@ int rn_vk_supports_subgroup_size_control(const rn_vk *vk);
 // empty unless the desc gives attributes (shaders may also read vertices from buffers with the vertex index), no culling, no depth, blending as the desc says, one sample. The viewport is flipped to Metal's y-up clip space: the
 // translated vertex shaders write Position as Metal has it and Vulkan's clip space is y-down, so the viewport gets a negative height.
 typedef struct rn_vk_render rn_vk_render;
-// Blend state in Vulkan's numbers (VkBlendFactor, VkBlendOp), a vertex attribute (format is a VkFormat) and a vertex buffer binding (stride 0 is not supported).
+// Blend state in Vulkan's numbers (VkBlendFactor, VkBlendOp), a vertex attribute (format is a VkFormat) and a vertex buffer binding (constant_step keeps stride 0 when a draw overrides the stride).
 typedef struct { int enabled; unsigned src_rgb, dst_rgb, op_rgb, src_a, dst_a, op_a, write_mask; } rn_vk_blend;
 typedef struct { unsigned location, binding, format, offset; } rn_vk_vattr;
-typedef struct { unsigned binding, stride, per_instance, divisor; uint8_t has_divisor; } rn_vk_vlayout;
+typedef struct { unsigned binding, stride, per_instance, divisor; uint8_t has_divisor; uint8_t constant_step; } rn_vk_vlayout;
 typedef struct { rn_vk_buffer *buffer; uint64_t offset; } rn_vk_vbuf;
 typedef struct { uint32_t compare, fail, depth_fail, pass, read_mask, write_mask; } rn_vk_stencil_state;
 typedef struct { uint32_t depth_compare, depth_write, stencil_test; rn_vk_stencil_state front, back; } rn_vk_depth_state;
@@ -354,7 +373,8 @@ void rn_vk_render_destroy(rn_vk *vk, rn_vk_render *r);
 typedef struct { unsigned fail, pass, depth_fail, cmp; uint32_t read_mask, write_mask, ref; } rn_vk_stencil_face;
 typedef struct { int depth_test, depth_write; unsigned depth_cmp; int stencil_test; rn_vk_stencil_face front, back; } rn_vk_ds;
 typedef struct { rn_vk_image *image; int clear; float color[4]; int discard; rn_vk_image *resolve; } rn_vk_target;
-// depth_resolve_mode / stencil_resolve_mode: 0 sample0, 1 min, 2 max
+// depth_resolve_mode / stencil_resolve_mode: 0 sample0, 1 min, 2 max, RN_VK_RESOLVE_NONE: that plane is not resolved (it keeps its content in the destination)
+#define RN_VK_RESOLVE_NONE 3
 typedef struct {
     rn_vk_image *image; int clear_depth, clear_stencil; float depth; uint32_t stencil; int discard;
     rn_vk_image *resolve; uint32_t depth_resolve_mode, stencil_resolve_mode;
