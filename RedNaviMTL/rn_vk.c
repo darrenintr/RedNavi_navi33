@@ -87,6 +87,7 @@ struct rn_vk_retired {
 
 struct rn_vk {
     void *lib;
+    int libOwned;
     PFN_vkGetInstanceProcAddr gipa;
     VkInstance inst;
     VkPhysicalDevice pd;
@@ -818,47 +819,57 @@ static void pipecache_note(rn_vk *vk) {
     if (n >= 4) pipecache_flush_now(vk);
 }
 
-rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
-    if (!dir) dir = rn_vk_dir();
-    char path[1024];
-    snprintf(path, sizeof(path), "%s/libvulkan_radeon.dylib", dir);
+static pthread_mutex_t g_vk_lib_lock = PTHREAD_MUTEX_INITIALIZER;
+static void *g_vk_cached_lib = NULL;
+
+static void rn_vk_prepare_env(void) {
     // RADV's on-disk shader cache returned wrong code for a pipeline compiled before (a QuartzCore scene drew differently on every run after the first, and right with the cache off): off.
     setenv("MESA_SHADER_CACHE_DISABLE", "true", 0);
     // Experiment (2026-11-11): the first rows of the scanout held words that look like compression metadata (0xffffffff with two-bit fields cleared, 256-byte runs of zero), and the
     // desktop shows black squares of tile size. RADV's DCC and fast clears are turned off unless /Users/Shared/rednavi-dcc exists. Unverified whether they are the cause.
     if (access("/Users/Shared/rednavi-dcc", F_OK) != 0) setenv("RADV_DEBUG", "nodcc,nofastclears", 0);
+}
+
+static void *rn_vk_dlopen_cached(const char *dir, int *outOwned, char *err, size_t errlen) {
+    if (outOwned) *outOwned = 1;
+    const int useCache = (dir == NULL);
+    const char *resolvedDir = dir ? dir : rn_vk_dir();
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/libvulkan_radeon.dylib", resolvedDir);
+    if (useCache) {
+        pthread_mutex_lock(&g_vk_lib_lock);
+        if (g_vk_cached_lib) {
+            void *h = g_vk_cached_lib;
+            pthread_mutex_unlock(&g_vk_lib_lock);
+            if (outOwned) *outOwned = 0;
+            return h;
+        }
+        void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        if (!h) {
+            if (err) snprintf(err, errlen, "dlopen: %s", dlerror());
+            pthread_mutex_unlock(&g_vk_lib_lock);
+            return NULL;
+        }
+        g_vk_cached_lib = h;
+        pthread_mutex_unlock(&g_vk_lib_lock);
+        if (outOwned) *outOwned = 0;
+        return h;
+    }
+    void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!h && err) snprintf(err, errlen, "dlopen: %s", dlerror());
+    return h;
+}
+
+static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_vk **vkOut, char *err, size_t errlen) {
+    rn_vk_prepare_env();
     rn_vk *vk = calloc(1, sizeof(*vk));
-    if (!vk) return NULL;
-    vk->lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (!vk->lib) { if (err) snprintf(err, errlen, "dlopen: %s", dlerror()); free(vk); return NULL; }
-    if (pthread_mutex_init(&vk->renderPoolLock, NULL)) { dlclose(vk->lib); free(vk); return NULL; }
-    if (pthread_mutex_init(&vk->submitLock, NULL)) {
-        pthread_mutex_destroy(&vk->renderPoolLock);
-        dlclose(vk->lib);
-        free(vk);
-        return NULL;
-    }
-    if (pthread_mutex_init(&vk->slabLock, NULL)) {
-        pthread_mutex_destroy(&vk->submitLock);
-        pthread_mutex_destroy(&vk->renderPoolLock);
-        dlclose(vk->lib);
-        free(vk);
-        return NULL;
-    }
-    vk->slabInit = 1;
-    if (pthread_mutex_init(&vk->retireLock, NULL)) {
-        pthread_mutex_destroy(&vk->slabLock);
-        pthread_mutex_destroy(&vk->submitLock);
-        pthread_mutex_destroy(&vk->renderPoolLock);
-        dlclose(vk->lib);
-        free(vk);
-        return NULL;
-    }
-    vk->retireInit = 1;
+    if (!vk) return -1;
+    vk->lib = rn_vk_dlopen_cached(dir, &vk->libOwned, err, errlen);
+    if (!vk->lib) { free(vk); return -1; }
     PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)dlsym(vk->lib, "vk_icdGetInstanceProcAddr");
     typedef VkResult (*negotiate_t)(uint32_t *);
     negotiate_t neg = (negotiate_t)dlsym(vk->lib, "vk_icdNegotiateLoaderICDInterfaceVersion");
-    if (!gipa) { seterr(err, errlen, "no vk_icdGetInstanceProcAddr", 0); goto fail; }
+    if (!gipa) { seterr(err, errlen, "no vk_icdGetInstanceProcAddr", 0); goto probe_or_inst_fail; }
     uint32_t ver = 5;
     if (neg) neg(&ver);
     vk->gipa = gipa;
@@ -873,13 +884,13 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
         app.apiVersion = instApi;
         r = createInstance(&ici, NULL, &vk->inst);
     }
-    if (r != VK_SUCCESS) { seterr(err, errlen, "vkCreateInstance", r); goto fail; }
+    if (r != VK_SUCCESS) { seterr(err, errlen, "vkCreateInstance", r); goto probe_or_inst_fail; }
 #define X(n) vk->n = (PFN_vk##n)gipa(vk->inst, "vk" #n);
     FUNCS(X)
 #undef X
     uint32_t n = 1;
     r = vk->EnumeratePhysicalDevices(vk->inst, &n, &vk->pd);
-    if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || n < 1) { seterr(err, errlen, "no physical device", r); goto fail; }
+    if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || n < 1) { seterr(err, errlen, "no physical device", r); goto probe_or_inst_fail; }
     VkPhysicalDeviceProperties props;
     vk->GetPhysicalDeviceProperties(vk->pd, &props);
     vk->apiVersion = props.apiVersion < instApi ? props.apiVersion : instApi;
@@ -931,7 +942,7 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
     vk->GetPhysicalDeviceQueueFamilyProperties(vk->pd, &nq, qf);
     int fam = -1;
     for (uint32_t i = 0; i < nq; i++) if ((qf[i].queueFlags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT)) == (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT)) { fam = (int)i; break; }
-    if (fam < 0) { seterr(err, errlen, "no graphics and compute queue family", 0); goto fail; }
+    if (fam < 0) { seterr(err, errlen, "no graphics and compute queue family", 0); goto probe_or_inst_fail; }
     vk->family = (uint32_t)fam;
     vk->timestampValidBits = qf[fam].timestampValidBits;
     if (vk->timestampValidBits) vk->timestampMask = UINT64_MAX >> (64 - (vk->timestampValidBits > 64 ? 64 : vk->timestampValidBits));
@@ -1159,6 +1170,54 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
     vk->provokingVertexLast = provf.provokingVertexLast;
     vk->depthStencilResolve = (dsResolveSupported || props.apiVersion >= VK_API_VERSION_1_2) &&
         (vk->supportedDepthResolveModes != 0 || vk->supportedStencilResolveModes != 0);
+    if (probeOut) {
+        memset(probeOut, 0, sizeof(*probeOut));
+        snprintf(probeOut->device_name, sizeof(probeOut->device_name), "%s", vk->name);
+        probeOut->gpu_core_count = vk->gpuCoreCount ? vk->gpuCoreCount : 32;
+        probeOut->sample_counts = vk->sampleCounts;
+        probeOut->max_texel_buffer_elements = vk->maxTexelBufferElements;
+        probeOut->timestamp_valid_bits = vk->timestampValidBits;
+        probeOut->subgroup_size = vk->subgroupSize;
+        probeOut->subgroup_ops = vk->subgroupOps;
+        probeOut->supports_bc = vk->textureCompressionBC != 0;
+        probeOut->supports_mirror_clamp_to_edge = vk->mirrorClampToEdge != 0;
+        probeOut->supports_sampler_reduction_mode = vk->samplerFilterMinmax != 0;
+        const int edsMaybe = (core13 || (edsSupported && edsf.extendedDynamicState)) ? 1 : 0;
+        probeOut->supports_dynamic_vstride = edsMaybe;
+        probeOut->supports_occlusion_query = vk->occlusionQueryPrecise != 0;
+        probeOut->supports_multi_viewport = (vk->multiViewport != 0 && edsMaybe) ? 1 : 0;
+        probeOut->supports_d24s8 = 1;
+        probeOut->supports_fp16 = vk->shaderFloat16 != 0;
+        const int sg = (vk->subgroupSize >= 32 &&
+            (vk->subgroupOps & VK_SUBGROUP_FEATURE_BASIC_BIT) != 0 &&
+            (vk->subgroupOps & VK_SUBGROUP_FEATURE_VOTE_BIT) != 0 &&
+            (vk->subgroupOps & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0) ? 1 : 0;
+        probeOut->supports_simd_group = sg;
+        probeOut->supports_simd_reduction = (sg && (vk->subgroupOps & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0) ? 1 : 0;
+        probeOut->supports_simd_shuffle = (sg && (vk->subgroupOps & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0) ? 1 : 0;
+        if (vk->inst && vk->DestroyInstance) vk->DestroyInstance(vk->inst, NULL);
+        if (vk->lib && vk->libOwned) dlclose(vk->lib);
+        free(vk);
+        return 0;
+    }
+    if (pthread_mutex_init(&vk->renderPoolLock, NULL)) goto probe_or_inst_fail;
+    if (pthread_mutex_init(&vk->submitLock, NULL)) {
+        pthread_mutex_destroy(&vk->renderPoolLock);
+        goto probe_or_inst_fail;
+    }
+    if (pthread_mutex_init(&vk->slabLock, NULL)) {
+        pthread_mutex_destroy(&vk->submitLock);
+        pthread_mutex_destroy(&vk->renderPoolLock);
+        goto probe_or_inst_fail;
+    }
+    vk->slabInit = 1;
+    if (pthread_mutex_init(&vk->retireLock, NULL)) {
+        pthread_mutex_destroy(&vk->slabLock);
+        pthread_mutex_destroy(&vk->submitLock);
+        pthread_mutex_destroy(&vk->renderPoolLock);
+        goto probe_or_inst_fail;
+    }
+    vk->retireInit = 1;
     void *featureChain = NULL;
     if (any11) { want11.pNext = featureChain; featureChain = &want11; }
     if (any12) {
@@ -1472,10 +1531,31 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
     r = vk->CreateCommandPool(vk->dev, &cpci, NULL, &vk->pool);
     if (r != VK_SUCCESS) { seterr(err, errlen, "vkCreateCommandPool", r); goto fail; }
     if (!getenv("RN_VK_DISABLE_PIPELINE_CACHE")) pipecache_load(vk);
-    return vk;
+    if (vkOut) *vkOut = vk;
+    return 0;
+probe_or_inst_fail:
+    if (vk->inst && vk->DestroyInstance) vk->DestroyInstance(vk->inst, NULL);
+    if (vk->lib && vk->libOwned) dlclose(vk->lib);
+    free(vk);
+    return -1;
 fail:
     rn_vk_close(vk);
-    return NULL;
+    return -1;
+}
+
+rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
+    rn_vk *vk = NULL;
+    if (rn_vk_init_internal(dir, NULL, &vk, err, errlen) != 0) return NULL;
+    return vk;
+}
+
+int rn_vk_probe(const char *dir, rn_vk_probe_info *out, char *err, size_t errlen) {
+    if (!out) return -1;
+    return rn_vk_init_internal(dir, out, NULL, err, errlen);
+}
+
+int rn_vk_probe_supports_sample_count(const rn_vk_probe_info *info, uint32_t samples) {
+    return info && samples && !(samples & (samples - 1)) && (info->sample_counts & samples) != 0;
 }
 
 void rn_vk_close(rn_vk *vk) {
@@ -1524,7 +1604,7 @@ void rn_vk_close(rn_vk *vk) {
 
     if (vk->dev) vk->DestroyDevice(vk->dev, NULL);
     if (vk->inst) vk->DestroyInstance(vk->inst, NULL);
-    if (vk->lib) dlclose(vk->lib);
+    if (vk->lib && vk->libOwned) dlclose(vk->lib);
     free(vk->passLayouts);
     free(vk->passAllocSets);
     free(vk->passSets);

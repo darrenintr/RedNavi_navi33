@@ -1335,6 +1335,12 @@ bool RedNaviAccel2::start(IOService *provider) {
     // registration then comes when SSH is up).
     gSelf = this;
     retain();
+    // Publish rednavi_mtl_gate to the IORegistry entry so sandboxed Metal
+    // clients that cannot read kern.bootargs via sysctl still honor it.
+    uint32_t gateArg = 0;
+    if (PE_parse_boot_argn("rednavi_mtl_gate", &gateArg, sizeof(gateArg))) {
+        setProperty("RedNaviMetalGate", gateArg, 32);
+    }
     // Registered now, not after the display bring-up: the Metal plug-in and WindowServer need the accelerator to exist from the first seconds of the boot. Nothing it serves needs the
     // display machine until a framebuffer appears, and the compute connection waits for the probe.
     uint32_t delayArg = 0;

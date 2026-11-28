@@ -49,22 +49,15 @@ extern void rn_log(const char *fmt, ...);
 extern int rn_diag;                      // diagnostics on (plugin.m): /Users/Shared/rednavi-log, or a test process
 
 // Which processes get the plug-in's queues, textures and the rest. Until now only the ones started with RN_METAL_COMPUTE in their environment, so WindowServer kept its software
-// compositor. The environment variable still works; for every process (WindowServer included) the files /Users/Shared/rednavi-on (switch it on) and /Users/Shared/rednavi-off (wins
-// over everything, the way back: it can be created over SSH without a password and is read at the next start of a process, or of the machine) decide. Both are looked at once per process.
-static BOOL rn_gate_name_in_file(const char *path, const char *name, BOOL emptyAllowsAll) {
-    FILE *f = fopen(path, "r");
-    if (!f) return NO;
-    char line[128];
-    BOOL listed = NO, any = NO;
-    while (fgets(line, sizeof(line), f)) {
-        line[strcspn(line, "\r\n")] = 0;
-        if (!line[0] || line[0] == '#') continue;
-        any = YES;
-        if (!strcmp(line, name)) listed = YES;
-    }
-    fclose(f);
-    return listed || (emptyAllowsAll && !any);
-}
+// compositor. The environment variable still works (except when rednavi_mtl_gate=0 or rednavi-off forces off); the files /Users/Shared/rednavi-on and
+// /Users/Shared/rednavi-off, the bundle allowlist, and rednavi_mtl_gate (via sysctl kern.bootargs or RedNaviAccel2's RedNaviMetalGate IORegistry property) decide once per process.
+typedef enum {
+    RN_SHARED_ON_MISSING = 0,
+    RN_SHARED_ON_DENIED,
+    RN_SHARED_ON_EMPTY,
+    RN_SHARED_ON_LISTED,
+    RN_SHARED_ON_UNLISTED,
+} rn_shared_on_state;
 
 static const char *rn_bundle_allowlist_path(void) {
     static char path[1024];
@@ -78,15 +71,35 @@ static const char *rn_bundle_allowlist_path(void) {
             if (slash) {
                 *slash = 0;
                 snprintf(path, sizeof(path), "%s/Contents/Resources/allowlist.txt", probe);
-                if (access(path, R_OK) == 0) return;
+                return;
             }
+            path[0] = '\0';
+            return;
         }
         strlcpy(path, "/Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/allowlist.txt", sizeof(path));
     });
     return path;
 }
 
-static BOOL rn_gate_default_allowlist(const char *name) {
+static BOOL rn_gate_allowlist_lookup(const char *name, const char *bundlePath) {
+    if (!name || !name[0]) return NO;
+    if (bundlePath && bundlePath[0]) {
+        FILE *f = fopen(bundlePath, "r");
+        if (f) {
+            char line[128];
+            BOOL listed = NO;
+            while (fgets(line, sizeof(line), f)) {
+                line[strcspn(line, "\r\n")] = 0;
+                if (!line[0] || line[0] == '#') continue;
+                if (!strcmp(line, name)) {
+                    listed = YES;
+                    break;
+                }
+            }
+            fclose(f);
+            return listed;
+        }
+    }
     static const char *const allowed[] = {
         "WindowServer",
         "Google Chrome",
@@ -113,7 +126,76 @@ static BOOL rn_gate_default_allowlist(const char *name) {
     for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
         if (!strcmp(name, allowed[i])) return YES;
     }
-    return rn_gate_name_in_file(rn_bundle_allowlist_path(), name, NO);
+    return NO;
+}
+
+static BOOL rn_gate_default_allowlist(const char *name) {
+    return rn_gate_allowlist_lookup(name, rn_bundle_allowlist_path());
+}
+
+static int rn_parse_boot_arg_gate(const char *bootargs) {
+    if (!bootargs) return -1;
+    static const char kPrefix[] = "rednavi_mtl_gate=";
+    const size_t plen = sizeof(kPrefix) - 1;
+    int found = -1;
+    for (const char *p = bootargs; *p;) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (!*p) break;
+        const char *tok = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+        const size_t tlen = (size_t)(p - tok);
+        if (tlen == plen + 1 && strncmp(tok, kPrefix, plen) == 0) {
+            const char v = tok[plen];
+            if (v >= '0' && v <= '2') found = v - '0';
+        }
+    }
+    return found;
+}
+
+static int rn_ioreg_metal_gate(void) {
+    CFMutableDictionaryRef match = IOServiceMatching("RedNaviAccel2");
+    if (!match) return -1;
+    io_service_t svc = IOServiceGetMatchingService(0, match);
+    if (!svc) return -1;
+    int gate = -1;
+    CFTypeRef prop = IORegistryEntryCreateCFProperty(svc, CFSTR("RedNaviMetalGate"), kCFAllocatorDefault, 0);
+    if (prop) {
+        if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+            int32_t v = -1;
+            if (CFNumberGetValue((CFNumberRef)prop, kCFNumberSInt32Type, &v) && v >= 0 && v <= 2) gate = v;
+        }
+        CFRelease(prop);
+    }
+    IOObjectRelease(svc);
+    return gate;
+}
+
+static BOOL rn_gate_eval(BOOL offFilePresent, BOOL envCompute, int bootGate, BOOL inAllowlist, rn_shared_on_state sharedOn) {
+    if (offFilePresent) return NO;
+    if (bootGate == 0) return NO;
+    if (bootGate == 2) return YES;
+    if (envCompute) return YES;
+    if (bootGate == 1) return inAllowlist || sharedOn == RN_SHARED_ON_LISTED;
+    if (inAllowlist) return YES;
+    return sharedOn == RN_SHARED_ON_EMPTY || sharedOn == RN_SHARED_ON_LISTED;
+}
+
+static rn_shared_on_state rn_read_shared_on_state(const char *path, const char *name) {
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        return (errno == EPERM || errno == EACCES) ? RN_SHARED_ON_DENIED : RN_SHARED_ON_MISSING;
+    }
+    char line[128];
+    BOOL listed = NO, any = NO;
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (!line[0] || line[0] == '#') continue;
+        any = YES;
+        if (!strcmp(line, name)) listed = YES;
+    }
+    fclose(f);
+    if (listed) return RN_SHARED_ON_LISTED;
+    return any ? RN_SHARED_ON_UNLISTED : RN_SHARED_ON_EMPTY;
 }
 
 static BOOL rn_gate(void) {
@@ -126,46 +208,27 @@ static BOOL rn_gate(void) {
             (!strcmp(process, "mtl_init_harness") || !strcmp(process, "ca_renderer_test"))) { on = YES; return; }
 #endif
         struct stat st;
-        if (stat("/Users/Shared/rednavi-off", &st) == 0) { on = NO; return; }
-        if (getenv("RN_METAL_COMPUTE") != NULL) { on = YES; return; }
+        const BOOL offFilePresent = (stat("/Users/Shared/rednavi-off", &st) == 0);
+        if (offFilePresent) { on = NO; return; }
+        const BOOL envCompute = (getenv("RN_METAL_COMPUTE") != NULL);
         char name[128];
         strlcpy(name, getprogname(), sizeof(name));
-        // rednavi_mtl_gate in the boot arguments:
-        //   =0 refuses every process
-        //   =1 admits the GPU-rendering allowlist (preserving the 7 hardware VMIDs against background daemons)
-        //   =2 admits every process unconditionally
-        // kern.bootargs is a sysctl, so it can be read inside macOS App/GPU sandboxes that deny /Users/Shared.
+        int bootGate = -1;
+        // kern.bootargs is a sysctl; when sandbox profiles deny it, fall back to
+        // RedNaviAccel2's published RedNaviMetalGate IORegistry property.
         {
             static char args[8192];
             size_t argslen = sizeof(args);
             if (sysctlbyname("kern.bootargs", args, &argslen, NULL, 0) == 0) {
-                const char *p = strstr(args, "rednavi_mtl_gate=");
-                if (p) {
-                    p += strlen("rednavi_mtl_gate=");
-                    if (*p == '0') { on = NO; return; }
-                    if (*p == '2') { on = YES; return; }
-                    if (*p == '1') {
-                        if (getenv("RN_METAL_COMPUTE") != NULL) { on = YES; return; }
-                        on = rn_gate_default_allowlist(name) ||
-                             rn_gate_name_in_file("/Users/Shared/rednavi-on", name, NO);
-                        return;
-                    }
-                }
+                if (argslen < sizeof(args)) args[argslen] = '\0';
+                else args[sizeof(args) - 1] = '\0';
+                bootGate = rn_parse_boot_arg_gate(args);
             }
         }
-        if (getenv("RN_METAL_COMPUTE") != NULL) { on = YES; return; }
-        // Bundle-local allowlist is readable even inside Chrome's GPU sandbox (gpu.sb), which denies both
-        // /Users/Shared/rednavi-on and sysctlbyname("kern.bootargs").
-        if (rn_gate_name_in_file(rn_bundle_allowlist_path(), name, NO)) {
-            on = YES;
-            return;
-        }
-        // A sandboxed process (Maps, the icon services) cannot read /Users/Shared: the profile refuses it with EPERM. It cannot see the files, so it takes the default of the project: on.
-        // A file that does not exist (ENOENT) is the old default, off. rednavi-on empty: every process; with lines: only these processes.
-        FILE *f = fopen("/Users/Shared/rednavi-on", "r");
-        if (!f) { if (errno == EPERM || errno == EACCES) { on = YES; return; } }
-        else fclose(f);
-        on = rn_gate_name_in_file("/Users/Shared/rednavi-on", name, YES);
+        if (bootGate < 0) bootGate = rn_ioreg_metal_gate();
+        const BOOL inAllowlist = rn_gate_default_allowlist(name);
+        const rn_shared_on_state sharedOn = rn_read_shared_on_state("/Users/Shared/rednavi-on", name);
+        on = rn_gate_eval(offFilePresent, envCompute, bootGate, inAllowlist, sharedOn);
     });
     return on;
 }
@@ -397,10 +460,40 @@ static rn_vk *rn_vk_shared(void) {
     return vk;
 }
 
-// YES when this process is let in and RADV opens. A process that is not let in gets no device at all: with the native path a client sees an accelerator it cannot make a command queue on (WindowServer aborts and restarts forever).
+typedef int (*rn_vk_probe_cap_fn)(const rn_vk_probe_info *);
+static int rn_probe_bc(const rn_vk_probe_info *p) { return p && p->supports_bc; }
+static int rn_probe_mirror_clamp(const rn_vk_probe_info *p) { return p && p->supports_mirror_clamp_to_edge; }
+static int rn_probe_sampler_reduction(const rn_vk_probe_info *p) { return p && p->supports_sampler_reduction_mode; }
+static int rn_probe_dynamic_vstride(const rn_vk_probe_info *p) { return p && p->supports_dynamic_vstride; }
+static int rn_probe_occlusion_query(const rn_vk_probe_info *p) { return p && p->supports_occlusion_query; }
+static int rn_probe_multi_viewport(const rn_vk_probe_info *p) { return p && p->supports_multi_viewport; }
+static int rn_probe_fp16(const rn_vk_probe_info *p) { return p && p->supports_fp16; }
+static int rn_probe_simd_group(const rn_vk_probe_info *p) { return p && p->supports_simd_group; }
+static int rn_probe_simd_reduction(const rn_vk_probe_info *p) { return p && p->supports_simd_reduction; }
+static int rn_probe_simd_shuffle(const rn_vk_probe_info *p) { return p && p->supports_simd_shuffle; }
+
+static const rn_vk_probe_info *rn_vk_probe_shared(void) {
+    static rn_vk_probe_info info;
+    static BOOL valid = NO;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        char err[200] = "";
+        if (rn_vk_probe(NULL, &info, err, sizeof(err)) == 0) {
+            valid = YES;
+            rn_log("RADV probed: %s", info.device_name);
+        } else {
+            rn_log("RADV probe not available: %s", err);
+        }
+    });
+    return valid ? &info : NULL;
+}
+
+// YES when this process is let in and RADV probes cleanly. Full VkDevice creation
+// (rn_vk_shared()) happens lazily on newCommandQueue* or first GPU resource creation,
+// so enumeration-only Metal processes hold zero VMIDs, zero GART pages, and zero PT pages.
 BOOL rn_compute_usable(void) {
     if (!rn_gate()) return NO;
-    if (!rn_vk_shared()) return NO;
+    if (!rn_vk_probe_shared()) return NO;
     // The translator is what turns the shader of a Metal library into SPIR-V, and every pipeline of a library goes through it. Without it a client that draws (the compositor of the
     // window server) gets a device whose every pipeline fails: no device at all is the better answer, because then the client falls back to the software path. The test path
     // (RN_METAL_COMPUTE) hands the SPIR-V in itself and does not need the translator.
@@ -7829,21 +7922,21 @@ void rn_compute_install(Class k, Class sup) {
             Method mn = class_getInstanceMethod(sup, sn), mv = class_getInstanceMethod(sup, sv);
             IMP on = mn ? method_getImplementation(mn) : NULL, ov = mv ? method_getImplementation(mv) : NULL;
             class_addMethod(k, sn, imp_implementationWithBlock(^id(id self) {
-                rn_vk *vk = rn_gate() ? rn_vk_shared() : NULL;
-                return vk ? [NSString stringWithUTF8String:rn_vk_device_name(vk)] : (on ? ((id(*)(id, SEL))on)(self, sn) : nil);
+                const rn_vk_probe_info *p = rn_gate() ? rn_vk_probe_shared() : NULL;
+                return p ? [NSString stringWithUTF8String:p->device_name] : (on ? ((id(*)(id, SEL))on)(self, sn) : nil);
             }), "@16@0:8");
             class_addMethod(k, sv, imp_implementationWithBlock(^id(id self) {
-                return rn_gate() && rn_vk_shared() ? @"AMD" : (ov ? ((id(*)(id, SEL))ov)(self, sv) : nil);
+                return rn_gate() && rn_vk_probe_shared() ? @"AMD" : (ov ? ((id(*)(id, SEL))ov)(self, sv) : nil);
             }), "@16@0:8");
             // Queries the GL renderer makes while it creates its device. The generic stub cannot answer a struct (MTLSize comes back through a hidden pointer, which the
             // stub took for self and crashed on).
             class_addMethod(k, sel_registerName("maxThreadsPerThreadgroup"), imp_implementationWithBlock(^MTLSize(id self) { return MTLSizeMake(1024, 1024, 1024); }), "{?=QQQ}16@0:8");
             class_addMethod(k, sel_registerName("supportsSampleCount:"), imp_implementationWithBlock(^BOOL(id self, NSUInteger n) {
-                return rn_gate() ? (n <= UINT32_MAX && rn_vk_supports_sample_count(rn_vk_shared(), (uint32_t)n)) : (n == 1);
+                return rn_gate() ? (n <= UINT32_MAX && rn_vk_probe_supports_sample_count(rn_vk_probe_shared(), (uint32_t)n)) : (n == 1);
             }), "c24@0:8Q16");
             class_addMethod(k, sel_registerName("gpuCoreCount"), imp_implementationWithBlock(^NSUInteger(id self) {
-                rn_vk *vk = rn_gate() ? rn_vk_shared() : NULL;
-                return vk ? rn_vk_gpu_core_count(vk) : 32;
+                const rn_vk_probe_info *p = rn_gate() ? rn_vk_probe_shared() : NULL;
+                return p && p->gpu_core_count ? p->gpu_core_count : 32;
             }), "Q16@0:8");
         }
     }
@@ -7857,7 +7950,10 @@ void rn_compute_install(Class k, Class sup) {
             const char *enc = method_getTypeEncoding(list[i]);
             // one block for the three shapes: all take at most one argument in a register that is ignored
             IMP imp = imp_implementationWithBlock(^uintptr_t(id self) {
-                if (!rn_gate()) { rn_log("-%s: RN_METAL_COMPUTE is not set, answering nil", sel_getName(sel)); return 0; }
+                if (!rn_gate() || !rn_vk_shared()) {
+                    rn_log("-%s: gate/RADV unavailable, answering nil", sel_getName(sel));
+                    return 0;
+                }
                 return (uintptr_t)CFBridgingRetain([[RedNaviMTLCommandQueue alloc] initWithDevice:(id<MTLDevice>)self]);
             });
             if (class_addMethod(k, sel, imp, enc)) rn_log("installed -%s (%s) of %s", sel_getName(sel), enc ? enc : "?", class_getName(c));
@@ -8208,22 +8304,21 @@ void rn_compute_install(Class k, Class sup) {
             }), mc ? method_getTypeEncoding(mc) : "B16@0:8");
         }
         // Dynamic hardware-backed capability queries for WebGL 2 (ANGLE), WebGPU (Dawn), and Metal clients.
-        typedef int (*rn_vk_cap_fn)(const rn_vk *);
-        static const struct { const char *name; rn_vk_cap_fn fn; } dynCaps[] = {
-            {"isBCTextureCompressionSupported", rn_vk_supports_bc},
-            {"supportsMirrorClampToEdgeSamplerMode", rn_vk_supports_mirror_clamp_to_edge},
-            {"supportsSamplerReductionMode", rn_vk_supports_sampler_reduction_mode},
-            {"supportsDynamicAttributeStride", rn_vk_supports_dynamic_vstride},
-            {"supportsCountingOcclusionQuery", rn_vk_supports_occlusion_query},
-            {"supportsViewportAndScissorArray", rn_vk_supports_multi_viewport},
+        static const struct { const char *name; rn_vk_probe_cap_fn fn; } dynCaps[] = {
+            {"isBCTextureCompressionSupported", rn_probe_bc},
+            {"supportsMirrorClampToEdgeSamplerMode", rn_probe_mirror_clamp},
+            {"supportsSamplerReductionMode", rn_probe_sampler_reduction},
+            {"supportsDynamicAttributeStride", rn_probe_dynamic_vstride},
+            {"supportsCountingOcclusionQuery", rn_probe_occlusion_query},
+            {"supportsViewportAndScissorArray", rn_probe_multi_viewport},
         };
         for (unsigned i = 0; i < sizeof(dynCaps) / sizeof(dynCaps[0]); i++) {
             SEL sc = sel_registerName(dynCaps[i].name);
             Method mc = class_getInstanceMethod(sup, sc);
             imp_bool oc = mc ? (imp_bool)method_getImplementation(mc) : NULL;
-            rn_vk_cap_fn fn = dynCaps[i].fn;
+            rn_vk_probe_cap_fn fn = dynCaps[i].fn;
             class_addMethod(k, sc, imp_implementationWithBlock(^BOOL(id self) {
-                return rn_gate() ? (fn(rn_vk_shared()) != 0) : (oc ? oc(self, sc) : NO);
+                return rn_gate() ? (fn(rn_vk_probe_shared()) != 0) : (oc ? oc(self, sc) : NO);
             }), mc ? method_getTypeEncoding(mc) : "B16@0:8");
         }
         // Depth24Unorm_Stencil8: native D24S8 when RADV supports it, otherwise transparent D32S8 fallback.
@@ -8232,7 +8327,7 @@ void rn_compute_install(Class k, Class sup) {
             Method md24 = class_getInstanceMethod(sup, sd24);
             imp_bool od24 = md24 ? (imp_bool)method_getImplementation(md24) : NULL;
             class_addMethod(k, sd24, imp_implementationWithBlock(^BOOL(id self) {
-                return rn_gate() ? (rn_vk_shared() != NULL) : (od24 ? od24(self, sd24) : NO);
+                return rn_gate() ? (rn_vk_probe_shared() != NULL) : (od24 ? od24(self, sd24) : NO);
             }), md24 ? method_getTypeEncoding(md24) : "B16@0:8");
         }
         // SIMD-group operations & native FP16 (opt-in killswitches so QuartzCore never asks for untranslatable AIR).
@@ -8245,20 +8340,20 @@ void rn_compute_install(Class k, Class sup) {
                 const char *f = getenv("RN_MTL_NATIVE_FP16");
                 fp16Allowed = f && strcmp(f, "1") == 0;
             });
-            static const struct { const char *name; rn_vk_cap_fn fn; BOOL *gate; } optCaps[] = {
-                {"supportsSIMDGroup", rn_vk_supports_simd_group, &simdAllowed},
-                {"supportsSIMDReduction", rn_vk_supports_simd_reduction, &simdAllowed},
-                {"supportsSIMDShuffleAndFill", rn_vk_supports_simd_shuffle, &simdAllowed},
-                {"supportsNativeHardwareFP16", rn_vk_supports_fp16, &fp16Allowed},
+            static const struct { const char *name; rn_vk_probe_cap_fn fn; BOOL *gate; } optCaps[] = {
+                {"supportsSIMDGroup", rn_probe_simd_group, &simdAllowed},
+                {"supportsSIMDReduction", rn_probe_simd_reduction, &simdAllowed},
+                {"supportsSIMDShuffleAndFill", rn_probe_simd_shuffle, &simdAllowed},
+                {"supportsNativeHardwareFP16", rn_probe_fp16, &fp16Allowed},
             };
             for (unsigned i = 0; i < sizeof(optCaps) / sizeof(optCaps[0]); i++) {
                 SEL sc = sel_registerName(optCaps[i].name);
                 Method mc = class_getInstanceMethod(sup, sc);
                 imp_bool oc = mc ? (imp_bool)method_getImplementation(mc) : NULL;
-                rn_vk_cap_fn fn = optCaps[i].fn;
+                rn_vk_probe_cap_fn fn = optCaps[i].fn;
                 BOOL *gate = optCaps[i].gate;
                 class_addMethod(k, sc, imp_implementationWithBlock(^BOOL(id self) {
-                    return rn_gate() ? (*gate && fn(rn_vk_shared()) != 0) : (oc ? oc(self, sc) : NO);
+                    return rn_gate() ? (*gate && fn(rn_vk_probe_shared()) != 0) : (oc ? oc(self, sc) : NO);
                 }), mc ? method_getTypeEncoding(mc) : "B16@0:8");
             }
         }
@@ -8270,8 +8365,8 @@ void rn_compute_install(Class k, Class sup) {
             imp_id ocs = mcs ? (imp_id)method_getImplementation(mcs) : NULL;
             class_addMethod(k, scs, imp_implementationWithBlock(^id(id self) {
                 if (!rn_gate()) return ocs ? (__bridge id)(void *)ocs(self, scs) : @[];
-                rn_vk *vk = rn_vk_shared();
-                if (!vk || !rn_vk_timestamp_valid_bits(vk)) return @[];
+                const rn_vk_probe_info *p = rn_vk_probe_shared();
+                if (!p || !p->timestamp_valid_bits) return @[];
                 static NSArray<id<MTLCounterSet>> *sets;
                 static dispatch_once_t csOnce;
                 dispatch_once(&csOnce, ^{
@@ -8300,8 +8395,8 @@ void rn_compute_install(Class k, Class sup) {
             imp_scp oscp = mscp ? (imp_scp)method_getImplementation(mscp) : NULL;
             class_addMethod(k, sscp, imp_implementationWithBlock(^BOOL(id self, MTLCounterSamplingPoint pt) {
                 if (!rn_gate()) return oscp ? oscp(self, sscp, pt) : NO;
-                rn_vk *vk = rn_vk_shared();
-                if (!vk || !rn_vk_timestamp_valid_bits(vk)) return NO;
+                const rn_vk_probe_info *p = rn_vk_probe_shared();
+                if (!p || !p->timestamp_valid_bits) return NO;
                 return pt == MTLCounterSamplingPointAtStageBoundary || pt == MTLCounterSamplingPointAtDrawBoundary ||
                        pt == MTLCounterSamplingPointAtDispatchBoundary || pt == MTLCounterSamplingPointAtBlitBoundary;
             }), mscp ? method_getTypeEncoding(mscp) : "B24@0:8Q16");
@@ -8340,7 +8435,7 @@ void rn_compute_install(Class k, Class sup) {
         typedef BOOL (*imp_sample_count)(id, SEL, NSUInteger);
         imp_sample_count nativeSampleCount = previous ? (imp_sample_count)method_getImplementation(previous) : NULL;
         class_addMethod(k, sampleCount, imp_implementationWithBlock(^BOOL(id self, NSUInteger count) {
-            return rn_gate() ? count <= UINT32_MAX && rn_vk_supports_sample_count(rn_vk_shared(), (uint32_t)count) :
+            return rn_gate() ? count <= UINT32_MAX && rn_vk_probe_supports_sample_count(rn_vk_probe_shared(), (uint32_t)count) :
                 (nativeSampleCount ? nativeSampleCount(self, sampleCount, count) : NO);
         }), previous ? method_getTypeEncoding(previous) : "B24@0:8Q16");
     }
@@ -8421,8 +8516,8 @@ void rn_compute_install(Class k, Class sup) {
         imp_mtb omtb = mmtb ? (imp_mtb)method_getImplementation(mmtb) : NULL;
         class_addMethod(k, smtb, imp_implementationWithBlock(^NSUInteger(id self) {
             if (!rn_gate()) return omtb ? omtb(self, smtb) : 0;
-            rn_vk *vk = rn_vk_shared();
-            return vk ? rn_vk_max_texel_buffer_elements(vk) : 0;
+            const rn_vk_probe_info *p = rn_vk_probe_shared();
+            return p ? p->max_texel_buffer_elements : 0;
         }), mmtb ? method_getTypeEncoding(mmtb) : "Q16@0:8");
     }
     // Libraries from files: the URL or path of a metallib, the default library of the main bundle or another one (default.metallib in its resources). Outside the gate: the superclass.

@@ -191,3 +191,33 @@ What the accelerator does without a framebuffer on the card (the tester's displa
 - **Uniform buffer descriptors (`RN_VK_UNIFORM_BUFFER = 10`).** Read-only bounded constant buffers translated as `RN_AIR_UNIFORM_BUFFER` map through `RN_VK_UNIFORM_BUFFER` (`VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER`) across `buffer_info`, `import_host_buffer`, `slab_alloc` alignment, 8-slot compute/render descriptor pools, `fill_writes` (`uniformAlign` checks and `maxUniformBufferRange` clamping), and `ensure_buffer_zeroed`.
 - **Subgroup size control (`VK_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO`).** `rn_vk_compute_create_ex`, `pipeline_for`, and `rn_vk_render_create` honor `required_subgroup_size` within the device's `[minSubgroupSize, maxSubgroupSize]` range and `requiredSubgroupSizeStages`, and `pipeline_for` applies `VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT` when `computeFullSubgroups` is enabled and `l[0]` is a multiple of the active subgroup width.
 - **RX 7600 hardware verification.** All four Metal host tests pass, and on live RX 7600 hardware `scripts/rn_metal_preflight.sh` passes 34/34 tests (`compositor` 1080p offscreen IOSurface: `488.62 fps`, mean `2.05 ms`, p95 `3.03 ms`, max `4.38 ms`, `0` invalid).
+
+## Metal probe-only initialisation and sandboxed boot-arg gate (2026-11-28)
+
+The Metal plug-in's MTLDevice creation path can now initialise Vulkan in a
+probe-only mode. Probe mode creates and tears down the temporary Vulkan
+instance needed to read device features, limits and extension support, but it
+does not create the persistent logical device, queues, command pools or
+memory caches used by a real device. When the process is being enumerated
+only to discover whether a Metal implementation exists, this avoids touching
+the GPU user client and therefore avoids allocating virtual-VM state in the
+Navi 33 kext. Probe failures remain diagnostics: a real device open still
+reports the underlying Vulkan error.
+
+The plug-in also caches the default `libvulkan_radeon.dylib` handle. Probing
+and later opening the same default driver no longer unload and reload the
+RADV library, so process-wide loader state and generated Vulkan dispatch
+tables cannot be invalidated underneath other users of the library. A caller
+that explicitly passes a different ICD directory still receives an owned
+handle for that path.
+
+`RedNaviAccel2` now mirrors the `rednavi_mtl_gate` boot argument into its
+`RedNaviMetalGate` IORegistry property. WindowServer and other sandboxed
+Metal clients cannot reliably use `sysctl kern.bootargs`; they can read the
+registry property instead and apply the same opt-in gate. The host lifecycle
+test covers probe-only devices, cached-library ownership and repeated device
+creation without requiring a GPU.
+
+Validation during this integration: `make test` and
+`make test-metal-command-lifecycle` pass on the final tree. The registry gate
+was compile-integrated but not separately reboot-verified during this split.

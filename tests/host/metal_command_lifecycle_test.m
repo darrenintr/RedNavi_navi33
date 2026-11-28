@@ -491,6 +491,59 @@ static void test_dawn_events_and_async_compile(void) {
     assert(!pthread_equal(caller, worker));
 }
 
+static void test_gate_policy(void) {
+    // 1. Boot-arg parser token boundary and last-value-wins semantics.
+    assert(rn_parse_boot_arg_gate(NULL) == -1);
+    assert(rn_parse_boot_arg_gate("") == -1);
+    assert(rn_parse_boot_arg_gate("rednavi_mtl_gate=0") == 0);
+    assert(rn_parse_boot_arg_gate("foo=1 rednavi_mtl_gate=1 bar=2") == 1);
+    assert(rn_parse_boot_arg_gate("xrednavi_mtl_gate=2") == -1);
+    assert(rn_parse_boot_arg_gate("rednavi_mtl_gate=20") == -1);
+    assert(rn_parse_boot_arg_gate("rednavi_mtl_gate=2 rednavi_mtl_gate=0") == 0);
+    assert(rn_parse_boot_arg_gate("rednavi_mtl_gate=9") == -1);
+
+    // 2. Fail-closed gate policy matrix.
+    // rednavi-off overrides everything.
+    assert(!rn_gate_eval(YES, YES, 2, YES, RN_SHARED_ON_EMPTY));
+    // rednavi_mtl_gate=0 cannot be bypassed by RN_METAL_COMPUTE or allowlist.
+    assert(!rn_gate_eval(NO, YES, 0, YES, RN_SHARED_ON_LISTED));
+    // rednavi_mtl_gate=2 admits unconditionally (unless rednavi-off).
+    assert(rn_gate_eval(NO, NO, 2, NO, RN_SHARED_ON_MISSING));
+    // rednavi_mtl_gate=1 admits allowlist and explicitly listed rednavi-on, not arbitrary EPERM/empty/unlisted.
+    assert(rn_gate_eval(NO, NO, 1, YES, RN_SHARED_ON_DENIED));
+    assert(rn_gate_eval(NO, NO, 1, NO, RN_SHARED_ON_LISTED));
+    assert(!rn_gate_eval(NO, NO, 1, NO, RN_SHARED_ON_EMPTY));
+    assert(!rn_gate_eval(NO, NO, 1, NO, RN_SHARED_ON_UNLISTED));
+    assert(!rn_gate_eval(NO, NO, 1, NO, RN_SHARED_ON_DENIED));
+    assert(!rn_gate_eval(NO, NO, 1, NO, RN_SHARED_ON_MISSING));
+    // RN_METAL_COMPUTE admits unless rednavi-off or gate=0.
+    assert(rn_gate_eval(NO, YES, 1, NO, RN_SHARED_ON_MISSING));
+    assert(rn_gate_eval(NO, YES, -1, NO, RN_SHARED_ON_MISSING));
+    // Default (no boot-arg): allowlist admitted; EPERM/ENOENT fail CLOSED for non-allowlisted processes.
+    assert(rn_gate_eval(NO, NO, -1, YES, RN_SHARED_ON_DENIED));
+    assert(rn_gate_eval(NO, NO, -1, YES, RN_SHARED_ON_MISSING));
+    assert(!rn_gate_eval(NO, NO, -1, NO, RN_SHARED_ON_DENIED));
+    assert(!rn_gate_eval(NO, NO, -1, NO, RN_SHARED_ON_MISSING));
+    assert(!rn_gate_eval(NO, NO, -1, NO, RN_SHARED_ON_UNLISTED));
+    assert(rn_gate_eval(NO, NO, -1, NO, RN_SHARED_ON_LISTED));
+    assert(rn_gate_eval(NO, NO, -1, NO, RN_SHARED_ON_EMPTY));
+
+    // 3. Single-source allowlist: bundle file is authoritative when openable, compiled fallback when missing.
+    char tmpPath[128];
+    snprintf(tmpPath, sizeof(tmpPath), "/tmp/rednavi_allowlist_test_%d.txt", getpid());
+    FILE *tf = fopen(tmpPath, "w");
+    assert(tf != NULL);
+    fputs("# test allowlist\nCustomOnlyApp\n", tf);
+    fclose(tf);
+    assert(rn_gate_allowlist_lookup("CustomOnlyApp", tmpPath));
+    assert(!rn_gate_allowlist_lookup("WindowServer", tmpPath));
+    unlink(tmpPath);
+
+    assert(rn_gate_allowlist_lookup("WindowServer", "/nonexistent/rednavi/allowlist.txt"));
+    assert(rn_gate_allowlist_lookup("Antigravity", "/nonexistent/rednavi/allowlist.txt"));
+    assert(!rn_gate_allowlist_lookup("ArbitraryDaemon", "/nonexistent/rednavi/allowlist.txt"));
+}
+
 int main(void) {
     alarm(15);
     @autoreleasepool {
@@ -504,7 +557,8 @@ int main(void) {
         test_swizzle_and_encoder_fixes();
         test_tier1_metal_features();
         test_dawn_events_and_async_compile();
-        puts("Metal callbacks, frame conflicts, event boundaries, and 4K IOSurface damage: PASS");
+        test_gate_policy();
+        puts("Metal callbacks, frame conflicts, event boundaries, 4K IOSurface damage, and gate policy: PASS");
     }
     return 0;
 }

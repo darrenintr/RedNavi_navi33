@@ -19,6 +19,33 @@ typedef struct rn_vk_heap rn_vk_heap;
 
 // dir: the directory with libvulkan_radeon.dylib (NULL: $RN_VK_DIR, else /Library/Application Support/RedNavi/vk). err receives a one-line reason on failure.
 rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen);
+
+typedef struct {
+    char device_name[256];
+    uint32_t gpu_core_count;
+    uint32_t sample_counts;
+    uint32_t max_texel_buffer_elements;
+    uint32_t timestamp_valid_bits;
+    uint32_t subgroup_size;
+    uint32_t subgroup_ops;
+    int supports_bc;
+    int supports_mirror_clamp_to_edge;
+    int supports_sampler_reduction_mode;
+    int supports_dynamic_vstride;
+    int supports_occlusion_query;
+    int supports_multi_viewport;
+    int supports_d24s8;
+    int supports_fp16;
+    int supports_simd_group;
+    int supports_simd_reduction;
+    int supports_simd_shuffle;
+} rn_vk_probe_info;
+
+// Lightweight physical-device capability query: creates a VkInstance and queries
+// physical-device properties/features only, without calling vkCreateDevice.
+int rn_vk_probe(const char *dir, rn_vk_probe_info *out, char *err, size_t errlen);
+int rn_vk_probe_supports_sample_count(const rn_vk_probe_info *info, uint32_t samples);
+
 // The directory the libraries are looked for in: $RN_VK_DIR, else /Library/Application Support/RedNavi/vk.
 const char *rn_vk_dir(void);
 const char *rn_vk_image_last_error(void);          // why the last rn_vk_image_create failed on this thread
