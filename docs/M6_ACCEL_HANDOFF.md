@@ -1679,3 +1679,22 @@ sh tools/rn_frame_rate.sh 5
   for the display surface, and which one?
 - The Metal plug-in cannot fetch the colour attachment, so the draws that read it are
   skipped. That is the next wall after the transaction path works.
+
+## Navi 33 framebuffer boot argument and headless detection (2026-11-28)
+
+`RedNaviAccel2` now treats either `rednavi_fb=1` (the older Navi 32 boot
+argument) or `rednavi_navi33_fb=1` (the RX 7600/Navi 33 framebuffer) as proof
+that the card has a display pipe. Headless detection and the decision to
+publish `DisplayPipeSupported` use the same helper, so the two paths cannot
+disagree.
+
+This matters because an accelerator that claims a display pipe without a
+framebuffer makes WindowServer open scanout and timing services that do not
+exist; the first Navi 33 run froze when the desktop appeared. Conversely, a
+Navi 33 boot that correctly enables `rednavi_navi33_fb=1` must not be treated
+as headless merely because the Navi 32 argument is absent.
+
+Validation during this integration: the change was compile-integrated and the
+host test suite passed, but no display-boot experiment was rerun while the
+series was split. Hardware claims about a working scanout still need the
+normal dated framebuffer/WindowServer evidence.

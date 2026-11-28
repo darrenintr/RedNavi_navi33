@@ -1125,14 +1125,20 @@ static uint32_t rnReadVramMB() {
     return 0;
 }
 
+// True when a framebuffer kext is enabled for this card (Navi 32: rednavi_fb=1, Navi 33: rednavi_navi33_fb=1).
+static bool rnHasDisplayFb() {
+    uint32_t fbArg = 0, n33FbArg = 0;
+    PE_parse_boot_argn("rednavi_fb", &fbArg, sizeof(fbArg));
+    PE_parse_boot_argn("rednavi_navi33_fb", &n33FbArg, sizeof(n33FbArg));
+    return fbArg == 1 || n33FbArg == 1;
+}
+
 // IOAccelDisplayPipeCapabilities and AccelCaps. The reference driver publishes them only after the heads are registered and the transactions can be served; start() used to do it, before
 // any pipe existed (bit 5 of rednavi_accel2_exp moves it to the end of the display bring-up).
 static void rnPublishCaps(IOService *a) {
-    // A card that drives no display here (no boot-arg rednavi_fb=1: the tester's display is on another GPU) must not say it has a display pipe: WindowServer opens one for every
+    // A card that drives no display here (neither rednavi_fb=1 nor rednavi_navi33_fb=1: the tester's display is on another GPU) must not say it has a display pipe: WindowServer opens one for every
     // accelerator that does, and there is no framebuffer, scanout or timing behind it on such a card (the first run on a Navi 33 froze when the desktop appeared).
-    uint32_t fbArg = 0;
-    PE_parse_boot_argn("rednavi_fb", &fbArg, sizeof(fbArg));
-    if (fbArg != 1) { rnNote("no rednavi_fb=1: no display pipe capabilities published (headless card)"); return; }
+    if (!rnHasDisplayFb()) { rnNote("no rednavi_fb=1 or rednavi_navi33_fb=1: no display pipe capabilities published (headless card)"); return; }
     OSDictionary *caps = OSDictionary::withCapacity(2);
     if (caps) {
         caps->setObject("DisplayPipeSupported", kOSBooleanTrue);
@@ -1278,9 +1284,7 @@ static void rnBringUp(thread_call_param_t, thread_call_param_t) {
 }
 
 static bool rnHeadless() {
-    uint32_t fbArg = 0;
-    PE_parse_boot_argn("rednavi_fb", &fbArg, sizeof(fbArg));
-    return fbArg != 1;
+    return !rnHasDisplayFb();
 }
 
 // Starts the bring-up once, when the accelerator has started and the framebuffer has a display pipe (or there is no framebuffer to wait for).
