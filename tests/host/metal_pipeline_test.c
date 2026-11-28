@@ -1508,6 +1508,83 @@ static void test_dynamic_render_state_and_pipecache(void) {
     pthread_mutex_destroy(&dvk.submitLock);
 }
 
+#ifdef __APPLE__
+static void test_async_reclaim_drain(void) {
+    gpu.timeout = 0;
+    gpu.reject = 0;
+    gpu.recovery_result = VK_SUCCESS;
+    // Drain any cached small buffers from earlier tests so cache hit/miss assertions are deterministic.
+    for (;;) {
+        rn_vk_buffer *drained = NULL;
+        pthread_mutex_lock(&g_buf_cache_lock);
+        if (g_buf_cache_n) drained = g_buf_cache[--g_buf_cache_n];
+        pthread_mutex_unlock(&g_buf_cache_lock);
+        if (!drained) break;
+        free(drained);
+    }
+
+    rn_vk vk;
+    init_slab_mock_vk(&vk);
+    vk.slabInit = 0; // Force dedicated VkDeviceMemory on smallBuf so buffer_try_cache accepts it.
+    vk.CreateCommandPool = create_pool;
+    vk.QueueSubmit = submit;
+    vk.WaitForFences = wait_fence;
+    vk.CreateFence = create_fence;
+    vk.DestroyFence = destroy_fence;
+    vk.ResetFences = reset_fence;
+    vk.AllocateCommandBuffers = allocate_buffer;
+    vk.BeginCommandBuffer = begin_buffer;
+    vk.EndCommandBuffer = end_buffer;
+    vk.FreeCommandBuffers = free_buffer;
+    vk.DestroyFramebuffer = destroy_framebuffer;
+    vk.ResetDescriptorPool = reset_pool;
+    vk.DestroyDescriptorPool = destroy_pool;
+    vk.reclaimQueue = dispatch_queue_create("org.rednavi.vk.test.reclaim",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    assert(vk.reclaimQueue);
+
+    slabMock.reqSize = 4096;
+    slabMock.reqAlign = 256;
+    rn_vk_buffer *smallBuf = rn_vk_buffer_create(&vk, 512);
+    assert(smallBuf && smallBuf->map && !smallBuf->externalHost && !smallBuf->deviceLocal && smallBuf->mem);
+    const unsigned memsAfterSmall = slabMock.mems;
+
+    slabMock.reqSize = RN_VK_BUF_SLAB_MAX + 4096;
+    rn_vk_buffer *largeBuf = rn_vk_buffer_create(&vk, RN_VK_BUF_SLAB_MAX + 4096);
+    assert(largeBuf && largeBuf->mem && slabMock.mems == memsAfterSmall + 1 && slabMock.freedMems == 0);
+
+    rn_vk_render_batch *batch = record_frame(&vk);
+    assert(batch && !rn_vk_render_batch_submit(batch));
+    const unsigned inFlight = (unsigned)(uintptr_t)batch->fence;
+
+    rn_vk_buffer_destroy(&vk, smallBuf);
+    rn_vk_buffer_destroy(&vk, largeBuf);
+    assert(slabMock.freedMems == 0);
+
+    signal_fence(inFlight);
+    assert(!rn_vk_render_batch_retire(batch));
+
+    // Small buffer must be immediately available in g_buf_cache with zero new VkDeviceMemory allocation.
+    rn_vk_buffer *reused = rn_vk_buffer_create(&vk, 512);
+    assert(reused == smallBuf && slabMock.mems == memsAfterSmall + 1);
+
+    // Large buffer unmap/free is offloaded to vk.reclaimQueue and completes on drain.
+    dispatch_sync(vk.reclaimQueue, ^{});
+    assert(slabMock.freedMems == 1);
+
+    vk.closing = 1;
+    dispatch_release(vk.reclaimQueue);
+    vk.reclaimQueue = NULL;
+    reused->map = NULL;
+    buffer_destroy_now(&vk, reused);
+    assert(slabMock.freedMems == 2);
+    pthread_mutex_destroy(&vk.slabLock);
+    pthread_mutex_destroy(&vk.retireLock);
+    pthread_mutex_destroy(&vk.renderPoolLock);
+    pthread_mutex_destroy(&vk.submitLock);
+}
+#endif
+
 int main(void) {
     alarm(15); // a missing wakeup must fail the test in CI
     rn_vk vk = {.QueueSubmit = submit, .WaitForFences = wait_fence,
@@ -1537,10 +1614,10 @@ int main(void) {
     worker_args failed = {.vk = &vk};
     finish_batch(&failed);
     assert(failed.result == 2 && gpu.waits == waits && vk.submitted == 3);
-    assert(gpu.discarded == 2 && !vk.renderPoolCache[0].handle);
+    assert(gpu.discarded == 2 && !vk.renderPoolCache[0][0].handle);
     gpu.reject = 0;
     test_retirement(&vk, 0);
-    assert(vk.renderPoolCache[0].handle && vk.submitted == 4);
+    assert(vk.renderPoolCache[0][0].handle && vk.submitted == 4);
     assert(query_reads == (vk.readbackQueries ? 2u : 0u));
     test_surface_rows();
     test_rows_sample_equal();
@@ -1559,6 +1636,9 @@ int main(void) {
     test_profile_deadline();
     test_tier1_vk_features();
     test_dynamic_render_state_and_pipecache();
+#ifdef __APPLE__
+    test_async_reclaim_drain();
+#endif
     pthread_mutex_destroy(&vk.retireLock);
     pthread_mutex_destroy(&vk.renderPoolLock);
     pthread_mutex_destroy(&vk.submitLock);

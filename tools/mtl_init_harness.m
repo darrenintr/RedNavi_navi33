@@ -790,6 +790,87 @@ static int heapTest(id<MTLDevice> device) {
     return 0;
 }
 
+static int fcUndeclaredTest(id<MTLDevice> device) {
+    // The ANGLE WebGL shape: one MTLFunctionConstantValues that names every constant of the program, handed to the
+    // vertex and the fragment function alike, while each stage's module declares only the constants that stage uses.
+    // A constant the function does not declare must be ignored, and a declared one must still take its by-name value.
+    id<MTLDevice> d = (id<MTLDevice>)device;
+    int fails = 0;
+    NSError *e = nil;
+    id<MTLLibrary> vlib = [d newLibraryWithSource:
+        @"#include <metal_stdlib>\n"
+         "using namespace metal;\n"
+         "constant bool RNRasterizerDisabled [[function_constant(0)]];\n"
+         "struct VOut { float4 position [[position]]; float4 color; };\n"
+         "vertex VOut main0(uint vid [[vertex_id]], constant float4 *pos [[buffer(0)]]) {\n"
+         "    VOut o;\n"
+         "    float4 p = pos[vid];\n"
+         "    if (RNRasterizerDisabled) p = float4(-2.0, -2.0, 0.0, 1.0);\n"
+         "    o.position = p;\n"
+         "    o.color = float4(0.0, 1.0, 0.0, 1.0);\n"
+         "    return o;\n"
+         "}\n" options:nil error:&e];
+    if (!vlib) { printf("vertex library: %s\n", e ? e.localizedDescription.UTF8String : "nil"); return 100; }
+    id<MTLLibrary> flib = [d newLibraryWithSource:
+        @"#include <metal_stdlib>\n"
+         "using namespace metal;\n"
+         "constant bool RNEmulateAlphaToCoverage [[function_constant(0)]];\n"
+         "struct VOut { float4 position [[position]]; float4 color; };\n"
+         "fragment float4 main0(VOut in [[stage_in]]) {\n"
+         "    return RNEmulateAlphaToCoverage ? float4(1.0, 0.0, 0.0, 1.0) : float4(0.0, 1.0, 0.0, 1.0);\n"
+         "}\n" options:nil error:&e];
+    if (!flib) { printf("fragment library: %s\n", e ? e.localizedDescription.UTF8String : "nil"); return 101; }
+    id<MTLCommandQueue> q = [d newCommandQueue];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    const float pos[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+    // case: the value of RNRasterizerDisabled, the value of RNEmulateAlphaToCoverage, and the pixel the draw must leave (0 red, 1 green, 2 blue)
+    const struct { bool raster, alpha; int want; const char *name; } cases[] = {
+        {false, false, 1, "both constants false: the triangle is green"},
+        {true,  false, 2, "RNRasterizerDisabled moves the triangle off-screen: the clear stays blue"},
+        {false, true,  0, "RNEmulateAlphaToCoverage makes the fragment red"},
+    };
+    for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+        [cv setConstantValue:&cases[c].raster type:MTLDataTypeBool withName:@"RNRasterizerDisabled"];
+        [cv setConstantValue:&cases[c].alpha type:MTLDataTypeBool withName:@"RNEmulateAlphaToCoverage"];
+        e = nil;
+        id<MTLFunction> vf = [vlib newFunctionWithName:@"main0" constantValues:cv error:&e];
+        id<MTLFunction> ff = vf ? [flib newFunctionWithName:@"main0" constantValues:cv error:&e] : nil;
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = vf;
+        pd.fragmentFunction = ff;
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> rps = (vf && ff) ? [d newRenderPipelineStateWithDescriptor:pd error:&e] : nil;
+        printf("case %u %s: functions %p/%p, pipeline %p, error: %s\n", c, cases[c].name,
+               (__bridge void *)vf, (__bridge void *)ff, (__bridge void *)rps, e ? e.localizedDescription.UTF8String : "none");
+        if (!rps) { printf("  FAIL: %s\n", cases[c].name); fails++; continue; }
+        id<MTLTexture> target = [d newTextureWithDescriptor:td];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = target;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 1, 1);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        if (!enc) { printf("  FAIL: %s (no encoder)\n", cases[c].name); fails++; continue; }
+        [enc setRenderPipelineState:rps];
+        [enc setVertexBytes:pos length:sizeof(pos) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        uint8_t px[16 * 16 * 4];
+        [target getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0];
+        const uint8_t *a = px + (8 * 16 + 8) * 4;
+        const int got = a[0] > 180 && a[1] < 70 && a[2] < 70 ? 0 : a[1] > 180 && a[0] < 70 && a[2] < 70 ? 1 : a[2] > 180 && a[0] < 70 && a[1] < 70 ? 2 : -1;
+        printf("  pixel %u %u %u %u (want channel %d), status %ld: %s\n", a[0], a[1], a[2], a[3], cases[c].want, (long)cb.status,
+               got == cases[c].want && cb.status == MTLCommandBufferStatusCompleted ? "PASS" : "FAIL");
+        if (got != cases[c].want || cb.status != MTLCommandBufferStatusCompleted) fails++;
+    }
+    printf("function constant checks: %s\n", fails ? "FAIL" : "PASS");
+    return fails;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         struct sigaction sa = {0};
@@ -842,13 +923,17 @@ int main(int argc, char **argv) {
                 id<MTLDevice> device = r;
                 BOOL valid = [device supportsTextureSampleCount:1] && ![device supportsTextureSampleCount:0] &&
                     ![device supportsTextureSampleCount:3] && ![device supportsTextureSampleCount:128];
-                const char *unsupported[] = {"supportsSharedTextureHandles", "supportsCountingOcclusionQuery"};
+                const char *unsupported[] = {"supportsSharedTextureHandles"};
                 for (unsigned i = 0; i < sizeof(unsupported) / sizeof(unsupported[0]); i++) {
                     const SEL selector = sel_registerName(unsupported[i]);
                     const BOOL correct = [device respondsToSelector:selector] && !((BOOL (*)(id, SEL))objc_msgSend)(device, selector);
                     printf("%s reports unavailable: %s\n", unsupported[i], correct ? "PASS" : "FAIL");
                     valid = valid && correct;
                 }
+                const SEL occlusion = sel_registerName("supportsCountingOcclusionQuery");
+                const BOOL counting = [device respondsToSelector:occlusion] && ((BOOL (*)(id, SEL))objc_msgSend)(device, occlusion);
+                printf("supportsCountingOcclusionQuery reports available: %s\n", counting ? "PASS" : "FAIL");
+                valid = valid && counting;
                 printf("texture capability checks: %s\n", valid ? "PASS" : "FAIL");
                 return !valid;
             }
@@ -1645,6 +1730,7 @@ int main(int argc, char **argv) {
                 printf("function constants through Metal on RADV: %s\n", fails ? "FAILED" : "all checks passed");
                 return fails ? 1 : 0;
             }
+            if (getenv("RN_FC_UNDECLARED_TEST")) return fcUndeclaredTest(r);
             if (getenv("RN_EVENT_TEST")) {
                 // Shared events: the value and a listener, a command buffer that signals and one that waits (committed on another thread, released by the main thread), and a second process
                 // that opens the event from its archived handle (this program run again with RN_EVENT_CHILD) and changes its value.

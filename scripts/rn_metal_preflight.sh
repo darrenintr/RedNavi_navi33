@@ -41,6 +41,7 @@ run vulkan-norecycle env RN_VK_SURFACE_RECYCLE=0 "$OUT/rn_mtl_selftest" "$RN_VK_
 run compute env RN_COMPUTE_TEST=1 "$HARNESS" "$BUNDLE"
 run blit env RN_BLIT_TEST=1 "$HARNESS" "$BUNDLE"
 run events env RN_EVENT_TEST=1 "$HARNESS" "$BUNDLE"
+run function-constants env RN_FC_UNDECLARED_TEST=1 "$HARNESS" "$BUNDLE"
 run gpu-fences env RN_FENCE_TEST=1 "$HARNESS" "$BUNDLE"
 run external-buffer env RN_NOCOPY_TEST=1 "$HARNESS" "$BUNDLE"
 run texture-formats env RN_FORMAT_TEST=1 "$HARNESS" "$BUNDLE"

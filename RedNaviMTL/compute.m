@@ -297,6 +297,7 @@ typedef struct {
     BOOL gpuSharedSurface;
     BOOL clientTextureSample;
     size_t iosurfaceImportMaxBytes;
+    size_t gpuWritebackMinBytes;
     NSUInteger maxDraws;
     const char *dumpPasses;
 } RNEnvFlags;
@@ -314,6 +315,8 @@ static const RNEnvFlags *rn_env_flags(void) {
         flags.surfaceDamage = !v || strcmp(v, "0") != 0;
         v = getenv("RN_MTL_GPU_WRITEBACK");
         flags.gpuWriteback = !v || strcmp(v, "0") != 0;
+        v = getenv("RN_MTL_GPU_WRITEBACK_MIN_BYTES");
+        flags.gpuWritebackMinBytes = (v && *v) ? (size_t)strtoul(v, NULL, 10) : (256u << 10);
         v = getenv("RN_MTL_SURFACE_LOCK_CACHE");
         flags.surfaceLockCache = !v || strcmp(v, "0") != 0;
         v = getenv("RN_MTL_GPU_BLITS");
@@ -1052,6 +1055,13 @@ static BOOL rn_pixel_format_supports_host_import(MTLPixelFormat pf) {
         f == RN_VK_DEPTH24_STENCIL8 || f == RN_VK_X24_STENCIL8) return NO;
     const unsigned texel = rn_vk_format_texel_bytes(f);
     return texel == 1 || texel == 2 || texel == 4 || texel == 8 || texel == 16;
+}
+static BOOL rn_surface_uses_gpu_writeback(const RedNaviMTLTexture *t, const RNEnvFlags *env) {
+    return env && env->gpuWriteback && !env->dumpPasses && t && t->surf && !t->displayScan &&
+        t->surfAllocSize >= env->gpuWritebackMinBytes &&
+        rn_pixel_format_supports_host_import(t->pf) &&
+        !rn_surface_requires_pixel_check((uint32_t)t->w, (uint32_t)t->h) &&
+        !rn_vk_image_host_writeback_refused(t->img);
 }
 - (BOOL)prepareHostImport:(rn_vk *)vk writable:(BOOL)writable buffer:(rn_vk_buffer **)outBuf pitch:(size_t *)outPitch offset:(size_t *)outOffset bytes:(size_t *)outBytes {
     if (!vk || !surf || !img || (writable ? rn_vk_image_host_writeback_refused(img) : rn_vk_image_host_import_refused(img)) ||
@@ -5003,11 +5013,8 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
                         preparedGpuOnly = rn_vk_image_prepare_gpu_target(vk, texture->img) != 0;
                 }
             }
-            if (!preparedGpuOnly && gpuWriteback && !rn_env_flags()->dumpPasses && !texture->displayScan &&
-                rn_pixel_format_supports_host_import(texture->pf) &&
-                ![nonRenderWrites containsObject:texture] && ![cpuReads containsObject:texture] &&
-                !rn_surface_requires_pixel_check((uint32_t)texture->w, (uint32_t)texture->h) &&
-                !rn_vk_image_host_writeback_refused(texture->img)) {
+            if (!preparedGpuOnly && rn_surface_uses_gpu_writeback(texture, rn_env_flags()) &&
+                ![nonRenderWrites containsObject:texture] && ![cpuReads containsObject:texture]) {
                 preparedGpuOnly = rn_vk_image_prepare_gpu_target(vk, texture->img) != 0;
             }
             if (!preparedGpuOnly && !rn_vk_image_prepare_target(vk, texture->img)) { ok = NO; break; }
@@ -6055,8 +6062,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
         NSMutableArray<RedNaviMTLTexture *> *lockedList = nil;
         uint64_t started = 0;
         for (RedNaviMTLTexture *target in surfWritten) {
-            if (!target->surf || target->displayScan ||
-                rn_surface_requires_pixel_check((uint32_t)target->w, (uint32_t)target->h) ||
+            if (!rn_surface_uses_gpu_writeback(target, env) ||
                 [sharedExported containsObject:target] || [scanoutSourceSkipped containsObject:target] ||
                 [disallowSharedExport containsObject:target] ||
                 !rn_vk_render_batch_writes_image(batch, target->img)) continue;
@@ -6071,8 +6077,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                 for (RedNaviMTLTexture *prev in lockedList)
                     if (prev->surfId == target->surfId) { alias = YES; break; }
             }
-            if (alias || !rn_pixel_format_supports_host_import(target->pf) ||
-                rn_vk_image_host_writeback_refused(target->img)) continue;
+            if (alias) continue;
             // Lock the IOSurface before querying IOSurfaceGetBaseAddress so the backing pointer is stable.
             if (IOSurfaceLock(target->surf, 0, NULL) != kIOReturnSuccess) continue;
             rn_vk_buffer *dest = NULL;

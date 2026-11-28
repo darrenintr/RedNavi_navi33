@@ -52,6 +52,7 @@ typedef int (*rn_bridge_scanout_fn)(uint32_t, uint32_t *, uint32_t *, uint32_t *
 #define RN_VK_UPLOAD_CACHE_COUNT 64
 #define RN_VK_UPLOAD_CACHE_LIMIT 4096
 #define RN_VK_FENCE_CACHE_COUNT 8
+#define RN_VK_RENDER_POOL_DEPTH (RN_VK_FRAME_SLOTS + 1)
 #define RN_VK_BUF_SLAB_BYTES (4u << 20)
 #define RN_VK_BUF_SLAB_MAX (512u << 10)
 #define RN_VK_IMG_SLAB_BYTES (16u << 20)
@@ -171,7 +172,7 @@ struct rn_vk {
     float timestampPeriod;
     int profileRenderBatch;
     pthread_mutex_t renderPoolLock;
-    rn_descriptor_pool renderPoolCache[RN_VK_RENDER_BATCH_LIMIT];
+    rn_descriptor_pool renderPoolCache[RN_VK_RENDER_BATCH_LIMIT][RN_VK_RENDER_POOL_DEPTH];
     VkFence fenceCache[RN_VK_FENCE_CACHE_COUNT];
     unsigned fenceCacheCount;
     rn_vk_buffer *uploadCache[RN_VK_UPLOAD_CACHE_COUNT];
@@ -297,9 +298,14 @@ static void configure_vk_env(void) {
     const int isTest = prog && strstr(prog, "test") != NULL;
     // WindowServer keeps its working set of surface images in this cache between frames; these are the limits of the build that ran the desktop without allocation stalls.
     vk_image_cache_stage_limit = isTest ? RN_VK_IMAGE_CACHE_STAGE_BYTES
-        : (isWs ? (192u << 20) : (16u << 20));
+        : (isWs ? (192u << 20) : (32u << 20));
     vk_image_cache_bytes_limit = isTest ? RN_VK_IMAGE_CACHE_BYTES
-        : (isWs ? (384u << 20) : (128u << 20));
+        : (isWs ? (384u << 20) : (256u << 20));
+    const char *cacheMb = getenv("RN_VK_IMAGE_CACHE_MB");
+    if (cacheMb && *cacheMb) {
+        unsigned long mb = strtoul(cacheMb, NULL, 10);
+        if (mb <= 1024) vk_image_cache_bytes_limit = (size_t)mb << 20;
+    }
     const char *stageMb = getenv("RN_VK_IMAGE_CACHE_STAGE_MB");
     if (stageMb && *stageMb) {
         unsigned long mb = strtoul(stageMb, NULL, 10);
@@ -1491,7 +1497,9 @@ void rn_vk_close(rn_vk *vk) {
     drain_retired(vk);
     stage_pool_purge(vk);
     for (unsigned i = 0; i < RN_VK_RENDER_BATCH_LIMIT; i++)
-        if (vk->renderPoolCache[i].handle) vk->DestroyDescriptorPool(vk->dev, vk->renderPoolCache[i].handle, NULL);
+        for (unsigned j = 0; j < RN_VK_RENDER_POOL_DEPTH; j++)
+            if (vk->renderPoolCache[i][j].handle)
+                vk->DestroyDescriptorPool(vk->dev, vk->renderPoolCache[i][j].handle, NULL);
     for (unsigned i = 0; i < vk->fenceCacheCount; i++)
         if (vk->fenceCache[i]) vk->DestroyFence(vk->dev, vk->fenceCache[i], NULL);
     vk->fenceCacheCount = 0;
@@ -1520,6 +1528,37 @@ void rn_vk_close(rn_vk *vk) {
     free(vk);
 }
 
+#ifdef __APPLE__
+static _Thread_local int rn_in_reclaim_queue;
+#endif
+
+static int reclaim_drain(rn_vk *vk) {
+#ifdef __APPLE__
+    if (vk && vk->reclaimQueue && !vk->closing && !rn_in_reclaim_queue) {
+        dispatch_sync(vk->reclaimQueue, ^{});
+        return 1;
+    }
+#else
+    (void)vk;
+#endif
+    return 0;
+}
+
+static void descriptor_pool_destroy_async(rn_vk *vk, VkDescriptorPool handle) {
+    if (!handle || !vk || vk->quarantined) return;
+#ifdef __APPLE__
+    if (vk->reclaimQueue && !vk->closing && !vk->deviceFailed && !rn_in_reclaim_queue) {
+        dispatch_async(vk->reclaimQueue, ^{
+            rn_in_reclaim_queue = 1;
+            if (!vk->quarantined) vk->DestroyDescriptorPool(vk->dev, handle, NULL);
+            rn_in_reclaim_queue = 0;
+        });
+        return;
+    }
+#endif
+    vk->DestroyDescriptorPool(vk->dev, handle, NULL);
+}
+
 static uint32_t descriptor_capacity(uint32_t needed) {
     if (!needed) return 0;
     uint32_t capacity = 32;
@@ -1528,21 +1567,36 @@ static uint32_t descriptor_capacity(uint32_t needed) {
 }
 
 // Descriptor pools allocate and map GPU memory through IOKit on this backend.
-// Reuse an idle pool instead of creating/destroying that mapping for every pass.
+// Reuse idle pools across RN_VK_FRAME_SLOTS concurrent frames instead of creating/destroying mappings per pass.
 static int render_pool_acquire(rn_vk *vk, unsigned slot, uint32_t sets, const uint32_t counts[8], rn_descriptor_pool *out) {
     pthread_once(&vk_env_once, configure_vk_env);
     const int cache = !vk_disable_descriptor_cache;
-    if (cache) {
+    memset(out, 0, sizeof(*out));
+    if (cache && slot < RN_VK_RENDER_BATCH_LIMIT) {
         pthread_mutex_lock(&vk->renderPoolLock);
-        *out = vk->renderPoolCache[slot];
-        vk->renderPoolCache[slot] = (rn_descriptor_pool){0};
+        int fitIdx = -1, anyIdx = -1, lastIdx = -1;
+        for (int j = 0; j < (int)RN_VK_RENDER_POOL_DEPTH; j++) {
+            const rn_descriptor_pool *p = &vk->renderPoolCache[slot][j];
+            if (!p->handle) continue;
+            lastIdx = j;
+            if (anyIdx < 0) anyIdx = j;
+            if (fitIdx < 0 && p->sets >= sets) {
+                int fits = 1;
+                for (unsigned k = 0; k < 8; k++) fits &= p->counts[k] >= counts[k];
+                if (fits) fitIdx = j;
+            }
+        }
+        const int pick = fitIdx >= 0 ? fitIdx : anyIdx;
+        if (pick >= 0) {
+            *out = vk->renderPoolCache[slot][pick];
+            if (pick != lastIdx) vk->renderPoolCache[slot][pick] = vk->renderPoolCache[slot][lastIdx];
+            vk->renderPoolCache[slot][lastIdx] = (rn_descriptor_pool){0};
+        }
         pthread_mutex_unlock(&vk->renderPoolLock);
-    } else memset(out, 0, sizeof(*out));
-    int fits = out->handle && out->sets >= sets;
-    for (unsigned i = 0; i < 8; i++) fits &= out->counts[i] >= counts[i];
-    if (fits) return 1;
+        if (fitIdx >= 0) return 1;
+    }
     const rn_descriptor_pool previous = *out;
-    if (out->handle) vk->DestroyDescriptorPool(vk->dev, out->handle, NULL);
+    descriptor_pool_destroy_async(vk, out->handle);
     memset(out, 0, sizeof(*out));
     out->sets = descriptor_capacity(sets);
     if (out->sets < previous.sets) out->sets = previous.sets;
@@ -1568,16 +1622,19 @@ static void render_pool_release(rn_vk *vk, unsigned slot, rn_descriptor_pool *po
     // Only a successful fence wait permits reset/reuse. A failed pass keeps the
     // old destruction path; it must never put a possibly live pool in the cache.
     pthread_once(&vk_env_once, configure_vk_env);
-    if (completed && !vk_disable_descriptor_cache &&
+    if (completed && !vk_disable_descriptor_cache && slot < RN_VK_RENDER_BATCH_LIMIT &&
         vk->ResetDescriptorPool(vk->dev, pool->handle, 0) == VK_SUCCESS) {
         pthread_mutex_lock(&vk->renderPoolLock);
-        if (!vk->renderPoolCache[slot].handle) {
-            vk->renderPoolCache[slot] = *pool;
-            pool->handle = VK_NULL_HANDLE;
+        for (unsigned j = 0; j < RN_VK_RENDER_POOL_DEPTH; j++) {
+            if (!vk->renderPoolCache[slot][j].handle) {
+                vk->renderPoolCache[slot][j] = *pool;
+                pool->handle = VK_NULL_HANDLE;
+                break;
+            }
         }
         pthread_mutex_unlock(&vk->renderPoolLock);
     }
-    if (pool->handle) vk->DestroyDescriptorPool(vk->dev, pool->handle, NULL);
+    if (pool->handle) descriptor_pool_destroy_async(vk, pool->handle);
     pool->handle = VK_NULL_HANDLE;
 }
 
@@ -1787,6 +1844,8 @@ static void slab_destroy_now(rn_vk *vk, rn_vk_slab *slab) {
 
 static void buffer_destroy_now(rn_vk *vk, rn_vk_buffer *b);
 static void image_destroy_now(rn_vk *vk, rn_vk_image *im);
+static int buffer_try_cache(rn_vk_buffer *b);
+static int stage_pool_put(rn_vk *vk, rn_vk_buffer *stage);
 
 static int retire_try_defer(rn_vk *vk, rn_vk_buffer *buffer, rn_vk_image *image, rn_vk_slab *slab) {
     if (!vk || !vk->retireInit) return 0;
@@ -1810,6 +1869,19 @@ static int retire_try_defer(rn_vk *vk, rn_vk_buffer *buffer, rn_vk_image *image,
     }
     pthread_mutex_unlock(&vk->retireLock);
     return 1;
+}
+
+static void destroy_retired_list(rn_vk *vk, rn_vk_retired *ready) {
+    while (ready) {
+        rn_vk_retired *next = ready->next;
+        if (!vk->quarantined) {
+            if (ready->buffer) buffer_destroy_now(vk, ready->buffer);
+            if (ready->image) image_destroy_now(vk, ready->image);
+            if (ready->slab) slab_destroy_now(vk, ready->slab);
+        }
+        free(ready);
+        ready = next;
+    }
 }
 
 static void drain_retired(rn_vk *vk) {
@@ -1836,16 +1908,37 @@ static void drain_retired(rn_vk *vk) {
         }
     }
     pthread_mutex_unlock(&vk->retireLock);
-    while (ready) {
-        rn_vk_retired *next = ready->next;
-        if (!vk->quarantined) {
-            if (ready->buffer) buffer_destroy_now(vk, ready->buffer);
-            if (ready->image) image_destroy_now(vk, ready->image);
-            if (ready->slab) slab_destroy_now(vk, ready->slab);
+    if (!ready) return;
+#ifdef __APPLE__
+    if (vk->reclaimQueue && !vk->closing && !vk->deviceFailed && !vk->quarantined && !rn_in_reclaim_queue) {
+        rn_vk_retired *asyncHead = NULL, *asyncTail = NULL;
+        rn_vk_retired *cur = ready;
+        while (cur) {
+            rn_vk_retired *next = cur->next;
+            cur->next = NULL;
+            if (cur->buffer && buffer_try_cache(cur->buffer)) cur->buffer = NULL;
+            if (cur->image && !cur->image->base && cur->image->stage && stage_pool_put(vk, cur->image->stage))
+                cur->image->stage = NULL;
+            if (!cur->buffer && !cur->image && !cur->slab) {
+                free(cur);
+            } else {
+                if (asyncTail) asyncTail->next = cur;
+                else asyncHead = cur;
+                asyncTail = cur;
+            }
+            cur = next;
         }
-        free(ready);
-        ready = next;
+        if (asyncHead) {
+            dispatch_async(vk->reclaimQueue, ^{
+                rn_in_reclaim_queue = 1;
+                destroy_retired_list(vk, asyncHead);
+                rn_in_reclaim_queue = 0;
+            });
+        }
+        return;
     }
+#endif
+    destroy_retired_list(vk, ready);
 }
 
 static void slab_free(rn_vk *vk, rn_vk_slab *slab, rn_heap_region *region) {
@@ -1939,7 +2032,10 @@ rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes) {
         return b;
     }
     uint32_t mt = 0;
-    if (allocate_host_memory(vk, "buffer", mr.size, mr.memoryTypeBits, &mt, &b->mem) != VK_SUCCESS) goto fail;
+    if (allocate_host_memory(vk, "buffer", mr.size, mr.memoryTypeBits, &mt, &b->mem) != VK_SUCCESS) {
+        if (!reclaim_drain(vk) || allocate_host_memory(vk, "buffer", mr.size, mr.memoryTypeBits, &mt, &b->mem) != VK_SUCCESS)
+            goto fail;
+    }
     if (vk->BindBufferMemory(vk->dev, b->buf, b->mem, 0) != VK_SUCCESS) goto fail;
     if (map_memory(vk, "buffer", b->mem, mr.size, &b->map) != VK_SUCCESS) goto fail;
     return b;
@@ -2121,16 +2217,20 @@ fail:
 uint64_t rn_vk_buffer_heap_offset(const rn_vk_buffer *buffer) { return buffer->region.offset; }
 int rn_vk_buffer_make_aliasable(rn_vk_buffer *buffer) { return buffer->heap && heap_give(buffer->heap, &buffer->region); }
 
+static int buffer_try_cache(rn_vk_buffer *b) {
+    if (!b || !b->map || b->externalHost || b->deviceLocal || !b->buf || !b->mem || b->size > RN_BUF_CACHE_MAX_BYTES)
+        return 0;
+    int kept = 0;
+    pthread_mutex_lock(&g_buf_cache_lock);
+    if (g_buf_cache_n < RN_BUF_CACHE_SLOTS) { g_buf_cache[g_buf_cache_n++] = b; kept = 1; }
+    pthread_mutex_unlock(&g_buf_cache_lock);
+    __atomic_fetch_add(&rn_vk_bufstat[kept ? 3 : 4], 1, __ATOMIC_RELAXED);
+    return kept;
+}
+
 static void buffer_destroy_now(rn_vk *vk, rn_vk_buffer *b) {
     if (!b || vk->quarantined) return;
-    if (b->map && !b->externalHost && !b->deviceLocal && b->buf && b->mem && b->size <= RN_BUF_CACHE_MAX_BYTES) {
-        int kept = 0;
-        pthread_mutex_lock(&g_buf_cache_lock);
-        if (g_buf_cache_n < RN_BUF_CACHE_SLOTS) { g_buf_cache[g_buf_cache_n++] = b; kept = 1; }
-        pthread_mutex_unlock(&g_buf_cache_lock);
-        __atomic_fetch_add(&rn_vk_bufstat[kept ? 3 : 4], 1, __ATOMIC_RELAXED);
-        if (kept) return;
-    }
+    if (buffer_try_cache(b)) return;
     if (b->buf) vk->DestroyBuffer(vk->dev, b->buf, NULL);
     if (b->heap) heap_give(b->heap, &b->region);
     if (b->slab) slab_free(vk, b->slab, &b->slabRegion);
@@ -2150,8 +2250,12 @@ static void buffer_destroy_async(rn_vk *vk, rn_vk_buffer *b) {
     if (!b || vk->quarantined) return;
     if (retire_try_defer(vk, b, NULL, NULL)) return;
 #ifdef __APPLE__
-    if (vk->reclaimQueue && !vk->closing && !vk->deviceFailed) {
-        dispatch_async(vk->reclaimQueue, ^{ buffer_destroy_now(vk, b); });
+    if (vk->reclaimQueue && !vk->closing && !vk->deviceFailed && !rn_in_reclaim_queue) {
+        dispatch_async(vk->reclaimQueue, ^{
+            rn_in_reclaim_queue = 1;
+            buffer_destroy_now(vk, b);
+            rn_in_reclaim_queue = 0;
+        });
         return;
     }
 #endif
@@ -2723,9 +2827,13 @@ static void image_destroy_async(rn_vk *vk, rn_vk_image *im) {
     if (!im || vk->quarantined) return;
     if (retire_try_defer(vk, NULL, im, NULL)) return;
 #ifdef __APPLE__
-    if (vk->reclaimQueue && !vk->closing && !vk->deviceFailed) {
+    if (vk->reclaimQueue && !vk->closing && !vk->deviceFailed && !rn_in_reclaim_queue) {
         if (!im->base && im->stage && stage_pool_put(vk, im->stage)) im->stage = NULL;
-        dispatch_async(vk->reclaimQueue, ^{ image_destroy_now(vk, im); });
+        dispatch_async(vk->reclaimQueue, ^{
+            rn_in_reclaim_queue = 1;
+            image_destroy_now(vk, im);
+            rn_in_reclaim_queue = 0;
+        });
         return;
     }
 #endif
@@ -2744,7 +2852,8 @@ static int image_cache_purge(rn_vk *vk) {
     for (unsigned i = 0; i < RN_VK_IMAGE_CACHE_COUNT; i++) if (idle[i]) image_destroy(vk, idle[i]);
     const int had_stages = stage_pool_purge(vk);
     const int purged_slabs = slab_purge_empty(vk);
-    return had_images || had_stages || purged_slabs;
+    const int drained = reclaim_drain(vk);
+    return had_images || had_stages || purged_slabs || drained;
 }
 
 static uint32_t mip_size(uint32_t size, uint32_t level) {
@@ -3155,9 +3264,9 @@ static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint3
         pthread_mutex_unlock(&vk->renderPoolLock);
     }
     if (recycled) {
-        rn_vk_buffer_destroy(vk, recycled->hostImport);
-        rn_vk_buffer_destroy(vk, recycled->hostWriteback);
-        rn_vk_buffer_destroy(vk, recycled->sharedVram);
+        buffer_destroy_async(vk, recycled->hostImport);
+        buffer_destroy_async(vk, recycled->hostWriteback);
+        buffer_destroy_async(vk, recycled->sharedVram);
         recycled->hostImport = NULL;
         recycled->hostImportAddress = NULL;
         recycled->hostImportBytes = 0;
@@ -3524,12 +3633,8 @@ rn_vk_buffer *rn_vk_image_host_import(rn_vk *vk, rn_vk_image *img, void *address
     }
     if (!root->hostImport) {
         root->hostImport = rn_vk_import_read_only_host(vk, address, bytes);
-#ifdef __APPLE__
-        if (!root->hostImport && vk->reclaimQueue && !vk->closing) {
-            dispatch_sync(vk->reclaimQueue, ^{});
+        if (!root->hostImport && reclaim_drain(vk))
             root->hostImport = rn_vk_import_read_only_host(vk, address, bytes);
-        }
-#endif
         root->hostImportAddress = address;
         root->hostImportBytes = bytes;
         root->hostImportRefused = root->hostImport == NULL;
@@ -3551,12 +3656,8 @@ rn_vk_buffer *rn_vk_image_host_writeback(rn_vk *vk, rn_vk_image *img, void *addr
     }
     if (!root->hostWriteback) {
         root->hostWriteback = rn_vk_import_writeback_host(vk, address, bytes);
-#ifdef __APPLE__
-        if (!root->hostWriteback && vk->reclaimQueue && !vk->closing) {
-            dispatch_sync(vk->reclaimQueue, ^{});
+        if (!root->hostWriteback && reclaim_drain(vk))
             root->hostWriteback = rn_vk_import_writeback_host(vk, address, bytes);
-        }
-#endif
         root->hostWritebackAddress = address;
         root->hostWritebackBytes = bytes;
         root->hostWritebackRefused = root->hostWriteback == NULL;
