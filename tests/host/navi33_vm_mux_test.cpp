@@ -6,6 +6,7 @@
 #include <stdio.h>
 
 #include "navi33_vm.h"
+#include "navi33_vram_ledger.h"
 
 namespace {
 
@@ -194,6 +195,38 @@ static void test_vm_pool_reserve_and_vm_mapped(void) {
     assert(mapped.get(kMaxVms + 1) == 0);
 }
 
+static void test_vm_pool_direct_offset(void) {
+    constexpr uint64_t kPoolBase = 0x0edfe000ull;
+    uint64_t rel = 999;
+
+    assert(poolDirectOffset(kPoolBase, kPoolBase, 8, &rel) && rel == 0);
+    assert(poolDirectOffset(kPoolBase, kPoolBase + kPoolBytes - 8, 8, &rel) && rel == kPoolBytes - 8);
+    assert(poolDirectOffset(kPoolBase, kPoolBase + kPoolBytes - kPage, kPage, &rel) && rel == kPoolBytes - kPage);
+
+    // Unaligned, underflow, overflow, wraparound, and invalid sizes are rejected.
+    assert(!poolDirectOffset(kPoolBase, kPoolBase + 4, 8, &rel));
+    assert(!poolDirectOffset(kPoolBase, kPoolBase + kPage / 2, kPage, &rel));
+    assert(!poolDirectOffset(kPoolBase, kPoolBase - 8, 8, &rel));
+    assert(!poolDirectOffset(kPoolBase, kPoolBase + kPoolBytes, 8, &rel));
+    assert(!poolDirectOffset(kPoolBase, kPoolBase + kPoolBytes - 4, 8, &rel));
+    assert(!poolDirectOffset(kPoolBase, UINT64_MAX - 7, 8, &rel));
+    assert(!poolDirectOffset(kPoolBase, kPoolBase, 0, &rel));
+    assert(!poolDirectOffset(kPoolBase, kPoolBase, 12, &rel));
+    assert(!poolDirectOffset(kPoolBase, kPoolBase, kPoolBytes * 2, &rel));
+}
+
+static void test_gart_pt_byte_offset(void) {
+    using namespace rn_navi33::vram_ledger;
+    uint64_t off = 999;
+    constexpr uint32_t kNumPtes = static_cast<uint32_t>(kPageTableBytes / 8ull);
+
+    assert(gartPtByteOffset(0, &off) && off == 0);
+    assert(gartPtByteOffset(kNumPtes - 1, &off) && off == kPageTableBytes - 8ull);
+    assert(gartPtByteOffset(1, nullptr));
+    assert(!gartPtByteOffset(kNumPtes, &off));
+    assert(!gartPtByteOffset(UINT32_MAX, &off));
+}
+
 } // namespace
 
 int main(void) {
@@ -202,6 +235,8 @@ int main(void) {
     test_busy_skips_and_all_busy();
     test_taint_exclusion();
     test_vm_pool_reserve_and_vm_mapped();
-    printf("navi33_vm_mux_test: PASS (64 slots / 7 HW VMIDs, LRU, busy wait, taint, reserve)\n");
+    test_vm_pool_direct_offset();
+    test_gart_pt_byte_offset();
+    printf("navi33_vm_mux_test: PASS (64 slots / 7 HW VMIDs, LRU, busy wait, taint, reserve, direct_pt)\n");
     return 0;
 }

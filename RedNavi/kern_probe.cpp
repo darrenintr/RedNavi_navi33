@@ -927,6 +927,13 @@ class RedNaviProbe : public IOService {
     // the hub and never gives it back (0.0.59).
     rn_navi33::vm::VmidMux navi33VmMux;          // 64 virtual VM slots multiplexed onto 7 HW VMIDs
     uint64_t navi33VmPool {0};                   // the base of the pool of table pages, in VRAM
+    IOMemoryDescriptor *navi33VmPoolMd {nullptr};
+    IOMemoryMap *navi33VmPoolMap {nullptr};
+    volatile uint8_t *navi33VmPoolPtr {nullptr}; // BAR0 WC kernel mapping of [navi33VmPool, navi33VmPool + kPoolBytes)
+    IOMemoryDescriptor *navi33GartPtMd {nullptr};
+    IOMemoryMap *navi33GartPtMap {nullptr};
+    volatile uint64_t *navi33GartPtPtr {nullptr}; // BAR0 WC kernel mapping of [navi33VramPtOffset, +kPageTableBytes)
+    bool navi33VmDirectPt {true};                // rednavi_navi33_vm_direct_pt=0 falls back to MM_INDEX/MM_DATA
     uint64_t navi33CpuVisible {0};               // the window the CPU reaches, in VRAM
     rn_navi33::vm::VmPool navi33VmPoolPages;     // the pool of the table pages, shared by the virtual VMs
     bool navi33VmEnabled {false};                // the boot-arg rednavi_navi33_vm=1
@@ -1023,6 +1030,10 @@ class RedNaviProbe : public IOService {
     // The entries of a range of pages in the tree of a VM slot go away, and if bound, the TLBs forget them. The caller holds boLock.
     void navi33VmClearEntries(uint32_t slot, uint64_t vaPage, uint32_t pages, bool retireEmptyLeaves = false);
     bool navi33VmInvalidate(uint32_t hwVmid, uint64_t rootOff);   // forgets what the TLBs held when hwVmid > 0; false when the firmware did not take the request
+    uint64_t navi33VmRead64(uint64_t off);
+    void navi33VmWrite64(uint64_t off, uint64_t val);
+    void navi33VmZeroPage(uint64_t off);
+    void navi33VmFlushWrites();
     uint64_t navi33VmPageAlloc(uint32_t slot, uint32_t *pageIndex = nullptr, uint32_t reservePages = 0);    // a zeroed page of the pool of a VM slot, 0 when the pool is empty
     bool navi33VmRetireTables(uint32_t slot, uint32_t hwVmid, uint32_t &freed, uint32_t &held);
     bool navi33VmPtb(uint32_t slot, uint64_t vaPage, bool create, uint64_t *ptbOff, uint64_t *parentSlot = nullptr, uint32_t reservePages = 0);
@@ -1056,6 +1067,8 @@ class RedNaviProbe : public IOService {
     void releaseAllSharedSurfaces();
     rn_navi33::shared_surface::Table sharedSurfaces {};
     int createNavi33HostBo(uint32_t size);         // a buffer of a connection, wired into the Navi 33 GART window
+    void navi33GartWritePte(uint32_t page, uint64_t pte);
+    void navi33GartFlushWrites();
     u32 navi33RunMarker(uint64_t gpu_va, void *cpu);   // the diagnostic dispatch into a buffer the caller names
     void publishNavi33QueueStall(uint32_t seq);        // the counters of the queues that stopped making progress, as a property
     void destroyBoLocked(int idx);
@@ -6151,7 +6164,12 @@ void RedNaviProbe::destroyBoLocked(int idx) {
         const uint64_t base = bos[idx].navi33 ? navi33Gmc.gart_start : 0x2000000000ull;
         const struct rn_gmc *gmc = bos[idx].navi33 ? &navi33Gmc : &gmcLive;
         const uint32_t firstPage = static_cast<uint32_t>((bos[idx].gpuVa - base) / 4096);
-        for (uint32_t p = 0; p < bos[idx].size / 4096; p++) rn_gart_unmap_page(&gpu, gmc, firstPage + p);
+        if (bos[idx].navi33) {
+            for (uint32_t p = 0; p < bos[idx].size / 4096; p++) navi33GartWritePte(firstPage + p, 0);
+            navi33GartFlushWrites();
+        } else {
+            for (uint32_t p = 0; p < bos[idx].size / 4096; p++) rn_gart_unmap_page(&gpu, gmc, firstPage + p);
+        }
         const int flushRc = bos[idx].navi33
             ? (navi33NativeReady ? rn_navi33_gart_flush(&gpu) : -1)
             : rn_gart_flush(&gpu);
@@ -6313,17 +6331,51 @@ void RedNaviProbe::vmUnmap(int vmid, uint64_t vaPage, uint32_t pages, int boIdx)
 }
 // ---------------------------------------------------------------------------------------------------------------------------------------------- the VM of the Navi 33
 
+uint64_t RedNaviProbe::navi33VmRead64(uint64_t off) {
+    uint64_t rel = 0;
+    if (navi33VmPoolPtr && rn_navi33::vm::poolDirectOffset(navi33VmPool, off, sizeof(uint64_t), &rel))
+        return *reinterpret_cast<volatile uint64_t *>(navi33VmPoolPtr + rel);
+    return rnRd64(&gpu, off);
+}
+
+void RedNaviProbe::navi33VmWrite64(uint64_t off, uint64_t val) {
+    uint64_t rel = 0;
+    if (navi33VmPoolPtr && rn_navi33::vm::poolDirectOffset(navi33VmPool, off, sizeof(uint64_t), &rel)) {
+        *reinterpret_cast<volatile uint64_t *>(navi33VmPoolPtr + rel) = val;
+        return;
+    }
+    rn_vram_wr32(&gpu, off, lower_32_bits(val));
+    rn_vram_wr32(&gpu, off + 4, upper_32_bits(val));
+}
+
+void RedNaviProbe::navi33VmZeroPage(uint64_t off) {
+    uint64_t rel = 0;
+    if (navi33VmPoolPtr && rn_navi33::vm::poolDirectOffset(navi33VmPool, off, rn_navi33::vm::kPage, &rel)) {
+        volatile uint64_t *dst = reinterpret_cast<volatile uint64_t *>(navi33VmPoolPtr + rel);
+        for (uint32_t i = 0; i < rn_navi33::vm::kPage / sizeof(uint64_t); i++) dst[i] = 0;
+        __asm__ volatile("sfence" ::: "memory");
+        return;
+    }
+    for (uint32_t o = 0; o < 4096; o += 4) rn_vram_wr32(&gpu, off + o, 0);
+}
+
+void RedNaviProbe::navi33VmFlushWrites() {
+    if (!navi33VmPoolPtr) return;
+    __asm__ volatile("sfence" ::: "memory");
+    rn_hdp_flush(&gpu);
+}
+
 // A page of the pool of table pages of a VM slot, zeroed: the VRAM keeps its
-// contents over a warm reboot. The pages are written through the index and
-// data registers of the memory hub, the path the IP discovery table is read
-// through at every boot and the path the SDMA test writes through.
+// contents over a warm reboot. The pages are written directly through the BAR0
+// WC pool mapping when active (flushed via sfence + HDP before GPU use), or
+// through MM_INDEX/MM_DATA when disabled or unmapped.
 uint64_t RedNaviProbe::navi33VmPageAlloc(uint32_t slot, uint32_t *pageIndex, uint32_t reservePages) {
     if (slot < rn_navi33::vm::kFirstSlot || slot > rn_navi33::vm::kMaxVms) return 0;
     uint32_t page = 0;
     if (!navi33VmPoolPages.alloc(slot, &page, reservePages)) return 0;   // the pool is empty or reserved
     if (pageIndex) *pageIndex = page;
     const uint64_t off = navi33VmPool + static_cast<uint64_t>(page) * 4096ull;
-    for (uint32_t o = 0; o < 4096; o += 4) rn_vram_wr32(&gpu, off + o, 0);
+    navi33VmZeroPage(off);
     return off;
 }
 
@@ -6338,7 +6390,7 @@ bool RedNaviProbe::navi33VmPtb(uint32_t slot, uint64_t vaPage, bool create, uint
     if (!table) return false;
     for (int shift = 27; shift >= 9; shift -= 9) {
         const uint64_t slotOff = table + ((vaPage >> shift) & 0x1ff) * 8;
-        uint64_t entry = rnRd64(&gpu, slotOff);
+        uint64_t entry = navi33VmRead64(slotOff);
         if (!(entry & 1)) {
             if (!create) return false;
             uint32_t pageIndex = 0;
@@ -6348,8 +6400,8 @@ bool RedNaviProbe::navi33VmPtb(uint32_t slot, uint64_t vaPage, bool create, uint
                 return false;
             }
             entry = rn_navi33::vm::directoryEntry(next);
-            rn_vram_wr32(&gpu, slotOff, lower_32_bits(entry));
-            rn_vram_wr32(&gpu, slotOff + 4, upper_32_bits(entry));
+            navi33VmWrite64(slotOff, entry);
+            if (navi33VmPoolPtr) __asm__ volatile("sfence" ::: "memory");
             // The table is remembered: a mapping that fails gives it back
             // (checkpoint 0.0.100).
             navi33VmTaken[navi33VmTakenCount++] = {slotOff, pageIndex};
@@ -6390,6 +6442,7 @@ bool RedNaviProbe::navi33VmCreate(uint32_t *outSlot) {
         publishNavi33Vm();
         return false;
     }
+    navi33VmFlushWrites();
     navi33VmMux.setRoot(slot, root);
     navi33VmLastSlot = slot;
     navi33VmLastRoot = root;
@@ -6528,11 +6581,12 @@ bool RedNaviProbe::navi33VmMap(uint32_t slot, int boIdx, uint32_t boPage, uint64
             const uint32_t index = boPage + done + j;
             const uint64_t pte = vram ? rn_vram_pte(b.vramOff + static_cast<uint64_t>(index) * 4096ull)
                                       : rn_system_pte(b.bus[index], b.importReadOnly);
-            rn_vm_write_pte(&gpu, ptb, first + j, pte);
+            navi33VmWrite64(ptb + static_cast<uint64_t>(first + j) * 8ull, pte);
         }
         navi33VmPoolPages.addLeafEntries(static_cast<uint32_t>((ptb - navi33VmPool) / 4096ull), count);
         done += count;
     }
+    navi33VmFlushWrites();
     // If this virtual VM is currently bound to a hardware VMID, invalidate its
     // TLBs (unless opt-in rednavi_navi33_lazy_vm_inv=1 filled only new leaves).
     // When unbound (hwVmid == 0), no TLBs hold stale translations for it yet;
@@ -6583,10 +6637,11 @@ bool RedNaviProbe::navi33VmMapPrt(uint32_t slot, uint64_t vaPage, uint32_t pages
         if (!navi33VmPtb(slot, address, true, &ptb, nullptr, reservePages)) break;
         const uint32_t first = address & (leafEntries - 1);
         const uint32_t count = rn_navi33::vm::leafRun(first, pages - done);
-        for (uint32_t j = 0; j < count; j++) rn_vm_write_pte(&gpu, ptb, first + j, rn_prt_pte());
+        for (uint32_t j = 0; j < count; j++) navi33VmWrite64(ptb + static_cast<uint64_t>(first + j) * 8ull, rn_prt_pte());
         navi33VmPoolPages.addLeafEntries(static_cast<uint32_t>((ptb - navi33VmPool) / 4096ull), count);
         done += count;
     }
+    navi33VmFlushWrites();
     static struct rn_navi33_vm_invalidate_result inv;   // static: the kernel stack is 16 KB
     const uint32_t hwVmid = navi33VmMux.hwVmid(slot);
     const uint64_t root = navi33VmMux.root(slot);
@@ -6634,7 +6689,7 @@ void RedNaviProbe::navi33VmClearEntries(uint32_t slot, uint64_t vaPage, uint32_t
         const uint32_t count = rn_navi33::vm::leafRun(first, pages - done);
         uint64_t ptb = 0, parent = 0;
         if (navi33VmPtb(slot, address, false, &ptb, &parent)) {
-            for (uint32_t j = 0; j < count; j++) rn_vm_write_pte(&gpu, ptb, first + j, 0);
+            for (uint32_t j = 0; j < count; j++) navi33VmWrite64(ptb + static_cast<uint64_t>(first + j) * 8ull, 0);
             const uint32_t page = static_cast<uint32_t>((ptb - navi33VmPool) / 4096ull);
             if (navi33VmPoolPages.removeLeafEntries(page, count) && retireEmptyLeaves)
                 navi33VmTaken[navi33VmTakenCount++] = {parent, page};
@@ -6662,9 +6717,9 @@ bool RedNaviProbe::navi33VmInvalidate(uint32_t hwVmid, uint64_t rootOff) {
 bool RedNaviProbe::navi33VmRetireTables(uint32_t slot, uint32_t hwVmid, uint32_t &freed, uint32_t &held) {
     for (uint32_t i = navi33VmTakenCount; i > 0; i--) {
         const VmTableRef &t = navi33VmTaken[i - 1];
-        rn_vram_wr32(&gpu, t.parentSlot, 0);
-        rn_vram_wr32(&gpu, t.parentSlot + 4, 0);
+        navi33VmWrite64(t.parentSlot, 0);
     }
+    navi33VmFlushWrites();
     const bool acked = navi33VmInvalidate(hwVmid, navi33VmMux.root(slot));
     if (acked) {
         for (uint32_t i = 0; i < navi33VmTakenCount; i++) {
@@ -6691,7 +6746,8 @@ void RedNaviProbe::publishNavi33Vm() {
                              "pool_v5", "pool_v6", "pool_v7",
                              "lazy_vmid", "vm_active", "vm_peak", "vm_max",
                              "clients_active", "vmid_binds", "vmid_evictions",
-                             "vmid_waits", "vmid_busy_fails", "vmid_tainted"};
+                             "vmid_waits", "vmid_busy_fails", "vmid_tainted",
+                             "direct_pt", "direct_gart_pt"};
     const uint32_t curHwVmid = navi33VmMux.hwVmid(navi33VmLastSlot);
     const uint32_t v[] = {
         navi33VmEnabled ? 1u : 0u, navi33VmReady ? 1u : 0u,
@@ -6713,7 +6769,9 @@ void RedNaviProbe::publishNavi33Vm() {
         static_cast<uint32_t>(navi33VmMux.evictions()),
         static_cast<uint32_t>(navi33VmWaits),
         static_cast<uint32_t>(navi33VmBusyFails),
-        navi33VmMux.taintedMask()};
+        navi33VmMux.taintedMask(),
+        navi33VmPoolPtr ? 1u : 0u,
+        navi33GartPtPtr ? 1u : 0u};
     rnPublish(this, "navi33-vm", n, v, sizeof(v) / sizeof(v[0]));
     publishNavi33MmhubVm();
 }
@@ -7125,6 +7183,23 @@ void RedNaviProbe::releaseAllSharedSurfaces() {
     }
 }
 
+void RedNaviProbe::navi33GartWritePte(uint32_t page, uint64_t pte) {
+    if (navi33GartPtPtr && rn_navi33::vram_ledger::gartPtByteOffset(page, nullptr) &&
+        navi33Gmc.pt_vram_offset == navi33VramPtOffset) {
+        navi33GartPtPtr[page] = pte;
+        return;
+    }
+    const uint64_t slot = navi33Gmc.pt_vram_offset + static_cast<uint64_t>(page) * 8ull;
+    rn_vram_wr32(&gpu, slot, lower_32_bits(pte));
+    rn_vram_wr32(&gpu, slot + 4, upper_32_bits(pte));
+}
+
+void RedNaviProbe::navi33GartFlushWrites() {
+    if (!navi33GartPtPtr) return;
+    __asm__ volatile("sfence" ::: "memory");
+    rn_hdp_flush(&gpu);
+}
+
 int RedNaviProbe::createNavi33HostBo(uint32_t size) {
     RNLockGuard g(boLock);
     if (!navi33Card || !navi33NativeReady || !bos || size == 0 || size > kBoMaxBytes) return -1;
@@ -7185,12 +7260,21 @@ int RedNaviProbe::createNavi33HostBo(uint32_t size) {
         return -1;
     }
     const uint32_t firstPage = static_cast<uint32_t>(pageOff / 4096);
-    for (uint32_t p = 0; p < pages; p++) rn_gart_map_page(&gpu, &navi33Gmc, firstPage + p, bus[p]);
+    for (uint32_t p = 0; p < pages; p++) navi33GartWritePte(firstPage + p, rn_system_pte(bus[p]));
+    navi33GartFlushWrites();
     bool bad = false;
-    for (uint32_t p = 0; p < pages && !bad; p++)
-        if (rn_gart_read_pte(&gpu, &navi33Gmc, firstPage + p) != rn_system_pte(bus[p])) bad = true;
+    if (navi33GartPtPtr && navi33Gmc.pt_vram_offset == navi33VramPtOffset) {
+        if (rn_gart_read_pte(&gpu, &navi33Gmc, firstPage) != rn_system_pte(bus[0]) ||
+            (pages > 1 && rn_gart_read_pte(&gpu, &navi33Gmc, firstPage + pages - 1) != rn_system_pte(bus[pages - 1]))) {
+            bad = true;
+        }
+    } else {
+        for (uint32_t p = 0; p < pages && !bad; p++)
+            if (rn_gart_read_pte(&gpu, &navi33Gmc, firstPage + p) != rn_system_pte(bus[p])) bad = true;
+    }
     if (bad) {
-        for (uint32_t p = 0; p < pages; p++) rn_gart_unmap_page(&gpu, &navi33Gmc, firstPage + p);
+        for (uint32_t p = 0; p < pages; p++) navi33GartWritePte(firstPage + p, 0);
+        navi33GartFlushWrites();
         navi33GartPool.release(pageOff, size);
         IOFree(bus, sizeof(uint64_t) * pages);
         dma->complete(); dma->clearMemoryDescriptor(); dma->release();
@@ -9658,6 +9742,7 @@ bool RedNaviProbe::start(IOService *provider) {
     { uint32_t v = 1; if (PE_parse_boot_argn("rednavi_fast_wait", &v, sizeof(v))) fastWaitEnabled = (v != 0); }
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_vm_publish_maps", &v, sizeof(v))) vmPublishMaps = (v != 0); }
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_lazy_vm_inv", &v, sizeof(v))) navi33LazyVmInv = (v != 0); }
+    { uint32_t v = 1; if (PE_parse_boot_argn("rednavi_navi33_vm_direct_pt", &v, sizeof(v))) navi33VmDirectPt = (v != 0); }
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_host_import", &v, sizeof(v))) navi33HostImportEnabled = (v == 1); }
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_gpu_clock", &v, sizeof(v))) gpuClockEnabled = (v == 1); }
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_prt", &v, sizeof(v))) navi33PrtEnabled = (v == 1); }
@@ -14691,6 +14776,32 @@ bool RedNaviProbe::start(IOService *provider) {
                     } else if (!blocker) {
                         blocker = workspaceReady ? 3 : 4;
                     }
+                    if (navi33NativeReady && navi33VmDirectPt && navi33Aperture && !navi33GartPtMap &&
+                        navi33VramLedgerOwned && navi33VramPtOffset) {
+                        const uint64_t apertureLen = static_cast<uint64_t>(navi33Aperture->getLength());
+                        if (navi33VramPtOffset <= apertureLen &&
+                            rn_navi33::vram_ledger::kPageTableBytes <= apertureLen - navi33VramPtOffset) {
+                            navi33GartPtMd = IODeviceMemory::withSubRange(
+                                navi33Aperture, navi33VramPtOffset, rn_navi33::vram_ledger::kPageTableBytes);
+                            navi33GartPtMap = navi33GartPtMd
+                                ? navi33GartPtMd->createMappingInTask(
+                                      kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache)
+                                : nullptr;
+                            if (navi33GartPtMap) {
+                                navi33GartPtPtr = reinterpret_cast<volatile uint64_t *>(
+                                    navi33GartPtMap->getVirtualAddress());
+                                IOLog("RedNavi: Navi 33 GART PT mapped WC (off 0x%llx, %llu MiB)\n",
+                                      static_cast<unsigned long long>(navi33VramPtOffset),
+                                      static_cast<unsigned long long>(rn_navi33::vram_ledger::kPageTableBytes >> 20));
+                            } else {
+                                if (navi33GartPtMd) {
+                                    navi33GartPtMd->release();
+                                    navi33GartPtMd = nullptr;
+                                }
+                                IOLog("RedNavi: Navi 33 GART PT BAR0 map failed; using MMIO fallback\n");
+                            }
+                        }
+                    }
                     // The pool of local VRAM (checkpoint 0.0.91). It is built
                     // when the native path is up: a buffer of it is only
                     // worth anything when the card computes. The pool is
@@ -14823,6 +14934,32 @@ bool RedNaviProbe::start(IOService *provider) {
                         rn_navi33::vm::poolFits(navi33VramVmTreesOffset,
                                                rn_navi33::vram_ledger::kVmTreeBytes)) {
                         navi33VmPool = navi33VramVmTreesOffset;
+                        const uint64_t apertureLen = navi33Aperture
+                            ? static_cast<uint64_t>(navi33Aperture->getLength())
+                            : 0ull;
+                        if (navi33VmDirectPt && navi33Aperture && !navi33VmPoolMap &&
+                            navi33VmPool <= apertureLen &&
+                            rn_navi33::vm::kPoolBytes <= apertureLen - navi33VmPool) {
+                            navi33VmPoolMd = IODeviceMemory::withSubRange(
+                                navi33Aperture, navi33VmPool, rn_navi33::vm::kPoolBytes);
+                            navi33VmPoolMap = navi33VmPoolMd
+                                ? navi33VmPoolMd->createMappingInTask(
+                                      kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache)
+                                : nullptr;
+                            if (navi33VmPoolMap) {
+                                navi33VmPoolPtr = reinterpret_cast<volatile uint8_t *>(
+                                    navi33VmPoolMap->getVirtualAddress());
+                                IOLog("RedNavi: Navi 33 VM pool mapped WC (off 0x%llx, %llu MiB)\n",
+                                      static_cast<unsigned long long>(navi33VmPool),
+                                      static_cast<unsigned long long>(rn_navi33::vm::kPoolBytes >> 20));
+                            } else {
+                                if (navi33VmPoolMd) {
+                                    navi33VmPoolMd->release();
+                                    navi33VmPoolMd = nullptr;
+                                }
+                                IOLog("RedNavi: Navi 33 VM pool BAR0 map failed; using MMIO fallback\n");
+                            }
+                        }
                         rn_vm_enable_contexts(&gpu, 0, kVmEnd - 1, 3,
                                               rn_navi33::vm::kFirstVmid,
                                               rn_navi33::vm::kLastVmid);
@@ -18054,6 +18191,12 @@ void RedNaviProbe::stop(IOService *provider) {
     } else {
         IOLog("RedNavi: P7 GART is live; retaining fw_pri DMA backing until reboot\n");
     }
+    navi33GartPtPtr = nullptr;
+    if (navi33GartPtMap) { navi33GartPtMap->release(); navi33GartPtMap = nullptr; }
+    if (navi33GartPtMd) { navi33GartPtMd->release(); navi33GartPtMd = nullptr; }
+    navi33VmPoolPtr = nullptr;
+    if (navi33VmPoolMap) { navi33VmPoolMap->release(); navi33VmPoolMap = nullptr; }
+    if (navi33VmPoolMd) { navi33VmPoolMd->release(); navi33VmPoolMd = nullptr; }
     // P6.5 is bookkeeping only; dropping the claim performs no hardware I/O.
     navi33VramLedgerOwned = false;
     navi33VramPtOffset = 0;

@@ -72,6 +72,17 @@ constexpr bool poolFits(uint64_t ledgerOffset, uint64_t ledgerBytes) {
     return (ledgerOffset & (kPage - 1u)) == 0u && ledgerBytes >= kPoolBytes;
 }
 
+// Validates a direct CPU access of `accessBytes` (power-of-two aligned) inside
+// the 16 MiB VM page-table pool [poolBase, poolBase + kPoolBytes).
+constexpr bool poolDirectOffset(uint64_t poolBase, uint64_t off, uint64_t accessBytes, uint64_t *relOut) {
+    if (!accessBytes || (accessBytes & (accessBytes - 1u)) != 0 || accessBytes > kPoolBytes) return false;
+    if (off < poolBase) return false;
+    const uint64_t rel = off - poolBase;
+    if (rel > kPoolBytes - accessBytes || (off & (accessBytes - 1u)) != 0) return false;
+    if (relOut) *relOut = rel;
+    return true;
+}
+
 // The four tables of one VMID.
 struct Tree {
     uint64_t pdb2 = 0, pdb1 = 0, pdb0 = 0, ptb = 0;

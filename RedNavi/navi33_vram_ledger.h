@@ -140,5 +140,12 @@ inline Report inspect(const Input &in) {
     return r;
 }
 
+inline bool gartPtByteOffset(uint32_t page, uint64_t *outOffset) {
+    const uint64_t off = static_cast<uint64_t>(page) * 8ull;
+    if (off >= kPageTableBytes) return false;
+    if (outOffset) *outOffset = off;
+    return true;
+}
+
 }} // namespace rn_navi33::vram_ledger
 #endif
