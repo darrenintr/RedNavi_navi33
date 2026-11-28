@@ -88,3 +88,38 @@ Queue resets no longer assume VMIDs 1 to 7 are the client table. The probe
 keeps a bounded registry of up to 64 open compute clients, so reset fencing,
 shared-syncobj owner lookup and close teardown cover every client independent
 of which hardware VMID it currently holds.
+
+## Live-boot verification harness
+
+`tools/native_boot/navi33_uc_lazy_vmid_test.c` is the RX 7600 hardware test.
+It is intentionally not part of host `make test`: it opens real user-client
+connections, allocates real VM memory and submits real compute shaders.
+
+Phase 1 opens 16 bare connections and requires all of the following to stay
+at zero: hardware VMIDs in use, VRAM page-table pages allocated by those
+connections, and GART fence pages. It also checks that `RN_UC_INFO` reports
+no virtual VM (`vmid == 0`, `vm_pages == 0`, `fence_va == 0`) for bare compute
+clients while control clients still report invalid capabilities.
+
+Phase 2 opens 12 active connections, more than the seven hardware VMIDs.
+Each connection creates and maps a buffer object, confirms that mapping alone
+leaves `info.vmid` zero, and submits a unique shader marker concurrently in
+two rounds. The test checks shader output, expects eviction and/or wait
+activity to be recorded, requires zero MMHUB/GFX translation faults, and
+verifies clean teardown of all virtual slots.
+
+Build and run it only on a boot where the Navi 33 probe is active:
+
+```sh
+clang -O1 -Wall -Wextra -Werror -mmacosx-version-min=12 \
+  -framework IOKit -framework CoreFoundation \
+  tools/native_boot/navi33_uc_lazy_vmid_test.c \
+  -o build/navi33_uc_lazy_vmid_test
+build/navi33_uc_lazy_vmid_test
+```
+
+The harness can fault or hang a machine if the kernel integration is wrong.
+Treat it as a hardware experiment, keep SSH access and a kext-free rescue
+EFI available, and record the resulting `navi33-vm`/`navi33-mmhub-vm`
+properties before claiming verification. It was compiled into the final tree
+but **was not run during this documentation/integration pass**.
