@@ -860,6 +860,66 @@ static void *rn_vk_dlopen_cached(const char *dir, int *outOwned, char *err, size
     return h;
 }
 
+static uint32_t rn_vk_probe_video_decode_ops(rn_vk *vk, uint32_t apiVersion) {
+    const char *prog = getprogname();
+    const int isWS = prog && strcmp(prog, "WindowServer") == 0;
+    if (isWS || getenv("RN_VIDEO_DISABLE") || apiVersion < VK_API_VERSION_1_3 ||
+        !vk->GetPhysicalDeviceQueueFamilyProperties2 || !vk->GetPhysicalDeviceFeatures2 ||
+        !supports_extension(vk, VK_KHR_VIDEO_QUEUE_EXTENSION_NAME) ||
+        !supports_extension(vk, VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME)) {
+        return 0;
+    }
+
+    uint32_t nq2 = 0;
+    vk->GetPhysicalDeviceQueueFamilyProperties2(vk->pd, &nq2, NULL);
+    if (nq2 > 16) nq2 = 16;
+    VkQueueFamilyProperties2 qf2[16];
+    VkQueueFamilyVideoPropertiesKHR qfv[16];
+    memset(qf2, 0, sizeof(qf2));
+    memset(qfv, 0, sizeof(qfv));
+    for (uint32_t i = 0; i < nq2; i++) {
+        qfv[i].sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR;
+        qf2[i].sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
+        qf2[i].pNext = &qfv[i];
+    }
+    vk->GetPhysicalDeviceQueueFamilyProperties2(vk->pd, &nq2, qf2);
+
+    uint32_t vidOps = 0;
+    for (uint32_t i = 0; i < nq2; i++) {
+        const VkQueueFlags fl = qf2[i].queueFamilyProperties.queueFlags;
+        if ((fl & VK_QUEUE_VIDEO_DECODE_BIT_KHR) && qfv[i].videoCodecOperations) {
+            vidOps = qfv[i].videoCodecOperations;
+            break;
+        }
+    }
+    if (!vidOps) return 0;
+
+    VkPhysicalDeviceVideoDecodeVP9FeaturesKHR qvp9 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_DECODE_VP9_FEATURES_KHR};
+    const int vp9Sup = supports_extension(vk, VK_KHR_VIDEO_DECODE_VP9_EXTENSION_NAME);
+    VkPhysicalDeviceVulkan13Features q13 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+        .pNext = vp9Sup ? &qvp9 : NULL};
+    VkPhysicalDeviceVulkan12Features q12 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        .pNext = &q13};
+    VkPhysicalDeviceFeatures2 qf2Feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        .pNext = &q12};
+    vk->GetPhysicalDeviceFeatures2(vk->pd, &qf2Feat);
+    if (!q12.timelineSemaphore || !q13.synchronization2) return 0;
+
+    if (!supports_extension(vk, VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME))
+        vidOps &= ~VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
+    if (!supports_extension(vk, VK_KHR_VIDEO_DECODE_H265_EXTENSION_NAME))
+        vidOps &= ~VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR;
+    if (!supports_extension(vk, VK_KHR_VIDEO_DECODE_AV1_EXTENSION_NAME))
+        vidOps &= ~VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR;
+    if (!vp9Sup || !qvp9.videoDecodeVP9)
+        vidOps &= ~VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
+    return vidOps;
+}
+
 static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_vk **vkOut, char *err, size_t errlen) {
     rn_vk_prepare_env();
     rn_vk *vk = calloc(1, sizeof(*vk));
@@ -1195,6 +1255,7 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
         probeOut->supports_simd_group = sg;
         probeOut->supports_simd_reduction = (sg && (vk->subgroupOps & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0) ? 1 : 0;
         probeOut->supports_simd_shuffle = (sg && (vk->subgroupOps & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0) ? 1 : 0;
+        probeOut->video_codec_ops = rn_vk_probe_video_decode_ops(vk, props.apiVersion);
         if (vk->inst && vk->DestroyInstance) vk->DestroyInstance(vk->inst, NULL);
         if (vk->lib && vk->libOwned) dlclose(vk->lib);
         free(vk);

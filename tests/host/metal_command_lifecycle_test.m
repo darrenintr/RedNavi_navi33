@@ -1,7 +1,9 @@
 // Exercise the production Metal lifecycle and IOSurface copy helpers in a host
 // process. The stub body controls queue acceptance without loading an ICD.
 #import "../../RedNaviMTL/compute.m"
+#include "rn_vk_video.h"
 #include <assert.h>
+#include <vulkan/vulkan.h>
 
 int rn_diag;
 void rn_log(const char *format, ...) { (void)format; }
@@ -544,6 +546,48 @@ static void test_gate_policy(void) {
     assert(!rn_gate_allowlist_lookup("ArbitraryDaemon", "/nonexistent/rednavi/allowlist.txt"));
 }
 
+static unsigned g_stub_opener_calls = 0;
+static rn_vk *rn_test_stub_vk_opener(void) {
+    g_stub_opener_calls++;
+    return NULL;
+}
+
+static void test_vt_bridge_lazy_policy(void) {
+    // 1. Vulkan video codec op bitmask -> RN_VDEC_MASK_* mapping.
+    assert(rn_vt_codec_mask_from_vk_ops(0) == 0);
+    assert(rn_vt_codec_mask_from_vk_ops(VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR) == RN_VDEC_MASK_H264);
+    assert(rn_vt_codec_mask_from_vk_ops(VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR) == RN_VDEC_MASK_HEVC);
+    assert(rn_vt_codec_mask_from_vk_ops(VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR) == RN_VDEC_MASK_VP9);
+    assert(rn_vt_codec_mask_from_vk_ops(VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR) == RN_VDEC_MASK_AV1);
+    uint32_t allOps = VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR |
+                      VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR |
+                      VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR |
+                      VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR |
+                      (1u << 31);
+    assert(rn_vt_codec_mask_from_vk_ops(allOps) ==
+           (RN_VDEC_MASK_H264 | RN_VDEC_MASK_HEVC | RN_VDEC_MASK_VP9 | RN_VDEC_MASK_AV1));
+
+    // 2. Lazy VT bridge refuses empty ops or NULL opener without patching GOT slots.
+    assert(rn_vt_bridge_install_lazy(0, "test", rn_test_stub_vk_opener) == 0);
+    assert(rn_vt_bridge_install_lazy(VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR, "test", NULL) == 0);
+    assert(g_stub_opener_calls == 0);
+    assert(rn_vt_bridge_active() == 0);
+
+    // 3. RN_VT_BRIDGE_DISABLE blocks lazy installation without invoking opener.
+    const char *prev = getenv("RN_VT_BRIDGE_DISABLE");
+    char *saved = prev ? strdup(prev) : NULL;
+    setenv("RN_VT_BRIDGE_DISABLE", "1", 1);
+    assert(rn_vt_bridge_install_lazy(VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR, "test", rn_test_stub_vk_opener) == 0);
+    assert(g_stub_opener_calls == 0);
+    assert(rn_vt_bridge_active() == 0);
+    if (saved) {
+        setenv("RN_VT_BRIDGE_DISABLE", saved, 1);
+        free(saved);
+    } else {
+        unsetenv("RN_VT_BRIDGE_DISABLE");
+    }
+}
+
 int main(void) {
     alarm(15);
     @autoreleasepool {
@@ -558,7 +602,8 @@ int main(void) {
         test_tier1_metal_features();
         test_dawn_events_and_async_compile();
         test_gate_policy();
-        puts("Metal callbacks, frame conflicts, event boundaries, 4K IOSurface damage, and gate policy: PASS");
+        test_vt_bridge_lazy_policy();
+        puts("Metal callbacks, frame conflicts, event boundaries, 4K IOSurface damage, gate policy, and lazy VT bridge: PASS");
     }
     return 0;
 }

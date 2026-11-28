@@ -74,3 +74,24 @@ frame for the tested VP9 NV12 and P010 clips, no staging copy and no RedNavi
 CPU plane copy, with byte-identical output. That measurement is specific to
 the tested layout; it is not a promise that every client can decode into
 shared VRAM.
+
+## Lazy VideoToolbox bridging
+
+VideoToolbox capability enumeration is armed from physical-device probe
+metadata instead of opening the persistent Vulkan device. The probe reads the
+decode queue family's codec-operation bits, requires timeline semaphores and
+synchronization2, and masks H.264, HEVC, VP9 or AV1 when the corresponding
+extension or VP9 feature is absent. `RN_VIDEO_DISABLE`,
+`RN_VT_BRIDGE_DISABLE` and the WindowServer process opt out before any video
+device work is exposed.
+
+Only creation of a real decompression session opens the shared Vulkan device
+through the Metal plug-in's cached opener. The bridge initialises its decode
+context once under a mutex, retains atomically visible failure state, and
+keeps unsupported-codec answers cheap for callers that merely enumerate
+VideoToolbox. The host lifecycle test exercises the pure codec-mask
+conversion and lazy bridge arming without a GPU.
+
+This preserves the resource rule that matters for lazy VMIDs: probing the
+plug-in or enumerating a video capability does not consume a user-client VM;
+only an actual decode session does.

@@ -493,13 +493,17 @@ static const rn_vk_probe_info *rn_vk_probe_shared(void) {
 // so enumeration-only Metal processes hold zero VMIDs, zero GART pages, and zero PT pages.
 BOOL rn_compute_usable(void) {
     if (!rn_gate()) return NO;
-    if (!rn_vk_probe_shared()) return NO;
+    const rn_vk_probe_info *probe = rn_vk_probe_shared();
+    if (!probe) return NO;
     // The translator is what turns the shader of a Metal library into SPIR-V, and every pipeline of a library goes through it. Without it a client that draws (the compositor of the
     // window server) gets a device whose every pipeline fails: no device at all is the better answer, because then the client falls back to the software path. The test path
     // (RN_METAL_COMPUTE) hands the SPIR-V in itself and does not need the translator.
     if (getenv("RN_METAL_COMPUTE") == NULL && !rn_air_available(NULL)) {
         rn_log("there is no AIR translator: no device for a client that draws");
         return NO;
+    }
+    if (probe->video_codec_ops != 0) {
+        rn_vt_bridge_install_lazy(probe->video_codec_ops, probe->device_name, rn_vk_shared);
     }
     return YES;
 }

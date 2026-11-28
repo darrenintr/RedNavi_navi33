@@ -21,9 +21,11 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <os/lock.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <vulkan/vulkan.h>
 
 extern void rn_log(const char *fmt, ...);
 
@@ -34,6 +36,11 @@ extern void rn_log(const char *fmt, ...);
 static rn_vk_video_ctx_t *g_vt_vk_ctx = NULL;
 static rn_vk_video_caps_t g_vt_caps;
 static atomic_int g_vt_bridge_on = 0;
+static pthread_mutex_t g_vt_init_lock = PTHREAD_MUTEX_INITIALIZER;
+static atomic_int g_vt_ctx_ready = 0;
+static atomic_int g_vt_ctx_failed = 0;
+static atomic_uint g_vt_probed_codec_mask = 0;
+static rn_vt_vk_opener_fn g_vt_vk_opener = NULL;
 static const void *g_self_image_hdr = NULL;
 static int g_decode_queue_key = 0;
 
@@ -526,13 +533,112 @@ static NSDictionary *rn_vt_extract_color_attachments(CMVideoFormatDescriptionRef
 }
 
 // -----------------------------------------------------------------------------
+// Lazy VkDevice context initialization helpers
+// -----------------------------------------------------------------------------
+
+uint32_t rn_vt_codec_mask_from_vk_ops(uint32_t video_codec_ops) {
+    uint32_t mask = 0;
+    if (video_codec_ops & VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR) mask |= RN_VDEC_MASK_H264;
+    if (video_codec_ops & VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR) mask |= RN_VDEC_MASK_HEVC;
+    if (video_codec_ops & VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR)  mask |= RN_VDEC_MASK_VP9;
+    if (video_codec_ops & VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR)  mask |= RN_VDEC_MASK_AV1;
+    return mask;
+}
+
+static BOOL rn_vt_bridge_disabled(void) {
+    const char *prog = getprogname();
+    if (prog && strcmp(prog, "WindowServer") == 0) return YES;
+    return getenv("RN_VIDEO_DISABLE") != NULL || getenv("RN_VT_BRIDGE_DISABLE") != NULL;
+}
+
+static int rn_vt_attach_vk(rn_vk *vk) {
+    if (atomic_load_explicit(&g_vt_ctx_ready, memory_order_acquire)) return 1;
+    if (!vk || atomic_load_explicit(&g_vt_ctx_failed, memory_order_acquire)) return 0;
+
+    pthread_mutex_lock(&g_vt_init_lock);
+    if (atomic_load_explicit(&g_vt_ctx_ready, memory_order_relaxed)) {
+        pthread_mutex_unlock(&g_vt_init_lock);
+        return 1;
+    }
+    if (atomic_load_explicit(&g_vt_ctx_failed, memory_order_relaxed)) {
+        pthread_mutex_unlock(&g_vt_init_lock);
+        return 0;
+    }
+
+    rn_vk_video_device_info vinfo;
+    if (!rn_vk_get_video_device_info(vk, &vinfo)) {
+        rn_log("rn_vt_bridge: shared rn_vk has no Vulkan Video queue");
+        atomic_store_explicit(&g_vt_ctx_failed, 1, memory_order_release);
+        pthread_mutex_unlock(&g_vt_init_lock);
+        return 0;
+    }
+
+    rn_vk_video_shared_device_t shared;
+    memset(&shared, 0, sizeof(shared));
+    shared.instance = vinfo.instance;
+    shared.physical_device = vinfo.physical_device;
+    shared.device = vinfo.device;
+    shared.gipa = vinfo.gipa;
+    shared.tx_queue_family = vinfo.tx_queue_family;
+    shared.decode_queue_family = vinfo.decode_queue_family;
+    shared.video_codec_ops = vinfo.video_codec_ops;
+    shared.enabled_dev_extensions = vinfo.enabled_dev_extensions;
+    shared.enabled_dev_extension_count = vinfo.enabled_dev_extension_count;
+    shared.device_features2 = vinfo.device_features2;
+
+    rn_vk_video_caps_t caps;
+    memset(&caps, 0, sizeof(caps));
+    rn_vk_video_ctx_t *vctx = rn_vk_video_open_shared(&shared, rn_vk_dir(), &caps);
+    if (!vctx || !caps.has_video_queue || caps.codecs_mask == 0) {
+        rn_log("rn_vt_bridge: open_shared failed (%s)", caps.status_reason);
+        if (vctx) rn_vk_video_close(vctx);
+        atomic_store_explicit(&g_vt_ctx_failed, 1, memory_order_release);
+        pthread_mutex_unlock(&g_vt_init_lock);
+        return 0;
+    }
+
+    g_vt_caps = caps;
+    g_vt_vk_ctx = vctx;
+    atomic_store_explicit(&g_vt_ctx_ready, 1, memory_order_release);
+    rn_log("rn_vt_bridge: active on %s (codecs=0x%x qf_tx=%u qf_dec=%u zero extra VMIDs)",
+           caps.device_name, caps.codecs_mask, caps.transfer_queue_family, caps.video_queue_family);
+    pthread_mutex_unlock(&g_vt_init_lock);
+    return 1;
+}
+
+static rn_vk_video_ctx_t *rn_vt_ensure_ctx(void) {
+    if (atomic_load_explicit(&g_vt_ctx_ready, memory_order_acquire)) return g_vt_vk_ctx;
+    if (atomic_load_explicit(&g_vt_ctx_failed, memory_order_acquire)) return NULL;
+
+    pthread_mutex_lock(&g_vt_init_lock);
+    rn_vt_vk_opener_fn opener = g_vt_vk_opener;
+    pthread_mutex_unlock(&g_vt_init_lock);
+
+    // Call opener() outside g_vt_init_lock: rn_vk_shared() invokes rn_vt_bridge_install(vk)
+    // which re-acquires g_vt_init_lock via rn_vt_attach_vk().
+    rn_vk *vk = opener ? opener() : NULL;
+    if (atomic_load_explicit(&g_vt_ctx_ready, memory_order_acquire)) return g_vt_vk_ctx;
+    if (!vk) {
+        atomic_store_explicit(&g_vt_ctx_failed, 1, memory_order_release);
+        return NULL;
+    }
+    return rn_vt_attach_vk(vk) ? g_vt_vk_ctx : NULL;
+}
+
+static uint32_t rn_vt_current_codec_mask(void) {
+    if (atomic_load_explicit(&g_vt_ctx_ready, memory_order_acquire)) return g_vt_caps.codecs_mask;
+    if (atomic_load_explicit(&g_vt_ctx_failed, memory_order_acquire)) return 0;
+    return atomic_load_explicit(&g_vt_probed_codec_mask, memory_order_acquire);
+}
+
+// -----------------------------------------------------------------------------
 // Hooked public VideoToolbox entry points
 // -----------------------------------------------------------------------------
 
 static Boolean hook_VTIsHardwareDecodeSupported(CMVideoCodecType codecType) {
     rn_vk_video_codec_t c;
     if (atomic_load(&g_vt_bridge_on) && rn_vt_map_codec(codecType, &c) &&
-        (g_vt_caps.codecs_mask & (1u << c))) {
+        (rn_vt_current_codec_mask() & (1u << c))) {
         return true;
     }
     return orig_VTIsHardwareDecodeSupported ? orig_VTIsHardwareDecodeSupported(codecType) : false;
@@ -546,7 +652,7 @@ static OSStatus hook_VTDecompressionSessionCreate(
     const VTDecompressionOutputCallbackRecord *outputCallback,
     VTDecompressionSessionRef *decompressionSessionOut) {
     rn_vk_video_codec_t rnCodec;
-    if (!atomic_load(&g_vt_bridge_on) || !g_vt_vk_ctx || !videoFormatDescription || !decompressionSessionOut) {
+    if (!atomic_load(&g_vt_bridge_on) || !videoFormatDescription || !decompressionSessionOut) {
         return orig_VTDecompressionSessionCreate
              ? orig_VTDecompressionSessionCreate(allocator, videoFormatDescription, videoDecoderSpecification,
                                                  destinationImageBufferAttributes, outputCallback,
@@ -555,7 +661,14 @@ static OSStatus hook_VTDecompressionSessionCreate(
     }
 
     CMVideoCodecType codecType = CMFormatDescriptionGetMediaSubType(videoFormatDescription);
-    if (!rn_vt_map_codec(codecType, &rnCodec) || !(g_vt_caps.codecs_mask & (1u << rnCodec))) {
+    if (!rn_vt_map_codec(codecType, &rnCodec) || !(rn_vt_current_codec_mask() & (1u << rnCodec))) {
+        return orig_VTDecompressionSessionCreate(allocator, videoFormatDescription, videoDecoderSpecification,
+                                                 destinationImageBufferAttributes, outputCallback,
+                                                 decompressionSessionOut);
+    }
+
+    rn_vk_video_ctx_t *vctx = rn_vt_ensure_ctx();
+    if (!vctx || !(g_vt_caps.codecs_mask & (1u << rnCodec))) {
         return orig_VTDecompressionSessionCreate(allocator, videoFormatDescription, videoDecoderSpecification,
                                                  destinationImageBufferAttributes, outputCallback,
                                                  decompressionSessionOut);
@@ -621,7 +734,7 @@ static OSStatus hook_VTDecompressionSessionCreate(
     }
 
     rn_vk_video_session_t *vkSess = NULL;
-    int rc = rn_vk_video_session_create(g_vt_vk_ctx, &cfg, &vkSess);
+    int rc = rn_vk_video_session_create(vctx, &cfg, &vkSess);
     if (rc != 0 || !vkSess) {
         rn_log("rn_vt_bridge: session create failed (%d) for 0x%08x %dx%d, falling back",
                rc, (unsigned)codecType, dims.width, dims.height);
@@ -1057,54 +1170,44 @@ static void rn_install_got_hooks(void) {
 }
 
 // -----------------------------------------------------------------------------
-// Public bridge entrypoint
+// Public bridge entrypoints
 // -----------------------------------------------------------------------------
 
-int rn_vt_bridge_install(rn_vk *vk) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        const char *prog = getprogname();
-        if (prog && strcmp(prog, "WindowServer") == 0) return;
-        if (getenv("RN_VIDEO_DISABLE") || getenv("RN_VT_BRIDGE_DISABLE")) return;
-        if (!vk) return;
-
-        rn_vk_video_device_info vinfo;
-        if (!rn_vk_get_video_device_info(vk, &vinfo)) {
-            rn_log("rn_vt_bridge: shared rn_vk has no Vulkan Video queue");
-            return;
-        }
-
-        rn_vk_video_shared_device_t shared;
-        memset(&shared, 0, sizeof(shared));
-        shared.instance = vinfo.instance;
-        shared.physical_device = vinfo.physical_device;
-        shared.device = vinfo.device;
-        shared.gipa = vinfo.gipa;
-        shared.tx_queue_family = vinfo.tx_queue_family;
-        shared.decode_queue_family = vinfo.decode_queue_family;
-        shared.video_codec_ops = vinfo.video_codec_ops;
-        shared.enabled_dev_extensions = vinfo.enabled_dev_extensions;
-        shared.enabled_dev_extension_count = vinfo.enabled_dev_extension_count;
-        shared.device_features2 = vinfo.device_features2;
-
-        rn_vk_video_caps_t caps;
-        memset(&caps, 0, sizeof(caps));
-        rn_vk_video_ctx_t *vctx = rn_vk_video_open_shared(&shared, rn_vk_dir(), &caps);
-        if (!vctx || !caps.has_video_queue || caps.codecs_mask == 0) {
-            rn_log("rn_vt_bridge: open_shared failed (%s)", caps.status_reason);
-            if (vctx) rn_vk_video_close(vctx);
-            return;
-        }
-
-        g_vt_vk_ctx = vctx;
-        g_vt_caps = caps;
+static void rn_vt_install_hooks_once(void) {
+    static dispatch_once_t hooks_once;
+    dispatch_once(&hooks_once, ^{
         rn_install_got_hooks();
-        rn_log("rn_vt_bridge: active on %s (codecs=0x%x qf_tx=%u qf_dec=%u zero extra VMIDs)",
-               caps.device_name, caps.codecs_mask, caps.transfer_queue_family, caps.video_queue_family);
     });
-    return atomic_load(&g_vt_bridge_on);
+}
+
+int rn_vt_bridge_install_lazy(uint32_t video_codec_ops, const char *device_name, rn_vt_vk_opener_fn opener) {
+    if (rn_vt_bridge_disabled() || !opener) return 0;
+    uint32_t mask = rn_vt_codec_mask_from_vk_ops(video_codec_ops);
+    if (mask == 0) return 0;
+
+    pthread_mutex_lock(&g_vt_init_lock);
+    if (!g_vt_vk_opener) g_vt_vk_opener = opener;
+    atomic_store_explicit(&g_vt_probed_codec_mask, mask, memory_order_release);
+    pthread_mutex_unlock(&g_vt_init_lock);
+
+    rn_vt_install_hooks_once();
+
+    static dispatch_once_t log_once;
+    dispatch_once(&log_once, ^{
+        rn_log("rn_vt_bridge: armed lazily on %s (probed_codecs=0x%x, 0 VMIDs until decode)",
+               device_name ? device_name : "RedNavi", mask);
+    });
+    return rn_vt_bridge_active();
+}
+
+int rn_vt_bridge_install(rn_vk *vk) {
+    if (rn_vt_bridge_disabled() || !vk) return 0;
+    if (rn_vt_attach_vk(vk)) {
+        rn_vt_install_hooks_once();
+    }
+    return rn_vt_bridge_active();
 }
 
 int rn_vt_bridge_active(void) {
-    return atomic_load(&g_vt_bridge_on);
+    return atomic_load(&g_vt_bridge_on) && !atomic_load_explicit(&g_vt_ctx_failed, memory_order_acquire);
 }

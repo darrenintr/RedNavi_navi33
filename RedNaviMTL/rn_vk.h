@@ -39,6 +39,7 @@ typedef struct {
     int supports_simd_group;
     int supports_simd_reduction;
     int supports_simd_shuffle;
+    uint32_t video_codec_ops;
 } rn_vk_probe_info;
 
 // Lightweight physical-device capability query: creates a VkInstance and queries
