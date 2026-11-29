@@ -1449,6 +1449,115 @@ static void test_inline_descriptor_encoder(void) {
     free(memory);
 }
 
+static void test_counter_op_import_segment(void) {
+    RedNaviMTLBuffer *dst = [RedNaviMTLBuffer new];
+    RedNaviMTLTexture *texelBacked = rn_test_texel_texture(dst);
+    RNCounterOp *sampleOp = [RNCounterOp new];
+    sampleOp->kind = 0;
+    sampleOp->index = 0;
+    RNCounterOp *resolveOp = [RNCounterOp new];
+    resolveOp->kind = 1;
+    resolveOp->index = 0;
+    resolveOp->count = 2;
+    resolveOp->dst = dst;
+
+    RNBlit *blit = [RNBlit new];
+    blit->st = texelBacked;
+
+    NSMutableOrderedSet *written = [NSMutableOrderedSet new];
+    NSMutableSet *disallow = [NSMutableSet new];
+    NSMutableSet *reads = [NSMutableSet new];
+    assert(rn_import_segment_dma(@[sampleOp, blit, resolveOp], 0, written, NULL, disallow, reads));
+
+    RedNaviMTLCommandBuffer *cb = rn_test_command_buffer();
+    [cb->records addObject:sampleOp];
+    [cb->records addObject:resolveOp];
+    NSSet *used = [cb noCopyBuffersUsedFrom:0];
+    assert(used.count == 1 && [used containsObject:dst]);
+}
+
+static void test_shared_event_listeners(void) {
+    RedNaviMTLSharedEvent *ev = [[RedNaviMTLSharedEvent alloc] initLocalWithDevice:nil];
+    assert(ev);
+    MTLSharedEventListener *listener = [[MTLSharedEventListener alloc] init];
+    [ev setSignaledValue:5];
+
+    dispatch_semaphore_t sImmediate = dispatch_semaphore_create(0);
+    __block uint64_t gotImmediate = 0;
+    [ev notifyListener:listener atValue:3 block:^(id<MTLSharedEvent> e, uint64_t val) {
+        (void)e;
+        gotImmediate = val;
+        dispatch_semaphore_signal(sImmediate);
+    }];
+    assert(!dispatch_semaphore_wait(sImmediate, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
+    assert(gotImmediate >= 5);
+
+    dispatch_semaphore_t s10 = dispatch_semaphore_create(0);
+    dispatch_semaphore_t s20 = dispatch_semaphore_create(0);
+    __block uint64_t got10 = 0, got20 = 0;
+    [ev notifyListener:listener atValue:20 block:^(id<MTLSharedEvent> e, uint64_t val) {
+        (void)e;
+        got20 = val;
+        dispatch_semaphore_signal(s20);
+    }];
+    [ev notifyListener:listener atValue:10 block:^(id<MTLSharedEvent> e, uint64_t val) {
+        (void)e;
+        got10 = val;
+        dispatch_semaphore_signal(s10);
+    }];
+    assert(dispatch_semaphore_wait(s10, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_MSEC)) != 0);
+    [ev signalValueAtLeast:12];
+    assert(!dispatch_semaphore_wait(s10, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
+    assert(got10 >= 12);
+    assert(dispatch_semaphore_wait(s20, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_MSEC)) != 0);
+    [ev setSignaledValue:25];
+    assert(!dispatch_semaphore_wait(s20, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
+    assert(got20 >= 25);
+}
+
+static void test_sparse_draw_masks_and_nocopy(void) {
+    RedNaviMTLCommandBuffer *cb = rn_test_command_buffer();
+    RNRenderPass *pass = [RNRenderPass new];
+    pass->draws = [NSMutableArray new];
+    RedNaviMTLRenderCommandEncoder *re = [[RedNaviMTLRenderCommandEncoder alloc] initWithCommandBuffer:cb pass:pass];
+    RedNaviMTLRenderPipelineState *pso = [RedNaviMTLRenderPipelineState new];
+    RedNaviMTLBuffer *vbuf29 = [RedNaviMTLBuffer new];
+    RedNaviMTLBuffer *vbuf2 = [RedNaviMTLBuffer new];
+    RedNaviMTLBuffer *texelBacking = [RedNaviMTLBuffer new];
+    RedNaviMTLTexture *ftex50 = rn_test_texel_texture(texelBacking);
+    RedNaviMTLSamplerState *fsamp14 = [RedNaviMTLSamplerState new];
+
+    [re setRenderPipelineState:(id<MTLRenderPipelineState>)pso];
+    [re setVertexBuffer:(id<MTLBuffer>)vbuf29 offset:64 atIndex:29];
+    [re setVertexBuffer:(id<MTLBuffer>)vbuf2 offset:16 attributeStride:32 atIndex:2];
+    [re setFragmentTexture:(id<MTLTexture>)ftex50 atIndex:50];
+    [re setFragmentSamplerState:(id<MTLSamplerState>)fsamp14 atIndex:14];
+    [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [re endEncoding];
+
+    RNDraw *dw = pass->draws.lastObject;
+    assert(dw && dw->hasMasks);
+    assert(dw->bufMask[0] == ((1u << 29) | (1u << 2)) && dw->bufMask[1] == 0);
+    assert(dw->texMask[0] == 0 && dw->texMask[1] == (1ULL << 50));
+    assert(dw->sampMask[0] == 0 && dw->sampMask[1] == (1u << 14));
+    assert(dw->vstrideMask == (1u << 2) && dw->hasVstride[2] && dw->vstrides[2] == 32);
+
+    NSSet *used = [cb noCopyBuffersUsedFrom:0];
+    assert(used.count == 3 && [used containsObject:vbuf29] && [used containsObject:vbuf2] && [used containsObject:texelBacking]);
+
+    // Check g_nocopy_active atomic tracking when a buffer explicitly leaves noCopyBuffers.
+    const unsigned before = atomic_load_explicit(&g_nocopy_active, memory_order_acquire);
+    RedNaviMTLBuffer *tracked = [RedNaviMTLBuffer new];
+    @synchronized([RedNaviMTLBuffer class]) {
+        tracked->trackedNoCopy = YES;
+        atomic_fetch_add_explicit(&g_nocopy_active, 1, memory_order_release);
+        [[RedNaviMTLBuffer noCopyBuffers] addObject:tracked];
+    }
+    assert(atomic_load_explicit(&g_nocopy_active, memory_order_acquire) == before + 1);
+    [tracked markCallerMemoryGone];
+    assert(atomic_load_explicit(&g_nocopy_active, memory_order_acquire) == before);
+}
+
 static int inline_air_main(const char *path, BOOL expectAvailable) {
     @autoreleasepool {
         NSData *bitcode = [NSData dataWithContentsOfFile:@(path)];
@@ -2686,6 +2795,9 @@ int main(int argc, char **argv) {
         test_metallib_without_caps();
         test_function_constant_storage();
         test_inline_descriptor_encoder();
+        test_counter_op_import_segment();
+        test_shared_event_listeners();
+        test_sparse_draw_masks_and_nocopy();
         test_input_attachment_index();
         assert(rn_air_mix_features(1234, 0) == 1234 && rn_air_mix_features(1234, RN_AIR_VK_ORDERED_COLOR) != 1234);   // old keys stay, ordered mode gets its own
         test_parallel_render_encoder();

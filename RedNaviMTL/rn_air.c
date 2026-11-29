@@ -954,6 +954,12 @@ int rn_air_has_render_state(const char *dir) {
     return g_translate_rp != NULL;
 }
 
+int rn_air_native_multisample(const char *dir) {
+    char err[128] = "";
+    if (load(dir, err, sizeof(err))) return 0;
+    return g_native_translator && g_native_abi_version >= 3;
+}
+
 static uint64_t render_pair_key(const char *dir,
     const void *vs_bc, size_t vs_len, const char *vs_entry, const rn_air_const *vs_c, unsigned vs_nc,
     const void *fs_bc, size_t fs_len, const char *fs_entry, const rn_air_const *fs_c, unsigned fs_nc,

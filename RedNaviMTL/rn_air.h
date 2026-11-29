@@ -145,6 +145,8 @@ int rn_air_translate_stage_rp(const char *dir, int stage, const void *bitcode, s
 int rn_air_has_render_pair(const char *dir);
 // Returns 1 if the loaded translator exports rn_air_translate_stage_rp (render pipeline state lowering).
 int rn_air_has_render_state(const char *dir);
+// Returns 1 if the loaded translator is native ABI v3+ and supports texture2d_ms / get_num_samples directly.
+int rn_air_native_multisample(const char *dir);
 // Translates a vertex and fragment function of one render pipeline together so their cross-stage varyings match by exact VaryingKey, absent fragment inputs lower
 // to zero, and each stage keeps its own descriptor set (vertex 0, fragment 1, input attachments 3).
 int rn_air_translate_render_pair(const char *dir,

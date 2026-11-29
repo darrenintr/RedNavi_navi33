@@ -416,6 +416,8 @@ typedef struct rn_vk_render_batch rn_vk_render_batch;
 // Records read-only host-pointer copies at the start of an active render batch.
 // 1 recorded, 0 unavailable (use staging), -1 invalid arguments or allocation failure.
 int rn_vk_render_batch_import_host(rn_vk_render_batch *batch, const rn_vk_host_copy *copies, unsigned count);
+// Sub-allocates `bytes` aligned to `align` from the batch's linear upload arena (kept alive until batch retirement).
+int rn_vk_render_batch_upload(rn_vk_render_batch *batch, const void *data, size_t bytes, size_t align, rn_vk_buffer **out_buf, uint64_t *out_offset);
 int rn_vk_render_batch_writes_image(const rn_vk_render_batch *batch, const rn_vk_image *image);
 // Records a copy after the batch's final use of an image it wrote.
 // The caller may publish the reserved scanout slot after finish succeeds.

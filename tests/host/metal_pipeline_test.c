@@ -2132,6 +2132,338 @@ static void test_dynamic_render_state_and_pipecache(void) {
     pthread_mutex_destroy(&dvk.submitLock);
 }
 
+static struct {
+    unsigned viewCount;
+    VkImageView lastView;
+    VkImageAspectFlags aspects[8];
+    VkComponentMapping comps[8];
+    unsigned bindPipeCalls, vpCalls, scCalls, bcCalls, srCalls, dbCalls, drawCalls;
+    unsigned cullCalls, faceCalls, topoCalls, restartCalls, dtestCalls, dwriteCalls, dcmpCalls, stestCalls, sopCalls;
+    VkImageView updatedSampleViews[8];
+    unsigned updateSampleCount;
+    VkImageView lastDepthFbView;
+    unsigned pipeSeq;
+} dsDedupMock;
+
+static VkResult dedup_create_gp(VkDevice d, VkPipelineCache c, uint32_t n, const VkGraphicsPipelineCreateInfo *info, const VkAllocationCallbacks *a, VkPipeline *o) {
+    (void)d; (void)c; (void)n; (void)info; (void)a;
+    *o = (VkPipeline)(uintptr_t)(100u + ++dsDedupMock.pipeSeq);
+    return VK_SUCCESS;
+}
+
+static VkResult ds_create_view(VkDevice d, const VkImageViewCreateInfo *info, const VkAllocationCallbacks *a, VkImageView *o) {
+    (void)d; (void)a;
+    const unsigned idx = dsDedupMock.viewCount++;
+    VkImageView h = (VkImageView)(uintptr_t)(500 + idx);
+    if (idx < 8) {
+        dsDedupMock.aspects[idx] = info->subresourceRange.aspectMask;
+        dsDedupMock.comps[idx] = info->components;
+    }
+    dsDedupMock.lastView = h;
+    *o = h;
+    return VK_SUCCESS;
+}
+static void ds_update_sets(VkDevice d, uint32_t nw, const VkWriteDescriptorSet *w, uint32_t nc, const VkCopyDescriptorSet *c) {
+    (void)d; (void)nc; (void)c;
+    for (uint32_t i = 0; i < nw; i++) {
+        if ((w[i].descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) && w[i].pImageInfo && dsDedupMock.updateSampleCount < 8)
+            dsDedupMock.updatedSampleViews[dsDedupMock.updateSampleCount++] = w[i].pImageInfo->imageView;
+    }
+}
+static VkResult ds_create_fb(VkDevice d, const VkFramebufferCreateInfo *info, const VkAllocationCallbacks *a, VkFramebuffer *o) {
+    (void)d; (void)a;
+    if (info->attachmentCount > 0) dsDedupMock.lastDepthFbView = info->pAttachments[info->attachmentCount - 1];
+    *o = (VkFramebuffer)(uintptr_t)777;
+    return VK_SUCCESS;
+}
+static void dedup_bind_pipe(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) { (void)cb; (void)bp; (void)p; dsDedupMock.bindPipeCalls++; }
+static void dedup_vp(VkCommandBuffer cb, uint32_t f, uint32_t c, const VkViewport *v) { (void)cb; (void)f; (void)c; (void)v; dsDedupMock.vpCalls++; }
+static void dedup_sc(VkCommandBuffer cb, uint32_t f, uint32_t c, const VkRect2D *r) { (void)cb; (void)f; (void)c; (void)r; dsDedupMock.scCalls++; }
+static void dedup_bc(VkCommandBuffer cb, const float c[4]) { (void)cb; (void)c; dsDedupMock.bcCalls++; }
+static void dedup_sr(VkCommandBuffer cb, VkStencilFaceFlags f, uint32_t r) { (void)cb; (void)f; (void)r; dsDedupMock.srCalls++; }
+static void dedup_db(VkCommandBuffer cb, float c, float cl, float s) { (void)cb; (void)c; (void)cl; (void)s; dsDedupMock.dbCalls++; }
+static void dedup_draw(VkCommandBuffer cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) { (void)cb; (void)vc; (void)ic; (void)fv; (void)fi; dsDedupMock.drawCalls++; }
+static void dedup_cull(VkCommandBuffer cb, VkCullModeFlags m) { (void)cb; (void)m; dsDedupMock.cullCalls++; }
+static void dedup_face(VkCommandBuffer cb, VkFrontFace f) { (void)cb; (void)f; dsDedupMock.faceCalls++; }
+static void dedup_topo(VkCommandBuffer cb, VkPrimitiveTopology t) { (void)cb; (void)t; dsDedupMock.topoCalls++; }
+static void dedup_restart(VkCommandBuffer cb, VkBool32 e) { (void)cb; (void)e; dsDedupMock.restartCalls++; }
+static void dedup_dtest(VkCommandBuffer cb, VkBool32 e) { (void)cb; (void)e; dsDedupMock.dtestCalls++; }
+static void dedup_dwrite(VkCommandBuffer cb, VkBool32 e) { (void)cb; (void)e; dsDedupMock.dwriteCalls++; }
+static void dedup_dcmp(VkCommandBuffer cb, VkCompareOp op) { (void)cb; (void)op; dsDedupMock.dcmpCalls++; }
+static void dedup_stest(VkCommandBuffer cb, VkBool32 e) { (void)cb; (void)e; dsDedupMock.stestCalls++; }
+static void dedup_sop(VkCommandBuffer cb, VkStencilFaceFlags f, VkStencilOp fa, VkStencilOp p, VkStencilOp df, VkCompareOp op) {
+    (void)cb; (void)f; (void)fa; (void)p; (void)df; (void)op; dsDedupMock.sopCalls++;
+}
+
+static void init_dedup_render_vk(rn_vk *svk) {
+    init_slab_mock_vk(svk);
+    svk->CreateCommandPool = create_pool;
+    svk->GetPhysicalDeviceFormatProperties = t1_format_props;
+    svk->CreateImageView = ds_create_view;
+    svk->DestroyImageView = t1_destroy_view;
+    svk->CreateShaderModule = t1_create_shader;
+    svk->DestroyShaderModule = t1_destroy_shader;
+    svk->CreateDescriptorSetLayout = t1_create_dsl;
+    svk->DestroyDescriptorSetLayout = t1_destroy_dsl;
+    svk->CreatePipelineLayout = t1_create_pl;
+    svk->DestroyPipelineLayout = t1_destroy_pl;
+    svk->CreateRenderPass = t1_create_rp;
+    svk->DestroyRenderPass = t1_destroy_rp;
+    svk->CreateGraphicsPipelines = dedup_create_gp;
+    svk->DestroyPipeline = t1_destroy_pipe;
+    svk->CreateFramebuffer = ds_create_fb;
+    svk->DestroyFramebuffer = t1_destroy_fb;
+    svk->CreateDescriptorPool = t1_create_dp;
+    svk->DestroyDescriptorPool = t1_destroy_dp;
+    svk->ResetDescriptorPool = t1_reset_dp;
+    svk->AllocateDescriptorSets = t1_alloc_ds;
+    svk->UpdateDescriptorSets = ds_update_sets;
+    svk->CmdBeginRenderPass = t1_noop_begin_rp;
+    svk->CmdEndRenderPass = t1_noop_end_rp;
+    svk->CmdBindPipeline = dedup_bind_pipe;
+    svk->CmdBindDescriptorSets = t1_noop_bind_ds;
+    svk->CmdSetViewport = dedup_vp;
+    svk->CmdSetScissor = dedup_sc;
+    svk->CmdSetBlendConstants = dedup_bc;
+    svk->CmdSetStencilReference = dedup_sr;
+    svk->CmdSetDepthBias = dedup_db;
+    svk->CmdDraw = dedup_draw;
+}
+
+static void test_depth_swizzle_and_sampled_views(void) {
+    memset(&dsDedupMock, 0, sizeof(dsDedupMock));
+    rn_vk svk;
+    init_dedup_render_vk(&svk);
+
+    // 1. Non-identity swizzle on RN_VK_DEPTH32 and RN_VK_DEPTH32_STENCIL8 views must succeed.
+    const unsigned swz[4] = {
+        VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ONE
+    };
+    rn_vk_image d32Root = {.img = (VkImage)(uintptr_t)10, .view = (VkImageView)(uintptr_t)110, .format = RN_VK_DEPTH32,
+        .fmt = VK_FORMAT_D32_SFLOAT, .aspect = VK_IMAGE_ASPECT_DEPTH_BIT, .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .w = 16, .h = 16, .d = 1, .levels = 1, .layers = 1, .texel = 4, .samples = VK_SAMPLE_COUNT_1_BIT, .initialized = 1};
+    rn_vk_image dsRoot = {.img = (VkImage)(uintptr_t)11, .view = (VkImageView)(uintptr_t)111, .format = RN_VK_DEPTH32_STENCIL8,
+        .fmt = VK_FORMAT_D32_SFLOAT_S8_UINT, .aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D, .w = 16, .h = 16, .d = 1, .levels = 1, .layers = 1, .texel = 8,
+        .samples = VK_SAMPLE_COUNT_1_BIT, .initialized = 1};
+    rn_vk_image c0 = {.img = (VkImage)(uintptr_t)12, .view = (VkImageView)(uintptr_t)112, .format = RN_VK_RGBA8,
+        .fmt = VK_FORMAT_R8G8B8A8_UNORM, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .w = 16, .h = 16, .d = 1, .levels = 1, .layers = 1, .texel = 4, .samples = VK_SAMPLE_COUNT_1_BIT, .color = 1, .initialized = 1};
+
+    rn_vk_image *d32Swz = rn_vk_image_view_range(&svk, &d32Root, RN_VK_DEPTH32, swz, 0, 1, 0, 1, RN_IMAGE_2D);
+    assert(d32Swz && d32Swz->hasSwizzle && dsDedupMock.viewCount == 1);
+    assert(dsDedupMock.comps[0].r == VK_COMPONENT_SWIZZLE_R && dsDedupMock.comps[0].a == VK_COMPONENT_SWIZZLE_ONE);
+    rn_vk_image *dsSwz = rn_vk_image_view_range(&svk, &dsRoot, RN_VK_DEPTH32_STENCIL8, swz, 0, 1, 0, 1, RN_IMAGE_2D);
+    assert(dsSwz && dsSwz->hasSwizzle && dsDedupMock.viewCount == 2);
+
+    // 2. Sampling combined DEPTH|STENCIL uses a DEPTH-only depthSampleView while preserving swizzle;
+    // attaching a swizzled depth view as a framebuffer depth attachment creates an identity attachView.
+    const uint32_t dummySpv[5] = {0x07230203u, 0x00010000u, 0, 1, 0};
+    rn_vk_binding fbinds[1] = {{.binding = 32, .kind = RN_VK_SAMPLED_IMAGE, .count = 1}};
+    rn_vk_render_desc rdesc = {
+        .vs = dummySpv, .vs_bytes = sizeof(dummySpv), .fs = dummySpv, .fs_bytes = sizeof(dummySpv),
+        .fbinds = fbinds, .nfbind = 1,
+        .ntargets = 1, .target_formats = {RN_VK_RGBA8}, .topology = 3, .samples = 1,
+        .depth_stencil_format = RN_VK_DEPTH32,
+        .blend = {[0] = {.enabled = 0, .src_rgb = 1, .src_a = 1, .write_mask = 15}},
+    };
+    rn_vk_render *rp = rn_vk_render_create(&svk, &rdesc);
+    assert(rp);
+    rn_vk_arg farg = {.image = dsSwz};
+    const rn_vk_target tg = {.image = &c0};
+    const rn_vk_depth_target dt = {.image = d32Swz};
+    const rn_vk_draw dr = {.pipe = rp, .fargs = &farg, .vertex_count = 3, .instance_count = 1};
+    rn_vk_render_batch *batch = rn_vk_render_batch_begin(&svk);
+    assert(batch && rn_vk_render_pass_ex(batch, &tg, 1, &dt, NULL, &dr, 1) == 0);
+    assert(d32Swz->attachView != VK_NULL_HANDLE && dsDedupMock.lastDepthFbView == d32Swz->attachView);
+    assert(dsSwz->depthSampleView != VK_NULL_HANDLE && dsDedupMock.updateSampleCount == 1);
+    assert(dsDedupMock.updatedSampleViews[0] == dsSwz->depthSampleView);
+    // Find the created views in dsDedupMock: attachView must have identity swizzle, depthSampleView DEPTH_BIT only with swz.
+    const unsigned attIdx = (unsigned)((uintptr_t)d32Swz->attachView - 500u);
+    const unsigned smpIdx = (unsigned)((uintptr_t)dsSwz->depthSampleView - 500u);
+    assert(dsDedupMock.aspects[attIdx] == VK_IMAGE_ASPECT_DEPTH_BIT);
+    assert(dsDedupMock.comps[attIdx].r == VK_COMPONENT_SWIZZLE_IDENTITY && dsDedupMock.comps[attIdx].a == VK_COMPONENT_SWIZZLE_IDENTITY);
+    assert(dsDedupMock.aspects[smpIdx] == VK_IMAGE_ASPECT_DEPTH_BIT);
+    assert(dsDedupMock.comps[smpIdx].r == VK_COMPONENT_SWIZZLE_R && dsDedupMock.comps[smpIdx].a == VK_COMPONENT_SWIZZLE_ONE);
+
+    rn_vk_render_batch_abort(batch);
+    rn_vk_render_destroy(&svk, rp);
+    rn_vk_image_destroy(&svk, d32Swz);
+    rn_vk_image_destroy(&svk, dsSwz);
+    pthread_mutex_destroy(&svk.slabLock);
+    pthread_mutex_destroy(&svk.retireLock);
+    pthread_mutex_destroy(&svk.renderPoolLock);
+    pthread_mutex_destroy(&svk.submitLock);
+}
+
+static size_t arena_req_bytes;
+static uint64_t arena_mem_seq;
+static void arena_buf_reqs(VkDevice d, VkBuffer b, VkMemoryRequirements *r) {
+    (void)d; (void)b;
+    r->size = arena_req_bytes ? arena_req_bytes : RN_VK_UPLOAD_ARENA_BYTES;
+    r->alignment = 256;
+    r->memoryTypeBits = 0x7;
+}
+static VkResult arena_create_buf(VkDevice d, const VkBufferCreateInfo *info, const VkAllocationCallbacks *a, VkBuffer *o) {
+    (void)d; (void)a;
+    arena_req_bytes = (size_t)info->size;
+    slabMock.bufs++;
+    *o = (VkBuffer)(uintptr_t)++arena_mem_seq;
+    return VK_SUCCESS;
+}
+static VkResult arena_alloc_mem(VkDevice d, const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *a, VkDeviceMemory *o) {
+    (void)d; (void)a;
+    slabMock.mems++;
+    *o = (VkDeviceMemory)calloc(1, (size_t)info->allocationSize);
+    return *o ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+static void arena_free_mem(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) {
+    (void)d; (void)a;
+    if (m) { slabMock.freedMems++; free((void *)m); }
+}
+static VkResult arena_map_mem(VkDevice d, VkDeviceMemory m, VkDeviceSize o, VkDeviceSize s, VkMemoryMapFlags f, void **p) {
+    (void)d; (void)o; (void)s; (void)f;
+    slabMock.maps++;
+    *p = (void *)m;
+    return VK_SUCCESS;
+}
+
+static void test_render_batch_upload_arena(void) {
+    arena_req_bytes = 0; arena_mem_seq = 0;
+    rn_vk svk;
+    init_slab_mock_vk(&svk);
+    svk.slabInit = 0;
+    svk.CreateBuffer = arena_create_buf;
+    svk.GetBufferMemoryRequirements = arena_buf_reqs;
+    svk.AllocateMemory = arena_alloc_mem;
+    svk.FreeMemory = arena_free_mem;
+    svk.MapMemory = arena_map_mem;
+
+    rn_vk_render_batch *b = rn_vk_render_batch_begin(&svk);
+    assert(b);
+    uint8_t payload[128];
+    for (unsigned i = 0; i < 84; i++) {
+        memset(payload, (int)(i + 1), sizeof(payload));
+        rn_vk_buffer *ubuf = NULL;
+        uint64_t off = UINT64_MAX;
+        assert(rn_vk_render_batch_upload(b, payload, sizeof(payload), 64, &ubuf, &off) == 1);
+        assert(ubuf && ubuf == b->curArena && (off % 64) == 0);
+        const uint8_t *mapped = (const uint8_t *)rn_vk_buffer_contents(ubuf) + off;
+        assert(mapped[0] == (uint8_t)(i + 1) && mapped[sizeof(payload) - 1] == (uint8_t)(i + 1));
+    }
+    assert(b->arenaCount == 1);
+
+    // Oversized (> 512 KiB) upload uses extraUploads cleanly.
+    const size_t bigSize = RN_VK_UPLOAD_ARENA_BYTES + 4096;
+    uint8_t *bigPayload = malloc(bigSize);
+    assert(bigPayload);
+    memset(bigPayload, 0x7b, bigSize);
+    rn_vk_buffer *bigBuf = NULL;
+    uint64_t bigOff = 999;
+    assert(rn_vk_render_batch_upload(b, bigPayload, bigSize, 16, &bigBuf, &bigOff) == 1);
+    assert(bigBuf && bigOff == 0 && b->extraUploadCount == 1);
+    const uint8_t *bigMapped = (const uint8_t *)rn_vk_buffer_contents(bigBuf);
+    assert(bigMapped[0] == 0x7b && bigMapped[bigSize - 1] == 0x7b);
+    free(bigPayload);
+
+    const unsigned memsAfterFirst = slabMock.mems;
+    assert(rn_vk_render_batch_finish(b) == 0);
+    assert(svk.uploadArenaPoolCount == 1);
+
+    // Next batch reuses the pooled arena with zero new VkDeviceMemory allocations.
+    rn_vk_render_batch *b2 = rn_vk_render_batch_begin(&svk);
+    assert(b2);
+    rn_vk_buffer *reuseBuf = NULL;
+    uint64_t reuseOff = 1;
+    memset(payload, 0x3c, sizeof(payload));
+    assert(rn_vk_render_batch_upload(b2, payload, 32, 16, &reuseBuf, &reuseOff) == 1);
+    assert(reuseBuf && reuseOff == 0 && slabMock.mems == memsAfterFirst);
+    rn_vk_render_batch_abort(b2);
+    assert(svk.uploadArenaPoolCount == 0);
+
+    while (svk.uploadArenaPoolCount) {
+        rn_vk_buffer *pooled = svk.uploadArenaPool[--svk.uploadArenaPoolCount];
+        rn_vk_buffer_destroy(&svk, pooled);
+    }
+    assert(image_cache_purge(&svk) >= 0);
+    pthread_mutex_destroy(&svk.slabLock);
+    pthread_mutex_destroy(&svk.retireLock);
+    pthread_mutex_destroy(&svk.renderPoolLock);
+    pthread_mutex_destroy(&svk.submitLock);
+}
+
+static void test_render_pass_state_dedup(void) {
+    memset(&dsDedupMock, 0, sizeof(dsDedupMock));
+    rn_vk dvk;
+    init_dedup_render_vk(&dvk);
+    dvk.eds = 1;
+    dvk.eds2 = 1;
+    dvk.dynamicRenderState = 1;
+    dvk.dynamicPrimRestart = 1;
+    dvk.CmdSetCullModeEXT = dedup_cull;
+    dvk.CmdSetFrontFaceEXT = dedup_face;
+    dvk.CmdSetPrimitiveTopologyEXT = dedup_topo;
+    dvk.CmdSetPrimitiveRestartEnableEXT = dedup_restart;
+    dvk.CmdSetDepthTestEnableEXT = dedup_dtest;
+    dvk.CmdSetDepthWriteEnableEXT = dedup_dwrite;
+    dvk.CmdSetDepthCompareOpEXT = dedup_dcmp;
+    dvk.CmdSetStencilTestEnableEXT = dedup_stest;
+    dvk.CmdSetStencilOpEXT = dedup_sop;
+    dvk.CmdSetStencilCompareMask = dyn_set_scm;
+    dvk.CmdSetStencilWriteMask = dyn_set_swm;
+
+    const uint32_t dummySpv[5] = {0x07230203u, 0x00010000u, 0, 1, 0};
+    rn_vk_render_desc rdescA = {
+        .vs = dummySpv, .vs_bytes = sizeof(dummySpv), .fs = dummySpv, .fs_bytes = sizeof(dummySpv),
+        .ntargets = 1, .target_formats = {RN_VK_RGBA8}, .topology = 3, .samples = 1,
+        .dynamic_state = 1,
+        .blend = {[0] = {.enabled = 0, .src_rgb = 1, .src_a = 1, .write_mask = 15}},
+    };
+    rn_vk_render *rpA = rn_vk_render_create(&dvk, &rdescA);
+    rdescA.blend[0].enabled = 1;
+    rn_vk_render *rpB = rn_vk_render_create(&dvk, &rdescA);
+    assert(rpA && rpB && rpA != rpB);
+
+    rn_vk_image c0 = {.img = (VkImage)(uintptr_t)31, .view = (VkImageView)(uintptr_t)131, .format = RN_VK_RGBA8,
+        .fmt = VK_FORMAT_R8G8B8A8_UNORM, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .w = 16, .h = 16, .d = 1, .levels = 1, .layers = 1, .texel = 4, .samples = VK_SAMPLE_COUNT_1_BIT, .color = 1, .initialized = 1};
+    const rn_vk_target tg = {.image = &c0};
+    rn_vk_draw draws[3] = {
+        {.pipe = rpA, .vertex_count = 3, .instance_count = 1, .has_viewport = 1, .viewport = {0, 0, 16, 16, 0, 1},
+         .has_scissor = 1, .scissor = {0, 0, 16, 16}, .has_dyn_state = 1, .dyn_topology = 3, .dyn_cull_mode = 2,
+         .dyn_front_cw = 0, .dyn_depth = {.depth_compare = VK_COMPARE_OP_ALWAYS}},
+        {.pipe = rpA, .vertex_count = 3, .instance_count = 1, .has_viewport = 1, .viewport = {0, 0, 16, 16, 0, 1},
+         .has_scissor = 1, .scissor = {0, 0, 16, 16}, .has_dyn_state = 1, .dyn_topology = 3, .dyn_cull_mode = 2,
+         .dyn_front_cw = 0, .dyn_depth = {.depth_compare = VK_COMPARE_OP_ALWAYS}},
+        {.pipe = rpB, .vertex_count = 3, .instance_count = 1, .has_viewport = 1, .viewport = {0, 0, 16, 16, 0, 1},
+         .has_scissor = 1, .scissor = {0, 0, 16, 16}, .has_dyn_state = 1, .dyn_topology = 4, .dyn_cull_mode = 1,
+         .dyn_front_cw = 1, .dyn_depth = {.depth_compare = VK_COMPARE_OP_LESS, .depth_write = 1}},
+    };
+
+    rn_vk_render_batch *batch = rn_vk_render_batch_begin(&dvk);
+    assert(batch && rn_vk_render_pass_ex(batch, &tg, 1, NULL, NULL, draws, 3) == 0);
+    // Draw 1 matches Draw 0 completely -> skipped duplicate bindPipeline, viewport, scissor, cull, face, topo.
+    assert(dsDedupMock.drawCalls == 3);
+    assert(dsDedupMock.bindPipeCalls == 2);
+    assert(dsDedupMock.vpCalls == 1 && dsDedupMock.scCalls == 1);
+    assert(dsDedupMock.cullCalls == 2 && dsDedupMock.faceCalls == 2 && dsDedupMock.topoCalls == 2);
+
+    // Second render pass in the same batch must reset cached pass state so draw 0 binds everything again.
+    assert(rn_vk_render_pass_ex(batch, &tg, 1, NULL, NULL, &draws[0], 1) == 0);
+    assert(dsDedupMock.drawCalls == 4);
+    assert(dsDedupMock.bindPipeCalls == 3);
+    assert(dsDedupMock.vpCalls == 2 && dsDedupMock.scCalls == 2);
+    assert(dsDedupMock.cullCalls == 3 && dsDedupMock.faceCalls == 3 && dsDedupMock.topoCalls == 3);
+
+    rn_vk_render_batch_abort(batch);
+    rn_vk_render_destroy(&dvk, rpA);
+    rn_vk_render_destroy(&dvk, rpB);
+    pthread_mutex_destroy(&dvk.slabLock);
+    pthread_mutex_destroy(&dvk.retireLock);
+    pthread_mutex_destroy(&dvk.renderPoolLock);
+    pthread_mutex_destroy(&dvk.submitLock);
+}
+
 static VkResult test_mock_create_sampler(VkDevice d, const VkSamplerCreateInfo *ci,
                                          const VkAllocationCallbacks *a, VkSampler *out) {
     (void)d; (void)ci; (void)a;
@@ -2405,6 +2737,9 @@ int main(void) {
 #ifdef __APPLE__
     test_async_reclaim_drain();
 #endif
+    test_depth_swizzle_and_sampled_views();
+    test_render_batch_upload_arena();
+    test_render_pass_state_dedup();
     pthread_mutex_destroy(&vk.retireLock);
     pthread_mutex_destroy(&vk.renderPoolLock);
     pthread_mutex_destroy(&vk.submitLock);
