@@ -58,6 +58,7 @@ class AMDRedNaviFB : public IOFramebuffer {
     uint32_t ghostTries {0};
     uint32_t pmTries {0};
     bool ghostGone {false};
+    bool hasModeTimings {false};
     uint32_t curMode {0};              // index into modes[]; the mode id WindowServer sees is index + 1
     uint32_t defaultMode {0};          // preferred / startup mode index (carries kDisplayModeDefaultFlag)
 
@@ -325,6 +326,7 @@ public:
         defaultMode = curMode;
         if (OSData *mt = OSDynamicCast(OSData, provider->getProperty("fb-mode-timings"))) {
             const size_t nTimings = mt->getLength() / sizeof(rn_mode);
+            hasModeTimings = nTimings > 0;
             const uint8_t *raw = static_cast<const uint8_t *>(mt->getBytesNoCopy());
             for (uint32_t i = 0; i < modeCount; i++) {
                 if (modes[i].probeIndex < nTimings) {
@@ -564,7 +566,7 @@ public:
     IOReturn getAttributeForConnection(IOIndex c, IOSelect attr, uintptr_t *value) APPLE_KEXT_OVERRIDE {
         note(4, attr);
         // IODisplay::readFramebufferEDID passes a null value pointer to ask only whether the attribute is supported.
-        uintptr_t scratch;
+        uintptr_t scratch = 0;
         if (!value) value = &scratch;
         IOReturn r;
         const AttrRec *ov4 = overrideFor(4, attr);
@@ -760,8 +762,9 @@ public:
     }
 
     IOReturn getDisplayModes(IODisplayModeID *ids) APPLE_KEXT_OVERRIDE {
+        if (!ids) return kIOReturnBadArgument;
         for (uint32_t i = 0; i < modeCount; i++) ids[i] = static_cast<IODisplayModeID>(i + 1);
-        noteMode(2, modeCount, ids ? ids[0] : 0, 0, 0, 0, 0, kIOReturnSuccess);
+        noteMode(2, modeCount, modeCount ? ids[0] : 0, 0, 0, 0, 0, kIOReturnSuccess);
         return kIOReturnSuccess;
     }
 
@@ -804,17 +807,11 @@ public:
         return kIOReturnSuccess;
     }
 
-    // With bit 0 of rednavi_fb_exp this answers the timing of the asked mode: the probe publishes every mode's
-    // timing as the property "fb-mode-timings" (an array of struct rn_mode, one per "fb-modes" entry, the index
-    // being the mode's probeIndex) and detailedTimingAt of navi33_fb.h turns the one asked into the
-    // IODetailedTimingInformationV2 the family expects. The current mode falls back to the "fb-timing" property
-    // (the mode on the wire) for probes that publish only that. The min and max pixel clocks are set equal to
-    // the pixel clock: that is what lets IOFramebuffer::setVBLTiming compute the period of the blank from the
-    // timing (IOGraphics source, IOFramebuffer.cpp). Other modes, a missing or unusable timing and the base
-    // class's own answer are unchanged: a zeroed structure with kIOTimingIDInvalid and no flags. Unverified on
-    // hardware.
+    // Native mode timings are available even when there is only one mode. Older
+    // probes can still supply just the on-wire timing through "fb-timing".
     IOReturn getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info) APPLE_KEXT_OVERRIDE {
-        if (!(fbExp() & 1) && modeCount <= 1) return IOFramebuffer::getTimingInfoForDisplayMode(mode, info);
+        if (!hasModeTimings && modeCount <= 1 && !(fbExp() & 1))
+            return IOFramebuffer::getTimingInfoForDisplayMode(mode, info);
         const uint32_t index = mode ? static_cast<uint32_t>(mode) - 1 : curMode;
         if (!info || mode > modeCount || index >= modeCount) return kIOReturnUnsupportedMode;
         bzero(info, sizeof(*info));
@@ -827,10 +824,12 @@ public:
         if (mt && rn_navi33::fb::detailedTimingAt(mt->getBytesNoCopy(), mt->getLength(),
                                                 modes[index].probeIndex, modes[index].w, modes[index].h, &dt))
             have = true;
-        if (!have && index == curMode) {
-            OSData *t = probe ? OSDynamicCast(OSData, probe->getProperty("fb-timing")) : nullptr;
+        if (!have && index == curMode && probe) {
+            OSObject *property = probe->copyProperty("fb-timing");
+            OSData *t = OSDynamicCast(OSData, property);
             if (t && rn_navi33::fb::detailedTiming(t->getBytesNoCopy(), t->getLength(), modes[index].w, modes[index].h, &dt))
                 have = true;
+            if (property) property->release();
         }
         if (have) {
             info->flags = kIODetailedTimingValid;
@@ -855,7 +854,9 @@ public:
         return kIOReturnSuccess;
     }
     IOReturn connectFlags(IOIndex index, IODisplayModeID mode, IOOptionBits *flags) APPLE_KEXT_OVERRIDE {
-        if (!(fbExp() & 2)) return IOFramebuffer::connectFlags(index, mode, flags);
+        if (!hasModeTimings && modeCount <= 1 && !(fbExp() & 2))
+            return IOFramebuffer::connectFlags(index, mode, flags);
+        if (index != 0) return kIOReturnBadArgument;
         const uint32_t idx = mode ? static_cast<uint32_t>(mode) - 1 : curMode;
         if (mode > modeCount || idx >= modeCount) return kIOReturnUnsupportedMode;
         if (flags) *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag |

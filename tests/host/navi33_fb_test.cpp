@@ -56,6 +56,18 @@ int main() {
           "the vertical timing");
     check(t.hSyncPositive && t.vSyncPositive, "both syncs are positive");
 
+    rn_mode timings[2];
+    memcpy(&timings[0], wireTiming, sizeof(rn_mode));
+    timings[0].pclk_khz = 148500;
+    timings[1] = timings[0];
+    timings[1].pclk_khz = 148352;
+    check(rn_navi33::fb::refreshFixed1616(timings[0]) == (60u << 16), "exact 60 Hz");
+    check(rn_navi33::fb::refreshFixed1616(timings[1]) == 3928241u, "59.94 Hz keeps its fractional refresh");
+    check(rn_navi33::fb::detailedTimingAt(timings, sizeof(timings), 1, 1920, 1080, &t) &&
+          t.pixelClockHz == 148352000u, "the requested mode gets its own pixel clock");
+    check(!rn_navi33::fb::detailedTimingAt(timings, sizeof(timings) - 1, 1, 1920, 1080, &t),
+          "a truncated alternate mode is refused");
+
     check(!rn_navi33::fb::detailedTiming(wireTiming, 31, 1920, 1080, &t), "a short blob is refused");
     check(!rn_navi33::fb::detailedTiming(wireTiming, sizeof(wireTiming), 1280, 720, &t),
           "a timing of another picture is refused");

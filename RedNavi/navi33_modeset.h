@@ -19,11 +19,13 @@
 //  - DIG1_TRANSMITTER_CONTROL is the 60-byte v1.7 layout; DISABLE and ENABLE were consumed and every DIG and
 //    DCCG register came back.
 //  - Changing the OTG timing alone on the running pipe (1080p60 to 1080p100) left the OPTC underflowing and
-//    the screen black. The sequence the probe runs now (plane blanked, OTG stopped, the HUBP delivery
-//    registers rescaled) is the answer to that and is UNVERIFIED on hardware.
+//    the screen black. Blanking the plane, stopping the OTG and rescaling HUBP delivery made a
+//    1080p75 to 1080p100 and back round trip work on the RX 7600 on 2026-11-29.
 //  - Reading DC_I2C_DATA with the I2C engine not owned took the card off the bus. The EDID read of the probe
-//    owns the engine first and reads the data register only after a transaction that finished; UNVERIFIED.
-// DisplayPort is recognised and refused: nothing of it was ever run on this card.
+//    owns the engine first and reads the data register only after a transaction that finished. This read
+//    obtained two EDID blocks from the VA27EHF in the 2026-11-29 HDMI test.
+// For DisplayPort SST the trained link stays on. The stream encoder and the OTG
+// pixel clock are retimed together for another EDID mode of the same resolution.
 //
 // Register offsets and bit fields are those of Linux dcn_3_2_1_offset.h and dcn_3_2_1_sh_mask.h, the command
 // layouts those of dmub_cmd.h and atomfirmware.h (MIT).
@@ -56,6 +58,9 @@ constexpr uint64_t kDentistVcoKhz = 4300000ull;
 namespace reg {
 // Segment 1 (DCCG)
 constexpr uint32_t kDentistDispclkCntl = 0x0064u;
+constexpr uint32_t kOtg0PixelRateCntl = 0x0080u;
+constexpr uint32_t kDpDto0Phase = 0x0081u;
+constexpr uint32_t kDpDto0Modulo = 0x0082u;
 constexpr uint32_t kSymClkEnable[5] = {0x00a0u, 0x00a1u, 0x00a2u, 0x00a3u, 0x00a4u};
 
 // Segment 2: DMCUB
@@ -134,6 +139,18 @@ constexpr uint32_t kDig0FeCntl = 0x208bu;
 constexpr uint32_t kDig0FifoCtrl0 = 0x2091u;
 constexpr uint32_t kDig0BeCntl = 0x20b1u;
 constexpr uint32_t kDig0BeEnCntl = 0x20b2u;
+constexpr uint32_t kDp0LinkCntl = 0x2108u;
+constexpr uint32_t kDp0PixelFormat = 0x2109u;
+constexpr uint32_t kDp0Config = 0x210bu;
+constexpr uint32_t kDp0StreamCntl = 0x210cu;
+constexpr uint32_t kDp0SteerFifo = 0x210du;
+constexpr uint32_t kDp0VidTiming = 0x2110u;
+constexpr uint32_t kDp0VidN = 0x2111u;
+constexpr uint32_t kDp0VidM = 0x2112u;
+constexpr uint32_t kDp0MsaTiming = 0x214cu; // four consecutive registers
+constexpr uint32_t kDp0DscCntl = 0x2152u;
+constexpr uint32_t kAux0Control = 0x1f50u;
+constexpr uint32_t kAuxStride = 0x1cu;
 } // namespace reg
 
 // Bit fields the sequences use.
@@ -167,6 +184,20 @@ constexpr uint32_t kFifoReadStartLevelMask = 0x7cu;
 constexpr uint32_t kFifoReadStartLevel7 = 7u << 2;
 constexpr uint32_t kFifoResetDone = 1u << 20;
 constexpr uint32_t kFifoError = 3u << 28;
+// DP stream encoder and DCCG
+constexpr uint32_t kDigSymclkFeOn = 1u << 24;
+constexpr uint32_t kDpLinkTrained = 1u << 4;
+constexpr uint32_t kDpStreamEnable = 1u << 0;
+constexpr uint32_t kDpStreamDisablePoint = 3u << 8;
+constexpr uint32_t kDpStreamDisableAtVblank = 2u << 8;
+constexpr uint32_t kDpStreamActive = 1u << 16;
+constexpr uint32_t kDpStreamConfigMask = kDpStreamEnable | kDpStreamDisablePoint | (1u << 20);
+constexpr uint32_t kDpSteerFifoReset = 1u << 0;
+constexpr uint32_t kDpMnGenerate = 1u << 8;
+constexpr uint32_t kDpNMultiply = 3u << 10;
+constexpr uint32_t kDpDtoEnabled = (1u << 4) | (1u << 7);
+constexpr uint32_t kDtoSourceMask = 3u << 12;
+constexpr uint32_t kDtoSourceDprefclk = 1u << 12;
 // DMCUB
 constexpr uint32_t kDmubEnable = 1u << 16;              // DMCUB_CNTL
 constexpr uint32_t kDmubMailboxReady = 1u << 1;         // DMCUB_SCRATCH0
@@ -209,6 +240,18 @@ enum class LinkType : uint8_t {
     DisplayPort = 1,
     Hdmi = 2,
     Dvi = 3,
+    Other = 4,
+};
+
+struct DpLink {
+    uint8_t aux {0xff};
+    uint8_t lanes {0};
+    uint8_t rate {0};              // DPCD LINK_BW_SET, in units of 270 MHz serial rate
+    uint8_t bitsPerPixel {0};
+    uint32_t dtoPhase {0};
+    uint32_t dtoModulo {0};
+    uint32_t bootPixelClockKhz {0};
+    uint16_t width {0}, height {0};
 };
 
 struct ActiveLink {
@@ -218,12 +261,14 @@ struct ActiveLink {
     uint8_t phyId {0};             // UNIPHY A=0..E=4
     uint8_t hpdSel {0};            // DIG_HPD_SELECT, 0-based
     uint8_t digMode {0};           // DIG_MODE (0 DP, 2 DVI, 3 HDMI)
-    uint8_t feMask {1};            // DIG_FE_SOURCE_SELECT: bit n is stream encoder n
+    uint8_t feMask {0};            // DIG_FE_SOURCE_SELECT: bit n is stream encoder n
+    uint8_t fe {0};                // the selected stream encoder
     uint8_t ddcLine {0xff};        // I2C line 0..4 of the connector, 0xff when not known
     uint8_t encoderObjId {0x1e};   // ENCODER_OBJECT_ID_INTERNAL_UNIPHY*
     uint8_t pllId {20};            // ATOM_COMBOPHY_PLL0 + PHY
     uint8_t connectorObjId {0x0c}; // 0x0c HDMI_TYPE_A, 0x13 DISPLAYPORT
     uint32_t maxTmdsKhz {kTmdsDefaultMaxKhz};   // the highest TMDS clock the monitor takes
+    DpLink dp {};
 };
 
 // ATOM encoder object ID for PHY A..E (ObjectID.h). Only PHY A was run.
@@ -233,25 +278,33 @@ inline uint8_t encoderObjectIdForPhy(uint8_t phyId) {
     return 0x21u;                 // ENCODER_OBJECT_ID_INTERNAL_UNIPHY2 (E)
 }
 
-// The output that is lit, from the registers of link encoder `dig` and of stream encoder 0. The caller reads
-// a link encoder only when its SYMCLKx_CLOCK_ENABLE bit 0 is set. The link has to be fed by stream encoder 0
-// alone and stream encoder 0 by OTG0: that is the pipe the probe knows.
-inline bool decodeActiveDig(uint8_t dig, uint32_t fe0Cntl, uint32_t beCntl, uint32_t beEnCntl, ActiveLink *out) {
-    if (!out || dig >= 5) return false;
-    if (fe0Cntl == 0xffffffffu || beCntl == 0xffffffffu || beEnCntl == 0xffffffffu) return false;
-    if (!(beEnCntl & 1u)) return false;                       // DIG_ENABLE
-    if (((beCntl >> 8) & 0x7fu) != 1u) return false;          // DIG_FE_SOURCE_SELECT: stream encoder 0 only
-    if ((fe0Cntl & 0x7u) != 0u) return false;                 // DIG_SOURCE_SELECT: OTG0
+// Return the single stream encoder selected by an enabled link. A multiple-stream
+// route cannot identify a single output for the framebuffer's pipe.
+inline int activeStreamEncoder(uint32_t beCntl, uint32_t beEnCntl) {
+    if (beCntl == 0xffffffffu || beEnCntl == 0xffffffffu || !(beEnCntl & 1u)) return -1;
+    const uint32_t source = (beCntl >> 8) & 0x7fu;
+    for (int fe = 0; fe < 5; fe++) {
+        if (source == (1u << fe)) return fe;
+    }
+    return -1;
+}
+
+// The lit output, from the registers of its link encoder and selected stream
+// encoder. The caller reads only clocked link encoders. OTG0 is our scanout.
+inline bool decodeActiveDig(uint8_t dig, uint32_t feCntl, uint32_t beCntl, uint32_t beEnCntl, ActiveLink *out) {
+    const int fe = activeStreamEncoder(beCntl, beEnCntl);
+    if (!out || dig >= 5 || fe < 0) return false;
+    if (feCntl == 0xffffffffu || (feCntl & 0x7u) != 0u) return false; // DIG_SOURCE_SELECT: OTG0
     const uint8_t mode = static_cast<uint8_t>((beCntl >> 16) & 0x7u);
     const uint8_t hpd = static_cast<uint8_t>((beCntl >> 28) & 0x7u);
-    if (hpd > 5) return false;
     ActiveLink l {};
     l.valid = true;
     l.dig = dig;
     l.phyId = dig;
     l.hpdSel = hpd;
     l.digMode = mode;
-    l.feMask = 1;
+    l.feMask = static_cast<uint8_t>((beCntl >> 8) & 0x7fu);
+    l.fe = static_cast<uint8_t>(fe);
     l.encoderObjId = encoderObjectIdForPhy(l.phyId);
     l.pllId = static_cast<uint8_t>(20u + l.phyId);
     if (mode == 0u || mode == 5u) {
@@ -264,15 +317,48 @@ inline bool decodeActiveDig(uint8_t dig, uint32_t fe0Cntl, uint32_t beCntl, uint
         l.type = LinkType::Dvi;
         l.connectorObjId = 0x0cu;
     } else {
-        return false;
+        l.type = LinkType::Other;
+        l.connectorObjId = 0;
     }
     *out = l;
     return true;
 }
 
-// Whether the probe can change the mode on this kind of link at all.
+inline bool dpSstRoute(const ActiveLink &link) {
+    return link.valid && link.type == LinkType::DisplayPort && link.digMode == 0 && link.hpdSel < 5;
+}
+
+inline bool dp8b10bRate(uint8_t rate) {
+    return rate == 0x06 || rate == 0x0a || rate == 0x14 || rate == 0x1e;
+}
+
+// Prefer the GOP's enabled AUX with the same HPD route. An unambiguous
+// configured engine also works if the GOP disabled AUX after reading EDID.
+inline int dpAuxEngine(const uint32_t (&controls)[5], uint8_t hpd) {
+    int configured = -1, enabled = -1;
+    for (int i = 0; i < 5; i++) {
+        const uint32_t value = controls[i];
+        if (value == 0xffffffffu || ((value >> 20) & 7u) != hpd) continue;
+        configured = configured == -1 ? i : -2;
+        if (value & 1u) enabled = enabled == -1 ? i : -2;
+    }
+    return enabled == -1 ? configured : enabled;
+}
+
+inline bool dpLanesTrained(const uint8_t (&status)[3], uint8_t lanes) {
+    if ((lanes != 1 && lanes != 2 && lanes != 4) || !(status[2] & 1u)) return false;
+    for (uint8_t i = 0; i < lanes; i++) {
+        if (((status[i / 2] >> ((i % 2) * 4)) & 7u) != 7u) return false;
+    }
+    return true;
+}
+
+// Whether the probe can change the mode on this link at all.
 inline bool linkSwitchable(const ActiveLink &link) {
-    return link.valid && (link.type == LinkType::Hdmi || link.type == LinkType::Dvi);
+    if (dpSstRoute(link)) return link.dp.dtoPhase && link.dp.dtoModulo && link.dp.bootPixelClockKhz &&
+                                link.dp.bitsPerPixel && dp8b10bRate(link.dp.rate);
+    return link.valid && link.feMask == 1 && link.hpdSel <= 5 &&
+           (link.type == LinkType::Hdmi || link.type == LinkType::Dvi);
 }
 
 // The highest TMDS clock for a monitor: what its HDMI data block names, the single-link limit when it names
@@ -304,6 +390,33 @@ inline uint32_t dispclkKhz(uint32_t dentist) {
     return static_cast<uint32_t>(4ull * kDentistVcoKhz / units);
 }
 
+// Reuse the measured calibration of the running DTO and keep its reference
+// clock and modulo. This also preserves the exact GOP phase on a round trip.
+inline uint32_t dpDtoPhase(const DpLink &link, uint32_t pixelClockKhz) {
+    if (!link.bootPixelClockKhz) return 0;
+    const uint64_t phase = (static_cast<uint64_t>(link.dtoPhase) * pixelClockKhz + link.bootPixelClockKhz / 2)
+                         / link.bootPixelClockKhz;
+    return phase <= 0xffffffffu ? static_cast<uint32_t>(phase) : 0;
+}
+
+inline void dpMsaTiming(const rn_mode &m, uint32_t (&msa)[4]) {
+    constexpr uint32_t negativeSync = 1u << 15;
+    const uint32_t hStart = static_cast<uint32_t>(m.hsync) + m.hbp;
+    const uint32_t vStart = static_cast<uint32_t>(m.vsync) + m.vbp;
+    const uint32_t hSync = m.hsync | (m.hsync_pos ? 0u : negativeSync);
+    const uint32_t vSync = m.vsync | (m.vsync_pos ? 0u : negativeSync);
+    msa[0] = (static_cast<uint32_t>(m.htotal) << 16) | m.vtotal;
+    msa[1] = (hStart << 16) | vStart;
+    msa[2] = (hSync << 16) | vSync;
+    msa[3] = (static_cast<uint32_t>(m.hactive) << 16) | m.vactive;
+}
+
+constexpr uint32_t kDpVideoN = 0x8000u;
+
+inline uint32_t dpVideoM(uint8_t linkRate, uint32_t pixelClockKhz) {
+    return linkRate ? static_cast<uint32_t>(static_cast<uint64_t>(kDpVideoN) * pixelClockKhz / (linkRate * 27000u)) : 0;
+}
+
 // Whether `link` carries m and its surface fits into maxSurfaceBytes (0: no limit). dispclk is the DISPCLK of
 // the pipe in kHz (0: not checked); the pixel clock needs 1.75% of headroom below it, as Linux keeps.
 inline bool modeSupportedOnLink(const ActiveLink &link, const rn_mode &m, uint64_t maxSurfaceBytes, uint32_t dispclk = 0) {
@@ -316,6 +429,12 @@ inline bool modeSupportedOnLink(const ActiveLink &link, const rn_mode &m, uint64
     if (static_cast<uint32_t>(m.vfp) + m.vsync + m.vbp + m.vactive != m.vtotal) return false;
     if (maxSurfaceBytes && surfaceBytes(m.hactive, m.vactive) > maxSurfaceBytes) return false;
     if (dispclk && static_cast<uint64_t>(m.pclk_khz) * 10175ull > static_cast<uint64_t>(dispclk) * 10000ull) return false;
+    if (dpSstRoute(link)) {
+        if (m.hactive != link.dp.width || m.vactive != link.dp.height || !dpDtoPhase(link.dp, m.pclk_khz)) return false;
+        // Bits per second in kHz units. Leave 3% of the 8b/10b payload for transport overhead.
+        const uint64_t payload = static_cast<uint64_t>(link.dp.rate) * 27000u * link.dp.lanes * 8u;
+        return static_cast<uint64_t>(m.pclk_khz) * link.dp.bitsPerPixel * 100u <= payload * 97u;
+    }
     return m.pclk_khz <= link.maxTmdsKhz && m.pclk_khz <= kTmdsNoScrambleMaxKhz;
 }
 
@@ -327,6 +446,14 @@ inline bool sameTiming(const rn_mode &measured, const rn_mode &m) {
     const uint32_t a = measured.pclk_khz, b = m.pclk_khz;
     const uint32_t d = a > b ? a - b : b - a;
     return b && static_cast<uint64_t>(d) * 200ull <= b;
+}
+
+inline bool sameDpTiming(const rn_mode &measured, const rn_mode &mode) {
+    if (!sameTiming(measured, mode)) return false;
+    uint32_t actual[4], requested[4];
+    dpMsaTiming(measured, actual);
+    dpMsaTiming(mode, requested);
+    return memcmp(actual, requested, sizeof(actual)) == 0;
 }
 
 // The registers of pipe 0 as the GOP left them, with the mode they belong to. Everything a mode needs that the
@@ -600,6 +727,11 @@ enum class Reason : uint32_t {
     Guard = 6,           // the last attempt never finished: nvram rednavi-modeset-guard says armed
     NoDdc = 7,           // no I2C line could be told from the registers
     NoEdid = 8,          // the EDID could not be read or is not valid
+    UnsupportedRoute = 9, // another transport or stream encoder, or no unique route
+    RestoreFailed = 10,   // the last switch failed and the previous mode could not be restored
+    NoDpAux = 11,         // no unique AUX route for the connected DP sink
+    NoDpLink = 12,        // the DP link does not have a supported trained configuration
+    NoDpClock = 13,       // the boot scanout does not use the supported DP DTO and SDR stream
 };
 
 } // namespace modeset

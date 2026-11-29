@@ -772,7 +772,7 @@ class RedNaviProbe : public IOService {
     void publishNavi33Framebuffer();   // the properties the framebuffer kext matches on (checkpoint 0.0.117)
     rn_mode navi33RnMode(const LiveTiming *timing = nullptr) const;   // the timing of the head as struct rn_mode of edid.h
     bool navi33DcnDevice(rn_navi33::dcn321::Device &dev, rn_navi33::dcn321::Reader &reader);
-    void navi33DcnTiming(const rn_navi33::dcn321::Snapshot &s, bool advancing,
+    void navi33DcnTiming(const rn_navi33::dcn321::Snapshot &s,
                          rn_navi33::dcn321::Device &dev, rn_navi33::dcn321::Reader &reader, LiveTiming &t);
     IOReturn dcnLab(const rn_uc_dcn_lab_op *ops, unsigned n, rn_uc_dcn_lab_result *out);
     bool dcnLabRetime();
@@ -789,6 +789,8 @@ class RedNaviProbe : public IOService {
     uint32_t navi33BootSurfBytes {0};
     uint64_t navi33Surf0Off {0};
     uint64_t navi33SlotCapacityBytes {0};
+    uint32_t navi33LinkCount {0};
+    bool navi33ModesetAsked {false};
     bool navi33ModesetReady {false};
     rn_navi33::modeset::Reason navi33ModesetReason {rn_navi33::modeset::Reason::NotAsked};
     uint32_t navi33DispclkKhz {0};
@@ -798,10 +800,19 @@ class RedNaviProbe : public IOService {
     bool navi33DmubCmd(const uint8_t *cmd);
     bool i2cReadBlock(uint32_t line, uint8_t segment, uint8_t offset, uint8_t *buf, uint32_t len);
     bool readEdidI2c(uint32_t line, uint8_t *out, uint32_t *outLen);
-    void navi33ProbeDisplayAndEdid(const rn_navi33::dcn321::Snapshot &s);
+    void navi33DetectDisplayLink();
+    bool navi33DpAux(uint32_t eng, uint32_t action, uint32_t address, uint8_t *data, uint32_t len,
+                    uint32_t *received = nullptr);
+    bool navi33DpReadEdid();
+    bool navi33DpReadLink(uint8_t aux, uint8_t &rate, uint8_t &lanes);
+    bool navi33DpLinkHealthy();
+    rn_navi33::modeset::Reason navi33PrepareDp(uint32_t b1, uint32_t b2);
+    rn_navi33::modeset::Reason navi33ReadTmdsEdid(uint32_t b2);
+    void navi33PrepareModeset();
+    void navi33PublishDisplay();
     void navi33PublishModeset();
     void navi33BuildModeList();
-    bool navi33ProgramMode(const rn_mode &m, uint64_t targetSurfOff, LiveTiming *measured, bool writeSize);
+    bool navi33ProgramMode(const rn_mode &m, uint64_t targetSurfOff, LiveTiming *measured, bool writeSize, bool restoring);
     IOReturn navi33SetModeLive(uint32_t index);
     // Why a buffer of the live surface could not be made (checkpoint 0.0.105). The code says which step refused, so a program that
     // cannot get the surface is not a guess.
@@ -1326,7 +1337,8 @@ private:
     bool dpTx(uint8_t action, uint8_t modeOrLane, uint8_t lanes, uint32_t symclk10k);
     bool dpcdWrite(uint32_t eng, uint32_t addr, const uint8_t *d, uint32_t n);
     bool dpcdRead(uint32_t eng, uint32_t addr, uint8_t *d, uint32_t n);
-    bool auxTransfer(uint32_t eng, uint32_t action, uint32_t addr, uint8_t *data, uint32_t len, uint32_t *status, uint32_t *reply);
+    bool auxTransfer(uint32_t eng, uint32_t action, uint32_t addr, uint8_t *data, uint32_t len,
+                     uint32_t *status, uint32_t *reply, uint32_t *received = nullptr);
     void dmcubSnapshot(const char *property);
     bool ipBase(uint16_t hwId, uint32_t *base, uint32_t idx = 0, uint32_t *major = nullptr, uint32_t *minor = nullptr, uint32_t *rev = nullptr);
     void navi33DcnState();
@@ -2067,7 +2079,7 @@ bool RedNaviProbe::navi33DcnDevice(rn_navi33::dcn321::Device &dev, rn_navi33::dc
 
 // The timing of the head from a snapshot of pipe 0 (checkpoint 0.0.118), the block navi33DcnState always ran,
 // into the LiveTiming it is given. The pixel clock is worked out from the measured period of a frame, as before.
-void RedNaviProbe::navi33DcnTiming(const rn_navi33::dcn321::Snapshot &s, bool advancing,
+void RedNaviProbe::navi33DcnTiming(const rn_navi33::dcn321::Snapshot &s,
                                    rn_navi33::dcn321::Device &dev, rn_navi33::dcn321::Reader &reader,
                                    LiveTiming &t) {
     // The timing of the head (checkpoint 0.0.113). The totals and the blanking come from the timing generator of the pipe,
@@ -2097,20 +2109,25 @@ void RedNaviProbe::navi33DcnTiming(const rn_navi33::dcn321::Snapshot &s, bool ad
         // the display engine, which holds only the divider of the clock and not its frequency. The clock is worked out
         // from the period itself and not from the refresh rate rounded to whole hertz, which would lose a percent of it.
         uint64_t periodNs = 0;
-        const bool timed = measureFramePeriod(dev, reader, &periodNs);
+        const bool timed = s.clockOn && s.otgEnabled && measureFramePeriod(dev, reader, &periodNs);
         t.refreshHz = timed && periodNs ? static_cast<uint32_t>((1000000000ull + periodNs / 2) / periodNs) : 0u;
         t.pclkKhz = timed && periodNs ? static_cast<uint32_t>((static_cast<uint64_t>(s.hTotal) * s.vTotal * 1000000ull + periodNs / 2) / periodNs) : 0u;
         t.framePeriodNs = periodNs;
         t.vBlankStart = s.vBlankReg & 0x7fffu;
-        t.phaseValid = timed && advancing && s.clockOn && s.otgEnabled && t.timingAgrees;
+        t.phaseValid = timed && periodNs && t.timingAgrees;
     } else {
         t.valid = false;
     }
 }
 
 void RedNaviProbe::navi33DcnState() {
+    namespace dcn = rn_navi33::dcn321;
     uint32_t delayMs = 0;
-    if (!PE_parse_boot_argn("rednavi_navi33_dcn_state", &delayMs, sizeof(delayMs))) return;
+    const bool explicitSurvey = PE_parse_boot_argn("rednavi_navi33_dcn_state", &delayMs, sizeof(delayMs));
+    if (!explicitSurvey) {
+        uint32_t fbArg = 0;
+        if (!PE_parse_boot_argn("rednavi_navi33_fb", &fbArg, sizeof(fbArg)) || fbArg != 1) return;
+    }
     // The live surface (checkpoint 0.0.105) is only exposed when the operator asks for it: a program that writes into it paints over the
     // desktop of the system.
     uint32_t liveOptIn = 0;
@@ -2121,6 +2138,15 @@ void RedNaviProbe::navi33DcnState() {
     if (!navi33DcnDevice(dev, reader)) {
         IOLog("RedNavi: DCN: the discovery table has no DMU base 2\n");
         return;
+    }
+    if (!explicitSurvey) {
+        // Only survey the firmware's primary scanout automatically when its timing generator is running.
+        uint64_t ctlAt = 0, clkAt = 0;
+        uint32_t ctl = 0, clk = 0;
+        if (dcn::offset(dev, 0, dcn::kOtgControl, ctlAt) != dcn::Error::Ok ||
+            dcn::offset(dev, 0, dcn::kOtgClock, clkAt) != dcn::Error::Ok ||
+            !reader.read32(reader.context, clkAt, &clk) || clk == 0xffffffffu || !(clk & 0x100u) ||
+            !reader.read32(reader.context, ctlAt, &ctl) || ctl == 0xffffffffu || !(ctl & 1u)) return;
     }
     const uint32_t base = static_cast<uint32_t>(dev.segment2Dwords);
     const uint32_t major = dev.dcnVersion >> 16, minor = (dev.dcnVersion >> 8) & 0xffu, rev = dev.dcnVersion & 0xffu;
@@ -2163,15 +2189,13 @@ void RedNaviProbe::navi33DcnState() {
     navi33Surf0Off = liveSurface.off;
     // The timing of the head (checkpoint 0.0.113), into liveTiming as always; the lab retime computes into a
     // temporary first (checkpoint 0.0.118).
-    navi33DcnTiming(s, advancing, dev, reader, liveTiming);
-    // Discover the active output (HDMI or DVI only), capture the pipe 0 baseline, attach to the running
-    // DMCUB, and read the connected monitor's EDID so macOS can list and switch every supported mode.
-    // Opt-in like every stage that writes: rednavi_navi33_modeset=1, and only when the timing of the pipe
-    // decoded cleanly. When it is not asked nothing new is read or written; the property still says why.
+    navi33DcnTiming(s, dev, reader, liveTiming);
+    // Detect the route of the running scanout independently of the guarded EDID and modeset path.
+    if (s.clockOn && s.otgEnabled && (advancing || liveTiming.framePeriodNs)) navi33DetectDisplayLink();
     uint32_t modesetArg = 0;
-    PE_parse_boot_argn("rednavi_navi33_modeset", &modesetArg, sizeof(modesetArg));
-    if (modesetArg == 1) {
-        if (liveTiming.timingAgrees) navi33ProbeDisplayAndEdid(s);
+    navi33ModesetAsked = PE_parse_boot_argn("rednavi_navi33_modeset", &modesetArg, sizeof(modesetArg)) && modesetArg == 1;
+    if (navi33ModesetAsked) {
+        if (liveTiming.phaseValid) navi33PrepareModeset();
         else navi33ModesetReason = rn_navi33::modeset::Reason::TimingDisagrees;
     }
     navi33PublishModeset();
@@ -2228,6 +2252,7 @@ void RedNaviProbe::navi33DcnState() {
     if (liveSurface.valid && liveTiming.valid)
         navi33BuildModeList();
     navi33PublishModeset();
+    navi33PublishDisplay();
     const char *const pn[38] = {
         "dcn_version", "dcn_base", "bar_dwords", "pipe", "frame", "frame_again", "advancing",
         "otg_enabled", "clock_on", "update_locked", "flip_pending", "pixel_format", "swizzle",
@@ -2421,16 +2446,13 @@ bool RedNaviProbe::dcnLabRetime() {
     rn_navi33::dcn321::Device dev;
     rn_navi33::dcn321::Reader reader;
     if (!navi33DcnDevice(dev, reader)) return false;
-    rn_navi33::dcn321::Snapshot s, again;
+    rn_navi33::dcn321::Snapshot s;
     if (rn_navi33::dcn321::snapshot(dev, reader, 0, s) != rn_navi33::dcn321::Error::Ok) return false;
-    IOSleep(20);
-    if (rn_navi33::dcn321::snapshot(dev, reader, 0, again) != rn_navi33::dcn321::Error::Ok) return false;
-    const bool advancing = rn_navi33::dcn321::frameAdvanced(s.frame, again.frame);
-    if (!liveSurface.valid || !s.otgEnabled || !s.clockOn || !advancing ||
+    if (!liveSurface.valid || !s.otgEnabled || !s.clockOn ||
         s.viewportWidth != liveSurface.width || s.viewportHeight != liveSurface.height ||
         s.pitchPixels * 4u != liveSurface.pitchBytes) return false;
     LiveTiming t;
-    navi33DcnTiming(s, advancing, dev, reader, t);
+    navi33DcnTiming(s, dev, reader, t);
     if (!t.valid || !t.phaseValid || t.framePeriodNs == 0) return false;
     liveTiming = t;
     // The same answers the boot-time publish gives, now with the new timing.
@@ -2443,6 +2465,7 @@ bool RedNaviProbe::dcnLabRetime() {
                             liveTiming.htotal, liveTiming.vtotal, liveTiming.pclkKhz,
                             liveTiming.timingAgrees ? 1u : 0u};
     rnPublish(this, "navi33-lab-retime", rn, rv, 6);
+    navi33PublishDisplay();
     return true;
 }
 
@@ -2505,25 +2528,32 @@ void RedNaviProbe::dumpVbios() {
 
 // One AUX transaction on engine `eng`, mirroring acquire_engine / submit_channel_request / read_channel_reply in dce_aux.c.
 // action is the command nibble already shifted left by 4 (DP read 0x90, I2C write+MOT 0x40, I2C read 0x10, I2C read+MOT 0x50).
-bool RedNaviProbe::auxTransfer(uint32_t eng, uint32_t action, uint32_t addr, uint8_t *data, uint32_t len, uint32_t *status, uint32_t *reply) {
+bool RedNaviProbe::auxTransfer(uint32_t eng, uint32_t action, uint32_t addr, uint8_t *data, uint32_t len,
+                               uint32_t *status, uint32_t *reply, uint32_t *received) {
     uint32_t dmu = 0;
     if (!ipBase(kRNHwIdDmu, &dmu, 2)) return false;
-    uint32_t base = dmu + 0x1f50 + eng * 0x1c;           // DP_AUXn_AUX_CONTROL
+    const uint32_t base = dmu + rn_navi33::modeset::reg::kAux0Control + eng * rn_navi33::modeset::reg::kAuxStride;
     auto R = [&](uint32_t d) { return rd((base + d) * 4); };
     auto W = [&](uint32_t d, uint32_t v) { wr((base + d) * 4, v); };
     const uint32_t CONTROL = 0, SWCTL = 1, ARB = 2, INTC = 3, STAT = 4, DATA = 6;
     bool isWrite = (action == 0x80) || (action == 0x00) || (action == 0x40);
     *status = 0; *reply = 0xFF;
+    if (received) *received = 0;
+    if (eng >= 5 || len > 16 || (static_cast<uint64_t>(base) + DATA + 1) * 4 > regs->getLength()) return false;
 
-    if (!(R(CONTROL) & 1)) W(CONTROL, R(CONTROL) | 1);                    // AUX_EN
-    W(ARB, R(ARB) | (1u << 16));                                           // AUX_SW_USE_AUX_REG_REQ
-    if (((R(ARB) >> 2) & 3) != 1) { *status = R(ARB); W(ARB, (R(ARB) & ~(1u << 16)) | (1u << 17)); return false; }   // SW_CAN_ACCESS_AUX
+    const uint32_t control = R(CONTROL), arbitration = R(ARB);
+    if (control == 0xffffffffu || arbitration == 0xffffffffu) return false;
+    if (!(control & 1)) W(CONTROL, control | 1);                           // AUX_EN
+    W(ARB, arbitration | (1u << 16));                                     // AUX_SW_USE_AUX_REG_REQ
+    auto releaseAux = [&]() { W(ARB, (R(ARB) & ~(1u << 16)) | (1u << 17)); };
+    if (((R(ARB) >> 2) & 3) != 1) { *status = R(ARB); releaseAux(); return false; }  // SW_CAN_ACCESS_AUX
 
     W(INTC, R(INTC) | (1u << 1));                                          // AUX_SW_DONE_ACK
     for (int i = 0; i < 100 && (R(STAT) & 1); i++) IODelay(100);
+    if (R(STAT) & 1) { *status = R(STAT); releaseAux(); return false; }
 
     uint32_t wr_bytes = (len ? 4 : 3) + (isWrite ? len : 0);
-    W(SWCTL, (R(SWCTL) & ~((0xFu << 4) | (0xFFFFu << 16))) | (0u << 4) | (wr_bytes << 16));
+    W(SWCTL, (R(SWCTL) & ~((0xFu << 4) | (0x1fu << 16))) | (wr_bytes << 16));
     // AUX_SW_INDEX 0, AUX_SW_DATA_RW 0, autoincrement disabled for the first byte only
     uint32_t v = (1u << 31) | ((action | ((addr >> 16) & 0xF)) << 8);
     W(DATA, v);
@@ -2540,7 +2570,7 @@ bool RedNaviProbe::auxTransfer(uint32_t eng, uint32_t action, uint32_t addr, uin
     *status = st;
     bool ok = false;
     uint32_t count = (st >> 24) & 0x1F;
-    const uint32_t bad = (1u << 7) | (7u << 4) | (1u << 9) | (1u << 14) | (1u << 20) | (1u << 22) | (1u << 23);   // timeouts, HPD disconnect, invalid reply bits
+    const uint32_t bad = (0x1fu << 4) | (1u << 9) | (1u << 14) | (1u << 20) | (1u << 22) | (1u << 23);
     if (done && !(st & bad) && count) {
         W(DATA, 0);                                                        // AUX_SW_INDEX = 0
         W(DATA, 1u << 31);                                                 // AUX_SW_AUTOINCREMENT_DISABLE
@@ -2548,12 +2578,15 @@ bool RedNaviProbe::auxTransfer(uint32_t eng, uint32_t action, uint32_t addr, uin
         uint32_t first = (R(DATA) >> 8) & 0xFF;
         *reply = first >> 4;
         if (*reply == 0) {
-            uint32_t n = count - 1;
-            for (uint32_t i = 0; i < n && i < len; i++) data[i] = (R(DATA) >> 8) & 0xFF;
-            ok = true;
+            const uint32_t n = count - 1;
+            ok = isWrite || n == len || (received && n && n < len);
+            if (ok && !isWrite) {
+                for (uint32_t i = 0; i < n; i++) data[i] = (R(DATA) >> 8) & 0xFF;
+                if (received) *received = n;
+            }
         }
     }
-    W(ARB, (R(ARB) & ~(1u << 16)) | (1u << 17));                           // release: DONE_USING_AUX_REG, clear USE request
+    releaseAux();
     return ok;
 }
 
@@ -8955,41 +8988,152 @@ bool RedNaviProbe::readEdidI2c(uint32_t line, uint8_t *out, uint32_t *outLen) {
     return true;
 }
 
-// The boot-time probe of the display path, opt-in. Finds the lit output (HDMI or
-// DVI only; DisplayPort is recognised and refused), captures the registers of pipe
-// 0 as the GOP left them, attaches to the running DMCUB, finds the DDC line of the
-// connector and reads the EDID through the I2C engine of the display. Every failure
-// sets navi33ModesetReason and leaves navi33ModesetReady false; the only things
-// written to the hardware here are the I2C transactions themselves.
-void RedNaviProbe::navi33ProbeDisplayAndEdid(const rn_navi33::dcn321::Snapshot &s) {
+// Read the transport from the DIG back end of the live OTG0 route. Skip gated
+// encoders and do not guess which port owns the display if the pipe is cloned.
+void RedNaviProbe::navi33DetectDisplayLink() {
     using namespace rn_navi33::modeset;
-    (void)s;
-    navi33ModesetReady = false;
-    navi33ModesetReason = Reason::Ok;
+    navi33Link = {};
+    navi33LinkCount = 0;
+    uint32_t b1 = 0, b2 = 0;
+    if (!ipBase(kRNHwIdDmu, &b1, 1) || !ipBase(kRNHwIdDmu, &b2, 2)) return;
+    const auto read = [&](uint32_t base, uint32_t regOffset) -> uint32_t {
+        const uint64_t offset = (static_cast<uint64_t>(base) + regOffset) * 4;
+        return offset + 4 <= regs->getLength() ? rd(static_cast<uint32_t>(offset)) : 0xffffffffu;
+    };
+    for (uint32_t be = 0; be < 5; be++) {
+        const uint32_t sym = read(b1, reg::kSymClkEnable[be]);
+        if (sym == 0xffffffffu || !(sym & 1u)) continue;
+        const uint32_t beCntl = read(b2, reg::kDig0BeCntl + be * reg::kDigStride);
+        const uint32_t beEn = read(b2, reg::kDig0BeEnCntl + be * reg::kDigStride);
+        const int fe = activeStreamEncoder(beCntl, beEn);
+        if (fe < 0) continue;
+        const uint32_t feCntl = read(b2, reg::kDig0FeCntl + static_cast<uint32_t>(fe) * reg::kDigStride);
+        ActiveLink link;
+        if (decodeActiveDig(static_cast<uint8_t>(be), feCntl, beCntl, beEn, &link)) {
+            ++navi33LinkCount;
+            navi33Link = navi33LinkCount == 1 ? link : ActiveLink {};
+        }
+    }
+}
+
+bool RedNaviProbe::navi33DpAux(uint32_t eng, uint32_t action, uint32_t address, uint8_t *data, uint32_t len,
+                               uint32_t *received) {
+    for (unsigned i = 0; i < 7; i++) {
+        uint32_t status = 0, reply = 0;
+        if (auxTransfer(eng, action, address, data, len, &status, &reply, received)) return true;
+        // Both the AUX receiver and the tunneled I2C device can ask for a retry.
+        if (reply != 2 && reply != 8) break;
+        IODelay(500);
+    }
+    return false;
+}
+
+bool RedNaviProbe::navi33DpReadEdid() {
+    const uint8_t aux = navi33Link.dp.aux;
+    const uint8_t header[] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
+    navi33EdidLen = 0;
+    unsigned blocks = 1;
+    for (unsigned b = 0; b < blocks; b++) {
+        uint8_t segment = static_cast<uint8_t>(b / 2);
+        uint8_t offset = static_cast<uint8_t>((b % 2) * 128);
+        uint8_t *data = navi33EdidRaw + b * 128;
+        bool ok = (!segment || navi33DpAux(aux, 0x40, 0x30, &segment, 1)) &&
+                  navi33DpAux(aux, 0x40, 0x50, &offset, 1);
+        uint32_t at = 0;
+        while (ok && at < 128) {
+            const uint32_t remaining = 128 - at;
+            uint32_t received = 0;
+            ok = navi33DpAux(aux, 0x50, 0x50, data + at, remaining < 16 ? remaining : 16, &received);
+            at += received;
+        }
+        // Send STOP even when a partial I2C reply left a MOT transfer open.
+        const bool stopped = navi33DpAux(aux, 0x10, 0x50, nullptr, 0);
+        if (!ok || !stopped) break;
+        uint8_t sum = 0;
+        for (unsigned i = 0; i < 128; i++) sum = static_cast<uint8_t>(sum + data[i]);
+        if (sum || (b == 0 && memcmp(data, header, sizeof(header)) != 0)) break;
+        navi33EdidLen += 128;
+        if (b == 0) blocks = data[126] > 3 ? 4 : 1u + data[126];
+    }
+    return navi33EdidLen >= 128;
+}
+
+bool RedNaviProbe::navi33DpReadLink(uint8_t aux, uint8_t &rate, uint8_t &lanes) {
+    using namespace rn_navi33::modeset;
+    uint8_t settings[9] {}, status[3] {};
+    // LINK_BW_SET through MAIN_LINK_CHANNEL_CODING_SET, then lane status.
+    if (!navi33DpAux(aux, 0x90, 0x100, settings, sizeof(settings)) ||
+        !navi33DpAux(aux, 0x90, 0x202, status, sizeof(status))) return false;
+    rate = settings[0];
+    lanes = settings[1] & 0x1fu;
+    return dp8b10bRate(rate) && (settings[2] & 0xfu) == 0 && settings[8] <= 1 && dpLanesTrained(status, lanes);
+}
+
+bool RedNaviProbe::navi33DpLinkHealthy() {
+    const auto &dp = navi33Link.dp;
+    uint8_t rate = 0, lanes = 0;
+    return navi33DpReadLink(dp.aux, rate, lanes) && rate == dp.rate && lanes == dp.lanes;
+}
+
+rn_navi33::modeset::Reason RedNaviProbe::navi33PrepareDp(uint32_t b1, uint32_t b2) {
+    using namespace rn_navi33::modeset;
+    auto &dp = navi33Link.dp;
+    const uint32_t so = navi33Link.fe * reg::kDigStride;
+    const uint32_t lo = navi33Link.dig * reg::kDigStride;
+    const auto R2 = [&](uint32_t offset) { return rd((b2 + offset) * 4); };
+    const uint32_t pixelRate = rd((b1 + reg::kOtg0PixelRateCntl) * 4);
+    dp.dtoPhase = rd((b1 + reg::kDpDto0Phase) * 4);
+    dp.dtoModulo = rd((b1 + reg::kDpDto0Modulo) * 4);
+    const uint32_t format = R2(reg::kDp0PixelFormat + so);
+    const uint32_t dsc = R2(reg::kDp0DscCntl + so);
+    const uint32_t stream = R2(reg::kDp0StreamCntl + so);
+    const uint32_t link = R2(reg::kDp0LinkCntl + lo);
+    const uint32_t config = R2(reg::kDp0Config + lo);
+    const char *const names[] = {"pixel_rate", "dto_phase", "dto_modulo", "format", "dsc", "stream", "link", "config"};
+    const uint32_t values[] = {pixelRate, dp.dtoPhase, dp.dtoModulo, format, dsc, stream, link, config};
+    rnPublish(this, "navi33-dp-boot", names, values, sizeof(values) / sizeof(values[0]));
+
+    // This path keeps the existing DPREFCLK, one pixel per cycle, and the sink's color format.
+    const uint32_t depth = (format >> 24) & 7u;
+    if ((pixelRate & (bit::kDtoSourceMask | bit::kDpDtoEnabled)) != (bit::kDtoSourceDprefclk | bit::kDpDtoEnabled) ||
+        !dp.dtoPhase || dp.dtoPhase == 0xffffffffu || !dp.dtoModulo || dp.dtoModulo == 0xffffffffu ||
+        (format & 0x40000007u) || depth > 2 || (dsc & 1u)) return Reason::NoDpClock;
+    if (stream == 0xffffffffu || link == 0xffffffffu || config == 0xffffffffu ||
+        (stream & (bit::kDpStreamEnable | bit::kDpStreamActive)) != (bit::kDpStreamEnable | bit::kDpStreamActive) ||
+        !(link & bit::kDpLinkTrained)) return Reason::NoDpLink;
+    dp.bitsPerPixel = static_cast<uint8_t>((6 + 2 * depth) * 3);
+    dp.bootPixelClockKhz = liveTiming.pclkKhz;
+    dp.width = liveTiming.hactive;
+    dp.height = liveTiming.vactive;
+
+    uint32_t controls[5];
+    for (unsigned i = 0; i < 5; i++) controls[i] = R2(reg::kAux0Control + i * reg::kAuxStride);
+    const int aux = dpAuxEngine(controls, navi33Link.hpdSel);
+    if (aux < 0) return Reason::NoDpAux;
+    dp.aux = static_cast<uint8_t>(aux);
+    navi33GuardSet("armed-dp-aux");
+    const bool trained = navi33DpReadLink(dp.aux, dp.rate, dp.lanes) && dp.lanes == ((config & 3u) + 1u);
+    const bool edid = trained && navi33DpReadEdid();
+    navi33GuardSet("idle");
+    if (!trained) return Reason::NoDpLink;
+    return edid ? Reason::Ok : Reason::NoEdid;
+}
+
+// Prepare the live link and capture its firmware-programmed pipe before publishing selectable modes.
+void RedNaviProbe::navi33PrepareModeset() {
+    using namespace rn_navi33::modeset;
     if (navi33GuardArmed()) { navi33ModesetReason = Reason::Guard; return; }
-    // The lit output: the link encoder whose clock is on, fed by stream encoder 0
-    // alone, which is fed by OTG0 — the pipe this driver knows. The first hit wins.
+    if (navi33LinkCount > 1) { navi33ModesetReason = Reason::UnsupportedRoute; return; }
+    if (!navi33Link.valid) { navi33ModesetReason = Reason::NoLink; return; }
+    if (!dpSstRoute(navi33Link) && !linkSwitchable(navi33Link)) {
+        navi33ModesetReason = navi33Link.type == LinkType::DisplayPort ? Reason::DisplayPort : Reason::UnsupportedRoute;
+        return;
+    }
     uint32_t b1 = 0, b2 = 0;
     if (!ipBase(kRNHwIdDmu, &b1, 1) || !ipBase(kRNHwIdDmu, &b2, 2)) {
         navi33ModesetReason = Reason::NoLink;
         return;
     }
-    uint32_t fe0 = 0;
-    bool fe0Read = false;
-    for (uint32_t be = 0; be < 5; be++) {
-        const uint32_t sym = rd((b1 + reg::kSymClkEnable[be]) * 4);
-        if (sym == 0xffffffffu || !(sym & 1u)) continue;
-        if (!fe0Read) { fe0 = rd((b2 + reg::kDig0FeCntl) * 4); fe0Read = true; }
-        const uint32_t beCntl = rd((b2 + reg::kDig0BeCntl + be * reg::kDigStride) * 4);
-        const uint32_t beEn = rd((b2 + reg::kDig0BeEnCntl + be * reg::kDigStride) * 4);
-        ActiveLink link;
-        if (decodeActiveDig(static_cast<uint8_t>(be), fe0, beCntl, beEn, &link)) {
-            navi33Link = link;
-            break;
-        }
-    }
-    if (!navi33Link.valid) { navi33ModesetReason = Reason::NoLink; return; }
-    if (!linkSwitchable(navi33Link)) { navi33ModesetReason = Reason::DisplayPort; return; }
     // The baseline: the registers of pipe 0 as the GOP left them, and the mode they
     // belong to (dsclLbCtrl is read later, only when a size change needs it).
     navi33Baseline = PipeBaseline {};
@@ -9019,13 +9163,35 @@ void RedNaviProbe::navi33ProbeDisplayAndEdid(const rn_navi33::dcn321::Snapshot &
     navi33Baseline.hubpreqRefToPix = rd((b2 + reg::kHubpreqRefFreqToPix) * 4);
     navi33Baseline.dentistDispclk = rd((b1 + reg::kDentistDispclkCntl) * 4);
     navi33DispclkKhz = dispclkKhz(navi33Baseline.dentistDispclk);
+    navi33ModesetReason = dpSstRoute(navi33Link) ? navi33PrepareDp(b1, b2) : navi33ReadTmdsEdid(b2);
+    if (navi33ModesetReason != Reason::Ok) return;
+    publishModes(navi33EdidRaw, navi33EdidLen);
+    if (edidInfo.mode_count == 0) { navi33ModesetReason = Reason::NoEdid; return; }
+    if (OSData *d = OSData::withBytes(navi33EdidRaw, navi33EdidLen)) { setProperty("edid", d); d->release(); }
+    if (dpSstRoute(navi33Link)) {
+        for (unsigned i = 0; i < edidInfo.mode_count; i++) {
+            const rn_mode &mode = edidInfo.modes[i];
+            if (sameDpTiming(navi33Baseline.mode, mode)) {
+                navi33Link.dp.bootPixelClockKhz = mode.pclk_khz;
+                navi33Baseline.mode.pclk_khz = mode.pclk_khz;
+                break;
+            }
+        }
+    } else {
+        navi33Link.maxTmdsKhz = tmdsLimitKhz(navi33Link.type, edidInfo.hdmi ? edidInfo.max_tmds_mhz : 0);
+    }
+    navi33ModesetReady = true;
+}
+
+rn_navi33::modeset::Reason RedNaviProbe::navi33ReadTmdsEdid(uint32_t b2) {
+    using namespace rn_navi33::modeset;
     // The DMCUB the GOP started: the commands of a mode change go through it.
-    if (!navi33AttachDmub()) { navi33ModesetReason = Reason::NoDmub; return; }
+    if (!navi33AttachDmub()) return Reason::NoDmub;
     // The DDC line of the connector, from what the GOP left in the I2C registers.
     uint32_t speed[5];
     for (uint32_t i = 0; i < 5; i++) speed[i] = rd((b2 + reg::kDcI2cDdcSpeedBase + i * 2) * 4);
     const uint8_t ddc = pickDdcLine(rd((b2 + reg::kDcI2cControl) * 4), speed);
-    if (ddc == 0xff) { navi33ModesetReason = Reason::NoDdc; return; }
+    if (ddc == 0xff) return Reason::NoDdc;
     navi33Link.ddcLine = ddc;
     // The EDID, read through the I2C engine of the display. The guard stays armed
     // for the whole read: a hang in it must stop the next boot from trying again.
@@ -9041,14 +9207,7 @@ void RedNaviProbe::navi33ProbeDisplayAndEdid(const rn_navi33::dcn321::Snapshot &
                                rd((b2 + reg::kDcI2cArbitration) * 4), rd((b2 + reg::kDcI2cSwStatus) * 4)};
         rnPublish(this, "navi33-i2c", in, iv, sizeof(iv) / sizeof(iv[0]));
     }
-    if (!edidOk) { navi33ModesetReason = Reason::NoEdid; return; }
-    { OSData *d = OSData::withBytes(navi33EdidRaw, navi33EdidLen); if (d) { setProperty("edid", d); d->release(); } }
-    publishModes(navi33EdidRaw, navi33EdidLen);
-    if (edidInfo.mode_count == 0) { navi33ModesetReason = Reason::NoEdid; return; }
-    // The link can carry what its kind and the monitor allow.
-    navi33Link.maxTmdsKhz = tmdsLimitKhz(navi33Link.type, edidInfo.hdmi ? edidInfo.max_tmds_mhz : 0);
-    navi33ModesetReady = true;
-    navi33ModesetReason = Reason::Ok;
+    return edidOk ? Reason::Ok : Reason::NoEdid;
 }
 
 // The state of the mode-change feature as ioreg properties: whether it was asked
@@ -9056,15 +9215,65 @@ void RedNaviProbe::navi33ProbeDisplayAndEdid(const rn_navi33::dcn321::Snapshot &
 // not, and what the mode list holds. Called at the end of navi33DcnState (after
 // navi33BuildModeList) and after every switch.
 void RedNaviProbe::navi33PublishModeset() {
-    static uint32_t asked = 0, askedRead = 0;
-    if (!askedRead) { askedRead = 1; PE_parse_boot_argn("rednavi_navi33_modeset", &asked, sizeof(asked)); }
     const char *const n[] = {"asked", "ready", "reason", "link_type", "dig", "hpd", "ddc_line", "dig_mode",
-                             "max_tmds_khz", "dispclk_khz", "edid_bytes", "modes", "current"};
-    const uint32_t v[] = {asked, navi33ModesetReady ? 1u : 0u, static_cast<uint32_t>(navi33ModesetReason),
+                             "max_tmds_khz", "dispclk_khz", "edid_bytes", "modes", "current", "stream_encoder",
+                             "dp_aux", "dp_link_rate", "dp_lane_count", "dp_bits_per_pixel"};
+    const uint32_t v[] = {navi33ModesetAsked ? 1u : 0u, navi33ModesetReady ? 1u : 0u, static_cast<uint32_t>(navi33ModesetReason),
                           static_cast<uint32_t>(navi33Link.type), navi33Link.dig, navi33Link.hpdSel,
                           navi33Link.ddcLine, navi33Link.digMode, navi33Link.maxTmdsKhz, navi33DispclkKhz,
-                          navi33EdidLen, navi33ModeCount, navi33CurModeIdx};
+                          navi33EdidLen, navi33ModeCount, navi33CurModeIdx, navi33Link.fe,
+                          navi33Link.dp.aux, navi33Link.dp.rate, navi33Link.dp.lanes, navi33Link.dp.bitsPerPixel};
     rnPublish(this, "navi33-modeset", n, v, sizeof(v) / sizeof(v[0]));
+}
+
+// Keep the last verified scanout timing and its source in one IORegistry snapshot.
+void RedNaviProbe::navi33PublishDisplay() {
+    using rn_navi33::modeset::LinkType;
+    OSDictionary *d = OSDictionary::withCapacity(25);
+    if (!d) return;
+    const char *transport = "Unknown";
+    switch (navi33Link.type) {
+    case LinkType::DisplayPort: transport = "DisplayPort"; break;
+    case LinkType::Hdmi: transport = "HDMI"; break;
+    case LinkType::Dvi: transport = "DVI"; break;
+    case LinkType::Other: transport = "Other"; break;
+    case LinkType::Unknown: break;
+    }
+    if (OSString *s = OSString::withCString(transport)) { d->setObject("transport", s); s->release(); }
+    rnPublishOne(d, "link_count", navi33LinkCount);
+    if (navi33Link.valid) {
+        rnPublishOne(d, "dig", navi33Link.dig);
+        rnPublishOne(d, "dig_mode", navi33Link.digMode);
+        rnPublishOne(d, "hpd_select", navi33Link.hpdSel);
+    }
+    if (navi33Link.dp.rate && navi33Link.dp.lanes) {
+        rnPublishOne(d, "dp_link_mbps_per_lane", 270u * navi33Link.dp.rate);
+        rnPublishOne(d, "dp_lane_count", navi33Link.dp.lanes);
+    }
+    rnPublishOne(d, "timing_valid", liveTiming.phaseValid);
+    rnPublishOne(d, "mode_count", navi33ModeCount);
+    rnPublishOne(d, "mode_index", navi33CurModeIdx);
+    rnPublishOne(d, "modeset_reason", static_cast<uint32_t>(navi33ModesetReason));
+    if (liveTiming.phaseValid) {
+        rnPublishOne(d, "width", liveTiming.hactive);
+        rnPublishOne(d, "height", liveTiming.vactive);
+        rnPublishOne(d, "pitch_bytes", liveSurface.pitchBytes);
+        rnPublishOne(d, "frame_period_ns", liveTiming.framePeriodNs);
+        rnPublishOne(d, "refresh_millihz", (1000000000000ull + liveTiming.framePeriodNs / 2) / liveTiming.framePeriodNs);
+        rnPublishOne(d, "pixel_clock_khz", liveTiming.pclkKhz);
+        rnPublishOne(d, "h_total", liveTiming.htotal);
+        rnPublishOne(d, "v_total", liveTiming.vtotal);
+        rnPublishOne(d, "h_front_porch", liveTiming.hfp);
+        rnPublishOne(d, "h_sync_width", liveTiming.hsync);
+        rnPublishOne(d, "h_back_porch", liveTiming.hbp);
+        rnPublishOne(d, "h_sync_positive", liveTiming.hsyncPos);
+        rnPublishOne(d, "v_front_porch", liveTiming.vfp);
+        rnPublishOne(d, "v_sync_width", liveTiming.vsync);
+        rnPublishOne(d, "v_back_porch", liveTiming.vbp);
+        rnPublishOne(d, "v_sync_positive", liveTiming.vsyncPos);
+    }
+    setProperty("navi33-display", d);
+    d->release();
 }
 
 // The mode list of the card: entry 0 is always the mode on the wire (the EDID mode
@@ -9079,8 +9288,10 @@ void RedNaviProbe::navi33BuildModeList() {
     const rn_mode cur = navi33RnMode();
     int matched = -1;
     if (navi33ModesetReady) {
+        using namespace rn_navi33::modeset;
+        const auto matches = dpSstRoute(navi33Link) ? sameDpTiming : sameTiming;
         for (unsigned i = 0; i < edidInfo.mode_count; i++) {
-            if (rn_navi33::modeset::sameTiming(edidInfo.modes[i], cur)) { matched = static_cast<int>(i); break; }
+            if (matches(cur, edidInfo.modes[i])) { matched = static_cast<int>(i); break; }
         }
     }
     const rn_mode &e0 = (matched >= 0) ? edidInfo.modes[matched] : cur;
@@ -9110,32 +9321,51 @@ void RedNaviProbe::navi33BuildModeList() {
 
 // Program pipe 0 for the mode m on the running link and measure what came up.
 // The order follows Linux dcn32 (plane blank, link off, OTG off, pixel clock,
-// timing, OTG on, FIFO, link on, unblank); the three DMCUB commands (steps 2, 4 and
-// 8) were run on the card through the laboratory switch for a clock change only.
-// The timing change — plane blanked, OTG stopped, the HUBP delivery registers
-// rescaled — is UNVERIFIED on hardware. The caller holds modeLock and passes
+// timing, OTG on, FIFO, link on, unblank). The RX 7600 HDMI test verified a
+// round trip between 1080p75 and 1080p100. The caller holds modeLock and passes
 // writeSize when the delivery's size and surface address must be (re)written —
 // the restore after a failed size change passes it too, so the old size's
 // registers come back. Once a step fails the programming steps (5 and 6) are
 // skipped but the re-enable steps (7 to 9) still run so the pipe is not left
 // dead; the function returns whether every step passed, and navi33-modeset-last
 // gets the details.
-bool RedNaviProbe::navi33ProgramMode(const rn_mode &m, uint64_t targetSurfOff, LiveTiming *measured, bool writeSize) {
+bool RedNaviProbe::navi33ProgramMode(const rn_mode &m, uint64_t targetSurfOff, LiveTiming *measured, bool writeSize, bool restoring) {
     using namespace rn_navi33::modeset;
     if (measured) *measured = LiveTiming {};
-    uint32_t b2 = 0;
+    const bool dp = dpSstRoute(navi33Link);
+    uint32_t b1 = 0, b2 = 0;
+    if (dp && !ipBase(kRNHwIdDmu, &b1, 1)) return false;
     if (!ipBase(kRNHwIdDmu, &b2, 2)) return false;
+    const uint32_t so = navi33Link.fe * reg::kDigStride;
+    const uint32_t fifoReg = reg::kDig0FifoCtrl0 + so;
+    const uint32_t dpStreamReg = reg::kDp0StreamCntl + so;
+    const uint32_t dpSteerReg = reg::kDp0SteerFifo + so;
     auto R2 = [&](uint32_t d) { return rd((b2 + d) * 4); };
     auto W2 = [&](uint32_t d, uint32_t v) { wr((b2 + d) * 4, v); };
+    auto waitFor = [&](uint32_t d, uint32_t mask, uint32_t expected, unsigned timeoutMs) {
+        for (unsigned i = 0; i < timeoutMs; i++) {
+            const uint32_t value = R2(d);
+            if (value == 0xffffffffu) return false;
+            if ((value & mask) == expected) return true;
+            IOSleep(1);
+        }
+        return false;
+    };
+    auto enableDpStream = [&]() {
+        W2(dpSteerReg, R2(dpSteerReg) & ~bit::kDpSteerFifoReset);
+        IODelay(100);
+        W2(dpStreamReg, (R2(dpStreamReg) & bit::kDpStreamConfigMask) | bit::kDpStreamEnable);
+        return waitFor(dpStreamReg, bit::kDpStreamActive, bit::kDpStreamActive, 120);
+    };
     auto reportLast = [&](bool good, uint32_t step, uint32_t hubpBefore, uint32_t under, uint32_t adv) {
         const char *const n[] = {"ok", "failed_step", "hubp_before", "hubp_after", "otg_control", "optc_global",
                                  "fifo", "underflow", "frames_advancing", "measured_pclk_khz", "measured_refresh",
-                                 "width", "height", "pclk_khz"};
+                                 "width", "height", "pclk_khz", "dp_stream"};
         const uint32_t v[] = {good ? 1u : 0u, step, hubpBefore, R2(reg::kHubp0Cntl), R2(reg::kOtg0Control),
-                              R2(reg::kOptcInputGlobalControl), R2(reg::kDig0FifoCtrl0), under, adv,
+                              R2(reg::kOptcInputGlobalControl), R2(fifoReg), under, adv,
                               measured ? measured->pclkKhz : 0u, measured ? measured->refreshHz : 0u,
-                              m.hactive, m.vactive, m.pclk_khz};
-        rnPublish(this, "navi33-modeset-last", n, v, sizeof(v) / sizeof(v[0]));
+                              m.hactive, m.vactive, m.pclk_khz, dp ? R2(dpStreamReg) : 0u};
+        rnPublish(this, restoring ? "navi33-modeset-restore" : "navi33-modeset-last", n, v, sizeof(v) / sizeof(v[0]));
     };
     bool ok = true;
     uint32_t failedStep = 0;
@@ -9160,6 +9390,22 @@ bool RedNaviProbe::navi33ProgramMode(const rn_mode &m, uint64_t targetSurfOff, L
         if ((hc & bit::kHubpNoOutstandingReq) && (hc & bit::kHubpInBlank)) break;
         IOSleep(1);
     }
+    // DP SST keeps the main link trained. Blank only the stream while the OTG
+    // still supplies the next vertical blank, then reset the DP steer FIFO.
+    if (dp) {
+        trace("navi33 modeset: DP stream off");
+        const uint32_t original = R2(dpStreamReg);
+        const uint32_t stopped = (original & (bit::kDpStreamConfigMask & ~(bit::kDpStreamEnable | bit::kDpStreamDisablePoint))) |
+                                 bit::kDpStreamDisableAtVblank;
+        W2(dpStreamReg, stopped);
+        if (!waitFor(dpStreamReg, bit::kDpStreamActive, 0, 120)) {
+            W2(dpStreamReg, original & bit::kDpStreamConfigMask);
+            W2(reg::kHubp0Cntl, hubpClean);
+            reportLast(false, 13, hubp0, 0, 0);
+            return false;
+        }
+        W2(dpSteerReg, R2(dpSteerReg) | bit::kDpSteerFifoReset);
+    }
     // 2. OTG off BEFORE transmitter off: on TMDS, OTG0 is clocked by SYMCLK from the PHY
     //    (Linux dcn32_hwseq.c apply_symclk_on_tx_off_wa), so disabling the transmitter first
     //    stops SYMCLK and OTG_BUSY would never clear.
@@ -9178,25 +9424,36 @@ bool RedNaviProbe::navi33ProgramMode(const rn_mode &m, uint64_t targetSurfOff, L
             W2(reg::kVtg0Control, vtg0 | bit::kVtgEnable);
             W2(reg::kOtg0Control, (otg0 & bit::kOtgConfigMask) | bit::kOtgMasterEn);
             W2(reg::kHubp0Cntl, hubpClean);
+            if (dp) enableDpStream();
             reportLast(false, 2, hubp0, 0, 0);
             return false;
         }
     }
     // 3. Link off through the firmware now that OTG is stopped. If the command cannot be
     //    sent, bring OTG and the plane back without touching clocks or timing.
-    trace("navi33 modeset: link off");
-    buildTransmitterCmd(cmd, navi33Link, kTransmitterDisable, 0);
-    if (!navi33DmubCmd(cmd)) {
-        W2(reg::kVtg0Control, vtg0 | bit::kVtgEnable);
-        W2(reg::kOtg0Control, (otg0 & bit::kOtgConfigMask) | bit::kOtgMasterEn);
-        W2(reg::kHubp0Cntl, hubpClean);
-        reportLast(false, 3, hubp0, 0, 0);
-        return false;
+    if (dp) {
+        trace("navi33 modeset: DP pixel clock");
+        const uint32_t phase = dpDtoPhase(navi33Link.dp, m.pclk_khz);
+        const uint32_t phaseAt = (b1 + reg::kDpDto0Phase) * 4;
+        if (!phase) failAt(4);
+        else {
+            wr(phaseAt, phase);
+            if (rd(phaseAt) != phase) failAt(4);
+        }
+    } else {
+        trace("navi33 modeset: link off");
+        buildTransmitterCmd(cmd, navi33Link, kTransmitterDisable, 0);
+        if (!navi33DmubCmd(cmd)) {
+            W2(reg::kVtg0Control, vtg0 | bit::kVtgEnable);
+            W2(reg::kOtg0Control, (otg0 & bit::kOtgConfigMask) | bit::kOtgMasterEn);
+            W2(reg::kHubp0Cntl, hubpClean);
+            reportLast(false, 3, hubp0, 0, 0);
+            return false;
+        }
+        trace("navi33 modeset: pixel clock");
+        buildSetPixelClockCmd(cmd, navi33Link, m.pclk_khz);
+        if (!navi33DmubCmd(cmd)) failAt(4);
     }
-    // 4. The pixel clock through the firmware (locks PHY PLL and brings SYMCLK back on).
-    trace("navi33 modeset: pixel clock");
-    buildSetPixelClockCmd(cmd, navi33Link, m.pclk_khz);
-    if (!navi33DmubCmd(cmd)) failAt(4);
     // 5. The OTG timing of the new mode.
     if (ok) {
         trace("navi33 modeset: otg timing");
@@ -9211,6 +9468,16 @@ bool RedNaviProbe::navi33ProgramMode(const rn_mode &m, uint64_t targetSurfOff, L
         W2(reg::kOtg0VStartup, r.otgVStartup);
         W2(reg::kOtg0VUpdate, r.otgVUpdate);
         W2(reg::kOtg0VReady, r.otgVReady);
+        if (dp) {
+            uint32_t msa[4];
+            dpMsaTiming(m, msa);
+            for (unsigned i = 0; i < 4; i++) W2(reg::kDp0MsaTiming + so + i, msa[i]);
+            const uint32_t vidTiming = R2(reg::kDp0VidTiming + so) & ~(bit::kDpMnGenerate | bit::kDpNMultiply);
+            W2(reg::kDp0VidTiming + so, vidTiming);
+            W2(reg::kDp0VidN + so, kDpVideoN);
+            W2(reg::kDp0VidM + so, dpVideoM(navi33Link.dp.rate, m.pclk_khz));
+            W2(reg::kDp0VidTiming + so, vidTiming | bit::kDpMnGenerate);
+        }
     }
     // 6. The delivery of the plane; the size and the surface address only when they change.
     if (ok) {
@@ -9259,29 +9526,28 @@ bool RedNaviProbe::navi33ProgramMode(const rn_mode &m, uint64_t targetSurfOff, L
         }
         if (!on) failAt(7);
     }
-    // 8. The DIG FIFO reset (stream encoder 0), then the transmitter on through the
-    //    firmware. The pixel clock of the enable is m's: when an earlier step failed
-    //    the clock really running is unknown, and m's is the best answer there is.
+    // 8. Reset the selected stream encoder's DIG FIFO before restarting video.
     trace("navi33 modeset: fifo and link");
     auto fifoReset = [&]() {
-        uint32_t f = R2(reg::kDig0FifoCtrl0) & bit::kFifoConfigMask;
+        uint32_t f = R2(fifoReg) & bit::kFifoConfigMask;
         f = (f & ~bit::kFifoReadStartLevelMask) | bit::kFifoReadStartLevel7;
-        W2(reg::kDig0FifoCtrl0, f);
-        W2(reg::kDig0FifoCtrl0, f | bit::kFifoReset);
-        for (int i = 0; i < 10; i++) {
-            if (R2(reg::kDig0FifoCtrl0) & bit::kFifoResetDone) break;
-            IOSleep(1);
-        }
-        W2(reg::kDig0FifoCtrl0, f & ~bit::kFifoReset);
-        for (int i = 0; i < 10; i++) {
-            if (!(R2(reg::kDig0FifoCtrl0) & bit::kFifoResetDone)) break;
-            IOSleep(1);
-        }
-        W2(reg::kDig0FifoCtrl0, f | bit::kFifoEnable);
+        f &= ~bit::kFifoReset;
+        W2(fifoReg, f | bit::kFifoReset);
+        const bool reset = waitFor(fifoReg, bit::kFifoResetDone, bit::kFifoResetDone, dp ? 50 : 10);
+        W2(fifoReg, f);
+        const bool released = waitFor(fifoReg, bit::kFifoResetDone, 0, dp ? 50 : 10);
+        W2(fifoReg, f | bit::kFifoEnable);
+        return reset && released;
     };
-    fifoReset();
-    buildTransmitterCmd(cmd, navi33Link, kTransmitterEnable, m.pclk_khz);
-    if (!navi33DmubCmd(cmd)) failAt(8);
+    if (dp) {
+        if (!waitFor(reg::kDig0FeCntl + so, bit::kDigSymclkFeOn, bit::kDigSymclkFeOn, 50)) failAt(14);
+        if (!fifoReset()) failAt(14);
+        if (!enableDpStream()) failAt(14);
+    } else {
+        fifoReset();
+        buildTransmitterCmd(cmd, navi33Link, kTransmitterEnable, m.pclk_khz);
+        if (!navi33DmubCmd(cmd)) failAt(8);
+    }
     IOSleep(20);
     // 9. Unblank and check that the pipe really runs the new mode: no OPTC underflow,
     //    no FIFO error left, the frame counter moving, and a measured timing that
@@ -9301,11 +9567,13 @@ bool RedNaviProbe::navi33ProgramMode(const rn_mode &m, uint64_t targetSurfOff, L
         underflow = 1;
         failAt(9);
     }
-    if (R2(reg::kDig0FifoCtrl0) & bit::kFifoError) {
-        fifoReset();
+    if (R2(fifoReg) & bit::kFifoError) {
+        if (dp) failAt(10);
+        else fifoReset();
         IOSleep(5);
-        if (R2(reg::kDig0FifoCtrl0) & bit::kFifoError) failAt(10);
+        if (R2(fifoReg) & bit::kFifoError) failAt(10);
     }
+    if (dp && ok && !navi33DpLinkHealthy()) failAt(15);
     const uint32_t fc0 = R2(reg::kOtg0FrameCount) & 0x00ffffffu;
     IOSleep(static_cast<uint32_t>(2 * frameMs));
     const uint32_t fc1 = R2(reg::kOtg0FrameCount) & 0x00ffffffu;
@@ -9317,14 +9585,12 @@ bool RedNaviProbe::navi33ProgramMode(const rn_mode &m, uint64_t targetSurfOff, L
         rn_navi33::dcn321::Device dev;
         rn_navi33::dcn321::Reader reader;
         if (navi33DcnDevice(dev, reader)) {
-            rn_navi33::dcn321::Snapshot s0, s1;
-            if (rn_navi33::dcn321::snapshot(dev, reader, 0, s0) == rn_navi33::dcn321::Error::Ok) {
-                IOSleep(20);
-                if (rn_navi33::dcn321::snapshot(dev, reader, 0, s1) == rn_navi33::dcn321::Error::Ok)
-                    navi33DcnTiming(s0, rn_navi33::dcn321::frameAdvanced(s0.frame, s1.frame), dev, reader, *measured);
-            }
+            rn_navi33::dcn321::Snapshot s;
+            if (rn_navi33::dcn321::snapshot(dev, reader, 0, s) == rn_navi33::dcn321::Error::Ok)
+                navi33DcnTiming(s, dev, reader, *measured);
         }
-        if (!measured->valid || !measured->timingAgrees || !sameTiming(navi33RnMode(measured), m)) failAt(12);
+        const auto matches = dp ? sameDpTiming : sameTiming;
+        if (!measured->phaseValid || !matches(navi33RnMode(measured), m)) failAt(12);
     } else {
         failAt(12);
     }
@@ -9341,6 +9607,7 @@ IOReturn RedNaviProbe::navi33SetModeLive(uint32_t index) {
     if (!modeLock) return kIOReturnNotReady;
     RNLockGuard guard(modeLock);
     if (index >= navi33ModeCount) return kIOReturnBadArgument;
+    if (navi33ModesetReason == rn_navi33::modeset::Reason::RestoreFailed) return kIOReturnNotReady;
     if (index == navi33CurModeIdx) return kIOReturnSuccess;
     if (!navi33ModesetReady) return kIOReturnUnsupportedMode;
     const rn_mode m = navi33ModeTimings[index];
@@ -9352,28 +9619,37 @@ IOReturn RedNaviProbe::navi33SetModeLive(uint32_t index) {
         return kIOReturnUnsupportedMode;
     // A flip still pending would be overwritten by the surface writes below; settle it.
     uint32_t b2 = 0;
-    if (ipBase(kRNHwIdDmu, &b2, 2)) {
-        for (int i = 0; i < 50; i++) {
-            if (refreshNavi33Flip(b2) != kScanPending) break;
-            IOSleep(1);
-        }
+    if (!ipBase(kRNHwIdDmu, &b2, 2)) return kIOReturnNotReady;
+    int flipStatus = refreshNavi33Flip(b2);
+    for (int tries = 0; tries < 50 && flipStatus == kScanPending; tries++) {
+        IOSleep(1);
+        flipStatus = refreshNavi33Flip(b2);
+    }
+    if (flipStatus == kScanPending) return kIOReturnBusy;
+    if (flipStatus != kScanOk) return kIOReturnNotReady;
+    navi33GuardSet("armed-switch");
+    if (rn_navi33::modeset::dpSstRoute(navi33Link) && !navi33DpLinkHealthy()) {
+        navi33GuardSet("idle");
+        return kIOReturnNotReady;
     }
     const bool savedPhase = liveTiming.phaseValid;
     liveTiming.phaseValid = false;      // the VBL timer of the framebuffer reads the phase without this lock
-    navi33GuardSet("armed-switch");
     static LiveTiming meas;
-    const bool ok = navi33ProgramMode(m, target, &meas, resChange);
+    const bool ok = navi33ProgramMode(m, target, &meas, resChange, false);
     if (!ok) {
         IOLog("RedNavi: the mode change to %ux%u@%u failed, restoring %ux%u@%u\n",
               m.hactive, m.vactive, m.refresh_hz, prev.hactive, prev.vactive, prev.refresh_hz);
         // writeSize is resChange here too: a failed size change may already have
         // written the new size's viewport, pitch and surface address, and this call
         // puts the old size's registers back.
-        const bool back = navi33ProgramMode(prev, prevOff, &meas, resChange);
+        const bool back = navi33ProgramMode(prev, prevOff, &meas, resChange, true);
         if (back) {
             if (meas.valid) liveTiming = meas;
             else liveTiming.phaseValid = savedPhase;   // the pipe is back on the old timing; keep the phase it had
             navi33GuardSet("idle");
+        } else {
+            navi33ModesetReady = false;
+            navi33ModesetReason = rn_navi33::modeset::Reason::RestoreFailed;
         }
         // When even the restore failed the guard stays armed (the next boot does not
         // touch the display) and phaseValid stays false: the timing is not known.
@@ -9381,6 +9657,7 @@ IOReturn RedNaviProbe::navi33SetModeLive(uint32_t index) {
         { OSData *t = OSData::withBytes(&cur, sizeof(cur)); if (t) { setProperty("fb-timing", t); t->release(); } }
         setProperty("fb-refresh", liveTiming.refreshHz, 32);
         navi33PublishModeset();
+        navi33PublishDisplay();
         return kIOReturnIOError;
     }
     navi33CurModeIdx = index;
@@ -9411,6 +9688,7 @@ IOReturn RedNaviProbe::navi33SetModeLive(uint32_t index) {
     if (cursorHave) cursorProgram(true);
     navi33GuardSet("idle");
     navi33PublishModeset();
+    navi33PublishDisplay();
     return kIOReturnSuccess;
 }
 

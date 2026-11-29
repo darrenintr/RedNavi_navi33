@@ -5532,31 +5532,71 @@ to do with the heap: it was there in the rounds that had no fault of
 the first hub); and that the plug-in can hold as many textures as it
 says it can (it holds sixteen per stage and reports 128).
 
-## Mode change on the RX 7600 (opt-in, unverified)
+## Display detection and mode changes on the RX 7600
+
+With `rednavi_navi33_fb=1`, the probe surveys the primary scanout during
+bring-up. `rednavi_navi33_dcn_state=<ms>` can still set an explicit delay.
+The scanout's DCN registers provide the active size, pixel totals, sync
+timing and pitch. The frame counter provides the frame period and the
+fractional refresh rate. The active DIG route identifies the GPU's
+transport as HDMI, DisplayPort, DVI or Other. This describes the signal
+at the GPU. The active input selected on a monitor behind an adapter or
+switch may be different. Detection runs at bring-up and tracks timing
+after driver-initiated mode changes. Connect the display before boot so the
+firmware can establish the initial scanout and link.
 
 The display of this card is lit by the firmware of the machine (GOP), not by
 this driver, and the display firmware (DMCUB) that the GOP started keeps
 running. A live mode change therefore does not reprogram the pipe from
-scratch: it starts from the registers as the GOP left them
-(`PipeBaseline`), asks the running DMCUB for the two things only it can do —
-the PHY PLL (`SET_PIXEL_CLOCK`) and the transmitter
-(`DIG1_TRANSMITTER_CONTROL`) — and rescales the delivery registers of the
-pipe (`computeModeRegs` in `RedNavi/navi33_modeset.h`).
+scratch. It starts from the registers as the GOP left them
+(`PipeBaseline`) and rescales the delivery registers of the pipe
+(`computeModeRegs` in `RedNavi/navi33_modeset.h`). HDMI and DVI use
+DMCUB for the PHY PLL (`SET_PIXEL_CLOCK`) and the transmitter
+(`DIG1_TRANSMITTER_CONTROL`).
 
-It is opt-in like every stage that writes: the boot argument
-`rednavi_navi33_modeset=1` turns it on, and only when the timing of the pipe
-decodes cleanly (`liveTiming.timingAgrees`). Without it nothing new is read
-or written; the `navi33-modeset` property still says `asked` 0 and `reason`
-1 (`NotAsked`). HDMI and DVI only: a lit DisplayPort output is recognised
-and refused (`reason` 3, `DisplayPort`) — nothing of DisplayPort was ever
-run on this card.
+Live refresh changes on HDMI, DVI and DisplayPort SST require
+`rednavi_navi33_modeset=1` and a verified scanout timing. RedNaviFB
+supplies the native mode timings and mode flags to macOS without the
+timing and mode-flag bits in `rednavi_fb_exp`. When EDID and link checks
+admit multiple rates for a resolution, select the display and refresh
+rate in **System Settings → Displays**.
 
-What a boot with the argument does, in order (`navi33ProbeDisplayAndEdid`):
+### DisplayPort SST
 
-* finds the lit output — the link encoder whose clock is on, fed by stream
-  encoder 0 alone, which is fed by OTG0 — and decodes it into an
-  `ActiveLink` (PHY, HPD select, DIG mode, connector and encoder object
-  ids);
+The DP path keeps the firmware-trained 8b/10b link and the boot
+resolution. It resolves the AUX engine from the active HPD route,
+checks the negotiated lane count and rate against DPCD and the source,
+and reads the monitor's EDID through I²C-over-AUX. The mode list includes
+alternate EDID refresh rates that fit the trained link, current DISPCLK
+and scanout. It requires a running DPREFCLK DTO and an uncompressed RGB
+stream at one pixel per cycle. MST, DSC, UHBR and link retraining are
+outside this implementation.
+
+On a mode change the probe blanks the DP video stream at vblank, stops
+the OTG, updates the DTO phase, OTG and HUBP timing, MSA and the initial
+M/N ratio, then restarts the OTG and stream. It checks the stream active
+bit, the sink's lane status, underflow and the measured timing before
+committing. A failed request tries to restore the previous mode. Inspect
+`navi33-modeset-last` for the request and `navi33-modeset-restore` for its
+restore. `navi33-dp-boot` records the boot DTO and stream registers.
+
+On the RX 7600, use a direct DP cable and boot the updated probe and
+framebuffer with `rednavi_navi33_modeset=1`. Check `navi33-modeset` for
+`link_type=1`, `ready=1` and more than one mode. Run `rn_display_rate`
+before switching and after selecting another rate in Displays. Verify
+that both CoreGraphics and the measured scanout change while the active
+resolution stays the same, then select the original rate and verify the
+round trip. The DP path is host-tested and awaits this hardware check.
+
+The stream programming follows [AMD's DCN 3.2 stream encoder in Linux](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/amd/display/dc/dio/dcn32/dcn32_dio_stream_encoder.c).
+
+### HDMI and DVI
+
+At bring-up the driver first detects the active route. With modesetting
+enabled it then prepares the HDMI/DVI path in `navi33PrepareModeset`.
+
+* finds the lit link encoder routed to OTG0 through a single stream
+  encoder and decodes its transport, PHY, HPD selector and DIG mode;
 * captures the registers of pipe 0 as the baseline: the OTG and VTG
   controls, the HUBPREQ delivery registers and `DENTIST_DISPCLK_CNTL` (the
   DISPCLK the pipe runs at, which bounds the pixel clocks a mode may
@@ -5578,7 +5618,7 @@ What a boot with the argument does, in order (`navi33ProbeDisplayAndEdid`):
 `RedNaviFB` then lists those modes and `setDisplayMode` calls the platform
 function `rednavi-set-mode` with the index of the entry; `navi33SetModeLive`
 programs the mode under `modeLock`: settle a pending flip, blank the plane,
-transmitter off through the DMCUB, OTG off, `SET_PIXEL_CLOCK`, the OTG
+OTG off, transmitter off through the DMCUB, `SET_PIXEL_CLOCK`, the OTG
 timing, the HUBPREQ/DSCL delivery registers (the surface address and the
 viewport/pitch only when the size changes), OTG on, the DIG FIFO reset,
 transmitter on, unblank — then it checks for OPTC underflow, a FIFO error,
@@ -5597,23 +5637,32 @@ size, the mode count and the current index), `navi33-dmub` (the
 `navi33-modeset-last` (the last switch attempt).
 
 The NVRAM guard `rednavi-modeset-guard` in `/options` is the same
-mechanism `trace()` uses: a stage writes `armed-edid` or `armed-switch`
-before it touches the hardware and `idle` after. A boot that finds a value
-starting with `armed` skips the whole feature (`reason` 6, `Guard`) — an
-attempt that hung the machine must not be repeated by the next boot. The
+mechanism `trace()` uses. A stage writes `armed-edid`, `armed-dp-aux` or
+`armed-switch` before it touches the hardware and `idle` after. A boot that finds a value
+starting with `armed` skips mode-change preparation (`reason` 6,
+`Guard`). The read-only route and timing survey still runs. The
 operator clears it with `sudo nvram -d rednavi-modeset-guard`.
 
-What ran on the card and what did not: the DMCUB attach, the EDID read,
-the mode list and the whole switch sequence are UNVERIFIED on hardware.
-The three DMCUB commands themselves — `SET_PIXEL_CLOCK` moving the pixel
-clock and `DIG1_TRANSMITTER_CONTROL` disable/enable being consumed — were
-run on the RX 7600 on 2026-11-22 through the laboratory switch, for a clock
-change only; the timing change with the plane blanked, the OTG stopped and
-the HUBP registers rescaled is the part that has never run. Reading
-`DC_I2C_DATA` with the I2C engine not owned took the card off the bus on
-that day, so the EDID read owns the engine first and touches the data
-register only after a transaction that finished; that order is also
-unverified.
+`navi33-display` in IORegistry records the active transport, last
+verified timing, mode count, active mode index and modeset reason.
+The display-rate tool compares measured timing with the refresh rates
+available in macOS.
+
+```sh
+make build/Release/rn_display_rate
+build/Release/rn_display_rate
+build/Release/rn_display_rate --settings
+```
+
+On 2026-11-29 the RX 7600 booted macOS Sequoia 15.8.2 (24H232) with
+Navi33P4 0.0.122 and RedNaviFB 0.0.6. The probe detected HDMI to an
+ASUS VA27EHF, read 256 bytes of EDID and published 27 modes. Displays
+offered 50, 60, 75 and 100 Hz at 1920×1080. Selecting 100 Hz and then
+75 Hz succeeded in both directions with no reported underflow.
+CoreGraphics reported each requested rate. The scanout measured
+100.045 Hz and 74.971 Hz respectively, and the display link matched
+each rate. The trial ended at 75 Hz. DVI, resolution changes and
+failure recovery still await hardware verification.
 
 ## What checkpoint 5 does, in order
 
@@ -5771,13 +5820,16 @@ then owned queue memory, then the doorbell, then a GPU-produced fence.
   the surface of the system was given back, 4 the display was given back to
   the system.
 * `navi33-modeset`: the live mode change of the card (opt-in,
-  `rednavi_navi33_modeset=1`, HDMI/DVI only). `asked` whether the boot
+  `rednavi_navi33_modeset=1`). `asked` whether the boot
   argument was set, `ready` whether the link and the monitor could be
   read, `reason` why not when they could not (0 ok, 1 not asked, 2 no
-  link, 3 DisplayPort, 4 the timing disagrees, 5 no DMCUB mailbox, 6 the
-  NVRAM guard is armed, 7 no DDC line, 8 no EDID), `link_type`, `dig`,
+  link, 3 unsupported DP route, 4 the timing disagrees, 5 no DMCUB mailbox, 6 the
+  NVRAM guard is armed, 7 no DDC line, 8 no EDID, 9 unsupported route,
+  10 the previous mode could not be restored, 11 no unique DP AUX route,
+  12 no supported trained DP link, 13 unsupported boot DP clock or stream), `link_type`, `dig`,
   `hpd`, `ddc_line`, `dig_mode`, `max_tmds_khz`, `dispclk_khz`,
-  `edid_bytes`, `modes` and `current`.
+  `edid_bytes`, `modes`, `current` and the DP AUX, rate code, lane count
+  and bits per pixel.
 * `navi33-dmub`: the attach to the DMCUB the GOP started — `result` the
   `DmubAttach` code (0 ok, 1 dead registers, 2 not enabled, 3 mailbox not
   ready, 4 bad ring, 5 busy, 6 no window, 7 outside VRAM, 8 no command
@@ -5787,7 +5839,9 @@ then owned queue memory, then the doorbell, then a GPU-produced fence.
   `failed_step`, `hubp_before` and `hubp_after`, `otg_control`,
   `optc_global`, `fifo`, `underflow`, `frames_advancing`, the measured
   `measured_pclk_khz` and `measured_refresh`, and the `width`, `height`
-  and `pclk_khz` that were asked for.
+  and `pclk_khz` that were asked for. DP-specific failed steps are 13
+  (blank the stream), 14 (resume the stream or reset DIG FIFO) and 15
+  (the sink's trained link did not survive).
 
 `AUTOLOAD_RLC` starts hardware. It is compiled out unless the build is made
 with `NAVI33_RLC_AUTOLOAD_UNSAFE=1`, and the Makefile does not track

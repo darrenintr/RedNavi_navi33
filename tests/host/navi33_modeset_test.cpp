@@ -174,6 +174,7 @@ static void testCommands() {
 static void testDecodeDig() {
     using rn_navi33::modeset::ActiveLink;
     using rn_navi33::modeset::LinkType;
+    using rn_navi33::modeset::activeStreamEncoder;
     using rn_navi33::modeset::decodeActiveDig;
     using rn_navi33::modeset::linkSwitchable;
 
@@ -184,15 +185,72 @@ static void testDecodeDig() {
     check(l.pllId == 20 && l.encoderObjId == 0x1e && l.connectorObjId == 0x0c, "DIG0 atom ids");
 
     check(!decodeActiveDig(0, 0x01000000u, 0x20030100u, 0x100u, &l), "DIG disabled is refused");
-    check(!decodeActiveDig(0, 0x01000000u, 0x20030200u, 0x101u, &l), "a second stream encoder is refused");
+    check(activeStreamEncoder(0x20030200u, 0x101u) == 1, "find the selected stream encoder");
+    check(!decodeActiveDig(0, 0x01000001u, 0x20030200u, 0x101u, &l), "a route to OTG1 is refused");
+    check(!decodeActiveDig(0, 0x01000000u, 0x20030300u, 0x101u, &l), "a multiple-stream route is refused");
     check(!decodeActiveDig(0, 0xffffffffu, 0x20030100u, 0x101u, &l), "all ones is refused");
     check(!decodeActiveDig(5, 0x01000000u, 0x20030100u, 0x101u, &l), "a sixth encoder is refused");
 
     check(linkSwitchable(l), "HDMI is switchable");
-    l.type = LinkType::Dvi;
-    check(linkSwitchable(l), "DVI is switchable");
-    l.type = LinkType::DisplayPort;
-    check(!linkSwitchable(l), "DisplayPort is not switchable");
+    check(decodeActiveDig(0, 0, 0x20020100u, 1, &l) && l.type == LinkType::Dvi && linkSwitchable(l),
+          "DVI is switchable");
+    check(decodeActiveDig(4, 0, 0x40001000u, 1, &l) && l.type == LinkType::DisplayPort && !linkSwitchable(l),
+          "DisplayPort is detected on a nonzero stream encoder");
+    check(decodeActiveDig(4, 0, 0x40050100u, 1, &l) && l.type == LinkType::DisplayPort && !linkSwitchable(l),
+          "DisplayPort MST is detected");
+    check(decodeActiveDig(1, 0, 0x20030200u, 1, &l) && l.type == LinkType::Hdmi && !linkSwitchable(l),
+          "HDMI on another stream encoder remains detection only");
+    check(decodeActiveDig(0, 0, 0x20060100u, 1, &l) && l.type == LinkType::Other && l.digMode == 6 && !linkSwitchable(l),
+          "an unknown DIG_MODE is classified as other");
+    check(decodeActiveDig(0, 0, 0x200b0100u, 1, &l) && l.type == LinkType::Hdmi,
+          "the reserved bit above DCN 3.2.1 DIG_MODE does not change transport");
+}
+
+static void testDpSst() {
+    using namespace rn_navi33::modeset;
+    const uint32_t controls[5] = {0x01440000u, 0x01440001u, 0x01040000u, 0x01240000u, 0xffffffffu};
+    check(dpAuxEngine(controls, 4) == 1, "use the enabled AUX of the active HPD route");
+    check(dpAuxEngine(controls, 2) == 3, "use a uniquely configured AUX even when disabled");
+    check(dpAuxEngine(controls, 7) < 0, "ignore failed register reads in AUX routing");
+    const uint32_t ambiguous[5] = {0x01040001u, 0x01040001u, 0x01140000u, 0x01140000u, 0x01240000u};
+    check(dpAuxEngine(ambiguous, 0) < 0 && dpAuxEngine(ambiguous, 1) < 0, "refuse ambiguous AUX routes");
+    const uint8_t trained[3] = {0x77, 0x77, 0x01};
+    const uint8_t down[3] = {0x77, 0x37, 0x01};
+    const uint8_t unaligned[3] = {0x77, 0x77, 0};
+    check(dpLanesTrained(trained, 4) && dpLanesTrained(down, 2), "validate only the negotiated DP lanes");
+    check(!dpLanesTrained(down, 4) && !dpLanesTrained(unaligned, 4) && !dpLanesTrained(trained, 3),
+          "reject incomplete training, alignment loss and invalid lane counts");
+
+    ActiveLink link {};
+    check(decodeActiveDig(3, 0, 0x40000400u, 1, &link) && link.fe == 2 && dpSstRoute(link),
+          "discover DP stream encoder independently of the PHY");
+    link.dp = {1, 4, 0x0a, 24, 148500000, 600000000, 148500, 1920, 1080};
+    check(dpDtoPhase(link.dp, 148500) == 148500000, "restore the exact boot DTO phase");
+    check(dpDtoPhase(link.dp, 228700) == 228700000 && dpVideoM(0x0a, 228700) == 27755,
+          "compute new DTO phase and seed the stream M/N ratio");
+    check(modeSupportedOnLink(link, kHundred, 8294400, 300000), "1080p100 fits the trained HBR x4 link");
+    link.dp.rate = 0x06;
+    check(!modeSupportedOnLink(link, kHundred, 8294400, 300000), "1080p100 exceeds the trained RBR x4 link");
+    check(modeSupportedOnLink(link, kWire, 8294400, 300000), "1080p60 fits RBR x4");
+    auto otherSize = kWire;
+    otherSize.hactive -= 16;
+    otherSize.hfp += 16;
+    check(!modeSupportedOnLink(link, otherSize, 8294400, 300000), "DP refresh switching keeps the boot resolution");
+    link.digMode = 5;
+    check(!modeSupportedOnLink(link, kWire, 8294400, 300000), "DP MST stays outside the SST path");
+
+    uint32_t msa[4];
+    auto negative = kHundred;
+    negative.vsync_pos = 0;
+    dpMsaTiming(negative, msa);
+    check(msa[0] == 0x0820044bu && msa[1] == 0x00700010u && msa[2] == 0x00208005u && msa[3] == 0x07800438u,
+          "MSA encodes totals, sync-relative starts, polarity and active size");
+    auto measured = negative;
+    measured.pclk_khz -= 4;
+    check(sameDpTiming(measured, negative), "DP verification tolerates clock measurement error");
+    measured.hfp++;
+    measured.hbp--;
+    check(!sameDpTiming(measured, negative), "matching totals do not hide a wrongly programmed DP sync start");
 }
 
 static rn_navi33::modeset::DmubRegs inboxGood() {
@@ -312,6 +370,7 @@ int main() {
     testDispclk();
     testCommands();
     testDecodeDig();
+    testDpSst();
     testResolveInbox();
     testModeSupport();
     testDdc();
