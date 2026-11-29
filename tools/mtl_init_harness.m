@@ -582,6 +582,529 @@ static int fenceTest(id<MTLDevice> device) {
     return invalid.status != MTLCommandBufferStatusError;
 }
 
+static int gpuSyncTest(id<MTLDevice> device) {
+    enum { bytes = 256, guard = 4 };
+    id<MTLCommandQueue> producerQueue = [device newCommandQueue], consumerQueue = [device newCommandQueue];
+    id<MTLBuffer> src = [device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> dst = [device newBufferWithLength:bytes + 2 * guard options:MTLResourceStorageModeShared];
+    id<MTLFence> fence = [device newFence];
+    id<MTLEvent> event = [device newEvent];
+    if (!producerQueue || !consumerQueue || !src || !dst || !dst.contents || !fence || !event) return 1;
+    uint8_t *output = dst.contents;
+    BOOL (^matches)(uint8_t) = ^BOOL(uint8_t value) {
+        for (unsigned i = 0; i < dst.length; i++) {
+            const uint8_t expected = i >= guard && i < guard + bytes ? value : 0xa5;
+            if (output[i] != expected) return NO;
+        }
+        return YES;
+    };
+    void (^copy)(id<MTLBlitCommandEncoder>) = ^(id<MTLBlitCommandEncoder> encoder) {
+        [encoder copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:guard size:bytes];
+    };
+    for (unsigned test = 0; test < 2; test++) {
+        const uint8_t value = (uint8_t)(0x40 + test);
+        memset(output, 0xa5, dst.length);
+        id<MTLCommandBuffer> cb = [producerQueue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit fillBuffer:src range:NSMakeRange(0, bytes) value:value];
+        if (test == 0) [blit updateFence:fence];
+        [blit endEncoding];
+        if (test == 1) {
+            [cb encodeSignalEvent:event value:5];
+            [cb encodeWaitForEvent:event value:4];
+        }
+        blit = [cb blitCommandEncoder];
+        if (test == 0) [blit waitForFence:fence];
+        copy(blit);
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || !matches(value)) {
+            fprintf(stderr, "GPU sync: %s pair failed (%ld)\n", test ? "event" : "fence", (long)cb.status);
+            return 2;
+        }
+    }
+
+    // The value 5 came from the paired event signal. The next wait requires
+    // 6 and is submitted before the second queue can even encode its signal.
+    memset(output, 0xa5, dst.length);
+    id<MTLCommandBuffer> waiting = [consumerQueue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [waiting blitCommandEncoder];
+    [blit fillBuffer:src range:NSMakeRange(0, bytes) value:0x27];
+    [blit endEncoding];
+    [waiting encodeSignalEvent:event value:5];  // insufficient for the following wait
+    [waiting encodeWaitForEvent:event value:6];
+    blit = [waiting blitCommandEncoder];
+    copy(blit);
+    [blit endEncoding];
+    dispatch_semaphore_t started = dispatch_semaphore_create(0), done = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        dispatch_semaphore_signal(started);
+        [waiting commit];
+        [waiting waitUntilCompleted];
+        dispatch_semaphore_signal(done);
+    });
+    if (dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC))) return 3;
+    const BOOL premature = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_MSEC)) == 0;
+    if (waiting.status < MTLCommandBufferStatusCommitted || premature || !matches(0xa5)) {
+        fprintf(stderr, "GPU sync: consumer did not remain pending at the event wait\n");
+        return 3;
+    }
+    id<MTLCommandBuffer> signalling = [producerQueue commandBuffer];
+    blit = [signalling blitCommandEncoder];
+    [blit fillBuffer:src range:NSMakeRange(0, bytes) value:0x73];
+    [blit endEncoding];
+    [signalling encodeSignalEvent:event value:6];
+    [signalling commit];
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC))) return 4;
+    [signalling waitUntilCompleted];
+    if (waiting.status != MTLCommandBufferStatusCompleted || signalling.status != MTLCommandBufferStatusCompleted ||
+        !matches(0x73)) return 4;
+
+    // With RN_MTL_NOCOPY_HOST_IMPORT=0 this buffer needs a host upload in the
+    // segment after the pair. Change the original memory after creating it.
+    const size_t pageSize = (size_t)getpagesize();
+    void *host = NULL;
+    if (posix_memalign(&host, pageSize, pageSize)) return 5;
+    memset(host, 0, pageSize);
+    id<MTLBuffer> tail = [device newBufferWithBytesNoCopy:host length:pageSize options:MTLResourceStorageModeShared
+        deallocator:^(void *pointer, NSUInteger length) { (void)length; free(pointer); }];
+    if (!tail) { free(host); return 5; }
+    memset(host, 0x96, pageSize);
+    id<MTLCommandBuffer> cb = [producerQueue commandBuffer];
+    blit = [cb blitCommandEncoder];
+    [blit fillBuffer:src range:NSMakeRange(0, bytes) value:0x56];
+    [blit endEncoding];
+    [cb encodeSignalEvent:event value:7];
+    [cb encodeWaitForEvent:event value:7];
+    blit = [cb blitCommandEncoder];
+    copy(blit);
+    [blit copyFromBuffer:tail sourceOffset:0 toBuffer:dst destinationOffset:guard size:bytes];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted || !matches(0x96)) return 5;
+    puts("GPU sync: same-buffer fence and event pairs, late cross-queue event producer, host import after the pair, and buffer guards passed");
+    return 0;
+}
+
+static void encodeSubmitWaitPass(id<MTLCommandBuffer> cb, id<MTLTexture> target, id<MTLRenderPipelineState> pipeline,
+                                 id<MTLFence> fence, BOOL producer, id<MTLBuffer> pixelsInput, uint32_t wordIndex, uint32_t want) {
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].loadAction = producer ? MTLLoadActionClear : MTLLoadActionLoad;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 1, 0, 1);
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+    if (fence && !producer) [enc waitForFence:fence beforeStages:MTLRenderStageFragment];
+    [enc setRenderPipelineState:pipeline];
+    if (pixelsInput) {
+        const uint32_t check[] = {wordIndex, want};
+        [enc setFragmentBuffer:pixelsInput offset:0 atIndex:0];
+        [enc setFragmentBytes:check length:sizeof(check) atIndex:1];
+    }
+    [enc setScissorRect:(MTLScissorRect){producer ? 0 : 2, 0, 2, target.height}];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    if (fence && producer) [enc updateFence:fence afterStages:MTLRenderStageFragment];
+    [enc endEncoding];
+}
+
+static void encodeSubmitWaitTextureCopies(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst,
+                                          id<MTLFence> fence, BOOL producer) {
+    id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
+    if (fence && !producer) [enc waitForFence:fence];
+    const NSUInteger width = src.width, height = src.height;
+    [enc copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(producer ? 0 : 1, 0, 0)
+              sourceSize:MTLSizeMake(producer ? width : width - 1, height, 1)
+               toTexture:dst destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    if (!producer) {
+        // Move the first column to the opposite edge after shifting the others.
+        [enc copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                  sourceSize:MTLSizeMake(1, height, 1)
+                   toTexture:dst destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(width - 1, 0, 0)];
+    }
+    if (fence && producer) [enc updateFence:fence];
+    [enc endEncoding];
+}
+
+static void submitWaitMipColor(NSUInteger side, NSUInteger x, NSUInteger y, uint8_t color[4]) {
+    color[0] = side == 1 ? 96 : (x < side / 2 ? 32 : 160);
+    color[1] = side == 1 ? 128 : (y < side / 2 ? 64 : 192);
+    color[2] = 96;
+    color[3] = 255;
+}
+
+static int checkSubmitWaitMips(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLTexture> target) {
+    const NSUInteger pitch = 256, slotSize = pitch * target.height;
+    const NSUInteger levels = target.mipmapLevelCount;
+    id<MTLBuffer> buffer = [device newBufferWithLength:levels * slotSize options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> commands = [queue commandBuffer];
+    if (!buffer || !commands) return 2;
+    id<MTLBlitCommandEncoder> enc = [commands blitCommandEncoder];
+    for (NSUInteger level = 0; level < levels; level++) {
+        const NSUInteger side = target.width >> level;
+        [enc copyFromTexture:target sourceSlice:0 sourceLevel:level sourceOrigin:MTLOriginMake(0, 0, 0)
+                  sourceSize:MTLSizeMake(side, side, 1) toBuffer:buffer destinationOffset:level * slotSize
+       destinationBytesPerRow:pitch destinationBytesPerImage:slotSize];
+    }
+    [enc endEncoding];
+    [commands commit];
+    [commands waitUntilCompleted];
+    if (commands.status != MTLCommandBufferStatusCompleted) return 5;
+    const uint8_t *data = buffer.contents;
+    if (!data) return 2;
+    for (NSUInteger level = 0; level < levels; level++) {
+        const NSUInteger side = target.width >> level;
+        for (NSUInteger y = 0; y < side; y++) for (NSUInteger x = 0; x < side; x++) {
+            uint8_t expected[4];
+            submitWaitMipColor(side, x, y, expected);
+            const uint8_t *pixel = data + level * slotSize + y * pitch + x * 4;
+            if (memcmp(pixel, expected, sizeof(expected))) {
+                fprintf(stderr, "submit-sync mip %lu pixel (%lu,%lu): %u,%u,%u,%u expected %u,%u,%u,%u\n",
+                    (unsigned long)level, (unsigned long)x, (unsigned long)y,
+                    pixel[0], pixel[1], pixel[2], pixel[3], expected[0], expected[1], expected[2], expected[3]);
+                return 6;
+            }
+        }
+        fprintf(stderr, "submit-sync mip=%lu pixels=%lu matched\n", (unsigned long)level, (unsigned long)(side * side));
+    }
+    return 0;
+}
+
+typedef enum {
+    RNSubmitWaitBlit, RNSubmitWaitRender, RNSubmitWaitMixed, RNSubmitWaitTextureCopy, RNSubmitWaitBufferTexture, RNSubmitWaitMipmaps,
+    RNSubmitWaitCompute
+} RNSubmitWaitMode;
+
+static int gpuSubmitWaitTest(id<MTLDevice> device, RNSubmitWaitMode mode) {
+    enum { size = 8, bytes = size * size * 4, guard = 4, readbackStride = 256, inputOffset = 16, outputOffset = 32, computeWords = 13 };
+    setenv("RN_MTL_TEST_RETIRE_DELAY_MS", "150", 0);
+    id<MTLCommandQueue> producers = [device newCommandQueue], consumers = [device newCommandQueue];
+    if (!producers || !consumers) return 1;
+    const BOOL mixed = mode == RNSubmitWaitMixed;
+    const BOOL textureCopy = mode == RNSubmitWaitTextureCopy;
+    const BOOL bufferTexture = mode == RNSubmitWaitBufferTexture;
+    const BOOL mipmaps = mode == RNSubmitWaitMipmaps;
+    const BOOL compute = mode == RNSubmitWaitCompute;
+    const BOOL producerGeneratesMips = mipmaps && getenv("RN_GPU_MIP_WAIT_PRODUCER_GENERATES");
+    const BOOL render = mode == RNSubmitWaitRender || mixed || textureCopy;
+    const BOOL hasTexture = render || bufferTexture || mipmaps, bufferBlit = mode == RNSubmitWaitBlit || mixed;
+    const BOOL downloadProducer = bufferTexture && getenv("RN_GPU_BUFFER_TEXTURE_WAIT_DOWNLOAD_FIRST");
+    const BOOL repack = bufferTexture && !downloadProducer && getenv("RN_GPU_BUFFER_TEXTURE_WAIT_REPACK_TEST");
+    const NSUInteger outputStride = readbackStride + (repack ? 1 : 0);
+    const BOOL producerBlitFirst = mixed && getenv("RN_GPU_MIXED_WAIT_BLIT_FIRST");
+    const BOOL staged = hasTexture && getenv("RN_GPU_RENDER_WAIT_STAGED_TEST");
+    const BOOL controlOnly = staged || repack;
+    MTLTextureDescriptor *texDesc = nil;
+    id<MTLRenderPipelineState> pipeline = nil;
+    id<MTLRenderPipelineState> mixedPipeline = nil;
+    id<MTLComputePipelineState> computePipeline = nil;
+    if (compute) {
+        NSError *error = nil;
+        id<MTLLibrary> library = [device newLibraryWithSource:
+            @"#include <metal_stdlib>\nusing namespace metal;\n"
+             "kernel void sync_compute(const device uint *in [[buffer(0)]], device uint *out [[buffer(1)]],"
+             "                         uint i [[thread_position_in_grid]]) { if (i < 13) out[i+1] = in[i+1] * 3 + 7; }"
+                                                   options:nil error:&error];
+        id<MTLFunction> function = [library newFunctionWithName:@"sync_compute"];
+        if (function) computePipeline = [device newComputePipelineStateWithFunction:function error:&error];
+        if (!computePipeline) {
+            fprintf(stderr, "submit-sync compute pipeline: %s\n", error.localizedDescription.UTF8String ?: "unavailable");
+            return 1;
+        }
+    }
+    if (render) {
+        NSError *error = nil;
+        id<MTLLibrary> library = [device newLibraryWithSource:
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "vertex float4 sync_vertex(uint id [[vertex_id]]) {\n"
+             "  return float4(id == 1 ? 3.0 : -1.0, id == 2 ? 3.0 : -1.0, 0.0, 1.0);\n"
+             "}\n"
+             "fragment float4 sync_fragment() { return float4(1.0, 0.0, 0.0, 1.0); }\n"
+             "fragment float4 sync_mixed(const device uint *words [[buffer(0)]], constant uint2 &check [[buffer(1)]]) {\n"
+             "  return words[check.x] == check.y ? float4(1, 0, 0, 1) : float4(0, 0, 1, 1);\n"
+             "}\n" options:nil error:&error];
+        if (library) {
+            MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+            pd.vertexFunction = [library newFunctionWithName:@"sync_vertex"];
+            pd.fragmentFunction = [library newFunctionWithName:@"sync_fragment"];
+            pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+            pipeline = [device newRenderPipelineStateWithDescriptor:pd error:&error];
+            if (pipeline && mixed) {
+                pd.fragmentFunction = [library newFunctionWithName:@"sync_mixed"];
+                mixedPipeline = [device newRenderPipelineStateWithDescriptor:pd error:&error];
+            }
+        }
+        if (!pipeline || (mixed && !mixedPipeline)) {
+            fprintf(stderr, "submit-sync render pipeline: %s\n", error.localizedDescription.UTF8String ?: "unavailable");
+            return 1;
+        }
+    }
+    if (hasTexture) {
+        texDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:size height:size mipmapped:mipmaps];
+        texDesc.usage = render ? MTLTextureUsageRenderTarget : MTLTextureUsageUnknown;
+        texDesc.storageMode = MTLStorageModePrivate;
+    }
+    const char *names[] = {"event", "fence", "shared"};
+    for (unsigned kind = 0; kind < (controlOnly ? 1u : 3u); kind++) {
+        for (unsigned waitFirst = 0; waitFirst < (controlOnly ? 1u : 2u); waitFirst++) @autoreleasepool {
+            id<MTLEvent> event = kind == 0 ? [device newEvent] : nil;
+            id<MTLFence> fence = kind == 1 ? [device newFence] : nil;
+            id<MTLSharedEvent> shared = kind == 2 ? [device newSharedEvent] : nil;
+            if (!(event || fence || shared)) return 2;
+            if (shared) event = shared;
+            const uint8_t value = 0x42 + 2 * kind + waitFirst;
+            id<MTLTexture> target = nil;
+            id<MTLBuffer> dst = nil;
+            uint8_t *output = NULL;
+            id<MTLCommandBuffer> producer = [producers commandBuffer], consumer = [consumers commandBuffer];
+            if (!producer || !consumer) return 2;
+            id<MTLBuffer> src = nil;
+            id<MTLBuffer> scratch = nil, bridge = nil;
+            if (compute) {
+                const NSUInteger length = (computeWords + 2) * sizeof(uint32_t);
+                src = [device newBufferWithLength:length options:MTLResourceStorageModeShared];
+                scratch = [device newBufferWithLength:length options:MTLResourceStorageModePrivate];
+                bridge = [device newBufferWithLength:length options:MTLResourceStorageModePrivate];
+                dst = [device newBufferWithLength:length options:MTLResourceStorageModeShared];
+                uint32_t *seed = src.contents;
+                output = dst.contents;
+                if (!seed || !scratch || !bridge || !output) return 2;
+                for (unsigned i = 0; i < computeWords; i++) seed[i + 1] = i * 11u + value;
+                memset(output, 0xa5, dst.length);
+            }
+            if (hasTexture) {
+                target = [device newTextureWithDescriptor:texDesc];
+                if (!target) return 2;
+            }
+            id<MTLTexture> copied = textureCopy ? [device newTextureWithDescriptor:texDesc] : nil;
+            id<MTLTexture> result = textureCopy || downloadProducer || producerGeneratesMips ?
+                [device newTextureWithDescriptor:texDesc] : target;
+            if ((hasTexture && !result) || (textureCopy && !copied)) return 2;
+            if (mipmaps) {
+                if (target.mipmapLevelCount != 4 || result.mipmapLevelCount != 4) return 2;
+                src = [device newBufferWithLength:size * readbackStride options:MTLResourceStorageModeShared];
+                uint8_t *seed = src.contents;
+                if (!seed) return 2;
+                for (unsigned y = 0; y < size; y++) for (unsigned x = 0; x < size; x++)
+                    submitWaitMipColor(size, x, y, seed + y * readbackStride + x * 4);
+            }
+            if (bufferBlit) {
+                src = [device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+                dst = [device newBufferWithLength:bytes + 2 * guard options:MTLResourceStorageModeShared];
+                output = dst.contents;
+                if (!src || !output) return 2;
+                memset(output, 0xa5, dst.length);
+            }
+            if (bufferTexture) {
+                src = [device newBufferWithLength:inputOffset + size * readbackStride options:MTLResourceStorageModeShared];
+                dst = [device newBufferWithLength:outputOffset + size * outputStride + guard options:MTLResourceStorageModeShared];
+                uint8_t *seed = src.contents;
+                output = dst.contents;
+                if (!seed || !output) return 2;
+                memset(seed, 0x7b, src.length);
+                memset(output, 0xa5, dst.length);
+                for (unsigned y = 0; y < size; y++) for (unsigned x = 0; x < size; x++) {
+                    const BOOL red = ((x ^ y) & 1u) == 0;
+                    const uint8_t color[4] = {red ? 255 : 0, red ? 0 : 255, 0, 255};
+                    memcpy(seed + inputOffset + y * readbackStride + x * 4, color, sizeof(color));
+                }
+            }
+            void (^encodeWork)(id<MTLCommandBuffer>, BOOL, BOOL) = ^(id<MTLCommandBuffer> cb, BOOL producing, BOOL blitFirst) {
+                if (compute) {
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    if (fence && !producing) [enc waitForFence:fence];
+                    [enc setComputePipelineState:computePipeline];
+                    if (producing) {
+                        [enc setBuffer:src offset:0 atIndex:0];
+                        [enc setBuffer:scratch offset:0 atIndex:1];
+                        [enc dispatchThreadgroups:MTLSizeMake(computeWords, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                    }
+                    [enc setBuffer:producing ? scratch : bridge offset:0 atIndex:0];
+                    [enc setBuffer:producing ? bridge : dst offset:0 atIndex:1];
+                    [enc dispatchThreads:MTLSizeMake(computeWords, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 1, 1)];
+                    if (fence && producing) [enc updateFence:fence];
+                    [enc endEncoding];
+                    return;
+                }
+                if (mipmaps) {
+                    id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
+                    if (fence && !producing) [enc waitForFence:fence];
+                    if (producing) {
+                        [enc copyFromBuffer:src sourceOffset:0 sourceBytesPerRow:readbackStride sourceBytesPerImage:readbackStride * size
+                                 sourceSize:MTLSizeMake(size, size, 1) toTexture:target destinationSlice:0 destinationLevel:0
+                           destinationOrigin:MTLOriginMake(0, 0, 0)];
+                    }
+                    if (producing == producerGeneratesMips) [enc generateMipmapsForTexture:target];
+                    else if (!producing) {
+                        [enc copyFromTexture:target sourceSlice:0 sourceLevel:0 toTexture:result
+                            destinationSlice:0 destinationLevel:0 sliceCount:1 levelCount:target.mipmapLevelCount];
+                    }
+                    if (fence && producing) [enc updateFence:fence];
+                    [enc endEncoding];
+                    return;
+                }
+                if (bufferTexture) {
+                    id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
+                    if (fence && !producing) [enc waitForFence:fence];
+                    if (producing || downloadProducer) {
+                        [enc copyFromBuffer:producing ? src : dst sourceOffset:producing ? inputOffset : outputOffset
+                          sourceBytesPerRow:producing ? readbackStride : outputStride
+                        sourceBytesPerImage:size * (producing ? readbackStride : outputStride)
+                                 sourceSize:MTLSizeMake(size, size, 1) toTexture:producing ? target : result
+                            destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                    }
+                    if (producing == downloadProducer) {
+                        [enc copyFromTexture:target sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                                  sourceSize:MTLSizeMake(size, size, 1) toBuffer:dst destinationOffset:outputOffset
+                       destinationBytesPerRow:outputStride destinationBytesPerImage:outputStride * size];
+                    }
+                    if (fence && producing) [enc updateFence:fence];
+                    [enc endEncoding];
+                    return;
+                }
+                if (textureCopy) {
+                    if (producing) encodeSubmitWaitPass(cb, target, pipeline, nil, YES, nil, 0, 0);
+                    encodeSubmitWaitTextureCopies(cb, producing ? target : copied, producing ? copied : result, fence, producing);
+                    return;
+                }
+                const BOOL renderFirst = target && !blitFirst;
+                // A fence wait belongs to the first encoder, an update to the last.
+                const BOOL fenceOnRender = target && (!src || (producing ? blitFirst : renderFirst));
+                const uint32_t word = (uint32_t)value * 0x01010101u;
+                if (renderFirst) {
+                    id<MTLBuffer> input = producing ? nil : src;
+                    encodeSubmitWaitPass(cb, target, input ? mixedPipeline : pipeline,
+                                         fenceOnRender ? fence : nil, producing, input, 0, word);
+                }
+                if (src) {
+                    id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
+                    if (!producing && fence && !fenceOnRender) [enc waitForFence:fence];
+                    if (producing) [enc fillBuffer:src range:NSMakeRange(0, bytes) value:value];
+                    else [enc copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:guard size:bytes];
+                    if (producing && fence && !fenceOnRender) [enc updateFence:fence];
+                    [enc endEncoding];
+                }
+                if (target && blitFirst) {
+                    encodeSubmitWaitPass(cb, target, mixedPipeline, fenceOnRender ? fence : nil,
+                                         producing, producing ? src : dst, producing ? 0 : guard / 4, word);
+                }
+            };
+            encodeWork(producer, YES, producerBlitFirst);
+            if (event) [producer encodeSignalEvent:event value:4];
+            if (event) [consumer encodeWaitForEvent:event value:3];
+            encodeWork(consumer, NO, mixed && !producerBlitFirst);
+
+            fprintf(stderr, "submit-sync case=%s-%s\n", names[kind], waitFirst ? "wait-first" : "producer-first");
+            if (waitFirst) {
+                [consumer commit];
+                // Existing fence callers may wait for this notification
+                // before committing the command that updates the fence.
+                if (fence) [consumer waitUntilScheduled];
+                usleep(30 * 1000);
+                const MTLCommandBufferStatus expected = fence ? MTLCommandBufferStatusScheduled : MTLCommandBufferStatusCommitted;
+                if (consumer.status != expected || (output && output[bufferTexture ? outputOffset : guard] != 0xa5)) {
+                    fprintf(stderr, "consumer progressed before its signal was submitted (%ld)\n", (long)consumer.status);
+                    return 3;
+                }
+                [producer commit];
+            } else {
+                [producer commit];
+                [producer waitUntilScheduled];
+                // The commands share storage. A barrier can order their
+                // access while producer retirement is delayed on the host.
+                if (producer.status != MTLCommandBufferStatusScheduled || (shared && shared.signaledValue)) return 4;
+                [consumer commit];
+            }
+            [consumer waitUntilCompleted];
+            [producer waitUntilCompleted];
+            if (consumer.status != MTLCommandBufferStatusCompleted || producer.status != MTLCommandBufferStatusCompleted ||
+                (shared && shared.signaledValue != 4)) {
+                fprintf(stderr, "submit-sync completion: producer %s, consumer %s\n",
+                    producer.error.localizedDescription.UTF8String ?: "no error",
+                    consumer.error.localizedDescription.UTF8String ?: "no error");
+                return 5;
+            }
+            if (mipmaps) {
+                fprintf(stderr, "submit-sync readback\n");
+                const int status = checkSubmitWaitMips(device, consumers, result);
+                if (status) return status;
+            } else if (hasTexture) {
+                fprintf(stderr, "submit-sync readback\n");
+                id<MTLBuffer> readback = [device newBufferWithLength:readbackStride * size options:MTLResourceStorageModeShared];
+                const uint8_t *pixels = readback.contents;
+                if (!pixels) return 2;
+                id<MTLCommandBuffer> read = [consumers commandBuffer];
+                id<MTLBlitCommandEncoder> blit = [read blitCommandEncoder];
+                [blit copyFromTexture:result sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                           sourceSize:MTLSizeMake(size, size, 1) toBuffer:readback destinationOffset:0
+               destinationBytesPerRow:readbackStride destinationBytesPerImage:readbackStride * size];
+                [blit endEncoding];
+                [read commit];
+                [read waitUntilCompleted];
+                if (read.status != MTLCommandBufferStatusCompleted) return 5;
+                for (unsigned i = 0; i < size * size; i++) {
+                    const unsigned x = i % size;
+                    const BOOL red = bufferTexture ? ((x ^ (i / size)) & 1u) == 0 :
+                        textureCopy ? x == 0 || x == size - 1 : x < 4;
+                    const uint8_t expected[4] = {red ? 255 : 0, red ? 0 : 255, 0, 255};
+                    const uint8_t *pixel = pixels + (i / size) * readbackStride + (i % size) * 4;
+                    if (memcmp(pixel, expected, sizeof(expected))) {
+                        fprintf(stderr, "submit-sync %s: pixel (%u,%u) was %u,%u,%u,%u\n", names[kind],
+                            i % size, i / size, pixel[0], pixel[1], pixel[2], pixel[3]);
+                        return 6;
+                    }
+                }
+                fprintf(stderr, "submit-sync pixels: %u red, %u green\n", textureCopy ? 16u : 32u, textureCopy ? 48u : 32u);
+            }
+            if (compute) {
+                const uint32_t *words = (const uint32_t *)output;
+                if (words[0] != 0xa5a5a5a5u || words[computeWords + 1] != 0xa5a5a5a5u) return 6;
+                for (unsigned i = 0; i < computeWords; i++) {
+                    const uint32_t expected = (i * 11u + value) * 27u + 91u;
+                    if (words[i + 1] != expected) {
+                        fprintf(stderr, "submit-sync compute word %u: %u expected %u\n", i, words[i + 1], expected);
+                        return 6;
+                    }
+                }
+                fprintf(stderr, "submit-sync compute: %u output words and 2 guards matched\n", computeWords);
+                continue;
+            }
+            for (unsigned i = 0; output && i < dst.length; i++) {
+                uint8_t expected = 0xa5;
+                if (bufferTexture && i >= outputOffset) {
+                    const NSUInteger row = (i - outputOffset) / outputStride, column = (i - outputOffset) % outputStride;
+                    if (row < size && column < size * 4) {
+                        const BOOL red = (((column / 4) ^ row) & 1u) == 0;
+                        const uint8_t color[4] = {red ? 255 : 0, red ? 0 : 255, 0, 255};
+                        expected = color[column % 4];
+                    }
+                } else if (!bufferTexture && i >= guard && i < guard + bytes) {
+                    expected = value;
+                }
+                if (output[i] != expected) {
+                    fprintf(stderr, "submit-sync %s: byte %u was %u, expected %u\n", names[kind], i, output[i], expected);
+                    return 6;
+                }
+            }
+            if (mixed) fprintf(stderr, "submit-sync buffer: %u payload bytes and %u guard bytes matched\n", bytes, 2 * guard);
+            if (bufferTexture) fprintf(stderr, "submit-sync buffer: %u payload bytes and %lu padding/guard bytes matched\n",
+                bytes, (unsigned long)(dst.length - bytes));
+        }
+    }
+    if (compute) puts("submit-sync: direct compute waits passed with all words and guards exact");
+    else if (repack) puts("submit-sync: buffer/texture row repacking passed with all pixels and buffer bytes exact");
+    else if (mipmaps) puts(staged ? "submit-sync: staged mipmap generation passed" : "submit-sync: mipmap waits passed with every level exact");
+    else if (staged) puts(bufferTexture ? "submit-sync: staged buffer/texture transfer passed" : "submit-sync: staged render target passed");
+    else if (bufferTexture) puts("submit-sync: buffer/texture waits passed with all pixels and buffer bytes exact");
+    else if (textureCopy) puts("submit-sync: texture copy waits passed with all pixels exact");
+    else if (mixed) puts("submit-sync: mixed render/blit waits passed with all pixels and buffer bytes exact");
+    else if (render) puts("submit-sync: both submission orders for fence, device event, and shared event passed with all pixels exact");
+    else puts("submit-sync: both submission orders for fence, device event, and shared event passed with all guards intact");
+    return 0;
+}
+
 static int textureSubresourceTest(id<MTLDevice> device) {
     MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:8 height:8 mipmapped:YES];
     desc.textureType = MTLTextureType2DArray;
@@ -1086,6 +1609,11 @@ int main(int argc, char **argv) {
         static char altstack[65536]; stack_t ss = { altstack, sizeof(altstack), 0 }; sigaltstack(&ss, NULL);
         sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL); sigaction(SIGABRT, &sa, NULL);
         NSString *path = argc > 1 ? @(argv[1]) : @"/Library/GPUBundles/RedNaviMTLDriver.bundle";
+        if ((getenv("RN_GPU_RENDER_WAIT_TEST") || getenv("RN_GPU_MIXED_WAIT_TEST") ||
+             getenv("RN_GPU_TEXTURE_WAIT_TEST") || getenv("RN_GPU_BUFFER_TEXTURE_WAIT_TEST") ||
+             getenv("RN_GPU_MIP_WAIT_TEST")) &&
+            getenv("RN_GPU_RENDER_WAIT_STAGED_TEST"))
+            setenv("RN_VK_EAGER_TEXTURE_READBACK", "1", 1);
         NSBundle *b = [NSBundle bundleWithPath:path];
         NSError *e = nil;
         printf("bundle load: %d\n", [b loadAndReturnError:&e]);
@@ -1121,6 +1649,14 @@ int main(int argc, char **argv) {
             if (getenv("RN_CAPTURE_PRESSURE_TEST")) return capturePressure(r);
             if (getenv("RN_ATTACHMENTS_TEST")) return attachmentTest(r);
             if (getenv("RN_FENCE_TEST")) return fenceTest(r);
+            if (getenv("RN_GPU_SYNC_TEST")) return gpuSyncTest(r);
+            if (getenv("RN_GPU_COMPUTE_WAIT_TEST")) return gpuSubmitWaitTest(r, RNSubmitWaitCompute);
+            if (getenv("RN_GPU_MIP_WAIT_TEST")) return gpuSubmitWaitTest(r, RNSubmitWaitMipmaps);
+            if (getenv("RN_GPU_BUFFER_TEXTURE_WAIT_TEST")) return gpuSubmitWaitTest(r, RNSubmitWaitBufferTexture);
+            if (getenv("RN_GPU_TEXTURE_WAIT_TEST")) return gpuSubmitWaitTest(r, RNSubmitWaitTextureCopy);
+            if (getenv("RN_GPU_MIXED_WAIT_TEST")) return gpuSubmitWaitTest(r, RNSubmitWaitMixed);
+            if (getenv("RN_GPU_RENDER_WAIT_TEST")) return gpuSubmitWaitTest(r, RNSubmitWaitRender);
+            if (getenv("RN_GPU_SUBMIT_WAIT_TEST")) return gpuSubmitWaitTest(r, RNSubmitWaitBlit);
             if (getenv("RN_SUBRESOURCE_TEST")) return textureSubresourceTest(r);
             if (getenv("RN_CUBE_TEST")) return cubeTextureTest(r);
             if (getenv("RN_HEAP_TEST")) return heapTest(r);
