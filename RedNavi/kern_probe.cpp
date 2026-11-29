@@ -1288,6 +1288,7 @@ private:
     bool navi33SmuStaticTablesCached {false};
     rn_navi33::smu_dpm::ClockRange navi33SmuDpmClocks[rn_navi33::smu_dpm::kClkCount] {};
     bool navi33SmuDpmCached {false};
+    bool navi33SmuUclkLocked {false};
     uint32_t navi33GfxSoftMinMhz {0};
     uint32_t navi33GfxSoftMaxMhz {0};
     rn_navi33::smu_governor::State navi33Gov {};
@@ -3042,6 +3043,7 @@ void RedNaviProbe::configureNavi33SmuDpm(bool &transportQuarantined) {
 
     const Result res = apply(cfg, tx);
     if (res.smuTimedOut) transportQuarantined = true;
+    navi33SmuUclkLocked = res.uclkLocked;
     if (!res.smuTimedOut) {
         for (uint32_t c = 0; c < kClkCount; ++c) {
             if (res.clocks[c].queried) {
@@ -3592,7 +3594,7 @@ void RedNaviProbe::tickNavi33SmuGovernor() {
             tx.timeoutErrno = -ETIMEDOUT;
             tx.send = [](void *ctx, uint32_t msg, uint32_t arg, uint32_t *outVal, uint32_t *resp) -> int {
                 auto *self = static_cast<RedNaviProbe *>(ctx);
-                return rn_smu13_send(&self->gpu, msg, arg, outVal, resp, 200000u);
+                return rn_smu13_send(&self->gpu, msg, arg, outVal, resp, 1000000u);
             };
             const uint32_t hwMin = navi33SmuDpmClocks[rn_navi33::smu_dpm::kClkGfx].minMhz;
             const uint32_t hwMax = navi33SmuDpmClocks[rn_navi33::smu_dpm::kClkGfx].maxMhz;
@@ -9360,11 +9362,12 @@ bool RedNaviProbe::navi33ProgramMode(const rn_mode &m, uint64_t targetSurfOff, L
     auto reportLast = [&](bool good, uint32_t step, uint32_t hubpBefore, uint32_t under, uint32_t adv) {
         const char *const n[] = {"ok", "failed_step", "hubp_before", "hubp_after", "otg_control", "optc_global",
                                  "fifo", "underflow", "frames_advancing", "measured_pclk_khz", "measured_refresh",
-                                 "width", "height", "pclk_khz", "dp_stream"};
+                                 "width", "height", "pclk_khz", "dp_stream", "dram_state_ctl"};
         const uint32_t v[] = {good ? 1u : 0u, step, hubpBefore, R2(reg::kHubp0Cntl), R2(reg::kOtg0Control),
                               R2(reg::kOptcInputGlobalControl), R2(fifoReg), under, adv,
                               measured ? measured->pclkKhz : 0u, measured ? measured->refreshHz : 0u,
-                              m.hactive, m.vactive, m.pclk_khz, dp ? R2(dpStreamReg) : 0u};
+                              m.hactive, m.vactive, m.pclk_khz, dp ? R2(dpStreamReg) : 0u,
+                              R2(reg::kDchubbubArbDramStateCntl)};
         rnPublish(this, restoring ? "navi33-modeset-restore" : "navi33-modeset-last", n, v, sizeof(v) / sizeof(v[0]));
     };
     bool ok = true;
@@ -9492,6 +9495,10 @@ bool RedNaviProbe::navi33ProgramMode(const rn_mode &m, uint64_t targetSurfOff, L
         W2(reg::kHubpreqNomParams5, r.nom5);
         W2(reg::kHubpreqTtuQosWm, r.ttuQosWm);
         W2(reg::kHubpreqGlobalTtuCntl, r.globalTtuCntl);
+        const uint32_t dramCtl0 = R2(reg::kDchubbubArbDramStateCntl);
+        const uint32_t uclkWmA = R2(reg::kDchubbubArbUclkPstateWmA);
+        const uint32_t dramCtl = computeDramStateCntl(dramCtl0, r.globalTtuCntl, uclkWmA, navi33SmuUclkLocked);
+        if (dramCtl != dramCtl0) W2(reg::kDchubbubArbDramStateCntl, dramCtl);
         W2(reg::kHubpreqTtuCntl0, r.ttuCntl0);
         W2(reg::kHubpreqTtuCntl1, r.ttuCntl1);
         W2(reg::kHubpreqPerLineDelPre, r.perLineDelPre);

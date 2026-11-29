@@ -78,7 +78,9 @@ constexpr uint32_t kDmubInbox1Rptr = 0x01d7u;
 constexpr uint32_t kDmubScratch0 = 0x01e3u;
 constexpr uint32_t kDmubCntl = 0x01f6u;
 
-// Segment 2: pipe 0
+// Segment 2: DCHUBBUB / pipe 0
+constexpr uint32_t kDchubbubArbDramStateCntl = 0x04fcu;
+constexpr uint32_t kDchubbubArbUclkPstateWmA = 0x0503u;
 constexpr uint32_t kVtg0Control = 0x052eu;
 constexpr uint32_t kHubpPriViewportDim = 0x05eau;
 constexpr uint32_t kHubpSecViewportDim = 0x05eeu;
@@ -155,6 +157,11 @@ constexpr uint32_t kAuxStride = 0x1cu;
 
 // Bit fields the sequences use.
 namespace bit {
+// DCHUBBUB_ARB_DRAM_STATE_CNTL (dcn_3_2_1_sh_mask.h)
+constexpr uint32_t kDchubbubAllowPstateForceVal = 1u << 4;
+constexpr uint32_t kDchubbubAllowPstateForceEn = 1u << 5;
+// HUBPREQ0_DCN_GLOBAL_TTU_CNTL
+constexpr uint32_t kHubpreqMinTtuVblankMask = 0x00ffffffu;
 // DCHUBP_CNTL: the bits that are configuration (the rest is status or write-one-to-act), blank and TTU disable.
 constexpr uint32_t kHubpConfigMask = 0x0b00f7f1u;
 constexpr uint32_t kHubpBlankEn = 1u << 0;
@@ -596,6 +603,30 @@ inline ComputedRegs computeModeRegs(const PipeBaseline &b, const rn_mode &m) {
     r.perLineDelPre = scaleU32(b.hubpreqPerLineDelPre, actNum, actDen);
     r.refFreqToPix = scaleU32(b.hubpreqRefToPix, basePclk, pclk);
     return r;
+}
+
+// Compute DCHUBBUB_ARB_DRAM_STATE_CNTL for the target mode's MIN_TTU_VBLANK.
+// When a shorter vertical blanking interval scales MIN_TTU_VBLANK below the
+// firmware's UCLK P-state change watermark, DCHUBBUB stops asserting ALLOW_PSTATE
+// and SMU 13.0.7 stalls on subsequent DPM/table messages (SetSoftMaxByFreq,
+// TransferTableSmu2Dram). When UCLK is already pinned so DRAM clock switches
+// cannot disrupt scanout, force ALLOW_PSTATE high for short-VBlank modes and
+// clear the override whenever MIN_TTU_VBLANK clears the watermark again.
+inline uint32_t computeDramStateCntl(uint32_t currentDramCtl,
+                                     uint32_t globalTtuCntl,
+                                     uint32_t uclkPstateWmA,
+                                     bool uclkLocked) {
+    if (currentDramCtl == 0xffffffffu) return currentDramCtl;
+    const uint32_t cleared = currentDramCtl &
+        ~(bit::kDchubbubAllowPstateForceVal | bit::kDchubbubAllowPstateForceEn);
+    if (!uclkLocked || uclkPstateWmA == 0u || uclkPstateWmA == 0xffffffffu) {
+        return cleared;
+    }
+    const uint32_t minTtuVblank = globalTtuCntl & bit::kHubpreqMinTtuVblankMask;
+    if (minTtuVblank < uclkPstateWmA) {
+        return cleared | bit::kDchubbubAllowPstateForceVal | bit::kDchubbubAllowPstateForceEn;
+    }
+    return cleared;
 }
 
 // The mailbox of the running DMCUB.

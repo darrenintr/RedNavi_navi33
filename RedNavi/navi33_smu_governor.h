@@ -19,18 +19,21 @@ constexpr uint32_t kTickMs = 250u;
 constexpr uint32_t kMaxTiers = 6u;
 constexpr uint32_t kDefaultHwMinMhz = 255u;
 constexpr uint32_t kDefaultHwMaxMhz = 2900u;
-constexpr uint32_t kDefaultFloorMhz = 500u;
+constexpr uint32_t kDefaultFloorMhz = 300u;
 
 // Upward scaling thresholds (% GPU busy duty cycle in tick window).
-constexpr uint32_t kJumpMaxBusyPct = 70u;
-constexpr uint32_t kStepUpTwoBusyPct = 50u;
-constexpr uint32_t kStepUpOneBusyPct = 30u;
+constexpr uint32_t kJumpMaxBusyPct = 88u;
+constexpr uint32_t kStepUpTwoBusyPct = 72u;
+constexpr uint32_t kStepUpOneBusyPct = 55u;
 
-// Downward anti-oscillation hysteresis thresholds.
-constexpr uint32_t kDownThresholdPct = 18u;
-constexpr uint32_t kDownProjectedMaxPct = 24u;
+// Downward anti-oscillation and hot-zone hysteresis thresholds.
+constexpr uint32_t kDownThresholdPct = 38u;
+constexpr uint32_t kDownProjectedMaxPct = 50u;
 constexpr uint32_t kDownHoldTicks = 6u;
+constexpr uint32_t kHotDownHoldTicks = 3u;
 constexpr uint32_t kIdleFastDownTicks = 4u;
+constexpr uint32_t kHotTierMhz = 1900u;
+constexpr uint32_t kHotUpHoldTicks = 2u;
 
 struct Config {
     bool startEnabled = false;
@@ -71,6 +74,7 @@ struct State {
 
     uint32_t downHoldCount = 0u;
     uint32_t idleCount = 0u;
+    uint32_t hotUpHoldCount = 0u;
     uint32_t transitions = 0u;
     uint32_t smuErrors = 0u;
 };
@@ -101,7 +105,7 @@ inline void buildTierTable(State &s, uint32_t reqFloorMhz, uint32_t reqCeilMhz) 
     if (s.ceilMhz < s.floorMhz) s.ceilMhz = s.floorMhz;
 
     static constexpr uint32_t kDefaultTiers[kMaxTiers] = {
-        500u, 900u, 1400u, 1900u, 2400u, 2900u
+        300u, 600u, 1000u, 1500u, 2100u, 2900u
     };
 
     uint32_t count = 0u;
@@ -129,9 +133,9 @@ inline uint32_t computeBusyPct(const Sample &sample) {
     }
     // Fallback heuristic only when EOP interrupts are unavailable/quiet while work was submitted.
     if (sample.submits > 0u && sample.eops == 0u && busyPct == 0u) {
-        if (sample.submitDwords >= 40000ull) return 75u;
-        if (sample.submitDwords >= 12000ull) return 40u;
-        if (sample.submitDwords >= 2000ull) return 20u;
+        if (sample.submitDwords >= 40000ull) return 90u;
+        if (sample.submitDwords >= 12000ull) return 60u;
+        if (sample.submitDwords >= 2000ull) return 30u;
     }
     return busyPct;
 }
@@ -179,6 +183,7 @@ inline void configure(State &s, bool enable, uint32_t reqFloorMhz, uint32_t reqC
     if (enable) {
         s.downHoldCount = 0u;
         s.idleCount = 0u;
+        s.hotUpHoldCount = 0u;
         s.softMinSynced = false;
         if (s.currentTier >= s.tierCount) s.currentTier = s.tierCount - 1u;
         s.lastTargetMhz = s.tiers[s.currentTier];
@@ -193,22 +198,41 @@ inline Decision step(State &s, const Sample &sample) {
     }
 
     const uint32_t busyPct = detail::computeBusyPct(sample);
-    uint32_t nextTier = s.currentTier;
-    if (nextTier >= s.tierCount) nextTier = s.tierCount - 1u;
+    uint32_t currTier = s.currentTier;
+    if (currTier >= s.tierCount) currTier = s.tierCount - 1u;
 
+    uint32_t proposedTier = currTier;
     if (busyPct >= kJumpMaxBusyPct) {
-        nextTier = s.tierCount - 1u;
-        s.downHoldCount = 0u;
-        s.idleCount = 0u;
+        proposedTier = s.tierCount - 1u;
     } else if (busyPct >= kStepUpTwoBusyPct) {
-        nextTier = (nextTier + 2u < s.tierCount) ? (nextTier + 2u) : (s.tierCount - 1u);
-        s.downHoldCount = 0u;
-        s.idleCount = 0u;
+        proposedTier = (currTier + 2u < s.tierCount) ? (currTier + 2u) : (s.tierCount - 1u);
     } else if (busyPct >= kStepUpOneBusyPct) {
-        nextTier = (nextTier + 1u < s.tierCount) ? (nextTier + 1u) : (s.tierCount - 1u);
+        proposedTier = (currTier + 1u < s.tierCount) ? (currTier + 1u) : (s.tierCount - 1u);
+    }
+
+    uint32_t nextTier = currTier;
+    if (proposedTier > currTier) {
         s.downHoldCount = 0u;
         s.idleCount = 0u;
+        if (s.tiers[currTier] < kHotTierMhz && s.tiers[proposedTier] >= kHotTierMhz) {
+            s.hotUpHoldCount++;
+            if (s.hotUpHoldCount < kHotUpHoldTicks) {
+                uint32_t safeTier = currTier;
+                for (uint32_t t = currTier; t < proposedTier; ++t) {
+                    if (s.tiers[t] < kHotTierMhz) safeTier = t;
+                    else break;
+                }
+                nextTier = safeTier;
+            } else {
+                nextTier = proposedTier;
+                s.hotUpHoldCount = 0u;
+            }
+        } else {
+            nextTier = proposedTier;
+            s.hotUpHoldCount = 0u;
+        }
     } else {
+        s.hotUpHoldCount = 0u;
         if (sample.submits == 0u && busyPct == 0u) {
             s.idleCount++;
             s.downHoldCount++;
@@ -230,8 +254,11 @@ inline Decision step(State &s, const Sample &sample) {
             }
         }
 
+        const uint32_t holdRequired = (s.tiers[nextTier] >= kHotTierMhz)
+            ? kHotDownHoldTicks
+            : kDownHoldTicks;
         if (nextTier > 0u &&
-            (s.idleCount >= kIdleFastDownTicks || s.downHoldCount >= kDownHoldTicks)) {
+            (s.idleCount >= kIdleFastDownTicks || s.downHoldCount >= holdRequired)) {
             nextTier--;
             s.downHoldCount = 0u;
             s.idleCount = 0u;

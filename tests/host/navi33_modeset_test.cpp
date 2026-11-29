@@ -365,6 +365,31 @@ static void testSameTiming() {
     check(!sameTiming(measured, kWire), "another total is not");
 }
 
+static void testDramStateCntl() {
+    using rn_navi33::modeset::computeDramStateCntl;
+    // 60 Hz baseline: MIN_TTU_VBLANK (0x50aa = 20650) >= UCLK WM (20200) -> no override.
+    check(computeDramStateCntl(0x00001002u, 0xe00050aau, 20200u, true) == 0x00001002u,
+          "60 Hz: keeps ALLOW_PSTATE override clear");
+    // Switching back from 100 Hz to 60 Hz clears any prior override while preserving SR/max-cap bits.
+    check(computeDramStateCntl(0x00001032u, 0xe00050aau, 20200u, true) == 0x00001002u,
+          "restore to 60 Hz: clears prior ALLOW_PSTATE override");
+    // 100 Hz: MIN_TTU_VBLANK (0x14e9 = 5353) < UCLK WM (20200) with pinned UCLK -> forces ALLOW_PSTATE.
+    check(computeDramStateCntl(0x00001002u, 0xe00014e9u, 20200u, true) == 0x00001032u,
+          "100 Hz with pinned UCLK: forces ALLOW_PSTATE high");
+    // Without pinned UCLK, never force ALLOW_PSTATE high.
+    check(computeDramStateCntl(0x00001002u, 0xe00014e9u, 20200u, false) == 0x00001002u,
+          "100 Hz without pinned UCLK: keeps override clear");
+    check(computeDramStateCntl(0x00001032u, 0xe00014e9u, 20200u, false) == 0x00001002u,
+          "unlocked UCLK clears stale override");
+    // Absent/invalid watermark or dead BAR read stays safe.
+    check(computeDramStateCntl(0x00001032u, 0xe00014e9u, 0u, true) == 0x00001002u,
+          "zero UCLK watermark clears override");
+    check(computeDramStateCntl(0x00001032u, 0xe00014e9u, 0xffffffffu, true) == 0x00001002u,
+          "invalid UCLK watermark clears override");
+    check(computeDramStateCntl(0xffffffffu, 0xe00014e9u, 20200u, true) == 0xffffffffu,
+          "dead register value preserved");
+}
+
 int main() {
     testComputeRegs();
     testDispclk();
@@ -375,6 +400,7 @@ int main() {
     testModeSupport();
     testDdc();
     testSameTiming();
+    testDramStateCntl();
     if (failures) {
         std::printf("%d failures\n", failures);
         return 1;
