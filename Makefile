@@ -486,6 +486,8 @@ test:
 	./build/navi33_fb_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_modeset_test.cpp -o build/navi33_modeset_test
 	./build/navi33_modeset_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_vbios_display_test.cpp -o build/navi33_vbios_display_test
+	./build/navi33_vbios_display_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_fb_interrupts_test.cpp -o build/rn_fb_interrupts_test
 	./build/rn_fb_interrupts_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_dcn_lab_test.cpp -o build/rn_dcn_lab_test

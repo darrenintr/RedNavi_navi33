@@ -121,6 +121,7 @@
 #include "navi33_dcn321.h"
 #include "navi33_fb.h"
 #include "navi33_modeset.h"
+#include "navi33_vbios_display.h"
 #include "rn_dcn_lab.h"
 #include "navi33_p6_psp_preflight.h"
 #include "navi33_p7_runtime.h"
@@ -794,12 +795,45 @@ class RedNaviProbe : public IOService {
     bool navi33ModesetReady {false};
     rn_navi33::modeset::Reason navi33ModesetReason {rn_navi33::modeset::Reason::NotAsked};
     uint32_t navi33DispclkKhz {0};
+    rn_navi33::vbios::ConnectorTable navi33Connectors {};
+    rn_navi33::modeset::HpdPortState navi33HpdPorts[5] {};
+    IOTimerEventSource *navi33HpdTimer {nullptr};
+    bool navi33HpdEnabled {false};
+    bool navi33HpdConnected {true};
+    uint32_t navi33HpdPollMs {500};
+    uint32_t navi33HpdGen {0};
+    uint32_t navi33HpdEvents {0};
+    uint32_t navi33HpdLastMask {0};
+    bool navi33FrlActive {false};
+    uint8_t navi33ActiveFrlRate {0};
+    uint8_t navi33ScdcTmdsCfg {0};
+    uint8_t navi33ScdcScrambleStatus {0};
+    uint8_t navi33ScdcStatusFlags {0};
+    uint32_t navi33FrlLastResult {0};
     bool navi33GuardArmed();
     void navi33GuardSet(const char *state);
     bool navi33AttachDmub();
     bool navi33DmubCmd(const uint8_t *cmd);
+    bool i2cTransfer(uint32_t line, uint8_t addr7, const uint8_t *wrBuf, uint32_t wrLen, uint8_t *rdBuf, uint32_t rdLen);
     bool i2cReadBlock(uint32_t line, uint8_t segment, uint8_t offset, uint8_t *buf, uint32_t len);
     bool readEdidI2c(uint32_t line, uint8_t *out, uint32_t *outLen);
+    bool navi33ScdcRead(uint32_t line, uint8_t reg, uint8_t *buf, uint32_t len);
+    bool navi33ScdcWrite(uint32_t line, uint8_t reg, uint8_t val);
+    void navi33ScdcWriteTmds(uint32_t line, uint32_t pclkKhz, bool lte340Scramble);
+    void navi33ScdcReadStatus(uint32_t line);
+    void navi33PublishHdmiLink(uint32_t pclkKhz, bool scramble, bool highClockRatio);
+    bool navi33TrainHdmiFrl(uint32_t b1, uint32_t b2, uint32_t b3, uint8_t &frlRate, uint32_t pclkKhz);
+    bool navi33EnableHdmiFrlStream(uint32_t b1, uint32_t b2, uint32_t b3, const rn_mode &m, uint8_t frlRate);
+    void navi33DisableHdmiFrl(uint32_t b1, uint32_t b2, uint32_t b3);
+    void navi33LoadVbiosConnectors();
+    uint32_t navi33ReadHpdMask(uint32_t b2);
+    void navi33StartHpdMonitor();
+    void navi33HpdPollTick();
+    void navi33HandleHpdEvent(uint8_t hpdSel, rn_navi33::modeset::HpdEvent ev);
+    void navi33NotifyFbHpd();
+    void navi33PublishHpd();
+    void navi33ApplyEdidLinkCaps();
+    void navi33PublishFbModes();
     void navi33DetectDisplayLink();
     bool navi33DpAux(uint32_t eng, uint32_t action, uint32_t address, uint8_t *data, uint32_t len,
                     uint32_t *received = nullptr);
@@ -2140,6 +2174,7 @@ void RedNaviProbe::navi33DcnState() {
         IOLog("RedNavi: DCN: the discovery table has no DMU base 2\n");
         return;
     }
+    navi33LoadVbiosConnectors();
     if (!explicitSurvey) {
         // Only survey the firmware's primary scanout automatically when its timing generator is running.
         uint64_t ctlAt = 0, clkAt = 0;
@@ -2147,7 +2182,12 @@ void RedNaviProbe::navi33DcnState() {
         if (dcn::offset(dev, 0, dcn::kOtgControl, ctlAt) != dcn::Error::Ok ||
             dcn::offset(dev, 0, dcn::kOtgClock, clkAt) != dcn::Error::Ok ||
             !reader.read32(reader.context, clkAt, &clk) || clk == 0xffffffffu || !(clk & 0x100u) ||
-            !reader.read32(reader.context, ctlAt, &ctl) || ctl == 0xffffffffu || !(ctl & 1u)) return;
+            !reader.read32(reader.context, ctlAt, &ctl) || ctl == 0xffffffffu || !(ctl & 1u)) {
+            uint32_t hpdArg = 0u;
+            if (PE_parse_boot_argn("rednavi_navi33_hpd", &hpdArg, sizeof(hpdArg)) && hpdArg == 1u)
+                navi33StartHpdMonitor();
+            return;
+        }
     }
     const uint32_t base = static_cast<uint32_t>(dev.segment2Dwords);
     const uint32_t major = dev.dcnVersion >> 16, minor = (dev.dcnVersion >> 8) & 0xffu, rev = dev.dcnVersion & 0xffu;
@@ -2193,6 +2233,16 @@ void RedNaviProbe::navi33DcnState() {
     navi33DcnTiming(s, dev, reader, liveTiming);
     // Detect the route of the running scanout independently of the guarded EDID and modeset path.
     if (s.clockOn && s.otgEnabled && (advancing || liveTiming.framePeriodNs)) navi33DetectDisplayLink();
+    if (!navi33Link.valid && navi33Connectors.valid) {
+        uint32_t b2 = 0;
+        if (ipBase(kRNHwIdDmu, &b2, 2)) {
+            const uint32_t hpdMask = navi33ReadHpdMask(b2);
+            if (const auto *ce = rn_navi33::vbios::findFirstTmdsByHpdMask(navi33Connectors, hpdMask)) {
+                if (rn_navi33::vbios::buildActiveLinkForConnector(*ce, true, &navi33Link))
+                    navi33LinkCount = 1u;
+            }
+        }
+    }
     uint32_t modesetArg = 0;
     navi33ModesetAsked = PE_parse_boot_argn("rednavi_navi33_modeset", &modesetArg, sizeof(modesetArg)) && modesetArg == 1;
     if (navi33ModesetAsked) {
@@ -2252,6 +2302,7 @@ void RedNaviProbe::navi33DcnState() {
     }
     if (liveSurface.valid && liveTiming.valid)
         navi33BuildModeList();
+    navi33StartHpdMonitor();
     navi33PublishModeset();
     navi33PublishDisplay();
     const char *const pn[38] = {
@@ -4228,6 +4279,11 @@ IOReturn RedNaviProbe::callPlatformFunction(const OSSymbol *name, bool waitForFu
     if (name && name->isEqualTo("rednavi-dcn-restore-surface")) return restoreDirectScanout();
     if (name && name->isEqualTo("rednavi-dcn-vblank-phase"))
         return navi33VBlankPhase(static_cast<uint64_t *>(p1), static_cast<uint64_t *>(p2));
+    if (name && name->isEqualTo("rednavi-hpd-status")) {
+        if (p1) *static_cast<uint32_t *>(p1) = navi33HpdConnected ? 1u : 0u;
+        if (p2) *static_cast<uint32_t *>(p2) = navi33HpdGen;
+        return kIOReturnSuccess;
+    }
     if (name && name->isEqualTo("rednavi-gpu-frames") && p1 && modeLock) {
         RNLockGuard guard(modeLock);
         *static_cast<uint32_t *>(p1) = gpuFrameOwner && !frontSurface && !directScanoutOwner && !directFlipFailed &&
@@ -8869,14 +8925,16 @@ bool RedNaviProbe::i2cReadBlock(uint32_t line, uint8_t segment, uint8_t offset, 
     if (dead) return false;
     if ((st & bit::kI2cSwStatusMask) != 0 || (arb & bit::kI2cDmcuUseReq) ||
         (arb & bit::kI2cRegRwCntlStatusMask) == bit::kI2cRegRwDmcuOnly) return false;
-    // 2. Save the setup, the control and the power of the block; power it if needed.
+    // 2. Save the setup, the control, the speed and the power of the block; power it if needed.
     //    Check both the control force-sleep bit and the live memory power status so
     //    DC_I2C_DATA is never touched while I2C SRAM is light-sleeping.
+    const uint32_t speed0 = R(reg::kDcI2cDdcSpeedBase + line * 2);
     const uint32_t setup0 = R(reg::kDcI2cDdcSetupBase + line * 2);
     const uint32_t ctl0 = R(reg::kDcI2cControl);
     const uint32_t pwr0 = R(reg::kDioMemPwrCtrl);
     const uint32_t pwrSt0 = R(reg::kDioMemPwrStatus);
     if (dead) return false;
+    const bool speedChanged = (speed0 >> 16) == 0u;
     bool pwrChanged = false;
     if ((pwr0 & bit::kDioI2cLightSleepForce) || (pwrSt0 & bit::kDioI2cMemPwrState)) {
         W(reg::kDioMemPwrCtrl, (pwr0 & ~bit::kDioI2cLightSleepForce) | bit::kDioI2cLightSleepDis);
@@ -8903,7 +8961,8 @@ bool RedNaviProbe::i2cReadBlock(uint32_t line, uint8_t segment, uint8_t offset, 
     W(reg::kDcI2cControl, (ctl0 & ~(bit::kI2cGo | bit::kI2cSoftReset | bit::kI2cSendReset |
                                     bit::kI2cTransactionCountMask | bit::kI2cDdcSelectMask)) |
                           bit::kI2cSwStatusReset | (line << 8));
-    // 5. Setup: enable the line, clear drive/delay overrides, keep TIME_LIMIT (DCN default 0x30 if zero).
+    // 5. Speed & setup: seed ~100 kHz prescale on cold-plugged lines where GOP left it zero.
+    if (speedChanged) W(reg::kDcI2cDdcSpeedBase + line * 2, 0x03e80002u);
     W(reg::kDcI2cDdcSetupBase + line * 2,
       (setup0 & ~bit::kI2cSetupDriveAndDelayMask) | bit::kI2cSetupEnable |
       ((setup0 & bit::kI2cSetupTimeLimitMask) ? 0u : (0x30u << 24)));
@@ -8961,9 +9020,403 @@ bool RedNaviProbe::i2cReadBlock(uint32_t line, uint8_t segment, uint8_t offset, 
                           (((stEnd & bit::kI2cSwStatusMask) == bit::kI2cSwStatusUsedBySw) ? bit::kI2cSoftReset : 0u));
     W(reg::kDcI2cControl, ctl0 & ~bit::kI2cGo);
     W(reg::kDcI2cDdcSetupBase + line * 2, setup0);
+    if (speedChanged) W(reg::kDcI2cDdcSpeedBase + line * 2, speed0);
     W(reg::kDcI2cArbitration, (R(reg::kDcI2cArbitration) & ~(bit::kI2cSwUseReq | bit::kI2cAbortBits)) | bit::kI2cSwDoneUsing);
     if (pwrChanged) W(reg::kDioMemPwrCtrl, pwr0);
     return ok && !dead;
+}
+
+// Generic I2C write / write-then-read transaction on DCN DDC line `line` for 7-bit
+// slave `addr7` (used for HDMI SCDC at 0x54). Shares the exact ownership, SRAM
+// power-wake, and restore sequence of i2cReadBlock.
+bool RedNaviProbe::i2cTransfer(uint32_t line, uint8_t addr7, const uint8_t *wrBuf, uint32_t wrLen,
+                               uint8_t *rdBuf, uint32_t rdLen) {
+    using namespace rn_navi33::modeset;
+    if (line >= 5 || (wrLen == 0 && rdLen == 0) || wrLen > 64 || rdLen > 64) return false;
+    if ((wrLen && !wrBuf) || (rdLen && !rdBuf)) return false;
+    uint32_t b2 = 0;
+    if (!ipBase(kRNHwIdDmu, &b2, 2)) return false;
+    bool dead = false;
+    auto R = [&](uint32_t d) -> uint32_t {
+        const uint32_t v = rd((b2 + d) * 4);
+        if (v == 0xffffffffu) dead = true;
+        return v;
+    };
+    auto W = [&](uint32_t d, uint32_t v) {
+        if (!dead) wr((b2 + d) * 4, v);
+    };
+    const uint32_t arb = R(reg::kDcI2cArbitration);
+    const uint32_t st = R(reg::kDcI2cSwStatus);
+    if (dead) return false;
+    if ((st & bit::kI2cSwStatusMask) != 0 || (arb & bit::kI2cDmcuUseReq) ||
+        (arb & bit::kI2cRegRwCntlStatusMask) == bit::kI2cRegRwDmcuOnly) return false;
+    const uint32_t speed0 = R(reg::kDcI2cDdcSpeedBase + line * 2);
+    const uint32_t setup0 = R(reg::kDcI2cDdcSetupBase + line * 2);
+    const uint32_t ctl0 = R(reg::kDcI2cControl);
+    const uint32_t pwr0 = R(reg::kDioMemPwrCtrl);
+    const uint32_t pwrSt0 = R(reg::kDioMemPwrStatus);
+    if (dead) return false;
+    const bool speedChanged = (speed0 >> 16) == 0u;
+    bool pwrChanged = false;
+    if ((pwr0 & bit::kDioI2cLightSleepForce) || (pwrSt0 & bit::kDioI2cMemPwrState)) {
+        W(reg::kDioMemPwrCtrl, (pwr0 & ~bit::kDioI2cLightSleepForce) | bit::kDioI2cLightSleepDis);
+        pwrChanged = true;
+        bool powered = false;
+        for (int i = 0; i < 5; i++) {
+            if (!(R(reg::kDioMemPwrStatus) & bit::kDioI2cMemPwrState)) { powered = true; break; }
+            IOSleep(1);
+        }
+        if (dead) return false;
+        if (!powered) { W(reg::kDioMemPwrCtrl, pwr0); return false; }
+    }
+    const uint32_t arbAcquire = (arb & ~(bit::kI2cSwDoneUsing | bit::kI2cAbortBits)) | bit::kI2cSwUseReq;
+    W(reg::kDcI2cArbitration, arbAcquire);
+    W(reg::kDcI2cArbitration, arbAcquire);
+    const uint32_t arbCheck = R(reg::kDcI2cArbitration);
+    if (dead || (arbCheck & bit::kI2cRegRwCntlStatusMask) == bit::kI2cRegRwDmcuOnly) {
+        if (pwrChanged) W(reg::kDioMemPwrCtrl, pwr0);
+        return false;
+    }
+    W(reg::kDcI2cControl, (ctl0 & ~(bit::kI2cGo | bit::kI2cSoftReset | bit::kI2cSendReset |
+                                    bit::kI2cTransactionCountMask | bit::kI2cDdcSelectMask)) |
+                          bit::kI2cSwStatusReset | (line << 8));
+    if (speedChanged) W(reg::kDcI2cDdcSpeedBase + line * 2, 0x03e80002u);
+    W(reg::kDcI2cDdcSetupBase + line * 2,
+      (setup0 & ~bit::kI2cSetupDriveAndDelayMask) | bit::kI2cSetupEnable |
+      ((setup0 & bit::kI2cSetupTimeLimitMask) ? 0u : (0x30u << 24)));
+    W(reg::kDcI2cArbitration, R(reg::kDcI2cArbitration) & ~(bit::kI2cNoQueuedSwGo | bit::kI2cSwPriorityMask |
+                                                         bit::kI2cSwDoneUsing | bit::kI2cAbortBits));
+    if (dead) return false;
+    uint32_t n = 0, written = 0;
+    auto data = [&](uint8_t byte) {
+        W(reg::kDcI2cData, (written == 0 ? bit::kI2cIndexWrite : 0u) | (static_cast<uint32_t>(byte) << 8));
+        written++;
+    };
+    if (wrLen > 0) {
+        W(reg::kDcI2cTransactionBase + n, i2cTransaction(false, rdLen == 0, wrLen));
+        data(static_cast<uint8_t>(static_cast<uint32_t>(addr7) << 1));
+        for (uint32_t i = 0; i < wrLen; i++) data(wrBuf[i]);
+        n++;
+    }
+    if (rdLen > 0) {
+        W(reg::kDcI2cTransactionBase + n, i2cTransaction(true, true, rdLen));
+        data(static_cast<uint8_t>((static_cast<uint32_t>(addr7) << 1) | 1u));
+        n++;
+    }
+    W(reg::kDcI2cControl, (R(reg::kDcI2cControl) & ~(bit::kI2cGo | bit::kI2cSoftReset | bit::kI2cSendReset |
+                                                   bit::kI2cSwStatusReset | bit::kI2cTransactionCountMask)) |
+                          ((n - 1) << 20));
+    W(reg::kDcI2cControl, R(reg::kDcI2cControl) | bit::kI2cGo);
+    uint32_t st2 = 0;
+    for (int i = 0; i < 100 && !dead; i++) {
+        IOSleep(1);
+        st2 = R(reg::kDcI2cSwStatus);
+        if ((st2 & bit::kI2cSwStatusMask) != bit::kI2cSwStatusUsedBySw &&
+            (st2 & (bit::kI2cSwDone | bit::kI2cSwFailMask))) break;
+    }
+    if (dead) return false;
+    const bool ok = (st2 & bit::kI2cSwDone) && !(st2 & bit::kI2cSwFailMask);
+    if (ok && rdLen > 0) {
+        W(reg::kDcI2cData, bit::kI2cIndexWrite | (written << 16) | bit::kI2cDataRead);
+        for (uint32_t i = 0; i < rdLen; i++) {
+            const uint32_t v = R(reg::kDcI2cData);
+            if (v == 0xffffffffu) return false;
+            rdBuf[i] = static_cast<uint8_t>((v >> 8) & 0xffu);
+        }
+    }
+    const uint32_t stEnd = R(reg::kDcI2cSwStatus);
+    W(reg::kDcI2cControl, (R(reg::kDcI2cControl) & ~bit::kI2cGo) | bit::kI2cSwStatusReset |
+                          (((stEnd & bit::kI2cSwStatusMask) == bit::kI2cSwStatusUsedBySw) ? bit::kI2cSoftReset : 0u));
+    W(reg::kDcI2cControl, ctl0 & ~bit::kI2cGo);
+    W(reg::kDcI2cDdcSetupBase + line * 2, setup0);
+    if (speedChanged) W(reg::kDcI2cDdcSpeedBase + line * 2, speed0);
+    W(reg::kDcI2cArbitration, (R(reg::kDcI2cArbitration) & ~(bit::kI2cSwUseReq | bit::kI2cAbortBits)) | bit::kI2cSwDoneUsing);
+    if (pwrChanged) W(reg::kDioMemPwrCtrl, pwr0);
+    return ok && !dead;
+}
+
+bool RedNaviProbe::navi33ScdcRead(uint32_t line, uint8_t reg, uint8_t *buf, uint32_t len) {
+    return i2cTransfer(line, rn_navi33::modeset::scdc::kI2cAddr7, &reg, 1, buf, len);
+}
+
+bool RedNaviProbe::navi33ScdcWrite(uint32_t line, uint8_t reg, uint8_t val) {
+    const uint8_t pkt[2] = {reg, val};
+    return i2cTransfer(line, rn_navi33::modeset::scdc::kI2cAddr7, pkt, 2, nullptr, 0);
+}
+
+// Configure sink SCDC for HDMI 1.4/2.0 TMDS mode (follows Linux link_ddc.c write_scdc_data).
+void RedNaviProbe::navi33ScdcWriteTmds(uint32_t line, uint32_t pclkKhz, bool lte340Scramble) {
+    using namespace rn_navi33::modeset;
+    if (line >= 5 || !navi33Link.hdmiScdcPresent) return;
+    // Clear any prior FRL rate & FLT_UPDATE flag before switching to TMDS.
+    uint8_t cfg1 = 0, upd0 = 0, sinkVer = 0;
+    if (navi33ScdcRead(line, scdc::kConfig1, &cfg1, 1) && (cfg1 & 0x0fu) != 0u)
+        navi33ScdcWrite(line, scdc::kConfig1, 0u);
+    if (navi33ScdcRead(line, scdc::kUpdate0, &upd0, 1) && (upd0 & scdc::kUpdate0FltUpdate) != 0u)
+        navi33ScdcWrite(line, scdc::kUpdate0, scdc::kUpdate0FltUpdate);
+    if (navi33ScdcRead(line, scdc::kSinkVersion, &sinkVer, 1) && sinkVer == 1u)
+        navi33ScdcWrite(line, scdc::kSourceVersion, 1u);
+    uint8_t tmdsCfg = 0u;
+    if (pclkKhz > kTmdsNoScrambleMaxKhz) tmdsCfg = scdc::kTmdsScramblingEn | scdc::kTmdsClockRatio40;
+    else if (lte340Scramble) tmdsCfg = scdc::kTmdsScramblingEn;
+    navi33ScdcWrite(line, scdc::kTmdsConfig, tmdsCfg);
+    navi33ScdcTmdsCfg = tmdsCfg;
+}
+
+void RedNaviProbe::navi33ScdcReadStatus(uint32_t line) {
+    using namespace rn_navi33::modeset;
+    navi33ScdcTmdsCfg = 0;
+    navi33ScdcScrambleStatus = 0;
+    navi33ScdcStatusFlags = 0;
+    if (line >= 5 || !navi33Link.hdmiScdcPresent) return;
+    navi33ScdcRead(line, scdc::kTmdsConfig, &navi33ScdcTmdsCfg, 1);
+    navi33ScdcRead(line, scdc::kScramblerStatus, &navi33ScdcScrambleStatus, 1);
+    navi33ScdcRead(line, scdc::kStatusFlags0, &navi33ScdcStatusFlags, 1);
+}
+
+void RedNaviProbe::navi33PublishHdmiLink(uint32_t pclkKhz, bool scramble, bool highClockRatio) {
+    const char *const n[] = {"pclk_khz", "scdc_present", "scdc_allowed", "scrambling",
+                             "clock_ratio_1_40", "scdc_tmds_cfg", "scdc_scrambler_status",
+                             "scdc_status_flags", "max_frl_rate", "frl_allowed", "frl_active",
+                             "frl_rate", "frl_lanes", "frl_last_result"};
+    const uint32_t v[] = {pclkKhz,
+                          navi33Link.hdmiScdcPresent ? 1u : 0u,
+                          navi33Link.hdmiScdcAllowed ? 1u : 0u,
+                          scramble ? 1u : 0u,
+                          highClockRatio ? 1u : 0u,
+                          navi33ScdcTmdsCfg,
+                          navi33ScdcScrambleStatus,
+                          navi33ScdcStatusFlags,
+                          navi33Link.hdmiMaxFrlRate,
+                          navi33Link.hdmiFrlAllowed ? 1u : 0u,
+                          navi33FrlActive ? 1u : 0u,
+                          navi33ActiveFrlRate,
+                          rn_navi33::modeset::frlLanesForRate(navi33ActiveFrlRate),
+                          navi33FrlLastResult};
+    rnPublish(this, "navi33-hdmi-link", n, v, sizeof(v) / sizeof(v[0]));
+}
+
+// Tear down the HPO HDMI 2.1 FRL stream/link encoder and clocks (unverified on hardware).
+void RedNaviProbe::navi33DisableHdmiFrl(uint32_t b1, uint32_t b2, uint32_t b3) {
+    using namespace rn_navi33::modeset;
+    auto R1 = [&](uint32_t d) { return rd((b1 + d) * 4); };
+    auto W1 = [&](uint32_t d, uint32_t v) { wr((b1 + d) * 4, v); };
+    auto R2 = [&](uint32_t d) { return rd((b2 + d) * 4); };
+    auto W2 = [&](uint32_t d, uint32_t v) { wr((b2 + d) * 4, v); };
+    auto R3 = [&](uint32_t d) { return rd((b3 + d) * 4); };
+    auto W3 = [&](uint32_t d, uint32_t v) { wr((b3 + d) * 4, v); };
+
+    W3(reg::kHdmiStreamEncFifoCtrl0, R3(reg::kHdmiStreamEncFifoCtrl0) & ~bit::kHpoFifoEnable);
+    W3(reg::kHdmiTbEncControl, R3(reg::kHdmiTbEncControl) & ~bit::kHpoTbEncEn);
+    W3(reg::kHdmiStreamEncClockControl, R3(reg::kHdmiStreamEncClockControl) & ~bit::kHpoStreamClkEn);
+
+    const uint8_t zeros[4] = {0, 0, 0, 0};
+    W3(reg::kHdmiFrlEncConfig, packFrlEncConfig(3u, true, zeros));
+    W3(reg::kHdmiLinkEncControl, R3(reg::kHdmiLinkEncControl) & ~bit::kHpoLinkEncEnable);
+    W3(reg::kHdmiLinkEncClkCtrl, R3(reg::kHdmiLinkEncClkCtrl) & ~bit::kHpoLinkEncClkEn);
+
+    static uint8_t cmd[64];
+    buildFrlTransmitterCmd(cmd, navi33Link, kTransmitterDisable, 0);
+    navi33DmubCmd(cmd);
+
+    W2(reg::kHdmiStreamClkCntl, (R2(reg::kHdmiStreamClkCntl) & ~bit::kHdmiStreamClkEn) | bit::kHdmiStreamClkDtoBypass);
+    W2(reg::kHdmiCharClk0Cntl, R2(reg::kHdmiCharClk0Cntl) & ~bit::kHdmiCharClkEn);
+    if (navi33Link.phyId < 5u) {
+        const uint32_t symReg = reg::kPhySymClkCntlBase + navi33Link.phyId;
+        W2(symReg, R2(symReg) & ~(bit::kPhySymClkForceEn | bit::kPhySymClkForceSrcMask));
+    }
+    W1(reg::kDtbClkPCntl, R1(reg::kDtbClkPCntl) & ~bit::kDtbClkP0En);
+    W1(reg::kOtg0PixelRateCntl, R1(reg::kOtg0PixelRateCntl) & ~(bit::kDtbClkDto0Enable | bit::kDtoSourceMask));
+    W2(reg::kDtbClkDto0Modulo, 0u);
+    W2(reg::kDtbClkDto0Phase, 0u);
+    navi33FrlActive = false;
+    navi33ActiveFrlRate = 0;
+}
+
+// Opt-in HDMI 2.1 FRL SCDC Link Training (LTS:1 -> LTS:2 -> LTS:3 -> LTS:P) with rate step-down.
+// Follows Linux link_hdmi_frl.c & dcn30_hpo_frl_link_encoder.c. UNVERIFIED on hardware.
+bool RedNaviProbe::navi33TrainHdmiFrl(uint32_t b1, uint32_t b2, uint32_t b3, uint8_t &frlRate, uint32_t pclkKhz) {
+    using namespace rn_navi33::modeset;
+    if (navi33Link.ddcLine >= 5u || navi33Link.phyId >= 5u || frlRate == 0u || frlRate > 6u) return false;
+    auto R2 = [&](uint32_t d) { return rd((b2 + d) * 4); };
+    auto W2 = [&](uint32_t d, uint32_t v) { wr((b2 + d) * 4, v); };
+    auto R3 = [&](uint32_t d) { return rd((b3 + d) * 4); };
+    auto W3 = [&](uint32_t d, uint32_t v) { wr((b3 + d) * 4, v); };
+    const uint32_t ddc = navi33Link.ddcLine;
+    static uint8_t cmd[64];
+
+    for (uint8_t rate = frlRate; rate >= 1u; rate--) {
+        if (frlMaxUncompressedPclkKhz(rate) < pclkKhz) break;
+        const uint8_t lanes = frlLanesForRate(rate);
+        if (!lanes) break;
+
+        // 1. Enable DCCG HDMICHARCLK0 and force PHY SYMCLK to FRL source.
+        W2(reg::kHdmiCharClk0Cntl, (R2(reg::kHdmiCharClk0Cntl) & ~bit::kHdmiCharClkSrcMask) |
+                                   bit::kHdmiCharClkEn | (static_cast<uint32_t>(navi33Link.phyId) << 4));
+        const uint32_t symReg = reg::kPhySymClkCntlBase + navi33Link.phyId;
+        W2(symReg, (R2(symReg) & ~bit::kPhySymClkForceSrcMask) |
+                   bit::kPhySymClkForceEn | bit::kPhySymClkForceSrcFrl);
+
+        // 2. Wake & reset HPO FRL link encoder.
+        W3(reg::kHdmiFrlEncMemCtrl, R3(reg::kHdmiFrlEncMemCtrl) | bit::kHpoFrlMemPwrDis);
+        for (int i = 0; i < 20; i++) {
+            if ((R3(reg::kHdmiFrlEncMemCtrl) & bit::kHpoFrlMemPwrStateMask) == 0u) break;
+            IOSleep(1);
+        }
+        W3(reg::kHdmiLinkEncClkCtrl, R3(reg::kHdmiLinkEncClkCtrl) | bit::kHpoLinkEncClkEn);
+        const uint8_t zeros[4] = {0, 0, 0, 0};
+        W3(reg::kHdmiFrlEncConfig, packFrlEncConfig(lanes, true, zeros));
+        W3(reg::kHdmiLinkEncControl, bit::kHpoLinkEncSoftReset);
+        IODelay(10);
+        W3(reg::kHdmiLinkEncControl, 0u);
+        W3(reg::kHdmiLinkEncControl, bit::kHpoLinkEncEnable);
+
+        // 3. Enable FRL PHY via DMUB DIG1_TRANSMITTER_CONTROL v1.7 (digmode=4, HPO_instance=0).
+        buildFrlTransmitterCmd(cmd, navi33Link, kTransmitterEnable, rate);
+        if (!navi33DmubCmd(cmd)) {
+            navi33DisableHdmiFrl(b1, b2, b3);
+            return false;
+        }
+
+        // 4. LTS:1 -> LTS:2: clear CONFIG_1, verify Sink_Version, write Source_Version=1, poll FLT_READY.
+        uint8_t cfg1 = 0, sinkVer = 0, stFlags = 0, upd0 = 0, testReq = 0;
+        if (navi33ScdcRead(ddc, scdc::kConfig1, &cfg1, 1) && (cfg1 & 0x0fu) != 0u)
+            navi33ScdcWrite(ddc, scdc::kConfig1, 0u);
+        if (!navi33ScdcRead(ddc, scdc::kSinkVersion, &sinkVer, 1) || sinkVer == 0u) {
+            navi33DisableHdmiFrl(b1, b2, b3);
+            return false;
+        }
+        if (sinkVer == 1u) navi33ScdcWrite(ddc, scdc::kSourceVersion, 1u);
+
+        bool fltReady = false;
+        for (int p = 0; p < 105; p++) {
+            IOSleep(2);
+            if (navi33ScdcRead(ddc, scdc::kStatusFlags0, &stFlags, 1) && (stFlags & scdc::kStatusFltReady)) {
+                fltReady = true;
+                break;
+            }
+        }
+        if (!fltReady) {
+            navi33ScdcWrite(ddc, scdc::kConfig1, 0u);
+            navi33DisableHdmiFrl(b1, b2, b3);
+            IOSleep(200);
+            continue;
+        }
+        if (navi33ScdcRead(ddc, scdc::kUpdate0, &upd0, 1) && (upd0 & scdc::kUpdate0FltUpdate))
+            navi33ScdcWrite(ddc, scdc::kUpdate0, scdc::kUpdate0FltUpdate);
+        const bool fltNoTimeout = navi33ScdcRead(ddc, scdc::kSourceTestReq, &testReq, 1) &&
+                                  ((testReq & scdc::kTestReqFltNoTimeout) != 0u);
+
+        // 5. LTS:3: write FRL_Rate (FFE_Levels=0) and respond to LTP requests (300 ms budget).
+        if (!navi33ScdcWrite(ddc, scdc::kConfig1, rate)) {
+            navi33DisableHdmiFrl(b1, b2, b3);
+            continue;
+        }
+        bool trained = false;
+        const int maxPolls = fltNoTimeout ? 500 : 155;
+        for (int p = 0; p < maxPolls; p++) {
+            IOSleep(2);
+            upd0 = 0;
+            if (!navi33ScdcRead(ddc, scdc::kUpdate0, &upd0, 1)) continue;
+            if (!(upd0 & scdc::kUpdate0FltUpdate)) continue;
+            uint8_t ltp[2] = {0, 0};
+            if (!navi33ScdcRead(ddc, scdc::kLtpReq, ltp, 2)) continue;
+            navi33ScdcWrite(ddc, scdc::kUpdate0, scdc::kUpdate0FltUpdate);
+            const FrlLtDecision dec = frlEvalLtpRequest(ltp[0], ltp[1], lanes, fltNoTimeout);
+            if (dec.action == FrlLtAction::Pass) {
+                trained = true;
+                break;
+            }
+            if (dec.action == FrlLtAction::LowerRate || dec.action == FrlLtAction::NextFfe) break;
+            if (dec.action == FrlLtAction::SetPatterns) {
+                W3(reg::kHdmiFrlEncConfig, packFrlEncConfig(lanes, true, dec.hwPattern));
+            }
+        }
+        if (trained || fltNoTimeout) {
+            // 6. LTS:P: switch link encoder from training patterns to FRL packet transmission,
+            //    then wait for sink FRL_START acknowledgment (up to 200 ms).
+            W3(reg::kHdmiFrlEncConfig, R3(reg::kHdmiFrlEncConfig) & ~bit::kHpoFrlTrainingEnable);
+            if (!fltNoTimeout) {
+                for (int p = 0; p < 100; p++) {
+                    IOSleep(2);
+                    upd0 = 0;
+                    if (!navi33ScdcRead(ddc, scdc::kUpdate0, &upd0, 1)) continue;
+                    if (upd0 & scdc::kUpdate0FrlStart) {
+                        navi33ScdcWrite(ddc, scdc::kUpdate0, scdc::kUpdate0FrlStart);
+                        break;
+                    }
+                    if (upd0 & scdc::kUpdate0FltUpdate) {
+                        navi33ScdcWrite(ddc, scdc::kUpdate0, scdc::kUpdate0FltUpdate);
+                        break;
+                    }
+                }
+            }
+            frlRate = rate;
+            return true;
+        }
+        navi33ScdcWrite(ddc, scdc::kConfig1, 0u);
+        navi33DisableHdmiFrl(b1, b2, b3);
+        IOSleep(200);
+    }
+    return false;
+}
+
+// Configure DCCG DTBCLK/HDMISTREAMCLK and HPO HDMI FRL stream/tribyte encoder for `m`.
+// Follows Linux dcn32_dccg.c and dcn30_hpo_frl_stream_encoder.c. UNVERIFIED on hardware.
+bool RedNaviProbe::navi33EnableHdmiFrlStream(uint32_t b1, uint32_t b2, uint32_t b3,
+                                             const rn_mode &m, uint8_t frlRate) {
+    using namespace rn_navi33::modeset;
+    auto R1 = [&](uint32_t d) { return rd((b1 + d) * 4); };
+    auto W1 = [&](uint32_t d, uint32_t v) { wr((b1 + d) * 4, v); };
+    auto R2 = [&](uint32_t d) { return rd((b2 + d) * 4); };
+    auto W2 = [&](uint32_t d, uint32_t v) { wr((b2 + d) * 4, v); };
+    auto R3 = [&](uint32_t d) { return rd((b3 + d) * 4); };
+    auto W3 = [&](uint32_t d, uint32_t v) { wr((b3 + d) * 4, v); };
+
+    // 1. Program DTBCLK DTO0 (ref_dtbclk = 600 MHz nominal on DCN 3.2.1; output = pclk / 4).
+    const uint32_t reqDtbclkKhz = m.pclk_khz / 4u;
+    if (!reqDtbclkKhz) return false;
+    constexpr uint32_t kDtbclkRefKhz = 600000u;
+    W2(reg::kDtbClkDto0Modulo, kDtbclkRefKhz * 1000u);
+    W2(reg::kDtbClkDto0Phase, reqDtbclkKhz * 1000u);
+    W1(reg::kOtg0PixelRateCntl, R1(reg::kOtg0PixelRateCntl) | bit::kDtbClkDto0Enable);
+    bool dtoOn = false;
+    for (int i = 0; i < 100; i++) {
+        if (R1(reg::kOtg0PixelRateCntl) & bit::kDtbClkDto0EnableStatus) { dtoOn = true; break; }
+        IODelay(10);
+    }
+    if (!dtoOn) return false;
+    W1(reg::kOtgPixelRateDiv, R1(reg::kOtgPixelRateDiv) & ~0x7u); // OTG0 DIVK1=0, DIVK2=0 (div by 1)
+    W1(reg::kOtg0PixelRateCntl, (R1(reg::kOtg0PixelRateCntl) & ~bit::kDtoSourceMask) | bit::kDtoSourceDtbclk);
+
+    // 2. Route DTBCLK_P0 -> HDMISTREAMCLK0 (DTO bypassed).
+    W1(reg::kDtbClkPCntl, (R1(reg::kDtbClkPCntl) & ~0xfu) | bit::kDtbClkP0SrcDtbclk0 | bit::kDtbClkP0En);
+    W2(reg::kHdmiStreamClkCntl, (R2(reg::kHdmiStreamClkCntl) & ~bit::kHdmiStreamClkSrcMask) |
+                                bit::kHdmiStreamClkEn | bit::kHdmiStreamClkDtoBypass);
+
+    // 3. Enable & reset HPO HDMI stream encoder + tribyte encoder (RGB 4:4:4 8-bpc).
+    W3(reg::kHdmiStreamEncClockControl, R3(reg::kHdmiStreamEncClockControl) | bit::kHpoStreamClkEn);
+    W3(reg::kHdmiTbEncControl, bit::kHpoTbEncReset);
+    for (int i = 0; i < 100; i++) {
+        if (R3(reg::kHdmiTbEncControl) & bit::kHpoTbEncResetDone) break;
+        IODelay(10);
+    }
+    W3(reg::kHdmiTbEncControl, 0u);
+    W3(reg::kHdmiStreamEncFifoCtrl2, R3(reg::kHdmiStreamEncFifoCtrl2) | bit::kHpoFifoDbDisable);
+    W3(reg::kHdmiTbEncDbControl, R3(reg::kHdmiTbEncDbControl) | bit::kHpoTbDbDisable);
+    W3(reg::kHdmiStreamEncInputMuxControl, 0u); // OTG0
+    W3(reg::kHdmiTbEncPixelFormat, 0u);         // RGB 4:4:4 8-bpc, no DSC
+
+    const FrlBorrowParams bp = computeFrlBorrowParams(m, frlRate);
+    W3(reg::kHdmiTbEncHActiveBlank, (static_cast<uint32_t>(bp.hActive) & 0x7fffu) |
+                                    ((static_cast<uint32_t>(bp.hBlank) & 0x7fffu) << 16));
+    W3(reg::kHdmiTbEncHcActiveBlank, (static_cast<uint32_t>(bp.hcActiveTarget) & 0x7fffu) |
+                                     ((static_cast<uint32_t>(bp.hcBlankTarget) & 0x7fffu) << 16));
+    W3(reg::kHdmiTbEncMode, (R3(reg::kHdmiTbEncMode) & ~3u) | (bp.borrowMode & 3u));
+    W3(reg::kHdmiTbEncPacketControl, R3(reg::kHdmiTbEncPacketControl) & ~0x1fu);
+    W3(reg::kHdmiTbEncVbiPacketCtrl1, (R3(reg::kHdmiTbEncVbiPacketCtrl1) & ~0x100u) | 0x3u);
+    W3(reg::kHdmiTbEncGcControl, R3(reg::kHdmiTbEncGcControl) & ~1u);
+    return true;
 }
 
 // The EDID of the monitor on `line`: block 0 (128 bytes, one retry), then as many
@@ -9180,20 +9633,70 @@ void RedNaviProbe::navi33PrepareModeset() {
             }
         }
     } else {
-        navi33Link.maxTmdsKhz = tmdsLimitKhz(navi33Link.type, edidInfo.hdmi ? edidInfo.max_tmds_mhz : 0);
+        navi33ApplyEdidLinkCaps();
+        if (navi33Link.type == LinkType::Hdmi && navi33Link.hdmiScdcPresent && navi33Link.ddcLine < 5u)
+            navi33ScdcReadStatus(navi33Link.ddcLine);
+        navi33PublishHdmiLink(navi33Baseline.mode.pclk_khz,
+                              hdmiNeedsScrambling(navi33Link, navi33Baseline.mode.pclk_khz),
+                              hdmiNeedsHighTmdsClockRatio(navi33Link, navi33Baseline.mode.pclk_khz));
     }
     navi33ModesetReady = true;
+}
+
+void RedNaviProbe::navi33ApplyEdidLinkCaps() {
+    using namespace rn_navi33::modeset;
+    uint32_t scdcArg = 1u, frlArg = 0u, frlRateArg = 0u;
+    if (PE_parse_boot_argn("rednavi_navi33_hdmi_scdc", &scdcArg, sizeof(scdcArg)))
+        navi33Link.hdmiScdcAllowed = (scdcArg != 0u);
+    else
+        navi33Link.hdmiScdcAllowed = true;
+    navi33Link.hdmiFrlAllowed = PE_parse_boot_argn("rednavi_navi33_hdmi_frl", &frlArg, sizeof(frlArg)) && frlArg == 1u;
+    navi33Link.hdmiForceFrlRate = (PE_parse_boot_argn("rednavi_navi33_hdmi_frl_rate", &frlRateArg, sizeof(frlRateArg)) &&
+                                   frlRateArg >= 1u && frlRateArg <= 6u) ? static_cast<uint8_t>(frlRateArg) : 0u;
+    navi33Link.hdmiScdcPresent = (edidInfo.scdc_present != 0u);
+    navi33Link.hdmiLte340Scramble = (edidInfo.lte_340mcsc_scramble != 0u);
+    navi33Link.hdmiMaxFrlRate = edidInfo.max_frl_rate;
+    const uint32_t edidMaxMhz = (edidInfo.hdmi || edidInfo.hf_vsdb) ? edidInfo.max_tmds_mhz : 0u;
+    navi33Link.maxTmdsKhz = tmdsLimitKhz(navi33Link.type, edidMaxMhz,
+                                         navi33Link.hdmiScdcPresent && navi33Link.hdmiScdcAllowed);
+}
+
+void RedNaviProbe::navi33PublishFbModes() {
+    if (navi33ModeCount > 0) {
+        OSData *d = OSData::withBytes(navi33FbModes, navi33ModeCount * sizeof(rn_navi33::fb::Mode));
+        if (d) { setProperty("fb-modes", d); d->release(); }
+        OSData *mt = OSData::withBytes(navi33ModeTimings, navi33ModeCount * sizeof(rn_mode));
+        if (mt) { setProperty("fb-mode-timings", mt); mt->release(); }
+        setProperty("fb-current-mode", static_cast<uint64_t>(navi33FbModes[navi33CurModeIdx].probeIndex), 32);
+    } else if (liveSurface.valid) {
+        const rn_navi33::fb::Mode list[1] = {{liveSurface.width, liveSurface.height, liveTiming.refreshHz, 0}};
+        OSData *d = OSData::withBytes(list, sizeof(list));
+        if (d) { setProperty("fb-modes", d); d->release(); }
+        setProperty("fb-current-mode", static_cast<uint64_t>(0), 32);
+    }
 }
 
 rn_navi33::modeset::Reason RedNaviProbe::navi33ReadTmdsEdid(uint32_t b2) {
     using namespace rn_navi33::modeset;
     // The DMCUB the GOP started: the commands of a mode change go through it.
     if (!navi33AttachDmub()) return Reason::NoDmub;
-    // The DDC line of the connector, from what the GOP left in the I2C registers.
+    // The DDC line of the connector: prefer the VBIOS display object table match
+    // for the active PHY/HPD, falling back to what the GOP left in the I2C registers.
     uint32_t speed[5];
     for (uint32_t i = 0; i < 5; i++) speed[i] = rd((b2 + reg::kDcI2cDdcSpeedBase + i * 2) * 4);
-    const uint8_t ddc = pickDdcLine(rd((b2 + reg::kDcI2cControl) * 4), speed);
-    if (ddc == 0xff) return Reason::NoDdc;
+    uint8_t ddc = 0xffu;
+    if (navi33Connectors.valid) {
+        const rn_navi33::vbios::ConnectorEntry *ce = rn_navi33::vbios::findByPhy(navi33Connectors, navi33Link.phyId);
+        if (!ce) ce = rn_navi33::vbios::findByHpd(navi33Connectors, navi33Link.hpdSel);
+        if (ce && ce->ddcLine < 5u) {
+            ddc = ce->ddcLine;
+            if (ce->connectorObjId) navi33Link.connectorObjId = ce->connectorObjId;
+            if (ce->encoderObjId) navi33Link.encoderObjId = ce->encoderObjId;
+            if (ce->hpdSel < 5u) navi33Link.hpdSel = ce->hpdSel;
+        }
+    }
+    if (ddc == 0xffu) ddc = pickDdcLine(rd((b2 + reg::kDcI2cControl) * 4), speed);
+    if (ddc == 0xffu) return Reason::NoDdc;
     navi33Link.ddcLine = ddc;
     // The EDID, read through the I2C engine of the display. The guard stays armed
     // for the whole read: a hang in it must stop the next boot from trying again.
@@ -9256,6 +9759,11 @@ void RedNaviProbe::navi33PublishDisplay() {
     rnPublishOne(d, "mode_count", navi33ModeCount);
     rnPublishOne(d, "mode_index", navi33CurModeIdx);
     rnPublishOne(d, "modeset_reason", static_cast<uint32_t>(navi33ModesetReason));
+    rnPublishOne(d, "hpd_connected", navi33HpdConnected ? 1u : 0u);
+    rnPublishOne(d, "hpd_gen", navi33HpdGen);
+    rnPublishOne(d, "hdmi_scdc", navi33Link.hdmiScdcPresent ? 1u : 0u);
+    rnPublishOne(d, "hdmi_max_frl_rate", navi33Link.hdmiMaxFrlRate);
+    rnPublishOne(d, "hdmi_frl_rate", navi33ActiveFrlRate);
     if (liveTiming.phaseValid) {
         rnPublishOne(d, "width", liveTiming.hactive);
         rnPublishOne(d, "height", liveTiming.vactive);
@@ -9335,15 +9843,24 @@ bool RedNaviProbe::navi33ProgramMode(const rn_mode &m, uint64_t targetSurfOff, L
     using namespace rn_navi33::modeset;
     if (measured) *measured = LiveTiming {};
     const bool dp = dpSstRoute(navi33Link);
-    uint32_t b1 = 0, b2 = 0;
-    if (dp && !ipBase(kRNHwIdDmu, &b1, 1)) return false;
+    uint32_t b1 = 0, b2 = 0, b3 = 0;
+    const bool haveB1 = ipBase(kRNHwIdDmu, &b1, 1);
+    if (dp && !haveB1) return false;
     if (!ipBase(kRNHwIdDmu, &b2, 2)) return false;
+    const bool haveB3 = ipBase(kRNHwIdDmu, &b3, 3);
     const uint32_t so = navi33Link.fe * reg::kDigStride;
     const uint32_t fifoReg = reg::kDig0FifoCtrl0 + so;
+    const uint32_t hdmiCtrlReg = reg::kDig0HdmiControl + so;
     const uint32_t dpStreamReg = reg::kDp0StreamCntl + so;
     const uint32_t dpSteerReg = reg::kDp0SteerFifo + so;
     auto R2 = [&](uint32_t d) { return rd((b2 + d) * 4); };
     auto W2 = [&](uint32_t d, uint32_t v) { wr((b2 + d) * 4, v); };
+    auto R3 = [&](uint32_t d) { return haveB3 ? rd((b3 + d) * 4) : 0xffffffffu; };
+    auto W3 = [&](uint32_t d, uint32_t v) { if (haveB3) wr((b3 + d) * 4, v); };
+    const bool scramble = !dp && hdmiNeedsScrambling(navi33Link, m.pclk_khz);
+    const bool highClockRatio = !dp && hdmiNeedsHighTmdsClockRatio(navi33Link, m.pclk_khz);
+    uint8_t wantFrlRate = (!dp && haveB1 && haveB3) ? selectFrlRateForMode(navi33Link, m) : 0u;
+    bool usingFrl = false;
     auto waitFor = [&](uint32_t d, uint32_t mask, uint32_t expected, unsigned timeoutMs) {
         for (unsigned i = 0; i < timeoutMs; i++) {
             const uint32_t value = R2(d);
@@ -9445,17 +9962,62 @@ bool RedNaviProbe::navi33ProgramMode(const rn_mode &m, uint64_t targetSurfOff, L
         }
     } else {
         trace("navi33 modeset: link off");
-        buildTransmitterCmd(cmd, navi33Link, kTransmitterDisable, 0);
-        if (!navi33DmubCmd(cmd)) {
-            W2(reg::kVtg0Control, vtg0 | bit::kVtgEnable);
-            W2(reg::kOtg0Control, (otg0 & bit::kOtgConfigMask) | bit::kOtgMasterEn);
-            W2(reg::kHubp0Cntl, hubpClean);
-            reportLast(false, 3, hubp0, 0, 0);
-            return false;
+        if (navi33FrlActive && haveB1 && haveB3) {
+            navi33DisableHdmiFrl(b1, b2, b3);
+        } else {
+            buildTransmitterCmd(cmd, navi33Link, kTransmitterDisable, 0);
+            if (!navi33DmubCmd(cmd)) {
+                W2(reg::kVtg0Control, vtg0 | bit::kVtgEnable);
+                W2(reg::kOtg0Control, (otg0 & bit::kOtgConfigMask) | bit::kOtgMasterEn);
+                W2(reg::kHubp0Cntl, hubpClean);
+                reportLast(false, 3, hubp0, 0, 0);
+                return false;
+            }
         }
-        trace("navi33 modeset: pixel clock");
-        buildSetPixelClockCmd(cmd, navi33Link, m.pclk_khz);
-        if (!navi33DmubCmd(cmd)) failAt(4);
+        if (wantFrlRate > 0u) {
+            trace("navi33 modeset: hdmi frl train");
+            if (navi33TrainHdmiFrl(b1, b2, b3, wantFrlRate, m.pclk_khz) &&
+                navi33EnableHdmiFrlStream(b1, b2, b3, m, wantFrlRate)) {
+                usingFrl = true;
+                navi33FrlActive = true;
+                navi33ActiveFrlRate = wantFrlRate;
+                navi33FrlLastResult = 1u;
+            } else {
+                navi33DisableHdmiFrl(b1, b2, b3);
+                wantFrlRate = 0u;
+                const uint32_t tmdsCap = (navi33Link.hdmiScdcPresent && navi33Link.hdmiScdcAllowed)
+                    ? kTmdsScrambleMaxKhz : kTmdsNoScrambleMaxKhz;
+                if (m.pclk_khz <= navi33Link.maxTmdsKhz && m.pclk_khz <= tmdsCap) {
+                    navi33FrlLastResult = 2u; // fell back to TMDS
+                } else {
+                    navi33FrlLastResult = 3u;
+                    failAt(4);
+                }
+            }
+        }
+        if (!usingFrl && ok) {
+            navi33FrlActive = false;
+            navi33ActiveFrlRate = 0u;
+            if (navi33FrlLastResult != 2u) navi33FrlLastResult = 0u;
+            // Configure sink SCDC and DIG HDMI_CONTROL before enabling the PHY so
+            // HDMI 2.0 (>340 MHz) 1/40 TMDS bit clock ratio and scrambling are active
+            // before the transmitter drives the wire.
+            if (navi33Link.type == LinkType::Hdmi) {
+                if (navi33Link.hdmiScdcPresent && navi33Link.ddcLine < 5u) {
+                    trace("navi33 modeset: hdmi scdc");
+                    navi33ScdcWriteTmds(navi33Link.ddcLine, m.pclk_khz,
+                                        navi33Link.hdmiScdcAllowed && navi33Link.hdmiLte340Scramble);
+                }
+                const uint32_t curHdmi = R2(hdmiCtrlReg);
+                if (curHdmi != 0xffffffffu) {
+                    const uint32_t nextHdmi = computeHdmiControlReg(curHdmi, scramble, highClockRatio);
+                    if (nextHdmi != curHdmi) W2(hdmiCtrlReg, nextHdmi);
+                }
+            }
+            trace("navi33 modeset: pixel clock");
+            buildSetPixelClockCmd(cmd, navi33Link, m.pclk_khz);
+            if (!navi33DmubCmd(cmd)) failAt(4);
+        }
     }
     // 5. The OTG timing of the new mode.
     if (ok) {
@@ -9524,7 +10086,9 @@ bool RedNaviProbe::navi33ProgramMode(const rn_mode &m, uint64_t targetSurfOff, L
     // 7. OTG on: the new timing when every step passed, the old one otherwise.
     trace("navi33 modeset: otg on");
     W2(reg::kVtg0Control, (ok ? r.vtgControl : vtg0) | bit::kVtgEnable);
-    W2(reg::kOtg0Control, (otg0 & bit::kOtgConfigMask) | bit::kOtgMasterEn);
+    const uint32_t otgBase = (otg0 & bit::kOtgConfigMask) & ~bit::kOtgOutMuxMask;
+    const uint32_t otgMux = (ok && usingFrl) ? bit::kOtgOutMuxHpoFrl : bit::kOtgOutMuxDio;
+    W2(reg::kOtg0Control, otgBase | otgMux | bit::kOtgMasterEn);
     {
         bool on = false;
         for (int i = 0; i < 200; i++) {
@@ -9550,12 +10114,31 @@ bool RedNaviProbe::navi33ProgramMode(const rn_mode &m, uint64_t targetSurfOff, L
         if (!waitFor(reg::kDig0FeCntl + so, bit::kDigSymclkFeOn, bit::kDigSymclkFeOn, 50)) failAt(14);
         if (!fifoReset()) failAt(14);
         if (!enableDpStream()) failAt(14);
+    } else if (usingFrl) {
+        // Unblank HPO HDMI FRL stream encoder: reset ramp-adjuster FIFO, enable tribyte encoder & FIFO.
+        uint32_t hf = R3(reg::kHdmiStreamEncFifoCtrl0) & ~(bit::kHpoFifoEnable | bit::kHpoFifoReset);
+        W3(reg::kHdmiStreamEncFifoCtrl0, hf);
+        W3(reg::kHdmiStreamEncFifoCtrl0, hf | bit::kHpoFifoReset);
+        for (int i = 0; i < 50; i++) {
+            if (R3(reg::kHdmiStreamEncFifoCtrl0) & bit::kHpoFifoResetDone) break;
+            IOSleep(1);
+        }
+        W3(reg::kHdmiStreamEncFifoCtrl0, hf);
+        for (int i = 0; i < 50; i++) {
+            if (!(R3(reg::kHdmiStreamEncFifoCtrl0) & bit::kHpoFifoResetDone)) break;
+            IOSleep(1);
+        }
+        W3(reg::kHdmiTbEncControl, R3(reg::kHdmiTbEncControl) | bit::kHpoTbEncEn);
+        W3(reg::kHdmiStreamEncFifoCtrl0, hf | bit::kHpoFifoEnable);
     } else {
         fifoReset();
         buildTransmitterCmd(cmd, navi33Link, kTransmitterEnable, m.pclk_khz);
         if (!navi33DmubCmd(cmd)) failAt(8);
     }
     IOSleep(20);
+    if (!dp && !usingFrl && navi33Link.type == LinkType::Hdmi && navi33Link.hdmiScdcPresent && navi33Link.ddcLine < 5u)
+        navi33ScdcReadStatus(navi33Link.ddcLine);
+    if (!dp) navi33PublishHdmiLink(m.pclk_khz, scramble, highClockRatio);
     // 9. Unblank and check that the pipe really runs the new mode: no OPTC underflow,
     //    no FIFO error left, the frame counter moving, and a measured timing that
     //    agrees with what was asked.
@@ -9574,7 +10157,9 @@ bool RedNaviProbe::navi33ProgramMode(const rn_mode &m, uint64_t targetSurfOff, L
         underflow = 1;
         failAt(9);
     }
-    if (R2(fifoReg) & bit::kFifoError) {
+    if (usingFrl) {
+        if (R3(reg::kHdmiStreamEncFifoCtrl0) & 0x30000000u) failAt(10);
+    } else if (R2(fifoReg) & bit::kFifoError) {
         if (dp) failAt(10);
         else fifoReset();
         IOSleep(5);
@@ -9697,6 +10282,354 @@ IOReturn RedNaviProbe::navi33SetModeLive(uint32_t index) {
     navi33PublishModeset();
     navi33PublishDisplay();
     return kIOReturnSuccess;
+}
+
+// Parse the ATOM BIOS display object table into navi33Connectors so HPD pins,
+// DDC/I2C lines, and UNIPHY/DIG connectors are known for hot-plug and cold-plug.
+void RedNaviProbe::navi33LoadVbiosConnectors() {
+    if (!vbiosCopy) dumpVbios();
+    navi33Connectors = {};
+    if (vbiosCopy && vbiosCopy->getLength() >= 0x50u) {
+        const uint8_t *rom = static_cast<const uint8_t *>(vbiosCopy->getBytesNoCopy());
+        rn_navi33::vbios::parseDisplayObjects(rom, vbiosCopy->getLength(), &navi33Connectors);
+    }
+    OSDictionary *d = OSDictionary::withCapacity(10);
+    if (!d) return;
+    rnPublishOne(d, "valid", navi33Connectors.valid ? 1u : 0u);
+    rnPublishOne(d, "format_rev", navi33Connectors.formatRev);
+    rnPublishOne(d, "content_rev", navi33Connectors.contentRev);
+    rnPublishOne(d, "count", navi33Connectors.count);
+    for (uint32_t i = 0; i < navi33Connectors.count && i < rn_navi33::vbios::kMaxConnectors; i++) {
+        const auto &e = navi33Connectors.entries[i];
+        char key[16];
+        snprintf(key, sizeof(key), "conn_%u", i);
+        // Pack: [31:24] connectorObjId, [23:16] phyId, [15:8] hpdSel, [7:0] ddcLine.
+        const uint32_t packed = (static_cast<uint32_t>(e.connectorObjId) << 24) |
+                                (static_cast<uint32_t>(e.phyId) << 16) |
+                                (static_cast<uint32_t>(e.hpdSel) << 8) |
+                                static_cast<uint32_t>(e.ddcLine);
+        rnPublishOne(d, key, packed);
+    }
+    setProperty("navi33-connectors", d);
+    d->release();
+}
+
+uint32_t RedNaviProbe::navi33ReadHpdMask(uint32_t b2) {
+    using namespace rn_navi33::modeset;
+    uint32_t mask = 0u;
+    if (!regs) return 0u;
+    const uint64_t barLen = regs->getLength();
+    for (uint32_t h = 0; h < 5u; h++) {
+        const uint64_t off = (static_cast<uint64_t>(b2) + reg::kHpd0IntStatus + h * reg::kHpdStride) * 4ull;
+        if (off + 4ull > barLen) continue;
+        if (hpdSenseConnected(rd(static_cast<uint32_t>(off)))) mask |= (1u << h);
+    }
+    return mask;
+}
+
+void RedNaviProbe::navi33PublishHpd() {
+    uint32_t plugs = 0u, unplugs = 0u;
+    for (uint32_t h = 0; h < 5u; h++) {
+        plugs += navi33HpdPorts[h].plugCount;
+        unplugs += navi33HpdPorts[h].unplugCount;
+    }
+    const char *const n[] = {"enabled", "connected", "gen", "events", "mask",
+                             "poll_ms", "active_hpd", "plugs", "unplugs"};
+    const uint32_t v[] = {navi33HpdEnabled ? 1u : 0u,
+                          navi33HpdConnected ? 1u : 0u,
+                          navi33HpdGen,
+                          navi33HpdEvents,
+                          navi33HpdLastMask,
+                          navi33HpdPollMs,
+                          navi33Link.valid ? navi33Link.hpdSel : 0xffu,
+                          plugs,
+                          unplugs};
+    rnPublish(this, "navi33-hpd", n, v, sizeof(v) / sizeof(v[0]));
+    setProperty("navi33-hpd-gen", navi33HpdGen, 32);
+    setProperty("navi33-hpd-connected", navi33HpdConnected ? 1u : 0u, 32);
+}
+
+void RedNaviProbe::navi33NotifyFbHpd() {
+    OSIterator *kids = getChildIterator(gIOServicePlane);
+    if (!kids) return;
+    OSObject *obj = nullptr;
+    while ((obj = kids->getNextObject())) {
+        IOService *child = OSDynamicCast(IOService, obj);
+        if (!child || !child->metaCast("AMDRedNaviFB")) continue;
+        child->callPlatformFunction("rednavi-hpd-changed", false,
+                                    reinterpret_cast<void *>(static_cast<uintptr_t>(navi33HpdGen)),
+                                    reinterpret_cast<void *>(static_cast<uintptr_t>(navi33HpdConnected ? 1u : 0u)),
+                                    nullptr, nullptr);
+    }
+    kids->release();
+}
+
+void RedNaviProbe::navi33StartHpdMonitor() {
+    using namespace rn_navi33::modeset;
+    uint32_t hpdArg = navi33ModesetAsked ? 1u : 0u;
+    PE_parse_boot_argn("rednavi_navi33_hpd", &hpdArg, sizeof(hpdArg));
+    navi33HpdEnabled = (hpdArg != 0u);
+    uint32_t pollArg = 500u;
+    if (PE_parse_boot_argn("rednavi_navi33_hpd_poll_ms", &pollArg, sizeof(pollArg))) {
+        if (pollArg < 100u) pollArg = 100u;
+        if (pollArg > 5000u) pollArg = 5000u;
+    }
+    navi33HpdPollMs = pollArg;
+    uint32_t b2 = 0;
+    if (!navi33HpdEnabled || !ipBase(kRNHwIdDmu, &b2, 2)) {
+        navi33PublishHpd();
+        return;
+    }
+    // Ensure HPD sensing is enabled on known board connectors and the active link.
+    for (uint32_t h = 0; h < 5u; h++) {
+        const bool known = (navi33Link.valid && navi33Link.hpdSel == h) ||
+                           (rn_navi33::vbios::findByHpd(navi33Connectors, static_cast<uint8_t>(h)) != nullptr);
+        if (!known) continue;
+        const uint32_t ctrlOff = (b2 + reg::kHpd0Control + h * reg::kHpdStride) * 4u;
+        const uint32_t ctrl = rd(ctrlOff);
+        if (ctrl != 0xffffffffu && !(ctrl & bit::kHpdControlEn))
+            wr(ctrlOff, ctrl | bit::kHpdControlEn);
+    }
+    IOSleep(2);
+    const uint32_t mask = navi33ReadHpdMask(b2);
+    navi33HpdLastMask = mask;
+    for (uint32_t h = 0; h < 5u; h++) {
+        navi33HpdPorts[h] = {};
+        hpdPollSample(navi33HpdPorts[h], (mask & (1u << h)) != 0u, 2u);
+    }
+    if (navi33Link.valid && navi33Link.hpdSel < 5u)
+        navi33HpdConnected = (mask & (1u << navi33Link.hpdSel)) != 0u;
+    else
+        navi33HpdConnected = (mask != 0u);
+    navi33PublishHpd();
+    if (navi33HpdTimer) return;
+    IOWorkLoop *wl = getWorkLoop();
+    if (!wl) return;
+    navi33HpdTimer = IOTimerEventSource::timerEventSource(this, [](OSObject *o, IOTimerEventSource *) {
+        static_cast<RedNaviProbe *>(o)->navi33HpdPollTick();
+    });
+    if (navi33HpdTimer && wl->addEventSource(navi33HpdTimer) == kIOReturnSuccess)
+        navi33HpdTimer->setTimeoutMS(navi33HpdPollMs);
+    else if (navi33HpdTimer) {
+        navi33HpdTimer->release();
+        navi33HpdTimer = nullptr;
+    }
+}
+
+void RedNaviProbe::navi33HpdPollTick() {
+    using namespace rn_navi33::modeset;
+    if (!navi33HpdEnabled || !navi33HpdTimer || isInactive() || !regs) return;
+    uint32_t b2 = 0;
+    if (!ipBase(kRNHwIdDmu, &b2, 2)) {
+        navi33HpdTimer->setTimeoutMS(navi33HpdPollMs);
+        return;
+    }
+    const uint32_t mask = navi33ReadHpdMask(b2);
+    navi33HpdLastMask = mask;
+    for (uint32_t h = 0; h < 5u; h++) {
+        const bool active = navi33Link.valid && navi33Link.hpdSel == h;
+        const bool known = active || (rn_navi33::vbios::findByHpd(navi33Connectors, static_cast<uint8_t>(h)) != nullptr);
+        if (!known) continue;
+        const HpdEvent ev = hpdPollSample(navi33HpdPorts[h], (mask & (1u << h)) != 0u, 2u);
+        if (ev != HpdEvent::None)
+            navi33HandleHpdEvent(static_cast<uint8_t>(h), ev);
+    }
+    if (navi33HpdTimer && !isInactive())
+        navi33HpdTimer->setTimeoutMS(navi33HpdPollMs);
+}
+
+void RedNaviProbe::navi33HandleHpdEvent(uint8_t hpdSel, rn_navi33::modeset::HpdEvent ev) {
+    using namespace rn_navi33::modeset;
+    if (!modeLock) return;
+    IOLog("RedNavi: Navi 33 HPD%u %s\n", hpdSel, ev == HpdEvent::Plugged ? "plugged" : "unplugged");
+    bool notifyFb = false;
+    {
+        RNLockGuard guard(modeLock);
+        uint32_t b1 = 0, b2 = 0, b3 = 0;
+        const bool haveB1 = ipBase(kRNHwIdDmu, &b1, 1);
+        const bool haveB2 = ipBase(kRNHwIdDmu, &b2, 2);
+        const bool haveB3 = ipBase(kRNHwIdDmu, &b3, 3);
+        if (ev == HpdEvent::Unplugged) {
+            if (!navi33Link.valid || navi33Link.hpdSel != hpdSel) return;
+            navi33HpdConnected = false;
+            if (navi33ModesetReady && !dpSstRoute(navi33Link) && haveB2 && !navi33GuardArmed()) {
+                auto R2 = [&](uint32_t d) { return rd((b2 + d) * 4); };
+                auto W2 = [&](uint32_t d, uint32_t v) { wr((b2 + d) * 4, v); };
+                navi33GuardSet("armed-hpd-unplug");
+                const uint32_t hubp0 = R2(reg::kHubp0Cntl);
+                const uint32_t hubpClean = (hubp0 & bit::kHubpConfigMask) & ~(bit::kHubpBlankEn | bit::kHubpTtuDisable);
+                W2(reg::kHubp0Cntl, hubpClean | bit::kHubpBlankEn);
+                for (int i = 0; i < 30; i++) {
+                    const uint32_t hc = R2(reg::kHubp0Cntl);
+                    if ((hc & bit::kHubpNoOutstandingReq) && (hc & bit::kHubpInBlank)) break;
+                    IOSleep(1);
+                }
+                const uint32_t otg0 = R2(reg::kOtg0Control);
+                const uint32_t vtg0 = R2(reg::kVtg0Control);
+                W2(reg::kOtg0Control, (otg0 & bit::kOtgConfigMask) | bit::kOtgDisablePointVblank);
+                W2(reg::kVtg0Control, vtg0 & ~bit::kVtgEnable);
+                for (int i = 0; i < 100; i++) {
+                    if (!(R2(reg::kOtg0ClockControl) & bit::kOtgBusy)) break;
+                    IOSleep(1);
+                }
+                if (navi33FrlActive && haveB1 && haveB3) {
+                    navi33DisableHdmiFrl(b1, b2, b3);
+                } else {
+                    static uint8_t cmd[64];
+                    buildTransmitterCmd(cmd, navi33Link, kTransmitterDisable, 0);
+                    navi33DmubCmd(cmd);
+                }
+                liveTiming.phaseValid = false;
+                navi33GuardSet("idle");
+            }
+            navi33HpdGen++;
+            navi33HpdEvents++;
+            navi33PublishHpd();
+            navi33PublishDisplay();
+            notifyFb = true;
+        } else if (ev == HpdEvent::Plugged) {
+            IOSleep(100); // HDMI 2.0 spec: wait >=100 ms after HPD rise for sink DDC readiness.
+            ActiveLink targetLink = navi33Link;
+            bool switchedConnector = false;
+            if (!targetLink.valid || targetLink.hpdSel != hpdSel) {
+                const auto *ce = rn_navi33::vbios::findByHpd(navi33Connectors, hpdSel);
+                if (!ce || !rn_navi33::vbios::isTmdsConnector(*ce) || (navi33Link.valid && navi33HpdConnected))
+                    return;
+                if (!rn_navi33::vbios::buildActiveLinkForConnector(*ce, true, &targetLink))
+                    return;
+                switchedConnector = true;
+            }
+            if (dpSstRoute(targetLink)) {
+                if (navi33ModesetReady && !navi33GuardArmed()) {
+                    navi33GuardSet("armed-hpd-dp");
+                    uint8_t rate = 0, lanes = 0;
+                    if (navi33DpReadLink(targetLink.dp.aux, rate, lanes)) {
+                        navi33Link.dp.rate = rate;
+                        navi33Link.dp.lanes = lanes;
+                        if (navi33DpReadEdid()) {
+                            publishModes(navi33EdidRaw, navi33EdidLen);
+                            if (OSData *d = OSData::withBytes(navi33EdidRaw, navi33EdidLen)) {
+                                setProperty("edid", d);
+                                d->release();
+                            }
+                            navi33BuildModeList();
+                            navi33PublishFbModes();
+                        }
+                    }
+                    navi33GuardSet("idle");
+                }
+                navi33HpdConnected = true;
+                navi33HpdGen++;
+                navi33HpdEvents++;
+                navi33PublishHpd();
+                navi33PublishModeset();
+                navi33PublishDisplay();
+                notifyFb = true;
+            } else if (haveB2 && targetLink.ddcLine < 5u && !navi33GuardArmed()) {
+                navi33GuardSet("armed-hpd-plug");
+                bool edidOk = false;
+                for (int tries = 0; tries < 3 && !edidOk; tries++) {
+                    if (tries > 0) IOSleep(50);
+                    edidOk = readEdidI2c(targetLink.ddcLine, navi33EdidRaw, &navi33EdidLen);
+                }
+                if (edidOk) {
+                    publishModes(navi33EdidRaw, navi33EdidLen);
+                    if (OSData *d = OSData::withBytes(navi33EdidRaw, navi33EdidLen)) {
+                        setProperty("edid", d);
+                        d->release();
+                    }
+                    if (switchedConnector) {
+                        const bool sinkHdmi = (edidInfo.hdmi != 0u || edidInfo.hf_vsdb != 0u);
+                        targetLink.type = sinkHdmi ? LinkType::Hdmi : LinkType::Dvi;
+                        targetLink.digMode = sinkHdmi ? 3u : 2u;
+                        navi33Link = targetLink;
+                        navi33LinkCount = 1u;
+                        if (haveB1 && targetLink.dig < 5u) {
+                            const uint32_t symOff = (b1 + reg::kSymClkEnable[targetLink.dig]) * 4u;
+                            wr(symOff, rd(symOff) | 1u);
+                        }
+                        if (targetLink.dig < 5u) {
+                            const uint32_t clkPatOff = (b2 + reg::kDig0ClockPattern + targetLink.fe * reg::kDigStride) * 4u;
+                            const uint32_t curPat = rd(clkPatOff);
+                            if (curPat == 0u || curPat == 0x63u) wr(clkPatOff, 0x1fu);
+                            const uint32_t beOff = (b2 + reg::kDig0BeCntl + targetLink.dig * reg::kDigStride) * 4u;
+                            const uint32_t beEnOff = (b2 + reg::kDig0BeEnCntl + targetLink.dig * reg::kDigStride) * 4u;
+                            const uint32_t beVal = (static_cast<uint32_t>(targetLink.hpdSel & 7u) << 28) |
+                                                   (static_cast<uint32_t>(targetLink.digMode & 7u) << 16) |
+                                                   (static_cast<uint32_t>(targetLink.feMask & 0x7fu) << 8);
+                            wr(beOff, beVal);
+                            wr(beEnOff, rd(beEnOff) | 1u);
+                        }
+                        if (!dmubUp) navi33AttachDmub();
+                    }
+                    navi33ApplyEdidLinkCaps();
+                    const uint32_t prevW = liveSurface.width;
+                    const uint32_t prevH = liveSurface.height;
+                    const uint32_t prevRefresh = liveTiming.refreshHz;
+                    navi33BuildModeList();
+                    uint32_t pickIdx = 0u;
+                    for (uint32_t i = 0; i < navi33ModeCount; i++) {
+                        if (navi33ModeTimings[i].hactive == prevW &&
+                            navi33ModeTimings[i].vactive == prevH &&
+                            navi33ModeTimings[i].refresh_hz == prevRefresh) {
+                            pickIdx = i;
+                            break;
+                        }
+                    }
+                    if (navi33ModesetReady && navi33Baseline.valid && liveSurface.valid && navi33ModeCount > 0u) {
+                        const rn_mode &m = navi33ModeTimings[pickIdx];
+                        const bool resChange = (m.hactive != liveSurface.width || m.vactive != liveSurface.height);
+                        const uint64_t targetOff = resChange ? navi33Surf0Off : liveSurface.off;
+                        if (surfaceBytes(m.hactive, m.vactive) <= navi33SlotCapacityBytes) {
+                            int flipStatus = refreshNavi33Flip(b2);
+                            for (int t = 0; t < 50 && flipStatus == kScanPending; t++) {
+                                IOSleep(1);
+                                flipStatus = refreshNavi33Flip(b2);
+                            }
+                            static LiveTiming meas;
+                            if (navi33ProgramMode(m, targetOff, &meas, resChange, false)) {
+                                navi33CurModeIdx = pickIdx;
+                                liveTiming = meas;
+                                if (resChange) {
+                                    liveSurface.off = targetOff;
+                                    liveSurface.width = m.hactive;
+                                    liveSurface.height = m.vactive;
+                                    liveSurface.pitchBytes = pitchPixels(m.hactive) * 4u;
+                                    liveSurface.bytes = static_cast<uint32_t>(surfaceBytes(m.hactive, m.vactive));
+                                    if (navi33Scan.ownCount) navi33Scan.ownBytes = liveSurface.bytes;
+                                    navi33Scan.savedMc = kRNVramMcBase + targetOff;
+                                    navi33Scan.inuseMc = navi33Scan.savedMc;
+                                    navi33Scan.earliestMc = navi33Scan.savedMc;
+                                    navi33Scan.pendingSurface = 0;
+                                    navi33Scan.pendingSinceNs = 0;
+                                    navi33Scan.held = 0;
+                                    frontSurface = 0;
+                                    gpuFrameOwner = nullptr;
+                                    directScanout.clear();
+                                    directScanout.setCount(navi33Scan.ownCount);
+                                }
+                                publishScanoutGeometry();
+                                setProperty("fb-refresh", liveTiming.refreshHz, 32);
+                                publishLiveScanout();
+                                publishNavi33ScanMaybe(true);
+                                if (cursorHave) cursorProgram(true);
+                            }
+                        }
+                    }
+                    navi33PublishFbModes();
+                }
+                navi33GuardSet("idle");
+                navi33HpdConnected = true;
+                navi33HpdGen++;
+                navi33HpdEvents++;
+                navi33PublishHpd();
+                navi33PublishModeset();
+                navi33PublishDisplay();
+                notifyFb = true;
+            }
+        }
+    }
+    if (notifyFb) navi33NotifyFbHpd();
 }
 
 // The MES bring-up result as ioreg properties (ioreg -rn RedNaviProbe -l -x). Out of line so that its name tables do not sit in sdmaTest's frame.
@@ -19180,6 +20113,7 @@ void RedNaviProbe::stop(IOService *provider) {
     rn_navi33::p736_response_sampler::stop(p736ResponseSampler);
     rn_navi33::p737_passive_mailbox_triplet::stop(p737TripletState);
     if (watchTimer) { watchTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(watchTimer); watchTimer->release(); watchTimer = nullptr; }
+    if (navi33HpdTimer) { navi33HpdTimer->cancelTimeout(); navi33HpdTimer->disable(); if (getWorkLoop()) getWorkLoop()->removeEventSource(navi33HpdTimer); navi33HpdTimer->release(); navi33HpdTimer = nullptr; }
     if (msiSrc) { msiSrc->disable(); if (getWorkLoop()) getWorkLoop()->removeEventSource(msiSrc); msiSrc->release(); msiSrc = nullptr; }
     if (navi33IrqSrc) {
         navi33IrqSrc->disable();

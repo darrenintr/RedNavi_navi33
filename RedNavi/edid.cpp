@@ -160,9 +160,21 @@ void parseCta(const uint8_t *block, rn_edid_info *info) {
                     if (t > info->max_tmds_mhz) info->max_tmds_mhz = t;
                 }
             }
-            if (len >= 5 && p[0] == 0xD8 && p[1] == 0x5D && p[2] == 0xC4 && p[4]) {   // HDMI Forum VSDB
-                const uint16_t t = static_cast<uint16_t>(p[4]) * 5u;
-                if (t > info->max_tmds_mhz) info->max_tmds_mhz = t;
+            if (len >= 4 && p[0] == 0xD8 && p[1] == 0x5D && p[2] == 0xC4) {   // HDMI Forum VSDB (OUI 0xC45DD8)
+                info->hf_vsdb = 1;
+                if (len >= 5 && p[4]) {
+                    const uint16_t t = static_cast<uint16_t>(p[4]) * 5u;
+                    if (t > info->max_tmds_mhz) info->max_tmds_mhz = t;
+                }
+                if (len >= 6) {
+                    if (p[5] & 0x80u) info->scdc_present = 1;
+                    if (p[5] & 0x40u) info->rr_capable = 1;
+                    if (p[5] & 0x08u) info->lte_340mcsc_scramble = 1;
+                }
+                if (len >= 7) {
+                    const uint8_t frl = static_cast<uint8_t>((p[6] >> 4) & 0x0Fu);
+                    if (frl <= 6u && frl > info->max_frl_rate) info->max_frl_rate = frl;
+                }
             }
         }
         off += 1 + len;

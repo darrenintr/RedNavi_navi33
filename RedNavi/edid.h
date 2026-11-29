@@ -31,7 +31,12 @@ struct rn_edid_info {
     uint16_t product;
     uint16_t width_mm, height_mm;
     uint16_t max_tmds_mhz;             // highest TMDS clock the HDMI data blocks name, 0 if none
-    uint8_t hdmi;                      // 1 when a HDMI vendor data block is present
+    uint8_t hdmi;                      // 1 when an HDMI vendor data block (OUI 0x000C03) is present
+    uint8_t hf_vsdb;                   // 1 when an HDMI Forum VSDB (OUI 0xC45DD8) is present
+    uint8_t scdc_present;              // 1 when HF-VSDB advertises SCDC_Present
+    uint8_t rr_capable;                // 1 when HF-VSDB advertises SCDC RR_Capable
+    uint8_t lte_340mcsc_scramble;      // 1 when HF-VSDB advertises LTE_340Mcsc_scramble
+    uint8_t max_frl_rate;              // HF-VSDB Max_FRL_Rate (0=none, 1=3x3G .. 6=4x12G)
     unsigned mode_count;
     struct rn_mode modes[RN_EDID_MAX_MODES];
 };

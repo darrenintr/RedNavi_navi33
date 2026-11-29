@@ -333,8 +333,104 @@ static void testModeSupport() {
     check(modeSupportedOnLink(wide, kHundred, 8294400, 0), "surface at the slot");
 
     check(tmdsLimitKhz(LinkType::Hdmi, 0) == 165000u, "HDMI without a data block: single link");
-    check(tmdsLimitKhz(LinkType::Hdmi, 600) == 340000u, "HDMI 600 MHz is capped at no-scramble");
-    check(tmdsLimitKhz(LinkType::Dvi, 300) == 165000u, "DVI stays single link");
+    check(tmdsLimitKhz(LinkType::Hdmi, 600) == 340000u, "HDMI 600 MHz without SCDC stays capped at 340 MHz");
+    check(tmdsLimitKhz(LinkType::Hdmi, 600, true) == 600000u, "HDMI 600 MHz with SCDC reaches 600 MHz");
+    check(tmdsLimitKhz(LinkType::Dvi, 300, true) == 165000u, "DVI stays single link even with scdc flag");
+}
+
+static void testHdmiScdcAndFrl() {
+    using namespace rn_navi33::modeset;
+    auto link = hdmiLink();
+    link.hdmiScdcPresent = true;
+    link.hdmiScdcAllowed = true;
+    link.hdmiLte340Scramble = false;
+    link.maxTmdsKhz = 600000u;
+
+    const rn_mode m4k60 = mkMode(594000, 3840, 176, 88, 296, 4400, 2160, 8, 10, 72, 2250, 1, 1, 1, 97, 60);
+    const rn_mode m4k120 = mkMode(1188000, 3840, 176, 88, 296, 4400, 2160, 8, 10, 72, 2250, 1, 1, 0, 118, 120);
+
+    // HDMI 2.0 (>340 MHz) TMDS SCDC scrambling & 1/40 clock ratio.
+    check(modeSupportedOnLink(link, m4k60, 0, 0), "HDMI 2.0 with SCDC admits 4K60 594 MHz");
+    check(!modeSupportedOnLink(link, m4k120, 0, 0), "4K120 1188 MHz rejected without FRL");
+    check(hdmiNeedsHighTmdsClockRatio(link, 594000u), "594 MHz needs 1/40 clock ratio");
+    check(hdmiNeedsScrambling(link, 594000u), "594 MHz needs scrambling");
+    check(!hdmiNeedsScrambling(link, 228700u), "228.7 MHz unscrambled when LTE_340Mcsc_scramble=0");
+    check(scdcTmdsConfigByte(link, 594000u) == 0x03u, "SCDC TMDS_Config for >340 MHz is 0x03");
+    check(scdcTmdsConfigByte(link, 148500u) == 0x00u, "SCDC TMDS_Config for 148.5 MHz is 0x00");
+    link.hdmiLte340Scramble = true;
+    check(scdcTmdsConfigByte(link, 148500u) == 0x01u, "SCDC TMDS_Config with LTE_340Mcsc_scramble is 0x01");
+
+    // DIGn_HDMI_CONTROL computation: only toggle scramble + clock ratio bits.
+    check(computeHdmiControlReg(0x00010011u, true, true) == 0x00010017u,
+          "HDMI_CONTROL >340 MHz sets scramble + clock ratio while preserving GOP bits");
+    check(computeHdmiControlReg(0x0001001fu, false, false) == 0x00010019u,
+          "HDMI_CONTROL <=340 MHz clears scramble & clock ratio while preserving upper bits");
+    check(computeHdmiControlReg(0x00010011u, false, false) == 0x00010011u,
+          "HDMI_CONTROL <=340 MHz leaves GOP value unchanged when scramble bits are already clear");
+    check(computeHdmiControlReg(0x00010011u, true, false) == 0x00010013u,
+          "HDMI_CONTROL LTE_340Mcsc sets scramble without 1/4 clock ratio");
+
+    // HDMI 2.1 FRL opt-in selection, command building, LTP evaluation, and borrow params.
+    link.hdmiFrlAllowed = true;
+    link.hdmiMaxFrlRate = 5u; // 4x10G (40 Gbps -> up to 1400 MHz uncompressed 8-bpc)
+    check(modeSupportedOnLink(link, m4k120, 0, 0), "4K120 admitted with FRL 4x10G");
+    check(selectFrlRateForMode(link, m4k60) == 0u, "4K60 stays on TMDS when TMDS fits");
+    check(selectFrlRateForMode(link, m4k120) == 5u, "4K120 picks FRL rate 5 (4x10G)");
+    link.hdmiForceFrlRate = 3u;
+    check(selectFrlRateForMode(link, m4k60) == 3u, "forced FRL rate 3 applies to 4K60");
+    link.hdmiForceFrlRate = 0u;
+
+    uint8_t cmd[64];
+    buildFrlTransmitterCmd(cmd, link, kTransmitterEnable, 5u);
+    check(word(cmd, 0) == 0x3c000180u, "FRL TRANSMITTER ENABLE header");
+    check(cmd[4 + 2] == kDigModeHdmiFrl && cmd[4 + 3] == 4u, "FRL digmode=4, 4 lanes");
+    check(word(cmd, 2) == 55555u, "FRL 10G symclk_10khz is 55555");
+    check(cmd[4 + 11] == 0u, "FRL HPO_instance is 0");
+
+    // LTP request evaluation & register packing.
+    const auto pass = frlEvalLtpRequest(0x00u, 0x00u, 4u);
+    check(pass.action == FrlLtAction::Pass, "LTP all zero -> Pass");
+    const auto pass3 = frlEvalLtpRequest(0x00u, 0xf0u, 3u);
+    check(pass3.action == FrlLtAction::Pass, "3-lane FRL ignores lane 3");
+    const auto lower = frlEvalLtpRequest(0x55u, 0xf5u, 4u);
+    check(lower.action == FrlLtAction::LowerRate, "LTP 0xF requests lower rate");
+    const auto ffe = frlEvalLtpRequest(0x5eu, 0x55u, 4u);
+    check(ffe.action == FrlLtAction::NextFfe, "LTP 0xE requests next FFE");
+    const auto wait = frlEvalLtpRequest(0x35u, 0x55u, 4u, false);
+    check(wait.action == FrlLtAction::Wait, "LTP 0x3 waits when timeout enabled");
+    const auto pats = frlEvalLtpRequest(0x65u, 0x87u, 4u);
+    check(pats.action == FrlLtAction::SetPatterns &&
+          pats.hwPattern[0] == 4u && pats.hwPattern[1] == 5u &&
+          pats.hwPattern[2] == 6u && pats.hwPattern[3] == 7u,
+          "LTP 5,6,7,8 maps to HW patterns 4,5,6,7");
+    check(packFrlEncConfig(4u, true, pats.hwPattern) == 0x76540003u, "HDMI_FRL_ENC_CONFIG packing");
+
+    const auto bp = computeFrlBorrowParams(m4k120, 5u);
+    check(bp.hActive == 3840u && bp.hBlank == 560u, "FRL borrow active/blank geometry");
+}
+
+static void testHpdStateMachine() {
+    using namespace rn_navi33::modeset;
+    check(hpdSenseConnected(0x12u), "HPD sense + delayed reads connected");
+    check(hpdSenseConnected(0x02u), "HPD sense bit alone reads connected");
+    check(!hpdSenseConnected(0x00u), "HPD zero reads disconnected");
+    check(!hpdSenseConnected(0xffffffffu), "dead BAR read is not connected");
+
+    HpdPortState st {};
+    check(hpdPollSample(st, true, 2u) == HpdEvent::None && st.initialized && st.stableConnected,
+          "initial connected sample seeds state without event");
+    // Single transient glitch does not fire unplug.
+    check(hpdPollSample(st, false, 2u) == HpdEvent::None, "1st low sample debounces");
+    check(hpdPollSample(st, true, 2u) == HpdEvent::None && st.stableConnected, "glitch back high clears debounce");
+    // Two consecutive low samples fire Unplugged.
+    check(hpdPollSample(st, false, 2u) == HpdEvent::None, "1st real unplug sample");
+    check(hpdPollSample(st, false, 2u) == HpdEvent::Unplugged && !st.stableConnected && st.unplugCount == 1u,
+          "2nd low sample fires Unplugged");
+    check(hpdPollSample(st, false, 2u) == HpdEvent::None, "steady low fires no duplicate event");
+    // Two consecutive high samples fire Plugged.
+    check(hpdPollSample(st, true, 2u) == HpdEvent::None, "1st plug sample");
+    check(hpdPollSample(st, true, 2u) == HpdEvent::Plugged && st.stableConnected && st.plugCount == 1u,
+          "2nd high sample fires Plugged");
 }
 
 static void testDdc() {
@@ -398,6 +494,8 @@ int main() {
     testDpSst();
     testResolveInbox();
     testModeSupport();
+    testHdmiScdcAndFrl();
+    testHpdStateMachine();
     testDdc();
     testSameTiming();
     testDramStateCntl();

@@ -59,6 +59,9 @@ class AMDRedNaviFB : public IOFramebuffer {
     uint32_t pmTries {0};
     bool ghostGone {false};
     bool hasModeTimings {false};
+    bool displayConnected {true};
+    uint32_t lastHpdGen {0};
+    uint32_t hpdNotifications {0};
     uint32_t curMode {0};              // index into modes[]; the mode id WindowServer sees is index + 1
     uint32_t defaultMode {0};          // preferred / startup mode index (carries kDisplayModeDefaultFlag)
 
@@ -294,24 +297,20 @@ class AMDRedNaviFB : public IOFramebuffer {
         return asked;
     }
 
-public:
-    bool start(IOService *provider) APPLE_KEXT_OVERRIDE {
-        if (!interruptLock) interruptLock = IOLockAlloc();
-        if (!interruptLock) {
-            IOLog("RedNaviFB: no lock for the interrupt table\n");
-            return false;
-        }
-        if (!readNumber(provider, "fb-scanout-phys", &scanoutPhys)) {
-            IOLog("RedNaviFB: provider has no fb-scanout-phys\n");
-            return false;
-        }
-        uint64_t v;
+    void reloadFromProvider(IOService *provider) {
+        if (!provider) return;
+        uint64_t v = 0;
+        if (readNumber(provider, "fb-scanout-phys", &v)) scanoutPhys = v;
         if (readNumber(provider, "fb-width", &v)) fbWidth = static_cast<uint32_t>(v);
         if (readNumber(provider, "fb-height", &v)) fbHeight = static_cast<uint32_t>(v);
         if (readNumber(provider, "fb-pitch", &v)) fbPitch = static_cast<uint32_t>(v);
         if (readNumber(provider, "fb-refresh", &v)) fbRefresh = static_cast<uint32_t>(v);
+        if (readNumber(provider, "navi33-hpd-connected", &v)) displayConnected = (v != 0);
+        if (readNumber(provider, "navi33-hpd-gen", &v)) lastHpdGen = static_cast<uint32_t>(v);
         uint64_t curIndex = 0;
         readNumber(provider, "fb-current-mode", &curIndex);
+        modeCount = 0;
+        curMode = 0;
         OSData *list = OSDynamicCast(OSData, provider->getProperty("fb-modes"));
         if (list) {
             modeCount = static_cast<uint32_t>(list->getLength() / sizeof(RNFbMode));
@@ -319,11 +318,12 @@ public:
             memcpy(modes, list->getBytesNoCopy(), modeCount * sizeof(RNFbMode));
             for (uint32_t i = 0; i < modeCount; i++) if (modes[i].probeIndex == curIndex) curMode = i;
         }
-        if (modeCount == 0) {                                    // old probe: the one mode it lit
+        if (modeCount == 0) {
             modes[0] = {fbWidth, fbHeight, fbRefresh, 0};
             modeCount = 1;
         }
         defaultMode = curMode;
+        hasModeTimings = false;
         if (OSData *mt = OSDynamicCast(OSData, provider->getProperty("fb-mode-timings"))) {
             const size_t nTimings = mt->getLength() / sizeof(rn_mode);
             hasModeTimings = nTimings > 0;
@@ -336,6 +336,54 @@ public:
                 }
             }
         }
+        if (diagMap) { diagMap->release(); diagMap = nullptr; }
+        if (scanoutPhys && fbPitch && fbHeight) {
+            IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(scanoutPhys, fbPitch * fbHeight, kIODirectionInOut);
+            if (md) { diagMap = md->map(kIOMapInhibitCache); md->release(); }
+        }
+        if (vblTimer) { vblDeadline = 0; scheduleVBlank(); }
+    }
+
+    void deliverConnectInterrupt() {
+        if (!interruptLock) return;
+        typedef rn_fb::InterruptTable<IOFBInterruptProc, OSObject *> FBInterrupts;
+        FBInterrupts::Entry pending[FBInterrupts::kCapacity];
+        IOLockLock(interruptLock);
+        const unsigned deliveries = interrupts.snapshot(kIOFBConnectInterruptType, pending);
+        IOLockUnlock(interruptLock);
+        for (unsigned i = 0; i < deliveries; i++)
+            pending[i].proc(pending[i].target, pending[i].ref);
+        hpdNotifications++;
+        setProperty("rednavi-hpd-notifications", hpdNotifications, 32);
+        setProperty("rednavi-hpd-connected", displayConnected ? 1u : 0u, 32);
+        IOLog("RedNaviFB: hotplug event gen=%u connected=%u (delivered to %u handlers, %u modes)\n",
+              lastHpdGen, displayConnected ? 1u : 0u, deliveries, modeCount);
+    }
+
+public:
+    IOReturn callPlatformFunction(const OSSymbol *name, bool waitForFunction,
+                                  void *p1, void *p2, void *p3, void *p4) APPLE_KEXT_OVERRIDE {
+        if (name && name->isEqualTo("rednavi-hpd-changed")) {
+            lastHpdGen = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1));
+            displayConnected = (p2 != nullptr);
+            reloadFromProvider(getProvider());
+            deliverConnectInterrupt();
+            return kIOReturnSuccess;
+        }
+        return IOFramebuffer::callPlatformFunction(name, waitForFunction, p1, p2, p3, p4);
+    }
+
+    bool start(IOService *provider) APPLE_KEXT_OVERRIDE {
+        if (!interruptLock) interruptLock = IOLockAlloc();
+        if (!interruptLock) {
+            IOLog("RedNaviFB: no lock for the interrupt table\n");
+            return false;
+        }
+        if (!readNumber(provider, "fb-scanout-phys", &scanoutPhys)) {
+            IOLog("RedNaviFB: provider has no fb-scanout-phys\n");
+            return false;
+        }
+        reloadFromProvider(provider);
         removeBootFramebuffer(provider);
         {   // CoreDisplay maps a framebuffer to a GPU pipe by this property (a real AppleIntelFramebuffer has 0 here for its first display; 0xffff for an offline one): without it WindowServer logs
             // "Unable to find display pipe for IOFB service" and its Metal compositor has no destination for the display ("Unsupported sw composite destination").
@@ -366,8 +414,6 @@ public:
             OSNumber *rn = OSNumber::withNumber(static_cast<uint64_t>(static_cast<uint32_t>(pr)), 32);
             if (rn) { setProperty("pm-register-result", rn); rn->release(); }
         }
-        IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(scanoutPhys, fbPitch * fbHeight, kIODirectionInOut);
-        if (md) { diagMap = md->map(kIOMapInhibitCache); md->release(); }
         return true;
     }
 
@@ -578,9 +624,9 @@ public:
             case kConnectionControllerColorDepth:      *value = 2; record(4, attr, kIOReturnSuccess, *value); return kIOReturnSuccess;
             case kConnectionControllerDepthsSupported: *value = 2; record(4, attr, kIOReturnSuccess, *value); return kIOReturnSuccess;
             case kConnectionColorMode:                 *value = 1; record(4, attr, kIOReturnSuccess, *value); return kIOReturnSuccess;
-            case kConnectionCheckEnable:               *value = 1; record(4, attr, kIOReturnSuccess, *value); return kIOReturnSuccess;
+            case kConnectionCheckEnable:               *value = displayConnected ? 1 : 0; record(4, attr, kIOReturnSuccess, *value); return kIOReturnSuccess;
             case kConnectionDisplayFlags:              *value = 0; record(4, attr, kIOReturnSuccess, *value); return kIOReturnSuccess;
-            case kConnectionSupportsHLDDCSense:        r = hasDDCConnect(c) ? kIOReturnSuccess : kIOReturnUnsupported; *value = 1; record(4, attr, r, *value); return r;
+            case kConnectionSupportsHLDDCSense:        r = hasDDCConnect(c) ? kIOReturnSuccess : kIOReturnUnsupported; *value = displayConnected ? 1 : 0; record(4, attr, r, *value); return r;
             case kConnectionSupportsLLDDCSense:
             case kConnectionSupportsAppleSense:
             case kConnectionDisplayParameterCount:
@@ -590,9 +636,9 @@ public:
         }
         switch (attr) {
         case kConnectionFlags:             *value = 0; r = kIOReturnSuccess; break;
-        case kConnectionEnable:            *value = 1; r = kIOReturnSuccess; break;
+        case kConnectionEnable:            *value = displayConnected ? 1 : 0; r = kIOReturnSuccess; break;
         case kConnectionSupportsHLDDCSense:
-        case kConnectionSupportsLLDDCSense: *value = 1; r = kIOReturnSuccess; break;
+        case kConnectionSupportsLLDDCSense: *value = displayConnected ? 1 : 0; r = kIOReturnSuccess; break;
         case kConnectionSupportsAppleSense: r = kIOReturnUnsupported; break;
         default: r = IOFramebuffer::getAttributeForConnection(c, attr, value); break;
         }
@@ -600,8 +646,9 @@ public:
         return r;
     }
 
-    // The EDID the probe read through AUX is a property of the probe node ("edid", 128-byte blocks).
+    // The EDID the probe read through AUX/I2C is a property of the probe node ("edid", 128-byte blocks).
     bool hasDDCConnect(IOIndex) APPLE_KEXT_OVERRIDE {
+        if (!displayConnected) return false;
         OSData *e = OSDynamicCast(OSData, getProvider() ? getProvider()->getProperty("edid") : nullptr);
         return e && e->getLength() >= 128;
     }
@@ -623,6 +670,14 @@ public:
                 if (!self->ghostGone && self->ghostTries < 300) {
                     self->ghostTries++;
                     if (self->removeBootFramebuffer(self->getProvider())) self->ghostGone = true;
+                }
+                if (IOService *probe = self->getProvider()) {
+                    uint64_t hpdGen = 0;
+                    if (readNumber(probe, "navi33-hpd-gen", &hpdGen) &&
+                        static_cast<uint32_t>(hpdGen) != self->lastHpdGen) {
+                        self->reloadFromProvider(probe);
+                        self->deliverConnectInterrupt();
+                    }
                 }
                 self->publishDiag();
                 if (self->vblTimer) {

@@ -121,19 +121,30 @@ static void testVendorBlocks() {
     edidWithBlocks(ed, hdmi, sizeof(hdmi));
     CHECK(rn_edid_parse(ed, sizeof(ed), &info) == 0);
     CHECK(info.hdmi == 1 && info.max_tmds_mhz == 600);
-    // HDMI Forum vendor specific data block (OUI 0xC45DD8): byte 4 is the maximum TMDS clock in 5 MHz units.
-    const uint8_t hf[] = {0x65, 0xD8, 0x5D, 0xC4, 0x00, 0x14};
+    // HDMI Forum vendor specific data block (OUI 0xC45DD8): byte 4 is the maximum TMDS clock in 5 MHz units,
+    // byte 5 holds SCDC_Present/RR_Capable/LTE_340Mcsc_scramble, byte 6 high nibble holds Max_FRL_Rate.
+    const uint8_t hf[] = {0x65, 0xD8, 0x5D, 0xC4, 0x01, 0x14};
     edidWithBlocks(ed, hf, sizeof(hf));
     CHECK(rn_edid_parse(ed, sizeof(ed), &info) == 0);
-    CHECK(info.hdmi == 0 && info.max_tmds_mhz == 100);
+    CHECK(info.hdmi == 0 && info.hf_vsdb == 1 && info.max_tmds_mhz == 100 && info.scdc_present == 0 && info.max_frl_rate == 0);
+    const uint8_t hf21[] = {0x67, 0xD8, 0x5D, 0xC4, 0x01, 0x78, 0xC8, 0x50};
+    edidWithBlocks(ed, hf21, sizeof(hf21));
+    CHECK(rn_edid_parse(ed, sizeof(ed), &info) == 0);
+    CHECK(info.hf_vsdb == 1 && info.max_tmds_mhz == 600 && info.scdc_present == 1 &&
+          info.rr_capable == 1 && info.lte_340mcsc_scramble == 1 && info.max_frl_rate == 5);
+    // Out-of-range FRL rate (> 6) is ignored.
+    const uint8_t hfBadFrl[] = {0x67, 0xD8, 0x5D, 0xC4, 0x01, 0x78, 0x80, 0xF0};
+    edidWithBlocks(ed, hfBadFrl, sizeof(hfBadFrl));
+    CHECK(rn_edid_parse(ed, sizeof(ed), &info) == 0);
+    CHECK(info.hf_vsdb == 1 && info.scdc_present == 1 && info.max_frl_rate == 0);
     // When both name a clock the larger wins.
     const uint8_t both[] = {0x67, 0x03, 0x0C, 0x00, 0x11, 0x22, 0x33, 0x18,
-                            0x65, 0xD8, 0x5D, 0xC4, 0x00, 0x28};
+                            0x65, 0xD8, 0x5D, 0xC4, 0x01, 0x28};
     edidWithBlocks(ed, both, sizeof(both));
     CHECK(rn_edid_parse(ed, sizeof(ed), &info) == 0);
-    CHECK(info.hdmi == 1 && info.max_tmds_mhz == 200);
+    CHECK(info.hdmi == 1 && info.hf_vsdb == 1 && info.max_tmds_mhz == 200);
     // The monitor's own EDID carries no HDMI block.
-    CHECK(rn_edid_parse(kEdid, sizeof(kEdid), &info) == 0 && info.hdmi == 0 && info.max_tmds_mhz == 0);
+    CHECK(rn_edid_parse(kEdid, sizeof(kEdid), &info) == 0 && info.hdmi == 0 && info.hf_vsdb == 0 && info.max_tmds_mhz == 0);
 }
 
 int main() {

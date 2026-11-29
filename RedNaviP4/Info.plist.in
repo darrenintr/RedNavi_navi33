@@ -9,7 +9,7 @@
   <key>CFBundleName</key><string>RedNaviNavi33P4</string>
   <key>CFBundlePackageType</key><string>KEXT</string>
   <key>CFBundleShortVersionString</key><string>0.0.88</string>
-  <key>CFBundleVersion</key><string>0.0.122</string>
+  <key>CFBundleVersion</key><string>0.0.124</string>
   <key>IOKitPersonalities</key>
   <dict>
     <key>RedNaviNavi33P4</key>
