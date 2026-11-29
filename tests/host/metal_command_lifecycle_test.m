@@ -253,7 +253,6 @@ static void test_swizzle_and_encoder_fixes(void) {
 
     RedNaviMTLCommandBuffer *cb = [[RedNaviMTLCommandBuffer alloc] initWithQueue:nil device:nil executionQueue:nil handlers:nil];
     RNRenderPass *pass = [RNRenderPass new];
-    pass->draws = [NSMutableArray new];
     RedNaviMTLRenderCommandEncoder *re = [[RedNaviMTLRenderCommandEncoder alloc] initWithCommandBuffer:cb pass:pass];
     RedNaviMTLRenderPipelineState *pso = [RedNaviMTLRenderPipelineState new];
     [re setRenderPipelineState:(id<MTLRenderPipelineState>)pso];
@@ -269,7 +268,7 @@ static void test_swizzle_and_encoder_fixes(void) {
     [re setViewports:&vp count:1];
     [re setScissorRects:&sc count:1];
     [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    RNDraw *dw = pass->draws.lastObject;
+    RNDraw *dw = pass->drawCount ? &pass->draws[pass->drawCount - 1] : NULL;
     assert(dw && dw->bufs[0][30] == buf30 && dw->offs[0][30] == 128 && dw->texs[1][20] == tex20 && dw->samps[1][3] == samp);
     assert(dw->hasViewport && dw->viewport[0] == 10 && dw->viewport[2] == 300);
     assert(dw->hasScissor && dw->scissor[0] == 5 && dw->scissor[3] == 80);
@@ -440,7 +439,7 @@ static void test_tier1_metal_features(void) {
     [re setRenderPipelineState:(id<MTLRenderPipelineState>)pso];
     [re setFragmentTexture:(id<MTLTexture>)t2 atIndex:63];
     [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    RNDraw *lastDraw = recordedPass->draws.lastObject;
+    RNDraw *lastDraw = recordedPass->drawCount ? &recordedPass->draws[recordedPass->drawCount - 1] : NULL;
     assert(lastDraw && lastDraw->texs[1][63] == t2);
 
     // 6. Block-compressed texture allocatedSize and client-texture rejection.
@@ -1046,15 +1045,17 @@ static void test_texel_backing_in_no_copy_set(void) {
     [cb->records addObject:dp];
 
     RNRenderPass *pass = [RNRenderPass new];
-    pass->draws = [NSMutableArray new];
     RedNaviMTLBuffer *visibility = [RedNaviMTLBuffer new];
     pass->visibilityBuffer = visibility;
-    RNDraw *draw = [RNDraw new];
-    draw->texs[1][62] = rn_test_texel_texture(drawBuf);
+    RNDraw *draw = rn_pass_append_draw(pass);
+    memset(draw, 0, sizeof(*draw));
+    RedNaviMTLTexture *drawTex = rn_test_texel_texture(drawBuf);
+    rn_pass_retain(pass, drawTex);
+    draw->texs[1][62] = drawTex;
     RedNaviMTLTexture *clientBacked = [RedNaviMTLTexture new];     // backed by a buffer but not a texture buffer: not part of this set
     clientBacked->srcBuf = plain;
+    rn_pass_retain(pass, clientBacked);
     draw->texs[0][5] = clientBacked;
-    [pass->draws addObject:draw];
     [cb->records addObject:pass];
 
     RNBlit *blit = [RNBlit new];
@@ -1201,8 +1202,8 @@ static void test_parallel_render_encoder(void) {
     [parent endEncoding];
     assert(cb.status != MTLCommandBufferStatusError && rn_test_pass_count(cb) == 1);
     RNRenderPass *merged = cb->records.lastObject;
-    assert([merged isKindOfClass:[RNRenderPass class]] && merged->draws.count == 2);
-    RNDraw *d0 = merged->draws[0], *d1 = merged->draws[1];
+    assert([merged isKindOfClass:[RNRenderPass class]] && merged->drawCount == 2);
+    RNDraw *d0 = &merged->draws[0], *d1 = &merged->draws[1];
     assert(d0 != d1);
     assert(d0->pso == psoA && d0->vertexStart == 7 && d0->vertexCount == 3 && d0->cull == MTLCullModeBack);
     assert(d1->pso == psoB && d1->vertexStart == 11 && d1->vertexCount == 6 && d1->cull == MTLCullModeFront);
@@ -1214,7 +1215,7 @@ static void test_parallel_render_encoder(void) {
     id<MTLParallelRenderCommandEncoder> empty = [emptyCb parallelRenderCommandEncoderWithDescriptor:rn_test_attachmentless(32, 32)];
     [empty endEncoding];
     [empty endEncoding];
-    assert(rn_test_pass_count(emptyCb) == 1 && ((RNRenderPass *)emptyCb->records.lastObject)->draws.count == 0);
+    assert(rn_test_pass_count(emptyCb) == 1 && ((RNRenderPass *)emptyCb->records.lastObject)->drawCount == 0);
 
     RedNaviMTLCommandBuffer *openCb = rn_test_command_buffer();
     id<MTLParallelRenderCommandEncoder> open = [openCb parallelRenderCommandEncoderWithDescriptor:rn_test_attachmentless(32, 32)];
@@ -1223,6 +1224,80 @@ static void test_parallel_render_encoder(void) {
     [open endEncoding];
     assert(openCb.status == MTLCommandBufferStatusError && openCb.error);
     assert(rn_test_pass_count(openCb) == 0);
+}
+
+static void test_flat_draw_slab_and_retained_resources(void) {
+    // 1. Direct RNByteSlab allocation, alignment, >16 KiB overflow slab, and freeing.
+    RNByteSlab *slabs = NULL;
+    uint8_t smallSrc[128];
+    memset(smallSrc, 0x3b, sizeof(smallSrc));
+    void *pSmall = rn_slab_alloc(&slabs, smallSrc, sizeof(smallSrc), 16);
+    assert(pSmall && ((uintptr_t)pSmall & 15u) == 0 && memcmp(pSmall, smallSrc, sizeof(smallSrc)) == 0);
+    const size_t largeLen = slabs->cap + 2048;
+    uint8_t *largeSrc = malloc(largeLen);
+    assert(largeSrc);
+    memset(largeSrc, 0x5d, largeLen);
+    void *pLarge = rn_slab_alloc(&slabs, largeSrc, largeLen, 32);
+    assert(pLarge && pLarge != pSmall && ((uintptr_t)pLarge & 31u) == 0 && memcmp(pLarge, largeSrc, largeLen) == 0);
+    assert(slabs && slabs->next);
+    rn_slab_free(slabs);
+
+    // 2. Encoder records flat RNDraw structs, slab-backed inline bytes & multi-viewports, and retains objects after local ARC exit.
+    RedNaviMTLCommandBuffer *cb = rn_test_command_buffer();
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rn_test_attachmentless(64, 64)];
+    assert(enc);
+    RedNaviMTLRenderPipelineState *pso = [RedNaviMTLRenderPipelineState new];
+    __weak RedNaviMTLBuffer *weakBuf = nil;
+    __weak RedNaviMTLSamplerState *weakSamp = nil;
+    @autoreleasepool {
+        RedNaviMTLBuffer *tmpBuf = [[RedNaviMTLBuffer alloc] init];
+        RedNaviMTLSamplerState *tmpSamp = [RedNaviMTLSamplerState new];
+        weakBuf = tmpBuf;
+        weakSamp = tmpSamp;
+        [enc setRenderPipelineState:(id<MTLRenderPipelineState>)pso];
+        [enc setVertexBuffer:(id<MTLBuffer>)tmpBuf offset:64 atIndex:0];
+        [enc setFragmentSamplerState:(id<MTLSamplerState>)tmpSamp atIndex:0];
+        [enc setVertexBytes:smallSrc length:sizeof(smallSrc) atIndex:1];
+        [enc setFragmentBytes:largeSrc length:largeLen atIndex:2];
+        const MTLViewport vps[2] = {{0, 0, 32, 32, 0, 1}, {32, 0, 32, 64, 0, 1}};
+        const MTLScissorRect scs[2] = {{0, 0, 32, 32}, {32, 0, 32, 64}};
+        [enc setViewports:vps count:2];
+        [enc setScissorRects:scs count:2];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+    }
+    free(largeSrc);
+    assert(weakBuf != nil && weakSamp != nil);
+    assert(rn_test_pass_count(cb) == 1);
+    RNRenderPass *rp = cb->records.lastObject;
+    assert(rp->drawCount == 1 && rp->draws && rp->byteSlabs && rp->retained.count >= 3);
+    const RNDraw *dr = &rp->draws[0];
+    assert(dr->pso == pso && (dr->bytesMask[0] & (1u << 1)) && (dr->bytesMask[1] & (1u << 2)));
+    assert(dr->bytesLen[0][1] == sizeof(smallSrc) && dr->bytesLen[1][2] == largeLen);
+    assert(memcmp(dr->bytesPtr[0][1], smallSrc, sizeof(smallSrc)) == 0);
+    assert(dr->nviewports == 2 && dr->extraViewports && dr->extraViewports[1][2] == 32.0);
+    assert(dr->nscissors == 2 && dr->extraScissors && dr->extraScissors[1][0] == 32u);
+
+    // 3. Parallel render encoder merges draws, byteSlabs, and retained resources when sub-encoders leave scope.
+    RedNaviMTLCommandBuffer *pcb = rn_test_command_buffer();
+    id<MTLParallelRenderCommandEncoder> parent = [pcb parallelRenderCommandEncoderWithDescriptor:rn_test_attachmentless(64, 64)];
+    __weak RedNaviMTLBuffer *weakParBuf = nil;
+    @autoreleasepool {
+        id<MTLRenderCommandEncoder> sub = [parent renderCommandEncoder];
+        RedNaviMTLBuffer *parBuf = [[RedNaviMTLBuffer alloc] init];
+        weakParBuf = parBuf;
+        [sub setRenderPipelineState:(id<MTLRenderPipelineState>)pso];
+        [sub setVertexBuffer:(id<MTLBuffer>)parBuf offset:0 atIndex:0];
+        [sub setVertexBytes:smallSrc length:sizeof(smallSrc) atIndex:1];
+        [sub drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [sub endEncoding];
+    }
+    assert(weakParBuf != nil);
+    [parent endEncoding];
+    assert(rn_test_pass_count(pcb) == 1);
+    RNRenderPass *merged = pcb->records.lastObject;
+    assert(merged->drawCount == 1 && merged->byteSlabs != NULL && [merged->retained containsObject:(id)weakParBuf]);
+    assert(merged->draws[0].bytesLen[0][1] == sizeof(smallSrc));
 }
 
 static void test_parallel_fences(void) {
@@ -1518,7 +1593,6 @@ static void test_shared_event_listeners(void) {
 static void test_sparse_draw_masks_and_nocopy(void) {
     RedNaviMTLCommandBuffer *cb = rn_test_command_buffer();
     RNRenderPass *pass = [RNRenderPass new];
-    pass->draws = [NSMutableArray new];
     RedNaviMTLRenderCommandEncoder *re = [[RedNaviMTLRenderCommandEncoder alloc] initWithCommandBuffer:cb pass:pass];
     RedNaviMTLRenderPipelineState *pso = [RedNaviMTLRenderPipelineState new];
     RedNaviMTLBuffer *vbuf29 = [RedNaviMTLBuffer new];
@@ -1535,12 +1609,12 @@ static void test_sparse_draw_masks_and_nocopy(void) {
     [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [re endEncoding];
 
-    RNDraw *dw = pass->draws.lastObject;
+    RNDraw *dw = pass->drawCount ? &pass->draws[pass->drawCount - 1] : NULL;
     assert(dw && dw->hasMasks);
     assert(dw->bufMask[0] == ((1u << 29) | (1u << 2)) && dw->bufMask[1] == 0);
     assert(dw->texMask[0] == 0 && dw->texMask[1] == (1ULL << 50));
     assert(dw->sampMask[0] == 0 && dw->sampMask[1] == (1u << 14));
-    assert(dw->vstrideMask == (1u << 2) && dw->hasVstride[2] && dw->vstrides[2] == 32);
+    assert(dw->vstrideMask == (1u << 2) && dw->vstrides[2] == 32);
 
     NSSet *used = [cb noCopyBuffersUsedFrom:0];
     assert(used.count == 3 && [used containsObject:vbuf29] && [used containsObject:vbuf2] && [used containsObject:texelBacking]);
@@ -2374,8 +2448,8 @@ static int depth_pass_main(const char *dir) {
     }
 }
 
-// Dispatch geometry through a real compute encoder (SwiftShader CPU only; synthetic AIR tests/host/metal_compute_grid.ll): non-uniform grids with exact edges, threadgroup
-// dispatches, and the invalid ones that must fail without touching the buffer. Not a test of indirect dispatch readback, stage-in or static threadgroup memory.
+// Dispatch geometry through a real compute encoder (synthetic AIR in
+// tests/host/metal_compute_grid.ll), including GPU-produced indirect counts.
 static MTLCommandBufferStatus compute_grid_cb(id<MTLCommandQueue> q, void (^body)(id<MTLComputeCommandEncoder>)) {
     id<MTLCommandBuffer> cb = [q commandBuffer];
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
@@ -2386,9 +2460,18 @@ static MTLCommandBufferStatus compute_grid_cb(id<MTLCommandQueue> q, void (^body
     return cb.status;
 }
 
-static int compute_grid_main(const char *path, const char *dir) {
+static int compute_grid_main(const char *path, const char *dir, BOOL hardware) {
     @autoreleasepool {
-        if (!rn_test_swiftshader_dir(dir)) return 2;
+        if (hardware) {
+            const char *env = getenv("RN_VK_DIR");
+            rn_vk_probe_info info;
+            char err[256] = "";
+            if (!env || strcmp(env, dir) || rn_vk_probe(dir, &info, err, sizeof(err)) ||
+                !strstr(info.device_name, "RX 7600 (RADV NAVI33)")) {
+                fprintf(stderr, "the offscreen hardware check requires RN_VK_DIR and an RX 7600: %s\n", err);
+                return 2;
+            }
+        } else if (!rn_test_swiftshader_dir(dir)) return 2;
         NSData *bits = [NSData dataWithContentsOfFile:@(path)];
         if (!bits.length) { fprintf(stderr, "cannot read %s\n", path); return 1; }
         RedNaviMTLCommandQueue *queue = [[RedNaviMTLCommandQueue alloc] initWithDevice:nil];
@@ -2432,6 +2515,62 @@ static int compute_grid_main(const char *path, const char *dir) {
         reset();
         if (compute_grid_cb(q, ^(id<MTLComputeCommandEncoder> e) { dispatch(e); [e dispatchThreadgroups:MTLSizeMake(2, 2, 1) threadsPerThreadgroup:MTLSizeMake(2, 2, 1)]; }) != MTLCommandBufferStatusCompleted) { fprintf(stderr, "dispatchThreadgroups 2x2 failed\n"); ok = 0; }
         else ok = ok && expectGrid("dispatchThreadgroups 2x2 by 2x2", 4, 4);
+        RedNaviMTLBuffer *privateIndirect = [[RedNaviMTLBuffer alloc] initWithDevice:nil length:16 options:MTLResourceStorageModePrivate];
+        if (!privateIndirect || rn_vk_buffer_contents(privateIndirect->b)) {
+            fprintf(stderr, "no unmapped indirect buffer\n");
+            return 1;
+        }
+        uint32_t *countWords = indirect.contents;
+        countWords[0] = UINT32_MAX; // guard before the three counts at offset 4
+        countWords[1] = countWords[2] = 2;
+        countWords[3] = 1;
+        RedNaviMTLBuffer *gpuCounts = [[RedNaviMTLBuffer alloc] initWithDevice:nil length:16 options:MTLResourceStorageModeShared];
+        if (!gpuCounts) return 1;
+        id<MTLCommandBuffer> (^blitAndDispatch)(RedNaviMTLBuffer *) = ^(RedNaviMTLBuffer *target) {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit copyFromBuffer:(id)indirect sourceOffset:0 toBuffer:(id)target destinationOffset:0 size:16];
+            [blit endEncoding];
+            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+            dispatch(e);
+            [e dispatchThreadgroupsWithIndirectBuffer:(id)target indirectBufferOffset:4 threadsPerThreadgroup:MTLSizeMake(2, 2, 1)];
+            [e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            return cb;
+        };
+        for (RedNaviMTLBuffer *target in @[gpuCounts, privateIndirect]) {
+            reset();
+            id<MTLCommandBuffer> cb = blitAndDispatch(target);
+            const char *name = target == privateIndirect ? "GPU blit to private indirect counts" : "GPU blit to shared indirect counts";
+            if (cb.status != MTLCommandBufferStatusCompleted || !expectGrid(name, 4, 4)) {
+                fprintf(stderr, "%s failed: %s\n", name, cb.error.localizedDescription.UTF8String ?: "wrong output");
+                ok = 0;
+            }
+        }
+        if (getenv("RN_TEST_INDIRECT_BENCH")) {
+            enum { iterations = 300 };
+            const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            for (unsigned i = 0; i < iterations; i++) @autoreleasepool {
+                reset();
+                if (blitAndDispatch(privateIndirect).status != MTLCommandBufferStatusCompleted ||
+                    !expectGrid("private GPU blit plus indirect benchmark", 4, 4)) return 1;
+            }
+            printf("indirect-bench: %u warm private blit+dispatch iterations, mean %.3f us\n", iterations,
+                (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / (iterations * 1000.0));
+        }
+        reset();
+        if (compute_grid_cb(q, ^(id<MTLComputeCommandEncoder> e) {
+                dispatch(e);
+                [e dispatchThreadgroupsWithIndirectBuffer:(id)privateIndirect indirectBufferOffset:4 threadsPerThreadgroup:MTLSizeMake(2, 2, 1)];
+            }) != MTLCommandBufferStatusCompleted || !expectGrid("standalone private indirect dispatch", 4, 4)) ok = 0;
+        RedNaviMTLBuffer *zero = [[RedNaviMTLBuffer alloc] initWithDevice:nil length:16 options:MTLResourceStorageModePrivate];
+        if (!zero) return 1;
+        reset();
+        if (compute_grid_cb(q, ^(id<MTLComputeCommandEncoder> e) {
+                dispatch(e);
+                [e dispatchThreadgroupsWithIndirectBuffer:(id)zero indirectBufferOffset:4 threadsPerThreadgroup:MTLSizeMake(2, 2, 1)];
+            }) != MTLCommandBufferStatusCompleted || !expectGrid("untouched private indirect counts", 0, 0)) ok = 0;
         // invalid dispatches: the command buffer fails and the buffer keeps its sentinel
         void (^refused)(const char *, void (^)(id<MTLComputeCommandEncoder>)) = ^(const char *what, void (^body)(id<MTLComputeCommandEncoder>)) {
             reset();
@@ -2443,6 +2582,53 @@ static int compute_grid_main(const char *path, const char *dir) {
         refused("groups times local above 32 bits", ^(id<MTLComputeCommandEncoder> e) { [e dispatchThreadgroups:MTLSizeMake((NSUInteger)1 << 31, 4, 1) threadsPerThreadgroup:MTLSizeMake(2, 1, 1)]; });
         refused("a grid dimension above 32 bits", ^(id<MTLComputeCommandEncoder> e) { [e dispatchThreads:MTLSizeMake((NSUInteger)1 << 33, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)]; });
         refused("an indirect dispatch with an invalid local size", ^(id<MTLComputeCommandEncoder> e) { [e dispatchThreadgroupsWithIndirectBuffer:(id)indirect indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(3, 3, 1)]; });
+        refused("an indirect dispatch with out-of-range counts", ^(id<MTLComputeCommandEncoder> e) { [e dispatchThreadgroupsWithIndirectBuffer:(id)indirect indirectBufferOffset:8 threadsPerThreadgroup:MTLSizeMake(2, 2, 1)]; });
+        if (!hardware) {
+            // Keep malformed GPU counts on the software ICD. If validation
+            // regresses, these counts must never reach the live display GPU.
+            countWords[1] = UINT32_MAX;
+            refused("an indirect grid dimension that overflows", ^(id<MTLComputeCommandEncoder> e) {
+                [e dispatchThreadgroupsWithIndirectBuffer:(id)indirect indirectBufferOffset:4 threadsPerThreadgroup:MTLSizeMake(2, 2, 1)];
+            });
+            reset();
+            if (blitAndDispatch(privateIndirect).status != MTLCommandBufferStatusError ||
+                !expectGrid("GPU-written overflow", 0, 0)) ok = 0;
+            countWords[1] = 2;
+            countWords[2] = 65536;
+            refused("an indirect grid with too many workgroups", ^(id<MTLComputeCommandEncoder> e) {
+                [e dispatchThreadgroupsWithIndirectBuffer:(id)indirect indirectBufferOffset:4 threadsPerThreadgroup:MTLSizeMake(2, 2, 1)];
+            });
+        }
+        {
+            RedNaviMTLComputePipelineState *pipelines[2];
+            NSArray<NSString *> *names = @[@"indirect_counts", @"indirect_grid"];
+            for (unsigned i = 0; i < 2; i++) {
+                RedNaviMTLFunction *fn = [RedNaviMTLFunction new];
+                fn->name = names[i]; fn->type = MTLFunctionTypeKernel; fn->bitcode = bits;
+                cd.computeFunction = (id)fn;
+                NSError *compileError = nil;
+                pipelines[i] = rn_pso_from_compute_descriptor(nil, cd, NULL, &compileError);
+                if (!pipelines[i] || compileError) {
+                    fprintf(stderr, "%s: %s\n", names[i].UTF8String, compileError.localizedDescription.UTF8String ?: "no pipeline");
+                    return 1;
+                }
+            }
+            RedNaviMTLComputePipelineState *producer = pipelines[0], *consumer = pipelines[1];
+            reset();
+            if (compute_grid_cb(q, ^(id<MTLComputeCommandEncoder> e) {
+                [e setComputePipelineState:(id)producer];
+                [e setBuffer:(id)privateIndirect offset:0 atIndex:0];
+                [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                [e setComputePipelineState:(id)consumer];
+                [e setBuffer:(id)out offset:0 atIndex:0];
+                [e dispatchThreadgroupsWithIndirectBuffer:(id)privateIndirect indirectBufferOffset:4 threadsPerThreadgroup:MTLSizeMake(2, 1, 2)];
+            }) != MTLCommandBufferStatusCompleted) { fprintf(stderr, "GPU-produced indirect grid failed\n"); ok = 0; }
+            const uint32_t want[] = {4, 3, 4, 2, 3, 2};
+            if (memcmp(w, want, sizeof(want)) || w[6] != sentinel || w[79] != sentinel) {
+                fprintf(stderr, "indirect grid builtins: got %u,%u,%u threads and %u,%u,%u groups\n", w[0], w[1], w[2], w[3], w[4], w[5]);
+                ok = 0;
+            }
+        }
         // an empty direct grid is a valid no-op
         reset();
         if (compute_grid_cb(q, ^(id<MTLComputeCommandEncoder> e) {
@@ -2495,7 +2681,8 @@ static int compute_grid_main(const char *path, const char *dir) {
             ok = ok && expectGrid("the encoder that completed before the failure", 5, 3);
             for (int i = 0; i < words; i++) if (lw[i] != sentinel) { fprintf(stderr, "the encoder after the failure wrote word %d\n", i); ok = 0; break; }
         }
-        if (ok) puts("compute-grid: non-uniform dispatchThreads 5x3 by 4x2 and dispatchThreadgroups 2x2 by 2x2 exact with guards intact, five invalid dispatches refused without writes, empty grids are no-ops, a request above the device limit refused; encoder execution status of a failure while running: completed, faulted, pending");
+        if (ok) printf("compute-grid: exact direct and indirect grids; GPU-written shared and private counts, grid-size builtins, empty counts, buffer bounds, pipeline limit, and encoder states passed%s\n",
+            hardware ? "" : ", including malformed GPU counts");
         return ok ? 0 : 1;
     }
 }
@@ -2756,8 +2943,10 @@ int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "--depth-blit") && argc != 3) { fprintf(stderr, "usage: %s --depth-blit DIR\n", argv[0]); return 2; }
     if (argc == 3 && !strcmp(argv[1], "--depth-blit")) return depth_blit_main(argv[2]);
     if (argc >= 2 && !strcmp(argv[1], "--depth-pass") && argc != 3) { fprintf(stderr, "usage: %s --depth-pass DIR\n", argv[0]); return 2; }
-    if (argc >= 2 && !strcmp(argv[1], "--compute-grid") && argc != 4) { fprintf(stderr, "usage: %s --compute-grid grid.bc DIR\n", argv[0]); return 2; }
-    if (argc == 4 && !strcmp(argv[1], "--compute-grid")) return compute_grid_main(argv[2], argv[3]);
+    if (argc >= 2 && (!strcmp(argv[1], "--compute-grid") || !strcmp(argv[1], "--compute-grid-radv"))) {
+        if (argc != 4) { fprintf(stderr, "usage: %s %s grid.bc DIR\n", argv[0], argv[1]); return 2; }
+        return compute_grid_main(argv[2], argv[3], !strcmp(argv[1], "--compute-grid-radv"));
+    }
     if (argc >= 2 && !strcmp(argv[1], "--apple-msaa") && argc != 5) { fprintf(stderr, "usage: %s --apple-msaa FILE.metallib SEED.bc DIR\n", argv[0]); return 2; }
     if (argc == 5 && !strcmp(argv[1], "--apple-msaa")) return apple_msaa_main(argv[2], argv[3], argv[4]);
     if (argc >= 2 && !strcmp(argv[1], "--depth-compare") && (argc < 4 || argc > 5 || (argc == 5 && strcmp(argv[4], "function-unreported")))) { fprintf(stderr, "usage: %s --depth-compare compare.bc DIR [function-unreported]\n", argv[0]); return 2; }
@@ -2801,6 +2990,7 @@ int main(int argc, char **argv) {
         test_input_attachment_index();
         assert(rn_air_mix_features(1234, 0) == 1234 && rn_air_mix_features(1234, RN_AIR_VK_ORDERED_COLOR) != 1234);   // old keys stay, ordered mode gets its own
         test_parallel_render_encoder();
+        test_flat_draw_slab_and_retained_resources();
         test_parallel_fences();
         test_queued_drawable_presents();
         puts("Metal callbacks, frame conflicts, event boundaries, 4K IOSurface damage, gate policy, lazy VT bridge, and IOSurface alive probe: PASS");

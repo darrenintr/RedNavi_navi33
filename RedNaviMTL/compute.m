@@ -357,6 +357,8 @@ typedef struct {
     BOOL gpuWriteback;
     BOOL surfaceLockCache;
     BOOL gpuBlits;
+    BOOL gpuSync;
+    BOOL gpuSubmitWait;
     BOOL privateVram;
     BOOL iosurfaceWideFormats;
     BOOL iosurfaceRwImport;
@@ -398,6 +400,10 @@ static const RNEnvFlags *rn_env_flags(void) {
         flags.surfaceLockCache = !v || strcmp(v, "0") != 0;
         v = getenv("RN_MTL_GPU_BLITS");
         flags.gpuBlits = !v || strcmp(v, "0") != 0;
+        v = getenv("RN_MTL_GPU_SYNC");
+        flags.gpuSync = !v || strcmp(v, "0") != 0;
+        v = getenv("RN_MTL_GPU_SUBMIT_WAIT");
+        flags.gpuSubmitWait = flags.gpuSync && (!v || strcmp(v, "0") != 0);
         v = getenv("RN_MTL_PRIVATE_VRAM");
         flags.privateVram = !v || strcmp(v, "0") != 0;
         v = getenv("RN_MTL_IOSURFACE_WIDE_FORMATS");
@@ -870,6 +876,8 @@ static int rn_depth_format_of(MTLPixelFormat pf) {
     RedNaviMTLTexture *parent;                       // a texture view: the texture it is a view of (it shares its image, memory and host copy)
     MTLTextureSwizzleChannels swz;
     atomic_int queued_;                           // command buffers that use this texture (a root, not a view), were committed and have not run yet
+    uint32_t scanoutSkipRemaining;
+    uint32_t scanoutMissStreak;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLTextureDescriptor *)desc;
 - (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLTextureDescriptor *)desc heap:(id<MTLHeap>)owner
@@ -1981,10 +1989,10 @@ typedef struct {
 static const RNComputeTGVariant *rn_compute_variant_for(RedNaviMTLComputePipelineState *p, rn_vk *vk,
     const rn_air_tg *tgs, unsigned ntgs, NSString **outWhy);
 
-static rn_vk_buffer *rn_upload_bytes(rn_vk *vk, NSData *data, NSMutableArray<NSValue *> *temps) {
-    rn_vk_buffer *buffer = rn_vk_upload_acquire(vk, data.length ? data.length : 1);
+static rn_vk_buffer *rn_upload_bytes_raw(rn_vk *vk, const void *bytes, size_t len, NSMutableArray<NSValue *> *temps) {
+    rn_vk_buffer *buffer = rn_vk_upload_acquire(vk, len ? len : 1);
     if (!buffer) return NULL;
-    if (data.length) memcpy(rn_vk_buffer_contents(buffer), data.bytes, data.length);
+    if (len && bytes) memcpy(rn_vk_buffer_contents(buffer), bytes, len);
     else *(uint8_t *)rn_vk_buffer_contents(buffer) = 0;
     [temps addObject:[NSValue valueWithPointer:buffer]];
     return buffer;
@@ -2157,9 +2165,30 @@ static void rn_scanout_finish(io_connect_t connection, struct rn_uc_dcn_lease le
     if (rc != kIOReturnSuccess) rn_log("DCN scanout lease release failed (0x%x)", rc);
 }
 
+static _Atomic uint64_t g_scanoutDims;
+
+static void rn_note_scanout_probe_result(RedNaviMTLTexture *texture, kern_return_t result) {
+    if (result == kIOReturnSuccess) {
+        texture->scanoutMissStreak = 0;
+        texture->scanoutSkipRemaining = 0;
+        atomic_store_explicit(&g_scanoutDims, ((uint64_t)texture->w << 32) | (uint32_t)texture->h, memory_order_relaxed);
+    } else if (result == kIOReturnNotFound || result == kIOReturnBadArgument || result == kIOReturnUnsupported) {
+        if (texture->scanoutMissStreak < UINT32_MAX) texture->scanoutMissStreak++;
+        if (texture->scanoutMissStreak >= 2u) {
+            texture->scanoutSkipRemaining = (result == kIOReturnBadArgument) ? 64u : 32u;
+        }
+    }
+}
+
 static void rn_stage_scanout(rn_vk *vk, io_connect_t connection, RedNaviMTLTexture *texture) {
+    if (texture->scanoutSkipRemaining > 0u) {
+        texture->scanoutSkipRemaining--;
+        return;
+    }
     struct rn_uc_dcn_lease lease = {0};
-    if (rn_scanout_acquire(connection, texture, &lease) != kIOReturnSuccess) return;
+    const kern_return_t result = rn_scanout_acquire(connection, texture, &lease);
+    rn_note_scanout_probe_result(texture, result);
+    if (result != kIOReturnSuccess) return;
     const uint32_t seed = texture->surfSeed;
     const BOOL copied = rn_vk_scanout_copy(vk, texture->img, lease.surface);
     if (!rn_vk_device_quarantined(vk)) rn_scanout_finish(connection, lease, seed, copied);
@@ -2177,9 +2206,15 @@ static unsigned rn_encode_scanout_copies(rn_vk_render_batch *batch, io_connect_t
     const BOOL skip = rn_env_flags()->skipScanoutReadback;
     for (RedNaviMTLTexture *texture in written) {
         if (!texture->surf || !rn_vk_render_batch_writes_image(batch, texture->img)) continue;
+        if (texture->scanoutSkipRemaining > 0u) {
+            texture->scanoutSkipRemaining--;
+            [unobserved addObject:texture];
+            continue;
+        }
         struct rn_uc_dcn_lease lease = {0};
         const kern_return_t result = rn_scanout_acquire(connection, texture, &lease);
-        if (result == kIOReturnNotFound || result == kIOReturnUnsupported) [unobserved addObject:texture];
+        rn_note_scanout_probe_result(texture, result);
+        if (result == kIOReturnNotFound || result == kIOReturnBadArgument || result == kIOReturnUnsupported) [unobserved addObject:texture];
         if (result != kIOReturnSuccess) continue;
         if (!rn_vk_render_batch_scanout(batch, texture->img, lease.surface)) {
             rn_scanout_finish(connection, lease, 0, NO);
@@ -2294,7 +2329,9 @@ static NSString *rn_slot_ranges(unsigned n, const unsigned *kind, const unsigned
 static void rn_note_texel_backing(NSMutableSet *buffers, RedNaviMTLTexture *texture) {
     if (texture && texture->isTexBuffer && texture->srcBuf) [buffers addObject:texture->srcBuf];
 }
-static NSString *rn_bind_args(rn_vk *vk, rn_vk_render_batch *batch, unsigned n, const unsigned *kind, const unsigned *mi, const unsigned *counts, RedNaviMTLBuffer *const *bufs, const uint64_t *offs, NSData *const *bytesAt,
+static NSString *rn_bind_args(rn_vk *vk, rn_vk_render_batch *batch, unsigned n, const unsigned *kind, const unsigned *mi, const unsigned *counts,
+                              uint32_t bufMask, uint32_t bytesMask, uint64_t texMask, uint16_t sampMask,
+                              RedNaviMTLBuffer *const *bufs, const uint64_t *offs, const void *const *bytesPtr, const uint32_t *bytesLen,
                               RedNaviMTLTexture *const *texs, RedNaviMTLSamplerState *const *samps,
                               const BOOL *hasSampLod, const float *sampLodMin, const float *sampLodMax,
                               rn_vk_arg *av, NSMutableArray *temps, rn_vk_buffer *kernelConstants) {
@@ -2315,7 +2352,7 @@ static NSString *rn_bind_args(rn_vk *vk, rn_vk_render_batch *batch, unsigned n, 
             break;
         case RN_VK_BUFFER:
         case RN_VK_UNIFORM_BUFFER:
-            if (m < RN_MTL_MAX_BUFFERS && bufs[m]) {
+            if (m < RN_MTL_MAX_BUFFERS && ((bufMask >> m) & 1u) && bufs[m]) {
                 // Vulkan wants the offset of a storage or uniform buffer to be a multiple of the buffer offset alignment and the buffer to reach beyond it. A binding that cannot be
                 // made is a reason to skip the draw, not to throw the whole frame away.
                 rn_vk_buffer *vb = bufs[m]->b;
@@ -2327,14 +2364,15 @@ static NSString *rn_bind_args(rn_vk *vk, rn_vk_render_batch *batch, unsigned n, 
                 if (offs[m] >= len) return [NSString stringWithFormat:@"the buffer bound at index %u has the offset %lu, which is beyond its %lu bytes", m, (unsigned long)offs[m], (unsigned long)len];
                 av[ai].buffer = vb; av[ai].offset = offs[m]; break;
             }
-            if (m < RN_MTL_MAX_BUFFERS && bytesAt[m]) {
+            if (m < RN_MTL_MAX_BUFFERS && ((bytesMask >> m) & 1u) && bytesPtr && bytesPtr[m]) {
+                const uint32_t blen = bytesLen ? bytesLen[m] : 0;
                 if (batch) {
                     const BOOL isUbo = (kind[i] & 0xff) == RN_VK_UNIFORM_BUFFER;
                     const size_t al = vk ? (size_t)(isUbo ? rn_vk_uniform_offset_alignment(vk) : rn_vk_storage_offset_alignment(vk)) : 16u;
-                    if (!rn_vk_render_batch_upload(batch, bytesAt[m].bytes, bytesAt[m].length, al, &av[ai].buffer, &av[ai].offset))
+                    if (!rn_vk_render_batch_upload(batch, bytesPtr[m], blen, al, &av[ai].buffer, &av[ai].offset))
                         return @"no memory for constant data";
                 } else {
-                    av[ai].buffer = rn_upload_bytes(vk, bytesAt[m], temps);
+                    av[ai].buffer = rn_upload_bytes_raw(vk, bytesPtr[m], blen, temps);
                     if (!av[ai].buffer) return @"no memory for constant data";
                 }
                 break;
@@ -2357,16 +2395,16 @@ static NSString *rn_bind_args(rn_vk *vk, rn_vk_render_batch *batch, unsigned n, 
         }
         case RN_VK_STORAGE_MIP_CHAIN:
             // Every element is a level of the one texture of the array's Metal index, never a neighbouring texture.
-            if (mi[i] < RN_MTL_MAX_TEXTURES && texs[mi[i]] && texs[mi[i]]->img && !texs[mi[i]]->isTexBuffer) { av[ai].image = texs[mi[i]]->img; break; }
+            if (mi[i] < RN_MTL_MAX_TEXTURES && ((texMask >> mi[i]) & 1ull) && texs[mi[i]] && texs[mi[i]]->img && !texs[mi[i]]->isTexBuffer) { av[ai].image = texs[mi[i]]->img; break; }
             return [NSString stringWithFormat:@"the storage texture at index %u for its mip chain is missing", mi[i]];
         case RN_VK_UNIFORM_TEXEL_BUFFER:
         case RN_VK_STORAGE_TEXEL_BUFFER:
-            if (m < RN_MTL_MAX_TEXTURES && texs[m] && texs[m]->isTexBuffer && texs[m]->img) { av[ai].image = texs[m]->img; break; }
+            if (m < RN_MTL_MAX_TEXTURES && ((texMask >> m) & 1ull) && texs[m] && texs[m]->isTexBuffer && texs[m]->img) { av[ai].image = texs[m]->img; break; }
             if ((kind[i] & 0xff) == RN_VK_UNIFORM_TEXEL_BUFFER && (av[ai].image = rn_null_image(4))) break;
             return [NSString stringWithFormat:@"no texture buffer bound at index %u", m];
         case RN_VK_SAMPLED_IMAGE:
         case RN_VK_STORAGE_IMAGE:
-            if (m < RN_MTL_MAX_TEXTURES && texs[m]) {
+            if (m < RN_MTL_MAX_TEXTURES && ((texMask >> m) & 1ull) && texs[m]) {
                 rn_vk_image *dv = m < RN_MTL_SLOTS ? rn_display_vram_peek((__bridge void *)texs[m]) : NULL;
                 av[ai].image = dv ? dv : texs[m]->img;
                 if (rn_env_flags()->expNullF0 && m == 0 && (kind[i] & 0xff) == RN_VK_SAMPLED_IMAGE && texs[m]->w == 256) { static rn_vk_image *z; if (!z) z = rn_vk_image_create(rn_vk_shared(), RN_VK_BGRA8, 256, 256); av[ai].image = z; }
@@ -2377,7 +2415,7 @@ static NSString *rn_bind_args(rn_vk *vk, rn_vk_render_batch *batch, unsigned n, 
             if ((kind[i] & 0xff) == RN_VK_SAMPLED_IMAGE && (av[ai].image = rn_null_image(kind[i] >> 8))) break;
             return [NSString stringWithFormat:@"no texture bound at index %u", m];
         case RN_VK_SAMPLER:
-            if (m < RN_MTL_MAX_SAMPLERS && samps[m]) {
+            if (m < RN_MTL_MAX_SAMPLERS && ((sampMask >> m) & 1u) && samps[m]) {
                 const BOOL lod = hasSampLod && hasSampLod[m];
                 av[ai].sampler = [samps[m] samplerForUse:(kind[i] >> 8) & 3u hasLod:lod lodMin:lod ? sampLodMin[m] : 0.0f lodMax:lod ? sampLodMax[m] : 0.0f];
                 break;
@@ -2426,6 +2464,30 @@ static NSString *rn_bind_args(rn_vk *vk, rn_vk_render_batch *batch, unsigned n, 
 @end
 @implementation RNDispatch
 @end
+
+static NSString *rn_bind_dispatch_args(rn_vk *vk, rn_vk_render_batch *batch, RNDispatch *d, rn_vk_compute *compute,
+                                      unsigned nbind, const unsigned *kind, const unsigned *metalIndex, const unsigned *counts,
+                                      rn_vk_arg av[RN_VK_MAX_BINDINGS], NSMutableArray<NSValue *> *temps) {
+    memset(av, 0, RN_VK_MAX_BINDINGS * sizeof(*av));
+    const void *cBytesPtr[RN_MTL_MAX_BUFFERS];
+    uint32_t cBytesLen[RN_MTL_MAX_BUFFERS];
+    uint32_t cBufMask = 0, cBytesMask = 0;
+    for (unsigned bi = 0; bi < RN_MTL_MAX_BUFFERS; bi++) {
+        if (d->bufs[bi]) cBufMask |= (1u << bi);
+        if (d->bytesAt[bi]) {
+            cBytesMask |= (1u << bi);
+            cBytesPtr[bi] = d->bytesAt[bi].bytes;
+            cBytesLen[bi] = (uint32_t)d->bytesAt[bi].length;
+        } else {
+            cBytesPtr[bi] = NULL;
+            cBytesLen[bi] = 0;
+        }
+    }
+    return rn_bind_args(vk, batch, nbind, kind, metalIndex, counts,
+        cBufMask, cBytesMask, UINT64_MAX, UINT16_MAX,
+        d->bufs, d->offs, cBytesPtr, cBytesLen, d->texs, d->samps,
+        d->hasSampLod, d->sampLodMin, d->sampLodMax, av, temps, rn_vk_compute_constants(compute));
+}
 
 // ---------------------------------------------------------------------------------------------------------------------------------------- render pipelines and passes
 
@@ -2661,41 +2723,96 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
 }
 @end
 
+// Chunked bump-allocator for per-pass inline bytes (setBytes and >1 viewports/scissors).
+typedef struct RNByteSlab {
+    struct RNByteSlab *next;
+    size_t used, cap;
+    uint8_t data[];
+} RNByteSlab;
+
+static inline size_t rn_slab_aligned_off(const RNByteSlab *s, size_t align) {
+    const uintptr_t base = (uintptr_t)s->data;
+    const uintptr_t curAddr = base + s->used;
+    const uintptr_t aligned = (curAddr + align - 1) & ~(uintptr_t)(align - 1);
+    return (size_t)(aligned - base);
+}
+
+static void *rn_slab_alloc(RNByteSlab **head, const void *src, size_t len, size_t align) {
+    if (!align || (align & (align - 1))) align = 16;
+    const size_t n = len ? len : 1;
+    RNByteSlab *cur = *head;
+    size_t off = cur ? rn_slab_aligned_off(cur, align) : 0;
+    if (!cur || off > cur->cap || n > cur->cap - off) {
+        size_t cap = n + align;
+        if (cap < 16384) cap = 16384;
+        RNByteSlab *fresh = malloc(sizeof(*fresh) + cap);
+        if (!fresh) return NULL;
+        fresh->used = 0;
+        fresh->cap = cap;
+        fresh->next = cur;
+        *head = fresh;
+        cur = fresh;
+        off = rn_slab_aligned_off(cur, align);
+    }
+    void *dst = cur->data + off;
+    if (len && src) memcpy(dst, src, len);
+    else if (!len) *(uint8_t *)dst = 0;
+    cur->used = off + n;
+    return dst;
+}
+
+static void rn_slab_free(RNByteSlab *head) {
+    while (head) {
+        RNByteSlab *next = head->next;
+        free(head);
+        head = next;
+    }
+}
+
+static void rn_slab_splice(RNByteSlab **dst, RNByteSlab **src) {
+    RNByteSlab *head = *src;
+    if (!head) return;
+    RNByteSlab *tail = head;
+    while (tail->next) tail = tail->next;
+    tail->next = *dst;
+    *dst = head;
+    *src = NULL;
+}
+
 // One recorded draw: the pipeline and what was bound to each stage at that time.
-@interface RNDraw : NSObject {
-@public
-    RedNaviMTLRenderPipelineState *pso;
+// Resource pointers are non-owning; RNRenderPass->retained holds strong references until dealloc.
+typedef struct RNDraw {
+    __unsafe_unretained RedNaviMTLRenderPipelineState *pso;
     BOOL hasMasks;
     uint32_t bufMask[2], bytesMask[2], vstrideMask;
     uint64_t texMask[2];
     uint16_t sampMask[2];
-    RedNaviMTLBuffer *bufs[2][RN_MTL_MAX_BUFFERS];
+    __unsafe_unretained RedNaviMTLBuffer *bufs[2][RN_MTL_MAX_BUFFERS];
     uint64_t offs[2][RN_MTL_MAX_BUFFERS];
-    NSData *bytesAt[2][RN_MTL_MAX_BUFFERS];
-    RedNaviMTLTexture *texs[2][RN_MTL_MAX_TEXTURES];
-    RedNaviMTLSamplerState *samps[2][RN_MTL_MAX_SAMPLERS];
+    const void *bytesPtr[2][RN_MTL_MAX_BUFFERS];
+    uint32_t bytesLen[2][RN_MTL_MAX_BUFFERS];
+    __unsafe_unretained RedNaviMTLTexture *texs[2][RN_MTL_MAX_TEXTURES];
+    __unsafe_unretained RedNaviMTLSamplerState *samps[2][RN_MTL_MAX_SAMPLERS];
     BOOL hasSampLod[2][RN_MTL_MAX_SAMPLERS];
     float sampLodMin[2][RN_MTL_MAX_SAMPLERS], sampLodMax[2][RN_MTL_MAX_SAMPLERS];
-    BOOL hasVstride[RN_MTL_MAX_BUFFERS];
     uint32_t vstrides[RN_MTL_MAX_BUFFERS];
     BOOL hasViewport, hasScissor, hasBlendColor;
     float blendColor[4];
     double viewport[6];
     uint32_t scissor[4];
     unsigned nviewports;
-    double viewports[RN_VK_MAX_VIEWPORTS][6];
+    double (*extraViewports)[6];
     unsigned nscissors;
-    uint32_t scissors[RN_VK_MAX_VIEWPORTS][4];
+    uint32_t (*extraScissors)[4];
     unsigned prim, vertexStart, vertexCount, instanceCount, baseInstance;
     unsigned cull;                                   // MTLCullMode
     BOOL clockwise;
     BOOL depthClamp, polygonLine, provokingLast;
-    rn_vk_ds ds;                                     // depth stencil state at the time of the draw
-    RedNaviMTLBuffer *indexBuf;                      // indexed draws: vertexCount is the index count
+    __unsafe_unretained RedNaviMTLBuffer *indexBuf;  // indexed draws: vertexCount is the index count
     uint64_t indexOffset;
     BOOL index32;
     int32_t baseVertex;
-    RedNaviMTLBuffer *indirect;
+    __unsafe_unretained RedNaviMTLBuffer *indirect;
     NSUInteger indirectOffset;
     rn_vk_depth_state depth;
     uint32_t stencilRef[2];
@@ -2703,10 +2820,7 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
     float depthBias[3];
     uint32_t visibilityMode;
     uint64_t visibilityOffset;
-}
-@end
-@implementation RNDraw
-@end
+} RNDraw;
 
 // A depth stencil state: the compare functions and stencil operations in Vulkan's numbers (they are Metal's). The stencil reference values are the encoder's, put in when a draw is recorded.
 @interface RedNaviMTLDepthStencilState : NSObject {
@@ -2796,12 +2910,55 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
     uint32_t stencilValue;
     RedNaviMTLBuffer *visibilityBuffer;
     uint32_t attachmentlessW, attachmentlessH, attachmentlessSamples;
-    NSMutableArray<RNDraw *> *draws;
+    RNDraw *draws;
+    uint32_t drawCount, drawCap;
+    RNByteSlab *byteSlabs;
+    NSMutableArray *retained;
+    const void *seenPtrs[64];
+    uint32_t seenCount;
+    const void *lastRetained;
+    CFMutableSetRef retainedSet;
     NSMutableArray *postCounterOps;                  // end-of-pass timestamp samples
 }
 @end
 @implementation RNRenderPass
+- (void)dealloc {
+    free(draws);
+    rn_slab_free(byteSlabs);
+    if (retainedSet) CFRelease(retainedSet);
+}
 @end
+
+static inline void rn_pass_retain(RNRenderPass *pass, id obj) {
+    if (!obj) return;
+    const void *p = (__bridge const void *)obj;
+    if (pass->lastRetained == p) return;
+    for (uint32_t i = 0; i < pass->seenCount; i++) {
+        if (pass->seenPtrs[i] == p) { pass->lastRetained = p; return; }
+    }
+    if (pass->seenCount < 64u) pass->seenPtrs[pass->seenCount++] = p;
+    else {
+        if (!pass->retainedSet) pass->retainedSet = CFSetCreateMutable(kCFAllocatorDefault, 0, NULL);
+        if (pass->retainedSet) {
+            if (CFSetContainsValue(pass->retainedSet, p)) { pass->lastRetained = p; return; }
+            CFSetAddValue(pass->retainedSet, p);
+        }
+    }
+    if (!pass->retained) pass->retained = [[NSMutableArray alloc] initWithCapacity:16];
+    [pass->retained addObject:obj];
+    pass->lastRetained = p;
+}
+
+static inline RNDraw *rn_pass_append_draw(RNRenderPass *pass) {
+    if (pass->drawCount == pass->drawCap) {
+        uint32_t next = pass->drawCap ? pass->drawCap * 2u : 16u;
+        RNDraw *grown = realloc(pass->draws, (size_t)next * sizeof(*grown));
+        if (!grown) return NULL;
+        pass->draws = grown;
+        pass->drawCap = next;
+    }
+    return &pass->draws[pass->drawCount++];
+}
 
 @class RedNaviMTLCommandBuffer;
 
@@ -2954,6 +3111,7 @@ static BOOL rn_wait_event(RNEventState *state, uint64_t value, uint64_t timeoutM
     RNEventState *state;
     BOOL owner;
     BOOL localOnly;
+    BOOL deviceOnly;  // newEvent, distinct from a shared event without a shareable handle
     os_unfair_lock listenerLock;
     NSMutableArray<RNEventListener *> *listeners;
     BOOL crossProcWaiterArmed;
@@ -2969,7 +3127,7 @@ static BOOL rn_wait_event(RNEventState *state, uint64_t value, uint64_t timeoutM
     if (!(self = [super init])) return nil;
     void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (p == MAP_FAILED) return nil;
-    state = p; localOnly = YES; owner = YES; dev = d;
+    state = p; localOnly = YES; deviceOnly = YES; owner = YES; dev = d;
     listenerLock = OS_UNFAIR_LOCK_INIT;
     return self;
 }
@@ -3200,6 +3358,7 @@ static BOOL rn_wait_event(RNEventState *state, uint64_t value, uint64_t timeoutM
 // Each update owns a separate completion ticket. A second update must not
 // satisfy a wait that was encoded for an earlier producer.
 @interface RNFenceTicket : NSObject
+- (BOOL)isSignaled;
 - (void)signal;
 - (BOOL)wait;
 @end
@@ -3208,6 +3367,7 @@ static BOOL rn_wait_event(RNEventState *state, uint64_t value, uint64_t timeoutM
     NSCondition *condition;
     RNEventState completion;
 }
+- (BOOL)isSignaled { return atomic_load_explicit(&completion.value, memory_order_acquire) != 0; }
 - (instancetype)init {
     if ((self = [super init]) && !rn_event_address_wait_enabled()) condition = [NSCondition new];
     return self;
@@ -3503,18 +3663,20 @@ static void rn_describe_records(void *ctx, void *records, FILE *out) {
     for (id rec in recs) {
         if ([rec isKindOfClass:[RNRenderPass class]]) {
             RNRenderPass *rp = rec;
-            fprintf(out, "pass with %u draws\n", (unsigned)rp->draws.count);
+            fprintf(out, "pass with %u draws\n", (unsigned)rp->drawCount);
             for (unsigned i = 0; i < rp->nt; i++) {
                 RedNaviMTLTexture *t = rp->tex[i];
                 if (!t) { fprintf(out, "  target %u: none\n", i); continue; }
                 fprintf(out, "  target %u: %lux%lu format %lu%s\n", i, (unsigned long)t->w, (unsigned long)t->h,
                         (unsigned long)t->pf, t->surf ? " (IOSurface)" : "");
             }
-            for (RNDraw *dw in rp->draws)
+            for (uint32_t di = 0; di < rp->drawCount; di++) {
+                const RNDraw *dw = &rp->draws[di];
                 fprintf(out, "  draw: %s / %s, %u vertices x %u instances\n",
                         dw->pso && dw->pso->names[0] ? [dw->pso->names[0] UTF8String] : "-",
                         dw->pso && dw->pso->names[1] ? [dw->pso->names[1] UTF8String] : "-",
                         dw->vertexCount, dw->instanceCount);
+            }
         } else if ([rec isKindOfClass:[RNBlit class]]) fprintf(out, "blit\n");
         else if ([rec isKindOfClass:[RNDispatch class]]) fprintf(out, "compute dispatch\n");
     }
@@ -3529,7 +3691,8 @@ static void rn_digest_records(id records, char *out, size_t len) {
     for (id rec in records) {
         if (![rec isKindOfClass:[RNRenderPass class]]) continue;
         RNRenderPass *rp = rec;
-        for (RNDraw *dw in rp->draws) {
+        for (uint32_t di = 0; di < rp->drawCount; di++) {
+            const RNDraw *dw = &rp->draws[di];
             const char *v = dw->pso && dw->pso->names[0] ? [dw->pso->names[0] UTF8String] : "-";
             const char *f = dw->pso && dw->pso->names[1] ? [dw->pso->names[1] UTF8String] : "-";
             const size_t vl = strlen(v), fl = strlen(f), sep = used ? 1 : 0;
@@ -3687,6 +3850,17 @@ static uint32_t rn_blit_aspect_of(MTLBlitOption opt) {
     }
 }
 
+static BOOL rn_blit_region_fits_vk(MTLOrigin origin, MTLSize size, NSUInteger level, NSUInteger slice) {
+    return level <= UINT32_MAX && slice <= UINT32_MAX &&
+        origin.x <= UINT32_MAX && origin.y <= UINT32_MAX && origin.z <= UINT32_MAX &&
+        size.width <= UINT32_MAX && size.height <= UINT32_MAX && size.depth <= UINT32_MAX;
+}
+
+static BOOL rn_texture_copy_fits_vk(RNBlit *b) {
+    return rn_blit_region_fits_vk(b->so, b->sz, b->sourceLevel, b->sourceSlice) &&
+        rn_blit_region_fits_vk(b->dorg, b->sz, b->destLevel, b->destSlice);
+}
+
 static int rn_encode_gpu_blit(rn_vk_render_batch *batch, RNBlit *b, NSMutableArray<NSValue *> *uploads, NSString **outErr) {
     if (!batch || !b) { if (outErr) *outErr = @"blit: missing batch or record"; return -1; }
     int rc = 0;
@@ -3696,9 +3870,7 @@ static int rn_encode_gpu_blit(rn_vk_render_batch *batch, RNBlit *b, NSMutableArr
         if (!b->sb || !b->dt) { if (outErr) *outErr = aspectSel == UINT32_MAX ? @"blit: conflicting or unknown blit options" : @"blit: a texture or buffer is missing"; return -1; }
         { NSString *problem = rn_buffer_blit_option_problem(b->dt, aspectSel); if (problem) { if (outErr) *outErr = problem; return -1; } }
         if (!b->sz.width || !b->sz.height || !b->sz.depth) return 1;
-        if (b->destLevel > UINT32_MAX || b->destSlice > UINT32_MAX ||
-            b->dorg.x > UINT32_MAX || b->dorg.y > UINT32_MAX || b->dorg.z > UINT32_MAX ||
-            b->sz.width > UINT32_MAX || b->sz.height > UINT32_MAX || b->sz.depth > UINT32_MAX) {
+        if (!rn_blit_region_fits_vk(b->dorg, b->sz, b->destLevel, b->destSlice)) {
             if (outErr) *outErr = @"blit: invalid texture subresource or region";
             return -1;
         }
@@ -3711,9 +3883,7 @@ static int rn_encode_gpu_blit(rn_vk_render_batch *batch, RNBlit *b, NSMutableArr
         if (!b->st || !b->db) { if (outErr) *outErr = aspectSel == UINT32_MAX ? @"blit: conflicting or unknown blit options" : @"blit: a texture or buffer is missing"; return -1; }
         { NSString *problem = rn_buffer_blit_option_problem(b->st, aspectSel); if (problem) { if (outErr) *outErr = problem; return -1; } }
         if (!b->sz.width || !b->sz.height || !b->sz.depth) return 1;
-        if (b->sourceLevel > UINT32_MAX || b->sourceSlice > UINT32_MAX ||
-            b->so.x > UINT32_MAX || b->so.y > UINT32_MAX || b->so.z > UINT32_MAX ||
-            b->sz.width > UINT32_MAX || b->sz.height > UINT32_MAX || b->sz.depth > UINT32_MAX) {
+        if (!rn_blit_region_fits_vk(b->so, b->sz, b->sourceLevel, b->sourceSlice)) {
             if (outErr) *outErr = @"blit: invalid texture subresource or region";
             return -1;
         }
@@ -3725,10 +3895,7 @@ static int rn_encode_gpu_blit(rn_vk_render_batch *batch, RNBlit *b, NSMutableArr
     case 2:
         if (!b->st || !b->dt) { if (outErr) *outErr = @"blit: a texture is missing"; return -1; }
         if (!b->sz.width || !b->sz.height || !b->sz.depth) return 1;
-        if (b->sourceLevel > UINT32_MAX || b->sourceSlice > UINT32_MAX || b->destLevel > UINT32_MAX || b->destSlice > UINT32_MAX ||
-            b->so.x > UINT32_MAX || b->so.y > UINT32_MAX || b->so.z > UINT32_MAX ||
-            b->dorg.x > UINT32_MAX || b->dorg.y > UINT32_MAX || b->dorg.z > UINT32_MAX ||
-            b->sz.width > UINT32_MAX || b->sz.height > UINT32_MAX || b->sz.depth > UINT32_MAX) {
+        if (!rn_texture_copy_fits_vk(b)) {
             if (outErr) *outErr = @"blit: invalid texture subresource or region";
             return -1;
         }
@@ -4169,12 +4336,12 @@ static uint32_t rn_depth_resolve_mode(MTLMultisampleDepthResolveFilter f);
     uint16_t sampMask[2];
     RedNaviMTLBuffer *bufs[2][RN_MTL_MAX_BUFFERS];
     uint64_t offs[2][RN_MTL_MAX_BUFFERS];
-    NSData *bytesAt[2][RN_MTL_MAX_BUFFERS];
+    const void *bytesPtr[2][RN_MTL_MAX_BUFFERS];
+    uint32_t bytesLen[2][RN_MTL_MAX_BUFFERS];
     RedNaviMTLTexture *texs[2][RN_MTL_MAX_TEXTURES];
     RedNaviMTLSamplerState *samps[2][RN_MTL_MAX_SAMPLERS];
     BOOL hasSampLod[2][RN_MTL_MAX_SAMPLERS];
     float sampLodMin[2][RN_MTL_MAX_SAMPLERS], sampLodMax[2][RN_MTL_MAX_SAMPLERS];
-    BOOL hasVstride[RN_MTL_MAX_BUFFERS];
     uint32_t vstrides[RN_MTL_MAX_BUFFERS];
     BOOL hasViewport, hasScissor, hasBlendColor;
     float blendColor[4];
@@ -4184,7 +4351,6 @@ static uint32_t rn_depth_resolve_mode(MTLMultisampleDepthResolveFilter f);
     double viewports[RN_VK_MAX_VIEWPORTS][6];
     unsigned nscissors;
     uint32_t scissors[RN_VK_MAX_VIEWPORTS][4];
-    RedNaviMTLDepthStencilState *dss;                // the depth stencil state set, if any
     unsigned cullMode;                               // MTLCullMode, default none
     BOOL counterClockwise;                           // MTLWinding, default clockwise
     RedNaviMTLDepthStencilState *depthState;
@@ -4226,13 +4392,41 @@ static uint32_t rn_depth_resolve_mode(MTLMultisampleDepthResolveFilter f);
 - (id<MTLDevice>)device { return cb->dev; }
 - (NSString *)label { return label_; }
 - (void)setLabel:(NSString *)l { label_ = [l copy]; if (info) info->label_ = label_; }
-- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state { pso = (RedNaviMTLRenderPipelineState *)state; }
-- (void)bindBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o index:(NSUInteger)i stage:(int)st { if (rn_env_flags()->logBuffers) rn_log("trace: set%sBuffer %p off %lu idx %lu", st ? "Fragment" : "Vertex", b, (unsigned long)o, (unsigned long)i); if (i < RN_MTL_MAX_BUFFERS) { bufs[st][i] = (RedNaviMTLBuffer *)b; offs[st][i] = o; bytesAt[st][i] = nil; if (b) bufMask[st] |= (1u << i); else bufMask[st] &= ~(1u << i); bytesMask[st] &= ~(1u << i); if (st == 0) { hasVstride[i] = NO; vstrideMask &= ~(1u << i); } } }
-- (void)bindBytes:(const void *)bytes length:(NSUInteger)len index:(NSUInteger)i stage:(int)st { if (i < RN_MTL_MAX_BUFFERS) { bytesAt[st][i] = [NSData dataWithBytes:bytes length:len]; bufs[st][i] = nil; bytesMask[st] |= (1u << i); bufMask[st] &= ~(1u << i); if (st == 0) { hasVstride[i] = NO; vstrideMask &= ~(1u << i); } } }
+- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
+    if (state != pso) {
+        pso = (RedNaviMTLRenderPipelineState *)state;
+        rn_pass_retain(pass, state);
+    }
+}
+- (void)bindBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o index:(NSUInteger)i stage:(int)st {
+    if (rn_env_flags()->logBuffers) rn_log("trace: set%sBuffer %p off %lu idx %lu", st ? "Fragment" : "Vertex", b, (unsigned long)o, (unsigned long)i);
+    if (i < RN_MTL_MAX_BUFFERS) {
+        if (b && b != bufs[st][i]) rn_pass_retain(pass, b);
+        bufs[st][i] = (RedNaviMTLBuffer *)b;
+        offs[st][i] = o;
+        bytesPtr[st][i] = NULL;
+        bytesLen[st][i] = 0;
+        if (b) bufMask[st] |= (1u << i); else bufMask[st] &= ~(1u << i);
+        bytesMask[st] &= ~(1u << i);
+        if (st == 0) vstrideMask &= ~(1u << i);
+    }
+}
+- (void)bindBytes:(const void *)bytes length:(NSUInteger)len index:(NSUInteger)i stage:(int)st {
+    if (i < RN_MTL_MAX_BUFFERS) {
+        void *copy = rn_slab_alloc(&pass->byteSlabs, bytes, len, 16);
+        if (!copy) { [cb fail:@"out of memory for inline bytes"]; return; }
+        bytesPtr[st][i] = copy;
+        bytesLen[st][i] = (uint32_t)len;
+        bufs[st][i] = nil;
+        bytesMask[st] |= (1u << i);
+        bufMask[st] &= ~(1u << i);
+        if (st == 0) vstrideMask &= ~(1u << i);
+    }
+}
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index { [self bindBuffer:buffer offset:offset index:index stage:0]; }
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
     [self bindBuffer:buffer offset:offset index:index stage:0];
-    if (index < RN_MTL_MAX_BUFFERS && stride != MTLAttributeStrideStatic) { hasVstride[index] = YES; vstrides[index] = (uint32_t)stride; vstrideMask |= (1u << index); }
+    if (index < RN_MTL_MAX_BUFFERS && stride != MTLAttributeStrideStatic) { vstrides[index] = (uint32_t)stride; vstrideMask |= (1u << index); }
 }
 - (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained [])buffers offsets:(const NSUInteger [])offsets withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; i++) [self bindBuffer:buffers[i] offset:offsets[i] index:range.location + i stage:0];
@@ -4244,12 +4438,12 @@ static uint32_t rn_depth_resolve_mode(MTLMultisampleDepthResolveFilter f);
 - (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index { if (rn_env_flags()->logBuffers) rn_log("trace: setVertexBufferOffset off %lu idx %lu", (unsigned long)offset, (unsigned long)index); if (index < RN_MTL_MAX_BUFFERS) offs[0][index] = offset; }
 - (void)setVertexBufferOffset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
     [self setVertexBufferOffset:offset atIndex:index];
-    if (index < RN_MTL_MAX_BUFFERS && stride != MTLAttributeStrideStatic) { hasVstride[index] = YES; vstrides[index] = (uint32_t)stride; vstrideMask |= (1u << index); }
+    if (index < RN_MTL_MAX_BUFFERS && stride != MTLAttributeStrideStatic) { vstrides[index] = (uint32_t)stride; vstrideMask |= (1u << index); }
 }
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index { [self bindBytes:bytes length:length index:index stage:0]; }
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
     [self bindBytes:bytes length:length index:index stage:0];
-    if (index < RN_MTL_MAX_BUFFERS && stride != MTLAttributeStrideStatic) { hasVstride[index] = YES; vstrides[index] = (uint32_t)stride; vstrideMask |= (1u << index); }
+    if (index < RN_MTL_MAX_BUFFERS && stride != MTLAttributeStrideStatic) { vstrides[index] = (uint32_t)stride; vstrideMask |= (1u << index); }
 }
 - (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index { [self bindBuffer:buffer offset:offset index:index stage:1]; }
 - (void)setFragmentBuffers:(const id<MTLBuffer> __unsafe_unretained [])buffers offsets:(const NSUInteger [])offsets withRange:(NSRange)range {
@@ -4257,19 +4451,19 @@ static uint32_t rn_depth_resolve_mode(MTLMultisampleDepthResolveFilter f);
 }
 - (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index { if (rn_env_flags()->logBuffers) rn_log("trace: setFragmentBufferOffset off %lu idx %lu", (unsigned long)offset, (unsigned long)index); if (index < RN_MTL_MAX_BUFFERS) offs[1][index] = offset; }
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index { [self bindBytes:bytes length:length index:index stage:1]; }
-- (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { if (i < RN_MTL_MAX_TEXTURES) { texs[0][i] = (RedNaviMTLTexture *)t; if (t) texMask[0] |= (1ull << i); else texMask[0] &= ~(1ull << i); } }
-- (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { if (i < RN_MTL_MAX_TEXTURES) { texs[1][i] = (RedNaviMTLTexture *)t; if (t) texMask[1] |= (1ull << i); else texMask[1] &= ~(1ull << i); } }
+- (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { if (i < RN_MTL_MAX_TEXTURES) { if (t && t != texs[0][i]) rn_pass_retain(pass, t); texs[0][i] = (RedNaviMTLTexture *)t; if (t) texMask[0] |= (1ull << i); else texMask[0] &= ~(1ull << i); } }
+- (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { if (i < RN_MTL_MAX_TEXTURES) { if (t && t != texs[1][i]) rn_pass_retain(pass, t); texs[1][i] = (RedNaviMTLTexture *)t; if (t) texMask[1] |= (1ull << i); else texMask[1] &= ~(1ull << i); } }
 - (void)setVertexTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self setVertexTexture:t[i] atIndex:r.location + i]; }
 - (void)setFragmentTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self setFragmentTexture:t[i] atIndex:r.location + i]; }
-- (void)setVertexSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { if (i < RN_MTL_MAX_SAMPLERS) { samps[0][i] = (RedNaviMTLSamplerState *)s; hasSampLod[0][i] = NO; if (s) sampMask[0] |= (1u << i); else sampMask[0] &= ~(1u << i); } }
-- (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { if (i < RN_MTL_MAX_SAMPLERS) { samps[1][i] = (RedNaviMTLSamplerState *)s; hasSampLod[1][i] = NO; if (s) sampMask[1] |= (1u << i); else sampMask[1] &= ~(1u << i); } }
+- (void)setVertexSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { if (i < RN_MTL_MAX_SAMPLERS) { if (s && s != samps[0][i]) rn_pass_retain(pass, s); samps[0][i] = (RedNaviMTLSamplerState *)s; hasSampLod[0][i] = NO; if (s) sampMask[0] |= (1u << i); else sampMask[0] &= ~(1u << i); } }
+- (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { if (i < RN_MTL_MAX_SAMPLERS) { if (s && s != samps[1][i]) rn_pass_retain(pass, s); samps[1][i] = (RedNaviMTLSamplerState *)s; hasSampLod[1][i] = NO; if (s) sampMask[1] |= (1u << i); else sampMask[1] &= ~(1u << i); } }
 - (void)setVertexSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s withRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self setVertexSamplerState:s[i] atIndex:r.location + i]; }
 - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s withRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self setFragmentSamplerState:s[i] atIndex:r.location + i]; }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)lodMin lodMaxClamp:(float)lodMax atIndex:(NSUInteger)i {
-    if (i < RN_MTL_MAX_SAMPLERS) { samps[0][i] = (RedNaviMTLSamplerState *)s; hasSampLod[0][i] = YES; sampLodMin[0][i] = lodMin; sampLodMax[0][i] = lodMax; if (s) sampMask[0] |= (1u << i); else sampMask[0] &= ~(1u << i); }
+    if (i < RN_MTL_MAX_SAMPLERS) { if (s && s != samps[0][i]) rn_pass_retain(pass, s); samps[0][i] = (RedNaviMTLSamplerState *)s; hasSampLod[0][i] = YES; sampLodMin[0][i] = lodMin; sampLodMax[0][i] = lodMax; if (s) sampMask[0] |= (1u << i); else sampMask[0] &= ~(1u << i); }
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)lodMin lodMaxClamp:(float)lodMax atIndex:(NSUInteger)i {
-    if (i < RN_MTL_MAX_SAMPLERS) { samps[1][i] = (RedNaviMTLSamplerState *)s; hasSampLod[1][i] = YES; sampLodMin[1][i] = lodMin; sampLodMax[1][i] = lodMax; if (s) sampMask[1] |= (1u << i); else sampMask[1] &= ~(1u << i); }
+    if (i < RN_MTL_MAX_SAMPLERS) { if (s && s != samps[1][i]) rn_pass_retain(pass, s); samps[1][i] = (RedNaviMTLSamplerState *)s; hasSampLod[1][i] = YES; sampLodMin[1][i] = lodMin; sampLodMax[1][i] = lodMax; if (s) sampMask[1] |= (1u << i); else sampMask[1] &= ~(1u << i); }
 }
 - (void)setVertexSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s lodMinClamps:(const float [])lodMin lodMaxClamps:(const float [])lodMax withRange:(NSRange)r {
     for (NSUInteger i = 0; i < r.length; i++) [self setVertexSamplerState:s[i] lodMinClamp:lodMin ? lodMin[i] : 0.0f lodMaxClamp:lodMax ? lodMax[i] : 1000.0f atIndex:r.location + i];
@@ -4375,7 +4569,8 @@ static uint32_t rn_depth_resolve_mode(MTLMultisampleDepthResolveFilter f);
 - (void)setStencilFrontReferenceValue:(uint32_t)front backReferenceValue:(uint32_t)back { stencilRef[0] = front; stencilRef[1] = back; }
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)base {
     if (!pso) { rn_log("draw without a render pipeline state"); return; }
-    RNDraw *d = [RNDraw new];
+    RNDraw *d = rn_pass_append_draw(pass);
+    if (!d) { [cb fail:@"out of memory for draw"]; return; }
     d->depth = depthState ? depthState->state : (rn_vk_depth_state){.depth_compare = MTLCompareFunctionAlways};
     memcpy(d->stencilRef, stencilRef, sizeof(stencilRef));
     memcpy(d->depthBias, depthBias, sizeof(depthBias));
@@ -4390,37 +4585,46 @@ static uint32_t rn_depth_resolve_mode(MTLMultisampleDepthResolveFilter f);
     d->vstrideMask = vstrideMask;
     for (int s = 0; s < 2; s++) {
         for (uint32_t m = bufMask[s]; m; m &= m - 1) { const unsigned i = (unsigned)__builtin_ctz(m); d->bufs[s][i] = bufs[s][i]; d->offs[s][i] = offs[s][i]; }
-        for (uint32_t m = bytesMask[s]; m; m &= m - 1) { const unsigned i = (unsigned)__builtin_ctz(m); d->bytesAt[s][i] = bytesAt[s][i]; }
+        for (uint32_t m = bytesMask[s]; m; m &= m - 1) { const unsigned i = (unsigned)__builtin_ctz(m); d->bytesPtr[s][i] = bytesPtr[s][i]; d->bytesLen[s][i] = bytesLen[s][i]; }
         for (uint64_t m = texMask[s]; m; m &= m - 1) { const unsigned i = (unsigned)__builtin_ctzll(m); d->texs[s][i] = texs[s][i]; }
         for (uint16_t m = sampMask[s]; m; m &= m - 1) {
             const unsigned i = (unsigned)__builtin_ctz(m);
             d->samps[s][i] = samps[s][i];
-            if (hasSampLod[s][i]) { d->hasSampLod[s][i] = YES; d->sampLodMin[s][i] = sampLodMin[s][i]; d->sampLodMax[s][i] = sampLodMax[s][i]; }
+            d->hasSampLod[s][i] = hasSampLod[s][i];
+            if (hasSampLod[s][i]) { d->sampLodMin[s][i] = sampLodMin[s][i]; d->sampLodMax[s][i] = sampLodMax[s][i]; }
         }
     }
     if (vstrideMask) {
-        for (uint32_t m = vstrideMask; m; m &= m - 1) { const unsigned i = (unsigned)__builtin_ctz(m); d->hasVstride[i] = YES; d->vstrides[i] = vstrides[i]; }
+        for (uint32_t m = vstrideMask; m; m &= m - 1) { const unsigned i = (unsigned)__builtin_ctz(m); d->vstrides[i] = vstrides[i]; }
     }
     d->hasViewport = hasViewport; if (hasViewport) memcpy(d->viewport, viewport, sizeof(viewport));
     d->hasScissor = hasScissor; if (hasScissor) memcpy(d->scissor, scissor, sizeof(scissor));
     d->nviewports = nviewports;
-    if (nviewports > 1) memcpy(d->viewports, viewports, nviewports * sizeof(viewports[0]));
-    else if (nviewports == 1) memcpy(d->viewports[0], viewports[0], sizeof(viewports[0]));
+    d->extraViewports = (nviewports > 1)
+        ? rn_slab_alloc(&pass->byteSlabs, viewports, (size_t)nviewports * sizeof(viewports[0]), 8)
+        : NULL;
+    if (nviewports > 1 && !d->extraViewports) { pass->drawCount--; [cb fail:@"out of memory for viewports"]; return; }
     d->nscissors = nscissors;
-    if (nscissors > 1) memcpy(d->scissors, scissors, nscissors * sizeof(scissors[0]));
-    else if (nscissors == 1) memcpy(d->scissors[0], scissors[0], sizeof(scissors[0]));
+    d->extraScissors = (nscissors > 1)
+        ? rn_slab_alloc(&pass->byteSlabs, scissors, (size_t)nscissors * sizeof(scissors[0]), 4)
+        : NULL;
+    if (nscissors > 1 && !d->extraScissors) { pass->drawCount--; [cb fail:@"out of memory for scissors"]; return; }
     d->hasBlendColor = hasBlendColor; if (hasBlendColor) memcpy(d->blendColor, blendColor, sizeof(blendColor));
     d->prim = (unsigned)type; d->vertexStart = (unsigned)start; d->vertexCount = (unsigned)count; d->instanceCount = (unsigned)instances; d->baseInstance = (unsigned)base;
     d->cull = cullMode; d->clockwise = !counterClockwise;
     d->depthClamp = depthClamp; d->polygonLine = polygonLine; d->provokingLast = provokingLast;
+    d->indexBuf = nil; d->indexOffset = 0; d->index32 = NO; d->baseVertex = 0;
+    d->indirect = nil; d->indirectOffset = 0;
     d->visibilityMode = visibilityMode; d->visibilityOffset = visibilityOffset;
     drawNo++;
     if (rn_env_flags()->logBuffers) {                                 // what is bound at the draw
         char bl[400] = ""; int o2 = 0;
-        for (int st = 0; st < 2; st++) for (int i = 0; i < RN_MTL_MAX_BUFFERS; i++) { if (d->bufs[st][i] && o2 < 360) o2 += snprintf(bl + o2, sizeof(bl) - o2, " %c%d=%p+%lu", st ? 'f' : 'v', i, d->bufs[st][i], (unsigned long)d->offs[st][i]); else if (d->bytesAt[st][i] && o2 < 360) o2 += snprintf(bl + o2, sizeof(bl) - o2, " %c%d=bytes(%lu)", st ? 'f' : 'v', i, (unsigned long)d->bytesAt[st][i].length); }
+        for (int st = 0; st < 2; st++) for (int i = 0; i < RN_MTL_MAX_BUFFERS; i++) {
+            if (((d->bufMask[st] >> i) & 1u) && d->bufs[st][i] && o2 < 360) o2 += snprintf(bl + o2, sizeof(bl) - o2, " %c%d=%p+%lu", st ? 'f' : 'v', i, d->bufs[st][i], (unsigned long)d->offs[st][i]);
+            else if (((d->bytesMask[st] >> i) & 1u) && d->bytesPtr[st][i] && o2 < 360) o2 += snprintf(bl + o2, sizeof(bl) - o2, " %c%d=bytes(%u)", st ? 'f' : 'v', i, d->bytesLen[st][i]);
+        }
         rn_log("  encode: draw #%u binds:%s", drawNo - 1, bl);
     }
-    if (dss) { d->ds = dss->ds; d->ds.front.ref = stencilRef[0]; d->ds.back.ref = stencilRef[1]; }
     if (rn_env_flags()->logRewrite || (rn_diag && getenv("RN_LOG_BUFFERS"))) {                                 // does anything rewrite the vertex data of the earlier draws while the rest is encoded?
         if (!vertexSnapshots) vertexSnapshots = [NSMutableArray new];
         for (NSMutableDictionary *sn in vertexSnapshots) {
@@ -4437,31 +4641,35 @@ static uint32_t rn_depth_resolve_mode(MTLMultisampleDepthResolveFilter f);
                 sn[@"data"] = [NSData dataWithBytes:bp length:old.length];
             }
         }
-        if (d->bufs[0][1] && d->bufs[0][1]->b && d->offs[0][1] < d->bufs[0][1]->len && rn_vk_buffer_contents(d->bufs[0][1]->b)) {
+        if (((d->bufMask[0] >> 1) & 1u) && d->bufs[0][1] && d->bufs[0][1]->b && d->offs[0][1] < d->bufs[0][1]->len && rn_vk_buffer_contents(d->bufs[0][1]->b)) {
             const NSUInteger snapLen = MIN((NSUInteger)96, d->bufs[0][1]->len - d->offs[0][1]);
             [vertexSnapshots addObject:[@{@"buf": d->bufs[0][1], @"off": @(d->offs[0][1]), @"n": @(drawNo - 1), @"data": [NSData dataWithBytes:(const uint8_t *)rn_vk_buffer_contents(d->bufs[0][1]->b) + d->offs[0][1] length:snapLen]} mutableCopy]];
             while (vertexSnapshots.count > RN_SNAPSHOT_MAX) [vertexSnapshots removeObjectAtIndex:0];
         }
     }
-    if (rn_env_flags()->logBuffers && d->bufs[0][1] && d->bufs[0][1]->b && d->offs[0][1] < d->bufs[0][1]->len && pass->draws.count < RN_LOG_DRAWS_MAX) {  // the same bytes as at run time (the first draws of the pass: the dump of one draw is a line, but there are thousands of draws in a frame)
+    if (rn_env_flags()->logBuffers && ((d->bufMask[0] >> 1) & 1u) && d->bufs[0][1] && d->bufs[0][1]->b && d->offs[0][1] < d->bufs[0][1]->len && pass->drawCount <= RN_LOG_DRAWS_MAX) {  // the same bytes as at run time (the first draws of the pass: the dump of one draw is a line, but there are thousands of draws in a frame)
         drawNo++;
         char bl[400] = ""; int o2 = 0;
-        for (int st = 0; st < 2; st++) for (int i = 0; i < RN_MTL_SLOTS; i++) { if (d->bufs[st][i] && o2 < 360) o2 += snprintf(bl + o2, sizeof(bl) - o2, " %c%d=%p+%lu", st ? 'f' : 'v', i, d->bufs[st][i], (unsigned long)d->offs[st][i]); else if (d->bytesAt[st][i] && o2 < 360) o2 += snprintf(bl + o2, sizeof(bl) - o2, " %c%d=bytes(%lu)", st ? 'f' : 'v', i, (unsigned long)d->bytesAt[st][i].length); }
+        for (int st = 0; st < 2; st++) for (int i = 0; i < RN_MTL_SLOTS; i++) {
+            if (((d->bufMask[st] >> i) & 1u) && d->bufs[st][i] && o2 < 360) o2 += snprintf(bl + o2, sizeof(bl) - o2, " %c%d=%p+%lu", st ? 'f' : 'v', i, d->bufs[st][i], (unsigned long)d->offs[st][i]);
+            else if (((d->bytesMask[st] >> i) & 1u) && d->bytesPtr[st][i] && o2 < 360) o2 += snprintf(bl + o2, sizeof(bl) - o2, " %c%d=bytes(%u)", st ? 'f' : 'v', i, d->bytesLen[st][i]);
+        }
         rn_log("  encode: draw #%u binds:%s", drawNo - 1, bl);
     }
-    if ((rn_diag && getenv("RN_LOG_BUFFERS")) && d->bufs[0][1] && d->bufs[0][1]->b && rn_vk_buffer_contents(d->bufs[0][1]->b)) {                // the same bytes as at run time, to tell whether the arena is rewritten in between
+    if ((rn_diag && getenv("RN_LOG_BUFFERS")) && ((d->bufMask[0] >> 1) & 1u) && d->bufs[0][1] && d->bufs[0][1]->b && rn_vk_buffer_contents(d->bufs[0][1]->b)) {                // the same bytes as at run time, to tell whether the arena is rewritten in between
         const uint8_t *bp = (const uint8_t *)rn_vk_buffer_contents(d->bufs[0][1]->b) + d->offs[0][1];
         const NSUInteger dumpLen = MIN((NSUInteger)32, d->bufs[0][1]->len - d->offs[0][1]);
         char hx[100] = ""; for (NSUInteger j = 0; j < dumpLen; j++) snprintf(hx + 2 * j, 4, "%02x", bp[j]);
-        rn_log("  encode: draw %lu of the pass, v buffer 1 %p offset %lu: %s", (unsigned long)pass->draws.count, d->bufs[0][1], (unsigned long)d->offs[0][1], hx);
+        rn_log("  encode: draw %u of the pass, v buffer 1 %p offset %lu: %s", (unsigned)pass->drawCount, d->bufs[0][1], (unsigned long)d->offs[0][1], hx);
     }
-    [pass->draws addObject:d];
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)count indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)offset
                 instanceCount:(NSUInteger)instances baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)base {
     if (!pso) { rn_log("indexed draw without a render pipeline state"); return; }
     [self drawPrimitives:type vertexStart:0 vertexCount:count instanceCount:instances baseInstance:base];
-    RNDraw *d = pass->draws.lastObject;
+    RNDraw *d = pass->drawCount ? &pass->draws[pass->drawCount - 1] : NULL;
+    if (!d) return;
+    rn_pass_retain(pass, indexBuffer);
     d->indexBuf = (RedNaviMTLBuffer *)indexBuffer; d->indexOffset = offset; d->index32 = indexType == MTLIndexTypeUInt32; d->baseVertex = (int32_t)baseVertex;
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)count indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)offset instanceCount:(NSUInteger)instances {
@@ -4476,7 +4684,9 @@ static uint32_t rn_depth_resolve_mode(MTLMultisampleDepthResolveFilter f);
     if (!pso) return;
     if (![buffer isKindOfClass:[RedNaviMTLBuffer class]]) { [cb fail:@"indirect draw needs a RedNavi buffer"]; return; }
     [self drawPrimitives:type vertexStart:0 vertexCount:0];
-    RNDraw *draw = pass->draws.lastObject;
+    RNDraw *draw = pass->drawCount ? &pass->draws[pass->drawCount - 1] : NULL;
+    if (!draw) return;
+    rn_pass_retain(pass, buffer);
     draw->indirect = (RedNaviMTLBuffer *)buffer;
     draw->indirectOffset = offset;
 }
@@ -4488,7 +4698,9 @@ static uint32_t rn_depth_resolve_mode(MTLMultisampleDepthResolveFilter f);
         return;
     }
     [self drawPrimitives:type indirectBuffer:indirect indirectBufferOffset:offset];
-    RNDraw *draw = pass->draws.lastObject;
+    RNDraw *draw = pass->drawCount ? &pass->draws[pass->drawCount - 1] : NULL;
+    if (!draw) return;
+    rn_pass_retain(pass, indexBuffer);
     draw->indexBuf = (RedNaviMTLBuffer *)indexBuffer;
     draw->indexOffset = indexOffset;
     draw->index32 = indexType == MTLIndexTypeUInt32;
@@ -4557,7 +4769,6 @@ static uint32_t rn_depth_resolve_mode(MTLMultisampleDepthResolveFilter f);
     @synchronized(self) {
         if (ended) return nil;
         RNRenderPass *rp = [RNRenderPass new];
-        rp->draws = [NSMutableArray new];
         RedNaviMTLRenderCommandEncoder *child = [[RedNaviMTLRenderCommandEncoder alloc] initWithCommandBuffer:[master commandBuffer] pass:rp];
         child->parallelChild = YES;
         child->parallelWaits = [NSMutableArray new];
@@ -4588,10 +4799,28 @@ static uint32_t rn_depth_resolve_mode(MTLMultisampleDepthResolveFilter f);
         } else {
             RNRenderPass *mp = [master renderPass];
             NSMutableArray *postOps = [NSMutableArray new];
+            uint32_t totalExtraDraws = 0;
+            for (RedNaviMTLRenderCommandEncoder *child in children) totalExtraDraws += [child renderPass]->drawCount;
+            if (totalExtraDraws && mp->drawCount + totalExtraDraws > mp->drawCap) {
+                uint32_t next = mp->drawCap ? mp->drawCap : 16u;
+                while (next < mp->drawCount + totalExtraDraws) next *= 2u;
+                RNDraw *grown = realloc(mp->draws, (size_t)next * sizeof(*grown));
+                if (!grown) { [cb fail:@"out of memory merging parallel draws"]; return; }
+                mp->draws = grown;
+                mp->drawCap = next;
+            }
             for (RedNaviMTLRenderCommandEncoder *child in children) {
                 [cb->records addObjectsFromArray:child->parallelWaits];
                 RNRenderPass *cp = [child renderPass];
-                [mp->draws addObjectsFromArray:cp->draws];
+                if (cp->drawCount) {
+                    memcpy(mp->draws + mp->drawCount, cp->draws, (size_t)cp->drawCount * sizeof(*mp->draws));
+                    mp->drawCount += cp->drawCount;
+                }
+                rn_slab_splice(&mp->byteSlabs, &cp->byteSlabs);
+                if (cp->retained.count) {
+                    if (!mp->retained) mp->retained = [[NSMutableArray alloc] initWithCapacity:cp->retained.count];
+                    [mp->retained addObjectsFromArray:cp->retained];
+                }
                 if (cp->postCounterOps) [postOps addObjectsFromArray:cp->postCounterOps];
             }
             if (postOps.count) {
@@ -4813,7 +5042,7 @@ static void rn_passdump(RNRenderPass *rp, rn_vk_image *img, NSUInteger nd) {
     }
     if (ok && t->surf && (pf == MTLPixelFormatBGRA8Unorm || pf == MTLPixelFormatBGRA8Unorm_sRGB)) rn_cmpdump(t->surf, t->w, t->h, px, g_pd_seq);
     free(px);
-    RNDraw *d0 = nd ? rp->draws[0] : nil, *d1 = nd ? rp->draws[nd - 1] : nil;
+    RNDraw *d0 = nd ? &rp->draws[0] : NULL, *d1 = nd ? &rp->draws[nd - 1] : NULL;
     char ipath[96]; snprintf(ipath, sizeof(ipath), "%s/index.txt", g_pd_dir);
     FILE *f = fopen(ipath, "a");
     if (f) {
@@ -4829,13 +5058,14 @@ static void rn_passdump(RNRenderPass *rp, rn_vk_image *img, NSUInteger nd) {
         FILE *df = fopen(dpath, "w");
         if (df) {
             for (NSUInteger k = 0; k < nd; k++) {
-                RNDraw *d = rp->draws[k];
+                RNDraw *d = &rp->draws[k];
                 int x0 = 0, y0 = 0, x1 = (int)t->w, y1 = (int)t->h;
                 if (d->hasViewport) { x0 = (int)d->viewport[0]; y0 = (int)d->viewport[1]; x1 = (int)(d->viewport[0] + d->viewport[2]); y1 = (int)(d->viewport[1] + d->viewport[3]); }
                 if (d->hasScissor) { int a = (int)d->scissor[0], b = (int)d->scissor[1], c = a + (int)d->scissor[2], e = b + (int)d->scissor[3]; if (a > x0) x0 = a; if (b > y0) y0 = b; if (c < x1) x1 = c; if (e < y1) y1 = e; }
                 fprintf(df, "%3lu %s + %s [%s ; %s] rect (%d,%d)-(%d,%d) blend %d %u verts x %u inst:", (unsigned long)k, d->pso && d->pso->names[0] ? d->pso->names[0].UTF8String : "-", d->pso && d->pso->names[1] ? d->pso->names[1].UTF8String : "-", d->pso && d->pso->variant[0] ? d->pso->variant[0].UTF8String : "-", d->pso && d->pso->variant[1] ? d->pso->variant[1].UTF8String : "-",
                         x0, y0, x1, y1, d->pso ? d->pso->blend[0].enabled : 0, (unsigned)d->vertexCount, (unsigned)d->instanceCount);
                 for (int st = 0; st < 2; st++) for (int i = 0; i < RN_MTL_SLOTS; i++) {
+                    if (!((d->texMask[st] >> i) & 1ull)) continue;
                     RedNaviMTLTexture *tx = d->texs[st][i];
                     if (tx) fprintf(df, " %c%d=%lux%lu/pf%lu/surf%u%s", st ? 'f' : 'v', i, (unsigned long)tx->w, (unsigned long)tx->h, (unsigned long)tx->pf, tx->surf ? (unsigned)IOSurfaceGetID(tx->surf) : 0u, tx->img && rn_vk_image_is_host(tx->img) ? "H" : "");
                 }
@@ -4848,12 +5078,12 @@ static void rn_passdump(RNRenderPass *rp, rn_vk_image *img, NSUInteger nd) {
                     FILE *bf = fopen(bpath, "w");
                     if (bf) {
                         uint32_t nb = 0, hdr[12] = {0x31444e52u, (uint32_t)d->vertexCount, (uint32_t)d->instanceCount, (uint32_t)(d->pso->blend[0].enabled), (uint32_t)x0, (uint32_t)y0, (uint32_t)x1, (uint32_t)y1, (uint32_t)t->w, (uint32_t)t->h, 0, 0};
-                        for (int st = 0; st < 2; st++) for (int i = 0; i < RN_MTL_SLOTS; i++) if (d->bufs[st][i] || d->bytesAt[st][i]) nb++;
+                        for (int st = 0; st < 2; st++) for (int i = 0; i < RN_MTL_SLOTS; i++) if ((((d->bufMask[st] >> i) & 1u) && d->bufs[st][i]) || (((d->bytesMask[st] >> i) & 1u) && d->bytesPtr[st][i])) nb++;
                         hdr[10] = nb; fwrite(hdr, 4, 12, bf);
                         for (int st = 0; st < 2; st++) for (int i = 0; i < RN_MTL_SLOTS; i++) {
                             const uint8_t *bp = NULL; NSUInteger len = 0;
-                            if (d->bufs[st][i]) { const uint8_t *raw = rn_vk_buffer_contents(d->bufs[st][i]->b); if (raw) { bp = raw + d->offs[st][i]; len = d->bufs[st][i]->len - d->offs[st][i]; } }
-                            else if (d->bytesAt[st][i]) { bp = d->bytesAt[st][i].bytes; len = d->bytesAt[st][i].length; }
+                            if (((d->bufMask[st] >> i) & 1u) && d->bufs[st][i]) { const uint8_t *raw = rn_vk_buffer_contents(d->bufs[st][i]->b); if (raw) { bp = raw + d->offs[st][i]; len = d->bufs[st][i]->len - d->offs[st][i]; } }
+                            else if (((d->bytesMask[st] >> i) & 1u) && d->bytesPtr[st][i]) { bp = d->bytesPtr[st][i]; len = d->bytesLen[st][i]; }
                             if (!bp) continue;
                             if (len > 32768) len = 32768;
                             uint32_t h3[3] = {(uint32_t)st, (uint32_t)i, (uint32_t)len}; fwrite(h3, 4, 3, bf); fwrite(bp, 1, len, bf);
@@ -4890,6 +5120,7 @@ static void rn_passdump(RNRenderPass *rp, rn_vk_image *img, NSUInteger nd) {
                     // the textures the draw binds, as raw bytes (at most 1 MB each): <n>_d<k>_t<stage><index>_<w>x<h>_pf<format>.raw is the host copy the card is given (w * h * texel bytes) and, for a texture over an
                     // IOSurface, ..._surf.raw is the surface's own bytes (rows are the surface's pitch apart: the pitch is in the name). Compare the two to see whether the upload changed anything.
                     for (int st = 0; st < 2; st++) for (int i = 0; i < RN_MTL_SLOTS; i++) {
+                        if (!((d->texMask[st] >> i) & 1ull)) continue;
                         RedNaviMTLTexture *tx = d->texs[st][i];
                         if (!tx || !tx->img || tx->d > 1 || !shadowDraw) continue;   // the shadow draws only
                         const size_t nbt = (size_t)tx->w * tx->h * tx->texel;
@@ -4909,10 +5140,10 @@ static void rn_passdump(RNRenderPass *rp, rn_vk_image *img, NSUInteger nd) {
                     // the first six draws are dumped in full (the six vertices of a quad with their stride), the others as 16 floats
                     for (int st = 0; st < 2; st++) for (int i = 0; i < RN_MTL_SLOTS; i++) {
                         const uint8_t *bp = NULL; NSUInteger len = 0;
-                        if (d->bufs[st][i]) { const uint8_t *raw = rn_vk_buffer_contents(d->bufs[st][i]->b); if (raw) { bp = raw + d->offs[st][i]; len = d->bufs[st][i]->len - d->offs[st][i]; } }
-                        else if (d->bytesAt[st][i]) { bp = d->bytesAt[st][i].bytes; len = d->bytesAt[st][i].length; }
+                        if (((d->bufMask[st] >> i) & 1u) && d->bufs[st][i]) { const uint8_t *raw = rn_vk_buffer_contents(d->bufs[st][i]->b); if (raw) { bp = raw + d->offs[st][i]; len = d->bufs[st][i]->len - d->offs[st][i]; } }
+                        else if (((d->bytesMask[st] >> i) & 1u) && d->bytesPtr[st][i]) { bp = d->bytesPtr[st][i]; len = d->bytesLen[st][i]; }
                         if (!bp) continue;
-                        fprintf(df, "      %c%d %s %lu bytes:", st ? 'f' : 'v', i, d->bufs[st][i] ? "buffer" : "bytes", (unsigned long)len);
+                        fprintf(df, "      %c%d %s %lu bytes:", st ? 'f' : 'v', i, ((d->bufMask[st] >> i) & 1u) && d->bufs[st][i] ? "buffer" : "bytes", (unsigned long)len);
                         for (NSUInteger j = 0; j < (k < 6 ? 96 : 16) && (j + 1) * 4 <= len; j++) { float fv; memcpy(&fv, bp + 4 * j, 4); fprintf(df, " %g", fv); }
                         fputc('\n', df);
                     }
@@ -4926,8 +5157,9 @@ static void rn_passdump(RNRenderPass *rp, rn_vk_image *img, NSUInteger nd) {
         char vpath[112]; snprintf(vpath, sizeof(vpath), "%s/verify.txt", g_pd_dir);
         FILE *vf = fopen(vpath, "a");
         for (NSUInteger k = 0; k < nd && vf; k++) {
-            RNDraw *d = rp->draws[k];
+            RNDraw *d = &rp->draws[k];
             for (int st = 0; st < 2; st++) for (int i = 0; i < RN_MTL_SLOTS; i++) {
+                if (!((d->texMask[st] >> i) & 1ull)) continue;
                 RedNaviMTLTexture *tx = d->texs[st][i];
                 if (!tx || !tx->img || tx == t) continue;
                 BOOL dup = NO; for (unsigned q = 0; q < ns; q++) if (seen[q] == tx) dup = YES;
@@ -5122,16 +5354,22 @@ static void rn_compile_async(BOOL heavy, void (^work)(void)) {
     });
 }
 
-// Pure render frames may overlap only while their host/GPU storage is
-// disjoint. Mixed work drains the frame ring before accessing resources.
+// Frames may overlap while their storage is disjoint or a GPU dependency
+// orders their accesses. Work that needs a host fallback drains the frame ring.
 @interface RNFrameResources : NSObject {
 @public
     NSMutableSet *reads, *writes, *heaps;
     NSMutableSet<RedNaviMTLTexture *> *surfaceReads;
     NSMutableSet *stagingUploads;
-    NSMutableArray<RNEventOp *> *leadingWaits;
-    NSMutableArray<RNEventOp *> *trailingSignals;
+    NSMutableArray *leadingWaits;
+    NSMutableArray *trailingSignals;
     NSUInteger firstWorkIndex, lastWorkIndex;
+    BOOL hasRenderPass, hasTexture, hasCompute, hasFence, deviceDependency, deviceSignal, gpuDependencySafe;
+    id<MTLDevice> dependencyDevice;
+    BOOL gpuSubmitted;  // Protected by frameCondition.
+    NSMutableSet<RNFrameResources *> *gpuPredecessors;
+    unsigned gpuEventWaits, gpuFenceWaits;
+    atomic_bool gpuFailed;
 }
 @end
 
@@ -5177,9 +5415,36 @@ static BOOL rn_async_frames_enabled(void) {
     return enabled;
 }
 
+static BOOL rn_gpu_dependency_resources(RNFrameResources *frame) {
+    if (frame->heaps.count) return NO;
+    for (NSSet *accesses in @[frame->reads, frame->writes]) {
+        for (id resource in accesses) {
+            if ([resource isKindOfClass:[RedNaviMTLBuffer class]]) {
+                RedNaviMTLBuffer *buffer = resource;
+                if (!buffer->b || buffer->userPtr) return NO;
+            } else if ([resource isKindOfClass:[RedNaviMTLTexture class]]) {
+                RedNaviMTLTexture *texture = resource;
+                if (texture->storageMode_ != MTLStorageModePrivate || texture->surf || texture->displayScan ||
+                    !rn_vk_image_is_device_only(texture->img)) return NO;
+            } else {
+                return NO;
+            }
+        }
+    }
+    return YES;
+}
+
 static BOOL rn_frame_available(RNFrameResources *frame) {
     if (synchronousUsers || synchronousWaiters || pendingFrames.count >= RN_VK_FRAME_SLOTS) return NO;
     for (RNFrameResources *pending in pendingFrames) {
+        if ([frame->gpuPredecessors containsObject:pending]) {
+            // A host access may have allocated staging before we reserved
+            // this frame. Wait for retirement if either batch now
+            // has a host-side dependency.
+            if ((frame->hasTexture && !rn_gpu_dependency_resources(frame)) ||
+                (pending->hasTexture && !rn_gpu_dependency_resources(pending))) return NO;
+            continue;
+        }
         if ([pending->writes intersectsSet:frame->writes] || [pending->writes intersectsSet:frame->reads] ||
             [pending->reads intersectsSet:frame->writes] || [pending->stagingUploads intersectsSet:frame->reads] ||
             [pending->surfaceReads intersectsSet:frame->surfaceReads]) return NO;
@@ -5240,6 +5505,7 @@ static BOOL rn_reserve_texture(RNFrameResources *frame, RedNaviMTLTexture *t, BO
     if (!t) return YES;
     while (t->parent) t = t->parent;
     if (t->srcBuf || t->srcRaw) return NO;
+    frame->hasTexture = YES;
     NSMutableSet *accesses = write ? frame->writes : frame->reads;
     if (t->surf) {
         [accesses addObject:@(IOSurfaceGetID(t->surf))];
@@ -5259,37 +5525,81 @@ static BOOL rn_reserve_buffer(RNFrameResources *frame, RedNaviMTLBuffer *b, BOOL
     return YES;
 }
 
+static BOOL rn_reserve_direct_dispatch(RNFrameResources *frame, RNDispatch *dispatch) {
+    RedNaviMTLComputePipelineState *pipeline = dispatch->pso;
+    if (!pipeline || dispatch->indirect || pipeline->tgMask || !rn_vk_compute_uses_buffers_only(pipeline->c)) return NO;
+    // The host synchronization scan also sees bindings left on the encoder
+    // that the current pipeline does not consume.
+    for (unsigned i = 0; i < RN_MTL_MAX_TEXTURES; i++)
+        if (dispatch->texs[i]) return NO;
+    for (unsigned i = 0; i < RN_MTL_MAX_BUFFERS; i++) {
+        RedNaviMTLBuffer *buffer = dispatch->bufs[i];
+        if (buffer && (buffer->userPtr || buffer->heapOwner)) return NO;
+    }
+    for (unsigned i = 0; i < pipeline->nbind; i++) {
+        const unsigned kind = pipeline->kind[i] & 0xff;
+        if (kind == RN_MTL_KERNEL_CONSTANTS) continue;
+        if (kind != RN_VK_BUFFER && kind != RN_VK_UNIFORM_BUFFER) return NO;
+        const unsigned start = pipeline->metalIndex[i], count = MAX(pipeline->count[i], 1u);
+        if (start >= RN_MTL_MAX_BUFFERS || count > RN_MTL_MAX_BUFFERS - start) return NO;
+        for (unsigned slot = start; slot < start + count; slot++) {
+            RedNaviMTLBuffer *buffer = dispatch->bufs[slot];
+            if (!buffer || !buffer->b) return NO;
+            // Storage descriptors can write even when a shader override
+            // differs from the translated Metal reflection.
+            if (!rn_reserve_buffer(frame, buffer, kind == RN_VK_BUFFER)) return NO;
+        }
+    }
+    return YES;
+}
+
 static RNFrameResources *rn_frame_resources(NSArray *records) {
     const RNEnvFlags *env = rn_env_flags();
     if (frameOverlapDisabled || !records.count || env->dumpPasses || env->disableRenderBatch) return nil;
     const BOOL shaderOverrides = getenv("RN_SPV_OVERRIDE_DIR") != NULL;
     RNFrameResources *frame = [RNFrameResources new];
     BOOL seenWork = NO, seenTrailingSignal = NO;
-    unsigned passCount = 0;
+    unsigned passCount = 0, dispatchCount = 0;
+    BOOL seenBlit = NO;
     NSUInteger firstWork = NSNotFound, lastWork = NSNotFound;
     for (NSUInteger idx = 0; idx < records.count; idx++) {
         id record = records[idx];
-        if ([record isKindOfClass:[RNEventOp class]]) {
-            RNEventOp *op = record;
-            if (![op->event isKindOfClass:[RedNaviMTLSharedEvent class]]) return nil;
-            if (op->wait) {
-                // Only leading event waits (before any GPU work) can run before entering the async frame.
+        const BOOL eventOp = [record isKindOfClass:[RNEventOp class]];
+        if (eventOp || [record isKindOfClass:[RNFenceOp class]]) {
+            BOOL wait, deviceOnly;
+            if (eventOp) {
+                RNEventOp *op = record;
+                if (![op->event isKindOfClass:[RedNaviMTLSharedEvent class]]) return nil;
+                wait = op->wait;
+                deviceOnly = op->event->deviceOnly;
+            } else {
+                RNFenceOp *op = record;
+                if (!env->gpuSync || !op->ticket) return nil;
+                frame->hasFence = YES;
+                wait = op->wait;
+                deviceOnly = YES;
+            }
+            frame->deviceDependency |= deviceOnly;
+            if (wait) {
+                // Check leading waits before reserving a frame slot.
                 if (seenWork || seenTrailingSignal) return nil;
                 if (!frame->leadingWaits) frame->leadingWaits = [NSMutableArray new];
-                [frame->leadingWaits addObject:op];
+                [frame->leadingWaits addObject:record];
                 continue;
             }
             // Only trailing event signals (after all GPU work, e.g. Dawn/Graphite frame fence) overlap cleanly.
             if (!seenWork) return nil;
             seenTrailingSignal = YES;
+            frame->deviceSignal |= deviceOnly;
             if (!frame->trailingSignals) frame->trailingSignals = [NSMutableArray new];
-            [frame->trailingSignals addObject:op];
+            [frame->trailingSignals addObject:record];
             continue;
         }
         if (seenTrailingSignal) return nil;
         if ([record isKindOfClass:[RNCounterOp class]]) return nil;
         if ([record isKindOfClass:[RNBlit class]]) {
             RNBlit *bl = record;
+            seenBlit = YES;
             if (!rn_blit_can_run_on_gpu(bl) || rn_blit_is_overlapping(bl)) return nil;
             if (!rn_reserve_buffer(frame, bl->sb, NO) || !rn_reserve_buffer(frame, bl->db, YES) ||
                 !rn_reserve_texture(frame, bl->st, NO) || !rn_reserve_texture(frame, bl->dt, YES)) return nil;
@@ -5297,7 +5607,14 @@ static RNFrameResources *rn_frame_resources(NSArray *records) {
             lastWork = idx;
             continue;
         }
+        if ([record isKindOfClass:[RNDispatch class]]) {
+            if (++dispatchCount > RN_VK_RENDER_BATCH_LIMIT || !rn_reserve_direct_dispatch(frame, record)) return nil;
+            if (!seenWork) { seenWork = YES; firstWork = idx; }
+            lastWork = idx;
+            continue;
+        }
         if (![record isKindOfClass:[RNRenderPass class]]) return nil;
+        frame->hasRenderPass = YES;
         if (++passCount > RN_VK_RENDER_BATCH_LIMIT) return nil;
         RNRenderPass *pass = record;
         if (pass->splitDepthTex || pass->splitStencilTex) return nil;
@@ -5306,7 +5623,8 @@ static RNFrameResources *rn_frame_resources(NSArray *records) {
             !rn_reserve_buffer(frame, pass->visibilityBuffer, YES)) return nil;
         for (unsigned i = 0; i < pass->nt; i++)
             if (!rn_reserve_texture(frame, pass->tex[i], YES) || !rn_reserve_texture(frame, pass->resolve[i], YES)) return nil;
-        for (RNDraw *draw in pass->draws) {
+        for (uint32_t di = 0; di < pass->drawCount; di++) {
+            const RNDraw *draw = &pass->draws[di];
             if (!rn_reserve_buffer(frame, draw->indexBuf, NO) || !rn_reserve_buffer(frame, draw->indirect, NO)) return nil;
             RedNaviMTLRenderPipelineState *pipeline = draw->pso;
             for (unsigned stage = 0; stage < 2; stage++) {
@@ -5324,11 +5642,15 @@ static RNFrameResources *rn_frame_resources(NSArray *records) {
                 if (!pipeline) continue;
                 for (unsigned i = 0; i < pipeline->n[stage]; i++) {
                     const unsigned index = pipeline->mi[stage][i], kind = pipeline->kind[stage][i] & 0xff, cnt = pipeline->count[stage][i];
-                    for (unsigned e = 0; e < (cnt ? cnt : 1); e++) {
-                        if (kind == RN_VK_STORAGE_IMAGE && index + e < RN_MTL_MAX_TEXTURES &&
-                            !rn_reserve_texture(frame, draw->texs[stage][index + e], YES)) return nil;
-                        if (kind == RN_VK_BUFFER && index + e < RN_MTL_MAX_BUFFERS && (pipeline->binds[stage][i].writable || shaderOverrides) &&
-                            !rn_reserve_buffer(frame, draw->bufs[stage][index + e], YES)) return nil;
+                    const unsigned span = kind == RN_VK_STORAGE_MIP_CHAIN ? 1 : MAX(1u, cnt);
+                    for (unsigned e = 0; e < span; e++) {
+                        const unsigned slot = index + e;
+                        if ((kind == RN_VK_STORAGE_IMAGE || kind == RN_VK_STORAGE_MIP_CHAIN) &&
+                            slot < RN_MTL_MAX_TEXTURES && (!draw->hasMasks || ((draw->texMask[stage] >> slot) & 1ull)) &&
+                            !rn_reserve_texture(frame, draw->texs[stage][slot], YES)) return nil;
+                        if (kind == RN_VK_BUFFER && slot < RN_MTL_MAX_BUFFERS && (pipeline->binds[stage][i].writable || shaderOverrides) &&
+                            (!draw->hasMasks || ((draw->bufMask[stage] >> slot) & 1u)) &&
+                            !rn_reserve_buffer(frame, draw->bufs[stage][slot], YES)) return nil;
                     }
                 }
             }
@@ -5337,6 +5659,9 @@ static RNFrameResources *rn_frame_resources(NSArray *records) {
         lastWork = idx;
     }
     if (!seenWork) return nil;
+    if (dispatchCount && (!env->gpuSync || passCount || seenBlit ||
+        !(frame->leadingWaits.count || frame->trailingSignals.count))) return nil;
+    frame->hasCompute = dispatchCount != 0;
     frame->firstWorkIndex = firstWork;
     frame->lastWorkIndex = lastWork;
     return frame;
@@ -5344,6 +5669,21 @@ static RNFrameResources *rn_frame_resources(NSArray *records) {
 
 static void rn_command_accepted(void *context) {
     [(__bridge RedNaviMTLCommandBuffer *)context publishScheduled];
+}
+
+typedef struct {
+    void *command, *frame;
+} RNFrameSubmission;
+
+static void rn_frame_accepted(void *context) {
+    RNFrameSubmission *submission = context;
+    RNFrameResources *frame = (__bridge RNFrameResources *)submission->frame;
+    if (frame->gpuDependencySafe && rn_env_flags()->gpuSubmitWait && frame->deviceSignal) {
+        [frameCondition lock];
+        frame->gpuSubmitted = YES;
+        [frameCondition unlock];
+    }
+    rn_command_accepted(submission->command);
 }
 
 static void rn_call_command_handlers(NSArray *handlers, id<MTLCommandBuffer> command) {
@@ -5354,6 +5694,173 @@ static void rn_call_command_handlers(NSArray *handlers, id<MTLCommandBuffer> com
 
 static BOOL rn_sync_record(id record) {
     return [record isKindOfClass:[RNEventOp class]] || [record isKindOfClass:[RNFenceOp class]];
+}
+
+static RNFenceOp *rn_fence_update(id record) {
+    if (![record isKindOfClass:[RNFenceOp class]]) return nil;
+    RNFenceOp *op = record;
+    return !op->wait && op->ticket ? op : nil;
+}
+
+static BOOL rn_gpu_dependency_matches(id signal, id wait, id<MTLDevice> device) {
+    if ([signal isKindOfClass:[RNEventOp class]] && [wait isKindOfClass:[RNEventOp class]]) {
+        RNEventOp *s = signal, *w = wait;
+        return !s->wait && w->wait && s->event == w->event && s->value >= w->value &&
+            [s->event isKindOfClass:[RedNaviMTLSharedEvent class]] &&
+            s->event->deviceOnly && s->event->dev == device;
+    }
+    RNFenceOp *s = rn_fence_update(signal);
+    if (!s || ![wait isKindOfClass:[RNFenceOp class]]) return NO;
+    RNFenceOp *w = wait;
+    return w->wait && w->ticket == s->ticket;
+}
+
+static BOOL rn_gpu_dependency_buffer_blit(RNBlit *blit) {
+    if ((blit->kind != 3 && blit->kind != 4) || !rn_blit_can_run_on_gpu(blit) ||
+        !blit->size || ((blit->doff | blit->size) & 3) || blit->db->userPtr || blit->db->heapOwner) return NO;
+    const size_t destLength = rn_vk_buffer_length(blit->db->b);
+    if (blit->doff > destLength || blit->size > destLength - blit->doff) return NO;
+    if (blit->kind == 4) return YES;
+    if (blit->sb->userPtr || blit->sb->heapOwner || (blit->soff & 3)) return NO;
+    const size_t sourceLength = rn_vk_buffer_length(blit->sb->b);
+    return blit->soff <= sourceLength && blit->size <= sourceLength - blit->soff && !rn_blit_is_overlapping(blit);
+}
+
+static BOOL rn_gpu_dependency_color_texture(RedNaviMTLTexture *texture) {
+    return !texture->parent && texture->ttype == MTLTextureType2D && texture->samples == 1 &&
+        !rn_pf_is_depth_stencil(texture->pf);
+}
+
+static BOOL rn_gpu_dependency_buffer_texture_blit(RNBlit *blit) {
+    if (!rn_blit_can_run_on_gpu(blit) || blit->blitOptions != MTLBlitOptionNone) return NO;
+    const BOOL upload = blit->kind == 0;
+    RedNaviMTLTexture *texture = upload ? blit->dt : blit->st;
+    // This path uses the color layout directly, without block or plane repacking.
+    if (!rn_gpu_dependency_color_texture(texture) || texture->blockDim != 1) return NO;
+    const MTLOrigin origin = upload ? blit->dorg : blit->so;
+    const MTLSize size = blit->sz;
+    const NSUInteger level = upload ? blit->destLevel : blit->sourceLevel;
+    const NSUInteger slice = upload ? blit->destSlice : blit->sourceSlice;
+    if (!rn_blit_region_fits_vk(origin, size, level, slice)) return NO;
+    RedNaviMTLBuffer *buffer = upload ? blit->sb : blit->db;
+    return rn_vk_buffer_image_copy_can_encode(texture->img, (uint32_t)level, (uint32_t)slice,
+        (uint32_t)origin.x, (uint32_t)origin.y, (uint32_t)origin.z,
+        (uint32_t)size.width, (uint32_t)size.height, (uint32_t)size.depth,
+        buffer->b, upload ? blit->soff : blit->doff, upload ? blit->sbpr : blit->dbpr,
+        upload ? blit->sbpi : blit->dbpi, RN_VK_BLIT_ASPECT_DEFAULT);
+}
+
+static BOOL rn_gpu_dependency_texture_copy(RNBlit *blit) {
+    if (!rn_blit_can_run_on_gpu(blit) || !rn_texture_copy_fits_vk(blit)) return NO;
+    RedNaviMTLTexture *src = blit->st, *dst = blit->dt;
+    if (!rn_gpu_dependency_color_texture(src) || !rn_gpu_dependency_color_texture(dst) || src->pf != dst->pf) return NO;
+    return rn_vk_image_copy_can_encode(src->img, (uint32_t)blit->sourceLevel, (uint32_t)blit->sourceSlice,
+        (uint32_t)blit->so.x, (uint32_t)blit->so.y, (uint32_t)blit->so.z,
+        dst->img, (uint32_t)blit->destLevel, (uint32_t)blit->destSlice,
+        (uint32_t)blit->dorg.x, (uint32_t)blit->dorg.y, (uint32_t)blit->dorg.z,
+        (uint32_t)blit->sz.width, (uint32_t)blit->sz.height, (uint32_t)blit->sz.depth);
+}
+
+static BOOL rn_gpu_dependency_frame_blit(RNBlit *blit) {
+    switch (blit->kind) {
+    case 0: case 1: return rn_gpu_dependency_buffer_texture_blit(blit);
+    case 2: return rn_gpu_dependency_texture_copy(blit);
+    case 5:
+        return rn_blit_can_run_on_gpu(blit) && rn_gpu_dependency_color_texture(blit->dt) &&
+            rn_vk_image_mipmaps_can_encode(blit->dt->img);
+    default: return rn_gpu_dependency_buffer_blit(blit);
+    }
+}
+
+// The consumer must encode without a host fallback and end the batch before
+// publication of this in-command signal.
+static BOOL rn_gpu_wait_pair(NSArray *records, NSUInteger signalIndex, id<MTLDevice> device) {
+    if (signalIndex >= records.count || records.count - signalIndex < 3 ||
+        !rn_gpu_dependency_matches(records[signalIndex], records[signalIndex + 1], device)) return NO;
+    id consumer = records[signalIndex + 2];
+    return [consumer isKindOfClass:[RNBlit class]] && rn_gpu_dependency_buffer_blit(consumer);
+}
+
+static BOOL rn_gpu_dependency_frame(RNFrameResources *frame, RedNaviMTLCommandBuffer *cb) {
+    const RNEnvFlags *env = rn_env_flags();
+    if (!env->gpuSync || !frame->deviceDependency || cb->presents.count) return NO;
+    if (frame->hasCompute) return YES;
+    if (frame->hasRenderPass && (env->logBuffers || env->expNullF0 || rn_trace_file_present())) return NO;
+    if ((frame->hasTexture || frame->hasRenderPass) && !rn_gpu_dependency_resources(frame)) return NO;
+    unsigned renderPasses = 0;
+    for (NSUInteger i = frame->firstWorkIndex; i <= frame->lastWorkIndex; i++) {
+        id work = cb->records[i];
+        if (frame->hasRenderPass && [work isKindOfClass:[RNRenderPass class]]) {
+            // The recorder flushes at the render-pass limit. The dependency
+            // path requires the final submission to cover the entire batch.
+            if (++renderPasses == RN_VK_RENDER_BATCH_LIMIT && i != frame->lastWorkIndex) return NO;
+        } else if (!rn_gpu_dependency_frame_blit(work)) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+static RNFrameResources *rn_submitted_producer(RNFrameResources *frame, id wait) {
+    if (!frame->gpuDependencySafe || !rn_env_flags()->gpuSubmitWait) return nil;
+    RNFrameResources *producer = nil;
+    [frameCondition lock];
+    for (RNFrameResources *candidate in pendingFrames) {
+        if (!candidate->gpuSubmitted || candidate->dependencyDevice != frame->dependencyDevice ||
+            atomic_load(&candidate->gpuFailed)) continue;
+        for (id signal in candidate->trailingSignals) {
+            if (rn_gpu_dependency_matches(signal, wait, frame->dependencyDevice)) {
+                producer = candidate;
+                break;
+            }
+        }
+        if (producer) break;
+    }
+    [frameCondition unlock];
+    return producer;
+}
+
+static BOOL rn_frame_dependency_failed(RNFrameResources *frame) {
+    if (!frame) return NO;
+    for (RNFrameResources *producer in frame->gpuPredecessors)
+        if (atomic_load(&producer->gpuFailed)) return YES;
+    return NO;
+}
+
+static NSString *rn_frame_wait(RNFrameResources *frame, RedNaviMTLCommandBuffer *cb, id record) {
+    const BOOL fence = [record isKindOfClass:[RNFenceOp class]];
+    RNFenceOp *f = fence ? record : nil;
+    RNEventOp *e = fence ? nil : record;
+    if (fence ? [f->ticket isSignaled] : e->event.signaledValue >= e->value) return nil;
+    RNFrameResources *producer = fence || e->event->deviceOnly ? rn_submitted_producer(frame, record) : nil;
+    if (producer) {
+        if (!frame->gpuPredecessors) frame->gpuPredecessors = [NSMutableSet new];
+        [frame->gpuPredecessors addObject:producer];
+        if (fence) frame->gpuFenceWaits++;
+        else frame->gpuEventWaits++;
+        return nil;
+    }
+    // An unsatisfied dependency with no accepted producer must not reserve
+    // a Vulkan submission or hold the frame recorder.
+    // Keep the scheduling notification of the existing CPU fence path.
+    if (fence) [cb publishScheduled];
+    const uint64_t start = rn_profile_start();
+    const BOOL ready = fence ? [f->ticket wait] : [e->event waitFor:e->value timeoutMS:10000];
+    rn_profile_end("dependency_wait", fence ? "host_fence" : "host_event", start, 0, ready ? 0 : -1);
+    if (ready) return nil;
+    if (fence) return @"waiting for the fence timed out";
+    return [NSString stringWithFormat:@"waiting for an event to reach %llu timed out after 10 s (it is at %llu)",
+        e->value, e->event.signaledValue];
+}
+
+static void rn_frame_publish_signal(id record) {
+    if ([record isKindOfClass:[RNFenceOp class]]) {
+        RNFenceOp *op = record;
+        [op->ticket signal];
+    } else {
+        RNEventOp *op = record;
+        [op->event signalValueAtLeast:op->value];
+    }
 }
 
 typedef struct {
@@ -5483,7 +5990,8 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
                 note(rp->resolve[i], NO, YES);
             }
             note(rp->depthTexture, rp->depthLoad, !rp->depth.discard);
-            for (RNDraw *draw in rp->draws) {
+            for (uint32_t di = 0; di < rp->drawCount; di++) {
+                const RNDraw *draw = &rp->draws[di];
                 RedNaviMTLRenderPipelineState *pipeline = draw->pso;
                 if (!pipeline) continue;
                 for (unsigned stage = 0; stage < 2; stage++) {
@@ -5491,9 +5999,11 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
                     for (unsigned i = 0; i < pipeline->n[stage]; i++) {
                         const unsigned index = pipeline->mi[stage][i], kind = pipeline->kind[stage][i] & 0xff, cnt = pipeline->count[stage][i];
                         if (kind != RN_VK_SAMPLED_IMAGE && kind != RN_VK_STORAGE_IMAGE) continue;
-                        for (unsigned e = 0; e < (cnt ? cnt : 1); e++)
-                            if (index + e < RN_MTL_MAX_TEXTURES)
-                                note(draw->texs[stage][index + e], YES, kind == RN_VK_STORAGE_IMAGE);
+                        for (unsigned e = 0; e < (cnt ? cnt : 1); e++) {
+                            const unsigned slot = index + e;
+                            if (slot < RN_MTL_MAX_TEXTURES && (!draw->hasMasks || ((draw->texMask[stage] >> slot) & 1ull)))
+                                note(draw->texs[stage][slot], YES, kind == RN_VK_STORAGE_IMAGE);
+                        }
                     }
                 }
             }
@@ -5810,7 +6320,8 @@ static BOOL rn_locator_on(void) { static int on = -1; if (on < 0) on = access("/
 static void rn_locator_note(RNRenderPass *rp, RedNaviMTLTexture *rt) {
     if (!rn_locator_on() || !rt) return;
     const uint64_t seq = ++g_passseq;
-    for (RNDraw *d in rp->draws) {
+    for (uint32_t di = 0; di < rp->drawCount; di++) {
+        const RNDraw *d = &rp->draws[di];
         RNDrawRec *r = &g_drawring[g_drawhead++ % 512];
         memset(r, 0, sizeof(*r));
         r->seq = seq;
@@ -5819,7 +6330,7 @@ static void rn_locator_note(RNRenderPass *rp, RedNaviMTLTexture *rt) {
         r->x0 = 0; r->y0 = 0; r->x1 = (int)rt->w; r->y1 = (int)rt->h;
         if (d->hasViewport) { r->x0 = (int)d->viewport[0]; r->y0 = (int)d->viewport[1]; r->x1 = (int)(d->viewport[0] + d->viewport[2]); r->y1 = (int)(d->viewport[1] + d->viewport[3]); }
         if (d->hasScissor) { int sx0 = (int)d->scissor[0], sy0 = (int)d->scissor[1], sx1 = sx0 + (int)d->scissor[2], sy1 = sy0 + (int)d->scissor[3]; if (sx0 > r->x0) r->x0 = sx0; if (sy0 > r->y0) r->y0 = sy0; if (sx1 < r->x1) r->x1 = sx1; if (sy1 < r->y1) r->y1 = sy1; }
-        for (int i = 0; i < RN_MTL_SLOTS && r->ntex < 3; i++) { RedNaviMTLTexture *t = d->texs[1][i]; if (!t) continue; r->tw[r->ntex] = (unsigned)t->w; r->th[r->ntex] = (unsigned)t->h; r->tpf[r->ntex] = (unsigned)t->pf; r->tsurf[r->ntex] = t->surf ? (unsigned)IOSurfaceGetID(t->surf) : 0; r->ntex++; }
+        for (int i = 0; i < RN_MTL_SLOTS && r->ntex < 3; i++) { if (!((d->texMask[1] >> i) & 1ull)) continue; RedNaviMTLTexture *t = d->texs[1][i]; if (!t) continue; r->tw[r->ntex] = (unsigned)t->w; r->th[r->ntex] = (unsigned)t->h; r->tpf[r->ntex] = (unsigned)t->pf; r->tsurf[r->ntex] = t->surf ? (unsigned)IOSurfaceGetID(t->surf) : 0; r->ntex++; }
         r->instances = d->instanceCount; r->vertices = d->vertexCount; r->blend = d->pso ? d->pso->blend[0].enabled : 0;
     }
 }
@@ -6313,7 +6824,6 @@ static NSString *rn_final_store_problem(RNRenderPass *pass) {
     const NSUInteger layers = MAX(1, d.renderTargetArrayLength);
     if ((rn_diag && getenv("RN_LOG_BUFFERS"))) rn_log("render pass encoder on command buffer %p, thread %p", self, (void *)pthread_self());
     RNRenderPass *rp = [RNRenderPass new];
-    rp->draws = [NSMutableArray new];
     if ([d.visibilityResultBuffer isKindOfClass:[RedNaviMTLBuffer class]])
         rp->visibilityBuffer = (RedNaviMTLBuffer *)d.visibilityResultBuffer;
     for (NSUInteger i = 0; i < 8; i++) {
@@ -6498,7 +7008,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
 - (void)runRenderPass:(RNRenderPass *)rp batch:(rn_vk_render_batch *)batch uploads:(NSMutableArray<NSValue *> *)temps legacyScanout:(BOOL)legacyScanout {
     rn_vk *vk = rn_vk_shared();
     const RNEnvFlags *env = rn_env_flags();
-    NSUInteger nd = rp->draws.count;
+    NSUInteger nd = rp->drawCount;
     if (nd > env->maxDraws) nd = env->maxDraws;   // debugging: only the first n draws of every pass
     rn_vk_target tg[8];
     BOOL direct = NO;
@@ -6531,7 +7041,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
             CFDictionaryRef props = IOSurfaceCopyAllValues(rp->tex[0]->surf);
             NSString *pd = props ? [(__bridge NSDictionary *)props description] : @"-";
             rn_log("display-sized pass: IOSurface %u, %lu targets, %lu draws, first draw %s / %s, properties %s", (unsigned)IOSurfaceGetID(rp->tex[0]->surf), (unsigned long)rp->nt, (unsigned long)nd,
-                   nd ? ((RNDraw *)rp->draws[0])->pso->names[0].UTF8String : "-", nd ? ((RNDraw *)rp->draws[0])->pso->names[1].UTF8String : "-", [[pd stringByReplacingOccurrencesOfString:@"\n" withString:@" "] UTF8String]);
+                   nd ? rp->draws[0].pso->names[0].UTF8String : "-", nd ? rp->draws[0].pso->names[1].UTF8String : "-", [[pd stringByReplacingOccurrencesOfString:@"\n" withString:@" "] UTF8String]);
             if (props) CFRelease(props);
         }
     }
@@ -6542,13 +7052,13 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
     NSUInteger ndr = 0;                                  // the draws that are run: a draw that cannot be run is skipped and the rest of the pass is run
     BOOL barrierBefore = NO;
     for (NSUInteger k = 0; k < nd && !bad; k++) {
-        RNDraw *d = rp->draws[k];
+        const RNDraw *d = &rp->draws[k];
         barrierBefore |= d->barrierBefore;
         RedNaviMTLRenderPipelineState *p = d->pso;
         if (env->logDraws) {
             char tb[400] = ""; int o = 0;
             RedNaviMTLTexture *target = rp->tex[0];
-            for (int st = 0; st < 2; st++) for (int i = 0; i < RN_MTL_MAX_TEXTURES; i++) if (d->texs[st][i] && o < 380) {
+            for (int st = 0; st < 2; st++) for (int i = 0; i < RN_MTL_MAX_TEXTURES; i++) if (((d->texMask[st] >> i) & 1ull) && d->texs[st][i] && o < 380) {
                 RedNaviMTLTexture *texture = d->texs[st][i];
                 BOOL matches = target && (texture == target || texture->parent == target || target->parent == texture);
                 o += snprintf(tb + o, sizeof(tb) - o, " %c%d=%lux%lu/%lu%s", st ? 'f' : 'v', i, (unsigned long)texture->w, (unsigned long)texture->h, (unsigned long)texture->pf, matches ? "(=target)" : "");
@@ -6558,18 +7068,18 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
         if (env->logBuffers && k < RN_LOG_DRAWS_MAX) { // debugging: what is bound at every buffer index, with the first bytes (the first draws of the pass: the dump of one draw is a kilobyte)
             for (int st = 0; st < 2; st++) for (int i = 0; i < RN_MTL_MAX_BUFFERS; i++) {
                 const uint8_t *bp = NULL; NSUInteger len = 0;
-                if (d->bufs[st][i]) { const uint8_t *raw = rn_vk_buffer_contents(d->bufs[st][i]->b); if (raw) { bp = raw + d->offs[st][i]; len = d->bufs[st][i]->len - d->offs[st][i]; } }
-                else if (d->bytesAt[st][i]) { bp = d->bytesAt[st][i].bytes; len = d->bytesAt[st][i].length; }
+                if (((d->bufMask[st] >> i) & 1u) && d->bufs[st][i]) { const uint8_t *raw = rn_vk_buffer_contents(d->bufs[st][i]->b); if (raw) { bp = raw + d->offs[st][i]; len = d->bufs[st][i]->len - d->offs[st][i]; } }
+                else if (((d->bytesMask[st] >> i) & 1u) && d->bytesPtr[st][i]) { bp = d->bytesPtr[st][i]; len = d->bytesLen[st][i]; }
                 if (!bp) continue;
                 char hx[400] = ""; for (NSUInteger j = 0; j < len && j < 96; j++) snprintf(hx + 2 * j + j / 4, 4, "%02x ", bp[j]);
                 char *sp; while ((sp = strchr(hx, ' '))) *sp = '_';
-                rn_log("  %c buffer %d (offset %lu, %lu bytes left, %s): %s", st ? 'f' : 'v', i, (unsigned long)d->offs[st][i], (unsigned long)len, d->bufs[st][i] ? "buffer" : "setBytes", hx);
+                rn_log("  %c buffer %d (offset %lu, %lu bytes left, %s): %s", st ? 'f' : 'v', i, (unsigned long)d->offs[st][i], (unsigned long)len, ((d->bufMask[st] >> i) & 1u) && d->bufs[st][i] ? "buffer" : "setBytes", hx);
             }
         }
         if (logPass || (rn_diag && getenv("RN_LOG_DRAWS"))) {
             char tb[400] = ""; int o = 0;
             RedNaviMTLTexture *target = rp->tex[0];
-            for (int st = 0; st < 2; st++) for (int i = 0; i < RN_MTL_SLOTS; i++) if (d->texs[st][i] && o < 380) {
+            for (int st = 0; st < 2; st++) for (int i = 0; i < RN_MTL_SLOTS; i++) if (((d->texMask[st] >> i) & 1ull) && d->texs[st][i] && o < 380) {
                 RedNaviMTLTexture *t = d->texs[st][i];
                 const BOOL matches = target && (t == target || t->parent == target || t == target->parent);
                 o += snprintf(tb + o, sizeof(tb) - o, " %c%d=%lux%lu/%lu%s", st ? 'f' : 'v', i, (unsigned long)t->w, (unsigned long)t->h, (unsigned long)t->pf, matches ? "(=target)" : "");
@@ -6578,7 +7088,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
             for (unsigned q = 0; q < p->nvattr && vo < 180; q++) vo += snprintf(vl + vo, sizeof(vl) - vo, " a%u=b%u+%u/f%u", p->vattr[q].location, p->vattr[q].binding, p->vattr[q].offset, p->vattr[q].format);
             for (unsigned q = 0; q < p->nvlayout && vo < 180; q++) vo += snprintf(vl + vo, sizeof(vl) - vo, " b%u:%u%s", p->vlayout[q].binding, p->vlayout[q].stride, p->vlayout[q].per_instance ? "i" : "v");
             rn_log("draw %lu: base instance %u, vertex input:%s", (unsigned long)k, d->baseInstance, vl);
-            if (getenv("RN_LOG_ARRAYS") && d->texs[0][0] && d->texs[0][0]->texel == 4) {      // debugging: the first texels of vertex texture 0
+            if (getenv("RN_LOG_ARRAYS") && (d->texMask[0] & 1ull) && d->texs[0][0] && d->texs[0][0]->texel == 4) {      // debugging: the first texels of vertex texture 0
                 const uint32_t *tv = (const uint32_t *)rn_vk_image_staging(d->texs[0][0]->img); char tx[300] = ""; int to = 0;
                 for (unsigned q = 0; q < 24 && q < d->texs[0][0]->w * d->texs[0][0]->h && to < 280; q++) to += snprintf(tx + to, sizeof(tx) - to, " %x", tv[q]);
                 rn_log("draw %lu: vertex texture 0 (%lux%lu type %ld):%s", (unsigned long)k, (unsigned long)d->texs[0][0]->w, (unsigned long)d->texs[0][0]->h, (long)d->texs[0][0]->ttype, tx);
@@ -6595,12 +7105,12 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
         if (logPass || (rn_diag && getenv("RN_LOG_BUFFERS"))) {                       // debugging: what is bound at every buffer index, with the first bytes
             for (int st = 0; st < 2; st++) for (int i = 0; i < RN_MTL_SLOTS; i++) {
                 const uint8_t *bp = NULL; NSUInteger len = 0;
-                if (d->bufs[st][i]) { const uint8_t *raw = rn_vk_buffer_contents(d->bufs[st][i]->b); if (raw) { bp = raw + d->offs[st][i]; len = d->bufs[st][i]->len - d->offs[st][i]; } }
-                else if (d->bytesAt[st][i]) { bp = d->bytesAt[st][i].bytes; len = d->bytesAt[st][i].length; }
+                if (((d->bufMask[st] >> i) & 1u) && d->bufs[st][i]) { const uint8_t *raw = rn_vk_buffer_contents(d->bufs[st][i]->b); if (raw) { bp = raw + d->offs[st][i]; len = d->bufs[st][i]->len - d->offs[st][i]; } }
+                else if (((d->bytesMask[st] >> i) & 1u) && d->bytesPtr[st][i]) { bp = d->bytesPtr[st][i]; len = d->bytesLen[st][i]; }
                 if (!bp) continue;
                 char hx[400] = ""; for (NSUInteger j = 0; j < len && j < 96; j++) snprintf(hx + 2 * j + j / 4, 4, "%02x ", bp[j]);
                 char *sp; while ((sp = strchr(hx, ' '))) *sp = '_';
-                rn_log("  %c buffer %d (offset %lu, %lu bytes left, %s): %s", st ? 'f' : 'v', i, (unsigned long)d->offs[st][i], (unsigned long)len, d->bufs[st][i] ? "buffer" : "setBytes", hx);
+                rn_log("  %c buffer %d (offset %lu, %lu bytes left, %s): %s", st ? 'f' : 'v', i, (unsigned long)d->offs[st][i], (unsigned long)len, ((d->bufMask[st] >> i) & 1u) && d->bufs[st][i] ? "buffer" : "setBytes", hx);
             }
         }
         // A draw that cannot be run is skipped and the rest of the pass is run: a draw of the compositor that this plug-in cannot do is not a
@@ -6608,16 +7118,20 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
         const BOOL multiVp = d->nviewports > 1 || d->nscissors > 1;
         BOOL anyVstride = p->dynamicVstride;
         for (unsigned vi = 0; !anyVstride && vi < p->nvlayout; vi++)
-            if (d->hasVstride[p->vlayout[vi].binding]) anyVstride = YES;
+            if ((d->vstrideMask >> p->vlayout[vi].binding) & 1u) anyVstride = YES;
         rn_vk_render *r = [p renderForPrimitive:d->prim cull:d->cull clockwise:d->clockwise depthClamp:d->depthClamp polygonLine:d->polygonLine
                                   provokingLast:d->provokingLast multiViewport:multiVp dynamicVstride:anyVstride depth:&d->depth];
         if (!r) {
             rn_log("draw %lu is skipped: %s", (unsigned long)k, (p->dead ? @"the pipeline could not be built" : [NSString stringWithFormat:@"RADV has no pipeline for primitive type %u", d->prim]).UTF8String);
             continue;
         }
-        NSString *why = rn_bind_args(vk, batch, p->n[0], p->kind[0], p->mi[0], p->count[0], d->bufs[0], d->offs[0], d->bytesAt[0], d->texs[0], d->samps[0],
+        NSString *why = rn_bind_args(vk, batch, p->n[0], p->kind[0], p->mi[0], p->count[0],
+            d->bufMask[0], d->bytesMask[0], d->texMask[0], d->sampMask[0],
+            d->bufs[0], d->offs[0], d->bytesPtr[0], d->bytesLen[0], d->texs[0], d->samps[0],
             d->hasSampLod[0], d->sampLodMin[0], d->sampLodMax[0], va[ndr], temps, NULL);
-        if (!why) why = rn_bind_args(vk, batch, p->n[1], p->kind[1], p->mi[1], p->count[1], d->bufs[1], d->offs[1], d->bytesAt[1], d->texs[1], d->samps[1],
+        if (!why) why = rn_bind_args(vk, batch, p->n[1], p->kind[1], p->mi[1], p->count[1],
+            d->bufMask[1], d->bytesMask[1], d->texMask[1], d->sampMask[1],
+            d->bufs[1], d->offs[1], d->bytesPtr[1], d->bytesLen[1], d->texs[1], d->samps[1],
             d->hasSampLod[1], d->sampLodMin[1], d->sampLodMax[1], fa[ndr], temps, NULL);
         for (unsigned i = 0, aip = 0; !why && i < p->n[1]; aip += p->count[1][i] ? p->count[1][i] : 1, i++)   // [[color(n)]] inputs read the pass's render target n; `fa` is per element
             if ((p->kind[1][i] & 0xff) == RN_AIR_COLOR_INPUT) {
@@ -6637,17 +7151,17 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
         }
         for (unsigned i = 0; !why && i < p->nvlayout; i++) {              // vertex buffers of the vertex descriptor, by buffer index
             const unsigned bi = p->vlayout[i].binding;
-            if (d->bufs[0][bi]) { vbs[ndr][bi] = (rn_vk_vbuf){d->bufs[0][bi]->b, d->offs[0][bi]}; continue; }
-            if (d->bytesAt[0][bi]) {
+            if (bi < RN_MTL_MAX_BUFFERS && ((d->bufMask[0] >> bi) & 1u) && d->bufs[0][bi]) { vbs[ndr][bi] = (rn_vk_vbuf){d->bufs[0][bi]->b, d->offs[0][bi]}; continue; }
+            if (bi < RN_MTL_MAX_BUFFERS && ((d->bytesMask[0] >> bi) & 1u) && d->bytesPtr[0][bi]) {
                 rn_vk_buffer *buffer = NULL;
                 uint64_t offset = 0;
                 if (batch) {
-                    if (!rn_vk_render_batch_upload(batch, d->bytesAt[0][bi].bytes, d->bytesAt[0][bi].length, 16, &buffer, &offset)) {
+                    if (!rn_vk_render_batch_upload(batch, d->bytesPtr[0][bi], d->bytesLen[0][bi], 16, &buffer, &offset)) {
                         why = @"no memory for vertex data";
                         break;
                     }
                 } else {
-                    buffer = rn_upload_bytes(vk, d->bytesAt[0][bi], temps);
+                    buffer = rn_upload_bytes_raw(vk, d->bytesPtr[0][bi], d->bytesLen[0][bi], temps);
                     if (!buffer) { why = @"no memory for vertex data"; break; }
                 }
                 vbs[ndr][bi] = (rn_vk_vbuf){buffer, offset};
@@ -6670,16 +7184,20 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                                 .dyn_depth = d->depth};
         if (d->indexBuf) { dr[ndr].index_buffer = d->indexBuf->b; dr[ndr].index_offset = d->indexOffset; dr[ndr].index32 = d->index32; dr[ndr].base_vertex = d->baseVertex; }
         if (d->indirect) { dr[ndr].indirect_buffer = d->indirect->b; dr[ndr].indirect_offset = d->indirectOffset; }
-        memcpy(dr[ndr].blend_color, d->blendColor, sizeof(dr[ndr].blend_color));
-        memcpy(dr[ndr].viewport, d->viewport, sizeof(dr[ndr].viewport));
-        memcpy(dr[ndr].scissor, d->scissor, sizeof(dr[ndr].scissor));
-        if (d->nviewports > 0) {
+        if (d->hasBlendColor) memcpy(dr[ndr].blend_color, d->blendColor, sizeof(dr[ndr].blend_color));
+        if (d->hasViewport) memcpy(dr[ndr].viewport, d->viewport, sizeof(dr[ndr].viewport));
+        if (d->hasScissor) memcpy(dr[ndr].scissor, d->scissor, sizeof(dr[ndr].scissor));
+        if (d->nviewports > 1 && d->extraViewports) {
             const uint32_t nv = MIN(d->nviewports, (uint32_t)RN_VK_MAX_VIEWPORTS);
-            memcpy(dr[ndr].viewports, d->viewports, nv * sizeof(dr[ndr].viewports[0]));
+            memcpy(dr[ndr].viewports, d->extraViewports, nv * sizeof(dr[ndr].viewports[0]));
+        } else if (d->nviewports == 1) {
+            memcpy(dr[ndr].viewports[0], d->viewport, sizeof(dr[ndr].viewports[0]));
         }
-        if (d->nscissors > 0) {
+        if (d->nscissors > 1 && d->extraScissors) {
             const uint32_t ns = MIN(d->nscissors, (uint32_t)RN_VK_MAX_VIEWPORTS);
-            memcpy(dr[ndr].scissors, d->scissors, ns * sizeof(dr[ndr].scissors[0]));
+            memcpy(dr[ndr].scissors, d->extraScissors, ns * sizeof(dr[ndr].scissors[0]));
+        } else if (d->nscissors == 1) {
+            memcpy(dr[ndr].scissors[0], d->scissor, sizeof(dr[ndr].scissors[0]));
         }
         if (d->vstrideMask) {
             for (uint32_t m = d->vstrideMask; m; m &= m - 1) {
@@ -6777,7 +7295,8 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
         if ([rec isKindOfClass:[RNRenderPass class]]) {
             RNRenderPass *rp = rec;
             if (rp->visibilityBuffer) [out addObject:rp->visibilityBuffer];
-            for (RNDraw *dw in rp->draws) {
+            for (uint32_t di = 0; di < rp->drawCount; di++) {
+                const RNDraw *dw = &rp->draws[di];
                 if (dw->hasMasks) {
                     for (int s = 0; s < 2; s++) {
                         for (uint32_t m = dw->bufMask[s]; m; m &= m - 1) [out addObject:dw->bufs[s][(unsigned)__builtin_ctz(m)]];
@@ -6866,10 +7385,16 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
         @autoreleasepool {
             const uint64_t t0 = mach_absolute_time();
             RNFrameResources *frame = self->executionQueue ? rn_frame_resources(self->records) : nil;
+            if (frame) {
+                frame->dependencyDevice = self->dev;
+                frame->gpuDependencySafe = rn_gpu_dependency_frame(frame, self);
+                if ((frame->hasFence && !frame->gpuDependencySafe) || (frame->hasCompute && self->presents.count)) frame = nil;
+            }
             if (frame && frame->leadingWaits.count && self->st != MTLCommandBufferStatusError) {
-                for (RNEventOp *op in frame->leadingWaits) {
-                    if (![op->event waitFor:op->value timeoutMS:10000]) {
-                        [self fail:[NSString stringWithFormat:@"waiting for an event to reach %llu timed out after 10 s (it is at %llu)", op->value, op->event.signaledValue]];
+                for (id record in frame->leadingWaits) {
+                    NSString *error = rn_frame_wait(frame, self, record);
+                    if (error) {
+                        [self fail:error];
                         break;
                     }
                 }
@@ -6881,7 +7406,9 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
             }
             const BOOL recording = frame != nil;
             if (recording) [frameRecording lock];
+            RNFrameResources *resolvedFrame = frame;
             if (self->executionQueue) frame = rn_frame_enter(frame);
+            if (rn_frame_dependency_failed(resolvedFrame)) [self fail:@"a GPU dependency's producer failed"];
             BOOL deferred = self->st != MTLCommandBufferStatusError && [self commitBodyWithFrame:frame];
             if (!deferred) {
                 [self publishCompletion];
@@ -6949,28 +7476,37 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
         }
     }
     const uint64_t imported = profile ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+    // Trace dumps can allocate staging and read the target on the CPU.
+    const BOOL allowTrace = !(frame && frame->hasRenderPass && frame->gpuDependencySafe);
     {   // /Users/Shared/rednavi-trace: what each command buffer draws (a client such as WindowServer has no environment to set)
-        if (rn_trace_file_present())
+        if (allowTrace && rn_trace_file_present())
             for (id rec in records) {
                 if ([rec isKindOfClass:[RNRenderPass class]]) {
                     RNRenderPass *rp = rec;
                     for (unsigned i = 0; i < rp->nt; i++) {
                         RedNaviMTLTexture *t = rp->tex[i];
                         if (!t) continue;
-                        rn_log("trace: pass target %u: %lux%lu format %lu%s, %lu draws, %s%s, clear %.2f %.2f %.2f %.2f", i, (unsigned long)t->w, (unsigned long)t->h, (unsigned long)t->pf, t->surf ? " (IOSurface)" : "",
-                               (unsigned long)rp->draws.count, rp->clear[i] ? "cleared" : "loaded", rp->store[i] ? ", stored" : "", rp->clearColor[i][0], rp->clearColor[i][1], rp->clearColor[i][2], rp->clearColor[i][3]);
+                        rn_log("trace: pass target %u: %lux%lu format %lu%s, %u draws, %s%s, clear %.2f %.2f %.2f %.2f", i, (unsigned long)t->w, (unsigned long)t->h, (unsigned long)t->pf, t->surf ? " (IOSurface)" : "",
+                               (unsigned)rp->drawCount, rp->clear[i] ? "cleared" : "loaded", rp->store[i] ? ", stored" : "", rp->clearColor[i][0], rp->clearColor[i][1], rp->clearColor[i][2], rp->clearColor[i][3]);
                     }
                     static unsigned said;
                     if (said < 120) {   // what the draws sample: size, format, and how many of 4096 sampled texels of the host copy are not zero
                         said++;
-                        for (RNDraw *dw in rp->draws) rn_log("trace:   draw %s / %s: %u vertices x %u instances", dw->pso && dw->pso->names[0] ? [dw->pso->names[0] UTF8String] : "-", dw->pso && dw->pso->names[1] ? [dw->pso->names[1] UTF8String] : "-", dw->vertexCount, dw->instanceCount);
-                        for (RNDraw *dw in rp->draws) for (int st = 0; st < 2; st++) for (int ti = 0; ti < RN_MTL_SLOTS; ti++) {
-                            RedNaviMTLTexture *t = dw->texs[st][ti];
-                            if (!t) continue;
-                            unsigned nz = 0; uint32_t v0 = 0;
-                            const uint8_t *sp = t->img ? rn_vk_image_staging(t->img) : NULL;
-                            if (sp && t->texel == 4 && t->w && t->h) for (unsigned i = 0; i < 4096; i++) { size_t yy = ((size_t)i * 2654435761u) % t->h, xx = ((size_t)i * 40503u) % t->w; uint32_t px = *(const uint32_t *)(sp + (yy * t->w + xx) * 4); if (px) nz++; if (i == 0) v0 = px; }
-                            rn_log("trace:   draw samples %c%d: %lux%lu fmt %lu type %ld%s, %u of 4096 nonzero (first %08x)", st ? 'f' : 'v', ti, (unsigned long)t->w, (unsigned long)t->h, (unsigned long)t->pf, (long)t->ttype, t->surf ? " IOSurface" : "", nz, v0);
+                        for (uint32_t di = 0; di < rp->drawCount; di++) {
+                            const RNDraw *dw = &rp->draws[di];
+                            rn_log("trace:   draw %s / %s: %u vertices x %u instances", dw->pso && dw->pso->names[0] ? [dw->pso->names[0] UTF8String] : "-", dw->pso && dw->pso->names[1] ? [dw->pso->names[1] UTF8String] : "-", dw->vertexCount, dw->instanceCount);
+                        }
+                        for (uint32_t di = 0; di < rp->drawCount; di++) {
+                            const RNDraw *dw = &rp->draws[di];
+                            for (int st = 0; st < 2; st++) for (int ti = 0; ti < RN_MTL_SLOTS; ti++) {
+                                if (!((dw->texMask[st] >> ti) & 1ull)) continue;
+                                RedNaviMTLTexture *t = dw->texs[st][ti];
+                                if (!t) continue;
+                                unsigned nz = 0; uint32_t v0 = 0;
+                                const uint8_t *sp = t->img ? rn_vk_image_staging(t->img) : NULL;
+                                if (sp && t->texel == 4 && t->w && t->h) for (unsigned i = 0; i < 4096; i++) { size_t yy = ((size_t)i * 2654435761u) % t->h, xx = ((size_t)i * 40503u) % t->w; uint32_t px = *(const uint32_t *)(sp + (yy * t->w + xx) * 4); if (px) nz++; if (i == 0) v0 = px; }
+                                rn_log("trace:   draw samples %c%d: %lux%lu fmt %lu type %ld%s, %u of 4096 nonzero (first %08x)", st ? 'f' : 'v', ti, (unsigned long)t->w, (unsigned long)t->h, (unsigned long)t->pf, (long)t->ttype, t->surf ? " IOSurface" : "", nz, v0);
+                            }
                         }
                     }
                 } else if ([rec isKindOfClass:[RNBlit class]]) rn_log("trace: blit");
@@ -6982,12 +7518,15 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
     if ((rn_diag && getenv("RN_LOG_BUFFERS")))
         for (id rec in records) if ([rec isKindOfClass:[RNRenderPass class]]) {
             RNRenderPass *rp = rec;
-            for (RNDraw *dw in rp->draws) if (dw->bufs[0][1] && dw->bufs[0][1]->b && dw->offs[0][1] < dw->bufs[0][1]->len && dumped < RN_LOG_DRAWS_MAX && rn_vk_buffer_contents(dw->bufs[0][1]->b)) {      // a bounded number of draws: the dump of one draw is a line, but there are thousands of draws in a frame
-                const uint8_t *bp = (const uint8_t *)rn_vk_buffer_contents(dw->bufs[0][1]->b) + dw->offs[0][1];
-                const NSUInteger dumpLen = MIN((NSUInteger)32, dw->bufs[0][1]->len - dw->offs[0][1]);
-                char hx[100] = ""; for (NSUInteger j = 0; j < dumpLen; j++) snprintf(hx + 2 * j, 4, "%02x", bp[j]);
-                rn_log("  commit start: buffer %p offset %lu: %s", dw->bufs[0][1], (unsigned long)dw->offs[0][1], hx);
-                dumped++;
+            for (uint32_t di = 0; di < rp->drawCount; di++) {
+                const RNDraw *dw = &rp->draws[di];
+                if (((dw->bufMask[0] >> 1) & 1u) && dw->bufs[0][1] && dw->bufs[0][1]->b && dw->offs[0][1] < dw->bufs[0][1]->len && dumped < RN_LOG_DRAWS_MAX && rn_vk_buffer_contents(dw->bufs[0][1]->b)) {      // a bounded number of draws: the dump of one draw is a line, but there are thousands of draws in a frame
+                    const uint8_t *bp = (const uint8_t *)rn_vk_buffer_contents(dw->bufs[0][1]->b) + dw->offs[0][1];
+                    const NSUInteger dumpLen = MIN((NSUInteger)32, dw->bufs[0][1]->len - dw->offs[0][1]);
+                    char hx[100] = ""; for (NSUInteger j = 0; j < dumpLen; j++) snprintf(hx + 2 * j, 4, "%02x", bp[j]);
+                    rn_log("  commit start: buffer %p offset %lu: %s", dw->bufs[0][1], (unsigned long)dw->offs[0][1], hx);
+                    dumped++;
+                }
             }
         }
     }
@@ -7082,8 +7621,15 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
             }
         }
     };
-    void (^finishSegmentBatch)(rn_vk_render_batch *, NSMutableArray *, BOOL) =
-        ^(rn_vk_render_batch *batch, NSMutableArray *uploads, BOOL exportHost) {
+    __block RNFenceOp *foldedFenceUpdate = nil;
+    id pairedSignal = nil;
+    void (^finishSegmentBatch)(rn_vk_render_batch *, NSMutableArray *, BOOL, id) =
+        ^(rn_vk_render_batch *batch, NSMutableArray *uploads, BOOL exportHost, id following) {
+        RNFenceOp *update = env->gpuSync && self->st != MTLCommandBufferStatusError ? rn_fence_update(following) : nil;
+        if (update) {
+            rn_vk_render_batch_resource_barrier(batch);
+            foldedFenceUpdate = update;
+        }
         uint64_t exportStart = 0;
         NSMutableArray<RedNaviMTLTexture *> *lockedList = exportHost ? encodeHostExports(batch, &exportStart) : nil;
         [self finishRenderBatch:batch uploads:uploads];
@@ -7096,6 +7642,17 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
         execPhase = 2; execIndex = index;
         if (!renderBatch) batchFirst = NSNotFound; else if (batchFirst == NSNotFound) batchFirst = index ? index - 1 : 0;
         const BOOL syncRecord = rn_sync_record(rec);
+        const BOOL canPairGpuWait = env->gpuSync && !frame && !dumpPasses && !env->disableRenderBatch &&
+            !pairedSignal && !deferredDma.count && st != MTLCommandBufferStatusError;
+        if (syncRecord && renderBatch && canPairGpuWait && !noCopy.count && !surfWritten.count && !surfaceReads.count &&
+            rn_gpu_wait_pair(records, index, dev)) {
+            // The producer is earlier in this command buffer. A Vulkan
+            // barrier is sufficient and cannot park our single queue.
+            rn_vk_render_batch_resource_barrier(renderBatch);
+            pairedSignal = rec;
+            index++;  // the wait at index + 1 is represented by the barrier
+            continue;
+        }
         if (importSegment && !syncRecord) {
             if (st == MTLCommandBufferStatusError) break;
             if (!rn_import_segment_dma(records, index, surfWritten, !frame ? &deferredDma : NULL, disallowSharedExport, surfaceReads)) {
@@ -7113,13 +7670,21 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
         const BOOL render = [rec isKindOfClass:[RNRenderPass class]];
         const BOOL gpuBlit = [rec isKindOfClass:[RNBlit class]] && rn_blit_can_run_on_gpu(rec);
         const BOOL counterOp = [rec isKindOfClass:[RNCounterOp class]];
-        if (renderBatch && !render && !gpuBlit && !counterOp) {
+        RNDispatch *dispatch = !render && !gpuBlit && !counterOp && !syncRecord &&
+            [rec isKindOfClass:[RNDispatch class]] ? rec : nil;
+        const BOOL batchDirect = frame && frame->hasCompute && dispatch;
+        // A buffer-only kernel can join the producer's batch. Texture
+        // binding may allocate stand-ins and has to run outside submitLock.
+        const BOOL batchIndirect = renderBatch && dispatch && dispatch->indirect && dispatch->pso->c &&
+            !dispatch->pso->tgMask && !deferredDma.count && rn_vk_compute_can_batch_indirect(dispatch->pso->c);
+        if (renderBatch && !render && !gpuBlit && !counterOp && !batchIndirect && !batchDirect) {
             if (syncRecord && st != MTLCommandBufferStatusError)
                 rn_encode_shared_surface_exports(renderBatch, sharedConn, surfWritten, scanout.copies, scanoutCount, disallowSharedExport, &sharedExported);
-            finishSegmentBatch(renderBatch, renderUploads, syncRecord && st != MTLCommandBufferStatusError);
+            finishSegmentBatch(renderBatch, renderUploads, syncRecord && st != MTLCommandBufferStatusError, syncRecord ? rec : nil);
             renderBatch = NULL;
             if (deferredDma.count && !rn_finish_dma_import(&deferredDma, st != MTLCommandBufferStatusError))
                 [self fail:@"the IOSurface read lock could not be released"];
+            if (st != MTLCommandBufferStatusError) batchFirst = NSNotFound;
         }
         if (st == MTLCommandBufferStatusError) break;
         if (syncRecord) {
@@ -7136,15 +7701,15 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
             noCopy = nil;
             importSegment = YES;
         }
-        if (render || gpuBlit || counterOp) {
+        if (render || gpuBlit || counterOp || batchDirect) {
             if (!renderBatch) {
                 if (render) {
                     const NSUInteger maxLookahead = MIN(records.count, index + batchLimit);
                     for (NSUInteger j = index; j < maxLookahead && [records[j] isKindOfClass:[RNRenderPass class]]; j++) {
                         RNRenderPass *rp = records[j];
-                        const NSUInteger cap = MIN(rp->draws.count, env->maxDraws);
+                        const NSUInteger cap = MIN((NSUInteger)rp->drawCount, env->maxDraws);
                         for (NSUInteger k = 0; k < cap; k++) {
-                            RNDraw *dw = rp->draws[k];
+                            const RNDraw *dw = &rp->draws[k];
                             if (dw->pso) {
                                 const BOOL mvp = dw->nviewports > 1 || dw->nscissors > 1;
                                 (void)[dw->pso renderForPrimitive:dw->prim cull:dw->cull clockwise:dw->clockwise depthClamp:dw->depthClamp polygonLine:dw->polygonLine
@@ -7158,6 +7723,16 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                     if (frame) frameOverlapDisabled = true;
                     [self fail:@"could not begin the render submission"];
                     break;
+                }
+                if (frame && frame->gpuPredecessors.count) {
+                    // The matching signal was accepted on this same queue.
+                    // This barrier covers memory from earlier submissions.
+                    const uint64_t trace = rn_profile_start();
+                    rn_vk_render_batch_resource_barrier(renderBatch);
+                    if (trace && frame->gpuEventWaits)
+                        rn_profile_end("dependency_wait", "gpu_event", trace, frame->gpuEventWaits, 0);
+                    if (trace && frame->gpuFenceWaits)
+                        rn_profile_end("dependency_wait", "gpu_fence", trace, frame->gpuFenceWaits, 0);
                 }
                 if (deferredDma.count) {
                     const int enc = rn_vk_render_batch_import_host(renderBatch, deferredDma.copies, deferredDma.count);
@@ -7185,15 +7760,33 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                 if (!renderUploads) renderUploads = [NSMutableArray new];
                 passCount = 0;
             }
+            if (batchDirect) {
+                RedNaviMTLComputePipelineState *pipeline = dispatch->pso;
+                rn_vk_arg args[RN_VK_MAX_BINDINGS];
+                NSString *error = rn_bind_dispatch_args(vk, renderBatch, dispatch, pipeline->c,
+                    pipeline->nbind, pipeline->kind, pipeline->metalIndex, pipeline->count, args, nil);
+                if (!error) {
+                    const uint32_t groups[] = {(uint32_t)dispatch->groups.width, (uint32_t)dispatch->groups.height, (uint32_t)dispatch->groups.depth};
+                    const uint32_t grid[] = {(uint32_t)dispatch->threads.width, (uint32_t)dispatch->threads.height, (uint32_t)dispatch->threads.depth};
+                    const uint32_t local[] = {(uint32_t)dispatch->tpt.width, (uint32_t)dispatch->tpt.height, (uint32_t)dispatch->tpt.depth};
+                    const int rc = rn_vk_render_batch_dispatch_direct(renderBatch, pipeline->c, args,
+                        dispatch->pushLen ? dispatch->push : NULL, groups, grid, local);
+                    if (rc) error = [NSString stringWithFormat:@"batched compute dispatch failed (%d)", rc];
+                }
+                if (error) [self fail:error];
+                if (error || rec == lastRecord) break;
+                continue;
+            }
             if (counterOp) {
                 RNCounterOp *op = rec;
                 int cok = 1;
                 if (op->kind == 0) cok = rn_vk_render_batch_write_timestamp(renderBatch, op->csb->pool, op->index, op->bottomOfPipe ? 1 : 0);
                 else if (op->kind == 1) cok = rn_vk_render_batch_resolve_counters(renderBatch, op->csb->pool, op->index, op->count, op->dst->b, op->dstOffset);
                 if (!cok) [self fail:@"GPU counter sample operation failed"];
-                const BOOL endOfSeg = rec == lastRecord || (index + 1 < records.count && rn_sync_record(records[index + 1]));
+                id next = index + 1 < records.count ? records[index + 1] : nil;
+                const BOOL endOfSeg = rec == lastRecord || rn_sync_record(next);
                 if (endOfSeg) {
-                    finishSegmentBatch(renderBatch, renderUploads, st != MTLCommandBufferStatusError);
+                    finishSegmentBatch(renderBatch, renderUploads, st != MTLCommandBufferStatusError, next);
                     renderBatch = NULL;
                     if (deferredDma.count && !rn_finish_dma_import(&deferredDma, st != MTLCommandBufferStatusError))
                         [self fail:@"the IOSurface read lock could not be released"];
@@ -7204,7 +7797,11 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                 NSString *blitErr = nil;
                 const int brc = rn_encode_gpu_blit(renderBatch, (RNBlit *)rec, renderUploads, &blitErr);
                 if (brc == 1) {
-                    const BOOL endOfSeg = rec == lastRecord || (index + 1 < records.count && rn_sync_record(records[index + 1]));
+                    id next = index + 1 < records.count ? records[index + 1] : nil;
+                    const BOOL nextIsSync = rn_sync_record(next);
+                    const BOOL keepForPair = nextIsSync && canPairGpuWait && !noCopy.count && !surfWritten.count &&
+                        !surfaceReads.count && rn_gpu_wait_pair(records, index + 1, dev);
+                    const BOOL endOfSeg = pairedSignal || rec == lastRecord || (nextIsSync && !keepForPair);
                     if (endOfSeg && st != MTLCommandBufferStatusError)
                         rn_encode_shared_surface_exports(renderBatch, sharedConn, surfWritten, scanout.copies, scanoutCount, disallowSharedExport, &sharedExported);
                     if (frame && (rec == lastRecord || st == MTLCommandBufferStatusError)) {
@@ -7213,10 +7810,28 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                         break;
                     }
                     if (endOfSeg) {
-                        finishSegmentBatch(renderBatch, renderUploads, st != MTLCommandBufferStatusError);
+                        rn_vk_submit_observer previous = {0};
+                        if (pairedSignal) previous = rn_vk_observe_submits((rn_vk_submit_observer){
+                            rn_command_accepted, (__bridge void *)self});
+                        finishSegmentBatch(renderBatch, renderUploads, st != MTLCommandBufferStatusError, next);
+                        if (pairedSignal) rn_vk_observe_submits(previous);
                         renderBatch = NULL;
                         if (deferredDma.count && !rn_finish_dma_import(&deferredDma, st != MTLCommandBufferStatusError))
                             [self fail:@"the IOSurface read lock could not be released"];
+                        if (pairedSignal && st != MTLCommandBufferStatusError) {
+                            if ([pairedSignal isKindOfClass:[RNFenceOp class]]) {
+                                RNFenceOp *op = pairedSignal;
+                                [op->ticket signal];
+                            } else {
+                                RNEventOp *op = pairedSignal;
+                                [op->event signalValueAtLeast:op->value];
+                            }
+                        }
+                        // Import scanning stopped at the paired signal. The
+                        // in-batch consumer only used buffers without host
+                        // backing. Resume normal host imports for the tail.
+                        if (pairedSignal) importSegment = YES;
+                        pairedSignal = nil;
                     }
                     continue;
                 }
@@ -7231,7 +7846,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                     break;
                 }
                 // brc == 0: layout/overlap requires CPU fallback; finish recorded GPU work first.
-                finishSegmentBatch(renderBatch, renderUploads, NO);
+                finishSegmentBatch(renderBatch, renderUploads, NO, nil);
                 renderBatch = NULL;
                 if (deferredDma.count && !rn_finish_dma_import(&deferredDma, st != MTLCommandBufferStatusError)) {
                     [self fail:@"the IOSurface read lock could not be released"];
@@ -7261,14 +7876,17 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                         while (output && output->parent) output = output->parent;
                         for (unsigned copy = 0; copy < scanoutCount; copy++) {
                             if (output != scanout.copies[copy].texture) continue;
-                            for (RNDraw *draw in finalPass->draws) {
+                            for (uint32_t di = 0; di < finalPass->drawCount; di++) {
+                                const RNDraw *draw = &finalPass->draws[di];
                                 RedNaviMTLRenderPipelineState *pipeline = draw->pso;
                                 if (!pipeline) continue;
                                 for (unsigned stage = 0; stage < 2; stage++) {
+                                    if (!draw->texMask[stage]) continue;
                                     for (unsigned i = 0; i < pipeline->n[stage]; i++) {
                                         if ((pipeline->kind[stage][i] & 0xff) != RN_VK_SAMPLED_IMAGE) continue;
                                         unsigned first = pipeline->mi[stage][i], count = MAX(1u, pipeline->count[stage][i]);
                                         for (unsigned j = 0; j < count && first + j < RN_MTL_MAX_TEXTURES; j++) {
+                                            if (!((draw->texMask[stage] >> (first + j)) & 1ull)) continue;
                                             RedNaviMTLTexture *source = draw->texs[stage][first + j];
                                             while (source && source->parent) source = source->parent;
                                             if (source && source->surf && ![disallowSharedExport containsObject:source]) {
@@ -7299,7 +7917,8 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                         }
                     }
                 }
-                const BOOL endOfSeg = rec == lastRecord || (index + 1 < records.count && rn_sync_record(records[index + 1]));
+                id next = index + 1 < records.count ? records[index + 1] : nil;
+                const BOOL endOfSeg = rec == lastRecord || rn_sync_record(next);
                 if (endOfSeg && st != MTLCommandBufferStatusError)
                     rn_encode_shared_surface_exports(renderBatch, sharedConn, surfWritten, scanout.copies, scanoutCount, disallowSharedExport, &sharedExported);
                 if (frame && (rec == lastRecord || st == MTLCommandBufferStatusError)) {
@@ -7312,7 +7931,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                     ([records[index + 1] isKindOfClass:[RNRenderPass class]] ||
                      ([records[index + 1] isKindOfClass:[RNBlit class]] && rn_blit_can_run_on_gpu(records[index + 1]))))
                     rn_vk_render_batch_defer_readbacks(renderBatch);
-                finishSegmentBatch(renderBatch, renderUploads, endOfSeg && st != MTLCommandBufferStatusError);
+                finishSegmentBatch(renderBatch, renderUploads, endOfSeg && st != MTLCommandBufferStatusError, next);
                 renderBatch = NULL;
                 if (deferredDma.count && !rn_finish_dma_import(&deferredDma, st != MTLCommandBufferStatusError))
                     [self fail:@"the IOSurface read lock could not be released"];
@@ -7331,12 +7950,15 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
             if (!op->ticket) [self fail:@"fence has no matching update or belongs to another device"];
             else if (op->wait) {
                 [self publishScheduled];
+                if (env->gpuSync && [op->ticket isSignaled]) continue;
                 if (executionQueue) rn_frame_leave(nil);
                 BOOL ready = [op->ticket wait];
                 if (executionQueue) rn_frame_enter(nil);
                 if (!ready) [self fail:@"waiting for the fence timed out"];
-            } else if (rn_vk_resource_barrier(vk)) [op->ticket signal];
-            else [self fail:@"the GPU fence barrier failed"];
+            } else if (foldedFenceUpdate == op || rn_vk_resource_barrier(vk)) {
+                foldedFenceUpdate = nil;
+                [op->ticket signal];
+            } else [self fail:@"the GPU fence barrier failed"];
             continue;
         }
         if ([rec isKindOfClass:[RNEventOp class]]) {
@@ -7350,6 +7972,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
             }
             else {
                 [self publishScheduled];
+                if (env->gpuSync && o->event.signaledValue >= o->value) continue;
                 if (executionQueue) rn_frame_leave(nil);
                 BOOL ready = [o->event waitFor:o->value timeoutMS:10000];
                 if (executionQueue) rn_frame_enter(nil);
@@ -7357,7 +7980,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
             }
             continue;
         }
-        RNDispatch *d = rec;
+        RNDispatch *d = dispatch;
         RedNaviMTLComputePipelineState *p = d->pso;
         if (!p->c) { rn_log("a dispatch of a compute pipeline that could not be built does nothing"); continue; }
         rn_vk_compute *compute = p->c;
@@ -7383,48 +8006,28 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
             }
         }
         rn_vk_arg av[RN_VK_MAX_BINDINGS];
-        memset(av, 0, sizeof(av));
         NSMutableArray<NSValue *> *temps = [NSMutableArray new];
-        NSString *bad = rn_bind_args(vk, NULL, nbind, kind, metalIndex, counts, d->bufs, d->offs, d->bytesAt, d->texs, d->samps,
-            d->hasSampLod, d->sampLodMin, d->sampLodMax, av, temps, rn_vk_compute_constants(compute));
+        NSString *bad = rn_bind_dispatch_args(vk, NULL, d, compute, nbind, kind, metalIndex, counts, av, temps);
         if (bad) { rn_finish_uploads(vk, temps, YES); [self fail:bad]; break; }
         const uint32_t groups[3] = {(uint32_t)d->groups.width, (uint32_t)d->groups.height, (uint32_t)d->groups.depth};
         const uint32_t local[3] = {(uint32_t)d->tpt.width, (uint32_t)d->tpt.height, (uint32_t)d->tpt.depth};
-        uint32_t grid[3] = {(uint32_t)d->threads.width, (uint32_t)d->threads.height, (uint32_t)d->threads.depth};
+        const uint32_t grid[3] = {(uint32_t)d->threads.width, (uint32_t)d->threads.height, (uint32_t)d->threads.depth};
         const void *push = d->pushLen ? d->push : NULL;
         int rc;
-        if (d->indirect && !p->dyn) {
-            rc = rn_vk_dispatch_indirect(vk, compute, av, push, local, d->indirect->b, d->offset);
-        } else if (d->indirect) {
-            // Translated kernels also consume the total grid dimensions in
-            // push constants. Snapshot the three GPU-produced counts after
-            // completion and visibility of earlier work on this queue.
-            const NSUInteger length = d->indirect->len;
-            uint32_t counts[3];
-            if (d->offset % 4 || d->offset > length || sizeof(counts) > length - d->offset) rc = 4;
-            else if (!rn_vk_resource_barrier(vk)) rc = 3;
-            else {
-                const uint8_t *base = rn_vk_buffer_contents(d->indirect->b);
-                if (base) {
-                    memcpy(counts, base + d->offset, sizeof(counts));
-                    rc = 0;
-                } else {
-                    rn_vk_buffer *stage = rn_vk_upload_acquire(vk, sizeof(counts));
-                    if (!stage || !rn_vk_buffer_copy(vk, d->indirect->b, d->offset, stage, 0, sizeof(counts))) {
-                        if (stage) rn_vk_buffer_destroy(vk, stage);
-                        rc = 3;
-                    } else {
-                        memcpy(counts, rn_vk_buffer_contents(stage), sizeof(counts));
-                        rn_vk_upload_release(vk, stage);
-                        rc = 0;
-                    }
-                }
-                if (!rc) {
-                    if (__builtin_mul_overflow(counts[0], local[0], &grid[0]) || __builtin_mul_overflow(counts[1], local[1], &grid[1]) ||
-                        __builtin_mul_overflow(counts[2], local[2], &grid[2])) rc = 5;
-                    else if (!counts[0] || !counts[1] || !counts[2]) rc = 0;
-                    else rc = rn_vk_dispatch_threads(vk, compute, av, grid, local);
-                }
+        if (d->indirect) {
+            if (d->offset % 4 || d->offset > d->indirect->len || 3 * sizeof(uint32_t) > d->indirect->len - d->offset) rc = 4;
+            else if (batchIndirect) {
+                rc = rn_vk_render_batch_dispatch_indirect(renderBatch, compute, av, push, local, d->indirect->b, d->offset);
+                // An encoding refusal leaves the producer intact. Submit
+                // it even when there is no consumer to run.
+                const int result = rn_vk_render_batch_finish(renderBatch);
+                renderBatch = NULL;
+                rn_finish_uploads(vk, renderUploads, result == 0 || result == 5);
+                [renderUploads removeAllObjects];
+                if (!result || result == 5) batchFirst = NSNotFound;
+                if (result) rc = result;
+            } else {
+                rc = rn_vk_dispatch_indirect(vk, compute, av, push, local, d->indirect->b, d->offset);
             }
         } else {
             rc = p->dyn ? rn_vk_dispatch_threads(vk, compute, av, grid, local) : rn_vk_dispatch(vk, compute, av, push, groups, local);
@@ -7520,30 +8123,38 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
         if (profile && surfWritten.count)
             rn_log("compositor stages: input %.3f ms, execution %.3f ms, IOSurface output %.3f ms",
                 (imported - start) / 1e6, (rendered - imported) / 1e6, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - rendered) / 1e6);
-        if (rn_trace_file_present())
-            for (id rec in self->records) if ([rec isKindOfClass:[RNRenderPass class]]) { RNRenderPass *rp = rec; if (rp->nt && rp->tex[0]) rn_trace_dump(rp->tex[0], (unsigned)rp->draws.count); }
+        if (allowTrace && rn_trace_file_present())
+            for (id rec in self->records) if ([rec isKindOfClass:[RNRenderPass class]]) { RNRenderPass *rp = rec; if (rp->nt && rp->tex[0]) rn_trace_dump(rp->tex[0], (unsigned)rp->drawCount); }
         [RedNaviMTLBuffer syncNoCopyIn:NO forBuffers:noCopy];
         if (self->st != MTLCommandBufferStatusError)
             [self presentQueuedDrawables];
     };
 
+    if (rn_frame_dependency_failed(frame)) [self fail:@"a GPU dependency's producer failed"];
     if (frame && renderBatch && st == MTLCommandBufferStatusError) {
         rn_vk_render_batch_abort(renderBatch);
         finishHostExports(asyncExportTex, asyncExportStart, NO);
         rn_finish_uploads(vk, renderUploads, YES);
     } else if (frame && renderBatch) {
+        RNFrameSubmission submitContext = {(__bridge void *)self, (__bridge void *)frame};
         rn_vk_submit_observer previous = rn_vk_observe_submits((rn_vk_submit_observer){
-            rn_command_accepted, (__bridge void *)self});
+            rn_frame_accepted, &submitContext});
         int rc = rn_vk_render_batch_submit(renderBatch);
         rn_vk_observe_submits(previous);
         if (!rc) {
             dispatch_async(frameRetirement, ^{
                 @autoreleasepool {
+#ifdef RN_MTL_OFFSCREEN_TEST
+                    // Separate GPU submission from host retirement in the test without blocking GPU work.
+                    const char *delay = getenv("RN_MTL_TEST_RETIRE_DELAY_MS");
+                    if (delay) usleep((useconds_t)MIN(strtoul(delay, NULL, 10), 1000ul) * 1000u);
+#endif
                     const int result = rn_vk_render_batch_retire(renderBatch);
                     if (result) {
                         frameOverlapDisabled = true;
                         [self fail:[NSString stringWithFormat:@"render submission failed (%d)", result]];
                     }
+                    if (!result && rn_frame_dependency_failed(frame)) [self fail:@"a GPU dependency's producer failed"];
                     if (result == RN_VK_UNCONFIRMED) {
                         // Keep the recorded resources and raw uploads alive. The
                         // unconfirmed copy may still own its scanout reservation.
@@ -7553,11 +8164,11 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                         finishHostExports(asyncExportTex, asyncExportStart, result == 0);
                         rn_finish_uploads(vk, renderUploads, result == 0);
                         finishHandoff();
-                        if (self->st != MTLCommandBufferStatusError && frame->trailingSignals.count) {
-                            for (RNEventOp *op in frame->trailingSignals)
-                                [op->event signalValueAtLeast:op->value];
-                        }
                     }
+                    atomic_store(&frame->gpuFailed, self->st == MTLCommandBufferStatusError);
+                    if (!atomic_load(&frame->gpuFailed))
+                        for (id signal in frame->trailingSignals) rn_frame_publish_signal(signal);
+                    frame->gpuPredecessors = nil;
                     self->kernelEndTime_ = rn_now_sec();
                     self->gpuEndTime_ = self->kernelEndTime_;
                     [self publishCompletion];
