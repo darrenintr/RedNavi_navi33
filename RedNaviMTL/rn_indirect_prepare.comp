@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Counts { uint words[]; } counts;
+layout(set = 0, binding = 1, std430) writeonly buffer Command { uint words[]; } command;
+layout(push_constant, std430) uniform Params {
+    uint sourceWord;
+    uint regionWord;
+    uint regionBytes;
+    uint localX, localY, localZ;
+    uint maxX, maxY, maxZ;
+    uint threadLimitX, threadLimitY, threadLimitZ;
+} params;
+
+void main() {
+    uint src = params.sourceWord;
+    uvec3 groups = uvec3(counts.words[src], counts.words[src + 1], counts.words[src + 2]);
+    uvec3 size = uvec3(params.localX, params.localY, params.localZ);
+    uvec3 limit = uvec3(params.maxX, params.maxY, params.maxZ);
+    bool emptyGrid = any(equal(groups, uvec3(0)));
+    bool invalid = any(greaterThan(groups, uvec3(params.threadLimitX, params.threadLimitY, params.threadLimitZ))) ||
+                   (!emptyGrid && any(greaterThan(groups, limit)));
+    uvec3 dispatch = invalid || emptyGrid ? uvec3(0) : groups;
+    command.words[0] = dispatch.x;
+    command.words[1] = dispatch.y;
+    command.words[2] = dispatch.z;
+    command.words[3] = uint(invalid);
+
+    uint dst = params.regionWord;
+    uvec3 grid = dispatch * size;
+    if (params.regionBytes == 32) {
+        // Native DispatchRegion: group base, packed nominal size, grid, flags.
+        command.words[dst] = 0;
+        command.words[dst + 1] = 0;
+        command.words[dst + 2] = 0;
+        uvec3 packed = size - uvec3(1);
+        command.words[dst + 3] = packed.x | (packed.y << 10) | (packed.z << 20);
+        command.words[dst + 4] = grid.x;
+        command.words[dst + 5] = grid.y;
+        command.words[dst + 6] = grid.z;
+        command.words[dst + 7] = 0;
+    } else if (params.regionBytes == 48) {
+        // Legacy DispatchRegion: grid, thread base, group base, group grid.
+        command.words[dst] = grid.x;
+        command.words[dst + 1] = grid.y;
+        command.words[dst + 2] = grid.z;
+        for (uint i = 3; i < 9; i++) command.words[dst + i] = 0;
+        command.words[dst + 9] = dispatch.x;
+        command.words[dst + 10] = dispatch.y;
+        command.words[dst + 11] = dispatch.z;
+    }
+}

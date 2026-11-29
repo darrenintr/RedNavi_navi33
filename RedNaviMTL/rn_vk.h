@@ -215,6 +215,7 @@ int rn_vk_surface_copy_from_host(rn_vk *vk, rn_vk_image *root, rn_vk_buffer *sou
 int rn_vk_surfaces_copy_from_host(rn_vk *vk, const rn_vk_host_copy *copies, unsigned count);
 int rn_vk_image_is_initialized(const rn_vk_image *img);
 int rn_vk_image_has_host_upload(const rn_vk_image *img);
+int rn_vk_image_is_device_only(const rn_vk_image *img);
 // The host copy of the image is not older than what the GPU holds: it has a staging buffer and no GPU write since the last host copy.
 int rn_vk_image_host_copy_current(const rn_vk_image *img);
 int rn_vk_image_mirror_valid(const rn_vk_image *img);
@@ -313,7 +314,9 @@ typedef struct { rn_vk_buffer *buffer; uint64_t offset; rn_vk_image *image; rn_v
 // rn_vk_storage_offset_alignment(); a binding that is not is refused (return 4). Return 6: a resource is missing or of the wrong kind.
 int rn_vk_dispatch(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, const void *push, const uint32_t groups[3], const uint32_t local[3]);
 int rn_vk_dispatch_indirect(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, const void *push,
-    const uint32_t local[3], const rn_vk_buffer *indirect, uint64_t offset);
+    const uint32_t local[3], rn_vk_buffer *indirect, uint64_t offset);
+// A buffer-only indirect dispatch can end an existing synchronous render or blit batch.
+int rn_vk_compute_can_batch_indirect(const rn_vk_compute *c);
 // For specialize_local_size 2: a grid of `threads` threads in threadgroups of `tpt`, any size (the edges get smaller threadgroups, as with Metal's dispatchThreads:).
 // Returns what rn_vk_dispatch returns.
 int rn_vk_dispatch_threads(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, const uint32_t threads[3], const uint32_t tpt[3]);
@@ -430,6 +433,10 @@ int rn_vk_render_batch_copy_buffer(rn_vk_render_batch *batch, rn_vk_buffer *src,
 int rn_vk_render_batch_fill_buffer(rn_vk_render_batch *batch, rn_vk_buffer *dst, uint64_t dst_off, uint64_t size, uint8_t value, rn_vk_buffer **out_scratch);
 // Blit aspect selector for buffer<->image copies on depth/stencil textures (0: default aspect, 1: depth only, 2: stencil only).
 enum { RN_VK_BLIT_ASPECT_DEFAULT = 0, RN_VK_BLIT_ASPECT_DEPTH = 1, RN_VK_BLIT_ASPECT_STENCIL = 2 };
+// Validate a direct buffer/image copy in either direction without recording.
+int rn_vk_buffer_image_copy_can_encode(const rn_vk_image *image, uint32_t level, uint32_t slice,
+    uint32_t ox, uint32_t oy, uint32_t oz, uint32_t w, uint32_t h, uint32_t d,
+    const rn_vk_buffer *buffer, uint64_t off, uint64_t bpr, uint64_t bpi, uint32_t aspect_sel);
 int rn_vk_render_batch_copy_buffer_to_image(rn_vk_render_batch *batch, rn_vk_buffer *src, uint64_t src_off, uint64_t bpr, uint64_t bpi,
     rn_vk_image *dst, uint32_t level, uint32_t slice, uint32_t ox, uint32_t oy, uint32_t oz, uint32_t w, uint32_t h, uint32_t d);
 int rn_vk_render_batch_copy_buffer_to_image_aspect(rn_vk_render_batch *batch, rn_vk_buffer *src, uint64_t src_off, uint64_t bpr, uint64_t bpi,
@@ -438,8 +445,12 @@ int rn_vk_render_batch_copy_image_to_buffer(rn_vk_render_batch *batch, rn_vk_ima
     uint32_t ox, uint32_t oy, uint32_t oz, uint32_t w, uint32_t h, uint32_t d, rn_vk_buffer *dst, uint64_t dst_off, uint64_t bpr, uint64_t bpi);
 int rn_vk_render_batch_copy_image_to_buffer_aspect(rn_vk_render_batch *batch, rn_vk_image *src, uint32_t level, uint32_t slice,
     uint32_t ox, uint32_t oy, uint32_t oz, uint32_t w, uint32_t h, uint32_t d, rn_vk_buffer *dst, uint64_t dst_off, uint64_t bpr, uint64_t bpi, uint32_t aspect_sel);
+// Validate the regions for a direct copy without recording or realizing any image.
+int rn_vk_image_copy_can_encode(const rn_vk_image *src, uint32_t sl, uint32_t ss, uint32_t sx, uint32_t sy, uint32_t sz,
+    const rn_vk_image *dst, uint32_t dl, uint32_t ds, uint32_t dx, uint32_t dy, uint32_t dz, uint32_t w, uint32_t h, uint32_t d);
 int rn_vk_render_batch_copy_image_subresource(rn_vk_render_batch *batch, rn_vk_image *src, uint32_t sl, uint32_t ss, uint32_t sx, uint32_t sy, uint32_t sz,
     rn_vk_image *dst, uint32_t dl, uint32_t ds, uint32_t dx, uint32_t dy, uint32_t dz, uint32_t w, uint32_t h, uint32_t d);
+int rn_vk_image_mipmaps_can_encode(const rn_vk_image *image);
 int rn_vk_render_batch_generate_mipmaps(rn_vk_render_batch *batch, rn_vk_image *image);
 
 // Timestamp counter sample pools (MTLCounterSampleBuffer / MTLCommonCounterSetTimestamp).
@@ -489,6 +500,13 @@ void rn_vk_set_hang_reporter(rn_vk_hang_reporter reporter, void *ctx);
 int rn_vk_device_failed(rn_vk *vk);
 int rn_vk_device_quarantined(rn_vk *vk);
 int rn_vk_render_batch_finish(rn_vk_render_batch *batch);
+int rn_vk_compute_uses_buffers_only(const rn_vk_compute *c);
+int rn_vk_render_batch_dispatch_direct(rn_vk_render_batch *batch, rn_vk_compute *c, const rn_vk_arg *args,
+    const void *push, const uint32_t groups[3], const uint32_t grid[3], const uint32_t local[3]);
+// Append the last operation to a synchronous batch. Finish returns 5 if the
+// GPU rejected the counts, after allowing earlier operations to retire.
+int rn_vk_render_batch_dispatch_indirect(rn_vk_render_batch *batch, rn_vk_compute *c, const rn_vk_arg *args,
+    const void *push, const uint32_t local[3], rn_vk_buffer *indirect, uint64_t offset);
 // Debug aid for a pass capture: while rn_vk_snap_on is set, a render pass into a window-sized BGRA8 target copies the target after some of its draws (the first six, every 16th, the last) and
 // hands the pixels to rn_vk_snap_hook once the batch has run. It shows which draw of a pass changes a given region.
 extern int rn_vk_snap_on, rn_vk_snap_small; extern unsigned rn_vk_snap_seq;
@@ -498,6 +516,8 @@ int rn_vk_image_verify(rn_vk *vk, rn_vk_image *im, size_t *ndiff, size_t *first,
 void *rn_vk_symbol(rn_vk *vk, const char *name);   // dlsym in the Vulkan driver library
 int rn_vk_image_copy(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst);   // whole image to an image of the same size and format on the card, waited for
 int rn_vk_image_copy_region(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst, uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h);
+// Orders earlier GPU writes before subsequent commands on this queue.
+void rn_vk_render_batch_resource_barrier(rn_vk_render_batch *batch);
 int rn_vk_resource_barrier(rn_vk *vk);
 
 // The test of tools/mtl_init_harness: the compute shader of mesa-bridge/test/vk_dispatch.comp (v[i] = i * 3 + 7, 64 invocations per group). Prints to stderr, returns 0 when every value is right.
