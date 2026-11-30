@@ -18,6 +18,8 @@ jobs:
       - uses: actions/checkout@v5
       - name: Catalogue is fresh and well formed
         run: python3 tools/rn_catalogue.py validate
+      - name: Conformance report handles failed gates
+        run: python3 -m unittest discover -s tests/host -p test_rn_catalogue.py
 
   host-linux:
     runs-on: ubuntu-latest

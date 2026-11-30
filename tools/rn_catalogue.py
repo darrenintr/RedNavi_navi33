@@ -188,28 +188,29 @@ def run_hardware_offscreen(cases, logdir, env, only):
         for c in cases:
             results[c["id"]] = {"status": "error", "duration": 0, "log": build_log,
                                 "note": "the offscreen build failed"}
-        return results
+        return results, rc
     start = time.time()
     with open(suitelog, "wb") as log:
         rc, _ = sh("sh scripts/rn_metal_preflight.sh build/Release", timeout=3600, log=log)
     suite_dt = time.time() - start
-    text = open(suitelog, errors="replace").read() if os.path.exists(suitelog) else ""
+    with open(suitelog, errors="replace") as log:
+        text = log.read()
     passes = set(PASS_RE.findall(text))
     fails = set(FAIL_RE.findall(text))
     for c in cases:
         name = c["run"].get("preflight", "")
         if only and c["id"] not in only:
             continue
-        if name in passes:
-            st = "pass"
-        elif name in fails:
+        if name in fails:
             st = "fail"
+        elif name in passes:
+            st = "pass"
         else:
             st = "skip"
         results[c["id"]] = {"status": st, "duration": None, "log": suitelog,
                             "note": None if st != "skip" else "no PASS/FAIL line in the suite log",
                             "suite_duration": round(suite_dt, 3)}
-    return results
+    return results, rc
 
 
 def run_software_vulkan(cases, logdir, env, only):
@@ -220,15 +221,16 @@ def run_software_vulkan(cases, logdir, env, only):
         for c in cases:
             results[c["id"]] = {"status": "skip", "duration": 0, "log": None,
                                 "note": "missing environment: " + ",".join(missing)}
-        return results
+        return results, None
     suitelog = os.path.join(logdir, "software-vulkan-suite.log")
     start = time.time()
     with open(suitelog, "wb") as log:
         rc, _ = sh("sh scripts/test_metal_software_vulkan.sh", timeout=3600, log=log)
     suite_dt = time.time() - start
-    text = open(suitelog, errors="replace").read() if os.path.exists(suitelog) else ""
-    # Sections start with `== name`; a failure is `name: FAILED` anywhere on a line.
-    failed = set(re.findall(r"^([A-Za-z0-9_-]+): FAILED", text, re.M))
+    with open(suitelog, errors="replace") as log:
+        text = log.read()
+    # Variants use the same case name with a parenthesized configuration.
+    failed = set(re.findall(r"^([A-Za-z0-9_-]+)(?: \([^\n)]*\))?: FAILED\b", text, re.M))
     sections = set(re.findall(r"^== ([A-Za-z0-9_-]+)", text, re.M))
     for c in cases:
         name = c["run"].get("software_vulkan", "")
@@ -241,10 +243,10 @@ def run_software_vulkan(cases, logdir, env, only):
         results[c["id"]] = {"status": st, "duration": None, "log": suitelog,
                             "note": None if st != "skip" else "section never ran",
                             "suite_duration": round(suite_dt, 3)}
-    return results
+    return results, rc
 
 
-def write_results(lane, outdir, env, results, expected_map):
+def write_results(lane, outdir, env, results, expected_map, gate_exit_status=None):
     deviations = []
     cases_out = {}
     for cid, r in sorted(results.items()):
@@ -260,6 +262,8 @@ def write_results(lane, outdir, env, results, expected_map):
         "cases": cases_out,
         "deviations": [{"case": c, "got": g, "expected": w} for c, g, w in deviations],
     }
+    if gate_exit_status is not None:
+        doc["gate_exit_status"] = gate_exit_status
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     path = os.path.join(outdir, "results-%s-%s.json" % (lane, stamp))
     with open(path, "w") as f:
@@ -322,6 +326,10 @@ def cmd_run(args):
         return 2
     if args.case:
         wanted = set(args.case)
+        unknown = wanted - {c["id"] for c in cases}
+        if unknown:
+            print("unknown cases in %s: %s" % (args.lane, ", ".join(sorted(unknown))))
+            return 2
         cases = [c for c in cases if c["id"] in wanted]
     outdir = args.out or os.path.join(ROOT, "build", "conformance")
     logdir = os.path.join(outdir, "logs-" + args.lane + "-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
@@ -330,15 +338,19 @@ def cmd_run(args):
     env["lane"] = args.lane
     expected_map = load_expected().get("cases", {})
     results = {}
+    gate_exit_status = None
 
     if args.lane == "host":
         if not args.skip_gate:
             gate_log = os.path.join(logdir, "make-test-gate.log")
             with open(gate_log, "wb") as log:
-                rc, dt = sh("make test", timeout=3600, log=log)
-            print("make test gate: %s (%.0fs)" % ("pass" if rc == 0 else "FAIL", dt))
+                gate_exit_status, dt = sh("make test", timeout=3600, log=log)
+            print("make test gate: %s (%.0fs)" % ("pass" if gate_exit_status == 0 else "FAIL", dt))
         for c in cases:
-            st, dt, logpath, note = run_host(c, logdir, env, args.skip_gate)
+            if gate_exit_status:
+                st, dt, logpath, note = "error", 0, gate_log, "make test gate failed"
+            else:
+                st, dt, logpath, note = run_host(c, logdir, env, args.skip_gate)
             results[c["id"]] = {"status": st, "duration": round(dt, 3), "log": logpath, "note": note}
             print("%-52s %s" % (c["id"], st))
     elif args.lane == "metal-host":
@@ -347,11 +359,11 @@ def cmd_run(args):
             results[c["id"]] = {"status": st, "duration": round(dt, 3), "log": logpath, "note": note}
             print("%-52s %s" % (c["id"], st))
     elif args.lane == "software-vulkan":
-        results = run_software_vulkan(cases, logdir, env, set(args.case or []))
+        results, gate_exit_status = run_software_vulkan(cases, logdir, env, set(args.case or []))
         for c in cases:
             print("%-52s %s" % (c["id"], results[c["id"]]["status"]))
     elif args.lane == "hardware-offscreen":
-        results = run_hardware_offscreen(cases, logdir, env, set(args.case or []))
+        results, gate_exit_status = run_hardware_offscreen(cases, logdir, env, set(args.case or []))
         for c in cases:
             if c["id"] in results:
                 print("%-52s %s" % (c["id"], results[c["id"]]["status"]))
@@ -369,18 +381,20 @@ def cmd_run(args):
         print("unknown lane", args.lane)
         return 2
 
-    path, deviations = write_results(args.lane, outdir, env, results, expected_map)
+    path, deviations = write_results(args.lane, outdir, env, results, expected_map, gate_exit_status)
     counts = {}
     for r in results.values():
         counts[r["status"]] = counts.get(r["status"], 0) + 1
     print("\n%s: %s" % (args.lane, " ".join("%s=%d" % (k, v) for k, v in sorted(counts.items()))))
     print("results: " + path)
+    if gate_exit_status:
+        print("%s gate exited with status %d" % (args.lane, gate_exit_status))
     if deviations:
         print("deviations from expected/v1.json:")
         for cid, got, want in deviations:
             print("  %-50s got=%s expected=%s" % (cid, got, want))
         return 1
-    return 0 if not counts.get("fail") and not counts.get("error") else 1
+    return 1 if gate_exit_status or counts.get("fail") or counts.get("error") else 0
 
 
 def percentile(values, q):
