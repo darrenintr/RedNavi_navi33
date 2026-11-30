@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Helemen7 and RedNavi contributors
+"""Generate tests/catalogue/catalogue.json, the machine-readable conformance catalogue.
+
+The host cases are extracted from the `test:` recipe of the root Makefile so the
+catalogue cannot drift from what `make test` actually runs.  Curated cases for the
+metal-host, software-vulkan, hardware-offscreen and hardware-integration lanes are
+written out explicitly below, with the invocations matching the scripts that own them.
+
+Classification of kind (positive/negative/boundary/randomized/concurrency) for host
+binaries is a documented heuristic: the generator scans the test source for the
+patterns in KIND_PATTERNS.  Human-curated cases carry their kinds verbatim.  The
+heuristic is a coverage description, not a claim about what a test proves; the
+oracle field says how a result is checked.
+
+Run: python3 tools/rn_catalogue_gen.py [--check]
+  --check   regenerate in memory and fail if the committed catalogue differs
+"""
+
+import json
+import os
+import re
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUT = os.path.join(ROOT, "tests", "catalogue", "catalogue.json")
+
+AREAS = {
+    "metal-api": "Metal frontend selectors, descriptors, encoders, pipeline state and reflection",
+    "air": "AIR bitcode translation, compiler ABI and cache identity",
+    "spirv": "SPIR-V structural validity of compiler output",
+    "memory": "Allocation, VM/GART, VRAM pools, suballocation and cache budgets",
+    "rendering": "Attachments, formats, blending, depth/stencil, MSAA, copies and reads",
+    "compute": "Dispatch geometry, threadgroup memory, indirect dispatch and push constants",
+    "sync": "Events, fences, encoder/queue ordering, cancellation and completion",
+    "resource-lifetime": "Root/view/alias lifetime, IOSurface identity and generation, purge and reuse",
+    "display": "Modes, scanout, vblank, compositor pixels and display handoff",
+    "video": "Codec bitstreams, decode session lifecycle and plane layout",
+    "abi": "UAPI layout/versioning, bridge wire contract and translator ABI",
+    "kernel-bringup": "Host-modeled probe, firmware, ASIC/IP and boot-ladder contracts",
+    "services": "SMU mailbox/telemetry/governor, interrupts and power services",
+    "admission": "Client admission, authorization and policy surface",
+}
+
+LANES = {
+    "host": {
+        "evidence": "E1",
+        "description": "Pure host contract tests; no GPU, no Metal, macOS or Linux.",
+        "ci": True,
+        "command": "make test",
+    },
+    "metal-host": {
+        "evidence": "E1",
+        "description": "rn_vk/plug-in logic exercised on a macOS host with the mock or null backend; no GPU required.",
+        "ci": True,
+    },
+    "software-vulkan": {
+        "evidence": "E2",
+        "description": "Real Vulkan execution on a CPU ICD (SwiftShader) including synthetic AIR translation; never touches a card.",
+        "ci": False,
+        "requires_env": ["RN_SWIFTSHADER_ICD", "RN_AIR_TRANSLATOR_DIR", "RN_AIR_PINNED_TRANSLATOR_DIR"],
+        "script": "scripts/test_metal_software_vulkan.sh",
+    },
+    "hardware-offscreen": {
+        "evidence": "E3",
+        "description": "RX 7600 executing offscreen Metal/Vulkan through the plug-in; no scanout, no WindowServer interaction.",
+        "ci": False,
+        "gate": "machine with org.rednavi.Navi33P4 loaded; never on CI runners",
+    },
+    "hardware-integration": {
+        "evidence": "E4",
+        "description": "Display compositing, mixed clients, repeated boots. Manual bench execution with rollback EFI present.",
+        "ci": False,
+        "gate": "manual",
+    },
+}
+
+ORACLES = {
+    "invariant": "Host-modeled contract invariants asserted inside the test",
+    "cpu-reference": "Exact comparison against a CPU-computed expectation",
+    "pixel-exact": "Exact pixel/color comparison of rendered output",
+    "spirv-val": "SPIR-V validator (tools/air_spirv_validate.c or external spirv-val)",
+    "self-check": "Internal consistency assertions; no independent oracle",
+    "vulkan-differential": "Same workload compared across software and hardware Vulkan",
+    "none-negative": "The case is itself a negative test; correct refusal is the expectation",
+}
+
+# Name-pattern classification of the host binaries.  First match wins for the area;
+# kinds accumulate from every matching rule plus the source scan below.
+AREA_RULES = [
+    (r"^navi33_vm|^rn_va_ranges|^dma_pages|^navi33_gart|^navi33_vram|^navi33_visible_pool|^navi33_allocator", "memory"),
+    (r"^navi33_smu", "services"),
+    (r"^navi33_irq", "services"),
+    (r"^navi33_dcn|^navi33_modeset|^navi33_fb|^rn_fb_interrupts|^mode_regs|^edid|^navi33_vbios_display|^rn_dcn_lab", "display"),
+    (r"^navi33_shared_surface|^rn_share", "resource-lifetime"),
+    (r"^navi33_probe_admission|^navi33_xnu_access", "admission"),
+    (r"^rn_queue_hang_policy", "sync"),
+    (r"^rn_vk_video", "video"),
+    (r"^compat", "kernel-bringup"),
+    (r"^asic|^navi33_m4_asic|^navi33_mmhub302|^navi33_facts|^navi33_dev_info|^navi33_address_spaces", "kernel-bringup"),
+    (r"^navi33_p|^navi33_bootstrap|^navi33_runtime|^navi33_linux_boot_parity|^navi33_rlc|^navi33_mp1|^mes_", "kernel-bringup"),
+    (r"^navi33_late_provider_open_audit|^navi33_fw_pri_dma_owner|^navi33_gc_queue_bringup", "kernel-bringup"),
+]
+
+# Source-scan heuristics for kinds.  Documented in tests/catalogue/README.md: these
+# describe coverage, they do not prove the negative path is correct.
+KIND_PATTERNS = [
+    ("negative", re.compile(r"reject|malformed|invalid|refuse|denied|deny|EINVAL|must not|must fail|negative", re.I)),
+    ("boundary", re.compile(r"boundary|overflow|underflow|align|clamp|edge|max_|_max|min_|_min|zero|empty", re.I)),
+    ("randomized", re.compile(r"\brand\b|random|srand|fuzz|seed", re.I)),
+    ("concurrency", re.compile(r"pthread|concurrent|thread", re.I)),
+]
+
+# Explicit kind/oracle overrides where the heuristic is known to mislead.
+OVERRIDES = {
+    "navi33_probe_admission_test": {"kinds": ["positive", "negative", "boundary"], "oracle": "invariant"},
+    "mes_runtime_reject_test": {"kinds": ["negative"], "oracle": "invariant"},
+    "rn_vk_video_test": {"kinds": ["positive", "negative", "boundary"], "oracle": "cpu-reference"},
+}
+
+PYTHON_UNittest_RE = re.compile(r"python3 -m unittest\s+(\S+)")
+
+
+def extract_host_cases():
+    """Parse the root Makefile test: recipe for binary and python invocations."""
+    lines = open(os.path.join(ROOT, "Makefile")).read().splitlines()
+    in_test = False
+    recipe = []
+    for line in lines:
+        if line.startswith("test:"):
+            in_test = True
+            continue
+        if in_test:
+            if line and not line[0] in " \t@":
+                break
+            recipe.append(line)
+    text = "\n".join(recipe)
+    binaries = []
+    for m in re.finditer(r"\./build/([A-Za-z0-9_-]+)", text):
+        name = m.group(1)
+        if name not in binaries:
+            binaries.append(name)
+    # Every python invocation is kept as its exact recipe line; the case id comes from
+    # the unittest -p pattern or the script name.
+    entries = []
+    for m in re.finditer(r"python3[^\n]*", text):
+        line = m.group(0).strip().rstrip("\\").strip()
+        pm = re.search(r"-p\s+'?([A-Za-z0-9_]+\.py)'?", line)
+        sm = re.search(r"(tests/host/([A-Za-z0-9_]+)\.py)", line)
+        if pm:
+            stem = pm.group(1)[:-3]
+        elif sm:
+            stem = sm.group(2)
+        else:
+            stem = None
+        entries.append((stem, line))
+    return binaries, entries
+
+
+def area_for(name):
+    for pat, area in AREA_RULES:
+        if re.match(pat, name):
+            return area
+    return "kernel-bringup"
+
+
+def source_for(name):
+    for ext in (".cpp", ".c", ".m"):
+        p = os.path.join(ROOT, "tests", "host", name + ext)
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def kinds_for(name, src):
+    if name in OVERRIDES:
+        return list(OVERRIDES[name]["kinds"])
+    kinds = {"positive"}
+    text = ""
+    if src:
+        try:
+            text = open(src, errors="replace").read()
+        except OSError:
+            text = ""
+    for kind, pat in KIND_PATTERNS:
+        if pat.search(text):
+            kinds.add(kind)
+    order = ["positive", "negative", "boundary", "randomized", "concurrency"]
+    return [k for k in order if k in kinds]
+
+
+def oracle_for(name):
+    if name in OVERRIDES:
+        return OVERRIDES[name].get("oracle", "invariant")
+    return "invariant"
+
+
+def host_cases():
+    binaries, entries = extract_host_cases()
+    cases = []
+    for b in binaries:
+        src = source_for(b)
+        cases.append({
+            "id": "host." + b[:-5] if b.endswith("_test") else "host." + b,
+            "area": area_for(b),
+            "kinds": kinds_for(b, src),
+            "oracle": oracle_for(b),
+            "lane": "host",
+            "run": {"binary": "build/" + b},
+            "timeout_seconds": 60,
+            "expected": "pass",
+            "classification_basis": "name-pattern and source scan" if b not in OVERRIDES else "curated override",
+        })
+    emitted = set()
+    for i, (stem, line) in enumerate(entries):
+        cid = "host.py." + (stem or ("invocation%d" % i))
+        if cid in emitted:
+            cid = "host.py.invocation%d" % i
+        emitted.add(cid)
+        cases.append({
+            "id": cid,
+            "area": area_for(stem or ""),
+            "kinds": ["positive", "negative"],
+            "oracle": "invariant",
+            "lane": "host",
+            "run": {"shell": line},
+            "timeout_seconds": 120,
+            "expected": "pass",
+            "classification_basis": "python invocation of the make test recipe, verbatim",
+        })
+    return binaries, cases
+
+
+# ---- curated lanes -------------------------------------------------------
+
+def preflight_cases():
+    """Parse the `run <name>` invocations of scripts/rn_metal_preflight.sh."""
+    path = os.path.join(ROOT, "scripts", "rn_metal_preflight.sh")
+    cases = []
+    if not os.path.exists(path):
+        return cases
+    area_map = [
+        (r"^vulkan", "memory"), (r"^compute", "compute"), (r"^blit", "rendering"),
+        (r"^events|^gpu-fences", "sync"), (r"^function-constants", "metal-api"),
+        (r"^external-buffer", "memory"), (r"^texture|^cube", "rendering"),
+        (r"^resource-heaps", "memory"), (r"^asset-reuse", "resource-lifetime"),
+        (r"^client-texture", "resource-lifetime"), (r"^iosurface", "resource-lifetime"),
+        (r"^frames-in-flight", "sync"), (r"^depth|^metal-attachments", "rendering"),
+        (r"^compositor", "display"),
+    ]
+    for line in open(path):
+        m = re.match(r"run ([A-Za-z0-9_-]+) ", line)
+        if not m:
+            continue
+        name = m.group(1)
+        area = "metal-api"
+        for pat, a in area_map:
+            if re.match(pat, name):
+                area = a
+                break
+        kinds = ["positive"]
+        if "concurrent" in name:
+            kinds.append("concurrency")
+        if "damage" in name or "noreuse" in name or "audit" in name:
+            kinds.append("negative")
+        cases.append({
+            "id": "hw.offscreen." + name,
+            "area": area,
+            "kinds": kinds,
+            "oracle": "pixel-exact" if area in ("display", "rendering") else "self-check",
+            "lane": "hardware-offscreen",
+            "run": {"preflight": name},
+            "timeout_seconds": 120,
+            "expected": "pass",
+            "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh",
+        })
+    return cases
+
+
+def software_vulkan_cases():
+    """Parse the `echo "== <name>` sections of scripts/test_metal_software_vulkan.sh."""
+    path = os.path.join(ROOT, "scripts", "test_metal_software_vulkan.sh")
+    cases = []
+    if not os.path.exists(path):
+        return cases
+    area_map = [
+        (r"visibility", "memory"), (r"inline-execute", "air"), (r"^fetch", "rendering"),
+        (r"air-fetch", "air"), (r"metal-fetch", "air"), (r"metal-msaa", "air"),
+        (r"compute-grid", "air"), (r"depth-compare", "air"), (r"kernel-facts", "air"),
+        (r"msaa", "rendering"), (r"depth", "rendering"), (r"ordered-fetch", "rendering"),
+    ]
+    seen = set()
+    for line in open(path):
+        m = re.match(r'echo "== ([A-Za-z0-9_-]+)', line)
+        if not m:
+            continue
+        name = m.group(1)
+        if name in seen:
+            continue
+        seen.add(name)
+        area = "rendering"
+        for pat, a in area_map:
+            if re.match(pat, name):
+                area = a
+                break
+        kinds = ["positive"]
+        if "unavailable" in name or "unreported" in line:
+            kinds = ["negative"]
+        cases.append({
+            "id": "swvk." + name,
+            "area": area,
+            "kinds": kinds,
+            "oracle": "cpu-reference",
+            "lane": "software-vulkan",
+            "run": {"software_vulkan": name},
+            "timeout_seconds": 180,
+            "expected": "pass",
+            "classification_basis": "curated; section parsed from scripts/test_metal_software_vulkan.sh",
+        })
+    return cases
+
+
+def metal_host_cases():
+    entries = [
+        ("metalhost.pipeline-trace", "metal-api", ["positive", "negative", "concurrency"], "self-check",
+         "mock frame ring, fence ordering, quarantine, recovery and IOSurface damage; python trace audit",
+         "make test-metal-pipeline"),
+        ("metalhost.descriptor-pool", "metal-api", ["positive", "negative", "boundary"], "self-check",
+         "descriptor pool reuse and cache on/off", "make test-metal-descriptor-pool"),
+        ("metalhost.descriptor-array", "metal-api", ["positive", "boundary"], "self-check",
+         "descriptor array writes", "make test-metal-descriptor-array"),
+        ("metalhost.command-lifecycle", "sync", ["positive", "negative", "concurrency"], "self-check",
+         "command buffer state machine with RN_MTL_ASYNC_FRAMES", "make test-metal-command-lifecycle"),
+        ("metalhost.hang", "sync", ["negative"], "self-check",
+         "hang policy state machine", "make test-metal-hang"),
+        ("metalhost.bridge-mock", "abi", ["positive", "negative"], "invariant",
+         "IOKit bridge against mock replies", "make -C mesa-bridge check-host"),
+        ("metalhost.air-spirv-validator", "spirv", ["positive", "negative", "boundary"], "spirv-val",
+         "the validator accepts valid and rejects malformed SPIR-V", "make test-air-spirv-validator"),
+    ]
+    cases = []
+    for cid, area, kinds, oracle, desc, cmd in entries:
+        cases.append({
+            "id": cid,
+            "area": area,
+            "kinds": kinds,
+            "oracle": oracle,
+            "lane": "metal-host",
+            "run": {"shell": cmd},
+            "timeout_seconds": 600,
+            "expected": "pass",
+            "classification_basis": "curated",
+            "notes": desc,
+        })
+    return cases
+
+
+def integration_cases():
+    entries = [
+        ("hw.integration.desktop-preflight", "display", ["positive"], "pixel-exact",
+         "34-check offscreen preflight on the live desktop driver, includes compositor pixel checks",
+         "make test-metal-desktop", "manual on the RX 7600 bench; never in CI"),
+        ("hw.integration.window-compositor", "display", ["positive"], "pixel-exact",
+         "a real window composited by the running WindowServer",
+         "make test-window-compositor", "GUI session of the bench machine"),
+        ("hw.integration.indirect-dispatch", "compute", ["positive"], "cpu-reference",
+         "GPU-validated indirect dispatch: dispatchThreadgroupsWithIndirectBuffer is checked inside the RN_COMPUTE_TEST case",
+         "covered by hw.offscreen.compute (mtl_init_harness.m indirect block); no separate invocation exists",
+         "documentation entry; do not execute"),
+    ]
+    cases = []
+    for cid, area, kinds, oracle, desc, cmd, gate in entries:
+        cases.append({
+            "id": cid,
+            "area": area,
+            "kinds": kinds,
+            "oracle": oracle,
+            "lane": "hardware-integration",
+            "run": {"shell": cmd},
+            "timeout_seconds": 900,
+            "expected": "pass",
+            "classification_basis": "curated",
+            "gate": gate,
+            "notes": desc,
+        })
+    return cases
+
+
+def main():
+    binaries, hosts = host_cases()
+    cases = hosts + metal_host_cases() + software_vulkan_cases() + preflight_cases() + integration_cases()
+    catalogue = {
+        "schema": "rednavi-conformance/1",
+        "generated_by": "tools/rn_catalogue_gen.py",
+        "areas": AREAS,
+        "lanes": LANES,
+        "oracles": ORACLES,
+        "cases": cases,
+    }
+    text = json.dumps(catalogue, indent=2, sort_keys=False) + "\n"
+    if "--check" in sys.argv:
+        existing = open(OUT).read() if os.path.exists(OUT) else ""
+        if existing != text:
+            print("catalogue.json is stale; run python3 tools/rn_catalogue_gen.py", file=sys.stderr)
+            return 1
+        print("catalogue.json is up to date (%d cases)" % len(cases))
+        return 0
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    with open(OUT, "w") as f:
+        f.write(text)
+    print("wrote %s: %d cases (%d host binaries)" % (OUT, len(cases), len(binaries)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

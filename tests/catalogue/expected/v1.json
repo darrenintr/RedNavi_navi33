@@ -1,0 +1,526 @@
+{
+  "version": 1,
+  "schema": "rednavi-conformance-expected/1",
+  "baseline_commit": "9699825dec88bcb646337f0ec6c438bc541ff057",
+  "notes": [
+    "Every case is expected to pass on a correctly configured bench machine (RX 7600, rednavi_host_import=1, the translator and ICD of the environment capture).",
+    "A skip is a deviation everywhere except the documented entries; an environment that cannot run a lane must say so in the results, not in this file.",
+    "Numeric tolerances for the metrics baseline live in docs/architecture/CONFORMANCE.md with the captured values; they are acceptance targets for regression comparison, not claims."
+  ],
+  "cases": {
+    "host.navi33_probe_admission": {
+      "status": "pass"
+    },
+    "host.navi33_address_spaces": {
+      "status": "pass"
+    },
+    "host.navi33_m4_asic": {
+      "status": "pass"
+    },
+    "host.navi33_mmhub302_regs": {
+      "status": "pass"
+    },
+    "host.compat": {
+      "status": "pass"
+    },
+    "host.edid": {
+      "status": "pass"
+    },
+    "host.mode_regs": {
+      "status": "pass"
+    },
+    "host.navi33_facts": {
+      "status": "pass"
+    },
+    "host.navi33_fb": {
+      "status": "pass"
+    },
+    "host.navi33_modeset": {
+      "status": "pass"
+    },
+    "host.navi33_vbios_display": {
+      "status": "pass"
+    },
+    "host.rn_fb_interrupts": {
+      "status": "pass"
+    },
+    "host.rn_dcn_lab": {
+      "status": "pass"
+    },
+    "host.navi33_dcn_scanout_queue": {
+      "status": "pass"
+    },
+    "host.navi33_p1": {
+      "status": "pass"
+    },
+    "host.navi33_p2": {
+      "status": "pass"
+    },
+    "host.navi33_runtime": {
+      "status": "pass"
+    },
+    "host.navi33_bootstrap": {
+      "status": "pass"
+    },
+    "host.navi33_p6_psp": {
+      "status": "pass"
+    },
+    "host.navi33_p6_psp_boot_plan": {
+      "status": "pass"
+    },
+    "host.navi33_p6_staging": {
+      "status": "pass"
+    },
+    "host.navi33_gart_owner": {
+      "status": "pass"
+    },
+    "host.navi33_fw_pri_dma_owner": {
+      "status": "pass"
+    },
+    "host.navi33_vram_reservation": {
+      "status": "pass"
+    },
+    "host.navi33_vram_ledger": {
+      "status": "pass"
+    },
+    "host.navi33_allocator_carve": {
+      "status": "pass"
+    },
+    "host.navi33_shared_surface": {
+      "status": "pass"
+    },
+    "host.navi33_p7_runtime": {
+      "status": "pass"
+    },
+    "host.navi33_p7_postpsp": {
+      "status": "pass"
+    },
+    "host.navi33_p7_tmr_plan": {
+      "status": "pass"
+    },
+    "host.navi33_vm_pool_layout": {
+      "status": "pass"
+    },
+    "host.navi33_p74_setup_tmr": {
+      "status": "pass"
+    },
+    "host.navi33_p75_sdma": {
+      "status": "pass"
+    },
+    "host.navi33_p76_sdma_th1": {
+      "status": "pass"
+    },
+    "host.navi33_p77_gc_pfp": {
+      "status": "pass"
+    },
+    "host.navi33_p78_gc_pfp_p0": {
+      "status": "pass"
+    },
+    "host.navi33_p79_gc_pfp_p1": {
+      "status": "pass"
+    },
+    "host.navi33_p710_gc_me": {
+      "status": "pass"
+    },
+    "host.navi33_p711_gc_me_p0": {
+      "status": "pass"
+    },
+    "host.navi33_p712_gc_me_p1": {
+      "status": "pass"
+    },
+    "host.navi33_p713_stage_expand": {
+      "status": "pass"
+    },
+    "host.navi33_p713_gc_mec": {
+      "status": "pass"
+    },
+    "host.navi33_p714_gc_mec_p0": {
+      "status": "pass"
+    },
+    "host.navi33_p715_gc_mec_p1": {
+      "status": "pass"
+    },
+    "host.navi33_p716_gc_mec_p2": {
+      "status": "pass"
+    },
+    "host.navi33_p717_gc_mec_p3": {
+      "status": "pass"
+    },
+    "host.navi33_p718_rlc_g": {
+      "status": "pass"
+    },
+    "host.navi33_p719_imu_i": {
+      "status": "pass"
+    },
+    "host.navi33_p720_imu_d": {
+      "status": "pass"
+    },
+    "host.navi33_p721_mes_sched_code": {
+      "status": "pass"
+    },
+    "host.navi33_p722_mes_sched_data": {
+      "status": "pass"
+    },
+    "host.navi33_p723_mes_kiq_code": {
+      "status": "pass"
+    },
+    "host.navi33_p724_mes_kiq_data": {
+      "status": "pass"
+    },
+    "host.navi33_p725_rlc_autoload": {
+      "status": "pass"
+    },
+    "host.navi33_rlc_readonly_preflight": {
+      "status": "pass"
+    },
+    "host.navi33_smu_mailbox_admission": {
+      "status": "pass"
+    },
+    "host.navi33_smu_mailbox_roundtrip": {
+      "status": "pass"
+    },
+    "host.navi33_smu_lifetime_latch": {
+      "status": "pass"
+    },
+    "host.navi33_smu_provider_owner_audit": {
+      "status": "pass"
+    },
+    "host.navi33_late_provider_open_audit": {
+      "status": "pass"
+    },
+    "host.navi33_xnu_access_evidence": {
+      "status": "pass"
+    },
+    "host.navi33_p735_passive_mp1_read_plan": {
+      "status": "pass"
+    },
+    "host.navi33_p736_mp1_response_sampler": {
+      "status": "pass"
+    },
+    "host.navi33_p737_passive_triplet": {
+      "status": "pass"
+    },
+    "host.navi33_smu_host_mutex": {
+      "status": "pass"
+    },
+    "host.navi33_smu_dpm": {
+      "status": "pass"
+    },
+    "host.navi33_smu_telemetry": {
+      "status": "pass"
+    },
+    "host.navi33_smu_governor": {
+      "status": "pass"
+    },
+    "host.navi33_mp1_fwflags_smn_probe": {
+      "status": "pass"
+    },
+    "host.navi33_gc_queue_bringup": {
+      "status": "pass"
+    },
+    "host.rn_queue_hang_policy": {
+      "status": "pass"
+    },
+    "host.navi33_p7_pmfw": {
+      "status": "pass"
+    },
+    "host.navi33_linux_boot_parity": {
+      "status": "pass"
+    },
+    "host.dma_pages": {
+      "status": "pass"
+    },
+    "host.mes_workspace": {
+      "status": "pass"
+    },
+    "host.navi33_vm_invalidate": {
+      "status": "pass"
+    },
+    "host.navi33_vm_plan": {
+      "status": "pass"
+    },
+    "host.navi33_vm": {
+      "status": "pass"
+    },
+    "host.navi33_vm_mux": {
+      "status": "pass"
+    },
+    "host.rn_va_ranges": {
+      "status": "pass"
+    },
+    "host.rn_share": {
+      "status": "pass"
+    },
+    "host.navi33_vram_pool": {
+      "status": "pass"
+    },
+    "host.navi33_visible_pool": {
+      "status": "pass"
+    },
+    "host.navi33_dev_info": {
+      "status": "pass"
+    },
+    "host.mes_runtime_reject": {
+      "status": "pass"
+    },
+    "host.mes_runtime_submit": {
+      "status": "pass"
+    },
+    "host.navi33_mes_reset": {
+      "status": "pass"
+    },
+    "host.navi33_irq_owner_policy": {
+      "status": "pass"
+    },
+    "host.navi33_irq_owner": {
+      "status": "pass"
+    },
+    "host.navi33_irq_eop": {
+      "status": "pass"
+    },
+    "host.asic": {
+      "status": "pass"
+    },
+    "host.rn_vk_video": {
+      "status": "pass"
+    },
+    "host.py.navi33_late_provider_static_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_xnu_access_review_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_mp1_source_inventory_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_p735_passive_mmio_source_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_p736_kernel_mmio_audit_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_p737_kernel_mmio_static_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_p737_transaction_evidence_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_p738_ownership_audit_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_p739_writer_provenance_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_smu_writer_audit_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_owner_snapshot_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_queue_hang_gate_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_vm_gate_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_irq_eop_mask_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_irq_gate_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_gfx_queue_gate_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_pci_resources_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_diag_isolation_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_p6_firmware_audit_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_p6_firmware_generator_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_smu_firmware_generator_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_sdma_firmware_generator_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_gc_pfp_firmware_generator_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_gc_me_firmware_generator_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_gc_mec_firmware_generator_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_gc_rlc_firmware_generator_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_gc_imu_firmware_generator_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_mes_firmware_generator_test": {
+      "status": "pass"
+    },
+    "host.py.compare_discovery_test": {
+      "status": "pass"
+    },
+    "host.py.decode_discovery_test": {
+      "status": "pass"
+    },
+    "metalhost.pipeline-trace": {
+      "status": "pass"
+    },
+    "metalhost.descriptor-pool": {
+      "status": "pass"
+    },
+    "metalhost.descriptor-array": {
+      "status": "pass"
+    },
+    "metalhost.command-lifecycle": {
+      "status": "pass"
+    },
+    "metalhost.hang": {
+      "status": "pass"
+    },
+    "metalhost.bridge-mock": {
+      "status": "pass"
+    },
+    "metalhost.air-spirv-validator": {
+      "status": "pass"
+    },
+    "swvk.visibility": {
+      "status": "pass"
+    },
+    "swvk.inline-execute": {
+      "status": "pass"
+    },
+    "swvk.fetch": {
+      "status": "pass"
+    },
+    "swvk.air-fetch": {
+      "status": "pass"
+    },
+    "swvk.metal-fetch": {
+      "status": "pass"
+    },
+    "swvk.metal-msaa": {
+      "status": "pass"
+    },
+    "swvk.compute-grid": {
+      "status": "pass"
+    },
+    "swvk.depth-compare": {
+      "status": "pass"
+    },
+    "swvk.kernel-facts": {
+      "status": "pass"
+    },
+    "swvk.depth-pass": {
+      "status": "pass"
+    },
+    "hw.offscreen.vulkan": {
+      "status": "pass"
+    },
+    "hw.offscreen.vulkan-direct": {
+      "status": "pass"
+    },
+    "hw.offscreen.vulkan-norecycle": {
+      "status": "pass"
+    },
+    "hw.offscreen.compute": {
+      "status": "pass"
+    },
+    "hw.offscreen.blit": {
+      "status": "pass"
+    },
+    "hw.offscreen.events": {
+      "status": "pass"
+    },
+    "hw.offscreen.function-constants": {
+      "status": "pass"
+    },
+    "hw.offscreen.gpu-fences": {
+      "status": "pass"
+    },
+    "hw.offscreen.external-buffer": {
+      "status": "pass"
+    },
+    "hw.offscreen.texture-formats": {
+      "status": "pass"
+    },
+    "hw.offscreen.texture-subresources": {
+      "status": "pass"
+    },
+    "hw.offscreen.cube-textures": {
+      "status": "pass"
+    },
+    "hw.offscreen.resource-heaps": {
+      "status": "pass"
+    },
+    "hw.offscreen.asset-reuse": {
+      "status": "pass"
+    },
+    "hw.offscreen.asset-reuse-damage": {
+      "status": "pass"
+    },
+    "hw.offscreen.asset-reuse-audit": {
+      "status": "pass"
+    },
+    "hw.offscreen.client-texture": {
+      "status": "pass"
+    },
+    "hw.offscreen.client-texture-sampled": {
+      "status": "pass"
+    },
+    "hw.offscreen.client-texture-noreuse": {
+      "status": "pass"
+    },
+    "hw.offscreen.iosurface-cpu-blit": {
+      "status": "pass"
+    },
+    "hw.offscreen.frames-in-flight": {
+      "status": "pass"
+    },
+    "hw.offscreen.texture-capabilities": {
+      "status": "pass"
+    },
+    "hw.offscreen.depth-stencil-msaa": {
+      "status": "pass"
+    },
+    "hw.offscreen.metal-attachments": {
+      "status": "pass"
+    },
+    "hw.offscreen.texture-pressure": {
+      "status": "pass"
+    },
+    "hw.offscreen.compositor": {
+      "status": "pass"
+    },
+    "hw.offscreen.compositor-4k": {
+      "status": "pass"
+    },
+    "hw.offscreen.compositor-assets": {
+      "status": "pass"
+    },
+    "hw.offscreen.compositor-concurrent": {
+      "status": "pass"
+    },
+    "hw.integration.desktop-preflight": {
+      "status": "pass"
+    },
+    "hw.integration.window-compositor": {
+      "status": "pass"
+    },
+    "hw.integration.indirect-dispatch": {
+      "status": "skip",
+      "note": "documentation entry: coverage lives in hw.offscreen.compute"
+    }
+  }
+}
