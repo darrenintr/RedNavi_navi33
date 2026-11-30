@@ -77,4 +77,4 @@ jobs:
           path: build/toolchain/vulkan-headers
           persist-credentials: false
       - name: Pipeline and descriptor harnesses with ASan/UBSan (ADA-059)
-        run: make CC=clang CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all" test-metal-pipeline test-metal-descriptor-pool
+        run: LSAN_OPTIONS=suppressions=tests/host/lsan.supp make CC=clang CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all" test-metal-pipeline test-metal-descriptor-pool

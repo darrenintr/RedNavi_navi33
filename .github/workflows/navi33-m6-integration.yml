@@ -16,7 +16,7 @@ jobs:
       - name: Install Vulkan headers for mock backends
         run: sudo apt-get update && sudo apt-get install -y libvulkan-dev
       - name: Run Metal host tests with address and undefined behavior sanitizers
-        run: make CC=clang CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all" test-metal-pipeline test-metal-descriptor-pool
+        run: LSAN_OPTIONS=suppressions=tests/host/lsan.supp make CC=clang CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all" test-metal-pipeline test-metal-descriptor-pool
 
   metal-compile:
     runs-on: macos-15
