@@ -1,7 +1,7 @@
 {
   "version": 1,
   "schema": "rednavi-conformance-expected/1",
-  "baseline_commit": "9699825dec88bcb646337f0ec6c438bc541ff057",
+  "baseline_commit": "cfeb68b3eb37f6d0291974df174fe774a4a99cd9",
   "notes": [
     "Every case is expected to pass on a correctly configured bench machine (RX 7600, rednavi_host_import=1, the translator and ICD of the environment capture).",
     "A skip is a deviation everywhere except the documented entries; an environment that cannot run a lane must say so in the results, not in this file.",
@@ -485,6 +485,9 @@
     "hw.offscreen.iosurface-cpu-blit": {
       "status": "pass"
     },
+    "hw.offscreen.iosurface-gpu-dma": {
+      "status": "pass"
+    },
     "hw.offscreen.frames-in-flight": {
       "status": "pass"
     },
@@ -510,6 +513,18 @@
       "status": "pass"
     },
     "hw.offscreen.compositor-concurrent": {
+      "status": "pass"
+    },
+    "hw.offscreen.texture-pressure-mixed": {
+      "status": "pass"
+    },
+    "hw.offscreen.texture-pressure-active": {
+      "status": "pass"
+    },
+    "hw.offscreen.texture-pressure-resize": {
+      "status": "pass"
+    },
+    "hw.offscreen.texture-pressure-concurrent": {
       "status": "pass"
     },
     "hw.integration.desktop-preflight": {

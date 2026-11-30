@@ -2639,6 +2639,21 @@
       "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
     },
     {
+      "id": "hw.offscreen.iosurface-gpu-dma",
+      "area": "resource-lifetime",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "self-check",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "iosurface-gpu-dma"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
       "id": "hw.offscreen.frames-in-flight",
       "area": "sync",
       "kinds": [
@@ -2773,6 +2788,67 @@
       "timeout_seconds": 120,
       "expected": "pass",
       "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.texture-pressure-mixed",
+      "area": "rendering",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "pixel-exact",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "texture-pressure-mixed"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; runtime expansion of the texture-pressure loop and the concurrent pair in scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.texture-pressure-active",
+      "area": "rendering",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "pixel-exact",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "texture-pressure-active"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; runtime expansion of the texture-pressure loop and the concurrent pair in scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.texture-pressure-resize",
+      "area": "rendering",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "pixel-exact",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "texture-pressure-resize"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; runtime expansion of the texture-pressure loop and the concurrent pair in scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.texture-pressure-concurrent",
+      "area": "rendering",
+      "kinds": [
+        "positive",
+        "concurrency"
+      ],
+      "oracle": "pixel-exact",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "texture-pressure-concurrent"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; runtime expansion of the texture-pressure loop and the concurrent pair in scripts/rn_metal_preflight.sh"
     },
     {
       "id": "hw.integration.desktop-preflight",

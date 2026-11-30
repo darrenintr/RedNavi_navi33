@@ -249,11 +249,7 @@ def preflight_cases():
         (r"^frames-in-flight", "sync"), (r"^depth|^metal-attachments", "rendering"),
         (r"^compositor", "display"),
     ]
-    for line in open(path):
-        m = re.match(r"run ([A-Za-z0-9_-]+) ", line)
-        if not m:
-            continue
-        name = m.group(1)
+    def emit(name, basis):
         area = "metal-api"
         for pat, a in area_map:
             if re.match(pat, name):
@@ -273,8 +269,19 @@ def preflight_cases():
             "run": {"preflight": name},
             "timeout_seconds": 120,
             "expected": "pass",
-            "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh",
+            "classification_basis": basis,
         })
+    seen = set()
+    for line in open(path):
+        m = re.match(r"\s*run ([A-Za-z0-9_-]+) ", line)
+        if m and m.group(1) not in seen:
+            seen.add(m.group(1))
+            emit(m.group(1), "curated; invocation parsed from scripts/rn_metal_preflight.sh")
+    # The shell loop expands these at runtime; the names are fixed by the script's profile list.
+    for name in ("texture-pressure-mixed", "texture-pressure-active", "texture-pressure-resize",
+                 "texture-pressure-concurrent"):
+        if name not in seen:
+            emit(name, "curated; runtime expansion of the texture-pressure loop and the concurrent pair in scripts/rn_metal_preflight.sh")
     return cases
 
 
