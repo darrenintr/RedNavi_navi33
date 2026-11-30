@@ -1588,7 +1588,9 @@
       "area": "kernel-bringup",
       "kinds": [
         "positive",
-        "boundary"
+        "negative",
+        "boundary",
+        "concurrency"
       ],
       "oracle": "invariant",
       "lane": "host",
