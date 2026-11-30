@@ -3048,6 +3048,8 @@ typedef struct {
     atomic_bool exported;
 } RNEventState;
 
+static const uint64_t rn_shared_event_poll_ns = 16 * NSEC_PER_MSEC;
+
 static void rn_wake_event(RNEventState *state, BOOL shared) {
     atomic_fetch_add(&state->generation, 1);
 #if __has_include(<os/os_sync_wait_on_address.h>)
@@ -3058,6 +3060,20 @@ static void rn_wake_event(RNEventState *state, BOOL shared) {
 #endif
 }
 
+static BOOL rn_wait_event_generation(RNEventState * _Nonnull state, uint32_t generation, uint64_t timeoutNS, BOOL shared) {
+#if __has_include(<os/os_sync_wait_on_address.h>)
+    if (rn_event_address_wait_enabled()) {
+        if (@available(macOS 14.4, *)) {
+            int ret = os_sync_wait_on_address_with_timeout(&state->generation, generation, sizeof(state->generation),
+                shared ? OS_SYNC_WAIT_ON_ADDRESS_SHARED : OS_SYNC_WAIT_ON_ADDRESS_NONE,
+                OS_CLOCK_MACH_ABSOLUTE_TIME, timeoutNS);
+            return ret >= 0 || errno == EINTR || errno == ETIMEDOUT;
+        }
+    }
+#endif
+    return NO;
+}
+
 static BOOL rn_wait_event(RNEventState *state, uint64_t value, uint64_t timeoutMS, BOOL shared) {
     const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     const uint64_t budget = timeoutMS <= UINT64_MAX / NSEC_PER_MSEC ? timeoutMS * NSEC_PER_MSEC : UINT64_MAX;
@@ -3066,20 +3082,10 @@ static BOOL rn_wait_event(RNEventState *state, uint64_t value, uint64_t timeoutM
         if (atomic_load(&state->value) >= value) return YES;
         uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
         if (elapsed >= budget) return NO;
-#if __has_include(<os/os_sync_wait_on_address.h>)
-        if (rn_event_address_wait_enabled()) {
-            if (@available(macOS 14.4, *)) {
-                // Older plug-ins store to the same shared word without waking its waiters.
-                uint64_t remaining = budget - elapsed;
-                if (atomic_load(&state->exported)) remaining = MIN(remaining, 16 * NSEC_PER_MSEC);
-                int ret = os_sync_wait_on_address_with_timeout(&state->generation, generation, sizeof(state->generation),
-                    shared ? OS_SYNC_WAIT_ON_ADDRESS_SHARED : OS_SYNC_WAIT_ON_ADDRESS_NONE,
-                    OS_CLOCK_MACH_ABSOLUTE_TIME, remaining);
-                if (ret >= 0 || errno == EINTR || errno == ETIMEDOUT || errno == EFAULT) continue;
-            }
-        }
-#endif
-        usleep(200);
+        // Older plug-ins store to the same shared word without waking its waiters.
+        uint64_t remaining = budget - elapsed;
+        if (atomic_load(&state->exported)) remaining = MIN(remaining, rn_shared_event_poll_ns);
+        if (!rn_wait_event_generation(state, generation, remaining, shared)) usleep(200);
     }
 }
 
@@ -3194,29 +3200,30 @@ static BOOL rn_wait_event(RNEventState *state, uint64_t value, uint64_t timeoutM
     if (shouldArm) crossProcWaiterArmed = YES;
     os_unfair_lock_unlock(&listenerLock);
     if (!shouldArm) return;
+    __weak RedNaviMTLSharedEvent *weakEvent = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
         for (;;) {
-            uint64_t target = UINT64_MAX;
-            os_unfair_lock_lock(&self->listenerLock);
-            for (RNEventListener *entry in self->listeners) {
-                if (entry->value < target) target = entry->value;
-            }
-            if (target == UINT64_MAX) {
-                self->crossProcWaiterArmed = NO;
-                os_unfair_lock_unlock(&self->listenerLock);
-                return;
-            }
-            os_unfair_lock_unlock(&self->listenerLock);
-            const BOOL ok = [self waitFor:target timeoutMS:60000];
-            const uint64_t cur = atomic_load_explicit(&self->state->value, memory_order_acquire);
-            [self drainListenersForValue:cur];
-            if (!ok) {
-                os_unfair_lock_lock(&self->listenerLock);
-                for (NSUInteger i = 0; i < self->listeners.count; ) {
-                    if (self->listeners[i]->value <= target) [self->listeners removeObjectAtIndex:i];
-                    else i++;
-                }
-                os_unfair_lock_unlock(&self->listenerLock);
+            @autoreleasepool {
+                // Keep the shared mapping alive for this wait, even if the
+                // caller releases its last reference on another thread.
+                __attribute__((objc_precise_lifetime)) RedNaviMTLSharedEvent *event = weakEvent;
+                if (!event) return;
+                // Snapshot the wake word before the value so a concurrent
+                // publication either appears here or breaks the address wait.
+                const uint32_t generation = atomic_load(&event->state->generation);
+                [event drainListenersForValue:event.signaledValue];
+
+                os_unfair_lock_lock(&event->listenerLock);
+                const BOOL hasListeners = event->listeners.count > 0;
+                if (!hasListeners) event->crossProcWaiterArmed = NO;
+                os_unfair_lock_unlock(&event->listenerLock);
+                if (!hasListeners) return;
+
+                // Check every peer publication against the current listener
+                // list, including listeners registered while the worker waits.
+                // Recheck periodically for peers that only update the value.
+                if (!rn_wait_event_generation(event->state, generation, rn_shared_event_poll_ns, YES))
+                    usleep(rn_shared_event_poll_ns / NSEC_PER_USEC);
             }
         }
     });

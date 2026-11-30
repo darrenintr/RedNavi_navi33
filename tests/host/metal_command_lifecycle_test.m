@@ -5,6 +5,8 @@
 #include "metal_swiftshader_guard.h"
 #include "../../mesa-bridge/test/vk_draw_spv.h"
 #include <assert.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <vulkan/vulkan.h>
 
 int rn_diag;
@@ -1590,6 +1592,74 @@ static void test_shared_event_listeners(void) {
     assert(got20 >= 25);
 }
 
+static int signal_shared_event_from_child(const char *name) {
+    @autoreleasepool {
+        RedNaviMTLSharedEvent *peer = [[RedNaviMTLSharedEvent alloc] initWithDevice:nil shmName:@(name) create:NO];
+        if (![peer waitUntilSignaledValue:1 timeoutMS:3000]) return 1;
+        peer.signaledValue = 10;
+        if (![peer waitUntilSignaledValue:11 timeoutMS:3000]) return 1;
+        peer.signaledValue = 20;
+        if (![peer waitUntilSignaledValue:21 timeoutMS:3000]) return 1;
+        // An older plug-in updates the timeline word without sending a wake.
+        atomic_store_explicit(&peer->state->value, 30, memory_order_release);
+        if (![peer waitUntilSignaledValue:31 timeoutMS:3000]) return 1;
+        peer.signaledValue = UINT64_MAX;
+        return 0;
+    }
+}
+
+static void test_cross_process_event_listeners(char *executable, char *const envp[]) {
+    RedNaviMTLSharedEvent *event = [[RedNaviMTLSharedEvent alloc] initWithDevice:nil shmName:nil create:YES];
+    RedNaviSharedEventHandle *handle = (RedNaviSharedEventHandle *)[event newSharedEventHandle];
+    assert(handle->shmName);
+    pid_t child;
+    char *const args[] = {executable, "--signal-shared-event", (char *)handle->shmName.UTF8String, NULL};
+    assert(posix_spawnp(&child, executable, NULL, NULL, args, envp) == 0);
+
+    MTLSharedEventListener *listener = [[MTLSharedEventListener alloc] init];
+    dispatch_semaphore_t at10 = dispatch_semaphore_create(0);
+    dispatch_semaphore_t at20 = dispatch_semaphore_create(0);
+    dispatch_semaphore_t at30 = dispatch_semaphore_create(0);
+    dispatch_semaphore_t atMax = dispatch_semaphore_create(0);
+    __weak RedNaviMTLSharedEvent *expectedEvent = event;
+    [event notifyListener:listener atValue:20 block:^(id<MTLSharedEvent> observed, uint64_t value) {
+        assert(observed == (id)expectedEvent && value == 20);
+        dispatch_semaphore_signal(at20);
+    }];
+    [event notifyListener:listener atValue:UINT64_MAX block:^(id<MTLSharedEvent> observed, uint64_t value) {
+        assert(observed == (id)expectedEvent && value == UINT64_MAX);
+        dispatch_semaphore_signal(atMax);
+    }];
+    [event notifyListener:listener atValue:10 block:^(id<MTLSharedEvent> observed, uint64_t value) {
+        assert(observed == (id)expectedEvent && value == 10);
+        dispatch_semaphore_signal(at10);
+    }];
+    [event notifyListener:listener atValue:30 block:^(id<MTLSharedEvent> observed, uint64_t value) {
+        assert(observed == (id)expectedEvent && value == 30);
+        dispatch_semaphore_signal(at30);
+    }];
+
+    event.signaledValue = 1;
+    assert(dispatch_semaphore_wait(at10, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+    assert(dispatch_semaphore_wait(at20, DISPATCH_TIME_NOW) != 0);
+    event.signaledValue = 11;
+    assert(dispatch_semaphore_wait(at20, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+    assert(dispatch_semaphore_wait(at30, DISPATCH_TIME_NOW) != 0);
+    event.signaledValue = 21;
+    assert(dispatch_semaphore_wait(at30, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+    assert(dispatch_semaphore_wait(atMax, DISPATCH_TIME_NOW) != 0);
+    event.signaledValue = 31;
+    assert(dispatch_semaphore_wait(atMax, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+    assert(event.signaledValue == UINT64_MAX);
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    dispatch_sync(listener.dispatchQueue, ^{});
+    assert(dispatch_semaphore_wait(at10, DISPATCH_TIME_NOW) != 0);
+    assert(dispatch_semaphore_wait(at20, DISPATCH_TIME_NOW) != 0);
+    assert(dispatch_semaphore_wait(at30, DISPATCH_TIME_NOW) != 0);
+    assert(dispatch_semaphore_wait(atMax, DISPATCH_TIME_NOW) != 0);
+}
+
 static void test_sync_dependency_contract(void) {
     // CPU writes to a shared event are timeline signals, not assignments: a
     // smaller value is ignored locally and through the shared-memory object.
@@ -3145,7 +3215,8 @@ static int read_library(const char *path) {
     return 0;
 }
 
-int main(int argc, char **argv) {
+int main(int argc, char **argv, char **envp) {
+    if (argc == 3 && !strcmp(argv[1], "--signal-shared-event")) return signal_shared_event_from_child(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--read-library")) return read_library(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--inline-air")) return inline_air_main(argv[2], YES);
     if (argc >= 2 && !strcmp(argv[1], "--inline-execute") && argc != 4) {
@@ -3203,6 +3274,7 @@ int main(int argc, char **argv) {
         test_inline_descriptor_encoder();
         test_counter_op_import_segment();
         test_shared_event_listeners();
+        test_cross_process_event_listeners(argv[0], envp);
         test_sync_dependency_contract();
         test_frame_hazard_matrix();
         test_buffer_range_hazards();
