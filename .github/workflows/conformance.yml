@@ -1,0 +1,94 @@
+name: Conformance
+
+# The conformance lanes of tests/catalogue/catalogue.json (issue #9 / ADA-03).
+# Host lanes run on every pull request.  The software-Vulkan lane runs the cases
+# whose requirements a runner image can satisfy and records the rest as skipped;
+# it never touches a card.  The hardware lanes are not CI lanes: they are manual,
+# bench-machine-only invocations of tools/rn_catalogue.py, documented in
+# docs/architecture/CONFORMANCE.md, because they need the RX 7600 and its EFI rollback.
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  catalogue-valid:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Catalogue is fresh and well formed
+        run: python3 tools/rn_catalogue.py validate
+
+  host-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Fetch Vulkan headers
+        uses: actions/checkout@v5
+        with:
+          repository: KhronosGroup/Vulkan-Headers
+          ref: 753d0fa284e803beabb4d5d1ab91a4f2d8a4a6a9 # v1.4.368, the version the driver is built against (ADA-060)
+          path: build/toolchain/vulkan-headers
+          persist-credentials: false
+      - name: Host lane (Linux, E1)
+        run: python3 tools/rn_catalogue.py run --lane host --out build/conformance
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: conformance-host-linux
+          path: build/conformance/
+          if-no-files-found: ignore
+
+  host-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Fetch Vulkan headers
+        uses: actions/checkout@v5
+        with:
+          repository: KhronosGroup/Vulkan-Headers
+          ref: 753d0fa284e803beabb4d5d1ab91a4f2d8a4a6a9 # v1.4.368, the version the driver is built against (ADA-060)
+          path: build/toolchain/vulkan-headers
+          persist-credentials: false
+      - name: Host lane (macOS, E1)
+        run: python3 tools/rn_catalogue.py run --lane host --out build/conformance
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: conformance-host-macos
+          path: build/conformance/
+          if-no-files-found: ignore
+
+  metal-host:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Fetch Vulkan headers
+        uses: actions/checkout@v5
+        with:
+          repository: KhronosGroup/Vulkan-Headers
+          ref: 753d0fa284e803beabb4d5d1ab91a4f2d8a4a6a9 # v1.4.368, the version the driver is built against (ADA-060)
+          path: build/toolchain/vulkan-headers
+          persist-credentials: false
+      - name: Metal host lane (macOS, E1)
+        run: python3 tools/rn_catalogue.py run --lane metal-host --case metalhost.pipeline-trace --case metalhost.descriptor-pool --case metalhost.descriptor-array --case metalhost.command-lifecycle --case metalhost.hang --case metalhost.air-spirv-validator --out build/conformance
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: conformance-metal-host
+          path: build/conformance/
+          if-no-files-found: ignore
+
+  metal-host-linux-sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Fetch Vulkan headers
+        uses: actions/checkout@v5
+        with:
+          repository: KhronosGroup/Vulkan-Headers
+          ref: 753d0fa284e803beabb4d5d1ab91a4f2d8a4a6a9 # v1.4.368, the version the driver is built against (ADA-060)
+          path: build/toolchain/vulkan-headers
+          persist-credentials: false
+      - name: Pipeline and descriptor harnesses with ASan/UBSan (ADA-059)
+        run: LSAN_OPTIONS=suppressions=tests/host/lsan.supp make CC=clang CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all" test-metal-pipeline test-metal-descriptor-pool

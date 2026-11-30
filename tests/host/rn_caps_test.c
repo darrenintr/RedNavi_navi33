@@ -1,0 +1,105 @@
+// Verify the capability registry's invariants (ADA-04, issue #10). Runs without
+// an ICD: where the probe fails the registry must degrade to truthful NOs, and
+// where it succeeds the answers must agree with the probe facts bit for bit.
+#include "../../RedNaviMTL/rn_vk.c"
+#include "../../RedNaviMTL/rn_caps.c"
+#include <assert.h>
+#include <string.h>
+#include <stdlib.h>
+
+int main(void) {
+    // The snapshot is one per process and stable.
+    const rn_caps *a = rn_caps_snapshot();
+    const rn_caps *b = rn_caps_snapshot();
+    assert(a && a == b);
+
+    const rn_vk_probe_info *p = rn_caps_probe();
+    assert((p != NULL) == (a->probe_valid != 0));
+    if (p) assert(p == &a->probe);
+
+    // Unknown capability names are refusals, never successes.
+    rn_caps_provenance prov = RN_CAPS_PROBE;
+    assert(rn_caps_answer("supportsNoSuchCapability", &prov) == 0);
+    assert(prov == RN_CAPS_REFUSAL);
+    assert(rn_caps_answer("", &prov) == 0 && prov == RN_CAPS_REFUSAL);
+
+    // Probe-backed answers agree with the probe facts bit for bit, and every
+    // probe-provenance entry is NO when the probe is not there.
+    struct { const char *name; unsigned field; } probeCaps[] = {
+        {"isBCTextureCompressionSupported", offsetof(rn_vk_probe_info, supports_bc)},
+        {"supportsMirrorClampToEdgeSamplerMode", offsetof(rn_vk_probe_info, supports_mirror_clamp_to_edge)},
+        {"supportsSamplerReductionMode", offsetof(rn_vk_probe_info, supports_sampler_reduction_mode)},
+        {"supportsDynamicAttributeStride", offsetof(rn_vk_probe_info, supports_dynamic_vstride)},
+        {"supportsCountingOcclusionQuery", offsetof(rn_vk_probe_info, supports_occlusion_query)},
+        {"supportsViewportAndScissorArray", offsetof(rn_vk_probe_info, supports_multi_viewport)},
+    };
+    for (unsigned i = 0; i < sizeof(probeCaps) / sizeof(probeCaps[0]); i++) {
+        const int answer = rn_caps_answer(probeCaps[i].name, &prov);
+        assert(prov == RN_CAPS_PROBE);
+        const int fact = p ? *(const int *)((const char *)p + probeCaps[i].field) : 0;
+        assert(answer == (fact != 0));
+        if (!p) assert(answer == 0);
+    }
+
+    // The experiment-gated facts are probed but never YES without the probe.
+    static const char *const gated[] = {"hwSIMDGroup", "hwSIMDReduction", "hwSIMDShuffleAndFill", "hwNativeFP16"};
+    for (unsigned i = 0; i < 4; i++) {
+        const int answer = rn_caps_answer(gated[i], &prov);
+        assert(prov == RN_CAPS_PROBE_GATED);
+        if (!p) assert(answer == 0);
+    }
+
+    // D24S8: YES exactly when the probe is valid (native or transparently
+    // emulated), and the native hardware fact rides on the snapshot.
+    assert(rn_caps_answer("isDepth24Stencil8PixelFormatSupported", &prov) == (p ? 1 : 0));
+    assert(prov == RN_CAPS_STATIC_VERIFIED);
+    if (p) assert((a->d24s8_native != 0) == (p->supports_d24s8 != 0));
+
+    // The dump is one machine-readable line per entry plus the header.
+    char *buf = NULL;
+    size_t len = 0;
+    FILE *mem = tmpfile();
+    assert(mem);
+    rn_caps_dump(mem);
+    fflush(mem);
+    fseek(mem, 0, SEEK_END);
+    len = (size_t)ftell(mem);
+    fseek(mem, 0, SEEK_SET);
+    buf = malloc(len + 1);
+    assert(buf && fread(buf, 1, len, mem) == len);
+    buf[len] = 0;
+    fclose(mem);
+    assert(strstr(buf, "rn_caps probe_valid=") == buf);
+    unsigned lines = 0, entries = 0;
+    for (const char *s = buf; *s; s++) if (*s == '\n') lines++;
+    for (const char *s = buf; (s = strstr(s, "rn_caps name=")); s += 5) entries++;
+    assert(entries == a->count);
+    assert(lines == a->count + 1);
+    assert(strstr(buf, "provenance=probe") || !p);
+    free(buf);
+
+    // The migrated static tables answer exactly what compute.m answered before
+    // slice 2 (spot checks across provenance classes).
+    assert(rn_caps_answer("isHeadless", &prov) == 0 && prov == RN_CAPS_STATIC_VERIFIED);
+    assert(rn_caps_answer("supportsInt64", &prov) == 1 && prov == RN_CAPS_STATIC_VERIFIED);
+    assert(rn_caps_answer("supportsRaytracing", &prov) == 0 && prov == RN_CAPS_REFUSAL);
+    assert(rn_caps_answer("supportsMemorylessRenderTargets", &prov) == 0 && prov == RN_CAPS_REFUSAL);
+    assert(rn_caps_answer("supports32BitFloatFiltering", &prov) == 1 && prov == RN_CAPS_STATIC);
+    assert(rn_caps_answer("supportsTextureSwizzle", &prov) == 1 && prov == RN_CAPS_STATIC_VERIFIED);
+
+    // Numeric limits: exact values of the pre-migration table.
+    assert(rn_caps_limit("maxTextureWidth2D", &prov) == 16384 && prov == RN_CAPS_STATIC);
+    assert(rn_caps_limit("maxComputeThreadgroupMemory", &prov) == 32768);
+    assert(rn_caps_limit("maxBufferLength", &prov) == 2147483648.0);
+    assert(rn_caps_limit("maxFragmentTextures", &prov) == RN_MTL_MAX_TEXTURES);
+    assert(rn_caps_limit("maxTileBuffers", &prov) == 0);
+    assert(rn_caps_limit("minConstantBufferAlignmentBytes", &prov) == 32);
+    // Limit names are not capabilities and vice versa; unknown limits refuse.
+    assert(rn_caps_answer("maxTextureWidth2D", &prov) == 0 && prov == RN_CAPS_REFUSAL);
+    assert(rn_caps_limit("supportsInt64", &prov) == 0 && prov == RN_CAPS_REFUSAL);
+    assert(rn_caps_limit("maxNoSuchLimit", &prov) == 0 && prov == RN_CAPS_REFUSAL);
+
+    printf("rn_caps registry invariants: PASS (probe %s, %u entries)\n",
+        p ? "valid" : "unavailable", a->count);
+    return 0;
+}

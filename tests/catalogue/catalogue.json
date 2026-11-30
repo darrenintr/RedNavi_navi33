@@ -1,0 +1,2923 @@
+{
+  "schema": "rednavi-conformance/1",
+  "generated_by": "tools/rn_catalogue_gen.py",
+  "areas": {
+    "metal-api": "Metal frontend selectors, descriptors, encoders, pipeline state and reflection",
+    "air": "AIR bitcode translation, compiler ABI and cache identity",
+    "spirv": "SPIR-V structural validity of compiler output",
+    "memory": "Allocation, VM/GART, VRAM pools, suballocation and cache budgets",
+    "rendering": "Attachments, formats, blending, depth/stencil, MSAA, copies and reads",
+    "compute": "Dispatch geometry, threadgroup memory, indirect dispatch and push constants",
+    "sync": "Events, fences, encoder/queue ordering, cancellation and completion",
+    "resource-lifetime": "Root/view/alias lifetime, IOSurface identity and generation, purge and reuse",
+    "display": "Modes, scanout, vblank, compositor pixels and display handoff",
+    "video": "Codec bitstreams, decode session lifecycle and plane layout",
+    "abi": "UAPI layout/versioning, bridge wire contract and translator ABI",
+    "kernel-bringup": "Host-modeled probe, firmware, ASIC/IP and boot-ladder contracts",
+    "services": "SMU mailbox/telemetry/governor, interrupts and power services",
+    "admission": "Client admission, authorization and policy surface"
+  },
+  "lanes": {
+    "host": {
+      "evidence": "E1",
+      "description": "Pure host contract tests; no GPU, no Metal, macOS or Linux.",
+      "ci": true,
+      "command": "make test"
+    },
+    "metal-host": {
+      "evidence": "E1",
+      "description": "rn_vk/plug-in logic exercised on a macOS host with the mock or null backend; no GPU required.",
+      "ci": true
+    },
+    "software-vulkan": {
+      "evidence": "E2",
+      "description": "Real Vulkan execution on a CPU ICD (SwiftShader) including synthetic AIR translation; never touches a card.",
+      "ci": false,
+      "requires_env": [
+        "RN_SWIFTSHADER_ICD",
+        "RN_AIR_TRANSLATOR_DIR",
+        "RN_AIR_PINNED_TRANSLATOR_DIR"
+      ],
+      "script": "scripts/test_metal_software_vulkan.sh"
+    },
+    "hardware-offscreen": {
+      "evidence": "E3",
+      "description": "RX 7600 executing offscreen Metal/Vulkan through the plug-in; no scanout, no WindowServer interaction.",
+      "ci": false,
+      "gate": "machine with org.rednavi.Navi33P4 loaded; never on CI runners"
+    },
+    "hardware-integration": {
+      "evidence": "E4",
+      "description": "Display compositing, mixed clients, repeated boots. Manual bench execution with rollback EFI present.",
+      "ci": false,
+      "gate": "manual"
+    }
+  },
+  "oracles": {
+    "invariant": "Host-modeled contract invariants asserted inside the test",
+    "cpu-reference": "Exact comparison against a CPU-computed expectation",
+    "pixel-exact": "Exact pixel/color comparison of rendered output",
+    "spirv-val": "SPIR-V validator (tools/air_spirv_validate.c or external spirv-val)",
+    "self-check": "Internal consistency assertions; no independent oracle",
+    "vulkan-differential": "Same workload compared across software and hardware Vulkan",
+    "none-negative": "The case is itself a negative test; correct refusal is the expectation"
+  },
+  "cases": [
+    {
+      "id": "host.navi33_probe_admission",
+      "area": "admission",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_probe_admission_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "curated override"
+    },
+    {
+      "id": "host.navi33_address_spaces",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_address_spaces_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_m4_asic",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_m4_asic_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_mmhub302_regs",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_mmhub302_regs_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.compat",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/compat_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.edid",
+      "area": "display",
+      "kinds": [
+        "positive",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/edid_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.mode_regs",
+      "area": "display",
+      "kinds": [
+        "positive",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/mode_regs_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_facts",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_facts_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_fb",
+      "area": "display",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_fb_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_modeset",
+      "area": "display",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary",
+        "randomized"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_modeset_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_vbios_display",
+      "area": "display",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_vbios_display_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.rn_fb_interrupts",
+      "area": "display",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/rn_fb_interrupts_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.rn_dcn_lab",
+      "area": "display",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/rn_dcn_lab_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_dcn_scanout_queue",
+      "area": "display",
+      "kinds": [
+        "positive",
+        "negative",
+        "randomized"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_dcn_scanout_queue_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p1",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p1_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p2",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p2_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_runtime",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_runtime_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_bootstrap",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_bootstrap_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p6_psp",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p6_psp_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p6_psp_boot_plan",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p6_psp_boot_plan_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p6_staging",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p6_staging_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_gart_owner",
+      "area": "memory",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_gart_owner_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_fw_pri_dma_owner",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_fw_pri_dma_owner_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_vram_reservation",
+      "area": "memory",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_vram_reservation_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_vram_ledger",
+      "area": "memory",
+      "kinds": [
+        "positive",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_vram_ledger_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_allocator_carve",
+      "area": "memory",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_allocator_carve_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_shared_surface",
+      "area": "resource-lifetime",
+      "kinds": [
+        "positive",
+        "boundary",
+        "randomized"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_shared_surface_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p7_runtime",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p7_runtime_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p7_postpsp",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p7_postpsp_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p7_tmr_plan",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p7_tmr_plan_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_vm_pool_layout",
+      "area": "memory",
+      "kinds": [
+        "positive",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_vm_pool_layout_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p74_setup_tmr",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p74_setup_tmr_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p75_sdma",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary",
+        "concurrency"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p75_sdma_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p76_sdma_th1",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary",
+        "concurrency"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p76_sdma_th1_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p77_gc_pfp",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p77_gc_pfp_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p78_gc_pfp_p0",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p78_gc_pfp_p0_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p79_gc_pfp_p1",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p79_gc_pfp_p1_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p710_gc_me",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p710_gc_me_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p711_gc_me_p0",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p711_gc_me_p0_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p712_gc_me_p1",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p712_gc_me_p1_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p713_stage_expand",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p713_stage_expand_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p713_gc_mec",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p713_gc_mec_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p714_gc_mec_p0",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p714_gc_mec_p0_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p715_gc_mec_p1",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p715_gc_mec_p1_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p716_gc_mec_p2",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p716_gc_mec_p2_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p717_gc_mec_p3",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p717_gc_mec_p3_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p718_rlc_g",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p718_rlc_g_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p719_imu_i",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p719_imu_i_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p720_imu_d",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p720_imu_d_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p721_mes_sched_code",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p721_mes_sched_code_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p722_mes_sched_data",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p722_mes_sched_data_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p723_mes_kiq_code",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p723_mes_kiq_code_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p724_mes_kiq_data",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p724_mes_kiq_data_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p725_rlc_autoload",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p725_rlc_autoload_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_rlc_readonly_preflight",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_rlc_readonly_preflight_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_smu_mailbox_admission",
+      "area": "services",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_smu_mailbox_admission_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_smu_mailbox_roundtrip",
+      "area": "services",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_smu_mailbox_roundtrip_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_smu_lifetime_latch",
+      "area": "services",
+      "kinds": [
+        "positive",
+        "concurrency"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_smu_lifetime_latch_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_smu_provider_owner_audit",
+      "area": "services",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_smu_provider_owner_audit_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_late_provider_open_audit",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_late_provider_open_audit_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_xnu_access_evidence",
+      "area": "admission",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_xnu_access_evidence_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p735_passive_mp1_read_plan",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p735_passive_mp1_read_plan_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p736_mp1_response_sampler",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "boundary",
+        "concurrency"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p736_mp1_response_sampler_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p737_passive_triplet",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary",
+        "concurrency"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p737_passive_triplet_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_smu_host_mutex",
+      "area": "services",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary",
+        "concurrency"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_smu_host_mutex_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_smu_dpm",
+      "area": "services",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_smu_dpm_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_smu_telemetry",
+      "area": "services",
+      "kinds": [
+        "positive",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_smu_telemetry_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_smu_governor",
+      "area": "services",
+      "kinds": [
+        "positive",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_smu_governor_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_mp1_fwflags_smn_probe",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_mp1_fwflags_smn_probe_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_gc_queue_bringup",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_gc_queue_bringup_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.rn_queue_hang_policy",
+      "area": "sync",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/rn_queue_hang_policy_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_p7_pmfw",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_p7_pmfw_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_linux_boot_parity",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_linux_boot_parity_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.dma_pages",
+      "area": "memory",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/dma_pages_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.mes_workspace",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/mes_workspace_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_vm_invalidate",
+      "area": "memory",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_vm_invalidate_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_vm_plan",
+      "area": "memory",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_vm_plan_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_vm",
+      "area": "memory",
+      "kinds": [
+        "positive",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_vm_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_vm_mux",
+      "area": "memory",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_vm_mux_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.rn_va_ranges",
+      "area": "memory",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/rn_va_ranges_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.rn_share",
+      "area": "resource-lifetime",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/rn_share_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_vram_pool",
+      "area": "memory",
+      "kinds": [
+        "positive",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_vram_pool_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_visible_pool",
+      "area": "memory",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_visible_pool_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_dev_info",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_dev_info_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.mes_runtime_reject",
+      "area": "kernel-bringup",
+      "kinds": [
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/mes_runtime_reject_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "curated override"
+    },
+    {
+      "id": "host.mes_runtime_submit",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/mes_runtime_submit_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_mes_reset",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_mes_reset_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_irq_owner_policy",
+      "area": "services",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_irq_owner_policy_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_irq_owner",
+      "area": "services",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_irq_owner_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_irq_eop",
+      "area": "services",
+      "kinds": [
+        "positive",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_irq_eop_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.asic",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/asic_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.rn_vk_video",
+      "area": "video",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "cpu-reference",
+      "lane": "host",
+      "run": {
+        "binary": "build/rn_vk_video_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "curated override"
+    },
+    {
+      "id": "host.rn_caps",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary",
+        "concurrency"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/rn_caps_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.py.navi33_late_provider_static_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p navi33_late_provider_static_test.py"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_xnu_access_review_test",
+      "area": "admission",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p navi33_xnu_access_review_test.py"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_mp1_source_inventory_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p navi33_mp1_source_inventory_test.py"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_p735_passive_mmio_source_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p navi33_p735_passive_mmio_source_test.py"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_p736_kernel_mmio_audit_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p navi33_p736_kernel_mmio_audit_test.py"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_p737_kernel_mmio_static_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p navi33_p737_kernel_mmio_static_test.py"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_p737_transaction_evidence_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p navi33_p737_transaction_evidence_test.py"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_p738_ownership_audit_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p navi33_p738_ownership_audit_test.py"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_p739_writer_provenance_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p navi33_p739_writer_provenance_test.py"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_smu_writer_audit_test",
+      "area": "services",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p navi33_smu_writer_audit_test.py"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_owner_snapshot_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p navi33_owner_snapshot_test.py"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_queue_hang_gate_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p navi33_queue_hang_gate_test.py"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_vm_gate_test",
+      "area": "memory",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 tests/host/navi33_vm_gate_test.py"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_irq_eop_mask_test",
+      "area": "services",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p navi33_irq_eop_mask_test.py"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_irq_gate_test",
+      "area": "services",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p navi33_irq_gate_test.py"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_gfx_queue_gate_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p navi33_gfx_queue_gate_test.py"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_pci_resources_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p 'navi33_pci_resources_test.py'"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_diag_isolation_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p 'navi33_diag_isolation_test.py'"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_p6_firmware_audit_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p 'navi33_p6_firmware_audit_test.py'"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_p6_firmware_generator_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p 'navi33_p6_firmware_generator_test.py'"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_smu_firmware_generator_test",
+      "area": "services",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p 'navi33_smu_firmware_generator_test.py'"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_sdma_firmware_generator_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p 'navi33_sdma_firmware_generator_test.py'"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_gc_pfp_firmware_generator_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p 'navi33_gc_pfp_firmware_generator_test.py'"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_gc_me_firmware_generator_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p 'navi33_gc_me_firmware_generator_test.py'"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_gc_mec_firmware_generator_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p 'navi33_gc_mec_firmware_generator_test.py'"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_gc_rlc_firmware_generator_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p 'navi33_gc_rlc_firmware_generator_test.py'"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_gc_imu_firmware_generator_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p 'navi33_gc_imu_firmware_generator_test.py'"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_mes_firmware_generator_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p 'navi33_mes_firmware_generator_test.py'"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.compare_discovery_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -I tests/host/compare_discovery_test.py"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.decode_discovery_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -I tests/host/decode_discovery_test.py"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "metalhost.pipeline-trace",
+      "area": "metal-api",
+      "kinds": [
+        "positive",
+        "negative",
+        "concurrency"
+      ],
+      "oracle": "self-check",
+      "lane": "metal-host",
+      "run": {
+        "shell": "make test-metal-pipeline"
+      },
+      "timeout_seconds": 600,
+      "expected": "pass",
+      "classification_basis": "curated",
+      "notes": "mock frame ring, fence ordering, quarantine, recovery and IOSurface damage; python trace audit"
+    },
+    {
+      "id": "metalhost.descriptor-pool",
+      "area": "metal-api",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "self-check",
+      "lane": "metal-host",
+      "run": {
+        "shell": "make test-metal-descriptor-pool"
+      },
+      "timeout_seconds": 600,
+      "expected": "pass",
+      "classification_basis": "curated",
+      "notes": "descriptor pool reuse and cache on/off"
+    },
+    {
+      "id": "metalhost.descriptor-array",
+      "area": "metal-api",
+      "kinds": [
+        "positive",
+        "boundary"
+      ],
+      "oracle": "self-check",
+      "lane": "metal-host",
+      "run": {
+        "shell": "make test-metal-descriptor-array"
+      },
+      "timeout_seconds": 600,
+      "expected": "pass",
+      "classification_basis": "curated",
+      "notes": "descriptor array writes"
+    },
+    {
+      "id": "metalhost.command-lifecycle",
+      "area": "sync",
+      "kinds": [
+        "positive",
+        "negative",
+        "concurrency"
+      ],
+      "oracle": "self-check",
+      "lane": "metal-host",
+      "run": {
+        "shell": "make test-metal-command-lifecycle"
+      },
+      "timeout_seconds": 600,
+      "expected": "pass",
+      "classification_basis": "curated",
+      "notes": "command buffer state machine with RN_MTL_ASYNC_FRAMES"
+    },
+    {
+      "id": "metalhost.hang",
+      "area": "sync",
+      "kinds": [
+        "negative"
+      ],
+      "oracle": "self-check",
+      "lane": "metal-host",
+      "run": {
+        "shell": "make test-metal-hang"
+      },
+      "timeout_seconds": 600,
+      "expected": "pass",
+      "classification_basis": "curated",
+      "notes": "hang policy state machine"
+    },
+    {
+      "id": "metalhost.bridge-mock",
+      "area": "abi",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "metal-host",
+      "run": {
+        "shell": "make -C mesa-bridge check-host"
+      },
+      "timeout_seconds": 600,
+      "expected": "pass",
+      "classification_basis": "curated",
+      "notes": "IOKit bridge against mock replies"
+    },
+    {
+      "id": "metalhost.air-spirv-validator",
+      "area": "spirv",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "spirv-val",
+      "lane": "metal-host",
+      "run": {
+        "shell": "make test-air-spirv-validator"
+      },
+      "timeout_seconds": 600,
+      "expected": "pass",
+      "classification_basis": "curated",
+      "notes": "the validator accepts valid and rejects malformed SPIR-V"
+    },
+    {
+      "id": "swvk.visibility",
+      "area": "memory",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "cpu-reference",
+      "lane": "software-vulkan",
+      "run": {
+        "software_vulkan": "visibility"
+      },
+      "timeout_seconds": 180,
+      "expected": "pass",
+      "classification_basis": "curated; section parsed from scripts/test_metal_software_vulkan.sh"
+    },
+    {
+      "id": "swvk.inline-execute",
+      "area": "air",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "cpu-reference",
+      "lane": "software-vulkan",
+      "run": {
+        "software_vulkan": "inline-execute"
+      },
+      "timeout_seconds": 180,
+      "expected": "pass",
+      "classification_basis": "curated; section parsed from scripts/test_metal_software_vulkan.sh"
+    },
+    {
+      "id": "swvk.fetch",
+      "area": "rendering",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "cpu-reference",
+      "lane": "software-vulkan",
+      "run": {
+        "software_vulkan": "fetch"
+      },
+      "timeout_seconds": 180,
+      "expected": "pass",
+      "classification_basis": "curated; section parsed from scripts/test_metal_software_vulkan.sh"
+    },
+    {
+      "id": "swvk.air-fetch",
+      "area": "air",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "cpu-reference",
+      "lane": "software-vulkan",
+      "run": {
+        "software_vulkan": "air-fetch"
+      },
+      "timeout_seconds": 180,
+      "expected": "pass",
+      "classification_basis": "curated; section parsed from scripts/test_metal_software_vulkan.sh"
+    },
+    {
+      "id": "swvk.metal-fetch",
+      "area": "air",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "cpu-reference",
+      "lane": "software-vulkan",
+      "run": {
+        "software_vulkan": "metal-fetch"
+      },
+      "timeout_seconds": 180,
+      "expected": "pass",
+      "classification_basis": "curated; section parsed from scripts/test_metal_software_vulkan.sh"
+    },
+    {
+      "id": "swvk.metal-msaa",
+      "area": "air",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "cpu-reference",
+      "lane": "software-vulkan",
+      "run": {
+        "software_vulkan": "metal-msaa"
+      },
+      "timeout_seconds": 180,
+      "expected": "pass",
+      "classification_basis": "curated; section parsed from scripts/test_metal_software_vulkan.sh"
+    },
+    {
+      "id": "swvk.compute-grid",
+      "area": "air",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "cpu-reference",
+      "lane": "software-vulkan",
+      "run": {
+        "software_vulkan": "compute-grid"
+      },
+      "timeout_seconds": 180,
+      "expected": "pass",
+      "classification_basis": "curated; section parsed from scripts/test_metal_software_vulkan.sh"
+    },
+    {
+      "id": "swvk.depth-compare",
+      "area": "air",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "cpu-reference",
+      "lane": "software-vulkan",
+      "run": {
+        "software_vulkan": "depth-compare"
+      },
+      "timeout_seconds": 180,
+      "expected": "pass",
+      "classification_basis": "curated; section parsed from scripts/test_metal_software_vulkan.sh"
+    },
+    {
+      "id": "swvk.kernel-facts",
+      "area": "air",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "cpu-reference",
+      "lane": "software-vulkan",
+      "run": {
+        "software_vulkan": "kernel-facts"
+      },
+      "timeout_seconds": 180,
+      "expected": "pass",
+      "classification_basis": "curated; section parsed from scripts/test_metal_software_vulkan.sh"
+    },
+    {
+      "id": "swvk.depth-pass",
+      "area": "rendering",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "cpu-reference",
+      "lane": "software-vulkan",
+      "run": {
+        "software_vulkan": "depth-pass"
+      },
+      "timeout_seconds": 180,
+      "expected": "pass",
+      "classification_basis": "curated; section parsed from scripts/test_metal_software_vulkan.sh"
+    },
+    {
+      "id": "hw.offscreen.vulkan",
+      "area": "memory",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "self-check",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "vulkan"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.vulkan-direct",
+      "area": "memory",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "self-check",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "vulkan-direct"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.vulkan-norecycle",
+      "area": "memory",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "self-check",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "vulkan-norecycle"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.compute",
+      "area": "compute",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "self-check",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "compute"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.blit",
+      "area": "rendering",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "pixel-exact",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "blit"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.events",
+      "area": "sync",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "self-check",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "events"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.function-constants",
+      "area": "metal-api",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "self-check",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "function-constants"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.gpu-fences",
+      "area": "sync",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "self-check",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "gpu-fences"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.external-buffer",
+      "area": "memory",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "self-check",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "external-buffer"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.texture-formats",
+      "area": "rendering",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "pixel-exact",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "texture-formats"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.texture-subresources",
+      "area": "rendering",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "pixel-exact",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "texture-subresources"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.cube-textures",
+      "area": "rendering",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "pixel-exact",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "cube-textures"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.resource-heaps",
+      "area": "memory",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "self-check",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "resource-heaps"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.asset-reuse",
+      "area": "resource-lifetime",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "self-check",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "asset-reuse"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.asset-reuse-damage",
+      "area": "resource-lifetime",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "self-check",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "asset-reuse-damage"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.asset-reuse-audit",
+      "area": "resource-lifetime",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "self-check",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "asset-reuse-audit"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.client-texture",
+      "area": "resource-lifetime",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "self-check",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "client-texture"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.client-texture-sampled",
+      "area": "resource-lifetime",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "self-check",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "client-texture-sampled"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.client-texture-noreuse",
+      "area": "resource-lifetime",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "self-check",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "client-texture-noreuse"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.iosurface-cpu-blit",
+      "area": "resource-lifetime",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "self-check",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "iosurface-cpu-blit"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.iosurface-gpu-dma",
+      "area": "resource-lifetime",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "self-check",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "iosurface-gpu-dma"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.frames-in-flight",
+      "area": "sync",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "self-check",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "frames-in-flight"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.texture-capabilities",
+      "area": "rendering",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "pixel-exact",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "texture-capabilities"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.depth-stencil-msaa",
+      "area": "rendering",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "pixel-exact",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "depth-stencil-msaa"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.metal-attachments",
+      "area": "rendering",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "pixel-exact",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "metal-attachments"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.texture-pressure",
+      "area": "rendering",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "pixel-exact",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "texture-pressure"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.compositor",
+      "area": "display",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "pixel-exact",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "compositor"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.compositor-4k",
+      "area": "display",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "pixel-exact",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "compositor-4k"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.compositor-assets",
+      "area": "display",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "pixel-exact",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "compositor-assets"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.compositor-concurrent",
+      "area": "display",
+      "kinds": [
+        "positive",
+        "concurrency"
+      ],
+      "oracle": "pixel-exact",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "compositor-concurrent"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.texture-pressure-mixed",
+      "area": "rendering",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "pixel-exact",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "texture-pressure-mixed"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; runtime expansion of the texture-pressure loop and the concurrent pair in scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.texture-pressure-active",
+      "area": "rendering",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "pixel-exact",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "texture-pressure-active"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; runtime expansion of the texture-pressure loop and the concurrent pair in scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.texture-pressure-resize",
+      "area": "rendering",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "pixel-exact",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "texture-pressure-resize"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; runtime expansion of the texture-pressure loop and the concurrent pair in scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.texture-pressure-concurrent",
+      "area": "rendering",
+      "kinds": [
+        "positive",
+        "concurrency"
+      ],
+      "oracle": "pixel-exact",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "texture-pressure-concurrent"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; runtime expansion of the texture-pressure loop and the concurrent pair in scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.integration.desktop-preflight",
+      "area": "display",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "pixel-exact",
+      "lane": "hardware-integration",
+      "run": {
+        "shell": "make test-metal-desktop"
+      },
+      "timeout_seconds": 900,
+      "expected": "pass",
+      "classification_basis": "curated",
+      "gate": "manual on the RX 7600 bench; never in CI",
+      "notes": "34-check offscreen preflight on the live desktop driver, includes compositor pixel checks"
+    },
+    {
+      "id": "hw.integration.window-compositor",
+      "area": "display",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "pixel-exact",
+      "lane": "hardware-integration",
+      "run": {
+        "shell": "make test-window-compositor"
+      },
+      "timeout_seconds": 900,
+      "expected": "pass",
+      "classification_basis": "curated",
+      "gate": "GUI session of the bench machine",
+      "notes": "a real window composited by the running WindowServer"
+    },
+    {
+      "id": "hw.integration.indirect-dispatch",
+      "area": "compute",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "cpu-reference",
+      "lane": "hardware-integration",
+      "run": {
+        "shell": "covered by hw.offscreen.compute (mtl_init_harness.m indirect block); no separate invocation exists"
+      },
+      "timeout_seconds": 900,
+      "expected": "pass",
+      "classification_basis": "curated",
+      "gate": "documentation entry; do not execute",
+      "notes": "GPU-validated indirect dispatch: dispatchThreadgroupsWithIndirectBuffer is checked inside the RN_COMPUTE_TEST case"
+    }
+  ]
+}

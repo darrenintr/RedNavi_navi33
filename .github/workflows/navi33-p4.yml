@@ -22,6 +22,13 @@ jobs:
         cxx: [g++, clang++]
     steps:
       - uses: actions/checkout@v4
+      - name: Fetch Vulkan headers
+        uses: actions/checkout@v5
+        with:
+          repository: KhronosGroup/Vulkan-Headers
+          ref: 753d0fa284e803beabb4d5d1ab91a4f2d8a4a6a9 # v1.4.368, the version the driver is built against (ADA-060)
+          path: build/toolchain/vulkan-headers
+          persist-credentials: false
       - name: Build and run Navi33 discovery validator
         run: |
           mkdir -p build

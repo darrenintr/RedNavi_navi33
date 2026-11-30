@@ -20,7 +20,6 @@
 #include <string.h>
 #include <pthread.h>
 #include <sys/stat.h>
-#include <mach/mach_time.h>
 #include <vulkan/vulkan.h>
 #include <stdatomic.h>
 #ifdef __APPLE__
@@ -334,6 +333,18 @@ uint64_t rn_profile_start(void) {
     return rn_profile_now();
 }
 
+// getprogname() without a platform dependency: glibc publishes the same string in program_invocation_short_name,
+// and a host that has neither simply reports no name (the policies below then take their default branch).
+static const char *rn_progname(void) {
+#ifdef __APPLE__
+    return getprogname();
+#elif defined(__linux__) && defined(__GLIBC__)
+    return program_invocation_short_name;
+#else
+    return NULL;
+#endif
+}
+
 static pthread_once_t vk_env_once = PTHREAD_ONCE_INIT;
 static int vk_disable_image_cache;
 static int vk_disable_descriptor_cache;
@@ -352,7 +363,7 @@ static void configure_vk_env(void) {
     vk_force_store_proxy = getenv("RN_VK_FORCE_STORE_PROXY") != NULL;
     const char *recycle = getenv("RN_VK_SURFACE_RECYCLE");
     vk_surface_recycle = !recycle || strcmp(recycle, "0") != 0;
-    const char *prog = getprogname();
+    const char *prog = rn_progname();
     const int isWs = prog && strcmp(prog, "WindowServer") == 0;
     const int isTest = prog && strstr(prog, "test") != NULL;
     // WindowServer keeps its working set of surface images in this cache between frames; these are the limits of the build that ran the desktop without allocation stalls.
@@ -669,11 +680,7 @@ const char *rn_vk_dir(void) {
 // (survives reboots and is writable inside App Sandbox / Chrome gpu.sb) or /private/var/tmp for system daemons like WindowServer.
 // Each executable gets its own file so apps never overwrite each other's compiled shaders.
 static void pipecache_sanitize_prog(char *out, size_t n) {
-#ifdef __APPLE__
-    const char *raw = getprogname();
-#else
-    const char *raw = "app";
-#endif
+    const char *raw = rn_progname();
     if (!raw || !*raw) raw = "app";
     size_t w = 0;
     for (size_t i = 0; raw[i] && w + 1 < n; i++) {
@@ -961,7 +968,7 @@ static void *rn_vk_dlopen_cached(const char *dir, int *outOwned, char *err, size
 }
 
 static uint32_t rn_vk_probe_video_decode_ops(rn_vk *vk, uint32_t apiVersion) {
-    const char *prog = getprogname();
+    const char *prog = rn_progname();
     const int isWS = prog && strcmp(prog, "WindowServer") == 0;
     if (isWS || getenv("RN_VIDEO_DISABLE") || apiVersion < VK_API_VERSION_1_3 ||
         !vk->GetPhysicalDeviceQueueFamilyProperties2 || !vk->GetPhysicalDeviceFeatures2 ||
@@ -1377,7 +1384,11 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
         probeOut->supports_dynamic_vstride = edsMaybe;
         probeOut->supports_occlusion_query = vk->occlusionQueryPrecise != 0;
         probeOut->supports_multi_viewport = (vk->multiViewport != 0 && edsMaybe) ? 1 : 0;
-        probeOut->supports_d24s8 = 1;
+        if (vk->GetPhysicalDeviceFormatProperties) {
+            VkFormatProperties d24p;
+            vk->GetPhysicalDeviceFormatProperties(vk->pd, VK_FORMAT_D24_UNORM_S8_UINT, &d24p);
+            probeOut->supports_d24s8 = (d24p.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+        } else probeOut->supports_d24s8 = 0;
         probeOut->supports_fp16 = vk->shaderFloat16 != 0;
         probeOut->supports_ordered_fetch = vk->orderedFetch && vk->fetchInputLimit ? 1 : 0;
         const int sg = (vk->subgroupSize >= 32 &&
@@ -1441,7 +1452,7 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
     // this single hardware VMID with zero extra VMID cost. On any failure, fall back seamlessly to
     // the Metal-only VkDevice path below.
     {
-        const char *prog = getprogname();
+        const char *prog = rn_progname();
         const int isWS = prog && strcmp(prog, "WindowServer") == 0;
         const int wantVideo = !isWS && !getenv("RN_VIDEO_DISABLE") &&
                               props.apiVersion >= VK_API_VERSION_1_3 &&
@@ -7177,9 +7188,19 @@ int rn_vk_counter_pool_read(rn_vk *vk, rn_vk_counter_pool *pool, uint32_t first,
     return 1;
 }
 
+// The host clock the GPU timestamps are calibrated against. CLOCK_UPTIME_RAW is the macOS clock of
+// mach_absolute_time; other hosts use the monotonic clock the rest of the backend measures with.
+static uint64_t rn_uptime_raw_ns(void) {
+#ifdef __APPLE__
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
+    return rn_profile_now();
+#endif
+}
+
 int rn_vk_sample_timestamps(rn_vk *vk, uint64_t *cpu_ns, uint64_t *gpu_ns) {
     if (!vk || vk->deviceFailed || !vk->timestampValidBits || !vk->CreateQueryPool || !vk->GetQueryPoolResults) return 0;
-    uint64_t c0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t c0 = rn_uptime_raw_ns();
     lock_submit(vk);
     if (!vk->sampleQuery) {
         VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
@@ -7217,7 +7238,7 @@ int rn_vk_sample_timestamps(rn_vk *vk, uint64_t *cpu_ns, uint64_t *gpu_ns) {
     }
     unlock_submit(vk);
     if (!ok) return 0;
-    uint64_t c1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t c1 = rn_uptime_raw_ns();
     if (cpu_ns) *cpu_ns = c0 + ((c1 - c0) / 2);
     if (gpu_ns) *gpu_ns = raw & vk->timestampMask;
     return 1;
@@ -8374,7 +8395,6 @@ void rn_vk_latency_probe(rn_vk *vk, unsigned n, double *min_us, double *avg_us, 
     if (vk->AllocateCommandBuffers(vk->dev, &cba, &cb) != VK_SUCCESS) return;
     VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     if (vk->CreateFence(vk->dev, &fci, NULL, &fence) != VK_SUCCESS) goto out;
-    mach_timebase_info_data_t tb; mach_timebase_info(&tb);
     double sum = 0, mn = 1e9, mx = 0; unsigned ok = 0;
     for (unsigned i = 0; i < n; i++) {
         VkCommandBufferBeginInfo cbb = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
@@ -8382,10 +8402,10 @@ void rn_vk_latency_probe(rn_vk *vk, unsigned n, double *min_us, double *avg_us, 
         if (vk->BeginCommandBuffer(cb, &cbb) != VK_SUCCESS || vk->EndCommandBuffer(cb) != VK_SUCCESS) break;
         vk->ResetFences(vk->dev, 1, &fence);
         VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
-        const uint64_t t0 = mach_absolute_time();
+        const uint64_t t0 = rn_profile_now();
         if (vk->QueueSubmit(vk->queue, 1, &si, fence) != VK_SUCCESS) break;
         if (vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, 2000000000ull) != VK_SUCCESS) break;
-        const double us = (double)(mach_absolute_time() - t0) * tb.numer / tb.denom / 1e3;
+        const double us = (double)(rn_profile_now() - t0) / 1e3;
         sum += us; if (us < mn) mn = us; if (us > mx) mx = us; ok++;
     }
     if (ok) { *min_us = mn; *avg_us = sum / ok; *max_us = mx; }
@@ -8400,7 +8420,6 @@ void rn_vk_bandwidth_probe(rn_vk *vk, int format, unsigned n, double *up_ms, dou
     *up_ms = *down_ms = 0;
     rn_vk_image *im = rn_vk_image_create(vk, format, 1920, 1080);
     if (!im) return;
-    mach_timebase_info_data_t tb; mach_timebase_info(&tb);
     double up = 0, down = 0;
     for (unsigned i = 0; i < n; i++) {
         VkCommandBuffer cb = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE;
@@ -8414,17 +8433,17 @@ void rn_vk_bandwidth_probe(rn_vk *vk, int format, unsigned n, double *up_ms, dou
             images_in(vk, cb, one, 1);
             if (vk->EndCommandBuffer(cb) == VK_SUCCESS && vk->CreateFence(vk->dev, &fci, NULL, &fence) == VK_SUCCESS) {
                 VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
-                const uint64_t t0 = mach_absolute_time();
+                const uint64_t t0 = rn_profile_now();
                 if (vk->QueueSubmit(vk->queue, 1, &si, fence) == VK_SUCCESS) vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, 2000000000ull);
-                up += (double)(mach_absolute_time() - t0) * tb.numer / tb.denom / 1e6;
+                up += (double)(rn_profile_now() - t0) / 1e6;
             }
         }
         if (fence) vk->DestroyFence(vk->dev, fence, NULL);
         vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &cb);
         im->gpudirty = 1;
-        const uint64_t t1 = mach_absolute_time();
+        const uint64_t t1 = rn_profile_now();
         image_readback_now(vk, im);
-        down += (double)(mach_absolute_time() - t1) * tb.numer / tb.denom / 1e6;
+        down += (double)(rn_profile_now() - t1) / 1e6;
     }
     *up_ms = up / n; *down_ms = down / n;
     rn_vk_image_destroy(vk, im);

@@ -1,0 +1,13 @@
+# LeakSanitizer suppressions for the mock harnesses.
+#
+# grow_scratch grows the rn_vk render-pass scratch arrays (passLayouts,
+# passSets, passWrites, ...). In production these are process-lifetime
+# caches owned by the rn_vk context and freed in rn_vk_close; the mock
+# harnesses in tests/host build rn_vk contexts on the stack, exercise
+# render passes and never tear the contexts down, so every scratch array
+# reports as a leak at process exit. The suppression is scoped to this
+# one allocation site: leaks of any other allocation in rn_vk.c or the
+# harnesses still fail the lane. Proper harness teardown of the mock
+# contexts (exercising rn_vk_close itself) is tracked as resource
+# lifetime work in the ADA-05 workstream.
+leak:grow_scratch

@@ -37,6 +37,7 @@
 #include <stdlib.h>
 #include <time.h>
 #include "rn_vk.h"
+#include "rn_caps.h"
 #include "rn_vt_bridge.h"
 #include "rn_hang.h"
 #include "rn_surface_rows.h"
@@ -515,32 +516,12 @@ static rn_vk *rn_vk_shared(void) {
     return vk;
 }
 
-typedef int (*rn_vk_probe_cap_fn)(const rn_vk_probe_info *);
-static int rn_probe_bc(const rn_vk_probe_info *p) { return p && p->supports_bc; }
-static int rn_probe_mirror_clamp(const rn_vk_probe_info *p) { return p && p->supports_mirror_clamp_to_edge; }
-static int rn_probe_sampler_reduction(const rn_vk_probe_info *p) { return p && p->supports_sampler_reduction_mode; }
-static int rn_probe_dynamic_vstride(const rn_vk_probe_info *p) { return p && p->supports_dynamic_vstride; }
-static int rn_probe_occlusion_query(const rn_vk_probe_info *p) { return p && p->supports_occlusion_query; }
-static int rn_probe_multi_viewport(const rn_vk_probe_info *p) { return p && p->supports_multi_viewport; }
-static int rn_probe_fp16(const rn_vk_probe_info *p) { return p && p->supports_fp16; }
-static int rn_probe_simd_group(const rn_vk_probe_info *p) { return p && p->supports_simd_group; }
-static int rn_probe_simd_reduction(const rn_vk_probe_info *p) { return p && p->supports_simd_reduction; }
-static int rn_probe_simd_shuffle(const rn_vk_probe_info *p) { return p && p->supports_simd_shuffle; }
 
+// The probe facts are owned by the capability registry (rn_caps): one immutable
+// snapshot per process, one instance-only probe, zero VkDevices. This delegate
+// keeps the pre-registry call sites bit-identical while they migrate.
 static const rn_vk_probe_info *rn_vk_probe_shared(void) {
-    static rn_vk_probe_info info;
-    static BOOL valid = NO;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        char err[200] = "";
-        if (rn_vk_probe(NULL, &info, err, sizeof(err)) == 0) {
-            valid = YES;
-            rn_log("RADV probed: %s", info.device_name);
-        } else {
-            rn_log("RADV probe not available: %s", err);
-        }
-    });
-    return valid ? &info : NULL;
+    return rn_caps_probe();
 }
 
 // YES when this process is let in and RADV probes cleanly. Full VkDevice creation
@@ -2864,6 +2845,24 @@ static const char *rn_selector_types(SEL sel) {
     }
     return NULL;
 }
+// Private SPI selectors observed in production (the desktop compositor of the
+// bench machine, 2026-11) whose zero/no-op stub is the truthful answer, audited
+// one by one (ADA-026):
+// - protectionOptions / setProtectionOptions: memory protection is not implemented,
+//   so zero IS the truthful value of the getter, and the setter has nothing to apply.
+// - setOverrideTriple: the plug-in does not cross-compile AIR for another triple.
+// - setSubmissionQueue: / setCompletionQueue: / setGPUPriority: queue-lifetime and
+//   priority hints; ignoring them costs scheduling quality, never correctness.
+// - setResponsibleProcess: ownership bookkeeping for the capture tools.
+// Every one of them is either a void setter (no success encoding exists, a no-op is
+// the honest answer) or a getter whose zero is the fact. A selector NOT in this
+// table still gets the generic zero stub — the alternative is an unrecognized-
+// selector throw, which kills the compositor — but it is logged audited=0 and the
+// conformance lanes treat unaudited stubs as deviations to review (ADA-026).
+static const char *const rn_audited_stubs[] = {
+    "protectionOptions", "setProtectionOptions:", "setOverrideTriple:",
+    "setSubmissionQueue:", "setGPUPriority:", "setCompletionQueue:", "setResponsibleProcess:",
+};
 static BOOL rn_resolve_default(id self, SEL _cmd, SEL sel) {
     // -originalObject belongs to Metal's tool and capture wrappers (as for the device in plugin.m): AppleMetalOpenGLRenderer asks respondsToSelector: and then talks to the answer, so
     // a stub answering nil sent its texture bindings to nil.
@@ -2874,7 +2873,12 @@ static BOOL rn_resolve_default(id self, SEL _cmd, SEL sel) {
     while (*r == 'r' || *r == 'n' || *r == 'N' || *r == 'o' || *r == 'O' || *r == 'R' || *r == 'V') r++;
     IMP imp = (r[0] == 'f') ? (IMP)rn_stub_float : (r[0] == 'd') ? (IMP)rn_stub_double : (IMP)rn_stub_int;
     class_addMethod((Class)self, sel, imp, types ? types : "Q16@0:8");
-    rn_log("no implementation of -[%s %s]: answering zero%s",class_getName((Class)self), sel_getName(sel), types ? "" : " (no protocol declares it)");
+    const char *nm = sel_getName(sel);
+    int audited = 0;
+    for (unsigned i = 0; i < sizeof(rn_audited_stubs) / sizeof(rn_audited_stubs[0]); i++)
+        if (!strcmp(nm, rn_audited_stubs[i])) { audited = 1; break; }
+    rn_log("rn_stub class=%s selector=%s audited=%d: no implementation, answering zero%s",
+        class_getName((Class)self), nm, audited, types ? "" : " (no protocol declares it)");
     return YES;
 }
 static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c), @selector(resolveInstanceMethod:), (IMP)rn_resolve_default, "c@::"); }
@@ -10441,29 +10445,60 @@ void rn_compute_install(Class k, Class sup) {
             if (!said++) rn_log("supportsFeatureSet: %ld -> %d", (long)set, yes);
             return yes;
         }), mfs ? method_getTypeEncoding(mfs) : "B24@0:8Q16");
-        static const struct { const char *name; BOOL value; } caps[] = {
-            {"supportsBufferlessClientStorageTexture", YES}, {"isHeadless", NO},   /* WindowServer composes the display with Metal only if some device is not headless (WSSystemCanCompositeWithMetal asks isHeadless of every device); this one drives a display */ {"supportsExtendedXR10Formats", NO}, {"supportsMemorylessRenderTargets", NO},
-            {"supportsRasterOrderGroups", NO}, {"supportsTileShaders", NO},
-            {"supportsUnalignedVertexFetch", YES},   /* Vulkan has no stride or offset alignment rule of 4 bytes for vertex buffers (RADV fetches 1-byte strides); with NO the OpenGL renderer repacks the attributes per vertex and splits instanced draws into one draw per instance with instance_id 0 (Kitty's cells, 2026-11-21) */
-            {"supportsYCBCRFormats12", NO}, {"supportsYCBCRPackedFormats12", NO}, {"supportsExpectedWakeupBeforeCommitDeadline", NO},
-            // what a real device answers and RADV on Navi 32/33 can do too (tools/mtl_limits.m lists them): QuartzCore chooses data formats and shader variants from these
-            {"supports32BitFloatFiltering", YES}, {"supportsFloat16InfNanFiltering", YES}, {"supportsTextureSwizzle", YES}, {"supportsQueryTextureLOD", YES}, {"supportsInt64", YES},
-            {"supportsBaseVertexInstanceDrawing", YES}, {"supportsFragmentBufferWrites", YES}, {"supportsRenderTextureWrites", YES}, {"supportsExtendedVertexFormats", YES},
-            {"supportsInvariantVertexPosition", YES}, {"supportsNonUniformThreadgroupSize", YES}, {"supportsShaderMinLODClamp", YES},
-            {"supportsSamplerCompareFunction", YES}, {"supportsBlackOrWhiteSamplerBorderColors", YES}, {"supportsFastMathInfNaNPropagation", YES},
-            {"supportsFixedLinePointFillDepthGradient", YES}, {"supportsRelaxedTextureViewRequirements", YES}, {"supportsTextureOutOfBoundsReads", YES}, {"supportsLinearTextureFromSharedBuffer", YES},
-            {"supportsPullModelInterpolation", NO}, {"supportsSharedTextureHandles", NO},
-            {"supportsBGR10A2", YES}, {"supportsIndirectDrawAndDispatch", YES},
-            {"supportsRaytracing", NO}, {"supportsRaytracingFromRender", NO}, {"supportsFunctionPointers", NO}, {"supportsFunctionPointersFromRender", NO},
-            {"supportsDynamicLibraries", NO}, {"supportsPrimitiveMotionBlur", NO}, {"supportsShaderBarycentricCoordinates", NO}, {"supportsWritableArrayOfTextures", NO}};
+        // The answers live in the capability registry (rn_caps) with their provenance;
+        // this is the selector list of the table the registry replaced (slice 2).
+        // The comments that justified single answers moved into the matrix:
+        // docs/architecture/CAPABILITY_MATRIX.md keeps them row by row.
+        static const char *const caps[] = {
+            "supportsBufferlessClientStorageTexture",
+            "isHeadless",
+            "supportsExtendedXR10Formats",
+            "supportsMemorylessRenderTargets",
+            "supportsRasterOrderGroups",
+            "supportsTileShaders",
+            "supportsUnalignedVertexFetch",
+            "supportsYCBCRFormats12",
+            "supportsYCBCRPackedFormats12",
+            "supportsExpectedWakeupBeforeCommitDeadline",
+            "supports32BitFloatFiltering",
+            "supportsFloat16InfNanFiltering",
+            "supportsTextureSwizzle",
+            "supportsQueryTextureLOD",
+            "supportsInt64",
+            "supportsBaseVertexInstanceDrawing",
+            "supportsFragmentBufferWrites",
+            "supportsRenderTextureWrites",
+            "supportsExtendedVertexFormats",
+            "supportsInvariantVertexPosition",
+            "supportsNonUniformThreadgroupSize",
+            "supportsShaderMinLODClamp",
+            "supportsSamplerCompareFunction",
+            "supportsBlackOrWhiteSamplerBorderColors",
+            "supportsFastMathInfNaNPropagation",
+            "supportsFixedLinePointFillDepthGradient",
+            "supportsRelaxedTextureViewRequirements",
+            "supportsTextureOutOfBoundsReads",
+            "supportsLinearTextureFromSharedBuffer",
+            "supportsPullModelInterpolation",
+            "supportsSharedTextureHandles",
+            "supportsBGR10A2",
+            "supportsIndirectDrawAndDispatch",
+            "supportsRaytracing",
+            "supportsRaytracingFromRender",
+            "supportsFunctionPointers",
+            "supportsFunctionPointersFromRender",
+            "supportsDynamicLibraries",
+            "supportsPrimitiveMotionBlur",
+            "supportsShaderBarycentricCoordinates",
+            "supportsWritableArrayOfTextures"};
         typedef BOOL (*imp_bool)(id, SEL);
         static int caps_said[sizeof(caps) / sizeof(caps[0])];
         for (unsigned i = 0; i < sizeof(caps) / sizeof(caps[0]); i++) {
-            SEL sc = sel_registerName(caps[i].name);
+            SEL sc = sel_registerName(caps[i]);
             Method mc = class_getInstanceMethod(sup, sc);
             imp_bool oc = mc ? (imp_bool)method_getImplementation(mc) : NULL;
-            const BOOL v = caps[i].value;
-            const char *nm = caps[i].name;
+            const char *nm = caps[i];
+            const BOOL v = rn_caps_answer(nm, NULL) != 0;
             const unsigned index = i;
             class_addMethod(k, sc, imp_implementationWithBlock(^BOOL(id self) {
                 if (!rn_gate()) return oc ? oc(self, sc) : NO;
@@ -10473,21 +10508,23 @@ void rn_compute_install(Class k, Class sup) {
             }), mc ? method_getTypeEncoding(mc) : "B16@0:8");
         }
         // Dynamic hardware-backed capability queries for WebGL 2 (ANGLE), WebGPU (Dawn), and Metal clients.
-        static const struct { const char *name; rn_vk_probe_cap_fn fn; } dynCaps[] = {
-            {"isBCTextureCompressionSupported", rn_probe_bc},
-            {"supportsMirrorClampToEdgeSamplerMode", rn_probe_mirror_clamp},
-            {"supportsSamplerReductionMode", rn_probe_sampler_reduction},
-            {"supportsDynamicAttributeStride", rn_probe_dynamic_vstride},
-            {"supportsCountingOcclusionQuery", rn_probe_occlusion_query},
-            {"supportsViewportAndScissorArray", rn_probe_multi_viewport},
+        // The answers live in the capability registry (rn_caps), probed once per
+        // process; the selectors here are thin readers of the snapshot.
+        static const char *const dynCaps[] = {
+            "isBCTextureCompressionSupported",
+            "supportsMirrorClampToEdgeSamplerMode",
+            "supportsSamplerReductionMode",
+            "supportsDynamicAttributeStride",
+            "supportsCountingOcclusionQuery",
+            "supportsViewportAndScissorArray",
         };
         for (unsigned i = 0; i < sizeof(dynCaps) / sizeof(dynCaps[0]); i++) {
-            SEL sc = sel_registerName(dynCaps[i].name);
+            SEL sc = sel_registerName(dynCaps[i]);
             Method mc = class_getInstanceMethod(sup, sc);
             imp_bool oc = mc ? (imp_bool)method_getImplementation(mc) : NULL;
-            rn_vk_probe_cap_fn fn = dynCaps[i].fn;
+            const char *capName = dynCaps[i];
             class_addMethod(k, sc, imp_implementationWithBlock(^BOOL(id self) {
-                return rn_gate() ? (fn(rn_vk_probe_shared()) != 0) : (oc ? oc(self, sc) : NO);
+                return rn_gate() ? (rn_caps_answer(capName, NULL) != 0) : (oc ? oc(self, sc) : NO);
             }), mc ? method_getTypeEncoding(mc) : "B16@0:8");
         }
         // Depth24Unorm_Stencil8: native D24S8 when RADV supports it, otherwise transparent D32S8 fallback.
@@ -10496,7 +10533,7 @@ void rn_compute_install(Class k, Class sup) {
             Method md24 = class_getInstanceMethod(sup, sd24);
             imp_bool od24 = md24 ? (imp_bool)method_getImplementation(md24) : NULL;
             class_addMethod(k, sd24, imp_implementationWithBlock(^BOOL(id self) {
-                return rn_gate() ? (rn_vk_probe_shared() != NULL) : (od24 ? od24(self, sd24) : NO);
+                return rn_gate() ? (rn_caps_answer("isDepth24Stencil8PixelFormatSupported", NULL) != 0) : (od24 ? od24(self, sd24) : NO);
             }), md24 ? method_getTypeEncoding(md24) : "B16@0:8");
         }
         // SIMD-group operations & native FP16 (opt-in killswitches so QuartzCore never asks for untranslatable AIR).
@@ -10509,20 +10546,20 @@ void rn_compute_install(Class k, Class sup) {
                 const char *f = getenv("RN_MTL_NATIVE_FP16");
                 fp16Allowed = f && strcmp(f, "1") == 0;
             });
-            static const struct { const char *name; rn_vk_probe_cap_fn fn; BOOL *gate; } optCaps[] = {
-                {"supportsSIMDGroup", rn_probe_simd_group, &simdAllowed},
-                {"supportsSIMDReduction", rn_probe_simd_reduction, &simdAllowed},
-                {"supportsSIMDShuffleAndFill", rn_probe_simd_shuffle, &simdAllowed},
-                {"supportsNativeHardwareFP16", rn_probe_fp16, &fp16Allowed},
+            static const struct { const char *name; const char *fact; BOOL *gate; } optCaps[] = {
+                {"supportsSIMDGroup", "hwSIMDGroup", &simdAllowed},
+                {"supportsSIMDReduction", "hwSIMDReduction", &simdAllowed},
+                {"supportsSIMDShuffleAndFill", "hwSIMDShuffleAndFill", &simdAllowed},
+                {"supportsNativeHardwareFP16", "hwNativeFP16", &fp16Allowed},
             };
             for (unsigned i = 0; i < sizeof(optCaps) / sizeof(optCaps[0]); i++) {
                 SEL sc = sel_registerName(optCaps[i].name);
                 Method mc = class_getInstanceMethod(sup, sc);
                 imp_bool oc = mc ? (imp_bool)method_getImplementation(mc) : NULL;
-                rn_vk_probe_cap_fn fn = optCaps[i].fn;
+                const char *fact = optCaps[i].fact;
                 BOOL *gate = optCaps[i].gate;
                 class_addMethod(k, sc, imp_implementationWithBlock(^BOOL(id self) {
-                    return rn_gate() ? (*gate && fn(rn_vk_probe_shared()) != 0) : (oc ? oc(self, sc) : NO);
+                    return rn_gate() ? (*gate && rn_caps_answer(fact, NULL) != 0) : (oc ? oc(self, sc) : NO);
                 }), mc ? method_getTypeEncoding(mc) : "B16@0:8");
             }
         }
@@ -10612,26 +10649,63 @@ void rn_compute_install(Class k, Class sup) {
     // the maximum allowed size of 0" inside QuartzCore's context setup). The values are fixed, not read from the card: what is known of a macOS AMD device and of RADV on the 7800 XT (texture sizes and binding counts, alignments of its memory);
     // they are not checked on any other card (RADV's own limits on a Navi 33 are to be compared, docs/NAVI33_LADDER.md). The type of each answer is the type the base class method returns.
     {
-        static const struct { const char *name; double value; } limits[] = {
-            {"maxTextureWidth1D", 16384}, {"maxTextureWidth2D", 16384}, {"maxTextureHeight2D", 16384}, {"maxTextureWidth3D", 2048}, {"maxTextureHeight3D", 2048}, {"maxTextureDepth3D", 2048},
-            {"maxTextureDimensionCube", 16384}, {"maxTextureLayers", 2048}, {"maxColorAttachments", 8}, {"maxVertexBuffers", 31}, {"maxFragmentBuffers", 31},
-            {"maxComputeBuffers", 31}, {"maxTileBuffers", 0}, {"maxFragmentTextures", RN_MTL_MAX_TEXTURES}, {"maxComputeTextures", RN_MTL_MAX_TEXTURES}, {"maxTileTextures", 0}, {"maxFragmentSamplers", 16},
-            {"maxComputeSamplers", 16}, {"maxTileSamplers", 0}, {"maxVertexAttributes", 31}, {"maxComputeAttributes", 31}, {"maxInterpolants", 32}, {"maxInterpolatedComponents", 124},
-            {"maxTotalComputeThreadsPerThreadgroup", 1024}, {"maxComputeThreadgroupMemory", 32768}, {"maxConstantBufferArguments", 31}, {"maxFunctionConstantIndices", 65536},
-            {"maxLineWidth", 1}, {"maxPointSize", 511}, {"maxBufferLength", 2147483648.0}, {"maxFramebufferStorageBits", 256}, {"maxVertexInlineDataSize", 4096}, {"maxFragmentInlineDataSize", 4096},
-            {"maxComputeInlineDataSize", 4096}, {"maxTileInlineDataSize", 0}, {"maxCustomSamplePositions", 0}, {"maxTessellationFactor", 0},
-            {"linearTextureAlignmentBytes", 256}, {"deviceLinearTextureAlignmentBytes", 256}, {"deviceLinearReadOnlyTextureAlignmentBytes", 256}, {"linearTextureArrayAlignmentBytes", 0},
-            {"linearTextureArrayAlignmentSlice", 0}, {"iosurfaceTextureAlignmentBytes", 16}, {"iosurfaceReadOnlyTextureAlignmentBytes", 16},
-            // the same ones on a real device (tools/mtl_limits.m): QuartzCore lays its vertex/constant arena out with the constant buffer alignment
-            {"minConstantBufferAlignmentBytes", 32}, {"minBufferNoCopyAlignmentBytes", 4096}, {"maxComputeThreadgroupMemoryAlignmentBytes", 16}};
+        // Numeric limits: same migration, values unchanged (slice 2).
+        static const char *const limits[] = {
+            "maxTextureWidth1D",
+            "maxTextureWidth2D",
+            "maxTextureHeight2D",
+            "maxTextureWidth3D",
+            "maxTextureHeight3D",
+            "maxTextureDepth3D",
+            "maxTextureDimensionCube",
+            "maxTextureLayers",
+            "maxColorAttachments",
+            "maxVertexBuffers",
+            "maxFragmentBuffers",
+            "maxComputeBuffers",
+            "maxTileBuffers",
+            "maxFragmentTextures",
+            "maxComputeTextures",
+            "maxTileTextures",
+            "maxFragmentSamplers",
+            "maxComputeSamplers",
+            "maxTileSamplers",
+            "maxVertexAttributes",
+            "maxComputeAttributes",
+            "maxInterpolants",
+            "maxInterpolatedComponents",
+            "maxTotalComputeThreadsPerThreadgroup",
+            "maxComputeThreadgroupMemory",
+            "maxConstantBufferArguments",
+            "maxFunctionConstantIndices",
+            "maxLineWidth",
+            "maxPointSize",
+            "maxBufferLength",
+            "maxFramebufferStorageBits",
+            "maxVertexInlineDataSize",
+            "maxFragmentInlineDataSize",
+            "maxComputeInlineDataSize",
+            "maxTileInlineDataSize",
+            "maxCustomSamplePositions",
+            "maxTessellationFactor",
+            "linearTextureAlignmentBytes",
+            "deviceLinearTextureAlignmentBytes",
+            "deviceLinearReadOnlyTextureAlignmentBytes",
+            "linearTextureArrayAlignmentBytes",
+            "linearTextureArrayAlignmentSlice",
+            "iosurfaceTextureAlignmentBytes",
+            "iosurfaceReadOnlyTextureAlignmentBytes",
+            "minConstantBufferAlignmentBytes",
+            "minBufferNoCopyAlignmentBytes",
+            "maxComputeThreadgroupMemoryAlignmentBytes"};
         for (unsigned i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) {
-            SEL sl = sel_registerName(limits[i].name);
+            SEL sl = sel_registerName(limits[i]);
             Method ml = class_getInstanceMethod(sup, sl);
             if (!ml) continue;
             char rt[8]; method_getReturnType(ml, rt, sizeof(rt));
             typedef uintptr_t (*imp_u)(id, SEL);
             imp_u ol = (imp_u)method_getImplementation(ml);
-            const double v = limits[i].value;
+            const double v = rn_caps_limit(limits[i], NULL);
             const char *enc = method_getTypeEncoding(ml);
             switch (rt[0]) {
             case 'Q': case 'q': case 'L': case 'l':
@@ -10642,7 +10716,7 @@ void rn_compute_install(Class k, Class sup) {
                 class_addMethod(k, sl, imp_implementationWithBlock(^float(id self) { return (float)v; }), enc); break;
             case 'd':
                 class_addMethod(k, sl, imp_implementationWithBlock(^double(id self) { return v; }), enc); break;
-            default: rn_log("limit %s: return type %c not handled", limits[i].name, rt[0]); break;
+            default: rn_log("limit %s: return type %c not handled", limits[i], rt[0]); break;
             }
         }
         SEL shb = sel_registerName("heapBufferSizeAndAlignWithLength:options:");
