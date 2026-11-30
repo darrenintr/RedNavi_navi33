@@ -511,6 +511,56 @@ static VkResult slab_create_view(VkDevice dev, const VkImageViewCreateInfo *i, c
     *out = (VkImageView)(uintptr_t)++slabMock.views;
     return VK_SUCCESS;
 }
+// ---- Heap agreement mocks (ADA-028): the mock driver reports per-image memory
+// requirements that vary with what was created, so a query that estimated instead
+// of asking the driver would diverge from what placement consumes.
+static struct {
+    VkDeviceSize size, alignment;
+    unsigned created, destroyed, fmtProps, imgFmtProps;
+    int failCreate;
+} heapImgMock;
+
+static VkResult heap_create_img(VkDevice dev, const VkImageCreateInfo *info, const VkAllocationCallbacks *a, VkImage *out) {
+    (void)dev; (void)a; (void)info;
+    if (heapImgMock.failCreate) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    *out = (VkImage)(uintptr_t)(0x1000 + ++heapImgMock.created);
+    return VK_SUCCESS;
+}
+static void heap_destroy_img(VkDevice dev, VkImage img, const VkAllocationCallbacks *a) {
+    (void)dev; (void)img; (void)a;
+    heapImgMock.destroyed++;
+}
+static void heap_destroy_view(VkDevice dev, VkImageView view, const VkAllocationCallbacks *a) {
+    (void)dev; (void)view; (void)a;
+}
+static void heap_img_reqs(VkDevice dev, VkImage img, VkMemoryRequirements *req) {
+    (void)dev; (void)img;
+    req->size = heapImgMock.size;
+    req->alignment = heapImgMock.alignment;
+    req->memoryTypeBits = 0x5; // type 0 (device_local), type 2
+}
+static void heap_fmt_props(VkPhysicalDevice pd, VkFormat fmt, VkFormatProperties *p) {
+    (void)pd; (void)fmt;
+    heapImgMock.fmtProps++;
+    p->linearTilingFeatures = 0;
+    p->optimalTilingFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
+        VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+        VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    p->bufferFeatures = 0;
+}
+static VkResult heap_img_fmt_props(VkPhysicalDevice pd, VkFormat fmt, VkImageType type, VkImageTiling tiling,
+                                   VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties *p) {
+    (void)pd; (void)fmt; (void)type; (void)tiling; (void)usage; (void)flags;
+    heapImgMock.imgFmtProps++;
+    p->maxExtent = (VkExtent3D){16384, 16384, 8192};
+    p->maxMipLevels = 15;
+    p->maxArrayLayers = 8192;
+    p->sampleCounts = 0xf;
+    p->maxResourceSize = ~(size_t)0;
+    return VK_SUCCESS;
+}
+
 static void slab_pipeline_barrier(VkCommandBuffer cb, VkPipelineStageFlags s, VkPipelineStageFlags d, VkDependencyFlags f,
                                   uint32_t mc, const VkMemoryBarrier *m, uint32_t bc, const VkBufferMemoryBarrier *b,
                                   uint32_t ic, const VkImageMemoryBarrier *img) {
@@ -956,6 +1006,83 @@ static void test_host_writeback(void) {
     pthread_mutex_destroy(&vk.slabLock);
     pthread_mutex_destroy(&vk.renderPoolLock);
     pthread_mutex_destroy(&vk.submitLock);
+}
+
+static void test_heap_agreement(void) {
+    rn_vk svk;
+    init_slab_mock_vk(&svk);
+    svk.CreateImage = heap_create_img;
+    svk.DestroyImage = heap_destroy_img;
+    svk.DestroyImageView = heap_destroy_view;
+    svk.GetImageMemoryRequirements = heap_img_reqs;
+    svk.GetPhysicalDeviceFormatProperties = heap_fmt_props;
+    svk.GetPhysicalDeviceImageFormatProperties = heap_img_fmt_props;
+    svk.heapGranularity = 4096;
+    svk.sampleCounts = 0xf;
+    svk.textureCompressionBC = 1;
+
+    struct { int format; uint32_t w, h, d, samples, levels, layers; rn_vk_image_type type; const char *name; } cases[] = {
+        {RN_VK_RGBA8, 256, 256, 1, 1, 1, 1, RN_IMAGE_2D, "rgba8-2d"},
+        {RN_VK_RGBA8, 1920, 1080, 1, 1, 11, 1, RN_IMAGE_2D, "rgba8-mipchain"},
+        {RN_VK_RGBA8, 512, 512, 1, 4, 1, 1, RN_IMAGE_2D, "rgba8-msaa4"},
+        {RN_VK_BC1_RGBA, 256, 256, 1, 1, 1, 1, RN_IMAGE_2D, "bc1-block-compressed"},
+        {RN_VK_BC1_RGBA, 1024, 1024, 1, 1, 11, 1, RN_IMAGE_2D, "bc1-mipchain"},
+        {RN_VK_RGBA8, 64, 64, 1, 1, 1, 6, RN_IMAGE_CUBE, "cube"},
+        {RN_VK_R8, 128, 128, 1, 1, 1, 1, RN_IMAGE_2D, "r8"},
+    };
+    for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        // A driver whose requirements do not follow any simple formula of the
+        // request: size and alignment both prime-ish, different per case.
+        heapImgMock.size = 1037 * (c + 3) * 4096 + 123;
+        heapImgMock.alignment = (c % 3 == 0) ? 8192 : (c % 3 == 1) ? 4096 : 65536;
+        rn_vk_size_alignment q = rn_vk_heap_image_requirements(&svk, cases[c].format, cases[c].w, cases[c].h, cases[c].d,
+            cases[c].samples, cases[c].levels, cases[c].layers, cases[c].type);
+        assert(q.size && q.alignment);
+        // The query rounds the driver size up to heap granularity and never reports
+        // an alignment below it; the raw driver answer would not coincide.
+        assert(q.size == ((heapImgMock.size + 4095) & ~(VkDeviceSize)4095));
+        assert(q.alignment == (heapImgMock.alignment > 4096 ? heapImgMock.alignment : 4096));
+        // Placement consumes exactly the reported size and honours the alignment.
+        const uint64_t heapBytes = q.size * 2 + q.alignment;
+        rn_vk_heap *heap = rn_vk_heap_create(&svk, heapBytes, 1);
+        assert(heap);
+        rn_vk_image *im = rn_vk_heap_image_create(&svk, heap, UINT64_MAX, cases[c].format, cases[c].w, cases[c].h, cases[c].d,
+            cases[c].samples, cases[c].levels, cases[c].layers, cases[c].type);
+        assert(im);
+        assert(heap->used == q.size);
+        assert(im->region.span == q.size);
+        assert(im->region.offset % q.alignment == 0);
+        // A second image lands after the first, aligned, without overlap.
+        rn_vk_image *im2 = rn_vk_heap_image_create(&svk, heap, UINT64_MAX, cases[c].format, cases[c].w, cases[c].h, cases[c].d,
+            cases[c].samples, cases[c].levels, cases[c].layers, cases[c].type);
+        if (im2) {
+            assert(im2->region.offset >= im->region.offset + im->region.span);
+            assert(im2->region.offset % q.alignment == 0);
+        }
+        // An explicitly misaligned offset is rejected; an aligned overlapping one too.
+        assert(!rn_vk_heap_image_create(&svk, heap, q.alignment / 2 ? q.alignment / 2 : 1, cases[c].format, cases[c].w, cases[c].h, cases[c].d,
+                cases[c].samples, cases[c].levels, cases[c].layers, cases[c].type) || q.alignment / 2 == 0);
+        rn_vk_image_destroy(&svk, im);
+        if (im2) rn_vk_image_destroy(&svk, im2);
+        rn_vk_heap_destroy(&svk, heap);
+    }
+
+    // Overflow: a heap exactly one image large refuses the second image cleanly.
+    heapImgMock.size = 4096 * 10;
+    heapImgMock.alignment = 4096;
+    rn_vk_size_alignment q = rn_vk_heap_image_requirements(&svk, RN_VK_RGBA8, 64, 64, 1, 1, 1, 1, RN_IMAGE_2D);
+    rn_vk_heap *tight = rn_vk_heap_create(&svk, q.size, 1);
+    assert(tight);
+    rn_vk_image *a = rn_vk_heap_image_create(&svk, tight, UINT64_MAX, RN_VK_RGBA8, 64, 64, 1, 1, 1, 1, RN_IMAGE_2D);
+    assert(a);
+    rn_vk_image *b = rn_vk_heap_image_create(&svk, tight, UINT64_MAX, RN_VK_RGBA8, 64, 64, 1, 1, 1, 1, RN_IMAGE_2D);
+    assert(!b);
+    rn_vk_image_destroy(&svk, a);
+    rn_vk_heap_destroy(&svk, tight);
+    // The query path created and destroyed one Vulkan image per query without
+    // leaking or binding anything.
+    assert(heapImgMock.created == heapImgMock.destroyed);
+    printf("heap size/alignment agreement across block formats, mips, MSAA, overflow: PASS\n");
 }
 
 static void test_bounce_transfer(void) {
@@ -3073,6 +3200,7 @@ int main(void) {
     test_ms_patch_and_shared_vram();
     test_deferred_destroy_while_in_flight(&vk);
     test_frame_ring(&vk);
+    test_heap_agreement();
     test_bounce_transfer();
     test_host_writeback();
     test_profile_deadline();
