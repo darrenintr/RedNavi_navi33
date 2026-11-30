@@ -9,7 +9,11 @@ def run(profile):
     env.pop("RN_PROFILE_PIPELINE", None)
     if profile:
         env["RN_PROFILE_PIPELINE"] = "1"
-    output = subprocess.run([sys.argv[1]], env=env, check=True, stderr=subprocess.PIPE, text=True)
+    output = subprocess.run([sys.argv[1]], env=env, stderr=subprocess.PIPE, text=True)
+    if output.returncode != 0:
+        print(f"{sys.argv[1]} exited {output.returncode}; stderr follows:", file=sys.stderr)
+        print(output.stderr, file=sys.stderr)
+        sys.exit(1)
     return [dict(field.split("=") for field in line.split()[1:])
             for line in output.stderr.splitlines() if line.startswith("rn_pipeline ")]
 
