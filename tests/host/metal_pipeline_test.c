@@ -1085,6 +1085,46 @@ static void test_heap_agreement(void) {
     printf("heap size/alignment agreement across block formats, mips, MSAA, overflow: PASS\n");
 }
 
+static void test_cache_budget(void) {
+    // ADA-015 removal gate: cache budgets derive from the device-local heap the
+    // driver reports, uniformly — no executable-name keying anywhere in the
+    // computation. Hand-built instances (zero heaps) sit at the floor.
+    VkPhysicalDeviceMemoryProperties mp;
+    memset(&mp, 0, sizeof(mp));
+    assert(rn_vk_cache_budget(&mp, 0, 0) == RN_VK_IMAGE_CACHE_BYTES);
+    assert(rn_vk_cache_budget(&mp, 0, 1) == RN_VK_IMAGE_CACHE_STAGE_BYTES);
+    // An 8 GB card (the RX 7600: two device-local heaps in RADV, VRAM + GTT) lands
+    // at heap/24 with the stage half of it, above the floor and under the ceiling.
+    mp.memoryHeapCount = 3;
+    mp.memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+    mp.memoryHeaps[0].size = UINT64_C(6) << 30;
+    mp.memoryHeaps[1].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+    mp.memoryHeaps[1].size = UINT64_C(2) << 30;
+    mp.memoryHeaps[2].flags = 0; // host heap: not counted
+    mp.memoryHeaps[2].size = UINT64_C(16) << 30;
+    const size_t expect = (size_t)((UINT64_C(8) << 30) / 24);
+    assert(rn_vk_cache_budget(&mp, 0, 0) == expect);
+    assert(rn_vk_cache_budget(&mp, 0, 1) == expect / 2);
+    // Large cards are capped; small cards are floored; explicit overrides win.
+    mp.memoryHeaps[0].size = UINT64_C(64) << 30;
+    mp.memoryHeaps[1].size = 0;
+    assert(rn_vk_cache_budget(&mp, 0, 0) == (512u << 20));
+    assert(rn_vk_cache_budget(&mp, 0, 1) == (256u << 20));
+    mp.memoryHeaps[0].size = UINT64_C(1) << 30;
+    assert(rn_vk_cache_budget(&mp, 0, 0) == RN_VK_IMAGE_CACHE_BYTES);
+    assert(rn_vk_cache_budget(&mp, 64u << 20, 0) == (64u << 20));
+    assert(rn_vk_cache_budget(&mp, 17u << 20, 1) == (17u << 20));
+    // A hand-built instance without device-open limits reads the floor.
+    rn_vk svk;
+    memset(&svk, 0, sizeof(svk));
+    assert(image_cache_limit(&svk, 0) == RN_VK_IMAGE_CACHE_BYTES);
+    assert(image_cache_limit(&svk, 1) == RN_VK_IMAGE_CACHE_STAGE_BYTES);
+    svk.cacheBytesLimit = expect;
+    svk.cacheStageLimit = expect / 2;
+    assert(image_cache_limit(&svk, 0) == expect && image_cache_limit(&svk, 1) == expect / 2);
+    printf("cache budget derives from device-local heap, floor/ceiling/override: PASS\n");
+}
+
 static void test_bounce_transfer(void) {
     // The transfers below are not part of the traced pipeline; keep them out of the caller's event list.
     unsetenv("RN_PROFILE_PIPELINE");
@@ -1268,7 +1308,7 @@ static void test_ms_patch_and_shared_vram(void) {
     rn_vk_image_destroy(&svk, surf);
     rn_vk_image *reused = rn_vk_image_create_surface_plane(&svk, RN_VK_BGRA8, 3, 6, 17, 0, 16);
     assert(reused == surf && rn_vk_image_shared_vram_gen(reused) == 77 && rn_vk_image_shared_vram(&svk, reused, tokA, 4096) == sb0 && slabMock.mems == 1);
-    reused->allocationBytes = vk_image_cache_bytes_limit + 4096;
+    reused->allocationBytes = RN_VK_IMAGE_CACHE_BYTES + 4096;
     free(reused->stage);
     reused->stage = NULL;
     rn_vk_image_destroy(&svk, reused);
@@ -3201,6 +3241,7 @@ int main(void) {
     test_deferred_destroy_while_in_flight(&vk);
     test_frame_ring(&vk);
     test_heap_agreement();
+    test_cache_budget();
     test_bounce_transfer();
     test_host_writeback();
     test_profile_deadline();

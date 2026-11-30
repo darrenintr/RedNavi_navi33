@@ -222,6 +222,8 @@ struct rn_vk {
     rn_vk_image *imageCache[RN_VK_IMAGE_CACHE_COUNT];
     size_t imageCacheBytes;
     size_t imageCacheStageBytes;
+    size_t cacheBytesLimit;     // hardware-derived admission bounds, fixed at device open; 0 in hand-built test instances
+    size_t cacheStageLimit;
     uint64_t imageCacheClock;
     rn_vk_buffer *stagePool[RN_VK_STAGE_POOL_COUNT];
     uint64_t stagePoolAge[RN_VK_STAGE_POOL_COUNT];
@@ -353,8 +355,12 @@ static int vk_direct_transfer;
 static int vk_surface_recycle;
 static int vk_force_store_proxy;                        // RN_VK_FORCE_STORE_PROXY: a test device that can store sRGB takes the stand-in path all the same
 static _Atomic(rn_vk_surface_alive_fn) surface_alive_fn;
-static size_t vk_image_cache_bytes_limit = RN_VK_IMAGE_CACHE_BYTES;
-static size_t vk_image_cache_stage_limit = RN_VK_IMAGE_CACHE_STAGE_BYTES;
+// Explicit cache budget overrides in megabytes (0 = derive from hardware). The
+// budget bounds what the surface image cache pins beyond active use; it is a
+// memory footprint policy, not a correctness mechanism, because allocation
+// failure already purges the cache (image_cache_purge) whichever client runs.
+static size_t vk_image_cache_bytes_override;
+static size_t vk_image_cache_stage_override;
 static void configure_vk_env(void) {
     vk_disable_image_cache = getenv("RN_VK_DISABLE_IMAGE_CACHE") != NULL;
     vk_disable_descriptor_cache = getenv("RN_VK_DISABLE_DESCRIPTOR_CACHE") != NULL;
@@ -363,24 +369,46 @@ static void configure_vk_env(void) {
     vk_force_store_proxy = getenv("RN_VK_FORCE_STORE_PROXY") != NULL;
     const char *recycle = getenv("RN_VK_SURFACE_RECYCLE");
     vk_surface_recycle = !recycle || strcmp(recycle, "0") != 0;
-    const char *prog = rn_progname();
-    const int isWs = prog && strcmp(prog, "WindowServer") == 0;
-    const int isTest = prog && strstr(prog, "test") != NULL;
-    // WindowServer keeps its working set of surface images in this cache between frames; these are the limits of the build that ran the desktop without allocation stalls.
-    vk_image_cache_stage_limit = isTest ? RN_VK_IMAGE_CACHE_STAGE_BYTES
-        : (isWs ? (192u << 20) : (32u << 20));
-    vk_image_cache_bytes_limit = isTest ? RN_VK_IMAGE_CACHE_BYTES
-        : (isWs ? (384u << 20) : (256u << 20));
     const char *cacheMb = getenv("RN_VK_IMAGE_CACHE_MB");
     if (cacheMb && *cacheMb) {
         unsigned long mb = strtoul(cacheMb, NULL, 10);
-        if (mb <= 1024) vk_image_cache_bytes_limit = (size_t)mb << 20;
+        if (mb <= 1024) vk_image_cache_bytes_override = (size_t)mb << 20;
     }
     const char *stageMb = getenv("RN_VK_IMAGE_CACHE_STAGE_MB");
     if (stageMb && *stageMb) {
         unsigned long mb = strtoul(stageMb, NULL, 10);
-        if (mb <= 512) vk_image_cache_stage_limit = (size_t)mb << 20;
+        if (mb <= 512) vk_image_cache_stage_override = (size_t)mb << 20;
     }
+}
+
+// Cache budgets derive from the device-local heap the driver reports: the same
+// fraction of the card for every client, because which working set deserves
+// caching is a property of the hardware's capacity, not of the executable's
+// name. The floor keeps hand-built instances (and tests without real memory
+// properties) at the long-standing defaults; the ceiling keeps large cards
+// from pinning more than the desktop ever needed. Pressure adaptivity comes
+// from the purge-on-failure path, uniformly.
+#define RN_VK_CACHE_HEAP_FRACTION 24
+#define RN_VK_CACHE_CEILING_BYTES (512u << 20)
+static size_t rn_vk_cache_budget(const VkPhysicalDeviceMemoryProperties *mp, size_t overrideBytes, int stage) {
+    if (overrideBytes) return overrideBytes;
+    uint64_t deviceLocal = 0;
+    for (uint32_t i = 0; i < mp->memoryHeapCount; i++)
+        if (mp->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) deviceLocal += mp->memoryHeaps[i].size;
+    size_t budget = (size_t)(deviceLocal / RN_VK_CACHE_HEAP_FRACTION);
+    if (stage) budget /= 2;
+    const size_t floorBytes = stage ? RN_VK_IMAGE_CACHE_STAGE_BYTES : RN_VK_IMAGE_CACHE_BYTES;
+    const size_t ceiling = stage ? RN_VK_CACHE_CEILING_BYTES / 2 : RN_VK_CACHE_CEILING_BYTES;
+    if (budget < floorBytes) budget = floorBytes;
+    if (budget > ceiling) budget = ceiling;
+    return budget;
+}
+
+// The admission bounds of a device: the hardware-derived values fixed at open,
+// or the floor for hand-built instances that never opened one.
+static size_t image_cache_limit(const rn_vk *vk, int stage) {
+    const size_t v = stage ? vk->cacheStageLimit : vk->cacheBytesLimit;
+    return v ? v : (stage ? RN_VK_IMAGE_CACHE_STAGE_BYTES : RN_VK_IMAGE_CACHE_BYTES);
 }
 
 // The stderr of the window server is /dev/null, so the trace of a client that cannot be read there is written to a file when
@@ -1112,6 +1140,9 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
     vk->heapGranularity = props.limits.bufferImageGranularity ? props.limits.bufferImageGranularity : 1;
     vk->sampleCounts = props.limits.framebufferColorSampleCounts & props.limits.framebufferDepthSampleCounts & props.limits.framebufferStencilSampleCounts;
     vk->GetPhysicalDeviceMemoryProperties(vk->pd, &vk->mp);
+    pthread_once(&vk_env_once, configure_vk_env);
+    vk->cacheBytesLimit = rn_vk_cache_budget(&vk->mp, vk_image_cache_bytes_override, 0);
+    vk->cacheStageLimit = rn_vk_cache_budget(&vk->mp, vk_image_cache_stage_override, 1);
     uint32_t nq = 0;
     vk->GetPhysicalDeviceQueueFamilyProperties(vk->pd, &nq, NULL);
     VkQueueFamilyProperties qf[8];
@@ -4498,8 +4529,8 @@ void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *im) {
     if (!im || vk->quarantined) return;
     const size_t stageBytes = im->stage ? buffer_capacity(im->stage) : 0;
     pthread_once(&vk_env_once, configure_vk_env);
-    if (im->base || im->hostmem || im->heap || im->isBufferView || im->allocationBytes > vk_image_cache_bytes_limit ||
-        stageBytes > vk_image_cache_stage_limit || vk->deviceFailed || vk_disable_image_cache) {
+    if (im->base || im->hostmem || im->heap || im->isBufferView || im->allocationBytes > image_cache_limit(vk, 0) ||
+        stageBytes > image_cache_limit(vk, 1) || vk->deviceFailed || vk_disable_image_cache) {
         image_destroy(vk, im);
         return;
     }
@@ -4522,8 +4553,8 @@ void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *im) {
             }
         }
         if (slot < RN_VK_IMAGE_CACHE_COUNT &&
-            im->allocationBytes <= vk_image_cache_bytes_limit - vk->imageCacheBytes &&
-            stageBytes <= vk_image_cache_stage_limit - vk->imageCacheStageBytes) break;
+            im->allocationBytes <= image_cache_limit(vk, 0) - vk->imageCacheBytes &&
+            stageBytes <= image_cache_limit(vk, 1) - vk->imageCacheStageBytes) break;
         const unsigned victim = oldestUnpinned < RN_VK_IMAGE_CACHE_COUNT ? oldestUnpinned : oldest;
         rn_vk_image *idle = vk->imageCache[victim];
         vk->imageCache[victim] = NULL;
