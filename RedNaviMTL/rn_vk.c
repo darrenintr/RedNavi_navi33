@@ -118,6 +118,7 @@ struct rn_vk {
     VkDeviceSize storageAlign;
     VkDeviceSize uniformAlign;
     uint32_t maxUniformBufferRange;
+    int stageComputeBufferAtomics;
     VkDeviceSize heapGranularity;
     VkSampleCountFlags sampleCounts;
     VkBool32 cubeArray;
@@ -526,6 +527,8 @@ struct rn_vk_buffer {
     uint8_t needsZero;
     uint8_t externalHost;
     uint8_t noCache;
+    uint8_t inVram;
+    rn_vk_buffer *atomicMirror;
     rn_vk_heap *heap;
     rn_heap_region region;
     rn_vk_slab *slab;
@@ -591,6 +594,8 @@ struct rn_vk_image {
     rn_vk_slab *slab;
     rn_heap_region slabRegion;
     VkBufferView bufView;                     // MTLTextureTypeTextureBuffer backing
+    VkBufferView atomicBufView;               // the same view over bufBacking's VRAM mirror
+    VkDeviceSize bufViewOffset, bufViewBytes;
     rn_vk_buffer *bufBacking;
     uint8_t isBufferView;
     uint8_t uniformTexel;                     // the buffer view's format supports UNIFORM_TEXEL_BUFFER
@@ -616,6 +621,7 @@ struct rn_vk_compute {
     int flat_spec_id;                         // SpecId of flattened WorkgroupSize.x (l[0]*l[1]*l[2]), or -1 for 3-axis (SpecId 0,1,2)
     uint32_t required_subgroup_size;          // Vulkan 1.3 subgroupSizeControl: 0 = driver default, else pinned width (e.g. 32)
     int require_full_subgroups;               // Vulkan 1.3 computeFullSubgroups
+    int storageBufferAtomics;
     VkSampler statics[RN_VK_MAX_BINDINGS];
     int spec;
     rn_vk_compute_variant *variants;
@@ -1090,6 +1096,10 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
     vk->GetPhysicalDeviceProperties(vk->pd, &props);
     vk->apiVersion = props.apiVersion < instApi ? props.apiVersion : instApi;
     snprintf(vk->name, sizeof(vk->name), "%s", props.deviceName);
+#ifdef __APPLE__
+    // On the Darwin Navi 33 bridge, shader atomics to system memory can complete without writing.
+    vk->stageComputeBufferAtomics = props.vendorID == 0x1002 && props.deviceID == 0x7480;
+#endif
     vk->maxTexelBufferElements = props.limits.maxTexelBufferElements;
     vk->timestampPeriod = props.limits.timestampPeriod;
     // Detect real CU count from PCI device ID when known (RX 7600 Navi 33 = 32 CUs, RX 7800 XT Navi 32 = 60 CUs, RX 7700 XT = 54 CUs).
@@ -2117,7 +2127,8 @@ static int slab_take_locked(rn_vk_slab *slab, uint64_t size, uint64_t align, rn_
     return 0;
 }
 
-static int slab_alloc(rn_vk *vk, VkMemoryRequirements mr, int mapped, rn_vk_slab **outSlab, rn_heap_region *outRegion) {
+static int slab_alloc(rn_vk *vk, VkMemoryRequirements mr, int mapped, int recover,
+    rn_vk_slab **outSlab, rn_heap_region *outRegion) {
     pthread_once(&vk_env_once, configure_vk_env);
     const uint64_t maxItem = mapped ? RN_VK_BUF_SLAB_MAX : RN_VK_IMG_SLAB_MAX;
     const uint64_t slabSize = mapped ? RN_VK_BUF_SLAB_BYTES : RN_VK_IMG_SLAB_BYTES;
@@ -2159,7 +2170,7 @@ static int slab_alloc(rn_vk *vk, VkMemoryRequirements mr, int mapped, rn_vk_slab
             .memoryTypeIndex = slab->type,
         };
         ar = allocate_memory(vk, kind, &mai, &slab->memory);
-        if (ar != VK_SUCCESS && image_cache_purge(vk)) ar = allocate_memory(vk, kind, &mai, &slab->memory);
+        if (ar != VK_SUCCESS && recover && image_cache_purge(vk)) ar = allocate_memory(vk, kind, &mai, &slab->memory);
     }
     if (ar != VK_SUCCESS) {
         free(slab);
@@ -2379,10 +2390,11 @@ rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes) {
     VkMemoryRequirements mr;
     vk->GetBufferMemoryRequirements(vk->dev, b->buf, &mr);
     rn_vk_slab *slab = NULL;
-    if (slab_alloc(vk, mr, 1, &slab, &b->slabRegion)) {
+    if (slab_alloc(vk, mr, 1, 1, &slab, &b->slabRegion)) {
         b->slab = slab;
         if (vk->BindBufferMemory(vk->dev, b->buf, slab->memory, b->slabRegion.offset) != VK_SUCCESS) goto fail;
         b->map = (uint8_t *)slab->map + b->slabRegion.offset;
+        b->inVram = (vk->mp.memoryTypes[slab->type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
         return b;
     }
     uint32_t mt = 0;
@@ -2392,12 +2404,13 @@ rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes) {
     }
     if (vk->BindBufferMemory(vk->dev, b->buf, b->mem, 0) != VK_SUCCESS) goto fail;
     if (map_memory(vk, "buffer", b->mem, mr.size, &b->map) != VK_SUCCESS) goto fail;
+    b->inVram = (vk->mp.memoryTypes[mt].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
     return b;
 fail:
     rn_vk_buffer_destroy(vk, b);
     return NULL;
 }
-rn_vk_buffer *rn_vk_buffer_create_private(rn_vk *vk, size_t bytes) {
+static rn_vk_buffer *create_private_buffer(rn_vk *vk, size_t bytes, int requireVram) {
     if (!vk || !bytes) return NULL;
     rn_vk_buffer *b = calloc(1, sizeof(*b));
     if (!b) return NULL;
@@ -2408,10 +2421,16 @@ rn_vk_buffer *rn_vk_buffer_create_private(rn_vk *vk, size_t bytes) {
     if (vk->CreateBuffer(vk->dev, &bci, NULL, &b->buf) != VK_SUCCESS) goto fail;
     VkMemoryRequirements mr;
     vk->GetBufferMemoryRequirements(vk->dev, b->buf, &mr);
+    if (requireVram) {
+        for (uint32_t i = 0; i < vk->mp.memoryTypeCount; i++)
+            if (!(vk->mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+                mr.memoryTypeBits &= ~(1u << i);
+    }
     rn_vk_slab *slab = NULL;
-    if (slab_alloc(vk, mr, 0, &slab, &b->slabRegion)) {
+    if (slab_alloc(vk, mr, 0, !requireVram, &slab, &b->slabRegion)) {
         b->slab = slab;
         if (vk->BindBufferMemory(vk->dev, b->buf, slab->memory, b->slabRegion.offset) != VK_SUCCESS) goto fail;
+        b->inVram = (vk->mp.memoryTypes[slab->type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
         return b;
     }
     const int mt = device_local_memory_type(vk, mr.memoryTypeBits);
@@ -2419,17 +2438,22 @@ rn_vk_buffer *rn_vk_buffer_create_private(rn_vk *vk, size_t bytes) {
     VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)mt};
     VkResult ar = allocate_memory(vk, "private_buffer", &mai, &b->mem);
-    if (ar != VK_SUCCESS && image_cache_purge(vk)) ar = allocate_memory(vk, "private_buffer", &mai, &b->mem);
+    if (ar != VK_SUCCESS && !requireVram && image_cache_purge(vk)) ar = allocate_memory(vk, "private_buffer", &mai, &b->mem);
+    uint32_t memoryType = (uint32_t)mt;
     if (ar != VK_SUCCESS) {
+        if (requireVram) goto fail;
         // Fall back to host-visible GTT if device-local VRAM is exhausted.
-        uint32_t hmt = 0;
-        if (allocate_host_memory(vk, "private_buffer_gtt", mr.size, mr.memoryTypeBits, &hmt, &b->mem) != VK_SUCCESS) goto fail;
+        if (allocate_host_memory(vk, "private_buffer_gtt", mr.size, mr.memoryTypeBits, &memoryType, &b->mem) != VK_SUCCESS) goto fail;
     }
     if (vk->BindBufferMemory(vk->dev, b->buf, b->mem, 0) != VK_SUCCESS) goto fail;
+    b->inVram = (vk->mp.memoryTypes[memoryType].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
     return b;
 fail:
     rn_vk_buffer_destroy(vk, b);
     return NULL;
+}
+rn_vk_buffer *rn_vk_buffer_create_private(rn_vk *vk, size_t bytes) {
+    return create_private_buffer(vk, bytes, 0);
 }
 int rn_vk_buffer_is_private(const rn_vk_buffer *b) { return b && (b->deviceLocal || !b->map); }
 void *rn_vk_buffer_contents(rn_vk_buffer *b) { return b ? b->map : NULL; }
@@ -2560,6 +2584,7 @@ rn_vk_buffer *rn_vk_heap_buffer_create(rn_vk *vk, rn_vk_heap *heap, size_t bytes
     if (!heap_take(vk, heap, req, offset, &buffer->region)) goto fail;
     buffer->heap = heap;
     buffer->deviceLocal = heap->deviceLocal != 0;
+    buffer->inVram = (vk->mp.memoryTypes[heap->type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
     if (vk->BindBufferMemory(vk->dev, buffer->buf, heap->memory, buffer->region.offset) != VK_SUCCESS) goto fail;
     buffer->map = heap->map ? (uint8_t *)heap->map + buffer->region.offset : NULL;
     return buffer;
@@ -2573,7 +2598,7 @@ int rn_vk_buffer_make_aliasable(rn_vk_buffer *buffer) { return buffer->heap && h
 
 static int buffer_try_cache(rn_vk *vk, rn_vk_buffer *b) {
     if (!vk || vk->closing || vk->quarantined || vk->deviceFailed || !b || b->noCache || !b->map ||
-        b->externalHost || b->deviceLocal || b->heap || !b->buf || (!b->mem && !b->slab) ||
+        b->externalHost || b->deviceLocal || b->heap || b->atomicMirror || !b->buf || (!b->mem && !b->slab) ||
         buffer_capacity(b) > RN_BUF_CACHE_MAX_BYTES)
         return 0;
     int kept = 0;
@@ -2626,6 +2651,7 @@ static void buffer_destroy_now(rn_vk *vk, rn_vk_buffer *b) {
     if (!b || vk->quarantined) return;
     clear_buffer_needs_zero(vk, b);
     if (buffer_try_cache(vk, b)) return;
+    buffer_destroy_now(vk, b->atomicMirror);
     if (b->buf) vk->DestroyBuffer(vk->dev, b->buf, NULL);
     if (b->heap) heap_give(b->heap, &b->region);
     if (b->slab) slab_free(vk, b->slab, &b->slabRegion);
@@ -3006,6 +3032,57 @@ static int indirect_dispatch_block(uint32_t *words, size_t bytes) {
     return 1;
 }
 
+// The pointer is operand 1 for the two no-result instructions, and operand 3 for the rest.
+static unsigned spirv_atomic_pointer(unsigned op) {
+    if (op == 228 || op == 319) return 1; // OpAtomicStore, OpAtomicFlagClear
+    if ((op >= 227 && op <= 242) || op == 318 || op == 5614 || op == 5615 || op == 6035) return 3;
+    return 0;
+}
+
+static int spirv_storage_buffer_atomics(const uint32_t *words, size_t bytes) {
+    if (!words || bytes < 20 || bytes % 4 || words[0] != 0x07230203u) return 0;
+    const size_t count = bytes / 4;
+    int atomic = 0;
+    for (size_t i = 5; i < count;) {
+        const unsigned n = words[i] >> 16;
+        if (!n || n > count - i) return 0;
+        atomic |= spirv_atomic_pointer(words[i] & 0xffffu) != 0;
+        i += n;
+    }
+    if (!atomic) return 0;
+    const uint32_t bound = words[3];
+    if (!bound || bound > 0x400000u) return 1;
+    // Types come before their uses. Ids are unique, so a typed result whose type is an
+    // OpTypePointer tells us the storage class even through calls, copies, and Phi nodes.
+    enum { OpTypePointer = 32, Uniform = 2, StorageBuffer = 12, OtherPointer = 1, BufferPointer = 2 };
+    uint8_t *classes = calloc(bound, sizeof(*classes));
+    uint8_t *pointers = calloc(bound, sizeof(*pointers));
+    int storage = 1; // conservative if pointer resolution is unavailable
+    if (classes && pointers) {
+        for (size_t i = 5; i < count; i += words[i] >> 16) {
+            const unsigned n = words[i] >> 16, op = words[i] & 0xffffu;
+            if (op == OpTypePointer && n == 4 && words[i + 1] < bound) {
+                const unsigned sc = words[i + 2];
+                classes[words[i + 1]] = sc == StorageBuffer || sc == Uniform ? BufferPointer : OtherPointer;
+            } else if (n >= 3 && words[i + 1] < bound && words[i + 2] < bound && classes[words[i + 1]]) {
+                pointers[words[i + 2]] = classes[words[i + 1]];
+            }
+        }
+        storage = 0;
+        for (size_t i = 5; i < count; i += words[i] >> 16) {
+            const unsigned at = spirv_atomic_pointer(words[i] & 0xffffu);
+            if (!at) continue;
+            if (at >= (words[i] >> 16) || words[i + at] >= bound || pointers[words[i + at]] != OtherPointer) {
+                storage = 1;
+                break;
+            }
+        }
+    }
+    free(classes);
+    free(pointers);
+    return storage;
+}
+
 rn_vk_compute *rn_vk_compute_create_ex(rn_vk *vk, const uint32_t *spirv, size_t bytes, unsigned nbind, const rn_vk_binding *binds, unsigned push_bytes, int specialize_local_size, uint32_t required_subgroup_size, int require_full_subgroups) {
     if (nbind > RN_VK_MAX_BINDINGS) return NULL;
     rn_vk_compute *c = calloc(1, sizeof(*c));
@@ -3014,6 +3091,7 @@ rn_vk_compute *rn_vk_compute_create_ex(rn_vk *vk, const uint32_t *spirv, size_t 
     c->flat_spec_id = spirv_flat_workgroup_spec_id(spirv, bytes);
     c->required_subgroup_size = required_subgroup_size;
     c->require_full_subgroups = require_full_subgroups != 0;
+    c->storageBufferAtomics = vk->stageComputeBufferAtomics && spirv_storage_buffer_atomics(spirv, bytes);
     VkShaderModuleCreateInfo smi = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = bytes, .pCode = spirv};
     if (vk->CreateShaderModule(vk->dev, &smi, NULL, &c->sm) != VK_SUCCESS) goto fail;
     if (c->dyn && push_bytes && push_bytes <= 128 && bytes <= SIZE_MAX - 32) {
@@ -3499,6 +3577,7 @@ static void image_destroy_now(rn_vk *vk, rn_vk_image *im) {
         image_destroy_now(vk, proxy);
     }
     if (im->bufView && vk->DestroyBufferView) vk->DestroyBufferView(vk->dev, im->bufView, NULL);
+    if (im->atomicBufView) vk->DestroyBufferView(vk->dev, im->atomicBufView, NULL);
     if (im->singleFramebuffer) vk->DestroyFramebuffer(vk->dev, im->singleFramebuffer, NULL);
     if (im->clearFramebuffer) vk->DestroyFramebuffer(vk->dev, im->clearFramebuffer, NULL);
     if (im->clearPass) vk->DestroyRenderPass(vk->dev, im->clearPass, NULL);
@@ -3683,7 +3762,7 @@ static int prepare_image_storage(rn_vk *vk, rn_vk_image *im, VkMemoryRequirement
             if (!heap_take(vk, heap, mr, offset, &im->region)) { g_image_err = "heap space or memory type"; return 0; }
             memory = heap->memory;
             bindOffset = im->region.offset;
-        } else if (slab_alloc(vk, mr, 0, &slab, &im->slabRegion)) {
+        } else if (slab_alloc(vk, mr, 0, 1, &slab, &im->slabRegion)) {
             memory = slab->memory;
             bindOffset = im->slabRegion.offset;
         } else {
@@ -4219,6 +4298,8 @@ rn_vk_image *rn_vk_image_create_buffer_view(rn_vk *vk, rn_vk_buffer *buffer, int
     if (vk->CreateBufferView(vk->dev, &bvci, NULL, &im->bufView) != VK_SUCCESS) { free(im); return NULL; }
     im->isBufferView = 1;
     im->bufBacking = buffer;
+    im->bufViewOffset = offset;
+    im->bufViewBytes = bytes;
     im->format = format;
     im->fmt = vf;
     im->aspect = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -4952,7 +5033,8 @@ static int fill_writes(rn_vk *vk, const char *stage, unsigned n, const unsigned 
                 if (!a->image || !a->image->isBufferView || !a->image->bufView) return 6;
                 if (kinds[i] == RN_VK_STORAGE_TEXEL_BUFFER && !a->image->storage) return 6;
                 if (kinds[i] == RN_VK_UNIFORM_TEXEL_BUFFER && !a->image->uniformTexel) return 6;
-                views[ai + j] = a->image->bufView;
+                views[ai + j] = a->buffer && a->buffer == a->image->bufBacking->atomicMirror ?
+                    a->image->atomicBufView : a->image->bufView;
                 w[i].pTexelBufferView = views + ai;
                 break;
             case RN_VK_INPUT_ATTACHMENT:                              // framebuffer fetch: the render target itself (already part of the pass), in the input attachment set
@@ -5351,6 +5433,97 @@ static int ensure_buffer_zeroed(rn_vk *vk, VkCommandBuffer cb, rn_vk_buffer *b) 
     return 1;
 }
 
+typedef struct {
+    rn_vk_buffer *originals[RN_VK_MAX_BINDINGS];
+    rn_vk_arg args[RN_VK_MAX_BINDINGS];
+    unsigned count;
+} rn_compute_atomic_buffers;
+
+// Called under submitLock. The source buffer owns its mirror and survives through queue
+// retirement. Copy across on every dispatch so earlier GPU work and CPU writes both remain
+// visible, and give all buffer descriptors of the same Metal buffer the same backing.
+static int prepare_compute_atomic_buffers(rn_vk *vk, const rn_vk_compute *c,
+    const rn_vk_arg **args, rn_compute_atomic_buffers *staged) {
+    staged->count = 0;
+    if (!c->storageBufferAtomics) return 0;
+    unsigned nelem = 0;
+    for (unsigned i = 0; i < c->nbind; i++) {
+        if (c->kinds[i] == RN_VK_BUFFER) {
+            for (unsigned j = 0; j < c->counts[i]; j++) {
+                rn_vk_buffer *b = (*args)[nelem + j].buffer;
+                if (!b || b->inVram || !b->size) continue;
+                unsigned k = 0;
+                while (k < staged->count && staged->originals[k] != b) k++;
+                if (k < staged->count) continue;
+                if (!b->atomicMirror) {
+                    b->atomicMirror = create_private_buffer(vk, buffer_capacity(b), 1);
+                    if (!b->atomicMirror) {
+                        vk_err(vk, "could not allocate VRAM for a %zu-byte compute atomic buffer", b->size);
+                        return 2;
+                    }
+                    clear_buffer_needs_zero(vk, b->atomicMirror); // fully overwritten before each use
+                }
+                b->atomicMirror->size = b->size;
+                staged->originals[staged->count++] = b;
+            }
+        }
+        nelem += c->counts[i];
+    }
+    if (!staged->count) return 0;
+
+    memcpy(staged->args, *args, nelem * sizeof(*staged->args));
+    for (unsigned i = 0, ai = 0; i < c->nbind; i++) {
+        for (unsigned j = 0; j < c->counts[i]; j++, ai++) {
+            rn_vk_arg *arg = &staged->args[ai];
+            const int buffer = c->kinds[i] == RN_VK_BUFFER || c->kinds[i] == RN_VK_UNIFORM_BUFFER;
+            const int texel = c->kinds[i] == RN_VK_STORAGE_TEXEL_BUFFER || c->kinds[i] == RN_VK_UNIFORM_TEXEL_BUFFER;
+            rn_vk_buffer *original = buffer ? arg->buffer : texel && arg->image ? arg->image->bufBacking : NULL;
+            for (unsigned k = 0; original && k < staged->count; k++) {
+                if (staged->originals[k] != original) continue;
+                if (texel && !arg->image->atomicBufView) {
+                    rn_vk_image *image = arg->image;
+                    const VkBufferViewCreateInfo view = {.sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+                        .buffer = original->atomicMirror->buf, .format = image->fmt, .offset = image->bufViewOffset,
+                        .range = image->bufViewBytes};
+                    if (vk->CreateBufferView(vk->dev, &view, NULL, &image->atomicBufView) != VK_SUCCESS) {
+                        vk_err(vk, "could not create a texel view of the compute atomic buffer mirror");
+                        return 2;
+                    }
+                }
+                arg->buffer = original->atomicMirror;
+                break;
+            }
+        }
+    }
+    *args = staged->args;
+    return 0;
+}
+
+static void copy_compute_atomic_buffers(rn_vk *vk, VkCommandBuffer cb,
+    const rn_compute_atomic_buffers *staged, int toVram) {
+    if (!staged->count) return;
+    if (toVram) {
+        const VkMemoryBarrier before = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
+        vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before, 0, NULL, 0, NULL);
+    }
+    for (unsigned i = 0; i < staged->count; i++) {
+        rn_vk_buffer *original = staged->originals[i];
+        const VkBuffer local = original->atomicMirror->buf;
+        const VkBufferCopy copy = {.size = original->size};
+        vk->CmdCopyBuffer(cb, toVram ? original->buf : local, toVram ? local : original->buf, 1, &copy);
+    }
+    if (!toVram) {
+        const VkMemoryBarrier after = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT};
+        vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &after, 0, NULL, 0, NULL);
+    }
+}
+
 static int validate_compute_regions(rn_vk *vk, const rn_vk_compute *c, const region *regs, unsigned nregs) {
     if (nregs > 8) return 5;
     for (unsigned i = 0; i < nregs; i++) {                       // nothing is recorded for a dispatch the device cannot run
@@ -5389,6 +5562,10 @@ static int dispatch_regions_locked(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg 
     if (vk->deviceFailed) return 3;
     const int invalid = validate_compute_regions(vk, c, regs, nregs);
     if (invalid) return invalid;
+    rn_compute_atomic_buffers staged;
+    const rn_vk_arg *shaderArgs = args;
+    const int stage = prepare_compute_atomic_buffers(vk, c, &shaderArgs, &staged);
+    if (stage) return stage;
     VkDescriptorBufferInfo bi[RN_VK_MAX_BINDINGS];
     VkDescriptorImageInfo ii[RN_VK_MAX_BINDINGS];
     VkBufferView views[RN_VK_MAX_BINDINGS];
@@ -5397,7 +5574,7 @@ static int dispatch_regions_locked(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg 
     unsigned nup = 0, ndown = 0;
     vk->nStoreProxies = 0;
     if (c->nbind) {
-        int fr = fill_writes(vk, "compute", c->nbind, c->kinds, c->binds, c->counts, c->statics, args, c->ds, VK_NULL_HANDLE, bi, ii, views, w, up, &nup, down, &ndown);
+        int fr = fill_writes(vk, "compute", c->nbind, c->kinds, c->binds, c->counts, c->statics, shaderArgs, c->ds, VK_NULL_HANDLE, bi, ii, views, w, up, &nup, down, &ndown);
         if (fr) return fr;
     }
     VkPipeline pipes[8];
@@ -5430,14 +5607,16 @@ static int dispatch_regions_locked(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg 
     }
     images_in(vk, cb, up, nup);
     store_proxies_blit(vk, cb, 1);
+    copy_compute_atomic_buffers(vk, cb, &staged, 1);
     VkMemoryBarrier in = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT};
     vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &in, 0, NULL, 0, NULL);
     encode_compute_regions(vk, cb, c, args, c->ds, pipes, push, regs, nregs);
     VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT};
     vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    copy_compute_atomic_buffers(vk, cb, &staged, 0);
     store_proxies_blit(vk, cb, 0);
     images_out(vk, cb, down, ndown);
     if (vk->EndCommandBuffer(cb) != VK_SUCCESS) goto done;
@@ -6699,6 +6878,10 @@ int rn_vk_render_batch_dispatch_direct(rn_vk_render_batch *batch, rn_vk_compute 
     VkPipeline pipes[8];
     for (unsigned i = 0; i < nregs; i++)
         if (!(pipes[i] = pipeline_for(vk, c, regs[i].local))) return 5;
+    rn_compute_atomic_buffers staged;
+    const rn_vk_arg *shaderArgs = args;
+    const int stage = prepare_compute_atomic_buffers(vk, c, &shaderArgs, &staged);
+    if (stage) return stage;
 
     VkDescriptorSet set = VK_NULL_HANDLE;
     const unsigned slot = batch->count++;
@@ -6714,7 +6897,7 @@ int rn_vk_render_batch_dispatch_direct(rn_vk_render_batch *batch, rn_vk_compute 
         if (vk->AllocateDescriptorSets(vk->dev, &allocate, &set) != VK_SUCCESS) return 2;
         VkDescriptorBufferInfo buffers[RN_VK_MAX_BINDINGS];
         VkWriteDescriptorSet writes[RN_VK_MAX_BINDINGS];
-        const int rc = fill_writes(vk, "compute", c->nbind, c->kinds, c->binds, c->counts, c->statics, args,
+        const int rc = fill_writes(vk, "compute", c->nbind, c->kinds, c->binds, c->counts, c->statics, shaderArgs,
             set, VK_NULL_HANDLE, buffers, NULL, NULL, writes, NULL, NULL, NULL, NULL);
         if (rc) return rc;
         vk->UpdateDescriptorSets(vk->dev, c->nbind, writes, 0, NULL);
@@ -6728,6 +6911,7 @@ int rn_vk_render_batch_dispatch_direct(rn_vk_render_batch *batch, rn_vk_compute 
             ensure_buffer_zeroed(vk, batch->cb, buffer);
         }
     }
+    copy_compute_atomic_buffers(vk, batch->cb, &staged, 1);
     const VkMemoryBarrier input = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT};
@@ -6739,6 +6923,7 @@ int rn_vk_render_batch_dispatch_direct(rn_vk_render_batch *batch, rn_vk_compute 
         .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT};
     vk->CmdPipelineBarrier(batch->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &output, 0, NULL, 0, NULL);
+    copy_compute_atomic_buffers(vk, batch->cb, &staged, 0);
     return 0;
 }
 
@@ -6780,6 +6965,10 @@ int rn_vk_render_batch_dispatch_indirect(rn_vk_render_batch *batch, rn_vk_comput
     }
     const VkPipeline pipeline = pipeline_for_mode(vk, c, local, regionBytes != 0);
     if (!pipeline) return 5;
+    rn_compute_atomic_buffers staged;
+    const rn_vk_arg *shaderArgs = args;
+    const int stage = prepare_compute_atomic_buffers(vk, c, &shaderArgs, &staged);
+    if (stage) return stage;
 
     VkDescriptorBufferInfo bi[RN_VK_MAX_BINDINGS];
     VkDescriptorImageInfo ii[RN_VK_MAX_BINDINGS];
@@ -6789,7 +6978,7 @@ int rn_vk_render_batch_dispatch_indirect(rn_vk_render_batch *batch, rn_vk_comput
     unsigned nup = 0, ndown = 0;
     vk->nStoreProxies = 0;
     if (c->nbind) {
-        const int rc = fill_writes(vk, "compute", c->nbind, c->kinds, c->binds, c->counts, c->statics, args,
+        const int rc = fill_writes(vk, "compute", c->nbind, c->kinds, c->binds, c->counts, c->statics, shaderArgs,
             c->ds, VK_NULL_HANDLE, bi, ii, views, writes, up, &nup, down, &ndown);
         if (rc) return rc;
         vk->UpdateDescriptorSets(vk->dev, c->nbind, writes, 0, NULL);
@@ -6821,6 +7010,7 @@ int rn_vk_render_batch_dispatch_indirect(rn_vk_render_batch *batch, rn_vk_comput
     }
     VkCommandBuffer cb = batch->cb;
     store_proxies_blit(vk, cb, 1);
+    copy_compute_atomic_buffers(vk, cb, &staged, 1);
     const VkMemoryBarrier readable = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT};
@@ -6850,6 +7040,7 @@ int rn_vk_render_batch_dispatch_indirect(rn_vk_render_batch *batch, rn_vk_comput
         .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT};
     vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
         VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &output, 0, NULL, 0, NULL);
+    copy_compute_atomic_buffers(vk, cb, &staged, 0);
     store_proxies_blit(vk, cb, 0);
     batch->opCount++;
     return 0;
