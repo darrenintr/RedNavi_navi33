@@ -1685,6 +1685,128 @@ static void test_frame_hazard_matrix(void) {
     assert(rn_frame_available(reader));
 }
 
+static RedNaviMTLBuffer *rn_test_range_buffer(NSUInteger length, uintptr_t tag) {
+    RedNaviMTLBuffer *buffer = [RedNaviMTLBuffer new];
+    buffer->b = (rn_vk_buffer *)tag;
+    buffer->len = length;
+    buffer->implicitZeroDone = YES;
+    return buffer;
+}
+
+static RNFrameResources *rn_test_buffer_copy_frame(RedNaviMTLBuffer *src, RedNaviMTLBuffer *dst, NSUInteger soff, NSUInteger doff, NSUInteger size) {
+    RNBlit *copy = [RNBlit new];
+    copy->kind = 3;
+    copy->sb = src;
+    copy->db = dst;
+    copy->soff = soff;
+    copy->doff = doff;
+    copy->size = size;
+    return rn_frame_resources(@[copy]);
+}
+
+static RNFrameResources *rn_test_buffer_fill_frame(RedNaviMTLBuffer *dst, NSUInteger offset, NSUInteger size) {
+    RNBlit *fill = [RNBlit new];
+    fill->kind = 4;
+    fill->db = dst;
+    fill->doff = offset;
+    fill->size = size;
+    return rn_frame_resources(@[fill]);
+}
+
+static void rn_test_frame_pair_availability(RNFrameResources *pending, RNFrameResources *next, BOOL expect) {
+    assert(pending && next);
+    rn_frame_enter(pending);
+    assert(rn_frame_available(next) == expect);
+    rn_frame_leave(pending);
+}
+
+static void test_buffer_range_hazards(void) {
+    RedNaviMTLBuffer *sourceA = rn_test_range_buffer(4096, 0x8100);
+    RedNaviMTLBuffer *sourceB = rn_test_range_buffer(4096, 0x8200);
+    RedNaviMTLBuffer *shared = rn_test_range_buffer(4096, 0x8300);
+    RedNaviMTLBuffer *sink = rn_test_range_buffer(4096, 0x8400);
+
+    RNFrameResources *scan = rn_test_buffer_copy_frame(sourceA, shared, 128, 512, 256);
+    assert(scan && scan->bufferAccesses.count == 2);
+    RNBufferAccess *read = nil, *write = nil;
+    for (RNBufferAccess *access in scan->bufferAccesses) {
+        if (access->write) write = access;
+        else read = access;
+    }
+    assert(read && read->exact && read->start == 128 && read->end == 384);
+    assert(write && write->exact && write->start == 512 && write->end == 768);
+
+    RNFrameResources *write0 = rn_test_buffer_copy_frame(sourceA, shared, 0, 0, 256);
+    RNFrameResources *overlapWrite = rn_test_buffer_fill_frame(shared, 128, 256);
+    RNFrameResources *adjacentWrite = rn_test_buffer_fill_frame(shared, 256, 256);
+    RNFrameResources *overlapRead = rn_test_buffer_copy_frame(shared, sink, 255, 0, 256);
+    RNFrameResources *adjacentRead = rn_test_buffer_copy_frame(shared, sink, 256, 0, 256);
+    assert(overlapWrite && adjacentWrite && overlapRead && adjacentRead);
+    rn_test_frame_pair_availability(write0, overlapWrite, NO);
+    rn_test_frame_pair_availability(write0, adjacentWrite, YES);
+    rn_test_frame_pair_availability(write0, overlapRead, NO);
+    rn_test_frame_pair_availability(write0, adjacentRead, YES);
+
+    RNFrameResources *read0 = rn_test_buffer_copy_frame(shared, sink, 0, 0, 256);
+    RNFrameResources *readSame = rn_test_buffer_copy_frame(shared, sourceB, 128, 0, 256);
+    rn_test_frame_pair_availability(read0, readSame, YES);
+    rn_test_frame_pair_availability(read0, overlapWrite, NO);
+    rn_test_frame_pair_availability(read0, adjacentWrite, YES);
+
+    RNFrameResources *multi = [RNFrameResources new];
+    assert(rn_reserve_buffer_range(multi, shared, YES, 0, 128));
+    assert(rn_reserve_buffer_range(multi, shared, YES, 256, 128));
+    RNFrameResources *between = rn_test_buffer_fill_frame(shared, 128, 128);
+    RNFrameResources *across = rn_test_buffer_fill_frame(shared, 64, 256);
+    rn_test_frame_pair_availability(multi, between, YES);
+    rn_test_frame_pair_availability(multi, across, NO);
+
+    RNFrameResources *zero = rn_test_buffer_fill_frame(shared, 512, 0);
+    rn_test_frame_pair_availability(write0, zero, YES);
+
+    shared->implicitZeroDone = NO;
+    RNFrameResources *implicitZero = rn_test_buffer_fill_frame(shared, 256, 256);
+    assert(implicitZero && implicitZero->bufferAccesses.count == 1);
+    assert(!((RNBufferAccess *)implicitZero->bufferAccesses[0])->exact);
+    rn_test_frame_pair_availability(write0, implicitZero, NO);
+    shared->implicitZeroDone = YES;
+
+    // A shader or unknown operation still reserves the whole object. Even a
+    // provably disjoint copy may not overlap that conservative access.
+    RNFrameResources *conservative = [RNFrameResources new];
+    assert(rn_reserve_buffer(conservative, shared, NO));
+    rn_test_frame_pair_availability(write0, conservative, NO);
+
+    // An out-of-range request fails closed to the whole-object rule. The
+    // command will report the invalid range at execution; the planner must not
+    // treat it as a precise empty or clipped access.
+    RNFrameResources *invalid = rn_test_buffer_fill_frame(shared, 4090, 16);
+    assert(invalid && invalid->bufferAccesses.count == 1);
+    assert(!((RNBufferAccess *)invalid->bufferAccesses[0])->exact);
+    rn_test_frame_pair_availability(write0, invalid, NO);
+
+    // Overlapping copies within one command are still rejected by the scan;
+    // a disjoint copy through one root carries separate exact extents.
+    RNBlit *selfOverlap = [RNBlit new];
+    selfOverlap->kind = 3;
+    selfOverlap->sb = shared;
+    selfOverlap->db = shared;
+    selfOverlap->soff = 0;
+    selfOverlap->doff = 128;
+    selfOverlap->size = 256;
+    assert(!rn_frame_resources(@[selfOverlap]));
+    RNBlit *selfDisjoint = [RNBlit new];
+    selfDisjoint->kind = 3;
+    selfDisjoint->sb = shared;
+    selfDisjoint->db = shared;
+    selfDisjoint->soff = 0;
+    selfDisjoint->doff = 512;
+    selfDisjoint->size = 256;
+    RNFrameResources *selfFrame = rn_frame_resources(@[selfDisjoint]);
+    assert(selfFrame && selfFrame->bufferAccesses.count == 2);
+    for (RedNaviMTLBuffer *buffer in @[sourceA, sourceB, shared, sink]) buffer->b = NULL;
+}
+
 static void test_sparse_draw_masks_and_nocopy(void) {
     RedNaviMTLCommandBuffer *cb = rn_test_command_buffer();
     RNRenderPass *pass = [RNRenderPass new];
@@ -3083,6 +3205,7 @@ int main(int argc, char **argv) {
         test_shared_event_listeners();
         test_sync_dependency_contract();
         test_frame_hazard_matrix();
+        test_buffer_range_hazards();
         test_sparse_draw_masks_and_nocopy();
         test_input_attachment_index();
         assert(rn_air_mix_features(1234, 0) == 1234 && rn_air_mix_features(1234, RN_AIR_VK_ORDERED_COLOR) != 1234);   // old keys stay, ordered mode gets its own

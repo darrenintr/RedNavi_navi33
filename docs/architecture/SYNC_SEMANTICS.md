@@ -26,16 +26,16 @@ The implementation currently has one Vulkan queue. Ordering on that queue is the
 
 ## Hazard tracking and frame overlap
 
-The frame-ring planner tracks whole-resource accesses in `RNFrameResources` before async overlap is allowed:
+The frame-ring planner tracks root-resource accesses in `RNFrameResources` before async overlap is allowed:
 
 - Texture views resolve to their root. IOSurface-backed textures also carry the surface ID so different texture objects over one surface still conflict.
-- Read/read sharing is allowed. Any read/write, write/read or write/write intersection on the same root or surface ID blocks overlap.
+- Read/read sharing is allowed. Buffer-to-buffer copies and buffer fills carry exact half-open byte ranges when the backing has no pending implicit whole-buffer zero fill; an overlapping read/write, write/read or write/write range blocks overlap, while disjoint ranges may overlap. Device-local or otherwise uninitialized backing, invalid ranges and every other buffer use are whole-object conservative, and any read/write, write/read or write/write intersection on another root or surface ID blocks overlap.
 - Staging uploads and surface reads are separate hazard inputs. A later import or host-visible read must not overwrite the source an in-flight frame still uses.
 - Heap-backed resources keep their heap in the hazard input. Frames that use the same heap may overlap while placements are independent; a heap marked as possibly aliasing conservatively conflicts across the heap. Any heap use disqualifies the narrower GPU-predecessor exception because that exception is limited to directly owned device-local buffer/image backing.
 - CPU backing, non-zero-copy user memory, textures over client memory, unknown records, overlapping copies, split depth/stencil and operations the scanner cannot classify disable overlap rather than guessing.
 - The ring is bounded by `RN_VK_FRAME_SLOTS`; synchronous users and waiters drain pending frames before more synchronous work enters.
 
-This is object-granularity tracking. It does **not** yet model byte ranges, mip/slice subresource ranges, aspects or render-stage masks. Those are explicit acceptance gaps of #12, not semantics that may be assumed from the current implementation.
+Outside exact buffer copy/fill extents this remains object-granularity tracking. It does **not** yet model buffer/texture-copy footprints, shader byte ranges, mip/slice subresource ranges, aspects or render-stage masks. Those are explicit acceptance gaps of #12, not semantics that may be assumed from the current implementation.
 
 ## GPU dependency pairing
 
@@ -66,11 +66,11 @@ No feature/ASIC-specific barrier table exists yet. The current rule is conservat
 ## Known deviations retained for later slices
 
 - WindowServer remains synchronous by default and `commitAndWaitUntilSubmitted` waits for completion there because SkyLight can hand the composed surface to CoreDisplay immediately. This process-name selection is ADA-006/007 and remains a deviation until the display-visibility lease of #16 exists.
-- Object-granularity hazards can serialize independent disjoint ranges. This is conservative but can create avoidable host waits.
+- Object-granularity hazards outside exact buffer copies/fills can serialize independent disjoint ranges. This is conservative but can create avoidable host waits.
 - Vulkan layout transitions are mostly collapsed through the driver's general layout strategy; queue-family ownership transfer is absent because there is one queue and no cross-process queue object.
 - Cancellation, device loss and quarantine are distinguished in parts of the backend, but not yet in one typed cross-layer result.
 - Exact-pixel randomized dependency graphs, late producer stress and cross-process visibility matrices still need software-Vulkan and RX 7600 hardware evidence.
 
 ## Host checks covering this extraction (E1)
 
-`make test-metal-command-lifecycle` exercises the command-buffer state machine, frame hazard matrix, event boundaries, shared-event listener delivery, monotonic CPU/shared timeline writes, per-update fence tickets, event/fence dependency matching, producer-failure propagation, parallel-encoder fence placement and queued presentation ordering. These are mock/host semantics only; they do not validate GPU memory visibility.
+`make test-metal-command-lifecycle` exercises the command-buffer state machine, frame hazard matrix, exact and conservative buffer-range conflicts, event boundaries, shared-event listener delivery, monotonic CPU/shared timeline writes, per-update fence tickets, event/fence dependency matching, producer-failure propagation, parallel-encoder fence placement and queued presentation ordering. These are mock/host semantics only; they do not validate GPU memory visibility.

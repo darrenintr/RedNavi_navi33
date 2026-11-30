@@ -568,6 +568,7 @@ static atomic_uint g_nocopy_active;
     void (^userDealloc)(void *, NSUInteger);
     id<MTLHeap> heapOwner;
     BOOL aliasable;
+    BOOL implicitZeroDone;                          // no hidden whole-buffer zero fill remains
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)d length:(NSUInteger)l options:(NSUInteger)o;
 - (instancetype)initWithDevice:(id<MTLDevice>)d length:(NSUInteger)l options:(NSUInteger)o heap:(id<MTLHeap>)owner
@@ -598,7 +599,7 @@ static atomic_uint g_nocopy_active;
         if (!b) { rn_log("buffer of %lu bytes: allocation failed", (unsigned long)l); return nil; }
         dev = d; len = l; options = o; site_ = rn_site_enter('B'); heapOwner = owner;
         void *ptr = rn_vk_buffer_contents(b);
-        if (ptr) memset(ptr, 0, l ? l : 1);
+        if (ptr) { memset(ptr, 0, l ? l : 1); implicitZeroDone = !wantPrivate; }
         if (rn_env_flags()->logBuffers) rn_log("new buffer %p: %lu bytes, options 0x%lx, contents %p", self, (unsigned long)l, (unsigned long)o, ptr);
         if ((rn_diag && getenv("RN_LOG_BUFFERS"))) rn_log("new buffer %p: %lu bytes, options 0x%lx, contents %p", self, (unsigned long)l, (unsigned long)o, ptr);
     }
@@ -612,6 +613,7 @@ static atomic_uint g_nocopy_active;
         dev = d; len = l; options = o; site_ = rn_site_enter('B');
         userPtr = ptr;
         userZeroCopy = YES;
+        implicitZeroDone = YES;
         userDealloc = [dealloc copy];
     }
     return self;
@@ -5360,11 +5362,24 @@ static void rn_compile_async(BOOL heavy, void (^work)(void)) {
 
 // Frames may overlap while their storage is disjoint or a GPU dependency
 // orders their accesses. Work that needs a host fallback drains the frame ring.
+@interface RNBufferAccess : NSObject {
+@public
+    RedNaviMTLBuffer *buffer;
+    BOOL write;
+    BOOL exact;
+    NSUInteger start, end;                         // half-open byte range when exact
+}
+@end
+
+@implementation RNBufferAccess
+@end
+
 @interface RNFrameResources : NSObject {
 @public
     NSMutableSet *reads, *writes, *heaps;
     NSMutableSet<RedNaviMTLTexture *> *surfaceReads;
     NSMutableSet *stagingUploads;
+    NSMutableArray<RNBufferAccess *> *bufferAccesses;
     NSMutableArray *leadingWaits;
     NSMutableArray *trailingSignals;
     NSUInteger firstWorkIndex, lastWorkIndex;
@@ -5385,6 +5400,7 @@ static void rn_compile_async(BOOL heavy, void (^work)(void)) {
         heaps = [NSMutableSet new];
         surfaceReads = [NSMutableSet new];
         stagingUploads = [NSMutableSet new];
+        bufferAccesses = [NSMutableArray new];
     }
     return self;
 }
@@ -5438,6 +5454,33 @@ static BOOL rn_gpu_dependency_resources(RNFrameResources *frame) {
     return YES;
 }
 
+// A buffer root can be shared by operations whose byte ranges are disjoint.
+// Any access whose full extent is unknown remains whole-object conservative.
+static BOOL rn_buffer_accesses_conflict(RNFrameResources *a, RNFrameResources *b, RedNaviMTLBuffer *buffer) {
+    BOOL foundA = NO, foundB = NO;
+    for (RNBufferAccess *aa in a->bufferAccesses) {
+        if (aa->buffer != buffer) continue;
+        foundA = YES;
+        for (RNBufferAccess *bb in b->bufferAccesses) {
+            if (bb->buffer != buffer) continue;
+            foundB = YES;
+            if (!aa->write && !bb->write) continue;
+            if (!aa->exact || !bb->exact) return YES;
+            if (aa->start < bb->end && bb->start < aa->end) return YES;
+        }
+    }
+    return !foundA || !foundB;
+}
+
+static BOOL rn_frame_access_conflict(RNFrameResources *pending, NSSet *pendingAccesses, RNFrameResources *frame, NSSet *frameAccesses) {
+    for (id resource in pendingAccesses) {
+        if (![frameAccesses containsObject:resource]) continue;
+        if (![resource isKindOfClass:[RedNaviMTLBuffer class]] ||
+            rn_buffer_accesses_conflict(pending, frame, resource)) return YES;
+    }
+    return NO;
+}
+
 static BOOL rn_frame_available(RNFrameResources *frame) {
     if (synchronousUsers || synchronousWaiters || pendingFrames.count >= RN_VK_FRAME_SLOTS) return NO;
     for (RNFrameResources *pending in pendingFrames) {
@@ -5449,8 +5492,10 @@ static BOOL rn_frame_available(RNFrameResources *frame) {
                 (pending->hasTexture && !rn_gpu_dependency_resources(pending))) return NO;
             continue;
         }
-        if ([pending->writes intersectsSet:frame->writes] || [pending->writes intersectsSet:frame->reads] ||
-            [pending->reads intersectsSet:frame->writes] || [pending->stagingUploads intersectsSet:frame->reads] ||
+        if (rn_frame_access_conflict(pending, pending->writes, frame, frame->writes) ||
+            rn_frame_access_conflict(pending, pending->writes, frame, frame->reads) ||
+            rn_frame_access_conflict(pending, pending->reads, frame, frame->writes) ||
+            [pending->stagingUploads intersectsSet:frame->reads] ||
             [pending->surfaceReads intersectsSet:frame->surfaceReads]) return NO;
         for (id<MTLHeap> heap in frame->heaps)
             if ([pending->heaps containsObject:heap] && rn_heap_is_aliased(heap)) return NO;
@@ -5520,13 +5565,33 @@ static BOOL rn_reserve_texture(RNFrameResources *frame, RedNaviMTLTexture *t, BO
     return YES;
 }
 
-static BOOL rn_reserve_buffer(RNFrameResources *frame, RedNaviMTLBuffer *b, BOOL write) {
+static BOOL rn_buffer_range_valid(RedNaviMTLBuffer *b, NSUInteger offset, NSUInteger size) {
+    return b && offset <= b->len && size <= b->len - offset;
+}
+
+static BOOL rn_reserve_buffer_span(RNFrameResources *frame, RedNaviMTLBuffer *b, BOOL write, NSUInteger offset, NSUInteger size, BOOL exact) {
     if (!b) return YES;
     if (b->userPtr && !b->userZeroCopy) return NO;
     NSMutableSet *accesses = write ? frame->writes : frame->reads;
     [accesses addObject:b];
     if (b->heapOwner) [frame->heaps addObject:b->heapOwner];
+    RNBufferAccess *access = [RNBufferAccess new];
+    access->buffer = b;
+    access->write = write;
+    access->exact = exact;
+    access->start = offset;
+    access->end = offset + size;
+    [frame->bufferAccesses addObject:access];
     return YES;
+}
+
+static BOOL rn_reserve_buffer(RNFrameResources *frame, RedNaviMTLBuffer *b, BOOL write) {
+    return rn_reserve_buffer_span(frame, b, write, 0, b ? b->len : 0, NO);
+}
+
+static BOOL rn_reserve_buffer_range(RNFrameResources *frame, RedNaviMTLBuffer *b, BOOL write, NSUInteger offset, NSUInteger size) {
+    const BOOL exact = rn_buffer_range_valid(b, offset, size) && b->implicitZeroDone;
+    return rn_reserve_buffer_span(frame, b, write, exact ? offset : 0, exact ? size : (b ? b->len : 0), exact);
 }
 
 static BOOL rn_reserve_direct_dispatch(RNFrameResources *frame, RNDispatch *dispatch) {
@@ -5605,8 +5670,19 @@ static RNFrameResources *rn_frame_resources(NSArray *records) {
             RNBlit *bl = record;
             seenBlit = YES;
             if (!rn_blit_can_run_on_gpu(bl) || rn_blit_is_overlapping(bl)) return nil;
-            if (!rn_reserve_buffer(frame, bl->sb, NO) || !rn_reserve_buffer(frame, bl->db, YES) ||
-                !rn_reserve_texture(frame, bl->st, NO) || !rn_reserve_texture(frame, bl->dt, YES)) return nil;
+            BOOL buffersReserved;
+            if (bl->kind == 3) {
+                buffersReserved = rn_reserve_buffer_range(frame, bl->sb, NO, bl->soff, bl->size) &&
+                    rn_reserve_buffer_range(frame, bl->db, YES, bl->doff, bl->size);
+            } else if (bl->kind == 4) {
+                buffersReserved = rn_reserve_buffer_range(frame, bl->db, YES, bl->doff, bl->size);
+            } else {
+                // Row pitches, compressed blocks and mip tails make the byte
+                // footprint of buffer/texture copies nontrivial; keep those
+                // whole-object conservative until their extent is modelled.
+                buffersReserved = rn_reserve_buffer(frame, bl->sb, NO) && rn_reserve_buffer(frame, bl->db, YES);
+            }
+            if (!buffersReserved || !rn_reserve_texture(frame, bl->st, NO) || !rn_reserve_texture(frame, bl->dt, YES)) return nil;
             if (!seenWork) { seenWork = YES; firstWork = idx; }
             lastWork = idx;
             continue;
