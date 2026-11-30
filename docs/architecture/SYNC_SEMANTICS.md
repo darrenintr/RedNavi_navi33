@@ -69,7 +69,11 @@ No feature/ASIC-specific barrier table exists yet. The current rule is conservat
 - Object-granularity hazards outside exact buffer copies/fills can serialize independent disjoint ranges. This is conservative but can create avoidable host waits.
 - Vulkan layout transitions are mostly collapsed through the driver's general layout strategy; queue-family ownership transfer is absent because there is one queue and no cross-process queue object.
 - Cancellation, device loss and quarantine are distinguished in parts of the backend, but not yet in one typed cross-layer result.
-- Exact-pixel randomized dependency graphs, late producer stress and cross-process visibility matrices still need software-Vulkan and RX 7600 hardware evidence.
+- Randomized texture dependencies and exact-pixel checks, heap aliasing under concurrent GPU access, and cross-process GPU visibility still need software-Vulkan or RX 7600 evidence as applicable.
+
+## Seeded GPU dependency graph (E2 and E3)
+
+The `hazard-graph` case runs 32 rounds with seed `0x7600a061` in `make test-metal-software-vulkan` and `make test-metal-desktop`. Two queue producers write disjoint extents of one untracked shared buffer. A third queue waits for one or both producers and copies the selected extents. A producer queue then waits for the reader and overwrites part of the data already copied. A CPU reference checks every byte of both buffers, including untouched guards. The case varies offsets, lengths, producer order and whether the reader commits before its producers. All conflicting accesses have explicit event dependencies.
 
 ## Host checks covering this extraction (E1)
 

@@ -16,6 +16,7 @@
 #include <dlfcn.h>
 #include "../mesa-bridge/test/vk_dispatch_spv.h"
 #include "../mesa-bridge/test/vk_copy2_spv.h"
+#include "../tests/host/metal_hazard_graph.h"
 #include <signal.h>
 #include <execinfo.h>
 #include <sys/mman.h>
@@ -1650,6 +1651,14 @@ int main(int argc, char **argv) {
             if (getenv("RN_ATTACHMENTS_TEST")) return attachmentTest(r);
             if (getenv("RN_FENCE_TEST")) return fenceTest(r);
             if (getenv("RN_GPU_SYNC_TEST")) return gpuSyncTest(r);
+            if (getenv("RN_HAZARD_GRAPH_TEST")) {
+                id<MTLDevice> device = r;
+                return rn_test_hazard_graph(^id<MTLCommandQueue> { return [device newCommandQueue]; },
+                    ^id<MTLEvent> { return [device newEvent]; },
+                    ^id<MTLBuffer>(NSUInteger length, MTLResourceOptions options) {
+                        return [device newBufferWithLength:length options:options];
+                    });
+            }
             if (getenv("RN_GPU_COMPUTE_WAIT_TEST")) return gpuSubmitWaitTest(r, RNSubmitWaitCompute);
             if (getenv("RN_GPU_MIP_WAIT_TEST")) return gpuSubmitWaitTest(r, RNSubmitWaitMipmaps);
             if (getenv("RN_GPU_BUFFER_TEXTURE_WAIT_TEST")) return gpuSubmitWaitTest(r, RNSubmitWaitBufferTexture);

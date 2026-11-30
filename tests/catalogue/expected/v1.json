@@ -398,6 +398,9 @@
     "swvk.visibility": {
       "status": "pass"
     },
+    "swvk.hazard-graph": {
+      "status": "pass"
+    },
     "swvk.inline-execute": {
       "status": "pass"
     },
@@ -447,6 +450,9 @@
       "status": "pass"
     },
     "hw.offscreen.gpu-fences": {
+      "status": "pass"
+    },
+    "hw.offscreen.hazard-graph": {
       "status": "pass"
     },
     "hw.offscreen.external-buffer": {

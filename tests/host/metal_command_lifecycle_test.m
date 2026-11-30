@@ -2,6 +2,7 @@
 // process. The stub body controls queue acceptance without loading an ICD.
 #import "../../RedNaviMTL/compute.m"
 #include "rn_vk_video.h"
+#include "metal_hazard_graph.h"
 #include "metal_swiftshader_guard.h"
 #include "../../mesa-bridge/test/vk_draw_spv.h"
 #include <assert.h>
@@ -3215,8 +3216,26 @@ static int read_library(const char *path) {
     return 0;
 }
 
+static int hazard_graph_main(const char *dir) {
+    @autoreleasepool {
+        if (!rn_test_swiftshader_dir(dir) || !rn_async_frames_enabled()) return 2;
+        return rn_test_hazard_graph(^id<MTLCommandQueue> {
+            return (id)[[RedNaviMTLCommandQueue alloc] initWithDevice:nil];
+        }, ^id<MTLEvent> {
+            return (id)[[RedNaviMTLSharedEvent alloc] initLocalWithDevice:nil];
+        }, ^id<MTLBuffer>(NSUInteger length, MTLResourceOptions options) {
+            return (id)[[RedNaviMTLBuffer alloc] initWithDevice:nil length:length options:options];
+        });
+    }
+}
+
 int main(int argc, char **argv, char **envp) {
     if (argc == 3 && !strcmp(argv[1], "--signal-shared-event")) return signal_shared_event_from_child(argv[2]);
+    if (argc >= 2 && !strcmp(argv[1], "--hazard-graph")) {
+        if (argc == 3) return hazard_graph_main(argv[2]);
+        fprintf(stderr, "usage: %s --hazard-graph DIR\n", argv[0]);
+        return 2;
+    }
     if (argc == 3 && !strcmp(argv[1], "--read-library")) return read_library(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--inline-air")) return inline_air_main(argv[2], YES);
     if (argc >= 2 && !strcmp(argv[1], "--inline-execute") && argc != 4) {

@@ -242,7 +242,7 @@ def preflight_cases():
         return cases
     area_map = [
         (r"^vulkan", "memory"), (r"^compute", "compute"), (r"^blit", "rendering"),
-        (r"^events|^gpu-fences", "sync"), (r"^function-constants", "metal-api"),
+        (r"^events|^gpu-fences|^hazard-graph", "sync"), (r"^function-constants", "metal-api"),
         (r"^external-buffer", "memory"), (r"^texture|^cube", "rendering"),
         (r"^resource-heaps", "memory"), (r"^asset-reuse", "resource-lifetime"),
         (r"^client-texture", "resource-lifetime"), (r"^iosurface", "resource-lifetime"),
@@ -256,6 +256,10 @@ def preflight_cases():
                 area = a
                 break
         kinds = ["positive"]
+        oracle = "pixel-exact" if area in ("display", "rendering") else "self-check"
+        if name == "hazard-graph":
+            kinds.extend(("randomized", "concurrency"))
+            oracle = "cpu-reference"
         if "concurrent" in name:
             kinds.append("concurrency")
         if "damage" in name or "noreuse" in name or "audit" in name:
@@ -264,7 +268,7 @@ def preflight_cases():
             "id": "hw.offscreen." + name,
             "area": area,
             "kinds": kinds,
-            "oracle": "pixel-exact" if area in ("display", "rendering") else "self-check",
+            "oracle": oracle,
             "lane": "hardware-offscreen",
             "run": {"preflight": name},
             "timeout_seconds": 120,
@@ -292,7 +296,7 @@ def software_vulkan_cases():
     if not os.path.exists(path):
         return cases
     area_map = [
-        (r"visibility", "memory"), (r"inline-execute", "air"), (r"^fetch", "rendering"),
+        (r"visibility", "memory"), (r"hazard-graph", "sync"), (r"inline-execute", "air"), (r"^fetch", "rendering"),
         (r"air-fetch", "air"), (r"metal-fetch", "air"), (r"metal-msaa", "air"),
         (r"compute-grid", "air"), (r"depth-compare", "air"), (r"kernel-facts", "air"),
         (r"msaa", "rendering"), (r"depth", "rendering"), (r"ordered-fetch", "rendering"),
@@ -312,6 +316,8 @@ def software_vulkan_cases():
                 area = a
                 break
         kinds = ["positive"]
+        if name == "hazard-graph":
+            kinds.extend(("randomized", "concurrency"))
         if "unavailable" in name or "unreported" in line:
             kinds = ["negative"]
         cases.append({
