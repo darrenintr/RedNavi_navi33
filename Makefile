@@ -422,6 +422,22 @@ $(OUT)/air_spirv_validate_selftest: tools/air_spirv_validate_selftest.c tools/ai
 test-air-spirv-validator: $(OUT)/air_spirv_validate_selftest
 	$(OUT)/air_spirv_validate_selftest
 
+$(OUT)/air-cache-fixture-%/librn_air2spirv.dylib: tests/host/air_cache_translator_fixture.c RedNaviMTL/rn_air.h
+	@mkdir -p $(@D)
+	$(CC) -dynamiclib -Wall -Wextra -IRedNaviMTL -DRN_FIXTURE_MARKER=$* $< -o $@
+
+$(OUT)/air_cache_test: tests/host/air_cache_test.c RedNaviMTL/rn_air.c RedNaviMTL/rn_air.h RedNaviMTL/rn_air_cache.h RedNaviMTL/rn_vk.h
+	@mkdir -p $(@D)
+	$(CC) -O1 -Wall -IRedNaviMTL tests/host/air_cache_test.c RedNaviMTL/rn_air.c -o $@
+
+.PHONY: test-air-cache
+test-air-cache: $(OUT)/air_cache_test $(OUT)/air-cache-fixture-1/librn_air2spirv.dylib $(OUT)/air-cache-fixture-2/librn_air2spirv.dylib
+	@set -eu; cache=$$(mktemp -d); trap 'rm -rf "$$cache"' EXIT; \
+	  unset RN_AIR_TRANSLATOR_DIR RN_AIR_NO_CACHE RN_AIR_CACHE_ONLY RN_AIR_NO_MEMORY_CACHE RN_AIR_TEST_DENY_RESOURCE_TRANSLATION; \
+	  RN_AIR_CACHE_DIR="$$cache/identity" "$<" populate "$(abspath $(OUT)/air-cache-fixture-2)"; \
+	  RN_AIR_CACHE_DIR="$$cache/identity" "$<" identity "$(abspath $(OUT)/air-cache-fixture-1)" "$(abspath $(OUT)/air-cache-fixture-2)"; \
+	  RN_AIR_CACHE_DIR="$$cache/resources" "$<" resources "$(abspath $(OUT)/air-cache-fixture-1)"
+
 $(OUT)/air_ll_cache: tools/air_ll_cache.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air_cache.h RedNaviMTL/metallib.h RedNaviMTL/rn_vk.h RedNaviMTL/rn_indirect_prepare_spv.h
 	@mkdir -p $(OUT)
 	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/vulkan-headers-install/include -IRedNaviMTL tools/air_ll_cache.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c -ldl -lpthread -o $@

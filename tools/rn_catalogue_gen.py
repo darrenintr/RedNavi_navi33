@@ -345,6 +345,8 @@ def metal_host_cases():
          "IOKit bridge against mock replies", "make -C mesa-bridge check-host"),
         ("metalhost.air-spirv-validator", "spirv", ["positive", "negative", "boundary"], "spirv-val",
          "the validator accepts valid and rejects malformed SPIR-V", "make test-air-spirv-validator"),
+        ("metalhost.air-cache", "air", ["positive", "negative"], "invariant",
+         "loaded compiler UUID, compute sidecars and prewarmed cache isolation", "make test-air-cache"),
     ]
     cases = []
     for cid, area, kinds, oracle, desc, cmd in entries:
