@@ -285,6 +285,11 @@ static int test_surface_recycle(rn_vk *vk) {
 }
 
 __attribute__((visibility("default"))) int rn_vk_selftest(const char *dir) {
+    // The recycle tests below need cache pressure to evict: pin the small budgets
+    // they were written against instead of depending on whatever budget policy the
+    // production build derives, unless the caller already chose them.
+    if (!getenv("RN_VK_IMAGE_CACHE_MB")) setenv("RN_VK_IMAGE_CACHE_MB", "96", 0);
+    if (!getenv("RN_VK_IMAGE_CACHE_STAGE_MB")) setenv("RN_VK_IMAGE_CACHE_STAGE_MB", "48", 0);
     char err[200] = "";
     rn_vk *vk = rn_vk_open(dir, err, sizeof(err));
     if (!vk) { fprintf(stderr, "rn_vk_open failed: %s\n", err); return 10; }
