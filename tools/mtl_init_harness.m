@@ -1385,6 +1385,30 @@ static int cubeTextureTest(id<MTLDevice> device) {
     return 0;
 }
 
+static BOOL heapAliasTransfer(id<MTLCommandQueue> queue, id<MTLBuffer> heapBuffer, id<MTLBuffer> output,
+                              id<MTLSharedEvent> event, uint64_t signal, uint8_t value) {
+    enum { bytes = 64, guard = 4 };
+    if (!queue || !heapBuffer || !output.contents || output.length != bytes + 2 * guard || !event) return NO;
+    memset(output.contents, 0xa5, output.length);
+    id<MTLCommandBuffer> command = [queue commandBuffer];
+    if (signal > 1) [command encodeWaitForEvent:event value:signal - 1];
+    id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+    if (!blit) return NO;
+    [blit fillBuffer:heapBuffer range:NSMakeRange(0, bytes) value:value];
+    [blit copyFromBuffer:heapBuffer sourceOffset:0 toBuffer:output destinationOffset:guard size:bytes];
+    [blit endEncoding];
+    [command encodeSignalEvent:event value:signal];
+    [command commit];
+    if (![event waitUntilSignaledValue:signal timeoutMS:3000]) return NO;
+    const uint8_t *readback = output.contents;
+    BOOL exact = YES;
+    for (NSUInteger i = 0; i < output.length; i++) {
+        if (readback[i] != (i >= guard && i < guard + bytes ? value : 0xa5)) exact = NO;
+    }
+    [command waitUntilCompleted];
+    return exact && command.status == MTLCommandBufferStatusCompleted;
+}
+
 static int heapTest(id<MTLDevice> device) {
     MTLHeapDescriptor *config = [MTLHeapDescriptor new];
     config.size = 2 * 1024 * 1024;
@@ -1425,11 +1449,15 @@ static int heapTest(id<MTLDevice> device) {
     [commands commit];
     [commands waitUntilCompleted];
     if (!encoder || !blit || !output || commands.status != MTLCommandBufferStatusCompleted || *(uint32_t *)output.contents != 0xff00ff00) return 3;
+    id<MTLBuffer> aliasOutput = [device newBufferWithLength:72 options:MTLResourceStorageModeShared];
+    id<MTLSharedEvent> aliasEvent = [device newSharedEvent];
+    if (!heapAliasTransfer([device newCommandQueue], buffer, aliasOutput, aliasEvent, 1, 0x37)) return 10;
     const NSUInteger priorOffset = buffer.heapOffset;
     [buffer makeAliasable];
     if (!buffer.isAliasable || heap.usedSize != textureLayout.size) return 4;
     id<MTLBuffer> replacement = [heap newBufferWithLength:1024 options:MTLResourceStorageModePrivate];
     if (!replacement || replacement.heapOffset != priorOffset) return 5;
+    if (!heapAliasTransfer([device newCommandQueue], replacement, aliasOutput, aliasEvent, 2, 0xc9)) return 11;
     config.type = MTLHeapTypePlacement;
     id<MTLHeap> placed = [device newHeapWithDescriptor:config];
     id<MTLTexture> t0 = [placed newTextureWithDescriptor:texDesc offset:0];
@@ -1442,7 +1470,8 @@ static int heapTest(id<MTLDevice> device) {
     id<MTLHeap> shared = [device newHeapWithDescriptor:config];
     id<MTLBuffer> sharedBuffer = [shared newBufferWithLength:1024 options:MTLResourceStorageModeShared];
     if (!sharedBuffer.contents || sharedBuffer.heap != shared || sharedBuffer.storageMode != MTLStorageModeShared) return 7;
-    printf("Metal heap placed buffer and texture at distinct offsets, rendered a pixel, and reclaimed %lu bytes\n", (unsigned long)bufferLayout.size);
+    printf("Metal heap placed buffer and texture at distinct offsets, rendered a pixel, and reused %lu bytes with exact cross-queue readback\n",
+        (unsigned long)bufferLayout.size);
     return 0;
 }
 
