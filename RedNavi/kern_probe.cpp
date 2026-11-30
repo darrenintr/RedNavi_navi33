@@ -11798,6 +11798,10 @@ bool RedNaviProbe::start(IOService *provider) {
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_lazy_vm_inv", &v, sizeof(v))) navi33LazyVmInv = (v != 0); }
     { uint32_t v = 1; if (PE_parse_boot_argn("rednavi_navi33_vm_direct_pt", &v, sizeof(v))) navi33VmDirectPt = (v != 0); }
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_host_import", &v, sizeof(v))) navi33HostImportEnabled = (v == 1); }
+    // The plug-in keys host import on this property rather than on anything about the client: the kernel
+    // capability is the boot-arg opt-in on the card that has the import path, and a mapping whose shape or
+    // access does not fit is refused per import either way.
+    if (navi33Card && navi33HostImportEnabled) setProperty("rednavi-host-import", kOSBooleanTrue);
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_gpu_clock", &v, sizeof(v))) gpuClockEnabled = (v == 1); }
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_prt", &v, sizeof(v))) navi33PrtEnabled = (v == 1); }
     rn_compute_lock_init();

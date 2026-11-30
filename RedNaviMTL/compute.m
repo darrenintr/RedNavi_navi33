@@ -5952,11 +5952,13 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
 #ifdef RN_MTL_OFFSCREEN_TEST
         hostImportEnabled = value && strcmp(value, "1") == 0;
 #else
-        // The render services of CoreSimulator pass every frame of the device through IOSurfaces of the size of its screen: comparing and copying one on the CPU took 36 ms a
-        // frame (2026-11-28), the card reading the pages of the surface 5 ms. A kernel that does not import host memory refuses the import and the copy is made as before.
-        const char *prog = getprogname();
-        const BOOL simulator = prog && (!strcmp(prog, "SimRenderServer") || !strncmp(prog, "SimMetalHost", 12));
-        hostImportEnabled = value ? (strcmp(value, "0") != 0) : (simulator || rn_kernel_host_import_capable());
+        // Host import eligibility is a kernel capability, uniform across clients: the kext advertises it
+        // through the rednavi-host-import property and refuses any mapping whose resource shape or access
+        // does not fit, so a client that cannot use the import falls back to the copy, as before. The win is
+        // largest where big host-written surfaces are read every frame (the render services of CoreSimulator
+        // pass every frame of the device through IOSurfaces of the size of its screen: comparing and copying
+        // one on the CPU took 36 ms a frame on 2026-11-28, the card reading the pages of the surface 5 ms).
+        hostImportEnabled = value ? (strcmp(value, "0") != 0) : rn_kernel_host_import_capable();
 #endif
     });
     const io_connect_t sharedConn = rn_shared_surface_connection();
