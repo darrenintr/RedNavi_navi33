@@ -49,7 +49,7 @@ The same-command-buffer optimization recognizes only the exact signal/wait/immed
 
 - Host texture access (`getBytes`/`replaceRegion` and related CPU paths) waits for committed users of the root texture, with a bounded two-second wait to avoid a permanent lock inversion. This is a correctness workaround, not the final hazard model.
 - No-copy/client memory is synchronized in before use and out after completion for the buffers the command actually references.
-- IOSurface inputs are read-locked while host memory is imported or copied. The shared-VRAM generation, surface seed and mirror-copy paths must agree before the backing is published; publication failure is an error or fallback, not silent availability of GPU backing.
+- IOSurface inputs are read-locked while host memory is imported or copied. The shared-VRAM generation, surface seed and mirror agree before the backing is advertised. If publication fails, the writer clears its old generation and restores the CPU mirror before signaling the dependency. If writeback also fails, the command reports an error. The `shared-publish-failure` software-Vulkan case verifies exact IOSurface pixels, untouched row padding and invalidated GPU authority after a refused publication (ADA-055).
 - Cross-process shared events currently wake waiters through the shared-memory event word. There is no cross-process GPU fence handle or queue-ownership transfer yet.
 
 ## Barriers and workarounds that remain contractual

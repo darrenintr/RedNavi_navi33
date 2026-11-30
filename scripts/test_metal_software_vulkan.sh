@@ -35,6 +35,8 @@ echo "== visibility"
 "$tmp/out/rn_mtl_attachments_test" --visibility "$tmp/vk" || { echo "visibility: FAILED ($?)"; status=1; }
 echo "== hazard-graph"
 RN_MTL_ASYNC_FRAMES=1 /usr/bin/perl -e 'alarm 30; exec @ARGV or die $!' ./build/metal_command_lifecycle_test --hazard-graph "$tmp/vk" || { echo "hazard-graph: FAILED ($?)"; status=1; }
+echo "== shared-publish-failure"
+/usr/bin/perl -e 'alarm 30; exec @ARGV or die $!' ./build/metal_command_lifecycle_test --shared-publish-failure "$tmp/vk" || { echo "shared-publish-failure: FAILED ($?)"; status=1; }
 echo "== inline-execute"
 RN_AIR_TRANSLATOR_DIR="$translator" ./build/metal_command_lifecycle_test --inline-execute "$tmp/inline.bc" "$tmp/vk" || { echo "inline-execute: FAILED ($?)"; status=1; }
 echo "== fetch"

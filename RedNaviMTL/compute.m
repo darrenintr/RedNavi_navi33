@@ -6358,15 +6358,25 @@ static BOOL rn_import_segment(NSArray *records, NSUInteger first, NSMutableOrder
     return rn_import_segment_dma(records, first, surfWritten, NULL, nil, nil);
 }
 
+static BOOL rn_publish_shared_surface(RedNaviMTLTexture * _Nonnull texture, io_connect_t connection) {
+    rn_vk_image_set_shared_vram_gen(texture->img, 0);
+    if (![texture advanceSurfaceSeedOnly]) return NO;
+    uint64_t generation = 0;
+    if (rn_call_shared_surface(connection, RN_SHARED_SURF_PUBLISH, texture, texture->surfSeed, NULL, &generation) && generation) {
+        rn_vk_image_set_shared_vram_gen(texture->img, generation);
+        return YES;
+    }
+    // The export skipped readback. Recover the CPU mirror before any event
+    // or completion can tell another client that the surface is available.
+    return [texture syncToSurface];
+}
+
 static BOOL rn_writeback_surfaces(NSOrderedSet<RedNaviMTLTexture *> *textures, NSSet<RedNaviMTLTexture *> *sharedExported,
                                   NSSet<RedNaviMTLTexture *> *scanoutSkipped, io_connect_t sharedConn) {
     for (RedNaviMTLTexture *texture in textures) {
         if (!texture->surf) continue;
         if ([sharedExported containsObject:texture]) {
-            if (![texture advanceSurfaceSeedOnly]) return NO;
-            uint64_t gen = 0;
-            if (rn_call_shared_surface(sharedConn, RN_SHARED_SURF_PUBLISH, texture, texture->surfSeed, NULL, &gen) && gen)
-                rn_vk_image_set_shared_vram_gen(texture->img, gen);
+            if (!rn_publish_shared_surface(texture, sharedConn)) return NO;
             continue;
         }
         if ([scanoutSkipped containsObject:texture]) {
@@ -8169,7 +8179,10 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                 }
                 const BOOL exportedShared = [sharedExported containsObject:texture];
                 const BOOL skippedSource = [scanoutSourceSkipped containsObject:texture];
-                const BOOL ok = (skip || exportedShared || skippedSource) ? [texture advanceSurfaceSeedOnly] : [texture syncToSurface];
+                BOOL ok;
+                if (exportedShared) ok = rn_publish_shared_surface(texture, sharedConn);
+                else if (skip || skippedSource) ok = [texture advanceSurfaceSeedOnly];
+                else ok = [texture syncToSurface];
                 if (skippedSource || (!skip && !exportedShared && rn_vk_image_scanout_source(texture->img))) {
                     atomic_fetch_add(&g_late_candidates, 1);
                     atomic_fetch_add(&g_late_candidate_bytes, (unsigned long)texture->w * texture->h * texture->texel);
@@ -8177,11 +8190,6 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                 if (!ok) {
                     [self fail:@"the IOSurface could not be updated after GPU completion"];
                     break;
-                }
-                if (exportedShared) {
-                    uint64_t gen = 0;
-                    if (rn_call_shared_surface(sharedConn, RN_SHARED_SURF_PUBLISH, texture, texture->surfSeed, NULL, &gen) && gen)
-                        rn_vk_image_set_shared_vram_gen(texture->img, gen);
                 }
             }
         }

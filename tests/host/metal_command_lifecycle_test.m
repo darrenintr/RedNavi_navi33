@@ -3241,11 +3241,79 @@ static int hazard_graph_main(const char *dir) {
     }
 }
 
+static int shared_publish_failure_main(const char *dir) {
+    @autoreleasepool {
+        if (!rn_test_swiftshader_dir(dir)) return 2;
+        enum { width = 8, height = 4, row = width * 4, pitch = 64 };
+        NSDictionary *properties = @{
+            (__bridge NSString *)kIOSurfaceWidth: @(width),
+            (__bridge NSString *)kIOSurfaceHeight: @(height),
+            (__bridge NSString *)kIOSurfaceBytesPerElement: @4,
+            (__bridge NSString *)kIOSurfaceBytesPerRow: @(pitch),
+            (__bridge NSString *)kIOSurfacePixelFormat: @0x42475241u,
+        };
+        IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+        if (!surface) return 1;
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+            width:width height:height mipmapped:NO];
+        RedNaviMTLTexture *texture = [[RedNaviMTLTexture alloc] initWithDevice:nil descriptor:desc iosurface:surface plane:0];
+        CFRelease(surface);
+        if (!texture || IOSurfaceGetBytesPerRow(texture->surf) != pitch || IOSurfaceLock(texture->surf, 0, NULL)) return 1;
+        memset(IOSurfaceGetBaseAddress(texture->surf), 0xa5, height * pitch);
+        if (IOSurfaceUnlock(texture->surf, 0, NULL)) return 1;
+
+        __attribute__((objc_precise_lifetime)) RedNaviMTLBuffer *upload = [[RedNaviMTLBuffer alloc]
+            initWithDevice:nil length:height * row options:MTLResourceStorageModeShared];
+        if (!upload.contents) return 1;
+        uint8_t want[height * row];
+        for (unsigned i = 0; i < sizeof(want); i++) want[i] = i ^ 0x3c;
+        memcpy(upload.contents, want, sizeof(want));
+        rn_vk_render_batch *batch = rn_vk_render_batch_begin(rn_vk_shared());
+        if (!batch) return 1;
+        if (rn_vk_render_batch_copy_buffer_to_image(batch, upload->b, 0, row, height * row,
+                texture->img, 0, 0, 0, 0, 0, width, height, 1) != 1 ||
+            !rn_vk_render_batch_writes_image(batch, texture->img)) {
+            rn_vk_render_batch_abort(batch);
+            return 1;
+        }
+        rn_vk_render_batch_skip_readback(batch, texture->img);
+        if (rn_vk_render_batch_finish(batch)) return 1;
+
+        // Simulate a completed shared export whose connection disappears
+        // before publication. The previous generation must lose authority.
+        rn_vk_image_set_shared_vram_gen(texture->img, 41);
+        if (!rn_writeback_surfaces([NSOrderedSet orderedSetWithObject:texture], [NSSet setWithObject:texture], nil, 0)) {
+            fprintf(stderr, "shared-publish-failure: no CPU fallback\n");
+            return 1;
+        }
+        if (IOSurfaceLock(texture->surf, kIOSurfaceLockReadOnly, NULL)) return 1;
+        const uint8_t *pixels = IOSurfaceGetBaseAddress(texture->surf);
+        BOOL exact = YES;
+        for (unsigned y = 0; y < height; y++) {
+            exact &= !memcmp(pixels + y * pitch, want + y * row, row);
+            for (unsigned x = row; x < pitch; x++) exact &= pixels[y * pitch + x] == 0xa5;
+        }
+        if (IOSurfaceUnlock(texture->surf, kIOSurfaceLockReadOnly, NULL)) return 1;
+        if (!exact || rn_vk_image_shared_vram_gen(texture->img) != 0 ||
+            rn_vk_image_gpu_seed_matches(texture->img, IOSurfaceGetSeed(texture->surf))) {
+            fprintf(stderr, "shared-publish-failure: stale pixels, modified padding or an authoritative GPU generation\n");
+            return 1;
+        }
+        puts("shared-publish-failure: refused publication restored exact IOSurface pixels and cleared the GPU generation");
+        return 0;
+    }
+}
+
 int main(int argc, char **argv, char **envp) {
     if (argc == 3 && !strcmp(argv[1], "--signal-shared-event")) return signal_shared_event_from_child(argv[2]);
     if (argc >= 2 && !strcmp(argv[1], "--hazard-graph")) {
         if (argc == 3) return hazard_graph_main(argv[2]);
         fprintf(stderr, "usage: %s --hazard-graph DIR\n", argv[0]);
+        return 2;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "--shared-publish-failure")) {
+        if (argc == 3) return shared_publish_failure_main(argv[2]);
+        fprintf(stderr, "usage: %s --shared-publish-failure DIR\n", argv[0]);
         return 2;
     }
     if (argc == 3 && !strcmp(argv[1], "--read-library")) return read_library(argv[2]);

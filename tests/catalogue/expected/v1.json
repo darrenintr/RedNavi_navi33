@@ -401,6 +401,9 @@
     "swvk.hazard-graph": {
       "status": "pass"
     },
+    "swvk.shared-publish-failure": {
+      "status": "pass"
+    },
     "swvk.inline-execute": {
       "status": "pass"
     },

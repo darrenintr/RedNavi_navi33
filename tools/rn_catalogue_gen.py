@@ -299,7 +299,8 @@ def software_vulkan_cases():
     if not os.path.exists(path):
         return cases
     area_map = [
-        (r"visibility", "memory"), (r"hazard-graph", "sync"), (r"inline-execute", "air"), (r"^fetch", "rendering"),
+        (r"visibility", "memory"), (r"hazard-graph", "sync"), (r"shared-publish-failure", "resource-lifetime"),
+        (r"inline-execute", "air"), (r"^fetch", "rendering"),
         (r"air-fetch", "air"), (r"metal-fetch", "air"), (r"metal-msaa", "air"),
         (r"compute-grid", "air"), (r"depth-compare", "air"), (r"kernel-facts", "air"),
         (r"msaa", "rendering"), (r"depth", "rendering"), (r"ordered-fetch", "rendering"),
@@ -321,7 +322,7 @@ def software_vulkan_cases():
         kinds = ["positive"]
         if name == "hazard-graph":
             kinds.extend(("randomized", "concurrency"))
-        if "unavailable" in name or "unreported" in line:
+        if name == "shared-publish-failure" or "unavailable" in name or "unreported" in line:
             kinds = ["negative"]
         cases.append({
             "id": "swvk." + name,
