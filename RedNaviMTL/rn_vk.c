@@ -7184,9 +7184,19 @@ int rn_vk_counter_pool_read(rn_vk *vk, rn_vk_counter_pool *pool, uint32_t first,
     return 1;
 }
 
+// The host clock the GPU timestamps are calibrated against. CLOCK_UPTIME_RAW is the macOS clock of
+// mach_absolute_time; other hosts use the monotonic clock the rest of the backend measures with.
+static uint64_t rn_uptime_raw_ns(void) {
+#ifdef __APPLE__
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
+    return rn_profile_now();
+#endif
+}
+
 int rn_vk_sample_timestamps(rn_vk *vk, uint64_t *cpu_ns, uint64_t *gpu_ns) {
     if (!vk || vk->deviceFailed || !vk->timestampValidBits || !vk->CreateQueryPool || !vk->GetQueryPoolResults) return 0;
-    uint64_t c0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t c0 = rn_uptime_raw_ns();
     lock_submit(vk);
     if (!vk->sampleQuery) {
         VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
@@ -7224,7 +7234,7 @@ int rn_vk_sample_timestamps(rn_vk *vk, uint64_t *cpu_ns, uint64_t *gpu_ns) {
     }
     unlock_submit(vk);
     if (!ok) return 0;
-    uint64_t c1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t c1 = rn_uptime_raw_ns();
     if (cpu_ns) *cpu_ns = c0 + ((c1 - c0) / 2);
     if (gpu_ns) *gpu_ns = raw & vk->timestampMask;
     return 1;
