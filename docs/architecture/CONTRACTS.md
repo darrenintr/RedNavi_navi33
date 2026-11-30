@@ -52,7 +52,7 @@ Upstream callers consume facts and results passed through contract types. A lowe
 
 **Decision.** A recorded segment declares its resource range or subresource, read/write mode, and domain (CPU, transfer, shader or external). Dependency planning enters before backend recording. Events carry monotonically advancing values at their defined visibility boundary. Fences order the matching encoder or queue scope. Queue ordering alone cannot provide CPU visibility or transfer ownership to another client. Submit success identifies accepted work. GPU completion, external visibility and callback delivery are distinct milestones. A failed producer cannot signal successful dependent work.
 
-**Seam and gate.** Build on the command record types, existing event/fence dependency planning, `RNFrameResources`, batch submit/retire and kernel syncobjs. Prove independent positive and negative cases for same/cross-queue waits, host-visible writes, cancellation, failed producers and callback reentry in #12 and #13 (ADA-006–007, 031, 033, 044).
+**Seam and gate.** Build on the command record types, existing event/fence dependency planning, `RNFrameResources`, batch submit/retire and kernel syncobjs. [The synchronization extraction](SYNC_SEMANTICS.md) records the current invariants, conservative fallbacks and remaining gaps. Prove independent positive and negative cases for same/cross-queue waits, host-visible writes, cancellation, failed producers and callback reentry in #12 and #13 (ADA-006–007, 031, 033, 044).
 
 ## ADR-03. Presentation ownership
 

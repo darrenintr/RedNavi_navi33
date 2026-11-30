@@ -3220,9 +3220,9 @@ static BOOL rn_wait_event(RNEventState *state, uint64_t value, uint64_t timeoutM
     });
 }
 - (void)setSignaledValue:(uint64_t)v {
-    atomic_store_explicit(&state->value, v, memory_order_release);
-    rn_wake_event(state, !localOnly);
-    [self drainListenersForValue:v];
+    // MTLSharedEvent is a timeline: a CPU write that does not advance the
+    // value is ignored, exactly as a signal encoded after later GPU work is.
+    [self signalValueAtLeast:v];
 }
 - (void)signalValueAtLeast:(uint64_t)v {
     uint64_t cur = atomic_load_explicit(&state->value, memory_order_acquire);

@@ -1,0 +1,76 @@
+# Synchronization and resource-hazard semantics
+
+Workstream [#12](https://github.com/darrenintr/RedNavi_navi33/issues/12) (ADA-06). This note is the extracted contract of the implementation as it exists now, not a claim that every acceptance gate of #12 is already met. E0 means source inspection. E1 means the host/mock checks named at the end. No claim here is hardware evidence.
+
+## Milestones
+
+A command buffer has separate milestones:
+
+1. **Recorded**: encoders append immutable operation records. Fences and events are records in the same order domain; render-encoder waits are conservatively placed before their pass and render-encoder updates after it.
+2. **Accepted/scheduled**: the backend accepted a submission, or a CPU-only segment reached the equivalent point. Scheduled does not mean the GPU finished, that host memory is visible, or that an IOSurface may be shown.
+3. **GPU complete**: the submission fence retired successfully. Retirement is the point at which trailing events/fences are published for the asynchronous frame path.
+4. **Host visible**: CPU-readable backing has been written back or was already coherent. Host visibility is not implied by queue acceptance.
+5. **Externally visible**: an IOSurface/shared-VRAM generation, scanout lease or present handoff has been published. This is a separate boundary owned with #16.
+6. **Terminal notification**: completion handlers run after the terminal state is known. A failed producer must not publish a successful dependency.
+
+The implementation currently has one Vulkan queue. Ordering on that queue is therefore a necessary ordering input, but it is not by itself a CPU-visibility or cross-process visibility contract.
+
+## Events and fences
+
+- `MTLSharedEvent` is a monotonic timeline. CPU writes through `signaledValue` advance the value or have no effect; they never move it backwards. GPU-originated publication uses the same monotonic rule. Shared events use a shared-memory first word plus a generation wake word; opening an exported object attaches to the same value.
+- Shared-event listeners are removed and called when the observed timeline reaches their value. Listener callbacks are outside the listener lock.
+- A device-local event or fence is eligible for the GPU-submit pairing fast path only in the narrow shape extracted in `rn_frame_resources`: leading wait records, then work, then trailing signal records. Mid-stream waits, leading signals, trailing waits, counters and unknown records disable that path and use the synchronous/host-wait path.
+- Event dependency matching is timeline-based (`signal value >= wait value`) on the same device-local event and device. A cross-process/shared event is not treated as device-only merely because it has the same value.
+- Every `MTLFence` update owns a distinct ticket. A wait captured for an earlier update is not satisfied by a later update of the same fence. Fences of another device have no ticket and fail closed.
+- The host fallback waits are bounded (10 s for the Metal event/fence record). Vulkan fence waits use an 8 s primary wait plus a 1 s recovery wait before timeout/device-loss handling. A timeout is not success.
+
+## Hazard tracking and frame overlap
+
+The frame-ring planner tracks whole-resource accesses in `RNFrameResources` before async overlap is allowed:
+
+- Texture views resolve to their root. IOSurface-backed textures also carry the surface ID so different texture objects over one surface still conflict.
+- Read/read sharing is allowed. Any read/write, write/read or write/write intersection on the same root or surface ID blocks overlap.
+- Staging uploads and surface reads are separate hazard inputs. A later import or host-visible read must not overwrite the source an in-flight frame still uses.
+- Heap-backed resources keep their heap in the hazard input. Frames that use the same heap may overlap while placements are independent; a heap marked as possibly aliasing conservatively conflicts across the heap. Any heap use disqualifies the narrower GPU-predecessor exception because that exception is limited to directly owned device-local buffer/image backing.
+- CPU backing, non-zero-copy user memory, textures over client memory, unknown records, overlapping copies, split depth/stencil and operations the scanner cannot classify disable overlap rather than guessing.
+- The ring is bounded by `RN_VK_FRAME_SLOTS`; synchronous users and waiters drain pending frames before more synchronous work enters.
+
+This is object-granularity tracking. It does **not** yet model byte ranges, mip/slice subresource ranges, aspects or render-stage masks. Those are explicit acceptance gaps of #12, not semantics that may be assumed from the current implementation.
+
+## GPU dependency pairing
+
+When a trailing signal of an already accepted producer matches a leading wait of a consumer, the consumer records the producer in `gpuPredecessors` instead of blocking the host. The consumer may overlap host-side recording only while the resource sets otherwise permit it. Its Vulkan batch begins with a broad memory barrier covering earlier writes and host writes. The matching signal is published only after the producer's retirement result is known.
+
+A producer failure is propagated through `gpuFailed`: a dependent frame cannot report successful dependency completion. Unconfirmed completion follows the quarantine path; the command and resources are retained rather than reclaimed while hardware ownership is unknown.
+
+The same-command-buffer optimization recognizes only the exact signal/wait/immediate buffer-consumer pattern in `rn_gpu_wait_pair`. It uses the single Vulkan queue order plus a broad barrier. It is not a general dependency graph.
+
+## CPU, GPU and cross-process visibility
+
+- Host texture access (`getBytes`/`replaceRegion` and related CPU paths) waits for committed users of the root texture, with a bounded two-second wait to avoid a permanent lock inversion. This is a correctness workaround, not the final hazard model.
+- No-copy/client memory is synchronized in before use and out after completion for the buffers the command actually references.
+- IOSurface inputs are read-locked while host memory is imported or copied. The shared-VRAM generation, surface seed and mirror-copy paths must agree before the backing is published; publication failure is an error or fallback, not silent availability of GPU backing.
+- Cross-process shared events currently wake waiters through the shared-memory event word. There is no cross-process GPU fence handle or queue-ownership transfer yet.
+
+## Barriers and workarounds that remain contractual
+
+The broad barriers below are deliberate until their hardware/driver cause is established. They must not be removed only because host tests pass:
+
+- upload/host-write to transfer-read and transfer-write to shader/host visibility barriers in `rn_vk.c`;
+- the broad batch barrier used for accepted GPU dependency predecessors;
+- the standalone resource barrier used by the synchronous fence-update path;
+- the per-pass draw ordering barriers, including the blended-draw corruption workaround controlled by `RN_VK_BLENDSYNC` and the draw-input barrier controlled by `RN_VK_DRAWSYNC`. The rectangular corruption was observed with the Darwin RADV bridge; the root cause and ASIC scope are still unverified.
+
+No feature/ASIC-specific barrier table exists yet. The current rule is conservative and uniform. #12 must replace it only with evidence keyed to the actual feature and ASIC, never to a process name.
+
+## Known deviations retained for later slices
+
+- WindowServer remains synchronous by default and `commitAndWaitUntilSubmitted` waits for completion there because SkyLight can hand the composed surface to CoreDisplay immediately. This process-name selection is ADA-006/007 and remains a deviation until the display-visibility lease of #16 exists.
+- Object-granularity hazards can serialize independent disjoint ranges. This is conservative but can create avoidable host waits.
+- Vulkan layout transitions are mostly collapsed through the driver's general layout strategy; queue-family ownership transfer is absent because there is one queue and no cross-process queue object.
+- Cancellation, device loss and quarantine are distinguished in parts of the backend, but not yet in one typed cross-layer result.
+- Exact-pixel randomized dependency graphs, late producer stress and cross-process visibility matrices still need software-Vulkan and RX 7600 hardware evidence.
+
+## Host checks covering this extraction (E1)
+
+`make test-metal-command-lifecycle` exercises the command-buffer state machine, frame hazard matrix, event boundaries, shared-event listener delivery, monotonic CPU/shared timeline writes, per-update fence tickets, event/fence dependency matching, producer-failure propagation, parallel-encoder fence placement and queued presentation ordering. These are mock/host semantics only; they do not validate GPU memory visibility.

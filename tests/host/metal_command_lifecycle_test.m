@@ -1590,6 +1590,101 @@ static void test_shared_event_listeners(void) {
     assert(got20 >= 25);
 }
 
+static void test_sync_dependency_contract(void) {
+    // CPU writes to a shared event are timeline signals, not assignments: a
+    // smaller value is ignored locally and through the shared-memory object.
+    RedNaviMTLSharedEvent *local = [[RedNaviMTLSharedEvent alloc] initLocalWithDevice:nil];
+    assert(local);
+    [local setSignaledValue:7];
+    assert(local.signaledValue == 7);
+    [local setSignaledValue:4];
+    assert(local.signaledValue == 7);
+    [local setSignaledValue:9];
+    assert(local.signaledValue == 9);
+
+    RedNaviMTLSharedEvent *first = [[RedNaviMTLSharedEvent alloc] initWithDevice:nil shmName:nil create:YES];
+    assert(first && first->shmName);
+    RedNaviMTLSharedEvent *second = [[RedNaviMTLSharedEvent alloc] initWithDevice:nil shmName:first->shmName create:NO];
+    assert(second);
+    [first setSignaledValue:33];
+    assert([second waitFor:33 timeoutMS:1000] && second.signaledValue == 33);
+    [second setSignaledValue:12];
+    assert(first.signaledValue == 33 && second.signaledValue == 33);
+
+    // Every fence update owns a completion ticket. Retiring the first producer
+    // must not satisfy a wait encoded for a later update of the same fence.
+    RedNaviMTLFence *fence = [[RedNaviMTLFence alloc] initWithDevice:nil];
+    RNFenceTicket *firstUpdate = [fence ticketForWait:NO];
+    RNFenceTicket *firstWait = [fence ticketForWait:YES];
+    RNFenceTicket *secondUpdate = [fence ticketForWait:NO];
+    RNFenceTicket *secondWait = [fence ticketForWait:YES];
+    assert(firstUpdate && firstUpdate == firstWait);
+    assert(secondUpdate && secondUpdate == secondWait && secondUpdate != firstUpdate);
+    assert(![firstWait isSignaled] && ![secondWait isSignaled]);
+    [firstUpdate signal];
+    assert([firstWait isSignaled] && ![secondWait isSignaled]);
+    [secondUpdate signal];
+    assert([secondWait isSignaled]);
+
+    RNFenceOp *update1 = rn_fence_op(nil, (id<MTLFence>)fence, NO);
+    RNFenceOp *wait1 = rn_fence_op(nil, (id<MTLFence>)fence, YES);
+    assert(update1 && wait1 && rn_gpu_dependency_matches(update1, wait1, nil));
+    RNFenceOp *update2 = rn_fence_op(nil, (id<MTLFence>)fence, NO);
+    assert(update2 && !rn_gpu_dependency_matches(update2, wait1, nil));
+    assert(!rn_gpu_dependency_matches(wait1, update1, nil));
+
+    // Event dependencies are timeline comparisons on one device-local event.
+    RedNaviMTLSharedEvent *depEvent = [[RedNaviMTLSharedEvent alloc] initLocalWithDevice:nil];
+    RNEventOp *signal6 = [RNEventOp new], *wait5 = [RNEventOp new], *wait7 = [RNEventOp new];
+    signal6->event = depEvent; signal6->value = 6; signal6->wait = NO;
+    wait5->event = depEvent; wait5->value = 5; wait5->wait = YES;
+    wait7->event = depEvent; wait7->value = 7; wait7->wait = YES;
+    assert(rn_gpu_dependency_matches(signal6, wait5, nil));
+    assert(!rn_gpu_dependency_matches(signal6, wait7, nil));
+    assert(!rn_gpu_dependency_matches(wait5, signal6, nil));
+    depEvent->deviceOnly = NO;
+    assert(!rn_gpu_dependency_matches(signal6, wait5, nil));
+
+    // A consumer whose accepted producer failed cannot report successful
+    // dependency completion. This is the host half of the partial-failure rule.
+    RNFrameResources *producer = [RNFrameResources new], *consumer = [RNFrameResources new];
+    consumer->gpuPredecessors = [NSMutableSet setWithObject:producer];
+    assert(!rn_frame_dependency_failed(consumer));
+    atomic_store(&producer->gpuFailed, true);
+    assert(rn_frame_dependency_failed(consumer));
+}
+
+static void test_frame_hazard_matrix(void) {
+    enum { READ = 1, WRITE = 2 };
+    const struct { unsigned a, b; BOOL same, expect; } cases[] = {
+        {READ, READ, YES, YES},
+        {WRITE, READ, YES, NO},
+        {READ, WRITE, YES, NO},
+        {WRITE, WRITE, YES, NO},
+        {WRITE, WRITE, NO, YES},
+        {READ, READ, NO, YES},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        RNFrameResources *pending = [RNFrameResources new], *next = [RNFrameResources new];
+        id resourceA = @(0x7100 + i);
+        id resourceB = cases[i].same ? resourceA : @(0x7200 + i);
+        [(cases[i].a & WRITE ? pending->writes : pending->reads) addObject:resourceA];
+        [(cases[i].b & WRITE ? next->writes : next->reads) addObject:resourceB];
+        rn_frame_enter(pending);
+        assert(rn_frame_available(next) == cases[i].expect);
+        rn_frame_leave(pending);
+    }
+
+    RNFrameResources *stagingProducer = [RNFrameResources new], *reader = [RNFrameResources new];
+    id staged = @(0x7300);
+    [stagingProducer->stagingUploads addObject:staged];
+    [reader->reads addObject:staged];
+    rn_frame_enter(stagingProducer);
+    assert(!rn_frame_available(reader));
+    rn_frame_leave(stagingProducer);
+    assert(rn_frame_available(reader));
+}
+
 static void test_sparse_draw_masks_and_nocopy(void) {
     RedNaviMTLCommandBuffer *cb = rn_test_command_buffer();
     RNRenderPass *pass = [RNRenderPass new];
@@ -2986,6 +3081,8 @@ int main(int argc, char **argv) {
         test_inline_descriptor_encoder();
         test_counter_op_import_segment();
         test_shared_event_listeners();
+        test_sync_dependency_contract();
+        test_frame_hazard_matrix();
         test_sparse_draw_masks_and_nocopy();
         test_input_attachment_index();
         assert(rn_air_mix_features(1234, 0) == 1234 && rn_air_mix_features(1234, RN_AIR_VK_ORDERED_COLOR) != 1234);   // old keys stay, ordered mode gets its own
