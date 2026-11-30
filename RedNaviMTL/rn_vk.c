@@ -1384,7 +1384,11 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
         probeOut->supports_dynamic_vstride = edsMaybe;
         probeOut->supports_occlusion_query = vk->occlusionQueryPrecise != 0;
         probeOut->supports_multi_viewport = (vk->multiViewport != 0 && edsMaybe) ? 1 : 0;
-        probeOut->supports_d24s8 = 1;
+        if (vk->GetPhysicalDeviceFormatProperties) {
+            VkFormatProperties d24p;
+            vk->GetPhysicalDeviceFormatProperties(vk->pd, VK_FORMAT_D24_UNORM_S8_UINT, &d24p);
+            probeOut->supports_d24s8 = (d24p.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+        } else probeOut->supports_d24s8 = 0;
         probeOut->supports_fp16 = vk->shaderFloat16 != 0;
         probeOut->supports_ordered_fetch = vk->orderedFetch && vk->fetchInputLimit ? 1 : 0;
         const int sg = (vk->subgroupSize >= 32 &&

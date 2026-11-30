@@ -1584,6 +1584,22 @@
       "classification_basis": "curated override"
     },
     {
+      "id": "host.rn_caps",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/rn_caps_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
       "id": "host.py.navi33_late_provider_static_test",
       "area": "kernel-bringup",
       "kinds": [

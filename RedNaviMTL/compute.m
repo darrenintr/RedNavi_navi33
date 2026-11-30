@@ -37,6 +37,7 @@
 #include <stdlib.h>
 #include <time.h>
 #include "rn_vk.h"
+#include "rn_caps.h"
 #include "rn_vt_bridge.h"
 #include "rn_hang.h"
 #include "rn_surface_rows.h"
@@ -515,32 +516,12 @@ static rn_vk *rn_vk_shared(void) {
     return vk;
 }
 
-typedef int (*rn_vk_probe_cap_fn)(const rn_vk_probe_info *);
-static int rn_probe_bc(const rn_vk_probe_info *p) { return p && p->supports_bc; }
-static int rn_probe_mirror_clamp(const rn_vk_probe_info *p) { return p && p->supports_mirror_clamp_to_edge; }
-static int rn_probe_sampler_reduction(const rn_vk_probe_info *p) { return p && p->supports_sampler_reduction_mode; }
-static int rn_probe_dynamic_vstride(const rn_vk_probe_info *p) { return p && p->supports_dynamic_vstride; }
-static int rn_probe_occlusion_query(const rn_vk_probe_info *p) { return p && p->supports_occlusion_query; }
-static int rn_probe_multi_viewport(const rn_vk_probe_info *p) { return p && p->supports_multi_viewport; }
-static int rn_probe_fp16(const rn_vk_probe_info *p) { return p && p->supports_fp16; }
-static int rn_probe_simd_group(const rn_vk_probe_info *p) { return p && p->supports_simd_group; }
-static int rn_probe_simd_reduction(const rn_vk_probe_info *p) { return p && p->supports_simd_reduction; }
-static int rn_probe_simd_shuffle(const rn_vk_probe_info *p) { return p && p->supports_simd_shuffle; }
 
+// The probe facts are owned by the capability registry (rn_caps): one immutable
+// snapshot per process, one instance-only probe, zero VkDevices. This delegate
+// keeps the pre-registry call sites bit-identical while they migrate.
 static const rn_vk_probe_info *rn_vk_probe_shared(void) {
-    static rn_vk_probe_info info;
-    static BOOL valid = NO;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        char err[200] = "";
-        if (rn_vk_probe(NULL, &info, err, sizeof(err)) == 0) {
-            valid = YES;
-            rn_log("RADV probed: %s", info.device_name);
-        } else {
-            rn_log("RADV probe not available: %s", err);
-        }
-    });
-    return valid ? &info : NULL;
+    return rn_caps_probe();
 }
 
 // YES when this process is let in and RADV probes cleanly. Full VkDevice creation
@@ -10473,21 +10454,23 @@ void rn_compute_install(Class k, Class sup) {
             }), mc ? method_getTypeEncoding(mc) : "B16@0:8");
         }
         // Dynamic hardware-backed capability queries for WebGL 2 (ANGLE), WebGPU (Dawn), and Metal clients.
-        static const struct { const char *name; rn_vk_probe_cap_fn fn; } dynCaps[] = {
-            {"isBCTextureCompressionSupported", rn_probe_bc},
-            {"supportsMirrorClampToEdgeSamplerMode", rn_probe_mirror_clamp},
-            {"supportsSamplerReductionMode", rn_probe_sampler_reduction},
-            {"supportsDynamicAttributeStride", rn_probe_dynamic_vstride},
-            {"supportsCountingOcclusionQuery", rn_probe_occlusion_query},
-            {"supportsViewportAndScissorArray", rn_probe_multi_viewport},
+        // The answers live in the capability registry (rn_caps), probed once per
+        // process; the selectors here are thin readers of the snapshot.
+        static const char *const dynCaps[] = {
+            "isBCTextureCompressionSupported",
+            "supportsMirrorClampToEdgeSamplerMode",
+            "supportsSamplerReductionMode",
+            "supportsDynamicAttributeStride",
+            "supportsCountingOcclusionQuery",
+            "supportsViewportAndScissorArray",
         };
         for (unsigned i = 0; i < sizeof(dynCaps) / sizeof(dynCaps[0]); i++) {
-            SEL sc = sel_registerName(dynCaps[i].name);
+            SEL sc = sel_registerName(dynCaps[i]);
             Method mc = class_getInstanceMethod(sup, sc);
             imp_bool oc = mc ? (imp_bool)method_getImplementation(mc) : NULL;
-            rn_vk_probe_cap_fn fn = dynCaps[i].fn;
+            const char *capName = dynCaps[i];
             class_addMethod(k, sc, imp_implementationWithBlock(^BOOL(id self) {
-                return rn_gate() ? (fn(rn_vk_probe_shared()) != 0) : (oc ? oc(self, sc) : NO);
+                return rn_gate() ? (rn_caps_answer(capName, NULL) != 0) : (oc ? oc(self, sc) : NO);
             }), mc ? method_getTypeEncoding(mc) : "B16@0:8");
         }
         // Depth24Unorm_Stencil8: native D24S8 when RADV supports it, otherwise transparent D32S8 fallback.
@@ -10496,7 +10479,7 @@ void rn_compute_install(Class k, Class sup) {
             Method md24 = class_getInstanceMethod(sup, sd24);
             imp_bool od24 = md24 ? (imp_bool)method_getImplementation(md24) : NULL;
             class_addMethod(k, sd24, imp_implementationWithBlock(^BOOL(id self) {
-                return rn_gate() ? (rn_vk_probe_shared() != NULL) : (od24 ? od24(self, sd24) : NO);
+                return rn_gate() ? (rn_caps_answer("isDepth24Stencil8PixelFormatSupported", NULL) != 0) : (od24 ? od24(self, sd24) : NO);
             }), md24 ? method_getTypeEncoding(md24) : "B16@0:8");
         }
         // SIMD-group operations & native FP16 (opt-in killswitches so QuartzCore never asks for untranslatable AIR).
@@ -10509,20 +10492,20 @@ void rn_compute_install(Class k, Class sup) {
                 const char *f = getenv("RN_MTL_NATIVE_FP16");
                 fp16Allowed = f && strcmp(f, "1") == 0;
             });
-            static const struct { const char *name; rn_vk_probe_cap_fn fn; BOOL *gate; } optCaps[] = {
-                {"supportsSIMDGroup", rn_probe_simd_group, &simdAllowed},
-                {"supportsSIMDReduction", rn_probe_simd_reduction, &simdAllowed},
-                {"supportsSIMDShuffleAndFill", rn_probe_simd_shuffle, &simdAllowed},
-                {"supportsNativeHardwareFP16", rn_probe_fp16, &fp16Allowed},
+            static const struct { const char *name; const char *fact; BOOL *gate; } optCaps[] = {
+                {"supportsSIMDGroup", "hwSIMDGroup", &simdAllowed},
+                {"supportsSIMDReduction", "hwSIMDReduction", &simdAllowed},
+                {"supportsSIMDShuffleAndFill", "hwSIMDShuffleAndFill", &simdAllowed},
+                {"supportsNativeHardwareFP16", "hwNativeFP16", &fp16Allowed},
             };
             for (unsigned i = 0; i < sizeof(optCaps) / sizeof(optCaps[0]); i++) {
                 SEL sc = sel_registerName(optCaps[i].name);
                 Method mc = class_getInstanceMethod(sup, sc);
                 imp_bool oc = mc ? (imp_bool)method_getImplementation(mc) : NULL;
-                rn_vk_probe_cap_fn fn = optCaps[i].fn;
+                const char *fact = optCaps[i].fact;
                 BOOL *gate = optCaps[i].gate;
                 class_addMethod(k, sc, imp_implementationWithBlock(^BOOL(id self) {
-                    return rn_gate() ? (*gate && fn(rn_vk_probe_shared()) != 0) : (oc ? oc(self, sc) : NO);
+                    return rn_gate() ? (*gate && rn_caps_answer(fact, NULL) != 0) : (oc ? oc(self, sc) : NO);
                 }), mc ? method_getTypeEncoding(mc) : "B16@0:8");
             }
         }
