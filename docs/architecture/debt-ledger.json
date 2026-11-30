@@ -1,5 +1,5 @@
 {
-  "baseline": "bb66e41e42bcfd17f3bafa83b12e5e6a92fc82d2",
+  "baseline": "f51aaaff8eba7295a350ab9bc5b9f35ed8081315",
   "findings": [
     {
       "id": "ADA-001",
@@ -1068,6 +1068,43 @@
       ],
       "disposition": "retain",
       "removal_gate": "Verify default denial and positive authorized operation. Tighten only after non-admin supported workloads have a defined admission route"
+    },
+    {
+      "id": "ADA-059",
+      "path": "RedNaviMTL/rn_vk.c",
+      "line": 23,
+      "symbol": "#include <mach/mach_time.h>",
+      "trigger": "Linux M6 sanitizer job includes rn_vk.c from its mock pipeline harness",
+      "contract": "A target declared portable has an unconditional macOS host dependency",
+      "category": "correctness",
+      "severity": "P1",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#22",
+      "dependencies": [
+        "#9"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Run the pipeline and descriptor-pool sanitizer harnesses on a clean Linux runner with supported dependencies"
+    },
+    {
+      "id": "ADA-060",
+      "path": ".github/workflows/navi33-m6-integration.yml",
+      "line": 29,
+      "symbol": "ref: 29f979ee5aa58b7b005f805ea8df7a855c39ff37",
+      "trigger": "macOS M6 compile uses Vulkan-Headers v1.3.296",
+      "contract": "The pinned build input lacks VP9 decode and shader FMA declarations used by the Metal bundle",
+      "category": "policy/security",
+      "severity": "P1",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#22",
+      "dependencies": [
+        "#9",
+        "#19"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Pin a compatible Vulkan header set and prove the clean macOS bundle builds with expected optional capability results"
     }
   ],
   "scope_files": 257,

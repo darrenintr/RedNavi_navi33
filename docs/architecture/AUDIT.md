@@ -4,7 +4,7 @@ This is the baseline inventory for [#7](https://github.com/darrenintr/RedNavi_na
 
 ## Coverage and coupling
 
-The scan covers 257 tracked files across driver, bridge, compatibility, scripts and the root build configuration, with a separate comparison of the Mesa patch. It includes 58 findings: 16 correctness, 9 capability, 18 policy/security, 4 diagnostics, 2 hardware errata and 9 historical workarounds. Source counts include comments and declarations, and include counts measure directly written directives without preprocessing.
+The scan covers 257 tracked files across driver, bridge, compatibility, scripts and the root build configuration, with separate checks of the Mesa patch and Metal integration workflow. It includes 60 findings: 17 correctness, 9 capability, 19 policy/security, 4 diagnostics, 2 hardware errata and 9 historical workarounds. Source counts include comments and declarations, and include counts measure directly written directives without preprocessing.
 
 | Source | Lines | Include/import directives |
 | --- | ---: | ---: |
