@@ -2845,6 +2845,24 @@ static const char *rn_selector_types(SEL sel) {
     }
     return NULL;
 }
+// Private SPI selectors observed in production (the desktop compositor of the
+// bench machine, 2026-11) whose zero/no-op stub is the truthful answer, audited
+// one by one (ADA-026):
+// - protectionOptions / setProtectionOptions: memory protection is not implemented,
+//   so zero IS the truthful value of the getter, and the setter has nothing to apply.
+// - setOverrideTriple: the plug-in does not cross-compile AIR for another triple.
+// - setSubmissionQueue: / setCompletionQueue: / setGPUPriority: queue-lifetime and
+//   priority hints; ignoring them costs scheduling quality, never correctness.
+// - setResponsibleProcess: ownership bookkeeping for the capture tools.
+// Every one of them is either a void setter (no success encoding exists, a no-op is
+// the honest answer) or a getter whose zero is the fact. A selector NOT in this
+// table still gets the generic zero stub — the alternative is an unrecognized-
+// selector throw, which kills the compositor — but it is logged audited=0 and the
+// conformance lanes treat unaudited stubs as deviations to review (ADA-026).
+static const char *const rn_audited_stubs[] = {
+    "protectionOptions", "setProtectionOptions:", "setOverrideTriple:",
+    "setSubmissionQueue:", "setGPUPriority:", "setCompletionQueue:", "setResponsibleProcess:",
+};
 static BOOL rn_resolve_default(id self, SEL _cmd, SEL sel) {
     // -originalObject belongs to Metal's tool and capture wrappers (as for the device in plugin.m): AppleMetalOpenGLRenderer asks respondsToSelector: and then talks to the answer, so
     // a stub answering nil sent its texture bindings to nil.
@@ -2855,7 +2873,12 @@ static BOOL rn_resolve_default(id self, SEL _cmd, SEL sel) {
     while (*r == 'r' || *r == 'n' || *r == 'N' || *r == 'o' || *r == 'O' || *r == 'R' || *r == 'V') r++;
     IMP imp = (r[0] == 'f') ? (IMP)rn_stub_float : (r[0] == 'd') ? (IMP)rn_stub_double : (IMP)rn_stub_int;
     class_addMethod((Class)self, sel, imp, types ? types : "Q16@0:8");
-    rn_log("no implementation of -[%s %s]: answering zero%s",class_getName((Class)self), sel_getName(sel), types ? "" : " (no protocol declares it)");
+    const char *nm = sel_getName(sel);
+    int audited = 0;
+    for (unsigned i = 0; i < sizeof(rn_audited_stubs) / sizeof(rn_audited_stubs[0]); i++)
+        if (!strcmp(nm, rn_audited_stubs[i])) { audited = 1; break; }
+    rn_log("rn_stub class=%s selector=%s audited=%d: no implementation, answering zero%s",
+        class_getName((Class)self), nm, audited, types ? "" : " (no protocol declares it)");
     return YES;
 }
 static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c), @selector(resolveInstanceMethod:), (IMP)rn_resolve_default, "c@::"); }

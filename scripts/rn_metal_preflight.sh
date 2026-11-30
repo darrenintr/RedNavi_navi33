@@ -96,6 +96,18 @@ else
 fi
 /usr/sbin/ioreg -rn RedNaviProbe -d1 -l -w0 | /usr/bin/grep '"navi33-vm"' >"$LOGS/vm-after.txt" || true
 
+# ADA-026: every zero-stubbed selector outside the audited table is a deviation
+# to review, because a silent zero can read as success. Audited stubs (void
+# setters, or getters whose zero is the fact) are informational.
+unaudited=$(/usr/bin/grep -h 'rn_stub ' "$LOGS"/*.log 2>/dev/null | /usr/bin/grep 'audited=0' | /usr/bin/sed -E 's/.*(rn_stub class=[^ ]+ selector=[^ ]+).*/\1/' | sort -u)
+if [ -n "$unaudited" ]; then
+    echo "FAIL unaudited zero-stub selectors (ADA-026):"
+    echo "$unaudited"
+    status=1
+fi
+audited_count=$(/usr/bin/grep -h 'rn_stub ' "$LOGS"/*.log 2>/dev/null | /usr/bin/grep -c 'audited=1' || true)
+[ "$audited_count" -gt 0 ] && echo "note: $audited_count audited zero-stub answers (see ADA-026 table in compute.m)"
+
 if [ "$status" = 0 ] && [ -n "$boot" ]; then
     # start-direct checks this manifest against the installed bundle before restarting WindowServer.
     if [ "$production_manifest" = "$(/bin/sh "$TRIAL_SCRIPT" metal-manifest "$PRODUCTION")" ] &&
