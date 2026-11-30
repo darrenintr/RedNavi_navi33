@@ -78,6 +78,27 @@ int main(void) {
     assert(strstr(buf, "provenance=probe") || !p);
     free(buf);
 
+    // The migrated static tables answer exactly what compute.m answered before
+    // slice 2 (spot checks across provenance classes).
+    assert(rn_caps_answer("isHeadless", &prov) == 0 && prov == RN_CAPS_STATIC_VERIFIED);
+    assert(rn_caps_answer("supportsInt64", &prov) == 1 && prov == RN_CAPS_STATIC_VERIFIED);
+    assert(rn_caps_answer("supportsRaytracing", &prov) == 0 && prov == RN_CAPS_REFUSAL);
+    assert(rn_caps_answer("supportsMemorylessRenderTargets", &prov) == 0 && prov == RN_CAPS_REFUSAL);
+    assert(rn_caps_answer("supports32BitFloatFiltering", &prov) == 1 && prov == RN_CAPS_STATIC);
+    assert(rn_caps_answer("supportsTextureSwizzle", &prov) == 1 && prov == RN_CAPS_STATIC_VERIFIED);
+
+    // Numeric limits: exact values of the pre-migration table.
+    assert(rn_caps_limit("maxTextureWidth2D", &prov) == 16384 && prov == RN_CAPS_STATIC);
+    assert(rn_caps_limit("maxComputeThreadgroupMemory", &prov) == 32768);
+    assert(rn_caps_limit("maxBufferLength", &prov) == 2147483648.0);
+    assert(rn_caps_limit("maxFragmentTextures", &prov) == RN_MTL_MAX_TEXTURES);
+    assert(rn_caps_limit("maxTileBuffers", &prov) == 0);
+    assert(rn_caps_limit("minConstantBufferAlignmentBytes", &prov) == 32);
+    // Limit names are not capabilities and vice versa; unknown limits refuse.
+    assert(rn_caps_answer("maxTextureWidth2D", &prov) == 0 && prov == RN_CAPS_REFUSAL);
+    assert(rn_caps_limit("supportsInt64", &prov) == 0 && prov == RN_CAPS_REFUSAL);
+    assert(rn_caps_limit("maxNoSuchLimit", &prov) == 0 && prov == RN_CAPS_REFUSAL);
+
     printf("rn_caps registry invariants: PASS (probe %s, %u entries)\n",
         p ? "valid" : "unavailable", a->count);
     return 0;

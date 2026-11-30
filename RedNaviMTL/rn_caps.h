@@ -30,16 +30,24 @@ typedef enum rn_caps_provenance {
 } rn_caps_provenance;
 
 typedef struct rn_caps_entry {
-    const char *name;             // capability name, after the Metal selector
-    int answer;                   // what the device answers
+    const char *name;             // capability or limit name, after the Metal selector
+    int answer;                   // what the device answers (capabilities)
+    double value;                 // what the device answers (limits)
+    int is_limit;                 // the entry is a numeric limit, not a capability
     rn_caps_provenance prov;
 } rn_caps_entry;
+
+// The plug-in binding-model constant: the most textures of one kind a pipeline
+// binds. Contract choice of the binding model, not a hardware count.
+#ifndef RN_MTL_MAX_TEXTURES
+#define RN_MTL_MAX_TEXTURES 64
+#endif
 
 typedef struct rn_caps {
     rn_vk_probe_info probe;       // owned copy of the instance-only probe
     int probe_valid;              // the probe answered cleanly
     int d24s8_native;             // hardware exposes VK_FORMAT_D24_UNORM_S8_UINT (emulated otherwise)
-    rn_caps_entry entries[24];
+    rn_caps_entry entries[112];
     unsigned count;
 } rn_caps;
 
@@ -54,6 +62,10 @@ const rn_vk_probe_info *rn_caps_probe(void);
 // One capability answer by name: 1/0 and the provenance through prov when given.
 // Unknown names answer 0 with RN_CAPS_REFUSAL.
 int rn_caps_answer(const char *name, rn_caps_provenance *prov);
+
+// One numeric limit by name: the value and the provenance through prov when
+// given. Unknown names answer 0 with RN_CAPS_REFUSAL.
+double rn_caps_limit(const char *name, rn_caps_provenance *prov);
 
 // Machine-readable dump for audits: one line per entry,
 // "rn_caps name=<name> answer=<0|1> provenance=<class>". RN_CAPS_DUMP=1 at

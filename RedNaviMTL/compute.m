@@ -10422,29 +10422,60 @@ void rn_compute_install(Class k, Class sup) {
             if (!said++) rn_log("supportsFeatureSet: %ld -> %d", (long)set, yes);
             return yes;
         }), mfs ? method_getTypeEncoding(mfs) : "B24@0:8Q16");
-        static const struct { const char *name; BOOL value; } caps[] = {
-            {"supportsBufferlessClientStorageTexture", YES}, {"isHeadless", NO},   /* WindowServer composes the display with Metal only if some device is not headless (WSSystemCanCompositeWithMetal asks isHeadless of every device); this one drives a display */ {"supportsExtendedXR10Formats", NO}, {"supportsMemorylessRenderTargets", NO},
-            {"supportsRasterOrderGroups", NO}, {"supportsTileShaders", NO},
-            {"supportsUnalignedVertexFetch", YES},   /* Vulkan has no stride or offset alignment rule of 4 bytes for vertex buffers (RADV fetches 1-byte strides); with NO the OpenGL renderer repacks the attributes per vertex and splits instanced draws into one draw per instance with instance_id 0 (Kitty's cells, 2026-11-21) */
-            {"supportsYCBCRFormats12", NO}, {"supportsYCBCRPackedFormats12", NO}, {"supportsExpectedWakeupBeforeCommitDeadline", NO},
-            // what a real device answers and RADV on Navi 32/33 can do too (tools/mtl_limits.m lists them): QuartzCore chooses data formats and shader variants from these
-            {"supports32BitFloatFiltering", YES}, {"supportsFloat16InfNanFiltering", YES}, {"supportsTextureSwizzle", YES}, {"supportsQueryTextureLOD", YES}, {"supportsInt64", YES},
-            {"supportsBaseVertexInstanceDrawing", YES}, {"supportsFragmentBufferWrites", YES}, {"supportsRenderTextureWrites", YES}, {"supportsExtendedVertexFormats", YES},
-            {"supportsInvariantVertexPosition", YES}, {"supportsNonUniformThreadgroupSize", YES}, {"supportsShaderMinLODClamp", YES},
-            {"supportsSamplerCompareFunction", YES}, {"supportsBlackOrWhiteSamplerBorderColors", YES}, {"supportsFastMathInfNaNPropagation", YES},
-            {"supportsFixedLinePointFillDepthGradient", YES}, {"supportsRelaxedTextureViewRequirements", YES}, {"supportsTextureOutOfBoundsReads", YES}, {"supportsLinearTextureFromSharedBuffer", YES},
-            {"supportsPullModelInterpolation", NO}, {"supportsSharedTextureHandles", NO},
-            {"supportsBGR10A2", YES}, {"supportsIndirectDrawAndDispatch", YES},
-            {"supportsRaytracing", NO}, {"supportsRaytracingFromRender", NO}, {"supportsFunctionPointers", NO}, {"supportsFunctionPointersFromRender", NO},
-            {"supportsDynamicLibraries", NO}, {"supportsPrimitiveMotionBlur", NO}, {"supportsShaderBarycentricCoordinates", NO}, {"supportsWritableArrayOfTextures", NO}};
+        // The answers live in the capability registry (rn_caps) with their provenance;
+        // this is the selector list of the table the registry replaced (slice 2).
+        // The comments that justified single answers moved into the matrix:
+        // docs/architecture/CAPABILITY_MATRIX.md keeps them row by row.
+        static const char *const caps[] = {
+            "supportsBufferlessClientStorageTexture",
+            "isHeadless",
+            "supportsExtendedXR10Formats",
+            "supportsMemorylessRenderTargets",
+            "supportsRasterOrderGroups",
+            "supportsTileShaders",
+            "supportsUnalignedVertexFetch",
+            "supportsYCBCRFormats12",
+            "supportsYCBCRPackedFormats12",
+            "supportsExpectedWakeupBeforeCommitDeadline",
+            "supports32BitFloatFiltering",
+            "supportsFloat16InfNanFiltering",
+            "supportsTextureSwizzle",
+            "supportsQueryTextureLOD",
+            "supportsInt64",
+            "supportsBaseVertexInstanceDrawing",
+            "supportsFragmentBufferWrites",
+            "supportsRenderTextureWrites",
+            "supportsExtendedVertexFormats",
+            "supportsInvariantVertexPosition",
+            "supportsNonUniformThreadgroupSize",
+            "supportsShaderMinLODClamp",
+            "supportsSamplerCompareFunction",
+            "supportsBlackOrWhiteSamplerBorderColors",
+            "supportsFastMathInfNaNPropagation",
+            "supportsFixedLinePointFillDepthGradient",
+            "supportsRelaxedTextureViewRequirements",
+            "supportsTextureOutOfBoundsReads",
+            "supportsLinearTextureFromSharedBuffer",
+            "supportsPullModelInterpolation",
+            "supportsSharedTextureHandles",
+            "supportsBGR10A2",
+            "supportsIndirectDrawAndDispatch",
+            "supportsRaytracing",
+            "supportsRaytracingFromRender",
+            "supportsFunctionPointers",
+            "supportsFunctionPointersFromRender",
+            "supportsDynamicLibraries",
+            "supportsPrimitiveMotionBlur",
+            "supportsShaderBarycentricCoordinates",
+            "supportsWritableArrayOfTextures"};
         typedef BOOL (*imp_bool)(id, SEL);
         static int caps_said[sizeof(caps) / sizeof(caps[0])];
         for (unsigned i = 0; i < sizeof(caps) / sizeof(caps[0]); i++) {
-            SEL sc = sel_registerName(caps[i].name);
+            SEL sc = sel_registerName(caps[i]);
             Method mc = class_getInstanceMethod(sup, sc);
             imp_bool oc = mc ? (imp_bool)method_getImplementation(mc) : NULL;
-            const BOOL v = caps[i].value;
-            const char *nm = caps[i].name;
+            const char *nm = caps[i];
+            const BOOL v = rn_caps_answer(nm, NULL) != 0;
             const unsigned index = i;
             class_addMethod(k, sc, imp_implementationWithBlock(^BOOL(id self) {
                 if (!rn_gate()) return oc ? oc(self, sc) : NO;
@@ -10595,26 +10626,63 @@ void rn_compute_install(Class k, Class sup) {
     // the maximum allowed size of 0" inside QuartzCore's context setup). The values are fixed, not read from the card: what is known of a macOS AMD device and of RADV on the 7800 XT (texture sizes and binding counts, alignments of its memory);
     // they are not checked on any other card (RADV's own limits on a Navi 33 are to be compared, docs/NAVI33_LADDER.md). The type of each answer is the type the base class method returns.
     {
-        static const struct { const char *name; double value; } limits[] = {
-            {"maxTextureWidth1D", 16384}, {"maxTextureWidth2D", 16384}, {"maxTextureHeight2D", 16384}, {"maxTextureWidth3D", 2048}, {"maxTextureHeight3D", 2048}, {"maxTextureDepth3D", 2048},
-            {"maxTextureDimensionCube", 16384}, {"maxTextureLayers", 2048}, {"maxColorAttachments", 8}, {"maxVertexBuffers", 31}, {"maxFragmentBuffers", 31},
-            {"maxComputeBuffers", 31}, {"maxTileBuffers", 0}, {"maxFragmentTextures", RN_MTL_MAX_TEXTURES}, {"maxComputeTextures", RN_MTL_MAX_TEXTURES}, {"maxTileTextures", 0}, {"maxFragmentSamplers", 16},
-            {"maxComputeSamplers", 16}, {"maxTileSamplers", 0}, {"maxVertexAttributes", 31}, {"maxComputeAttributes", 31}, {"maxInterpolants", 32}, {"maxInterpolatedComponents", 124},
-            {"maxTotalComputeThreadsPerThreadgroup", 1024}, {"maxComputeThreadgroupMemory", 32768}, {"maxConstantBufferArguments", 31}, {"maxFunctionConstantIndices", 65536},
-            {"maxLineWidth", 1}, {"maxPointSize", 511}, {"maxBufferLength", 2147483648.0}, {"maxFramebufferStorageBits", 256}, {"maxVertexInlineDataSize", 4096}, {"maxFragmentInlineDataSize", 4096},
-            {"maxComputeInlineDataSize", 4096}, {"maxTileInlineDataSize", 0}, {"maxCustomSamplePositions", 0}, {"maxTessellationFactor", 0},
-            {"linearTextureAlignmentBytes", 256}, {"deviceLinearTextureAlignmentBytes", 256}, {"deviceLinearReadOnlyTextureAlignmentBytes", 256}, {"linearTextureArrayAlignmentBytes", 0},
-            {"linearTextureArrayAlignmentSlice", 0}, {"iosurfaceTextureAlignmentBytes", 16}, {"iosurfaceReadOnlyTextureAlignmentBytes", 16},
-            // the same ones on a real device (tools/mtl_limits.m): QuartzCore lays its vertex/constant arena out with the constant buffer alignment
-            {"minConstantBufferAlignmentBytes", 32}, {"minBufferNoCopyAlignmentBytes", 4096}, {"maxComputeThreadgroupMemoryAlignmentBytes", 16}};
+        // Numeric limits: same migration, values unchanged (slice 2).
+        static const char *const limits[] = {
+            "maxTextureWidth1D",
+            "maxTextureWidth2D",
+            "maxTextureHeight2D",
+            "maxTextureWidth3D",
+            "maxTextureHeight3D",
+            "maxTextureDepth3D",
+            "maxTextureDimensionCube",
+            "maxTextureLayers",
+            "maxColorAttachments",
+            "maxVertexBuffers",
+            "maxFragmentBuffers",
+            "maxComputeBuffers",
+            "maxTileBuffers",
+            "maxFragmentTextures",
+            "maxComputeTextures",
+            "maxTileTextures",
+            "maxFragmentSamplers",
+            "maxComputeSamplers",
+            "maxTileSamplers",
+            "maxVertexAttributes",
+            "maxComputeAttributes",
+            "maxInterpolants",
+            "maxInterpolatedComponents",
+            "maxTotalComputeThreadsPerThreadgroup",
+            "maxComputeThreadgroupMemory",
+            "maxConstantBufferArguments",
+            "maxFunctionConstantIndices",
+            "maxLineWidth",
+            "maxPointSize",
+            "maxBufferLength",
+            "maxFramebufferStorageBits",
+            "maxVertexInlineDataSize",
+            "maxFragmentInlineDataSize",
+            "maxComputeInlineDataSize",
+            "maxTileInlineDataSize",
+            "maxCustomSamplePositions",
+            "maxTessellationFactor",
+            "linearTextureAlignmentBytes",
+            "deviceLinearTextureAlignmentBytes",
+            "deviceLinearReadOnlyTextureAlignmentBytes",
+            "linearTextureArrayAlignmentBytes",
+            "linearTextureArrayAlignmentSlice",
+            "iosurfaceTextureAlignmentBytes",
+            "iosurfaceReadOnlyTextureAlignmentBytes",
+            "minConstantBufferAlignmentBytes",
+            "minBufferNoCopyAlignmentBytes",
+            "maxComputeThreadgroupMemoryAlignmentBytes"};
         for (unsigned i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) {
-            SEL sl = sel_registerName(limits[i].name);
+            SEL sl = sel_registerName(limits[i]);
             Method ml = class_getInstanceMethod(sup, sl);
             if (!ml) continue;
             char rt[8]; method_getReturnType(ml, rt, sizeof(rt));
             typedef uintptr_t (*imp_u)(id, SEL);
             imp_u ol = (imp_u)method_getImplementation(ml);
-            const double v = limits[i].value;
+            const double v = rn_caps_limit(limits[i], NULL);
             const char *enc = method_getTypeEncoding(ml);
             switch (rt[0]) {
             case 'Q': case 'q': case 'L': case 'l':
@@ -10625,7 +10693,7 @@ void rn_compute_install(Class k, Class sup) {
                 class_addMethod(k, sl, imp_implementationWithBlock(^float(id self) { return (float)v; }), enc); break;
             case 'd':
                 class_addMethod(k, sl, imp_implementationWithBlock(^double(id self) { return v; }), enc); break;
-            default: rn_log("limit %s: return type %c not handled", limits[i].name, rt[0]); break;
+            default: rn_log("limit %s: return type %c not handled", limits[i], rt[0]); break;
             }
         }
         SEL shb = sel_registerName("heapBufferSizeAndAlignWithLength:options:");
