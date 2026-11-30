@@ -3304,6 +3304,34 @@ static int shared_publish_failure_main(const char *dir) {
     }
 }
 
+static int texture_dependency_main(const char *dir) {
+    @autoreleasepool {
+        if (!rn_test_swiftshader_dir(dir) || !rn_async_frames_enabled()) return 2;
+        RedNaviMTLTexture *texture = [[RedNaviMTLTexture alloc] initWithDevice:nil descriptor:rn_test_texture_array_descriptor()];
+        RedNaviMTLCommandQueue *producer = [[RedNaviMTLCommandQueue alloc] initWithDevice:nil];
+        RedNaviMTLCommandQueue *consumer = [[RedNaviMTLCommandQueue alloc] initWithDevice:nil];
+        RedNaviMTLSharedEvent *event = [[RedNaviMTLSharedEvent alloc] initLocalWithDevice:nil];
+        RedNaviMTLBuffer *upload = [[RedNaviMTLBuffer alloc] initWithDevice:nil length:RNTestTextureUploadBytes
+            options:MTLResourceStorageModeShared];
+        RedNaviMTLBuffer *download = [[RedNaviMTLBuffer alloc] initWithDevice:nil length:RNTestTextureDownloadBytes
+            options:MTLResourceStorageModeShared];
+        int result = rn_test_texture_dependency((id)producer, (id)consumer, (id)event, (id)texture, (id)upload, (id)download,
+            ^BOOL(id<MTLCommandBuffer> command) {
+                RedNaviMTLCommandBuffer *cb = (id)command;
+                RNFrameResources *frame = rn_frame_resources(cb->records);
+                return frame && rn_gpu_dependency_frame(frame, cb);
+            });
+        if (result) return result;
+        RNFrameResources *frame = [RNFrameResources new];
+        if (!rn_reserve_texture(frame, texture, NO) || !rn_gpu_dependency_resources(frame) ||
+            !rn_vk_image_ensure_staging(rn_vk_shared(), texture->img) || rn_gpu_dependency_resources(frame)) {
+            fprintf(stderr, "texture-dependency: an array with a host mirror must use the host wait\n");
+            return 1;
+        }
+        return 0;
+    }
+}
+
 int main(int argc, char **argv, char **envp) {
     if (argc == 3 && !strcmp(argv[1], "--signal-shared-event")) return signal_shared_event_from_child(argv[2]);
     if (argc >= 2 && !strcmp(argv[1], "--hazard-graph")) {
@@ -3314,6 +3342,11 @@ int main(int argc, char **argv, char **envp) {
     if (argc >= 2 && !strcmp(argv[1], "--shared-publish-failure")) {
         if (argc == 3) return shared_publish_failure_main(argv[2]);
         fprintf(stderr, "usage: %s --shared-publish-failure DIR\n", argv[0]);
+        return 2;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "--texture-dependency")) {
+        if (argc == 3) return texture_dependency_main(argv[2]);
+        fprintf(stderr, "usage: %s --texture-dependency DIR\n", argv[0]);
         return 2;
     }
     if (argc == 3 && !strcmp(argv[1], "--read-library")) return read_library(argv[2]);

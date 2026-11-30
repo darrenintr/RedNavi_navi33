@@ -1812,6 +1812,13 @@ int main(int argc, char **argv) {
             if (getenv("RN_ATTACHMENTS_TEST")) return attachmentTest(r);
             if (getenv("RN_FENCE_TEST")) return fenceTest(r);
             if (getenv("RN_GPU_SYNC_TEST")) return gpuSyncTest(r);
+            if (getenv("RN_TEXTURE_DEPENDENCY_TEST")) {
+                id<MTLDevice> device = r;
+                return rn_test_texture_dependency([device newCommandQueue], [device newCommandQueue], [device newEvent],
+                    [device newTextureWithDescriptor:rn_test_texture_array_descriptor()],
+                    [device newBufferWithLength:RNTestTextureUploadBytes options:MTLResourceStorageModeShared],
+                    [device newBufferWithLength:RNTestTextureDownloadBytes options:MTLResourceStorageModeShared], nil);
+            }
             if (argc == 4 && !strcmp(argv[2], "--shared-buffer-peer")) return sharedBufferHandoff(r, nil, path, @(argv[3]));
             if (getenv("RN_SHARED_BUFFER_HANDOFF_TEST")) return sharedBufferHandoff(r, @(argv[0]), path, nil);
             if (getenv("RN_HAZARD_GRAPH_TEST")) {

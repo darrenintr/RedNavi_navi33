@@ -113,3 +113,94 @@ static int rn_test_hazard_graph(id<MTLCommandQueue> (^makeQueue)(void),
     printf("hazard-graph: %u rounds, seed %08x, exact transfers and guard bytes over three queues\n", rounds, seed);
     return 0;
 }
+
+enum { RNTestTexturePitch = 256, RNTestTextureSlot = 4 * RNTestTexturePitch, RNTestTextureBlocks = 4,
+       RNTestTextureGuard = 16, RNTestTextureUploadBytes = RNTestTextureBlocks * RNTestTextureSlot,
+       RNTestTextureDownloadBytes = RNTestTextureUploadBytes + 2 * RNTestTextureGuard };
+
+static MTLTextureDescriptor *rn_test_texture_array_descriptor(void) {
+    MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        width:8 height:8 mipmapped:YES];
+    descriptor.textureType = MTLTextureType2DArray;
+    descriptor.arrayLength = 3;
+    descriptor.storageMode = MTLStorageModePrivate;
+    descriptor.usage = MTLTextureUsagePixelFormatView;
+    return descriptor;
+}
+
+static int rn_test_texture_dependency(id<MTLCommandQueue> producerQueue, id<MTLCommandQueue> consumerQueue,
+    id<MTLEvent> event, id<MTLTexture> array, id<MTLBuffer> upload, id<MTLBuffer> download,
+    BOOL (^eligible)(id<MTLCommandBuffer>)) {
+    enum { pitch = RNTestTexturePitch, slot = RNTestTextureSlot, blocks = RNTestTextureBlocks, guard = RNTestTextureGuard };
+    if (!producerQueue || !consumerQueue || !event || !array || !upload.contents || !download.contents ||
+        upload.length != blocks * slot || download.length != guard + blocks * slot + guard) return 1;
+    id<MTLTexture> middle = [array newTextureViewWithPixelFormat:array.pixelFormat textureType:MTLTextureType2DArray
+        levels:NSMakeRange(1, 2) slices:NSMakeRange(1, 2)];
+    id<MTLTexture> source = [middle newTextureViewWithPixelFormat:array.pixelFormat textureType:MTLTextureType2D
+        levels:NSMakeRange(1, 1) slices:NSMakeRange(1, 1)];
+    id<MTLTexture> dest = [array newTextureViewWithPixelFormat:array.pixelFormat textureType:MTLTextureType2D
+        levels:NSMakeRange(1, 1) slices:NSMakeRange(1, 1)];
+    if (!source || !dest) return 1;
+
+    const MTLOrigin zero = MTLOriginMake(0, 0, 0);
+    uint8_t *data = upload.contents;
+    memset(data, 0x7b, upload.length);
+    for (unsigned waitFirst = 0; waitFirst < 2; waitFirst++) @autoreleasepool {
+        uint8_t expected[guard + blocks * slot + guard];
+        memset(download.contents, 0xa5, download.length);
+        memset(expected, 0xa5, sizeof(expected));
+        id<MTLCommandBuffer> producer = [producerQueue commandBuffer];
+        id<MTLCommandBuffer> consumer = [consumerQueue commandBuffer];
+        id<MTLBlitCommandEncoder> writer = [producer blitCommandEncoder];
+        if (!writer) return 1;
+        for (unsigned i = 0; i < blocks; i++) {
+            NSUInteger level = 1 + i / 2, slice = 1 + i % 2, side = 8 >> level;
+            for (NSUInteger y = 0; y < side; y++) for (NSUInteger x = 0; x < 4 * side; x++)
+                data[i * slot + y * pitch + x] = (uint8_t)(13 + 17 * waitFirst + 40 * i + 4 * y + x);
+            [writer copyFromBuffer:upload sourceOffset:i * slot sourceBytesPerRow:pitch sourceBytesPerImage:slot
+                sourceSize:MTLSizeMake(side, side, 1) toTexture:array destinationSlice:slice destinationLevel:level destinationOrigin:zero];
+            for (NSUInteger y = 0; y < side; y++)
+                memcpy(expected + guard + i * slot + y * pitch, data + i * slot + y * pitch, 4 * side);
+        }
+        [writer endEncoding];
+        [producer encodeSignalEvent:event value:waitFirst + 1];
+        [consumer encodeWaitForEvent:event value:waitFirst + 1];
+        id<MTLBlitCommandEncoder> reader = [consumer blitCommandEncoder];
+        if (!reader) return 1;
+        [reader copyFromTexture:source sourceSlice:0 sourceLevel:0 sourceOrigin:zero sourceSize:MTLSizeMake(2, 2, 1)
+            toTexture:dest destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(1, 1, 0)];
+        for (unsigned y = 0; y < 2; y++)
+            memcpy(expected + guard + (y + 1) * pitch + 4, data + 3 * slot + y * pitch, 8);
+        for (unsigned i = 0; i < blocks; i++) {
+            NSUInteger level = 1 + i / 2, slice = 1 + i % 2, side = 8 >> level;
+            [reader copyFromTexture:array sourceSlice:slice sourceLevel:level sourceOrigin:zero sourceSize:MTLSizeMake(side, side, 1)
+                toBuffer:download destinationOffset:guard + i * slot destinationBytesPerRow:pitch destinationBytesPerImage:slot];
+        }
+        [reader endEncoding];
+        if (eligible && (!eligible(producer) || !eligible(consumer))) {
+            fprintf(stderr, "texture-dependency: the planner refused directly encodable array and view copies\n");
+            return 1;
+        }
+        if (waitFirst) [consumer commit];
+        [producer commit];
+        if (!waitFirst) {
+            [producer waitUntilScheduled];
+            [consumer commit];
+        }
+        [consumer waitUntilCompleted];
+        [producer waitUntilCompleted];
+        if (producer.status != MTLCommandBufferStatusCompleted || consumer.status != MTLCommandBufferStatusCompleted) {
+            fprintf(stderr, "texture-dependency: producer %s, consumer %s\n", producer.error.localizedDescription.UTF8String ?: "ok",
+                consumer.error.localizedDescription.UTF8String ?: "ok");
+            return 1;
+        }
+        const uint8_t *observed = download.contents;
+        for (unsigned i = 0; i < sizeof(expected); i++) {
+            if (observed[i] == expected[i]) continue;
+            fprintf(stderr, "texture-dependency: order %u byte %u got %02x, expected %02x\n", waitFirst, i, observed[i], expected[i]);
+            return 1;
+        }
+    }
+    puts("texture-dependency: both submission orders preserved array pixels, nested view offsets, row padding and buffer guards");
+    return 0;
+}

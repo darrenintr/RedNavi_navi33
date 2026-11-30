@@ -401,6 +401,9 @@
     "swvk.hazard-graph": {
       "status": "pass"
     },
+    "swvk.texture-dependency": {
+      "status": "pass"
+    },
     "swvk.shared-publish-failure": {
       "status": "pass"
     },
@@ -456,6 +459,9 @@
       "status": "pass"
     },
     "hw.offscreen.hazard-graph": {
+      "status": "pass"
+    },
+    "hw.offscreen.texture-dependency": {
       "status": "pass"
     },
     "hw.offscreen.shared-buffer-handoff": {

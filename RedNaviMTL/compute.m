@@ -5813,9 +5813,16 @@ static BOOL rn_gpu_dependency_buffer_blit(RNBlit *blit) {
     return blit->soff <= sourceLength && blit->size <= sourceLength - blit->soff && !rn_blit_is_overlapping(blit);
 }
 
-static BOOL rn_gpu_dependency_color_texture(RedNaviMTLTexture *texture) {
-    return !texture->parent && texture->ttype == MTLTextureType2D && texture->samples == 1 &&
-        !rn_pf_is_depth_stencil(texture->pf);
+static BOOL rn_gpu_dependency_color_subresource(RedNaviMTLTexture *texture) {
+    const MTLPixelFormat format = texture->pf;
+    if (rn_pf_is_depth_stencil(format)) return NO;
+    // The Vulkan validators below resolve a view's mip and layer against its
+    // backing image. Limit this path to 2D color data without reinterpretation.
+    for (RedNaviMTLTexture *view = texture; view; view = view->parent) {
+        if (view->pf != format || view->samples != 1 ||
+            (view->ttype != MTLTextureType2D && view->ttype != MTLTextureType2DArray)) return NO;
+    }
+    return YES;
 }
 
 static BOOL rn_gpu_dependency_buffer_texture_blit(RNBlit *blit) {
@@ -5823,7 +5830,7 @@ static BOOL rn_gpu_dependency_buffer_texture_blit(RNBlit *blit) {
     const BOOL upload = blit->kind == 0;
     RedNaviMTLTexture *texture = upload ? blit->dt : blit->st;
     // This path uses the color layout directly, without block or plane repacking.
-    if (!rn_gpu_dependency_color_texture(texture) || texture->blockDim != 1) return NO;
+    if (!rn_gpu_dependency_color_subresource(texture) || texture->blockDim != 1) return NO;
     const MTLOrigin origin = upload ? blit->dorg : blit->so;
     const MTLSize size = blit->sz;
     const NSUInteger level = upload ? blit->destLevel : blit->sourceLevel;
@@ -5840,7 +5847,7 @@ static BOOL rn_gpu_dependency_buffer_texture_blit(RNBlit *blit) {
 static BOOL rn_gpu_dependency_texture_copy(RNBlit *blit) {
     if (!rn_blit_can_run_on_gpu(blit) || !rn_texture_copy_fits_vk(blit)) return NO;
     RedNaviMTLTexture *src = blit->st, *dst = blit->dt;
-    if (!rn_gpu_dependency_color_texture(src) || !rn_gpu_dependency_color_texture(dst) || src->pf != dst->pf) return NO;
+    if (!rn_gpu_dependency_color_subresource(src) || !rn_gpu_dependency_color_subresource(dst) || src->pf != dst->pf) return NO;
     return rn_vk_image_copy_can_encode(src->img, (uint32_t)blit->sourceLevel, (uint32_t)blit->sourceSlice,
         (uint32_t)blit->so.x, (uint32_t)blit->so.y, (uint32_t)blit->so.z,
         dst->img, (uint32_t)blit->destLevel, (uint32_t)blit->destSlice,
@@ -5853,7 +5860,8 @@ static BOOL rn_gpu_dependency_frame_blit(RNBlit *blit) {
     case 0: case 1: return rn_gpu_dependency_buffer_texture_blit(blit);
     case 2: return rn_gpu_dependency_texture_copy(blit);
     case 5:
-        return rn_blit_can_run_on_gpu(blit) && rn_gpu_dependency_color_texture(blit->dt) &&
+        return rn_blit_can_run_on_gpu(blit) && !blit->dt->parent && blit->dt->ttype == MTLTextureType2D &&
+            rn_gpu_dependency_color_subresource(blit->dt) &&
             rn_vk_image_mipmaps_can_encode(blit->dt->img);
     default: return rn_gpu_dependency_buffer_blit(blit);
     }

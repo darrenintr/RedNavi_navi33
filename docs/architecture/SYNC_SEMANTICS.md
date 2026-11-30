@@ -41,6 +41,8 @@ Outside exact buffer copy/fill extents this remains object-granularity tracking.
 
 When a trailing signal of an already accepted producer matches a leading wait of a consumer, the consumer records the producer in `gpuPredecessors` instead of blocking the host. The consumer may overlap host-side recording only while the resource sets otherwise permit it. Its Vulkan batch begins with a broad memory barrier covering earlier writes and host writes. The matching signal is published only after the producer's retirement result is known.
 
+Device-local, single-sample 2D color arrays and same-format views can use this path for Vulkan-encodable blits. The backing image still owns the scheduling reservation. Vulkan validates and resolves each view's mip and slice. A host mirror disqualifies the GPU wait. The `texture-dependency` case checks a nested mip/slice view copied into a different view of the same array, both cross-queue submission orders, all four subresources, row padding and guard bytes. SwiftShader also checks admission before and after creating a host mirror.
+
 A producer failure is propagated through `gpuFailed`: a dependent frame cannot report successful dependency completion. Unconfirmed completion follows the quarantine path; the command and resources are retained rather than reclaimed while hardware ownership is unknown.
 
 The same-command-buffer optimization recognizes only the exact signal/wait/immediate buffer-consumer pattern in `rn_gpu_wait_pair`. It uses the single Vulkan queue order plus a broad barrier. It is not a general dependency graph.

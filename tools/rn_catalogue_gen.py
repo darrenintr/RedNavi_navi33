@@ -242,7 +242,7 @@ def preflight_cases():
         return cases
     area_map = [
         (r"^vulkan", "memory"), (r"^compute", "compute"), (r"^blit", "rendering"),
-        (r"^(events|gpu-fences|hazard-graph|shared-buffer-handoff)", "sync"), (r"^function-constants", "metal-api"),
+        (r"^(events|gpu-fences|hazard-graph|shared-buffer-handoff|texture-dependency)", "sync"), (r"^function-constants", "metal-api"),
         (r"^external-buffer", "memory"), (r"^texture|^cube", "rendering"),
         (r"^resource-heaps", "memory"), (r"^asset-reuse", "resource-lifetime"),
         (r"^client-texture", "resource-lifetime"), (r"^iosurface", "resource-lifetime"),
@@ -263,6 +263,9 @@ def preflight_cases():
         if name == "shared-buffer-handoff":
             kinds.extend(("negative", "concurrency"))
             oracle = "cpu-reference"
+        if name == "texture-dependency":
+            kinds.append("concurrency")
+            oracle = "pixel-exact"
         if "concurrent" in name:
             kinds.append("concurrency")
         if "damage" in name or "noreuse" in name or "audit" in name:
@@ -299,7 +302,7 @@ def software_vulkan_cases():
     if not os.path.exists(path):
         return cases
     area_map = [
-        (r"visibility", "memory"), (r"hazard-graph", "sync"), (r"shared-publish-failure", "resource-lifetime"),
+        (r"visibility", "memory"), (r"hazard-graph|texture-dependency", "sync"), (r"shared-publish-failure", "resource-lifetime"),
         (r"inline-execute", "air"), (r"^fetch", "rendering"),
         (r"air-fetch", "air"), (r"metal-fetch", "air"), (r"metal-msaa", "air"),
         (r"compute-grid", "air"), (r"depth-compare", "air"), (r"kernel-facts", "air"),
@@ -322,6 +325,8 @@ def software_vulkan_cases():
         kinds = ["positive"]
         if name == "hazard-graph":
             kinds.extend(("randomized", "concurrency"))
+        if name == "texture-dependency":
+            kinds.extend(("negative", "concurrency"))
         if name == "shared-publish-failure" or "unavailable" in name or "unreported" in line:
             kinds = ["negative"]
         cases.append({
