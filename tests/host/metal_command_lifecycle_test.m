@@ -1856,6 +1856,18 @@ static void test_buffer_range_hazards(void) {
     assert(!((RNBufferAccess *)invalid->bufferAccesses[0])->exact);
     rn_test_frame_pair_availability(write0, invalid, NO);
 
+    // Distinct buffer objects can reuse the same range once their heap
+    // permits aliasing. Exact spans alone are insufficient across those roots.
+    RedNaviMTLHeap *heap = [RedNaviMTLHeap new];
+    sourceA->heapOwner = heap;
+    sourceB->heapOwner = heap;
+    RNFrameResources *heapFirst = rn_test_buffer_fill_frame(sourceA, 0, 128);
+    RNFrameResources *heapSecond = rn_test_buffer_copy_frame(sourceB, sink, 0, 0, 128);
+    rn_test_frame_pair_availability(heapFirst, heapSecond, YES);
+    rn_heap_mark_aliased(heap);
+    rn_test_frame_pair_availability(heapFirst, heapSecond, NO);
+    rn_test_frame_pair_availability(heapFirst, adjacentWrite, YES);
+
     // Overlapping copies within one command are still rejected by the scan;
     // a disjoint copy through one root carries separate exact extents.
     RNBlit *selfOverlap = [RNBlit new];

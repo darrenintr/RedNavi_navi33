@@ -54,14 +54,15 @@ The same-command-buffer optimization recognizes only the exact signal/wait/immed
 
 ## Barriers and workarounds that remain contractual
 
-The broad barriers below are deliberate until their hardware/driver cause is established. They must not be removed only because host tests pass:
+| Feature and boundary | Current barrier | Evidence and scope |
+| --- | --- | --- |
+| Buffer/image transfer and host import/export | Host or earlier device writes become visible to transfer reads. Transfer writes become visible to subsequent device access or host reads, depending on the destination. | Portable Vulkan ordering in `rn_vk.c`. Host visibility also requires successful retirement and any staged writeback. |
+| Device-local event or fence on the shared Vulkan queue | `rn_vk_render_batch_resource_barrier` covers prior device and host writes to subsequent device accesses and host reads. The synchronous fence-update path submits the same barrier separately when a batch cannot absorb it. | Seeded transfers exercise the same-queue Vulkan dependency paths on SwiftShader and RX 7600. They cover the current barrier, whose minimum required scope remains open. |
+| Framebuffer fetch | By-region color attachment and input attachment dependencies order reads and writes across draws. | Applicable when an input attachment participates in framebuffer fetch. The software-Vulkan lane includes exact per-pixel fetch checks. |
+| Draw input between draws of a pass | `RN_VK_DRAWSYNC` orders vertex input execution. | Source records a reproduction on RX 7800 XT with RADV. Root cause and wider ASIC scope remain open. |
+| Color writes before a blended draw | `RN_VK_BLENDSYNC` inserts a by-region color-output write-to-read/write barrier where an ordered-color or feedback barrier does not already cover it. | Source records rectangular corruption on RX 7600 with the Darwin RADV bridge, removed by this barrier. The root cause and applicability to other ASICs remain open. |
 
-- upload/host-write to transfer-read and transfer-write to shader/host visibility barriers in `rn_vk.c`;
-- the broad batch barrier used for accepted GPU dependency predecessors;
-- the standalone resource barrier used by the synchronous fence-update path;
-- the per-pass draw ordering barriers, including the blended-draw corruption workaround controlled by `RN_VK_BLENDSYNC` and the draw-input barrier controlled by `RN_VK_DRAWSYNC`. The rectangular corruption was observed with the Darwin RADV bridge; the root cause and ASIC scope are still unverified.
-
-No feature/ASIC-specific barrier table exists yet. The current rule is conservative and uniform. #12 must replace it only with evidence keyed to the actual feature and ASIC, never to a process name.
+The draw workarounds remain enabled under their existing runtime conditions while the ASIC scope is investigated.
 
 ## Known deviations retained for later slices
 
@@ -69,12 +70,16 @@ No feature/ASIC-specific barrier table exists yet. The current rule is conservat
 - Object-granularity hazards outside exact buffer copies/fills can serialize independent disjoint ranges. This is conservative but can create avoidable host waits.
 - Vulkan layout transitions are mostly collapsed through the driver's general layout strategy; queue-family ownership transfer is absent because there is one queue and no cross-process queue object.
 - Cancellation, device loss and quarantine are distinguished in parts of the backend, but not yet in one typed cross-layer result.
-- Randomized texture dependencies and exact-pixel checks, heap aliasing under concurrent GPU access, and cross-process GPU visibility still need software-Vulkan or RX 7600 evidence as applicable.
+- Randomized texture dependencies and exact-pixel checks, heap aliasing under concurrent GPU access, and cross-process IOSurface generations and direct host imports still need software-Vulkan or RX 7600 evidence as applicable.
 
 ## Seeded GPU dependency graph (E2 and E3)
 
 The `hazard-graph` case runs 32 rounds with seed `0x7600a061` in `make test-metal-software-vulkan` and `make test-metal-desktop`. Two queue producers write disjoint extents of one untracked shared buffer. A third queue waits for one or both producers and copies the selected extents. A producer queue then waits for the reader and overwrites part of the data already copied. A CPU reference checks every byte of both buffers, including untouched guards. The case varies offsets, lengths, producer order and whether the reader commits before its producers. All conflicting accesses have explicit event dependencies.
 
+## Shared-buffer handoff and partial failure (E3)
+
+The `shared-buffer-handoff` offscreen preflight maps the same file into two Metal clients and opens an archived shared event in the consumer. The consumer commits a wait before the producer submits a GPU fill and copy. Eight rounds compare all staged shared-buffer bytes and the consumer's guards. A ninth round submits a valid segment and then rejects an out-of-range fill in a later segment. The peer receives the first segment's exact result, retains the guard bytes and never observes the rejected segment's success value. This case forces the staged route with `RN_MTL_NOCOPY_HOST_IMPORT=0`.
+
 ## Host checks covering this extraction (E1)
 
-`make test-metal-command-lifecycle` exercises the command-buffer state machine, frame hazard matrix, exact and conservative buffer-range conflicts, event boundaries, shared-event listener delivery, monotonic CPU/shared timeline writes, per-update fence tickets, event/fence dependency matching, producer-failure propagation, parallel-encoder fence placement and queued presentation ordering. Its cross-process case gates each peer publication on receipt of the previous callback, checking a late lower threshold, a peer write without a wake, `UINT64_MAX` and exactly-once delivery. `RN_MTL_EVENT_ADDRESS_WAIT=0 make test-metal-command-lifecycle` also exercises the polling fallback. These are mock/host semantics only; they do not validate GPU memory visibility.
+`make test-metal-command-lifecycle` exercises the command-buffer state machine, frame hazard matrix, exact and conservative buffer-range conflicts, heap alias admission, event boundaries, shared-event listener delivery, monotonic CPU/shared timeline writes, per-update fence tickets, event/fence dependency matching, producer-failure propagation, parallel-encoder fence placement and queued presentation ordering. Its cross-process case gates each peer publication on receipt of the previous callback, checking a late lower threshold, a peer write without a wake, `UINT64_MAX` and exactly-once delivery. `RN_MTL_EVENT_ADDRESS_WAIT=0 make test-metal-command-lifecycle` also exercises the polling fallback.

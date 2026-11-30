@@ -242,7 +242,7 @@ def preflight_cases():
         return cases
     area_map = [
         (r"^vulkan", "memory"), (r"^compute", "compute"), (r"^blit", "rendering"),
-        (r"^events|^gpu-fences|^hazard-graph", "sync"), (r"^function-constants", "metal-api"),
+        (r"^(events|gpu-fences|hazard-graph|shared-buffer-handoff)", "sync"), (r"^function-constants", "metal-api"),
         (r"^external-buffer", "memory"), (r"^texture|^cube", "rendering"),
         (r"^resource-heaps", "memory"), (r"^asset-reuse", "resource-lifetime"),
         (r"^client-texture", "resource-lifetime"), (r"^iosurface", "resource-lifetime"),
@@ -259,6 +259,9 @@ def preflight_cases():
         oracle = "pixel-exact" if area in ("display", "rendering") else "self-check"
         if name == "hazard-graph":
             kinds.extend(("randomized", "concurrency"))
+            oracle = "cpu-reference"
+        if name == "shared-buffer-handoff":
+            kinds.extend(("negative", "concurrency"))
             oracle = "cpu-reference"
         if "concurrent" in name:
             kinds.append("concurrency")

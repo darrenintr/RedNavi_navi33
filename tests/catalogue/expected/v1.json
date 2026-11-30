@@ -455,6 +455,9 @@
     "hw.offscreen.hazard-graph": {
       "status": "pass"
     },
+    "hw.offscreen.shared-buffer-handoff": {
+      "status": "pass"
+    },
     "hw.offscreen.external-buffer": {
       "status": "pass"
     },

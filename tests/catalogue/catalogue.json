@@ -2508,6 +2508,23 @@
       "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
     },
     {
+      "id": "hw.offscreen.shared-buffer-handoff",
+      "area": "sync",
+      "kinds": [
+        "positive",
+        "negative",
+        "concurrency"
+      ],
+      "oracle": "cpu-reference",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "shared-buffer-handoff"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
       "id": "hw.offscreen.external-buffer",
       "area": "memory",
       "kinds": [
