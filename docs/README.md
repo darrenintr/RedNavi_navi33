@@ -12,6 +12,7 @@ Start with the [project status](../README.md#status) for the latest dated hardwa
 | Trace the display path | [Display controller](DC_PLAN.md), [DMCUB](DMUB_BRINGUP.md) and [DisplayPort](DP_BRINGUP.md) |
 | Work on Metal and WindowServer | [Accelerator handoff](M6_ACCEL_HANDOFF.md), [Metal on RADV](M6_METAL_ON_RADV.md) and [desktop performance measurements](DESKTOP_PERFORMANCE.md) |
 | Add or validate a GPU | [Porting guide](ADDING_A_GPU.md), [test machines](TEST_MACHINES.md) and [hardware captures](logs/README.md) |
+| Review architectural debt and proposed contracts | [Source inventory](architecture/AUDIT.md) and [architecture decisions](architecture/CONTRACTS.md) |
 | Revisit an earlier result | [Dated worklog, code reviews and compositor research](history/) and [original captures](logs/) |
 
 The [roadmap](ROADMAP.md) tracks milestones. When comparing results, check the card and checkpoint recorded in each document. The RX 7600 uses Navi 33 and the RX 7800 XT uses Navi 32.

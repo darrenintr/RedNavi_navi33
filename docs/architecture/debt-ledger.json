@@ -1,0 +1,1966 @@
+{
+  "baseline": "bb66e41e42bcfd17f3bafa83b12e5e6a92fc82d2",
+  "findings": [
+    {
+      "id": "ADA-001",
+      "path": "RedNaviMTL/compute.m",
+      "line": 85,
+      "symbol": "rn_gate_allowlist_lookup",
+      "trigger": "Bundle list unreadable, or allowlist admission selected",
+      "contract": "Admission policy has two copies of the same 27 process names; process identity does not establish authorization",
+      "category": "policy/security",
+      "severity": "P1",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#20",
+      "dependencies": [
+        "#10"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Exercise missing, unreadable and empty policy with sealed packaging and identical authorization on both IOKit routes"
+    },
+    {
+      "id": "ADA-002",
+      "path": "RedNaviMTL/compute.m",
+      "line": 208,
+      "symbol": "static BOOL rn_gate(void)",
+      "trigger": "Decorated SimMetalHost worker name, shared marker, environment or boot gate",
+      "contract": "Admission has multiple authorities; worker aliases affect user-space policy only",
+      "category": "policy/security",
+      "severity": "P1",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#20",
+      "dependencies": [
+        "#10"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Test the allow, deny and unreadable cases and worker aliases against a single policy snapshot"
+    },
+    {
+      "id": "ADA-003",
+      "path": "RedNaviMTL/compute.m",
+      "line": 229,
+      "symbol": "if (!envCompute && !strcmp(name, \"simctl\"))",
+      "trigger": "simctl without RN_METAL_COMPUTE",
+      "contract": "Missing AIR stitching is hidden by refusing the whole device to one executable",
+      "category": "correctness",
+      "severity": "P0",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#14",
+      "dependencies": [
+        "#10",
+        "#20"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Bounded linked-library and unsupported-library cases plus screenshot comparison with a reference"
+    },
+    {
+      "id": "ADA-004",
+      "path": "RedNaviMTL/compute.m",
+      "line": 215,
+      "symbol": "!strcmp(process, \"mtl_init_harness\")",
+      "trigger": "Offscreen-test build, environment opt-in, two named harness binaries",
+      "contract": "Test admission exception precedes shared off marker and belongs only to the isolated bundle",
+      "category": "policy/security",
+      "severity": "P2",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#9",
+      "dependencies": [
+        "#20"
+      ],
+      "disposition": "retain",
+      "removal_gate": "Verify release bundle identity and exclusion of RN_MTL_OFFSCREEN_TEST; use explicit test configuration when harness admission changes"
+    },
+    {
+      "id": "ADA-005",
+      "path": "RedNaviMTL/compute.m",
+      "line": 2009,
+      "symbol": "static io_connect_t rn_direct_scanout_connection(void)",
+      "trigger": "WindowServer plus direct-mode marker and kernel capability",
+      "contract": "Privileged display ownership is a legitimate role; executable name is only a user-space hint and cannot grant a lease",
+      "category": "policy/security",
+      "severity": "P0",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#16",
+      "dependencies": [
+        "#17",
+        "#20"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Require kernel-issued role/lease and reject unrelated clients; verify abort, duplicate and stale lease plus direct and CPU routes"
+    },
+    {
+      "id": "ADA-006",
+      "path": "RedNaviMTL/compute.m",
+      "line": 5397,
+      "symbol": "static BOOL rn_async_frames_enabled(void)",
+      "trigger": "Default synchronous commit for WindowServer, async elsewhere",
+      "contract": "Completion of GPU work and visibility to the display consumer need an explicit dependency",
+      "category": "correctness",
+      "severity": "P0",
+      "evidence": "E0",
+      "historical_evidence": "DESKTOP_PERFORMANCE.md (W4, 2026-11-25 RX 7600)",
+      "workstream": "#13",
+      "dependencies": [
+        "#12",
+        "#16"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Prove identical producer/consumer ordering for sync and async with repeated display and offscreen tests"
+    },
+    {
+      "id": "ADA-007",
+      "path": "RedNaviMTL/compute.m",
+      "line": 6625,
+      "symbol": "- (void)commitAndWaitUntilSubmitted {",
+      "trigger": "WindowServer SPI waits for completion rather than scheduling",
+      "contract": "Submission and external handoff are separate states; visibility requirement is selected by process",
+      "category": "correctness",
+      "severity": "P0",
+      "evidence": "E0",
+      "historical_evidence": "DESKTOP_PERFORMANCE.md (W4, 2026-11-25 RX 7600)",
+      "workstream": "#16",
+      "dependencies": [
+        "#12",
+        "#13"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Exercise held leases, delayed GPU completion and handoff error using an explicit producer/consumer dependency"
+    },
+    {
+      "id": "ADA-008",
+      "path": "RedNaviMTL/compute.m",
+      "line": 5954,
+      "symbol": "const BOOL simulator = prog &&",
+      "trigger": "Simulator workers can attempt host import without the normal capability default",
+      "contract": "Import eligibility belongs to resource shape, access and kernel capabilities",
+      "category": "correctness",
+      "severity": "P1",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#11",
+      "dependencies": [
+        "#12",
+        "#17"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Compare host copy and host DMA across read/write, rejected mappings, recycled IDs and reset"
+    },
+    {
+      "id": "ADA-009",
+      "path": "RedNaviMTL/compute.m",
+      "line": 10077,
+      "symbol": "if (strcmp(getprogname(), \"WindowServer\") != 0) {",
+      "trigger": "WindowServer gets inherited answers; other callers get five overrides",
+      "contract": "Vendor/name, GPU count, threadgroup and sample limits have inconsistent provenance",
+      "category": "capability",
+      "severity": "P0",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#10",
+      "dependencies": [
+        "#8",
+        "#9"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Validate device queries and positive/negative sample and thread limits with GL and desktop integration"
+    },
+    {
+      "id": "ADA-010",
+      "path": "RedNaviMTL/plugin.m",
+      "line": 38,
+      "symbol": "static void rn_sim_env_init(void)",
+      "trigger": "Simulator worker constructor imports a user-owned config file with key filtering",
+      "contract": "Launch policy and rendering configuration are mixed; executable prefix selects a separate source of configuration",
+      "category": "policy/security",
+      "severity": "P1",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#20",
+      "dependencies": [
+        "#9"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Use explicit typed inputs with provenance and reject unsupported or path-bearing keys"
+    },
+    {
+      "id": "ADA-011",
+      "path": "RedNaviMTL/plugin.m",
+      "line": 69,
+      "symbol": "void rn_log(const char *fmt, ...)",
+      "trigger": "Executable name labels optional log entries",
+      "contract": "The label supports diagnosis; no rendering or authority decision uses it",
+      "category": "diagnostics",
+      "severity": "P2",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#20",
+      "dependencies": [
+        "#22"
+      ],
+      "disposition": "retain",
+      "removal_gate": "Keep label diagnostic-only and out of policy decisions"
+    },
+    {
+      "id": "ADA-012",
+      "path": "RedNaviMTL/rn_air.c",
+      "line": 76,
+      "symbol": "static int cache_only_process(void)",
+      "trigger": "Legacy path in WindowServer, or explicit cache-only flag",
+      "contract": "Cache availability and ability to perform translation are different capabilities",
+      "category": "historical workaround",
+      "severity": "P0",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#14",
+      "dependencies": [
+        "#10"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Use an in-process compiler or explicit exec capability; test cold/missing cache and deterministic failure"
+    },
+    {
+      "id": "ADA-013",
+      "path": "RedNaviMTL/rn_air.c",
+      "line": 83,
+      "symbol": "static int allow_disk_write(void)",
+      "trigger": "Legacy translator in WindowServer; native build may write",
+      "contract": "Writable cache storage should be derived from sandbox/configuration and compiler ABI",
+      "category": "policy/security",
+      "severity": "P1",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#14",
+      "dependencies": [
+        "#20"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Test read-only stores, writes denied, cache-off and cache regeneration without changing translated output"
+    },
+    {
+      "id": "ADA-014",
+      "path": "RedNaviMTL/rn_air.c",
+      "line": 237,
+      "symbol": "static void log_compositor_specialization(",
+      "trigger": "WindowServer and direct-mode marker, or explicit trace flag",
+      "contract": "An output mode implicitly enables shader specialization logging",
+      "category": "diagnostics",
+      "severity": "P2",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#20",
+      "dependencies": [
+        "#14"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Require explicit diagnostics and verify the trace switch has no bearing on compilation"
+    },
+    {
+      "id": "ADA-015",
+      "path": "RedNaviMTL/rn_vk.c",
+      "line": 356,
+      "symbol": "const int isWs = prog &&",
+      "trigger": "WindowServer has larger retained image and staging budgets",
+      "contract": "Budget follows executable identity instead of working set or hardware capacity",
+      "category": "historical workaround",
+      "severity": "P1",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#11",
+      "dependencies": [
+        "#9"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Sweep recycle pressure, bounded bytes and allocation stalls on desktop and another client"
+    },
+    {
+      "id": "ADA-016",
+      "path": "RedNaviMTL/rn_vk.c",
+      "line": 357,
+      "symbol": "const int isTest = prog &&",
+      "trigger": "Executable name contains test",
+      "contract": "Tests take a different cache-budget path based on their name",
+      "category": "historical workaround",
+      "severity": "P2",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#9",
+      "dependencies": [
+        "#11"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Run the same workload under two names and use documented explicit budgets"
+    },
+    {
+      "id": "ADA-017",
+      "path": "RedNaviMTL/rn_vk.c",
+      "line": 671,
+      "symbol": "static void pipecache_sanitize_prog(",
+      "trigger": "Sanitized executable name shards pipeline-cache files",
+      "contract": "Cache partitioning is a storage policy; cache validity still depends on device/driver identity and contents",
+      "category": "policy/security",
+      "severity": "P2",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#20",
+      "dependencies": [
+        "#14"
+      ],
+      "disposition": "retain",
+      "removal_gate": "Keep per-user isolation and test equivalent outputs on cache hit, miss and invalid cache"
+    },
+    {
+      "id": "ADA-018",
+      "path": "RedNaviMTL/rn_vk.c",
+      "line": 963,
+      "symbol": "static uint32_t rn_vk_probe_video_decode_ops(",
+      "trigger": "WindowServer excluded from Vulkan Video probe",
+      "contract": "Hardware support and service admission are independently observable",
+      "category": "capability",
+      "severity": "P1",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#19",
+      "dependencies": [
+        "#10"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Probe codec profiles without adding a queue or VMID, then test denied and admitted service requests"
+    },
+    {
+      "id": "ADA-019",
+      "path": "RedNaviMTL/rn_vk.c",
+      "line": 1446,
+      "symbol": "const int wantVideo = !isWS",
+      "trigger": "Vulkan Video device negotiation skipped for WindowServer, fallback to Metal-only device",
+      "contract": "Duplicate video queue decisions and fallback obscure failure causes",
+      "category": "historical workaround",
+      "severity": "P1",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#19",
+      "dependencies": [
+        "#13"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Share feature negotiation data and verify graphics-only, video and mixed-client workloads"
+    },
+    {
+      "id": "ADA-020",
+      "path": "RedNaviMTL/rn_vt_bridge.m",
+      "line": 548,
+      "symbol": "static BOOL rn_vt_bridge_disabled(void)",
+      "trigger": "WindowServer and two disable flags skip VT attach",
+      "contract": "Video registration is a service policy, separate from Vulkan capability",
+      "category": "policy/security",
+      "severity": "P1",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#19",
+      "dependencies": [
+        "#10",
+        "#20"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Unify service admission and test software fallback and exact decoded frames"
+    },
+    {
+      "id": "ADA-021",
+      "path": "RedNaviAccel/kern_accel.cpp",
+      "line": 272,
+      "symbol": "proc_selfname(proc, sizeof(proc));",
+      "trigger": "Legacy accelerator tags selector log with process and PID",
+      "contract": "Identity is recorded for diagnosis; selector response is keyed by client type and opt-in",
+      "category": "diagnostics",
+      "severity": "P2",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#21",
+      "dependencies": [
+        "#18"
+      ],
+      "disposition": "retain",
+      "removal_gate": "Preserve diagnostic privacy and prove no functional dependency before retiring the old component"
+    },
+    {
+      "id": "ADA-022",
+      "path": "mesa-bridge/src/ac_apple_iokit.c",
+      "line": 643,
+      "symbol": "int ac_drm_device_initialize(",
+      "trigger": "Direct IOKit open fails, including under sandbox",
+      "contract": "Probe and accelerator bridge routes must preserve client type, task ownership and authorization",
+      "category": "policy/security",
+      "severity": "P1",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#18",
+      "dependencies": [
+        "#17"
+      ],
+      "disposition": "retain",
+      "removal_gate": "Test route parity and denial with same rights, valid and unsupported requests"
+    },
+    {
+      "id": "ADA-023",
+      "path": "RedNavi/kern_probe.cpp",
+      "line": 7022,
+      "symbol": "IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator)",
+      "trigger": "Admin check and optional rednavi_uc_anyone on direct and bridged opens",
+      "contract": "Kernel admission is duplicated and control permissions need explicit tests independent of user-space filters",
+      "category": "policy/security",
+      "severity": "P0",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#17",
+      "dependencies": [
+        "#18",
+        "#20"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Check task and client-role rights, control selectors and both open routes including opt-in"
+    },
+    {
+      "id": "ADA-024",
+      "path": "scripts/rn_gpu_desktop_boot.sh",
+      "line": 88,
+      "symbol": "windowserver_pid() {",
+      "trigger": "Desktop boot creates or recovers platform display session",
+      "contract": "This orchestration depends on the OS display role and session lifecycle",
+      "category": "policy/security",
+      "severity": "P1",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#20",
+      "dependencies": [
+        "#16"
+      ],
+      "disposition": "retain",
+      "removal_gate": "Preserve fail-safe timeout and rollback; exercise cold boot, no candidate and session failure"
+    },
+    {
+      "id": "ADA-025",
+      "path": "scripts/rn_test_display.sh",
+      "line": 18,
+      "symbol": "windowserver_pid() {",
+      "trigger": "Live desktop A/B validation restarts and observes WindowServer",
+      "contract": "Session observation is a test operation with documented rollback",
+      "category": "diagnostics",
+      "severity": "P2",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#9",
+      "dependencies": [
+        "#16"
+      ],
+      "disposition": "retain",
+      "removal_gate": "Keep explicit invocation and rollback; prohibit automatic production selection from process names"
+    },
+    {
+      "id": "ADA-026",
+      "path": "RedNaviMTL/compute.m",
+      "line": 2867,
+      "symbol": "static BOOL rn_resolve_default(",
+      "trigger": "Missing Metal selector resolved with a zero-return stub",
+      "contract": "Unsupported work and unsupported query return encodings must be explicit; unknown signatures can be incompatible",
+      "category": "capability",
+      "severity": "P0",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#10",
+      "dependencies": [
+        "#9"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Enumerate used selectors and cover type-correct native answers and unsupported operations"
+    },
+    {
+      "id": "ADA-027",
+      "path": "RedNaviMTL/compute.m",
+      "line": 9209,
+      "symbol": "if (!found && lib->names.count == 1)",
+      "trigger": "Requested function name absent in a single-function embedded metallib",
+      "contract": "Library and entry identity need a defined resolution rule",
+      "category": "historical workaround",
+      "severity": "P1",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#14",
+      "dependencies": [
+        "#10"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Compare named-entry lookup, missing entry and compatible external function carriers"
+    },
+    {
+      "id": "ADA-028",
+      "path": "RedNaviMTL/compute.m",
+      "line": 10050,
+      "symbol": "static MTLSizeAndAlign rn_heap_texture_size(",
+      "trigger": "Texture heap query estimates byte size and rounds to page size",
+      "contract": "Heap size/alignment and actual allocator requirements should agree for the whole descriptor",
+      "category": "capability",
+      "severity": "P1",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#11",
+      "dependencies": [
+        "#10"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Test block formats, mips, multisampling, overflow and placed-resource reuse"
+    },
+    {
+      "id": "ADA-029",
+      "path": "RedNaviMTL/compute.m",
+      "line": 5925,
+      "symbol": "static BOOL rn_fallback_dma_import(",
+      "trigger": "Host import cannot be used and source falls back to a mirror copy",
+      "contract": "GPU, CPU and shared VRAM paths must agree on generation, visibility and paired lock/unlock",
+      "category": "correctness",
+      "severity": "P0",
+      "evidence": "E0",
+      "historical_evidence": "DESKTOP_PERFORMANCE.md (W1\u2013W3) and history/WORKLOG_2026-11-20_22.md (2026-11-22)",
+      "workstream": "#11",
+      "dependencies": [
+        "#12"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Exercise failures, generations, read/write synchronization and IOSurfaceID reuse with pixel comparison"
+    },
+    {
+      "id": "ADA-030",
+      "path": "RedNaviMTL/compute.m",
+      "line": 7595,
+      "symbol": "if (rn_vk_device_quarantined(vk)) {",
+      "trigger": "GPU completion unknown and command/surface objects are kept alive",
+      "contract": "Error completion and DMA-safe reclamation need separate states and bounded quarantine",
+      "category": "correctness",
+      "severity": "P0",
+      "evidence": "E0",
+      "historical_evidence": "logs/2026-11-23-native-translator-live/README.md (quarantine lag and handoff counters)",
+      "workstream": "#13",
+      "dependencies": [
+        "#11",
+        "#12",
+        "#17"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Inject timeout, close and reset under outstanding DMA; measure retained objects and verify safe reclaim"
+    },
+    {
+      "id": "ADA-031",
+      "path": "RedNaviMTL/rn_vk.c",
+      "line": 5234,
+      "symbol": "static int resolve_fence_wait(",
+      "trigger": "Fence wait times out or returns device loss",
+      "contract": "Fence status must distinguish known completion, cancellation and uncertain hardware access",
+      "category": "correctness",
+      "severity": "P0",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#13",
+      "dependencies": [
+        "#12",
+        "#17"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Exercise bounded waits, device loss, recovery and teardown with concurrent clients"
+    },
+    {
+      "id": "ADA-032",
+      "path": "RedNaviMTL/rn_air.c",
+      "line": 102,
+      "symbol": "static int translator_matches_abi(",
+      "trigger": "ABI number and UUID accepted while layout contract varies across dylibs",
+      "contract": "Translator reflection layout and optional feature negotiation need independently validated sizes and offsets",
+      "category": "capability",
+      "severity": "P0",
+      "evidence": "E0",
+      "historical_evidence": "M6_AIR_TRANSLATOR_LICENCE.md (ABI v2 layout trap and v3 RX 7600 results)",
+      "workstream": "#14",
+      "dependencies": [
+        "#8",
+        "#10"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Require layout and version validation, reject known mismatched binary and compare field/descriptor results"
+    },
+    {
+      "id": "ADA-033",
+      "path": "RedNavi/kern_probe.cpp",
+      "line": 5792,
+      "symbol": "// queueLock/boLock/navi33IrqLock; waitStep",
+      "trigger": "Shared syncobj operations and submissions acquire multiple kernel locks",
+      "contract": "Lock order covers shared selectors locally but needs teardown and cross-service review",
+      "category": "correctness",
+      "severity": "P0",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#13",
+      "dependencies": [
+        "#12",
+        "#17"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Check close, reset, IRQ and wait lock graph and stress interleavings"
+    },
+    {
+      "id": "ADA-034",
+      "path": "RedNavi/kern_probe.cpp",
+      "line": 7602,
+      "symbol": "void RedNaviProbe::navi33VmClearEntries(",
+      "trigger": "Navi 33 hardware-specific VM page-table format and invalidate sequencing",
+      "contract": "Effective GPU VA width, mapping lifetime and invalidation must agree across bridge and kernel",
+      "category": "hardware erratum",
+      "severity": "P0",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#17",
+      "dependencies": [
+        "#18"
+      ],
+      "disposition": "retain",
+      "removal_gate": "Validate supported VA, PTE retirement, stale mappings and tainted VMID behavior on RX 7600"
+    },
+    {
+      "id": "ADA-035",
+      "path": "Makefile",
+      "line": 81,
+      "symbol": "NAVI33_RLC_AUTOLOAD_UNSAFE),1)",
+      "trigger": "Navi 33 desktop rendering build requires explicit RLC autoload option",
+      "contract": "Build capability and runtime admission both matter; enabling by default would bypass staged hardware evidence",
+      "category": "policy/security",
+      "severity": "P0",
+      "evidence": "E0",
+      "historical_evidence": "NAVI33_NATIVE_BOOT_LADDER.md and CLAUDE.md (RLC build admission)",
+      "workstream": "#18",
+      "dependencies": [
+        "#9",
+        "#19"
+      ],
+      "disposition": "retain",
+      "removal_gate": "Check stock and admitted targets, clean repeat boots and rollback with matching manifests"
+    },
+    {
+      "id": "ADA-036",
+      "path": "Makefile",
+      "line": 292,
+      "symbol": "RN_FFMPEG_DIR ?=",
+      "trigger": "FFmpeg headers or libraries present in default local locations",
+      "contract": "Build inputs change optional video availability without a complete version manifest",
+      "category": "policy/security",
+      "severity": "P1",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#22",
+      "dependencies": [
+        "#9",
+        "#19"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Reproduce feature-on/off builds from pinned inputs and verify loaded library IDs and codec refusal"
+    },
+    {
+      "id": "ADA-037",
+      "path": "Makefile",
+      "line": 300,
+      "symbol": "RN_LLVM_DIR ?=",
+      "trigger": "Legacy translator packaging uses local LLVM default",
+      "contract": "Artifact selection and runtime requirements should follow reproducible compiler capabilities",
+      "category": "historical workaround",
+      "severity": "P1",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#14",
+      "dependencies": [
+        "#22"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Verify signed artifacts, native and legacy package manifest, and cold cache behavior"
+    },
+    {
+      "id": "ADA-038",
+      "path": "mesa-bridge/patches/0001-radv-darwin-iokit.patch",
+      "line": 54,
+      "symbol": "diff --git a/src/amd/common/apple/ac_apple_iokit.c",
+      "trigger": "Standalone bridge tested while RADV compiles the patch copy",
+      "contract": "Bridge C copy has 19 lines of intentional Mesa glue; v15 wire-header copy omits two newer SMU selectors and capability declarations",
+      "category": "correctness",
+      "severity": "P1",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#22",
+      "dependencies": [
+        "#18"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Compare normalized copies, allow only documented Mesa adaptations and record patch hash"
+    },
+    {
+      "id": "ADA-039",
+      "path": "mesa-bridge/README.md",
+      "line": 3,
+      "symbol": "version 14",
+      "trigger": "Bridge documentation names v14; source and patch report v15",
+      "contract": "Published ABI metadata should agree with both built endpoints",
+      "category": "capability",
+      "severity": "P2",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#22",
+      "dependencies": [
+        "#18"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Derive docs or check version from the authority header when refreshing the patch"
+    },
+    {
+      "id": "ADA-040",
+      "path": "RedNaviAccel/kern_accel.cpp",
+      "line": 289,
+      "symbol": "if (acc->answers() && type == 5",
+      "trigger": "Opt-in legacy accelerator answers selectors with success or zero-filled output",
+      "contract": "The prototype selector behavior must not imply a working accelerator interface",
+      "category": "capability",
+      "severity": "P1",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#21",
+      "dependencies": [
+        "#10",
+        "#18"
+      ],
+      "disposition": "defer",
+      "removal_gate": "Confirm packaging and clients do not require prototype replies before removal"
+    },
+    {
+      "id": "ADA-041",
+      "path": "RedNavi/kern_probe.cpp",
+      "line": 7961,
+      "symbol": "IOReturn RedNaviProbe::handleSharedSurface(",
+      "trigger": "Shared backed IOSurfaces mapped across connections",
+      "contract": "Reference counts, exported GPU completion and surface generation must agree with owner and use lifetime",
+      "category": "correctness",
+      "severity": "P0",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#11",
+      "dependencies": [
+        "#16",
+        "#17"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Prove close, reuse, purge, failed publish and generation wrap handling with mixed clients"
+    },
+    {
+      "id": "ADA-042",
+      "path": "RedNaviMTL/compute.m",
+      "line": 4101,
+      "symbol": "#if 0 /* upstream variant: region check",
+      "trigger": "Disabled upstream blit carried beside the live implementation",
+      "contract": "Dead source obscures which copy path owns row/block semantics",
+      "category": "historical workaround",
+      "severity": "P2",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#21",
+      "dependencies": [
+        "#11",
+        "#15"
+      ],
+      "disposition": "defer",
+      "removal_gate": "Confirm no build enables it and cover block alignment, overlap and fallback before deletion"
+    },
+    {
+      "id": "ADA-043",
+      "path": "RedNaviFB/kern_fb.cpp",
+      "line": 538,
+      "symbol": "if ((fbExp() & 8) && attr == kIOWindowServerActiveAttribute)",
+      "trigger": "Optional framebuffer compatibility attributes report success and active status",
+      "contract": "A display-role attribute should reflect real service state or return unsupported",
+      "category": "historical workaround",
+      "severity": "P1",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#16",
+      "dependencies": [
+        "#19"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Exercise valid and unsupported attributes and active-state transitions through the framebuffer client"
+    },
+    {
+      "id": "ADA-044",
+      "path": "RedNaviMTL/rn_vk.c",
+      "line": 6125,
+      "symbol": "int rn_vk_render_batch_submit(",
+      "trigger": "Async slot versus synchronous rendering and standalone transfer paths",
+      "contract": "Submission and retirement ownership must be consistent across batch and fallback paths",
+      "category": "correctness",
+      "severity": "P0",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#13",
+      "dependencies": [
+        "#11",
+        "#12"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Verify one completion/retirement per submission and identical copy/hazard results in every path"
+    },
+    {
+      "id": "ADA-045",
+      "path": "RedNavi/kern_probe.cpp",
+      "line": 7038,
+      "symbol": "IOReturn RedNaviProbe::openBridgeUserClient(",
+      "trigger": "IOAccelerator bridge supplies provider and owner task",
+      "contract": "Kernel driver must retain the true probe owner and close both routes with equivalent authority",
+      "category": "policy/security",
+      "severity": "P1",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#18",
+      "dependencies": [
+        "#17"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Exercise native and accelerator teardown with outstanding waits and unavailable provider"
+    },
+    {
+      "id": "ADA-046",
+      "path": "RedNaviMTL/compute.m",
+      "line": 10726,
+      "symbol": "return load_file(self, [[NSBundle mainBundle]",
+      "trigger": "Standard request for the caller's default Metal library",
+      "contract": "Bundle selection resolves API input while translation still uses common semantics",
+      "category": "policy/security",
+      "severity": "P2",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#14",
+      "dependencies": [
+        "#10"
+      ],
+      "disposition": "retain",
+      "removal_gate": "Test missing, unreadable and invalid default libraries with normal API errors"
+    },
+    {
+      "id": "ADA-047",
+      "path": "RedNaviMTL/compute.m",
+      "line": 8503,
+      "symbol": "static RedNaviMTLFunction *rn_gl_function(",
+      "trigger": "OpenGL bitcodeType 1 carrier requires GL-to-AIR conversion",
+      "contract": "Dispatch is based on producer IR and SPI shape; preserve entry, constants and bindings",
+      "category": "historical workaround",
+      "severity": "P1",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#14",
+      "dependencies": [
+        "#15"
+      ],
+      "disposition": "retain",
+      "removal_gate": "Compare an equivalent minimal program through GL and native AIR and report unsupported IR"
+    },
+    {
+      "id": "ADA-048",
+      "path": "RedNaviMTL/rn_surface_seed.h",
+      "line": 32,
+      "symbol": "WindowServer's menu bar strips",
+      "trigger": "Menu-bar-shaped surfaces can change pixels without seed advance",
+      "contract": "Shape heuristic addresses a producer behavior that needs an explicit content coherence contract",
+      "category": "correctness",
+      "severity": "P0",
+      "evidence": "E0",
+      "historical_evidence": "history/WORKLOG_2026-11-20_22.md and M6_METAL_ROADMAP.md (seed coherence)",
+      "workstream": "#11",
+      "dependencies": [
+        "#12",
+        "#16"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Cover constant-seed producers and alternate shapes, with independent content and generation checks"
+    },
+    {
+      "id": "ADA-049",
+      "path": "RedNavi/kern_probe.cpp",
+      "line": 5524,
+      "symbol": "IOLockWakeup(lock, &waitEvent, false);",
+      "trigger": "IOKit client close aborts waiters then releases mappings",
+      "contract": "Close needs DMA ownership or quarantine proof before page reuse even after host waiters leave",
+      "category": "correctness",
+      "severity": "P0",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#17",
+      "dependencies": [
+        "#13"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Verify outstanding submit/reset/close and flush-before-reuse on RX 7600"
+    },
+    {
+      "id": "ADA-050",
+      "path": "RedNaviAccel2/kern_accel2.cpp",
+      "line": 1187,
+      "symbol": "MaxDecodeWidth",
+      "trigger": "IORegistry codec properties include fixed limits",
+      "contract": "Published codec profiles and limits must match ready firmware, negotiated queues and exact decode",
+      "category": "capability",
+      "severity": "P1",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#19",
+      "dependencies": [
+        "#10"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Check positive and out-of-range codec vectors with both reported and service capabilities"
+    },
+    {
+      "id": "ADA-051",
+      "path": "scripts/rn_gpu_desktop_boot.sh",
+      "line": 22,
+      "symbol": "REQUESTED_LOG=",
+      "trigger": "Desktop boot helper uses state files and defaults in shared paths",
+      "contract": "Privileged orchestration needs explicit trusted state and consistent defaults",
+      "category": "policy/security",
+      "severity": "P1",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#20",
+      "dependencies": [
+        "#22"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Check owner/mode semantics and failure rollback using shell test doubles"
+    },
+    {
+      "id": "ADA-052",
+      "path": "RedNavi/navi33_vram_ledger.h",
+      "line": 24,
+      "symbol": "enum class",
+      "trigger": "Navi 33 VRAM reservations and carve-outs limit general allocation",
+      "contract": "Firmware, display, VM and heap allocator reservations need a common ownership map",
+      "category": "hardware erratum",
+      "severity": "P1",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#18",
+      "dependencies": [
+        "#17"
+      ],
+      "disposition": "retain",
+      "removal_gate": "Check disjoint ranges against actual firmware/scanout sizes and release only after owner shutdown"
+    },
+    {
+      "id": "ADA-053",
+      "path": "RedNaviMTL/compute.m",
+      "line": 1495,
+      "symbol": "MTLTextureUsageShaderWrite",
+      "trigger": "Storage-image usage can require a proxy format; blit/render fallbacks also access backing",
+      "contract": "Format legality and read/write semantics must agree across Vulkan proxies and CPU mirrors",
+      "category": "correctness",
+      "severity": "P1",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#15",
+      "dependencies": [
+        "#11",
+        "#14"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Compare images through writes, sampling, views and unsupported use with bounded differential tests"
+    },
+    {
+      "id": "ADA-054",
+      "path": "RedNaviMTL/compute.m",
+      "line": 2162,
+      "symbol": "static void rn_scanout_finish(",
+      "trigger": "Kernel rejects a finish after the GPU copy",
+      "contract": "The caller logs failure but does not receive it as a handoff result",
+      "category": "correctness",
+      "severity": "P0",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#16",
+      "dependencies": [
+        "#13"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Check stale/status failure propagation, mirror eligibility and slot ownership under delayed and failed transfers"
+    },
+    {
+      "id": "ADA-055",
+      "path": "RedNaviMTL/compute.m",
+      "line": 6279,
+      "symbol": "RN_SHARED_SURF_PUBLISH, texture",
+      "trigger": "Publishing GPU-backed IOSurface generation fails after seed handling",
+      "contract": "Missing export acknowledgement needs explicit recovery or failure and stable consumer visibility",
+      "category": "correctness",
+      "severity": "P0",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#11",
+      "dependencies": [
+        "#12",
+        "#16"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Inject failed publication and confirm mirror rollback or error without reporting GPU backing as available"
+    },
+    {
+      "id": "ADA-056",
+      "path": "mesa-bridge/src/ac_apple_iokit.c",
+      "line": 692,
+      "symbol": "if (call(dev, RN_UC_CAPS, NULL, 0, &caps, sizeof(caps)) == 0)",
+      "trigger": "Capability request fails after a successful open",
+      "contract": "Only known unsupported kernels should look like an empty capability set; transient or transport errors need separate reporting",
+      "category": "capability",
+      "severity": "P1",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#10",
+      "dependencies": [
+        "#18"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Exercise old kernel, empty feature set, transport failure and retry without probing unsupported selectors"
+    },
+    {
+      "id": "ADA-057",
+      "path": "RedNavi/kern_probe.cpp",
+      "line": 8476,
+      "symbol": "IOReturn RedNaviProbe::acquireDirectScanout(",
+      "trigger": "An admitted IOKit connection requests a display lease",
+      "contract": "Known display IOSurface and first-owner checks protect current state; the acquire selector has no dedicated display-role grant",
+      "category": "policy/security",
+      "severity": "P0",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#16",
+      "dependencies": [
+        "#17",
+        "#18"
+      ],
+      "disposition": "fix",
+      "removal_gate": "Define explicit role grant and validate unrelated, valid, stale and closing connections on both routes"
+    },
+    {
+      "id": "ADA-058",
+      "path": "RedNavi/kern_probe.cpp",
+      "line": 7020,
+      "symbol": "uint32_t anyone = 0;",
+      "trigger": "Explicit rednavi_uc_anyone switch relaxes default open privilege",
+      "contract": "Keep the deployment opt-in separate from selector-level privilege with auditable policy",
+      "category": "policy/security",
+      "severity": "P0",
+      "evidence": "E0",
+      "historical_evidence": null,
+      "workstream": "#20",
+      "dependencies": [
+        "#17",
+        "#18"
+      ],
+      "disposition": "retain",
+      "removal_gate": "Verify default denial and positive authorized operation. Tighten only after non-admin supported workloads have a defined admission route"
+    }
+  ],
+  "scope_files": 257,
+  "source_metrics": {
+    "RedNavi/kern_probe.cpp": {
+      "lines": 20210,
+      "include_directives": 105,
+      "identity_api_mentions": 0
+    },
+    "RedNaviAccel2/kern_accel2.cpp": {
+      "lines": 1670,
+      "include_directives": 23,
+      "identity_api_mentions": 0
+    },
+    "RedNaviFB/kern_fb.cpp": {
+      "lines": 1010,
+      "include_directives": 13,
+      "identity_api_mentions": 0
+    },
+    "RedNaviMTL/compute.m": {
+      "lines": 10874,
+      "include_directives": 34,
+      "identity_api_mentions": 8
+    },
+    "RedNaviMTL/plugin.m": {
+      "lines": 317,
+      "include_directives": 12,
+      "identity_api_mentions": 4
+    },
+    "RedNaviMTL/rn_air.c": {
+      "lines": 1348,
+      "include_directives": 16,
+      "identity_api_mentions": 3
+    },
+    "RedNaviMTL/rn_vk.c": {
+      "lines": 8514,
+      "include_directives": 19,
+      "identity_api_mentions": 4
+    },
+    "RedNaviMTL/rn_vt_bridge.m": {
+      "lines": 1213,
+      "include_directives": 18,
+      "identity_api_mentions": 1
+    },
+    "mesa-bridge/src/ac_apple_iokit.c": {
+      "lines": 2131,
+      "include_directives": 14,
+      "identity_api_mentions": 0
+    }
+  },
+  "controls": {
+    "environment_reads": {
+      "RN_AIR_CACHE_DIR": [
+        "RedNaviMTL/rn_air.c"
+      ],
+      "RN_AIR_CACHE_ONLY": [
+        "RedNaviMTL/rn_air.c"
+      ],
+      "RN_AIR_LL_DIR": [
+        "RedNaviMTL/rn_air.c"
+      ],
+      "RN_AIR_LOG_SPECIALIZATIONS": [
+        "RedNaviMTL/rn_air.c"
+      ],
+      "RN_AIR_NO_CACHE": [
+        "RedNaviMTL/rn_air.c"
+      ],
+      "RN_AIR_NO_MEMORY_CACHE": [
+        "RedNaviMTL/rn_air.c"
+      ],
+      "RN_AIR_TRANSLATOR_DIR": [
+        "RedNaviMTL/rn_air.c"
+      ],
+      "RN_AIR_VALIDATE": [
+        "RedNaviMTL/rn_air.c"
+      ],
+      "RN_BRIDGE_DEBUG": [
+        "mesa-bridge/src/ac_apple_iokit.c"
+      ],
+      "RN_BRIDGE_DUMP": [
+        "mesa-bridge/src/ac_apple_iokit.c"
+      ],
+      "RN_BRIDGE_DUMP_AFTER": [
+        "mesa-bridge/src/ac_apple_iokit.c"
+      ],
+      "RN_BRIDGE_IRQ_WAIT": [
+        "mesa-bridge/src/ac_apple_iokit.c"
+      ],
+      "RN_BRIDGE_NO_VRAM": [
+        "mesa-bridge/src/ac_apple_iokit.c"
+      ],
+      "RN_BRIDGE_TRACE_SYNC": [
+        "mesa-bridge/src/ac_apple_iokit.c"
+      ],
+      "RN_BRIDGE_VRAM_FIRST": [
+        "mesa-bridge/src/ac_apple_iokit.c"
+      ],
+      "RN_DIAG": [
+        "RedNaviMTL/plugin.m"
+      ],
+      "RN_DISABLE_ASSET_REUSE": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_DUMP_AIR": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_DUMP_PASSES": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_DUMP_SPV": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_EXP_NULL_F0": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_LOG_ARRAYS": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_LOG_BUFFERS": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_LOG_CONSTANTS": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_LOG_DRAWS": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_LOG_FILE": [
+        "RedNaviMTL/plugin.m"
+      ],
+      "RN_LOG_REWRITE": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_MAX_DRAWS": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_METAL_COMPUTE": [
+        "RedNaviMTL/compute.m",
+        "RedNaviMTL/plugin.m"
+      ],
+      "RN_MTL_ADVERTISE_METAL3": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_MTL_ASYNC_FRAMES": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_MTL_CLIENT_TEXTURE_SAMPLE": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_MTL_EVENT_ADDRESS_WAIT": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_MTL_FRAMEBUFFER_FETCH": [
+        "RedNaviMTL/compute.m",
+        "RedNaviMTL/rn_vk.c"
+      ],
+      "RN_MTL_GPU_BLITS": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_MTL_GPU_SUBMIT_WAIT": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_MTL_GPU_SURFACE_SHARE": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_MTL_GPU_SYNC": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_MTL_GPU_WRITEBACK": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_MTL_GPU_WRITEBACK_MIN_BYTES": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_MTL_IOSURFACE_HOST_IMPORT": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_MTL_IOSURFACE_IMPORT_MAX_MB": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_MTL_IOSURFACE_RW_IMPORT": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_MTL_IOSURFACE_WIDE_FORMATS": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_MTL_NATIVE_FP16": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_MTL_NOCOPY_HOST_IMPORT": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_MTL_PRIVATE_VRAM": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_MTL_PSO_CACHE": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_MTL_SIMD_GROUP": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_MTL_SKIP_SCANOUT_AGGRESSIVE": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_MTL_SKIP_SCANOUT_READBACK": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_MTL_SKIP_SCANOUT_SOURCE_READBACK": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_MTL_SURFACE_DAMAGE": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_MTL_SURFACE_LOCK_CACHE": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_MTL_SURFACE_SEED": [
+        "RedNaviMTL/rn_surface_seed.h"
+      ],
+      "RN_MTL_TEST_RETIRE_DELAY_MS": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_MTL_TRACE_SURFACE": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_PROFILE_COMPOSITOR": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_PROFILE_GPU_BATCH": [
+        "RedNaviMTL/rn_vk.c"
+      ],
+      "RN_PROFILE_PIPELINE": [
+        "RedNaviMTL/rn_vk.c"
+      ],
+      "RN_PROFILE_PIPELINE_SECONDS": [
+        "RedNaviMTL/rn_vk.c"
+      ],
+      "RN_PROFILE_TRACE_FILE": [
+        "RedNaviMTL/rn_vk.c"
+      ],
+      "RN_SITES": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_SPV_OVERRIDE_DIR": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_VIDEO_DEBUG": [
+        "RedNaviVideo/rn_vk_video.c"
+      ],
+      "RN_VIDEO_DISABLE": [
+        "RedNaviMTL/rn_vk.c",
+        "RedNaviMTL/rn_vt_bridge.m"
+      ],
+      "RN_VK_BLENDSYNC": [
+        "RedNaviMTL/rn_vk.c"
+      ],
+      "RN_VK_DIR": [
+        "RedNaviMTL/rn_vk.c",
+        "RedNaviVideo/rn_vk_video.c"
+      ],
+      "RN_VK_DIRECT_TRANSFER": [
+        "RedNaviMTL/rn_vk.c"
+      ],
+      "RN_VK_DISABLE_DESCRIPTOR_CACHE": [
+        "RedNaviMTL/rn_vk.c"
+      ],
+      "RN_VK_DISABLE_IMAGE_CACHE": [
+        "RedNaviMTL/rn_vk.c"
+      ],
+      "RN_VK_DISABLE_PIPELINE_CACHE": [
+        "RedNaviMTL/rn_vk.c"
+      ],
+      "RN_VK_DISABLE_RENDER_BATCH": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_VK_DISABLE_SUBALLOC": [
+        "RedNaviMTL/rn_vk.c"
+      ],
+      "RN_VK_DRAWSYNC": [
+        "RedNaviMTL/rn_vk.c"
+      ],
+      "RN_VK_EAGER_SURFACE_ALLOCATION": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_VK_EAGER_TEXTURE_READBACK": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_VK_FORCE_STORE_PROXY": [
+        "RedNaviMTL/rn_vk.c"
+      ],
+      "RN_VK_IMAGE_CACHE_MB": [
+        "RedNaviMTL/rn_vk.c"
+      ],
+      "RN_VK_IMAGE_CACHE_STAGE_MB": [
+        "RedNaviMTL/rn_vk.c"
+      ],
+      "RN_VK_NO_DYNAMIC_STATE": [
+        "RedNaviMTL/rn_vk.c"
+      ],
+      "RN_VK_NO_ORDERED_BLEND": [
+        "RedNaviMTL/rn_vk.c"
+      ],
+      "RN_VK_PIPECACHE_DIR": [
+        "RedNaviMTL/rn_vk.c"
+      ],
+      "RN_VK_SERIAL_SURFACE_COPY": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_VK_SURFACE_RECYCLE": [
+        "RedNaviMTL/rn_vk.c",
+        "RedNaviMTL/rn_vk_selftest.c"
+      ],
+      "RN_VT_BRIDGE_DISABLE": [
+        "RedNaviMTL/rn_vt_bridge.m"
+      ]
+    },
+    "boot_arguments": {
+      "rednavi_accel2": [
+        "RedNaviAccel2/kern_accel2.cpp"
+      ],
+      "rednavi_accel2_cfg": [
+        "RedNaviAccel2/kern_accel2.cpp"
+      ],
+      "rednavi_accel2_delay": [
+        "RedNaviAccel2/kern_accel2.cpp"
+      ],
+      "rednavi_accel2_em_early": [
+        "RedNaviAccel2/kern_accel2.cpp"
+      ],
+      "rednavi_accel2_em_m": [
+        "RedNaviAccel2/kern_accel2.cpp"
+      ],
+      "rednavi_accel2_em_n": [
+        "RedNaviAccel2/kern_accel2.cpp"
+      ],
+      "rednavi_accel2_exp": [
+        "RedNaviAccel2/kern_accel2.cpp"
+      ],
+      "rednavi_accel2_force_ready": [
+        "RedNaviAccel2/kern_accel2.cpp"
+      ],
+      "rednavi_accel2_headless": [
+        "RedNaviAccel2/kern_accel2.cpp"
+      ],
+      "rednavi_accel2_legacy_pipe": [
+        "RedNaviAccel2/kern_accel2.cpp"
+      ],
+      "rednavi_accel2_pipe": [
+        "RedNaviAccel2/kern_accel2.cpp"
+      ],
+      "rednavi_accel2_pipe_class": [
+        "RedNaviAccel2/kern_accel2.cpp"
+      ],
+      "rednavi_accel2_pipe_hand": [
+        "RedNaviAccel2/kern_accel2.cpp"
+      ],
+      "rednavi_accel2_pipe_nores": [
+        "RedNaviAccel2/kern_accel2.cpp"
+      ],
+      "rednavi_accel2_pipe_retain": [
+        "RedNaviAccel2/kern_accel2.cpp"
+      ],
+      "rednavi_accel2_stampfill": [
+        "RedNaviAccel2/kern_accel2.cpp"
+      ],
+      "rednavi_accel2_stampreport": [
+        "RedNaviAccel2/kern_accel2.cpp"
+      ],
+      "rednavi_accel2_stampsize": [
+        "RedNaviAccel2/kern_accel2.cpp"
+      ],
+      "rednavi_accel2_stampslot": [
+        "RedNaviAccel2/kern_accel2.cpp"
+      ],
+      "rednavi_accel2_submit": [
+        "RedNaviAccel2/kern_accel2.cpp"
+      ],
+      "rednavi_accel2_wait": [
+        "RedNaviAccel2/kern_accel2.cpp"
+      ],
+      "rednavi_accel2_wsaa": [
+        "RedNaviAccel2/kern_accel2.cpp"
+      ],
+      "rednavi_accel_answer": [
+        "RedNaviAccel/kern_accel.cpp"
+      ],
+      "rednavi_accel_caps": [
+        "RedNaviAccel/kern_accel.cpp"
+      ],
+      "rednavi_accel_link": [
+        "RedNaviAccel/kern_accel.cpp"
+      ],
+      "rednavi_bo_budget_mb": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_bo_test": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_compute_test": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_dcn_async_flip": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_dcn_dump_unsafe": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_dcn_lab": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_dcn_replay": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_dcn_slots": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_dispatch_gart": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_dispatch_store": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_dispatch_test": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_dmub_cmd": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_dmub_load": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_dmub_min": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_dmub_mode": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_dmub_psp": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_doorbell_s2a": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_doorbell_test": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_dp_init": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_dp_rate": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_dp_train": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_edid": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_fast_wait": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_fb": [
+        "RedNavi/kern_probe.cpp",
+        "RedNaviAccel2/kern_accel2.cpp"
+      ],
+      "rednavi_fb_accbacked": [
+        "RedNaviFB/kern_fb.cpp"
+      ],
+      "rednavi_fb_dependent": [
+        "RedNaviFB/kern_fb.cpp"
+      ],
+      "rednavi_fb_exp": [
+        "RedNaviFB/kern_fb.cpp"
+      ],
+      "rednavi_fb_notify": [
+        "RedNaviFB/kern_fb.cpp"
+      ],
+      "rednavi_fb_pm": [
+        "RedNaviFB/kern_fb.cpp"
+      ],
+      "rednavi_fb_pmreg": [
+        "RedNaviFB/kern_fb.cpp"
+      ],
+      "rednavi_fb_pmtrace": [
+        "RedNaviFB/kern_fb.cpp"
+      ],
+      "rednavi_gart_test": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_gc_awake": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_gc_init": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_gc_load": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_gfx_queue": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_gfx_test": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_gfxclk": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_hang_ms": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_host_import": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_hwcursor": [
+        "RedNaviFB/kern_fb.cpp"
+      ],
+      "rednavi_ih_test": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_irq_sleep": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_keepalive": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_kill_boot_fb": [
+        "RedNaviFB/kern_fb.cpp"
+      ],
+      "rednavi_kiq_pipe": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_kiq_queue": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_kiq_rlc": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_kiq_step": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_kiq_test": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_mes_clean": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_mes_host": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_mes_probe": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_mes_step": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_mmhub": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_mode": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_msi_test": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_mtl_gate": [
+        "RedNaviAccel2/kern_accel2.cpp"
+      ],
+      "rednavi_navi33_allocator_carve_probe": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_dcn_state": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_dma_owner_probe": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_fb": [
+        "RedNavi/kern_probe.cpp",
+        "RedNaviAccel2/kern_accel2.cpp"
+      ],
+      "rednavi_navi33_gfx_gov": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_gfx_gov_max": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_gfx_gov_min": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_gfx_irq": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_gfx_queue": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_gfxclk_max": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_gpu_clock": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_hdmi_frl": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_hdmi_frl_rate": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_hdmi_scdc": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_hpd": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_hpd_poll_ms": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_irq": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_lazy_vm_inv": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_live_scanout": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_modeset": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_native_gart_flush": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_native_mes_step": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_p736_response_read": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_p737_triplet_read": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_p75_sdma_th0": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_p7_step": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_prt": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_smu_metrics": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_unsafe_p4": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_vcn": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_vm": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_vm_direct_pt": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_vram_owner_probe": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_navi33_vram_pool": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_psp_cmd": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_psp_load": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_psp_ring": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_psp_tmr": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_psp_tmr_off_mb": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_psp_toc": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_queue_watch": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_sdma_test": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_share": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_smu": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_smu_enable": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_smu_load": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_smu_setup": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_testpattern": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_uc_anyone": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_userptr_uc": [
+        "RedNavi/kern_probe.cpp"
+      ],
+      "rednavi_vm_publish_maps": [
+        "RedNavi/kern_probe.cpp"
+      ]
+    },
+    "path_literals": {
+      "/Users/Shared/rednavi-air": [
+        "Makefile",
+        "mesa-bridge/refresh_patch.py"
+      ],
+      "/Users/Shared/rednavi-air-cache": [
+        "Makefile",
+        "RedNaviMTL/rn_air.c",
+        "RedNaviMTL/rn_air_cache.h"
+      ],
+      "/Users/Shared/rednavi-boot-failed": [
+        "scripts/rn_gpu_desktop.sh"
+      ],
+      "/Users/Shared/rednavi-dcc": [
+        "RedNaviMTL/rn_vk.c"
+      ],
+      "/Users/Shared/rednavi-dcn-direct": [
+        "RedNaviMTL/compute.m",
+        "RedNaviMTL/rn_air.c",
+        "scripts/rn_gpu_desktop.sh",
+        "scripts/rn_gpu_watchdog.sh",
+        "scripts/rn_perf_trial.sh",
+        "scripts/rn_test_display.sh"
+      ],
+      "/Users/Shared/rednavi-gpu-desktop-state": [
+        "scripts/rn_gpu_desktop.sh",
+        "scripts/rn_perf_trial.sh"
+      ],
+      "/Users/Shared/rednavi-hangs": [
+        "RedNaviMTL/compute.m",
+        "scripts/rn_gpu_watchdog.sh"
+      ],
+      "/Users/Shared/rednavi-live": [
+        "scripts/rn_anim_capture.sh",
+        "scripts/rn_desktop_seed_ab.sh",
+        "scripts/rn_gpu_desktop.sh",
+        "scripts/rn_gpu_watchdog.sh",
+        "scripts/rn_perf_trial.sh"
+      ],
+      "/Users/Shared/rednavi-log": [
+        "RedNaviMTL/compute.m",
+        "RedNaviMTL/plugin.m"
+      ],
+      "/Users/Shared/rednavi-logdraws": [
+        "RedNaviMTL/compute.m"
+      ],
+      "/Users/Shared/rednavi-magenta": [
+        "RedNaviMTL/compute.m"
+      ],
+      "/Users/Shared/rednavi-nodirectscan": [
+        "RedNaviMTL/compute.m"
+      ],
+      "/Users/Shared/rednavi-off": [
+        "RedNaviMTL/compute.m",
+        "scripts/rn_gpu_desktop.sh",
+        "scripts/rn_gpu_desktop_boot.sh",
+        "scripts/rn_gpu_watchdog.sh",
+        "scripts/rn_perf_trial.sh",
+        "scripts/rn_test_display.sh"
+      ],
+      "/Users/Shared/rednavi-on": [
+        "RedNaviMTL/compute.m",
+        "scripts/rn_gpu_desktop.sh",
+        "scripts/rn_m6_isolated_run.sh"
+      ],
+      "/Users/Shared/rednavi-passdump-arm": [
+        "RedNaviMTL/compute.m"
+      ],
+      "/Users/Shared/rednavi-passdump-live": [
+        "RedNaviMTL/compute.m"
+      ],
+      "/Users/Shared/rednavi-probe-display": [
+        "RedNaviMTL/compute.m"
+      ],
+      "/Users/Shared/rednavi-scandump": [
+        "RedNaviMTL/compute.m"
+      ],
+      "/Users/Shared/rednavi-sim-env": [
+        "RedNaviMTL/plugin.m"
+      ],
+      "/Users/Shared/rednavi-trace": [
+        "RedNaviMTL/compute.m"
+      ],
+      "/Users/Shared/rednavi-video": [
+        "Makefile",
+        "RedNaviVideo/rn_vk_video.c"
+      ],
+      "/private/tmp/rednavi-accel2-install.XXXXXX": [
+        "scripts/install_accel2_kext.sh"
+      ],
+      "/private/tmp/rednavi-coredisplay.XXXXXX": [
+        "scripts/rn_enable_display.sh"
+      ],
+      "/private/tmp/rednavi-mtl-install.XXXXXX": [
+        "scripts/rn_stage_mtl_bundle.sh"
+      ],
+      "/private/tmp/rednavi-pipeline-a.log": [
+        "scripts/rn_desktop_seed_ab.sh"
+      ],
+      "/private/tmp/rednavi-pipeline-b.log": [
+        "scripts/rn_desktop_seed_ab.sh"
+      ],
+      "/private/tmp/rednavi-pipeline.log": [
+        "scripts/rn_perf_trial.sh"
+      ],
+      "/private/var/tmp/rednavi-air-cache-": [
+        "RedNaviMTL/rn_air.c"
+      ],
+      "/private/var/tmp/rednavi-air-cache-%d": [
+        "RedNaviMTL/rn_air.c"
+      ],
+      "/private/var/tmp/rednavi-metal-%d.log": [
+        "RedNaviMTL/plugin.m"
+      ],
+      "/private/var/tmp/rednavi-scan-": [
+        "RedNaviMTL/compute.m"
+      ],
+      "/private/var/tmp/rednavi-scan-%u.png": [
+        "RedNaviMTL/compute.m"
+      ],
+      "/private/var/tmp/rednavi-trace-": [
+        "RedNaviMTL/compute.m"
+      ],
+      "/private/var/tmp/rednavi-trace-%u.png": [
+        "RedNaviMTL/compute.m"
+      ],
+      "/tmp/rednavi-metal-": [
+        "RedNaviMTL/plugin.m",
+        "scripts/install_mtl_stub.sh"
+      ],
+      "/tmp/rednavi-metal-%d.log": [
+        "RedNaviMTL/plugin.m"
+      ],
+      "/tmp/rednavi-metal.log": [
+        "scripts/install_mtl_stub.sh"
+      ]
+    },
+    "make_defaults": {
+      "HOST_CXX": [
+        "Makefile"
+      ],
+      "RN_AIR_ALLOWED_HASH": [
+        "Makefile"
+      ],
+      "RN_AIR_CACHE_DIR": [
+        "Makefile"
+      ],
+      "RN_AIR_DIR": [
+        "Makefile"
+      ],
+      "RN_FFMPEG_DIR": [
+        "Makefile"
+      ],
+      "RN_FW_ASIC": [
+        "Makefile"
+      ],
+      "RN_FW_DIR": [
+        "Makefile"
+      ],
+      "RN_LLVM_DIR": [
+        "Makefile"
+      ],
+      "RN_OUT_SUFFIX": [
+        "Makefile"
+      ],
+      "RN_RADV_DYLIB": [
+        "Makefile"
+      ],
+      "RN_SIGN_ID": [
+        "Makefile"
+      ]
+    }
+  }
+}
