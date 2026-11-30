@@ -37,6 +37,11 @@ Goal: a real framebuffer on the card, driven by our own kext (DCN 3.2 display en
 
 ## Status
 
+> **CoreSimulator experiment · non-hardware validation.** This branch tests a
+> process-local AIR translation cache for Xcode Simulator workers. See
+> [the CoreSimulator experiment](docs/M6_AIR_TRANSLATOR_LICENCE.md#experimental-coresimulator-air-cache)
+> for the opt-in and the CPU-only fixture.
+
 **Navi33 development branch:** RX 7600 hardware initialization remains guarded.
 The shared native backend now validates complete DMA mappings before GART
 publication and uses an explicit MES workspace for host/VRAM access; see
