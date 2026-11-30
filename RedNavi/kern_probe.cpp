@@ -9646,8 +9646,7 @@ void RedNaviProbe::navi33ApplyEdidLinkCaps() {
     navi33Link.hdmiScdcPresent = (edidInfo.scdc_present != 0u);
     navi33Link.hdmiLte340Scramble = (edidInfo.lte_340mcsc_scramble != 0u);
     navi33Link.hdmiMaxFrlRate = edidInfo.max_frl_rate;
-    const uint32_t edidMaxMhz = (edidInfo.hdmi || edidInfo.hf_vsdb) ? edidInfo.max_tmds_mhz : 0u;
-    navi33Link.maxTmdsKhz = tmdsLimitKhz(navi33Link.type, edidMaxMhz,
+    navi33Link.maxTmdsKhz = tmdsLimitKhz(navi33Link.type, edidInfo.max_tmds_mhz,
                                          navi33Link.hdmiScdcPresent && navi33Link.hdmiScdcAllowed);
 }
 
@@ -10545,7 +10544,7 @@ void RedNaviProbe::navi33HandleHpdEvent(uint8_t hpdSel, rn_navi33::modeset::HpdE
                         d->release();
                     }
                     if (switchedConnector) {
-                        const bool sinkHdmi = (edidInfo.hdmi != 0u || edidInfo.hf_vsdb != 0u);
+                        const bool sinkHdmi = edidInfo.hdmi || edidInfo.hf_vsdb || edidInfo.hf_scdb;
                         targetLink.type = sinkHdmi ? LinkType::Hdmi : LinkType::Dvi;
                         targetLink.digMode = sinkHdmi ? 3u : 2u;
                         navi33Link = targetLink;

@@ -5608,12 +5608,21 @@ enabled it then prepares the HDMI/DVI path in `navi33PrepareModeset`.
 * finds the DDC line of the connector from the I2C registers the GOP left
   (`pickDdcLine`) and reads the EDID through the I2C engine of the display
   (`i2cReadBlock`, one transaction per 128-byte block with one retry);
-* publishes the EDID (`edid`, parsed into the mode list like the other
-  cards) and builds `navi33ModeTimings`/`navi33FbModes`: entry 0 is always
-  the mode on the wire, then every EDID mode `modeSupportedOnLink` accepts
-  — inside the TMDS limit of the monitor (`tmdsLimitKhz`, capped at 340 MHz
-  because scrambling is not done), inside the DISPCLK with 1.75% headroom,
-  and with a surface that fits the scanout slots.
+* publishes the EDID (`edid`) and builds `navi33ModeTimings` and
+  `navi33FbModes`. Entry 0 is the mode on the wire. The driver adds EDID
+  modes that fit the link, the DISPCLK with 1.75% headroom, and the scanout
+  slots. CTA video blocks can describe ultrawide 2560×1080 and DCI 4K
+  4096×2160 timings, including extended VICs 218 and 219.
+
+HDMI Forum VSDB and SCDB both supply TMDS, SCDC and FRL capabilities.
+TMDS is capped at 340 MHz by default for sinks without usable SCDC and
+can reach 600 MHz when the sink advertises the bandwidth and SCDC.
+`rednavi_navi33_hdmi_frl=1` opts into HDMI 2.1 FRL. FRL requires a
+successful training pass and an acknowledged `FRL_START`. An FRL failure
+can fall back to TMDS when the requested timing fits. A required SCDC
+configuration failure reports `failed_step=16` before enabling the
+transmitter for the requested mode. A user-initiated mode change then
+tries the previous timing and preserves its TMDS or FRL choice.
 
 `RedNaviFB` then lists those modes and `setDisplayMode` calls the platform
 function `rednavi-set-mode` with the index of the entry; `navi33SetModeLive`
