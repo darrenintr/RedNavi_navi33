@@ -57,7 +57,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: KhronosGroup/Vulkan-Headers
-          ref: 29f979ee5aa58b7b005f805ea8df7a855c39ff37 # v1.3.296
+          ref: 88487f687f3100ebe1d3559a8a34d971ee85b977 # v1.4.368
           path: build/toolchain/vulkan-headers
           persist-credentials: false
       - name: Check the AIR cache with a fake translator
