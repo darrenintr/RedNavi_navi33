@@ -1721,7 +1721,7 @@ static int inline_execute_main(const char *path, const char *dir) {
         const uint32_t trials[2][3] = {{7, 11, 13}, {5, 17, 23}};
         id<MTLArgumentEncoder> enc = [f newArgumentEncoderWithBufferIndex:0];
         if (!enc || enc.encodedLength != 32 || enc.alignment != 16) { fprintf(stderr, "no inline encoder for inline_probe buffer 0\n"); goto done; }
-        c = rn_build_compute_kernel(vk, f, NULL, 0, metalIndex, kind, count, &ndesc, NULL, NULL, NULL, NULL, &why);
+        c = rn_build_compute_kernel(vk, f, nil, NULL, 0, metalIndex, kind, count, &ndesc, NULL, NULL, NULL, NULL, &why);
         if (!c) { fprintf(stderr, "the translator or the CPU profile refused inline_probe: %s\n", why.UTF8String); goto done; }
         if (ndesc != 2 || count[0] != 1 || count[1] != 1) { fprintf(stderr, "unexpected bindings: %u descriptors\n", ndesc); goto done; }
         in = rn_vk_buffer_create(vk, 64);
@@ -2460,6 +2460,61 @@ static MTLCommandBufferStatus compute_grid_cb(id<MTLCommandQueue> q, void (^body
     return cb.status;
 }
 
+static int linked_compute_main(const char *kernelPath, const char *definitionsPath, const char *dir) {
+    @autoreleasepool {
+        if (!rn_test_swiftshader_dir(dir)) return 2;
+        NSData *definitions = [NSData dataWithContentsOfFile:@(definitionsPath)];
+        RedNaviMTLFunction *kernel = [RedNaviMTLFunction new];
+        kernel->name = @"linked_kernel";
+        kernel->bitcode = [NSData dataWithContentsOfFile:@(kernelPath)];
+        kernel->type = MTLFunctionTypeKernel;
+        if (!kernel->bitcode.length || !definitions.length) return 1;
+        MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
+        desc.computeFunction = (id)kernel;
+        NSError *error = nil;
+        RedNaviMTLComputePipelineState *missing = rn_pso_from_compute_descriptor(nil, desc, NULL, &error);
+        if ((missing && missing->c) || ![error.localizedDescription containsString:@"callback"]) {
+            fprintf(stderr, "missing callback did not fail with a symbol diagnostic\n");
+            return 1;
+        }
+        id<MTLCommandQueue> queue = (id)[[RedNaviMTLCommandQueue alloc] initWithDevice:nil];
+        RedNaviMTLBuffer *out = [[RedNaviMTLBuffer alloc] initWithDevice:nil length:8 options:MTLResourceStorageModeShared];
+        if (!queue || !out.contents) return 1;
+        uint32_t *words = out.contents;
+        NSArray<NSString *> *definitionsToLink = @[@"linked_add", @"linked_multiply"];
+        const uint32_t expected[] = {7, 12};
+        for (NSUInteger i = 0; i < definitionsToLink.count; i++) {
+            RedNaviMTLFunction *definition = [RedNaviMTLFunction new];
+            definition->name = definitionsToLink[i];
+            definition->type = MTLFunctionTypeVisible;
+            definition->bitcode = definitions;
+            definition->specializedName = @"callback";
+            definition->isSpecialized = YES;
+            MTLLinkedFunctions *links = [MTLLinkedFunctions new];
+            if (i == 0) links.privateFunctions = @[(id)definition];
+            else links.functions = @[(id)definition];
+            desc.linkedFunctions = links;
+            RedNaviMTLComputePipelineState *pipeline = rn_pso_from_compute_descriptor(nil, desc, NULL, &error);
+            if (!pipeline || !pipeline->c || error) {
+                fprintf(stderr, "linked compute pipeline failed: %s\n", error.localizedDescription.UTF8String ?: "no pipeline");
+                return 1;
+            }
+            words[0] = words[1] = 0xA5A5A5A5u;
+            const MTLCommandBufferStatus status = compute_grid_cb(queue, ^(id<MTLComputeCommandEncoder> e) {
+                [e setComputePipelineState:(id)pipeline];
+                [e setBuffer:(id)out offset:0 atIndex:0];
+                [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            });
+            if (status != MTLCommandBufferStatusCompleted || words[0] != expected[i] || words[1] != 0xA5A5A5A5u) {
+                fprintf(stderr, "callback %s produced %u and guard %#x\n", definition->name.UTF8String, words[0], words[1]);
+                return 1;
+            }
+        }
+        puts("linked-compute: missing symbol refused, two definitions under one alias produced 7 and 12 with guards intact");
+        return 0;
+    }
+}
+
 static int compute_grid_main(const char *path, const char *dir, BOOL hardware) {
     @autoreleasepool {
         if (hardware) {
@@ -2929,6 +2984,10 @@ static int read_library(const char *path) {
 }
 
 int main(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "--linked-compute")) {
+        if (argc != 5) { fprintf(stderr, "usage: %s --linked-compute KERNEL.bc DEFINITIONS.bc DIR\n", argv[0]); return 2; }
+        return linked_compute_main(argv[2], argv[3], argv[4]);
+    }
     if (argc == 3 && !strcmp(argv[1], "--read-library")) return read_library(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--inline-air")) return inline_air_main(argv[2], YES);
     if (argc >= 2 && !strcmp(argv[1], "--inline-execute") && argc != 4) {

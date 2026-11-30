@@ -3,13 +3,14 @@
 
 // Runs every function of a .metallib through the plug-in's translator interface (RedNaviMTL/rn_air.c, metallib.c) and the librn_air2spirv.dylib in DIR, and counts what works and why
 // the rest does not. Read-only: it writes nothing but a summary. A way to measure how much of a real shader library (the ones that ship in macOS, for instance) the translator covers.
-//   tools/air_batch FILE.metallib DIR [stride [max]]     (stride n: every n-th function; max: stop after that many tried)
+// Optional compute inputs: --link SYMBOL FUNCTION FILE.bc and --uint-constant INDEX VALUE.
 #include "../RedNaviMTL/metallib.h"
 #include "../RedNaviMTL/rn_air.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <errno.h>
 #include "air_spirv_validate.h"
 
 void rn_log(const char *fmt, ...) { (void)fmt; }
@@ -17,6 +18,33 @@ void rn_log(const char *fmt, ...) { (void)fmt; }
 typedef struct { char key[160]; unsigned n; char example[128]; } bucket;
 static bucket buckets[200];
 static unsigned nbuckets;
+
+static unsigned char *read_file(const char *path, size_t *size) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { perror(path); return NULL; }
+    unsigned char *data = NULL;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        long end = ftell(f);
+        if (end > 0 && fseek(f, 0, SEEK_SET) == 0) {
+            data = malloc((size_t)end);
+            if (data && fread(data, 1, (size_t)end, f) == (size_t)end) *size = (size_t)end;
+            else { free(data); data = NULL; }
+        }
+    }
+    fclose(f);
+    if (!data) fprintf(stderr, "cannot read %s\n", path);
+    return data;
+}
+
+static int parse_u32(const char *text, uint32_t *out) {
+    if (!isdigit((unsigned char)text[0])) return 0;
+    char *end;
+    errno = 0;
+    unsigned long value = strtoul(text, &end, 0);
+    if (errno || *end || value > UINT32_MAX) return 0;
+    *out = (uint32_t)value;
+    return 1;
+}
 
 // the message with names, numbers and addresses cut out, so that the same reason groups together
 static void normalise(const char *err, char *out, size_t n) {
@@ -29,14 +57,40 @@ static void normalise(const char *err, char *out, size_t n) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 3) { puts("usage: air_batch FILE.metallib DIR [stride [max]]"); return 2; }
-    const unsigned stride = argc > 3 ? (unsigned)atoi(argv[3]) : 1, max = argc > 4 ? (unsigned)atoi(argv[4]) : 1u << 30;
+    if (argc < 3) {
+        puts("usage: air_batch FILE.metallib DIR [stride [max]] [--link SYMBOL FUNCTION FILE.bc]... [--uint-constant INDEX VALUE]...");
+        return 2;
+    }
+    uint32_t stride = 1, max = UINT32_MAX;
+    unsigned nlinks = 0, nconsts = 0;
+    const size_t nargs = (size_t)argc;
+    rn_air_linked_function *links = calloc(nargs, sizeof(*links));
+    rn_air_const *consts = calloc(nargs, sizeof(*consts));
+    uint32_t *values = calloc(nargs, sizeof(*values));
+    if (!links || !consts || !values) return 1;
+    int arg = 3;
+    if (arg < argc && strncmp(argv[arg], "--", 2) && (!parse_u32(argv[arg++], &stride) || !stride)) return 2;
+    if (arg < argc && strncmp(argv[arg], "--", 2) && !parse_u32(argv[arg++], &max)) return 2;
+    while (arg < argc) {
+        const char *option = argv[arg++];
+        if (!strcmp(option, "--link") && argc - arg >= 3) {
+            rn_air_linked_function *link = &links[nlinks++];
+            link->link_name = argv[arg++];
+            link->name = argv[arg++];
+            link->bitcode = read_file(argv[arg++], &link->bytes);
+            if (!link->bitcode) return 1;
+        } else if (!strcmp(option, "--uint-constant") && argc - arg >= 2) {
+            uint32_t index;
+            if (!parse_u32(argv[arg++], &index) || index > INT32_MAX || !parse_u32(argv[arg++], &values[nconsts])) return 2;
+            consts[nconsts] = (rn_air_const){(int32_t)index, NULL, sizeof(values[nconsts]), &values[nconsts]};
+            nconsts++;
+        } else { fprintf(stderr, "invalid option: %s\n", option); return 2; }
+    }
     // This is a coverage test, not a cache warmer. Never publish unvalidated modules.
     setenv("RN_AIR_NO_CACHE", "1", 1);
-    FILE *f = fopen(argv[1], "rb");
-    if (!f) { perror(argv[1]); return 1; }
-    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-    unsigned char *d = malloc(n); if (fread(d, 1, n, f) != (size_t)n) return 1; fclose(f);
+    size_t n;
+    unsigned char *d = read_file(argv[1], &n);
+    if (!d) return 1;
     // Some system libraries (QuartzCore's) are a fat file with one metallib per target: the slice is chosen by AIR_SLICE (default 0)
     if (n > 8 && d[0] == 0xca && d[1] == 0xfe && d[2] == 0xba && d[3] == 0xbe) {
         const unsigned nslices = (d[4] << 24) | (d[5] << 16) | (d[6] << 8) | d[7];
@@ -65,11 +119,17 @@ int main(int argc, char **argv) {
         puts("no such function"); return 1;
     }
     for (unsigned i = 0; i < total && tried < max; i += stride) {
-        const unsigned t = fn[i].type < 3 ? fn[i].type : 2;
+        const unsigned t = fn[i].type;
+        if (t >= 3) continue;
         rn_air_kernel_info info; memset(&info, 0, sizeof(info));
         uint32_t *spv = NULL; size_t bytes = 0; char err[400] = "";
         const int stage = t == 0 ? RN_AIR_VERTEX : t == 1 ? RN_AIR_FRAGMENT : RN_AIR_KERNEL;
-        int rc = rn_air_translate_stage(argv[2], stage, d + fn[i].bitcode_off, fn[i].bitcode_size, fn[i].name, &info, &spv, &bytes, err, sizeof(err));
+        rn_air_compute_resources resources = {0};
+        int rc = stage == RN_AIR_KERNEL
+            ? rn_air_translate_compute_linked(argv[2], d + fn[i].bitcode_off, fn[i].bitcode_size, fn[i].name,
+                consts, nconsts, NULL, 0, links, nlinks, &info, &spv, &bytes, &resources, err, sizeof(err))
+            : rn_air_translate_stage(argv[2], stage, d + fn[i].bitcode_off, fn[i].bitcode_size, fn[i].name, &info, &spv, &bytes, err, sizeof(err));
+        free(resources.data);
         tried++;
         if (!rc) {
             rc = rn_air_validate_spirv(argv[2], spv, bytes, err, sizeof(err));
@@ -86,5 +146,6 @@ int main(int argc, char **argv) {
     printf("tried %u: validated %u vertex, %u fragment, %u kernel; %u failed external SPIR-V validation\n",
            tried, ok[0], ok[1], ok[2], invalid);
     for (unsigned b = 0; b < nbuckets; b++) printf("  %5u x %s\n         e.g. %s\n", buckets[b].n, buckets[b].key, buckets[b].example);
-    return 0;
+    // Refusals are coverage results. Failure to validate any emitted module fails the run.
+    return invalid != 0;
 }

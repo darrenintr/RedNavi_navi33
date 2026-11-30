@@ -28,6 +28,8 @@ xcrun clang -Wno-override-module -x ir -emit-llvm -c tests/host/metal_msaa_sampl
 xcrun clang -Wno-override-module -x ir -emit-llvm -c tests/host/metal_compute_grid.ll -o "$tmp/grid.bc" || exit 1
 xcrun clang -Wno-override-module -x ir -emit-llvm -c tests/host/metal_depth_compare.ll -o "$tmp/compare.bc" || exit 1
 xcrun clang -Wno-override-module -x ir -emit-llvm -c tests/host/metal_kernel_facts.ll -o "$tmp/facts.bc" || exit 1
+xcrun clang -Wno-override-module -x ir -emit-llvm -c tests/host/metal_linked_kernel.ll -o "$tmp/linked-kernel.bc" || exit 1
+xcrun clang -Wno-override-module -x ir -emit-llvm -c tests/host/metal_linked_definitions.ll -o "$tmp/linked-definitions.bc" || exit 1
 
 status=0
 export RN_VK_DIR="$tmp/vk" RN_AIR_NO_CACHE=1 RN_VK_DISABLE_PIPELINE_CACHE=1 RN_VIDEO_DISABLE=1
@@ -55,6 +57,8 @@ for gpu in 1 0; do
 done
 echo "== compute-grid (dispatch geometry through a real compute encoder)"
 RN_AIR_TRANSLATOR_DIR="$translator" ./build/metal_command_lifecycle_test --compute-grid "$tmp/grid.bc" "$tmp/vk" || { echo "compute-grid: FAILED ($?)"; status=1; }
+echo "== linked-compute (visible AIR functions from a Metal pipeline descriptor)"
+RN_AIR_TRANSLATOR_DIR="$translator" ./build/metal_command_lifecycle_test --linked-compute "$tmp/linked-kernel.bc" "$tmp/linked-definitions.bc" "$tmp/vk" || { echo "linked-compute: FAILED ($?)"; status=1; }
 echo "== depth-compare (comparison by the shader's use of a sampler, bound and constexpr)"
 RN_AIR_TRANSLATOR_DIR="$translator" ./build/metal_command_lifecycle_test --depth-compare "$tmp/compare.bc" "$tmp/vk" || { echo "depth-compare: FAILED ($?)"; status=1; }
 echo "== kernel-facts (static threadgroup memory and the function's thread cap)"

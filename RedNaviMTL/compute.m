@@ -1933,6 +1933,7 @@ typedef struct {
     BOOL dyn;                        // translated kernel with the grid in push constants: run with rn_vk_dispatch_threads
     unsigned localSize[3];
     RedNaviMTLFunction *fn;          // retained when tgMask != 0 to specialize dynamic threadgroup lengths
+    NSArray<RedNaviMTLFunction *> *linkedFunctions;
     NSString *kernelName;            // the name of the kernel, for the log of a refused dispatch
     uint32_t tgMask;                 // bit i set when the kernel uses [[threadgroup(i)]]
     os_unfair_lock tgLock;
@@ -8484,11 +8485,13 @@ static NSData *rn_fc_storage(NSArray<NSDictionary *> *fcs) {
     NSString *name;
     MTLFunctionType type;
     NSData *bitcode;
+    NSString *specializedName;
     id<MTLDevice> dev;
     NSString *label_;
     NSArray<NSDictionary *> *fcs;                    // function constants: @"index" (NSNumber) or @"name", and @"data" (NSData)
     uint32_t msTexMask;
     BOOL isGL;
+    BOOL isSpecialized;
     os_unfair_lock shaLock;
     uint8_t bitcodeSha256[CC_SHA256_DIGEST_LENGTH];
     BOOL hasBitcodeSha256;
@@ -8527,7 +8530,7 @@ static RedNaviMTLFunction *rn_gl_function(id f, id<MTLDevice> dev, NSString **wh
 @implementation RedNaviMTLFunction
 + (void)load { class_addProtocol(self, @protocol(MTLFunction)); }
 - (id<MTLDevice>)device { return dev; }
-- (NSString *)name { return name; }
+- (NSString *)name { return specializedName ?: name; }
 - (NSString *)label { return label_; }
 - (void)setLabel:(NSString *)l { label_ = [l copy]; }
 - (MTLFunctionType)functionType { return type; }
@@ -8683,6 +8686,7 @@ static RedNaviMTLFunction *rn_gl_function(id f, id<MTLDevice> dev, NSString **wh
     if (!c) { if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorFunctionNotFound userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Function %@ was not found in the library", functionName]}]; return nil; }
     NSString *why = nil;
     c->fcs = rn_capture_constants(constantValues, &why);
+    c->isSpecialized = YES;
     if (getenv("RN_LOG_CONSTANTS")) for (NSDictionary *d in c->fcs) {
         const uint8_t *p = [d[@"data"] bytes]; NSUInteger n = [d[@"data"] length]; char hex[40] = ""; for (NSUInteger i = 0; i < n && i < 16; i++) snprintf(hex + 2 * i, 3, "%02x", p[i]);
         rn_log("  constant %s = %s", d[@"index"] ? [[d[@"index"] description] UTF8String] : [d[@"name"] UTF8String], hex);
@@ -8697,8 +8701,9 @@ static RedNaviMTLFunction *rn_gl_function(id f, id<MTLDevice> dev, NSString **wh
 - (id<MTLFunction>)newFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor error:(NSError **)error {
     if (error) *error = nil;
     if (descriptor.binaryArchives.count || descriptor.options) rn_log("newFunctionWithDescriptor: binary archives and options are ignored");
-    if (descriptor.specializedName) rn_log("newFunctionWithDescriptor: specializedName is ignored");
-    return [self newFunctionWithName:descriptor.name constantValues:descriptor.constantValues error:error];
+    RedNaviMTLFunction *f = (RedNaviMTLFunction *)[self newFunctionWithName:descriptor.name constantValues:descriptor.constantValues error:error];
+    if (f && f->type == MTLFunctionTypeVisible) f->specializedName = [descriptor.specializedName copy];
+    return (id)f;
 }
 - (void)newFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor completionHandler:(void (^)(id<MTLFunction>, NSError *))completionHandler {
     MTLFunctionDescriptor *descCopy = [descriptor copy];
@@ -9028,7 +9033,8 @@ static NSArray<RedNaviMTLBinding *> *rn_build_reflection_bindings(int stage, BOO
     return out;
 }
 
-static rn_vk_compute *rn_build_compute_kernel(rn_vk *vk, RedNaviMTLFunction *f, const rn_air_tg *tgs, unsigned ntgs,
+static rn_vk_compute *rn_build_compute_kernel(rn_vk *vk, RedNaviMTLFunction *f, NSArray<RedNaviMTLFunction *> *linked,
+    const rn_air_tg *tgs, unsigned ntgs,
     unsigned metalIndex[RN_VK_MAX_BINDINGS], unsigned kind[RN_VK_MAX_BINDINGS], unsigned count[RN_VK_MAX_BINDINGS], unsigned *outNbind,
     uint32_t *outTgMask, unsigned outLocalSize[3], uint32_t outFacts[2], NSArray<RedNaviMTLBinding *> * __autoreleasing *outReflBindings, NSString **outWhy) {
     char err[300] = "";
@@ -9040,9 +9046,30 @@ static rn_vk_compute *rn_build_compute_kernel(rn_vk *vk, RedNaviMTLFunction *f, 
     if (!fcStore) { *outWhy = @"too many function constants"; return NULL; }
     const rn_air_const *fcc = fcStore.length ? fcStore.bytes : NULL;
     const unsigned nfc = (unsigned)f->fcs.count;
+    NSArray<RedNaviMTLFunction *> * __attribute__((objc_precise_lifetime)) linkOwners = linked;
+    if (linked.count > UINT_MAX || linked.count > SIZE_MAX / sizeof(rn_air_linked_function)) {
+        *outWhy = @"too many linked functions";
+        return NULL;
+    }
+    NSMutableData * __attribute__((objc_precise_lifetime)) linkStore = nil;
+    NSMutableArray<NSData *> * __attribute__((objc_precise_lifetime)) linkedConstants = nil;
+    if (linked.count) {
+        linkStore = [NSMutableData dataWithLength:linked.count * sizeof(rn_air_linked_function)];
+        linkedConstants = [NSMutableArray arrayWithCapacity:linked.count];
+        rn_air_linked_function *args = linkStore.mutableBytes;
+        if (!args) { *outWhy = @"cannot allocate the linked function list"; return NULL; }
+        for (RedNaviMTLFunction *callee in linkOwners) {
+            NSData *constants = rn_fc_storage(callee->fcs);
+            if (!constants) { *outWhy = @"too many linked function constants"; return NULL; }
+            [linkedConstants addObject:constants];
+            *args++ = (rn_air_linked_function){callee->bitcode.bytes, callee->bitcode.length,
+                callee->name.UTF8String, callee->specializedName.UTF8String, constants.bytes,
+                (uint32_t)callee->fcs.count, callee->isSpecialized};
+        }
+    }
     rn_air_compute_resources res = {0};
-    if (rn_air_translate_compute_resources(NULL, f->bitcode.bytes, f->bitcode.length, f->name.UTF8String,
-            fcc, nfc, tgs, ntgs, &info, &spv, &spvBytes, &res, err, sizeof(err))) {
+    if (rn_air_translate_compute_linked(NULL, f->bitcode.bytes, f->bitcode.length, f->name.UTF8String,
+            fcc, nfc, tgs, ntgs, linkStore.bytes, (unsigned)linked.count, &info, &spv, &spvBytes, &res, err, sizeof(err))) {
         *outWhy = [NSString stringWithUTF8String:err];
         return NULL;
     }
@@ -9146,7 +9173,7 @@ static const RNComputeTGVariant *rn_compute_variant_for(RedNaviMTLComputePipelin
     if (!fresh) { *outWhy = @"out of memory"; return NULL; }
     memcpy(fresh->tgs, tgs, ntgs * sizeof(*tgs));
     fresh->ntgs = ntgs;
-    fresh->c = rn_build_compute_kernel(vk, p->fn, tgs, ntgs, fresh->metalIndex, fresh->kind, fresh->count, &fresh->nbind, NULL, NULL, NULL, NULL, outWhy);
+    fresh->c = rn_build_compute_kernel(vk, p->fn, p->linkedFunctions, tgs, ntgs, fresh->metalIndex, fresh->kind, fresh->count, &fresh->nbind, NULL, NULL, NULL, NULL, outWhy);
     if (!fresh->c) {
         rn_log("compute pipeline %s threadgroup variant failed: %s", p->fn->name.UTF8String, (*outWhy).UTF8String);
         free(fresh);
@@ -9213,7 +9240,13 @@ static RedNaviMTLFunction *rn_ensure_function(id<MTLDevice> dev, id fobj) {
             if (lib) {
                 RedNaviMTLFunction *found = (RedNaviMTLFunction *)[lib newFunctionWithName:fname];
                 if (!found && lib->names.count == 1) found = (RedNaviMTLFunction *)[lib newFunctionWithName:lib->names[0]];
-                if (found) return found;
+                if (found) {
+                    if (found->type == MTLFunctionTypeVisible && ![found->name isEqualToString:fname]) {
+                        found->specializedName = [fname copy];
+                        found->isSpecialized = YES;
+                    }
+                    return found;
+                }
             }
         }
         if (bc.length) {
@@ -9368,13 +9401,28 @@ static void rn_compute_pso_cache_store(NSData *key, RedNaviMTLComputePipelineSta
 
 // A compute pipeline state from a function of a library: the function's bitcode goes to the translator (rn_air.h), the SPIR-V to RADV.
 static id rn_pso_from_function_opts(id<MTLDevice> dev, id fobj, NSString *label, NSUInteger maxTotalThreads,
-                                     MTLComputePipelineReflection * __autoreleasing *reflection, NSError **error) {
+                                     MTLLinkedFunctions *links, MTLComputePipelineReflection * __autoreleasing *reflection, NSError **error) {
     if (error) *error = nil;
     if (reflection) *reflection = nil;
     RedNaviMTLFunction *f = rn_ensure_function(dev, fobj);
     NSString *why = nil;
     if (!f) why = @"the function is not from a RedNavi library";
     else if (f->type != MTLFunctionTypeKernel) why = @"only kernel functions are supported";
+    NSMutableArray<RedNaviMTLFunction *> *linked = nil;
+    if (!why && (links.binaryFunctions.count || links.groups.count)) {
+        why = @"compute binary functions and linked call-site groups are unsupported";
+    } else if (!why && (links.functions.count || links.privateFunctions.count)) {
+        linked = [NSMutableArray array];
+        NSArray *functions = [links.functions ?: @[] arrayByAddingObjectsFromArray:links.privateFunctions ?: @[]];
+        for (id<MTLFunction> raw in functions) {
+            RedNaviMTLFunction *callee = rn_ensure_function(dev, raw);
+            if (!callee || callee->type != MTLFunctionTypeVisible || !callee->bitcode.length || !callee->name.length) {
+                why = [NSString stringWithFormat:@"linked function %@ has no visible AIR definition", raw.name];
+                break;
+            }
+            [linked addObject:callee];
+        }
+    }
     rn_vk *vk = why ? NULL : rn_vk_shared();
     if (!why && !vk) why = @"RADV is not available";
     const NSUInteger deviceLimit = vk ? rn_vk_max_compute_threads(vk) : 0;
@@ -9386,7 +9434,7 @@ static id rn_pso_from_function_opts(id<MTLDevice> dev, id fobj, NSString *label,
     }
     const NSUInteger clampedMaxThreads = (maxTotalThreads > 0 && maxTotalThreads <= deviceLimit) ? maxTotalThreads : 0;
     NSData *cacheKey = nil;
-    if (!why && rn_pso_cache_enabled()) {
+    if (!why && !linked.count && rn_pso_cache_enabled()) {
         const uint64_t start = rn_profile_start();
         cacheKey = rn_compute_pso_cache_key(dev, vk, f, label, clampedMaxThreads);
         RedNaviMTLComputePipelineState *hit = rn_compute_pso_cache_lookup(cacheKey, reflection != NULL);
@@ -9405,11 +9453,12 @@ static id rn_pso_from_function_opts(id<MTLDevice> dev, id fobj, NSString *label,
         uint32_t tgMask = 0;
         NSArray<RedNaviMTLBinding *> *reflBindings = nil;
         uint32_t facts[2] = {0, 0};
-        rn_vk_compute *c = rn_build_compute_kernel(vk, f, NULL, 0, metalIndex, kind, count, &n, &tgMask, localSize, facts, reflection ? &reflBindings : NULL, &why);
+        rn_vk_compute *c = rn_build_compute_kernel(vk, f, linked, NULL, 0, metalIndex, kind, count, &n, &tgMask, localSize, facts, reflection ? &reflBindings : NULL, &why);
         if (c) {
             RedNaviMTLComputePipelineState *p = [RedNaviMTLComputePipelineState new];
             p->c = c; p->nbind = n; p->push = 0; p->pushIndex = 0xffffffffu; p->spec = YES; p->dyn = YES; p->dev = dev;
             p->tgMask = tgMask; p->fn = tgMask ? f : nil;
+            p->linkedFunctions = tgMask ? [linked copy] : nil;
             p->kernelName = f->name;
             if (label) p->label_ = [label copy];
             // The least of the descriptor's request, the function's own cap ([[max_total_threads_per_threadgroup(n)]] or a required work-group size) and the device limit.
@@ -9442,12 +9491,12 @@ static id rn_pso_from_function_opts(id<MTLDevice> dev, id fobj, NSString *label,
 }
 
 static id rn_pso_from_function(id<MTLDevice> dev, id fobj, MTLComputePipelineReflection * __autoreleasing *reflection, NSError **error) {
-    return rn_pso_from_function_opts(dev, fobj, nil, 0, reflection, error);
+    return rn_pso_from_function_opts(dev, fobj, nil, 0, nil, reflection, error);
 }
 
 static id rn_pso_from_compute_descriptor(id<MTLDevice> dev, MTLComputePipelineDescriptor *desc, MTLComputePipelineReflection * __autoreleasing *reflection, NSError **error) {
     return rn_pso_from_function_opts(dev, desc ? desc.computeFunction : nil, desc ? desc.label : nil,
-        desc ? desc.maxTotalThreadsPerThreadgroup : 0, reflection, error);
+        desc ? desc.maxTotalThreadsPerThreadgroup : 0, desc.linkedFunctions, reflection, error);
 }
 
 // A render pipeline state from a descriptor: both functions go to the translator (vertex module in set 0, fragment module in set 1) and the Vulkan pipeline for triangles is built.
