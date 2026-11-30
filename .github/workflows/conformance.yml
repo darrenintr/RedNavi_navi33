@@ -53,7 +53,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: KhronosGroup/Vulkan-Headers
-          ref: 29f979ee5aa58b7b005f805ea8df7a855c39ff37 # v1.3.296
+          ref: 753d0fa284e803beabb4d5d1ab91a4f2d8a4a6a9 # v1.4.368, the version the driver is built against (ADA-060)
           path: build/toolchain/vulkan-headers
           persist-credentials: false
       - name: Metal host lane (macOS, E1)
@@ -69,10 +69,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - name: Install Vulkan headers for the mock-backend harnesses
-        run: |
-          sudo apt-get update && sudo apt-get install -y libvulkan-dev
-          mkdir -p build/toolchain/vulkan-headers/include
-          cp -r /usr/include/vulkan build/toolchain/vulkan-headers/include/
+      - name: Fetch Vulkan headers
+        uses: actions/checkout@v5
+        with:
+          repository: KhronosGroup/Vulkan-Headers
+          ref: 753d0fa284e803beabb4d5d1ab91a4f2d8a4a6a9 # v1.4.368, the version the driver is built against (ADA-060)
+          path: build/toolchain/vulkan-headers
+          persist-credentials: false
       - name: Pipeline and descriptor harnesses with ASan/UBSan (ADA-059)
         run: make CC=clang CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all" test-metal-pipeline test-metal-descriptor-pool
