@@ -1433,6 +1433,16 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
         probeOut->supports_simd_reduction = (sg && (vk->subgroupOps & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0) ? 1 : 0;
         probeOut->supports_simd_shuffle = (sg && (vk->subgroupOps & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0) ? 1 : 0;
         probeOut->video_codec_ops = rn_vk_probe_video_decode_ops(vk, props.apiVersion);
+        probeOut->max_image_1d = props.limits.maxImageDimension1D;
+        probeOut->max_image_2d = props.limits.maxImageDimension2D;
+        probeOut->max_image_3d = props.limits.maxImageDimension3D;
+        probeOut->max_image_cube = props.limits.maxImageDimensionCube;
+        probeOut->max_image_layers = props.limits.maxImageArrayLayers;
+        probeOut->max_color_attachments = props.limits.maxColorAttachments;
+        probeOut->max_vertex_attributes = props.limits.maxVertexInputAttributes;
+        memcpy(probeOut->max_compute_group_size, props.limits.maxComputeWorkGroupSize, sizeof(probeOut->max_compute_group_size));
+        probeOut->max_compute_invocations = props.limits.maxComputeWorkGroupInvocations;
+        probeOut->max_compute_shared_memory = props.limits.maxComputeSharedMemorySize;
         if (vk->inst && vk->DestroyInstance) vk->DestroyInstance(vk->inst, NULL);
         if (vk->lib && vk->libOwned) dlclose(vk->lib);
         free(vk);

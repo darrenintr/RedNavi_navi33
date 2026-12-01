@@ -24,6 +24,11 @@ static void rn_caps_add_limit(const char *name, double value, rn_caps_provenance
     g_caps.count++;
 }
 
+static void rn_caps_add_bounded_limit(const char *name, uint32_t hardware_limit, uint32_t implementation_limit) {
+    const uint32_t effective = hardware_limit < implementation_limit ? hardware_limit : implementation_limit;
+    rn_caps_add_limit(name, effective, RN_CAPS_PROBE_GATED);
+}
+
 static void rn_caps_init(void) {
     memset(&g_caps, 0, sizeof(g_caps));
     char err[200] = "";
@@ -105,17 +110,18 @@ static void rn_caps_init(void) {
     rn_caps_add("supportsShaderBarycentricCoordinates", 0, RN_CAPS_REFUSAL);
     rn_caps_add("supportsWritableArrayOfTextures", 0, RN_CAPS_REFUSAL);
 
-    // The static limits table, values unchanged. RN_MTL_MAX_TEXTURES is the
-    // plug-in binding-model constant, not a hardware count.
-    rn_caps_add_limit("maxTextureWidth1D", 16384, RN_CAPS_STATIC);
-    rn_caps_add_limit("maxTextureWidth2D", 16384, RN_CAPS_STATIC);
-    rn_caps_add_limit("maxTextureHeight2D", 16384, RN_CAPS_STATIC);
-    rn_caps_add_limit("maxTextureWidth3D", 2048, RN_CAPS_STATIC);
-    rn_caps_add_limit("maxTextureHeight3D", 2048, RN_CAPS_STATIC);
-    rn_caps_add_limit("maxTextureDepth3D", 2048, RN_CAPS_STATIC);
-    rn_caps_add_limit("maxTextureDimensionCube", 16384, RN_CAPS_STATIC);
-    rn_caps_add_limit("maxTextureLayers", 2048, RN_CAPS_STATIC);
-    rn_caps_add_limit("maxColorAttachments", 8, RN_CAPS_STATIC);
+    // Physical limits are intersected with the plug-in's existing supported
+    // maxima. The binding-model and ABI limits below remain implementation facts.
+    const rn_vk_probe_info *limits = &g_caps.probe;
+    rn_caps_add_bounded_limit("maxTextureWidth1D", limits->max_image_1d, 16384);
+    rn_caps_add_bounded_limit("maxTextureWidth2D", limits->max_image_2d, 16384);
+    rn_caps_add_bounded_limit("maxTextureHeight2D", limits->max_image_2d, 16384);
+    rn_caps_add_bounded_limit("maxTextureWidth3D", limits->max_image_3d, 2048);
+    rn_caps_add_bounded_limit("maxTextureHeight3D", limits->max_image_3d, 2048);
+    rn_caps_add_bounded_limit("maxTextureDepth3D", limits->max_image_3d, 2048);
+    rn_caps_add_bounded_limit("maxTextureDimensionCube", limits->max_image_cube, 16384);
+    rn_caps_add_bounded_limit("maxTextureLayers", limits->max_image_layers, 2048);
+    rn_caps_add_bounded_limit("maxColorAttachments", limits->max_color_attachments, 8);
     rn_caps_add_limit("maxVertexBuffers", 31, RN_CAPS_STATIC);
     rn_caps_add_limit("maxFragmentBuffers", 31, RN_CAPS_STATIC);
     rn_caps_add_limit("maxComputeBuffers", 31, RN_CAPS_STATIC);
@@ -126,12 +132,12 @@ static void rn_caps_init(void) {
     rn_caps_add_limit("maxFragmentSamplers", 16, RN_CAPS_STATIC);
     rn_caps_add_limit("maxComputeSamplers", 16, RN_CAPS_STATIC);
     rn_caps_add_limit("maxTileSamplers", 0, RN_CAPS_STATIC);
-    rn_caps_add_limit("maxVertexAttributes", 31, RN_CAPS_STATIC);
+    rn_caps_add_bounded_limit("maxVertexAttributes", limits->max_vertex_attributes, 31);
     rn_caps_add_limit("maxComputeAttributes", 31, RN_CAPS_STATIC);
     rn_caps_add_limit("maxInterpolants", 32, RN_CAPS_STATIC);
     rn_caps_add_limit("maxInterpolatedComponents", 124, RN_CAPS_STATIC);
-    rn_caps_add_limit("maxTotalComputeThreadsPerThreadgroup", 1024, RN_CAPS_STATIC);
-    rn_caps_add_limit("maxComputeThreadgroupMemory", 32768, RN_CAPS_STATIC);
+    rn_caps_add_bounded_limit("maxTotalComputeThreadsPerThreadgroup", limits->max_compute_invocations, 1024);
+    rn_caps_add_bounded_limit("maxComputeThreadgroupMemory", limits->max_compute_shared_memory, 32768);
     rn_caps_add_limit("maxConstantBufferArguments", 31, RN_CAPS_STATIC);
     rn_caps_add_limit("maxFunctionConstantIndices", 65536, RN_CAPS_STATIC);
     rn_caps_add_limit("maxLineWidth", 1, RN_CAPS_STATIC);

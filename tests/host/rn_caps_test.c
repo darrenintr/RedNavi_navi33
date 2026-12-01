@@ -87,9 +87,20 @@ int main(void) {
     assert(rn_caps_answer("supports32BitFloatFiltering", &prov) == 1 && prov == RN_CAPS_STATIC);
     assert(rn_caps_answer("supportsTextureSwizzle", &prov) == 1 && prov == RN_CAPS_STATIC_VERIFIED);
 
-    // Numeric limits: exact values of the pre-migration table.
-    assert(rn_caps_limit("maxTextureWidth2D", &prov) == 16384 && prov == RN_CAPS_STATIC);
-    assert(rn_caps_limit("maxComputeThreadgroupMemory", &prov) == 32768);
+    // Physical limits are bounded by both the probe and the implementation.
+    const struct { const char *name; uint32_t hardware, maximum; } bounds[] = {
+        {"maxTextureWidth2D", p ? p->max_image_2d : 0, 16384},
+        {"maxTextureDepth3D", p ? p->max_image_3d : 0, 2048},
+        {"maxColorAttachments", p ? p->max_color_attachments : 0, 8},
+        {"maxVertexAttributes", p ? p->max_vertex_attributes : 0, 31},
+        {"maxTotalComputeThreadsPerThreadgroup", p ? p->max_compute_invocations : 0, 1024},
+        {"maxComputeThreadgroupMemory", p ? p->max_compute_shared_memory : 0, 32768},
+    };
+    for (size_t i = 0; i < sizeof(bounds) / sizeof(bounds[0]); i++) {
+        const uint32_t want = bounds[i].hardware < bounds[i].maximum ? bounds[i].hardware : bounds[i].maximum;
+        assert(rn_caps_limit(bounds[i].name, &prov) == want && prov == RN_CAPS_PROBE_GATED);
+    }
+    // Implementation-owned limits retain their existing contract.
     assert(rn_caps_limit("maxBufferLength", &prov) == 2147483648.0);
     assert(rn_caps_limit("maxFragmentTextures", &prov) == RN_MTL_MAX_TEXTURES);
     assert(rn_caps_limit("maxTileBuffers", &prov) == 0);

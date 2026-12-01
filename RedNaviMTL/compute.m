@@ -10246,7 +10246,16 @@ void rn_compute_install(Class k, Class sup) {
             }), "@16@0:8");
             // Queries the GL renderer makes while it creates its device. The generic stub cannot answer a struct (MTLSize comes back through a hidden pointer, which the
             // stub took for self and crashed on).
-            class_addMethod(k, sel_registerName("maxThreadsPerThreadgroup"), imp_implementationWithBlock(^MTLSize(id self) { return MTLSizeMake(1024, 1024, 1024); }), "{?=QQQ}16@0:8");
+            SEL threads = @selector(maxThreadsPerThreadgroup);
+            Method inherited = class_getInstanceMethod(sup, threads);
+            typedef MTLSize (*imp_threads)(id, SEL);
+            imp_threads nativeThreads = inherited ? (imp_threads)method_getImplementation(inherited) : NULL;
+            class_addMethod(k, threads, imp_implementationWithBlock(^MTLSize(id self) {
+                if (!rn_gate()) return nativeThreads ? nativeThreads(self, threads) : MTLSizeMake(0, 0, 0);
+                const rn_vk_probe_info *p = rn_vk_probe_shared();
+                return p ? MTLSizeMake(MIN(p->max_compute_group_size[0], 1024u), MIN(p->max_compute_group_size[1], 1024u),
+                    MIN(p->max_compute_group_size[2], 1024u)) : MTLSizeMake(0, 0, 0);
+            }), inherited ? method_getTypeEncoding(inherited) : "{?=QQQ}16@0:8");
             class_addMethod(k, sel_registerName("supportsSampleCount:"), imp_implementationWithBlock(^BOOL(id self, NSUInteger n) {
                 return rn_gate() ? (n <= UINT32_MAX && rn_vk_probe_supports_sample_count(rn_vk_probe_shared(), (uint32_t)n)) : (n == 1);
             }), "c24@0:8Q16");
