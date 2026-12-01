@@ -8,6 +8,9 @@
     "Numeric tolerances for the metrics baseline live in docs/architecture/CONFORMANCE.md with the captured values; they are acceptance targets for regression comparison, not claims."
   ],
   "cases": {
+    "host.rn_uapi_contract": {
+      "status": "pass"
+    },
     "host.navi33_probe_admission": {
       "status": "pass"
     },
@@ -282,6 +285,9 @@
       "status": "pass"
     },
     "host.rn_vk_video": {
+      "status": "pass"
+    },
+    "host.py.refresh_patch": {
       "status": "pass"
     },
     "host.py.navi33_late_provider_static_test": {

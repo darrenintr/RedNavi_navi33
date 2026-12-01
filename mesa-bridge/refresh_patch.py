@@ -1,71 +1,118 @@
 #!/usr/bin/env python3
-"""Rebuild the hunks of the patch that carry the copies of the files of the RedNavi project.
+"""Refresh the RedNavi copies in the Mesa patch, or verify them with --check.
 
-The patch (mesa-bridge/patches/0001-radv-darwin-iokit.patch) carries the bridge and the headers of this
-project inside the Mesa tree. The tree is the source of truth for those copies: this script writes them back
-into the patch, so that the patch and the tree never drift apart. A hunk that adds a whole file
-(@@ -0,0 +1,N @@) is rewritten from the file of the tree; the other hunks (the changes to the files of Mesa
-itself) are left alone.
-
-The tree is where the patch is applied and built. Its path is an argument, the patch is the one of this
-repository.
-
-    python3 mesa-bridge/refresh_patch.py [tree]
+An optional patched Mesa checkout supplies the Mesa-specific files under
+src/amd/common/apple/. The RedNavi bridge and wire header always come from
+this repository. Hunks that edit existing Mesa files are left as-is.
 """
-import os, re, sys
 
-PATCH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'patches', '0001-radv-darwin-iokit.patch')
-NL = chr(10)
+import argparse
+from pathlib import Path
+import re
+import sys
 
-tree = sys.argv[1] if len(sys.argv) > 1 else '/Users/Shared/rednavi-air/mesa-src/mesa-bd830ce2ee'
-lines = open(PATCH, errors='replace').read().split(NL)
+BRIDGE = Path(__file__).resolve().parent
+PATCH = BRIDGE / "patches/0001-radv-darwin-iokit.patch"
+APPLE = "src/amd/common/apple/"
+SOURCES = {
+    "ac_apple_iokit.c": BRIDGE / "src/ac_apple_iokit.c",
+    "rn_uapi.h": BRIDGE.parent / "RedNavi/rn_uapi.h",
+}
+FULL_FILE_HUNK = re.compile(r"^@@ -0,0 \+1,\d+ @@\n(?:\+[^\n]*\n)+\Z", re.MULTILINE)
 
-# The blocks of the patch: where each one starts and where it ends.
-starts = [i for i, l in enumerate(lines) if l.startswith('diff --git ')]
-blocks = []
-for k, start in enumerate(starts):
-    m = re.match(r'diff --git a/(\S+) b/(\S+)', lines[start])
-    end = starts[k + 1] if k + 1 < len(starts) else len(lines)
-    blocks.append((start, end, m.group(1) if m else None))
-
-# The copy of the bridge in the tree carries the glue of Mesa: the two queries that ac_gpu_info.h needs and RADV links against. The standalone
-# copy of the repository builds without a Mesa tree and has no such glue, so the two copies differ by these lines on purpose. The tree is what the
-# ICD is built from, so a copy without the glue builds an ICD that the loader refuses (the symbol is not in the library).
-REQUIRED = {
-    'src/amd/common/apple/ac_apple_iokit.c': ('#include "ac_gpu_info.h"', 'ac_drm_query_has_vm_always_valid', 'ac_drm_query_pci_bus_info'),
+# Mesa's ac_gpu_info.h requires these two entry points and its radeon_info type.
+MESA_GPU_INFO = """int ac_drm_query_pci_bus_info(ac_drm_device *dev, struct radeon_info *info)
+{
+   uint16_t domain = 0;
+   uint8_t bus = 0, device = 0, function = 0;
+   ac_apple_pci_bus_info(dev, &domain, &bus, &device, &function);
+   info->pci.domain = domain;
+   info->pci.bus = bus;
+   info->pci.dev = device;
+   info->pci.func = function;
+   return 0;
 }
 
-refreshed = 0
-# From the last block to the first: a body that changes length moves the blocks after it, and their indices are already known.
-for start, end, path in reversed(blocks):
-    if not path or not path.startswith('src/amd/common/apple/'):
-        continue
-    src = os.path.join(tree, path)
-    if not os.path.isfile(src):
-        continue
-    hunk = None
-    for i in range(start, end):
-        if lines[i].startswith('@@'):
-            hunk = i
-            break
-    if hunk is None:
-        continue
-    m = re.match(r'(@@ -0,0 \+1,)(\d+)( @@.*)', lines[hunk])
-    if not m:
-        continue                                    # not a whole file: a change to a file of Mesa itself
-    text = open(src, errors='replace').read()
-    missing = [m for m in REQUIRED.get(path, ()) if m not in text]
-    if missing:
-        print(f'FAIL: {path} does not carry {missing}: the copy of the tree is not the one the build needs')
-        sys.exit(1)
-    body = text.split(NL)
-    if body and body[-1] == '':
-        body.pop()
-    body = ['+' + l for l in body]
-    lines[hunk] = m.group(1) + str(len(body)) + m.group(3)
-    lines[hunk + 1:end] = body
-    refreshed += 1
-    print(f'{path}: {m.group(2)} -> {len(body)} lines')
+void ac_drm_query_has_vm_always_valid(ac_drm_device *dev, struct radeon_info *info)
+{
+   (void)dev;
+   info->has_vm_always_valid = true;
+}
+"""
 
-open(PATCH, 'w').write(NL.join(lines))
-print(f'the patch is rewritten, {refreshed} copies refreshed')
+
+def bridge_for_mesa(source):
+    include = '#include "ac_apple_iokit.h"\n'
+    definitions = "\nstatic struct ac_drm_device *last_dev"
+    if source.count(include) != 1 or source.count(definitions) != 1:
+        raise ValueError("cannot place the Mesa GPU-info glue in ac_apple_iokit.c")
+    source = source.replace(include, include + '#include "ac_gpu_info.h"\n')
+    return source.replace(definitions, MESA_GPU_INFO + definitions)
+
+
+def refresh(patch, tree=None):
+    blocks = re.split(r"(?=^diff --git )", patch, flags=re.MULTILINE)
+    seen = set()
+    changed = []
+    for index, block in enumerate(blocks):
+        header = block.partition("\n")[0]
+        _, _, name = header.partition(f" b/{APPLE}")
+        if not name:
+            continue
+
+        source = SOURCES.get(name)
+        if source:
+            if name in seen:
+                raise ValueError(f"duplicate patch block for {APPLE}{name}")
+            seen.add(name)
+        elif tree is not None and (tree / APPLE / name).is_file():
+            source = tree / APPLE / name
+        else:
+            continue
+
+        hunk = FULL_FILE_HUNK.search(block)
+        if hunk is None:
+            raise ValueError(f"expected a single full-file addition for {APPLE}{name}")
+        contents = source.read_text(encoding="utf-8")
+        if name == "ac_apple_iokit.c":
+            contents = bridge_for_mesa(contents)
+        if not contents.endswith("\n"):
+            raise ValueError(f"expected a trailing newline in {source}")
+        lines = contents.splitlines(keepends=True)
+        replacement = f"@@ -0,0 +1,{len(lines)} @@\n" + "".join("+" + line for line in lines)
+        if replacement != hunk.group():
+            changed.append(name)
+            blocks[index] = block[:hunk.start()] + replacement
+
+    missing = SOURCES.keys() - seen
+    if missing:
+        raise ValueError("missing patch blocks for " + ", ".join(sorted(missing)))
+    return "".join(blocks), changed
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="report stale copies without writing")
+    parser.add_argument("tree", nargs="?", type=Path, help="optional patched Mesa checkout")
+    args = parser.parse_args()
+    if args.tree is not None and not (args.tree / APPLE).is_dir():
+        parser.error(f"{args.tree} has no patched {APPLE} directory")
+    try:
+        patch, changed = refresh(PATCH.read_text(encoding="utf-8"), args.tree)
+        if args.check and changed:
+            print("Stale Mesa patch copies: " + ", ".join(changed), file=sys.stderr)
+            print("Run python3 mesa-bridge/refresh_patch.py to update the RedNavi copies.", file=sys.stderr)
+            return 1
+        if changed:
+            PATCH.write_text(patch, encoding="utf-8")
+            print("Refreshed Mesa patch copies: " + ", ".join(changed))
+        else:
+            print("Mesa patch copies are current")
+    except (OSError, ValueError) as error:
+        print(error, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

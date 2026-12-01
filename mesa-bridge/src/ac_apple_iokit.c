@@ -221,11 +221,12 @@ static int call(struct ac_drm_device *dev, uint32_t selector, const void *in, si
 {
    size_t n = out_size;
    kern_return_t kr = IOConnectCallStructMethod(dev->conn, selector, in, in_size, out, out ? &n : NULL);
-   if (kr != KERN_SUCCESS && (getenv("RN_BRIDGE_DEBUG") ||
+   const int result = kr == KERN_SUCCESS && n != out_size ? -EPROTO : errno_of(kr);
+   if (result != 0 && (getenv("RN_BRIDGE_DEBUG") ||
        (sync_trace_enabled() && (selector == RN_UC_SUBMIT || selector == RN_UC_WAIT_SEQ ||
                                 (selector == RN_UC_SYNCOBJ_WAIT && kr != kIOReturnTimeout)))))
-      fprintf(stderr, "rn-bridge: pid=%d vmid=%u mono_ns=%" PRIu64 " selector %u returned 0x%x (errno %d)\n",
-              getpid(), dev->info.vmid, now_ns(), selector, kr, errno_of(kr));
+      fprintf(stderr, "rn-bridge: pid=%d vmid=%u mono_ns=%" PRIu64 " selector %u returned 0x%x (errno %d, reply %zu/%zu bytes)\n",
+              getpid(), dev->info.vmid, now_ns(), selector, kr, result, n, out_size);
    if ((selector == RN_UC_VA_MAP || selector == RN_UC_VA_UNMAP) && sync_trace_enabled()) {
       const struct rn_uc_va_map *map = in;
       const struct rn_uc_va_unmap *unmap = in;
@@ -234,9 +235,9 @@ static int call(struct ac_drm_device *dev, uint32_t selector, const void *in, si
               " va=0x%" PRIx64 " bytes=%" PRIu64 " bo=%u flags=0x%x result=%d\n",
               mapped ? "va_map" : "va_unmap", getpid(), dev->info.vmid, now_ns(),
               mapped ? map->va : unmap->va, mapped ? map->size : unmap->size,
-              mapped ? map->handle : 0, mapped ? map->flags : 0u, errno_of(kr));
+              mapped ? map->handle : 0, mapped ? map->flags : 0u, result);
    }
-   return errno_of(kr);
+   return result;
 }
 
 /* ---------------------------------------------------------------------------------------------------------------------------------------------- token fds */
@@ -623,6 +624,17 @@ static struct util_sync_provider *sp_clone(struct util_sync_provider *p)
 
 /* ---------------------------------------------------------------------------------------------------------------------------------------------- device */
 
+static int read_client_info(struct ac_drm_device *dev)
+{
+   const struct rn_uc_info_request request = {RN_INFO_SCANOUT_THIRD_SLOT};
+   int r = call(dev, RN_UC_INFO, &request, sizeof(request), &dev->info, sizeof(dev->info));
+   if (r == -EINVAL || r == -EOPNOTSUPP)
+      r = call(dev, RN_UC_INFO, NULL, 0, &dev->info, sizeof(dev->info));
+   if (r == 0 && dev->info.version != RN_UAPI_VERSION)
+      return -EPROTO;
+   return r;
+}
+
 static int info_query(struct ac_drm_device *dev, unsigned id, unsigned size, void *value, const struct drm_amdgpu_info *extra)
 {
    struct drm_amdgpu_info req;
@@ -672,12 +684,7 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major_version, ui
       return svc ? errno_of(kr) : -ENODEV;
    }
    pthread_mutex_init(&dev->lock, NULL);
-   const struct rn_uc_info_request info_request = {RN_INFO_SCANOUT_THIRD_SLOT};
-   int r = call(dev, RN_UC_INFO, &info_request, sizeof(info_request), &dev->info, sizeof(dev->info));
-   if (r == -EINVAL || r == -EOPNOTSUPP)
-      r = call(dev, RN_UC_INFO, NULL, 0, &dev->info, sizeof(dev->info));
-   if (r == 0 && dev->info.version != RN_UAPI_VERSION)
-      r = -EPROTO;                                            /* the kext and the bridge were built for different interfaces */
+   int r = read_client_info(dev);
    if (r == 0)
       r = info_query(dev, AMDGPU_INFO_DEV_INFO, sizeof(dev->dev_info), &dev->dev_info, NULL);
    /* The upper half of the address space that the kext publishes is withdrawn here. It cannot be reached on this card: the page table of a VMID of the Navi 33 covers the low 36
@@ -698,6 +705,7 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major_version, ui
    }
    if (r) {
       IOServiceClose(dev->conn);
+      pthread_mutex_destroy(&dev->lock);
       free(dev);
       return r;
    }

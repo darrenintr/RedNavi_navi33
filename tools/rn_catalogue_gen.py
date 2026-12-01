@@ -89,6 +89,7 @@ ORACLES = {
 # Name-pattern classification of the host binaries.  First match wins for the area;
 # kinds accumulate from every matching rule plus the source scan below.
 AREA_RULES = [
+    (r"^rn_uapi_contract_test$|^refresh_patch$", "abi"),
     (r"^navi33_vm|^rn_va_ranges|^dma_pages|^navi33_gart|^navi33_vram|^navi33_visible_pool|^navi33_allocator", "memory"),
     (r"^navi33_smu", "services"),
     (r"^navi33_irq", "services"),
@@ -114,6 +115,7 @@ KIND_PATTERNS = [
 
 # Explicit kind/oracle overrides where the heuristic is known to mislead.
 OVERRIDES = {
+    "rn_uapi_contract_test": {"kinds": ["positive", "boundary"], "oracle": "invariant"},
     "navi33_probe_admission_test": {"kinds": ["positive", "negative", "boundary"], "oracle": "invariant"},
     "mes_runtime_reject_test": {"kinds": ["negative"], "oracle": "invariant"},
     "rn_vk_video_test": {"kinds": ["positive", "negative", "boundary"], "oracle": "cpu-reference"},
@@ -147,11 +149,11 @@ def extract_host_cases():
     for m in re.finditer(r"python3[^\n]*", text):
         line = m.group(0).strip().rstrip("\\").strip()
         pm = re.search(r"-p\s+'?([A-Za-z0-9_]+\.py)'?", line)
-        sm = re.search(r"(tests/host/([A-Za-z0-9_]+)\.py)", line)
+        sm = re.search(r"(?:tests/host|mesa-bridge)/([A-Za-z0-9_]+)\.py", line)
         if pm:
             stem = pm.group(1)[:-3]
         elif sm:
-            stem = sm.group(2)
+            stem = sm.group(1)
         else:
             stem = None
         entries.append((stem, line))

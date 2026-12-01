@@ -64,6 +64,22 @@
   },
   "cases": [
     {
+      "id": "host.rn_uapi_contract",
+      "area": "abi",
+      "kinds": [
+        "positive",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/rn_uapi_contract_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "curated override"
+    },
+    {
       "id": "host.navi33_probe_admission",
       "area": "admission",
       "kinds": [
@@ -1600,6 +1616,22 @@
       "timeout_seconds": 60,
       "expected": "pass",
       "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.py.refresh_patch",
+      "area": "abi",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 mesa-bridge/refresh_patch.py --check"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
     },
     {
       "id": "host.py.navi33_late_provider_static_test",

@@ -1,6 +1,6 @@
 # mesa-bridge: RADV on macOS over the RedNavi user client
 
-Mesa's RADV talks to the kernel through the `ac_drm_*` functions of `src/amd/common/ac_linux_drm.h`, which on Linux issue amdgpu ioctls on a DRM file descriptor. This directory holds a replacement for that layer, `src/ac_apple_iokit.c`, which calls the kext's user client (`RedNavi/rn_uapi.h`, version 14) with `IOConnectCallStructMethod`, plus the patch set that makes RADV build and enumerate its device without a DRM node. Mesa is MIT licensed, so the file is meant to live in a Mesa fork; it sits here to be built, tested and kept in step with the kext. Build recipe, results and what stood in the way: [docs/M5_MESA_BUILD.md](../docs/M5_MESA_BUILD.md).
+Mesa's RADV talks to the kernel through the `ac_drm_*` functions of `src/amd/common/ac_linux_drm.h`, which on Linux issue amdgpu ioctls on a DRM file descriptor. This directory holds a replacement for that layer, `src/ac_apple_iokit.c`, which calls the kext's user client with `IOConnectCallStructMethod`, plus the patch set that makes RADV build and enumerate its device without a DRM node. [RedNavi/rn_uapi.h](../RedNavi/rn_uapi.h) defines the wire layout and `RN_UAPI_VERSION`. Mesa is MIT licensed, so the file is meant to live in a Mesa fork; it sits here to be built, tested and kept in step with the kext. The build recipe and results are in [docs/M5_MESA_BUILD.md](../docs/M5_MESA_BUILD.md).
 
 ## What is here
 
@@ -12,6 +12,14 @@ Mesa's RADV talks to the kernel through the `ac_drm_*` functions of `src/amd/com
 ## What the bridge does
 
 Device open and interface check, the queries (`DEV_INFO` as the Linux kernel answered it on this card, firmware versions, heaps, GPU info as libdrm derives it), buffers (create in host memory, device-local VRAM or CPU-visible VRAM; CPU map; free), the user-space virtual address allocator, mappings (`bo_va_op*`), contexts, `cs_submit_raw2` with its chunks (IB, syncobj in and out, timeline wait and signal, dependencies; IBs go to the graphics or the compute queue by `ip_type`), fence status, a `struct util_sync_provider` over the kext's syncobjs, and, for the display, `rn_bridge_scanout_info()`, `rn_bridge_scanout()` (maps a display surface), `rn_bridge_present()` (page flip) and a host-pointer import of those ranges (`ac_drm_create_bo_from_user_mem`), which the swapchain code in Mesa's headless WSI platform uses.
+
+## Kernel wire compatibility
+
+The bridge checks the returned byte count against the requested output size and requires an exact `RN_UAPI_VERSION` match before querying device information. If the kernel rejects the optional scanout flag request as invalid or unsupported, the bridge retries the input-free INFO request and applies the same checks. Optional capabilities come from `RN_UC_CAPS`.
+
+Run `python3 mesa-bridge/refresh_patch.py` from the repository root after changing `rn_uapi.h` or the bridge C implementation. The refresher copies the wire header verbatim, adds Mesa's two GPU-info entry points to the bridge C file, and leaves the Mesa edits in place. Mesa provides its own DRM types through `include/drm-uapi/amdgpu_drm.h`; the standalone bridge uses the subset in `RedNavi/rn_drm_uapi.h`. Pass a patched Mesa checkout to the refresher to also import Mesa-specific files under `src/amd/common/apple/`.
+
+`make test` checks the patch copies and published selector and wire layout assertions. `make -C mesa-bridge check-host` exercises the IOKit handshake with mocked replies.
 
 ## Differences from Linux, on purpose
 
