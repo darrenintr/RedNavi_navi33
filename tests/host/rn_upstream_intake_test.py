@@ -48,6 +48,7 @@ class UpstreamIntakeTest(unittest.TestCase):
 
     def test_unpinned_entry_without_pin_gap_is_rejected(self):
         data = copy.deepcopy(self.base)
+        data["entries"][0]["version"]["status"] = "unpinned-legacy"
         data["entries"][0].pop("pin_gap", None)
         self.assertTrue(any("pin_gap" in e for e in self.errors(data)))
 
