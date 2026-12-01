@@ -74,6 +74,12 @@ Every entry must name its process or processes, decision (`temporary-exception`,
 
 The host lane runs the scanner over the whole runtime tree and fails both unregistered detections and stale exceptions. Pull-request CI additionally scans added lines in the diff against the target branch, so a new process-name correctness branch fails before review unless the same change adds a complete registry exception. The scanner is a review gate, not proof of the absence of identity coupling: data-driven process lists and indirect uses still require architecture review under ADA-20.
 
+## Upstream intake ledger
+
+[docs/architecture/upstream-intake.json](upstream-intake.json) is the reviewable ledger of every upstream port, dependency and external binary input, per ADA-16: pin status, licence, credit, semantic purpose, relevant commits, minimal repro, applicability review, dependencies, risks, regression tests, evidence level and owner. [tools/rn_upstream_intake.py](../../tools/rn_upstream_intake.py) validates the mechanical contract: required fields, valid pin status, catalogue-resolvable test references, existing local paths, and an owned `pin_gap` (owner, risk, remediation) wherever an intake is not yet pinned.
+
+The policy is no whole-repository merges. An unpinned legacy intake is not silently accepted: it is a visible, owned exception with a remediation path, and the pin reconstruction is tracked in the ledger itself. The validator runs in the host lane (`host.py.rn_upstream_intake_test`) and as the `upstream-intake` pull-request CI job. The pull-request template requires every change that imports, copies, updates or repins upstream material to update the ledger in the same change. The validator cannot judge whether a stated rationale is honest; that remains architecture review.
+
 ## Known gaps (owned by later workstreams)
 
 - SwiftShader is not a CI input; the software-Vulkan lane's CI integration is blocked on a redistributable CPU ICD and the private translator binary. Tracked here; the lane is fully specified and locally reproducible.
