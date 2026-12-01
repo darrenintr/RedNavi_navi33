@@ -511,14 +511,21 @@
       "contract": "Heap size/alignment and actual allocator requirements should agree for the whole descriptor",
       "category": "capability",
       "severity": "P1",
-      "evidence": "E0",
+      "evidence": "E2",
       "historical_evidence": null,
       "workstream": "#11",
       "dependencies": [
         "#10"
       ],
       "disposition": "fix",
-      "removal_gate": "Test block formats, mips, multisampling, overflow and placed-resource reuse"
+      "removal_gate": "Test block formats, mips, multisampling, overflow and placed-resource reuse",
+      "status": "fixed",
+      "resolution": {
+        "commit": "pending: this change",
+        "summary": "The heap texture query no longer estimates: heapTextureSizeAndAlignWithDescriptor: answers from rn_vk_heap_image_requirements, which creates the real Vulkan image and reads back the driver memory requirements through the same heap_requirements math placement uses. The stale texel-count estimator is removed. Verification also caught that block-compressed 3D layouts passed validation although Metal has no compressed 3D textures; valid_image_layout now refuses any block format whose storage type is not 2D.",
+        "evidence": "E2: swvk.heap-requirements on the software-Vulkan lane compares query against exact-fit placement, consumption and reuse for block formats, full mip chains, odd and thin extents, arrays, cubes, 3D and 4x MSAA, and refusal of overflow/invalid layouts",
+        "removal_gate_state": "block formats, mips, multisampling, overflow and placed-resource reuse are covered on the CPU ICD; the same matrix on the RX 7600 (E3) remains open"
+      }
     },
     {
       "id": "ADA-029",

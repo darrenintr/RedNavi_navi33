@@ -468,6 +468,10 @@ $(OUT)/rn_mtl_attachments_test: tools/rn_mtl_attachments_test.c tests/host/metal
 	@mkdir -p $(OUT)
 	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/toolchain/vulkan-headers/include -IRedNaviMTL -Imesa-bridge/test -Itests/host tools/rn_mtl_attachments_test.c RedNaviMTL/rn_vk.c -o $@
 
+$(OUT)/rn_mtl_heap_test: tools/rn_mtl_heap_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h RedNaviMTL/rn_indirect_prepare_spv.h
+	@mkdir -p $(OUT)
+	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/toolchain/vulkan-headers/include -IRedNaviMTL tools/rn_mtl_heap_test.c RedNaviMTL/rn_vk.c -o $@
+
 $(OUT)/rn_smu_metrics: tools/rn_smu_metrics.c RedNavi/rn_uapi.h RedNavi/rn_drm_uapi.h
 	@mkdir -p $(OUT)
 	clang -O2 -Wall -Wextra -Werror -arch x86_64 -mmacosx-version-min=12 -IRedNavi tools/rn_smu_metrics.c -framework IOKit -framework CoreFoundation -o $@

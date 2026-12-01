@@ -304,7 +304,7 @@ def software_vulkan_cases():
     if not os.path.exists(path):
         return cases
     area_map = [
-        (r"visibility", "memory"), (r"hazard-graph|texture-dependency", "sync"), (r"shared-publish-failure", "resource-lifetime"),
+        (r"visibility|heap-requirements", "memory"), (r"hazard-graph|texture-dependency", "sync"), (r"shared-publish-failure", "resource-lifetime"),
         (r"inline-execute", "air"), (r"^fetch", "rendering"),
         (r"air-fetch", "air"), (r"metal-fetch", "air"), (r"metal-msaa", "air"),
         (r"compute-grid", "air"), (r"depth-compare", "air"), (r"kernel-facts", "air"),

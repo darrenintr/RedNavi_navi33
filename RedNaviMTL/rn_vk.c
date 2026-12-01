@@ -3846,7 +3846,7 @@ static int valid_image_layout(rn_vk *vk, int format, uint32_t w, uint32_t h, uin
     if (d > max_extent) max_extent = d;
     const unsigned bdim = rn_vk_format_block_dim(format);
     if (!bdim || format == RN_VK_X32_STENCIL8 || format == RN_VK_X24_STENCIL8) return 0;
-    if (bdim > 1 && (!vk->textureCompressionBC || image_storage_type(type) == VK_IMAGE_TYPE_1D || samples > 1)) return 0;
+    if (bdim > 1 && (!vk->textureCompressionBC || image_storage_type(type) != VK_IMAGE_TYPE_2D || samples > 1)) return 0;
     return rn_vk_format_texel_bytes(format) && w && h && d && levels && levels <= 32 && (max_extent >> (levels - 1)) &&
         rn_vk_supports_sample_count(vk, samples) && valid_view_layers(vk, type, layers) &&
         (image_storage_type(type) != VK_IMAGE_TYPE_1D || (h == 1 && samples == 1)) &&
