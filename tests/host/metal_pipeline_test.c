@@ -26,6 +26,39 @@ static struct {
     unsigned fenceSeq[MOCK_FENCE_LIMIT];
 } gpu = {.lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER};
 
+static void mock_video_queue_families(VkPhysicalDevice physical, uint32_t *count,
+                                      VkQueueFamilyProperties2 *props) {
+    (void)physical;
+    if (!props) {
+        *count = 3;
+        return;
+    }
+    assert(*count == 3);
+    props[0].queueFamilyProperties = (VkQueueFamilyProperties){
+        .queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, .queueCount = 1};
+    props[1].queueFamilyProperties = (VkQueueFamilyProperties){
+        .queueFlags = VK_QUEUE_VIDEO_DECODE_BIT_KHR, .queueCount = 1};
+    props[2].queueFamilyProperties = (VkQueueFamilyProperties){
+        .queueFlags = VK_QUEUE_VIDEO_DECODE_BIT_KHR | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, .queueCount = 1};
+    ((VkQueueFamilyVideoPropertiesKHR *)props[1].pNext)->videoCodecOperations =
+        VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
+    ((VkQueueFamilyVideoPropertiesKHR *)props[2].pNext)->videoCodecOperations =
+        VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
+}
+
+static void test_video_queue_selection(void) {
+    rn_vk vk = {.GetPhysicalDeviceQueueFamilyProperties2 = mock_video_queue_families, .family = 0};
+    int decode, transfer;
+    const uint32_t h264 = VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
+    const uint32_t vp9 = VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
+    assert(rn_vk_video_queues(&vk, h264 | vp9, &decode, &transfer) == vp9);
+    assert(decode == 1 && transfer == 2);
+    assert(rn_vk_video_queues(&vk, h264, &decode, &transfer) == h264);
+    assert(decode == 2 && transfer == 2);
+    assert(!rn_vk_video_queues(&vk, 0, &decode, &transfer));
+    assert(decode == -1 && transfer == 0);
+}
+
 static unsigned fence_id(VkFence fence) {
     const uintptr_t id = (uintptr_t)fence;
     assert(id && id < MOCK_FENCE_LIMIT);
@@ -3426,6 +3459,7 @@ int main(void) {
     assert(!pthread_mutex_init(&vk.retireLock, NULL));
     vk.retireInit = 1;
     unsetenv("RN_VK_DISABLE_DESCRIPTOR_CACHE");
+    test_video_queue_selection();
     test_order(&vk);
     test_retirement(&vk, 1);
     unsigned waits = gpu.waits;

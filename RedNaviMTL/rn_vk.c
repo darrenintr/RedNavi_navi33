@@ -1021,11 +1021,10 @@ static uint32_t rn_vk_video_extension_ops(rn_vk *vk) {
 
 // Both probing and device creation select the same decode family. A transfer
 // family is optional because the graphics family can service those copies.
-static uint32_t rn_vk_video_queues(rn_vk *vk, int *decodeFamily, int *transferFamily) {
-    const uint32_t extensionOps = rn_vk_video_extension_ops(vk);
+static uint32_t rn_vk_video_queues(rn_vk *vk, uint32_t supportedOps, int *decodeFamily, int *transferFamily) {
     *decodeFamily = -1;
     *transferFamily = (int)vk->family;
-    if (!extensionOps) return 0;
+    if (!supportedOps) return 0;
 
     uint32_t count = 0;
     vk->GetPhysicalDeviceQueueFamilyProperties2(vk->pd, &count, NULL);
@@ -1045,7 +1044,7 @@ static uint32_t rn_vk_video_queues(rn_vk *vk, int *decodeFamily, int *transferFa
     for (uint32_t i = 0; i < count; i++) {
         if (!props[i].queueFamilyProperties.queueCount) continue;
         const VkQueueFlags flags = props[i].queueFamilyProperties.queueFlags;
-        const uint32_t ops = video[i].videoCodecOperations & extensionOps;
+        const uint32_t ops = video[i].videoCodecOperations & supportedOps;
         if (*decodeFamily < 0 && (flags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) && ops) {
             *decodeFamily = (int)i;
             selectedOps = ops;
@@ -1058,13 +1057,12 @@ static uint32_t rn_vk_video_queues(rn_vk *vk, int *decodeFamily, int *transferFa
 
 static uint32_t rn_vk_probe_video_decode_ops(rn_vk *vk, uint32_t apiVersion) {
     if (!rn_vk_video_device_supported(vk, apiVersion)) return 0;
-    int decodeFamily, transferFamily;
-    uint32_t vidOps = rn_vk_video_queues(vk, &decodeFamily, &transferFamily);
+    uint32_t vidOps = rn_vk_video_extension_ops(vk);
     if (!vidOps) return 0;
 
     VkPhysicalDeviceVideoDecodeVP9FeaturesKHR qvp9 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_DECODE_VP9_FEATURES_KHR};
-    const int vp9Sup = supports_extension(vk, VK_KHR_VIDEO_DECODE_VP9_EXTENSION_NAME);
+    const int vp9Sup = (vidOps & VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR) != 0;
     VkPhysicalDeviceVulkan13Features q13 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
         .pNext = vp9Sup ? &qvp9 : NULL};
@@ -1077,9 +1075,9 @@ static uint32_t rn_vk_probe_video_decode_ops(rn_vk *vk, uint32_t apiVersion) {
     vk->GetPhysicalDeviceFeatures2(vk->pd, &qf2Feat);
     if (!q12.timelineSemaphore || !q13.synchronization2) return 0;
 
-    if (!vp9Sup || !qvp9.videoDecodeVP9)
-        vidOps &= ~VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
-    return vidOps;
+    if (!qvp9.videoDecodeVP9) vidOps &= ~VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
+    int decodeFamily, transferFamily;
+    return rn_vk_video_queues(vk, vidOps, &decodeFamily, &transferFamily);
 }
 
 static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_vk **vkOut, char *err, size_t errlen) {
@@ -1521,8 +1519,7 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
     // the Metal-only VkDevice path below.
     {
         if (rn_vk_video_client_allowed() && rn_vk_video_device_supported(vk, props.apiVersion)) {
-            int vidDecFam, vidTxFam;
-            uint32_t vidOps = rn_vk_video_queues(vk, &vidDecFam, &vidTxFam);
+            uint32_t vidOps = rn_vk_video_extension_ops(vk);
             if (vidOps) {
                 const int vm1Sup = supports_extension(vk, VK_KHR_VIDEO_MAINTENANCE_1_EXTENSION_NAME);
                 VkPhysicalDeviceVideoMaintenance1FeaturesKHR qvm1 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_MAINTENANCE_1_FEATURES_KHR};
@@ -1530,7 +1527,7 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
                 VkPhysicalDeviceVulkan12Features q12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &q13};
                 VkPhysicalDeviceVulkan11Features q11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &q12};
                 VkPhysicalDeviceFeatures2 qf2Feat = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &q11};
-                const int vp9Sup = supports_extension(vk, VK_KHR_VIDEO_DECODE_VP9_EXTENSION_NAME);
+                const int vp9Sup = (vidOps & VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR) != 0;
                 vk->videoVP9.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_DECODE_VP9_FEATURES_KHR;
                 if (vp9Sup) {
                     vk->videoVP9.pNext = q13.pNext;
@@ -1538,6 +1535,8 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
                 }
                 vk->GetPhysicalDeviceFeatures2(vk->pd, &qf2Feat);
                 if (!vk->videoVP9.videoDecodeVP9) vidOps &= ~VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
+                int vidDecFam, vidTxFam;
+                vidOps = rn_vk_video_queues(vk, vidOps, &vidDecFam, &vidTxFam);
                 if (vidOps && q12.timelineSemaphore && q13.synchronization2) {
                     vk->videoFeatures11 = want11;
                     vk->videoFeatures11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
