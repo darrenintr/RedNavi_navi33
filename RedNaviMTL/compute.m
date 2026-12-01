@@ -6018,10 +6018,17 @@ static BOOL rn_finish_dma_import(RNDmaImport *dma, BOOL succeeded) {
 }
 
 static BOOL rn_fallback_dma_import(RNDmaImport *dma) {
+    // A published shared-VRAM generation can have stale CPU pixels. Abort
+    // the import and release any read locks held by the other entries.
+    for (unsigned i = 0; dma->sharedGen && i < dma->count; i++) {
+        if (dma->sharedGen[i]) {
+            rn_finish_dma_import(dma, NO);
+            return NO;
+        }
+    }
     BOOL ok = YES;
     for (unsigned i = 0; i < dma->count; i++)
-        if (!dma->sharedGen || !dma->sharedGen[i])
-            ok &= IOSurfaceUnlock(dma->tex[i]->surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess;
+        ok &= IOSurfaceUnlock(dma->tex[i]->surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess;
     rn_profile_end("import", "gpu_host_copy", dma->started, dma->bytes, -1);
     for (unsigned i = 0; ok && i < dma->count; i++) {
         if (![dma->tex[i] syncFromSurface]) { ok = NO; break; }
@@ -6256,9 +6263,9 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
             if (tryShared) {
                 uint32_t boBytes = 0;
                 uint64_t gen = 0;
-                if (rn_call_shared_surface(sharedConn, RN_SHARED_SURF_QUERY, texture, seed, &boBytes, &gen) && boBytes && gen) {
+                if (rn_call_shared_surface(sharedConn, RN_SHARED_SURF_QUERY, texture, seed, &boBytes, &gen)) {
                     const BOOL unlocked = IOSurfaceUnlock(texture->surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess;
-                    if (!unlocked) { ok = NO; break; }
+                    if (!unlocked || !boBytes || !gen) { ok = NO; break; }
                     int untrusted = 0;
                     unsigned clean = 0;
                     (void)rn_vk_image_surface_seed(texture->img, NULL, &untrusted, &clean);
@@ -6271,17 +6278,21 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
                     }
                     const uint64_t tok = rn_shared_surface_token(texture->surfId, (uint32_t)texture->surfPlane);
                     rn_vk_buffer *vramBuf = rn_vk_image_shared_vram(vk, texture->img, tok, boBytes);
-                    if (vramBuf) {
-                        rn_vk_image_clear_gpu_seed(texture->img);
-                        dma->tex[dma->count] = texture;
-                        dma->copies[dma->count] = (rn_vk_host_copy){texture->img, vramBuf, (size_t)texture->w * texture->texel, 0};
-                        dma->seeds[dma->count] = seed;
-                        dma->sharedGen[dma->count] = gen;
-                        dma->bytes += (size_t)texture->w * texture->h * texture->texel;
-                        dma->count++;
-                        continue;
+                    if (!vramBuf) {
+                        // QUERY found the authoritative copy. The CPU mirror
+                        // may predate it, so an import error must fail the work.
+                        rn_profile_end("import", "shared_vram_import_failed", importStart, 0, -1);
+                        ok = NO;
+                        break;
                     }
-                    if (IOSurfaceLock(texture->surf, kIOSurfaceLockReadOnly, &seed) != kIOReturnSuccess) { ok = NO; break; }
+                    rn_vk_image_clear_gpu_seed(texture->img);
+                    dma->tex[dma->count] = texture;
+                    dma->copies[dma->count] = (rn_vk_host_copy){texture->img, vramBuf, (size_t)texture->w * texture->texel, 0};
+                    dma->seeds[dma->count] = seed;
+                    dma->sharedGen[dma->count] = gen;
+                    dma->bytes += (size_t)texture->w * texture->h * texture->texel;
+                    dma->count++;
+                    continue;
                 }
             }
             // 2. Read-only pinned host-memory DMA import (supports NV12 420v/420f even with usage=0x5).
