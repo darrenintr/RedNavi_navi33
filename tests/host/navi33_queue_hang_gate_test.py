@@ -42,7 +42,9 @@ class QueueHangGateSourceTests(unittest.TestCase):
         self.assertIn("closing = true;", block)
         self.assertIn("IOLockWakeup(lock, &waitEvent, false);", block)
         self.assertIn("while (activeWaits > 0) IOLockSleep(lock, &activeWaits, THREAD_UNINT);", block)
-        self.assertLess(block.index("while (activeWaits > 0)"), block.index("freeAll();"))
+        self.assertIn("gpuIdleLocked()", block)
+        self.assertLess(block.index("while (activeWaits > 0)"), block.index("gpuIdleLocked()"))
+        self.assertLess(block.index("gpuIdleLocked()"), block.index("freeAll(gpuIdle);"))
 
     def test_wait_seq_reports_the_work_as_lost_on_navi33(self):
         block = self.case("case RN_UC_WAIT_SEQ:", "case RN_UC_PRESENT:")

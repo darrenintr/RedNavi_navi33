@@ -97,6 +97,40 @@
       "classification_basis": "curated override"
     },
     {
+      "id": "host.navi33_client_teardown",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_client_teardown_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.rn_accel2_video_caps",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/rn_accel2_video_caps_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
       "id": "host.navi33_address_spaces",
       "area": "kernel-bringup",
       "kinds": [
@@ -272,6 +306,22 @@
       "lane": "host",
       "run": {
         "binary": "build/rn_fb_interrupts_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.rn_fb_attr_policy",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/rn_fb_attr_policy_test"
       },
       "timeout_seconds": 60,
       "expected": "pass",
