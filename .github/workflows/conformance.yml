@@ -40,6 +40,13 @@ jobs:
             echo "manual run: no pull-request base; --all validation already ran"
           fi
 
+  upstream-intake:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Upstream intake ledger is complete and valid
+        run: python3 tools/rn_upstream_intake.py
+
   host-linux:
     runs-on: ubuntu-latest
     steps:

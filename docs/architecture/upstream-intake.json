@@ -1,0 +1,262 @@
+{
+  "schema": 1,
+  "policy": "No whole-repository merges. Every upstream port, dependency or external binary input is an entry here with pin, licence, credit, minimal repro, applicability review, dependency, risk and local regression evidence. Entries whose pin is not yet reconstructed carry a pin_gap with owner and remediation; a gap is a reviewable exception, not a silent default.",
+  "entries": [
+    {
+      "id": "UI-001",
+      "kind": "port",
+      "project": "Linux kernel amdgpu register headers",
+      "license": "MIT",
+      "credit": "NOTICE (AMD GPU register definition sections)",
+      "version": {
+        "status": "unpinned-legacy",
+        "value": "generated from the AMD gc_11_0_3/11.0.x header family; the exact upstream kernel tag of the input headers is not recorded in the repository"
+      },
+      "pin_gap": {
+        "owner": "ADA-18",
+        "risk": "register offsets or enum values from the wrong GC 11.0.x minor revision are silently correct-looking; CLAUDE.md documents a real case (gfxhub_v3_0_3 vs 11.0.0)",
+        "remediation": "record the kernel tag per generated table in the generator scripts and regenerate with a pinned input"
+      },
+      "local_paths": [
+        "RedNavi/gc_regs.h",
+        "RedNavi/mmhub_regs.h",
+        "RedNavi/vcn_regs.h",
+        "RedNavi/dcn_reglist.h",
+        "RedNavi/dcn_replay.h",
+        "tools/gen_gc_regs.py"
+      ],
+      "semantic_purpose": "Navi 33 register offsets, reset values and field definitions the probe kext programs into the card",
+      "relevant_commits": [
+        "unidentified legacy intake; per-table upstream commits must be reconstructed before any upgrade"
+      ],
+      "minimal_repro": "host register table tests compare generated values against the asic facts (host.asic, host.navi33_mmhub302_regs)",
+      "applicability": "applies only to GC 11.0.2/11.0.3 family programming; Navi 32 vs Navi 33 numbers must never cross (docs/navi33/NAVI33_HARDCODING_AUDIT.md)",
+      "dependencies": [
+        "none at runtime; generation needs the upstream headers locally"
+      ],
+      "risks": [
+        "wrong minor-revision offsets program the wrong hardware block",
+        "clock- or power-gated blocks hang the machine when read wholesale"
+      ],
+      "tests": [
+        "host.asic",
+        "host.navi33_mmhub302_regs",
+        "host.navi33_m4_asic"
+      ],
+      "evidence": "E1: host lane compares generated tables against measured Navi 33 facts",
+      "owner": "ADA-18",
+      "review": "on any kernel-headers refresh; pin reconstruction tracked by the pin_gap"
+    },
+    {
+      "id": "UI-002",
+      "kind": "port",
+      "project": "Mesa include/drm-uapi/amdgpu_drm.h",
+      "license": "MIT",
+      "credit": "NOTICE (AMDGPU DRM UAPI section)",
+      "version": {
+        "status": "unpinned-legacy",
+        "value": "copied unchanged from Mesa's drm-uapi header, exact Mesa commit not recorded in the file header"
+      },
+      "pin_gap": {
+        "owner": "ADA-12",
+        "risk": "UAPI struct layout drift against the pinned Mesa tree would mismatch the ac_drm_* bridge",
+        "remediation": "diff the copy against the pinned Mesa tree (UI-004) and record that commit in this entry"
+      },
+      "local_paths": [
+        "RedNavi/rn_drm_uapi.h"
+      ],
+      "semantic_purpose": "the AMDGPU DRM structures the user client's INFO query and command submission speak, so RADV's ac_drm_* layer maps one to one",
+      "relevant_commits": [
+        "unidentified legacy intake; the copy is stated as verbatim, so the Mesa commit of UI-004 is the candidate pin"
+      ],
+      "minimal_repro": "host.rn_uapi_contract checks struct sizes, ioctl numbers and version rules",
+      "applicability": "only the subset RADV asks for; layout changes require a new RN_UAPI_VERSION",
+      "dependencies": [
+        "UI-004"
+      ],
+      "risks": [
+        "layout drift breaks the kext/user-space contract silently across the ABI boundary"
+      ],
+      "tests": [
+        "host.rn_uapi_contract"
+      ],
+      "evidence": "E1: contract test in the host lane; E3: the pinned Mesa tree runs against the kext on hardware",
+      "owner": "ADA-12",
+      "review": "on any RN_UAPI_VERSION change or Mesa pin update"
+    },
+    {
+      "id": "UI-003",
+      "kind": "port",
+      "project": "Linux kernel amdgpu MES v11 API definitions",
+      "license": "MIT",
+      "credit": "file header copyright 2022 Advanced Micro Devices, Inc.; NOTICE",
+      "version": {
+        "status": "unpinned-legacy",
+        "value": "mes_v11_api_def.h carries the upstream MIT header; the kernel tag it was taken from is not recorded"
+      },
+      "pin_gap": {
+        "owner": "ADA-18",
+        "risk": "MES firmware interface structures must match the firmware actually loaded; a wrong vintage compiles and then corrupts scheduler traffic",
+        "remediation": "match the struct layout against the MES firmware in use and record the kernel tag"
+      },
+      "local_paths": [
+        "RedNavi/mes_v11_api_def.h"
+      ],
+      "semantic_purpose": "the MES v11 scheduler interface structures used to talk to the GPU's own scheduling firmware",
+      "relevant_commits": [
+        "unidentified legacy intake; pin reconstruction required before upgrade"
+      ],
+      "minimal_repro": "host.mes_workspace and host.mes_runtime_submit exercise the interface layout",
+      "applicability": "GC 11 MES firmware only",
+      "dependencies": [
+        "UI-007"
+      ],
+      "risks": [
+        "structure version mismatch against loaded firmware is a memory-corruption class failure"
+      ],
+      "tests": [
+        "host.mes_workspace",
+        "host.mes_runtime_submit",
+        "host.mes_runtime_reject",
+        "host.navi33_mes_reset"
+      ],
+      "evidence": "E1: host lane; E3: MES scheduler runs the graphics queue on the RX 7600 desktop",
+      "owner": "ADA-18",
+      "review": "on any MES firmware or interface change"
+    },
+    {
+      "id": "UI-004",
+      "kind": "dependency",
+      "project": "Mesa (RADV) canonical build tree",
+      "license": "MIT",
+      "credit": "docs/M5_MESA_BUILD.md; mesa-bridge/patches/0001-radv-darwin-iokit.patch carries the local delta",
+      "version": {
+        "status": "pinned",
+        "value": "mesa-bd830ce2ee (short pin recorded in docs/M5_MESA_BUILD.md; .rednavi-patch-rev records the applied patch sha256 in the canonical tree)"
+      },
+      "local_paths": [
+        "mesa-bridge/patches/0001-radv-darwin-iokit.patch",
+        "mesa-bridge/Makefile",
+        "docs/M5_MESA_BUILD.md"
+      ],
+      "semantic_purpose": "the Vulkan driver (RADV) the Metal plug-in submits through; built only from the canonical tree /Users/Shared/rednavi-air/mesa-src/mesa-bd830ce2ee",
+      "relevant_commits": [
+        "bd830ce2ee: pinned Mesa baseline",
+        "0001-radv-darwin-iokit.patch: the local Darwin/IOKit backend delta, applied and hash-recorded"
+      ],
+      "minimal_repro": "vulkaninfo --summary against the built ICD lists the card; the metal-host lane exercises the plug-in against it",
+      "applicability": "the dylib must come from the canonical tree only; anything built elsewhere must not be staged or installed",
+      "dependencies": [
+        "UI-005"
+      ],
+      "risks": [
+        "a dylib built from the development tree can silently diverge from the tested driver",
+        "the pin is a short hash; the full commit is not recorded in the repository"
+      ],
+      "tests": [
+        "metalhost.air-cache",
+        "metalhost.bridge-mock"
+      ],
+      "evidence": "E3: hardware desktop compositing runs through this driver on the RX 7600",
+      "owner": "ADA-08",
+      "review": "on any Mesa upgrade; record the full commit hash at that time"
+    },
+    {
+      "id": "UI-005",
+      "kind": "dependency",
+      "project": "Khronos Vulkan-Headers",
+      "license": "Apache-2.0",
+      "credit": "build-time input only; not vendored in the repository",
+      "version": {
+        "status": "pinned",
+        "value": "v1.4.368 (753d0fa284e803beabb4d5d1ab91a4f2d8a4a6a9), pinned in .github/workflows/conformance.yml and documented as the version the driver is built against (ADA-060)"
+      },
+      "local_paths": [],
+      "semantic_purpose": "compile-time Vulkan API definitions for the plug-in core and the test harnesses",
+      "relevant_commits": [
+        "build-time only; no upstream code is copied into the repository"
+      ],
+      "minimal_repro": "the host lane compiles rn_vk.c against these headers",
+      "applicability": "compile-time only; nothing is shipped",
+      "dependencies": [],
+      "risks": [
+        "header/runtime mismatch class errors if the loader and headers disagree"
+      ],
+      "tests": [
+        "host.rn_caps"
+      ],
+      "evidence": "E1: compile in the host lane",
+      "owner": "ADA-08",
+      "review": "on any header refresh"
+    },
+    {
+      "id": "UI-006",
+      "kind": "external-binary",
+      "project": "rn-air2spirv AIR-to-SPIR-V translator (metal2vulkan lineage)",
+      "license": "LGPL-3.0-or-later",
+      "credit": "docs/M6_AIR_TRANSLATOR_LICENCE.md; licence texts in RedNaviMTL/licenses/",
+      "version": {
+        "status": "pinned",
+        "value": "sha256-pinned in the Makefile (RN_AIR_ADHOC_HASH e2bea7d552579145871b18d63bfe8b208559e5f02106040a2b8be4271fcee6a8) plus Mach-O UUID verification at load time"
+      },
+      "local_paths": [
+        "RedNaviMTL/rn_air.c",
+        "docs/M6_AIR_TRANSLATOR_LICENCE.md"
+      ],
+      "semantic_purpose": "translates Metal AIR bitcode to SPIR-V; a runtime-loaded component of its own, deliberately not part of this repository",
+      "relevant_commits": [
+        "c9443ad: read the predicate of a function constant from the static initializer",
+        "fdd6f4a: METAL2VULKAN_NO_VALIDATE for processes that may not exec tools"
+      ],
+      "minimal_repro": "metalhost.air-cache and the ABI v2/v3 struct-layout checks in the licence document's pre-staging checklist",
+      "applicability": "the dylib is found next to RADV and dlopened; the UUID and hash pins refuse anything else",
+      "dependencies": [],
+      "risks": [
+        "ABI v2 struct-layout trap documented in CLAUDE.md: a 32-slot build silently shifts fields; the pre-staging checklist is mandatory before pinning a new hash",
+        "window server sandbox cannot exec llvm-dis, so cache-only operation is a hard requirement"
+      ],
+      "tests": [
+        "metalhost.air-cache"
+      ],
+      "evidence": "E3: compositor shaders translate and the desktop is composed on hardware",
+      "owner": "ADA-08",
+      "review": "on any translator update; the pre-staging checklist of docs/M6_AIR_TRANSLATOR_LICENCE.md is the gate"
+    },
+    {
+      "id": "UI-007",
+      "kind": "external-binary",
+      "project": "linux-firmware amdgpu blobs",
+      "license": "LICENSE.amdgpu (binary redistribution only; no reverse engineering or disassembly)",
+      "credit": "not vendored; generated headers are git-ignored and never committed",
+      "version": {
+        "status": "unpinned-legacy",
+        "value": "user-side linux-firmware input; the exact linux-firmware commit is not recorded per machine"
+      },
+      "pin_gap": {
+        "owner": "ADA-18",
+        "risk": "firmware/interface mismatch with UI-003 is a memory-corruption class failure; different machines can silently run different firmware",
+        "remediation": "record the linux-firmware commit alongside the generated headers at generation time"
+      },
+      "local_paths": [
+        "tools/gen_psp_fw_header.py"
+      ],
+      "semantic_purpose": "PSP/RLC/MES/DMUB firmware the card cannot run without; loaded as binary blobs, never disassembled",
+      "relevant_commits": [
+        "input only; no upstream code in the repository"
+      ],
+      "minimal_repro": "host.py.navi33_mes_firmware_generator_test validates the generation path",
+      "applicability": "generation is local; without the headers the corresponding stages are compiled out",
+      "dependencies": [],
+      "risks": [
+        "licence forbids reverse engineering: the blobs must stay opaque",
+        "committing vendor firmware or generated headers is forbidden (CLAUDE.md)"
+      ],
+      "tests": [
+        "host.py.navi33_mes_firmware_generator_test"
+      ],
+      "evidence": "E1: generator tests in the host lane; E3: firmware runs the card on hardware",
+      "owner": "ADA-18",
+      "review": "on any firmware refresh"
+    }
+  ]
+}
