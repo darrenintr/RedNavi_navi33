@@ -305,6 +305,9 @@
     "host.py.rn_pr_evidence_test": {
       "status": "pass"
     },
+    "host.py.rn_kext_firmware_manifest_test": {
+      "status": "pass"
+    },
     "host.py.navi33_mp1_source_inventory_test": {
       "status": "pass"
     },

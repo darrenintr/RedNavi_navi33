@@ -98,6 +98,8 @@ Follow the order of `docs/ROADMAP.md`. Every stage that writes to the card is be
 
 Firmware headers are generated on your machine and never committed. Register headers are generated and committed together with the command that produced them; do not edit them by hand and do not copy the Linux headers into the repository.
 
+Both probe builds include `Contents/Resources/firmware-inputs.json` in the signed kext. It records the firmware ASIC, the optional firmware headers selected at compile time, each selected header's SHA-256, and any source digests declared by its generator. Keep the manifest with build evidence. It establishes the inputs selected for compilation. Use the probe properties from the hardware run to establish which stages loaded firmware.
+
 For each stage the pull request says which boot-args were set, shows the properties that prove the stage ran, and marks everything else unverified. A value of 0 from a block that must have a non-zero ID register means powered down or wrong offset, not success.
 
 ## What a pull request for a new chip looks like

@@ -1762,6 +1762,22 @@
       "classification_basis": "python invocation of the make test recipe, verbatim"
     },
     {
+      "id": "host.py.rn_kext_firmware_manifest_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p rn_kext_firmware_manifest_test.py"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
       "id": "host.py.rn_test_admission_test",
       "area": "admission",
       "kinds": [

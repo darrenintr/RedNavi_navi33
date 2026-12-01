@@ -39,61 +39,55 @@ ifneq ($(RN_FW_DIR),RedNavi)
 CXXFLAGS += -DRN_PSP_FW_H='"$(abspath $(RN_FW_DIR))/psp_fw.h"' -DRN_SMU_FW_H='"$(abspath $(RN_FW_DIR))/smu_fw.h"' -DRN_GC_FW_H='"$(abspath $(RN_FW_DIR))/gc_fw.h"' -DRN_DMUB_FW_H='"$(abspath $(RN_FW_DIR))/dmub_fw.h"'
 endif
 CXXFLAGS += -DRN_FW_ASIC='"$(RN_FW_ASIC)"'
-ifneq ($(wildcard $(RN_FW_DIR)/psp_fw.h),)
-CXXFLAGS += -DRN_HAVE_PSP_FW
+# Use the same selection for the probe compiler and the firmware manifest.
+define rn_firmware_header
+RN_FW_INPUTS += $(1)=$(2)
+ifneq ($$(wildcard $(2)),)
+RN_FW_ENABLED += $(1)
+CXXFLAGS += -D$(1)
 endif
-ifneq ($(wildcard $(RN_FW_DIR)/smu_fw.h),)
-CXXFLAGS += -DRN_HAVE_SMU_FW
-endif
-# Local pinned Navi33 SDMA firmware. No blob is shipped in the repository.
-ifneq ($(wildcard RedNavi/navi33_sdma_fw.h),)
-CXXFLAGS += -DRN_HAVE_NAVI33_SDMA_FW
-endif
-# Git-blob-pinned Navi33 GC11.0.2 RS64 PFP instructions only.
-ifneq ($(wildcard RedNavi/navi33_gc_pfp_fw.h),)
-CXXFLAGS += -DRN_HAVE_NAVI33_GC_PFP_FW
-endif
-ifneq ($(wildcard RedNavi/navi33_gc_me_fw.h),)
-CXXFLAGS += -DRN_HAVE_NAVI33_GC_ME_FW
-endif
-ifneq ($(wildcard RedNavi/navi33_gc_mec_fw.h),)
-CXXFLAGS += -DRN_HAVE_NAVI33_GC_MEC_FW
-endif
-# Optional, pinned Navi33 GC11.0.2 RLC-G executable payload.
-ifneq ($(wildcard RedNavi/navi33_gc_rlc_fw.h),)
-CXXFLAGS += -DRN_HAVE_NAVI33_GC_RLC_FW
-endif
-# Navi33 IMU firmware is pinned and locally generated, never in Git.
-ifneq ($(wildcard RedNavi/navi33_gc_imu_fw.h),)
-CXXFLAGS += -DRN_HAVE_NAVI33_GC_IMU_FW
-endif
-ifneq ($(wildcard RedNavi/navi33_mes_fw.h),)
-CXXFLAGS += -DRN_HAVE_NAVI33_MES_FW
-endif
-# Optional local Navi33 VCN 4.0.0 firmware (python3 tools/gen_navi33_vcn_fw_header.py).
-ifneq ($(wildcard RedNavi/navi33_vcn_fw.h),)
-CXXFLAGS += -DRN_HAVE_NAVI33_VCN_FW
-endif
+endef
+$(eval $(call rn_firmware_header,RN_HAVE_PSP_FW,$(RN_FW_DIR)/psp_fw.h))
+$(eval $(call rn_firmware_header,RN_HAVE_SMU_FW,$(RN_FW_DIR)/smu_fw.h))
+$(eval $(call rn_firmware_header,RN_HAVE_GC_FW,$(RN_FW_DIR)/gc_fw.h))
+$(eval $(call rn_firmware_header,RN_HAVE_DMUB_FW,$(RN_FW_DIR)/dmub_fw.h))
+# The Navi33 generators use local headers in RedNavi, independent of RN_FW_DIR.
+$(eval $(call rn_firmware_header,RN_HAVE_NAVI33_SDMA_FW,RedNavi/navi33_sdma_fw.h))
+$(eval $(call rn_firmware_header,RN_HAVE_NAVI33_GC_PFP_FW,RedNavi/navi33_gc_pfp_fw.h))
+$(eval $(call rn_firmware_header,RN_HAVE_NAVI33_GC_ME_FW,RedNavi/navi33_gc_me_fw.h))
+$(eval $(call rn_firmware_header,RN_HAVE_NAVI33_GC_MEC_FW,RedNavi/navi33_gc_mec_fw.h))
+$(eval $(call rn_firmware_header,RN_HAVE_NAVI33_GC_RLC_FW,RedNavi/navi33_gc_rlc_fw.h))
+$(eval $(call rn_firmware_header,RN_HAVE_NAVI33_GC_IMU_FW,RedNavi/navi33_gc_imu_fw.h))
+$(eval $(call rn_firmware_header,RN_HAVE_NAVI33_MES_FW,RedNavi/navi33_mes_fw.h))
+$(eval $(call rn_firmware_header,RN_HAVE_NAVI33_VCN_FW,RedNavi/navi33_vcn_fw.h))
 # PSP AUTOLOAD_RLC can START RLC hardware: never build active by default.
 ifeq ($(NAVI33_SMU_MAILBOX_UNSAFE),1)
 CXXFLAGS += -DRN_ENABLE_NAVI33_SMU_MAILBOX_UNSAFE
+RN_FW_MANIFEST_FLAGS += --smu-mailbox
 endif
 ifeq ($(NAVI33_RLC_AUTOLOAD_UNSAFE),1)
 CXXFLAGS += -DRN_ENABLE_NAVI33_RLC_AUTOLOAD_UNSAFE
+RN_FW_MANIFEST_FLAGS += --rlc-autoload
 endif
-ifneq ($(wildcard $(RN_FW_DIR)/gc_fw.h),)
-CXXFLAGS += -DRN_HAVE_GC_FW
-endif
-ifneq ($(wildcard $(RN_FW_DIR)/dmub_fw.h),)
-CXXFLAGS += -DRN_HAVE_DMUB_FW
-endif
+RN_FW_MANIFEST := $(OUT)/.firmware-inputs.json
+RN_FW_MANIFEST_CMD = python3 tools/rn_kext_firmware_manifest.py --output "$(RN_FW_MANIFEST)" \
+	--asic "$(RN_FW_ASIC)" --enabled "$(RN_FW_ENABLED)" $(RN_FW_MANIFEST_FLAGS) $(foreach input,$(RN_FW_INPUTS),"$(input)")
+RN_FW_DEPENDENTS = $(OUT)/kern_probe.o $(OUT)/navi33_p4_kern_probe.o $(KEXT) $(P4KEXT)
 LDFLAGS := $(ARCH) -Xlinker -kext -nostdlib -lkmod -L$(SDK)/Library -lkmodc++ -lcc_kext \
 	-Xlinker -object_path_lto -Xlinker /dev/null -mmacosx-version-min=12.0
 
 all: $(KEXT) $(FBKEXT) $(ACCELKEXT) $(ACCEL2KEXT)
 
+.PHONY: force-firmware-inputs
+force-firmware-inputs:
+
+# Recheck optional inputs even when a header was removed or selected outside RedNavi.
+$(RN_FW_MANIFEST): tools/rn_kext_firmware_manifest.py force-firmware-inputs
+	@mkdir -p $(OUT)
+	@$(RN_FW_MANIFEST_CMD) $(foreach artifact,$(RN_FW_DEPENDENTS),--newer-than "$(artifact)")
+
 # Every header of the kext: gfx11.h, rn_uapi.h, the generated splash and register headers changed behind a stale object once (a new splash that never reached the build).
-$(OUT)/kern_probe.o: RedNavi/kern_probe.cpp $(wildcard RedNavi/*.h compat/include/*/*.h)
+$(OUT)/kern_probe.o: RedNavi/kern_probe.cpp $(RN_FW_MANIFEST) $(wildcard RedNavi/*.h compat/include/*/*.h)
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -142,10 +136,12 @@ $(OUT)/kern_info.o: RedNavi/kern_info.c
 	clang $(ARCH) $(OPT) -mkernel -nostdinc -isystem $(SDK)/Headers -DKERNEL -mmacosx-version-min=12.0 -c $< -o $@
 
 $(KEXT): $(OUT)/kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/vcn4.o $(OUT)/edid.o $(OUT)/mode_regs.o $(OUT)/asic.o $(OUT)/asic_navi32.o $(OUT)/asic_navi33.o $(COMPAT_OBJ) $(OUT)/kern_info.o RedNavi/Info.plist.in
-	@mkdir -p $(KEXT)/Contents/MacOS
+	@$(RN_FW_MANIFEST_CMD) --verify
+	@mkdir -p $(KEXT)/Contents/MacOS $(KEXT)/Contents/Resources
 	$(CXX) $(LDFLAGS) $(OUT)/kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/vcn4.o $(OUT)/edid.o $(OUT)/mode_regs.o $(OUT)/asic.o $(OUT)/asic_navi32.o $(OUT)/asic_navi33.o $(COMPAT_OBJ) $(OUT)/kern_info.o -o $(KEXT)/Contents/MacOS/RedNavi
 	@if nm -u $(KEXT)/Contents/MacOS/RedNavi | grep -E "RedNavi|rn_|kRN|^ *_g[A-Z]" | grep -vE "_g(IO|OS)"; then echo "unresolved RedNavi symbols in the kext"; exit 1; fi
 	cp RedNavi/Info.plist.in $(KEXT)/Contents/Info.plist
+	cp "$(RN_FW_MANIFEST)" "$(KEXT)/Contents/Resources/firmware-inputs.json"
 	$(call SIGN,$(KEXT))
 	@echo "built $(KEXT)"
 
@@ -236,7 +232,7 @@ $(P4_FLAGS): force-navi33-p4-flags
 	@printf '%s\n' 'rlc=$(filter 1,$(NAVI33_RLC_AUTOLOAD_UNSAFE))' 'smu=$(filter 1,$(NAVI33_SMU_MAILBOX_UNSAFE))' 'probe=$(P4_PROBE_FLAGS)' > "$@.new"
 	@if cmp -s "$@.new" "$@"; then rm "$@.new"; else mv "$@.new" "$@"; fi
 
-$(OUT)/navi33_p4_kern_probe.o: RedNavi/kern_probe.cpp $(P4_FLAGS) $(wildcard RedNavi/*.h compat/include/*/*.h)
+$(OUT)/navi33_p4_kern_probe.o: RedNavi/kern_probe.cpp $(RN_FW_MANIFEST) $(P4_FLAGS) $(wildcard RedNavi/*.h compat/include/*/*.h)
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) $(P4_PROBE_FLAGS) -DRN_ENABLE_NAVI33_UNSAFE_P4 -c $< -o $@
 
@@ -245,10 +241,12 @@ $(OUT)/navi33_p4_kern_info.o: RedNaviP4/kern_info.c
 	clang $(ARCH) $(OPT) -mkernel -nostdinc -isystem $(SDK)/Headers -DKERNEL -mmacosx-version-min=12.0 -c $< -o $@
 
 $(P4KEXT): $(OUT)/navi33_p4_kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/vcn4.o $(OUT)/edid.o $(OUT)/mode_regs.o $(OUT)/asic.o $(OUT)/asic_navi32.o $(OUT)/asic_navi33.o $(COMPAT_OBJ) $(OUT)/navi33_p4_kern_info.o RedNaviP4/Info.plist.in
-	@mkdir -p $(P4KEXT)/Contents/MacOS
+	@$(RN_FW_MANIFEST_CMD) --verify
+	@mkdir -p $(P4KEXT)/Contents/MacOS $(P4KEXT)/Contents/Resources
 	$(CXX) $(LDFLAGS) $(OUT)/navi33_p4_kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/vcn4.o $(OUT)/edid.o $(OUT)/mode_regs.o $(OUT)/asic.o $(OUT)/asic_navi32.o $(OUT)/asic_navi33.o $(COMPAT_OBJ) $(OUT)/navi33_p4_kern_info.o -o $(P4KEXT)/Contents/MacOS/RedNaviNavi33P4
 	@if nm -u $(P4KEXT)/Contents/MacOS/RedNaviNavi33P4 | grep -E "RedNavi|rn_|kRN|^ *_g[A-Z]" | grep -vE "_g(IO|OS)"; then echo "unresolved RedNavi P4 symbols"; exit 1; fi
 	cp RedNaviP4/Info.plist.in $(P4KEXT)/Contents/Info.plist
+	cp "$(RN_FW_MANIFEST)" "$(P4KEXT)/Contents/Resources/firmware-inputs.json"
 	$(call SIGN,$(P4KEXT))
 	@echo "built $(P4KEXT) (P4 EXPERIMENTAL; NOT SAFE TO AUTO-INJECT)"
 
@@ -619,6 +617,7 @@ test:
 	python3 -m unittest discover -s tests/host -p rn_upstream_intake_test.py
 	python3 -m unittest discover -s tests/host -p rn_build_inputs_test.py
 	python3 -m unittest discover -s tests/host -p rn_ffmpeg_manifest_test.py
+	python3 -m unittest discover -s tests/host -p rn_kext_firmware_manifest_test.py
 	python3 -m unittest discover -s tests/host -p rn_test_admission_test.py
 	python3 -m unittest discover -s tests/host -p navi33_mp1_source_inventory_test.py
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p735_passive_mp1_read_plan_test.cpp -o build/navi33_p735_passive_mp1_read_plan_test
