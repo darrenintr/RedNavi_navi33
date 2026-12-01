@@ -1,0 +1,287 @@
+{
+  "schema": 1,
+  "description": "Approved process-identity branches. Every scanner match needs an entry here; empty tests means an explicit coverage gap, not missing metadata.",
+  "exceptions": [
+    {
+      "id": "PI-001",
+      "path": "RedNaviMTL/rn_air.c",
+      "pattern": "return !strcmp\\(getprogname\\(\\), \\\"WindowServer\\\"\\)",
+      "processes": [
+        "WindowServer"
+      ],
+      "decision": "temporary-exception",
+      "classification": "cache-policy",
+      "correctness_impact": false,
+      "owner": "ADA-20 configuration owner",
+      "rationale": "WindowServer is cache-only by default so a system compositor does not write a user-owned translator cache before the cache authority is typed.",
+      "tests": [
+        "metalhost.air-cache"
+      ],
+      "evidence": "E1; metalhost.air-cache exercises compiler identity and cache replacement",
+      "match_expected": true,
+      "removal_criterion": "Replace process identity with the typed cache/admission policy required by ADA-20."
+    },
+    {
+      "id": "PI-002",
+      "path": "RedNaviMTL/rn_air.c",
+      "pattern": "return g_native_translator \\|\\| strcmp\\(getprogname\\(\\), \\\"WindowServer\\\"\\) != 0",
+      "processes": [
+        "WindowServer"
+      ],
+      "decision": "temporary-exception",
+      "classification": "cache-policy",
+      "correctness_impact": false,
+      "owner": "ADA-20 configuration owner",
+      "rationale": "The native in-process translator may write cache entries outside WindowServer; WindowServer remains conservative until cache provenance is centralized.",
+      "tests": [
+        "metalhost.air-cache"
+      ],
+      "evidence": "E1; metalhost.air-cache covers cache identity, not this admission distinction",
+      "match_expected": true,
+      "removal_criterion": "Replace with explicit cache-write capability and sandbox-aware provenance."
+    },
+    {
+      "id": "PI-003",
+      "path": "RedNaviMTL/rn_air.c",
+      "pattern": "strcmp\\(getprogname\\(\\), \\\"WindowServer\\\"\\).*rednavi-dcn-direct",
+      "processes": [
+        "WindowServer"
+      ],
+      "decision": "temporary-exception",
+      "classification": "diagnostics",
+      "correctness_impact": false,
+      "owner": "ADA-20 configuration owner",
+      "rationale": "Direct-mode compositor specialization logging is implicitly enabled for WindowServer only as a historical diagnostic shortcut.",
+      "tests": [],
+      "evidence": "E0; no dedicated regression test is recorded for this diagnostic gate",
+      "match_expected": true,
+      "removal_criterion": "Require an explicit diagnostics switch and prove the switch has no compilation-semantics effect."
+    },
+    {
+      "id": "PI-004",
+      "path": "RedNaviMTL/rn_vt_bridge.m",
+      "pattern": "strcmp\\(prog, \\\"WindowServer\\\"\\) == 0",
+      "processes": [
+        "WindowServer"
+      ],
+      "decision": "temporary-exception",
+      "classification": "video-capability",
+      "correctness_impact": true,
+      "owner": "ADA-19 video owner",
+      "rationale": "The VideoToolbox bridge is disabled in WindowServer so compositor isolation is preserved while video lifetime and admission remain unaudited.",
+      "tests": [],
+      "evidence": "E0; the exclusion is documented but has no dedicated host regression yet",
+      "match_expected": true,
+      "removal_criterion": "Select video capability by resource, client authorization and lifecycle capability rather than executable name."
+    },
+    {
+      "id": "PI-005",
+      "path": "RedNaviMTL/rn_vk.c",
+      "pattern": "const int isWS = prog && strcmp\\(prog, \\\"WindowServer\\\"\\) == 0",
+      "processes": [
+        "WindowServer"
+      ],
+      "decision": "temporary-exception",
+      "classification": "video-capability",
+      "correctness_impact": true,
+      "owner": "ADA-19 video owner",
+      "rationale": "The video probe and device-open paths keep video decode queues out of WindowServer while cross-process video ownership is incomplete.",
+      "tests": [],
+      "evidence": "E0; no dedicated probe regression covers the WindowServer exclusion",
+      "match_expected": true,
+      "removal_criterion": "Use explicit client capability and queue isolation admission after ADA-17/ADA-19 evidence exists."
+    },
+    {
+      "id": "PI-006",
+      "path": "RedNaviMTL/plugin.m",
+      "pattern": "strcmp\\(prog, \\\"SimRenderServer\\\"\\) != 0 && strncmp\\(prog, \\\"SimMetalHost\\\", 12\\) != 0",
+      "processes": [
+        "SimRenderServer",
+        "SimMetalHost"
+      ],
+      "decision": "temporary-exception",
+      "classification": "simulator-configuration",
+      "correctness_impact": true,
+      "owner": "ADA-20 configuration owner",
+      "rationale": "Only CoreSimulator worker processes import the tightly permission-checked simulator environment file.",
+      "tests": [],
+      "evidence": "E0; permission rules are documented in code but no hostile-path test is catalogued yet",
+      "match_expected": true,
+      "removal_criterion": "Move simulator configuration to typed explicit inputs with provenance and malformed-input tests."
+    },
+    {
+      "id": "PI-007",
+      "path": "RedNaviMTL/compute.m",
+      "pattern": "strcmp\\(process, \\\"mtl_init_harness\\\"\\).*strcmp\\(process, \\\"ca_renderer_test\\\"\\)",
+      "processes": [
+        "mtl_init_harness",
+        "ca_renderer_test"
+      ],
+      "decision": "temporary-exception",
+      "classification": "test-admission",
+      "correctness_impact": false,
+      "owner": "ADA-20 configuration owner",
+      "rationale": "Offscreen test builds admit only the two harness executables when the explicit RN_METAL_COMPUTE opt-in is present.",
+      "tests": [
+        "metalhost.pipeline-trace",
+        "metalhost.command-lifecycle"
+      ],
+      "evidence": "E1; Metal host harnesses exercise the offscreen admission path",
+      "match_expected": true,
+      "removal_criterion": "Replace harness names with explicit test-bundle identity or configuration when admission is centralized."
+    },
+    {
+      "id": "PI-008",
+      "path": "RedNaviMTL/compute.m",
+      "pattern": "strncmp\\(name, \\\"SimMetalHost \\(\\\", 14\\)",
+      "processes": [
+        "SimMetalHost"
+      ],
+      "decision": "temporary-exception",
+      "classification": "admission",
+      "correctness_impact": false,
+      "owner": "ADA-20 configuration owner",
+      "rationale": "CoreSimulator decorates the worker executable with device and isolation-group text; normalization preserves the stable worker identity for admission.",
+      "tests": [],
+      "evidence": "E0; no decorated-worker alias regression is catalogued yet",
+      "match_expected": true,
+      "removal_criterion": "Use a single typed admission snapshot that understands simulator worker roles without executable-name normalization."
+    },
+    {
+      "id": "PI-009",
+      "path": "RedNaviMTL/compute.m",
+      "pattern": "!envCompute && !strcmp\\(name, \\\"simctl\\\"\\)",
+      "processes": [
+        "simctl"
+      ],
+      "decision": "temporary-exception",
+      "classification": "correctness-workaround",
+      "correctness_impact": true,
+      "owner": "ADA-08 AIR owner",
+      "rationale": "simctl screenshots use stitched Metal libraries that the translator cannot yet faithfully support; refusal preserves the correct CPU fallback instead of transparent-black output.",
+      "tests": [],
+      "evidence": "E0; the original transparent-black repro is documented in code but no bounded linked-library regression is catalogued",
+      "match_expected": true,
+      "removal_criterion": "Remove after AIR library stitching and unsupported-library behavior are implemented and pixel-compared."
+    },
+    {
+      "id": "PI-010",
+      "path": "RedNaviMTL/compute.m",
+      "pattern": "if \\(strcmp\\(getprogname\\(\\), \\\"WindowServer\\\"\\) != 0 \\|\\|",
+      "processes": [
+        "WindowServer"
+      ],
+      "decision": "temporary-exception",
+      "classification": "display-authorization",
+      "correctness_impact": true,
+      "owner": "ADA-10 presentation owner",
+      "rationale": "Direct scanout is a privileged display role currently hinted by WindowServer plus an explicit marker; the kernel still decides whether the lease capability exists.",
+      "tests": [
+        "hw.integration.desktop-preflight"
+      ],
+      "evidence": "E3; RX 7600 desktop preflight covers the direct-scanout path when enabled",
+      "match_expected": true,
+      "removal_criterion": "Require a kernel-issued role or lease independent of executable identity and test duplicate, stale and unauthorized clients."
+    },
+    {
+      "id": "PI-011",
+      "path": "RedNaviMTL/compute.m",
+      "pattern": "const BOOL isWindowServer = !strcmp\\(getprogname\\(\\), \\\"WindowServer\\\"\\)",
+      "processes": [
+        "WindowServer"
+      ],
+      "decision": "temporary-exception",
+      "classification": "sync-policy",
+      "correctness_impact": true,
+      "owner": "ADA-06 synchronization owner",
+      "rationale": "WindowServer defaults to synchronous frames because SkyLight can hand composed IOSurfaces to CoreDisplay immediately after commit; other clients default to asynchronous retirement.",
+      "tests": [
+        "metalhost.command-lifecycle",
+        "hw.integration.desktop-preflight"
+      ],
+      "evidence": "E3; RX 7600 desktop testing covers the synchronous compositor path",
+      "match_expected": true,
+      "removal_criterion": "Replace with an explicit producer/consumer visibility contract proven identical under synchronous and asynchronous submission."
+    },
+    {
+      "id": "PI-012",
+      "path": "RedNaviMTL/compute.m",
+      "pattern": "!executionQueue \\|\\| !strcmp\\(getprogname\\(\\), \\\"WindowServer\\\"\\)",
+      "processes": [
+        "WindowServer"
+      ],
+      "decision": "temporary-exception",
+      "classification": "sync-policy",
+      "correctness_impact": true,
+      "owner": "ADA-06 synchronization owner",
+      "rationale": "The SkyLight commit-and-submitted SPI waits for completion in WindowServer because the display consumer may use the surface immediately.",
+      "tests": [
+        "metalhost.command-lifecycle",
+        "hw.integration.desktop-preflight"
+      ],
+      "evidence": "E3; RX 7600 desktop testing covers the compositor handoff",
+      "match_expected": true,
+      "removal_criterion": "Encode the consumer dependency explicitly and prove no premature visibility in stress and cancellation tests."
+    },
+    {
+      "id": "PI-013",
+      "path": "RedNaviMTL/compute.m",
+      "pattern": "if \\(strcmp\\(getprogname\\(\\), \\\"WindowServer\\\"\\) != 0\\) \\{",
+      "processes": [
+        "WindowServer"
+      ],
+      "decision": "temporary-exception",
+      "classification": "metal-api-identity",
+      "correctness_impact": true,
+      "owner": "ADA-09 render/compute owner",
+      "rationale": "WindowServer keeps the base Metal device name while other clients receive the RADV device name needed by AppleMetalOpenGLRenderer vendor selection.",
+      "tests": [],
+      "evidence": "E0; no independent test proves the WindowServer naming exception is still required",
+      "match_expected": true,
+      "removal_criterion": "Determine the QuartzCore/OpenGL contract and select device identity by capability rather than executable name."
+    },
+    {
+      "id": "PI-014",
+      "path": "RedNaviMTL/compute.m",
+      "pattern": "static const char \\*const allowed\\[\\]",
+      "processes": [
+        "WindowServer",
+        "Xcode",
+        "Simulator",
+        "simctl",
+        "com.apple.CoreSimulator.CoreSimulatorService",
+        "SimRenderServer",
+        "SimMetalHost",
+        "Google Chrome",
+        "Google Chrome Helper (GPU)",
+        "Google Chrome Helper (Aperitif)",
+        "Google Chrome Helper (Aperitif GPU)",
+        "Chromium",
+        "Chromium Helper (GPU)",
+        "Brave Browser",
+        "Brave Browser Helper (GPU)",
+        "Microsoft Edge",
+        "Microsoft Edge Helper (GPU)",
+        "Arc",
+        "Arc Helper (GPU)",
+        "firefox",
+        "plugin-container",
+        "Orion",
+        "Maps",
+        "com.apple.WebKit.GPU",
+        "Antigravity",
+        "Antigravity Helper",
+        "Antigravity Helper (GPU)"
+      ],
+      "decision": "temporary-exception",
+      "classification": "admission-policy",
+      "correctness_impact": true,
+      "owner": "ADA-20 configuration owner",
+      "rationale": "The built-in fallback admission list is a temporary compatibility policy until typed centralized configuration exists.",
+      "tests": [],
+      "evidence": "E0; the list is inventory data for review and is not itself scanner-detected control flow",
+      "match_expected": false,
+      "removal_criterion": "Retire the duplicate process list when ADA-20 supplies typed policy, ownership, precedence and removal criteria."
+    }
+  ]
+}
