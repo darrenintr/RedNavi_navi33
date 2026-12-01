@@ -11,7 +11,7 @@ static struct {
     pthread_mutex_t lock;
     pthread_cond_t changed;
     unsigned created, pending, signaled, waits, recoveries, freed, destroyed, reset, discarded;
-    int timeout, reject;
+    int timeout, reject, device_lost, loss_certain;
     VkResult recovery_result;
 } gpu = {.lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER};
 
@@ -44,7 +44,7 @@ static VkResult wait_fence(VkDevice dev, uint32_t count, const VkFence *fence, V
     } else {
         assert(timeout == submit_timeout_ns);
         gpu.waits++;
-        result = gpu.timeout ? VK_TIMEOUT : VK_SUCCESS;
+        result = gpu.device_lost ? VK_ERROR_DEVICE_LOST : gpu.timeout ? VK_TIMEOUT : VK_SUCCESS;
     }
     pthread_cond_broadcast(&gpu.changed);
     while (result == VK_SUCCESS && gpu.signaled < (uintptr_t)*fence)
@@ -94,17 +94,19 @@ static VkResult end_buffer(VkCommandBuffer cb) { assert(cb); return VK_SUCCESS; 
 static void free_buffer(VkDevice dev, VkCommandPool pool, uint32_t count, const VkCommandBuffer *cb) {
     (void)dev;
     assert(count == 1 && *cb);
-    if (pool) assert((uintptr_t)*cb <= gpu.signaled || (uintptr_t)*cb > gpu.pending);
+    if (pool) assert((uintptr_t)*cb <= gpu.signaled || (uintptr_t)*cb > gpu.pending || gpu.loss_certain);
     else assert_idle();
     gpu.freed++;
 }
 static void destroy_framebuffer(VkDevice dev, VkFramebuffer fb, const VkAllocationCallbacks *a) {
     (void)dev; (void)a;
-    assert(fb && ((uintptr_t)fb <= gpu.signaled || (uintptr_t)fb > gpu.pending)); gpu.destroyed++;
+    assert(fb && ((uintptr_t)fb <= gpu.signaled || (uintptr_t)fb > gpu.pending || gpu.loss_certain)); gpu.destroyed++;
 }
 static void destroy_fence(VkDevice dev, VkFence fence, const VkAllocationCallbacks *a) {
     (void)dev; (void)a;
-    assert(fence && ((uintptr_t)fence <= gpu.signaled || (uintptr_t)fence > gpu.pending));
+    // A fence whose work never completed may be destroyed only when the device is
+    // certainly lost: in the quarantine (uncertain) case production must retain it.
+    assert(fence && ((uintptr_t)fence <= gpu.signaled || (uintptr_t)fence > gpu.pending || gpu.loss_certain));
 }
 static VkResult reset_fence(VkDevice dev, uint32_t count, const VkFence *fences) {
     (void)dev;
@@ -118,7 +120,7 @@ static VkResult reset_pool(VkDevice dev, VkDescriptorPool pool, VkDescriptorPool
 }
 static void destroy_pool(VkDevice dev, VkDescriptorPool pool, const VkAllocationCallbacks *a) {
     (void)dev; (void)a;
-    assert(pool && ((uintptr_t)pool <= gpu.signaled || (uintptr_t)pool > gpu.pending)); gpu.discarded++;
+    assert(pool && ((uintptr_t)pool <= gpu.signaled || (uintptr_t)pool > gpu.pending || gpu.loss_certain)); gpu.discarded++;
 }
 
 typedef struct { rn_vk *vk; int result; } worker_args;
@@ -274,6 +276,73 @@ static void test_frame_ring(rn_vk *vk) {
     // retains these objects until process teardown.
     free(stuck);
     rn_vk_observe_submits(previous);
+}
+
+// ADA-031: the fence outcome must distinguish uncertain hardware access (quarantine,
+// objects retained) from certain device loss (objects reclaimed, because the GPU can
+// no longer touch them).  The quarantine half is covered at the end of test_frame_ring;
+// this exercises both device-loss variants and asserts the opposite reclamation behavior.
+static void device_loss_vk(rn_vk *vk) {
+    memset(vk, 0, sizeof(*vk));
+    vk->QueueSubmit = submit;
+    vk->WaitForFences = wait_fence;
+    vk->CreateFence = create_fence;
+    vk->DestroyFence = destroy_fence;
+    vk->ResetFences = reset_fence;
+    vk->EndCommandBuffer = end_buffer;
+    vk->FreeCommandBuffers = free_buffer;
+    vk->DestroyFramebuffer = destroy_framebuffer;
+    vk->ResetDescriptorPool = reset_pool;
+    vk->DestroyDescriptorPool = destroy_pool;
+    vk->AllocateCommandBuffers = allocate_buffer;
+    vk->BeginCommandBuffer = begin_buffer;
+    vk->CreateCommandPool = create_pool;
+    assert(!pthread_mutex_init(&vk->submitLock, NULL));
+    assert(!pthread_mutex_init(&vk->renderPoolLock, NULL));
+    assert(!pthread_mutex_init(&vk->retireLock, NULL));
+    vk->retireInit = 1;
+}
+
+static void device_loss_once(rn_vk *vk, int direct, unsigned *recoveries_before) {
+    gpu.timeout = !direct;
+    gpu.device_lost = direct;
+    gpu.loss_certain = 1;
+    gpu.recovery_result = VK_ERROR_DEVICE_LOST;
+    *recoveries_before = gpu.recoveries;
+    rn_vk_render_batch *batch = record_frame(vk);
+    assert(batch && rn_vk_render_batch_submit(batch) == 0);
+    const unsigned freed = gpu.freed;
+    assert(rn_vk_render_batch_retire(batch) == 3);
+    // The status is a certain loss, not an uncertainty: no quarantine, no UNCONFIRMED,
+    // and the objects are reclaimed rather than retained for process teardown.
+    assert(rn_vk_device_failed(vk) && !rn_vk_device_quarantined(vk));
+    assert(gpu.freed == freed + 1);
+    assert(!rn_vk_render_batch_begin_async(vk));   // a failed device admits no new work
+    gpu.device_lost = 0;
+    gpu.loss_certain = 0;
+    gpu.timeout = 0;
+}
+
+static void test_device_loss_reclaim(void) {
+    rn_vk direct;
+    device_loss_vk(&direct);
+    unsigned recoveries = 0;
+    device_loss_once(&direct, 1, &recoveries);
+    // A first wait that already reports device loss needs no recovery wait.
+    assert(gpu.recoveries == recoveries);
+    pthread_mutex_destroy(&direct.retireLock);
+    pthread_mutex_destroy(&direct.renderPoolLock);
+    pthread_mutex_destroy(&direct.submitLock);
+
+    rn_vk recovered;
+    device_loss_vk(&recovered);
+    device_loss_once(&recovered, 0, &recoveries);
+    // A timeout escalates to exactly one recovery wait, which then reports the loss.
+    assert(gpu.recoveries == recoveries + 1);
+    pthread_mutex_destroy(&recovered.retireLock);
+    pthread_mutex_destroy(&recovered.renderPoolLock);
+    pthread_mutex_destroy(&recovered.submitLock);
+    gpu.recovery_result = VK_SUCCESS;
 }
 
 static void copy_from_buffer(VkCommandBuffer cb, VkBuffer buffer, VkImage image, VkImageLayout layout,
@@ -3240,6 +3309,7 @@ int main(void) {
     test_ms_patch_and_shared_vram();
     test_deferred_destroy_while_in_flight(&vk);
     test_frame_ring(&vk);
+    test_device_loss_reclaim();
     test_heap_agreement();
     test_cache_budget();
     test_bounce_transfer();

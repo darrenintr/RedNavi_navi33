@@ -574,7 +574,7 @@
       "contract": "Fence status must distinguish known completion, cancellation and uncertain hardware access",
       "category": "correctness",
       "severity": "P0",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#13",
       "dependencies": [
@@ -582,7 +582,14 @@
         "#17"
       ],
       "disposition": "fix",
-      "removal_gate": "Exercise bounded waits, device loss, recovery and teardown with concurrent clients"
+      "removal_gate": "Exercise bounded waits, device loss, recovery and teardown with concurrent clients",
+      "status": "fixed",
+      "resolution": {
+        "commit": "pending: this change",
+        "summary": "resolve_fence_wait distinguishes the three states the contract asks for: known completion (executed, completion prefix advances), certain loss (VK_ERROR_DEVICE_LOST, whether immediate or after the recovery wait: deviceFailed, no quarantine, objects reclaimed because the GPU can no longer touch them) and uncertain hardware access (any other recovery failure: deviceFailed, quarantined, RN_VK_UNCONFIRMED, objects retained until process teardown). The distinction was already in the source but had no device-loss coverage: the mock fence oracle only knew timeout and success.",
+        "evidence": "E1: metalhost.pipeline-trace now exercises both device-loss variants end to end - direct loss needs no recovery wait, timeout escalates to exactly one recovery wait, retire reports 3 without quarantine or UNCONFIRMED, in-flight objects are reclaimed (the mock asserts reclamation is legal only when loss is certain), and a failed device admits no new work. The existing quarantine case asserts the opposite retention.",
+        "removal_gate_state": "bounded waits, device loss and recovery are covered with concurrent retire workers; multi-process concurrent clients and teardown-under-quarantine injection remain open"
+      }
     },
     {
       "id": "ADA-032",
