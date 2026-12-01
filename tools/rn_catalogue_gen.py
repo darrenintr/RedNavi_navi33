@@ -314,6 +314,8 @@ def software_vulkan_cases():
         kinds = ["positive"]
         if "unavailable" in name or "unreported" in line:
             kinds = ["negative"]
+        if name == "storage-image":
+            kinds = ["positive", "negative"]
         cases.append({
             "id": "swvk." + name,
             "area": area,
