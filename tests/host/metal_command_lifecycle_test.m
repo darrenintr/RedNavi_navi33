@@ -153,12 +153,41 @@ static void test_reservation(void) {
 
 @interface RNMockSurfaceTexture : RedNaviMTLTexture {
 @public
-    unsigned imports;
+    unsigned imports, exports;
 }
 @end
 @implementation RNMockSurfaceTexture
 - (BOOL)syncFromSurface { imports++; return YES; }
+- (BOOL)syncToSurface { exports++; return YES; }
 @end
+
+static unsigned scanout_finish_calls;
+static BOOL scanout_finish_ready;
+
+static kern_return_t test_finish_scanout(io_connect_t connection, struct rn_uc_dcn_lease lease, uint32_t seed, BOOL ready) {
+    assert(connection == 4 && ready == scanout_finish_ready && seed == lease.token + 10);
+    scanout_finish_calls++;
+    return lease.token == 1 ? kIOReturnBadArgument : kIOReturnSuccess;
+}
+
+static void test_scanout_finish_result(void) {
+    RNMockSurfaceTexture *first = [RNMockSurfaceTexture new], *second = [RNMockSurfaceTexture new];
+    first->surfSeed = 11;
+    second->surfSeed = 12;
+    RNScanoutCopy copies[] = {
+        {first, {.token = 1}, YES},
+        {second, {.token = 2}, YES},
+    };
+    scanout_finish_ready = YES;
+    scanout_finish_calls = 0;
+    assert(!rn_finish_scanout_copies(4, copies, 2, YES, test_finish_scanout));
+    assert(scanout_finish_calls == 2 && first->exports == 1 && second->exports == 0);
+
+    scanout_finish_ready = NO;
+    scanout_finish_calls = 0;
+    assert(!rn_finish_scanout_copies(4, copies, 2, NO, test_finish_scanout));
+    assert(scanout_finish_calls == 2 && first->exports == 1 && second->exports == 0);
+}
 
 static void test_surface_dma_fallback(void) {
     RNMockSurfaceTexture *cpu = [RNMockSurfaceTexture new];
@@ -3636,6 +3665,7 @@ int main(int argc, char **argv, char **envp) {
         test_texture_idle_and_surface_reads();
         test_event_boundaries();
         test_surface_dma_fallback();
+        test_scanout_finish_result();
         test_iosurface_rows();
         test_swizzle_and_encoder_fixes();
         test_tier1_metal_features();

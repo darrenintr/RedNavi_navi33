@@ -2143,10 +2143,11 @@ static kern_return_t rn_scanout_acquire(io_connect_t connection, RedNaviMTLTextu
     return size == sizeof(*lease) && lease->token ? kIOReturnSuccess : kIOReturnError;
 }
 
-static void rn_scanout_finish(io_connect_t connection, struct rn_uc_dcn_lease lease, uint32_t seed, BOOL ready) {
+static kern_return_t rn_scanout_finish(io_connect_t connection, struct rn_uc_dcn_lease lease, uint32_t seed, BOOL ready) {
     const struct rn_uc_dcn_finish request = {.token = lease.token, .surface = lease.surface, .seed = seed, .ready = ready};
     const kern_return_t rc = IOConnectCallStructMethod(connection, RN_UC_DCN_FINISH, &request, sizeof(request), NULL, NULL);
     if (rc != kIOReturnSuccess) rn_log("DCN scanout lease release failed (0x%x)", rc);
+    return rc;
 }
 
 static _Atomic uint64_t g_scanoutDims;
@@ -2164,18 +2165,19 @@ static void rn_note_scanout_probe_result(RedNaviMTLTexture *texture, kern_return
     }
 }
 
-static void rn_stage_scanout(rn_vk *vk, io_connect_t connection, RedNaviMTLTexture *texture) {
+static BOOL rn_stage_scanout(rn_vk *vk, io_connect_t connection, RedNaviMTLTexture *texture) {
     if (texture->scanoutSkipRemaining > 0u) {
         texture->scanoutSkipRemaining--;
-        return;
+        return YES;
     }
     struct rn_uc_dcn_lease lease = {0};
     const kern_return_t result = rn_scanout_acquire(connection, texture, &lease);
     rn_note_scanout_probe_result(texture, result);
-    if (result != kIOReturnSuccess) return;
+    if (result != kIOReturnSuccess) return YES;
     const uint32_t seed = texture->surfSeed;
     const BOOL copied = rn_vk_scanout_copy(vk, texture->img, lease.surface);
-    if (!rn_vk_device_quarantined(vk)) rn_scanout_finish(connection, lease, seed, copied);
+    if (rn_vk_device_quarantined(vk)) return NO;
+    return rn_scanout_finish(connection, lease, seed, copied) == kIOReturnSuccess;
 }
 
 typedef struct {
@@ -2183,6 +2185,23 @@ typedef struct {
     struct rn_uc_dcn_lease lease;
     BOOL skipWriteback;
 } RNScanoutCopy;
+
+typedef kern_return_t (*RNScanoutFinishFn)(io_connect_t, struct rn_uc_dcn_lease, uint32_t, BOOL);
+
+static BOOL rn_finish_scanout_copies(io_connect_t connection, const RNScanoutCopy *copies, unsigned count,
+                                     BOOL ready, RNScanoutFinishFn finish) {
+    BOOL accepted = YES;
+    for (unsigned i = 0; i < count; i++) {
+        RedNaviMTLTexture *texture = copies[i].texture;
+        if (finish(connection, copies[i].lease, texture->surfSeed, ready) == kIOReturnSuccess) continue;
+        accepted = NO;
+        // A completed GPU copy can still be refused by the display connection.
+        // Restore the CPU pixels when this transfer skipped writing them back.
+        if (ready && copies[i].skipWriteback && ![texture syncToSurface])
+            rn_log("DCN scanout IOSurface recovery failed");
+    }
+    return accepted;
+}
 
 static unsigned rn_encode_scanout_copies(rn_vk_render_batch *batch, io_connect_t connection,
     NSOrderedSet<RedNaviMTLTexture *> *written, RNScanoutCopy copies[2], NSMutableSet<RedNaviMTLTexture *> *unobserved) {
@@ -8200,18 +8219,22 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
             }
         }
         const BOOL ready = self->st != MTLCommandBufferStatusError;
-        for (unsigned i = 0; i < scanoutCount; i++)
-            rn_scanout_finish(direct, scanout.copies[i].lease, scanout.copies[i].texture->surfSeed, ready);
-        if (direct && ready) {
+        if (!rn_finish_scanout_copies(direct, scanout.copies, scanoutCount, ready, rn_scanout_finish))
+            [self fail:@"the display rejected a scanout lease finish"];
+        if (direct && self->st != MTLCommandBufferStatusError) {
             for (RedNaviMTLTexture *texture in surfWritten) {
                 unsigned i = 0;
                 while (i < scanoutCount && scanout.copies[i].texture != texture) i++;
-                if (texture->surf && i == scanoutCount && ![unobserved containsObject:texture])
+                const BOOL staged = !texture->surf || i != scanoutCount || [unobserved containsObject:texture] ||
                     rn_stage_scanout(vk, direct, texture);
                 if (rn_vk_device_quarantined(vk)) {
                     (void)CFBridgingRetain(self);
                     [self fail:@"scanout copy completion could not be confirmed"];
                     return;
+                }
+                if (!staged) {
+                    [self fail:@"the display rejected a staged scanout lease finish"];
+                    break;
                 }
             }
         }
