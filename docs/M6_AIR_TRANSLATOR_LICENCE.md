@@ -171,7 +171,7 @@ When the next build is pinned, add to the checklist above: `make test-metal-soft
 
 ### Reflection layout and translation cache (ADA-08)
 
-The host reads 64 binding records of 60 bytes each. The dispatch push size is at offset `0xf1c`. ABI v2 reflection ends at 3920 bytes. ABI v3 appends two 32-bit subgroup fields for a total of 3928 bytes. The host clears those fields when calling a v2 or older compiler. The compile-time checks in `test-air-cache` validate these C layouts. Independent validation of the loaded library's layout remains an ADA-032 acceptance gate.
+The host reads 64 binding records of 60 bytes each. The dispatch push size is at offset `0xf1c`. ABI v2 reflection ends at 3920 bytes. ABI v3 appends two 32-bit subgroup fields for a total of 3928 bytes. The host clears those fields when calling a v2 or older compiler. The compile-time checks in `test-air-cache` validate the C layouts. The loader validates `rn_air_abi_layout_v1` against the compiled C layout before it invokes any translation entry point. Paired version and UUID checks cover the established libraries that predate this export.
 
 The first successful load fixes the compiler used by this process. Memory and disk cache keys use the UUID of the loaded Mach-O image containing the stage export. Later path arguments leave that identity in place. If the loader supplies no usable UUID, translation can still use the process-local cache and skips the disk cache. Key schema 2 invalidates prior SPIR-V entries, which may have been stamped with the wrong compiler identity. Existing prepared AIR text remains available to the legacy translator.
 
@@ -268,3 +268,11 @@ What we do about it:
 - That the plug-in can replace the library at run time: the plug-in takes the library from the directory next to itself, and a user who puts another build there has to
   put it in that directory (in the bundle, or in `/Library/Application Support/RedNavi/vk`). That is replaceable, but it has not been tried.
 - How much of Metal the translator covers: the count of 161 functions of the compositor's own library is a measure of the library, not of the translator.
+
+### Native layout report candidate (2026-12-01)
+
+The native translator at `a66b621047fc8a0523860531abf9967f00551c26` reports its compiled C layout before translation. The export rejects null and incorrectly sized report buffers. The candidate reported 64 binding slots and 3928 reflection bytes. A dynamic threadgroup fixture emitted kind 7 at Metal index 0 and rounded a 17-byte request to 32 bytes.
+
+The candidate has install name `@rpath/librn_air2spirv.dylib` and Mach-O UUID `0261E7C1-BF39-3855-8BCB-25D0B8CFC8DA`. Its unsigned SHA-256 is `09769c1a0bb1fa1efb3dff7c7c1b244aa9048846e706225efa64f426fe8c453f`. Its signed SHA-256 is `e37d4c54ca2dcb948d1e82ca6a144af21ed57b98a99ff4cef8ba9f8b229526b0`. Select the candidate explicitly with `RN_AIR_DIR`.
+
+The descriptor-bearing compiler matched the paired build's QuartzCore results. Both passed external validation for 146 translated functions. Both refused the same 15 unsupported functions. SwiftShader covered the optional depth-compare and kernel-facts outputs. RX 7600 covered exact compute grids and VFX MSAA. See [the integration record](architecture/VERIFICATION.md).

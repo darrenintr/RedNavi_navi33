@@ -73,28 +73,28 @@ YES rows are the ones the truthfulness rule applies to. "Contract test" means a 
 | `supportsDynamicAttributeStride` | probed | probed | vertex stride cases | correct pattern | — |
 | `supportsCountingOcclusionQuery` | probed (precise=1) | probed | — | correct pattern | — |
 | `supportsViewportAndScissorArray` | probed (multiViewport=1, maxViewports=16) | probed | — | correct pattern | — |
-| `isDepth24Stencil8PixelFormatSupported` | YES whenever the probe exists — **not** the probed D24S8 fact | implementation defect | depth-stencil-msaa (E3) | the probe struct carries `supports_d24s8`; the answer must come from it, not from probe presence | matrix, this workstream |
+| `isDepth24Stencil8PixelFormatSupported` | YES when the probe exists | implemented | depth-stencil-msaa (E3) | The backend uses native D24S8 when available and a D32S8 backing otherwise. The registry keeps the native format fact for routing. | matrix |
 | `supportsSIMDGroup`/`Reduction`/`ShuffleAndFill` | probed AND `RN_MTL_SIMD_GROUP=1` opt-in | probed + experiment gate | — | correct staging: unimplemented translation is refused by default | ADA-003 adjacent |
 | `supportsNativeHardwareFP16` | probed AND `RN_MTL_NATIVE_FP16=1` opt-in | probed + experiment gate | — | same | — |
 | `supportsCounterSampling:` | YES for stage/draw/dispatch/blit boundaries when timestamps valid | probed | timestamp calibration runs on hardware (E3, rn_vk_sample_timestamps) | partial: occlusion counters not advertised | matrix |
 | `counterSets` | timestamp set only when `timestamp_valid_bits` | probed | — | correct pattern | — |
 
-## Limits (static table vs measured hardware)
+## Limits and measured hardware
 
-Measured on the RX 7600 RADV (E3). " conservative" means the static answer is below hardware and safe but unoptimal; "wrong" means the answer contradicts hardware truth or the implementation.
+The RX 7600 values were measured through RADV (E3). Probe-backed texture, attachment, vertex attribute and compute limits use the lesser of the Vulkan property and the Metal implementation maximum. With no probe they use the existing implementation ceilings.
 
 | Limit | Advertised | Hardware truth (measured) | Verdict |
 | --- | --- | --- | --- |
-| maxTextureWidth1D/2D, height2D | 16384 | 16384 | matches |
-| maxTexture*3D | 2048 | 8192 | conservative, static |
-| maxTextureDimensionCube | 16384 | 16384 | matches |
-| maxTextureLayers | 2048 | 8192 | conservative, static |
-| maxColorAttachments | 8 | 8 | matches |
+| maxTextureWidth1D/2D, height2D | up to 16384 | 16384 | probe-backed |
+| maxTexture*3D | up to 2048 | 8192 | probe-backed, limited by implementation |
+| maxTextureDimensionCube | up to 16384 | 16384 | probe-backed |
+| maxTextureLayers | up to 2048 | 8192 | probe-backed, limited by implementation |
+| maxColorAttachments | up to 8 | 8 | probe-backed |
 | maxVertexBuffers/FragmentBuffers/ComputeBuffers | 31 | binding model limit, not a hardware count | contract choice, undocumented |
-| maxVertexAttributes | 31 | maxVertexInputAttributes 32 | off-by-one suspicion, unverified |
-| maxTotalComputeThreadsPerThreadgroup | 1024 | 1024 | matches |
-| maxThreadsPerThreadgroup | (1024,1024,1024) | (1024,1024,1024) measured | matches hardware on RX 7600; static |
-| maxComputeThreadgroupMemory | 32768 | 65536 | conservative: correct refusal of nothing, but under-reports; Metal contract may choose 32K deliberately — undocumented |
+| maxVertexAttributes | up to 31 | maxVertexInputAttributes 32 | probe-backed, limited by implementation |
+| maxTotalComputeThreadsPerThreadgroup | up to 1024 | 1024 | probe-backed |
+| maxThreadsPerThreadgroup | up to (1024,1024,1024) | (1024,1024,1024) | probe-backed on the RedNavi query route. The WindowServer compatibility route remains |
+| maxComputeThreadgroupMemory | up to 32768 | 65536 | probe-backed, limited by implementation |
 | maxBufferLength | 2 GiB | storage range 4 GiB-1 | contract choice, undocumented |
 | maxTexelBufferWidth | probed | 536870912 measured | probed, correct pattern |
 | maxPushConstantsSize | (not advertised) | 256 measured | dispatch_push_bytes layout must respect it; ABI concern of #14 |
@@ -103,14 +103,14 @@ Measured on the RX 7600 RADV (E3). " conservative" means the static answer is be
 | minConstantBufferAlignmentBytes | 32 | contract choice matching QuartzCore arena use | verified through compositor traffic |
 | iosurfaceTextureAlignmentBytes | 16 | matches IOSurface plane alignment usage in preflight | exercised |
 | maxComputeThreadgroupMemoryAlignmentBytes | 16 | static | unverified |
-| heap texture size/align | computed from texel x texels + 1/3 mip, page-rounded | real allocator requirements | known divergence risk, ADA-028: estimator must agree with the allocator for block formats, mips, MSAA |
+| heap texture size/align | Vulkan requirements for the placement layout | real allocator requirements | exact-fit differential coverage for block formats, mips and MSAA in ADA-028 |
 
 ## Video codec capabilities
 
 | Query | Answer today | Provenance | Verdict | Ledger |
 | --- | --- | --- | --- | --- |
-| Vulkan video decode ops | probed, but WindowServer excluded from the probe by process name | legacy-gated | hardware support and service admission must be independently observable | ADA-018 |
-| VT bridge registration | skipped for WindowServer and disable flags | policy | service admission, not capability | ADA-020 |
+| Vulkan video decode ops | physical probe reports codec operations independently of client policy | probed | RX 7600 reports `0xf` with service admitted or disabled | ADA-018 |
+| VT bridge registration | service policy shared with Vulkan video device creation | policy | the existing WindowServer exclusion and explicit disable switch affect service admission | ADA-020 |
 | IORegistry codec properties (MaxDecodeWidth etc.) | fixed limits published by RedNaviAccel2 | static-unverified | must match ready firmware and exact decode evidence | ADA-050 |
 
 ## API availability vs unsupported vs runtime error
@@ -119,7 +119,7 @@ The roadmap requires these to be distinguishable. Today's shape (E0):
 
 | Situation | Today's result | Required |
 | --- | --- | --- |
-| selector missing entirely | zero-return stub installed by `rn_resolve_default` (ADA-026) | explicit unsupported encoding; no silent zero success |
+| selector missing entirely | known aggregate/vector selectors return unsupported through normal resolution. Reviewed scalar fallback remains in `rn_resolve_default` (ADA-026) | qualify remaining scalar callers and remove compatibility stubs as evidence allows |
 | gate closed / admission denied | base-class or nil answer | unchanged: authority result, not a capability statement |
 | probed unsupported (feature absent) | NO | correct already for probed caps |
 | runtime failure (device lost) | same static answers | generation-validated facts per ADR-04 |

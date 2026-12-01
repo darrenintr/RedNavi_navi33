@@ -10,14 +10,21 @@
       "contract": "Admission policy has two copies of the same 27 process names; process identity does not establish authorization",
       "category": "policy/security",
       "severity": "P1",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#20",
       "dependencies": [
         "#10"
       ],
       "disposition": "fix",
-      "removal_gate": "Exercise missing, unreadable and empty policy with sealed packaging and identical authorization on both IOKit routes"
+      "removal_gate": "Exercise missing, unreadable and empty policy with sealed packaging and identical authorization on both IOKit routes",
+      "status": "partial",
+      "resolution": {
+        "commit": "7d342ff, 2c7b973",
+        "summary": "The bundled allowlist and opt-in file use the same bounded parser.",
+        "evidence": "The host tests cover missing, empty, listed, malformed, oversize and symlink policy input.",
+        "removal_gate_state": "The compiled fallback and deployment policy still need sealed-package and sandbox checks."
+      }
     },
     {
       "id": "ADA-002",
@@ -28,14 +35,21 @@
       "contract": "Admission has multiple authorities; worker aliases affect user-space policy only",
       "category": "policy/security",
       "severity": "P1",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#20",
       "dependencies": [
         "#10"
       ],
       "disposition": "fix",
-      "removal_gate": "Test the allow, deny and unreadable cases and worker aliases against a single policy snapshot"
+      "removal_gate": "Test the allow, deny and unreadable cases and worker aliases against a single policy snapshot",
+      "status": "partial",
+      "resolution": {
+        "commit": "7d342ff, 2c7b973",
+        "summary": "Admission uses one line format and an explicit decision over the file, boot and environment results.",
+        "evidence": "The host gate-policy tests cover the deny and allow precedence and malformed entries.",
+        "removal_gate_state": "Verify deployed policy ownership and actual worker launch settings."
+      }
     },
     {
       "id": "ADA-003",
@@ -46,7 +60,7 @@
       "contract": "Missing AIR stitching is hidden by refusing the whole device to one executable",
       "category": "correctness",
       "severity": "P0",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#14",
       "dependencies": [
@@ -54,7 +68,14 @@
         "#20"
       ],
       "disposition": "fix",
-      "removal_gate": "Bounded linked-library and unsupported-library cases plus screenshot comparison with a reference"
+      "removal_gate": "Bounded linked-library and unsupported-library cases plus screenshot comparison with a reference",
+      "status": "partial",
+      "resolution": {
+        "commit": "1f0e8fe",
+        "summary": "Linked and preloaded functions and dynamic-library addition are refused before pipeline cache lookup.",
+        "evidence": "The command lifecycle tests exercise render and compute descriptor refusal.",
+        "removal_gate_state": "The Simulator admission exception and screenshot comparison remain open."
+      }
     },
     {
       "id": "ADA-004",
@@ -166,7 +187,7 @@
       "contract": "Vendor/name, GPU count, threadgroup and sample limits have inconsistent provenance",
       "category": "capability",
       "severity": "P0",
-      "evidence": "E0",
+      "evidence": "E3",
       "historical_evidence": null,
       "workstream": "#10",
       "dependencies": [
@@ -174,7 +195,14 @@
         "#9"
       ],
       "disposition": "fix",
-      "removal_gate": "Validate device queries and positive/negative sample and thread limits with GL and desktop integration"
+      "removal_gate": "Validate device queries and positive/negative sample and thread limits with GL and desktop integration",
+      "status": "partial",
+      "resolution": {
+        "commit": "c1f07a6, 3ebdbc0",
+        "summary": "Physical texture, attachment and compute limits intersect measured device values with frontend maxima.",
+        "evidence": "The capability-registry test passed with the probe absent and with RADV on RX 7600. The hardware preflight passed texture and attachment checks.",
+        "removal_gate_state": "Qualify WindowServer identity, advertised GPU families and equivalent query behavior across live clients."
+      }
     },
     {
       "id": "ADA-010",
@@ -221,14 +249,21 @@
       "contract": "Cache availability and ability to perform translation are different capabilities",
       "category": "historical workaround",
       "severity": "P0",
-      "evidence": "E0",
+      "evidence": "E2",
       "historical_evidence": null,
       "workstream": "#14",
       "dependencies": [
         "#10"
       ],
       "disposition": "fix",
-      "removal_gate": "Use an in-process compiler or explicit exec capability; test cold/missing cache and deterministic failure"
+      "removal_gate": "Use an in-process compiler or explicit exec capability; test cold/missing cache and deterministic failure",
+      "status": "partial",
+      "resolution": {
+        "commit": "2c7b973",
+        "summary": "Legacy prepared-cache policy is derived from the negotiated translator and enabled execution mode.",
+        "evidence": "The cache host tests and SwiftShader suite passed. A missing translator can be retried when a usable directory becomes available.",
+        "removal_gate_state": "Repeat cold or missing cache and deterministic failure under the production sandbox."
+      }
     },
     {
       "id": "ADA-013",
@@ -239,14 +274,21 @@
       "contract": "Writable cache storage should be derived from sandbox/configuration and compiler ABI",
       "category": "policy/security",
       "severity": "P1",
-      "evidence": "E0",
+      "evidence": "E2",
       "historical_evidence": null,
       "workstream": "#14",
       "dependencies": [
         "#20"
       ],
       "disposition": "fix",
-      "removal_gate": "Test read-only stores, writes denied, cache-off and cache regeneration without changing translated output"
+      "removal_gate": "Test read-only stores, writes denied, cache-off and cache regeneration without changing translated output",
+      "status": "partial",
+      "resolution": {
+        "commit": "2c7b973",
+        "summary": "Cache write permission follows negotiated compiler mode and the configured cache route.",
+        "evidence": "The host cache and SwiftShader translation suites passed with explicit cache policy.",
+        "removal_gate_state": "Verify real read-only, denied and regenerated cache stores for sandboxed clients."
+      }
     },
     {
       "id": "ADA-014",
@@ -343,14 +385,21 @@
       "contract": "Hardware support and service admission are independently observable",
       "category": "capability",
       "severity": "P1",
-      "evidence": "E0",
+      "evidence": "E3",
       "historical_evidence": null,
       "workstream": "#19",
       "dependencies": [
         "#10"
       ],
       "disposition": "fix",
-      "removal_gate": "Probe codec profiles without adding a queue or VMID, then test denied and admitted service requests"
+      "removal_gate": "Probe codec profiles without adding a queue or VMID, then test denied and admitted service requests",
+      "status": "partial",
+      "resolution": {
+        "commit": "2c7b973, 9d46f8a",
+        "summary": "Physical video feature and queue discovery run separately from service admission.",
+        "evidence": "RX 7600 reported physical codec mask 0xf with the service both disabled and enabled. The disabled service had no negotiated operations. Three probe-only runs on the rebuilt RADV left the measured VMID bind count unchanged.",
+        "removal_gate_state": "Verify each advertised codec profile and limit against service readiness."
+      }
     },
     {
       "id": "ADA-019",
@@ -361,14 +410,21 @@
       "contract": "Duplicate video queue decisions and fallback obscure failure causes",
       "category": "historical workaround",
       "severity": "P1",
-      "evidence": "E0",
+      "evidence": "E3",
       "historical_evidence": null,
       "workstream": "#19",
       "dependencies": [
         "#13"
       ],
       "disposition": "fix",
-      "removal_gate": "Share feature negotiation data and verify graphics-only, video and mixed-client workloads"
+      "removal_gate": "Share feature negotiation data and verify graphics-only, video and mixed-client workloads",
+      "status": "partial",
+      "resolution": {
+        "commit": "2c7b973, 9d46f8a",
+        "summary": "The physical and device-creation paths share queue selection and codec feature requirements.",
+        "evidence": "The host case verifies that a codec disabled at feature negotiation cannot mask a usable later family. The RX 7600 negotiated mask 0xf and passed graphics-only preflight. Separate video and graphics processes passed 12 bounded mixed runs on RX 7600.",
+        "removal_gate_state": "Verify the shared VideoToolbox device under sustained concurrent decode and graphics with bounded queue teardown."
+      }
     },
     {
       "id": "ADA-020",
@@ -379,7 +435,7 @@
       "contract": "Video registration is a service policy, separate from Vulkan capability",
       "category": "policy/security",
       "severity": "P1",
-      "evidence": "E0",
+      "evidence": "E3",
       "historical_evidence": null,
       "workstream": "#19",
       "dependencies": [
@@ -387,7 +443,14 @@
         "#20"
       ],
       "disposition": "fix",
-      "removal_gate": "Unify service admission and test software fallback and exact decoded frames"
+      "removal_gate": "Unify service admission and test software fallback and exact decoded frames",
+      "status": "partial",
+      "resolution": {
+        "commit": "2c7b973",
+        "summary": "VideoToolbox registration and Vulkan video device creation share the video admission decision.",
+        "evidence": "Offscreen registry checks distinguished denied and admitted service. Standalone H.264, HEVC, VP9 and AV1 matched CPU-reference bytes in both output routes.",
+        "removal_gate_state": "Validate the real VideoToolbox callbacks, fallback and mixed-client behavior."
+      }
     },
     {
       "id": "ADA-021",
@@ -416,14 +479,21 @@
       "contract": "Probe and accelerator bridge routes must preserve client type, task ownership and authorization",
       "category": "policy/security",
       "severity": "P1",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#18",
       "dependencies": [
         "#17"
       ],
       "disposition": "retain",
-      "removal_gate": "Test route parity and denial with same rights, valid and unsupported requests"
+      "removal_gate": "Test route parity and denial with same rights, valid and unsupported requests",
+      "status": "partial",
+      "resolution": {
+        "commit": "d15951b, 788b329",
+        "summary": "Native and bridged kernel clients share admission while the userspace bridge preserves query errors.",
+        "evidence": "The kernel admission model and IOKit bridge mock passed, including known legacy replies.",
+        "removal_gate_state": "Exercise both routes with the same real task rights and candidate Mesa/kernel artifacts."
+      }
     },
     {
       "id": "ADA-023",
@@ -434,7 +504,7 @@
       "contract": "Kernel admission is duplicated and control permissions need explicit tests independent of user-space filters",
       "category": "policy/security",
       "severity": "P0",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#17",
       "dependencies": [
@@ -442,7 +512,14 @@
         "#20"
       ],
       "disposition": "fix",
-      "removal_gate": "Check task and client-role rights, control selectors and both open routes including opt-in"
+      "removal_gate": "Check task and client-role rights, control selectors and both open routes including opt-in",
+      "status": "partial",
+      "resolution": {
+        "commit": "d15951b",
+        "summary": "Direct and bridged opens validate the task and work/control type before applying the same authorization decision.",
+        "evidence": "The host policy checks denial by default, admin and opt-in access and invalid types. Both flavors of the probe built.",
+        "removal_gate_state": "Qualify the loaded candidate with control selector and close/reset scenarios."
+      }
     },
     {
       "id": "ADA-024",
@@ -496,14 +573,21 @@
       "contract": "Unsupported work and unsupported query return encodings must be explicit; unknown signatures can be incompatible",
       "category": "capability",
       "severity": "P0",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#10",
       "dependencies": [
         "#9"
       ],
       "disposition": "fix",
-      "removal_gate": "Enumerate used selectors and cover type-correct native answers and unsupported operations"
+      "removal_gate": "Enumerate used selectors and cover type-correct native answers and unsupported operations",
+      "status": "partial",
+      "resolution": {
+        "commit": "400fdbd",
+        "summary": "Known aggregate and vector return conventions stay outside the integer zero-return fallback.",
+        "evidence": "The command lifecycle host test verifies refusal for unsupported aggregate and vector selectors.",
+        "removal_gate_state": "Classify remaining scalar selector responses and verify their callers across supported OS versions."
+      }
     },
     {
       "id": "ADA-027",
@@ -659,7 +743,7 @@
       "contract": "Translator reflection layout and optional feature negotiation need independently validated sizes and offsets",
       "category": "capability",
       "severity": "P0",
-      "evidence": "E0",
+      "evidence": "E3",
       "historical_evidence": "M6_AIR_TRANSLATOR_LICENCE.md (ABI v2 layout trap and v3 RX 7600 results)",
       "workstream": "#14",
       "dependencies": [
@@ -667,7 +751,14 @@
         "#10"
       ],
       "disposition": "fix",
-      "removal_gate": "Require layout and version validation, reject known mismatched binary and compare field/descriptor results"
+      "removal_gate": "Require layout and version validation, reject known mismatched binary and compare field/descriptor results",
+      "status": "partial",
+      "resolution": {
+        "commit": "d0d2afe, translator a66b621",
+        "summary": "The loader validates compiler-reported reflection sizes and offsets. Existing approved compiler versions without this export are restricted to exact paired identities.",
+        "evidence": "The loader rejects wrong and missing layouts in host tests. A native producer reported 64 bindings and 3928 reflection bytes. Both compilers passed SwiftShader and RX 7600 compute-grid and VFX MSAA checks.",
+        "removal_gate_state": "Pin and qualify a descriptor-bearing translator for live deployment, and extend reflection/linkage coverage to the open inputs."
+      }
     },
     {
       "id": "ADA-033",
@@ -678,7 +769,7 @@
       "contract": "Lock order covers shared selectors locally but needs teardown and cross-service review",
       "category": "correctness",
       "severity": "P0",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#13",
       "dependencies": [
@@ -686,7 +777,14 @@
         "#17"
       ],
       "disposition": "fix",
-      "removal_gate": "Check close, reset, IRQ and wait lock graph and stress interleavings"
+      "removal_gate": "Check close, reset, IRQ and wait lock graph and stress interleavings",
+      "status": "partial",
+      "resolution": {
+        "commit": "2ef6029",
+        "summary": "Fence notification registration holds the client lock through the closing check and installation.",
+        "evidence": "The kernel builds completed and the host fence and bridge tests passed on modeled waits and retirement.",
+        "removal_gate_state": "Validate the candidate's live close, reset, IRQ and waiter interactions across both routes."
+      }
     },
     {
       "id": "ADA-034",
@@ -715,7 +813,7 @@
       "contract": "Build capability and runtime admission both matter; enabling by default would bypass staged hardware evidence",
       "category": "policy/security",
       "severity": "P0",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": "NAVI33_NATIVE_BOOT_LADDER.md and CLAUDE.md (RLC build admission)",
       "workstream": "#18",
       "dependencies": [
@@ -723,7 +821,14 @@
         "#19"
       ],
       "disposition": "retain",
-      "removal_gate": "Check stock and admitted targets, clean repeat boots and rollback with matching manifests"
+      "removal_gate": "Check stock and admitted targets, clean repeat boots and rollback with matching manifests",
+      "status": "partial",
+      "resolution": {
+        "commit": "dd0ccca",
+        "summary": "Discovery picks the single ASIC profile before family-specific bring-up while retaining the existing firmware and opt-in guards.",
+        "evidence": "Host profile and wrong-device tests passed. Stock and firmware-enabled probe builds succeeded.",
+        "removal_gate_state": "Verify loaded firmware identity, repeated cold and warm boots, and rollback."
+      }
     },
     {
       "id": "ADA-036",
@@ -847,7 +952,7 @@
       "contract": "Reference counts, exported GPU completion and surface generation must agree with owner and use lifetime",
       "category": "correctness",
       "severity": "P0",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#11",
       "dependencies": [
@@ -855,7 +960,14 @@
         "#17"
       ],
       "disposition": "fix",
-      "removal_gate": "Prove close, reuse, purge, failed publish and generation wrap handling with mixed clients"
+      "removal_gate": "Prove close, reuse, purge, failed publish and generation wrap handling with mixed clients",
+      "status": "partial",
+      "resolution": {
+        "commit": "2f1c780",
+        "summary": "The shared IOSurface table refuses publication on generation exhaustion.",
+        "evidence": "The host model verifies the last representable generation, refusal of another publish and preservation of the current generation.",
+        "removal_gate_state": "Qualify immutable publication, close, reuse and purge under multiple hardware clients."
+      }
     },
     {
       "id": "ADA-042",
@@ -930,14 +1042,21 @@
       "contract": "Kernel driver must retain the true probe owner and close both routes with equivalent authority",
       "category": "policy/security",
       "severity": "P1",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#18",
       "dependencies": [
         "#17"
       ],
       "disposition": "fix",
-      "removal_gate": "Exercise native and accelerator teardown with outstanding waits and unavailable provider"
+      "removal_gate": "Exercise native and accelerator teardown with outstanding waits and unavailable provider",
+      "status": "partial",
+      "resolution": {
+        "commit": "d15951b, 2ef6029",
+        "summary": "Kernel entry paths share attach/start and failure cleanup. Close serializes notification removal with registration.",
+        "evidence": "The policy tests and both kernel builds passed.",
+        "removal_gate_state": "Run actual native and bridged close with waiters and simultaneous provider teardown."
+      }
     },
     {
       "id": "ADA-046",
@@ -1093,7 +1212,7 @@
       "contract": "Format legality and read/write semantics must agree across Vulkan proxies and CPU mirrors",
       "category": "correctness",
       "severity": "P1",
-      "evidence": "E0",
+      "evidence": "E2",
       "historical_evidence": null,
       "workstream": "#15",
       "dependencies": [
@@ -1101,7 +1220,14 @@
         "#14"
       ],
       "disposition": "fix",
-      "removal_gate": "Compare images through writes, sampling, views and unsupported use with bounded differential tests"
+      "removal_gate": "Compare images through writes, sampling, views and unsupported use with bounded differential tests",
+      "status": "partial",
+      "resolution": {
+        "commit": "e3f66d0, fc351a4",
+        "summary": "Storage proxy format checks and reference comparisons remain covered on the integrated branch.",
+        "evidence": "SwiftShader compares image storage behavior and refusal of incompatible texture views.",
+        "removal_gate_state": "Extend the differential cases across proxy, mirror, format and view variations used by production."
+      }
     },
     {
       "id": "ADA-054",
@@ -1112,14 +1238,21 @@
       "contract": "The caller logs failure but does not receive it as a handoff result",
       "category": "correctness",
       "severity": "P0",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#16",
       "dependencies": [
         "#13"
       ],
       "disposition": "fix",
-      "removal_gate": "Check stale/status failure propagation, mirror eligibility and slot ownership under delayed and failed transfers"
+      "removal_gate": "Check stale/status failure propagation, mirror eligibility and slot ownership under delayed and failed transfers",
+      "status": "partial",
+      "resolution": {
+        "commit": "0d8f3d5, 2822a46",
+        "summary": "Rejected scanout lease finish or abort now reaches the command buffer, which preserves the first failure.",
+        "evidence": "The host test verifies processing of multiple leases even after refusal and CPU mirror writeback after a rejected GPU-only handoff.",
+        "removal_gate_state": "Verify delayed and failed direct scanout copies, on-card release, reuse and consumer fallback."
+      }
     },
     {
       "id": "ADA-055",
@@ -1130,7 +1263,7 @@
       "contract": "Missing export acknowledgement needs explicit recovery or failure and stable consumer visibility",
       "category": "correctness",
       "severity": "P0",
-      "evidence": "E0",
+      "evidence": "E2",
       "historical_evidence": null,
       "workstream": "#11",
       "dependencies": [
@@ -1138,7 +1271,14 @@
         "#16"
       ],
       "disposition": "fix",
-      "removal_gate": "Inject failed publication and confirm mirror rollback or error without reporting GPU backing as available"
+      "removal_gate": "Inject failed publication and confirm mirror rollback or error without reporting GPU backing as available",
+      "status": "partial",
+      "resolution": {
+        "commit": "bb6cfbc, 502eb3d, fc351a4",
+        "summary": "A refused shared publication restores the IOSurface mirror or fails. A failed import of GPU-authoritative content refuses stale fallback.",
+        "evidence": "The integrated SwiftShader lane rechecked refused publication, exact restored pixels and unchanged padding.",
+        "removal_gate_state": "Verify failed publication under concurrent GPU and CPU consumers on RX 7600."
+      }
     },
     {
       "id": "ADA-056",
@@ -1149,14 +1289,22 @@
       "contract": "Only known unsupported kernels should look like an empty capability set; transient or transport errors need separate reporting",
       "category": "capability",
       "severity": "P1",
-      "evidence": "E0",
+      "evidence": "E3",
       "historical_evidence": null,
       "workstream": "#10",
       "dependencies": [
         "#18"
       ],
       "disposition": "fix",
-      "removal_gate": "Exercise old kernel, empty feature set, transport failure and retry without probing unsupported selectors"
+      "removal_gate": "Exercise old kernel, empty feature set, transport failure and retry without probing unsupported selectors",
+      "status": "fixed",
+      "resolution": {
+        "commit": "788b329",
+        "summary": "The IOKit bridge preserves capability query transport and reply errors and tolerates exactly the legacy selector responses.",
+        "evidence": "The bridge mock checks legacy BadArgument and Unsupported, empty and populated masks, short reply, transport failure and successful retry.",
+        "removal_gate_state": "Legacy, empty, transport failure and retry behavior is covered at the bridge boundary. Candidate kernel integration remains open under ADA-022 and ADA-045.",
+        "hardware_evidence": "The canonical Mesa rebuild contains the change, passed UAPI copy and DRM layout checks, and passed all 37 RX 7600 offscreen cases with the existing loaded kernel."
+      }
     },
     {
       "id": "ADA-057",
@@ -1167,7 +1315,7 @@
       "contract": "Known display IOSurface and first-owner checks protect current state; the acquire selector has no dedicated display-role grant",
       "category": "policy/security",
       "severity": "P0",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#16",
       "dependencies": [
@@ -1175,7 +1323,14 @@
         "#18"
       ],
       "disposition": "fix",
-      "removal_gate": "Define explicit role grant and validate unrelated, valid, stale and closing connections on both routes"
+      "removal_gate": "Define explicit role grant and validate unrelated, valid, stale and closing connections on both routes",
+      "status": "partial",
+      "resolution": {
+        "commit": "2ef6029",
+        "summary": "The acquire path reads mode and lease eligibility within the mode lock.",
+        "evidence": "The kernel builds and the host DCN queue model passed.",
+        "removal_gate_state": "Add an explicit kernel display-role grant and validate on-card close and stale/duplicate lease behavior."
+      }
     },
     {
       "id": "ADA-058",
@@ -1186,7 +1341,7 @@
       "contract": "Keep the deployment opt-in separate from selector-level privilege with auditable policy",
       "category": "policy/security",
       "severity": "P0",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#20",
       "dependencies": [
@@ -1194,7 +1349,14 @@
         "#18"
       ],
       "disposition": "retain",
-      "removal_gate": "Verify default denial and positive authorized operation. Tighten only after non-admin supported workloads have a defined admission route"
+      "removal_gate": "Verify default denial and positive authorized operation. Tighten only after non-admin supported workloads have a defined admission route",
+      "status": "partial",
+      "resolution": {
+        "commit": "d15951b",
+        "summary": "One kernel open policy applies the explicit boot opt-in and independent administrator check on both routes.",
+        "evidence": "The host policy verifies default denial, administrator and opt-in cases.",
+        "removal_gate_state": "Qualify the actual non-admin and approved workloads through both kernel routes."
+      }
     },
     {
       "id": "ADA-059",
@@ -1216,7 +1378,7 @@
       "status": "fixed",
       "resolution": {
         "commit": "pending: this change",
-        "summary": "rn_vk.c is already portable: every macOS-only include sits behind __APPLE__ guards, and the audit-time unconditional mach/mach_time.h include is gone \u2014 the host clock abstraction rn_uptime_raw_ns uses clock_gettime_nsec_np(CLOCK_UPTIME_RAW) on macOS and the monotonic clock elsewhere. The removal gate is satisfied by CI: the Navi33 M6 Integration host-tests job runs make test and then the pipeline and descriptor-pool harnesses with -fsanitize=address,undefined on ubuntu-latest, green on every recent merge.",
+        "summary": "rn_vk.c is already portable: every macOS-only include sits behind __APPLE__ guards, and the audit-time unconditional mach/mach_time.h include is gone — the host clock abstraction rn_uptime_raw_ns uses clock_gettime_nsec_np(CLOCK_UPTIME_RAW) on macOS and the monotonic clock elsewhere. The removal gate is satisfied by CI: the Navi33 M6 Integration host-tests job runs make test and then the pipeline and descriptor-pool harnesses with -fsanitize=address,undefined on ubuntu-latest, green on every recent merge.",
         "evidence": "E1: host.py.rn_build_inputs now scans rn_vk.c and fails on any macOS-only include outside an __APPLE__ guard (negative-controlled parser), pins the absence of an unconditional mach_time.h include, and fails if the Linux sanitizer job or either harness disappears from the workflow",
         "removal_gate_state": "complete: the gate itself (sanitizer harnesses on a clean Linux runner) is the CI job, exercised on every pull request"
       }

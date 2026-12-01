@@ -60,7 +60,7 @@ The 34/34 desktop preflight baseline of the audit refers to the preflight suite'
 
 ## Performance baseline method
 
-`python3 tools/rn_catalogue.py metrics` runs three defined workloads (compute submit, blit transfer, client-texture upload; fixed iteration counts, same binary, same bundle) with the pipeline tracer on, and reports per-stage p50/p95/p99/max latency in microseconds plus the probe's published VM/VRAM/IRQ facts. Numbers are comparable only between runs of the same catalogue version on the same workload definitions; the JSON records the commit, artifact hashes and boot session. The acceptance targets of the master roadmap (zero invalid pixels, no unbounded growth, tail-latency regression needs approval) use these files as the apples-to-apples input.
+`python3 tools/rn_catalogue.py metrics --build-dir build/Release` runs three defined workloads with fixed iteration counts. The workloads cover compute submit, blit transfer and client-texture upload. Per-stage p50/p95/p99/max latency is reported in microseconds with the probe's published VM/VRAM/IRQ facts. The runner records the hashes of the selected harness, plug-in, ICD and translator. A failed run or a run without timing samples makes the command fail. Numbers are comparable only between runs of the same catalogue version on the same workload definitions; the JSON records the commit, artifact hashes and boot session. The acceptance targets of the master roadmap (zero invalid pixels, no unbounded growth, tail-latency regression needs approval) use these files as the apples-to-apples input.
 
 ## CI lanes
 
