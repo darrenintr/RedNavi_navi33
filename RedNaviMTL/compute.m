@@ -59,6 +59,7 @@ typedef enum {
     RN_SHARED_ON_EMPTY,
     RN_SHARED_ON_LISTED,
     RN_SHARED_ON_UNLISTED,
+    RN_SHARED_ON_INVALID,
 } rn_shared_on_state;
 
 static const char *rn_bundle_allowlist_path(void) {
@@ -83,25 +84,57 @@ static const char *rn_bundle_allowlist_path(void) {
     return path;
 }
 
+// Both admission files use the same bounded line format.
+static rn_shared_on_state rn_read_shared_on_state(const char *path, const char *name) {
+    if (!path || !*path) return RN_SHARED_ON_MISSING;
+    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        if (errno == ENOENT || errno == ENOTDIR) return RN_SHARED_ON_MISSING;
+        if (errno == EACCES || errno == EPERM) return RN_SHARED_ON_DENIED;
+        return RN_SHARED_ON_INVALID;
+    }
+    enum { maxBytes = 32 * 1024 };
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > maxBytes) {
+        close(fd);
+        return RN_SHARED_ON_INVALID;
+    }
+    FILE *f = fdopen(fd, "r");
+    if (!f) {
+        close(fd);
+        return RN_SHARED_ON_INVALID;
+    }
+    char line[128];
+    size_t length = 0, bytes = 0;
+    BOOL listed = NO, any = NO, valid = YES;
+    for (;;) {
+        const int c = fgetc(f);
+        if (c == 0 || (c != EOF && ++bytes > maxBytes)) { valid = NO; break; }
+        if (c != EOF && c != '\n') {
+            if (length == sizeof(line) - 1) { valid = NO; break; }
+            line[length++] = (char)c;
+            continue;
+        }
+        if (length && line[length - 1] == '\r') length--;
+        line[length] = 0;
+        if (strchr(line, '\r')) { valid = NO; break; }
+        if (length && line[0] != '#') {
+            any = YES;
+            if (name && !strcmp(line, name)) listed = YES;
+        }
+        length = 0;
+        if (c == EOF) { valid = !ferror(f); break; }
+    }
+    fclose(f);
+    if (!valid) return RN_SHARED_ON_INVALID;
+    if (listed) return RN_SHARED_ON_LISTED;
+    return any ? RN_SHARED_ON_UNLISTED : RN_SHARED_ON_EMPTY;
+}
+
 static BOOL rn_gate_allowlist_lookup(const char *name, const char *bundlePath) {
     if (!name || !name[0]) return NO;
-    if (bundlePath && bundlePath[0]) {
-        FILE *f = fopen(bundlePath, "r");
-        if (f) {
-            char line[128];
-            BOOL listed = NO;
-            while (fgets(line, sizeof(line), f)) {
-                line[strcspn(line, "\r\n")] = 0;
-                if (!line[0] || line[0] == '#') continue;
-                if (!strcmp(line, name)) {
-                    listed = YES;
-                    break;
-                }
-            }
-            fclose(f);
-            return listed;
-        }
-    }
+    const rn_shared_on_state file = rn_read_shared_on_state(bundlePath, name);
+    if (file != RN_SHARED_ON_MISSING && file != RN_SHARED_ON_DENIED) return file == RN_SHARED_ON_LISTED;
     static const char *const allowed[] = {
         "WindowServer",
         "Xcode",
@@ -186,24 +219,6 @@ static BOOL rn_gate_eval(BOOL offFilePresent, BOOL envCompute, int bootGate, BOO
     if (bootGate == 1) return inAllowlist || sharedOn == RN_SHARED_ON_LISTED;
     if (inAllowlist) return YES;
     return sharedOn == RN_SHARED_ON_EMPTY || sharedOn == RN_SHARED_ON_LISTED;
-}
-
-static rn_shared_on_state rn_read_shared_on_state(const char *path, const char *name) {
-    FILE *f = fopen(path, "r");
-    if (!f) {
-        return (errno == EPERM || errno == EACCES) ? RN_SHARED_ON_DENIED : RN_SHARED_ON_MISSING;
-    }
-    char line[128];
-    BOOL listed = NO, any = NO;
-    while (fgets(line, sizeof(line), f)) {
-        line[strcspn(line, "\r\n")] = 0;
-        if (!line[0] || line[0] == '#') continue;
-        any = YES;
-        if (!strcmp(line, name)) listed = YES;
-    }
-    fclose(f);
-    if (listed) return RN_SHARED_ON_LISTED;
-    return any ? RN_SHARED_ON_UNLISTED : RN_SHARED_ON_EMPTY;
 }
 
 static BOOL rn_gate(void) {

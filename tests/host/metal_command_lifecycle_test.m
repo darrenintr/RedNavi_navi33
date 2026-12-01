@@ -619,6 +619,28 @@ static void test_gate_policy(void) {
     assert(!rn_gate_allowlist_lookup("WindowServer", tmpPath));
     unlink(tmpPath);
 
+    tf = fopen(tmpPath, "w");
+    assert(tf);
+    fputs("CustomOnlyApp\r\n", tf);
+    for (unsigned i = 0; i < 128; i++) fputc('x', tf);
+    fputs("\n", tf);
+    fclose(tf);
+    assert(rn_read_shared_on_state(tmpPath, "CustomOnlyApp") == RN_SHARED_ON_INVALID);
+    assert(!rn_gate_allowlist_lookup("CustomOnlyApp", tmpPath));
+    assert(!rn_gate_allowlist_lookup("WindowServer", tmpPath));
+    assert(!rn_gate_eval(NO, NO, -1, NO, RN_SHARED_ON_INVALID));
+
+    tf = fopen(tmpPath, "w");
+    assert(tf);
+    const char invalid[] = "CustomOnlyApp\0garbage\n";
+    assert(fwrite(invalid, 1, sizeof(invalid) - 1, tf) == sizeof(invalid) - 1);
+    fclose(tf);
+    assert(rn_read_shared_on_state(tmpPath, "CustomOnlyApp") == RN_SHARED_ON_INVALID);
+    unlink(tmpPath);
+    assert(symlink("/dev/null", tmpPath) == 0);
+    assert(rn_read_shared_on_state(tmpPath, "CustomOnlyApp") == RN_SHARED_ON_INVALID);
+    unlink(tmpPath);
+
     assert(rn_gate_allowlist_lookup("WindowServer", "/nonexistent/rednavi/allowlist.txt"));
     assert(rn_gate_allowlist_lookup("Antigravity", "/nonexistent/rednavi/allowlist.txt"));
     assert(!rn_gate_allowlist_lookup("ArbitraryDaemon", "/nonexistent/rednavi/allowlist.txt"));
