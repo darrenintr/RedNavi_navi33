@@ -215,22 +215,25 @@
       "license": "LICENSE.amdgpu (binary redistribution only; no reverse engineering or disassembly)",
       "credit": "not vendored; generated headers are git-ignored and never committed",
       "version": {
-        "status": "unpinned-legacy",
-        "value": "user-side linux-firmware input; the exact linux-firmware commit is not recorded per machine"
+        "status": "partially-pinned",
+        "value": "Navi33 GC PFP/ME/MEC/RLC/IMU, MES and SDMA generators check Git blob IDs from beagleboard/mirror-linux-firmware at 2f411c10e4570d03426d3cb095471aa1120114ab. P6 PSP inputs have file SHA-256 pins in RedNavi/navi33_psp_plan.h."
       },
       "pin_gap": {
         "owner": "ADA-18",
         "risk": "firmware/interface mismatch with UI-003 is a memory-corruption class failure; different machines can silently run different firmware",
-        "remediation": "record the linux-firmware commit alongside the generated headers at generation time"
+        "remediation": "Recover source pins for the remaining locally supplied firmware, including VCN and legacy inputs. Record the source revision and exact input hashes used to produce each firmware-enabled build."
       },
       "local_paths": [
-        "tools/gen_psp_fw_header.py"
+        "RedNavi/navi33_psp_plan.h",
+        "tools/navi33_p6_firmware_verify.py",
+        "tools/gen_navi33_mes_fw_header.py",
+        "tools/gen_navi33_vcn_fw_header.py"
       ],
       "semantic_purpose": "PSP/RLC/MES/DMUB firmware the card cannot run without; loaded as binary blobs, never disassembled",
       "relevant_commits": [
-        "input only; no upstream code in the repository"
+        "2f411c10e4570d03426d3cb095471aa1120114ab: existing Navi33 generator input snapshot"
       ],
-      "minimal_repro": "host.py.navi33_mes_firmware_generator_test validates the generation path",
+      "minimal_repro": "host.py.navi33_mes_firmware_generator_test validates rejection of mismatched MES inputs; tools/navi33_p6_firmware_verify.py compares local PSP inputs with the P6 manifest",
       "applicability": "generation is local; without the headers the corresponding stages are compiled out",
       "dependencies": [],
       "risks": [
