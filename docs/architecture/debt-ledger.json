@@ -293,14 +293,21 @@
       "contract": "Tests take a different cache-budget path based on their name",
       "category": "historical workaround",
       "severity": "P2",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#9",
       "dependencies": [
         "#11"
       ],
       "disposition": "fix",
-      "removal_gate": "Run the same workload under two names and use documented explicit budgets"
+      "removal_gate": "Run the same workload under two names and use documented explicit budgets",
+      "status": "fixed",
+      "resolution": {
+        "commit": "pending: this change",
+        "summary": "No cache-budget path keys on the executable name any more: budgets derive from the device-local heap (ADA-015) and the env overrides are explicit documented inputs. The surviving process-identity branches in rn_vk.c are the registered video-capability exceptions of the identity-review gate.",
+        "evidence": "E1: host.rn_build_inputs scans configure_vk_env, rn_vk_cache_budget and image_cache_limit and fails if any reads process identity; host.rn_image_cache_budget pins the hardware-derived values; the identity-review gate covers the rest of the runtime tree",
+        "removal_gate_state": "the two-names same-workload sweep on the desktop (E3) remains open"
+      }
     },
     {
       "id": "ADA-017",
@@ -712,14 +719,21 @@
       "contract": "Bridge C copy has 19 lines of intentional Mesa glue; v15 wire-header copy omits two newer SMU selectors and capability declarations",
       "category": "correctness",
       "severity": "P1",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#22",
       "dependencies": [
         "#18"
       ],
       "disposition": "fix",
-      "removal_gate": "Compare normalized copies, allow only documented Mesa adaptations and record patch hash"
+      "removal_gate": "Compare normalized copies, allow only documented Mesa adaptations and record patch hash",
+      "status": "fixed",
+      "resolution": {
+        "commit": "pending: this change",
+        "summary": "The patch copies cannot drift from the bridge: mesa-bridge/refresh_patch.py regenerates the RedNavi files inside 0001-radv-darwin-iokit.patch verbatim from this repository (the bridge source and the wire header), and make test runs refresh_patch.py --check on every host lane run. The Mesa adaptations that remain are the documented glue hunks the tool leaves as-is.",
+        "evidence": "E1: refresh_patch --check in the host lane; host.rn_build_inputs asserts the tool refreshes the wire header copy from the authority header",
+        "removal_gate_state": "a normalized diff audit of the remaining Mesa glue hunks against the v15 wire (manual review) remains open"
+      }
     },
     {
       "id": "ADA-039",
@@ -730,14 +744,21 @@
       "contract": "Published ABI metadata should agree with both built endpoints",
       "category": "capability",
       "severity": "P2",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#22",
       "dependencies": [
         "#18"
       ],
       "disposition": "fix",
-      "removal_gate": "Derive docs or check version from the authority header when refreshing the patch"
+      "removal_gate": "Derive docs or check version from the authority header when refreshing the patch",
+      "status": "fixed",
+      "resolution": {
+        "commit": "pending: this change",
+        "summary": "mesa-bridge/README.md no longer hardcodes any wire version: it references RN_UAPI_VERSION symbolically, and the authority header rn_uapi.h is the single source the patch copy is regenerated from.",
+        "evidence": "E1: host.rn_build_inputs fails if the README hardcodes a vNN wire version or stops referencing RN_UAPI_VERSION, and if refresh_patch.py stops copying the authority header",
+        "removal_gate_state": "complete: documentation can no longer disagree with either endpoint by construction"
+      }
     },
     {
       "id": "ADA-040",
@@ -1117,7 +1138,7 @@
       "contract": "The pinned build input lacks VP9 decode and shader FMA declarations used by the Metal bundle",
       "category": "policy/security",
       "severity": "P1",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#22",
       "dependencies": [
@@ -1125,7 +1146,14 @@
         "#19"
       ],
       "disposition": "fix",
-      "removal_gate": "Pin a compatible Vulkan header set and prove the clean macOS bundle builds with expected optional capability results"
+      "removal_gate": "Pin a compatible Vulkan header set and prove the clean macOS bundle builds with expected optional capability results",
+      "status": "fixed",
+      "resolution": {
+        "commit": "pending: this change",
+        "summary": "Every workflow that fetches Vulkan-Headers pins the same v1.4.368 commit (753d0fa284e803beabb4d5d1ab91a4f2d8a4a6a9) with the ADA-060 comment, on both Linux and macOS lanes; the stale v1.3.296 pin is gone. v1.4.x carries the VP9 decode and shader FMA declarations the Metal bundle uses.",
+        "evidence": "E1: host.rn_build_inputs scans all workflows and fails if the pins disagree, if the pin version is below v1.4, or if the stale pin reappears; the macOS compile lane exercises the pin on every pull request",
+        "removal_gate_state": "complete for the pin contract; optional-capability results of the clean macOS bundle build are covered by the macOS CI lane itself"
+      }
     }
   ],
   "scope_files": 257,

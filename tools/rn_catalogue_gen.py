@@ -89,7 +89,7 @@ ORACLES = {
 # Name-pattern classification of the host binaries.  First match wins for the area;
 # kinds accumulate from every matching rule plus the source scan below.
 AREA_RULES = [
-    (r"^rn_uapi_contract_test$|^refresh_patch$", "abi"),
+    (r"^rn_uapi_contract_test$|^refresh_patch$|^rn_build_inputs", "abi"),
     (r"^navi33_vm|^rn_va_ranges|^dma_pages|^navi33_gart|^navi33_vram|^navi33_visible_pool|^navi33_allocator|^rn_image_cache", "memory"),
     (r"^navi33_smu", "services"),
     (r"^navi33_irq", "services"),
