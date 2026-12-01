@@ -865,7 +865,7 @@
       "contract": "Submission and retirement ownership must be consistent across batch and fallback paths",
       "category": "correctness",
       "severity": "P0",
-      "evidence": "E2",
+      "evidence": "E3",
       "historical_evidence": null,
       "workstream": "#13",
       "dependencies": [
@@ -879,7 +879,8 @@
         "commit": "86211f666003bff29b7191f2fc646ec33a4b439f",
         "summary": "The mock tracks fence handles and submission sequences separately. A completed fence must be reset before reuse. Two batches retire once each through the same fence, and rn_vk_close destroys the cached handle once.",
         "evidence": "E1: make test-metal-pipeline passed, including device loss and quarantine. Disabling fence caching or skipping reset in scratch builds triggered the expected assertions. E2: swvk.texture-dependency matched a CPU reference for the same array and nested-view copies across async GPU recording, synchronous GPU recording and the transfer fallback. It checks pixels, row padding, guard bytes and late producers in async mode.",
-        "removal_gate_state": "The mock fence lifecycle and the SwiftShader texture-transfer fixture cover this gate for the tested paths. The same route matrix on RX 7600 and broader concurrent client and recovery evidence remain open in #13."
+        "hardware_evidence": "RX 7600, macOS 15.8.2, Navi33P4 0.0.124. The --texture-dependency-radv fixture matched all pixels, row padding and guard bytes under async GPU, synchronous GPU and fallback settings. The async trace reached two outstanding submissions, the synchronous trace used one, and the fallback trace emitted no GPU submit. Harness SHA-256 24a0a74035075fb2be2fbf1193683b6e5f8b4bd660442b6d85022ab4c1866064. RADV SHA-256 7e9459f55c0221adc3e205edaa33dbe19718614b9351f68d4aabdff011c1d94e.",
+        "removal_gate_state": "The mock fence lifecycle and identical SwiftShader and RX 7600 texture outcomes cover the tested paths. Broader concurrent client, timeout and recovery evidence remains open in #13."
       }
     },
     {

@@ -2760,18 +2760,19 @@ static MTLCommandBufferStatus compute_grid_cb(id<MTLCommandQueue> q, void (^body
     return cb.status;
 }
 
+static BOOL offscreen_test_radv_dir(const char *dir) {
+    const char *env = getenv("RN_VK_DIR");
+    rn_vk_probe_info info;
+    char error[256] = "";
+    if (env && strcmp(env, dir) == 0 && rn_vk_probe(dir, &info, error, sizeof(error)) == 0 &&
+        strstr(info.device_name, "RX 7600 (RADV NAVI33)")) return YES;
+    fprintf(stderr, "the offscreen hardware check requires RN_VK_DIR and an RX 7600: %s\n", error);
+    return NO;
+}
+
 static int compute_grid_main(const char *path, const char *dir, BOOL hardware) {
     @autoreleasepool {
-        if (hardware) {
-            const char *env = getenv("RN_VK_DIR");
-            rn_vk_probe_info info;
-            char err[256] = "";
-            if (!env || strcmp(env, dir) || rn_vk_probe(dir, &info, err, sizeof(err)) ||
-                !strstr(info.device_name, "RX 7600 (RADV NAVI33)")) {
-                fprintf(stderr, "the offscreen hardware check requires RN_VK_DIR and an RX 7600: %s\n", err);
-                return 2;
-            }
-        } else if (!rn_test_swiftshader_dir(dir)) return 2;
+        if (!(hardware ? offscreen_test_radv_dir(dir) : rn_test_swiftshader_dir(dir))) return 2;
         NSData *bits = [NSData dataWithContentsOfFile:@(path)];
         if (!bits.length) { fprintf(stderr, "cannot read %s\n", path); return 1; }
         RedNaviMTLCommandQueue *queue = [[RedNaviMTLCommandQueue alloc] initWithDevice:nil];
@@ -3304,9 +3305,9 @@ static int shared_publish_failure_main(const char *dir) {
     }
 }
 
-static int texture_dependency_main(const char *dir) {
+static int texture_dependency_main(const char *dir, BOOL hardware) {
     @autoreleasepool {
-        if (!rn_test_swiftshader_dir(dir)) return 2;
+        if (!(hardware ? offscreen_test_radv_dir(dir) : rn_test_swiftshader_dir(dir))) return 2;
         const BOOL direct = rn_env_flags()->gpuBlits;
         RedNaviMTLTexture *texture = [[RedNaviMTLTexture alloc] initWithDevice:nil descriptor:rn_test_texture_array_descriptor()];
         RedNaviMTLCommandQueue *producer = [[RedNaviMTLCommandQueue alloc] initWithDevice:nil];
@@ -3346,9 +3347,9 @@ int main(int argc, char **argv, char **envp) {
         fprintf(stderr, "usage: %s --shared-publish-failure DIR\n", argv[0]);
         return 2;
     }
-    if (argc >= 2 && !strcmp(argv[1], "--texture-dependency")) {
-        if (argc == 3) return texture_dependency_main(argv[2]);
-        fprintf(stderr, "usage: %s --texture-dependency DIR\n", argv[0]);
+    if (argc >= 2 && (!strcmp(argv[1], "--texture-dependency") || !strcmp(argv[1], "--texture-dependency-radv"))) {
+        if (argc == 3) return texture_dependency_main(argv[2], !strcmp(argv[1], "--texture-dependency-radv"));
+        fprintf(stderr, "usage: %s %s DIR\n", argv[0], argv[1]);
         return 2;
     }
     if (argc == 3 && !strcmp(argv[1], "--read-library")) return read_library(argv[2]);
