@@ -82,3 +82,99 @@ bool rn_gate_eval(bool offFilePresent, bool envCompute, int bootGate, bool inAll
     if (inAllowlist) return true;
     return sharedOn == RN_SHARED_ON_EMPTY || sharedOn == RN_SHARED_ON_LISTED;
 }
+
+void rn_normalize_process_name(const char *process, char *out, size_t cap) {
+    if (!out || !cap) return;
+    if (!process) { out[0] = '\0'; return; }
+    // CoreSimulator decorates its Metal worker name with device/isolation text.
+    if (!strncmp(process, "SimMetalHost (", 14)) {
+        snprintf(out, cap, "%s", "SimMetalHost");
+        return;
+    }
+    snprintf(out, cap, "%s", process);
+}
+
+static bool rn_sim_env_bool_key(const char *key) {
+    static const char *const kAllowedBoolKeys[] = {
+        "RN_MTL_ASYNC_FRAMES",
+        "RN_MTL_IOSURFACE_HOST_IMPORT",
+        "RN_MTL_GPU_SURFACE_SHARE",
+        "RN_MTL_SURFACE_SEED",
+        "RN_MTL_SURFACE_LOCK_CACHE",
+        "RN_MTL_GPU_WRITEBACK",
+        "RN_MTL_GPU_BLITS",
+        "RN_MTL_NOCOPY_HOST_IMPORT",
+        "RN_PROFILE_COMPOSITOR",
+        "RN_DIAG",
+        "RN_VIDEO_DISABLE",
+        "RN_VT_BRIDGE_DISABLE",
+    };
+    for (size_t i = 0; i < sizeof(kAllowedBoolKeys) / sizeof(kAllowedBoolKeys[0]); i++) {
+        if (!strcmp(key, kAllowedBoolKeys[i])) return true;
+    }
+    return false;
+}
+
+static bool rn_sim_env_trace_path_valid(const char *val) {
+    static const char kPrefix[] = "/private/var/tmp/rednavi-";
+    const size_t plen = sizeof(kPrefix) - 1;
+    if (!val || strncmp(val, kPrefix, plen) != 0) return false;
+    const size_t len = strlen(val);
+    if (len <= plen || len > 256 || strstr(val, "..") != NULL) return false;
+    for (size_t i = plen; i < len; i++) {
+        const unsigned char c = (unsigned char)val[i];
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+// Strict typed parser for simulator worker environment config (ADA-010).
+// Enforces regular file (no symlink), exact owner UID, no group/world write,
+// bounded size, no NUL bytes, and an explicit allowlist of typed keys.
+size_t rn_load_sim_env_file(const char *path, uid_t expected_uid, rn_env_setter_fn setter, void *ctx) {
+    if (!path || !*path || !setter) return 0;
+    const int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != expected_uid ||
+        (st.st_mode & (S_IWGRP | S_IWOTH)) != 0 || st.st_size <= 0 || st.st_size > 8192) {
+        close(fd);
+        return 0;
+    }
+    char text[8193];
+    const ssize_t n = read(fd, text, sizeof(text) - 1);
+    close(fd);
+    if (n <= 0 || (off_t)n != st.st_size) return 0;
+    if (memchr(text, '\0', (size_t)n) != NULL) return 0;
+    text[n] = '\0';
+
+    size_t applied = 0;
+    for (char *line = text, *next; line && *line; line = next) {
+        next = strchr(line, '\n');
+        if (next) *next++ = '\0';
+        size_t llen = strlen(line);
+        if (llen && line[llen - 1] == '\r') line[--llen] = '\0';
+        if (!llen || llen > 512 || line[0] == '#' || strchr(line, '\r') != NULL) continue;
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        const char *key = line;
+        char *val = eq + 1;
+        size_t vlen = strlen(val);
+        while (vlen && (val[vlen - 1] == ' ' || val[vlen - 1] == '\t')) val[--vlen] = '\0';
+        if (rn_sim_env_bool_key(key)) {
+            if (strcmp(val, "0") == 0 || strcmp(val, "1") == 0) {
+                setter(key, val, ctx);
+                applied++;
+            }
+            continue;
+        }
+        if (strcmp(key, "RN_PROFILE_TRACE_FILE") == 0 && rn_sim_env_trace_path_valid(val)) {
+            setter(key, val, ctx);
+            applied++;
+        }
+    }
+    return applied;
+}

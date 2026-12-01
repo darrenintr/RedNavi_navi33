@@ -9,6 +9,7 @@
 #include "rn_indirect_prepare_spv.h"
 #include "rn_profile.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <time.h>
 #include <dlfcn.h>
@@ -710,8 +711,8 @@ const char *rn_vk_dir(void) {
 // Per-process pipeline cache: prefer RN_VK_PIPECACHE_DIR, then DARWIN_USER_CACHE_DIR for regular/sandboxed user apps
 // (survives reboots and is writable inside App Sandbox / Chrome gpu.sb) or /private/var/tmp for system daemons like WindowServer.
 // Each executable gets its own file so apps never overwrite each other's compiled shaders.
-static void pipecache_sanitize_prog(char *out, size_t n) {
-    const char *raw = rn_progname();
+static void pipecache_sanitize_name(const char *raw, char *out, size_t n) {
+    if (!out || !n) return;
     if (!raw || !*raw) raw = "app";
     size_t w = 0;
     for (size_t i = 0; raw[i] && w + 1 < n; i++) {
@@ -722,6 +723,9 @@ static void pipecache_sanitize_prog(char *out, size_t n) {
     }
     if (!w && n > 3) { memcpy(out, "app", 3); w = 3; }
     out[w] = '\0';
+}
+static void pipecache_sanitize_prog(char *out, size_t n) {
+    pipecache_sanitize_name(rn_progname(), out, n);
 }
 static void pipecache_format_dir(char *path, size_t n, const char *dir, int uid, const char *tag) {
     const size_t dlen = strlen(dir);
@@ -779,17 +783,42 @@ static int pipecache_mtime_newer(struct timespec a, struct timespec b) {
 static void *pipecache_read_file(const char *path, size_t *outLen, struct timespec *outMtime) {
     *outLen = 0;
     if (!path || !*path) return NULL;
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
+    const int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return NULL;
     struct stat st;
-    if (fstat(fileno(f), &st) != 0 || st.st_size <= 0 || st.st_size >= (64 << 20)) { fclose(f); return NULL; }
-    void *data = malloc((size_t)st.st_size);
-    if (!data || fread(data, 1, (size_t)st.st_size, f) != (size_t)st.st_size) { free(data); fclose(f); return NULL; }
-    fclose(f);
-    *outLen = (size_t)st.st_size;
+    const uid_t euid = geteuid(), ruid = getuid();
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        (st.st_uid != euid && st.st_uid != ruid) ||
+        (st.st_mode & (S_IWGRP | S_IWOTH)) != 0 ||
+        st.st_size <= 0 || st.st_size >= (64 << 20)) {
+        close(fd);
+        return NULL;
+    }
+    const size_t total = (size_t)st.st_size;
+    uint8_t *data = malloc(total);
+    if (!data) { close(fd); return NULL; }
+    size_t off = 0;
+    while (off < total) {
+        const ssize_t n = read(fd, data + off, total - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            free(data);
+            close(fd);
+            return NULL;
+        }
+        if (n == 0) {
+            free(data);
+            close(fd);
+            return NULL;
+        }
+        off += (size_t)n;
+    }
+    close(fd);
+    *outLen = total;
     if (outMtime) *outMtime = pipecache_mtime(&st);
     return data;
 }
+static _Atomic unsigned g_pcache_tmp_seq;
 static void pipecache_flush_now(rn_vk *vk) {
     if (!vk || !vk->pcacheInit || !vk->pcache || !vk->dev || !vk->GetPipelineCacheData || vk->quarantined || vk->deviceFailed) return;
     pthread_mutex_lock(&vk->pcacheLock);
@@ -801,7 +830,8 @@ static void pipecache_flush_now(rn_vk *vk) {
     // merge its entries into our cache before serializing so neither process discards the other's shaders.
     struct stat st;
     if (vk->MergePipelineCaches && vk->CreatePipelineCache && vk->DestroyPipelineCache &&
-        vk->pcachePath[0] && stat(vk->pcachePath, &st) == 0 && pipecache_mtime_newer(pipecache_mtime(&st), vk->pcacheMtime)) {
+        vk->pcachePath[0] && lstat(vk->pcachePath, &st) == 0 && S_ISREG(st.st_mode) &&
+        pipecache_mtime_newer(pipecache_mtime(&st), vk->pcacheMtime)) {
         size_t diskLen = 0;
         struct timespec diskMt = {0};
         void *diskData = pipecache_read_file(vk->pcachePath, &diskLen, &diskMt);
@@ -832,15 +862,25 @@ static void pipecache_flush_now(rn_vk *vk) {
     }
     if (data && len && (gr == VK_SUCCESS || gr == VK_INCOMPLETE) && vk->pcachePath[0]) {
         char tmp[1088];
-        snprintf(tmp, sizeof(tmp), "%s.%d.tmp", vk->pcachePath, (int)getpid());
-        const mode_t old = umask(0077);
-        FILE *f = fopen(tmp, "wb");
-        umask(old);
-        if (f) {
-            const int ok = fwrite(data, 1, len, f) == len;
-            fclose(f);
+        const unsigned seq = atomic_fetch_add_explicit(&g_pcache_tmp_seq, 1, memory_order_relaxed);
+        snprintf(tmp, sizeof(tmp), "%s.%d.%u.tmp", vk->pcachePath, (int)getpid(), seq);
+        const int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            const uint8_t *p = (const uint8_t *)data;
+            size_t off = 0;
+            int ok = 1;
+            while (off < len) {
+                const ssize_t n = write(fd, p + off, len - off);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    ok = 0;
+                    break;
+                }
+                off += (size_t)n;
+            }
+            if (close(fd) != 0) ok = 0;
             if (ok && rename(tmp, vk->pcachePath) == 0) {
-                if (stat(vk->pcachePath, &st) == 0) vk->pcacheMtime = pipecache_mtime(&st);
+                if (lstat(vk->pcachePath, &st) == 0) vk->pcacheMtime = pipecache_mtime(&st);
             } else {
                 unlink(tmp);
             }

@@ -676,6 +676,119 @@ static void test_gate_policy(void) {
     assert(rn_gate_allowlist_lookup("WindowServer", "/nonexistent/rednavi/allowlist.txt"));
     assert(rn_gate_allowlist_lookup("Antigravity", "/nonexistent/rednavi/allowlist.txt"));
     assert(!rn_gate_allowlist_lookup("ArbitraryDaemon", "/nonexistent/rednavi/allowlist.txt"));
+
+    // 4. Worker-alias normalization (ADA-002 / PI-008).
+    char norm[64];
+    rn_normalize_process_name("SimMetalHost (iPhone 16)", norm, sizeof(norm));
+    assert(strcmp(norm, "SimMetalHost") == 0);
+    rn_normalize_process_name("SimMetalHost (Vision Pro)", norm, sizeof(norm));
+    assert(strcmp(norm, "SimMetalHost") == 0);
+    rn_normalize_process_name("SimMetalHost", norm, sizeof(norm));
+    assert(strcmp(norm, "SimMetalHost") == 0);
+    rn_normalize_process_name("OtherWorker (1)", norm, sizeof(norm));
+    assert(strcmp(norm, "OtherWorker (1)") == 0);
+    rn_normalize_process_name(NULL, norm, sizeof(norm));
+    assert(norm[0] == '\0');
+}
+
+typedef struct {
+    unsigned count;
+    char keys[16][64];
+    char vals[16][256];
+} RNSimEnvCapture;
+
+static void capture_sim_env(const char *key, const char *val, void *ctx) {
+    RNSimEnvCapture *cap = (RNSimEnvCapture *)ctx;
+    assert(cap->count < 16);
+    snprintf(cap->keys[cap->count], sizeof(cap->keys[0]), "%s", key);
+    snprintf(cap->vals[cap->count], sizeof(cap->vals[0]), "%s", val);
+    cap->count++;
+}
+
+static void test_sim_env_admission(void) {
+    // ADA-010: simulator env import must reject symlinks, wrong owner, group/world-writable
+    // files, oversize/NUL payloads, unknown keys, path-bearing keys, and invalid values.
+    char dir[128];
+    snprintf(dir, sizeof(dir), "/tmp/rednavi_simenv_%d", getpid());
+    assert(mkdir(dir, 0700) == 0);
+
+    char validPath[192], linkPath[192], bigPath[192], nulPath[192];
+    snprintf(validPath, sizeof(validPath), "%s/valid.env", dir);
+    snprintf(linkPath, sizeof(linkPath), "%s/link.env", dir);
+    snprintf(bigPath, sizeof(bigPath), "%s/big.env", dir);
+    snprintf(nulPath, sizeof(nulPath), "%s/nul.env", dir);
+
+    const uid_t me = geteuid();
+    RNSimEnvCapture cap = {0};
+
+    // Missing file returns 0.
+    assert(rn_load_sim_env_file(validPath, me, capture_sim_env, &cap) == 0 && cap.count == 0);
+
+    FILE *f = fopen(validPath, "w");
+    assert(f != NULL);
+    fputs("# comment line\n"
+          "RN_MTL_ASYNC_FRAMES=0\n"
+          "RN_DIAG=1   \r\n"
+          "RN_DIAG=2\n"
+          "RN_DIAG=yes\n"
+          "RN_PROFILE_TRACE_FILE=/private/var/tmp/rednavi-sim_1.trace\n"
+          "RN_PROFILE_TRACE_FILE=/private/var/tmp/rednavi-../escape\n"
+          "RN_PROFILE_TRACE_FILE=/private/var/tmp/rednavi-sub/dir\n"
+          "RN_PROFILE_TRACE_FILE=/tmp/rednavi-wrong\n"
+          "RN_VK_DIR=/tmp/evil\n"
+          "RN_AIR_DIR=/tmp/evil\n"
+          "RN_AIR_TRANSLATOR_DIR=/tmp/evil\n"
+          "DYLD_INSERT_LIBRARIES=/tmp/evil.dylib\n"
+          "RN_UNKNOWN_FLAG=1\n"
+          "PATH=/tmp\n", f);
+    fclose(f);
+    assert(chmod(validPath, 0600) == 0);
+
+    // Valid file accepts only allowlisted typed entries.
+    assert(rn_load_sim_env_file(validPath, me, capture_sim_env, &cap) == 3);
+    assert(cap.count == 3);
+    assert(strcmp(cap.keys[0], "RN_MTL_ASYNC_FRAMES") == 0 && strcmp(cap.vals[0], "0") == 0);
+    assert(strcmp(cap.keys[1], "RN_DIAG") == 0 && strcmp(cap.vals[1], "1") == 0);
+    assert(strcmp(cap.keys[2], "RN_PROFILE_TRACE_FILE") == 0 &&
+           strcmp(cap.vals[2], "/private/var/tmp/rednavi-sim_1.trace") == 0);
+
+    // Wrong expected owner UID is rejected.
+    memset(&cap, 0, sizeof(cap));
+    assert(rn_load_sim_env_file(validPath, me + 1, capture_sim_env, &cap) == 0 && cap.count == 0);
+
+    // Group-writable or world-writable file is rejected.
+    assert(chmod(validPath, 0660) == 0);
+    assert(rn_load_sim_env_file(validPath, me, capture_sim_env, &cap) == 0 && cap.count == 0);
+    assert(chmod(validPath, 0602) == 0);
+    assert(rn_load_sim_env_file(validPath, me, capture_sim_env, &cap) == 0 && cap.count == 0);
+    assert(chmod(validPath, 0600) == 0);
+
+    // Symlink is rejected (O_NOFOLLOW).
+    assert(symlink(validPath, linkPath) == 0);
+    assert(rn_load_sim_env_file(linkPath, me, capture_sim_env, &cap) == 0 && cap.count == 0);
+
+    // Oversize file (>8192 bytes) is rejected.
+    f = fopen(bigPath, "w");
+    assert(f != NULL);
+    for (unsigned i = 0; i < 900; i++) fputs("RN_DIAG=1\n", f);
+    fclose(f);
+    assert(chmod(bigPath, 0600) == 0);
+    assert(rn_load_sim_env_file(bigPath, me, capture_sim_env, &cap) == 0 && cap.count == 0);
+
+    // Embedded NUL byte is rejected.
+    f = fopen(nulPath, "wb");
+    assert(f != NULL);
+    const char withNul[] = "RN_DIAG=1\0RN_VIDEO_DISABLE=1\n";
+    assert(fwrite(withNul, 1, sizeof(withNul) - 1, f) == sizeof(withNul) - 1);
+    fclose(f);
+    assert(chmod(nulPath, 0600) == 0);
+    assert(rn_load_sim_env_file(nulPath, me, capture_sim_env, &cap) == 0 && cap.count == 0);
+
+    unlink(validPath);
+    unlink(linkPath);
+    unlink(bigPath);
+    unlink(nulPath);
+    rmdir(dir);
 }
 
 @interface RNHostSelectorProbe : NSObject
@@ -3910,6 +4023,7 @@ int main(int argc, char **argv, char **envp) {
         test_tier1_metal_features();
         test_dawn_events_and_async_compile();
         test_gate_policy();
+        test_sim_env_admission();
         test_aggregate_selector_refusal();
         test_display_role_and_quarantine_ledger();
         test_blit_overlap_and_alignment();

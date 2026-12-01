@@ -1,10 +1,13 @@
 // The shared reflection types are the same, while the host wrappers take an
 // additional translator directory argument.
 #define rn_air_translate_stage rn_host_translate_stage
+#define rn_air_translate_stage_fc rn_host_translate_stage_fc
 #define rn_air_translate_compute_resources rn_host_translate_compute_resources
 #include "rn_air.h"
 #undef rn_air_translate_stage
+#undef rn_air_translate_stage_fc
 #undef rn_air_translate_compute_resources
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -55,8 +58,23 @@ static int emit_fixture(int marker, rn_air_kernel_info *info, uint32_t **spirv, 
 
 int rn_air_translate_stage(unsigned stage, const void *bitcode, size_t length, const char *entry,
     rn_air_kernel_info *info, uint32_t **spirv, size_t *bytes, char *err, size_t errlen) {
-    (void)stage; (void)bitcode; (void)length; (void)entry; (void)err; (void)errlen;
+    (void)stage; (void)bitcode; (void)length; (void)entry;
+    if (getenv("RN_AIR_TEST_DENY_STAGE_TRANSLATION")) {
+        snprintf(err, errlen, "stage translation denied by test");
+        return 1;
+    }
     return emit_fixture(RN_FIXTURE_MARKER, info, spirv, bytes);
+}
+
+int rn_air_translate_stage_fc(unsigned stage, const void *bitcode, size_t length, const char *entry,
+    const rn_air_const *constants, unsigned nconstants,
+    rn_air_kernel_info *info, uint32_t **spirv, size_t *bytes, char *err, size_t errlen) {
+    (void)stage; (void)bitcode; (void)length; (void)entry; (void)constants; (void)nconstants;
+    if (getenv("RN_AIR_TEST_DENY_STAGE_TRANSLATION")) {
+        snprintf(err, errlen, "stage fc translation denied by test");
+        return 1;
+    }
+    return emit_fixture(RN_FIXTURE_MARKER + 20, info, spirv, bytes);
 }
 
 int rn_air_translate_compute_resources(const void *bitcode, size_t length, const char *entry,

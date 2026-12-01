@@ -43,20 +43,22 @@ def apply_events():
 
 if tool == "ioreg":
     if "RedNaviAccel2" in args:
-        flips = state.get("flips")
-        if state.get("flips_step_on_read"):
+        if state.get("accel_ready", True):
+            flips = state.get("flips")
+            if state.get("flips_step_on_read"):
+                if flips is not None:
+                    state["flips"] = flips + state["flips_step_on_read"]
+                    flips = state["flips"]
+            lines = [
+                '+-o RedNaviAccel2  <class RedNaviAccel2, id 0x1, registered, matched, active, busy 0, retain 7>',
+                '    "rednavi-accel2-display-test-requested" = Yes',
+            ]
             if flips is not None:
-                state["flips"] = flips + state["flips_step_on_read"]
-                flips = state["flips"]
-        lines = [
-            '+-o RedNaviAccel2  <class RedNaviAccel2, id 0x1, registered, matched, active, busy 0, retain 7>',
-            '    "rednavi-accel2-display-test-requested" = Yes',
-        ]
-        if flips is not None:
-            lines.append(f'    "rednavi-accel2-dcn-flips" = {flips}')
-        print("\\n".join(lines))
+                lines.append(f'    "rednavi-accel2-dcn-flips" = {flips}')
+            print("\\n".join(lines))
     elif "RedNaviProbe" in args:
-        print('    "rednavi-dcn-direct-capable" = Yes')
+        if state.get("direct_capable", True):
+            print('    "rednavi-dcn-direct-capable" = Yes')
     save()
 elif tool == "sysctl":
     print("rednavi_accel2_force_ready=1 rednavi_accel2_delay=1")
@@ -66,7 +68,8 @@ elif tool == "defaults":
     state["defaults_calls"].append(args)
     save()
 elif tool == "selftest":
-    print("rn_mtl_selftest: PASS")
+    print("rn_mtl_selftest: PASS" if state.get("selftest_rc", 0) == 0 else "rn_mtl_selftest: FAIL")
+    sys.exit(state.get("selftest_rc", 0))
 elif tool == "pgrep":
     name = args[-1]
     pids = state["procs"].get(name, [])
@@ -118,7 +121,7 @@ else:
 """
 
 
-def run_case(initial_state, extra_env=None):
+def run_case(initial_state, extra_env=None, setup_fn=None):
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         bin_dir = tmp / "bin"
@@ -134,7 +137,8 @@ def run_case(initial_state, extra_env=None):
         for name in stub_names:
             p = bin_dir / name
             p.write_text(STUB_SCRIPT, encoding="utf-8")
-            p.chmod(p.stat().st_mode | stat.S_IXUSR)
+            p.chmod(0o755)
+        (vk_dir / "libvulkan_radeon.dylib").chmod(0o644)
 
         state = {
             "procs": {"WindowServer": [164], "loginwindow": [169], "SecurityAgent": [250]},
@@ -159,6 +163,19 @@ def run_case(initial_state, extra_env=None):
         off_gate = tmp / "off-gate"
         state_file = tmp / "state-file"
         requested_log = tmp / "requested.log"
+        paths = {
+            "tmp": tmp,
+            "bin_dir": bin_dir,
+            "vk_dir": vk_dir,
+            "log": log_path,
+            "failed_gate": failed_gate,
+            "direct_gate": direct_gate,
+            "off_gate": off_gate,
+            "state_file": state_file,
+            "requested_log": requested_log,
+        }
+        if setup_fn is not None:
+            setup_fn(paths)
 
         env = os.environ.copy()
         env.update({
@@ -206,12 +223,22 @@ def run_case(initial_state, extra_env=None):
         assert proc.returncode == 0, f"rc={proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr}"
 
         final_state = json.loads(state_path.read_text(encoding="utf-8"))
-        log_text = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
+        log_text = log_path.read_text(encoding="utf-8") if log_path.exists() and not log_path.is_symlink() else ""
+        modes = {}
+        for k, p in [("log", log_path), ("failed_gate", failed_gate), ("direct_gate", direct_gate), ("requested_log", requested_log)]:
+            if p.exists() and not p.is_symlink():
+                modes[k] = stat.S_IMODE(p.lstat().st_mode)
+        extra = {}
+        target = tmp / "victim.txt"
+        if target.exists():
+            extra["victim"] = target.read_text(encoding="utf-8")
         return {
             "state": final_state,
             "log": log_text,
-            "failed_gate": failed_gate.exists(),
-            "direct_gate": direct_gate.exists(),
+            "failed_gate": failed_gate.exists() or failed_gate.is_symlink(),
+            "direct_gate": direct_gate.exists() or direct_gate.is_symlink(),
+            "modes": modes,
+            "extra": extra,
         }
 
 
@@ -357,6 +384,114 @@ def test_already_running_gpu_desktop_untouched():
     assert "the desktop of the card is already up" in res["log"]
 
 
+def test_state_files_use_non_writable_0644_modes():
+    res = run_case({
+        "on_killall": {
+            "procs": {"WindowServer": [888], "loginwindow": [939], "SecurityAgent": [950]},
+            "flips": 20,
+            "flips_step_on_sleep": 10,
+        },
+    })
+    assert not res["failed_gate"], res["log"]
+    assert res["direct_gate"], res["log"]
+    for key in ("log", "direct_gate", "requested_log"):
+        mode = res["modes"][key]
+        assert mode == 0o644, f"{key} mode={oct(mode)}"
+
+
+def test_hostile_symlinks_never_overwrite_targets_and_abort_switch():
+    # 1. Symlink at DIRECT_GATE aborts switch before killing WindowServer and leaves victim intact.
+    def setup_direct_link(paths):
+        victim = paths["tmp"] / "victim.txt"
+        victim.write_text("UNTOUCHED", encoding="utf-8")
+        paths["direct_gate"].symlink_to(victim)
+
+    res = run_case({}, setup_fn=setup_direct_link)
+    assert res["extra"]["victim"] == "UNTOUCHED"
+    assert res["state"]["killall_calls"] == []
+    assert "refusing unsafe direct-gate path" in res["log"]
+    last_writes = [c[-1] for c in res["state"]["defaults_calls"][-5:]]
+    assert last_writes == ["false"] * 5, last_writes
+
+    # 2. Symlink at FAILED_GATE stays on software desktop and never leaks target contents.
+    def setup_failed_link(paths):
+        victim = paths["tmp"] / "victim.txt"
+        victim.write_text("SECRET_CONTENT", encoding="utf-8")
+        paths["failed_gate"].symlink_to(victim)
+
+    res2 = run_case({}, setup_fn=setup_failed_link)
+    assert res2["extra"]["victim"] == "SECRET_CONTENT"
+    assert res2["state"]["killall_calls"] == []
+    assert "SECRET_CONTENT" not in res2["log"]
+    assert "untrusted gate file" in res2["log"]
+
+    # 3. Symlink at LOG and REQUESTED_LOG must never append to victim file.
+    def setup_log_links(paths):
+        victim = paths["tmp"] / "victim.txt"
+        victim.write_text("UNTOUCHED", encoding="utf-8")
+        paths["log"].symlink_to(victim)
+        paths["requested_log"].symlink_to(victim)
+
+    res3 = run_case({
+        "on_killall": {
+            "procs": {"WindowServer": [888], "loginwindow": [939], "SecurityAgent": [950]},
+            "flips": 20,
+            "flips_step_on_sleep": 10,
+        },
+    }, setup_fn=setup_log_links)
+    assert res3["extra"]["victim"] == "UNTOUCHED"
+
+
+def test_no_candidate_timeout_and_selftest_failure_stay_on_software():
+    # Accelerator never registers (no candidate): timeout -> software desktop, no killall.
+    res = run_case({"accel_ready": False}, extra_env={"RN_BOOT_GPU_LIMIT": "2"})
+    assert res["state"]["killall_calls"] == []
+    assert not res["direct_gate"]
+    assert "did not register in 2 s" in res["log"]
+    last_writes = [c[-1] for c in res["state"]["defaults_calls"][-5:]]
+    assert last_writes == ["false"] * 5, last_writes
+
+    # RADV selftest fails -> software desktop, no killall.
+    res2 = run_case({"selftest_rc": 1})
+    assert res2["state"]["killall_calls"] == []
+    assert not res2["direct_gate"]
+    assert "did not complete a compute dispatch" in res2["log"]
+
+    # World-writable selftest binary -> rejected as untrusted.
+    def make_writable_selftest(paths):
+        (paths["bin_dir"] / "selftest").chmod(0o777)
+
+    res3 = run_case({}, setup_fn=make_writable_selftest)
+    assert res3["state"]["killall_calls"] == []
+    assert "missing or untrusted" in res3["log"]
+
+
+def test_windowserver_respawn_failure_rolls_back_with_failed_gate():
+    res = run_case({
+        "on_killall": {
+            "procs": {"WindowServer": [], "loginwindow": [939], "SecurityAgent": [950]},
+            "flips": 0,
+        },
+    })
+    assert res["failed_gate"], res["log"]
+    assert res["modes"]["failed_gate"] == 0o644
+    assert not res["direct_gate"], res["log"]
+    assert "did not appear" in res["log"]
+    assert "the display of the card did not come up" in res["log"]
+    last_writes = [c[-1] for c in res["state"]["defaults_calls"][-5:]]
+    assert last_writes == ["false"] * 5, last_writes
+
+
+def test_off_gate_leaves_software_desktop_untouched():
+    def create_off_gate(paths):
+        paths["off_gate"].write_text("", encoding="utf-8")
+
+    res = run_case({}, setup_fn=create_off_gate)
+    assert res["state"]["killall_calls"] == []
+    assert not res["direct_gate"]
+    assert "the off gate is there" in res["log"]
+
+
 if __name__ == "__main__":
     tests = [
         test_cold_boot_waits_for_security_agent,
@@ -367,6 +502,11 @@ if __name__ == "__main__":
         test_missing_loginwindow_blocks_false_positive_even_with_flips,
         test_non_root_loginwindow_is_never_force_killed,
         test_already_running_gpu_desktop_untouched,
+        test_state_files_use_non_writable_0644_modes,
+        test_hostile_symlinks_never_overwrite_targets_and_abort_switch,
+        test_no_candidate_timeout_and_selftest_failure_stay_on_software,
+        test_windowserver_respawn_failure_rolls_back_with_failed_gate,
+        test_off_gate_leaves_software_desktop_untouched,
     ]
     for fn in tests:
         fn()

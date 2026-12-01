@@ -151,11 +151,7 @@ static BOOL rn_gate(void) {
         if (offFilePresent) { on = NO; return; }
         const BOOL envCompute = (getenv("RN_METAL_COMPUTE") != NULL);
         char name[128];
-        strlcpy(name, getprogname(), sizeof(name));
-        // CoreSimulator decorates its Metal worker name with the device and
-        // isolation group. Match the stable worker name in both allowlists.
-        if (!strncmp(name, "SimMetalHost (", 14))
-            strlcpy(name, "SimMetalHost", sizeof(name));
+        rn_normalize_process_name(getprogname(), name, sizeof(name));
         // simctl renders its screenshots with Core Image, which builds its filter graph from stitched Metal libraries. The plug-in cannot stitch AIR functions, and the picture
         // Core Image then made was transparent black (2026-11-28). Without a device of this plug-in Core Image takes its CPU path and the PNG is the screen of the device.
         if (!envCompute && !strcmp(name, "simctl")) { on = NO; return; }

@@ -425,8 +425,15 @@ static int cache_ready(void) {
     if (!cdir) return 0;
     char path[1200];
     snprintf(path, sizeof(path), "%s/ready", cdir);
-    FILE *f = fopen(path, "r");
-    if (!f) return 0;
+    const int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (st.st_mode & 022) != 0) {
+        close(fd);
+        return 0;
+    }
+    FILE *f = fdopen(fd, "r");
+    if (!f) { close(fd); return 0; }
     char line[1024];
     unsigned have = 0;
     while (fgets(line, sizeof(line), f)) {
@@ -612,8 +619,13 @@ static void memory_cache_store(uint64_t key, const rn_air_kernel_info *info, con
 static int cache_load(const char *cdir, uint64_t key, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes) {
     char path[1200];
     snprintf(path, sizeof(path), "%s/%016llx.spv", cdir, (unsigned long long)key);
-    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (st.st_mode & 022) != 0) {
+        close(fd);
+        return 0;
+    }
     rn_cache_head h;
     int ok = 0;
     uint32_t *buf = NULL;
@@ -632,7 +644,7 @@ static void cache_store(const char *cdir, uint64_t key, const rn_air_kernel_info
     char path[1200], tmp[1260];
     snprintf(path, sizeof(path), "%s/%016llx.spv", cdir, (unsigned long long)key);
     snprintf(tmp, sizeof(tmp), "%s.%d.%p", path, (int)getpid(), (void *)&path);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);   // the window server reads the cache of another user
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);   // the window server reads the cache of another user
     if (fd < 0) return;
     rn_cache_head h = {RN_CACHE_MAGIC, (uint32_t)sizeof(*info), spirv_bytes, key};
     int ok = write(fd, &h, sizeof(h)) == (ssize_t)sizeof(h) && write(fd, info, sizeof(*info)) == (ssize_t)sizeof(*info) && write(fd, spirv, spirv_bytes) == (ssize_t)spirv_bytes;

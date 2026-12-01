@@ -48,13 +48,15 @@
       ],
       "decision": "temporary-exception",
       "classification": "simulator-configuration",
-      "correctness_impact": true,
+      "correctness_impact": false,
       "owner": "ADA-20 configuration owner",
-      "rationale": "Only CoreSimulator worker processes import the tightly permission-checked simulator environment file.",
-      "tests": [],
-      "evidence": "E0; permission rules are documented in code but no hostile-path test is catalogued yet",
+      "rationale": "Only CoreSimulator worker processes import the strict allowlisted, owner/permission-checked simulator environment file via rn_load_sim_env_file.",
+      "tests": [
+        "metalhost.command-lifecycle"
+      ],
+      "evidence": "E1; metalhost.command-lifecycle tests hostile symlinks, permissions, wrong UID, NUL bytes, path-bearing keys, unknown keys, and valid typed keys",
       "match_expected": true,
-      "removal_criterion": "Move simulator configuration to typed explicit inputs with provenance and malformed-input tests."
+      "removal_criterion": "Move simulator launch configuration to explicit launchd environment when CoreSimulator deployment supports it."
     },
     {
       "id": "PI-007",
@@ -79,8 +81,8 @@
     },
     {
       "id": "PI-008",
-      "path": "RedNaviMTL/compute.m",
-      "pattern": "strncmp\\(name, \\\"SimMetalHost \\(\\\", 14\\)",
+      "path": "RedNaviMTL/rn_admission.c",
+      "pattern": "strncmp\\(process, \\\"SimMetalHost \\(\\\", 14\\)",
       "processes": [
         "SimMetalHost"
       ],
@@ -88,9 +90,11 @@
       "classification": "admission",
       "correctness_impact": false,
       "owner": "ADA-20 configuration owner",
-      "rationale": "CoreSimulator decorates the worker executable with device and isolation-group text; normalization preserves the stable worker identity for admission.",
-      "tests": [],
-      "evidence": "E0; no decorated-worker alias regression is catalogued yet",
+      "rationale": "CoreSimulator decorates the worker executable with device and isolation-group text; rn_normalize_process_name preserves the stable worker identity for admission.",
+      "tests": [
+        "metalhost.command-lifecycle"
+      ],
+      "evidence": "E1; metalhost.command-lifecycle tests decorated worker normalization and non-matching prefixes",
       "match_expected": true,
       "removal_criterion": "Use a single typed admission snapshot that understands simulator worker roles without executable-name normalization."
     },

@@ -2561,12 +2561,71 @@ static void test_dynamic_render_state_and_pipecache(void) {
     rn_vk_render_batch_abort(batch);
     rn_vk_render_destroy(&dvk, rp);
 
-    // Per-app pipeline cache path contains sanitized progname and distinct legacy fallback.
+    // Per-app pipeline cache path contains sanitized progname and distinct legacy fallback (ADA-017).
     char ppath[1024], lpath[1024];
     pipecache_paths(ppath, sizeof(ppath), lpath, sizeof(lpath));
     assert(strstr(ppath, "rednavi-pipecache-") != NULL && strstr(ppath, ".bin") != NULL);
     assert(strstr(ppath, "metal_pipeline_test") != NULL);
     assert(strcmp(ppath, lpath) != 0);
+
+    // Sanitization strips slashes/control chars and leading dots so no path traversal is possible.
+    {
+        char tag[32];
+        pipecache_sanitize_name("../../etc/passwd", tag, sizeof(tag));
+        assert(tag[0] != '\0' && tag[0] != '.' && strchr(tag, '/') == NULL);
+        pipecache_sanitize_name(".hidden", tag, sizeof(tag));
+        assert(strcmp(tag, "hidden") == 0);
+        pipecache_sanitize_name("...", tag, sizeof(tag));
+        assert(strcmp(tag, "app") == 0);
+        pipecache_sanitize_name("", tag, sizeof(tag));
+        assert(strcmp(tag, "app") == 0);
+        pipecache_sanitize_name("Chrome Helper (GPU)", tag, sizeof(tag));
+        assert(strcmp(tag, "Chrome_Helper__GPU_") == 0);
+    }
+
+    // pipecache_read_file accepts 0600 regular files and rejects symlinks, group/world-writable, empty and dirs.
+    {
+        char dir[128], good[192], link[192], empty[192];
+        snprintf(dir, sizeof(dir), "/tmp/rn_pcache_test_%d", (int)getpid());
+        assert(mkdir(dir, 0700) == 0);
+        snprintf(good, sizeof(good), "%s/cache.bin", dir);
+        snprintf(link, sizeof(link), "%s/link.bin", dir);
+        snprintf(empty, sizeof(empty), "%s/empty.bin", dir);
+
+        const uint8_t payload[8] = {0x50, 0x43, 0x41, 0x43, 0x48, 0x45, 0x30, 0x31};
+        FILE *f = fopen(good, "wb");
+        assert(f != NULL && fwrite(payload, 1, sizeof(payload), f) == sizeof(payload));
+        fclose(f);
+        assert(chmod(good, 0600) == 0);
+
+        size_t len = 0;
+        struct timespec mt = {0};
+        void *got = pipecache_read_file(good, &len, &mt);
+        assert(got != NULL && len == sizeof(payload) && memcmp(got, payload, sizeof(payload)) == 0);
+        free(got);
+
+        // Reject group-writable and world-writable files.
+        assert(chmod(good, 0620) == 0);
+        assert(pipecache_read_file(good, &len, NULL) == NULL && len == 0);
+        assert(chmod(good, 0602) == 0);
+        assert(pipecache_read_file(good, &len, NULL) == NULL && len == 0);
+        assert(chmod(good, 0600) == 0);
+
+        // Reject symlink (O_NOFOLLOW) and directory and empty file.
+        assert(symlink(good, link) == 0);
+        assert(pipecache_read_file(link, &len, NULL) == NULL && len == 0);
+        assert(pipecache_read_file(dir, &len, NULL) == NULL && len == 0);
+        f = fopen(empty, "wb");
+        assert(f != NULL);
+        fclose(f);
+        assert(chmod(empty, 0600) == 0);
+        assert(pipecache_read_file(empty, &len, NULL) == NULL && len == 0);
+
+        unlink(link);
+        unlink(empty);
+        unlink(good);
+        rmdir(dir);
+    }
 
     pthread_mutex_destroy(&dvk.slabLock);
     pthread_mutex_destroy(&dvk.retireLock);

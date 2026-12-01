@@ -3,6 +3,8 @@
 
 import os
 import re
+import subprocess
+import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -118,6 +120,85 @@ class SanitizerJobTest(unittest.TestCase):
         for harness in ("tests/host/metal_pipeline_test.c", "tests/host/metal_descriptor_pool_test.c"):
             src = read(harness)
             self.assertIn("rn_vk.c", src, "%s must include the backend it sanitizes" % harness)
+
+
+class AirTranslatorPackagingTest(unittest.TestCase):
+    """ADA-037: native translator bundles must not depend on a local LLVM path
+    default and must emit a reproducible AIR input manifest."""
+
+    def test_makefile_does_not_default_llvm_to_local_shared_path(self):
+        mk = read("Makefile")
+        self.assertNotRegex(mk, r"(?m)^RN_LLVM_DIR\s*\?=\s*/Users/Shared/",
+            "Makefile must not default RN_LLVM_DIR to a machine-local /Users/Shared path")
+        self.assertIn("RN_AIR_LEGACY_LLVM ?= 0", mk)
+        self.assertIn("ifeq ($(RN_AIR_LEGACY_LLVM),1)", mk)
+        self.assertIn("tools/rn_air_manifest.sh", mk)
+
+    def test_air_manifest_script_records_native_legacy_and_none_modes(self):
+        script = os.path.join(ROOT, "tools", "rn_air_manifest.sh")
+        with tempfile.TemporaryDirectory() as td:
+            air_dir = os.path.join(td, "air")
+            vk_dir = os.path.join(td, "vk")
+            os.makedirs(air_dir)
+            os.makedirs(vk_dir)
+
+            # None mode (no translator staged)
+            out_none = os.path.join(td, "none.txt")
+            subprocess.run(["/bin/sh", script, air_dir, vk_dir, "none", "0", out_none], check=True)
+            with open(out_none, encoding="utf-8") as f:
+                txt = f.read()
+            self.assertIn("mode=none", txt)
+            self.assertIn("translator=unavailable", txt)
+            self.assertNotIn("staged name=libLLVM.dylib", txt)
+
+            # Native mode (only librn_air2spirv.dylib, no libLLVM.dylib)
+            with open(os.path.join(air_dir, "librn_air2spirv.dylib"), "wb") as f:
+                f.write(b"native-air-translator")
+            with open(os.path.join(vk_dir, "librn_air2spirv.dylib"), "wb") as f:
+                f.write(b"native-air-translator-signed")
+            out_native = os.path.join(td, "native.txt")
+            subprocess.run(["/bin/sh", script, air_dir, vk_dir, "native", "0", out_native], check=True)
+            with open(out_native, encoding="utf-8") as f:
+                txt = f.read()
+            self.assertIn("mode=native", txt)
+            self.assertIn("legacy_llvm_shim=0", txt)
+            self.assertRegex(txt, r"source name=librn_air2spirv\.dylib sha256=[0-9a-f]{64}")
+            self.assertRegex(txt, r"staged name=librn_air2spirv\.dylib sha256=[0-9a-f]{64}")
+            self.assertNotIn("libLLVM.dylib", txt)
+
+            # Legacy mode (librn_air2spirv.dylib + libLLVM.dylib + llvm-dis)
+            for extra in ("libLLVM.dylib", "llvm-dis", "spirv-val"):
+                with open(os.path.join(vk_dir, extra), "wb") as f:
+                    f.write(extra.encode())
+            out_legacy = os.path.join(td, "legacy.txt")
+            subprocess.run(["/bin/sh", script, air_dir, vk_dir, "legacy", "1", out_legacy], check=True)
+            with open(out_legacy, encoding="utf-8") as f:
+                txt = f.read()
+            self.assertIn("mode=legacy", txt)
+            self.assertIn("legacy_llvm_shim=1", txt)
+            self.assertRegex(txt, r"staged name=libLLVM\.dylib sha256=[0-9a-f]{64}")
+            self.assertRegex(txt, r"staged name=llvm-dis sha256=[0-9a-f]{64}")
+            self.assertRegex(txt, r"staged name=spirv-val sha256=[0-9a-f]{64}")
+
+
+class DiagnosticAndDeferredBoundariesTest(unittest.TestCase):
+    """Verify retain/defer boundaries (ADA-011/021/040/042)."""
+
+    def test_legacy_accel_not_referenced_by_desktop_boot(self):
+        boot = read("scripts/rn_gpu_desktop_boot.sh")
+        self.assertNotIn("RedNaviAccel\"", boot)
+        self.assertNotIn("RedNaviAccel ", boot)
+        self.assertIn("RedNaviAccel2", boot)
+
+    def test_disabled_upstream_blit_is_removed(self):
+        src = read("RedNaviMTL/compute.m")
+        self.assertNotIn("upstream variant: region check", src)
+
+    def test_plugin_log_label_has_no_policy_branch(self):
+        src = read("RedNaviMTL/plugin.m")
+        m = re.search(r"void rn_log\([^)]*\)\s*\{(.*?)\n\}", src, re.S)
+        self.assertIsNotNone(m)
+        self.assertNotRegex(m.group(1), r"(?:strcmp|strncmp|strcasecmp)\s*\(\s*(?:name|getprogname)")
 
 
 if __name__ == "__main__":

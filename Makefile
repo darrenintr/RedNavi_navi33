@@ -294,12 +294,13 @@ RN_FFMPEG_DIR ?= $(if $(wildcard build/ffmpeg-video/include/libavcodec/avcodec.h
 # FFmpeg installs a major-version symlink alongside each unversioned linker name.
 RN_FFMPEG_LIBS := $(wildcard $(RN_FFMPEG_DIR)/lib/libavutil.[0-9][0-9].dylib $(RN_FFMPEG_DIR)/lib/libavcodec.[0-9][0-9].dylib)
 MTL_VIDEO_CFLAGS := $(if $(wildcard $(RN_FFMPEG_DIR)/include/libavcodec/avcodec.h),-DRN_HAVE_FFMPEG_HEADERS=1 -I$(RN_FFMPEG_DIR)/include,-DRN_HAVE_FFMPEG_HEADERS=0)
-# The translator disassembles AIR bitcode in-process through the C API of this libLLVM shim: an
-# exec of llvm-dis is impossible inside the window server's sandbox. The shim links the bitcode
-# reader and the IR writer out of the LLVM 19 dist's static libraries and exports only the C
-# calls the translator names, so it cannot collide with any other LLVM in the process.
-RN_LLVM_DIR ?= /Users/Shared/rednavi-air/llvm/dist/LLVM-19.1.7-macOS-X64
-$(OUT)/vk/libLLVM.dylib: $(wildcard $(RN_LLVM_DIR)/lib/*.a)
+# Legacy translator only: the native Rust translator parses AIR bitcode in-process and needs
+# no libLLVM.dylib shim or child tools. Set RN_AIR_LEGACY_LLVM=1 and RN_LLVM_DIR=<llvm-dist>
+# only when explicitly packaging a legacy translator that relies on the LLVM C API shim.
+RN_AIR_LEGACY_LLVM ?= 0
+RN_LLVM_DIR ?=
+$(OUT)/vk/libLLVM.dylib: $(if $(RN_LLVM_DIR),$(wildcard $(RN_LLVM_DIR)/lib/*.a))
+	@test -n "$(RN_LLVM_DIR)" && test -f "$(RN_LLVM_DIR)/lib/libLLVMBitReader.a" || { echo "RN_LLVM_DIR must point to an LLVM 19 static dist containing lib/libLLVMBitReader.a"; exit 1; }
 	@mkdir -p $(OUT)/vk
 	printf '%s\n' _LLVMContextCreate _LLVMContextDispose _LLVMCreateMemoryBufferWithMemoryRange _LLVMDisposeMemoryBuffer _LLVMParseBitcodeInContext2 _LLVMPrintModuleToString _LLVMDisposeMessage _LLVMDisposeModule > $(OUT)/vk/llvm_exports.txt
 	clang -dynamiclib -arch x86_64 -mmacosx-version-min=13.7 -install_name @rpath/libLLVM.dylib \
@@ -308,9 +309,11 @@ $(OUT)/vk/libLLVM.dylib: $(wildcard $(RN_LLVM_DIR)/lib/*.a)
 	  $(RN_LLVM_DIR)/lib/libLLVMBitReader.a $(RN_LLVM_DIR)/lib/libLLVMBitstreamReader.a $(RN_LLVM_DIR)/lib/libLLVMBinaryFormat.a $(RN_LLVM_DIR)/lib/libLLVMRemarks.a $(RN_LLVM_DIR)/lib/libLLVMCore.a $(RN_LLVM_DIR)/lib/libLLVMTargetParser.a $(RN_LLVM_DIR)/lib/libLLVMSupport.a $(RN_LLVM_DIR)/lib/libLLVMDemangle.a \
 	  -lz -lc++ -lSystem -o $@ 2>/dev/null
 	@echo "built $@"
+ifeq ($(RN_AIR_LEGACY_LLVM),1)
 ifeq ($(RN_AIR_DIR),$(OUT)/vk)
 ifneq ($(and $(wildcard $(RN_AIR_DIR)/librn_air2spirv.dylib),$(wildcard $(RN_LLVM_DIR)/lib/libLLVMBitReader.a)),)
 $(MTLBUNDLE): $(OUT)/vk/libLLVM.dylib
+endif
 endif
 endif
 # The licence of the translator travels with it: the library is LGPL-3.0-or-later, and section 4 of that licence asks for the texts to be there (RedNaviMTL/licenses).
@@ -328,16 +331,19 @@ $(MTLBUNDLE): Makefile $(RN_FFMPEG_LIBS) RedNaviMTL/plugin.m RedNaviMTL/compute.
 	@if [ "$(RN_MTL_OFFSCREEN_TEST)" = 1 ]; then plutil -replace CFBundleIdentifier -string org.rednavi.RedNaviMTLPreflight $(MTLBUNDLE)/Contents/Info.plist; fi
 	@if [ -f $(RN_RADV_DYLIB) ]; then mkdir -p $(MTLBUNDLE)/Contents/Resources/vk; cp $(RN_RADV_DYLIB) $(MTLBUNDLE)/Contents/Resources/vk/libvulkan_radeon.dylib; $(call SIGN,$(MTLBUNDLE)/Contents/Resources/vk/libvulkan_radeon.dylib); else echo "no RADV at $(RN_RADV_DYLIB): the bundle gets no ICD"; fi
 	@mkdir -p $(MTLBUNDLE)/Contents/Resources/vk
-	@set -e; files="$(RN_AIR_FILES)"; \
+	@set -e; files="$(RN_AIR_FILES)"; mode="none"; \
 	if [ -f "$(RN_AIR_DIR)/librn_air2spirv.dylib" ]; then \
 	  h=$$(/usr/bin/shasum -a 256 "$(RN_AIR_DIR)/librn_air2spirv.dylib" | cut -d' ' -f1); \
-	  case "$$h" in "$(RN_AIR_PREPARED_HASH)"|"$(RN_AIR_ADHOC_HASH)"|"$(RN_AIR_FOR_DARREN_HASH)") files="$$files $(RN_AIR_LEGACY_FILES)";; \
-	    $(RN_AIR_NATIVE_CASE)) files="librn_air2spirv.dylib";; esac; \
+	  case "$$h" in "$(RN_AIR_PREPARED_HASH)"|"$(RN_AIR_ADHOC_HASH)"|"$(RN_AIR_FOR_DARREN_HASH)") files="$$files $(RN_AIR_LEGACY_FILES)"; mode="legacy";; \
+	    $(RN_AIR_NATIVE_CASE)) files="librn_air2spirv.dylib"; mode="native";; \
+	    "$(RN_AIR_ABI_V2_HASH)"|"$(RN_AIR_ABI_V2_SIGNED_HASH)") mode="abi_v2";; \
+	    *) mode="custom";; esac; \
 	fi; \
 	for f in $(RN_AIR_FILES) $(RN_AIR_LEGACY_FILES); do rm -f "$(MTLBUNDLE)/Contents/Resources/vk/$$f"; done; \
 	for f in $$files; do \
 	  if [ -f "$(RN_AIR_DIR)/$$f" ]; then cp "$(RN_AIR_DIR)/$$f" $(MTLBUNDLE)/Contents/Resources/vk/ || exit 1; $(call SIGN,$(MTLBUNDLE)/Contents/Resources/vk/$$f); echo "the bundle has $$f"; fi; \
-	done
+	done; \
+	sh tools/rn_air_manifest.sh "$(RN_AIR_DIR)" "$(MTLBUNDLE)/Contents/Resources/vk" "$$mode" "$(RN_AIR_LEGACY_LLVM)" "$(MTLBUNDLE)/Contents/Resources/vk/air-manifest.txt"
 	@rm -f "$(MTLBUNDLE)/Contents/Resources/vk"/libavcodec.[0-9][0-9].dylib "$(MTLBUNDLE)/Contents/Resources/vk"/libavutil.[0-9][0-9].dylib
 	@for path in $(RN_FFMPEG_LIBS); do f=$$(basename "$$path"); \
 	  if [ -f "$(RN_FFMPEG_DIR)/lib/$$f" ]; then cp -L "$(RN_FFMPEG_DIR)/lib/$$f" "$(MTLBUNDLE)/Contents/Resources/vk/$$f" || exit 1; $(call SIGN,$(MTLBUNDLE)/Contents/Resources/vk/$$f); echo "the bundle has $$f"; fi; \
@@ -434,11 +440,21 @@ $(OUT)/air_cache_test: tests/host/air_cache_test.c RedNaviMTL/rn_air.c RedNaviMT
 
 .PHONY: test-air-cache
 test-air-cache: $(OUT)/air_cache_test $(OUT)/air-cache-fixture-1/librn_air2spirv.dylib $(OUT)/air-cache-fixture-2/librn_air2spirv.dylib $(OUT)/air-cache-fixture-3/librn_air2spirv.dylib $(OUT)/air-cache-fixture-4/librn_air2spirv.dylib
-	@set -eu; cache=$$(mktemp -d); trap 'rm -rf "$$cache"' EXIT; \
-	  unset RN_AIR_TRANSLATOR_DIR RN_AIR_NO_CACHE RN_AIR_CACHE_ONLY RN_AIR_NO_MEMORY_CACHE RN_AIR_TEST_DENY_RESOURCE_TRANSLATION; \
+	@set -eu; cache=$$(mktemp -d); trap 'chmod -R u+w "$$cache" 2>/dev/null || true; rm -rf "$$cache"' EXIT; \
+	  unset DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH RN_AIR_TRANSLATOR_DIR RN_AIR_NO_CACHE RN_AIR_CACHE_ONLY RN_AIR_NO_MEMORY_CACHE RN_AIR_TEST_DENY_RESOURCE_TRANSLATION RN_AIR_TEST_DENY_STAGE_TRANSLATION RN_AIR_LOG_SPECIALIZATIONS; \
 	  RN_AIR_CACHE_DIR="$$cache/identity" "$<" populate "$(abspath $(OUT)/air-cache-fixture-2)"; \
 	  RN_AIR_CACHE_DIR="$$cache/identity" "$<" identity "$(abspath $(OUT)/air-cache-fixture-1)" "$(abspath $(OUT)/air-cache-fixture-2)"; \
 	  RN_AIR_CACHE_DIR="$$cache/resources" "$<" resources "$(abspath $(OUT)/air-cache-fixture-1)"; \
+	  RN_AIR_CACHE_DIR="$$cache/ro" "$<" populate "$(abspath $(OUT)/air-cache-fixture-1)" 1; \
+	  chmod 0555 "$$cache/ro"; \
+	  RN_AIR_CACHE_DIR="$$cache/ro" "$<" readonly "$(abspath $(OUT)/air-cache-fixture-1)"; \
+	  chmod 0755 "$$cache/ro"; \
+	  RN_AIR_CACHE_DIR="$$cache/cacheonly" "$<" populate "$(abspath $(OUT)/air-cache-fixture-1)" 1; \
+	  RN_AIR_CACHE_DIR="$$cache/cacheonly" RN_AIR_CACHE_ONLY=1 "$<" cache-only "$(abspath $(OUT)/air-cache-fixture-1)"; \
+	  mkdir -p "$$cache/nocache"; \
+	  RN_AIR_CACHE_DIR="$$cache/nocache" RN_AIR_NO_CACHE=1 "$<" nocache "$(abspath $(OUT)/air-cache-fixture-1)"; \
+	  RN_AIR_CACHE_DIR="$$cache/speclog" "$<" spec-log "$(abspath $(OUT)/air-cache-fixture-1)"; \
+	  RN_AIR_CACHE_DIR="$$cache/untrusted" "$<" untrusted-cache "$(abspath $(OUT)/air-cache-fixture-1)"; \
 	  RN_AIR_CACHE_DIR="$$cache/identity" "$<" reject-layout "$(abspath $(OUT)/air-cache-fixture-3)"; \
 	  RN_AIR_CACHE_DIR="$$cache/identity" "$<" reject-layout "$(abspath $(OUT)/air-cache-fixture-4)"; \
 	  RN_AIR_CACHE_DIR="$$cache/identity" "$<" retry "$$cache/missing" "$(abspath $(OUT)/air-cache-fixture-1)"

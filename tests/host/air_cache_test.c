@@ -1,16 +1,58 @@
 #include "rn_air.h"
 #include <assert.h>
+#include <dirent.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 _Static_assert(sizeof(rn_air_binding) == 60, "AIR binding C ABI");
 _Static_assert(offsetof(rn_air_kernel_info, dispatch_push_bytes) == 0xf1c, "AIR dispatch C ABI");
 _Static_assert(offsetof(rn_air_kernel_info, required_subgroup_size) == 3920, "AIR v2 reflection size");
 _Static_assert(sizeof(rn_air_kernel_info) == 3928, "AIR v3 reflection size");
 
+static unsigned g_spec_log_count;
+
 const char *rn_vk_dir(void) { return NULL; }
-void rn_log(const char *format, ...) { (void)format; }
+void rn_log(const char *format, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, format);
+    vsnprintf(buf, sizeof(buf), format, ap);
+    va_end(ap);
+    if (strstr(buf, "compositor AIR specialization")) g_spec_log_count++;
+}
+
+static unsigned count_spv_files(const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    unsigned count = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        const size_t n = strlen(de->d_name);
+        if (n > 4 && strcmp(de->d_name + n - 4, ".spv") == 0) count++;
+    }
+    closedir(d);
+    return count;
+}
+
+static void find_first_spv(const char *dir, char *out, size_t cap) {
+    DIR *d = opendir(dir);
+    assert(d != NULL);
+    out[0] = '\0';
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        const size_t n = strlen(de->d_name);
+        if (n > 4 && strcmp(de->d_name + n - 4, ".spv") == 0) {
+            snprintf(out, cap, "%s/%s", dir, de->d_name);
+            break;
+        }
+    }
+    closedir(d);
+    assert(out[0] != '\0');
+}
 
 enum { plain, resource, prewarm };
 
@@ -50,7 +92,7 @@ static void translate(const char *dir, unsigned char input, int mode, uint32_t w
 int main(int argc, char **argv) {
     if (argc < 3) return 2;
     if (!strcmp(argv[1], "populate")) {
-        translate(argv[2], 0, plain, 2, 0);
+        translate(argv[2], 0, plain, argc > 3 ? (uint32_t)atoi(argv[3]) : 2u, 0);
     } else if (!strcmp(argv[1], "identity") && argc == 4) {
         assert(rn_air_native_multisample(argv[2]));
         translate(argv[3], 0, plain, 1, 0);
@@ -80,6 +122,104 @@ int main(int argc, char **argv) {
         translate(argv[2], 0, resource, 11, 0);
         translate(argv[2], 0, plain, 1, 0);
         puts("AIR cache separates compute resources and preserves prewarming");
+    } else if (!strcmp(argv[1], "readonly")) {
+        // ADA-013: read-only cache dir serves cached hits and falls back cleanly on misses without error.
+        const char *cdir = getenv("RN_AIR_CACHE_DIR");
+        assert(cdir && *cdir);
+        assert(setenv("RN_AIR_NO_MEMORY_CACHE", "1", 1) == 0);
+        assert(setenv("RN_AIR_TEST_DENY_STAGE_TRANSLATION", "1", 1) == 0);
+        translate(argv[2], 0, plain, 1, 0); // must hit pre-populated disk cache
+        assert(unsetenv("RN_AIR_TEST_DENY_STAGE_TRANSLATION") == 0);
+        const unsigned before = count_spv_files(cdir);
+        translate(argv[2], 7, plain, 1, 0); // miss on read-only dir: must succeed without writing
+        assert(count_spv_files(cdir) == before);
+        puts("AIR read-only cache serves hits and translates misses without failing");
+    } else if (!strcmp(argv[1], "cache-only")) {
+        // ADA-012/013: RN_AIR_CACHE_ONLY suppresses disk writes while still serving disk hits and translating misses.
+        const char *cdir = getenv("RN_AIR_CACHE_DIR");
+        assert(cdir && *cdir);
+        assert(setenv("RN_AIR_NO_MEMORY_CACHE", "1", 1) == 0);
+        const unsigned before = count_spv_files(cdir);
+        assert(setenv("RN_AIR_TEST_DENY_STAGE_TRANSLATION", "1", 1) == 0);
+        translate(argv[2], 0, plain, 1, 0); // hit existing disk cache
+        assert(unsetenv("RN_AIR_TEST_DENY_STAGE_TRANSLATION") == 0);
+        translate(argv[2], 9, plain, 1, 0); // miss: must translate without persisting
+        assert(count_spv_files(cdir) == before);
+        puts("AIR cache-only mode suppresses disk writes without changing output");
+    } else if (!strcmp(argv[1], "nocache")) {
+        // ADA-013: RN_AIR_NO_CACHE bypasses disk cache read and write with identical output.
+        const char *cdir = getenv("RN_AIR_CACHE_DIR");
+        assert(cdir && *cdir);
+        translate(argv[2], 0, plain, 1, 0);
+        assert(count_spv_files(cdir) == 0);
+        puts("AIR no-cache mode produces identical output with zero disk files");
+    } else if (!strcmp(argv[1], "spec-log")) {
+        // ADA-014: specialization logging is explicit-only and does not alter cache keys or SPIR-V.
+        const unsigned char input = 3;
+        const uint32_t fc_val = 0x12345678u;
+        const rn_air_const fc = {.index = 0, .name = NULL, .size = sizeof(fc_val), .data = &fc_val};
+        rn_air_kernel_info info1 = {0}, info2 = {0};
+        uint32_t *spv1 = NULL, *spv2 = NULL;
+        size_t bytes1 = 0, bytes2 = 0;
+        char error[256] = "";
+        assert(unsetenv("RN_AIR_LOG_SPECIALIZATIONS") == 0);
+        assert(setenv("RN_AIR_NO_MEMORY_CACHE", "1", 1) == 0);
+        g_spec_log_count = 0;
+        assert(rn_air_translate_stage_fc(argv[2], RN_AIR_KERNEL, &input, 1, "cache_fixture",
+            &fc, 1, &info1, &spv1, &bytes1, error, sizeof(error)) == 0);
+        assert(g_spec_log_count == 0);
+        assert(spv1 && bytes1 == 2 * sizeof(*spv1) && spv1[1] == 21);
+
+        // Turn trace logging ON and deny live translation: must hit the exact same disk cache entry.
+        assert(setenv("RN_AIR_LOG_SPECIALIZATIONS", "1", 1) == 0);
+        assert(setenv("RN_AIR_TEST_DENY_STAGE_TRANSLATION", "1", 1) == 0);
+        assert(rn_air_translate_stage_fc(argv[2], RN_AIR_KERNEL, &input, 1, "cache_fixture",
+            &fc, 1, &info2, &spv2, &bytes2, error, sizeof(error)) == 0);
+        assert(g_spec_log_count == 1);
+        assert(bytes2 == bytes1 && memcmp(spv1, spv2, bytes1) == 0);
+        rn_air_free(spv1, bytes1);
+        rn_air_free(spv2, bytes2);
+        puts("AIR specialization logging is explicit and cache-key invariant");
+    } else if (!strcmp(argv[1], "untrusted-cache")) {
+        // ADA-013: world-writable and symlinked .spv cache files are refused and regenerated cleanly.
+        const char *cdir = getenv("RN_AIR_CACHE_DIR");
+        assert(cdir && *cdir);
+        assert(setenv("RN_AIR_NO_MEMORY_CACHE", "1", 1) == 0);
+        translate(argv[2], 4, plain, 1, 0);
+        char spvPath[1024], targetPath[1024];
+        find_first_spv(cdir, spvPath, sizeof(spvPath));
+        // Make it group/world-writable: cache_load must reject it (so denying translation must fail).
+        assert(chmod(spvPath, 0666) == 0);
+        assert(setenv("RN_AIR_TEST_DENY_STAGE_TRANSLATION", "1", 1) == 0);
+        {
+            const unsigned char input = 4;
+            rn_air_kernel_info info = {0};
+            uint32_t *spirv = NULL;
+            size_t bytes = 0;
+            char error[256] = "";
+            assert(rn_air_translate_stage(argv[2], RN_AIR_KERNEL, &input, 1, "cache_fixture",
+                &info, &spirv, &bytes, error, sizeof(error)) != 0);
+        }
+        // Replace with a symlink to a regular file: cache_load must reject O_NOFOLLOW.
+        snprintf(targetPath, sizeof(targetPath), "%s/symlink_target.bin", cdir);
+        assert(rename(spvPath, targetPath) == 0);
+        assert(chmod(targetPath, 0644) == 0);
+        assert(symlink(targetPath, spvPath) == 0);
+        {
+            const unsigned char input = 4;
+            rn_air_kernel_info info = {0};
+            uint32_t *spirv = NULL;
+            size_t bytes = 0;
+            char error[256] = "";
+            assert(rn_air_translate_stage(argv[2], RN_AIR_KERNEL, &input, 1, "cache_fixture",
+                &info, &spirv, &bytes, error, sizeof(error)) != 0);
+        }
+        // Allowing live translation regenerates a clean 0644 regular file via atomic rename.
+        assert(unsetenv("RN_AIR_TEST_DENY_STAGE_TRANSLATION") == 0);
+        translate(argv[2], 4, plain, 1, 0);
+        struct stat st;
+        assert(lstat(spvPath, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 022) == 0);
+        puts("AIR cache refuses symlinks and writable entries and regenerates safely");
     } else return 2;
     return 0;
 }
