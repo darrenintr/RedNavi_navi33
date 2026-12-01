@@ -216,12 +216,12 @@
       "credit": "not vendored; generated headers are git-ignored and never committed",
       "version": {
         "status": "partially-pinned",
-        "value": "Navi33 GC PFP/ME/MEC/RLC/IMU, MES and SDMA generators check Git blob IDs from beagleboard/mirror-linux-firmware at 2f411c10e4570d03426d3cb095471aa1120114ab. P6 PSP inputs have file SHA-256 pins in RedNavi/navi33_psp_plan.h. The P7 Step-5 checkpoint records the source commit and SHA-256 of its smu_13_0_10.bin in docs/navi33/checkpoints/NAVI33_P7_RUNTIME.md."
+        "value": "Navi33 GC PFP/ME/MEC/RLC/IMU, MES and SDMA generators check Git blob IDs from beagleboard/mirror-linux-firmware at 2f411c10e4570d03426d3cb095471aa1120114ab. The local VCN 4.0 header matches Linux firmware 20261019, commit a2dcb924f0897368b0b4f305cbf9808cdda90ce0, where vcn_4_0_0.bin and vcn_4_0_4.bin both use Git blob 16a62c5df209f1d28146b17763d09d1124f0e41f and SHA-256 5633a5212d41e1f3932c1e7e630b1f2c8c4d27bc53ce8149c3be75d1d832053c. PSP and SMU checkpoint inputs have file SHA-256 pins in RedNavi/navi33_psp_plan.h and docs/navi33/checkpoints/NAVI33_P7_RUNTIME.md."
       },
       "pin_gap": {
         "owner": "ADA-18",
         "risk": "firmware/interface mismatch with UI-003 is a memory-corruption class failure; different machines can silently run different firmware",
-        "remediation": "Recover upstream source pins for the remaining locally supplied firmware, including VCN and legacy inputs. Regenerate any older local headers that lack source digests. Signed probe builds record exact header hashes and the source digests declared by the generators."
+        "remediation": "Recover upstream source revisions for the remaining P6 PFP, ME, MEC and both MES SHA-256 pins, and for the historical Navi32 inputs. Correlate the selected firmware with the hardware acceptance run. Regenerate older local headers that lack source digests. Signed probe builds record exact header hashes and the source digests declared by the generators."
       },
       "local_paths": [
         "RedNavi/navi33_psp_plan.h",
@@ -237,7 +237,9 @@
       "semantic_purpose": "PSP/RLC/MES/DMUB firmware the card cannot run without; loaded as binary blobs, never disassembled",
       "relevant_commits": [
         "2f411c10e4570d03426d3cb095471aa1120114ab: existing Navi33 generator input snapshot",
-        "0a6871b19abf5d6e024b5d208b101ae53e7fa0de: recorded source for the P7 Step-5 SMU checkpoint"
+        "https://kernel.googlesource.com/pub/scm/linux/kernel/git/firmware/linux-firmware/+/a2dcb924f0897368b0b4f305cbf9808cdda90ce0: Linux firmware 20261019, exact digest match for local VCN and Navi33 PSP SOS; the P6 RLC, IMU, SDMA and SMU pins also match",
+        "https://kernel.googlesource.com/pub/scm/linux/kernel/git/firmware/linux-firmware/+/7819871f1ff3d2928e434ee47673700ee500a9c2: exact SHA-256 match for the P7 0.0.22 Navi33 SMU input",
+        "https://kernel.googlesource.com/pub/scm/linux/kernel/git/firmware/linux-firmware/+/0a6871b19abf5d6e024b5d208b101ae53e7fa0de: exact SHA-256 match for the P7 Step-5 SMU input"
       ],
       "minimal_repro": "host.py.navi33_mes_firmware_generator_test validates rejection of mismatched MES inputs; tools/navi33_p6_firmware_verify.py compares local PSP inputs with the P6 manifest",
       "applicability": "Generation is local. The corresponding stages require their generated headers. The RX 7600 Linux firmware inventory records package file presence and compressed SHA-256 values. The signed build manifest identifies selected headers and their declared source digests.",
