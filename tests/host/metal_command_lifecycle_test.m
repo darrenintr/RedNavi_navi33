@@ -2760,18 +2760,19 @@ static MTLCommandBufferStatus compute_grid_cb(id<MTLCommandQueue> q, void (^body
     return cb.status;
 }
 
+static BOOL offscreen_test_radv_dir(const char *dir) {
+    const char *env = getenv("RN_VK_DIR");
+    rn_vk_probe_info info;
+    char error[256] = "";
+    if (env && strcmp(env, dir) == 0 && rn_vk_probe(dir, &info, error, sizeof(error)) == 0 &&
+        strstr(info.device_name, "RX 7600 (RADV NAVI33)")) return YES;
+    fprintf(stderr, "the offscreen hardware check requires RN_VK_DIR and an RX 7600: %s\n", error);
+    return NO;
+}
+
 static int compute_grid_main(const char *path, const char *dir, BOOL hardware) {
     @autoreleasepool {
-        if (hardware) {
-            const char *env = getenv("RN_VK_DIR");
-            rn_vk_probe_info info;
-            char err[256] = "";
-            if (!env || strcmp(env, dir) || rn_vk_probe(dir, &info, err, sizeof(err)) ||
-                !strstr(info.device_name, "RX 7600 (RADV NAVI33)")) {
-                fprintf(stderr, "the offscreen hardware check requires RN_VK_DIR and an RX 7600: %s\n", err);
-                return 2;
-            }
-        } else if (!rn_test_swiftshader_dir(dir)) return 2;
+        if (!(hardware ? offscreen_test_radv_dir(dir) : rn_test_swiftshader_dir(dir))) return 2;
         NSData *bits = [NSData dataWithContentsOfFile:@(path)];
         if (!bits.length) { fprintf(stderr, "cannot read %s\n", path); return 1; }
         RedNaviMTLCommandQueue *queue = [[RedNaviMTLCommandQueue alloc] initWithDevice:nil];
@@ -3304,9 +3305,10 @@ static int shared_publish_failure_main(const char *dir) {
     }
 }
 
-static int texture_dependency_main(const char *dir) {
+static int texture_dependency_main(const char *dir, BOOL hardware) {
     @autoreleasepool {
-        if (!rn_test_swiftshader_dir(dir) || !rn_async_frames_enabled()) return 2;
+        if (!(hardware ? offscreen_test_radv_dir(dir) : rn_test_swiftshader_dir(dir))) return 2;
+        const BOOL direct = rn_env_flags()->gpuBlits;
         RedNaviMTLTexture *texture = [[RedNaviMTLTexture alloc] initWithDevice:nil descriptor:rn_test_texture_array_descriptor()];
         RedNaviMTLCommandQueue *producer = [[RedNaviMTLCommandQueue alloc] initWithDevice:nil];
         RedNaviMTLCommandQueue *consumer = [[RedNaviMTLCommandQueue alloc] initWithDevice:nil];
@@ -3315,13 +3317,14 @@ static int texture_dependency_main(const char *dir) {
             options:MTLResourceStorageModeShared];
         RedNaviMTLBuffer *download = [[RedNaviMTLBuffer alloc] initWithDevice:nil length:RNTestTextureDownloadBytes
             options:MTLResourceStorageModeShared];
-        int result = rn_test_texture_dependency((id)producer, (id)consumer, (id)event, (id)texture, (id)upload, (id)download,
+        // A synchronous commit waits on the calling thread, so it must commit the producer first.
+        int result = rn_test_texture_dependency((id)producer, (id)consumer, (id)event, (id)texture, (id)upload, (id)download, rn_async_frames_enabled(),
             ^BOOL(id<MTLCommandBuffer> command) {
                 RedNaviMTLCommandBuffer *cb = (id)command;
                 RNFrameResources *frame = rn_frame_resources(cb->records);
-                return frame && rn_gpu_dependency_frame(frame, cb);
+                return (frame && rn_gpu_dependency_frame(frame, cb)) == direct;
             });
-        if (result) return result;
+        if (result || !direct) return result;
         RNFrameResources *frame = [RNFrameResources new];
         if (!rn_reserve_texture(frame, texture, NO) || !rn_gpu_dependency_resources(frame) ||
             !rn_vk_image_ensure_staging(rn_vk_shared(), texture->img) || rn_gpu_dependency_resources(frame)) {
@@ -3344,9 +3347,9 @@ int main(int argc, char **argv, char **envp) {
         fprintf(stderr, "usage: %s --shared-publish-failure DIR\n", argv[0]);
         return 2;
     }
-    if (argc >= 2 && !strcmp(argv[1], "--texture-dependency")) {
-        if (argc == 3) return texture_dependency_main(argv[2]);
-        fprintf(stderr, "usage: %s --texture-dependency DIR\n", argv[0]);
+    if (argc >= 2 && (!strcmp(argv[1], "--texture-dependency") || !strcmp(argv[1], "--texture-dependency-radv"))) {
+        if (argc == 3) return texture_dependency_main(argv[2], !strcmp(argv[1], "--texture-dependency-radv"));
+        fprintf(stderr, "usage: %s %s DIR\n", argv[0], argv[1]);
         return 2;
     }
     if (argc == 3 && !strcmp(argv[1], "--read-library")) return read_library(argv[2]);

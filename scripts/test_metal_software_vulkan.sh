@@ -36,7 +36,16 @@ echo "== visibility"
 echo "== hazard-graph"
 RN_MTL_ASYNC_FRAMES=1 /usr/bin/perl -e 'alarm 30; exec @ARGV or die $!' ./build/metal_command_lifecycle_test --hazard-graph "$tmp/vk" || { echo "hazard-graph: FAILED ($?)"; status=1; }
 echo "== texture-dependency"
-RN_MTL_ASYNC_FRAMES=1 /usr/bin/perl -e 'alarm 30; exec @ARGV or die $!' ./build/metal_command_lifecycle_test --texture-dependency "$tmp/vk" || { echo "texture-dependency: FAILED ($?)"; status=1; }
+for route in async synchronous fallback; do
+  case "$route" in
+    async)       async_frames=1; gpu_blits=1 ;;
+    synchronous) async_frames=0; gpu_blits=1 ;;
+    fallback)    async_frames=0; gpu_blits=0 ;;
+  esac
+  echo "  route $route"
+  RN_MTL_ASYNC_FRAMES=$async_frames RN_MTL_GPU_BLITS=$gpu_blits /usr/bin/perl -e 'alarm 30; exec @ARGV or die $!' \
+    ./build/metal_command_lifecycle_test --texture-dependency "$tmp/vk" || { echo "texture-dependency ($route): FAILED ($?)"; status=1; }
+done
 echo "== shared-publish-failure"
 /usr/bin/perl -e 'alarm 30; exec @ARGV or die $!' ./build/metal_command_lifecycle_test --shared-publish-failure "$tmp/vk" || { echo "shared-publish-failure: FAILED ($?)"; status=1; }
 echo "== inline-execute"

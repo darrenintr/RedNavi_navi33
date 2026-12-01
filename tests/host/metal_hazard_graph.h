@@ -130,7 +130,7 @@ static MTLTextureDescriptor *rn_test_texture_array_descriptor(void) {
 
 static int rn_test_texture_dependency(id<MTLCommandQueue> producerQueue, id<MTLCommandQueue> consumerQueue,
     id<MTLEvent> event, id<MTLTexture> array, id<MTLBuffer> upload, id<MTLBuffer> download,
-    BOOL (^eligible)(id<MTLCommandBuffer>)) {
+    BOOL includeLateProducer, BOOL (^checkPlan)(id<MTLCommandBuffer>)) {
     enum { pitch = RNTestTexturePitch, slot = RNTestTextureSlot, blocks = RNTestTextureBlocks, guard = RNTestTextureGuard };
     if (!producerQueue || !consumerQueue || !event || !array || !upload.contents || !download.contents ||
         upload.length != blocks * slot || download.length != guard + blocks * slot + guard) return 1;
@@ -145,7 +145,7 @@ static int rn_test_texture_dependency(id<MTLCommandQueue> producerQueue, id<MTLC
     const MTLOrigin zero = MTLOriginMake(0, 0, 0);
     uint8_t *data = upload.contents;
     memset(data, 0x7b, upload.length);
-    for (unsigned waitFirst = 0; waitFirst < 2; waitFirst++) @autoreleasepool {
+    for (unsigned waitFirst = 0; waitFirst <= (unsigned)includeLateProducer; waitFirst++) @autoreleasepool {
         uint8_t expected[guard + blocks * slot + guard];
         memset(download.contents, 0xa5, download.length);
         memset(expected, 0xa5, sizeof(expected));
@@ -177,8 +177,8 @@ static int rn_test_texture_dependency(id<MTLCommandQueue> producerQueue, id<MTLC
                 toBuffer:download destinationOffset:guard + i * slot destinationBytesPerRow:pitch destinationBytesPerImage:slot];
         }
         [reader endEncoding];
-        if (eligible && (!eligible(producer) || !eligible(consumer))) {
-            fprintf(stderr, "texture-dependency: the planner refused directly encodable array and view copies\n");
+        if (checkPlan && (!checkPlan(producer) || !checkPlan(consumer))) {
+            fprintf(stderr, "texture-dependency: unexpected planner decision for array and view copies\n");
             return 1;
         }
         if (waitFirst) [consumer commit];
@@ -201,6 +201,7 @@ static int rn_test_texture_dependency(id<MTLCommandQueue> producerQueue, id<MTLC
             return 1;
         }
     }
-    puts("texture-dependency: both submission orders preserved array pixels, nested view offsets, row padding and buffer guards");
+    printf("texture-dependency: %s preserved array pixels, nested view offsets, row padding and buffer guards\n",
+        includeLateProducer ? "both submission orders" : "producer-first submission");
     return 0;
 }

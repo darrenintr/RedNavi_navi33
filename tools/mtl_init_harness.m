@@ -1817,7 +1817,7 @@ int main(int argc, char **argv) {
                 return rn_test_texture_dependency([device newCommandQueue], [device newCommandQueue], [device newEvent],
                     [device newTextureWithDescriptor:rn_test_texture_array_descriptor()],
                     [device newBufferWithLength:RNTestTextureUploadBytes options:MTLResourceStorageModeShared],
-                    [device newBufferWithLength:RNTestTextureDownloadBytes options:MTLResourceStorageModeShared], nil);
+                    [device newBufferWithLength:RNTestTextureDownloadBytes options:MTLResourceStorageModeShared], YES, nil);
             }
             if (argc == 4 && !strcmp(argv[2], "--shared-buffer-peer")) return sharedBufferHandoff(r, nil, path, @(argv[3]));
             if (getenv("RN_SHARED_BUFFER_HANDOFF_TEST")) return sharedBufferHandoff(r, @(argv[0]), path, nil);
