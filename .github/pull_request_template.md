@@ -4,8 +4,19 @@
 
 ## Evidence
 
-<!-- State the evidence level honestly (E0–E4, docs/architecture/CONFORMANCE.md):
-     what ran, on which lane, with what result. Say what is NOT verified. -->
+<!-- Use the highest evidence level and its corresponding lane. Add any other
+     test commands and their outcomes under Tests and Results. For E0, describe
+     the source review and why tests were not run. Use "None" for Gaps only
+     when all relevant behavior was verified.
+     For E3/E4, also add "- Bench: ..." with the machine/GPU and
+     "- Artifact SHA-256: ..." with the tested build digest. -->
+
+- Level:
+- Lane:
+- Revision:
+- Tests:
+- Results:
+- Gaps:
 
 ## Upstream intake
 

@@ -80,6 +80,14 @@ The host lane runs the scanner over the whole runtime tree and fails both unregi
 
 The policy is no whole-repository merges. An unpinned legacy intake is not silently accepted: it is a visible, owned exception with a remediation path, and the pin reconstruction is tracked in the ledger itself. The validator runs in the host lane (`host.py.rn_upstream_intake_test`) and as the `upstream-intake` pull-request CI job. The pull-request template requires every change that imports, copies, updates or repins upstream material to update the ledger in the same change. The validator cannot judge whether a stated rationale is honest; that remains architecture review.
 
+## Pull-request evidence review
+
+The `evidence-metadata` CI job checks the `## Evidence` section when a pull request is ready for review. Changes to the description rerun this job. Use the fields in the pull-request template to record the highest level demonstrated, its conformance lane, the tested Git revision, exact test commands, observed results and remaining gaps. Use `source-review` for E0 and explain why tests were not run. E3 and E4 also require the machine and GPU under `Bench` and the tested build digest under `Artifact SHA-256`.
+
+Run `python3 tools/rn_pr_evidence.py < pr-description.md` to check a description locally. The job checks metadata structure. Reviewers confirm that results support the change, record application smoke tests separately, and ask for corresponding hardware evidence when a PR claims hardware behavior.
+
+At each roadmap milestone or release review, read the open high-risk findings in the debt ledger and their linked workstreams. Confirm the owner, current evidence level and remaining acceptance work. Review process-identity exceptions and upstream pin gaps at the same review. Record ownership changes and completed gates in the corresponding ledger with a link to the evidence.
+
 ## Known gaps (owned by later workstreams)
 
 - SwiftShader is not a CI input; the software-Vulkan lane's CI integration is blocked on a redistributable CPU ICD and the private translator binary. Tracked here; the lane is fully specified and locally reproducible.
