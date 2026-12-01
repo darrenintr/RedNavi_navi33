@@ -55,6 +55,16 @@ int main(int argc, char **argv) {
         assert(rn_air_native_multisample(argv[2]));
         translate(argv[3], 0, plain, 1, 0);
         puts("AIR cache uses the loaded compiler's identity");
+    } else if (!strcmp(argv[1], "reject-layout")) {
+        const unsigned char input = 0;
+        rn_air_kernel_info info = {0};
+        uint32_t *spirv = NULL;
+        size_t bytes = 0;
+        char error[256] = "";
+        assert(rn_air_translate_stage(argv[2], RN_AIR_KERNEL, &input, 1, "cache_fixture",
+            &info, &spirv, &bytes, error, sizeof(error)) != 0);
+        assert(!spirv && !bytes && strstr(error, "64-slot AIR translator ABI"));
+        puts("AIR rejected a translator without a matching layout before translation");
     } else if (!strcmp(argv[1], "resources")) {
         translate(argv[2], 1, plain, 1, 0);
         translate(argv[2], 1, resource, 11, 1);

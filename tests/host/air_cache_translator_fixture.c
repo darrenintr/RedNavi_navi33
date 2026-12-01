@@ -10,6 +10,38 @@
 
 int rn_air_abi_version(void) { return 3; }
 
+#if RN_FIXTURE_MARKER != 4
+int rn_air_abi_layout_v1(rn_air_abi_layout *out, size_t bytes) {
+    if (bytes != sizeof(*out)) return 1;
+    *out = (rn_air_abi_layout){
+        .binding_count = RN_FIXTURE_MARKER == 3 ? 32 : 64,
+        .binding_bytes = sizeof(rn_air_binding),
+        .binding_kind_offset = offsetof(rn_air_binding, kind),
+        .binding_lod_offset = offsetof(rn_air_binding, lod_min),
+        .kernel_info_bytes = sizeof(rn_air_kernel_info),
+        .bindings_offset = offsetof(rn_air_kernel_info, bindings),
+        .local_size_offset = offsetof(rn_air_kernel_info, local_size),
+        .push_bytes_offset = offsetof(rn_air_kernel_info, dispatch_push_bytes),
+        .descriptor_set_offset = offsetof(rn_air_kernel_info, set),
+        .render_targets_offset = offsetof(rn_air_kernel_info, render_target_locations),
+        .vertex_index_offset = offsetof(rn_air_kernel_info, uses_vertex_index),
+        .constant_bytes = sizeof(rn_air_const),
+        .constant_data_offset = offsetof(rn_air_const, data),
+        .threadgroup_bytes = sizeof(rn_air_tg),
+        .resources_bytes = sizeof(rn_air_compute_resources),
+        .resource_mips_offset = offsetof(rn_air_compute_resources, mips),
+        .mip_bytes = sizeof(rn_air_storage_mips),
+        .render_state_bytes = sizeof(rn_air_render_state),
+        .render_rounding_offset = offsetof(rn_air_render_state, texture_write_rounding),
+        .attachment_bytes = sizeof(rn_air_attachment),
+        .inline_layout_bytes = sizeof(rn_air_inline_layout),
+        .inline_spans_offset = offsetof(rn_air_inline_layout, spans),
+        .inline_span_bytes = sizeof(rn_air_inline_span),
+    };
+    return 0;
+}
+#endif
+
 static int emit_fixture(int marker, rn_air_kernel_info *info, uint32_t **spirv, size_t *bytes) {
     uint32_t *words = malloc(2 * sizeof(*words));
     if (!words) return 1;

@@ -113,31 +113,65 @@ static const uint8_t *translator_uuid(void *translate) {
     return NULL;
 }
 
-// The native translator (rn-air2spirv on metal2vulkan 0.2.0) exports rn_air_abi_version and reads the AIR bitcode
-// itself, so it is recognised by that symbol whatever its Mach-O UUID is. The older upstream build has a 64-slot
-// result but exports the same symbols as older builds and no version symbol; its UUID survives code signing, so an
-// old bundle or a directory override fails before any call.
-static int translator_matches_abi(void *lib, void *translate) {
-    g_native_translator = 0;
-    g_native_abi_version = 0;
-    typedef int (*abi_fn)(void);
-    abi_fn abi = (abi_fn)dlsym(lib, "rn_air_abi_version");
-    if (abi) {
-        const int v = abi();
-        if (v == 2 || v == 3) {
-            g_native_translator = 1;
-            g_native_abi_version = v;
-            return 1;
-        }
-    }
-    static const uint8_t uuids[][16] = {
-        {0xe0, 0x68, 0xf0, 0xce, 0x3e, 0x5e, 0x36, 0x93, 0xa6, 0x59, 0x07, 0x97, 0xbc, 0x1a, 0x64, 0xef},
-        {0xec, 0xd8, 0x22, 0xda, 0x40, 0x2c, 0x3c, 0x8c, 0x9a, 0x51, 0x35, 0x6f, 0x49, 0x74, 0x68, 0xea},
+// Existing paired builds predate the layout export. Their UUIDs identify the
+// inspected Mach-O slices across ad-hoc signing.
+static int paired_translator_abi(const uint8_t *uuid, int version) {
+    static const struct { int version; uint8_t uuid[16]; } paired[] = {
+        {0, {0xe0, 0x68, 0xf0, 0xce, 0x3e, 0x5e, 0x36, 0x93, 0xa6, 0x59, 0x07, 0x97, 0xbc, 0x1a, 0x64, 0xef}},
+        {0, {0xec, 0xd8, 0x22, 0xda, 0x40, 0x2c, 0x3c, 0x8c, 0x9a, 0x51, 0x35, 0x6f, 0x49, 0x74, 0x68, 0xea}},
+        {2, {0x6c, 0x79, 0xf4, 0xc0, 0xdd, 0xe8, 0x3d, 0x44, 0x9f, 0x9c, 0xf9, 0x95, 0xf7, 0xc1, 0x6a, 0xe8}},
+        {3, {0x2b, 0x53, 0x65, 0x05, 0x60, 0xa4, 0x3a, 0x6e, 0xb1, 0x49, 0x15, 0x57, 0xbd, 0xe8, 0x50, 0xbc}},
+        {3, {0xcb, 0x1a, 0x55, 0xf8, 0xcf, 0x6f, 0x34, 0xb6, 0x85, 0xc3, 0x26, 0xb5, 0xf4, 0x8a, 0x95, 0xfe}},
+        {3, {0x76, 0xa8, 0x08, 0xb8, 0x5a, 0x4e, 0x3b, 0x51, 0xa0, 0x06, 0xd7, 0x26, 0x83, 0xf9, 0x48, 0x5f}},
+        {3, {0x74, 0xb4, 0xc6, 0x54, 0x5f, 0x59, 0x30, 0x23, 0x8c, 0xb2, 0x22, 0x67, 0x4e, 0xad, 0x9f, 0x6c}},
     };
-    const uint8_t *uuid = translator_uuid(translate);
-    if (uuid) for (size_t u = 0; u < sizeof(uuids) / sizeof(uuids[0]); u++)
-        if (memcmp(uuid, uuids[u], sizeof(uuids[u])) == 0) return 1;
+    if (!uuid) return 0;
+    for (size_t i = 0; i < sizeof(paired) / sizeof(paired[0]); i++)
+        if (version == paired[i].version && memcmp(uuid, paired[i].uuid, 16) == 0) return 1;
     return 0;
+}
+
+static int translator_matches_abi(void *lib, void *translate) {
+    typedef int (*abi_fn)(void);
+    typedef int (*layout_fn)(rn_air_abi_layout *, size_t);
+    abi_fn abi = (abi_fn)dlsym(lib, "rn_air_abi_version");
+    const int version = abi ? abi() : 0;
+    if (abi && version != 2 && version != 3) return 0;
+    layout_fn layout = (layout_fn)dlsym(lib, "rn_air_abi_layout_v1");
+    if (layout && abi) {
+        rn_air_abi_layout actual = {0};
+        const rn_air_abi_layout expected = {
+        .binding_count = RN_AIR_MAX_BINDINGS,
+        .binding_bytes = sizeof(rn_air_binding),
+        .binding_kind_offset = offsetof(rn_air_binding, kind),
+        .binding_lod_offset = offsetof(rn_air_binding, lod_min),
+        .kernel_info_bytes = version == 2 ? offsetof(rn_air_kernel_info, required_subgroup_size) : sizeof(rn_air_kernel_info),
+        .bindings_offset = offsetof(rn_air_kernel_info, bindings),
+        .local_size_offset = offsetof(rn_air_kernel_info, local_size),
+        .push_bytes_offset = offsetof(rn_air_kernel_info, dispatch_push_bytes),
+        .descriptor_set_offset = offsetof(rn_air_kernel_info, set),
+        .render_targets_offset = offsetof(rn_air_kernel_info, render_target_locations),
+        .vertex_index_offset = offsetof(rn_air_kernel_info, uses_vertex_index),
+        .constant_bytes = sizeof(rn_air_const),
+        .constant_data_offset = offsetof(rn_air_const, data),
+        .threadgroup_bytes = sizeof(rn_air_tg),
+        .resources_bytes = sizeof(rn_air_compute_resources),
+        .resource_mips_offset = offsetof(rn_air_compute_resources, mips),
+        .mip_bytes = sizeof(rn_air_storage_mips),
+        .render_state_bytes = sizeof(rn_air_render_state),
+        .render_rounding_offset = offsetof(rn_air_render_state, texture_write_rounding),
+        .attachment_bytes = sizeof(rn_air_attachment),
+        .inline_layout_bytes = sizeof(rn_air_inline_layout),
+        .inline_spans_offset = offsetof(rn_air_inline_layout, spans),
+        .inline_span_bytes = sizeof(rn_air_inline_span),
+        };
+        if (layout(&actual, sizeof(actual)) || memcmp(&actual, &expected, sizeof(actual))) return 0;
+    } else if (!paired_translator_abi(translator_uuid(translate), version)) {
+        return 0;
+    }
+    g_native_translator = abi != NULL;
+    g_native_abi_version = version;
+    return 1;
 }
 
 // Hands the registered device to the translator: through the versioned setter when it has one (the accepted flags are what it reports), else through the old one with no features.
@@ -158,7 +192,10 @@ static int load_translator(const char *dir, char *err, size_t errlen) {
     if (!dir) { snprintf(err, errlen, "no AIR translator directory"); return 1; }
     const int cache_only = cache_only_process();
     char path[1024];
-    snprintf(path, sizeof(path), "%s/librn_air2spirv.dylib", dir);
+    if (snprintf(path, sizeof(path), "%s/librn_air2spirv.dylib", dir) >= (int)sizeof(path)) {
+        snprintf(err, errlen, "AIR translator path is too long");
+        return 1;
+    }
     // The upstream translator ran llvm-dis and spirv-val from DIR; it finds their libraries (libLLVM, libSPIRV-Tools) there only through the library path, which a child
     // process takes from the environment (inside a process that did not start with it, such as WindowServer, it is only for the children). The native translator runs no
     // external tool, so for it this is only a place optional validation tools may live.
@@ -168,7 +205,7 @@ static int load_translator(const char *dir, char *err, size_t errlen) {
         snprintf(lp, sizeof(lp), "%s%s%s", dir, old && *old ? ":" : "", old && *old ? old : "");
         setenv("DYLD_LIBRARY_PATH", lp, 1);
     }
-    void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);
     if (!lib) { snprintf(err, errlen, "no AIR translator: %s", dlerror()); return 1; }
     void *translate = dlsym(lib, "rn_air_translate_stage");
     free_fn release = (free_fn)dlsym(lib, "rn_air_free");

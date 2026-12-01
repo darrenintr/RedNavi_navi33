@@ -137,6 +137,20 @@ typedef struct {
     uint32_t max_call_stack_depth;
     uint32_t texture_write_rounding;
 } rn_air_render_state;
+// A new native translator exports rn_air_abi_layout_v1 and fills this descriptor
+// using its own compiled types. It returns zero only if bytes matches the
+// descriptor size. For ABI v2, kernel_info_bytes ends before subgroup fields.
+typedef struct {
+    uint32_t binding_count, binding_bytes, binding_kind_offset, binding_lod_offset;
+    uint32_t kernel_info_bytes, bindings_offset, local_size_offset, push_bytes_offset;
+    uint32_t descriptor_set_offset, render_targets_offset, vertex_index_offset;
+    uint32_t constant_bytes, constant_data_offset, threadgroup_bytes;
+    uint32_t resources_bytes, resource_mips_offset, mip_bytes;
+    uint32_t render_state_bytes, render_rounding_offset, attachment_bytes;
+    uint32_t inline_layout_bytes, inline_spans_offset, inline_span_bytes;
+} rn_air_abi_layout;
+int rn_air_abi_layout_v1(rn_air_abi_layout *out, size_t bytes);
+
 // rn_air_translate_stage_tg for a vertex or fragment function of a render pipeline: `rs` states the pipeline's color attachments, depth/stencil presence, alpha
 // to coverage, sample count and call depth, which the fragment's lowering (colour writes, framebuffer fetch, multisampled forms) is decided by. A NULL `rs` is
 // rn_air_translate_stage_tg. A translator library without rn_air_translate_stage_rp fails here when rs is not NULL.
