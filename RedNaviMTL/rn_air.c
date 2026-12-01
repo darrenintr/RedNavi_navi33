@@ -197,14 +197,26 @@ static int load_translator(const char *dir, char *err, size_t errlen) {
         snprintf(err, errlen, "AIR translator path is too long");
         return 1;
     }
-    // The upstream translator ran llvm-dis and spirv-val from DIR; it finds their libraries (libLLVM, libSPIRV-Tools) there only through the library path, which a child
-    // process takes from the environment (inside a process that did not start with it, such as WindowServer, it is only for the children). The native translator runs no
-    // external tool, so for it this is only a place optional validation tools may live.
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        snprintf(err, errlen, "no AIR translator at %s", path);
+        return 1;
+    }
+    // Only the legacy translator bundles libLLVM.dylib / llvm-dis / spirv-val and needs
+    // DYLD_LIBRARY_PATH for them; the native Rust translator runs no external tool and
+    // must not pollute child processes' DYLD_LIBRARY_PATH.
     if (!cache_only) {
-        const char *old = getenv("DYLD_LIBRARY_PATH");
-        char lp[2048];
-        snprintf(lp, sizeof(lp), "%s%s%s", dir, old && *old ? ":" : "", old && *old ? old : "");
-        setenv("DYLD_LIBRARY_PATH", lp, 1);
+        char legacy_probe[1024];
+        struct stat lst;
+        if ((snprintf(legacy_probe, sizeof(legacy_probe), "%s/libLLVM.dylib", dir) < (int)sizeof(legacy_probe) &&
+             stat(legacy_probe, &lst) == 0) ||
+            (snprintf(legacy_probe, sizeof(legacy_probe), "%s/llvm-dis", dir) < (int)sizeof(legacy_probe) &&
+             stat(legacy_probe, &lst) == 0)) {
+            const char *old = getenv("DYLD_LIBRARY_PATH");
+            char lp[2048];
+            snprintf(lp, sizeof(lp), "%s%s%s", dir, old && *old ? ":" : "", old && *old ? old : "");
+            setenv("DYLD_LIBRARY_PATH", lp, 1);
+        }
     }
     void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);
     if (!lib) { snprintf(err, errlen, "no AIR translator: %s", dlerror()); return 1; }

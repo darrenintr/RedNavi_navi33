@@ -17,12 +17,13 @@ void rn_log(const char *format, ...) { (void)format; }
 @public
     dispatch_semaphore_t runnable, finish;
     BOOL reject;
+    BOOL allowFrame;
 }
 @end
 
 @implementation RNHostCommand
 - (BOOL)commitBodyWithFrame:(RNFrameResources *)frame {
-    assert(!frame && self->st == MTLCommandBufferStatusCommitted);
+    assert((allowFrame || !frame) && self->st == MTLCommandBufferStatusCommitted);
     if (runnable) dispatch_semaphore_wait(runnable, DISPATCH_TIME_FOREVER);
     if (reject) [self fail:@"mock rejected the submission"];
     else {
@@ -97,6 +98,37 @@ static void test_submitted(void) {
     dispatch_semaphore_signal(command->finish);
     [command waitUntilCompleted];
     assert(command.status == MTLCommandBufferStatusCompleted);
+
+    // ADA-007: command buffer with an external IOSurface write handoff must wait
+    // until Completed on commitAndWaitUntilSubmitted regardless of executable name.
+    IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+        (id)kIOSurfaceWidth: @4, (id)kIOSurfaceHeight: @4,
+        (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfacePixelFormat: @(0x42475241)
+    });
+    assert(surf != NULL);
+    RedNaviMTLTexture *surfTex = [RedNaviMTLTexture new];
+    surfTex->surf = surf;
+    RNRenderPass *rp = [RNRenderPass new];
+    rp->nt = 1;
+    rp->tex[0] = surfTex;
+    rp->store[0] = YES;
+    RNHostCommand *handoff = [[RNHostCommand alloc] initWithQueue:nil device:nil executionQueue:worker handlers:worker];
+    handoff->allowFrame = YES;
+    [handoff->records addObject:rp];
+    assert([handoff hasExternalHandoff]);
+    handoff->finish = dispatch_semaphore_create(0);
+    dispatch_semaphore_t handoffDone = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        [handoff commitAndWaitUntilSubmitted];
+        dispatch_semaphore_signal(handoffDone);
+    });
+    // Must stay blocked while GPU execution has not finished (past Scheduled).
+    assert(dispatch_semaphore_wait(handoffDone, dispatch_time(DISPATCH_TIME_NOW, 80 * NSEC_PER_MSEC)) != 0);
+    dispatch_semaphore_signal(handoff->finish);
+    assert(!dispatch_semaphore_wait(handoffDone, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
+    assert(handoff.status == MTLCommandBufferStatusCompleted);
+    CFRelease(surf);
+    surfTex->surf = NULL;
 }
 
 static void test_reservation(void) {
@@ -656,6 +688,122 @@ static void test_aggregate_selector_refusal(void) {
     assert(!class_getInstanceMethod([RNHostSelectorProbe class], selector));
     assert(!rn_resolve_default([RNHostSelectorProbe class], @selector(resolveInstanceMethod:), selector));
     assert(!class_getInstanceMethod([RNHostSelectorProbe class], selector));
+    // ADA-026: device resolver must also refuse aggregate returns (MTLSize) and originalObject.
+    assert(!rn_resolve_device_selector([RNHostSelectorProbe class], @selector(maxThreadsPerThreadgroup), NO));
+    assert(!rn_resolve_device_selector([RNHostSelectorProbe class], sel_registerName("originalObject"), NO));
+    assert(!class_getInstanceMethod([RNHostSelectorProbe class], @selector(maxThreadsPerThreadgroup)));
+    // Audited scalar selector resolves cleanly.
+    const SEL prot = sel_registerName("protectionOptions");
+    assert(rn_resolve_device_selector([RNHostSelectorProbe class], prot, NO));
+    assert(class_getInstanceMethod([RNHostSelectorProbe class], prot) != NULL);
+}
+
+@interface RNHostFakeGLFunction : NSObject {
+@public
+    NSUInteger type_;
+    NSData *data_;
+}
+- (NSUInteger)bitcodeType;
+- (id)bitcodeData;
+@end
+@implementation RNHostFakeGLFunction
+- (NSUInteger)bitcodeType { return type_; }
+- (id)bitcodeData { return data_; }
+@end
+
+static void test_display_role_and_quarantine_ledger(void) {
+    // ADA-005/006: when RN_CAP_DISPLAY_ROLE_ENFORCED is set, kernel role wins over process name.
+    assert(rn_display_role_granted(RN_CAP_DISPLAY_ROLE_ENFORCED | RN_CAP_DISPLAY_ROLE, NO));
+    assert(rn_display_role_granted(RN_CAP_DISPLAY_ROLE_ENFORCED | RN_CAP_DISPLAY_ROLE, YES));
+    assert(!rn_display_role_granted(RN_CAP_DISPLAY_ROLE_ENFORCED, YES));
+    assert(!rn_display_role_granted(RN_CAP_DISPLAY_ROLE_ENFORCED, NO));
+    // Legacy v15 kernel without ENFORCED falls back to legacy flag.
+    assert(rn_display_role_granted(0u, YES));
+    assert(!rn_display_role_granted(0u, NO));
+
+    // ADA-030: tracked, deduplicated, bounded quarantine ledger and DMA-safe reclamation.
+    rn_quarantine_reclaim_if_safe(NULL);
+    NSObject *cmd = [NSObject new];
+    NSObject *tex = [NSObject new];
+    assert(rn_quarantine_retain_object(cmd, NO, 0));
+    assert(rn_quarantine_retain_object(cmd, NO, 0)); // deduplicated
+    assert(rn_quarantine_retain_object(tex, YES, 4096));
+    RNQuarantineStats st = rn_quarantine_snapshot();
+    assert(st.retainedCommands == 1 && st.retainedTextures == 1 && st.retainedBytes == 4096);
+
+    // Must not reclaim while hardware device is still quarantined.
+    assert(rn_quarantine_reclaim_when(NO) == 0);
+    st = rn_quarantine_snapshot();
+    assert(st.retainedCommands == 1 && st.retainedTextures == 1);
+
+    // Hard cap bounds unbounded retention under repeated concurrent races.
+    NSMutableArray *burst = [NSMutableArray array];
+    for (size_t i = 0; i < kRNQuarantineMaxObjects + 10; i++) {
+        NSObject *o = [NSObject new];
+        [burst addObject:o];
+        rn_quarantine_retain_object(o, NO, 0);
+    }
+    st = rn_quarantine_snapshot();
+    assert(st.retainedCommands + st.retainedTextures == kRNQuarantineMaxObjects);
+    assert(st.droppedOverCap > 0);
+
+    // Once device quarantine clears, all retained objects are reclaimed cleanly.
+    assert(rn_quarantine_reclaim_when(YES) == kRNQuarantineMaxObjects);
+    st = rn_quarantine_snapshot();
+    assert(st.retainedCommands == 0 && st.retainedTextures == 0 && st.retainedBytes == 0);
+}
+
+static void test_blit_overlap_and_alignment(void) {
+    // ADA-042: verify overlapping 2D/3D self-blit (downward & upward Y/Z) and validation bounds.
+    uint8_t pixels[4 * 4 * 4];
+    for (unsigned y = 0; y < 4; y++)
+        for (unsigned x = 0; x < 4; x++) {
+            uint8_t *p = pixels + (y * 4 + x) * 4;
+            p[0] = (uint8_t)(y * 16 + x); p[1] = (uint8_t)y; p[2] = (uint8_t)x; p[3] = 0xff;
+        }
+    // Overlapping downward Y shift: rows [0..2] -> [1..3].
+    rn_copy_texture_blocks(pixels, pixels, 0, 0, 0, 4, 4, 0, 1, 0, 4, 4, 4, 3, 1, 4);
+    for (unsigned y = 1; y <= 3; y++)
+        for (unsigned x = 0; x < 4; x++)
+            assert(pixels[(y * 4 + x) * 4] == (uint8_t)((y - 1) * 16 + x));
+    // Overlapping upward Y shift: rows [2..3] -> [0..1].
+    rn_copy_texture_blocks(pixels, pixels, 0, 2, 0, 4, 4, 0, 0, 0, 4, 4, 4, 2, 1, 4);
+    assert(pixels[0] == (uint8_t)(1 * 16 + 0));
+    assert(pixels[(1 * 4) * 4] == (uint8_t)(2 * 16 + 0));
+
+    // Overlapping 3D Z shift: slices [0..1] -> [1..2].
+    uint8_t vol[3 * 2 * 2 * 4];
+    for (unsigned z = 0; z < 3; z++) memset(vol + z * 16, (int)(0x10 + z), 16);
+    rn_copy_texture_blocks(vol, vol, 0, 0, 0, 2, 2, 0, 0, 1, 2, 2, 2, 2, 2, 4);
+    assert(vol[0] == 0x10 && vol[16] == 0x10 && vol[32] == 0x11);
+
+    // Region bounds and block-alignment validation (pure host, no ICD open).
+    assert(!rn_texture_region_fits(MTLOriginMake(2, 0, 0), MTLSizeMake(4, 1, 1), MTLSizeMake(4, 4, 1)));
+    assert(rn_texture_region_fits(MTLOriginMake(0, 0, 0), MTLSizeMake(4, 4, 1), MTLSizeMake(4, 4, 1)));
+    assert(!rn_texture_region_fits(MTLOriginMake(0, 0, 0), MTLSizeMake(1, 1, 2), MTLSizeMake(4, 4, 1)));
+    assert(rn_texture_region_fits(MTLOriginMake(0, 0, 1), MTLSizeMake(2, 2, 2), MTLSizeMake(4, 4, 3)));
+}
+
+static void test_default_library_and_gl_carrier_errors(void) {
+    // ADA-046: missing, unreadable, and invalid metallib files return nil with NSError.
+    NSError *err = nil;
+    assert([[RedNaviMTLLibrary alloc] initWithDevice:nil data:[NSData data] error:&err] == nil && err != nil);
+    err = nil;
+    const char bogus[] = "NOT_MTLB_DATA";
+    assert([[RedNaviMTLLibrary alloc] initWithDevice:nil data:[NSData dataWithBytes:bogus length:sizeof(bogus)] error:&err] == nil && err != nil);
+
+    // ADA-047: rn_gl_function rejects non-GL bitcodeType and malformed/empty requests cleanly.
+    NSString *why = nil;
+    RNHostFakeGLFunction *wrongType = [RNHostFakeGLFunction new];
+    wrongType->type_ = 0;
+    wrongType->data_ = [NSData dataWithBytes:"12345678" length:8];
+    assert(rn_gl_function(wrongType, nil, &why) == nil && why != nil);
+
+    why = nil;
+    RNHostFakeGLFunction *shortReq = [RNHostFakeGLFunction new];
+    shortReq->type_ = 1;
+    shortReq->data_ = [NSData dataWithBytes:"12" length:2];
+    assert(rn_gl_function(shortReq, nil, &why) == nil && why != nil);
 }
 
 static unsigned g_stub_opener_calls = 0;
@@ -3745,6 +3893,8 @@ int main(int argc, char **argv, char **envp) {
     if (argc == 4 && !strcmp(argv[1], "--air-fetch")) return air_fetch_main(argv[2], argv[3]);
     if (argc == 3 && !strcmp(argv[1], "--ordered-fetch-unavailable")) return ordered_fetch_unavailable_main(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--inline-air-unavailable")) return inline_air_main(argv[2], NO);
+    // Pure host mode must not accidentally load a system-installed Vulkan ICD.
+    setenv("RN_VK_DIR", "/nonexistent/rednavi/host-no-icd", 0);
     alarm(15);
     @autoreleasepool {
         assert(rn_async_frames_enabled());
@@ -3761,6 +3911,9 @@ int main(int argc, char **argv, char **envp) {
         test_dawn_events_and_async_compile();
         test_gate_policy();
         test_aggregate_selector_refusal();
+        test_display_role_and_quarantine_ledger();
+        test_blit_overlap_and_alignment();
+        test_default_library_and_gl_carrier_errors();
         test_vt_bridge_lazy_policy();
         test_iosurface_alive_probe();
         test_pso_cache_keys_and_lru();

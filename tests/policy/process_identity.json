@@ -114,21 +114,22 @@
     {
       "id": "PI-010",
       "path": "RedNaviMTL/compute.m",
-      "pattern": "if \\(strcmp\\(getprogname\\(\\), \\\"WindowServer\\\"\\) != 0 \\|\\|",
+      "pattern": "const BOOL legacyWs = strcmp\\(getprogname\\(\\), \\\"WindowServer\\\"\\) == 0",
       "processes": [
         "WindowServer"
       ],
       "decision": "temporary-exception",
       "classification": "display-authorization",
-      "correctness_impact": true,
+      "correctness_impact": false,
       "owner": "ADA-10 presentation owner",
-      "rationale": "Direct scanout is a privileged display role currently hinted by WindowServer plus an explicit marker; the kernel still decides whether the lease capability exists.",
+      "rationale": "Fallback for legacy v15 kernels that do not advertise RN_CAP_DISPLAY_ROLE_ENFORCED; kernels with display-role enforcement decide exclusively via RN_CAP_DISPLAY_ROLE.",
       "tests": [
+        "metalhost.command-lifecycle",
         "hw.integration.desktop-preflight"
       ],
-      "evidence": "E3; RX 7600 desktop preflight covers the direct-scanout path when enabled",
+      "evidence": "E1/E3; metalhost.command-lifecycle tests kernel-enforced display role precedence over legacy fallback",
       "match_expected": true,
-      "removal_criterion": "Require a kernel-issued role or lease independent of executable identity and test duplicate, stale and unauthorized clients."
+      "removal_criterion": "Remove once all supported RX 7600 boots run a kernel advertising RN_CAP_DISPLAY_ROLE_ENFORCED."
     },
     {
       "id": "PI-011",
@@ -139,36 +140,16 @@
       ],
       "decision": "temporary-exception",
       "classification": "sync-policy",
-      "correctness_impact": true,
+      "correctness_impact": false,
       "owner": "ADA-06 synchronization owner",
-      "rationale": "WindowServer defaults to synchronous frames because SkyLight can hand composed IOSurfaces to CoreDisplay immediately after commit; other clients default to asynchronous retirement.",
+      "rationale": "Fallback when RN_CAP_DISPLAY_ROLE_ENFORCED is absent; on role-enforcing kernels synchronous frame default follows kernel display-role authority.",
       "tests": [
         "metalhost.command-lifecycle",
         "hw.integration.desktop-preflight"
       ],
-      "evidence": "E3; RX 7600 desktop testing covers the synchronous compositor path",
+      "evidence": "E1/E3; metalhost.command-lifecycle verifies display-role selection and RX 7600 desktop testing covers the synchronous compositor path",
       "match_expected": true,
-      "removal_criterion": "Replace with an explicit producer/consumer visibility contract proven identical under synchronous and asynchronous submission."
-    },
-    {
-      "id": "PI-012",
-      "path": "RedNaviMTL/compute.m",
-      "pattern": "!executionQueue \\|\\| !strcmp\\(getprogname\\(\\), \\\"WindowServer\\\"\\)",
-      "processes": [
-        "WindowServer"
-      ],
-      "decision": "temporary-exception",
-      "classification": "sync-policy",
-      "correctness_impact": true,
-      "owner": "ADA-06 synchronization owner",
-      "rationale": "The SkyLight commit-and-submitted SPI waits for completion in WindowServer because the display consumer may use the surface immediately.",
-      "tests": [
-        "metalhost.command-lifecycle",
-        "hw.integration.desktop-preflight"
-      ],
-      "evidence": "E3; RX 7600 desktop testing covers the compositor handoff",
-      "match_expected": true,
-      "removal_criterion": "Encode the consumer dependency explicitly and prove no premature visibility in stress and cancellation tests."
+      "removal_criterion": "Remove once all supported RX 7600 boots run a kernel advertising RN_CAP_DISPLAY_ROLE_ENFORCED and async display handoff is proven."
     },
     {
       "id": "PI-013",

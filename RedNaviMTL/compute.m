@@ -1921,19 +1921,47 @@ static void rn_finish_uploads(rn_vk *vk, NSArray<NSValue *> *temps, BOOL complet
     }
 }
 
+static BOOL rn_display_role_granted(uint32_t kernelCaps, BOOL isLegacyWindowServer) {
+    if (kernelCaps & RN_CAP_DISPLAY_ROLE_ENFORCED)
+        return (kernelCaps & RN_CAP_DISPLAY_ROLE) != 0;
+    return isLegacyWindowServer;
+}
+
+static uint32_t rn_query_control_caps(io_connect_t connection, BOOL *okOut) {
+    if (okOut) *okOut = NO;
+    if (!connection) return 0u;
+    struct rn_uc_caps caps = {0};
+    size_t outSize = sizeof(caps);
+    const kern_return_t rc = IOConnectCallStructMethod(connection, RN_UC_CAPS, NULL, 0, &caps, &outSize);
+    if (rc != kIOReturnSuccess || outSize != sizeof(caps)) return 0u;
+    if (okOut) *okOut = YES;
+    return caps.caps;
+}
+
 static io_connect_t rn_direct_scanout_connection(void) {
     static io_connect_t connection;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         struct stat mode;
-        if (strcmp(getprogname(), "WindowServer") != 0 ||
-            stat("/Users/Shared/rednavi-dcn-direct", &mode) != 0) return;
+        if (stat("/Users/Shared/rednavi-dcn-direct", &mode) != 0) return;
         io_service_t probe = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RedNaviProbe"));
         if (!probe) return;
         CFTypeRef capable = IORegistryEntryCreateCFProperty(probe, CFSTR("rednavi-dcn-direct-capable"), kCFAllocatorDefault, 0);
         if (capable == kCFBooleanTrue) {
-            const kern_return_t rc = IOServiceOpen(probe, mach_task_self(), RN_UC_TYPE_CONTROL, &connection);
-            if (rc != kIOReturnSuccess) rn_log("DCN scanout lease connection failed (0x%x)", rc);
+            io_connect_t cand = 0;
+            const kern_return_t rc = IOServiceOpen(probe, mach_task_self(), RN_UC_TYPE_CONTROL, &cand);
+            if (rc == kIOReturnSuccess && cand) {
+                BOOL capsOk = NO;
+                const uint32_t kcaps = rn_query_control_caps(cand, &capsOk);
+                const BOOL legacyWs = strcmp(getprogname(), "WindowServer") == 0;
+                if (capsOk && rn_display_role_granted(kcaps, legacyWs)) {
+                    connection = cand;
+                } else {
+                    IOServiceClose(cand);
+                }
+            } else {
+                rn_log("DCN scanout lease connection failed (0x%x)", rc);
+            }
         }
         if (capable) CFRelease(capable);
         IOObjectRelease(probe);
@@ -2787,7 +2815,7 @@ static uintptr_t rn_stub_int(id self, SEL _cmd) { return 0; }
 static float rn_stub_float(id self, SEL _cmd) { return 0; }
 static double rn_stub_double(id self, SEL _cmd) { return 0; }
 static const char *rn_selector_types(SEL sel) {
-    static const char *const protos[] = {"MTLTexture", "MTLTextureSPI", "MTLResource", "MTLResourceSPI", "MTLBuffer", "MTLBufferSPI", "MTLCommandQueue", "MTLCommandQueueSPI", "MTLCommandBuffer",
+    static const char *const protos[] = {"MTLDevice", "MTLDeviceSPI", "MTLTexture", "MTLTextureSPI", "MTLResource", "MTLResourceSPI", "MTLBuffer", "MTLBufferSPI", "MTLCommandQueue", "MTLCommandQueueSPI", "MTLCommandBuffer",
         "MTLCommandBufferSPI", "MTLCommandEncoder", "MTLRenderCommandEncoder", "MTLRenderCommandEncoderSPI", "MTLComputeCommandEncoder", "MTLBlitCommandEncoder", "MTLLibrary", "MTLFunction",
         "MTLRenderPipelineState", "MTLComputePipelineState", "MTLSamplerState", "MTLDepthStencilState", "MTLSharedEvent", "MTLEvent", "MTLDrawable", "MTLHeap", "MTLHeapSPI"};
     for (unsigned i = 0; i < sizeof(protos) / sizeof(protos[0]); i++) {
@@ -2818,29 +2846,34 @@ static const char *const rn_audited_stubs[] = {
     "protectionOptions", "setProtectionOptions:", "setOverrideTriple:",
     "setSubmissionQueue:", "setGPUPriority:", "setCompletionQueue:", "setResponsibleProcess:",
 };
-static BOOL rn_resolve_default(id self, SEL _cmd, SEL sel) {
+static BOOL rn_resolve_default_for(Class target, SEL sel, BOOL isClassMethod) {
     // -originalObject belongs to Metal's tool and capture wrappers (as for the device in plugin.m): AppleMetalOpenGLRenderer asks respondsToSelector: and then talks to the answer, so
-    // a stub answering nil sent its texture bindings to nil.
     // a stub answering nil sent its texture bindings to nil (2026-11-21). Not answering it makes the caller use the object itself.
     if (sel == sel_registerName("originalObject")) return NO;
-    const char *types = rn_selector_types(sel);
+    const char *types = isClassMethod ? NULL : rn_selector_types(sel);
     const char *r = types ? types : "Q16@0:8";
     while (*r == 'r' || *r == 'n' || *r == 'N' || *r == 'o' || *r == 'O' || *r == 'R' || *r == 'V') r++;
     // An aggregate or vector can require a distinct return convention.
     if (types && (!*r || !strchr("vcCsSiIlLqQB@#:^*fd", *r))) {
         rn_log("rn_stub class=%s selector=%s audited=0: unsupported return encoding %s",
-            class_getName((Class)self), sel_getName(sel), r);
+            class_getName(target), sel_getName(sel), r);
         return NO;
     }
     IMP imp = (r[0] == 'f') ? (IMP)rn_stub_float : (r[0] == 'd') ? (IMP)rn_stub_double : (IMP)rn_stub_int;
-    class_addMethod((Class)self, sel, imp, types ? types : "Q16@0:8");
+    class_addMethod(isClassMethod ? object_getClass(target) : target, sel, imp, types ? types : "Q16@0:8");
     const char *nm = sel_getName(sel);
     int audited = 0;
     for (unsigned i = 0; i < sizeof(rn_audited_stubs) / sizeof(rn_audited_stubs[0]); i++)
         if (!strcmp(nm, rn_audited_stubs[i])) { audited = 1; break; }
     rn_log("rn_stub class=%s selector=%s audited=%d: no implementation, answering zero%s",
-        class_getName((Class)self), nm, audited, types ? "" : " (no protocol declares it)");
+        class_getName(target), nm, audited, types ? "" : " (no protocol declares it)");
     return YES;
+}
+BOOL rn_resolve_device_selector(Class cls, SEL sel, BOOL isClassMethod) {
+    return rn_resolve_default_for(cls, sel, isClassMethod);
+}
+static BOOL rn_resolve_default(id self, SEL _cmd, SEL sel) {
+    return rn_resolve_default_for((Class)self, sel, NO);
 }
 static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c), @selector(resolveInstanceMethod:), (IMP)rn_resolve_default, "c@::"); }
 
@@ -3971,6 +4004,24 @@ static NSString *rn_sync_gpu_blit(rn_vk *vk, RNBlit *b) {
     return rn_vk_render_batch_finish(batch) ? @"blit: the copy did not complete" : nil;
 }
 
+static void rn_copy_texture_blocks(uint8_t *dp, const uint8_t *sp,
+                                   NSUInteger sox, NSUInteger soy, NSUInteger soz, NSUInteger sew, NSUInteger seh,
+                                   NSUInteger dox, NSUInteger doy, NSUInteger doz, NSUInteger dew, NSUInteger deh,
+                                   NSUInteger bw, NSUInteger bh, NSUInteger depth, NSUInteger texel) {
+    const BOOL sameSubresource = (sp == dp);
+    const BOOL reverseZ = sameSubresource && doz > soz;
+    const BOOL reverseY = sameSubresource && doz == soz && doy > soy;
+    for (NSUInteger zi = 0; zi < depth; zi++) {
+        const NSUInteger z = reverseZ ? (depth - 1 - zi) : zi;
+        for (NSUInteger yi = 0; yi < bh; yi++) {
+            const NSUInteger y = reverseY ? (bh - 1 - yi) : yi;
+            const NSUInteger srcIndex = (((soz + z) * seh + soy + y) * sew + sox) * texel;
+            const NSUInteger dstIndex = (((doz + z) * deh + doy + y) * dew + dox) * texel;
+            memmove(dp + dstIndex, sp + srcIndex, bw * texel);
+        }
+    }
+}
+
 static NSString *rn_run_blit(RNBlit *b) {
     rn_vk *vk = rn_vk_shared();
     switch (b->kind) {
@@ -4033,17 +4084,6 @@ static NSString *rn_run_blit(RNBlit *b) {
         if (rn_diag && getenv("RN_LOG_ARRAYS") && t->ttype == MTLTextureType2DArray && rawBuf) rn_log("blit kind %d: 2D array %lux%lux%lu, region %lux%lux%lu at (%lu,%lu,%lu), buffer %p offset %lu bpr %lu, first bytes %08x", b->kind, (unsigned long)t->w, (unsigned long)t->h, (unsigned long)t->d, (unsigned long)b->sz.width, (unsigned long)b->sz.height, (unsigned long)b->sz.depth, (unsigned long)o.x, (unsigned long)o.y, (unsigned long)o.z, (__bridge void *)bf, (unsigned long)off, (unsigned long)bpr, *(const uint32_t *)(rawBuf + off + 6 * bpr + 8));
         if (b->kind == 0) rn_vk_image_host_wrote(t->img);
         return nil;
-#if 0 /* upstream linear variant (row pitch, displayScan read) - ours above does the block-dim copy; kept for the zero-copy port */
-        rn_vk_image *card = b->kind == 1 ? rn_display_vram_peek((__bridge void *)t) : NULL;      // reading a scanout surface: its pixels are in the card's copy
-        uint8_t *tex = rn_vk_image_staging(card ? card : t->img), *buf = (uint8_t *)rn_vk_buffer_contents(bf->b) + off;
-        const size_t tpitch = rn_vk_image_row_bytes(card ? card : t->img);
-        for (NSUInteger y = 0; y < b->sz.height; y++) {
-            uint8_t *tp = tex + (o.y + y) * tpitch + o.x * t->texel, *bp = buf + y * bpr;
-            if (b->kind == 0) memcpy(tp, bp, b->sz.width * t->texel); else memcpy(bp, tp, b->sz.width * t->texel);
-        }
-        if (b->kind == 0) { rn_vk_image_host_wrote(t->img); rn_display_host_write_note((__bridge void *)t, "a blit from a buffer"); }
-        return nil;
-#endif
     }
     case 2: {
         RedNaviMTLTexture *s2 = b->st, *d2 = b->dt;
@@ -4063,42 +4103,10 @@ static NSString *rn_run_blit(RNBlit *b) {
         const NSUInteger sew = (src.width + sbd - 1) / sbd, seh = (src.height + sbd - 1) / sbd;
         const NSUInteger dew = (dst.width + dbd - 1) / dbd, deh = (dst.height + dbd - 1) / dbd;
         const NSUInteger sox = b->so.x / sbd, soy = b->so.y / sbd, dox = b->dorg.x / dbd, doy = b->dorg.y / dbd;
-        for (NSUInteger z = 0; z < b->sz.depth; z++) for (NSUInteger y = 0; y < bh; y++) {
-            const NSUInteger srcIndex = (((b->so.z + z) * seh + soy + y) * sew + sox) * s2->texel;
-            const NSUInteger dstIndex = (((b->dorg.z + z) * deh + doy + y) * dew + dox) * d2->texel;
-            memmove(dp + dstIndex, sp + srcIndex, bw * s2->texel);
-        }
+        rn_copy_texture_blocks(dp, sp, sox, soy, b->so.z, sew, seh,
+                               dox, doy, b->dorg.z, dew, deh, bw, bh, b->sz.depth, s2->texel);
         rn_vk_image_host_wrote(d2->img);
         return nil;
-#if 0 /* upstream variant: region check, on-card display-surface copy, row-pitch host fallback - ours above is block-dim aware; kept for the zero-copy port */
-        if (s2->texel != d2->texel) return @"blit: the textures have different texel sizes";
-        if (b->so.z || b->dorg.z || b->sz.depth > 1 || b->so.x + b->sz.width > s2->w || b->so.y + b->sz.height > rn_tex_rows(s2) || b->dorg.x + b->sz.width > d2->w || b->dorg.y + b->sz.height > rn_tex_rows(d2))
-            return @"blit: the region is outside a texture";
-        {   // A CoreDisplay scanout surface lives on the card (direct scanout renders into its VRAM copy): a copy into it, or out of it into a surface the CPU reads, is done there. A memmove on the
-            // host copy would leave the picture the card draws on unchanged, and the pixels the blit meant to carry over stay as they were.
-            RedNaviMTLTexture *sr = s2->parent ? s2->parent : s2, *dr = d2->parent ? d2->parent : d2;
-            if ((dr->displayScan || sr->displayScan) && s2->pf == d2->pf) {
-                rn_vk *vk = rn_vk_shared();
-                rn_vk_image *si = sr->displayScan ? rn_display_vram_get(vk, sr, NO) : NULL, *di = dr->displayScan ? rn_display_vram_get(vk, dr, YES) : NULL;
-                if (!si && sr->displayScan) si = rn_display_vram_get(vk, sr, YES);
-                if (!si) si = sr->img;
-                if (!di && (dr->zeroCopy)) di = dr->img;
-                if (si && di && (dr->displayScan || dr->zeroCopy)) {
-                    const int rc = rn_vk_image_copy_region(vk, si, di, (uint32_t)b->so.x, (uint32_t)b->so.y, (uint32_t)b->dorg.x, (uint32_t)b->dorg.y, (uint32_t)b->sz.width, (uint32_t)b->sz.height);
-                    static unsigned said; if (said++ < 12) rn_log("blit between display surfaces on the card: %lux%lu from (%lu,%lu) to (%lu,%lu), result %d", (unsigned long)b->sz.width, (unsigned long)b->sz.height, (unsigned long)b->so.x, (unsigned long)b->so.y, (unsigned long)b->dorg.x, (unsigned long)b->dorg.y, rc);
-                    if (rc == 0) return nil;
-                }
-            }
-        }
-        rn_vk_image *scard = rn_display_vram_peek((__bridge void *)s2);
-        const uint8_t *sp = rn_vk_image_staging(scard ? scard : s2->img);
-        uint8_t *dp = rn_vk_image_staging(d2->img);
-        const size_t spitch = rn_vk_image_row_bytes(scard ? scard : s2->img), dpitch = rn_vk_image_row_bytes(d2->img);     // a zero-copy IOSurface image has the surface's row pitch
-        for (NSUInteger y = 0; y < b->sz.height; y++) memmove(dp + (b->dorg.y + y) * dpitch + b->dorg.x * d2->texel, sp + (b->so.y + y) * spitch + b->so.x * s2->texel, b->sz.width * s2->texel);
-        rn_vk_image_host_wrote(d2->img);
-        rn_display_host_write_note((__bridge void *)d2, "a blit on the host");
-        return nil;
-#endif
 
     }
     case 3: {
@@ -5380,16 +5388,92 @@ static unsigned synchronousUsers, synchronousWaiters;
 static atomic_bool frameOverlapDisabled;
 static _Thread_local unsigned inCommandHandler;
 
+static BOOL rn_probe_display_role_active(BOOL isLegacyWindowServer) {
+    io_service_t probe = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RedNaviProbe"));
+    if (!probe) return isLegacyWindowServer;
+    io_connect_t conn = 0;
+    BOOL granted = isLegacyWindowServer;
+    if (IOServiceOpen(probe, mach_task_self(), RN_UC_TYPE_CONTROL, &conn) == kIOReturnSuccess && conn) {
+        BOOL capsOk = NO;
+        const uint32_t kcaps = rn_query_control_caps(conn, &capsOk);
+        if (capsOk) granted = rn_display_role_granted(kcaps, isLegacyWindowServer);
+        IOServiceClose(conn);
+    }
+    IOObjectRelease(probe);
+    return granted;
+}
+
+typedef struct {
+    size_t retainedCommands;
+    size_t retainedTextures;
+    size_t retainedBytes;
+    size_t droppedOverCap;
+} RNQuarantineStats;
+
+static os_unfair_lock g_quarantineLock = OS_UNFAIR_LOCK_INIT;
+static NSMutableArray *g_quarantinedObjects;
+static RNQuarantineStats g_quarantineStats;
+static const size_t kRNQuarantineMaxObjects = 256;
+
+// Track DMA-retained objects separately from command-buffer error completion
+// with a hard object cap and explicit reclamation only after hardware ownership
+// has cleared (ADA-030).
+static BOOL rn_quarantine_retain_object(id obj, BOOL isTexture, size_t bytes) {
+    if (!obj) return NO;
+    os_unfair_lock_lock(&g_quarantineLock);
+    if (!g_quarantinedObjects) g_quarantinedObjects = [[NSMutableArray alloc] initWithCapacity:16];
+    for (id existing in g_quarantinedObjects) {
+        if (existing == obj) {
+            os_unfair_lock_unlock(&g_quarantineLock);
+            return YES;
+        }
+    }
+    if (g_quarantinedObjects.count >= kRNQuarantineMaxObjects) {
+        g_quarantineStats.droppedOverCap++;
+        os_unfair_lock_unlock(&g_quarantineLock);
+        return NO;
+    }
+    [g_quarantinedObjects addObject:obj];
+    if (isTexture) g_quarantineStats.retainedTextures++;
+    else g_quarantineStats.retainedCommands++;
+    g_quarantineStats.retainedBytes += bytes;
+    os_unfair_lock_unlock(&g_quarantineLock);
+    return YES;
+}
+
+static RNQuarantineStats rn_quarantine_snapshot(void) {
+    os_unfair_lock_lock(&g_quarantineLock);
+    const RNQuarantineStats snap = g_quarantineStats;
+    os_unfair_lock_unlock(&g_quarantineLock);
+    return snap;
+}
+
+static size_t rn_quarantine_reclaim_when(BOOL safeToReclaim) {
+    if (!safeToReclaim) return 0;
+    os_unfair_lock_lock(&g_quarantineLock);
+    const size_t count = g_quarantinedObjects.count;
+    [g_quarantinedObjects removeAllObjects];
+    g_quarantineStats.retainedCommands = 0;
+    g_quarantineStats.retainedTextures = 0;
+    g_quarantineStats.retainedBytes = 0;
+    os_unfair_lock_unlock(&g_quarantineLock);
+    return count;
+}
+
+static size_t rn_quarantine_reclaim_if_safe(rn_vk *vk) {
+    return rn_quarantine_reclaim_when(!vk || !rn_vk_device_quarantined(vk));
+}
+
 static BOOL rn_async_frames_enabled(void) {
     static BOOL enabled;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *value = getenv("RN_MTL_ASYNC_FRAMES");
-        // Default on (W4) for apps; WindowServer stays synchronous by default because SkyLight
-        // hands composed IOSurfaces to CoreDisplay immediately after commit (async commit caused
-        // direct-scanout present_misses and screen flashing on live RX 7600, 2026-11-25).
+        // Default on (W4) for ordinary clients; a process holding the kernel display
+        // role stays synchronous by default because SkyLight hands composed IOSurfaces
+        // to CoreDisplay immediately after commit (ADA-006).
         const BOOL isWindowServer = !strcmp(getprogname(), "WindowServer");
-        enabled = value ? (strcmp(value, "0") != 0) : !isWindowServer;
+        enabled = value ? (strcmp(value, "0") != 0) : !rn_probe_display_role_active(isWindowServer);
         if (enabled) {
             frameCondition = [NSCondition new];
             pendingFrames = [NSMutableArray new];
@@ -6676,12 +6760,38 @@ static BOOL rn_copy_split_plane(rn_vk *vk, rn_vk_render_batch *batch, NSMutableA
     dispatch_group_wait(scheduling, DISPATCH_TIME_FOREVER);
     if (!inCommandHandler) dispatch_group_wait(scheduledHandlersDone, DISPATCH_TIME_FOREVER);
 }
+static BOOL rn_texture_has_external_surface(RedNaviMTLTexture *t) {
+    while (t && t->parent) t = t->parent;
+    return t && (t->surf != NULL || t->displayScan);
+}
+- (BOOL)hasExternalHandoff {
+    if (legacyFrame || presents.count) return YES;
+    for (id rec in records) {
+        if ([rec isKindOfClass:[RNRenderPass class]]) {
+            RNRenderPass *rp = rec;
+            for (unsigned i = 0; i < rp->nt; i++) {
+                if (rp->store[i] && rn_texture_has_external_surface(rp->tex[i])) return YES;
+                if (rn_texture_has_external_surface(rp->resolve[i])) return YES;
+            }
+        } else if ([rec isKindOfClass:[RNBlit class]]) {
+            RNBlit *bl = rec;
+            if (bl->kind != 1 && rn_texture_has_external_surface(bl->dt)) return YES;
+        } else if ([rec isKindOfClass:[RNDispatch class]]) {
+            RNDispatch *d = rec;
+            for (int i = 0; i < RN_MTL_MAX_TEXTURES; i++) {
+                if (rn_texture_has_external_surface(d->texs[i])) return YES;
+            }
+        }
+    }
+    return NO;
+}
 // SkyLight calls these before handing a composed surface to CoreDisplay.
 - (void)commitAndWaitUntilSubmitted {
+    const BOOL externalHandoff = [self hasExternalHandoff];
     [self commit];
-    // SkyLight can hand the IOSurface to CoreDisplay immediately after this SPI.
-    // Its CPU fallback and direct flip both require the final surface handoff.
-    if (!executionQueue || !strcmp(getprogname(), "WindowServer")) [self waitUntilCompleted];
+    // Any command buffer producing an external IOSurface, scanout frame or
+    // drawable handoff must complete before the external consumer reads it (ADA-007).
+    if (!executionQueue || externalHandoff) [self waitUntilCompleted];
     else [self waitUntilScheduled];
 }
 - (void)commitAndWaitUntilScheduled { [self commit]; [self waitUntilScheduled]; }
@@ -7510,8 +7620,8 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
     if (env->logBuffers) rn_log("commit: command buffer %p, %lu records, thread %p", self, (unsigned long)records.count, (void *)pthread_self());
     rn_vk *vk = rn_vk_shared();
     execPhase = 1;
-    if (!vk || rn_vk_device_failed(vk)) {
-        [self fail:@"RADV is not available"];
+    if (!vk || rn_vk_device_failed(vk) || rn_vk_device_quarantined(vk)) {
+        [self fail:vk && rn_vk_device_quarantined(vk) ? @"RADV device is quarantined" : @"RADV is not available"];
         return NO;
     }
     NSMutableOrderedSet<RedNaviMTLTexture *> *surfWritten = [NSMutableOrderedSet orderedSet];
@@ -7653,7 +7763,8 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
         ^(NSArray<RedNaviMTLTexture *> *lockedList, uint64_t exportStart, BOOL succeeded) {
         if (!lockedList.count) return;
         if (rn_vk_device_quarantined(vk)) {
-            for (RedNaviMTLTexture *target in lockedList) (void)CFBridgingRetain(target);
+            for (RedNaviMTLTexture *target in lockedList)
+                rn_quarantine_retain_object(target, YES, (size_t)target->w * target->h * target->texel);
             return;
         }
         for (RedNaviMTLTexture *target in lockedList) {
@@ -8133,7 +8244,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
     void (^finishHandoff)(void) = ^{
         if (rn_vk_device_quarantined(vk)) {
             if (self->st != MTLCommandBufferStatusError) [self fail:@"GPU completion could not be confirmed"];
-            (void)CFBridgingRetain(self);
+            rn_quarantine_retain_object(self, NO, 0);
             return;
         }
         const uint64_t rendered = profile ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
@@ -8167,7 +8278,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
             !rn_present_legacy_frame(vk, self->legacyFrame)) {
             [self fail:@"the completed frame could not be presented on scanout surface 0"];
             if (rn_vk_device_quarantined(vk)) {
-                (void)CFBridgingRetain(self);
+                rn_quarantine_retain_object(self, NO, 0);
                 return;
             }
         }
@@ -8181,7 +8292,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                 const BOOL staged = !texture->surf || i != scanoutCount || [unobserved containsObject:texture] ||
                     rn_stage_scanout(vk, direct, texture);
                 if (rn_vk_device_quarantined(vk)) {
-                    (void)CFBridgingRetain(self);
+                    rn_quarantine_retain_object(self, NO, 0);
                     [self fail:@"scanout copy completion could not be confirmed"];
                     return;
                 }
@@ -8227,10 +8338,11 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                     }
                     if (!result && rn_frame_dependency_failed(frame)) [self fail:@"a GPU dependency's producer failed"];
                     if (result == RN_VK_UNCONFIRMED) {
-                        // Keep the recorded resources and raw uploads alive. The
-                        // unconfirmed copy may still own its scanout reservation.
-                        for (RedNaviMTLTexture *target in asyncExportTex) (void)CFBridgingRetain(target);
-                        (void)CFBridgingRetain(self);
+                        // Keep the recorded resources and raw uploads alive in the bounded
+                        // quarantine ledger. The unconfirmed copy may still own its scanout reservation.
+                        for (RedNaviMTLTexture *target in asyncExportTex)
+                            rn_quarantine_retain_object(target, YES, (size_t)target->w * target->h * target->texel);
+                        rn_quarantine_retain_object(self, NO, 0);
                     } else {
                         finishHostExports(asyncExportTex, asyncExportStart, result == 0);
                         rn_finish_uploads(vk, renderUploads, result == 0);

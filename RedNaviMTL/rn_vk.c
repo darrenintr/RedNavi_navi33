@@ -974,6 +974,11 @@ static void *rn_vk_dlopen_cached(const char *dir, int *outOwned, char *err, size
     const char *resolvedDir = dir ? dir : rn_vk_dir();
     char path[1024];
     snprintf(path, sizeof(path), "%s/libvulkan_radeon.dylib", resolvedDir);
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        if (err) snprintf(err, errlen, "no Vulkan ICD at %s", path);
+        return NULL;
+    }
     if (useCache) {
         pthread_mutex_lock(&g_vk_lib_lock);
         if (g_vk_cached_lib) {

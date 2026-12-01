@@ -227,25 +227,14 @@ static void rn_wrap_init(Class k, Class from) {
     free(list);
 }
 
-static id rn_generic(id self, SEL _cmd, ...) {
-    Class k = object_getClass(self);
-    rn_log("unimplemented %c[%s %s]", class_isMetaClass(k) ? '+' : '-', class_isMetaClass(k) ? class_getName(self) : class_getName(k), sel_getName(_cmd));
-    return nil;
-}
+extern BOOL rn_resolve_device_selector(Class cls, SEL sel, BOOL isClassMethod);
 
 static BOOL rn_resolve_instance(id self, SEL _cmd, SEL sel) {
-    // -originalObject belongs to Metal's tool and capture wrappers, which answer the device they wrap. Callers ask respondsToSelector: first and then use the answer instead
-    // of the device: AppleMetalOpenGLRenderer (GLDDeviceRec::initWithDisplayMask) got nil from the generic stub and crashed in strdup of its name (2026-11-21, every CGL client).
-    if (sel == sel_registerName("originalObject")) return NO;
-    class_addMethod((Class)self, sel, (IMP)rn_generic, "@@:");
-    rn_log("resolveInstanceMethod: -%s", sel_getName(sel));
-    return YES;
+    return rn_resolve_device_selector((Class)self, sel, NO);
 }
 
 static BOOL rn_resolve_class(id self, SEL _cmd, SEL sel) {
-    class_addMethod(object_getClass(self), sel, (IMP)rn_generic, "@@:");
-    rn_log("resolveClassMethod: +%s", sel_getName(sel));
-    return YES;
+    return rn_resolve_device_selector((Class)self, sel, YES);
 }
 
 static void rn_dump_methods(Class k, const char *label) {
