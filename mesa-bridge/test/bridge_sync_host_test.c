@@ -13,6 +13,10 @@ static struct rn_uc_wait_seq_result fence;
 static unsigned submits;
 static unsigned wait_calls;
 static unsigned transfer_calls;
+static kern_return_t extended_info_result = KERN_SUCCESS;
+static unsigned extended_info_calls, legacy_info_calls;
+static uint32_t info_version = RN_UAPI_VERSION;
+static size_t info_size = sizeof(struct rn_uc_info);
 static uint32_t mock_caps;
 static uint32_t mock_next_bo = 1;
 static uint32_t mock_last_map_handle, mock_last_map_flags;
@@ -33,6 +37,23 @@ static kern_return_t mock_call(mach_port_t connection, uint32_t selector, const 
 {
    assert((connection == 1 || connection == 2) && (!input_size || input));
    switch (selector) {
+   case RN_UC_INFO: {
+      assert(output && output_size && *output_size == sizeof(struct rn_uc_info));
+      if (input_size) {
+         const struct rn_uc_info_request *request = input;
+         assert(input_size == sizeof(*request) && request->flags == RN_INFO_SCANOUT_THIRD_SLOT);
+         extended_info_calls++;
+         if (extended_info_result != KERN_SUCCESS)
+            return extended_info_result;
+      } else {
+         assert(!input);
+         legacy_info_calls++;
+      }
+      const struct rn_uc_info info = {.version = info_version};
+      memcpy(output, &info, info_size < sizeof(info) ? info_size : sizeof(info));
+      *output_size = info_size;
+      return KERN_SUCCESS;
+   }
    case RN_UC_SYNCOBJ_WAIT: {
       const struct rn_uc_syncobj_wait *wait = input;
       assert(output && output_size);
@@ -178,8 +199,41 @@ static kern_return_t mock_call(mach_port_t connection, uint32_t selector, const 
    }
 }
 
+static void test_client_info(void)
+{
+   struct ac_drm_device dev = {.conn = 1};
+
+   assert(read_client_info(&dev) == 0);
+   assert(extended_info_calls == 1 && legacy_info_calls == 0);
+
+   extended_info_result = kIOReturnBadArgument;
+   assert(read_client_info(&dev) == 0);
+   extended_info_result = kIOReturnUnsupported;
+   assert(read_client_info(&dev) == 0);
+   assert(extended_info_calls == 3 && legacy_info_calls == 2);
+
+   info_version = RN_UAPI_VERSION - 1;
+   assert(read_client_info(&dev) == -EPROTO);
+   assert(legacy_info_calls == 3);
+
+   extended_info_result = KERN_SUCCESS;
+   info_version = RN_UAPI_VERSION + 1;
+   assert(read_client_info(&dev) == -EPROTO);
+   info_version = RN_UAPI_VERSION;
+   info_size = sizeof(info_version);
+   assert(read_client_info(&dev) == -EPROTO);
+   info_size = sizeof(dev.info) + 1;
+   assert(read_client_info(&dev) == -EPROTO);
+   assert(legacy_info_calls == 3);
+
+   extended_info_result = kIOReturnNotPrivileged;
+   assert(read_client_info(&dev) == -EPERM);
+   assert(legacy_info_calls == 3);
+}
+
 int main(void)
 {
+   test_client_info();
    struct ac_drm_device dev = {.conn = 1, .info.vmid = 2, .sync.wait = sp_wait, .sync.timeline_wait = sp_timeline_wait};
    uint32_t handle = 2, first = 99;
    uint64_t point = 41;
@@ -400,6 +454,6 @@ int main(void)
    pthread_mutex_destroy(&dev1.lock);
    pthread_mutex_destroy(&dev2.lock);
 
-   puts("IOKit provider timeout errno, lost fence status, VCN submit/caps, PRT/VA ops, and share tokens: PASS");
+   puts("IOKit ABI negotiation, timeout errno, lost fence status, VCN submit/caps, PRT/VA ops, and share tokens: PASS");
    return 0;
 }

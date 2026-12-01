@@ -465,6 +465,9 @@ clean:
 # Use HOST_CXX=g++ where Clang is unavailable; native kext builds still use CXX.
 test:
 	@mkdir -p build
+	$(CC) -std=c11 -Wall -Wextra -Werror -IRedNavi tests/host/rn_uapi_contract_test.c -o build/rn_uapi_contract_test
+	./build/rn_uapi_contract_test
+	python3 mesa-bridge/refresh_patch.py --check
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_probe_admission_test.cpp -o build/navi33_probe_admission_test
 	./build/navi33_probe_admission_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_address_spaces_test.cpp -o build/navi33_address_spaces_test

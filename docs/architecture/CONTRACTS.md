@@ -87,7 +87,7 @@ Use one terminal result and one completion notification per command. A successfu
 
 **Decision.** Fixed-width structures, size checks, reserved field rules and stable selectors define the IOKit wire format. Preserve existing layouts and meanings for compatible extensions. Negotiate additive optional selectors/capabilities and use a new version for incompatible layouts or meaning. For unknown capabilities or mismatched mandatory versions, reject the feature or connection before effects. Validate sizes/layout separately from major version where an external producer supplies reflection structures. Reproducible packaging records the kernel, Mesa patch, compiler ABI/build and plug-in identity.
 
-**Seam and gate.** The kernel copy of `rn_uapi.h` and checks in `IOAccelRedNaviClient::externalMethod` and `ac_drm_device_initialize` are the current seam. #18 and #22 reconcile the Mesa patch, assert layout/selector parity and document intentional subsets. #14 validates AIR layout against artifact identity and tests wrong sizes, versions and missing optional exports (ADA-032, 038–039, 045).
+**Seam and gate.** The kernel copy of `rn_uapi.h` and checks in `IOAccelRedNaviClient::externalMethod` and `ac_drm_device_initialize` are the current seam. The host lane pins published selectors and key offsets and checks that the Mesa patch contains the same wire header and bridge implementation with Mesa's GPU-info glue. The bridge mock covers exact reply size, version mismatch and fallback to the input-free INFO request. Mesa's own DRM header supplies the DRM types inside RADV. #14 validates AIR layout against artifact identity and tests wrong sizes, versions and missing optional exports (ADA-032, 038–039, 045).
 
 ## ADR-07. ASIC and service boundaries
 
