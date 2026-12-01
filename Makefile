@@ -707,6 +707,8 @@ test:
 	./build/rn_vk_video_test
 	$(CC) -std=c11 -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include tests/host/rn_caps_test.c -pthread -ldl -o build/rn_caps_test
 	./build/rn_caps_test
+	$(CC) -std=c11 -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include tests/host/rn_image_cache_budget_test.c -pthread -ldl -o build/rn_image_cache_budget_test
+	./build/rn_image_cache_budget_test
 
 # Exercise optional firmware call sites without embedding or linking any firmware.
 # The declaration-only fixture is visible exclusively to this syntax check.
