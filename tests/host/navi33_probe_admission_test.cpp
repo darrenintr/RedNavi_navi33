@@ -38,5 +38,15 @@ int main() {
     assert(!rn_gpu_client::mayOpen(false, 0));
     assert(!rn_gpu_client::mayOpen(false, 2));
     assert(rn_gpu_client::mayOpen(false, 1));
+    // ADA-057: display-scanout lease acquisition requires a control client and
+    // kernel-verified display authority (display-pipe task when registered, else admin).
+    assert(!rn_gpu_client::mayAcquireDisplayLease(false, true, true, true));
+    assert(!rn_gpu_client::mayAcquireDisplayLease(false, true, false, false));
+    assert(rn_gpu_client::mayAcquireDisplayLease(true, false, true, true));
+    assert(rn_gpu_client::mayAcquireDisplayLease(true, true, true, true));
+    assert(!rn_gpu_client::mayAcquireDisplayLease(true, true, true, false));
+    assert(!rn_gpu_client::mayAcquireDisplayLease(true, false, true, false));
+    assert(rn_gpu_client::mayAcquireDisplayLease(true, true, false, false));
+    assert(!rn_gpu_client::mayAcquireDisplayLease(true, false, false, false));
     return 0;
 }

@@ -24,7 +24,8 @@ _Static_assert(RN_UC_CAPS == 30 && RN_UC_BO_EXPORT == 31 && RN_UC_BO_IMPORT == 3
                RN_UC_SYNCOBJ_EXPORT_FENCE == 35 && RN_UC_SYNCOBJ_IMPORT_FENCE == 36, "Capability and sharing selectors");
 _Static_assert(RN_UC_SMU_TELEMETRY == 37 && RN_UC_SMU_DPM_SET == 38, "SMU selectors");
 _Static_assert(RN_CAP_GPU_CLOCK == 1 && RN_CAP_PRT == 2 && RN_CAP_SHARE == 4 &&
-               RN_CAP_SMU_TELEMETRY == 8 && RN_CAP_SMU_DPM_SET == 16, "Capability bits");
+               RN_CAP_SMU_TELEMETRY == 8 && RN_CAP_SMU_DPM_SET == 16 &&
+               RN_CAP_DISPLAY_ROLE == 32 && RN_CAP_DISPLAY_ROLE_ENFORCED == 64, "Capability bits");
 _Static_assert(RN_INFO_SCANOUT_THIRD_SLOT == 1, "INFO request flag");
 
 #define CHECK_LAYOUT(type, bytes, field, offset) \

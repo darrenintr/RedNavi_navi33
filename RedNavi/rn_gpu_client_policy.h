@@ -18,4 +18,13 @@ constexpr bool mayOpen(bool administrator, uint32_t allowAnyone) {
     return administrator || allowAnyone == 1u;
 }
 
+// Direct scanout lease acquisition requires a control client and kernel-verified
+// display authority: the task owning the display pipe when registered, or an
+// administrator when no display pipe owner has attached.
+constexpr bool mayAcquireDisplayLease(bool controlOnly, bool administrator,
+                                      bool hasDisplayOwner, bool matchesDisplayOwner) {
+    if (!controlOnly) return false;
+    return hasDisplayOwner ? matchesDisplayOwner : administrator;
+}
+
 } // namespace rn_gpu_client

@@ -495,6 +495,10 @@ test:
 	python3 mesa-bridge/refresh_patch.py --check
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_probe_admission_test.cpp -o build/navi33_probe_admission_test
 	./build/navi33_probe_admission_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_client_teardown_test.cpp -o build/navi33_client_teardown_test
+	./build/navi33_client_teardown_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -Wno-gnu-anonymous-struct -Wno-nested-anon-types -IRedNavi tests/host/rn_accel2_video_caps_test.cpp -o build/rn_accel2_video_caps_test
+	./build/rn_accel2_video_caps_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_address_spaces_test.cpp -o build/navi33_address_spaces_test
 	./build/navi33_address_spaces_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_m4_asic_test.cpp -o build/navi33_m4_asic_test
@@ -518,6 +522,8 @@ test:
 	./build/navi33_vbios_display_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_fb_interrupts_test.cpp -o build/rn_fb_interrupts_test
 	./build/rn_fb_interrupts_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNaviFB tests/host/rn_fb_attr_policy_test.cpp -o build/rn_fb_attr_policy_test
+	./build/rn_fb_attr_policy_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_dcn_lab_test.cpp -o build/rn_dcn_lab_test
 	./build/rn_dcn_lab_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn_scanout_queue_test.cpp -o build/navi33_dcn_scanout_queue_test

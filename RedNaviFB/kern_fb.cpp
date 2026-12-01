@@ -29,6 +29,7 @@
 #include "navi33_fb.h"
 #include "rn_dcn_scanout.h"
 #include "rn_fb_interrupts.h"
+#include "rn_fb_attr_policy.h"
 
 #define kRNFbMaxModes 64
 
@@ -75,6 +76,7 @@ class AMDRedNaviFB : public IOFramebuffer {
     uint32_t vblTicks {0};
     uint32_t vblHardwareSamples {0};
     bool vblDisplayAwake {true};
+    rn_fb_attr::State attrState {};
     rn_fb::InterruptTable<IOFBInterruptProc, OSObject *> interrupts;
     IOLock *interruptLock {nullptr};
     uint32_t vblRegistered {0};        // registrations of the vertical blank type; written under interruptLock, read atomically
@@ -530,12 +532,16 @@ public:
 
     IOReturn setAttribute(IOSelect attr, uintptr_t value) APPLE_KEXT_OVERRIDE {
         note(1, attr);
-        if (attr == kIOPowerAttribute && value == 0) __atomic_store_n(&vblDisplayAwake, false, __ATOMIC_RELAXED);
+        if (attr == kIOPowerAttribute && value == 0) {
+            __atomic_store_n(&vblDisplayAwake, false, __ATOMIC_RELAXED);
+            attrState.setPower(false);
+        }
         if (attr == kIOPowerAttribute && notifyOn() && value == 0 && !(fbExp() & 8)) notePower("WillPowerOff (powr 0)", handleEvent(kIOFBNotifyWillPowerOff));
         const AttrRec *ov = overrideFor(1, attr);
         IOReturn r;
         if (ov) r = static_cast<IOReturn>(ov->result);
-        else if ((fbExp() & 8) && attr == kIOWindowServerActiveAttribute) r = kIOReturnSuccess;            // swallowed, as the reference driver does
+        else if ((fbExp() & 8) && attr == kIOWindowServerActiveAttribute)
+            r = attrState.setWindowServerActive(value) ? kIOReturnSuccess : kIOReturnBadArgument;
         else if ((fbExp() & 8) && attr == kIOPowerAttribute) {                                             // power: the base first, then the event, and the base's "unsupported" is success
             if (value != 0) { r = IOFramebuffer::setAttribute(attr, value); notePower("DidPowerOn (powr, rednavi_fb_exp 8)", handleEvent(kIOFBNotifyDidPowerOn)); }
             else { notePower("WillPowerOff (powr 0, rednavi_fb_exp 8)", handleEvent(kIOFBNotifyWillPowerOff)); r = IOFramebuffer::setAttribute(attr, value); }
@@ -543,8 +549,10 @@ public:
         }
         else r = IOFramebuffer::setAttribute(attr, value);
         if (attr == kIOPowerAttribute && notifyOn() && value != 0 && !(fbExp() & 8)) notePower("DidPowerOn (powr)", handleEvent(kIOFBNotifyDidPowerOn));
-        if (attr == kIOPowerAttribute && value != 0 && r == kIOReturnSuccess)
+        if (attr == kIOPowerAttribute && value != 0 && r == kIOReturnSuccess) {
             __atomic_store_n(&vblDisplayAwake, true, __ATOMIC_RELAXED);
+            attrState.setPower(true);
+        }
         record(1, attr, r, value);
         return r;
     }
@@ -597,7 +605,10 @@ public:
         IOReturn r;
         if (!ov && attr == kIOHardwareCursorAttribute) { if (value) *value = hwCursor() ? 1 : 0; r = kIOReturnSuccess; }
         else if (ov) { if (value) *value = static_cast<uintptr_t>(ov->value); r = static_cast<IOReturn>(ov->result); }
-        else if ((fbExp() & 8) && attr == kIOWindowServerActiveAttribute) { if (value) *value = 1; r = kIOReturnSuccess; }     // as the reference driver does
+        else if ((fbExp() & 8) && attr == kIOWindowServerActiveAttribute) {
+            if (value) *value = attrState.windowServerActiveValue();
+            r = kIOReturnSuccess;
+        }
         else r = IOFramebuffer::getAttribute(attr, value);
         record(2, attr, r, value ? *value : 0);
         return r;

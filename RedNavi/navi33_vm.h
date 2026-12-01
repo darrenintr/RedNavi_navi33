@@ -93,7 +93,8 @@ struct Tree {
 // to one VM at a time and goes back to the pool when that VM is released.
 template <uint32_t kMaxOwner>
 class PoolT {
-    static_assert(kMaxOwner + 1u <= 255u, "owner_ is uint8_t");
+    static_assert(kMaxOwner + 1u < 255u, "owner_ is uint8_t with 255 reserved for quarantine");
+    static constexpr uint8_t kQuarantinedOwner = 255u;
 public:
     // A free page of the pool, taken for `owner`. False when the pool is empty
     // or would dip into `reservePages`.
@@ -143,6 +144,28 @@ public:
                 freePages_++;
             }
         }
+    }
+    // Permanently hold `owner`'s table pages against reuse when TLB invalidation
+    // fails or DMA is still unconfirmed at close (ADA-049). Re-tagging prevents
+    // a future client reusing the same virtual slot from freeing them.
+    uint32_t quarantine(uint32_t owner) {
+        if (owner < kFirstVmid || owner > kMaxOwner) return 0;
+        uint32_t held = 0;
+        for (uint32_t p = 0; p < kPoolPages; p++) {
+            if (owner_[p] == static_cast<uint8_t>(owner + 1)) {
+                owner_[p] = kQuarantinedOwner;
+                leafEntries_[p] = 0;
+                held++;
+            }
+        }
+        return held;
+    }
+    uint32_t quarantined() const {
+        uint32_t n = 0;
+        for (uint32_t p = 0; p < kPoolPages; p++) {
+            if (owner_[p] == kQuarantinedOwner) n++;
+        }
+        return n;
     }
     // The pages `owner` holds, and the pages that are free.
     uint32_t used(uint32_t owner) const {

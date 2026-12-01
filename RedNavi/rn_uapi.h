@@ -115,6 +115,8 @@ struct rn_uc_info {
 #define RN_CAP_SHARE 4u       // RN_UC_BO_EXPORT/IMPORT and RN_UC_SYNCOBJ_EXPORT/IMPORT/EXPORT_FENCE/IMPORT_FENCE
 #define RN_CAP_SMU_TELEMETRY 8u // RN_UC_SMU_TELEMETRY reads live SMU 13.0.7 metrics/PPTable/OverDrive telemetry
 #define RN_CAP_SMU_DPM_SET 16u  // RN_UC_SMU_DPM_SET adjusts GFXCLK soft min/max range (admin-only)
+#define RN_CAP_DISPLAY_ROLE 32u // caller holds kernel-verified display-scanout lease authority
+#define RN_CAP_DISPLAY_ROLE_ENFORCED 64u // kernel enforces RN_CAP_DISPLAY_ROLE on RN_UC_DCN_ACQUIRE/FINISH
 
 struct rn_uc_caps {
     uint32_t caps;            // bitmask of RN_CAP_*

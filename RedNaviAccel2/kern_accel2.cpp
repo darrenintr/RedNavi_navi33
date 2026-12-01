@@ -20,6 +20,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/graphics/IOAccelerator.h>
 #include "../RedNaviAccel/IOGraphicsAccelerator2.h"
+#include "../RedNavi/navi33_vcn_caps_policy.h"
 #include "IOAccelEventMachineFast2.h"
 #include "IOAccelDisplayMachine.h"
 #include "IOAccelDisplayPipe.h"
@@ -1167,6 +1168,8 @@ static void rnPublishCaps(IOService *a) {
         }
     }
     // Bit 7 (128): opt-in IOGVA / VideoToolbox VCN 4.0 hardware decode capability advertisement.
+    // Publish decode capabilities only when VCN firmware is actually ready, taking limits from
+    // the shared Navi 33 decode table (ADA-050).
     if (accelExp() & 128) {
         bool vcnReady = false;
         if (IOService *probe = rnProbeService()) {
@@ -1178,21 +1181,28 @@ static void rnPublishCaps(IOService *a) {
                 vcnObj->release();
             }
         }
-        a->setProperty("IOGVAHEVCDecode", kOSBooleanTrue);
-        a->setProperty("IOGVAXDecode", kOSBooleanTrue);
+        const rn_navi33::AccelVideoAdvertisement adv = rn_navi33::accelVideoAdvertisement(vcnReady);
+        a->setProperty("IOGVAHEVCDecode", adv.publishDecode ? kOSBooleanTrue : kOSBooleanFalse);
+        a->setProperty("IOGVAXDecode", adv.publishDecode ? kOSBooleanTrue : kOSBooleanFalse);
         a->setProperty("IOGVAProRes", kOSBooleanFalse);
         a->setProperty("IOGVAHEVCEncode", kOSBooleanFalse);
-        a->setProperty("IOGVAVCN4Ready", vcnReady ? kOSBooleanTrue : kOSBooleanFalse);
-        if (OSDictionary *hevcCaps = OSDictionary::withCapacity(4)) {
-            if (OSNumber *mw = OSNumber::withNumber(8192ULL, 32)) { hevcCaps->setObject("MaxDecodeWidth", mw); mw->release(); }
-            if (OSNumber *mh = OSNumber::withNumber(4352ULL, 32)) { hevcCaps->setObject("MaxDecodeHeight", mh); mh->release(); }
-            if (OSNumber *bd = OSNumber::withNumber(10ULL, 32))   { hevcCaps->setObject("MaxBitDepth", bd); bd->release(); }
-            if (OSString *vv = OSString::withCString("4.0.4"))    { hevcCaps->setObject("VCNVersion", vv); vv->release(); }
-            a->setProperty("IOGVAHEVCDecodeCapabilities", hevcCaps);
-            a->setProperty("IOAVDHEVCDecodeCapabilities", hevcCaps);
-            hevcCaps->release();
+        a->setProperty("IOGVAVCN4Ready", adv.vcnReady ? kOSBooleanTrue : kOSBooleanFalse);
+        if (adv.publishDecode) {
+            if (OSDictionary *hevcCaps = OSDictionary::withCapacity(4)) {
+                if (OSNumber *mw = OSNumber::withNumber(static_cast<uint64_t>(adv.maxDecodeWidth), 32)) { hevcCaps->setObject("MaxDecodeWidth", mw); mw->release(); }
+                if (OSNumber *mh = OSNumber::withNumber(static_cast<uint64_t>(adv.maxDecodeHeight), 32)) { hevcCaps->setObject("MaxDecodeHeight", mh); mh->release(); }
+                if (OSNumber *bd = OSNumber::withNumber(static_cast<uint64_t>(adv.maxBitDepth), 32)) { hevcCaps->setObject("MaxBitDepth", bd); bd->release(); }
+                if (OSString *vv = OSString::withCString(adv.vcnVersion)) { hevcCaps->setObject("VCNVersion", vv); vv->release(); }
+                a->setProperty("IOGVAHEVCDecodeCapabilities", hevcCaps);
+                a->setProperty("IOAVDHEVCDecodeCapabilities", hevcCaps);
+                hevcCaps->release();
+            }
+        } else {
+            a->removeProperty("IOGVAHEVCDecodeCapabilities");
+            a->removeProperty("IOAVDHEVCDecodeCapabilities");
         }
-        rnNote("published IOGVA VCN 4.0 decode capabilities (vcnReady=%d, rednavi_accel2_exp bit 7)", (int)vcnReady);
+        rnNote("published IOGVA VCN 4.0 decode capabilities (vcnReady=%d publish=%d %ux%u, rednavi_accel2_exp bit 7)",
+               (int)adv.vcnReady, (int)adv.publishDecode, adv.maxDecodeWidth, adv.maxDecodeHeight);
     }
 }
 
@@ -1401,14 +1411,16 @@ IOReturn RedNaviAccel2::newUserClient(task_t owningTask, void *securityID, UInt3
         }
         r = kIOReturnNotReady;
         if (probe) {
-            r = probe->newUserClient(owningTask, securityID, 0, handler);
-            // The sandbox decides on the client object: iokit-connection "IOAccelerator" matches a user client whose provider is an IOAccelerator, and the probe is not one (the denial was
-            // "iokit-open-user-client IOAccelRedNaviClient" even with the connection opened on this service). Attached to this accelerator as well it was still denied (the provider is
-            // the first parent), so the client moves here: this accelerator becomes its only provider. The client keeps its own pointer to the probe (gpuOwner), set in its start().
-            if (r == kIOReturnSuccess && *handler) {
-                (*handler)->attach(this);
-                (*handler)->detach(probe);
-            }
+            // Route through the unified bridge-open path so the client attaches once
+            // directly to this accelerator and retains its probe owner (ADA-045).
+            struct {
+                IOService *provider;
+                task_t owningTask;
+                void *securityID;
+                UInt32 type;
+                IOUserClient **handler;
+            } req = { this, owningTask, securityID, 0x524e0000u, handler };
+            r = probe->callPlatformFunction("rednavi-open-bridge-client", false, &req, nullptr, nullptr, nullptr);
             probe->release();
         }
         rnNote("compute client for task %p -> 0x%x", (void *)owningTask, (unsigned)r);
@@ -1475,6 +1487,13 @@ IOReturn RedNaviAccel2::newUserClient(task_t owningTask, void *securityID, UInt3
                 }
                 else { uc->detach(this); uc->release(); r = kIOReturnError; }
             } else if (o) o->release();
+        }
+        // Record the kernel-verified display-pipe owner task on the probe so
+        // direct scanout lease acquisition requires an explicit display role (ADA-057).
+        if (r == kIOReturnSuccess && owningTask != TASK_NULL) {
+            if (IOService *probe = rnProbeService()) {
+                probe->callPlatformFunction("rednavi-set-display-owner", false, owningTask, nullptr, nullptr, nullptr);
+            }
         }
     } else
         r = IOGraphicsAccelerator2::newUserClient(owningTask, securityID, type, properties, handler);
