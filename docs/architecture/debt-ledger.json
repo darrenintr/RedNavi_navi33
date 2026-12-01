@@ -752,12 +752,13 @@
       ],
       "disposition": "fix",
       "removal_gate": "Require layout and version validation, reject known mismatched binary and compare field/descriptor results",
-      "status": "partial",
+      "status": "fixed",
       "resolution": {
-        "commit": "d0d2afe, translator a66b621",
+        "commit": "d0d2afe, translator a66b621, 8136389",
         "summary": "The loader validates compiler-reported reflection sizes and offsets. Existing approved compiler versions without this export are restricted to exact paired identities.",
         "evidence": "The loader rejects wrong and missing layouts in host tests. A native producer reported 64 bindings and 3928 reflection bytes. Both compilers passed SwiftShader and RX 7600 compute-grid and VFX MSAA checks.",
-        "removal_gate_state": "Pin and qualify a descriptor-bearing translator for live deployment, and extend reflection/linkage coverage to the open inputs."
+        "removal_gate_state": "The compiled layout is checked before translation, and historical binaries are restricted to paired identities. Live sandbox and broader shader linking remain open in the compiler and display workstreams.",
+        "hardware_evidence": "The signed descriptor-bearing translator and rebuilt RADV passed all 37 offscreen cases on RX 7600. Both compiler versions translated the same 146 QuartzCore shaders with matching unsupported functions and zero external validator failures."
       }
     },
     {

@@ -119,7 +119,7 @@
       "credit": "docs/M5_MESA_BUILD.md; mesa-bridge/patches/0001-radv-darwin-iokit.patch carries the local delta",
       "version": {
         "status": "pinned",
-        "value": "bd830ce2eead03d775486234902fe22215e334b8 (commit stored in the source archive; .rednavi-patch-rev records the applied patch SHA-256 in the canonical tree)"
+        "value": "bd830ce2eead03d775486234902fe22215e334b8 (commit stored in the source archive; .rednavi-patch-rev records the applied patch SHA-256 in the canonical tree) The verified canonical patch has SHA-256 5af6266d2fb5991fe981d2de893857bfd7889ede906f422954c08eff98a7b830."
       },
       "local_paths": [
         "mesa-bridge/patches/0001-radv-darwin-iokit.patch",
@@ -131,7 +131,7 @@
         "bd830ce2eead03d775486234902fe22215e334b8: pinned Mesa baseline",
         "0001-radv-darwin-iokit.patch: the local Darwin/IOKit backend delta, applied and hash-recorded"
       ],
-      "minimal_repro": "vulkaninfo --summary against the built ICD lists the card; the metal-host lane exercises the plug-in against it",
+      "minimal_repro": "Check the canonical tree with the reverse patch and DRM layout checks. Run the bridge host mock and RX 7600 offscreen lane with the rebuilt ICD.",
       "applicability": "the dylib must come from the canonical tree only; anything built elsewhere must not be staged or installed",
       "dependencies": [
         "UI-005"
@@ -143,7 +143,7 @@
         "metalhost.air-cache",
         "metalhost.bridge-mock"
       ],
-      "evidence": "E3: hardware desktop compositing runs through this driver on the RX 7600",
+      "evidence": "E3: The signed canonical build b85a9d8e1ec0df3483379ce837e34ec639f9befa08c22c00cd4ffd89256aad69 passed the 37-case RX 7600 offscreen suite and 12 short mixed Vulkan video and Metal graphics runs.",
       "owner": "ADA-08",
       "review": "on any Mesa upgrade; record the full commit hash and rerun the DRM layout check"
     },
@@ -208,7 +208,7 @@
         "swvk.kernel-facts",
         "swvk.metal-msaa"
       ],
-      "evidence": "E3: The descriptor-bearing candidate passed exact compute and VFX MSAA on RX 7600. QuartzCore coverage matched the paired version with 146 externally validated shaders. Desktop acceptance of the descriptor-bearing candidate is pending.",
+      "evidence": "E3: The signed descriptor-bearing compiler passed all 37 RX 7600 offscreen cases with rebuilt RADV. Both compiler versions passed exact compute and VFX MSAA cases and matched QuartzCore coverage with 146 externally validated shaders. Desktop acceptance is pending.",
       "owner": "ADA-08",
       "review": "on any translator update; the pre-staging checklist of docs/M6_AIR_TRANSLATOR_LICENCE.md is the gate"
     },
