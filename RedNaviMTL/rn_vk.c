@@ -4786,7 +4786,8 @@ static int store_proxy_format(VkFormat format) {
     }
 }
 static int store_proxy_allowed(const rn_vk_image *im) {
-    return im && (!im->storage || vk_force_store_proxy) && !im->isBufferView && !im->hasSwizzle && im->samples == VK_SAMPLE_COUNT_1_BIT && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
+    // The conversion blits use the backing image's own format, so a view that reinterprets it cannot be converted faithfully.
+    return im && (!im->base || im->fmt == im->base->fmt) && (!im->storage || vk_force_store_proxy) && !im->isBufferView && !im->hasSwizzle && im->samples == VK_SAMPLE_COUNT_1_BIT && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
         (im->viewType == VK_IMAGE_VIEW_TYPE_2D || im->viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY) && im->levels >= 1 && im->levels <= 32 && store_proxy_format(im->fmt);
 }
 // Made before the submit lock is taken (an image is not created under it); fill_writes only uses what is there.

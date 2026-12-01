@@ -200,10 +200,106 @@ static int check_conversion_and_blend(rn_vk *vk) {
     return ok;
 }
 
+static int check_storage_view(rn_vk *vk, rn_vk_compute *pipe, rn_vk_buffer *indirect, int format, int should_write) {
+    enum { width = 8, height = 8, guard = 0xa5 };
+    rn_vk_image *root = rn_vk_image_create_layout(vk, format, width, height, 1, 1, 2, 2, RN_IMAGE_2D_ARRAY);
+    rn_vk_image *view = root ? rn_vk_image_view_range(vk, root, RN_VK_RGBA8_SRGB, NULL, 1, 1, 1, 1, RN_IMAGE_2D) : NULL;
+    int ok = view != NULL;
+    if (!ok) fprintf(stderr, "storage view setup failed for format %d\n", format);
+    const rn_vk_arg arg = {.image = view};
+    const uint32_t one[] = {1, 1, 1};
+    const uint64_t proxies = rn_vk_store_proxies_made();
+    for (int use_indirect = 0; ok && use_indirect < 2; use_indirect++) {
+        for (unsigned level = 0; level < 2; level++) {
+            for (unsigned layer = 0; layer < 2; layer++) {
+                uint32_t extent[3];
+                uint8_t *pixels = rn_vk_image_subresource(root, level, layer, extent);
+                if (!pixels) { ok = 0; goto done; }
+                memset(pixels, guard, (size_t)extent[0] * extent[1] * 4);
+            }
+        }
+        rn_vk_image_host_wrote(root);
+        const int rc = use_indirect ? rn_vk_dispatch_indirect(vk, pipe, &arg, NULL, one, indirect, 0)
+                                    : rn_vk_dispatch(vk, pipe, &arg, NULL, one, NULL);
+        if (rc != (should_write ? 0 : 6)) {
+            const uint8_t *px = rn_vk_image_subresource(root, 1, 1, NULL);
+            fprintf(stderr, "%s storage dispatch for format %d returned %d, pixel %u,%u,%u,%u\n",
+                    use_indirect ? "indirect" : "direct", format, rc, px[0], px[1], px[2], px[3]);
+            ok = 0;
+            break;
+        }
+        const unsigned want[] = {reference_channel(0.25, 1), reference_channel(0.5, 1), reference_channel(0.75, 1), guard};
+        for (unsigned level = 0; level < 2; level++) {
+            for (unsigned layer = 0; layer < 2; layer++) {
+                uint32_t extent[3];
+                const uint8_t *pixels = rn_vk_image_subresource(root, level, layer, extent);
+                for (size_t pixel = 0; pixel < (size_t)extent[0] * extent[1]; pixel++) {
+                    for (unsigned channel = 0; channel < 4; channel++) {
+                        const int written = should_write && level == 1 && layer == 1 && pixel == 0;
+                        const int tolerance = written && channel < 3;
+                        const int expected = written ? want[channel] : guard;
+                        if (abs((int)pixels[pixel * 4 + channel] - expected) > tolerance) {
+                            fprintf(stderr, "storage format %d, indirect %d, level %u, layer %u, pixel %zu, channel %u: got %u, expected %d\n",
+                                    format, use_indirect, level, layer, pixel, channel, pixels[pixel * 4 + channel], expected);
+                            ok = 0;
+                            goto done;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (rn_vk_store_proxies_made() - proxies != (uint64_t)should_write) {
+        fprintf(stderr, "unexpected number of storage proxies for format %d\n", format);
+        ok = 0;
+    }
+done:
+    if (view) rn_vk_image_destroy(vk, view);
+    if (root) rn_vk_image_destroy(vk, root);
+    return ok;
+}
+
+static int check_storage(rn_vk *vk, const char *shader_path) {
+    uint32_t words[512];
+    FILE *shader = fopen(shader_path, "rb");
+    if (!shader) { perror(shader_path); return 0; }
+    const size_t bytes = fread(words, 1, sizeof(words), shader);
+    const int valid = feof(shader) && !ferror(shader) && bytes >= 20 && bytes % 4 == 0;
+    fclose(shader);
+    if (!valid) { fprintf(stderr, "%s: invalid storage shader size\n", shader_path); return 0; }
+
+    const rn_vk_binding binding = {.kind = RN_VK_STORAGE_IMAGE, .count = 1};
+    rn_vk_compute *pipe = rn_vk_compute_create(vk, words, bytes, 1, &binding, 0, 0);
+    rn_vk_buffer *indirect = rn_vk_buffer_create(vk, 3 * sizeof(uint32_t));
+    int ok = pipe && indirect;
+    if (ok) {
+        const uint32_t one[] = {1, 1, 1};
+        memcpy(rn_vk_buffer_contents(indirect), one, sizeof(one));
+        ok = check_storage_view(vk, pipe, indirect, RN_VK_RGBA8, 0);
+        ok &= check_storage_view(vk, pipe, indirect, RN_VK_RGBA8_SRGB, 1);
+    } else {
+        fprintf(stderr, "storage dispatch setup failed\n");
+    }
+    if (indirect) rn_vk_buffer_destroy(vk, indirect);
+    if (pipe) rn_vk_compute_destroy(vk, pipe);
+    if (ok) puts("Storage view: direct and indirect sRGB conversion matched the CPU reference; other pixels, layers and mips preserved; incompatible view refused");
+    return ok;
+}
+
 int main(int argc, char **argv) {
+    const int storage = argc > 1 && strcmp(argv[1], "--storage") == 0;
+    if (storage && argc != 4) {
+        fprintf(stderr, "usage: %s --storage DIR storage.spv\n", argv[0]);
+        return 2;
+    }
     char error[256];
-    rn_vk *vk = rn_vk_open(argc > 1 ? argv[1] : NULL, error, sizeof(error));
+    rn_vk *vk = rn_vk_open(storage ? argv[2] : argc > 1 ? argv[1] : NULL, error, sizeof(error));
     if (!vk) { fprintf(stderr, "%s\n", error); return 1; }
+    if (storage) {
+        const int ok = check_storage(vk, argv[3]);
+        rn_vk_close(vk);
+        return !ok;
+    }
     int ok = check_formats(vk, RN_VK_RGBA8, RN_VK_RGBA8, 0, 0, "RGBA UNORM");
     ok &= check_formats(vk, RN_VK_BGRA8, RN_VK_BGRA8, 1, 0, "BGRA UNORM");
     ok &= check_formats(vk, RN_VK_BGRA8_SRGB, RN_VK_BGRA8_SRGB, 1, 1, "BGRA sRGB");

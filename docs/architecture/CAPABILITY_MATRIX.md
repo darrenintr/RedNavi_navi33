@@ -45,7 +45,7 @@ YES rows are the ones the truthfulness rule applies to. "Contract test" means a 
 | `supportsInt64` | YES | static-verified | hardware int64=1 (E3); compute cases | matches hardware | matrix |
 | `supportsBaseVertexInstanceDrawing` | YES | static-verified | indirect/instanced draws in compositor traffic | exercised | matrix |
 | `supportsFragmentBufferWrites` | YES | static-unverified | — | needs a dedicated case | matrix |
-| `supportsRenderTextureWrites` | YES | static-unverified | — | needs a dedicated case | matrix |
+| `supportsRenderTextureWrites` | YES | static-unverified | swvk.storage-image (E2) | same-format sRGB view writes and incompatible-view refusal are exercised; the full format matrix remains #15 | matrix |
 | `supportsExtendedVertexFormats` | YES | static-unverified | — | partially covered by format cases | matrix |
 | `supportsInvariantVertexPosition` | YES | static-unverified | — | Vulkan has no invariance guarantee; this claim needs justification or removal | matrix |
 | `supportsNonUniformThreadgroupSize` | YES | static-verified | compute-grid geometry cases (E2) | implemented | matrix |

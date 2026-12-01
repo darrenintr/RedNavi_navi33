@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: BSD-3-Clause
-# Opt-in host tests that run real Vulkan work on a CPU ICD (SwiftShader) and never on a card: the visibility results, the translated inline_probe kernel and framebuffer fetch between draws and within a draw, synthetic AIR through the plug-in's builder and encoder (fetch, 4x MSAA, compute dispatch geometry, depth comparison), and depth/stencil buffer blits and passes.
+# Opt-in host tests that run real Vulkan work on a CPU ICD (SwiftShader) and never on a card: the visibility results, the translated inline_probe kernel and framebuffer fetch between draws and within a draw, storage-image conversion through texture views, synthetic AIR through the plug-in's builder and encoder (fetch, 4x MSAA, compute dispatch geometry, depth comparison), and depth/stencil buffer blits and passes.
 #
 #   RN_SWIFTSHADER_ICD=/path/to/libvk_swiftshader.dylib RN_AIR_TRANSLATOR_DIR=/path/to/dev/translator/dir RN_AIR_PINNED_TRANSLATOR_DIR=/path/to/pinned/dir make test-metal-software-vulkan
 #
@@ -20,7 +20,7 @@ ln -s "$icd" "$tmp/vk/libvulkan_radeon.dylib" || exit 1
 echo "scratch directory: $tmp"
 
 make build/metal_command_lifecycle_test || exit 1
-make OUT="$tmp/out" "$tmp/out/rn_mtl_attachments_test" || exit 1
+make OUT="$tmp/out" "$tmp/out/rn_mtl_attachments_test" "$tmp/out/rn_mtl_color_test" || exit 1
 xcrun clang -Wno-override-module -x ir -emit-llvm -c tests/host/metal_inline_args.ll -o "$tmp/inline.bc" || exit 1
 xcrun clang -Wno-override-module -x ir -emit-llvm -c tests/host/metal_fetch_args.ll -o "$tmp/fetch.bc" || exit 1
 xcrun clang -Wno-override-module -x ir -emit-llvm -c tests/host/metal_fetch_vertex.ll -o "$tmp/fetch_vertex.bc" || exit 1
@@ -41,6 +41,12 @@ if [ -x "$glslang" ] && "$glslang" -V --target-env vulkan1.1 -o "$tmp/fetch.spv"
   RN_MTL_FRAMEBUFFER_FETCH=1 "$tmp/out/rn_mtl_attachments_test" --fetch "$tmp/vk" "$tmp/fetch.spv" || { echo "fetch: FAILED ($?)"; status=1; }
 else
   echo "fetch: FAILED (no glslangValidator output; see $tmp/glslang.log)"; status=1
+fi
+echo "== storage-image"
+if [ -x "$glslang" ] && "$glslang" -V --target-env vulkan1.1 -o "$tmp/storage.spv" tools/rn_mtl_storage.comp >"$tmp/glslang-storage.log" 2>&1; then
+  RN_VK_FORCE_STORE_PROXY=1 "$tmp/out/rn_mtl_color_test" --storage "$tmp/vk" "$tmp/storage.spv" || { echo "storage-image: FAILED ($?)"; status=1; }
+else
+  echo "storage-image: FAILED (no glslangValidator output; see $tmp/glslang-storage.log)"; status=1
 fi
 echo "== air-fetch (synthetic AIR through the development translator)"
 RN_MTL_FRAMEBUFFER_FETCH=1 RN_AIR_TRANSLATOR_DIR="$translator" ./build/metal_command_lifecycle_test --air-fetch "$tmp/fetch.bc" "$tmp/vk" || { echo "air-fetch: FAILED ($?)"; status=1; }

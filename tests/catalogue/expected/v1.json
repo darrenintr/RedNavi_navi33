@@ -404,6 +404,9 @@
     "swvk.fetch": {
       "status": "pass"
     },
+    "swvk.storage-image": {
+      "status": "pass"
+    },
     "swvk.air-fetch": {
       "status": "pass"
     },
