@@ -514,14 +514,35 @@
       "contract": "Library and entry identity need a defined resolution rule",
       "category": "historical workaround",
       "severity": "P1",
-      "evidence": "E0",
+      "evidence": "E3",
       "historical_evidence": null,
       "workstream": "#14",
       "dependencies": [
         "#10"
       ],
       "disposition": "fix",
-      "removal_gate": "Compare named-entry lookup, missing entry and compatible external function carriers"
+      "removal_gate": "Compare named-entry lookup, missing entry and compatible external function carriers",
+      "status": "fixed",
+      "resolution": {
+        "commit": "5be25bbc21d6058f5d743225b9c11cd98fe5d9d9",
+        "summary": "An external Metal function carrying a thin or universal metallib resolves by its full entry name and declared stage. A missing entry, mismatched stage or unreadable container fails pipeline creation before cache lookup. Raw AIR carriers retain their existing path.",
+        "evidence": "E1: make test-metal-command-lifecycle covers single- and multi-entry libraries, missing and long names, malformed containers, wrong stages and raw AIR. The original code failed the single-entry missing-name assertion. The --read-library fixture compared the first and last entries of CoreDisplay, SkyLight, QuartzCore and VFX with direct library lookup. E2: make test-metal-software-vulkan passed with RN_APPLE_MSAA_METALLIB set. The VFX fixture built a vertex-only pipeline, rejected a missing fragment, then selected the named multisample reader and checked both readbacks.",
+        "hardware_evidence": "E3: macOS 15.8.2 (24H232), RX 7600, Navi33P4 0.0.124 UUID 2716D73F-74B2-3DFF-89F6-4E66CC7AB96A. The --apple-msaa-radv test used the same VFX metallib, seed and pixel oracle as SwiftShader. The missing fragment returned nil with MTLLibraryErrorFunctionNotFound. All 256 averaged pixels were 0xff330099 and all 256 clear pixels were green.",
+        "reproduce": [
+          "xcrun clang -Wno-override-module -x ir -emit-llvm -c tests/host/metal_msaa_samples.ll -o build/ada-027-msaa.bc",
+          "make build/metal_command_lifecycle_test",
+          "Set RN_VK_DIR and RN_AIR_TRANSLATOR_DIR to the absolute directory containing the RADV and translator artifacts below.",
+          "RN_MTL_FRAMEBUFFER_FETCH=0 RN_AIR_NO_CACHE=1 RN_VK_DISABLE_PIPELINE_CACHE=1 RN_VIDEO_DISABLE=1 ./build/metal_command_lifecycle_test --apple-msaa-radv /System/Library/PrivateFrameworks/VFX.framework/Resources/default.metallib build/ada-027-msaa.bc \"$RN_VK_DIR\""
+        ],
+        "sha256": {
+          "harness": "408dd0f0f0d6def0d15a7b63a9c0e4623582d546376685959dd80703f321feb9",
+          "radv": "7e9459f55c0221adc3e205edaa33dbe19718614b9351f68d4aabdff011c1d94e",
+          "translator": "9dc18a205e0ac9e5deb105056d12c8908a05331efb82a3cb09857bcbd7da5c5c",
+          "vfx_metallib": "8abfde8f05dee6eb6cd256583e7b5ceaf8c3af8f0835f60a42b658ffd776ee3a",
+          "seed_bitcode": "ce93a936ee6c9fa0b4140d1b165c3ba56f496fdad89c53c1f4367a7cec5f9245"
+        },
+        "removal_gate_state": "Named lookup, missing entries and compatible carriers are covered. Live WindowServer integration and broader shader linking remain open in #16."
+      }
     },
     {
       "id": "ADA-028",
