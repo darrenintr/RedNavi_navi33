@@ -15,7 +15,7 @@ extern "C" {
 #endif
 
 typedef struct {
-    char name[128];
+    const char *name;                // NUL-terminated NAME in the caller-owned container
     uint8_t type;                    // 0 vertex, 1 fragment, 2 kernel (MTLFunctionType is this plus 1)
     uint64_t bitcode_off;            // from the start of the file
     uint64_t bitcode_size;

@@ -1112,16 +1112,16 @@ static void test_texel_backing_in_no_copy_set(void) {
     assert(![[cb noCopyBuffersUsedFrom:1] containsObject:dispatchBuf] && [[cb noCopyBuffersUsedFrom:1] containsObject:drawBuf]);
 }
 
-static NSData *rn_test_metallib(unsigned functions, uint64_t bitcodeOffset, uint32_t countField) {
+static NSData *rn_test_metallib(NSString *prefix, unsigned functions, uint64_t bitcodeOffset, uint32_t countField) {
     NSMutableData *entries = [NSMutableData data];
     for (unsigned i = 0; i < functions; i++) {
-        char name[16];
-        const unsigned nameLen = (unsigned)snprintf(name, sizeof(name), "fn_%05u", i) + 1;
+        NSString *name = [prefix stringByAppendingFormat:@"%05u", i];
+        const unsigned nameLen = (unsigned)[name lengthOfBytesUsingEncoding:NSUTF8StringEncoding] + 1;
         const uint32_t size = 4 + (6 + nameLen) + 7 + 30 + 14 + 4;
         NSMutableData *e = [NSMutableData data];
         [e appendBytes:&size length:4];
         const uint16_t l16 = (uint16_t)nameLen, l1 = 1, l24 = 24, l8 = 8;
-        [e appendBytes:"NAME" length:4]; [e appendBytes:&l16 length:2]; [e appendBytes:name length:nameLen];
+        [e appendBytes:"NAME" length:4]; [e appendBytes:&l16 length:2]; [e appendBytes:name.UTF8String length:nameLen];
         const uint8_t type = (uint8_t)(i % 3);
         [e appendBytes:"TYPE" length:4]; [e appendBytes:&l1 length:2]; [e appendBytes:&type length:1];
         const uint64_t offt[3] = {0, 0, bitcodeOffset};
@@ -1145,7 +1145,7 @@ static NSData *rn_test_metallib(unsigned functions, uint64_t bitcodeOffset, uint
 
 static void test_metallib_without_caps(void) {
     NSError *error = nil;
-    NSData *big = rn_test_metallib(8193, 0, 8193);
+    NSData *big = rn_test_metallib(@"fn_", 8193, 0, 8193);
     RedNaviMTLLibrary *lib = [[RedNaviMTLLibrary alloc] initWithDevice:nil data:big error:&error];
     assert(lib && !error && lib.functionNames.count == 8193);
     assert([lib.functionNames.lastObject isEqualToString:@"fn_08192"]);
@@ -1157,13 +1157,78 @@ static void test_metallib_without_caps(void) {
     assert(rn_metallib_parse(big.bytes, big.length, NULL, 0, &count) == 0 && count == 8193);
 
     error = nil;
-    assert(![[RedNaviMTLLibrary alloc] initWithDevice:nil data:rn_test_metallib(3, 0, 4) error:&error] && error);
+    assert(![[RedNaviMTLLibrary alloc] initWithDevice:nil data:rn_test_metallib(@"fn_", 3, 0, 4) error:&error] && error);
     error = nil;
     assert(![[RedNaviMTLLibrary alloc] initWithDevice:nil data:[big subdataWithRange:NSMakeRange(0, 0x58 + 4 + 40)] error:&error] && error);
     error = nil;
-    assert(![[RedNaviMTLLibrary alloc] initWithDevice:nil data:rn_test_metallib(2, 2, 2) error:&error] && error);   // the bitcode span leaves the declared section
-    NSData *tiny = rn_test_metallib(1, 0, 1);
+    assert(![[RedNaviMTLLibrary alloc] initWithDevice:nil data:rn_test_metallib(@"fn_", 2, 2, 2) error:&error] && error);   // the bitcode span leaves the declared section
+    NSData *tiny = rn_test_metallib(@"fn_", 1, 0, 1);
     assert(rn_metallib_parse(tiny.bytes, tiny.length, NULL, 0, &count) == 0 && count == 1);
+}
+
+// External Metal functions expose a name, a stage and their compiler payload.
+@interface RNHostFunctionCarrier : NSObject
+@property(copy) NSString *name;
+@property MTLFunctionType functionType;
+@property(copy) NSData *bitcodeData;
+@end
+@implementation RNHostFunctionCarrier
+@end
+
+static void test_embedded_function_lookup(void) {
+    RNHostFunctionCarrier *carrier = [RNHostFunctionCarrier new];
+    carrier.name = @"fn_00000";
+    carrier.functionType = MTLFunctionTypeVertex;
+    carrier.bitcodeData = rn_test_metallib(@"fn_", 1, 0, 1);
+    NSData *air = [NSData dataWithBytes:"BC\xC0\xDE" length:4];
+    RedNaviMTLFunction *vertex = rn_ensure_function(nil, carrier);
+    assert(vertex && [vertex->name isEqual:carrier.name] && vertex->type == carrier.functionType);
+    assert([vertex->bitcode isEqual:air]);
+
+    carrier.name = @"missing";
+    assert(!rn_ensure_function(nil, carrier));
+    carrier.name = nil;
+    assert(!rn_ensure_function(nil, carrier));
+    carrier.name = @"fn_00000";
+    carrier.functionType = MTLFunctionTypeFragment;
+    assert(!rn_ensure_function(nil, carrier));
+
+    MTLRenderPipelineDescriptor *render = [MTLRenderPipelineDescriptor new];
+    render.vertexFunction = (id)vertex;
+    render.fragmentFunction = (id)carrier;
+    NSError *error = nil;
+    assert(!rn_render_pso_from_descriptor(nil, render, NULL, &error));
+    assert([error.domain isEqual:MTLLibraryErrorDomain] && error.code == MTLLibraryErrorFunctionNotFound);
+
+    carrier.bitcodeData = rn_test_metallib(@"fn_", 3, 0, 3);
+    carrier.name = @"fn_00001";
+    RedNaviMTLFunction *fragment = rn_ensure_function(nil, carrier);
+    assert(fragment && [fragment->name isEqual:carrier.name] && fragment->type == MTLFunctionTypeFragment);
+    carrier.name = @"absent";
+    assert(!rn_ensure_function(nil, carrier));
+
+    carrier.functionType = MTLFunctionTypeKernel;
+    carrier.bitcodeData = [NSData dataWithBytes:"MTLB" length:4];
+    assert(!rn_ensure_function(nil, carrier));
+    error = nil;
+    assert(!rn_pso_from_function(nil, carrier, NULL, &error));
+    assert([error.domain isEqual:MTLLibraryErrorDomain] && error.code == MTLLibraryErrorFunctionNotFound);
+
+    // Two entries share the entire prefix that the old 128-byte parser buffer could hold.
+    NSString *prefix = [@"x" stringByPaddingToLength:127 withString:@"x" startingAtIndex:0];
+    carrier.bitcodeData = rn_test_metallib(prefix, 2, 0, 2);
+    carrier.functionType = MTLFunctionTypeFragment;
+    carrier.name = [prefix stringByAppendingString:@"00001"];
+    RedNaviMTLFunction *longName = rn_ensure_function(nil, carrier);
+    assert(longName && [longName.name isEqual:carrier.name]);
+    carrier.name = prefix;
+    assert(!rn_ensure_function(nil, carrier));
+
+    carrier.functionType = MTLFunctionTypeKernel;
+    carrier.name = @"raw_kernel";
+    carrier.bitcodeData = air;
+    RedNaviMTLFunction *raw = rn_ensure_function(nil, carrier);
+    assert(raw && [raw->bitcode isEqual:air] && [raw->name isEqual:carrier.name] && raw->type == carrier.functionType);
 }
 
 static void test_function_constant_storage(void) {
@@ -3193,9 +3258,9 @@ static int apple_msaa_all(const char *what, id<MTLTexture> tex, uint32_t want) {
     return 1;
 }
 
-static int apple_msaa_main(const char *libPath, const char *seedPath, const char *dir) {
+static int apple_msaa_main(const char *libPath, const char *seedPath, const char *dir, BOOL hardware) {
     @autoreleasepool {
-        if (!rn_test_swiftshader_dir(dir)) return 2;
+        if (!(hardware ? offscreen_test_radv_dir(dir) : rn_test_swiftshader_dir(dir))) return 2;
         if (rn_env_flags()->framebufferFetch) { fprintf(stderr, "apple-msaa requires framebuffer fetch disabled (RN_MTL_FRAMEBUFFER_FETCH=0): it reads a different texture, not [[color(n)]]\n"); return 2; }
         NSData *blob = [NSData dataWithContentsOfFile:@(libPath)], *seedBits = [NSData dataWithContentsOfFile:@(seedPath)];
         if (!blob.length || !seedBits.length) { fprintf(stderr, "cannot read the metallib or the seed bitcode\n"); return 1; }
@@ -3210,8 +3275,20 @@ static int apple_msaa_main(const char *libPath, const char *seedPath, const char
         }
         // the read pipeline: Apple's own pair, one single-sample BGRA8 target; the reflection must show texture 0 as a multisample texture
         MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
-        rd.vertexFunction = (id)vs; rd.fragmentFunction = (id)fs;
+        rd.vertexFunction = (id)vs;
         rd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        RedNaviMTLRenderPipelineState *vertexOnly = rn_render_pso_from_descriptor(nil, rd, NULL, &error);
+        if (!vertexOnly || vertexOnly->dead || error) { fprintf(stderr, "could not build the vertex-only control\n"); return 1; }
+        RNHostFunctionCarrier *carrier = [RNHostFunctionCarrier new];
+        carrier.bitcodeData = blob;
+        carrier.functionType = MTLFunctionTypeFragment;
+        carrier.name = @"absent_fragment";
+        rd.fragmentFunction = (id)carrier;
+        if (rn_render_pso_from_descriptor(nil, rd, NULL, &error) || error.code != MTLLibraryErrorFunctionNotFound) {
+            fprintf(stderr, "a missing fragment was accepted after caching a vertex-only pipeline\n");
+            return 1;
+        }
+        carrier.name = fs.name;
         MTLRenderPipelineReflection *refl = nil;
         RedNaviMTLRenderPipelineState *readPso = rn_render_pso_from_descriptor(nil, rd, &refl, &error);
         if (!readPso || readPso->dead || !refl) { fprintf(stderr, "the plug-in's pipeline builder refused Apple's read pipeline or gave no reflection: %s\n", error.description.UTF8String ?: "dead pipeline"); return 1; }
@@ -3242,7 +3319,8 @@ static int apple_msaa_main(const char *libPath, const char *seedPath, const char
         // trial 2: a clear only (no draws) to a uniform green, read by the same pipeline
         if (!apple_msaa_pass(q, (id)ms, MTLClearColorMake(0, 1, 0, 1), nil, nil, "the clear pass") ||
             !apple_msaa_pass(q, (id)out, distinct, (id)readPso, (id)ms, "Apple's read pass after a clear") || !apple_msaa_all("the cleared texture", (id)out, 0xff00ff00)) return 1;
-        puts("apple-msaa: Apple's precompiled texture2d_ms read shader (VFX default.metallib) through the plug-in on SwiftShader: reflection shows a multisample texture, the mean of the synthetic 4-sample seed is 0xff330099 on all 256 pixels, a uniform clear reads back uniform green");
+        printf("apple-msaa (%s): rejected the missing fragment, resolved the VFX multisample reader, and matched both 256-pixel readbacks\n",
+               hardware ? "RX 7600" : "SwiftShader");
         return 0;
     }
 }
@@ -3257,6 +3335,15 @@ static int read_library(const char *path) {
         for (NSString *name in @[lib.functionNames.firstObject, lib.functionNames.lastObject]) {
             RedNaviMTLFunction *f = (RedNaviMTLFunction *)[lib newFunctionWithName:name];
             if (!f || !f->bitcode.length) { fprintf(stderr, "function %s has no bitcode\n", name.UTF8String); return 1; }
+            RNHostFunctionCarrier *carrier = [RNHostFunctionCarrier new];
+            carrier.name = name;
+            carrier.functionType = f.functionType;
+            carrier.bitcodeData = blob;
+            RedNaviMTLFunction *embedded = rn_ensure_function(nil, carrier);
+            if (!embedded || ![embedded->bitcode isEqual:f->bitcode] || ![embedded.name isEqual:name]) {
+                fprintf(stderr, "embedded library returned the wrong entry for %s\n", name.UTF8String);
+                return 1;
+            }
         }
         printf("%s: %lu functions, first %s, last %s: OK\n", path, (unsigned long)lib.functionNames.count, lib.functionNames.firstObject.UTF8String, lib.functionNames.lastObject.UTF8String);
     }
@@ -3525,8 +3612,11 @@ int main(int argc, char **argv, char **envp) {
         if (argc != 4) { fprintf(stderr, "usage: %s %s grid.bc DIR\n", argv[0], argv[1]); return 2; }
         return compute_grid_main(argv[2], argv[3], !strcmp(argv[1], "--compute-grid-radv"));
     }
-    if (argc >= 2 && !strcmp(argv[1], "--apple-msaa") && argc != 5) { fprintf(stderr, "usage: %s --apple-msaa FILE.metallib SEED.bc DIR\n", argv[0]); return 2; }
-    if (argc == 5 && !strcmp(argv[1], "--apple-msaa")) return apple_msaa_main(argv[2], argv[3], argv[4]);
+    if (argc >= 2 && (!strcmp(argv[1], "--apple-msaa") || !strcmp(argv[1], "--apple-msaa-radv"))) {
+        if (argc == 5) return apple_msaa_main(argv[2], argv[3], argv[4], !strcmp(argv[1], "--apple-msaa-radv"));
+        fprintf(stderr, "usage: %s %s FILE.metallib SEED.bc DIR\n", argv[0], argv[1]);
+        return 2;
+    }
     if (argc >= 2 && !strcmp(argv[1], "--depth-compare") && (argc < 4 || argc > 5 || (argc == 5 && strcmp(argv[4], "function-unreported")))) { fprintf(stderr, "usage: %s --depth-compare compare.bc DIR [function-unreported]\n", argv[0]); return 2; }
     if (argc >= 4 && !strcmp(argv[1], "--depth-compare")) return depth_compare_main(argv[2], argv[3], argc == 4);
     if (argc >= 2 && !strcmp(argv[1], "--kernel-facts") && (argc < 4 || argc > 5 || (argc == 5 && strcmp(argv[4], "unreported")))) { fprintf(stderr, "usage: %s --kernel-facts facts.bc DIR [unreported]\n", argv[0]); return 2; }
@@ -3561,6 +3651,7 @@ int main(int argc, char **argv, char **envp) {
         test_encoder_execution_status();
         test_texel_backing_in_no_copy_set();
         test_metallib_without_caps();
+        test_embedded_function_lookup();
         test_function_constant_storage();
         test_inline_descriptor_encoder();
         test_counter_op_import_segment();

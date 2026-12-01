@@ -26,20 +26,22 @@ int rn_metallib_parse(const uint8_t *d, size_t n, rn_mtl_func *out, unsigned max
         rn_mtl_func fn;
         memset(&fn, 0, sizeof(fn));
         uint64_t offt[3] = {0, 0, 0};
-        int have_name = 0, have_offt = 0, have_size = 0;
+        int have_offt = 0, have_size = 0, have_type = 0;
         while (e - q >= 4) {
             if (!memcmp(q, "ENDT", 4)) break;
             if (e - q < 6) return 3;
             const uint32_t len = rd16(q + 4);
             const uint8_t *data = q + 6;
             if ((uint64_t)(e - data) < len) return 3;
-            if (!memcmp(q, "NAME", 4) && len > 0) { size_t l = len < sizeof(fn.name) ? len : sizeof(fn.name) - 1; memcpy(fn.name, data, l); fn.name[l] = 0; have_name = 1; }
-            else if (!memcmp(q, "TYPE", 4) && len >= 1) fn.type = data[0];
+            if (!memcmp(q, "NAME", 4)) {
+                if (!len || !data[0] || !memchr(data, 0, len)) return 4;
+                fn.name = (const char *)data;
+            } else if (!memcmp(q, "TYPE", 4) && len >= 1) { fn.type = data[0]; have_type = 1; }
             else if (!memcmp(q, "OFFT", 4) && len >= 24) { for (int i = 0; i < 3; i++) offt[i] = rd64(data + 8 * i); have_offt = 1; }
             else if (!memcmp(q, "MDSZ", 4) && len >= 8) { fn.bitcode_size = rd64(data); have_size = 1; }
             q = data + len;
         }
-        if (!have_name || !have_offt || !have_size) return 4;
+        if (!fn.name || !have_type || !have_offt || !have_size) return 4;
         if (offt[2] > bc_size || fn.bitcode_size > bc_size - offt[2] || fn.bitcode_size < 4) return 5;
         fn.bitcode_off = bc_off + offt[2];
         // LLVM bitcode, plain ("BC" 0xC0DE) or in the wrapper (0x0B17C0DE)

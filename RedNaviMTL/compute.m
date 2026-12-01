@@ -8738,7 +8738,11 @@ static RedNaviMTLFunction *rn_gl_function(id f, id<MTLDevice> dev, NSString **wh
     NSMutableArray *nm = [NSMutableArray new];
     for (unsigned i = 0; i < cnt; i++) {
         RedNaviMTLFunction *f = [RedNaviMTLFunction new];
-        f->name = @(fn[i].name);
+        f->name = [NSString stringWithUTF8String:fn[i].name];
+        if (!f->name) {
+            if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:@{NSLocalizedDescriptionKey: @"invalid UTF-8 in metallib function name"}];
+            return nil;
+        }
         f->type = (MTLFunctionType)(fn[i].type + 1);       // the container has 0 vertex, 1 fragment, 2 kernel
         f->bitcode = [blob subdataWithRange:NSMakeRange(fn[i].bitcode_off, fn[i].bitcode_size)];
         f->dev = d;
@@ -9296,14 +9300,12 @@ static RedNaviMTLFunction *rn_ensure_function(id<MTLDevice> dev, id fobj) {
     if ([fobj respondsToSelector:@selector(name)] && [fobj respondsToSelector:@selector(functionType)]) {
         NSString *fname = [fobj name];
         NSData *bc = rn_extract_function_bitcode(fobj);
-        if (bc.length >= 4 && memcmp(bc.bytes, "MTLB", 4) == 0) {
-            NSError *libErr = nil;
-            RedNaviMTLLibrary *lib = [[RedNaviMTLLibrary alloc] initWithDevice:dev data:bc error:&libErr];
-            if (lib) {
-                RedNaviMTLFunction *found = (RedNaviMTLFunction *)[lib newFunctionWithName:fname];
-                if (!found && lib->names.count == 1) found = (RedNaviMTLFunction *)[lib newFunctionWithName:lib->names[0]];
-                if (found) return found;
-            }
+        if (!fname.length) return nil;
+        if (bc.length >= 4 && (!memcmp(bc.bytes, "MTLB", 4) || !memcmp(bc.bytes, "\xca\xfe\xba\xbe", 4))) {
+            RedNaviMTLLibrary *lib = [[RedNaviMTLLibrary alloc] initWithDevice:dev data:bc error:NULL];
+            RedNaviMTLFunction *found = (RedNaviMTLFunction *)[lib newFunctionWithName:fname];
+            // The carrier identifies one entry. Only its extracted AIR may reach the translator.
+            return found && found->type == [fobj functionType] ? found : nil;
         }
         if (bc.length) {
             RedNaviMTLFunction *fn = [RedNaviMTLFunction new];
@@ -9455,12 +9457,21 @@ static void rn_compute_pso_cache_store(NSData *key, RedNaviMTLComputePipelineSta
     os_unfair_lock_unlock(&g_compute_pso_lock);
 }
 
+static NSError *rn_unresolved_function_error(NSString *stage) {
+    NSString *reason = [NSString stringWithFormat:@"Could not resolve the supplied %@ function by name and stage", stage];
+    return [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorFunctionNotFound userInfo:@{NSLocalizedDescriptionKey: reason}];
+}
+
 // A compute pipeline state from a function of a library: the function's bitcode goes to the translator (rn_air.h), the SPIR-V to RADV.
 static id rn_pso_from_function_opts(id<MTLDevice> dev, id fobj, NSString *label, NSUInteger maxTotalThreads,
                                      MTLComputePipelineReflection * __autoreleasing *reflection, NSError **error) {
     if (error) *error = nil;
     if (reflection) *reflection = nil;
     RedNaviMTLFunction *f = rn_ensure_function(dev, fobj);
+    if (fobj && !f) {
+        if (error) *error = rn_unresolved_function_error(@"compute");
+        return nil;
+    }
     NSString *why = nil;
     if (!f) why = @"the function is not from a RedNavi library";
     else if (f->type != MTLFunctionTypeKernel) why = @"only kernel functions are supported";
@@ -9843,6 +9854,13 @@ static id rn_render_pso_from_descriptor(id<MTLDevice> dev, MTLRenderPipelineDesc
     NSString *why = nil;
     id rawFn[2] = {desc.vertexFunction, desc.fragmentFunction};
     RedNaviMTLFunction *fn[2] = {rn_ensure_function(dev, rawFn[0]), rn_ensure_function(dev, rawFn[1])};
+    // A supplied but unresolved fragment must never hit a cached vertex-only pipeline.
+    for (unsigned stage = 0; stage < 2; stage++) {
+        if (rawFn[stage] && !fn[stage]) {
+            if (error) *error = rn_unresolved_function_error(stage ? @"fragment" : @"vertex");
+            return nil;
+        }
+    }
     NSArray<RedNaviMTLBinding *> *stageBindings[2] = {nil, nil};
     rn_vk *vk = rn_vk_shared();
     // The translator is loaded here, before its state is looked at: registering the device only stores the handles.
@@ -9932,7 +9950,6 @@ static id rn_render_pso_from_descriptor(id<MTLDevice> dev, MTLRenderPipelineDesc
         }
         for (int s = 0; s < 2 && !why; s++) {
             if (!rawFn[s]) continue;
-            if (!fn[s]) { why = @"the function is not from a RedNavi library"; break; }
             if (fn[s]->type != (s ? MTLFunctionTypeFragment : MTLFunctionTypeVertex)) { why = @"the function has the wrong type for its stage"; break; }
             uint32_t *spv = stageSpv[s];
             size_t spvBytes = stageBytes[s];
