@@ -55,7 +55,7 @@ diff --git a/src/amd/common/apple/ac_apple_iokit.c b/src/amd/common/apple/ac_app
 new file mode 100644
 --- /dev/null
 +++ b/src/amd/common/apple/ac_apple_iokit.c
-@@ -0,0 +1,2172 @@
+@@ -0,0 +1,2174 @@
 +// SPDX-License-Identifier: BSD-3-Clause
 +// Copyright (c) 2026 Helemen7 and RedNavi contributors
 +
@@ -165,7 +165,9 @@ new file mode 100644
 +
 +/* The display geometry as the last opened device saw it. RADV opens a device to probe the physical device and closes it again before the logical device exists, but the surface
 + * queries of a swapchain come in between. */
-+static struct { uint32_t width, height, pitch, surfaces; } display_info;int ac_drm_query_pci_bus_info(ac_drm_device *dev, struct radeon_info *info)
++static struct { uint32_t width, height, pitch, surfaces; } display_info;
++
++int ac_drm_query_pci_bus_info(ac_drm_device *dev, struct radeon_info *info)
 +{
 +   uint16_t domain = 0;
 +   uint8_t bus = 0, device = 0, function = 0;

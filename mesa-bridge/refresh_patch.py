@@ -47,7 +47,7 @@ def bridge_for_mesa(source):
     if source.count(include) != 1 or source.count(definitions) != 1:
         raise ValueError("cannot place the Mesa GPU-info glue in ac_apple_iokit.c")
     source = source.replace(include, include + '#include "ac_gpu_info.h"\n')
-    return source.replace(definitions, MESA_GPU_INFO + definitions)
+    return source.replace(definitions, "\n\n" + MESA_GPU_INFO + definitions)
 
 
 def refresh(patch, tree=None):
