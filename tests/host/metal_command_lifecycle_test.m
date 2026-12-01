@@ -1570,6 +1570,8 @@ static void test_queued_drawable_presents(void) {
     RNRecordingDrawable *never = [RNRecordingDrawable new];
     [failed presentDrawable:never];
     [failed fail:@"test failure"];
+    [failed fail:@"subsequent cleanup failure"];
+    assert([failed.error.localizedDescription isEqualToString:@"test failure"]);
     [failed presentQueuedDrawables];
     assert(!never->calls.count);
 

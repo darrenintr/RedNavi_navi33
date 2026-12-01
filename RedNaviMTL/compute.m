@@ -2033,12 +2033,16 @@ static BOOL rn_call_shared_surface(io_connect_t conn, uint32_t op, const RedNavi
     return YES;
 }
 
+typedef struct {
+    __unsafe_unretained RedNaviMTLTexture *texture;
+    struct rn_uc_dcn_lease lease;
+    BOOL skipWriteback;
+} RNScanoutCopy;
+
 static void rn_encode_shared_surface_exports(rn_vk_render_batch *batch, io_connect_t sharedConn,
-    NSOrderedSet<RedNaviMTLTexture *> *written, const void *scanoutCopiesRaw, unsigned scanoutCount,
+    NSOrderedSet<RedNaviMTLTexture *> *written, const RNScanoutCopy *scanCopies, unsigned scanoutCount,
     NSSet<RedNaviMTLTexture *> *disallowed, NSMutableSet<RedNaviMTLTexture *> * __strong *exportedOut) {
     if (!batch || !sharedConn || !written.count || !rn_env_flags()->gpuSharedSurface) return;
-    typedef struct { __unsafe_unretained RedNaviMTLTexture *texture; struct rn_uc_dcn_lease lease; BOOL skipWriteback; } ScanCopyView;
-    const ScanCopyView *scanCopies = (const ScanCopyView *)scanoutCopiesRaw;
     rn_vk *vk = rn_vk_shared();
     if (!vk) return;
     for (RedNaviMTLTexture *t in written) {
@@ -2111,12 +2115,6 @@ static BOOL rn_stage_scanout(rn_vk *vk, io_connect_t connection, RedNaviMTLTextu
     return rn_scanout_finish(connection, lease, seed, copied) == kIOReturnSuccess;
 }
 
-typedef struct {
-    __unsafe_unretained RedNaviMTLTexture *texture;
-    struct rn_uc_dcn_lease lease;
-    BOOL skipWriteback;
-} RNScanoutCopy;
-
 typedef kern_return_t (*RNScanoutFinishFn)(io_connect_t, struct rn_uc_dcn_lease, uint32_t, BOOL);
 
 static BOOL rn_finish_scanout_copies(io_connect_t connection, const RNScanoutCopy *copies, unsigned count,
@@ -2135,7 +2133,8 @@ static BOOL rn_finish_scanout_copies(io_connect_t connection, const RNScanoutCop
 }
 
 static unsigned rn_encode_scanout_copies(rn_vk_render_batch *batch, io_connect_t connection,
-    NSOrderedSet<RedNaviMTLTexture *> *written, RNScanoutCopy copies[2], NSMutableSet<RedNaviMTLTexture *> *unobserved) {
+    NSOrderedSet<RedNaviMTLTexture *> *written, RNScanoutCopy copies[2], NSMutableSet<RedNaviMTLTexture *> *unobserved,
+    BOOL *abortFailed) {
     unsigned count = 0;
     const BOOL skip = rn_env_flags()->skipScanoutReadback;
     for (RedNaviMTLTexture *texture in written) {
@@ -2151,7 +2150,10 @@ static unsigned rn_encode_scanout_copies(rn_vk_render_batch *batch, io_connect_t
         if (result == kIOReturnNotFound || result == kIOReturnBadArgument || result == kIOReturnUnsupported) [unobserved addObject:texture];
         if (result != kIOReturnSuccess) continue;
         if (!rn_vk_render_batch_scanout(batch, texture->img, lease.surface)) {
-            rn_scanout_finish(connection, lease, 0, NO);
+            if (rn_scanout_finish(connection, lease, 0, NO) != kIOReturnSuccess) {
+                *abortFailed = YES;
+                break;
+            }
             continue;
         }
         if (skip) rn_vk_render_batch_skip_readback(batch, texture->img);
@@ -7333,10 +7335,15 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
     rn_log("command buffer failed: %s", why.UTF8String);
     NSError *error = [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey: why}];
     @synchronized(self) {
-        err = error;
-        if (failPhase < 0) { failPhase = execPhase; failIndex = execIndex; failBatchFirst = batchFirst; failInfo = openInfo; }   // where the first failure happened
+        if (failPhase < 0) {
+            err = error;
+            failPhase = execPhase;
+            failIndex = execIndex;
+            failBatchFirst = batchFirst;
+            failInfo = openInfo;
+        }
+        st = MTLCommandBufferStatusError;
     }
-    st = MTLCommandBufferStatusError;
 }
 // The buffers over the caller's memory that this command buffer uses: the ones bound in the dispatches and in the draws, and the ones a blit copies. A buffer that is not in
 // this set is not copied at all: the copy of a buffer of another command buffer may be the copy of memory that is gone.
@@ -7921,7 +7928,16 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
             }
             if (++passCount == batchLimit || rec == lastRecord || st == MTLCommandBufferStatusError) {
                 if (direct && rec == lastRecord && st != MTLCommandBufferStatusError) {
-                    scanoutCount = rn_encode_scanout_copies(renderBatch, direct, surfWritten, scanout.copies, unobserved);
+                    BOOL abortFailed = NO;
+                    scanoutCount = rn_encode_scanout_copies(renderBatch, direct, surfWritten, scanout.copies, unobserved, &abortFailed);
+                    if (abortFailed) {
+                        [self fail:@"the display rejected a scanout lease abort"];
+                        rn_vk_render_batch_abort(renderBatch);
+                        renderBatch = NULL;
+                        rn_finish_uploads(vk, renderUploads, YES);
+                        if (deferredDma.count) rn_finish_dma_import(&deferredDma, NO);
+                        break;
+                    }
                     if (env->skipScanoutSourceReadback) {
                         RNRenderPass *finalPass = rec;
                         NSMutableSet *sampledForScanout = [NSMutableSet new];
