@@ -1,5 +1,4 @@
-"""Host source audit of the queue-hang policy: the Navi 32 SDMA queue reset
-must not run on Navi 33, whose compute queue belongs to the MES."""
+"""Host source checks of the Navi 33 watchdog and DMA quarantine gates."""
 from pathlib import Path
 import unittest
 
@@ -24,18 +23,27 @@ class QueueHangGateSourceTests(unittest.TestCase):
     def test_wait_seq_consults_the_policy(self):
         block = self.case("case RN_UC_WAIT_SEQ:", "case RN_UC_PRESENT:")
         self.assertIn("rn_queue_hang::inspect", block)
-        self.assertIn("rn_queue_hang::lostRange", block)
+        self.assertIn("watchdogTimedOut && !o->reached ? kIOReturnTimeout", block)
 
     def test_wait_seq_resets_only_where_the_policy_allows_it(self):
         block = self.case("case RN_UC_WAIT_SEQ:", "case RN_UC_PRESENT:")
         hang = block[block.index("if (!hangChecked && elapsedMs >= gpuOwner->hangMs"):]
-        # The reset is behind the decision that says a reset exists on this
-        # card, and nowhere else.
-        self.assertLess(hang.index("mayResetHardware"), hang.index("resetGfxQueue("))
-        self.assertLess(hang.index("mayResetHardware"), hang.index("resetQueue("))
-        tail = hang[hang.index("mustReportLost"):]
-        self.assertNotIn("resetQueue(", tail)
-        self.assertNotIn("resetGfxQueue(", tail)
+        branch = hang[hang.index("Action::ReportTimeout"):hang.index("uint32_t info[4]")]
+        self.assertIn("dmaStalled = true;", branch)
+        self.assertIn("break;", branch)
+        self.assertNotIn("rn_navi33_mes_reset(", block)
+        self.assertNotIn("markWorkLost", block)
+
+    def test_busy_close_retains_maps_and_blocks_vmid_eviction(self):
+        close = self.case("void freeAll(bool gpuIdle)", "uint32_t fenceNow()")
+        self.assertLess(close.index("(gpuIdle || !gpuOwner->navi33Card)"), close.index("unmapSlot(i)"))
+        self.assertIn("vmFree(releaseSlot, !gpuIdle)", close)
+        release = self.case("bool RedNaviProbe::navi33VmGive", "bool RedNaviProbe::registerClientLocked")
+        self.assertLess(release.index("if (!forceTaint"), release.index("rn_navi33_vm_bind("))
+        self.assertIn("navi33VmMux.taintHwVmid", release)
+        self.assertIn("navi33VmPoolPages.quarantine", release)
+        bind = self.case("RedNaviProbe::VmBindStatus RedNaviProbe::navi33VmBindForSubmit", "bool RedNaviProbe::navi33VmMap")
+        self.assertIn("return c && c->gpuIdleLocked();", bind)
 
     def test_client_close_drains_active_waits(self):
         block = self.case("IOReturn clientClose()", "IOReturn clientMemoryForType(")
@@ -46,24 +54,37 @@ class QueueHangGateSourceTests(unittest.TestCase):
         self.assertLess(block.index("while (activeWaits > 0)"), block.index("gpuIdleLocked()"))
         self.assertLess(block.index("gpuIdleLocked()"), block.index("freeAll(gpuIdle);"))
 
-    def test_wait_seq_reports_the_work_as_lost_on_navi33(self):
-        block = self.case("case RN_UC_WAIT_SEQ:", "case RN_UC_PRESENT:")
-        tail = block[block.index("mustReportLost"):]
-        self.assertIn("lostRange(", tail)
-        self.assertIn("lostFrom", tail)
-        self.assertIn("gfxLostFrom", tail)
+    def test_closed_navi33_producer_needs_a_real_fence_to_signal(self):
+        close = self.case("void freeAll(bool gpuIdle)", "uint32_t fenceNow()")
+        self.assertLess(close.index("retireSharedWork();"), close.index("unregisterClientLocked("))
+        retire = self.case("void retireSharedWork()", "void dropSharedSyncRef(")
+        self.assertIn("s.binSignaled = reached(s.binSeq);", retire)
+        self.assertIn("reached(pending.seq)", retire)
+        foreign = self.case("bool RedNaviProbe::foreignReached", "void RedNaviProbe::releaseAllSharedSurfaces")
+        self.assertIn("return !navi33Card;", foreign)
 
-    def test_explicit_queue_reset_uses_the_mes_reset_on_navi33(self):
+    def test_explicit_navi33_reset_requires_a_drained_compute_queue(self):
         block = self.case("case RN_UC_QUEUE_RESET:", "case RN_UC_DIAG:")
-        self.assertIn("navi33Card", block)
-        self.assertIn("rn_navi33_mes_reset(", block)
-        # The Navi 33 branch comes before the Navi 32 reset it keeps away from.
-        self.assertLess(block.index("rn_navi33_mes_reset("), block.index("resetQueue("))
+        reset = block.index("rn_navi33_mes_reset(")
+        for guard in ("!admin", "RN_UC_RESET_UNSUPPORTED", "navi33UnconfirmedDmaOnClose",
+                      "client->reached(client->seqSubmitted)", "if (!drained)"):
+            self.assertLess(block.index(guard), reset)
+        self.assertLess(reset, block.index("resetQueue("))
+        self.assertIn("else if (reset.step != 0) gpuOwner->navi33MesResetFailed = true;", block)
 
-    def test_watchdog_uses_the_mes_reset_on_navi33(self):
-        block = self.case("case RN_UC_WAIT_SEQ:", "case RN_UC_PRESENT:")
-        self.assertIn("rn_navi33_mes_reset(", block)
-        self.assertIn("Action::ResetMesQueue", block)
+    def test_shared_surface_lab_gates_both_operations_and_unpublishes_quarantined_bos(self):
+        for start, end, operation in (
+            ("case RN_UC_SHARED_SURFACE:", "case RN_UC_SMU_TELEMETRY:", "handleSharedSurface("),
+            ("if ((in.address & RN_SHARED_SURFACE_HOST_TAG)", "if (!gpuOwner->navi33Card || !gpuOwner->navi33HostImportEnabled",
+             "importNavi33SharedSurfaceBo("),
+        ):
+            block = self.case(start, end)
+            self.assertLess(block.index("!gpuOwner->navi33SharedSurfaceLabEnabled"), block.index(operation))
+            self.assertLess(block.index("!admin"), block.index(operation))
+        quarantine = self.case("void RedNaviProbe::quarantineBoLocked", "void RedNaviProbe::destroyBoLocked")
+        self.assertIn("sharedSurfaces.dropSlot(", quarantine)
+        importer = self.case("int RedNaviProbe::importNavi33SharedSurfaceBo", "IOReturn RedNaviProbe::exportBo")
+        self.assertIn("bos[idx].quarantined", importer)
 
     def test_policy_header_has_no_driver_dependency(self):
         text = POLICY.read_text(encoding="utf-8")

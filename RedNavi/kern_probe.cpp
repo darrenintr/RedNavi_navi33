@@ -681,6 +681,8 @@ class RedNaviProbe : public IOService {
     uint32_t navi33QueueLost {0};
     uint32_t navi33QueueResets {0};     // the MES queue was reset and mapped again
     uint32_t navi33ResetRefused {0};
+    bool navi33UnconfirmedDmaOnClose {false}; // queueLock; a closed client may still own work on a ring
+    bool navi33MesResetFailed {false};       // queueLock; compute queue state is unknown until reboot
     // P6.5 software-only VRAM reservation. These offsets are bookkeeping
     // claims only; P4 never writes them or exposes them to the GPU.
     bool navi33VramLedgerOwned {false};
@@ -942,6 +944,7 @@ class RedNaviProbe : public IOService {
     RNBo *bos {nullptr};
     uint64_t boBytes {0};                                 // host memory wired for buffers now
     bool navi33HostImportEnabled {false};
+    bool navi33SharedSurfaceLabEnabled {false};
     uint64_t hostImportBytes {0};
     uint64_t boBudget {2048ull << 20};                    // and the most it may be: wired memory is not swappable (boot-arg rednavi_bo_budget_mb)
     uint32_t boCount {0};
@@ -1133,6 +1136,7 @@ class RedNaviProbe : public IOService {
     void destroyBoLocked(int idx);
     void destroyBo(int idx);                       // invalidates the PTEs, flushes, then releases the pages; the slot is reused, the GPU addresses never are
     void quarantineBo(int idx);                    // retains backing and DMA mappings when GPU completion or TLB flush cannot be confirmed (ADA-049)
+    void quarantineBoLocked(int idx);
     // Cross-connection sharing (rednavi_share=1): shareLock guards the shared syncobj table and the token mixers. It exists
     // only when shareEnabled; with the boot-arg absent it stays null and no path takes it. The lock order is a client's `lock`,
     // then shareLock, then queueLock/boLock/navi33IrqLock.
@@ -5011,6 +5015,7 @@ class IOAccelRedNaviClient : public IOUserClient {
     IOLock *lock {nullptr};
     uint32_t activeWaits {0};                      // threads currently waiting with `lock` released
     bool closing {false};                          // set by clientClose() under `lock`; waiters abort and wake clientClose
+    bool dmaStalled {false};                       // watchdog saw no progress; require real retirement before changing mappings
     uint8_t waitEvent {0};                         // sleep channel for bounded waits and close/signal wakeups
     int *boIdx {nullptr};                          // handle - 1 -> index in the probe's buffer table, -1 for a free handle
     uint32_t boUsed {0};
@@ -5028,7 +5033,6 @@ class IOAccelRedNaviClient : public IOUserClient {
     uint32_t vcnSeqSubmitted {0};                  // the VCN unified queue's: bits 31:30 set (0xc0000000)
     uint32_t lostFrom {1}, lostTo {0};             // sequence numbers dropped by the last queue reset (none when lostFrom > lostTo)
     uint32_t gfxLostFrom {1}, gfxLostTo {0};       // the same for the graphics queue (numbers with bit 31 set)
-    uint32_t vcnLostFrom {1}, vcnLostTo {0};       // the same for the VCN queue (numbers with bits 31:30 set)
     bool controlOnly {false};                      // RN_UC_TYPE_CONTROL: metadata/scanout client without VMID or GART fence page
     bool retainedOwner {false};                    // true when attached to RedNaviAccel2 with a retained RedNaviProbe gpuOwner
     friend class RedNaviProbe;
@@ -5133,21 +5137,24 @@ class IOAccelRedNaviClient : public IOUserClient {
         IOLockUnlock(gpuOwner->queueLock);
         return true;
     }
-    void freeAll(bool gpuIdle = true) {
+    void freeAll(bool gpuIdle) {
         bool allUnmapsAcked = true;
-        for (uint32_t i = 0; i < kMaxMaps; i++) {
+        // Preserve the whole Navi 33 VM tree if DMA can still be walking it.
+        for (uint32_t i = 0; (gpuIdle || !gpuOwner->navi33Card) && i < kMaxMaps; i++) {
             if (maps[i].used) allUnmapsAcked = unmapSlot(i) && allUnmapsAcked;   // the GPU must not reach a page after it is released
         }
         // The references this connection holds on shared syncobjs go back; a shared entry is freed when the last one goes.
         // shareEnabled is fixed at start; with rednavi_share absent shareLock does not exist and no slot is shared.
         if (sync && gpuOwner->shareEnabled) {
             IOLockLock(gpuOwner->shareLock);
+            if (gpuOwner->navi33Card && clientRegIdx >= 0) retireSharedWork();
             for (uint32_t i = 0; i < kMaxSync; i++) if (sync[i].sharedIdx) dropSharedSyncRef(i);
             IOLockUnlock(gpuOwner->shareLock);
         }
         bool unregistered = false;
         IOLockLock(gpuOwner->queueLock);
         if (clientRegIdx >= 0) {
+            if (gpuOwner->navi33Card && !gpuIdle) gpuOwner->navi33UnconfirmedDmaOnClose = true;
             gpuOwner->unregisterClientLocked(this, clientRegIdx);
             clientRegIdx = -1;
             unregistered = true;
@@ -5190,6 +5197,7 @@ class IOAccelRedNaviClient : public IOUserClient {
             else gpuOwner->destroyBo(fenceIdx);
             fenceIdx = -1;
         }
+        if (teardown.quarantineBos) gpuOwner->publishNavi33VmTelemetry();
     }
     uint32_t fenceNow() const {
         return fenceIdx >= 0 ? *reinterpret_cast<volatile uint32_t *>(gpuOwner->bos[fenceIdx].md->getBytesNoCopy()) : 0;
@@ -5204,18 +5212,6 @@ class IOAccelRedNaviClient : public IOUserClient {
     }
     uint32_t fenceWord(uint32_t ring) const {
         return fenceIdx >= 0 ? *reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(gpuOwner->bos[fenceIdx].md->getBytesNoCopy()) + ring * 8) : 0;
-    }
-    // The queue is stuck and this card has no reset for it: the work that was
-    // queued did not run. The numbers between the fence and the last
-    // submitted one are marked lost and the fence moves to the last submitted
-    // number, so a program that waits is told the work was lost instead of
-    // waiting for ever.
-    void markWorkLost(const rn_queue_hang::LostRange &r, uint32_t ring) {
-        if (ring == 2u) { vcnLostFrom = r.from; vcnLostTo = r.to; }
-        else if (ring == 1u) { gfxLostFrom = r.from; gfxLostTo = r.to; }
-        else { lostFrom = r.from; lostTo = r.to; }
-        if (fenceIdx >= 0)
-            *reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(gpuOwner->bos[fenceIdx].md->getBytesNoCopy()) + ring * 8) = r.fence;
     }
     static bool seqDone(uint32_t fenceValue, uint32_t seq) {
         if ((seq & 0x80000000u) == 0u)
@@ -5277,6 +5273,30 @@ class IOAccelRedNaviClient : public IOUserClient {
     void signalNow(Syncobj &s, uint64_t point) {
         if (point == 0) { s.binSignaled = true; s.binSeq = 0; s.binOwner = 0; }
         else if (point > s.tlValue) s.tlValue = point;
+    }
+
+    // Freeze completed shared work before the producer's hardware fence goes
+    // away. An abandoned producer must never signal work it did not finish.
+    // Caller holds this client's lock and shareLock.
+    void retireSharedWork() {
+        if (!gpuOwner->syncShare) return;
+        for (uint32_t i = 0; i < RedNaviProbe::kMaxSyncShare; i++) {
+            RedNaviProbe::RNSyncShare &entry = gpuOwner->syncShare[i];
+            if (!entry.used) continue;
+            Syncobj &s = entry.sync;
+            if (s.binSeq && s.binOwner == ownerTag) {
+                s.binSignaled = reached(s.binSeq);
+                s.binSeq = 0;
+                s.binOwner = 0;
+            }
+            uint32_t keep = 0;
+            for (uint32_t j = 0; j < s.npend; j++) {
+                const auto pending = s.pend[j];
+                if (pending.owner != ownerTag) s.pend[keep++] = pending;
+                else if (reached(pending.seq) && pending.point > s.tlValue) s.tlValue = pending.point;
+            }
+            s.npend = keep;
+        }
     }
 
     // A client slot that points into the probe's shared table gives its reference back; the entry is freed when the last one goes.
@@ -5721,7 +5741,8 @@ public:
     }
     void free() APPLE_KEXT_OVERRIDE {
         if (gpuOwner) gpuOwner->clearFenceNotify(this);
-        if (lock && gpuOwner && boIdx && maps) freeAll();                // normally clientClose did it already
+        if (lock && gpuOwner && boIdx && maps && (clientRegIdx >= 0 || vmSlot > 0 || boUsed || fenceIdx >= 0))
+            freeAll(gpuIdleLocked());                                   // also cover failed start or close bypass
         if (retainedOwner && gpuOwner) { gpuOwner->release(); gpuOwner = nullptr; retainedOwner = false; }
         if (lock) { IOLockFree(lock); lock = nullptr; }
         if (boIdx) { IOFree(boIdx, sizeof(int) * kMaxHandles); boIdx = nullptr; }
@@ -5917,6 +5938,8 @@ public:
             if (sized(args, sizeof(rn_uc_bo_import_host), sizeof(rn_uc_bo_info))) {
                 const auto &in = *static_cast<const rn_uc_bo_import_host *>(args->structureInput);
                 if ((in.address & RN_SHARED_SURFACE_HOST_TAG) != 0) {
+                    if (!gpuOwner->navi33SharedSurfaceLabEnabled) { rc = kIOReturnUnsupported; break; }
+                    if (!admin) { rc = kIOReturnNotPrivileged; break; }
                     if (!gpuOwner->navi33Card || !vmCapable() || !in.size || (in.size & 4095) ||
                         in.size > rn_navi33::shared_surface::kMaxSingleBytes || (in.address & 4095)) {
                         rc = kIOReturnUnsupported;
@@ -5995,11 +6018,16 @@ public:
                 const uint32_t handle = static_cast<const rn_uc_bo_free *>(args->structureInput)->handle;
                 const int idx = boOf(handle);
                 if (idx < 0) break;
-                for (uint32_t i = 0; i < kMaxMaps; i++) if (maps[i].used && maps[i].handle == handle) unmapSlot(i);
-                gpuOwner->destroyBo(idx);
+                if (dmaStalled && !gpuIdleLocked()) { rc = kIOReturnBusy; break; }
+                bool unmapsAcked = true;
+                for (uint32_t i = 0; i < kMaxMaps; i++) {
+                    if (maps[i].used && maps[i].handle == handle) unmapsAcked = unmapSlot(i) && unmapsAcked;
+                }
+                if (unmapsAcked) gpuOwner->destroyBo(idx);
+                else gpuOwner->quarantineBo(idx);
                 boIdx[handle - 1] = -1;
                 boUsed--;
-                rc = kIOReturnSuccess;
+                rc = unmapsAcked ? kIOReturnSuccess : kIOReturnIOError;
             }
             break;
         case RN_UC_COMPUTE_CAPS:
@@ -6064,6 +6092,7 @@ public:
             break;
         case RN_UC_SUBMIT:
             if (sized(args, sizeof(rn_uc_submit), sizeof(rn_uc_submit_result)) && !controlOnly) {
+                if (dmaStalled && !gpuIdleLocked()) { rc = kIOReturnBusy; break; }
                 const rn_uc_submit *in = static_cast<const rn_uc_submit *>(args->structureInput);
                 const bool gfx = (in->flags & RN_SUBMIT_GFX) != 0;
                 const bool vcn = (in->flags & RN_SUBMIT_VCN) != 0;
@@ -6125,6 +6154,11 @@ public:
                 IOReturn bindRc = kIOReturnSuccess;
                 for (;;) {
                     IOLockLock(gpuOwner->queueLock);
+                    if (gpuOwner->navi33Card && !gfx && !vcn && gpuOwner->navi33MesResetFailed) {
+                        IOLockUnlock(gpuOwner->queueLock);
+                        bindRc = kIOReturnNotReady;
+                        break;
+                    }
                     if (!needMux) break;
                     const RedNaviProbe::VmBindStatus bs = gpuOwner->navi33VmBindForSubmit(static_cast<uint32_t>(vmSlot), &submitVmid);
                     if (bs == RedNaviProbe::VmBindStatus::Bound) break;
@@ -6194,7 +6228,7 @@ public:
                     IOLog("RedNavi: ring full and not draining, queue reset: %d (step %u)\n", rr, info[0]);
                     if (rr == 0) r = rn_compute_submit_ib(&gpuOwner->gpu, kRNVramMcBase, gpuOwner->computeRingOff, 4096, chain[0].va, chain[0].dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, submitVmid);
                 }
-                if (r == -EAGAIN && gfx) {
+                if (r == -EAGAIN && gfx && !gpuOwner->navi33Card) {
                     uint32_t info[4];
                     const int rr = gpuOwner->resetGfxQueue(info);
                     IOLog("RedNavi: graphics ring full and not draining, queue reset: %d (step %u)\n", rr, info[0]);
@@ -6242,7 +6276,7 @@ public:
                 CompletionWait irq = completionWait(irqWait && plan.watchPlatform);
                 uint32_t servedByIrq = 0;
                 bool hangChecked = false;
-                bool waitAborted = false;
+                bool waitAborted = false, watchdogTimedOut = false;
                 while (!seqDone(fenceWord(ring), in->seq)) {
                     if (irqWait && plan.watchRing && !plan.watchPlatform && gpuOwner->navi33IrqDrainRing()) {
                         servedByIrq = 1;
@@ -6256,67 +6290,23 @@ public:
                     const uint64_t elapsedMs = curNs >= startNs ? (curNs - startNs) / 1000000ull : 0;
                     if (!hangChecked && elapsedMs >= gpuOwner->hangMs && fenceWord(ring) == fence0) {            // no progress for the whole hang time: the queue is stuck
                         hangChecked = true;
-                        if (ring == 2u) {
-                            // VCN unified queue stalled: mark queued VCN fences lost so user waits terminate cleanly.
-                            const uint32_t observedFence = fenceWord(2u);
-                            IOLockLock(gpuOwner->queueLock);
-                            const uint32_t from = ((fence0 + 1u) & 0x3fffffffu) ? (((fence0 + 1u) & 0x3fffffffu) | 0xc0000000u) : 0xc0000001u;
-                            const rn_queue_hang::LostRange r = {from, vcnSeqSubmitted, vcnSeqSubmitted};
-                            markWorkLost(r, 2u);
-                            IOLockUnlock(gpuOwner->queueLock);
-                            IOLog("RedNavi: VCN queue hung while waiting for sequence 0x%x; marked lost up to 0x%x\n", in->seq, vcnSeqSubmitted);
-                            {
-                                static const char *const hn[] = {"status", "power_status", "vcpu_cntl", "rptr", "wptr", "pgfsm_status", "seq_waited", "seq_submitted", "fence"};
-                                u32 hv[9] = {0};
-                                rn_vcn4_diag(&gpuOwner->gpu, hv);
-                                hv[6] = in->seq; hv[7] = vcnSeqSubmitted; hv[8] = observedFence;
-                                rnPublish(gpuOwner, "navi33-vcn-hang", hn, hv, 9);
-                                gpuOwner->publishNavi33MmhubVm();
-                            }
-                        } else {
-                        const rn_queue_hang::Decision decision = rn_queue_hang::inspect(
+                        const auto action = rn_queue_hang::inspect(
                             {gpuOwner->navi33Card ? rn_queue_hang::Card::Navi33 : rn_queue_hang::Card::Navi32});
-                        if (decision.mayResetHardware) {
-                            if (decision.action == rn_queue_hang::Action::ResetMesQueue) {
-                                // Navi 33: the queue belongs to the MES. The
-                                // reset takes the queue away from the
-                                // scheduler, empties the software ring and
-                                // maps the queue again.
-                                struct rn_navi33_mes_reset_result reset;
-                                IOLockLock(gpuOwner->queueLock);
-                                const u32 err = rn_navi33_mes_reset(&gpuOwner->gpu,
-                                    gpuOwner->nativeComputeDma.workspace(), &reset);
-                                IOLockUnlock(gpuOwner->queueLock);
-                                gpuOwner->navi33QueueResets += err == RN_NAVI33_COMPUTE_OK ? 1u : 0u;
-                                IOLog("RedNavi: queue hung while waiting for sequence %u, MES reset: %u (step %u, removed %u, mapped %u)\n",
-                                      in->seq, err, reset.step, reset.remove_ok, reset.add_ok);
-                            } else {
-                                uint32_t info[4];
-                                IOLockLock(gpuOwner->queueLock);
-                                const int rr = ring ? gpuOwner->resetGfxQueue(info) : gpuOwner->resetQueue(info);
-                                IOLockUnlock(gpuOwner->queueLock);
-                                IOLog("RedNavi: queue hung while waiting for sequence %u, reset: %d (step %u)\n", in->seq, rr, info[0]);
-                            }
-                        }
-                        if (decision.mustReportLost) {
-                            // The work that was queued did not run: the fence
-                            // moves to the last number this connection
-                            // submitted and the numbers in between are
-                            // marked lost, so a program that waits is told
-                            // the work did not run instead of waiting for
-                            // ever. The Navi 32 reset does this itself, for
-                            // every connection; the Navi 33 reset does not
-                            // touch the fences, so it is done here.
-                            IOLockLock(gpuOwner->queueLock);
-                            const rn_queue_hang::LostRange r = rn_queue_hang::lostRange(
-                                fence0, ring ? gfxSeqSubmitted : seqSubmitted, ring != 0);
-                            markWorkLost(r, ring);
+                        if (action == rn_queue_hang::Action::ReportTimeout) {
+                            // The queue may still be executing. Leave every hardware fence and
+                            // its mappings intact until the GPU actually retires the work.
+                            dmaStalled = true;
+                            watchdogTimedOut = true;
+                            RNLockGuard q(gpuOwner->queueLock);
                             gpuOwner->navi33QueueStalls++;
-                            gpuOwner->navi33QueueLost += rn_queue_hang::countLost(r);
                             gpuOwner->publishNavi33QueueStall(in->seq);
-                            IOLockUnlock(gpuOwner->queueLock);
+                            break;
                         }
-                        }
+                        uint32_t info[4];
+                        IOLockLock(gpuOwner->queueLock);
+                        const int rr = ring ? gpuOwner->resetGfxQueue(info) : gpuOwner->resetQueue(info);
+                        IOLockUnlock(gpuOwner->queueLock);
+                        IOLog("RedNavi: queue hung while waiting for sequence %u, reset: %d (step %u)\n", in->seq, rr, info[0]);
                     }
                 }
                 if (waitAborted) { rc = kIOReturnAborted; break; }
@@ -6327,9 +6317,9 @@ public:
                 o->reached = seqDone(o->signaled, in->seq);
                 if (!o->reached) servedByIrq = 0;
                 o->served_by_irq = servedByIrq;
-                {
-                    const uint32_t from = ring == 2u ? vcnLostFrom : (ring == 1u ? gfxLostFrom : lostFrom);
-                    const uint32_t to   = ring == 2u ? vcnLostTo   : (ring == 1u ? gfxLostTo   : lostTo);
+                if (!gpuOwner->navi33Card && ring < 2u) {
+                    const uint32_t from = ring == 1u ? gfxLostFrom : lostFrom;
+                    const uint32_t to = ring == 1u ? gfxLostTo : lostTo;
                     if (o->reached && static_cast<int32_t>(in->seq - from) >= 0 && static_cast<int32_t>(to - in->seq) >= 0) o->status = RN_UC_SEQ_LOST;
                 }
                 IOLockUnlock(gpuOwner->queueLock);
@@ -6337,7 +6327,7 @@ public:
                     recordCompletionWait(o->served_by_irq != 0);
                     rn_gc_safe_mode(&gpuOwner->gpu, 0);
                 }
-                rc = kIOReturnSuccess;
+                rc = watchdogTimedOut && !o->reached ? kIOReturnTimeout : kIOReturnSuccess;
             }
             break;
         case RN_UC_PRESENT:
@@ -6465,6 +6455,7 @@ public:
                     }
                     const rn_va::Range R {va, in->size};
                     if (wantReplace || isClear) {
+                        if (dmaStalled && !gpuIdleLocked()) { rc = kIOReturnBusy; break; }
                         // The removal pass: what of each mapping R covers goes, the rest stays (trimmed or split). Before anything
                         // is touched, count that the table has room: a mapping R sits strictly inside needs one more slot for its
                         // tail, and the new mapping needs one more unless this is a clear.
@@ -6475,12 +6466,16 @@ public:
                             if (c.head && c.tail) splits++;
                         }
                         if (freeSlots < splits + (isClear ? 0u : 1u)) { rc = kIOReturnNoResources; break; }
+                        bool unmapsAcked = true;
                         for (uint32_t i = 0; i < kMaxMaps; i++) {
                             if (!maps[i].used) continue;
                             const rn_va::Cut c = rn_va::cut({maps[i].va, maps[i].size}, R);
                             if (!c.overlaps) continue;
                             const int boIdx = boOf(maps[i].handle);
-                            if (vmSlot > 0) gpuOwner->vmUnmap(vmSlot, c.overlap.va / 4096, static_cast<uint32_t>(c.overlap.size / 4096), boIdx);
+                            if (vmSlot > 0) {
+                                unmapsAcked = gpuOwner->vmUnmap(vmSlot, c.overlap.va / 4096,
+                                    static_cast<uint32_t>(c.overlap.size / 4096), boIdx) && unmapsAcked;
+                            }
                             if (!c.head && !c.tail) { maps[i].used = false; continue; }
                             uint32_t slot = kMaxMaps;
                             if (c.head && c.tail) {
@@ -6490,6 +6485,7 @@ public:
                             else { maps[i].va = c.tailPart.va; maps[i].size = c.tailPart.size; }
                             if (slot != kMaxMaps) maps[slot] = {c.tailPart.va, c.tailPart.size, maps[i].handle, true, maps[i].prt};
                         }
+                        if (!unmapsAcked) { rc = kIOReturnIOError; break; }
                     }
                     if (!isClear) {
                         bool clash = false;
@@ -6524,11 +6520,16 @@ public:
             break;
         case RN_UC_VA_UNMAP:
             if (sized(args, sizeof(rn_uc_va_unmap), 0)) {
+                if (dmaStalled && !gpuIdleLocked()) { rc = kIOReturnBusy; break; }
                 const rn_uc_va_unmap *in = static_cast<const rn_uc_va_unmap *>(args->structureInput);
                 uint64_t va = 0;
                 if (in->size == 0 || ((in->va | in->size) & 4095) || (in->size >> 12) > 0xffffffffull || !canonical(in->va, in->size, &va)) break;
-                for (uint32_t i = 0; i < kMaxMaps; i++)
-                    if (maps[i].used && maps[i].va == va && maps[i].size == in->size) { unmapSlot(i); rc = kIOReturnSuccess; break; }
+                for (uint32_t i = 0; i < kMaxMaps; i++) {
+                    if (maps[i].used && maps[i].va == va && maps[i].size == in->size) {
+                        rc = unmapSlot(i) ? kIOReturnSuccess : kIOReturnIOError;
+                        break;
+                    }
+                }
             }
             break;
         case RN_UC_INFO_QUERY:
@@ -6811,29 +6812,36 @@ public:
                 rn_uc_reset_result *o = static_cast<rn_uc_reset_result *>(args->structureOutput);
                 memset(o, 0, sizeof(*o));
                 if (gpuOwner->navi33Card) {
-                    // Navi 33: the queue belongs to the MES and has a reset of
-                    // its own. The reset below drives the Navi 32 SDMA queue
-                    // and must not run on this card; this one takes the queue
-                    // away from the scheduler, empties the software ring and
-                    // maps the queue again.
-                    struct rn_navi33_mes_reset_result reset;
-                    IOLockLock(gpuOwner->queueLock);
-                    const u32 err = rn_navi33_mes_reset(&gpuOwner->gpu,
-                        gpuOwner->nativeComputeDma.workspace(), &reset);
-                    if (err == RN_NAVI33_COMPUTE_OK) {
-                        gpuOwner->navi33QueueResets++;
-                        // the work that was queued did not run
-                        const rn_queue_hang::LostRange r = rn_queue_hang::lostRange(
-                            fenceIdx >= 0 ? fenceWord(0) : 0u, seqSubmitted, false);
-                        markWorkLost(r, 0);
-                        gpuOwner->navi33QueueLost += rn_queue_hang::countLost(r);
-                    }
-                    IOLockUnlock(gpuOwner->queueLock);
-                    gpuOwner->publishNavi33QueueStall(0);
-                    o->status = err;
+                    // The compute queue is shared by all clients. Remap it only as
+                    // an administrator diagnostic after real fences prove it is drained.
+                    if (!admin) { rc = kIOReturnNotPrivileged; break; }
+                    o->lost_from = 1u;
+                    RNLockGuard q(gpuOwner->queueLock);
                     o->resets = gpuOwner->navi33QueueResets;
-                    o->lost_from = lostFrom;
-                    o->lost_to = lostTo;
+                    if (gfx) {
+                        o->status = RN_UC_RESET_UNSUPPORTED;
+                        rc = kIOReturnSuccess;
+                        break;
+                    }
+                    if (gpuOwner->navi33MesResetFailed) { rc = kIOReturnNotReady; break; }
+                    bool drained = !gpuOwner->navi33UnconfirmedDmaOnClose;
+                    for (const auto *client : gpuOwner->clients) {
+                        if (client && client->seqSubmitted && !client->reached(client->seqSubmitted)) {
+                            drained = false;
+                            break;
+                        }
+                    }
+                    if (!drained) {
+                        gpuOwner->navi33ResetRefused++;
+                        gpuOwner->publishNavi33QueueStall(0);
+                        rc = kIOReturnBusy;
+                        break;
+                    }
+                    struct rn_navi33_mes_reset_result reset;
+                    o->status = rn_navi33_mes_reset(&gpuOwner->gpu, gpuOwner->nativeComputeDma.workspace(), &reset);
+                    if (o->status == RN_NAVI33_COMPUTE_OK) o->resets = ++gpuOwner->navi33QueueResets;
+                    else if (reset.step != 0) gpuOwner->navi33MesResetFailed = true;
+                    gpuOwner->publishNavi33QueueStall(0);
                     rc = kIOReturnSuccess;
                     break;
                 }
@@ -6903,6 +6911,10 @@ public:
         }
         case RN_UC_SHARED_SURFACE:
             if (sized(args, sizeof(rn_uc_shared_surface_req), sizeof(rn_uc_shared_surface_resp))) {
+                // This diagnostic protocol uses a numeric IOSurface ID. It
+                // cannot prove possession of the live IOSurface send right.
+                if (!gpuOwner->navi33SharedSurfaceLabEnabled) { rc = kIOReturnUnsupported; break; }
+                if (!admin) { rc = kIOReturnNotPrivileged; break; }
                 const auto &in = *static_cast<const rn_uc_shared_surface_req *>(args->structureInput);
                 auto &out = *static_cast<rn_uc_shared_surface_resp *>(args->structureOutput);
                 out = {};
@@ -7111,8 +7123,19 @@ void RedNaviProbe::destroyBo(int idx) {
 
 void RedNaviProbe::quarantineBo(int idx) {
     RNLockGuard g(boLock);
+    quarantineBoLocked(idx);
+}
+
+void RedNaviProbe::quarantineBoLocked(int idx) {
     if (!bos || idx < 0 || idx >= static_cast<int>(kBoCap) || !bos[idx].size || bos[idx].quarantined) return;
     dropBoShare(idx);
+    for (uint32_t i = 0; i < rn_navi33::shared_surface::kCapacity; i++) {
+        if (sharedSurfaces.entries[i].boIdx == idx) {
+            sharedSurfaces.dropSlot(static_cast<int>(i));
+            publishNavi33SharedSurfaces();
+            break;
+        }
+    }
     bos[idx].quarantined = true;
     navi33CloseQuarantinedBos++;
 }
@@ -7431,13 +7454,19 @@ bool RedNaviProbe::navi33VmGive(uint32_t slot, bool forceTaint) {
     const uint32_t boundVmid = navi33VmMux.hwVmid(slot);
     const uint64_t root = navi33VmMux.root(slot);
     bool acked = !forceTaint;
-    if (boundVmid >= rn_navi33::vm::kFirstVmid && boundVmid <= rn_navi33::vm::kLastVmid && root && navi33NativeReady) {
-        static struct rn_navi33_vm_invalidate_result inv;   // static: the kernel stack is 16 KB
-        const int br = rn_navi33_vm_bind(&gpu, boundVmid, 0, &inv);
-        u32 mmhub[15] = {0};
-        rn_mmhub_vm_state(&gpu, boundVmid, mmhub);
-        rn_gfx_invalidate_vmid_ctx(boundVmid);
-        if (br != 0 || inv.ackOk == 0 || mmhub[10] == 0) acked = false;
+    if (boundVmid >= rn_navi33::vm::kFirstVmid && boundVmid <= rn_navi33::vm::kLastVmid) {
+        // When the drain timed out, keep the physical binding and tables
+        // intact. Tainting removes the VMID from software allocation only.
+        if (!forceTaint && root && navi33NativeReady) {
+            static struct rn_navi33_vm_invalidate_result inv;   // static: the kernel stack is 16 KB
+            const int br = rn_navi33_vm_bind(&gpu, boundVmid, 0, &inv);
+            u32 mmhub[15] = {0};
+            rn_mmhub_vm_state(&gpu, boundVmid, mmhub);
+            rn_gfx_invalidate_vmid_ctx(boundVmid);
+            acked = br == 0 && inv.ackOk != 0 && mmhub[10] != 0;
+        } else {
+            acked = false;
+        }
         if (!acked) navi33VmMux.taintHwVmid(boundVmid);
     }
     navi33VmMux.releaseSlot(slot);
@@ -7491,7 +7520,9 @@ RedNaviProbe::VmBindStatus RedNaviProbe::navi33VmBindForSubmit(uint32_t slot, ui
     const rn_navi33::vm::MuxBindPlan plan = navi33VmMux.planBind(slot, [this](uint32_t ownerSlot) {
         if (ownerSlot < rn_navi33::vm::kFirstSlot || ownerSlot > rn_navi33::vm::kMaxVms) return true;
         IOAccelRedNaviClient *c = vmSlotClient[ownerSlot];
-        return !c || c->gpuIdleLocked();
+        // A closing client unregisters before the table is detached or
+        // quarantined. A slot without a client is unavailable in that gap.
+        return c && c->gpuIdleLocked();
     });
     if (plan.status == rn_navi33::vm::MuxPlanStatus::AlreadyBound) {
         navi33VmMux.commitBind(slot, plan.hwVmid);
@@ -7584,7 +7615,7 @@ bool RedNaviProbe::navi33VmMap(uint32_t slot, int boIdx, uint32_t boPage, uint64
         navi33VmMapRollbacks++;
         navi33VmMapRollbackPages += done;
         const bool acked = navi33VmRetireTables(slot, hwVmid, navi33VmMapRollbackTables, navi33VmMapRollbackTablesHeld);
-        if (!acked && b.imported) b.quarantined = true;
+        if (!acked) quarantineBoLocked(boIdx);
     } else {
         navi33VmTakenCount = 0;
         navi33VmMapped.add(slot, pages);
@@ -7649,10 +7680,7 @@ bool RedNaviProbe::navi33VmUnmap(uint32_t slot, uint64_t vaPage, uint32_t pages,
     const bool acked = navi33VmRetireTables(slot, hwVmid, navi33VmUnmapTables, navi33VmUnmapTablesHeld);
     // A stale translation must never outlive any pinned or VRAM backing pages.
     const bool boHeld = !acked && boIdx >= 0 && boIdx < static_cast<int>(kBoCap) && bos && bos[boIdx].size != 0;
-    if (boHeld) {
-        dropBoShare(boIdx);
-        bos[boIdx].quarantined = true;
-    }
+    if (boHeld) quarantineBoLocked(boIdx);
     // The pages the connection has mapped go down again: the count is what
     // it has mapped now and not what it has mapped since it started
     // (checkpoint 0.0.101).
@@ -8073,7 +8101,7 @@ int RedNaviProbe::importNavi33SharedSurfaceBo(uint32_t iosurfaceId, uint32_t pla
     RNLockGuard g(boLock);
     if (!navi33Card || !navi33NativeReady || !bos) return -1;
     const int idx = sharedSurfaces.lookupBoForImport(iosurfaceId, plane, bytes);
-    if (idx < 0 || idx >= static_cast<int>(kBoCap) || !bos[idx].size || bos[idx].dom != RN_BO_VRAM)
+    if (idx < 0 || idx >= static_cast<int>(kBoCap) || !bos[idx].size || bos[idx].quarantined || bos[idx].dom != RN_BO_VRAM)
         return -1;
     bos[idx].extraRefs++;
     if (sharedSurfaces.imports <= 4 || (sharedSurfaces.imports & 63u) == 0)
@@ -8141,9 +8169,10 @@ void RedNaviProbe::dropBoShare(int idx) {
 }
 
 // The done-ness of the fence of the connection that owns `owner`: the work a shared syncobj waits for belongs to the connection that
-// attached it, and its done-ness is read off that connection's fence page. The owner may be gone (its connection closed): then its work
-// will never run, which is how Linux answers the fences of a dead context, so "done" is the answer. queueLock is taken here and nowhere
-// above it: callers hold the client lock and shareLock.
+// attached it, and its done-ness is read off that connection's fence page.
+// A producer close on Navi 33 settles its completed shared work before
+// unregistering. A missing producer cannot certify any remaining work.
+// Callers hold the client lock and shareLock.
 bool RedNaviProbe::foreignReached(uint32_t owner, uint32_t seq) {
     IOLockLock(queueLock);
     for (uint32_t i = 0; i < kMaxClients; i++) {
@@ -8155,7 +8184,7 @@ bool RedNaviProbe::foreignReached(uint32_t owner, uint32_t seq) {
         }
     }
     IOLockUnlock(queueLock);
-    return true;
+    return !navi33Card;
 }
 
 void RedNaviProbe::releaseAllSharedSurfaces() {
@@ -8290,6 +8319,10 @@ u32 RedNaviProbe::navi33RunMarker(uint64_t gpu_va, void *cpu) {
     if (!navi33Card || !navi33NativeReady || !cpu || !gpu_va) return RN_NAVI33_COMPUTE_NOT_READY;
     if (!queueLock) return RN_NAVI33_COMPUTE_NOT_READY;
     IOLockLock(queueLock);
+    if (navi33MesResetFailed) {
+        IOLockUnlock(queueLock);
+        return RN_NAVI33_COMPUTE_NOT_READY;
+    }
     memset(&navi33UserCompute, 0, sizeof(navi33UserCompute));
     const u32 err = rn_navi33_run_marker(&gpu, nativeComputeDma.workspace(), gpu_va, cpu, &navi33UserCompute);
     IOLockUnlock(queueLock);
@@ -11887,6 +11920,7 @@ bool RedNaviProbe::start(IOService *provider) {
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_lazy_vm_inv", &v, sizeof(v))) navi33LazyVmInv = (v != 0); }
     { uint32_t v = 1; if (PE_parse_boot_argn("rednavi_navi33_vm_direct_pt", &v, sizeof(v))) navi33VmDirectPt = (v != 0); }
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_host_import", &v, sizeof(v))) navi33HostImportEnabled = (v == 1); }
+    { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_surface_share_lab", &v, sizeof(v))) navi33SharedSurfaceLabEnabled = (v == 1); }
     // The plug-in keys host import on this property rather than on anything about the client: the kernel
     // capability is the boot-arg opt-in on the card that has the import path, and a mapping whose shape or
     // access does not fit is refused per import either way.
@@ -20159,7 +20193,7 @@ void RedNaviProbe::navi33TryStartVcn(const rn_navi33::RuntimeReport &check,
 void RedNaviProbe::stop(IOService *provider) {
     // Until engine shutdown/drain is implemented, the GPU may still own any
     // published host allocation. Dropping software state cannot revoke DMA.
-    const bool retainDma = gpuLive;
+    const bool retainDma = gpuLive || navi33NativeReady;
     gpuLive = false;
     govStopping = true;
     if (govTimer) {
@@ -20221,7 +20255,7 @@ void RedNaviProbe::stop(IOService *provider) {
     releaseAllSharedSurfaces();
     if (retainDma) IOLog("RedNavi: GPU shutdown not verified; host DMA backing retained until reboot\n");
     for (uint32_t i = 0; bos && i < boCount; i++) {
-        if (bos[i].quarantined || (retainDma && (bos[i].md || bos[i].imported)) || (navi33NativeReady && bos[i].imported)) continue;
+        if (bos[i].quarantined || (retainDma && (bos[i].md || bos[i].imported))) continue;
         if (bos[i].dma) { bos[i].dma->complete(); bos[i].dma->clearMemoryDescriptor(); bos[i].dma->release(); }
         if (bos[i].md) bos[i].md->release();
         if (bos[i].imported) { bos[i].imported->complete(bos[i].importReadOnly ? kIODirectionOut : kIODirectionInOut); bos[i].imported->release(); }
