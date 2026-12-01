@@ -7,18 +7,41 @@
 #include <assert.h>
 #include <fcntl.h>
 
+// ADA-044: completion ordering is modeled with submission sequence numbers, not
+// object identities. Object ids fabricated as gpu.submissions + 1 name the sequence
+// their batch's submission will receive, so "id <= gpu.completed" means "the
+// submission this object belonged to has completed" whether or not its fence is a
+// recycled one. Fences alone keep dense creation ids, which index the per-fence
+// state: whether the fence exists and which submission it is armed for. An
+// armed fence must complete before reset, and reset makes it available for reuse.
+#define MOCK_FENCE_LIMIT 4096
 static struct {
     pthread_mutex_t lock;
     pthread_cond_t changed;
-    unsigned created, pending, signaled, waits, recoveries, freed, destroyed, reset, discarded;
+    unsigned created, submissions, completed, waits, recoveries, freed, destroyed, reset, discarded;
+    unsigned fencesDestroyed;
     int timeout, reject, device_lost, loss_certain;
     VkResult recovery_result;
+    unsigned char fenceExists[MOCK_FENCE_LIMIT];
+    unsigned fenceSeq[MOCK_FENCE_LIMIT];
 } gpu = {.lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER};
+
+static unsigned fence_id(VkFence fence) {
+    const uintptr_t id = (uintptr_t)fence;
+    assert(id && id < MOCK_FENCE_LIMIT);
+    return (unsigned)id;
+}
 
 static VkResult create_fence(VkDevice dev, const VkFenceCreateInfo *info,
                              const VkAllocationCallbacks *allocator, VkFence *out) {
     (void)dev; (void)info; (void)allocator;
-    *out = (VkFence)(uintptr_t)++gpu.created;
+    pthread_mutex_lock(&gpu.lock);
+    unsigned id = ++gpu.created;
+    assert(id < MOCK_FENCE_LIMIT && !gpu.fenceExists[id]);
+    gpu.fenceExists[id] = 1;
+    gpu.fenceSeq[id] = 0;
+    pthread_mutex_unlock(&gpu.lock);
+    *out = (VkFence)(uintptr_t)id;
     return VK_SUCCESS;
 }
 
@@ -27,8 +50,9 @@ static VkResult submit(VkQueue q, uint32_t count, const VkSubmitInfo *info, VkFe
     assert(count == 1 && info->commandBufferCount == 1 && *info->pCommandBuffers);
     if (gpu.reject) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     pthread_mutex_lock(&gpu.lock);
-    assert((uintptr_t)fence > gpu.pending);
-    gpu.pending = (unsigned)(uintptr_t)fence;
+    const unsigned id = fence_id(fence);
+    assert(gpu.fenceExists[id] && !gpu.fenceSeq[id]);
+    gpu.fenceSeq[id] = ++gpu.submissions;
     pthread_mutex_unlock(&gpu.lock);
     return VK_SUCCESS;
 }
@@ -36,7 +60,10 @@ static VkResult submit(VkQueue q, uint32_t count, const VkSubmitInfo *info, VkFe
 static VkResult wait_fence(VkDevice dev, uint32_t count, const VkFence *fence, VkBool32 all, uint64_t timeout) {
     (void)dev;
     pthread_mutex_lock(&gpu.lock);
-    assert(count == 1 && all && (uintptr_t)*fence <= gpu.pending);
+    assert(count == 1 && all);
+    const unsigned id = fence_id(*fence);
+    const unsigned seq = gpu.fenceSeq[id];
+    assert(gpu.fenceExists[id] && seq);
     VkResult result;
     if (timeout == recovery_timeout_ns) {
         gpu.recoveries++;
@@ -47,16 +74,17 @@ static VkResult wait_fence(VkDevice dev, uint32_t count, const VkFence *fence, V
         result = gpu.device_lost ? VK_ERROR_DEVICE_LOST : gpu.timeout ? VK_TIMEOUT : VK_SUCCESS;
     }
     pthread_cond_broadcast(&gpu.changed);
-    while (result == VK_SUCCESS && gpu.signaled < (uintptr_t)*fence)
+    while (result == VK_SUCCESS && gpu.completed < seq)
         pthread_cond_wait(&gpu.changed, &gpu.lock);
+    assert(gpu.fenceExists[id] && gpu.fenceSeq[id] == seq);
     pthread_mutex_unlock(&gpu.lock);
     return result;
 }
 
-static void assert_idle(void) { assert(gpu.signaled == gpu.pending); }
+static void assert_idle(void) { assert(gpu.completed == gpu.submissions); }
 static VkResult allocate_buffer(VkDevice dev, const VkCommandBufferAllocateInfo *info, VkCommandBuffer *out) {
     (void)dev; assert(info->commandBufferCount == 1);
-    *out = (VkCommandBuffer)(uintptr_t)(gpu.created + 1);
+    *out = (VkCommandBuffer)(uintptr_t)(gpu.submissions + 1);
     return VK_SUCCESS;
 }
 static VkResult begin_buffer(VkCommandBuffer cb, const VkCommandBufferBeginInfo *info) {
@@ -91,36 +119,56 @@ static void copy_to_buffer(VkCommandBuffer cb, VkImage image, VkImageLayout layo
 }
 
 static VkResult end_buffer(VkCommandBuffer cb) { assert(cb); return VK_SUCCESS; }
+// The completion legality shared by every object the GPU may still be reading:
+// the submission it belonged to has completed, or its batch was never submitted
+// (the abort path, whose fabricated sequence never happens), or loss is certain
+// and the GPU can no longer touch anything. In quarantine (uncertain) production
+// must retain all of it.
+static int completion_legal(uintptr_t object) {
+    return object <= gpu.completed || object > gpu.submissions || gpu.loss_certain;
+}
+
 static void free_buffer(VkDevice dev, VkCommandPool pool, uint32_t count, const VkCommandBuffer *cb) {
     (void)dev;
     assert(count == 1 && *cb);
-    if (pool) assert((uintptr_t)*cb <= gpu.signaled || (uintptr_t)*cb > gpu.pending || gpu.loss_certain);
+    if (pool) assert(completion_legal((uintptr_t)*cb));
     else assert_idle();
     gpu.freed++;
 }
 static void destroy_framebuffer(VkDevice dev, VkFramebuffer fb, const VkAllocationCallbacks *a) {
     (void)dev; (void)a;
-    assert(fb && ((uintptr_t)fb <= gpu.signaled || (uintptr_t)fb > gpu.pending || gpu.loss_certain)); gpu.destroyed++;
+    assert(fb && completion_legal((uintptr_t)fb)); gpu.destroyed++;
 }
 static void destroy_fence(VkDevice dev, VkFence fence, const VkAllocationCallbacks *a) {
     (void)dev; (void)a;
-    // A fence whose work never completed may be destroyed only when the device is
-    // certainly lost: in the quarantine (uncertain) case production must retain it.
-    assert(fence && ((uintptr_t)fence <= gpu.signaled || (uintptr_t)fence > gpu.pending || gpu.loss_certain));
+    // Exactly once: the fence exists (created here, not destroyed before), and the
+    // submission it last carried has completed — unless the device is certainly lost.
+    const unsigned id = fence_id(fence);
+    pthread_mutex_lock(&gpu.lock);
+    assert(gpu.fenceExists[id]);
+    assert(gpu.fenceSeq[id] <= gpu.completed || gpu.loss_certain);
+    gpu.fenceExists[id] = 0;
+    gpu.fencesDestroyed++;
+    pthread_mutex_unlock(&gpu.lock);
 }
 static VkResult reset_fence(VkDevice dev, uint32_t count, const VkFence *fences) {
     (void)dev;
-    assert(count == 1 && *fences && (uintptr_t)*fences <= gpu.signaled);
-    // This mock uses each fence ID as its monotonically increasing serial.
-    return VK_ERROR_FEATURE_NOT_PRESENT;
+    assert(count == 1);
+    const unsigned id = fence_id(*fences);
+    pthread_mutex_lock(&gpu.lock);
+    assert(gpu.fenceExists[id] && gpu.fenceSeq[id]);
+    assert(gpu.fenceSeq[id] <= gpu.completed);
+    gpu.fenceSeq[id] = 0;
+    pthread_mutex_unlock(&gpu.lock);
+    return VK_SUCCESS;
 }
 static VkResult reset_pool(VkDevice dev, VkDescriptorPool pool, VkDescriptorPoolResetFlags flags) {
     (void)dev; (void)flags;
-    assert(pool && (uintptr_t)pool <= gpu.signaled); gpu.reset++; return VK_SUCCESS;
+    assert(pool && (uintptr_t)pool <= gpu.completed); gpu.reset++; return VK_SUCCESS;
 }
 static void destroy_pool(VkDevice dev, VkDescriptorPool pool, const VkAllocationCallbacks *a) {
     (void)dev; (void)a;
-    assert(pool && ((uintptr_t)pool <= gpu.signaled || (uintptr_t)pool > gpu.pending || gpu.loss_certain)); gpu.discarded++;
+    assert(pool && completion_legal((uintptr_t)pool)); gpu.discarded++;
 }
 
 typedef struct { rn_vk *vk; int result; } worker_args;
@@ -134,8 +182,8 @@ static void *finish_batch(void *arg) {
         .img = (VkImage)(uintptr_t)1, .stage = &staging};
     transfer_image(work->vk, batch->cb, &root, 0);
     batch->count = 1;
-    batch->passes[0].framebuffer = (VkFramebuffer)(uintptr_t)1;
-    batch->passes[0].descriptors.handle = (VkDescriptorPool)(uintptr_t)1;
+    batch->passes[0].framebuffer = (VkFramebuffer)(uintptr_t)(gpu.submissions + 1);
+    batch->passes[0].descriptors.handle = (VkDescriptorPool)(uintptr_t)(gpu.submissions + 1);
     work->result = rn_vk_render_batch_finish(batch);
     return NULL;
 }
@@ -151,10 +199,10 @@ static void test_retirement(rn_vk *vk, int timeout) {
     while (gpu.waits == waits || (timeout && gpu.recoveries == recoveries))
         pthread_cond_wait(&gpu.changed, &gpu.lock);
     // QueueSubmit has returned. Recovery still waits for this exact fence.
-    assert(gpu.signaled < gpu.pending && gpu.freed == retired && gpu.destroyed == retired);
+    assert(gpu.completed < gpu.submissions && gpu.freed == retired && gpu.destroyed == retired);
     assert(gpu.reset == resets && gpu.discarded == discarded);
     assert(pthread_mutex_trylock(&vk->submitLock) == EBUSY);
-    gpu.signaled = gpu.pending;
+    gpu.completed = gpu.submissions;
     pthread_cond_broadcast(&gpu.changed);
     pthread_mutex_unlock(&gpu.lock);
     assert(!pthread_join(worker, NULL));
@@ -176,21 +224,26 @@ static void test_order(rn_vk *vk) {
         assert(submit_command(vk, "mock", cb, fences[i], &serial[i]) == VK_SUCCESS);
     }
     assert(serial[0] + 1 == serial[1] && vk->submitted - vk->completed == 2);
-    gpu.signaled = gpu.pending;
+    gpu.completed = gpu.submissions;
     int executed = 0;
     for (int i = 1; i >= 0; i--) {
         assert(!wait_command(vk, "mock", fences[i], serial[i], &executed) && executed);
         assert(vk->completed == serial[1]);
+        destroy_fence(vk->dev, fences[i], NULL);
     }
 }
 
 static VkResult create_pool(VkDevice dev, const VkCommandPoolCreateInfo *info,
     const VkAllocationCallbacks *allocator, VkCommandPool *pool) {
     (void)dev; (void)allocator;
-    static unsigned created;
     assert(info->flags == (VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT));
-    *pool = (VkCommandPool)(uintptr_t)++created;
+    *pool = (VkCommandPool)(uintptr_t)(gpu.submissions + 1);
     return VK_SUCCESS;
+}
+
+static void destroy_command_pool(VkDevice dev, VkCommandPool pool, const VkAllocationCallbacks *allocator) {
+    (void)dev; (void)allocator;
+    assert(pool && completion_legal((uintptr_t)pool));
 }
 
 typedef struct { rn_vk_render_batch *batch; int result; } retire_work;
@@ -201,9 +254,17 @@ static void *retire_frame(void *context) {
     return NULL;
 }
 
+static void signal_all(void) {
+    pthread_mutex_lock(&gpu.lock);
+    gpu.completed = gpu.submissions;
+    pthread_cond_broadcast(&gpu.changed);
+    pthread_mutex_unlock(&gpu.lock);
+}
+
 static void signal_fence(unsigned fence) {
     pthread_mutex_lock(&gpu.lock);
-    gpu.signaled = fence;
+    assert(gpu.fenceExists[fence] && gpu.fenceSeq[fence]);
+    if (gpu.completed < gpu.fenceSeq[fence]) gpu.completed = gpu.fenceSeq[fence];
     pthread_cond_broadcast(&gpu.changed);
     pthread_mutex_unlock(&gpu.lock);
 }
@@ -212,8 +273,8 @@ static rn_vk_render_batch *record_frame(rn_vk *vk) {
     rn_vk_render_batch *frame = rn_vk_render_batch_begin_async(vk);
     assert(frame);
     frame->count = 1;
-    frame->passes[0].framebuffer = (VkFramebuffer)(uintptr_t)(gpu.created + 1);
-    frame->passes[0].descriptors.handle = (VkDescriptorPool)(uintptr_t)(gpu.created + 1);
+    frame->passes[0].framebuffer = (VkFramebuffer)(uintptr_t)(gpu.submissions + 1);
+    frame->passes[0].descriptors.handle = (VkDescriptorPool)(uintptr_t)(gpu.submissions + 1);
     return frame;
 }
 
@@ -233,7 +294,7 @@ static void test_frame_ring(rn_vk *vk) {
     assert(!pthread_create(&worker, NULL, retire_frame, &work));
     pthread_mutex_lock(&gpu.lock);
     while (gpu.waits == waits) pthread_cond_wait(&gpu.changed, &gpu.lock);
-    assert(gpu.freed == freed && gpu.signaled < first_fence);
+    assert(gpu.freed == freed && gpu.completed < gpu.fenceSeq[first_fence]);
     pthread_mutex_unlock(&gpu.lock);
 
     // Fill the remaining async frame slots while the first wait blocks.
@@ -249,7 +310,7 @@ static void test_frame_ring(rn_vk *vk) {
     rn_vk_render_batch *recycled = record_frame(vk);
     assert(recycled->pool == first_pool);
     rn_vk_render_batch_abort(recycled);
-    signal_fence(gpu.pending);
+    signal_all();
     for (unsigned s = 0; s < RN_VK_FRAME_SLOTS - 1; s++)
         assert(!rn_vk_render_batch_retire(extra[s]));
 
@@ -261,7 +322,7 @@ static void test_frame_ring(rn_vk *vk) {
 
     rn_vk_render_batch *late = record_frame(vk);
     assert(!rn_vk_render_batch_submit(late) && submissions == base_submissions + 1);
-    signal_fence(gpu.pending);
+    signal_all();
     gpu.timeout = 1;
     assert(rn_vk_render_batch_retire(late) == 3 && !vk->frameSlots && !rn_vk_device_failed(vk));
 
@@ -297,6 +358,7 @@ static void device_loss_vk(rn_vk *vk) {
     vk->AllocateCommandBuffers = allocate_buffer;
     vk->BeginCommandBuffer = begin_buffer;
     vk->CreateCommandPool = create_pool;
+    vk->DestroyCommandPool = destroy_command_pool;
     assert(!pthread_mutex_init(&vk->submitLock, NULL));
     assert(!pthread_mutex_init(&vk->renderPoolLock, NULL));
     assert(!pthread_mutex_init(&vk->retireLock, NULL));
@@ -321,6 +383,44 @@ static void device_loss_once(rn_vk *vk, int direct, unsigned *recoveries_before)
     gpu.device_lost = 0;
     gpu.loss_certain = 0;
     gpu.timeout = 0;
+}
+
+// ADA-044: one completion and one retirement per submission, across the fence
+// cache. ResetFences succeeds in this mock, so a completed batch's fence is cached
+// at retirement and the next batch must reuse the same handle; the recycled fence
+// then carries a new submission sequence, and teardown destroys it exactly once.
+static void test_fence_recycle(void) {
+    rn_vk *vk = calloc(1, sizeof(*vk));
+    assert(vk);
+    device_loss_vk(vk);
+
+    rn_vk_render_batch *first = record_frame(vk);
+    assert(rn_vk_render_batch_submit(first) == 0);
+    const unsigned id = fence_id(first->fence);
+    const unsigned seq = gpu.fenceSeq[id];
+    const unsigned destroyed = gpu.fencesDestroyed;
+    const unsigned freed = gpu.freed;
+    assert(seq && seq == gpu.submissions);
+    signal_fence(id);
+    assert(rn_vk_render_batch_retire(first) == 0);
+    // Retired and completed: the fence returns to the cache, it is not destroyed.
+    assert(gpu.fenceExists[id] && !gpu.fenceSeq[id] && gpu.freed == freed + 1);
+
+    rn_vk_render_batch *second = record_frame(vk);
+    assert(rn_vk_render_batch_submit(second) == 0);
+    // The cache handed the same handle to the new submission — the reuse path runs.
+    // (first was freed by its retirement: compare the captured id, not its memory.)
+    assert(fence_id(second->fence) == id);
+    assert(gpu.fenceSeq[id] == seq + 1 && gpu.fenceSeq[id] == gpu.submissions);
+    // The recycled fence is in flight again: the completion marker is behind it.
+    assert(gpu.completed < gpu.fenceSeq[id]);
+    signal_fence(id);
+    assert(rn_vk_render_batch_retire(second) == 0);
+    assert(vk->submitted == 2 && vk->completed == 2 && !vk->frameSlots);
+    assert(gpu.fenceExists[id] && !gpu.fenceSeq[id] && gpu.freed == freed + 2);
+    assert(gpu.fencesDestroyed == destroyed);
+    rn_vk_close(vk);
+    assert(!gpu.fenceExists[id] && gpu.fencesDestroyed == destroyed + 1);
 }
 
 static void test_device_loss_reclaim(void) {
@@ -3310,6 +3410,7 @@ int main(void) {
     test_deferred_destroy_while_in_flight(&vk);
     test_frame_ring(&vk);
     test_device_loss_reclaim();
+    test_fence_recycle();
     test_heap_agreement();
     test_cache_budget();
     test_bounce_transfer();

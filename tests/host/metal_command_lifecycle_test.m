@@ -3306,7 +3306,8 @@ static int shared_publish_failure_main(const char *dir) {
 
 static int texture_dependency_main(const char *dir) {
     @autoreleasepool {
-        if (!rn_test_swiftshader_dir(dir) || !rn_async_frames_enabled()) return 2;
+        if (!rn_test_swiftshader_dir(dir)) return 2;
+        const BOOL direct = rn_env_flags()->gpuBlits;
         RedNaviMTLTexture *texture = [[RedNaviMTLTexture alloc] initWithDevice:nil descriptor:rn_test_texture_array_descriptor()];
         RedNaviMTLCommandQueue *producer = [[RedNaviMTLCommandQueue alloc] initWithDevice:nil];
         RedNaviMTLCommandQueue *consumer = [[RedNaviMTLCommandQueue alloc] initWithDevice:nil];
@@ -3315,13 +3316,14 @@ static int texture_dependency_main(const char *dir) {
             options:MTLResourceStorageModeShared];
         RedNaviMTLBuffer *download = [[RedNaviMTLBuffer alloc] initWithDevice:nil length:RNTestTextureDownloadBytes
             options:MTLResourceStorageModeShared];
-        int result = rn_test_texture_dependency((id)producer, (id)consumer, (id)event, (id)texture, (id)upload, (id)download,
+        // A synchronous commit waits on the calling thread, so it must commit the producer first.
+        int result = rn_test_texture_dependency((id)producer, (id)consumer, (id)event, (id)texture, (id)upload, (id)download, rn_async_frames_enabled(),
             ^BOOL(id<MTLCommandBuffer> command) {
                 RedNaviMTLCommandBuffer *cb = (id)command;
                 RNFrameResources *frame = rn_frame_resources(cb->records);
-                return frame && rn_gpu_dependency_frame(frame, cb);
+                return (frame && rn_gpu_dependency_frame(frame, cb)) == direct;
             });
-        if (result) return result;
+        if (result || !direct) return result;
         RNFrameResources *frame = [RNFrameResources new];
         if (!rn_reserve_texture(frame, texture, NO) || !rn_gpu_dependency_resources(frame) ||
             !rn_vk_image_ensure_staging(rn_vk_shared(), texture->img) || rn_gpu_dependency_resources(frame)) {
