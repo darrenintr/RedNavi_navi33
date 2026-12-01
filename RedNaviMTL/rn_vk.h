@@ -218,6 +218,10 @@ int rn_vk_image_has_host_upload(const rn_vk_image *img);
 int rn_vk_image_is_device_only(const rn_vk_image *img);
 // The host copy of the image is not older than what the GPU holds: it has a staging buffer and no GPU write since the last host copy.
 int rn_vk_image_host_copy_current(const rn_vk_image *img);
+// Hold the backing object's lifetime through GPU use and any cache entry that
+// keeps authoritative pixels, a scanout association, or an external mapping.
+void rn_vk_image_bind_surface_owner(rn_vk_image *img, const void *owner, size_t bytes,
+                                    const void *(*retain)(const void *), void (*release)(const void *));
 int rn_vk_image_mirror_valid(const rn_vk_image *img);
 void rn_vk_image_set_mirror_valid(rn_vk_image *img, int valid);
 // Tracks the IOSurface seed when the GPU image holds authoritative rendered pixels (after skipping CPU writeback on direct scanout).

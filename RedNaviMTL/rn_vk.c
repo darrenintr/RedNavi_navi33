@@ -560,6 +560,9 @@ struct rn_vk_image {
     uint32_t surfId;                          // the IOSurface this image mirrors (0: not a surface image)
     uint32_t surfPlane, dirtyFirst, dirtyEnd; // dirtyEnd == 0 denotes a full upload
     size_t surfPitch;
+    const void *surfaceOwner;
+    void (*releaseSurfaceOwner)(const void *);
+    size_t surfaceOwnerBytes;
     uint64_t cacheAge;
     int mirrorValid;                          // the host copy holds the content of that surface as of the last sync
     uint32_t gpuSeed;                         // IOSurface seed when the GPU image holds authoritative pixels (direct scanout)
@@ -3490,6 +3493,19 @@ static int fb_cache_insert(rn_vk *vk, VkFramebuffer fb, VkRenderPass rp, uint32_
     return 1;
 }
 
+static void image_release_surface_owner(rn_vk_image *im) {
+    if (!im->surfaceOwner) return;
+    im->releaseSurfaceOwner(im->surfaceOwner);
+    im->surfaceOwner = NULL;
+    im->releaseSurfaceOwner = NULL;
+    im->surfaceOwnerBytes = 0;
+}
+
+static VkDeviceSize image_cache_bytes(const rn_vk_image *im) {
+    if (im->surfaceOwnerBytes > UINT64_MAX - im->allocationBytes) return UINT64_MAX;
+    return im->allocationBytes + im->surfaceOwnerBytes;
+}
+
 static void image_destroy_now(rn_vk *vk, rn_vk_image *im) {
     if (!im || vk->quarantined) return;
     fb_cache_invalidate_image(vk, im);
@@ -3515,6 +3531,7 @@ static void image_destroy_now(rn_vk *vk, rn_vk_image *im) {
         rn_vk_buffer_destroy(vk, im->hostImport);
         rn_vk_buffer_destroy(vk, im->hostWriteback);
         rn_vk_buffer_destroy(vk, im->sharedVram);
+        image_release_surface_owner(im);
     }
     free(im);
 }
@@ -3890,10 +3907,10 @@ static int recycle_idle(rn_vk *vk) {
     return idle;
 }
 
-// The cheap half of a recyclable donor: a cached image of a surface whose GPU content is not pinned.
+// A retained surface or authoritative GPU content keeps the cached image with its original backing.
 // The alive callback runs only for a candidate that passes this and every other test.
 static int image_recyclable_candidate(const rn_vk_image *idle) {
-    return idle->surfId && !idle->gpuSeedValid;
+    return idle->surfId && !idle->gpuSeedValid && !idle->surfaceOwner;
 }
 
 // The host copy of a retired or dead surface's image can serve a new image whose staging need is close to its size.
@@ -3940,7 +3957,7 @@ static rn_vk_buffer *stage_take_recycled(rn_vk *vk, size_t bytes) {
     }
     if (donor) {
         vk->imageCache[slot] = NULL;
-        vk->imageCacheBytes -= donor->allocationBytes;
+        vk->imageCacheBytes -= image_cache_bytes(donor);
         vk->imageCacheStageBytes -= buffer_capacity(stage);
         atomic_store(&donor->stage, NULL);
         donor->stageNeedsZero = 0;
@@ -3975,7 +3992,7 @@ static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint3
                 idle->hasSwizzle != hasSwizzle || memcmp(idle->swizzle, canonical, sizeof(canonical)) != 0) continue;
             im = idle;
             vk->imageCache[i] = NULL;
-            vk->imageCacheBytes -= im->allocationBytes;
+            vk->imageCacheBytes -= image_cache_bytes(im);
             if (im->stage) vk->imageCacheStageBytes -= buffer_capacity(im->stage);
             __atomic_fetch_add(&rn_vk_imgstat[0], 1, __ATOMIC_RELAXED);
             break;
@@ -4006,7 +4023,7 @@ static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint3
         }
         if (recycled) {
             vk->imageCache[slot] = NULL;
-            vk->imageCacheBytes -= recycled->allocationBytes;
+            vk->imageCacheBytes -= image_cache_bytes(recycled);
             if (recycled->stage) vk->imageCacheStageBytes -= buffer_capacity(recycled->stage);
             atomic_fetch_add(&vk->recycledImages, 1);
         }
@@ -4337,6 +4354,14 @@ int rn_vk_image_host_copy_current(const rn_vk_image *img) {
     const rn_vk_image *root = img->base ? img->base : img;
     return root->stage && !root->hostStale;
 }
+void rn_vk_image_bind_surface_owner(rn_vk_image *img, const void *owner, size_t bytes,
+                                    const void *(*retain)(const void *), void (*release)(const void *)) {
+    if (!img || img->base || img->surfaceOwner) return;
+    img->surfaceOwner = retain(owner);
+    img->releaseSurfaceOwner = release;
+    img->surfaceOwnerBytes = bytes;
+}
+
 int rn_vk_image_mirror_valid(const rn_vk_image *img) {
     if (!img) return 0;
     const rn_vk_image *root = img->base ? img->base : img;
@@ -4529,7 +4554,21 @@ void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *im) {
     if (!im || vk->quarantined) return;
     const size_t stageBytes = im->stage ? buffer_capacity(im->stage) : 0;
     pthread_once(&vk_env_once, configure_vk_env);
-    if (im->base || im->hostmem || im->heap || im->isBufferView || im->allocationBytes > image_cache_limit(vk, 0) ||
+    // An unassociated image cannot park an IOSurface in the generic cache.
+    if (im->surfaceOwner && !im->surfId) {
+        image_destroy(vk, im);
+        return;
+    }
+    // A staging mirror can be compared on the next wrap. Authority and external
+    // bindings are reusable only while the same backing object stays alive.
+    if (im->surfaceOwner && !im->gpuSeedValid && !im->scanoutSource &&
+        !im->hostImport && !im->hostWriteback && !im->sharedVram) {
+        image_release_surface_owner(im);
+        im->hostImportRefused = 0;
+        im->hostWritebackRefused = 0;
+    }
+    const VkDeviceSize cacheBytes = image_cache_bytes(im);
+    if (im->base || im->hostmem || im->heap || im->isBufferView || cacheBytes > image_cache_limit(vk, 0) ||
         stageBytes > image_cache_limit(vk, 1) || vk->deviceFailed || vk_disable_image_cache) {
         image_destroy(vk, im);
         return;
@@ -4553,19 +4592,19 @@ void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *im) {
             }
         }
         if (slot < RN_VK_IMAGE_CACHE_COUNT &&
-            im->allocationBytes <= image_cache_limit(vk, 0) - vk->imageCacheBytes &&
+            cacheBytes <= image_cache_limit(vk, 0) - vk->imageCacheBytes &&
             stageBytes <= image_cache_limit(vk, 1) - vk->imageCacheStageBytes) break;
         const unsigned victim = oldestUnpinned < RN_VK_IMAGE_CACHE_COUNT ? oldestUnpinned : oldest;
         rn_vk_image *idle = vk->imageCache[victim];
         vk->imageCache[victim] = NULL;
-        vk->imageCacheBytes -= idle->allocationBytes;
+        vk->imageCacheBytes -= image_cache_bytes(idle);
         if (idle->stage) vk->imageCacheStageBytes -= buffer_capacity(idle->stage);
         evicted[n++] = idle;
     }
     im->cacheAge = ++vk->imageCacheClock;
     vk->imageCache[slot] = im;
     __atomic_fetch_add(&rn_vk_imgstat[2], 1, __ATOMIC_RELAXED);
-    vk->imageCacheBytes += im->allocationBytes;
+    vk->imageCacheBytes += cacheBytes;
     vk->imageCacheStageBytes += stageBytes;
     pthread_mutex_unlock(&vk->renderPoolLock);
     for (unsigned i = 0; i < n; i++) image_destroy_async(vk, evicted[i]);

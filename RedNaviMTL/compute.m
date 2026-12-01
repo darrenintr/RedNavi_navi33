@@ -1161,6 +1161,7 @@ static BOOL rn_slice_rows(RedNaviMTLTexture *t, NSUInteger slice, MTLOrigin *o) 
         surfPitch = pitch;
         surfAllocSize = IOSurfaceGetAllocSize(io);
         surf = (IOSurfaceRef)CFRetain(io);
+        rn_vk_image_bind_surface_owner(img, io, surfAllocSize, CFRetain, CFRelease);
         if (sid != 0 && !atomic_load_explicit(&g_surface_alive_disabled, memory_order_acquire)) {
             unsigned budget = atomic_load_explicit(&g_surface_alive_verify_budget, memory_order_relaxed);
             while (budget > 0 && !atomic_compare_exchange_weak_explicit(

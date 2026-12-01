@@ -46,6 +46,8 @@ for route in async synchronous fallback; do
   RN_MTL_ASYNC_FRAMES=$async_frames RN_MTL_GPU_BLITS=$gpu_blits /usr/bin/perl -e 'alarm 30; exec @ARGV or die $!' \
     ./build/metal_command_lifecycle_test --texture-dependency "$tmp/vk" || { echo "texture-dependency ($route): FAILED ($?)"; status=1; }
 done
+echo "== surface-cache-owner"
+/usr/bin/perl -e 'alarm 30; exec @ARGV or die $!' ./build/metal_command_lifecycle_test --surface-cache-owner "$tmp/vk" || { echo "surface-cache-owner: FAILED ($?)"; status=1; }
 echo "== shared-publish-failure"
 /usr/bin/perl -e 'alarm 30; exec @ARGV or die $!' ./build/metal_command_lifecycle_test --shared-publish-failure "$tmp/vk" || { echo "shared-publish-failure: FAILED ($?)"; status=1; }
 echo "== inline-execute"

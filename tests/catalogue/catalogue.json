@@ -2430,6 +2430,21 @@
       "classification_basis": "curated; section parsed from scripts/test_metal_software_vulkan.sh"
     },
     {
+      "id": "swvk.surface-cache-owner",
+      "area": "resource-lifetime",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "cpu-reference",
+      "lane": "software-vulkan",
+      "run": {
+        "software_vulkan": "surface-cache-owner"
+      },
+      "timeout_seconds": 180,
+      "expected": "pass",
+      "classification_basis": "curated; section parsed from scripts/test_metal_software_vulkan.sh"
+    },
+    {
       "id": "swvk.shared-publish-failure",
       "area": "resource-lifetime",
       "kinds": [

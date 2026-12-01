@@ -493,6 +493,58 @@ static rn_vk_image *cached_surface(uint32_t plane, size_t pitch, size_t size) {
     return image;
 }
 
+static const void *retain_surface_test_owner(const void *owner) {
+    ++*(unsigned *)owner;
+    return owner;
+}
+
+static void release_surface_test_owner(const void *owner) {
+    assert(*(const unsigned *)owner);
+    --*(unsigned *)owner;
+}
+
+static void test_cached_surface_owner(rn_vk *vk) {
+    unsigned references = 0;
+    const size_t surfaceBytes = 4096;
+    rn_vk_image *image = cached_surface(0, 16, 96);
+    const size_t imageBytes = image->allocationBytes;
+    rn_vk_image_bind_surface_owner(image, &references, surfaceBytes,
+                                   retain_surface_test_owner, release_surface_test_owner);
+    assert(references == 1);
+    rn_vk_image_destroy(vk, image);
+    assert(references == 0 && vk->imageCacheBytes == imageBytes);
+
+    image = rn_vk_image_create_surface_plane(vk, RN_VK_BGRA8, 3, 6, 17, 0, 16);
+    assert(image && !image->surfaceOwner && !vk->imageCacheBytes);
+    rn_vk_image_bind_surface_owner(image, &references, surfaceBytes,
+                                   retain_surface_test_owner, release_surface_test_owner);
+    rn_vk_image_set_gpu_seed(image, 7);
+    rn_vk_image_destroy(vk, image);
+    assert(references == 1 && vk->imageCacheBytes == imageBytes + surfaceBytes);
+    assert(!image_recyclable_candidate(image));
+
+    image = rn_vk_image_create_surface_plane(vk, RN_VK_BGRA8, 3, 6, 17, 0, 16);
+    assert(image && !vk->imageCacheBytes);
+    rn_vk_image_bind_surface_owner(image, &references, surfaceBytes,
+                                   retain_surface_test_owner, release_surface_test_owner);
+    assert(references == 1);
+    image->sharedVram = calloc(1, sizeof(*image->sharedVram));
+    assert(image->sharedVram);
+    image->sharedVram->externalHost = 1;
+    rn_vk_image_clear_gpu_seed(image);
+    rn_vk_image_destroy(vk, image);
+    assert(references == 1 && vk->imageCacheBytes == imageBytes + surfaceBytes);
+    assert(image_cache_purge(vk));
+    assert(references == 0 && !vk->imageCacheBytes);
+
+    image = cached_surface(0, 16, 96);
+    rn_vk_image_bind_surface_owner(image, &references, image_cache_limit(vk, 0),
+                                   retain_surface_test_owner, release_surface_test_owner);
+    rn_vk_image_set_gpu_seed(image, 7);
+    rn_vk_image_destroy(vk, image);
+    assert(references == 0 && !vk->imageCacheBytes);
+}
+
 static void test_surface_cache(rn_vk *vk) {
     vk->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
     rn_vk_image *base = cached_surface(0, 16, 96);
@@ -510,6 +562,7 @@ static void test_surface_cache(rn_vk *vk) {
     rn_vk_image_destroy(vk, large);
     assert(vk->imageCacheStageBytes == RN_VK_IMAGE_CACHE_STAGE_BYTES && vk->imageCacheBytes == RN_VK_IMAGE_CACHE_BYTES);
     assert(image_cache_purge(vk) && !vk->imageCacheStageBytes && !vk->imageCacheBytes);
+    test_cached_surface_owner(vk);
 }
 
 static void test_surface_rows(void) {

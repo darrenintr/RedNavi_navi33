@@ -3276,6 +3276,65 @@ static int hazard_graph_main(const char *dir) {
     }
 }
 
+static int surface_cache_owner_main(const char *dir, BOOL hardware) {
+    @autoreleasepool {
+        if (!(hardware ? offscreen_test_radv_dir(dir) : rn_test_swiftshader_dir(dir))) return 2;
+        enum { width = 8, height = 4 };
+        NSDictionary *properties = @{
+            (__bridge NSString *)kIOSurfaceWidth: @(width),
+            (__bridge NSString *)kIOSurfaceHeight: @(height),
+            (__bridge NSString *)kIOSurfaceBytesPerElement: @4,
+        };
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+            width:width height:height mipmapped:NO];
+        uint32_t want[width * height];
+        for (unsigned i = 0; i < width * height; i++) want[i] = 0xff203000u | i;
+        IOSurfaceID surfaceID = 0;
+        uint32_t seed = 0;
+        @autoreleasepool {
+            IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+            if (!surface) return 1;
+            surfaceID = IOSurfaceGetID(surface);
+            RedNaviMTLTexture *texture = [[RedNaviMTLTexture alloc] initWithDevice:nil descriptor:desc iosurface:surface plane:0];
+            CFRelease(surface);
+            if (!texture) return 1;
+            __attribute__((objc_precise_lifetime)) RedNaviMTLBuffer *upload = [[RedNaviMTLBuffer alloc]
+                initWithDevice:nil length:sizeof(want) options:MTLResourceStorageModeShared];
+            if (!upload.contents) return 1;
+            memcpy(upload.contents, want, sizeof(want));
+            rn_vk_render_batch *batch = rn_vk_render_batch_begin(rn_vk_shared());
+            if (!batch) return 1;
+            if (rn_vk_render_batch_copy_buffer_to_image(batch, upload->b, 0, width * 4, sizeof(want),
+                    texture->img, 0, 0, 0, 0, 0, width, height, 1) != 1) {
+                rn_vk_render_batch_abort(batch);
+                return 1;
+            }
+            rn_vk_render_batch_skip_readback(batch, texture->img);
+            if (rn_vk_render_batch_finish(batch) || ![texture advanceSurfaceSeedOnly]) return 1;
+            seed = texture->surfSeed;
+            if (!rn_vk_image_gpu_seed_matches(texture->img, seed)) return 1;
+        }
+
+        IOSurfaceRef retained = IOSurfaceLookup(surfaceID);
+        if (!retained) {
+            fprintf(stderr, "surface-cache-owner: backing disappeared while the GPU seed was cached\n");
+            return 1;
+        }
+        RedNaviMTLTexture *next = [[RedNaviMTLTexture alloc] initWithDevice:nil descriptor:desc iosurface:retained plane:0];
+        CFRelease(retained);
+        if (!next || !rn_vk_image_gpu_seed_matches(next->img, seed)) return 1;
+
+        uint32_t seen[width * height] = {0};
+        [next getBytes:seen bytesPerRow:width * 4 fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
+        if (memcmp(seen, want, sizeof(want))) {
+            fprintf(stderr, "surface-cache-owner: rewrapped texture returned different pixels\n");
+            return 1;
+        }
+        puts("surface-cache-owner: cached GPU authority retained the IOSurface and preserved the rewrapped pixels");
+        return 0;
+    }
+}
+
 static int shared_publish_failure_main(const char *dir) {
     @autoreleasepool {
         if (!rn_test_swiftshader_dir(dir)) return 2;
@@ -3374,6 +3433,11 @@ int main(int argc, char **argv, char **envp) {
     if (argc >= 2 && !strcmp(argv[1], "--hazard-graph")) {
         if (argc == 3) return hazard_graph_main(argv[2]);
         fprintf(stderr, "usage: %s --hazard-graph DIR\n", argv[0]);
+        return 2;
+    }
+    if (argc >= 2 && (!strcmp(argv[1], "--surface-cache-owner") || !strcmp(argv[1], "--surface-cache-owner-radv"))) {
+        if (argc == 3) return surface_cache_owner_main(argv[2], !strcmp(argv[1], "--surface-cache-owner-radv"));
+        fprintf(stderr, "usage: %s %s DIR\n", argv[0], argv[1]);
         return 2;
     }
     if (argc >= 2 && !strcmp(argv[1], "--shared-publish-failure")) {
