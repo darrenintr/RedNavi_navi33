@@ -98,7 +98,7 @@ int main(void) {
     };
     for (size_t i = 0; i < sizeof(bounds) / sizeof(bounds[0]); i++) {
         const uint32_t want = bounds[i].hardware < bounds[i].maximum ? bounds[i].hardware : bounds[i].maximum;
-        assert(rn_caps_limit(bounds[i].name, &prov) == want && prov == RN_CAPS_PROBE_GATED);
+        assert(rn_caps_limit(bounds[i].name, &prov) == want && prov == RN_CAPS_PROBE);
     }
     // Implementation-owned limits retain their existing contract.
     assert(rn_caps_limit("maxBufferLength", &prov) == 2147483648.0);

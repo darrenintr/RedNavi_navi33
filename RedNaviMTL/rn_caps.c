@@ -26,7 +26,7 @@ static void rn_caps_add_limit(const char *name, double value, rn_caps_provenance
 
 static void rn_caps_add_bounded_limit(const char *name, uint32_t hardware_limit, uint32_t implementation_limit) {
     const uint32_t effective = hardware_limit < implementation_limit ? hardware_limit : implementation_limit;
-    rn_caps_add_limit(name, effective, RN_CAPS_PROBE_GATED);
+    rn_caps_add_limit(name, effective, RN_CAPS_PROBE);
 }
 
 static void rn_caps_init(void) {
