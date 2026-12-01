@@ -95,7 +95,7 @@ AREA_RULES = [
     (r"^navi33_irq", "services"),
     (r"^navi33_dcn|^navi33_modeset|^navi33_fb|^rn_fb_interrupts|^mode_regs|^edid|^navi33_vbios_display|^rn_dcn_lab", "display"),
     (r"^navi33_shared_surface|^rn_share", "resource-lifetime"),
-    (r"^navi33_probe_admission|^navi33_xnu_access|^rn_identity_review|^rn_upstream_intake", "admission"),
+    (r"^navi33_probe_admission|^navi33_xnu_access|^rn_identity_review|^rn_upstream_intake|^rn_test_admission", "admission"),
     (r"^rn_queue_hang_policy", "sync"),
     (r"^rn_vk_video", "video"),
     (r"^compat", "kernel-bringup"),

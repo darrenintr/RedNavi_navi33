@@ -65,14 +65,21 @@
       "contract": "Test admission exception precedes shared off marker and belongs only to the isolated bundle",
       "category": "policy/security",
       "severity": "P2",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#9",
       "dependencies": [
         "#20"
       ],
       "disposition": "retain",
-      "removal_gate": "Verify release bundle identity and exclusion of RN_MTL_OFFSCREEN_TEST; use explicit test configuration when harness admission changes"
+      "removal_gate": "Verify release bundle identity and exclusion of RN_MTL_OFFSCREEN_TEST; use explicit test configuration when harness admission changes",
+      "status": "fixed",
+      "resolution": {
+        "commit": "pending: this change",
+        "summary": "The harness admission is compiled only into the isolated offscreen-test bundle: -DRN_MTL_OFFSCREEN_TEST exists solely inside the RN_MTL_OFFSCREEN_TEST=1 conditional, the default MTL_TEST_FLAGS are empty, the preflight CFBundleIdentifier swap is conditioned on the flag, and the desktop preflight recipe builds the release bundle with the flag explicitly off. In compute.m the admission sits inside the ifdef, requires the explicit RN_METAL_COMPUTE opt-in, and no harness name gates anything outside the guarded blocks. The admission is registered as the reviewed temporary exception PI-007 of the identity-review gate.",
+        "evidence": "E1: host.py.rn_test_admission pins the Makefile flag hygiene, the conditional identity swap, the release-build preflight recipe, and the guarded opt-in admission in compute.m",
+        "removal_gate_state": "the release-bundle identity check on a staged install (verifying the shipped bundle binary lacks the flag) is a build artifact inspection the preflight recipe performs; runtime verification on the bench machine remains E3"
+      }
     },
     {
       "id": "ADA-005",
@@ -464,14 +471,21 @@
       "contract": "Session observation is a test operation with documented rollback",
       "category": "diagnostics",
       "severity": "P2",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#9",
       "dependencies": [
         "#16"
       ],
       "disposition": "retain",
-      "removal_gate": "Keep explicit invocation and rollback; prohibit automatic production selection from process names"
+      "removal_gate": "Keep explicit invocation and rollback; prohibit automatic production selection from process names",
+      "status": "fixed",
+      "resolution": {
+        "commit": "pending: this change",
+        "summary": "rn_test_display.sh is an explicitly invoked, bounded operation: it refuses invocation without a mode, is time-bounded by RN_DISPLAY_TEST_LIMIT, lifts rollback only through the explicit accept mode, documents the reboot-to-cpu/manual recovery of the direct trial, and refuses the direct trial without a passed preflight for the current boot and installed bundle. No production selection is derived from process names; the only process lookup observes WindowServer.",
+        "evidence": "E1: host.py.rn_test_admission pins the explicit-mode requirement, the bounded rollback, the preflight refusal, and the absence of process-name production selection",
+        "removal_gate_state": "complete for the script contract; live desktop A/B validation remains a manually invoked bench operation by design"
+      }
     },
     {
       "id": "ADA-026",
