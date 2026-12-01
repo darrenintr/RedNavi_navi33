@@ -30,6 +30,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -49,11 +50,21 @@ def sh(cmd, cwd=ROOT, env=None, timeout=3600, log=None):
     start = time.time()
     proc = subprocess.Popen(cmd, shell=True, cwd=cwd, env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            executable="/bin/sh")
-    out, _ = proc.communicate(timeout=timeout)
+                            executable="/bin/sh", start_new_session=True)
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+        rc = proc.returncode
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        out, _ = proc.communicate()
+        out += f"\nCommand timed out after {timeout} seconds\n".encode()
+        rc = 124
     if log is not None and out:
         log.write(out)
-    return proc.returncode, time.time() - start
+    return rc, time.time() - start
 
 
 def hash_file(path):
@@ -407,44 +418,68 @@ def percentile(values, q):
 def cmd_metrics(args):
     """Hardware baseline: submit/fence latency percentiles from the pipeline trace of
     defined workloads, plus the probe's VM/VRAM/IRQ facts.  RX 7600 only (E3)."""
-    outdir = args.out or os.path.join(ROOT, "build", "conformance")
+    outdir = os.path.abspath(args.out or os.path.join(ROOT, "build", "conformance"))
     os.makedirs(outdir, exist_ok=True)
     env = capture_environment()
     env["lane"] = "hardware-offscreen"
     metrics = {"environment": env, "workloads": {}}
 
-    vkdir = os.path.join(ROOT, "build/Release/Offscreen/RedNaviMTLDriver.bundle/Contents/Resources/vk")
-    bundle = os.path.join(ROOT, "build/Release/Offscreen/RedNaviMTLDriver.bundle")
-    harness = os.path.join(ROOT, "build/Release/mtl_init_harness")
-    selftest = os.path.join(ROOT, "build/Release/rn_mtl_selftest")
-    for needed in (harness, selftest):
-        if not os.path.exists(needed):
-            print("missing %s; build the offscreen bundle first (run --lane hardware-offscreen)" % needed)
+    build_dir = os.path.abspath(os.path.join(ROOT, args.build_dir))
+    bundle = os.path.join(build_dir, "Offscreen", "RedNaviMTLDriver.bundle")
+    vkdir = os.path.join(bundle, "Contents", "Resources", "vk")
+    harness = os.path.join(build_dir, "mtl_init_harness")
+    artifact_paths = {
+        "harness": harness,
+        "plugin": os.path.join(bundle, "Contents", "MacOS", "RedNaviMTLDriver"),
+        "icd": os.path.join(vkdir, "libvulkan_radeon.dylib"),
+        "translator": os.path.join(vkdir, "librn_air2spirv.dylib"),
+    }
+    for name, path in artifact_paths.items():
+        digest = hash_file(path)
+        if not digest:
+            print(f"missing {path}; build the paired offscreen bundle and harness first")
             return 2
+        env[f"{name}_sha256"] = digest
+        env[f"{name}_sha256_path"] = path
 
     workloads = [
         ("compute-submit", {"RN_COMPUTE_TEST": "1"}, 5),
         ("blit-transfer", {"RN_BLIT_TEST": "1"}, 5),
         ("client-texture-upload", {"RN_CLIENT_TEXTURE_TEST": "1", "RN_MTL_CLIENT_TEXTURE_SAMPLE": "0"}, 3),
     ]
-    trace = os.path.join(outdir, "metrics-trace.log")
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    logdir = os.path.join(outdir, f"metrics-{stamp}-logs")
+    os.makedirs(logdir)
+    cmd = f"{shlex.quote(harness)} {shlex.quote(bundle)}"
+    metrics["runs"] = []
     all_samples = {}
     for name, extra, reps in workloads:
-        for rep in range(reps):
+        for rep in range(1, reps + 1):
+            prefix = os.path.join(logdir, f"{name}-{rep}")
+            trace = prefix + ".trace"
+            logpath = prefix + ".log"
+            e = dict(os.environ, **extra)
+            e.update(RN_METAL_COMPUTE="1", RN_PROFILE_PIPELINE="1", RN_PROFILE_TRACE_FILE=trace, RN_VK_DIR=vkdir)
+            with open(logpath, "wb") as log:
+                rc, dt = sh(cmd, env=e, timeout=120, log=log)
+            run = {"workload": name, "iteration": rep, "exit_status": rc, "duration": round(dt, 3),
+                   "log": logpath, "trace": trace}
+            metrics["runs"].append(run)
+            if rc:
+                run["error"] = f"workload exited with status {rc}"
+                continue
+            samples = {}
             if os.path.exists(trace):
-                os.unlink(trace)
-            e = dict(os.environ)
-            e.update(extra)
-            e["RN_METAL_COMPUTE"] = "1"
-            e["RN_PROFILE_PIPELINE"] = "1"
-            e["RN_PROFILE_TRACE_FILE"] = trace
-            e["RN_VK_DIR"] = vkdir
-            rc, dt = sh("%s %s" % (shlex.quote(harness), shlex.quote(bundle)), env=e, timeout=120)
-            if os.path.exists(trace):
-                for line in open(trace, errors="replace"):
-                    m = re.match(r"rn_pipeline stage=(\S+) path=(\S+) ns=(\d+)", line)
-                    if m:
-                        all_samples.setdefault(name, {}).setdefault(m.group(1), []).append(int(m.group(3)))
+                with open(trace, errors="replace") as lines:
+                    for line in lines:
+                        match = re.match(r"rn_pipeline stage=(\S+) path=(\S+) ns=(\d+)", line)
+                        if match:
+                            samples.setdefault(match[1], []).append(int(match[3]))
+            if not samples:
+                run["error"] = "workload emitted no timing samples"
+                continue
+            for stage, durations in samples.items():
+                all_samples.setdefault(name, {}).setdefault(stage, []).extend(durations)
     for name, stages in all_samples.items():
         metrics["workloads"][name] = {
             stage: {
@@ -462,7 +497,6 @@ def cmd_metrics(args):
         metrics["probe_facts_excerpt"] = out.strip() or None
     except Exception:
         metrics["probe_facts_excerpt"] = None
-    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     path = os.path.join(outdir, "metrics-%s.json" % stamp)
     with open(path, "w") as f:
         json.dump(metrics, f, indent=2)
@@ -470,7 +504,10 @@ def cmd_metrics(args):
     for name, stages in metrics["workloads"].items():
         for stage, s in stages.items():
             print("%-24s %-24s count=%-4d p50=%.1fus p95=%.1fus p99=%.1fus" % (name, stage, s["count"], s["p50_us"], s["p95_us"], s["p99_us"]))
-    return 0
+    failures = [run for run in metrics["runs"] if "error" in run]
+    for run in failures:
+        print(f"{run['workload']} iteration {run['iteration']}: {run['error']} ({run['log']})")
+    return int(bool(failures))
 
 
 def main():
@@ -487,6 +524,7 @@ def main():
     rp.add_argument("--skip-gate", action="store_true")
     rp.add_argument("--i-know", action="store_true")
     mp = sub.add_parser("metrics")
+    mp.add_argument("--build-dir", default="build/Release", help="Path to the offscreen build directory")
     mp.add_argument("--out")
     args = ap.parse_args()
     if args.cmd == "list":
