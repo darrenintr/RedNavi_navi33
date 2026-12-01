@@ -160,6 +160,40 @@ static void test_reservation(void) {
 - (BOOL)syncFromSurface { imports++; return YES; }
 @end
 
+static void test_surface_dma_fallback(void) {
+    RNMockSurfaceTexture *cpu = [RNMockSurfaceTexture new];
+    RNMockSurfaceTexture *gpu = [RNMockSurfaceTexture new];
+    NSDictionary *properties = @{
+        (__bridge NSString *)kIOSurfaceWidth: @4,
+        (__bridge NSString *)kIOSurfaceHeight: @4,
+        (__bridge NSString *)kIOSurfaceBytesPerElement: @4,
+    };
+    cpu->surf = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+    assert(cpu->surf);
+
+    RNDmaImport dma = {0};
+    dma.tex = dma.stackTex;
+    dma.sharedGen = dma.stackSharedGen;
+    dma.count = 1;
+    dma.tex[0] = cpu;
+    assert(IOSurfaceLock(cpu->surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess);
+    assert(rn_fallback_dma_import(&dma));
+    assert(!dma.count && !dma.tex && cpu->imports == 1);
+
+    // The shared entry was published without a CPU writeback. A failed copy
+    // must abort the whole import even though the other surface is CPU-backed.
+    dma.tex = dma.stackTex;
+    dma.sharedGen = dma.stackSharedGen;
+    dma.count = 2;
+    dma.tex[0] = cpu;
+    dma.tex[1] = gpu;
+    dma.sharedGen[1] = 42;
+    assert(IOSurfaceLock(cpu->surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess);
+    assert(!rn_fallback_dma_import(&dma));
+    assert(!dma.count && !dma.tex && !dma.sharedGen);
+    assert(cpu->imports == 1 && gpu->imports == 0);
+}
+
 static void test_event_boundaries(void) {
     RNMockSurfaceTexture *producer = [RNMockSurfaceTexture new], *consumer = [RNMockSurfaceTexture new];
     static const uint8_t data;
@@ -3387,6 +3421,7 @@ int main(int argc, char **argv, char **envp) {
         test_reservation();
         test_texture_idle_and_surface_reads();
         test_event_boundaries();
+        test_surface_dma_fallback();
         test_iosurface_rows();
         test_swizzle_and_encoder_fixes();
         test_tier1_metal_features();
