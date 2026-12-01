@@ -302,6 +302,9 @@
     "host.py.rn_identity_review_test": {
       "status": "pass"
     },
+    "host.py.rn_pr_evidence_test": {
+      "status": "pass"
+    },
     "host.py.navi33_mp1_source_inventory_test": {
       "status": "pass"
     },
