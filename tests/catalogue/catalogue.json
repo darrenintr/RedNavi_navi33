@@ -1714,6 +1714,22 @@
       "classification_basis": "python invocation of the make test recipe, verbatim"
     },
     {
+      "id": "host.py.rn_build_inputs_test",
+      "area": "abi",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p rn_build_inputs_test.py"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
       "id": "host.py.navi33_mp1_source_inventory_test",
       "area": "kernel-bringup",
       "kinds": [
