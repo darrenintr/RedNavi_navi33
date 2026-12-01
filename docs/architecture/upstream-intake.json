@@ -54,22 +54,18 @@
       "license": "MIT",
       "credit": "NOTICE (AMDGPU DRM UAPI section)",
       "version": {
-        "status": "unpinned-legacy",
-        "value": "copied unchanged from Mesa's drm-uapi header, exact Mesa commit not recorded in the file header"
-      },
-      "pin_gap": {
-        "owner": "ADA-12",
-        "risk": "UAPI struct layout drift against the pinned Mesa tree would mismatch the ac_drm_* bridge",
-        "remediation": "diff the copy against the pinned Mesa tree (UI-004) and record that commit in this entry"
+        "status": "pinned",
+        "value": "Verified against Mesa bd830ce2eead03d775486234902fe22215e334b8; amdgpu_drm.h SHA-256 8b217983283e29059c56bf5194ad101f8ba8eaf32bd7d3101b29612d1825e50f"
       },
       "local_paths": [
-        "RedNavi/rn_drm_uapi.h"
+        "RedNavi/rn_drm_uapi.h",
+        "tools/rn_mesa_drm_layout.py"
       ],
       "semantic_purpose": "the AMDGPU DRM structures the user client's INFO query and command submission speak, so RADV's ac_drm_* layer maps one to one",
       "relevant_commits": [
-        "unidentified legacy intake; the copy is stated as verbatim, so the Mesa commit of UI-004 is the candidate pin"
+        "bd830ce2eead03d775486234902fe22215e334b8: verified compatibility baseline for the local subset; the original copy revision is unknown"
       ],
-      "minimal_repro": "host.rn_uapi_contract checks struct sizes, ioctl numbers and version rules",
+      "minimal_repro": "python3 tools/rn_mesa_drm_layout.py MESA_TREE compares the local constants and record layouts against the pinned header; host.rn_uapi_contract checks the surrounding RedNavi wire contract",
       "applicability": "only the subset RADV asks for; layout changes require a new RN_UAPI_VERSION",
       "dependencies": [
         "UI-004"
@@ -80,7 +76,7 @@
       "tests": [
         "host.rn_uapi_contract"
       ],
-      "evidence": "E1: contract test in the host lane; E3: the pinned Mesa tree runs against the kext on hardware",
+      "evidence": "E1: on x86_64 macOS, Clang reported matching size, alignment and field offsets for all 10 local records, and all 119 local AMDGPU macro definitions matched",
       "owner": "ADA-12",
       "review": "on any RN_UAPI_VERSION change or Mesa pin update"
     },
@@ -132,7 +128,7 @@
       "credit": "docs/M5_MESA_BUILD.md; mesa-bridge/patches/0001-radv-darwin-iokit.patch carries the local delta",
       "version": {
         "status": "pinned",
-        "value": "mesa-bd830ce2ee (short pin recorded in docs/M5_MESA_BUILD.md; .rednavi-patch-rev records the applied patch sha256 in the canonical tree)"
+        "value": "bd830ce2eead03d775486234902fe22215e334b8 (commit stored in the source archive; .rednavi-patch-rev records the applied patch SHA-256 in the canonical tree)"
       },
       "local_paths": [
         "mesa-bridge/patches/0001-radv-darwin-iokit.patch",
@@ -141,7 +137,7 @@
       ],
       "semantic_purpose": "the Vulkan driver (RADV) the Metal plug-in submits through; built only from the canonical tree /Users/Shared/rednavi-air/mesa-src/mesa-bd830ce2ee",
       "relevant_commits": [
-        "bd830ce2ee: pinned Mesa baseline",
+        "bd830ce2eead03d775486234902fe22215e334b8: pinned Mesa baseline",
         "0001-radv-darwin-iokit.patch: the local Darwin/IOKit backend delta, applied and hash-recorded"
       ],
       "minimal_repro": "vulkaninfo --summary against the built ICD lists the card; the metal-host lane exercises the plug-in against it",
@@ -150,8 +146,7 @@
         "UI-005"
       ],
       "risks": [
-        "a dylib built from the development tree can silently diverge from the tested driver",
-        "the pin is a short hash; the full commit is not recorded in the repository"
+        "a dylib built from the development tree can silently diverge from the tested driver"
       ],
       "tests": [
         "metalhost.air-cache",
@@ -159,7 +154,7 @@
       ],
       "evidence": "E3: hardware desktop compositing runs through this driver on the RX 7600",
       "owner": "ADA-08",
-      "review": "on any Mesa upgrade; record the full commit hash at that time"
+      "review": "on any Mesa upgrade; record the full commit hash and rerun the DRM layout check"
     },
     {
       "id": "UI-005",
