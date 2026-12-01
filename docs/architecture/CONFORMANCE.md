@@ -6,6 +6,8 @@ Workstream [#9](https://github.com/darrenintr/RedNavi_navi33/issues/9) (ADA-03),
 - [tests/catalogue/expected/v1.json](../../tests/catalogue/expected/v1.json) — the versioned expected results.
 - [tools/rn_catalogue.py](../../tools/rn_catalogue.py) — the lane runner; captures the environment, executes cases with per-case timeouts, stores one log per case and reports deviations from the expectations.
 
+Reports include `gate_exit_status` when a lane runs a shared build or suite gate. A nonzero status fails the lane even if the selected cases passed, since the gate can fail before case execution or after a final audit. A failed host build gate also blocks execution of old binaries from an earlier run.
+
 No case invocation names an application executable, and `validate` rejects a shell invocation that does. Application smoke tests (browser, Simulator, Geekbench) are deliberately not catalogue cases; they are integration evidence tracked separately in the workstreams that own them.
 
 ## Lanes and evidence levels
