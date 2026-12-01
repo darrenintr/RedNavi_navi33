@@ -90,7 +90,7 @@ ORACLES = {
 # kinds accumulate from every matching rule plus the source scan below.
 AREA_RULES = [
     (r"^rn_uapi_contract_test$|^refresh_patch$", "abi"),
-    (r"^navi33_vm|^rn_va_ranges|^dma_pages|^navi33_gart|^navi33_vram|^navi33_visible_pool|^navi33_allocator", "memory"),
+    (r"^navi33_vm|^rn_va_ranges|^dma_pages|^navi33_gart|^navi33_vram|^navi33_visible_pool|^navi33_allocator|^rn_image_cache", "memory"),
     (r"^navi33_smu", "services"),
     (r"^navi33_irq", "services"),
     (r"^navi33_dcn|^navi33_modeset|^navi33_fb|^rn_fb_interrupts|^mode_regs|^edid|^navi33_vbios_display|^rn_dcn_lab", "display"),

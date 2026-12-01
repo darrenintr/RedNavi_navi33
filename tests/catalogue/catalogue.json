@@ -1618,6 +1618,22 @@
       "classification_basis": "name-pattern and source scan"
     },
     {
+      "id": "host.rn_image_cache_budget",
+      "area": "memory",
+      "kinds": [
+        "positive",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/rn_image_cache_budget_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
       "id": "host.py.refresh_patch",
       "area": "abi",
       "kinds": [

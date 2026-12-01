@@ -268,14 +268,21 @@
       "contract": "Budget follows executable identity instead of working set or hardware capacity",
       "category": "historical workaround",
       "severity": "P1",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#11",
       "dependencies": [
         "#9"
       ],
       "disposition": "fix",
-      "removal_gate": "Sweep recycle pressure, bounded bytes and allocation stalls on desktop and another client"
+      "removal_gate": "Sweep recycle pressure, bounded bytes and allocation stalls on desktop and another client",
+      "status": "fixed",
+      "resolution": {
+        "commit": "pending: this change",
+        "summary": "Budgets derive from the device-local heap the driver reports (rn_vk_cache_budget: heap fraction 24, floor 96/48 MiB, ceiling 512/256 MiB), not from executable identity. The remaining process-identity branches in rn_vk.c are registered exceptions of the identity-review gate and do not feed any budget.",
+        "evidence": "E1: host.rn_image_cache_budget sweeps floor/proportional-band/ceiling, stage halving, multi-heap summation, non-local-heap exclusion, overrides and hand-built fallback",
+        "removal_gate_state": "partial: the identity/capacity contract is proven on the host lane; the recycle-pressure and allocation-stall sweep on the desktop and a second client (E3/E4) remains open"
+      }
     },
     {
       "id": "ADA-016",
