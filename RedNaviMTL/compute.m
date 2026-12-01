@@ -10150,17 +10150,6 @@ typedef uintptr_t (*rn_imp_len_opt)(id, SEL, NSUInteger, NSUInteger);
 typedef uintptr_t (*imp_fn_err1)(id, SEL, id);
 typedef uintptr_t (*rn_imp_bytes)(id, SEL, const void *, NSUInteger, NSUInteger);
 
-// The bytes a texture takes in a heap (heapTextureSizeAndAlignWithDescriptor: of the device and the heap's own count): texel size x texels of every level and slice, a third more
-// for the mip chain, rounded up to 4 KB. The base class would answer from the tables of a vendor driver, which this device does not have.
-static MTLSizeAndAlign rn_heap_texture_size(MTLTextureDescriptor *desc) {
-    unsigned texel = rn_vk_format_texel_bytes(rn_vk_format_of(desc.pixelFormat));
-    if (!texel) texel = 16;
-    NSUInteger slices = MAX(desc.arrayLength, 1) * (desc.textureType == MTLTextureTypeCube || desc.textureType == MTLTextureTypeCubeArray ? 6 : 1);
-    NSUInteger bytes = (NSUInteger)texel * MAX(desc.width, 1) * MAX(desc.height, 1) * MAX(desc.depth, 1) * slices;
-    if (desc.mipmapLevelCount > 1) bytes += bytes / 3;
-    return (MTLSizeAndAlign){(bytes + 4095) & ~(NSUInteger)4095, 4096};
-}
-
 void rn_compute_install(Class k, Class sup) {
     // The recorder of a hang: one per process, made here, so that the path of a frame never allocates.
     if (!g_hang) {

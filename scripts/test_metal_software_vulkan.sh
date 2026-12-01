@@ -20,7 +20,7 @@ ln -s "$icd" "$tmp/vk/libvulkan_radeon.dylib" || exit 1
 echo "scratch directory: $tmp"
 
 make build/metal_command_lifecycle_test || exit 1
-make OUT="$tmp/out" "$tmp/out/rn_mtl_attachments_test" "$tmp/out/rn_mtl_color_test" || exit 1
+make OUT="$tmp/out" "$tmp/out/rn_mtl_attachments_test" "$tmp/out/rn_mtl_color_test" "$tmp/out/rn_mtl_heap_test" || exit 1
 xcrun clang -Wno-override-module -x ir -emit-llvm -c tests/host/metal_inline_args.ll -o "$tmp/inline.bc" || exit 1
 xcrun clang -Wno-override-module -x ir -emit-llvm -c tests/host/metal_fetch_args.ll -o "$tmp/fetch.bc" || exit 1
 xcrun clang -Wno-override-module -x ir -emit-llvm -c tests/host/metal_fetch_vertex.ll -o "$tmp/fetch_vertex.bc" || exit 1
@@ -54,6 +54,8 @@ if [ -x "$glslang" ] && "$glslang" -V --target-env vulkan1.1 -o "$tmp/storage.sp
 else
   echo "storage-image: FAILED (no glslangValidator output; see $tmp/glslang-storage.log)"; status=1
 fi
+echo "== heap-requirements"
+"$tmp/out/rn_mtl_heap_test" --requirements "$tmp/vk" || { echo "heap-requirements: FAILED ($?)"; status=1; }
 echo "== air-fetch (synthetic AIR through the development translator)"
 RN_MTL_FRAMEBUFFER_FETCH=1 RN_AIR_TRANSLATOR_DIR="$translator" ./build/metal_command_lifecycle_test --air-fetch "$tmp/fetch.bc" "$tmp/vk" || { echo "air-fetch: FAILED ($?)"; status=1; }
 echo "== metal-fetch (synthetic AIR through the plug-in pipeline builder, encoder and readback)"
