@@ -341,6 +341,7 @@ $(MTLBUNDLE): Makefile $(RN_FFMPEG_LIBS) RedNaviMTL/plugin.m RedNaviMTL/compute.
 	@for path in $(RN_FFMPEG_LIBS); do f=$$(basename "$$path"); \
 	  if [ -f "$(RN_FFMPEG_DIR)/lib/$$f" ]; then cp -L "$(RN_FFMPEG_DIR)/lib/$$f" "$(MTLBUNDLE)/Contents/Resources/vk/$$f" || exit 1; $(call SIGN,$(MTLBUNDLE)/Contents/Resources/vk/$$f); echo "the bundle has $$f"; fi; \
 	done
+	@sh tools/rn_ffmpeg_manifest.sh "$(RN_FFMPEG_DIR)" $(if $(wildcard $(RN_FFMPEG_DIR)/include/libavcodec/avcodec.h),1,0) "$(MTLBUNDLE)/Contents/Resources/vk/ffmpeg-manifest.txt"
 	@mkdir -p $(MTLBUNDLE)/Contents/Resources/licenses; cp RedNaviMTL/licenses/*.txt $(MTLBUNDLE)/Contents/Resources/licenses/; echo "the bundle has the licence of the translator"
 	@cp RedNaviMTL/allowlist.txt $(MTLBUNDLE)/Contents/Resources/allowlist.txt
 	xattr -cr $(MTLBUNDLE)
@@ -616,6 +617,7 @@ test:
 	python3 -m unittest discover -s tests/host -p rn_identity_review_test.py
 	python3 -m unittest discover -s tests/host -p rn_upstream_intake_test.py
 	python3 -m unittest discover -s tests/host -p rn_build_inputs_test.py
+	python3 -m unittest discover -s tests/host -p rn_ffmpeg_manifest_test.py
 	python3 -m unittest discover -s tests/host -p navi33_mp1_source_inventory_test.py
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p735_passive_mp1_read_plan_test.cpp -o build/navi33_p735_passive_mp1_read_plan_test
 	./build/navi33_p735_passive_mp1_read_plan_test

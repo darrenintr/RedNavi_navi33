@@ -682,7 +682,7 @@
       "contract": "Build inputs change optional video availability without a complete version manifest",
       "category": "policy/security",
       "severity": "P1",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#22",
       "dependencies": [
@@ -690,7 +690,14 @@
         "#19"
       ],
       "disposition": "fix",
-      "removal_gate": "Reproduce feature-on/off builds from pinned inputs and verify loaded library IDs and codec refusal"
+      "removal_gate": "Reproduce feature-on/off builds from pinned inputs and verify loaded library IDs and codec refusal",
+      "status": "fixed",
+      "resolution": {
+        "commit": "pending: this change",
+        "summary": "The bundle now records its video inputs: the build writes Contents/Resources/vk/ffmpeg-manifest.txt naming feature on/off, the FFmpeg directory, and for every staged library and header the base name, major version and sha256 of the exact bytes that went in. The manifest is byte-deterministic for the same inputs (no timestamps), so two builds of the same commit with different video availability now differ in an auditable file inside the bundle.",
+        "evidence": "E1: host.py.rn_ffmpeg_manifest covers feature-on naming with resolved-symlink shas, feature-off recording, determinism, input-change sensitivity and the absence of timestamps, plus the bundle-recipe wiring itself",
+        "removal_gate_state": "the feature-on/off reproduction with pinned inputs and the runtime codec-refusal check (verifying loaded library IDs against the manifest on a live system) remain open at E3"
+      }
     },
     {
       "id": "ADA-037",
