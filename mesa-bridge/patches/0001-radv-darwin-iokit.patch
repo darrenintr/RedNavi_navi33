@@ -55,7 +55,7 @@ diff --git a/src/amd/common/apple/ac_apple_iokit.c b/src/amd/common/apple/ac_app
 new file mode 100644
 --- /dev/null
 +++ b/src/amd/common/apple/ac_apple_iokit.c
-@@ -0,0 +1,2157 @@
+@@ -0,0 +1,2172 @@
 +// SPDX-License-Identifier: BSD-3-Clause
 +// Copyright (c) 2026 Helemen7 and RedNavi contributors
 +
@@ -78,7 +78,7 @@ new file mode 100644
 + *   - RN_CAP_SHARE (rednavi_share=1): cross-connection buffers and syncobjs. The fds of dma-buf, syncobj and sync-file handles are token fds: an AF_UNIX socket pair whose one
 + *     end carries a small record naming the object. They work only between processes that use this bridge, a token is valid while some connection holds the object and does
 + *     not keep it alive by itself, and a sync-file fd is not pollable.
-+ * An older kext answers RN_UC_CAPS with an error: caps stays 0 and every one of these paths keeps its previous behaviour.
++ * An older kext that lacks RN_UC_CAPS keeps the optional paths disabled. Other query failures abort initialization.
 + */
 +#include "ac_apple_iokit.h"
 +#include "ac_gpu_info.h"
@@ -136,7 +136,7 @@ new file mode 100644
 +struct ac_drm_device {
 +   io_connect_t conn;
 +   struct rn_uc_info info;
-+   uint32_t caps;                                             /* RN_CAP_* of the kext (RN_UC_CAPS); 0 on an old kext or when the query fails */
++   uint32_t caps;                                             /* RN_CAP_* of the kext (RN_UC_CAPS); 0 when omitted by a legacy kext */
 +   uint8_t prt_wa_bit;                                        /* control bit splitting lower VA when RN_CAP_PRT is on, or 0xff when off */
 +   struct drm_amdgpu_info_device dev_info;
 +   uint16_t pci_domain;                                         /* where the card sits on the bus, as macOS numbers it */
@@ -711,6 +711,23 @@ new file mode 100644
 +   return r;
 +}
 +
++static int read_client_caps(struct ac_drm_device *dev)
++{
++   struct rn_uc_caps caps = {0};
++   const int r = call(dev, RN_UC_CAPS, NULL, 0, &caps, sizeof(caps));
++   if (r == 0) {
++      dev->caps = caps.caps;
++      return 0;
++   }
++   /* Early v15 kernels predate this selector and return BadArgument for an
++    * unknown method. This request is always issued with the fixed ABI shape. */
++   if (r == -EOPNOTSUPP || r == -EINVAL) {
++      dev->caps = 0;
++      return 0;
++   }
++   return r;
++}
++
 +static int info_query(struct ac_drm_device *dev, unsigned id, unsigned size, void *value, const struct drm_amdgpu_info *extra)
 +{
 +   struct drm_amdgpu_info req;
@@ -769,11 +786,9 @@ new file mode 100644
 +    * the high dword of the addresses that are handed out: zero. */
 +   dev->dev_info.high_va_offset = 0;
 +   dev->dev_info.high_va_max = 0;
++   if (r == 0)
++      r = read_client_caps(dev);
 +   if (r == 0) {
-+      struct rn_uc_caps caps;
-+      memset(&caps, 0, sizeof(caps));
-+      if (call(dev, RN_UC_CAPS, NULL, 0, &caps, sizeof(caps)) == 0)
-+         dev->caps = caps.caps;
 +      dev->nbos = dev->info.bo_limit + 1;
 +      dev->bos = calloc(dev->nbos, sizeof(*dev->bos));
 +      if (!dev->bos)

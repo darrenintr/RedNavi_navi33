@@ -23,6 +23,7 @@ static uint32_t mock_last_map_handle, mock_last_map_flags;
 static uint64_t mock_last_map_va, mock_last_map_offset, mock_last_map_size;
 static uint64_t mock_last_unmap_va, mock_last_unmap_size;
 static unsigned mock_va_map_calls, mock_va_unmap_calls;
+static size_t mock_caps_size = sizeof(struct rn_uc_caps);
 static unsigned mock_bo_export_calls, mock_bo_import_calls;
 static unsigned mock_syncobj_export_calls, mock_syncobj_import_calls;
 static unsigned mock_syncobj_export_fence_calls, mock_syncobj_import_fence_calls;
@@ -111,6 +112,7 @@ static kern_return_t mock_call(mach_port_t connection, uint32_t selector, const 
       assert(input_size == 0 && output_size && *output_size == sizeof(struct rn_uc_caps));
       memset(output, 0, sizeof(struct rn_uc_caps));
       ((struct rn_uc_caps *)output)->caps = mock_caps;
+      *output_size = mock_caps_size;
       return reply;
    }
    case RN_UC_BO_CREATE: {
@@ -385,8 +387,23 @@ int main(void)
    dev2.sync = dev1.sync;
 
    mock_caps = RN_CAP_GPU_CLOCK | RN_CAP_PRT | RN_CAP_SHARE;
-   struct rn_uc_caps caps_out = {0};
-   assert(call(&dev1, RN_UC_CAPS, NULL, 0, &caps_out, sizeof(caps_out)) == 0 && caps_out.caps == mock_caps);
+   assert(read_client_caps(&dev1) == 0 && dev1.caps == mock_caps);
+   mock_caps = 0;
+   assert(read_client_caps(&dev1) == 0 && dev1.caps == 0);
+   mock_caps = RN_CAP_PRT | RN_CAP_SHARE;
+   reply = kIOReturnUnsupported;
+   assert(read_client_caps(&dev1) == 0 && dev1.caps == 0);
+   reply = kIOReturnBadArgument;
+   assert(read_client_caps(&dev1) == 0 && dev1.caps == 0);
+   reply = kIOReturnNotReady;
+   assert(read_client_caps(&dev1) == -EAGAIN && dev1.caps == 0);
+   reply = KERN_FAILURE;
+   assert(read_client_caps(&dev1) == -EIO && dev1.caps == 0);
+   reply = KERN_SUCCESS;
+   mock_caps_size--;
+   assert(read_client_caps(&dev1) == -EPROTO && dev1.caps == 0);
+   mock_caps_size++;
+   assert(read_client_caps(&dev1) == 0 && dev1.caps == mock_caps);
 
    /* RN_CAP_PRT: map, split via PRT|REPLACE, partial CLEAR, and invalid bo+PRT check */
    ac_drm_bo b1 = {0};
