@@ -68,7 +68,7 @@ def sh(cmd, cwd=ROOT, env=None, timeout=3600, log=None):
 
 
 def hash_file(path):
-    if not os.path.exists(path):
+    if not os.path.isfile(path):
         return None
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -119,20 +119,29 @@ def capture_environment():
     else:
         grab("kernel", "uname -sr")
         grab("arch", "uname -m")
-    # Artifact identity: the Vulkan ICD and the AIR translator when reachable.
-    for key, cands in (
-        ("icd_sha256", ["build/Release/vk/libvulkan_radeon.dylib",
-                        "/Users/Shared/rednavi-air/vk/libvulkan_radeon.dylib"]),
-        ("translator_sha256", ["/Users/Shared/rednavi-air/vk/librn_air2spirv.dylib"]),
-    ):
-        for c in cands:
-            p = os.path.join(ROOT, c) if not c.startswith("/") else c
-            digest = hash_file(p)
-            if digest:
-                env[key] = digest
-                env[key + "_path"] = c
-                break
     return env
+
+
+def record_artifacts(env, paths):
+    for name, path in paths.items():
+        path = os.path.abspath(path)
+        env[f"{name}_sha256"] = hash_file(path)
+        env[f"{name}_sha256_path"] = path
+
+
+def offscreen_bundle(build_dir):
+    return os.path.join(build_dir, "Offscreen", "RedNaviMTLDriver.bundle")
+
+
+def record_offscreen_artifacts(env, build_dir):
+    bundle = offscreen_bundle(build_dir)
+    vkdir = os.path.join(bundle, "Contents", "Resources", "vk")
+    record_artifacts(env, {
+        "harness": os.path.join(build_dir, "mtl_init_harness"),
+        "plugin": os.path.join(bundle, "Contents", "MacOS", "RedNaviMTLDriver"),
+        "icd": os.path.join(vkdir, "libvulkan_radeon.dylib"),
+        "translator": os.path.join(vkdir, "librn_air2spirv.dylib"),
+    })
 
 
 def load_expected():
@@ -183,26 +192,32 @@ PASS_RE = re.compile(r"^PASS ([A-Za-z0-9_-]+)\s*$", re.M)
 FAIL_RE = re.compile(r"^FAIL ([A-Za-z0-9_-]+)", re.M)
 
 
-def run_hardware_offscreen(cases, logdir, env, only):
+def run_hardware_offscreen(cases, logdir, env, only, build_dir):
     """The offscreen lane is owned by scripts/rn_metal_preflight.sh: one run of the script
     produces the per-case PASS/FAIL lines this function parses back into case results."""
     results = {}
     suitelog = os.path.join(logdir, "preflight-suite.log")
     build_log = os.path.join(logdir, "preflight-build.log")
+    production = os.path.join(build_dir, "RedNaviMTLDriver.bundle")
+    targets = [offscreen_bundle(build_dir)] + [
+        os.path.join(build_dir, target) for target in
+        ("mtl_init_harness", "ca_renderer_test", "rn_mtl_selftest", "rn_mtl_attachments_test")
+    ]
     with open(build_log, "wb") as log:
-        rc, dt = sh("make RN_MTL_OFFSCREEN_TEST=0 OUT=build/Release build/Release/RedNaviMTLDriver.bundle && "
-                    "make RN_MTL_OFFSCREEN_TEST=1 OUT=build/Release "
-                    "build/Release/Offscreen/RedNaviMTLDriver.bundle build/Release/mtl_init_harness "
-                    "build/Release/ca_renderer_test build/Release/rn_mtl_selftest build/Release/rn_mtl_attachments_test",
-                    timeout=3600, log=log)
+        make = ["make", f"OUT={build_dir}"]
+        prod_cmd = shlex.join(make + ["RN_MTL_OFFSCREEN_TEST=0", production])
+        test_cmd = shlex.join(make + ["RN_MTL_OFFSCREEN_TEST=1"] + targets)
+        rc, _ = sh(f"{prod_cmd} && {test_cmd}", timeout=3600, log=log)
     if rc != 0:
         for c in cases:
             results[c["id"]] = {"status": "error", "duration": 0, "log": build_log,
                                 "note": "the offscreen build failed"}
         return results, rc
+    record_offscreen_artifacts(env, build_dir)
+    record_artifacts(env, {"production_plugin": os.path.join(production, "Contents", "MacOS", "RedNaviMTLDriver")})
     start = time.time()
     with open(suitelog, "wb") as log:
-        rc, _ = sh("sh scripts/rn_metal_preflight.sh build/Release", timeout=3600, log=log)
+        rc, _ = sh(shlex.join(["sh", "scripts/rn_metal_preflight.sh", build_dir]), timeout=3600, log=log)
     suite_dt = time.time() - start
     with open(suitelog, errors="replace") as log:
         text = log.read()
@@ -233,6 +248,11 @@ def run_software_vulkan(cases, logdir, env, only):
             results[c["id"]] = {"status": "skip", "duration": 0, "log": None,
                                 "note": "missing environment: " + ",".join(missing)}
         return results, None
+    record_artifacts(env, {
+        "icd": os.environ["RN_SWIFTSHADER_ICD"],
+        "translator": os.path.join(os.environ["RN_AIR_TRANSLATOR_DIR"], "librn_air2spirv.dylib"),
+        "pinned_translator": os.path.join(os.environ["RN_AIR_PINNED_TRANSLATOR_DIR"], "librn_air2spirv.dylib"),
+    })
     suitelog = os.path.join(logdir, "software-vulkan-suite.log")
     start = time.time()
     with open(suitelog, "wb") as log:
@@ -374,7 +394,7 @@ def cmd_run(args):
         for c in cases:
             print("%-52s %s" % (c["id"], results[c["id"]]["status"]))
     elif args.lane == "hardware-offscreen":
-        results, gate_exit_status = run_hardware_offscreen(cases, logdir, env, set(args.case or []))
+        results, gate_exit_status = run_hardware_offscreen(cases, logdir, env, set(args.case or []), args.build_dir)
         for c in cases:
             if c["id"] in results:
                 print("%-52s %s" % (c["id"], results[c["id"]]["status"]))
@@ -425,22 +445,14 @@ def cmd_metrics(args):
     metrics = {"environment": env, "workloads": {}}
 
     build_dir = os.path.abspath(os.path.join(ROOT, args.build_dir))
-    bundle = os.path.join(build_dir, "Offscreen", "RedNaviMTLDriver.bundle")
+    bundle = offscreen_bundle(build_dir)
     vkdir = os.path.join(bundle, "Contents", "Resources", "vk")
     harness = os.path.join(build_dir, "mtl_init_harness")
-    artifact_paths = {
-        "harness": harness,
-        "plugin": os.path.join(bundle, "Contents", "MacOS", "RedNaviMTLDriver"),
-        "icd": os.path.join(vkdir, "libvulkan_radeon.dylib"),
-        "translator": os.path.join(vkdir, "librn_air2spirv.dylib"),
-    }
-    for name, path in artifact_paths.items():
-        digest = hash_file(path)
-        if not digest:
-            print(f"missing {path}; build the paired offscreen bundle and harness first")
+    record_offscreen_artifacts(env, build_dir)
+    for name in ("harness", "plugin", "icd", "translator"):
+        if not env[f"{name}_sha256"]:
+            print(f"missing {env[f'{name}_sha256_path']}; build the paired offscreen bundle and harness first")
             return 2
-        env[f"{name}_sha256"] = digest
-        env[f"{name}_sha256_path"] = path
 
     workloads = [
         ("compute-submit", {"RN_COMPUTE_TEST": "1"}, 5),
@@ -521,6 +533,7 @@ def main():
     rp.add_argument("--lane", required=True)
     rp.add_argument("--case", action="append")
     rp.add_argument("--out")
+    rp.add_argument("--build-dir", default="build/Release", help="Output directory for hardware-offscreen")
     rp.add_argument("--skip-gate", action="store_true")
     rp.add_argument("--i-know", action="store_true")
     mp = sub.add_parser("metrics")
