@@ -1226,6 +1226,35 @@ static void test_metallib_without_caps(void) {
 @implementation RNHostFunctionCarrier
 @end
 
+static void test_pipeline_link_refusal(void) {
+    RedNaviMTLFunction *function = [RedNaviMTLFunction new];
+    MTLLinkedFunctions *links = [MTLLinkedFunctions linkedFunctions];
+    assert(!rn_has_link_requests(links));
+    links.privateFunctions = @[(id)function];
+
+    MTLComputePipelineDescriptor *compute = [MTLComputePipelineDescriptor new];
+    compute.linkedFunctions = links;
+    NSError *error = nil;
+    assert(!rn_pso_from_compute_descriptor(nil, compute, NULL, &error));
+    assert([error.domain isEqual:MTLLibraryErrorDomain] && error.code == MTLLibraryErrorUnsupported);
+    compute.linkedFunctions = nil;
+    compute.supportAddingBinaryFunctions = YES;
+    error = nil;
+    assert(!rn_pso_from_compute_descriptor(nil, compute, NULL, &error));
+    assert(error.code == MTLLibraryErrorUnsupported);
+
+    MTLRenderPipelineDescriptor *render = [MTLRenderPipelineDescriptor new];
+    render.fragmentLinkedFunctions = links;
+    error = nil;
+    assert(!rn_render_pso_from_descriptor(nil, render, NULL, &error));
+    assert([error.domain isEqual:MTLLibraryErrorDomain] && error.code == MTLLibraryErrorUnsupported);
+    render.fragmentLinkedFunctions = [MTLLinkedFunctions linkedFunctions];
+    render.supportAddingVertexBinaryFunctions = YES;
+    error = nil;
+    assert(!rn_render_pso_from_descriptor(nil, render, NULL, &error));
+    assert(error.code == MTLLibraryErrorUnsupported);
+}
+
 static void test_embedded_function_lookup(void) {
     RNHostFunctionCarrier *carrier = [RNHostFunctionCarrier new];
     carrier.name = @"fn_00000";
@@ -3704,6 +3733,7 @@ int main(int argc, char **argv, char **envp) {
         test_texel_backing_in_no_copy_set();
         test_metallib_without_caps();
         test_embedded_function_lookup();
+        test_pipeline_link_refusal();
         test_function_constant_storage();
         test_inline_descriptor_encoder();
         test_counter_op_import_segment();

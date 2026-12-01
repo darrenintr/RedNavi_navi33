@@ -9583,7 +9583,21 @@ static id rn_pso_from_function(id<MTLDevice> dev, id fobj, MTLComputePipelineRef
     return rn_pso_from_function_opts(dev, fobj, nil, 0, reflection, error);
 }
 
+static BOOL rn_has_link_requests(MTLLinkedFunctions *functions) {
+    return functions.functions.count || functions.binaryFunctions.count || functions.privateFunctions.count || functions.groups.count;
+}
+
+static NSError *rn_pipeline_link_error(void) {
+    return [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported
+        userInfo:@{NSLocalizedDescriptionKey: @"Pipeline function linking and dynamic libraries are unsupported"}];
+}
+
 static id rn_pso_from_compute_descriptor(id<MTLDevice> dev, MTLComputePipelineDescriptor *desc, MTLComputePipelineReflection * __autoreleasing *reflection, NSError **error) {
+    if (rn_has_link_requests(desc.linkedFunctions) || desc.preloadedLibraries.count || desc.supportAddingBinaryFunctions) {
+        if (reflection) *reflection = nil;
+        if (error) *error = rn_pipeline_link_error();
+        return nil;
+    }
     return rn_pso_from_function_opts(dev, desc ? desc.computeFunction : nil, desc ? desc.label : nil,
         desc ? desc.maxTotalThreadsPerThreadgroup : 0, reflection, error);
 }
@@ -9889,6 +9903,12 @@ static void rn_render_pso_cache_store(NSData *key, RedNaviMTLRenderPipelineState
 static id rn_render_pso_from_descriptor(id<MTLDevice> dev, MTLRenderPipelineDescriptor *desc, MTLRenderPipelineReflection * __autoreleasing *reflection, NSError **error) {
     if (error) *error = nil;
     if (reflection) *reflection = nil;
+    if (rn_has_link_requests(desc.vertexLinkedFunctions) || rn_has_link_requests(desc.fragmentLinkedFunctions) ||
+        desc.vertexPreloadedLibraries.count || desc.fragmentPreloadedLibraries.count ||
+        desc.supportAddingVertexBinaryFunctions || desc.supportAddingFragmentBinaryFunctions) {
+        if (error) *error = rn_pipeline_link_error();
+        return nil;
+    }
     NSString *why = nil;
     id rawFn[2] = {desc.vertexFunction, desc.fragmentFunction};
     RedNaviMTLFunction *fn[2] = {rn_ensure_function(dev, rawFn[0]), rn_ensure_function(dev, rawFn[1])};
