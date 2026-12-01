@@ -5652,8 +5652,8 @@ public:
         sync = static_cast<Syncobj *>(IOMalloc(sizeof(Syncobj) * kMaxSync));
         if (boIdx) for (uint32_t i = 0; i < kMaxHandles; i++) boIdx[i] = -1;
         if (maps) memset(maps, 0, sizeof(Map) * kMaxMaps);
+        if (sync) memset(sync, 0, sizeof(Syncobj) * kMaxSync);
         if (!gpuOwner || !lock || !boIdx || !maps || !sync) return false;
-        memset(sync, 0, sizeof(Syncobj) * kMaxSync);
         // A nonzero tag of this connection among the probe's owners: the work a shared syncobj waits for is found by it when another
         // connection asks. Taken under queueLock, the lock vmClient is registered under.
         IOLockLock(gpuOwner->queueLock);
@@ -5699,9 +5699,9 @@ public:
     }
     IOReturn clientClose() APPLE_KEXT_OVERRIDE {
         if (lock && gpuOwner) {
-            gpuOwner->clearFenceNotify(this);
             IOLockLock(lock);
             closing = true;
+            gpuOwner->clearFenceNotify(this);
             IOLockWakeup(lock, &waitEvent, false);
             wakeWaiters();
             while (activeWaits > 0) IOLockSleep(lock, &activeWaits, THREAD_UNINT);
@@ -5716,11 +5716,11 @@ public:
     using IOUserClient::registerNotificationPort;
     IOReturn registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon) APPLE_KEXT_OVERRIDE {
         if (!gpuOwner || !lock || type != RN_UC_NOTIFY_FENCE) return kIOReturnUnsupported;
-        IOLockLock(lock);
-        const bool isClosing = closing;
-        IOLockUnlock(lock);
+        // Serialize registration with closing so no fence notification can
+        // be installed after clientClose removes the connection's send right.
+        RNLockGuard guard(lock);
         // XNU's is_io_connect_set_notification_port releases `port` whenever registerNotificationPort returns != kIOReturnSuccess.
-        if (isClosing) return kIOReturnAborted;
+        if (closing) return kIOReturnAborted;
         return gpuOwner->registerFenceNotify(this, port, refCon);
     }
 
@@ -8465,11 +8465,12 @@ int RedNaviProbe::present(const IOUserClient *owner, uint32_t surface, bool wait
 
 IOReturn RedNaviProbe::acquireDirectScanout(const IOUserClient *owner, const rn_uc_dcn_acquire &in, rn_uc_dcn_lease &out) {
     out = {};
-    if (!modeLock || !navi33Card || !navi33NativeReady || !liveScanoutEnabled || !liveSurface.valid ||
+    if (!modeLock || !owner) return kIOReturnBadArgument;
+    RNLockGuard guard(modeLock);
+    if (!navi33Card || !navi33NativeReady || !liveScanoutEnabled || !liveSurface.valid ||
         !navi33Scan.known || navi33Scan.ownCount < 2) return kIOReturnUnsupported;
     if (in.reserved || !in.iosurface_id || in.width != liveSurface.width || in.height != liveSurface.height)
         return kIOReturnBadArgument;
-    RNLockGuard guard(modeLock);
     if (directFlipFailed || legacyScanoutOwner || (directScanoutOwner && directScanoutOwner != owner)) return kIOReturnBusy;
     if (!directScanout.knows(in.iosurface_id)) {
         navi33Scan.unknownDestinations++;
