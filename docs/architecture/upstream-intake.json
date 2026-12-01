@@ -183,7 +183,7 @@
       "credit": "docs/M6_AIR_TRANSLATOR_LICENCE.md; licence texts in RedNaviMTL/licenses/",
       "version": {
         "status": "pinned",
-        "value": "sha256-pinned in the Makefile (RN_AIR_ADHOC_HASH e2bea7d552579145871b18d63bfe8b208559e5f02106040a2b8be4271fcee6a8) plus Mach-O UUID verification at load time"
+        "value": "SHA-256 pairs in Makefile. The descriptor-bearing native candidate uses source a66b621047fc8a0523860531abf9967f00551c26 and RN_AIR_NATIVE_LAYOUT_HASH / RN_AIR_NATIVE_LAYOUT_SIGNED_HASH."
       },
       "local_paths": [
         "RedNaviMTL/rn_air.c",
@@ -192,19 +192,23 @@
       "semantic_purpose": "translates Metal AIR bitcode to SPIR-V; a runtime-loaded component of its own, deliberately not part of this repository",
       "relevant_commits": [
         "c9443ad: read the predicate of a function constant from the static initializer",
-        "fdd6f4a: METAL2VULKAN_NO_VALIDATE for processes that may not exec tools"
+        "fdd6f4a: METAL2VULKAN_NO_VALIDATE for processes that may not exec tools",
+        "a66b621047fc8a0523860531abf9967f00551c26: report the compiled layout through rn_air_abi_layout_v1"
       ],
       "minimal_repro": "metalhost.air-cache and the ABI v2/v3 struct-layout checks in the licence document's pre-staging checklist",
-      "applicability": "the dylib is found next to RADV and dlopened; the UUID and hash pins refuse anything else",
+      "applicability": "The bundle accepts only paired hashes. At load time the driver checks the version and layout, or the paired version and UUID of a legacy build.",
       "dependencies": [],
       "risks": [
         "ABI v2 struct-layout trap documented in CLAUDE.md: a 32-slot build silently shifts fields; the pre-staging checklist is mandatory before pinning a new hash",
         "window server sandbox cannot exec llvm-dis, so cache-only operation is a hard requirement"
       ],
       "tests": [
-        "metalhost.air-cache"
+        "metalhost.air-cache",
+        "swvk.compute-grid",
+        "swvk.kernel-facts",
+        "swvk.metal-msaa"
       ],
-      "evidence": "E3: compositor shaders translate and the desktop is composed on hardware",
+      "evidence": "E3: The descriptor-bearing candidate passed exact compute and VFX MSAA on RX 7600. QuartzCore coverage matched the paired version with 146 externally validated shaders. Desktop acceptance of the descriptor-bearing candidate is pending.",
       "owner": "ADA-08",
       "review": "on any translator update; the pre-staging checklist of docs/M6_AIR_TRANSLATOR_LICENCE.md is the gate"
     },
