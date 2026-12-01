@@ -2,9 +2,12 @@
 // process. The stub body controls queue acceptance without loading an ICD.
 #import "../../RedNaviMTL/compute.m"
 #include "rn_vk_video.h"
+#include "metal_hazard_graph.h"
 #include "metal_swiftshader_guard.h"
 #include "../../mesa-bridge/test/vk_draw_spv.h"
 #include <assert.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <vulkan/vulkan.h>
 
 int rn_diag;
@@ -1590,6 +1593,303 @@ static void test_shared_event_listeners(void) {
     assert(got20 >= 25);
 }
 
+static int signal_shared_event_from_child(const char *name) {
+    @autoreleasepool {
+        RedNaviMTLSharedEvent *peer = [[RedNaviMTLSharedEvent alloc] initWithDevice:nil shmName:@(name) create:NO];
+        if (![peer waitUntilSignaledValue:1 timeoutMS:3000]) return 1;
+        peer.signaledValue = 10;
+        if (![peer waitUntilSignaledValue:11 timeoutMS:3000]) return 1;
+        peer.signaledValue = 20;
+        if (![peer waitUntilSignaledValue:21 timeoutMS:3000]) return 1;
+        // An older plug-in updates the timeline word without sending a wake.
+        atomic_store_explicit(&peer->state->value, 30, memory_order_release);
+        if (![peer waitUntilSignaledValue:31 timeoutMS:3000]) return 1;
+        peer.signaledValue = UINT64_MAX;
+        return 0;
+    }
+}
+
+static void test_cross_process_event_listeners(char *executable, char *const envp[]) {
+    RedNaviMTLSharedEvent *event = [[RedNaviMTLSharedEvent alloc] initWithDevice:nil shmName:nil create:YES];
+    RedNaviSharedEventHandle *handle = (RedNaviSharedEventHandle *)[event newSharedEventHandle];
+    assert(handle->shmName);
+    pid_t child;
+    char *const args[] = {executable, "--signal-shared-event", (char *)handle->shmName.UTF8String, NULL};
+    assert(posix_spawnp(&child, executable, NULL, NULL, args, envp) == 0);
+
+    MTLSharedEventListener *listener = [[MTLSharedEventListener alloc] init];
+    dispatch_semaphore_t at10 = dispatch_semaphore_create(0);
+    dispatch_semaphore_t at20 = dispatch_semaphore_create(0);
+    dispatch_semaphore_t at30 = dispatch_semaphore_create(0);
+    dispatch_semaphore_t atMax = dispatch_semaphore_create(0);
+    __weak RedNaviMTLSharedEvent *expectedEvent = event;
+    [event notifyListener:listener atValue:20 block:^(id<MTLSharedEvent> observed, uint64_t value) {
+        assert(observed == (id)expectedEvent && value == 20);
+        dispatch_semaphore_signal(at20);
+    }];
+    [event notifyListener:listener atValue:UINT64_MAX block:^(id<MTLSharedEvent> observed, uint64_t value) {
+        assert(observed == (id)expectedEvent && value == UINT64_MAX);
+        dispatch_semaphore_signal(atMax);
+    }];
+    [event notifyListener:listener atValue:10 block:^(id<MTLSharedEvent> observed, uint64_t value) {
+        assert(observed == (id)expectedEvent && value == 10);
+        dispatch_semaphore_signal(at10);
+    }];
+    [event notifyListener:listener atValue:30 block:^(id<MTLSharedEvent> observed, uint64_t value) {
+        assert(observed == (id)expectedEvent && value == 30);
+        dispatch_semaphore_signal(at30);
+    }];
+
+    event.signaledValue = 1;
+    assert(dispatch_semaphore_wait(at10, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+    assert(dispatch_semaphore_wait(at20, DISPATCH_TIME_NOW) != 0);
+    event.signaledValue = 11;
+    assert(dispatch_semaphore_wait(at20, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+    assert(dispatch_semaphore_wait(at30, DISPATCH_TIME_NOW) != 0);
+    event.signaledValue = 21;
+    assert(dispatch_semaphore_wait(at30, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+    assert(dispatch_semaphore_wait(atMax, DISPATCH_TIME_NOW) != 0);
+    event.signaledValue = 31;
+    assert(dispatch_semaphore_wait(atMax, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+    assert(event.signaledValue == UINT64_MAX);
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    dispatch_sync(listener.dispatchQueue, ^{});
+    assert(dispatch_semaphore_wait(at10, DISPATCH_TIME_NOW) != 0);
+    assert(dispatch_semaphore_wait(at20, DISPATCH_TIME_NOW) != 0);
+    assert(dispatch_semaphore_wait(at30, DISPATCH_TIME_NOW) != 0);
+    assert(dispatch_semaphore_wait(atMax, DISPATCH_TIME_NOW) != 0);
+}
+
+static void test_sync_dependency_contract(void) {
+    // CPU writes to a shared event are timeline signals, not assignments: a
+    // smaller value is ignored locally and through the shared-memory object.
+    RedNaviMTLSharedEvent *local = [[RedNaviMTLSharedEvent alloc] initLocalWithDevice:nil];
+    assert(local);
+    [local setSignaledValue:7];
+    assert(local.signaledValue == 7);
+    [local setSignaledValue:4];
+    assert(local.signaledValue == 7);
+    [local setSignaledValue:9];
+    assert(local.signaledValue == 9);
+
+    RedNaviMTLSharedEvent *first = [[RedNaviMTLSharedEvent alloc] initWithDevice:nil shmName:nil create:YES];
+    assert(first && first->shmName);
+    RedNaviMTLSharedEvent *second = [[RedNaviMTLSharedEvent alloc] initWithDevice:nil shmName:first->shmName create:NO];
+    assert(second);
+    [first setSignaledValue:33];
+    assert([second waitFor:33 timeoutMS:1000] && second.signaledValue == 33);
+    [second setSignaledValue:12];
+    assert(first.signaledValue == 33 && second.signaledValue == 33);
+
+    // Every fence update owns a completion ticket. Retiring the first producer
+    // must not satisfy a wait encoded for a later update of the same fence.
+    RedNaviMTLFence *fence = [[RedNaviMTLFence alloc] initWithDevice:nil];
+    RNFenceTicket *firstUpdate = [fence ticketForWait:NO];
+    RNFenceTicket *firstWait = [fence ticketForWait:YES];
+    RNFenceTicket *secondUpdate = [fence ticketForWait:NO];
+    RNFenceTicket *secondWait = [fence ticketForWait:YES];
+    assert(firstUpdate && firstUpdate == firstWait);
+    assert(secondUpdate && secondUpdate == secondWait && secondUpdate != firstUpdate);
+    assert(![firstWait isSignaled] && ![secondWait isSignaled]);
+    [firstUpdate signal];
+    assert([firstWait isSignaled] && ![secondWait isSignaled]);
+    [secondUpdate signal];
+    assert([secondWait isSignaled]);
+
+    RNFenceOp *update1 = rn_fence_op(nil, (id<MTLFence>)fence, NO);
+    RNFenceOp *wait1 = rn_fence_op(nil, (id<MTLFence>)fence, YES);
+    assert(update1 && wait1 && rn_gpu_dependency_matches(update1, wait1, nil));
+    RNFenceOp *update2 = rn_fence_op(nil, (id<MTLFence>)fence, NO);
+    assert(update2 && !rn_gpu_dependency_matches(update2, wait1, nil));
+    assert(!rn_gpu_dependency_matches(wait1, update1, nil));
+
+    // Event dependencies are timeline comparisons on one device-local event.
+    RedNaviMTLSharedEvent *depEvent = [[RedNaviMTLSharedEvent alloc] initLocalWithDevice:nil];
+    RNEventOp *signal6 = [RNEventOp new], *wait5 = [RNEventOp new], *wait7 = [RNEventOp new];
+    signal6->event = depEvent; signal6->value = 6; signal6->wait = NO;
+    wait5->event = depEvent; wait5->value = 5; wait5->wait = YES;
+    wait7->event = depEvent; wait7->value = 7; wait7->wait = YES;
+    assert(rn_gpu_dependency_matches(signal6, wait5, nil));
+    assert(!rn_gpu_dependency_matches(signal6, wait7, nil));
+    assert(!rn_gpu_dependency_matches(wait5, signal6, nil));
+    depEvent->deviceOnly = NO;
+    assert(!rn_gpu_dependency_matches(signal6, wait5, nil));
+
+    // A consumer whose accepted producer failed cannot report successful
+    // dependency completion. This is the host half of the partial-failure rule.
+    RNFrameResources *producer = [RNFrameResources new], *consumer = [RNFrameResources new];
+    consumer->gpuPredecessors = [NSMutableSet setWithObject:producer];
+    assert(!rn_frame_dependency_failed(consumer));
+    atomic_store(&producer->gpuFailed, true);
+    assert(rn_frame_dependency_failed(consumer));
+}
+
+static void test_frame_hazard_matrix(void) {
+    enum { READ = 1, WRITE = 2 };
+    const struct { unsigned a, b; BOOL same, expect; } cases[] = {
+        {READ, READ, YES, YES},
+        {WRITE, READ, YES, NO},
+        {READ, WRITE, YES, NO},
+        {WRITE, WRITE, YES, NO},
+        {WRITE, WRITE, NO, YES},
+        {READ, READ, NO, YES},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        RNFrameResources *pending = [RNFrameResources new], *next = [RNFrameResources new];
+        id resourceA = @(0x7100 + i);
+        id resourceB = cases[i].same ? resourceA : @(0x7200 + i);
+        [(cases[i].a & WRITE ? pending->writes : pending->reads) addObject:resourceA];
+        [(cases[i].b & WRITE ? next->writes : next->reads) addObject:resourceB];
+        rn_frame_enter(pending);
+        assert(rn_frame_available(next) == cases[i].expect);
+        rn_frame_leave(pending);
+    }
+
+    RNFrameResources *stagingProducer = [RNFrameResources new], *reader = [RNFrameResources new];
+    id staged = @(0x7300);
+    [stagingProducer->stagingUploads addObject:staged];
+    [reader->reads addObject:staged];
+    rn_frame_enter(stagingProducer);
+    assert(!rn_frame_available(reader));
+    rn_frame_leave(stagingProducer);
+    assert(rn_frame_available(reader));
+}
+
+static RedNaviMTLBuffer *rn_test_range_buffer(NSUInteger length, uintptr_t tag) {
+    RedNaviMTLBuffer *buffer = [RedNaviMTLBuffer new];
+    buffer->b = (rn_vk_buffer *)tag;
+    buffer->len = length;
+    buffer->implicitZeroDone = YES;
+    return buffer;
+}
+
+static RNFrameResources *rn_test_buffer_copy_frame(RedNaviMTLBuffer *src, RedNaviMTLBuffer *dst, NSUInteger soff, NSUInteger doff, NSUInteger size) {
+    RNBlit *copy = [RNBlit new];
+    copy->kind = 3;
+    copy->sb = src;
+    copy->db = dst;
+    copy->soff = soff;
+    copy->doff = doff;
+    copy->size = size;
+    return rn_frame_resources(@[copy]);
+}
+
+static RNFrameResources *rn_test_buffer_fill_frame(RedNaviMTLBuffer *dst, NSUInteger offset, NSUInteger size) {
+    RNBlit *fill = [RNBlit new];
+    fill->kind = 4;
+    fill->db = dst;
+    fill->doff = offset;
+    fill->size = size;
+    return rn_frame_resources(@[fill]);
+}
+
+static void rn_test_frame_pair_availability(RNFrameResources *pending, RNFrameResources *next, BOOL expect) {
+    assert(pending && next);
+    rn_frame_enter(pending);
+    assert(rn_frame_available(next) == expect);
+    rn_frame_leave(pending);
+}
+
+static void test_buffer_range_hazards(void) {
+    RedNaviMTLBuffer *sourceA = rn_test_range_buffer(4096, 0x8100);
+    RedNaviMTLBuffer *sourceB = rn_test_range_buffer(4096, 0x8200);
+    RedNaviMTLBuffer *shared = rn_test_range_buffer(4096, 0x8300);
+    RedNaviMTLBuffer *sink = rn_test_range_buffer(4096, 0x8400);
+
+    RNFrameResources *scan = rn_test_buffer_copy_frame(sourceA, shared, 128, 512, 256);
+    assert(scan && scan->bufferAccesses.count == 2);
+    RNBufferAccess *read = nil, *write = nil;
+    for (RNBufferAccess *access in scan->bufferAccesses) {
+        if (access->write) write = access;
+        else read = access;
+    }
+    assert(read && read->exact && read->start == 128 && read->end == 384);
+    assert(write && write->exact && write->start == 512 && write->end == 768);
+
+    RNFrameResources *write0 = rn_test_buffer_copy_frame(sourceA, shared, 0, 0, 256);
+    RNFrameResources *overlapWrite = rn_test_buffer_fill_frame(shared, 128, 256);
+    RNFrameResources *adjacentWrite = rn_test_buffer_fill_frame(shared, 256, 256);
+    RNFrameResources *overlapRead = rn_test_buffer_copy_frame(shared, sink, 255, 0, 256);
+    RNFrameResources *adjacentRead = rn_test_buffer_copy_frame(shared, sink, 256, 0, 256);
+    assert(overlapWrite && adjacentWrite && overlapRead && adjacentRead);
+    rn_test_frame_pair_availability(write0, overlapWrite, NO);
+    rn_test_frame_pair_availability(write0, adjacentWrite, YES);
+    rn_test_frame_pair_availability(write0, overlapRead, NO);
+    rn_test_frame_pair_availability(write0, adjacentRead, YES);
+
+    RNFrameResources *read0 = rn_test_buffer_copy_frame(shared, sink, 0, 0, 256);
+    RNFrameResources *readSame = rn_test_buffer_copy_frame(shared, sourceB, 128, 0, 256);
+    rn_test_frame_pair_availability(read0, readSame, YES);
+    rn_test_frame_pair_availability(read0, overlapWrite, NO);
+    rn_test_frame_pair_availability(read0, adjacentWrite, YES);
+
+    RNFrameResources *multi = [RNFrameResources new];
+    assert(rn_reserve_buffer_range(multi, shared, YES, 0, 128));
+    assert(rn_reserve_buffer_range(multi, shared, YES, 256, 128));
+    RNFrameResources *between = rn_test_buffer_fill_frame(shared, 128, 128);
+    RNFrameResources *across = rn_test_buffer_fill_frame(shared, 64, 256);
+    rn_test_frame_pair_availability(multi, between, YES);
+    rn_test_frame_pair_availability(multi, across, NO);
+
+    RNFrameResources *zero = rn_test_buffer_fill_frame(shared, 512, 0);
+    rn_test_frame_pair_availability(write0, zero, YES);
+
+    shared->implicitZeroDone = NO;
+    RNFrameResources *implicitZero = rn_test_buffer_fill_frame(shared, 256, 256);
+    assert(implicitZero && implicitZero->bufferAccesses.count == 1);
+    assert(!((RNBufferAccess *)implicitZero->bufferAccesses[0])->exact);
+    rn_test_frame_pair_availability(write0, implicitZero, NO);
+    shared->implicitZeroDone = YES;
+
+    // A shader or unknown operation still reserves the whole object. Even a
+    // provably disjoint copy may not overlap that conservative access.
+    RNFrameResources *conservative = [RNFrameResources new];
+    assert(rn_reserve_buffer(conservative, shared, NO));
+    rn_test_frame_pair_availability(write0, conservative, NO);
+
+    // An out-of-range request fails closed to the whole-object rule. The
+    // command will report the invalid range at execution; the planner must not
+    // treat it as a precise empty or clipped access.
+    RNFrameResources *invalid = rn_test_buffer_fill_frame(shared, 4090, 16);
+    assert(invalid && invalid->bufferAccesses.count == 1);
+    assert(!((RNBufferAccess *)invalid->bufferAccesses[0])->exact);
+    rn_test_frame_pair_availability(write0, invalid, NO);
+
+    // Distinct buffer objects can reuse the same range once their heap
+    // permits aliasing. Exact spans alone are insufficient across those roots.
+    RedNaviMTLHeap *heap = [RedNaviMTLHeap new];
+    sourceA->heapOwner = heap;
+    sourceB->heapOwner = heap;
+    RNFrameResources *heapFirst = rn_test_buffer_fill_frame(sourceA, 0, 128);
+    RNFrameResources *heapSecond = rn_test_buffer_copy_frame(sourceB, sink, 0, 0, 128);
+    rn_test_frame_pair_availability(heapFirst, heapSecond, YES);
+    rn_heap_mark_aliased(heap);
+    rn_test_frame_pair_availability(heapFirst, heapSecond, NO);
+    rn_test_frame_pair_availability(heapFirst, adjacentWrite, YES);
+
+    // Overlapping copies within one command are still rejected by the scan;
+    // a disjoint copy through one root carries separate exact extents.
+    RNBlit *selfOverlap = [RNBlit new];
+    selfOverlap->kind = 3;
+    selfOverlap->sb = shared;
+    selfOverlap->db = shared;
+    selfOverlap->soff = 0;
+    selfOverlap->doff = 128;
+    selfOverlap->size = 256;
+    assert(!rn_frame_resources(@[selfOverlap]));
+    RNBlit *selfDisjoint = [RNBlit new];
+    selfDisjoint->kind = 3;
+    selfDisjoint->sb = shared;
+    selfDisjoint->db = shared;
+    selfDisjoint->soff = 0;
+    selfDisjoint->doff = 512;
+    selfDisjoint->size = 256;
+    RNFrameResources *selfFrame = rn_frame_resources(@[selfDisjoint]);
+    assert(selfFrame && selfFrame->bufferAccesses.count == 2);
+    for (RedNaviMTLBuffer *buffer in @[sourceA, sourceB, shared, sink]) buffer->b = NULL;
+}
+
 static void test_sparse_draw_masks_and_nocopy(void) {
     RedNaviMTLCommandBuffer *cb = rn_test_command_buffer();
     RNRenderPass *pass = [RNRenderPass new];
@@ -2928,7 +3228,127 @@ static int read_library(const char *path) {
     return 0;
 }
 
-int main(int argc, char **argv) {
+static int hazard_graph_main(const char *dir) {
+    @autoreleasepool {
+        if (!rn_test_swiftshader_dir(dir) || !rn_async_frames_enabled()) return 2;
+        return rn_test_hazard_graph(^id<MTLCommandQueue> {
+            return (id)[[RedNaviMTLCommandQueue alloc] initWithDevice:nil];
+        }, ^id<MTLEvent> {
+            return (id)[[RedNaviMTLSharedEvent alloc] initLocalWithDevice:nil];
+        }, ^id<MTLBuffer>(NSUInteger length, MTLResourceOptions options) {
+            return (id)[[RedNaviMTLBuffer alloc] initWithDevice:nil length:length options:options];
+        });
+    }
+}
+
+static int shared_publish_failure_main(const char *dir) {
+    @autoreleasepool {
+        if (!rn_test_swiftshader_dir(dir)) return 2;
+        enum { width = 8, height = 4, row = width * 4, pitch = 64 };
+        NSDictionary *properties = @{
+            (__bridge NSString *)kIOSurfaceWidth: @(width),
+            (__bridge NSString *)kIOSurfaceHeight: @(height),
+            (__bridge NSString *)kIOSurfaceBytesPerElement: @4,
+            (__bridge NSString *)kIOSurfaceBytesPerRow: @(pitch),
+            (__bridge NSString *)kIOSurfacePixelFormat: @0x42475241u,
+        };
+        IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+        if (!surface) return 1;
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+            width:width height:height mipmapped:NO];
+        RedNaviMTLTexture *texture = [[RedNaviMTLTexture alloc] initWithDevice:nil descriptor:desc iosurface:surface plane:0];
+        CFRelease(surface);
+        if (!texture || IOSurfaceGetBytesPerRow(texture->surf) != pitch || IOSurfaceLock(texture->surf, 0, NULL)) return 1;
+        memset(IOSurfaceGetBaseAddress(texture->surf), 0xa5, height * pitch);
+        if (IOSurfaceUnlock(texture->surf, 0, NULL)) return 1;
+
+        __attribute__((objc_precise_lifetime)) RedNaviMTLBuffer *upload = [[RedNaviMTLBuffer alloc]
+            initWithDevice:nil length:height * row options:MTLResourceStorageModeShared];
+        if (!upload.contents) return 1;
+        uint8_t want[height * row];
+        for (unsigned i = 0; i < sizeof(want); i++) want[i] = i ^ 0x3c;
+        memcpy(upload.contents, want, sizeof(want));
+        rn_vk_render_batch *batch = rn_vk_render_batch_begin(rn_vk_shared());
+        if (!batch) return 1;
+        if (rn_vk_render_batch_copy_buffer_to_image(batch, upload->b, 0, row, height * row,
+                texture->img, 0, 0, 0, 0, 0, width, height, 1) != 1 ||
+            !rn_vk_render_batch_writes_image(batch, texture->img)) {
+            rn_vk_render_batch_abort(batch);
+            return 1;
+        }
+        rn_vk_render_batch_skip_readback(batch, texture->img);
+        if (rn_vk_render_batch_finish(batch)) return 1;
+
+        // Simulate a completed shared export whose connection disappears
+        // before publication. The previous generation must lose authority.
+        rn_vk_image_set_shared_vram_gen(texture->img, 41);
+        if (!rn_writeback_surfaces([NSOrderedSet orderedSetWithObject:texture], [NSSet setWithObject:texture], nil, 0)) {
+            fprintf(stderr, "shared-publish-failure: no CPU fallback\n");
+            return 1;
+        }
+        if (IOSurfaceLock(texture->surf, kIOSurfaceLockReadOnly, NULL)) return 1;
+        const uint8_t *pixels = IOSurfaceGetBaseAddress(texture->surf);
+        BOOL exact = YES;
+        for (unsigned y = 0; y < height; y++) {
+            exact &= !memcmp(pixels + y * pitch, want + y * row, row);
+            for (unsigned x = row; x < pitch; x++) exact &= pixels[y * pitch + x] == 0xa5;
+        }
+        if (IOSurfaceUnlock(texture->surf, kIOSurfaceLockReadOnly, NULL)) return 1;
+        if (!exact || rn_vk_image_shared_vram_gen(texture->img) != 0 ||
+            rn_vk_image_gpu_seed_matches(texture->img, IOSurfaceGetSeed(texture->surf))) {
+            fprintf(stderr, "shared-publish-failure: stale pixels, modified padding or an authoritative GPU generation\n");
+            return 1;
+        }
+        puts("shared-publish-failure: refused publication restored exact IOSurface pixels and cleared the GPU generation");
+        return 0;
+    }
+}
+
+static int texture_dependency_main(const char *dir) {
+    @autoreleasepool {
+        if (!rn_test_swiftshader_dir(dir) || !rn_async_frames_enabled()) return 2;
+        RedNaviMTLTexture *texture = [[RedNaviMTLTexture alloc] initWithDevice:nil descriptor:rn_test_texture_array_descriptor()];
+        RedNaviMTLCommandQueue *producer = [[RedNaviMTLCommandQueue alloc] initWithDevice:nil];
+        RedNaviMTLCommandQueue *consumer = [[RedNaviMTLCommandQueue alloc] initWithDevice:nil];
+        RedNaviMTLSharedEvent *event = [[RedNaviMTLSharedEvent alloc] initLocalWithDevice:nil];
+        RedNaviMTLBuffer *upload = [[RedNaviMTLBuffer alloc] initWithDevice:nil length:RNTestTextureUploadBytes
+            options:MTLResourceStorageModeShared];
+        RedNaviMTLBuffer *download = [[RedNaviMTLBuffer alloc] initWithDevice:nil length:RNTestTextureDownloadBytes
+            options:MTLResourceStorageModeShared];
+        int result = rn_test_texture_dependency((id)producer, (id)consumer, (id)event, (id)texture, (id)upload, (id)download,
+            ^BOOL(id<MTLCommandBuffer> command) {
+                RedNaviMTLCommandBuffer *cb = (id)command;
+                RNFrameResources *frame = rn_frame_resources(cb->records);
+                return frame && rn_gpu_dependency_frame(frame, cb);
+            });
+        if (result) return result;
+        RNFrameResources *frame = [RNFrameResources new];
+        if (!rn_reserve_texture(frame, texture, NO) || !rn_gpu_dependency_resources(frame) ||
+            !rn_vk_image_ensure_staging(rn_vk_shared(), texture->img) || rn_gpu_dependency_resources(frame)) {
+            fprintf(stderr, "texture-dependency: an array with a host mirror must use the host wait\n");
+            return 1;
+        }
+        return 0;
+    }
+}
+
+int main(int argc, char **argv, char **envp) {
+    if (argc == 3 && !strcmp(argv[1], "--signal-shared-event")) return signal_shared_event_from_child(argv[2]);
+    if (argc >= 2 && !strcmp(argv[1], "--hazard-graph")) {
+        if (argc == 3) return hazard_graph_main(argv[2]);
+        fprintf(stderr, "usage: %s --hazard-graph DIR\n", argv[0]);
+        return 2;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "--shared-publish-failure")) {
+        if (argc == 3) return shared_publish_failure_main(argv[2]);
+        fprintf(stderr, "usage: %s --shared-publish-failure DIR\n", argv[0]);
+        return 2;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "--texture-dependency")) {
+        if (argc == 3) return texture_dependency_main(argv[2]);
+        fprintf(stderr, "usage: %s --texture-dependency DIR\n", argv[0]);
+        return 2;
+    }
     if (argc == 3 && !strcmp(argv[1], "--read-library")) return read_library(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--inline-air")) return inline_air_main(argv[2], YES);
     if (argc >= 2 && !strcmp(argv[1], "--inline-execute") && argc != 4) {
@@ -2986,6 +3406,10 @@ int main(int argc, char **argv) {
         test_inline_descriptor_encoder();
         test_counter_op_import_segment();
         test_shared_event_listeners();
+        test_cross_process_event_listeners(argv[0], envp);
+        test_sync_dependency_contract();
+        test_frame_hazard_matrix();
+        test_buffer_range_hazards();
         test_sparse_draw_masks_and_nocopy();
         test_input_attachment_index();
         assert(rn_air_mix_features(1234, 0) == 1234 && rn_air_mix_features(1234, RN_AIR_VK_ORDERED_COLOR) != 1234);   // old keys stay, ordered mode gets its own

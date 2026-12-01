@@ -568,6 +568,7 @@ static atomic_uint g_nocopy_active;
     void (^userDealloc)(void *, NSUInteger);
     id<MTLHeap> heapOwner;
     BOOL aliasable;
+    BOOL implicitZeroDone;                          // no hidden whole-buffer zero fill remains
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)d length:(NSUInteger)l options:(NSUInteger)o;
 - (instancetype)initWithDevice:(id<MTLDevice>)d length:(NSUInteger)l options:(NSUInteger)o heap:(id<MTLHeap>)owner
@@ -598,7 +599,7 @@ static atomic_uint g_nocopy_active;
         if (!b) { rn_log("buffer of %lu bytes: allocation failed", (unsigned long)l); return nil; }
         dev = d; len = l; options = o; site_ = rn_site_enter('B'); heapOwner = owner;
         void *ptr = rn_vk_buffer_contents(b);
-        if (ptr) memset(ptr, 0, l ? l : 1);
+        if (ptr) { memset(ptr, 0, l ? l : 1); implicitZeroDone = !wantPrivate; }
         if (rn_env_flags()->logBuffers) rn_log("new buffer %p: %lu bytes, options 0x%lx, contents %p", self, (unsigned long)l, (unsigned long)o, ptr);
         if ((rn_diag && getenv("RN_LOG_BUFFERS"))) rn_log("new buffer %p: %lu bytes, options 0x%lx, contents %p", self, (unsigned long)l, (unsigned long)o, ptr);
     }
@@ -612,6 +613,7 @@ static atomic_uint g_nocopy_active;
         dev = d; len = l; options = o; site_ = rn_site_enter('B');
         userPtr = ptr;
         userZeroCopy = YES;
+        implicitZeroDone = YES;
         userDealloc = [dealloc copy];
     }
     return self;
@@ -3046,6 +3048,8 @@ typedef struct {
     atomic_bool exported;
 } RNEventState;
 
+static const uint64_t rn_shared_event_poll_ns = 16 * NSEC_PER_MSEC;
+
 static void rn_wake_event(RNEventState *state, BOOL shared) {
     atomic_fetch_add(&state->generation, 1);
 #if __has_include(<os/os_sync_wait_on_address.h>)
@@ -3056,6 +3060,20 @@ static void rn_wake_event(RNEventState *state, BOOL shared) {
 #endif
 }
 
+static BOOL rn_wait_event_generation(RNEventState * _Nonnull state, uint32_t generation, uint64_t timeoutNS, BOOL shared) {
+#if __has_include(<os/os_sync_wait_on_address.h>)
+    if (rn_event_address_wait_enabled()) {
+        if (@available(macOS 14.4, *)) {
+            int ret = os_sync_wait_on_address_with_timeout(&state->generation, generation, sizeof(state->generation),
+                shared ? OS_SYNC_WAIT_ON_ADDRESS_SHARED : OS_SYNC_WAIT_ON_ADDRESS_NONE,
+                OS_CLOCK_MACH_ABSOLUTE_TIME, timeoutNS);
+            return ret >= 0 || errno == EINTR || errno == ETIMEDOUT;
+        }
+    }
+#endif
+    return NO;
+}
+
 static BOOL rn_wait_event(RNEventState *state, uint64_t value, uint64_t timeoutMS, BOOL shared) {
     const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     const uint64_t budget = timeoutMS <= UINT64_MAX / NSEC_PER_MSEC ? timeoutMS * NSEC_PER_MSEC : UINT64_MAX;
@@ -3064,20 +3082,10 @@ static BOOL rn_wait_event(RNEventState *state, uint64_t value, uint64_t timeoutM
         if (atomic_load(&state->value) >= value) return YES;
         uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
         if (elapsed >= budget) return NO;
-#if __has_include(<os/os_sync_wait_on_address.h>)
-        if (rn_event_address_wait_enabled()) {
-            if (@available(macOS 14.4, *)) {
-                // Older plug-ins store to the same shared word without waking its waiters.
-                uint64_t remaining = budget - elapsed;
-                if (atomic_load(&state->exported)) remaining = MIN(remaining, 16 * NSEC_PER_MSEC);
-                int ret = os_sync_wait_on_address_with_timeout(&state->generation, generation, sizeof(state->generation),
-                    shared ? OS_SYNC_WAIT_ON_ADDRESS_SHARED : OS_SYNC_WAIT_ON_ADDRESS_NONE,
-                    OS_CLOCK_MACH_ABSOLUTE_TIME, remaining);
-                if (ret >= 0 || errno == EINTR || errno == ETIMEDOUT || errno == EFAULT) continue;
-            }
-        }
-#endif
-        usleep(200);
+        // Older plug-ins store to the same shared word without waking its waiters.
+        uint64_t remaining = budget - elapsed;
+        if (atomic_load(&state->exported)) remaining = MIN(remaining, rn_shared_event_poll_ns);
+        if (!rn_wait_event_generation(state, generation, remaining, shared)) usleep(200);
     }
 }
 
@@ -3192,37 +3200,38 @@ static BOOL rn_wait_event(RNEventState *state, uint64_t value, uint64_t timeoutM
     if (shouldArm) crossProcWaiterArmed = YES;
     os_unfair_lock_unlock(&listenerLock);
     if (!shouldArm) return;
+    __weak RedNaviMTLSharedEvent *weakEvent = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
         for (;;) {
-            uint64_t target = UINT64_MAX;
-            os_unfair_lock_lock(&self->listenerLock);
-            for (RNEventListener *entry in self->listeners) {
-                if (entry->value < target) target = entry->value;
-            }
-            if (target == UINT64_MAX) {
-                self->crossProcWaiterArmed = NO;
-                os_unfair_lock_unlock(&self->listenerLock);
-                return;
-            }
-            os_unfair_lock_unlock(&self->listenerLock);
-            const BOOL ok = [self waitFor:target timeoutMS:60000];
-            const uint64_t cur = atomic_load_explicit(&self->state->value, memory_order_acquire);
-            [self drainListenersForValue:cur];
-            if (!ok) {
-                os_unfair_lock_lock(&self->listenerLock);
-                for (NSUInteger i = 0; i < self->listeners.count; ) {
-                    if (self->listeners[i]->value <= target) [self->listeners removeObjectAtIndex:i];
-                    else i++;
-                }
-                os_unfair_lock_unlock(&self->listenerLock);
+            @autoreleasepool {
+                // Keep the shared mapping alive for this wait, even if the
+                // caller releases its last reference on another thread.
+                __attribute__((objc_precise_lifetime)) RedNaviMTLSharedEvent *event = weakEvent;
+                if (!event) return;
+                // Snapshot the wake word before the value so a concurrent
+                // publication either appears here or breaks the address wait.
+                const uint32_t generation = atomic_load(&event->state->generation);
+                [event drainListenersForValue:event.signaledValue];
+
+                os_unfair_lock_lock(&event->listenerLock);
+                const BOOL hasListeners = event->listeners.count > 0;
+                if (!hasListeners) event->crossProcWaiterArmed = NO;
+                os_unfair_lock_unlock(&event->listenerLock);
+                if (!hasListeners) return;
+
+                // Check every peer publication against the current listener
+                // list, including listeners registered while the worker waits.
+                // Recheck periodically for peers that only update the value.
+                if (!rn_wait_event_generation(event->state, generation, rn_shared_event_poll_ns, YES))
+                    usleep(rn_shared_event_poll_ns / NSEC_PER_USEC);
             }
         }
     });
 }
 - (void)setSignaledValue:(uint64_t)v {
-    atomic_store_explicit(&state->value, v, memory_order_release);
-    rn_wake_event(state, !localOnly);
-    [self drainListenersForValue:v];
+    // MTLSharedEvent is a timeline: a CPU write that does not advance the
+    // value is ignored, exactly as a signal encoded after later GPU work is.
+    [self signalValueAtLeast:v];
 }
 - (void)signalValueAtLeast:(uint64_t)v {
     uint64_t cur = atomic_load_explicit(&state->value, memory_order_acquire);
@@ -5360,11 +5369,24 @@ static void rn_compile_async(BOOL heavy, void (^work)(void)) {
 
 // Frames may overlap while their storage is disjoint or a GPU dependency
 // orders their accesses. Work that needs a host fallback drains the frame ring.
+@interface RNBufferAccess : NSObject {
+@public
+    RedNaviMTLBuffer *buffer;
+    BOOL write;
+    BOOL exact;
+    NSUInteger start, end;                         // half-open byte range when exact
+}
+@end
+
+@implementation RNBufferAccess
+@end
+
 @interface RNFrameResources : NSObject {
 @public
     NSMutableSet *reads, *writes, *heaps;
     NSMutableSet<RedNaviMTLTexture *> *surfaceReads;
     NSMutableSet *stagingUploads;
+    NSMutableArray<RNBufferAccess *> *bufferAccesses;
     NSMutableArray *leadingWaits;
     NSMutableArray *trailingSignals;
     NSUInteger firstWorkIndex, lastWorkIndex;
@@ -5385,6 +5407,7 @@ static void rn_compile_async(BOOL heavy, void (^work)(void)) {
         heaps = [NSMutableSet new];
         surfaceReads = [NSMutableSet new];
         stagingUploads = [NSMutableSet new];
+        bufferAccesses = [NSMutableArray new];
     }
     return self;
 }
@@ -5438,6 +5461,33 @@ static BOOL rn_gpu_dependency_resources(RNFrameResources *frame) {
     return YES;
 }
 
+// A buffer root can be shared by operations whose byte ranges are disjoint.
+// Any access whose full extent is unknown remains whole-object conservative.
+static BOOL rn_buffer_accesses_conflict(RNFrameResources *a, RNFrameResources *b, RedNaviMTLBuffer *buffer) {
+    BOOL foundA = NO, foundB = NO;
+    for (RNBufferAccess *aa in a->bufferAccesses) {
+        if (aa->buffer != buffer) continue;
+        foundA = YES;
+        for (RNBufferAccess *bb in b->bufferAccesses) {
+            if (bb->buffer != buffer) continue;
+            foundB = YES;
+            if (!aa->write && !bb->write) continue;
+            if (!aa->exact || !bb->exact) return YES;
+            if (aa->start < bb->end && bb->start < aa->end) return YES;
+        }
+    }
+    return !foundA || !foundB;
+}
+
+static BOOL rn_frame_access_conflict(RNFrameResources *pending, NSSet *pendingAccesses, RNFrameResources *frame, NSSet *frameAccesses) {
+    for (id resource in pendingAccesses) {
+        if (![frameAccesses containsObject:resource]) continue;
+        if (![resource isKindOfClass:[RedNaviMTLBuffer class]] ||
+            rn_buffer_accesses_conflict(pending, frame, resource)) return YES;
+    }
+    return NO;
+}
+
 static BOOL rn_frame_available(RNFrameResources *frame) {
     if (synchronousUsers || synchronousWaiters || pendingFrames.count >= RN_VK_FRAME_SLOTS) return NO;
     for (RNFrameResources *pending in pendingFrames) {
@@ -5449,8 +5499,10 @@ static BOOL rn_frame_available(RNFrameResources *frame) {
                 (pending->hasTexture && !rn_gpu_dependency_resources(pending))) return NO;
             continue;
         }
-        if ([pending->writes intersectsSet:frame->writes] || [pending->writes intersectsSet:frame->reads] ||
-            [pending->reads intersectsSet:frame->writes] || [pending->stagingUploads intersectsSet:frame->reads] ||
+        if (rn_frame_access_conflict(pending, pending->writes, frame, frame->writes) ||
+            rn_frame_access_conflict(pending, pending->writes, frame, frame->reads) ||
+            rn_frame_access_conflict(pending, pending->reads, frame, frame->writes) ||
+            [pending->stagingUploads intersectsSet:frame->reads] ||
             [pending->surfaceReads intersectsSet:frame->surfaceReads]) return NO;
         for (id<MTLHeap> heap in frame->heaps)
             if ([pending->heaps containsObject:heap] && rn_heap_is_aliased(heap)) return NO;
@@ -5520,13 +5572,33 @@ static BOOL rn_reserve_texture(RNFrameResources *frame, RedNaviMTLTexture *t, BO
     return YES;
 }
 
-static BOOL rn_reserve_buffer(RNFrameResources *frame, RedNaviMTLBuffer *b, BOOL write) {
+static BOOL rn_buffer_range_valid(RedNaviMTLBuffer *b, NSUInteger offset, NSUInteger size) {
+    return b && offset <= b->len && size <= b->len - offset;
+}
+
+static BOOL rn_reserve_buffer_span(RNFrameResources *frame, RedNaviMTLBuffer *b, BOOL write, NSUInteger offset, NSUInteger size, BOOL exact) {
     if (!b) return YES;
     if (b->userPtr && !b->userZeroCopy) return NO;
     NSMutableSet *accesses = write ? frame->writes : frame->reads;
     [accesses addObject:b];
     if (b->heapOwner) [frame->heaps addObject:b->heapOwner];
+    RNBufferAccess *access = [RNBufferAccess new];
+    access->buffer = b;
+    access->write = write;
+    access->exact = exact;
+    access->start = offset;
+    access->end = offset + size;
+    [frame->bufferAccesses addObject:access];
     return YES;
+}
+
+static BOOL rn_reserve_buffer(RNFrameResources *frame, RedNaviMTLBuffer *b, BOOL write) {
+    return rn_reserve_buffer_span(frame, b, write, 0, b ? b->len : 0, NO);
+}
+
+static BOOL rn_reserve_buffer_range(RNFrameResources *frame, RedNaviMTLBuffer *b, BOOL write, NSUInteger offset, NSUInteger size) {
+    const BOOL exact = rn_buffer_range_valid(b, offset, size) && b->implicitZeroDone;
+    return rn_reserve_buffer_span(frame, b, write, exact ? offset : 0, exact ? size : (b ? b->len : 0), exact);
 }
 
 static BOOL rn_reserve_direct_dispatch(RNFrameResources *frame, RNDispatch *dispatch) {
@@ -5605,8 +5677,19 @@ static RNFrameResources *rn_frame_resources(NSArray *records) {
             RNBlit *bl = record;
             seenBlit = YES;
             if (!rn_blit_can_run_on_gpu(bl) || rn_blit_is_overlapping(bl)) return nil;
-            if (!rn_reserve_buffer(frame, bl->sb, NO) || !rn_reserve_buffer(frame, bl->db, YES) ||
-                !rn_reserve_texture(frame, bl->st, NO) || !rn_reserve_texture(frame, bl->dt, YES)) return nil;
+            BOOL buffersReserved;
+            if (bl->kind == 3) {
+                buffersReserved = rn_reserve_buffer_range(frame, bl->sb, NO, bl->soff, bl->size) &&
+                    rn_reserve_buffer_range(frame, bl->db, YES, bl->doff, bl->size);
+            } else if (bl->kind == 4) {
+                buffersReserved = rn_reserve_buffer_range(frame, bl->db, YES, bl->doff, bl->size);
+            } else {
+                // Row pitches, compressed blocks and mip tails make the byte
+                // footprint of buffer/texture copies nontrivial; keep those
+                // whole-object conservative until their extent is modelled.
+                buffersReserved = rn_reserve_buffer(frame, bl->sb, NO) && rn_reserve_buffer(frame, bl->db, YES);
+            }
+            if (!buffersReserved || !rn_reserve_texture(frame, bl->st, NO) || !rn_reserve_texture(frame, bl->dt, YES)) return nil;
             if (!seenWork) { seenWork = YES; firstWork = idx; }
             lastWork = idx;
             continue;
@@ -5730,9 +5813,16 @@ static BOOL rn_gpu_dependency_buffer_blit(RNBlit *blit) {
     return blit->soff <= sourceLength && blit->size <= sourceLength - blit->soff && !rn_blit_is_overlapping(blit);
 }
 
-static BOOL rn_gpu_dependency_color_texture(RedNaviMTLTexture *texture) {
-    return !texture->parent && texture->ttype == MTLTextureType2D && texture->samples == 1 &&
-        !rn_pf_is_depth_stencil(texture->pf);
+static BOOL rn_gpu_dependency_color_subresource(RedNaviMTLTexture *texture) {
+    const MTLPixelFormat format = texture->pf;
+    if (rn_pf_is_depth_stencil(format)) return NO;
+    // The Vulkan validators below resolve a view's mip and layer against its
+    // backing image. Limit this path to 2D color data without reinterpretation.
+    for (RedNaviMTLTexture *view = texture; view; view = view->parent) {
+        if (view->pf != format || view->samples != 1 ||
+            (view->ttype != MTLTextureType2D && view->ttype != MTLTextureType2DArray)) return NO;
+    }
+    return YES;
 }
 
 static BOOL rn_gpu_dependency_buffer_texture_blit(RNBlit *blit) {
@@ -5740,7 +5830,7 @@ static BOOL rn_gpu_dependency_buffer_texture_blit(RNBlit *blit) {
     const BOOL upload = blit->kind == 0;
     RedNaviMTLTexture *texture = upload ? blit->dt : blit->st;
     // This path uses the color layout directly, without block or plane repacking.
-    if (!rn_gpu_dependency_color_texture(texture) || texture->blockDim != 1) return NO;
+    if (!rn_gpu_dependency_color_subresource(texture) || texture->blockDim != 1) return NO;
     const MTLOrigin origin = upload ? blit->dorg : blit->so;
     const MTLSize size = blit->sz;
     const NSUInteger level = upload ? blit->destLevel : blit->sourceLevel;
@@ -5757,7 +5847,7 @@ static BOOL rn_gpu_dependency_buffer_texture_blit(RNBlit *blit) {
 static BOOL rn_gpu_dependency_texture_copy(RNBlit *blit) {
     if (!rn_blit_can_run_on_gpu(blit) || !rn_texture_copy_fits_vk(blit)) return NO;
     RedNaviMTLTexture *src = blit->st, *dst = blit->dt;
-    if (!rn_gpu_dependency_color_texture(src) || !rn_gpu_dependency_color_texture(dst) || src->pf != dst->pf) return NO;
+    if (!rn_gpu_dependency_color_subresource(src) || !rn_gpu_dependency_color_subresource(dst) || src->pf != dst->pf) return NO;
     return rn_vk_image_copy_can_encode(src->img, (uint32_t)blit->sourceLevel, (uint32_t)blit->sourceSlice,
         (uint32_t)blit->so.x, (uint32_t)blit->so.y, (uint32_t)blit->so.z,
         dst->img, (uint32_t)blit->destLevel, (uint32_t)blit->destSlice,
@@ -5770,7 +5860,8 @@ static BOOL rn_gpu_dependency_frame_blit(RNBlit *blit) {
     case 0: case 1: return rn_gpu_dependency_buffer_texture_blit(blit);
     case 2: return rn_gpu_dependency_texture_copy(blit);
     case 5:
-        return rn_blit_can_run_on_gpu(blit) && rn_gpu_dependency_color_texture(blit->dt) &&
+        return rn_blit_can_run_on_gpu(blit) && !blit->dt->parent && blit->dt->ttype == MTLTextureType2D &&
+            rn_gpu_dependency_color_subresource(blit->dt) &&
             rn_vk_image_mipmaps_can_encode(blit->dt->img);
     default: return rn_gpu_dependency_buffer_blit(blit);
     }
@@ -6275,15 +6366,25 @@ static BOOL rn_import_segment(NSArray *records, NSUInteger first, NSMutableOrder
     return rn_import_segment_dma(records, first, surfWritten, NULL, nil, nil);
 }
 
+static BOOL rn_publish_shared_surface(RedNaviMTLTexture * _Nonnull texture, io_connect_t connection) {
+    rn_vk_image_set_shared_vram_gen(texture->img, 0);
+    if (![texture advanceSurfaceSeedOnly]) return NO;
+    uint64_t generation = 0;
+    if (rn_call_shared_surface(connection, RN_SHARED_SURF_PUBLISH, texture, texture->surfSeed, NULL, &generation) && generation) {
+        rn_vk_image_set_shared_vram_gen(texture->img, generation);
+        return YES;
+    }
+    // The export skipped readback. Recover the CPU mirror before any event
+    // or completion can tell another client that the surface is available.
+    return [texture syncToSurface];
+}
+
 static BOOL rn_writeback_surfaces(NSOrderedSet<RedNaviMTLTexture *> *textures, NSSet<RedNaviMTLTexture *> *sharedExported,
                                   NSSet<RedNaviMTLTexture *> *scanoutSkipped, io_connect_t sharedConn) {
     for (RedNaviMTLTexture *texture in textures) {
         if (!texture->surf) continue;
         if ([sharedExported containsObject:texture]) {
-            if (![texture advanceSurfaceSeedOnly]) return NO;
-            uint64_t gen = 0;
-            if (rn_call_shared_surface(sharedConn, RN_SHARED_SURF_PUBLISH, texture, texture->surfSeed, NULL, &gen) && gen)
-                rn_vk_image_set_shared_vram_gen(texture->img, gen);
+            if (!rn_publish_shared_surface(texture, sharedConn)) return NO;
             continue;
         }
         if ([scanoutSkipped containsObject:texture]) {
@@ -8086,7 +8187,10 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                 }
                 const BOOL exportedShared = [sharedExported containsObject:texture];
                 const BOOL skippedSource = [scanoutSourceSkipped containsObject:texture];
-                const BOOL ok = (skip || exportedShared || skippedSource) ? [texture advanceSurfaceSeedOnly] : [texture syncToSurface];
+                BOOL ok;
+                if (exportedShared) ok = rn_publish_shared_surface(texture, sharedConn);
+                else if (skip || skippedSource) ok = [texture advanceSurfaceSeedOnly];
+                else ok = [texture syncToSurface];
                 if (skippedSource || (!skip && !exportedShared && rn_vk_image_scanout_source(texture->img))) {
                     atomic_fetch_add(&g_late_candidates, 1);
                     atomic_fetch_add(&g_late_candidate_bytes, (unsigned long)texture->w * texture->h * texture->texel);
@@ -8094,11 +8198,6 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                 if (!ok) {
                     [self fail:@"the IOSurface could not be updated after GPU completion"];
                     break;
-                }
-                if (exportedShared) {
-                    uint64_t gen = 0;
-                    if (rn_call_shared_surface(sharedConn, RN_SHARED_SURF_PUBLISH, texture, texture->surfSeed, NULL, &gen) && gen)
-                        rn_vk_image_set_shared_vram_gen(texture->img, gen);
                 }
             }
         }

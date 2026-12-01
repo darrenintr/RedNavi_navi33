@@ -16,9 +16,11 @@
 #include <dlfcn.h>
 #include "../mesa-bridge/test/vk_dispatch_spv.h"
 #include "../mesa-bridge/test/vk_copy2_spv.h"
+#include "../tests/host/metal_hazard_graph.h"
 #include <signal.h>
 #include <execinfo.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <errno.h>
 #include <mach/vm_region.h>
 #include <sys/ucontext.h>
@@ -688,6 +690,137 @@ static int gpuSyncTest(id<MTLDevice> device) {
     return 0;
 }
 
+static int sharedBufferRounds(id<MTLDevice> device, id<MTLSharedEvent> event, id<MTLBuffer> shared, BOOL peer) {
+    enum { rounds = 8, bytes = 128, guard = 4 };
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    const NSUInteger page = shared.length;
+    id<MTLBuffer> local = [device newBufferWithLength:peer ? page + 2 * guard : bytes
+        options:peer ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate];
+    if (!queue || !local || (peer && !local.contents)) return 1;
+    for (uint64_t round = 0; round <= rounds; round++) {
+        @autoreleasepool {
+            uint64_t ready = 3 * round + 1;
+            uint8_t value = 17 + 29 * round;
+            const BOOL partialFailure = round == rounds;
+            if (peer) {
+                memset(local.contents, 0x5a, local.length);
+            } else if (![event waitUntilSignaledValue:ready timeoutMS:3000]) {
+                fprintf(stderr, "shared-buffer-handoff: consumer did not reach round %llu\n", round);
+                return 2;
+            }
+            id<MTLCommandBuffer> command = [queue commandBuffer];
+            if (peer) [command encodeWaitForEvent:event value:ready + 1];
+            id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+            if (!blit) return 1;
+            if (peer) {
+                [blit copyFromBuffer:shared sourceOffset:0 toBuffer:local destinationOffset:guard size:page];
+            } else {
+                [blit fillBuffer:local range:NSMakeRange(0, bytes) value:value];
+                [blit copyFromBuffer:local sourceOffset:0 toBuffer:shared destinationOffset:guard size:bytes];
+            }
+            [blit endEncoding];
+            [command encodeSignalEvent:event value:ready + (peer ? 2 : 1)];
+            if (partialFailure && !peer) {
+                // The first segment must remain visible. The second segment
+                // is rejected before submission, including its guard write.
+                blit = [command blitCommandEncoder];
+                [blit fillBuffer:shared range:NSMakeRange(0, guard) value:0xef];
+                [blit fillBuffer:shared range:NSMakeRange(page, guard) value:0xef];
+                [blit endEncoding];
+                [command encodeSignalEvent:event value:ready + 3];
+            }
+            [command commit];
+            // The producer may submit only after the peer has committed its wait.
+            if (peer) event.signaledValue = ready;
+            [command waitUntilCompleted];
+            const BOOL rejected = partialFailure && !peer;
+            if (command.status != (rejected ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted) ||
+                (rejected && ![command.error.localizedDescription containsString:@"outside the buffer"])) {
+                fprintf(stderr, "shared-buffer-handoff: %s round %llu: %s\n", peer ? "consumer" : "producer", round,
+                    command.error.localizedDescription.UTF8String ?: "command failed");
+                return 2;
+            }
+            if (!peer) continue;
+            const uint8_t *observed = local.contents;
+            for (NSUInteger i = 0; i < local.length; i++) {
+                uint8_t expected = 0x5a;
+                if (i >= guard && i < page + guard)
+                    expected = i >= 2 * guard && i < 2 * guard + bytes ? value : 0xa5;
+                if (observed[i] == expected) continue;
+                fprintf(stderr, "shared-buffer-handoff: round %llu byte %lu got %02x, expected %02x\n",
+                    round, (unsigned long)i, observed[i], expected);
+                return 3;
+            }
+            if (partialFailure && [event waitUntilSignaledValue:ready + 3 timeoutMS:200]) {
+                fprintf(stderr, "shared-buffer-handoff: failed segment published a success signal\n");
+                return 3;
+            }
+        }
+    }
+    return 0;
+}
+
+static int sharedBufferHandoff(id<MTLDevice> device, NSString *executable, NSString *bundle, NSString *peerPath) {
+    const BOOL peer = peerPath != nil;
+    const size_t page = getpagesize(), size = 2 * page;
+    char scratch[] = "/tmp/rednavi-buffer-handoff.XXXXXX";
+    int fd = peer ? open(peerPath.fileSystemRepresentation, O_RDWR) : mkstemp(scratch);
+    if (fd < 0) { perror("shared-buffer-handoff open"); return 1; }
+    struct stat info;
+    BOOL sized = peer ? fstat(fd, &info) == 0 && info.st_size == (off_t)size : ftruncate(fd, size) == 0;
+    uint8_t *storage = sized ? mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    close(fd);
+    NSString *path = peer ? peerPath : @(scratch);
+    if (storage == MAP_FAILED) {
+        if (!peer) unlink(scratch);
+        return 1;
+    }
+
+    id<MTLBuffer> shared = [device newBufferWithBytesNoCopy:storage + page length:page options:MTLResourceStorageModeShared
+        deallocator:^(void *pointer, NSUInteger length) { munmap(storage, size); }];
+    if (!shared) {
+        munmap(storage, size);
+        if (!peer) unlink(scratch);
+        return 1;
+    }
+    NSError *error = nil;
+    uint32_t *archiveSize = (uint32_t *)storage;
+    if (peer) {
+        if (!*archiveSize || *archiveSize > page - sizeof(*archiveSize)) return 1;
+        NSData *archive = [NSData dataWithBytes:storage + sizeof(*archiveSize) length:*archiveSize];
+        MTLSharedEventHandle *handle = [NSKeyedUnarchiver unarchivedObjectOfClass:[MTLSharedEventHandle class] fromData:archive error:&error];
+        id<MTLSharedEvent> event = handle ? [device newSharedEventWithHandle:handle] : nil;
+        return event ? sharedBufferRounds(device, event, shared, YES) : 1;
+    }
+
+    id<MTLSharedEvent> event = [device newSharedEvent];
+    MTLSharedEventHandle *handle = [event newSharedEventHandle];
+    NSData *archive = handle ? [NSKeyedArchiver archivedDataWithRootObject:handle requiringSecureCoding:YES error:&error] : nil;
+    if (!archive.length || archive.length > page - sizeof(*archiveSize)) {
+        unlink(scratch);
+        return 1;
+    }
+    *archiveSize = (uint32_t)archive.length;
+    memcpy(storage + sizeof(*archiveSize), archive.bytes, archive.length);
+    memset(storage + page, 0xa5, page);
+
+    NSTask *task = [NSTask new];
+    task.executableURL = [NSURL fileURLWithPath:executable];
+    task.arguments = @[bundle, @"--shared-buffer-peer", path];
+    int result = 1;
+    if ([task launchAndReturnError:&error]) {
+        result = sharedBufferRounds(device, event, shared, NO);
+        if (result && task.running) [task terminate];
+        [task waitUntilExit];
+        if (!result) result = task.terminationStatus;
+    } else {
+        fprintf(stderr, "shared-buffer-handoff: %s\n", error.localizedDescription.UTF8String);
+    }
+    unlink(scratch);
+    if (!result) puts("shared-buffer-handoff: eight GPU handoffs and one partial failure; data, guards and event values exact");
+    return result;
+}
+
 static void encodeSubmitWaitPass(id<MTLCommandBuffer> cb, id<MTLTexture> target, id<MTLRenderPipelineState> pipeline,
                                  id<MTLFence> fence, BOOL producer, id<MTLBuffer> pixelsInput, uint32_t wordIndex, uint32_t want) {
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -1252,6 +1385,30 @@ static int cubeTextureTest(id<MTLDevice> device) {
     return 0;
 }
 
+static BOOL heapAliasTransfer(id<MTLCommandQueue> queue, id<MTLBuffer> heapBuffer, id<MTLBuffer> output,
+                              id<MTLSharedEvent> event, uint64_t signal, uint8_t value) {
+    enum { bytes = 64, guard = 4 };
+    if (!queue || !heapBuffer || !output.contents || output.length != bytes + 2 * guard || !event) return NO;
+    memset(output.contents, 0xa5, output.length);
+    id<MTLCommandBuffer> command = [queue commandBuffer];
+    if (signal > 1) [command encodeWaitForEvent:event value:signal - 1];
+    id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+    if (!blit) return NO;
+    [blit fillBuffer:heapBuffer range:NSMakeRange(0, bytes) value:value];
+    [blit copyFromBuffer:heapBuffer sourceOffset:0 toBuffer:output destinationOffset:guard size:bytes];
+    [blit endEncoding];
+    [command encodeSignalEvent:event value:signal];
+    [command commit];
+    if (![event waitUntilSignaledValue:signal timeoutMS:3000]) return NO;
+    const uint8_t *readback = output.contents;
+    BOOL exact = YES;
+    for (NSUInteger i = 0; i < output.length; i++) {
+        if (readback[i] != (i >= guard && i < guard + bytes ? value : 0xa5)) exact = NO;
+    }
+    [command waitUntilCompleted];
+    return exact && command.status == MTLCommandBufferStatusCompleted;
+}
+
 static int heapTest(id<MTLDevice> device) {
     MTLHeapDescriptor *config = [MTLHeapDescriptor new];
     config.size = 2 * 1024 * 1024;
@@ -1292,11 +1449,15 @@ static int heapTest(id<MTLDevice> device) {
     [commands commit];
     [commands waitUntilCompleted];
     if (!encoder || !blit || !output || commands.status != MTLCommandBufferStatusCompleted || *(uint32_t *)output.contents != 0xff00ff00) return 3;
+    id<MTLBuffer> aliasOutput = [device newBufferWithLength:72 options:MTLResourceStorageModeShared];
+    id<MTLSharedEvent> aliasEvent = [device newSharedEvent];
+    if (!heapAliasTransfer([device newCommandQueue], buffer, aliasOutput, aliasEvent, 1, 0x37)) return 10;
     const NSUInteger priorOffset = buffer.heapOffset;
     [buffer makeAliasable];
     if (!buffer.isAliasable || heap.usedSize != textureLayout.size) return 4;
     id<MTLBuffer> replacement = [heap newBufferWithLength:1024 options:MTLResourceStorageModePrivate];
     if (!replacement || replacement.heapOffset != priorOffset) return 5;
+    if (!heapAliasTransfer([device newCommandQueue], replacement, aliasOutput, aliasEvent, 2, 0xc9)) return 11;
     config.type = MTLHeapTypePlacement;
     id<MTLHeap> placed = [device newHeapWithDescriptor:config];
     id<MTLTexture> t0 = [placed newTextureWithDescriptor:texDesc offset:0];
@@ -1309,7 +1470,8 @@ static int heapTest(id<MTLDevice> device) {
     id<MTLHeap> shared = [device newHeapWithDescriptor:config];
     id<MTLBuffer> sharedBuffer = [shared newBufferWithLength:1024 options:MTLResourceStorageModeShared];
     if (!sharedBuffer.contents || sharedBuffer.heap != shared || sharedBuffer.storageMode != MTLStorageModeShared) return 7;
-    printf("Metal heap placed buffer and texture at distinct offsets, rendered a pixel, and reclaimed %lu bytes\n", (unsigned long)bufferLayout.size);
+    printf("Metal heap placed buffer and texture at distinct offsets, rendered a pixel, and reused %lu bytes with exact cross-queue readback\n",
+        (unsigned long)bufferLayout.size);
     return 0;
 }
 
@@ -1650,6 +1812,23 @@ int main(int argc, char **argv) {
             if (getenv("RN_ATTACHMENTS_TEST")) return attachmentTest(r);
             if (getenv("RN_FENCE_TEST")) return fenceTest(r);
             if (getenv("RN_GPU_SYNC_TEST")) return gpuSyncTest(r);
+            if (getenv("RN_TEXTURE_DEPENDENCY_TEST")) {
+                id<MTLDevice> device = r;
+                return rn_test_texture_dependency([device newCommandQueue], [device newCommandQueue], [device newEvent],
+                    [device newTextureWithDescriptor:rn_test_texture_array_descriptor()],
+                    [device newBufferWithLength:RNTestTextureUploadBytes options:MTLResourceStorageModeShared],
+                    [device newBufferWithLength:RNTestTextureDownloadBytes options:MTLResourceStorageModeShared], nil);
+            }
+            if (argc == 4 && !strcmp(argv[2], "--shared-buffer-peer")) return sharedBufferHandoff(r, nil, path, @(argv[3]));
+            if (getenv("RN_SHARED_BUFFER_HANDOFF_TEST")) return sharedBufferHandoff(r, @(argv[0]), path, nil);
+            if (getenv("RN_HAZARD_GRAPH_TEST")) {
+                id<MTLDevice> device = r;
+                return rn_test_hazard_graph(^id<MTLCommandQueue> { return [device newCommandQueue]; },
+                    ^id<MTLEvent> { return [device newEvent]; },
+                    ^id<MTLBuffer>(NSUInteger length, MTLResourceOptions options) {
+                        return [device newBufferWithLength:length options:options];
+                    });
+            }
             if (getenv("RN_GPU_COMPUTE_WAIT_TEST")) return gpuSubmitWaitTest(r, RNSubmitWaitCompute);
             if (getenv("RN_GPU_MIP_WAIT_TEST")) return gpuSubmitWaitTest(r, RNSubmitWaitMipmaps);
             if (getenv("RN_GPU_BUFFER_TEXTURE_WAIT_TEST")) return gpuSubmitWaitTest(r, RNSubmitWaitBufferTexture);
