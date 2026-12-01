@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Pure host tests: no PCI, MMIO, IOKit, or GPU access.
 #include "navi33_probe_admission.h"
+#include "rn_gpu_client_policy.h"
 #include <cassert>
 using rn_navi33::ProbeAdmission;
 using rn_navi33::admitEarlyHardwareProbe;
@@ -26,5 +27,16 @@ int main() {
            ProbeAdmission::OtherAsic);
     assert(admitEarlyHardwareProbe(0x1234,0x7480,false,1) ==
            ProbeAdmission::OtherAsic);
+    using rn_gpu_client::Kind;
+    assert(rn_gpu_client::kind(0, 0, 1) == Kind::Work);
+    assert(rn_gpu_client::kind(1, 0, 1) == Kind::Control);
+    assert(rn_gpu_client::kind(10, 10, 11) == Kind::Work);
+    assert(rn_gpu_client::kind(11, 10, 11) == Kind::Control);
+    assert(rn_gpu_client::kind(10, 0, 1) == Kind::Invalid);
+    assert(rn_gpu_client::kind(1, 10, 11) == Kind::Invalid);
+    assert(rn_gpu_client::mayOpen(true, 0));
+    assert(!rn_gpu_client::mayOpen(false, 0));
+    assert(!rn_gpu_client::mayOpen(false, 2));
+    assert(rn_gpu_client::mayOpen(false, 1));
     return 0;
 }

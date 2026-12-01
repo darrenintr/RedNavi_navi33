@@ -191,6 +191,7 @@ static rn_navi33::p737_passive_mailbox_triplet::ImageBudget
 #include "navi33_address_spaces.h"
 #include "navi33_m4_asic.h"
 #include "navi33_probe_admission.h"
+#include "rn_gpu_client_policy.h"
 #include "navi33_shared_surface.h"
 #include "navi33_vcn.h"
 #include "vcn4.h"
@@ -1153,6 +1154,7 @@ public:
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
     IOReturn openBridgeUserClient(const BridgeUserClientOpen &req);
 private:
+    IOReturn openGpuUserClient(const BridgeUserClientOpen &req, bool bridged);
     IOMemoryMap *doorbellKeep {nullptr};           // the doorbell BAR mapping, kept while the compute queue is in use
     // rednavi_queue_watch=1: samples the compute queue every 250 ms for two minutes and records every change of its doorbell/control state.
     IOTimerEventSource *watchTimer {nullptr};
@@ -7007,55 +7009,43 @@ int RedNaviProbe::resetGfxQueue(uint32_t info[4]) {
 }
 
 IOReturn RedNaviProbe::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) {
-    if (!handler) return kIOReturnBadArgument;
-    // Navi 32: the memory hub is on, the GART window is set up and the
-    // doorbell BAR is kept for later submissions. Navi 33 has its own doorbell
-    // mapping and its own GART window, and the native path says when it is up:
-    // gpuLive belongs to the Navi 32 path and is never set on this card.
-    if (navi33Card) {
-        if (!navi33NativeReady) return kIOReturnNotReady;
-    } else if (!gpuLive || !doorbellKeep) {
-        return kIOReturnNotReady;
-    }
-    uint32_t anyone = 0;
-    if (!(PE_parse_boot_argn("rednavi_uc_anyone", &anyone, sizeof(anyone)) && anyone == 1) &&
-        IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
-        return kIOReturnNotPrivileged;
-    IOAccelRedNaviClient *c = OSTypeAlloc(IOAccelRedNaviClient);
-    if (!c) return kIOReturnNoMemory;
-    c->importTask = owningTask;
-    c->controlOnly = (type == RN_UC_TYPE_CONTROL);
-    c->admin = IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
-    if (!c->initWithTask(owningTask, securityID, type) || !c->attach(this) || !c->start(this)) {
-        c->detach(this);
-        c->release();
-        return kIOReturnError;
-    }
-    *handler = c;
-    return kIOReturnSuccess;
+    return openGpuUserClient({this, owningTask, securityID, type, handler}, false);
 }
 
 IOReturn RedNaviProbe::openBridgeUserClient(const BridgeUserClientOpen &req) {
-    if (!req.provider || !req.handler) return kIOReturnBadArgument;
-    if (navi33Card) {
-        if (!navi33NativeReady) return kIOReturnNotReady;
-    } else if (!gpuLive || !doorbellKeep) {
-        return kIOReturnNotReady;
-    }
+    return openGpuUserClient(req, true);
+}
+
+IOReturn RedNaviProbe::openGpuUserClient(const BridgeUserClientOpen &req, bool bridged) {
+    if (!req.handler) return kIOReturnBadArgument;
+    *req.handler = nullptr;
+    const auto kind = rn_gpu_client::kind(req.type,
+        bridged ? RN_UC_TYPE_ACCEL_BRIDGE : 0u, bridged ? RN_UC_TYPE_ACCEL_CONTROL : RN_UC_TYPE_CONTROL);
+    if (!req.provider || req.owningTask == TASK_NULL || kind == rn_gpu_client::Kind::Invalid)
+        return kIOReturnBadArgument;
+    if (navi33Card ? !navi33NativeReady : (!gpuLive || !doorbellKeep)) return kIOReturnNotReady;
+
+    const bool administrator = IOUserClient::clientHasPrivilege(req.securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
     uint32_t anyone = 0;
-    if (!(PE_parse_boot_argn("rednavi_uc_anyone", &anyone, sizeof(anyone)) && anyone == 1) &&
-        IOUserClient::clientHasPrivilege(req.securityID, kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
-        return kIOReturnNotPrivileged;
+    if (!PE_parse_boot_argn("rednavi_uc_anyone", &anyone, sizeof(anyone))) anyone = 0;
+    if (!rn_gpu_client::mayOpen(administrator, anyone)) return kIOReturnNotPrivileged;
+
     IOAccelRedNaviClient *c = OSTypeAlloc(IOAccelRedNaviClient);
     if (!c) return kIOReturnNoMemory;
-    c->gpuOwner = this;
-    this->retain();
-    c->retainedOwner = true;
+    if (bridged) {
+        c->gpuOwner = this;
+        retain();
+        c->retainedOwner = true;
+    }
     c->importTask = req.owningTask;
-    c->controlOnly = (req.type == RN_UC_TYPE_ACCEL_CONTROL);
-    c->admin = IOUserClient::clientHasPrivilege(req.securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
-    const UInt32 ucType = c->controlOnly ? RN_UC_TYPE_CONTROL : 0u;
-    if (!c->initWithTask(req.owningTask, req.securityID, ucType) || !c->attach(req.provider) || !c->start(req.provider)) {
+    c->controlOnly = kind == rn_gpu_client::Kind::Control;
+    c->admin = administrator;
+    const UInt32 type = c->controlOnly ? RN_UC_TYPE_CONTROL : 0u;
+    if (!c->initWithTask(req.owningTask, req.securityID, type) || !c->attach(req.provider)) {
+        c->release();
+        return kIOReturnError;
+    }
+    if (!c->start(req.provider)) {
         c->detach(req.provider);
         c->release();
         return kIOReturnError;
