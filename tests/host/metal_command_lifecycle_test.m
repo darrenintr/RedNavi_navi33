@@ -3335,6 +3335,62 @@ static int surface_cache_owner_main(const char *dir, BOOL hardware) {
     }
 }
 
+static int surface_dma_seed_main(const char *dir) {
+    @autoreleasepool {
+        if (!offscreen_test_radv_dir(dir)) return 2;
+        enum { width = 160, height = 64, pitch = 704 };
+        NSDictionary *properties = @{
+            (__bridge NSString *)kIOSurfaceWidth: @(width),
+            (__bridge NSString *)kIOSurfaceHeight: @(height),
+            (__bridge NSString *)kIOSurfaceBytesPerElement: @4,
+            (__bridge NSString *)kIOSurfaceBytesPerRow: @(pitch),
+        };
+        IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+        if (!surface) return 1;
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+            width:width height:height mipmapped:NO];
+        RedNaviMTLTexture *texture = [[RedNaviMTLTexture alloc] initWithDevice:nil descriptor:desc iosurface:surface plane:0];
+        CFRelease(surface);
+        if (!texture || texture->surfPitch != pitch || IOSurfaceLock(texture->surf, 0, NULL)) return 1;
+        uint8_t *bytes = IOSurfaceGetBaseAddress(texture->surf);
+        if (bytes) memset(bytes, 0x42, height * pitch);
+        if (IOSurfaceUnlock(texture->surf, 0, NULL) || !bytes) return 1;
+        const uint32_t seed = IOSurfaceGetSeed(texture->surf);
+        RNDispatch *dispatch = [RNDispatch new];
+        dispatch->pso = [RedNaviMTLComputePipelineState new];
+        dispatch->pso->nbind = 1;
+        dispatch->pso->kind[0] = RN_VK_SAMPLED_IMAGE;
+        dispatch->texs[0] = texture;
+        NSArray *records = @[dispatch];
+        atomic_store(&g_seed_sample, 1);
+        for (unsigned i = 0; i <= RN_SEED_WARMUP; i++) {
+            if (!rn_import_segment(records, 0, nil) || !rn_vk_image_host_imported(texture->img)) {
+                fprintf(stderr, "surface-dma-seed: host DMA was not used; enable RN_MTL_IOSURFACE_HOST_IMPORT=1\n");
+                return 1;
+            }
+        }
+
+        // A producer can update the pixels while leaving the IOSurface seed unchanged.
+        bytes[(height - 1) * pitch + (width - 1) * 4] = 0x73;
+        if (IOSurfaceGetSeed(texture->surf) != seed || !rn_import_segment(records, 0, nil) ||
+            !rn_vk_image_host_imported(texture->img) || !rn_vk_image_sync_to_host(rn_vk_shared(), texture->img)) return 1;
+        const uint8_t *seen = rn_vk_image_staging(texture->img);
+        if (!seen) return 1;
+        for (unsigned y = 0; y < height; y++) {
+            for (unsigned x = 0; x < width * 4; x++) {
+                if (seen[y * width * 4 + x] != bytes[y * pitch + x]) {
+                    fprintf(stderr, "surface-dma-seed: GPU readback differed at row %u byte %u\n", y, x);
+                    return 1;
+                }
+            }
+            for (unsigned x = width * 4; x < pitch; x++)
+                if (bytes[y * pitch + x] != 0x42) return 1;
+        }
+        puts("surface-dma-seed: host DMA copied changed pixels at the same seed and preserved source padding");
+        return 0;
+    }
+}
+
 static int shared_publish_failure_main(const char *dir) {
     @autoreleasepool {
         if (!rn_test_swiftshader_dir(dir)) return 2;
@@ -3440,6 +3496,7 @@ int main(int argc, char **argv, char **envp) {
         fprintf(stderr, "usage: %s %s DIR\n", argv[0], argv[1]);
         return 2;
     }
+    if (argc == 3 && !strcmp(argv[1], "--surface-dma-seed-radv")) return surface_dma_seed_main(argv[2]);
     if (argc >= 2 && !strcmp(argv[1], "--shared-publish-failure")) {
         if (argc == 3) return shared_publish_failure_main(argv[2]);
         fprintf(stderr, "usage: %s --shared-publish-failure DIR\n", argv[0]);

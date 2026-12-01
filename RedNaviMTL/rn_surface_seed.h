@@ -48,18 +48,6 @@ static inline int rn_surface_seed_wrapper_unchanged(int wrapperSeedValid, uint32
     return wrapperSeedValid && wrapperSeed == seed && rn_surface_seed_unchanged(cacheSeedValid, seed, cacheSeed);
 }
 
-// Advance the clean count on a successful Host-DMA import of an already-observed wrapper
-// so unchanged static IOSurfaces can reach RN_SEED_WARMUP and enter the fast seed skip path.
-// Shared-VRAM imports, untrusted surfaces, and fresh wrappers (wrapperSeedValid == 0) leave
-// clean unchanged so a recycled IOSurfaceID still performs at least one full import.
-static inline unsigned rn_surface_seed_dma_next_clean(int isSharedVram, int untrusted,
-                                                      int wrapperSeedValid, int cacheSeedValid,
-                                                      unsigned clean) {
-    if (!isSharedVram && !untrusted && wrapperSeedValid && cacheSeedValid && clean < UINT32_MAX)
-        return clean + 1u;
-    return clean;
-}
-
 // The audit of the seed of the surfaces.
 //
 // The counters are drained when the log line is written and not before. The

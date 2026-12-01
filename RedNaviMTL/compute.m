@@ -5997,8 +5997,7 @@ static BOOL rn_finish_dma_import(RNDmaImport *dma, BOOL succeeded) {
         if (succeeded && unlocked) {
             int untrusted = 0;
             unsigned clean = 0;
-            const int hadSeed = rn_vk_image_surface_seed(t->img, NULL, &untrusted, &clean);
-            clean = rn_surface_seed_dma_next_clean(sgen != 0, untrusted, t->surfSeedValid ? 1 : 0, hadSeed, clean);
+            (void)rn_vk_image_surface_seed(t->img, NULL, &untrusted, &clean);
             t->surfSeed = dma->seeds[i];
             t->surfSeedValid = YES;
             t->seedUntrusted = untrusted != 0;
@@ -6232,15 +6231,7 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
                 }
                 const BOOL fastSeed = !untrusted && clean >= RN_SEED_WARMUP && rn_surface_seed_fast_path_enabled() &&
                     rn_surface_seed_wrapper_unchanged(texture->surfSeedValid, texture->surfSeed, seedValid, lastSeed, quickSeed);
-                if (useDMA && rn_vk_image_host_imported(texture->img) && rn_vk_image_is_initialized(texture->img) && fastSeed) {
-                    if ((atomic_fetch_add(&g_seed_sample, 1) % RN_SEED_SAMPLE) != 0) {
-                        uint64_t importStart = rn_profile_start();
-                        rn_profile_end("import", "host_seed_unchanged", importStart, 0, 0);
-                        [texture syncFromBuffer];
-                        continue;
-                    }
-                    forceAudit = YES;
-                } else if (!useDMA && !rn_env_flags()->disableAssetReuse && rn_vk_image_mirror_valid(texture->img) && fastSeed) {
+                if (!useDMA && !rn_env_flags()->disableAssetReuse && rn_vk_image_mirror_valid(texture->img) && fastSeed) {
                     if ((atomic_fetch_add(&g_seed_sample, 1) % RN_SEED_SAMPLE) != 0) {
                         uint64_t importStart = rn_profile_start();
                         texture->surfSeed = quickSeed;
@@ -6296,26 +6287,13 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
                     continue;
                 }
             }
-            // 2. Read-only pinned host-memory DMA import (supports NV12 420v/420f even with usage=0x5).
+            // A DMA read samples the current producer pixels. Completing the copy
+            // proves no relation between the seed and those pixels, so reuse the
+            // mapping when possible and copy on every host-DMA read.
             if (useDMA) {
-                uint32_t lastSeed = 0;
-                int untrusted = 0;
-                unsigned clean = 0;
-                const int seedValid = rn_vk_image_surface_seed(texture->img, &lastSeed, &untrusted, &clean);
-                const BOOL gpuMatches = rn_vk_image_gpu_seed_matches(texture->img, seed);
-                const BOOL hostMatches = rn_vk_image_host_imported(texture->img) && rn_vk_image_is_initialized(texture->img) &&
-                    !untrusted && clean >= RN_SEED_WARMUP && rn_surface_seed_fast_path_enabled() &&
-                    rn_surface_seed_wrapper_unchanged(texture->surfSeedValid, texture->surfSeed, seedValid, lastSeed, seed);
-                const BOOL hostSampled = forceAudit || (hostMatches && !gpuMatches &&
-                    (atomic_fetch_add(&g_seed_sample, 1) % RN_SEED_SAMPLE) == 0);
-                if (gpuMatches || (hostMatches && !hostSampled)) {
-                    const BOOL unlocked = IOSurfaceUnlock(texture->surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess;
-                    if (gpuMatches) {
-                        texture->surfSeed = seed;
-                        texture->surfSeedValid = unlocked;
-                        rn_vk_image_set_surface_seed(texture->img, seed, unlocked, untrusted, clean);
-                    }
-                    if (!unlocked) { ok = NO; break; }
+                if (rn_vk_image_gpu_seed_matches(texture->img, seed)) {
+                    if (![texture syncFromLockedSurfaceWithSeed:seed start:importStart forceAudit:NO]) { ok = NO; break; }
+                    [texture syncFromBuffer];
                     continue;
                 }
                 rn_vk_buffer *buf = NULL;

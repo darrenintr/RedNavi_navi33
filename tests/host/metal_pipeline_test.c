@@ -627,15 +627,6 @@ static void test_surface_seed(void) {
     assert(rn_surface_seed_wrapper_unchanged(1, 1, 1, 1, 1));
     assert(!rn_surface_seed_wrapper_unchanged(0, 0, 1, 1, 1));  // fresh wrapper over recycled IOSurfaceID with same seed
     assert(!rn_surface_seed_wrapper_unchanged(1, 2, 1, 1, 1));  // wrapper saw a different seed than cached image
-    assert(rn_surface_seed_dma_next_clean(0, 0, 0, 1, 0) == 0);   // fresh wrapper keeps clean=0
-    assert(rn_surface_seed_dma_next_clean(0, 0, 1, 0, 0) == 0);   // missing cache seed keeps clean=0
-    assert(rn_surface_seed_dma_next_clean(0, 1, 1, 1, 3) == 3);   // untrusted surface stays at 3
-    assert(rn_surface_seed_dma_next_clean(1, 0, 1, 1, 3) == 3);   // shared VRAM stays at 3
-    unsigned dmaClean = 0;
-    for (unsigned step = 0; step < 8; step++)
-        dmaClean = rn_surface_seed_dma_next_clean(0, 0, 1, 1, dmaClean);
-    assert(dmaClean == 8);
-    assert(rn_surface_seed_dma_next_clean(0, 0, 1, 1, UINT32_MAX) == UINT32_MAX);
     assert(rn_surface_requires_pixel_check(1920, 24));
     assert(rn_surface_requires_pixel_check(1876, 24));
     assert(rn_surface_requires_pixel_check(3840, 48));
