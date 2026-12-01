@@ -102,12 +102,14 @@ def capture_environment():
         grab("model", "sysctl -n hw.model")
         grab("boot_session", "sysctl -n kern.bootsessionuuid")
         grab("boot_args", "sysctl -n kern.bootargs")
-        # The probe kext and its version, when loaded: the hardware lanes are meaningless without it.
         try:
-            out = subprocess.check_output("kmutil showloaded --list-only 2>/dev/null | grep -i rednavi || true",
-                                          shell=True).decode()
-            env["rednavi_kexts"] = [l.split()[0] for l in out.splitlines() if l.strip()] or None
-        except Exception:
+            loaded = subprocess.check_output(["kmutil", "showloaded"], stderr=subprocess.DEVNULL, text=True)
+            pattern = r"\b(org\.rednavi\.[\w.-]+) \(([^)]+)\)\s+([\da-f-]{36})\b"
+            env["rednavi_kexts"] = [
+                {"identifier": name, "version": version, "uuid": uuid.upper()}
+                for name, version, uuid in re.findall(pattern, loaded, re.I)
+            ]
+        except (OSError, subprocess.SubprocessError):
             env["rednavi_kexts"] = None
         try:
             out = subprocess.check_output(
