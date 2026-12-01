@@ -108,3 +108,42 @@ SHA-256 identifies the tested binaries and the build-only candidates.
 The canonical Mesa snapshot passed a reverse patch check and the DRM layout comparison for 10 records and 119 constants before the rebuilt artifact ran. The old probe stayed loaded during all RX 7600 checks.
 
 The brief power samples from the loaded probe reported a hotspot of 55–63 °C and board power of 30–36 W. The reported GFX activity stayed at 100–102% across the sampled points, including before and after the mixed runs. Establishing an idle baseline with reliable activity telemetry remains open. Dedicated scanout authority, live candidate boot and rollback, and candidate reset with DMA in flight remain open.
+
+## Generalize audit hardening and final qualification, 2026-12-01
+
+Following the paired integration review (`45b7513`), the remaining architectural hardening batches landed across `a197c88` (kernel DMA-close drain/quarantine, explicit `RN_CAP_DISPLAY_ROLE` / `RN_CAP_DISPLAY_ROLE_ENFORCED` grant, stateful framebuffer attributes, and ready-gated VCN codec capability publication), `9f61a3f` (bounded Metal quarantine ledger, resource-driven external handoff retiring `PI-012`, kernel display-role queries, unified device selector refusal, overlap-safe block texture blits removing dead `#if 0` variants, and eliminating `DYLD_LIBRARY_PATH` pollution for native translators), `491cd91` (strict allowlisted simulator environment file parser, `O_NOFOLLOW`/owner/mode-hardened AIR and Vulkan pipeline caches, specialization log invariance, reproducible `air-manifest.txt` without local LLVM default, and symlink/mode-hardened desktop boot orchestration), and `8babffc` (conformance catalogue and client-close drain gate synchronization).
+
+All verification runs below executed on commit `8babffc` with inherited `DYLD_LIBRARY_PATH` unset. On the bench RX 7600 (macOS 15.8.2 build 24H232), the running boot loaded `org.rednavi.Navi33P4` 0.0.124 UUID `7B7F9273-C830-3197-9B16-FFAD04600BDF`, `org.rednavi.RedNaviFB` 0.0.7 UUID `127AE0C0-042B-3E20-830A-0B550FE02843`, and `org.rednavi.RedNaviAccel2` 0.0.14 UUID `4AC62CFC-D447-349B-86E2-C1EC31AE1C94`.
+
+| Check | Result | Level |
+| --- | --- | --- |
+| `make test`, `make -C mesa-bridge check-host`, `python3 tools/rn_identity_review.py --all`, `python3 tools/rn_upstream_intake.py` | Passed. 200 catalogued cases (98 host binaries), Mesa patch parity clean, bridge host sync suite passed, 9 identity detections matched against 10 registered exceptions (`PI-012` retired), and 7 upstream-intake entries valid. | E1 |
+| `python3 tools/rn_catalogue.py run --lane metal-host` | Passed 8/8 cases (`results-metal-host-20261201-213115.json`), including read-only/cache-only/no-cache/untrusted-cache/specialization-log AIR tests, hardened pipeline-cache tests, bounded quarantine ledger, external-handoff completion, and strict simulator env admission. | E1 |
+| `python3 -m unittest tests/host/rn_identity_review_test.py tests/host/rn_build_inputs_test.py` and `python3 tests/host/rn_gpu_desktop_boot_test.py` | Passed 21/21 Python policy/build-input tests (`ADA-037` AIR manifest & `RN_LLVM_DIR` hygiene) and 13/13 desktop boot tests (0644 modes, hostile symlink refusal on all gate/log files, no-candidate timeout, selftest refusal, and respawn rollback). | E1 |
+| Stock `make navi33-p4 all`, firmware-enabled `make OUT=build/candidate-fw NAVI33_RLC_AUTOLOAD_UNSAFE=1 RN_FW_ASIC="Navi 33" navi33-p4`, and paired production + offscreen `RedNaviMTLDriver.bundle` builds | Passed. Both Metal bundles passed `codesign --verify --deep --strict`, carry `air-manifest.txt` (`mode=native`, `legacy_llvm_shim=0`, no `libLLVM.dylib`) and `ffmpeg-manifest.txt` (`ffmpeg_headers=1`). | E1 |
+| `python3 tools/rn_catalogue.py run --lane software-vulkan --out build/conformance/final-swvk` | Passed 16/16 cases (`results-software-vulkan-20261201-213516.json`) with SwiftShader, the descriptor-bearing native AIR translator, the pinned negative-case translator, and the system VFX metallib. | E2 |
+| `python3 tools/rn_catalogue.py run --lane hardware-offscreen --build-dir build/final-candidate --out build/conformance/final-hw-2` | Passed 37/37 cases with zero deviations (`results-hardware-offscreen-20261201-214130.json`). An earlier run (`final-hw`) with live desktop clients holding ~758 MiB of the 1021 MiB GART pool (`free_pages=67229`) hit transient GTT (`domains : 2`) allocation pressure on `texture-pressure`, `texture-pressure-concurrent`, and `iosurface-gpu-dma`; once free GART headroom returned to `72770` pages (~284 MiB), all 37/37 passed cleanly and `iosurface-dma` passed 8/8 consecutive standalone runs. | E3 |
+| `build/rn_caps_test` (3x), `--video-device-radv` (disabled and enabled), `--surface-cache-owner-radv`, `--surface-dma-seed-radv`, `--compute-grid-radv`, `--apple-msaa-radv` | Passed. 99/99 capability registry invariants passed 3x with `vmid_binds` unchanged at 96. Video negotiation reported `physical=0xf permitted=0 ready=0 negotiated=0x0` when disabled and `physical=0xf permitted=1 ready=1 negotiated=0xf` when enabled. All surface, compute-grid, and VFX MSAA checks passed. | E3 |
+| `build/rn_decode_vector` (H.264 12f, HEVC 12f, AV1 12f, VP9 2f) direct IOSurface, `--cpu-output`, and concurrent with `mtl_init_harness` (`RN_HAZARD_GRAPH_TEST=1`) | Passed. All four codecs matched their software references byte-for-byte across direct, CPU, and mixed graphics+video concurrent runs. | E3 |
+| Cold-to-warm-to-readonly AIR cache on RX 7600 (`--compute-grid-radv`) | Passed. Cold cache populated 3 `.spv` files and subsequent execution against `chmod 0555` read-only cache dir succeeded cleanly. | E3 |
+
+### Candidate artifact digests (`8babffc`)
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Stock `RedNaviNavi33P4` kext binary | `3d348d26afafd0ca2e9a4e41c834dc9c9d10c6c68692e1892848d9397587f7f7` |
+| Firmware-enabled `RedNaviNavi33P4` kext binary | `bfb61094d7e2fe828ab5dd77e1a075a5806dcbffe19c286c26d4d71fc98dc5e9` |
+| Embedded candidate firmware manifest (`build/candidate-fw/.firmware-inputs.json`) | `f1630c2e9467e1dbf535bc4bfcb8bd6072b05baebc32af72b25236309d514574` |
+| `RedNaviFB` kext binary | `1dbaf384398b057bcef3e2b3721dadf3bbf068dcb8f1856a69180c1e4448ef51` |
+| `RedNaviAccel2` kext binary | `0a20ba55a5ae879db78c85626c6204dfc32cb1f97ad91e48f7bd158c68465c2d` |
+| Signed production `RedNaviMTLDriver` binary (`build/final-candidate`) | `17aece722931147c7c7e97f902909dde4008a2f3bdd2df41911e06de09624eac` |
+| Signed offscreen `RedNaviMTLDriver` binary (`build/final-candidate`) | `228d42170414b0622b6a24028400a6a00c36bc5158bf8758b27ad87e5825ee95` |
+| Bundled canonical RADV (`libvulkan_radeon.dylib`) | `b85a9d8e1ec0df3483379ce837e34ec639f9befa08c22c00cd4ffd89256aad69` |
+| Bundled descriptor-bearing AIR translator (`librn_air2spirv.dylib`) | `e37d4c54ca2dcb948d1e82ca6a144af21ed57b98a99ff4cef8ba9f8b229526b0` |
+| SwiftShader ICD used for E2 (`libvk_swiftshader.dylib`) | `a6d3ca3ca5578248f0b1740ee3c12a43df5a2b301dff06a8e637d8c06be4b263` |
+
+### Ledger reconciliation and remaining live-boot (E4) gates
+
+Across all 60 baseline debt-ledger entries, 27 are now `fixed` (including all verified retain invariants and resolved policy/cache/handoff/build/boot defects), 31 are `partial` (implemented and verified through E1–E3 with explicit remaining candidate-boot or desktop gates), and 2 (`ADA-046`, `ADA-047`) remain open `retain` entries at E0. On the running boot, live SMU metrics reported edge 46 °C, hotspot 49 °C, board power 28 W, socket power 20 W, `curr_gfxclk_mhz=1200`, `smu_timed_out=0`, and `smu_errors=0`, while `navi33-smu-gov` still reported `busy_pct=100` (`tier=2`, `target_mhz=900`).
+
+Remaining gates strictly require booting and qualifying the installed candidate kexts and Metal bundle on the RX 7600 (E4): live `RN_CAP_DISPLAY_ROLE_ENFORCED` scanout lease authority and retirement of legacy fallbacks `PI-010`/`PI-011`, candidate `clientClose` DMA drain/quarantine and tainted-VMID verification under fault/reset, candidate `RedNaviFB` attribute transitions and `RedNaviAccel2` ready-gated codec properties, sustained 60 Hz desktop and sandboxed WindowServer cold-cache runs, CoreSimulator screenshot comparison for `ADA-003`, idle GFX-activity telemetry calibration, and repeated cold-boot rollback validation.

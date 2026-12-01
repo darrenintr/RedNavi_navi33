@@ -17,7 +17,7 @@
       "tests": [
         "metalhost.air-cache"
       ],
-      "evidence": "E1; metalhost.air-cache exercises compiler identity and cache replacement",
+      "evidence": "E1/E3; metalhost.air-cache exercises compiler identity, readonly/cache-only/no-cache, untrusted cache refusal, and RX 7600 cold-to-readonly cache passed",
       "match_expected": true,
       "removal_criterion": "Replace process identity with the typed cache/admission policy required by ADA-20."
     },

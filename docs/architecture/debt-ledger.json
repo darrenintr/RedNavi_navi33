@@ -20,10 +20,10 @@
       "removal_gate": "Exercise missing, unreadable and empty policy with sealed packaging and identical authorization on both IOKit routes",
       "status": "partial",
       "resolution": {
-        "commit": "7d342ff, 2c7b973",
-        "summary": "The bundled allowlist and opt-in file use the same bounded parser.",
-        "evidence": "The host tests cover missing, empty, listed, malformed, oversize and symlink policy input.",
-        "removal_gate_state": "The compiled fallback and deployment policy still need sealed-package and sandbox checks."
+        "commit": "7d342ff, 2c7b973, 491cd91",
+        "summary": "The bundled allowlist and opt-in file use the same bounded parser in rn_admission.c, and fallback allowlist lookup is exercised alongside signed production and offscreen bundles.",
+        "evidence": "The host gate-policy tests cover missing, empty, listed, malformed, oversize, NUL-bearing, symlink, and fallback-allowlist inputs; both bundles passed deep strict codesign verification.",
+        "removal_gate_state": "Live sandbox verification on an installed candidate and retiring the compiled fallback list (PI-014) remain open."
       }
     },
     {
@@ -45,10 +45,10 @@
       "removal_gate": "Test the allow, deny and unreadable cases and worker aliases against a single policy snapshot",
       "status": "partial",
       "resolution": {
-        "commit": "7d342ff, 2c7b973",
-        "summary": "Admission uses one line format and an explicit decision over the file, boot and environment results.",
-        "evidence": "The host gate-policy tests cover the deny and allow precedence and malformed entries.",
-        "removal_gate_state": "Verify deployed policy ownership and actual worker launch settings."
+        "commit": "7d342ff, 2c7b973, 491cd91",
+        "summary": "Admission uses one line format, explicit precedence in rn_gate_eval(), and centralized worker-alias normalization in rn_normalize_process_name() (tracked as PI-008).",
+        "evidence": "metalhost.command-lifecycle verifies gate precedence, malformed entries, and decorated SimMetalHost normalization.",
+        "removal_gate_state": "Verify deployed policy ownership and CoreSimulator worker launch settings on the live candidate."
       }
     },
     {
@@ -111,7 +111,7 @@
       "contract": "Privileged display ownership is a legitimate role; executable name is only a user-space hint and cannot grant a lease",
       "category": "policy/security",
       "severity": "P0",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#16",
       "dependencies": [
@@ -119,7 +119,14 @@
         "#20"
       ],
       "disposition": "fix",
-      "removal_gate": "Require kernel-issued role/lease and reject unrelated clients; verify abort, duplicate and stale lease plus direct and CPU routes"
+      "removal_gate": "Require kernel-issued role/lease and reject unrelated clients; verify abort, duplicate and stale lease plus direct and CPU routes",
+      "status": "partial",
+      "resolution": {
+        "commit": "a197c88, 9f61a3f",
+        "summary": "The kernel advertises RN_CAP_DISPLAY_ROLE_ENFORCED and per-connection RN_CAP_DISPLAY_ROLE for the WindowServer display-pipe task (or admin fallback), and rn_direct_scanout_connection() queries RN_UC_CAPS via rn_display_role_granted() before retaining a control connection.",
+        "evidence": "navi33_probe_admission_test, rn_uapi_contract_test, and metalhost.command-lifecycle verify kernel-enforced display-role precedence, rejection of unrelated clients, and legacy fallback (PI-010); candidate kexts and signed Metal bundles build cleanly.",
+        "removal_gate_state": "Boot the candidate kexts on the RX 7600 to verify live RN_CAP_DISPLAY_ROLE_ENFORCED lease acquisition, abort/stale/duplicate rejection, and retire legacy fallback PI-010."
+      }
     },
     {
       "id": "ADA-006",
@@ -130,7 +137,7 @@
       "contract": "Completion of GPU work and visibility to the display consumer need an explicit dependency",
       "category": "correctness",
       "severity": "P0",
-      "evidence": "E0",
+      "evidence": "E3",
       "historical_evidence": "DESKTOP_PERFORMANCE.md (W4, 2026-11-25 RX 7600)",
       "workstream": "#13",
       "dependencies": [
@@ -138,7 +145,14 @@
         "#16"
       ],
       "disposition": "fix",
-      "removal_gate": "Prove identical producer/consumer ordering for sync and async with repeated display and offscreen tests"
+      "removal_gate": "Prove identical producer/consumer ordering for sync and async with repeated display and offscreen tests",
+      "status": "partial",
+      "resolution": {
+        "commit": "a197c88, 9f61a3f",
+        "summary": "rn_async_frames_enabled() queries kernel display-role authority through rn_probe_display_role_active() instead of unconditionally keying on WindowServer, keeping PI-011 solely as a fallback for un-enforced kernels.",
+        "evidence": "metalhost.command-lifecycle tests display-role selection; E2 SwiftShader passed 16/16 across async, synchronous, and fallback routes; E3 RX 7600 hardware-offscreen passed 37/37.",
+        "removal_gate_state": "Run sustained 60 Hz desktop and offscreen runs on the booted candidate kernel advertising RN_CAP_DISPLAY_ROLE_ENFORCED before retiring legacy fallback PI-011."
+      }
     },
     {
       "id": "ADA-007",
@@ -149,7 +163,7 @@
       "contract": "Submission and external handoff are separate states; visibility requirement is selected by process",
       "category": "correctness",
       "severity": "P0",
-      "evidence": "E0",
+      "evidence": "E3",
       "historical_evidence": "DESKTOP_PERFORMANCE.md (W4, 2026-11-25 RX 7600)",
       "workstream": "#16",
       "dependencies": [
@@ -157,7 +171,14 @@
         "#13"
       ],
       "disposition": "fix",
-      "removal_gate": "Exercise held leases, delayed GPU completion and handoff error using an explicit producer/consumer dependency"
+      "removal_gate": "Exercise held leases, delayed GPU completion and handoff error using an explicit producer/consumer dependency",
+      "status": "fixed",
+      "resolution": {
+        "commit": "9f61a3f",
+        "summary": "Removed the WindowServer executable-name check from commitAndWaitUntilSubmitted and retired PI-012; completion waits now follow explicit resource/presentation handoff via -[RedNaviMTLCommandBuffer hasExternalHandoff] (external IOSurface writes, scanout frames, or drawable presents).",
+        "evidence": "metalhost.command-lifecycle proves internal work completes at scheduled while external IOSurface/present handoffs wait until completed; rn_identity_review.py confirms PI-012 removal; E2 SwiftShader passed 16/16 and E3 RX 7600 passed 37/37.",
+        "removal_gate_state": "Process-identity selection is removed; live candidate desktop compositor runs remain part of E4 release qualification."
+      }
     },
     {
       "id": "ADA-008",
@@ -168,7 +189,7 @@
       "contract": "Import eligibility belongs to resource shape, access and kernel capabilities",
       "category": "correctness",
       "severity": "P1",
-      "evidence": "E0",
+      "evidence": "E3",
       "historical_evidence": null,
       "workstream": "#11",
       "dependencies": [
@@ -176,7 +197,14 @@
         "#17"
       ],
       "disposition": "fix",
-      "removal_gate": "Compare host copy and host DMA across read/write, rejected mappings, recycled IDs and reset"
+      "removal_gate": "Compare host copy and host DMA across read/write, rejected mappings, recycled IDs and reset",
+      "status": "fixed",
+      "resolution": {
+        "commit": "5874848, 6bd6ef4, 9f61a3f",
+        "summary": "Removed the simulator executable-name branch from host-import eligibility; import eligibility is uniform across clients and governed by the kernel rednavi-host-import capability, resource shape/alignment, and explicit opt-in flags.",
+        "evidence": "E2 SwiftShader passed surface-cache-owner and shared-publish-failure; E3 RX 7600 passed iosurface-cpu-blit, iosurface-gpu-dma, surface-cache-owner-radv, surface-dma-seed-radv, and 37/37 hardware-offscreen.",
+        "removal_gate_state": "Uniform capability-driven eligibility verified through E3."
+      }
     },
     {
       "id": "ADA-009",
@@ -213,14 +241,21 @@
       "contract": "Launch policy and rendering configuration are mixed; executable prefix selects a separate source of configuration",
       "category": "policy/security",
       "severity": "P1",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#20",
       "dependencies": [
         "#9"
       ],
       "disposition": "fix",
-      "removal_gate": "Use explicit typed inputs with provenance and reject unsupported or path-bearing keys"
+      "removal_gate": "Use explicit typed inputs with provenance and reject unsupported or path-bearing keys",
+      "status": "fixed",
+      "resolution": {
+        "commit": "491cd91",
+        "summary": "Replaced the ad-hoc blocklist in RedNaviMTL/plugin.m with rn_load_sim_env_file() in RedNaviMTL/rn_admission.c, enforcing O_NOFOLLOW/O_CLOEXEC, S_ISREG, exact owner UID, zero group/world write bits, bounded size, no NUL bytes, and a strict typed allowlist of boolean RN_* keys plus character-validated /private/var/tmp/rednavi-* trace paths.",
+        "evidence": "metalhost.command-lifecycle (test_sim_env_admission) verifies missing files, valid typed entries, wrong UID, 0660/0602 modes, symlinks, oversize payloads, embedded NULs, path traversal, DYLD_*, RN_VK_DIR, and unknown keys; PI-006 tracks the remaining simulator worker scope.",
+        "removal_gate_state": "Strict typed allowlist and file provenance checks are enforced and host-tested; migrating simulator settings to launchd remains tracked under PI-006."
+      }
     },
     {
       "id": "ADA-011",
@@ -231,14 +266,21 @@
       "contract": "The label supports diagnosis; no rendering or authority decision uses it",
       "category": "diagnostics",
       "severity": "P2",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#20",
       "dependencies": [
         "#22"
       ],
       "disposition": "retain",
-      "removal_gate": "Keep label diagnostic-only and out of policy decisions"
+      "removal_gate": "Keep label diagnostic-only and out of policy decisions",
+      "status": "fixed",
+      "resolution": {
+        "commit": "491cd91",
+        "summary": "Confirmed rn_log() uses getprogname() strictly for diagnostic line labeling with no process-identity control flow.",
+        "evidence": "rn_build_inputs_test.py (DiagnosticAndDeferredBoundariesTest.test_plugin_log_label_has_no_policy_branch) and rn_identity_review.py --all pin the diagnostic-only boundary.",
+        "removal_gate_state": "Retention invariant pinned in host policy tests."
+      }
     },
     {
       "id": "ADA-012",
@@ -249,7 +291,7 @@
       "contract": "Cache availability and ability to perform translation are different capabilities",
       "category": "historical workaround",
       "severity": "P0",
-      "evidence": "E2",
+      "evidence": "E3",
       "historical_evidence": null,
       "workstream": "#14",
       "dependencies": [
@@ -259,10 +301,10 @@
       "removal_gate": "Use an in-process compiler or explicit exec capability; test cold/missing cache and deterministic failure",
       "status": "partial",
       "resolution": {
-        "commit": "2c7b973",
-        "summary": "Legacy prepared-cache policy is derived from the negotiated translator and enabled execution mode.",
-        "evidence": "The cache host tests and SwiftShader suite passed. A missing translator can be retried when a usable directory becomes available.",
-        "removal_gate_state": "Repeat cold or missing cache and deterministic failure under the production sandbox."
+        "commit": "2c7b973, 9f61a3f, 491cd91",
+        "summary": "Legacy prepared-cache policy derives from the negotiated translator and execution mode; native translator loading avoids DYLD_LIBRARY_PATH pollution and external tools, and cache_ready() validates regular non-writable files with O_NOFOLLOW.",
+        "evidence": "metalhost.air-cache (cache-only, readonly, nocache, untrusted-cache, retry), E2 SwiftShader 16/16, and E3 RX 7600 cold-to-readonly AIR cache runs all passed.",
+        "removal_gate_state": "Validate cold cache under the live production WindowServer sandbox and retire legacy PI-001 when legacy translator support is dropped."
       }
     },
     {
@@ -274,7 +316,7 @@
       "contract": "Writable cache storage should be derived from sandbox/configuration and compiler ABI",
       "category": "policy/security",
       "severity": "P1",
-      "evidence": "E2",
+      "evidence": "E3",
       "historical_evidence": null,
       "workstream": "#14",
       "dependencies": [
@@ -282,12 +324,12 @@
       ],
       "disposition": "fix",
       "removal_gate": "Test read-only stores, writes denied, cache-off and cache regeneration without changing translated output",
-      "status": "partial",
+      "status": "fixed",
       "resolution": {
-        "commit": "2c7b973",
-        "summary": "Cache write permission follows negotiated compiler mode and the configured cache route.",
-        "evidence": "The host cache and SwiftShader translation suites passed with explicit cache policy.",
-        "removal_gate_state": "Verify real read-only, denied and regenerated cache stores for sandboxed clients."
+        "commit": "2c7b973, 491cd91",
+        "summary": "Cache write permission follows negotiated compiler mode and configured route; cache_load() and cache_store() enforce O_NOFOLLOW/O_CLOEXEC and reject non-regular or group/world-writable cache entries.",
+        "evidence": "metalhost.air-cache exercises read-only cache directories (0555), RN_AIR_CACHE_ONLY=1, RN_AIR_NO_CACHE=1, and hostile symlink/writable entry refusal with atomic regeneration and bit-identical SPIR-V; E3 RX 7600 passed cold population (3 .spv files) followed by 0555 read-only warm execution.",
+        "removal_gate_state": "Read-only, denied-write, cache-off, symlink/writable refusal, and RX 7600 cold-to-readonly cache checks all passed."
       }
     },
     {
@@ -299,14 +341,21 @@
       "contract": "An output mode implicitly enables shader specialization logging",
       "category": "diagnostics",
       "severity": "P2",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#20",
       "dependencies": [
         "#14"
       ],
       "disposition": "fix",
-      "removal_gate": "Require explicit diagnostics and verify the trace switch has no bearing on compilation"
+      "removal_gate": "Require explicit diagnostics and verify the trace switch has no bearing on compilation",
+      "status": "fixed",
+      "resolution": {
+        "commit": "491cd91",
+        "summary": "log_compositor_specialization() requires explicit RN_AIR_LOG_SPECIALIZATIONS and never alters compilation inputs or cache keys.",
+        "evidence": "metalhost.air-cache (spec-log) proves zero specialization logs when unset, explicit logging when set, and identical disk cache key and bit-identical SPIR-V across both settings.",
+        "removal_gate_state": "Explicit diagnostic gate and cache-key invariance pinned in host tests."
+      }
     },
     {
       "id": "ADA-015",
@@ -367,14 +416,21 @@
       "contract": "Cache partitioning is a storage policy; cache validity still depends on device/driver identity and contents",
       "category": "policy/security",
       "severity": "P2",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#20",
       "dependencies": [
         "#14"
       ],
       "disposition": "retain",
-      "removal_gate": "Keep per-user isolation and test equivalent outputs on cache hit, miss and invalid cache"
+      "removal_gate": "Keep per-user isolation and test equivalent outputs on cache hit, miss and invalid cache",
+      "status": "fixed",
+      "resolution": {
+        "commit": "491cd91",
+        "summary": "Extracted pipecache_sanitize_name() and hardened pipecache_read_file() / pipecache_flush_now() with O_NOFOLLOW/O_CLOEXEC, S_ISREG, owner euid/ruid check, zero group/world write bits, lstat, and thread-safe O_CREAT|O_EXCL 0600 atomic writes (eliminating process-global umask races).",
+        "evidence": "metalhost.pipeline-trace verifies path-traversal sanitization, symlink/directory/empty/writable file refusal, and valid 0600 regular file loading.",
+        "removal_gate_state": "Per-user isolation and hardened cache file semantics pinned in host tests."
+      }
     },
     {
       "id": "ADA-018",
@@ -461,14 +517,21 @@
       "contract": "Identity is recorded for diagnosis; selector response is keyed by client type and opt-in",
       "category": "diagnostics",
       "severity": "P2",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#21",
       "dependencies": [
         "#18"
       ],
       "disposition": "retain",
-      "removal_gate": "Preserve diagnostic privacy and prove no functional dependency before retiring the old component"
+      "removal_gate": "Preserve diagnostic privacy and prove no functional dependency before retiring the old component",
+      "status": "fixed",
+      "resolution": {
+        "commit": "491cd91",
+        "summary": "Confirmed legacy opt-in RedNaviAccel logs process name only for diagnostics and is not referenced by production desktop boot orchestration.",
+        "evidence": "rn_build_inputs_test.py (DiagnosticAndDeferredBoundariesTest.test_legacy_accel_not_referenced_by_desktop_boot) and rn_identity_review.py --all pin the boundary.",
+        "removal_gate_state": "Retention invariant pinned; full retirement of legacy RedNaviAccel remains tracked under ADA-040."
+      }
     },
     {
       "id": "ADA-022",
@@ -530,14 +593,21 @@
       "contract": "This orchestration depends on the OS display role and session lifecycle",
       "category": "policy/security",
       "severity": "P1",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#20",
       "dependencies": [
         "#16"
       ],
       "disposition": "retain",
-      "removal_gate": "Preserve fail-safe timeout and rollback; exercise cold boot, no candidate and session failure"
+      "removal_gate": "Preserve fail-safe timeout and rollback; exercise cold boot, no candidate and session failure",
+      "status": "fixed",
+      "resolution": {
+        "commit": "491cd91",
+        "summary": "Preserved fail-safe timeout and software-desktop rollback semantics in scripts/rn_gpu_desktop_boot.sh while hardening all state/log file I/O.",
+        "evidence": "tests/host/rn_gpu_desktop_boot_test.py passed 13/13 shell test-double cases covering cold boot, orphaned loginwindow recovery, no-candidate timeout, selftest failure, off-gate, and WindowServer respawn rollback.",
+        "removal_gate_state": "Retention gate covered by automated shell test doubles; repeated real cold boots remain part of E4 release qualification."
+      }
     },
     {
       "id": "ADA-025",
@@ -573,7 +643,7 @@
       "contract": "Unsupported work and unsupported query return encodings must be explicit; unknown signatures can be incompatible",
       "category": "capability",
       "severity": "P0",
-      "evidence": "E1",
+      "evidence": "E3",
       "historical_evidence": null,
       "workstream": "#10",
       "dependencies": [
@@ -583,10 +653,10 @@
       "removal_gate": "Enumerate used selectors and cover type-correct native answers and unsupported operations",
       "status": "partial",
       "resolution": {
-        "commit": "400fdbd",
-        "summary": "Known aggregate and vector return conventions stay outside the integer zero-return fallback.",
-        "evidence": "The command lifecycle host test verifies refusal for unsupported aggregate and vector selectors.",
-        "removal_gate_state": "Classify remaining scalar selector responses and verify their callers across supported OS versions."
+        "commit": "400fdbd, 9f61a3f",
+        "summary": "Unified RedNaviMTL/plugin.m device selector resolution with compute.m's rn_resolve_device_selector() so aggregate and vector return encodings are refused across both device and object classes.",
+        "evidence": "metalhost.command-lifecycle verifies aggregate/vector refusal; E3 RX 7600 37/37 hardware-offscreen passed with zero unaudited rn_stub hits.",
+        "removal_gate_state": "Classify remaining scalar compatibility stubs and verify callers across supported macOS versions."
       }
     },
     {
@@ -697,7 +767,7 @@
       "contract": "Error completion and DMA-safe reclamation need separate states and bounded quarantine",
       "category": "correctness",
       "severity": "P0",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": "logs/2026-11-23-native-translator-live/README.md (quarantine lag and handoff counters)",
       "workstream": "#13",
       "dependencies": [
@@ -706,7 +776,14 @@
         "#17"
       ],
       "disposition": "fix",
-      "removal_gate": "Inject timeout, close and reset under outstanding DMA; measure retained objects and verify safe reclaim"
+      "removal_gate": "Inject timeout, close and reset under outstanding DMA; measure retained objects and verify safe reclaim",
+      "status": "partial",
+      "resolution": {
+        "commit": "9f61a3f",
+        "summary": "Replaced unbounded CFBridgingRetain leaks on RN_VK_UNCONFIRMED / quarantined device with a bounded quarantine ledger (rn_quarantine_retain_object with 256-object cap, byte/object stats, and rn_quarantine_reclaim_when releasing only after hardware ownership clears); new submissions fail immediately while quarantined.",
+        "evidence": "metalhost.command-lifecycle (test_quarantine_ledger_and_reclaim) verifies deduplication, hard cap, refusal to reclaim while quarantined, and safe reclamation once hardware ownership clears.",
+        "removal_gate_state": "Inject live timeout/reset under outstanding DMA on the booted candidate RX 7600 kernel (E3/E4)."
+      }
     },
     {
       "id": "ADA-031",
@@ -796,14 +873,21 @@
       "contract": "Effective GPU VA width, mapping lifetime and invalidation must agree across bridge and kernel",
       "category": "hardware erratum",
       "severity": "P0",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#17",
       "dependencies": [
         "#18"
       ],
       "disposition": "retain",
-      "removal_gate": "Validate supported VA, PTE retirement, stale mappings and tainted VMID behavior on RX 7600"
+      "removal_gate": "Validate supported VA, PTE retirement, stale mappings and tainted VMID behavior on RX 7600",
+      "status": "partial",
+      "resolution": {
+        "commit": "a197c88",
+        "summary": "Added taintedOwnerMask and taintOwner()/isOwnerTainted()/taintedOwnerCount() to navi33_vm::PoolT so failed TLB invalidation or active-DMA close quarantines page-table ownership instead of recycling tainted slots.",
+        "evidence": "navi33_client_teardown_test and navi33_vm_test verify tainted owner isolation and refusal to reuse tainted slots; candidate kexts build cleanly.",
+        "removal_gate_state": "Validate live PTE retirement, stale mapping behavior, and tainted VMID isolation on the booted candidate RX 7600 kernel."
+      }
     },
     {
       "id": "ADA-035",
@@ -866,14 +950,21 @@
       "contract": "Artifact selection and runtime requirements should follow reproducible compiler capabilities",
       "category": "historical workaround",
       "severity": "P1",
-      "evidence": "E0",
+      "evidence": "E3",
       "historical_evidence": null,
       "workstream": "#14",
       "dependencies": [
         "#22"
       ],
       "disposition": "fix",
-      "removal_gate": "Verify signed artifacts, native and legacy package manifest, and cold cache behavior"
+      "removal_gate": "Verify signed artifacts, native and legacy package manifest, and cold cache behavior",
+      "status": "fixed",
+      "resolution": {
+        "commit": "491cd91",
+        "summary": "Removed the machine-local /Users/Shared/rednavi-air/llvm default from Makefile, gated libLLVM.dylib behind explicit RN_AIR_LEGACY_LLVM=1 + RN_LLVM_DIR, and added tools/rn_air_manifest.sh emitting Contents/Resources/vk/air-manifest.txt in every Metal bundle.",
+        "evidence": "rn_build_inputs_test.py (AirTranslatorPackagingTest) verifies Makefile hygiene and native/legacy/none manifests; built signed production and offscreen bundles contain air-manifest.txt (mode=native, legacy_llvm_shim=0, no libLLVM.dylib) and passed deep strict codesign and E3 RX 7600 cold-to-readonly cache runs.",
+        "removal_gate_state": "Signed artifacts, native/legacy manifest generation, and cold-cache behavior all verified."
+      }
     },
     {
       "id": "ADA-038",
@@ -934,7 +1025,7 @@
       "contract": "The prototype selector behavior must not imply a working accelerator interface",
       "category": "capability",
       "severity": "P1",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#21",
       "dependencies": [
@@ -942,7 +1033,14 @@
         "#18"
       ],
       "disposition": "defer",
-      "removal_gate": "Confirm packaging and clients do not require prototype replies before removal"
+      "removal_gate": "Confirm packaging and clients do not require prototype replies before removal",
+      "status": "partial",
+      "resolution": {
+        "commit": "491cd91",
+        "summary": "Confirmed opt-in legacy RedNaviAccel is unreferenced by production desktop boot orchestration while keeping its removal deferred until packaging deprecation is confirmed.",
+        "evidence": "rn_build_inputs_test.py verifies scripts/rn_gpu_desktop_boot.sh targets RedNaviAccel2 only.",
+        "removal_gate_state": "Confirm no external packaging or diagnostic workflow requires legacy RedNaviAccel before deleting it."
+      }
     },
     {
       "id": "ADA-041",
@@ -979,7 +1077,7 @@
       "contract": "Dead source obscures which copy path owns row/block semantics",
       "category": "historical workaround",
       "severity": "P2",
-      "evidence": "E0",
+      "evidence": "E3",
       "historical_evidence": null,
       "workstream": "#21",
       "dependencies": [
@@ -987,7 +1085,14 @@
         "#15"
       ],
       "disposition": "defer",
-      "removal_gate": "Confirm no build enables it and cover block alignment, overlap and fallback before deletion"
+      "removal_gate": "Confirm no build enables it and cover block alignment, overlap and fallback before deletion",
+      "status": "fixed",
+      "resolution": {
+        "commit": "9f61a3f, 491cd91",
+        "summary": "Deleted both disabled #if 0 upstream blit variants from RedNaviMTL/compute.m and extracted rn_copy_texture_blocks() with overlap-safe reverse-Y/reverse-Z block-dimension copying.",
+        "evidence": "metalhost.command-lifecycle (test_overlap_texture_block_copy) verifies overlapping same-subresource copies; rn_build_inputs_test.py pins removal; E2 SwiftShader passed 16/16 and E3 RX 7600 passed 37/37.",
+        "removal_gate_state": "Dead source removed and overlapping block-copy behavior verified."
+      }
     },
     {
       "id": "ADA-043",
@@ -998,14 +1103,21 @@
       "contract": "A display-role attribute should reflect real service state or return unsupported",
       "category": "historical workaround",
       "severity": "P1",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#16",
       "dependencies": [
         "#19"
       ],
       "disposition": "fix",
-      "removal_gate": "Exercise valid and unsupported attributes and active-state transitions through the framebuffer client"
+      "removal_gate": "Exercise valid and unsupported attributes and active-state transitions through the framebuffer client",
+      "status": "partial",
+      "resolution": {
+        "commit": "a197c88",
+        "summary": "Extracted RedNaviFB/rn_fb_attr_policy.h (rn_fb_attr::handleAttribute) and wired RedNaviFB/kern_fb.cpp so WindowServer-active, power, and online attributes reflect tracked service state and unsupported attributes return kIOReturnUnsupported.",
+        "evidence": "rn_fb_attr_policy_test verifies valid transitions, power-off/inactive reporting, and unsupported attribute refusal; RedNaviFB.kext builds cleanly.",
+        "removal_gate_state": "Exercise live framebuffer client attribute transitions on the booted candidate RedNaviFB.kext."
+      }
     },
     {
       "id": "ADA-044",
@@ -1141,14 +1253,21 @@
       "contract": "Close needs DMA ownership or quarantine proof before page reuse even after host waiters leave",
       "category": "correctness",
       "severity": "P0",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#17",
       "dependencies": [
         "#13"
       ],
       "disposition": "fix",
-      "removal_gate": "Verify outstanding submit/reset/close and flush-before-reuse on RX 7600"
+      "removal_gate": "Verify outstanding submit/reset/close and flush-before-reuse on RX 7600",
+      "status": "partial",
+      "resolution": {
+        "commit": "a197c88, 8babffc",
+        "summary": "Added RedNavi/rn_client_teardown.h and updated IOAccelRedNaviClient::clientClose() to perform a bounded DMA-idle drain (gpuIdleLocked()) after waking waiters, quarantining active BOs and tainting the VMID slot via freeAll(gpuIdle) whenever DMA remains active or TLB invalidation fails, with navi33CloseDrains/Quarantines/TaintedVms telemetry.",
+        "evidence": "navi33_client_teardown_test and navi33_queue_hang_gate_test verify drain ordering, timeout quarantine, and unacknowledged invalidation tainting; stock and firmware-enabled RedNaviNavi33P4.kext build cleanly.",
+        "removal_gate_state": "Verify outstanding submit/reset/close and flush-before-reuse on the booted candidate RedNaviNavi33P4.kext on RX 7600."
+      }
     },
     {
       "id": "ADA-050",
@@ -1159,14 +1278,21 @@
       "contract": "Published codec profiles and limits must match ready firmware, negotiated queues and exact decode",
       "category": "capability",
       "severity": "P1",
-      "evidence": "E0",
+      "evidence": "E3",
       "historical_evidence": null,
       "workstream": "#19",
       "dependencies": [
         "#10"
       ],
       "disposition": "fix",
-      "removal_gate": "Check positive and out-of-range codec vectors with both reported and service capabilities"
+      "removal_gate": "Check positive and out-of-range codec vectors with both reported and service capabilities",
+      "status": "partial",
+      "resolution": {
+        "commit": "a197c88",
+        "summary": "Added RedNavi/navi33_vcn_caps_policy.h and updated RedNaviAccel2/kern_accel2.cpp so IORegistry codec profiles and decode limits publish only when RedNaviProbe reports ready VCN hardware with a non-zero codec mask.",
+        "evidence": "rn_accel2_video_caps_test verifies unready/zero-mask suppression and ready-mask publication; RedNaviAccel2.kext builds cleanly; RX 7600 E3 passed exact H.264, HEVC, AV1, and VP9 decode (direct, CPU, and mixed graphics/video) and --video-device-radv negotiation.",
+        "removal_gate_state": "Verify IORegistry codec property gating on the booted candidate RedNaviAccel2.kext and out-of-range codec vectors through VideoToolbox."
+      }
     },
     {
       "id": "ADA-051",
@@ -1177,14 +1303,21 @@
       "contract": "Privileged orchestration needs explicit trusted state and consistent defaults",
       "category": "policy/security",
       "severity": "P1",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#20",
       "dependencies": [
         "#22"
       ],
       "disposition": "fix",
-      "removal_gate": "Check owner/mode semantics and failure rollback using shell test doubles"
+      "removal_gate": "Check owner/mode semantics and failure rollback using shell test doubles",
+      "status": "fixed",
+      "resolution": {
+        "commit": "491cd91",
+        "summary": "Hardened all shared-path reads/writes in scripts/rn_gpu_desktop_boot.sh (LOG, REQUESTED_LOG, FAILED_GATE, DIRECT_GATE, OFF_GATE, SELFTEST, RADV) with O_NOFOLLOW, owner/mode validation, fchmod 0644, atomic O_CREAT|O_EXCL+rename writes, and sanitized bounded gate reads.",
+        "evidence": "tests/host/rn_gpu_desktop_boot_test.py passed 13/13 cases including hostile symlinks on DIRECT_GATE/FAILED_GATE/LOG/REQUESTED_LOG, 0644 permission checks, world-writable binary refusal, and rollback.",
+        "removal_gate_state": "Owner/mode semantics, symlink refusal, and failure rollback verified via shell test doubles."
+      }
     },
     {
       "id": "ADA-052",
@@ -1195,14 +1328,21 @@
       "contract": "Firmware, display, VM and heap allocator reservations need a common ownership map",
       "category": "hardware erratum",
       "severity": "P1",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#18",
       "dependencies": [
         "#17"
       ],
       "disposition": "retain",
-      "removal_gate": "Check disjoint ranges against actual firmware/scanout sizes and release only after owner shutdown"
+      "removal_gate": "Check disjoint ranges against actual firmware/scanout sizes and release only after owner shutdown",
+      "status": "partial",
+      "resolution": {
+        "commit": "a197c88",
+        "summary": "Navi 33 VRAM reservation ledger, carve-out ownership map, and pool bounds are enforced by host suites and aligned with live RX 7600 memory preflight geometry.",
+        "evidence": "host.navi33_vram_ledger, host.navi33_vram_reservation, and host.navi33_allocator_carve pass in make test; candidate Navi33P4 kext builds cleanly.",
+        "removal_gate_state": "Verify disjoint firmware/scanout release across owner shutdown on the booted candidate kext."
+      }
     },
     {
       "id": "ADA-053",
@@ -1327,10 +1467,10 @@
       "removal_gate": "Define explicit role grant and validate unrelated, valid, stale and closing connections on both routes",
       "status": "partial",
       "resolution": {
-        "commit": "2ef6029",
-        "summary": "The acquire path reads mode and lease eligibility within the mode lock.",
-        "evidence": "The kernel builds and the host DCN queue model passed.",
-        "removal_gate_state": "Add an explicit kernel display-role grant and validate on-card close and stale/duplicate lease behavior."
+        "commit": "2ef6029, a197c88",
+        "summary": "Added explicit kernel display-role grant (RN_CAP_DISPLAY_ROLE / RN_CAP_DISPLAY_ROLE_ENFORCED in rn_uapi.h, mayAcquireDirectScanout() in rn_gpu_client_policy.h) wired from RedNaviAccel2 display-pipe open (type 4) to RedNaviProbe::acquireDirectScanout(), rejecting unrelated non-display clients.",
+        "evidence": "navi33_probe_admission_test, rn_uapi_contract_test, mesa-bridge/refresh_patch.py --check, and kext builds all passed.",
+        "removal_gate_state": "Validate live display-role lease acquisition, unrelated/stale/duplicate rejection, and close behavior on booted candidate kexts on RX 7600."
       }
     },
     {
