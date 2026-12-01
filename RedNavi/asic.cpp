@@ -51,6 +51,7 @@ static bool sameVersion(const uint8_t *table, uint32_t len, uint16_t hw_id, cons
 }
 
 const struct rn_asic *rn_asic_lookup(const uint8_t *table, uint32_t len, uint16_t pci_device, const struct rn_asic_board **board, uint32_t vram_mb) {
+    if (board) *board = nullptr;
     for (const struct rn_asic *profile : kRNAsics) {
         const struct rn_asic &a = *profile;
         if (!sameVersion(table, len, RN_HWID_GC, a.gc) || !sameVersion(table, len, RN_HWID_DMU, a.dcn) ||
@@ -59,7 +60,8 @@ const struct rn_asic *rn_asic_lookup(const uint8_t *table, uint32_t len, uint16_
             continue;
         for (const struct rn_asic_board *bd = a.boards; bd->pci_device; bd++) {
             if (bd->pci_device != pci_device) continue;
-            if (vram_mb && (vram_mb + 64 < bd->vram_mb || vram_mb > bd->vram_mb + 64)) continue;
+            const uint32_t difference = vram_mb > bd->vram_mb ? vram_mb - bd->vram_mb : bd->vram_mb - vram_mb;
+            if (vram_mb && difference > 64) continue;
             if (board) *board = bd;
             return &a;
         }

@@ -11818,16 +11818,14 @@ bool RedNaviProbe::start(IOService *provider) {
     // port; firmware, GPU VM and queue takeover are NOT implemented yet.
     // The discovery VRAM-index window below modifies MM_INDEX registers;
     // it must not be misrepresented as a side-effect-free read.
-    if (pci->configRead16(kIOPCIConfigVendorID) == 0x1002 &&
-        pci->configRead16(kIOPCIConfigDeviceID) == 0x7480) {
-        dumpDiscovery();
-        // The ASIC table (RedNavi/asic.cpp) knows this card: its row publishes the "asic" property and selects the
-        // GC register offsets of GC 11.0.2 (gc_regs.h).
-        asic = disc ? rn_asic_lookup(static_cast<const uint8_t *>(disc->getBytesNoCopy()), disc->getLength(),
-                                     pci->configRead16(kIOPCIConfigDeviceID), &board, vramMbytes) : nullptr;
-        if (!asic) board = nullptr;
-        if (asic) rn_gc_select(asic->gc);
-        publishAsic();
+    dumpDiscovery();
+    // Select the profile once for every probe. ASIC-specific bring-up applies
+    // its own discovery and hardware admission immediately below.
+    asic = rn_asic_lookup(disc ? static_cast<const uint8_t *>(disc->getBytesNoCopy()) : nullptr,
+                         disc ? disc->getLength() : 0, deviceId, &board, vramMbytes);
+    if (asic) rn_gc_select(asic->gc);
+    publishAsic();
+    if (pci->configRead16(kIOPCIConfigVendorID) == 0x1002 && deviceId == 0x7480) {
         const rn_navi33::RuntimeReport check =
             rn_navi33::inspectRuntimeDiscovery(0x1002, 0x7480,
                 disc ? static_cast<const uint8_t *>(disc->getBytesNoCopy()) : nullptr,
@@ -19725,25 +19723,11 @@ bool RedNaviProbe::start(IOService *provider) {
     }
     // Other non-Navi32 devices retain the legacy diagnostic behaviour.
     // Navi33 has already taken its own validation path above.
-    if (pci->configRead16(kIOPCIConfigDeviceID) != 0x747E) {
-        IOLog("RedNavi: device 0x%04x is not a Navi 32: discovery diagnostic only\n",
-              pci->configRead16(kIOPCIConfigDeviceID));
-        dumpDiscovery();
-        asic = disc ? rn_asic_lookup(static_cast<const uint8_t *>(disc->getBytesNoCopy()), disc->getLength(),
-                                     pci->configRead16(kIOPCIConfigDeviceID), &board, vramMbytes) : nullptr;
-        if (!asic) board = nullptr;
-        if (asic) rn_gc_select(asic->gc);
-        publishAsic();
+    if (deviceId != 0x747E) {
+        IOLog("RedNavi: device 0x%04x is not a Navi 32: discovery diagnostic only\n", deviceId);
         registerService();
         return true;
     }
-    dumpDiscovery();
-    // The card is looked up once in the ASIC table (RedNavi/asic.cpp) by the versions in its IP discovery table and its PCI device ID.
-    asic = disc ? rn_asic_lookup(static_cast<const uint8_t *>(disc->getBytesNoCopy()), disc->getLength(),
-                                 pci->configRead16(kIOPCIConfigDeviceID), &board, vramMbytes) : nullptr;
-    if (!asic) board = nullptr;
-    if (asic) rn_gc_select(asic->gc);                 // the GC register offsets of this ASIC's GC version (gc_regs.h)
-    publishAsic();
     if (!asic) {
         IOLog("RedNavi: device 0x%04x with %u MB of VRAM is not in the ASIC table, read-only: IP discovery and VBIOS only\n",
               pci->configRead16(kIOPCIConfigDeviceID), vramMbytes);

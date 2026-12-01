@@ -83,6 +83,7 @@ static void testLookup() {
     for (uint32_t i = 0; bd && bd->replay && i < bd->replay_count; i++) CHECK(!strstr(bd->replay[i].name, "DIG4") && !strstr(bd->replay[i].name, "DP4_") && bd->replay[i].group <= 9);
     CHECK(!rn_asic_lookup(t.data(), len, 0x747E, nullptr, 8176));        // a size that is no board of the ID
     CHECK(!rn_asic_lookup(t.data(), len, 0x747E, nullptr, 24560));
+    CHECK(!rn_asic_lookup(t.data(), len, 0x747E, &bd, UINT32_MAX) && !bd);
     CHECK(rn_asic_lookup(t.data(), len, 0x747E, nullptr, 16384) && rn_asic_lookup(t.data(), len, 0x747E, nullptr, 12288));
     // The data behind the row: the DRM_AMDGPU_INFO answers start with the device ID, and the board has its display registers.
     CHECK(a && a->drm_info && a->drm_info->dev_info_size == 448 && a->drm_info->dev_info[0] == 0x7e && a->drm_info->dev_info[1] == 0x74);
