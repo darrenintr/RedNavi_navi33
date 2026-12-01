@@ -546,9 +546,7 @@ uint32_t rn_vt_codec_mask_from_vk_ops(uint32_t video_codec_ops) {
 }
 
 static BOOL rn_vt_bridge_disabled(void) {
-    const char *prog = getprogname();
-    if (prog && strcmp(prog, "WindowServer") == 0) return YES;
-    return getenv("RN_VIDEO_DISABLE") != NULL || getenv("RN_VT_BRIDGE_DISABLE") != NULL;
+    return !rn_vk_video_client_allowed() || getenv("RN_VT_BRIDGE_DISABLE") != NULL;
 }
 
 static int rn_vt_attach_vk(rn_vk *vk) {

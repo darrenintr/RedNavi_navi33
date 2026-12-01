@@ -55,6 +55,11 @@ int main(int argc, char **argv) {
         assert(rn_air_native_multisample(argv[2]));
         translate(argv[3], 0, plain, 1, 0);
         puts("AIR cache uses the loaded compiler's identity");
+    } else if (!strcmp(argv[1], "retry") && argc == 4) {
+        assert(!rn_air_available(argv[2]));
+        assert(rn_air_available(argv[3]));
+        translate(argv[3], 0, plain, 1, 0);
+        puts("AIR availability recovered after a failed translator load");
     } else if (!strcmp(argv[1], "reject-layout")) {
         const unsigned char input = 0;
         rn_air_kernel_info info = {0};

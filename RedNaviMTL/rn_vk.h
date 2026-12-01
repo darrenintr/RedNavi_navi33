@@ -40,7 +40,7 @@ typedef struct {
     int supports_simd_group;
     int supports_simd_reduction;
     int supports_simd_shuffle;
-    uint32_t video_codec_ops;
+    uint32_t video_codec_ops;       // physical capability independent of client policy
     uint32_t max_image_1d, max_image_2d, max_image_3d, max_image_cube, max_image_layers;
     uint32_t max_color_attachments, max_vertex_attributes;
     uint32_t max_compute_group_size[3], max_compute_invocations, max_compute_shared_memory;
@@ -49,6 +49,8 @@ typedef struct {
 // Lightweight physical-device capability query: creates a VkInstance and queries
 // physical-device properties/features only, without calling vkCreateDevice.
 int rn_vk_probe(const char *dir, rn_vk_probe_info *out, char *err, size_t errlen);
+// Video client policy shared by Vulkan device creation and the VT service.
+int rn_vk_video_client_allowed(void);
 int rn_vk_probe_supports_sample_count(const rn_vk_probe_info *info, uint32_t samples);
 // Framebuffer fetch ordered inside one draw (VK_EXT_rasterization_order_attachment_access colour access, with RN_MTL_FRAMEBUFFER_FETCH set): probe and open device.
 int rn_vk_probe_supports_ordered_fetch(const rn_vk_probe_info *info);

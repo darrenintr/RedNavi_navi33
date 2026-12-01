@@ -3455,6 +3455,29 @@ static int hazard_graph_main(const char *dir) {
     }
 }
 
+static int video_device_main(const char *dir) {
+    if (!offscreen_test_radv_dir(dir)) return 2;
+    rn_vk_probe_info probe;
+    char error[256] = "";
+    if (rn_vk_probe(dir, &probe, error, sizeof(error)) || !probe.video_codec_ops) {
+        fprintf(stderr, "video-device: no physical decode capability (%s)\n", error);
+        return 1;
+    }
+    rn_vk *vk = rn_vk_open(dir, error, sizeof(error));
+    if (!vk) {
+        fprintf(stderr, "video-device: device open failed (%s)\n", error);
+        return 1;
+    }
+    rn_vk_video_device_info service;
+    const BOOL created = rn_vk_get_video_device_info(vk, &service) != 0;
+    const BOOL permitted = rn_vk_video_client_allowed() != 0;
+    const BOOL ok = created == permitted && (!created || service.video_codec_ops == probe.video_codec_ops);
+    printf("video-device: physical=0x%x permitted=%d ready=%d negotiated=0x%x\n",
+        probe.video_codec_ops, permitted, created, created ? service.video_codec_ops : 0);
+    rn_vk_close(vk);
+    return ok ? 0 : 1;
+}
+
 static int surface_cache_owner_main(const char *dir, BOOL hardware) {
     @autoreleasepool {
         if (!(hardware ? offscreen_test_radv_dir(dir) : rn_test_swiftshader_dir(dir))) return 2;
@@ -3675,6 +3698,7 @@ int main(int argc, char **argv, char **envp) {
         fprintf(stderr, "usage: %s %s DIR\n", argv[0], argv[1]);
         return 2;
     }
+    if (argc == 3 && !strcmp(argv[1], "--video-device-radv")) return video_device_main(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--surface-dma-seed-radv")) return surface_dma_seed_main(argv[2]);
     if (argc >= 2 && !strcmp(argv[1], "--shared-publish-failure")) {
         if (argc == 3) return shared_publish_failure_main(argv[2]);

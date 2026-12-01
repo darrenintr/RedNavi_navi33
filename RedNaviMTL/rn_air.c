@@ -61,6 +61,7 @@ static pthread_mutex_t g_load_mu = PTHREAD_MUTEX_INITIALIZER;   // serializes lo
 static free_fn g_free;
 static char g_ll_dir[1200];
 static int g_native_translator;
+static int g_legacy_prepared_only;
 static int g_native_abi_version;
 static uint64_t g_translator_stamp;                     // immutable after load; zero means no disk cache
 
@@ -83,7 +84,7 @@ static int cache_only_process(void) {
 static int allow_disk_write(void) {
     pthread_once(&g_env_once, capture_caller_env);
     if (getenv("RN_AIR_NO_CACHE") || g_caller_cache_only) return 0;
-    return g_native_translator || strcmp(getprogname(), "WindowServer") != 0;
+    return !g_legacy_prepared_only;
 }
 
 // The directory the translator is loaded from: the one RN_AIR_TRANSLATOR_DIR names, or the one the plug-in keeps its libraries in. Another build of the translator can be put in
@@ -237,7 +238,8 @@ static int load_translator(const char *dir, char *err, size_t errlen) {
     // Set translator options before publishing the entry points to other
     // threads. Every translation uses ordinary stage-local descriptors.
     setenv("NVMTL_NO_BINDLESS_ALL", "1", 1);
-    if (cache_only && !g_native_translator) {
+    g_legacy_prepared_only = cache_only && !g_native_translator;
+    if (g_legacy_prepared_only) {
         const char *wdir = NULL, *rdir = NULL;
         resolve_cache_dirs(&wdir, &rdir);
         const char *cdir = rdir ? rdir : wdir;
@@ -288,8 +290,7 @@ static int load(const char *dir, char *err, size_t errlen) {
 // reads a zero where the caller meant something else.
 static void log_compositor_specialization(const char *entry, const rn_air_const *consts, unsigned count) {
     if (!count) return;
-    if (!getenv("RN_AIR_LOG_SPECIALIZATIONS") &&
-        (strcmp(getprogname(), "WindowServer") || access("/Users/Shared/rednavi-dcn-direct", F_OK) != 0)) return;
+    if (!getenv("RN_AIR_LOG_SPECIALIZATIONS")) return;
     char values[4096];
     size_t used = 0;
     for (unsigned i = 0; i < count; i++) {
@@ -351,7 +352,7 @@ static int ensure_private_cache_dir(const char *path) {
 static void resolve_cache_dirs(const char **out_write, const char **out_read) {
     static char write_dir[1024];
     static char read_dir[1024];
-    static int state;                              // 0 not tried, 1 usable, -1 not
+    static int state;
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&mu);
     if (!state) {
@@ -697,11 +698,10 @@ int rn_air_ordered_fetch_active(void) {
 // Whether the translator is there. The library is loaded once and kept: a device that cannot turn a shader into SPIR-V is of no use to a client that draws, and such a client
 // gets a black screen instead of the software path, so the plug-in asks this before it hands out a device.
 int rn_air_available(const char *dir) {
-    static int state;                              // 0 not tried, 1 usable, -1 not
+    static int ready;
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&mu);
-    if (!state) {
-        state = -1;
+    if (!ready) {
         if (!dir) dir = rn_vk_dir();
         char err[200] = "";
         if (load(dir, err, sizeof(err)) == 0) {
@@ -709,8 +709,8 @@ int rn_air_available(const char *dir) {
             // prepared .ll text, even inside WindowServer's or Chrome's sandbox.
             if (g_native_translator) {
                 rn_log("native AIR translator ready (in-process bitcode, pair-linked)");
-                state = 1;
-            } else if (tools_ok(dir)) state = 1;
+                ready = 1;
+            } else if (tools_ok(dir)) ready = 1;
             else {
                 // The tools cannot be run in this process (the sandbox of the window server allows process-exec only for loginwindow and LockScreen). The translator then cannot have
                 // a verdict on the modules it makes, and refusing them would refuse every shader of the compositor: the validator is turned off and the Vulkan driver that runs the
@@ -718,13 +718,14 @@ int rn_air_available(const char *dir) {
                 setenv("METAL2VULKAN_NO_VALIDATE", "1", 0);
                 if (cache_ready()) {
                     rn_log("64-slot AIR translator ready with prepared text cache");
-                    state = 1;
+                    ready = 1;
                 } else rn_log("64-slot AIR translator needs the prepared text cache");
             }
         } else rn_log("AIR translator unavailable: %s", err);
     }
+    const int available = ready;
     pthread_mutex_unlock(&mu);
-    return state == 1;
+    return available;
 }
 
 int rn_air_translate_stage(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
@@ -813,7 +814,7 @@ static int translate_stage_tg(const char *dir, int stage, const void *bitcode, s
             return 0;
         }
     }
-    if (!g_native_translator && cache_only_process() && !prepared_text_matches(entry, bitcode, bytes)) {
+    if (g_legacy_prepared_only && !prepared_text_matches(entry, bitcode, bytes)) {
         snprintf(err, errlen, "no prepared AIR text for %s and its bitcode", entry);
         if (flight) pthread_mutex_unlock(flight);
         return 1;

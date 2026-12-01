@@ -38,6 +38,7 @@
 #include <time.h>
 #include "rn_vk.h"
 #include "rn_caps.h"
+#include "rn_admission.h"
 #include "rn_vt_bridge.h"
 #include "rn_hang.h"
 #include "rn_surface_rows.h"
@@ -53,15 +54,6 @@ extern int rn_diag;                      // diagnostics on (plugin.m): /Users/Sh
 // Which processes get the plug-in's queues, textures and the rest. Until now only the ones started with RN_METAL_COMPUTE in their environment, so WindowServer kept its software
 // compositor. The environment variable still works (except when rednavi_mtl_gate=0 or rednavi-off forces off); the files /Users/Shared/rednavi-on and
 // /Users/Shared/rednavi-off, the bundle allowlist, and rednavi_mtl_gate (via sysctl kern.bootargs or RedNaviAccel2's RedNaviMetalGate IORegistry property) decide once per process.
-typedef enum {
-    RN_SHARED_ON_MISSING = 0,
-    RN_SHARED_ON_DENIED,
-    RN_SHARED_ON_EMPTY,
-    RN_SHARED_ON_LISTED,
-    RN_SHARED_ON_UNLISTED,
-    RN_SHARED_ON_INVALID,
-} rn_shared_on_state;
-
 static const char *rn_bundle_allowlist_path(void) {
     static char path[1024];
     static dispatch_once_t once;
@@ -82,53 +74,6 @@ static const char *rn_bundle_allowlist_path(void) {
         strlcpy(path, "/Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/allowlist.txt", sizeof(path));
     });
     return path;
-}
-
-// Both admission files use the same bounded line format.
-static rn_shared_on_state rn_read_shared_on_state(const char *path, const char *name) {
-    if (!path || !*path) return RN_SHARED_ON_MISSING;
-    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) {
-        if (errno == ENOENT || errno == ENOTDIR) return RN_SHARED_ON_MISSING;
-        if (errno == EACCES || errno == EPERM) return RN_SHARED_ON_DENIED;
-        return RN_SHARED_ON_INVALID;
-    }
-    enum { maxBytes = 32 * 1024 };
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > maxBytes) {
-        close(fd);
-        return RN_SHARED_ON_INVALID;
-    }
-    FILE *f = fdopen(fd, "r");
-    if (!f) {
-        close(fd);
-        return RN_SHARED_ON_INVALID;
-    }
-    char line[128];
-    size_t length = 0, bytes = 0;
-    BOOL listed = NO, any = NO, valid = YES;
-    for (;;) {
-        const int c = fgetc(f);
-        if (c == 0 || (c != EOF && ++bytes > maxBytes)) { valid = NO; break; }
-        if (c != EOF && c != '\n') {
-            if (length == sizeof(line) - 1) { valid = NO; break; }
-            line[length++] = (char)c;
-            continue;
-        }
-        if (length && line[length - 1] == '\r') length--;
-        line[length] = 0;
-        if (strchr(line, '\r')) { valid = NO; break; }
-        if (length && line[0] != '#') {
-            any = YES;
-            if (name && !strcmp(line, name)) listed = YES;
-        }
-        length = 0;
-        if (c == EOF) { valid = !ferror(f); break; }
-    }
-    fclose(f);
-    if (!valid) return RN_SHARED_ON_INVALID;
-    if (listed) return RN_SHARED_ON_LISTED;
-    return any ? RN_SHARED_ON_UNLISTED : RN_SHARED_ON_EMPTY;
 }
 
 static BOOL rn_gate_allowlist_lookup(const char *name, const char *bundlePath) {
@@ -174,25 +119,6 @@ static BOOL rn_gate_default_allowlist(const char *name) {
     return rn_gate_allowlist_lookup(name, rn_bundle_allowlist_path());
 }
 
-static int rn_parse_boot_arg_gate(const char *bootargs) {
-    if (!bootargs) return -1;
-    static const char kPrefix[] = "rednavi_mtl_gate=";
-    const size_t plen = sizeof(kPrefix) - 1;
-    int found = -1;
-    for (const char *p = bootargs; *p;) {
-        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-        if (!*p) break;
-        const char *tok = p;
-        while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
-        const size_t tlen = (size_t)(p - tok);
-        if (tlen == plen + 1 && strncmp(tok, kPrefix, plen) == 0) {
-            const char v = tok[plen];
-            if (v >= '0' && v <= '2') found = v - '0';
-        }
-    }
-    return found;
-}
-
 static int rn_ioreg_metal_gate(void) {
     CFMutableDictionaryRef match = IOServiceMatching("RedNaviAccel2");
     if (!match) return -1;
@@ -209,16 +135,6 @@ static int rn_ioreg_metal_gate(void) {
     }
     IOObjectRelease(svc);
     return gate;
-}
-
-static BOOL rn_gate_eval(BOOL offFilePresent, BOOL envCompute, int bootGate, BOOL inAllowlist, rn_shared_on_state sharedOn) {
-    if (offFilePresent) return NO;
-    if (bootGate == 0) return NO;
-    if (bootGate == 2) return YES;
-    if (envCompute) return YES;
-    if (bootGate == 1) return inAllowlist || sharedOn == RN_SHARED_ON_LISTED;
-    if (inAllowlist) return YES;
-    return sharedOn == RN_SHARED_ON_EMPTY || sharedOn == RN_SHARED_ON_LISTED;
 }
 
 static BOOL rn_gate(void) {

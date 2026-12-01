@@ -22,59 +22,6 @@
       "removal_criterion": "Replace process identity with the typed cache/admission policy required by ADA-20."
     },
     {
-      "id": "PI-002",
-      "path": "RedNaviMTL/rn_air.c",
-      "pattern": "return g_native_translator \\|\\| strcmp\\(getprogname\\(\\), \\\"WindowServer\\\"\\) != 0",
-      "processes": [
-        "WindowServer"
-      ],
-      "decision": "temporary-exception",
-      "classification": "cache-policy",
-      "correctness_impact": false,
-      "owner": "ADA-20 configuration owner",
-      "rationale": "The native in-process translator may write cache entries outside WindowServer; WindowServer remains conservative until cache provenance is centralized.",
-      "tests": [
-        "metalhost.air-cache"
-      ],
-      "evidence": "E1; metalhost.air-cache covers cache identity, not this admission distinction",
-      "match_expected": true,
-      "removal_criterion": "Replace with explicit cache-write capability and sandbox-aware provenance."
-    },
-    {
-      "id": "PI-003",
-      "path": "RedNaviMTL/rn_air.c",
-      "pattern": "strcmp\\(getprogname\\(\\), \\\"WindowServer\\\"\\).*rednavi-dcn-direct",
-      "processes": [
-        "WindowServer"
-      ],
-      "decision": "temporary-exception",
-      "classification": "diagnostics",
-      "correctness_impact": false,
-      "owner": "ADA-20 configuration owner",
-      "rationale": "Direct-mode compositor specialization logging is implicitly enabled for WindowServer only as a historical diagnostic shortcut.",
-      "tests": [],
-      "evidence": "E0; no dedicated regression test is recorded for this diagnostic gate",
-      "match_expected": true,
-      "removal_criterion": "Require an explicit diagnostics switch and prove the switch has no compilation-semantics effect."
-    },
-    {
-      "id": "PI-004",
-      "path": "RedNaviMTL/rn_vt_bridge.m",
-      "pattern": "strcmp\\(prog, \\\"WindowServer\\\"\\) == 0",
-      "processes": [
-        "WindowServer"
-      ],
-      "decision": "temporary-exception",
-      "classification": "video-capability",
-      "correctness_impact": true,
-      "owner": "ADA-19 video owner",
-      "rationale": "The VideoToolbox bridge is disabled in WindowServer so compositor isolation is preserved while video lifetime and admission remain unaudited.",
-      "tests": [],
-      "evidence": "E0; the exclusion is documented but has no dedicated host regression yet",
-      "match_expected": true,
-      "removal_criterion": "Select video capability by resource, client authorization and lifecycle capability rather than executable name."
-    },
-    {
       "id": "PI-005",
       "path": "RedNaviMTL/rn_vk.c",
       "pattern": "const int isWS = prog && strcmp\\(prog, \\\"WindowServer\\\"\\) == 0",
@@ -85,7 +32,7 @@
       "classification": "video-capability",
       "correctness_impact": true,
       "owner": "ADA-19 video owner",
-      "rationale": "The video probe and device-open paths keep video decode queues out of WindowServer while cross-process video ownership is incomplete.",
+      "rationale": "The shared Vulkan and VideoToolbox admission policy keeps decode queues out of WindowServer while cross-process video ownership is incomplete.",
       "tests": [],
       "evidence": "E0; no dedicated probe regression covers the WindowServer exclusion",
       "match_expected": true,
