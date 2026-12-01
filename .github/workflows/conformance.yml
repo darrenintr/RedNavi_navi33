@@ -73,7 +73,7 @@ jobs:
           path: build/toolchain/vulkan-headers
           persist-credentials: false
       - name: Metal host lane (macOS, E1)
-        run: python3 tools/rn_catalogue.py run --lane metal-host --case metalhost.pipeline-trace --case metalhost.descriptor-pool --case metalhost.descriptor-array --case metalhost.command-lifecycle --case metalhost.hang --case metalhost.air-spirv-validator --out build/conformance
+        run: python3 tools/rn_catalogue.py run --lane metal-host --case metalhost.pipeline-trace --case metalhost.descriptor-pool --case metalhost.descriptor-array --case metalhost.command-lifecycle --case metalhost.hang --case metalhost.air-spirv-validator --case metalhost.air-cache --out build/conformance
       - uses: actions/upload-artifact@v5
         if: always()
         with:

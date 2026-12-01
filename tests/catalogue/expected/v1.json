@@ -395,6 +395,9 @@
     "metalhost.air-spirv-validator": {
       "status": "pass"
     },
+    "metalhost.air-cache": {
+      "status": "pass"
+    },
     "swvk.visibility": {
       "status": "pass"
     },

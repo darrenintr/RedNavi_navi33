@@ -2204,6 +2204,23 @@
       "notes": "the validator accepts valid and rejects malformed SPIR-V"
     },
     {
+      "id": "metalhost.air-cache",
+      "area": "air",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "metal-host",
+      "run": {
+        "shell": "make test-air-cache"
+      },
+      "timeout_seconds": 600,
+      "expected": "pass",
+      "classification_basis": "curated",
+      "notes": "loaded compiler UUID, compute sidecars and prewarmed cache isolation"
+    },
+    {
       "id": "swvk.visibility",
       "area": "memory",
       "kinds": [

@@ -62,9 +62,9 @@ static free_fn g_free;
 static char g_ll_dir[1200];
 static int g_native_translator;
 static int g_native_abi_version;
+static uint64_t g_translator_stamp;                     // immutable after load; zero means no disk cache
 
 static int tools_ok(const char *dir);
-static const char *cache_dir(void);
 static void resolve_cache_dirs(const char **out_write, const char **out_read);
 
 static int g_caller_cache_only;
@@ -95,6 +95,24 @@ static const char *air_dir(const char *dir) {
     return dir ? dir : rn_vk_dir();
 }
 
+static const uint8_t *translator_uuid(void *translate) {
+    Dl_info image;
+    if (!dladdr(translate, &image) || !image.dli_fbase) return NULL;
+    const struct mach_header_64 *header = image.dli_fbase;
+    if (header->magic != MH_MAGIC_64) return NULL;
+    const unsigned char *commands = (const unsigned char *)(header + 1);
+    size_t remaining = header->sizeofcmds;
+    for (uint32_t i = 0; i < header->ncmds && remaining >= sizeof(struct load_command); i++) {
+        const struct load_command *lc = (const struct load_command *)commands;
+        if (lc->cmdsize < sizeof(*lc) || lc->cmdsize > remaining) break;
+        if (lc->cmd == LC_UUID && lc->cmdsize == sizeof(struct uuid_command))
+            return ((const struct uuid_command *)lc)->uuid;
+        commands += lc->cmdsize;
+        remaining -= lc->cmdsize;
+    }
+    return NULL;
+}
+
 // The native translator (rn-air2spirv on metal2vulkan 0.2.0) exports rn_air_abi_version and reads the AIR bitcode
 // itself, so it is recognised by that symbol whatever its Mach-O UUID is. The older upstream build has a 64-slot
 // result but exports the same symbols as older builds and no version symbol; its UUID survives code signing, so an
@@ -116,20 +134,9 @@ static int translator_matches_abi(void *lib, void *translate) {
         {0xe0, 0x68, 0xf0, 0xce, 0x3e, 0x5e, 0x36, 0x93, 0xa6, 0x59, 0x07, 0x97, 0xbc, 0x1a, 0x64, 0xef},
         {0xec, 0xd8, 0x22, 0xda, 0x40, 0x2c, 0x3c, 0x8c, 0x9a, 0x51, 0x35, 0x6f, 0x49, 0x74, 0x68, 0xea},
     };
-    Dl_info image;
-    if (!dladdr(translate, &image)) return 0;
-    const struct mach_header_64 *header = image.dli_fbase;
-    if (header->magic != MH_MAGIC_64) return 0;
-    const unsigned char *command = (const unsigned char *)(header + 1);
-    for (uint32_t i = 0; i < header->ncmds; i++) {
-        const struct load_command *lc = (const struct load_command *)command;
-        if (lc->cmd == LC_UUID && lc->cmdsize == sizeof(struct uuid_command)) {
-            for (size_t u = 0; u < sizeof(uuids) / sizeof(uuids[0]); u++)
-                if (memcmp(((const struct uuid_command *)lc)->uuid, uuids[u], sizeof(uuids[u])) == 0) return 1;
-            return 0;
-        }
-        command += lc->cmdsize;
-    }
+    const uint8_t *uuid = translator_uuid(translate);
+    if (uuid) for (size_t u = 0; u < sizeof(uuids) / sizeof(uuids[0]); u++)
+        if (memcmp(uuid, uuids[u], sizeof(uuids[u])) == 0) return 1;
     return 0;
 }
 
@@ -218,6 +225,14 @@ static int load_translator(const char *dir, char *err, size_t errlen) {
     g_set_vk_device = (set_vk_device_fn)dlsym(lib, "rn_air_set_vk_device");
     g_set_vk_features = (set_vk_features_fn)dlsym(lib, "rn_air_set_vk_device_features_v1");
     publish_vk_device();
+    // Use the loaded Mach-O slice. A later request can name another path
+    // without replacing the live translator.
+    const uint8_t *uuid = translator_uuid(translate);
+    if (uuid) {
+        static const uint32_t tag = 0x55554944u; // "UUID"
+        g_translator_stamp = rn_air_hash(rn_air_hash(RN_AIR_HASH_SEED, &tag, sizeof(tag)), uuid, 16);
+        if (!g_translator_stamp) g_translator_stamp = 1;
+    }
     g_free = release;
     g_translate = (translate_stage_fn)translate;
     return 0;
@@ -343,12 +358,6 @@ static void resolve_cache_dirs(const char **out_write, const char **out_read) {
     if (out_read) *out_read = r;
 }
 
-static const char *cache_dir(void) {
-    const char *w = NULL, *r = NULL;
-    resolve_cache_dirs(&w, &r);
-    return w ? w : r;
-}
-
 // The libraries the compositor of the window server asks for. Their functions must be in the cache of texts, or the window server gets no device at all: a device whose every
 // pipeline fails draws nothing, and the compositor of the window server asserts and dies when a pipeline is nil.
 static const char *const RN_AIR_NEEDED[] = {
@@ -396,49 +405,6 @@ static int prepared_text_matches(const char *entry, const void *bitcode, size_t 
            n.st_dev == o.st_dev && n.st_ino == o.st_ino;
 }
 
-static uint64_t lib_stamp;
-static pthread_mutex_t g_stamp_mu = PTHREAD_MUTEX_INITIALIZER;
-
-// The stamp of the translator library: prefer its Mach-O LC_UUID so ad-hoc codesigning or copying
-// the same build into the bundle does not invalidate the entire SPIR-V disk cache. Fall back to
-// hashing the file bytes if no LC_UUID load command is present.
-static uint64_t translator_stamp(const char *dir) {
-    char path[1100];
-    snprintf(path, sizeof(path), "%s/librn_air2spirv.dylib", air_dir(dir));
-    FILE *f = fopen(path, "rb");
-    if (!f) return 1;
-    struct mach_header_64 hdr;
-    if (fread(&hdr, 1, sizeof(hdr), f) == sizeof(hdr) && hdr.magic == MH_MAGIC_64 &&
-        hdr.sizeofcmds > 0 && hdr.sizeofcmds <= (1u << 20)) {
-        unsigned char *cmds = malloc(hdr.sizeofcmds);
-        if (cmds && fread(cmds, 1, hdr.sizeofcmds, f) == hdr.sizeofcmds) {
-            size_t off = 0;
-            for (uint32_t i = 0; i < hdr.ncmds && off + sizeof(struct load_command) <= hdr.sizeofcmds; i++) {
-                const struct load_command *lc = (const struct load_command *)(cmds + off);
-                if (lc->cmdsize < sizeof(struct load_command) || lc->cmdsize > hdr.sizeofcmds - off) break;
-                if (lc->cmd == LC_UUID && lc->cmdsize == sizeof(struct uuid_command)) {
-                    const struct uuid_command *uc = (const struct uuid_command *)lc;
-                    static const uint32_t tag = 0x55554944u; // "UUID"
-                    uint64_t h = rn_air_hash(RN_AIR_HASH_SEED, &tag, sizeof(tag));
-                    h = rn_air_hash(h, uc->uuid, sizeof(uc->uuid));
-                    free(cmds);
-                    fclose(f);
-                    return h ? h : 1;
-                }
-                off += lc->cmdsize;
-            }
-        }
-        free(cmds);
-    }
-    fseek(f, 0, SEEK_SET);
-    uint64_t h = RN_AIR_HASH_SEED;
-    uint8_t buf[65536];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) h = rn_air_hash(h, buf, n);
-    fclose(f);
-    return h ? h : 1;
-}
-
 // The accepted device features are in the key only when there are some: the keys of a translator without them are the old keys.
 uint64_t rn_air_mix_features(uint64_t h, uint32_t accepted) {
     if (accepted & RN_AIR_VK_ORDERED_COLOR) {
@@ -448,13 +414,11 @@ uint64_t rn_air_mix_features(uint64_t h, uint32_t accepted) {
     return h;
 }
 
-static uint64_t cache_key(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs, const rn_air_render_state *rs) {
-    pthread_mutex_lock(&g_stamp_mu);
-    if (!lib_stamp) lib_stamp = translator_stamp(dir);
-    const uint64_t stamp = lib_stamp;
-    pthread_mutex_unlock(&g_stamp_mu);
-    uint64_t h = RN_AIR_HASH_SEED;
-    h = rn_air_hash(h, &stamp, sizeof(stamp));
+static uint64_t cache_key(int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs, const rn_air_render_state *rs) {
+    // Entries under the old schema may carry the identity of a different compiler.
+    const uint32_t key_version = 2;
+    uint64_t h = rn_air_hash(RN_AIR_HASH_SEED, &key_version, sizeof(key_version));
+    h = rn_air_hash(h, &g_translator_stamp, sizeof(g_translator_stamp));
     const uint64_t heap = RN_AIR_NO_BINDLESS_ALL;    // the mode of the translator is in the key: the modules of the two modes are not the same modules
     h = rn_air_hash(h, &heap, sizeof(heap));
     h = rn_air_mix_features(h, atomic_load(&g_features_accepted));
@@ -788,11 +752,14 @@ static int translate_stage_tg(const char *dir, int stage, const void *bitcode, s
     // a specialization that is used, and the ones the cache was filled with are the ones that matter.
     log_compositor_specialization(entry, consts, nconsts);
     const char *wdir = NULL, *rdir = NULL;
-    resolve_cache_dirs(&wdir, &rdir);
+    if (g_translator_stamp) resolve_cache_dirs(&wdir, &rdir);
     const int use_memory_cache = !getenv("RN_AIR_NO_CACHE") && !getenv("RN_AIR_NO_MEMORY_CACHE");
     uint64_t key = 0;
     if (use_memory_cache || wdir || rdir) {
-        key = cache_key(dir, stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, rs);
+        key = cache_key(stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, rs);
+        // Only the resource entry point can certify that no sidecar is
+        // needed. Plain stage results must never satisfy a resource request.
+        if (blob && g_translate_compute_resources) key = rn_air_hash(key, "CR01", 4);
         if (use_memory_cache && memory_cache_load(key, info, spirv, spirv_bytes)) return 0;
         if ((wdir && cache_load(wdir, key, info, spirv, spirv_bytes)) ||
             (rdir && cache_load(rdir, key, info, spirv, spirv_bytes))) {
@@ -874,7 +841,7 @@ static int translate_stage_tg(const char *dir, int stage, const void *bitcode, s
     }
     if (rc) resources_clear(blob);
     // A module that needs a constant blob or mip chains is not cached: the cache holds SPIR-V and the bindings only.
-    if (!rc && (!blob || (!blob->data && !blob->mip_count))) {
+    if (!rc && (!blob || (!blob->data && !blob->size && !blob->mip_count))) {
         if (use_memory_cache) memory_cache_store(key, info, *spirv, *spirv_bytes);
         if (wdir && (offline_staging || allow_disk_write())) cache_store(wdir, key, info, *spirv, *spirv_bytes);
     }
@@ -904,7 +871,11 @@ int rn_air_translate_stage_rp(const char *dir, int stage, const void *bitcode, s
 }
 
 int rn_air_stage_for_prewarm(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
-    return translate_stage_tg(dir, stage, bitcode, bytes, entry, consts, nconsts, NULL, 0, NULL, info, spirv, spirv_bytes, err, errlen, 1, NULL);
+    rn_air_compute_resources resources = {0};
+    int rc = translate_stage_tg(dir, stage, bitcode, bytes, entry, consts, nconsts, NULL, 0, NULL,
+        info, spirv, spirv_bytes, err, errlen, 1, stage == RN_AIR_KERNEL ? &resources : NULL);
+    resources_clear(&resources);
+    return rc;
 }
 
 int rn_air_translate(const char *dir, const void *bitcode, size_t bytes, const char *entry, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
@@ -960,12 +931,12 @@ int rn_air_native_multisample(const char *dir) {
     return g_native_translator && g_native_abi_version >= 3;
 }
 
-static uint64_t render_pair_key(const char *dir,
+static uint64_t render_pair_key(
     const void *vs_bc, size_t vs_len, const char *vs_entry, const rn_air_const *vs_c, unsigned vs_nc,
     const void *fs_bc, size_t fs_len, const char *fs_entry, const rn_air_const *fs_c, unsigned fs_nc,
     const rn_air_render_state *rs) {
-    uint64_t vh = cache_key(dir, RN_AIR_VERTEX, vs_bc, vs_len, vs_entry, vs_c, vs_nc, NULL, 0, NULL);
-    uint64_t fh = cache_key(dir, RN_AIR_FRAGMENT, fs_bc, fs_len, fs_entry, fs_c, fs_nc, NULL, 0, rs);
+    uint64_t vh = cache_key(RN_AIR_VERTEX, vs_bc, vs_len, vs_entry, vs_c, vs_nc, NULL, 0, NULL);
+    uint64_t fh = cache_key(RN_AIR_FRAGMENT, fs_bc, fs_len, fs_entry, fs_c, fs_nc, NULL, 0, rs);
     static const uint32_t tag = 0x50414952u; // "PAIR"
     uint64_t h = rn_air_hash(RN_AIR_HASH_SEED, &tag, sizeof(tag));
     h = rn_air_hash(h, &vh, sizeof(vh));
@@ -988,11 +959,11 @@ int rn_air_translate_render_pair(const char *dir,
     log_compositor_specialization(vs_entry, vs_consts, vs_nconsts);
     log_compositor_specialization(fs_entry, fs_consts, fs_nconsts);
     const char *wdir = NULL, *rdir = NULL;
-    resolve_cache_dirs(&wdir, &rdir);
+    if (g_translator_stamp) resolve_cache_dirs(&wdir, &rdir);
     const int use_memory_cache = !getenv("RN_AIR_NO_CACHE") && !getenv("RN_AIR_NO_MEMORY_CACHE");
     uint64_t kbase = 0, vk = 0, fk = 0;
     if (use_memory_cache || wdir || rdir) {
-        kbase = render_pair_key(dir, vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
+        kbase = render_pair_key(vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
                                 fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts, rs);
         vk = kbase ^ 1ull;
         fk = kbase ^ 2ull;
