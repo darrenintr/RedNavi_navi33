@@ -69,5 +69,56 @@ class CacheBudgetIdentityTest(unittest.TestCase):
                 "%s must not read the executable identity" % fn)
 
 
+class PortableBackendTest(unittest.TestCase):
+    """ADA-059: rn_vk.c is compiled by the Linux sanitizer harnesses, so every
+    macOS-only include must sit behind an Apple preprocessor guard."""
+
+    MACOS_ONLY = ("mach/", "dispatch/", "os/", "IOKit", "IOSurface", "TargetConditionals", "CoreFoundation")
+
+    def test_macos_includes_are_guarded(self):
+        src = read("RedNaviMTL/rn_vk.c")
+        depth = []  # stack of (kind, is_apple_guard)
+        for lineno, line in enumerate(src.splitlines(), 1):
+            stripped = line.strip()
+            if re.match(r"#\s*if", stripped):
+                apple = bool(re.search(r"defined\s*\(\s*__APPLE__\s*\)|^#\s*ifdef\s+__APPLE__\b", stripped))
+                depth.append(apple)
+                continue
+            if re.match(r"#\s*endif", stripped):
+                if depth:
+                    depth.pop()
+                continue
+            if re.match(r"#\s*else", stripped):
+                if depth:
+                    depth[-1] = not depth[-1] if depth[-1] else False
+                continue
+            m = re.match(r'#\s*include\s*[<"]([^>"]+)[>"]', stripped)
+            if m and any(m.group(1).startswith(t) or t in m.group(1) for t in self.MACOS_ONLY):
+                self.assertTrue(any(depth),
+                    "rn_vk.c:%d includes macOS-only <%s> outside an __APPLE__ guard" % (lineno, m.group(1)))
+
+    def test_no_unconditional_mach_time_include(self):
+        src = read("RedNaviMTL/rn_vk.c")
+        self.assertNotRegex(src, r"(?m)^#include <mach/mach_time.h>\s*$",
+            "the audit finding itself: mach_time.h must never again be unconditional")
+
+
+class SanitizerJobTest(unittest.TestCase):
+    """ADA-059 removal gate: the pipeline and descriptor-pool sanitizer harnesses
+    must run on a clean Linux runner in CI."""
+
+    def test_linux_sanitizer_job_exists(self):
+        wf = read(".github/workflows/navi33-m6-integration.yml")
+        self.assertIn("runs-on: ubuntu-latest", wf)
+        self.assertIn("fsanitize=address,undefined", wf)
+        self.assertIn("test-metal-pipeline", wf)
+        self.assertIn("test-metal-descriptor-pool", wf)
+
+    def test_harnesses_include_rnvk(self):
+        for harness in ("tests/host/metal_pipeline_test.c", "tests/host/metal_descriptor_pool_test.c"):
+            src = read(harness)
+            self.assertIn("rn_vk.c", src, "%s must include the backend it sanitizes" % harness)
+
+
 if __name__ == "__main__":
     unittest.main()
