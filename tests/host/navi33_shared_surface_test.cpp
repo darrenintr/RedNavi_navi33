@@ -45,6 +45,13 @@ int main() {
     // consumer query must automatically miss so CPU/DMA fallback takes over.
     assert(!t.query(310, 0, 80, 1920, 1080, 8294400u, 8u, &boBytes, &gen));
 
+    t.nextGeneration = UINT64_MAX - 1;
+    assert(t.publish(310, 0, 80, 1920, 1080, 8294400u, 7u, &boBytes, &gen));
+    assert(gen == UINT64_MAX);
+    assert(!t.publish(310, 0, 80, 1920, 1080, 8294400u, 8u, &boBytes, &gen));
+    assert(!t.query(310, 0, 80, 1920, 1080, 8294400u, 7u, &boBytes, &gen));
+    assert(!t.query(310, 0, 80, 1920, 1080, 8294400u, 8u, &boBytes, &gen));
+
     // Resize on the same IOSurface ID drops the old BO and resets published state.
     assert(t.reserve(310, 0, 80, 1280, 720, 3686400u, allocBo, freeBo, &boBytes, &gen));
     assert(freedCount == 1 && lastFreed == 10 && boBytes == 3686400u && gen == 0);

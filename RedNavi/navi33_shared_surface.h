@@ -160,6 +160,12 @@ public:
         Entry &e = entries[slot];
         if (e.boIdx < 0 || e.width != width || e.height != height || e.format != format || e.payloadBytes != payloadBytes)
             return false;
+        // Zero denotes an unpublished entry. Once the serial space is
+        // exhausted, fall back instead of making an old generation match.
+        if (nextGeneration == UINT64_MAX) {
+            e.published = false;
+            return false;
+        }
         e.publishedSeed = seed;
         e.published = true;
         e.generation = ++nextGeneration;
