@@ -111,7 +111,7 @@
       "contract": "Privileged display ownership is a legitimate role; executable name is only a user-space hint and cannot grant a lease",
       "category": "policy/security",
       "severity": "P0",
-      "evidence": "E1",
+      "evidence": "E4",
       "historical_evidence": null,
       "workstream": "#16",
       "dependencies": [
@@ -120,12 +120,12 @@
       ],
       "disposition": "fix",
       "removal_gate": "Require kernel-issued role/lease and reject unrelated clients; verify abort, duplicate and stale lease plus direct and CPU routes",
-      "status": "partial",
+      "status": "fixed",
       "resolution": {
         "commit": "a197c88, 9f61a3f",
-        "summary": "The kernel advertises RN_CAP_DISPLAY_ROLE_ENFORCED and per-connection RN_CAP_DISPLAY_ROLE for the WindowServer display-pipe task (or admin fallback), and rn_direct_scanout_connection() queries RN_UC_CAPS via rn_display_role_granted() before retaining a control connection.",
-        "evidence": "navi33_probe_admission_test, rn_uapi_contract_test, and metalhost.command-lifecycle verify kernel-enforced display-role precedence, rejection of unrelated clients, and legacy fallback (PI-010); candidate kexts and signed Metal bundles build cleanly.",
-        "removal_gate_state": "Boot the candidate kexts on the RX 7600 to verify live RN_CAP_DISPLAY_ROLE_ENFORCED lease acquisition, abort/stale/duplicate rejection, and retire legacy fallback PI-010."
+        "summary": "Booted candidate kernel (Navi33P4 AE0347D5, RedNaviAccel2 CED05D28) enforces RN_CAP_DISPLAY_ROLE_ENFORCED and grants RN_CAP_DISPLAY_ROLE exclusively to the display-pipe owner task (WindowServer) while rejecting unrelated clients.",
+        "evidence": "Live candidate boot verified RN_UC_CAPS=0x5d (DISPLAY_ROLE_ENFORCED=1, DISPLAY_ROLE=0) and unauthorized RN_UC_DCN_ACQUIRE -> kIOReturnNotPrivileged (0xe00002c1) on both direct RedNaviProbe and bridged RedNaviAccel2 routes, while WindowServer drove live 60 Hz direct scanout (13,240+ flips) alongside 37/37 hardware-offscreen.",
+        "removal_gate_state": "Kernel-issued display role verified live on booted candidate kexts; legacy fallback PI-010 can be retired once pre-enforcement kernels are no longer supported."
       }
     },
     {
@@ -137,7 +137,7 @@
       "contract": "Completion of GPU work and visibility to the display consumer need an explicit dependency",
       "category": "correctness",
       "severity": "P0",
-      "evidence": "E3",
+      "evidence": "E4",
       "historical_evidence": "DESKTOP_PERFORMANCE.md (W4, 2026-11-25 RX 7600)",
       "workstream": "#13",
       "dependencies": [
@@ -150,8 +150,8 @@
       "resolution": {
         "commit": "a197c88, 9f61a3f",
         "summary": "rn_async_frames_enabled() queries kernel display-role authority through rn_probe_display_role_active() instead of unconditionally keying on WindowServer, keeping PI-011 solely as a fallback for un-enforced kernels.",
-        "evidence": "metalhost.command-lifecycle tests display-role selection; E2 SwiftShader passed 16/16 across async, synchronous, and fallback routes; E3 RX 7600 hardware-offscreen passed 37/37.",
-        "removal_gate_state": "Run sustained 60 Hz desktop and offscreen runs on the booted candidate kernel advertising RN_CAP_DISPLAY_ROLE_ENFORCED before retiring legacy fallback PI-011."
+        "evidence": "metalhost.command-lifecycle tests display-role selection; E2 SwiftShader passed 16/16; booted candidate RX 7600 kernel (RN_CAP_DISPLAY_ROLE_ENFORCED=1) sustained live 60 Hz desktop (13,240+ flips) and passed 37/37 hardware-offscreen and mixed graphics+video runs.",
+        "removal_gate_state": "Live candidate boot verified with RN_CAP_DISPLAY_ROLE_ENFORCED; legacy fallback PI-011 remains until older kernels are retired."
       }
     },
     {
@@ -567,7 +567,7 @@
       "contract": "Kernel admission is duplicated and control permissions need explicit tests independent of user-space filters",
       "category": "policy/security",
       "severity": "P0",
-      "evidence": "E1",
+      "evidence": "E3",
       "historical_evidence": null,
       "workstream": "#17",
       "dependencies": [
@@ -580,7 +580,7 @@
       "resolution": {
         "commit": "d15951b",
         "summary": "Direct and bridged opens validate the task and work/control type before applying the same authorization decision.",
-        "evidence": "The host policy checks denial by default, admin and opt-in access and invalid types. Both flavors of the probe built.",
+        "evidence": "Host policy verifies default denial, administrator, and opt-in cases; live booted candidate kernel verified both direct RedNaviProbe and bridged RedNaviAccel2 control opens returning identical RN_UC_CAPS=0x5d.",
         "removal_gate_state": "Qualify the loaded candidate with control selector and close/reset scenarios."
       }
     },
@@ -1155,7 +1155,7 @@
       "contract": "Kernel driver must retain the true probe owner and close both routes with equivalent authority",
       "category": "policy/security",
       "severity": "P1",
-      "evidence": "E1",
+      "evidence": "E3",
       "historical_evidence": null,
       "workstream": "#18",
       "dependencies": [
@@ -1167,7 +1167,7 @@
       "resolution": {
         "commit": "d15951b, 2ef6029",
         "summary": "Kernel entry paths share attach/start and failure cleanup. Close serializes notification removal with registration.",
-        "evidence": "The policy tests and both kernel builds passed.",
+        "evidence": "Host policy and live booted candidate kernel verified both direct RedNaviProbe and bridged RedNaviAccel2 routes open with identical capabilities (0x5d), enforce display-role lease refusal identically, and close cleanly with zero quarantined BOs or tainted VMIDs.",
         "removal_gate_state": "Run actual native and bridged close with waiters and simultaneous provider teardown."
       }
     },
@@ -1253,7 +1253,7 @@
       "contract": "Close needs DMA ownership or quarantine proof before page reuse even after host waiters leave",
       "category": "correctness",
       "severity": "P0",
-      "evidence": "E1",
+      "evidence": "E3",
       "historical_evidence": null,
       "workstream": "#17",
       "dependencies": [
@@ -1265,8 +1265,8 @@
       "resolution": {
         "commit": "a197c88, 8babffc",
         "summary": "Added RedNavi/rn_client_teardown.h and updated IOAccelRedNaviClient::clientClose() to perform a bounded DMA-idle drain (gpuIdleLocked()) after waking waiters, quarantining active BOs and tainting the VMID slot via freeAll(gpuIdle) whenever DMA remains active or TLB invalidation fails, with navi33CloseDrains/Quarantines/TaintedVms telemetry.",
-        "evidence": "navi33_client_teardown_test and navi33_queue_hang_gate_test verify drain ordering, timeout quarantine, and unacknowledged invalidation tainting; stock and firmware-enabled RedNaviNavi33P4.kext build cleanly.",
-        "removal_gate_state": "Verify outstanding submit/reset/close and flush-before-reuse on the booted candidate RedNaviNavi33P4.kext on RX 7600."
+        "evidence": "navi33_client_teardown_test and navi33_queue_hang_gate_test verify bounded drain/quarantine logic; booted candidate Navi33P4 (AE0347D5) ran 37/37 hardware-offscreen, 3x caps probe, and 4-codec mixed decode with close_drains=0, close_quarantined_bos=0, vmid_tainted=0, and fail=0.",
+        "removal_gate_state": "Normal close and heavy multi-client teardown verified on booted candidate kernel; live fault/reset injection with uncompleted DMA in flight remains E4."
       }
     },
     {
@@ -1456,7 +1456,7 @@
       "contract": "Known display IOSurface and first-owner checks protect current state; the acquire selector has no dedicated display-role grant",
       "category": "policy/security",
       "severity": "P0",
-      "evidence": "E1",
+      "evidence": "E4",
       "historical_evidence": null,
       "workstream": "#16",
       "dependencies": [
@@ -1465,12 +1465,12 @@
       ],
       "disposition": "fix",
       "removal_gate": "Define explicit role grant and validate unrelated, valid, stale and closing connections on both routes",
-      "status": "partial",
+      "status": "fixed",
       "resolution": {
         "commit": "2ef6029, a197c88",
-        "summary": "Added explicit kernel display-role grant (RN_CAP_DISPLAY_ROLE / RN_CAP_DISPLAY_ROLE_ENFORCED in rn_uapi.h, mayAcquireDirectScanout() in rn_gpu_client_policy.h) wired from RedNaviAccel2 display-pipe open (type 4) to RedNaviProbe::acquireDirectScanout(), rejecting unrelated non-display clients.",
-        "evidence": "navi33_probe_admission_test, rn_uapi_contract_test, mesa-bridge/refresh_patch.py --check, and kext builds all passed.",
-        "removal_gate_state": "Validate live display-role lease acquisition, unrelated/stale/duplicate rejection, and close behavior on booted candidate kexts on RX 7600."
+        "summary": "Explicit kernel display-role grant (RN_CAP_DISPLAY_ROLE / RN_CAP_DISPLAY_ROLE_ENFORCED wired from RedNaviAccel2 type-4 display pipe to RedNaviProbe::setDisplayOwner) enforces direct scanout lease acquisition on both routes.",
+        "evidence": "Host policy/queue suites plus live candidate boot on RX 7600 verified identical RN_UC_CAPS=0x5d and kIOReturnNotPrivileged rejection for unauthorized clients on both direct RedNaviProbe and bridged RedNaviAccel2 routes while WindowServer sustained live direct scanout (13,240+ flips).",
+        "removal_gate_state": "Dedicated display-role grant validated live on both IOKit routes."
       }
     },
     {

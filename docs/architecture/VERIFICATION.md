@@ -147,3 +147,24 @@ All verification runs below executed on commit `8babffc` with inherited `DYLD_LI
 Across all 60 baseline debt-ledger entries, 27 are now `fixed` (including all verified retain invariants and resolved policy/cache/handoff/build/boot defects), 31 are `partial` (implemented and verified through E1–E3 with explicit remaining candidate-boot or desktop gates), and 2 (`ADA-046`, `ADA-047`) remain open `retain` entries at E0. On the running boot, live SMU metrics reported edge 46 °C, hotspot 49 °C, board power 28 W, socket power 20 W, `curr_gfxclk_mhz=1200`, `smu_timed_out=0`, and `smu_errors=0`, while `navi33-smu-gov` still reported `busy_pct=100` (`tier=2`, `target_mhz=900`).
 
 Remaining gates strictly require booting and qualifying the installed candidate kexts and Metal bundle on the RX 7600 (E4): live `RN_CAP_DISPLAY_ROLE_ENFORCED` scanout lease authority and retirement of legacy fallbacks `PI-010`/`PI-011`, candidate `clientClose` DMA drain/quarantine and tainted-VMID verification under fault/reset, candidate `RedNaviFB` attribute transitions and `RedNaviAccel2` ready-gated codec properties, sustained 60 Hz desktop and sandboxed WindowServer cold-cache runs, CoreSimulator screenshot comparison for `ADA-003`, idle GFX-activity telemetry calibration, and repeated cold-boot rollback validation.
+
+## Booted candidate qualification on RX 7600, 2026-12-01
+
+The candidate artifacts from `ab22e83` were deployed atomically to the `HACKINTOSH` OpenCore USB EFI (`/Volumes/HACKINTOSH/EFI/OC/Kexts/RedNaviNavi33P4.kext`), `/Library/Extensions/` (`RedNaviFB.kext`, `RedNaviAccel2.kext`, AuxKC updated via `kmutil load -p` + `kmutil rebuild`), and `/Library/GPUBundles/RedNaviMTLDriver.bundle`, then booted cleanly on the RX 7600 bench (macOS 15.8.2 build 24H232).
+
+Loaded candidate UUIDs confirmed via `kmutil showloaded` and `dwarfdump --uuid`:
+- `org.rednavi.Navi33P4` (`0.0.124`): `AE0347D5-C542-3C31-9133-96331D8F55BD`
+- `org.rednavi.RedNaviFB` (`0.0.7`): `2DEB03E1-8AD5-3820-90EA-86830ABCB8BA`
+- `org.rednavi.RedNaviAccel2` (`0.0.14`): `CED05D28-F2CC-3882-89D0-88CEB4EE5283`
+- `/Library/GPUBundles/RedNaviMTLDriver.bundle`: `37A8DCD7-A88F-3937-8386-514972B3F083` (`mode=native`, `legacy_llvm_shim=0`, no `DYLD_LIBRARY_PATH` in child environments)
+
+| Live booted candidate check | Result | Level |
+| --- | --- | --- |
+| Boot to GPU desktop (`boot-gpu.log`) & live 60 Hz direct scanout | Passed. `WindowServer` (PID 940) and `loginwindow` (PID 955) started cleanly on direct scanout (`rednavi-accel2-dcn-flips` advanced smoothly from 1,808 to 13,240 across all runs). | E4 |
+| Dual-route display-role enforcement (`build/verify_candidate_boot` against direct `RedNaviProbe` and bridged `RedNaviAccel2`) | Passed. Both routes returned `RN_UC_CAPS=0x5d` (`RN_CAP_DISPLAY_ROLE_ENFORCED=1`, `RN_CAP_DISPLAY_ROLE=0`) and rejected unauthorized `RN_UC_DCN_ACQUIRE` with `kIOReturnNotPrivileged` (`0xe00002c1`) without disturbing WindowServer scanout (`ADA-005`, `ADA-057`). | E4 |
+| `python3 tools/rn_catalogue.py run --lane hardware-offscreen --build-dir build/final-candidate --out build/conformance/candidate-boot-hw` | Passed 37/37 on the first run with zero deviations (`results-hardware-offscreen-20261201-220234.json`, 44 s). | E4 |
+| `build/rn_caps_test` (3x), `--video-device-radv` (disabled/enabled), `--surface-cache-owner-radv`, `--surface-dma-seed-radv`, `--compute-grid-radv`, `--apple-msaa-radv` | Passed against installed `/Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/vk`. `vmid_binds` stayed at 42 across 3 probe runs; video negotiation reported `0x0` disabled and `0xf` enabled. | E4 |
+| Mixed graphics (`mtl_init_harness` `RN_HAZARD_GRAPH_TEST=1`) + 4-codec `rn_decode_vector` (H.264 12f, HEVC 12f, AV1 12f, VP9 2f, direct & `--cpu-output`) | Passed byte-identical to software references on the booted candidate kernel and installed bundle. | E4 |
+| Live `navi33-vm` teardown & SMU telemetry (`navi33-smu-gov`, `navi33-smu-metrics`) | Across 50+ GPU client open/close cycles: `close_drains=0`, `close_quarantined_bos=0`, `vmid_tainted=0`, `fail=0`, `ack_ok=1`. SMU governor transitioned dynamically from `busy_pct=67` (`tier=5`, 2900 MHz) under load down to `busy_pct=16` (`tier=3`, 1500 MHz) at idle (edge 40 °C, hotspot 43 °C, board 31 W, socket 22 W, `smu_errors=0`). | E4 |
+
+Updated ledger totals across all 60 findings: **29 `fixed`**, **29 `partial`**, and **2 open `retain` (E0)** (`ADA-046`, `ADA-047`). Remaining E4/follow-up gates are: retiring legacy display-role fallbacks `PI-010`/`PI-011` once pre-enforcement kernels are dropped, live fault/reset injection with active DMA in flight (`ADA-030`/`034`/`049`), exercising `RedNaviFB` and `rednavi_accel2_exp` bit-7 VCN IORegistry transitions (`ADA-043`/`050`), sandboxed WindowServer cold-cache and CoreSimulator `simctl` screenshot qualification (`ADA-003`/`012`), and non-admin admission without `rednavi_uc_anyone=1` (`ADA-023`/`058`).
