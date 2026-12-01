@@ -2908,6 +2908,12 @@ static BOOL rn_resolve_default(id self, SEL _cmd, SEL sel) {
     const char *types = rn_selector_types(sel);
     const char *r = types ? types : "Q16@0:8";
     while (*r == 'r' || *r == 'n' || *r == 'N' || *r == 'o' || *r == 'O' || *r == 'R' || *r == 'V') r++;
+    // An aggregate or vector can require a distinct return convention.
+    if (types && (!*r || !strchr("vcCsSiIlLqQB@#:^*fd", *r))) {
+        rn_log("rn_stub class=%s selector=%s audited=0: unsupported return encoding %s",
+            class_getName((Class)self), sel_getName(sel), r);
+        return NO;
+    }
     IMP imp = (r[0] == 'f') ? (IMP)rn_stub_float : (r[0] == 'd') ? (IMP)rn_stub_double : (IMP)rn_stub_int;
     class_addMethod((Class)self, sel, imp, types ? types : "Q16@0:8");
     const char *nm = sel_getName(sel);

@@ -646,6 +646,18 @@ static void test_gate_policy(void) {
     assert(!rn_gate_allowlist_lookup("ArbitraryDaemon", "/nonexistent/rednavi/allowlist.txt"));
 }
 
+@interface RNHostSelectorProbe : NSObject
+@end
+@implementation RNHostSelectorProbe
+@end
+
+static void test_aggregate_selector_refusal(void) {
+    const SEL selector = @selector(swizzle);
+    assert(!class_getInstanceMethod([RNHostSelectorProbe class], selector));
+    assert(!rn_resolve_default([RNHostSelectorProbe class], @selector(resolveInstanceMethod:), selector));
+    assert(!class_getInstanceMethod([RNHostSelectorProbe class], selector));
+}
+
 static unsigned g_stub_opener_calls = 0;
 static rn_vk *rn_test_stub_vk_opener(void) {
     g_stub_opener_calls++;
@@ -3722,6 +3734,7 @@ int main(int argc, char **argv, char **envp) {
         test_tier1_metal_features();
         test_dawn_events_and_async_compile();
         test_gate_policy();
+        test_aggregate_selector_refusal();
         test_vt_bridge_lazy_policy();
         test_iosurface_alive_probe();
         test_pso_cache_keys_and_lru();
