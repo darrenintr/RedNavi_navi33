@@ -14,7 +14,7 @@ No case invocation names an application executable, and `validate` rejects a she
 
 | Lane | Evidence | What executes | Where it runs |
 | --- | --- | --- | --- |
-| `host` | E1 | The 92 host binaries and 30 python invocations of `make test`, re-executed individually for per-case results after the `make test` gate. Pure contract logic: no GPU, no Metal. | CI (`conformance.yml`: ubuntu, macos) and any checkout |
+| `host` | E1 | The host binaries and Python invocations of `make test`, re-executed individually for per-case results after the `make test` gate. Pure contract logic: no GPU, no Metal. | CI (`conformance.yml`: ubuntu, macos) and any checkout |
 | `metal-host` | E1 | The plug-in's portable logic with the mock/null backend: pipeline trace, descriptor pool/array, command lifecycle, hang policy, SPIR-V validator, IOKit bridge mock. | CI (`conformance.yml`); the Linux sanitizer job covers ADA-059 |
 | `software-vulkan` | E2 | Real Vulkan execution on a CPU ICD (SwiftShader): visibility, blits, synthetic AIR translation end to end. Never touches a card. | Any host with the three inputs below |
 | `hardware-offscreen` | E3 | The RX 7600 executing the offscreen preflight: Metal compute/blit/events/formats, IOSurface and compositor pixel checks. No scanout, no WindowServer interaction. | Bench machine only, never CI |
@@ -51,7 +51,7 @@ The bench machine is a MacPro7,1 on macOS 15.8.2 (24H232), x86_64, RX 7600 (Navi
 
 | Capture | Result | Evidence | Artefact |
 | --- | --- | --- | --- |
-| `make test` at the baseline | 92 binaries + 30 python invocations pass | E1 | `build/conformance/results-host-latest.json` |
+| `make test` at the baseline | all host binaries and Python invocations pass | E1 | `build/conformance/results-host-latest.json` |
 | Host lane, this machine | recorded per case with durations | E1 | same |
 | Hardware-offscreen lane (preflight) | see the run record below | E3 | `build/conformance/results-hardware-offscreen-latest.json` |
 | Metrics: submit/blit/texture latency p50/p95/p99 | see below | E3 | `build/conformance/metrics-*.json` |
@@ -64,7 +64,15 @@ The 34/34 desktop preflight baseline of the audit refers to the preflight suite'
 
 ## CI lanes
 
-`.github/workflows/conformance.yml` runs: catalogue validity, the host lane on Linux and macOS, the metal-host lane on macOS, and the Linux ASan/UBSan compile of the pipeline/descriptor harnesses (the ADA-059 gate). Hardware lanes stay manual by design: a CI runner has neither the card nor a rollback path, and an un gated GPU-writing test on the wrong machine is exactly what the project's safety rules forbid.
+`.github/workflows/conformance.yml` runs: catalogue validity, the process-identity review gate, the host lane on Linux and macOS, the metal-host lane on macOS, and the Linux ASan/UBSan compile of the pipeline/descriptor harnesses (the ADA-059 gate). Hardware lanes stay manual by design: a CI runner has neither the card nor a rollback path, and an un gated GPU-writing test on the wrong machine is exactly what the project's safety rules forbid.
+
+## Process-identity review gate
+
+[tests/policy/process_identity.json](../../tests/policy/process_identity.json) is the reviewable exception registry for control flow selected by executable or process identity. [tools/rn_identity_review.py](../../tools/rn_identity_review.py) scans runtime source for comparisons involving `getprogname()`, a process variable, or a process-normalized `name`; it intentionally ignores comments, documentation and non-runtime test fixtures. A detection is accepted only when a registry entry in the same file matches the exact line pattern.
+
+Every entry must name its process or processes, decision (`temporary-exception`, `long-term-exception` or `rejected`), classification, owner, rationale, evidence level, test list and either a removal criterion or a long-term rationale. An empty `tests` list is an explicit coverage gap, not missing metadata. `correctness_impact` separates rendering/capability effects from admission, diagnostics and test-only policy. Entries with `match_expected: false` document data-only policy inventory that the control-flow scanner cannot detect; the built-in admission list is the current example.
+
+The host lane runs the scanner over the whole runtime tree and fails both unregistered detections and stale exceptions. Pull-request CI additionally scans added lines in the diff against the target branch, so a new process-name correctness branch fails before review unless the same change adds a complete registry exception. The scanner is a review gate, not proof of the absence of identity coupling: data-driven process lists and indirect uses still require architecture review under ADA-20.
 
 ## Known gaps (owned by later workstreams)
 

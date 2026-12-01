@@ -21,6 +21,25 @@ jobs:
       - name: Conformance report handles failed gates
         run: python3 -m unittest discover -s tests/host -p test_rn_catalogue.py
 
+  identity-review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Current tree has no unregistered identity branches
+        run: python3 tools/rn_identity_review.py --all
+      - name: Added identity branches are registered
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ -n "$BASE_REF" ]; then
+            git fetch --no-tags --depth=1 origin "+$BASE_REF:refs/remotes/origin/$BASE_REF"
+            python3 tools/rn_identity_review.py --diff "origin/$BASE_REF...HEAD"
+          else
+            echo "manual run: no pull-request base; --all validation already ran"
+          fi
+
   host-linux:
     runs-on: ubuntu-latest
     steps:

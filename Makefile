@@ -609,6 +609,7 @@ test:
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_xnu_access_evidence_test.cpp -o build/navi33_xnu_access_evidence_test
 	./build/navi33_xnu_access_evidence_test
 	python3 -m unittest discover -s tests/host -p navi33_xnu_access_review_test.py
+	python3 -m unittest discover -s tests/host -p rn_identity_review_test.py
 	python3 -m unittest discover -s tests/host -p navi33_mp1_source_inventory_test.py
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p735_passive_mp1_read_plan_test.cpp -o build/navi33_p735_passive_mp1_read_plan_test
 	./build/navi33_p735_passive_mp1_read_plan_test

@@ -287,6 +287,9 @@
     "host.rn_vk_video": {
       "status": "pass"
     },
+    "host.rn_caps": {
+      "status": "pass"
+    },
     "host.py.refresh_patch": {
       "status": "pass"
     },
@@ -294,6 +297,9 @@
       "status": "pass"
     },
     "host.py.navi33_xnu_access_review_test": {
+      "status": "pass"
+    },
+    "host.py.rn_identity_review_test": {
       "status": "pass"
     },
     "host.py.navi33_mp1_source_inventory_test": {
