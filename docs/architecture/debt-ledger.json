@@ -557,14 +557,31 @@
       "contract": "GPU, CPU and shared VRAM paths must agree on generation, visibility and paired lock/unlock",
       "category": "correctness",
       "severity": "P0",
-      "evidence": "E0",
-      "historical_evidence": "DESKTOP_PERFORMANCE.md (W1\u2013W3) and history/WORKLOG_2026-11-20_22.md (2026-11-22)",
+      "evidence": "E3",
+      "historical_evidence": "DESKTOP_PERFORMANCE.md (W1–W3) and history/WORKLOG_2026-11-20_22.md (2026-11-22)",
       "workstream": "#11",
       "dependencies": [
         "#12"
       ],
       "disposition": "fix",
-      "removal_gate": "Exercise failures, generations, read/write synchronization and IOSurfaceID reuse with pixel comparison"
+      "removal_gate": "Exercise failures, generations, read/write synchronization and IOSurfaceID reuse with pixel comparison",
+      "status": "partial",
+      "resolution": {
+        "commit": "4dbef80d8bb340db5af3d4d87e7aa17ea8fec91d",
+        "summary": "An idle image retains its IOSurface while it keeps authoritative GPU pixels, a scanout association, or an external mapping. The cache charges for the retained allocation. A staging-only image releases its owner and compares the IOSurface bytes on the first import by a new wrapper.",
+        "evidence": "E1: make test-metal-pipeline verifies reference counts through cache entry, reacquisition and purge, and immediate release when the retained surface would exceed budget. E2: swvk.surface-cache-owner preserved every rewrapped pixel. The pre-fix fixture lost the surface when its last Metal wrapper was released.",
+        "hardware_evidence": "macOS 15.8.2 (24H232), RX 7600, Navi33P4 0.0.124 UUID 2716D73F-74B2-3DFF-89F6-4E66CC7AB96A. The --surface-cache-owner-radv regression passed with host import and shared-VRAM opt-in both off. The independent texture-dependency check also passed in async GPU, synchronous GPU, and fallback modes.",
+        "reproduce": [
+          "RN_VK_DIR must be an absolute path to the tested RADV directory. Build the harness with make build/metal_command_lifecycle_test.",
+          "RN_MTL_IOSURFACE_HOST_IMPORT=0 RN_MTL_GPU_SURFACE_SHARE=0 ./build/metal_command_lifecycle_test --surface-cache-owner-radv \"$RN_VK_DIR\""
+        ],
+        "sha256": {
+          "harness": "e1217854bcf2bdf47017f3aa2c9dc3dcb1f422698b12310bf286741e3d2cab58",
+          "radv": "7e9459f55c0221adc3e205edaa33dbe19718614b9351f68d4aabdff011c1d94e",
+          "translator": "9dc18a205e0ac9e5deb105056d12c8908a05331efb82a3cb09857bcbd7da5c5c"
+        },
+        "removal_gate_state": "The cache now keeps the original ID live while local GPU authority or mappings depend on it. Actual OS ID reuse after full eviction and cross-client mapping failures remain open."
+      }
     },
     {
       "id": "ADA-030",
@@ -946,7 +963,7 @@
       "contract": "Shape heuristic addresses a producer behavior that needs an explicit content coherence contract",
       "category": "correctness",
       "severity": "P0",
-      "evidence": "E0",
+      "evidence": "E3",
       "historical_evidence": "history/WORKLOG_2026-11-20_22.md and M6_METAL_ROADMAP.md (seed coherence)",
       "workstream": "#11",
       "dependencies": [
@@ -954,7 +971,25 @@
         "#16"
       ],
       "disposition": "fix",
-      "removal_gate": "Cover constant-seed producers and alternate shapes, with independent content and generation checks"
+      "removal_gate": "Cover constant-seed producers and alternate shapes, with independent content and generation checks",
+      "status": "partial",
+      "resolution": {
+        "commit": "6bd6ef4bf9dc340b3e2eb4171813c7fc2c97d98b",
+        "summary": "Host DMA reuses eligible mappings and transfers current producer pixels on each read. DMA completions no longer count as comparisons that establish seed trust.",
+        "evidence": "E1: make test-metal-pipeline and make test-metal-command-lifecycle passed. E2: the software-Vulkan lane passed its 16 cases.",
+        "hardware_evidence": "macOS 15.8.2 (24H232), RX 7600, Navi33P4 0.0.124 UUID 2716D73F-74B2-3DFF-89F6-4E66CC7AB96A. The --surface-dma-seed-radv fixture used direct host DMA for a 160 by 64 BGRA8 surface with 64 bytes of row padding. The old path returned a stale pixel after the seed warmed up. The updated path matched every pixel and preserved row padding at the same seed with the lock cache enabled and disabled.",
+        "reproduce": [
+          "RN_VK_DIR must be an absolute path to the tested RADV directory. Build the harness with make build/metal_command_lifecycle_test.",
+          "RN_MTL_IOSURFACE_HOST_IMPORT=1 RN_MTL_GPU_SURFACE_SHARE=0 RN_MTL_SURFACE_SEED=1 RN_MTL_SURFACE_LOCK_CACHE=1 ./build/metal_command_lifecycle_test --surface-dma-seed-radv \"$RN_VK_DIR\"",
+          "Repeat with RN_MTL_SURFACE_LOCK_CACHE=0."
+        ],
+        "sha256": {
+          "harness": "e1217854bcf2bdf47017f3aa2c9dc3dcb1f422698b12310bf286741e3d2cab58",
+          "radv": "7e9459f55c0221adc3e205edaa33dbe19718614b9351f68d4aabdff011c1d94e",
+          "translator": "9dc18a205e0ac9e5deb105056d12c8908a05331efb82a3cb09857bcbd7da5c5c"
+        },
+        "removal_gate_state": "The host-DMA shortcut is removed. Staging seed trust, the menu-bar shape rule, and production desktop validation remain open."
+      }
     },
     {
       "id": "ADA-049",
