@@ -3473,6 +3473,7 @@ static BOOL rn_wait_event(RNEventState *state, uint64_t value, uint64_t timeoutM
 @public
     RNFenceTicket *ticket;
     BOOL wait;
+    BOOL barrierOnly;
 }
 @end
 @implementation RNFenceOp
@@ -3508,6 +3509,9 @@ static RNFenceOp *rn_fence_op(id<MTLDevice> device, id<MTLFence> fence, BOOL wai
     uint64_t commitStart;
     CFTimeInterval kernelStartTime_, kernelEndTime_, gpuStartTime_, gpuEndTime_;
     NSMutableDictionary *userDict_;             // MPS keeps its per-command-buffer state here
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    NSArray<id<MTLAllocation>> *metal4Allocations; // held through retirement, including quarantine
+#endif
     // MTLCommandBufferErrorOptionEncoderExecutionStatus: where the command buffer was when it first failed, kept to tell each encoder's state afterwards.
     MTLCommandBufferErrorOption errorOptions_;
     NSMutableArray<RNEncoderInfo *> *encoderInfos;
@@ -8178,7 +8182,9 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
         }
         if ([rec isKindOfClass:[RNFenceOp class]]) {
             RNFenceOp *op = rec;
-            if (!op->ticket) [self fail:@"fence has no matching update or belongs to another device"];
+            if (op->barrierOnly) {
+                if (!rn_vk_resource_barrier(vk)) [self fail:@"the GPU stage barrier failed"];
+            } else if (!op->ticket) [self fail:@"fence has no matching update or belongs to another device"];
             else if (op->wait) {
                 [self publishScheduled];
                 if (env->gpuSync && [op->ticket isSignaled]) continue;

@@ -39,6 +39,7 @@ static MTLRenderPassDescriptor * _Nullable rn_mtl4_render_pass(id<MTLDevice> dev
     id<MTLRenderCommandEncoder> _backing;
     RedNaviMTLRenderPipelineState *_pipeline;
     RNMetal4ArgumentTable *_tables[2];
+    BOOL _barrierAfterPass;
 }
 - (instancetype)initWithCommandBuffer:(RNMetal4CommandBuffer *)commandBuffer
                                backing:(id<MTLRenderCommandEncoder>)backing {
@@ -130,12 +131,45 @@ static MTLRenderPassDescriptor * _Nullable rn_mtl4_render_pass(id<MTLDevice> dev
     [_backing drawIndexedPrimitives:primitive indexCount:count indexType:type indexBuffer:(id)buffer indexBufferOffset:offset
                        instanceCount:instances baseVertex:vertex baseInstance:instance];
 }
+- (void)barrierAfterQueueStages:(MTLStages)after beforeStages:(MTLStages)before visibilityOptions:(MTL4VisibilityOptions)visibility {
+    RNMetal4CommandBuffer *owner = _owner;
+    rn_mtl4_require(owner && _backing, @"Render encoder has ended");
+    if (rn_mtl4_barrier_needed(after, before, visibility)) rn_mtl4_add_barrier(owner);
+}
+- (void)barrierAfterStages:(MTLStages)after beforeQueueStages:(MTLStages)before visibilityOptions:(MTL4VisibilityOptions)visibility {
+    rn_mtl4_require(_owner && _backing, @"Render encoder has ended");
+    if (rn_mtl4_barrier_needed(after, before, visibility)) _barrierAfterPass = YES;
+}
+- (void)barrierAfterEncoderStages:(MTLStages)after beforeEncoderStages:(MTLStages)before visibilityOptions:(MTL4VisibilityOptions)visibility {
+    rn_mtl4_require(_owner && _backing, @"Render encoder has ended");
+    const MTLRenderStages stages = MTLRenderStageVertex | MTLRenderStageFragment;
+    if (rn_mtl4_barrier_needed(after, before, visibility))
+        [_backing memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures | MTLBarrierScopeRenderTargets
+                            afterStages:stages beforeStages:stages];
+}
+- (void)updateFence:(id<MTLFence>)fence afterEncoderStages:(MTLStages)stages {
+    RNMetal4CommandBuffer *owner = _owner;
+    rn_mtl4_require(owner && _backing, @"Render encoder has ended");
+    rn_mtl4_require([fence isKindOfClass:[RedNaviMTLFence class]] && fence.device == owner.device,
+                    @"Fence belongs to another device");
+    if (rn_mtl4_barrier_needed(stages, MTLStageAll, MTL4VisibilityOptionDevice))
+        [_backing updateFence:fence afterStages:MTLRenderStageVertex | MTLRenderStageFragment];
+}
+- (void)waitForFence:(id<MTLFence>)fence beforeEncoderStages:(MTLStages)stages {
+    RNMetal4CommandBuffer *owner = _owner;
+    rn_mtl4_require(owner && _backing, @"Render encoder has ended");
+    rn_mtl4_require([fence isKindOfClass:[RedNaviMTLFence class]] && fence.device == owner.device,
+                    @"Fence belongs to another device");
+    if (rn_mtl4_barrier_needed(MTLStageAll, stages, MTL4VisibilityOptionDevice))
+        [_backing waitForFence:fence beforeStages:MTLRenderStageVertex | MTLRenderStageFragment];
+}
 - (void)endEncoding {
     RNMetal4CommandBuffer *owner = _owner;
     @synchronized (owner.device) {
         rn_mtl4_require(owner && _backing, @"Render encoder has ended");
         _backing.label = self.label;
         [_backing endEncoding];
+        if (_barrierAfterPass) rn_mtl4_add_barrier(owner);
         _backing = nil;
         _owner = nil;
         _pipeline = nil;

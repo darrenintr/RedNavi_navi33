@@ -206,6 +206,10 @@ static void rn_mtl4_validate_bindings(const RNMetal4BindingSnapshot *snapshot, u
     }
 }
 
+NS_ASSUME_NONNULL_END
+#include "rn_mtl4_residency.inc"
+NS_ASSUME_NONNULL_BEGIN
+
 @interface RNMetal4Allocator : NSObject <MTL4CommandAllocator> {
 @public
     BOOL encoding;
@@ -236,6 +240,7 @@ static void rn_mtl4_validate_bindings(const RNMetal4BindingSnapshot *snapshot, u
 @public
     RNMetal4Allocator *allocator;
     RedNaviMTLCommandBuffer *commands;
+    NSMutableSet<RNMetal4ResidencySet *> *residencySets;
     BOOL sealed;
 }
 @end
@@ -258,6 +263,22 @@ static void rn_mtl4_validate_bindings(const RNMetal4BindingSnapshot *snapshot, u
 @property (nullable, copy, atomic) NSString *label;
 - (instancetype)initWithDevice:(id<MTLDevice>)device;
 @end
+
+static BOOL rn_mtl4_barrier_needed(MTLStages after, MTLStages before, MTL4VisibilityOptions visibility) {
+    const MTLStages supported = MTLStageVertex | MTLStageFragment | MTLStageDispatch | MTLStageBlit;
+    rn_mtl4_require((after == MTLStageAll || !(after & ~supported)) &&
+                    (before == MTLStageAll || !(before & ~supported)) &&
+                    !(visibility & ~MTL4VisibilityOptionDevice), @"Barrier stages or visibility options are unavailable");
+    return after && before;
+}
+
+static void rn_mtl4_add_barrier(RNMetal4CommandBuffer *owner) {
+    // The legacy submit path flushes and retires the preceding batch, then
+    // inserts an explicit Vulkan memory barrier on the selected queue.
+    RNFenceOp *record = [RNFenceOp new];
+    record->barrierOnly = YES;
+    [owner->recording->commands->records addObject:record];
+}
 
 @interface RNMetal4ComputeEncoder : NSObject <MTL4ComputeCommandEncoder>
 @property (nullable, copy, atomic) NSString *label;
@@ -344,6 +365,31 @@ static BOOL rn_mtl4_buffer_range(id<MTLBuffer> resource, id<MTLDevice> device,
     [_compute dispatchThreadgroupsWithIndirectBuffer:(id)buffer indirectBufferOffset:offset threadsPerThreadgroup:group];
     _stages |= MTLStageDispatch;
 }
+- (void)barrierAfterQueueStages:(MTLStages)after beforeStages:(MTLStages)before visibilityOptions:(MTL4VisibilityOptions)visibility {
+    RNMetal4CommandBuffer *owner = _owner;
+    rn_mtl4_require(owner && _compute, @"Encoder has ended");
+    if (rn_mtl4_barrier_needed(after, before, visibility)) rn_mtl4_add_barrier(owner);
+}
+- (void)barrierAfterStages:(MTLStages)after beforeQueueStages:(MTLStages)before visibilityOptions:(MTL4VisibilityOptions)visibility {
+    [self barrierAfterQueueStages:after beforeStages:before visibilityOptions:visibility];
+}
+- (void)barrierAfterEncoderStages:(MTLStages)after beforeEncoderStages:(MTLStages)before visibilityOptions:(MTL4VisibilityOptions)visibility {
+    [self barrierAfterQueueStages:after beforeStages:before visibilityOptions:visibility];
+}
+- (void)updateFence:(id<MTLFence>)fence afterEncoderStages:(MTLStages)stages {
+    RNMetal4CommandBuffer *owner = _owner;
+    rn_mtl4_require(owner && _compute, @"Encoder has ended");
+    rn_mtl4_require([fence isKindOfClass:[RedNaviMTLFence class]] && fence.device == owner.device,
+                    @"Fence belongs to another device");
+    if (rn_mtl4_barrier_needed(stages, MTLStageAll, MTL4VisibilityOptionDevice)) [_compute updateFence:fence];
+}
+- (void)waitForFence:(id<MTLFence>)fence beforeEncoderStages:(MTLStages)stages {
+    RNMetal4CommandBuffer *owner = _owner;
+    rn_mtl4_require(owner && _compute, @"Encoder has ended");
+    rn_mtl4_require([fence isKindOfClass:[RedNaviMTLFence class]] && fence.device == owner.device,
+                    @"Fence belongs to another device");
+    if (rn_mtl4_barrier_needed(MTLStageAll, stages, MTL4VisibilityOptionDevice)) [_compute waitForFence:fence];
+}
 - (void)copyFromBuffer:(id<MTLBuffer>)source sourceOffset:(NSUInteger)sourceOffset
               toBuffer:(id<MTLBuffer>)destination destinationOffset:(NSUInteger)destinationOffset
                   size:(NSUInteger)size {
@@ -401,9 +447,21 @@ NS_ASSUME_NONNULL_BEGIN
         recording = [RNMetal4Recording new];
         recording->commands = [[RedNaviMTLCommandBuffer alloc] initWithQueue:nil device:_device
                                                               executionQueue:nil handlers:nil];
+        recording->residencySets = [NSMutableSet new];
         recording->allocator = backing;
         backing->encoding = YES;
         backing->recordings++;
+    }
+}
+- (void)useResidencySet:(id<MTLResidencySet>)set {
+    [self useResidencySets:&set count:1];
+}
+- (void)useResidencySets:(const id<MTLResidencySet> _Nonnull [_Nonnull])sets count:(NSUInteger)count {
+    @synchronized (_device) {
+        rn_mtl4_require(recording && !recording->sealed, @"Command buffer must be recording");
+        NSMutableSet<RNMetal4ResidencySet *> *checked = [NSMutableSet setWithCapacity:count];
+        for (NSUInteger i = 0; i < count; i++) [checked addObject:rn_mtl4_check_residency_set(_device, sets[i])];
+        [recording->residencySets unionSet:checked];
     }
 }
 - (void)beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)allocator
@@ -454,12 +512,14 @@ NS_ASSUME_NONNULL_BEGIN
 
 @implementation RNMetal4Queue {
     dispatch_queue_t _worker;
+    NSMutableSet<RNMetal4ResidencySet *> *_residencySets;
     BOOL _failed; // Only touched by the queue worker.
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device label:(nullable NSString *)label {
     if ((self = [super init])) {
         _device = device;
         _label = [label copy];
+        _residencySets = [NSMutableSet new];
         dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_autorelease_frequency(
             DISPATCH_QUEUE_SERIAL, DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
         _worker = dispatch_queue_create("org.rednavi.metal4.queue", attr);
@@ -488,14 +548,40 @@ NS_ASSUME_NONNULL_BEGIN
             [buffers addObject:buffer];
         }
         NSMutableArray<RNMetal4Recording *> *batch = [NSMutableArray arrayWithCapacity:count];
+        NSMutableSet<id<MTLAllocation>> *queueAllocations = [NSMutableSet new];
+        for (RNMetal4ResidencySet *set in _residencySets) [queueAllocations addObjectsFromArray:[set committedAllocations]];
         for (RNMetal4CommandBuffer *buffer in buffers) {
-            [batch addObject:buffer->recording];
+            RNMetal4Recording *item = buffer->recording;
+            NSMutableSet<id<MTLAllocation>> *allocations = [queueAllocations mutableCopy];
+            for (RNMetal4ResidencySet *set in item->residencySets) [allocations addObjectsFromArray:[set committedAllocations]];
+            item->commands->metal4Allocations = allocations.allObjects;
+            [item->residencySets removeAllObjects];
+            [batch addObject:item];
             buffer->recording = nil;
         }
         dispatch_async(_worker, ^{
             for (RNMetal4Recording *item in batch) [self execute:item->commands];
             [batch removeAllObjects];
         });
+    }
+}
+- (void)addResidencySet:(id<MTLResidencySet>)set {
+    [self addResidencySets:&set count:1];
+}
+- (void)addResidencySets:(const id<MTLResidencySet> _Nonnull [_Nonnull])sets count:(NSUInteger)count {
+    @synchronized (_device) {
+        NSMutableSet<RNMetal4ResidencySet *> *combined = [_residencySets mutableCopy];
+        for (NSUInteger i = 0; i < count; i++) [combined addObject:rn_mtl4_check_residency_set(_device, sets[i])];
+        rn_mtl4_require(combined.count <= 32, @"Command queue supports at most 32 residency sets");
+        _residencySets = combined;
+    }
+}
+- (void)removeResidencySet:(id<MTLResidencySet>)set {
+    [self removeResidencySets:&set count:1];
+}
+- (void)removeResidencySets:(const id<MTLResidencySet> _Nonnull [_Nonnull])sets count:(NSUInteger)count {
+    @synchronized (_device) {
+        for (NSUInteger i = 0; i < count; i++) [_residencySets removeObject:sets[i]];
     }
 }
 - (void)commit:(const id<MTL4CommandBuffer> _Nonnull [_Nonnull])commandBuffers count:(NSUInteger)count
@@ -534,6 +620,12 @@ static BOOL rn_mtl4_enabled(NSError * _Nullable * _Nullable error) {
 }
 
 static void rn_mtl4_install(Class cls) {
+    Protocol *allocation = objc_getProtocol("MTLAllocation");
+    if (allocation) {
+        class_addProtocol([RedNaviMTLBuffer class], allocation);
+        class_addProtocol([RedNaviMTLTexture class], allocation);
+        class_addProtocol([RedNaviMTLHeap class], allocation);
+    }
     // The Objective-C new method family hands the caller a retained result.
     class_addMethod(cls, @selector(newMTL4CommandQueue), imp_implementationWithBlock(^uintptr_t(id device) {
         return rn_mtl4_enabled(NULL) ?
@@ -587,6 +679,12 @@ static void rn_mtl4_install(Class cls) {
             return 0;
         }
         return (uintptr_t)CFBridgingRetain([[RNMetal4Compiler alloc] initWithDevice:device label:descriptor.label]);
+    }), "@@:@^@");
+    class_addMethod(cls, @selector(newResidencySetWithDescriptor:error:),
+                    imp_implementationWithBlock(^uintptr_t(id device, MTLResidencySetDescriptor *descriptor, NSError * _Nullable * _Nullable error) {
+        if (!rn_mtl4_enabled(error)) return 0;
+        return (uintptr_t)CFBridgingRetain([[RNMetal4ResidencySet alloc] initWithDevice:device
+            label:descriptor.label capacity:descriptor.initialCapacity]);
     }), "@@:@^@");
 }
 

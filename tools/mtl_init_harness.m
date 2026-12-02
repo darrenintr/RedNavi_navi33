@@ -1842,6 +1842,7 @@ static int metal4ComputeTest(id<MTLDevice> device) {
     [table setAddress:input.gpuAddress + 256 atIndex:0];
     [table setAddress:output.gpuAddress + 256 atIndex:1];
     [encoder dispatchThreads:MTLSizeMake(16, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 1, 1)];
+    [encoder barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
     [table setAddress:output.gpuAddress + 512 atIndex:1];
     [encoder dispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 1, 1)];
     [encoder endEncoding];

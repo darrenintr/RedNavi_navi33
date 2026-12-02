@@ -63,6 +63,19 @@ static void test_metal4_recording(void) {
     RedNaviMTLBuffer *buffer = [RedNaviMTLBuffer new];
     buffer->dev = device;
     buffer->len = 128;
+    RNMetal4ResidencySet *commandSet = [[RNMetal4ResidencySet alloc] initWithDevice:device label:nil capacity:1];
+    [commandSet addAllocation:(id)buffer];
+    assert(commandSet.allocatedSize == 0 && commandSet.allocationCount == 1);
+    [commandSet commit];
+    assert(commandSet.allocatedSize == 128 && [commandSet containsAllocation:(id)buffer]);
+    [first useResidencySet:commandSet];
+    RNMetal4ResidencySet *queueSet = [[RNMetal4ResidencySet alloc] initWithDevice:device label:nil capacity:1];
+    RedNaviMTLBuffer *queueBuffer = [RedNaviMTLBuffer new];
+    queueBuffer->dev = device;
+    queueBuffer->len = 64;
+    [queueSet addAllocation:(id)queueBuffer];
+    [queueSet commit];
+    [queue addResidencySet:queueSet];
     assert(encoder.commandBuffer == first);
     expect_metal4_rejection(^{ [first endCommandBuffer]; });
     expect_metal4_rejection(^{ [encoder fillBuffer:(id)buffer range:NSMakeRange(NSUIntegerMax, 8) value:1]; });
@@ -96,6 +109,12 @@ static void test_metal4_recording(void) {
     [queue commit:batch count:2];
     assert(!first->recording && !second->recording);
     assert(secondBackend.status == MTLCommandBufferStatusNotEnqueued);
+    [queue removeResidencySet:queueSet];
+    [commandSet removeAllAllocations];
+    [commandSet commit];
+    assert(!commandSet.allocatedSize && !commandSet.allocationCount);
+    assert(firstBackend->metal4Allocations.count == 2 && [firstBackend->metal4Allocations containsObject:buffer]);
+    assert(secondBackend->metal4Allocations.count == 1 && [secondBackend->metal4Allocations containsObject:queueBuffer]);
     expect_metal4_rejection(^{ [allocator reset]; });
     dispatch_semaphore_signal(firstBackend->finish);
     assert(!dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
@@ -141,6 +160,7 @@ static void test_metal4_compute_bindings(void) {
     [table setAddress:0x1100 atIndex:0];
     [table setAddress:0x4000 atIndex:1];
     [encoder dispatchThreads:one threadsPerThreadgroup:one];
+    [encoder barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
     [table setAddress:0x4100 atIndex:1];
     [encoder dispatchThreadgroupsWithIndirectBuffer:0x1004 threadsPerThreadgroup:one];
     [table setAddress:0 atIndex:0];
@@ -149,8 +169,10 @@ static void test_metal4_compute_bindings(void) {
     [commands endCommandBuffer];
 
     NSArray *records = commands->recording->commands->records;
-    assert(records.count == 2);
-    RNDispatch *first = records[0], *second = records[1];
+    assert(records.count == 3);
+    RNDispatch *first = records[0], *second = records[2];
+    RNFenceOp *barrier = records[1];
+    assert(barrier->barrierOnly && !barrier->ticket);
     assert(first->bufs[0] == input && first->offs[0] == 256);
     assert(first->bufs[1] == output && first->offs[1] == 0);
     assert(first->texs[0] == texture && first->samps[0] == sampler);

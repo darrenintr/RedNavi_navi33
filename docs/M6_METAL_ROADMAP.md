@@ -18,8 +18,9 @@ On macOS 26, `RN_MTL_EXPERIMENTAL_METAL4=1` lets admitted processes use Metal 4 
 - The Metal 4 compiler builds source libraries and ordinary compute and color render pipelines through the existing AIR translator. The APIs support synchronous and asynchronous compilation and library function specialization.
 - Argument tables snapshot fixed buffer, texture and sampler bindings per dispatch or draw. Standalone buffers use Vulkan buffer device addresses when RADV enables them. Texture and sampler IDs resolve to fixed descriptors during encoding. Shader-visible bindless resource handles, heap and imported-buffer addresses, and dynamic attribute strides remain open.
 - The compute encoder supports buffer fill and copy, direct dispatch and indirect threadgroup dispatch. The render encoder supports color passes and direct indexed or non-indexed draws.
+- Fences and stage barriers order work in the supported compute, blit, vertex and fragment stages. Queue and command-buffer residency sets snapshot committed buffers, textures and heaps at submission and retain them through retirement.
 
-The plug-in keeps `supportsFamily:MTLGPUFamilyMetal4` false. Depth and stencil, drawable scheduling, residency sets, commit feedback, sparse resources, pipeline archives, mesh, ray tracing, tensors and the other family features still need implementation and conformance coverage.
+The plug-in keeps `supportsFamily:MTLGPUFamilyMetal4` false. Depth and stencil, drawable scheduling, commit feedback, sparse resources, pipeline archives, mesh, ray tracing, tensors and the other family features still need implementation and conformance coverage.
 
 Build with Xcode 26 and use the paired Navi 33 RADV ICD and AIR translator. The offscreen harness has cases for a private-buffer fill and a cross-queue copy, translated compute with argument-table updates and guard words, and a textured indexed draw with exact pixel readback. These cases need a macOS 26 run on the RX 7600.
 
