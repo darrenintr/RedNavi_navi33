@@ -90,6 +90,9 @@ const char *rn_vk_last_error(const rn_vk *vk);
 
 // Host-visible, host-coherent storage buffer, mapped for good.
 rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes);
+int rn_vk_supports_buffer_address(const rn_vk *vk);
+rn_vk_buffer *rn_vk_buffer_create_addressable(rn_vk *vk, size_t bytes, int private_storage);
+uint64_t rn_vk_buffer_address(const rn_vk_buffer *buffer);
 // Device-local storage buffer (MTLStorageModePrivate); rn_vk_buffer_contents returns NULL.
 rn_vk_buffer *rn_vk_buffer_create_private(rn_vk *vk, size_t bytes);
 int rn_vk_buffer_is_private(const rn_vk_buffer *b);

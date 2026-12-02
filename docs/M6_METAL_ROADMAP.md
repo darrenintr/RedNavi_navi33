@@ -11,16 +11,24 @@ Everything below is read directly from the current implementation and ranked fro
 
 2026-11-28 host checks (no RX 7600 execution): `make test-metal-descriptor-array`, `make test-metal-pipeline` and `make test-metal-command-lifecycle` cover fixed texel-buffer descriptor writes, vertex stride overrides, parallel encoding and drawable scheduling. The library tests look up function 8,193 and preserve a named constant after index 128. These checks do not validate rendered pixels.
 
-## Experimental Metal 4 transfers on Navi 33
+## Experimental Metal 4 on Navi 33
 
-On macOS 26, `RN_MTL_EXPERIMENTAL_METAL4=1` lets admitted processes create Metal 4 queues, command buffers and allocators on the RX 7600 RADV device (`1002:7480`). The Metal 4 compute encoder implements buffer fill and copy using the existing blit backend. A queue submits work asynchronously, retires its command buffers in order and can signal or wait on RedNavi events. The supported completion path is a shared event. The plug-in reports `supportsFamily:MTLGPUFamilyMetal4` as false. Shader dispatch, argument tables, residency sets, rendering and commit feedback remain open.
+On macOS 26, `RN_MTL_EXPERIMENTAL_METAL4=1` lets admitted processes use Metal 4 on the RX 7600 RADV device (`1002:7480`). Queues submit asynchronously, retire command buffers in order, and signal or wait on RedNavi events. The supported completion path is a shared event.
 
-Build with Xcode 26 and use the paired Navi 33 RADV ICD. The offscreen harness checks an aligned private-buffer fill, a copy with a cross-queue event dependency, command buffer reuse and all 256 readback bytes, including both guard regions. This case still needs a macOS 26 run on the RX 7600.
+- The Metal 4 compiler builds source libraries and ordinary compute and color render pipelines through the existing AIR translator. The APIs support synchronous and asynchronous compilation and library function specialization.
+- Argument tables snapshot fixed buffer, texture and sampler bindings per dispatch or draw. Standalone buffers use Vulkan buffer device addresses when RADV enables them. Texture and sampler IDs resolve to fixed descriptors during encoding. Shader-visible bindless resource handles, heap and imported-buffer addresses, and dynamic attribute strides remain open.
+- The compute encoder supports buffer fill and copy, direct dispatch and indirect threadgroup dispatch. The render encoder supports color passes and direct indexed or non-indexed draws.
+
+The plug-in keeps `supportsFamily:MTLGPUFamilyMetal4` false. Depth and stencil, drawable scheduling, residency sets, commit feedback, sparse resources, pipeline archives, mesh, ray tracing, tensors and the other family features still need implementation and conformance coverage.
+
+Build with Xcode 26 and use the paired Navi 33 RADV ICD and AIR translator. The offscreen harness has cases for a private-buffer fill and a cross-queue copy, translated compute with argument-table updates and guard words, and a textured indexed draw with exact pixel readback. These cases need a macOS 26 run on the RX 7600.
 
 ```sh
 make RN_MTL_OFFSCREEN_TEST=1 build/Release/Offscreen/RedNaviMTLDriver.bundle build/Release/mtl_init_harness
-RN_METAL_COMPUTE=1 RN_MTL_EXPERIMENTAL_METAL4=1 RN_METAL4_TRANSFER_TEST=1 \
-  build/Release/mtl_init_harness "$PWD/build/Release/Offscreen/RedNaviMTLDriver.bundle"
+for mode in TRANSFER COMPUTE RENDER; do
+  env RN_METAL_COMPUTE=1 RN_MTL_EXPERIMENTAL_METAL4=1 "RN_METAL4_${mode}_TEST=1" \
+    build/Release/mtl_init_harness "$PWD/build/Release/Offscreen/RedNaviMTLDriver.bundle" || break
+done
 ```
 
 ---

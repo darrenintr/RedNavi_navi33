@@ -32,7 +32,7 @@
     X(CreateDevice) X(GetDeviceProcAddr) X(GetPhysicalDeviceFeatures) X(GetPhysicalDeviceFeatures2) X(GetPhysicalDeviceFormatProperties) X(GetPhysicalDeviceImageFormatProperties) X(EnumerateDeviceExtensionProperties)
 #define DFUNCS(X) \
     X(CreatePipelineCache) X(GetPipelineCacheData) X(DestroyPipelineCache) X(MergePipelineCaches) \
-    X(DestroyDevice) X(GetDeviceQueue) X(CreateBuffer) X(DestroyBuffer) X(CreateBufferView) X(DestroyBufferView) X(GetBufferMemoryRequirements) X(AllocateMemory) X(FreeMemory) X(BindBufferMemory) X(MapMemory) \
+    X(DestroyDevice) X(GetDeviceQueue) X(CreateBuffer) X(DestroyBuffer) X(CreateBufferView) X(DestroyBufferView) X(GetBufferMemoryRequirements) X(AllocateMemory) X(FreeMemory) X(BindBufferMemory) X(MapMemory) X(GetBufferDeviceAddress) \
     X(CreateShaderModule) X(DestroyShaderModule) X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout) X(CreatePipelineLayout) X(DestroyPipelineLayout) \
     X(CreateComputePipelines) X(DestroyPipeline) \
     X(CreateDescriptorPool) X(DestroyDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) X(CreateCommandPool) \
@@ -117,6 +117,7 @@ struct rn_vk {
     VkPhysicalDeviceMemoryProperties mp;
     uint32_t apiVersion;
     int isNavi33;
+    int bufferDeviceAddress;
     VkDeviceSize storageAlign;
     VkDeviceSize uniformAlign;
     uint32_t maxUniformBufferRange;
@@ -524,6 +525,7 @@ struct rn_vk_buffer {
     void *map;
     size_t size;                              // the logical length the caller asked for: every range check uses it
     size_t capacity;                          // the bytes of a pooled host buffer's VkBuffer when they are more than `size` (0: exactly `size`)
+    VkDeviceAddress address;
     uint8_t deviceLocal;
     uint8_t needsZero;
     uint8_t externalHost;
@@ -1750,6 +1752,8 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
         r = vk->CreateDevice(vk->pd, &dci, NULL, &vk->dev);
     }
     if (r != VK_SUCCESS) { seterr(err, errlen, "vkCreateDevice", r); goto fail; }
+    vk->bufferDeviceAddress = vk->videoEnabled ? vk->videoFeatures12.bufferDeviceAddress :
+        (dci.pNext && want12.bufferDeviceAddress);
 #define X(n) vk->n = (PFN_vk##n)vk->GetDeviceProcAddr(vk->dev, "vk" #n);
     DFUNCS(X)
 #undef X
@@ -2484,6 +2488,53 @@ fail:
     rn_vk_buffer_destroy(vk, b);
     return NULL;
 }
+int rn_vk_supports_buffer_address(const rn_vk *vk) {
+    return vk && vk->bufferDeviceAddress && vk->GetBufferDeviceAddress;
+}
+
+rn_vk_buffer *rn_vk_buffer_create_addressable(rn_vk *vk, size_t bytes, int privateStorage) {
+    if (!rn_vk_supports_buffer_address(vk) || !bytes) return NULL;
+    rn_vk_buffer *buffer = calloc(1, sizeof(*buffer));
+    if (!buffer) return NULL;
+    buffer->size = bytes;
+    buffer->deviceLocal = privateStorage != 0;
+    buffer->noCache = 1;
+    if (privateStorage) mark_buffer_needs_zero(vk, buffer);
+    VkBufferCreateInfo info = buffer_info(bytes);
+    info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    if (vk->CreateBuffer(vk->dev, &info, NULL, &buffer->buf) != VK_SUCCESS) goto fail;
+    VkMemoryRequirements req;
+    vk->GetBufferMemoryRequirements(vk->dev, buffer->buf, &req);
+    const int hostType = host_memory_type(vk, req.memoryTypeBits);
+    const int type = privateStorage ? device_local_memory_type(vk, req.memoryTypeBits) : hostType;
+    if (type < 0) goto fail;
+    const VkMemoryAllocateFlagsInfo flags = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+        .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+    VkMemoryAllocateInfo allocation = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &flags,
+        .allocationSize = req.size, .memoryTypeIndex = (uint32_t)type};
+    VkResult result = allocate_memory(vk, "addressable_buffer", &allocation, &buffer->mem);
+    if (result != VK_SUCCESS && reclaim_drain(vk))
+        result = allocate_memory(vk, "addressable_buffer", &allocation, &buffer->mem);
+    if (result != VK_SUCCESS && privateStorage && hostType >= 0 && hostType != type) {
+        allocation.memoryTypeIndex = (uint32_t)hostType;
+        result = allocate_memory(vk, "addressable_buffer_gtt", &allocation, &buffer->mem);
+    }
+    if (result != VK_SUCCESS || vk->BindBufferMemory(vk->dev, buffer->buf, buffer->mem, 0) != VK_SUCCESS)
+        goto fail;
+    const VkBufferDeviceAddressInfo query = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+        .buffer = buffer->buf};
+    buffer->address = vk->GetBufferDeviceAddress(vk->dev, &query);
+    if (!buffer->address || bytes > UINT64_MAX - buffer->address) goto fail;
+    if (!privateStorage && map_memory(vk, "addressable_buffer", buffer->mem, req.size, &buffer->map) != VK_SUCCESS)
+        goto fail;
+    return buffer;
+fail:
+    rn_vk_buffer_destroy(vk, buffer);
+    return NULL;
+}
+
+uint64_t rn_vk_buffer_address(const rn_vk_buffer *buffer) { return buffer ? buffer->address : 0; }
+
 int rn_vk_buffer_is_private(const rn_vk_buffer *b) { return b && (b->deviceLocal || !b->map); }
 void *rn_vk_buffer_contents(rn_vk_buffer *b) { return b ? b->map : NULL; }
 size_t rn_vk_buffer_length(const rn_vk_buffer *b) { return b ? b->size : 0; }

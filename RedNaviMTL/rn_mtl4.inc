@@ -3,10 +3,207 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-// The initial Metal 4 path records buffer transfers into the existing Metal
-// backend. Each Metal 4 queue serializes submissions through GPU retirement.
+// Metal 4 encoders record work into the existing RADV-backed command stream.
 static void rn_mtl4_require(BOOL valid, NSString *reason) {
     if (!valid) [NSException raise:NSInvalidArgumentException format:@"%@", reason];
+}
+
+@interface RNMetal4AddressSpace : NSObject {
+@public
+    NSMutableIndexSet *addresses;
+    NSMapTable<NSNumber *, RedNaviMTLBuffer *> *buffers;
+    NSMapTable<NSNumber *, id> *resources;
+}
+@end
+
+@implementation RNMetal4AddressSpace
+- (instancetype)init {
+    if ((self = [super init])) {
+        addresses = [NSMutableIndexSet new];
+        buffers = [NSMapTable strongToWeakObjectsMapTable];
+        resources = [NSMapTable strongToWeakObjectsMapTable];
+    }
+    return self;
+}
+@end
+
+static char rn_mtl4_address_space_key;
+
+// Called with the device lock held.
+static RNMetal4AddressSpace *rn_mtl4_address_space(id<MTLDevice> device) {
+    RNMetal4AddressSpace *space = objc_getAssociatedObject(device, &rn_mtl4_address_space_key);
+    if (!space) {
+        space = [RNMetal4AddressSpace new];
+        objc_setAssociatedObject(device, &rn_mtl4_address_space_key, space, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return space;
+}
+
+static uint64_t rn_mtl4_publish_address(RedNaviMTLBuffer *buffer, uint64_t address) {
+    if (!address || address >= NSNotFound || !buffer->len) return 0;
+    @synchronized (buffer->dev) {
+        if (!buffer->publishedAddress) {
+            RNMetal4AddressSpace *space = rn_mtl4_address_space(buffer->dev);
+            [space->addresses addIndex:address];
+            [space->buffers setObject:buffer forKey:@(address)];
+            buffer->publishedAddress = address;
+        }
+    }
+    return address;
+}
+
+static void rn_mtl4_remove_address(RedNaviMTLBuffer *buffer) {
+    @synchronized (buffer->dev) {
+        RNMetal4AddressSpace *space = objc_getAssociatedObject(buffer->dev, &rn_mtl4_address_space_key);
+        [space->addresses removeIndex:buffer->publishedAddress];
+        [space->buffers removeObjectForKey:@(buffer->publishedAddress)];
+    }
+}
+
+static RedNaviMTLBuffer * _Nullable rn_mtl4_resolve_address(id<MTLDevice> device, MTLGPUAddress address, NSUInteger *offset) {
+    @synchronized (device) {
+        RNMetal4AddressSpace *space = objc_getAssociatedObject(device, &rn_mtl4_address_space_key);
+        if (!space || !address || address >= NSNotFound) return nil;
+        const NSUInteger base = [space->addresses indexLessThanOrEqualToIndex:address];
+        if (base == NSNotFound) return nil;
+        RedNaviMTLBuffer *buffer = [space->buffers objectForKey:@(base)];
+        if (!buffer || address - base >= buffer->len) return nil;
+        *offset = address - base;
+        return buffer;
+    }
+}
+
+static MTLResourceID rn_mtl4_publish_resource(id<MTLDevice> device, id resource, uint64_t *identifier) {
+    // These IDs are resolved to fixed Vulkan descriptors while encoding a draw
+    // or dispatch. They are not shader-visible Vulkan descriptor addresses.
+    static atomic_uint_fast64_t next = 1;
+    @synchronized (device) {
+        if (!*identifier) {
+            *identifier = atomic_fetch_add_explicit(&next, 1, memory_order_relaxed);
+            RNMetal4AddressSpace *space = rn_mtl4_address_space(device);
+            [space->resources setObject:resource forKey:@(*identifier)];
+        }
+        return (MTLResourceID){*identifier};
+    }
+}
+
+static void rn_mtl4_remove_resource(id<MTLDevice> device, uint64_t identifier) {
+    @synchronized (device) {
+        RNMetal4AddressSpace *space = objc_getAssociatedObject(device, &rn_mtl4_address_space_key);
+        [space->resources removeObjectForKey:@(identifier)];
+    }
+}
+
+static id _Nullable rn_mtl4_resolve_resource(id<MTLDevice> device, MTLResourceID identifier) {
+    @synchronized (device) {
+        RNMetal4AddressSpace *space = objc_getAssociatedObject(device, &rn_mtl4_address_space_key);
+        return space ? [space->resources objectForKey:@(identifier._impl)] : nil;
+    }
+}
+
+@interface RNMetal4ArgumentTable : NSObject <MTL4ArgumentTable> {
+@public
+    NSUInteger bufferCount, textureCount, samplerCount;
+    __weak RedNaviMTLBuffer * _Nullable buffers[RN_MTL_MAX_BUFFERS];
+    __weak RedNaviMTLTexture * _Nullable textures[RN_MTL_MAX_TEXTURES];
+    __weak RedNaviMTLSamplerState * _Nullable samplers[RN_MTL_MAX_SAMPLERS];
+    NSUInteger offsets[RN_MTL_MAX_BUFFERS];
+}
+@property (readonly) id<MTLDevice> device;
+@property (nullable, readonly, nonatomic) NSString *label;
+- (instancetype)initWithDevice:(id<MTLDevice>)device bufferCount:(NSUInteger)count textureCount:(NSUInteger)textures
+                  samplerCount:(NSUInteger)samplers label:(nullable NSString *)label;
+@end
+
+@implementation RNMetal4ArgumentTable
+- (instancetype)initWithDevice:(id<MTLDevice>)device bufferCount:(NSUInteger)count textureCount:(NSUInteger)ntextures
+                  samplerCount:(NSUInteger)nsamplers label:(nullable NSString *)label {
+    if ((self = [super init])) {
+        _device = device;
+        _label = [label copy];
+        bufferCount = count;
+        textureCount = ntextures;
+        samplerCount = nsamplers;
+    }
+    return self;
+}
+- (void)setAddress:(MTLGPUAddress)address atIndex:(NSUInteger)index {
+    rn_mtl4_require(index < bufferCount, @"Buffer index is outside the argument table");
+    NSUInteger offset = 0;
+    RedNaviMTLBuffer *buffer = rn_mtl4_resolve_address(_device, address, &offset);
+    rn_mtl4_require(!address || buffer, @"GPU address is outside a live buffer on this device");
+    @synchronized (self) {
+        buffers[index] = buffer;
+        offsets[index] = offset;
+    }
+}
+- (void)setTexture:(MTLResourceID)identifier atIndex:(NSUInteger)index {
+    rn_mtl4_require(index < textureCount, @"Texture index is outside the argument table");
+    id texture = rn_mtl4_resolve_resource(_device, identifier);
+    rn_mtl4_require(!identifier._impl || [texture isKindOfClass:[RedNaviMTLTexture class]],
+                    @"Texture identifier is invalid for this device");
+    @synchronized (self) { textures[index] = texture; }
+}
+- (void)setSamplerState:(MTLResourceID)identifier atIndex:(NSUInteger)index {
+    rn_mtl4_require(index < samplerCount, @"Sampler index is outside the argument table");
+    id sampler = rn_mtl4_resolve_resource(_device, identifier);
+    rn_mtl4_require(!identifier._impl || [sampler isKindOfClass:[RedNaviMTLSamplerState class]],
+                    @"Sampler identifier is invalid for this device");
+    @synchronized (self) { samplers[index] = sampler; }
+}
+@end
+
+typedef struct {
+    __strong RedNaviMTLBuffer * _Nullable buffers[RN_MTL_MAX_BUFFERS];
+    __strong RedNaviMTLTexture * _Nullable textures[RN_MTL_MAX_TEXTURES];
+    __strong RedNaviMTLSamplerState * _Nullable samplers[RN_MTL_MAX_SAMPLERS];
+    NSUInteger offsets[RN_MTL_MAX_BUFFERS];
+} RNMetal4BindingSnapshot;
+
+static void rn_mtl4_snapshot_bindings(RNMetal4ArgumentTable * _Nullable table, RNMetal4BindingSnapshot *snapshot) {
+    if (!table) return;
+    @synchronized (table) {
+        for (NSUInteger i = 0; i < table->bufferCount; i++) {
+            snapshot->buffers[i] = table->buffers[i];
+            snapshot->offsets[i] = table->offsets[i];
+        }
+        for (NSUInteger i = 0; i < table->textureCount; i++) snapshot->textures[i] = table->textures[i];
+        for (NSUInteger i = 0; i < table->samplerCount; i++) snapshot->samplers[i] = table->samplers[i];
+    }
+}
+
+static void rn_mtl4_validate_bindings(const RNMetal4BindingSnapshot *snapshot, unsigned n,
+                                     const unsigned *kinds, const unsigned *indices, const unsigned *counts) {
+    for (unsigned i = 0; i < n; i++) {
+        const unsigned kind = kinds[i] & 0xff;
+        if (kind == RN_VK_STATIC_SAMPLER || kind == RN_AIR_NULL_TEXTURE || kind == RN_AIR_COLOR_INPUT ||
+            kind == RN_MTL_KERNEL_CONSTANTS) continue;
+        const unsigned first = indices[i];
+        const unsigned count = kind == RN_VK_STORAGE_MIP_CHAIN ? 1u : MAX(1u, counts[i]);
+        switch (kind) {
+        case RN_VK_BUFFER: case RN_VK_UNIFORM_BUFFER:
+            rn_mtl4_require(first < RN_MTL_MAX_BUFFERS && count <= RN_MTL_MAX_BUFFERS - first,
+                            @"Pipeline buffer range is outside the supported slots");
+            for (unsigned j = 0; j < count; j++)
+                rn_mtl4_require(snapshot->buffers[first + j] != nil, @"A pipeline buffer binding is missing or expired");
+            break;
+        case RN_VK_SAMPLED_IMAGE: case RN_VK_STORAGE_IMAGE: case RN_VK_UNIFORM_TEXEL_BUFFER:
+        case RN_VK_STORAGE_TEXEL_BUFFER: case RN_VK_STORAGE_MIP_CHAIN:
+            rn_mtl4_require(first < RN_MTL_MAX_TEXTURES && count <= RN_MTL_MAX_TEXTURES - first,
+                            @"Pipeline texture range is outside the supported slots");
+            for (unsigned j = 0; j < count; j++)
+                rn_mtl4_require(snapshot->textures[first + j] != nil, @"A pipeline texture binding is missing or expired");
+            break;
+        case RN_VK_SAMPLER:
+            rn_mtl4_require(first < RN_MTL_MAX_SAMPLERS && count <= RN_MTL_MAX_SAMPLERS - first,
+                            @"Pipeline sampler range is outside the supported slots");
+            for (unsigned j = 0; j < count; j++)
+                rn_mtl4_require(snapshot->samplers[first + j] != nil, @"A pipeline sampler binding is missing or expired");
+            break;
+        default:
+            rn_mtl4_require(NO, @"Metal 4 pipeline requires an unsupported binding type");
+        }
+    }
 }
 
 @interface RNMetal4Allocator : NSObject <MTL4CommandAllocator> {
@@ -62,11 +259,11 @@ static void rn_mtl4_require(BOOL valid, NSString *reason) {
 - (instancetype)initWithDevice:(id<MTLDevice>)device;
 @end
 
-@interface RNMetal4TransferEncoder : NSObject <MTL4ComputeCommandEncoder>
+@interface RNMetal4ComputeEncoder : NSObject <MTL4ComputeCommandEncoder>
 @property (nullable, copy, atomic) NSString *label;
 @property (nullable, readonly, nonatomic) id<MTL4CommandBuffer> commandBuffer;
 - (instancetype)initWithCommandBuffer:(RNMetal4CommandBuffer *)commandBuffer
-                               backing:(id<MTLBlitCommandEncoder>)backing;
+                               backing:(RedNaviMTLCommandBuffer *)backing;
 @end
 
 static BOOL rn_mtl4_buffer_range(id<MTLBuffer> resource, id<MTLDevice> device,
@@ -76,49 +273,119 @@ static BOOL rn_mtl4_buffer_range(id<MTLBuffer> resource, id<MTLDevice> device,
     return buffer->dev == device && offset <= buffer->len && size <= buffer->len - offset;
 }
 
-@implementation RNMetal4TransferEncoder {
+@implementation RNMetal4ComputeEncoder {
     __weak RNMetal4CommandBuffer *_owner;
-    id<MTLBlitCommandEncoder> _backing;
+    id<MTLBlitCommandEncoder> _blit;
+    id<MTLComputeCommandEncoder> _compute;
+    RNMetal4ArgumentTable *_arguments;
+    RedNaviMTLComputePipelineState *_pipeline;
+    MTLStages _stages;
 }
 - (instancetype)initWithCommandBuffer:(RNMetal4CommandBuffer *)commandBuffer
-                               backing:(id<MTLBlitCommandEncoder>)backing {
+                               backing:(RedNaviMTLCommandBuffer *)backing {
     if ((self = [super init])) {
         _owner = commandBuffer;
-        _backing = backing;
+        _blit = [backing blitCommandEncoder];
+        _compute = [backing computeCommandEncoder];
     }
     return self;
 }
 - (nullable id<MTL4CommandBuffer>)commandBuffer { return _owner; }
+- (MTLStages)stages { return _stages; }
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
+    RNMetal4CommandBuffer *owner = _owner;
+    rn_mtl4_require(owner && _compute, @"Encoder has ended");
+    rn_mtl4_require([state isKindOfClass:[RedNaviMTLComputePipelineState class]] && state.device == owner.device,
+                    @"Compute pipeline belongs to another device");
+    _pipeline = (RedNaviMTLComputePipelineState *)state;
+    [_compute setComputePipelineState:state];
+}
+- (void)setArgumentTable:(nullable id<MTL4ArgumentTable>)argumentTable {
+    RNMetal4CommandBuffer *owner = _owner;
+    rn_mtl4_require(owner && _compute, @"Encoder has ended");
+    rn_mtl4_require(!argumentTable ||
+                    ([argumentTable isKindOfClass:[RNMetal4ArgumentTable class]] && argumentTable.device == owner.device),
+                    @"Argument table belongs to another device");
+    _arguments = (RNMetal4ArgumentTable *)argumentTable;
+}
+- (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
+    rn_mtl4_require(_owner && _compute, @"Encoder has ended");
+    rn_mtl4_require(index < RN_MTL_MAX_THREADGROUP && length <= UINT32_MAX && !(length % 16),
+                    @"Threadgroup memory index or length is invalid");
+    [_compute setThreadgroupMemoryLength:length atIndex:index];
+}
+- (void)applyDispatchBindings {
+    rn_mtl4_require(_owner && _compute && _pipeline, @"Dispatch needs an open encoder and a compute pipeline");
+    RNMetal4BindingSnapshot snapshot = {0};
+    // Weak table entries leave lifetime with the caller until encoding retains the resources.
+    rn_mtl4_snapshot_bindings(_arguments, &snapshot);
+    rn_mtl4_validate_bindings(&snapshot, _pipeline->nbind, _pipeline->kind, _pipeline->metalIndex, _pipeline->count);
+    for (NSUInteger i = 0; i < RN_MTL_MAX_BUFFERS; i++)
+        [_compute setBuffer:(id)snapshot.buffers[i] offset:snapshot.offsets[i] atIndex:i];
+    for (NSUInteger i = 0; i < RN_MTL_MAX_TEXTURES; i++) [_compute setTexture:(id)snapshot.textures[i] atIndex:i];
+    for (NSUInteger i = 0; i < RN_MTL_MAX_SAMPLERS; i++) [_compute setSamplerState:(id)snapshot.samplers[i] atIndex:i];
+}
+- (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)group {
+    [self applyDispatchBindings];
+    [_compute dispatchThreads:threads threadsPerThreadgroup:group];
+    _stages |= MTLStageDispatch;
+}
+- (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)group {
+    [self applyDispatchBindings];
+    [_compute dispatchThreadgroups:groups threadsPerThreadgroup:group];
+    _stages |= MTLStageDispatch;
+}
+- (void)dispatchThreadgroupsWithIndirectBuffer:(MTLGPUAddress)address threadsPerThreadgroup:(MTLSize)group {
+    [self applyDispatchBindings];
+    NSUInteger offset = 0;
+    RedNaviMTLBuffer *buffer = rn_mtl4_resolve_address(_owner.device, address, &offset);
+    rn_mtl4_require(buffer && !(address % 4) && sizeof(MTLDispatchThreadgroupsIndirectArguments) <= buffer->len - offset,
+                    @"Indirect dispatch range is outside a live buffer or misaligned");
+    [_compute dispatchThreadgroupsWithIndirectBuffer:(id)buffer indirectBufferOffset:offset threadsPerThreadgroup:group];
+    _stages |= MTLStageDispatch;
+}
 - (void)copyFromBuffer:(id<MTLBuffer>)source sourceOffset:(NSUInteger)sourceOffset
               toBuffer:(id<MTLBuffer>)destination destinationOffset:(NSUInteger)destinationOffset
                   size:(NSUInteger)size {
     RNMetal4CommandBuffer *owner = _owner;
-    rn_mtl4_require(owner && _backing, @"Encoder has ended");
+    rn_mtl4_require(owner && _blit, @"Encoder has ended");
     rn_mtl4_require(rn_mtl4_buffer_range(source, owner.device, sourceOffset, size) &&
                     rn_mtl4_buffer_range(destination, owner.device, destinationOffset, size),
                     @"Buffer range or device is invalid");
-    if (size) [_backing copyFromBuffer:source sourceOffset:sourceOffset toBuffer:destination
-                     destinationOffset:destinationOffset size:size];
+    if (size) {
+        [_blit copyFromBuffer:source sourceOffset:sourceOffset toBuffer:destination
+            destinationOffset:destinationOffset size:size];
+        _stages |= MTLStageBlit;
+    }
 }
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
     RNMetal4CommandBuffer *owner = _owner;
-    rn_mtl4_require(owner && _backing, @"Encoder has ended");
+    rn_mtl4_require(owner && _blit, @"Encoder has ended");
     rn_mtl4_require(range.length && rn_mtl4_buffer_range(buffer, owner.device, range.location, range.length),
                     @"Fill range or buffer device is invalid");
-    [_backing fillBuffer:buffer range:range value:value];
+    [_blit fillBuffer:buffer range:range value:value];
+    _stages |= MTLStageBlit;
 }
 - (void)endEncoding {
     RNMetal4CommandBuffer *owner = _owner;
     @synchronized (owner.device) {
-        rn_mtl4_require(owner && _backing, @"Encoder has ended");
-        _backing.label = self.label;
-        [_backing endEncoding];
-        _backing = nil;
+        rn_mtl4_require(owner && _blit, @"Encoder has ended");
+        _compute.label = _blit.label = self.label;
+        [_compute endEncoding];
+        [_blit endEncoding];
+        _compute = nil;
+        _blit = nil;
+        _pipeline = nil;
+        _arguments = nil;
         _owner = nil;
         owner->encoderOpen = NO;
     }
 }
 @end
+
+NS_ASSUME_NONNULL_END
+#include "rn_mtl4_render.inc"
+NS_ASSUME_NONNULL_BEGIN
 
 @implementation RNMetal4CommandBuffer
 - (instancetype)initWithDevice:(id<MTLDevice>)device {
@@ -149,8 +416,7 @@ static BOOL rn_mtl4_buffer_range(id<MTLBuffer> resource, id<MTLDevice> device,
         rn_mtl4_require(recording && !recording->sealed && !encoderOpen,
                         @"Command buffer is not ready to start encoding");
         encoderOpen = YES;
-        return [[RNMetal4TransferEncoder alloc] initWithCommandBuffer:self
-                                                              backing:[recording->commands blitCommandEncoder]];
+        return [[RNMetal4ComputeEncoder alloc] initWithCommandBuffer:self backing:recording->commands];
     }
 }
 - (void)endCommandBuffer {
@@ -163,7 +429,20 @@ static BOOL rn_mtl4_buffer_range(id<MTLBuffer> resource, id<MTLDevice> device,
     }
 }
 - (nullable id<MTL4RenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)descriptor {
-    return nil;
+    return [self renderCommandEncoderWithDescriptor:descriptor options:MTL4RenderEncoderOptionNone];
+}
+- (nullable id<MTL4RenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)descriptor
+                                                                    options:(MTL4RenderEncoderOptions)options {
+    @synchronized (_device) {
+        rn_mtl4_require(recording && !recording->sealed && !encoderOpen,
+                        @"Command buffer is not ready to start encoding");
+        if (options != MTL4RenderEncoderOptionNone) return nil;
+        MTLRenderPassDescriptor *pass = rn_mtl4_render_pass(_device, descriptor);
+        id<MTLRenderCommandEncoder> backing = pass ? [recording->commands renderCommandEncoderWithDescriptor:pass] : nil;
+        if (!backing) return nil;
+        encoderOpen = YES;
+        return [[RNMetal4RenderEncoder alloc] initWithCommandBuffer:self backing:backing];
+    }
 }
 @end
 
@@ -241,9 +520,12 @@ static BOOL rn_mtl4_buffer_range(id<MTLBuffer> resource, id<MTLDevice> device,
 }
 @end
 
+NS_ASSUME_NONNULL_END
+#include "rn_mtl4_compiler.inc"
+NS_ASSUME_NONNULL_BEGIN
+
 static BOOL rn_mtl4_enabled(NSError * _Nullable * _Nullable error) {
-    const char *optIn = getenv("RN_MTL_EXPERIMENTAL_METAL4");
-    if (optIn && !strcmp(optIn, "1") && rn_gate() && rn_vk_is_navi33(rn_vk_shared())) return YES;
+    if (rn_mtl4_requested() && rn_gate() && rn_vk_is_navi33(rn_vk_shared())) return YES;
     if (error) *error = [NSError errorWithDomain:MTLCommandBufferErrorDomain
                                            code:MTLCommandBufferErrorInternal
                                        userInfo:@{NSLocalizedDescriptionKey:
@@ -281,6 +563,31 @@ static void rn_mtl4_install(Class cls) {
         return rn_mtl4_enabled(NULL) ?
             (uintptr_t)CFBridgingRetain([[RNMetal4CommandBuffer alloc] initWithDevice:device]) : 0;
     }), "@@:");
+    class_addMethod(cls, @selector(newArgumentTableWithDescriptor:error:),
+                    imp_implementationWithBlock(^uintptr_t(id device, MTL4ArgumentTableDescriptor *descriptor, NSError * _Nullable * _Nullable error) {
+        if (!rn_mtl4_enabled(error)) return 0;
+        if (!descriptor || descriptor.maxBufferBindCount > RN_MTL_MAX_BUFFERS || descriptor.maxTextureBindCount > RN_MTL_MAX_TEXTURES ||
+            descriptor.maxSamplerStateBindCount > RN_MTL_MAX_SAMPLERS || descriptor.supportAttributeStrides) {
+            rn_mtl4_library_error(error, @"The argument table requests unsupported binding counts or attribute strides");
+            return 0;
+        }
+        if (descriptor.maxBufferBindCount && !rn_vk_supports_buffer_address(rn_vk_shared())) {
+            rn_mtl4_library_error(error, @"RADV did not enable Vulkan buffer device addresses");
+            return 0;
+        }
+        return (uintptr_t)CFBridgingRetain([[RNMetal4ArgumentTable alloc] initWithDevice:device
+            bufferCount:descriptor.maxBufferBindCount textureCount:descriptor.maxTextureBindCount
+            samplerCount:descriptor.maxSamplerStateBindCount label:descriptor.label]);
+    }), "@@:@^@");
+    class_addMethod(cls, @selector(newCompilerWithDescriptor:error:),
+                    imp_implementationWithBlock(^uintptr_t(id device, MTL4CompilerDescriptor *descriptor, NSError * _Nullable * _Nullable error) {
+        if (!rn_mtl4_enabled(error)) return 0;
+        if (descriptor.pipelineDataSetSerializer) {
+            rn_mtl4_library_error(error, @"Pipeline data set serialization is unavailable");
+            return 0;
+        }
+        return (uintptr_t)CFBridgingRetain([[RNMetal4Compiler alloc] initWithDevice:device label:descriptor.label]);
+    }), "@@:@^@");
 }
 
 NS_ASSUME_NONNULL_END

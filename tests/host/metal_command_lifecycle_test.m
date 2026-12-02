@@ -101,6 +101,63 @@ static void test_metal4_recording(void) {
     assert(!dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
     puts("Metal 4 recording lifecycle and ordered submission: PASS");
 }
+
+static void test_metal4_compute_bindings(void) {
+    id<MTLDevice> device = (id)[NSObject new];
+    RNMetal4Allocator *allocator = [[RNMetal4Allocator alloc] initWithDevice:device label:nil];
+    RNMetal4CommandBuffer *commands = [[RNMetal4CommandBuffer alloc] initWithDevice:device];
+    RNMetal4ArgumentTable *table = [[RNMetal4ArgumentTable alloc] initWithDevice:device bufferCount:2 textureCount:1 samplerCount:1 label:nil];
+    RedNaviMTLBuffer *input = [RedNaviMTLBuffer new], *output = [RedNaviMTLBuffer new];
+    input->dev = output->dev = device;
+    input->len = output->len = 512;
+    assert(rn_mtl4_publish_address(input, 0x1000) == 0x1000);
+    assert(rn_mtl4_publish_address(output, 0x4000) == 0x4000);
+    expect_metal4_rejection(^{ [table setAddress:0x1200 atIndex:0]; });
+    expect_metal4_rejection(^{ [table setAddress:0x1000 atIndex:2]; });
+    NSUInteger offset = 0;
+    assert(!rn_mtl4_resolve_address((id)[NSObject new], 0x1000, &offset));
+
+    RedNaviMTLComputePipelineState *pipeline = [RedNaviMTLComputePipelineState new];
+    pipeline->dev = device;
+    pipeline->nbind = 4;
+    pipeline->kind[0] = pipeline->kind[1] = RN_VK_BUFFER;
+    pipeline->metalIndex[1] = 1;
+    pipeline->kind[2] = RN_VK_SAMPLED_IMAGE;
+    pipeline->kind[3] = RN_VK_SAMPLER;
+    RedNaviMTLTexture *texture = [RedNaviMTLTexture new];
+    RedNaviMTLSamplerState *sampler = [RedNaviMTLSamplerState new];
+    texture->dev = sampler->dev = device;
+    MTLResourceID textureID = rn_mtl4_publish_resource(device, texture, &texture->publishedResourceID);
+    MTLResourceID samplerID = rn_mtl4_publish_resource(device, sampler, &sampler->publishedResourceID);
+    expect_metal4_rejection(^{ [table setTexture:samplerID atIndex:0]; });
+    [table setTexture:textureID atIndex:0];
+    [table setSamplerState:samplerID atIndex:0];
+    [commands beginCommandBufferWithAllocator:allocator];
+    id<MTL4ComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+    [encoder setComputePipelineState:(id)pipeline];
+    [encoder setArgumentTable:table];
+    const MTLSize one = MTLSizeMake(1, 1, 1);
+    expect_metal4_rejection(^{ [encoder dispatchThreads:one threadsPerThreadgroup:one]; });
+    [table setAddress:0x1100 atIndex:0];
+    [table setAddress:0x4000 atIndex:1];
+    [encoder dispatchThreads:one threadsPerThreadgroup:one];
+    [table setAddress:0x4100 atIndex:1];
+    [encoder dispatchThreadgroupsWithIndirectBuffer:0x1004 threadsPerThreadgroup:one];
+    [table setAddress:0 atIndex:0];
+    assert(encoder.stages == MTLStageDispatch);
+    [encoder endEncoding];
+    [commands endCommandBuffer];
+
+    NSArray *records = commands->recording->commands->records;
+    assert(records.count == 2);
+    RNDispatch *first = records[0], *second = records[1];
+    assert(first->bufs[0] == input && first->offs[0] == 256);
+    assert(first->bufs[1] == output && first->offs[1] == 0);
+    assert(first->texs[0] == texture && first->samps[0] == sampler);
+    assert(second->bufs[1] == output && second->offs[1] == 256);
+    assert(second->indirect == input && second->offset == 4);
+    puts("Metal 4 address ranges and dispatch binding snapshots: PASS");
+}
 #endif
 
 static void test_callbacks(void) {
@@ -4084,6 +4141,7 @@ int main(int argc, char **argv, char **envp) {
         test_submitted();
 #if __has_include(<Metal/MTL4CommandQueue.h>)
         test_metal4_recording();
+        test_metal4_compute_bindings();
 #endif
         test_reservation();
         test_texture_idle_and_surface_reads();

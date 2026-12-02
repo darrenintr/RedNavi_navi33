@@ -2829,6 +2829,55 @@ static VkResult arena_map_mem(VkDevice d, VkDeviceMemory m, VkDeviceSize o, VkDe
     return VK_SUCCESS;
 }
 
+static VkDeviceAddress address_result;
+static VkResult address_create_buf(VkDevice device, const VkBufferCreateInfo *info, const VkAllocationCallbacks *callbacks, VkBuffer *buffer) {
+    assert(info->usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    return arena_create_buf(device, info, callbacks, buffer);
+}
+static VkResult address_alloc_mem(VkDevice device, const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *callbacks, VkDeviceMemory *memory) {
+    const VkMemoryAllocateFlagsInfo *flags = info->pNext;
+    assert(flags && flags->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO);
+    assert(flags->flags == VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT);
+    return arena_alloc_mem(device, info, callbacks, memory);
+}
+static VkDeviceAddress address_query(VkDevice device, const VkBufferDeviceAddressInfo *info) {
+    (void)device;
+    assert(info->sType == VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO && info->buffer);
+    return address_result;
+}
+static void test_addressable_buffers(void) {
+    rn_vk vk;
+    init_slab_mock_vk(&vk);
+    vk.CreateBuffer = address_create_buf;
+    vk.GetBufferMemoryRequirements = arena_buf_reqs;
+    vk.AllocateMemory = address_alloc_mem;
+    vk.FreeMemory = arena_free_mem;
+    vk.MapMemory = arena_map_mem;
+    vk.GetBufferDeviceAddress = address_query;
+    assert(!rn_vk_buffer_create_addressable(&vk, 256, 0));
+
+    vk.bufferDeviceAddress = 1;
+    address_result = UINT64_C(0x100008000);
+    rn_vk_buffer *shared = rn_vk_buffer_create_addressable(&vk, 256, 0);
+    assert(shared && rn_vk_buffer_address(shared) == address_result && rn_vk_buffer_contents(shared));
+    assert(shared->noCache && !shared->needsZero);
+    address_result += 256;
+    rn_vk_buffer *local = rn_vk_buffer_create_addressable(&vk, 256, 1);
+    assert(local && rn_vk_buffer_address(local) == address_result && !rn_vk_buffer_contents(local));
+    assert(local->needsZero && rn_vk_buffer_is_private(local));
+    rn_vk_buffer_destroy(&vk, shared);
+    rn_vk_buffer_destroy(&vk, local);
+
+    const unsigned freed = slabMock.freedMems;
+    address_result = 0;
+    assert(!rn_vk_buffer_create_addressable(&vk, 256, 0));
+    assert(slabMock.freedMems == freed + 1 && !vk.unzeroedBuffers);
+    pthread_mutex_destroy(&vk.slabLock);
+    pthread_mutex_destroy(&vk.retireLock);
+    pthread_mutex_destroy(&vk.renderPoolLock);
+    pthread_mutex_destroy(&vk.submitLock);
+}
+
 static void test_render_batch_upload_arena(void) {
     arena_req_bytes = 0; arena_mem_seq = 0;
     rn_vk svk;
@@ -3566,6 +3615,7 @@ int main(void) {
 #endif
     test_depth_swizzle_and_sampled_views();
     test_render_batch_upload_arena();
+    test_addressable_buffers();
     test_render_pass_state_dedup();
     test_reusable_command_buffer();
     test_render_pass_descriptor_and_bind_dedup();

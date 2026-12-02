@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Helemen7 and RedNavi contributors
+
+NS_ASSUME_NONNULL_BEGIN
+
+static BOOL rn_mtl4_render_texture(id<MTLTexture> _Nullable texture, id<MTLDevice> device) {
+    return !texture || ([texture isKindOfClass:[RedNaviMTLTexture class]] && texture.device == device);
+}
+
+static MTLRenderPassDescriptor * _Nullable rn_mtl4_render_pass(id<MTLDevice> device, MTL4RenderPassDescriptor *descriptor) {
+    if (!descriptor || descriptor.depthAttachment.texture || descriptor.stencilAttachment.texture ||
+        descriptor.rasterizationRateMap || descriptor.imageblockSampleLength || descriptor.threadgroupMemoryLength ||
+        descriptor.tileWidth || descriptor.tileHeight || descriptor.visibilityResultBuffer ||
+        descriptor.supportColorAttachmentMapping || [descriptor getSamplePositions:NULL count:0])
+        return nil;
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    for (NSUInteger i = 0; i < 8; i++) {
+        MTLRenderPassColorAttachmentDescriptor *attachment = descriptor.colorAttachments[i];
+        if (!rn_mtl4_render_texture(attachment.texture, device) || !rn_mtl4_render_texture(attachment.resolveTexture, device))
+            return nil;
+        pass.colorAttachments[i] = attachment;
+    }
+    pass.renderTargetArrayLength = descriptor.renderTargetArrayLength;
+    pass.renderTargetWidth = descriptor.renderTargetWidth;
+    pass.renderTargetHeight = descriptor.renderTargetHeight;
+    pass.defaultRasterSampleCount = descriptor.defaultRasterSampleCount;
+    return pass;
+}
+
+@interface RNMetal4RenderEncoder : NSObject <MTL4RenderCommandEncoder>
+@property (nullable, copy, atomic) NSString *label;
+@property (nullable, readonly, nonatomic) id<MTL4CommandBuffer> commandBuffer;
+- (instancetype)initWithCommandBuffer:(RNMetal4CommandBuffer *)commandBuffer
+                               backing:(id<MTLRenderCommandEncoder>)backing;
+@end
+
+@implementation RNMetal4RenderEncoder {
+    __weak RNMetal4CommandBuffer *_owner;
+    id<MTLRenderCommandEncoder> _backing;
+    RedNaviMTLRenderPipelineState *_pipeline;
+    RNMetal4ArgumentTable *_tables[2];
+}
+- (instancetype)initWithCommandBuffer:(RNMetal4CommandBuffer *)commandBuffer
+                               backing:(id<MTLRenderCommandEncoder>)backing {
+    if ((self = [super init])) {
+        _owner = commandBuffer;
+        _backing = backing;
+    }
+    return self;
+}
+- (nullable id<MTL4CommandBuffer>)commandBuffer { return _owner; }
+- (NSUInteger)tileWidth { return 0; }
+- (NSUInteger)tileHeight { return 0; }
+- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipeline {
+    RNMetal4CommandBuffer *owner = _owner;
+    rn_mtl4_require(owner && _backing, @"Render encoder has ended");
+    rn_mtl4_require([pipeline isKindOfClass:[RedNaviMTLRenderPipelineState class]] && pipeline.device == owner.device,
+                    @"Render pipeline belongs to another device");
+    RedNaviMTLRenderPipelineState *state = (RedNaviMTLRenderPipelineState *)pipeline;
+    rn_mtl4_require(!state->dfmt, @"Metal 4 depth and stencil rendering is unavailable");
+    _pipeline = state;
+    [_backing setRenderPipelineState:pipeline];
+}
+- (void)setArgumentTable:(nullable id<MTL4ArgumentTable>)table atStages:(MTLRenderStages)stages {
+    RNMetal4CommandBuffer *owner = _owner;
+    rn_mtl4_require(owner && _backing, @"Render encoder has ended");
+    rn_mtl4_require(!table || ([table isKindOfClass:[RNMetal4ArgumentTable class]] && table.device == owner.device),
+                    @"Argument table belongs to another device");
+    rn_mtl4_require(!(stages & ~(MTLRenderStageVertex | MTLRenderStageFragment)),
+                    @"Argument tables support the vertex and fragment stages");
+    if (stages & MTLRenderStageVertex) _tables[0] = (RNMetal4ArgumentTable *)table;
+    if (stages & MTLRenderStageFragment) _tables[1] = (RNMetal4ArgumentTable *)table;
+}
+- (void)applyDrawBindings {
+    rn_mtl4_require(_owner && _backing && _pipeline, @"Draw needs an open encoder and a render pipeline");
+    RNMetal4BindingSnapshot vertex = {0}, fragment = {0};
+    rn_mtl4_snapshot_bindings(_tables[0], &vertex);
+    rn_mtl4_snapshot_bindings(_tables[1], &fragment);
+    rn_mtl4_validate_bindings(&vertex, _pipeline->n[0], _pipeline->kind[0], _pipeline->mi[0], _pipeline->count[0]);
+    rn_mtl4_validate_bindings(&fragment, _pipeline->n[1], _pipeline->kind[1], _pipeline->mi[1], _pipeline->count[1]);
+    for (unsigned i = 0; i < _pipeline->nvlayout; i++) {
+        const unsigned slot = _pipeline->vlayout[i].binding;
+        rn_mtl4_require(slot < RN_MTL_MAX_BUFFERS && vertex.buffers[slot], @"A vertex attribute buffer binding is missing");
+    }
+    for (NSUInteger i = 0; i < RN_MTL_MAX_BUFFERS; i++) {
+        [_backing setVertexBuffer:(id)vertex.buffers[i] offset:vertex.offsets[i] atIndex:i];
+        [_backing setFragmentBuffer:(id)fragment.buffers[i] offset:fragment.offsets[i] atIndex:i];
+    }
+    for (NSUInteger i = 0; i < RN_MTL_MAX_TEXTURES; i++) {
+        [_backing setVertexTexture:(id)vertex.textures[i] atIndex:i];
+        [_backing setFragmentTexture:(id)fragment.textures[i] atIndex:i];
+    }
+    for (NSUInteger i = 0; i < RN_MTL_MAX_SAMPLERS; i++) {
+        [_backing setVertexSamplerState:(id)vertex.samplers[i] atIndex:i];
+        [_backing setFragmentSamplerState:(id)fragment.samplers[i] atIndex:i];
+    }
+}
+- (void)drawPrimitives:(MTLPrimitiveType)primitive vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count {
+    [self drawPrimitives:primitive vertexStart:start vertexCount:count instanceCount:1 baseInstance:0];
+}
+- (void)drawPrimitives:(MTLPrimitiveType)primitive vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count
+         instanceCount:(NSUInteger)instances {
+    [self drawPrimitives:primitive vertexStart:start vertexCount:count instanceCount:instances baseInstance:0];
+}
+- (void)drawPrimitives:(MTLPrimitiveType)primitive vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count
+         instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)base {
+    [self applyDrawBindings];
+    [_backing drawPrimitives:primitive vertexStart:start vertexCount:count instanceCount:instances baseInstance:base];
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitive indexCount:(NSUInteger)count indexType:(MTLIndexType)type
+                  indexBuffer:(MTLGPUAddress)address indexBufferLength:(NSUInteger)length {
+    [self drawIndexedPrimitives:primitive indexCount:count indexType:type indexBuffer:address indexBufferLength:length
+                 instanceCount:1 baseVertex:0 baseInstance:0];
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitive indexCount:(NSUInteger)count indexType:(MTLIndexType)type
+                  indexBuffer:(MTLGPUAddress)address indexBufferLength:(NSUInteger)length instanceCount:(NSUInteger)instances {
+    [self drawIndexedPrimitives:primitive indexCount:count indexType:type indexBuffer:address indexBufferLength:length
+                 instanceCount:instances baseVertex:0 baseInstance:0];
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitive indexCount:(NSUInteger)count indexType:(MTLIndexType)type
+                  indexBuffer:(MTLGPUAddress)address indexBufferLength:(NSUInteger)length instanceCount:(NSUInteger)instances
+                   baseVertex:(NSInteger)vertex baseInstance:(NSUInteger)instance {
+    [self applyDrawBindings];
+    rn_mtl4_require(type == MTLIndexTypeUInt16 || type == MTLIndexTypeUInt32, @"Invalid index type");
+    const NSUInteger stride = type == MTLIndexTypeUInt16 ? 2 : 4;
+    NSUInteger offset = 0;
+    RedNaviMTLBuffer *buffer = rn_mtl4_resolve_address(_owner.device, address, &offset);
+    rn_mtl4_require(buffer && !(address % stride) && !(length % stride) &&
+                    length <= buffer->len - offset && count <= length / stride, @"Indexed draw range is outside the index buffer");
+    [_backing drawIndexedPrimitives:primitive indexCount:count indexType:type indexBuffer:(id)buffer indexBufferOffset:offset
+                       instanceCount:instances baseVertex:vertex baseInstance:instance];
+}
+- (void)endEncoding {
+    RNMetal4CommandBuffer *owner = _owner;
+    @synchronized (owner.device) {
+        rn_mtl4_require(owner && _backing, @"Render encoder has ended");
+        _backing.label = self.label;
+        [_backing endEncoding];
+        _backing = nil;
+        _owner = nil;
+        _pipeline = nil;
+        _tables[0] = _tables[1] = nil;
+        owner->encoderOpen = NO;
+    }
+}
+static BOOL rn_mtl4_render_forwards(SEL selector) {
+    return selector == @selector(setViewport:) || selector == @selector(setViewports:count:) ||
+           selector == @selector(setScissorRect:) || selector == @selector(setScissorRects:count:) ||
+           selector == @selector(setCullMode:) || selector == @selector(setDepthClipMode:) ||
+           selector == @selector(setDepthBias:slopeScale:clamp:) || selector == @selector(setFrontFacingWinding:) ||
+           selector == @selector(setTriangleFillMode:) || selector == @selector(setBlendColorRed:green:blue:alpha:) ||
+           selector == @selector(setColorStoreAction:atIndex:) || selector == @selector(insertDebugSignpost:) ||
+           selector == @selector(pushDebugGroup:) || selector == @selector(popDebugGroup);
+}
+- (BOOL)respondsToSelector:(SEL)selector {
+    return [super respondsToSelector:selector] ||
+        (_owner && rn_mtl4_render_forwards(selector) && [_backing respondsToSelector:selector]);
+}
+- (nullable id)forwardingTargetForSelector:(SEL)selector {
+    if (_owner && rn_mtl4_render_forwards(selector)) return _backing;
+    return [super forwardingTargetForSelector:selector];
+}
+@end
+
+NS_ASSUME_NONNULL_END

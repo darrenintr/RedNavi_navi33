@@ -480,6 +480,22 @@ static void rn_heap_mark_aliased(id<MTLHeap> heap);
 static BOOL rn_heap_is_aliased(id<MTLHeap> heap);
 static atomic_uint g_nocopy_active;
 
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+@class RedNaviMTLBuffer;
+static uint64_t rn_mtl4_publish_address(RedNaviMTLBuffer *buffer, uint64_t address);
+static void rn_mtl4_remove_address(RedNaviMTLBuffer *buffer);
+static MTLResourceID rn_mtl4_publish_resource(id<MTLDevice> device, id resource, uint64_t *identifier);
+static void rn_mtl4_remove_resource(id<MTLDevice> device, uint64_t identifier);
+
+static BOOL rn_mtl4_requested(void) {
+    if (@available(macOS 26.0, *)) {
+        const char *optIn = getenv("RN_MTL_EXPERIMENTAL_METAL4");
+        return optIn && !strcmp(optIn, "1");
+    }
+    return NO;
+}
+#endif
+
 @interface RedNaviMTLBuffer : NSObject {
 @public
     rn_vk_buffer *b;
@@ -496,6 +512,9 @@ static atomic_uint g_nocopy_active;
     id<MTLHeap> heapOwner;
     BOOL aliasable;
     BOOL implicitZeroDone;                          // no hidden whole-buffer zero fill remains
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    uint64_t publishedAddress;
+#endif
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)d length:(NSUInteger)l options:(NSUInteger)o;
 - (instancetype)initWithDevice:(id<MTLDevice>)d length:(NSUInteger)l options:(NSUInteger)o heap:(id<MTLHeap>)owner
@@ -506,6 +525,9 @@ static atomic_uint g_nocopy_active;
 @end
 
 @implementation RedNaviMTLBuffer
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+- (MTLGPUAddress)gpuAddress { return rn_mtl4_publish_address(self, rn_vk_buffer_address(b)); }
+#endif
 - (MTLResourceID)gpuResourceID { MTLResourceID r = {0}; return r; }
 - (kern_return_t)setOwnerWithIdentity:(task_id_token_t)token { return 0; }
 + (void)load { class_addProtocol(self, @protocol(MTLBuffer)); class_addProtocol(self, @protocol(MTLResource)); }
@@ -520,6 +542,10 @@ static atomic_uint g_nocopy_active;
             (o & MTLResourceStorageModeMask) == MTLResourceStorageModePrivate;
         if (vk) {
             if (backing) b = rn_vk_heap_buffer_create(vk, backing, l ? l : 1, offset);
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+            else if (rn_mtl4_requested() && rn_vk_is_navi33(vk) && rn_vk_supports_buffer_address(vk))
+                b = rn_vk_buffer_create_addressable(vk, l ? l : 1, wantPrivate);
+#endif
             else if (wantPrivate) b = rn_vk_buffer_create_private(vk, l ? l : 1);
             else b = rn_vk_buffer_create(vk, l ? l : 1);
         }
@@ -546,6 +572,9 @@ static atomic_uint g_nocopy_active;
     return self;
 }
 - (void)dealloc {
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    if (publishedAddress) rn_mtl4_remove_address(self);
+#endif
     rn_site_leave(site_);
     // Release the GPU/userptr mapping before calling the caller's deallocator so the pages stay mapped until unpinned.
     if (b) { rn_vk_buffer_destroy(rn_vk_shared(), b); b = NULL; }
@@ -746,6 +775,9 @@ static int rn_depth_format_of(MTLPixelFormat pf) {
 @class RedNaviMTLBuffer;
 @interface RedNaviMTLTexture : NSObject {
 @public
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    uint64_t publishedResourceID;
+#endif
     RedNaviMTLBuffer *srcBuf;                        // a texture made inside a buffer (client storage or texture buffer)
     BOOL isTexBuffer;                                // YES when backed directly by a VkBufferView (MTLTextureTypeTextureBuffer)
     NSUInteger srcOff, srcBpr;
@@ -1064,7 +1096,12 @@ static BOOL rn_slice_rows(RedNaviMTLTexture *t, NSUInteger slice, MTLOrigin *o) 
     counted_ = YES; atomic_fetch_add(&g_tex_live, 1); atomic_fetch_add(&g_tex_made, 1); atomic_fetch_add(&g_tex_bytes, byteEst);
     return self;
 }
-- (void)dealloc { rn_site_leave(site_); if (srcDealloc) srcDealloc(srcBase, srcLen); if (counted_) { const unsigned bd = blockDim ? blockDim : 1; const unsigned long byteEst = ((unsigned long)(w + bd - 1) / bd) * ((unsigned long)(h + bd - 1) / bd) * self->d * texel; atomic_fetch_sub(&g_tex_live, 1); atomic_fetch_sub(&g_tex_bytes, byteEst); } if (img) rn_vk_image_destroy(rn_vk_shared(), img); if (surf) CFRelease(surf); }
+- (void)dealloc {
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    if (publishedResourceID) rn_mtl4_remove_resource(dev, publishedResourceID);
+#endif
+    rn_site_leave(site_); if (srcDealloc) srcDealloc(srcBase, srcLen); if (counted_) { const unsigned bd = blockDim ? blockDim : 1; const unsigned long byteEst = ((unsigned long)(w + bd - 1) / bd) * ((unsigned long)(h + bd - 1) / bd) * self->d * texel; atomic_fetch_sub(&g_tex_live, 1); atomic_fetch_sub(&g_tex_bytes, byteEst); } if (img) rn_vk_image_destroy(rn_vk_shared(), img); if (surf) CFRelease(surf);
+}
 // IOSurface textures use a packed staging copy by default. The optional host
 // import below reads aligned, read-only surfaces directly through a GPU copy.
 // GPU-written surfaces use the staging copy to publish their pixels.
@@ -1583,7 +1620,13 @@ static BOOL rn_whole_view(RedNaviMTLTexture *t, MTLTextureType type, NSRange lev
 }
 - (MTLTextureSwizzleChannels)swizzle { return swz; }
 - (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
-- (MTLResourceID)gpuResourceID { MTLResourceID r = {0}; return r; }
+- (MTLResourceID)gpuResourceID {
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    if (rn_mtl4_requested() && rn_vk_is_navi33(rn_vk_shared()))
+        return rn_mtl4_publish_resource(dev, self, &publishedResourceID);
+#endif
+    return (MTLResourceID){0};
+}
 - (kern_return_t)setOwnerWithIdentity:(task_id_token_t)token { return 0; }
 - (id<MTLTexture>)newRemoteTextureViewForDevice:(id<MTLDevice>)device { rn_log("newRemoteTextureViewForDevice: not supported"); return nil; }
 - (MTLSharedTextureHandle *)newSharedTextureHandle { rn_log("newSharedTextureHandle: not supported (an IOSurface-backed texture is shared through its IOSurface)"); return nil; }
@@ -1739,6 +1782,9 @@ enum { RN_SAMPLER_USE_UNKNOWN = 0, RN_SAMPLER_USE_PLAIN = 1, RN_SAMPLER_USE_COMP
 
 @interface RedNaviMTLSamplerState : NSObject {
 @public
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    uint64_t publishedResourceID;
+#endif
     rn_vk_sampler *s;                                // as the descriptor alone says: comparison on when its compare function is not Never
     rn_vk_sampler_desc desc;                         // compare_op is always the descriptor's function, Never included
     os_unfair_lock lodLock;
@@ -1751,9 +1797,18 @@ enum { RN_SAMPLER_USE_UNKNOWN = 0, RN_SAMPLER_USE_PLAIN = 1, RN_SAMPLER_USE_COMP
 - (rn_vk_sampler *)samplerForUse:(unsigned)use hasLod:(BOOL)hasLod lodMin:(float)lo lodMax:(float)hi;
 @end
 @implementation RedNaviMTLSamplerState
-- (MTLResourceID)gpuResourceID { MTLResourceID r = {0}; return r; }
+- (MTLResourceID)gpuResourceID {
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    if (rn_mtl4_requested() && rn_vk_is_navi33(rn_vk_shared()))
+        return rn_mtl4_publish_resource(dev, self, &publishedResourceID);
+#endif
+    return (MTLResourceID){0};
+}
 + (void)load { class_addProtocol(self, @protocol(MTLSamplerState)); }
 - (void)dealloc {
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    if (publishedResourceID) rn_mtl4_remove_resource(dev, publishedResourceID);
+#endif
     if (!s && !flipped && !nLodVariants) return;
     rn_vk *vk = rn_vk_shared();
     if (s) rn_vk_sampler_destroy(vk, s);
