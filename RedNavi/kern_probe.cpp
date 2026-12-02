@@ -934,6 +934,8 @@ class RedNaviProbe : public IOService {
     void setDisplayOwner(task_t task);
     bool directScanoutPermittedLocked(const IOAccelRedNaviClient *owner) const;
     bool directScanoutPermitted(const IOAccelRedNaviClient *owner);
+    bool scanoutAccessPermittedLocked(const IOAccelRedNaviClient *owner) const;
+    bool scanoutAccessPermitted(const IOAccelRedNaviClient *owner);
     IOReturn acquireDirectScanout(const IOAccelRedNaviClient *owner, const rn_uc_dcn_acquire &in, rn_uc_dcn_lease &out);
     IOReturn finishDirectScanout(const IOAccelRedNaviClient *owner, const rn_uc_dcn_finish &in);
     IOReturn presentDirectScanout(uint32_t id, uint32_t seed, bool *reused);
@@ -5914,6 +5916,7 @@ public:
             if (sized(args, sizeof(rn_uc_bo_create), sizeof(rn_uc_bo_info))) {
                 const rn_uc_bo_create *in = static_cast<const rn_uc_bo_create *>(args->structureInput);
                 const bool scan = in->flags == RN_BO_SCANOUT;
+                if (scan && !gpuOwner->scanoutAccessPermitted(this)) { rc = kIOReturnNotPrivileged; break; }
                 if (!scan && ((in->flags & ~(RN_BO_VRAM | RN_BO_VRAM_VISIBLE)) != 0 || in->flags == (RN_BO_VRAM | RN_BO_VRAM_VISIBLE) || in->size == 0 || in->size > RedNaviProbe::kBoMaxBytes)) break;
                 uint32_t h = 0;
                 while (h < kMaxHandles && boIdx[h] >= 0) h++;
@@ -6333,6 +6336,7 @@ public:
             break;
         case RN_UC_PRESENT:
             if (sized(args, sizeof(rn_uc_present), sizeof(rn_uc_present_result))) {
+                if (!gpuOwner->scanoutAccessPermitted(this)) { rc = kIOReturnNotPrivileged; break; }
                 const rn_uc_present *in = static_cast<const rn_uc_present *>(args->structureInput);
                 if ((in->flags & ~(RN_PRESENT_WAIT | RN_PRESENT_CHECK)) != 0) break;
                 const int pr = gpuOwner->present(this, in->surface, (in->flags & RN_PRESENT_WAIT) != 0,
@@ -6357,6 +6361,7 @@ public:
             break;
         case RN_UC_VRAM_PEEK:
             if (sized(args, sizeof(rn_uc_vram_peek), sizeof(rn_uc_vram_peek_result))) {
+                if (!rn_gpu_client::mayUseAdminDiagnostic(admin)) { rc = kIOReturnNotPrivileged; break; }
                 const rn_uc_vram_peek *in = static_cast<const rn_uc_vram_peek *>(args->structureInput);
                 if (in->count == 0 || in->count > 64 || (in->offset & 3) || in->offset >= (static_cast<uint64_t>(gpuOwner->vramMbytes) << 20) - 256) break;
                 rn_uc_vram_peek_result *o = static_cast<rn_uc_vram_peek_result *>(args->structureOutput);
@@ -6789,6 +6794,7 @@ public:
             }
             break;
         case RN_UC_FB_OVERRIDE: {
+            if (!rn_gpu_client::mayUseAdminDiagnostic(admin)) { rc = kIOReturnNotPrivileged; break; }
             if (args->structureInputSize % 24 != 0 || args->structureInputSize > 24 * 16) break;
             IOService *fb = nullptr;
             if (OSIterator *it = gpuOwner->getClientIterator()) {
@@ -6860,6 +6866,11 @@ public:
         case RN_UC_DIAG:
             if (sized(args, sizeof(rn_uc_diag_req), sizeof(rn_uc_diag))) {
                 const rn_uc_diag_req *req = static_cast<const rn_uc_diag_req *>(args->structureInput);
+                if (req->flags & ~RN_UC_DIAG_CLEAR_FAULT) break;
+                if ((req->flags & RN_UC_DIAG_CLEAR_FAULT) && !rn_gpu_client::mayUseAdminDiagnostic(admin)) {
+                    rc = kIOReturnNotPrivileged;
+                    break;
+                }
                 rn_uc_diag *o = static_cast<rn_uc_diag *>(args->structureOutput);
                 memset(o, 0, sizeof(*o));
                 u32 dg[11], d2[8], rs[4];
@@ -8589,6 +8600,19 @@ bool RedNaviProbe::directScanoutPermitted(const IOAccelRedNaviClient *owner) {
     if (!modeLock || !owner) return false;
     RNLockGuard guard(modeLock);
     return directScanoutPermittedLocked(owner);
+}
+
+bool RedNaviProbe::scanoutAccessPermittedLocked(const IOAccelRedNaviClient *owner) const {
+    if (!owner) return false;
+    const bool hasDisplayOwner = displayRoleTask != TASK_NULL;
+    const bool matchesDisplayOwner = hasDisplayOwner && owner->importTask == displayRoleTask;
+    return rn_gpu_client::mayAccessScanout(owner->admin, hasDisplayOwner, matchesDisplayOwner);
+}
+
+bool RedNaviProbe::scanoutAccessPermitted(const IOAccelRedNaviClient *owner) {
+    if (!modeLock || !owner) return false;
+    RNLockGuard guard(modeLock);
+    return scanoutAccessPermittedLocked(owner);
 }
 
 IOReturn RedNaviProbe::acquireDirectScanout(const IOAccelRedNaviClient *owner, const rn_uc_dcn_acquire &in, rn_uc_dcn_lease &out) {

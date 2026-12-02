@@ -27,4 +27,20 @@ constexpr bool mayAcquireDisplayLease(bool controlOnly, bool administrator,
     return hasDisplayOwner ? matchesDisplayOwner : administrator;
 }
 
+// Mapping a live scanout framebuffer (RN_BO_SCANOUT) or performing a legacy
+// display page flip (RN_UC_PRESENT) requires either administrator privileges
+// or membership in the task owning the display pipe (such as WindowServer's
+// RADV work connection). Unrelated unprivileged clients must be rejected.
+constexpr bool mayAccessScanout(bool administrator, bool hasDisplayOwner,
+                                bool matchesDisplayOwner) {
+    return administrator || (hasDisplayOwner && matchesDisplayOwner);
+}
+
+// Diagnostic VRAM snooping (RN_UC_VRAM_PEEK), framebuffer attribute overrides
+// (RN_UC_FB_OVERRIDE), and global VM fault latch clearing (RN_UC_DIAG_CLEAR_FAULT)
+// require administrator privileges regardless of rednavi_uc_anyone.
+constexpr bool mayUseAdminDiagnostic(bool administrator) {
+    return administrator;
+}
+
 } // namespace rn_gpu_client

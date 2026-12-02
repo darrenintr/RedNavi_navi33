@@ -219,6 +219,16 @@ static void test_scanout_finish_result(void) {
     scanout_finish_calls = 0;
     assert(!rn_finish_scanout_copies(4, copies, 2, NO, test_finish_scanout));
     assert(scanout_finish_calls == 2 && first->exports == 1 && second->exports == 0);
+
+    // ADA-054: when staged scanout is skipped (backoff streak active) for a
+    // surface whose writeback was skipped, CPU mirror recovery must still run.
+    RNMockSurfaceTexture *skipped = [RNMockSurfaceTexture new];
+    skipped->scanoutSkipRemaining = 1;
+    assert(rn_stage_scanout(NULL, 0, skipped, YES));
+    assert(skipped->exports == 1 && skipped->scanoutSkipRemaining == 0);
+    skipped->scanoutSkipRemaining = 1;
+    assert(rn_stage_scanout(NULL, 0, skipped, NO));
+    assert(skipped->exports == 1 && skipped->scanoutSkipRemaining == 0);
 }
 
 static void test_surface_dma_fallback(void) {
@@ -904,8 +914,22 @@ static void test_default_library_and_gl_carrier_errors(void) {
     err = nil;
     const char bogus[] = "NOT_MTLB_DATA";
     assert([[RedNaviMTLLibrary alloc] initWithDevice:nil data:[NSData dataWithBytes:bogus length:sizeof(bogus)] error:&err] == nil && err != nil);
+    char tmpDir[] = "/tmp/rn_def_lib_XXXXXX";
+    assert(mkdtemp(tmpDir) != NULL);
+    char unreadable[PATH_MAX];
+    snprintf(unreadable, sizeof(unreadable), "%s/default.metallib", tmpDir);
+    int fd = open(unreadable, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    assert(fd >= 0 && write(fd, bogus, sizeof(bogus)) == (ssize_t)sizeof(bogus) && close(fd) == 0);
+    assert(chmod(unreadable, 0000) == 0);
+    if (geteuid() != 0) {
+        NSData *unreadableBlob = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:unreadable]];
+        assert(unreadableBlob == nil);
+    }
+    chmod(unreadable, 0600);
+    unlink(unreadable);
+    rmdir(tmpDir);
 
-    // ADA-047: rn_gl_function rejects non-GL bitcodeType and malformed/empty requests cleanly.
+    // ADA-047: rn_gl_function rejects non-GL bitcodeType, truncated and unsupported GL requests cleanly.
     NSString *why = nil;
     RNHostFakeGLFunction *wrongType = [RNHostFakeGLFunction new];
     wrongType->type_ = 0;
@@ -917,6 +941,13 @@ static void test_default_library_and_gl_carrier_errors(void) {
     shortReq->type_ = 1;
     shortReq->data_ = [NSData dataWithBytes:"12" length:2];
     assert(rn_gl_function(shortReq, nil, &why) == nil && why != nil);
+
+    why = nil;
+    RNHostFakeGLFunction *badKind = [RNHostFakeGLFunction new];
+    badKind->type_ = 1;
+    const uint32_t unsupportedKind[2] = {0xdeadbeefu, 0u};
+    badKind->data_ = [NSData dataWithBytes:unsupportedKind length:sizeof(unsupportedKind)];
+    assert(rn_gl_function(badKind, nil, &why) == nil && why != nil);
 }
 
 static unsigned g_stub_opener_calls = 0;
@@ -3856,9 +3887,9 @@ static int surface_dma_seed_main(const char *dir) {
     }
 }
 
-static int shared_publish_failure_main(const char *dir) {
+static int shared_publish_failure_main(const char *dir, BOOL hardware) {
     @autoreleasepool {
-        if (!rn_test_swiftshader_dir(dir)) return 2;
+        if (!(hardware ? offscreen_test_radv_dir(dir) : rn_test_swiftshader_dir(dir))) return 2;
         enum { width = 8, height = 4, row = width * 4, pitch = 64 };
         NSDictionary *properties = @{
             (__bridge NSString *)kIOSurfaceWidth: @(width),
@@ -3963,9 +3994,9 @@ int main(int argc, char **argv, char **envp) {
     }
     if (argc == 3 && !strcmp(argv[1], "--video-device-radv")) return video_device_main(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--surface-dma-seed-radv")) return surface_dma_seed_main(argv[2]);
-    if (argc >= 2 && !strcmp(argv[1], "--shared-publish-failure")) {
-        if (argc == 3) return shared_publish_failure_main(argv[2]);
-        fprintf(stderr, "usage: %s --shared-publish-failure DIR\n", argv[0]);
+    if (argc >= 2 && (!strcmp(argv[1], "--shared-publish-failure") || !strcmp(argv[1], "--shared-publish-failure-radv"))) {
+        if (argc == 3) return shared_publish_failure_main(argv[2], !strcmp(argv[1], "--shared-publish-failure-radv"));
+        fprintf(stderr, "usage: %s %s DIR\n", argv[0], argv[1]);
         return 2;
     }
     if (argc >= 2 && (!strcmp(argv[1], "--texture-dependency") || !strcmp(argv[1], "--texture-dependency-radv"))) {

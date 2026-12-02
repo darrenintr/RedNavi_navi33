@@ -86,6 +86,26 @@ class QueueHangGateSourceTests(unittest.TestCase):
         importer = self.case("int RedNaviProbe::importNavi33SharedSurfaceBo", "IOReturn RedNaviProbe::exportBo")
         self.assertIn("bos[idx].quarantined", importer)
 
+    def test_privileged_selectors_enforce_display_and_admin_authority(self):
+        bo_create = self.case("case RN_UC_BO_CREATE:", "case RN_UC_BO_IMPORT_HOST:")
+        self.assertLess(bo_create.index("scanoutAccessPermitted(this)"), bo_create.index("createScanoutBo("))
+
+        present = self.case("case RN_UC_PRESENT:", "case RN_UC_DCN_ACQUIRE:")
+        self.assertLess(present.index("scanoutAccessPermitted(this)"), present.index("gpuOwner->present("))
+
+        vram_peek = self.case("case RN_UC_VRAM_PEEK:", "case RN_UC_BO_WAIT:")
+        self.assertLess(vram_peek.index("mayUseAdminDiagnostic(admin)"), vram_peek.index("vramRead("))
+
+        fb_override = self.case("case RN_UC_FB_OVERRIDE:", "case RN_UC_QUEUE_RESET:")
+        self.assertLess(fb_override.index("mayUseAdminDiagnostic(admin)"), fb_override.index("attr-override"))
+
+        diag = self.case("case RN_UC_DIAG:", "case RN_UC_DCN_LAB:")
+        self.assertIn("req->flags & ~RN_UC_DIAG_CLEAR_FAULT", diag)
+        self.assertLess(diag.index("mayUseAdminDiagnostic(admin)"), diag.index("rn_vm_clear_fault("))
+
+        va_unmap = self.case("case RN_UC_VA_UNMAP:", "case RN_UC_INFO_QUERY:")
+        self.assertLess(va_unmap.index("dmaStalled && !gpuIdleLocked()"), va_unmap.index("unmapSlot("))
+
     def test_policy_header_has_no_driver_dependency(self):
         text = POLICY.read_text(encoding="utf-8")
         for forbidden in ("IOKit", "IOService", "kern_probe", "gfx11.h"):

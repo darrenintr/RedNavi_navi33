@@ -2104,19 +2104,24 @@ static void rn_note_scanout_probe_result(RedNaviMTLTexture *texture, kern_return
     }
 }
 
-static BOOL rn_stage_scanout(rn_vk *vk, io_connect_t connection, RedNaviMTLTexture *texture) {
+static BOOL rn_stage_scanout(rn_vk *vk, io_connect_t connection, RedNaviMTLTexture *texture, BOOL skippedWriteback) {
     if (texture->scanoutSkipRemaining > 0u) {
         texture->scanoutSkipRemaining--;
-        return YES;
+        return skippedWriteback ? [texture syncToSurface] : YES;
     }
     struct rn_uc_dcn_lease lease = {0};
     const kern_return_t result = rn_scanout_acquire(connection, texture, &lease);
     rn_note_scanout_probe_result(texture, result);
-    if (result != kIOReturnSuccess) return YES;
+    if (result != kIOReturnSuccess) return skippedWriteback ? [texture syncToSurface] : YES;
     const uint32_t seed = texture->surfSeed;
     const BOOL copied = rn_vk_scanout_copy(vk, texture->img, lease.surface);
     if (rn_vk_device_quarantined(vk)) return NO;
-    return rn_scanout_finish(connection, lease, seed, copied) == kIOReturnSuccess;
+    const BOOL finished = rn_scanout_finish(connection, lease, seed, copied) == kIOReturnSuccess;
+    if ((!copied || !finished) && skippedWriteback && ![texture syncToSurface]) {
+        rn_log("DCN staged scanout IOSurface recovery failed");
+        return NO;
+    }
+    return finished;
 }
 
 typedef kern_return_t (*RNScanoutFinishFn)(io_connect_t, struct rn_uc_dcn_lease, uint32_t, BOOL);
@@ -8266,7 +8271,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                 unsigned i = 0;
                 while (i < scanoutCount && scanout.copies[i].texture != texture) i++;
                 const BOOL staged = !texture->surf || i != scanoutCount || [unobserved containsObject:texture] ||
-                    rn_stage_scanout(vk, direct, texture);
+                    rn_stage_scanout(vk, direct, texture, [scanoutSourceSkipped containsObject:texture]);
                 if (rn_vk_device_quarantined(vk)) {
                     rn_quarantine_retain_object(self, NO, 0);
                     [self fail:@"scanout copy completion could not be confirmed"];

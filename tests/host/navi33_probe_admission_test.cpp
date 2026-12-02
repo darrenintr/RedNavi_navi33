@@ -48,5 +48,16 @@ int main() {
     assert(!rn_gpu_client::mayAcquireDisplayLease(true, false, true, false));
     assert(rn_gpu_client::mayAcquireDisplayLease(true, true, false, false));
     assert(!rn_gpu_client::mayAcquireDisplayLease(true, false, false, false));
+    // ADA-005/ADA-023: scanout BO mapping and legacy presentation require admin
+    // or display-pipe ownership; admin-only diagnostics require admin unconditionally.
+    assert(rn_gpu_client::mayAccessScanout(true, false, false));
+    assert(rn_gpu_client::mayAccessScanout(true, true, false));
+    assert(rn_gpu_client::mayAccessScanout(true, true, true));
+    assert(rn_gpu_client::mayAccessScanout(false, true, true));
+    assert(!rn_gpu_client::mayAccessScanout(false, true, false));
+    assert(!rn_gpu_client::mayAccessScanout(false, false, false));
+    assert(!rn_gpu_client::mayAccessScanout(false, false, true));
+    assert(rn_gpu_client::mayUseAdminDiagnostic(true));
+    assert(!rn_gpu_client::mayUseAdminDiagnostic(false));
     return 0;
 }
