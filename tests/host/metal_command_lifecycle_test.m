@@ -449,10 +449,30 @@ static void test_metal4_timestamp_heap(void) {
         intoBuffer:MTL4BufferRangeMake(0x5004, 16) waitFence:nil updateFence:nil]; });
     [commands resolveCounterHeap:heap withRange:NSMakeRange(1, 2) intoBuffer:MTL4BufferRangeMake(0x5008, 16)
         waitFence:waitFence updateFence:updateFence];
+    RNHostMetal4PassDescriptor *descriptor = [RNHostMetal4PassDescriptor new];
+    descriptor.pass.renderTargetWidth = descriptor.pass.renderTargetHeight = 16;
+    id<MTL4RenderCommandEncoder> render = [commands renderCommandEncoderWithDescriptor:(id)descriptor];
+    assert(render);
+    expect_metal4_rejection(^{ [render writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+        afterStage:MTLRenderStageTile intoHeap:heap atIndex:0]; });
+    expect_metal4_rejection(^{ [render writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+        afterStage:MTLRenderStageVertex intoHeap:heap atIndex:3]; });
+    [render writeTimestampWithGranularity:MTL4TimestampGranularityPrecise afterStage:MTLRenderStageVertex
+                                intoHeap:heap atIndex:1];
+    RedNaviMTLRenderPipelineState *pipeline = [RedNaviMTLRenderPipelineState new];
+    pipeline->dev = device;
+    [render setRenderPipelineState:(id)pipeline];
+    [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [render writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed afterStage:MTLRenderStageVertex
+                                intoHeap:heap atIndex:0];
+    [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [render writeTimestampWithGranularity:MTL4TimestampGranularityPrecise afterStage:MTLRenderStageVertex | MTLRenderStageFragment
+                                intoHeap:heap atIndex:1];
+    [render endEncoding];
     [commands endCommandBuffer];
 
     NSArray *records = commands->recording->commands->records;
-    assert(records.count == 8);
+    assert(records.count == 9);
     for (NSUInteger i = 0; i < 4; i += 2) {
         RNCounterOp *write = records[i], *save = records[i + 1];
         assert(write->csb == samples && write->kind == 0 && write->bottomOfPipe && write->index == i);
@@ -465,6 +485,13 @@ static void test_metal4_timestamp_heap(void) {
     assert(copy->kind == 3 && copy->sb == storage && copy->soff == 8 && copy->db == destination &&
            copy->doff == 8 && copy->size == 16);
     assert(!done->wait && done->ticket && done->ticket != signal->ticket);
+    RNRenderPass *renderPass = records[8];
+    assert(renderPass->drawCount == 2 && renderPass->timestamps.count == 3);
+    for (uint32_t i = 0; i < 3; i++) {
+        RNRenderTimestamp *ts = renderPass->timestamps[i];
+        assert(ts->buffer == storage && ts->offset == (i == 1 ? 0 : 8) && ts->afterDraws == i);
+        assert(ts->stage == (i == 2 ? RN_VK_TIMESTAMP_FRAGMENT : RN_VK_TIMESTAMP_VERTEX));
+    }
     puts("Metal 4 timestamp heap snapshots, invalidation and fenced GPU resolves: PASS");
 }
 #endif

@@ -2938,6 +2938,17 @@ static BOOL rn_resolve_default(id self, SEL _cmd, SEL sel) {
 }
 static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c), @selector(resolveInstanceMethod:), (IMP)rn_resolve_default, "c@::"); }
 
+@interface RNRenderTimestamp : NSObject {
+@public
+    RedNaviMTLBuffer *buffer;
+    uint64_t offset;
+    uint32_t afterDraws;
+    rn_vk_render_timestamp_stage stage;
+}
+@end
+@implementation RNRenderTimestamp
+@end
+
 // A render pass: its colour attachments with their load actions and the draws, run when the command buffer is committed.
 @interface RNRenderPass : NSObject {
 @public
@@ -2978,6 +2989,7 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
     const void *lastRetained;
     CFMutableSetRef retainedSet;
     NSMutableArray *postCounterOps;                  // end-of-pass timestamp samples
+    NSMutableArray<RNRenderTimestamp *> *timestamps;
 }
 @end
 @implementation RNRenderPass
@@ -5845,6 +5857,8 @@ static RNFrameResources *rn_frame_resources(NSArray *records) {
         if (!rn_reserve_texture(frame, pass->depthTexture, YES) ||
             !rn_reserve_texture(frame, pass->depthResolveTexture, YES) ||
             !rn_reserve_buffer(frame, pass->visibilityBuffer, YES)) return nil;
+        for (RNRenderTimestamp *timestamp in pass->timestamps)
+            if (!rn_reserve_buffer_range(frame, timestamp->buffer, YES, timestamp->offset, sizeof(uint64_t))) return nil;
         for (unsigned i = 0; i < pass->nt; i++)
             if (!rn_reserve_texture(frame, pass->tex[i], YES) || !rn_reserve_texture(frame, pass->resolve[i], YES)) return nil;
         for (uint32_t di = 0; di < pass->drawCount; di++) {
@@ -7308,9 +7322,22 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
     BOOL logPass = NO;
     if (direct) { static _Atomic unsigned budget; struct stat lst; if (rn_diag && stat("/Users/Shared/rednavi-logdraws", &lst) == 0) { if (atomic_fetch_add(&budget, 1) < 400) { logPass = YES; rn_log("logdraws: pass into IOSurface %u, %lu draws, clear %d", rp->tex[0]->surf ? (unsigned)IOSurfaceGetID(rp->tex[0]->surf) : (rp->tex[0]->parent && rp->tex[0]->parent->surf ? (unsigned)IOSurfaceGetID(rp->tex[0]->parent->surf) : 0u), (unsigned long)nd, rp->clear[0]); } } else atomic_store(&budget, 0); }
     NSString *bad = (dr && va && fa && vbs) ? nil : @"out of memory";
+    const NSUInteger timestampCount = rp->timestamps.count;
+    rn_vk_render_timestamp *timestamps = timestampCount && timestampCount <= UINT32_MAX
+        ? calloc(timestampCount, sizeof(*timestamps)) : NULL;
+    if (timestampCount && !timestamps) bad = @"out of memory for render timestamps";
+    for (NSUInteger i = 0; timestamps && i < timestampCount; i++) {
+        RNRenderTimestamp *ts = rp->timestamps[i];
+        timestamps[i] = (rn_vk_render_timestamp){
+            .buffer = ts->buffer->b, .offset = ts->offset, .after_draws = ts->afterDraws, .stage = ts->stage,
+        };
+    }
+    NSUInteger nextTimestamp = 0;
     NSUInteger ndr = 0;                                  // the draws that are run: a draw that cannot be run is skipped and the rest of the pass is run
     BOOL barrierBefore = NO;
     for (NSUInteger k = 0; k < nd && !bad; k++) {
+        while (nextTimestamp < timestampCount && timestamps[nextTimestamp].after_draws == k)
+            timestamps[nextTimestamp++].after_draws = (uint32_t)ndr;
         const RNDraw *d = &rp->draws[k];
         barrierBefore |= d->barrierBefore;
         RedNaviMTLRenderPipelineState *p = d->pso;
@@ -7478,6 +7505,11 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
         barrierBefore = NO;
         ndr++;
     }
+    // The render backend sees only the draws that survived pipeline/binding
+    // validation. Markers after the final draw (including clipped draws) use
+    // the final encoded draw count.
+    while (timestamps && nextTimestamp < timestampCount)
+        timestamps[nextTimestamp++].after_draws = (uint32_t)ndr;
     // Split depth/stencil pre-copy: load separate depth & stencil textures into the combined D32S8 scratch image before the pass, every layer; a failed copy fails the pass.
     if (!bad && rp->depthTexture && (rp->splitDepthTex || rp->splitStencilTex)) {
         NSString *copyWhy = nil;
@@ -7489,8 +7521,11 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
         .attachmentless_w = rp->attachmentlessW,
         .attachmentless_h = rp->attachmentlessH,
         .attachmentless_samples = rp->attachmentlessSamples,
+        .timestamps = timestamps,
+        .timestamp_count = (uint32_t)timestampCount,
     };
     int rc = bad ? -1 : rn_vk_render_pass_ex(batch, tg, rp->nt, rp->depthTexture ? &rp->depth : NULL, &extra, dr, (unsigned)ndr);
+    free(timestamps);
     // Split depth/stencil post-copy: write the combined D32S8 planes back to the separate depth and stencil textures, every layer.
     if (!rc && !bad && rp->depthTexture && (rp->splitDepthTex || rp->splitStencilTex)) {
         NSString *copyWhy = nil;

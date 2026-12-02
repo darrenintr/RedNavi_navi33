@@ -6090,6 +6090,7 @@ struct rn_vk_render_batch {
         VkRenderPass resolvePass;
         VkFramebuffer resolveFramebuffer;
         VkQueryPool occPool;
+        VkQueryPool timestampPool;
         rn_vk_buffer *zeroedVisibility;      // the visibility buffer this pass recorded a zero fill for: its needsZero returns if the batch never runs
         rn_descriptor_pool descriptors;
     } passes[RN_VK_RENDER_BATCH_LIMIT];
@@ -6279,6 +6280,7 @@ static int retire_render_batch(rn_vk_render_batch *batch, int executed, int rc) 
         if (batch->passes[i].resolveFramebuffer) vk->DestroyFramebuffer(vk->dev, batch->passes[i].resolveFramebuffer, NULL);
         if (batch->passes[i].resolvePass) vk->DestroyRenderPass(vk->dev, batch->passes[i].resolvePass, NULL);
         if (batch->passes[i].occPool && vk->DestroyQueryPool) vk->DestroyQueryPool(vk->dev, batch->passes[i].occPool, NULL);
+        if (batch->passes[i].timestampPool) vk->DestroyQueryPool(vk->dev, batch->passes[i].timestampPool, NULL);
         render_pool_release(vk, i, &batch->passes[i].descriptors, rc == 0);
     }
     const char *path = batch->slot ? "render_async" : "render";
@@ -7855,6 +7857,60 @@ static int ensure_render_pass_scratch(rn_vk *vk, unsigned nd, size_t totalBindin
     return 1;
 }
 
+static int valid_render_timestamps(rn_vk *vk, const rn_vk_render_timestamp *timestamps, uint32_t count, unsigned nd) {
+    if (!count) return 1;
+    if (!timestamps || !vk->timestampValidBits || !vk->CreateQueryPool || !vk->DestroyQueryPool ||
+        !vk->CmdResetQueryPool || !vk->CmdWriteTimestamp || !vk->CmdCopyQueryPoolResults) return 0;
+    uint32_t previous = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const rn_vk_render_timestamp *ts = &timestamps[i];
+        if (ts->after_draws < previous || ts->after_draws > nd ||
+            (ts->stage != RN_VK_TIMESTAMP_VERTEX && ts->stage != RN_VK_TIMESTAMP_FRAGMENT) ||
+            !ts->buffer || !ts->buffer->buf || ts->buffer->needsZero || (ts->offset & 7) ||
+            ts->offset > ts->buffer->size || 8 > ts->buffer->size - ts->offset) return 0;
+        previous = ts->after_draws;
+    }
+    return 1;
+}
+
+static VkQueryPool render_timestamp_pool(rn_vk *vk, uint32_t count) {
+    const VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = count};
+    VkQueryPool pool;
+    return vk->CreateQueryPool(vk->dev, &info, NULL, &pool) == VK_SUCCESS ? pool : VK_NULL_HANDLE;
+}
+
+static void write_render_timestamps(rn_vk *vk, VkCommandBuffer cb, VkQueryPool pool,
+    const rn_vk_render_timestamp *timestamps, uint32_t count, uint32_t *next, unsigned draws) {
+    while (*next < count && timestamps[*next].after_draws == draws) {
+        const VkPipelineStageFlagBits stage = !draws ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT :
+            timestamps[*next].stage == RN_VK_TIMESTAMP_VERTEX ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT : VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+        vk->CmdWriteTimestamp(cb, stage, pool, (*next)++);
+    }
+}
+
+static void resolve_render_timestamps(rn_vk *vk, VkCommandBuffer cb, VkQueryPool pool,
+    const rn_vk_render_timestamp *timestamps, uint32_t count) {
+    const VkMemoryBarrier toCopy = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
+    vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0, 1, &toCopy, 0, NULL, 0, NULL);
+    for (uint32_t i = 0; i < count; i++) {
+        const rn_vk_render_timestamp *ts = &timestamps[i];
+        // Repeated writes to the same heap entry preserve the last sample.
+        const int last = i + 1 == count;
+        const VkPipelineStageFlags next = last
+            ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT;
+        const VkMemoryBarrier after = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = last ? VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT
+                                 : VK_ACCESS_TRANSFER_WRITE_BIT};
+        vk->CmdCopyQueryPoolResults(cb, pool, i, 1, ts->buffer->buf, ts->offset, 8,
+            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+        vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, next, 0, 1, &after, 0, NULL, 0, NULL);
+    }
+}
+
 int rn_vk_render_pass_attachments(rn_vk_render_batch *batch, const rn_vk_target *targets, unsigned nt,
     const rn_vk_depth_target *depth, const rn_vk_draw *draws, unsigned nd) {
     return rn_vk_render_pass_ex(batch, targets, nt, depth, NULL, draws, nd);
@@ -7899,7 +7955,24 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
             im->samples == VK_SAMPLE_COUNT_1_BIT || dres->samples != VK_SAMPLE_COUNT_1_BIT || dres->layers != layers || dres->levels != 1)) return 6;
         depthFormat = im->fmt;
     }
-    if (!nd) return attachmentless ? 0 : clear_targets(batch, targets, nt, depth);
+    const rn_vk_render_timestamp *timestamps = extra ? extra->timestamps : NULL;
+    const uint32_t timestampCount = extra ? extra->timestamp_count : 0;
+    if (!valid_render_timestamps(vk, timestamps, timestampCount, nd)) return 6;
+    if (!nd) {
+        if (!timestampCount) return attachmentless ? 0 : clear_targets(batch, targets, nt, depth);
+        const unsigned slot = batch->count;
+        VkQueryPool pool = render_timestamp_pool(vk, timestampCount);
+        if (!pool) return 2;
+        const int rc = attachmentless ? 0 : clear_targets(batch, targets, nt, depth);
+        if (rc) { vk->DestroyQueryPool(vk->dev, pool, NULL); return rc; }
+        if (attachmentless) batch->count++;
+        batch->passes[slot].timestampPool = pool;
+        vk->CmdResetQueryPool(cb, pool, 0, timestampCount);
+        uint32_t next = 0;
+        write_render_timestamps(vk, cb, pool, timestamps, timestampCount, &next, 0);
+        resolve_render_timestamps(vk, cb, pool, timestamps, timestampCount);
+        return 0;
+    }
     rn_vk_render *p0 = draws[0].pipe;
     int hasIndirect = 0;
     unsigned noccDraws = 0;
@@ -8020,6 +8093,7 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
     rn_descriptor_pool descriptors = {0};
     VkFramebuffer fb = VK_NULL_HANDLE;
     VkQueryPool occPool = VK_NULL_HANDLE;
+    VkQueryPool timestampPool = VK_NULL_HANDLE;
     rn_vk_buffer *zeroedVisibility = NULL;
     uint64_t occOffsetsStack[64];
     uint64_t *occOffsets = occOffsetsStack;
@@ -8137,6 +8211,7 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
         }
     }
     if (nw) vk->UpdateDescriptorSets(vk->dev, nw, w, 0, NULL);
+    if (timestampCount && !(timestampPool = render_timestamp_pool(vk, timestampCount))) goto done;
     if (noccGroups) {
         if (noccGroups > 64) {
             occOffsets = calloc(noccGroups, sizeof(*occOffsets));
@@ -8222,6 +8297,7 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
         }
     }
     if (occPool) vk->CmdResetQueryPool(cb, occPool, 0, noccGroups);
+    if (timestampPool) vk->CmdResetQueryPool(cb, timestampPool, 0, timestampCount);
     VkMemoryBarrier toGfx = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
@@ -8273,7 +8349,9 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
     VkBuffer lastIdxBuf = VK_NULL_HANDLE;
     VkDeviceSize lastIdxOff = 0, lastIdxLength = 0;
     VkIndexType lastIdxType = VK_INDEX_TYPE_UINT16;
+    uint32_t nextTimestamp = 0;
     for (unsigned d = 0; d < nd; d++) {
+        if (timestampPool) write_render_timestamps(vk, cb, timestampPool, timestamps, timestampCount, &nextTimestamp, d);
         const rn_vk_draw *dr = &draws[d];
         const int feedback = samples_target(dr, targets, nt);
         const int restarted = d && (dr->barrier_before || feedback || prevFeedback);
@@ -8570,6 +8648,7 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
             vk->CmdDraw(cb, dr->vertex_count, dr->instance_count ? dr->instance_count : 1, dr->first_vertex, dr->first_instance);
         }
     }
+    if (timestampPool) write_render_timestamps(vk, cb, timestampPool, timestamps, timestampCount, &nextTimestamp, nd);
     if (queryActive && occPool) vk->CmdEndQuery(cb, occPool, noccUsed - 1);
     vk->CmdEndRenderPass(cb);
     if (occPool && noccUsed) {
@@ -8594,8 +8673,10 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
         VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &fromGfx, 0, NULL, 0, NULL);
     resolve_attachments(vk, cb, targets, nt);
     if (depth && depth->resolve && !resolve_depth_stencil(batch, depth)) goto done;
+    if (timestampPool) resolve_render_timestamps(vk, cb, timestampPool, timestamps, timestampCount);
     batch->passes[batch->count].framebuffer = fbOwned ? fb : VK_NULL_HANDLE;
     batch->passes[batch->count].occPool = occPool;
+    batch->passes[batch->count].timestampPool = timestampPool;
     batch->passes[batch->count].zeroedVisibility = zeroedVisibility;
     batch->passes[batch->count].descriptors = descriptors;
     batch->count++;
@@ -8605,6 +8686,7 @@ done:
     if (rc) {
         if (zeroedVisibility) mark_buffer_needs_zero(vk, zeroedVisibility);
         if (occPool && vk->DestroyQueryPool) vk->DestroyQueryPool(vk->dev, occPool, NULL);
+        if (timestampPool) vk->DestroyQueryPool(vk->dev, timestampPool, NULL);
         if (fbOwned && fb) vk->DestroyFramebuffer(vk->dev, fb, NULL);
         render_pool_release(vk, batch->count, &descriptors, 1);
     }

@@ -257,6 +257,58 @@ out:
     return ok;
 }
 
+static int test_render_timestamps(rn_vk *vk) {
+    const uint64_t guard = 0xDEADBEEFDEADBEEFull;
+    rn_vk_image *image = rn_vk_image_create(vk, RN_VK_BGRA8, 16, 16);
+    rn_vk_buffer *heap = rn_vk_buffer_create(vk, sizeof(uint64_t[7]));
+    rn_vk_buffer *readback = rn_vk_buffer_create(vk, sizeof(uint64_t[7]));
+    const rn_vk_render_desc desc = {.vs = (const uint32_t *)draw_vert_spv, .vs_bytes = sizeof(draw_vert_spv),
+        .fs = (const uint32_t *)draw_frag_spv, .fs_bytes = sizeof(draw_frag_spv),
+        .ntargets = 1, .target_formats = {RN_VK_BGRA8}, .topology = 3, .blend = {{.write_mask = 15}}};
+    rn_vk_render *pipe = rn_vk_render_create(vk, &desc);
+    uint64_t *cpu = rn_vk_buffer_contents(heap);
+    const uint64_t *gpu = rn_vk_buffer_contents(readback);
+    int ok = image && pipe && cpu && gpu;
+    if (!ok) goto cleanup;
+    for (unsigned i = 0; i < 7; i++) cpu[i] = guard;
+    const rn_vk_target target = {.image = image, .clear = 1, .color = {0, 0, 1, 1}};
+    const rn_vk_draw draws[] = {
+        {.pipe = pipe, .vertex_count = 3}, {.pipe = pipe, .vertex_count = 3, .barrier_before = 1},
+    };
+    const rn_vk_render_timestamp timestamps[] = {
+        {heap, 8, 0, RN_VK_TIMESTAMP_VERTEX},
+        {heap, 16, 1, RN_VK_TIMESTAMP_VERTEX},
+        {heap, 24, 1, RN_VK_TIMESTAMP_FRAGMENT},
+        {heap, 24, 2, RN_VK_TIMESTAMP_FRAGMENT},
+        {heap, 32, 2, RN_VK_TIMESTAMP_FRAGMENT},
+    };
+    rn_vk_pass_extra extra = {.timestamps = timestamps, .timestamp_count = 5};
+    const rn_vk_render_timestamp invalid = {heap, sizeof(uint64_t[7]), 0, RN_VK_TIMESTAMP_VERTEX};
+    const rn_vk_pass_extra rejected = {.timestamps = &invalid, .timestamp_count = 1};
+    const rn_vk_render_timestamp emptyPass = {heap, 40, 0, RN_VK_TIMESTAMP_FRAGMENT};
+    rn_vk_render_batch *batch = rn_vk_render_batch_begin(vk);
+    ok = batch && rn_vk_render_pass_ex(batch, &target, 1, NULL, &rejected, draws, 2) &&
+        !rn_vk_render_pass_ex(batch, &target, 1, NULL, &extra, draws, 2);
+    extra.timestamps = &emptyPass;
+    extra.timestamp_count = 1;
+    ok = ok && !rn_vk_render_pass_ex(batch, &target, 1, NULL, &extra, NULL, 0) &&
+        rn_vk_render_batch_copy_buffer(batch, heap, 0, readback, 0, sizeof(uint64_t[7])) > 0;
+    if (batch && !ok) rn_vk_render_batch_abort(batch);
+    if (ok) ok = !rn_vk_render_batch_finish(batch);
+    if (ok) {
+        ok = !memcmp(cpu, gpu, sizeof(uint64_t[7])) && cpu[0] == guard && cpu[6] == guard;
+        for (unsigned i = 1; i < 6; i++) if (!cpu[i] || cpu[i] == guard) ok = 0;
+    }
+cleanup:
+    if (readback) rn_vk_buffer_destroy(vk, readback);
+    if (heap) rn_vk_buffer_destroy(vk, heap);
+    if (pipe) rn_vk_render_destroy(vk, pipe);
+    if (image) rn_vk_image_destroy(vk, image);
+    if (ok) puts("Render timestamps: vertex, fragment, split pass, repeated entry and empty pass match GPU readback");
+    else fprintf(stderr, "render timestamps failed: %s\n", rn_vk_last_error(vk));
+    return ok;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "--fetch") && argc != 4) {
         fprintf(stderr, "usage: %s --fetch DIR fetch.spv\n", argv[0]);
@@ -281,6 +333,16 @@ int main(int argc, char **argv) {
         rn_vk *vk = rn_vk_open(argv[2], error, sizeof(error));
         if (!vk) { fprintf(stderr, "%s\n", error); return 1; }
         const int ok = test_visibility(vk);
+        rn_vk_close(vk);
+        return ok ? 0 : 1;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "--render-timestamps")) {
+        if (argc != 3) { fprintf(stderr, "usage: %s --render-timestamps DIR\n", argv[0]); return 2; }
+        if (!rn_test_swiftshader_dir(argv[2])) return 2;
+        char error[256];
+        rn_vk *vk = rn_vk_open(argv[2], error, sizeof(error));
+        if (!vk) { fprintf(stderr, "%s\n", error); return 1; }
+        const int ok = test_render_timestamps(vk);
         rn_vk_close(vk);
         return ok ? 0 : 1;
     }

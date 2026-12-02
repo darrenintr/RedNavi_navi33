@@ -480,9 +480,19 @@ int rn_vk_render_batch_resolve_counters(rn_vk_render_batch *batch, rn_vk_counter
     rn_vk_buffer *dst, uint64_t dst_offset);
 int rn_vk_counter_pool_read(rn_vk *vk, rn_vk_counter_pool *pool, uint32_t first, uint32_t count, uint64_t *out_timestamps_ns);
 
+typedef enum { RN_VK_TIMESTAMP_VERTEX = 1, RN_VK_TIMESTAMP_FRAGMENT } rn_vk_render_timestamp_stage;
+typedef struct {
+    rn_vk_buffer *buffer;  // initialized storage owned by the counter heap
+    uint64_t offset;
+    uint32_t after_draws;
+    rn_vk_render_timestamp_stage stage;
+} rn_vk_render_timestamp;
+
 typedef struct {
     rn_vk_buffer *visibility_buffer;
     uint32_t attachmentless_w, attachmentless_h, attachmentless_samples;
+    const rn_vk_render_timestamp *timestamps;  // sorted by after_draws
+    uint32_t timestamp_count;
 } rn_vk_pass_extra;
 int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets, unsigned ntargets,
     const rn_vk_depth_target *depth, const rn_vk_pass_extra *extra, const rn_vk_draw *draws, unsigned ndraws);

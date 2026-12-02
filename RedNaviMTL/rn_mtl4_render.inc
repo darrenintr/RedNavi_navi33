@@ -286,6 +286,25 @@ NS_ASSUME_NONNULL_BEGIN
     }
     [_backing setVisibilityResultMode:mode offset:offset];
 }
+- (void)writeTimestampWithGranularity:(MTL4TimestampGranularity)granularity afterStage:(MTLRenderStages)stages
+                             intoHeap:(id<MTL4CounterHeap>)heap atIndex:(NSUInteger)index {
+    RNMetal4CommandBuffer *owner = _owner;
+    rn_mtl4_require(owner && _backing, @"Render encoder has ended");
+    rn_mtl4_require(granularity == MTL4TimestampGranularityRelaxed || granularity == MTL4TimestampGranularityPrecise,
+                    @"Unknown timestamp granularity");
+    rn_mtl4_require(stages && !(stages & ~(MTLRenderStageVertex | MTLRenderStageFragment)),
+                    @"Render timestamps support vertex and fragment stages");
+    RNMetal4CounterHeap *checked = rn_mtl4_check_counter_heap(owner.device, heap);
+    rn_mtl4_require(index < checked.count, @"Timestamp index is outside the heap");
+    RNRenderPass *pass = [(RedNaviMTLRenderCommandEncoder *)_backing renderPass];
+    RNRenderTimestamp *timestamp = [RNRenderTimestamp new];
+    timestamp->buffer = checked->storage;
+    timestamp->offset = index * sizeof(MTL4TimestampHeapEntry);
+    timestamp->afterDraws = pass->drawCount;
+    timestamp->stage = stages & MTLRenderStageFragment ? RN_VK_TIMESTAMP_FRAGMENT : RN_VK_TIMESTAMP_VERTEX;
+    if (!pass->timestamps) pass->timestamps = [NSMutableArray new];
+    [pass->timestamps addObject:timestamp];
+}
 - (void)barrierAfterQueueStages:(MTLStages)after beforeStages:(MTLStages)before visibilityOptions:(MTL4VisibilityOptions)visibility {
     RNMetal4CommandBuffer *owner = _owner;
     rn_mtl4_require(owner && _backing, @"Render encoder has ended");
