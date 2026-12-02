@@ -293,3 +293,9 @@ The native translator at `a66b621047fc8a0523860531abf9967f00551c26` reports its 
 The candidate has install name `@rpath/librn_air2spirv.dylib` and Mach-O UUID `0261E7C1-BF39-3855-8BCB-25D0B8CFC8DA`. Its unsigned SHA-256 is `09769c1a0bb1fa1efb3dff7c7c1b244aa9048846e706225efa64f426fe8c453f`. Its signed SHA-256 is `e37d4c54ca2dcb948d1e82ca6a144af21ed57b98a99ff4cef8ba9f8b229526b0`. Select the candidate explicitly with `RN_AIR_DIR`.
 
 The descriptor-bearing compiler matched the paired build's QuartzCore results. Both passed external validation for 146 translated functions. Both refused the same 15 unsupported functions. SwiftShader covered the optional depth-compare and kernel-facts outputs. RX 7600 covered exact compute grids and VFX MSAA. See [the integration record](architecture/VERIFICATION.md).
+
+### Native layout + linked compute candidate (2026-12-02)
+
+Combining `rn-air2spirv` `9525d74` (`rn_air_translate_compute_linked_v1`) with `a66b621` (`rn_air_abi_layout_v1`) produces a single native translator that satisfies both `main`'s ABI layout check and compute `MTLLinkedFunctions` visible-function linking (`swvk.linked-compute`).
+
+This build has install name `@rpath/librn_air2spirv.dylib` and Mach-O UUID `530A3266-846A-33D6-B1F8-7F14D28A7815`. Its unsigned SHA-256 is `9f8fed85114412af7c4bf8772139396da44e03f41e8bc394ba68597213d8c60a`. Its ad-hoc signed SHA-256 is `daf8b2e34809442176c91e5b8eca38dd5a9d629fc05b5c8ccf0456190ccfb4d6`. Select it with `RN_AIR_DIR`.
