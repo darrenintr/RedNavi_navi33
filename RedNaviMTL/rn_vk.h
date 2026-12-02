@@ -225,6 +225,8 @@ int rn_vk_image_host_writeback_refused(const rn_vk_image *img);
 void rn_vk_image_invalidate_host_bindings(rn_vk *vk, rn_vk_image *img);
 int rn_vk_image_host_imported(const rn_vk_image *img);
 void rn_vk_image_set_host_imported(rn_vk_image *img, int imported);
+int rn_vk_image_host_digest(const rn_vk_image *img, uint64_t *lo, uint64_t *hi);
+void rn_vk_image_set_host_digest(rn_vk_image *img, uint64_t lo, uint64_t hi, int valid);
 typedef struct {
     rn_vk_image *image;
     rn_vk_buffer *source;
@@ -348,6 +350,8 @@ int rn_vk_dispatch_threads(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, c
 uint64_t rn_vk_storage_offset_alignment(const rn_vk *vk);
 // Whether the image can be bound as a storage image (its format, sample count and swizzle allow it).
 int rn_vk_image_can_store(const rn_vk_image *image);
+// Prepare a linear stand-in outside submitLock for storage images whose format cannot be stored directly.
+void rn_vk_image_prepare_store_proxy(rn_vk *vk, rn_vk_image *image);
 // The linear stand-ins made so far for kernels that write a texture whose format cannot be a storage image (the sRGB formats).
 uint64_t rn_vk_store_proxies_made(void);
 uint64_t rn_vk_uniform_offset_alignment(const rn_vk *vk);

@@ -614,6 +614,35 @@ static void test_surface_rows(void) {
     assert(rn_copy_texture_rows(surface, 3, mirror, 2, 2, 2, 0, NULL, NULL) == 4);
     assert(surface[0] == 2 && surface[2] == 99 && surface[5] == 99);
     assert(rn_copy_texture_rows(mirror, 2, (uint8_t[]){1, 2, 3, 4}, 2, 2, 2, 1, NULL, NULL) == 4);
+
+    // Content digest: ignores row padding, catches single-bit flips anywhere in the active payload
+    // (including bit 63 and odd tail bytes), and distinguishes identical payloads across shapes.
+    uint8_t padded[4 * 48];
+    memset(padded, 0x33, sizeof(padded));
+    for (size_t y = 0; y < 4; y++)
+        for (size_t x = 0; x < 39; x++)
+            padded[y * 48 + x] = (uint8_t)(y * 41 + x * 7 + 5);
+    const rn_surface_digest base = rn_surface_content_hash(padded, 48, 39, 4);
+    // Changing padding bytes must not alter the digest.
+    for (size_t y = 0; y < 4; y++)
+        for (size_t x = 39; x < 48; x++)
+            padded[y * 48 + x] ^= 0xff;
+    assert(rn_surface_digest_equal(base, rn_surface_content_hash(padded, 48, 39, 4)));
+    // Flipping any single bit in any active byte (including MSB and odd tail) must change the digest.
+    const size_t probes[][2] = {{0, 0}, {0, 7}, {0, 31}, {0, 38}, {2, 15}, {3, 38}};
+    for (size_t i = 0; i < sizeof(probes) / sizeof(probes[0]); i++) {
+        const size_t off = probes[i][0] * 48 + probes[i][1];
+        padded[off] ^= 0x80;
+        assert(!rn_surface_digest_equal(base, rn_surface_content_hash(padded, 48, 39, 4)));
+        padded[off] ^= 0x80;
+    }
+    assert(rn_surface_digest_equal(base, rn_surface_content_hash(padded, 48, 39, 4)));
+    // Packed 1D vs 2D shape with the same total bytes must produce distinct digests.
+    uint8_t flat[64];
+    for (size_t i = 0; i < sizeof(flat); i++) flat[i] = (uint8_t)(i + 1);
+    assert(!rn_surface_digest_equal(
+        rn_surface_content_hash(flat, 16, 16, 4),
+        rn_surface_content_hash(flat, 32, 32, 2)));
 }
 
 static void test_rows_sample_equal(void) {
