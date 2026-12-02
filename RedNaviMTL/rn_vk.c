@@ -4470,6 +4470,12 @@ void rn_vk_invalidate_cached_surface(rn_vk *vk, uint32_t surface_id, uint32_t pl
     }
     pthread_mutex_unlock(&vk->renderPoolLock);
 }
+
+typedef enum { RN_IMPORT_SCANOUT, RN_IMPORT_READ_ONLY, RN_IMPORT_SHARED_VRAM, RN_IMPORT_WRITEBACK, RN_IMPORT_HOST_BUFFER_RW } rn_host_import;
+typedef enum { RN_IMPORT_STATUS_OK, RN_IMPORT_STATUS_INELIGIBLE, RN_IMPORT_STATUS_TRANSIENT } rn_import_status;
+static rn_vk_buffer *import_surface_buffer_status(rn_vk *vk, void *address, size_t bytes, rn_host_import kind,
+                                                  rn_import_status *status);
+
 rn_vk_buffer *rn_vk_image_host_import(rn_vk *vk, rn_vk_image *img, void *address, size_t bytes) {
     if (!vk || !img || !address || !bytes) return NULL;
     rn_vk_image *root = img->base ? img->base : img;
@@ -4480,12 +4486,13 @@ rn_vk_buffer *rn_vk_image_host_import(rn_vk *vk, rn_vk_image *img, void *address
         root->hostImported = 0;
     }
     if (!root->hostImport) {
-        root->hostImport = rn_vk_import_read_only_host(vk, address, bytes);
-        if (!root->hostImport && reclaim_drain(vk))
-            root->hostImport = rn_vk_import_read_only_host(vk, address, bytes);
+        rn_import_status status = RN_IMPORT_STATUS_INELIGIBLE;
+        root->hostImport = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_READ_ONLY, &status);
+        if (!root->hostImport && status == RN_IMPORT_STATUS_TRANSIENT && reclaim_drain(vk))
+            root->hostImport = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_READ_ONLY, &status);
         root->hostImportAddress = address;
         root->hostImportBytes = bytes;
-        root->hostImportRefused = root->hostImport == NULL;
+        root->hostImportRefused = !root->hostImport && status == RN_IMPORT_STATUS_INELIGIBLE;
     }
     return root->hostImport;
 }
@@ -4495,7 +4502,7 @@ int rn_vk_image_host_import_refused(const rn_vk_image *img) {
     return root->hostImportRefused != 0;
 }
 rn_vk_buffer *rn_vk_image_host_writeback(rn_vk *vk, rn_vk_image *img, void *address, size_t bytes) {
-    if (!vk || !img || !address || !bytes) return NULL;
+    if (!vk || !img || !address || !bytes || (((uintptr_t)address | bytes) & 4095)) return NULL;
     rn_vk_image *root = img->base ? img->base : img;
     if (root->hostWritebackRefused) return NULL;
     if (root->hostWriteback && (root->hostWritebackAddress != address || root->hostWritebackBytes != bytes)) {
@@ -4503,12 +4510,13 @@ rn_vk_buffer *rn_vk_image_host_writeback(rn_vk *vk, rn_vk_image *img, void *addr
         root->hostWriteback = NULL;
     }
     if (!root->hostWriteback) {
-        root->hostWriteback = rn_vk_import_writeback_host(vk, address, bytes);
-        if (!root->hostWriteback && reclaim_drain(vk))
-            root->hostWriteback = rn_vk_import_writeback_host(vk, address, bytes);
+        rn_import_status status = RN_IMPORT_STATUS_INELIGIBLE;
+        root->hostWriteback = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_WRITEBACK, &status);
+        if (!root->hostWriteback && status == RN_IMPORT_STATUS_TRANSIENT && reclaim_drain(vk))
+            root->hostWriteback = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_WRITEBACK, &status);
         root->hostWritebackAddress = address;
         root->hostWritebackBytes = bytes;
-        root->hostWritebackRefused = root->hostWriteback == NULL;
+        root->hostWritebackRefused = !root->hostWriteback && status == RN_IMPORT_STATUS_INELIGIBLE;
     }
     return root->hostWriteback;
 }
@@ -4657,15 +4665,17 @@ void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *im) {
     for (unsigned i = 0; i < n; i++) image_destroy_async(vk, evicted[i]);
 }
 
-typedef enum { RN_IMPORT_SCANOUT, RN_IMPORT_READ_ONLY, RN_IMPORT_SHARED_VRAM, RN_IMPORT_WRITEBACK, RN_IMPORT_HOST_BUFFER_RW } rn_host_import;
+static int import_result_transient(VkResult result) {
+    return result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_TOO_MANY_OBJECTS;
+}
 
-static int import_host_buffer(rn_vk *vk, void *address, size_t bytes, rn_host_import kind,
-                              VkBuffer *outBuffer, VkDeviceMemory *outMemory) {
+static rn_import_status import_host_buffer(rn_vk *vk, void *address, size_t bytes, rn_host_import kind,
+                                           VkBuffer *outBuffer, VkDeviceMemory *outMemory) {
     const int privateImport = kind == RN_IMPORT_READ_ONLY || kind == RN_IMPORT_SHARED_VRAM;
-    if (!vk->GetMemoryHostPointerPropertiesEXT || (privateImport && !vk->bridgeReadOnlyHostImport)) return 0;
+    if (!vk->GetMemoryHostPointerPropertiesEXT || (privateImport && !vk->bridgeReadOnlyHostImport)) return RN_IMPORT_STATUS_INELIGIBLE;
     const VkExternalMemoryHandleTypeFlagBits handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
     VkMemoryHostPointerPropertiesEXT pointer = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
-    if (vk->GetMemoryHostPointerPropertiesEXT(vk->dev, handleType, address, &pointer) != VK_SUCCESS) return 0;
+    if (vk->GetMemoryHostPointerPropertiesEXT(vk->dev, handleType, address, &pointer) != VK_SUCCESS) return RN_IMPORT_STATUS_INELIGIBLE;
     VkExternalMemoryBufferCreateInfo external = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, .handleTypes = handleType};
     VkBufferUsageFlags usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (kind == RN_IMPORT_SHARED_VRAM) usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -4678,7 +4688,9 @@ static int import_host_buffer(rn_vk *vk, void *address, size_t bytes, rn_host_im
         .size = bytes, .usage = usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
-    if (vk->CreateBuffer(vk->dev, &info, NULL, &buffer) != VK_SUCCESS) return 0;
+    rn_import_status failure = RN_IMPORT_STATUS_INELIGIBLE;
+    const VkResult created = vk->CreateBuffer(vk->dev, &info, NULL, &buffer);
+    if (created != VK_SUCCESS) return import_result_transient(created) ? RN_IMPORT_STATUS_TRANSIENT : RN_IMPORT_STATUS_INELIGIBLE;
     VkMemoryRequirements requirements;
     vk->GetBufferMemoryRequirements(vk->dev, buffer, &requirements);
     const uint32_t types = requirements.memoryTypeBits & pointer.memoryTypeBits;
@@ -4693,14 +4705,22 @@ static int import_host_buffer(rn_vk *vk, void *address, size_t bytes, rn_host_im
     if (privateImport) vk->bridgeReadOnlyHostImport(address, bytes);
     const VkResult allocated = allocate_memory(vk, labels[kind], &allocation, &memory);
     if (privateImport) vk->bridgeReadOnlyHostImport(NULL, 0);
-    if (allocated != VK_SUCCESS || vk->BindBufferMemory(vk->dev, buffer, memory, 0) != VK_SUCCESS) goto fail;
+    if (allocated != VK_SUCCESS) {
+        failure = import_result_transient(allocated) ? RN_IMPORT_STATUS_TRANSIENT : RN_IMPORT_STATUS_INELIGIBLE;
+        goto fail;
+    }
+    const VkResult bound = vk->BindBufferMemory(vk->dev, buffer, memory, 0);
+    if (bound != VK_SUCCESS) {
+        failure = import_result_transient(bound) ? RN_IMPORT_STATUS_TRANSIENT : RN_IMPORT_STATUS_INELIGIBLE;
+        goto fail;
+    }
     *outBuffer = buffer;
     *outMemory = memory;
-    return 1;
+    return RN_IMPORT_STATUS_OK;
 fail:
     vk->DestroyBuffer(vk->dev, buffer, NULL);
     if (memory) vk->FreeMemory(vk->dev, memory, NULL);
-    return 0;
+    return failure;
 }
 
 static int import_scanout(rn_vk *vk, uint32_t surface) {
@@ -4713,24 +4733,38 @@ static int import_scanout(rn_vk *vk, uint32_t surface) {
     if (vk->bridgeScanout(surface, &width, &height, &pitch, &address, &bytes) ||
         !address || !width || !height || pitch % 4 || pitch < (uint64_t)width * 4 || bytes < (uint64_t)pitch * height)
         return 0;
-    if (!import_host_buffer(vk, address, bytes, RN_IMPORT_SCANOUT, &vk->scanout[slot].buffer, &vk->scanout[slot].memory)) return 0;
+    if (import_host_buffer(vk, address, bytes, RN_IMPORT_SCANOUT, &vk->scanout[slot].buffer, &vk->scanout[slot].memory) != RN_IMPORT_STATUS_OK) return 0;
     vk->scanout[slot].width = width;
     vk->scanout[slot].height = height;
     vk->scanout[slot].pitch = pitch;
     return 1;
 }
 
-static rn_vk_buffer *import_surface_buffer(rn_vk *vk, void *address, size_t bytes, rn_host_import kind) {
-    if (!vk || vk->deviceFailed || !address || !bytes) return NULL;
+static rn_vk_buffer *import_surface_buffer_status(rn_vk *vk, void *address, size_t bytes, rn_host_import kind,
+                                                  rn_import_status *status) {
+    if (!vk || vk->deviceFailed || !address || !bytes) {
+        if (status) *status = RN_IMPORT_STATUS_INELIGIBLE;
+        return NULL;
+    }
     rn_vk_buffer *buffer = calloc(1, sizeof(*buffer));
-    if (!buffer) return NULL;
-    if (!import_host_buffer(vk, address, bytes, kind, &buffer->buf, &buffer->mem)) {
+    if (!buffer) {
+        if (status) *status = RN_IMPORT_STATUS_TRANSIENT;
+        return NULL;
+    }
+    const rn_import_status result = import_host_buffer(vk, address, bytes, kind, &buffer->buf, &buffer->mem);
+    if (result != RN_IMPORT_STATUS_OK) {
         free(buffer);
+        if (status) *status = result;
         return NULL;
     }
     buffer->size = bytes;
     buffer->externalHost = 1;
+    if (status) *status = RN_IMPORT_STATUS_OK;
     return buffer;
+}
+
+static rn_vk_buffer *import_surface_buffer(rn_vk *vk, void *address, size_t bytes, rn_host_import kind) {
+    return import_surface_buffer_status(vk, address, bytes, kind, NULL);
 }
 
 rn_vk_buffer *rn_vk_import_read_only_host(rn_vk *vk, void *address, size_t bytes) {

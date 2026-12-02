@@ -657,12 +657,24 @@ static void test_surface_seed(void) {
     assert(rn_surface_seed_unchanged(1, 7, 7));
     assert(!rn_surface_seed_unchanged(1, 8, 7));       // the seed moved: the surface is compared
     assert(!rn_surface_seed_unchanged(0, 7, 7));       // the last sync failed: the seed is no baseline
-    assert(rn_surface_seed_wrapper_unchanged(1, 1, 1, 1, 1));
-    assert(!rn_surface_seed_wrapper_unchanged(0, 0, 1, 1, 1));  // fresh wrapper over recycled IOSurfaceID with same seed
-    assert(!rn_surface_seed_wrapper_unchanged(1, 2, 1, 1, 1));  // wrapper saw a different seed than cached image
+    // The wrapper/cache truth table: only the triple agreement of wrapper seed,
+    // cached seed and current seed may skip the pixel comparison. Every invalid
+    // or divergent input is a cache miss, including a recycled IOSurfaceID whose
+    // seed happens to equal the old one.
+    for (unsigned wv = 0; wv <= 1; wv++)
+        for (unsigned cv = 0; cv <= 1; cv++)
+            for (unsigned ws = 0; ws <= 2; ws++)
+                for (unsigned cs = 0; cs <= 2; cs++)
+                    for (unsigned now = 0; now <= 2; now++)
+                        assert(rn_surface_seed_wrapper_unchanged((int)wv, ws, (int)cv, cs, now) ==
+                               (wv && cv && ws == now && cs == now));
     assert(rn_surface_requires_pixel_check(1920, 24));
     assert(rn_surface_requires_pixel_check(1876, 24));
     assert(rn_surface_requires_pixel_check(3840, 48));
+    assert(rn_surface_requires_pixel_check(256, 1));
+    assert(!rn_surface_requires_pixel_check(255, 24));
+    assert(!rn_surface_requires_pixel_check(1920, 49));
+    assert(!rn_surface_requires_pixel_check(1920, 0));
     assert(!rn_surface_requires_pixel_check(1920, 1080));
 }
 
@@ -699,20 +711,22 @@ static void test_surface_seed_audit(void) {
 }
 
 static struct {
-    unsigned bufs, mems, freedMems, maps, imgs, views, submits, barriers, copies;
+    unsigned bufs, destroyedBufs, mems, freedMems, maps, imgs, views, submits, barriers, copies;
     VkDeviceSize lastAllocSize, reqSize, reqAlign, lastCopyOffset;
     uint32_t lastAllocType, lastCopyRowLength;
-    int allocFail;
+    int allocFail, createBufFail, bindBufFail, mapFail;
     uint8_t dummyMap[RN_VK_BUF_SLAB_BYTES];
 } slabMock;
 
 static VkResult slab_create_buf(VkDevice dev, const VkBufferCreateInfo *info, const VkAllocationCallbacks *a, VkBuffer *out) {
     (void)dev; (void)a; (void)info;
+    if (slabMock.createBufFail) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     *out = (VkBuffer)(uintptr_t)++slabMock.bufs;
     return VK_SUCCESS;
 }
 static void slab_destroy_buf(VkDevice dev, VkBuffer buf, const VkAllocationCallbacks *a) {
-    (void)dev; (void)a; (void)buf;
+    (void)dev; (void)a;
+    if (buf) slabMock.destroyedBufs++;
 }
 static void slab_buf_reqs(VkDevice dev, VkBuffer buf, VkMemoryRequirements *req) {
     (void)dev; (void)buf;
@@ -740,6 +754,7 @@ static void slab_free_mem(VkDevice dev, VkDeviceMemory mem, const VkAllocationCa
 }
 static VkResult slab_bind_buf(VkDevice dev, VkBuffer b, VkDeviceMemory m, VkDeviceSize off) {
     (void)dev; (void)b; (void)m; (void)off;
+    if (slabMock.bindBufFail) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     return VK_SUCCESS;
 }
 static VkResult slab_bind_img(VkDevice dev, VkImage i, VkDeviceMemory m, VkDeviceSize off) {
@@ -748,6 +763,7 @@ static VkResult slab_bind_img(VkDevice dev, VkImage i, VkDeviceMemory m, VkDevic
 }
 static VkResult slab_map_mem(VkDevice dev, VkDeviceMemory m, VkDeviceSize o, VkDeviceSize s, VkMemoryMapFlags f, void **p) {
     (void)dev; (void)m; (void)o; (void)s; (void)f;
+    if (slabMock.mapFail) return VK_ERROR_OUT_OF_HOST_MEMORY;
     slabMock.maps++;
     *p = slabMock.dummyMap;
     return VK_SUCCESS;
@@ -937,8 +953,10 @@ static void test_slab_suballoc(void) {
     pthread_mutex_destroy(&svk.submitLock);
 }
 
+static int hostPtrPropsFail;
 static VkResult mock_host_ptr_props(VkDevice dev, VkExternalMemoryHandleTypeFlagBits type, const void *ptr, VkMemoryHostPointerPropertiesEXT *props) {
     (void)dev; (void)type; (void)ptr;
+    if (hostPtrPropsFail) return VK_ERROR_FEATURE_NOT_PRESENT;
     props->memoryTypeBits = 0x2;
     return VK_SUCCESS;
 }
@@ -1325,6 +1343,22 @@ static void test_heap_agreement(void) {
     assert(!b);
     rn_vk_image_destroy(&svk, a);
     rn_vk_heap_destroy(&svk, tight);
+
+    // Texture allocation failure: both the requirements query and placed-image
+    // creation fail closed, consume no heap and destroy any partially created object.
+    heapImgMock.failCreate = 1;
+    rn_vk_size_alignment failedQuery = rn_vk_heap_image_requirements(&svk, RN_VK_RGBA8, 64, 64, 1, 1, 1, 1, RN_IMAGE_2D);
+    assert(!failedQuery.size && !failedQuery.alignment);
+    rn_vk_heap *failureHeap = rn_vk_heap_create(&svk, q.size, 1);
+    assert(failureHeap);
+    assert(!rn_vk_heap_image_create(&svk, failureHeap, UINT64_MAX, RN_VK_RGBA8, 64, 64, 1, 1, 1, 1, RN_IMAGE_2D));
+    assert(failureHeap->used == 0);
+    heapImgMock.failCreate = 0;
+    rn_vk_image *placed = rn_vk_heap_image_create(&svk, failureHeap, UINT64_MAX, RN_VK_RGBA8, 64, 64, 1, 1, 1, 1, RN_IMAGE_2D);
+    assert(placed && failureHeap->used == q.size);
+    rn_vk_image_destroy(&svk, placed);
+    assert(failureHeap->used == 0);
+    rn_vk_heap_destroy(&svk, failureHeap);
     // The query path created and destroyed one Vulkan image per query without
     // leaking or binding anything.
     assert(heapImgMock.created == heapImgMock.destroyed);
@@ -3030,6 +3064,165 @@ static void test_small_buffer_and_upload_cache(void) {
     pthread_mutex_destroy(&svk.submitLock);
 }
 
+static void test_allocation_failure_paths(void) {
+    rn_vk svk;
+    init_slab_mock_vk(&svk);
+    svk.heapGranularity = 4096;
+
+    // Ordinary host buffers: creation, allocation, bind and map failure all
+    // return NULL, destroy any Vulkan buffer already made, and free any memory
+    // allocation exactly once.
+    slabMock.reqSize = RN_VK_BUF_SLAB_MAX + 4096;
+    slabMock.reqAlign = 4096;
+    slabMock.createBufFail = 1;
+    assert(!rn_vk_buffer_create(&svk, slabMock.reqSize));
+    assert(slabMock.bufs == 0 && slabMock.freedMems == 0);
+    slabMock.createBufFail = 0;
+    slabMock.allocFail = 1;
+    assert(!rn_vk_buffer_create(&svk, slabMock.reqSize));
+    assert(slabMock.bufs == 1 && slabMock.destroyedBufs == 1 && slabMock.freedMems == 0);
+    slabMock.allocFail = 0;
+    slabMock.bindBufFail = 1;
+    assert(!rn_vk_buffer_create(&svk, slabMock.reqSize));
+    assert(slabMock.bufs == 2 && slabMock.destroyedBufs == 2 && slabMock.freedMems == 1);
+    slabMock.bindBufFail = 0;
+    slabMock.mapFail = 1;
+    assert(!rn_vk_buffer_create(&svk, slabMock.reqSize));
+    assert(slabMock.bufs == 3 && slabMock.destroyedBufs == 3 && slabMock.freedMems == 2);
+    slabMock.mapFail = 0;
+
+    // Heap allocation and host mapping failures release the heap memory and do
+    // not publish a half-created heap.
+    slabMock.reqSize = 4096;
+    slabMock.reqAlign = 4096;
+    slabMock.allocFail = 1;
+    assert(!rn_vk_heap_create(&svk, 16384, 0));
+    slabMock.allocFail = 0;
+    const unsigned freesBeforeMapFailure = slabMock.freedMems;
+    slabMock.mapFail = 1;
+    assert(!rn_vk_heap_create(&svk, 16384, 0));
+    assert(slabMock.freedMems == freesBeforeMapFailure + 1);
+    slabMock.mapFail = 0;
+
+    rn_vk_heap *heap = rn_vk_heap_create(&svk, 16384, 0);
+    assert(heap && rn_vk_heap_size(heap) == 16384 && rn_vk_heap_used(heap) == 0);
+    assert(rn_vk_heap_available(heap, 4096) == 16384);
+
+    // Placed buffer boundaries: exact fit at the end succeeds, one byte past
+    // the end, misalignment and overlap fail without consuming capacity.
+    rn_vk_buffer *first = rn_vk_heap_buffer_create(&svk, heap, 4096, UINT64_MAX);
+    rn_vk_buffer *second = rn_vk_heap_buffer_create(&svk, heap, 4096, 4096);
+    rn_vk_buffer *end = rn_vk_heap_buffer_create(&svk, heap, 4096, 12288);
+    assert(first && second && end);
+    assert(rn_vk_buffer_heap_offset(first) == 0 && rn_vk_buffer_heap_offset(second) == 4096 &&
+           rn_vk_buffer_heap_offset(end) == 12288);
+    assert(rn_vk_heap_used(heap) == 12288);
+    assert(!rn_vk_heap_buffer_create(&svk, heap, 4096, 16384));
+    assert(!rn_vk_heap_buffer_create(&svk, heap, 4096, 2048));   // below the required alignment
+    assert(!rn_vk_heap_buffer_create(&svk, heap, 4096, 0));      // exact overlap
+    assert(rn_vk_heap_used(heap) == 12288);
+
+    // A bind failure after heap placement rolls the region back before the
+    // failed buffer is destroyed.
+    slabMock.bindBufFail = 1;
+    assert(!rn_vk_heap_buffer_create(&svk, heap, 4096, 8192));
+    assert(rn_vk_heap_used(heap) == 12288);
+    slabMock.bindBufFail = 0;
+    rn_vk_buffer *middle = rn_vk_heap_buffer_create(&svk, heap, 4096, 8192);
+    assert(middle && rn_vk_heap_used(heap) == 16384 && rn_vk_heap_available(heap, 4096) == 0);
+
+    // Destruction returns exactly the destroyed span and fragmented free space
+    // is reported without merging across live placements.
+    rn_vk_buffer_destroy(&svk, second);
+    assert(rn_vk_heap_used(heap) == 12288 && rn_vk_heap_available(heap, 4096) == 4096);
+    rn_vk_buffer_destroy(&svk, first);
+    rn_vk_buffer_destroy(&svk, middle);
+    rn_vk_buffer_destroy(&svk, end);
+    assert(rn_vk_heap_used(heap) == 0 && rn_vk_heap_available(heap, 4096) == 16384);
+    const unsigned freesBeforeHeapDestroy = slabMock.freedMems;
+    rn_vk_heap_destroy(&svk, heap);
+    assert(slabMock.freedMems == freesBeforeHeapDestroy + 1);
+    assert(slabMock.bufs == slabMock.destroyedBufs);
+
+    pthread_mutex_destroy(&svk.retireLock);
+    pthread_mutex_destroy(&svk.slabLock);
+    pthread_mutex_destroy(&svk.renderPoolLock);
+    pthread_mutex_destroy(&svk.submitLock);
+}
+
+static void test_import_mapping_failure_paths(void) {
+    rn_vk svk;
+    init_slab_mock_vk(&svk);
+    svk.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    svk.GetMemoryHostPointerPropertiesEXT = mock_host_ptr_props;
+    svk.bridgeReadOnlyHostImport = mock_read_only_host_import;
+    slabMock.reqSize = 4096;
+    slabMock.reqAlign = 4096;
+    rn_vk_image *surf = cached_surface(0, 16, 96);
+    void *addr = (void *)(uintptr_t)0x100000;
+
+    // A memory-allocation failure is transient: it must not turn into a
+    // permanent "surface cannot be imported" refusal, and the next attempt can succeed.
+    slabMock.allocFail = 1;
+    assert(!rn_vk_image_host_import(&svk, surf, addr, 8192));
+    assert(!rn_vk_image_host_import_refused(surf));
+    slabMock.allocFail = 0;
+    rn_vk_buffer *hostImport = rn_vk_image_host_import(&svk, surf, addr, 8192);
+    assert(hostImport && !rn_vk_image_host_import_refused(surf));
+
+    // A driver/kernel eligibility refusal is sticky only until the host binding
+    // is invalidated (recycled IOSurfaceID, seed reset or surface teardown).
+    rn_vk_image_invalidate_host_bindings(&svk, surf);
+    hostPtrPropsFail = 1;
+    assert(!rn_vk_image_host_import(&svk, surf, addr, 8192));
+    assert(rn_vk_image_host_import_refused(surf));
+    hostPtrPropsFail = 0;
+    assert(!rn_vk_image_host_import(&svk, surf, addr, 8192));
+    rn_vk_image_invalidate_host_bindings(&svk, surf);
+    assert(rn_vk_image_host_import(&svk, surf, addr, 8192));
+    rn_vk_image_invalidate_host_bindings(&svk, surf);
+
+    // Shared-VRAM import failure is conservative: replacing or malforming the
+    // mapping drops the previous backing and its generation instead of leaving
+    // stale GPU authority behind, and a later valid mapping imports cleanly.
+    const uint64_t tokA = (1ull << 62) | (17ull << 12);
+    const uint64_t tokB = (1ull << 62) | (18ull << 12);
+    slabMock.allocFail = 1;
+    assert(!rn_vk_image_shared_vram(&svk, surf, tokA, 4096));
+    assert(!surf->sharedVram && rn_vk_image_shared_vram_gen(surf) == 0);
+    slabMock.allocFail = 0;
+    rn_vk_buffer *shared0 = rn_vk_image_shared_vram(&svk, surf, tokA, 4096);
+    assert(shared0);
+    rn_vk_image_set_shared_vram_gen(surf, 99);
+    const unsigned freesBeforeReplace = slabMock.freedMems;
+    slabMock.allocFail = 1;
+    assert(!rn_vk_image_shared_vram(&svk, surf, tokB, 8192));
+    assert(!surf->sharedVram && rn_vk_image_shared_vram_gen(surf) == 0);
+    assert(slabMock.freedMems == freesBeforeReplace + 1);
+    slabMock.allocFail = 0;
+    rn_vk_buffer *shared1 = rn_vk_image_shared_vram(&svk, surf, tokB, 8192);
+    assert(shared1);
+    rn_vk_image_set_shared_vram_gen(surf, 100);
+    const unsigned freesBeforeInvalid = slabMock.freedMems;
+    assert(!rn_vk_image_shared_vram(&svk, surf, tokB, 8191));
+    assert(!surf->sharedVram && rn_vk_image_shared_vram_gen(surf) == 0);
+    assert(slabMock.freedMems == freesBeforeInvalid + 1);
+    rn_vk_buffer *shared2 = rn_vk_image_shared_vram(&svk, surf, tokB, 8192);
+    assert(shared2);
+    rn_vk_image_set_shared_vram_gen(surf, 101);
+
+    surf->allocationBytes = RN_VK_IMAGE_CACHE_BYTES + 4096;
+    free(surf->stage);
+    surf->stage = NULL;
+    const unsigned freesBeforeDestroy = slabMock.freedMems;
+    rn_vk_image_destroy(&svk, surf);
+    assert(slabMock.freedMems == freesBeforeDestroy + 1);
+    pthread_mutex_destroy(&svk.retireLock);
+    pthread_mutex_destroy(&svk.slabLock);
+    pthread_mutex_destroy(&svk.renderPoolLock);
+    pthread_mutex_destroy(&svk.submitLock);
+}
+
 static int test_all_dead_helper(uint32_t sid) { (void)sid; return 0; }
 
 static void test_stage_pool_sub_mb_and_lazy_zero(void) {
@@ -3539,6 +3732,8 @@ int main(void) {
     test_surface_cache(&vk);
     test_slab_suballoc();
     test_small_buffer_and_upload_cache();
+    test_allocation_failure_paths();
+    test_import_mapping_failure_paths();
     test_stage_pool_sub_mb_and_lazy_zero();
     test_sampler_cache();
     test_batched_host_copy();

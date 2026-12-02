@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Host unit tests for cross-process GPU-to-GPU IOSurface VRAM registry.
 #include "navi33_shared_surface.h"
+#include "navi33_bo_lifetime.h"
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wnested-anon-types"
 #include "rn_uapi.h"
@@ -62,6 +63,120 @@ int main() {
         assert(t.reserve(1000u + i, 0, 80, 64, 64, 16384u, allocBo, freeBo, &boBytes, &gen));
     }
     assert(t.count == s::kCapacity && t.evictions >= 3);
+
+    // Shared backing lifetime: creation is the first reference, imports add
+    // references, and eviction/close each drops exactly one. The backing is
+    // released only when the last reference drops; reference overflow is refused.
+    {
+        uint32_t refs = 0;
+        assert(rn_bo_drop_ref(&refs));                  // creator closes, no importers
+        refs = 0;
+        assert(rn_bo_add_ref(&refs) && refs == 1);       // first import
+        assert(!rn_bo_drop_ref(&refs) && refs == 0);     // registry eviction: importer remains
+        assert(rn_bo_drop_ref(&refs));                   // importer closes: final release
+        refs = 0;
+        assert(rn_bo_add_ref(&refs) && rn_bo_add_ref(&refs) && refs == 2);
+        assert(!rn_bo_drop_ref(&refs) && !rn_bo_drop_ref(&refs) && refs == 0);
+        assert(rn_bo_drop_ref(&refs));
+        refs = UINT32_MAX;
+        assert(!rn_bo_add_ref(&refs) && refs == UINT32_MAX);
+    }
+
+    // Invalid shapes are refused without allocating or changing the table.
+    {
+        s::Table invalid{};
+        const uint32_t beforeMisses = invalid.misses;
+        assert(!invalid.reserve(0, 0, 80, 64, 64, 16384u, allocBo, freeBo, &boBytes, &gen));
+        assert(!invalid.reserve(1, 8, 80, 64, 64, 16384u, allocBo, freeBo, &boBytes, &gen));
+        assert(!invalid.reserve(1, 0, 80, 0, 64, 16384u, allocBo, freeBo, &boBytes, &gen));
+        assert(!invalid.reserve(1, 0, 80, 64, 0, 16384u, allocBo, freeBo, &boBytes, &gen));
+        assert(!invalid.reserve(1, 0, 80, 64, 64, 0, allocBo, freeBo, &boBytes, &gen));
+        assert(!invalid.reserve(1, 0, 80, 64, 64, s::kMaxSingleBytes + 4096u, allocBo, freeBo, &boBytes, &gen));
+        assert(invalid.count == 0 && invalid.vramBytes == 0 && invalid.misses == beforeMisses);
+    }
+
+    // Payload bytes are page-aligned at reservation; a same-size metadata change
+    // unpublishes the entry, and republishing advances the generation instead of
+    // reusing the serial of the previous content.
+    {
+        s::Table meta{};
+        int metaBo = 300;
+        auto metaAlloc = [&](uint32_t) -> int { return metaBo++; };
+        auto metaFree = [&](int) {};
+        assert(meta.reserve(77, 0, 80, 64, 64, 1u, metaAlloc, metaFree, &boBytes, &gen));
+        assert(boBytes == 4096u && gen == 0);
+        assert(meta.publish(77, 0, 80, 64, 64, 1u, 10u, &boBytes, &gen) && gen == 1);
+        assert(meta.reserve(77, 0, 81, 64, 64, 1u, metaAlloc, metaFree, &boBytes, &gen));
+        assert(boBytes == 4096u && gen == 0);       // the backing is reusable, its content authority is not
+        assert(!meta.query(77, 0, 81, 64, 64, 1u, 10u, &boBytes, &gen));
+        assert(meta.publish(77, 0, 81, 64, 64, 1u, 10u, &boBytes, &gen) && gen == 2);
+        assert(meta.query(77, 0, 81, 64, 64, 1u, 10u, &boBytes, &gen) && gen == 2);
+    }
+
+    // IOSurfaceID recycling: once the registry drops the old backing, a later
+    // surface with the same ID and shape receives a fresh BO and starts
+    // unpublished at generation zero. Neither the old seed nor the old serial can match it.
+    {
+        s::Table recycle{};
+        int recycleBo = 400;
+        int recycledFreed = -1;
+        auto recycleAlloc = [&](uint32_t) -> int { return recycleBo++; };
+        auto recycleFree = [&](int bo) { recycledFreed = bo; };
+        assert(recycle.reserve(900, 0, 80, 64, 64, 16384u, recycleAlloc, recycleFree, &boBytes, &gen));
+        assert(recycle.publish(900, 0, 80, 64, 64, 16384u, 33u, &boBytes, &gen) && gen == 1);
+        const int slot = recycle.findSlot(900, 0);
+        assert(slot >= 0);
+        const int oldBo = recycle.dropSlot(slot);
+        assert(oldBo == 400);
+        recycleFree(oldBo);
+        assert(recycledFreed == 400 && recycle.count == 0 && recycle.vramBytes == 0);
+        assert(recycle.reserve(900, 0, 80, 64, 64, 16384u, recycleAlloc, recycleFree, &boBytes, &gen));
+        assert(gen == 0);
+        assert(!recycle.query(900, 0, 80, 64, 64, 16384u, 33u, &boBytes, &gen));
+        assert(recycle.publish(900, 0, 80, 64, 64, 16384u, 34u, &boBytes, &gen) && gen == 2);
+        assert(recycle.lookupBoForImport(900, 0, boBytes) == 401);
+    }
+
+    // Allocation failure evicts the least-recently-used backing and retries.
+    // If allocation still fails after every eviction, reservation fails cleanly
+    // with an empty table rather than keeping a partially initialized entry.
+    {
+        s::Table pressure{};
+        int pressureBo = 500;
+        int failures = 0;
+        int freed[8] = {};
+        unsigned freedCount = 0;
+        auto pressureAlloc = [&](uint32_t) -> int {
+            if (failures) { failures--; return -1; }
+            return pressureBo++;
+        };
+        auto pressureFree = [&](int bo) { assert(freedCount < 8); freed[freedCount++] = bo; };
+        assert(pressure.reserve(601, 0, 80, 64, 64, 16384u, pressureAlloc, pressureFree, &boBytes, &gen));
+        assert(pressure.reserve(602, 0, 80, 64, 64, 16384u, pressureAlloc, pressureFree, &boBytes, &gen));
+        failures = 1;
+        assert(pressure.reserve(603, 0, 80, 64, 64, 16384u, pressureAlloc, pressureFree, &boBytes, &gen));
+        assert(freedCount == 1 && freed[0] == 500);   // 601 was the oldest entry
+        assert(pressure.findSlot(601, 0) < 0 && pressure.findSlot(602, 0) >= 0 && pressure.findSlot(603, 0) >= 0);
+        failures = 8;
+        assert(!pressure.reserve(604, 0, 80, 64, 64, 16384u, pressureAlloc, pressureFree, &boBytes, &gen));
+        assert(pressure.count == 0 && pressure.vramBytes == 0 && pressure.findSlot(604, 0) < 0);
+    }
+
+    // The aggregate VRAM budget is a hard boundary: a reservation crossing it
+    // evicts enough old backing to return exactly to the budget.
+    {
+        s::Table budget{};
+        int budgetBo = 700;
+        int budgetFreed = 0;
+        auto budgetAlloc = [&](uint32_t) -> int { return budgetBo++; };
+        auto budgetFree = [&](int) { budgetFreed++; };
+        for (uint32_t i = 0; i < 4; i++)
+            assert(budget.reserve(800 + i, 0, 80, 64, 64, s::kMaxSingleBytes, budgetAlloc, budgetFree, &boBytes, &gen));
+        assert(budget.count == 4 && budget.vramBytes == s::kMaxTotalVramBytes);
+        assert(budget.reserve(805, 0, 80, 64, 64, s::kMaxSingleBytes, budgetAlloc, budgetFree, &boBytes, &gen));
+        assert(budget.count == 4 && budget.vramBytes == s::kMaxTotalVramBytes);
+        assert(budgetFreed == 1 && budget.evictions == 1 && budget.findSlot(800, 0) < 0);
+    }
 
     std::puts("Navi33 shared GPU IOSurface registry tests passed");
     return 0;

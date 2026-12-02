@@ -97,6 +97,7 @@ public:
                     e.format = format;
                     e.payloadBytes = payloadBytes;
                     e.published = false;
+                    e.generation = 0;
                 }
                 e.lastUse = ++clock;
                 if (outBoBytes) *outBoBytes = e.boBytes;
