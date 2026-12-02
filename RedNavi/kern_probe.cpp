@@ -700,7 +700,7 @@ class RedNaviProbe : public IOService {
     // system: buffers come in any size up to 1 GB, a buddy system would round a 640 MB buffer up to 1 GB, and the list stays short because a buffer's neighbours are merged on free.
     struct VramPool {
         struct Seg { uint64_t first, pages; };
-        static constexpr uint32_t kMax = 256;
+        static constexpr uint32_t kMax = 2048;
         Seg seg[kMax];
         uint32_t n {0};
         uint64_t totalPages {0}, freePages {0};
@@ -914,6 +914,7 @@ class RedNaviProbe : public IOService {
     void publishNavi33Scan();
     // Phase 3 (non-blocking flip). rednavi_dcn_async_flip=0 brings back the flip that waits for the vertical blank;
     // An asynchronous trial requests three surfaces unless rednavi_dcn_slots overrides it.
+    bool asyncFlipConfigured {false};
     bool asyncFlipEnabled {false};
     rn_dcn_scanout::AsyncHealth asyncScanoutHealth {};
     static constexpr uint64_t kAsyncFlipStallNs = 50000000ull;   // three frames at 60 Hz
@@ -950,6 +951,7 @@ class RedNaviProbe : public IOService {
     bool navi33HostImportEnabled {false};
     bool navi33SharedSurfaceLabEnabled {false};
     uint64_t hostImportBytes {0};
+    uint64_t hostImportBudget {1024ull << 20};            // wired userptr/host-import cap (boot-arg rednavi_host_import_mb)
     uint64_t boBudget {2048ull << 20};                    // and the most it may be: wired memory is not swappable (boot-arg rednavi_bo_budget_mb)
     uint32_t boCount {0};
     uint32_t gartNextPage {16};                    // the first pages of the window are used by the boot-time tests
@@ -1353,6 +1355,8 @@ private:
     uint64_t govLastSubmitNs {0};
     uint64_t govLastEopNs {0};
     uint64_t govLastTickNs {0};
+    uint32_t govThermalTick {0};
+    uint32_t govLastHotspotC {0};
     void publishModes(const uint8_t *edid, size_t len);
     rn_mode selMode {};            // the mode the pipe is programmed for (boot-arg rednavi_mode=WxH@R, else the EDID's preferred, else 1080p60)
     uint32_t selRate {0x06};       // DisplayPort link rate code for that mode
@@ -2308,7 +2312,8 @@ void RedNaviProbe::navi33DcnState() {
             navi33Scan.ownCount = i + 1;
             rnZeroApertureRange(navi33Aperture, off, slotCap);
         }
-        asyncFlipEnabled = asyncFlip && !s.tripleBuffer && navi33Scan.ownCount == rn_dcn_scanout::Queue::kMaxSlots;
+        asyncFlipConfigured = asyncFlip && !s.tripleBuffer && navi33Scan.ownCount == rn_dcn_scanout::Queue::kMaxSlots;
+        asyncFlipEnabled = asyncFlipConfigured;
         directScanout.setCount(navi33Scan.ownCount);
         IOLog("RedNavi: the surfaces of our own: %u of %u, at VRAM 0x%llx, 0x%llx and 0x%llx, %u bytes active (%llu cap); flip %s\n",
               navi33Scan.ownCount, wantSlots, (unsigned long long)navi33Scan.ownOff[0],
@@ -3448,6 +3453,9 @@ IOReturn RedNaviProbe::queryNavi33SmuTelemetry(uint32_t flags, rn_uc_smu_telemet
     if (!m.smuTimedOut && m.ifVersionRc == 0 && navi33SmuDriverIfVersion == 0u) {
         navi33SmuDriverIfVersion = m.driverIfVersion;
     }
+    if (m.valid) {
+        govLastHotspotC = m.avgTempC[kTempHotspot];
+    }
 
     const bool wantTables = !navi33SmuStaticTablesCached || ((flags & RN_SMU_TELEMETRY_REFRESH_TABLES) != 0u);
     StaticTablesSnapshot st = navi33SmuStaticTables;
@@ -3603,6 +3611,8 @@ void RedNaviProbe::initNavi33SmuGovernor() {
     IOLockUnlock(govStatLock);
 
     IOLockLock(smuTableLock);
+    govThermalTick = 0u;
+    govLastHotspotC = 0u;
     rn_navi33::smu_governor::init(navi33Gov, cfg);
     const bool startNow = navi33Gov.enabled;
     const uint32_t startFloor = navi33Gov.floorMhz;
@@ -3655,6 +3665,40 @@ void RedNaviProbe::tickNavi33SmuGovernor() {
     bool stillEnabled = false;
     bool changed = false;
     IOLockLock(smuTableLock);
+    if (!govStopping && navi33Gov.enabled && !navi33SmuTelemetryQuarantined) {
+        const uint32_t curMhz = (navi33Gov.tierCount > 0u && navi33Gov.currentTier < navi33Gov.tierCount)
+            ? navi33Gov.tiers[navi33Gov.currentTier] : 0u;
+        const uint32_t pollStride = (curMhz >= rn_navi33::smu_governor::kHotTierMhz ||
+                                     govLastHotspotC >= rn_navi33::smu_governor::kThermalHotBlockC)
+            ? 2u : (navi33Gov.currentTier > 0u ? 4u : 8u);
+        if (modeLock && regs && (++govThermalTick >= pollStride)) {
+            govThermalTick = 0u;
+            rn_navi33::smu_telemetry::Transport ttx{};
+            ttx.ctx = this;
+            ttx.driverDramMc = kRNVramMcBase + kRNSmuDrvTableVramOff;
+            ttx.timeoutErrno = -ETIMEDOUT;
+            ttx.send = [](void *ctx, uint32_t msg, uint32_t arg, uint32_t *outVal, uint32_t *resp) -> int {
+                auto *self = static_cast<RedNaviProbe *>(ctx);
+                return rn_smu13_send(&self->gpu, msg, arg, outVal, resp, 1000000u);
+            };
+            ttx.readDword = [](void *ctx, uint32_t byteOffset) -> uint32_t {
+                auto *self = static_cast<RedNaviProbe *>(ctx);
+                RNLockGuard guard(self->modeLock);
+                return self->vramRead(kRNSmuDrvTableVramOff + byteOffset);
+            };
+            uint32_t hotspotC = 0u;
+            bool timedOut = false;
+            if (rn_navi33::smu_telemetry::queryHotspotTempC(ttx, hotspotC, timedOut)) {
+                govLastHotspotC = hotspotC;
+            } else if (timedOut) {
+                navi33SmuTelemetryQuarantined = true;
+                navi33Gov.enabled = false;
+                rn_navi33::smu_governor::recordApplyResult(navi33Gov, false, 0u, false);
+                changed = true;
+            }
+        }
+        sample.hotspotTempC = govLastHotspotC;
+    }
     if (!govStopping && navi33Gov.enabled && !navi33SmuTelemetryQuarantined) {
         const auto decision = rn_navi33::smu_governor::step(navi33Gov, sample);
         if (decision.shouldApply) {
@@ -8007,7 +8051,7 @@ int RedNaviProbe::createHostBo(uint32_t size, bool writeCombine, bool gart) {
 // Pinned user pages have no GART address or driver-provided CPU mapping.
 int RedNaviProbe::importHostBo(task_t task, uint64_t address, uint32_t size, bool readOnly) {
     RNLockGuard guard(boLock);
-    if (!bos || boBytes + size > boBudget || hostImportBytes + size > 512ull * 1024 * 1024) return -1;
+    if (!bos || boBytes + size > boBudget || hostImportBytes + size > hostImportBudget) return -1;
     uint32_t slot = 0;
     while (slot < boCount && bos[slot].size) slot++;
     if (slot == kBoCap) return -1;
@@ -8664,7 +8708,13 @@ IOReturn RedNaviProbe::recordDirectPresentation(IOReturn result) {
         // for a hardware latch, as it does when async mode is off at boot.
         asyncFlipEnabled = false;
         navi33Scan.asyncFallbacks++;
-        IOLog("RedNavi: repeated direct-scanout misses; using synchronous flips for this boot\n");
+        IOLog("RedNavi: repeated direct-scanout misses; falling back to synchronous flips until presentations stabilize\n");
+        publishNavi33ScanMaybe(true);
+    } else if (!asyncFlipEnabled && asyncFlipConfigured && !directFlipFailed &&
+               navi33Scan.ownCount == rn_dcn_scanout::Queue::kMaxSlots &&
+               asyncScanoutHealth.shouldRecover(presented)) {
+        asyncFlipEnabled = true;
+        IOLog("RedNavi: direct-scanout presentations stabilized; resuming asynchronous flips\n");
         publishNavi33ScanMaybe(true);
     } else {
         publishNavi33ScanMaybe(false);
@@ -8730,6 +8780,9 @@ void RedNaviProbe::closeScanout(const IOUserClient *owner) {
             if (frontSurface || navi33Scan.pendingSurface || directFlipFailed) directFlipFailed = presentNavi33(0, true, false) != kScanRestored;
             directScanout.clear();
             directScanoutOwner = nullptr;
+            asyncScanoutHealth.reset();
+            if (asyncFlipConfigured && !directFlipFailed && navi33Scan.ownCount == rn_dcn_scanout::Queue::kMaxSlots)
+                asyncFlipEnabled = true;
         } else if (owner == legacyScanoutOwner) {
             if (frontSurface || navi33Scan.pendingSurface || directFlipFailed) directFlipFailed = presentNavi33(0, true, false) != kScanRestored;
             legacyScanoutOwner = nullptr;
@@ -10421,6 +10474,9 @@ IOReturn RedNaviProbe::navi33SetModeLive(uint32_t index) {
         directScanout.clear();
         directScanout.setCount(navi33Scan.ownCount);
     }
+    asyncScanoutHealth.reset();
+    if (asyncFlipConfigured && !directFlipFailed && navi33Scan.ownCount == rn_dcn_scanout::Queue::kMaxSlots)
+        asyncFlipEnabled = true;
     publishScanoutGeometry();
     setProperty("fb-refresh", liveTiming.refreshHz, 32);
     setProperty("fb-current-mode", static_cast<uint64_t>(index), 32);
@@ -10757,6 +10813,9 @@ void RedNaviProbe::navi33HandleHpdEvent(uint8_t hpdSel, rn_navi33::modeset::HpdE
                                     directScanout.clear();
                                     directScanout.setCount(navi33Scan.ownCount);
                                 }
+                                asyncScanoutHealth.reset();
+                                if (asyncFlipConfigured && !directFlipFailed && navi33Scan.ownCount == rn_dcn_scanout::Queue::kMaxSlots)
+                                    asyncFlipEnabled = true;
                                 publishScanoutGeometry();
                                 setProperty("fb-refresh", liveTiming.refreshHz, 32);
                                 publishLiveScanout();
@@ -11929,6 +11988,9 @@ bool RedNaviProbe::start(IOService *provider) {
     if (!bos) return false;
     memset(bos, 0, sizeof(RNBo) * kBoCap);
     { uint32_t mb = 0; if (PE_parse_boot_argn("rednavi_bo_budget_mb", &mb, sizeof(mb)) && mb >= 16 && mb <= 8192) boBudget = static_cast<uint64_t>(mb) << 20; }
+    hostImportBudget = (boBudget / 2 > (1024ull << 20)) ? (1024ull << 20) : (boBudget / 2);
+    { uint32_t mb = 0; if (PE_parse_boot_argn("rednavi_host_import_mb", &mb, sizeof(mb)) && mb >= 64 && mb <= 4096) hostImportBudget = static_cast<uint64_t>(mb) << 20; }
+    if (hostImportBudget > boBudget) hostImportBudget = boBudget;
     queueLock = IOLockAlloc();
     // The cross-connection sharing objects exist only when rednavi_share=1: with the arg absent no code path
     // takes shareLock and the shared tables stay empty, so behaviour is exactly the single-connection one.

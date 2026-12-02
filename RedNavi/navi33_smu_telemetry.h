@@ -634,6 +634,18 @@ inline MetricsSnapshot queryMetrics(const Transport &tx, uint32_t cachedDriverIf
     return out;
 }
 
+/** Lightweight thermal sample for the GFXCLK governor: one table transfer + one VRAM read. */
+inline bool queryHotspotTempC(const Transport &tx, uint32_t &outHotspotC, bool &outTimedOut) {
+    outHotspotC = 0u;
+    outTimedOut = false;
+    if (!tx.send || !tx.readDword || !tx.driverDramMc) return false;
+    const int32_t rc = detail::transferTableSmu2Dram(tx, kTableSmuMetrics, outTimedOut);
+    if (outTimedOut || rc != 0) return false;
+    using M = wire::SmuMetrics;
+    outHotspotC = detail::readU16(tx, offsetof(M, AvgTemperature) + kTempHotspot * 2u);
+    return true;
+}
+
 /** Query ComboPPTable and OverDriveTable read-only baselines. */
 inline StaticTablesSnapshot queryStaticTables(const Transport &tx) {
     StaticTablesSnapshot out{};

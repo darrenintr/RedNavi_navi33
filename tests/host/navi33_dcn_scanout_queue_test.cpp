@@ -108,6 +108,20 @@ int main() {
     for (unsigned i = 0; i < 32; i++) assert(!health.shouldFallBack(i >= 15));
     for (unsigned i = 0; i < 31; i++) assert(!health.shouldFallBack(i < 16));
     assert(health.shouldFallBack(false));
+    // Recovery requires 64 consecutive clean presentations; a miss resets the streak.
+    for (unsigned i = 0; i < 40; i++) assert(!health.shouldRecover(true));
+    assert(!health.shouldRecover(false));
+    for (unsigned i = 0; i < 63; i++) assert(!health.shouldRecover(true));
+    assert(health.shouldRecover(true));
+    // Subsequent fallback backs off recovery threshold to 128 clean presentations.
+    for (unsigned i = 0; i < 31; i++) assert(!health.shouldFallBack(false));
+    assert(health.shouldFallBack(false));
+    for (unsigned i = 0; i < 127; i++) assert(!health.shouldRecover(true));
+    assert(health.shouldRecover(true));
+    // Explicit reset (e.g. after a live modeset) restores initial 64-frame recovery streak.
+    health.reset();
+    for (unsigned i = 0; i < 63; i++) assert(!health.shouldRecover(true));
+    assert(health.shouldRecover(true));
     using rn_dcn_scanout::nextVBlankDeadline;
     assert(nextVBlankDeadline(100, 0, 16, 1, 2) == 101);
     assert(nextVBlankDeadline(100, 100, 16, 1, 2) == 117);

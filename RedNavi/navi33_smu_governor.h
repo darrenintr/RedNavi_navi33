@@ -22,18 +22,26 @@ constexpr uint32_t kDefaultHwMaxMhz = 2900u;
 constexpr uint32_t kDefaultFloorMhz = 300u;
 
 // Upward scaling thresholds (% GPU busy duty cycle in tick window).
-constexpr uint32_t kJumpMaxBusyPct = 88u;
-constexpr uint32_t kStepUpTwoBusyPct = 72u;
-constexpr uint32_t kStepUpOneBusyPct = 55u;
+constexpr uint32_t kJumpMaxBusyPct = 90u;
+constexpr uint32_t kStepUpTwoBusyPct = 78u;
+constexpr uint32_t kStepUpOneBusyPct = 65u;
+constexpr uint32_t kHotUpBusyPct = 80u;
 
 // Downward anti-oscillation and hot-zone hysteresis thresholds.
-constexpr uint32_t kDownThresholdPct = 38u;
-constexpr uint32_t kDownProjectedMaxPct = 50u;
+constexpr uint32_t kDownThresholdPct = 48u;
+constexpr uint32_t kDownProjectedMaxPct = 62u;
 constexpr uint32_t kDownHoldTicks = 6u;
-constexpr uint32_t kHotDownHoldTicks = 3u;
+constexpr uint32_t kHotDownThresholdPct = 62u;
+constexpr uint32_t kHotDownHoldTicks = 2u;
 constexpr uint32_t kIdleFastDownTicks = 4u;
 constexpr uint32_t kHotTierMhz = 1900u;
-constexpr uint32_t kHotUpHoldTicks = 2u;
+constexpr uint32_t kHotUpHoldTicks = 4u;
+
+// Hotspot thermal protection thresholds (degrees C; 0 disables thermal feedback).
+constexpr uint32_t kThermalHotBlockC = 75u;
+constexpr uint32_t kThermalStepDownC = 85u;
+constexpr uint32_t kThermalEmergencyC = 92u;
+constexpr uint32_t kThermalHoldTicks = 2u;
 
 struct Config {
     bool startEnabled = false;
@@ -49,6 +57,7 @@ struct Sample {
     uint32_t submits = 0u;
     uint32_t eops = 0u;
     uint64_t submitDwords = 0u;
+    uint32_t hotspotTempC = 0u; // 0 = unavailable / ignored
 };
 
 struct State {
@@ -71,10 +80,12 @@ struct State {
     uint32_t lastSubmits = 0u;
     uint32_t lastEops = 0u;
     uint64_t lastDwords = 0u;
+    uint32_t lastHotspotTempC = 0u;
 
     uint32_t downHoldCount = 0u;
     uint32_t idleCount = 0u;
     uint32_t hotUpHoldCount = 0u;
+    uint32_t thermalHoldCount = 0u;
     uint32_t transitions = 0u;
     uint32_t smuErrors = 0u;
 };
@@ -184,6 +195,7 @@ inline void configure(State &s, bool enable, uint32_t reqFloorMhz, uint32_t reqC
         s.downHoldCount = 0u;
         s.idleCount = 0u;
         s.hotUpHoldCount = 0u;
+        s.thermalHoldCount = 0u;
         s.softMinSynced = false;
         if (s.currentTier >= s.tierCount) s.currentTier = s.tierCount - 1u;
         s.lastTargetMhz = s.tiers[s.currentTier];
@@ -198,70 +210,121 @@ inline Decision step(State &s, const Sample &sample) {
     }
 
     const uint32_t busyPct = detail::computeBusyPct(sample);
+    const uint32_t hotspotC = sample.hotspotTempC;
     uint32_t currTier = s.currentTier;
     if (currTier >= s.tierCount) currTier = s.tierCount - 1u;
 
-    uint32_t proposedTier = currTier;
-    if (busyPct >= kJumpMaxBusyPct) {
-        proposedTier = s.tierCount - 1u;
-    } else if (busyPct >= kStepUpTwoBusyPct) {
-        proposedTier = (currTier + 2u < s.tierCount) ? (currTier + 2u) : (s.tierCount - 1u);
-    } else if (busyPct >= kStepUpOneBusyPct) {
-        proposedTier = (currTier + 1u < s.tierCount) ? (currTier + 1u) : (s.tierCount - 1u);
+    uint32_t highestCoolTier = 0u;
+    bool hasCoolTier = false;
+    for (uint32_t t = 0u; t < s.tierCount; ++t) {
+        if (s.tiers[t] < kHotTierMhz) {
+            highestCoolTier = t;
+            hasCoolTier = true;
+        } else {
+            break;
+        }
     }
 
     uint32_t nextTier = currTier;
-    if (proposedTier > currTier) {
+    const bool thermalEmergency = hotspotC >= kThermalEmergencyC;
+    const bool thermalStepDown = hotspotC >= kThermalStepDownC;
+    const bool thermalHotBlocked = hotspotC >= kThermalHotBlockC;
+
+    if (thermalEmergency) {
+        s.hotUpHoldCount = 0u;
         s.downHoldCount = 0u;
         s.idleCount = 0u;
-        if (s.tiers[currTier] < kHotTierMhz && s.tiers[proposedTier] >= kHotTierMhz) {
-            s.hotUpHoldCount++;
-            if (s.hotUpHoldCount < kHotUpHoldTicks) {
-                uint32_t safeTier = currTier;
-                for (uint32_t t = currTier; t < proposedTier; ++t) {
-                    if (s.tiers[t] < kHotTierMhz) safeTier = t;
-                    else break;
+        s.thermalHoldCount = 0u;
+        if (currTier > 0u) nextTier = currTier - 1u;
+    } else if (thermalStepDown && currTier > 0u && s.tiers[currTier] >= kHotTierMhz) {
+        s.hotUpHoldCount = 0u;
+        s.downHoldCount = 0u;
+        s.idleCount = 0u;
+        s.thermalHoldCount++;
+        if (s.thermalHoldCount >= kThermalHoldTicks) {
+            nextTier = currTier - 1u;
+            s.thermalHoldCount = 0u;
+        }
+    } else {
+        s.thermalHoldCount = 0u;
+
+        uint32_t proposedTier = currTier;
+        if (!thermalStepDown) {
+            if (busyPct >= kJumpMaxBusyPct) {
+                proposedTier = s.tierCount - 1u;
+            } else if (busyPct >= kStepUpTwoBusyPct) {
+                proposedTier = (currTier + 2u < s.tierCount) ? (currTier + 2u) : (s.tierCount - 1u);
+            } else if (busyPct >= kStepUpOneBusyPct) {
+                proposedTier = (currTier + 1u < s.tierCount) ? (currTier + 1u) : (s.tierCount - 1u);
+            }
+        }
+
+        // Entering or climbing within hot tiers (>= kHotTierMhz) requires genuine
+        // sustained heavy load (>= kHotUpBusyPct) and thermal headroom (< kThermalHotBlockC).
+        if (proposedTier > currTier && s.tiers[proposedTier] >= kHotTierMhz &&
+            (busyPct < kHotUpBusyPct || thermalHotBlocked)) {
+            if (hasCoolTier && s.tiers[currTier] < kHotTierMhz && highestCoolTier > currTier) {
+                proposedTier = highestCoolTier;
+            } else {
+                proposedTier = currTier;
+            }
+        }
+
+        if (proposedTier > currTier) {
+            s.downHoldCount = 0u;
+            s.idleCount = 0u;
+            if (s.tiers[currTier] < kHotTierMhz && s.tiers[proposedTier] >= kHotTierMhz) {
+                s.hotUpHoldCount++;
+                if (s.hotUpHoldCount < kHotUpHoldTicks) {
+                    nextTier = (hasCoolTier && highestCoolTier > currTier) ? highestCoolTier : currTier;
+                } else {
+                    nextTier = proposedTier;
+                    s.hotUpHoldCount = 0u;
                 }
-                nextTier = safeTier;
             } else {
                 nextTier = proposedTier;
                 s.hotUpHoldCount = 0u;
             }
         } else {
-            nextTier = proposedTier;
             s.hotUpHoldCount = 0u;
-        }
-    } else {
-        s.hotUpHoldCount = 0u;
-        if (sample.submits == 0u && busyPct == 0u) {
-            s.idleCount++;
-            s.downHoldCount++;
-        } else {
-            s.idleCount = 0u;
-            if (busyPct <= kDownThresholdPct && nextTier > 0u) {
-                const uint32_t currMhz = s.tiers[nextTier];
-                const uint32_t lowerMhz = s.tiers[nextTier - 1u];
-                const uint32_t projectedPct = (lowerMhz > 0u)
-                    ? static_cast<uint32_t>((static_cast<uint64_t>(busyPct) * currMhz) / lowerMhz)
-                    : 100u;
-                if (projectedPct <= kDownProjectedMaxPct) {
-                    s.downHoldCount++;
+            if (sample.submits == 0u && busyPct == 0u) {
+                s.idleCount++;
+                s.downHoldCount++;
+            } else {
+                s.idleCount = 0u;
+                if (currTier > 0u && s.tiers[currTier] >= kHotTierMhz) {
+                    // Hot tiers exit quickly whenever load drops below kHotDownThresholdPct
+                    // without projected-load blocking, preventing desktop trapping at high power.
+                    if (busyPct <= kHotDownThresholdPct) {
+                        s.downHoldCount++;
+                    } else {
+                        s.downHoldCount = 0u;
+                    }
+                } else if (currTier > 0u && busyPct <= kDownThresholdPct) {
+                    const uint32_t currMhz = s.tiers[currTier];
+                    const uint32_t lowerMhz = s.tiers[currTier - 1u];
+                    const uint32_t projectedPct = (lowerMhz > 0u)
+                        ? static_cast<uint32_t>((static_cast<uint64_t>(busyPct) * currMhz) / lowerMhz)
+                        : 100u;
+                    if (projectedPct <= kDownProjectedMaxPct) {
+                        s.downHoldCount++;
+                    } else {
+                        s.downHoldCount = 0u;
+                    }
                 } else {
                     s.downHoldCount = 0u;
                 }
-            } else {
-                s.downHoldCount = 0u;
             }
-        }
 
-        const uint32_t holdRequired = (s.tiers[nextTier] >= kHotTierMhz)
-            ? kHotDownHoldTicks
-            : kDownHoldTicks;
-        if (nextTier > 0u &&
-            (s.idleCount >= kIdleFastDownTicks || s.downHoldCount >= holdRequired)) {
-            nextTier--;
-            s.downHoldCount = 0u;
-            s.idleCount = 0u;
+            const uint32_t holdRequired = (s.tiers[currTier] >= kHotTierMhz)
+                ? kHotDownHoldTicks
+                : kDownHoldTicks;
+            if (currTier > 0u &&
+                (s.idleCount >= kIdleFastDownTicks || s.downHoldCount >= holdRequired)) {
+                nextTier = currTier - 1u;
+                s.downHoldCount = 0u;
+                s.idleCount = 0u;
+            }
         }
     }
 
@@ -270,6 +333,7 @@ inline Decision step(State &s, const Sample &sample) {
     s.lastSubmits = sample.submits;
     s.lastEops = sample.eops;
     s.lastDwords = sample.submitDwords;
+    s.lastHotspotTempC = hotspotC;
     const uint32_t targetMax = s.tiers[nextTier];
     s.lastTargetMhz = targetMax;
 

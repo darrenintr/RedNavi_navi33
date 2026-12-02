@@ -323,7 +323,7 @@ static const RNEnvFlags *rn_env_flags(void) {
         v = getenv("RN_MTL_GPU_WRITEBACK");
         flags.gpuWriteback = !v || strcmp(v, "0") != 0;
         v = getenv("RN_MTL_GPU_WRITEBACK_MIN_BYTES");
-        flags.gpuWritebackMinBytes = (v && *v) ? (size_t)strtoul(v, NULL, 10) : (256u << 10);
+        flags.gpuWritebackMinBytes = (v && *v) ? (size_t)strtoul(v, NULL, 10) : (64u << 10);
         v = getenv("RN_MTL_SURFACE_LOCK_CACHE");
         flags.surfaceLockCache = !v || strcmp(v, "0") != 0;
         v = getenv("RN_MTL_GPU_BLITS");

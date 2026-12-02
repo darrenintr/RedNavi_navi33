@@ -147,9 +147,19 @@ inline bool holdLastFrame(bool knownDestination, uint32_t target) {
 
 class AsyncHealth {
     static constexpr unsigned kWindow = 32;
+    static constexpr unsigned kInitialRecoverStreak = 64;
+    static constexpr unsigned kMaxRecoverStreak = 512;
     unsigned attempts = 0;
     unsigned misses = 0;
+    unsigned cleanStreak = 0;
+    unsigned recoverThreshold = kInitialRecoverStreak;
 public:
+    void reset() {
+        attempts = 0;
+        misses = 0;
+        cleanStreak = 0;
+        recoverThreshold = kInitialRecoverStreak;
+    }
     // Count display transactions. Requests for intermediate render targets
     // often fail because those IOSurfaces are never shown.
     bool shouldFallBack(bool presented) {
@@ -158,7 +168,27 @@ public:
         const bool copyingOften = misses >= kWindow / 2;
         attempts = 0;
         misses = 0;
+        if (copyingOften) cleanStreak = 0;
         return copyingOften;
+    }
+    // While in synchronous fallback, a sustained run of clean direct
+    // presentations confirms the transient burst (such as a modeset or
+    // session transition) has settled and async flips can safely resume.
+    // Repeated fallbacks back off the required streak (64..512).
+    bool shouldRecover(bool presented) {
+        if (!presented) {
+            cleanStreak = 0;
+            return false;
+        }
+        if (++cleanStreak < recoverThreshold) return false;
+        cleanStreak = 0;
+        attempts = 0;
+        misses = 0;
+        if (recoverThreshold < kMaxRecoverStreak) {
+            recoverThreshold *= 2;
+            if (recoverThreshold > kMaxRecoverStreak) recoverThreshold = kMaxRecoverStreak;
+        }
+        return true;
     }
 };
 

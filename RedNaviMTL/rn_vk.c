@@ -87,6 +87,7 @@ typedef int (*rn_bridge_shared_surface_fn)(const struct rn_uc_shared_surface_req
 #define RN_VK_IMAGE_CACHE_COUNT 512
 #define RN_VK_IMAGE_CACHE_BYTES (96u << 20)
 #define RN_VK_IMAGE_CACHE_STAGE_BYTES (48u << 20)
+#define RN_VK_IMAGE_CACHE_HOST_IMPORT_BYTES (64u << 20)
 // The alive check is a kernel call: a scan asks it about at most this many candidates that passed every cheap test.
 #define RN_VK_RECYCLE_LOOKUPS 16
 #define RN_VK_STAGE_POOL_COUNT 24
@@ -232,6 +233,7 @@ struct rn_vk {
     rn_vk_image *imageCache[RN_VK_IMAGE_CACHE_COUNT];
     size_t imageCacheBytes;
     size_t imageCacheStageBytes;
+    size_t imageCacheHostImportBytes;
     size_t cacheBytesLimit;     // hardware-derived admission bounds, fixed at device open; 0 in hand-built test instances
     size_t cacheStageLimit;
     uint64_t imageCacheClock;
@@ -421,6 +423,12 @@ static size_t rn_vk_cache_budget(const VkPhysicalDeviceMemoryProperties *mp, siz
 static size_t image_cache_limit(const rn_vk *vk, int stage) {
     const size_t v = stage ? vk->cacheStageLimit : vk->cacheBytesLimit;
     return v ? v : (stage ? RN_VK_IMAGE_CACHE_STAGE_BYTES : RN_VK_IMAGE_CACHE_BYTES);
+}
+
+static size_t image_cache_host_import_limit(const rn_vk *vk) {
+    const size_t cacheLimit = image_cache_limit(vk, 0);
+    return RN_VK_IMAGE_CACHE_HOST_IMPORT_BYTES < cacheLimit
+        ? RN_VK_IMAGE_CACHE_HOST_IMPORT_BYTES : cacheLimit;
 }
 
 // The stderr of the window server is /dev/null, so the trace of a client that cannot be read there is written to a file when
@@ -3810,6 +3818,102 @@ static void image_destroy_async(rn_vk *vk, rn_vk_image *im) {
     image_destroy_now(vk, im);
 }
 
+static size_t image_host_binding_bytes(const rn_vk_image *im) {
+    if (!im) return 0;
+    size_t total = 0;
+    if (im->hostImport) total += im->hostImport->size;
+    if (im->hostWriteback) total += im->hostWriteback->size;
+    return total;
+}
+
+typedef struct {
+    rn_vk_buffer *hostImport;
+    rn_vk_buffer *hostWriteback;
+    const void *surfaceOwner;
+    void (*releaseSurfaceOwner)(const void *);
+} rn_detached_host_bindings;
+
+static size_t image_detach_cached_host_bindings_locked(rn_vk *vk, rn_vk_image *im, rn_detached_host_bindings *out) {
+    memset(out, 0, sizeof(*out));
+    const size_t freed = image_host_binding_bytes(im);
+    if (!freed) return 0;
+    out->hostImport = im->hostImport;
+    out->hostWriteback = im->hostWriteback;
+    im->hostImport = NULL;
+    im->hostImportAddress = NULL;
+    im->hostImportBytes = 0;
+    im->hostImportRefused = 0;
+    im->hostImported = 0;
+    im->hostWriteback = NULL;
+    im->hostWritebackAddress = NULL;
+    im->hostWritebackBytes = 0;
+    im->hostWritebackRefused = 0;
+    vk->imageCacheHostImportBytes -= freed;
+    if (im->surfaceOwner && !im->gpuSeedValid && !im->scanoutSource && !im->sharedVram) {
+        out->surfaceOwner = im->surfaceOwner;
+        out->releaseSurfaceOwner = im->releaseSurfaceOwner;
+        vk->imageCacheBytes -= im->surfaceOwnerBytes;
+        im->surfaceOwner = NULL;
+        im->releaseSurfaceOwner = NULL;
+        im->surfaceOwnerBytes = 0;
+    }
+    return freed;
+}
+
+static void image_cache_trim_host_bindings(rn_vk *vk) {
+    const size_t limit = image_cache_host_import_limit(vk);
+    for (;;) {
+        rn_detached_host_bindings detached[16];
+        unsigned dn = 0;
+        pthread_mutex_lock(&vk->renderPoolLock);
+        while (vk->imageCacheHostImportBytes > limit && dn < 16) {
+            unsigned oldestHost = RN_VK_IMAGE_CACHE_COUNT;
+            for (unsigned i = 0; i < RN_VK_IMAGE_CACHE_COUNT; i++) {
+                rn_vk_image *idle = vk->imageCache[i];
+                if (!idle || !image_host_binding_bytes(idle)) continue;
+                if (oldestHost == RN_VK_IMAGE_CACHE_COUNT ||
+                    idle->cacheAge < vk->imageCache[oldestHost]->cacheAge)
+                    oldestHost = i;
+            }
+            if (oldestHost == RN_VK_IMAGE_CACHE_COUNT) break;
+            image_detach_cached_host_bindings_locked(vk, vk->imageCache[oldestHost], &detached[dn++]);
+        }
+        pthread_mutex_unlock(&vk->renderPoolLock);
+        if (!dn) break;
+        for (unsigned i = 0; i < dn; i++) {
+            buffer_destroy_async(vk, detached[i].hostImport);
+            buffer_destroy_async(vk, detached[i].hostWriteback);
+            if (detached[i].surfaceOwner && detached[i].releaseSurfaceOwner)
+                detached[i].releaseSurfaceOwner(detached[i].surfaceOwner);
+        }
+    }
+}
+
+static int image_cache_purge_host_bindings(rn_vk *vk) {
+    int freedAny = 0;
+    for (;;) {
+        rn_detached_host_bindings detached[32];
+        unsigned dn = 0;
+        pthread_mutex_lock(&vk->renderPoolLock);
+        for (unsigned i = 0; i < RN_VK_IMAGE_CACHE_COUNT && dn < 32; i++) {
+            rn_vk_image *idle = vk->imageCache[i];
+            if (!idle || !image_host_binding_bytes(idle)) continue;
+            image_detach_cached_host_bindings_locked(vk, idle, &detached[dn++]);
+        }
+        pthread_mutex_unlock(&vk->renderPoolLock);
+        if (!dn) break;
+        freedAny = 1;
+        for (unsigned i = 0; i < dn; i++) {
+            rn_vk_buffer_destroy(vk, detached[i].hostImport);
+            rn_vk_buffer_destroy(vk, detached[i].hostWriteback);
+            if (detached[i].surfaceOwner && detached[i].releaseSurfaceOwner)
+                detached[i].releaseSurfaceOwner(detached[i].surfaceOwner);
+        }
+    }
+    const int drained = reclaim_drain(vk);
+    return freedAny || drained;
+}
+
 static int image_cache_purge(rn_vk *vk) {
     rn_vk_image *idle[RN_VK_IMAGE_CACHE_COUNT];
     pthread_mutex_lock(&vk->renderPoolLock);
@@ -3818,6 +3922,7 @@ static int image_cache_purge(rn_vk *vk) {
     memset(vk->imageCache, 0, sizeof(vk->imageCache));
     vk->imageCacheBytes = 0;
     vk->imageCacheStageBytes = 0;
+    vk->imageCacheHostImportBytes = 0;
     pthread_mutex_unlock(&vk->renderPoolLock);
     for (unsigned i = 0; i < RN_VK_IMAGE_CACHE_COUNT; i++) if (idle[i]) image_destroy(vk, idle[i]);
     const int had_stages = stage_pool_purge(vk);
@@ -4210,6 +4315,7 @@ static rn_vk_buffer *stage_take_recycled(rn_vk *vk, size_t bytes) {
         vk->imageCache[slot] = NULL;
         vk->imageCacheBytes -= image_cache_bytes(donor);
         vk->imageCacheStageBytes -= buffer_capacity(stage);
+        vk->imageCacheHostImportBytes -= image_host_binding_bytes(donor);
         atomic_store(&donor->stage, NULL);
         donor->stageNeedsZero = 0;
         donor->allocationBytes -= buffer_capacity(stage);
@@ -4245,6 +4351,7 @@ static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint3
             vk->imageCache[i] = NULL;
             vk->imageCacheBytes -= image_cache_bytes(im);
             if (im->stage) vk->imageCacheStageBytes -= buffer_capacity(im->stage);
+            vk->imageCacheHostImportBytes -= image_host_binding_bytes(im);
             __atomic_fetch_add(&rn_vk_imgstat[0], 1, __ATOMIC_RELAXED);
             break;
         }
@@ -4276,6 +4383,7 @@ static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint3
             vk->imageCache[slot] = NULL;
             vk->imageCacheBytes -= image_cache_bytes(recycled);
             if (recycled->stage) vk->imageCacheStageBytes -= buffer_capacity(recycled->stage);
+            vk->imageCacheHostImportBytes -= image_host_binding_bytes(recycled);
             atomic_fetch_add(&vk->recycledImages, 1);
         }
         pthread_mutex_unlock(&vk->renderPoolLock);
@@ -4688,6 +4796,16 @@ static rn_vk_buffer *import_surface_buffer_status(rn_vk *vk, void *address, size
 rn_vk_buffer *rn_vk_image_host_import(rn_vk *vk, rn_vk_image *img, void *address, size_t bytes) {
     if (!vk || !img || !address || !bytes) return NULL;
     rn_vk_image *root = img->base ? img->base : img;
+    // Reuse an active RW writeback binding for the same host range instead of pinning a duplicate BO.
+    if (root->hostWriteback && root->hostWritebackAddress == address && root->hostWritebackBytes == bytes) {
+        if (root->hostImport) {
+            buffer_destroy_async(vk, root->hostImport);
+            root->hostImport = NULL;
+            root->hostImportAddress = NULL;
+            root->hostImportBytes = 0;
+        }
+        return root->hostWriteback;
+    }
     if (root->hostImportRefused) return NULL;
     if (root->hostImport && (root->hostImportAddress != address || root->hostImportBytes != bytes)) {
         buffer_destroy_async(vk, root->hostImport);
@@ -4697,7 +4815,7 @@ rn_vk_buffer *rn_vk_image_host_import(rn_vk *vk, rn_vk_image *img, void *address
     if (!root->hostImport) {
         rn_import_status status = RN_IMPORT_STATUS_INELIGIBLE;
         root->hostImport = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_READ_ONLY, &status);
-        if (!root->hostImport && status == RN_IMPORT_STATUS_TRANSIENT && reclaim_drain(vk))
+        if (!root->hostImport && status == RN_IMPORT_STATUS_TRANSIENT && image_cache_purge_host_bindings(vk))
             root->hostImport = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_READ_ONLY, &status);
         root->hostImportAddress = address;
         root->hostImportBytes = bytes;
@@ -4721,11 +4839,19 @@ rn_vk_buffer *rn_vk_image_host_writeback(rn_vk *vk, rn_vk_image *img, void *addr
     if (!root->hostWriteback) {
         rn_import_status status = RN_IMPORT_STATUS_INELIGIBLE;
         root->hostWriteback = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_WRITEBACK, &status);
-        if (!root->hostWriteback && status == RN_IMPORT_STATUS_TRANSIENT && reclaim_drain(vk))
+        if (!root->hostWriteback && status == RN_IMPORT_STATUS_TRANSIENT && image_cache_purge_host_bindings(vk))
             root->hostWriteback = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_WRITEBACK, &status);
         root->hostWritebackAddress = address;
         root->hostWritebackBytes = bytes;
         root->hostWritebackRefused = !root->hostWriteback && status == RN_IMPORT_STATUS_INELIGIBLE;
+        // Release any redundant read-only binding covering the same host range now that RW writeback covers both.
+        if (root->hostWriteback && root->hostImport &&
+            root->hostImportAddress == address && root->hostImportBytes == bytes) {
+            buffer_destroy_async(vk, root->hostImport);
+            root->hostImport = NULL;
+            root->hostImportAddress = NULL;
+            root->hostImportBytes = 0;
+        }
     }
     return root->hostWriteback;
 }
@@ -4863,6 +4989,7 @@ void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *im) {
         vk->imageCache[victim] = NULL;
         vk->imageCacheBytes -= image_cache_bytes(idle);
         if (idle->stage) vk->imageCacheStageBytes -= buffer_capacity(idle->stage);
+        vk->imageCacheHostImportBytes -= image_host_binding_bytes(idle);
         evicted[n++] = idle;
     }
     im->cacheAge = ++vk->imageCacheClock;
@@ -4870,8 +4997,11 @@ void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *im) {
     __atomic_fetch_add(&rn_vk_imgstat[2], 1, __ATOMIC_RELAXED);
     vk->imageCacheBytes += cacheBytes;
     vk->imageCacheStageBytes += stageBytes;
+    vk->imageCacheHostImportBytes += image_host_binding_bytes(im);
+    const int trimHost = vk->imageCacheHostImportBytes > image_cache_host_import_limit(vk);
     pthread_mutex_unlock(&vk->renderPoolLock);
     for (unsigned i = 0; i < n; i++) image_destroy_async(vk, evicted[i]);
+    if (trimHost) image_cache_trim_host_bindings(vk);
 }
 
 static int import_result_transient(VkResult result) {
@@ -4887,7 +5017,8 @@ static rn_import_status import_host_buffer(rn_vk *vk, void *address, size_t byte
     const VkExternalMemoryHandleTypeFlagBits handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
     VkExternalMemoryBufferCreateInfo external = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, .handleTypes = handleType};
     VkBufferUsageFlags usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    if (kind == RN_IMPORT_SHARED_VRAM) usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (kind == RN_IMPORT_SHARED_VRAM || kind == RN_IMPORT_WRITEBACK)
+        usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     else if (kind == RN_IMPORT_READ_ONLY) usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     else if (hostBuffer)
         usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
@@ -4936,7 +5067,10 @@ static rn_import_status import_host_buffer(rn_vk *vk, void *address, size_t byte
     const VkResult allocated = allocate_memory(vk, labels[kind], &allocation, &memory);
     if (privateImport) vk->bridgeReadOnlyHostImport(NULL, 0);
     if (allocated != VK_SUCCESS) {
-        failure = import_result_transient(allocated) ? RN_IMPORT_STATUS_TRANSIENT : RN_IMPORT_STATUS_INELIGIBLE;
+        // RADV maps -ENOMEM from kernel userptr/host-import budget exhaustion to
+        // VK_ERROR_INVALID_EXTERNAL_HANDLE even after GetMemoryHostPointerPropertiesEXT succeeded.
+        failure = (import_result_transient(allocated) || allocated == VK_ERROR_INVALID_EXTERNAL_HANDLE)
+            ? RN_IMPORT_STATUS_TRANSIENT : RN_IMPORT_STATUS_INELIGIBLE;
         goto fail;
     }
     const VkResult bound = vk->BindBufferMemory(vk->dev, buffer, memory, 0);

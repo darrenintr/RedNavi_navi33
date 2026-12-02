@@ -88,7 +88,8 @@ if ($require_async) {
     my $callbacks = ($last->{callbacks} // 0) - ($first->{callbacks} // 0);
     my $hardware_samples = ($last->{'hardware-samples'} // 0) - ($first->{'hardware-samples'} // 0);
     printf "%d VBL callbacks and %d hardware phase samples\n", $callbacks, $hardware_samples;
-    if (($last->{async_fallbacks} // 0) > 0) {
+    if (($last->{async_fallbacks} // 0) > ($first->{async_fallbacks} // 0) ||
+        (($last->{async_fallbacks} // 0) > 0 && !($last->{'dcn-async'} // 0))) {
         print "The driver switched to synchronous flips after repeated presentation misses.\n";
         exit 1;
     }

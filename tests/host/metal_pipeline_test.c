@@ -3368,6 +3368,111 @@ static void test_import_mapping_failure_paths(void) {
     pthread_mutex_destroy(&svk.submitLock);
 }
 
+static struct {
+    size_t liveBytes;
+    size_t capBytes;
+    unsigned invalidHandleFails;
+    VkDeviceSize sizes[64];
+} hostImportBudgetMock;
+
+static VkResult budget_alloc_mem(VkDevice dev, const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *a, VkDeviceMemory *mem) {
+    (void)dev; (void)a;
+    if (hostImportBudgetMock.liveBytes + info->allocationSize > hostImportBudgetMock.capBytes) {
+        hostImportBudgetMock.invalidHandleFails++;
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    const unsigned id = ++slabMock.mems;
+    assert(id < 64);
+    hostImportBudgetMock.sizes[id] = info->allocationSize;
+    hostImportBudgetMock.liveBytes += info->allocationSize;
+    *mem = (VkDeviceMemory)(uintptr_t)id;
+    return VK_SUCCESS;
+}
+
+static void budget_free_mem(VkDevice dev, VkDeviceMemory mem, const VkAllocationCallbacks *a) {
+    (void)dev; (void)a;
+    const unsigned id = (unsigned)(uintptr_t)mem;
+    if (id && id < 64 && hostImportBudgetMock.sizes[id]) {
+        hostImportBudgetMock.liveBytes -= hostImportBudgetMock.sizes[id];
+        hostImportBudgetMock.sizes[id] = 0;
+    }
+    slabMock.freedMems++;
+}
+
+static void test_host_import_budget_and_transient_retry(void) {
+    rn_vk svk;
+    init_slab_mock_vk(&svk);
+    svk.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    svk.GetMemoryHostPointerPropertiesEXT = mock_host_ptr_props;
+    svk.bridgeReadOnlyHostImport = mock_read_only_host_import;
+    svk.AllocateMemory = budget_alloc_mem;
+    svk.FreeMemory = budget_free_mem;
+    svk.mp.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    svk.cacheBytesLimit = 16u << 20;
+    memset(&hostImportBudgetMock, 0, sizeof(hostImportBudgetMock));
+    hostImportBudgetMock.capBytes = 12u << 20;
+
+    // 1. VK_ERROR_INVALID_EXTERNAL_HANDLE on AllocateMemory (kernel userptr cap)
+    //    is transient: it purges idle cached host bindings and succeeds on retry
+    //    without latching hostImportRefused or hostWritebackRefused.
+    slabMock.reqSize = 4096;
+    slabMock.reqAlign = 4096;
+    rn_vk_image *idleSurf = cached_surface(0, 16, 96);
+    idleSurf->surfId = 101;
+    int idleRefs = 0;
+    rn_vk_image_bind_surface_owner(idleSurf, &idleRefs, 4096,
+                                   retain_surface_test_owner, release_surface_test_owner);
+    void *addrA = (void *)(uintptr_t)0x1000000;
+    void *addrB = (void *)(uintptr_t)0x2000000;
+    assert(rn_vk_image_host_writeback(&svk, idleSurf, addrA, 8u << 20));
+    assert(hostImportBudgetMock.liveBytes == (8u << 20));
+    rn_vk_image_destroy(&svk, idleSurf);
+    assert(svk.imageCacheHostImportBytes == (8u << 20) && idleRefs == 1);
+
+    rn_vk_image *liveSurf = cached_surface(0, 16, 96);
+    liveSurf->surfId = 102;
+    rn_vk_buffer *wb = rn_vk_image_host_writeback(&svk, liveSurf, addrB, 8u << 20);
+    assert(wb && !rn_vk_image_host_writeback_refused(liveSurf));
+    assert(hostImportBudgetMock.invalidHandleFails == 1);
+    assert(svk.imageCacheHostImportBytes == 0 && idleRefs == 0);
+    assert(hostImportBudgetMock.liveBytes == (8u << 20));
+
+    // 2. Matching host_import reuses the existing RW hostWriteback buffer with zero extra BOs.
+    const unsigned memsBeforeReuse = slabMock.mems;
+    assert(rn_vk_image_host_import(&svk, liveSurf, addrB, 8u << 20) == wb);
+    assert(slabMock.mems == memsBeforeReuse && hostImportBudgetMock.liveBytes == (8u << 20));
+
+    // 3. Upgrading an existing read-only hostImport to RW hostWriteback releases the redundant RO BO.
+    hostImportBudgetMock.capBytes = 64u << 20;
+    rn_vk_image *upSurf = cached_surface(0, 16, 96);
+    upSurf->surfId = 103;
+    void *addrC = (void *)(uintptr_t)0x3000000;
+    rn_vk_buffer *ro = rn_vk_image_host_import(&svk, upSurf, addrC, 4u << 20);
+    assert(ro && hostImportBudgetMock.liveBytes == (12u << 20));
+    rn_vk_buffer *rw = rn_vk_image_host_writeback(&svk, upSurf, addrC, 4u << 20);
+    assert(rw && !upSurf->hostImport && hostImportBudgetMock.liveBytes == (12u << 20));
+
+    // 4. LRU host-binding trimming on image cache park keeps idle pinned bytes <= limit
+    //    and releases unnecessary surfaceOwner while keeping imageCacheBytes exact.
+    svk.cacheBytesLimit = 10u << 20; // host-import cache limit follows min(64 MiB, cacheBytesLimit) = 10 MiB
+    int liveRefs = 0;
+    rn_vk_image_bind_surface_owner(liveSurf, &liveRefs, 4096,
+                                   retain_surface_test_owner, release_surface_test_owner);
+    rn_vk_image_destroy(&svk, liveSurf);
+    assert(svk.imageCacheHostImportBytes == (8u << 20) && liveRefs == 1);
+    rn_vk_image_destroy(&svk, upSurf); // 8 MiB + 4 MiB > 10 MiB -> trims older liveSurf (8 MiB), keeps upSurf (4 MiB)
+    assert(svk.imageCacheHostImportBytes == (4u << 20));
+    assert(liveRefs == 0 && !liveSurf->hostWriteback && upSurf->hostWriteback == rw);
+    assert(image_cache_purge(&svk));
+    assert(svk.imageCacheBytes == 0 && svk.imageCacheStageBytes == 0 && svk.imageCacheHostImportBytes == 0);
+    assert(hostImportBudgetMock.liveBytes == 0);
+
+    pthread_mutex_destroy(&svk.retireLock);
+    pthread_mutex_destroy(&svk.slabLock);
+    pthread_mutex_destroy(&svk.renderPoolLock);
+    pthread_mutex_destroy(&svk.submitLock);
+}
+
 static int test_all_dead_helper(uint32_t sid) { (void)sid; return 0; }
 
 static void test_stage_pool_sub_mb_and_lazy_zero(void) {
@@ -3947,6 +4052,7 @@ int main(void) {
     test_small_buffer_and_upload_cache();
     test_allocation_failure_paths();
     test_import_mapping_failure_paths();
+    test_host_import_budget_and_transient_retry();
     test_stage_pool_sub_mb_and_lazy_zero();
     test_sampler_cache();
     test_batched_host_copy();
