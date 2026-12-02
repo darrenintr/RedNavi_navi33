@@ -235,7 +235,61 @@ static void test_metal4_compute_bindings(void) {
     assert(first->texs[0] == texture && first->samps[0] == sampler);
     assert(second->bufs[1] == output && second->offs[1] == 256);
     assert(second->indirect == input && second->offset == 4);
+    [input markCallerMemoryGone];
+    assert(!rn_mtl4_resolve_address(device, 0x1100, &offset));
+    assert(!rn_mtl4_publish_address(input, 0x1000));
+    RedNaviMTLBuffer *replacement = [RedNaviMTLBuffer new];
+    replacement->dev = device;
+    replacement->len = 512;
+    assert(rn_mtl4_publish_address(replacement, 0x1000) == 0x1000);
+    rn_mtl4_remove_address(input);
+    assert(rn_mtl4_resolve_address(device, 0x1100, &offset) == replacement && offset == 256);
     puts("Metal 4 address ranges and dispatch binding snapshots: PASS");
+}
+
+static void test_metal4_texture_view_pool(void) {
+    id<MTLDevice> device = (id)[NSObject new], otherDevice = (id)[NSObject new];
+    RNMetal4ArgumentTable *table = [[RNMetal4ArgumentTable alloc] initWithDevice:device bufferCount:0 textureCount:3
+        samplerCount:0 maxAttributeStride:0 label:nil];
+    MTLResourceID base;
+    @autoreleasepool {
+        RNMetal4TextureViewPool *pool = [[RNMetal4TextureViewPool alloc] initWithDevice:device count:4 label:@"views"];
+        RNMetal4TextureViewPool *other = [[RNMetal4TextureViewPool alloc] initWithDevice:otherDevice count:4 label:nil];
+        assert(pool.resourceViewCount == 4 && [pool.label isEqualToString:@"views"]);
+        base = pool.baseResourceID;
+        const MTLResourceID second = {base._impl + 1}, third = {base._impl + 2};
+        assert(base._impl != other.baseResourceID._impl);
+        RedNaviMTLTexture *first = [RedNaviMTLTexture new], *replacement = [RedNaviMTLTexture new];
+        first->dev = replacement->dev = device;
+        expect_metal4_rejection(^{ [table setTexture:other.baseResourceID atIndex:0]; });
+        expect_metal4_rejection(^{ [pool setTextureView:(id)first atIndex:4]; });
+        expect_metal4_rejection(^{ [other setTextureView:(id)first atIndex:0]; });
+        [table setTexture:base atIndex:0];
+        [table setTexture:second atIndex:1];
+        [table setTexture:third atIndex:2];
+        RNMetal4BindingSnapshot empty = {0}, before = {0}, after = {0};
+        rn_mtl4_snapshot_bindings(table, &empty);
+        assert(!empty.textures[0]);
+        assert([pool setTextureView:(id)first atIndex:0]._impl == base._impl);
+        assert([pool setTextureView:(id)replacement atIndex:1]._impl == second._impl);
+        rn_mtl4_snapshot_bindings(table, &before);
+        assert(before.textures[0] == first && before.textures[1] == replacement);
+        assert([pool copyResourceViewsFromPool:pool sourceRange:NSMakeRange(0, 2) destinationIndex:1]._impl == second._impl);
+        assert([pool setTextureView:(id)replacement atIndex:0]._impl == base._impl);
+        rn_mtl4_snapshot_bindings(table, &after);
+        assert(before.textures[0] == first && before.textures[1] == replacement);
+        assert(after.textures[0] == replacement && after.textures[1] == first && after.textures[2] == replacement);
+        expect_metal4_rejection(^{ [pool copyResourceViewsFromPool:pool sourceRange:NSMakeRange(3, NSUIntegerMax) destinationIndex:0]; });
+        [pool copyResourceViewsFromPool:pool sourceRange:NSMakeRange(3, 1) destinationIndex:2];
+        RNMetal4BindingSnapshot cleared = {0};
+        rn_mtl4_snapshot_bindings(table, &cleared);
+        assert(!cleared.textures[2]);
+    }
+    RNMetal4BindingSnapshot retired = {0};
+    rn_mtl4_snapshot_bindings(table, &retired);
+    assert(!retired.textures[0] && !retired.textures[1]);
+    expect_metal4_rejection(^{ [table setTexture:base atIndex:0]; });
+    puts("Metal 4 texture pool slot updates, overlapping copies and snapshots: PASS");
 }
 
 static void test_metal4_texture_blits(void) {
@@ -4489,6 +4543,7 @@ int main(int argc, char **argv, char **envp) {
 #if __has_include(<Metal/MTL4CommandQueue.h>)
         test_metal4_recording();
         test_metal4_compute_bindings();
+        test_metal4_texture_view_pool();
         test_metal4_pass_pipeline_formats();
         test_metal4_texture_blits();
         test_metal4_indirect_draws();

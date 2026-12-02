@@ -496,6 +496,14 @@ static BOOL rn_mtl4_requested(void) {
 }
 #endif
 
+static BOOL rn_mtl4_buffer_addresses_enabled(rn_vk *vk) {
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    return rn_mtl4_requested() && rn_vk_is_navi33(vk) && rn_vk_supports_buffer_address(vk);
+#else
+    return NO;
+#endif
+}
+
 @interface RedNaviMTLBuffer : NSObject {
 @public
     rn_vk_buffer *b;
@@ -542,10 +550,8 @@ static BOOL rn_mtl4_requested(void) {
             (o & MTLResourceStorageModeMask) == MTLResourceStorageModePrivate;
         if (vk) {
             if (backing) b = rn_vk_heap_buffer_create(vk, backing, l ? l : 1, offset);
-#if __has_include(<Metal/MTL4CommandQueue.h>)
-            else if (rn_mtl4_requested() && rn_vk_is_navi33(vk) && rn_vk_supports_buffer_address(vk))
+            else if (rn_mtl4_buffer_addresses_enabled(vk))
                 b = rn_vk_buffer_create_addressable(vk, l ? l : 1, wantPrivate);
-#endif
             else if (wantPrivate) b = rn_vk_buffer_create_private(vk, l ? l : 1);
             else b = rn_vk_buffer_create(vk, l ? l : 1);
         }
@@ -593,8 +599,16 @@ static BOOL rn_mtl4_requested(void) {
 // The caller's memory of this buffer is gone: it is not copied into or out of any more, and the deallocator does not run on it (the memory may have been freed already, and a
 // second free would take the process down with it).
 - (void)markCallerMemoryGone {
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    @synchronized (dev) {
+        if (userGone) return;
+        userGone = YES;
+        rn_mtl4_remove_address(self);
+    }
+#else
     if (userGone) return;
     userGone = YES;
+#endif
     atomic_fetch_add(&g_nocopy_gone, 1);
     rn_log("buffer over the caller's memory at %p (%lu bytes): the memory is not there any more, the copy is skipped", userPtr, (unsigned long)len);
     @synchronized([RedNaviMTLBuffer class]) {
@@ -674,7 +688,16 @@ static BOOL rn_copy_to_caller(void *dst, const void *src, size_t n) {
 - (void)makeAliasable {
     if (!heapOwner) return;
     rn_heap_mark_aliased(heapOwner);
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    @synchronized (dev) {
+        if (rn_vk_buffer_make_aliasable(b)) {
+            aliasable = YES;
+            rn_mtl4_remove_address(self);
+        }
+    }
+#else
     if (rn_vk_buffer_make_aliasable(b)) aliasable = YES;
+#endif
 }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }
 @end
@@ -1736,7 +1759,8 @@ static BOOL rn_heap_is_aliased(id<MTLHeap> heap) {
         (desc.storageMode != MTLStorageModeShared && desc.storageMode != MTLStorageModePrivate)) return nil;
     SEL protection = @selector(protectionOptions);
     if ([desc respondsToSelector:protection] && ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, protection)) return nil;
-    backingMemory = rn_vk_heap_create(rn_vk_shared(), desc.size, desc.storageMode == MTLStorageModePrivate);
+    rn_vk *vk = rn_vk_shared();
+    backingMemory = rn_vk_heap_create_ex(vk, desc.size, desc.storageMode == MTLStorageModePrivate, rn_mtl4_buffer_addresses_enabled(vk));
     if (!backingMemory) return nil;
     owningDevice = device;
     configuration = [desc copy];
@@ -10526,7 +10550,9 @@ void rn_compute_install(Class k, Class sup) {
         if (rn_env_flags()->noCopyHostImport && bytes && length && (((uintptr_t)bytes | length) & 4095) == 0 &&
             rn_range_live(bytes, length, true)) {
             rn_vk *vk = rn_vk_shared();
-            rn_vk_buffer *imported = vk ? rn_vk_import_host_buffer_rw(vk, bytes, length) : NULL;
+            rn_vk_buffer *imported = rn_mtl4_buffer_addresses_enabled(vk)
+                ? rn_vk_import_host_buffer_rw_addressable(vk, bytes, length)
+                : rn_vk_import_host_buffer_rw(vk, bytes, length);
             if (imported) {
                 RedNaviMTLBuffer *zb = [[RedNaviMTLBuffer alloc] initWithDevice:(id<MTLDevice>)self length:length
                                                                         options:hostOptions imported:imported
@@ -11093,7 +11119,8 @@ void rn_compute_install(Class k, Class sup) {
         imp_hb ohb = mhb ? (imp_hb)method_getImplementation(mhb) : NULL;
         class_addMethod(k, shb, imp_implementationWithBlock(^MTLSizeAndAlign(id self, NSUInteger len, NSUInteger opt) {
             if (!rn_gate() && ohb) return ohb(self, shb, len, opt);
-            const rn_vk_size_alignment layout = rn_vk_heap_buffer_requirements(rn_vk_shared(), len);
+            rn_vk *vk = rn_vk_shared();
+            const rn_vk_size_alignment layout = rn_vk_heap_buffer_requirements_ex(vk, len, rn_mtl4_buffer_addresses_enabled(vk));
             return (MTLSizeAndAlign){layout.size, layout.alignment};
         }), mhb ? method_getTypeEncoding(mhb) : "{?=QQ}32@0:8Q16Q24");
         SEL sht = @selector(heapTextureSizeAndAlignWithDescriptor:);

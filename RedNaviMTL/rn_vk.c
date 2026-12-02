@@ -30,7 +30,7 @@
 
 #define FUNCS(X) \
     X(DestroyInstance) X(EnumeratePhysicalDevices) X(GetPhysicalDeviceProperties) X(GetPhysicalDeviceProperties2) X(GetPhysicalDeviceQueueFamilyProperties) X(GetPhysicalDeviceQueueFamilyProperties2) X(GetPhysicalDeviceMemoryProperties) \
-    X(CreateDevice) X(GetDeviceProcAddr) X(GetPhysicalDeviceFeatures) X(GetPhysicalDeviceFeatures2) X(GetPhysicalDeviceFormatProperties) X(GetPhysicalDeviceImageFormatProperties) X(EnumerateDeviceExtensionProperties)
+    X(CreateDevice) X(GetDeviceProcAddr) X(GetPhysicalDeviceFeatures) X(GetPhysicalDeviceFeatures2) X(GetPhysicalDeviceFormatProperties) X(GetPhysicalDeviceImageFormatProperties) X(GetPhysicalDeviceExternalBufferProperties) X(EnumerateDeviceExtensionProperties)
 #define DFUNCS(X) \
     X(CreatePipelineCache) X(GetPipelineCacheData) X(DestroyPipelineCache) X(MergePipelineCaches) \
     X(DestroyDevice) X(GetDeviceQueue) X(CreateBuffer) X(DestroyBuffer) X(CreateBufferView) X(DestroyBufferView) X(GetBufferMemoryRequirements) X(AllocateMemory) X(FreeMemory) X(BindBufferMemory) X(MapMemory) X(GetBufferDeviceAddress) \
@@ -521,7 +521,7 @@ struct rn_vk_heap {
     void *map;
     uint64_t size, granularity, used;
     uint32_t type;
-    int deviceLocal;
+    int deviceLocal, addressable;
     rn_heap_region *first;
 };
 
@@ -2514,6 +2514,13 @@ int rn_vk_supports_buffer_address(const rn_vk *vk) {
     return vk && vk->bufferDeviceAddress && vk->GetBufferDeviceAddress;
 }
 
+static int set_buffer_address(rn_vk *vk, rn_vk_buffer *buffer) {
+    const VkBufferDeviceAddressInfo query = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+        .buffer = buffer->buf};
+    buffer->address = vk->GetBufferDeviceAddress(vk->dev, &query);
+    return buffer->address && buffer->size <= UINT64_MAX - buffer->address;
+}
+
 rn_vk_buffer *rn_vk_buffer_create_addressable(rn_vk *vk, size_t bytes, int privateStorage) {
     if (!rn_vk_supports_buffer_address(vk) || !bytes) return NULL;
     rn_vk_buffer *buffer = calloc(1, sizeof(*buffer));
@@ -2543,10 +2550,7 @@ rn_vk_buffer *rn_vk_buffer_create_addressable(rn_vk *vk, size_t bytes, int priva
     }
     if (result != VK_SUCCESS || vk->BindBufferMemory(vk->dev, buffer->buf, buffer->mem, 0) != VK_SUCCESS)
         goto fail;
-    const VkBufferDeviceAddressInfo query = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
-        .buffer = buffer->buf};
-    buffer->address = vk->GetBufferDeviceAddress(vk->dev, &query);
-    if (!buffer->address || bytes > UINT64_MAX - buffer->address) goto fail;
+    if (!set_buffer_address(vk, buffer)) goto fail;
     if (!privateStorage && map_memory(vk, "addressable_buffer", buffer->mem, req.size, &buffer->map) != VK_SUCCESS)
         goto fail;
     return buffer;
@@ -2561,9 +2565,15 @@ int rn_vk_buffer_is_private(const rn_vk_buffer *b) { return b && (b->deviceLocal
 void *rn_vk_buffer_contents(rn_vk_buffer *b) { return b ? b->map : NULL; }
 size_t rn_vk_buffer_length(const rn_vk_buffer *b) { return b ? b->size : 0; }
 
-static int heap_buffer_requirements(rn_vk *vk, size_t length, VkMemoryRequirements *req) {
+static VkBufferCreateInfo heap_buffer_info(size_t bytes, int addressable) {
+    VkBufferCreateInfo info = buffer_info(bytes ? bytes : 1);
+    if (addressable) info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    return info;
+}
+
+static int heap_buffer_requirements(rn_vk *vk, size_t length, int addressable, VkMemoryRequirements *req) {
     VkBuffer buffer;
-    const VkBufferCreateInfo info = buffer_info(length ? length : 1);
+    const VkBufferCreateInfo info = heap_buffer_info(length, addressable);
     if (vk->CreateBuffer(vk->dev, &info, NULL, &buffer) != VK_SUCCESS) return 0;
     vk->GetBufferMemoryRequirements(vk->dev, buffer, req);
     vk->DestroyBuffer(vk->dev, buffer, NULL);
@@ -2576,14 +2586,24 @@ static rn_vk_size_alignment heap_requirements(rn_vk *vk, VkMemoryRequirements re
 }
 
 rn_vk_size_alignment rn_vk_heap_buffer_requirements(rn_vk *vk, size_t bytes) {
+    return rn_vk_heap_buffer_requirements_ex(vk, bytes, 0);
+}
+
+rn_vk_size_alignment rn_vk_heap_buffer_requirements_ex(rn_vk *vk, size_t bytes, int addressable) {
     VkMemoryRequirements req;
-    if (!vk || !heap_buffer_requirements(vk, bytes, &req)) return (rn_vk_size_alignment){0};
+    if (!vk || (addressable && !rn_vk_supports_buffer_address(vk)) ||
+        !heap_buffer_requirements(vk, bytes, addressable, &req)) return (rn_vk_size_alignment){0};
     return heap_requirements(vk, req);
 }
 
 rn_vk_heap *rn_vk_heap_create(rn_vk *vk, uint64_t size, int local) {
+    return rn_vk_heap_create_ex(vk, size, local, 0);
+}
+
+rn_vk_heap *rn_vk_heap_create_ex(rn_vk *vk, uint64_t size, int local, int addressable) {
     VkMemoryRequirements req;
-    if (!vk || !size || !heap_buffer_requirements(vk, 1, &req)) return NULL;
+    if (!vk || !size || (addressable && !rn_vk_supports_buffer_address(vk)) ||
+        !heap_buffer_requirements(vk, 1, addressable, &req)) return NULL;
     const int type = local ? device_local_memory_type(vk, req.memoryTypeBits) : host_memory_type(vk, req.memoryTypeBits);
     if (type < 0) return NULL;
     rn_vk_heap *heap = calloc(1, sizeof(*heap));
@@ -2592,8 +2612,12 @@ rn_vk_heap *rn_vk_heap_create(rn_vk *vk, uint64_t size, int local) {
     heap->granularity = vk->heapGranularity;
     heap->type = (uint32_t)type;
     heap->deviceLocal = local != 0;
+    heap->addressable = addressable != 0;
     heap->size = align_up(size, heap->granularity);
-    const VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = heap->size, .memoryTypeIndex = heap->type};
+    const VkMemoryAllocateFlagsInfo flags = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+        .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+    const VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = addressable ? &flags : NULL,
+        .allocationSize = heap->size, .memoryTypeIndex = heap->type};
     if (heap->size == UINT64_MAX || allocate_memory(vk, local ? "private_heap" : "heap", &alloc, &heap->memory) != VK_SUCCESS) {
         rn_vk_heap_destroy(vk, heap);
         return NULL;
@@ -2679,7 +2703,7 @@ rn_vk_buffer *rn_vk_heap_buffer_create(rn_vk *vk, rn_vk_heap *heap, size_t bytes
     rn_vk_buffer *buffer = calloc(1, sizeof(*buffer));
     if (!buffer) return NULL;
     buffer->size = bytes;
-    const VkBufferCreateInfo info = buffer_info(bytes);
+    const VkBufferCreateInfo info = heap_buffer_info(bytes, heap->addressable);
     VkMemoryRequirements req;
     if (vk->CreateBuffer(vk->dev, &info, NULL, &buffer->buf) != VK_SUCCESS) goto fail;
     vk->GetBufferMemoryRequirements(vk->dev, buffer->buf, &req);
@@ -2687,6 +2711,7 @@ rn_vk_buffer *rn_vk_heap_buffer_create(rn_vk *vk, rn_vk_heap *heap, size_t bytes
     buffer->heap = heap;
     buffer->deviceLocal = heap->deviceLocal != 0;
     if (vk->BindBufferMemory(vk->dev, buffer->buf, heap->memory, buffer->region.offset) != VK_SUCCESS) goto fail;
+    if (heap->addressable && !set_buffer_address(vk, buffer)) goto fail;
     buffer->map = heap->map ? (uint8_t *)heap->map + buffer->region.offset : NULL;
     return buffer;
 fail:
@@ -4750,23 +4775,44 @@ void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *im) {
     for (unsigned i = 0; i < n; i++) image_destroy_async(vk, evicted[i]);
 }
 
-typedef enum { RN_IMPORT_SCANOUT, RN_IMPORT_READ_ONLY, RN_IMPORT_SHARED_VRAM, RN_IMPORT_WRITEBACK, RN_IMPORT_HOST_BUFFER_RW } rn_host_import;
+typedef enum {
+    RN_IMPORT_SCANOUT, RN_IMPORT_READ_ONLY, RN_IMPORT_SHARED_VRAM, RN_IMPORT_WRITEBACK,
+    RN_IMPORT_HOST_BUFFER_RW, RN_IMPORT_HOST_BUFFER_RW_ADDRESSABLE,
+} rn_host_import;
 
 static int import_host_buffer(rn_vk *vk, void *address, size_t bytes, rn_host_import kind,
                               VkBuffer *outBuffer, VkDeviceMemory *outMemory) {
     const int privateImport = kind == RN_IMPORT_READ_ONLY || kind == RN_IMPORT_SHARED_VRAM;
     if (!vk->GetMemoryHostPointerPropertiesEXT || (privateImport && !vk->bridgeReadOnlyHostImport)) return 0;
+    const int addressable = kind == RN_IMPORT_HOST_BUFFER_RW_ADDRESSABLE;
+    const int hostBuffer = kind == RN_IMPORT_HOST_BUFFER_RW || addressable;
     const VkExternalMemoryHandleTypeFlagBits handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
-    VkMemoryHostPointerPropertiesEXT pointer = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
-    if (vk->GetMemoryHostPointerPropertiesEXT(vk->dev, handleType, address, &pointer) != VK_SUCCESS) return 0;
     VkExternalMemoryBufferCreateInfo external = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, .handleTypes = handleType};
     VkBufferUsageFlags usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (kind == RN_IMPORT_SHARED_VRAM) usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     else if (kind == RN_IMPORT_READ_ONLY) usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    else if (kind == RN_IMPORT_HOST_BUFFER_RW)
+    else if (hostBuffer)
         usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                 VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (addressable) {
+        if (!rn_vk_supports_buffer_address(vk) || !vk->GetPhysicalDeviceExternalBufferProperties || !vk->GetPhysicalDeviceProperties2) return 0;
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT host = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 properties = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &host};
+        vk->GetPhysicalDeviceProperties2(vk->pd, &properties);
+        const VkDeviceSize alignment = host.minImportedHostPointerAlignment;
+        if (!alignment || (uintptr_t)address % alignment || bytes % alignment) return 0;
+        usage = buffer_info(bytes).usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        const VkPhysicalDeviceExternalBufferInfo query = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
+            .usage = usage, .handleType = handleType};
+        VkExternalBufferProperties capabilities = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+        vk->GetPhysicalDeviceExternalBufferProperties(vk->pd, &query, &capabilities);
+        const VkExternalMemoryFeatureFlags supported = capabilities.externalMemoryProperties.externalMemoryFeatures;
+        if (!(supported & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) ||
+            (supported & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT)) return 0;
+    }
+    VkMemoryHostPointerPropertiesEXT pointer = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+    if (vk->GetMemoryHostPointerPropertiesEXT(vk->dev, handleType, address, &pointer) != VK_SUCCESS) return 0;
     VkBufferCreateInfo info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &external,
         .size = bytes, .usage = usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -4776,13 +4822,16 @@ static int import_host_buffer(rn_vk *vk, void *address, size_t bytes, rn_host_im
     vk->GetBufferMemoryRequirements(vk->dev, buffer, &requirements);
     const uint32_t types = requirements.memoryTypeBits & pointer.memoryTypeBits;
     if (requirements.size > bytes || !types) goto fail;
-    const int type = (kind == RN_IMPORT_WRITEBACK || kind == RN_IMPORT_HOST_BUFFER_RW) ? host_memory_type(vk, types) : __builtin_ctz(types);
+    const int type = (kind == RN_IMPORT_WRITEBACK || hostBuffer) ? host_memory_type(vk, types) : __builtin_ctz(types);
     if (type < 0) goto fail;
     VkImportMemoryHostPointerInfoEXT import = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
         .handleType = handleType, .pHostPointer = address};
-    VkMemoryAllocateInfo allocation = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &import,
+    const VkMemoryAllocateFlagsInfo flags = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .pNext = &import,
+        .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+    VkMemoryAllocateInfo allocation = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = addressable ? (const void *)&flags : &import,
         .allocationSize = bytes, .memoryTypeIndex = (uint32_t)type};
-    static const char *const labels[] = {"scanout", "iosurface_host", "iosurface_vram", "iosurface_writeback", "nocopy_host"};
+    static const char *const labels[] = {"scanout", "iosurface_host", "iosurface_vram", "iosurface_writeback", "nocopy_host", "nocopy_host_addressable"};
     if (privateImport) vk->bridgeReadOnlyHostImport(address, bytes);
     const VkResult allocated = allocate_memory(vk, labels[kind], &allocation, &memory);
     if (privateImport) vk->bridgeReadOnlyHostImport(NULL, 0);
@@ -4823,6 +4872,10 @@ static rn_vk_buffer *import_surface_buffer(rn_vk *vk, void *address, size_t byte
     }
     buffer->size = bytes;
     buffer->externalHost = 1;
+    if (kind == RN_IMPORT_HOST_BUFFER_RW_ADDRESSABLE && !set_buffer_address(vk, buffer)) {
+        rn_vk_buffer_destroy(vk, buffer);
+        return NULL;
+    }
     return buffer;
 }
 
@@ -4838,6 +4891,13 @@ rn_vk_buffer *rn_vk_import_writeback_host(rn_vk *vk, void *address, size_t bytes
 rn_vk_buffer *rn_vk_import_host_buffer_rw(rn_vk *vk, void *address, size_t bytes) {
     if (((uintptr_t)address | bytes) & 4095) return NULL;
     rn_vk_buffer *b = import_surface_buffer(vk, address, bytes, RN_IMPORT_HOST_BUFFER_RW);
+    if (b) b->map = address;
+    return b;
+}
+
+rn_vk_buffer *rn_vk_import_host_buffer_rw_addressable(rn_vk *vk, void *address, size_t bytes) {
+    if (((uintptr_t)address | bytes) & 4095) return NULL;
+    rn_vk_buffer *b = import_surface_buffer(vk, address, bytes, RN_IMPORT_HOST_BUFFER_RW_ADDRESSABLE);
     if (b) b->map = address;
     return b;
 }

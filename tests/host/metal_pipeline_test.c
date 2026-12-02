@@ -1218,6 +1218,75 @@ static void writeback_img_to_buf(VkCommandBuffer cb, VkImage img, VkImageLayout 
     slabMock.copies++;
 }
 
+static VkDeviceAddress addressable_host_result;
+static VkExternalMemoryFeatureFlags addressable_host_features;
+
+static void addressable_host_properties(VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *properties) {
+    (void)pd;
+    VkPhysicalDeviceExternalMemoryHostPropertiesEXT *host = properties->pNext;
+    assert(host->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT);
+    host->minImportedHostPointerAlignment = 8192;
+}
+
+static void addressable_external_buffer_properties(VkPhysicalDevice pd, const VkPhysicalDeviceExternalBufferInfo *query,
+    VkExternalBufferProperties *properties) {
+    (void)pd;
+    assert(query->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT);
+    assert(query->usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    properties->externalMemoryProperties.externalMemoryFeatures = addressable_host_features;
+}
+
+static VkResult addressable_create_buffer(VkDevice dev, const VkBufferCreateInfo *info, const VkAllocationCallbacks *alloc, VkBuffer *buffer) {
+    const VkExternalMemoryBufferCreateInfo *external = info->pNext;
+    assert(external->handleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT);
+    assert(info->usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    assert(info->usage & VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT);
+    return slab_create_buf(dev, info, alloc, buffer);
+}
+
+static VkResult addressable_allocate_memory(VkDevice dev, const VkMemoryAllocateInfo *info,
+    const VkAllocationCallbacks *alloc, VkDeviceMemory *memory) {
+    const VkMemoryAllocateFlagsInfo *flags = info->pNext;
+    assert(flags->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO && (flags->flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT));
+    const VkImportMemoryHostPointerInfoEXT *import = flags->pNext;
+    assert(import->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
+    assert(import->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT && import->pHostPointer == (void *)0x200000);
+    return slab_alloc_mem(dev, info, alloc, memory);
+}
+
+static VkDeviceAddress addressable_get_buffer_address(VkDevice dev, const VkBufferDeviceAddressInfo *info) {
+    (void)dev;
+    assert(info->buffer);
+    return addressable_host_result;
+}
+
+static void test_addressable_host_import(void) {
+    rn_vk vk;
+    init_slab_mock_vk(&vk);
+    slabMock.reqSize = slabMock.reqAlign = 8192;
+    vk.bufferDeviceAddress = 1;
+    vk.GetBufferDeviceAddress = addressable_get_buffer_address;
+    vk.GetPhysicalDeviceProperties2 = addressable_host_properties;
+    vk.GetPhysicalDeviceExternalBufferProperties = addressable_external_buffer_properties;
+    vk.GetMemoryHostPointerPropertiesEXT = mock_host_ptr_props;
+    vk.CreateBuffer = addressable_create_buffer;
+    vk.AllocateMemory = addressable_allocate_memory;
+    void *memory = (void *)0x200000;
+    addressable_host_features = VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT | VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+    assert(!rn_vk_import_host_buffer_rw_addressable(&vk, memory, 8192));
+    addressable_host_features = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+    assert(!rn_vk_import_host_buffer_rw_addressable(&vk, (void *)0x201000, 8192));
+    assert(!slabMock.bufs && !slabMock.mems);
+    addressable_host_result = 0;
+    assert(!rn_vk_import_host_buffer_rw_addressable(&vk, memory, 8192) && slabMock.freedMems == 1);
+    addressable_host_result = 0x300000;
+    rn_vk_buffer *buffer = rn_vk_import_host_buffer_rw_addressable(&vk, memory, 8192);
+    assert(buffer && rn_vk_buffer_address(buffer) == addressable_host_result);
+    assert(rn_vk_buffer_contents(buffer) == memory && rn_vk_buffer_length(buffer) == 8192 && buffer->externalHost);
+    rn_vk_buffer_destroy(&vk, buffer);
+    assert(slabMock.freedMems == 2);
+}
+
 static void test_host_writeback(void) {
     rn_vk vk;
     init_slab_mock_vk(&vk);
@@ -3669,6 +3738,7 @@ int main(void) {
     test_cache_budget();
     test_bounce_transfer();
     test_host_writeback();
+    if (!rn_profile_start()) test_addressable_host_import();
     test_profile_deadline();
     test_pooled_buffer_ranges();
     test_depth_copy_layout();

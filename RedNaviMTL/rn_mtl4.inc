@@ -13,6 +13,8 @@ static void rn_mtl4_require(BOOL valid, NSString *reason) {
     NSMutableIndexSet *addresses;
     NSMapTable<NSNumber *, RedNaviMTLBuffer *> *buffers;
     NSMapTable<NSNumber *, id> *resources;
+    NSMutableIndexSet *viewPoolBases;
+    NSMapTable<NSNumber *, id> *viewPools;
 }
 @end
 
@@ -22,6 +24,8 @@ static void rn_mtl4_require(BOOL valid, NSString *reason) {
         addresses = [NSMutableIndexSet new];
         buffers = [NSMapTable strongToWeakObjectsMapTable];
         resources = [NSMapTable strongToWeakObjectsMapTable];
+        viewPoolBases = [NSMutableIndexSet new];
+        viewPools = [NSMapTable strongToWeakObjectsMapTable];
     }
     return self;
 }
@@ -40,23 +44,32 @@ static RNMetal4AddressSpace *rn_mtl4_address_space(id<MTLDevice> device) {
 }
 
 static uint64_t rn_mtl4_publish_address(RedNaviMTLBuffer *buffer, uint64_t address) {
-    if (!address || address >= NSNotFound || !buffer->len) return 0;
+    if (!address || address >= NSNotFound || !buffer->len || buffer->len > NSNotFound - address) return 0;
     @synchronized (buffer->dev) {
+        if (buffer->aliasable || buffer->userGone) return 0;
         if (!buffer->publishedAddress) {
             RNMetal4AddressSpace *space = rn_mtl4_address_space(buffer->dev);
+            RedNaviMTLBuffer *previous = [space->buffers objectForKey:@(address)];
+            if (previous && previous != buffer) return 0;
             [space->addresses addIndex:address];
             [space->buffers setObject:buffer forKey:@(address)];
             buffer->publishedAddress = address;
         }
+        return buffer->publishedAddress;
     }
-    return address;
 }
 
 static void rn_mtl4_remove_address(RedNaviMTLBuffer *buffer) {
     @synchronized (buffer->dev) {
+        const uint64_t address = buffer->publishedAddress;
+        if (!address) return;
+        buffer->publishedAddress = 0;
         RNMetal4AddressSpace *space = objc_getAssociatedObject(buffer->dev, &rn_mtl4_address_space_key);
-        [space->addresses removeIndex:buffer->publishedAddress];
-        [space->buffers removeObjectForKey:@(buffer->publishedAddress)];
+        if (!space) return;
+        RedNaviMTLBuffer *registered = [space->buffers objectForKey:@(address)];
+        if (registered && registered != buffer) return;
+        [space->addresses removeIndex:address];
+        [space->buffers removeObjectForKey:@(address)];
     }
 }
 
@@ -67,19 +80,29 @@ static RedNaviMTLBuffer * _Nullable rn_mtl4_resolve_address(id<MTLDevice> device
         const NSUInteger base = [space->addresses indexLessThanOrEqualToIndex:address];
         if (base == NSNotFound) return nil;
         RedNaviMTLBuffer *buffer = [space->buffers objectForKey:@(base)];
-        if (!buffer || address - base >= buffer->len) return nil;
+        if (!buffer || buffer->aliasable || buffer->userGone || address - base >= buffer->len) return nil;
         *offset = address - base;
         return buffer;
     }
 }
 
+static uint64_t rn_mtl4_reserve_resource_ids(NSUInteger count) {
+    static atomic_uint_fast64_t next = 1;
+    uint_fast64_t base = atomic_load_explicit(&next, memory_order_relaxed);
+    while (count && count <= NSNotFound - base) {
+        if (atomic_compare_exchange_weak_explicit(&next, &base, base + count, memory_order_relaxed, memory_order_relaxed))
+            return base;
+    }
+    return 0;
+}
+
 static MTLResourceID rn_mtl4_publish_resource(id<MTLDevice> device, id resource, uint64_t *identifier) {
     // These IDs are resolved to fixed Vulkan descriptors while encoding a draw
     // or dispatch. They are not shader-visible Vulkan descriptor addresses.
-    static atomic_uint_fast64_t next = 1;
     @synchronized (device) {
         if (!*identifier) {
-            *identifier = atomic_fetch_add_explicit(&next, 1, memory_order_relaxed);
+            *identifier = rn_mtl4_reserve_resource_ids(1);
+            if (!*identifier) return (MTLResourceID){0};
             RNMetal4AddressSpace *space = rn_mtl4_address_space(device);
             [space->resources setObject:resource forKey:@(*identifier)];
         }
@@ -101,11 +124,13 @@ static id _Nullable rn_mtl4_resolve_resource(id<MTLDevice> device, MTLResourceID
     }
 }
 
+#include "rn_mtl4_texture_views.inc"
+
 @interface RNMetal4ArgumentTable : NSObject <MTL4ArgumentTable> {
 @public
     NSUInteger bufferCount, textureCount, samplerCount;
     __weak RedNaviMTLBuffer * _Nullable buffers[RN_MTL_MAX_BUFFERS];
-    __weak RedNaviMTLTexture * _Nullable textures[RN_MTL_MAX_TEXTURES];
+    MTLResourceID textureIDs[RN_MTL_MAX_TEXTURES];
     __weak RedNaviMTLSamplerState * _Nullable samplers[RN_MTL_MAX_SAMPLERS];
     NSUInteger offsets[RN_MTL_MAX_BUFFERS];
     uint32_t strideMask, strides[RN_MTL_MAX_BUFFERS];
@@ -141,10 +166,10 @@ static id _Nullable rn_mtl4_resolve_resource(id<MTLDevice> device, MTLResourceID
 }
 - (void)bindAddress:(MTLGPUAddress)address stride:(NSUInteger)stride atIndex:(NSUInteger)index {
     rn_mtl4_require(index < bufferCount, @"Buffer index is outside the argument table");
-    NSUInteger offset = 0;
-    RedNaviMTLBuffer *buffer = rn_mtl4_resolve_address(_device, address, &offset);
-    rn_mtl4_require(!address || buffer, @"GPU address is outside a live buffer on this device");
-    @synchronized (self) {
+    @synchronized (_device) {
+        NSUInteger offset = 0;
+        RedNaviMTLBuffer *buffer = rn_mtl4_resolve_address(_device, address, &offset);
+        rn_mtl4_require(!address || buffer, @"GPU address is outside a live buffer on this device");
         buffers[index] = buffer;
         offsets[index] = offset;
         if (buffer && stride != MTLAttributeStrideStatic) {
@@ -157,17 +182,21 @@ static id _Nullable rn_mtl4_resolve_resource(id<MTLDevice> device, MTLResourceID
 }
 - (void)setTexture:(MTLResourceID)identifier atIndex:(NSUInteger)index {
     rn_mtl4_require(index < textureCount, @"Texture index is outside the argument table");
-    id texture = rn_mtl4_resolve_resource(_device, identifier);
-    rn_mtl4_require(!identifier._impl || [texture isKindOfClass:[RedNaviMTLTexture class]],
-                    @"Texture identifier is invalid for this device");
-    @synchronized (self) { textures[index] = texture; }
+    @synchronized (_device) {
+        BOOL known;
+        rn_mtl4_lookup_texture(_device, identifier, &known);
+        rn_mtl4_require(!identifier._impl || known, @"Texture identifier is invalid for this device");
+        textureIDs[index] = identifier;
+    }
 }
 - (void)setSamplerState:(MTLResourceID)identifier atIndex:(NSUInteger)index {
     rn_mtl4_require(index < samplerCount, @"Sampler index is outside the argument table");
-    id sampler = rn_mtl4_resolve_resource(_device, identifier);
-    rn_mtl4_require(!identifier._impl || [sampler isKindOfClass:[RedNaviMTLSamplerState class]],
-                    @"Sampler identifier is invalid for this device");
-    @synchronized (self) { samplers[index] = sampler; }
+    @synchronized (_device) {
+        id sampler = rn_mtl4_resolve_resource(_device, identifier);
+        rn_mtl4_require(!identifier._impl || [sampler isKindOfClass:[RedNaviMTLSamplerState class]],
+                        @"Sampler identifier is invalid for this device");
+        samplers[index] = sampler;
+    }
 }
 @end
 
@@ -181,14 +210,16 @@ typedef struct {
 
 static void rn_mtl4_snapshot_bindings(RNMetal4ArgumentTable * _Nullable table, RNMetal4BindingSnapshot *snapshot) {
     if (!table) return;
-    @synchronized (table) {
+    @synchronized (table.device) {
         for (NSUInteger i = 0; i < table->bufferCount; i++) {
-            snapshot->buffers[i] = table->buffers[i];
+            RedNaviMTLBuffer *buffer = table->buffers[i];
+            if (buffer && !buffer->aliasable && !buffer->userGone) snapshot->buffers[i] = buffer;
             snapshot->offsets[i] = table->offsets[i];
             snapshot->strides[i] = table->strides[i];
         }
         snapshot->strideMask = table->strideMask;
-        for (NSUInteger i = 0; i < table->textureCount; i++) snapshot->textures[i] = table->textures[i];
+        for (NSUInteger i = 0; i < table->textureCount; i++)
+            snapshot->textures[i] = rn_mtl4_lookup_texture(table.device, table->textureIDs[i], NULL);
         for (NSUInteger i = 0; i < table->samplerCount; i++) snapshot->samplers[i] = table->samplers[i];
     }
 }
@@ -888,6 +919,14 @@ static void rn_mtl4_install(Class cls) {
         return (uintptr_t)CFBridgingRetain([[RNMetal4ArgumentTable alloc] initWithDevice:device
             bufferCount:descriptor.maxBufferBindCount textureCount:descriptor.maxTextureBindCount
             samplerCount:descriptor.maxSamplerStateBindCount maxAttributeStride:maxStride label:descriptor.label]);
+    }), "@@:@^@");
+    class_addMethod(cls, @selector(newTextureViewPoolWithDescriptor:error:),
+                    imp_implementationWithBlock(^uintptr_t(id device, MTLResourceViewPoolDescriptor *descriptor, NSError * _Nullable * _Nullable error) {
+        if (!rn_mtl4_enabled(error)) return 0;
+        RNMetal4TextureViewPool *pool = [[RNMetal4TextureViewPool alloc] initWithDevice:device
+            count:descriptor.resourceViewCount label:descriptor.label];
+        if (!pool) rn_mtl4_library_error(error, @"Invalid texture view pool size");
+        return pool ? (uintptr_t)CFBridgingRetain(pool) : 0;
     }), "@@:@^@");
     class_addMethod(cls, @selector(newCounterHeapWithDescriptor:error:),
                     imp_implementationWithBlock(^uintptr_t(id device, MTL4CounterHeapDescriptor *descriptor, NSError * _Nullable * _Nullable error) {
