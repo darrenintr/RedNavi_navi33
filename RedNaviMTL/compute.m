@@ -8456,6 +8456,10 @@ static RedNaviMTLTexture *rn_texture_over_bytes(id<MTLDevice> dev, MTLTextureDes
 @end
 
 
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+#include "rn_mtl4.inc"
+#endif
+
 // ---------------------------------------------------------------------------------------------------------------------------------------- libraries and functions
 
 
@@ -10262,6 +10266,9 @@ typedef uintptr_t (*imp_fn_err1)(id, SEL, id);
 typedef uintptr_t (*rn_imp_bytes)(id, SEL, const void *, NSUInteger, NSUInteger);
 
 void rn_compute_install(Class k, Class sup) {
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    if (@available(macOS 26.0, *)) rn_mtl4_install(k);
+#endif
     // The recorder of a hang: one per process, made here, so that the path of a frame never allocates.
     if (!g_hang) {
         g_hang = rn_hang_create();
@@ -10634,6 +10641,11 @@ void rn_compute_install(Class k, Class sup) {
         typedef BOOL (*imp_bool_int)(id, SEL, NSInteger);
         imp_bool_int ofam = mfam ? (imp_bool_int)method_getImplementation(mfam) : NULL, ofs = mfs ? (imp_bool_int)method_getImplementation(mfs) : NULL;
         class_addMethod(k, sfam, imp_implementationWithBlock(^BOOL(id self, NSInteger family) {
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+            if (@available(macOS 26.0, *)) {
+                if (family == MTLGPUFamilyMetal4) return NO;
+            }
+#endif
             if (!rn_gate()) return ofam ? ofam(self, sfam, family) : NO;
             // MTLGPUFamilyMac1 2001, Mac2 2002, Common1..3 3001..3003. Metal3 (5001) is opt-in via RN_MTL_ADVERTISE_METAL3=1 until audited.
             static BOOL advMetal3;

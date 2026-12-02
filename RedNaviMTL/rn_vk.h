@@ -19,6 +19,7 @@ typedef struct rn_vk_heap rn_vk_heap;
 
 // dir: the directory with libvulkan_radeon.dylib (NULL: $RN_VK_DIR, else /Library/Application Support/RedNavi/vk). err receives a one-line reason on failure.
 rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen);
+int rn_vk_is_navi33(const rn_vk *vk);
 
 typedef struct {
     char device_name[256];

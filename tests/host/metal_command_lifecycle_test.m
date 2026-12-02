@@ -34,6 +34,74 @@ void rn_log(const char *format, ...) { (void)format; }
 }
 @end
 
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+static void expect_metal4_rejection(void (^call)(void)) {
+    @try {
+        call();
+        abort();
+    } @catch (NSException *exception) {
+        assert([exception.name isEqualToString:NSInvalidArgumentException]);
+    }
+}
+
+static void test_metal4_recording(void) {
+    id<MTLDevice> device = (id)[NSObject new];
+    RNMetal4Allocator *allocator = [[RNMetal4Allocator alloc] initWithDevice:device label:@"test allocator"];
+    RNMetal4CommandBuffer *first = [[RNMetal4CommandBuffer alloc] initWithDevice:device];
+    RNMetal4CommandBuffer *second = [[RNMetal4CommandBuffer alloc] initWithDevice:device];
+    RNMetal4Queue *queue = [[RNMetal4Queue alloc] initWithDevice:device label:@"test queue"];
+    id<MTL4CommandBuffer> batch[] = {first, second};
+
+    [first beginCommandBufferWithAllocator:allocator];
+    expect_metal4_rejection(^{ [second beginCommandBufferWithAllocator:allocator]; });
+    expect_metal4_rejection(^{ [allocator reset]; });
+
+    RNHostCommand *firstBackend = [[RNHostCommand alloc] initWithQueue:nil device:device executionQueue:nil handlers:nil];
+    firstBackend->finish = dispatch_semaphore_create(0);
+    first->recording->commands = firstBackend;
+    id<MTL4ComputeCommandEncoder> encoder = [first computeCommandEncoder];
+    RedNaviMTLBuffer *buffer = [RedNaviMTLBuffer new];
+    buffer->dev = device;
+    buffer->len = 128;
+    assert(encoder.commandBuffer == first);
+    expect_metal4_rejection(^{ [first endCommandBuffer]; });
+    expect_metal4_rejection(^{ [encoder fillBuffer:(id)buffer range:NSMakeRange(NSUIntegerMax, 8) value:1]; });
+    assert(firstBackend->records.count == 0);
+    [encoder fillBuffer:(id)buffer range:NSMakeRange(4, 8) value:0xa5];
+    RNBlit *fill = firstBackend->records.firstObject;
+    assert(fill->db == buffer && fill->doff == 4 && fill->size == 8 && fill->value == 0xa5);
+    [encoder endEncoding];
+    assert(encoder.commandBuffer == nil);
+    expect_metal4_rejection(^{ [encoder fillBuffer:(id)buffer range:NSMakeRange(0, 8) value:1]; });
+    [first endCommandBuffer];
+    [second beginCommandBufferWithAllocator:allocator];
+    expect_metal4_rejection(^{
+        id<MTL4CommandBuffer> unfinished[] = {first, second};
+        [queue commit:unfinished count:2];
+    });
+    assert(first->recording && second->recording); // A rejected batch consumes nothing.
+
+    RNHostCommand *secondBackend = [[RNHostCommand alloc] initWithQueue:nil device:device executionQueue:nil handlers:nil];
+    dispatch_semaphore_t completed = dispatch_semaphore_create(0);
+    [secondBackend addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        assert(cb.status == MTLCommandBufferStatusCompleted && firstBackend.status == MTLCommandBufferStatusCompleted);
+        dispatch_semaphore_signal(completed);
+    }];
+    second->recording->commands = secondBackend;
+    [second endCommandBuffer];
+    expect_metal4_rejection(^{
+        id<MTL4CommandBuffer> duplicate[] = {first, first};
+        [queue commit:duplicate count:2];
+    });
+    [queue commit:batch count:2];
+    assert(!first->recording && !second->recording);
+    assert(secondBackend.status == MTLCommandBufferStatusNotEnqueued);
+    expect_metal4_rejection(^{ [allocator reset]; });
+    dispatch_semaphore_signal(firstBackend->finish);
+    assert(!dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
+}
+#endif
+
 static void test_callbacks(void) {
     dispatch_queue_t worker = dispatch_queue_create("test.execute", DISPATCH_QUEUE_SERIAL);
     dispatch_queue_t handlers = dispatch_queue_create("test.handlers", DISPATCH_QUEUE_SERIAL);
@@ -4013,6 +4081,9 @@ int main(int argc, char **argv, char **envp) {
         assert(rn_async_frames_enabled());
         test_callbacks();
         test_submitted();
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+        test_metal4_recording();
+#endif
         test_reservation();
         test_texture_idle_and_surface_reads();
         test_event_boundaries();

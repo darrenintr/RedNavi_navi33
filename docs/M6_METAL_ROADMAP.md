@@ -11,6 +11,18 @@ Everything below is read directly from the current implementation and ranked fro
 
 2026-11-28 host checks (no RX 7600 execution): `make test-metal-descriptor-array`, `make test-metal-pipeline` and `make test-metal-command-lifecycle` cover fixed texel-buffer descriptor writes, vertex stride overrides, parallel encoding and drawable scheduling. The library tests look up function 8,193 and preserve a named constant after index 128. These checks do not validate rendered pixels.
 
+## Experimental Metal 4 transfers on Navi 33
+
+On macOS 26, `RN_MTL_EXPERIMENTAL_METAL4=1` lets admitted processes create Metal 4 queues, command buffers and allocators on the RX 7600 RADV device (`1002:7480`). The Metal 4 compute encoder implements buffer fill and copy using the existing blit backend. A queue submits work asynchronously, retires its command buffers in order and can signal or wait on RedNavi events. The supported completion path is a shared event. The plug-in reports `supportsFamily:MTLGPUFamilyMetal4` as false. Shader dispatch, argument tables, residency sets, rendering and commit feedback remain open.
+
+Build with Xcode 26 and use the paired Navi 33 RADV ICD. The offscreen harness checks an aligned private-buffer fill, a copy with a cross-queue event dependency, command buffer reuse and all 256 readback bytes, including both guard regions. This case still needs a macOS 26 run on the RX 7600.
+
+```sh
+make RN_MTL_OFFSCREEN_TEST=1 build/Release/Offscreen/RedNaviMTLDriver.bundle build/Release/mtl_init_harness
+RN_METAL_COMPUTE=1 RN_MTL_EXPERIMENTAL_METAL4=1 RN_METAL4_TRANSFER_TEST=1 \
+  build/Release/mtl_init_harness "$PWD/build/Release/Offscreen/RedNaviMTLDriver.bundle"
+```
+
 ---
 
 ## Tier 1 — Critical (Hard blockers, crashes, or silent misrendering)

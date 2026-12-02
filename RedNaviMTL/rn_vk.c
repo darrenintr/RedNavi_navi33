@@ -116,6 +116,7 @@ struct rn_vk {
     VkPhysicalDevice pd;
     VkPhysicalDeviceMemoryProperties mp;
     uint32_t apiVersion;
+    int isNavi33;
     VkDeviceSize storageAlign;
     VkDeviceSize uniformAlign;
     uint32_t maxUniformBufferRange;
@@ -1158,12 +1159,13 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
     if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || n < 1) { seterr(err, errlen, "no physical device", r); goto probe_or_inst_fail; }
     VkPhysicalDeviceProperties props;
     vk->GetPhysicalDeviceProperties(vk->pd, &props);
+    vk->isNavi33 = props.vendorID == 0x1002 && props.deviceID == 0x7480;
     vk->apiVersion = props.apiVersion < instApi ? props.apiVersion : instApi;
     snprintf(vk->name, sizeof(vk->name), "%s", props.deviceName);
     vk->maxTexelBufferElements = props.limits.maxTexelBufferElements;
     vk->timestampPeriod = props.limits.timestampPeriod;
     // Detect real CU count from PCI device ID when known (RX 7600 Navi 33 = 32 CUs, RX 7800 XT Navi 32 = 60 CUs, RX 7700 XT = 54 CUs).
-    if (props.vendorID == 0x1002 && props.deviceID == 0x7480) vk->gpuCoreCount = 32;
+    if (vk->isNavi33) vk->gpuCoreCount = 32;
     else if (props.vendorID == 0x1002 && props.deviceID == 0x747e) vk->gpuCoreCount = 60;
     else vk->gpuCoreCount = 32;
     if (props.apiVersion >= VK_API_VERSION_1_1 && vk->GetPhysicalDeviceProperties2) {
@@ -1194,7 +1196,7 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
         vk->d24s8Native = (d24p.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
     }
     const char *noOrderedBlend = getenv("RN_VK_NO_ORDERED_BLEND");
-    vk->orderedColorBlend = props.vendorID == 0x1002 && props.deviceID == 0x7480 &&
+    vk->orderedColorBlend = vk->isNavi33 &&
         (!noOrderedBlend || strcmp(noOrderedBlend, "1") != 0);
     const char *fetchGate = getenv("RN_MTL_FRAMEBUFFER_FETCH");
     vk->fetchInputLimit = fetchGate && strcmp(fetchGate, "0") ? props.limits.maxPerStageDescriptorInputAttachments : 0;
@@ -2058,6 +2060,7 @@ static void fence_release(rn_vk *vk, VkFence fence, int reusable) {
 }
 
 const char *rn_vk_device_name(const rn_vk *vk) { return vk->name; }
+int rn_vk_is_navi33(const rn_vk *vk) { return vk && vk->isNavi33; }
 void rn_vk_vulkan_handles(const rn_vk *vk, void **instance, void **physical_device, void **gipa) {
     if (instance) *instance = vk ? (void *)vk->inst : NULL;
     if (physical_device) *physical_device = vk ? (void *)vk->pd : NULL;

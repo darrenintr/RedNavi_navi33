@@ -1744,6 +1744,59 @@ static int simAstcPixels(id<MTLDevice> d, id<MTLComputePipelineState> pso) {
     return (bad[0] || bad[1] || bad[2]) ? 36 : 0;
 }
 
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+API_AVAILABLE(macos(26.0))
+static int metal4TransferTest(id<MTLDevice> device) {
+    if ([device supportsFamily:MTLGPUFamilyMetal4]) {
+        fprintf(stderr, "Experimental transfers must not advertise the Metal 4 family\n");
+        return 1;
+    }
+    id<MTL4CommandQueue> producer = [device newMTL4CommandQueue];
+    id<MTL4CommandQueue> consumer = [device newMTL4CommandQueue];
+    id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
+    id<MTL4CommandBuffer> commands = [device newCommandBuffer];
+    id<MTLSharedEvent> event = [device newSharedEvent];
+    id<MTLBuffer> scratch = [device newBufferWithLength:128 options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> result = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    if (!producer || !consumer || !allocator || !commands || !event || !scratch || !result.contents) {
+        fprintf(stderr, "Metal 4 transfer test requires the opted-in Navi 33 plug-in and RADV\n");
+        return 1;
+    }
+    memset(result.contents, 0x31, result.length);
+    [commands beginCommandBufferWithAllocator:allocator];
+    id<MTL4ComputeCommandEncoder> enc = [commands computeCommandEncoder];
+    [enc fillBuffer:scratch range:NSMakeRange(16, 64) value:0xa5];
+    [enc endEncoding];
+    [commands endCommandBuffer];
+    [producer commit:&commands count:1];
+
+    // Re-record the same command buffer before the first submission retires.
+    [commands beginCommandBufferWithAllocator:allocator];
+    enc = [commands computeCommandEncoder];
+    [enc copyFromBuffer:scratch sourceOffset:16 toBuffer:result destinationOffset:32 size:64];
+    [enc endEncoding];
+    [commands endCommandBuffer];
+    [consumer waitForEvent:event value:1];
+    [consumer commit:&commands count:1];
+    [consumer signalEvent:event value:2];
+    [producer signalEvent:event value:1];
+    if (![event waitUntilSignaledValue:2 timeoutMS:15000]) {
+        fprintf(stderr, "Metal 4 transfer submission did not retire\n");
+        return 1;
+    }
+    [allocator reset];
+    const uint8_t *bytes = result.contents;
+    for (NSUInteger i = 0; i < result.length; i++) {
+        if (bytes[i] != (i >= 32 && i < 96 ? 0xa5 : 0x31)) {
+            fprintf(stderr, "Metal 4 transfer mismatch at byte %lu\n", (unsigned long)i);
+            return 1;
+        }
+    }
+    puts("Metal 4 private buffer fill, cross-queue copy and 256-byte readback: PASS");
+    return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         const char *sdf = getenv("RN_SIM_SDF_FRAGMENT");
@@ -1807,6 +1860,13 @@ int main(int argc, char **argv) {
         if (r) {
             printf("class %s, conforms to MTLDevice: %d\n", class_getName(object_getClass(r)), [r conformsToProtocol:@protocol(MTLDevice)]);
             printf("name: %s\n", [[r name] UTF8String]);
+            if (getenv("RN_METAL4_TRANSFER_TEST")) {
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+                if (@available(macOS 26.0, *)) return metal4TransferTest(r);
+#endif
+                fprintf(stderr, "Metal 4 transfer test requires the macOS 26 SDK and runtime\n");
+                return 1;
+            }
             if (getenv("RN_MTL_COLOR_PLANES")) return rn_mtl_color_planes(r, getenv("RN_COLOR_VIDEO"));
             if (getenv("RN_CAPTURE_PRESSURE_TEST")) return capturePressure(r);
             if (getenv("RN_ATTACHMENTS_TEST")) return attachmentTest(r);
