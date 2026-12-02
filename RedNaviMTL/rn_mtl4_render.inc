@@ -8,10 +8,14 @@ static BOOL rn_mtl4_render_texture(id<MTLTexture> _Nullable texture, id<MTLDevic
 }
 
 static MTLRenderPassDescriptor * _Nullable rn_mtl4_render_pass(id<MTLDevice> device, MTL4RenderPassDescriptor *descriptor) {
-    if (!descriptor || descriptor.depthAttachment.texture || descriptor.stencilAttachment.texture ||
-        descriptor.rasterizationRateMap || descriptor.imageblockSampleLength || descriptor.threadgroupMemoryLength ||
+    if (!descriptor || descriptor.rasterizationRateMap || descriptor.imageblockSampleLength || descriptor.threadgroupMemoryLength ||
         descriptor.tileWidth || descriptor.tileHeight || descriptor.visibilityResultBuffer ||
         descriptor.supportColorAttachmentMapping || [descriptor getSamplePositions:NULL count:0])
+        return nil;
+    MTLRenderPassDepthAttachmentDescriptor *depth = descriptor.depthAttachment;
+    MTLRenderPassStencilAttachmentDescriptor *stencil = descriptor.stencilAttachment;
+    if (!rn_mtl4_render_texture(depth.texture, device) || !rn_mtl4_render_texture(depth.resolveTexture, device) ||
+        !rn_mtl4_render_texture(stencil.texture, device) || !rn_mtl4_render_texture(stencil.resolveTexture, device))
         return nil;
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     for (NSUInteger i = 0; i < 8; i++) {
@@ -20,6 +24,8 @@ static MTLRenderPassDescriptor * _Nullable rn_mtl4_render_pass(id<MTLDevice> dev
             return nil;
         pass.colorAttachments[i] = attachment;
     }
+    pass.depthAttachment = depth;
+    pass.stencilAttachment = stencil;
     pass.renderTargetArrayLength = descriptor.renderTargetArrayLength;
     pass.renderTargetWidth = descriptor.renderTargetWidth;
     pass.renderTargetHeight = descriptor.renderTargetHeight;
@@ -27,11 +33,74 @@ static MTLRenderPassDescriptor * _Nullable rn_mtl4_render_pass(id<MTLDevice> dev
     return pass;
 }
 
+// Metal 4 moves depth and stencil formats from the pipeline descriptor to
+// the render pass. Cache a legacy pipeline per compatible attachment pair.
+@interface RNMetal4RenderPipeline : NSObject <MTLRenderPipelineState>
+- (instancetype)initWithTemplate:(MTLRenderPipelineDescriptor *)baseTemplate
+                           state:(id<MTLRenderPipelineState>)state;
+- (nullable id<MTLRenderPipelineState>)stateForDepthFormat:(MTLPixelFormat)depth
+                                            stencilFormat:(MTLPixelFormat)stencil
+                                                     error:(NSError * _Nullable * _Nullable)error;
+@end
+
+@implementation RNMetal4RenderPipeline {
+    MTLRenderPipelineDescriptor *_template;
+    id<MTLRenderPipelineState> _base;
+    NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *_variants;
+}
+- (instancetype)initWithTemplate:(MTLRenderPipelineDescriptor *)baseTemplate
+                           state:(id<MTLRenderPipelineState>)state {
+    if ((self = [super init])) {
+        _template = [baseTemplate copy];
+        _base = state;
+        _variants = [NSMutableDictionary new];
+    }
+    return self;
+}
+- (id<MTLDevice>)device { return _base.device; }
+- (nullable NSString *)label { return _base.label; }
+- (nullable id<MTLRenderPipelineState>)stateForDepthFormat:(MTLPixelFormat)depth
+                                            stencilFormat:(MTLPixelFormat)stencil
+                                                     error:(NSError * _Nullable * _Nullable)error {
+    if (depth == MTLPixelFormatInvalid && stencil == MTLPixelFormatInvalid) return _base;
+    const uint64_t key = ((uint64_t)depth << 32) | (uint32_t)stencil;
+    @synchronized (self) {
+        id<MTLRenderPipelineState> state = _variants[@(key)];
+        if (!state) {
+            MTLRenderPipelineDescriptor *descriptor = [_template copy];
+            descriptor.depthAttachmentPixelFormat = depth;
+            descriptor.stencilAttachmentPixelFormat = stencil;
+            state = [_base.device newRenderPipelineStateWithDescriptor:descriptor error:error];
+            if (state) _variants[@(key)] = state;
+        }
+        return state;
+    }
+}
+- (BOOL)respondsToSelector:(SEL)selector {
+    return [super respondsToSelector:selector] || [_base respondsToSelector:selector];
+}
+- (nullable id)forwardingTargetForSelector:(SEL)selector {
+    if ([_base respondsToSelector:selector]) return _base;
+    return [super forwardingTargetForSelector:selector];
+}
+@end
+
+static BOOL rn_mtl4_is_render_pipeline(id<MTLRenderPipelineState> _Nullable state) {
+    return object_getClass(state) == [RNMetal4RenderPipeline class];
+}
+
+static id<MTLRenderPipelineState> _Nullable rn_mtl4_resolve_render_pipeline(id<MTLRenderPipelineState> state,
+    MTLPixelFormat depth, MTLPixelFormat stencil, NSError * _Nullable * _Nullable error) {
+    return [(RNMetal4RenderPipeline *)state stateForDepthFormat:depth stencilFormat:stencil error:error];
+}
+
 @interface RNMetal4RenderEncoder : NSObject <MTL4RenderCommandEncoder>
 @property (nullable, copy, atomic) NSString *label;
 @property (nullable, readonly, nonatomic) id<MTL4CommandBuffer> commandBuffer;
 - (instancetype)initWithCommandBuffer:(RNMetal4CommandBuffer *)commandBuffer
-                               backing:(id<MTLRenderCommandEncoder>)backing;
+                               backing:(id<MTLRenderCommandEncoder>)backing
+                            depthFormat:(MTLPixelFormat)depth
+                          stencilFormat:(MTLPixelFormat)stencil;
 @end
 
 @implementation RNMetal4RenderEncoder {
@@ -39,13 +108,18 @@ static MTLRenderPassDescriptor * _Nullable rn_mtl4_render_pass(id<MTLDevice> dev
     id<MTLRenderCommandEncoder> _backing;
     RedNaviMTLRenderPipelineState *_pipeline;
     RNMetal4ArgumentTable *_tables[2];
+    MTLPixelFormat _depthFormat, _stencilFormat;
     BOOL _barrierAfterPass;
 }
 - (instancetype)initWithCommandBuffer:(RNMetal4CommandBuffer *)commandBuffer
-                               backing:(id<MTLRenderCommandEncoder>)backing {
+                               backing:(id<MTLRenderCommandEncoder>)backing
+                            depthFormat:(MTLPixelFormat)depth
+                          stencilFormat:(MTLPixelFormat)stencil {
     if ((self = [super init])) {
         _owner = commandBuffer;
         _backing = backing;
+        _depthFormat = depth;
+        _stencilFormat = stencil;
     }
     return self;
 }
@@ -55,13 +129,30 @@ static MTLRenderPassDescriptor * _Nullable rn_mtl4_render_pass(id<MTLDevice> dev
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipeline {
     RNMetal4CommandBuffer *owner = _owner;
     rn_mtl4_require(owner && _backing, @"Render encoder has ended");
-    rn_mtl4_require([pipeline isKindOfClass:[RedNaviMTLRenderPipelineState class]] && pipeline.device == owner.device,
+    const BOOL metal4Pipeline = rn_mtl4_is_render_pipeline(pipeline);
+    rn_mtl4_require((metal4Pipeline || [pipeline isKindOfClass:[RedNaviMTLRenderPipelineState class]]) &&
+                    pipeline.device == owner.device,
                     @"Render pipeline belongs to another device");
+    if (metal4Pipeline) {
+        NSError *error = nil;
+        pipeline = rn_mtl4_resolve_render_pipeline(pipeline, _depthFormat, _stencilFormat, &error);
+        rn_mtl4_require(pipeline != nil, error.localizedDescription ?: @"Render pipeline rejected the attachment formats");
+    }
     RedNaviMTLRenderPipelineState *state = (RedNaviMTLRenderPipelineState *)pipeline;
-    rn_mtl4_require(!state->dfmt, @"Metal 4 depth and stencil rendering is unavailable");
+    rn_mtl4_require(state->depthFormat == rn_pipeline_depth_format(_depthFormat, _stencilFormat),
+                    @"Render pipeline does not match the pass attachments");
     _pipeline = state;
     [_backing setRenderPipelineState:pipeline];
 }
+NS_ASSUME_NONNULL_END
+- (void)setDepthStencilState:(id<MTLDepthStencilState>)state {
+    RNMetal4CommandBuffer *owner = _owner;
+    rn_mtl4_require(owner && _backing, @"Render encoder has ended");
+    rn_mtl4_require(!state || ([state isKindOfClass:[RedNaviMTLDepthStencilState class]] && state.device == owner.device),
+                    @"Depth/stencil state belongs to another device");
+    [_backing setDepthStencilState:state];
+}
+NS_ASSUME_NONNULL_BEGIN
 // Inherit the protocol's nullability. The Xcode 26.3 SDK declares this
 // parameter nonnull, and the 26.5 SDK declares it nullable.
 NS_ASSUME_NONNULL_END
@@ -187,7 +278,9 @@ static BOOL rn_mtl4_render_forwards(SEL selector) {
            selector == @selector(setCullMode:) || selector == @selector(setDepthClipMode:) ||
            selector == @selector(setDepthBias:slopeScale:clamp:) || selector == @selector(setFrontFacingWinding:) ||
            selector == @selector(setTriangleFillMode:) || selector == @selector(setBlendColorRed:green:blue:alpha:) ||
-           selector == @selector(setColorStoreAction:atIndex:) || selector == @selector(insertDebugSignpost:) ||
+           selector == @selector(setColorStoreAction:atIndex:) || selector == @selector(setDepthStoreAction:) ||
+           selector == @selector(setStencilStoreAction:) || selector == @selector(setStencilReferenceValue:) ||
+           selector == @selector(setStencilFrontReferenceValue:backReferenceValue:) || selector == @selector(insertDebugSignpost:) ||
            selector == @selector(pushDebugGroup:) || selector == @selector(popDebugGroup);
 }
 - (BOOL)respondsToSelector:(SEL)selector {

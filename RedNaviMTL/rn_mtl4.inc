@@ -499,7 +499,8 @@ NS_ASSUME_NONNULL_BEGIN
         id<MTLRenderCommandEncoder> backing = pass ? [recording->commands renderCommandEncoderWithDescriptor:pass] : nil;
         if (!backing) return nil;
         encoderOpen = YES;
-        return [[RNMetal4RenderEncoder alloc] initWithCommandBuffer:self backing:backing];
+        return [[RNMetal4RenderEncoder alloc] initWithCommandBuffer:self backing:backing
+            depthFormat:pass.depthAttachment.texture.pixelFormat stencilFormat:pass.stencilAttachment.texture.pixelFormat];
     }
 }
 @end

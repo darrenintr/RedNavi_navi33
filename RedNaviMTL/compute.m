@@ -772,6 +772,13 @@ static int rn_depth_format_of(MTLPixelFormat pf) {
     }
 }
 
+static int rn_pipeline_depth_format(MTLPixelFormat depth, MTLPixelFormat stencil) {
+    // Separate depth and stencil attachments share a combined scratch image.
+    if (depth != MTLPixelFormatInvalid && stencil != MTLPixelFormatInvalid && depth != stencil)
+        return RN_VK_DEPTH32_STENCIL8;
+    return rn_vk_format_of(depth != MTLPixelFormatInvalid ? depth : stencil);
+}
+
 @class RedNaviMTLBuffer;
 @interface RedNaviMTLTexture : NSObject {
 @public
@@ -4420,6 +4427,12 @@ static uint32_t rn_depth_resolve_mode(MTLMultisampleDepthResolveFilter f);
 #define RN_SNAPSHOT_MAX 32
 #define RN_LOG_DRAWS_MAX 16             // the draws of a pass whose buffers are written down: the dump of one draw is a kilobyte
 
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+static BOOL rn_mtl4_is_render_pipeline(id<MTLRenderPipelineState> state);
+static id<MTLRenderPipelineState> _Nullable rn_mtl4_resolve_render_pipeline(id<MTLRenderPipelineState> state,
+    MTLPixelFormat depth, MTLPixelFormat stencil, NSError * _Nullable * _Nullable error);
+#endif
+
 @implementation RedNaviMTLRenderCommandEncoder
 + (void)load { class_addProtocol(self, @protocol(MTLRenderCommandEncoder)); class_addProtocol(self, @protocol(MTLCommandEncoder)); }
 - (instancetype)initWithCommandBuffer:(RedNaviMTLCommandBuffer *)c pass:(RNRenderPass *)p { if ((self = [super init])) { cb = c; pass = p; } return self; }
@@ -4429,6 +4442,16 @@ static uint32_t rn_depth_resolve_mode(MTLMultisampleDepthResolveFilter f);
 - (void)setLabel:(NSString *)l { label_ = [l copy]; if (info) info->label_ = label_; }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
     if (state != pso) {
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+        if (rn_mtl4_is_render_pipeline(state)) {
+            RedNaviMTLTexture *depth = pass->splitDepthTex ?: pass->depthTexture;
+            RedNaviMTLTexture *stencil = pass->splitStencilTex ?: pass->depthTexture;
+            NSError *error = nil;
+            state = rn_mtl4_resolve_render_pipeline(state, pass->hasDepthAttachment ? depth.pixelFormat : MTLPixelFormatInvalid,
+                pass->hasStencilAttachment ? stencil.pixelFormat : MTLPixelFormatInvalid, &error);
+            if (!state) [cb fail:error.localizedDescription ?: @"Render pipeline rejected the attachment formats"];
+        }
+#endif
         pso = (RedNaviMTLRenderPipelineState *)state;
         rn_pass_retain(pass, state);
     }
@@ -10058,10 +10081,7 @@ static id rn_render_pso_from_descriptor(id<MTLDevice> dev, MTLRenderPipelineDesc
     if (sfmt != MTLPixelFormatInvalid && sfmt != MTLPixelFormatStencil8 && sfmt != MTLPixelFormatDepth32Float_Stencil8 &&
         sfmt != MTLPixelFormatDepth24Unorm_Stencil8 && sfmt != MTLPixelFormatX32_Stencil8 && sfmt != MTLPixelFormatX24_Stencil8)
         why = @"unsupported stencil attachment format";
-    if (zfmt != MTLPixelFormatInvalid && sfmt != MTLPixelFormatInvalid && zfmt != sfmt)
-        p->depthFormat = RN_VK_DEPTH32_STENCIL8; // split depth + stencil runs on a combined D32S8 scratch image
-    else
-        p->depthFormat = rn_vk_format_of(zfmt != MTLPixelFormatInvalid ? zfmt : sfmt);
+    p->depthFormat = rn_pipeline_depth_format(zfmt, sfmt);
     p->samples = (unsigned)desc.rasterSampleCount;
     p->alphaToCoverage = desc.alphaToCoverageEnabled;
     p->alphaToOne = desc.alphaToOneEnabled;

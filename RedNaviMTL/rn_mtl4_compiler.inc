@@ -210,7 +210,8 @@ static id<MTLFunction> _Nullable rn_mtl4_library_function(id<MTLDevice> device,
         target.alphaBlendOperation = source.alphaBlendOperation;
         target.writeMask = source.writeMask;
     }
-    return [_device newRenderPipelineStateWithDescriptor:legacy error:error];
+    id<MTLRenderPipelineState> state = [_device newRenderPipelineStateWithDescriptor:legacy error:error];
+    return state ? [[RNMetal4RenderPipeline alloc] initWithTemplate:legacy state:state] : nil;
 }
 - (id<MTL4CompilerTask>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
            compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options

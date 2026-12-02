@@ -1872,7 +1872,7 @@ static int metal4ComputeTest(id<MTLDevice> device) {
 }
 
 API_AVAILABLE(macos(26.0))
-static int metal4RenderTest(id<MTLDevice> device) {
+static int metal4RenderTest(id<MTLDevice> device, BOOL testDepthStencil) {
     NSError *error = nil;
     id<MTL4Compiler> compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error];
     MTL4LibraryDescriptor *source = [MTL4LibraryDescriptor new];
@@ -1880,9 +1880,13 @@ static int metal4RenderTest(id<MTLDevice> device) {
                     "using namespace metal;\n"
                     "vertex float4 triangle(uint i [[vertex_id]]) { "
                     "const float2 points[3] = {float2(-1,-1), float2(3,-1), float2(-1,3)}; "
-                    "return float4(points[i], 0, 1); }\n"
+                    "return float4(points[i], 0.25, 1); }\n"
+                    "vertex float4 farther(uint i [[vertex_id]]) { "
+                    "const float2 points[3] = {float2(-1,-1), float2(3,-1), float2(-1,3)}; "
+                    "return float4(points[i], 0.75, 1); }\n"
                     "fragment float4 color(texture2d<float> src [[texture(0)]], sampler sp [[sampler(0)]]) "
-                    "{ return src.sample(sp, float2(0.5)); }";
+                    "{ return src.sample(sp, float2(0.5)); }\n"
+                    "fragment float4 red() { return float4(1, 0, 0, 1); }";
     id<MTLLibrary> library = [compiler newLibraryWithDescriptor:source error:&error];
     MTL4LibraryFunctionDescriptor *vertex = [MTL4LibraryFunctionDescriptor new];
     MTL4LibraryFunctionDescriptor *fragment = [MTL4LibraryFunctionDescriptor new];
@@ -1930,6 +1934,45 @@ static int metal4RenderTest(id<MTLDevice> device) {
     pass.colorAttachments[0].texture = target;
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderPipelineState> redPipeline = nil;
+    id<MTLDepthStencilState> depthAndWriteStencil = nil, readStencil = nil;
+    if (testDepthStencil) {
+        vertex.name = @"farther";
+        fragment.name = @"red";
+        descriptor.vertexFunctionDescriptor = vertex;
+        descriptor.fragmentFunctionDescriptor = fragment;
+        redPipeline = [compiler newRenderPipelineStateWithDescriptor:descriptor compilerTaskOptions:nil error:&error];
+
+        MTLTextureDescriptor *dsTexture = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                                                                                            width:8 height:8 mipmapped:NO];
+        dsTexture.storageMode = MTLStorageModePrivate;
+        dsTexture.usage = MTLTextureUsageRenderTarget;
+        id<MTLTexture> depthStencil = [device newTextureWithDescriptor:dsTexture];
+
+        MTLDepthStencilDescriptor *state = [MTLDepthStencilDescriptor new];
+        MTLStencilDescriptor *stencil = [MTLStencilDescriptor new];
+        stencil.stencilCompareFunction = MTLCompareFunctionAlways;
+        stencil.depthStencilPassOperation = MTLStencilOperationReplace;
+        state.frontFaceStencil = state.backFaceStencil = stencil;
+        state.depthCompareFunction = MTLCompareFunctionLess;
+        state.depthWriteEnabled = YES;
+        depthAndWriteStencil = [device newDepthStencilStateWithDescriptor:state];
+        stencil.stencilCompareFunction = MTLCompareFunctionEqual;
+        stencil.depthStencilPassOperation = MTLStencilOperationKeep;
+        state.frontFaceStencil = state.backFaceStencil = stencil;
+        state.depthCompareFunction = MTLCompareFunctionAlways;
+        state.depthWriteEnabled = NO;
+        readStencil = [device newDepthStencilStateWithDescriptor:state];
+        if (!redPipeline || !depthStencil || !depthAndWriteStencil || !readStencil) {
+            fprintf(stderr, "Metal 4 depth/stencil setup: %s\n", error.localizedDescription.UTF8String ?: "allocation failed");
+            return 1;
+        }
+        pass.depthAttachment.texture = pass.stencilAttachment.texture = depthStencil;
+        pass.depthAttachment.loadAction = pass.stencilAttachment.loadAction = MTLLoadActionClear;
+        pass.depthAttachment.storeAction = pass.stencilAttachment.storeAction = MTLStoreActionDontCare;
+        pass.depthAttachment.clearDepth = 1.0;
+        pass.stencilAttachment.clearStencil = 0;
+    }
     [commands beginCommandBufferWithAllocator:allocator];
     id<MTL4RenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
     if (!encoder) {
@@ -1938,8 +1981,22 @@ static int metal4RenderTest(id<MTLDevice> device) {
     }
     [encoder setRenderPipelineState:pipeline];
     [encoder setArgumentTable:table atStages:MTLRenderStageFragment];
+    if (testDepthStencil) {
+        [encoder setDepthStencilState:depthAndWriteStencil];
+        [encoder setStencilReferenceValue:1];
+    }
     [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
                        indexBuffer:index.gpuAddress indexBufferLength:sizeof(indices)];
+    if (testDepthStencil) {
+        [encoder setRenderPipelineState:redPipeline];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; // farther, rejected by depth
+        [encoder setDepthStencilState:readStencil];
+        [encoder setStencilReferenceValue:2];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; // rejected by stencil
+        [encoder setScissorRect:(MTLScissorRect){4, 0, 4, 8}];
+        [encoder setStencilReferenceValue:1];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; // accepted on the right half
+    }
     [encoder endEncoding];
     [commands endCommandBuffer];
     [queue commit:&commands count:1];
@@ -1951,13 +2008,16 @@ static int metal4RenderTest(id<MTLDevice> device) {
     [allocator reset];
     uint8_t pixels[64][4];
     [target getBytes:pixels bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+    const uint8_t red[] = {255, 0, 0, 255};
     for (unsigned i = 0; i < 64; i++) {
-        if (memcmp(pixels[i], color, sizeof(color))) {
+        const uint8_t *expected = testDepthStencil && i % 8 >= 4 ? red : color;
+        if (memcmp(pixels[i], expected, sizeof(color))) {
             fprintf(stderr, "Metal 4 color mismatch at pixel %u\n", i);
             return 1;
         }
     }
-    puts("Metal 4 render pipeline, texture and sampler bindings, and indexed draw readback: PASS");
+    puts(testDepthStencil ? "Metal 4 depth rejection and stencil rejection/acceptance readback: PASS" :
+        "Metal 4 render pipeline, texture and sampler bindings, and indexed draw readback: PASS");
     return 0;
 }
 #endif
@@ -2025,10 +2085,12 @@ int main(int argc, char **argv) {
         if (r) {
             printf("class %s, conforms to MTLDevice: %d\n", class_getName(object_getClass(r)), [r conformsToProtocol:@protocol(MTLDevice)]);
             printf("name: %s\n", [[r name] UTF8String]);
-            if (getenv("RN_METAL4_TRANSFER_TEST") || getenv("RN_METAL4_COMPUTE_TEST") || getenv("RN_METAL4_RENDER_TEST")) {
+            if (getenv("RN_METAL4_TRANSFER_TEST") || getenv("RN_METAL4_COMPUTE_TEST") ||
+                getenv("RN_METAL4_RENDER_TEST") || getenv("RN_METAL4_DEPTH_STENCIL_TEST")) {
 #if __has_include(<Metal/MTL4CommandQueue.h>)
                 if (@available(macOS 26.0, *)) {
-                    if (getenv("RN_METAL4_RENDER_TEST")) return metal4RenderTest(r);
+                    if (getenv("RN_METAL4_DEPTH_STENCIL_TEST")) return metal4RenderTest(r, YES);
+                    if (getenv("RN_METAL4_RENDER_TEST")) return metal4RenderTest(r, NO);
                     return getenv("RN_METAL4_COMPUTE_TEST") ? metal4ComputeTest(r) : metal4TransferTest(r);
                 }
 #endif

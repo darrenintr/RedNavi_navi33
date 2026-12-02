@@ -35,6 +35,62 @@ void rn_log(const char *format, ...) { (void)format; }
 @end
 
 #if __has_include(<Metal/MTL4CommandQueue.h>)
+@interface RNHostRenderPipelineDevice : NSObject {
+@public
+    NSUInteger compileCount;
+    MTLRenderPipelineDescriptor *lastDescriptor;
+}
+@end
+
+@implementation RNHostRenderPipelineDevice
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error {
+    (void)error;
+    compileCount++;
+    lastDescriptor = [descriptor copy];
+    RedNaviMTLRenderPipelineState *state = [RedNaviMTLRenderPipelineState new];
+    state->dev = (id)self;
+    return (id)state;
+}
+@end
+
+static void test_metal4_pass_pipeline_formats(void) {
+    RNHostRenderPipelineDevice *device = [RNHostRenderPipelineDevice new];
+    MTLRenderPipelineDescriptor *descriptor = [MTLRenderPipelineDescriptor new];
+    descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    id<MTLRenderPipelineState> base = [device newRenderPipelineStateWithDescriptor:descriptor error:NULL];
+    RNMetal4RenderPipeline *pipeline = [[RNMetal4RenderPipeline alloc] initWithTemplate:descriptor state:base];
+    assert([pipeline stateForDepthFormat:MTLPixelFormatInvalid stencilFormat:MTLPixelFormatInvalid error:NULL] == base);
+
+    id<MTLRenderPipelineState> depth = [pipeline stateForDepthFormat:MTLPixelFormatDepth32Float
+                                                     stencilFormat:MTLPixelFormatInvalid error:NULL];
+    assert(depth && depth != base);
+    assert(device->lastDescriptor.depthAttachmentPixelFormat == MTLPixelFormatDepth32Float);
+    assert(device->lastDescriptor.stencilAttachmentPixelFormat == MTLPixelFormatInvalid);
+    assert([pipeline stateForDepthFormat:MTLPixelFormatDepth32Float stencilFormat:MTLPixelFormatInvalid error:NULL] == depth);
+
+    const MTLPixelFormat combined = MTLPixelFormatDepth32Float_Stencil8;
+    id<MTLRenderPipelineState> depthStencil = [pipeline stateForDepthFormat:combined stencilFormat:combined error:NULL];
+    assert(depthStencil && depthStencil != depth && device->compileCount == 3);
+    assert(device->lastDescriptor.depthAttachmentPixelFormat == combined);
+    assert(device->lastDescriptor.stencilAttachmentPixelFormat == combined);
+    assert(device->lastDescriptor.colorAttachments[0].pixelFormat == MTLPixelFormatRGBA8Unorm);
+    assert(descriptor.depthAttachmentPixelFormat == MTLPixelFormatInvalid);
+
+    // The ordinary encoder accepts the same pipeline object and records the
+    // attachment-specific legacy state rather than the Metal 4 wrapper.
+    RNRenderPass *pass = [RNRenderPass new];
+    pass->depthTexture = [RedNaviMTLTexture new];
+    pass->depthTexture->pf = combined;
+    pass->hasDepthAttachment = pass->hasStencilAttachment = YES;
+    RedNaviMTLCommandBuffer *command = [[RedNaviMTLCommandBuffer alloc] initWithQueue:nil device:(id)device
+                                                               executionQueue:nil handlers:nil];
+    RedNaviMTLRenderCommandEncoder *encoder = [[RedNaviMTLRenderCommandEncoder alloc] initWithCommandBuffer:command pass:pass];
+    [encoder setRenderPipelineState:pipeline];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:1 baseInstance:0];
+    assert(pass->drawCount == 1 && (id)pass->draws[0].pso == depthStencil && device->compileCount == 3);
+    puts("Metal 4 depth/stencil pass pipeline variants: PASS");
+}
+
 static void expect_metal4_rejection(void (^call)(void)) {
     @try {
         call();
@@ -4164,6 +4220,7 @@ int main(int argc, char **argv, char **envp) {
 #if __has_include(<Metal/MTL4CommandQueue.h>)
         test_metal4_recording();
         test_metal4_compute_bindings();
+        test_metal4_pass_pipeline_formats();
 #endif
         test_reservation();
         test_texture_idle_and_surface_reads();
