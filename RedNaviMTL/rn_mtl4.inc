@@ -108,26 +108,38 @@ static id _Nullable rn_mtl4_resolve_resource(id<MTLDevice> device, MTLResourceID
     __weak RedNaviMTLTexture * _Nullable textures[RN_MTL_MAX_TEXTURES];
     __weak RedNaviMTLSamplerState * _Nullable samplers[RN_MTL_MAX_SAMPLERS];
     NSUInteger offsets[RN_MTL_MAX_BUFFERS];
+    uint32_t strideMask, strides[RN_MTL_MAX_BUFFERS];
 }
 @property (readonly) id<MTLDevice> device;
 @property (nullable, readonly, nonatomic) NSString *label;
 - (instancetype)initWithDevice:(id<MTLDevice>)device bufferCount:(NSUInteger)count textureCount:(NSUInteger)textures
-                  samplerCount:(NSUInteger)samplers label:(nullable NSString *)label;
+                  samplerCount:(NSUInteger)samplers maxAttributeStride:(uint32_t)maxStride label:(nullable NSString *)label;
 @end
 
-@implementation RNMetal4ArgumentTable
+@implementation RNMetal4ArgumentTable {
+    uint32_t _maxAttributeStride;
+}
 - (instancetype)initWithDevice:(id<MTLDevice>)device bufferCount:(NSUInteger)count textureCount:(NSUInteger)ntextures
-                  samplerCount:(NSUInteger)nsamplers label:(nullable NSString *)label {
+                  samplerCount:(NSUInteger)nsamplers maxAttributeStride:(uint32_t)maxStride label:(nullable NSString *)label {
     if ((self = [super init])) {
         _device = device;
         _label = [label copy];
         bufferCount = count;
         textureCount = ntextures;
         samplerCount = nsamplers;
+        _maxAttributeStride = maxStride;
     }
     return self;
 }
 - (void)setAddress:(MTLGPUAddress)address atIndex:(NSUInteger)index {
+    [self bindAddress:address stride:MTLAttributeStrideStatic atIndex:index];
+}
+- (void)setAddress:(MTLGPUAddress)address attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
+    rn_mtl4_require(_maxAttributeStride && stride <= _maxAttributeStride,
+                    @"The argument table does not support this attribute stride");
+    [self bindAddress:address stride:stride atIndex:index];
+}
+- (void)bindAddress:(MTLGPUAddress)address stride:(NSUInteger)stride atIndex:(NSUInteger)index {
     rn_mtl4_require(index < bufferCount, @"Buffer index is outside the argument table");
     NSUInteger offset = 0;
     RedNaviMTLBuffer *buffer = rn_mtl4_resolve_address(_device, address, &offset);
@@ -135,6 +147,12 @@ static id _Nullable rn_mtl4_resolve_resource(id<MTLDevice> device, MTLResourceID
     @synchronized (self) {
         buffers[index] = buffer;
         offsets[index] = offset;
+        if (buffer && stride != MTLAttributeStrideStatic) {
+            strides[index] = (uint32_t)stride;
+            strideMask |= 1u << index;
+        } else {
+            strideMask &= ~(1u << index);
+        }
     }
 }
 - (void)setTexture:(MTLResourceID)identifier atIndex:(NSUInteger)index {
@@ -158,6 +176,7 @@ typedef struct {
     __strong RedNaviMTLTexture * _Nullable textures[RN_MTL_MAX_TEXTURES];
     __strong RedNaviMTLSamplerState * _Nullable samplers[RN_MTL_MAX_SAMPLERS];
     NSUInteger offsets[RN_MTL_MAX_BUFFERS];
+    uint32_t strideMask, strides[RN_MTL_MAX_BUFFERS];
 } RNMetal4BindingSnapshot;
 
 static void rn_mtl4_snapshot_bindings(RNMetal4ArgumentTable * _Nullable table, RNMetal4BindingSnapshot *snapshot) {
@@ -166,7 +185,9 @@ static void rn_mtl4_snapshot_bindings(RNMetal4ArgumentTable * _Nullable table, R
         for (NSUInteger i = 0; i < table->bufferCount; i++) {
             snapshot->buffers[i] = table->buffers[i];
             snapshot->offsets[i] = table->offsets[i];
+            snapshot->strides[i] = table->strides[i];
         }
+        snapshot->strideMask = table->strideMask;
         for (NSUInteger i = 0; i < table->textureCount; i++) snapshot->textures[i] = table->textures[i];
         for (NSUInteger i = 0; i < table->samplerCount; i++) snapshot->samplers[i] = table->samplers[i];
     }
@@ -739,17 +760,26 @@ static void rn_mtl4_install(Class cls) {
                     imp_implementationWithBlock(^uintptr_t(id device, MTL4ArgumentTableDescriptor *descriptor, NSError * _Nullable * _Nullable error) {
         if (!rn_mtl4_enabled(error)) return 0;
         if (!descriptor || descriptor.maxBufferBindCount > RN_MTL_MAX_BUFFERS || descriptor.maxTextureBindCount > RN_MTL_MAX_TEXTURES ||
-            descriptor.maxSamplerStateBindCount > RN_MTL_MAX_SAMPLERS || descriptor.supportAttributeStrides) {
-            rn_mtl4_library_error(error, @"The argument table requests unsupported binding counts or attribute strides");
+            descriptor.maxSamplerStateBindCount > RN_MTL_MAX_SAMPLERS) {
+            rn_mtl4_library_error(error, @"The argument table requests unsupported binding counts");
             return 0;
         }
-        if (descriptor.maxBufferBindCount && !rn_vk_supports_buffer_address(rn_vk_shared())) {
+        rn_vk *vk = rn_vk_shared();
+        if (descriptor.maxBufferBindCount && !rn_vk_supports_buffer_address(vk)) {
             rn_mtl4_library_error(error, @"RADV did not enable Vulkan buffer device addresses");
             return 0;
         }
+        uint32_t maxStride = 0;
+        if (descriptor.supportAttributeStrides) {
+            maxStride = rn_vk_supports_dynamic_vstride(vk) ? rn_vk_max_vertex_stride(vk) : 0;
+            if (!maxStride) {
+                rn_mtl4_library_error(error, @"RADV did not enable dynamic vertex attribute strides");
+                return 0;
+            }
+        }
         return (uintptr_t)CFBridgingRetain([[RNMetal4ArgumentTable alloc] initWithDevice:device
             bufferCount:descriptor.maxBufferBindCount textureCount:descriptor.maxTextureBindCount
-            samplerCount:descriptor.maxSamplerStateBindCount label:descriptor.label]);
+            samplerCount:descriptor.maxSamplerStateBindCount maxAttributeStride:maxStride label:descriptor.label]);
     }), "@@:@^@");
     class_addMethod(cls, @selector(newCompilerWithDescriptor:error:),
                     imp_implementationWithBlock(^uintptr_t(id device, MTL4CompilerDescriptor *descriptor, NSError * _Nullable * _Nullable error) {

@@ -158,6 +158,7 @@ struct rn_vk {
     uint32_t maxSubgroupSize;
     uint32_t maxComputeWorkgroupSubgroups;
     uint32_t maxTexelBufferElements;
+    uint32_t maxVertexInputBindingStride;
     uint32_t gpuCoreCount;
     uint32_t timestampValidBits;
     float maxAnisotropy;
@@ -1167,6 +1168,7 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
     vk->apiVersion = props.apiVersion < instApi ? props.apiVersion : instApi;
     snprintf(vk->name, sizeof(vk->name), "%s", props.deviceName);
     vk->maxTexelBufferElements = props.limits.maxTexelBufferElements;
+    vk->maxVertexInputBindingStride = props.limits.maxVertexInputBindingStride;
     vk->timestampPeriod = props.limits.timestampPeriod;
     // Detect real CU count from PCI device ID when known (RX 7600 Navi 33 = 32 CUs, RX 7800 XT Navi 32 = 60 CUs, RX 7700 XT = 54 CUs).
     if (vk->isNavi33) vk->gpuCoreCount = 32;
@@ -2898,6 +2900,23 @@ static int compute_groups_fit(const rn_vk *vk, const uint32_t g[3]) {
 int rn_vk_supports_depth_stencil_resolve(const rn_vk *vk) { return vk && vk->depthStencilResolve != 0; }
 int rn_vk_supports_independent_resolve_none(const rn_vk *vk) { return vk && vk->depthStencilResolve && (vk->independentResolveNone || vk->independentResolve); }
 int rn_vk_supports_dynamic_vstride(const rn_vk *vk) { return vk && vk->eds && vk->CmdBindVertexBuffers2EXT != NULL; }
+uint32_t rn_vk_max_vertex_stride(const rn_vk *vk) { return vk ? vk->maxVertexInputBindingStride : 0; }
+
+unsigned rn_vk_vertex_format_size(unsigned format) {
+    // Contiguous Vulkan color formats are ordered by component count, with
+    // seven numeric types per 8/16-bit group and three per 32-bit group.
+    if (format >= VK_FORMAT_R8_UNORM && format <= VK_FORMAT_R8G8B8_SRGB)
+        return 1 + (format - VK_FORMAT_R8_UNORM) / 7;
+    if (format >= VK_FORMAT_R8G8B8A8_UNORM && format <= VK_FORMAT_A2B10G10R10_SINT_PACK32)
+        return 4;
+    if (format >= VK_FORMAT_R16_UNORM && format <= VK_FORMAT_R16G16B16A16_SFLOAT)
+        return 2 * (1 + (format - VK_FORMAT_R16_UNORM) / 7);
+    if (format >= VK_FORMAT_R32_UINT && format <= VK_FORMAT_R32G32B32A32_SFLOAT)
+        return 4 * (1 + (format - VK_FORMAT_R32_UINT) / 3);
+    if (format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32)
+        return 4;
+    return 0;
+}
 int rn_vk_supports_dynamic_render_state(const rn_vk *vk) {
     return vk && vk->dynamicRenderState &&
         vk->CmdSetCullModeEXT && vk->CmdSetFrontFaceEXT && vk->CmdSetPrimitiveTopologyEXT &&

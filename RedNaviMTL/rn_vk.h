@@ -160,6 +160,8 @@ int rn_vk_supports_depth_stencil_resolve(const rn_vk *vk);
 uint32_t rn_vk_max_compute_threads(const rn_vk *vk);
 int rn_vk_supports_independent_resolve_none(const rn_vk *vk);   // one plane of a combined format may resolve while the other is left alone
 int rn_vk_supports_dynamic_vstride(const rn_vk *vk);
+uint32_t rn_vk_max_vertex_stride(const rn_vk *vk);
+unsigned rn_vk_vertex_format_size(unsigned format);
 int rn_vk_supports_dynamic_render_state(const rn_vk *vk);
 int rn_vk_supports_dynamic_prim_restart(const rn_vk *vk);
 int rn_vk_supports_fp16(const rn_vk *vk);

@@ -9,7 +9,7 @@ static BOOL rn_mtl4_render_texture(id<MTLTexture> _Nullable texture, id<MTLDevic
 
 static MTLRenderPassDescriptor * _Nullable rn_mtl4_render_pass(id<MTLDevice> device, MTL4RenderPassDescriptor *descriptor) {
     if (!descriptor || descriptor.rasterizationRateMap || descriptor.imageblockSampleLength || descriptor.threadgroupMemoryLength ||
-        descriptor.tileWidth || descriptor.tileHeight || descriptor.visibilityResultBuffer ||
+        descriptor.tileWidth || descriptor.tileHeight ||
         descriptor.supportColorAttachmentMapping || [descriptor getSamplePositions:NULL count:0])
         return nil;
     MTLRenderPassDepthAttachmentDescriptor *depth = descriptor.depthAttachment;
@@ -18,6 +18,10 @@ static MTLRenderPassDescriptor * _Nullable rn_mtl4_render_pass(id<MTLDevice> dev
         !rn_mtl4_render_texture(stencil.texture, device) || !rn_mtl4_render_texture(stencil.resolveTexture, device))
         return nil;
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    id<MTLBuffer> visibility = descriptor.visibilityResultBuffer;
+    if (visibility && (descriptor.visibilityResultType != MTLVisibilityResultTypeReset ||
+                       !rn_mtl4_buffer_range(visibility, device, 0, sizeof(uint64_t)))) return nil;
+    pass.visibilityResultBuffer = visibility;
     for (NSUInteger i = 0; i < 8; i++) {
         MTLRenderPassColorAttachmentDescriptor *attachment = descriptor.colorAttachments[i];
         if (!rn_mtl4_render_texture(attachment.texture, device) || !rn_mtl4_render_texture(attachment.resolveTexture, device))
@@ -177,9 +181,17 @@ NS_ASSUME_NONNULL_BEGIN
     for (unsigned i = 0; i < _pipeline->nvlayout; i++) {
         const unsigned slot = _pipeline->vlayout[i].binding;
         rn_mtl4_require(slot < RN_MTL_MAX_BUFFERS && vertex.buffers[slot], @"A vertex attribute buffer binding is missing");
+        if (_pipeline->dynamicVstrideMask & (1u << slot)) {
+            rn_mtl4_require(vertex.strideMask & (1u << slot), @"A dynamic vertex attribute stride is missing");
+            rn_mtl4_require(!vertex.strides[slot] || vertex.strides[slot] >= _pipeline->minDynamicVstride[slot],
+                            @"The vertex attribute stride is smaller than its attribute layout");
+        }
     }
     for (NSUInteger i = 0; i < RN_MTL_MAX_BUFFERS; i++) {
-        [_backing setVertexBuffer:(id)vertex.buffers[i] offset:vertex.offsets[i] atIndex:i];
+        if (_pipeline->dynamicVstrideMask & (1u << i))
+            [_backing setVertexBuffer:(id)vertex.buffers[i] offset:vertex.offsets[i] attributeStride:vertex.strides[i] atIndex:i];
+        else
+            [_backing setVertexBuffer:(id)vertex.buffers[i] offset:vertex.offsets[i] atIndex:i];
         [_backing setFragmentBuffer:(id)fragment.buffers[i] offset:fragment.offsets[i] atIndex:i];
     }
     for (NSUInteger i = 0; i < RN_MTL_MAX_TEXTURES; i++) {
@@ -260,6 +272,19 @@ NS_ASSUME_NONNULL_BEGIN
         draw->indexLength = length;
         draw->requiresIndirectFirstInstance = YES;
     }
+}
+- (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
+    RNMetal4CommandBuffer *owner = _owner;
+    rn_mtl4_require(owner && _backing, @"Render encoder has ended");
+    rn_mtl4_require(mode == MTLVisibilityResultModeDisabled || mode == MTLVisibilityResultModeBoolean ||
+                    mode == MTLVisibilityResultModeCounting, @"Unknown visibility result mode");
+    if (mode != MTLVisibilityResultModeDisabled) {
+        RNRenderPass *pass = [(RedNaviMTLRenderCommandEncoder *)_backing renderPass];
+        rn_mtl4_require(pass && pass->visibilityBuffer && !(offset % sizeof(uint64_t)) &&
+                        rn_mtl4_buffer_range((id)pass->visibilityBuffer, owner.device, offset, sizeof(uint64_t)),
+                        @"Visibility result offset is outside the buffer or misaligned");
+    }
+    [_backing setVisibilityResultMode:mode offset:offset];
 }
 - (void)barrierAfterQueueStages:(MTLStages)after beforeStages:(MTLStages)before visibilityOptions:(MTL4VisibilityOptions)visibility {
     RNMetal4CommandBuffer *owner = _owner;

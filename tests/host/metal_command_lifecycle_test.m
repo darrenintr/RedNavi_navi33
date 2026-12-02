@@ -181,7 +181,8 @@ static void test_metal4_compute_bindings(void) {
     id<MTLDevice> device = (id)[NSObject new];
     RNMetal4Allocator *allocator = [[RNMetal4Allocator alloc] initWithDevice:device label:nil];
     RNMetal4CommandBuffer *commands = [[RNMetal4CommandBuffer alloc] initWithDevice:device];
-    RNMetal4ArgumentTable *table = [[RNMetal4ArgumentTable alloc] initWithDevice:device bufferCount:2 textureCount:1 samplerCount:1 label:nil];
+    RNMetal4ArgumentTable *table = [[RNMetal4ArgumentTable alloc] initWithDevice:device bufferCount:2 textureCount:1
+        samplerCount:1 maxAttributeStride:0 label:nil];
     RedNaviMTLBuffer *input = [RedNaviMTLBuffer new], *output = [RedNaviMTLBuffer new];
     input->dev = output->dev = device;
     input->len = output->len = 512;
@@ -313,6 +314,97 @@ static void test_metal4_indirect_draws(void) {
     [encoder endEncoding];
     [commands endCommandBuffer];
     puts("Metal 4 indirect draw offsets and bounded index records: PASS");
+}
+
+// The host test can construct this descriptor on macOS 15.
+@interface RNHostMetal4PassDescriptor : NSObject
+@property (nonatomic, readonly) MTLRenderPassDescriptor *pass;
+@property (nonatomic) MTLVisibilityResultType visibilityResultType;
+- (BOOL)supportColorAttachmentMapping;
+@end
+
+@implementation RNHostMetal4PassDescriptor
+- (instancetype)init {
+    if ((self = [super init])) _pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    return self;
+}
+- (BOOL)supportColorAttachmentMapping { return NO; }
+- (id)forwardingTargetForSelector:(SEL)selector { return [_pass respondsToSelector:selector] ? _pass : nil; }
+@end
+
+static void test_metal4_vertex_strides_and_visibility(void) {
+    id<MTLDevice> device = (id)[NSObject new];
+    RNMetal4Allocator *allocator = [[RNMetal4Allocator alloc] initWithDevice:device label:nil];
+    RNMetal4CommandBuffer *commands = [[RNMetal4CommandBuffer alloc] initWithDevice:device];
+    RedNaviMTLBuffer *vertices = [RedNaviMTLBuffer new], *results = [RedNaviMTLBuffer new];
+    vertices->dev = results->dev = device;
+    vertices->len = 128;
+    results->len = 32;
+    rn_mtl4_publish_address(vertices, 0x3000);
+    RNMetal4ArgumentTable *table = [[RNMetal4ArgumentTable alloc] initWithDevice:device bufferCount:3 textureCount:0
+        samplerCount:0 maxAttributeStride:64 label:nil];
+    RNMetal4ArgumentTable *fixed = [[RNMetal4ArgumentTable alloc] initWithDevice:device bufferCount:3 textureCount:0
+        samplerCount:0 maxAttributeStride:0 label:nil];
+    expect_metal4_rejection(^{ [fixed setAddress:0x3000 attributeStride:16 atIndex:1]; });
+    expect_metal4_rejection(^{ [table setAddress:0x3000 attributeStride:65 atIndex:1]; });
+    expect_metal4_rejection(^{ [table setAddress:0x3000 attributeStride:16 atIndex:3]; });
+
+    [commands beginCommandBufferWithAllocator:allocator];
+    RNHostMetal4PassDescriptor *descriptor = [RNHostMetal4PassDescriptor new];
+    descriptor.pass.renderTargetWidth = descriptor.pass.renderTargetHeight = 16;
+    descriptor.pass.visibilityResultBuffer = (id)results;
+    descriptor.visibilityResultType = MTLVisibilityResultTypeAccumulate;
+    assert(![commands renderCommandEncoderWithDescriptor:(id)descriptor]);
+    descriptor.visibilityResultType = MTLVisibilityResultTypeReset;
+    results->dev = (id)[NSObject new];
+    assert(![commands renderCommandEncoderWithDescriptor:(id)descriptor]);
+    results->dev = device;
+    id<MTL4RenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:(id)descriptor];
+    assert(encoder);
+    expect_metal4_rejection(^{ [encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:4]; });
+    expect_metal4_rejection(^{ [encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:32]; });
+    expect_metal4_rejection(^{ [encoder setVisibilityResultMode:(MTLVisibilityResultMode)3 offset:0]; });
+    RedNaviMTLRenderPipelineState *pipeline = [RedNaviMTLRenderPipelineState new];
+    pipeline->dev = device;
+    pipeline->nvlayout = 2;
+    pipeline->vlayout[0] = (rn_vk_vlayout){.binding = 1};
+    pipeline->vlayout[1] = (rn_vk_vlayout){.binding = 2, .stride = 8};
+    pipeline->dynamicVstride = YES;
+    pipeline->dynamicVstrideMask = 1u << 1;
+    pipeline->minDynamicVstride[1] = 12;
+    [encoder setRenderPipelineState:(id)pipeline];
+    [encoder setArgumentTable:table atStages:MTLRenderStageVertex | MTLRenderStageFragment];
+    [table setAddress:0x3000 attributeStride:48 atIndex:2];
+    [table setAddress:0x3004 atIndex:1];
+    expect_metal4_rejection(^{ [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; });
+    [table setAddress:0x3004 attributeStride:8 atIndex:1];
+    expect_metal4_rejection(^{ [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; });
+    [table setAddress:0x3004 attributeStride:16 atIndex:1];
+    [encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:24];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [table setAddress:0x3008 attributeStride:0 atIndex:1];
+    [encoder setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:0];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [table setAddress:0x300c atIndex:1];
+    expect_metal4_rejection(^{ [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; });
+    [table setAddress:0x300c attributeStride:32 atIndex:1];
+    [encoder setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [encoder endEncoding];
+    [commands endCommandBuffer];
+
+    NSArray *records = commands->recording->commands->records;
+    assert(records.count == 1 && [records[0] isKindOfClass:[RNRenderPass class]]);
+    RNRenderPass *pass = records[0];
+    assert(pass->visibilityBuffer == results && pass->drawCount == 3);
+    RNDraw *draws = pass->draws;
+    assert(draws[0].vstrideMask == (1u << 1) && draws[0].vstrides[1] == 16 && draws[0].offs[0][1] == 4);
+    assert(draws[1].vstrideMask == (1u << 1) && draws[1].vstrides[1] == 0 && draws[1].offs[0][1] == 8);
+    assert(draws[2].vstrideMask == (1u << 1) && draws[2].vstrides[1] == 32 && draws[2].offs[0][1] == 12);
+    assert(draws[0].visibilityMode == 2 && draws[0].visibilityOffset == 24);
+    assert(draws[1].visibilityMode == 1 && draws[1].visibilityOffset == 0);
+    assert(draws[2].visibilityMode == 0);
+    puts("Metal 4 dynamic vertex strides and visibility records: PASS");
 }
 #endif
 
@@ -4301,6 +4393,7 @@ int main(int argc, char **argv, char **envp) {
         test_metal4_pass_pipeline_formats();
         test_metal4_texture_blits();
         test_metal4_indirect_draws();
+        test_metal4_vertex_strides_and_visibility();
 #endif
         test_reservation();
         test_texture_idle_and_surface_reads();

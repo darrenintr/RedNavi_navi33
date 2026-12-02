@@ -2631,6 +2631,7 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
     rn_vk_vlayout vlayout[RN_VK_MAX_VERTEX_BINDINGS];
     BOOL alphaToCoverage, alphaToOne, rasterizerDiscard;
     BOOL dynamicVstride, attachmentless;
+    uint32_t dynamicVstrideMask, minDynamicVstride[RN_MTL_MAX_BUFFERS];
     uint32_t vsRequiredSubgroupSize, fsRequiredSubgroupSize;
     _Atomic(rn_vk_render *) byKey[5 * 6];           // by primitive type, cull mode and winding
     NSMutableDictionary<NSData *, NSValue *> *depthVariants;
@@ -10308,6 +10309,13 @@ static id rn_render_pso_from_descriptor(id<MTLDevice> dev, MTLRenderPipelineDesc
             if (dynStride) {
                 if (!rn_vk_supports_dynamic_vstride(vk)) { why = @"dynamic vertex attribute stride is not supported"; break; }
                 p->dynamicVstride = YES;
+                p->dynamicVstrideMask |= 1u << i;
+                for (unsigned k = 0; !constant && k < p->nvattr; k++) {
+                    const rn_vk_vattr *a = &p->vattr[k];
+                    if (a->binding != i) continue;
+                    const uint64_t extent = (uint64_t)a->offset + rn_vk_vertex_format_size(a->format);
+                    p->minDynamicVstride[i] = (uint32_t)MAX(MIN(extent, UINT32_MAX), p->minDynamicVstride[i]);
+                }
             } else if (l.stride > UINT32_MAX) {
                 why = @"a vertex buffer layout stride is larger than 32 bits"; break;
             }
