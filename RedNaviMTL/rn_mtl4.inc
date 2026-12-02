@@ -457,8 +457,10 @@ static BOOL rn_mtl4_texture_on_device(id<MTLTexture> _Nullable texture, id<MTLDe
                     @"Threadgroup memory index or length is invalid");
     [_compute setThreadgroupMemoryLength:length atIndex:index];
 }
-- (void)applyDispatchBindings {
+- (void)applyDispatchBindingsForThreadgroup:(MTLSize)group {
     rn_mtl4_require(_owner && _compute && _pipeline, @"Dispatch needs an open encoder and a compute pipeline");
+    rn_mtl4_require(rn_matches_required_threadgroup(_pipeline->requiredThreads_, group),
+                    @"The threadgroup shape does not match the pipeline's requiredThreadsPerThreadgroup");
     RNMetal4BindingSnapshot snapshot = {0};
     // Weak table entries leave lifetime with the caller until encoding retains the resources.
     rn_mtl4_snapshot_bindings(_arguments, &snapshot);
@@ -469,17 +471,17 @@ static BOOL rn_mtl4_texture_on_device(id<MTLTexture> _Nullable texture, id<MTLDe
     for (NSUInteger i = 0; i < RN_MTL_MAX_SAMPLERS; i++) [_compute setSamplerState:(id)snapshot.samplers[i] atIndex:i];
 }
 - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)group {
-    [self applyDispatchBindings];
+    [self applyDispatchBindingsForThreadgroup:group];
     [_compute dispatchThreads:threads threadsPerThreadgroup:group];
     _stages |= MTLStageDispatch;
 }
 - (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)group {
-    [self applyDispatchBindings];
+    [self applyDispatchBindingsForThreadgroup:group];
     [_compute dispatchThreadgroups:groups threadsPerThreadgroup:group];
     _stages |= MTLStageDispatch;
 }
 - (void)dispatchThreadgroupsWithIndirectBuffer:(MTLGPUAddress)address threadsPerThreadgroup:(MTLSize)group {
-    [self applyDispatchBindings];
+    [self applyDispatchBindingsForThreadgroup:group];
     NSUInteger offset = 0;
     RedNaviMTLBuffer *buffer = rn_mtl4_resolve_address(_owner.device, address, &offset);
     rn_mtl4_require(buffer && !(address % 4) && sizeof(MTLDispatchThreadgroupsIndirectArguments) <= buffer->len - offset,

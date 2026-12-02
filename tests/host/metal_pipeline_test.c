@@ -1868,6 +1868,10 @@ static void test_compute_limits(void) {
     r.local[0] = 1; r.local[1] = 1; r.local[2] = 65;
     assert(dispatch_regions_locked(&vk, &c, NULL, NULL, &r, 1) == 5);
     rn_vk_compute flatC = {.spec = 1, .flat_spec_id = 0};
+    assert(rn_vk_compute_local_size_fits(&vk, &c, okShape));
+    assert(!rn_vk_compute_local_size_fits(&vk, &c, deep));
+    assert(rn_vk_compute_local_size_fits(&vk, &flatC, deep));
+    assert(!rn_vk_compute_local_size_fits(&vk, &flatC, wrapAxes));
     memcpy(r.local, wrapAxes, 12); r.groups[0] = 1;
     assert(dispatch_regions_locked(&vk, &flatC, NULL, NULL, &r, 1) == 5);
     // a dynamic dispatch checks the whole threadgroup shape and the group counts near UINT32_MAX without executing anything

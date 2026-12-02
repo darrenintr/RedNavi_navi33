@@ -2923,6 +2923,9 @@ static int compute_local_fits(const rn_vk *vk, const uint32_t l[3], int flat) {
     if (flat) return product <= vk->maxComputeLocalSize[0];
     return l[0] <= vk->maxComputeLocalSize[0] && l[1] <= vk->maxComputeLocalSize[1] && l[2] <= vk->maxComputeLocalSize[2];
 }
+int rn_vk_compute_local_size_fits(const rn_vk *vk, const rn_vk_compute *c, const uint32_t local[3]) {
+    return c && local && compute_local_fits(vk, local, c->flat_spec_id >= 0);
+}
 // Direct group counts must be within the device's per-axis maximum.
 static int compute_groups_fit(const rn_vk *vk, const uint32_t g[3]) {
     return g[0] <= vk->maxComputeGroupCount[0] && g[1] <= vk->maxComputeGroupCount[1] && g[2] <= vk->maxComputeGroupCount[2];
@@ -5594,7 +5597,7 @@ static int ensure_buffer_zeroed(rn_vk *vk, VkCommandBuffer cb, rn_vk_buffer *b) 
 static int validate_compute_regions(rn_vk *vk, const rn_vk_compute *c, const region *regs, unsigned nregs) {
     if (nregs > 8) return 5;
     for (unsigned i = 0; i < nregs; i++) {                       // nothing is recorded for a dispatch the device cannot run
-        if (c->spec && !compute_local_fits(vk, regs[i].local, c->flat_spec_id >= 0)) {
+        if (c->spec && !rn_vk_compute_local_size_fits(vk, c, regs[i].local)) {
             vk_err(vk, "threadgroup %ux%ux%u does not fit the device (at most %u invocations, %ux%ux%u)", regs[i].local[0], regs[i].local[1], regs[i].local[2],
                 vk->maxComputeInvocations, vk->maxComputeLocalSize[0], vk->maxComputeLocalSize[1], vk->maxComputeLocalSize[2]);
             return 5;
@@ -5740,7 +5743,7 @@ static int compute_thread_regions(rn_vk *vk, const rn_vk_compute *c, const uint3
     region regs[8], unsigned *count) {
     if (!c->dyn || !threads[0] || !threads[1] || !threads[2] || !tpt[0] || !tpt[1] || !tpt[2]) return 6;
     // the whole threadgroup shape is checked, even when the tail strips are smaller; the native 32-byte ABI packs each axis of it in 10 bits
-    if (!compute_local_fits(vk, tpt, c->flat_spec_id >= 0) || ((c->push == 32 || c->hasMipViews) && (tpt[0] > 1024 || tpt[1] > 1024 || tpt[2] > 1024))) {
+    if (!rn_vk_compute_local_size_fits(vk, c, tpt) || ((c->push == 32 || c->hasMipViews) && (tpt[0] > 1024 || tpt[1] > 1024 || tpt[2] > 1024))) {
         vk_err(vk, "threadgroup %ux%ux%u does not fit the device or the dispatch encoding", tpt[0], tpt[1], tpt[2]);
         return 5;
     }
@@ -7123,7 +7126,7 @@ int rn_vk_render_batch_dispatch_indirect(rn_vk_render_batch *batch, rn_vk_comput
     const int native = c->dyn && (c->push == 32 || c->hasMipViews);
     const uint32_t regionBytes = c->dyn && c->push ? (native ? 32 : 48) : 0;
     if (!(local[0] && local[1] && local[2]) ||
-        (c->spec && !compute_local_fits(vk, local, c->flat_spec_id >= 0)) ||
+        (c->spec && !rn_vk_compute_local_size_fits(vk, c, local)) ||
         (native && (local[0] > 1024 || local[1] > 1024 || local[2] > 1024))) return 5;
     // A private allocation with its initial clear still pending has no
     // producer. An empty dispatch should not clear the entire allocation.

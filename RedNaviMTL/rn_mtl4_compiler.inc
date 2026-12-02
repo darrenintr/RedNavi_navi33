@@ -3,6 +3,11 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+static RedNaviMTLComputePipelineState * _Nullable rn_pso_from_function_opts(id<MTLDevice> _Nullable dev, id _Nullable fobj,
+        NSString * _Nullable label, NSUInteger maxTotalThreads, MTLSize required, BOOL embeddedReflection,
+        MTLComputePipelineReflection * _Nullable __autoreleasing * _Nullable reflection,
+        NSError * _Nullable __autoreleasing * _Nullable error);
+
 static void rn_mtl4_library_error(NSError * _Nullable * _Nullable error, NSString *message) {
     if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported
                                        userInfo:@{NSLocalizedDescriptionKey: message}];
@@ -119,22 +124,23 @@ static id<MTLFunction> _Nullable rn_mtl4_library_function(id<MTLDevice> device,
 - (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
                       dynamicLinkingDescriptor:(nullable MTL4PipelineStageDynamicLinkingDescriptor *)dynamicLinking
                            compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options error:(NSError **)error {
-    const MTLSize required = descriptor.requiredThreadsPerThreadgroup;
+    if (error) *error = nil;
+    const MTL4ShaderReflection reflection = descriptor.options.shaderReflection;
     if (descriptor.supportBinaryLinking || rn_mtl4_has_static_links(descriptor.staticLinkingDescriptor) ||
         dynamicLinking.binaryLinkedFunctions.count || dynamicLinking.preloadedLibraries.count || dynamicLinking.maxCallStackDepth ||
-        options.lookupArchives.count || descriptor.supportIndirectCommandBuffers || required.width || required.height || required.depth ||
-        descriptor.options.shaderReflection || descriptor.options.shaderValidation == MTLShaderValidationEnabled) {
+        options.lookupArchives.count || descriptor.supportIndirectCommandBuffers ||
+        (reflection & ~MTL4ShaderReflectionBindingInfo) || descriptor.options.shaderValidation == MTLShaderValidationEnabled) {
         rn_mtl4_library_error(error, @"The compute pipeline descriptor requests features unavailable in RedNavi Metal 4");
         return nil;
     }
     id<MTLFunction> function = rn_mtl4_library_function(_device, descriptor.computeFunctionDescriptor, error);
     if (!function) return nil;
-    MTLComputePipelineDescriptor *legacy = [MTLComputePipelineDescriptor new];
-    legacy.computeFunction = function;
-    legacy.label = descriptor.label;
-    legacy.maxTotalThreadsPerThreadgroup = descriptor.maxTotalThreadsPerThreadgroup;
-    legacy.threadGroupSizeIsMultipleOfThreadExecutionWidth = descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth;
-    return [_device newComputePipelineStateWithDescriptor:legacy options:MTLPipelineOptionNone reflection:NULL error:error];
+    NSError *buildError = nil;
+    RedNaviMTLComputePipelineState *state = rn_pso_from_function_opts(_device, function, descriptor.label,
+        descriptor.maxTotalThreadsPerThreadgroup, descriptor.requiredThreadsPerThreadgroup,
+        reflection == MTL4ShaderReflectionBindingInfo, NULL, &buildError);
+    if (error) *error = buildError;
+    return state && state->c ? (id<MTLComputePipelineState>)state : nil;
 }
 - (id<MTL4CompilerTask>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
            compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options
@@ -168,11 +174,13 @@ static id<MTLFunction> _Nullable rn_mtl4_library_function(id<MTLDevice> device,
 - (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)baseDescriptor
                       dynamicLinkingDescriptor:(nullable MTL4RenderPipelineDynamicLinkingDescriptor *)dynamicLinking
                            compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options error:(NSError **)error {
+    if (error) *error = nil;
     if (![baseDescriptor isKindOfClass:[MTL4RenderPipelineDescriptor class]]) {
         rn_mtl4_library_error(error, @"The pipeline needs a vertex and fragment render descriptor");
         return nil;
     }
     MTL4RenderPipelineDescriptor *descriptor = (MTL4RenderPipelineDescriptor *)baseDescriptor;
+    const MTL4ShaderReflection reflection = descriptor.options.shaderReflection;
     if (descriptor.supportVertexBinaryLinking || descriptor.supportFragmentBinaryLinking ||
         rn_mtl4_has_static_links(descriptor.vertexStaticLinkingDescriptor) ||
         rn_mtl4_has_static_links(descriptor.fragmentStaticLinkingDescriptor) ||
@@ -180,7 +188,7 @@ static id<MTLFunction> _Nullable rn_mtl4_library_function(id<MTLDevice> device,
         descriptor.maxVertexAmplificationCount > 1 ||
         (descriptor.colorAttachmentMappingState != MTL4LogicalToPhysicalColorAttachmentMappingStateIdentity &&
          descriptor.colorAttachmentMappingState != MTL4LogicalToPhysicalColorAttachmentMappingStateInherited) ||
-        descriptor.options.shaderReflection || descriptor.options.shaderValidation == MTLShaderValidationEnabled) {
+        (reflection & ~MTL4ShaderReflectionBindingInfo) || descriptor.options.shaderValidation == MTLShaderValidationEnabled) {
         rn_mtl4_library_error(error, @"The render pipeline descriptor requests features unavailable in RedNavi Metal 4");
         return nil;
     }
@@ -212,8 +220,17 @@ static id<MTLFunction> _Nullable rn_mtl4_library_function(id<MTLDevice> device,
         target.alphaBlendOperation = source.alphaBlendOperation;
         target.writeMask = source.writeMask;
     }
-    id<MTLRenderPipelineState> state = [_device newRenderPipelineStateWithDescriptor:legacy error:error];
+    NSError *buildError = nil;
+    MTLRenderPipelineReflection *bindings = nil;
+    id<MTLRenderPipelineState> state = reflection == MTL4ShaderReflectionBindingInfo ?
+        [_device newRenderPipelineStateWithDescriptor:legacy options:MTLPipelineOptionBindingInfo reflection:&bindings error:&buildError] :
+        [_device newRenderPipelineStateWithDescriptor:legacy error:&buildError];
+    if (buildError) {
+        if (error) *error = buildError;
+        return nil;
+    }
     return state ? [[RNMetal4RenderPipeline alloc] initWithTemplate:legacy state:state
+        reflection:bindings
         inheritsColorMapping:descriptor.colorAttachmentMappingState == MTL4LogicalToPhysicalColorAttachmentMappingStateInherited] : nil;
 }
 - (id<MTL4CompilerTask>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor

@@ -1958,6 +1958,8 @@ typedef struct {
     NSString *label_;
     NSUInteger maxTotalThreads_;
     NSUInteger staticTgBytes_;
+    MTLSize requiredThreads_;
+    MTLComputePipelineReflection *embeddedReflection_;
     NSArray<RedNaviMTLBinding *> *reflBindings;
     BOOL hasReflBindings;
     uint64_t psoCacheTick;
@@ -1980,8 +1982,27 @@ typedef struct {
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return maxTotalThreads_ ? maxTotalThreads_ : 1024; }
 - (NSUInteger)threadExecutionWidth { return 32; }
 - (NSUInteger)staticThreadgroupMemoryLength { return staticTgBytes_; }
+- (MTLSize)requiredThreadsPerThreadgroup { return requiredThreads_; }
+- (MTLComputePipelineReflection *)reflection { return embeddedReflection_; }
 - (BOOL)supportsIndirectCommandBuffers { return NO; }
 @end
+
+static BOOL rn_has_required_threadgroup(MTLSize size) {
+    return size.width || size.height || size.depth;
+}
+
+static BOOL rn_matches_required_threadgroup(MTLSize required, MTLSize actual) {
+    return !rn_has_required_threadgroup(required) ||
+        (required.width == actual.width && required.height == actual.height && required.depth == actual.depth);
+}
+
+static BOOL rn_threadgroup_fits(MTLSize size, NSUInteger maxThreads) {
+    NSUInteger total;
+    return size.width && size.height && size.depth && size.width <= UINT32_MAX &&
+        size.height <= UINT32_MAX && size.depth <= UINT32_MAX &&
+        !__builtin_mul_overflow(size.width, size.height, &total) &&
+        !__builtin_mul_overflow(total, size.depth, &total) && total <= maxThreads;
+}
 
 static const RNComputeTGVariant *rn_compute_variant_for(RedNaviMTLComputePipelineState *p, rn_vk *vk,
     const rn_air_tg *tgs, unsigned ntgs, NSString **outWhy);
@@ -3707,11 +3728,13 @@ static RNFenceOp *rn_fence_op(id<MTLDevice> device, id<MTLFence> fence, BOOL wai
 }
 // A threadgroup shape is valid when no axis is zero, the product does not wrap and fits the pipeline's maximum, and every axis fits the 32-bit encoding Vulkan gets.
 - (BOOL)localIsValid:(MTLSize)tpt {
-    NSUInteger total = 0;
     const NSUInteger cap = pso ? [(id<MTLComputePipelineState>)pso maxTotalThreadsPerThreadgroup] : 0;
-    if (!pso || !tpt.width || !tpt.height || !tpt.depth || tpt.width > UINT32_MAX || tpt.height > UINT32_MAX || tpt.depth > UINT32_MAX ||
-        __builtin_mul_overflow(tpt.width, tpt.height, &total) || __builtin_mul_overflow(total, tpt.depth, &total) || total > cap) {
+    if (!rn_threadgroup_fits(tpt, cap)) {
         [cb fail:[NSString stringWithFormat:@"invalid threadgroup size %lux%lux%lu (the pipeline allows at most %lu threads)", (unsigned long)tpt.width, (unsigned long)tpt.height, (unsigned long)tpt.depth, (unsigned long)cap]];
+        return NO;
+    }
+    if (!rn_matches_required_threadgroup(pso->requiredThreads_, tpt)) {
+        [cb fail:@"The threadgroup shape does not match the pipeline's requiredThreadsPerThreadgroup"];
         return NO;
     }
     return YES;
@@ -9728,17 +9751,24 @@ static void rn_append_function_key(NSMutableData *buf, RedNaviMTLFunction *fn) {
     }
 }
 
-static NSData *rn_compute_pso_cache_key(id<MTLDevice> dev, rn_vk *vk, RedNaviMTLFunction *fn, NSString *label, NSUInteger maxTotalThreads) {
+static NSData *rn_compute_pso_cache_key(id<MTLDevice> dev, rn_vk *vk, RedNaviMTLFunction *fn, NSString *label,
+                                        NSUInteger maxTotalThreads, MTLSize required, BOOL embeddedReflection) {
     NSMutableData *buf = [NSMutableData dataWithCapacity:256];
     struct {
         uintptr_t dev;
         uintptr_t vk;
         uint64_t maxThreads;
+        uint64_t requiredThreads[3];
+        uint32_t embeddedReflection;
     } hdr;
     memset(&hdr, 0, sizeof(hdr));
     hdr.dev = (uintptr_t)(__bridge void *)dev;
     hdr.vk = (uintptr_t)vk;
     hdr.maxThreads = (uint64_t)maxTotalThreads;
+    hdr.requiredThreads[0] = required.width;
+    hdr.requiredThreads[1] = required.height;
+    hdr.requiredThreads[2] = required.depth;
+    hdr.embeddedReflection = embeddedReflection;
     [buf appendBytes:&hdr length:sizeof(hdr)];
     rn_append_string_key(buf, label);
     rn_append_function_key(buf, fn);
@@ -9781,8 +9811,10 @@ static NSError *rn_unresolved_function_error(NSString *stage) {
 }
 
 // A compute pipeline state from a function of a library: the function's bitcode goes to the translator (rn_air.h), the SPIR-V to RADV.
-static id rn_pso_from_function_opts(id<MTLDevice> dev, id fobj, NSString *label, NSUInteger maxTotalThreads,
-                                     MTLComputePipelineReflection * __autoreleasing *reflection, NSError **error) {
+static RedNaviMTLComputePipelineState * _Nullable rn_pso_from_function_opts(id<MTLDevice> _Nullable dev, id _Nullable fobj, NSString * _Nullable label,
+        NSUInteger maxTotalThreads, MTLSize required, BOOL embeddedReflection,
+        MTLComputePipelineReflection * _Nullable __autoreleasing * _Nullable reflection,
+        NSError * _Nullable __autoreleasing * _Nullable error) {
     if (error) *error = nil;
     if (reflection) *reflection = nil;
     RedNaviMTLFunction *f = rn_ensure_function(dev, fobj);
@@ -9803,11 +9835,19 @@ static id rn_pso_from_function_opts(id<MTLDevice> dev, id fobj, NSString *label,
         return nil;
     }
     const NSUInteger clampedMaxThreads = (maxTotalThreads > 0 && maxTotalThreads <= deviceLimit) ? maxTotalThreads : 0;
+    const NSUInteger maxThreads = clampedMaxThreads ?: deviceLimit;
+    const BOOL hasRequiredGroup = rn_has_required_threadgroup(required);
+    if (!why && hasRequiredGroup && !rn_threadgroup_fits(required, maxThreads)) {
+        if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorInternal
+            userInfo:@{NSLocalizedDescriptionKey: @"requiredThreadsPerThreadgroup exceeds the pipeline's limits or has an empty dimension"}];
+        return nil;
+    }
+    const BOOL collectReflection = embeddedReflection || reflection != NULL;
     NSData *cacheKey = nil;
     if (!why && rn_pso_cache_enabled()) {
         const uint64_t start = rn_profile_start();
-        cacheKey = rn_compute_pso_cache_key(dev, vk, f, label, clampedMaxThreads);
-        RedNaviMTLComputePipelineState *hit = rn_compute_pso_cache_lookup(cacheKey, reflection != NULL);
+        cacheKey = rn_compute_pso_cache_key(dev, vk, f, label, clampedMaxThreads, required, embeddedReflection);
+        RedNaviMTLComputePipelineState *hit = rn_compute_pso_cache_lookup(cacheKey, collectReflection);
         if (hit) {
             if (reflection) {
                 RedNaviMTLComputePipelineReflection *r = [RedNaviMTLComputePipelineReflection new];
@@ -9823,34 +9863,48 @@ static id rn_pso_from_function_opts(id<MTLDevice> dev, id fobj, NSString *label,
         uint32_t tgMask = 0;
         NSArray<RedNaviMTLBinding *> *reflBindings = nil;
         uint32_t facts[2] = {0, 0};
-        rn_vk_compute *c = rn_build_compute_kernel(vk, f, NULL, 0, metalIndex, kind, count, &n, &tgMask, localSize, facts, reflection ? &reflBindings : NULL, &why);
+        rn_vk_compute *c = rn_build_compute_kernel(vk, f, NULL, 0, metalIndex, kind, count, &n, &tgMask, localSize, facts,
+            collectReflection ? &reflBindings : NULL, &why);
         if (c) {
+            // The translator can further limit the number of threads for this function.
+            const NSUInteger pipelineLimit = facts[1] && facts[1] < maxThreads ? facts[1] : maxThreads;
+            if (hasRequiredGroup) {
+                const uint32_t local[] = {(uint32_t)required.width, (uint32_t)required.height, (uint32_t)required.depth};
+                if (!rn_threadgroup_fits(required, pipelineLimit) || !rn_vk_compute_local_size_fits(vk, c, local)) {
+                    rn_vk_compute_destroy(vk, c);
+                    if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorInternal
+                        userInfo:@{NSLocalizedDescriptionKey: @"requiredThreadsPerThreadgroup exceeds the translated kernel's limits"}];
+                    return nil;
+                }
+            }
             RedNaviMTLComputePipelineState *p = [RedNaviMTLComputePipelineState new];
             p->c = c; p->nbind = n; p->push = 0; p->pushIndex = 0xffffffffu; p->spec = YES; p->dyn = YES; p->dev = dev;
             p->tgMask = tgMask; p->fn = tgMask ? f : nil;
             p->kernelName = f->name;
             if (label) p->label_ = [label copy];
-            // The least of the descriptor's request, the function's own cap ([[max_total_threads_per_threadgroup(n)]] or a required work-group size) and the device limit.
-            p->maxTotalThreads_ = clampedMaxThreads ?: deviceLimit;
-            if (facts[1] && facts[1] < p->maxTotalThreads_) p->maxTotalThreads_ = facts[1];
+            p->maxTotalThreads_ = pipelineLimit;
+            p->requiredThreads_ = required;
             p->staticTgBytes_ = facts[0];
             memcpy(p->metalIndex, metalIndex, n * sizeof(*metalIndex));
             memcpy(p->kind, kind, n * sizeof(*kind));
             memcpy(p->count, count, n * sizeof(*count));
             memcpy(p->localSize, localSize, sizeof(localSize));
-            if (reflection) {
+            if (collectReflection) {
                 p->reflBindings = reflBindings ?: @[];
                 p->hasReflBindings = YES;
                 RedNaviMTLComputePipelineReflection *r = [RedNaviMTLComputePipelineReflection new];
                 r->bindings_ = p->reflBindings;
-                *reflection = r;
+                if (reflection) *reflection = r;
+                if (embeddedReflection) p->embeddedReflection_ = r;
             }
             if (cacheKey) rn_compute_pso_cache_store(cacheKey, p);
             return p;
         }
     }
+    why = why ?: @"Compute pipeline compilation failed";
     rn_log("compute pipeline for %s failed: %s", [f isKindOfClass:[RedNaviMTLFunction class]] ? f->name.UTF8String : "?", why.UTF8String);
-    if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorInternal userInfo:@{NSLocalizedDescriptionKey: why}];
+    if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorInternal
+        userInfo:@{NSLocalizedDescriptionKey: why}];
     // A nil pipeline state is an error the client asserts on (MPS does), so an empty one is given: it runs no work and the client goes on.
     RedNaviMTLComputePipelineState *p = [RedNaviMTLComputePipelineState new];
     p->c = NULL; p->nbind = 0; p->push = 0; p->pushIndex = 0xffffffffu; p->spec = NO; p->dyn = NO; p->dev = dev;
@@ -9860,7 +9914,7 @@ static id rn_pso_from_function_opts(id<MTLDevice> dev, id fobj, NSString *label,
 }
 
 static id rn_pso_from_function(id<MTLDevice> dev, id fobj, MTLComputePipelineReflection * __autoreleasing *reflection, NSError **error) {
-    return rn_pso_from_function_opts(dev, fobj, nil, 0, reflection, error);
+    return rn_pso_from_function_opts(dev, fobj, nil, 0, (MTLSize){0}, NO, reflection, error);
 }
 
 static BOOL rn_has_link_requests(MTLLinkedFunctions *functions) {
@@ -9878,8 +9932,14 @@ static id rn_pso_from_compute_descriptor(id<MTLDevice> dev, MTLComputePipelineDe
         if (error) *error = rn_pipeline_link_error();
         return nil;
     }
-    return rn_pso_from_function_opts(dev, desc ? desc.computeFunction : nil, desc ? desc.label : nil,
-        desc ? desc.maxTotalThreadsPerThreadgroup : 0, reflection, error);
+    MTLSize required = {0};
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    if (desc) {
+        if (@available(macOS 26.0, *)) required = desc.requiredThreadsPerThreadgroup;
+    }
+#endif
+    return rn_pso_from_function_opts(dev, desc.computeFunction, desc.label, desc.maxTotalThreadsPerThreadgroup,
+        required, NO, reflection, error);
 }
 
 // A render pipeline state from a descriptor: both functions go to the translator (vertex module in set 0, fragment module in set 1) and the Vulkan pipeline for triangles is built.

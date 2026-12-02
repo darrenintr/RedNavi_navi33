@@ -160,6 +160,8 @@ int rn_vk_supports_sampler_reduction_mode(const rn_vk *vk);
 int rn_vk_supports_depth_stencil_resolve(const rn_vk *vk);
 // The most invocations of one compute threadgroup this device runs, at most 1024 (0 for no device); dispatches are checked against the stored limits.
 uint32_t rn_vk_max_compute_threads(const rn_vk *vk);
+// Validate the local shape in the translated shader's Vulkan workgroup layout.
+int rn_vk_compute_local_size_fits(const rn_vk *vk, const rn_vk_compute *c, const uint32_t local[3]);
 int rn_vk_supports_independent_resolve_none(const rn_vk *vk);   // one plane of a combined format may resolve while the other is left alone
 int rn_vk_supports_dynamic_vstride(const rn_vk *vk);
 uint32_t rn_vk_max_vertex_stride(const rn_vk *vk);

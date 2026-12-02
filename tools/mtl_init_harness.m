@@ -1869,10 +1869,21 @@ static int metal4ComputeTest(id<MTLDevice> device) {
     function.name = @"transform";
     MTL4ComputePipelineDescriptor *descriptor = [MTL4ComputePipelineDescriptor new];
     descriptor.computeFunctionDescriptor = function;
+    descriptor.requiredThreadsPerThreadgroup = MTLSizeMake(8, 1, 1);
+    descriptor.options = [MTL4PipelineOptions new];
+    descriptor.options.shaderReflection = MTL4ShaderReflectionBindingInfo;
     id<MTLComputePipelineState> pipeline = library ?
         [compiler newComputePipelineStateWithDescriptor:descriptor compilerTaskOptions:nil error:&error] : nil;
     if (!pipeline) {
         fprintf(stderr, "Metal 4 compute pipeline: %s\n", error.localizedDescription.UTF8String ?: "no compiler or library");
+        return 1;
+    }
+    const MTLSize required = pipeline.requiredThreadsPerThreadgroup;
+    unsigned buffers = 0;
+    for (id<MTLBinding> binding in pipeline.reflection.bindings)
+        if (binding.type == MTLBindingTypeBuffer && binding.index < 2) buffers |= 1u << binding.index;
+    if (required.width != 8 || required.height != 1 || required.depth != 1 || buffers != 3) {
+        fprintf(stderr, "Metal 4 compute pipeline did not report its threadgroup shape and buffer bindings\n");
         return 1;
     }
 
@@ -1904,10 +1915,10 @@ static int metal4ComputeTest(id<MTLDevice> device) {
     [encoder setArgumentTable:table];
     [table setAddress:input.gpuAddress + 256 atIndex:0];
     [table setAddress:output.gpuAddress + 256 atIndex:1];
-    [encoder dispatchThreads:MTLSizeMake(16, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 1, 1)];
+    [encoder dispatchThreads:MTLSizeMake(16, 1, 1) threadsPerThreadgroup:required];
     [encoder barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
     [table setAddress:output.gpuAddress + 512 atIndex:1];
-    [encoder dispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 1, 1)];
+    [encoder dispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:required];
     [encoder endEncoding];
     [commands endCommandBuffer];
     [queue commit:&commands count:1];
@@ -1954,11 +1965,23 @@ static int metal4RenderTest(id<MTLDevice> device, BOOL testDepthStencil, BOOL te
     MTL4RenderPipelineDescriptor *descriptor = [MTL4RenderPipelineDescriptor new];
     descriptor.vertexFunctionDescriptor = vertex;
     descriptor.fragmentFunctionDescriptor = fragment;
+    descriptor.options = [MTL4PipelineOptions new];
+    descriptor.options.shaderReflection = MTL4ShaderReflectionBindingInfo;
     descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
     id<MTLRenderPipelineState> pipeline = library ?
         [compiler newRenderPipelineStateWithDescriptor:descriptor compilerTaskOptions:nil error:&error] : nil;
     if (!pipeline) {
         fprintf(stderr, "Metal 4 render pipeline: %s\n", error.localizedDescription.UTF8String ?: "no compiler or library");
+        return 1;
+    }
+    BOOL hasTexture = NO, hasSampler = NO;
+    for (id<MTLBinding> binding in pipeline.reflection.fragmentBindings) {
+        if (binding.index != 0) continue;
+        hasTexture |= binding.type == MTLBindingTypeTexture;
+        hasSampler |= binding.type == MTLBindingTypeSampler;
+    }
+    if (!hasTexture || !hasSampler) {
+        fprintf(stderr, "Metal 4 render pipeline did not report its fragment texture and sampler bindings\n");
         return 1;
     }
 

@@ -47,8 +47,10 @@ static MTLRenderPassDescriptor * _Nullable rn_mtl4_render_pass(id<MTLDevice> dev
 // the render pass. Cache a legacy pipeline per compatible attachment pair.
 @interface RNMetal4RenderPipeline : NSObject <MTLRenderPipelineState>
 @property (readonly) BOOL inheritsColorAttachmentMapping;
+@property (readonly, nullable) MTLRenderPipelineReflection *reflection;
 - (instancetype)initWithTemplate:(MTLRenderPipelineDescriptor *)baseTemplate
-                           state:(id<MTLRenderPipelineState>)state inheritsColorMapping:(BOOL)inherits;
+                           state:(id<MTLRenderPipelineState>)state
+                      reflection:(nullable MTLRenderPipelineReflection *)reflection inheritsColorMapping:(BOOL)inherits;
 - (nullable id<MTLRenderPipelineState>)stateForDepthFormat:(MTLPixelFormat)depth
                                             stencilFormat:(MTLPixelFormat)stencil
                                                      error:(NSError * _Nullable * _Nullable)error;
@@ -60,10 +62,12 @@ static MTLRenderPassDescriptor * _Nullable rn_mtl4_render_pass(id<MTLDevice> dev
     NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *_variants;
 }
 - (instancetype)initWithTemplate:(MTLRenderPipelineDescriptor *)baseTemplate
-                           state:(id<MTLRenderPipelineState>)state inheritsColorMapping:(BOOL)inherits {
+                           state:(id<MTLRenderPipelineState>)state
+                      reflection:(nullable MTLRenderPipelineReflection *)reflection inheritsColorMapping:(BOOL)inherits {
     if ((self = [super init])) {
         _template = [baseTemplate copy];
         _base = state;
+        _reflection = reflection;
         _inheritsColorAttachmentMapping = inherits;
         _variants = [NSMutableDictionary new];
     }
@@ -82,7 +86,12 @@ static MTLRenderPassDescriptor * _Nullable rn_mtl4_render_pass(id<MTLDevice> dev
             MTLRenderPipelineDescriptor *descriptor = [_template copy];
             descriptor.depthAttachmentPixelFormat = depth;
             descriptor.stencilAttachmentPixelFormat = stencil;
-            state = [_base.device newRenderPipelineStateWithDescriptor:descriptor error:error];
+            NSError *buildError = nil;
+            state = [_base.device newRenderPipelineStateWithDescriptor:descriptor error:&buildError];
+            if (buildError) {
+                if (error) *error = buildError;
+                return nil;
+            }
             if (state) _variants[@(key)] = state;
         }
         return state;

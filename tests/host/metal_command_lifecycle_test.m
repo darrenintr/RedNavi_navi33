@@ -58,7 +58,10 @@ static void test_metal4_pass_pipeline_formats(void) {
     MTLRenderPipelineDescriptor *descriptor = [MTLRenderPipelineDescriptor new];
     descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
     id<MTLRenderPipelineState> base = [device newRenderPipelineStateWithDescriptor:descriptor error:NULL];
-    RNMetal4RenderPipeline *pipeline = [[RNMetal4RenderPipeline alloc] initWithTemplate:descriptor state:base inheritsColorMapping:NO];
+    RedNaviMTLRenderPipelineReflection *reflection = [RedNaviMTLRenderPipelineReflection new];
+    reflection->vertex_ = @[[RedNaviMTLBinding new]];
+    RNMetal4RenderPipeline *pipeline = [[RNMetal4RenderPipeline alloc] initWithTemplate:descriptor state:base
+        reflection:reflection inheritsColorMapping:NO];
     assert([pipeline stateForDepthFormat:MTLPixelFormatInvalid stencilFormat:MTLPixelFormatInvalid error:NULL] == base);
 
     id<MTLRenderPipelineState> depth = [pipeline stateForDepthFormat:MTLPixelFormatDepth32Float
@@ -75,6 +78,7 @@ static void test_metal4_pass_pipeline_formats(void) {
     assert(device->lastDescriptor.stencilAttachmentPixelFormat == combined);
     assert(device->lastDescriptor.colorAttachments[0].pixelFormat == MTLPixelFormatRGBA8Unorm);
     assert(descriptor.depthAttachmentPixelFormat == MTLPixelFormatInvalid);
+    assert(pipeline.reflection == reflection && pipeline.reflection.vertexBindings.count == 1);
 
     // The ordinary encoder accepts the same pipeline object and records the
     // attachment-specific legacy state rather than the Metal 4 wrapper.
@@ -247,6 +251,49 @@ static void test_metal4_compute_bindings(void) {
     puts("Metal 4 address ranges and dispatch binding snapshots: PASS");
 }
 
+static void test_metal4_required_threadgroup(void) {
+    id<MTLDevice> device = (id)[NSObject new];
+    RedNaviMTLComputePipelineState *pipeline = [RedNaviMTLComputePipelineState new];
+    pipeline->dev = device;
+    const MTLSize required = MTLSizeMake(4, 2, 1), wrong = MTLSizeMake(2, 4, 1);
+    const MTLSize one = MTLSizeMake(1, 1, 1);
+    assert([pipeline requiredThreadsPerThreadgroup].width == 0 && ![pipeline reflection]);
+    pipeline->requiredThreads_ = required;
+    assert([pipeline requiredThreadsPerThreadgroup].height == required.height);
+    assert(rn_threadgroup_fits(required, 8) && !rn_threadgroup_fits(required, 7));
+    assert(!rn_threadgroup_fits(MTLSizeMake(1, 0, 1), 1024));
+
+    RedNaviMTLFunction *function = [RedNaviMTLFunction new];
+    function->name = @"kernel";
+    NSData *plain = rn_compute_pso_cache_key(device, NULL, function, nil, 8, required, NO);
+    NSData *reflected = rn_compute_pso_cache_key(device, NULL, function, nil, 8, required, YES);
+    NSData *different = rn_compute_pso_cache_key(device, NULL, function, nil, 8, wrong, NO);
+    assert(![plain isEqual:reflected] && ![plain isEqual:different]);
+
+    RNMetal4Allocator *allocator = [[RNMetal4Allocator alloc] initWithDevice:device label:nil];
+    RNMetal4CommandBuffer *commands = [[RNMetal4CommandBuffer alloc] initWithDevice:device];
+    RedNaviMTLBuffer *indirect = [RedNaviMTLBuffer new];
+    indirect->dev = device;
+    indirect->len = sizeof(MTLDispatchThreadgroupsIndirectArguments);
+    assert(rn_mtl4_publish_address(indirect, 0x6000) == 0x6000);
+    [commands beginCommandBufferWithAllocator:allocator];
+    id<MTL4ComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+    [encoder setComputePipelineState:(id)pipeline];
+    expect_metal4_rejection(^{ [encoder dispatchThreads:one threadsPerThreadgroup:wrong]; });
+    expect_metal4_rejection(^{ [encoder dispatchThreadgroups:one threadsPerThreadgroup:wrong]; });
+    expect_metal4_rejection(^{ [encoder dispatchThreadgroupsWithIndirectBuffer:0x6000 threadsPerThreadgroup:wrong]; });
+    assert(encoder.stages == 0 && commands->recording->commands->records.count == 0);
+    [encoder dispatchThreads:MTLSizeMake(7, 2, 1) threadsPerThreadgroup:required];
+    [encoder dispatchThreadgroups:one threadsPerThreadgroup:required];
+    [encoder dispatchThreadgroupsWithIndirectBuffer:0x6000 threadsPerThreadgroup:required];
+    [encoder endEncoding];
+    [commands endCommandBuffer];
+    NSArray<RNDispatch *> *records = (id)commands->recording->commands->records;
+    assert(records.count == 3 && records[0]->threads.width == 7 && records[1]->threads.width == 4);
+    assert(records[2]->indirect == indirect && records[2]->tpt.height == required.height);
+    puts("Metal 4 required threadgroup shape and pipeline cache key: PASS");
+}
+
 static void test_metal4_texture_view_pool(void) {
     id<MTLDevice> device = (id)[NSObject new], otherDevice = (id)[NSObject new];
     RNMetal4ArgumentTable *table = [[RNMetal4ArgumentTable alloc] initWithDevice:device bufferCount:0 textureCount:3
@@ -413,7 +460,7 @@ static void test_metal4_color_attachment_mapping(void) {
     RedNaviMTLRenderPipelineState *base = [RedNaviMTLRenderPipelineState new];
     base->dev = device;
     RNMetal4RenderPipeline *inherited = [[RNMetal4RenderPipeline alloc]
-        initWithTemplate:[MTLRenderPipelineDescriptor new] state:(id)base inheritsColorMapping:YES];
+        initWithTemplate:[MTLRenderPipelineDescriptor new] state:(id)base reflection:nil inheritsColorMapping:YES];
     [encoder setRenderPipelineState:inherited];
     [encoder setColorAttachmentMap:(id)map];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -1671,7 +1718,7 @@ static void test_pso_cache_keys_and_lru(void) {
     rn_render_pso_cache_store(deadKey, dead);
     assert(rn_render_pso_cache_lookup(deadKey, NO) == nil);
 
-    NSData *ck1 = rn_compute_pso_cache_key(nil, (rn_vk *)(uintptr_t)0x1234, fs, @"CompPass", 256);
+    NSData *ck1 = rn_compute_pso_cache_key(nil, (rn_vk *)(uintptr_t)0x1234, fs, @"CompPass", 256, (MTLSize){0}, NO);
     RedNaviMTLComputePipelineState *cpEmpty = [RedNaviMTLComputePipelineState new];
     rn_compute_pso_cache_store(ck1, cpEmpty);
     assert(rn_compute_pso_cache_lookup(ck1, NO) == nil);
@@ -4612,6 +4659,7 @@ int main(int argc, char **argv, char **envp) {
 #if __has_include(<Metal/MTL4CommandQueue.h>)
         test_metal4_recording();
         test_metal4_compute_bindings();
+        test_metal4_required_threadgroup();
         test_metal4_texture_view_pool();
         test_metal4_pass_pipeline_formats();
         test_metal4_color_attachment_mapping();
