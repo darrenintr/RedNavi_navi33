@@ -580,8 +580,8 @@
       "resolution": {
         "commit": "87f38f8",
         "summary": "Enforced kernel display-role/admin authorization via rn_gpu_client::mayAccessScanout and mayUseAdminDiagnostic across RN_BO_SCANOUT, RN_UC_PRESENT, RN_UC_VRAM_PEEK, RN_UC_FB_OVERRIDE, and RN_UC_DIAG_CLEAR_FAULT (rejecting unknown diag flags), in addition to RN_UC_DCN_ACQUIRE, RN_UC_SHARED_SURFACE, RN_UC_QUEUE_RESET, RN_UC_SMU_DPM_SET, and RN_UC_DCN_LAB.",
-        "evidence": "E1 navi33_probe_admission_test and navi33_queue_hang_gate_test (10/10) pass; E4 dual-route live check on RedNaviProbe and RedNaviAccel2 (booted 6001188D-...) verified matching caps 0x5d/0x5f, kIOReturnNotPrivileged on unauthorized DCN acquire/reset/DPM set, lab-gated refusal on shared surface, and malformed-input rejection.",
-        "removal_gate_state": "Boot the newly built candidate kext (EA753ED1-...) without rednavi_uc_anyone=1 and verify standard-user vs administrator admission on both IOKit routes."
+        "evidence": "E4 live on booted candidate EA753ED1-54A0-3033-A5AC-F9756EA87559 (session 29409B33-...): all 10 privilege/isolation/malformed checks passed across RedNaviProbe/{ctrl,work} and RedNaviAccel2/{ctrl,work} (kIOReturnNotPrivileged on RN_UC_DCN_ACQUIRE, RN_BO_SCANOUT, RN_UC_PRESENT, RN_UC_VRAM_PEEK, RN_UC_FB_OVERRIDE, RN_UC_DIAG_CLEAR_FAULT, RN_UC_QUEUE_RESET, RN_UC_SMU_DPM_SET; kIOReturnBadArgument on unknown diag bit; kIOReturnUnsupported on lab-gated RN_UC_SHARED_SURFACE; read-only RN_UC_DIAG and WindowServer scanout unaffected).",
+        "removal_gate_state": "Verify standard-user vs administrator open admission on both IOKit routes in a boot without rednavi_uc_anyone=1 (tracked in docs/PREVIEW.md)."
       }
     },
     {
@@ -875,7 +875,7 @@
       "resolution": {
         "commit": "a70f057, 87f38f8",
         "summary": "Navi 33 VM pool quarantines page tables and taints HW VMIDs on unconfirmed DMA/TLB flush, blocks VA unmap and BO free while dmaStalled && !gpuIdleLocked(), and evicts idle VMIDs cleanly across the 14-HW-VMID boundary.",
-        "evidence": "E1 navi33_client_teardown_test and navi33_queue_hang_gate_test pass; E4 RX 7600 16 concurrent compute clients across the 14-VMID boundary passed 16/16 (vm_peak=19, vmid_evictions=77, vmid_tainted=0, close_quarantined_bos=0, fail=0, ack_ok=1, pool_free 2696->2696).",
+        "evidence": "E1 navi33_client_teardown_test and navi33_queue_hang_gate_test pass; E4 on booted candidate EA753ED1-... (session 29409B33-...): 37/37 hardware-offscreen and 16/16 concurrent compute clients across the 14-HW-VMID boundary passed (vm_peak=16, vmid_evictions=29, vmid_binds=105, vmid_tainted=0, close_quarantined_bos=0, fail=0, ack_ok=1).",
         "removal_gate_state": "Live hardware fault/taint injection under active DMA with recovery EFI present remains an explicit hardware acceptance check."
       }
     },
