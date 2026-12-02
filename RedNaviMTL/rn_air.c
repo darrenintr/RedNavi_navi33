@@ -91,6 +91,13 @@ static int allow_disk_write(void) {
     return !g_legacy_prepared_only;
 }
 
+static int simulator_resource_cache_enabled(void) {
+    const char *value = getenv("RN_AIR_SIM_RESOURCE_CACHE");
+    if (!value || strcmp(value, "1")) return 0;
+    const char *name = getprogname();
+    return name && (!strcmp(name, "SimRenderServer") || !strcmp(name, "SimMetalHost") || !strncmp(name, "SimMetalHost (", sizeof("SimMetalHost (") - 1));
+}
+
 // The directory the translator is loaded from: the one RN_AIR_TRANSLATOR_DIR names, or the one the plug-in keeps its libraries in. Another build of the translator can be put in
 // a directory of its own and named there, so that it can be tried without repacking the bundle. The stamp of the library and the keys of the cache follow the directory, so that
 // a build in another directory has a cache of its own and never takes the modules of another one.
@@ -548,6 +555,7 @@ typedef struct {
     size_t bytes;
     uint32_t *words;
     rn_air_kernel_info info;
+    rn_air_compute_resources *resources;
 } rn_memory_entry;
 static rn_memory_entry g_memory_cache[RN_MEMORY_CACHE_SLOTS];
 static size_t g_memory_bytes;
@@ -567,32 +575,58 @@ static pthread_mutex_t g_compile_mu[] = {
     PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
 };
 
-static int memory_cache_load(uint64_t key, rn_air_kernel_info *info, uint32_t **spirv, size_t *bytes) {
+static int memory_cache_load(uint64_t key, rn_air_kernel_info *info, uint32_t **spirv, size_t *bytes,
+                             rn_air_compute_resources *resources) {
     int ok = 0;
     pthread_mutex_lock(&g_memory_mu);
     for (unsigned i = 0; i < RN_MEMORY_CACHE_SLOTS; i++) {
         rn_memory_entry *entry = &g_memory_cache[i];
-        if (!entry->words || entry->key != key) continue;
+        if (!entry->words || entry->key != key || (entry->resources && !resources)) continue;
         uint32_t *copy = malloc(entry->bytes);
-        if (copy && remember(copy)) {
+        const size_t data_bytes = entry->resources ? entry->resources->size : 0;
+        void *data = data_bytes ? malloc(data_bytes) : NULL;
+        if (copy && (!data_bytes || data) && remember(copy)) {
             memcpy(copy, entry->words, entry->bytes);
             *spirv = copy;
             *bytes = entry->bytes;
             *info = entry->info;
+            if (entry->resources) {
+                *resources = *entry->resources;
+                resources->data = data;
+                if (data_bytes) memcpy(data, entry->resources->data, data_bytes);
+            }
             entry->last = ++g_memory_clock;
             ok = 1;
-        } else free(copy);
+        } else {
+            free(copy);
+            free(data);
+        }
         break;
     }
     pthread_mutex_unlock(&g_memory_mu);
     return ok;
 }
 
-static void memory_cache_store(uint64_t key, const rn_air_kernel_info *info, const uint32_t *spirv, size_t bytes) {
+static void memory_cache_store(uint64_t key, const rn_air_kernel_info *info, const uint32_t *spirv, size_t bytes,
+                               const rn_air_compute_resources *resources) {
     if (!bytes || bytes > RN_MEMORY_CACHE_BYTES) return;
+    size_t resource_bytes = 0;
+    if (resources) {
+        if (resources->mip_count > RN_AIR_MAX_BINDINGS || (resources->size != 0) != (resources->data != NULL) ||
+            resources->size > RN_MEMORY_CACHE_BYTES - sizeof(*resources)) return;
+        resource_bytes = sizeof(*resources) + resources->size;
+        if (resource_bytes > RN_MEMORY_CACHE_BYTES - bytes) return;
+    }
     uint32_t *copy = malloc(bytes);
     if (!copy) return;
+    rn_air_compute_resources *resource_copy = resource_bytes ? malloc(resource_bytes) : NULL;
+    if (resource_bytes && !resource_copy) { free(copy); return; }
     memcpy(copy, spirv, bytes);
+    if (resource_copy) {
+        *resource_copy = *resources;
+        resource_copy->data = resources->size ? resource_copy + 1 : NULL;
+        if (resources->size) memcpy(resource_copy->data, resources->data, resources->size);
+    }
     pthread_mutex_lock(&g_memory_mu);
     rn_memory_entry *slot = NULL;
     for (unsigned i = 0; i < RN_MEMORY_CACHE_SLOTS; i++) {
@@ -602,22 +636,26 @@ static void memory_cache_store(uint64_t key, const rn_air_kernel_info *info, con
             entry->last = ++g_memory_clock;
             pthread_mutex_unlock(&g_memory_mu);
             free(copy);
+            free(resource_copy);
             return;
         }
     }
-    while (!slot || g_memory_bytes + bytes > RN_MEMORY_CACHE_BYTES) {
+    while (!slot || g_memory_bytes + bytes + resource_bytes > RN_MEMORY_CACHE_BYTES) {
         rn_memory_entry *oldest = NULL;
         for (unsigned i = 0; i < RN_MEMORY_CACHE_SLOTS; i++) {
             rn_memory_entry *entry = &g_memory_cache[i];
             if (entry->words && (!oldest || entry->last < oldest->last)) oldest = entry;
         }
         g_memory_bytes -= oldest->bytes;
+        if (oldest->resources) g_memory_bytes -= sizeof(*oldest->resources) + oldest->resources->size;
+        free(oldest->resources);
         free(oldest->words);
         oldest->words = NULL;
+        oldest->resources = NULL;
         slot = oldest;
     }
-    *slot = (rn_memory_entry){key, ++g_memory_clock, bytes, copy, *info};
-    g_memory_bytes += bytes;
+    *slot = (rn_memory_entry){key, ++g_memory_clock, bytes, copy, *info, resource_copy};
+    g_memory_bytes += bytes + resource_bytes;
     pthread_mutex_unlock(&g_memory_mu);
 }
 
@@ -821,16 +859,17 @@ static int translate_stage_tg(const char *dir, int stage, const void *bitcode, s
     const char *wdir = NULL, *rdir = NULL;
     if (g_translator_stamp) resolve_cache_dirs(&wdir, &rdir);
     const int use_memory_cache = !getenv("RN_AIR_NO_CACHE") && !getenv("RN_AIR_NO_MEMORY_CACHE");
+    const int cache_resources = blob && g_translate_compute_resources && simulator_resource_cache_enabled();
     uint64_t key = 0;
     if (use_memory_cache || wdir || rdir) {
         key = cache_key(stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, rs);
         // Only the resource entry point can certify that no sidecar is
         // needed. Plain stage results must never satisfy a resource request.
         if (blob && g_translate_compute_resources) key = rn_air_hash(key, "CR01", 4);
-        if (use_memory_cache && memory_cache_load(key, info, spirv, spirv_bytes)) return 0;
+        if (use_memory_cache && memory_cache_load(key, info, spirv, spirv_bytes, cache_resources ? blob : NULL)) return 0;
         if ((wdir && cache_load(wdir, key, info, spirv, spirv_bytes)) ||
             (rdir && cache_load(rdir, key, info, spirv, spirv_bytes))) {
-            if (use_memory_cache) memory_cache_store(key, info, *spirv, *spirv_bytes);
+            if (use_memory_cache) memory_cache_store(key, info, *spirv, *spirv_bytes, NULL);
             return 0;
         }
     }
@@ -838,7 +877,7 @@ static int translate_stage_tg(const char *dir, int stage, const void *bitcode, s
     if (use_memory_cache) {
         flight = &g_compile_mu[key % (sizeof(g_compile_mu) / sizeof(g_compile_mu[0]))];
         pthread_mutex_lock(flight);
-        if (memory_cache_load(key, info, spirv, spirv_bytes)) {
+        if (memory_cache_load(key, info, spirv, spirv_bytes, cache_resources ? blob : NULL)) {
             pthread_mutex_unlock(flight);
             return 0;
         }
@@ -907,10 +946,12 @@ static int translate_stage_tg(const char *dir, int stage, const void *bitcode, s
         rc = 1;
     }
     if (rc) resources_clear(blob);
-    // A module that needs a constant blob or mip chains is not cached: the cache holds SPIR-V and the bindings only.
-    if (!rc && (!blob || (!blob->data && !blob->size && !blob->mip_count))) {
-        if (use_memory_cache) memory_cache_store(key, info, *spirv, *spirv_bytes);
-        if (wdir && (offline_staging || allow_disk_write())) cache_store(wdir, key, info, *spirv, *spirv_bytes);
+    if (!rc) {
+        const int has_resources = blob && (blob->data || blob->size || blob->mip_count);
+        if (use_memory_cache && (!has_resources || cache_resources))
+            memory_cache_store(key, info, *spirv, *spirv_bytes, has_resources ? blob : NULL);
+        // The disk cache holds SPIR-V and reflection only.
+        if (!has_resources && wdir && (offline_staging || allow_disk_write())) cache_store(wdir, key, info, *spirv, *spirv_bytes);
     }
     if (flight) pthread_mutex_unlock(flight);
     return rc;
@@ -1069,8 +1110,8 @@ int rn_air_translate_render_pair(const char *dir,
         vk = kbase ^ 1ull;
         fk = kbase ^ 2ull;
         if (use_memory_cache &&
-            memory_cache_load(vk, vs_info, vs_spirv, vs_spirv_bytes)) {
-            if (memory_cache_load(fk, fs_info, fs_spirv, fs_spirv_bytes)) return 0;
+            memory_cache_load(vk, vs_info, vs_spirv, vs_spirv_bytes, NULL)) {
+            if (memory_cache_load(fk, fs_info, fs_spirv, fs_spirv_bytes, NULL)) return 0;
             rn_air_free(*vs_spirv, *vs_spirv_bytes);
             *vs_spirv = NULL; *vs_spirv_bytes = 0;
         }
@@ -1080,8 +1121,8 @@ int rn_air_translate_render_pair(const char *dir,
             if (cache_load(dirs[di], vk, vs_info, vs_spirv, vs_spirv_bytes)) {
                 if (cache_load(dirs[di], fk, fs_info, fs_spirv, fs_spirv_bytes)) {
                     if (use_memory_cache) {
-                        memory_cache_store(vk, vs_info, *vs_spirv, *vs_spirv_bytes);
-                        memory_cache_store(fk, fs_info, *fs_spirv, *fs_spirv_bytes);
+                        memory_cache_store(vk, vs_info, *vs_spirv, *vs_spirv_bytes, NULL);
+                        memory_cache_store(fk, fs_info, *fs_spirv, *fs_spirv_bytes, NULL);
                     }
                     return 0;
                 }
@@ -1094,8 +1135,8 @@ int rn_air_translate_render_pair(const char *dir,
     if (use_memory_cache) {
         flight = &g_compile_mu[kbase % (sizeof(g_compile_mu) / sizeof(g_compile_mu[0]))];
         pthread_mutex_lock(flight);
-        if (memory_cache_load(vk, vs_info, vs_spirv, vs_spirv_bytes)) {
-            if (memory_cache_load(fk, fs_info, fs_spirv, fs_spirv_bytes)) {
+        if (memory_cache_load(vk, vs_info, vs_spirv, vs_spirv_bytes, NULL)) {
+            if (memory_cache_load(fk, fs_info, fs_spirv, fs_spirv_bytes, NULL)) {
                 pthread_mutex_unlock(flight);
                 return 0;
             }
@@ -1121,8 +1162,8 @@ int rn_air_translate_render_pair(const char *dir,
     }
     if (!rc) {
         if (use_memory_cache) {
-            memory_cache_store(vk, vs_info, *vs_spirv, *vs_spirv_bytes);
-            memory_cache_store(fk, fs_info, *fs_spirv, *fs_spirv_bytes);
+            memory_cache_store(vk, vs_info, *vs_spirv, *vs_spirv_bytes, NULL);
+            memory_cache_store(fk, fs_info, *fs_spirv, *fs_spirv_bytes, NULL);
         }
         if (wdir && allow_disk_write()) {
             cache_store(wdir, vk, vs_info, *vs_spirv, *vs_spirv_bytes);

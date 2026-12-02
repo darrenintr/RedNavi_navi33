@@ -366,6 +366,8 @@ def metal_host_cases():
          "the validator accepts valid and rejects malformed SPIR-V", "make test-air-spirv-validator"),
         ("metalhost.air-cache", "air", ["positive", "negative"], "invariant",
          "loaded compiler UUID, compute sidecars and prewarmed cache isolation", "make test-air-cache"),
+        ("metalhost.air-sim-resource-cache", "air", ["positive", "negative", "concurrency"], "invariant",
+         "CoreSimulator opt-in process-local AIR compute-resource memory cache", "make test-air-sim-resource-cache"),
     ]
     cases = []
     for cid, area, kinds, oracle, desc, cmd in entries:

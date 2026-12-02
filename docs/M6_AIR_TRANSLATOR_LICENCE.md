@@ -179,7 +179,7 @@ The stage key covers AIR bytes, entry point, shader stage, function constant ide
 
 ### CoreSimulator compute resources (2026-11-28)
 
-The optional `rn_air_translate_compute_resources` export keeps the 64-slot v3 layout. It returns the constant bytes and binding for a kernel that reads program constants, or the binding, descriptor count and level-count push offset for a storage mip chain. The latter is one Metal texture, not consecutive Metal slots. SPIR-V without this metadata is insufficient; these results do not enter the plug-in's SPIR-V cache. The older native hash remains accepted.
+The optional `rn_air_translate_compute_resources` export keeps the 64-slot v3 layout. It returns the constant bytes and binding for a kernel that reads program constants, or the binding, descriptor count and level-count push offset for a storage mip chain. The latter occupies one Metal texture slot. The plug-in needs that metadata together with the SPIR-V. The disk cache continues to hold only translations that have no such resources. The older native hash remains accepted.
 
 The iOS 26.3 `SiriBlur`, `VariableBlurrer::downsample`, `VariableBlurrer::fallbackCopy` and `astc` kernels reproduced the old refusals. All four produced validated SPIR-V and offscreen Metal pipeline states on the RX 7600. An offscreen dispatch of `fallbackCopy` copied all 16 pixels to mip 1 without changing mip 0. `astc` required 5888 bytes at binding 5; its pixels were not tested. The final packaging build also restores kind-7 reflection and validates threadgroup length specialization (17 bytes rounds to 32) without changing the v3 offsets. Neither the hardware replay nor signing the candidate bundle establishes Simulator or WindowServer recovery.
 
@@ -223,6 +223,23 @@ recovery of the Simulator surface or of the RX 7600 desktop.
   - Host suites (`make test`, `test-metal-descriptor-pool`, `test-metal-descriptor-array`, `test-metal-pipeline`, `test-metal-command-lifecycle`, `test-metal-hang`, `test-air-spirv-validator`), `--inline-air` / `--inline-air-unavailable`, and full `make test-metal-software-vulkan` on SwiftShader (including `depth-compare`, `kernel-facts`, `apple-msaa`, and the 3 negative checks against `build/Release-simulator-memcpy/`) all passed.
   - QuartzCore `default.metallib` external `spirv-val` via `build/Release/air_batch`: 146/161 functions validated (`41` vertex, `100` fragment, `5` kernel; `0` failed external SPIR-V validation; remaining `15` are known `RasterOrderGroups` / `TileAttachments`).
   - Live RX 7600 preflight (`make test-metal-desktop`: 34/34 tests `PASS`, `make test-metal-color` `PASS`) and headless iOS 26.3 `iPhone 16e` CoreSimulator verification passed with zero refused dispatches or crash reports.
+
+### Experimental CoreSimulator AIR cache
+
+Set `RN_AIR_SIM_RESOURCE_CACHE=1` in `/Users/Shared/rednavi-sim-env` for a
+fresh `SimMetalHost` or `SimRenderServer` process using the plug-in.
+The experiment reuses SPIR-V, reflection, constant data, and storage mip-chain
+metadata when the same specialization has to be built again. The existing
+128 MiB memory cache budget includes the resource payloads. The first
+translation in each process still runs normally. Remove the setting or set it
+to `0` before starting a new worker to compare with the baseline.
+
+With Vulkan headers in `build/toolchain/vulkan-headers`, run
+`make test-air-sim-resource-cache` on macOS. The fixture calls the plug-in's AIR
+bridge through a fake translator to verify the result bytes, process scoping,
+cache bypass, and translator call counts across concurrent requests. An A/B
+run with the same Xcode version, runtime, device, and workload is needed to
+measure the effect on Simulator launch latency or frame times.
 
 ## What LGPL-3.0 asks of a BSD-3 project (my reading, not legal advice)
 

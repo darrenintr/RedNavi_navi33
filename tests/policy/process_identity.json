@@ -214,6 +214,26 @@
       "evidence": "E0; the list is inventory data for review and is not itself scanner-detected control flow",
       "match_expected": false,
       "removal_criterion": "Retire the duplicate process list when ADA-20 supplies typed policy, ownership, precedence and removal criteria."
+    },
+    {
+      "id": "PI-015",
+      "path": "RedNaviMTL/rn_air.c",
+      "pattern": "return name && \\(!strcmp\\(name, \\\"SimRenderServer\\\"\\) \\|\\| !strcmp\\(name, \\\"SimMetalHost\\\"\\) \\|\\| !strncmp\\(name, \\\"SimMetalHost \\(\\\",",
+      "processes": [
+        "SimRenderServer",
+        "SimMetalHost"
+      ],
+      "decision": "temporary-exception",
+      "classification": "cache-policy",
+      "correctness_impact": false,
+      "owner": "ADA-20 configuration owner",
+      "rationale": "Opt-in RN_AIR_SIM_RESOURCE_CACHE=1 process-local caching of AIR compute-resource payloads is scoped to CoreSimulator workers while general resource-cache policy is evaluated.",
+      "tests": [
+        "metalhost.air-sim-resource-cache"
+      ],
+      "evidence": "E1; metalhost.air-sim-resource-cache exercises SimRenderServer, SimMetalHost, decorated SimMetalHost, non-simulator rejection, RN_AIR_NO_MEMORY_CACHE bypass, concurrency and bounded eviction",
+      "match_expected": true,
+      "removal_criterion": "Replace process-name scoping with typed cache policy from ADA-20 or generalize compute-resource memory caching to all clients."
     }
   ]
 }

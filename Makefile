@@ -808,6 +808,30 @@ build/metal_hang_test: tests/host/metal_hang_test.c RedNaviMTL/rn_hang.c RedNavi
 test-metal-hang: build/metal_hang_test
 	./build/metal_hang_test
 
+# CoreSimulator translation cache fixture. Runs on macOS without Metal or a GPU driver.
+AIR_SIM_TEST_DIR := build/air-sim-resource-cache-test
+AIR_SIM_TEST_LIB := $(AIR_SIM_TEST_DIR)/librn_air2spirv.dylib
+AIR_SIM_TEST_EXE := $(AIR_SIM_TEST_DIR)/air_sim_resource_cache_test
+
+$(AIR_SIM_TEST_LIB): tests/host/air_sim_resource_translator.c RedNaviMTL/rn_air.h
+	@mkdir -p $(AIR_SIM_TEST_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -dynamiclib $< -o $@
+
+$(AIR_SIM_TEST_EXE): tests/host/air_sim_resource_cache_test.c RedNaviMTL/rn_air.c $(wildcard RedNaviMTL/*.h)
+	@mkdir -p $(AIR_SIM_TEST_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Ibuild/toolchain/vulkan-headers/include $(filter %.c,$^) -pthread -ldl -o $@
+
+.PHONY: test-air-sim-resource-cache
+test-air-sim-resource-cache: $(AIR_SIM_TEST_EXE) $(AIR_SIM_TEST_LIB)
+	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	export RN_AIR_TRANSLATOR_DIR="$(abspath $(AIR_SIM_TEST_DIR))"; \
+	unset RN_AIR_NO_CACHE RN_AIR_NO_MEMORY_CACHE RN_AIR_CACHE_ONLY RN_AIR_SIM_RESOURCE_CACHE; \
+	RN_AIR_CACHE_DIR="$$tmp/default" $(AIR_SIM_TEST_EXE) SimMetalHost 64 "$(abspath $(AIR_SIM_TEST_LIB))"; \
+	RN_AIR_SIM_RESOURCE_CACHE=1 RN_AIR_CACHE_DIR="$$tmp/non-sim" $(AIR_SIM_TEST_EXE) WindowServer 64 "$(abspath $(AIR_SIM_TEST_LIB))"; \
+	RN_AIR_SIM_RESOURCE_CACHE=1 RN_AIR_NO_MEMORY_CACHE=1 RN_AIR_CACHE_DIR="$$tmp/disabled" $(AIR_SIM_TEST_EXE) SimMetalHost 64 "$(abspath $(AIR_SIM_TEST_LIB))"; \
+	RN_AIR_SIM_RESOURCE_CACHE=1 RN_AIR_CACHE_DIR="$$tmp/render" $(AIR_SIM_TEST_EXE) SimRenderServer 1 "$(abspath $(AIR_SIM_TEST_LIB))"; \
+	RN_AIR_SIM_RESOURCE_CACHE=1 RN_AIR_CACHE_DIR="$$tmp/worker" $(AIR_SIM_TEST_EXE) 'SimMetalHost (iPhone)' 1 "$(abspath $(AIR_SIM_TEST_LIB))"
+
 # MP4 input via AVAssetReader passthrough. Redirect stdout to a raw reference file.
 build/rn_decode_vector: tests/video/rn_decode_vector.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_layout.h $(RN_FFMPEG_LIBS)
 	@mkdir -p build

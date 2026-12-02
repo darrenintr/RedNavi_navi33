@@ -104,6 +104,7 @@ static bool rn_sim_env_bool_key(const char *key) {
         "RN_MTL_GPU_WRITEBACK",
         "RN_MTL_GPU_BLITS",
         "RN_MTL_NOCOPY_HOST_IMPORT",
+        "RN_AIR_SIM_RESOURCE_CACHE",
         "RN_PROFILE_COMPOSITOR",
         "RN_DIAG",
         "RN_VIDEO_DISABLE",

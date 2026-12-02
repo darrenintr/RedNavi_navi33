@@ -416,6 +416,9 @@
     "metalhost.air-cache": {
       "status": "pass"
     },
+    "metalhost.air-sim-resource-cache": {
+      "status": "pass"
+    },
     "swvk.visibility": {
       "status": "pass"
     },

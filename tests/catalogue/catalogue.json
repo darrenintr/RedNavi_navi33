@@ -2431,6 +2431,24 @@
       "notes": "loaded compiler UUID, compute sidecars and prewarmed cache isolation"
     },
     {
+      "id": "metalhost.air-sim-resource-cache",
+      "area": "air",
+      "kinds": [
+        "positive",
+        "negative",
+        "concurrency"
+      ],
+      "oracle": "invariant",
+      "lane": "metal-host",
+      "run": {
+        "shell": "make test-air-sim-resource-cache"
+      },
+      "timeout_seconds": 600,
+      "expected": "pass",
+      "classification_basis": "curated",
+      "notes": "CoreSimulator opt-in process-local AIR compute-resource memory cache"
+    },
+    {
       "id": "swvk.visibility",
       "area": "memory",
       "kinds": [

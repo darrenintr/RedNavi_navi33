@@ -114,7 +114,7 @@ typedef struct {
     rn_air_storage_mips mips[RN_AIR_MAX_BINDINGS];
 } rn_air_compute_resources;
 // rn_air_translate_stage_tg for a compute function that also returns its resources in `out` (required; zeroed on entry, and cleared again on failure). A module that
-// needs a resource is refused by a translator library without rn_air_translate_compute_resources. Answers that carry a blob or mip chains are never cached.
+// needs a resource is refused by a translator library without rn_air_translate_compute_resources. Simulator workers can cache results with resources in memory.
 int rn_air_translate_compute_resources(const char *dir, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, rn_air_compute_resources *out, char *err, size_t errlen);
 // A visible AIR definition supplied by the compute pipeline. `name` names the definition in
 // its module; `link_name` optionally names the symbol it resolves after specialization.
