@@ -2043,10 +2043,10 @@ typedef struct {
     BOOL skipWriteback;
 } RNScanoutCopy;
 
-static void rn_encode_shared_surface_exports(rn_vk_render_batch *batch, BOOL sharedConn,
+static void rn_encode_shared_surface_exports(rn_vk_render_batch *batch, BOOL sharedSurface,
     NSOrderedSet<RedNaviMTLTexture *> *written, const RNScanoutCopy *scanCopies, unsigned scanoutCount,
     NSSet<RedNaviMTLTexture *> *disallowed, NSMutableSet<RedNaviMTLTexture *> * __strong *exportedOut) {
-    if (!batch || !sharedConn || !written.count || !rn_env_flags()->gpuSharedSurface) return;
+    if (!batch || !sharedSurface || !written.count || !rn_env_flags()->gpuSharedSurface) return;
     rn_vk *vk = rn_vk_shared();
     if (!vk) return;
     for (RedNaviMTLTexture *t in written) {
@@ -2057,7 +2057,7 @@ static void rn_encode_shared_surface_exports(rn_vk_render_batch *batch, BOOL sha
             if (scanCopies[i].texture == t && scanCopies[i].skipWriteback) { alreadyScanoutSkipped = YES; break; }
         }
         uint32_t boBytes = 0;
-        if (!rn_call_shared_surface(sharedConn, RN_SHARED_SURF_RESERVE, t, 0, &boBytes, NULL) || !boBytes) continue;
+        if (!rn_call_shared_surface(sharedSurface, RN_SHARED_SURF_RESERVE, t, 0, &boBytes, NULL) || !boBytes) continue;
         const uint64_t tok = rn_shared_surface_token((uint32_t)IOSurfaceGetID(t->surf), (uint32_t)t->surfPlane);
         rn_vk_buffer *vramBuf = rn_vk_image_shared_vram(vk, t->img, tok, boBytes);
         if (!vramBuf || !rn_vk_render_batch_export_shared(batch, t->img, vramBuf)) continue;
@@ -6077,8 +6077,8 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
         hostImportEnabled = value ? (strcmp(value, "0") != 0) : rn_kernel_host_import_capable();
 #endif
     });
-    const BOOL sharedConn = rn_shared_surface_available();
-    const BOOL gpuShare = rn_env_flags()->gpuSharedSurface && sharedConn != 0;
+    const BOOL sharedSurface = rn_shared_surface_available();
+    const BOOL gpuShare = rn_env_flags()->gpuSharedSurface && sharedSurface != 0;
     __block NSMutableOrderedSet<RedNaviMTLTexture *> *surfAll = nil;
     __block NSMutableOrderedSet<RedNaviMTLTexture *> *surfRead = nil;
     NSMutableSet<RedNaviMTLTexture *> *cpuReads = nil;
@@ -6273,7 +6273,7 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
             if (tryShared) {
                 uint32_t boBytes = 0;
                 uint64_t gen = 0;
-                if (rn_call_shared_surface(sharedConn, RN_SHARED_SURF_QUERY, texture, seed, &boBytes, &gen)) {
+                if (rn_call_shared_surface(sharedSurface, RN_SHARED_SURF_QUERY, texture, seed, &boBytes, &gen)) {
                     const BOOL unlocked = IOSurfaceUnlock(texture->surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess;
                     if (!unlocked || !boBytes || !gen) { ok = NO; break; }
                     int untrusted = 0;
@@ -6337,7 +6337,7 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
             if (gpuShare && ![nonRenderWrites containsObject:texture] && ![cpuReads containsObject:texture] &&
                 rn_texture_supports_shared_surface(texture)) {
                 uint32_t boBytes = 0;
-                if (rn_call_shared_surface(sharedConn, RN_SHARED_SURF_RESERVE, texture, 0, &boBytes, NULL) && boBytes) {
+                if (rn_call_shared_surface(sharedSurface, RN_SHARED_SURF_RESERVE, texture, 0, &boBytes, NULL) && boBytes) {
                     const uint64_t tok = rn_shared_surface_token(texture->surfId, (uint32_t)texture->surfPlane);
                     if (rn_vk_image_shared_vram(vk, texture->img, tok, boBytes))
                         preparedGpuOnly = rn_vk_image_prepare_gpu_target(vk, texture->img) != 0;
@@ -6374,11 +6374,11 @@ static BOOL rn_import_segment(NSArray *records, NSUInteger first, NSMutableOrder
     return rn_import_segment_dma(records, first, surfWritten, NULL, nil, nil);
 }
 
-static BOOL rn_publish_shared_surface(RedNaviMTLTexture * _Nonnull texture, BOOL connection) {
+static BOOL rn_publish_shared_surface(RedNaviMTLTexture * _Nonnull texture, BOOL available) {
     rn_vk_image_set_shared_vram_gen(texture->img, 0);
     if (![texture advanceSurfaceSeedOnly]) return NO;
     uint64_t generation = 0;
-    if (rn_call_shared_surface(connection, RN_SHARED_SURF_PUBLISH, texture, texture->surfSeed, NULL, &generation) && generation) {
+    if (rn_call_shared_surface(available, RN_SHARED_SURF_PUBLISH, texture, texture->surfSeed, NULL, &generation) && generation) {
         rn_vk_image_set_shared_vram_gen(texture->img, generation);
         return YES;
     }
@@ -6388,11 +6388,11 @@ static BOOL rn_publish_shared_surface(RedNaviMTLTexture * _Nonnull texture, BOOL
 }
 
 static BOOL rn_writeback_surfaces(NSOrderedSet<RedNaviMTLTexture *> *textures, NSSet<RedNaviMTLTexture *> *sharedExported,
-                                  NSSet<RedNaviMTLTexture *> *scanoutSkipped, BOOL sharedConn) {
+                                  NSSet<RedNaviMTLTexture *> *scanoutSkipped, BOOL sharedSurface) {
     for (RedNaviMTLTexture *texture in textures) {
         if (!texture->surf) continue;
         if ([sharedExported containsObject:texture]) {
-            if (!rn_publish_shared_surface(texture, sharedConn)) return NO;
+            if (!rn_publish_shared_surface(texture, sharedSurface)) return NO;
             continue;
         }
         if ([scanoutSkipped containsObject:texture]) {
@@ -7606,7 +7606,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
     __block NSMutableSet<RedNaviMTLTexture *> *scanoutSourceSkipped = nil;
     NSMutableSet<RedNaviMTLTexture *> *surfaceReads = [NSMutableSet new];
     __block NSMutableSet<RedNaviMTLTexture *> *hostExported = nil;
-    const BOOL sharedConn = rn_shared_surface_available();
+    const BOOL sharedSurface = rn_shared_surface_available();
     const NSUInteger startIndex = frame ? frame->firstWorkIndex : 0;
     RNDmaImport deferredDma = {0};
     if (!rn_import_segment_dma(records, startIndex, surfWritten, !frame ? &deferredDma : NULL, disallowSharedExport, surfaceReads)) {
@@ -7826,7 +7826,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
             !dispatch->pso->tgMask && !deferredDma.count && rn_vk_compute_can_batch_indirect(dispatch->pso->c);
         if (renderBatch && !render && !gpuBlit && !counterOp && !batchIndirect && !batchDirect) {
             if (syncRecord && st != MTLCommandBufferStatusError)
-                rn_encode_shared_surface_exports(renderBatch, sharedConn, surfWritten, scanout.copies, scanoutCount, disallowSharedExport, &sharedExported);
+                rn_encode_shared_surface_exports(renderBatch, sharedSurface, surfWritten, scanout.copies, scanoutCount, disallowSharedExport, &sharedExported);
             finishSegmentBatch(renderBatch, renderUploads, syncRecord && st != MTLCommandBufferStatusError, syncRecord ? rec : nil);
             renderBatch = NULL;
             if (deferredDma.count && !rn_finish_dma_import(&deferredDma, st != MTLCommandBufferStatusError))
@@ -7837,7 +7837,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
         if (syncRecord) {
             for (RedNaviMTLTexture *published in hostExported) [surfWritten removeObject:published];
             [hostExported removeAllObjects];
-            if (!rn_writeback_surfaces(surfWritten, sharedExported, scanoutSourceSkipped, sharedConn)) {
+            if (!rn_writeback_surfaces(surfWritten, sharedExported, scanoutSourceSkipped, sharedSurface)) {
                 [self fail:@"IOSurface writeback failed before the dependency"];
                 break;
             }
@@ -7950,7 +7950,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                         !surfaceReads.count && rn_gpu_wait_pair(records, index + 1, dev);
                     const BOOL endOfSeg = pairedSignal || rec == lastRecord || (nextIsSync && !keepForPair);
                     if (endOfSeg && st != MTLCommandBufferStatusError)
-                        rn_encode_shared_surface_exports(renderBatch, sharedConn, surfWritten, scanout.copies, scanoutCount, disallowSharedExport, &sharedExported);
+                        rn_encode_shared_surface_exports(renderBatch, sharedSurface, surfWritten, scanout.copies, scanoutCount, disallowSharedExport, &sharedExported);
                     if (frame && (rec == lastRecord || st == MTLCommandBufferStatusError)) {
                         if (rec == lastRecord && st != MTLCommandBufferStatusError)
                             asyncExportTex = encodeHostExports(renderBatch, &asyncExportStart);
@@ -8076,7 +8076,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                 id next = index + 1 < records.count ? records[index + 1] : nil;
                 const BOOL endOfSeg = rec == lastRecord || rn_sync_record(next);
                 if (endOfSeg && st != MTLCommandBufferStatusError)
-                    rn_encode_shared_surface_exports(renderBatch, sharedConn, surfWritten, scanout.copies, scanoutCount, disallowSharedExport, &sharedExported);
+                    rn_encode_shared_surface_exports(renderBatch, sharedSurface, surfWritten, scanout.copies, scanoutCount, disallowSharedExport, &sharedExported);
                 if (frame && (rec == lastRecord || st == MTLCommandBufferStatusError)) {
                     if (rec == lastRecord && st != MTLCommandBufferStatusError)
                         asyncExportTex = encodeHostExports(renderBatch, &asyncExportStart);
@@ -8237,7 +8237,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                 const BOOL exportedShared = [sharedExported containsObject:texture];
                 const BOOL skippedSource = [scanoutSourceSkipped containsObject:texture];
                 BOOL ok;
-                if (exportedShared) ok = rn_publish_shared_surface(texture, sharedConn);
+                if (exportedShared) ok = rn_publish_shared_surface(texture, sharedSurface);
                 else if (skip || skippedSource) ok = [texture advanceSurfaceSeedOnly];
                 else ok = [texture syncToSurface];
                 if (skippedSource || (!skip && !exportedShared && rn_vk_image_scanout_source(texture->img))) {
