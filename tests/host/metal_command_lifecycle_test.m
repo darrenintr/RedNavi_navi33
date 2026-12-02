@@ -99,6 +99,7 @@ static void test_metal4_recording(void) {
     expect_metal4_rejection(^{ [allocator reset]; });
     dispatch_semaphore_signal(firstBackend->finish);
     assert(!dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
+    puts("Metal 4 recording lifecycle and ordered submission: PASS");
 }
 #endif
 

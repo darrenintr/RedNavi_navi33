@@ -102,6 +102,8 @@ jobs:
           persist-credentials: false
       - name: Metal host lane (macOS, E1)
         run: python3 tools/rn_catalogue.py run --lane metal-host --case metalhost.pipeline-trace --case metalhost.descriptor-pool --case metalhost.descriptor-array --case metalhost.command-lifecycle --case metalhost.hang --case metalhost.air-spirv-validator --case metalhost.air-cache --out build/conformance
+      - name: Build the Metal plug-in and transfer harness with the macOS 26 SDK
+        run: make build/Release/RedNaviMTLDriver.bundle build/Release/mtl_init_harness
       - uses: actions/upload-artifact@v5
         if: always()
         with:
