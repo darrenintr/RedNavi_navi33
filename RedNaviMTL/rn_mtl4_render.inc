@@ -62,7 +62,10 @@ static MTLRenderPassDescriptor * _Nullable rn_mtl4_render_pass(id<MTLDevice> dev
     _pipeline = state;
     [_backing setRenderPipelineState:pipeline];
 }
-- (void)setArgumentTable:(nullable id<MTL4ArgumentTable>)table atStages:(MTLRenderStages)stages {
+// Inherit the protocol's nullability. The Xcode 26.3 SDK declares this
+// parameter nonnull, and the 26.5 SDK declares it nullable.
+NS_ASSUME_NONNULL_END
+- (void)setArgumentTable:(id<MTL4ArgumentTable>)table atStages:(MTLRenderStages)stages {
     RNMetal4CommandBuffer *owner = _owner;
     rn_mtl4_require(owner && _backing, @"Render encoder has ended");
     rn_mtl4_require(!table || ([table isKindOfClass:[RNMetal4ArgumentTable class]] && table.device == owner.device),
@@ -72,6 +75,7 @@ static MTLRenderPassDescriptor * _Nullable rn_mtl4_render_pass(id<MTLDevice> dev
     if (stages & MTLRenderStageVertex) _tables[0] = (RNMetal4ArgumentTable *)table;
     if (stages & MTLRenderStageFragment) _tables[1] = (RNMetal4ArgumentTable *)table;
 }
+NS_ASSUME_NONNULL_BEGIN
 - (void)applyDrawBindings {
     rn_mtl4_require(_owner && _backing && _pipeline, @"Draw needs an open encoder and a render pipeline");
     RNMetal4BindingSnapshot vertex = {0}, fragment = {0};

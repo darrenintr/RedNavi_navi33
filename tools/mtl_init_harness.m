@@ -1825,9 +1825,10 @@ static int metal4ComputeTest(id<MTLDevice> device) {
     MTL4ArgumentTableDescriptor *tableDescriptor = [MTL4ArgumentTableDescriptor new];
     tableDescriptor.maxBufferBindCount = 2;
     id<MTL4ArgumentTable> table = [device newArgumentTableWithDescriptor:tableDescriptor error:&error];
+    id<MTLResidencySet> residency = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
     id<MTLBuffer> input = [device newBufferWithLength:512 options:MTLResourceStorageModeShared];
     id<MTLBuffer> output = [device newBufferWithLength:768 options:MTLResourceStorageModeShared];
-    if (!queue || !allocator || !commands || !event || !table || !input.contents || !output.contents ||
+    if (!queue || !allocator || !commands || !event || !table || !residency || !input.contents || !output.contents ||
         !input.gpuAddress || !output.gpuAddress) {
         fprintf(stderr, "Metal 4 compute setup: %s\n", error.localizedDescription.UTF8String ?: "missing buffer address or queue");
         return 1;
@@ -1835,7 +1836,11 @@ static int metal4ComputeTest(id<MTLDevice> device) {
     uint32_t *in = input.contents, *out = output.contents;
     for (unsigned i = 0; i < 16; i++) in[64 + i] = i + 7;
     for (unsigned i = 0; i < 192; i++) out[i] = 0xdeadbeef;
+    [residency addAllocation:input];
+    [residency addAllocation:output];
+    [residency commit];
     [commands beginCommandBufferWithAllocator:allocator];
+    [commands useResidencySet:residency];
     id<MTL4ComputeCommandEncoder> encoder = [commands computeCommandEncoder];
     [encoder setComputePipelineState:pipeline];
     [encoder setArgumentTable:table];
