@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Helemen7 and RedNavi contributors
 
+NS_ASSUME_NONNULL_BEGIN
+
 @interface RNMetal4TextureViewPool : NSObject <MTLTextureViewPool> {
 @public
     NSMutableDictionary<NSNumber *, RedNaviMTLTexture *> *views;
@@ -117,3 +119,5 @@ static RedNaviMTLTexture * _Nullable rn_mtl4_lookup_texture(id<MTLDevice> device
     if (known) *known = YES;
     return pool->views[@(index)];
 }
+
+NS_ASSUME_NONNULL_END

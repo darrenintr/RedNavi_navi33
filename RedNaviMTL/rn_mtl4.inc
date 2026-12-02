@@ -124,7 +124,9 @@ static id _Nullable rn_mtl4_resolve_resource(id<MTLDevice> device, MTLResourceID
     }
 }
 
+NS_ASSUME_NONNULL_END
 #include "rn_mtl4_texture_views.inc"
+NS_ASSUME_NONNULL_BEGIN
 
 @interface RNMetal4ArgumentTable : NSObject <MTL4ArgumentTable> {
 @public
