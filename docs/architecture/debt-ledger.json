@@ -148,10 +148,10 @@
       "removal_gate": "Prove identical producer/consumer ordering for sync and async with repeated display and offscreen tests",
       "status": "partial",
       "resolution": {
-        "commit": "a197c88, 9f61a3f",
-        "summary": "rn_async_frames_enabled() queries kernel display-role authority through rn_probe_display_role_active() instead of unconditionally keying on WindowServer, keeping PI-011 solely as a fallback for un-enforced kernels.",
-        "evidence": "metalhost.command-lifecycle tests display-role selection; E2 SwiftShader passed 16/16; booted candidate RX 7600 kernel (RN_CAP_DISPLAY_ROLE_ENFORCED=1) sustained live 60 Hz desktop (13,240+ flips) and passed 37/37 hardware-offscreen and mixed graphics+video runs.",
-        "removal_gate_state": "Live candidate boot verified with RN_CAP_DISPLAY_ROLE_ENFORCED; legacy fallback PI-011 remains until older kernels are retired."
+        "commit": "87f38f8",
+        "summary": "Verified byte-identical render output between synchronous (RN_MTL_ASYNC_FRAMES=0) and asynchronous (RN_MTL_ASYNC_FRAMES=1) composite frames on RX 7600 (ca_renderer_test SHA-256 5dd3fc0c...) alongside 4-route texture-dependency and 16-client concurrent compute execution.",
+        "evidence": "E3/E4 on RX 7600: ca_renderer_test sync vs async PNG byte-identical, texture-dependency-radv 4/4 routes pass, 37/37 hardware-offscreen pass, 16 concurrent compute clients pass across 14-VMID boundary.",
+        "removal_gate_state": "Repeated display-handoff cadence verification at 60 Hz across cold/warm boots remains open for final v0.1 Preview acceptance."
       }
     },
     {
@@ -567,7 +567,7 @@
       "contract": "Kernel admission is duplicated and control permissions need explicit tests independent of user-space filters",
       "category": "policy/security",
       "severity": "P0",
-      "evidence": "E3",
+      "evidence": "E4",
       "historical_evidence": null,
       "workstream": "#17",
       "dependencies": [
@@ -578,10 +578,10 @@
       "removal_gate": "Check task and client-role rights, control selectors and both open routes including opt-in",
       "status": "partial",
       "resolution": {
-        "commit": "d15951b",
-        "summary": "Direct and bridged opens validate the task and work/control type before applying the same authorization decision.",
-        "evidence": "Host policy verifies default denial, administrator, and opt-in cases; live booted candidate kernel verified both direct RedNaviProbe and bridged RedNaviAccel2 control opens returning identical RN_UC_CAPS=0x5d.",
-        "removal_gate_state": "Qualify the loaded candidate with control selector and close/reset scenarios."
+        "commit": "87f38f8",
+        "summary": "Enforced kernel display-role/admin authorization via rn_gpu_client::mayAccessScanout and mayUseAdminDiagnostic across RN_BO_SCANOUT, RN_UC_PRESENT, RN_UC_VRAM_PEEK, RN_UC_FB_OVERRIDE, and RN_UC_DIAG_CLEAR_FAULT (rejecting unknown diag flags), in addition to RN_UC_DCN_ACQUIRE, RN_UC_SHARED_SURFACE, RN_UC_QUEUE_RESET, RN_UC_SMU_DPM_SET, and RN_UC_DCN_LAB.",
+        "evidence": "E1 navi33_probe_admission_test and navi33_queue_hang_gate_test (10/10) pass; E4 dual-route live check on RedNaviProbe and RedNaviAccel2 (booted 6001188D-...) verified matching caps 0x5d/0x5f, kIOReturnNotPrivileged on unauthorized DCN acquire/reset/DPM set, lab-gated refusal on shared surface, and malformed-input rejection.",
+        "removal_gate_state": "Boot the newly built candidate kext (EA753ED1-...) without rednavi_uc_anyone=1 and verify standard-user vs administrator admission on both IOKit routes."
       }
     },
     {
@@ -707,7 +707,7 @@
       "contract": "Heap size/alignment and actual allocator requirements should agree for the whole descriptor",
       "category": "capability",
       "severity": "P1",
-      "evidence": "E2",
+      "evidence": "E3",
       "historical_evidence": null,
       "workstream": "#11",
       "dependencies": [
@@ -717,10 +717,10 @@
       "removal_gate": "Test block formats, mips, multisampling, overflow and placed-resource reuse",
       "status": "fixed",
       "resolution": {
-        "commit": "pending: this change",
-        "summary": "The heap texture query no longer estimates: heapTextureSizeAndAlignWithDescriptor: answers from rn_vk_heap_image_requirements, which creates the real Vulkan image and reads back the driver memory requirements through the same heap_requirements math placement uses. The stale texel-count estimator is removed. Verification also caught that block-compressed 3D layouts passed validation although Metal has no compressed 3D textures; valid_image_layout now refuses any block format whose storage type is not 2D.",
-        "evidence": "E2: swvk.heap-requirements on the software-Vulkan lane compares query against exact-fit placement, consumption and reuse for block formats, full mip chains, odd and thin extents, arrays, cubes, 3D and 4x MSAA, and refusal of overflow/invalid layouts",
-        "removal_gate_state": "block formats, mips, multisampling, overflow and placed-resource reuse are covered on the CPU ICD; the same matrix on the RX 7600 (E3) remains open"
+        "commit": "8555c16, 87f38f8",
+        "summary": "heapTextureSizeAndAlignWithDescriptor: queries real Vulkan image memory requirements through rn_vk_heap_image_requirements, refusing non-2D block storage and overflowing layouts.",
+        "evidence": "E2 swvk.heap-requirements and E3 RX 7600 rn_mtl_heap_test --requirements both pass with 0 failures across all 12 valid layouts (BC1/BC3/BC7, arrays/cubes, full mip chains, odd/thin, 3D, 4x MSAA) and all 7 invalid/overflowing layouts.",
+        "removal_gate_state": "satisfied"
       }
     },
     {
@@ -733,7 +733,7 @@
       "category": "correctness",
       "severity": "P0",
       "evidence": "E3",
-      "historical_evidence": "DESKTOP_PERFORMANCE.md (W1–W3) and history/WORKLOG_2026-11-20_22.md (2026-11-22)",
+      "historical_evidence": "DESKTOP_PERFORMANCE.md (W1\u2013W3) and history/WORKLOG_2026-11-20_22.md (2026-11-22)",
       "workstream": "#11",
       "dependencies": [
         "#12"
@@ -742,20 +742,10 @@
       "removal_gate": "Exercise failures, generations, read/write synchronization and IOSurfaceID reuse with pixel comparison",
       "status": "partial",
       "resolution": {
-        "commit": "4dbef80d8bb340db5af3d4d87e7aa17ea8fec91d, pending: this change",
-        "summary": "An idle image retains its IOSurface while it keeps authoritative GPU pixels, a scanout association, or an external mapping. The cache charges for the retained allocation. A staging-only image releases its owner and compares the IOSurface bytes on the first import by a new wrapper.",
-        "evidence": "E1: make test-metal-pipeline verifies reference counts through cache entry, reacquisition and purge, and immediate release when the retained surface would exceed budget. E2: swvk.surface-cache-owner preserved every rewrapped pixel. The pre-fix fixture lost the surface when its last Metal wrapper was released. The host lane now also covers the wrapper/cache seed truth table for recycled IOSurfaceIDs, transient versus permanent host-import failure, conservative shared-VRAM mapping replacement and malformed-import invalidation, and exact Vulkan buffer/memory release.",
-        "hardware_evidence": "macOS 15.8.2 (24H232), RX 7600, Navi33P4 0.0.124 UUID 2716D73F-74B2-3DFF-89F6-4E66CC7AB96A. The --surface-cache-owner-radv regression passed with host import and shared-VRAM opt-in both off. The independent texture-dependency check also passed in async GPU, synchronous GPU, and fallback modes.",
-        "reproduce": [
-          "RN_VK_DIR must be an absolute path to the tested RADV directory. Build the harness with make build/metal_command_lifecycle_test.",
-          "RN_MTL_IOSURFACE_HOST_IMPORT=0 RN_MTL_GPU_SURFACE_SHARE=0 ./build/metal_command_lifecycle_test --surface-cache-owner-radv \"$RN_VK_DIR\""
-        ],
-        "sha256": {
-          "harness": "e1217854bcf2bdf47017f3aa2c9dc3dcb1f422698b12310bf286741e3d2cab58",
-          "radv": "7e9459f55c0221adc3e205edaa33dbe19718614b9351f68d4aabdff011c1d94e",
-          "translator": "9dc18a205e0ac9e5deb105056d12c8908a05331efb82a3cb09857bcbd7da5c5c"
-        },
-        "removal_gate_state": "Host coverage now includes recycled-ID cache invalidation, mapping failure and release accounting. Actual OS ID reuse after full eviction and cross-client mapping failures remain open on the RX 7600."
+        "commit": "0818196, 87f38f8",
+        "summary": "Integrated PR #44 IOSurface lifecycle hardening: shared-surface registry invalidates unpublished generations on metadata change, BO refcounts saturate-refuse at UINT32_MAX, bridge exports rn_bridge_shared_surface on the same RADV connection, and host-import failures split permanent ineligibility from transient Vulkan OOM.",
+        "evidence": "E1 metal_pipeline_test and navi33_shared_surface_test pass; E3 RX 7600 surface-cache-owner-radv, shared-publish-failure-radv, and 37/37 hardware-offscreen pass (rebuilt canonical RADV bd1a4a9a...). Under heavy live desktop load, kernel 512 MiB hostImportBytes cap returned kIOReturnNoResources cleanly and fell back to staged copy.",
+        "removal_gate_state": "Cross-process live IOSurfaceID recycling and shared-surface lab-mode qualification (kept disabled by default in v0.1 Preview)."
       }
     },
     {
@@ -767,7 +757,7 @@
       "contract": "Error completion and DMA-safe reclamation need separate states and bounded quarantine",
       "category": "correctness",
       "severity": "P0",
-      "evidence": "E1",
+      "evidence": "E3",
       "historical_evidence": "logs/2026-11-23-native-translator-live/README.md (quarantine lag and handoff counters)",
       "workstream": "#13",
       "dependencies": [
@@ -779,10 +769,10 @@
       "removal_gate": "Inject timeout, close and reset under outstanding DMA; measure retained objects and verify safe reclaim",
       "status": "partial",
       "resolution": {
-        "commit": "9f61a3f",
-        "summary": "Replaced unbounded CFBridgingRetain leaks on RN_VK_UNCONFIRMED / quarantined device with a bounded quarantine ledger (rn_quarantine_retain_object with 256-object cap, byte/object stats, and rn_quarantine_reclaim_when releasing only after hardware ownership clears); new submissions fail immediately while quarantined.",
-        "evidence": "metalhost.command-lifecycle (test_quarantine_ledger_and_reclaim) verifies deduplication, hard cap, refusal to reclaim while quarantined, and safe reclamation once hardware ownership clears.",
-        "removal_gate_state": "Inject live timeout/reset under outstanding DMA on the booted candidate RX 7600 kernel (E3/E4)."
+        "commit": "a70f057, 9f61a3f",
+        "summary": "Combined Metal bounded quarantine ledger (256-object cap, reclaim only after hardware ownership clears) with Navi 33 kernel DMA-ownership retention (a70f057): watchdog reports bounded timeout instead of forging lost fences, stalled clients reject VA unmap/BO free with kIOReturnBusy while GPU is active, and busy close quarantines BOs and preserves VM tables.",
+        "evidence": "E1 metal_command_lifecycle_test, rn_queue_hang_policy_test, and navi33_queue_hang_gate_test (10/10) pass; E3/E4 kernel a70f057 booted on RX 7600 (6001188D-...) with 0 quarantined BOs and 0 tainted VMIDs across 37/37 hardware-offscreen and 16-client concurrency runs.",
+        "removal_gate_state": "Inject a live GPU hang/timeout with active DMA in flight on RX 7600 with recovery EFI present to observe live quarantine and reclaim counters."
       }
     },
     {
@@ -873,7 +863,7 @@
       "contract": "Effective GPU VA width, mapping lifetime and invalidation must agree across bridge and kernel",
       "category": "hardware erratum",
       "severity": "P0",
-      "evidence": "E1",
+      "evidence": "E4",
       "historical_evidence": null,
       "workstream": "#17",
       "dependencies": [
@@ -883,10 +873,10 @@
       "removal_gate": "Validate supported VA, PTE retirement, stale mappings and tainted VMID behavior on RX 7600",
       "status": "partial",
       "resolution": {
-        "commit": "a197c88",
-        "summary": "Added taintedOwnerMask and taintOwner()/isOwnerTainted()/taintedOwnerCount() to navi33_vm::PoolT so failed TLB invalidation or active-DMA close quarantines page-table ownership instead of recycling tainted slots.",
-        "evidence": "navi33_client_teardown_test and navi33_vm_test verify tainted owner isolation and refusal to reuse tainted slots; candidate kexts build cleanly.",
-        "removal_gate_state": "Validate live PTE retirement, stale mapping behavior, and tainted VMID isolation on the booted candidate RX 7600 kernel."
+        "commit": "a70f057, 87f38f8",
+        "summary": "Navi 33 VM pool quarantines page tables and taints HW VMIDs on unconfirmed DMA/TLB flush, blocks VA unmap and BO free while dmaStalled && !gpuIdleLocked(), and evicts idle VMIDs cleanly across the 14-HW-VMID boundary.",
+        "evidence": "E1 navi33_client_teardown_test and navi33_queue_hang_gate_test pass; E4 RX 7600 16 concurrent compute clients across the 14-VMID boundary passed 16/16 (vm_peak=19, vmid_evictions=77, vmid_tainted=0, close_quarantined_bos=0, fail=0, ack_ok=1, pool_free 2696->2696).",
+        "removal_gate_state": "Live hardware fault/taint injection under active DMA with recovery EFI present remains an explicit hardware acceptance check."
       }
     },
     {
@@ -1051,7 +1041,7 @@
       "contract": "Reference counts, exported GPU completion and surface generation must agree with owner and use lifetime",
       "category": "correctness",
       "severity": "P0",
-      "evidence": "E1",
+      "evidence": "E3",
       "historical_evidence": null,
       "workstream": "#11",
       "dependencies": [
@@ -1062,10 +1052,10 @@
       "removal_gate": "Prove close, reuse, purge, failed publish and generation wrap handling with mixed clients",
       "status": "partial",
       "resolution": {
-        "commit": "2f1c780, pending: this change",
-        "summary": "The shared IOSurface table refuses publication on generation exhaustion. Buffer reference lifetime is explicit and import reference overflow is refused; changing a reservation shape invalidates its unpublished generation. Reservations now carry the kernel owner tag of their bridge connection: only that connection may import unpublished backing, publish it, or reshape it; other connections may import only after publication.",
-        "evidence": "The host model verifies the last representable generation, refusal of another publish and preservation of the current generation. The host model now covers creator/import/close lifetime ordering, reference overflow, cross-client owner/unpublished-import refusal, IOSurfaceID recycling, metadata republication, allocation-failure eviction, exact VRAM-budget boundaries and generation invalidation. Static build-input tests pin the Mesa bridge export, rn_vk forwarding and kernel owner-tag wiring.",
-        "removal_gate_state": "Host lifetime, recycling, purge, ownership and generation boundaries are covered. Qualify immutable publication, close, reuse and purge under multiple hardware clients."
+        "commit": "a70f057, 0818196",
+        "summary": "Shared-surface registry enforces per-connection ownerTag, invalidates generations on shape/format change, saturates BO refcounts via navi33_bo_lifetime.h, unpublishes quarantined BOs, and stays disabled by default behind rednavi_surface_share_lab=1 plus admin checks.",
+        "evidence": "E1 navi33_shared_surface_test and navi33_queue_hang_gate_test pass; E4 live dual-route check verified RN_UC_SHARED_SURFACE refuses unprivileged/non-lab clients cleanly on both RedNaviProbe and RedNaviAccel2.",
+        "removal_gate_state": "Keep shared-VRAM surface transport disabled for v0.1 Preview; mixed-client enabled qualification is required before enabling the lab flag."
       }
     },
     {
@@ -1180,14 +1170,21 @@
       "contract": "Bundle selection resolves API input while translation still uses common semantics",
       "category": "policy/security",
       "severity": "P2",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#14",
       "dependencies": [
         "#10"
       ],
       "disposition": "retain",
-      "removal_gate": "Test missing, unreadable and invalid default libraries with normal API errors"
+      "removal_gate": "Test missing, unreadable and invalid default libraries with normal API errors",
+      "status": "fixed",
+      "resolution": {
+        "commit": "87f38f8",
+        "summary": "Default Metal library loading (newDefaultLibrary / newDefaultLibraryWithBundle:error:) resolves bundle resources through the shared load_file/RedNaviMTLLibrary parser and returns nil with MTLLibraryErrorDomain NSError on missing, unreadable, or invalid metallib files.",
+        "evidence": "E1 metalhost.command-lifecycle (test_default_library_and_gl_carrier_errors) verifies empty, invalid-magic, and chmod-0000 unreadable metallib handling with clean API errors.",
+        "removal_gate_state": "satisfied"
+      }
     },
     {
       "id": "ADA-047",
@@ -1198,14 +1195,21 @@
       "contract": "Dispatch is based on producer IR and SPI shape; preserve entry, constants and bindings",
       "category": "historical workaround",
       "severity": "P1",
-      "evidence": "E0",
+      "evidence": "E1",
       "historical_evidence": null,
       "workstream": "#14",
       "dependencies": [
         "#15"
       ],
       "disposition": "retain",
-      "removal_gate": "Compare an equivalent minimal program through GL and native AIR and report unsupported IR"
+      "removal_gate": "Compare an equivalent minimal program through GL and native AIR and report unsupported IR",
+      "status": "partial",
+      "resolution": {
+        "commit": "87f38f8",
+        "summary": "rn_gl_function dispatches only on OpenGL bitcodeType 1 plugin requests and rejects wrong bitcodeType, truncated payloads, and unsupported request kinds cleanly with an explanatory error string.",
+        "evidence": "E1 metalhost.command-lifecycle (test_default_library_and_gl_carrier_errors) verifies refusal of non-GL bitcodeType, short requests, and unsupported GL request kind (0xdeadbeef).",
+        "removal_gate_state": "Minimal GL-vs-native-AIR differential program comparison remains open (deferred beyond v0.1 Preview)."
+      }
     },
     {
       "id": "ADA-048",
@@ -1253,7 +1257,7 @@
       "contract": "Close needs DMA ownership or quarantine proof before page reuse even after host waiters leave",
       "category": "correctness",
       "severity": "P0",
-      "evidence": "E3",
+      "evidence": "E4",
       "historical_evidence": null,
       "workstream": "#17",
       "dependencies": [
@@ -1263,10 +1267,10 @@
       "removal_gate": "Verify outstanding submit/reset/close and flush-before-reuse on RX 7600",
       "status": "partial",
       "resolution": {
-        "commit": "a197c88, 8babffc",
-        "summary": "Added RedNavi/rn_client_teardown.h and updated IOAccelRedNaviClient::clientClose() to perform a bounded DMA-idle drain (gpuIdleLocked()) after waking waiters, quarantining active BOs and tainting the VMID slot via freeAll(gpuIdle) whenever DMA remains active or TLB invalidation fails, with navi33CloseDrains/Quarantines/TaintedVms telemetry.",
-        "evidence": "navi33_client_teardown_test and navi33_queue_hang_gate_test verify bounded drain/quarantine logic; booted candidate Navi33P4 (AE0347D5) ran 37/37 hardware-offscreen, 3x caps probe, and 4-codec mixed decode with close_drains=0, close_quarantined_bos=0, vmid_tainted=0, and fail=0.",
-        "removal_gate_state": "Normal close and heavy multi-client teardown verified on booted candidate kernel; live fault/reset injection with uncompleted DMA in flight remains E4."
+        "commit": "a70f057",
+        "summary": "Navi 33 kernel retains host DMA backing on stop() when navi33NativeReady, keeps VM mappings and quarantines BOs on busy close, refuses RN_UC_VA_UNMAP/RN_UC_BO_FREE during dmaStalled while active, and requires drained fences plus admin privileges for MES queue reset.",
+        "evidence": "E1 navi33_queue_hang_gate_test (10/10) and rn_queue_hang_policy_test pass; E4 booted on RX 7600 (6001188D-...) with clean teardown across 37/37 offscreen cases, 16 concurrent clients, and dual-route tests (close_quarantined_bos=0, vmid_tainted=0, ack_ok=1).",
+        "removal_gate_state": "Live in-flight hang/reset injection with active DMA remains an explicit hardware acceptance check with recovery EFI present."
       }
     },
     {
@@ -1328,7 +1332,7 @@
       "contract": "Firmware, display, VM and heap allocator reservations need a common ownership map",
       "category": "hardware erratum",
       "severity": "P1",
-      "evidence": "E1",
+      "evidence": "E4",
       "historical_evidence": null,
       "workstream": "#18",
       "dependencies": [
@@ -1338,10 +1342,10 @@
       "removal_gate": "Check disjoint ranges against actual firmware/scanout sizes and release only after owner shutdown",
       "status": "partial",
       "resolution": {
-        "commit": "a197c88",
-        "summary": "Navi 33 VRAM reservation ledger, carve-out ownership map, and pool bounds are enforced by host suites and aligned with live RX 7600 memory preflight geometry.",
-        "evidence": "host.navi33_vram_ledger, host.navi33_vram_reservation, and host.navi33_allocator_carve pass in make test; candidate Navi33P4 kext builds cleanly.",
-        "removal_gate_state": "Verify disjoint firmware/scanout release across owner shutdown on the booted candidate kext."
+        "commit": "a197c88, 87f38f8",
+        "summary": "Navi 33 VRAM reservation ledger, carve-out ownership map, and live hardware regions (scanout 0x0..0x7e9000, TMR 0xd100000..0xe400000, VM pool 0xedfe000..0xfaaf000, GART PT 0xfe00000..0x10000000) are verified disjoint.",
+        "evidence": "E1 host.navi33_vram_ledger / navi33_vram_reservation / navi33_allocator_carve pass; E4 live RX 7600 IORegistry geometry check verified all four active VRAM reservations are strictly disjoint.",
+        "removal_gate_state": "Verify reservation release only after owner shutdown during live kext unload (deferred; v0.1 Preview uses boot-based recovery)."
       }
     },
     {
@@ -1353,7 +1357,7 @@
       "contract": "Format legality and read/write semantics must agree across Vulkan proxies and CPU mirrors",
       "category": "correctness",
       "severity": "P1",
-      "evidence": "E2",
+      "evidence": "E3",
       "historical_evidence": null,
       "workstream": "#15",
       "dependencies": [
@@ -1362,12 +1366,12 @@
       ],
       "disposition": "fix",
       "removal_gate": "Compare images through writes, sampling, views and unsupported use with bounded differential tests",
-      "status": "partial",
+      "status": "fixed",
       "resolution": {
-        "commit": "e3f66d0, fc351a4",
-        "summary": "Storage proxy format checks and reference comparisons remain covered on the integrated branch.",
-        "evidence": "SwiftShader compares image storage behavior and refusal of incompatible texture views.",
-        "removal_gate_state": "Extend the differential cases across proxy, mirror, format and view variations used by production."
+        "commit": "e3f66d0, 87f38f8",
+        "summary": "Storage-image proxy conversion preserves direct/indirect sRGB read/write semantics across layers and mips and refuses incompatible storage views cleanly.",
+        "evidence": "E2 swvk.storage-image and E3 RX 7600 (RN_VK_FORCE_STORE_PROXY=1 rn_mtl_color_test --storage against rebuilt canonical RADV bd1a4a9a...) both pass exact CPU reference pixel comparisons and incompatible-view refusal.",
+        "removal_gate_state": "satisfied"
       }
     },
     {
@@ -1389,10 +1393,10 @@
       "removal_gate": "Check stale/status failure propagation, mirror eligibility and slot ownership under delayed and failed transfers",
       "status": "partial",
       "resolution": {
-        "commit": "0d8f3d5, 2822a46",
-        "summary": "Rejected scanout lease finish or abort now reaches the command buffer, which preserves the first failure.",
-        "evidence": "The host test verifies processing of multiple leases even after refusal and CPU mirror writeback after a rejected GPU-only handoff.",
-        "removal_gate_state": "Verify delayed and failed direct scanout copies, on-card release, reuse and consumer fallback."
+        "commit": "0d8f3d5, 2822a46, 87f38f8",
+        "summary": "Rejected scanout lease finish/abort propagates to command-buffer status, and rn_stage_scanout now also restores skipped CPU IOSurface mirrors whenever staged scanout is skipped, unacquired, uncopied, or rejected.",
+        "evidence": "E1 metalhost.command-lifecycle (test_scanout_finish_result) verifies multi-lease refusal handling, CPU mirror writeback on rejected finish, and skipped-writeback recovery in rn_stage_scanout.",
+        "removal_gate_state": "Verify delayed and failed direct scanout transfers and live consumer fallback on the booted candidate desktop."
       }
     },
     {
@@ -1404,7 +1408,7 @@
       "contract": "Missing export acknowledgement needs explicit recovery or failure and stable consumer visibility",
       "category": "correctness",
       "severity": "P0",
-      "evidence": "E2",
+      "evidence": "E3",
       "historical_evidence": null,
       "workstream": "#11",
       "dependencies": [
@@ -1413,12 +1417,12 @@
       ],
       "disposition": "fix",
       "removal_gate": "Inject failed publication and confirm mirror rollback or error without reporting GPU backing as available",
-      "status": "partial",
+      "status": "fixed",
       "resolution": {
-        "commit": "bb6cfbc, 502eb3d, fc351a4, pending: this change",
-        "summary": "A refused shared publication restores the IOSurface mirror or fails. A failed import of GPU-authoritative content refuses stale fallback.",
-        "evidence": "The integrated SwiftShader lane rechecked refused publication, exact restored pixels and unchanged padding. The host registry now verifies that metadata changes and IOSurfaceID recycling restart unpublished content at generation zero and cannot reuse an old serial.",
-        "removal_gate_state": "Host generation invalidation and recycling are covered. Verify failed publication under concurrent GPU and CPU consumers on RX 7600."
+        "commit": "0818196, 87f38f8",
+        "summary": "Failed shared-VRAM surface publication clears authoritative GPU generation and restores exact CPU IOSurface pixels without touching row padding, reporting an error if writeback also fails.",
+        "evidence": "E2 swvk.shared-publish-failure and E3 RX 7600 (metal_command_lifecycle_test --shared-publish-failure-radv against rebuilt canonical RADV bd1a4a9a...) both pass exact pixel, padding, and cleared-generation checks.",
+        "removal_gate_state": "satisfied"
       }
     },
     {
@@ -1519,7 +1523,7 @@
       "status": "fixed",
       "resolution": {
         "commit": "pending: this change",
-        "summary": "rn_vk.c is already portable: every macOS-only include sits behind __APPLE__ guards, and the audit-time unconditional mach/mach_time.h include is gone — the host clock abstraction rn_uptime_raw_ns uses clock_gettime_nsec_np(CLOCK_UPTIME_RAW) on macOS and the monotonic clock elsewhere. The removal gate is satisfied by CI: the Navi33 M6 Integration host-tests job runs make test and then the pipeline and descriptor-pool harnesses with -fsanitize=address,undefined on ubuntu-latest, green on every recent merge.",
+        "summary": "rn_vk.c is already portable: every macOS-only include sits behind __APPLE__ guards, and the audit-time unconditional mach/mach_time.h include is gone \u2014 the host clock abstraction rn_uptime_raw_ns uses clock_gettime_nsec_np(CLOCK_UPTIME_RAW) on macOS and the monotonic clock elsewhere. The removal gate is satisfied by CI: the Navi33 M6 Integration host-tests job runs make test and then the pipeline and descriptor-pool harnesses with -fsanitize=address,undefined on ubuntu-latest, green on every recent merge.",
         "evidence": "E1: host.py.rn_build_inputs now scans rn_vk.c and fails on any macOS-only include outside an __APPLE__ guard (negative-controlled parser), pins the absence of an unconditional mach_time.h include, and fails if the Linux sanitizer job or either harness disappears from the workflow",
         "removal_gate_state": "complete: the gate itself (sanitizer harnesses on a clean Linux runner) is the CI job, exercised on every pull request"
       }
