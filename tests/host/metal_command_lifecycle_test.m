@@ -113,8 +113,8 @@ static void test_metal4_recording(void) {
     [commandSet removeAllAllocations];
     [commandSet commit];
     assert(!commandSet.allocatedSize && !commandSet.allocationCount);
-    assert(firstBackend->metal4Allocations.count == 2 && [firstBackend->metal4Allocations containsObject:buffer]);
-    assert(secondBackend->metal4Allocations.count == 1 && [secondBackend->metal4Allocations containsObject:queueBuffer]);
+    assert(firstBackend->metal4Allocations.count == 2 && [firstBackend->metal4Allocations containsObject:(id)buffer]);
+    assert(secondBackend->metal4Allocations.count == 1 && [secondBackend->metal4Allocations containsObject:(id)queueBuffer]);
     expect_metal4_rejection(^{ [allocator reset]; });
     dispatch_semaphore_signal(firstBackend->finish);
     assert(!dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
