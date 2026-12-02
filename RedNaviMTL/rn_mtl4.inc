@@ -739,6 +739,7 @@ NS_ASSUME_NONNULL_BEGIN
         if (!backing) return nil;
         RNRenderPass *renderPass = [(RedNaviMTLRenderCommandEncoder *)backing renderPass];
         renderPass->visibilityPolicy = visibilityPolicy;
+        renderPass->supportsColorAttachmentMapping = descriptor.supportColorAttachmentMapping;
         encoderOpen = YES;
         return [[RNMetal4RenderEncoder alloc] initWithCommandBuffer:self backing:backing
             depthFormat:pass.depthAttachment.texture.pixelFormat stencilFormat:pass.stencilAttachment.texture.pixelFormat];

@@ -177,7 +177,9 @@ static id<MTLFunction> _Nullable rn_mtl4_library_function(id<MTLDevice> device,
         rn_mtl4_has_static_links(descriptor.vertexStaticLinkingDescriptor) ||
         rn_mtl4_has_static_links(descriptor.fragmentStaticLinkingDescriptor) ||
         dynamicLinking || options.lookupArchives.count || descriptor.supportIndirectCommandBuffers ||
-        descriptor.maxVertexAmplificationCount > 1 || descriptor.colorAttachmentMappingState ||
+        descriptor.maxVertexAmplificationCount > 1 ||
+        (descriptor.colorAttachmentMappingState != MTL4LogicalToPhysicalColorAttachmentMappingStateIdentity &&
+         descriptor.colorAttachmentMappingState != MTL4LogicalToPhysicalColorAttachmentMappingStateInherited) ||
         descriptor.options.shaderReflection || descriptor.options.shaderValidation == MTLShaderValidationEnabled) {
         rn_mtl4_library_error(error, @"The render pipeline descriptor requests features unavailable in RedNavi Metal 4");
         return nil;
@@ -211,7 +213,8 @@ static id<MTLFunction> _Nullable rn_mtl4_library_function(id<MTLDevice> device,
         target.writeMask = source.writeMask;
     }
     id<MTLRenderPipelineState> state = [_device newRenderPipelineStateWithDescriptor:legacy error:error];
-    return state ? [[RNMetal4RenderPipeline alloc] initWithTemplate:legacy state:state] : nil;
+    return state ? [[RNMetal4RenderPipeline alloc] initWithTemplate:legacy state:state
+        inheritsColorMapping:descriptor.colorAttachmentMappingState == MTL4LogicalToPhysicalColorAttachmentMappingStateInherited] : nil;
 }
 - (id<MTL4CompilerTask>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
            compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options

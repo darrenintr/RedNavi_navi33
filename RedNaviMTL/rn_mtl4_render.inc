@@ -10,8 +10,7 @@ static BOOL rn_mtl4_render_texture(id<MTLTexture> _Nullable texture, id<MTLDevic
 static MTLRenderPassDescriptor * _Nullable rn_mtl4_render_pass(id<MTLDevice> device, MTL4RenderPassDescriptor *descriptor,
     rn_vk_visibility_policy *visibilityPolicy) {
     if (!descriptor || descriptor.rasterizationRateMap || descriptor.imageblockSampleLength || descriptor.threadgroupMemoryLength ||
-        descriptor.tileWidth || descriptor.tileHeight ||
-        descriptor.supportColorAttachmentMapping || [descriptor getSamplePositions:NULL count:0])
+        descriptor.tileWidth || descriptor.tileHeight || [descriptor getSamplePositions:NULL count:0])
         return nil;
     MTLRenderPassDepthAttachmentDescriptor *depth = descriptor.depthAttachment;
     MTLRenderPassStencilAttachmentDescriptor *stencil = descriptor.stencilAttachment;
@@ -47,8 +46,9 @@ static MTLRenderPassDescriptor * _Nullable rn_mtl4_render_pass(id<MTLDevice> dev
 // Metal 4 moves depth and stencil formats from the pipeline descriptor to
 // the render pass. Cache a legacy pipeline per compatible attachment pair.
 @interface RNMetal4RenderPipeline : NSObject <MTLRenderPipelineState>
+@property (readonly) BOOL inheritsColorAttachmentMapping;
 - (instancetype)initWithTemplate:(MTLRenderPipelineDescriptor *)baseTemplate
-                           state:(id<MTLRenderPipelineState>)state;
+                           state:(id<MTLRenderPipelineState>)state inheritsColorMapping:(BOOL)inherits;
 - (nullable id<MTLRenderPipelineState>)stateForDepthFormat:(MTLPixelFormat)depth
                                             stencilFormat:(MTLPixelFormat)stencil
                                                      error:(NSError * _Nullable * _Nullable)error;
@@ -60,10 +60,11 @@ static MTLRenderPassDescriptor * _Nullable rn_mtl4_render_pass(id<MTLDevice> dev
     NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *_variants;
 }
 - (instancetype)initWithTemplate:(MTLRenderPipelineDescriptor *)baseTemplate
-                           state:(id<MTLRenderPipelineState>)state {
+                           state:(id<MTLRenderPipelineState>)state inheritsColorMapping:(BOOL)inherits {
     if ((self = [super init])) {
         _template = [baseTemplate copy];
         _base = state;
+        _inheritsColorAttachmentMapping = inherits;
         _variants = [NSMutableDictionary new];
     }
     return self;
@@ -98,6 +99,24 @@ static MTLRenderPassDescriptor * _Nullable rn_mtl4_render_pass(id<MTLDevice> dev
 
 static BOOL rn_mtl4_is_render_pipeline(id<MTLRenderPipelineState> _Nullable state) {
     return object_getClass(state) == [RNMetal4RenderPipeline class];
+}
+
+static BOOL rn_mtl4_pipeline_inherits_color_mapping(id<MTLRenderPipelineState> state) {
+    return rn_mtl4_is_render_pipeline(state) && ((RNMetal4RenderPipeline *)state).inheritsColorAttachmentMapping;
+}
+
+static BOOL rn_mtl4_read_color_mapping(MTLLogicalToPhysicalColorAttachmentMap * _Nullable map, uint32_t *out) {
+    uint32_t mapping = RN_VK_COLOR_MAP_IDENTITY;
+    if (map) {
+        mapping = 0;
+        for (NSUInteger i = 0; i < 8; i++) {
+            const NSUInteger physical = [map getPhysicalIndexForLogicalIndex:i];
+            if (physical >= 8) return NO;
+            mapping |= (uint32_t)physical << (3 * i);
+        }
+    }
+    *out = mapping;
+    return YES;
 }
 
 static id<MTLRenderPipelineState> _Nullable rn_mtl4_resolve_render_pipeline(id<MTLRenderPipelineState> state,
@@ -137,10 +156,20 @@ static id<MTLRenderPipelineState> _Nullable rn_mtl4_resolve_render_pipeline(id<M
 - (nullable id<MTL4CommandBuffer>)commandBuffer { return _owner; }
 - (NSUInteger)tileWidth { return 0; }
 - (NSUInteger)tileHeight { return 0; }
+- (void)setColorAttachmentMap:(nullable MTLLogicalToPhysicalColorAttachmentMap *)map {
+    rn_mtl4_require(_owner && _backing, @"Render encoder has ended");
+    RedNaviMTLRenderCommandEncoder *backing = (RedNaviMTLRenderCommandEncoder *)_backing;
+    RNRenderPass *pass = [backing renderPass];
+    rn_mtl4_require(pass && pass->supportsColorAttachmentMapping, @"Render pass did not enable color attachment mapping");
+    uint32_t mapping = 0;
+    rn_mtl4_require(rn_mtl4_read_color_mapping(map, &mapping), @"Color attachment map indices must be between 0 and 7");
+    [backing setDrawColorAttachmentMapping:mapping];
+}
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipeline {
     RNMetal4CommandBuffer *owner = _owner;
     rn_mtl4_require(owner && _backing, @"Render encoder has ended");
     const BOOL metal4Pipeline = rn_mtl4_is_render_pipeline(pipeline);
+    const BOOL inheritsColorMapping = rn_mtl4_pipeline_inherits_color_mapping(pipeline);
     rn_mtl4_require((metal4Pipeline || [pipeline isKindOfClass:[RedNaviMTLRenderPipelineState class]]) &&
                     pipeline.device == owner.device,
                     @"Render pipeline belongs to another device");
@@ -154,6 +183,7 @@ static id<MTLRenderPipelineState> _Nullable rn_mtl4_resolve_render_pipeline(id<M
                     @"Render pipeline does not match the pass attachments");
     _pipeline = state;
     [_backing setRenderPipelineState:pipeline];
+    [(RedNaviMTLRenderCommandEncoder *)_backing setInheritsColorAttachmentMapping:inheritsColorMapping];
 }
 NS_ASSUME_NONNULL_END
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)state {

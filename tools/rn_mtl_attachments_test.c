@@ -332,6 +332,69 @@ out:
     return ok;
 }
 
+static int test_color_attachment_mapping(rn_vk *vk) {
+    const rn_vk_render_desc desc = {
+        .vs = (const uint32_t *)draw_vert_spv, .vs_bytes = sizeof(draw_vert_spv),
+        .fs = (const uint32_t *)draw_frag_spv, .fs_bytes = sizeof(draw_frag_spv),
+        .ntargets = 1, .target_formats = {RN_VK_BGRA8}, .topology = 3, .blend = {{.write_mask = 1}},
+    };
+    const rn_vk_color_layout identity = {
+        .mapping = RN_VK_COLOR_MAP_IDENTITY, .count = 3, .formats = {RN_VK_BGRA8, 0, RN_VK_BGRA8},
+    };
+    rn_vk_color_layout remapped = identity;
+    remapped.mapping |= 2; // logical output 0 to physical attachment 2
+    rn_vk_render *left = rn_vk_render_create_mapped(vk, &desc, &remapped);
+    rn_vk_render *right = rn_vk_render_create_mapped(vk, &desc, &identity);
+    rn_vk_image *first = rn_vk_image_create(vk, RN_VK_BGRA8, 16, 16);
+    rn_vk_image *last = rn_vk_image_create(vk, RN_VK_BGRA8, 16, 16);
+    const rn_vk_target targets[3] = {
+        {.image = first, .clear = 1, .color = {0, 1, 0, 1}},
+        {0},
+        {.image = last, .clear = 1, .color = {0, 0, 1, 1}},
+    };
+    const rn_vk_draw draws[2] = {
+        {.pipe = left, .vertex_count = 3, .has_scissor = 1, .scissor = {1, 12, 2, 2}},
+        {.pipe = right, .vertex_count = 3, .has_scissor = 1, .scissor = {4, 12, 2, 2}},
+    };
+    int ok = left && right && first && last;
+    if (ok) {
+        rn_vk_render_batch *batch = rn_vk_render_batch_begin(vk);
+        ok = batch && !rn_vk_render_pass(batch, targets, 3, draws, 2);
+        if (ok) ok = !rn_vk_render_batch_finish(batch);
+        else if (batch) rn_vk_render_batch_abort(batch);
+    }
+    if (ok) {
+        ok = rn_vk_image_sync_to_host(vk, first) && rn_vk_image_sync_to_host(vk, last);
+        const uint32_t *front = rn_vk_image_staging(first), *back = rn_vk_image_staging(last);
+        for (unsigned y = 0; ok && y < 16; y++)
+            for (unsigned x = 0; ok && x < 16; x++) {
+                const uint32_t frontColor = y >= 12 && y < 14 && x >= 4 && x < 6 ? 0xffffff00u : 0xff00ff00u;
+                const uint32_t backColor = y >= 12 && y < 14 && x >= 1 && x < 3 ? 0xffff00ffu : 0xff0000ffu;
+                ok = front[y * 16 + x] == frontColor && back[y * 16 + x] == backColor;
+            }
+    }
+    rn_vk_color_layout inconsistent = remapped;
+    inconsistent.formats[2] = RN_VK_RGBA8;
+    rn_vk_render *invalid = rn_vk_render_create_mapped(vk, &desc, &inconsistent);
+    if (invalid) { rn_vk_render_destroy(vk, invalid); ok = 0; }
+    rn_vk_render_desc duplicate = desc;
+    duplicate.ntargets = 3;
+    duplicate.target_formats[2] = RN_VK_BGRA8;
+    invalid = rn_vk_render_create_mapped(vk, &duplicate, &remapped);
+    if (invalid) { rn_vk_render_destroy(vk, invalid); ok = 0; }
+    rn_vk_render_desc coverage = desc;
+    coverage.alpha_to_coverage = 1;
+    invalid = rn_vk_render_create_mapped(vk, &coverage, &remapped);
+    if (invalid) { rn_vk_render_destroy(vk, invalid); ok = 0; }
+    if (last) rn_vk_image_destroy(vk, last);
+    if (first) rn_vk_image_destroy(vk, first);
+    if (right) rn_vk_render_destroy(vk, right);
+    if (left) rn_vk_render_destroy(vk, left);
+    if (ok) puts("Color attachment mapping: sparse physical slots, per-draw changes, write masks and format validation");
+    else fprintf(stderr, "color attachment mapping failed: %s\n", rn_vk_last_error(vk));
+    return ok;
+}
+
 static int test_render_timestamps(rn_vk *vk) {
     const uint64_t guard = 0xDEADBEEFDEADBEEFull;
     rn_vk_image *image = rn_vk_image_create(vk, RN_VK_BGRA8, 16, 16);
@@ -418,6 +481,16 @@ int main(int argc, char **argv) {
         rn_vk *vk = rn_vk_open(argv[2], error, sizeof(error));
         if (!vk) { fprintf(stderr, "%s\n", error); return 1; }
         const int ok = test_render_timestamps(vk);
+        rn_vk_close(vk);
+        return ok ? 0 : 1;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "--color-attachment-map")) {
+        if (argc != 3) { fprintf(stderr, "usage: %s --color-attachment-map DIR\n", argv[0]); return 2; }
+        if (!rn_test_swiftshader_dir(argv[2])) return 2;
+        char error[256];
+        rn_vk *vk = rn_vk_open(argv[2], error, sizeof(error));
+        if (!vk) { fprintf(stderr, "%s\n", error); return 1; }
+        const int ok = test_color_attachment_mapping(vk);
         rn_vk_close(vk);
         return ok ? 0 : 1;
     }

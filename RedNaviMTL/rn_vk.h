@@ -387,6 +387,15 @@ typedef struct {
     uint32_t fs_required_subgroup_size;                // Vulkan 1.3 subgroupSizeControl: 0 = driver default, else pinned width
 } rn_vk_render_desc;
 rn_vk_render *rn_vk_render_create(rn_vk *vk, const rn_vk_render_desc *d);   // NULL: RADV refused it
+// Each three-bit field selects the physical slot for the corresponding
+// logical color output.
+#define RN_VK_COLOR_MAP_IDENTITY 0x00fac688u
+#define RN_VK_COLOR_MAP_MASK 0x00ffffffu
+typedef struct {
+    uint32_t mapping, count;
+    int formats[8];
+} rn_vk_color_layout;
+rn_vk_render *rn_vk_render_create_mapped(rn_vk *vk, const rn_vk_render_desc *logical, const rn_vk_color_layout *layout);
 void rn_vk_render_destroy(rn_vk *vk, rn_vk_render *r);
 
 // Depth and stencil state of a draw, in Vulkan's numbers (VkCompareOp, VkStencilOp: Metal's MTLCompareFunction and MTLStencilOperation have the same values). All zero: no depth test, no depth

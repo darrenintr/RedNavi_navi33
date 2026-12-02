@@ -6112,6 +6112,123 @@ fail:
     return NULL;
 }
 
+// The Vulkan pass, clears, and resolves stay in physical order. Rewrite only
+// fragment output decorations so a new draw can change the map in that pass.
+static int remap_fragment_locations(uint32_t *code, size_t words, const unsigned physical[8]) {
+    enum {
+        OP_TYPE_POINTER = 32, OP_VARIABLE = 59, OP_DECORATE = 71, OP_MEMBER_DECORATE = 72,
+        OP_DECORATION_GROUP = 73, OP_GROUP_DECORATE = 74, OP_GROUP_MEMBER_DECORATE = 75,
+        STORAGE_OUTPUT = 3, DECORATION_LOCATION = 30, DECORATION_INDEX = 32,
+    };
+    const uint32_t outputVariable = 1u << 30, outputStruct = 1u << 31;
+    if (words < 5 || code[0] != 0x07230203u || !code[3] || code[3] > (1u << 22)) return 0;
+    const uint32_t bound = code[3];
+    uint32_t *ids = calloc(bound, sizeof(*ids));
+    if (!ids) return 0;
+    int valid = 0;
+    for (size_t i = 5; i < words;) {
+        const unsigned op = code[i] & 0xffff, len = code[i] >> 16;
+        if (!len || len > words - i) goto done;
+        if (op == OP_TYPE_POINTER && len == 4 && code[i + 2] == STORAGE_OUTPUT) {
+            if (code[i + 1] >= bound || code[i + 3] >= bound) goto done;
+            ids[code[i + 1]] = code[i + 3];
+        } else if (op == OP_VARIABLE && len >= 4 && code[i + 3] == STORAGE_OUTPUT) {
+            if (code[i + 1] >= bound || code[i + 2] >= bound || !ids[code[i + 1]]) goto done;
+            const uint32_t pointee = ids[code[i + 1]];
+            if (pointee >= bound) goto done;
+            ids[pointee] |= outputStruct;
+            ids[code[i + 2]] = outputVariable;
+        } else if (op == OP_DECORATION_GROUP || op == OP_GROUP_DECORATE || op == OP_GROUP_MEMBER_DECORATE) {
+            // Output Locations in grouped decorations are not emitted by AIR.
+            goto done;
+        }
+        i += len;
+    }
+    for (size_t i = 5; i < words;) {
+        const unsigned op = code[i] & 0xffff, len = code[i] >> 16;
+        if ((op == OP_DECORATE || op == OP_MEMBER_DECORATE) && len > 1) {
+            const unsigned member = op == OP_MEMBER_DECORATE;
+            const uint32_t target = code[i + 1];
+            if (target >= bound) goto done;
+            if (ids[target] & (member ? outputStruct : outputVariable)) {
+                const unsigned dec = 2 + member;
+                if (len <= dec) goto done;
+                if (code[i + dec] == DECORATION_LOCATION) {
+                    if (len != dec + 2 || code[i + dec + 1] >= 8) goto done;
+                    code[i + dec + 1] = physical[code[i + dec + 1]];
+                } else if (code[i + dec] == DECORATION_INDEX) {
+                    if (len != dec + 2 || (code[i + dec + 1] && physical[0] != 0)) goto done;
+                }
+            }
+        }
+        i += len;
+    }
+    valid = 1;
+done:
+    free(ids);
+    return valid;
+}
+
+rn_vk_render *rn_vk_render_create_mapped(rn_vk *vk, const rn_vk_render_desc *logical, const rn_vk_color_layout *layout) {
+    if (!vk || !logical || !layout || (layout->mapping & ~RN_VK_COLOR_MAP_MASK) ||
+        logical->ntargets > 8 || layout->count > 8) return NULL;
+    vk->err[0] = 0;
+    rn_vk_render_desc desc = *logical;
+    desc.ntargets = layout->count;
+    memcpy(desc.target_formats, layout->formats, sizeof(desc.target_formats));
+    memset(desc.blend, 0, sizeof(desc.blend));
+    unsigned physical[8], used = 0;
+    for (unsigned i = 0; i < 8; i++) {
+        const unsigned dst = (layout->mapping >> (3 * i)) & 7;
+        physical[i] = dst;
+        if (i >= logical->ntargets || !logical->target_formats[i]) continue;
+        if ((used & (1u << dst)) || dst >= desc.ntargets || desc.target_formats[dst] != logical->target_formats[i]) {
+            vk_err(vk, "logical color output %u cannot use physical attachment %u (format mismatch or duplicate destination)", i, dst);
+            return NULL;
+        }
+        desc.blend[dst] = logical->blend[i];
+        used |= 1u << dst;
+    }
+    // A shader can declare unused outputs. Keep their locations distinct
+    // from active outputs, with writes masked off at their physical slots.
+    int remap = 0;
+    for (unsigned i = 0; i < 8; i++) {
+        if (i >= logical->ntargets || !logical->target_formats[i]) {
+            if (used & (1u << physical[i])) physical[i] = (unsigned)__builtin_ctz(~used & 0xffu);
+            used |= 1u << physical[i];
+        }
+        remap |= physical[i] != i;
+    }
+    if (logical->alpha_to_coverage && physical[0] != 0) {
+        vk_err(vk, "Vulkan alpha-to-coverage requires logical color output 0 at physical attachment 0");
+        return NULL;
+    }
+    // Metal's mapping applies to fragment outputs. Framebuffer-fetch inputs
+    // still address the physical attachments described by the pass.
+    for (unsigned i = 0; i < logical->nfbind; i++) {
+        if (logical->fbinds[i].kind != RN_VK_INPUT_ATTACHMENT) continue;
+        const unsigned src = logical->fbinds[i].input_attachment_index;
+        if (src >= desc.ntargets || desc.target_formats[src] != logical->target_formats[src]) {
+            vk_err(vk, "physical framebuffer-fetch input %u does not match the pipeline's format", src);
+            return NULL;
+        }
+    }
+    uint32_t *code = NULL;
+    if (remap && desc.fs_bytes) {
+        if (desc.fs_bytes % sizeof(*code) || !desc.fs || !(code = malloc(desc.fs_bytes))) return NULL;
+        memcpy(code, desc.fs, desc.fs_bytes);
+        if (!remap_fragment_locations(code, desc.fs_bytes / sizeof(*code), physical)) {
+            vk_err(vk, "fragment module has unsupported color-output decorations for attachment mapping");
+            free(code);
+            return NULL;
+        }
+        desc.fs = code;
+    }
+    rn_vk_render *pipeline = rn_vk_render_create(vk, &desc);
+    free(code);
+    return pipeline;
+}
+
 void rn_vk_render_destroy(rn_vk *vk, rn_vk_render *r) {
     if (!r || vk->quarantined) return;
     if (r->rp) fb_cache_invalidate_rp(vk, r->rp);

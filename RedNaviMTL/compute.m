@@ -2671,6 +2671,9 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
 - (rn_vk_render *)renderForPrimitive:(unsigned)prim cull:(unsigned)cull clockwise:(BOOL)cw depthClamp:(BOOL)depthClamp polygonLine:(BOOL)polygonLine depth:(const rn_vk_depth_state *)depth;
 - (rn_vk_render *)renderForPrimitive:(unsigned)prim cull:(unsigned)cull clockwise:(BOOL)cw depthClamp:(BOOL)depthClamp polygonLine:(BOOL)polygonLine
                        provokingLast:(BOOL)provokingLast multiViewport:(BOOL)multiViewport dynamicVstride:(BOOL)dynVstride depth:(const rn_vk_depth_state *)depth;
+- (rn_vk_render *)renderForPrimitive:(unsigned)prim cull:(unsigned)cull clockwise:(BOOL)cw depthClamp:(BOOL)depthClamp polygonLine:(BOOL)polygonLine
+                       provokingLast:(BOOL)provokingLast multiViewport:(BOOL)multiViewport dynamicVstride:(BOOL)dynVstride
+                               depth:(const rn_vk_depth_state *)depth colors:(const rn_vk_color_layout *)colors;
 @end
 @implementation RedNaviMTLRenderPipelineState
 + (void)load { class_addProtocol(self, @protocol(MTLRenderPipelineState)); }
@@ -2697,6 +2700,12 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
 }
 - (rn_vk_render *)renderForPrimitive:(unsigned)prim cull:(unsigned)cull clockwise:(BOOL)cw depthClamp:(BOOL)depthClamp polygonLine:(BOOL)polygonLine
                        provokingLast:(BOOL)provokingLast multiViewport:(BOOL)multiViewport dynamicVstride:(BOOL)dynVstride depth:(const rn_vk_depth_state *)depth {
+    return [self renderForPrimitive:prim cull:cull clockwise:cw depthClamp:depthClamp polygonLine:polygonLine
+       provokingLast:provokingLast multiViewport:multiViewport dynamicVstride:dynVstride depth:depth colors:NULL];
+}
+- (rn_vk_render *)renderForPrimitive:(unsigned)prim cull:(unsigned)cull clockwise:(BOOL)cw depthClamp:(BOOL)depthClamp polygonLine:(BOOL)polygonLine
+                       provokingLast:(BOOL)provokingLast multiViewport:(BOOL)multiViewport dynamicVstride:(BOOL)dynVstride
+                               depth:(const rn_vk_depth_state *)depth colors:(const rn_vk_color_layout *)colors {
     if (dead || prim > 4 || cull > 2) return NULL;
     rn_vk *vk = rn_vk_shared();
     const BOOL dynRenderState = vk && rn_vk_supports_dynamic_render_state(vk);
@@ -2713,7 +2722,7 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
     }
     const BOOL wantDynStride = dynamicVstride || dynVstride;
     const unsigned key = prim * 6 + cull * 2 + (cw ? 1 : 0);
-    const BOOL useVariantMap = (!dynRenderState && depthFormat) || depthClamp || polygonLine || provokingLast || multiViewport || wantDynStride;
+    const BOOL useVariantMap = (!dynRenderState && depthFormat) || depthClamp || polygonLine || provokingLast || multiViewport || wantDynStride || colors;
     if (!useVariantMap) {
         rn_vk_render *cached = atomic_load_explicit(&byKey[key], memory_order_acquire);
         if (cached) return cached;
@@ -2727,8 +2736,11 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
             uint32_t primitiveKey;
             uint8_t depthClamp, polygonLine, provokingLast, multiViewport, dynStride, pad[3];
             rn_vk_depth_state state;
+            uint32_t remapsColorAttachments;
+            rn_vk_color_layout colors;
         } descKey = {
-            key, depthClamp ? 1 : 0, polygonLine ? 1 : 0, provokingLast ? 1 : 0, multiViewport ? 1 : 0, wantDynStride ? 1 : 0, {0, 0, 0}, depthState};
+            key, depthClamp ? 1 : 0, polygonLine ? 1 : 0, provokingLast ? 1 : 0, multiViewport ? 1 : 0, wantDynStride ? 1 : 0,
+            {0, 0, 0}, depthState, colors != NULL, colors ? *colors : (rn_vk_color_layout){0}};
         variantKey = [NSData dataWithBytes:&descKey length:sizeof(descKey)];
         NSValue *v = depthVariants[variantKey];
         if (v) return v.pointerValue;
@@ -2758,7 +2770,7 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
     d.fs_required_subgroup_size = fsRequiredSubgroupSize;
     for (unsigned i = 0; i < nt; i++) { d.target_formats[i] = tfmt[i]; d.blend[i] = blend[i]; }
     d.nvattr = nvattr; d.vattrs = vattr; d.nvlayout = nvlayout; d.vlayouts = vlayout;
-    rn_vk_render *result = rn_vk_render_create(vk, &d);
+    rn_vk_render *result = colors ? rn_vk_render_create_mapped(vk, &d, colors) : rn_vk_render_create(vk, &d);
     if (result && variantKey) {
         if (!depthVariants) depthVariants = [NSMutableDictionary new];
         depthVariants[variantKey] = [NSValue valueWithPointer:result];
@@ -2828,6 +2840,7 @@ static void rn_slab_splice(RNByteSlab **dst, RNByteSlab **src) {
 
 // One recorded draw: the pipeline and what was bound to each stage at that time.
 // Resource pointers are non-owning; RNRenderPass->retained holds strong references until dealloc.
+enum { RN_DRAW_MAPPED_COLORS = 1u << 24 };
 typedef struct RNDraw {
     __unsafe_unretained RedNaviMTLRenderPipelineState *pso;
     BOOL hasMasks;
@@ -2869,6 +2882,7 @@ typedef struct RNDraw {
     float depthBias[3];
     uint32_t visibilityMode;
     uint64_t visibilityOffset;
+    uint32_t colorAttachmentMapping;               // packed mapping plus RN_DRAW_MAPPED_COLORS
 } RNDraw;
 
 // A depth stencil state: the compare functions and stencil operations in Vulkan's numbers (they are Metal's). The stencil reference values are the encoder's, put in when a draw is recorded.
@@ -3004,6 +3018,7 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
     uint32_t stencilValue;
     RedNaviMTLBuffer *visibilityBuffer;
     rn_vk_visibility_policy visibilityPolicy;
+    BOOL supportsColorAttachmentMapping;
     uint32_t attachmentlessW, attachmentlessH, attachmentlessSamples;
     RNDraw *draws;
     uint32_t drawCount, drawCap;
@@ -3024,6 +3039,25 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
     if (retainedSet) CFRelease(retainedSet);
 }
 @end
+
+static rn_vk_render *rn_render_pipeline_for_draw(RNRenderPass *pass, const RNDraw *draw) {
+    RedNaviMTLRenderPipelineState *pipeline = draw->pso;
+    BOOL dynamicStride = pipeline->dynamicVstride;
+    for (unsigned i = 0; !dynamicStride && i < pipeline->nvlayout; i++)
+        dynamicStride = (draw->vstrideMask & (1u << pipeline->vlayout[i].binding)) != 0;
+    const BOOL mapped = (draw->colorAttachmentMapping & RN_DRAW_MAPPED_COLORS) != 0;
+    rn_vk_color_layout colors = {0};
+    if (mapped) {
+        colors.mapping = draw->colorAttachmentMapping & RN_VK_COLOR_MAP_MASK;
+        colors.count = pass->nt;
+        for (unsigned i = 0; i < pass->nt; i++)
+            if (pass->tex[i]) colors.formats[i] = rn_vk_format_of(pass->tex[i]->pf);
+    }
+    return [pipeline renderForPrimitive:draw->prim cull:draw->cull clockwise:draw->clockwise
+        depthClamp:draw->depthClamp polygonLine:draw->polygonLine provokingLast:draw->provokingLast
+        multiViewport:draw->nviewports > 1 || draw->nscissors > 1 dynamicVstride:dynamicStride
+        depth:&draw->depth colors:mapped ? &colors : NULL];
+}
 
 static inline void rn_pass_retain(RNRenderPass *pass, id obj) {
     if (!obj) return;
@@ -4446,6 +4480,8 @@ static uint32_t rn_depth_resolve_mode(MTLMultisampleDepthResolveFilter f);
     float depthBias[3];
     uint32_t visibilityMode;
     uint64_t visibilityOffset;
+    uint32_t colorAttachmentMapping;
+    BOOL inheritsColorAttachmentMapping;
     NSMutableArray<RNFenceOp *> *fenceUpdates;
     NSString *label_;
     BOOL ended;
@@ -4461,6 +4497,8 @@ static uint32_t rn_depth_resolve_mode(MTLMultisampleDepthResolveFilter f);
 - (RedNaviMTLCommandBuffer *)commandBuffer;
 - (RNRenderPass *)renderPass;
 - (NSArray<RNFenceOp *> *)fenceUpdateOps;
+- (void)setDrawColorAttachmentMapping:(uint32_t)mapping;
+- (void)setInheritsColorAttachmentMapping:(BOOL)inherits;
 - (void)appendFenceUpdates:(NSArray<RNFenceOp *> *)ops;
 - (RNDraw *)recordIndirectDraw:(MTLPrimitiveType)primitive buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset
                    indexBuffer:(id<MTLBuffer>)indexBuffer indexOffset:(NSUInteger)indexOffset indexType:(MTLIndexType)type;
@@ -4475,18 +4513,45 @@ static uint32_t rn_depth_resolve_mode(MTLMultisampleDepthResolveFilter f);
 
 #if __has_include(<Metal/MTL4CommandQueue.h>)
 static BOOL rn_mtl4_is_render_pipeline(id<MTLRenderPipelineState> state);
+static BOOL rn_mtl4_pipeline_inherits_color_mapping(id<MTLRenderPipelineState> state);
+static BOOL rn_mtl4_read_color_mapping(MTLLogicalToPhysicalColorAttachmentMap * _Nullable map, uint32_t *out);
 static id<MTLRenderPipelineState> _Nullable rn_mtl4_resolve_render_pipeline(id<MTLRenderPipelineState> state,
     MTLPixelFormat depth, MTLPixelFormat stencil, NSError * _Nullable * _Nullable error);
 #endif
 
 @implementation RedNaviMTLRenderCommandEncoder
 + (void)load { class_addProtocol(self, @protocol(MTLRenderCommandEncoder)); class_addProtocol(self, @protocol(MTLCommandEncoder)); }
-- (instancetype)initWithCommandBuffer:(RedNaviMTLCommandBuffer *)c pass:(RNRenderPass *)p { if ((self = [super init])) { cb = c; pass = p; } return self; }
+- (instancetype)initWithCommandBuffer:(RedNaviMTLCommandBuffer *)c pass:(RNRenderPass *)p {
+    if ((self = [super init])) {
+        cb = c;
+        pass = p;
+        colorAttachmentMapping = RN_VK_COLOR_MAP_IDENTITY;
+    }
+    return self;
+}
 - (void)noteLabel:(NSString *)l { if (info) info->label_ = [l copy]; }
 - (id<MTLDevice>)device { return cb->dev; }
+- (void)setDrawColorAttachmentMapping:(uint32_t)mapping { colorAttachmentMapping = mapping; }
+- (void)setInheritsColorAttachmentMapping:(BOOL)inherits { inheritsColorAttachmentMapping = inherits; }
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+- (void)setColorAttachmentMap:(MTLLogicalToPhysicalColorAttachmentMap * _Nullable)map {
+    uint32_t mapping;
+    if (!pass || !rn_mtl4_read_color_mapping(map, &mapping)) {
+        [cb fail:@"Color attachment mapping requires an open render pass and valid indices"];
+        return;
+    }
+    // The legacy SDK descriptor has no supportColorAttachmentMapping property.
+    // An explicit map opts the legacy encoder into the mapped render path.
+    pass->supportsColorAttachmentMapping = YES;
+    [self setDrawColorAttachmentMapping:mapping];
+}
+#endif
 - (NSString *)label { return label_; }
 - (void)setLabel:(NSString *)l { label_ = [l copy]; if (info) info->label_ = label_; }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    inheritsColorAttachmentMapping = rn_mtl4_pipeline_inherits_color_mapping(state);
+#endif
     if (state != pso) {
 #if __has_include(<Metal/MTL4CommandQueue.h>)
         if (rn_mtl4_is_render_pipeline(state)) {
@@ -4687,6 +4752,8 @@ static id<MTLRenderPipelineState> _Nullable rn_mtl4_resolve_render_pipeline(id<M
     d->texMask[0] = texMask[0]; d->texMask[1] = texMask[1];
     d->sampMask[0] = sampMask[0]; d->sampMask[1] = sampMask[1];
     d->vstrideMask = vstrideMask;
+    d->colorAttachmentMapping = inheritsColorAttachmentMapping && pass->supportsColorAttachmentMapping
+        ? RN_DRAW_MAPPED_COLORS | colorAttachmentMapping : 0;
     for (int s = 0; s < 2; s++) {
         for (uint32_t m = bufMask[s]; m; m &= m - 1) { const unsigned i = (unsigned)__builtin_ctz(m); d->bufs[s][i] = bufs[s][i]; d->offs[s][i] = offs[s][i]; }
         for (uint32_t m = bytesMask[s]; m; m &= m - 1) { const unsigned i = (unsigned)__builtin_ctz(m); d->bytesPtr[s][i] = bytesPtr[s][i]; d->bytesLen[s][i] = bytesLen[s][i]; }
@@ -7426,13 +7493,14 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
         }
         // A draw that cannot be run is skipped and the rest of the pass is run: a draw of the compositor that this plug-in cannot do is not a
         // reason to throw the whole frame away.
-        const BOOL multiVp = d->nviewports > 1 || d->nscissors > 1;
-        BOOL anyVstride = p->dynamicVstride;
-        for (unsigned vi = 0; !anyVstride && vi < p->nvlayout; vi++)
-            if ((d->vstrideMask >> p->vlayout[vi].binding) & 1u) anyVstride = YES;
-        rn_vk_render *r = [p renderForPrimitive:d->prim cull:d->cull clockwise:d->clockwise depthClamp:d->depthClamp polygonLine:d->polygonLine
-                                  provokingLast:d->provokingLast multiViewport:multiVp dynamicVstride:anyVstride depth:&d->depth];
+        rn_vk_render *r = rn_render_pipeline_for_draw(rp, d);
         if (!r) {
+            if (d->colorAttachmentMapping & RN_DRAW_MAPPED_COLORS) {
+                const char *detail = rn_vk_last_error(vk);
+                bad = [NSString stringWithFormat:@"mapped render pipeline rejected draw %lu%s%s",
+                    (unsigned long)k, detail && *detail ? ". " : "", detail ?: ""];
+                break;
+            }
             rn_log("draw %lu is skipped: %s", (unsigned long)k, (p->dead ? @"the pipeline could not be built" : [NSString stringWithFormat:@"RADV has no pipeline for primitive type %u", d->prim]).UTF8String);
             continue;
         }
@@ -8041,11 +8109,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                         const NSUInteger cap = MIN((NSUInteger)rp->drawCount, env->maxDraws);
                         for (NSUInteger k = 0; k < cap; k++) {
                             const RNDraw *dw = &rp->draws[k];
-                            if (dw->pso) {
-                                const BOOL mvp = dw->nviewports > 1 || dw->nscissors > 1;
-                                (void)[dw->pso renderForPrimitive:dw->prim cull:dw->cull clockwise:dw->clockwise depthClamp:dw->depthClamp polygonLine:dw->polygonLine
-                                                    provokingLast:dw->provokingLast multiViewport:mvp dynamicVstride:dw->pso->dynamicVstride depth:&dw->depth];
-                            }
+                            if (dw->pso) (void)rn_render_pipeline_for_draw(rp, dw);
                         }
                     }
                 }

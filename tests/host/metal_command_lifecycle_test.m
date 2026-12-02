@@ -58,7 +58,7 @@ static void test_metal4_pass_pipeline_formats(void) {
     MTLRenderPipelineDescriptor *descriptor = [MTLRenderPipelineDescriptor new];
     descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
     id<MTLRenderPipelineState> base = [device newRenderPipelineStateWithDescriptor:descriptor error:NULL];
-    RNMetal4RenderPipeline *pipeline = [[RNMetal4RenderPipeline alloc] initWithTemplate:descriptor state:base];
+    RNMetal4RenderPipeline *pipeline = [[RNMetal4RenderPipeline alloc] initWithTemplate:descriptor state:base inheritsColorMapping:NO];
     assert([pipeline stateForDepthFormat:MTLPixelFormatInvalid stencilFormat:MTLPixelFormatInvalid error:NULL] == base);
 
     id<MTLRenderPipelineState> depth = [pipeline stateForDepthFormat:MTLPixelFormatDepth32Float
@@ -374,7 +374,7 @@ static void test_metal4_indirect_draws(void) {
 @interface RNHostMetal4PassDescriptor : NSObject
 @property (nonatomic, readonly) MTLRenderPassDescriptor *pass;
 @property (nonatomic) MTLVisibilityResultType visibilityResultType;
-- (BOOL)supportColorAttachmentMapping;
+@property (nonatomic) BOOL supportColorAttachmentMapping;
 @end
 
 @implementation RNHostMetal4PassDescriptor
@@ -382,9 +382,78 @@ static void test_metal4_indirect_draws(void) {
     if ((self = [super init])) _pass = [MTLRenderPassDescriptor renderPassDescriptor];
     return self;
 }
-- (BOOL)supportColorAttachmentMapping { return NO; }
 - (id)forwardingTargetForSelector:(SEL)selector { return [_pass respondsToSelector:selector] ? _pass : nil; }
 @end
+
+@interface RNHostColorAttachmentMap : NSObject
+@property (nonatomic) NSUInteger firstDestination;
+- (NSUInteger)getPhysicalIndexForLogicalIndex:(NSUInteger)index;
+@end
+@implementation RNHostColorAttachmentMap
+- (NSUInteger)getPhysicalIndexForLogicalIndex:(NSUInteger)index { return index ? index : self.firstDestination; }
+@end
+
+static void test_metal4_color_attachment_mapping(void) {
+    id<MTLDevice> device = (id)[NSObject new];
+    RNMetal4Allocator *allocator = [[RNMetal4Allocator alloc] initWithDevice:device label:nil];
+    RNMetal4CommandBuffer *commands = [[RNMetal4CommandBuffer alloc] initWithDevice:device];
+    RNHostMetal4PassDescriptor *descriptor = [RNHostMetal4PassDescriptor new];
+    descriptor.pass.renderTargetWidth = descriptor.pass.renderTargetHeight = 16;
+    RNHostColorAttachmentMap *map = [RNHostColorAttachmentMap new];
+    map.firstDestination = 2;
+    [commands beginCommandBufferWithAllocator:allocator];
+    id<MTL4RenderCommandEncoder> omitted = [commands renderCommandEncoderWithDescriptor:(id)descriptor];
+    assert(omitted);
+    expect_metal4_rejection(^{ [omitted setColorAttachmentMap:(id)map]; });
+    [omitted endEncoding];
+
+    descriptor.supportColorAttachmentMapping = YES;
+    id<MTL4RenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:(id)descriptor];
+    assert(encoder);
+    RedNaviMTLRenderPipelineState *base = [RedNaviMTLRenderPipelineState new];
+    base->dev = device;
+    RNMetal4RenderPipeline *inherited = [[RNMetal4RenderPipeline alloc]
+        initWithTemplate:[MTLRenderPipelineDescriptor new] state:(id)base inheritsColorMapping:YES];
+    [encoder setRenderPipelineState:inherited];
+    [encoder setColorAttachmentMap:(id)map];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+
+    map.firstDestination = 8;
+    expect_metal4_rejection(^{ [encoder setColorAttachmentMap:(id)map]; });
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    map.firstDestination = 1;
+    [encoder setColorAttachmentMap:(id)map];
+    [encoder setRenderPipelineState:(id)base];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [encoder setRenderPipelineState:inherited];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [encoder setColorAttachmentMap:nil];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [encoder endEncoding];
+    [commands endCommandBuffer];
+
+    NSArray *records = commands->recording->commands->records;
+    assert(records.count == 2);
+    RNRenderPass *pass = records[1];
+    assert(pass->supportsColorAttachmentMapping && pass->drawCount == 5);
+    const uint32_t identity = RN_DRAW_MAPPED_COLORS | RN_VK_COLOR_MAP_IDENTITY;
+    assert(pass->draws[0].colorAttachmentMapping == (identity | 2));
+    assert(pass->draws[1].colorAttachmentMapping == (identity | 2));
+    assert(!pass->draws[2].colorAttachmentMapping);
+    assert(pass->draws[3].colorAttachmentMapping == (identity | 1));
+    assert(pass->draws[4].colorAttachmentMapping == identity);
+
+    RNRenderPass *legacyPass = [RNRenderPass new];
+    RedNaviMTLCommandBuffer *legacyCommands = [[RedNaviMTLCommandBuffer alloc]
+        initWithQueue:nil device:device executionQueue:nil handlers:nil];
+    RedNaviMTLRenderCommandEncoder *legacy = [[RedNaviMTLRenderCommandEncoder alloc]
+        initWithCommandBuffer:legacyCommands pass:legacyPass];
+    [legacy setRenderPipelineState:inherited];
+    [legacy setColorAttachmentMap:(id)map];
+    [legacy drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:1 baseInstance:0];
+    assert(legacyPass->drawCount == 1 && legacyPass->draws[0].colorAttachmentMapping == (identity | 1));
+    puts("Metal 4 color attachment mapping and draw snapshots: PASS");
+}
 
 static void test_metal4_vertex_strides_and_visibility(void) {
     id<MTLDevice> device = (id)[NSObject new];
@@ -4545,6 +4614,7 @@ int main(int argc, char **argv, char **envp) {
         test_metal4_compute_bindings();
         test_metal4_texture_view_pool();
         test_metal4_pass_pipeline_formats();
+        test_metal4_color_attachment_mapping();
         test_metal4_texture_blits();
         test_metal4_indirect_draws();
         test_metal4_vertex_strides_and_visibility();

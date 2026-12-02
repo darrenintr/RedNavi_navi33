@@ -1260,6 +1260,29 @@ static VkDeviceAddress addressable_get_buffer_address(VkDevice dev, const VkBuff
     return addressable_host_result;
 }
 
+static void test_fragment_color_location_remap(void) {
+    // Select the output variable and the output block member, while leaving an
+    // input with the same location and its descriptor decorations unchanged.
+    uint32_t words[] = {
+        0x07230203u, 0x00010000u, 0, 9, 0,
+        (4u << 16) | 71, 6, 30, 0,
+        (4u << 16) | 71, 7, 30, 0,
+        (5u << 16) | 72, 2, 0, 30, 1,
+        (4u << 16) | 71, 6, 33, 0,
+        (4u << 16) | 32, 3, 1, 1,
+        (4u << 16) | 32, 4, 3, 1,
+        (4u << 16) | 32, 5, 3, 2,
+        (4u << 16) | 59, 3, 6, 1,
+        (4u << 16) | 59, 4, 7, 3,
+        (4u << 16) | 59, 5, 8, 3,
+    };
+    const unsigned physical[8] = {2, 4, 0, 3, 1, 5, 6, 7};
+    const size_t count = sizeof(words) / sizeof(*words);
+    assert(remap_fragment_locations(words, count, physical));
+    assert(words[8] == 0 && words[12] == 2 && words[17] == 4 && words[21] == 0);
+    assert(!remap_fragment_locations(words, count - 1, physical));
+}
+
 static void test_addressable_host_import(void) {
     rn_vk vk;
     init_slab_mock_vk(&vk);
@@ -3738,6 +3761,7 @@ int main(void) {
     test_cache_budget();
     test_bounce_transfer();
     test_host_writeback();
+    test_fragment_color_location_remap();
     if (!rn_profile_start()) test_addressable_host_import();
     test_profile_deadline();
     test_pooled_buffer_ranges();
