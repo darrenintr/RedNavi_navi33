@@ -294,6 +294,10 @@ static BOOL rn_mtl4_buffer_range(id<MTLBuffer> resource, id<MTLDevice> device,
     return buffer->dev == device && offset <= buffer->len && size <= buffer->len - offset;
 }
 
+static BOOL rn_mtl4_texture_on_device(id<MTLTexture> _Nullable texture, id<MTLDevice> device) {
+    return [texture isKindOfClass:[RedNaviMTLTexture class]] && texture.device == device;
+}
+
 @implementation RNMetal4ComputeEncoder {
     __weak RNMetal4CommandBuffer *_owner;
     id<MTLBlitCommandEncoder> _blit;
@@ -410,6 +414,81 @@ static BOOL rn_mtl4_buffer_range(id<MTLBuffer> resource, id<MTLDevice> device,
     rn_mtl4_require(range.length && rn_mtl4_buffer_range(buffer, owner.device, range.location, range.length),
                     @"Fill range or buffer device is invalid");
     [_blit fillBuffer:buffer range:range value:value];
+    _stages |= MTLStageBlit;
+}
+- (id<MTLBlitCommandEncoder>)textureBlitEncoder:(id<MTLTexture>)texture
+                                      other:(nullable id<MTLTexture>)other {
+    RNMetal4CommandBuffer *owner = _owner;
+    rn_mtl4_require(owner && _blit, @"Encoder has ended");
+    rn_mtl4_require(rn_mtl4_texture_on_device(texture, owner.device) &&
+                    (!other || rn_mtl4_texture_on_device(other, owner.device)),
+                    @"Blit texture belongs to another device");
+    return _blit;
+}
+- (void)copyFromTexture:(id<MTLTexture>)source toTexture:(id<MTLTexture>)destination {
+    rn_mtl4_require(destination != nil, @"Destination texture is required");
+    [[self textureBlitEncoder:source other:destination] copyFromTexture:source toTexture:destination];
+    _stages |= MTLStageBlit;
+}
+- (void)copyFromTexture:(id<MTLTexture>)source sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel
+              toTexture:(id<MTLTexture>)destination destinationSlice:(NSUInteger)destinationSlice
+       destinationLevel:(NSUInteger)destinationLevel sliceCount:(NSUInteger)sliceCount levelCount:(NSUInteger)levelCount {
+    rn_mtl4_require(destination != nil, @"Destination texture is required");
+    id<MTLBlitCommandEncoder> blit = [self textureBlitEncoder:source other:destination];
+    if (!sliceCount || !levelCount) return;
+    [blit copyFromTexture:source sourceSlice:sourceSlice sourceLevel:sourceLevel toTexture:destination
+        destinationSlice:destinationSlice destinationLevel:destinationLevel sliceCount:sliceCount levelCount:levelCount];
+    _stages |= MTLStageBlit;
+}
+- (void)copyFromTexture:(id<MTLTexture>)source sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel
+           sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)destination
+       destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel
+      destinationOrigin:(MTLOrigin)destinationOrigin {
+    rn_mtl4_require(destination != nil, @"Destination texture is required");
+    id<MTLBlitCommandEncoder> blit = [self textureBlitEncoder:source other:destination];
+    [blit copyFromTexture:source sourceSlice:sourceSlice sourceLevel:sourceLevel sourceOrigin:sourceOrigin sourceSize:size
+        toTexture:destination destinationSlice:destinationSlice destinationLevel:destinationLevel destinationOrigin:destinationOrigin];
+    _stages |= MTLStageBlit;
+}
+- (void)copyFromBuffer:(id<MTLBuffer>)source sourceOffset:(NSUInteger)sourceOffset sourceBytesPerRow:(NSUInteger)rowBytes
+   sourceBytesPerImage:(NSUInteger)imageBytes sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)destination
+      destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level destinationOrigin:(MTLOrigin)origin {
+    [self copyFromBuffer:source sourceOffset:sourceOffset sourceBytesPerRow:rowBytes sourceBytesPerImage:imageBytes
+              sourceSize:size toTexture:destination destinationSlice:slice destinationLevel:level destinationOrigin:origin
+                 options:MTLBlitOptionNone];
+}
+- (void)copyFromBuffer:(id<MTLBuffer>)source sourceOffset:(NSUInteger)sourceOffset sourceBytesPerRow:(NSUInteger)rowBytes
+   sourceBytesPerImage:(NSUInteger)imageBytes sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)destination
+      destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level destinationOrigin:(MTLOrigin)origin
+               options:(MTLBlitOption)options {
+    id<MTLBlitCommandEncoder> blit = [self textureBlitEncoder:destination other:nil];
+    rn_mtl4_require(rn_mtl4_buffer_range(source, _owner.device, sourceOffset, 0), @"Blit source buffer or offset is invalid");
+    [blit copyFromBuffer:source sourceOffset:sourceOffset sourceBytesPerRow:rowBytes sourceBytesPerImage:imageBytes
+             sourceSize:size toTexture:destination destinationSlice:slice destinationLevel:level destinationOrigin:origin
+                options:options];
+    _stages |= MTLStageBlit;
+}
+- (void)copyFromTexture:(id<MTLTexture>)source sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level
+           sourceOrigin:(MTLOrigin)origin sourceSize:(MTLSize)size toBuffer:(id<MTLBuffer>)destination
+      destinationOffset:(NSUInteger)destinationOffset destinationBytesPerRow:(NSUInteger)rowBytes
+destinationBytesPerImage:(NSUInteger)imageBytes {
+    [self copyFromTexture:source sourceSlice:slice sourceLevel:level sourceOrigin:origin sourceSize:size toBuffer:destination
+        destinationOffset:destinationOffset destinationBytesPerRow:rowBytes destinationBytesPerImage:imageBytes options:MTLBlitOptionNone];
+}
+- (void)copyFromTexture:(id<MTLTexture>)source sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level
+           sourceOrigin:(MTLOrigin)origin sourceSize:(MTLSize)size toBuffer:(id<MTLBuffer>)destination
+      destinationOffset:(NSUInteger)destinationOffset destinationBytesPerRow:(NSUInteger)rowBytes
+destinationBytesPerImage:(NSUInteger)imageBytes options:(MTLBlitOption)options {
+    id<MTLBlitCommandEncoder> blit = [self textureBlitEncoder:source other:nil];
+    rn_mtl4_require(rn_mtl4_buffer_range(destination, _owner.device, destinationOffset, 0), @"Blit destination buffer or offset is invalid");
+    [blit copyFromTexture:source sourceSlice:slice sourceLevel:level sourceOrigin:origin sourceSize:size toBuffer:destination
+        destinationOffset:destinationOffset destinationBytesPerRow:rowBytes destinationBytesPerImage:imageBytes options:options];
+    _stages |= MTLStageBlit;
+}
+- (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
+    id<MTLBlitCommandEncoder> blit = [self textureBlitEncoder:texture other:nil];
+    rn_mtl4_require(texture.mipmapLevelCount > 1, @"Mipmap generation requires multiple mip levels");
+    [blit generateMipmapsForTexture:texture];
     _stages |= MTLStageBlit;
 }
 - (void)endEncoding {

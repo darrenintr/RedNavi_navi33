@@ -141,6 +141,7 @@ struct rn_vk {
     VkBool32 shaderFloat16;
     VkBool32 storage16Bit;
     VkBool32 robustBufferAccess2;
+    VkBool32 indirectFirstInstance;
     VkBool32 nullDescriptor;
     VkBool32 subgroupSizeControl;
     VkBool32 computeFullSubgroups;
@@ -270,6 +271,7 @@ struct rn_vk {
     rn_bridge_read_only_host_import_fn bridgeReadOnlyHostImport;
     PFN_vkGetMemoryHostPointerPropertiesEXT GetMemoryHostPointerPropertiesEXT;
     PFN_vkCmdBindVertexBuffers2EXT CmdBindVertexBuffers2EXT;
+    PFN_vkCmdBindIndexBuffer2KHR CmdBindIndexBuffer2KHR;
     PFN_vkCmdSetViewportWithCountEXT CmdSetViewportWithCountEXT;
     PFN_vkCmdSetScissorWithCountEXT CmdSetScissorWithCountEXT;
     PFN_vkCmdSetCullModeEXT CmdSetCullModeEXT;
@@ -1262,6 +1264,7 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
     want.occlusionQueryPrecise = vk->occlusionQueryPrecise = have.occlusionQueryPrecise;
     want.vertexPipelineStoresAndAtomics = have.vertexPipelineStoresAndAtomics;
     want.fragmentStoresAndAtomics = have.fragmentStoresAndAtomics;
+    want.drawIndirectFirstInstance = vk->indirectFirstInstance = have.drawIndirectFirstInstance;
     vk->bridgeScanout = (rn_bridge_scanout_fn)dlsym(vk->lib, "rn_bridge_scanout");
     vk->bridgeReadOnlyHostImport = (rn_bridge_read_only_host_import_fn)dlsym(vk->lib, "rn_bridge_read_only_host_import");
     const char *importExtension = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
@@ -1274,6 +1277,7 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
     const char *minmaxExtension = VK_EXT_SAMPLER_FILTER_MINMAX_EXTENSION_NAME;
     const char *dsResolveExtension = VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME;
     const char *rob2Extension = VK_EXT_ROBUSTNESS_2_EXTENSION_NAME;
+    const char *maintenance5Extension = VK_KHR_MAINTENANCE_5_EXTENSION_NAME;
     const char *fmaExtension = VK_KHR_SHADER_FMA_EXTENSION_NAME;
     const char *sgucfExtension = VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME;
     const char *maxrecExtension = VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME;
@@ -1291,6 +1295,7 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
     const int minmaxSupported = supports_extension(vk, minmaxExtension);
     const int dsResolveSupported = supports_extension(vk, dsResolveExtension);
     const int rob2Supported = supports_extension(vk, rob2Extension);
+    const int maintenance5Supported = core13 && rob2Supported && supports_extension(vk, maintenance5Extension);
     const int fmaSupported = supports_extension(vk, fmaExtension);
     const int sgucfSupported = supports_extension(vk, sgucfExtension);
     const int maxrecSupported = supports_extension(vk, maxrecExtension);
@@ -1325,6 +1330,7 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
     VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT divf = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT};
     VkPhysicalDeviceProvokingVertexFeaturesEXT provf = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT};
     VkPhysicalDeviceRobustness2FeaturesEXT rob2f = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+    VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
     VkPhysicalDeviceShaderFmaFeaturesKHR fmaf = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR};
     VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR sgucff = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR};
     VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maxrecf = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR};
@@ -1347,6 +1353,7 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
         if (divisorSupported) { divf.pNext = qChain; qChain = &divf; }
         if (provokingSupported) { provf.pNext = qChain; qChain = &provf; }
         if (rob2Supported) { rob2f.pNext = qChain; qChain = &rob2f; }
+        if (maintenance5Supported) { maintenance5.pNext = qChain; qChain = &maintenance5; }
         if (fmaSupported) { fmaf.pNext = qChain; qChain = &fmaf; }
         if (sgucfSupported) { sgucff.pNext = qChain; qChain = &sgucff; }
         if (maxrecSupported) { maxrecf.pNext = qChain; qChain = &maxrecf; }
@@ -1437,6 +1444,9 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
         wantRob2.nullDescriptor = rob2f.nullDescriptor;
     }
     vk->robustBufferAccess2 = wantRob2.robustBufferAccess2;
+    maintenance5.maintenance5 &= wantRob2.robustBufferAccess2;
+    maintenance5.pNext = NULL;
+    if (maintenance5.maintenance5) enabledExtensions[enabledExtensionCount++] = maintenance5Extension;
     vk->nullDescriptor = wantRob2.nullDescriptor;
     const int anyRob2 = wantRob2.robustBufferAccess2 || wantRob2.robustImageAccess2 || wantRob2.nullDescriptor;
     VkPhysicalDeviceShaderFmaFeaturesKHR wantFma = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR};
@@ -1548,6 +1558,7 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
     }
     if (any13) { want13.pNext = featureChain; featureChain = &want13; }
     if (anyRob2) { wantRob2.pNext = featureChain; featureChain = &wantRob2; }
+    if (maintenance5.maintenance5) { maintenance5.pNext = featureChain; featureChain = &maintenance5; }
     if (anyFma) { wantFma.pNext = featureChain; featureChain = &wantFma; }
     if (wantSgucf.shaderSubgroupUniformControlFlow) { wantSgucf.pNext = featureChain; featureChain = &wantSgucf; }
     if (wantMaxrec.shaderMaximalReconvergence) { wantMaxrec.pNext = featureChain; featureChain = &wantMaxrec; }
@@ -1639,6 +1650,7 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
 
                     void *vidChain = &vk->videoFeatures11;
                     VkPhysicalDeviceRobustness2FeaturesEXT vrob2 = wantRob2;
+                    VkPhysicalDeviceMaintenance5FeaturesKHR vmaintenance5 = maintenance5;
                     VkPhysicalDeviceShaderFmaFeaturesKHR vfma = wantFma;
                     VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR vsgucf = wantSgucf;
                     VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR vmaxrec = wantMaxrec;
@@ -1649,6 +1661,7 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
                     VkPhysicalDeviceExtendedDynamicState2FeaturesEXT veds2 = eds2f;
                     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT veds = edsf;
                     if (anyRob2) { vrob2.pNext = vidChain; vidChain = &vrob2; }
+                    if (vmaintenance5.maintenance5) { vmaintenance5.pNext = vidChain; vidChain = &vmaintenance5; }
                     if (anyFma) { vfma.pNext = vidChain; vidChain = &vfma; }
                     if (vsgucf.shaderSubgroupUniformControlFlow) { vsgucf.pNext = vidChain; vidChain = &vsgucf; }
                     if (vmaxrec.shaderMaximalReconvergence) { vmaxrec.pNext = vidChain; vidChain = &vmaxrec; }
@@ -1754,6 +1767,8 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
     if (r != VK_SUCCESS) { seterr(err, errlen, "vkCreateDevice", r); goto fail; }
     vk->bufferDeviceAddress = vk->videoEnabled ? vk->videoFeatures12.bufferDeviceAddress :
         (dci.pNext && want12.bufferDeviceAddress);
+    if (vk->robustBufferAccess2 && maintenance5.maintenance5)
+        vk->CmdBindIndexBuffer2KHR = (PFN_vkCmdBindIndexBuffer2KHR)vk->GetDeviceProcAddr(vk->dev, "vkCmdBindIndexBuffer2KHR");
 #define X(n) vk->n = (PFN_vk##n)vk->GetDeviceProcAddr(vk->dev, "vk" #n);
     DFUNCS(X)
 #undef X
@@ -7908,10 +7923,23 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
                 (unsigned long long)draw->index_offset, (unsigned long long)draw->index_buffer->size);
             return 4;
         }
+        if (draw->index_length) {
+            const unsigned indexSize = draw->index32 ? 4 : 2;
+            if (!draw->index_buffer || draw->index_offset % indexSize || draw->index_length % indexSize ||
+                draw->index_length > draw->index_buffer->size - draw->index_offset ||
+                !vk->CmdBindIndexBuffer2KHR || !vk->robustBufferAccess2) {
+                vk_err(vk, "draw %u needs a valid index range and Vulkan maintenance5 with robustBufferAccess2", d);
+                return 4;
+            }
+        }
         if (draw->indirect_buffer) {
             const size_t bytes = draw->index_buffer ? sizeof(VkDrawIndexedIndirectCommand) : sizeof(VkDrawIndirectCommand);
             if (draw->indirect_offset % 4 || draw->indirect_offset > draw->indirect_buffer->size ||
                 bytes > draw->indirect_buffer->size - draw->indirect_offset) return 4;
+            if (draw->requires_indirect_first_instance && !vk->indirectFirstInstance) {
+                vk_err(vk, "draw %u requires Vulkan drawIndirectFirstInstance", d);
+                return 4;
+            }
             hasIndirect = 1;
         }
         if (p->n_in) {
@@ -8224,7 +8252,7 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
     uint8_t lastVdyn[RN_VK_MAX_VERTEX_BINDINGS];
     int idxBound = 0;
     VkBuffer lastIdxBuf = VK_NULL_HANDLE;
-    VkDeviceSize lastIdxOff = 0;
+    VkDeviceSize lastIdxOff = 0, lastIdxLength = 0;
     VkIndexType lastIdxType = VK_INDEX_TYPE_UINT16;
     for (unsigned d = 0; d < nd; d++) {
         const rn_vk_draw *dr = &draws[d];
@@ -8503,10 +8531,15 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
         if (dr->index_buffer) {
             const VkBuffer ib = dr->index_buffer->buf;
             const VkIndexType itype = dr->index32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
-            if (!idxBound || lastIdxBuf != ib || lastIdxOff != dr->index_offset || lastIdxType != itype) {
-                vk->CmdBindIndexBuffer(cb, ib, dr->index_offset, itype);
+            if (!idxBound || lastIdxBuf != ib || lastIdxOff != dr->index_offset ||
+                lastIdxLength != dr->index_length || lastIdxType != itype) {
+                if (dr->index_length)
+                    vk->CmdBindIndexBuffer2KHR(cb, ib, dr->index_offset, dr->index_length, itype);
+                else
+                    vk->CmdBindIndexBuffer(cb, ib, dr->index_offset, itype);
                 lastIdxBuf = ib;
                 lastIdxOff = dr->index_offset;
+                lastIdxLength = dr->index_length;
                 lastIdxType = itype;
                 idxBound = 1;
             }

@@ -2832,10 +2832,12 @@ typedef struct RNDraw {
     BOOL depthClamp, polygonLine, provokingLast;
     __unsafe_unretained RedNaviMTLBuffer *indexBuf;  // indexed draws: vertexCount is the index count
     uint64_t indexOffset;
+    uint64_t indexLength;                          // explicit range for Metal 4 indexed indirect draws
     BOOL index32;
     int32_t baseVertex;
     __unsafe_unretained RedNaviMTLBuffer *indirect;
     NSUInteger indirectOffset;
+    BOOL requiresIndirectFirstInstance;
     rn_vk_depth_state depth;
     uint32_t stencilRef[2];
     BOOL barrierBefore;
@@ -4418,6 +4420,8 @@ static uint32_t rn_depth_resolve_mode(MTLMultisampleDepthResolveFilter f);
 - (RNRenderPass *)renderPass;
 - (NSArray<RNFenceOp *> *)fenceUpdateOps;
 - (void)appendFenceUpdates:(NSArray<RNFenceOp *> *)ops;
+- (RNDraw *)recordIndirectDraw:(MTLPrimitiveType)primitive buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset
+                   indexBuffer:(id<MTLBuffer>)indexBuffer indexOffset:(NSUInteger)indexOffset indexType:(MTLIndexType)type;
 @end
 
 // The snapshots of the vertex data of the draws of the encoder, to tell whether the client rewrites the data of the earlier
@@ -4738,30 +4742,37 @@ static id<MTLRenderPipelineState> _Nullable rn_mtl4_resolve_render_pipeline(id<M
 }
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instances { [self drawPrimitives:type vertexStart:start vertexCount:count instanceCount:instances baseInstance:0]; }
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count { [self drawPrimitives:type vertexStart:start vertexCount:count instanceCount:1 baseInstance:0]; }
-- (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset {
-    if (!pso) return;
-    if (![buffer isKindOfClass:[RedNaviMTLBuffer class]]) { [cb fail:@"indirect draw needs a RedNavi buffer"]; return; }
-    [self drawPrimitives:type vertexStart:0 vertexCount:0];
-    RNDraw *draw = pass->drawCount ? &pass->draws[pass->drawCount - 1] : NULL;
-    if (!draw) return;
+- (RNDraw *)recordIndirectDraw:(MTLPrimitiveType)primitive buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset
+                   indexBuffer:(id<MTLBuffer>)indexBuffer indexOffset:(NSUInteger)indexOffset indexType:(MTLIndexType)type {
+    if (!pso) return NULL;
+    if (![buffer isKindOfClass:[RedNaviMTLBuffer class]] ||
+        (indexBuffer && ![indexBuffer isKindOfClass:[RedNaviMTLBuffer class]])) {
+        [cb fail:@"indirect draw requires RedNavi buffers"];
+        return NULL;
+    }
+    const NSUInteger previous = pass->drawCount;
+    [self drawPrimitives:primitive vertexStart:0 vertexCount:0];
+    if (pass->drawCount == previous) return NULL;
+    RNDraw *draw = &pass->draws[previous];
     rn_pass_retain(pass, buffer);
     draw->indirect = (RedNaviMTLBuffer *)buffer;
     draw->indirectOffset = offset;
+    if (indexBuffer) {
+        rn_pass_retain(pass, indexBuffer);
+        draw->indexBuf = (RedNaviMTLBuffer *)indexBuffer;
+        draw->indexOffset = indexOffset;
+        draw->index32 = type == MTLIndexTypeUInt32;
+    }
+    return draw;
+}
+- (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset {
+    [self recordIndirectDraw:type buffer:buffer offset:offset indexBuffer:nil indexOffset:0 indexType:MTLIndexTypeUInt16];
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)indexOffset
         indirectBuffer:(id<MTLBuffer>)indirect indirectBufferOffset:(NSUInteger)offset {
     if (!pso) return;
-    if (![indexBuffer isKindOfClass:[RedNaviMTLBuffer class]] || ![indirect isKindOfClass:[RedNaviMTLBuffer class]]) {
-        [cb fail:@"indirect indexed draw needs RedNavi buffers"];
-        return;
-    }
-    [self drawPrimitives:type indirectBuffer:indirect indirectBufferOffset:offset];
-    RNDraw *draw = pass->drawCount ? &pass->draws[pass->drawCount - 1] : NULL;
-    if (!draw) return;
-    rn_pass_retain(pass, indexBuffer);
-    draw->indexBuf = (RedNaviMTLBuffer *)indexBuffer;
-    draw->indexOffset = indexOffset;
-    draw->index32 = indexType == MTLIndexTypeUInt32;
+    if (!indexBuffer) { [cb fail:@"indirect indexed draw requires an index buffer"]; return; }
+    [self recordIndirectDraw:type buffer:indirect offset:offset indexBuffer:indexBuffer indexOffset:indexOffset indexType:indexType];
 }
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {
     if (!fenceUpdates) fenceUpdates = [NSMutableArray new];
@@ -7426,7 +7437,12 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                                 .dyn_cull_mode = (uint8_t)d->cull, .dyn_front_cw = d->clockwise ? 1 : 0,
                                 .dyn_depth = d->depth};
         if (d->indexBuf) { dr[ndr].index_buffer = d->indexBuf->b; dr[ndr].index_offset = d->indexOffset; dr[ndr].index32 = d->index32; dr[ndr].base_vertex = d->baseVertex; }
-        if (d->indirect) { dr[ndr].indirect_buffer = d->indirect->b; dr[ndr].indirect_offset = d->indirectOffset; }
+        if (d->indirect) {
+            dr[ndr].indirect_buffer = d->indirect->b;
+            dr[ndr].indirect_offset = d->indirectOffset;
+            dr[ndr].index_length = d->indexLength;
+            dr[ndr].requires_indirect_first_instance = d->requiresIndirectFirstInstance;
+        }
         if (d->hasBlendColor) memcpy(dr[ndr].blend_color, d->blendColor, sizeof(dr[ndr].blend_color));
         if (d->hasViewport) memcpy(dr[ndr].viewport, d->viewport, sizeof(dr[ndr].viewport));
         if (d->hasScissor) memcpy(dr[ndr].scissor, d->scissor, sizeof(dr[ndr].scissor));

@@ -3238,6 +3238,9 @@ static struct {
     unsigned bindDsSetCount[16];
     unsigned bindVbCalls;
     unsigned bindIbCalls;
+    unsigned bindIndexRangeCalls;
+    VkDeviceSize indexRanges[4];
+    unsigned indexedIndirectCalls;
     unsigned viBarrierCalls;
     unsigned fbCreateCalls;
     unsigned fbDestroyCalls;
@@ -3296,6 +3299,17 @@ static void opt_bind_ib(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, VkIn
     (void)cb; (void)buf; (void)off; (void)t;
     batchOptMock.bindIbCalls++;
 }
+static void opt_bind_index_range(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, VkDeviceSize size, VkIndexType type) {
+    (void)cb; (void)buf;
+    assert(off == 8 && type == VK_INDEX_TYPE_UINT16);
+    assert(batchOptMock.bindIndexRangeCalls < 4);
+    batchOptMock.indexRanges[batchOptMock.bindIndexRangeCalls++] = size;
+}
+static void opt_draw_indexed_indirect(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, uint32_t count, uint32_t stride) {
+    (void)cb; (void)buf;
+    assert(off == 16 && count == 1 && stride == sizeof(VkDrawIndexedIndirectCommand));
+    batchOptMock.indexedIndirectCalls++;
+}
 static void opt_pipeline_barrier(VkCommandBuffer cb, VkPipelineStageFlags src, VkPipelineStageFlags dst,
                                  VkDependencyFlags flags, uint32_t mc, const VkMemoryBarrier *mb,
                                  uint32_t bc, const VkBufferMemoryBarrier *bb,
@@ -3342,6 +3356,60 @@ static void init_opt_mock_vk(rn_vk *vk) {
     vk->CreateFramebuffer = opt_create_fb;
     vk->DestroyFramebuffer = opt_destroy_fb;
     vk->CmdFillBuffer = opt_fill_buffer;
+}
+
+static void test_bounded_indirect_draw(void) {
+    memset(&batchOptMock, 0, sizeof(batchOptMock));
+    memset(&dsDedupMock, 0, sizeof(dsDedupMock));
+    rn_vk vk;
+    init_opt_mock_vk(&vk);
+    const uint32_t dummySpv[] = {0x07230203u, 0x00010000u, 0, 1, 0};
+    const rn_vk_render_desc desc = {
+        .vs = dummySpv, .vs_bytes = sizeof(dummySpv), .fs = dummySpv, .fs_bytes = sizeof(dummySpv),
+        .ntargets = 1, .target_formats = {RN_VK_RGBA8}, .topology = 3, .samples = 1,
+        .blend = {{.write_mask = 15}},
+    };
+    rn_vk_render *pipeline = rn_vk_render_create(&vk, &desc);
+    assert(pipeline);
+    rn_vk_image color = {.img = (VkImage)(uintptr_t)703, .view = (VkImageView)(uintptr_t)704, .format = RN_VK_RGBA8,
+        .fmt = VK_FORMAT_R8G8B8A8_UNORM, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .w = 8, .h = 8, .d = 1, .levels = 1, .layers = 1, .texel = 4, .samples = VK_SAMPLE_COUNT_1_BIT,
+        .color = 1, .initialized = 1};
+    const rn_vk_target target = {.image = &color};
+    rn_vk_buffer indices = {.buf = (VkBuffer)(uintptr_t)705, .size = 64};
+    rn_vk_buffer args = {.buf = (VkBuffer)(uintptr_t)706, .size = 64};
+    rn_vk_draw draw = {.pipe = pipeline, .index_buffer = &indices, .index_offset = 8, .index_length = 6,
+        .indirect_buffer = &args, .indirect_offset = 16, .requires_indirect_first_instance = 1};
+    vk.CmdDrawIndexedIndirect = opt_draw_indexed_indirect;
+    rn_vk_render_batch *batch = rn_vk_render_batch_begin(&vk);
+    assert(batch && rn_vk_render_pass(batch, &target, 1, &draw, 1) == 4);
+    rn_vk_render_batch_abort(batch);
+
+    vk.CmdBindIndexBuffer2KHR = opt_bind_index_range;
+    vk.robustBufferAccess2 = 1;
+    batch = rn_vk_render_batch_begin(&vk);
+    assert(batch && rn_vk_render_pass(batch, &target, 1, &draw, 1) == 4);
+    rn_vk_render_batch_abort(batch);
+    assert(!batchOptMock.indexedIndirectCalls);
+
+    vk.indirectFirstInstance = 1;
+    rn_vk_draw draws[] = {draw, draw, draw, draw, draw};
+    draws[2].index_length = 10;
+    draws[3].index_length = 0;
+    draws[4].index_length = 58;  // offset 8 leaves 56 bytes
+    batch = rn_vk_render_batch_begin(&vk);
+    assert(batch && rn_vk_render_pass(batch, &target, 1, &draws[4], 1) == 4);
+    assert(!batchOptMock.indexedIndirectCalls);
+    assert(rn_vk_render_pass(batch, &target, 1, draws, 4) == 0);
+    assert(batchOptMock.bindIndexRangeCalls == 2 && batchOptMock.indexRanges[0] == 6 && batchOptMock.indexRanges[1] == 10);
+    assert(batchOptMock.bindIbCalls == 1 && batchOptMock.indexedIndirectCalls == 4);
+    rn_vk_render_batch_abort(batch);
+    rn_vk_render_destroy(&vk, pipeline);
+    fb_cache_clear(&vk);
+    pthread_mutex_destroy(&vk.slabLock);
+    pthread_mutex_destroy(&vk.retireLock);
+    pthread_mutex_destroy(&vk.renderPoolLock);
+    pthread_mutex_destroy(&vk.submitLock);
 }
 
 static void test_reusable_command_buffer(void) {
@@ -3620,6 +3688,7 @@ int main(void) {
     test_reusable_command_buffer();
     test_render_pass_descriptor_and_bind_dedup();
     test_multi_attachment_fb_cache_and_unzeroed_fast_path();
+    if (!rn_profile_start()) test_bounded_indirect_draw();
     pthread_mutex_destroy(&vk.retireLock);
     pthread_mutex_destroy(&vk.renderPoolLock);
     pthread_mutex_destroy(&vk.submitLock);

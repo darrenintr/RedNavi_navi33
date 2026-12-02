@@ -413,9 +413,11 @@ typedef struct {
     float depth_bias[3];                               // constant, slope, clamp
     rn_vk_ds ds;                                       // used when the pipeline and the pass have a depth attachment (upstream)
     rn_vk_buffer *index_buffer; uint64_t index_offset; int index32; int32_t base_vertex;   // indexed draw: vertex_count is the index count
+    uint64_t index_length;                            // 0: bind the remaining buffer. Otherwise, bind this bounded range.
     uint32_t stencil_ref[2];
     rn_vk_buffer *indirect_buffer;
     uint64_t indirect_offset;
+    uint8_t requires_indirect_first_instance;
     uint32_t visibility_mode;                          // 0 disabled, 1 boolean, 2 counting
     uint64_t visibility_offset;                        // byte offset in pass visibility_buffer (8-byte aligned)
     uint8_t has_dyn_state;                             // 1: dyn_* fields override pipeline defaults when pipe uses dynamic_state

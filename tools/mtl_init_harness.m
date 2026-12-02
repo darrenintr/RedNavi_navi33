@@ -1797,6 +1797,64 @@ static int metal4TransferTest(id<MTLDevice> device) {
 }
 
 API_AVAILABLE(macos(26.0))
+static int metal4TextureBlitTest(id<MTLDevice> device) {
+    const NSUInteger pitch = 256, offset = 32;
+    const uint8_t color[4] = {19, 87, 139, 255};
+    id<MTL4CommandQueue> queue = [device newMTL4CommandQueue];
+    id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
+    id<MTL4CommandBuffer> commands = [device newCommandBuffer];
+    id<MTLSharedEvent> event = [device newSharedEvent];
+    id<MTLBuffer> upload = [device newBufferWithLength:pitch * 8 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> readback = [device newBufferWithLength:offset + pitch * 4 + 32 options:MTLResourceStorageModeShared];
+    MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                          width:8 height:8 mipmapped:YES];
+    descriptor.mipmapLevelCount = 2;
+    descriptor.storageMode = MTLStorageModePrivate;
+    descriptor.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> source = [device newTextureWithDescriptor:descriptor];
+    id<MTLTexture> destination = [device newTextureWithDescriptor:descriptor];
+    if (!queue || !allocator || !commands || !event || !upload.contents || !readback.contents || !source || !destination) {
+        fprintf(stderr, "Metal 4 texture blit could not allocate its test resources\n");
+        return 1;
+    }
+    uint8_t *input = upload.contents, *output = readback.contents;
+    for (NSUInteger y = 0; y < 8; y++)
+        for (NSUInteger x = 0; x < 8; x++)
+            memcpy(input + y * pitch + x * 4, color, sizeof(color));
+    memset(output, 0xcb, readback.length);
+
+    [commands beginCommandBufferWithAllocator:allocator];
+    id<MTL4ComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+    const MTLOrigin origin = MTLOriginMake(0, 0, 0);
+    [encoder copyFromBuffer:upload sourceOffset:0 sourceBytesPerRow:pitch sourceBytesPerImage:pitch * 8
+                 sourceSize:MTLSizeMake(8, 8, 1) toTexture:source destinationSlice:0 destinationLevel:0 destinationOrigin:origin];
+    [encoder generateMipmapsForTexture:source];
+    [encoder copyFromTexture:source toTexture:destination];
+    [encoder copyFromTexture:destination sourceSlice:0 sourceLevel:1 sourceOrigin:origin sourceSize:MTLSizeMake(4, 4, 1)
+                     toBuffer:readback destinationOffset:offset destinationBytesPerRow:pitch destinationBytesPerImage:pitch * 4];
+    [encoder endEncoding];
+    [commands endCommandBuffer];
+    [queue commit:&commands count:1];
+    [queue signalEvent:event value:1];
+    if (![event waitUntilSignaledValue:1 timeoutMS:15000]) {
+        fprintf(stderr, "Metal 4 texture blit did not retire\n");
+        return 1;
+    }
+    [allocator reset];
+    for (NSUInteger i = 0; i < readback.length; i++) {
+        const NSUInteger within = i >= offset ? i - offset : readback.length;
+        const NSUInteger column = within % pitch;
+        const uint8_t expected = within < pitch * 4 && column < 16 ? color[column % 4] : 0xcb;
+        if (output[i] != expected) {
+            fprintf(stderr, "Metal 4 texture blit mismatch at byte %lu\n", (unsigned long)i);
+            return 1;
+        }
+    }
+    puts("Metal 4 texture upload, mip generation, texture copy and padded readback: PASS");
+    return 0;
+}
+
+API_AVAILABLE(macos(26.0))
 static int metal4ComputeTest(id<MTLDevice> device) {
     NSError *error = nil;
     id<MTL4Compiler> compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error];
@@ -1872,7 +1930,7 @@ static int metal4ComputeTest(id<MTLDevice> device) {
 }
 
 API_AVAILABLE(macos(26.0))
-static int metal4RenderTest(id<MTLDevice> device, BOOL testDepthStencil) {
+static int metal4RenderTest(id<MTLDevice> device, BOOL testDepthStencil, BOOL testIndirect) {
     NSError *error = nil;
     id<MTL4Compiler> compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error];
     MTL4LibraryDescriptor *source = [MTL4LibraryDescriptor new];
@@ -1922,7 +1980,7 @@ static int metal4RenderTest(id<MTLDevice> device, BOOL testDepthStencil) {
     id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
     id<MTL4CommandBuffer> commands = [device newCommandBuffer];
     id<MTLSharedEvent> event = [device newSharedEvent];
-    const uint16_t indices[] = {2, 0, 1};
+    const uint16_t indices[] = {0, 0, 2, 0, 1, 0, 0, 0};
     id<MTLBuffer> index = [device newBufferWithBytes:indices length:sizeof(indices) options:MTLResourceStorageModeShared];
     if (!target || !tex || !sampler || !table || !queue || !allocator || !commands || !event || !index.gpuAddress) {
         fprintf(stderr, "Metal 4 render resources: %s\n", error.localizedDescription.UTF8String ?: "allocation failed");
@@ -1974,6 +2032,22 @@ static int metal4RenderTest(id<MTLDevice> device, BOOL testDepthStencil) {
         pass.stencilAttachment.clearStencil = 0;
     }
     [commands beginCommandBufferWithAllocator:allocator];
+    id<MTLBuffer> indirect = nil;
+    if (testIndirect) {
+        struct {
+            MTLDrawPrimitivesIndirectArguments nonindexed;
+            MTLDrawIndexedPrimitivesIndirectArguments indexed;
+        } args = {{3, 1, 0, 7}, {3, 1, 1, 0, 5}};
+        id<MTLBuffer> upload = [device newBufferWithBytes:&args length:sizeof(args) options:MTLResourceStorageModeShared];
+        indirect = [device newBufferWithLength:sizeof(args) + 16 options:MTLResourceStorageModePrivate];
+        if (!upload || !indirect.gpuAddress) {
+            fprintf(stderr, "Metal 4 indirect draw argument allocation failed\n");
+            return 1;
+        }
+        id<MTL4ComputeCommandEncoder> blit = [commands computeCommandEncoder];
+        [blit copyFromBuffer:upload sourceOffset:0 toBuffer:indirect destinationOffset:16 size:sizeof(args)];
+        [blit endEncoding];
+    }
     id<MTL4RenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
     if (!encoder) {
         fprintf(stderr, "Metal 4 render encoder could not open the color pass\n");
@@ -1985,8 +2059,17 @@ static int metal4RenderTest(id<MTLDevice> device, BOOL testDepthStencil) {
         [encoder setDepthStencilState:depthAndWriteStencil];
         [encoder setStencilReferenceValue:1];
     }
-    [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
-                       indexBuffer:index.gpuAddress indexBufferLength:sizeof(indices)];
+    if (testIndirect) {
+        [encoder setScissorRect:(MTLScissorRect){0, 0, 4, 8}];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:indirect.gpuAddress + 16];
+        [encoder setScissorRect:(MTLScissorRect){4, 0, 4, 8}];
+        [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:MTLIndexTypeUInt16
+            indexBuffer:index.gpuAddress + 2 indexBufferLength:8
+            indirectBuffer:indirect.gpuAddress + 16 + sizeof(MTLDrawPrimitivesIndirectArguments)];
+    } else {
+        [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                           indexBuffer:index.gpuAddress + 4 indexBufferLength:6];
+    }
     if (testDepthStencil) {
         [encoder setRenderPipelineState:redPipeline];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; // farther, rejected by depth
@@ -2017,6 +2100,7 @@ static int metal4RenderTest(id<MTLDevice> device, BOOL testDepthStencil) {
         }
     }
     puts(testDepthStencil ? "Metal 4 depth rejection and stencil rejection/acceptance readback: PASS" :
+        testIndirect ? "Metal 4 indirect and indexed indirect draws from GPU-copied parameters: PASS" :
         "Metal 4 render pipeline, texture and sampler bindings, and indexed draw readback: PASS");
     return 0;
 }
@@ -2086,11 +2170,14 @@ int main(int argc, char **argv) {
             printf("class %s, conforms to MTLDevice: %d\n", class_getName(object_getClass(r)), [r conformsToProtocol:@protocol(MTLDevice)]);
             printf("name: %s\n", [[r name] UTF8String]);
             if (getenv("RN_METAL4_TRANSFER_TEST") || getenv("RN_METAL4_COMPUTE_TEST") ||
-                getenv("RN_METAL4_RENDER_TEST") || getenv("RN_METAL4_DEPTH_STENCIL_TEST")) {
+                getenv("RN_METAL4_RENDER_TEST") || getenv("RN_METAL4_DEPTH_STENCIL_TEST") ||
+                getenv("RN_METAL4_TEXTURE_BLIT_TEST") || getenv("RN_METAL4_INDIRECT_DRAW_TEST")) {
 #if __has_include(<Metal/MTL4CommandQueue.h>)
                 if (@available(macOS 26.0, *)) {
-                    if (getenv("RN_METAL4_DEPTH_STENCIL_TEST")) return metal4RenderTest(r, YES);
-                    if (getenv("RN_METAL4_RENDER_TEST")) return metal4RenderTest(r, NO);
+                    if (getenv("RN_METAL4_DEPTH_STENCIL_TEST")) return metal4RenderTest(r, YES, NO);
+                    if (getenv("RN_METAL4_RENDER_TEST")) return metal4RenderTest(r, NO, NO);
+                    if (getenv("RN_METAL4_INDIRECT_DRAW_TEST")) return metal4RenderTest(r, NO, YES);
+                    if (getenv("RN_METAL4_TEXTURE_BLIT_TEST")) return metal4TextureBlitTest(r);
                     return getenv("RN_METAL4_COMPUTE_TEST") ? metal4ComputeTest(r) : metal4TransferTest(r);
                 }
 #endif

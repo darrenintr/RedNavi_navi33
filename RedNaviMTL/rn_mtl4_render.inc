@@ -4,7 +4,7 @@
 NS_ASSUME_NONNULL_BEGIN
 
 static BOOL rn_mtl4_render_texture(id<MTLTexture> _Nullable texture, id<MTLDevice> device) {
-    return !texture || ([texture isKindOfClass:[RedNaviMTLTexture class]] && texture.device == device);
+    return !texture || rn_mtl4_texture_on_device(texture, device);
 }
 
 static MTLRenderPassDescriptor * _Nullable rn_mtl4_render_pass(id<MTLDevice> device, MTL4RenderPassDescriptor *descriptor) {
@@ -225,6 +225,41 @@ NS_ASSUME_NONNULL_BEGIN
                     length <= buffer->len - offset && count <= length / stride, @"Indexed draw range is outside the index buffer");
     [_backing drawIndexedPrimitives:primitive indexCount:count indexType:type indexBuffer:(id)buffer indexBufferOffset:offset
                        instanceCount:instances baseVertex:vertex baseInstance:instance];
+}
+- (RedNaviMTLBuffer *)resolveIndirectDrawAddress:(MTLGPUAddress)address length:(NSUInteger)length offset:(NSUInteger *)offset {
+    RedNaviMTLBuffer *buffer = rn_mtl4_resolve_address(_owner.device, address, offset);
+    rn_mtl4_require(buffer && !(address % 4) && length <= buffer->len - *offset,
+                    @"Indirect draw arguments are outside a live buffer or misaligned");
+    return buffer;
+}
+- (void)drawPrimitives:(MTLPrimitiveType)primitive indirectBuffer:(MTLGPUAddress)address {
+    [self applyDrawBindings];
+    NSUInteger offset = 0;
+    RedNaviMTLBuffer *args = [self resolveIndirectDrawAddress:address length:sizeof(MTLDrawPrimitivesIndirectArguments) offset:&offset];
+    RedNaviMTLRenderCommandEncoder *encoder = (RedNaviMTLRenderCommandEncoder *)_backing;
+    RNDraw *draw = [encoder recordIndirectDraw:primitive buffer:(id)args offset:offset
+                                    indexBuffer:nil indexOffset:0 indexType:MTLIndexTypeUInt16];
+    if (draw) draw->requiresIndirectFirstInstance = YES;
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitive indexType:(MTLIndexType)type
+                  indexBuffer:(MTLGPUAddress)indexAddress indexBufferLength:(NSUInteger)length
+               indirectBuffer:(MTLGPUAddress)argumentAddress {
+    [self applyDrawBindings];
+    rn_mtl4_require(type == MTLIndexTypeUInt16 || type == MTLIndexTypeUInt32, @"Invalid index type");
+    const NSUInteger indexSize = type == MTLIndexTypeUInt16 ? 2 : 4;
+    NSUInteger indexOffset = 0, argumentOffset = 0;
+    RedNaviMTLBuffer *indices = rn_mtl4_resolve_address(_owner.device, indexAddress, &indexOffset);
+    rn_mtl4_require(indices && length && !(indexAddress % indexSize) && !(length % indexSize) &&
+                    length <= indices->len - indexOffset, @"Indirect indexed draw range is outside a live buffer or misaligned");
+    RedNaviMTLBuffer *args = [self resolveIndirectDrawAddress:argumentAddress
+        length:sizeof(MTLDrawIndexedPrimitivesIndirectArguments) offset:&argumentOffset];
+    RedNaviMTLRenderCommandEncoder *encoder = (RedNaviMTLRenderCommandEncoder *)_backing;
+    RNDraw *draw = [encoder recordIndirectDraw:primitive buffer:(id)args offset:argumentOffset
+                                    indexBuffer:(id)indices indexOffset:indexOffset indexType:type];
+    if (draw) {
+        draw->indexLength = length;
+        draw->requiresIndirectFirstInstance = YES;
+    }
 }
 - (void)barrierAfterQueueStages:(MTLStages)after beforeStages:(MTLStages)before visibilityOptions:(MTL4VisibilityOptions)visibility {
     RNMetal4CommandBuffer *owner = _owner;

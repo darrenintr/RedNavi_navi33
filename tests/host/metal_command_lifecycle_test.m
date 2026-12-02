@@ -236,6 +236,84 @@ static void test_metal4_compute_bindings(void) {
     assert(second->indirect == input && second->offset == 4);
     puts("Metal 4 address ranges and dispatch binding snapshots: PASS");
 }
+
+static void test_metal4_texture_blits(void) {
+    id<MTLDevice> device = (id)[NSObject new];
+    RNMetal4Allocator *allocator = [[RNMetal4Allocator alloc] initWithDevice:device label:nil];
+    RNMetal4CommandBuffer *commands = [[RNMetal4CommandBuffer alloc] initWithDevice:device];
+    RedNaviMTLBuffer *buffer = [RedNaviMTLBuffer new];
+    buffer->dev = device;
+    buffer->len = 4096;
+    RedNaviMTLTexture *source = [RedNaviMTLTexture new], *destination = [RedNaviMTLTexture new];
+    for (RedNaviMTLTexture *texture in @[source, destination]) {
+        texture->dev = device;
+        texture->ttype = MTLTextureType2D;
+        texture->pf = MTLPixelFormatRGBA8Unorm;
+        texture->w = texture->h = 8;
+        texture->d = texture->alen = texture->samples = 1;
+        texture->levels = 2;
+    }
+    [commands beginCommandBufferWithAllocator:allocator];
+    id<MTL4ComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+    expect_metal4_rejection(^{ [encoder copyFromTexture:(id)source toTexture:(id)[NSObject new]]; });
+    assert(!encoder.stages);
+
+    const MTLOrigin origin = MTLOriginMake(0, 0, 0);
+    [encoder copyFromBuffer:(id)buffer sourceOffset:16 sourceBytesPerRow:256 sourceBytesPerImage:2048
+                 sourceSize:MTLSizeMake(8, 8, 1) toTexture:(id)source destinationSlice:0 destinationLevel:0 destinationOrigin:origin];
+    [encoder generateMipmapsForTexture:(id)source];
+    [encoder copyFromTexture:(id)source toTexture:(id)destination];
+    [encoder copyFromTexture:(id)destination sourceSlice:0 sourceLevel:1 sourceOrigin:origin sourceSize:MTLSizeMake(4, 4, 1)
+                     toBuffer:(id)buffer destinationOffset:32 destinationBytesPerRow:256 destinationBytesPerImage:1024];
+    [encoder endEncoding];
+    [commands endCommandBuffer];
+    assert(encoder.stages == MTLStageBlit);
+    NSArray<RNBlit *> *records = commands->recording->commands->records;
+    assert(records.count == 5);
+    assert(records[0]->kind == 0 && records[0]->sb == buffer && records[0]->soff == 16 && records[0]->sbpr == 256);
+    assert(records[1]->kind == 5 && records[1]->dt == source);
+    assert(records[2]->kind == 2 && records[2]->sourceLevel == 0 && records[2]->destLevel == 0);
+    assert(records[3]->kind == 2 && records[3]->sourceLevel == 1 && records[3]->sz.width == 4);
+    assert(records[4]->kind == 1 && records[4]->st == destination && records[4]->doff == 32 && records[4]->dbpi == 1024);
+    puts("Metal 4 texture transfers and mip records: PASS");
+}
+
+static void test_metal4_indirect_draws(void) {
+    id<MTLDevice> device = (id)[NSObject new];
+    RNMetal4Allocator *allocator = [[RNMetal4Allocator alloc] initWithDevice:device label:nil];
+    RNMetal4CommandBuffer *commands = [[RNMetal4CommandBuffer alloc] initWithDevice:device];
+    RedNaviMTLBuffer *args = [RedNaviMTLBuffer new], *indices = [RedNaviMTLBuffer new];
+    args->dev = indices->dev = device;
+    args->len = indices->len = 64;
+    rn_mtl4_publish_address(args, 0x2000);
+    rn_mtl4_publish_address(indices, 0x3000);
+    [commands beginCommandBufferWithAllocator:allocator];
+    RNRenderPass *pass = [RNRenderPass new];
+    id<MTLRenderCommandEncoder> backing = (id)[[RedNaviMTLRenderCommandEncoder alloc]
+        initWithCommandBuffer:commands->recording->commands pass:pass];
+    id<MTL4RenderCommandEncoder> encoder = [[RNMetal4RenderEncoder alloc] initWithCommandBuffer:commands
+        backing:backing depthFormat:MTLPixelFormatInvalid stencilFormat:MTLPixelFormatInvalid];
+    commands->encoderOpen = YES;
+    RedNaviMTLRenderPipelineState *pipeline = [RedNaviMTLRenderPipelineState new];
+    pipeline->dev = device;
+    [encoder setRenderPipelineState:(id)pipeline];
+
+    expect_metal4_rejection(^{ [encoder drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:0x2038]; });
+    expect_metal4_rejection(^{ [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:MTLIndexTypeUInt16
+        indexBuffer:0x3001 indexBufferLength:20 indirectBuffer:0x2010]; });
+    assert(!pass->drawCount);
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:0x2004];
+    [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:MTLIndexTypeUInt16
+                       indexBuffer:0x3008 indexBufferLength:12 indirectBuffer:0x2010];
+    assert(pass->drawCount == 2);
+    const RNDraw *draws = pass->draws;
+    assert(draws[0].indirect == args && draws[0].indirectOffset == 4 && !draws[0].indexBuf && draws[0].requiresIndirectFirstInstance);
+    assert(draws[1].indirect == args && draws[1].indirectOffset == 16 && draws[1].indexBuf == indices &&
+           draws[1].indexOffset == 8 && draws[1].indexLength == 12 && draws[1].requiresIndirectFirstInstance);
+    [encoder endEncoding];
+    [commands endCommandBuffer];
+    puts("Metal 4 indirect draw offsets and bounded index records: PASS");
+}
 #endif
 
 static void test_callbacks(void) {
@@ -4221,6 +4299,8 @@ int main(int argc, char **argv, char **envp) {
         test_metal4_recording();
         test_metal4_compute_bindings();
         test_metal4_pass_pipeline_formats();
+        test_metal4_texture_blits();
+        test_metal4_indirect_draws();
 #endif
         test_reservation();
         test_texture_idle_and_surface_reads();
