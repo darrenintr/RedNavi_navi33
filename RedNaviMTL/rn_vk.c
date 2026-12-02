@@ -64,6 +64,7 @@ typedef struct {
 
 typedef void (*rn_bridge_read_only_host_import_fn)(const void *, size_t);
 typedef int (*rn_bridge_scanout_fn)(uint32_t, uint32_t *, uint32_t *, uint32_t *, void **, size_t *);
+typedef int (*rn_bridge_shared_surface_fn)(const struct rn_uc_shared_surface_req *, struct rn_uc_shared_surface_resp *);
 
 #define RN_VK_UPLOAD_CACHE_COUNT 64
 #define RN_VK_UPLOAD_CACHE_LIMIT 65536
@@ -266,6 +267,7 @@ struct rn_vk {
     uint64_t fbCacheTick;
     rn_bridge_scanout_fn bridgeScanout;
     rn_bridge_read_only_host_import_fn bridgeReadOnlyHostImport;
+    rn_bridge_shared_surface_fn bridgeSharedSurface;
     PFN_vkGetMemoryHostPointerPropertiesEXT GetMemoryHostPointerPropertiesEXT;
     PFN_vkCmdBindVertexBuffers2EXT CmdBindVertexBuffers2EXT;
     PFN_vkCmdSetViewportWithCountEXT CmdSetViewportWithCountEXT;
@@ -1260,6 +1262,7 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
     want.fragmentStoresAndAtomics = have.fragmentStoresAndAtomics;
     vk->bridgeScanout = (rn_bridge_scanout_fn)dlsym(vk->lib, "rn_bridge_scanout");
     vk->bridgeReadOnlyHostImport = (rn_bridge_read_only_host_import_fn)dlsym(vk->lib, "rn_bridge_read_only_host_import");
+    vk->bridgeSharedSurface = (rn_bridge_shared_surface_fn)dlsym(vk->lib, "rn_bridge_shared_surface");
     const char *importExtension = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
     const char *scalarExtension = VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME;
     const char *edsExtension = VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME;
@@ -4781,6 +4784,16 @@ rn_vk_buffer *rn_vk_import_host_buffer_rw(rn_vk *vk, void *address, size_t bytes
     rn_vk_buffer *b = import_surface_buffer(vk, address, bytes, RN_IMPORT_HOST_BUFFER_RW);
     if (b) b->map = address;
     return b;
+}
+
+int rn_vk_has_shared_surface(const rn_vk *vk) {
+    return vk && vk->bridgeSharedSurface;
+}
+
+int rn_vk_shared_surface_call(rn_vk *vk, const struct rn_uc_shared_surface_req *req,
+                              struct rn_uc_shared_surface_resp *resp) {
+    if (!vk || !vk->bridgeSharedSurface || !req || !resp) return -1;
+    return vk->bridgeSharedSurface(req, resp);
 }
 
 rn_vk_buffer *rn_vk_import_shared_vram(rn_vk *vk, uint64_t token, size_t bytes) {

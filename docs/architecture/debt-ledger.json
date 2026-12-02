@@ -733,7 +733,7 @@
       "category": "correctness",
       "severity": "P0",
       "evidence": "E3",
-      "historical_evidence": "DESKTOP_PERFORMANCE.md (W1\u2013W3) and history/WORKLOG_2026-11-20_22.md (2026-11-22)",
+      "historical_evidence": "DESKTOP_PERFORMANCE.md (W1–W3) and history/WORKLOG_2026-11-20_22.md (2026-11-22)",
       "workstream": "#11",
       "dependencies": [
         "#12"
@@ -1063,9 +1063,9 @@
       "status": "partial",
       "resolution": {
         "commit": "2f1c780, pending: this change",
-        "summary": "The shared IOSurface table refuses publication on generation exhaustion. Buffer reference lifetime is explicit and import reference overflow is refused; changing a reservation shape invalidates its unpublished generation.",
-        "evidence": "The host model verifies the last representable generation, refusal of another publish and preservation of the current generation. The host model now covers creator/import/close lifetime ordering, reference overflow, IOSurfaceID recycling, metadata republication, allocation-failure eviction, exact VRAM-budget boundaries and generation invalidation.",
-        "removal_gate_state": "Host lifetime, recycling, purge and generation boundaries are covered. Qualify immutable publication, close, reuse and purge under multiple hardware clients."
+        "summary": "The shared IOSurface table refuses publication on generation exhaustion. Buffer reference lifetime is explicit and import reference overflow is refused; changing a reservation shape invalidates its unpublished generation. Reservations now carry the kernel owner tag of their bridge connection: only that connection may import unpublished backing, publish it, or reshape it; other connections may import only after publication.",
+        "evidence": "The host model verifies the last representable generation, refusal of another publish and preservation of the current generation. The host model now covers creator/import/close lifetime ordering, reference overflow, cross-client owner/unpublished-import refusal, IOSurfaceID recycling, metadata republication, allocation-failure eviction, exact VRAM-budget boundaries and generation invalidation. Static build-input tests pin the Mesa bridge export, rn_vk forwarding and kernel owner-tag wiring.",
+        "removal_gate_state": "Host lifetime, recycling, purge, ownership and generation boundaries are covered. Qualify immutable publication, close, reuse and purge under multiple hardware clients."
       }
     },
     {
@@ -1519,7 +1519,7 @@
       "status": "fixed",
       "resolution": {
         "commit": "pending: this change",
-        "summary": "rn_vk.c is already portable: every macOS-only include sits behind __APPLE__ guards, and the audit-time unconditional mach/mach_time.h include is gone \u2014 the host clock abstraction rn_uptime_raw_ns uses clock_gettime_nsec_np(CLOCK_UPTIME_RAW) on macOS and the monotonic clock elsewhere. The removal gate is satisfied by CI: the Navi33 M6 Integration host-tests job runs make test and then the pipeline and descriptor-pool harnesses with -fsanitize=address,undefined on ubuntu-latest, green on every recent merge.",
+        "summary": "rn_vk.c is already portable: every macOS-only include sits behind __APPLE__ guards, and the audit-time unconditional mach/mach_time.h include is gone — the host clock abstraction rn_uptime_raw_ns uses clock_gettime_nsec_np(CLOCK_UPTIME_RAW) on macOS and the monotonic clock elsewhere. The removal gate is satisfied by CI: the Navi33 M6 Integration host-tests job runs make test and then the pipeline and descriptor-pool harnesses with -fsanitize=address,undefined on ubuntu-latest, green on every recent merge.",
         "evidence": "E1: host.py.rn_build_inputs now scans rn_vk.c and fails on any macOS-only include outside an __APPLE__ guard (negative-controlled parser), pins the absence of an unconditional mach_time.h include, and fails if the Linux sanitizer job or either harness disappears from the workflow",
         "removal_gate_state": "complete: the gate itself (sanitizer harnesses on a clean Linux runner) is the CI job, exercised on every pull request"
       }

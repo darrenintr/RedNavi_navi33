@@ -27,6 +27,7 @@ struct Entry {
     uint32_t payloadBytes = 0;
     uint32_t boBytes = 0;
     uint32_t publishedSeed = 0;
+    uint32_t ownerTag = 0;
     int boIdx = -1;
     uint64_t generation = 0;
     uint64_t lastUse = 0;
@@ -80,9 +81,9 @@ public:
 
     template <typename AllocFn, typename FreeFn>
     bool reserve(uint32_t iosurfaceId, uint32_t plane, uint32_t format, uint32_t width, uint32_t height,
-                 uint32_t payloadBytes, AllocFn &&allocBo, FreeFn &&freeBo,
+                 uint32_t payloadBytes, uint32_t ownerTag, AllocFn &&allocBo, FreeFn &&freeBo,
                  uint32_t *outBoBytes, uint64_t *outGeneration) {
-        if (!iosurfaceId || plane > 7u || !width || !height || !payloadBytes || payloadBytes > kMaxSingleBytes)
+        if (!iosurfaceId || plane > 7u || !width || !height || !payloadBytes || payloadBytes > kMaxSingleBytes || !ownerTag)
             return false;
         const uint32_t needBytes = alignPage(payloadBytes);
         if (!needBytes || needBytes > kMaxSingleBytes) return false;
@@ -90,6 +91,7 @@ public:
         int slot = findSlot(iosurfaceId, plane);
         if (slot >= 0) {
             Entry &e = entries[slot];
+            if (e.ownerTag != ownerTag) return false;
             if (e.boBytes == needBytes && e.boIdx >= 0) {
                 if (e.width != width || e.height != height || e.format != format || e.payloadBytes != payloadBytes) {
                     e.width = width;
@@ -145,6 +147,7 @@ public:
         e.boBytes = needBytes;
         e.publishedSeed = 0;
         e.boIdx = boIdx;
+        e.ownerTag = ownerTag;
         e.generation = 0;
         e.lastUse = ++clock;
         vramBytes += needBytes;
@@ -155,11 +158,12 @@ public:
     }
 
     bool publish(uint32_t iosurfaceId, uint32_t plane, uint32_t format, uint32_t width, uint32_t height,
-                 uint32_t payloadBytes, uint32_t seed, uint32_t *outBoBytes, uint64_t *outGeneration) {
+                 uint32_t payloadBytes, uint32_t seed, uint32_t ownerTag,
+                 uint32_t *outBoBytes, uint64_t *outGeneration) {
         const int slot = findSlot(iosurfaceId, plane);
-        if (slot < 0) return false;
+        if (slot < 0 || !ownerTag) return false;
         Entry &e = entries[slot];
-        if (e.boIdx < 0 || e.width != width || e.height != height || e.format != format || e.payloadBytes != payloadBytes)
+        if (e.ownerTag != ownerTag || e.boIdx < 0 || e.width != width || e.height != height || e.format != format || e.payloadBytes != payloadBytes)
             return false;
         // Zero denotes an unpublished entry. Once the serial space is
         // exhausted, fall back instead of making an old generation match.
@@ -194,11 +198,15 @@ public:
         return true;
     }
 
-    int lookupBoForImport(uint32_t iosurfaceId, uint32_t plane, uint64_t requestedBytes) {
+    int lookupBoForImport(uint32_t iosurfaceId, uint32_t plane, uint64_t requestedBytes, uint32_t ownerTag) {
         const int slot = findSlot(iosurfaceId, plane);
-        if (slot < 0) return -1;
+        if (slot < 0 || !ownerTag) return -1;
         Entry &e = entries[slot];
         if (e.boIdx < 0 || e.boBytes != requestedBytes) return -1;
+        // Only the reserving connection may import unpublished backing. After
+        // publication other clients may import it, subject to the seed query
+        // their userland made before using the token.
+        if (!e.published && e.ownerTag != ownerTag) return -1;
         e.lastUse = ++clock;
         imports++;
         return e.boIdx;

@@ -1313,6 +1313,22 @@ void rn_bridge_read_only_host_import(const void *cpu, size_t bytes)
    read_only_host_bytes = bytes;
 }
 
+/* Shared-VRAM registry operations on the same user client that imports the
+ * backing. The kernel owns cross-client admission: unpublished backing belongs
+ * to the reserving connection, so these calls must not come from a second
+ * control connection. */
+__attribute__((visibility("default")))
+int rn_bridge_shared_surface(const struct rn_uc_shared_surface_req *in, struct rn_uc_shared_surface_resp *out);
+__attribute__((visibility("default")))
+int rn_bridge_shared_surface(const struct rn_uc_shared_surface_req *in, struct rn_uc_shared_surface_resp *out)
+{
+   struct ac_drm_device *dev = last_dev;
+   if (!dev || !in || !out)
+      return -ENODEV;
+   memset(out, 0, sizeof(*out));
+   return call(dev, RN_UC_SHARED_SURFACE, in, sizeof(*in), out, sizeof(*out));
+}
+
 int ac_drm_create_bo_from_user_mem(ac_drm_device *dev, void *cpu, uint64_t size, ac_drm_bo *bo)
 {
    /* Fixed VRAM surfaces use the scanout path even when host import is unavailable. */

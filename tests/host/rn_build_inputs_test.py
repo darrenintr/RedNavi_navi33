@@ -181,6 +181,32 @@ class AirTranslatorPackagingTest(unittest.TestCase):
             self.assertRegex(txt, r"staged name=spirv-val sha256=[0-9a-f]{64}")
 
 
+class SharedSurfaceOwnershipTest(unittest.TestCase):
+    """ADA-041: shared-VRAM registry operations and backing import must stay on
+    the owning bridge connection; a second control connection would fail closed."""
+
+    def test_plugin_uses_bridge_shared_surface_connection(self):
+        src = read("RedNaviMTL/compute.m")
+        m = re.search(r"static BOOL rn_call_shared_surface\(.*?\n\}", src, re.S)
+        self.assertIsNotNone(m, "rn_call_shared_surface not found")
+        body = m.group(0)
+        self.assertIn("rn_vk_shared_surface_call", body)
+        self.assertNotIn("IOConnectCallStructMethod", body)
+
+    def test_mesa_bridge_exports_shared_surface_call(self):
+        src = read("mesa-bridge/src/ac_apple_iokit.c")
+        self.assertIn("rn_bridge_shared_surface", src)
+        self.assertIn("RN_UC_SHARED_SURFACE", src)
+        patch = read("mesa-bridge/patches/0001-radv-darwin-iokit.patch")
+        self.assertIn("+int rn_bridge_shared_surface", patch)
+
+    def test_kernel_threads_owner_tag_through_registry_and_import(self):
+        src = read("RedNavi/kern_probe.cpp")
+        self.assertIn("handleSharedSurface(in, out, ownerTag)", src)
+        self.assertIn("importNavi33SharedSurfaceBo(surfId, plane, in.size, ownerTag)", src)
+        self.assertIn("sharedSurfaces.lookupBoForImport(iosurfaceId, plane, bytes, ownerTag)", src)
+
+
 class DiagnosticAndDeferredBoundariesTest(unittest.TestCase):
     """Verify retain/defer boundaries (ADA-011/021/040/042)."""
 

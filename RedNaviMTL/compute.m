@@ -1981,47 +1981,29 @@ static BOOL rn_kernel_host_import_capable(void) {
 
 static atomic_bool g_shared_surface_unsupported;
 
-static io_connect_t rn_shared_surface_connection(void) {
+static BOOL rn_shared_surface_available(void) {
     if (!rn_env_flags()->gpuSharedSurface || atomic_load_explicit(&g_shared_surface_unsupported, memory_order_relaxed))
-        return 0;
-    static io_connect_t connection;
-    static os_unfair_lock connLock = OS_UNFAIR_LOCK_INIT;
-    static BOOL tried;
-    os_unfair_lock_lock(&connLock);
-    if (!tried) {
-        tried = YES;
-        io_service_t probe = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RedNaviProbe"));
-        kern_return_t openKr = kIOReturnError;
-        if (probe) {
-            openKr = IOServiceOpen(probe, mach_task_self(), RN_UC_TYPE_CONTROL, &connection);
-            IOObjectRelease(probe);
-        }
-        if (openKr != kIOReturnSuccess) {
-            io_service_t accel = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RedNaviAccel2"));
-            if (accel) {
-                openKr = IOServiceOpen(accel, mach_task_self(), RN_UC_TYPE_ACCEL_CONTROL, &connection);
-                IOObjectRelease(accel);
-            }
-        }
-        if (openKr == kIOReturnSuccess) {
-            // Probe RN_UC_SHARED_SURFACE once; if running against an older kext, close immediately so no VMID is held.
+        return NO;
+    static int state;
+    static os_unfair_lock stateLock = OS_UNFAIR_LOCK_INIT;
+    os_unfair_lock_lock(&stateLock);
+    if (!state) {
+        rn_vk *vk = rn_vk_shared();
+        if (vk && rn_vk_has_shared_surface(vk)) {
+            // Probe RN_UC_SHARED_SURFACE once on the same bridge connection that
+            // imports shared backing. Older kernels or older Mesa builds cannot
+            // satisfy the ownership contract, so the optional path stays off.
             const struct rn_uc_shared_surface_req ping = {.op = RN_SHARED_SURF_QUERY, .iosurface_id = 0};
             struct rn_uc_shared_surface_resp resp = {0};
-            size_t outSize = sizeof(resp);
-            const kern_return_t kr = IOConnectCallStructMethod(connection, RN_UC_SHARED_SURFACE, &ping, sizeof(ping), &resp, &outSize);
-            if (kr != kIOReturnSuccess) {
-                IOServiceClose(connection);
-                connection = 0;
-                atomic_store_explicit(&g_shared_surface_unsupported, true, memory_order_relaxed);
-            }
+            state = rn_vk_shared_surface_call(vk, &ping, &resp) == 0 ? 1 : -1;
         } else {
-            connection = 0;
-            atomic_store_explicit(&g_shared_surface_unsupported, true, memory_order_relaxed);
+            state = -1;
         }
+        if (state < 0) atomic_store_explicit(&g_shared_surface_unsupported, true, memory_order_relaxed);
     }
-    const io_connect_t result = connection;
-    os_unfair_lock_unlock(&connLock);
-    return result;
+    const BOOL available = state == 1;
+    os_unfair_lock_unlock(&stateLock);
+    return available;
 }
 
 static BOOL rn_texture_supports_shared_surface(const RedNaviMTLTexture *t) {
@@ -2033,9 +2015,9 @@ static BOOL rn_texture_supports_shared_surface(const RedNaviMTLTexture *t) {
          t->pf == MTLPixelFormatRGBA16Float);
 }
 
-static BOOL rn_call_shared_surface(io_connect_t conn, uint32_t op, const RedNaviMTLTexture *t, uint32_t seed,
+static BOOL rn_call_shared_surface(BOOL available, uint32_t op, const RedNaviMTLTexture *t, uint32_t seed,
                                    uint32_t *outBoBytes, uint64_t *outGen) {
-    if (!conn || !rn_texture_supports_shared_surface(t)) return NO;
+    if (!available || !rn_texture_supports_shared_surface(t)) return NO;
     const uint64_t bytes64 = (uint64_t)t->w * t->h * t->texel;
     if (!bytes64 || bytes64 > (128u << 20)) return NO;
     const struct rn_uc_shared_surface_req req = {
@@ -2049,9 +2031,7 @@ static BOOL rn_call_shared_surface(io_connect_t conn, uint32_t op, const RedNavi
         .iosurface_seed = seed,
     };
     struct rn_uc_shared_surface_resp resp = {0};
-    size_t outSize = sizeof(resp);
-    const kern_return_t kr = IOConnectCallStructMethod(conn, RN_UC_SHARED_SURFACE, &req, sizeof(req), &resp, &outSize);
-    if (kr != kIOReturnSuccess || outSize != sizeof(resp) || !resp.status) return NO;
+    if (rn_vk_shared_surface_call(rn_vk_shared(), &req, &resp) != 0 || !resp.status) return NO;
     if (outBoBytes) *outBoBytes = resp.bo_bytes;
     if (outGen) *outGen = resp.generation;
     return YES;
@@ -2063,7 +2043,7 @@ typedef struct {
     BOOL skipWriteback;
 } RNScanoutCopy;
 
-static void rn_encode_shared_surface_exports(rn_vk_render_batch *batch, io_connect_t sharedConn,
+static void rn_encode_shared_surface_exports(rn_vk_render_batch *batch, BOOL sharedConn,
     NSOrderedSet<RedNaviMTLTexture *> *written, const RNScanoutCopy *scanCopies, unsigned scanoutCount,
     NSSet<RedNaviMTLTexture *> *disallowed, NSMutableSet<RedNaviMTLTexture *> * __strong *exportedOut) {
     if (!batch || !sharedConn || !written.count || !rn_env_flags()->gpuSharedSurface) return;
@@ -6097,7 +6077,7 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
         hostImportEnabled = value ? (strcmp(value, "0") != 0) : rn_kernel_host_import_capable();
 #endif
     });
-    const io_connect_t sharedConn = rn_shared_surface_connection();
+    const BOOL sharedConn = rn_shared_surface_available();
     const BOOL gpuShare = rn_env_flags()->gpuSharedSurface && sharedConn != 0;
     __block NSMutableOrderedSet<RedNaviMTLTexture *> *surfAll = nil;
     __block NSMutableOrderedSet<RedNaviMTLTexture *> *surfRead = nil;
@@ -6394,7 +6374,7 @@ static BOOL rn_import_segment(NSArray *records, NSUInteger first, NSMutableOrder
     return rn_import_segment_dma(records, first, surfWritten, NULL, nil, nil);
 }
 
-static BOOL rn_publish_shared_surface(RedNaviMTLTexture * _Nonnull texture, io_connect_t connection) {
+static BOOL rn_publish_shared_surface(RedNaviMTLTexture * _Nonnull texture, BOOL connection) {
     rn_vk_image_set_shared_vram_gen(texture->img, 0);
     if (![texture advanceSurfaceSeedOnly]) return NO;
     uint64_t generation = 0;
@@ -6408,7 +6388,7 @@ static BOOL rn_publish_shared_surface(RedNaviMTLTexture * _Nonnull texture, io_c
 }
 
 static BOOL rn_writeback_surfaces(NSOrderedSet<RedNaviMTLTexture *> *textures, NSSet<RedNaviMTLTexture *> *sharedExported,
-                                  NSSet<RedNaviMTLTexture *> *scanoutSkipped, io_connect_t sharedConn) {
+                                  NSSet<RedNaviMTLTexture *> *scanoutSkipped, BOOL sharedConn) {
     for (RedNaviMTLTexture *texture in textures) {
         if (!texture->surf) continue;
         if ([sharedExported containsObject:texture]) {
@@ -7626,7 +7606,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
     __block NSMutableSet<RedNaviMTLTexture *> *scanoutSourceSkipped = nil;
     NSMutableSet<RedNaviMTLTexture *> *surfaceReads = [NSMutableSet new];
     __block NSMutableSet<RedNaviMTLTexture *> *hostExported = nil;
-    const io_connect_t sharedConn = rn_shared_surface_connection();
+    const BOOL sharedConn = rn_shared_surface_available();
     const NSUInteger startIndex = frame ? frame->firstWorkIndex : 0;
     RNDmaImport deferredDma = {0};
     if (!rn_import_segment_dma(records, startIndex, surfWritten, !frame ? &deferredDma : NULL, disallowSharedExport, surfaceReads)) {

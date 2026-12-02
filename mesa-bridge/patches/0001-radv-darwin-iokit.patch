@@ -55,7 +55,7 @@ diff --git a/src/amd/common/apple/ac_apple_iokit.c b/src/amd/common/apple/ac_app
 new file mode 100644
 --- /dev/null
 +++ b/src/amd/common/apple/ac_apple_iokit.c
-@@ -0,0 +1,2174 @@
+@@ -0,0 +1,2190 @@
 +// SPDX-License-Identifier: BSD-3-Clause
 +// Copyright (c) 2026 Helemen7 and RedNavi contributors
 +
@@ -1389,6 +1389,22 @@ new file mode 100644
 +{
 +   read_only_host_pointer = cpu;
 +   read_only_host_bytes = bytes;
++}
++
++/* Shared-VRAM registry operations on the same user client that imports the
++ * backing. The kernel owns cross-client admission: unpublished backing belongs
++ * to the reserving connection, so these calls must not come from a second
++ * control connection. */
++__attribute__((visibility("default")))
++int rn_bridge_shared_surface(const struct rn_uc_shared_surface_req *in, struct rn_uc_shared_surface_resp *out);
++__attribute__((visibility("default")))
++int rn_bridge_shared_surface(const struct rn_uc_shared_surface_req *in, struct rn_uc_shared_surface_resp *out)
++{
++   struct ac_drm_device *dev = last_dev;
++   if (!dev || !in || !out)
++      return -ENODEV;
++   memset(out, 0, sizeof(*out));
++   return call(dev, RN_UC_SHARED_SURFACE, in, sizeof(*in), out, sizeof(*out));
 +}
 +
 +int ac_drm_create_bo_from_user_mem(ac_drm_device *dev, void *cpu, uint64_t size, ac_drm_bo *bo)
