@@ -7,7 +7,8 @@ static BOOL rn_mtl4_render_texture(id<MTLTexture> _Nullable texture, id<MTLDevic
     return !texture || rn_mtl4_texture_on_device(texture, device);
 }
 
-static MTLRenderPassDescriptor * _Nullable rn_mtl4_render_pass(id<MTLDevice> device, MTL4RenderPassDescriptor *descriptor) {
+static MTLRenderPassDescriptor * _Nullable rn_mtl4_render_pass(id<MTLDevice> device, MTL4RenderPassDescriptor *descriptor,
+    rn_vk_visibility_policy *visibilityPolicy) {
     if (!descriptor || descriptor.rasterizationRateMap || descriptor.imageblockSampleLength || descriptor.threadgroupMemoryLength ||
         descriptor.tileWidth || descriptor.tileHeight ||
         descriptor.supportColorAttachmentMapping || [descriptor getSamplePositions:NULL count:0])
@@ -19,8 +20,14 @@ static MTLRenderPassDescriptor * _Nullable rn_mtl4_render_pass(id<MTLDevice> dev
         return nil;
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     id<MTLBuffer> visibility = descriptor.visibilityResultBuffer;
-    if (visibility && (descriptor.visibilityResultType != MTLVisibilityResultTypeReset ||
-                       !rn_mtl4_buffer_range(visibility, device, 0, sizeof(uint64_t)))) return nil;
+    if (visibility) {
+        if (!rn_mtl4_buffer_range(visibility, device, 0, sizeof(uint64_t))) return nil;
+        switch (descriptor.visibilityResultType) {
+        case MTLVisibilityResultTypeReset: *visibilityPolicy = RN_VK_VISIBILITY_RESET; break;
+        case MTLVisibilityResultTypeAccumulate: *visibilityPolicy = RN_VK_VISIBILITY_ACCUMULATE; break;
+        default: return nil;
+        }
+    }
     pass.visibilityResultBuffer = visibility;
     for (NSUInteger i = 0; i < 8; i++) {
         MTLRenderPassColorAttachmentDescriptor *attachment = descriptor.colorAttachments[i];

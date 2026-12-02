@@ -7,6 +7,7 @@
 #endif
 #include "rn_vk.h"
 #include "rn_indirect_prepare_spv.h"
+#include "rn_visibility_reduce_spv.h"
 #include "rn_profile.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -121,6 +122,7 @@ struct rn_vk {
     VkDeviceSize storageAlign;
     VkDeviceSize uniformAlign;
     uint32_t maxUniformBufferRange;
+    uint32_t maxStorageBufferRange;
     VkDeviceSize heapGranularity;
     VkSampleCountFlags sampleCounts;
     VkBool32 cubeArray;
@@ -194,6 +196,7 @@ struct rn_vk {
     VkCommandBuffer syncCb;
     VkCommandBuffer frameCbs[RN_VK_FRAME_SLOTS];
     rn_indirect_dispatch indirect;
+    rn_vk_compute *visibilityReducer;
     unsigned frameSlots;
     atomic_int quarantined;
     atomic_int deviceFailed;
@@ -1215,6 +1218,7 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
     vk->storageAlign = props.limits.minStorageBufferOffsetAlignment ? props.limits.minStorageBufferOffsetAlignment : 4;
     vk->uniformAlign = props.limits.minUniformBufferOffsetAlignment ? props.limits.minUniformBufferOffsetAlignment : 4;
     vk->maxUniformBufferRange = props.limits.maxUniformBufferRange;
+    vk->maxStorageBufferRange = props.limits.maxStorageBufferRange;
     vk->heapGranularity = props.limits.bufferImageGranularity ? props.limits.bufferImageGranularity : 1;
     vk->sampleCounts = props.limits.framebufferColorSampleCounts & props.limits.framebufferDepthSampleCounts & props.limits.framebufferStencilSampleCounts;
     vk->GetPhysicalDeviceMemoryProperties(vk->pd, &vk->mp);
@@ -1897,6 +1901,7 @@ void rn_vk_close(rn_vk *vk) {
     if (vk->bounce) vk->DestroyBuffer(vk->dev, vk->bounce, NULL);
     if (vk->bounceMemory) vk->FreeMemory(vk->dev, vk->bounceMemory, NULL);
     indirect_dispatch_destroy(vk);
+    rn_vk_compute_destroy(vk, vk->visibilityReducer);
     for (unsigned i = 0; i < RN_VK_UPLOAD_CACHE_COUNT; i++) {
         rn_vk_buffer_destroy(vk, vk->uploadCache[i]);
         vk->uploadCache[i] = NULL;
@@ -5844,8 +5849,8 @@ static VkRenderPass create_render_pass(rn_vk *vk, const rn_vk_render *r, int cle
             .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
             .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT};
     }
-    if (vk->fetchInputLimit)                     // the execution barrier between draws (RN_VK_DRAWSYNC), colour or depth-only
-        deps[ndeps++] = (VkSubpassDependency){.srcSubpass = 0, .dstSubpass = 0, .srcStageMask = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, .dstStageMask = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT};
+    // RN_VK_DRAWSYNC can run in any pass, regardless of framebuffer fetch.
+    deps[ndeps++] = (VkSubpassDependency){.srcSubpass = 0, .dstSubpass = 0, .srcStageMask = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, .dstStageMask = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT};
     VkRenderPassCreateInfo info = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = count,
         .pAttachments = attachments, .subpassCount = 1, .pSubpasses = &sub,
         .dependencyCount = ndeps, .pDependencies = ndeps ? deps : NULL};
@@ -7786,10 +7791,6 @@ static int clear_targets(rn_vk_render_batch *batch, const rn_vk_target *targets,
 
 // Does a draw sample one of the pass's own render targets (QuartzCore reads the destination as a texture when the device has no framebuffer fetch, and relies on Metal's texture
 // barrier between draws)? Such a draw needs the earlier draws' writes made visible first, and the next draw must not overtake its reads.
-static int occlusion_offset_compare(const void *a, const void *b) {
-    const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-    return x < y ? -1 : x > y;
-}
 static int samples_target(const rn_vk_draw *dr, const rn_vk_target *targets, unsigned nt) {
     if (!dr->pipe->hasImageBind) return 0;
     for (int s = 0; s < 2; s++) {
@@ -7808,6 +7809,140 @@ static int samples_target(const rn_vk_draw *dr, const rn_vk_target *targets, uns
         }
     }
     return 0;
+}
+
+typedef struct {
+    uint64_t offset;
+    uint32_t index, mode;
+} rn_visibility_query;
+
+static int visibility_query_compare(const void *a, const void *b) {
+    const rn_visibility_query *x = a, *y = b;
+    if (x->offset != y->offset) return x->offset < y->offset ? -1 : 1;
+    return x->index < y->index ? -1 : x->index > y->index;
+}
+
+static int plan_visibility_queries(rn_vk *vk, const rn_vk_target *targets, unsigned nt, const rn_vk_draw *draws,
+    unsigned nd, rn_vk_visibility_policy policy, rn_visibility_query *queries, uint32_t *count, uint32_t *slots) {
+    for (unsigned d = 0; d < nd; d++) {
+        const rn_vk_draw *dr = &draws[d];
+        if (!dr->visibility_mode) continue;
+        const rn_vk_draw *prev = d ? &draws[d - 1] : NULL;
+        if (prev && prev->visibility_mode == dr->visibility_mode && prev->visibility_offset == dr->visibility_offset) {
+            if (!dr->barrier_before && !samples_target(dr, targets, nt) && !samples_target(prev, targets, nt)) continue;
+            if (policy == RN_VK_VISIBILITY_LEGACY) {
+                vk_err(vk, "draw %u continues a visibility query across a split of the render pass", d);
+                return 0;
+            }
+        }
+        const uint32_t index = (*count)++;
+        queries[index] = (rn_visibility_query){dr->visibility_offset, index, dr->visibility_mode};
+    }
+    qsort(queries, *count, sizeof(*queries), visibility_query_compare);
+    for (uint32_t i = 0; i < *count; i++) {
+        if (!i || queries[i].offset != queries[i - 1].offset) (*slots)++;
+        else if (policy == RN_VK_VISIBILITY_LEGACY) {
+            vk_err(vk, "two visibility queries of one pass write the offset %llu", (unsigned long long)queries[i].offset);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+typedef struct {
+    rn_vk_buffer *scratch;
+    uint64_t offset;
+    VkBufferCopy *copies;
+    VkDescriptorSet set;
+} rn_visibility_reduce;
+
+static int prepare_visibility_reduce(rn_vk_render_batch *batch, rn_descriptor_pool *pool, const rn_visibility_query *queries,
+    uint32_t count, uint32_t slots, rn_visibility_reduce *reduce) {
+    rn_vk *vk = batch->vk;
+    const uint64_t size = 16ull * slots + 16ull * count;
+    if (size > vk->maxStorageBufferRange || !vk->maxComputeGroupCount[0]) return 0;
+    reduce->copies = calloc(slots, sizeof(*reduce->copies));
+    if (!reduce->copies || !rn_vk_render_batch_upload(batch, NULL, (size_t)size, vk->storageAlign < 8 ? 8 : vk->storageAlign,
+                                                      &reduce->scratch, &reduce->offset)) return 0;
+    // Each group carries its 64-bit accumulator and the range of query/mode
+    // pairs that feed it. The queries themselves are copied into the gap by Vulkan.
+    uint32_t *words = (uint32_t *)((uint8_t *)rn_vk_buffer_contents(reduce->scratch) + reduce->offset);
+    uint32_t *order = words + (size_t)slots * 4 + (size_t)count * 2;
+    uint32_t slot = 0;
+    for (uint32_t i = 0; i < count;) {
+        const uint32_t first = i;
+        const uint64_t offset = queries[first].offset;
+        do {
+            order[2 * (size_t)i] = queries[i].index;
+            order[2 * (size_t)i + 1] = queries[i].mode;
+            i++;
+        } while (i < count && queries[i].offset == offset);
+        uint32_t *group = words + 4 * (size_t)slot;
+        group[2] = first;
+        group[3] = i - first;
+        reduce->copies[slot] = (VkBufferCopy){offset, reduce->offset + 16ull * slot, 8};
+        slot++;
+    }
+    if (!vk->visibilityReducer) {
+        const rn_vk_binding binding = {.kind = RN_VK_BUFFER, .writable = 1};
+        vk->visibilityReducer = rn_vk_compute_create(vk, rn_visibility_reduce_spv, sizeof(rn_visibility_reduce_spv),
+            1, &binding, 2 * sizeof(uint32_t), 0);
+        if (!vk->visibilityReducer) return 0;
+    }
+    const VkDescriptorSetAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = pool->handle, .descriptorSetCount = 1, .pSetLayouts = &vk->visibilityReducer->dsl};
+    if (vk->AllocateDescriptorSets(vk->dev, &alloc, &reduce->set) != VK_SUCCESS) return 0;
+    const VkDescriptorBufferInfo buffer = {reduce->scratch->buf, reduce->offset, size};
+    const VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = reduce->set,
+        .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffer};
+    vk->UpdateDescriptorSets(vk->dev, 1, &write, 0, NULL);
+    return 1;
+}
+
+static void resolve_visibility(rn_vk *vk, VkCommandBuffer cb, const rn_vk_pass_extra *extra, VkQueryPool pool,
+    const rn_visibility_query *queries, uint32_t count, uint32_t slots, rn_visibility_reduce *reduce) {
+    const VkBuffer output = extra->visibility_buffer->buf;
+    const VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
+    const VkMemoryBarrier toCopy = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
+    vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0, 1, &toCopy, 0, NULL, 0, NULL);
+    if (!reduce->set) {
+        for (uint32_t i = 0; i < count; i++)
+            vk->CmdCopyQueryPoolResults(cb, pool, queries[i].index, 1, output, queries[i].offset, 8, flags);
+    } else {
+        const VkBuffer scratch = reduce->scratch->buf;
+        if (extra->visibility_policy == RN_VK_VISIBILITY_ACCUMULATE)
+            vk->CmdCopyBuffer(cb, output, scratch, slots, reduce->copies);
+        vk->CmdCopyQueryPoolResults(cb, pool, 0, count, scratch, reduce->offset + 16ull * slots, 8, flags);
+        const VkMemoryBarrier toCompute = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+        vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &toCompute, 0, NULL, 0, NULL);
+        rn_vk_compute *shader = vk->visibilityReducer;
+        vk->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, shader->variants[0].pipe);
+        vk->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, shader->pl, 0, 1, &reduce->set, 0, NULL);
+        const uint32_t push[] = {slots, count};
+        vk->CmdPushConstants(cb, shader->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
+        const uint32_t groups = (slots + 63u) / 64u;
+        vk->CmdDispatch(cb, groups < vk->maxComputeGroupCount[0] ? groups : vk->maxComputeGroupCount[0], 1, 1);
+        const VkMemoryBarrier fromCompute = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
+        vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 1, &fromCompute, 0, NULL, 0, NULL);
+        for (uint32_t i = 0; i < slots; i++) {
+            VkBufferCopy *copy = &reduce->copies[i];
+            *copy = (VkBufferCopy){copy->dstOffset, copy->srcOffset, copy->size};
+        }
+        vk->CmdCopyBuffer(cb, scratch, output, slots, reduce->copies);
+    }
+    const VkMemoryBarrier after = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+    vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        0, 1, &after, 0, NULL, 0, NULL);
 }
 
 int rn_vk_render_pass(rn_vk_render_batch *batch, const rn_vk_target *targets, unsigned nt, const rn_vk_draw *draws, unsigned nd) {
@@ -7974,6 +8109,7 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
         return 0;
     }
     rn_vk_render *p0 = draws[0].pipe;
+    const rn_vk_visibility_policy visibilityPolicy = extra ? extra->visibility_policy : RN_VK_VISIBILITY_LEGACY;
     int hasIndirect = 0;
     unsigned noccDraws = 0;
     size_t totalBindings = 0;
@@ -8060,45 +8196,26 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
         }
         for (int s = 0; s < 2; s++) for (unsigned i = 0; i < p->n[s]; i++) totalBindings += p->counts[s][i] ? p->counts[s][i] : 1;
     }
-    unsigned noccGroups = 0;
-    if (noccDraws) {
-        // One query per run of consecutive draws with the same nonzero mode and offset. A run the pass would split (a barrier, or a draw that samples its own target)
-        // would write its offset twice, and a later part must not replace the count of an earlier one; so must two runs at the same offset.
-        uint64_t startsStack[64];
-        uint64_t *starts = startsStack;
-        if (noccDraws > 64 && !(starts = malloc(noccDraws * sizeof(*starts)))) return 2;
-        int bad = 0;
-        for (unsigned d = 0; d < nd && !bad; d++) {
-            const rn_vk_draw *dr = &draws[d];
-            if (!dr->visibility_mode) continue;
-            const rn_vk_draw *prev = d ? &draws[d - 1] : NULL;
-            if (prev && prev->visibility_mode == dr->visibility_mode && prev->visibility_offset == dr->visibility_offset) {
-                if (dr->barrier_before || samples_target(dr, targets, nt) || samples_target(prev, targets, nt)) {
-                    vk_err(vk, "draw %u continues a visibility query across a split of the render pass", d);
-                    bad = 1;
-                }
-                continue;
-            }
-            starts[noccGroups++] = dr->visibility_offset;
-        }
-        if (!bad && noccGroups > 1) {
-            qsort(starts, noccGroups, sizeof(*starts), occlusion_offset_compare);
-            for (unsigned i = 1; i < noccGroups; i++)
-                if (starts[i] == starts[i - 1]) { vk_err(vk, "two visibility queries of one pass write the offset %llu", (unsigned long long)starts[i]); bad = 1; break; }
-        }
-        if (starts != startsStack) free(starts);
-        if (bad) return 4;
-    }
     int rc = 2;
     rn_descriptor_pool descriptors = {0};
     VkFramebuffer fb = VK_NULL_HANDLE;
     VkQueryPool occPool = VK_NULL_HANDLE;
     VkQueryPool timestampPool = VK_NULL_HANDLE;
     rn_vk_buffer *zeroedVisibility = NULL;
-    uint64_t occOffsetsStack[64];
-    uint64_t *occOffsets = occOffsetsStack;
+    rn_visibility_query queriesInline[64];
+    rn_visibility_query *queries = queriesInline;
+    rn_visibility_reduce visibilityReduce = {0};
+    uint32_t noccGroups = 0, visibilitySlots = 0;
     int fbOwned = 0;
-    if (!ensure_render_pass_scratch(vk, nd, totalBindings)) return 2;
+    if (noccDraws) {
+        if (noccDraws > 64 && !(queries = calloc(noccDraws, sizeof(*queries)))) goto done;
+        if (!plan_visibility_queries(vk, targets, nt, draws, nd, visibilityPolicy, queries, &noccGroups, &visibilitySlots)) {
+            rc = 4;
+            goto done;
+        }
+    }
+    const int reduceVisibility = noccGroups && (visibilitySlots < noccGroups || visibilityPolicy == RN_VK_VISIBILITY_ACCUMULATE);
+    if (!ensure_render_pass_scratch(vk, nd, totalBindings)) goto done;
     VkDescriptorSetLayout *layouts = vk->passLayouts;
     VkDescriptorSet *allocSets = vk->passAllocSets;
     VkDescriptorSet *sets = vk->passSets;               // per draw: vertex, fragment, input attachments
@@ -8189,7 +8306,8 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
             slotAllocIdx[3 * d + 2] = -1;
         }
     }
-    if (!render_pool_acquire(vk, batch->count, nalloc, cnt, &descriptors)) goto done;
+    cnt[0] += reduceVisibility;
+    if (!render_pool_acquire(vk, batch->count, nalloc + reduceVisibility, cnt, &descriptors)) goto done;
     {
         VkDescriptorSetAllocateInfo dsa = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
             .descriptorPool = descriptors.handle, .descriptorSetCount = nalloc, .pSetLayouts = layouts};
@@ -8213,13 +8331,10 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
     if (nw) vk->UpdateDescriptorSets(vk->dev, nw, w, 0, NULL);
     if (timestampCount && !(timestampPool = render_timestamp_pool(vk, timestampCount))) goto done;
     if (noccGroups) {
-        if (noccGroups > 64) {
-            occOffsets = calloc(noccGroups, sizeof(*occOffsets));
-            if (!occOffsets) { occOffsets = occOffsetsStack; goto done; }
-        }
         VkQueryPoolCreateInfo qpci = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
             .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = noccGroups};
         if (vk->CreateQueryPool(vk->dev, &qpci, NULL, &occPool) != VK_SUCCESS) { occPool = VK_NULL_HANDLE; goto done; }
+        if (reduceVisibility && !prepare_visibility_reduce(batch, &descriptors, queries, noccGroups, visibilitySlots, &visibilityReduce)) goto done;
     }
     if (nt == 1 && nvalid == 1 && targets[0].image && !depth) {
         rn_vk_image *im = targets[0].image;
@@ -8617,7 +8732,6 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
             }
             if (!queryActive && dr->visibility_mode) {
                 const uint32_t qidx = noccUsed++;
-                occOffsets[qidx] = dr->visibility_offset;
                 const VkQueryControlFlags qflags = (dr->visibility_mode == 2 && vk->occlusionQueryPrecise) ? VK_QUERY_CONTROL_PRECISE_BIT : 0;
                 vk->CmdBeginQuery(cb, occPool, qidx, qflags);
                 queryActive = 1;
@@ -8651,20 +8765,11 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
     if (timestampPool) write_render_timestamps(vk, cb, timestampPool, timestamps, timestampCount, &nextTimestamp, nd);
     if (queryActive && occPool) vk->CmdEndQuery(cb, occPool, noccUsed - 1);
     vk->CmdEndRenderPass(cb);
-    if (occPool && noccUsed) {
-        VkMemoryBarrier toCopy = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
-        vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-            0, 1, &toCopy, 0, NULL, 0, NULL);
-        for (uint32_t q = 0; q < noccUsed; q++)
-            vk->CmdCopyQueryPoolResults(cb, occPool, q, 1, extra->visibility_buffer->buf, occOffsets[q], 8,
-                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-        VkMemoryBarrier occBarrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT};
-        vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &occBarrier, 0, NULL, 0, NULL);
+    if (noccUsed != noccGroups) {
+        vk_err(vk, "render pass recorded %u of %u planned visibility queries", noccUsed, noccGroups);
+        goto done;
     }
+    if (occPool) resolve_visibility(vk, cb, extra, occPool, queries, noccGroups, visibilitySlots, &visibilityReduce);
     VkMemoryBarrier fromGfx = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT |
                                   VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT};
@@ -8682,7 +8787,8 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
     batch->count++;
     rc = 0;
 done:
-    if (occOffsets != occOffsetsStack) free(occOffsets);
+    if (queries != queriesInline) free(queries);
+    free(visibilityReduce.copies);
     if (rc) {
         if (zeroedVisibility) mark_buffer_needs_zero(vk, zeroedVisibility);
         if (occPool && vk->DestroyQueryPool) vk->DestroyQueryPool(vk->dev, occPool, NULL);

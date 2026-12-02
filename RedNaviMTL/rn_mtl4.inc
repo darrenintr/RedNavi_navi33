@@ -700,9 +700,12 @@ NS_ASSUME_NONNULL_BEGIN
         rn_mtl4_require(recording && !recording->sealed && !encoderOpen,
                         @"Command buffer is not ready to start encoding");
         if (options != MTL4RenderEncoderOptionNone) return nil;
-        MTLRenderPassDescriptor *pass = rn_mtl4_render_pass(_device, descriptor);
+        rn_vk_visibility_policy visibilityPolicy = RN_VK_VISIBILITY_LEGACY;
+        MTLRenderPassDescriptor *pass = rn_mtl4_render_pass(_device, descriptor, &visibilityPolicy);
         id<MTLRenderCommandEncoder> backing = pass ? [recording->commands renderCommandEncoderWithDescriptor:pass] : nil;
         if (!backing) return nil;
+        RNRenderPass *renderPass = [(RedNaviMTLRenderCommandEncoder *)backing renderPass];
+        renderPass->visibilityPolicy = visibilityPolicy;
         encoderOpen = YES;
         return [[RNMetal4RenderEncoder alloc] initWithCommandBuffer:self backing:backing
             depthFormat:pass.depthAttachment.texture.pixelFormat stencilFormat:pass.stencilAttachment.texture.pixelFormat];

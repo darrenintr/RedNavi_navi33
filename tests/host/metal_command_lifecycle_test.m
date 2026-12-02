@@ -353,7 +353,7 @@ static void test_metal4_vertex_strides_and_visibility(void) {
     RNHostMetal4PassDescriptor *descriptor = [RNHostMetal4PassDescriptor new];
     descriptor.pass.renderTargetWidth = descriptor.pass.renderTargetHeight = 16;
     descriptor.pass.visibilityResultBuffer = (id)results;
-    descriptor.visibilityResultType = MTLVisibilityResultTypeAccumulate;
+    descriptor.visibilityResultType = (MTLVisibilityResultType)2;
     assert(![commands renderCommandEncoderWithDescriptor:(id)descriptor]);
     descriptor.visibilityResultType = MTLVisibilityResultTypeReset;
     results->dev = (id)[NSObject new];
@@ -391,12 +391,23 @@ static void test_metal4_vertex_strides_and_visibility(void) {
     [encoder setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [encoder endEncoding];
+    descriptor.visibilityResultType = MTLVisibilityResultTypeAccumulate;
+    id<MTL4RenderCommandEncoder> next = [commands renderCommandEncoderWithDescriptor:(id)descriptor];
+    assert(next);
+    [next setVisibilityResultMode:MTLVisibilityResultModeCounting offset:24];
+    [next setRenderPipelineState:(id)pipeline];
+    [next setArgumentTable:table atStages:MTLRenderStageVertex];
+    [next drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [next endEncoding];
     [commands endCommandBuffer];
 
     NSArray *records = commands->recording->commands->records;
-    assert(records.count == 1 && [records[0] isKindOfClass:[RNRenderPass class]]);
+    assert(records.count == 2 && [records[0] isKindOfClass:[RNRenderPass class]] && [records[1] isKindOfClass:[RNRenderPass class]]);
     RNRenderPass *pass = records[0];
-    assert(pass->visibilityBuffer == results && pass->drawCount == 3);
+    RNRenderPass *accumulate = records[1];
+    assert(pass->visibilityBuffer == results && pass->visibilityPolicy == RN_VK_VISIBILITY_RESET && pass->drawCount == 3);
+    assert(accumulate->visibilityBuffer == results && accumulate->visibilityPolicy == RN_VK_VISIBILITY_ACCUMULATE &&
+           accumulate->drawCount == 1 && accumulate->draws[0].visibilityMode == 2 && accumulate->draws[0].visibilityOffset == 24);
     RNDraw *draws = pass->draws;
     assert(draws[0].vstrideMask == (1u << 1) && draws[0].vstrides[1] == 16 && draws[0].offs[0][1] == 4);
     assert(draws[1].vstrideMask == (1u << 1) && draws[1].vstrides[1] == 0 && draws[1].offs[0][1] == 8);

@@ -139,12 +139,87 @@ static int test_visibility(rn_vk *vk) {
     CHECK(visibility_pass(vk, &color, buffer, counting, 3, 0) && v[1] == 8);                // still usable
     const rn_vk_draw lastWord[1] = {DRAW(2, (slots - 1) * 8, inside)};
     CHECK(visibility_pass(vk, &color, buffer, lastWord, 1, 0) && v[7] == 4);                // the last valid word of the logical length
+    for (unsigned i = 0; i < slots; i++) v[i] = sentinel;
+    v[2] = UINT32_MAX - 2ull;
+    v[5] = UINT64_MAX - 2ull;
+    rn_vk_draw reset[] = {
+        DRAW(2, 8, inside), DRAW(2, 8, inside), DRAW(0, 0, inside),
+        DRAW(1, 32, inside), DRAW(2, 8, inside), DRAW(1, 24, outside),
+    };
+    reset[1].barrier_before = 1;
+    const rn_vk_draw accumulate[] = {
+        DRAW(1, 32, outside), DRAW(2, 16, inside), DRAW(1, 24, inside), DRAW(2, 40, inside),
+        DRAW(1, 24, outside), DRAW(2, 8, inside),
+    };
+    const rn_vk_pass_extra resetExtra = {.visibility_buffer = buffer, .visibility_policy = RN_VK_VISIBILITY_RESET};
+    const rn_vk_pass_extra accumExtra = {.visibility_buffer = buffer, .visibility_policy = RN_VK_VISIBILITY_ACCUMULATE};
+    rn_vk_render_batch *batch = rn_vk_render_batch_begin(vk);
+    CHECK(batch);
+    if (batch) {
+        const int rc = rn_vk_render_pass_ex(batch, &color, 1, NULL, &resetExtra, reset, sizeof(reset) / sizeof(*reset)) ||
+            rn_vk_render_pass_ex(batch, &color, 1, NULL, &accumExtra, accumulate, sizeof(accumulate) / sizeof(*accumulate));
+        CHECK(!rc);
+        if (rc) rn_vk_render_batch_abort(batch);
+        else CHECK(!rn_vk_render_batch_finish(batch));
+    }
+    CHECK(v[1] == 16 && v[2] == 0x100000001ull && v[3] == 1 && v[4] == 1 && v[5] == 1);
+    CHECK(v[0] == sentinel && v[6] == sentinel && v[7] == sentinel);
+
+    // Reusing the buffer across submissions retains prior results in
+    // accumulate mode, and reset overwrites only the queried slots.
+    batch = rn_vk_render_batch_begin(vk);
+    CHECK(batch);
+    if (batch) {
+        const int rc = rn_vk_render_pass_ex(batch, &color, 1, NULL, &accumExtra, one, 1);
+        CHECK(!rc);
+        if (rc) rn_vk_render_batch_abort(batch);
+        else CHECK(!rn_vk_render_batch_finish(batch));
+    }
+    CHECK(v[1] == 20 && v[2] == 0x100000001ull);
+    batch = rn_vk_render_batch_begin(vk);
+    CHECK(batch);
+    if (batch) {
+        const int rc = rn_vk_render_pass_ex(batch, &color, 1, NULL, &resetExtra, one, 1);
+        CHECK(!rc);
+        if (rc) rn_vk_render_batch_abort(batch);
+        else CHECK(!rn_vk_render_batch_finish(batch));
+    }
+    CHECK(v[1] == 4 && v[2] == 0x100000001ull && v[0] == sentinel);
+
+    // Exercise more than one reduction workgroup and an initially private
+    // result buffer, with the same offsets accumulated twice on the GPU.
+    enum { wide = 70 };
+    rn_vk_buffer *privateResults = rn_vk_buffer_create_private(vk, sizeof(uint64_t[wide + 1]));
+    rn_vk_buffer *readback = rn_vk_buffer_create(vk, sizeof(uint64_t[wide + 1]));
+    uint64_t *words = rn_vk_buffer_contents(readback);
+    CHECK(privateResults && words);
+    if (privateResults && words) {
+        rn_vk_draw wideDraws[wide];
+        for (unsigned i = 0; i < wide; i++) wideDraws[i] = (rn_vk_draw)DRAW(2, 8u * (wide - 1u - i), inside);
+        const rn_vk_pass_extra extra = {
+            .visibility_buffer = privateResults, .visibility_policy = RN_VK_VISIBILITY_ACCUMULATE,
+        };
+        batch = rn_vk_render_batch_begin(vk);
+        CHECK(batch);
+        if (batch) {
+            const int rc = rn_vk_render_pass_ex(batch, &color, 1, NULL, &extra, wideDraws, wide) ||
+                rn_vk_render_pass_ex(batch, &color, 1, NULL, &extra, wideDraws, wide) ||
+                rn_vk_render_batch_copy_buffer(batch, privateResults, 0, readback, 0, sizeof(uint64_t[wide + 1])) <= 0;
+            CHECK(!rc);
+            if (rc) rn_vk_render_batch_abort(batch);
+            else CHECK(!rn_vk_render_batch_finish(batch));
+        }
+        for (unsigned i = 0; i < wide; i++) CHECK(words[i] == 8);
+        CHECK(words[wide] == 0);
+    }
+    if (readback) rn_vk_buffer_destroy(vk, readback);
+    if (privateResults) rn_vk_buffer_destroy(vk, privateResults);
 #undef DRAW
 #undef CHECK
     rn_vk_buffer_destroy(vk, buffer);
     rn_vk_render_destroy(vk, pipe);
     rn_vk_image_destroy(vk, image);
-    if (ok) puts("Visibility: counting 8, disabled draw added nothing, boolean inside nonzero, outside 0, guards kept, seven refusals recorded nothing");
+    if (ok) puts("Visibility: exact counts, booleans, split groups, GPU accumulation, 64-bit carry and wrap, guards and legacy refusals");
     return ok;
 }
 

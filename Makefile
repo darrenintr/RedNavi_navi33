@@ -293,6 +293,7 @@ RN_AIR_FILES := librn_air2spirv.dylib libLLVM.dylib
 RN_FFMPEG_DIR ?= $(if $(wildcard build/ffmpeg-video/include/libavcodec/avcodec.h),$(abspath build/ffmpeg-video),/Users/Shared/rednavi-video/lgpl-shared)
 # FFmpeg installs a major-version symlink alongside each unversioned linker name.
 RN_FFMPEG_LIBS := $(wildcard $(RN_FFMPEG_DIR)/lib/libavutil.[0-9][0-9].dylib $(RN_FFMPEG_DIR)/lib/libavcodec.[0-9][0-9].dylib)
+RN_VK_SHADER_HEADERS := $(wildcard RedNaviMTL/rn_*_spv.h)
 MTL_VIDEO_CFLAGS := $(if $(wildcard $(RN_FFMPEG_DIR)/include/libavcodec/avcodec.h),-DRN_HAVE_FFMPEG_HEADERS=1 -I$(RN_FFMPEG_DIR)/include,-DRN_HAVE_FFMPEG_HEADERS=0)
 # Legacy translator only: the native Rust translator parses AIR bitcode in-process and needs
 # no libLLVM.dylib shim or child tools. Set RN_AIR_LEGACY_LLVM=1 and RN_LLVM_DIR=<llvm-dist>
@@ -384,7 +385,7 @@ $(OUT)/mtl_init_harness: tools/mtl_init_harness.m tools/rn_mtl_color_planes.m me
 	@mkdir -p $(OUT)
 	clang -O2 -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework CoreVideo -framework CoreMedia -framework AVFoundation $(filter %.m,$^) -o $@
 
-$(OUT)/rn_mtl_color_test: tools/rn_mtl_color_test.c tools/rn_mtl_color_spv.h RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h RedNaviMTL/rn_indirect_prepare_spv.h mesa-bridge/test/vk_draw_spv.h
+$(OUT)/rn_mtl_color_test: tools/rn_mtl_color_test.c tools/rn_mtl_color_spv.h RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h $(RN_VK_SHADER_HEADERS) mesa-bridge/test/vk_draw_spv.h
 	@mkdir -p $(OUT)
 	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12.0 -Ibuild/toolchain/vulkan-headers/include -IRedNaviMTL -Imesa-bridge/test $(filter %.c,$^) -o $@
 
@@ -414,11 +415,11 @@ test-metal-isolated:
 # checked on a machine where the accelerator cannot be deployed (docs/NAVI33_NATIVE_BOOT_LADDER.md, checkpoint 0.0.112).
 # The tools of the AIR translator: what a library of the system holds that the translator covers (air_batch), and the translations of a library put into the cache (air_prewarm), so that a
 # process that may not run the translator (the window server) can use them.
-$(OUT)/air_batch: tools/air_batch.c tools/air_spirv_validate.c tools/air_spirv_validate.h RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.h RedNaviMTL/rn_air_cache.h RedNaviMTL/metallib.h RedNaviMTL/rn_vk.h RedNaviMTL/rn_indirect_prepare_spv.h
+$(OUT)/air_batch: tools/air_batch.c tools/air_spirv_validate.c tools/air_spirv_validate.h RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.h RedNaviMTL/rn_air_cache.h RedNaviMTL/metallib.h RedNaviMTL/rn_vk.h $(RN_VK_SHADER_HEADERS)
 	@mkdir -p $(OUT)
 	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/vulkan-headers-install/include -IRedNaviMTL tools/air_batch.c tools/air_spirv_validate.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c -ldl -lpthread -o $@
 
-$(OUT)/air_translate_test: tools/air_translate_test.c tools/air_spirv_validate.c tools/air_spirv_validate.h RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.h RedNaviMTL/rn_air_cache.h RedNaviMTL/metallib.h RedNaviMTL/rn_vk.h RedNaviMTL/rn_indirect_prepare_spv.h
+$(OUT)/air_translate_test: tools/air_translate_test.c tools/air_spirv_validate.c tools/air_spirv_validate.h RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.h RedNaviMTL/rn_air_cache.h RedNaviMTL/metallib.h RedNaviMTL/rn_vk.h $(RN_VK_SHADER_HEADERS)
 	@mkdir -p $(OUT)
 	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/vulkan-headers-install/include -IRedNaviMTL tools/air_translate_test.c tools/air_spirv_validate.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c -ldl -lpthread -o $@
 
@@ -459,7 +460,7 @@ test-air-cache: $(OUT)/air_cache_test $(OUT)/air-cache-fixture-1/librn_air2spirv
 	  RN_AIR_CACHE_DIR="$$cache/identity" "$<" reject-layout "$(abspath $(OUT)/air-cache-fixture-4)"; \
 	  RN_AIR_CACHE_DIR="$$cache/identity" "$<" retry "$$cache/missing" "$(abspath $(OUT)/air-cache-fixture-1)"
 
-$(OUT)/air_ll_cache: tools/air_ll_cache.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air_cache.h RedNaviMTL/metallib.h RedNaviMTL/rn_vk.h RedNaviMTL/rn_indirect_prepare_spv.h
+$(OUT)/air_ll_cache: tools/air_ll_cache.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air_cache.h RedNaviMTL/metallib.h RedNaviMTL/rn_vk.h $(RN_VK_SHADER_HEADERS)
 	@mkdir -p $(OUT)
 	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/vulkan-headers-install/include -IRedNaviMTL tools/air_ll_cache.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c -ldl -lpthread -o $@
 
@@ -477,19 +478,19 @@ air-text-cache: $(OUT)/air_ll_cache
 	  AIR_SLICE=0 "$<" "$$file" "$(RN_AIR_DIR)" "$(RN_AIR_CACHE_DIR)"; \
 	done
 
-$(OUT)/air_prewarm: tools/air_prewarm.c tools/air_spirv_validate.c tools/air_spirv_validate.h RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.h RedNaviMTL/rn_air_cache.h RedNaviMTL/metallib.h RedNaviMTL/rn_vk.h RedNaviMTL/rn_indirect_prepare_spv.h
+$(OUT)/air_prewarm: tools/air_prewarm.c tools/air_spirv_validate.c tools/air_spirv_validate.h RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.h RedNaviMTL/rn_air_cache.h RedNaviMTL/metallib.h RedNaviMTL/rn_vk.h $(RN_VK_SHADER_HEADERS)
 	@mkdir -p $(OUT)
 	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/vulkan-headers-install/include -IRedNaviMTL tools/air_prewarm.c tools/air_spirv_validate.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c -ldl -lpthread -o $@
 
-$(OUT)/rn_mtl_selftest: tools/rn_mtl_selftest.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_vk.h RedNaviMTL/rn_indirect_prepare_spv.h mesa-bridge/test/vk_dispatch_spv.h
+$(OUT)/rn_mtl_selftest: tools/rn_mtl_selftest.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_vk.h $(RN_VK_SHADER_HEADERS) mesa-bridge/test/vk_dispatch_spv.h
 	@mkdir -p $(OUT)
 	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/vulkan-headers-install/include -IRedNaviMTL -Imesa-bridge/test tools/rn_mtl_selftest.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c -framework IOSurface -framework CoreFoundation -o $@
 
-$(OUT)/rn_mtl_attachments_test: tools/rn_mtl_attachments_test.c tests/host/metal_swiftshader_guard.h tools/rn_mtl_layer_spv.h RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h RedNaviMTL/rn_indirect_prepare_spv.h mesa-bridge/test/vk_draw_spv.h
+$(OUT)/rn_mtl_attachments_test: tools/rn_mtl_attachments_test.c tests/host/metal_swiftshader_guard.h tools/rn_mtl_layer_spv.h RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h $(RN_VK_SHADER_HEADERS) mesa-bridge/test/vk_draw_spv.h
 	@mkdir -p $(OUT)
 	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/toolchain/vulkan-headers/include -IRedNaviMTL -Imesa-bridge/test -Itests/host tools/rn_mtl_attachments_test.c RedNaviMTL/rn_vk.c -o $@
 
-$(OUT)/rn_mtl_heap_test: tools/rn_mtl_heap_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h RedNaviMTL/rn_indirect_prepare_spv.h
+$(OUT)/rn_mtl_heap_test: tools/rn_mtl_heap_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h $(RN_VK_SHADER_HEADERS)
 	@mkdir -p $(OUT)
 	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/toolchain/vulkan-headers/include -IRedNaviMTL tools/rn_mtl_heap_test.c RedNaviMTL/rn_vk.c -o $@
 
@@ -760,7 +761,7 @@ check-kernel-rlc-autoload:
 	$(CXX) $(CXXFLAGS) -DRN_HAVE_NAVI33_MES_FW -DRN_ENABLE_NAVI33_RLC_AUTOLOAD_UNSAFE -Itests/compile -fsyntax-only RedNavi/kern_probe.cpp
 
 # Optional Metal bridge unit test: needs the local Vulkan headers, no GPU.
-build/metal_descriptor_pool_test: tests/host/metal_descriptor_pool_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h RedNaviMTL/rn_indirect_prepare_spv.h RedNaviMTL/rn_profile.h
+build/metal_descriptor_pool_test: tests/host/metal_descriptor_pool_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h $(RN_VK_SHADER_HEADERS) RedNaviMTL/rn_profile.h
 	@mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include $< -pthread -ldl -o $@
 
@@ -768,7 +769,7 @@ test-metal-descriptor-pool: build/metal_descriptor_pool_test
 	env -u RN_VK_DISABLE_DESCRIPTOR_CACHE ./build/metal_descriptor_pool_test
 	RN_VK_DISABLE_DESCRIPTOR_CACHE=1 ./build/metal_descriptor_pool_test
 
-build/metal_descriptor_array_test: tests/host/metal_descriptor_array_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h RedNaviMTL/rn_indirect_prepare_spv.h RedNaviMTL/rn_profile.h
+build/metal_descriptor_array_test: tests/host/metal_descriptor_array_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h $(RN_VK_SHADER_HEADERS) RedNaviMTL/rn_profile.h
 	@mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include $< -pthread -ldl -o $@
 
@@ -778,7 +779,7 @@ test-metal-descriptor-array: build/metal_descriptor_array_test
 .PHONY: all clean test mtl diag navi33-p4 check-kernel-firmware check-kernel-psp-firmware check-kernel-rlc-autoload test-metal-descriptor-pool
 
 
-build/metal_pipeline_test: tests/host/metal_pipeline_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h RedNaviMTL/rn_indirect_prepare_spv.h RedNaviMTL/rn_profile.h RedNaviMTL/rn_surface_rows.h
+build/metal_pipeline_test: tests/host/metal_pipeline_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h $(RN_VK_SHADER_HEADERS) RedNaviMTL/rn_profile.h RedNaviMTL/rn_surface_rows.h
 	@mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include $< -pthread -ldl -o $@
 

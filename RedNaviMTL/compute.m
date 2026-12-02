@@ -2979,6 +2979,7 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
     float depthValue;
     uint32_t stencilValue;
     RedNaviMTLBuffer *visibilityBuffer;
+    rn_vk_visibility_policy visibilityPolicy;
     uint32_t attachmentlessW, attachmentlessH, attachmentlessSamples;
     RNDraw *draws;
     uint32_t drawCount, drawCap;
@@ -7518,6 +7519,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
     }
     const rn_vk_pass_extra extra = {
         .visibility_buffer = rp->visibilityBuffer ? rp->visibilityBuffer->b : NULL,
+        .visibility_policy = rp->visibilityPolicy,
         .attachmentless_w = rp->attachmentlessW,
         .attachmentless_h = rp->attachmentlessH,
         .attachmentless_samples = rp->attachmentlessSamples,

@@ -488,11 +488,18 @@ typedef struct {
     rn_vk_render_timestamp_stage stage;
 } rn_vk_render_timestamp;
 
+typedef enum {
+    RN_VK_VISIBILITY_LEGACY,
+    RN_VK_VISIBILITY_RESET,
+    RN_VK_VISIBILITY_ACCUMULATE,
+} rn_vk_visibility_policy;
+
 typedef struct {
     rn_vk_buffer *visibility_buffer;
     uint32_t attachmentless_w, attachmentless_h, attachmentless_samples;
     const rn_vk_render_timestamp *timestamps;  // sorted by after_draws
     uint32_t timestamp_count;
+    rn_vk_visibility_policy visibility_policy;
 } rn_vk_pass_extra;
 int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets, unsigned ntargets,
     const rn_vk_depth_target *depth, const rn_vk_pass_extra *extra, const rn_vk_draw *draws, unsigned ndraws);
