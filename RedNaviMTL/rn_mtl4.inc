@@ -285,6 +285,70 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)initWithDevice:(id<MTLDevice>)device;
 @end
 
+@interface RNMetal4CounterHeap : NSObject <MTL4CounterHeap> {
+@public
+    RedNaviMTLCounterSampleBuffer *samples;
+    RedNaviMTLBuffer *storage;
+}
+@property (nullable, copy, atomic) NSString *label;
+- (instancetype)initWithSamples:(RedNaviMTLCounterSampleBuffer *)sampleBuffer storage:(RedNaviMTLBuffer *)buffer;
+@end
+
+@implementation RNMetal4CounterHeap
+- (instancetype)initWithSamples:(RedNaviMTLCounterSampleBuffer *)sampleBuffer storage:(RedNaviMTLBuffer *)buffer {
+    if ((self = [super init])) {
+        samples = sampleBuffer;
+        storage = buffer;
+    }
+    return self;
+}
+- (NSUInteger)count { return samples->sampleCount_; }
+- (MTL4CounterHeapType)type { return MTL4CounterHeapTypeTimestamp; }
+- (nullable NSData *)resolveCounterRange:(NSRange)range {
+    if (range.location > self.count || range.length > self.count - range.location) return nil;
+    if (!range.length) return [NSData data];
+    @synchronized (self) {
+        const MTL4TimestampHeapEntry *entries = [storage contents];
+        return [NSData dataWithBytes:entries + range.location length:range.length * sizeof(*entries)];
+    }
+}
+- (void)invalidateCounterRange:(NSRange)range {
+    rn_mtl4_require(range.location <= self.count && range.length <= self.count - range.location,
+                    @"Counter range is outside the heap");
+    if (!range.length) return;
+    @synchronized (self) {
+        MTL4TimestampHeapEntry *entries = [storage contents];
+        memset(entries + range.location, 0, range.length * sizeof(*entries));
+    }
+}
+@end
+
+static RNMetal4CounterHeap *rn_mtl4_check_counter_heap(id<MTLDevice> device, id<MTL4CounterHeap> heap) {
+    rn_mtl4_require([heap isKindOfClass:[RNMetal4CounterHeap class]], @"Unknown counter heap");
+    RNMetal4CounterHeap *checked = (RNMetal4CounterHeap *)heap;
+    rn_mtl4_require(checked->samples->dev == device, @"Counter heap belongs to another device");
+    return checked;
+}
+
+static void rn_mtl4_record_timestamp(RNMetal4CommandBuffer *owner, id<MTL4CounterHeap> heap, NSUInteger index) {
+    RNMetal4CounterHeap *checked = rn_mtl4_check_counter_heap(owner.device, heap);
+    rn_mtl4_require(index < checked.count, @"Timestamp index is outside the heap");
+    RNCounterOp *write = [RNCounterOp new];
+    write->csb = checked->samples;
+    write->index = (uint32_t)index;
+    write->bottomOfPipe = YES;
+    // Persist each timestamp to coherent storage immediately. Heap resolves
+    // can then read untouched or invalidated slots without waiting on a query.
+    RNCounterOp *save = [RNCounterOp new];
+    save->kind = 1;
+    save->csb = checked->samples;
+    save->index = (uint32_t)index;
+    save->count = 1;
+    save->dst = checked->storage;
+    save->dstOffset = index * sizeof(MTL4TimestampHeapEntry);
+    [owner->recording->commands->records addObjectsFromArray:@[write, save]];
+}
+
 static BOOL rn_mtl4_barrier_needed(MTLStages after, MTLStages before, MTL4VisibilityOptions visibility) {
     const MTLStages supported = MTLStageVertex | MTLStageFragment | MTLStageDispatch | MTLStageBlit;
     rn_mtl4_require((after == MTLStageAll || !(after & ~supported)) &&
@@ -389,6 +453,14 @@ static BOOL rn_mtl4_texture_on_device(id<MTLTexture> _Nullable texture, id<MTLDe
                     @"Indirect dispatch range is outside a live buffer or misaligned");
     [_compute dispatchThreadgroupsWithIndirectBuffer:(id)buffer indirectBufferOffset:offset threadsPerThreadgroup:group];
     _stages |= MTLStageDispatch;
+}
+- (void)writeTimestampWithGranularity:(MTL4TimestampGranularity)granularity intoHeap:(id<MTL4CounterHeap>)heap
+                              atIndex:(NSUInteger)index {
+    RNMetal4CommandBuffer *owner = _owner;
+    rn_mtl4_require(owner && _compute, @"Encoder has ended");
+    rn_mtl4_require(granularity == MTL4TimestampGranularityRelaxed || granularity == MTL4TimestampGranularityPrecise,
+                    @"Unknown timestamp granularity");
+    rn_mtl4_record_timestamp(owner, heap, index);
 }
 - (void)barrierAfterQueueStages:(MTLStages)after beforeStages:(MTLStages)before visibilityOptions:(MTL4VisibilityOptions)visibility {
     RNMetal4CommandBuffer *owner = _owner;
@@ -575,6 +647,39 @@ NS_ASSUME_NONNULL_BEGIN
                         @"Command buffer is not ready to start encoding");
         encoderOpen = YES;
         return [[RNMetal4ComputeEncoder alloc] initWithCommandBuffer:self backing:recording->commands];
+    }
+}
+- (void)writeTimestampIntoHeap:(id<MTL4CounterHeap>)heap atIndex:(NSUInteger)index {
+    @synchronized (_device) {
+        rn_mtl4_require(recording && !recording->sealed && !encoderOpen,
+                        @"Timestamp requires a recording command buffer with no open encoder");
+        rn_mtl4_record_timestamp(self, heap, index);
+    }
+}
+- (void)resolveCounterHeap:(id<MTL4CounterHeap>)heap withRange:(NSRange)range intoBuffer:(MTL4BufferRange)bufferRange
+                 waitFence:(nullable id<MTLFence>)waitFence updateFence:(nullable id<MTLFence>)updateFence {
+    @synchronized (_device) {
+        rn_mtl4_require(recording && !recording->sealed && !encoderOpen,
+                        @"Counter resolve requires a recording command buffer with no open encoder");
+        RNMetal4CounterHeap *checked = rn_mtl4_check_counter_heap(_device, heap);
+        rn_mtl4_require(range.location <= checked.count && range.length <= checked.count - range.location,
+                        @"Counter range is outside the heap");
+        rn_mtl4_require(!waitFence || ([waitFence isKindOfClass:[RedNaviMTLFence class]] && waitFence.device == _device),
+                        @"Wait fence belongs to another device");
+        rn_mtl4_require(!updateFence || ([updateFence isKindOfClass:[RedNaviMTLFence class]] && updateFence.device == _device),
+                        @"Update fence belongs to another device");
+        const NSUInteger bytes = range.length * sizeof(MTL4TimestampHeapEntry);
+        NSUInteger offset = 0;
+        RedNaviMTLBuffer *buffer = rn_mtl4_resolve_address(_device, bufferRange.bufferAddress, &offset);
+        rn_mtl4_require(buffer && !(offset % sizeof(MTL4TimestampHeapEntry)) && bytes <= buffer->len - offset &&
+                        (bufferRange.length == UINT64_MAX || (bytes <= bufferRange.length && bufferRange.length <= buffer->len - offset)),
+                        @"Counter resolve buffer range is misaligned or outside a live buffer");
+        id<MTLBlitCommandEncoder> blit = [recording->commands blitCommandEncoder];
+        if (waitFence) [blit waitForFence:waitFence];
+        if (bytes) [blit copyFromBuffer:(id)checked->storage sourceOffset:range.location * sizeof(MTL4TimestampHeapEntry)
+                               toBuffer:(id)buffer destinationOffset:offset size:bytes];
+        if (updateFence) [blit updateFence:updateFence];
+        [blit endEncoding];
     }
 }
 - (void)endCommandBuffer {
@@ -781,6 +886,36 @@ static void rn_mtl4_install(Class cls) {
             bufferCount:descriptor.maxBufferBindCount textureCount:descriptor.maxTextureBindCount
             samplerCount:descriptor.maxSamplerStateBindCount maxAttributeStride:maxStride label:descriptor.label]);
     }), "@@:@^@");
+    class_addMethod(cls, @selector(newCounterHeapWithDescriptor:error:),
+                    imp_implementationWithBlock(^uintptr_t(id device, MTL4CounterHeapDescriptor *descriptor, NSError * _Nullable * _Nullable error) {
+        if (!rn_mtl4_enabled(error)) return 0;
+        const NSUInteger count = descriptor.count;
+        if (descriptor.type != MTL4CounterHeapTypeTimestamp || !count || count > UINT32_MAX ||
+            count > NSUIntegerMax / sizeof(MTL4TimestampHeapEntry)) {
+            rn_mtl4_library_error(error, @"Unsupported counter heap type or entry count");
+            return 0;
+        }
+        RedNaviMTLCounterSampleBuffer *samples = [[RedNaviMTLCounterSampleBuffer alloc]
+            initWithDevice:device sampleCount:count label:nil error:error];
+        if (!samples) return 0;
+        RedNaviMTLBuffer *storage = [[RedNaviMTLBuffer alloc] initWithDevice:device
+            length:count * sizeof(MTL4TimestampHeapEntry) options:MTLResourceStorageModeShared];
+        if (!storage || ![storage contents]) {
+            rn_mtl4_library_error(error, @"Counter heap storage allocation failed");
+            return 0;
+        }
+        return (uintptr_t)CFBridgingRetain([[RNMetal4CounterHeap alloc] initWithSamples:samples storage:storage]);
+    }), "@@:@^@");
+    class_addMethod(cls, @selector(sizeOfCounterHeapEntry:),
+                    imp_implementationWithBlock(^NSUInteger(id device, MTL4CounterHeapType type) {
+        return rn_mtl4_enabled(NULL) && type == MTL4CounterHeapTypeTimestamp ? sizeof(MTL4TimestampHeapEntry) : 0;
+    }), "Q@:q");
+    class_addMethod(cls, @selector(queryTimestampFrequency), imp_implementationWithBlock(^uint64_t(id device) {
+        if (!rn_mtl4_enabled(NULL)) return 0;
+        rn_vk *vk = rn_vk_shared();
+        const double period = rn_vk_timestamp_period(vk);
+        return rn_vk_timestamp_valid_bits(vk) && period > 0 ? (uint64_t)(1e9 / period + 0.5) : 0;
+    }), "Q@:");
     class_addMethod(cls, @selector(newCompilerWithDescriptor:error:),
                     imp_implementationWithBlock(^uintptr_t(id device, MTL4CompilerDescriptor *descriptor, NSError * _Nullable * _Nullable error) {
         if (!rn_mtl4_enabled(error)) return 0;

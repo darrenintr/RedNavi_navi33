@@ -406,6 +406,67 @@ static void test_metal4_vertex_strides_and_visibility(void) {
     assert(draws[2].visibilityMode == 0);
     puts("Metal 4 dynamic vertex strides and visibility records: PASS");
 }
+
+static void test_metal4_timestamp_heap(void) {
+    id<MTLDevice> device = (id)[NSObject new];
+    RNMetal4Allocator *allocator = [[RNMetal4Allocator alloc] initWithDevice:device label:nil];
+    RNMetal4CommandBuffer *commands = [[RNMetal4CommandBuffer alloc] initWithDevice:device];
+    RedNaviMTLCounterSampleBuffer *samples = [RedNaviMTLCounterSampleBuffer new];
+    samples->dev = device;
+    samples->sampleCount_ = 3;
+    MTL4TimestampHeapEntry entries[] = {{11}, {22}, {33}};
+    RedNaviMTLBuffer *storage = [RedNaviMTLBuffer new], *destination = [RedNaviMTLBuffer new];
+    storage->dev = destination->dev = device;
+    storage->len = sizeof(entries);
+    storage->userPtr = entries;
+    destination->len = 64;
+    rn_mtl4_publish_address(destination, 0x5000);
+    id<MTL4CounterHeap> heap = [[RNMetal4CounterHeap alloc] initWithSamples:samples storage:storage];
+    assert(heap.type == MTL4CounterHeapTypeTimestamp && heap.count == 3);
+    NSData *before = [heap resolveCounterRange:NSMakeRange(1, 2)];
+    assert(before.length == 16 && !memcmp(before.bytes, &entries[1], before.length));
+    [heap invalidateCounterRange:NSMakeRange(1, 1)];
+    NSData *after = [heap resolveCounterRange:NSMakeRange(0, 3)];
+    assert(after.length == 24 && !memcmp(after.bytes, entries, after.length));
+    assert(entries[0].timestamp == 11 && entries[1].timestamp == 0 && entries[2].timestamp == 33);
+    assert(((const MTL4TimestampHeapEntry *)before.bytes)[0].timestamp == 22);
+    assert(![heap resolveCounterRange:NSMakeRange(2, NSUIntegerMax)]);
+    expect_metal4_rejection(^{ [heap invalidateCounterRange:NSMakeRange(2, 2)]; });
+
+    [commands beginCommandBufferWithAllocator:allocator];
+    expect_metal4_rejection(^{ [commands writeTimestampIntoHeap:heap atIndex:3]; });
+    [commands writeTimestampIntoHeap:heap atIndex:0];
+    id<MTL4ComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+    expect_metal4_rejection(^{ [commands writeTimestampIntoHeap:heap atIndex:2]; });
+    [encoder writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:heap atIndex:2];
+    id<MTLFence> waitFence = [[RedNaviMTLFence alloc] initWithDevice:device];
+    id<MTLFence> updateFence = [[RedNaviMTLFence alloc] initWithDevice:device];
+    [encoder updateFence:waitFence afterEncoderStages:MTLStageDispatch];
+    [encoder endEncoding];
+    expect_metal4_rejection(^{ [commands resolveCounterHeap:heap withRange:NSMakeRange(1, 2)
+        intoBuffer:MTL4BufferRangeMake(0x5008, 8) waitFence:nil updateFence:nil]; });
+    expect_metal4_rejection(^{ [commands resolveCounterHeap:heap withRange:NSMakeRange(1, 2)
+        intoBuffer:MTL4BufferRangeMake(0x5004, 16) waitFence:nil updateFence:nil]; });
+    [commands resolveCounterHeap:heap withRange:NSMakeRange(1, 2) intoBuffer:MTL4BufferRangeMake(0x5008, 16)
+        waitFence:waitFence updateFence:updateFence];
+    [commands endCommandBuffer];
+
+    NSArray *records = commands->recording->commands->records;
+    assert(records.count == 8);
+    for (NSUInteger i = 0; i < 4; i += 2) {
+        RNCounterOp *write = records[i], *save = records[i + 1];
+        assert(write->csb == samples && write->kind == 0 && write->bottomOfPipe && write->index == i);
+        assert(save->csb == samples && save->kind == 1 && save->index == i && save->count == 1 &&
+               save->dst == storage && save->dstOffset == i * sizeof(MTL4TimestampHeapEntry));
+    }
+    RNFenceOp *signal = records[4], *wait = records[5], *done = records[7];
+    RNBlit *copy = records[6];
+    assert(signal->ticket && !signal->wait && wait->wait && wait->ticket == signal->ticket);
+    assert(copy->kind == 3 && copy->sb == storage && copy->soff == 8 && copy->db == destination &&
+           copy->doff == 8 && copy->size == 16);
+    assert(!done->wait && done->ticket && done->ticket != signal->ticket);
+    puts("Metal 4 timestamp heap snapshots, invalidation and fenced GPU resolves: PASS");
+}
 #endif
 
 static void test_callbacks(void) {
@@ -4394,6 +4455,7 @@ int main(int argc, char **argv, char **envp) {
         test_metal4_texture_blits();
         test_metal4_indirect_draws();
         test_metal4_vertex_strides_and_visibility();
+        test_metal4_timestamp_heap();
 #endif
         test_reservation();
         test_texture_idle_and_surface_reads();

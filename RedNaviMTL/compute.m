@@ -3361,25 +3361,29 @@ static BOOL rn_wait_event(RNEventState *state, uint64_t value, uint64_t timeoutM
     NSUInteger sampleCount_;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLCounterSampleBufferDescriptor *)desc error:(NSError **)error;
+- (instancetype)initWithDevice:(id<MTLDevice>)d sampleCount:(NSUInteger)sampleCount label:(NSString *)label error:(NSError **)error;
 @end
 @implementation RedNaviMTLCounterSampleBuffer
 + (void)load { class_addProtocol(self, @protocol(MTLCounterSampleBuffer)); }
 - (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLCounterSampleBufferDescriptor *)desc error:(NSError **)error {
+    return [self initWithDevice:d sampleCount:desc.sampleCount label:desc.label error:error];
+}
+- (instancetype)initWithDevice:(id<MTLDevice>)d sampleCount:(NSUInteger)sampleCount label:(NSString *)label error:(NSError **)error {
     if (error) *error = nil;
     if (!(self = [super init])) return nil;
     rn_vk *vk = rn_vk_shared();
-    if (!vk || !desc || !desc.sampleCount || desc.sampleCount > UINT32_MAX) {
+    if (!vk || !sampleCount || sampleCount > UINT32_MAX) {
         if (error) *error = [NSError errorWithDomain:@"RedNaviMTL" code:1 userInfo:@{NSLocalizedDescriptionKey: @"invalid counter sample buffer descriptor"}];
         return nil;
     }
-    pool = rn_vk_counter_pool_create(vk, (uint32_t)desc.sampleCount);
+    pool = rn_vk_counter_pool_create(vk, (uint32_t)sampleCount);
     if (!pool) {
         if (error) *error = [NSError errorWithDomain:@"RedNaviMTL" code:2 userInfo:@{NSLocalizedDescriptionKey: @"GPU timestamp query pool creation failed"}];
         return nil;
     }
     dev = d;
-    sampleCount_ = desc.sampleCount;
-    label_ = [desc.label copy];
+    sampleCount_ = sampleCount;
+    label_ = [label copy];
     return self;
 }
 - (void)dealloc { if (pool) rn_vk_counter_pool_destroy(rn_vk_shared(), pool); }
