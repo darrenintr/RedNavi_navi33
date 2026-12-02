@@ -139,12 +139,87 @@ static int test_visibility(rn_vk *vk) {
     CHECK(visibility_pass(vk, &color, buffer, counting, 3, 0) && v[1] == 8);                // still usable
     const rn_vk_draw lastWord[1] = {DRAW(2, (slots - 1) * 8, inside)};
     CHECK(visibility_pass(vk, &color, buffer, lastWord, 1, 0) && v[7] == 4);                // the last valid word of the logical length
+    for (unsigned i = 0; i < slots; i++) v[i] = sentinel;
+    v[2] = UINT32_MAX - 2ull;
+    v[5] = UINT64_MAX - 2ull;
+    rn_vk_draw reset[] = {
+        DRAW(2, 8, inside), DRAW(2, 8, inside), DRAW(0, 0, inside),
+        DRAW(1, 32, inside), DRAW(2, 8, inside), DRAW(1, 24, outside),
+    };
+    reset[1].barrier_before = 1;
+    const rn_vk_draw accumulate[] = {
+        DRAW(1, 32, outside), DRAW(2, 16, inside), DRAW(1, 24, inside), DRAW(2, 40, inside),
+        DRAW(1, 24, outside), DRAW(2, 8, inside),
+    };
+    const rn_vk_pass_extra resetExtra = {.visibility_buffer = buffer, .visibility_policy = RN_VK_VISIBILITY_RESET};
+    const rn_vk_pass_extra accumExtra = {.visibility_buffer = buffer, .visibility_policy = RN_VK_VISIBILITY_ACCUMULATE};
+    rn_vk_render_batch *batch = rn_vk_render_batch_begin(vk);
+    CHECK(batch);
+    if (batch) {
+        const int rc = rn_vk_render_pass_ex(batch, &color, 1, NULL, &resetExtra, reset, sizeof(reset) / sizeof(*reset)) ||
+            rn_vk_render_pass_ex(batch, &color, 1, NULL, &accumExtra, accumulate, sizeof(accumulate) / sizeof(*accumulate));
+        CHECK(!rc);
+        if (rc) rn_vk_render_batch_abort(batch);
+        else CHECK(!rn_vk_render_batch_finish(batch));
+    }
+    CHECK(v[1] == 16 && v[2] == 0x100000001ull && v[3] == 1 && v[4] == 1 && v[5] == 1);
+    CHECK(v[0] == sentinel && v[6] == sentinel && v[7] == sentinel);
+
+    // Reusing the buffer across submissions retains prior results in
+    // accumulate mode, and reset overwrites only the queried slots.
+    batch = rn_vk_render_batch_begin(vk);
+    CHECK(batch);
+    if (batch) {
+        const int rc = rn_vk_render_pass_ex(batch, &color, 1, NULL, &accumExtra, one, 1);
+        CHECK(!rc);
+        if (rc) rn_vk_render_batch_abort(batch);
+        else CHECK(!rn_vk_render_batch_finish(batch));
+    }
+    CHECK(v[1] == 20 && v[2] == 0x100000001ull);
+    batch = rn_vk_render_batch_begin(vk);
+    CHECK(batch);
+    if (batch) {
+        const int rc = rn_vk_render_pass_ex(batch, &color, 1, NULL, &resetExtra, one, 1);
+        CHECK(!rc);
+        if (rc) rn_vk_render_batch_abort(batch);
+        else CHECK(!rn_vk_render_batch_finish(batch));
+    }
+    CHECK(v[1] == 4 && v[2] == 0x100000001ull && v[0] == sentinel);
+
+    // Exercise more than one reduction workgroup and an initially private
+    // result buffer, with the same offsets accumulated twice on the GPU.
+    enum { wide = 70 };
+    rn_vk_buffer *privateResults = rn_vk_buffer_create_private(vk, sizeof(uint64_t[wide + 1]));
+    rn_vk_buffer *readback = rn_vk_buffer_create(vk, sizeof(uint64_t[wide + 1]));
+    uint64_t *words = rn_vk_buffer_contents(readback);
+    CHECK(privateResults && words);
+    if (privateResults && words) {
+        rn_vk_draw wideDraws[wide];
+        for (unsigned i = 0; i < wide; i++) wideDraws[i] = (rn_vk_draw)DRAW(2, 8u * (wide - 1u - i), inside);
+        const rn_vk_pass_extra extra = {
+            .visibility_buffer = privateResults, .visibility_policy = RN_VK_VISIBILITY_ACCUMULATE,
+        };
+        batch = rn_vk_render_batch_begin(vk);
+        CHECK(batch);
+        if (batch) {
+            const int rc = rn_vk_render_pass_ex(batch, &color, 1, NULL, &extra, wideDraws, wide) ||
+                rn_vk_render_pass_ex(batch, &color, 1, NULL, &extra, wideDraws, wide) ||
+                rn_vk_render_batch_copy_buffer(batch, privateResults, 0, readback, 0, sizeof(uint64_t[wide + 1])) <= 0;
+            CHECK(!rc);
+            if (rc) rn_vk_render_batch_abort(batch);
+            else CHECK(!rn_vk_render_batch_finish(batch));
+        }
+        for (unsigned i = 0; i < wide; i++) CHECK(words[i] == 8);
+        CHECK(words[wide] == 0);
+    }
+    if (readback) rn_vk_buffer_destroy(vk, readback);
+    if (privateResults) rn_vk_buffer_destroy(vk, privateResults);
 #undef DRAW
 #undef CHECK
     rn_vk_buffer_destroy(vk, buffer);
     rn_vk_render_destroy(vk, pipe);
     rn_vk_image_destroy(vk, image);
-    if (ok) puts("Visibility: counting 8, disabled draw added nothing, boolean inside nonzero, outside 0, guards kept, seven refusals recorded nothing");
+    if (ok) puts("Visibility: exact counts, booleans, split groups, GPU accumulation, 64-bit carry and wrap, guards and legacy refusals");
     return ok;
 }
 
@@ -257,6 +332,121 @@ out:
     return ok;
 }
 
+static int test_color_attachment_mapping(rn_vk *vk) {
+    const rn_vk_render_desc desc = {
+        .vs = (const uint32_t *)draw_vert_spv, .vs_bytes = sizeof(draw_vert_spv),
+        .fs = (const uint32_t *)draw_frag_spv, .fs_bytes = sizeof(draw_frag_spv),
+        .ntargets = 1, .target_formats = {RN_VK_BGRA8}, .topology = 3, .blend = {{.write_mask = 1}},
+    };
+    const rn_vk_color_layout identity = {
+        .mapping = RN_VK_COLOR_MAP_IDENTITY, .count = 3, .formats = {RN_VK_BGRA8, 0, RN_VK_BGRA8},
+    };
+    rn_vk_color_layout remapped = identity;
+    remapped.mapping |= 2; // logical output 0 to physical attachment 2
+    rn_vk_render *left = rn_vk_render_create_mapped(vk, &desc, &remapped);
+    rn_vk_render *right = rn_vk_render_create_mapped(vk, &desc, &identity);
+    rn_vk_image *first = rn_vk_image_create(vk, RN_VK_BGRA8, 16, 16);
+    rn_vk_image *last = rn_vk_image_create(vk, RN_VK_BGRA8, 16, 16);
+    const rn_vk_target targets[3] = {
+        {.image = first, .clear = 1, .color = {0, 1, 0, 1}},
+        {0},
+        {.image = last, .clear = 1, .color = {0, 0, 1, 1}},
+    };
+    const rn_vk_draw draws[2] = {
+        {.pipe = left, .vertex_count = 3, .has_scissor = 1, .scissor = {1, 12, 2, 2}},
+        {.pipe = right, .vertex_count = 3, .has_scissor = 1, .scissor = {4, 12, 2, 2}},
+    };
+    int ok = left && right && first && last;
+    if (ok) {
+        rn_vk_render_batch *batch = rn_vk_render_batch_begin(vk);
+        ok = batch && !rn_vk_render_pass(batch, targets, 3, draws, 2);
+        if (ok) ok = !rn_vk_render_batch_finish(batch);
+        else if (batch) rn_vk_render_batch_abort(batch);
+    }
+    if (ok) {
+        ok = rn_vk_image_sync_to_host(vk, first) && rn_vk_image_sync_to_host(vk, last);
+        const uint32_t *front = rn_vk_image_staging(first), *back = rn_vk_image_staging(last);
+        for (unsigned y = 0; ok && y < 16; y++)
+            for (unsigned x = 0; ok && x < 16; x++) {
+                const uint32_t frontColor = y >= 12 && y < 14 && x >= 4 && x < 6 ? 0xffffff00u : 0xff00ff00u;
+                const uint32_t backColor = y >= 12 && y < 14 && x >= 1 && x < 3 ? 0xffff00ffu : 0xff0000ffu;
+                ok = front[y * 16 + x] == frontColor && back[y * 16 + x] == backColor;
+            }
+    }
+    rn_vk_color_layout inconsistent = remapped;
+    inconsistent.formats[2] = RN_VK_RGBA8;
+    rn_vk_render *invalid = rn_vk_render_create_mapped(vk, &desc, &inconsistent);
+    if (invalid) { rn_vk_render_destroy(vk, invalid); ok = 0; }
+    rn_vk_render_desc duplicate = desc;
+    duplicate.ntargets = 3;
+    duplicate.target_formats[2] = RN_VK_BGRA8;
+    invalid = rn_vk_render_create_mapped(vk, &duplicate, &remapped);
+    if (invalid) { rn_vk_render_destroy(vk, invalid); ok = 0; }
+    rn_vk_render_desc coverage = desc;
+    coverage.alpha_to_coverage = 1;
+    invalid = rn_vk_render_create_mapped(vk, &coverage, &remapped);
+    if (invalid) { rn_vk_render_destroy(vk, invalid); ok = 0; }
+    if (last) rn_vk_image_destroy(vk, last);
+    if (first) rn_vk_image_destroy(vk, first);
+    if (right) rn_vk_render_destroy(vk, right);
+    if (left) rn_vk_render_destroy(vk, left);
+    if (ok) puts("Color attachment mapping: sparse physical slots, per-draw changes, write masks and format validation");
+    else fprintf(stderr, "color attachment mapping failed: %s\n", rn_vk_last_error(vk));
+    return ok;
+}
+
+static int test_render_timestamps(rn_vk *vk) {
+    const uint64_t guard = 0xDEADBEEFDEADBEEFull;
+    rn_vk_image *image = rn_vk_image_create(vk, RN_VK_BGRA8, 16, 16);
+    rn_vk_buffer *heap = rn_vk_buffer_create(vk, sizeof(uint64_t[7]));
+    rn_vk_buffer *readback = rn_vk_buffer_create(vk, sizeof(uint64_t[7]));
+    const rn_vk_render_desc desc = {.vs = (const uint32_t *)draw_vert_spv, .vs_bytes = sizeof(draw_vert_spv),
+        .fs = (const uint32_t *)draw_frag_spv, .fs_bytes = sizeof(draw_frag_spv),
+        .ntargets = 1, .target_formats = {RN_VK_BGRA8}, .topology = 3, .blend = {{.write_mask = 15}}};
+    rn_vk_render *pipe = rn_vk_render_create(vk, &desc);
+    uint64_t *cpu = rn_vk_buffer_contents(heap);
+    const uint64_t *gpu = rn_vk_buffer_contents(readback);
+    int ok = image && pipe && cpu && gpu;
+    if (!ok) goto cleanup;
+    for (unsigned i = 0; i < 7; i++) cpu[i] = guard;
+    const rn_vk_target target = {.image = image, .clear = 1, .color = {0, 0, 1, 1}};
+    const rn_vk_draw draws[] = {
+        {.pipe = pipe, .vertex_count = 3}, {.pipe = pipe, .vertex_count = 3, .barrier_before = 1},
+    };
+    const rn_vk_render_timestamp timestamps[] = {
+        {heap, 8, 0, RN_VK_TIMESTAMP_VERTEX},
+        {heap, 16, 1, RN_VK_TIMESTAMP_VERTEX},
+        {heap, 24, 1, RN_VK_TIMESTAMP_FRAGMENT},
+        {heap, 24, 2, RN_VK_TIMESTAMP_FRAGMENT},
+        {heap, 32, 2, RN_VK_TIMESTAMP_FRAGMENT},
+    };
+    rn_vk_pass_extra extra = {.timestamps = timestamps, .timestamp_count = 5};
+    const rn_vk_render_timestamp invalid = {heap, sizeof(uint64_t[7]), 0, RN_VK_TIMESTAMP_VERTEX};
+    const rn_vk_pass_extra rejected = {.timestamps = &invalid, .timestamp_count = 1};
+    const rn_vk_render_timestamp emptyPass = {heap, 40, 0, RN_VK_TIMESTAMP_FRAGMENT};
+    rn_vk_render_batch *batch = rn_vk_render_batch_begin(vk);
+    ok = batch && rn_vk_render_pass_ex(batch, &target, 1, NULL, &rejected, draws, 2) &&
+        !rn_vk_render_pass_ex(batch, &target, 1, NULL, &extra, draws, 2);
+    extra.timestamps = &emptyPass;
+    extra.timestamp_count = 1;
+    ok = ok && !rn_vk_render_pass_ex(batch, &target, 1, NULL, &extra, NULL, 0) &&
+        rn_vk_render_batch_copy_buffer(batch, heap, 0, readback, 0, sizeof(uint64_t[7])) > 0;
+    if (batch && !ok) rn_vk_render_batch_abort(batch);
+    if (ok) ok = !rn_vk_render_batch_finish(batch);
+    if (ok) {
+        ok = !memcmp(cpu, gpu, sizeof(uint64_t[7])) && cpu[0] == guard && cpu[6] == guard;
+        for (unsigned i = 1; i < 6; i++) if (!cpu[i] || cpu[i] == guard) ok = 0;
+    }
+cleanup:
+    if (readback) rn_vk_buffer_destroy(vk, readback);
+    if (heap) rn_vk_buffer_destroy(vk, heap);
+    if (pipe) rn_vk_render_destroy(vk, pipe);
+    if (image) rn_vk_image_destroy(vk, image);
+    if (ok) puts("Render timestamps: vertex, fragment, split pass, repeated entry and empty pass match GPU readback");
+    else fprintf(stderr, "render timestamps failed: %s\n", rn_vk_last_error(vk));
+    return ok;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "--fetch") && argc != 4) {
         fprintf(stderr, "usage: %s --fetch DIR fetch.spv\n", argv[0]);
@@ -281,6 +471,26 @@ int main(int argc, char **argv) {
         rn_vk *vk = rn_vk_open(argv[2], error, sizeof(error));
         if (!vk) { fprintf(stderr, "%s\n", error); return 1; }
         const int ok = test_visibility(vk);
+        rn_vk_close(vk);
+        return ok ? 0 : 1;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "--render-timestamps")) {
+        if (argc != 3) { fprintf(stderr, "usage: %s --render-timestamps DIR\n", argv[0]); return 2; }
+        if (!rn_test_swiftshader_dir(argv[2])) return 2;
+        char error[256];
+        rn_vk *vk = rn_vk_open(argv[2], error, sizeof(error));
+        if (!vk) { fprintf(stderr, "%s\n", error); return 1; }
+        const int ok = test_render_timestamps(vk);
+        rn_vk_close(vk);
+        return ok ? 0 : 1;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "--color-attachment-map")) {
+        if (argc != 3) { fprintf(stderr, "usage: %s --color-attachment-map DIR\n", argv[0]); return 2; }
+        if (!rn_test_swiftshader_dir(argv[2])) return 2;
+        char error[256];
+        rn_vk *vk = rn_vk_open(argv[2], error, sizeof(error));
+        if (!vk) { fprintf(stderr, "%s\n", error); return 1; }
+        const int ok = test_color_attachment_mapping(vk);
         rn_vk_close(vk);
         return ok ? 0 : 1;
     }

@@ -480,6 +480,30 @@ static void rn_heap_mark_aliased(id<MTLHeap> heap);
 static BOOL rn_heap_is_aliased(id<MTLHeap> heap);
 static atomic_uint g_nocopy_active;
 
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+@class RedNaviMTLBuffer;
+static uint64_t rn_mtl4_publish_address(RedNaviMTLBuffer *buffer, uint64_t address);
+static void rn_mtl4_remove_address(RedNaviMTLBuffer *buffer);
+static MTLResourceID rn_mtl4_publish_resource(id<MTLDevice> device, id resource, uint64_t *identifier);
+static void rn_mtl4_remove_resource(id<MTLDevice> device, uint64_t identifier);
+
+static BOOL rn_mtl4_requested(void) {
+    if (@available(macOS 26.0, *)) {
+        const char *optIn = getenv("RN_MTL_EXPERIMENTAL_METAL4");
+        return optIn && !strcmp(optIn, "1");
+    }
+    return NO;
+}
+#endif
+
+static BOOL rn_mtl4_buffer_addresses_enabled(rn_vk *vk) {
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    return rn_mtl4_requested() && rn_vk_is_navi33(vk) && rn_vk_supports_buffer_address(vk);
+#else
+    return NO;
+#endif
+}
+
 @interface RedNaviMTLBuffer : NSObject {
 @public
     rn_vk_buffer *b;
@@ -496,6 +520,9 @@ static atomic_uint g_nocopy_active;
     id<MTLHeap> heapOwner;
     BOOL aliasable;
     BOOL implicitZeroDone;                          // no hidden whole-buffer zero fill remains
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    uint64_t publishedAddress;
+#endif
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)d length:(NSUInteger)l options:(NSUInteger)o;
 - (instancetype)initWithDevice:(id<MTLDevice>)d length:(NSUInteger)l options:(NSUInteger)o heap:(id<MTLHeap>)owner
@@ -506,6 +533,9 @@ static atomic_uint g_nocopy_active;
 @end
 
 @implementation RedNaviMTLBuffer
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+- (MTLGPUAddress)gpuAddress { return rn_mtl4_publish_address(self, rn_vk_buffer_address(b)); }
+#endif
 - (MTLResourceID)gpuResourceID { MTLResourceID r = {0}; return r; }
 - (kern_return_t)setOwnerWithIdentity:(task_id_token_t)token { return 0; }
 + (void)load { class_addProtocol(self, @protocol(MTLBuffer)); class_addProtocol(self, @protocol(MTLResource)); }
@@ -520,6 +550,8 @@ static atomic_uint g_nocopy_active;
             (o & MTLResourceStorageModeMask) == MTLResourceStorageModePrivate;
         if (vk) {
             if (backing) b = rn_vk_heap_buffer_create(vk, backing, l ? l : 1, offset);
+            else if (rn_mtl4_buffer_addresses_enabled(vk))
+                b = rn_vk_buffer_create_addressable(vk, l ? l : 1, wantPrivate);
             else if (wantPrivate) b = rn_vk_buffer_create_private(vk, l ? l : 1);
             else b = rn_vk_buffer_create(vk, l ? l : 1);
         }
@@ -546,6 +578,9 @@ static atomic_uint g_nocopy_active;
     return self;
 }
 - (void)dealloc {
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    if (publishedAddress) rn_mtl4_remove_address(self);
+#endif
     rn_site_leave(site_);
     // Release the GPU/userptr mapping before calling the caller's deallocator so the pages stay mapped until unpinned.
     if (b) { rn_vk_buffer_destroy(rn_vk_shared(), b); b = NULL; }
@@ -564,8 +599,16 @@ static atomic_uint g_nocopy_active;
 // The caller's memory of this buffer is gone: it is not copied into or out of any more, and the deallocator does not run on it (the memory may have been freed already, and a
 // second free would take the process down with it).
 - (void)markCallerMemoryGone {
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    @synchronized (dev) {
+        if (userGone) return;
+        userGone = YES;
+        rn_mtl4_remove_address(self);
+    }
+#else
     if (userGone) return;
     userGone = YES;
+#endif
     atomic_fetch_add(&g_nocopy_gone, 1);
     rn_log("buffer over the caller's memory at %p (%lu bytes): the memory is not there any more, the copy is skipped", userPtr, (unsigned long)len);
     @synchronized([RedNaviMTLBuffer class]) {
@@ -645,7 +688,16 @@ static BOOL rn_copy_to_caller(void *dst, const void *src, size_t n) {
 - (void)makeAliasable {
     if (!heapOwner) return;
     rn_heap_mark_aliased(heapOwner);
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    @synchronized (dev) {
+        if (rn_vk_buffer_make_aliasable(b)) {
+            aliasable = YES;
+            rn_mtl4_remove_address(self);
+        }
+    }
+#else
     if (rn_vk_buffer_make_aliasable(b)) aliasable = YES;
+#endif
 }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }
 @end
@@ -743,9 +795,19 @@ static int rn_depth_format_of(MTLPixelFormat pf) {
     }
 }
 
+static int rn_pipeline_depth_format(MTLPixelFormat depth, MTLPixelFormat stencil) {
+    // Separate depth and stencil attachments share a combined scratch image.
+    if (depth != MTLPixelFormatInvalid && stencil != MTLPixelFormatInvalid && depth != stencil)
+        return RN_VK_DEPTH32_STENCIL8;
+    return rn_vk_format_of(depth != MTLPixelFormatInvalid ? depth : stencil);
+}
+
 @class RedNaviMTLBuffer;
 @interface RedNaviMTLTexture : NSObject {
 @public
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    uint64_t publishedResourceID;
+#endif
     RedNaviMTLBuffer *srcBuf;                        // a texture made inside a buffer (client storage or texture buffer)
     BOOL isTexBuffer;                                // YES when backed directly by a VkBufferView (MTLTextureTypeTextureBuffer)
     NSUInteger srcOff, srcBpr;
@@ -1064,7 +1126,12 @@ static BOOL rn_slice_rows(RedNaviMTLTexture *t, NSUInteger slice, MTLOrigin *o) 
     counted_ = YES; atomic_fetch_add(&g_tex_live, 1); atomic_fetch_add(&g_tex_made, 1); atomic_fetch_add(&g_tex_bytes, byteEst);
     return self;
 }
-- (void)dealloc { rn_site_leave(site_); if (srcDealloc) srcDealloc(srcBase, srcLen); if (counted_) { const unsigned bd = blockDim ? blockDim : 1; const unsigned long byteEst = ((unsigned long)(w + bd - 1) / bd) * ((unsigned long)(h + bd - 1) / bd) * self->d * texel; atomic_fetch_sub(&g_tex_live, 1); atomic_fetch_sub(&g_tex_bytes, byteEst); } if (img) rn_vk_image_destroy(rn_vk_shared(), img); if (surf) CFRelease(surf); }
+- (void)dealloc {
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    if (publishedResourceID) rn_mtl4_remove_resource(dev, publishedResourceID);
+#endif
+    rn_site_leave(site_); if (srcDealloc) srcDealloc(srcBase, srcLen); if (counted_) { const unsigned bd = blockDim ? blockDim : 1; const unsigned long byteEst = ((unsigned long)(w + bd - 1) / bd) * ((unsigned long)(h + bd - 1) / bd) * self->d * texel; atomic_fetch_sub(&g_tex_live, 1); atomic_fetch_sub(&g_tex_bytes, byteEst); } if (img) rn_vk_image_destroy(rn_vk_shared(), img); if (surf) CFRelease(surf);
+}
 // IOSurface textures use a packed staging copy by default. The optional host
 // import below reads aligned, read-only surfaces directly through a GPU copy.
 // GPU-written surfaces use the staging copy to publish their pixels.
@@ -1583,7 +1650,13 @@ static BOOL rn_whole_view(RedNaviMTLTexture *t, MTLTextureType type, NSRange lev
 }
 - (MTLTextureSwizzleChannels)swizzle { return swz; }
 - (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
-- (MTLResourceID)gpuResourceID { MTLResourceID r = {0}; return r; }
+- (MTLResourceID)gpuResourceID {
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    if (rn_mtl4_requested() && rn_vk_is_navi33(rn_vk_shared()))
+        return rn_mtl4_publish_resource(dev, self, &publishedResourceID);
+#endif
+    return (MTLResourceID){0};
+}
 - (kern_return_t)setOwnerWithIdentity:(task_id_token_t)token { return 0; }
 - (id<MTLTexture>)newRemoteTextureViewForDevice:(id<MTLDevice>)device { rn_log("newRemoteTextureViewForDevice: not supported"); return nil; }
 - (MTLSharedTextureHandle *)newSharedTextureHandle { rn_log("newSharedTextureHandle: not supported (an IOSurface-backed texture is shared through its IOSurface)"); return nil; }
@@ -1686,7 +1759,8 @@ static BOOL rn_heap_is_aliased(id<MTLHeap> heap) {
         (desc.storageMode != MTLStorageModeShared && desc.storageMode != MTLStorageModePrivate)) return nil;
     SEL protection = @selector(protectionOptions);
     if ([desc respondsToSelector:protection] && ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, protection)) return nil;
-    backingMemory = rn_vk_heap_create(rn_vk_shared(), desc.size, desc.storageMode == MTLStorageModePrivate);
+    rn_vk *vk = rn_vk_shared();
+    backingMemory = rn_vk_heap_create_ex(vk, desc.size, desc.storageMode == MTLStorageModePrivate, rn_mtl4_buffer_addresses_enabled(vk));
     if (!backingMemory) return nil;
     owningDevice = device;
     configuration = [desc copy];
@@ -1739,6 +1813,9 @@ enum { RN_SAMPLER_USE_UNKNOWN = 0, RN_SAMPLER_USE_PLAIN = 1, RN_SAMPLER_USE_COMP
 
 @interface RedNaviMTLSamplerState : NSObject {
 @public
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    uint64_t publishedResourceID;
+#endif
     rn_vk_sampler *s;                                // as the descriptor alone says: comparison on when its compare function is not Never
     rn_vk_sampler_desc desc;                         // compare_op is always the descriptor's function, Never included
     os_unfair_lock lodLock;
@@ -1751,9 +1828,18 @@ enum { RN_SAMPLER_USE_UNKNOWN = 0, RN_SAMPLER_USE_PLAIN = 1, RN_SAMPLER_USE_COMP
 - (rn_vk_sampler *)samplerForUse:(unsigned)use hasLod:(BOOL)hasLod lodMin:(float)lo lodMax:(float)hi;
 @end
 @implementation RedNaviMTLSamplerState
-- (MTLResourceID)gpuResourceID { MTLResourceID r = {0}; return r; }
+- (MTLResourceID)gpuResourceID {
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    if (rn_mtl4_requested() && rn_vk_is_navi33(rn_vk_shared()))
+        return rn_mtl4_publish_resource(dev, self, &publishedResourceID);
+#endif
+    return (MTLResourceID){0};
+}
 + (void)load { class_addProtocol(self, @protocol(MTLSamplerState)); }
 - (void)dealloc {
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    if (publishedResourceID) rn_mtl4_remove_resource(dev, publishedResourceID);
+#endif
     if (!s && !flipped && !nLodVariants) return;
     rn_vk *vk = rn_vk_shared();
     if (s) rn_vk_sampler_destroy(vk, s);
@@ -1872,6 +1958,8 @@ typedef struct {
     NSString *label_;
     NSUInteger maxTotalThreads_;
     NSUInteger staticTgBytes_;
+    MTLSize requiredThreads_;
+    MTLComputePipelineReflection *embeddedReflection_;
     NSArray<RedNaviMTLBinding *> *reflBindings;
     BOOL hasReflBindings;
     uint64_t psoCacheTick;
@@ -1894,8 +1982,27 @@ typedef struct {
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return maxTotalThreads_ ? maxTotalThreads_ : 1024; }
 - (NSUInteger)threadExecutionWidth { return 32; }
 - (NSUInteger)staticThreadgroupMemoryLength { return staticTgBytes_; }
+- (MTLSize)requiredThreadsPerThreadgroup { return requiredThreads_; }
+- (MTLComputePipelineReflection *)reflection { return embeddedReflection_; }
 - (BOOL)supportsIndirectCommandBuffers { return NO; }
 @end
+
+static BOOL rn_has_required_threadgroup(MTLSize size) {
+    return size.width || size.height || size.depth;
+}
+
+static BOOL rn_matches_required_threadgroup(MTLSize required, MTLSize actual) {
+    return !rn_has_required_threadgroup(required) ||
+        (required.width == actual.width && required.height == actual.height && required.depth == actual.depth);
+}
+
+static BOOL rn_threadgroup_fits(MTLSize size, NSUInteger maxThreads) {
+    NSUInteger total;
+    return size.width && size.height && size.depth && size.width <= UINT32_MAX &&
+        size.height <= UINT32_MAX && size.depth <= UINT32_MAX &&
+        !__builtin_mul_overflow(size.width, size.height, &total) &&
+        !__builtin_mul_overflow(total, size.depth, &total) && total <= maxThreads;
+}
 
 static const RNComputeTGVariant *rn_compute_variant_for(RedNaviMTLComputePipelineState *p, rn_vk *vk,
     const rn_air_tg *tgs, unsigned ntgs, NSString **outWhy);
@@ -2554,6 +2661,7 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
     rn_vk_vlayout vlayout[RN_VK_MAX_VERTEX_BINDINGS];
     BOOL alphaToCoverage, alphaToOne, rasterizerDiscard;
     BOOL dynamicVstride, attachmentless;
+    uint32_t dynamicVstrideMask, minDynamicVstride[RN_MTL_MAX_BUFFERS];
     uint32_t vsRequiredSubgroupSize, fsRequiredSubgroupSize;
     _Atomic(rn_vk_render *) byKey[5 * 6];           // by primitive type, cull mode and winding
     NSMutableDictionary<NSData *, NSValue *> *depthVariants;
@@ -2569,6 +2677,9 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
 - (rn_vk_render *)renderForPrimitive:(unsigned)prim cull:(unsigned)cull clockwise:(BOOL)cw depthClamp:(BOOL)depthClamp polygonLine:(BOOL)polygonLine depth:(const rn_vk_depth_state *)depth;
 - (rn_vk_render *)renderForPrimitive:(unsigned)prim cull:(unsigned)cull clockwise:(BOOL)cw depthClamp:(BOOL)depthClamp polygonLine:(BOOL)polygonLine
                        provokingLast:(BOOL)provokingLast multiViewport:(BOOL)multiViewport dynamicVstride:(BOOL)dynVstride depth:(const rn_vk_depth_state *)depth;
+- (rn_vk_render *)renderForPrimitive:(unsigned)prim cull:(unsigned)cull clockwise:(BOOL)cw depthClamp:(BOOL)depthClamp polygonLine:(BOOL)polygonLine
+                       provokingLast:(BOOL)provokingLast multiViewport:(BOOL)multiViewport dynamicVstride:(BOOL)dynVstride
+                               depth:(const rn_vk_depth_state *)depth colors:(const rn_vk_color_layout *)colors;
 @end
 @implementation RedNaviMTLRenderPipelineState
 + (void)load { class_addProtocol(self, @protocol(MTLRenderPipelineState)); }
@@ -2595,6 +2706,12 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
 }
 - (rn_vk_render *)renderForPrimitive:(unsigned)prim cull:(unsigned)cull clockwise:(BOOL)cw depthClamp:(BOOL)depthClamp polygonLine:(BOOL)polygonLine
                        provokingLast:(BOOL)provokingLast multiViewport:(BOOL)multiViewport dynamicVstride:(BOOL)dynVstride depth:(const rn_vk_depth_state *)depth {
+    return [self renderForPrimitive:prim cull:cull clockwise:cw depthClamp:depthClamp polygonLine:polygonLine
+       provokingLast:provokingLast multiViewport:multiViewport dynamicVstride:dynVstride depth:depth colors:NULL];
+}
+- (rn_vk_render *)renderForPrimitive:(unsigned)prim cull:(unsigned)cull clockwise:(BOOL)cw depthClamp:(BOOL)depthClamp polygonLine:(BOOL)polygonLine
+                       provokingLast:(BOOL)provokingLast multiViewport:(BOOL)multiViewport dynamicVstride:(BOOL)dynVstride
+                               depth:(const rn_vk_depth_state *)depth colors:(const rn_vk_color_layout *)colors {
     if (dead || prim > 4 || cull > 2) return NULL;
     rn_vk *vk = rn_vk_shared();
     const BOOL dynRenderState = vk && rn_vk_supports_dynamic_render_state(vk);
@@ -2611,7 +2728,7 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
     }
     const BOOL wantDynStride = dynamicVstride || dynVstride;
     const unsigned key = prim * 6 + cull * 2 + (cw ? 1 : 0);
-    const BOOL useVariantMap = (!dynRenderState && depthFormat) || depthClamp || polygonLine || provokingLast || multiViewport || wantDynStride;
+    const BOOL useVariantMap = (!dynRenderState && depthFormat) || depthClamp || polygonLine || provokingLast || multiViewport || wantDynStride || colors;
     if (!useVariantMap) {
         rn_vk_render *cached = atomic_load_explicit(&byKey[key], memory_order_acquire);
         if (cached) return cached;
@@ -2625,8 +2742,11 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
             uint32_t primitiveKey;
             uint8_t depthClamp, polygonLine, provokingLast, multiViewport, dynStride, pad[3];
             rn_vk_depth_state state;
+            uint32_t remapsColorAttachments;
+            rn_vk_color_layout colors;
         } descKey = {
-            key, depthClamp ? 1 : 0, polygonLine ? 1 : 0, provokingLast ? 1 : 0, multiViewport ? 1 : 0, wantDynStride ? 1 : 0, {0, 0, 0}, depthState};
+            key, depthClamp ? 1 : 0, polygonLine ? 1 : 0, provokingLast ? 1 : 0, multiViewport ? 1 : 0, wantDynStride ? 1 : 0,
+            {0, 0, 0}, depthState, colors != NULL, colors ? *colors : (rn_vk_color_layout){0}};
         variantKey = [NSData dataWithBytes:&descKey length:sizeof(descKey)];
         NSValue *v = depthVariants[variantKey];
         if (v) return v.pointerValue;
@@ -2656,7 +2776,7 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
     d.fs_required_subgroup_size = fsRequiredSubgroupSize;
     for (unsigned i = 0; i < nt; i++) { d.target_formats[i] = tfmt[i]; d.blend[i] = blend[i]; }
     d.nvattr = nvattr; d.vattrs = vattr; d.nvlayout = nvlayout; d.vlayouts = vlayout;
-    rn_vk_render *result = rn_vk_render_create(vk, &d);
+    rn_vk_render *result = colors ? rn_vk_render_create_mapped(vk, &d, colors) : rn_vk_render_create(vk, &d);
     if (result && variantKey) {
         if (!depthVariants) depthVariants = [NSMutableDictionary new];
         depthVariants[variantKey] = [NSValue valueWithPointer:result];
@@ -2726,6 +2846,7 @@ static void rn_slab_splice(RNByteSlab **dst, RNByteSlab **src) {
 
 // One recorded draw: the pipeline and what was bound to each stage at that time.
 // Resource pointers are non-owning; RNRenderPass->retained holds strong references until dealloc.
+enum { RN_DRAW_MAPPED_COLORS = 1u << 24 };
 typedef struct RNDraw {
     __unsafe_unretained RedNaviMTLRenderPipelineState *pso;
     BOOL hasMasks;
@@ -2755,16 +2876,19 @@ typedef struct RNDraw {
     BOOL depthClamp, polygonLine, provokingLast;
     __unsafe_unretained RedNaviMTLBuffer *indexBuf;  // indexed draws: vertexCount is the index count
     uint64_t indexOffset;
+    uint64_t indexLength;                          // explicit range for Metal 4 indexed indirect draws
     BOOL index32;
     int32_t baseVertex;
     __unsafe_unretained RedNaviMTLBuffer *indirect;
     NSUInteger indirectOffset;
+    BOOL requiresIndirectFirstInstance;
     rn_vk_depth_state depth;
     uint32_t stencilRef[2];
     BOOL barrierBefore;
     float depthBias[3];
     uint32_t visibilityMode;
     uint64_t visibilityOffset;
+    uint32_t colorAttachmentMapping;               // packed mapping plus RN_DRAW_MAPPED_COLORS
 } RNDraw;
 
 // A depth stencil state: the compare functions and stencil operations in Vulkan's numbers (they are Metal's). The stencil reference values are the encoder's, put in when a draw is recorded.
@@ -2858,6 +2982,17 @@ static BOOL rn_resolve_default(id self, SEL _cmd, SEL sel) {
 }
 static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c), @selector(resolveInstanceMethod:), (IMP)rn_resolve_default, "c@::"); }
 
+@interface RNRenderTimestamp : NSObject {
+@public
+    RedNaviMTLBuffer *buffer;
+    uint64_t offset;
+    uint32_t afterDraws;
+    rn_vk_render_timestamp_stage stage;
+}
+@end
+@implementation RNRenderTimestamp
+@end
+
 // A render pass: its colour attachments with their load actions and the draws, run when the command buffer is committed.
 @interface RNRenderPass : NSObject {
 @public
@@ -2888,6 +3023,8 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
     float depthValue;
     uint32_t stencilValue;
     RedNaviMTLBuffer *visibilityBuffer;
+    rn_vk_visibility_policy visibilityPolicy;
+    BOOL supportsColorAttachmentMapping;
     uint32_t attachmentlessW, attachmentlessH, attachmentlessSamples;
     RNDraw *draws;
     uint32_t drawCount, drawCap;
@@ -2898,6 +3035,7 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
     const void *lastRetained;
     CFMutableSetRef retainedSet;
     NSMutableArray *postCounterOps;                  // end-of-pass timestamp samples
+    NSMutableArray<RNRenderTimestamp *> *timestamps;
 }
 @end
 @implementation RNRenderPass
@@ -2907,6 +3045,25 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
     if (retainedSet) CFRelease(retainedSet);
 }
 @end
+
+static rn_vk_render *rn_render_pipeline_for_draw(RNRenderPass *pass, const RNDraw *draw) {
+    RedNaviMTLRenderPipelineState *pipeline = draw->pso;
+    BOOL dynamicStride = pipeline->dynamicVstride;
+    for (unsigned i = 0; !dynamicStride && i < pipeline->nvlayout; i++)
+        dynamicStride = (draw->vstrideMask & (1u << pipeline->vlayout[i].binding)) != 0;
+    const BOOL mapped = (draw->colorAttachmentMapping & RN_DRAW_MAPPED_COLORS) != 0;
+    rn_vk_color_layout colors = {0};
+    if (mapped) {
+        colors.mapping = draw->colorAttachmentMapping & RN_VK_COLOR_MAP_MASK;
+        colors.count = pass->nt;
+        for (unsigned i = 0; i < pass->nt; i++)
+            if (pass->tex[i]) colors.formats[i] = rn_vk_format_of(pass->tex[i]->pf);
+    }
+    return [pipeline renderForPrimitive:draw->prim cull:draw->cull clockwise:draw->clockwise
+        depthClamp:draw->depthClamp polygonLine:draw->polygonLine provokingLast:draw->provokingLast
+        multiViewport:draw->nviewports > 1 || draw->nscissors > 1 dynamicVstride:dynamicStride
+        depth:&draw->depth colors:mapped ? &colors : NULL];
+}
 
 static inline void rn_pass_retain(RNRenderPass *pass, id obj) {
     if (!obj) return;
@@ -3281,25 +3438,29 @@ static BOOL rn_wait_event(RNEventState *state, uint64_t value, uint64_t timeoutM
     NSUInteger sampleCount_;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLCounterSampleBufferDescriptor *)desc error:(NSError **)error;
+- (instancetype)initWithDevice:(id<MTLDevice>)d sampleCount:(NSUInteger)sampleCount label:(NSString *)label error:(NSError **)error;
 @end
 @implementation RedNaviMTLCounterSampleBuffer
 + (void)load { class_addProtocol(self, @protocol(MTLCounterSampleBuffer)); }
 - (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLCounterSampleBufferDescriptor *)desc error:(NSError **)error {
+    return [self initWithDevice:d sampleCount:desc.sampleCount label:desc.label error:error];
+}
+- (instancetype)initWithDevice:(id<MTLDevice>)d sampleCount:(NSUInteger)sampleCount label:(NSString *)label error:(NSError **)error {
     if (error) *error = nil;
     if (!(self = [super init])) return nil;
     rn_vk *vk = rn_vk_shared();
-    if (!vk || !desc || !desc.sampleCount || desc.sampleCount > UINT32_MAX) {
+    if (!vk || !sampleCount || sampleCount > UINT32_MAX) {
         if (error) *error = [NSError errorWithDomain:@"RedNaviMTL" code:1 userInfo:@{NSLocalizedDescriptionKey: @"invalid counter sample buffer descriptor"}];
         return nil;
     }
-    pool = rn_vk_counter_pool_create(vk, (uint32_t)desc.sampleCount);
+    pool = rn_vk_counter_pool_create(vk, (uint32_t)sampleCount);
     if (!pool) {
         if (error) *error = [NSError errorWithDomain:@"RedNaviMTL" code:2 userInfo:@{NSLocalizedDescriptionKey: @"GPU timestamp query pool creation failed"}];
         return nil;
     }
     dev = d;
-    sampleCount_ = desc.sampleCount;
-    label_ = [desc.label copy];
+    sampleCount_ = sampleCount;
+    label_ = [label copy];
     return self;
 }
 - (void)dealloc { if (pool) rn_vk_counter_pool_destroy(rn_vk_shared(), pool); }
@@ -3403,6 +3564,7 @@ static BOOL rn_wait_event(RNEventState *state, uint64_t value, uint64_t timeoutM
 @public
     RNFenceTicket *ticket;
     BOOL wait;
+    BOOL barrierOnly;
 }
 @end
 @implementation RNFenceOp
@@ -3438,6 +3600,9 @@ static RNFenceOp *rn_fence_op(id<MTLDevice> device, id<MTLFence> fence, BOOL wai
     uint64_t commitStart;
     CFTimeInterval kernelStartTime_, kernelEndTime_, gpuStartTime_, gpuEndTime_;
     NSMutableDictionary *userDict_;             // MPS keeps its per-command-buffer state here
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    NSArray<id<MTLAllocation>> *metal4Allocations; // held through retirement, including quarantine
+#endif
     // MTLCommandBufferErrorOptionEncoderExecutionStatus: where the command buffer was when it first failed, kept to tell each encoder's state afterwards.
     MTLCommandBufferErrorOption errorOptions_;
     NSMutableArray<RNEncoderInfo *> *encoderInfos;
@@ -3548,11 +3713,13 @@ static RNFenceOp *rn_fence_op(id<MTLDevice> device, id<MTLFence> fence, BOOL wai
 }
 // A threadgroup shape is valid when no axis is zero, the product does not wrap and fits the pipeline's maximum, and every axis fits the 32-bit encoding Vulkan gets.
 - (BOOL)localIsValid:(MTLSize)tpt {
-    NSUInteger total = 0;
     const NSUInteger cap = pso ? [(id<MTLComputePipelineState>)pso maxTotalThreadsPerThreadgroup] : 0;
-    if (!pso || !tpt.width || !tpt.height || !tpt.depth || tpt.width > UINT32_MAX || tpt.height > UINT32_MAX || tpt.depth > UINT32_MAX ||
-        __builtin_mul_overflow(tpt.width, tpt.height, &total) || __builtin_mul_overflow(total, tpt.depth, &total) || total > cap) {
+    if (!rn_threadgroup_fits(tpt, cap)) {
         [cb fail:[NSString stringWithFormat:@"invalid threadgroup size %lux%lux%lu (the pipeline allows at most %lu threads)", (unsigned long)tpt.width, (unsigned long)tpt.height, (unsigned long)tpt.depth, (unsigned long)cap]];
+        return NO;
+    }
+    if (!rn_matches_required_threadgroup(pso->requiredThreads_, tpt)) {
+        [cb fail:@"The threadgroup shape does not match the pipeline's requiredThreadsPerThreadgroup"];
         return NO;
     }
     return YES;
@@ -4321,6 +4488,8 @@ static uint32_t rn_depth_resolve_mode(MTLMultisampleDepthResolveFilter f);
     float depthBias[3];
     uint32_t visibilityMode;
     uint64_t visibilityOffset;
+    uint32_t colorAttachmentMapping;
+    BOOL inheritsColorAttachmentMapping;
     NSMutableArray<RNFenceOp *> *fenceUpdates;
     NSString *label_;
     BOOL ended;
@@ -4336,7 +4505,11 @@ static uint32_t rn_depth_resolve_mode(MTLMultisampleDepthResolveFilter f);
 - (RedNaviMTLCommandBuffer *)commandBuffer;
 - (RNRenderPass *)renderPass;
 - (NSArray<RNFenceOp *> *)fenceUpdateOps;
+- (void)setDrawColorAttachmentMapping:(uint32_t)mapping;
+- (void)setInheritsColorAttachmentMapping:(BOOL)inherits;
 - (void)appendFenceUpdates:(NSArray<RNFenceOp *> *)ops;
+- (RNDraw *)recordIndirectDraw:(MTLPrimitiveType)primitive buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset
+                   indexBuffer:(id<MTLBuffer>)indexBuffer indexOffset:(NSUInteger)indexOffset indexType:(MTLIndexType)type;
 @end
 
 // The snapshots of the vertex data of the draws of the encoder, to tell whether the client rewrites the data of the earlier
@@ -4346,15 +4519,58 @@ static uint32_t rn_depth_resolve_mode(MTLMultisampleDepthResolveFilter f);
 #define RN_SNAPSHOT_MAX 32
 #define RN_LOG_DRAWS_MAX 16             // the draws of a pass whose buffers are written down: the dump of one draw is a kilobyte
 
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+static BOOL rn_mtl4_is_render_pipeline(id<MTLRenderPipelineState> state);
+static BOOL rn_mtl4_pipeline_inherits_color_mapping(id<MTLRenderPipelineState> state);
+static BOOL rn_mtl4_read_color_mapping(MTLLogicalToPhysicalColorAttachmentMap * _Nullable map, uint32_t *out);
+static id<MTLRenderPipelineState> _Nullable rn_mtl4_resolve_render_pipeline(id<MTLRenderPipelineState> state,
+    MTLPixelFormat depth, MTLPixelFormat stencil, NSError * _Nullable * _Nullable error);
+#endif
+
 @implementation RedNaviMTLRenderCommandEncoder
 + (void)load { class_addProtocol(self, @protocol(MTLRenderCommandEncoder)); class_addProtocol(self, @protocol(MTLCommandEncoder)); }
-- (instancetype)initWithCommandBuffer:(RedNaviMTLCommandBuffer *)c pass:(RNRenderPass *)p { if ((self = [super init])) { cb = c; pass = p; } return self; }
+- (instancetype)initWithCommandBuffer:(RedNaviMTLCommandBuffer *)c pass:(RNRenderPass *)p {
+    if ((self = [super init])) {
+        cb = c;
+        pass = p;
+        colorAttachmentMapping = RN_VK_COLOR_MAP_IDENTITY;
+    }
+    return self;
+}
 - (void)noteLabel:(NSString *)l { if (info) info->label_ = [l copy]; }
 - (id<MTLDevice>)device { return cb->dev; }
+- (void)setDrawColorAttachmentMapping:(uint32_t)mapping { colorAttachmentMapping = mapping; }
+- (void)setInheritsColorAttachmentMapping:(BOOL)inherits { inheritsColorAttachmentMapping = inherits; }
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+- (void)setColorAttachmentMap:(MTLLogicalToPhysicalColorAttachmentMap * _Nullable)map {
+    uint32_t mapping;
+    if (!pass || !rn_mtl4_read_color_mapping(map, &mapping)) {
+        [cb fail:@"Color attachment mapping requires an open render pass and valid indices"];
+        return;
+    }
+    // The legacy SDK descriptor has no supportColorAttachmentMapping property.
+    // An explicit map opts the legacy encoder into the mapped render path.
+    pass->supportsColorAttachmentMapping = YES;
+    [self setDrawColorAttachmentMapping:mapping];
+}
+#endif
 - (NSString *)label { return label_; }
 - (void)setLabel:(NSString *)l { label_ = [l copy]; if (info) info->label_ = label_; }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    inheritsColorAttachmentMapping = rn_mtl4_pipeline_inherits_color_mapping(state);
+#endif
     if (state != pso) {
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+        if (rn_mtl4_is_render_pipeline(state)) {
+            RedNaviMTLTexture *depth = pass->splitDepthTex ?: pass->depthTexture;
+            RedNaviMTLTexture *stencil = pass->splitStencilTex ?: pass->depthTexture;
+            NSError *error = nil;
+            state = rn_mtl4_resolve_render_pipeline(state, pass->hasDepthAttachment ? depth.pixelFormat : MTLPixelFormatInvalid,
+                pass->hasStencilAttachment ? stencil.pixelFormat : MTLPixelFormatInvalid, &error);
+            if (!state) [cb fail:error.localizedDescription ?: @"Render pipeline rejected the attachment formats"];
+        }
+#endif
         pso = (RedNaviMTLRenderPipelineState *)state;
         rn_pass_retain(pass, state);
     }
@@ -4544,6 +4760,8 @@ static uint32_t rn_depth_resolve_mode(MTLMultisampleDepthResolveFilter f);
     d->texMask[0] = texMask[0]; d->texMask[1] = texMask[1];
     d->sampMask[0] = sampMask[0]; d->sampMask[1] = sampMask[1];
     d->vstrideMask = vstrideMask;
+    d->colorAttachmentMapping = inheritsColorAttachmentMapping && pass->supportsColorAttachmentMapping
+        ? RN_DRAW_MAPPED_COLORS | colorAttachmentMapping : 0;
     for (int s = 0; s < 2; s++) {
         for (uint32_t m = bufMask[s]; m; m &= m - 1) { const unsigned i = (unsigned)__builtin_ctz(m); d->bufs[s][i] = bufs[s][i]; d->offs[s][i] = offs[s][i]; }
         for (uint32_t m = bytesMask[s]; m; m &= m - 1) { const unsigned i = (unsigned)__builtin_ctz(m); d->bytesPtr[s][i] = bytesPtr[s][i]; d->bytesLen[s][i] = bytesLen[s][i]; }
@@ -4641,30 +4859,37 @@ static uint32_t rn_depth_resolve_mode(MTLMultisampleDepthResolveFilter f);
 }
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instances { [self drawPrimitives:type vertexStart:start vertexCount:count instanceCount:instances baseInstance:0]; }
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count { [self drawPrimitives:type vertexStart:start vertexCount:count instanceCount:1 baseInstance:0]; }
-- (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset {
-    if (!pso) return;
-    if (![buffer isKindOfClass:[RedNaviMTLBuffer class]]) { [cb fail:@"indirect draw needs a RedNavi buffer"]; return; }
-    [self drawPrimitives:type vertexStart:0 vertexCount:0];
-    RNDraw *draw = pass->drawCount ? &pass->draws[pass->drawCount - 1] : NULL;
-    if (!draw) return;
+- (RNDraw *)recordIndirectDraw:(MTLPrimitiveType)primitive buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset
+                   indexBuffer:(id<MTLBuffer>)indexBuffer indexOffset:(NSUInteger)indexOffset indexType:(MTLIndexType)type {
+    if (!pso) return NULL;
+    if (![buffer isKindOfClass:[RedNaviMTLBuffer class]] ||
+        (indexBuffer && ![indexBuffer isKindOfClass:[RedNaviMTLBuffer class]])) {
+        [cb fail:@"indirect draw requires RedNavi buffers"];
+        return NULL;
+    }
+    const NSUInteger previous = pass->drawCount;
+    [self drawPrimitives:primitive vertexStart:0 vertexCount:0];
+    if (pass->drawCount == previous) return NULL;
+    RNDraw *draw = &pass->draws[previous];
     rn_pass_retain(pass, buffer);
     draw->indirect = (RedNaviMTLBuffer *)buffer;
     draw->indirectOffset = offset;
+    if (indexBuffer) {
+        rn_pass_retain(pass, indexBuffer);
+        draw->indexBuf = (RedNaviMTLBuffer *)indexBuffer;
+        draw->indexOffset = indexOffset;
+        draw->index32 = type == MTLIndexTypeUInt32;
+    }
+    return draw;
+}
+- (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset {
+    [self recordIndirectDraw:type buffer:buffer offset:offset indexBuffer:nil indexOffset:0 indexType:MTLIndexTypeUInt16];
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)indexOffset
         indirectBuffer:(id<MTLBuffer>)indirect indirectBufferOffset:(NSUInteger)offset {
     if (!pso) return;
-    if (![indexBuffer isKindOfClass:[RedNaviMTLBuffer class]] || ![indirect isKindOfClass:[RedNaviMTLBuffer class]]) {
-        [cb fail:@"indirect indexed draw needs RedNavi buffers"];
-        return;
-    }
-    [self drawPrimitives:type indirectBuffer:indirect indirectBufferOffset:offset];
-    RNDraw *draw = pass->drawCount ? &pass->draws[pass->drawCount - 1] : NULL;
-    if (!draw) return;
-    rn_pass_retain(pass, indexBuffer);
-    draw->indexBuf = (RedNaviMTLBuffer *)indexBuffer;
-    draw->indexOffset = indexOffset;
-    draw->index32 = indexType == MTLIndexTypeUInt32;
+    if (!indexBuffer) { [cb fail:@"indirect indexed draw requires an index buffer"]; return; }
+    [self recordIndirectDraw:type buffer:indirect offset:offset indexBuffer:indexBuffer indexOffset:indexOffset indexType:indexType];
 }
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {
     if (!fenceUpdates) fenceUpdates = [NSMutableArray new];
@@ -5732,6 +5957,8 @@ static RNFrameResources *rn_frame_resources(NSArray *records) {
         if (!rn_reserve_texture(frame, pass->depthTexture, YES) ||
             !rn_reserve_texture(frame, pass->depthResolveTexture, YES) ||
             !rn_reserve_buffer(frame, pass->visibilityBuffer, YES)) return nil;
+        for (RNRenderTimestamp *timestamp in pass->timestamps)
+            if (!rn_reserve_buffer_range(frame, timestamp->buffer, YES, timestamp->offset, sizeof(uint64_t))) return nil;
         for (unsigned i = 0; i < pass->nt; i++)
             if (!rn_reserve_texture(frame, pass->tex[i], YES) || !rn_reserve_texture(frame, pass->resolve[i], YES)) return nil;
         for (uint32_t di = 0; di < pass->drawCount; di++) {
@@ -7195,9 +7422,22 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
     BOOL logPass = NO;
     if (direct) { static _Atomic unsigned budget; struct stat lst; if (rn_diag && stat("/Users/Shared/rednavi-logdraws", &lst) == 0) { if (atomic_fetch_add(&budget, 1) < 400) { logPass = YES; rn_log("logdraws: pass into IOSurface %u, %lu draws, clear %d", rp->tex[0]->surf ? (unsigned)IOSurfaceGetID(rp->tex[0]->surf) : (rp->tex[0]->parent && rp->tex[0]->parent->surf ? (unsigned)IOSurfaceGetID(rp->tex[0]->parent->surf) : 0u), (unsigned long)nd, rp->clear[0]); } } else atomic_store(&budget, 0); }
     NSString *bad = (dr && va && fa && vbs) ? nil : @"out of memory";
+    const NSUInteger timestampCount = rp->timestamps.count;
+    rn_vk_render_timestamp *timestamps = timestampCount && timestampCount <= UINT32_MAX
+        ? calloc(timestampCount, sizeof(*timestamps)) : NULL;
+    if (timestampCount && !timestamps) bad = @"out of memory for render timestamps";
+    for (NSUInteger i = 0; timestamps && i < timestampCount; i++) {
+        RNRenderTimestamp *ts = rp->timestamps[i];
+        timestamps[i] = (rn_vk_render_timestamp){
+            .buffer = ts->buffer->b, .offset = ts->offset, .after_draws = ts->afterDraws, .stage = ts->stage,
+        };
+    }
+    NSUInteger nextTimestamp = 0;
     NSUInteger ndr = 0;                                  // the draws that are run: a draw that cannot be run is skipped and the rest of the pass is run
     BOOL barrierBefore = NO;
     for (NSUInteger k = 0; k < nd && !bad; k++) {
+        while (nextTimestamp < timestampCount && timestamps[nextTimestamp].after_draws == k)
+            timestamps[nextTimestamp++].after_draws = (uint32_t)ndr;
         const RNDraw *d = &rp->draws[k];
         barrierBefore |= d->barrierBefore;
         RedNaviMTLRenderPipelineState *p = d->pso;
@@ -7261,13 +7501,14 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
         }
         // A draw that cannot be run is skipped and the rest of the pass is run: a draw of the compositor that this plug-in cannot do is not a
         // reason to throw the whole frame away.
-        const BOOL multiVp = d->nviewports > 1 || d->nscissors > 1;
-        BOOL anyVstride = p->dynamicVstride;
-        for (unsigned vi = 0; !anyVstride && vi < p->nvlayout; vi++)
-            if ((d->vstrideMask >> p->vlayout[vi].binding) & 1u) anyVstride = YES;
-        rn_vk_render *r = [p renderForPrimitive:d->prim cull:d->cull clockwise:d->clockwise depthClamp:d->depthClamp polygonLine:d->polygonLine
-                                  provokingLast:d->provokingLast multiViewport:multiVp dynamicVstride:anyVstride depth:&d->depth];
+        rn_vk_render *r = rn_render_pipeline_for_draw(rp, d);
         if (!r) {
+            if (d->colorAttachmentMapping & RN_DRAW_MAPPED_COLORS) {
+                const char *detail = rn_vk_last_error(vk);
+                bad = [NSString stringWithFormat:@"mapped render pipeline rejected draw %lu%s%s",
+                    (unsigned long)k, detail && *detail ? ". " : "", detail ?: ""];
+                break;
+            }
             rn_log("draw %lu is skipped: %s", (unsigned long)k, (p->dead ? @"the pipeline could not be built" : [NSString stringWithFormat:@"RADV has no pipeline for primitive type %u", d->prim]).UTF8String);
             continue;
         }
@@ -7329,7 +7570,12 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                                 .dyn_cull_mode = (uint8_t)d->cull, .dyn_front_cw = d->clockwise ? 1 : 0,
                                 .dyn_depth = d->depth};
         if (d->indexBuf) { dr[ndr].index_buffer = d->indexBuf->b; dr[ndr].index_offset = d->indexOffset; dr[ndr].index32 = d->index32; dr[ndr].base_vertex = d->baseVertex; }
-        if (d->indirect) { dr[ndr].indirect_buffer = d->indirect->b; dr[ndr].indirect_offset = d->indirectOffset; }
+        if (d->indirect) {
+            dr[ndr].indirect_buffer = d->indirect->b;
+            dr[ndr].indirect_offset = d->indirectOffset;
+            dr[ndr].index_length = d->indexLength;
+            dr[ndr].requires_indirect_first_instance = d->requiresIndirectFirstInstance;
+        }
         if (d->hasBlendColor) memcpy(dr[ndr].blend_color, d->blendColor, sizeof(dr[ndr].blend_color));
         if (d->hasViewport) memcpy(dr[ndr].viewport, d->viewport, sizeof(dr[ndr].viewport));
         if (d->hasScissor) memcpy(dr[ndr].scissor, d->scissor, sizeof(dr[ndr].scissor));
@@ -7360,6 +7606,11 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
         barrierBefore = NO;
         ndr++;
     }
+    // The render backend sees only the draws that survived pipeline/binding
+    // validation. Markers after the final draw (including clipped draws) use
+    // the final encoded draw count.
+    while (timestamps && nextTimestamp < timestampCount)
+        timestamps[nextTimestamp++].after_draws = (uint32_t)ndr;
     // Split depth/stencil pre-copy: load separate depth & stencil textures into the combined D32S8 scratch image before the pass, every layer; a failed copy fails the pass.
     if (!bad && rp->depthTexture && (rp->splitDepthTex || rp->splitStencilTex)) {
         NSString *copyWhy = nil;
@@ -7368,11 +7619,15 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
     }
     const rn_vk_pass_extra extra = {
         .visibility_buffer = rp->visibilityBuffer ? rp->visibilityBuffer->b : NULL,
+        .visibility_policy = rp->visibilityPolicy,
         .attachmentless_w = rp->attachmentlessW,
         .attachmentless_h = rp->attachmentlessH,
         .attachmentless_samples = rp->attachmentlessSamples,
+        .timestamps = timestamps,
+        .timestamp_count = (uint32_t)timestampCount,
     };
     int rc = bad ? -1 : rn_vk_render_pass_ex(batch, tg, rp->nt, rp->depthTexture ? &rp->depth : NULL, &extra, dr, (unsigned)ndr);
+    free(timestamps);
     // Split depth/stencil post-copy: write the combined D32S8 planes back to the separate depth and stencil textures, every layer.
     if (!rc && !bad && rp->depthTexture && (rp->splitDepthTex || rp->splitStencilTex)) {
         NSString *copyWhy = nil;
@@ -7862,11 +8117,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                         const NSUInteger cap = MIN((NSUInteger)rp->drawCount, env->maxDraws);
                         for (NSUInteger k = 0; k < cap; k++) {
                             const RNDraw *dw = &rp->draws[k];
-                            if (dw->pso) {
-                                const BOOL mvp = dw->nviewports > 1 || dw->nscissors > 1;
-                                (void)[dw->pso renderForPrimitive:dw->prim cull:dw->cull clockwise:dw->clockwise depthClamp:dw->depthClamp polygonLine:dw->polygonLine
-                                                    provokingLast:dw->provokingLast multiViewport:mvp dynamicVstride:dw->pso->dynamicVstride depth:&dw->depth];
-                            }
+                            if (dw->pso) (void)rn_render_pipeline_for_draw(rp, dw);
                         }
                     }
                 }
@@ -8108,7 +8359,9 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
         }
         if ([rec isKindOfClass:[RNFenceOp class]]) {
             RNFenceOp *op = rec;
-            if (!op->ticket) [self fail:@"fence has no matching update or belongs to another device"];
+            if (op->barrierOnly) {
+                if (!rn_vk_resource_barrier(vk)) [self fail:@"the GPU stage barrier failed"];
+            } else if (!op->ticket) [self fail:@"fence has no matching update or belongs to another device"];
             else if (op->wait) {
                 [self publishScheduled];
                 if (env->gpuSync && [op->ticket isSignaled]) continue;
@@ -8440,6 +8693,10 @@ static RedNaviMTLTexture *rn_texture_over_bytes(id<MTLDevice> dev, MTLTextureDes
 - (void)insertDebugCaptureBoundary {}
 @end
 
+
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+#include "rn_mtl4.inc"
+#endif
 
 // ---------------------------------------------------------------------------------------------------------------------------------------- libraries and functions
 
@@ -9479,17 +9736,24 @@ static void rn_append_function_key(NSMutableData *buf, RedNaviMTLFunction *fn) {
     }
 }
 
-static NSData *rn_compute_pso_cache_key(id<MTLDevice> dev, rn_vk *vk, RedNaviMTLFunction *fn, NSString *label, NSUInteger maxTotalThreads) {
+static NSData *rn_compute_pso_cache_key(id<MTLDevice> dev, rn_vk *vk, RedNaviMTLFunction *fn, NSString *label,
+                                        NSUInteger maxTotalThreads, MTLSize required, BOOL embeddedReflection) {
     NSMutableData *buf = [NSMutableData dataWithCapacity:256];
     struct {
         uintptr_t dev;
         uintptr_t vk;
         uint64_t maxThreads;
+        uint64_t requiredThreads[3];
+        uint32_t embeddedReflection;
     } hdr;
     memset(&hdr, 0, sizeof(hdr));
     hdr.dev = (uintptr_t)(__bridge void *)dev;
     hdr.vk = (uintptr_t)vk;
     hdr.maxThreads = (uint64_t)maxTotalThreads;
+    hdr.requiredThreads[0] = required.width;
+    hdr.requiredThreads[1] = required.height;
+    hdr.requiredThreads[2] = required.depth;
+    hdr.embeddedReflection = embeddedReflection;
     [buf appendBytes:&hdr length:sizeof(hdr)];
     rn_append_string_key(buf, label);
     rn_append_function_key(buf, fn);
@@ -9532,8 +9796,10 @@ static NSError *rn_unresolved_function_error(NSString *stage) {
 }
 
 // A compute pipeline state from a function of a library: the function's bitcode goes to the translator (rn_air.h), the SPIR-V to RADV.
-static id rn_pso_from_function_opts(id<MTLDevice> dev, id fobj, NSString *label, NSUInteger maxTotalThreads,
-                                     MTLComputePipelineReflection * __autoreleasing *reflection, NSError **error) {
+static RedNaviMTLComputePipelineState * _Nullable rn_pso_from_function_opts(id<MTLDevice> _Nullable dev, id _Nullable fobj, NSString * _Nullable label,
+        NSUInteger maxTotalThreads, MTLSize required, BOOL embeddedReflection,
+        MTLComputePipelineReflection * _Nullable __autoreleasing * _Nullable reflection,
+        NSError * _Nullable __autoreleasing * _Nullable error) {
     if (error) *error = nil;
     if (reflection) *reflection = nil;
     RedNaviMTLFunction *f = rn_ensure_function(dev, fobj);
@@ -9554,11 +9820,19 @@ static id rn_pso_from_function_opts(id<MTLDevice> dev, id fobj, NSString *label,
         return nil;
     }
     const NSUInteger clampedMaxThreads = (maxTotalThreads > 0 && maxTotalThreads <= deviceLimit) ? maxTotalThreads : 0;
+    const NSUInteger maxThreads = clampedMaxThreads ?: deviceLimit;
+    const BOOL hasRequiredGroup = rn_has_required_threadgroup(required);
+    if (!why && hasRequiredGroup && !rn_threadgroup_fits(required, maxThreads)) {
+        if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorInternal
+            userInfo:@{NSLocalizedDescriptionKey: @"requiredThreadsPerThreadgroup exceeds the pipeline's limits or has an empty dimension"}];
+        return nil;
+    }
+    const BOOL collectReflection = embeddedReflection || reflection != NULL;
     NSData *cacheKey = nil;
     if (!why && rn_pso_cache_enabled()) {
         const uint64_t start = rn_profile_start();
-        cacheKey = rn_compute_pso_cache_key(dev, vk, f, label, clampedMaxThreads);
-        RedNaviMTLComputePipelineState *hit = rn_compute_pso_cache_lookup(cacheKey, reflection != NULL);
+        cacheKey = rn_compute_pso_cache_key(dev, vk, f, label, clampedMaxThreads, required, embeddedReflection);
+        RedNaviMTLComputePipelineState *hit = rn_compute_pso_cache_lookup(cacheKey, collectReflection);
         if (hit) {
             if (reflection) {
                 RedNaviMTLComputePipelineReflection *r = [RedNaviMTLComputePipelineReflection new];
@@ -9574,34 +9848,48 @@ static id rn_pso_from_function_opts(id<MTLDevice> dev, id fobj, NSString *label,
         uint32_t tgMask = 0;
         NSArray<RedNaviMTLBinding *> *reflBindings = nil;
         uint32_t facts[2] = {0, 0};
-        rn_vk_compute *c = rn_build_compute_kernel(vk, f, NULL, 0, metalIndex, kind, count, &n, &tgMask, localSize, facts, reflection ? &reflBindings : NULL, &why);
+        rn_vk_compute *c = rn_build_compute_kernel(vk, f, NULL, 0, metalIndex, kind, count, &n, &tgMask, localSize, facts,
+            collectReflection ? &reflBindings : NULL, &why);
         if (c) {
+            // The translator can further limit the number of threads for this function.
+            const NSUInteger pipelineLimit = facts[1] && facts[1] < maxThreads ? facts[1] : maxThreads;
+            if (hasRequiredGroup) {
+                const uint32_t local[] = {(uint32_t)required.width, (uint32_t)required.height, (uint32_t)required.depth};
+                if (!rn_threadgroup_fits(required, pipelineLimit) || !rn_vk_compute_local_size_fits(vk, c, local)) {
+                    rn_vk_compute_destroy(vk, c);
+                    if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorInternal
+                        userInfo:@{NSLocalizedDescriptionKey: @"requiredThreadsPerThreadgroup exceeds the translated kernel's limits"}];
+                    return nil;
+                }
+            }
             RedNaviMTLComputePipelineState *p = [RedNaviMTLComputePipelineState new];
             p->c = c; p->nbind = n; p->push = 0; p->pushIndex = 0xffffffffu; p->spec = YES; p->dyn = YES; p->dev = dev;
             p->tgMask = tgMask; p->fn = tgMask ? f : nil;
             p->kernelName = f->name;
             if (label) p->label_ = [label copy];
-            // The least of the descriptor's request, the function's own cap ([[max_total_threads_per_threadgroup(n)]] or a required work-group size) and the device limit.
-            p->maxTotalThreads_ = clampedMaxThreads ?: deviceLimit;
-            if (facts[1] && facts[1] < p->maxTotalThreads_) p->maxTotalThreads_ = facts[1];
+            p->maxTotalThreads_ = pipelineLimit;
+            p->requiredThreads_ = required;
             p->staticTgBytes_ = facts[0];
             memcpy(p->metalIndex, metalIndex, n * sizeof(*metalIndex));
             memcpy(p->kind, kind, n * sizeof(*kind));
             memcpy(p->count, count, n * sizeof(*count));
             memcpy(p->localSize, localSize, sizeof(localSize));
-            if (reflection) {
+            if (collectReflection) {
                 p->reflBindings = reflBindings ?: @[];
                 p->hasReflBindings = YES;
                 RedNaviMTLComputePipelineReflection *r = [RedNaviMTLComputePipelineReflection new];
                 r->bindings_ = p->reflBindings;
-                *reflection = r;
+                if (reflection) *reflection = r;
+                if (embeddedReflection) p->embeddedReflection_ = r;
             }
             if (cacheKey) rn_compute_pso_cache_store(cacheKey, p);
             return p;
         }
     }
+    why = why ?: @"Compute pipeline compilation failed";
     rn_log("compute pipeline for %s failed: %s", [f isKindOfClass:[RedNaviMTLFunction class]] ? f->name.UTF8String : "?", why.UTF8String);
-    if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorInternal userInfo:@{NSLocalizedDescriptionKey: why}];
+    if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorInternal
+        userInfo:@{NSLocalizedDescriptionKey: why}];
     // A nil pipeline state is an error the client asserts on (MPS does), so an empty one is given: it runs no work and the client goes on.
     RedNaviMTLComputePipelineState *p = [RedNaviMTLComputePipelineState new];
     p->c = NULL; p->nbind = 0; p->push = 0; p->pushIndex = 0xffffffffu; p->spec = NO; p->dyn = NO; p->dev = dev;
@@ -9611,7 +9899,7 @@ static id rn_pso_from_function_opts(id<MTLDevice> dev, id fobj, NSString *label,
 }
 
 static id rn_pso_from_function(id<MTLDevice> dev, id fobj, MTLComputePipelineReflection * __autoreleasing *reflection, NSError **error) {
-    return rn_pso_from_function_opts(dev, fobj, nil, 0, reflection, error);
+    return rn_pso_from_function_opts(dev, fobj, nil, 0, (MTLSize){0}, NO, reflection, error);
 }
 
 static BOOL rn_has_link_requests(MTLLinkedFunctions *functions) {
@@ -9629,8 +9917,14 @@ static id rn_pso_from_compute_descriptor(id<MTLDevice> dev, MTLComputePipelineDe
         if (error) *error = rn_pipeline_link_error();
         return nil;
     }
-    return rn_pso_from_function_opts(dev, desc ? desc.computeFunction : nil, desc ? desc.label : nil,
-        desc ? desc.maxTotalThreadsPerThreadgroup : 0, reflection, error);
+    MTLSize required = {0};
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    if (desc) {
+        if (@available(macOS 26.0, *)) required = desc.requiredThreadsPerThreadgroup;
+    }
+#endif
+    return rn_pso_from_function_opts(dev, desc.computeFunction, desc.label, desc.maxTotalThreadsPerThreadgroup,
+        required, NO, reflection, error);
 }
 
 // A render pipeline state from a descriptor: both functions go to the translator (vertex module in set 0, fragment module in set 1) and the Vulkan pipeline for triangles is built.
@@ -9978,10 +10272,7 @@ static id rn_render_pso_from_descriptor(id<MTLDevice> dev, MTLRenderPipelineDesc
     if (sfmt != MTLPixelFormatInvalid && sfmt != MTLPixelFormatStencil8 && sfmt != MTLPixelFormatDepth32Float_Stencil8 &&
         sfmt != MTLPixelFormatDepth24Unorm_Stencil8 && sfmt != MTLPixelFormatX32_Stencil8 && sfmt != MTLPixelFormatX24_Stencil8)
         why = @"unsupported stencil attachment format";
-    if (zfmt != MTLPixelFormatInvalid && sfmt != MTLPixelFormatInvalid && zfmt != sfmt)
-        p->depthFormat = RN_VK_DEPTH32_STENCIL8; // split depth + stencil runs on a combined D32S8 scratch image
-    else
-        p->depthFormat = rn_vk_format_of(zfmt != MTLPixelFormatInvalid ? zfmt : sfmt);
+    p->depthFormat = rn_pipeline_depth_format(zfmt, sfmt);
     p->samples = (unsigned)desc.rasterSampleCount;
     p->alphaToCoverage = desc.alphaToCoverageEnabled;
     p->alphaToOne = desc.alphaToOneEnabled;
@@ -10192,6 +10483,13 @@ static id rn_render_pso_from_descriptor(id<MTLDevice> dev, MTLRenderPipelineDesc
             if (dynStride) {
                 if (!rn_vk_supports_dynamic_vstride(vk)) { why = @"dynamic vertex attribute stride is not supported"; break; }
                 p->dynamicVstride = YES;
+                p->dynamicVstrideMask |= 1u << i;
+                for (unsigned k = 0; !constant && k < p->nvattr; k++) {
+                    const rn_vk_vattr *a = &p->vattr[k];
+                    if (a->binding != i) continue;
+                    const uint64_t extent = (uint64_t)a->offset + rn_vk_vertex_format_size(a->format);
+                    p->minDynamicVstride[i] = (uint32_t)MAX(MIN(extent, UINT32_MAX), p->minDynamicVstride[i]);
+                }
             } else if (l.stride > UINT32_MAX) {
                 why = @"a vertex buffer layout stride is larger than 32 bits"; break;
             }
@@ -10247,6 +10545,9 @@ typedef uintptr_t (*imp_fn_err1)(id, SEL, id);
 typedef uintptr_t (*rn_imp_bytes)(id, SEL, const void *, NSUInteger, NSUInteger);
 
 void rn_compute_install(Class k, Class sup) {
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    if (@available(macOS 26.0, *)) rn_mtl4_install(k);
+#endif
     // The recorder of a hang: one per process, made here, so that the path of a frame never allocates.
     if (!g_hang) {
         g_hang = rn_hang_create();
@@ -10358,7 +10659,9 @@ void rn_compute_install(Class k, Class sup) {
         if (rn_env_flags()->noCopyHostImport && bytes && length && (((uintptr_t)bytes | length) & 4095) == 0 &&
             rn_range_live(bytes, length, true)) {
             rn_vk *vk = rn_vk_shared();
-            rn_vk_buffer *imported = vk ? rn_vk_import_host_buffer_rw(vk, bytes, length) : NULL;
+            rn_vk_buffer *imported = rn_mtl4_buffer_addresses_enabled(vk)
+                ? rn_vk_import_host_buffer_rw_addressable(vk, bytes, length)
+                : rn_vk_import_host_buffer_rw(vk, bytes, length);
             if (imported) {
                 RedNaviMTLBuffer *zb = [[RedNaviMTLBuffer alloc] initWithDevice:(id<MTLDevice>)self length:length
                                                                         options:hostOptions imported:imported
@@ -10619,6 +10922,11 @@ void rn_compute_install(Class k, Class sup) {
         typedef BOOL (*imp_bool_int)(id, SEL, NSInteger);
         imp_bool_int ofam = mfam ? (imp_bool_int)method_getImplementation(mfam) : NULL, ofs = mfs ? (imp_bool_int)method_getImplementation(mfs) : NULL;
         class_addMethod(k, sfam, imp_implementationWithBlock(^BOOL(id self, NSInteger family) {
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+            if (@available(macOS 26.0, *)) {
+                if (family == MTLGPUFamilyMetal4) return NO;
+            }
+#endif
             if (!rn_gate()) return ofam ? ofam(self, sfam, family) : NO;
             // MTLGPUFamilyMac1 2001, Mac2 2002, Common1..3 3001..3003. Metal3 (5001) is opt-in via RN_MTL_ADVERTISE_METAL3=1 until audited.
             static BOOL advMetal3;
@@ -10920,7 +11228,8 @@ void rn_compute_install(Class k, Class sup) {
         imp_hb ohb = mhb ? (imp_hb)method_getImplementation(mhb) : NULL;
         class_addMethod(k, shb, imp_implementationWithBlock(^MTLSizeAndAlign(id self, NSUInteger len, NSUInteger opt) {
             if (!rn_gate() && ohb) return ohb(self, shb, len, opt);
-            const rn_vk_size_alignment layout = rn_vk_heap_buffer_requirements(rn_vk_shared(), len);
+            rn_vk *vk = rn_vk_shared();
+            const rn_vk_size_alignment layout = rn_vk_heap_buffer_requirements_ex(vk, len, rn_mtl4_buffer_addresses_enabled(vk));
             return (MTLSizeAndAlign){layout.size, layout.alignment};
         }), mhb ? method_getTypeEncoding(mhb) : "{?=QQ}32@0:8Q16Q24");
         SEL sht = @selector(heapTextureSizeAndAlignWithDescriptor:);

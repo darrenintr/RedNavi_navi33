@@ -1744,6 +1744,391 @@ static int simAstcPixels(id<MTLDevice> d, id<MTLComputePipelineState> pso) {
     return (bad[0] || bad[1] || bad[2]) ? 36 : 0;
 }
 
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+API_AVAILABLE(macos(26.0))
+static int metal4TransferTest(id<MTLDevice> device) {
+    if ([device supportsFamily:MTLGPUFamilyMetal4]) {
+        fprintf(stderr, "Experimental transfers must not advertise the Metal 4 family\n");
+        return 1;
+    }
+    id<MTL4CommandQueue> producer = [device newMTL4CommandQueue];
+    id<MTL4CommandQueue> consumer = [device newMTL4CommandQueue];
+    id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
+    id<MTL4CommandBuffer> commands = [device newCommandBuffer];
+    id<MTLSharedEvent> event = [device newSharedEvent];
+    id<MTLBuffer> scratch = [device newBufferWithLength:128 options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> result = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    if (!producer || !consumer || !allocator || !commands || !event || !scratch || !result.contents) {
+        fprintf(stderr, "Metal 4 transfer test requires the opted-in Navi 33 plug-in and RADV\n");
+        return 1;
+    }
+    memset(result.contents, 0x31, result.length);
+    [commands beginCommandBufferWithAllocator:allocator];
+    id<MTL4ComputeCommandEncoder> enc = [commands computeCommandEncoder];
+    [enc fillBuffer:scratch range:NSMakeRange(16, 64) value:0xa5];
+    [enc endEncoding];
+    [commands endCommandBuffer];
+    [producer commit:&commands count:1];
+
+    // Re-record the same command buffer before the first submission retires.
+    [commands beginCommandBufferWithAllocator:allocator];
+    enc = [commands computeCommandEncoder];
+    [enc copyFromBuffer:scratch sourceOffset:16 toBuffer:result destinationOffset:32 size:64];
+    [enc endEncoding];
+    [commands endCommandBuffer];
+    [consumer waitForEvent:event value:1];
+    [consumer commit:&commands count:1];
+    [consumer signalEvent:event value:2];
+    [producer signalEvent:event value:1];
+    if (![event waitUntilSignaledValue:2 timeoutMS:15000]) {
+        fprintf(stderr, "Metal 4 transfer submission did not retire\n");
+        return 1;
+    }
+    [allocator reset];
+    const uint8_t *bytes = result.contents;
+    for (NSUInteger i = 0; i < result.length; i++) {
+        if (bytes[i] != (i >= 32 && i < 96 ? 0xa5 : 0x31)) {
+            fprintf(stderr, "Metal 4 transfer mismatch at byte %lu\n", (unsigned long)i);
+            return 1;
+        }
+    }
+    puts("Metal 4 private buffer fill, cross-queue copy and 256-byte readback: PASS");
+    return 0;
+}
+
+API_AVAILABLE(macos(26.0))
+static int metal4TextureBlitTest(id<MTLDevice> device) {
+    const NSUInteger pitch = 256, offset = 32;
+    const uint8_t color[4] = {19, 87, 139, 255};
+    id<MTL4CommandQueue> queue = [device newMTL4CommandQueue];
+    id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
+    id<MTL4CommandBuffer> commands = [device newCommandBuffer];
+    id<MTLSharedEvent> event = [device newSharedEvent];
+    id<MTLBuffer> upload = [device newBufferWithLength:pitch * 8 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> readback = [device newBufferWithLength:offset + pitch * 4 + 32 options:MTLResourceStorageModeShared];
+    MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                          width:8 height:8 mipmapped:YES];
+    descriptor.mipmapLevelCount = 2;
+    descriptor.storageMode = MTLStorageModePrivate;
+    descriptor.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> source = [device newTextureWithDescriptor:descriptor];
+    id<MTLTexture> destination = [device newTextureWithDescriptor:descriptor];
+    if (!queue || !allocator || !commands || !event || !upload.contents || !readback.contents || !source || !destination) {
+        fprintf(stderr, "Metal 4 texture blit could not allocate its test resources\n");
+        return 1;
+    }
+    uint8_t *input = upload.contents, *output = readback.contents;
+    for (NSUInteger y = 0; y < 8; y++)
+        for (NSUInteger x = 0; x < 8; x++)
+            memcpy(input + y * pitch + x * 4, color, sizeof(color));
+    memset(output, 0xcb, readback.length);
+
+    [commands beginCommandBufferWithAllocator:allocator];
+    id<MTL4ComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+    const MTLOrigin origin = MTLOriginMake(0, 0, 0);
+    [encoder copyFromBuffer:upload sourceOffset:0 sourceBytesPerRow:pitch sourceBytesPerImage:pitch * 8
+                 sourceSize:MTLSizeMake(8, 8, 1) toTexture:source destinationSlice:0 destinationLevel:0 destinationOrigin:origin];
+    [encoder generateMipmapsForTexture:source];
+    [encoder copyFromTexture:source toTexture:destination];
+    [encoder copyFromTexture:destination sourceSlice:0 sourceLevel:1 sourceOrigin:origin sourceSize:MTLSizeMake(4, 4, 1)
+                     toBuffer:readback destinationOffset:offset destinationBytesPerRow:pitch destinationBytesPerImage:pitch * 4];
+    [encoder endEncoding];
+    [commands endCommandBuffer];
+    [queue commit:&commands count:1];
+    [queue signalEvent:event value:1];
+    if (![event waitUntilSignaledValue:1 timeoutMS:15000]) {
+        fprintf(stderr, "Metal 4 texture blit did not retire\n");
+        return 1;
+    }
+    [allocator reset];
+    for (NSUInteger i = 0; i < readback.length; i++) {
+        const NSUInteger within = i >= offset ? i - offset : readback.length;
+        const NSUInteger column = within % pitch;
+        const uint8_t expected = within < pitch * 4 && column < 16 ? color[column % 4] : 0xcb;
+        if (output[i] != expected) {
+            fprintf(stderr, "Metal 4 texture blit mismatch at byte %lu\n", (unsigned long)i);
+            return 1;
+        }
+    }
+    puts("Metal 4 texture upload, mip generation, texture copy and padded readback: PASS");
+    return 0;
+}
+
+API_AVAILABLE(macos(26.0))
+static int metal4ComputeTest(id<MTLDevice> device) {
+    NSError *error = nil;
+    id<MTL4Compiler> compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error];
+    MTL4LibraryDescriptor *source = [MTL4LibraryDescriptor new];
+    source.source = @"#include <metal_stdlib>\n"
+                    "using namespace metal;\n"
+                    "kernel void transform(const device uint *src [[buffer(0)]], device uint *dst [[buffer(1)]], "
+                    "uint i [[thread_position_in_grid]]) { dst[i] = src[i] * 3u + i; }";
+    id<MTLLibrary> library = [compiler newLibraryWithDescriptor:source error:&error];
+    MTL4LibraryFunctionDescriptor *function = [MTL4LibraryFunctionDescriptor new];
+    function.library = library;
+    function.name = @"transform";
+    MTL4ComputePipelineDescriptor *descriptor = [MTL4ComputePipelineDescriptor new];
+    descriptor.computeFunctionDescriptor = function;
+    descriptor.requiredThreadsPerThreadgroup = MTLSizeMake(8, 1, 1);
+    descriptor.options = [MTL4PipelineOptions new];
+    descriptor.options.shaderReflection = MTL4ShaderReflectionBindingInfo;
+    id<MTLComputePipelineState> pipeline = library ?
+        [compiler newComputePipelineStateWithDescriptor:descriptor compilerTaskOptions:nil error:&error] : nil;
+    if (!pipeline) {
+        fprintf(stderr, "Metal 4 compute pipeline: %s\n", error.localizedDescription.UTF8String ?: "no compiler or library");
+        return 1;
+    }
+    const MTLSize required = pipeline.requiredThreadsPerThreadgroup;
+    unsigned buffers = 0;
+    for (id<MTLBinding> binding in pipeline.reflection.bindings)
+        if (binding.type == MTLBindingTypeBuffer && binding.index < 2) buffers |= 1u << binding.index;
+    if (required.width != 8 || required.height != 1 || required.depth != 1 || buffers != 3) {
+        fprintf(stderr, "Metal 4 compute pipeline did not report its threadgroup shape and buffer bindings\n");
+        return 1;
+    }
+
+    id<MTL4CommandQueue> queue = [device newMTL4CommandQueue];
+    id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
+    id<MTL4CommandBuffer> commands = [device newCommandBuffer];
+    id<MTLSharedEvent> event = [device newSharedEvent];
+    MTL4ArgumentTableDescriptor *tableDescriptor = [MTL4ArgumentTableDescriptor new];
+    tableDescriptor.maxBufferBindCount = 2;
+    id<MTL4ArgumentTable> table = [device newArgumentTableWithDescriptor:tableDescriptor error:&error];
+    id<MTLResidencySet> residency = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
+    id<MTLBuffer> input = [device newBufferWithLength:512 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> output = [device newBufferWithLength:768 options:MTLResourceStorageModeShared];
+    if (!queue || !allocator || !commands || !event || !table || !residency || !input.contents || !output.contents ||
+        !input.gpuAddress || !output.gpuAddress) {
+        fprintf(stderr, "Metal 4 compute setup: %s\n", error.localizedDescription.UTF8String ?: "missing buffer address or queue");
+        return 1;
+    }
+    uint32_t *in = input.contents, *out = output.contents;
+    for (unsigned i = 0; i < 16; i++) in[64 + i] = i + 7;
+    for (unsigned i = 0; i < 192; i++) out[i] = 0xdeadbeef;
+    [residency addAllocation:input];
+    [residency addAllocation:output];
+    [residency commit];
+    [commands beginCommandBufferWithAllocator:allocator];
+    [commands useResidencySet:residency];
+    id<MTL4ComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+    [encoder setComputePipelineState:pipeline];
+    [encoder setArgumentTable:table];
+    [table setAddress:input.gpuAddress + 256 atIndex:0];
+    [table setAddress:output.gpuAddress + 256 atIndex:1];
+    [encoder dispatchThreads:MTLSizeMake(16, 1, 1) threadsPerThreadgroup:required];
+    [encoder barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+    [table setAddress:output.gpuAddress + 512 atIndex:1];
+    [encoder dispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:required];
+    [encoder endEncoding];
+    [commands endCommandBuffer];
+    [queue commit:&commands count:1];
+    [queue signalEvent:event value:1];
+    if (![event waitUntilSignaledValue:1 timeoutMS:15000]) {
+        fprintf(stderr, "Metal 4 compute submission did not retire\n");
+        return 1;
+    }
+    [allocator reset];
+    for (unsigned i = 0; i < 192; i++) {
+        const unsigned slot = i % 64;
+        const uint32_t expected = i >= 64 && slot < 16 ? (slot + 7) * 3 + slot : 0xdeadbeef;
+        if (out[i] != expected) {
+            fprintf(stderr, "Metal 4 compute mismatch at word %u: %08x != %08x\n", i, out[i], expected);
+            return 1;
+        }
+    }
+    puts("Metal 4 compiler, buffer argument snapshots, and compute readback: PASS");
+    return 0;
+}
+
+API_AVAILABLE(macos(26.0))
+static int metal4RenderTest(id<MTLDevice> device, BOOL testDepthStencil, BOOL testIndirect) {
+    NSError *error = nil;
+    id<MTL4Compiler> compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error];
+    MTL4LibraryDescriptor *source = [MTL4LibraryDescriptor new];
+    source.source = @"#include <metal_stdlib>\n"
+                    "using namespace metal;\n"
+                    "vertex float4 triangle(uint i [[vertex_id]]) { "
+                    "const float2 points[3] = {float2(-1,-1), float2(3,-1), float2(-1,3)}; "
+                    "return float4(points[i], 0.25, 1); }\n"
+                    "vertex float4 farther(uint i [[vertex_id]]) { "
+                    "const float2 points[3] = {float2(-1,-1), float2(3,-1), float2(-1,3)}; "
+                    "return float4(points[i], 0.75, 1); }\n"
+                    "fragment float4 color(texture2d<float> src [[texture(0)]], sampler sp [[sampler(0)]]) "
+                    "{ return src.sample(sp, float2(0.5)); }\n"
+                    "fragment float4 red() { return float4(1, 0, 0, 1); }";
+    id<MTLLibrary> library = [compiler newLibraryWithDescriptor:source error:&error];
+    MTL4LibraryFunctionDescriptor *vertex = [MTL4LibraryFunctionDescriptor new];
+    MTL4LibraryFunctionDescriptor *fragment = [MTL4LibraryFunctionDescriptor new];
+    vertex.library = fragment.library = library;
+    vertex.name = @"triangle";
+    fragment.name = @"color";
+    MTL4RenderPipelineDescriptor *descriptor = [MTL4RenderPipelineDescriptor new];
+    descriptor.vertexFunctionDescriptor = vertex;
+    descriptor.fragmentFunctionDescriptor = fragment;
+    descriptor.options = [MTL4PipelineOptions new];
+    descriptor.options.shaderReflection = MTL4ShaderReflectionBindingInfo;
+    descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    id<MTLRenderPipelineState> pipeline = library ?
+        [compiler newRenderPipelineStateWithDescriptor:descriptor compilerTaskOptions:nil error:&error] : nil;
+    if (!pipeline) {
+        fprintf(stderr, "Metal 4 render pipeline: %s\n", error.localizedDescription.UTF8String ?: "no compiler or library");
+        return 1;
+    }
+    BOOL hasTexture = NO, hasSampler = NO;
+    for (id<MTLBinding> binding in pipeline.reflection.fragmentBindings) {
+        if (binding.index != 0) continue;
+        hasTexture |= binding.type == MTLBindingTypeTexture;
+        hasSampler |= binding.type == MTLBindingTypeSampler;
+    }
+    if (!hasTexture || !hasSampler) {
+        fprintf(stderr, "Metal 4 render pipeline did not report its fragment texture and sampler bindings\n");
+        return 1;
+    }
+
+    MTLTextureDescriptor *image = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                     width:1 height:1 mipmapped:NO];
+    image.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> tex = [device newTextureWithDescriptor:image];
+    image.width = image.height = 8;
+    image.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> target = [device newTextureWithDescriptor:image];
+    id<MTLSamplerState> sampler = [device newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];
+    const uint8_t color[] = {17, 85, 170, 255};
+    [tex replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:color bytesPerRow:4];
+
+    MTL4ArgumentTableDescriptor *bindingDescriptor = [MTL4ArgumentTableDescriptor new];
+    bindingDescriptor.maxTextureBindCount = bindingDescriptor.maxSamplerStateBindCount = 1;
+    id<MTL4ArgumentTable> table = [device newArgumentTableWithDescriptor:bindingDescriptor error:&error];
+    id<MTL4CommandQueue> queue = [device newMTL4CommandQueue];
+    id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
+    id<MTL4CommandBuffer> commands = [device newCommandBuffer];
+    id<MTLSharedEvent> event = [device newSharedEvent];
+    const uint16_t indices[] = {0, 0, 2, 0, 1, 0, 0, 0};
+    id<MTLBuffer> index = [device newBufferWithBytes:indices length:sizeof(indices) options:MTLResourceStorageModeShared];
+    if (!target || !tex || !sampler || !table || !queue || !allocator || !commands || !event || !index.gpuAddress) {
+        fprintf(stderr, "Metal 4 render resources: %s\n", error.localizedDescription.UTF8String ?: "allocation failed");
+        return 1;
+    }
+    [table setTexture:tex.gpuResourceID atIndex:0];
+    [table setSamplerState:sampler.gpuResourceID atIndex:0];
+    MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderPipelineState> redPipeline = nil;
+    id<MTLDepthStencilState> depthAndWriteStencil = nil, readStencil = nil;
+    if (testDepthStencil) {
+        vertex.name = @"farther";
+        fragment.name = @"red";
+        descriptor.vertexFunctionDescriptor = vertex;
+        descriptor.fragmentFunctionDescriptor = fragment;
+        redPipeline = [compiler newRenderPipelineStateWithDescriptor:descriptor compilerTaskOptions:nil error:&error];
+
+        MTLTextureDescriptor *dsTexture = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                                                                                            width:8 height:8 mipmapped:NO];
+        dsTexture.storageMode = MTLStorageModePrivate;
+        dsTexture.usage = MTLTextureUsageRenderTarget;
+        id<MTLTexture> depthStencil = [device newTextureWithDescriptor:dsTexture];
+
+        MTLDepthStencilDescriptor *state = [MTLDepthStencilDescriptor new];
+        MTLStencilDescriptor *stencil = [MTLStencilDescriptor new];
+        stencil.stencilCompareFunction = MTLCompareFunctionAlways;
+        stencil.depthStencilPassOperation = MTLStencilOperationReplace;
+        state.frontFaceStencil = state.backFaceStencil = stencil;
+        state.depthCompareFunction = MTLCompareFunctionLess;
+        state.depthWriteEnabled = YES;
+        depthAndWriteStencil = [device newDepthStencilStateWithDescriptor:state];
+        stencil.stencilCompareFunction = MTLCompareFunctionEqual;
+        stencil.depthStencilPassOperation = MTLStencilOperationKeep;
+        state.frontFaceStencil = state.backFaceStencil = stencil;
+        state.depthCompareFunction = MTLCompareFunctionAlways;
+        state.depthWriteEnabled = NO;
+        readStencil = [device newDepthStencilStateWithDescriptor:state];
+        if (!redPipeline || !depthStencil || !depthAndWriteStencil || !readStencil) {
+            fprintf(stderr, "Metal 4 depth/stencil setup: %s\n", error.localizedDescription.UTF8String ?: "allocation failed");
+            return 1;
+        }
+        pass.depthAttachment.texture = pass.stencilAttachment.texture = depthStencil;
+        pass.depthAttachment.loadAction = pass.stencilAttachment.loadAction = MTLLoadActionClear;
+        pass.depthAttachment.storeAction = pass.stencilAttachment.storeAction = MTLStoreActionDontCare;
+        pass.depthAttachment.clearDepth = 1.0;
+        pass.stencilAttachment.clearStencil = 0;
+    }
+    [commands beginCommandBufferWithAllocator:allocator];
+    id<MTLBuffer> indirect = nil;
+    if (testIndirect) {
+        struct {
+            MTLDrawPrimitivesIndirectArguments nonindexed;
+            MTLDrawIndexedPrimitivesIndirectArguments indexed;
+        } args = {{3, 1, 0, 7}, {3, 1, 1, 0, 5}};
+        id<MTLBuffer> upload = [device newBufferWithBytes:&args length:sizeof(args) options:MTLResourceStorageModeShared];
+        indirect = [device newBufferWithLength:sizeof(args) + 16 options:MTLResourceStorageModePrivate];
+        if (!upload || !indirect.gpuAddress) {
+            fprintf(stderr, "Metal 4 indirect draw argument allocation failed\n");
+            return 1;
+        }
+        id<MTL4ComputeCommandEncoder> blit = [commands computeCommandEncoder];
+        [blit copyFromBuffer:upload sourceOffset:0 toBuffer:indirect destinationOffset:16 size:sizeof(args)];
+        [blit endEncoding];
+    }
+    id<MTL4RenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+    if (!encoder) {
+        fprintf(stderr, "Metal 4 render encoder could not open the color pass\n");
+        return 1;
+    }
+    [encoder setRenderPipelineState:pipeline];
+    [encoder setArgumentTable:table atStages:MTLRenderStageFragment];
+    if (testDepthStencil) {
+        [encoder setDepthStencilState:depthAndWriteStencil];
+        [encoder setStencilReferenceValue:1];
+    }
+    if (testIndirect) {
+        [encoder setScissorRect:(MTLScissorRect){0, 0, 4, 8}];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:indirect.gpuAddress + 16];
+        [encoder setScissorRect:(MTLScissorRect){4, 0, 4, 8}];
+        [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:MTLIndexTypeUInt16
+            indexBuffer:index.gpuAddress + 2 indexBufferLength:8
+            indirectBuffer:indirect.gpuAddress + 16 + sizeof(MTLDrawPrimitivesIndirectArguments)];
+    } else {
+        [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                           indexBuffer:index.gpuAddress + 4 indexBufferLength:6];
+    }
+    if (testDepthStencil) {
+        [encoder setRenderPipelineState:redPipeline];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; // farther, rejected by depth
+        [encoder setDepthStencilState:readStencil];
+        [encoder setStencilReferenceValue:2];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; // rejected by stencil
+        [encoder setScissorRect:(MTLScissorRect){4, 0, 4, 8}];
+        [encoder setStencilReferenceValue:1];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; // accepted on the right half
+    }
+    [encoder endEncoding];
+    [commands endCommandBuffer];
+    [queue commit:&commands count:1];
+    [queue signalEvent:event value:1];
+    if (![event waitUntilSignaledValue:1 timeoutMS:15000]) {
+        fprintf(stderr, "Metal 4 render submission did not retire\n");
+        return 1;
+    }
+    [allocator reset];
+    uint8_t pixels[64][4];
+    [target getBytes:pixels bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+    const uint8_t red[] = {255, 0, 0, 255};
+    for (unsigned i = 0; i < 64; i++) {
+        const uint8_t *expected = testDepthStencil && i % 8 >= 4 ? red : color;
+        if (memcmp(pixels[i], expected, sizeof(color))) {
+            fprintf(stderr, "Metal 4 color mismatch at pixel %u\n", i);
+            return 1;
+        }
+    }
+    puts(testDepthStencil ? "Metal 4 depth rejection and stencil rejection/acceptance readback: PASS" :
+        testIndirect ? "Metal 4 indirect and indexed indirect draws from GPU-copied parameters: PASS" :
+        "Metal 4 render pipeline, texture and sampler bindings, and indexed draw readback: PASS");
+    return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         const char *sdf = getenv("RN_SIM_SDF_FRAGMENT");
@@ -1807,6 +2192,21 @@ int main(int argc, char **argv) {
         if (r) {
             printf("class %s, conforms to MTLDevice: %d\n", class_getName(object_getClass(r)), [r conformsToProtocol:@protocol(MTLDevice)]);
             printf("name: %s\n", [[r name] UTF8String]);
+            if (getenv("RN_METAL4_TRANSFER_TEST") || getenv("RN_METAL4_COMPUTE_TEST") ||
+                getenv("RN_METAL4_RENDER_TEST") || getenv("RN_METAL4_DEPTH_STENCIL_TEST") ||
+                getenv("RN_METAL4_TEXTURE_BLIT_TEST") || getenv("RN_METAL4_INDIRECT_DRAW_TEST")) {
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+                if (@available(macOS 26.0, *)) {
+                    if (getenv("RN_METAL4_DEPTH_STENCIL_TEST")) return metal4RenderTest(r, YES, NO);
+                    if (getenv("RN_METAL4_RENDER_TEST")) return metal4RenderTest(r, NO, NO);
+                    if (getenv("RN_METAL4_INDIRECT_DRAW_TEST")) return metal4RenderTest(r, NO, YES);
+                    if (getenv("RN_METAL4_TEXTURE_BLIT_TEST")) return metal4TextureBlitTest(r);
+                    return getenv("RN_METAL4_COMPUTE_TEST") ? metal4ComputeTest(r) : metal4TransferTest(r);
+                }
+#endif
+                fprintf(stderr, "Metal 4 tests require the macOS 26 SDK and runtime\n");
+                return 1;
+            }
             if (getenv("RN_MTL_COLOR_PLANES")) return rn_mtl_color_planes(r, getenv("RN_COLOR_VIDEO"));
             if (getenv("RN_CAPTURE_PRESSURE_TEST")) return capturePressure(r);
             if (getenv("RN_ATTACHMENTS_TEST")) return attachmentTest(r);

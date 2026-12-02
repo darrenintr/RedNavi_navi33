@@ -89,6 +89,8 @@ jobs:
 
   metal-host:
     runs-on: macos-15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     steps:
       - uses: actions/checkout@v5
       - name: Fetch Vulkan headers
@@ -99,7 +101,14 @@ jobs:
           path: build/toolchain/vulkan-headers
           persist-credentials: false
       - name: Metal host lane (macOS, E1)
-        run: python3 tools/rn_catalogue.py run --lane metal-host --case metalhost.pipeline-trace --case metalhost.descriptor-pool --case metalhost.descriptor-array --case metalhost.command-lifecycle --case metalhost.hang --case metalhost.air-spirv-validator --case metalhost.air-cache --out build/conformance
+        run: |
+          python3 tools/rn_catalogue.py run --lane metal-host --case metalhost.pipeline-trace --case metalhost.descriptor-pool --case metalhost.descriptor-array --case metalhost.command-lifecycle --case metalhost.hang --case metalhost.air-spirv-validator --case metalhost.air-cache --out build/conformance || {
+            grep -E ':[0-9]+:[0-9]+: (fatal )?error:|Assertion failed|Symbol not found|uncaught exception' build/conformance/logs-metal-host-*/metalhost.command-lifecycle.log || true
+            tail -15 build/conformance/logs-metal-host-*/metalhost.command-lifecycle.log
+            exit 1
+          }
+      - name: Build the Metal plug-in and transfer harness with the macOS 26 SDK
+        run: make build/Release/RedNaviMTLDriver.bundle build/Release/mtl_init_harness
       - uses: actions/upload-artifact@v5
         if: always()
         with:

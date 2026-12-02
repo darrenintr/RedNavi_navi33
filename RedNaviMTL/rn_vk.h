@@ -19,6 +19,7 @@ typedef struct rn_vk_heap rn_vk_heap;
 
 // dir: the directory with libvulkan_radeon.dylib (NULL: $RN_VK_DIR, else /Library/Application Support/RedNavi/vk). err receives a one-line reason on failure.
 rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen);
+int rn_vk_is_navi33(const rn_vk *vk);
 
 typedef struct {
     char device_name[256];
@@ -89,6 +90,9 @@ const char *rn_vk_last_error(const rn_vk *vk);
 
 // Host-visible, host-coherent storage buffer, mapped for good.
 rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes);
+int rn_vk_supports_buffer_address(const rn_vk *vk);
+rn_vk_buffer *rn_vk_buffer_create_addressable(rn_vk *vk, size_t bytes, int private_storage);
+uint64_t rn_vk_buffer_address(const rn_vk_buffer *buffer);
 // Device-local storage buffer (MTLStorageModePrivate); rn_vk_buffer_contents returns NULL.
 rn_vk_buffer *rn_vk_buffer_create_private(rn_vk *vk, size_t bytes);
 int rn_vk_buffer_is_private(const rn_vk_buffer *b);
@@ -99,11 +103,13 @@ void rn_vk_buffer_destroy(rn_vk *vk, rn_vk_buffer *b);
 int rn_vk_buffer_copy(rn_vk *vk, rn_vk_buffer *src, uint64_t src_off, rn_vk_buffer *dst, uint64_t dst_off, uint64_t size);
 typedef struct { uint64_t size, alignment; } rn_vk_size_alignment;
 rn_vk_heap *rn_vk_heap_create(rn_vk *vk, uint64_t bytes, int device_local);
+rn_vk_heap *rn_vk_heap_create_ex(rn_vk *vk, uint64_t bytes, int device_local, int addressable);
 void rn_vk_heap_destroy(rn_vk *vk, rn_vk_heap *heap);
 uint64_t rn_vk_heap_size(const rn_vk_heap *heap);
 uint64_t rn_vk_heap_used(rn_vk_heap *heap);
 uint64_t rn_vk_heap_available(rn_vk_heap *heap, uint64_t alignment);
 rn_vk_size_alignment rn_vk_heap_buffer_requirements(rn_vk *vk, size_t bytes);
+rn_vk_size_alignment rn_vk_heap_buffer_requirements_ex(rn_vk *vk, size_t bytes, int addressable);
 // UINT64_MAX selects the first available offset.
 rn_vk_buffer *rn_vk_heap_buffer_create(rn_vk *vk, rn_vk_heap *heap, size_t bytes, uint64_t offset);
 uint64_t rn_vk_buffer_heap_offset(const rn_vk_buffer *buffer);
@@ -154,8 +160,12 @@ int rn_vk_supports_sampler_reduction_mode(const rn_vk *vk);
 int rn_vk_supports_depth_stencil_resolve(const rn_vk *vk);
 // The most invocations of one compute threadgroup this device runs, at most 1024 (0 for no device); dispatches are checked against the stored limits.
 uint32_t rn_vk_max_compute_threads(const rn_vk *vk);
+// Validate the local shape in the translated shader's Vulkan workgroup layout.
+int rn_vk_compute_local_size_fits(const rn_vk *vk, const rn_vk_compute *c, const uint32_t local[3]);
 int rn_vk_supports_independent_resolve_none(const rn_vk *vk);   // one plane of a combined format may resolve while the other is left alone
 int rn_vk_supports_dynamic_vstride(const rn_vk *vk);
+uint32_t rn_vk_max_vertex_stride(const rn_vk *vk);
+unsigned rn_vk_vertex_format_size(unsigned format);
 int rn_vk_supports_dynamic_render_state(const rn_vk *vk);
 int rn_vk_supports_dynamic_prim_restart(const rn_vk *vk);
 int rn_vk_supports_fp16(const rn_vk *vk);
@@ -203,6 +213,7 @@ struct rn_uc_shared_surface_resp;
 int rn_vk_has_shared_surface(const rn_vk *vk);
 int rn_vk_shared_surface_call(rn_vk *vk, const struct rn_uc_shared_surface_req *req,
                               struct rn_uc_shared_surface_resp *resp);
+rn_vk_buffer *rn_vk_import_host_buffer_rw_addressable(rn_vk *vk, void *address, size_t bytes);
 rn_vk_buffer *rn_vk_import_shared_vram(rn_vk *vk, uint64_t token, size_t bytes);
 rn_vk_buffer *rn_vk_image_shared_vram(rn_vk *vk, rn_vk_image *img, uint64_t token, size_t bytes);
 uint64_t rn_vk_image_shared_vram_gen(const rn_vk_image *img);
@@ -383,6 +394,15 @@ typedef struct {
     uint32_t fs_required_subgroup_size;                // Vulkan 1.3 subgroupSizeControl: 0 = driver default, else pinned width
 } rn_vk_render_desc;
 rn_vk_render *rn_vk_render_create(rn_vk *vk, const rn_vk_render_desc *d);   // NULL: RADV refused it
+// Each three-bit field selects the physical slot for the corresponding
+// logical color output.
+#define RN_VK_COLOR_MAP_IDENTITY 0x00fac688u
+#define RN_VK_COLOR_MAP_MASK 0x00ffffffu
+typedef struct {
+    uint32_t mapping, count;
+    int formats[8];
+} rn_vk_color_layout;
+rn_vk_render *rn_vk_render_create_mapped(rn_vk *vk, const rn_vk_render_desc *logical, const rn_vk_color_layout *layout);
 void rn_vk_render_destroy(rn_vk *vk, rn_vk_render *r);
 
 // Depth and stencil state of a draw, in Vulkan's numbers (VkCompareOp, VkStencilOp: Metal's MTLCompareFunction and MTLStencilOperation have the same values). All zero: no depth test, no depth
@@ -414,9 +434,11 @@ typedef struct {
     float depth_bias[3];                               // constant, slope, clamp
     rn_vk_ds ds;                                       // used when the pipeline and the pass have a depth attachment (upstream)
     rn_vk_buffer *index_buffer; uint64_t index_offset; int index32; int32_t base_vertex;   // indexed draw: vertex_count is the index count
+    uint64_t index_length;                            // 0: bind the remaining buffer. Otherwise, bind this bounded range.
     uint32_t stencil_ref[2];
     rn_vk_buffer *indirect_buffer;
     uint64_t indirect_offset;
+    uint8_t requires_indirect_first_instance;
     uint32_t visibility_mode;                          // 0 disabled, 1 boolean, 2 counting
     uint64_t visibility_offset;                        // byte offset in pass visibility_buffer (8-byte aligned)
     uint8_t has_dyn_state;                             // 1: dyn_* fields override pipeline defaults when pipe uses dynamic_state
@@ -477,9 +499,26 @@ int rn_vk_render_batch_resolve_counters(rn_vk_render_batch *batch, rn_vk_counter
     rn_vk_buffer *dst, uint64_t dst_offset);
 int rn_vk_counter_pool_read(rn_vk *vk, rn_vk_counter_pool *pool, uint32_t first, uint32_t count, uint64_t *out_timestamps_ns);
 
+typedef enum { RN_VK_TIMESTAMP_VERTEX = 1, RN_VK_TIMESTAMP_FRAGMENT } rn_vk_render_timestamp_stage;
+typedef struct {
+    rn_vk_buffer *buffer;  // initialized storage owned by the counter heap
+    uint64_t offset;
+    uint32_t after_draws;
+    rn_vk_render_timestamp_stage stage;
+} rn_vk_render_timestamp;
+
+typedef enum {
+    RN_VK_VISIBILITY_LEGACY,
+    RN_VK_VISIBILITY_RESET,
+    RN_VK_VISIBILITY_ACCUMULATE,
+} rn_vk_visibility_policy;
+
 typedef struct {
     rn_vk_buffer *visibility_buffer;
     uint32_t attachmentless_w, attachmentless_h, attachmentless_samples;
+    const rn_vk_render_timestamp *timestamps;  // sorted by after_draws
+    uint32_t timestamp_count;
+    rn_vk_visibility_policy visibility_policy;
 } rn_vk_pass_extra;
 int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets, unsigned ntargets,
     const rn_vk_depth_target *depth, const rn_vk_pass_extra *extra, const rn_vk_draw *draws, unsigned ndraws);

@@ -419,6 +419,12 @@
     "swvk.visibility": {
       "status": "pass"
     },
+    "swvk.render-timestamps": {
+      "status": "pass"
+    },
+    "swvk.color-attachment-map": {
+      "status": "pass"
+    },
     "swvk.hazard-graph": {
       "status": "pass"
     },

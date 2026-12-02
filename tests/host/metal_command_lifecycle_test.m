@@ -34,6 +34,649 @@ void rn_log(const char *format, ...) { (void)format; }
 }
 @end
 
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+@interface RNHostRenderPipelineDevice : NSObject {
+@public
+    NSUInteger compileCount;
+    MTLRenderPipelineDescriptor *lastDescriptor;
+}
+@end
+
+@implementation RNHostRenderPipelineDevice
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error {
+    (void)error;
+    compileCount++;
+    lastDescriptor = [descriptor copy];
+    RedNaviMTLRenderPipelineState *state = [RedNaviMTLRenderPipelineState new];
+    state->dev = (id)self;
+    return (id)state;
+}
+@end
+
+static void test_metal4_pass_pipeline_formats(void) {
+    RNHostRenderPipelineDevice *device = [RNHostRenderPipelineDevice new];
+    MTLRenderPipelineDescriptor *descriptor = [MTLRenderPipelineDescriptor new];
+    descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    id<MTLRenderPipelineState> base = [device newRenderPipelineStateWithDescriptor:descriptor error:NULL];
+    RedNaviMTLRenderPipelineReflection *reflection = [RedNaviMTLRenderPipelineReflection new];
+    reflection->vertex_ = @[[RedNaviMTLBinding new]];
+    RNMetal4RenderPipeline *pipeline = [[RNMetal4RenderPipeline alloc] initWithTemplate:descriptor state:base
+        reflection:reflection inheritsColorMapping:NO];
+    assert([pipeline stateForDepthFormat:MTLPixelFormatInvalid stencilFormat:MTLPixelFormatInvalid error:NULL] == base);
+
+    id<MTLRenderPipelineState> depth = [pipeline stateForDepthFormat:MTLPixelFormatDepth32Float
+                                                     stencilFormat:MTLPixelFormatInvalid error:NULL];
+    assert(depth && depth != base);
+    assert(device->lastDescriptor.depthAttachmentPixelFormat == MTLPixelFormatDepth32Float);
+    assert(device->lastDescriptor.stencilAttachmentPixelFormat == MTLPixelFormatInvalid);
+    assert([pipeline stateForDepthFormat:MTLPixelFormatDepth32Float stencilFormat:MTLPixelFormatInvalid error:NULL] == depth);
+
+    const MTLPixelFormat combined = MTLPixelFormatDepth32Float_Stencil8;
+    id<MTLRenderPipelineState> depthStencil = [pipeline stateForDepthFormat:combined stencilFormat:combined error:NULL];
+    assert(depthStencil && depthStencil != depth && device->compileCount == 3);
+    assert(device->lastDescriptor.depthAttachmentPixelFormat == combined);
+    assert(device->lastDescriptor.stencilAttachmentPixelFormat == combined);
+    assert(device->lastDescriptor.colorAttachments[0].pixelFormat == MTLPixelFormatRGBA8Unorm);
+    assert(descriptor.depthAttachmentPixelFormat == MTLPixelFormatInvalid);
+    assert(pipeline.reflection == reflection && pipeline.reflection.vertexBindings.count == 1);
+
+    // The ordinary encoder accepts the same pipeline object and records the
+    // attachment-specific legacy state rather than the Metal 4 wrapper.
+    RNRenderPass *pass = [RNRenderPass new];
+    pass->depthTexture = [RedNaviMTLTexture new];
+    pass->depthTexture->pf = combined;
+    pass->hasDepthAttachment = pass->hasStencilAttachment = YES;
+    RedNaviMTLCommandBuffer *command = [[RedNaviMTLCommandBuffer alloc] initWithQueue:nil device:(id)device
+                                                               executionQueue:nil handlers:nil];
+    RedNaviMTLRenderCommandEncoder *encoder = [[RedNaviMTLRenderCommandEncoder alloc] initWithCommandBuffer:command pass:pass];
+    [encoder setRenderPipelineState:pipeline];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:1 baseInstance:0];
+    assert(pass->drawCount == 1 && (id)pass->draws[0].pso == depthStencil && device->compileCount == 3);
+    puts("Metal 4 depth/stencil pass pipeline variants: PASS");
+}
+
+static void expect_metal4_rejection(void (^call)(void)) {
+    @try {
+        call();
+        abort();
+    } @catch (NSException *exception) {
+        assert([exception.name isEqualToString:NSInvalidArgumentException]);
+    }
+}
+
+static void test_metal4_recording(void) {
+    id<MTLDevice> device = (id)[NSObject new];
+    RNMetal4Allocator *allocator = [[RNMetal4Allocator alloc] initWithDevice:device label:@"test allocator"];
+    RNMetal4CommandBuffer *first = [[RNMetal4CommandBuffer alloc] initWithDevice:device];
+    RNMetal4CommandBuffer *second = [[RNMetal4CommandBuffer alloc] initWithDevice:device];
+    RNMetal4Queue *queue = [[RNMetal4Queue alloc] initWithDevice:device label:@"test queue"];
+    id<MTL4CommandBuffer> batch[] = {first, second};
+
+    [first beginCommandBufferWithAllocator:allocator];
+    expect_metal4_rejection(^{ [second beginCommandBufferWithAllocator:allocator]; });
+    expect_metal4_rejection(^{ [allocator reset]; });
+
+    RNHostCommand *firstBackend = [[RNHostCommand alloc] initWithQueue:nil device:device executionQueue:nil handlers:nil];
+    firstBackend->finish = dispatch_semaphore_create(0);
+    first->recording->commands = firstBackend;
+    id<MTL4ComputeCommandEncoder> encoder = [first computeCommandEncoder];
+    RedNaviMTLBuffer *buffer = [RedNaviMTLBuffer new];
+    buffer->dev = device;
+    buffer->len = 128;
+    RNMetal4ResidencySet *commandSet = [[RNMetal4ResidencySet alloc] initWithDevice:device label:nil capacity:1];
+    [commandSet addAllocation:(id)buffer];
+    assert(commandSet.allocatedSize == 0 && commandSet.allocationCount == 1);
+    [commandSet commit];
+    assert(commandSet.allocatedSize == 128 && [commandSet containsAllocation:(id)buffer]);
+    [first useResidencySet:commandSet];
+    RNMetal4ResidencySet *queueSet = [[RNMetal4ResidencySet alloc] initWithDevice:device label:nil capacity:1];
+    RedNaviMTLBuffer *queueBuffer = [RedNaviMTLBuffer new];
+    queueBuffer->dev = device;
+    queueBuffer->len = 64;
+    [queueSet addAllocation:(id)queueBuffer];
+    [queueSet commit];
+    [queue addResidencySet:queueSet];
+    assert(encoder.commandBuffer == first);
+    expect_metal4_rejection(^{ [first endCommandBuffer]; });
+    expect_metal4_rejection(^{ [encoder fillBuffer:(id)buffer range:NSMakeRange(NSUIntegerMax, 8) value:1]; });
+    assert(firstBackend->records.count == 0);
+    [encoder fillBuffer:(id)buffer range:NSMakeRange(4, 8) value:0xa5];
+    RNBlit *fill = firstBackend->records.firstObject;
+    assert(fill->db == buffer && fill->doff == 4 && fill->size == 8 && fill->value == 0xa5);
+    [encoder endEncoding];
+    assert(encoder.commandBuffer == nil);
+    expect_metal4_rejection(^{ [encoder fillBuffer:(id)buffer range:NSMakeRange(0, 8) value:1]; });
+    [first endCommandBuffer];
+    [second beginCommandBufferWithAllocator:allocator];
+    expect_metal4_rejection(^{
+        id<MTL4CommandBuffer> unfinished[] = {first, second};
+        [queue commit:unfinished count:2];
+    });
+    assert(first->recording && second->recording); // A rejected batch consumes nothing.
+
+    RNHostCommand *secondBackend = [[RNHostCommand alloc] initWithQueue:nil device:device executionQueue:nil handlers:nil];
+    dispatch_semaphore_t completed = dispatch_semaphore_create(0);
+    [secondBackend addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        assert(cb.status == MTLCommandBufferStatusCompleted && firstBackend.status == MTLCommandBufferStatusCompleted);
+        dispatch_semaphore_signal(completed);
+    }];
+    second->recording->commands = secondBackend;
+    [second endCommandBuffer];
+    expect_metal4_rejection(^{
+        id<MTL4CommandBuffer> duplicate[] = {first, first};
+        [queue commit:duplicate count:2];
+    });
+    [queue commit:batch count:2];
+    assert(!first->recording && !second->recording);
+    assert(secondBackend.status == MTLCommandBufferStatusNotEnqueued);
+    [queue removeResidencySet:queueSet];
+    [commandSet removeAllAllocations];
+    [commandSet commit];
+    assert(!commandSet.allocatedSize && !commandSet.allocationCount);
+    assert(firstBackend->metal4Allocations.count == 2 && [firstBackend->metal4Allocations containsObject:(id)buffer]);
+    assert(secondBackend->metal4Allocations.count == 1 && [secondBackend->metal4Allocations containsObject:(id)queueBuffer]);
+    expect_metal4_rejection(^{ [allocator reset]; });
+    dispatch_semaphore_signal(firstBackend->finish);
+    assert(!dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
+    puts("Metal 4 recording lifecycle and ordered submission: PASS");
+}
+
+static void test_metal4_compute_bindings(void) {
+    id<MTLDevice> device = (id)[NSObject new];
+    RNMetal4Allocator *allocator = [[RNMetal4Allocator alloc] initWithDevice:device label:nil];
+    RNMetal4CommandBuffer *commands = [[RNMetal4CommandBuffer alloc] initWithDevice:device];
+    RNMetal4ArgumentTable *table = [[RNMetal4ArgumentTable alloc] initWithDevice:device bufferCount:2 textureCount:1
+        samplerCount:1 maxAttributeStride:0 label:nil];
+    RedNaviMTLBuffer *input = [RedNaviMTLBuffer new], *output = [RedNaviMTLBuffer new];
+    input->dev = output->dev = device;
+    input->len = output->len = 512;
+    assert(rn_mtl4_publish_address(input, 0x1000) == 0x1000);
+    assert(rn_mtl4_publish_address(output, 0x4000) == 0x4000);
+    expect_metal4_rejection(^{ [table setAddress:0x1200 atIndex:0]; });
+    expect_metal4_rejection(^{ [table setAddress:0x1000 atIndex:2]; });
+    NSUInteger offset = 0;
+    assert(!rn_mtl4_resolve_address((id)[NSObject new], 0x1000, &offset));
+
+    RedNaviMTLComputePipelineState *pipeline = [RedNaviMTLComputePipelineState new];
+    pipeline->dev = device;
+    pipeline->nbind = 4;
+    pipeline->kind[0] = pipeline->kind[1] = RN_VK_BUFFER;
+    pipeline->metalIndex[1] = 1;
+    pipeline->kind[2] = RN_VK_SAMPLED_IMAGE;
+    pipeline->kind[3] = RN_VK_SAMPLER;
+    RedNaviMTLTexture *texture = [RedNaviMTLTexture new];
+    RedNaviMTLSamplerState *sampler = [RedNaviMTLSamplerState new];
+    texture->dev = sampler->dev = device;
+    MTLResourceID textureID = rn_mtl4_publish_resource(device, texture, &texture->publishedResourceID);
+    MTLResourceID samplerID = rn_mtl4_publish_resource(device, sampler, &sampler->publishedResourceID);
+    expect_metal4_rejection(^{ [table setTexture:samplerID atIndex:0]; });
+    [table setTexture:textureID atIndex:0];
+    [table setSamplerState:samplerID atIndex:0];
+    [commands beginCommandBufferWithAllocator:allocator];
+    id<MTL4ComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+    [encoder setComputePipelineState:(id)pipeline];
+    [encoder setArgumentTable:table];
+    const MTLSize one = MTLSizeMake(1, 1, 1);
+    expect_metal4_rejection(^{ [encoder dispatchThreads:one threadsPerThreadgroup:one]; });
+    [table setAddress:0x1100 atIndex:0];
+    [table setAddress:0x4000 atIndex:1];
+    [encoder dispatchThreads:one threadsPerThreadgroup:one];
+    [encoder barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+    [table setAddress:0x4100 atIndex:1];
+    [encoder dispatchThreadgroupsWithIndirectBuffer:0x1004 threadsPerThreadgroup:one];
+    [table setAddress:0 atIndex:0];
+    assert(encoder.stages == MTLStageDispatch);
+    [encoder endEncoding];
+    [commands endCommandBuffer];
+
+    NSArray *records = commands->recording->commands->records;
+    assert(records.count == 3);
+    RNDispatch *first = records[0], *second = records[2];
+    RNFenceOp *barrier = records[1];
+    assert(barrier->barrierOnly && !barrier->ticket);
+    assert(first->bufs[0] == input && first->offs[0] == 256);
+    assert(first->bufs[1] == output && first->offs[1] == 0);
+    assert(first->texs[0] == texture && first->samps[0] == sampler);
+    assert(second->bufs[1] == output && second->offs[1] == 256);
+    assert(second->indirect == input && second->offset == 4);
+    [input markCallerMemoryGone];
+    assert(!rn_mtl4_resolve_address(device, 0x1100, &offset));
+    assert(!rn_mtl4_publish_address(input, 0x1000));
+    RedNaviMTLBuffer *replacement = [RedNaviMTLBuffer new];
+    replacement->dev = device;
+    replacement->len = 512;
+    assert(rn_mtl4_publish_address(replacement, 0x1000) == 0x1000);
+    rn_mtl4_remove_address(input);
+    assert(rn_mtl4_resolve_address(device, 0x1100, &offset) == replacement && offset == 256);
+    puts("Metal 4 address ranges and dispatch binding snapshots: PASS");
+}
+
+static void test_metal4_required_threadgroup(void) {
+    id<MTLDevice> device = (id)[NSObject new];
+    RedNaviMTLComputePipelineState *pipeline = [RedNaviMTLComputePipelineState new];
+    pipeline->dev = device;
+    const MTLSize required = MTLSizeMake(4, 2, 1), wrong = MTLSizeMake(2, 4, 1);
+    const MTLSize one = MTLSizeMake(1, 1, 1);
+    assert([pipeline requiredThreadsPerThreadgroup].width == 0 && ![pipeline reflection]);
+    pipeline->requiredThreads_ = required;
+    assert([pipeline requiredThreadsPerThreadgroup].height == required.height);
+    assert(rn_threadgroup_fits(required, 8) && !rn_threadgroup_fits(required, 7));
+    assert(!rn_threadgroup_fits(MTLSizeMake(1, 0, 1), 1024));
+
+    RedNaviMTLFunction *function = [RedNaviMTLFunction new];
+    function->name = @"kernel";
+    NSData *plain = rn_compute_pso_cache_key(device, NULL, function, nil, 8, required, NO);
+    NSData *reflected = rn_compute_pso_cache_key(device, NULL, function, nil, 8, required, YES);
+    NSData *different = rn_compute_pso_cache_key(device, NULL, function, nil, 8, wrong, NO);
+    assert(![plain isEqual:reflected] && ![plain isEqual:different]);
+
+    RNMetal4Allocator *allocator = [[RNMetal4Allocator alloc] initWithDevice:device label:nil];
+    RNMetal4CommandBuffer *commands = [[RNMetal4CommandBuffer alloc] initWithDevice:device];
+    RedNaviMTLBuffer *indirect = [RedNaviMTLBuffer new];
+    indirect->dev = device;
+    indirect->len = sizeof(MTLDispatchThreadgroupsIndirectArguments);
+    assert(rn_mtl4_publish_address(indirect, 0x6000) == 0x6000);
+    [commands beginCommandBufferWithAllocator:allocator];
+    id<MTL4ComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+    [encoder setComputePipelineState:(id)pipeline];
+    expect_metal4_rejection(^{ [encoder dispatchThreads:one threadsPerThreadgroup:wrong]; });
+    expect_metal4_rejection(^{ [encoder dispatchThreadgroups:one threadsPerThreadgroup:wrong]; });
+    expect_metal4_rejection(^{ [encoder dispatchThreadgroupsWithIndirectBuffer:0x6000 threadsPerThreadgroup:wrong]; });
+    assert(encoder.stages == 0 && commands->recording->commands->records.count == 0);
+    [encoder dispatchThreads:MTLSizeMake(7, 2, 1) threadsPerThreadgroup:required];
+    [encoder dispatchThreadgroups:one threadsPerThreadgroup:required];
+    [encoder dispatchThreadgroupsWithIndirectBuffer:0x6000 threadsPerThreadgroup:required];
+    [encoder endEncoding];
+    [commands endCommandBuffer];
+    NSArray<RNDispatch *> *records = (id)commands->recording->commands->records;
+    assert(records.count == 3 && records[0]->threads.width == 7 && records[1]->threads.width == 4);
+    assert(records[2]->indirect == indirect && records[2]->tpt.height == required.height);
+    puts("Metal 4 required threadgroup shape and pipeline cache key: PASS");
+}
+
+static void test_metal4_texture_view_pool(void) {
+    id<MTLDevice> device = (id)[NSObject new], otherDevice = (id)[NSObject new];
+    RNMetal4ArgumentTable *table = [[RNMetal4ArgumentTable alloc] initWithDevice:device bufferCount:0 textureCount:3
+        samplerCount:0 maxAttributeStride:0 label:nil];
+    MTLResourceID base;
+    @autoreleasepool {
+        RNMetal4TextureViewPool *pool = [[RNMetal4TextureViewPool alloc] initWithDevice:device count:4 label:@"views"];
+        RNMetal4TextureViewPool *other = [[RNMetal4TextureViewPool alloc] initWithDevice:otherDevice count:4 label:nil];
+        assert(pool.resourceViewCount == 4 && [pool.label isEqualToString:@"views"]);
+        base = pool.baseResourceID;
+        const MTLResourceID second = {base._impl + 1}, third = {base._impl + 2};
+        assert(base._impl != other.baseResourceID._impl);
+        RedNaviMTLTexture *first = [RedNaviMTLTexture new], *replacement = [RedNaviMTLTexture new];
+        first->dev = replacement->dev = device;
+        expect_metal4_rejection(^{ [table setTexture:other.baseResourceID atIndex:0]; });
+        expect_metal4_rejection(^{ [pool setTextureView:(id)first atIndex:4]; });
+        expect_metal4_rejection(^{ [other setTextureView:(id)first atIndex:0]; });
+        [table setTexture:base atIndex:0];
+        [table setTexture:second atIndex:1];
+        [table setTexture:third atIndex:2];
+        RNMetal4BindingSnapshot empty = {0}, before = {0}, after = {0};
+        rn_mtl4_snapshot_bindings(table, &empty);
+        assert(!empty.textures[0]);
+        assert([pool setTextureView:(id)first atIndex:0]._impl == base._impl);
+        assert([pool setTextureView:(id)replacement atIndex:1]._impl == second._impl);
+        rn_mtl4_snapshot_bindings(table, &before);
+        assert(before.textures[0] == first && before.textures[1] == replacement);
+        assert([pool copyResourceViewsFromPool:pool sourceRange:NSMakeRange(0, 2) destinationIndex:1]._impl == second._impl);
+        assert([pool setTextureView:(id)replacement atIndex:0]._impl == base._impl);
+        rn_mtl4_snapshot_bindings(table, &after);
+        assert(before.textures[0] == first && before.textures[1] == replacement);
+        assert(after.textures[0] == replacement && after.textures[1] == first && after.textures[2] == replacement);
+        expect_metal4_rejection(^{ [pool copyResourceViewsFromPool:pool sourceRange:NSMakeRange(3, NSUIntegerMax) destinationIndex:0]; });
+        [pool copyResourceViewsFromPool:pool sourceRange:NSMakeRange(3, 1) destinationIndex:2];
+        RNMetal4BindingSnapshot cleared = {0};
+        rn_mtl4_snapshot_bindings(table, &cleared);
+        assert(!cleared.textures[2]);
+    }
+    RNMetal4BindingSnapshot retired = {0};
+    rn_mtl4_snapshot_bindings(table, &retired);
+    assert(!retired.textures[0] && !retired.textures[1]);
+    expect_metal4_rejection(^{ [table setTexture:base atIndex:0]; });
+    puts("Metal 4 texture pool slot updates, overlapping copies and snapshots: PASS");
+}
+
+static void test_metal4_texture_blits(void) {
+    id<MTLDevice> device = (id)[NSObject new];
+    RNMetal4Allocator *allocator = [[RNMetal4Allocator alloc] initWithDevice:device label:nil];
+    RNMetal4CommandBuffer *commands = [[RNMetal4CommandBuffer alloc] initWithDevice:device];
+    RedNaviMTLBuffer *buffer = [RedNaviMTLBuffer new];
+    buffer->dev = device;
+    buffer->len = 4096;
+    RedNaviMTLTexture *source = [RedNaviMTLTexture new], *destination = [RedNaviMTLTexture new];
+    for (RedNaviMTLTexture *texture in @[source, destination]) {
+        texture->dev = device;
+        texture->ttype = MTLTextureType2D;
+        texture->pf = MTLPixelFormatRGBA8Unorm;
+        texture->w = texture->h = 8;
+        texture->d = texture->alen = texture->samples = 1;
+        texture->levels = 2;
+    }
+    [commands beginCommandBufferWithAllocator:allocator];
+    id<MTL4ComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+    expect_metal4_rejection(^{ [encoder copyFromTexture:(id)source toTexture:(id)[NSObject new]]; });
+    assert(!encoder.stages);
+
+    const MTLOrigin origin = MTLOriginMake(0, 0, 0);
+    [encoder copyFromBuffer:(id)buffer sourceOffset:16 sourceBytesPerRow:256 sourceBytesPerImage:2048
+                 sourceSize:MTLSizeMake(8, 8, 1) toTexture:(id)source destinationSlice:0 destinationLevel:0 destinationOrigin:origin];
+    [encoder generateMipmapsForTexture:(id)source];
+    [encoder copyFromTexture:(id)source toTexture:(id)destination];
+    [encoder copyFromTexture:(id)destination sourceSlice:0 sourceLevel:1 sourceOrigin:origin sourceSize:MTLSizeMake(4, 4, 1)
+                     toBuffer:(id)buffer destinationOffset:32 destinationBytesPerRow:256 destinationBytesPerImage:1024];
+    [encoder endEncoding];
+    [commands endCommandBuffer];
+    assert(encoder.stages == MTLStageBlit);
+    NSArray<RNBlit *> *records = commands->recording->commands->records;
+    assert(records.count == 5);
+    assert(records[0]->kind == 0 && records[0]->sb == buffer && records[0]->soff == 16 && records[0]->sbpr == 256);
+    assert(records[1]->kind == 5 && records[1]->dt == source);
+    assert(records[2]->kind == 2 && records[2]->sourceLevel == 0 && records[2]->destLevel == 0);
+    assert(records[3]->kind == 2 && records[3]->sourceLevel == 1 && records[3]->sz.width == 4);
+    assert(records[4]->kind == 1 && records[4]->st == destination && records[4]->doff == 32 && records[4]->dbpi == 1024);
+    puts("Metal 4 texture transfers and mip records: PASS");
+}
+
+static void test_metal4_indirect_draws(void) {
+    id<MTLDevice> device = (id)[NSObject new];
+    RNMetal4Allocator *allocator = [[RNMetal4Allocator alloc] initWithDevice:device label:nil];
+    RNMetal4CommandBuffer *commands = [[RNMetal4CommandBuffer alloc] initWithDevice:device];
+    RedNaviMTLBuffer *args = [RedNaviMTLBuffer new], *indices = [RedNaviMTLBuffer new];
+    args->dev = indices->dev = device;
+    args->len = indices->len = 64;
+    rn_mtl4_publish_address(args, 0x2000);
+    rn_mtl4_publish_address(indices, 0x3000);
+    [commands beginCommandBufferWithAllocator:allocator];
+    RNRenderPass *pass = [RNRenderPass new];
+    id<MTLRenderCommandEncoder> backing = (id)[[RedNaviMTLRenderCommandEncoder alloc]
+        initWithCommandBuffer:commands->recording->commands pass:pass];
+    id<MTL4RenderCommandEncoder> encoder = [[RNMetal4RenderEncoder alloc] initWithCommandBuffer:commands
+        backing:backing depthFormat:MTLPixelFormatInvalid stencilFormat:MTLPixelFormatInvalid];
+    commands->encoderOpen = YES;
+    RedNaviMTLRenderPipelineState *pipeline = [RedNaviMTLRenderPipelineState new];
+    pipeline->dev = device;
+    [encoder setRenderPipelineState:(id)pipeline];
+
+    expect_metal4_rejection(^{ [encoder drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:0x2038]; });
+    expect_metal4_rejection(^{ [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:MTLIndexTypeUInt16
+        indexBuffer:0x3001 indexBufferLength:20 indirectBuffer:0x2010]; });
+    assert(!pass->drawCount);
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:0x2004];
+    [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:MTLIndexTypeUInt16
+                       indexBuffer:0x3008 indexBufferLength:12 indirectBuffer:0x2010];
+    assert(pass->drawCount == 2);
+    const RNDraw *draws = pass->draws;
+    assert(draws[0].indirect == args && draws[0].indirectOffset == 4 && !draws[0].indexBuf && draws[0].requiresIndirectFirstInstance);
+    assert(draws[1].indirect == args && draws[1].indirectOffset == 16 && draws[1].indexBuf == indices &&
+           draws[1].indexOffset == 8 && draws[1].indexLength == 12 && draws[1].requiresIndirectFirstInstance);
+    [encoder endEncoding];
+    [commands endCommandBuffer];
+    puts("Metal 4 indirect draw offsets and bounded index records: PASS");
+}
+
+// The host test can construct this descriptor on macOS 15.
+@interface RNHostMetal4PassDescriptor : NSObject
+@property (nonatomic, readonly) MTLRenderPassDescriptor *pass;
+@property (nonatomic) MTLVisibilityResultType visibilityResultType;
+@property (nonatomic) BOOL supportColorAttachmentMapping;
+@end
+
+@implementation RNHostMetal4PassDescriptor
+- (instancetype)init {
+    if ((self = [super init])) _pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    return self;
+}
+- (id)forwardingTargetForSelector:(SEL)selector { return [_pass respondsToSelector:selector] ? _pass : nil; }
+@end
+
+@interface RNHostColorAttachmentMap : NSObject
+@property (nonatomic) NSUInteger firstDestination;
+- (NSUInteger)getPhysicalIndexForLogicalIndex:(NSUInteger)index;
+@end
+@implementation RNHostColorAttachmentMap
+- (NSUInteger)getPhysicalIndexForLogicalIndex:(NSUInteger)index { return index ? index : self.firstDestination; }
+@end
+
+static void test_metal4_color_attachment_mapping(void) {
+    id<MTLDevice> device = (id)[NSObject new];
+    RNMetal4Allocator *allocator = [[RNMetal4Allocator alloc] initWithDevice:device label:nil];
+    RNMetal4CommandBuffer *commands = [[RNMetal4CommandBuffer alloc] initWithDevice:device];
+    RNHostMetal4PassDescriptor *descriptor = [RNHostMetal4PassDescriptor new];
+    descriptor.pass.renderTargetWidth = descriptor.pass.renderTargetHeight = 16;
+    RNHostColorAttachmentMap *map = [RNHostColorAttachmentMap new];
+    map.firstDestination = 2;
+    [commands beginCommandBufferWithAllocator:allocator];
+    id<MTL4RenderCommandEncoder> omitted = [commands renderCommandEncoderWithDescriptor:(id)descriptor];
+    assert(omitted);
+    expect_metal4_rejection(^{ [omitted setColorAttachmentMap:(id)map]; });
+    [omitted endEncoding];
+
+    descriptor.supportColorAttachmentMapping = YES;
+    id<MTL4RenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:(id)descriptor];
+    assert(encoder);
+    RedNaviMTLRenderPipelineState *base = [RedNaviMTLRenderPipelineState new];
+    base->dev = device;
+    RNMetal4RenderPipeline *inherited = [[RNMetal4RenderPipeline alloc]
+        initWithTemplate:[MTLRenderPipelineDescriptor new] state:(id)base reflection:nil inheritsColorMapping:YES];
+    [encoder setRenderPipelineState:inherited];
+    [encoder setColorAttachmentMap:(id)map];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+
+    map.firstDestination = 8;
+    expect_metal4_rejection(^{ [encoder setColorAttachmentMap:(id)map]; });
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    map.firstDestination = 1;
+    [encoder setColorAttachmentMap:(id)map];
+    [encoder setRenderPipelineState:(id)base];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [encoder setRenderPipelineState:inherited];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [encoder setColorAttachmentMap:nil];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [encoder endEncoding];
+    [commands endCommandBuffer];
+
+    NSArray *records = commands->recording->commands->records;
+    assert(records.count == 2);
+    RNRenderPass *pass = records[1];
+    assert(pass->supportsColorAttachmentMapping && pass->drawCount == 5);
+    const uint32_t identity = RN_DRAW_MAPPED_COLORS | RN_VK_COLOR_MAP_IDENTITY;
+    assert(pass->draws[0].colorAttachmentMapping == (identity | 2));
+    assert(pass->draws[1].colorAttachmentMapping == (identity | 2));
+    assert(!pass->draws[2].colorAttachmentMapping);
+    assert(pass->draws[3].colorAttachmentMapping == (identity | 1));
+    assert(pass->draws[4].colorAttachmentMapping == identity);
+
+    RNRenderPass *legacyPass = [RNRenderPass new];
+    RedNaviMTLCommandBuffer *legacyCommands = [[RedNaviMTLCommandBuffer alloc]
+        initWithQueue:nil device:device executionQueue:nil handlers:nil];
+    RedNaviMTLRenderCommandEncoder *legacy = [[RedNaviMTLRenderCommandEncoder alloc]
+        initWithCommandBuffer:legacyCommands pass:legacyPass];
+    [legacy setRenderPipelineState:inherited];
+    [legacy setColorAttachmentMap:(id)map];
+    [legacy drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:1 baseInstance:0];
+    assert(legacyPass->drawCount == 1 && legacyPass->draws[0].colorAttachmentMapping == (identity | 1));
+    puts("Metal 4 color attachment mapping and draw snapshots: PASS");
+}
+
+static void test_metal4_vertex_strides_and_visibility(void) {
+    id<MTLDevice> device = (id)[NSObject new];
+    RNMetal4Allocator *allocator = [[RNMetal4Allocator alloc] initWithDevice:device label:nil];
+    RNMetal4CommandBuffer *commands = [[RNMetal4CommandBuffer alloc] initWithDevice:device];
+    RedNaviMTLBuffer *vertices = [RedNaviMTLBuffer new], *results = [RedNaviMTLBuffer new];
+    vertices->dev = results->dev = device;
+    vertices->len = 128;
+    results->len = 32;
+    rn_mtl4_publish_address(vertices, 0x3000);
+    RNMetal4ArgumentTable *table = [[RNMetal4ArgumentTable alloc] initWithDevice:device bufferCount:3 textureCount:0
+        samplerCount:0 maxAttributeStride:64 label:nil];
+    RNMetal4ArgumentTable *fixed = [[RNMetal4ArgumentTable alloc] initWithDevice:device bufferCount:3 textureCount:0
+        samplerCount:0 maxAttributeStride:0 label:nil];
+    expect_metal4_rejection(^{ [fixed setAddress:0x3000 attributeStride:16 atIndex:1]; });
+    expect_metal4_rejection(^{ [table setAddress:0x3000 attributeStride:65 atIndex:1]; });
+    expect_metal4_rejection(^{ [table setAddress:0x3000 attributeStride:16 atIndex:3]; });
+
+    [commands beginCommandBufferWithAllocator:allocator];
+    RNHostMetal4PassDescriptor *descriptor = [RNHostMetal4PassDescriptor new];
+    descriptor.pass.renderTargetWidth = descriptor.pass.renderTargetHeight = 16;
+    descriptor.pass.visibilityResultBuffer = (id)results;
+    descriptor.visibilityResultType = (MTLVisibilityResultType)2;
+    assert(![commands renderCommandEncoderWithDescriptor:(id)descriptor]);
+    descriptor.visibilityResultType = MTLVisibilityResultTypeReset;
+    results->dev = (id)[NSObject new];
+    assert(![commands renderCommandEncoderWithDescriptor:(id)descriptor]);
+    results->dev = device;
+    id<MTL4RenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:(id)descriptor];
+    assert(encoder);
+    expect_metal4_rejection(^{ [encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:4]; });
+    expect_metal4_rejection(^{ [encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:32]; });
+    expect_metal4_rejection(^{ [encoder setVisibilityResultMode:(MTLVisibilityResultMode)3 offset:0]; });
+    RedNaviMTLRenderPipelineState *pipeline = [RedNaviMTLRenderPipelineState new];
+    pipeline->dev = device;
+    pipeline->nvlayout = 2;
+    pipeline->vlayout[0] = (rn_vk_vlayout){.binding = 1};
+    pipeline->vlayout[1] = (rn_vk_vlayout){.binding = 2, .stride = 8};
+    pipeline->dynamicVstride = YES;
+    pipeline->dynamicVstrideMask = 1u << 1;
+    pipeline->minDynamicVstride[1] = 12;
+    [encoder setRenderPipelineState:(id)pipeline];
+    [encoder setArgumentTable:table atStages:MTLRenderStageVertex | MTLRenderStageFragment];
+    [table setAddress:0x3000 attributeStride:48 atIndex:2];
+    [table setAddress:0x3004 atIndex:1];
+    expect_metal4_rejection(^{ [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; });
+    [table setAddress:0x3004 attributeStride:8 atIndex:1];
+    expect_metal4_rejection(^{ [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; });
+    [table setAddress:0x3004 attributeStride:16 atIndex:1];
+    [encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:24];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [table setAddress:0x3008 attributeStride:0 atIndex:1];
+    [encoder setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:0];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [table setAddress:0x300c atIndex:1];
+    expect_metal4_rejection(^{ [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; });
+    [table setAddress:0x300c attributeStride:32 atIndex:1];
+    [encoder setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [encoder endEncoding];
+    descriptor.visibilityResultType = MTLVisibilityResultTypeAccumulate;
+    id<MTL4RenderCommandEncoder> next = [commands renderCommandEncoderWithDescriptor:(id)descriptor];
+    assert(next);
+    [next setVisibilityResultMode:MTLVisibilityResultModeCounting offset:24];
+    [next setRenderPipelineState:(id)pipeline];
+    [next setArgumentTable:table atStages:MTLRenderStageVertex];
+    [next drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [next endEncoding];
+    [commands endCommandBuffer];
+
+    NSArray *records = commands->recording->commands->records;
+    assert(records.count == 2 && [records[0] isKindOfClass:[RNRenderPass class]] && [records[1] isKindOfClass:[RNRenderPass class]]);
+    RNRenderPass *pass = records[0];
+    RNRenderPass *accumulate = records[1];
+    assert(pass->visibilityBuffer == results && pass->visibilityPolicy == RN_VK_VISIBILITY_RESET && pass->drawCount == 3);
+    assert(accumulate->visibilityBuffer == results && accumulate->visibilityPolicy == RN_VK_VISIBILITY_ACCUMULATE &&
+           accumulate->drawCount == 1 && accumulate->draws[0].visibilityMode == 2 && accumulate->draws[0].visibilityOffset == 24);
+    RNDraw *draws = pass->draws;
+    assert(draws[0].vstrideMask == (1u << 1) && draws[0].vstrides[1] == 16 && draws[0].offs[0][1] == 4);
+    assert(draws[1].vstrideMask == (1u << 1) && draws[1].vstrides[1] == 0 && draws[1].offs[0][1] == 8);
+    assert(draws[2].vstrideMask == (1u << 1) && draws[2].vstrides[1] == 32 && draws[2].offs[0][1] == 12);
+    assert(draws[0].visibilityMode == 2 && draws[0].visibilityOffset == 24);
+    assert(draws[1].visibilityMode == 1 && draws[1].visibilityOffset == 0);
+    assert(draws[2].visibilityMode == 0);
+    puts("Metal 4 dynamic vertex strides and visibility records: PASS");
+}
+
+static void test_metal4_timestamp_heap(void) {
+    id<MTLDevice> device = (id)[NSObject new];
+    RNMetal4Allocator *allocator = [[RNMetal4Allocator alloc] initWithDevice:device label:nil];
+    RNMetal4CommandBuffer *commands = [[RNMetal4CommandBuffer alloc] initWithDevice:device];
+    RedNaviMTLCounterSampleBuffer *samples = [RedNaviMTLCounterSampleBuffer new];
+    samples->dev = device;
+    samples->sampleCount_ = 3;
+    MTL4TimestampHeapEntry entries[] = {{11}, {22}, {33}};
+    RedNaviMTLBuffer *storage = [RedNaviMTLBuffer new], *destination = [RedNaviMTLBuffer new];
+    storage->dev = destination->dev = device;
+    storage->len = sizeof(entries);
+    storage->userPtr = entries;
+    destination->len = 64;
+    rn_mtl4_publish_address(destination, 0x5000);
+    id<MTL4CounterHeap> heap = [[RNMetal4CounterHeap alloc] initWithSamples:samples storage:storage];
+    assert(heap.type == MTL4CounterHeapTypeTimestamp && heap.count == 3);
+    NSData *before = [heap resolveCounterRange:NSMakeRange(1, 2)];
+    assert(before.length == 16 && !memcmp(before.bytes, &entries[1], before.length));
+    [heap invalidateCounterRange:NSMakeRange(1, 1)];
+    NSData *after = [heap resolveCounterRange:NSMakeRange(0, 3)];
+    assert(after.length == 24 && !memcmp(after.bytes, entries, after.length));
+    assert(entries[0].timestamp == 11 && entries[1].timestamp == 0 && entries[2].timestamp == 33);
+    assert(((const MTL4TimestampHeapEntry *)before.bytes)[0].timestamp == 22);
+    assert(![heap resolveCounterRange:NSMakeRange(2, NSUIntegerMax)]);
+    expect_metal4_rejection(^{ [heap invalidateCounterRange:NSMakeRange(2, 2)]; });
+
+    [commands beginCommandBufferWithAllocator:allocator];
+    expect_metal4_rejection(^{ [commands writeTimestampIntoHeap:heap atIndex:3]; });
+    [commands writeTimestampIntoHeap:heap atIndex:0];
+    id<MTL4ComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+    expect_metal4_rejection(^{ [commands writeTimestampIntoHeap:heap atIndex:2]; });
+    [encoder writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:heap atIndex:2];
+    id<MTLFence> waitFence = [[RedNaviMTLFence alloc] initWithDevice:device];
+    id<MTLFence> updateFence = [[RedNaviMTLFence alloc] initWithDevice:device];
+    [encoder updateFence:waitFence afterEncoderStages:MTLStageDispatch];
+    [encoder endEncoding];
+    expect_metal4_rejection(^{ [commands resolveCounterHeap:heap withRange:NSMakeRange(1, 2)
+        intoBuffer:MTL4BufferRangeMake(0x5008, 8) waitFence:nil updateFence:nil]; });
+    expect_metal4_rejection(^{ [commands resolveCounterHeap:heap withRange:NSMakeRange(1, 2)
+        intoBuffer:MTL4BufferRangeMake(0x5004, 16) waitFence:nil updateFence:nil]; });
+    [commands resolveCounterHeap:heap withRange:NSMakeRange(1, 2) intoBuffer:MTL4BufferRangeMake(0x5008, 16)
+        waitFence:waitFence updateFence:updateFence];
+    RNHostMetal4PassDescriptor *descriptor = [RNHostMetal4PassDescriptor new];
+    descriptor.pass.renderTargetWidth = descriptor.pass.renderTargetHeight = 16;
+    id<MTL4RenderCommandEncoder> render = [commands renderCommandEncoderWithDescriptor:(id)descriptor];
+    assert(render);
+    expect_metal4_rejection(^{ [render writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+        afterStage:MTLRenderStageTile intoHeap:heap atIndex:0]; });
+    expect_metal4_rejection(^{ [render writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+        afterStage:MTLRenderStageVertex intoHeap:heap atIndex:3]; });
+    [render writeTimestampWithGranularity:MTL4TimestampGranularityPrecise afterStage:MTLRenderStageVertex
+                                intoHeap:heap atIndex:1];
+    RedNaviMTLRenderPipelineState *pipeline = [RedNaviMTLRenderPipelineState new];
+    pipeline->dev = device;
+    [render setRenderPipelineState:(id)pipeline];
+    [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [render writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed afterStage:MTLRenderStageVertex
+                                intoHeap:heap atIndex:0];
+    [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [render writeTimestampWithGranularity:MTL4TimestampGranularityPrecise afterStage:MTLRenderStageVertex | MTLRenderStageFragment
+                                intoHeap:heap atIndex:1];
+    [render endEncoding];
+    [commands endCommandBuffer];
+
+    NSArray *records = commands->recording->commands->records;
+    assert(records.count == 9);
+    for (NSUInteger i = 0; i < 4; i += 2) {
+        RNCounterOp *write = records[i], *save = records[i + 1];
+        assert(write->csb == samples && write->kind == 0 && write->bottomOfPipe && write->index == i);
+        assert(save->csb == samples && save->kind == 1 && save->index == i && save->count == 1 &&
+               save->dst == storage && save->dstOffset == i * sizeof(MTL4TimestampHeapEntry));
+    }
+    RNFenceOp *signal = records[4], *wait = records[5], *done = records[7];
+    RNBlit *copy = records[6];
+    assert(signal->ticket && !signal->wait && wait->wait && wait->ticket == signal->ticket);
+    assert(copy->kind == 3 && copy->sb == storage && copy->soff == 8 && copy->db == destination &&
+           copy->doff == 8 && copy->size == 16);
+    assert(!done->wait && done->ticket && done->ticket != signal->ticket);
+    RNRenderPass *renderPass = records[8];
+    assert(renderPass->drawCount == 2 && renderPass->timestamps.count == 3);
+    for (uint32_t i = 0; i < 3; i++) {
+        RNRenderTimestamp *ts = renderPass->timestamps[i];
+        assert(ts->buffer == storage && ts->offset == (i == 1 ? 0 : 8) && ts->afterDraws == i);
+        assert(ts->stage == (i == 2 ? RN_VK_TIMESTAMP_FRAGMENT : RN_VK_TIMESTAMP_VERTEX));
+    }
+    puts("Metal 4 timestamp heap snapshots, invalidation and fenced GPU resolves: PASS");
+}
+#endif
+
 static void test_callbacks(void) {
     dispatch_queue_t worker = dispatch_queue_create("test.execute", DISPATCH_QUEUE_SERIAL);
     dispatch_queue_t handlers = dispatch_queue_create("test.handlers", DISPATCH_QUEUE_SERIAL);
@@ -1106,7 +1749,7 @@ static void test_pso_cache_keys_and_lru(void) {
     rn_render_pso_cache_store(deadKey, dead);
     assert(rn_render_pso_cache_lookup(deadKey, NO) == nil);
 
-    NSData *ck1 = rn_compute_pso_cache_key(nil, (rn_vk *)(uintptr_t)0x1234, fs, @"CompPass", 256);
+    NSData *ck1 = rn_compute_pso_cache_key(nil, (rn_vk *)(uintptr_t)0x1234, fs, @"CompPass", 256, (MTLSize){0}, NO);
     RedNaviMTLComputePipelineState *cpEmpty = [RedNaviMTLComputePipelineState new];
     rn_compute_pso_cache_store(ck1, cpEmpty);
     assert(rn_compute_pso_cache_lookup(ck1, NO) == nil);
@@ -4044,6 +4687,18 @@ int main(int argc, char **argv, char **envp) {
         assert(rn_async_frames_enabled());
         test_callbacks();
         test_submitted();
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+        test_metal4_recording();
+        test_metal4_compute_bindings();
+        test_metal4_required_threadgroup();
+        test_metal4_texture_view_pool();
+        test_metal4_pass_pipeline_formats();
+        test_metal4_color_attachment_mapping();
+        test_metal4_texture_blits();
+        test_metal4_indirect_draws();
+        test_metal4_vertex_strides_and_visibility();
+        test_metal4_timestamp_heap();
+#endif
         test_reservation();
         test_texture_idle_and_surface_reads();
         test_event_boundaries();

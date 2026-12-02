@@ -11,6 +11,32 @@ Everything below is read directly from the current implementation and ranked fro
 
 2026-11-28 host checks (no RX 7600 execution): `make test-metal-descriptor-array`, `make test-metal-pipeline` and `make test-metal-command-lifecycle` cover fixed texel-buffer descriptor writes, vertex stride overrides, parallel encoding and drawable scheduling. The library tests look up function 8,193 and preserve a named constant after index 128. These checks do not validate rendered pixels.
 
+## Experimental Metal 4 on Navi 33
+
+On macOS 26, `RN_MTL_EXPERIMENTAL_METAL4=1` lets admitted processes use Metal 4 on the RX 7600 RADV device (`1002:7480`). Queues submit asynchronously, retire command buffers in order, and signal or wait on RedNavi events. The supported completion path is a shared event.
+
+- The Metal 4 compiler builds source libraries and ordinary compute and render pipelines through the existing AIR translator. The APIs support synchronous and asynchronous compilation and library function specialization. `MTL4ShaderReflectionBindingInfo` exposes translated bindings on compute and render pipeline states. Buffer type reflection remains open.
+- Argument tables snapshot fixed buffer, texture and sampler bindings per dispatch or draw. Standalone buffers and buffers from automatic and placement heaps use Vulkan buffer device addresses when RADV enables them. No-copy buffers retain GPU addresses through direct host import or the existing staged fallback. Tables with `supportAttributeStrides` enabled supply per-draw strides for vertex layouts declared dynamic.
+- Texture view pools expose consecutive slot IDs for existing textures, subresource views and buffer-backed texture-buffer views. Slot updates and copies affect subsequent draws and dispatches. Argument tables resolve texture and sampler IDs to fixed descriptors during encoding. Shader-visible bindless handles and buffer-backed 2D pooled views remain open.
+- The compute encoder supports buffer fill and copy, buffer-to-texture and texture-to-buffer blits, texture region and subresource copies, mipmap generation, direct dispatch and indirect threadgroup dispatch. Pipelines can require a threadgroup shape. All compute dispatch forms check the supplied width, height and depth against that shape.
+- The render encoder supports direct and indirect draws with color, depth and stencil attachments. It selects a compatible Vulkan pipeline for the attachment formats declared by each pass. Indirect draws require Vulkan `drawIndirectFirstInstance`. Indexed indirect draws additionally require `VK_KHR_maintenance5` and `robustBufferAccess2` so they can bind the given byte range. Full Metal parity for out-of-range vertex IDs remains open.
+- Pipelines that inherit a color attachment map route fragment outputs and their write and blend state to physical attachments per draw. Load, store, resolve and framebuffer-fetch inputs use the render pass's physical slots. Mapped attachments must have matching formats. Alpha-to-coverage and dual-source output from logical slot zero require it to stay at physical slot zero on Vulkan.
+- Render passes support boolean and counting visibility queries in reset and accumulate modes. Counting requires Vulkan `occlusionQueryPrecise`. Queries that share a result offset are combined on the GPU, including across Vulkan render pass splits. Accumulate mode combines those results with the previous contents of each written slot.
+- Timestamp counter heaps support writes from the command buffer and compute encoder, vertex and fragment markers in render passes, CPU snapshots and invalidation, and fenced GPU resolves into buffer ranges. Entries contain Vulkan timestamp ticks and `queryTimestampFrequency` reports their frequency.
+- Fences and stage barriers order work in the supported compute, blit, vertex and fragment stages. Queue and command-buffer residency sets snapshot committed buffers, textures and heaps at submission and retain them through retirement.
+
+The plug-in keeps `supportsFamily:MTLGPUFamilyMetal4` false. Outstanding Apple7 baseline work includes shader-visible resources, pipeline dataset serialization, mesh shading, ray tracing, tensors and machine learning encoding. Drawable scheduling and commit feedback also remain open. Placement sparse resources have a separate runtime capability query. The full family claim requires coverage of the required limits and texture format capabilities. [Apple Metal Feature Set Tables](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf)
+
+Build with Xcode 26 and use the paired Navi 33 RADV ICD and AIR translator. The offscreen harness checks a cross-queue copy, translated compute, a texture upload/copy/mip chain with padded readback, direct and GPU-parameterized draws, and per-pixel depth and stencil results. These cases need a macOS 26 run on the RX 7600.
+
+```sh
+make RN_MTL_OFFSCREEN_TEST=1 build/Release/Offscreen/RedNaviMTLDriver.bundle build/Release/mtl_init_harness
+for mode in TRANSFER TEXTURE_BLIT COMPUTE RENDER INDIRECT_DRAW DEPTH_STENCIL; do
+  env RN_METAL_COMPUTE=1 RN_MTL_EXPERIMENTAL_METAL4=1 "RN_METAL4_${mode}_TEST=1" \
+    build/Release/mtl_init_harness "$PWD/build/Release/Offscreen/RedNaviMTLDriver.bundle" || break
+done
+```
+
 ---
 
 ## Tier 1 — Critical (Hard blockers, crashes, or silent misrendering)

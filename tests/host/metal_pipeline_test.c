@@ -1236,6 +1236,98 @@ static void writeback_img_to_buf(VkCommandBuffer cb, VkImage img, VkImageLayout 
     slabMock.copies++;
 }
 
+static VkDeviceAddress addressable_host_result;
+static VkExternalMemoryFeatureFlags addressable_host_features;
+
+static void addressable_host_properties(VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *properties) {
+    (void)pd;
+    VkPhysicalDeviceExternalMemoryHostPropertiesEXT *host = properties->pNext;
+    assert(host->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT);
+    host->minImportedHostPointerAlignment = 8192;
+}
+
+static void addressable_external_buffer_properties(VkPhysicalDevice pd, const VkPhysicalDeviceExternalBufferInfo *query,
+    VkExternalBufferProperties *properties) {
+    (void)pd;
+    assert(query->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT);
+    assert(query->usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    properties->externalMemoryProperties.externalMemoryFeatures = addressable_host_features;
+}
+
+static VkResult addressable_create_buffer(VkDevice dev, const VkBufferCreateInfo *info, const VkAllocationCallbacks *alloc, VkBuffer *buffer) {
+    const VkExternalMemoryBufferCreateInfo *external = info->pNext;
+    assert(external->handleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT);
+    assert(info->usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    assert(info->usage & VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT);
+    return slab_create_buf(dev, info, alloc, buffer);
+}
+
+static VkResult addressable_allocate_memory(VkDevice dev, const VkMemoryAllocateInfo *info,
+    const VkAllocationCallbacks *alloc, VkDeviceMemory *memory) {
+    const VkMemoryAllocateFlagsInfo *flags = info->pNext;
+    assert(flags->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO && (flags->flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT));
+    const VkImportMemoryHostPointerInfoEXT *import = flags->pNext;
+    assert(import->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
+    assert(import->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT && import->pHostPointer == (void *)0x200000);
+    return slab_alloc_mem(dev, info, alloc, memory);
+}
+
+static VkDeviceAddress addressable_get_buffer_address(VkDevice dev, const VkBufferDeviceAddressInfo *info) {
+    (void)dev;
+    assert(info->buffer);
+    return addressable_host_result;
+}
+
+static void test_fragment_color_location_remap(void) {
+    // Select the output variable and the output block member, while leaving an
+    // input with the same location and its descriptor decorations unchanged.
+    uint32_t words[] = {
+        0x07230203u, 0x00010000u, 0, 9, 0,
+        (4u << 16) | 71, 6, 30, 0,
+        (4u << 16) | 71, 7, 30, 0,
+        (5u << 16) | 72, 2, 0, 30, 1,
+        (4u << 16) | 71, 6, 33, 0,
+        (4u << 16) | 32, 3, 1, 1,
+        (4u << 16) | 32, 4, 3, 1,
+        (4u << 16) | 32, 5, 3, 2,
+        (4u << 16) | 59, 3, 6, 1,
+        (4u << 16) | 59, 4, 7, 3,
+        (4u << 16) | 59, 5, 8, 3,
+    };
+    const unsigned physical[8] = {2, 4, 0, 3, 1, 5, 6, 7};
+    const size_t count = sizeof(words) / sizeof(*words);
+    assert(remap_fragment_locations(words, count, physical));
+    assert(words[8] == 0 && words[12] == 2 && words[17] == 4 && words[21] == 0);
+    assert(!remap_fragment_locations(words, count - 1, physical));
+}
+
+static void test_addressable_host_import(void) {
+    rn_vk vk;
+    init_slab_mock_vk(&vk);
+    slabMock.reqSize = slabMock.reqAlign = 8192;
+    vk.bufferDeviceAddress = 1;
+    vk.GetBufferDeviceAddress = addressable_get_buffer_address;
+    vk.GetPhysicalDeviceProperties2 = addressable_host_properties;
+    vk.GetPhysicalDeviceExternalBufferProperties = addressable_external_buffer_properties;
+    vk.GetMemoryHostPointerPropertiesEXT = mock_host_ptr_props;
+    vk.CreateBuffer = addressable_create_buffer;
+    vk.AllocateMemory = addressable_allocate_memory;
+    void *memory = (void *)0x200000;
+    addressable_host_features = VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT | VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+    assert(!rn_vk_import_host_buffer_rw_addressable(&vk, memory, 8192));
+    addressable_host_features = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+    assert(!rn_vk_import_host_buffer_rw_addressable(&vk, (void *)0x201000, 8192));
+    assert(!slabMock.bufs && !slabMock.mems);
+    addressable_host_result = 0;
+    assert(!rn_vk_import_host_buffer_rw_addressable(&vk, memory, 8192) && slabMock.freedMems == 1);
+    addressable_host_result = 0x300000;
+    rn_vk_buffer *buffer = rn_vk_import_host_buffer_rw_addressable(&vk, memory, 8192);
+    assert(buffer && rn_vk_buffer_address(buffer) == addressable_host_result);
+    assert(rn_vk_buffer_contents(buffer) == memory && rn_vk_buffer_length(buffer) == 8192 && buffer->externalHost);
+    rn_vk_buffer_destroy(&vk, buffer);
+    assert(slabMock.freedMems == 2);
+}
+
 static void test_host_writeback(void) {
     rn_vk vk;
     init_slab_mock_vk(&vk);
@@ -1810,6 +1902,10 @@ static void test_compute_limits(void) {
     r.local[0] = 1; r.local[1] = 1; r.local[2] = 65;
     assert(dispatch_regions_locked(&vk, &c, NULL, NULL, &r, 1) == 5);
     rn_vk_compute flatC = {.spec = 1, .flat_spec_id = 0};
+    assert(rn_vk_compute_local_size_fits(&vk, &c, okShape));
+    assert(!rn_vk_compute_local_size_fits(&vk, &c, deep));
+    assert(rn_vk_compute_local_size_fits(&vk, &flatC, deep));
+    assert(!rn_vk_compute_local_size_fits(&vk, &flatC, wrapAxes));
     memcpy(r.local, wrapAxes, 12); r.groups[0] = 1;
     assert(dispatch_regions_locked(&vk, &flatC, NULL, NULL, &r, 1) == 5);
     // a dynamic dispatch checks the whole threadgroup shape and the group counts near UINT32_MAX without executing anything
@@ -2863,6 +2959,55 @@ static VkResult arena_map_mem(VkDevice d, VkDeviceMemory m, VkDeviceSize o, VkDe
     return VK_SUCCESS;
 }
 
+static VkDeviceAddress address_result;
+static VkResult address_create_buf(VkDevice device, const VkBufferCreateInfo *info, const VkAllocationCallbacks *callbacks, VkBuffer *buffer) {
+    assert(info->usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    return arena_create_buf(device, info, callbacks, buffer);
+}
+static VkResult address_alloc_mem(VkDevice device, const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *callbacks, VkDeviceMemory *memory) {
+    const VkMemoryAllocateFlagsInfo *flags = info->pNext;
+    assert(flags && flags->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO);
+    assert(flags->flags == VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT);
+    return arena_alloc_mem(device, info, callbacks, memory);
+}
+static VkDeviceAddress address_query(VkDevice device, const VkBufferDeviceAddressInfo *info) {
+    (void)device;
+    assert(info->sType == VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO && info->buffer);
+    return address_result;
+}
+static void test_addressable_buffers(void) {
+    rn_vk vk;
+    init_slab_mock_vk(&vk);
+    vk.CreateBuffer = address_create_buf;
+    vk.GetBufferMemoryRequirements = arena_buf_reqs;
+    vk.AllocateMemory = address_alloc_mem;
+    vk.FreeMemory = arena_free_mem;
+    vk.MapMemory = arena_map_mem;
+    vk.GetBufferDeviceAddress = address_query;
+    assert(!rn_vk_buffer_create_addressable(&vk, 256, 0));
+
+    vk.bufferDeviceAddress = 1;
+    address_result = UINT64_C(0x100008000);
+    rn_vk_buffer *shared = rn_vk_buffer_create_addressable(&vk, 256, 0);
+    assert(shared && rn_vk_buffer_address(shared) == address_result && rn_vk_buffer_contents(shared));
+    assert(shared->noCache && !shared->needsZero);
+    address_result += 256;
+    rn_vk_buffer *local = rn_vk_buffer_create_addressable(&vk, 256, 1);
+    assert(local && rn_vk_buffer_address(local) == address_result && !rn_vk_buffer_contents(local));
+    assert(local->needsZero && rn_vk_buffer_is_private(local));
+    rn_vk_buffer_destroy(&vk, shared);
+    rn_vk_buffer_destroy(&vk, local);
+
+    const unsigned freed = slabMock.freedMems;
+    address_result = 0;
+    assert(!rn_vk_buffer_create_addressable(&vk, 256, 0));
+    assert(slabMock.freedMems == freed + 1 && !vk.unzeroedBuffers);
+    pthread_mutex_destroy(&vk.slabLock);
+    pthread_mutex_destroy(&vk.retireLock);
+    pthread_mutex_destroy(&vk.renderPoolLock);
+    pthread_mutex_destroy(&vk.submitLock);
+}
+
 static void test_render_batch_upload_arena(void) {
     arena_req_bytes = 0; arena_mem_seq = 0;
     rn_vk svk;
@@ -3382,6 +3527,9 @@ static struct {
     unsigned bindDsSetCount[16];
     unsigned bindVbCalls;
     unsigned bindIbCalls;
+    unsigned bindIndexRangeCalls;
+    VkDeviceSize indexRanges[4];
+    unsigned indexedIndirectCalls;
     unsigned viBarrierCalls;
     unsigned fbCreateCalls;
     unsigned fbDestroyCalls;
@@ -3440,6 +3588,17 @@ static void opt_bind_ib(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, VkIn
     (void)cb; (void)buf; (void)off; (void)t;
     batchOptMock.bindIbCalls++;
 }
+static void opt_bind_index_range(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, VkDeviceSize size, VkIndexType type) {
+    (void)cb; (void)buf;
+    assert(off == 8 && type == VK_INDEX_TYPE_UINT16);
+    assert(batchOptMock.bindIndexRangeCalls < 4);
+    batchOptMock.indexRanges[batchOptMock.bindIndexRangeCalls++] = size;
+}
+static void opt_draw_indexed_indirect(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, uint32_t count, uint32_t stride) {
+    (void)cb; (void)buf;
+    assert(off == 16 && count == 1 && stride == sizeof(VkDrawIndexedIndirectCommand));
+    batchOptMock.indexedIndirectCalls++;
+}
 static void opt_pipeline_barrier(VkCommandBuffer cb, VkPipelineStageFlags src, VkPipelineStageFlags dst,
                                  VkDependencyFlags flags, uint32_t mc, const VkMemoryBarrier *mb,
                                  uint32_t bc, const VkBufferMemoryBarrier *bb,
@@ -3486,6 +3645,60 @@ static void init_opt_mock_vk(rn_vk *vk) {
     vk->CreateFramebuffer = opt_create_fb;
     vk->DestroyFramebuffer = opt_destroy_fb;
     vk->CmdFillBuffer = opt_fill_buffer;
+}
+
+static void test_bounded_indirect_draw(void) {
+    memset(&batchOptMock, 0, sizeof(batchOptMock));
+    memset(&dsDedupMock, 0, sizeof(dsDedupMock));
+    rn_vk vk;
+    init_opt_mock_vk(&vk);
+    const uint32_t dummySpv[] = {0x07230203u, 0x00010000u, 0, 1, 0};
+    const rn_vk_render_desc desc = {
+        .vs = dummySpv, .vs_bytes = sizeof(dummySpv), .fs = dummySpv, .fs_bytes = sizeof(dummySpv),
+        .ntargets = 1, .target_formats = {RN_VK_RGBA8}, .topology = 3, .samples = 1,
+        .blend = {{.write_mask = 15}},
+    };
+    rn_vk_render *pipeline = rn_vk_render_create(&vk, &desc);
+    assert(pipeline);
+    rn_vk_image color = {.img = (VkImage)(uintptr_t)703, .view = (VkImageView)(uintptr_t)704, .format = RN_VK_RGBA8,
+        .fmt = VK_FORMAT_R8G8B8A8_UNORM, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .w = 8, .h = 8, .d = 1, .levels = 1, .layers = 1, .texel = 4, .samples = VK_SAMPLE_COUNT_1_BIT,
+        .color = 1, .initialized = 1};
+    const rn_vk_target target = {.image = &color};
+    rn_vk_buffer indices = {.buf = (VkBuffer)(uintptr_t)705, .size = 64};
+    rn_vk_buffer args = {.buf = (VkBuffer)(uintptr_t)706, .size = 64};
+    rn_vk_draw draw = {.pipe = pipeline, .index_buffer = &indices, .index_offset = 8, .index_length = 6,
+        .indirect_buffer = &args, .indirect_offset = 16, .requires_indirect_first_instance = 1};
+    vk.CmdDrawIndexedIndirect = opt_draw_indexed_indirect;
+    rn_vk_render_batch *batch = rn_vk_render_batch_begin(&vk);
+    assert(batch && rn_vk_render_pass(batch, &target, 1, &draw, 1) == 4);
+    rn_vk_render_batch_abort(batch);
+
+    vk.CmdBindIndexBuffer2KHR = opt_bind_index_range;
+    vk.robustBufferAccess2 = 1;
+    batch = rn_vk_render_batch_begin(&vk);
+    assert(batch && rn_vk_render_pass(batch, &target, 1, &draw, 1) == 4);
+    rn_vk_render_batch_abort(batch);
+    assert(!batchOptMock.indexedIndirectCalls);
+
+    vk.indirectFirstInstance = 1;
+    rn_vk_draw draws[] = {draw, draw, draw, draw, draw};
+    draws[2].index_length = 10;
+    draws[3].index_length = 0;
+    draws[4].index_length = 58;  // offset 8 leaves 56 bytes
+    batch = rn_vk_render_batch_begin(&vk);
+    assert(batch && rn_vk_render_pass(batch, &target, 1, &draws[4], 1) == 4);
+    assert(!batchOptMock.indexedIndirectCalls);
+    assert(rn_vk_render_pass(batch, &target, 1, draws, 4) == 0);
+    assert(batchOptMock.bindIndexRangeCalls == 2 && batchOptMock.indexRanges[0] == 6 && batchOptMock.indexRanges[1] == 10);
+    assert(batchOptMock.bindIbCalls == 1 && batchOptMock.indexedIndirectCalls == 4);
+    rn_vk_render_batch_abort(batch);
+    rn_vk_render_destroy(&vk, pipeline);
+    fb_cache_clear(&vk);
+    pthread_mutex_destroy(&vk.slabLock);
+    pthread_mutex_destroy(&vk.retireLock);
+    pthread_mutex_destroy(&vk.renderPoolLock);
+    pthread_mutex_destroy(&vk.submitLock);
 }
 
 static void test_reusable_command_buffer(void) {
@@ -3747,6 +3960,8 @@ int main(void) {
     test_cache_budget();
     test_bounce_transfer();
     test_host_writeback();
+    test_fragment_color_location_remap();
+    if (!rn_profile_start()) test_addressable_host_import();
     test_profile_deadline();
     test_pooled_buffer_ranges();
     test_depth_copy_layout();
@@ -3761,10 +3976,12 @@ int main(void) {
 #endif
     test_depth_swizzle_and_sampled_views();
     test_render_batch_upload_arena();
+    test_addressable_buffers();
     test_render_pass_state_dedup();
     test_reusable_command_buffer();
     test_render_pass_descriptor_and_bind_dedup();
     test_multi_attachment_fb_cache_and_unzeroed_fast_path();
+    if (!rn_profile_start()) test_bounded_indirect_draw();
     pthread_mutex_destroy(&vk.retireLock);
     pthread_mutex_destroy(&vk.renderPoolLock);
     pthread_mutex_destroy(&vk.submitLock);

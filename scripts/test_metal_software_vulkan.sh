@@ -33,6 +33,10 @@ status=0
 export RN_VK_DIR="$tmp/vk" RN_AIR_NO_CACHE=1 RN_VK_DISABLE_PIPELINE_CACHE=1 RN_VIDEO_DISABLE=1
 echo "== visibility"
 "$tmp/out/rn_mtl_attachments_test" --visibility "$tmp/vk" || { echo "visibility: FAILED ($?)"; status=1; }
+echo "== render-timestamps"
+"$tmp/out/rn_mtl_attachments_test" --render-timestamps "$tmp/vk" || { echo "render-timestamps: FAILED ($?)"; status=1; }
+echo "== color-attachment-map"
+"$tmp/out/rn_mtl_attachments_test" --color-attachment-map "$tmp/vk" || { echo "color-attachment-map: FAILED ($?)"; status=1; }
 echo "== hazard-graph"
 RN_MTL_ASYNC_FRAMES=1 /usr/bin/perl -e 'alarm 30; exec @ARGV or die $!' ./build/metal_command_lifecycle_test --hazard-graph "$tmp/vk" || { echo "hazard-graph: FAILED ($?)"; status=1; }
 echo "== texture-dependency"

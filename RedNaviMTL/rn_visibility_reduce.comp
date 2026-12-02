@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#version 450
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Scratch { uint words[]; } scratch;
+layout(push_constant, std430) uniform Params {
+    uint groupCount;
+    uint queryCount;
+} params;
+
+void main() {
+    // Group records, packed Vulkan results, then query/mode pairs in draw order
+    // for each destination. Each invocation owns its group's 64-bit result.
+    uint queryBase = 4u * params.groupCount;
+    uint orderBase = queryBase + 2u * params.queryCount;
+    uint gridSize = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint group = gl_GlobalInvocationID.x; group < params.groupCount; group += gridSize) {
+        uint base = 4u * group;
+        uvec2 total = uvec2(scratch.words[base], scratch.words[base + 1u]);
+        uint first = scratch.words[base + 2u];
+        uint end = first + scratch.words[base + 3u];
+        for (uint i = first; i < end; ++i) {
+            uint entry = orderBase + 2u * i;
+            uint query = queryBase + 2u * scratch.words[entry];
+            uvec2 value = uvec2(scratch.words[query], scratch.words[query + 1u]);
+            if (scratch.words[entry + 1u] == 2u) {
+                uint low = total.x + value.x;
+                total = uvec2(low, total.y + value.y + uint(low < total.x));
+            } else {
+                total = uvec2(uint(any(notEqual(total | value, uvec2(0u)))), 0u);
+            }
+        }
+        scratch.words[base] = total.x;
+        scratch.words[base + 1u] = total.y;
+    }
+}
