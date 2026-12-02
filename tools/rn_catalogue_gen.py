@@ -307,7 +307,7 @@ def software_vulkan_cases():
         (r"visibility|heap-requirements", "memory"), (r"hazard-graph|texture-dependency", "sync"), (r"surface-cache-owner|shared-publish-failure", "resource-lifetime"),
         (r"inline-execute", "air"), (r"^fetch", "rendering"),
         (r"air-fetch", "air"), (r"metal-fetch", "air"), (r"metal-msaa", "air"),
-        (r"compute-grid", "air"), (r"depth-compare", "air"), (r"kernel-facts", "air"),
+        (r"compute-grid|linked-compute", "air"), (r"depth-compare", "air"), (r"kernel-facts", "air"),
         (r"msaa", "rendering"), (r"depth", "rendering"), (r"ordered-fetch", "rendering"),
     ]
     seen = set()

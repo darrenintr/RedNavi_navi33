@@ -455,6 +455,9 @@
     "swvk.compute-grid": {
       "status": "pass"
     },
+    "swvk.linked-compute": {
+      "status": "pass"
+    },
     "swvk.depth-compare": {
       "status": "pass"
     },

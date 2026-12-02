@@ -5,6 +5,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 static RedNaviMTLComputePipelineState * _Nullable rn_pso_from_function_opts(id<MTLDevice> _Nullable dev, id _Nullable fobj,
         NSString * _Nullable label, NSUInteger maxTotalThreads, MTLSize required, BOOL embeddedReflection,
+        MTLLinkedFunctions * _Nullable links,
         MTLComputePipelineReflection * _Nullable __autoreleasing * _Nullable reflection,
         NSError * _Nullable __autoreleasing * _Nullable error);
 
@@ -138,7 +139,7 @@ static id<MTLFunction> _Nullable rn_mtl4_library_function(id<MTLDevice> device,
     NSError *buildError = nil;
     RedNaviMTLComputePipelineState *state = rn_pso_from_function_opts(_device, function, descriptor.label,
         descriptor.maxTotalThreadsPerThreadgroup, descriptor.requiredThreadsPerThreadgroup,
-        reflection == MTL4ShaderReflectionBindingInfo, NULL, &buildError);
+        reflection == MTL4ShaderReflectionBindingInfo, nil, NULL, &buildError);
     if (error) *error = buildError;
     return state && state->c ? (id<MTLComputePipelineState>)state : nil;
 }

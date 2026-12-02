@@ -39,6 +39,10 @@ typedef int (*translate_rp_fn)(unsigned, const void *, size_t, const char *, con
 static translate_rp_fn g_translate_rp;
 typedef int (*translate_resources_fn)(const void *, size_t, const char *, const rn_air_const *, unsigned, const rn_air_tg *, unsigned, rn_air_kernel_info *, uint32_t **, size_t *, rn_air_compute_resources *, char *, size_t);
 static translate_resources_fn g_translate_compute_resources;
+typedef int (*translate_linked_fn)(const void *, size_t, const char *, const rn_air_const *, unsigned,
+    const rn_air_tg *, unsigned, const rn_air_linked_function *, unsigned, rn_air_kernel_info *,
+    uint32_t **, size_t *, rn_air_compute_resources *, char *, size_t);
+static translate_linked_fn g_translate_compute_linked;
 typedef int (*inline_layout_fn)(const void *, size_t, const char *, const rn_air_const *, unsigned, unsigned, rn_air_inline_layout *, char *, size_t);
 static inline_layout_fn g_inline_layout;
 typedef int (*translate_pair_fn)(
@@ -271,6 +275,7 @@ static int load_translator(const char *dir, char *err, size_t errlen) {
     g_translate_tg = (translate_tg_fn)dlsym(lib, "rn_air_translate_stage_tg");
     g_translate_rp = (translate_rp_fn)dlsym(lib, "rn_air_translate_stage_rp");
     g_translate_compute_resources = (translate_resources_fn)dlsym(lib, "rn_air_translate_compute_resources");
+    g_translate_compute_linked = (translate_linked_fn)dlsym(lib, "rn_air_translate_compute_linked_v1");
     g_translate_pair = (translate_pair_fn)dlsym(lib, "rn_air_translate_render_pair");
     g_inline_layout = (inline_layout_fn)dlsym(lib, "rn_air_inline_layout_v1");
     g_set_vk_device = (set_vk_device_fn)dlsym(lib, "rn_air_set_vk_device");
@@ -922,6 +927,40 @@ int rn_air_translate_compute_resources(const char *dir, const void *bitcode, siz
     }
     memset(blob, 0, sizeof(*blob));
     return translate_stage_tg(dir, RN_AIR_KERNEL, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, NULL, info, spirv, spirv_bytes, err, errlen, 0, blob);
+}
+
+int rn_air_translate_compute_linked(const char *dir, const void *bitcode, size_t bytes, const char *entry,
+    const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs,
+    const rn_air_linked_function *links, unsigned nlinks, rn_air_kernel_info *info,
+    uint32_t **spirv, size_t *spirv_bytes, rn_air_compute_resources *blob, char *err, size_t errlen) {
+    if (!nlinks) return rn_air_translate_compute_resources(dir, bitcode, bytes, entry, consts, nconsts,
+        tgs, ntgs, info, spirv, spirv_bytes, blob, err, errlen);
+    if (!links || !blob || !info || !spirv || !spirv_bytes) {
+        snprintf(err, errlen, "invalid linked compute translation request");
+        return 1;
+    }
+    memset(blob, 0, sizeof(*blob));
+    *spirv = NULL;
+    *spirv_bytes = 0;
+    if (load(dir, err, errlen)) return 1;
+    if (!g_translate_compute_linked) {
+        snprintf(err, errlen, "the AIR translator library does not support linked compute functions");
+        return 1;
+    }
+    // A linked pipeline depends on the definitions, aliases and constants in the descriptor.
+    int rc = g_translate_compute_linked(bitcode, bytes, entry, consts, nconsts, tgs, ntgs,
+        links, nlinks, info, spirv, spirv_bytes, blob, err, errlen);
+    if (!rc && info->binding_count > RN_AIR_MAX_BINDINGS) {
+        snprintf(err, errlen, "%s reports %u AIR bindings (capacity %u)", entry, info->binding_count, RN_AIR_MAX_BINDINGS);
+        rc = 1;
+    }
+    if (rc) {
+        if (*spirv) g_free(*spirv, *spirv_bytes);
+        *spirv = NULL;
+        *spirv_bytes = 0;
+        resources_clear(blob);
+    }
+    return rc;
 }
 
 int rn_air_translate_stage_fc(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
