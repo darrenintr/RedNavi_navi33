@@ -198,6 +198,11 @@ int rn_vk_image_prepare_gpu_target(rn_vk *vk, rn_vk_image *image);
 rn_vk_buffer *rn_vk_import_read_only_host(rn_vk *vk, void *address, size_t bytes);
 rn_vk_buffer *rn_vk_import_writeback_host(rn_vk *vk, void *address, size_t bytes);
 rn_vk_buffer *rn_vk_import_host_buffer_rw(rn_vk *vk, void *address, size_t bytes);
+struct rn_uc_shared_surface_req;
+struct rn_uc_shared_surface_resp;
+int rn_vk_has_shared_surface(const rn_vk *vk);
+int rn_vk_shared_surface_call(rn_vk *vk, const struct rn_uc_shared_surface_req *req,
+                              struct rn_uc_shared_surface_resp *resp);
 rn_vk_buffer *rn_vk_import_shared_vram(rn_vk *vk, uint64_t token, size_t bytes);
 rn_vk_buffer *rn_vk_image_shared_vram(rn_vk *vk, rn_vk_image *img, uint64_t token, size_t bytes);
 uint64_t rn_vk_image_shared_vram_gen(const rn_vk_image *img);

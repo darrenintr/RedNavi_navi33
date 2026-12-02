@@ -742,9 +742,9 @@
       "removal_gate": "Exercise failures, generations, read/write synchronization and IOSurfaceID reuse with pixel comparison",
       "status": "partial",
       "resolution": {
-        "commit": "4dbef80d8bb340db5af3d4d87e7aa17ea8fec91d",
+        "commit": "4dbef80d8bb340db5af3d4d87e7aa17ea8fec91d, pending: this change",
         "summary": "An idle image retains its IOSurface while it keeps authoritative GPU pixels, a scanout association, or an external mapping. The cache charges for the retained allocation. A staging-only image releases its owner and compares the IOSurface bytes on the first import by a new wrapper.",
-        "evidence": "E1: make test-metal-pipeline verifies reference counts through cache entry, reacquisition and purge, and immediate release when the retained surface would exceed budget. E2: swvk.surface-cache-owner preserved every rewrapped pixel. The pre-fix fixture lost the surface when its last Metal wrapper was released.",
+        "evidence": "E1: make test-metal-pipeline verifies reference counts through cache entry, reacquisition and purge, and immediate release when the retained surface would exceed budget. E2: swvk.surface-cache-owner preserved every rewrapped pixel. The pre-fix fixture lost the surface when its last Metal wrapper was released. The host lane now also covers the wrapper/cache seed truth table for recycled IOSurfaceIDs, transient versus permanent host-import failure, conservative shared-VRAM mapping replacement and malformed-import invalidation, and exact Vulkan buffer/memory release.",
         "hardware_evidence": "macOS 15.8.2 (24H232), RX 7600, Navi33P4 0.0.124 UUID 2716D73F-74B2-3DFF-89F6-4E66CC7AB96A. The --surface-cache-owner-radv regression passed with host import and shared-VRAM opt-in both off. The independent texture-dependency check also passed in async GPU, synchronous GPU, and fallback modes.",
         "reproduce": [
           "RN_VK_DIR must be an absolute path to the tested RADV directory. Build the harness with make build/metal_command_lifecycle_test.",
@@ -755,7 +755,7 @@
           "radv": "7e9459f55c0221adc3e205edaa33dbe19718614b9351f68d4aabdff011c1d94e",
           "translator": "9dc18a205e0ac9e5deb105056d12c8908a05331efb82a3cb09857bcbd7da5c5c"
         },
-        "removal_gate_state": "The cache now keeps the original ID live while local GPU authority or mappings depend on it. Actual OS ID reuse after full eviction and cross-client mapping failures remain open."
+        "removal_gate_state": "Host coverage now includes recycled-ID cache invalidation, mapping failure and release accounting. Actual OS ID reuse after full eviction and cross-client mapping failures remain open on the RX 7600."
       }
     },
     {
@@ -1062,10 +1062,10 @@
       "removal_gate": "Prove close, reuse, purge, failed publish and generation wrap handling with mixed clients",
       "status": "partial",
       "resolution": {
-        "commit": "2f1c780",
-        "summary": "The shared IOSurface table refuses publication on generation exhaustion.",
-        "evidence": "The host model verifies the last representable generation, refusal of another publish and preservation of the current generation.",
-        "removal_gate_state": "Qualify immutable publication, close, reuse and purge under multiple hardware clients."
+        "commit": "2f1c780, pending: this change",
+        "summary": "The shared IOSurface table refuses publication on generation exhaustion. Buffer reference lifetime is explicit and import reference overflow is refused; changing a reservation shape invalidates its unpublished generation. Reservations now carry the kernel owner tag of their bridge connection: only that connection may import unpublished backing, publish it, or reshape it; other connections may import only after publication.",
+        "evidence": "The host model verifies the last representable generation, refusal of another publish and preservation of the current generation. The host model now covers creator/import/close lifetime ordering, reference overflow, cross-client owner/unpublished-import refusal, IOSurfaceID recycling, metadata republication, allocation-failure eviction, exact VRAM-budget boundaries and generation invalidation. Static build-input tests pin the Mesa bridge export, rn_vk forwarding and kernel owner-tag wiring.",
+        "removal_gate_state": "Host lifetime, recycling, purge, ownership and generation boundaries are covered. Qualify immutable publication, close, reuse and purge under multiple hardware clients."
       }
     },
     {
@@ -1227,9 +1227,9 @@
       "removal_gate": "Cover constant-seed producers and alternate shapes, with independent content and generation checks",
       "status": "partial",
       "resolution": {
-        "commit": "6bd6ef4bf9dc340b3e2eb4171813c7fc2c97d98b",
+        "commit": "6bd6ef4bf9dc340b3e2eb4171813c7fc2c97d98b, pending: this change",
         "summary": "Host DMA reuses eligible mappings and transfers current producer pixels on each read. DMA completions no longer count as comparisons that establish seed trust.",
-        "evidence": "E1: make test-metal-pipeline and make test-metal-command-lifecycle passed. E2: the software-Vulkan lane passed its 16 cases.",
+        "evidence": "E1: make test-metal-pipeline and make test-metal-command-lifecycle passed. E2: the software-Vulkan lane passed its 16 cases. The host lane now exhaustively covers the wrapper/cache/current-seed truth table and the menu-strip shape boundaries.",
         "hardware_evidence": "macOS 15.8.2 (24H232), RX 7600, Navi33P4 0.0.124 UUID 2716D73F-74B2-3DFF-89F6-4E66CC7AB96A. The --surface-dma-seed-radv fixture used direct host DMA for a 160 by 64 BGRA8 surface with 64 bytes of row padding. The old path returned a stale pixel after the seed warmed up. The updated path matched every pixel and preserved row padding at the same seed with the lock cache enabled and disabled.",
         "reproduce": [
           "RN_VK_DIR must be an absolute path to the tested RADV directory. Build the harness with make build/metal_command_lifecycle_test.",
@@ -1241,7 +1241,7 @@
           "radv": "7e9459f55c0221adc3e205edaa33dbe19718614b9351f68d4aabdff011c1d94e",
           "translator": "9dc18a205e0ac9e5deb105056d12c8908a05331efb82a3cb09857bcbd7da5c5c"
         },
-        "removal_gate_state": "The host-DMA shortcut is removed. Staging seed trust, the menu-bar shape rule, and production desktop validation remain open."
+        "removal_gate_state": "The host-DMA shortcut is removed and seed/shape host boundaries are covered. Staging seed trust, the menu-bar shape rule, and production desktop validation remain open."
       }
     },
     {
@@ -1415,10 +1415,10 @@
       "removal_gate": "Inject failed publication and confirm mirror rollback or error without reporting GPU backing as available",
       "status": "partial",
       "resolution": {
-        "commit": "bb6cfbc, 502eb3d, fc351a4",
+        "commit": "bb6cfbc, 502eb3d, fc351a4, pending: this change",
         "summary": "A refused shared publication restores the IOSurface mirror or fails. A failed import of GPU-authoritative content refuses stale fallback.",
-        "evidence": "The integrated SwiftShader lane rechecked refused publication, exact restored pixels and unchanged padding.",
-        "removal_gate_state": "Verify failed publication under concurrent GPU and CPU consumers on RX 7600."
+        "evidence": "The integrated SwiftShader lane rechecked refused publication, exact restored pixels and unchanged padding. The host registry now verifies that metadata changes and IOSurfaceID recycling restart unpublished content at generation zero and cannot reuse an old serial.",
+        "removal_gate_state": "Host generation invalidation and recycling are covered. Verify failed publication under concurrent GPU and CPU consumers on RX 7600."
       }
     },
     {

@@ -34,7 +34,7 @@ class ConformanceGateTest(unittest.TestCase):
             return 1, 0
 
         with tempfile.TemporaryDirectory() as out, patch.object(rn_catalogue, "sh", suite):
-            results, status = rn_catalogue.run_hardware_offscreen([case], out, {}, set())
+            results, status = rn_catalogue.run_hardware_offscreen([case], out, {}, set(), "build/Release")
         self.assertEqual(status, 1)
         self.assertEqual(results[case["id"]]["status"], "fail")
 

@@ -556,6 +556,7 @@
       "area": "resource-lifetime",
       "kinds": [
         "positive",
+        "negative",
         "boundary",
         "randomized"
       ],
@@ -1291,7 +1292,6 @@
       "area": "sync",
       "kinds": [
         "positive",
-        "negative",
         "boundary"
       ],
       "oracle": "invariant",

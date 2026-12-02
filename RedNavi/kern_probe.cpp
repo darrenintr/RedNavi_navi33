@@ -194,6 +194,7 @@ static rn_navi33::p737_passive_mailbox_triplet::ImageBudget
 #include "navi33_probe_admission.h"
 #include "rn_gpu_client_policy.h"
 #include "navi33_shared_surface.h"
+#include "navi33_bo_lifetime.h"
 #include "navi33_vcn.h"
 #include "vcn4.h"
 #include "asic.h"
@@ -1119,12 +1120,12 @@ class RedNaviProbe : public IOService {
     IOLock *boLock {nullptr};                      // the buffer table and the window allocator
     int createHostBo(uint32_t size, bool writeCombine = false, bool gart = true);
     int importHostBo(task_t task, uint64_t address, uint32_t size, bool readOnly);
-    int importNavi33SharedSurfaceBo(uint32_t iosurfaceId, uint32_t plane, uint64_t bytes);
+    int importNavi33SharedSurfaceBo(uint32_t iosurfaceId, uint32_t plane, uint64_t bytes, uint32_t ownerTag);
     // Cross-connection sharing (rednavi_share=1): the token of an exported buffer and the buffer a token names.
     IOReturn exportBo(int idx, const rn_uc_bo_metadata *meta, uint32_t flags, rn_share::Token *out);
     int importSharedBo(const rn_share::Token &token, rn_uc_bo_metadata *meta);
     void dropBoShare(int idx);                       // under boLock: the export entry of a buffer dies with the buffer
-    IOReturn handleSharedSurface(const rn_uc_shared_surface_req &req, rn_uc_shared_surface_resp &resp);
+    IOReturn handleSharedSurface(const rn_uc_shared_surface_req &req, rn_uc_shared_surface_resp &resp, uint32_t ownerTag);
     void publishNavi33SharedSurfaces();
     void releaseAllSharedSurfaces();
     rn_navi33::shared_surface::Table sharedSurfaces {};
@@ -5950,7 +5951,7 @@ public:
                     if (h == kMaxHandles) { rc = kIOReturnNoResources; break; }
                     const uint32_t surfId = static_cast<uint32_t>((in.address >> 12) & 0xffffffffu);
                     const uint32_t plane = static_cast<uint32_t>((in.address >> 44) & 0xffu);
-                    const int idx = gpuOwner->importNavi33SharedSurfaceBo(surfId, plane, in.size);
+                    const int idx = gpuOwner->importNavi33SharedSurfaceBo(surfId, plane, in.size, ownerTag);
                     if (idx < 0) { rc = kIOReturnNoResources; break; }
                     boIdx[h] = idx;
                     boUsed++;
@@ -6918,7 +6919,7 @@ public:
                 const auto &in = *static_cast<const rn_uc_shared_surface_req *>(args->structureInput);
                 auto &out = *static_cast<rn_uc_shared_surface_resp *>(args->structureOutput);
                 out = {};
-                rc = gpuOwner->handleSharedSurface(in, out);
+                rc = gpuOwner->handleSharedSurface(in, out, ownerTag);
             }
             break;
         case RN_UC_SMU_TELEMETRY: {
@@ -7142,10 +7143,7 @@ void RedNaviProbe::quarantineBoLocked(int idx) {
 
 void RedNaviProbe::destroyBoLocked(int idx) {
     if (!bos || idx < 0 || idx >= static_cast<int>(kBoCap) || !bos[idx].size || bos[idx].quarantined) return;
-    if (bos[idx].extraRefs > 0) {
-        bos[idx].extraRefs--;
-        return;
-    }
+    if (!rn_bo_drop_ref(&bos[idx].extraRefs)) return;
     dropBoShare(idx);   // the token of a shared buffer dies with the buffer: no token outlives what it names
     if (bos[idx].gart) {
         // The window a buffer lives in: the Navi 32 one on a Navi 32 card, the
@@ -8053,7 +8051,7 @@ void RedNaviProbe::publishNavi33SharedSurfaces() {
     rnPublish(this, "navi33-shared-surfaces", n, v, sizeof(v) / sizeof(v[0]));
 }
 
-IOReturn RedNaviProbe::handleSharedSurface(const rn_uc_shared_surface_req &req, rn_uc_shared_surface_resp &resp) {
+IOReturn RedNaviProbe::handleSharedSurface(const rn_uc_shared_surface_req &req, rn_uc_shared_surface_resp &resp, uint32_t ownerTag) {
     if (!navi33Card || !navi33NativeReady || !navi33VramPoolReady) return kIOReturnUnsupported;
     RNLockGuard g(boLock);
     uint32_t boBytesOut = 0;
@@ -8075,12 +8073,12 @@ IOReturn RedNaviProbe::handleSharedSurface(const rn_uc_shared_surface_req &req, 
         };
         auto freeBo = [this](int idx) { destroyBoLocked(idx); };
         ok = sharedSurfaces.reserve(req.iosurface_id, req.plane, req.format, req.width, req.height,
-                                    req.bytes, allocBo, freeBo, &boBytesOut, &genOut);
+                                    req.bytes, ownerTag, allocBo, freeBo, &boBytesOut, &genOut);
         if (ok && ((sharedSurfaces.count <= 8) || ((sharedSurfaces.evictions & 15u) == 1u)))
             publishNavi33SharedSurfaces();
     } else if (req.op == RN_SHARED_SURF_PUBLISH) {
         ok = sharedSurfaces.publish(req.iosurface_id, req.plane, req.format, req.width, req.height,
-                                    req.bytes, req.iosurface_seed, &boBytesOut, &genOut);
+                                    req.bytes, req.iosurface_seed, ownerTag, &boBytesOut, &genOut);
         if (ok && (sharedSurfaces.publishes <= 4 || (sharedSurfaces.publishes & 255u) == 0))
             publishNavi33SharedSurfaces();
     } else if (req.op == RN_SHARED_SURF_QUERY) {
@@ -8097,13 +8095,13 @@ IOReturn RedNaviProbe::handleSharedSurface(const rn_uc_shared_surface_req &req, 
     return kIOReturnSuccess;
 }
 
-int RedNaviProbe::importNavi33SharedSurfaceBo(uint32_t iosurfaceId, uint32_t plane, uint64_t bytes) {
+int RedNaviProbe::importNavi33SharedSurfaceBo(uint32_t iosurfaceId, uint32_t plane, uint64_t bytes, uint32_t ownerTag) {
     RNLockGuard g(boLock);
     if (!navi33Card || !navi33NativeReady || !bos) return -1;
-    const int idx = sharedSurfaces.lookupBoForImport(iosurfaceId, plane, bytes);
+    const int idx = sharedSurfaces.lookupBoForImport(iosurfaceId, plane, bytes, ownerTag);
     if (idx < 0 || idx >= static_cast<int>(kBoCap) || !bos[idx].size || bos[idx].quarantined || bos[idx].dom != RN_BO_VRAM)
         return -1;
-    bos[idx].extraRefs++;
+    if (!rn_bo_add_ref(&bos[idx].extraRefs)) return -1;
     if (sharedSurfaces.imports <= 4 || (sharedSurfaces.imports & 63u) == 0)
         publishNavi33SharedSurfaces();
     return idx;
@@ -8141,8 +8139,8 @@ IOReturn RedNaviProbe::exportBo(int idx, const rn_uc_bo_metadata *meta, uint32_t
     return kIOReturnSuccess;
 }
 
-// The buffer a token names, for RN_UC_BO_IMPORT: the same reference pattern as importNavi33SharedSurfaceBo — extraRefs++ so the buffer
-// lives until the last connection frees its handle. The stored metadata comes back with it. Caller holds the client lock; boLock is taken here.
+// The buffer a token names, for RN_UC_BO_IMPORT: the same reference pattern as importNavi33SharedSurfaceBo — rn_bo_add_ref keeps the buffer
+// alive until the last connection frees its handle. The stored metadata comes back with it. Caller holds the client lock; boLock is taken here.
 int RedNaviProbe::importSharedBo(const rn_share::Token &token, rn_uc_bo_metadata *meta) {
     RNLockGuard g(boLock);
     if (!boShare) return -1;
@@ -8153,7 +8151,7 @@ int RedNaviProbe::importSharedBo(const rn_share::Token &token, rn_uc_bo_metadata
             boShare[i] = RNBoShare {};      // the entry outlived its buffer: drop it
             return -1;
         }
-        bos[idx].extraRefs++;
+        if (!rn_bo_add_ref(&bos[idx].extraRefs)) return -1;
         if (meta) *meta = boShare[i].meta;
         return idx;
     }
