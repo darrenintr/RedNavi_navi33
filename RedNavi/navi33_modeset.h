@@ -467,6 +467,12 @@ inline uint32_t tmdsLimitKhz(LinkType type, uint32_t edidMaxTmdsMhz, bool scdcPr
     return khz > cap ? cap : khz;
 }
 
+inline bool tmdsModeFitsLink(const ActiveLink &link, uint32_t pixelClockKhz) {
+    const uint32_t cap = (link.type == LinkType::Hdmi && link.hdmiScdcPresent && link.hdmiScdcAllowed)
+        ? kTmdsScrambleMaxKhz : kTmdsNoScrambleMaxKhz;
+    return pixelClockKhz && pixelClockKhz <= link.maxTmdsKhz && pixelClockKhz <= cap;
+}
+
 // Conservative uncompressed 8-bpc RGB FRL pixel clock ceiling in kHz for HF-VSDB
 // Max_FRL_Rate 1..6 (3x3G=9G .. 4x12G=48G with 16b/18b + ~2.2% framing overhead).
 inline uint32_t frlMaxUncompressedPclkKhz(uint8_t frlRate) {
@@ -479,6 +485,22 @@ inline uint32_t frlMaxUncompressedPclkKhz(uint8_t frlRate) {
     case 6u: return 1680000u; // 4 lanes x 12 Gbps (48 Gbps)
     default: return 0u;
     }
+}
+
+// Prefer TMDS when it fits, unless the FRL rate is forced for testing.
+inline uint8_t selectFrlRateForMode(const ActiveLink &link, const rn_mode &m) {
+    if (link.type != LinkType::Hdmi || !link.hdmiFrlAllowed || !link.hdmiScdcPresent || link.hdmiMaxFrlRate == 0u)
+        return 0u;
+    const uint8_t maxRate = link.hdmiMaxFrlRate > 6u ? 6u : link.hdmiMaxFrlRate;
+    if (link.hdmiForceFrlRate >= 1u && link.hdmiForceFrlRate <= 6u) {
+        const uint8_t forced = link.hdmiForceFrlRate <= maxRate ? link.hdmiForceFrlRate : maxRate;
+        return m.pclk_khz <= frlMaxUncompressedPclkKhz(forced) ? forced : 0u;
+    }
+    if (tmdsModeFitsLink(link, m.pclk_khz)) return 0u;
+    for (uint8_t rate = 1u; rate <= maxRate; rate++) {
+        if (m.pclk_khz <= frlMaxUncompressedPclkKhz(rate)) return rate;
+    }
+    return 0u;
 }
 
 inline uint32_t pitchPixels(uint32_t width) {
@@ -547,13 +569,7 @@ inline bool modeSupportedOnLink(const ActiveLink &link, const rn_mode &m, uint64
         const uint64_t payload = static_cast<uint64_t>(link.dp.rate) * 27000u * link.dp.lanes * 8u;
         return static_cast<uint64_t>(m.pclk_khz) * link.dp.bitsPerPixel * 100u <= payload * 97u;
     }
-    const uint32_t tmdsCap = (link.type == LinkType::Hdmi && link.hdmiScdcPresent && link.hdmiScdcAllowed)
-        ? kTmdsScrambleMaxKhz : kTmdsNoScrambleMaxKhz;
-    if (m.pclk_khz <= link.maxTmdsKhz && m.pclk_khz <= tmdsCap) return true;
-    if (link.type == LinkType::Hdmi && link.hdmiFrlAllowed && link.hdmiScdcPresent && link.hdmiMaxFrlRate > 0u) {
-        return m.pclk_khz <= frlMaxUncompressedPclkKhz(link.hdmiMaxFrlRate);
-    }
-    return false;
+    return tmdsModeFitsLink(link, m.pclk_khz) || selectFrlRateForMode(link, m) != 0u;
 }
 
 // Whether a measured timing is the timing of m: same totals and active size, pixel clock within half a percent
@@ -868,6 +884,34 @@ constexpr uint8_t kStatusCh1Locked = 1u << 2;
 constexpr uint8_t kStatusCh2Locked = 1u << 3;
 constexpr uint8_t kStatusFltReady = 1u << 6;
 constexpr uint8_t kTestReqFltNoTimeout = 1u << 5;
+
+// A new FLT_UPDATE during LTS:P invalidates the preceding training pass.
+template <typename Read, typename Write, typename Delay>
+bool waitForFrlStart(unsigned polls, Read read, Write write, Delay delay) {
+    for (unsigned p = 0; p < polls; p++) {
+        delay();
+        uint8_t update = 0;
+        if (!read(kUpdate0, &update)) continue;
+        if (update & kUpdate0FltUpdate) return false;
+        if (update & kUpdate0FrlStart) return write(kUpdate0, kUpdate0FrlStart);
+    }
+    return false;
+}
+
+template <typename Read, typename Write>
+bool configureTmds(uint8_t config, bool leavingFrl, Read read, Write write) {
+    uint8_t frl = 0;
+    if ((leavingFrl || (read(kConfig1, &frl) && (frl & 0x0fu))) && !write(kConfig1, 0u))
+        return false;
+    uint8_t update = 0;
+    if (read(kUpdate0, &update)) {
+        const uint8_t stale = update & (kUpdate0FltUpdate | kUpdate0FrlStart);
+        if (stale) write(kUpdate0, stale);
+    }
+    uint8_t sinkVersion = 0;
+    if (read(kSinkVersion, &sinkVersion) && sinkVersion == 1u) write(kSourceVersion, 1u);
+    return write(kTmdsConfig, config);
+}
 } // namespace scdc
 
 inline bool hdmiNeedsHighTmdsClockRatio(const ActiveLink &link, uint32_t pclkKhz) {
@@ -928,24 +972,6 @@ inline uint32_t frlRateGbpsPerLane(uint8_t frlRate) {
     case 6u: return 12u;
     default: return 0u;
     }
-}
-
-// Choose an HDMI 2.1 FRL rate (1..6) for `m`, or 0 to use TMDS. Prefers TMDS
-// whenever the mode fits TMDS unless `hdmiForceFrlRate` forces FRL for testing.
-inline uint8_t selectFrlRateForMode(const ActiveLink &link, const rn_mode &m) {
-    if (link.type != LinkType::Hdmi || !link.hdmiFrlAllowed || !link.hdmiScdcPresent || link.hdmiMaxFrlRate == 0u)
-        return 0u;
-    const uint8_t maxRate = link.hdmiMaxFrlRate > 6u ? 6u : link.hdmiMaxFrlRate;
-    if (link.hdmiForceFrlRate >= 1u && link.hdmiForceFrlRate <= 6u) {
-        const uint8_t forced = link.hdmiForceFrlRate <= maxRate ? link.hdmiForceFrlRate : maxRate;
-        return m.pclk_khz <= frlMaxUncompressedPclkKhz(forced) ? forced : 0u;
-    }
-    const uint32_t tmdsCap = link.hdmiScdcAllowed ? kTmdsScrambleMaxKhz : kTmdsNoScrambleMaxKhz;
-    if (m.pclk_khz <= link.maxTmdsKhz && m.pclk_khz <= tmdsCap) return 0u;
-    for (uint8_t r = 1u; r <= maxRate; r++) {
-        if (m.pclk_khz <= frlMaxUncompressedPclkKhz(r)) return r;
-    }
-    return 0u;
 }
 
 inline void buildFrlTransmitterCmd(uint8_t cmd[64], const ActiveLink &link, uint8_t action, uint8_t frlRate) {

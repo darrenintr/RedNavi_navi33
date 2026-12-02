@@ -147,12 +147,53 @@ static void testVendorBlocks() {
     CHECK(rn_edid_parse(kEdid, sizeof(kEdid), &info) == 0 && info.hdmi == 0 && info.hf_vsdb == 0 && info.max_tmds_mhz == 0);
 }
 
+static void testHdmiForumSinkCapabilities() {
+    rn_edid_info info;
+    uint8_t ed[256];
+    // Extended tag 0x79, two reserved bytes, then the HDMI Forum payload.
+    const uint8_t blocks[] = {0xe7, 0x79, 0, 0, 1, 120, 0xc8, 0x60};
+    edidWithBlocks(ed, blocks, sizeof(blocks));
+    CHECK(rn_edid_parse(ed, sizeof(ed), &info) == 0);
+    CHECK(!info.hdmi && !info.hf_vsdb && info.hf_scdb && info.max_tmds_mhz == 600);
+    CHECK(info.scdc_present && info.rr_capable && info.lte_340mcsc_scramble && info.max_frl_rate == 6);
+
+    const uint8_t shortBlock[] = {0xe6, 0x79, 0, 0, 1, 120, 0xc8};
+    edidWithBlocks(ed, shortBlock, sizeof(shortBlock));
+    CHECK(rn_edid_parse(ed, sizeof(ed), &info) == 0);
+    CHECK(!info.hf_scdb && !info.scdc_present && !info.max_frl_rate && !info.max_tmds_mhz);
+}
+
+static void testCtaVideoModes() {
+    rn_edid_info info;
+    uint8_t ed[256];
+    // Native 720p60, ultrawide, 64:27 UHD, and DCI 4K including extended SVDs.
+    const uint8_t blocks[] = {0x48, 0x84, 86, 89, 113, 120, 102, 218, 219};
+    edidWithBlocks(ed, blocks, sizeof(blocks));
+    CHECK(rn_edid_parse(ed, sizeof(ed), &info) == 0);
+    const rn_mode *native = find(info, 1280, 720, 60);
+    CHECK(native && native->vic == 4);
+    const rn_mode *wide = find(info, 2560, 1080, 24);
+    CHECK(wide && wide->vic == 86 && wide->htotal == 3750 && wide->vtotal == 1100);
+    CHECK(find(info, 2560, 1080, 48) && find(info, 2560, 1080, 50));
+    const rn_mode *uhd = find(info, 3840, 2160, 120);
+    CHECK(uhd && uhd->vic == 120 && uhd->pclk_khz == 1188000);
+    const rn_mode *dci = find(info, 4096, 2160, 60);
+    CHECK(dci && dci->vic == 102 && dci->pclk_khz == 594000 && dci->htotal == 4400);
+    const rn_mode *dci100 = find(info, 4096, 2160, 100);
+    CHECK(dci100 && dci100->vic == 218 && dci100->htotal == 5280);
+    const rn_mode *dci120 = find(info, 4096, 2160, 120);
+    CHECK(dci120 && dci120->vic == 219 && dci120->htotal == 4400);
+    CHECK(!find(info, 2560, 1080, 60) && !find(info, 2560, 1080, 100));
+}
+
 int main() {
     testParse();
     testBad();
     testCvt();
     testLinkRate();
     testVendorBlocks();
+    testHdmiForumSinkCapabilities();
+    testCtaVideoModes();
     printf(failures ? "%d FAILED\n" : "all edid tests passed\n", failures);
     return failures ? 1 : 0;
 }

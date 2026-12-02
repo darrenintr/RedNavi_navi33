@@ -32,6 +32,10 @@ const Vic kVics[] = {
     {47, 148500, 1280, 110, 40, 220, 720, 5, 5, 20, 1, 1},   // 720p120
     {63, 297000, 1920, 88, 44, 148, 1080, 4, 5, 36, 1, 1},   // 1080p120
     {64, 297000, 1920, 528, 44, 148, 1080, 4, 5, 36, 1, 1},  // 1080p100
+    {86, 99000, 2560, 998, 44, 148, 1080, 4, 5, 11, 1, 1},   // 2560x1080@24
+    {87, 90000, 2560, 448, 44, 148, 1080, 4, 5, 36, 1, 1},   // 2560x1080@25
+    {88, 118800, 2560, 768, 44, 148, 1080, 4, 5, 36, 1, 1},  // 2560x1080@30
+    {89, 185625, 2560, 548, 44, 148, 1080, 4, 5, 36, 1, 1},  // 2560x1080@50
     {90, 198000, 2560, 248, 44, 148, 1080, 4, 5, 11, 1, 1},  // 2560x1080@60
     {91, 371250, 2560, 218, 44, 148, 1080, 4, 5, 161, 1, 1}, // 2560x1080@100
     {92, 495000, 2560, 548, 44, 148, 1080, 4, 5, 161, 1, 1}, // 2560x1080@120
@@ -40,8 +44,19 @@ const Vic kVics[] = {
     {95, 297000, 3840, 176, 88, 296, 2160, 8, 10, 72, 1, 1},
     {96, 594000, 3840, 1056, 88, 296, 2160, 8, 10, 72, 1, 1},
     {97, 594000, 3840, 176, 88, 296, 2160, 8, 10, 72, 1, 1},
+    {98, 297000, 4096, 1020, 88, 296, 2160, 8, 10, 72, 1, 1},
+    {99, 297000, 4096, 968, 88, 128, 2160, 8, 10, 72, 1, 1},
+    {100, 297000, 4096, 88, 88, 128, 2160, 8, 10, 72, 1, 1},
+    {101, 594000, 4096, 968, 88, 128, 2160, 8, 10, 72, 1, 1},
+    {102, 594000, 4096, 88, 88, 128, 2160, 8, 10, 72, 1, 1},
+    {113, 198000, 2560, 998, 44, 148, 1080, 4, 5, 11, 1, 1}, // 2560x1080@48
+    {115, 594000, 4096, 1020, 88, 296, 2160, 8, 10, 72, 1, 1},
     {117, 1188000, 3840, 1056, 88, 296, 2160, 8, 10, 72, 1, 1}, // 4K100
     {118, 1188000, 3840, 176, 88, 296, 2160, 8, 10, 72, 1, 1},  // 4K120
+    {119, 1188000, 3840, 1056, 88, 296, 2160, 8, 10, 72, 1, 1}, // 4K100 64:27
+    {120, 1188000, 3840, 176, 88, 296, 2160, 8, 10, 72, 1, 1},  // 4K120 64:27
+    {218, 1188000, 4096, 800, 88, 296, 2160, 8, 10, 72, 1, 1},
+    {219, 1188000, 4096, 88, 88, 128, 2160, 8, 10, 72, 1, 1},
 };
 
 // Established timings (bytes 35..36) with fixed VESA DMT definitions.
@@ -134,6 +149,23 @@ bool parseDtd(const uint8_t *d, rn_mode *m) {
     return m->hactive && m->vactive;
 }
 
+// The version byte starts the same HDMI Forum capability payload in both blocks.
+void parseHdmiForumScds(const uint8_t *p, unsigned len, rn_edid_info *info) {
+    if (len >= 2) {
+        const uint16_t tmds = static_cast<uint16_t>(p[1]) * 5u;
+        if (tmds > info->max_tmds_mhz) info->max_tmds_mhz = tmds;
+    }
+    if (len >= 3) {
+        if (p[2] & 0x80u) info->scdc_present = 1;
+        if (p[2] & 0x40u) info->rr_capable = 1;
+        if (p[2] & 0x08u) info->lte_340mcsc_scramble = 1;
+    }
+    if (len >= 4) {
+        const uint8_t frl = static_cast<uint8_t>(p[3] >> 4);
+        if (frl <= 6u && frl > info->max_frl_rate) info->max_frl_rate = frl;
+    }
+}
+
 void parseCta(const uint8_t *block, rn_edid_info *info) {
     if (block[0] != 0x02) return;
     uint8_t dtdOffset = block[2];
@@ -143,7 +175,9 @@ void parseCta(const uint8_t *block, rn_edid_info *info) {
         if (off + 1 + len > dtdOffset) break;
         if (tag == 2) {                                   // video data block: one VIC per byte
             for (unsigned i = 0; i < len; i++) {
-                uint8_t vic = block[off + 1 + i] & 0x7F;
+                const uint8_t svd = block[off + 1 + i];
+                // Only VICs 1 through 64 carry a native-mode flag in bit 7.
+                const uint8_t vic = (svd >= 129u && svd <= 192u) ? svd & 0x7fu : svd;
                 for (const Vic &v : kVics) {
                     if (v.vic != vic) continue;
                     rn_mode m;
@@ -162,20 +196,11 @@ void parseCta(const uint8_t *block, rn_edid_info *info) {
             }
             if (len >= 4 && p[0] == 0xD8 && p[1] == 0x5D && p[2] == 0xC4) {   // HDMI Forum VSDB (OUI 0xC45DD8)
                 info->hf_vsdb = 1;
-                if (len >= 5 && p[4]) {
-                    const uint16_t t = static_cast<uint16_t>(p[4]) * 5u;
-                    if (t > info->max_tmds_mhz) info->max_tmds_mhz = t;
-                }
-                if (len >= 6) {
-                    if (p[5] & 0x80u) info->scdc_present = 1;
-                    if (p[5] & 0x40u) info->rr_capable = 1;
-                    if (p[5] & 0x08u) info->lte_340mcsc_scramble = 1;
-                }
-                if (len >= 7) {
-                    const uint8_t frl = static_cast<uint8_t>((p[6] >> 4) & 0x0Fu);
-                    if (frl <= 6u && frl > info->max_frl_rate) info->max_frl_rate = frl;
-                }
+                parseHdmiForumScds(p + 3, len - 3, info);
             }
+        } else if (tag == 7 && len >= 7 && block[off + 1] == 0x79u) { // HDMI Forum SCDB
+            info->hf_scdb = 1;
+            parseHdmiForumScds(block + off + 4, len - 3, info);
         }
         off += 1 + len;
     }

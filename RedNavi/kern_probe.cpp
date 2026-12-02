@@ -824,7 +824,7 @@ class RedNaviProbe : public IOService {
     bool readEdidI2c(uint32_t line, uint8_t *out, uint32_t *outLen);
     bool navi33ScdcRead(uint32_t line, uint8_t reg, uint8_t *buf, uint32_t len);
     bool navi33ScdcWrite(uint32_t line, uint8_t reg, uint8_t val);
-    void navi33ScdcWriteTmds(uint32_t line, uint32_t pclkKhz, bool lte340Scramble);
+    bool navi33ScdcWriteTmds(uint32_t line, uint8_t config, bool leavingFrl);
     void navi33ScdcReadStatus(uint32_t line);
     void navi33PublishHdmiLink(uint32_t pclkKhz, bool scramble, bool highClockRatio);
     bool navi33TrainHdmiFrl(uint32_t b1, uint32_t b2, uint32_t b3, uint8_t &frlRate, uint32_t pclkKhz);
@@ -851,7 +851,8 @@ class RedNaviProbe : public IOService {
     void navi33PublishDisplay();
     void navi33PublishModeset();
     void navi33BuildModeList();
-    bool navi33ProgramMode(const rn_mode &m, uint64_t targetSurfOff, LiveTiming *measured, bool writeSize, bool restoring);
+    bool navi33ProgramMode(const rn_mode &m, uint64_t targetSurfOff, LiveTiming *measured, bool writeSize,
+                           bool restoring, uint8_t restoreFrlRate = 0);
     IOReturn navi33SetModeLive(uint32_t index);
     // Why a buffer of the live surface could not be made (checkpoint 0.0.105). The code says which step refused, so a program that
     // cannot get the surface is not a guess.
@@ -9289,22 +9290,15 @@ bool RedNaviProbe::navi33ScdcWrite(uint32_t line, uint8_t reg, uint8_t val) {
 }
 
 // Configure sink SCDC for HDMI 1.4/2.0 TMDS mode (follows Linux link_ddc.c write_scdc_data).
-void RedNaviProbe::navi33ScdcWriteTmds(uint32_t line, uint32_t pclkKhz, bool lte340Scramble) {
+bool RedNaviProbe::navi33ScdcWriteTmds(uint32_t line, uint8_t config, bool leavingFrl) {
     using namespace rn_navi33::modeset;
-    if (line >= 5 || !navi33Link.hdmiScdcPresent) return;
-    // Clear any prior FRL rate & FLT_UPDATE flag before switching to TMDS.
-    uint8_t cfg1 = 0, upd0 = 0, sinkVer = 0;
-    if (navi33ScdcRead(line, scdc::kConfig1, &cfg1, 1) && (cfg1 & 0x0fu) != 0u)
-        navi33ScdcWrite(line, scdc::kConfig1, 0u);
-    if (navi33ScdcRead(line, scdc::kUpdate0, &upd0, 1) && (upd0 & scdc::kUpdate0FltUpdate) != 0u)
-        navi33ScdcWrite(line, scdc::kUpdate0, scdc::kUpdate0FltUpdate);
-    if (navi33ScdcRead(line, scdc::kSinkVersion, &sinkVer, 1) && sinkVer == 1u)
-        navi33ScdcWrite(line, scdc::kSourceVersion, 1u);
-    uint8_t tmdsCfg = 0u;
-    if (pclkKhz > kTmdsNoScrambleMaxKhz) tmdsCfg = scdc::kTmdsScramblingEn | scdc::kTmdsClockRatio40;
-    else if (lte340Scramble) tmdsCfg = scdc::kTmdsScramblingEn;
-    navi33ScdcWrite(line, scdc::kTmdsConfig, tmdsCfg);
-    navi33ScdcTmdsCfg = tmdsCfg;
+    if (line >= 5 || !navi33Link.hdmiScdcPresent) return false;
+    if (!scdc::configureTmds(config, leavingFrl,
+                             [&](uint8_t reg, uint8_t *value) { return navi33ScdcRead(line, reg, value, 1); },
+                             [&](uint8_t reg, uint8_t value) { return navi33ScdcWrite(line, reg, value); }))
+        return false;
+    navi33ScdcTmdsCfg = config;
+    return true;
 }
 
 void RedNaviProbe::navi33ScdcReadStatus(uint32_t line) {
@@ -9446,13 +9440,19 @@ bool RedNaviProbe::navi33TrainHdmiFrl(uint32_t b1, uint32_t b2, uint32_t b3, uin
             IOSleep(200);
             continue;
         }
-        if (navi33ScdcRead(ddc, scdc::kUpdate0, &upd0, 1) && (upd0 & scdc::kUpdate0FltUpdate))
-            navi33ScdcWrite(ddc, scdc::kUpdate0, scdc::kUpdate0FltUpdate);
+        const bool gotUpdate = navi33ScdcRead(ddc, scdc::kUpdate0, &upd0, 1);
+        const uint8_t stale = upd0 & (scdc::kUpdate0FltUpdate | scdc::kUpdate0FrlStart);
+        if (!gotUpdate || (stale && !navi33ScdcWrite(ddc, scdc::kUpdate0, stale))) {
+            navi33ScdcWrite(ddc, scdc::kConfig1, 0u);
+            navi33DisableHdmiFrl(b1, b2, b3);
+            continue;
+        }
         const bool fltNoTimeout = navi33ScdcRead(ddc, scdc::kSourceTestReq, &testReq, 1) &&
                                   ((testReq & scdc::kTestReqFltNoTimeout) != 0u);
 
         // 5. LTS:3: write FRL_Rate (FFE_Levels=0) and respond to LTP requests (300 ms budget).
         if (!navi33ScdcWrite(ddc, scdc::kConfig1, rate)) {
+            navi33ScdcWrite(ddc, scdc::kConfig1, 0u);
             navi33DisableHdmiFrl(b1, b2, b3);
             continue;
         }
@@ -9465,7 +9465,7 @@ bool RedNaviProbe::navi33TrainHdmiFrl(uint32_t b1, uint32_t b2, uint32_t b3, uin
             if (!(upd0 & scdc::kUpdate0FltUpdate)) continue;
             uint8_t ltp[2] = {0, 0};
             if (!navi33ScdcRead(ddc, scdc::kLtpReq, ltp, 2)) continue;
-            navi33ScdcWrite(ddc, scdc::kUpdate0, scdc::kUpdate0FltUpdate);
+            if (!navi33ScdcWrite(ddc, scdc::kUpdate0, scdc::kUpdate0FltUpdate)) break;
             const FrlLtDecision dec = frlEvalLtpRequest(ltp[0], ltp[1], lanes, fltNoTimeout);
             if (dec.action == FrlLtAction::Pass) {
                 trained = true;
@@ -9476,27 +9476,17 @@ bool RedNaviProbe::navi33TrainHdmiFrl(uint32_t b1, uint32_t b2, uint32_t b3, uin
                 W3(reg::kHdmiFrlEncConfig, packFrlEncConfig(lanes, true, dec.hwPattern));
             }
         }
-        if (trained || fltNoTimeout) {
+        if (trained) {
             // 6. LTS:P: switch link encoder from training patterns to FRL packet transmission,
             //    then wait for sink FRL_START acknowledgment (up to 200 ms).
             W3(reg::kHdmiFrlEncConfig, R3(reg::kHdmiFrlEncConfig) & ~bit::kHpoFrlTrainingEnable);
-            if (!fltNoTimeout) {
-                for (int p = 0; p < 100; p++) {
-                    IOSleep(2);
-                    upd0 = 0;
-                    if (!navi33ScdcRead(ddc, scdc::kUpdate0, &upd0, 1)) continue;
-                    if (upd0 & scdc::kUpdate0FrlStart) {
-                        navi33ScdcWrite(ddc, scdc::kUpdate0, scdc::kUpdate0FrlStart);
-                        break;
-                    }
-                    if (upd0 & scdc::kUpdate0FltUpdate) {
-                        navi33ScdcWrite(ddc, scdc::kUpdate0, scdc::kUpdate0FltUpdate);
-                        break;
-                    }
-                }
+            if (scdc::waitForFrlStart(100,
+                                      [&](uint8_t reg, uint8_t *value) { return navi33ScdcRead(ddc, reg, value, 1); },
+                                      [&](uint8_t reg, uint8_t value) { return navi33ScdcWrite(ddc, reg, value); },
+                                      [] { IOSleep(2); })) {
+                frlRate = rate;
+                return true;
             }
-            frlRate = rate;
-            return true;
         }
         navi33ScdcWrite(ddc, scdc::kConfig1, 0u);
         navi33DisableHdmiFrl(b1, b2, b3);
@@ -9800,8 +9790,7 @@ void RedNaviProbe::navi33ApplyEdidLinkCaps() {
     navi33Link.hdmiScdcPresent = (edidInfo.scdc_present != 0u);
     navi33Link.hdmiLte340Scramble = (edidInfo.lte_340mcsc_scramble != 0u);
     navi33Link.hdmiMaxFrlRate = edidInfo.max_frl_rate;
-    const uint32_t edidMaxMhz = (edidInfo.hdmi || edidInfo.hf_vsdb) ? edidInfo.max_tmds_mhz : 0u;
-    navi33Link.maxTmdsKhz = tmdsLimitKhz(navi33Link.type, edidMaxMhz,
+    navi33Link.maxTmdsKhz = tmdsLimitKhz(navi33Link.type, edidInfo.max_tmds_mhz,
                                          navi33Link.hdmiScdcPresent && navi33Link.hdmiScdcAllowed);
 }
 
@@ -9980,18 +9969,23 @@ void RedNaviProbe::navi33BuildModeList() {
 // writeSize when the delivery's size and surface address must be (re)written —
 // the restore after a failed size change passes it too, so the old size's
 // registers come back. Once a step fails the programming steps (5 and 6) are
-// skipped but the re-enable steps (7 to 9) still run so the pipe is not left
-// dead; the function returns whether every step passed, and navi33-modeset-last
-// gets the details.
-bool RedNaviProbe::navi33ProgramMode(const rn_mode &m, uint64_t targetSurfOff, LiveTiming *measured, bool writeSize, bool restoring) {
+// skipped but the re-enable steps (7 to 9) still run to recover the pipe.
+// If the sink rejects HDMI link configuration, fail before enabling the PHY
+// so a modeset caller can restore the previous mode. navi33-modeset-last
+// records the failed step.
+bool RedNaviProbe::navi33ProgramMode(const rn_mode &m, uint64_t targetSurfOff, LiveTiming *measured, bool writeSize,
+                                    bool restoring, uint8_t restoreFrlRate) {
     using namespace rn_navi33::modeset;
     if (measured) *measured = LiveTiming {};
     const bool dp = dpSstRoute(navi33Link);
+    const bool hdmi = navi33Link.type == LinkType::Hdmi;
+    const bool wasFrl = navi33FrlActive;
     uint32_t b1 = 0, b2 = 0, b3 = 0;
     const bool haveB1 = ipBase(kRNHwIdDmu, &b1, 1);
     if (dp && !haveB1) return false;
     if (!ipBase(kRNHwIdDmu, &b2, 2)) return false;
     const bool haveB3 = ipBase(kRNHwIdDmu, &b3, 3);
+    if ((wasFrl || restoreFrlRate) && (!haveB1 || !haveB3)) return false;
     const uint32_t so = navi33Link.fe * reg::kDigStride;
     const uint32_t fifoReg = reg::kDig0FifoCtrl0 + so;
     const uint32_t hdmiCtrlReg = reg::kDig0HdmiControl + so;
@@ -10001,9 +9995,13 @@ bool RedNaviProbe::navi33ProgramMode(const rn_mode &m, uint64_t targetSurfOff, L
     auto W2 = [&](uint32_t d, uint32_t v) { wr((b2 + d) * 4, v); };
     auto R3 = [&](uint32_t d) { return haveB3 ? rd((b3 + d) * 4) : 0xffffffffu; };
     auto W3 = [&](uint32_t d, uint32_t v) { if (haveB3) wr((b3 + d) * 4, v); };
-    const bool scramble = !dp && hdmiNeedsScrambling(navi33Link, m.pclk_khz);
-    const bool highClockRatio = !dp && hdmiNeedsHighTmdsClockRatio(navi33Link, m.pclk_khz);
-    uint8_t wantFrlRate = (!dp && haveB1 && haveB3) ? selectFrlRateForMode(navi33Link, m) : 0u;
+    const uint8_t tmdsConfig = hdmi ? scdcTmdsConfigByte(navi33Link, m.pclk_khz) : 0u;
+    const bool scramble = (tmdsConfig & scdc::kTmdsScramblingEn) != 0u;
+    const bool highClockRatio = (tmdsConfig & scdc::kTmdsClockRatio40) != 0u;
+    uint8_t wantFrlRate = 0u;
+    if (hdmi && haveB1 && haveB3)
+        wantFrlRate = restoring ? restoreFrlRate : selectFrlRateForMode(navi33Link, m);
+    if (highClockRatio && !wantFrlRate && !tmdsModeFitsLink(navi33Link, m.pclk_khz)) return false;
     bool usingFrl = false;
     auto waitFor = [&](uint32_t d, uint32_t mask, uint32_t expected, unsigned timeoutMs) {
         for (unsigned i = 0; i < timeoutMs; i++) {
@@ -10106,7 +10104,7 @@ bool RedNaviProbe::navi33ProgramMode(const rn_mode &m, uint64_t targetSurfOff, L
         }
     } else {
         trace("navi33 modeset: link off");
-        if (navi33FrlActive && haveB1 && haveB3) {
+        if (wasFrl) {
             navi33DisableHdmiFrl(b1, b2, b3);
         } else {
             buildTransmitterCmd(cmd, navi33Link, kTransmitterDisable, 0);
@@ -10118,20 +10116,21 @@ bool RedNaviProbe::navi33ProgramMode(const rn_mode &m, uint64_t targetSurfOff, L
                 return false;
             }
         }
+        navi33FrlLastResult = 0u;
         if (wantFrlRate > 0u) {
             trace("navi33 modeset: hdmi frl train");
-            if (navi33TrainHdmiFrl(b1, b2, b3, wantFrlRate, m.pclk_khz) &&
-                navi33EnableHdmiFrlStream(b1, b2, b3, m, wantFrlRate)) {
+            const bool trained = navi33TrainHdmiFrl(b1, b2, b3, wantFrlRate, m.pclk_khz);
+            if (trained && navi33EnableHdmiFrlStream(b1, b2, b3, m, wantFrlRate)) {
                 usingFrl = true;
                 navi33FrlActive = true;
                 navi33ActiveFrlRate = wantFrlRate;
                 navi33FrlLastResult = 1u;
             } else {
-                navi33DisableHdmiFrl(b1, b2, b3);
-                wantFrlRate = 0u;
-                const uint32_t tmdsCap = (navi33Link.hdmiScdcPresent && navi33Link.hdmiScdcAllowed)
-                    ? kTmdsScrambleMaxKhz : kTmdsNoScrambleMaxKhz;
-                if (m.pclk_khz <= navi33Link.maxTmdsKhz && m.pclk_khz <= tmdsCap) {
+                if (trained) {
+                    navi33ScdcWrite(navi33Link.ddcLine, scdc::kConfig1, 0u);
+                    navi33DisableHdmiFrl(b1, b2, b3);
+                }
+                if (tmdsModeFitsLink(navi33Link, m.pclk_khz)) {
                     navi33FrlLastResult = 2u; // fell back to TMDS
                 } else {
                     navi33FrlLastResult = 3u;
@@ -10139,25 +10138,30 @@ bool RedNaviProbe::navi33ProgramMode(const rn_mode &m, uint64_t targetSurfOff, L
                 }
             }
         }
-        if (!usingFrl && ok) {
-            navi33FrlActive = false;
-            navi33ActiveFrlRate = 0u;
-            if (navi33FrlLastResult != 2u) navi33FrlLastResult = 0u;
-            // Configure sink SCDC and DIG HDMI_CONTROL before enabling the PHY so
-            // HDMI 2.0 (>340 MHz) 1/40 TMDS bit clock ratio and scrambling are active
-            // before the transmitter drives the wire.
-            if (navi33Link.type == LinkType::Hdmi) {
-                if (navi33Link.hdmiScdcPresent && navi33Link.ddcLine < 5u) {
-                    trace("navi33 modeset: hdmi scdc");
-                    navi33ScdcWriteTmds(navi33Link.ddcLine, m.pclk_khz,
-                                        navi33Link.hdmiScdcAllowed && navi33Link.hdmiLte340Scramble);
-                }
-                const uint32_t curHdmi = R2(hdmiCtrlReg);
-                if (curHdmi != 0xffffffffu) {
-                    const uint32_t nextHdmi = computeHdmiControlReg(curHdmi, scramble, highClockRatio);
-                    if (nextHdmi != curHdmi) W2(hdmiCtrlReg, nextHdmi);
-                }
+        if (hdmi && !usingFrl && ok) {
+            const bool leavingFrl = wasFrl || wantFrlRate != 0u;
+            const uint32_t current = R2(hdmiCtrlReg);
+            const bool haveControl = current != 0xffffffffu;
+            const bool wasScrambled = haveControl &&
+                (current & (bit::kHdmiDataScrambleEn | bit::kHdmiClockChannelRate));
+            // An already unscrambled TMDS link can tolerate unavailable SCDC.
+            const bool requireScdc = tmdsConfig != 0u || leavingFrl || wasScrambled;
+            trace("navi33 modeset: hdmi scdc");
+            const bool sinkConfigured = haveControl &&
+                navi33ScdcWriteTmds(navi33Link.ddcLine, tmdsConfig, leavingFrl);
+            if (requireScdc && !sinkConfigured) {
+                failAt(16);
+            } else if (haveControl) {
+                const uint32_t next = computeHdmiControlReg(current, scramble, highClockRatio);
+                if (next != current) W2(hdmiCtrlReg, next);
             }
+        }
+        if (!ok) {
+            if (hdmi) navi33PublishHdmiLink(m.pclk_khz, false, false);
+            reportLast(false, failedStep, hubp0, 0, 0);
+            return false;
+        }
+        if (!usingFrl) {
             trace("navi33 modeset: pixel clock");
             buildSetPixelClockCmd(cmd, navi33Link, m.pclk_khz);
             if (!navi33DmubCmd(cmd)) failAt(4);
@@ -10280,9 +10284,9 @@ bool RedNaviProbe::navi33ProgramMode(const rn_mode &m, uint64_t targetSurfOff, L
         if (!navi33DmubCmd(cmd)) failAt(8);
     }
     IOSleep(20);
-    if (!dp && !usingFrl && navi33Link.type == LinkType::Hdmi && navi33Link.hdmiScdcPresent && navi33Link.ddcLine < 5u)
+    if (hdmi && !usingFrl && navi33Link.hdmiScdcPresent && navi33Link.ddcLine < 5u)
         navi33ScdcReadStatus(navi33Link.ddcLine);
-    if (!dp) navi33PublishHdmiLink(m.pclk_khz, scramble, highClockRatio);
+    if (!dp) navi33PublishHdmiLink(m.pclk_khz, !usingFrl && scramble, !usingFrl && highClockRatio);
     // 9. Unblank and check that the pipe really runs the new mode: no OPTC underflow,
     //    no FIFO error left, the frame counter moving, and a measured timing that
     //    agrees with what was asked.
@@ -10349,6 +10353,7 @@ IOReturn RedNaviProbe::navi33SetModeLive(uint32_t index) {
     const rn_mode m = navi33ModeTimings[index];
     const rn_mode prev = navi33ModeTimings[navi33CurModeIdx];
     const uint64_t prevOff = liveSurface.off;
+    const uint8_t prevFrlRate = navi33FrlActive ? navi33ActiveFrlRate : 0u;
     const bool resChange = m.hactive != liveSurface.width || m.vactive != liveSurface.height;
     const uint64_t target = resChange ? navi33Surf0Off : liveSurface.off;
     if (rn_navi33::modeset::surfaceBytes(m.hactive, m.vactive) > navi33SlotCapacityBytes)
@@ -10378,7 +10383,7 @@ IOReturn RedNaviProbe::navi33SetModeLive(uint32_t index) {
         // writeSize is resChange here too: a failed size change may already have
         // written the new size's viewport, pitch and surface address, and this call
         // puts the old size's registers back.
-        const bool back = navi33ProgramMode(prev, prevOff, &meas, resChange, true);
+        const bool back = navi33ProgramMode(prev, prevOff, &meas, resChange, true, prevFrlRate);
         if (back) {
             if (meas.valid) liveTiming = meas;
             else liveTiming.phaseValid = savedPhase;   // the pipe is back on the old timing; keep the phase it had
@@ -10683,7 +10688,7 @@ void RedNaviProbe::navi33HandleHpdEvent(uint8_t hpdSel, rn_navi33::modeset::HpdE
                         d->release();
                     }
                     if (switchedConnector) {
-                        const bool sinkHdmi = (edidInfo.hdmi != 0u || edidInfo.hf_vsdb != 0u);
+                        const bool sinkHdmi = edidInfo.hdmi || edidInfo.hf_vsdb || edidInfo.hf_scdb;
                         targetLink.type = sinkHdmi ? LinkType::Hdmi : LinkType::Dvi;
                         targetLink.digMode = sinkHdmi ? 3u : 2u;
                         navi33Link = targetLink;
