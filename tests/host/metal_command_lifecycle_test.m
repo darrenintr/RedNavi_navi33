@@ -1369,6 +1369,77 @@ static void test_gate_policy(void) {
     assert(rn_gate_allowlist_lookup("Antigravity", "/nonexistent/rednavi/allowlist.txt"));
     assert(!rn_gate_allowlist_lookup("ArbitraryDaemon", "/nonexistent/rednavi/allowlist.txt"));
 
+    // 3b. Tier-1 macOS core desktop UI allowlist parity (packaged file + compiled fallback)
+    //     and safety exclusions for auth/lock/CoreImage-heavy agents.
+    const char *const tier1Ui[] = {
+        "Finder", "Dock", "com.apple.dock.extra", "DockHelper",
+        "ControlCenter", "NotificationCenter", "Spotlight",
+        "System Settings", "Terminal", "WindowManager",
+    };
+    for (size_t i = 0; i < sizeof(tier1Ui) / sizeof(tier1Ui[0]); i++) {
+        assert(rn_gate_allowlist_lookup(tier1Ui[i], "/nonexistent/rednavi/allowlist.txt"));
+        assert(rn_gate_allowlist_lookup(tier1Ui[i], "RedNaviMTL/allowlist.txt"));
+    }
+    const char *const excludedAgents[] = {
+        "loginwindow", "SecurityAgent", "efilogin-helper",
+        "Installer Progress", "WallpaperAgent", "screencaptureui",
+    };
+    for (size_t i = 0; i < sizeof(excludedAgents) / sizeof(excludedAgents[0]); i++) {
+        assert(!rn_gate_allowlist_lookup(excludedAgents[i], "/nonexistent/rednavi/allowlist.txt"));
+        assert(!rn_gate_allowlist_lookup(excludedAgents[i], "RedNaviMTL/allowlist.txt"));
+    }
+
+    // 3c. Bounded per-process denylist (!ProcessName in rednavi-on and dedicated rednavi-deny).
+    //     Negation beats positive listing, overrides allowlist/gate=2/RN_METAL_COMPUTE,
+    //     bare "!" is rejected as invalid, and hostile/unreadable deny files do not kill allowlist.
+    tf = fopen(tmpPath, "w");
+    assert(tf);
+    fputs("# inline negation test\nFinder\n!Finder\n!Spotlight\nTerminal\n", tf);
+    fclose(tf);
+    assert(rn_read_shared_on_state(tmpPath, "Finder") == RN_SHARED_ON_EXCLUDED);
+    assert(rn_read_shared_on_state(tmpPath, "Spotlight") == RN_SHARED_ON_EXCLUDED);
+    assert(rn_read_shared_on_state(tmpPath, "Terminal") == RN_SHARED_ON_LISTED);
+    assert(rn_read_shared_on_state(tmpPath, "Dock") == RN_SHARED_ON_UNLISTED);
+    assert(!rn_gate_allowlist_lookup("Finder", tmpPath));
+    assert(rn_gate_allowlist_lookup("Terminal", tmpPath));
+    unlink(tmpPath);
+
+    // Negation-only rednavi-on must NOT act like an empty file (which admits all under gate=-1).
+    tf = fopen(tmpPath, "w");
+    assert(tf);
+    fputs("!BadApp\n", tf);
+    fclose(tf);
+    assert(rn_read_shared_on_state(tmpPath, "BadApp") == RN_SHARED_ON_EXCLUDED);
+    assert(rn_read_shared_on_state(tmpPath, "OtherApp") == RN_SHARED_ON_UNLISTED);
+    assert(!rn_gate_eval(NO, NO, -1, NO, rn_read_shared_on_state(tmpPath, "OtherApp")));
+    assert(rn_gate_eval(NO, NO, -1, YES, rn_read_shared_on_state(tmpPath, "WindowServer")));
+    unlink(tmpPath);
+
+    // Bare "!" line is malformed and must fail as RN_SHARED_ON_INVALID.
+    tf = fopen(tmpPath, "w");
+    assert(tf);
+    fputs("Finder\n!\n", tf);
+    fclose(tf);
+    assert(rn_read_shared_on_state(tmpPath, "Finder") == RN_SHARED_ON_INVALID);
+    unlink(tmpPath);
+
+    // Denylist precedence matrix via rn_gate_eval_ex / rn_process_denied.
+    assert(rn_process_denied(RN_SHARED_ON_EXCLUDED, RN_SHARED_ON_MISSING));
+    assert(rn_process_denied(RN_SHARED_ON_MISSING, RN_SHARED_ON_LISTED));
+    assert(rn_process_denied(RN_SHARED_ON_LISTED, RN_SHARED_ON_EXCLUDED));
+    assert(!rn_process_denied(RN_SHARED_ON_LISTED, RN_SHARED_ON_UNLISTED));
+    assert(!rn_process_denied(RN_SHARED_ON_MISSING, RN_SHARED_ON_DENIED));
+    assert(!rn_process_denied(RN_SHARED_ON_MISSING, RN_SHARED_ON_INVALID));
+    // Denied process is refused even under gate=2, allowlist, or RN_METAL_COMPUTE=1.
+    assert(!rn_gate_eval_ex(NO, NO, 2, YES, RN_SHARED_ON_EXCLUDED, RN_SHARED_ON_MISSING));
+    assert(!rn_gate_eval_ex(NO, YES, 2, YES, RN_SHARED_ON_LISTED, RN_SHARED_ON_LISTED));
+    assert(!rn_gate_eval_ex(NO, YES, 1, YES, RN_SHARED_ON_MISSING, RN_SHARED_ON_EXCLUDED));
+    assert(!rn_gate_eval_ex(NO, NO, -1, YES, RN_SHARED_ON_EMPTY, RN_SHARED_ON_LISTED));
+    // Unlisted, sandbox-denied (EACCES), or invalid/symlink deny file does not block allowlisted apps.
+    assert(rn_gate_eval_ex(NO, NO, 2, NO, RN_SHARED_ON_MISSING, RN_SHARED_ON_UNLISTED));
+    assert(rn_gate_eval_ex(NO, NO, 1, YES, RN_SHARED_ON_DENIED, RN_SHARED_ON_DENIED));
+    assert(rn_gate_eval_ex(NO, NO, 1, YES, RN_SHARED_ON_MISSING, RN_SHARED_ON_INVALID));
+
     // 4. Worker-alias normalization (ADA-002 / PI-008).
     char norm[64];
     rn_normalize_process_name("SimMetalHost (iPhone 16)", norm, sizeof(norm));
@@ -1501,6 +1572,124 @@ static void test_aggregate_selector_refusal(void) {
     const SEL prot = sel_registerName("protectionOptions");
     assert(rn_resolve_device_selector([RNHostSelectorProbe class], prot, NO));
     assert(class_getInstanceMethod([RNHostSelectorProbe class], prot) != NULL);
+}
+
+static NSData *rn_test_metallib_with_extern(void) {
+    // 2 entries: type 2 (kernel "k0") and type 3 (extern "_ext0").
+    const struct { const char *name; uint8_t type; } specs[2] = {
+        {"k0", 2},
+        {"_ext0", 3},
+    };
+    NSMutableData *entries = [NSMutableData data];
+    for (unsigned i = 0; i < 2; i++) {
+        const unsigned nameLen = (unsigned)strlen(specs[i].name) + 1;
+        const uint32_t size = 4 + (6 + nameLen) + 7 + 30 + 14 + 4;
+        const uint16_t l16 = (uint16_t)nameLen, l1 = 1, l24 = 24, l8 = 8;
+        const uint64_t offt[3] = {0, 0, 0}, mdsz = 4;
+        NSMutableData *e = [NSMutableData data];
+        [e appendBytes:&size length:4];
+        [e appendBytes:"NAME" length:4]; [e appendBytes:&l16 length:2]; [e appendBytes:specs[i].name length:nameLen];
+        [e appendBytes:"TYPE" length:4]; [e appendBytes:&l1 length:2]; [e appendBytes:&specs[i].type length:1];
+        [e appendBytes:"OFFT" length:4]; [e appendBytes:&l24 length:2]; [e appendBytes:offt length:24];
+        [e appendBytes:"MDSZ" length:4]; [e appendBytes:&l8 length:2]; [e appendBytes:&mdsz length:8];
+        [e appendBytes:"ENDT" length:4];
+        assert(e.length == size);
+        [entries appendData:e];
+    }
+    NSMutableData *lib = [NSMutableData dataWithLength:0x58];
+    uint8_t *h = lib.mutableBytes;
+    memcpy(h, "MTLB", 4);
+    const uint64_t flOff = 0x58, flSize = entries.length, bcOff = 0x58 + 4 + entries.length, bcSize = 4;
+    memcpy(h + 0x18, &flOff, 8); memcpy(h + 0x20, &flSize, 8); memcpy(h + 0x48, &bcOff, 8); memcpy(h + 0x50, &bcSize, 8);
+    const uint32_t cnt = 2;
+    [lib appendBytes:&cnt length:4];
+    [lib appendData:entries];
+    [lib appendBytes:"BC\xC0\xDE" length:4];
+    return lib;
+}
+
+static void test_desktop_ui_spi_fixes(void) {
+    // 1. RedNaviMTLTexture must refuse -length (matching MTLIOAccelTexture) so QuartzCore's
+    //    respondsToSelector:@selector(length) probe does not misclassify textures as buffers.
+    assert(!rn_resolve_default([RedNaviMTLTexture class], @selector(resolveInstanceMethod:), @selector(length)));
+    RedNaviMTLTexture *rootTex = [RedNaviMTLTexture new];
+    assert(![rootTex respondsToSelector:@selector(length)]);
+
+    // 2. RedNaviMTLTexture isDrawable and didModifyData (root and child view, mock-safe).
+    rootTex->isDrawable_ = YES;
+    rootTex->surfSeedValid = YES;
+    rootTex->seedClean = 12;
+    assert([rootTex isDrawable] == YES);
+    RedNaviMTLTexture *childView = [RedNaviMTLTexture new];
+    childView->parent = rootTex;
+    childView->isDrawable_ = rootTex->isDrawable_;
+    assert([childView isDrawable] == YES);
+    [childView didModifyData];
+    assert(rootTex->surfSeedValid == NO && rootTex->seedClean == 0);
+    assert(rootTex.globalTraceObjectID != 0 && childView.globalTraceObjectID != 0);
+    assert(rootTex.globalTraceObjectID != childView.globalTraceObjectID);
+
+    // 3. RedNaviMTLFunction bitCodeHash returns the real 32-byte SHA-256 digest pointer.
+    RedNaviMTLFunction *fn = [RedNaviMTLFunction new];
+    fn->bitcode = [NSData dataWithBytes:"BC\xC0\xDEtest" length:8];
+    uint8_t expectedSha[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(fn->bitcode.bytes, (CC_LONG)fn->bitcode.length, expectedSha);
+    const void *hashPtr = [fn bitCodeHash];
+    assert(hashPtr != NULL && memcmp(hashPtr, expectedSha, CC_SHA256_DIGEST_LENGTH) == 0);
+
+    // 4. RedNaviMTLLibrary externFunctionNames returns @[] on ordinary libs and TYPE=3 names on extern libs.
+    RedNaviMTLLibrary *emptyLib = [RedNaviMTLLibrary new];
+    assert([emptyLib.externFunctionNames isKindOfClass:[NSArray class]] && emptyLib.externFunctionNames.count == 0);
+    NSError *err = nil;
+    RedNaviMTLLibrary *extLib = [[RedNaviMTLLibrary alloc] initWithDevice:nil data:rn_test_metallib_with_extern() error:&err];
+    assert(extLib && !err);
+    assert(extLib.functionNames.count == 2);
+    assert(extLib.externFunctionNames.count == 1 && [extLib.externFunctionNames[0] isEqualToString:@"_ext0"]);
+
+    // 5. RedNaviMTLCommandQueue priority SPI methods return NO directly; globalTraceObjectID is unique/non-zero.
+    RedNaviMTLCommandQueue *q = [[RedNaviMTLCommandQueue alloc] initWithDevice:nil];
+    assert(![q setGPUPriority:1]);
+    assert(![q setGPUPriority:1 offset:0]);
+    assert(![q setBackgroundGPUPriority:1]);
+    assert(![q setBackgroundGPUPriority:1 offset:0]);
+    assert(q.globalTraceObjectID != 0);
+    RedNaviMTLCommandBuffer *cb = (RedNaviMTLCommandBuffer *)[q commandBuffer];
+    assert(cb && cb.globalTraceObjectID != 0 && cb.globalTraceObjectID != q.globalTraceObjectID);
+    RedNaviMTLComputeCommandEncoder *ce = [[RedNaviMTLComputeCommandEncoder alloc] initWithCommandBuffer:cb];
+    RedNaviMTLBlitCommandEncoder *be = [[RedNaviMTLBlitCommandEncoder alloc] initWithCommandBuffer:cb];
+    RedNaviMTLRenderCommandEncoder *re = [[RedNaviMTLRenderCommandEncoder alloc] initWithCommandBuffer:cb pass:[RNRenderPass new]];
+    assert(ce.globalTraceObjectID != 0 && be.globalTraceObjectID != 0 && re.globalTraceObjectID != 0);
+
+    // 6. Protocol type lookup covers MTLLibrarySPI / MTLFunctionSPI / MTLTextureSPI.
+    assert(rn_selector_types(@selector(externFunctionNames)) != NULL);
+    assert(rn_selector_types(@selector(bitCodeHash)) != NULL);
+    assert(rn_selector_types(@selector(didModifyData)) != NULL);
+    assert(rn_selector_types(@selector(isDrawable)) != NULL);
+
+    // 7. Stitched-library SPI overrides are installed on the device class so private CoreImage
+    //    stitching entry points cannot fall through to _MTLDevice and dereference NULL.
+    static Class stitchDevCls = Nil;
+    if (!stitchDevCls) {
+        stitchDevCls = objc_allocateClassPair([NSObject class], "RNHostStitchDeviceProbe", 0);
+        assert(stitchDevCls != Nil);
+        rn_compute_install(stitchDevCls, [NSObject class]);
+        objc_registerClassPair(stitchDevCls);
+    }
+    const char *const stitchSels[] = {
+        "newLibraryWithStitchedDescriptor:error:",
+        "newLibraryWithStitchedDescriptor:completionHandler:",
+        "newLibraryWithStitchedDescriptorSPI:error:",
+        "newLibraryWithStitchedDescriptor:destinationBinaryArchive:error:",
+        "newLibraryWithDAG:functions:error:",
+        "newLibraryWithCIFilters:imageFilterFunctionInfo:error:",
+        "newLibraryWithImageFilterFunctionsSPI:imageFilterFunctionInfo:error:",
+    };
+    for (size_t i = 0; i < sizeof(stitchSels) / sizeof(stitchSels[0]); i++) {
+        assert(class_getInstanceMethod(stitchDevCls, sel_registerName(stitchSels[i])) != NULL);
+    }
+    // Even after rn_compute_install attaches rn_add_default_resolver to RedNaviMTLTexture,
+    // respondsToSelector:@selector(length) must still answer NO.
+    assert(![rootTex respondsToSelector:@selector(length)]);
 }
 
 @interface RNHostFakeGLFunction : NSObject {
@@ -4826,6 +5015,7 @@ int main(int argc, char **argv, char **envp) {
         test_gate_policy();
         test_sim_env_admission();
         test_aggregate_selector_refusal();
+        test_desktop_ui_spi_fixes();
         test_display_role_and_quarantine_ledger();
         test_blit_overlap_and_alignment();
         test_default_library_and_gl_carrier_errors();

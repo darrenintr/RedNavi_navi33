@@ -11,12 +11,16 @@ typedef enum {
     RN_SHARED_ON_LISTED,
     RN_SHARED_ON_UNLISTED,
     RN_SHARED_ON_INVALID,
+    RN_SHARED_ON_EXCLUDED,
 } rn_shared_on_state;
 
 typedef void (*rn_env_setter_fn)(const char *key, const char *value, void *ctx);
 
 rn_shared_on_state rn_read_shared_on_state(const char *path, const char *name);
 int rn_parse_boot_arg_gate(const char *bootargs);
+bool rn_process_denied(rn_shared_on_state sharedOn, rn_shared_on_state denyFile);
+bool rn_gate_eval_ex(bool offFilePresent, bool envCompute, int bootGate, bool inAllowlist,
+                     rn_shared_on_state sharedOn, rn_shared_on_state denyFile);
 bool rn_gate_eval(bool offFilePresent, bool envCompute, int bootGate, bool inAllowlist, rn_shared_on_state sharedOn);
 void rn_normalize_process_name(const char *process, char *out, size_t cap);
 size_t rn_load_sim_env_file(const char *path, uid_t expected_uid, rn_env_setter_fn setter, void *ctx);

@@ -108,6 +108,16 @@ static BOOL rn_gate_allowlist_lookup(const char *name, const char *bundlePath) {
         "Antigravity",
         "Antigravity Helper",
         "Antigravity Helper (GPU)",
+        "Finder",
+        "Dock",
+        "com.apple.dock.extra",
+        "DockHelper",
+        "ControlCenter",
+        "NotificationCenter",
+        "Spotlight",
+        "System Settings",
+        "Terminal",
+        "WindowManager",
     };
     for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
         if (!strcmp(name, allowed[i])) return YES;
@@ -170,7 +180,10 @@ static BOOL rn_gate(void) {
         if (bootGate < 0) bootGate = rn_ioreg_metal_gate();
         const BOOL inAllowlist = rn_gate_default_allowlist(name);
         const rn_shared_on_state sharedOn = rn_read_shared_on_state("/Users/Shared/rednavi-on", name);
-        on = rn_gate_eval(offFilePresent, envCompute, bootGate, inAllowlist, sharedOn);
+        const rn_shared_on_state denyFile = rn_read_shared_on_state("/Users/Shared/rednavi-deny", name);
+        if (rn_process_denied(sharedOn, denyFile))
+            rn_log("admission: process %s excluded by per-process denylist", name);
+        on = rn_gate_eval_ex(offFilePresent, envCompute, bootGate, inAllowlist, sharedOn, denyFile);
     });
     return on;
 }
@@ -709,6 +722,7 @@ static BOOL rn_copy_to_caller(void *dst, const void *src, size_t n) {
 #endif
 }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 @end
 
 // Textures reside in RADV memory. CPU-accessible subresources use staging,
@@ -853,6 +867,7 @@ static int rn_pipeline_depth_format(MTLPixelFormat depth, MTLPixelFormat stencil
     unsigned seedClean;                           // the comparisons of this surface that found no violation: the seed of the surface is trusted after enough of them
     BOOL displayScan;                             // one of CoreDisplay's scanout surfaces (IOSurfaceName "CoreDisplay Scanout"): its render passes go straight into the display's own memory
     BOOL zeroCopy;                                // the image is the IOSurface's own memory (rn_vk_image_from_host): no copy in either direction
+    BOOL isDrawable_;                             // MTLTextureDescriptor/MTLTextureSPI isDrawable flag (CAMetalLayer drawables)
     NSUInteger surfPlane;                         // the plane of a multi-planar surface this texture shows (0 for the others)                               // set for a texture made from an IOSurface: copied in and out at the borders of a command buffer
     RedNaviMTLTexture *parent;                       // a texture view: the texture it is a view of (it shares its image, memory and host copy)
     MTLTextureSwizzleChannels swz;
@@ -1134,6 +1149,9 @@ static BOOL rn_slice_rows(RedNaviMTLTexture *t, NSUInteger slice, MTLOrigin *o) 
     texel = rn_vk_format_texel_bytes(f); blockDim = bdim ? bdim : 1;
     ttype = desc.textureType; alen = desc.arrayLength; levels = a.levels; samples = a.samples;
     swz = descSwz;
+    SEL drawableSel = @selector(isDrawable);
+    if ([desc respondsToSelector:drawableSel])
+        isDrawable_ = ((BOOL (*)(id, SEL))objc_msgSend)(desc, drawableSel);
     heapOwner = owner;
     site_ = rn_site_enter('T');
     const unsigned long byteEst = ((unsigned long)(w + blockDim - 1) / blockDim) * ((unsigned long)(h + blockDim - 1) / blockDim) * self->d * texel;
@@ -1684,6 +1702,7 @@ static BOOL rn_surface_uses_gpu_writeback(const RedNaviMTLTexture *t, const RNEn
     t->swz = effectiveSwz;
     t->zeroCopy = zeroCopy;
     t->displayScan = displayScan;
+    t->isDrawable_ = isDrawable_;
     return t;
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)newPf { return (id)[self viewWithPixelFormat:newPf swizzle:NULL]; }
@@ -1724,11 +1743,30 @@ static BOOL rn_whole_view(RedNaviMTLTexture *t, MTLTextureType type, NSRange lev
 - (NSUInteger)arrayLength { return alen ? alen : 1; }
 - (MTLTextureUsage)usage { return usage_; }
 - (BOOL)isShareable { return NO; }
+- (BOOL)isDrawable { return isDrawable_; }
 - (BOOL)isFramebufferOnly { return NO; }
 - (BOOL)allowGPUOptimizedContents { return NO; }
 - (BOOL)isSparse { return NO; }
 - (NSUInteger)firstMipmapInTail { return 0; }
 - (NSUInteger)tailSizeInBytes { return 0; }
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
+- (void)didModifyData {
+    if (parent) { [parent didModifyData]; return; }
+    surfSeedValid = NO;
+    seedClean = 0;
+    if (!img) return;
+    rn_vk_image_clear_gpu_seed(img);
+    if (surf) {
+        rn_vk *vk = rn_vk_shared();
+        rn_vk_image_set_surface_seed(img, 0, 0, seedUntrusted ? 1 : 0, 0);
+        if (vk) {
+            rn_vk_image_invalidate_host_bindings(vk, img);
+            rn_vk_invalidate_cached_surface(vk, surfId, (uint32_t)surfPlane);
+        }
+    } else if (!srcBuf && !srcBase) {
+        rn_vk_image_host_wrote(img);
+    }
+}
 - (void *)subresource:(NSUInteger)level slice:(NSUInteger)slice extent:(MTLSize *)extent {
     if ([self isAliasable] || level >= levels || slice >= (rn_texture_cube_type(ttype) ? 6 * alen : alen)) return NULL;
     if (!rn_vk_image_sync_to_host(rn_vk_shared(), img)) return NULL;
@@ -1835,6 +1873,7 @@ static BOOL rn_heap_is_aliased(id<MTLHeap> heap) {
 - (NSUInteger)usedSize { return rn_vk_heap_used(backingMemory); }
 - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment { return rn_vk_heap_available(backingMemory, alignment); }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 - (id<MTLBuffer>)bufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options placement:(uint64_t)offset {
     if ((options & (MTLResourceStorageModeMask | MTLResourceCPUCacheModeMask)) !=
         (self.resourceOptions & (MTLResourceStorageModeMask | MTLResourceCPUCacheModeMask))) return nil;
@@ -3019,7 +3058,8 @@ static float rn_stub_float(id self, SEL _cmd) { return 0; }
 static double rn_stub_double(id self, SEL _cmd) { return 0; }
 static const char *rn_selector_types(SEL sel) {
     static const char *const protos[] = {"MTLDevice", "MTLDeviceSPI", "MTLTexture", "MTLTextureSPI", "MTLResource", "MTLResourceSPI", "MTLBuffer", "MTLBufferSPI", "MTLCommandQueue", "MTLCommandQueueSPI", "MTLCommandBuffer",
-        "MTLCommandBufferSPI", "MTLCommandEncoder", "MTLRenderCommandEncoder", "MTLRenderCommandEncoderSPI", "MTLComputeCommandEncoder", "MTLBlitCommandEncoder", "MTLLibrary", "MTLFunction",
+        "MTLCommandBufferSPI", "MTLCommandEncoder", "MTLRenderCommandEncoder", "MTLRenderCommandEncoderSPI", "MTLComputeCommandEncoder", "MTLComputeCommandEncoderSPI", "MTLBlitCommandEncoder", "MTLBlitCommandEncoderSPI",
+        "MTLLibrary", "MTLLibrarySPI", "MTLFunction", "MTLFunctionSPI",
         "MTLRenderPipelineState", "MTLComputePipelineState", "MTLSamplerState", "MTLDepthStencilState", "MTLSharedEvent", "MTLEvent", "MTLDrawable", "MTLHeap", "MTLHeapSPI"};
     for (unsigned i = 0; i < sizeof(protos) / sizeof(protos[0]); i++) {
         Protocol *p = objc_getProtocol(protos[i]);
@@ -3037,8 +3077,8 @@ static const char *rn_selector_types(SEL sel) {
 // - protectionOptions / setProtectionOptions: memory protection is not implemented,
 //   so zero IS the truthful value of the getter, and the setter has nothing to apply.
 // - setOverrideTriple: the plug-in does not cross-compile AIR for another triple.
-// - setSubmissionQueue: / setCompletionQueue: / setGPUPriority: queue-lifetime and
-//   priority hints; ignoring them costs scheduling quality, never correctness.
+// - setSubmissionQueue: / setCompletionQueue: / setGPUPriority: / setBackgroundGPUPriority:
+//   queue-lifetime and priority hints; ignoring them costs scheduling quality, never correctness.
 // - setResponsibleProcess: ownership bookkeeping for the capture tools.
 // Every one of them is either a void setter (no success encoding exists, a no-op is
 // the honest answer) or a getter whose zero is the fact. A selector NOT in this
@@ -3047,12 +3087,18 @@ static const char *rn_selector_types(SEL sel) {
 // conformance lanes treat unaudited stubs as deviations to review (ADA-026).
 static const char *const rn_audited_stubs[] = {
     "protectionOptions", "setProtectionOptions:", "setOverrideTriple:",
-    "setSubmissionQueue:", "setGPUPriority:", "setCompletionQueue:", "setResponsibleProcess:",
+    "setSubmissionQueue:", "setGPUPriority:", "setGPUPriority:offset:",
+    "setBackgroundGPUPriority:", "setBackgroundGPUPriority:offset:",
+    "setCompletionQueue:", "setResponsibleProcess:",
 };
 static BOOL rn_resolve_default_for(Class target, SEL sel, BOOL isClassMethod) {
     // -originalObject belongs to Metal's tool and capture wrappers (as for the device in plugin.m): AppleMetalOpenGLRenderer asks respondsToSelector: and then talks to the answer, so
     // a stub answering nil sent its texture bindings to nil (2026-11-21). Not answering it makes the caller use the object itself.
     if (sel == sel_registerName("originalObject")) return NO;
+    // MTLIOAccelTexture / MTLIOAccelResource do not respond to -length (only MTLBuffer does).
+    // QuartzCore probes respondsToSelector:@selector(length) on resources; installing a zero stub
+    // falsely reports RedNaviMTLTexture as buffer-like with length 0.
+    if (!isClassMethod && target == [RedNaviMTLTexture class] && sel == @selector(length)) return NO;
     const char *types = isClassMethod ? NULL : rn_selector_types(sel);
     const char *r = types ? types : "Q16@0:8";
     while (*r == 'r' || *r == 'n' || *r == 'N' || *r == 'o' || *r == 'O' || *r == 'R' || *r == 'V') r++;
@@ -3732,6 +3778,7 @@ static RNFenceOp *rn_fence_op(id<MTLDevice> device, id<MTLFence> fence, BOOL wai
 - (void)waitForFence:(id<MTLFence>)fence { [cb->records addObject:rn_fence_op(cb->dev, fence, YES)]; }
 - (NSString *)label { return label_; }
 - (void)setLabel:(NSString *)l { label_ = [l copy]; if (info) info->label_ = label_; }
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 - (MTLDispatchType)dispatchType { return dispatchType_; }
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state { pso = (RedNaviMTLComputePipelineState *)state; }
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
@@ -4423,6 +4470,7 @@ static NSString *rn_run_blit(RNBlit *b) {
 - (id<MTLDevice>)device { return cb->dev; }
 - (NSString *)label { return label_; }
 - (void)setLabel:(NSString *)l { label_ = [l copy]; if (info) info->label_ = label_; }
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 - (RNBlit *)add:(int)kind {
     RNBlit *b = [RNBlit new];
     b->kind = kind;
@@ -4654,6 +4702,7 @@ static id<MTLRenderPipelineState> _Nullable rn_mtl4_resolve_render_pipeline(id<M
 #endif
 - (NSString *)label { return label_; }
 - (void)setLabel:(NSString *)l { label_ = [l copy]; if (info) info->label_ = label_; }
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
 #if __has_include(<Metal/MTL4CommandQueue.h>)
     inheritsColorAttachmentMapping = rn_mtl4_pipeline_inherits_color_mapping(state);
@@ -5040,6 +5089,7 @@ static id<MTLRenderPipelineState> _Nullable rn_mtl4_resolve_render_pipeline(id<M
 - (id<MTLDevice>)device { return [master commandBuffer]->dev; }
 - (NSString *)label { return label_; }
 - (void)setLabel:(NSString *)l { label_ = [l copy]; [master noteLabel:label_]; }
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 - (void)insertDebugSignpost:(NSString *)string { [master insertDebugSignpost:string]; }
 - (void)pushDebugGroup:(NSString *)string {}
 - (void)popDebugGroup {}
@@ -7185,6 +7235,7 @@ static BOOL rn_copy_split_plane(rn_vk *vk, rn_vk_render_batch *batch, NSMutableA
 - (BOOL)retainedReferences { return YES; }
 - (NSString *)label { return label_; }
 - (void)setLabel:(NSString *)l { label_ = [l copy]; }
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 - (MTLCommandBufferStatus)status { return st; }
 // With the encoder execution status option the error carries the state of every encoder, told from where the command buffer was when it first failed.
 - (NSError *)error {
@@ -9121,6 +9172,11 @@ static RedNaviMTLTexture *rn_texture_over_bytes(id<MTLDevice> dev, MTLTextureDes
     return (id)buffer;
 }
 - (void)insertDebugCaptureBoundary {}
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
+- (BOOL)setGPUPriority:(NSUInteger)priority { (void)priority; return NO; }
+- (BOOL)setGPUPriority:(NSUInteger)priority offset:(uint16_t)offset { (void)priority; (void)offset; return NO; }
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority { (void)priority; return NO; }
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority offset:(uint16_t)offset { (void)priority; (void)offset; return NO; }
 @end
 
 
@@ -9384,6 +9440,11 @@ static RedNaviMTLFunction *rn_gl_function(id f, id<MTLDevice> dev, NSString **wh
 - (NSArray *)stageInputAttributes { return nil; }
 - (NSDictionary<NSString *, MTLFunctionConstant *> *)functionConstantsDictionary { return @{}; }
 - (MTLFunctionOptions)options { return MTLFunctionOptionNone; }
+- (const void *)bitCodeHash {
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    rn_function_bitcode_sha256(self, digest);
+    return self->bitcodeSha256;
+}
 // An encoder for the argument buffer at a buffer index, from the translator's layout query. nil when the translator has no such query, the index holds no argument buffer, or the
 // layout is anything but flat inline constants.
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)bufferIndex {
@@ -9453,6 +9514,7 @@ static RedNaviMTLFunction *rn_gl_function(id f, id<MTLDevice> dev, NSString **wh
     NSData *data;
     NSMutableDictionary<NSString *, RedNaviMTLFunction *> *funcs;
     NSArray<NSString *> *names;
+    NSArray<NSString *> *externNames;
     NSString *label_;
     uint32_t msTexMask;
 }
@@ -9494,6 +9556,7 @@ static RedNaviMTLFunction *rn_gl_function(id f, id<MTLDevice> dev, NSString **wh
     }
     dev = d; data = blob; funcs = [NSMutableDictionary new];
     NSMutableArray *nm = [NSMutableArray new];
+    NSMutableArray *ext = [NSMutableArray new];
     for (unsigned i = 0; i < cnt; i++) {
         RedNaviMTLFunction *f = [RedNaviMTLFunction new];
         f->name = [NSString stringWithUTF8String:fn[i].name];
@@ -9506,8 +9569,10 @@ static RedNaviMTLFunction *rn_gl_function(id f, id<MTLDevice> dev, NSString **wh
         f->dev = d;
         funcs[f->name] = f;
         [nm addObject:f->name];
+        if (fn[i].type == 3) [ext addObject:f->name];
     }
     names = nm;
+    externNames = ext;
     rn_log("library: %u functions", cnt);
     return self;
 }
@@ -9515,6 +9580,7 @@ static RedNaviMTLFunction *rn_gl_function(id f, id<MTLDevice> dev, NSString **wh
 - (NSString *)label { return label_; }
 - (void)setLabel:(NSString *)l { label_ = [l copy]; }
 - (NSArray<NSString *> *)functionNames { return names; }
+- (NSArray<NSString *> *)externFunctionNames { return externNames ?: @[]; }
 - (MTLLibraryType)type { return MTLLibraryTypeExecutable; }
 - (NSString *)installName { return nil; }
 - (id<MTLFunction>)newFunctionWithName:(NSString *)functionName {
@@ -11377,6 +11443,7 @@ void rn_compute_install(Class k, Class sup) {
         Method ms = class_getInstanceMethod(sup, ss), ma = class_getInstanceMethod(sup, sa);
         typedef uintptr_t (*imp_stitch)(id, SEL, id, NSError **);
         typedef void (*imp_stitch_async)(id, SEL, id, id);
+        typedef uintptr_t (*imp_stitch3)(id, SEL, id, void *, NSError **);
         imp_stitch os = ms ? (imp_stitch)method_getImplementation(ms) : NULL;
         imp_stitch_async oa = ma ? (imp_stitch_async)method_getImplementation(ma) : NULL;
         static NSError *(^unsupported)(void) = ^NSError *{
@@ -11394,6 +11461,35 @@ void rn_compute_install(Class k, Class sup) {
             NSError *e = unsupported();
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ ((void (^)(id, NSError *))handler)(nil, e); });
         }), ma ? method_getTypeEncoding(ma) : "v32@0:8@16@?24");
+        // Private SPI stitching / CoreImage DAG entry points on _MTLDevice / MTLIOAccelDevice also
+        // read private _MTLFunction ivars and dereference NULL if allowed to fall through.
+        SEL sspi = sel_registerName("newLibraryWithStitchedDescriptorSPI:error:");
+        Method mspi = class_getInstanceMethod(sup, sspi);
+        imp_stitch ospi = mspi ? (imp_stitch)method_getImplementation(mspi) : NULL;
+        class_addMethod(k, sspi, imp_implementationWithBlock(^uintptr_t(id self, id desc, NSError **error) {
+            if (!rn_gate()) return ospi ? ospi(self, sspi, desc, error) : 0;
+            rn_log("newLibraryWithStitchedDescriptorSPI: not supported, answering an error");
+            if (error) *error = unsupported();
+            return 0;
+        }), mspi ? method_getTypeEncoding(mspi) : "@32@0:8@16^@24");
+        const char *const stitch3Sels[] = {
+            "newLibraryWithStitchedDescriptor:destinationBinaryArchive:error:",
+            "newLibraryWithDAG:functions:error:",
+            "newLibraryWithCIFilters:imageFilterFunctionInfo:error:",
+            "newLibraryWithImageFilterFunctionsSPI:imageFilterFunctionInfo:error:",
+        };
+        for (size_t i = 0; i < sizeof(stitch3Sels) / sizeof(stitch3Sels[0]); i++) {
+            const char *sname = stitch3Sels[i];
+            SEL s = sel_registerName(sname);
+            Method m = class_getInstanceMethod(sup, s);
+            imp_stitch3 orig = m ? (imp_stitch3)method_getImplementation(m) : NULL;
+            class_addMethod(k, s, imp_implementationWithBlock(^uintptr_t(id self, id arg0, void *arg1, NSError **error) {
+                if (!rn_gate()) return orig ? orig(self, s, arg0, arg1, error) : 0;
+                rn_log("%s not supported, answering an error", sname);
+                if (error) *error = unsupported();
+                return 0;
+            }), m ? method_getTypeEncoding(m) : "@40@0:8@16@24^@32");
+        }
     }
     // Capabilities. The base class answers these from tables its own driver fills in, which a device made by this plug-in does not have (calling -supportsFamily: ended in a call through
     // a null pointer inside QuartzCore's Metal context setup), so they are answered here: what a discrete RDNA 3 card on macOS supports as far as the plug-in and the translator go (nothing here is read from the card; checked on the 7800 XT only). The Apple

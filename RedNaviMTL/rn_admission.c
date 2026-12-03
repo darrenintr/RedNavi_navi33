@@ -7,7 +7,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-// Both admission files use the same bounded line format.
+// Admission allowlist and denylist files share the same bounded line format.
+// Lines starting with '#' are comments. Lines starting with '!' exclude the
+// named process (negation beats positive listing within the same file; a bare
+// "!" line is malformed and rejects the file as RN_SHARED_ON_INVALID).
 rn_shared_on_state rn_read_shared_on_state(const char *path, const char *name) {
     if (!path || !*path) return RN_SHARED_ON_MISSING;
     const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
@@ -29,7 +32,7 @@ rn_shared_on_state rn_read_shared_on_state(const char *path, const char *name) {
     }
     char line[128];
     size_t length = 0, bytes = 0;
-    bool listed = false, any = false, valid = true;
+    bool listed = false, excluded = false, any = false, valid = true;
     for (;;) {
         const int c = fgetc(f);
         if (c == 0 || (c != EOF && ++bytes > maxBytes)) { valid = false; break; }
@@ -42,14 +45,21 @@ rn_shared_on_state rn_read_shared_on_state(const char *path, const char *name) {
         line[length] = 0;
         if (strchr(line, '\r')) { valid = false; break; }
         if (length && line[0] != '#') {
-            any = true;
-            if (name && !strcmp(line, name)) listed = true;
+            if (line[0] == '!') {
+                if (length == 1) { valid = false; break; }
+                any = true;
+                if (name && !strcmp(line + 1, name)) excluded = true;
+            } else {
+                any = true;
+                if (name && !strcmp(line, name)) listed = true;
+            }
         }
         length = 0;
         if (c == EOF) { valid = !ferror(f); break; }
     }
     fclose(f);
     if (!valid) return RN_SHARED_ON_INVALID;
+    if (excluded) return RN_SHARED_ON_EXCLUDED;
     if (listed) return RN_SHARED_ON_LISTED;
     return any ? RN_SHARED_ON_UNLISTED : RN_SHARED_ON_EMPTY;
 }
@@ -73,14 +83,26 @@ int rn_parse_boot_arg_gate(const char *bootargs) {
     return found;
 }
 
-bool rn_gate_eval(bool offFilePresent, bool envCompute, int bootGate, bool inAllowlist, rn_shared_on_state sharedOn) {
+bool rn_process_denied(rn_shared_on_state sharedOn, rn_shared_on_state denyFile) {
+    return sharedOn == RN_SHARED_ON_EXCLUDED ||
+           denyFile == RN_SHARED_ON_LISTED ||
+           denyFile == RN_SHARED_ON_EXCLUDED;
+}
+
+bool rn_gate_eval_ex(bool offFilePresent, bool envCompute, int bootGate, bool inAllowlist,
+                     rn_shared_on_state sharedOn, rn_shared_on_state denyFile) {
     if (offFilePresent) return false;
     if (bootGate == 0) return false;
+    if (rn_process_denied(sharedOn, denyFile)) return false;
     if (bootGate == 2) return true;
     if (envCompute) return true;
     if (bootGate == 1) return inAllowlist || sharedOn == RN_SHARED_ON_LISTED;
     if (inAllowlist) return true;
     return sharedOn == RN_SHARED_ON_EMPTY || sharedOn == RN_SHARED_ON_LISTED;
+}
+
+bool rn_gate_eval(bool offFilePresent, bool envCompute, int bootGate, bool inAllowlist, rn_shared_on_state sharedOn) {
+    return rn_gate_eval_ex(offFilePresent, envCompute, bootGate, inAllowlist, sharedOn, RN_SHARED_ON_MISSING);
 }
 
 void rn_normalize_process_name(const char *process, char *out, size_t cap) {
