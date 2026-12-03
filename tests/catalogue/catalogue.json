@@ -1616,6 +1616,22 @@
       "classification_basis": "name-pattern and source scan"
     },
     {
+      "id": "host.navi33_dcn_vbl_irq",
+      "area": "display",
+      "kinds": [
+        "positive",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_dcn_vbl_irq_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
       "id": "host.asic",
       "area": "kernel-bringup",
       "kinds": [
@@ -1742,6 +1758,22 @@
       "lane": "host",
       "run": {
         "shell": "python3 -m unittest discover -s tests/host -p rn_identity_review_test.py"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.rn_desktop_admission_audit_test",
+      "area": "admission",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p rn_desktop_admission_audit_test.py"
       },
       "timeout_seconds": 120,
       "expected": "pass",
@@ -2046,6 +2078,22 @@
       "lane": "host",
       "run": {
         "shell": "python3 -m unittest discover -s tests/host -p navi33_irq_gate_test.py"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_dcn_vbl_irq_gate_test",
+      "area": "display",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p navi33_dcn_vbl_irq_gate_test.py"
       },
       "timeout_seconds": 120,
       "expected": "pass",

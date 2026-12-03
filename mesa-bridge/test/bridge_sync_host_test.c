@@ -32,6 +32,9 @@ static struct rn_uc_share_token mock_bo_token = {0x1122334455667788ull, 0x99aabb
 static struct rn_uc_share_token mock_sync_token = {0xaa00112233445566ull, 0xbb778899ccddeeffull};
 static struct rn_uc_syncobj_fence_import mock_last_import_fence;
 static struct rn_uc_fence_ref mock_export_fence = {0x42u, 0x1234u, RN_FENCE_PENDING, 0};
+static unsigned mock_shared_v2_calls;
+static struct rn_uc_shared_surface_req_v2 mock_last_shared_v2;
+static struct rn_uc_shared_surface_resp_v2 mock_shared_v2_resp;
 
 static kern_return_t mock_call(mach_port_t connection, uint32_t selector, const void *input,
                                size_t input_size, void *output, size_t *output_size)
@@ -194,6 +197,14 @@ static kern_return_t mock_call(mach_port_t connection, uint32_t selector, const 
       assert(input_size == sizeof(*in) && (!output_size || *output_size == 0));
       mock_last_import_fence = *in;
       mock_syncobj_import_fence_calls++;
+      return reply;
+   }
+   case RN_UC_SHARED_SURFACE: {
+      assert(input_size == sizeof(struct rn_uc_shared_surface_req_v2));
+      assert(output_size && *output_size == sizeof(struct rn_uc_shared_surface_resp_v2));
+      mock_last_shared_v2 = *(const struct rn_uc_shared_surface_req_v2 *)input;
+      mock_shared_v2_calls++;
+      *(struct rn_uc_shared_surface_resp_v2 *)output = mock_shared_v2_resp;
       return reply;
    }
    default:
@@ -459,6 +470,51 @@ int main(void)
           mock_last_import_fence.fence.seq == 0x1234u && mock_last_import_fence.fence.state == RN_FENCE_PENDING);
    assert(dev1.sync.import_sync_file(&dev1.sync, 9, -1) == 0 && mock_syncobj_import_fence_calls == 2 &&
           mock_last_import_fence.fence.state == RN_FENCE_SIGNALED);
+
+   /* Hardened shared-surface v2 capability gating and wire roundtrip */
+   {
+      uint32_t out_caps = 0;
+      last_dev = NULL;
+      assert(rn_bridge_caps(&out_caps) == -ENODEV);
+      last_dev = &dev1;
+      dev1.caps = RN_CAP_PRT | RN_CAP_SHARE;
+      assert(rn_bridge_caps(&out_caps) == 0 && out_caps == (RN_CAP_PRT | RN_CAP_SHARE));
+      struct rn_uc_shared_surface_req_v2 sreq = {
+         .op = RN_SHARED_SURF_RESERVE,
+         .iosurface_id = 42u,
+         .plane = 0u,
+         .format = 80u,
+         .width = 64u,
+         .height = 64u,
+         .bytes = 16384u,
+         .iosurface_seed = 0u,
+         .backing_addr = 0x100000000ull,
+         .backing_bytes = 16384ull,
+      };
+      struct rn_uc_shared_surface_resp_v2 sresp = {0};
+      assert(rn_bridge_shared_surface_v2(&sreq, &sresp) == -ENOTSUP && mock_shared_v2_calls == 0);
+
+      dev1.caps |= RN_CAP_SHARED_SURFACE;
+      assert(rn_bridge_caps(&out_caps) == 0 && (out_caps & RN_CAP_SHARED_SURFACE) != 0);
+      mock_shared_v2_resp = (struct rn_uc_shared_surface_resp_v2){
+         .status = 1u,
+         .bo_bytes = 16384u,
+         .generation = 0u,
+         .import_token = RN_SHARED_SURFACE_GRANT_TAG | (0x12345ull << 12),
+         .flags = RN_SHARED_SURF_FLAG_CONSUMER_ACTIVE,
+         .pad = 0u,
+      };
+      reply = KERN_SUCCESS;
+      assert(rn_bridge_shared_surface_v2(&sreq, &sresp) == 0 && mock_shared_v2_calls == 1);
+      assert(mock_last_shared_v2.backing_addr == 0x100000000ull && mock_last_shared_v2.backing_bytes == 16384ull);
+      assert(sresp.status == 1u && sresp.bo_bytes == 16384u &&
+             sresp.import_token == (RN_SHARED_SURFACE_GRANT_TAG | (0x12345ull << 12)) &&
+             sresp.flags == RN_SHARED_SURF_FLAG_CONSUMER_ACTIVE);
+      reply = kIOReturnNotPermitted;
+      assert(rn_bridge_shared_surface_v2(&sreq, &sresp) == -EPERM && mock_shared_v2_calls == 2);
+      reply = KERN_SUCCESS;
+      last_dev = NULL;
+   }
 
    close((int)bo_fd);
    close(sync_fd);

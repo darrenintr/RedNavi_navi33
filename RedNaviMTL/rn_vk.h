@@ -210,14 +210,24 @@ rn_vk_buffer *rn_vk_import_writeback_host(rn_vk *vk, void *address, size_t bytes
 rn_vk_buffer *rn_vk_import_host_buffer_rw(rn_vk *vk, void *address, size_t bytes);
 struct rn_uc_shared_surface_req;
 struct rn_uc_shared_surface_resp;
+struct rn_uc_shared_surface_req_v2;
+struct rn_uc_shared_surface_resp_v2;
+int rn_vk_bridge_caps(const rn_vk *vk, uint32_t *out_caps);
 int rn_vk_has_shared_surface(const rn_vk *vk);
 int rn_vk_shared_surface_call(rn_vk *vk, const struct rn_uc_shared_surface_req *req,
                               struct rn_uc_shared_surface_resp *resp);
+int rn_vk_has_shared_surface_v2(const rn_vk *vk);
+int rn_vk_shared_surface_call_v2(rn_vk *vk, const struct rn_uc_shared_surface_req_v2 *req,
+                                 struct rn_uc_shared_surface_resp_v2 *resp);
 rn_vk_buffer *rn_vk_import_host_buffer_rw_addressable(rn_vk *vk, void *address, size_t bytes);
 rn_vk_buffer *rn_vk_import_shared_vram(rn_vk *vk, uint64_t token, size_t bytes);
 rn_vk_buffer *rn_vk_image_shared_vram(rn_vk *vk, rn_vk_image *img, uint64_t token, size_t bytes);
 uint64_t rn_vk_image_shared_vram_gen(const rn_vk_image *img);
 void rn_vk_image_set_shared_vram_gen(rn_vk_image *img, uint64_t gen);
+int rn_vk_image_shared_export_try_probe(rn_vk_image *img, uint32_t seed);
+void rn_vk_image_shared_export_note_result(rn_vk_image *img, int accepted, uint32_t seed);
+int rn_vk_image_shared_query_try_probe(rn_vk_image *img, uint32_t seed, int eager);
+void rn_vk_image_shared_query_note_result(rn_vk_image *img, int hit, uint32_t seed);
 rn_vk_buffer *rn_vk_image_host_import(rn_vk *vk, rn_vk_image *img, void *address, size_t bytes);
 int rn_vk_image_host_import_refused(const rn_vk_image *img);
 rn_vk_buffer *rn_vk_image_host_writeback(rn_vk *vk, rn_vk_image *img, void *address, size_t bytes);

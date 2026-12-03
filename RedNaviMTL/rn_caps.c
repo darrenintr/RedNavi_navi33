@@ -106,6 +106,8 @@ static void rn_caps_init(void) {
     rn_caps_add("supportsFunctionPointers", 0, RN_CAPS_REFUSAL);
     rn_caps_add("supportsFunctionPointersFromRender", 0, RN_CAPS_REFUSAL);
     rn_caps_add("supportsDynamicLibraries", 0, RN_CAPS_REFUSAL);
+    rn_caps_add("supportsBinaryArchives", 0, RN_CAPS_REFUSAL);
+    rn_caps_add("supportsBinaryLibraries", 0, RN_CAPS_REFUSAL);
     rn_caps_add("supportsPrimitiveMotionBlur", 0, RN_CAPS_REFUSAL);
     rn_caps_add("supportsShaderBarycentricCoordinates", 0, RN_CAPS_REFUSAL);
     rn_caps_add("supportsWritableArrayOfTextures", 0, RN_CAPS_REFUSAL);

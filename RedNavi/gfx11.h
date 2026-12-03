@@ -296,6 +296,9 @@ struct rn_mes_wreg_result {
 // frame was answered and the acknowledge holds the bit of the VMID, 1 when
 // it was not answered, 2 when the card could not be asked at all.
 int rn_navi33_vm_invalidate_probe(struct rn_device *adev, u32 vmid, struct rn_navi33_vm_invalidate_result *out);
+// Fast production invalidation for an already-bound VMID on both GFXHUB (MES) and
+// MMHUB (engine 17 semaphore) without the diagnostic register/event-log probe.
+int rn_navi33_vm_invalidate_fast(struct rn_device *adev, u32 vmid);
 // Points the context of a VMID at its page table in VRAM and drops what the
 // TLBs hold for it. The invalidation goes through the GFX firmware, the way
 // Linux asks for it once the MES runs (gmc_v11_0_flush_gpu_tlb hands the
@@ -514,16 +517,17 @@ struct rn_navi33_irq_result {
     u32 me_int_cntl;        // CP_ME1_PIPE0_INT_CNTL
     u32 entries;            // the entries the card wrote since the ring was armed
     u32 eop_entries;        // the end-of-pipe interrupts among them
+    u32 dcn_vupdate_entries; // DCN 3.2.1 OTG0 VUPDATE_NO_LOCK (0x04 / 0x57) interrupts
+    u32 dcn_vstartup_entries; // DCN 3.2.1 OTG0 VSTARTUP (0x04 / 0x3C) interrupts
     u32 other_entries;      // the rest
     u32 last_client, last_src, last_ring_id, last_data0;
     u32 overflow;           // the card overran the ring: an entry was lost
     u32 processed;          // the byte pointer of the last entry that was read
     u32 error;
     // What the card wrote: the eight words of the first entry, and how many
-    // entries came from which client (the GFX block, the virtual memory
-    // controller, the command processor, and the rest).
+    // entries came from which client (DCN, GFX, VMC, CP, and the rest).
     u32 first_words[8];
-    u32 cli_gfx, cli_vmc, cli_cp, cli_other;
+    u32 cli_dcn, cli_gfx, cli_vmc, cli_cp, cli_other;
     // What the compute queue wrote into its end-of-pipe buffer: the CP puts
     // the timestamp of every finished job there, and the write pointer says
     // how many it wrote. The first entry lands at the dword the write pointer

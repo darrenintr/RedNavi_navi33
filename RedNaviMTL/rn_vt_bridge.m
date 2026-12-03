@@ -190,8 +190,11 @@ static RedNaviVTSession *rn_vt_lookup_session(CFTypeRef ref) {
             (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
             (__bridge NSString *)kCVPixelBufferExtendedPixelsBottomKey: @(rn_cv_video_padding_rows(w, bd)),
         };
+        // Hold enough buffers for B-frame reordering, browser video compositor queues,
+        // and WindowServer CoreAnimation presentation so IOSurfaces recycle smoothly
+        // without reallocating and busting host-import mappings.
         NSDictionary *poolAttrs = @{
-            (__bridge NSString *)kCVPixelBufferPoolMinimumBufferCountKey: @4,
+            (__bridge NSString *)kCVPixelBufferPoolMinimumBufferCountKey: @10,
         };
         CVPixelBufferPoolRef pool = NULL;
         CVReturn cv = CVPixelBufferPoolCreate(kCFAllocatorDefault,
@@ -612,8 +615,8 @@ static rn_vk_video_ctx_t *rn_vt_ensure_ctx(void) {
     rn_vt_vk_opener_fn opener = g_vt_vk_opener;
     pthread_mutex_unlock(&g_vt_init_lock);
 
-    // Call opener() outside g_vt_init_lock: rn_vk_shared() invokes rn_vt_bridge_install(vk)
-    // which re-acquires g_vt_init_lock via rn_vt_attach_vk().
+    // Call opener() outside g_vt_init_lock: rn_vk_shared() may re-arm lazy hooks
+    // under g_vt_init_lock, after which we attach FFmpeg's Vulkan video context once.
     rn_vk *vk = opener ? opener() : NULL;
     if (atomic_load_explicit(&g_vt_ctx_ready, memory_order_acquire)) return g_vt_vk_ctx;
     if (!vk) {

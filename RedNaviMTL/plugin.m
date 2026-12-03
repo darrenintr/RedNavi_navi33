@@ -223,6 +223,7 @@ static BOOL rn_resolve_class(id self, SEL _cmd, SEL sel) {
 }
 
 static void rn_dump_methods(Class k, const char *label) {
+    if (!rn_diag) return;
     unsigned n = 0;
     Method *m = class_copyMethodList(k, &n);
     char buf[900];

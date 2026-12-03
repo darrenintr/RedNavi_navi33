@@ -65,7 +65,9 @@ typedef struct {
 
 typedef void (*rn_bridge_read_only_host_import_fn)(const void *, size_t);
 typedef int (*rn_bridge_scanout_fn)(uint32_t, uint32_t *, uint32_t *, uint32_t *, void **, size_t *);
+typedef int (*rn_bridge_caps_fn)(uint32_t *);
 typedef int (*rn_bridge_shared_surface_fn)(const struct rn_uc_shared_surface_req *, struct rn_uc_shared_surface_resp *);
+typedef int (*rn_bridge_shared_surface_v2_fn)(const struct rn_uc_shared_surface_req_v2 *, struct rn_uc_shared_surface_resp_v2 *);
 
 #define RN_VK_UPLOAD_CACHE_COUNT 64
 #define RN_VK_UPLOAD_CACHE_LIMIT 65536
@@ -84,15 +86,15 @@ typedef int (*rn_bridge_shared_surface_fn)(const struct rn_uc_shared_surface_req
 // The compositor asks for a texture of every surface it draws, every frame. The image of a surface is kept, with its host copy, so that the
 // comparison of an unchanged surface has a baseline and no allocation is made per frame. The bytes cover the working set of the compositor;
 // the staging part is bounded separately, because it is the host memory of the card's GART window.
-#define RN_VK_IMAGE_CACHE_COUNT 512
+#define RN_VK_IMAGE_CACHE_COUNT 1024
 #define RN_VK_IMAGE_CACHE_BYTES (96u << 20)
 #define RN_VK_IMAGE_CACHE_STAGE_BYTES (48u << 20)
-#define RN_VK_IMAGE_CACHE_HOST_IMPORT_BYTES (64u << 20)
+#define RN_VK_IMAGE_CACHE_HOST_IMPORT_BYTES (512u << 20)
 // The alive check is a kernel call: a scan asks it about at most this many candidates that passed every cheap test.
 #define RN_VK_RECYCLE_LOOKUPS 16
 #define RN_VK_STAGE_POOL_COUNT 24
 #define RN_VK_STAGE_POOL_MIN_BYTES (RN_VK_BUF_SLAB_MAX + 1u)
-#define RN_VK_STAGE_POOL_BYTES (96u << 20)
+#define RN_VK_STAGE_POOL_BYTES (192u << 20)
 #define RN_VK_SAMPLER_CACHE_SLOTS 128
 // Large image transfers run faster through a device-local buffer than straight
 // between host memory and the image. One fixed buffer serves every transfer; it
@@ -277,7 +279,9 @@ struct rn_vk {
     uint64_t fbCacheTick;
     rn_bridge_scanout_fn bridgeScanout;
     rn_bridge_read_only_host_import_fn bridgeReadOnlyHostImport;
+    rn_bridge_caps_fn bridgeCaps;
     rn_bridge_shared_surface_fn bridgeSharedSurface;
+    rn_bridge_shared_surface_v2_fn bridgeSharedSurfaceV2;
     PFN_vkGetMemoryHostPointerPropertiesEXT GetMemoryHostPointerPropertiesEXT;
     PFN_vkCmdBindVertexBuffers2EXT CmdBindVertexBuffers2EXT;
     PFN_vkCmdBindIndexBuffer2KHR CmdBindIndexBuffer2KHR;
@@ -402,8 +406,8 @@ static void configure_vk_env(void) {
 // properties) at the long-standing defaults; the ceiling keeps large cards
 // from pinning more than the desktop ever needed. Pressure adaptivity comes
 // from the purge-on-failure path, uniformly.
-#define RN_VK_CACHE_HEAP_FRACTION 24
-#define RN_VK_CACHE_CEILING_BYTES (512u << 20)
+#define RN_VK_CACHE_HEAP_FRACTION 12
+#define RN_VK_CACHE_CEILING_BYTES (768u << 20)
 static size_t rn_vk_cache_budget(const VkPhysicalDeviceMemoryProperties *mp, size_t overrideBytes, int stage) {
     if (overrideBytes) return overrideBytes;
     uint64_t deviceLocal = 0;
@@ -607,10 +611,21 @@ struct rn_vk_image {
     void *hostWritebackAddress;
     size_t hostWritebackBytes;
     uint8_t hostWritebackRefused;
-    rn_vk_buffer *sharedVram;
-    uint64_t sharedVramToken;
-    size_t sharedVramBytes;
+#define RN_VK_SHARED_VRAM_SLOTS 2u
+    rn_vk_buffer *sharedVram[RN_VK_SHARED_VRAM_SLOTS];
+    uint64_t sharedVramToken[RN_VK_SHARED_VRAM_SLOTS];
+    size_t sharedVramBytes[RN_VK_SHARED_VRAM_SLOTS];
+    unsigned sharedVramNext;
     uint64_t sharedVramGen;
+    uint8_t sharedExportSkip;
+    uint8_t sharedExportMisses;
+    uint8_t sharedExportHasMissSeed;
+    uint32_t sharedExportLastMissSeed;
+    uint8_t sharedQuerySkip;
+    uint8_t sharedQueryMisses;
+    uint8_t sharedQueryHasMissSeed;
+    uint8_t sharedQueryEverHit;
+    uint32_t sharedQueryLastMissSeed;
     unsigned swizzle[4];                      // canonical VkComponentSwizzle (0s when identity)
     int hasSwizzle;
     atomic_int hostStale;
@@ -1296,7 +1311,9 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
     want.drawIndirectFirstInstance = vk->indirectFirstInstance = have.drawIndirectFirstInstance;
     vk->bridgeScanout = (rn_bridge_scanout_fn)dlsym(vk->lib, "rn_bridge_scanout");
     vk->bridgeReadOnlyHostImport = (rn_bridge_read_only_host_import_fn)dlsym(vk->lib, "rn_bridge_read_only_host_import");
+    vk->bridgeCaps = (rn_bridge_caps_fn)dlsym(vk->lib, "rn_bridge_caps");
     vk->bridgeSharedSurface = (rn_bridge_shared_surface_fn)dlsym(vk->lib, "rn_bridge_shared_surface");
+    vk->bridgeSharedSurfaceV2 = (rn_bridge_shared_surface_v2_fn)dlsym(vk->lib, "rn_bridge_shared_surface_v2");
     const char *importExtension = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
     const char *scalarExtension = VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME;
     const char *edsExtension = VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME;
@@ -3792,7 +3809,8 @@ static void image_destroy_now(rn_vk *vk, rn_vk_image *im) {
         if (!stage_pool_put(vk, im->stage)) rn_vk_buffer_destroy(vk, im->stage);
         rn_vk_buffer_destroy(vk, im->hostImport);
         rn_vk_buffer_destroy(vk, im->hostWriteback);
-        rn_vk_buffer_destroy(vk, im->sharedVram);
+        for (unsigned i = 0; i < RN_VK_SHARED_VRAM_SLOTS; i++)
+            rn_vk_buffer_destroy(vk, im->sharedVram[i]);
         image_release_surface_owner(im);
     }
     free(im);
@@ -3819,6 +3837,13 @@ static void image_destroy_async(rn_vk *vk, rn_vk_image *im) {
     }
 #endif
     image_destroy_now(vk, im);
+}
+
+static int image_has_shared_vram(const rn_vk_image *im) {
+    if (!im) return 0;
+    for (unsigned i = 0; i < RN_VK_SHARED_VRAM_SLOTS; i++)
+        if (im->sharedVram[i]) return 1;
+    return 0;
 }
 
 static size_t image_host_binding_bytes(const rn_vk_image *im) {
@@ -3853,7 +3878,7 @@ static size_t image_detach_cached_host_bindings_locked(rn_vk *vk, rn_vk_image *i
     im->hostWritebackBytes = 0;
     im->hostWritebackRefused = 0;
     vk->imageCacheHostImportBytes -= freed;
-    if (im->surfaceOwner && !im->gpuSeedValid && !im->scanoutSource && !im->sharedVram) {
+    if (im->surfaceOwner && !im->gpuSeedValid && !im->scanoutSource && !image_has_shared_vram(im)) {
         out->surfaceOwner = im->surfaceOwner;
         out->releaseSurfaceOwner = im->releaseSurfaceOwner;
         vk->imageCacheBytes -= im->surfaceOwnerBytes;
@@ -3893,16 +3918,32 @@ static void image_cache_trim_host_bindings(rn_vk *vk) {
     }
 }
 
-static int image_cache_purge_host_bindings(rn_vk *vk) {
+static int image_cache_purge_host_bindings(rn_vk *vk, size_t minFreeBytes) {
     int freedAny = 0;
+    size_t freedBytes = 0;
     for (;;) {
         rn_detached_host_bindings detached[32];
         unsigned dn = 0;
         pthread_mutex_lock(&vk->renderPoolLock);
-        for (unsigned i = 0; i < RN_VK_IMAGE_CACHE_COUNT && dn < 32; i++) {
-            rn_vk_image *idle = vk->imageCache[i];
-            if (!idle || !image_host_binding_bytes(idle)) continue;
-            image_detach_cached_host_bindings_locked(vk, idle, &detached[dn++]);
+        if (minFreeBytes == SIZE_MAX) {
+            for (unsigned i = 0; i < RN_VK_IMAGE_CACHE_COUNT && dn < 32; i++) {
+                rn_vk_image *idle = vk->imageCache[i];
+                if (!idle || !image_host_binding_bytes(idle)) continue;
+                freedBytes += image_detach_cached_host_bindings_locked(vk, idle, &detached[dn++]);
+            }
+        } else {
+            while (freedBytes < minFreeBytes && dn < 32) {
+                unsigned oldestHost = RN_VK_IMAGE_CACHE_COUNT;
+                for (unsigned i = 0; i < RN_VK_IMAGE_CACHE_COUNT; i++) {
+                    rn_vk_image *idle = vk->imageCache[i];
+                    if (!idle || !image_host_binding_bytes(idle)) continue;
+                    if (oldestHost == RN_VK_IMAGE_CACHE_COUNT ||
+                        idle->cacheAge < vk->imageCache[oldestHost]->cacheAge)
+                        oldestHost = i;
+                }
+                if (oldestHost == RN_VK_IMAGE_CACHE_COUNT) break;
+                freedBytes += image_detach_cached_host_bindings_locked(vk, vk->imageCache[oldestHost], &detached[dn++]);
+            }
         }
         pthread_mutex_unlock(&vk->renderPoolLock);
         if (!dn) break;
@@ -3913,6 +3954,7 @@ static int image_cache_purge_host_bindings(rn_vk *vk) {
             if (detached[i].surfaceOwner && detached[i].releaseSurfaceOwner)
                 detached[i].releaseSurfaceOwner(detached[i].surfaceOwner);
         }
+        if (freedBytes >= minFreeBytes) break;
     }
     const int drained = reclaim_drain(vk);
     return freedAny || drained;
@@ -4395,7 +4437,12 @@ static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint3
     if (recycled) {
         buffer_destroy_async(vk, recycled->hostImport);
         buffer_destroy_async(vk, recycled->hostWriteback);
-        buffer_destroy_async(vk, recycled->sharedVram);
+        for (unsigned i = 0; i < RN_VK_SHARED_VRAM_SLOTS; i++) {
+            buffer_destroy_async(vk, recycled->sharedVram[i]);
+            recycled->sharedVram[i] = NULL;
+            recycled->sharedVramToken[i] = 0;
+            recycled->sharedVramBytes[i] = 0;
+        }
         recycled->hostImport = NULL;
         recycled->hostImportAddress = NULL;
         recycled->hostImportBytes = 0;
@@ -4408,10 +4455,17 @@ static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint3
         recycled->hostWritebackAddress = NULL;
         recycled->hostWritebackBytes = 0;
         recycled->hostWritebackRefused = 0;
-        recycled->sharedVram = NULL;
-        recycled->sharedVramToken = 0;
-        recycled->sharedVramBytes = 0;
+        recycled->sharedVramNext = 0;
         recycled->sharedVramGen = 0;
+        recycled->sharedExportSkip = 0;
+        recycled->sharedExportMisses = 0;
+        recycled->sharedExportHasMissSeed = 0;
+        recycled->sharedExportLastMissSeed = 0;
+        recycled->sharedQuerySkip = 0;
+        recycled->sharedQueryMisses = 0;
+        recycled->sharedQueryHasMissSeed = 0;
+        recycled->sharedQueryEverHit = 0;
+        recycled->sharedQueryLastMissSeed = 0;
         recycled->mirrorValid = 0;
         recycled->gpuSeed = 0;
         recycled->gpuSeedValid = 0;
@@ -4825,8 +4879,15 @@ rn_vk_buffer *rn_vk_image_host_import(rn_vk *vk, rn_vk_image *img, void *address
     if (!root->hostImport) {
         rn_import_status status = RN_IMPORT_STATUS_INELIGIBLE;
         root->hostImport = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_READ_ONLY, &status);
-        if (!root->hostImport && status == RN_IMPORT_STATUS_TRANSIENT && image_cache_purge_host_bindings(vk))
-            root->hostImport = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_READ_ONLY, &status);
+        if (!root->hostImport && status == RN_IMPORT_STATUS_TRANSIENT) {
+            const size_t targetFree = (bytes <= (SIZE_MAX / 4u) && bytes * 4u > (64u << 20))
+                ? bytes * 4u : (64u << 20);
+            if (image_cache_purge_host_bindings(vk, targetFree))
+                root->hostImport = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_READ_ONLY, &status);
+            if (!root->hostImport && status == RN_IMPORT_STATUS_TRANSIENT &&
+                image_cache_purge_host_bindings(vk, SIZE_MAX))
+                root->hostImport = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_READ_ONLY, &status);
+        }
         root->hostImportAddress = address;
         root->hostImportBytes = bytes;
         root->hostImportRefused = !root->hostImport && status == RN_IMPORT_STATUS_INELIGIBLE;
@@ -4849,8 +4910,15 @@ rn_vk_buffer *rn_vk_image_host_writeback(rn_vk *vk, rn_vk_image *img, void *addr
     if (!root->hostWriteback) {
         rn_import_status status = RN_IMPORT_STATUS_INELIGIBLE;
         root->hostWriteback = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_WRITEBACK, &status);
-        if (!root->hostWriteback && status == RN_IMPORT_STATUS_TRANSIENT && image_cache_purge_host_bindings(vk))
-            root->hostWriteback = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_WRITEBACK, &status);
+        if (!root->hostWriteback && status == RN_IMPORT_STATUS_TRANSIENT) {
+            const size_t targetFree = (bytes <= (SIZE_MAX / 4u) && bytes * 4u > (64u << 20))
+                ? bytes * 4u : (64u << 20);
+            if (image_cache_purge_host_bindings(vk, targetFree))
+                root->hostWriteback = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_WRITEBACK, &status);
+            if (!root->hostWriteback && status == RN_IMPORT_STATUS_TRANSIENT &&
+                image_cache_purge_host_bindings(vk, SIZE_MAX))
+                root->hostWriteback = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_WRITEBACK, &status);
+        }
         root->hostWritebackAddress = address;
         root->hostWritebackBytes = bytes;
         root->hostWritebackRefused = !root->hostWriteback && status == RN_IMPORT_STATUS_INELIGIBLE;
@@ -4889,6 +4957,25 @@ void rn_vk_image_invalidate_host_bindings(rn_vk *vk, rn_vk_image *img) {
     root->hostWritebackAddress = NULL;
     root->hostWritebackBytes = 0;
     root->hostWritebackRefused = 0;
+    for (unsigned i = 0; i < RN_VK_SHARED_VRAM_SLOTS; i++) {
+        if (root->sharedVram[i]) {
+            buffer_destroy_async(vk, root->sharedVram[i]);
+            root->sharedVram[i] = NULL;
+        }
+        root->sharedVramToken[i] = 0;
+        root->sharedVramBytes[i] = 0;
+    }
+    root->sharedVramNext = 0;
+    root->sharedVramGen = 0;
+    root->sharedExportSkip = 0;
+    root->sharedExportMisses = 0;
+    root->sharedExportHasMissSeed = 0;
+    root->sharedExportLastMissSeed = 0;
+    root->sharedQuerySkip = 0;
+    root->sharedQueryMisses = 0;
+    root->sharedQueryHasMissSeed = 0;
+    root->sharedQueryEverHit = 0;
+    root->sharedQueryLastMissSeed = 0;
 }
 int rn_vk_image_host_imported(const rn_vk_image *img) {
     if (!img) return 0;
@@ -4984,7 +5071,7 @@ void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *im) {
     // A staging mirror can be compared on the next wrap. Authority and external
     // bindings are reusable only while the same backing object stays alive.
     if (im->surfaceOwner && !im->gpuSeedValid && !im->scanoutSource &&
-        !im->hostImport && !im->hostWriteback && !im->sharedVram) {
+        !im->hostImport && !im->hostWriteback && !image_has_shared_vram(im)) {
         image_release_surface_owner(im);
         im->hostImportRefused = 0;
         im->hostWritebackRefused = 0;
@@ -5184,6 +5271,11 @@ rn_vk_buffer *rn_vk_import_host_buffer_rw(rn_vk *vk, void *address, size_t bytes
     return b;
 }
 
+int rn_vk_bridge_caps(const rn_vk *vk, uint32_t *out_caps) {
+    if (!vk || !vk->bridgeCaps || !out_caps) return -1;
+    return vk->bridgeCaps(out_caps);
+}
+
 int rn_vk_has_shared_surface(const rn_vk *vk) {
     return vk && vk->bridgeSharedSurface;
 }
@@ -5192,6 +5284,16 @@ int rn_vk_shared_surface_call(rn_vk *vk, const struct rn_uc_shared_surface_req *
                               struct rn_uc_shared_surface_resp *resp) {
     if (!vk || !vk->bridgeSharedSurface || !req || !resp) return -1;
     return vk->bridgeSharedSurface(req, resp);
+}
+
+int rn_vk_has_shared_surface_v2(const rn_vk *vk) {
+    return vk && vk->bridgeSharedSurfaceV2 && vk->bridgeCaps;
+}
+
+int rn_vk_shared_surface_call_v2(rn_vk *vk, const struct rn_uc_shared_surface_req_v2 *req,
+                                 struct rn_uc_shared_surface_resp_v2 *resp) {
+    if (!vk || !vk->bridgeSharedSurfaceV2 || !req || !resp) return -1;
+    return vk->bridgeSharedSurfaceV2(req, resp);
 }
 
 rn_vk_buffer *rn_vk_import_host_buffer_rw_addressable(rn_vk *vk, void *address, size_t bytes) {
@@ -5209,18 +5311,50 @@ rn_vk_buffer *rn_vk_import_shared_vram(rn_vk *vk, uint64_t token, size_t bytes) 
 rn_vk_buffer *rn_vk_image_shared_vram(rn_vk *vk, rn_vk_image *img, uint64_t token, size_t bytes) {
     if (!vk || !img || !token || !bytes) return NULL;
     rn_vk_image *root = img->base ? img->base : img;
-    if (root->sharedVram && (root->sharedVramToken != token || root->sharedVramBytes != bytes)) {
-        rn_vk_buffer_destroy(vk, root->sharedVram);
-        root->sharedVram = NULL;
-        root->sharedVramGen = 0;
+    for (unsigned i = 0; i < RN_VK_SHARED_VRAM_SLOTS; i++) {
+        if (root->sharedVram[i] && root->sharedVramToken[i] == token && root->sharedVramBytes[i] == bytes)
+            return root->sharedVram[i];
     }
-    if (!root->sharedVram) {
-        root->sharedVram = rn_vk_import_shared_vram(vk, token, bytes);
-        root->sharedVramToken = token;
-        root->sharedVramBytes = bytes;
-        root->sharedVramGen = 0;
+    // Size change invalidates any cached ping-pong slots from the previous geometry.
+    for (unsigned i = 0; i < RN_VK_SHARED_VRAM_SLOTS; i++) {
+        if (root->sharedVram[i] && root->sharedVramBytes[i] != bytes) {
+            buffer_destroy_async(vk, root->sharedVram[i]);
+            root->sharedVram[i] = NULL;
+            root->sharedVramToken[i] = 0;
+            root->sharedVramBytes[i] = 0;
+            root->sharedVramGen = 0;
+        }
     }
-    return root->sharedVram;
+    unsigned slot = RN_VK_SHARED_VRAM_SLOTS;
+    for (unsigned i = 0; i < RN_VK_SHARED_VRAM_SLOTS; i++) {
+        if (!root->sharedVram[i]) { slot = i; break; }
+    }
+    if (slot == RN_VK_SHARED_VRAM_SLOTS) {
+        slot = root->sharedVramNext % RN_VK_SHARED_VRAM_SLOTS;
+        buffer_destroy_async(vk, root->sharedVram[slot]);
+        root->sharedVram[slot] = NULL;
+        root->sharedVramToken[slot] = 0;
+        root->sharedVramBytes[slot] = 0;
+    }
+    rn_vk_buffer *imported = rn_vk_import_shared_vram(vk, token, bytes);
+    if (!imported) {
+        for (unsigned i = 0; i < RN_VK_SHARED_VRAM_SLOTS; i++) {
+            if (root->sharedVram[i]) {
+                buffer_destroy_async(vk, root->sharedVram[i]);
+                root->sharedVram[i] = NULL;
+            }
+            root->sharedVramToken[i] = 0;
+            root->sharedVramBytes[i] = 0;
+        }
+        root->sharedVramNext = 0;
+        root->sharedVramGen = 0;
+        return NULL;
+    }
+    root->sharedVramNext = (slot + 1u) % RN_VK_SHARED_VRAM_SLOTS;
+    root->sharedVram[slot] = imported;
+    root->sharedVramToken[slot] = token;
+    root->sharedVramBytes[slot] = bytes;
+    return imported;
 }
 
 uint64_t rn_vk_image_shared_vram_gen(const rn_vk_image *img) {
@@ -5233,6 +5367,83 @@ void rn_vk_image_set_shared_vram_gen(rn_vk_image *img, uint64_t gen) {
     if (!img) return;
     rn_vk_image *root = img->base ? img->base : img;
     root->sharedVramGen = gen;
+}
+
+int rn_vk_image_shared_export_try_probe(rn_vk_image *img, uint32_t seed) {
+    if (!img) return 0;
+    rn_vk_image *root = img->base ? img->base : img;
+    // Same IOSurface seed means another render pass within the same frame
+    // (e.g., Chromium/Electron multi-pass rendering before Frame 1 is presented).
+    // Skip redundant RESERVE calls without advancing the per-frame miss backoff.
+    if (root->sharedExportHasMissSeed && root->sharedExportLastMissSeed == seed)
+        return 0;
+    if (root->sharedExportSkip > 0u) {
+        root->sharedExportSkip--;
+        root->sharedExportLastMissSeed = seed;
+        root->sharedExportHasMissSeed = 1u;
+        return 0;
+    }
+    return 1;
+}
+
+void rn_vk_image_shared_export_note_result(rn_vk_image *img, int accepted, uint32_t seed) {
+    if (!img) return;
+    rn_vk_image *root = img->base ? img->base : img;
+    if (accepted) {
+        root->sharedExportSkip = 0;
+        root->sharedExportMisses = 0;
+        root->sharedExportHasMissSeed = 0;
+        return;
+    }
+    root->sharedExportLastMissSeed = seed;
+    root->sharedExportHasMissSeed = 1u;
+    if (root->sharedExportMisses < 5u) root->sharedExportMisses++;
+    // Allow Frame 1, Frame 2, and Frame 3 (distinct seeds) to probe immediately so
+    // double/triple-buffered window surfaces promote as soon as WindowServer queries
+    // them; internal offscreen surfaces back off 2 -> 4 -> 8 distinct frames.
+    static const uint8_t backoff[6] = {0u, 0u, 0u, 2u, 4u, 8u};
+    root->sharedExportSkip = backoff[root->sharedExportMisses];
+}
+
+int rn_vk_image_shared_query_try_probe(rn_vk_image *img, uint32_t seed, int eager) {
+    if (!img) return 0;
+    rn_vk_image *root = img->base ? img->base : img;
+    // Never re-query the exact same seed that already missed (also eliminates
+    // duplicate QUERY calls across rn_import_segment_dma and syncFromLockedSurface).
+    if (root->sharedQueryHasMissSeed && root->sharedQueryLastMissSeed == seed)
+        return 0;
+    // Surfaces that have ever hit shared VRAM (or when eager mode is enabled) must
+    // always query on every new seed so a producer skipping host writeback is never missed.
+    if (eager || root->sharedQueryEverHit)
+        return 1;
+    if (root->sharedQuerySkip > 0u) {
+        root->sharedQuerySkip--;
+        root->sharedQueryLastMissSeed = seed;
+        root->sharedQueryHasMissSeed = 1u;
+        return 0;
+    }
+    return 1;
+}
+
+void rn_vk_image_shared_query_note_result(rn_vk_image *img, int hit, uint32_t seed) {
+    if (!img) return;
+    rn_vk_image *root = img->base ? img->base : img;
+    if (hit) {
+        root->sharedQueryEverHit = 1u;
+        root->sharedQuerySkip = 0;
+        root->sharedQueryMisses = 0;
+        root->sharedQueryHasMissSeed = 0;
+        return;
+    }
+    root->sharedQueryLastMissSeed = seed;
+    root->sharedQueryHasMissSeed = 1u;
+    if (root->sharedQueryEverHit) return;
+    if (root->sharedQueryMisses < 5u) root->sharedQueryMisses++;
+    // Probe immediately on the first 3 distinct seeds so genuine GPU producer surfaces
+    // register interest and hit on Frame 2/3, then throttle non-GPU/CPU/NV12 surfaces
+    // (3 -> 7 -> 15 distinct frames).
+    static const uint8_t backoff[6] = {0u, 0u, 0u, 3u, 7u, 15u};
+    root->sharedQuerySkip = backoff[root->sharedQueryMisses];
 }
 
 static int encode_scanout_copy(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *root, uint32_t surface) {
@@ -7240,11 +7451,15 @@ static int batch_export_image(rn_vk_render_batch *batch, rn_vk_image *image, rn_
             .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {root->w, root->h, 1}};
         vk->CmdCopyImageToBuffer(batch->cb, root->img, VK_IMAGE_LAYOUT_GENERAL, dest->buf, 1, &copy);
     }
+    // For cross-process shared-VRAM exports (toHost == 0), include HOST_READ_BIT / HOST_BIT
+    // so RADV emits a global L2 writeback/flush before the producer fence retires.
     VkMemoryBarrier after = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-        .dstAccessMask = toHost ? VK_ACCESS_HOST_READ_BIT : (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT)};
+        .dstAccessMask = toHost ? VK_ACCESS_HOST_READ_BIT
+                                : (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT)};
     vk->CmdPipelineBarrier(batch->cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
-        toHost ? VK_PIPELINE_STAGE_HOST_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &after, 0, NULL, 0, NULL);
+        toHost ? VK_PIPELINE_STAGE_HOST_BIT : (VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT),
+        0, 1, &after, 0, NULL, 0, NULL);
     return 1;
 }
 

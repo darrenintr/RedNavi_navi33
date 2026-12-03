@@ -146,7 +146,7 @@ $(KEXT): $(OUT)/kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/vcn4.o $(OUT)/
 	@echo "built $(KEXT)"
 
 # The framebuffer is its own kext: IOGraphicsFamily is not in the boot kernel collection OpenCore injects into.
-$(OUT)/fb_kern_fb.o: RedNaviFB/kern_fb.cpp RedNavi/navi33_fb.h RedNavi/rn_dcn_scanout.h RedNavi/rn_fb_interrupts.h RedNavi/edid.h
+$(OUT)/fb_kern_fb.o: RedNaviFB/kern_fb.cpp RedNavi/navi33_fb.h RedNavi/navi33_dcn_vbl_irq.h RedNavi/navi33_irq_owner.h RedNavi/rn_dcn_scanout.h RedNavi/rn_fb_interrupts.h RedNavi/edid.h
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) -IRedNavi -c $< -o $@
 
@@ -644,6 +644,7 @@ test:
 	./build/navi33_xnu_access_evidence_test
 	python3 -m unittest discover -s tests/host -p navi33_xnu_access_review_test.py
 	python3 -m unittest discover -s tests/host -p rn_identity_review_test.py
+	python3 -m unittest discover -s tests/host -p rn_desktop_admission_audit_test.py
 	python3 -m unittest discover -s tests/host -p rn_pr_evidence_test.py
 	python3 -m unittest discover -s tests/host -p rn_upstream_intake_test.py
 	python3 -m unittest discover -s tests/host -p rn_build_inputs_test.py
@@ -725,6 +726,9 @@ test:
 	./build/navi33_irq_eop_test
 	python3 -m unittest discover -s tests/host -p navi33_irq_eop_mask_test.py
 	python3 -m unittest discover -s tests/host -p navi33_irq_gate_test.py
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn_vbl_irq_test.cpp -o build/navi33_dcn_vbl_irq_test
+	./build/navi33_dcn_vbl_irq_test
+	python3 -m unittest discover -s tests/host -p navi33_dcn_vbl_irq_gate_test.py
 	python3 -m unittest discover -s tests/host -p navi33_gfx_queue_gate_test.py
 	python3 -m unittest discover -s tests/host -p 'navi33_pci_resources_test.py'
 	python3 -m unittest discover -s tests/host -p 'navi33_diag_isolation_test.py'

@@ -561,9 +561,9 @@ static void test_cached_surface_owner(rn_vk *vk) {
     rn_vk_image_bind_surface_owner(image, &references, surfaceBytes,
                                    retain_surface_test_owner, release_surface_test_owner);
     assert(references == 1);
-    image->sharedVram = calloc(1, sizeof(*image->sharedVram));
-    assert(image->sharedVram);
-    image->sharedVram->externalHost = 1;
+    image->sharedVram[0] = calloc(1, sizeof(*image->sharedVram[0]));
+    assert(image->sharedVram[0]);
+    image->sharedVram[0]->externalHost = 1;
     rn_vk_image_clear_gpu_seed(image);
     rn_vk_image_destroy(vk, image);
     assert(references == 1 && vk->imageCacheBytes == imageBytes + surfaceBytes);
@@ -643,6 +643,34 @@ static void test_surface_rows(void) {
     assert(!rn_surface_digest_equal(
         rn_surface_content_hash(flat, 16, 16, 4),
         rn_surface_content_hash(flat, 32, 32, 2)));
+    // Wide padded rows exercise the 128-byte AVX2 loop (when supported) plus 32B/8B/tail lanes.
+    uint8_t wide[4 * 352];
+    memset(wide, 0x5a, sizeof(wide));
+    for (size_t y = 0; y < 4; y++)
+        for (size_t x = 0; x < 311; x++)
+            wide[y * 352 + x] = (uint8_t)(y * 53 + x * 11 + 3);
+    const rn_surface_digest wideBase = rn_surface_content_hash(wide, 352, 311, 4);
+    for (size_t y = 0; y < 4; y++)
+        for (size_t x = 311; x < 352; x++)
+            wide[y * 352 + x] ^= 0xff;
+    assert(rn_surface_digest_equal(wideBase, rn_surface_content_hash(wide, 352, 311, 4)));
+    const size_t wideProbes[][2] = {
+        {0, 0}, {0, 3}, {0, 7}, {0, 31}, {0, 63}, {0, 95}, {0, 127}, {0, 255}, {0, 310},
+        {2, 64}, {3, 191}, {3, 310}
+    };
+    for (size_t i = 0; i < sizeof(wideProbes) / sizeof(wideProbes[0]); i++) {
+        const size_t off = wideProbes[i][0] * 352 + wideProbes[i][1];
+        wide[off] ^= 0x80;
+        assert(!rn_surface_digest_equal(wideBase, rn_surface_content_hash(wide, 352, 311, 4)));
+        wide[off] ^= 0x80;
+    }
+    assert(rn_surface_digest_equal(wideBase, rn_surface_content_hash(wide, 352, 311, 4)));
+    // Also exercise the scalar path directly so both paths stay verified on AVX2 hosts.
+    const rn_surface_digest scalarBase = rn_surface_content_hash_scalar(wide, 352, 311, 4);
+    wide[2 * 352 + 127] ^= 0x80;
+    assert(!rn_surface_digest_equal(scalarBase, rn_surface_content_hash_scalar(wide, 352, 311, 4)));
+    wide[2 * 352 + 127] ^= 0x80;
+    assert(rn_surface_digest_equal(scalarBase, rn_surface_content_hash_scalar(wide, 352, 311, 4)));
 }
 
 static void test_rows_sample_equal(void) {
@@ -1495,7 +1523,7 @@ static void test_cache_budget(void) {
     assert(rn_vk_cache_budget(&mp, 0, 0) == RN_VK_IMAGE_CACHE_BYTES);
     assert(rn_vk_cache_budget(&mp, 0, 1) == RN_VK_IMAGE_CACHE_STAGE_BYTES);
     // An 8 GB card (the RX 7600: two device-local heaps in RADV, VRAM + GTT) lands
-    // at heap/24 with the stage half of it, above the floor and under the ceiling.
+    // at heap/RN_VK_CACHE_HEAP_FRACTION with the stage half of it, above the floor and under the ceiling.
     mp.memoryHeapCount = 3;
     mp.memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
     mp.memoryHeaps[0].size = UINT64_C(6) << 30;
@@ -1503,14 +1531,14 @@ static void test_cache_budget(void) {
     mp.memoryHeaps[1].size = UINT64_C(2) << 30;
     mp.memoryHeaps[2].flags = 0; // host heap: not counted
     mp.memoryHeaps[2].size = UINT64_C(16) << 30;
-    const size_t expect = (size_t)((UINT64_C(8) << 30) / 24);
+    const size_t expect = (size_t)((UINT64_C(8) << 30) / RN_VK_CACHE_HEAP_FRACTION);
     assert(rn_vk_cache_budget(&mp, 0, 0) == expect);
     assert(rn_vk_cache_budget(&mp, 0, 1) == expect / 2);
     // Large cards are capped; small cards are floored; explicit overrides win.
     mp.memoryHeaps[0].size = UINT64_C(64) << 30;
     mp.memoryHeaps[1].size = 0;
-    assert(rn_vk_cache_budget(&mp, 0, 0) == (512u << 20));
-    assert(rn_vk_cache_budget(&mp, 0, 1) == (256u << 20));
+    assert(rn_vk_cache_budget(&mp, 0, 0) == RN_VK_CACHE_CEILING_BYTES);
+    assert(rn_vk_cache_budget(&mp, 0, 1) == RN_VK_CACHE_CEILING_BYTES / 2);
     mp.memoryHeaps[0].size = UINT64_C(1) << 30;
     assert(rn_vk_cache_budget(&mp, 0, 0) == RN_VK_IMAGE_CACHE_BYTES);
     assert(rn_vk_cache_budget(&mp, 64u << 20, 0) == (64u << 20));
@@ -3356,34 +3384,83 @@ static void test_import_mapping_failure_paths(void) {
     assert(rn_vk_image_host_import(&svk, surf, addr, 8192));
     rn_vk_image_invalidate_host_bindings(&svk, surf);
 
-    // Shared-VRAM import failure is conservative: replacing or malforming the
-    // mapping drops the previous backing and its generation instead of leaving
-    // stale GPU authority behind, and a later valid mapping imports cleanly.
+    // Shared-VRAM import caches 2 ping-pong slots for the same geometry, and failure/resize
+    // is conservative: replacing with a different size or malforming the mapping drops
+    // the previous backing and its generation instead of leaving stale GPU authority behind.
     const uint64_t tokA = (1ull << 62) | (17ull << 12);
+    const uint64_t tokA2 = (1ull << 62) | (19ull << 12);
     const uint64_t tokB = (1ull << 62) | (18ull << 12);
     slabMock.allocFail = 1;
     assert(!rn_vk_image_shared_vram(&svk, surf, tokA, 4096));
-    assert(!surf->sharedVram && rn_vk_image_shared_vram_gen(surf) == 0);
+    assert(!image_has_shared_vram(surf) && rn_vk_image_shared_vram_gen(surf) == 0);
     slabMock.allocFail = 0;
     rn_vk_buffer *shared0 = rn_vk_image_shared_vram(&svk, surf, tokA, 4096);
-    assert(shared0);
+    rn_vk_buffer *shared0b = rn_vk_image_shared_vram(&svk, surf, tokA2, 4096);
+    assert(shared0 && shared0b && shared0 != shared0b);
+    // Double-buffered ping-pong hits both cached slots with zero re-imports.
+    assert(rn_vk_image_shared_vram(&svk, surf, tokA, 4096) == shared0);
+    assert(rn_vk_image_shared_vram(&svk, surf, tokA2, 4096) == shared0b);
     rn_vk_image_set_shared_vram_gen(surf, 99);
     const unsigned freesBeforeReplace = slabMock.freedMems;
     slabMock.allocFail = 1;
     assert(!rn_vk_image_shared_vram(&svk, surf, tokB, 8192));
-    assert(!surf->sharedVram && rn_vk_image_shared_vram_gen(surf) == 0);
-    assert(slabMock.freedMems == freesBeforeReplace + 1);
+    assert(!image_has_shared_vram(surf) && rn_vk_image_shared_vram_gen(surf) == 0);
+    assert(slabMock.freedMems == freesBeforeReplace + 2);
     slabMock.allocFail = 0;
     rn_vk_buffer *shared1 = rn_vk_image_shared_vram(&svk, surf, tokB, 8192);
     assert(shared1);
     rn_vk_image_set_shared_vram_gen(surf, 100);
     const unsigned freesBeforeInvalid = slabMock.freedMems;
     assert(!rn_vk_image_shared_vram(&svk, surf, tokB, 8191));
-    assert(!surf->sharedVram && rn_vk_image_shared_vram_gen(surf) == 0);
+    assert(!image_has_shared_vram(surf) && rn_vk_image_shared_vram_gen(surf) == 0);
     assert(slabMock.freedMems == freesBeforeInvalid + 1);
     rn_vk_buffer *shared2 = rn_vk_image_shared_vram(&svk, surf, tokB, 8192);
     assert(shared2);
     rn_vk_image_set_shared_vram_gen(surf, 101);
+
+    // Seed-keyed producer export backoff: multiple render passes at the same seed
+    // skip redundant RESERVE syscalls without advancing backoff; Frames 1..3 probe
+    // immediately on seed change, then back off 2 -> 4 -> 8 frames and reset on accept.
+    assert(rn_vk_image_shared_export_try_probe(surf, 10) == 1);
+    rn_vk_image_shared_export_note_result(surf, 0, 10);
+    // Passes 2..10 within Frame 1 (seed 10) skip without consuming Frame 2's probe!
+    for (int i = 0; i < 9; i++) assert(rn_vk_image_shared_export_try_probe(surf, 10) == 0);
+    assert(rn_vk_image_shared_export_try_probe(surf, 11) == 1); // immediate Frame 2 probe
+    rn_vk_image_shared_export_note_result(surf, 0, 11);
+    assert(rn_vk_image_shared_export_try_probe(surf, 12) == 1); // immediate Frame 3 probe
+    rn_vk_image_shared_export_note_result(surf, 0, 12);
+    // Miss #3 -> skip 2 distinct seeds (13, 14), probe on seed 15.
+    assert(rn_vk_image_shared_export_try_probe(surf, 13) == 0);
+    assert(rn_vk_image_shared_export_try_probe(surf, 13) == 0); // same seed doesn't decrement twice
+    assert(rn_vk_image_shared_export_try_probe(surf, 14) == 0);
+    assert(rn_vk_image_shared_export_try_probe(surf, 15) == 1);
+    rn_vk_image_shared_export_note_result(surf, 1, 15);
+    assert(rn_vk_image_shared_export_try_probe(surf, 15) == 1);
+
+    // Consumer query throttle: first 3 distinct seeds probe immediately, duplicate
+    // same-seed queries skip, CPU-only surfaces back off 3 -> 7 -> 15 seeds, and
+    // once a surface hits shared VRAM (everHit), every new seed always queries.
+    assert(rn_vk_image_shared_query_try_probe(surf, 1, 0) == 1);
+    rn_vk_image_shared_query_note_result(surf, 0, 1);
+    assert(rn_vk_image_shared_query_try_probe(surf, 1, 0) == 0); // duplicate same-seed skip
+    assert(rn_vk_image_shared_query_try_probe(surf, 2, 0) == 1);
+    rn_vk_image_shared_query_note_result(surf, 0, 2);
+    assert(rn_vk_image_shared_query_try_probe(surf, 3, 0) == 1);
+    rn_vk_image_shared_query_note_result(surf, 0, 3);
+    // Miss #3 -> skip 3 distinct seeds (4, 5, 6), probe on seed 7 (and eager overrides skip).
+    assert(rn_vk_image_shared_query_try_probe(surf, 4, 1) == 1);
+    assert(rn_vk_image_shared_query_try_probe(surf, 4, 0) == 0);
+    assert(rn_vk_image_shared_query_try_probe(surf, 4, 0) == 0);
+    assert(rn_vk_image_shared_query_try_probe(surf, 5, 0) == 0);
+    assert(rn_vk_image_shared_query_try_probe(surf, 6, 0) == 0);
+    assert(rn_vk_image_shared_query_try_probe(surf, 7, 0) == 1);
+    rn_vk_image_shared_query_note_result(surf, 1, 7);
+    // After a hit, everHit is latched: consecutive misses never throttle new seeds!
+    for (uint32_t s = 8; s < 16; s++) {
+        assert(rn_vk_image_shared_query_try_probe(surf, s, 0) == 1);
+        rn_vk_image_shared_query_note_result(surf, 0, s);
+        assert(rn_vk_image_shared_query_try_probe(surf, s, 0) == 0);
+    }
 
     surf->allocationBytes = RN_VK_IMAGE_CACHE_BYTES + 4096;
     free(surf->stage);
@@ -3492,6 +3569,29 @@ static void test_host_import_budget_and_transient_retry(void) {
     rn_vk_image_destroy(&svk, upSurf); // 8 MiB + 4 MiB > 10 MiB -> trims older liveSurf (8 MiB), keeps upSurf (4 MiB)
     assert(svk.imageCacheHostImportBytes == (4u << 20));
     assert(liveRefs == 0 && !liveSurf->hostWriteback && upSurf->hostWriteback == rw);
+    assert(image_cache_purge(&svk));
+    assert(svk.imageCacheBytes == 0 && svk.imageCacheStageBytes == 0 && svk.imageCacheHostImportBytes == 0);
+    assert(hostImportBudgetMock.liveBytes == 0);
+
+    // 5. Bounded LRU transient purge frees oldest cold host bindings (>= 64 MiB)
+    //    and preserves newer hot cached bindings instead of wiping the whole cache.
+    svk.cacheBytesLimit = 128u << 20;
+    hostImportBudgetMock.capBytes = 72u << 20;
+    rn_vk_image *coldSurf = cached_surface(0, 16, 96);
+    coldSurf->surfId = 104;
+    rn_vk_image *hotSurf = cached_surface(0, 16, 96);
+    hotSurf->surfId = 105;
+    assert(rn_vk_image_host_writeback(&svk, coldSurf, (void *)(uintptr_t)0x4000000, 64u << 20));
+    assert(rn_vk_image_host_writeback(&svk, hotSurf, (void *)(uintptr_t)0x8000000, 8u << 20));
+    rn_vk_image_destroy(&svk, coldSurf);
+    rn_vk_image_destroy(&svk, hotSurf);
+    assert(svk.imageCacheHostImportBytes == (72u << 20));
+    rn_vk_image *nextSurf = cached_surface(0, 16, 96);
+    nextSurf->surfId = 106;
+    assert(rn_vk_image_host_writeback(&svk, nextSurf, (void *)(uintptr_t)0x9000000, 4u << 20));
+    assert(!coldSurf->hostWriteback && hotSurf->hostWriteback != NULL);
+    assert(svk.imageCacheHostImportBytes == (8u << 20));
+    rn_vk_image_destroy(&svk, nextSurf);
     assert(image_cache_purge(&svk));
     assert(svk.imageCacheBytes == 0 && svk.imageCacheStageBytes == 0 && svk.imageCacheHostImportBytes == 0);
     assert(hostImportBudgetMock.liveBytes == 0);

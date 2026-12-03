@@ -15,25 +15,35 @@
 namespace rn_navi33 {
 namespace smu_governor {
 
-constexpr uint32_t kTickMs = 250u;
+constexpr uint32_t kTickMs = 50u;
 constexpr uint32_t kMaxTiers = 6u;
 constexpr uint32_t kDefaultHwMinMhz = 255u;
 constexpr uint32_t kDefaultHwMaxMhz = 2900u;
 constexpr uint32_t kDefaultFloorMhz = 300u;
 
 // Upward scaling thresholds (% GPU busy duty cycle in tick window).
-constexpr uint32_t kJumpMaxBusyPct = 90u;
-constexpr uint32_t kStepUpTwoBusyPct = 78u;
-constexpr uint32_t kStepUpOneBusyPct = 65u;
-constexpr uint32_t kHotUpBusyPct = 80u;
+constexpr uint32_t kJumpMaxBusyPct = 80u;
+constexpr uint32_t kStepUpTwoBusyPct = 62u;
+constexpr uint32_t kStepUpOneBusyPct = 45u;
+constexpr uint32_t kHotUpBusyPct = 60u;
 
-// Downward anti-oscillation and hot-zone hysteresis thresholds.
-constexpr uint32_t kDownThresholdPct = 48u;
-constexpr uint32_t kDownProjectedMaxPct = 62u;
-constexpr uint32_t kDownHoldTicks = 6u;
-constexpr uint32_t kHotDownThresholdPct = 62u;
-constexpr uint32_t kHotDownHoldTicks = 2u;
-constexpr uint32_t kIdleFastDownTicks = 4u;
+// Interactive desktop wakeup boost: avoids spending active 100 Hz desktop
+// compositing/scrolling capped at 300-1000 MHz while keeping idle at floor.
+constexpr uint32_t kInteractiveDesktopMhz = 1500u;
+constexpr uint32_t kInteractiveBurstSubmits = 3u;
+constexpr uint32_t kInteractiveBurstBusyPct = 15u;
+constexpr uint32_t kHeavyBurstSubmits = 15u;
+constexpr uint32_t kHeavyBurstBusyPct = 15u;
+constexpr uint32_t kFloorWakeBusyPct = 35u;
+
+// Downward anti-oscillation and hot-zone hysteresis thresholds
+// (scaled for 50 ms ticks to preserve 0.5-1.5 s wall-clock hysteresis).
+constexpr uint32_t kDownThresholdPct = 36u;
+constexpr uint32_t kDownProjectedMaxPct = 52u;
+constexpr uint32_t kDownHoldTicks = 30u;
+constexpr uint32_t kHotDownThresholdPct = 45u;
+constexpr uint32_t kHotDownHoldTicks = 10u;
+constexpr uint32_t kIdleFastDownTicks = 20u;
 constexpr uint32_t kHotTierMhz = 1900u;
 constexpr uint32_t kHotUpHoldTicks = 4u;
 
@@ -41,7 +51,7 @@ constexpr uint32_t kHotUpHoldTicks = 4u;
 constexpr uint32_t kThermalHotBlockC = 75u;
 constexpr uint32_t kThermalStepDownC = 85u;
 constexpr uint32_t kThermalEmergencyC = 92u;
-constexpr uint32_t kThermalHoldTicks = 2u;
+constexpr uint32_t kThermalHoldTicks = 10u;
 
 struct Config {
     bool startEnabled = false;
@@ -74,6 +84,7 @@ struct State {
     uint32_t tierCount = 0u;
     uint32_t currentTier = 0u;
 
+    uint32_t appliedMinMhz = 0u;
     uint32_t appliedMaxMhz = 0u;
     uint32_t lastTargetMhz = 0u;
     uint32_t lastBusyPct = 0u;
@@ -216,14 +227,33 @@ inline Decision step(State &s, const Sample &sample) {
 
     uint32_t highestCoolTier = 0u;
     bool hasCoolTier = false;
+    uint32_t desktopTier = 0u;
+    bool hasDesktopTier = false;
+    uint32_t hotStepTier = 0u;
+    bool hasHotStepTier = false;
     for (uint32_t t = 0u; t < s.tierCount; ++t) {
         if (s.tiers[t] < kHotTierMhz) {
             highestCoolTier = t;
             hasCoolTier = true;
+            if (!hasDesktopTier && s.tiers[t] >= kInteractiveDesktopMhz) {
+                desktopTier = t;
+                hasDesktopTier = true;
+            }
         } else {
+            if (!hasHotStepTier) {
+                hotStepTier = t;
+                hasHotStepTier = true;
+            }
             break;
         }
     }
+
+    const bool interactiveBurst =
+        (sample.submits >= kInteractiveBurstSubmits && busyPct >= kInteractiveBurstBusyPct);
+    const bool heavyBurst =
+        (sample.submits >= kHeavyBurstSubmits && busyPct >= kHeavyBurstBusyPct);
+    const bool floorWake =
+        (currTier == 0u && s.tiers[currTier] < kInteractiveDesktopMhz && busyPct >= kFloorWakeBusyPct);
 
     uint32_t nextTier = currTier;
     const bool thermalEmergency = hotspotC >= kThermalEmergencyC;
@@ -257,12 +287,23 @@ inline Decision step(State &s, const Sample &sample) {
             } else if (busyPct >= kStepUpOneBusyPct) {
                 proposedTier = (currTier + 1u < s.tierCount) ? (currTier + 1u) : (s.tierCount - 1u);
             }
+            if (hasDesktopTier && currTier < desktopTier && (interactiveBurst || floorWake) &&
+                proposedTier < desktopTier) {
+                proposedTier = desktopTier;
+            }
+            if (hasHotStepTier && !thermalHotBlocked && heavyBurst &&
+                currTier < hotStepTier && proposedTier < hotStepTier) {
+                proposedTier = hotStepTier;
+            }
         }
 
         // Entering or climbing within hot tiers (>= kHotTierMhz) requires genuine
-        // sustained heavy load (>= kHotUpBusyPct) and thermal headroom (< kThermalHotBlockC).
+        // sustained heavy load (>= kHotUpBusyPct, or sustained multi-client heavy
+        // compositing bursts for the first hot tier) and thermal headroom (< kThermalHotBlockC).
+        const bool allowHeavyHotStep =
+            hasHotStepTier && heavyBurst && proposedTier == hotStepTier && !thermalHotBlocked;
         if (proposedTier > currTier && s.tiers[proposedTier] >= kHotTierMhz &&
-            (busyPct < kHotUpBusyPct || thermalHotBlocked)) {
+            ((busyPct < kHotUpBusyPct && !allowHeavyHotStep) || thermalHotBlocked)) {
             if (hasCoolTier && s.tiers[currTier] < kHotTierMhz && highestCoolTier > currTier) {
                 proposedTier = highestCoolTier;
             } else {
@@ -293,13 +334,20 @@ inline Decision step(State &s, const Sample &sample) {
             } else {
                 s.idleCount = 0u;
                 if (currTier > 0u && s.tiers[currTier] >= kHotTierMhz) {
-                    // Hot tiers exit quickly whenever load drops below kHotDownThresholdPct
-                    // without projected-load blocking, preventing desktop trapping at high power.
-                    if (busyPct <= kHotDownThresholdPct) {
+                    // Hold the first hot tier steadily while sustained multi-client
+                    // 100 Hz compositing bursts persist with thermal headroom;
+                    // otherwise exit hot tiers quickly without projected-load blocking.
+                    if (hasHotStepTier && currTier == hotStepTier && heavyBurst && !thermalHotBlocked) {
+                        s.downHoldCount = 0u;
+                    } else if (busyPct <= kHotDownThresholdPct) {
                         s.downHoldCount++;
                     } else {
                         s.downHoldCount = 0u;
                     }
+                } else if (hasDesktopTier && currTier == desktopTier && interactiveBurst) {
+                    // Hold the interactive desktop tier steadily while >= 60 Hz frame bursts persist
+                    // so active scrolling does not oscillate between 1000 MHz and 600 MHz.
+                    s.downHoldCount = 0u;
                 } else if (currTier > 0u && busyPct <= kDownThresholdPct) {
                     const uint32_t currMhz = s.tiers[currTier];
                     const uint32_t lowerMhz = s.tiers[currTier - 1u];
@@ -336,24 +384,36 @@ inline Decision step(State &s, const Sample &sample) {
     s.lastHotspotTempC = hotspotC;
     const uint32_t targetMax = s.tiers[nextTier];
     s.lastTargetMhz = targetMax;
+    uint32_t targetMin = s.hwMinMhz;
+    if (!thermalEmergency && !thermalStepDown && !thermalHotBlocked &&
+        nextTier > 0u && targetMax >= kInteractiveDesktopMhz) {
+        // Hold soft-min at the previous tier during active desktop/boost tiers so
+        // SMU DPM does not drop GFXCLK to 255-350 MHz between 100 Hz frames;
+        // returns immediately to hwMinMhz on idle/light tiers or thermal pressure.
+        targetMin = detail::clampU32(s.tiers[nextTier - 1u], s.hwMinMhz, targetMax);
+    }
 
     d.newTier = nextTier;
     d.busyPct = busyPct;
-    d.targetMinMhz = s.hwMinMhz;
+    d.targetMinMhz = targetMin;
     d.targetMaxMhz = targetMax;
-    d.syncSoftMin = !s.softMinSynced;
+    d.syncSoftMin = !s.softMinSynced || (targetMin != s.appliedMinMhz);
     d.shouldApply = d.syncSoftMin || (targetMax != s.appliedMaxMhz);
     return d;
 }
 
 /** Record outcome of an SMU DPM apply call so redundant mailbox traffic is avoided. */
-inline void recordApplyResult(State &s, bool ok, uint32_t appliedMaxMhz, bool syncedSoftMin) {
+inline void recordApplyResult(State &s, bool ok, uint32_t appliedMaxMhz, bool syncedSoftMin,
+                              uint32_t appliedMinMhz = 0u) {
     if (ok) {
         if (s.appliedMaxMhz != 0u && s.appliedMaxMhz != appliedMaxMhz) {
             s.transitions++;
         }
         s.appliedMaxMhz = appliedMaxMhz;
-        if (syncedSoftMin) s.softMinSynced = true;
+        if (syncedSoftMin) {
+            s.softMinSynced = true;
+            s.appliedMinMhz = (appliedMinMhz != 0u) ? appliedMinMhz : s.hwMinMhz;
+        }
     } else {
         s.smuErrors++;
     }

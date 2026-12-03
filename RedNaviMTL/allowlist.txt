@@ -1,5 +1,8 @@
 # Processes admitted by RedNaviMTLDriver when rednavi_mtl_gate=1 or inside
 # sandboxes (e.g., Chrome gpu.sb) that deny /Users/Shared and kern.bootargs.
+# Individual processes may be excluded without disabling global Metal via
+# /Users/Shared/rednavi-deny (one process name per line) or "!ProcessName"
+# lines in /Users/Shared/rednavi-on.
 WindowServer
 Google Chrome
 Google Chrome Helper (GPU)
@@ -21,6 +24,19 @@ com.apple.WebKit.GPU
 Antigravity
 Antigravity Helper
 Antigravity Helper (GPU)
+
+# macOS core desktop UI (Tier 1 staged rollout; auth/lock/CoreImage-heavy agents
+# such as loginwindow, SecurityAgent, WallpaperAgent, and screencaptureui stay excluded)
+Finder
+Dock
+com.apple.dock.extra
+DockHelper
+ControlCenter
+NotificationCenter
+Spotlight
+System Settings
+Terminal
+WindowManager
 
 # CoreSimulator capability discovery and isolated Metal workers
 Xcode
