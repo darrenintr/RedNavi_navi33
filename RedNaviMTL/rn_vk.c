@@ -90,6 +90,17 @@ typedef int (*rn_bridge_shared_surface_v2_fn)(const struct rn_uc_shared_surface_
 #define RN_VK_IMAGE_CACHE_BYTES (96u << 20)
 #define RN_VK_IMAGE_CACHE_STAGE_BYTES (48u << 20)
 #define RN_VK_IMAGE_CACHE_HOST_IMPORT_BYTES (512u << 20)
+// Dynamic automatic idle reclamation TTLs: unused host-import bindings release wired
+// RAM back to the kernel after 15 s, idle staging buffers after 20 s, and idle cached
+// images + empty slabs after 30 s (or aggressively on macOS memory pressure).
+#define RN_VK_IDLE_HOST_IMPORT_TTL_NS (15ULL * 1000000000ULL)
+#define RN_VK_IDLE_STAGE_TTL_NS       (20ULL * 1000000000ULL)
+#define RN_VK_IDLE_IMAGE_TTL_NS       (30ULL * 1000000000ULL)
+#define RN_VK_IDLE_RECLAIM_PERIOD_NS  (10ULL * 1000000000ULL)
+#define RN_VK_PRESSURE_WARN_IMAGE_TTL_NS (5ULL * 1000000000ULL)
+#define RN_VK_PRESSURE_WARN_HOST_TTL_NS  (2ULL * 1000000000ULL)
+#define RN_VK_PRESSURE_WARN_STAGE_TTL_NS (5ULL * 1000000000ULL)
+#define RN_VK_RECLAIM_ALIVE_BATCH     32u
 // The alive check is a kernel call: a scan asks it about at most this many candidates that passed every cheap test.
 #define RN_VK_RECYCLE_LOOKUPS 16
 #define RN_VK_STAGE_POOL_COUNT 24
@@ -189,6 +200,8 @@ struct rn_vk {
     dispatch_queue_t pcacheQueue;
     dispatch_source_t pcacheTimer;
     dispatch_queue_t reclaimQueue;             // background serial BO / evicted-image teardown queue
+    dispatch_source_t reclaimTimer;            // periodic idle-memory reaper on reclaimQueue
+    dispatch_source_t pressureSource;          // macOS memory-pressure listener on reclaimQueue
 #endif
     int eds;                                   // VK_EXT_extended_dynamic_state is enabled
     int eds2;                                  // VK_EXT_extended_dynamic_state2 is enabled (dynamic primitive restart)
@@ -241,7 +254,9 @@ struct rn_vk {
     uint64_t imageCacheClock;
     rn_vk_buffer *stagePool[RN_VK_STAGE_POOL_COUNT];
     uint64_t stagePoolAge[RN_VK_STAGE_POOL_COUNT];
+    uint64_t stagePoolParkNs[RN_VK_STAGE_POOL_COUNT];
     size_t stagePoolBytes;
+    unsigned reclaimProbeCursor;
     int closing;
     struct { rn_vk_image *real, *proxy; } storeProxies[RN_VK_MAX_BINDINGS];   // the stand-ins of the dispatch being recorded (under the submit lock)
     unsigned nStoreProxies;
@@ -591,6 +606,7 @@ struct rn_vk_image {
     void (*releaseSurfaceOwner)(const void *);
     size_t surfaceOwnerBytes;
     uint64_t cacheAge;
+    uint64_t cacheParkNs;
     int mirrorValid;                          // the host copy holds the content of that surface as of the last sync
     uint32_t gpuSeed;                         // IOSurface seed when the GPU image holds authoritative pixels (direct scanout)
     uint8_t gpuSeedValid;
@@ -678,6 +694,11 @@ static int image_cache_purge(rn_vk *vk);
 static int slab_purge_empty(rn_vk *vk);
 static int buf_cache_purge(rn_vk *vk);
 static int upload_cache_purge(rn_vk *vk);
+#ifdef __APPLE__
+static _Thread_local int rn_in_reclaim_queue;
+#endif
+static int rn_vk_reclaim_idle(rn_vk *vk, uint64_t nowNs, uint64_t imageTtlNs,
+                              uint64_t hostImportTtlNs, uint64_t stageTtlNs, int purgeAuxCaches);
 static void sampler_cache_clear(rn_vk *vk);
 static void fb_cache_clear(rn_vk *vk);
 static void fb_cache_invalidate_image(rn_vk *vk, const rn_vk_image *im);
@@ -1868,6 +1889,40 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
     {
         dispatch_queue_attr_t reclaimAttr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
         vk->reclaimQueue = dispatch_queue_create("org.rednavi.vk.reclaim", reclaimAttr);
+        if (vk->reclaimQueue) {
+            vk->reclaimTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, vk->reclaimQueue);
+            if (vk->reclaimTimer) {
+                dispatch_source_set_timer(vk->reclaimTimer,
+                    dispatch_time(DISPATCH_TIME_NOW, (int64_t)RN_VK_IDLE_RECLAIM_PERIOD_NS),
+                    RN_VK_IDLE_RECLAIM_PERIOD_NS, 2ULL * NSEC_PER_SEC);
+                dispatch_source_set_event_handler(vk->reclaimTimer, ^{
+                    if (vk->closing || vk->deviceFailed || vk->quarantined) return;
+                    rn_in_reclaim_queue = 1;
+                    rn_vk_reclaim_idle(vk, rn_profile_now(),
+                        RN_VK_IDLE_IMAGE_TTL_NS, RN_VK_IDLE_HOST_IMPORT_TTL_NS, RN_VK_IDLE_STAGE_TTL_NS, 0);
+                    rn_in_reclaim_queue = 0;
+                });
+                dispatch_resume(vk->reclaimTimer);
+            }
+            vk->pressureSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+                DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL, vk->reclaimQueue);
+            if (vk->pressureSource) {
+                dispatch_source_set_event_handler(vk->pressureSource, ^{
+                    if (vk->closing || vk->deviceFailed || vk->quarantined) return;
+                    const unsigned long flags = dispatch_source_get_data(vk->pressureSource);
+                    rn_in_reclaim_queue = 1;
+                    if (flags & DISPATCH_MEMORYPRESSURE_CRITICAL) {
+                        image_cache_purge(vk);
+                    } else if (flags & DISPATCH_MEMORYPRESSURE_WARN) {
+                        rn_vk_reclaim_idle(vk, rn_profile_now(),
+                            RN_VK_PRESSURE_WARN_IMAGE_TTL_NS, RN_VK_PRESSURE_WARN_HOST_TTL_NS,
+                            RN_VK_PRESSURE_WARN_STAGE_TTL_NS, 1);
+                    }
+                    rn_in_reclaim_queue = 0;
+                });
+                dispatch_resume(vk->pressureSource);
+            }
+        }
     }
 #endif
     if (rn_profile_start() && qf[fam].timestampValidBits) {
@@ -1922,6 +1977,16 @@ void rn_vk_close(rn_vk *vk) {
     if (vk->quarantined || vk->frameSlots) return;
     vk->closing = 1;
 #ifdef __APPLE__
+    if (vk->reclaimTimer) {
+        dispatch_source_cancel(vk->reclaimTimer);
+        dispatch_release(vk->reclaimTimer);
+        vk->reclaimTimer = NULL;
+    }
+    if (vk->pressureSource) {
+        dispatch_source_cancel(vk->pressureSource);
+        dispatch_release(vk->pressureSource);
+        vk->pressureSource = NULL;
+    }
     if (vk->reclaimQueue) {
         dispatch_sync(vk->reclaimQueue, ^{});
         dispatch_release(vk->reclaimQueue);
@@ -1991,10 +2056,6 @@ void rn_vk_close(rn_vk *vk) {
     pthread_mutex_destroy(&vk->submitLock);
     free(vk);
 }
-
-#ifdef __APPLE__
-static _Thread_local int rn_in_reclaim_queue;
-#endif
 
 static int reclaim_drain(rn_vk *vk) {
 #ifdef __APPLE__
@@ -3645,9 +3706,11 @@ static int stage_pool_put(rn_vk *vk, rn_vk_buffer *stage) {
         vk->stagePoolBytes -= buffer_capacity(vk->stagePool[oldest]);
         vk->stagePool[oldest] = NULL;
         vk->stagePoolAge[oldest] = 0;
+        vk->stagePoolParkNs[oldest] = 0;
     }
     vk->stagePool[slot] = stage;
     vk->stagePoolAge[slot] = ++vk->imageCacheClock;
+    vk->stagePoolParkNs[slot] = rn_profile_now();
     vk->stagePoolBytes += buffer_capacity(stage);
     pthread_mutex_unlock(&vk->renderPoolLock);
     for (unsigned i = 0; i < n; i++) buffer_destroy_async(vk, evicted[i]);
@@ -3661,6 +3724,7 @@ static int stage_pool_purge(rn_vk *vk) {
     memcpy(idle, vk->stagePool, sizeof(idle));
     memset(vk->stagePool, 0, sizeof(vk->stagePool));
     memset(vk->stagePoolAge, 0, sizeof(vk->stagePoolAge));
+    memset(vk->stagePoolParkNs, 0, sizeof(vk->stagePoolParkNs));
     vk->stagePoolBytes = 0;
     pthread_mutex_unlock(&vk->renderPoolLock);
     for (unsigned i = 0; i < RN_VK_STAGE_POOL_COUNT; i++) if (idle[i]) rn_vk_buffer_destroy(vk, idle[i]);
@@ -3977,6 +4041,143 @@ static int image_cache_purge(rn_vk *vk) {
     const int purged_slabs = slab_purge_empty(vk);
     const int drained = reclaim_drain(vk);
     return had_images || had_stages || had_bufs || had_uploads || purged_slabs || drained;
+}
+
+// Periodic & memory-pressure dynamic cache shrinker:
+//  1. Probes a bounded batch of cached IOSurfaces outside renderPoolLock and immediately
+//     reaps entries whose backing IOSurface has already been destroyed.
+//  2. Reaps cached images parked unused >= imageTtlNs (also freeing their staging buffers
+//     directly rather than re-parking them into stagePool).
+//  3. Detaches wired hostImport / hostWriteback userptr bindings parked >= hostImportTtlNs
+//     to return wired host RAM promptly while keeping the VRAM image warm a little longer.
+//  4. Reaps idle stagePool buffers parked >= stageTtlNs, optional aux caches, and empty slabs.
+static int rn_vk_reclaim_idle(rn_vk *vk, uint64_t nowNs, uint64_t imageTtlNs,
+                              uint64_t hostImportTtlNs, uint64_t stageTtlNs, int purgeAuxCaches) {
+    if (!vk || vk->quarantined || vk->deviceFailed || !nowNs) return 0;
+    int reclaimed = 0;
+
+    // 1. Lock-free dead IOSurface probe on a bounded rolling slice of imageCache[].
+    const rn_vk_surface_alive_fn alive = atomic_load_explicit(&surface_alive_fn, memory_order_acquire);
+    if (alive) {
+        struct { unsigned slot; uint32_t surfId; rn_vk_image *im; } probes[RN_VK_RECLAIM_ALIVE_BATCH];
+        unsigned pn = 0;
+        pthread_mutex_lock(&vk->renderPoolLock);
+        const unsigned start = vk->reclaimProbeCursor % RN_VK_IMAGE_CACHE_COUNT;
+        unsigned scanned = 0;
+        for (; scanned < RN_VK_IMAGE_CACHE_COUNT && pn < RN_VK_RECLAIM_ALIVE_BATCH; scanned++) {
+            const unsigned idx = (start + scanned) % RN_VK_IMAGE_CACHE_COUNT;
+            rn_vk_image *idle = vk->imageCache[idx];
+            if (idle && idle->surfId) {
+                probes[pn].slot = idx;
+                probes[pn].surfId = idle->surfId;
+                probes[pn].im = idle;
+                pn++;
+            }
+        }
+        vk->reclaimProbeCursor = (start + (scanned ? scanned : 1u)) % RN_VK_IMAGE_CACHE_COUNT;
+        pthread_mutex_unlock(&vk->renderPoolLock);
+
+        unsigned deadCount = 0;
+        for (unsigned i = 0; i < pn; i++) {
+            if (!alive(probes[i].surfId)) {
+                probes[deadCount++] = probes[i];
+            }
+        }
+        if (deadCount) {
+            rn_vk_image *deadImgs[RN_VK_RECLAIM_ALIVE_BATCH];
+            unsigned dn = 0;
+            pthread_mutex_lock(&vk->renderPoolLock);
+            for (unsigned i = 0; i < deadCount; i++) {
+                const unsigned slot = probes[i].slot;
+                rn_vk_image *idle = vk->imageCache[slot];
+                if (idle && idle == probes[i].im && idle->surfId == probes[i].surfId) {
+                    vk->imageCache[slot] = NULL;
+                    vk->imageCacheBytes -= image_cache_bytes(idle);
+                    if (idle->stage) vk->imageCacheStageBytes -= buffer_capacity(idle->stage);
+                    vk->imageCacheHostImportBytes -= image_host_binding_bytes(idle);
+                    deadImgs[dn++] = idle;
+                }
+            }
+            pthread_mutex_unlock(&vk->renderPoolLock);
+            for (unsigned i = 0; i < dn; i++) {
+                rn_vk_buffer *st = deadImgs[i]->stage;
+                deadImgs[i]->stage = NULL;
+                if (st) st->noCache = 1;
+                rn_vk_buffer_destroy(vk, st);
+                image_destroy(vk, deadImgs[i]);
+                reclaimed = 1;
+            }
+        }
+    }
+
+    // 2. TTL sweep over imageCache[]: expire whole idle images, or detach idle host bindings.
+    for (;;) {
+        rn_vk_image *expiredImgs[32];
+        rn_detached_host_bindings expiredHosts[32];
+        unsigned en = 0, hn = 0;
+        pthread_mutex_lock(&vk->renderPoolLock);
+        for (unsigned i = 0; i < RN_VK_IMAGE_CACHE_COUNT && en < 32 && hn < 32; i++) {
+            rn_vk_image *idle = vk->imageCache[i];
+            if (!idle || !idle->cacheParkNs || nowNs <= idle->cacheParkNs) continue;
+            const uint64_t ageNs = nowNs - idle->cacheParkNs;
+            if (ageNs >= imageTtlNs) {
+                vk->imageCache[i] = NULL;
+                vk->imageCacheBytes -= image_cache_bytes(idle);
+                if (idle->stage) vk->imageCacheStageBytes -= buffer_capacity(idle->stage);
+                vk->imageCacheHostImportBytes -= image_host_binding_bytes(idle);
+                expiredImgs[en++] = idle;
+            } else if (ageNs >= hostImportTtlNs && image_host_binding_bytes(idle) > 0) {
+                image_detach_cached_host_bindings_locked(vk, idle, &expiredHosts[hn++]);
+            }
+        }
+        pthread_mutex_unlock(&vk->renderPoolLock);
+        if (!en && !hn) break;
+        reclaimed = 1;
+        for (unsigned i = 0; i < en; i++) {
+            rn_vk_buffer *st = expiredImgs[i]->stage;
+            expiredImgs[i]->stage = NULL;
+            if (st) st->noCache = 1;
+            rn_vk_buffer_destroy(vk, st);
+            image_destroy(vk, expiredImgs[i]);
+        }
+        for (unsigned i = 0; i < hn; i++) {
+            rn_vk_buffer_destroy(vk, expiredHosts[i].hostImport);
+            rn_vk_buffer_destroy(vk, expiredHosts[i].hostWriteback);
+            if (expiredHosts[i].surfaceOwner && expiredHosts[i].releaseSurfaceOwner)
+                expiredHosts[i].releaseSurfaceOwner(expiredHosts[i].surfaceOwner);
+        }
+        if (en < 32 && hn < 32) break;
+    }
+
+    // 3. TTL sweep over stagePool[].
+    {
+        rn_vk_buffer *expiredStages[RN_VK_STAGE_POOL_COUNT];
+        unsigned sn = 0;
+        pthread_mutex_lock(&vk->renderPoolLock);
+        for (unsigned i = 0; i < RN_VK_STAGE_POOL_COUNT; i++) {
+            if (!vk->stagePool[i] || !vk->stagePoolParkNs[i] || nowNs <= vk->stagePoolParkNs[i]) continue;
+            if (nowNs - vk->stagePoolParkNs[i] >= stageTtlNs) {
+                expiredStages[sn++] = vk->stagePool[i];
+                vk->stagePoolBytes -= buffer_capacity(vk->stagePool[i]);
+                vk->stagePool[i] = NULL;
+                vk->stagePoolAge[i] = 0;
+                vk->stagePoolParkNs[i] = 0;
+            }
+        }
+        pthread_mutex_unlock(&vk->renderPoolLock);
+        for (unsigned i = 0; i < sn; i++) {
+            expiredStages[i]->noCache = 1;
+            rn_vk_buffer_destroy(vk, expiredStages[i]);
+            reclaimed = 1;
+        }
+    }
+
+    if (purgeAuxCaches) {
+        if (buf_cache_purge(vk)) reclaimed = 1;
+        if (upload_cache_purge(vk)) reclaimed = 1;
+    }
+    if (slab_purge_empty(vk)) reclaimed = 1;
+    return reclaimed;
 }
 
 static uint32_t mip_size(uint32_t size, uint32_t level) {
@@ -4333,6 +4534,7 @@ static rn_vk_buffer *stage_take_recycled(rn_vk *vk, size_t bytes) {
     if (stage) {
         vk->stagePool[slot] = NULL;
         vk->stagePoolAge[slot] = 0;
+        vk->stagePoolParkNs[slot] = 0;
         vk->stagePoolBytes -= buffer_capacity(stage);
         atomic_fetch_add(&vk->recycledStages, 1);
     }
@@ -4394,6 +4596,7 @@ static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint3
                 idle->surfId != surfId || idle->surfPlane != plane || idle->surfPitch != pitch ||
                 idle->hasSwizzle != hasSwizzle || memcmp(idle->swizzle, canonical, sizeof(canonical)) != 0) continue;
             im = idle;
+            im->cacheParkNs = 0;
             vk->imageCache[i] = NULL;
             vk->imageCacheBytes -= image_cache_bytes(im);
             if (im->stage) vk->imageCacheStageBytes -= buffer_capacity(im->stage);
@@ -4426,6 +4629,7 @@ static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint3
             slot = (int)i;
         }
         if (recycled) {
+            recycled->cacheParkNs = 0;
             vk->imageCache[slot] = NULL;
             vk->imageCacheBytes -= image_cache_bytes(recycled);
             if (recycled->stage) vk->imageCacheStageBytes -= buffer_capacity(recycled->stage);
@@ -5112,6 +5316,7 @@ void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *im) {
         evicted[n++] = idle;
     }
     im->cacheAge = ++vk->imageCacheClock;
+    im->cacheParkNs = rn_profile_now();
     vk->imageCache[slot] = im;
     __atomic_fetch_add(&rn_vk_imgstat[2], 1, __ATOMIC_RELAXED);
     vk->imageCacheBytes += cacheBytes;

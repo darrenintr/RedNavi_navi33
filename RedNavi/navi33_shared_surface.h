@@ -32,12 +32,17 @@ constexpr uint32_t kCapacity = 512u;
 constexpr uint32_t kInterestCapacity = 1024u;
 constexpr uint32_t kProducerSeenCapacity = 1024u;
 constexpr uint64_t kMaxTotalVramBytes = 2048ull << 20;
+constexpr uint64_t kMinDynamicTotalVramBytes = 512ull << 20;
+constexpr uint64_t kMaxDynamicTotalVramBytes = 3584ull << 20;
 constexpr uint32_t kMaxSingleBytes = 128u << 20;
 constexpr uint32_t kMaxBackingBytes = 256u << 20;
 constexpr uint32_t kMaxBackingSamples = 8u;
-constexpr uint32_t kMaxSlotsPerOwner = 256u;
+constexpr uint32_t kMaxSlotsPerOwner = 384u;
 constexpr uint64_t kMaxVramBytesPerOwner = 1024ull << 20;
 constexpr uint64_t kStaleClockDelta = 16384ull;
+constexpr uint64_t kIdleStagingTtlNs = 4000000000ull;       // shrink extra double-buffer staging BO after 4s idle
+constexpr uint64_t kIdleUnpublishedTtlNs = 5000000000ull;   // reap unpublished reserve after 5s idle
+constexpr uint64_t kIdlePublishedTtlNs = 15000000000ull;    // reap closed/offscreen published slot after 15s idle
 
 constexpr uint32_t kGrantCapacity = 512u;
 constexpr uint64_t kGrantTag = (1ull << 62) | (1ull << 61);
@@ -133,6 +138,7 @@ struct Entry {
     uint64_t generation = 0;
     uint64_t prevGeneration = 0;
     uint64_t lastUse = 0;
+    uint64_t lastUseNs = 0;
     BackingProof proof{};
 };
 
@@ -278,6 +284,8 @@ public:
     InterestEntry interest[kInterestCapacity]{};
     ProducerSeenEntry producerSeen[kProducerSeenCapacity]{};
     uint64_t vramBytes = 0;
+    uint64_t maxTotalVramBytes = kMaxTotalVramBytes;
+    uint64_t maxVramBytesPerOwner = kMaxVramBytesPerOwner;
     uint64_t clock = 0;
     uint64_t nextGeneration = 0;
     uint64_t nextEntrySerial = 0;
@@ -288,10 +296,58 @@ public:
     uint32_t fastQueryMisses = 0;
     uint32_t imports = 0;
     uint32_t evictions = 0;
+    uint32_t reaped = 0;
     uint32_t skippedNoInterest = 0;
 
     static constexpr uint32_t alignPage(uint32_t bytes) {
         return (bytes + 4095u) & ~4095u;
+    }
+
+    // Dynamically scale the shared-VRAM ceiling from the live device-local VRAM pool
+    // (35% of pool, clamped to [512 MiB, 3584 MiB]; per-owner ceiling = 75% of total).
+    void configureBudget(uint64_t deviceLocalPoolBytes) {
+        if (!deviceLocalPoolBytes) return;
+        uint64_t target = (deviceLocalPoolBytes / 100ull) * 35ull;
+        target &= ~4095ull;
+        if (target < kMinDynamicTotalVramBytes) target = kMinDynamicTotalVramBytes;
+        if (target > kMaxDynamicTotalVramBytes) target = kMaxDynamicTotalVramBytes;
+        maxTotalVramBytes = target;
+        maxVramBytesPerOwner = ((target * 3ull) / 4ull) & ~4095ull;
+    }
+
+    // Automatically reclaim idle VRAM back to the device-local pool:
+    //   - Unpublished slots idle >= kIdleUnpublishedTtlNs (5s) are dropped.
+    //   - Published slots idle >= kIdlePublishedTtlNs (15s) are dropped.
+    //   - Published double-buffered slots idle >= kIdleStagingTtlNs (4s) release
+    //     their extra staging BO while keeping the published primary BO live.
+    template <typename FreeFn>
+    uint32_t reapIdle(uint64_t nowNs, FreeFn &&freeBo) {
+        if (!nowNs || !count) return 0u;
+        uint32_t reclaimed = 0u;
+        for (uint32_t i = 0; i < kCapacity; i++) {
+            Entry &e = entries[i];
+            if (!e.active || !e.lastUseNs || nowNs <= e.lastUseNs) continue;
+            const uint64_t ageNs = nowNs - e.lastUseNs;
+            if ((!e.published && ageNs >= kIdleUnpublishedTtlNs) ||
+                (e.published && ageNs >= kIdlePublishedTtlNs)) {
+                int oldStaging = -1;
+                const int oldBo = dropSlot(static_cast<int>(i), &oldStaging);
+                reaped++;
+                reclaimed++;
+                if (oldBo >= 0) freeBo(oldBo);
+                if (oldStaging >= 0) freeBo(oldStaging);
+            } else if (e.published && !e.stagingInFlight && e.stagingBoIdx >= 0 &&
+                       ageNs >= kIdleStagingTtlNs) {
+                const int oldStaging = e.stagingBoIdx;
+                e.stagingBoIdx = -1;
+                e.prevValid = false;
+                vramBytes = (vramBytes >= e.boBytes) ? (vramBytes - e.boBytes) : 0ull;
+                reaped++;
+                reclaimed++;
+                freeBo(oldStaging);
+            }
+        }
+        return reclaimed;
     }
 
     void recordProducerSeen(uint32_t iosurfaceId, uint32_t plane, uint32_t ownerTag) {
@@ -521,7 +577,7 @@ public:
     bool reserveVerified(uint32_t iosurfaceId, uint32_t plane, uint32_t format, uint32_t width, uint32_t height,
                          uint32_t payloadBytes, uint32_t ownerTag, const BackingProof &proof,
                          AllocFn &&allocBo, FreeFn &&freeBo, VerifiedResult *out,
-                         bool requireConsumerInterest = false) {
+                         bool requireConsumerInterest = false, uint64_t nowNs = 0ull) {
         if (!iosurfaceId || plane > 7u || !width || !height || !payloadBytes ||
             payloadBytes > kMaxSingleBytes || !ownerTag || !proof.valid())
             return false;
@@ -547,7 +603,7 @@ public:
                                 ownerVram += entryVramBytes(entries[i]);
                         }
                         bool quotaOk = true;
-                        while (ownerVram + needBytes > kMaxVramBytesPerOwner) {
+                        while (ownerVram + needBytes > maxVramBytesPerOwner) {
                             const int victim = pickVictimForOwner(ownerTag, slot);
                             if (victim < 0) { quotaOk = false; break; }
                             ownerVram -= entryVramBytes(entries[victim]);
@@ -557,7 +613,7 @@ public:
                             if (oldBo >= 0) freeBo(oldBo);
                             if (oldStaging >= 0) freeBo(oldStaging);
                         }
-                        while (quotaOk && vramBytes + needBytes > kMaxTotalVramBytes) {
+                        while (quotaOk && vramBytes + needBytes > maxTotalVramBytes) {
                             const int victim = pickVictim(slot);
                             if (victim < 0) { quotaOk = false; break; }
                             int oldStaging = -1;
@@ -586,6 +642,7 @@ public:
                     if (e.stagingBoIdx >= 0) {
                         e.stagingInFlight = true;
                         e.lastUse = ++clock;
+                        if (nowNs) e.lastUseNs = nowNs;
                         if (out) {
                             out->boBytes = e.boBytes;
                             out->generation = 0;
@@ -602,6 +659,7 @@ public:
                     e.stagingInFlight = false;
                     e.prevValid = false;
                     e.lastUse = ++clock;
+                    if (nowNs) e.lastUseNs = nowNs;
                     if (out) {
                         out->boBytes = e.boBytes;
                         out->generation = 0;
@@ -631,6 +689,7 @@ public:
                     e.lastConsumerTag = 0;
                 }
                 e.lastUse = ++clock;
+                if (nowNs) e.lastUseNs = nowNs;
                 if (out) {
                     out->boBytes = e.boBytes;
                     out->generation = 0;
@@ -653,6 +712,11 @@ public:
         }
         if (nextEntrySerial == UINT64_MAX) return false;
 
+        // Reclaim expired idle entries before enforcing hard quotas or evicting live surfaces.
+        if (nowNs && (count >= kCapacity / 2u || vramBytes + needBytes > maxTotalVramBytes / 2ull)) {
+            reapIdle(nowNs, freeBo);
+        }
+
         // Enforce per-owner slot and VRAM quotas before touching other owners' live entries.
         uint32_t ownerSlots = 0u;
         uint64_t ownerVram = 0ull;
@@ -662,7 +726,7 @@ public:
                 ownerVram += entryVramBytes(entries[i]);
             }
         }
-        while (ownerSlots >= kMaxSlotsPerOwner || ownerVram + needBytes > kMaxVramBytesPerOwner) {
+        while (ownerSlots >= kMaxSlotsPerOwner || ownerVram + needBytes > maxVramBytesPerOwner) {
             const int victim = pickVictimForOwner(ownerTag);
             if (victim < 0) return false;
             ownerVram -= entryVramBytes(entries[victim]);
@@ -674,7 +738,7 @@ public:
             if (oldStaging >= 0) freeBo(oldStaging);
         }
 
-        while (count >= kCapacity || vramBytes + needBytes > kMaxTotalVramBytes) {
+        while (count >= kCapacity || vramBytes + needBytes > maxTotalVramBytes) {
             const int victim = pickVictim(-1);
             if (victim < 0) return false;
             int oldStaging = -1;
@@ -729,6 +793,7 @@ public:
         e.generation = 0;
         e.prevGeneration = 0;
         e.lastUse = ++clock;
+        e.lastUseNs = nowNs;
         e.proof = proof;
         vramBytes += needBytes;
         count++;
@@ -744,7 +809,7 @@ public:
 
     bool publishVerified(uint32_t iosurfaceId, uint32_t plane, uint32_t format, uint32_t width, uint32_t height,
                          uint32_t payloadBytes, uint32_t seed, uint32_t ownerTag, const BackingProof &proof,
-                         VerifiedResult *out) {
+                         VerifiedResult *out, uint64_t nowNs = 0ull) {
         if (!ownerTag || !proof.valid()) return false;
         const int slot = findSlotVerified(iosurfaceId, plane, proof);
         if (slot < 0) return false;
@@ -778,6 +843,7 @@ public:
         e.published = true;
         e.generation = ++nextGeneration;
         e.lastUse = ++clock;
+        if (nowNs) e.lastUseNs = nowNs;
         publishes++;
         if (out) {
             out->boBytes = e.boBytes;
@@ -791,7 +857,7 @@ public:
 
     bool queryVerified(uint32_t iosurfaceId, uint32_t plane, uint32_t format, uint32_t width, uint32_t height,
                        uint32_t payloadBytes, uint32_t currentSeed, uint32_t callerOwnerTag,
-                       const BackingProof &proof, VerifiedResult *out) {
+                       const BackingProof &proof, VerifiedResult *out, uint64_t nowNs = 0ull) {
         if (!callerOwnerTag || !proof.valid()) { misses++; return false; }
         recordInterest(iosurfaceId, plane, proof, callerOwnerTag);
         const int slot = findSlotVerified(iosurfaceId, plane, proof);
@@ -819,6 +885,7 @@ public:
             e.lastConsumerTag = callerOwnerTag;
         }
         e.lastUse = ++clock;
+        if (nowNs) e.lastUseNs = nowNs;
         hits++;
         if (out) {
             out->boBytes = e.boBytes;
@@ -832,7 +899,8 @@ public:
 
     // Look up a verified v2 entry by its monotonic entrySerial for grant-backed import.
     int lookupBoBySerial(uint64_t entrySerial, uint32_t iosurfaceId, uint32_t plane,
-                         uint64_t requestedBytes, uint32_t callerOwnerTag, int expectedBoIdx = -1) {
+                         uint64_t requestedBytes, uint32_t callerOwnerTag, int expectedBoIdx = -1,
+                         uint64_t nowNs = 0ull) {
         if (!entrySerial || !iosurfaceId || !callerOwnerTag) return -1;
         for (uint32_t i = 0; i < kCapacity; i++) {
             Entry &e = entries[i];
@@ -861,6 +929,7 @@ public:
             }
             if (targetBo < 0) return -1;
             e.lastUse = ++clock;
+            if (nowNs) e.lastUseNs = nowNs;
             imports++;
             return targetBo;
         }

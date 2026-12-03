@@ -1100,6 +1100,7 @@ class RedNaviProbe : public IOService {
     bool navi33VmCreate(uint32_t *slot);         // allocates a virtual VM slot + PDB2 root in VRAM, no HW VMID yet
     bool navi33VmGive(uint32_t slot, bool forceTaint = false);
     VmBindStatus navi33VmBindForSubmit(uint32_t slot, uint32_t *outHwVmid);
+    bool navi33VmFlushDirtyIfBound(uint32_t slot);
     uint32_t navi33VmCurrentHwVmid(uint32_t slot);
     bool navi33VmMap(uint32_t slot, int boIdx, uint32_t boPage, uint64_t vaPage, uint32_t pages, bool reserveBypass = false);
     bool navi33VmMapPrt(uint32_t slot, uint64_t vaPage, uint32_t pages);   // an unbacked range of the connection's address space (RN_VA_MAP_PRT)
@@ -1155,6 +1156,7 @@ class RedNaviProbe : public IOService {
                                    rn_uc_shared_surface_resp_v2 &resp, uint32_t ownerTag,
                                    rn_navi33::shared_surface::GrantTable *grants);
     void publishNavi33SharedSurfaces();
+    void reapIdleNavi33SharedSurfaces();
     void releaseSharedSurfacesForOwner(uint32_t ownerTag);
     void releaseAllSharedSurfaces();
     rn_navi33::shared_surface::Table sharedSurfaces {};
@@ -1428,6 +1430,7 @@ private:
     uint64_t govLastEopNs {0};
     uint64_t govLastTickNs {0};
     uint32_t govThermalTick {0};
+    uint32_t govSharedReapTick {0};
     uint32_t govLastHotspotC {0};
     void publishModes(const uint8_t *edid, size_t len);
     rn_mode selMode {};            // the mode the pipe is programmed for (boot-arg rednavi_mode=WxH@R, else the EDID's preferred, else 1080p60)
@@ -3686,6 +3689,7 @@ void RedNaviProbe::initNavi33SmuGovernor() {
 
     IOLockLock(smuTableLock);
     govThermalTick = 0u;
+    govSharedReapTick = 0u;
     govLastHotspotC = 0u;
     rn_navi33::smu_governor::init(navi33Gov, cfg);
     const bool startNow = navi33Gov.enabled;
@@ -3806,6 +3810,10 @@ void RedNaviProbe::tickNavi33SmuGovernor() {
     }
     IOLockUnlock(smuTableLock);
 
+    if (!govStopping && (++govSharedReapTick >= 40u)) {
+        govSharedReapTick = 0u;
+        reapIdleNavi33SharedSurfaces();
+    }
     if (changed) {
         publishNavi33SmuGov();
     }
@@ -6033,6 +6041,23 @@ class IOAccelRedNaviClient : public IOUserClient {
         return true;
     }
 
+    bool syncsWaitVcn(const uint32_t *handles, const uint64_t *points, uint32_t count) {
+        if (!gpuOwner->vcnQueueOk) return false;
+        for (uint32_t i = 0; i < count; i++) {
+            Syncobj *s = findSync(handles[i]);
+            if (!s) continue;
+            const uint64_t pt = points ? points[i] : 0;
+            if (pt == 0) {
+                if (s->binSeq && seqRing(s->binSeq) == 2u) return true;
+            } else {
+                for (uint32_t k = 0; k < s->npend; k++) {
+                    if (seqRing(s->pend[k].seq) == 2u) return true;
+                }
+            }
+        }
+        return false;
+    }
+
     void wakeWaiters() {
         if (!activeWaits) return;
         IOLockWakeup(lock, &waitEvent, false);
@@ -6077,7 +6102,7 @@ class IOAccelRedNaviClient : public IOUserClient {
     // It is dropped and retaken wherever `lock` is, so a sleeping syncobj wait never holds it. Returns
     // kIOReturnSuccess to keep polling, kIOReturnTimeout when the timeout has elapsed, or kIOReturnAborted
     // if the client is closing.
-    IOReturn waitStep(uint64_t startNs, uint64_t timeoutNs, CompletionWait *irq = nullptr, bool shareHeld = false) {
+    IOReturn waitStep(uint64_t startNs, uint64_t timeoutNs, CompletionWait *irq = nullptr, bool shareHeld = false, bool noSpin = false) {
         if (irq) irq->wokeByEop = false;
         if (closing) return kIOReturnAborted;
         IOLock *sLock = shareHeld ? gpuOwner->shareLock : nullptr;
@@ -6104,16 +6129,19 @@ class IOAccelRedNaviClient : public IOUserClient {
             IOLockUnlock(irqLock);
             IOLockLock(lock);
             if (sLock) IOLockLock(sLock);
-        } else if (step.action == rn_wait::Action::SpinUs) {
+        } else if (step.action == rn_wait::Action::SpinUs && !noSpin) {
             IOLockUnlock(lock);
             if (sLock) IOLockUnlock(sLock);
             IODelay(step.durationUs);
             IOLockLock(lock);
             if (sLock) IOLockLock(sLock);
-        } else if (step.action == rn_wait::Action::SleepUs) {
+        } else if (step.action == rn_wait::Action::SleepUs || step.action == rn_wait::Action::SpinUs) {
             if (sLock) IOLockUnlock(sLock);
+            const uint64_t remUs = ((timeoutNs - elapsed) + 999ull) / 1000ull;
+            uint32_t sleepUs = (step.action == rn_wait::Action::SpinUs) ? rn_wait::kSubMsStepUs : step.durationUs;
+            if (remUs < sleepUs) sleepUs = remUs ? static_cast<uint32_t>(remUs) : 1u;
             AbsoluteTime deadline = 0;
-            clock_interval_to_deadline(step.durationUs, 1000u, &deadline);
+            clock_interval_to_deadline(sleepUs, 1000u, &deadline);
             IOLockSleepDeadline(lock, &waitEvent, deadline, THREAD_UNINT);
             if (sLock) IOLockLock(sLock);
         } else if (gpuOwner->fastWaitEnabled) {
@@ -6150,7 +6178,8 @@ class IOAccelRedNaviClient : public IOUserClient {
             if (!forSubmit && !isAttached(*s, point)) return kIOReturnBadArgument;
             if (forSubmit && irq.armed && !syncsIrqCapable(&handle, &point, 1, false, availableOnly))
                 irq.armed = false;
-            const IOReturn wr = waitStep(startNs, timeoutNs, &irq, shareHeld);
+            const bool noSpin = !irq.armed && syncsWaitVcn(&handle, &point, 1);
+            const IOReturn wr = waitStep(startNs, timeoutNs, &irq, shareHeld, noSpin);
             if (wr != kIOReturnSuccess) return wr;
         }
     }
@@ -6721,6 +6750,13 @@ public:
 
                 uint32_t submitVmid = static_cast<uint32_t>(vmSlot);
                 const bool needMux = gpuOwner->navi33Card && vmSlot > 0;
+                // Flush any coalesced VA_MAP TLB invalidations under boLock BEFORE taking the
+                // global queueLock so other processes (WindowServer 100 Hz compositing) never
+                // stall behind a 400 us MES TLB invalidation handshake.
+                if (needMux && !gpuOwner->navi33VmFlushDirtyIfBound(static_cast<uint32_t>(vmSlot))) {
+                    rc = kIOReturnNoResources;
+                    break;
+                }
                 const uint64_t bindStartNs = needMux ? rn_now_ns() : 0;
                 const uint64_t bindTimeoutNs = static_cast<uint64_t>(gpuOwner->hangMs > 0 ? gpuOwner->hangMs : 5000u) * 1000000ull;
                 bool waitedForVmid = false;
@@ -6862,7 +6898,7 @@ public:
                         servedByIrq = 1;
                         if (seqDone(fenceWord(ring), in->seq)) break;
                     }
-                    const IOReturn wr = waitStep(startNs, timeoutNs, &irq);
+                    const IOReturn wr = waitStep(startNs, timeoutNs, &irq, false, ring == 2u);
                     if (irq.wokeByEop) servedByIrq = 1;
                     if (wr == kIOReturnAborted) { waitAborted = true; break; }
                     if (wr == kIOReturnTimeout) break;
@@ -7183,7 +7219,8 @@ public:
                     }
                     if (forSubmit && irq.armed && !syncsIrqCapable(in->handles, in->points, in->count, false, availOnly))
                         irq.armed = false;
-                    const IOReturn wr = waitStep(startNs, timeoutNs, &irq, shareHeld);
+                    const bool noSpin = !irq.armed && syncsWaitVcn(in->handles, in->points, in->count);
+                    const IOReturn wr = waitStep(startNs, timeoutNs, &irq, shareHeld, noSpin);
                     if (wr != kIOReturnSuccess) { rc = wr; break; }
                 }
             }
@@ -8254,6 +8291,31 @@ RedNaviProbe::VmBindStatus RedNaviProbe::navi33VmBindForSubmit(uint32_t slot, ui
     return VmBindStatus::Bound;
 }
 
+// Flushes any coalesced VA_MAP TLB invalidations for a currently bound virtual VM
+// under boLock WITHOUT holding queueLock, keeping MES TLB handshakes off the global
+// queue-submission lock. navi33VmBindForSubmit() still verifies navi33VmDirtyInv[]
+// under queueLock->boLock as a race fallback.
+bool RedNaviProbe::navi33VmFlushDirtyIfBound(uint32_t slot) {
+    RNLockGuard g(boLock);
+    if (!navi33Card || !navi33VmEnabled || !navi33VmReady || !navi33NativeReady ||
+        slot < rn_navi33::vm::kFirstSlot || slot > rn_navi33::vm::kMaxVms ||
+        !navi33VmMux.slotActive(slot) || !navi33VmDirtyInv[slot]) {
+        return true;
+    }
+    const uint32_t hwVmid = navi33VmMux.hwVmid(slot);
+    if (!hwVmid) return true;
+    const uint64_t root = navi33VmMux.root(slot);
+    if (!root) return true;
+    if (!navi33VmInvalidate(hwVmid, root)) {
+        navi33VmMux.taintHwVmid(hwVmid);
+        navi33VmFail = 3;
+        publishNavi33Vm();
+        return false;
+    }
+    navi33VmDirtyInv[slot] = false;
+    return true;
+}
+
 // The entries of the pages of a buffer in the tree of a VM slot. A page of host
 // memory is a system entry with the bus address of the page, the same form
 // the GART window of the card uses.
@@ -8758,20 +8820,30 @@ int RedNaviProbe::importHostBo(task_t task, uint64_t address, uint32_t size, boo
 }
 
 void RedNaviProbe::publishNavi33SharedSurfaces() {
-    const char *const n[] = {"entries", "vram_bytes", "publishes", "hits", "misses", "fast_query_misses",
-                             "imports", "evictions", "skipped_no_interest"};
+    const char *const n[] = {"entries", "vram_bytes", "max_vram_bytes", "publishes", "hits", "misses",
+                             "fast_query_misses", "imports", "evictions", "reaped", "skipped_no_interest"};
     const uint32_t v[] = {
         sharedSurfaces.count,
         static_cast<uint32_t>(sharedSurfaces.vramBytes),
+        static_cast<uint32_t>(sharedSurfaces.maxTotalVramBytes),
         sharedSurfaces.publishes,
         sharedSurfaces.hits,
         sharedSurfaces.misses,
         sharedSurfaces.fastQueryMisses,
         sharedSurfaces.imports,
         sharedSurfaces.evictions,
+        sharedSurfaces.reaped,
         sharedSurfaces.skippedNoInterest
     };
     rnPublish(this, "navi33-shared-surfaces", n, v, sizeof(v) / sizeof(v[0]));
+}
+
+void RedNaviProbe::reapIdleNavi33SharedSurfaces() {
+    if (!navi33Card || !navi33SharedSurfaceEnabled || !navi33NativeReady || !boLock) return;
+    RNLockGuard g(boLock);
+    if (!sharedSurfaces.count) return;
+    const uint32_t n = sharedSurfaces.reapIdle(rn_now_ns(), [this](int idx) { destroyBoLocked(idx); });
+    if (n) publishNavi33SharedSurfaces();
 }
 
 bool RedNaviProbe::tryFastSkipSharedSurfaceV2(const rn_uc_shared_surface_req_v2 &req, uint32_t ownerTag) {
@@ -8865,6 +8937,7 @@ IOReturn RedNaviProbe::handleSharedSurfaceV2(const rn_uc_shared_surface_req_v2 &
         return kIOReturnUnsupported;
     if (!grants || !ownerTag || !proof.valid()) return kIOReturnNotPermitted;
     RNLockGuard g(boLock);
+    const uint64_t nowNs = rn_now_ns();
     rn_navi33::shared_surface::VerifiedResult vr {};
     bool ok = false;
     if (req.op == RN_SHARED_SURF_RESERVE) {
@@ -8884,19 +8957,19 @@ IOReturn RedNaviProbe::handleSharedSurfaceV2(const rn_uc_shared_surface_req_v2 &
         auto freeBo = [this](int idx) { destroyBoLocked(idx); };
         ok = sharedSurfaces.reserveVerified(req.iosurface_id, req.plane, req.format, req.width, req.height,
                                             req.bytes, ownerTag, proof, allocBo, freeBo, &vr,
-                                            navi33SharedSurfaceDemandOnly);
+                                            navi33SharedSurfaceDemandOnly, nowNs);
         if (ok && ((sharedSurfaces.count <= 8) || ((sharedSurfaces.evictions & 15u) == 1u)))
             publishNavi33SharedSurfaces();
         else if (!ok && (sharedSurfaces.skippedNoInterest == 1u || (sharedSurfaces.skippedNoInterest & 255u) == 0u))
             publishNavi33SharedSurfaces();
     } else if (req.op == RN_SHARED_SURF_PUBLISH) {
         ok = sharedSurfaces.publishVerified(req.iosurface_id, req.plane, req.format, req.width, req.height,
-                                            req.bytes, req.iosurface_seed, ownerTag, proof, &vr);
+                                            req.bytes, req.iosurface_seed, ownerTag, proof, &vr, nowNs);
         if (ok && (sharedSurfaces.publishes <= 4 || (sharedSurfaces.publishes & 255u) == 0))
             publishNavi33SharedSurfaces();
     } else if (req.op == RN_SHARED_SURF_QUERY) {
         ok = sharedSurfaces.queryVerified(req.iosurface_id, req.plane, req.format, req.width, req.height,
-                                          req.bytes, req.iosurface_seed, ownerTag, proof, &vr);
+                                          req.bytes, req.iosurface_seed, ownerTag, proof, &vr, nowNs);
         if (ok && (sharedSurfaces.hits <= 4 || (sharedSurfaces.hits & 255u) == 0))
             publishNavi33SharedSurfaces();
     } else {
@@ -8926,7 +8999,7 @@ int RedNaviProbe::importNavi33SharedSurfaceGrant(uint64_t entrySerial, uint32_t 
                                                  uint64_t bytes, int expectedBoIdx, uint32_t ownerTag) {
     RNLockGuard g(boLock);
     if (!navi33Card || !navi33SharedSurfaceEnabled || !navi33NativeReady || !bos) return -1;
-    const int idx = sharedSurfaces.lookupBoBySerial(entrySerial, iosurfaceId, plane, bytes, ownerTag, expectedBoIdx);
+    const int idx = sharedSurfaces.lookupBoBySerial(entrySerial, iosurfaceId, plane, bytes, ownerTag, expectedBoIdx, rn_now_ns());
     if (idx < 0 || idx != expectedBoIdx || idx >= static_cast<int>(kBoCap) ||
         !bos[idx].size || bos[idx].quarantined || bos[idx].dom != RN_BO_VRAM || bos[idx].size != bytes)
         return -1;
@@ -17890,6 +17963,7 @@ bool RedNaviProbe::start(IOService *provider) {
                         navi33VramPoolError == static_cast<uint32_t>(rn_navi33::vram_pool::Error::Ok) &&
                         navi33VramPoolBytes) {
                         devPool.init(navi33VramPoolBase, navi33VramPoolBytes);
+                        sharedSurfaces.configureBudget(navi33VramPoolBytes);
                         navi33VramPoolReady = true;
                         IOLog("RedNavi: Navi33 local VRAM pool: base 0x%llx, %llu MiB\n",
                               (uint64_t)navi33VramPoolBase,
