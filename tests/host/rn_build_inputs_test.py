@@ -187,24 +187,38 @@ class SharedSurfaceOwnershipTest(unittest.TestCase):
 
     def test_plugin_uses_bridge_shared_surface_connection(self):
         src = read("RedNaviMTL/compute.m")
-        m = re.search(r"static BOOL rn_call_shared_surface\(.*?\n\}", src, re.S)
+        m = re.search(r"static BOOL rn_call_shared_surface\([^;]*\{.*?\n\}", src, re.S)
         self.assertIsNotNone(m, "rn_call_shared_surface not found")
         body = m.group(0)
-        self.assertIn("rn_vk_shared_surface_call", body)
+        self.assertIn("rn_vk_shared_surface_call_v2", body)
+        self.assertIn("backing_addr", body)
+        self.assertIn("backing_bytes", body)
         self.assertNotIn("IOConnectCallStructMethod", body)
+        self.assertNotIn("rn_shared_surface_token(", src)
+        avail = re.search(r"static BOOL rn_shared_surface_available\([^;]*\{.*?\n\}", src, re.S)
+        self.assertIsNotNone(avail)
+        self.assertIn("RN_CAP_SHARED_SURFACE", avail.group(0))
 
     def test_mesa_bridge_exports_shared_surface_call(self):
         src = read("mesa-bridge/src/ac_apple_iokit.c")
         self.assertIn("rn_bridge_shared_surface", src)
+        self.assertIn("rn_bridge_shared_surface_v2", src)
+        self.assertIn("rn_bridge_caps", src)
+        self.assertIn("RN_CAP_SHARED_SURFACE", src)
         self.assertIn("RN_UC_SHARED_SURFACE", src)
         patch = read("mesa-bridge/patches/0001-radv-darwin-iokit.patch")
         self.assertIn("+int rn_bridge_shared_surface", patch)
+        self.assertIn("+int rn_bridge_shared_surface_v2", patch)
+        self.assertIn("+int rn_bridge_caps", patch)
 
     def test_kernel_threads_owner_tag_through_registry_and_import(self):
         src = read("RedNavi/kern_probe.cpp")
         self.assertIn("handleSharedSurface(in, out, ownerTag)", src)
+        self.assertIn("handleSharedSurfaceV2(in, proof, out, ownerTag, sharedGrants)", src)
         self.assertIn("importNavi33SharedSurfaceBo(surfId, plane, in.size, ownerTag)", src)
+        self.assertIn("importNavi33SharedSurfaceGrant(", src)
         self.assertIn("sharedSurfaces.lookupBoForImport(iosurfaceId, plane, bytes, ownerTag)", src)
+        self.assertIn("sharedSurfaces.lookupBoBySerial(", src)
 
 
 class DiagnosticAndDeferredBoundariesTest(unittest.TestCase):
