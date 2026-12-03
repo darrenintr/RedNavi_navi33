@@ -1161,7 +1161,17 @@ class RedNaviProbe : public IOService {
     void navi33GartFlushWrites();
     u32 navi33RunMarker(uint64_t gpu_va, void *cpu);   // the diagnostic dispatch into a buffer the caller names
     void publishNavi33QueueStall(uint32_t seq);        // the counters of the queues that stopped making progress, as a property
-    void destroyBoLocked(int idx);
+    struct DetachedBoResources {
+        IOBufferMemoryDescriptor *md {nullptr};
+        IOMemoryDescriptor *imported {nullptr};
+        IOMemoryDescriptor *vmd {nullptr};
+        IODMACommand *dma {nullptr};
+        uint64_t *bus {nullptr};
+        uint32_t size {0};
+        bool importReadOnly {false};
+    };
+    static void releaseDetachedBo(const DetachedBoResources &r);
+    void destroyBoLocked(int idx, DetachedBoResources *detached = nullptr);
     void destroyBo(int idx);                       // invalidates the PTEs, flushes, then releases the pages; the slot is reused, the GPU addresses never are
     void quarantineBo(int idx);                    // retains backing and DMA mappings when GPU completion or TLB flush cannot be confirmed (ADA-049)
     void quarantineBoLocked(int idx);
@@ -5422,6 +5432,8 @@ class IOAccelRedNaviClient : public IOUserClient {
     struct Map { uint64_t va; uint64_t size; uint32_t handle; bool used; bool prt; };   // prt: an unbacked range (RN_VA_MAP_PRT); handle 0, nothing may be submitted from it
     static constexpr uint32_t kMaxMaps = 65536;
     Map *maps {nullptr};                           // what is mapped in this connection's address space
+    uint32_t mapHighWater {0};                     // 1 past highest occupied slot in maps[]; avoids full 65536-entry scans
+    mutable uint32_t lastIbMapIdx {0};             // last IB mapping hit in inMap() for O(1) steady-state submit validation
     int vmSlot {0};                                // 0: none yet; on Navi 33: virtual VM slot (1..64); on Navi 32: HW VMID (1..7)
     int clientRegIdx {-1};                         // index in gpuOwner->clients[], or -1
     uint32_t ownerTag {0};                         // this connection's tag in the probe's owner counter: the work a shared syncobj waits for is found by it (0: none yet)
@@ -5437,7 +5449,22 @@ class IOAccelRedNaviClient : public IOUserClient {
 
     static constexpr uint32_t kMaxSync = 512;
     Syncobj *sync {nullptr};                       // the objects of this connection; a slot with sharedIdx points into the probe's shared table instead
+    uint32_t sharedSyncSlots {0};                  // count of local sync[] slots pointing into gpuOwner->syncShare[] (guarded by `lock`)
+    bool hasForeignFence {false};                  // true once a foreign fence was imported via RN_UC_SYNCOBJ_IMPORT_FENCE (guarded by `lock`)
     rn_navi33::shared_surface::GrantTable *sharedGrants {nullptr}; // per-connection verified shared-VRAM import grants (guarded by `lock`)
+
+    bool clientUsesSharedSync() const { return sharedSyncSlots > 0 || hasForeignFence; }
+    void setMapSlot(uint32_t slot, const Map &m) {
+        maps[slot] = m;
+        if (slot + 1u > mapHighWater) mapHighWater = slot + 1u;
+    }
+    void trimMapHighWater() {
+        while (mapHighWater > 0u && !maps[mapHighWater - 1u].used) mapHighWater--;
+    }
+    void clearMapSlot(uint32_t slot) {
+        maps[slot].used = false;
+        if (slot + 1u == mapHighWater) trimMapHighWater();
+    }
 
     // The buffer behind a handle, or -1.
     int boOf(uint32_t handle) const {
@@ -5458,9 +5485,17 @@ class IOAccelRedNaviClient : public IOUserClient {
     }
     // Is [va, va + len) inside one mapping of this connection's address space? An unbacked (PRT) range is not: an IB may not live in it.
     bool inMap(uint64_t va, uint64_t len) const {
-        for (uint32_t i = 0; i < kMaxMaps; i++) {
+        if (lastIbMapIdx < mapHighWater) {
+            const Map &m = maps[lastIbMapIdx];
+            if (m.used && !m.prt && va >= m.va && len <= m.size && va - m.va <= m.size - len)
+                return true;
+        }
+        for (uint32_t i = 0; i < mapHighWater; i++) {
             if (!maps[i].used || maps[i].prt) continue;
-            if (va >= maps[i].va && len <= maps[i].size && va - maps[i].va <= maps[i].size - len) return true;
+            if (va >= maps[i].va && len <= maps[i].size && va - maps[i].va <= maps[i].size - len) {
+                lastIbMapIdx = i;
+                return true;
+            }
         }
         return false;
     }
@@ -5482,7 +5517,7 @@ class IOAccelRedNaviClient : public IOUserClient {
         if (vmSlot > 0) {
             acked = gpuOwner->vmUnmap(vmSlot, maps[i].va / 4096, static_cast<uint32_t>(maps[i].size / 4096), boOf(maps[i].handle));
         }
-        maps[i].used = false;
+        clearMapSlot(i);
         return acked;
     }
     bool vcnBusyLocked() const {
@@ -5539,7 +5574,8 @@ class IOAccelRedNaviClient : public IOUserClient {
     void freeAll(bool gpuIdle) {
         bool allUnmapsAcked = true;
         // Preserve the whole Navi 33 VM tree if DMA can still be walking it.
-        for (uint32_t i = 0; (gpuIdle || !gpuOwner->navi33Card) && i < kMaxMaps; i++) {
+        const uint32_t mapLimit = mapHighWater;
+        for (uint32_t i = 0; (gpuIdle || !gpuOwner->navi33Card) && i < mapLimit; i++) {
             if (maps[i].used) allUnmapsAcked = unmapSlot(i) && allUnmapsAcked;   // the GPU must not reach a page after it is released
         }
         // The references this connection holds on shared syncobjs go back; a shared entry is freed when the last one goes.
@@ -5550,6 +5586,8 @@ class IOAccelRedNaviClient : public IOUserClient {
             for (uint32_t i = 0; i < kMaxSync; i++) if (sync[i].sharedIdx) dropSharedSyncRef(i);
             IOLockUnlock(gpuOwner->shareLock);
         }
+        sharedSyncSlots = 0;
+        hasForeignFence = false;
         bool unregistered = false;
         IOLockLock(gpuOwner->queueLock);
         if (clientRegIdx >= 0) {
@@ -5705,6 +5743,7 @@ class IOAccelRedNaviClient : public IOUserClient {
     void dropSharedSyncRef(uint32_t i) {
         const uint32_t e = sync[i].sharedIdx;
         sync[i].sharedIdx = 0;
+        if (e && sharedSyncSlots > 0) sharedSyncSlots--;
         if (!e || !gpuOwner->syncShare) return;
         RedNaviProbe::RNSyncShare &se = gpuOwner->syncShare[e - 1];
         if (!se.used) return;
@@ -5741,6 +5780,7 @@ class IOAccelRedNaviClient : public IOUserClient {
         gpuOwner->syncShare[slot].token = gpuOwner->syncShareMixer.next();
         gpuOwner->syncShare[slot].used = true;
         sync[h - 1].sharedIdx = slot + 1;
+        sharedSyncSlots++;
         *out = gpuOwner->syncShare[slot].token;
         return kIOReturnSuccess;
     }
@@ -5761,6 +5801,7 @@ class IOAccelRedNaviClient : public IOUserClient {
         memset(&sync[h], 0, sizeof(sync[h]));
         sync[h].used = true;
         sync[h].sharedIdx = e + 1;
+        sharedSyncSlots++;
         *handleOut = h + 1;
         return kIOReturnSuccess;
     }
@@ -6264,14 +6305,18 @@ public:
         if (!gpuOwner || !args || !lock) return kIOReturnBadArgument;
         IOLockLock(lock);
         if (closing) { IOLockUnlock(lock); return kIOReturnAborted; }
-        // The selectors that touch syncobjs also touch the shared table (rednavi_share=1): hold shareLock for them, but only
-        // when sharing is on — with the boot-arg absent no path takes the lock at all and a SUBMIT is never serialised
-        // against another connection for it. The lock order is the client `lock`, then shareLock, then
-        // queueLock/boLock/navi33IrqLock; waitStep drops and retakes shareLock wherever it drops `lock`.
-        const bool syncSel = selector == RN_UC_SUBMIT ||
-            (selector >= RN_UC_SYNCOBJ_CREATE && selector <= RN_UC_SYNCOBJ_TRANSFER) ||
+        // Hold shareLock only when this selector or connection can actually touch the
+        // cross-connection syncobj table or foreign fences. Connections that only use
+        // local syncobjs (the common Metal/RADV desktop case) stay completely lock-free
+        // with respect to other processes even when rednavi_share=1 is active.
+        // Lock order: client `lock`, then shareLock, then queueLock/boLock/navi33IrqLock;
+        // waitStep drops and retakes shareLock wherever it drops `lock`.
+        const bool explicitShareSel =
             (selector >= RN_UC_SYNCOBJ_EXPORT && selector <= RN_UC_SYNCOBJ_IMPORT_FENCE);
-        const bool shareHeld = syncSel && gpuOwner->shareEnabled;
+        const bool localSyncSel = selector == RN_UC_SUBMIT ||
+            (selector >= RN_UC_SYNCOBJ_DESTROY && selector <= RN_UC_SYNCOBJ_TRANSFER);
+        const bool shareHeld = gpuOwner->shareEnabled &&
+            (explicitShareSel || (localSyncSel && clientUsesSharedSync()));
         if (shareHeld) IOLockLock(gpuOwner->shareLock);
         IOReturn rc = kIOReturnBadArgument;
         switch (selector) {
@@ -6460,7 +6505,8 @@ public:
                 if (idx < 0) break;
                 if (dmaStalled && !gpuIdleLocked()) { rc = kIOReturnBusy; break; }
                 bool unmapsAcked = true;
-                for (uint32_t i = 0; i < kMaxMaps; i++) {
+                const uint32_t scanLimit = mapHighWater;
+                for (uint32_t i = 0; i < scanLimit; i++) {
                     if (maps[i].used && maps[i].handle == handle) unmapsAcked = unmapSlot(i) && unmapsAcked;
                 }
                 if (unmapsAcked) gpuOwner->destroyBo(idx);
@@ -6569,7 +6615,7 @@ public:
                 for (uint32_t i = 0; i < in->out_count; i++) { Syncobj *o = findSync(in->out[i].handle); if (!o || !canAttach(*o, in->out[i].point)) badSync = true; }
                 if (badSync) break;
                 IOReturn waitRc = kIOReturnSuccess;                                 // the objects this work waits for, before anything goes to the ring
-                for (uint32_t i = 0; i < in->in_count && waitRc == kIOReturnSuccess; i++) waitRc = syncWaitOne(in->in[i].handle, in->in[i].point, 10000, true, false, gpuOwner->shareEnabled);
+                for (uint32_t i = 0; i < in->in_count && waitRc == kIOReturnSuccess; i++) waitRc = syncWaitOne(in->in[i].handle, in->in[i].point, 10000, true, false, shareHeld);
                 if (waitRc != kIOReturnSuccess) { rc = waitRc; break; }
                 if (closing) { rc = kIOReturnAborted; break; }
                 // syncWaitOne may have released `lock`: re-verify maps and out syncobjs, then lazily allocate fence page.
@@ -6686,10 +6732,17 @@ public:
                     gpuOwner->recordNavi33GovSubmit(totalDwords);
                 }
                 if (r == 0) {
+                    bool touchedSharedOut = false;
                     for (uint32_t i = 0; i < in->out_count; i++) {
-                        if (Syncobj *o = findSync(in->out[i].handle)) attachWork(*o, in->out[i].point, seq, ownerTag);
+                        if (Syncobj *o = findSync(in->out[i].handle)) {
+                            attachWork(*o, in->out[i].point, seq, ownerTag);
+                            if (sync[in->out[i].handle - 1].sharedIdx != 0) touchedSharedOut = true;
+                        }
                     }
-                    if (in->out_count > 0) { wakeWaiters(); wakeSharedWaiters(); }
+                    if (in->out_count > 0) {
+                        wakeWaiters();
+                        if (touchedSharedOut) wakeSharedWaiters();
+                    }
                     rn_uc_submit_result *o = static_cast<rn_uc_submit_result *>(args->structureOutput);
                     memset(o, 0, sizeof(*o));
                     o->seq = seq;
@@ -6853,12 +6906,13 @@ public:
                     bool clash = false;
                     bool hasMapped = false;
                     uint32_t slot = kMaxMaps;
-                    for (uint32_t i = 0; i < kMaxMaps; i++) {
+                    for (uint32_t i = 0; i < mapHighWater; i++) {
                         if (!maps[i].used) { if (slot == kMaxMaps) slot = i; continue; }
                         if (!maps[i].prt) hasMapped = true;
                         if (va < maps[i].va + maps[i].size && maps[i].va < va + in->size) clash = true;
                     }
                     if (clash) break;
+                    if (slot == kMaxMaps && mapHighWater < kMaxMaps) slot = mapHighWater;
                     if (slot == kMaxMaps) { rc = kIOReturnNoResources; break; }
                     // The Navi 33 maps into the tree of the VMID of the
                     // connection. A connection without a VMID (the ladder off)
@@ -6872,7 +6926,7 @@ public:
                     if (vmSlot <= 0) { rc = kIOReturnUnsupported; break; }
                     const bool reserveBypass = !hasMapped && in->size <= (2ull << 20);
                     if (!gpuOwner->vmMap(vmSlot, idx, static_cast<uint32_t>(in->offset / 4096), va / 4096, static_cast<uint32_t>(in->size / 4096), reserveBypass)) { rc = kIOReturnNoResources; break; }
-                    maps[slot] = {va, in->size, in->handle, true, false};
+                    setMapSlot(slot, {va, in->size, in->handle, true, false});
                     rc = kIOReturnSuccess;
                 } else {
                     // RN_VA_MAP_PRT / _REPLACE / _CLEAR: the sparse mappings of the connection's own address space
@@ -6901,15 +6955,16 @@ public:
                         // The removal pass: what of each mapping R covers goes, the rest stays (trimmed or split). Before anything
                         // is touched, count that the table has room: a mapping R sits strictly inside needs one more slot for its
                         // tail, and the new mapping needs one more unless this is a clear.
-                        uint32_t freeSlots = 0, splits = 0;
-                        for (uint32_t i = 0; i < kMaxMaps; i++) {
+                        uint32_t freeSlots = kMaxMaps - mapHighWater, splits = 0;
+                        const uint32_t scanLimit = mapHighWater;
+                        for (uint32_t i = 0; i < scanLimit; i++) {
                             if (!maps[i].used) { freeSlots++; continue; }
                             const rn_va::Cut c = rn_va::cut({maps[i].va, maps[i].size}, R);
                             if (c.head && c.tail) splits++;
                         }
                         if (freeSlots < splits + (isClear ? 0u : 1u)) { rc = kIOReturnNoResources; break; }
                         bool unmapsAcked = true;
-                        for (uint32_t i = 0; i < kMaxMaps; i++) {
+                        for (uint32_t i = 0; i < scanLimit; i++) {
                             if (!maps[i].used) continue;
                             const rn_va::Cut c = rn_va::cut({maps[i].va, maps[i].size}, R);
                             if (!c.overlaps) continue;
@@ -6921,39 +6976,42 @@ public:
                             if (!c.head && !c.tail) { maps[i].used = false; continue; }
                             uint32_t slot = kMaxMaps;
                             if (c.head && c.tail) {
-                                for (uint32_t j = 0; j < kMaxMaps; j++) if (!maps[j].used) { slot = j; break; }
+                                for (uint32_t j = 0; j < mapHighWater; j++) if (!maps[j].used) { slot = j; break; }
+                                if (slot == kMaxMaps && mapHighWater < kMaxMaps) slot = mapHighWater;
                             }
                             if (c.head) { maps[i].va = c.headPart.va; maps[i].size = c.headPart.size; }
                             else { maps[i].va = c.tailPart.va; maps[i].size = c.tailPart.size; }
-                            if (slot != kMaxMaps) maps[slot] = {c.tailPart.va, c.tailPart.size, maps[i].handle, true, maps[i].prt};
+                            if (slot != kMaxMaps) setMapSlot(slot, {c.tailPart.va, c.tailPart.size, maps[i].handle, true, maps[i].prt});
                         }
+                        trimMapHighWater();
                         if (!unmapsAcked) { rc = kIOReturnIOError; break; }
                     }
                     if (!isClear) {
                         bool clash = false;
                         bool hasMapped = false;
                         uint32_t slot = kMaxMaps;
-                        for (uint32_t i = 0; i < kMaxMaps; i++) {
+                        for (uint32_t i = 0; i < mapHighWater; i++) {
                             if (!maps[i].used) { if (slot == kMaxMaps) slot = i; continue; }
                             if (!maps[i].prt) hasMapped = true;
                             // REPLACE removed whatever overlapped; only a plain PRT mapping can still clash.
                             if (!wantReplace && va < maps[i].va + maps[i].size && maps[i].va < va + in->size) clash = true;
                         }
                         if (clash) break;
+                        if (slot == kMaxMaps && mapHighWater < kMaxMaps) slot = mapHighWater;
                         if (slot == kMaxMaps) { rc = kIOReturnNoResources; break; }
                         if (wantPrt) {
                             if (!gpuOwner->navi33VmMapPrt(static_cast<uint32_t>(vmSlot), va / 4096, static_cast<uint32_t>(in->size / 4096))) {
                                 rc = kIOReturnNoResources;
                                 break;
                             }
-                            maps[slot] = {va, in->size, 0, true, true};
+                            setMapSlot(slot, {va, in->size, 0, true, true});
                         } else {
                             const bool reserveBypass = !hasMapped && in->size <= (2ull << 20);
                             if (!gpuOwner->vmMap(vmSlot, idx, static_cast<uint32_t>(in->offset / 4096), va / 4096, static_cast<uint32_t>(in->size / 4096), reserveBypass)) {
                                 rc = kIOReturnNoResources;
                                 break;
                             }
-                            maps[slot] = {va, in->size, in->handle, true, false};
+                            setMapSlot(slot, {va, in->size, in->handle, true, false});
                         }
                     }
                     rc = kIOReturnSuccess;
@@ -6966,7 +7024,7 @@ public:
                 const rn_uc_va_unmap *in = static_cast<const rn_uc_va_unmap *>(args->structureInput);
                 uint64_t va = 0;
                 if (in->size == 0 || ((in->va | in->size) & 4095) || (in->size >> 12) > 0xffffffffull || !canonical(in->va, in->size, &va)) break;
-                for (uint32_t i = 0; i < kMaxMaps; i++) {
+                for (uint32_t i = 0; i < mapHighWater; i++) {
                     if (maps[i].used && maps[i].va == va && maps[i].size == in->size) {
                         rc = unmapSlot(i) ? kIOReturnSuccess : kIOReturnIOError;
                         break;
@@ -7038,7 +7096,7 @@ public:
                     }
                     if (forSubmit && irq.armed && !syncsIrqCapable(in->handles, in->points, in->count, false, availOnly))
                         irq.armed = false;
-                    const IOReturn wr = waitStep(startNs, timeoutNs, &irq, gpuOwner->shareEnabled);
+                    const IOReturn wr = waitStep(startNs, timeoutNs, &irq, shareHeld);
                     if (wr != kIOReturnSuccess) { rc = wr; break; }
                 }
             }
@@ -7050,14 +7108,21 @@ public:
                 if (in->count == 0 || in->count > RN_UC_SYNC_MAX) break;
                 Syncobj *so[RN_UC_SYNC_MAX];
                 bool bad = false;
-                for (uint32_t i = 0; i < in->count; i++) { so[i] = findSync(in->handles[i]); if (!so[i]) bad = true; }
+                bool touchedShared = false;
+                for (uint32_t i = 0; i < in->count; i++) {
+                    so[i] = findSync(in->handles[i]);
+                    if (!so[i]) bad = true;
+                    else if (sync[in->handles[i] - 1].sharedIdx != 0) touchedShared = true;
+                }
                 if (bad) break;
                 for (uint32_t i = 0; i < in->count; i++) {
                     if (selector == RN_UC_SYNCOBJ_RESET) { so[i]->binSignaled = false; so[i]->binSeq = 0; so[i]->binOwner = 0; }
                     else signalNow(*so[i], in->points[i]);
                 }
-                wakeWaiters();
-                wakeSharedWaiters();
+                if (selector == RN_UC_SYNCOBJ_SIGNAL) {
+                    wakeWaiters();
+                    if (touchedShared) wakeSharedWaiters();
+                }
                 rc = kIOReturnSuccess;
             }
             break;
@@ -7079,14 +7144,22 @@ public:
                 const rn_uc_syncobj_transfer *in = static_cast<const rn_uc_syncobj_transfer *>(args->structureInput);
                 Syncobj *src = findSync(in->src_handle), *dst = findSync(in->dst_handle);
                 if (!src || !dst || in->flags != 0) break;
-                if (isDone(*src, in->src_point)) { signalNow(*dst, in->dst_point); wakeWaiters(); wakeSharedWaiters(); rc = kIOReturnSuccess; break; }
+                const bool dstShared = sync[in->dst_handle - 1].sharedIdx != 0;
+                if (isDone(*src, in->src_point)) {
+                    signalNow(*dst, in->dst_point);
+                    wakeWaiters();
+                    if (dstShared) wakeSharedWaiters();
+                    rc = kIOReturnSuccess;
+                    break;
+                }
                 uint32_t seq = 0, owner = 0;                                      // not done yet: the destination waits for the same work, of the same owner
                 if (in->src_point == 0) { seq = src->binSeq; owner = src->binOwner; }
                 else for (uint32_t i = 0; i < src->npend; i++) if (src->pend[i].point >= in->src_point) { seq = src->pend[i].seq; owner = src->pend[i].owner; break; }
                 if (seq == 0 || !canAttach(*dst, in->dst_point)) break;
                 attachWork(*dst, in->dst_point, seq, owner);
+                if (owner != 0 && owner != ownerTag) hasForeignFence = true;
                 wakeWaiters();
-                wakeSharedWaiters();
+                if (dstShared) wakeSharedWaiters();
                 rc = kIOReturnSuccess;
             }
             break;
@@ -7226,9 +7299,10 @@ public:
                     s->binSignaled = false;
                     s->binSeq = f.seq;
                     s->binOwner = f.owner;
+                    if (f.owner != ownerTag) hasForeignFence = true;
                 } else break;
                 wakeWaiters();
-                wakeSharedWaiters();
+                if (sync[in.handle - 1].sharedIdx != 0) wakeSharedWaiters();
                 rc = kIOReturnSuccess;
             }
             break;
@@ -7611,9 +7685,29 @@ IOReturn RedNaviProbe::openGpuUserClient(const BridgeUserClientOpen &req, bool b
     return kIOReturnSuccess;
 }
 
+void RedNaviProbe::releaseDetachedBo(const DetachedBoResources &r) {
+    if (r.vmd) r.vmd->release();
+    if (r.bus) IOFree(r.bus, sizeof(uint64_t) * (r.size / 4096));
+    if (r.dma) {
+        r.dma->complete();
+        r.dma->clearMemoryDescriptor();
+        r.dma->release();
+    }
+    if (r.imported) {
+        r.imported->complete(r.importReadOnly ? kIODirectionOut : kIODirectionInOut);
+        r.imported->release();
+    } else if (r.md) {
+        r.md->release();
+    }
+}
+
 void RedNaviProbe::destroyBo(int idx) {
-    RNLockGuard g(boLock);
-    destroyBoLocked(idx);
+    DetachedBoResources detached {};
+    {
+        RNLockGuard g(boLock);
+        destroyBoLocked(idx, &detached);
+    }
+    releaseDetachedBo(detached);
 }
 
 void RedNaviProbe::quarantineBo(int idx) {
@@ -7639,7 +7733,7 @@ void RedNaviProbe::quarantineBoLocked(int idx) {
     navi33CloseQuarantinedBos++;
 }
 
-void RedNaviProbe::destroyBoLocked(int idx) {
+void RedNaviProbe::destroyBoLocked(int idx, DetachedBoResources *detached) {
     if (!bos || idx < 0 || idx >= static_cast<int>(kBoCap) || !bos[idx].size || bos[idx].quarantined) return;
     if (!rn_bo_drop_ref(&bos[idx].extraRefs)) return;
     dropBoShare(idx);   // the token of a shared buffer dies with the buffer: no token outlives what it names
@@ -7676,21 +7770,24 @@ void RedNaviProbe::destroyBoLocked(int idx) {
     }
     if (bos[idx].dom) {
         if (!bos[idx].fixed) (bos[idx].dom == RN_BO_VRAM_VISIBLE ? visPool : devPool).release(bos[idx].vramOff, bos[idx].size);
-        if (bos[idx].vmd) bos[idx].vmd->release();
+        IOMemoryDescriptor *vmd = bos[idx].vmd;
         bos[idx] = {};
+        if (detached) detached->vmd = vmd;
+        else if (vmd) vmd->release();
         return;
     }
-    if (bos[idx].bus) IOFree(bos[idx].bus, sizeof(uint64_t) * (bos[idx].size / 4096));
+    DetachedBoResources local {};
+    local.bus = bos[idx].bus;
+    local.dma = bos[idx].dma;
+    local.imported = bos[idx].imported;
+    local.md = bos[idx].md;
+    local.size = bos[idx].size;
+    local.importReadOnly = bos[idx].importReadOnly;
     boBytes -= bos[idx].size;
-    if (bos[idx].dma) { bos[idx].dma->complete(); bos[idx].dma->clearMemoryDescriptor(); bos[idx].dma->release(); }
-    if (bos[idx].imported) {
-        hostImportBytes -= bos[idx].size;
-        bos[idx].imported->complete(bos[idx].importReadOnly ? kIODirectionOut : kIODirectionInOut);
-        bos[idx].imported->release();
-    } else {
-        bos[idx].md->release();
-    }
+    if (bos[idx].imported) hostImportBytes -= bos[idx].size;
     bos[idx] = {};
+    if (detached) *detached = local;
+    else releaseDetachedBo(local);
 }
 
 static inline uint64_t rnRd64(struct rn_device *adev, uint64_t off) {
@@ -8486,11 +8583,17 @@ int RedNaviProbe::createHostBo(uint32_t size, bool writeCombine, bool gart) {
 // boot path does not need one for the queue memory).
 // Pinned user pages have no GART address or driver-provided CPU mapping.
 int RedNaviProbe::importHostBo(task_t task, uint64_t address, uint32_t size, bool readOnly) {
-    RNLockGuard guard(boLock);
-    if (!bos || boBytes + size > boBudget || hostImportBytes + size > hostImportBudget) return -1;
-    uint32_t slot = 0;
-    while (slot < boCount && bos[slot].size) slot++;
-    if (slot == kBoCap) return -1;
+    if (!size || (size & 4095u) || size > kBoMaxBytes) return -1;
+    // Pre-check budgets and slot availability briefly under boLock, then drop boLock
+    // across XNU VM page wiring and DMA scatter-gather so other processes (such as
+    // WindowServer shared-surface queries and BO ops) are never stalled on page faults.
+    {
+        RNLockGuard guard(boLock);
+        if (!bos || boBytes + size > boBudget || hostImportBytes + size > hostImportBudget) return -1;
+        uint32_t slot = 0;
+        while (slot < boCount && bos[slot].size) slot++;
+        if (slot == kBoCap) return -1;
+    }
     const IODirection direction = readOnly ? kIODirectionOut : kIODirectionInOut;
     IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(address, size, direction, task);
     if (!md) return -1;
@@ -8500,8 +8603,10 @@ int RedNaviProbe::importHostBo(task_t task, uint64_t address, uint32_t size, boo
     const uint32_t pages = size / 4096;
     const size_t busBytes = sizeof(uint64_t) * pages;
     uint64_t *bus = static_cast<uint64_t *>(IOMalloc(busBytes));
+    bool dmaPrepared = false;
     bool ready = false;
     if (bus && dma && dma->setMemoryDescriptor(md) == kIOReturnSuccess) {
+        dmaPrepared = true;
         ready = rn_dma::collectPages<IODMACommand::Segment64>(bus, pages, size,
             [dma](uint64_t *offset, IODMACommand::Segment64 *segments, uint32_t *count) {
                 UInt64 dmaOffset = *offset;
@@ -8512,21 +8617,32 @@ int RedNaviProbe::importHostBo(task_t task, uint64_t address, uint32_t size, boo
                 return status == kIOReturnSuccess;
             }).ok();
     }
-    if (!ready) {
-        if (bus) IOFree(bus, busBytes);
-        if (dma) { dma->clearMemoryDescriptor(); dma->release(); }
-        md->complete(direction);
-        md->release();
-        return -1;
+    if (ready) {
+        RNLockGuard guard(boLock);
+        if (bos && boBytes + size <= boBudget && hostImportBytes + size <= hostImportBudget) {
+            uint32_t slot = 0;
+            while (slot < boCount && bos[slot].size) slot++;
+            if (slot < kBoCap) {
+                if (slot == boCount) boCount++;
+                bos[slot] = {nullptr, dma, 0, size, bus, false};
+                bos[slot].navi33 = navi33Card;
+                bos[slot].imported = md;
+                bos[slot].importReadOnly = readOnly;
+                boBytes += size;
+                hostImportBytes += size;
+                return static_cast<int>(slot);
+            }
+        }
     }
-    if (slot == boCount) boCount++;
-    bos[slot] = {nullptr, dma, 0, size, bus, false};
-    bos[slot].navi33 = navi33Card;
-    bos[slot].imported = md;
-    bos[slot].importReadOnly = readOnly;
-    boBytes += size;
-    hostImportBytes += size;
-    return static_cast<int>(slot);
+    if (bus) IOFree(bus, busBytes);
+    if (dma) {
+        if (dmaPrepared) dma->complete();
+        dma->clearMemoryDescriptor();
+        dma->release();
+    }
+    md->complete(direction);
+    md->release();
+    return -1;
 }
 
 void RedNaviProbe::publishNavi33SharedSurfaces() {
@@ -8879,23 +8995,19 @@ void RedNaviProbe::navi33GartFlushWrites() {
 }
 
 int RedNaviProbe::createNavi33HostBo(uint32_t size) {
-    RNLockGuard g(boLock);
-    if (!navi33Card || !navi33NativeReady || !bos || size == 0 || size > kBoMaxBytes) return -1;
-    int slot = -1;
-    for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
-    if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
-    if (slot < 0) return -1;
+    if (!navi33Card || !navi33NativeReady || size == 0 || size > kBoMaxBytes) return -1;
     size = (size + 4095u) & ~4095u;
     const uint32_t pages = size / 4096;
-    // The pages of the window a buffer may take: the pool over the pages above
-    // the ones the native path owns. It is set up the first time a buffer is
-    // made, when the window is known.
-    if (navi33GartPool.totalPages == 0) {
-        const uint64_t windowPages = (navi33Gmc.gart_end - navi33Gmc.gart_start) / 4096ull;
-        if (windowPages <= kNavi33GartFirstPage) return -1;
-        navi33GartPool.init(kNavi33GartFirstPage * 4096, (windowPages - kNavi33GartFirstPage) * 4096);
+    {
+        RNLockGuard g(boLock);
+        if (!navi33Card || !navi33NativeReady || !bos || boBytes + size > boBudget) return -1;
+        int slot = -1;
+        for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
+        if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
+        if (slot < 0) return -1;
     }
-    if (boBytes + size > boBudget) return -1;
+    // Allocate, zero, and scatter-gather outside boLock so large host BO allocations
+    // never block WindowServer or other clients on global boLock.
     IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, size, 4096);
     if (!md) return -1;
     void *cpu = md->getBytesNoCopy();
@@ -8928,53 +9040,66 @@ int RedNaviProbe::createNavi33HostBo(uint32_t size) {
         md->release();
         return -1;
     }
-    // The run of pages of the window the buffer takes. It comes from the
-    // pool, so that the pages of a buffer that is freed are used again.
-    uint64_t pageOff = 0;
-    if (!navi33GartPool.alloc(size, &pageOff)) {
-        IOFree(bus, sizeof(uint64_t) * pages);
-        dma->complete(); dma->clearMemoryDescriptor(); dma->release();
-        md->release();
-        return -1;
-    }
-    const uint32_t firstPage = static_cast<uint32_t>(pageOff / 4096);
-    for (uint32_t p = 0; p < pages; p++) navi33GartWritePte(firstPage + p, rn_system_pte(bus[p]));
-    navi33GartFlushWrites();
-    bool bad = false;
-    if (navi33GartPtPtr && navi33Gmc.pt_vram_offset == navi33VramPtOffset) {
-        if (rn_gart_read_pte(&gpu, &navi33Gmc, firstPage) != rn_system_pte(bus[0]) ||
-            (pages > 1 && rn_gart_read_pte(&gpu, &navi33Gmc, firstPage + pages - 1) != rn_system_pte(bus[pages - 1]))) {
-            bad = true;
+    {
+        RNLockGuard g(boLock);
+        if (navi33Card && navi33NativeReady && bos && boBytes + size <= boBudget) {
+            int slot = -1;
+            for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
+            if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
+            // The pages of the window a buffer may take: the pool over the pages above
+            // the ones the native path owns. It is set up the first time a buffer is
+            // made, when the window is known.
+            bool poolReady = navi33GartPool.totalPages != 0;
+            if (!poolReady) {
+                const uint64_t windowPages = (navi33Gmc.gart_end - navi33Gmc.gart_start) / 4096ull;
+                if (windowPages > kNavi33GartFirstPage) {
+                    navi33GartPool.init(kNavi33GartFirstPage * 4096, (windowPages - kNavi33GartFirstPage) * 4096);
+                    poolReady = true;
+                }
+            }
+            uint64_t pageOff = 0;
+            if (slot >= 0 && poolReady && navi33GartPool.alloc(size, &pageOff)) {
+                const uint32_t firstPage = static_cast<uint32_t>(pageOff / 4096);
+                for (uint32_t p = 0; p < pages; p++) navi33GartWritePte(firstPage + p, rn_system_pte(bus[p]));
+                navi33GartFlushWrites();
+                bool bad = false;
+                if (navi33GartPtPtr && navi33Gmc.pt_vram_offset == navi33VramPtOffset) {
+                    if (rn_gart_read_pte(&gpu, &navi33Gmc, firstPage) != rn_system_pte(bus[0]) ||
+                        (pages > 1 && rn_gart_read_pte(&gpu, &navi33Gmc, firstPage + pages - 1) != rn_system_pte(bus[pages - 1]))) {
+                        bad = true;
+                    }
+                } else {
+                    for (uint32_t p = 0; p < pages && !bad; p++)
+                        if (rn_gart_read_pte(&gpu, &navi33Gmc, firstPage + p) != rn_system_pte(bus[p])) bad = true;
+                }
+                if (!bad) {
+                    const int flushRc = rn_navi33_gart_flush(&gpu);
+                    if (flushRc != 0) {
+                        // Log and record telemetry without aborting allocation: pages from
+                        // navi33GartPool are either fresh or already flushed on destroyBoLocked
+                        // (which quarantines on flush failure), so failing here must not break
+                        // boot IRQ ring setup.
+                        IOLog("RedNavi: Navi33 host BO GART flush warning (rc=%d, firstPage=%u, pages=%u)\n",
+                              flushRc, firstPage, pages);
+                    }
+                    const int idx = slot;
+                    if (static_cast<uint32_t>(slot) == boCount) boCount++;
+                    bos[idx] = {md, dma, navi33Gmc.gart_start + pageOff, size, bus, true};
+                    bos[idx].navi33 = true;
+                    boBytes += size;
+                    publishNavi33GartPool();
+                    return idx;
+                }
+                for (uint32_t p = 0; p < pages; p++) navi33GartWritePte(firstPage + p, 0);
+                navi33GartFlushWrites();
+                navi33GartPool.release(pageOff, size);
+            }
         }
-    } else {
-        for (uint32_t p = 0; p < pages && !bad; p++)
-            if (rn_gart_read_pte(&gpu, &navi33Gmc, firstPage + p) != rn_system_pte(bus[p])) bad = true;
     }
-    if (bad) {
-        for (uint32_t p = 0; p < pages; p++) navi33GartWritePte(firstPage + p, 0);
-        navi33GartFlushWrites();
-        navi33GartPool.release(pageOff, size);
-        IOFree(bus, sizeof(uint64_t) * pages);
-        dma->complete(); dma->clearMemoryDescriptor(); dma->release();
-        md->release();
-        return -1;
-    }
-    const int flushRc = rn_navi33_gart_flush(&gpu);
-    if (flushRc != 0) {
-        // Log and record telemetry without aborting allocation: pages from
-        // navi33GartPool are either fresh or already flushed on destroyBoLocked
-        // (which quarantines on flush failure), so failing here must not break
-        // boot IRQ ring setup.
-        IOLog("RedNavi: Navi33 host BO GART flush warning (rc=%d, firstPage=%u, pages=%u)\n",
-              flushRc, firstPage, pages);
-    }
-    const int idx = slot;
-    if (static_cast<uint32_t>(slot) == boCount) boCount++;
-    bos[idx] = {md, dma, navi33Gmc.gart_start + pageOff, size, bus, true};
-    bos[idx].navi33 = true;
-    boBytes += size;
-    publishNavi33GartPool();
-    return idx;
+    IOFree(bus, sizeof(uint64_t) * pages);
+    dma->complete(); dma->clearMemoryDescriptor(); dma->release();
+    md->release();
+    return -1;
 }
 
 // The diagnostic dispatch into a buffer the caller names, on the queue the

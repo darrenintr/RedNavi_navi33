@@ -70,47 +70,47 @@ void testFastScaleUpAndHotZoneDebounce() {
     recordApplyResult(s, true, d0.targetMaxMhz, d0.syncSoftMin);
     assert(s.transitions == 0u);
 
-    // Steady desktop tiny-submit chatter (55%) stays below kStepUpOneBusyPct (65%).
-    Decision dSteady = step(s, makeSample(55u));
+    // Steady desktop light chatter (40%) stays below kStepUpOneBusyPct (45%).
+    Decision dSteady = step(s, makeSample(40u));
     assert(!dSteady.shouldApply && s.currentTier == 1u);
 
-    // >= 65% -> +1 tier (600 -> 1000) immediately in 1 tick and raises soft-min to 600 MHz.
-    Decision dUp1 = step(s, makeSample(66u));
-    assert(dUp1.shouldApply && dUp1.syncSoftMin && dUp1.targetMinMhz == 600u &&
+    // >= 45% -> +1 tier (600 -> 1000) immediately in 1 tick.
+    Decision dUp1 = step(s, makeSample(46u));
+    assert(dUp1.shouldApply && !dUp1.syncSoftMin && dUp1.targetMinMhz == 255u &&
            dUp1.targetMaxMhz == 1000u && dUp1.newTier == 2u);
     recordApplyResult(s, true, dUp1.targetMaxMhz, dUp1.syncSoftMin, dUp1.targetMinMhz);
     assert(s.transitions == 1u);
 
-    // From floor 300 MHz, 78% steps +2 tiers to 1000 MHz in 1 tick.
+    // From floor 300 MHz, 62% steps up to interactive desktop tier (1500 MHz, soft-min 1000) in 1 tick.
     s.currentTier = 0u;
     s.appliedMaxMhz = 300u;
     s.appliedMinMhz = 255u;
-    Decision dUp2 = step(s, makeSample(78u));
-    assert(dUp2.shouldApply && dUp2.newTier == 2u && dUp2.targetMaxMhz == 1000u && dUp2.targetMinMhz == 600u);
+    Decision dUp2 = step(s, makeSample(62u));
+    assert(dUp2.shouldApply && dUp2.newTier == 3u && dUp2.targetMaxMhz == 1500u && dUp2.targetMinMhz == 1000u);
     recordApplyResult(s, true, dUp2.targetMaxMhz, dUp2.syncSoftMin, dUp2.targetMinMhz);
 
-    // 72% at 1500 MHz (< kHotUpBusyPct 80%) stays cool at 1500 MHz instead of climbing into hot tiers.
+    // 55% at 1500 MHz (< kHotUpBusyPct 60%) stays cool at 1500 MHz instead of climbing into hot tiers.
     s.currentTier = 3u;
     s.appliedMaxMhz = 1500u;
     s.appliedMinMhz = 1000u;
     for (int i = 0; i < 8; ++i) {
-        Decision dCoolCap = step(s, makeSample(72u));
+        Decision dCoolCap = step(s, makeSample(55u));
         assert(!dCoolCap.shouldApply && s.currentTier == 3u && s.hotUpHoldCount == 0u);
     }
 
-    // >= 90% from 1000 MHz: tick 1 boosts immediately to 1500 MHz (< kHotTierMhz 1900),
-    // and only enters 2900 MHz after kHotUpHoldTicks sustained >= 80% ticks.
+    // >= 80% from 1000 MHz: tick 1 boosts immediately to 1500 MHz (< kHotTierMhz 1900),
+    // and enters 2900 MHz after kHotUpHoldTicks sustained >= 60% ticks.
     s.currentTier = 2u;
     s.appliedMaxMhz = 1000u;
-    s.appliedMinMhz = 600u;
-    Decision dJump1 = step(s, makeSample(92u));
+    s.appliedMinMhz = 255u;
+    Decision dJump1 = step(s, makeSample(84u));
     assert(dJump1.shouldApply && dJump1.newTier == 3u && dJump1.targetMaxMhz == 1500u && dJump1.targetMinMhz == 1000u);
     recordApplyResult(s, true, dJump1.targetMaxMhz, dJump1.syncSoftMin, dJump1.targetMinMhz);
     for (uint32_t i = 1u; i + 1u < kHotUpHoldTicks; ++i) {
-        Decision dHold = step(s, makeSample(92u));
+        Decision dHold = step(s, makeSample(84u));
         assert(!dHold.shouldApply && s.currentTier == 3u);
     }
-    Decision dJumpHot = step(s, makeSample(92u));
+    Decision dJumpHot = step(s, makeSample(84u));
     assert(dJumpHot.shouldApply && dJumpHot.newTier == 5u && dJumpHot.targetMaxMhz == 2900u);
     recordApplyResult(s, true, dJumpHot.targetMaxMhz, dJumpHot.syncSoftMin, dJumpHot.targetMinMhz);
 
@@ -118,9 +118,9 @@ void testFastScaleUpAndHotZoneDebounce() {
     s.currentTier = 3u;
     s.appliedMaxMhz = 1500u;
     s.appliedMinMhz = 1000u;
-    Decision dSpike = step(s, makeSample(92u));
+    Decision dSpike = step(s, makeSample(84u));
     assert(!dSpike.shouldApply && s.currentTier == 3u && s.hotUpHoldCount == 1u);
-    Decision dCalm = step(s, makeSample(55u));
+    Decision dCalm = step(s, makeSample(40u));
     assert(!dCalm.shouldApply && s.currentTier == 3u && s.hotUpHoldCount == 0u);
 }
 
@@ -131,53 +131,53 @@ void testDesktopAnimationAntiRatchetAndSmoothDownshift() {
     init(s, cfg);
     recordApplyResult(s, true, 600u, true);
 
-    // Regression: start trapped at tier 5 (2900 MHz) under sustained 55% desktop compositing.
+    // Regression: start trapped at tier 5 (2900 MHz) under sustained 42% desktop compositing.
     // Hot tiers must exit quickly without projected-load trapping.
     s.currentTier = 5u;
     s.appliedMaxMhz = 2900u;
     s.appliedMinMhz = 2100u;
     for (uint32_t i = 0u; i + 1u < kHotDownHoldTicks; ++i) {
-        Decision dw = step(s, makeSample(55u));
+        Decision dw = step(s, makeSample(42u));
         assert(!dw.shouldApply && s.currentTier == 5u);
     }
-    Decision d4 = step(s, makeSample(55u));
+    Decision d4 = step(s, makeSample(42u));
     assert(d4.shouldApply && d4.newTier == 4u && d4.targetMaxMhz == 2100u && d4.targetMinMhz == 1500u);
     recordApplyResult(s, true, d4.targetMaxMhz, d4.syncSoftMin, d4.targetMinMhz);
 
     for (uint32_t i = 0u; i + 1u < kHotDownHoldTicks; ++i) {
-        Decision dw = step(s, makeSample(55u));
+        Decision dw = step(s, makeSample(42u));
         assert(!dw.shouldApply && s.currentTier == 4u);
     }
-    Decision d3 = step(s, makeSample(55u));
+    Decision d3 = step(s, makeSample(42u));
     assert(d3.shouldApply && d3.newTier == 3u && d3.targetMaxMhz == 1500u && d3.targetMinMhz == 1000u);
     recordApplyResult(s, true, d3.targetMaxMhz, d3.syncSoftMin, d3.targetMinMhz);
 
-    // At 1500 MHz with 55% busy, governor holds cleanly without ratcheting back up.
+    // At 1500 MHz with 42% busy, governor holds cleanly without ratcheting back up.
     for (int i = 0; i < 10; ++i) {
-        Decision dHold = step(s, makeSample(55u));
+        Decision dHold = step(s, makeSample(42u));
         assert(!dHold.shouldApply && s.currentTier == 3u);
     }
 
-    // At 36% busy: 1500 -> 1000 (projected 54% <= 62%) and 1000 -> 600 (projected 60% <= 62%).
+    // At 30% busy: 1500 -> 1000 (projected 45% <= 52%) and 1000 -> 600 (projected 50% <= 52%).
     for (uint32_t i = 0u; i + 1u < kDownHoldTicks; ++i) {
-        Decision dw = step(s, makeSample(36u));
+        Decision dw = step(s, makeSample(30u));
         assert(!dw.shouldApply && s.currentTier == 3u);
     }
-    Decision d2 = step(s, makeSample(36u));
-    assert(d2.shouldApply && d2.newTier == 2u && d2.targetMaxMhz == 1000u && d2.targetMinMhz == 600u);
+    Decision d2 = step(s, makeSample(30u));
+    assert(d2.shouldApply && d2.newTier == 2u && d2.targetMaxMhz == 1000u && d2.targetMinMhz == 255u);
     recordApplyResult(s, true, d2.targetMaxMhz, d2.syncSoftMin, d2.targetMinMhz);
 
     for (uint32_t i = 0u; i + 1u < kDownHoldTicks; ++i) {
-        Decision dw = step(s, makeSample(36u));
+        Decision dw = step(s, makeSample(30u));
         assert(!dw.shouldApply && s.currentTier == 2u);
     }
-    Decision d1 = step(s, makeSample(36u));
+    Decision d1 = step(s, makeSample(30u));
     assert(d1.shouldApply && d1.newTier == 1u && d1.targetMaxMhz == 600u && d1.targetMinMhz == 255u);
     recordApplyResult(s, true, d1.targetMaxMhz, d1.syncSoftMin, d1.targetMinMhz);
 
-    // At 600 MHz with 36% busy, projected load at 300 MHz is 72% > 62%, holds smoothly at 600 MHz.
+    // At 600 MHz with 30% busy, projected load at 300 MHz is 60% > 52%, holds smoothly at 600 MHz.
     for (int i = 0; i < 20; ++i) {
-        Decision dHold600 = step(s, makeSample(36u));
+        Decision dHold600 = step(s, makeSample(30u));
         assert(!dHold600.shouldApply && s.currentTier == 1u && dHold600.targetMaxMhz == 600u);
     }
 
@@ -204,13 +204,13 @@ void testAntiOscillationHold() {
     init(s, cfg);
     recordApplyResult(s, true, 600u, true, 255u);
 
-    // At 1500 MHz (tier 3), 44% busy projects to (44 * 1500) / 1000 = 66% > 62% at 1000 MHz:
+    // At 1500 MHz (tier 3), 36% busy projects to (36 * 1500) / 1000 = 54% > 52% at 1000 MHz:
     // governor must hold 1500 MHz across 20 ticks without downshifting or oscillating.
     s.currentTier = 3u;
     s.appliedMaxMhz = 1500u;
     s.appliedMinMhz = 1000u;
     for (int i = 0; i < 20; ++i) {
-        Decision dHold = step(s, makeSample(44u));
+        Decision dHold = step(s, makeSample(36u));
         assert(!dHold.shouldApply && s.currentTier == 3u && dHold.targetMaxMhz == 1500u);
     }
 }
@@ -291,34 +291,34 @@ void testInteractiveDesktopWakeupAndHold() {
     init(s, cfg);
     recordApplyResult(s, true, 600u, true);
 
-    // 1. From idle floor (300 MHz), a 36% busy tick immediately wakes to 1000 MHz (soft-min 600) in 1 tick (50 ms).
+    // 1. From idle floor (300 MHz), a 36% busy tick immediately wakes to 1500 MHz (soft-min 1000) in 1 tick (50 ms).
     s.currentTier = 0u;
     s.appliedMaxMhz = 300u;
     s.appliedMinMhz = 255u;
     Decision dWake = step(s, makeSample(36u, 1u, 1u));
-    assert(dWake.shouldApply && dWake.newTier == 2u && dWake.targetMaxMhz == 1000u && dWake.targetMinMhz == 600u);
+    assert(dWake.shouldApply && dWake.newTier == 3u && dWake.targetMaxMhz == 1500u && dWake.targetMinMhz == 1000u);
     recordApplyResult(s, true, dWake.targetMaxMhz, dWake.syncSoftMin, dWake.targetMinMhz);
 
-    // 2. From 600 MHz, a continuous 100 Hz burst (5 submits/50ms, 20% busy) boosts to 1000 MHz
-    //    immediately (soft-min 600) and holds 1000 MHz steadily without oscillating back to 600 MHz.
+    // 2. From 600 MHz, a continuous 100 Hz burst (5 submits/50ms, 20% busy) boosts to 1500 MHz
+    //    immediately (soft-min 1000) and holds 1500 MHz steadily without oscillating back to 1000 MHz.
     s.currentTier = 1u;
     s.appliedMaxMhz = 600u;
     s.appliedMinMhz = 255u;
     Decision dBurst = step(s, makeSample(20u, 5u, 5u));
-    assert(dBurst.shouldApply && dBurst.newTier == 2u && dBurst.targetMaxMhz == 1000u && dBurst.targetMinMhz == 600u);
+    assert(dBurst.shouldApply && dBurst.newTier == 3u && dBurst.targetMaxMhz == 1500u && dBurst.targetMinMhz == 1000u);
     recordApplyResult(s, true, dBurst.targetMaxMhz, dBurst.syncSoftMin, dBurst.targetMinMhz);
     for (uint32_t i = 0u; i < kDownHoldTicks + 10u; ++i) {
         Decision dHold = step(s, makeSample(20u, 5u, 5u));
-        assert(!dHold.shouldApply && s.currentTier == 2u && dHold.targetMaxMhz == 1000u && dHold.targetMinMhz == 600u);
+        assert(!dHold.shouldApply && s.currentTier == 3u && dHold.targetMaxMhz == 1500u && dHold.targetMinMhz == 1000u);
     }
 
-    // 3. Once the burst stops (idle), cools smoothly back to 600 MHz and drops soft-min to 255 MHz.
+    // 3. Once the burst stops (idle), cools smoothly back to 1000 MHz and drops soft-min to 255 MHz.
     for (uint32_t i = 0u; i + 1u < kIdleFastDownTicks; ++i) {
         Decision dIdle = step(s, makeSample(0u, 0u, 0u, 0u));
-        assert(!dIdle.shouldApply && s.currentTier == 2u);
+        assert(!dIdle.shouldApply && s.currentTier == 3u);
     }
     Decision dDown = step(s, makeSample(0u, 0u, 0u, 0u));
-    assert(dDown.shouldApply && dDown.newTier == 1u && dDown.targetMaxMhz == 600u && dDown.targetMinMhz == 255u);
+    assert(dDown.shouldApply && dDown.newTier == 2u && dDown.targetMaxMhz == 1000u && dDown.targetMinMhz == 255u);
 }
 
 } // namespace

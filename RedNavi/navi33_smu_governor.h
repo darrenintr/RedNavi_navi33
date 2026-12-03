@@ -22,28 +22,28 @@ constexpr uint32_t kDefaultHwMaxMhz = 2900u;
 constexpr uint32_t kDefaultFloorMhz = 300u;
 
 // Upward scaling thresholds (% GPU busy duty cycle in tick window).
-constexpr uint32_t kJumpMaxBusyPct = 90u;
-constexpr uint32_t kStepUpTwoBusyPct = 78u;
-constexpr uint32_t kStepUpOneBusyPct = 65u;
-constexpr uint32_t kHotUpBusyPct = 80u;
+constexpr uint32_t kJumpMaxBusyPct = 80u;
+constexpr uint32_t kStepUpTwoBusyPct = 62u;
+constexpr uint32_t kStepUpOneBusyPct = 45u;
+constexpr uint32_t kHotUpBusyPct = 60u;
 
-// Interactive desktop wakeup boost: avoids spending the first 250ms+ of a
-// 100 Hz gesture/scroll capped at 300-600 MHz while keeping idle at floor.
-constexpr uint32_t kInteractiveDesktopMhz = 1000u;
+// Interactive desktop wakeup boost: avoids spending active 100 Hz desktop
+// compositing/scrolling capped at 300-1000 MHz while keeping idle at floor.
+constexpr uint32_t kInteractiveDesktopMhz = 1500u;
 constexpr uint32_t kInteractiveBurstSubmits = 3u;
 constexpr uint32_t kInteractiveBurstBusyPct = 15u;
 constexpr uint32_t kFloorWakeBusyPct = 35u;
 
 // Downward anti-oscillation and hot-zone hysteresis thresholds
 // (scaled for 50 ms ticks to preserve 0.5-1.5 s wall-clock hysteresis).
-constexpr uint32_t kDownThresholdPct = 48u;
-constexpr uint32_t kDownProjectedMaxPct = 62u;
+constexpr uint32_t kDownThresholdPct = 36u;
+constexpr uint32_t kDownProjectedMaxPct = 52u;
 constexpr uint32_t kDownHoldTicks = 30u;
-constexpr uint32_t kHotDownThresholdPct = 62u;
+constexpr uint32_t kHotDownThresholdPct = 45u;
 constexpr uint32_t kHotDownHoldTicks = 10u;
 constexpr uint32_t kIdleFastDownTicks = 20u;
 constexpr uint32_t kHotTierMhz = 1900u;
-constexpr uint32_t kHotUpHoldTicks = 20u;
+constexpr uint32_t kHotUpHoldTicks = 4u;
 
 // Hotspot thermal protection thresholds (degrees C; 0 disables thermal feedback).
 constexpr uint32_t kThermalHotBlockC = 75u;

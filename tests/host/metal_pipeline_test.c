@@ -1523,7 +1523,7 @@ static void test_cache_budget(void) {
     assert(rn_vk_cache_budget(&mp, 0, 0) == RN_VK_IMAGE_CACHE_BYTES);
     assert(rn_vk_cache_budget(&mp, 0, 1) == RN_VK_IMAGE_CACHE_STAGE_BYTES);
     // An 8 GB card (the RX 7600: two device-local heaps in RADV, VRAM + GTT) lands
-    // at heap/24 with the stage half of it, above the floor and under the ceiling.
+    // at heap/RN_VK_CACHE_HEAP_FRACTION with the stage half of it, above the floor and under the ceiling.
     mp.memoryHeapCount = 3;
     mp.memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
     mp.memoryHeaps[0].size = UINT64_C(6) << 30;
@@ -1531,7 +1531,7 @@ static void test_cache_budget(void) {
     mp.memoryHeaps[1].size = UINT64_C(2) << 30;
     mp.memoryHeaps[2].flags = 0; // host heap: not counted
     mp.memoryHeaps[2].size = UINT64_C(16) << 30;
-    const size_t expect = (size_t)((UINT64_C(8) << 30) / 24);
+    const size_t expect = (size_t)((UINT64_C(8) << 30) / RN_VK_CACHE_HEAP_FRACTION);
     assert(rn_vk_cache_budget(&mp, 0, 0) == expect);
     assert(rn_vk_cache_budget(&mp, 0, 1) == expect / 2);
     // Large cards are capped; small cards are floored; explicit overrides win.

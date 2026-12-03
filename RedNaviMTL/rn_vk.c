@@ -89,7 +89,7 @@ typedef int (*rn_bridge_shared_surface_v2_fn)(const struct rn_uc_shared_surface_
 #define RN_VK_IMAGE_CACHE_COUNT 1024
 #define RN_VK_IMAGE_CACHE_BYTES (96u << 20)
 #define RN_VK_IMAGE_CACHE_STAGE_BYTES (48u << 20)
-#define RN_VK_IMAGE_CACHE_HOST_IMPORT_BYTES (256u << 20)
+#define RN_VK_IMAGE_CACHE_HOST_IMPORT_BYTES (384u << 20)
 // The alive check is a kernel call: a scan asks it about at most this many candidates that passed every cheap test.
 #define RN_VK_RECYCLE_LOOKUPS 16
 #define RN_VK_STAGE_POOL_COUNT 24
@@ -406,7 +406,7 @@ static void configure_vk_env(void) {
 // properties) at the long-standing defaults; the ceiling keeps large cards
 // from pinning more than the desktop ever needed. Pressure adaptivity comes
 // from the purge-on-failure path, uniformly.
-#define RN_VK_CACHE_HEAP_FRACTION 24
+#define RN_VK_CACHE_HEAP_FRACTION 18
 #define RN_VK_CACHE_CEILING_BYTES (512u << 20)
 static size_t rn_vk_cache_budget(const VkPhysicalDeviceMemoryProperties *mp, size_t overrideBytes, int stage) {
     if (overrideBytes) return overrideBytes;
