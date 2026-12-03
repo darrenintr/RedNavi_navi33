@@ -906,6 +906,45 @@ static void test_surface_dma_fallback(void) {
     assert(!rn_fallback_dma_import(&dma));
     assert(!dma.count && !dma.tex && !dma.sharedGen);
     assert(cpu->imports == 1 && gpu->imports == 0);
+
+    // Hardened v2 publish guards: concurrent CPU mutation advancing the seed
+    // between GPU completion and RN_SHARED_SURF_PUBLISH must be rejected without
+    // bumping the seed a second time; mirror publish must never advance the seed.
+    RNMockSurfaceTexture *pub = [RNMockSurfaceTexture new];
+    NSDictionary *pubProps = @{
+        (__bridge NSString *)kIOSurfaceWidth: @64,
+        (__bridge NSString *)kIOSurfaceHeight: @64,
+        (__bridge NSString *)kIOSurfaceBytesPerElement: @4,
+        (__bridge NSString *)kIOSurfacePixelFormat: @0x42475241u,
+    };
+    pub->surf = IOSurfaceCreate((__bridge CFDictionaryRef)pubProps);
+    assert(pub->surf);
+    pub->w = 64;
+    pub->h = 64;
+    pub->d = 1;
+    pub->levels = 1;
+    pub->samples = 1;
+    pub->alen = 1;
+    pub->texel = 4;
+    pub->pf = MTLPixelFormatBGRA8Unorm;
+    pub->surfId = IOSurfaceGetID(pub->surf);
+    pub->surfAllocSize = IOSurfaceGetAllocSize(pub->surf);
+    pub->img = (rn_vk_image *)(uintptr_t)0x1; // non-null sentinel for rn_texture_supports_shared_surface
+    const uint32_t initialSeed = IOSurfaceGetSeed(pub->surf);
+    // Simulate a concurrent CPU mutation advancing seed past `initialSeed`:
+    assert(IOSurfaceLock(pub->surf, 0, NULL) == kIOReturnSuccess);
+    uint32_t mutatedSeed = 0;
+    assert(IOSurfaceUnlock(pub->surf, 0, &mutatedSeed) == kIOReturnSuccess && mutatedSeed != initialSeed);
+    // Passing stale `initialSeed` to PUBLISH with alreadyLocked=NO must fail before touching the bridge.
+    assert(!rn_call_shared_surface(YES, RN_SHARED_SURF_PUBLISH, pub, initialSeed, NO, NULL, NULL, NULL, NULL));
+    assert(IOSurfaceGetSeed(pub->surf) == mutatedSeed);
+    // Mirror publish with available=NO must be a non-fatal no-op and must not bump the seed again.
+    pub->img = NULL; // clear sentinel before rn_vk_image_set_shared_vram_gen
+    pub->surfSeed = mutatedSeed;
+    pub->surfSeedValid = YES;
+    rn_publish_shared_surface_at_seed(pub, NO);
+    assert(IOSurfaceGetSeed(pub->surf) == mutatedSeed);
+    assert(pub->exports == 0);
 }
 
 static void test_event_boundaries(void) {

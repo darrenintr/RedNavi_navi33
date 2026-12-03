@@ -65,7 +65,9 @@ typedef struct {
 
 typedef void (*rn_bridge_read_only_host_import_fn)(const void *, size_t);
 typedef int (*rn_bridge_scanout_fn)(uint32_t, uint32_t *, uint32_t *, uint32_t *, void **, size_t *);
+typedef int (*rn_bridge_caps_fn)(uint32_t *);
 typedef int (*rn_bridge_shared_surface_fn)(const struct rn_uc_shared_surface_req *, struct rn_uc_shared_surface_resp *);
+typedef int (*rn_bridge_shared_surface_v2_fn)(const struct rn_uc_shared_surface_req_v2 *, struct rn_uc_shared_surface_resp_v2 *);
 
 #define RN_VK_UPLOAD_CACHE_COUNT 64
 #define RN_VK_UPLOAD_CACHE_LIMIT 65536
@@ -277,7 +279,9 @@ struct rn_vk {
     uint64_t fbCacheTick;
     rn_bridge_scanout_fn bridgeScanout;
     rn_bridge_read_only_host_import_fn bridgeReadOnlyHostImport;
+    rn_bridge_caps_fn bridgeCaps;
     rn_bridge_shared_surface_fn bridgeSharedSurface;
+    rn_bridge_shared_surface_v2_fn bridgeSharedSurfaceV2;
     PFN_vkGetMemoryHostPointerPropertiesEXT GetMemoryHostPointerPropertiesEXT;
     PFN_vkCmdBindVertexBuffers2EXT CmdBindVertexBuffers2EXT;
     PFN_vkCmdBindIndexBuffer2KHR CmdBindIndexBuffer2KHR;
@@ -1296,7 +1300,9 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
     want.drawIndirectFirstInstance = vk->indirectFirstInstance = have.drawIndirectFirstInstance;
     vk->bridgeScanout = (rn_bridge_scanout_fn)dlsym(vk->lib, "rn_bridge_scanout");
     vk->bridgeReadOnlyHostImport = (rn_bridge_read_only_host_import_fn)dlsym(vk->lib, "rn_bridge_read_only_host_import");
+    vk->bridgeCaps = (rn_bridge_caps_fn)dlsym(vk->lib, "rn_bridge_caps");
     vk->bridgeSharedSurface = (rn_bridge_shared_surface_fn)dlsym(vk->lib, "rn_bridge_shared_surface");
+    vk->bridgeSharedSurfaceV2 = (rn_bridge_shared_surface_v2_fn)dlsym(vk->lib, "rn_bridge_shared_surface_v2");
     const char *importExtension = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
     const char *scalarExtension = VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME;
     const char *edsExtension = VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME;
@@ -4889,6 +4895,13 @@ void rn_vk_image_invalidate_host_bindings(rn_vk *vk, rn_vk_image *img) {
     root->hostWritebackAddress = NULL;
     root->hostWritebackBytes = 0;
     root->hostWritebackRefused = 0;
+    if (root->sharedVram) {
+        buffer_destroy_async(vk, root->sharedVram);
+        root->sharedVram = NULL;
+    }
+    root->sharedVramToken = 0;
+    root->sharedVramBytes = 0;
+    root->sharedVramGen = 0;
 }
 int rn_vk_image_host_imported(const rn_vk_image *img) {
     if (!img) return 0;
@@ -5184,6 +5197,11 @@ rn_vk_buffer *rn_vk_import_host_buffer_rw(rn_vk *vk, void *address, size_t bytes
     return b;
 }
 
+int rn_vk_bridge_caps(const rn_vk *vk, uint32_t *out_caps) {
+    if (!vk || !vk->bridgeCaps || !out_caps) return -1;
+    return vk->bridgeCaps(out_caps);
+}
+
 int rn_vk_has_shared_surface(const rn_vk *vk) {
     return vk && vk->bridgeSharedSurface;
 }
@@ -5192,6 +5210,16 @@ int rn_vk_shared_surface_call(rn_vk *vk, const struct rn_uc_shared_surface_req *
                               struct rn_uc_shared_surface_resp *resp) {
     if (!vk || !vk->bridgeSharedSurface || !req || !resp) return -1;
     return vk->bridgeSharedSurface(req, resp);
+}
+
+int rn_vk_has_shared_surface_v2(const rn_vk *vk) {
+    return vk && vk->bridgeSharedSurfaceV2 && vk->bridgeCaps;
+}
+
+int rn_vk_shared_surface_call_v2(rn_vk *vk, const struct rn_uc_shared_surface_req_v2 *req,
+                                 struct rn_uc_shared_surface_resp_v2 *resp) {
+    if (!vk || !vk->bridgeSharedSurfaceV2 || !req || !resp) return -1;
+    return vk->bridgeSharedSurfaceV2(req, resp);
 }
 
 rn_vk_buffer *rn_vk_import_host_buffer_rw_addressable(rn_vk *vk, void *address, size_t bytes) {
@@ -5210,14 +5238,16 @@ rn_vk_buffer *rn_vk_image_shared_vram(rn_vk *vk, rn_vk_image *img, uint64_t toke
     if (!vk || !img || !token || !bytes) return NULL;
     rn_vk_image *root = img->base ? img->base : img;
     if (root->sharedVram && (root->sharedVramToken != token || root->sharedVramBytes != bytes)) {
-        rn_vk_buffer_destroy(vk, root->sharedVram);
+        buffer_destroy_async(vk, root->sharedVram);
         root->sharedVram = NULL;
+        root->sharedVramToken = 0;
+        root->sharedVramBytes = 0;
         root->sharedVramGen = 0;
     }
     if (!root->sharedVram) {
         root->sharedVram = rn_vk_import_shared_vram(vk, token, bytes);
-        root->sharedVramToken = token;
-        root->sharedVramBytes = bytes;
+        root->sharedVramToken = root->sharedVram ? token : 0;
+        root->sharedVramBytes = root->sharedVram ? bytes : 0;
         root->sharedVramGen = 0;
     }
     return root->sharedVram;
@@ -7240,11 +7270,15 @@ static int batch_export_image(rn_vk_render_batch *batch, rn_vk_image *image, rn_
             .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {root->w, root->h, 1}};
         vk->CmdCopyImageToBuffer(batch->cb, root->img, VK_IMAGE_LAYOUT_GENERAL, dest->buf, 1, &copy);
     }
+    // For cross-process shared-VRAM exports (toHost == 0), include HOST_READ_BIT / HOST_BIT
+    // so RADV emits a global L2 writeback/flush before the producer fence retires.
     VkMemoryBarrier after = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-        .dstAccessMask = toHost ? VK_ACCESS_HOST_READ_BIT : (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT)};
+        .dstAccessMask = toHost ? VK_ACCESS_HOST_READ_BIT
+                                : (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT)};
     vk->CmdPipelineBarrier(batch->cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
-        toHost ? VK_PIPELINE_STAGE_HOST_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &after, 0, NULL, 0, NULL);
+        toHost ? VK_PIPELINE_STAGE_HOST_BIT : (VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT),
+        0, 1, &after, 0, NULL, 0, NULL);
     return 1;
 }
 
