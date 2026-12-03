@@ -135,7 +135,24 @@ int main() {
     wptrWord = 96;
     assert(rn_navi33_irq_drain(&device, ring.data(), &wptrWord, 4096, &entries) == 1);
     assert(entries.entries == 3 && entries.eop_entries == 2 && entries.other_entries == 1);
-    assert(entries.cli_cp == 2 && entries.cli_other == 1);   // two from the command processor, one from another client
+    assert(entries.cli_cp == 2 && entries.cli_other == 1 && entries.cli_dcn == 0);
+
+    // Mixed batch in the same OSSSYS IH ring: DCN 3.2.1 OTG0 VUPDATE_NO_LOCK (0x04 / 0x57),
+    // CP EOP (0x14 / 181), DCN 3.2.1 OTG0 VSTARTUP (0x04 / 0x3C), and an unrelated DCN IV (0x04 / 0x09).
+    ring[24] = (rn_navi33::irq_owner::kDcnOtg0VUpdateNoLockSourceId << 8) | rn_navi33::irq_owner::kDcnClientId;
+    ring[32] = (rn_navi33::irq_owner::kEopSourceId << 8) | rn_navi33::irq_owner::kGfxClientId;
+    ring[40] = (rn_navi33::irq_owner::kDcnOtg0VStartupSourceId << 8) | rn_navi33::irq_owner::kDcnClientId;
+    ring[48] = (0x09u << 8) | rn_navi33::irq_owner::kDcnClientId;
+    gRegisters[ossys + regIH_RB_WPTR] = 224;
+    wptrWord = 224;
+    assert(rn_navi33_irq_drain(&device, ring.data(), &wptrWord, 4096, &entries) == 4);
+    assert(entries.entries == 7);
+    assert(entries.eop_entries == 3);
+    assert(entries.dcn_vupdate_entries == 1);
+    assert(entries.dcn_vstartup_entries == 1);
+    assert(entries.other_entries == 2);
+    assert(entries.cli_cp == 3 && entries.cli_dcn == 3 && entries.cli_other == 1);
+    assert(gRegisters[ossys + regIH_RB_RPTR] == 224);
 
     // A card that is not a Navi 33: no owner at all.
     device.gfxhub_variant = RN_GFXHUB_NAVI32_V3_0_3;

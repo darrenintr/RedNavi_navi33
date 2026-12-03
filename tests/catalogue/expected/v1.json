@@ -281,6 +281,9 @@
     "host.navi33_irq_eop": {
       "status": "pass"
     },
+    "host.navi33_dcn_vbl_irq": {
+      "status": "pass"
+    },
     "host.asic": {
       "status": "pass"
     },
@@ -345,6 +348,9 @@
       "status": "pass"
     },
     "host.py.navi33_irq_gate_test": {
+      "status": "pass"
+    },
+    "host.py.navi33_dcn_vbl_irq_gate_test": {
       "status": "pass"
     },
     "host.py.navi33_gfx_queue_gate_test": {

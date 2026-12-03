@@ -38,6 +38,16 @@ namespace rn_navi33 { namespace irq_owner {
 constexpr uint32_t kGfxClientId = 0x14u;   // SOC21_IH_CLIENTID_GRBM_CP
 constexpr uint32_t kEopSourceId = 181u;     // GFX_11_0_0__SRCID__CP_EOP_INTERRUPT
 
+// DCN 3.2.1 display client and OTG0 vertical-blank source IDs on SOC21 / Navi 33:
+// - SOC21_IH_CLIENTID_DCN = 0x04 (alias SOC15_IH_CLIENTID_DCE = 0x04, soc15_ih_clientid.h)
+// - DCN_1_0__SRCID__OTG0_IHC_V_UPDATE_NO_LOCK_INTERRUPT = 0x57 (87, irqsrcs_dcn_1_0.h)
+//   (primary DCN vblank/latch IRQ in Linux amdgpu_dm_crtc.c / irq_service_dcn32.c)
+// - DCN_1_0__SRCID__DC_D1_OTG_VSTARTUP = 0x3C (60, irqsrcs_dcn_1_0.h)
+//   (alternate OTG0 VSTARTUP vblank IRQ in irq_service_dcn32.c)
+constexpr uint32_t kDcnClientId = 0x04u;
+constexpr uint32_t kDcnOtg0VUpdateNoLockSourceId = 0x57u;
+constexpr uint32_t kDcnOtg0VStartupSourceId = 0x3Cu;
+
 // The entry of the ring is 32 bytes: the client, the source and the ring of
 // the interrupt in the first word, the timestamp in the next three, and the
 // data of the source in the last four (amdgpu_ih_decode_iv_helper).
@@ -182,11 +192,17 @@ inline uint32_t releaseMemIntSel(bool ownerUp) {
 enum class Source : uint8_t {
     Unknown,
     EopInterrupt,
+    DcnOtg0VUpdateNoLock,
+    DcnOtg0VStartup,
 };
 
 inline Source classify(uint32_t clientId, uint32_t sourceId) {
     if (clientId == kGfxClientId && sourceId == kEopSourceId)
         return Source::EopInterrupt;
+    if (clientId == kDcnClientId && sourceId == kDcnOtg0VUpdateNoLockSourceId)
+        return Source::DcnOtg0VUpdateNoLock;
+    if (clientId == kDcnClientId && sourceId == kDcnOtg0VStartupSourceId)
+        return Source::DcnOtg0VStartup;
     return Source::Unknown;
 }
 

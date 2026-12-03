@@ -109,6 +109,7 @@
 #include "rn_queue_hang_policy.h"
 #include "rn_client_teardown.h"
 #include "navi33_irq_owner.h"
+#include "navi33_dcn_vbl_irq.h"
 #include "navi33_irq_eop.h"
 #include "splash_1920x1080.h"
 #include "linux_info_navi32.h"
@@ -1267,9 +1268,47 @@ private:
     IOInterruptEventSource *navi33IrqSrc {nullptr};
     IOWorkLoop *navi33IrqWorkLoop {nullptr};
     static void navi33IrqHandler(OSObject *owner, IOInterruptEventSource *src, int count);
-    uint32_t navi33IrqDrainRing(bool delivered = false, uint32_t *outEopSeq = nullptr, uint32_t *outEopTotal = nullptr);      // the entries the card wrote into the ring of the interrupt handler
+    uint32_t navi33IrqDrainRing(bool delivered = false, uint32_t *outEopSeq = nullptr, uint32_t *outEopTotal = nullptr,
+                                uint32_t *outVblCount = nullptr);      // the entries the card wrote into the ring of the interrupt handler
     bool setupNavi33IrqOwner();
     void publishNavi33Irq();
+    // DCN 3.2.1 OTG0 hardware VBlank IRQ (opt-in: rednavi_dcn_vbl_irq=1|2).
+    // Hardware register RMW/ACK on OTG0_OTG_GLOBAL_SYNC_STATUS (0x1b89) and
+    // OTG0_INTERRUPT_DEST (0x0156) is serialized under navi33IrqLock (leaf lock).
+    // Listener registration/dispatch/drain uses dcnVblCbLock (independent leaf lock)
+    // with an in-flight counter so AMDRedNaviFB::stop() drains any active callback
+    // before teardown without UAF or lock-order inversion.
+    rn_navi33::dcn_vbl_irq::Mode dcnVblMode {rn_navi33::dcn_vbl_irq::Mode::Disabled};
+    bool dcnVblModeRead {false};
+    bool dcnVblHwArmed {false};
+    rn_navi33::dcn_vbl_irq::Mode dcnVblArmedMode {rn_navi33::dcn_vbl_irq::Mode::Disabled};
+    rn_navi33::dcn_vbl_irq::GateReason dcnVblReason {rn_navi33::dcn_vbl_irq::GateReason::NotOptedIn};
+    bool dcnVblDisplayAwake {true};
+    bool dcnVblModesetActive {false};
+    bool dcnVblListenerRegistered {false};
+    uint32_t dcnVblIrqs {0};
+    uint32_t dcnVblAcks {0};
+    uint32_t dcnVblRearms {0};
+    uint32_t dcnVblDeliveries {0};
+    uint32_t dcnVblLastSyncStatus {0};
+    uint32_t dcnVblLastIntDest {0};
+    uint64_t dcnVblPeriodNs {0};
+    uint64_t dcnVblLastNs {0};
+    IOLock *dcnVblCbLock {nullptr};
+    rn_navi33::dcn_vbl_irq::VblCallback dcnVblCb {nullptr};
+    void *dcnVblCtx {nullptr};
+    uint32_t dcnVblInFlight {0};
+    bool dcnVblDraining {false};
+    rn_navi33::dcn_vbl_irq::Mode dcnVblBootMode();
+    bool dcnVblRegOffsets(uint32_t *syncOff, uint32_t *destOff);
+    void ackDcnVblIrqLocked(rn_navi33::dcn_vbl_irq::Mode mode);
+    void disarmDcnVblIrqLocked();
+    bool syncDcnVblIrqHardware(bool isRearm = false);
+    void deliverDcnVbl(uint64_t irqAbs, uint64_t irqNs, uint64_t periodNs);
+    IOReturn registerDcnVblCallback(rn_navi33::dcn_vbl_irq::Registration *reg);
+    IOReturn unregisterDcnVblCallback(void *ctx);
+    IOReturn setDcnVblPowerState(bool awake, uint32_t *outMode, uint64_t *outPeriodNs);
+    void publishNavi33DcnVblIrq();
     OSData *disc {nullptr};   // copy of the IP discovery table
     OSData *vbiosCopy {nullptr};   // VBIOS image read from the PCI ROM
     bool dmubUp {false};           // our DMCUB is running and its mailbox is set up
@@ -2253,6 +2292,8 @@ void RedNaviProbe::navi33DcnState() {
     // The timing of the head (checkpoint 0.0.113), into liveTiming as always; the lab retime computes into a
     // temporary first (checkpoint 0.0.118).
     navi33DcnTiming(s, dev, reader, liveTiming);
+    __atomic_store_n(&dcnVblPeriodNs, liveTiming.framePeriodNs, __ATOMIC_RELEASE);
+    publishNavi33DcnVblIrq();
     // Detect the route of the running scanout independently of the guarded EDID and modeset path.
     if (s.clockOn && s.otgEnabled && (advancing || liveTiming.framePeriodNs)) navi33DetectDisplayLink();
     if (!navi33Link.valid && navi33Connectors.valid) {
@@ -4341,6 +4382,17 @@ IOReturn RedNaviProbe::callPlatformFunction(const OSSymbol *name, bool waitForFu
     if (name && name->isEqualTo("rednavi-dcn-restore-surface")) return restoreDirectScanout();
     if (name && name->isEqualTo("rednavi-dcn-vblank-phase"))
         return navi33VBlankPhase(static_cast<uint64_t *>(p1), static_cast<uint64_t *>(p2));
+    if (name && name->isEqualTo("rednavi-dcn-vbl-register"))
+        return registerDcnVblCallback(static_cast<rn_navi33::dcn_vbl_irq::Registration *>(p1));
+    if (name && name->isEqualTo("rednavi-dcn-vbl-unregister"))
+        return unregisterDcnVblCallback(p1);
+    if (name && name->isEqualTo("rednavi-dcn-vbl-power"))
+        return setDcnVblPowerState(p1 != nullptr, static_cast<uint32_t *>(p2), static_cast<uint64_t *>(p3));
+    if (name && name->isEqualTo("rednavi-dcn-vbl-publish")) {
+        publishNavi33DcnVblIrq();
+        if (navi33IrqOwner) publishNavi33Irq();
+        return kIOReturnSuccess;
+    }
     if (name && name->isEqualTo("rednavi-hpd-status")) {
         if (p1) *static_cast<uint32_t *>(p1) = navi33HpdConnected ? 1u : 0u;
         if (p2) *static_cast<uint32_t *>(p2) = navi33HpdGen;
@@ -4772,9 +4824,22 @@ int RedNaviProbe::waitMsi(void *ctx, uint32_t timeoutMs) {
 void RedNaviProbe::navi33IrqHandler(OSObject *owner, IOInterruptEventSource *, int) {
     RedNaviProbe *self = OSDynamicCast(RedNaviProbe, owner);
     if (!self) return;
-    uint32_t eopSeq = 0, eopTotal = 0;
-    self->navi33IrqDrainRing(true, &eopSeq, &eopTotal);
+    // Capture the monotonic hardware timestamp before locking or draining so
+    // AMDRedNaviFB::getVBLTime() sees the true arrival time of the VBlank IRQ.
+    uint64_t irqAbs = 0;
+    clock_get_uptime(&irqAbs);
+    uint32_t eopSeq = 0, eopTotal = 0, vblCount = 0;
+    self->navi33IrqDrainRing(true, &eopSeq, &eopTotal, &vblCount);
+    // Priority 1: wake CP EOP fence clients immediately so compute/gfx fences
+    // are never delayed or starved by display VBlank callback delivery.
     if (eopSeq) self->notifyFenceClients(eopSeq, eopTotal);
+    // Priority 2: deliver hardware DCN 3.2.1 OTG0 VBlank callback.
+    if (vblCount) {
+        uint64_t irqNs = 0;
+        absolutetime_to_nanoseconds(irqAbs, &irqNs);
+        const uint64_t periodNs = __atomic_load_n(&self->dcnVblPeriodNs, __ATOMIC_ACQUIRE);
+        self->deliverDcnVbl(irqAbs, irqNs, periodNs);
+    }
 }
 
 // The entries the card wrote into the ring of the interrupt handler. The
@@ -4782,16 +4847,34 @@ void RedNaviProbe::navi33IrqHandler(OSObject *owner, IOInterruptEventSource *, i
 // it when the message did not arrive, so that the telemetry tells the two
 // apart: entries without an interrupt mean the card raised one and the
 // platform did not deliver it.
-uint32_t RedNaviProbe::navi33IrqDrainRing(bool delivered, uint32_t *outEopSeq, uint32_t *outEopTotal) {
+uint32_t RedNaviProbe::navi33IrqDrainRing(bool delivered, uint32_t *outEopSeq, uint32_t *outEopTotal,
+                                         uint32_t *outVblCount) {
     if (!navi33IrqRing || !navi33IrqLock) return 0;
     IOLockLock(navi33IrqLock);
     const u32 eopBefore = navi33IrqState.eop_entries;
+    const u32 vupdBefore = navi33IrqState.dcn_vupdate_entries;
+    const u32 vstartBefore = navi33IrqState.dcn_vstartup_entries;
     const u32 n = rn_navi33_irq_drain(&gpu, navi33IrqRing, navi33IrqWptr, kNavi33IrqRingBytes, &navi33IrqState);
     u32 eopDelta = 0u;
     if (n) {
         navi33IrqRingEntries += n;
         eopDelta = navi33IrqState.eop_entries - eopBefore;
+        const u32 vupdDelta = navi33IrqState.dcn_vupdate_entries - vupdBefore;
+        const u32 vstartDelta = navi33IrqState.dcn_vstartup_entries - vstartBefore;
         navi33IrqEop += eopDelta;
+        if (vupdDelta != 0u) ackDcnVblIrqLocked(rn_navi33::dcn_vbl_irq::Mode::VUpdateNoLock);
+        if (vstartDelta != 0u) ackDcnVblIrqLocked(rn_navi33::dcn_vbl_irq::Mode::VStartup);
+        u32 activeVblDelta = 0u;
+        if (dcnVblHwArmed) {
+            if (dcnVblArmedMode == rn_navi33::dcn_vbl_irq::Mode::VUpdateNoLock)
+                activeVblDelta = vupdDelta;
+            else if (dcnVblArmedMode == rn_navi33::dcn_vbl_irq::Mode::VStartup)
+                activeVblDelta = vstartDelta;
+        }
+        if (activeVblDelta != 0u) {
+            dcnVblIrqs += activeVblDelta;
+            if (outVblCount) *outVblCount = activeVblDelta;
+        }
         if (delivered) {
             navi33IrqInterrupts++;
             if (eopDelta != 0u) {
@@ -4996,7 +5079,8 @@ void RedNaviProbe::publishNavi33Irq() {
         "reason", "step", "source_index", "source_type",
         "type0", "type1", "type2", "type3", "type4", "type5", "type6", "type7",
         "ent0", "ent1", "ent2", "ent3", "ent4", "ent5", "ent6", "ent7",
-        "cli_gfx", "cli_vmc", "cli_cp", "cli_other",
+        "cli_dcn", "cli_gfx", "cli_vmc", "cli_cp", "cli_other",
+        "dcn_vupdate", "dcn_vstartup",
         "eop_wptr", "eop_rptr", "eop_buf0", "eop_buf1", "eop_buf2", "eop_buf3",
         "eop_buf4", "eop_buf5", "eop_buf6", "eop_buf7",
         "eop_buf8", "eop_buf9", "eop_buf10", "eop_buf11",
@@ -5026,7 +5110,8 @@ void RedNaviProbe::publishNavi33Irq() {
         navi33IrqState.first_words[2], navi33IrqState.first_words[3],
         navi33IrqState.first_words[4], navi33IrqState.first_words[5],
         navi33IrqState.first_words[6], navi33IrqState.first_words[7],
-        navi33IrqState.cli_gfx, navi33IrqState.cli_vmc, navi33IrqState.cli_cp, navi33IrqState.cli_other,
+        navi33IrqState.cli_dcn, navi33IrqState.cli_gfx, navi33IrqState.cli_vmc, navi33IrqState.cli_cp, navi33IrqState.cli_other,
+        navi33IrqState.dcn_vupdate_entries, navi33IrqState.dcn_vstartup_entries,
         navi33IrqState.eop_wptr, navi33IrqState.eop_rptr,
         navi33IrqState.eop_buf[0], navi33IrqState.eop_buf[1],
         navi33IrqState.eop_buf[2], navi33IrqState.eop_buf[3],
@@ -5046,6 +5131,250 @@ void RedNaviProbe::publishNavi33Irq() {
     };
     if (navi33IrqLock) IOLockUnlock(navi33IrqLock);
     rnPublish(this, "navi33-irq", n, v, sizeof(v) / sizeof(v[0]));
+}
+
+// DCN 3.2.1 OTG0 hardware VBlank IRQ control (opt-in via rednavi_dcn_vbl_irq=1|2).
+rn_navi33::dcn_vbl_irq::Mode RedNaviProbe::dcnVblBootMode() {
+    if (!dcnVblModeRead) {
+        dcnVblModeRead = true;
+        uint32_t v = 0;
+        const bool present = PE_parse_boot_argn("rednavi_dcn_vbl_irq", &v, sizeof(v));
+        dcnVblMode = rn_navi33::dcn_vbl_irq::parseBootArg(v, present);
+    }
+    return dcnVblMode;
+}
+
+bool RedNaviProbe::dcnVblRegOffsets(uint32_t *syncOff, uint32_t *destOff) {
+    using namespace rn_navi33::dcn_vbl_irq;
+    uint32_t b2 = 0;
+    if (!navi33Card || !regs || !ipBase(kRNHwIdDmu, &b2, kDmuSegmentIndex)) return false;
+    const uint64_t syncByte = (static_cast<uint64_t>(b2) + kOtg0GlobalSyncStatus) * 4ull;
+    const uint64_t destByte = (static_cast<uint64_t>(b2) + kOtg0InterruptDest) * 4ull;
+    const uint64_t len = regs->getLength();
+    if (syncByte + 4ull > len || destByte + 4ull > len) return false;
+    if (syncOff) *syncOff = static_cast<uint32_t>(syncByte);
+    if (destOff) *destOff = static_cast<uint32_t>(destByte);
+    return true;
+}
+
+void RedNaviProbe::ackDcnVblIrqLocked(rn_navi33::dcn_vbl_irq::Mode mode) {
+    using namespace rn_navi33::dcn_vbl_irq;
+    if (mode == Mode::Disabled) return;
+    uint32_t syncOff = 0;
+    if (!dcnVblRegOffsets(&syncOff, nullptr)) return;
+    const uint32_t cur = rd(syncOff);
+    wr(syncOff, buildAckValue(cur, mode));
+    dcnVblAcks++;
+}
+
+void RedNaviProbe::disarmDcnVblIrqLocked() {
+    using namespace rn_navi33::dcn_vbl_irq;
+    if (!dcnVblHwArmed || dcnVblArmedMode == Mode::Disabled) {
+        dcnVblHwArmed = false;
+        dcnVblArmedMode = Mode::Disabled;
+        return;
+    }
+    uint32_t syncOff = 0;
+    if (dcnVblRegOffsets(&syncOff, nullptr)) {
+        const uint32_t cur = rd(syncOff);
+        const uint32_t dis = buildDisableValue(cur, dcnVblArmedMode);
+        wr(syncOff, dis);
+        wr(syncOff, buildAckValue(dis, dcnVblArmedMode));
+        dcnVblLastSyncStatus = rd(syncOff);
+    }
+    dcnVblHwArmed = false;
+    dcnVblArmedMode = Mode::Disabled;
+}
+
+bool RedNaviProbe::syncDcnVblIrqHardware(bool isRearm) {
+    using namespace rn_navi33::dcn_vbl_irq;
+    GateInput g{};
+    g.navi33Card = navi33Card;
+    g.optInMode = dcnVblBootMode();
+    g.irqOwnerUp = navi33IrqOwner;
+    g.platformIrqAttached = navi33IrqPlatform;
+    uint32_t syncOff = 0, destOff = 0;
+    const bool haveRegs = dcnVblRegOffsets(&syncOff, &destOff);
+    g.livePipeValid = haveRegs && liveTiming.valid && liveTiming.phaseValid && liveTiming.framePeriodNs != 0ull;
+    g.listenerRegistered = __atomic_load_n(&dcnVblListenerRegistered, __ATOMIC_ACQUIRE);
+    g.displayAwake = __atomic_load_n(&dcnVblDisplayAwake, __ATOMIC_ACQUIRE);
+    g.modesetInProgress = __atomic_load_n(&dcnVblModesetActive, __ATOMIC_ACQUIRE);
+
+    const GateReason reason = checkGate(g);
+    if (g.optInMode == Mode::Disabled || !navi33IrqLock) {
+        dcnVblReason = reason;
+        return false;
+    }
+
+    IOLockLock(navi33IrqLock);
+    dcnVblReason = reason;
+    if (reason != GateReason::Ready) {
+        disarmDcnVblIrqLocked();
+        IOLockUnlock(navi33IrqLock);
+        return false;
+    }
+
+    __atomic_store_n(&dcnVblPeriodNs, liveTiming.framePeriodNs, __ATOMIC_RELEASE);
+    if (dcnVblHwArmed && dcnVblArmedMode == g.optInMode && !isRearm) {
+        IOLockUnlock(navi33IrqLock);
+        return true;
+    }
+    if (dcnVblHwArmed && dcnVblArmedMode != g.optInMode) {
+        disarmDcnVblIrqLocked();
+    }
+
+    // Ensure OTG0 VBlank source is routed to IHC (host OSSSYS IH ring, bit=0),
+    // leaving all other DMCUB/IHC destination bits untouched.
+    uint32_t dest = rd(destOff);
+    if (needsHostRoute(dest, g.optInMode)) {
+        wr(destOff, routeToHost(dest, g.optInMode));
+        dest = rd(destOff);
+    }
+    dcnVblLastIntDest = dest;
+
+    // Exact Linux dal_irq_service_set sequence (irq_service.c + irq_service_dcn32.c):
+    // 1. ACK any stale pre-existing latched event first.
+    // 2. Enable *_INT_EN in OTG0_OTG_GLOBAL_SYNC_STATUS (0x1b89).
+    const uint32_t cur = rd(syncOff);
+    wr(syncOff, buildAckValue(cur, g.optInMode));
+    const uint32_t afterAck = rd(syncOff);
+    wr(syncOff, buildEnableValue(afterAck, g.optInMode));
+    dcnVblLastSyncStatus = rd(syncOff);
+
+    dcnVblHwArmed = true;
+    dcnVblArmedMode = g.optInMode;
+    if (isRearm) dcnVblRearms++;
+    IOLockUnlock(navi33IrqLock);
+    return true;
+}
+
+void RedNaviProbe::deliverDcnVbl(uint64_t irqAbs, uint64_t irqNs, uint64_t periodNs) {
+    if (!dcnVblCbLock) return;
+    rn_navi33::dcn_vbl_irq::VblCallback cb = nullptr;
+    void *ctx = nullptr;
+    IOLockLock(dcnVblCbLock);
+    if (dcnVblCb && !dcnVblDraining) {
+        cb = dcnVblCb;
+        ctx = dcnVblCtx;
+        dcnVblInFlight++;
+    }
+    IOLockUnlock(dcnVblCbLock);
+    if (!cb) return;
+    cb(ctx, irqAbs, irqNs, periodNs);
+    IOLockLock(dcnVblCbLock);
+    if (dcnVblInFlight > 0) dcnVblInFlight--;
+    dcnVblDeliveries++;
+    dcnVblLastNs = irqNs;
+    if (dcnVblInFlight == 0 && dcnVblDraining)
+        IOLockWakeup(dcnVblCbLock, &dcnVblInFlight, false);
+    IOLockUnlock(dcnVblCbLock);
+}
+
+IOReturn RedNaviProbe::registerDcnVblCallback(rn_navi33::dcn_vbl_irq::Registration *reg) {
+    using namespace rn_navi33::dcn_vbl_irq;
+    if (!reg || !reg->callback || !dcnVblCbLock) return kIOReturnBadArgument;
+    IOLockLock(dcnVblCbLock);
+    while (dcnVblDraining) IOLockSleep(dcnVblCbLock, &dcnVblDraining, THREAD_UNINT);
+    dcnVblCb = reg->callback;
+    dcnVblCtx = reg->context;
+    __atomic_store_n(&dcnVblListenerRegistered, true, __ATOMIC_RELEASE);
+    IOLockUnlock(dcnVblCbLock);
+
+    const bool armed = syncDcnVblIrqHardware(false);
+    reg->activeMode = armed ? static_cast<uint32_t>(dcnVblArmedMode) : 0u;
+    reg->gateReason = static_cast<uint32_t>(dcnVblReason);
+    const uint64_t p = __atomic_load_n(&dcnVblPeriodNs, __ATOMIC_ACQUIRE);
+    reg->framePeriodNs = p ? p : liveTiming.framePeriodNs;
+    publishNavi33DcnVblIrq();
+    if (armed) {
+        const SourceRegs sr = regsFor(dcnVblArmedMode);
+        IOLog("RedNavi: DCN 3.2.1 OTG0 VBlank IRQ armed (mode=%u client=0x%02x src=0x%02x sync=0x%08x dest=0x%08x period=%llu ns)\n",
+              reg->activeMode, rn_navi33::irq_owner::kDcnClientId, sr.ihSourceId,
+              dcnVblLastSyncStatus, dcnVblLastIntDest, (unsigned long long)reg->framePeriodNs);
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn RedNaviProbe::unregisterDcnVblCallback(void *ctx) {
+    if (!dcnVblCbLock) return kIOReturnSuccess;
+    // Mark unregistered and disarm hardware first so no new VBL IRQs enter the handler.
+    bool matched = false;
+    IOLockLock(dcnVblCbLock);
+    if (!ctx || dcnVblCtx == ctx) {
+        matched = true;
+        dcnVblDraining = true;
+        dcnVblCb = nullptr;
+        dcnVblCtx = nullptr;
+        __atomic_store_n(&dcnVblListenerRegistered, false, __ATOMIC_RELEASE);
+    }
+    IOLockUnlock(dcnVblCbLock);
+    if (!matched) return kIOReturnSuccess;
+
+    syncDcnVblIrqHardware(false);
+
+    // Wait for any in-flight callback invocation on navi33IrqWorkLoop to finish.
+    IOLockLock(dcnVblCbLock);
+    while (dcnVblInFlight > 0) IOLockSleep(dcnVblCbLock, &dcnVblInFlight, THREAD_UNINT);
+    dcnVblDraining = false;
+    IOLockWakeup(dcnVblCbLock, &dcnVblDraining, false);
+    IOLockUnlock(dcnVblCbLock);
+
+    publishNavi33DcnVblIrq();
+    return kIOReturnSuccess;
+}
+
+IOReturn RedNaviProbe::setDcnVblPowerState(bool awake, uint32_t *outMode, uint64_t *outPeriodNs) {
+    __atomic_store_n(&dcnVblDisplayAwake, awake, __ATOMIC_RELEASE);
+    const bool armed = syncDcnVblIrqHardware(awake);
+    if (outMode) *outMode = armed ? static_cast<uint32_t>(dcnVblArmedMode) : 0u;
+    if (outPeriodNs) {
+        const uint64_t p = __atomic_load_n(&dcnVblPeriodNs, __ATOMIC_ACQUIRE);
+        *outPeriodNs = p ? p : liveTiming.framePeriodNs;
+    }
+    publishNavi33DcnVblIrq();
+    return kIOReturnSuccess;
+}
+
+void RedNaviProbe::publishNavi33DcnVblIrq() {
+    if (!navi33Card) return;
+    OSDictionary *d = OSDictionary::withCapacity(12);
+    if (!d) return;
+    uint32_t mode = static_cast<uint32_t>(dcnVblBootMode());
+    uint32_t armed = 0, reason = static_cast<uint32_t>(dcnVblReason);
+    uint32_t irqs = 0, acks = 0, rearms = 0, syncSt = 0, intDest = 0;
+    if (navi33IrqLock) {
+        IOLockLock(navi33IrqLock);
+        armed = dcnVblHwArmed ? 1u : 0u;
+        reason = static_cast<uint32_t>(dcnVblReason);
+        irqs = dcnVblIrqs;
+        acks = dcnVblAcks;
+        rearms = dcnVblRearms;
+        syncSt = dcnVblLastSyncStatus;
+        intDest = dcnVblLastIntDest;
+        IOLockUnlock(navi33IrqLock);
+    }
+    uint32_t deliveries = 0;
+    uint64_t lastNs = 0;
+    if (dcnVblCbLock) {
+        IOLockLock(dcnVblCbLock);
+        deliveries = dcnVblDeliveries;
+        lastNs = dcnVblLastNs;
+        IOLockUnlock(dcnVblCbLock);
+    }
+    const uint64_t periodNs = __atomic_load_n(&dcnVblPeriodNs, __ATOMIC_ACQUIRE);
+    rnPublishOne(d, "mode", mode);
+    rnPublishOne(d, "armed", armed);
+    rnPublishOne(d, "reason", reason);
+    rnPublishOne(d, "hw_vbl_irqs", irqs);
+    rnPublishOne(d, "hw_vbl_acks", acks);
+    rnPublishOne(d, "hw_vbl_rearms", rearms);
+    rnPublishOne(d, "hw_vbl_deliveries", deliveries);
+    rnPublishOne(d, "sync_status", syncSt);
+    rnPublishOne(d, "int_dest", intDest);
+    rnPublishOne(d, "period_ns", periodNs);
+    rnPublishOne(d, "last_vbl_ns", lastNs);
+    setProperty("navi33-dcn-vbl-irq", d);
+    d->release();
 }
 
 // The door from user space (docs/COMPAT.md, "The user client", interface in rn_uapi.h): buffers in host memory that the GPU reaches
@@ -10428,6 +10757,8 @@ IOReturn RedNaviProbe::navi33SetModeLive(uint32_t index) {
     }
     const bool savedPhase = liveTiming.phaseValid;
     liveTiming.phaseValid = false;      // the VBL timer of the framebuffer reads the phase without this lock
+    __atomic_store_n(&dcnVblModesetActive, true, __ATOMIC_RELEASE);
+    syncDcnVblIrqHardware(false);
     static LiveTiming meas;
     const bool ok = navi33ProgramMode(m, target, &meas, resChange, false);
     if (!ok) {
@@ -10447,6 +10778,10 @@ IOReturn RedNaviProbe::navi33SetModeLive(uint32_t index) {
         }
         // When even the restore failed the guard stays armed (the next boot does not
         // touch the display) and phaseValid stays false: the timing is not known.
+        __atomic_store_n(&dcnVblPeriodNs, liveTiming.framePeriodNs, __ATOMIC_RELEASE);
+        __atomic_store_n(&dcnVblModesetActive, false, __ATOMIC_RELEASE);
+        syncDcnVblIrqHardware(true);
+        publishNavi33DcnVblIrq();
         const rn_mode cur = navi33RnMode();
         { OSData *t = OSData::withBytes(&cur, sizeof(cur)); if (t) { setProperty("fb-timing", t); t->release(); } }
         setProperty("fb-refresh", liveTiming.refreshHz, 32);
@@ -10456,6 +10791,7 @@ IOReturn RedNaviProbe::navi33SetModeLive(uint32_t index) {
     }
     navi33CurModeIdx = index;
     liveTiming = meas;
+    __atomic_store_n(&dcnVblPeriodNs, liveTiming.framePeriodNs, __ATOMIC_RELEASE);
     if (resChange) {
         liveSurface.off = target;
         liveSurface.width = m.hactive;
@@ -10483,6 +10819,9 @@ IOReturn RedNaviProbe::navi33SetModeLive(uint32_t index) {
     publishLiveScanout();
     publishNavi33ScanMaybe(true);
     if (cursorHave) cursorProgram(true);
+    __atomic_store_n(&dcnVblModesetActive, false, __ATOMIC_RELEASE);
+    syncDcnVblIrqHardware(true);
+    publishNavi33DcnVblIrq();
     navi33GuardSet("idle");
     navi33PublishModeset();
     navi33PublishDisplay();
@@ -10792,9 +11131,12 @@ void RedNaviProbe::navi33HandleHpdEvent(uint8_t hpdSel, rn_navi33::modeset::HpdE
                                 flipStatus = refreshNavi33Flip(b2);
                             }
                             static LiveTiming meas;
+                            __atomic_store_n(&dcnVblModesetActive, true, __ATOMIC_RELEASE);
+                            syncDcnVblIrqHardware(false);
                             if (navi33ProgramMode(m, targetOff, &meas, resChange, false)) {
                                 navi33CurModeIdx = pickIdx;
                                 liveTiming = meas;
+                                __atomic_store_n(&dcnVblPeriodNs, liveTiming.framePeriodNs, __ATOMIC_RELEASE);
                                 if (resChange) {
                                     liveSurface.off = targetOff;
                                     liveSurface.width = m.hactive;
@@ -10822,6 +11164,9 @@ void RedNaviProbe::navi33HandleHpdEvent(uint8_t hpdSel, rn_navi33::modeset::HpdE
                                 publishNavi33ScanMaybe(true);
                                 if (cursorHave) cursorProgram(true);
                             }
+                            __atomic_store_n(&dcnVblModesetActive, false, __ATOMIC_RELEASE);
+                            syncDcnVblIrqHardware(true);
+                            publishNavi33DcnVblIrq();
                         }
                     }
                     navi33PublishFbModes();
@@ -11983,6 +12328,7 @@ bool RedNaviProbe::start(IOService *provider) {
     govStatLock = IOLockAlloc();
     boLock = IOLockAlloc();
     notifyLock = IOLockAlloc();
+    dcnVblCbLock = IOLockAlloc();
     { uint32_t v = 1; if (PE_parse_boot_argn("rednavi_irq_sleep", &v, sizeof(v))) irqSleepEnabled = (v != 0); }
     bos = static_cast<RNBo *>(IOMalloc(sizeof(RNBo) * kBoCap));
     if (!bos) return false;
@@ -20315,6 +20661,11 @@ void RedNaviProbe::stop(IOService *provider) {
     if (watchTimer) { watchTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(watchTimer); watchTimer->release(); watchTimer = nullptr; }
     if (navi33HpdTimer) { navi33HpdTimer->cancelTimeout(); navi33HpdTimer->disable(); if (getWorkLoop()) getWorkLoop()->removeEventSource(navi33HpdTimer); navi33HpdTimer->release(); navi33HpdTimer = nullptr; }
     if (msiSrc) { msiSrc->disable(); if (getWorkLoop()) getWorkLoop()->removeEventSource(msiSrc); msiSrc->release(); msiSrc = nullptr; }
+    if (navi33IrqLock) {
+        IOLockLock(navi33IrqLock);
+        disarmDcnVblIrqLocked();
+        IOLockUnlock(navi33IrqLock);
+    }
     if (navi33IrqSrc) {
         navi33IrqSrc->disable();
         if (navi33IrqWorkLoop) navi33IrqWorkLoop->removeEventSource(navi33IrqSrc);
@@ -20322,6 +20673,16 @@ void RedNaviProbe::stop(IOService *provider) {
         navi33IrqSrc = nullptr;
     }
     if (navi33IrqWorkLoop) { navi33IrqWorkLoop->release(); navi33IrqWorkLoop = nullptr; }
+    if (dcnVblCbLock) {
+        IOLockLock(dcnVblCbLock);
+        dcnVblCb = nullptr;
+        dcnVblCtx = nullptr;
+        dcnVblDraining = false;
+        __atomic_store_n(&dcnVblListenerRegistered, false, __ATOMIC_RELEASE);
+        IOLockUnlock(dcnVblCbLock);
+        IOLockFree(dcnVblCbLock);
+        dcnVblCbLock = nullptr;
+    }
     if (notifyLock) {
         for (uint32_t i = 0; i < kMaxNotifyClients; i++) {
             if (notifySlots[i].active && notifySlots[i].port != MACH_PORT_NULL)
