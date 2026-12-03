@@ -949,6 +949,7 @@ class RedNaviProbe : public IOService {
     RNBo *bos {nullptr};
     uint64_t boBytes {0};                                 // host memory wired for buffers now
     bool navi33HostImportEnabled {false};
+    bool navi33SharedSurfaceEnabled {false};
     bool navi33SharedSurfaceLabEnabled {false};
     uint64_t hostImportBytes {0};
     uint64_t hostImportBudget {1024ull << 20};            // wired userptr/host-import cap (boot-arg rednavi_host_import_mb)
@@ -1126,12 +1127,23 @@ class RedNaviProbe : public IOService {
     int createHostBo(uint32_t size, bool writeCombine = false, bool gart = true);
     int importHostBo(task_t task, uint64_t address, uint32_t size, bool readOnly);
     int importNavi33SharedSurfaceBo(uint32_t iosurfaceId, uint32_t plane, uint64_t bytes, uint32_t ownerTag);
+    int importNavi33SharedSurfaceGrant(uint64_t entrySerial, uint32_t iosurfaceId, uint32_t plane,
+                                      uint64_t bytes, int expectedBoIdx, uint32_t ownerTag);
     // Cross-connection sharing (rednavi_share=1): the token of an exported buffer and the buffer a token names.
     IOReturn exportBo(int idx, const rn_uc_bo_metadata *meta, uint32_t flags, rn_share::Token *out);
     int importSharedBo(const rn_share::Token &token, rn_uc_bo_metadata *meta);
     void dropBoShare(int idx);                       // under boLock: the export entry of a buffer dies with the buffer
+    IOReturn resolveSharedSurfaceBackingProof(task_t task, uint64_t backingAddr, uint64_t backingBytes,
+                                              uint32_t payloadBytes, bool requireWritable,
+                                              rn_navi33::shared_surface::BackingProof *outProof);
+    uint64_t nextSharedSurfaceNonceLocked(const void *clientPtr, uint32_t ownerTag, uint64_t entrySerial);
     IOReturn handleSharedSurface(const rn_uc_shared_surface_req &req, rn_uc_shared_surface_resp &resp, uint32_t ownerTag);
+    IOReturn handleSharedSurfaceV2(const rn_uc_shared_surface_req_v2 &req,
+                                   const rn_navi33::shared_surface::BackingProof &proof,
+                                   rn_uc_shared_surface_resp_v2 &resp, uint32_t ownerTag,
+                                   rn_navi33::shared_surface::GrantTable *grants);
     void publishNavi33SharedSurfaces();
+    void releaseSharedSurfacesForOwner(uint32_t ownerTag);
     void releaseAllSharedSurfaces();
     rn_navi33::shared_surface::Table sharedSurfaces {};
     int createNavi33HostBo(uint32_t size);         // a buffer of a connection, wired into the Navi 33 GART window
@@ -5087,6 +5099,7 @@ class IOAccelRedNaviClient : public IOUserClient {
 
     static constexpr uint32_t kMaxSync = 512;
     Syncobj *sync {nullptr};                       // the objects of this connection; a slot with sharedIdx points into the probe's shared table instead
+    rn_navi33::shared_surface::GrantTable *sharedGrants {nullptr}; // per-connection verified shared-VRAM import grants (guarded by `lock`)
 
     // The buffer behind a handle, or -1.
     int boOf(uint32_t handle) const {
@@ -5240,6 +5253,8 @@ class IOAccelRedNaviClient : public IOUserClient {
             }
         }
         boUsed = 0;
+        if (sharedGrants) sharedGrants->clear();
+        if (gpuOwner->navi33Card && ownerTag) gpuOwner->releaseSharedSurfacesForOwner(ownerTag);
         if (fenceIdx >= 0) {
             if (teardown.quarantineBos) gpuOwner->quarantineBo(fenceIdx);
             else gpuOwner->destroyBo(fenceIdx);
@@ -5750,10 +5765,15 @@ public:
         boIdx = static_cast<int *>(IOMalloc(sizeof(int) * kMaxHandles));
         maps = static_cast<Map *>(IOMalloc(sizeof(Map) * kMaxMaps));
         sync = static_cast<Syncobj *>(IOMalloc(sizeof(Syncobj) * kMaxSync));
+        sharedGrants = static_cast<rn_navi33::shared_surface::GrantTable *>(IOMalloc(sizeof(*sharedGrants)));
         if (boIdx) for (uint32_t i = 0; i < kMaxHandles; i++) boIdx[i] = -1;
         if (maps) memset(maps, 0, sizeof(Map) * kMaxMaps);
         if (sync) memset(sync, 0, sizeof(Syncobj) * kMaxSync);
-        if (!gpuOwner || !lock || !boIdx || !maps || !sync) return false;
+        if (sharedGrants) {
+            memset(sharedGrants, 0, sizeof(*sharedGrants));
+            sharedGrants->clear();
+        }
+        if (!gpuOwner || !lock || !boIdx || !maps || !sync || !sharedGrants) return false;
         // A nonzero tag of this connection among the probe's owners: the work a shared syncobj waits for is found by it when another
         // connection asks. Taken under queueLock, the lock vmClient is registered under.
         IOLockLock(gpuOwner->queueLock);
@@ -5796,6 +5816,7 @@ public:
         if (boIdx) { IOFree(boIdx, sizeof(int) * kMaxHandles); boIdx = nullptr; }
         if (maps) { IOFree(maps, sizeof(Map) * kMaxMaps); maps = nullptr; }
         if (sync) { IOFree(sync, sizeof(Syncobj) * kMaxSync); sync = nullptr; }
+        if (sharedGrants) { IOFree(sharedGrants, sizeof(*sharedGrants)); sharedGrants = nullptr; }
         IOUserClient::free();
     }
     IOReturn clientClose() APPLE_KEXT_OVERRIDE {
@@ -5987,13 +6008,45 @@ public:
             if (sized(args, sizeof(rn_uc_bo_import_host), sizeof(rn_uc_bo_info))) {
                 const auto &in = *static_cast<const rn_uc_bo_import_host *>(args->structureInput);
                 if ((in.address & RN_SHARED_SURFACE_HOST_TAG) != 0) {
-                    if (!gpuOwner->navi33SharedSurfaceLabEnabled) { rc = kIOReturnUnsupported; break; }
-                    if (!admin) { rc = kIOReturnNotPrivileged; break; }
                     if (!gpuOwner->navi33Card || !vmCapable() || !in.size || (in.size & 4095) ||
                         in.size > rn_navi33::shared_surface::kMaxSingleBytes || (in.address & 4095)) {
                         rc = kIOReturnUnsupported;
                         break;
                     }
+                    if (!importTask || importTask == kernel_task || current_task() != importTask) {
+                        rc = kIOReturnNotPermitted;
+                        break;
+                    }
+                    if (rn_navi33::shared_surface::GrantTable::isGrantToken(in.address)) {
+                        if (!gpuOwner->navi33SharedSurfaceEnabled) { rc = kIOReturnUnsupported; break; }
+                        const rn_navi33::shared_surface::Grant *grant =
+                            sharedGrants ? sharedGrants->lookup(in.address, in.size) : nullptr;
+                        if (!grant) { rc = kIOReturnNotPermitted; break; }
+                        uint32_t h = 0;
+                        while (h < kMaxHandles && boIdx[h] >= 0) h++;
+                        if (h == kMaxHandles) { rc = kIOReturnNoResources; break; }
+                        const int idx = gpuOwner->importNavi33SharedSurfaceGrant(
+                            grant->entrySerial, grant->iosurfaceId, grant->plane, in.size, grant->boIdx, ownerTag);
+                        if (idx < 0) {
+                            sharedGrants->revokeByToken(in.address);
+                            rc = kIOReturnNoResources;
+                            break;
+                        }
+                        boIdx[h] = idx;
+                        boUsed++;
+                        auto &out = *static_cast<rn_uc_bo_info *>(args->structureOutput);
+                        out = {};
+                        out.handle = h + 1;
+                        out.flags = RN_BO_VRAM;
+                        out.gpu_va = gpuOwner->bos[idx].vramOff;
+                        out.size = in.size;
+                        rc = kIOReturnSuccess;
+                        break;
+                    }
+                    // Legacy numeric-ID lab token (bit 62 set, bit 61 clear):
+                    // strictly gated on rednavi_surface_share_lab=1 + administrator privilege.
+                    if (!gpuOwner->navi33SharedSurfaceLabEnabled) { rc = kIOReturnUnsupported; break; }
+                    if (!admin) { rc = kIOReturnNotPrivileged; break; }
                     uint32_t h = 0;
                     while (h < kMaxHandles && boIdx[h] >= 0) h++;
                     if (h == kMaxHandles) { rc = kIOReturnNoResources; break; }
@@ -6713,6 +6766,9 @@ public:
                 }
                 o->caps |= RN_CAP_DISPLAY_ROLE_ENFORCED;
                 if (gpuOwner->directScanoutPermitted(this)) o->caps |= RN_CAP_DISPLAY_ROLE;
+                if (gpuOwner->navi33Card && gpuOwner->navi33SharedSurfaceEnabled &&
+                    gpuOwner->navi33NativeReady && gpuOwner->navi33VramPoolReady && vmCapable())
+                    o->caps |= RN_CAP_SHARED_SURFACE;
                 rc = kIOReturnSuccess;
             }
             break;
@@ -6967,8 +7023,35 @@ public:
             break;
         }
         case RN_UC_SHARED_SURFACE:
-            if (sized(args, sizeof(rn_uc_shared_surface_req), sizeof(rn_uc_shared_surface_resp))) {
-                // This diagnostic protocol uses a numeric IOSurface ID. It
+            if (sized(args, sizeof(rn_uc_shared_surface_req_v2), sizeof(rn_uc_shared_surface_resp_v2))) {
+                // Hardened v2 cross-process VRAM sharing: proves live IOSurface possession by
+                // resolving physical backing page frames from the caller's own importTask VM
+                // space and binding per-connection import grants to the entry's serial.
+                if (!gpuOwner->navi33Card || !gpuOwner->navi33SharedSurfaceEnabled ||
+                    !gpuOwner->navi33NativeReady || !gpuOwner->navi33VramPoolReady || !vmCapable()) {
+                    rc = kIOReturnUnsupported;
+                    break;
+                }
+                if (!importTask || importTask == kernel_task || current_task() != importTask || !sharedGrants) {
+                    rc = kIOReturnNotPermitted;
+                    break;
+                }
+                const auto &in = *static_cast<const rn_uc_shared_surface_req_v2 *>(args->structureInput);
+                auto &out = *static_cast<rn_uc_shared_surface_resp_v2 *>(args->structureOutput);
+                out = {};
+                if (in.op != RN_SHARED_SURF_QUERY && in.op != RN_SHARED_SURF_RESERVE &&
+                    in.op != RN_SHARED_SURF_PUBLISH) {
+                    rc = kIOReturnBadArgument;
+                    break;
+                }
+                rn_navi33::shared_surface::BackingProof proof {};
+                const bool requireWritable = in.op != RN_SHARED_SURF_QUERY;
+                rc = gpuOwner->resolveSharedSurfaceBackingProof(
+                    importTask, in.backing_addr, in.backing_bytes, in.bytes, requireWritable, &proof);
+                if (rc != kIOReturnSuccess) break;
+                rc = gpuOwner->handleSharedSurfaceV2(in, proof, out, ownerTag, sharedGrants);
+            } else if (sized(args, sizeof(rn_uc_shared_surface_req), sizeof(rn_uc_shared_surface_resp))) {
+                // Legacy diagnostic v1 protocol uses a numeric IOSurface ID. It
                 // cannot prove possession of the live IOSurface send right.
                 if (!gpuOwner->navi33SharedSurfaceLabEnabled) { rc = kIOReturnUnsupported; break; }
                 if (!admin) { rc = kIOReturnNotPrivileged; break; }
@@ -8107,6 +8190,143 @@ void RedNaviProbe::publishNavi33SharedSurfaces() {
     rnPublish(this, "navi33-shared-surfaces", n, v, sizeof(v) / sizeof(v[0]));
 }
 
+IOReturn RedNaviProbe::resolveSharedSurfaceBackingProof(task_t task, uint64_t backingAddr, uint64_t backingBytes,
+                                                        uint32_t payloadBytes, bool requireWritable,
+                                                        rn_navi33::shared_surface::BackingProof *outProof) {
+    if (!outProof) return kIOReturnBadArgument;
+    *outProof = {};
+    if (!task || task == kernel_task || current_task() != task) return kIOReturnNotPermitted;
+    constexpr uint64_t userLimit = 1ull << 47;
+    if (!backingAddr || (backingAddr & 4095ull) || backingAddr >= userLimit) return kIOReturnBadArgument;
+    if (!backingBytes || (backingBytes & 4095ull) ||
+        backingBytes > rn_navi33::shared_surface::kMaxBackingBytes ||
+        backingBytes > userLimit - backingAddr)
+        return kIOReturnBadArgument;
+    if (!payloadBytes || payloadBytes > rn_navi33::shared_surface::kMaxSingleBytes)
+        return kIOReturnBadArgument;
+    const uint64_t needBytes = rn_navi33::shared_surface::Table::alignPage(payloadBytes);
+    if (!needBytes || backingBytes < needBytes) return kIOReturnBadArgument;
+
+    uint64_t offsets[rn_navi33::shared_surface::kMaxBackingSamples]{};
+    const uint32_t sampleCount = rn_navi33::shared_surface::selectSampleOffsets(backingBytes, offsets);
+    if (!sampleCount || sampleCount > rn_navi33::shared_surface::kMaxBackingSamples)
+        return kIOReturnBadArgument;
+
+    IOAddressRange ranges[rn_navi33::shared_surface::kMaxBackingSamples]{};
+    for (uint32_t i = 0; i < sampleCount; i++) {
+        ranges[i].address = backingAddr + offsets[i];
+        ranges[i].length = 4096u;
+    }
+    const IODirection dir = requireWritable ? kIODirectionInOut : kIODirectionOut;
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRanges(ranges, sampleCount, dir, task);
+    if (!md) return kIOReturnNotPermitted;
+    if (md->prepare(dir) != kIOReturnSuccess) {
+        md->release();
+        return kIOReturnNotPermitted;
+    }
+    rn_navi33::shared_surface::BackingProof proof {};
+    proof.backingBytes = backingBytes;
+    proof.sampleCount = sampleCount;
+    bool ok = true;
+    for (uint32_t i = 0; i < sampleCount; i++) {
+        IOByteCount segLen = 0;
+        const addr64_t pa = md->getPhysicalSegment(static_cast<IOByteCount>(i) * 4096u, &segLen, kIOMemoryMapperNone);
+        if (!pa || (pa & 4095ull) || segLen < 4096u) { ok = false; break; }
+        proof.physPages[i] = static_cast<uint64_t>(pa);
+    }
+    md->complete(dir);
+    md->release();
+    if (!ok || !proof.valid()) return kIOReturnNotPermitted;
+    *outProof = proof;
+    return kIOReturnSuccess;
+}
+
+uint64_t RedNaviProbe::nextSharedSurfaceNonceLocked(const void *clientPtr, uint32_t ownerTag, uint64_t entrySerial) {
+    boShareMixer.stir(rn_now_ns());
+    boShareMixer.stir(reinterpret_cast<uint64_t>(this));
+    boShareMixer.stir(reinterpret_cast<uint64_t>(clientPtr));
+    boShareMixer.stir((static_cast<uint64_t>(ownerTag) << 32) ^ entrySerial);
+    boShareMixer.stir(++shareStirCount);
+    const rn_share::Token tok = boShareMixer.next();
+    return tok.lo ^ tok.hi;
+}
+
+IOReturn RedNaviProbe::handleSharedSurfaceV2(const rn_uc_shared_surface_req_v2 &req,
+                                             const rn_navi33::shared_surface::BackingProof &proof,
+                                             rn_uc_shared_surface_resp_v2 &resp, uint32_t ownerTag,
+                                             rn_navi33::shared_surface::GrantTable *grants) {
+    if (!navi33Card || !navi33SharedSurfaceEnabled || !navi33NativeReady || !navi33VramPoolReady)
+        return kIOReturnUnsupported;
+    if (!grants || !ownerTag || !proof.valid()) return kIOReturnNotPermitted;
+    RNLockGuard g(boLock);
+    rn_navi33::shared_surface::VerifiedResult vr {};
+    bool ok = false;
+    if (req.op == RN_SHARED_SURF_RESERVE) {
+        auto allocBo = [this](uint32_t needBytes) -> int {
+            if (!bos) return -1;
+            int slot = -1;
+            for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
+            if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
+            if (slot < 0) return -1;
+            uint64_t off = 0;
+            if (!devPool.alloc(needBytes, &off)) return -1;
+            if (static_cast<uint32_t>(slot) == boCount) boCount++;
+            bos[slot] = {nullptr, nullptr, 0, needBytes, nullptr, false, nullptr, off, RN_BO_VRAM};
+            bos[slot].navi33 = true;
+            return slot;
+        };
+        auto freeBo = [this](int idx) { destroyBoLocked(idx); };
+        ok = sharedSurfaces.reserveVerified(req.iosurface_id, req.plane, req.format, req.width, req.height,
+                                            req.bytes, ownerTag, proof, allocBo, freeBo, &vr);
+        if (ok && ((sharedSurfaces.count <= 8) || ((sharedSurfaces.evictions & 15u) == 1u)))
+            publishNavi33SharedSurfaces();
+    } else if (req.op == RN_SHARED_SURF_PUBLISH) {
+        ok = sharedSurfaces.publishVerified(req.iosurface_id, req.plane, req.format, req.width, req.height,
+                                            req.bytes, req.iosurface_seed, ownerTag, proof, &vr);
+        if (ok && (sharedSurfaces.publishes <= 4 || (sharedSurfaces.publishes & 255u) == 0))
+            publishNavi33SharedSurfaces();
+    } else if (req.op == RN_SHARED_SURF_QUERY) {
+        ok = sharedSurfaces.queryVerified(req.iosurface_id, req.plane, req.format, req.width, req.height,
+                                          req.bytes, req.iosurface_seed, ownerTag, proof, &vr);
+        if (ok && (sharedSurfaces.hits <= 4 || (sharedSurfaces.hits & 255u) == 0))
+            publishNavi33SharedSurfaces();
+    } else {
+        return kIOReturnBadArgument;
+    }
+    if (!ok) {
+        resp = {};
+        return kIOReturnSuccess;
+    }
+    const uint64_t token = grants->grant(
+        vr.entrySerial, req.iosurface_id, req.plane, vr.boBytes, vr.boIdx,
+        [this, grants, ownerTag, &vr]() { return nextSharedSurfaceNonceLocked(grants, ownerTag, vr.entrySerial); });
+    if (!token) {
+        resp = {};
+        return kIOReturnNoResources;
+    }
+    resp.status = 1u;
+    resp.bo_bytes = vr.boBytes;
+    resp.generation = vr.generation;
+    resp.import_token = token;
+    resp.flags = vr.consumerObserved ? RN_SHARED_SURF_FLAG_CONSUMER_ACTIVE : 0u;
+    resp.pad = 0u;
+    return kIOReturnSuccess;
+}
+
+int RedNaviProbe::importNavi33SharedSurfaceGrant(uint64_t entrySerial, uint32_t iosurfaceId, uint32_t plane,
+                                                 uint64_t bytes, int expectedBoIdx, uint32_t ownerTag) {
+    RNLockGuard g(boLock);
+    if (!navi33Card || !navi33SharedSurfaceEnabled || !navi33NativeReady || !bos) return -1;
+    const int idx = sharedSurfaces.lookupBoBySerial(entrySerial, iosurfaceId, plane, bytes, ownerTag);
+    if (idx < 0 || idx != expectedBoIdx || idx >= static_cast<int>(kBoCap) ||
+        !bos[idx].size || bos[idx].quarantined || bos[idx].dom != RN_BO_VRAM || bos[idx].size != bytes)
+        return -1;
+    if (!rn_bo_add_ref(&bos[idx].extraRefs)) return -1;
+    if (sharedSurfaces.imports <= 4 || (sharedSurfaces.imports & 63u) == 0)
+        publishNavi33SharedSurfaces();
+    return idx;
+}
+
 IOReturn RedNaviProbe::handleSharedSurface(const rn_uc_shared_surface_req &req, rn_uc_shared_surface_resp &resp, uint32_t ownerTag) {
     if (!navi33Card || !navi33NativeReady || !navi33VramPoolReady) return kIOReturnUnsupported;
     RNLockGuard g(boLock);
@@ -8239,6 +8459,13 @@ bool RedNaviProbe::foreignReached(uint32_t owner, uint32_t seq) {
     }
     IOLockUnlock(queueLock);
     return !navi33Card;
+}
+
+void RedNaviProbe::releaseSharedSurfacesForOwner(uint32_t ownerTag) {
+    if (!boLock || !ownerTag) return;
+    RNLockGuard g(boLock);
+    const uint32_t dropped = sharedSurfaces.releaseOwner(ownerTag, [this](int idx) { destroyBoLocked(idx); });
+    if (dropped) publishNavi33SharedSurfaces();
 }
 
 void RedNaviProbe::releaseAllSharedSurfaces() {
@@ -12009,11 +12236,14 @@ bool RedNaviProbe::start(IOService *provider) {
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_lazy_vm_inv", &v, sizeof(v))) navi33LazyVmInv = (v != 0); }
     { uint32_t v = 1; if (PE_parse_boot_argn("rednavi_navi33_vm_direct_pt", &v, sizeof(v))) navi33VmDirectPt = (v != 0); }
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_host_import", &v, sizeof(v))) navi33HostImportEnabled = (v == 1); }
+    navi33SharedSurfaceEnabled = navi33HostImportEnabled;
+    { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_surface_share", &v, sizeof(v))) navi33SharedSurfaceEnabled = (v == 1); }
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_surface_share_lab", &v, sizeof(v))) navi33SharedSurfaceLabEnabled = (v == 1); }
     // The plug-in keys host import on this property rather than on anything about the client: the kernel
     // capability is the boot-arg opt-in on the card that has the import path, and a mapping whose shape or
     // access does not fit is refused per import either way.
     if (navi33Card && navi33HostImportEnabled) setProperty("rednavi-host-import", kOSBooleanTrue);
+    if (navi33Card && navi33SharedSurfaceEnabled) setProperty("rednavi-shared-surface", kOSBooleanTrue);
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_gpu_clock", &v, sizeof(v))) gpuClockEnabled = (v == 1); }
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_prt", &v, sizeof(v))) navi33PrtEnabled = (v == 1); }
     rn_compute_lock_init();

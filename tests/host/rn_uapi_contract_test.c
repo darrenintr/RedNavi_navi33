@@ -25,7 +25,10 @@ _Static_assert(RN_UC_CAPS == 30 && RN_UC_BO_EXPORT == 31 && RN_UC_BO_IMPORT == 3
 _Static_assert(RN_UC_SMU_TELEMETRY == 37 && RN_UC_SMU_DPM_SET == 38, "SMU selectors");
 _Static_assert(RN_CAP_GPU_CLOCK == 1 && RN_CAP_PRT == 2 && RN_CAP_SHARE == 4 &&
                RN_CAP_SMU_TELEMETRY == 8 && RN_CAP_SMU_DPM_SET == 16 &&
-               RN_CAP_DISPLAY_ROLE == 32 && RN_CAP_DISPLAY_ROLE_ENFORCED == 64, "Capability bits");
+               RN_CAP_DISPLAY_ROLE == 32 && RN_CAP_DISPLAY_ROLE_ENFORCED == 64 &&
+               RN_CAP_SHARED_SURFACE == 128, "Capability bits");
+_Static_assert(RN_SHARED_SURFACE_GRANT_TAG == ((1ull << 62) | (1ull << 61)), "Hardened shared-surface grant tag");
+_Static_assert(RN_SHARED_SURF_FLAG_CONSUMER_ACTIVE == 1, "Shared-surface consumer-active flag");
 _Static_assert(RN_INFO_SCANOUT_THIRD_SLOT == 1, "INFO request flag");
 
 #define CHECK_LAYOUT(type, bytes, field, offset) \
@@ -56,6 +59,10 @@ CHECK_LAYOUT(rn_uc_syncobj_transfer, 32, src_point, 8);
 CHECK_LAYOUT(rn_uc_syncobj_fence_import, 24, fence, 8);
 CHECK_LAYOUT(rn_uc_shared_surface_req, 32, iosurface_seed, 28);
 CHECK_LAYOUT(rn_uc_shared_surface_resp, 16, generation, 8);
+CHECK_LAYOUT(rn_uc_shared_surface_req_v2, 48, backing_addr, 32);
+CHECK_LAYOUT(rn_uc_shared_surface_req_v2, 48, backing_bytes, 40);
+CHECK_LAYOUT(rn_uc_shared_surface_resp_v2, 32, import_token, 16);
+CHECK_LAYOUT(rn_uc_shared_surface_resp_v2, 32, flags, 24);
 CHECK_LAYOUT(rn_uc_dcn_acquire, 16, width, 4);
 CHECK_LAYOUT(rn_uc_dcn_lease, 16, surface, 8);
 CHECK_LAYOUT(rn_uc_smu_telemetry_req, 8, pad, 4);

@@ -117,6 +117,7 @@ struct rn_uc_info {
 #define RN_CAP_SMU_DPM_SET 16u  // RN_UC_SMU_DPM_SET adjusts GFXCLK soft min/max range (admin-only)
 #define RN_CAP_DISPLAY_ROLE 32u // caller holds kernel-verified display-scanout lease authority
 #define RN_CAP_DISPLAY_ROLE_ENFORCED 64u // kernel enforces RN_CAP_DISPLAY_ROLE on RN_UC_DCN_ACQUIRE/FINISH
+#define RN_CAP_SHARED_SURFACE 128u // RN_UC_SHARED_SURFACE v2 (backing-proof verified cross-process VRAM sharing)
 
 struct rn_uc_caps {
     uint32_t caps;            // bitmask of RN_CAP_*
@@ -533,6 +534,11 @@ struct rn_uc_dcn_lab_result {
 // lets RADV import the shared device-local VRAM BO through VK_EXT_external_memory_host -> RN_UC_BO_IMPORT_HOST
 // without modifying or rebuilding the Mesa RADV ICD.
 #define RN_SHARED_SURFACE_HOST_TAG (1ull << 62)
+// Hardened v2 per-connection grant token (bits 62 and 61 set, 4 KB aligned).
+// Issued by RN_UC_SHARED_SURFACE v2 only after verifying the caller task's live
+// IOSurface backing page mapping; RN_UC_BO_IMPORT_HOST accepts a grant token
+// strictly on the connection that earned it.
+#define RN_SHARED_SURFACE_GRANT_TAG ((1ull << 62) | (1ull << 61))
 static inline uint64_t rn_shared_surface_token(uint32_t iosurface_id, uint32_t plane) {
     return RN_SHARED_SURFACE_HOST_TAG | ((uint64_t)(plane & 0xffu) << 44) | ((uint64_t)iosurface_id << 12);
 }
@@ -543,6 +549,10 @@ enum {
     RN_SHARED_SURF_PUBLISH = 2u,
 };
 
+// rn_uc_shared_surface_resp_v2.flags
+#define RN_SHARED_SURF_FLAG_CONSUMER_ACTIVE 1u // a distinct verified connection has queried this published surface
+
+// Legacy lab-only request/response (32/16 bytes, gated on rednavi_surface_share_lab=1 + admin).
 struct rn_uc_shared_surface_req {
     uint32_t op;
     uint32_t iosurface_id;
@@ -558,6 +568,32 @@ struct rn_uc_shared_surface_resp {
     uint32_t status;
     uint32_t bo_bytes;
     uint64_t generation;
+};
+
+// Hardened v2 request/response on RN_UC_SHARED_SURFACE (48/32 bytes, dispatched by exact size).
+// Caller supplies the live userland IOSurface base address and page-rounded allocation size
+// in its own task so the kernel can resolve physical backing page frames to prove possession
+// across standard non-admin clients and WindowServer.
+struct rn_uc_shared_surface_req_v2 {
+    uint32_t op;
+    uint32_t iosurface_id;
+    uint32_t plane;
+    uint32_t format;
+    uint32_t width;
+    uint32_t height;
+    uint32_t bytes;
+    uint32_t iosurface_seed;
+    uint64_t backing_addr;
+    uint64_t backing_bytes;
+};
+
+struct rn_uc_shared_surface_resp_v2 {
+    uint32_t status;
+    uint32_t bo_bytes;
+    uint64_t generation;
+    uint64_t import_token;
+    uint32_t flags;
+    uint32_t pad;
 };
 
 // Read-only SMU 13.0.7 telemetry snapshot (RN_UC_SMU_TELEMETRY).

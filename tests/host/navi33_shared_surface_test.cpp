@@ -205,6 +205,208 @@ int main() {
         assert(budgetFreed == 1 && budget.evictions == 1 && budget.findSlot(800, 0) < 0);
     }
 
+    // -------------------------------------------------------------------------
+    // Hardened v2 backing-proof and per-connection grant security tests
+    // -------------------------------------------------------------------------
+    static_assert(s::kGrantTag == RN_SHARED_SURFACE_GRANT_TAG, "Grant tag must match UAPI");
+
+    auto makeProof = [](uint64_t backingBytes, uint64_t physBase) {
+        s::BackingProof p{};
+        uint64_t offsets[s::kMaxBackingSamples]{};
+        const uint32_t n = s::selectSampleOffsets(backingBytes, offsets);
+        p.backingBytes = backingBytes;
+        p.sampleCount = n;
+        for (uint32_t i = 0; i < n; i++) p.physPages[i] = physBase + offsets[i];
+        return p;
+    };
+
+    // Sample offset selection: strictly ascending, 4K aligned, in-bounds across all sizes.
+    {
+        uint64_t offsets[s::kMaxBackingSamples]{};
+        assert(s::selectSampleOffsets(0, offsets) == 0);
+        assert(s::selectSampleOffsets(123, offsets) == 0);
+        assert(s::selectSampleOffsets(s::kMaxBackingBytes + 4096ull, offsets) == 0);
+        const uint64_t pageCounts[] = {1, 2, 4, 8, 9, 10, 16, 100, 2025, 8192, 65536};
+        for (uint64_t pages : pageCounts) {
+            const uint64_t bytes = pages << 12;
+            const uint32_t n = s::selectSampleOffsets(bytes, offsets);
+            const uint32_t want = pages < s::kMaxBackingSamples
+                ? static_cast<uint32_t>(pages) : s::kMaxBackingSamples;
+            assert(n == want);
+            assert(offsets[0] == 0);
+            assert(offsets[n - 1] == ((pages - 1) << 12));
+            for (uint32_t i = 0; i < n; i++) {
+                assert((offsets[i] & 4095ull) == 0 && offsets[i] < bytes);
+                if (i > 0) assert(offsets[i] > offsets[i - 1]);
+            }
+        }
+    }
+
+    // BackingProof validation: reject empty, unaligned, wrong count, and vm_remap aliased pages.
+    {
+        s::BackingProof good = makeProof(65536ull, 0x100000000ull);
+        assert(good.valid());
+        s::BackingProof badZero = good;
+        badZero.physPages[3] = 0;
+        assert(!badZero.valid());
+        s::BackingProof badAlign = good;
+        badAlign.physPages[2] |= 0x100ull;
+        assert(!badAlign.valid());
+        s::BackingProof badAlias = good;
+        badAlias.physPages[4] = badAlias.physPages[0]; // vm_remap duplicate physical page spoof
+        assert(!badAlias.valid());
+        s::BackingProof badCount = good;
+        badCount.sampleCount = 4;
+        assert(!badCount.valid());
+    }
+
+    // Forged numeric ID, unauthorized attacker, non-admin authorized consumer,
+    // publish-before-GPU-done prevention, ID recycling, and owner close teardown.
+    {
+        constexpr uint32_t kChrome = 101u;
+        constexpr uint32_t kWindowServer = 202u;
+        constexpr uint32_t kAttacker = 303u;
+        s::Table vt{};
+        int vBo = 1000;
+        int vFreedCount = 0;
+        int vLastFreed = -1;
+        auto vAlloc = [&](uint32_t) -> int { return vBo++; };
+        auto vFree = [&](int bo) { vFreedCount++; vLastFreed = bo; };
+
+        const s::BackingProof proofChrome = makeProof(8294400ull, 0x200000000ull);
+        const s::BackingProof proofAttacker = makeProof(8294400ull, 0x300000000ull);
+        const s::BackingProof proofSmall = makeProof(4096ull, 0x400000000ull);
+        s::VerifiedResult vr{};
+
+        // Backing smaller than payload must be refused.
+        assert(!vt.reserveVerified(310, 0, 80, 1920, 1080, 8294400u, kChrome, proofSmall, vAlloc, vFree, &vr));
+        assert(vt.count == 0);
+
+        // Non-admin Chrome reserves (310, 0, proofChrome).
+        assert(vt.reserveVerified(310, 0, 80, 1920, 1080, 8294400u, kChrome, proofChrome, vAlloc, vFree, &vr));
+        assert(vr.boBytes == 8294400u && vr.generation == 0 && vr.boIdx == 1000 && vr.entrySerial == 1 && !vr.consumerObserved);
+        const uint64_t chromeSerial = vr.entrySerial;
+
+        // Before GPU publish, even authorized WindowServer (holding proofChrome) must miss and cannot import.
+        assert(!vt.queryVerified(310, 0, 80, 1920, 1080, 8294400u, 7u, kWindowServer, proofChrome, &vr));
+        assert(vt.lookupBoBySerial(chromeSerial, 310, 0, 8294400u, kWindowServer) < 0);
+        // Owner Chrome MAY import its own unpublished backing to copy GPU pixels into it.
+        assert(vt.lookupBoBySerial(chromeSerial, 310, 0, 8294400u, kChrome) == 1000);
+
+        // Attacker with guessed ID 310 + different backing CANNOT publish Chrome's slot.
+        assert(!vt.publishVerified(310, 0, 80, 1920, 1080, 8294400u, 7u, kAttacker, proofAttacker, &vr));
+        // Even an authorized consumer holding proofChrome CANNOT publish Chrome's slot.
+        assert(!vt.publishVerified(310, 0, 80, 1920, 1080, 8294400u, 7u, kWindowServer, proofChrome, &vr));
+
+        // Chrome publishes after GPU completion at seed 7.
+        assert(vt.publishVerified(310, 0, 80, 1920, 1080, 8294400u, 7u, kChrome, proofChrome, &vr));
+        assert(vr.generation == 1 && vr.entrySerial == chromeSerial && !vr.consumerObserved);
+
+        // Adversarial forged ID: Attacker knows ID 310, shape, and seed 7, but holds proofAttacker -> MUST MISS!
+        assert(!vt.queryVerified(310, 0, 80, 1920, 1080, 8294400u, 7u, kAttacker, proofAttacker, &vr));
+        // Legacy v1 path is strictly isolated from v2 verified entries.
+        assert(vt.findSlot(310, 0) < 0);
+        assert(!vt.query(310, 0, 80, 1920, 1080, 8294400u, 7u, &boBytes, &gen));
+        assert(vt.lookupBoForImport(310, 0, 8294400u, kAttacker) < 0);
+
+        // Authorized WindowServer (holding live IOSurface -> proofChrome) queries seed 7 -> HITS & marks consumerObserved!
+        assert(vt.queryVerified(310, 0, 80, 1920, 1080, 8294400u, 7u, kWindowServer, proofChrome, &vr));
+        assert(vr.generation == 1 && vr.boIdx == 1000 && vr.entrySerial == chromeSerial && vr.consumerObserved);
+        assert(vt.lookupBoBySerial(chromeSerial, 310, 0, 8294400u, kWindowServer) == 1000);
+
+        // Seed mismatch (CPU mutated surface to seed 8) -> automatic miss!
+        assert(!vt.queryVerified(310, 0, 80, 1920, 1080, 8294400u, 8u, kWindowServer, proofChrome, &vr));
+        // Format/dimension mismatch -> automatic miss!
+        assert(!vt.queryVerified(310, 0, 81, 1920, 1080, 8294400u, 7u, kWindowServer, proofChrome, &vr));
+        assert(!vt.queryVerified(310, 0, 80, 1920, 1079, 8294400u, 7u, kWindowServer, proofChrome, &vr));
+
+        // Publish-before-GPU-done prevention: when Chrome re-reserves Frame 2 on the
+        // SAME surface with identical shape, the slot is immediately unpublished while
+        // preserving BO reuse and consumerObserved so Frame 2 skips host writeback safely.
+        assert(vt.reserveVerified(310, 0, 80, 1920, 1080, 8294400u, kChrome, proofChrome, vAlloc, vFree, &vr));
+        assert(vr.boIdx == 1000 && vr.entrySerial == chromeSerial && vr.generation == 0 && vr.consumerObserved);
+        // While Frame 2 GPU work is in flight, WindowServer MUST MISS (no half-written VRAM reads!).
+        assert(!vt.queryVerified(310, 0, 80, 1920, 1080, 8294400u, 7u, kWindowServer, proofChrome, &vr));
+        assert(vt.lookupBoBySerial(chromeSerial, 310, 0, 8294400u, kWindowServer) < 0);
+        // Once Frame 2 GPU work retires and Chrome publishes seed 8, WindowServer hits generation 2.
+        assert(vt.publishVerified(310, 0, 80, 1920, 1080, 8294400u, 8u, kChrome, proofChrome, &vr));
+        assert(vr.generation == 2 && vr.consumerObserved);
+        assert(vt.queryVerified(310, 0, 80, 1920, 1080, 8294400u, 8u, kWindowServer, proofChrome, &vr));
+        assert(vr.generation == 2 && vr.boIdx == 1000);
+
+        // IOSurfaceID recycling & anti-squatting: another process gets recycled ID 310 with
+        // new backing proofAttacker; Chrome's live slot (310, 0, proofChrome) stays untouched,
+        // and each slot matches only its own backing proof.
+        assert(vt.reserveVerified(310, 0, 80, 1920, 1080, 8294400u, kAttacker, proofAttacker, vAlloc, vFree, &vr));
+        assert(vr.boIdx == 1001 && vr.entrySerial == 2 && vt.count == 2);
+        assert(vt.publishVerified(310, 0, 80, 1920, 1080, 8294400u, 8u, kAttacker, proofAttacker, &vr));
+        assert(vt.queryVerified(310, 0, 80, 1920, 1080, 8294400u, 8u, kWindowServer, proofChrome, &vr));
+        assert(vr.boIdx == 1000 && vr.entrySerial == chromeSerial);
+        assert(vt.queryVerified(310, 0, 80, 1920, 1080, 8294400u, 8u, kWindowServer, proofAttacker, &vr));
+        assert(vr.boIdx == 1001 && vr.entrySerial == 2);
+
+        // Consumer close resets consumerObserved without dropping producer's slot.
+        assert(vt.releaseOwner(kWindowServer, vFree) == 0);
+        assert(vt.count == 2);
+        assert(vt.reserveVerified(310, 0, 80, 1920, 1080, 8294400u, kChrome, proofChrome, vAlloc, vFree, &vr));
+        assert(!vr.consumerObserved);
+
+        // Producer close drops all of Chrome's slots and frees Chrome's BO without touching other owners.
+        assert(vt.releaseOwner(kChrome, vFree) == 1);
+        assert(vFreedCount == 1 && vLastFreed == 1000 && vt.count == 1);
+        assert(vt.findSlotVerified(310, 0, proofChrome) < 0);
+        assert(vt.findSlotVerified(310, 0, proofAttacker) >= 0);
+    }
+
+    // Per-owner quota isolation: one noisy client evicts its own oldest slots instead of another client's live surface.
+    {
+        s::Table quota{};
+        int qBo = 2000;
+        auto qAlloc = [&](uint32_t) -> int { return qBo++; };
+        auto qFree = [&](int) {};
+        const s::BackingProof victimProof = makeProof(16384ull, 0x500000000ull);
+        s::VerifiedResult vr{};
+        assert(quota.reserveVerified(700, 0, 80, 64, 64, 16384u, kOwnerA, victimProof, qAlloc, qFree, &vr));
+        assert(quota.publishVerified(700, 0, 80, 64, 64, 16384u, 1u, kOwnerA, victimProof, &vr));
+        for (uint32_t i = 0; i < s::kMaxSlotsPerOwner + 10u; i++) {
+            const s::BackingProof p = makeProof(16384ull, 0x600000000ull + static_cast<uint64_t>(i) * 0x10000ull);
+            assert(quota.reserveVerified(9000u + i, 0, 80, 64, 64, 16384u, kOwnerB, p, qAlloc, qFree, &vr));
+        }
+        assert(quota.count == 1u + s::kMaxSlotsPerOwner);
+        assert(quota.findSlotVerified(700, 0, victimProof) >= 0); // OwnerA survived OwnerB's flood
+    }
+
+    // Per-connection GrantTable security: stable reuse, serial-change invalidation, cross-client isolation, revocation.
+    {
+        s::GrantTable grantsA{};
+        s::GrantTable grantsE{};
+        uint64_t nonce = 0x1000u;
+        auto nextNonce = [&]() { return ++nonce; };
+
+        assert(!s::GrantTable::isGrantToken(rn_shared_surface_token(310u, 0u))); // legacy v1 token is NOT a v2 grant token
+        assert(!s::GrantTable::isGrantToken(0x100000000ull));                    // user VA is NOT a grant token
+
+        const uint64_t tok1 = grantsA.grant(1u, 310u, 0u, 16384u, 42, nextNonce);
+        assert(s::GrantTable::isGrantToken(tok1));
+        assert((tok1 & RN_SHARED_SURFACE_HOST_TAG) != 0 && (tok1 & 4095ull) == 0);
+        // Same (entrySerial, boIdx, boBytes) reuses the exact token for Vulkan handle caching.
+        assert(grantsA.grant(1u, 310u, 0u, 16384u, 42, nextNonce) == tok1);
+        const s::Grant *g = grantsA.lookup(tok1, 16384u);
+        assert(g && g->entrySerial == 1u && g->boIdx == 42);
+        // Wrong size rejected.
+        assert(grantsA.lookup(tok1, 32768u) == nullptr);
+        // Stolen token presented on Attacker's connection -> MUST BE REFUSED!
+        assert(grantsE.lookup(tok1, 16384u) == nullptr);
+        // Reallocation (new entrySerial 2) issues a distinct token and replaces the stale grant for (310, 0).
+        const uint64_t tok2 = grantsA.grant(2u, 310u, 0u, 16384u, 43, nextNonce);
+        assert(s::GrantTable::isGrantToken(tok2) && tok2 != tok1);
+        assert(grantsA.lookup(tok1, 16384u) == nullptr);
+        assert(grantsA.lookup(tok2, 16384u) != nullptr);
+        // Revocation (e.g. after BO quarantine/eviction) removes the grant immediately.
+        grantsA.revokeByToken(tok2);
+        assert(grantsA.lookup(tok2, 16384u) == nullptr);
+    }
+
     std::puts("Navi33 shared GPU IOSurface registry tests passed");
     return 0;
 }
