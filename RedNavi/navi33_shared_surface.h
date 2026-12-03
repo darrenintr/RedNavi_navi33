@@ -14,27 +14,29 @@
 //     live VM mapping to that IOSurface cannot match the proof, cannot query or
 //     import the VRAM BO, and cannot squat or overwrite another surface's slot.
 //   - Recycled IOSurface IDs with new backing pages never collide with stale entries.
-//   - Owner re-reserve immediately unpublishes the slot so consumers never sample
-//     in-flight or aborted GPU writes before RN_SHARED_SURF_PUBLISH.
+//   - Owner re-reserve of a published slot double-buffers into a separate staging BO
+//     while keeping the previous published BO, generation, and seed live so consumers
+//     never observe mid-frame misses or fall back to stale host RAM. Publish atomically
+//     swaps staging -> published and retains the prior published BO for zero-gap seed handoff.
 //   - Per-connection import grants bind an unpredictable page-aligned token
 //     (kGrantTag) strictly to the connection that proved possession and to the
 //     entry's monotonic entrySerial; evicted, resized, or quarantined BOs fail closed.
 //   - A consumer only imports the VRAM buffer when the current IOSurface seed still
-//     matches publishedSeed, guaranteeing automatic fallback when any CPU writer
-//     mutates the IOSurface afterwards.
+//     matches publishedSeed (or prevSeed during the atomic seed-bump handoff), guaranteeing
+//     automatic fallback when any CPU writer mutates the IOSurface afterwards.
 #include <stdint.h>
 
 namespace rn_navi33 { namespace shared_surface {
 
-constexpr uint32_t kCapacity = 128u;
-constexpr uint64_t kMaxTotalVramBytes = 512ull << 20;
+constexpr uint32_t kCapacity = 256u;
+constexpr uint64_t kMaxTotalVramBytes = 1024ull << 20;
 constexpr uint32_t kMaxSingleBytes = 128u << 20;
 constexpr uint32_t kMaxBackingBytes = 256u << 20;
 constexpr uint32_t kMaxBackingSamples = 8u;
-constexpr uint32_t kMaxSlotsPerOwner = 48u;
-constexpr uint64_t kMaxVramBytesPerOwner = 256ull << 20;
+constexpr uint32_t kMaxSlotsPerOwner = 96u;
+constexpr uint64_t kMaxVramBytesPerOwner = 512ull << 20;
 
-constexpr uint32_t kGrantCapacity = 64u;
+constexpr uint32_t kGrantCapacity = 256u;
 constexpr uint64_t kGrantTag = (1ull << 62) | (1ull << 61);
 constexpr uint64_t kGrantNonceMask = ((1ull << 49) - 1ull) << 12;
 
@@ -109,6 +111,8 @@ struct Entry {
     bool published = false;
     bool verified = false;
     bool consumerObserved = false;
+    bool stagingInFlight = false;
+    bool prevValid = false;
     uint32_t iosurfaceId = 0;
     uint32_t plane = 0;
     uint32_t format = 0;
@@ -117,11 +121,14 @@ struct Entry {
     uint32_t payloadBytes = 0;
     uint32_t boBytes = 0;
     uint32_t publishedSeed = 0;
+    uint32_t prevSeed = 0;
     uint32_t ownerTag = 0;
     uint32_t lastConsumerTag = 0;
     int boIdx = -1;
+    int stagingBoIdx = -1;
     uint64_t entrySerial = 0;
     uint64_t generation = 0;
+    uint64_t prevGeneration = 0;
     uint64_t lastUse = 0;
     BackingProof proof{};
 };
@@ -152,12 +159,17 @@ public:
     }
 
     // Issue or reuse a per-connection import token bound to (entrySerial, boIdx, boBytes).
+    // Up to 2 grants per active entrySerial are retained simultaneously so double-buffered
+    // ping-ponging between primary and staging BOs stays cached without token churn; grants
+    // belonging to a superseded entrySerial for the same (iosurfaceId, plane) are revoked.
     template <typename NextNonceFn>
     uint64_t grant(uint64_t entrySerial, uint32_t iosurfaceId, uint32_t plane,
                    uint32_t boBytes, int boIdx, NextNonceFn &&nextNonce) {
         if (!entrySerial || !iosurfaceId || !boBytes || (boBytes & 4095u) || boIdx < 0) return 0;
         int freeSlot = -1;
-        int sameSurfaceSlot = -1;
+        int staleSurfaceSlot = -1;
+        int sameSerialCount = 0;
+        int oldestSameSerial = -1;
         int oldest = 0;
         for (uint32_t i = 0; i < kGrantCapacity; i++) {
             Grant &g = entries[i];
@@ -166,13 +178,29 @@ public:
                 g.lastUse = ++clock;
                 return g.token;
             }
+            if (g.active && g.iosurfaceId == iosurfaceId && g.plane == plane) {
+                if (g.entrySerial != entrySerial) {
+                    if (staleSurfaceSlot < 0) {
+                        staleSurfaceSlot = static_cast<int>(i);
+                    } else {
+                        g = Grant{};
+                        if (freeSlot < 0) freeSlot = static_cast<int>(i);
+                    }
+                    continue;
+                }
+                sameSerialCount++;
+                if (oldestSameSerial < 0 || g.lastUse < entries[oldestSameSerial].lastUse)
+                    oldestSameSerial = static_cast<int>(i);
+            }
             if (!g.active && freeSlot < 0) freeSlot = static_cast<int>(i);
-            if (g.active && sameSurfaceSlot < 0 && g.iosurfaceId == iosurfaceId && g.plane == plane)
-                sameSurfaceSlot = static_cast<int>(i);
             if (g.active && (!entries[oldest].active || g.lastUse < entries[oldest].lastUse))
                 oldest = static_cast<int>(i);
         }
-        const int slot = sameSurfaceSlot >= 0 ? sameSurfaceSlot : (freeSlot >= 0 ? freeSlot : oldest);
+        int slot = -1;
+        if (staleSurfaceSlot >= 0) slot = staleSurfaceSlot;
+        else if (sameSerialCount >= 2 && oldestSameSerial >= 0) slot = oldestSameSerial;
+        else if (freeSlot >= 0) slot = freeSlot;
+        else slot = oldest;
         uint64_t tok = 0;
         for (uint32_t tries = 0; tries < 8u; tries++) {
             const uint64_t cand = makeGrantToken(nextNonce());
@@ -265,11 +293,34 @@ public:
         return -1;
     }
 
+    static uint64_t entryVramBytes(const Entry &e) {
+        if (!e.active) return 0ull;
+        uint64_t bytes = 0ull;
+        if (e.boIdx >= 0) bytes += e.boBytes;
+        if (e.stagingBoIdx >= 0) bytes += e.boBytes;
+        return bytes;
+    }
+
+    static uint32_t evictionTier(const Entry &e) {
+        // Evict unpublished slots first, then published slots with no confirmed consumer;
+        // protect published slots with an active consumer whose host RAM writeback was skipped.
+        if (!e.published) return 0u;
+        if (!e.consumerObserved) return 1u;
+        return 2u;
+    }
+
+    static bool isBetterVictim(const Entry &cand, const Entry &best) {
+        const uint32_t tc = evictionTier(cand);
+        const uint32_t tb = evictionTier(best);
+        if (tc != tb) return tc < tb;
+        return cand.lastUse < best.lastUse;
+    }
+
     int pickVictim(int skipSlot) const {
         int best = -1;
         for (uint32_t i = 0; i < kCapacity; i++) {
             if (static_cast<int>(i) == skipSlot || !entries[i].active) continue;
-            if (best < 0 || entries[i].lastUse < entries[best].lastUse)
+            if (best < 0 || isBetterVictim(entries[i], entries[best]))
                 best = static_cast<int>(i);
         }
         return best;
@@ -281,18 +332,22 @@ public:
         for (uint32_t i = 0; i < kCapacity; i++) {
             if (static_cast<int>(i) == skipSlot || !entries[i].active || entries[i].ownerTag != ownerTag)
                 continue;
-            if (best < 0 || entries[i].lastUse < entries[best].lastUse)
+            if (best < 0 || isBetterVictim(entries[i], entries[best]))
                 best = static_cast<int>(i);
         }
         return best;
     }
 
-    int dropSlot(int slot) {
+    int dropSlot(int slot, int *outStagingBo = nullptr) {
+        if (outStagingBo) *outStagingBo = -1;
         if (slot < 0 || slot >= static_cast<int>(kCapacity) || !entries[slot].active) return -1;
         const int oldBo = entries[slot].boIdx;
-        vramBytes -= entries[slot].boBytes;
+        const int oldStaging = entries[slot].stagingBoIdx;
+        const uint64_t slotBytes = entryVramBytes(entries[slot]);
+        vramBytes = (vramBytes >= slotBytes) ? (vramBytes - slotBytes) : 0ull;
         count--;
         entries[slot] = Entry{};
+        if (outStagingBo) *outStagingBo = oldStaging;
         return oldBo;
     }
 
@@ -303,8 +358,10 @@ public:
         for (uint32_t i = 0; i < kCapacity; i++) {
             if (!entries[i].active) continue;
             if (entries[i].ownerTag == ownerTag) {
-                const int oldBo = dropSlot(static_cast<int>(i));
+                int oldStaging = -1;
+                const int oldBo = dropSlot(static_cast<int>(i), &oldStaging);
                 if (oldBo >= 0) freeBo(oldBo);
+                if (oldStaging >= 0) freeBo(oldStaging);
                 dropped++;
             } else if (entries[i].lastConsumerTag == ownerTag) {
                 entries[i].lastConsumerTag = 0u;
@@ -314,8 +371,9 @@ public:
         return dropped;
     }
 
-    // Hardened v2 reserve: binds slot to (iosurfaceId, plane, proof) and immediately
-    // unpublishes any previous generation so consumers cannot read in-flight producer writes.
+    // Hardened v2 reserve: binds slot to (iosurfaceId, plane, proof). When re-reserving
+    // an already-published slot with matching shape, lazily allocates a staging BO and
+    // leaves the published BO/seed/generation intact so consumers never miss mid-frame.
     template <typename AllocFn, typename FreeFn>
     bool reserveVerified(uint32_t iosurfaceId, uint32_t plane, uint32_t format, uint32_t width, uint32_t height,
                          uint32_t payloadBytes, uint32_t ownerTag, const BackingProof &proof,
@@ -331,12 +389,96 @@ public:
         if (slot >= 0) {
             Entry &e = entries[slot];
             if (e.ownerTag != ownerTag) return false;
-            // Re-reserving means the producer is about to overwrite the VRAM BO.
-            // Unpublish immediately so no consumer can sample uncommitted writes.
-            e.published = false;
-            e.generation = 0;
             if (e.boBytes == needBytes && e.boIdx >= 0) {
-                if (e.width != width || e.height != height || e.format != format || e.payloadBytes != payloadBytes) {
+                const bool sameShape = (e.width == width && e.height == height &&
+                                        e.format == format && e.payloadBytes == payloadBytes);
+                if (sameShape && e.published) {
+                    // Double-buffered re-reserve: keep e.boIdx published and live for consumers
+                    // while routing the producer's next frame into e.stagingBoIdx.
+                    e.prevValid = false;
+                    if (e.stagingBoIdx < 0) {
+                        uint64_t ownerVram = 0ull;
+                        for (uint32_t i = 0; i < kCapacity; i++) {
+                            if (entries[i].active && entries[i].ownerTag == ownerTag)
+                                ownerVram += entryVramBytes(entries[i]);
+                        }
+                        bool quotaOk = true;
+                        while (ownerVram + needBytes > kMaxVramBytesPerOwner) {
+                            const int victim = pickVictimForOwner(ownerTag, slot);
+                            if (victim < 0) { quotaOk = false; break; }
+                            ownerVram -= entryVramBytes(entries[victim]);
+                            int oldStaging = -1;
+                            const int oldBo = dropSlot(victim, &oldStaging);
+                            evictions++;
+                            if (oldBo >= 0) freeBo(oldBo);
+                            if (oldStaging >= 0) freeBo(oldStaging);
+                        }
+                        while (quotaOk && vramBytes + needBytes > kMaxTotalVramBytes) {
+                            const int victim = pickVictim(slot);
+                            if (victim < 0) { quotaOk = false; break; }
+                            int oldStaging = -1;
+                            const int oldBo = dropSlot(victim, &oldStaging);
+                            evictions++;
+                            if (oldBo >= 0) freeBo(oldBo);
+                            if (oldStaging >= 0) freeBo(oldStaging);
+                        }
+                        int stagingBo = quotaOk ? allocBo(needBytes) : -1;
+                        while (quotaOk && stagingBo < 0 && count > 1u) {
+                            int victim = pickVictimForOwner(ownerTag, slot);
+                            if (victim < 0) victim = pickVictim(slot);
+                            if (victim < 0) break;
+                            int oldStaging = -1;
+                            const int oldBo = dropSlot(victim, &oldStaging);
+                            evictions++;
+                            if (oldBo >= 0) freeBo(oldBo);
+                            if (oldStaging >= 0) freeBo(oldStaging);
+                            stagingBo = allocBo(needBytes);
+                        }
+                        if (stagingBo >= 0) {
+                            e.stagingBoIdx = stagingBo;
+                            vramBytes += needBytes;
+                        }
+                    }
+                    if (e.stagingBoIdx >= 0) {
+                        e.stagingInFlight = true;
+                        e.lastUse = ++clock;
+                        if (out) {
+                            out->boBytes = e.boBytes;
+                            out->generation = 0;
+                            out->entrySerial = e.entrySerial;
+                            out->boIdx = e.stagingBoIdx;
+                            out->consumerObserved = e.consumerObserved;
+                        }
+                        return true;
+                    }
+                    // Extreme VRAM exhaustion fallback: unpublish before reusing primary BO so
+                    // consumers never read half-written pixels.
+                    e.published = false;
+                    e.generation = 0;
+                    e.stagingInFlight = false;
+                    e.prevValid = false;
+                    e.lastUse = ++clock;
+                    if (out) {
+                        out->boBytes = e.boBytes;
+                        out->generation = 0;
+                        out->entrySerial = e.entrySerial;
+                        out->boIdx = e.boIdx;
+                        out->consumerObserved = e.consumerObserved;
+                    }
+                    return true;
+                }
+                // Either unpublished or geometry/format changed: unpublish and reuse primary BO.
+                e.published = false;
+                e.generation = 0;
+                e.stagingInFlight = false;
+                e.prevValid = false;
+                if (!sameShape) {
+                    if (e.stagingBoIdx >= 0) {
+                        const int oldStaging = e.stagingBoIdx;
+                        e.stagingBoIdx = -1;
+                        vramBytes = (vramBytes >= e.boBytes) ? (vramBytes - e.boBytes) : 0ull;
+                        freeBo(oldStaging);
+                    }
                     e.width = width;
                     e.height = height;
                     e.format = format;
@@ -354,8 +496,10 @@ public:
                 }
                 return true;
             }
-            const int oldBo = dropSlot(slot);
+            int oldStaging = -1;
+            const int oldBo = dropSlot(slot, &oldStaging);
             if (oldBo >= 0) freeBo(oldBo);
+            if (oldStaging >= 0) freeBo(oldStaging);
         }
 
         if (nextEntrySerial == UINT64_MAX) return false;
@@ -366,25 +510,29 @@ public:
         for (uint32_t i = 0; i < kCapacity; i++) {
             if (entries[i].active && entries[i].ownerTag == ownerTag) {
                 ownerSlots++;
-                ownerVram += entries[i].boBytes;
+                ownerVram += entryVramBytes(entries[i]);
             }
         }
         while (ownerSlots >= kMaxSlotsPerOwner || ownerVram + needBytes > kMaxVramBytesPerOwner) {
             const int victim = pickVictimForOwner(ownerTag);
             if (victim < 0) return false;
-            ownerVram -= entries[victim].boBytes;
+            ownerVram -= entryVramBytes(entries[victim]);
             ownerSlots--;
-            const int oldBo = dropSlot(victim);
+            int oldStaging = -1;
+            const int oldBo = dropSlot(victim, &oldStaging);
             evictions++;
             if (oldBo >= 0) freeBo(oldBo);
+            if (oldStaging >= 0) freeBo(oldStaging);
         }
 
         while (count >= kCapacity || vramBytes + needBytes > kMaxTotalVramBytes) {
             const int victim = pickVictim(-1);
             if (victim < 0) return false;
-            const int oldBo = dropSlot(victim);
+            int oldStaging = -1;
+            const int oldBo = dropSlot(victim, &oldStaging);
             evictions++;
             if (oldBo >= 0) freeBo(oldBo);
+            if (oldStaging >= 0) freeBo(oldStaging);
         }
 
         int freeSlot = -1;
@@ -398,9 +546,11 @@ public:
             int victim = pickVictimForOwner(ownerTag);
             if (victim < 0) victim = pickVictim(-1);
             if (victim < 0) break;
-            const int oldBo = dropSlot(victim);
+            int oldStaging = -1;
+            const int oldBo = dropSlot(victim, &oldStaging);
             evictions++;
             if (oldBo >= 0) freeBo(oldBo);
+            if (oldStaging >= 0) freeBo(oldStaging);
             boIdx = allocBo(needBytes);
         }
         if (boIdx < 0) return false;
@@ -411,6 +561,8 @@ public:
         e.published = false;
         e.verified = true;
         e.consumerObserved = false;
+        e.stagingInFlight = false;
+        e.prevValid = false;
         e.iosurfaceId = iosurfaceId;
         e.plane = plane;
         e.format = format;
@@ -419,11 +571,14 @@ public:
         e.payloadBytes = payloadBytes;
         e.boBytes = needBytes;
         e.publishedSeed = 0;
+        e.prevSeed = 0;
         e.ownerTag = ownerTag;
         e.lastConsumerTag = 0;
         e.boIdx = boIdx;
+        e.stagingBoIdx = -1;
         e.entrySerial = ++nextEntrySerial;
         e.generation = 0;
+        e.prevGeneration = 0;
         e.lastUse = ++clock;
         e.proof = proof;
         vramBytes += needBytes;
@@ -450,7 +605,25 @@ public:
             return false;
         if (nextGeneration == UINT64_MAX) {
             e.published = false;
+            e.prevValid = false;
             return false;
+        }
+        if (e.stagingInFlight && e.stagingBoIdx >= 0) {
+            // Atomically promote completed staging BO to live published BO while retaining
+            // the prior published BO/seed in stagingBoIdx for zero-gap seed handoff.
+            if (e.published && e.boIdx >= 0 && e.generation != 0 && e.publishedSeed != seed) {
+                e.prevSeed = e.publishedSeed;
+                e.prevGeneration = e.generation;
+                e.prevValid = true;
+            } else {
+                e.prevValid = false;
+            }
+            const int prevBo = e.boIdx;
+            e.boIdx = e.stagingBoIdx;
+            e.stagingBoIdx = prevBo;
+            e.stagingInFlight = false;
+        } else if (e.prevValid && e.prevSeed == seed) {
+            e.prevValid = false;
         }
         e.publishedSeed = seed;
         e.published = true;
@@ -475,7 +648,19 @@ public:
         if (slot < 0) { misses++; return false; }
         Entry &e = entries[slot];
         if (!e.published || e.boIdx < 0 || e.width != width || e.height != height ||
-            e.format != format || e.payloadBytes != payloadBytes || e.publishedSeed != currentSeed) {
+            e.format != format || e.payloadBytes != payloadBytes) {
+            misses++;
+            return false;
+        }
+        int hitBoIdx = -1;
+        uint64_t hitGen = 0;
+        if (e.publishedSeed == currentSeed) {
+            hitBoIdx = e.boIdx;
+            hitGen = e.generation;
+        } else if (e.prevValid && !e.stagingInFlight && e.stagingBoIdx >= 0 && e.prevSeed == currentSeed) {
+            hitBoIdx = e.stagingBoIdx;
+            hitGen = e.prevGeneration;
+        } else {
             misses++;
             return false;
         }
@@ -487,9 +672,9 @@ public:
         hits++;
         if (out) {
             out->boBytes = e.boBytes;
-            out->generation = e.generation;
+            out->generation = hitGen;
             out->entrySerial = e.entrySerial;
-            out->boIdx = e.boIdx;
+            out->boIdx = hitBoIdx;
             out->consumerObserved = e.consumerObserved;
         }
         return true;
@@ -497,18 +682,37 @@ public:
 
     // Look up a verified v2 entry by its monotonic entrySerial for grant-backed import.
     int lookupBoBySerial(uint64_t entrySerial, uint32_t iosurfaceId, uint32_t plane,
-                         uint64_t requestedBytes, uint32_t callerOwnerTag) {
+                         uint64_t requestedBytes, uint32_t callerOwnerTag, int expectedBoIdx = -1) {
         if (!entrySerial || !iosurfaceId || !callerOwnerTag) return -1;
         for (uint32_t i = 0; i < kCapacity; i++) {
             Entry &e = entries[i];
             if (!e.active || !e.verified || e.entrySerial != entrySerial ||
                 e.iosurfaceId != iosurfaceId || e.plane != plane)
                 continue;
-            if (e.boIdx < 0 || e.boBytes != requestedBytes) return -1;
-            if (!e.published && e.ownerTag != callerOwnerTag) return -1;
+            if (e.boBytes != requestedBytes) return -1;
+            int targetBo = -1;
+            if (callerOwnerTag == e.ownerTag) {
+                if (expectedBoIdx >= 0) {
+                    if (expectedBoIdx == e.boIdx && e.boIdx >= 0) targetBo = e.boIdx;
+                    else if (expectedBoIdx == e.stagingBoIdx && e.stagingBoIdx >= 0) targetBo = e.stagingBoIdx;
+                } else {
+                    targetBo = (e.stagingInFlight && e.stagingBoIdx >= 0) ? e.stagingBoIdx : e.boIdx;
+                }
+            } else {
+                if (!e.published) return -1;
+                if (expectedBoIdx >= 0) {
+                    if (expectedBoIdx == e.boIdx && e.boIdx >= 0) targetBo = e.boIdx;
+                    else if (e.prevValid && !e.stagingInFlight &&
+                             expectedBoIdx == e.stagingBoIdx && e.stagingBoIdx >= 0)
+                        targetBo = e.stagingBoIdx;
+                } else {
+                    targetBo = e.boIdx;
+                }
+            }
+            if (targetBo < 0) return -1;
             e.lastUse = ++clock;
             imports++;
-            return e.boIdx;
+            return targetBo;
         }
         return -1;
     }
@@ -541,16 +745,20 @@ public:
                 if (outGeneration) *outGeneration = e.generation;
                 return true;
             }
-            const int oldBo = dropSlot(slot);
+            int oldStaging = -1;
+            const int oldBo = dropSlot(slot, &oldStaging);
             if (oldBo >= 0) freeBo(oldBo);
+            if (oldStaging >= 0) freeBo(oldStaging);
         }
 
         while (count >= kCapacity || vramBytes + needBytes > kMaxTotalVramBytes) {
             const int victim = pickVictim(-1);
             if (victim < 0) return false;
-            const int oldBo = dropSlot(victim);
+            int oldStaging = -1;
+            const int oldBo = dropSlot(victim, &oldStaging);
             evictions++;
             if (oldBo >= 0) freeBo(oldBo);
+            if (oldStaging >= 0) freeBo(oldStaging);
         }
 
         int freeSlot = -1;
@@ -563,9 +771,11 @@ public:
         while (boIdx < 0 && count > 0) {
             const int victim = pickVictim(-1);
             if (victim < 0) break;
-            const int oldBo = dropSlot(victim);
+            int oldStaging = -1;
+            const int oldBo = dropSlot(victim, &oldStaging);
             evictions++;
             if (oldBo >= 0) freeBo(oldBo);
+            if (oldStaging >= 0) freeBo(oldStaging);
             boIdx = allocBo(needBytes);
         }
         if (boIdx < 0) return false;

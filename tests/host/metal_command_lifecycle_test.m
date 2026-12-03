@@ -1646,12 +1646,16 @@ static void test_desktop_ui_spi_fixes(void) {
     assert(extLib.functionNames.count == 2);
     assert(extLib.externFunctionNames.count == 1 && [extLib.externFunctionNames[0] isEqualToString:@"_ext0"]);
 
-    // 5. RedNaviMTLCommandQueue priority SPI methods return NO directly; globalTraceObjectID is unique/non-zero.
+    // 5. RedNaviMTLCommandQueue priority SPI methods return NO directly; getters answer normal priority;
+    //    globalTraceObjectID is unique/non-zero.
     RedNaviMTLCommandQueue *q = [[RedNaviMTLCommandQueue alloc] initWithDevice:nil];
     assert(![q setGPUPriority:1]);
     assert(![q setGPUPriority:1 offset:0]);
     assert(![q setBackgroundGPUPriority:1]);
     assert(![q setBackgroundGPUPriority:1 offset:0]);
+    assert(![q _setGPUPriority:1 backgroundPriority:1]);
+    assert([q getGPUPriority] == 2);
+    assert([q getBackgroundGPUPriority] == 2);
     assert(q.globalTraceObjectID != 0);
     RedNaviMTLCommandBuffer *cb = (RedNaviMTLCommandBuffer *)[q commandBuffer];
     assert(cb && cb.globalTraceObjectID != 0 && cb.globalTraceObjectID != q.globalTraceObjectID);
@@ -1680,13 +1684,38 @@ static void test_desktop_ui_spi_fixes(void) {
         "newLibraryWithStitchedDescriptor:completionHandler:",
         "newLibraryWithStitchedDescriptorSPI:error:",
         "newLibraryWithStitchedDescriptor:destinationBinaryArchive:error:",
+        "newLibraryWithDescriptor:destinationBinaryArchive:error:",
         "newLibraryWithDAG:functions:error:",
         "newLibraryWithCIFilters:imageFilterFunctionInfo:error:",
         "newLibraryWithImageFilterFunctionsSPI:imageFilterFunctionInfo:error:",
+        "newBinaryArchiveWithDescriptor:error:",
+        "newBinaryArchiveWithDescriptor:options:error:",
+        "newBinaryLibraryWithOptions:url:error:",
+        "lookupRecompiledBinaryArchive:",
+        "recordBinaryArchiveUsage:",
+        "supportsBinaryArchives",
+        "supportsBinaryLibraries",
     };
     for (size_t i = 0; i < sizeof(stitchSels) / sizeof(stitchSels[0]); i++) {
         assert(class_getInstanceMethod(stitchDevCls, sel_registerName(stitchSels[i])) != NULL);
     }
+    // 8. Binary archive refusal returns MTLBinaryArchiveErrorInvalidFile without aborting inside MTLLoader.
+    rn_caps_provenance baProv = RN_CAPS_PROBE;
+    assert(rn_caps_answer("supportsBinaryArchives", &baProv) == 0 && baProv == RN_CAPS_REFUSAL);
+    assert(rn_caps_answer("supportsBinaryLibraries", &baProv) == 0 && baProv == RN_CAPS_REFUSAL);
+    NSError *baErr = rn_binary_archive_unsupported_error();
+    assert(baErr != nil && [baErr.domain isEqualToString:MTLBinaryArchiveDomain] &&
+           baErr.code == MTLBinaryArchiveErrorInvalidFile);
+    id probeDev = [stitchDevCls new];
+    NSError *callErr = nil;
+    id ba = ((id (*)(id, SEL, id, NSError **))objc_msgSend)(
+        probeDev, sel_registerName("newBinaryArchiveWithDescriptor:error:"), [MTLBinaryArchiveDescriptor new], &callErr);
+    assert(ba == nil);
+    id bao = ((id (*)(id, SEL, id, NSUInteger, NSError **))objc_msgSend)(
+        probeDev, sel_registerName("newBinaryArchiveWithDescriptor:options:error:"), [MTLBinaryArchiveDescriptor new], 0, &callErr);
+    assert(bao == nil);
+    assert(!((BOOL (*)(id, SEL))objc_msgSend)(probeDev, sel_registerName("supportsBinaryArchives")));
+    assert(!((BOOL (*)(id, SEL))objc_msgSend)(probeDev, sel_registerName("supportsBinaryLibraries")));
     // Even after rn_compute_install attaches rn_add_default_resolver to RedNaviMTLTexture,
     // respondsToSelector:@selector(length) must still answer NO.
     assert(![rootTex respondsToSelector:@selector(length)]);

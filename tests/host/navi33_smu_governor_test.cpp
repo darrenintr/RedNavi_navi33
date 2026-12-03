@@ -10,7 +10,7 @@ using namespace rn_navi33::smu_governor;
 Sample makeSample(uint32_t busyPct, uint32_t submits = 1u, uint32_t eops = 1u,
                   uint64_t dwords = 1000u, uint32_t hotspotTempC = 0u) {
     Sample s{};
-    s.dtNs = 250000000ull; // 250 ms
+    s.dtNs = static_cast<uint64_t>(kTickMs) * 1000000ull; // 50 ms
     s.busyNs = (s.dtNs * busyPct) / 100ull;
     s.submits = submits;
     s.eops = eops;
@@ -227,14 +227,16 @@ void testThermalProtection() {
         assert(!dBlocked.shouldApply && s.currentTier == 3u);
     }
 
-    // Hotspot >= 85 C at tier 5 (2900 MHz) steps down after kThermalHoldTicks (2) even at 95% busy.
+    // Hotspot >= 85 C at tier 5 (2900 MHz) steps down after kThermalHoldTicks even at 95% busy.
     s.currentTier = 5u;
     s.appliedMaxMhz = 2900u;
-    Decision dWarn1 = step(s, makeSample(95u, 1u, 1u, 1000u, 86u));
-    assert(!dWarn1.shouldApply && s.currentTier == 5u);
-    Decision dWarn2 = step(s, makeSample(95u, 1u, 1u, 1000u, 86u));
-    assert(dWarn2.shouldApply && dWarn2.newTier == 4u && dWarn2.targetMaxMhz == 2100u);
-    recordApplyResult(s, true, dWarn2.targetMaxMhz, false);
+    for (uint32_t i = 0u; i + 1u < kThermalHoldTicks; ++i) {
+        Decision dWarn = step(s, makeSample(95u, 1u, 1u, 1000u, 86u));
+        assert(!dWarn.shouldApply && s.currentTier == 5u);
+    }
+    Decision dWarnStep = step(s, makeSample(95u, 1u, 1u, 1000u, 86u));
+    assert(dWarnStep.shouldApply && dWarnStep.newTier == 4u && dWarnStep.targetMaxMhz == 2100u);
+    recordApplyResult(s, true, dWarnStep.targetMaxMhz, false);
 
     // Emergency hotspot >= 92 C steps down immediately in 1 tick (2100 -> 1500).
     Decision dEmerg = step(s, makeSample(95u, 1u, 1u, 1000u, 96u));
@@ -273,6 +275,41 @@ void testNonIrqFallbackAndLiveConfigure() {
     assert(s.softMinSynced && s.appliedMaxMhz == 1500u);
 }
 
+void testInteractiveDesktopWakeupAndHold() {
+    State s{};
+    Config cfg{};
+    cfg.startEnabled = true;
+    init(s, cfg);
+    recordApplyResult(s, true, 600u, true);
+
+    // 1. From idle floor (300 MHz), a 36% busy tick immediately wakes to 1000 MHz in 1 tick (50 ms).
+    s.currentTier = 0u;
+    s.appliedMaxMhz = 300u;
+    Decision dWake = step(s, makeSample(36u, 1u, 1u));
+    assert(dWake.shouldApply && dWake.newTier == 2u && dWake.targetMaxMhz == 1000u);
+    recordApplyResult(s, true, dWake.targetMaxMhz, false);
+
+    // 2. From 600 MHz, a continuous 100 Hz burst (5 submits/50ms, 20% busy) boosts to 1000 MHz
+    //    immediately and holds 1000 MHz steadily without oscillating back to 600 MHz.
+    s.currentTier = 1u;
+    s.appliedMaxMhz = 600u;
+    Decision dBurst = step(s, makeSample(20u, 5u, 5u));
+    assert(dBurst.shouldApply && dBurst.newTier == 2u && dBurst.targetMaxMhz == 1000u);
+    recordApplyResult(s, true, dBurst.targetMaxMhz, false);
+    for (uint32_t i = 0u; i < kDownHoldTicks + 10u; ++i) {
+        Decision dHold = step(s, makeSample(20u, 5u, 5u));
+        assert(!dHold.shouldApply && s.currentTier == 2u && dHold.targetMaxMhz == 1000u);
+    }
+
+    // 3. Once the burst stops (idle), cools smoothly back to 600 MHz after kIdleFastDownTicks.
+    for (uint32_t i = 0u; i + 1u < kIdleFastDownTicks; ++i) {
+        Decision dIdle = step(s, makeSample(0u, 0u, 0u, 0u));
+        assert(!dIdle.shouldApply && s.currentTier == 2u);
+    }
+    Decision dDown = step(s, makeSample(0u, 0u, 0u, 0u));
+    assert(dDown.shouldApply && dDown.newTier == 1u && dDown.targetMaxMhz == 600u);
+}
+
 } // namespace
 
 int main() {
@@ -282,5 +319,6 @@ int main() {
     testAntiOscillationHold();
     testThermalProtection();
     testNonIrqFallbackAndLiveConfigure();
+    testInteractiveDesktopWakeupAndHold();
     return 0;
 }

@@ -197,11 +197,12 @@ int main() {
         int budgetFreed = 0;
         auto budgetAlloc = [&](uint32_t) -> int { return budgetBo++; };
         auto budgetFree = [&](int) { budgetFreed++; };
-        for (uint32_t i = 0; i < 4; i++)
+        const uint32_t maxFit = static_cast<uint32_t>(s::kMaxTotalVramBytes / s::kMaxSingleBytes);
+        for (uint32_t i = 0; i < maxFit; i++)
             assert(budget.reserve(800 + i, 0, 80, 64, 64, s::kMaxSingleBytes, kOwnerA, budgetAlloc, budgetFree, &boBytes, &gen));
-        assert(budget.count == 4 && budget.vramBytes == s::kMaxTotalVramBytes);
-        assert(budget.reserve(805, 0, 80, 64, 64, s::kMaxSingleBytes, kOwnerA, budgetAlloc, budgetFree, &boBytes, &gen));
-        assert(budget.count == 4 && budget.vramBytes == s::kMaxTotalVramBytes);
+        assert(budget.count == maxFit && budget.vramBytes == s::kMaxTotalVramBytes);
+        assert(budget.reserve(800 + maxFit, 0, 80, 64, 64, s::kMaxSingleBytes, kOwnerA, budgetAlloc, budgetFree, &boBytes, &gen));
+        assert(budget.count == maxFit && budget.vramBytes == s::kMaxTotalVramBytes);
         assert(budgetFreed == 1 && budget.evictions == 1 && budget.findSlot(800, 0) < 0);
     }
 
@@ -320,30 +321,55 @@ int main() {
         assert(!vt.queryVerified(310, 0, 81, 1920, 1080, 8294400u, 7u, kWindowServer, proofChrome, &vr));
         assert(!vt.queryVerified(310, 0, 80, 1920, 1079, 8294400u, 7u, kWindowServer, proofChrome, &vr));
 
-        // Publish-before-GPU-done prevention: when Chrome re-reserves Frame 2 on the
-        // SAME surface with identical shape, the slot is immediately unpublished while
-        // preserving BO reuse and consumerObserved so Frame 2 skips host writeback safely.
+        // Double-buffered mid-frame isolation: when Chrome re-reserves Frame 2 on the
+        // SAME surface with identical shape, the slot lazily allocates staging BO 1001
+        // while keeping published Frame 1 (BO 1000, seed 7, gen 1) live for consumers.
         assert(vt.reserveVerified(310, 0, 80, 1920, 1080, 8294400u, kChrome, proofChrome, vAlloc, vFree, &vr));
-        assert(vr.boIdx == 1000 && vr.entrySerial == chromeSerial && vr.generation == 0 && vr.consumerObserved);
-        // While Frame 2 GPU work is in flight, WindowServer MUST MISS (no half-written VRAM reads!).
-        assert(!vt.queryVerified(310, 0, 80, 1920, 1080, 8294400u, 7u, kWindowServer, proofChrome, &vr));
-        assert(vt.lookupBoBySerial(chromeSerial, 310, 0, 8294400u, kWindowServer) < 0);
-        // Once Frame 2 GPU work retires and Chrome publishes seed 8, WindowServer hits generation 2.
+        assert(vr.boIdx == 1001 && vr.entrySerial == chromeSerial && vr.generation == 0 && vr.consumerObserved);
+        assert(vt.vramBytes == 2ull * 8294400ull);
+        // While Frame 2 GPU work is in flight in staging BO 1001:
+        // - WindowServer querying seed 7 STILL HITS Frame 1 (BO 1000, zero stale host-RAM fallback!).
+        // - WindowServer CANNOT import in-flight staging BO 1001, while Chrome CAN import BO 1001.
+        assert(vt.queryVerified(310, 0, 80, 1920, 1080, 8294400u, 7u, kWindowServer, proofChrome, &vr));
+        assert(vr.boIdx == 1000 && vr.generation == 1);
+        assert(vt.lookupBoBySerial(chromeSerial, 310, 0, 8294400u, kWindowServer, 1000) == 1000);
+        assert(vt.lookupBoBySerial(chromeSerial, 310, 0, 8294400u, kWindowServer, 1001) < 0);
+        assert(vt.lookupBoBySerial(chromeSerial, 310, 0, 8294400u, kChrome, 1001) == 1001);
+
+        // Once Frame 2 GPU work retires and Chrome pre-publishes seed 8, BO 1001 swaps to live (gen 2)
+        // while BO 1000 stays queryable at prevSeed 7 (gen 1) for zero-gap seed-bump handoff!
         assert(vt.publishVerified(310, 0, 80, 1920, 1080, 8294400u, 8u, kChrome, proofChrome, &vr));
-        assert(vr.generation == 2 && vr.consumerObserved);
+        assert(vr.generation == 2 && vr.boIdx == 1001 && vr.consumerObserved);
+        assert(vt.queryVerified(310, 0, 80, 1920, 1080, 8294400u, 7u, kWindowServer, proofChrome, &vr));
+        assert(vr.generation == 1 && vr.boIdx == 1000);
+        assert(vt.lookupBoBySerial(chromeSerial, 310, 0, 8294400u, kWindowServer, 1000) == 1000);
         assert(vt.queryVerified(310, 0, 80, 1920, 1080, 8294400u, 8u, kWindowServer, proofChrome, &vr));
-        assert(vr.generation == 2 && vr.boIdx == 1000);
+        assert(vr.generation == 2 && vr.boIdx == 1001);
+        assert(vt.lookupBoBySerial(chromeSerial, 310, 0, 8294400u, kWindowServer, 1001) == 1001);
+        // Any other seed (e.g. CPU mutated surface to seed 9) still misses immediately.
+        assert(!vt.queryVerified(310, 0, 80, 1920, 1080, 8294400u, 9u, kWindowServer, proofChrome, &vr));
+
+        // Frame 3 ping-pongs back to BO 1000 with zero new BO allocations, clears prevSeed 7,
+        // and keeps Frame 2 (BO 1001, seed 8) live until publish!
+        assert(vt.reserveVerified(310, 0, 80, 1920, 1080, 8294400u, kChrome, proofChrome, vAlloc, vFree, &vr));
+        assert(vr.boIdx == 1000 && vBo == 1002 && vr.consumerObserved);
+        assert(!vt.queryVerified(310, 0, 80, 1920, 1080, 8294400u, 7u, kWindowServer, proofChrome, &vr));
+        assert(vt.lookupBoBySerial(chromeSerial, 310, 0, 8294400u, kWindowServer, 1000) < 0);
+        assert(vt.queryVerified(310, 0, 80, 1920, 1080, 8294400u, 8u, kWindowServer, proofChrome, &vr));
+        assert(vr.boIdx == 1001 && vr.generation == 2);
+        assert(vt.publishVerified(310, 0, 80, 1920, 1080, 8294400u, 9u, kChrome, proofChrome, &vr));
+        assert(vr.boIdx == 1000 && vr.generation == 3);
 
         // IOSurfaceID recycling & anti-squatting: another process gets recycled ID 310 with
         // new backing proofAttacker; Chrome's live slot (310, 0, proofChrome) stays untouched,
         // and each slot matches only its own backing proof.
         assert(vt.reserveVerified(310, 0, 80, 1920, 1080, 8294400u, kAttacker, proofAttacker, vAlloc, vFree, &vr));
-        assert(vr.boIdx == 1001 && vr.entrySerial == 2 && vt.count == 2);
-        assert(vt.publishVerified(310, 0, 80, 1920, 1080, 8294400u, 8u, kAttacker, proofAttacker, &vr));
-        assert(vt.queryVerified(310, 0, 80, 1920, 1080, 8294400u, 8u, kWindowServer, proofChrome, &vr));
+        assert(vr.boIdx == 1002 && vr.entrySerial == 2 && vt.count == 2);
+        assert(vt.publishVerified(310, 0, 80, 1920, 1080, 8294400u, 9u, kAttacker, proofAttacker, &vr));
+        assert(vt.queryVerified(310, 0, 80, 1920, 1080, 8294400u, 9u, kWindowServer, proofChrome, &vr));
         assert(vr.boIdx == 1000 && vr.entrySerial == chromeSerial);
-        assert(vt.queryVerified(310, 0, 80, 1920, 1080, 8294400u, 8u, kWindowServer, proofAttacker, &vr));
-        assert(vr.boIdx == 1001 && vr.entrySerial == 2);
+        assert(vt.queryVerified(310, 0, 80, 1920, 1080, 8294400u, 9u, kWindowServer, proofAttacker, &vr));
+        assert(vr.boIdx == 1002 && vr.entrySerial == 2);
 
         // Consumer close resets consumerObserved without dropping producer's slot.
         assert(vt.releaseOwner(kWindowServer, vFree) == 0);
@@ -351,32 +377,42 @@ int main() {
         assert(vt.reserveVerified(310, 0, 80, 1920, 1080, 8294400u, kChrome, proofChrome, vAlloc, vFree, &vr));
         assert(!vr.consumerObserved);
 
-        // Producer close drops all of Chrome's slots and frees Chrome's BO without touching other owners.
+        // Producer close drops Chrome's slot and frees BOTH primary and staging BOs without touching other owners.
         assert(vt.releaseOwner(kChrome, vFree) == 1);
-        assert(vFreedCount == 1 && vLastFreed == 1000 && vt.count == 1);
+        assert(vFreedCount == 2 && vt.count == 1 && vt.vramBytes == 8294400ull);
         assert(vt.findSlotVerified(310, 0, proofChrome) < 0);
         assert(vt.findSlotVerified(310, 0, proofAttacker) >= 0);
     }
 
-    // Per-owner quota isolation: one noisy client evicts its own oldest slots instead of another client's live surface.
+    // Per-owner quota isolation & eviction priority: unpublished/unobserved slots are evicted
+    // before published consumer-observed slots, and one noisy client never evicts another owner.
     {
         s::Table quota{};
         int qBo = 2000;
         auto qAlloc = [&](uint32_t) -> int { return qBo++; };
         auto qFree = [&](int) {};
         const s::BackingProof victimProof = makeProof(16384ull, 0x500000000ull);
+        const s::BackingProof hotProof = makeProof(16384ull, 0x580000000ull);
         s::VerifiedResult vr{};
         assert(quota.reserveVerified(700, 0, 80, 64, 64, 16384u, kOwnerA, victimProof, qAlloc, qFree, &vr));
         assert(quota.publishVerified(700, 0, 80, 64, 64, 16384u, 1u, kOwnerA, victimProof, &vr));
+        // OwnerB's oldest slot is published AND consumerObserved -> must survive OwnerB's own flood
+        // while newer unpublished slots are evicted first.
+        assert(quota.reserveVerified(701, 0, 80, 64, 64, 16384u, kOwnerB, hotProof, qAlloc, qFree, &vr));
+        assert(quota.publishVerified(701, 0, 80, 64, 64, 16384u, 5u, kOwnerB, hotProof, &vr));
+        assert(quota.queryVerified(701, 0, 80, 64, 64, 16384u, 5u, kOwnerA, hotProof, &vr));
+        assert(vr.consumerObserved);
         for (uint32_t i = 0; i < s::kMaxSlotsPerOwner + 10u; i++) {
             const s::BackingProof p = makeProof(16384ull, 0x600000000ull + static_cast<uint64_t>(i) * 0x10000ull);
             assert(quota.reserveVerified(9000u + i, 0, 80, 64, 64, 16384u, kOwnerB, p, qAlloc, qFree, &vr));
         }
         assert(quota.count == 1u + s::kMaxSlotsPerOwner);
         assert(quota.findSlotVerified(700, 0, victimProof) >= 0); // OwnerA survived OwnerB's flood
+        assert(quota.findSlotVerified(701, 0, hotProof) >= 0);    // Consumer-observed slot survived unpublished flood
     }
 
-    // Per-connection GrantTable security: stable reuse, serial-change invalidation, cross-client isolation, revocation.
+    // Per-connection GrantTable security: stable 2-slot ping-pong reuse, serial-change invalidation,
+    // cross-client isolation, and revocation.
     {
         s::GrantTable grantsA{};
         s::GrantTable grantsE{};
@@ -391,16 +427,24 @@ int main() {
         assert((tok1 & RN_SHARED_SURFACE_HOST_TAG) != 0 && (tok1 & 4095ull) == 0);
         // Same (entrySerial, boIdx, boBytes) reuses the exact token for Vulkan handle caching.
         assert(grantsA.grant(1u, 310u, 0u, 16384u, 42, nextNonce) == tok1);
+        // Double-buffered ping-pong on the SAME entrySerial (BO 43) retains BOTH tok1 and tok1b simultaneously!
+        const uint64_t tok1b = grantsA.grant(1u, 310u, 0u, 16384u, 43, nextNonce);
+        assert(s::GrantTable::isGrantToken(tok1b) && tok1b != tok1);
+        assert(grantsA.grant(1u, 310u, 0u, 16384u, 42, nextNonce) == tok1);
+        assert(grantsA.grant(1u, 310u, 0u, 16384u, 43, nextNonce) == tok1b);
         const s::Grant *g = grantsA.lookup(tok1, 16384u);
         assert(g && g->entrySerial == 1u && g->boIdx == 42);
+        const s::Grant *gb = grantsA.lookup(tok1b, 16384u);
+        assert(gb && gb->entrySerial == 1u && gb->boIdx == 43);
         // Wrong size rejected.
         assert(grantsA.lookup(tok1, 32768u) == nullptr);
         // Stolen token presented on Attacker's connection -> MUST BE REFUSED!
         assert(grantsE.lookup(tok1, 16384u) == nullptr);
-        // Reallocation (new entrySerial 2) issues a distinct token and replaces the stale grant for (310, 0).
-        const uint64_t tok2 = grantsA.grant(2u, 310u, 0u, 16384u, 43, nextNonce);
-        assert(s::GrantTable::isGrantToken(tok2) && tok2 != tok1);
+        // Reallocation (new entrySerial 2) issues a distinct token and revokes BOTH stale grants for (310, 0).
+        const uint64_t tok2 = grantsA.grant(2u, 310u, 0u, 16384u, 44, nextNonce);
+        assert(s::GrantTable::isGrantToken(tok2) && tok2 != tok1 && tok2 != tok1b);
         assert(grantsA.lookup(tok1, 16384u) == nullptr);
+        assert(grantsA.lookup(tok1b, 16384u) == nullptr);
         assert(grantsA.lookup(tok2, 16384u) != nullptr);
         // Revocation (e.g. after BO quarantine/eviction) removes the grant immediately.
         grantsA.revokeByToken(tok2);

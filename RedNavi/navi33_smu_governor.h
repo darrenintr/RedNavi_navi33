@@ -15,7 +15,7 @@
 namespace rn_navi33 {
 namespace smu_governor {
 
-constexpr uint32_t kTickMs = 250u;
+constexpr uint32_t kTickMs = 50u;
 constexpr uint32_t kMaxTiers = 6u;
 constexpr uint32_t kDefaultHwMinMhz = 255u;
 constexpr uint32_t kDefaultHwMaxMhz = 2900u;
@@ -27,21 +27,29 @@ constexpr uint32_t kStepUpTwoBusyPct = 78u;
 constexpr uint32_t kStepUpOneBusyPct = 65u;
 constexpr uint32_t kHotUpBusyPct = 80u;
 
-// Downward anti-oscillation and hot-zone hysteresis thresholds.
+// Interactive desktop wakeup boost: avoids spending the first 250ms+ of a
+// 100 Hz gesture/scroll capped at 300-600 MHz while keeping idle at floor.
+constexpr uint32_t kInteractiveDesktopMhz = 1000u;
+constexpr uint32_t kInteractiveBurstSubmits = 3u;
+constexpr uint32_t kInteractiveBurstBusyPct = 15u;
+constexpr uint32_t kFloorWakeBusyPct = 35u;
+
+// Downward anti-oscillation and hot-zone hysteresis thresholds
+// (scaled for 50 ms ticks to preserve 0.5-1.5 s wall-clock hysteresis).
 constexpr uint32_t kDownThresholdPct = 48u;
 constexpr uint32_t kDownProjectedMaxPct = 62u;
-constexpr uint32_t kDownHoldTicks = 6u;
+constexpr uint32_t kDownHoldTicks = 30u;
 constexpr uint32_t kHotDownThresholdPct = 62u;
-constexpr uint32_t kHotDownHoldTicks = 2u;
-constexpr uint32_t kIdleFastDownTicks = 4u;
+constexpr uint32_t kHotDownHoldTicks = 10u;
+constexpr uint32_t kIdleFastDownTicks = 20u;
 constexpr uint32_t kHotTierMhz = 1900u;
-constexpr uint32_t kHotUpHoldTicks = 4u;
+constexpr uint32_t kHotUpHoldTicks = 20u;
 
 // Hotspot thermal protection thresholds (degrees C; 0 disables thermal feedback).
 constexpr uint32_t kThermalHotBlockC = 75u;
 constexpr uint32_t kThermalStepDownC = 85u;
 constexpr uint32_t kThermalEmergencyC = 92u;
-constexpr uint32_t kThermalHoldTicks = 2u;
+constexpr uint32_t kThermalHoldTicks = 10u;
 
 struct Config {
     bool startEnabled = false;
@@ -216,14 +224,25 @@ inline Decision step(State &s, const Sample &sample) {
 
     uint32_t highestCoolTier = 0u;
     bool hasCoolTier = false;
+    uint32_t desktopTier = 0u;
+    bool hasDesktopTier = false;
     for (uint32_t t = 0u; t < s.tierCount; ++t) {
         if (s.tiers[t] < kHotTierMhz) {
             highestCoolTier = t;
             hasCoolTier = true;
+            if (!hasDesktopTier && s.tiers[t] >= kInteractiveDesktopMhz) {
+                desktopTier = t;
+                hasDesktopTier = true;
+            }
         } else {
             break;
         }
     }
+
+    const bool interactiveBurst =
+        (sample.submits >= kInteractiveBurstSubmits && busyPct >= kInteractiveBurstBusyPct);
+    const bool floorWake =
+        (currTier == 0u && s.tiers[currTier] < kInteractiveDesktopMhz && busyPct >= kFloorWakeBusyPct);
 
     uint32_t nextTier = currTier;
     const bool thermalEmergency = hotspotC >= kThermalEmergencyC;
@@ -256,6 +275,10 @@ inline Decision step(State &s, const Sample &sample) {
                 proposedTier = (currTier + 2u < s.tierCount) ? (currTier + 2u) : (s.tierCount - 1u);
             } else if (busyPct >= kStepUpOneBusyPct) {
                 proposedTier = (currTier + 1u < s.tierCount) ? (currTier + 1u) : (s.tierCount - 1u);
+            }
+            if (hasDesktopTier && currTier < desktopTier && (interactiveBurst || floorWake) &&
+                proposedTier < desktopTier) {
+                proposedTier = desktopTier;
             }
         }
 
@@ -300,6 +323,10 @@ inline Decision step(State &s, const Sample &sample) {
                     } else {
                         s.downHoldCount = 0u;
                     }
+                } else if (hasDesktopTier && currTier == desktopTier && interactiveBurst) {
+                    // Hold the interactive desktop tier steadily while >= 60 Hz frame bursts persist
+                    // so active scrolling does not oscillate between 1000 MHz and 600 MHz.
+                    s.downHoldCount = 0u;
                 } else if (currTier > 0u && busyPct <= kDownThresholdPct) {
                     const uint32_t currMhz = s.tiers[currTier];
                     const uint32_t lowerMhz = s.tiers[currTier - 1u];

@@ -894,6 +894,13 @@ class RedNaviProbe : public IOService {
         uint32_t reusedFlips {0};
         uint32_t presentMisses {0};
         uint32_t asyncFallbacks {0};
+        uint64_t lastPresentNs {0};     // timestamp of last confirmed non-reused direct flip
+        uint32_t animLe10_5ms {0};      // active animation flips (<= 50 ms gap) in <= 10.5 ms (100 Hz)
+        uint32_t anim10_5_12ms {0};
+        uint32_t anim12_16_7ms {0};
+        uint32_t anim16_7_25ms {0};
+        uint32_t animGt25ms {0};
+        uint32_t animMaxUs {0};
         uint64_t lastPublishNs {0};     // the properties are published at most every kScanPublishNs on the fast path
         uint32_t known {0};             // the survey named the surface the system draws into
         uint32_t status {0};            // what the last request did
@@ -3723,7 +3730,7 @@ void RedNaviProbe::tickNavi33SmuGovernor() {
             ? navi33Gov.tiers[navi33Gov.currentTier] : 0u;
         const uint32_t pollStride = (curMhz >= rn_navi33::smu_governor::kHotTierMhz ||
                                      govLastHotspotC >= rn_navi33::smu_governor::kThermalHotBlockC)
-            ? 2u : (navi33Gov.currentTier > 0u ? 4u : 8u);
+            ? 10u : (navi33Gov.currentTier > 0u ? 20u : 40u);
         if (modeLock && regs && (++govThermalTick >= pollStride)) {
             govThermalTick = 0u;
             rn_navi33::smu_telemetry::Transport ttx{};
@@ -7599,8 +7606,12 @@ void RedNaviProbe::quarantineBoLocked(int idx) {
     if (!bos || idx < 0 || idx >= static_cast<int>(kBoCap) || !bos[idx].size || bos[idx].quarantined) return;
     dropBoShare(idx);
     for (uint32_t i = 0; i < rn_navi33::shared_surface::kCapacity; i++) {
-        if (sharedSurfaces.entries[i].boIdx == idx) {
-            sharedSurfaces.dropSlot(static_cast<int>(i));
+        if (!sharedSurfaces.entries[i].active) continue;
+        if (sharedSurfaces.entries[i].boIdx == idx || sharedSurfaces.entries[i].stagingBoIdx == idx) {
+            int otherStaging = -1;
+            const int otherPrimary = sharedSurfaces.dropSlot(static_cast<int>(i), &otherStaging);
+            if (otherPrimary >= 0 && otherPrimary != idx) destroyBoLocked(otherPrimary);
+            if (otherStaging >= 0 && otherStaging != idx) destroyBoLocked(otherStaging);
             publishNavi33SharedSurfaces();
             break;
         }
@@ -8646,7 +8657,7 @@ int RedNaviProbe::importNavi33SharedSurfaceGrant(uint64_t entrySerial, uint32_t 
                                                  uint64_t bytes, int expectedBoIdx, uint32_t ownerTag) {
     RNLockGuard g(boLock);
     if (!navi33Card || !navi33SharedSurfaceEnabled || !navi33NativeReady || !bos) return -1;
-    const int idx = sharedSurfaces.lookupBoBySerial(entrySerial, iosurfaceId, plane, bytes, ownerTag);
+    const int idx = sharedSurfaces.lookupBoBySerial(entrySerial, iosurfaceId, plane, bytes, ownerTag, expectedBoIdx);
     if (idx < 0 || idx != expectedBoIdx || idx >= static_cast<int>(kBoCap) ||
         !bos[idx].size || bos[idx].quarantined || bos[idx].dom != RN_BO_VRAM || bos[idx].size != bytes)
         return -1;
@@ -8802,8 +8813,10 @@ void RedNaviProbe::releaseAllSharedSurfaces() {
     RNLockGuard g(boLock);
     for (uint32_t i = 0; i < rn_navi33::shared_surface::kCapacity; i++) {
         if (!sharedSurfaces.entries[i].active) continue;
-        const int oldBo = sharedSurfaces.dropSlot(static_cast<int>(i));
+        int oldStaging = -1;
+        const int oldBo = sharedSurfaces.dropSlot(static_cast<int>(i), &oldStaging);
         if (oldBo >= 0) destroyBoLocked(oldBo);
+        if (oldStaging >= 0) destroyBoLocked(oldStaging);
     }
 }
 
@@ -9311,6 +9324,20 @@ IOReturn RedNaviProbe::presentDirectScanout(uint32_t id, uint32_t seed, bool *re
     }
     if (presentNavi33(surface, false, false) == kScanOk) {
         directScanout.didPresent(id, seed, surface);
+        const uint64_t nowNs = rn_now_ns();
+        if (navi33Scan.lastPresentNs && nowNs > navi33Scan.lastPresentNs) {
+            const uint64_t dtNs = nowNs - navi33Scan.lastPresentNs;
+            if (dtNs <= 50000000ull) {
+                const uint32_t dtUs = static_cast<uint32_t>(dtNs / 1000ull);
+                if (dtUs > navi33Scan.animMaxUs) navi33Scan.animMaxUs = dtUs;
+                if (dtNs <= 10500000ull) navi33Scan.animLe10_5ms++;
+                else if (dtNs <= 12000000ull) navi33Scan.anim10_5_12ms++;
+                else if (dtNs <= 16700000ull) navi33Scan.anim12_16_7ms++;
+                else if (dtNs <= 25000000ull) navi33Scan.anim16_7_25ms++;
+                else navi33Scan.animGt25ms++;
+            }
+        }
+        navi33Scan.lastPresentNs = nowNs;
         return recordDirectPresentation(kIOReturnSuccess);
     }
     directFlipFailed = true; // Do not allow recycling until DCN confirms surface 0.
@@ -9523,7 +9550,9 @@ void RedNaviProbe::publishNavi33Scan() {
                                "own_count", "own_bytes", "own1_low", "own1_high",
                                "own2_low", "own2_high", "own3_low", "own3_high", "async",
                                "pending_surface", "latched", "superseded", "lease_misses",
-                               "unknown_destinations", "reused_flips", "present_misses", "async_fallbacks"};
+                               "unknown_destinations", "reused_flips", "present_misses", "async_fallbacks",
+                               "anim_le_10_5ms", "anim_10_5_12ms", "anim_12_16_7ms",
+                               "anim_16_7_25ms", "anim_gt_25ms", "anim_max_us"};
     const uint32_t v[] = {
         navi33Scan.known, navi33Scan.status, navi33Scan.requests, navi33Scan.takes,
         navi33Scan.gives, navi33Scan.held,
@@ -9544,7 +9573,9 @@ void RedNaviProbe::publishNavi33Scan() {
         static_cast<uint32_t>(navi33Scan.ownOff[2] >> 32),
         asyncFlipEnabled ? 1u : 0u, navi33Scan.pendingSurface, navi33Scan.latched,
         navi33Scan.superseded, navi33Scan.leaseMisses, navi33Scan.unknownDestinations, navi33Scan.reusedFlips,
-        navi33Scan.presentMisses, navi33Scan.asyncFallbacks
+        navi33Scan.presentMisses, navi33Scan.asyncFallbacks,
+        navi33Scan.animLe10_5ms, navi33Scan.anim10_5_12ms, navi33Scan.anim12_16_7ms,
+        navi33Scan.anim16_7_25ms, navi33Scan.animGt25ms, navi33Scan.animMaxUs
     };
     static_assert(sizeof(n) / sizeof(n[0]) == sizeof(v) / sizeof(v[0]), "scanout property layout");
     rnPublish(this, "navi33-scan-takeover", n, v, sizeof(v) / sizeof(v[0]));

@@ -561,9 +561,9 @@ static void test_cached_surface_owner(rn_vk *vk) {
     rn_vk_image_bind_surface_owner(image, &references, surfaceBytes,
                                    retain_surface_test_owner, release_surface_test_owner);
     assert(references == 1);
-    image->sharedVram = calloc(1, sizeof(*image->sharedVram));
-    assert(image->sharedVram);
-    image->sharedVram->externalHost = 1;
+    image->sharedVram[0] = calloc(1, sizeof(*image->sharedVram[0]));
+    assert(image->sharedVram[0]);
+    image->sharedVram[0]->externalHost = 1;
     rn_vk_image_clear_gpu_seed(image);
     rn_vk_image_destroy(vk, image);
     assert(references == 1 && vk->imageCacheBytes == imageBytes + surfaceBytes);
@@ -643,6 +643,34 @@ static void test_surface_rows(void) {
     assert(!rn_surface_digest_equal(
         rn_surface_content_hash(flat, 16, 16, 4),
         rn_surface_content_hash(flat, 32, 32, 2)));
+    // Wide padded rows exercise the 128-byte AVX2 loop (when supported) plus 32B/8B/tail lanes.
+    uint8_t wide[4 * 352];
+    memset(wide, 0x5a, sizeof(wide));
+    for (size_t y = 0; y < 4; y++)
+        for (size_t x = 0; x < 311; x++)
+            wide[y * 352 + x] = (uint8_t)(y * 53 + x * 11 + 3);
+    const rn_surface_digest wideBase = rn_surface_content_hash(wide, 352, 311, 4);
+    for (size_t y = 0; y < 4; y++)
+        for (size_t x = 311; x < 352; x++)
+            wide[y * 352 + x] ^= 0xff;
+    assert(rn_surface_digest_equal(wideBase, rn_surface_content_hash(wide, 352, 311, 4)));
+    const size_t wideProbes[][2] = {
+        {0, 0}, {0, 3}, {0, 7}, {0, 31}, {0, 63}, {0, 95}, {0, 127}, {0, 255}, {0, 310},
+        {2, 64}, {3, 191}, {3, 310}
+    };
+    for (size_t i = 0; i < sizeof(wideProbes) / sizeof(wideProbes[0]); i++) {
+        const size_t off = wideProbes[i][0] * 352 + wideProbes[i][1];
+        wide[off] ^= 0x80;
+        assert(!rn_surface_digest_equal(wideBase, rn_surface_content_hash(wide, 352, 311, 4)));
+        wide[off] ^= 0x80;
+    }
+    assert(rn_surface_digest_equal(wideBase, rn_surface_content_hash(wide, 352, 311, 4)));
+    // Also exercise the scalar path directly so both paths stay verified on AVX2 hosts.
+    const rn_surface_digest scalarBase = rn_surface_content_hash_scalar(wide, 352, 311, 4);
+    wide[2 * 352 + 127] ^= 0x80;
+    assert(!rn_surface_digest_equal(scalarBase, rn_surface_content_hash_scalar(wide, 352, 311, 4)));
+    wide[2 * 352 + 127] ^= 0x80;
+    assert(rn_surface_digest_equal(scalarBase, rn_surface_content_hash_scalar(wide, 352, 311, 4)));
 }
 
 static void test_rows_sample_equal(void) {
@@ -3356,30 +3384,35 @@ static void test_import_mapping_failure_paths(void) {
     assert(rn_vk_image_host_import(&svk, surf, addr, 8192));
     rn_vk_image_invalidate_host_bindings(&svk, surf);
 
-    // Shared-VRAM import failure is conservative: replacing or malforming the
-    // mapping drops the previous backing and its generation instead of leaving
-    // stale GPU authority behind, and a later valid mapping imports cleanly.
+    // Shared-VRAM import caches 2 ping-pong slots for the same geometry, and failure/resize
+    // is conservative: replacing with a different size or malforming the mapping drops
+    // the previous backing and its generation instead of leaving stale GPU authority behind.
     const uint64_t tokA = (1ull << 62) | (17ull << 12);
+    const uint64_t tokA2 = (1ull << 62) | (19ull << 12);
     const uint64_t tokB = (1ull << 62) | (18ull << 12);
     slabMock.allocFail = 1;
     assert(!rn_vk_image_shared_vram(&svk, surf, tokA, 4096));
-    assert(!surf->sharedVram && rn_vk_image_shared_vram_gen(surf) == 0);
+    assert(!image_has_shared_vram(surf) && rn_vk_image_shared_vram_gen(surf) == 0);
     slabMock.allocFail = 0;
     rn_vk_buffer *shared0 = rn_vk_image_shared_vram(&svk, surf, tokA, 4096);
-    assert(shared0);
+    rn_vk_buffer *shared0b = rn_vk_image_shared_vram(&svk, surf, tokA2, 4096);
+    assert(shared0 && shared0b && shared0 != shared0b);
+    // Double-buffered ping-pong hits both cached slots with zero re-imports.
+    assert(rn_vk_image_shared_vram(&svk, surf, tokA, 4096) == shared0);
+    assert(rn_vk_image_shared_vram(&svk, surf, tokA2, 4096) == shared0b);
     rn_vk_image_set_shared_vram_gen(surf, 99);
     const unsigned freesBeforeReplace = slabMock.freedMems;
     slabMock.allocFail = 1;
     assert(!rn_vk_image_shared_vram(&svk, surf, tokB, 8192));
-    assert(!surf->sharedVram && rn_vk_image_shared_vram_gen(surf) == 0);
-    assert(slabMock.freedMems == freesBeforeReplace + 1);
+    assert(!image_has_shared_vram(surf) && rn_vk_image_shared_vram_gen(surf) == 0);
+    assert(slabMock.freedMems == freesBeforeReplace + 2);
     slabMock.allocFail = 0;
     rn_vk_buffer *shared1 = rn_vk_image_shared_vram(&svk, surf, tokB, 8192);
     assert(shared1);
     rn_vk_image_set_shared_vram_gen(surf, 100);
     const unsigned freesBeforeInvalid = slabMock.freedMems;
     assert(!rn_vk_image_shared_vram(&svk, surf, tokB, 8191));
-    assert(!surf->sharedVram && rn_vk_image_shared_vram_gen(surf) == 0);
+    assert(!image_has_shared_vram(surf) && rn_vk_image_shared_vram_gen(surf) == 0);
     assert(slabMock.freedMems == freesBeforeInvalid + 1);
     rn_vk_buffer *shared2 = rn_vk_image_shared_vram(&svk, surf, tokB, 8192);
     assert(shared2);
