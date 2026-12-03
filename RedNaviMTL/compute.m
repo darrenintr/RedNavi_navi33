@@ -2219,7 +2219,7 @@ static BOOL rn_shared_surface_available(void) {
 }
 
 static BOOL rn_texture_supports_shared_surface(const RedNaviMTLTexture *t) {
-    return t && !t->parent && t->surf && t->img && t->d == 1 && t->levels == 1 && t->samples == 1 && t->alen <= 1 &&
+    return t && !t->parent && t->surf && !t->surfPlanar && t->img && t->d == 1 && t->levels == 1 && t->samples == 1 && t->alen <= 1 &&
         !rn_surface_requires_pixel_check((uint32_t)t->w, (uint32_t)t->h) &&
         (t->pf == MTLPixelFormatBGRA8Unorm || t->pf == MTLPixelFormatBGRA8Unorm_sRGB ||
          t->pf == MTLPixelFormatRGBA8Unorm || t->pf == MTLPixelFormatRGBA8Unorm_sRGB ||
@@ -6782,6 +6782,20 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
                     [texture syncFromBuffer];
                     continue;
                 }
+                // Planar video IOSurfaces (NV12/P010 from VideoToolbox/CoreVideo) always bump
+                // IOSurfaceGetSeed() on write unlock. Skip redundant 100 Hz VBlank DMAs and CPU
+                // hashes on repeated 24/30/60 FPS video frames while seed != 0 stays unchanged.
+                if (useDMA && texture->surfPlanar && !rn_env_flags()->disableAssetReuse &&
+                    rn_surface_seed_fast_path_enabled() && !untrusted && quickSeed != 0 &&
+                    seedValid && quickSeed == lastSeed &&
+                    rn_vk_image_host_imported(texture->img) && rn_vk_image_is_initialized(texture->img)) {
+                    uint64_t importStart = rn_profile_start();
+                    texture->surfSeed = quickSeed;
+                    texture->surfSeedValid = YES;
+                    rn_profile_end("import", "host_planar_seed_unchanged", importStart, 0, 0);
+                    [texture syncFromBuffer];
+                    continue;
+                }
                 const BOOL fastSeed = !untrusted && clean >= RN_SEED_WARMUP && rn_surface_seed_fast_path_enabled() &&
                     rn_surface_seed_wrapper_unchanged(texture->surfSeedValid, texture->surfSeed, seedValid, lastSeed, quickSeed);
                 if (useDMA && !rn_env_flags()->disableAssetReuse && !alwaysHashDma &&
@@ -6882,6 +6896,17 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
                     texture->surfSeedValid, texture->surfSeed, seedValid, lastSeed, seed);
                 const BOOL hostReady = reuse && rn_vk_image_host_imported(texture->img) &&
                     rn_vk_image_is_initialized(texture->img) && !untrusted && seedStayed && digestValid;
+                if (texture->surfPlanar && reuse && rn_surface_seed_fast_path_enabled() &&
+                    !untrusted && seed != 0 && seedStayed &&
+                    rn_vk_image_host_imported(texture->img) && rn_vk_image_is_initialized(texture->img)) {
+                    const BOOL unlocked = IOSurfaceUnlock(texture->surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess;
+                    if (!unlocked) { ok = NO; break; }
+                    texture->surfSeed = seed;
+                    texture->surfSeedValid = YES;
+                    rn_profile_end("import", "host_planar_seed_unchanged", importStart, 0, 0);
+                    [texture syncFromBuffer];
+                    continue;
+                }
                 const BOOL hostFast = hostReady && !alwaysHashDma && !forceAudit &&
                     wrapperStayed && clean >= RN_SEED_WARMUP && rn_surface_seed_fast_path_enabled();
                 if (hostFast && (((atomic_fetch_add(&g_seed_sample, 1) % RN_SEED_SAMPLE) != 0) || largeAuditsThisSeg > 0)) {
@@ -6937,7 +6962,8 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
                 rn_vk_buffer *buf = NULL;
                 size_t pitch = 0, offset = 0, bytes = 0;
                 if ([texture prepareHostImport:vk writable:NO buffer:&buf pitch:&pitch offset:&offset bytes:&bytes]) {
-                    if (!hasDigest && !untrusted && reuse && hashable && (!seedValid || seedStayed)) {
+                    const BOOL skipPlanarHash = texture->surfPlanar && rn_surface_seed_fast_path_enabled() && seed != 0;
+                    if (!skipPlanarHash && !hasDigest && !untrusted && reuse && hashable && (!seedValid || seedStayed)) {
                         curDigest = rn_surface_content_hash(planeSrc, texture->surfPitch, rowBytes, texture->h);
                         hasDigest = YES;
                     }

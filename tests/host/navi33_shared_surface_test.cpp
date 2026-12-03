@@ -539,6 +539,54 @@ int main() {
         (void)cpuProof;
     }
 
+    // Dynamic VRAM budget derivation and automatic time-based idle reclamation:
+    // staging BO shrinks at kIdleStagingTtlNs, unpublished entries reap at kIdleUnpublishedTtlNs,
+    // and idle published entries reap at kIdlePublishedTtlNs, returning VRAM usage to 0.
+    {
+        s::Table dyn{};
+        dyn.configureBudget(8ull << 30); // 8 GiB -> 35% = ~2867 MiB (within [512 MiB, 3584 MiB])
+        assert(dyn.maxTotalVramBytes >= s::kMinDynamicTotalVramBytes &&
+               dyn.maxTotalVramBytes <= s::kMaxDynamicTotalVramBytes);
+        assert(dyn.maxVramBytesPerOwner == (((dyn.maxTotalVramBytes * 3ull) / 4ull) & ~4095ull));
+        dyn.configureBudget(512ull << 20); // small card clamps to floor
+        assert(dyn.maxTotalVramBytes == s::kMinDynamicTotalVramBytes);
+        dyn.configureBudget(24ull << 30); // huge card clamps to ceiling
+        assert(dyn.maxTotalVramBytes == s::kMaxDynamicTotalVramBytes);
+
+        int dBo = 5000;
+        int dFreed = 0;
+        auto dAlloc = [&](uint32_t) -> int { return dBo++; };
+        auto dFree = [&](int) { dFreed++; };
+        const s::BackingProof p1 = makeProof(65536ull, 0xa00000000ull);
+        const s::BackingProof p2 = makeProof(65536ull, 0xa10000000ull);
+        s::VerifiedResult vr{};
+        const uint64_t t0 = 100000000000ull;
+
+        // Published double-buffered slot (surface 3001) + unpublished slot (surface 3002).
+        assert(dyn.reserveVerified(3001, 0, 80, 128, 128, 65536u, kOwnerA, p1, dAlloc, dFree, &vr, false, t0));
+        assert(dyn.publishVerified(3001, 0, 80, 128, 128, 65536u, 1u, kOwnerA, p1, &vr, t0));
+        assert(dyn.queryVerified(3001, 0, 80, 128, 128, 65536u, 1u, kOwnerB, p1, &vr, t0));
+        // Second reserve creates double-buffer staging BO; publish promotes and keeps prev BO.
+        assert(dyn.reserveVerified(3001, 0, 80, 128, 128, 65536u, kOwnerA, p1, dAlloc, dFree, &vr, false, t0));
+        assert(dyn.publishVerified(3001, 0, 80, 128, 128, 65536u, 2u, kOwnerA, p1, &vr, t0));
+        assert(dyn.reserveVerified(3002, 0, 80, 128, 128, 65536u, kOwnerA, p2, dAlloc, dFree, &vr, false, t0));
+        assert(dyn.count == 2u && dyn.vramBytes == 65536ull * 3ull);
+
+        // At t0 + 4s: extra staging BO of 3001 shrinks back to pool; primary 3001 and 3002 stay alive.
+        assert(dyn.reapIdle(t0 + s::kIdleStagingTtlNs, dFree) == 1u);
+        assert(dFreed == 1 && dyn.count == 2u && dyn.vramBytes == 65536ull * 2ull);
+        assert(dyn.queryVerified(3001, 0, 80, 128, 128, 65536u, 2u, kOwnerB, p1, &vr, t0)); // primary still hits!
+
+        // At t0 + 5s: unpublished slot 3002 is reaped; published 3001 stays alive.
+        assert(dyn.reapIdle(t0 + s::kIdleUnpublishedTtlNs, dFree) == 1u);
+        assert(dFreed == 2 && dyn.count == 1u && dyn.vramBytes == 65536ull);
+        assert(dyn.findSlotVerified(3002, 0, p2) < 0);
+
+        // At t0 + 15s: idle published slot 3001 is reaped; VRAM returns cleanly to 0.
+        assert(dyn.reapIdle(t0 + s::kIdlePublishedTtlNs, dFree) == 1u);
+        assert(dFreed == 3 && dyn.count == 0u && dyn.vramBytes == 0ull && dyn.reaped == 3u);
+    }
+
     std::puts("Navi33 shared GPU IOSurface registry tests passed");
     return 0;
 }
