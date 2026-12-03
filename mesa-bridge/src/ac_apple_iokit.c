@@ -121,7 +121,7 @@ static int errno_of(IOReturn kr)
    case kIOReturnNoSpace: return -ENOSPC;
    case kIOReturnBusy: return -EBUSY;
    case kIOReturnUnsupported: return -EOPNOTSUPP;
-   case kIOReturnNotPrivileged: return -EPERM;
+   case kIOReturnNotPrivileged: case kIOReturnNotPermitted: return -EPERM;
    case kIOReturnNotReady: return -EAGAIN;
    case kIOReturnNotFound: return -ENOENT;
    default: return -EIO;
@@ -1318,6 +1318,18 @@ void rn_bridge_read_only_host_import(const void *cpu, size_t bytes)
  * to the reserving connection, so these calls must not come from a second
  * control connection. */
 __attribute__((visibility("default")))
+int rn_bridge_caps(uint32_t *out_caps);
+__attribute__((visibility("default")))
+int rn_bridge_caps(uint32_t *out_caps)
+{
+   struct ac_drm_device *dev = last_dev;
+   if (!dev || !out_caps)
+      return -ENODEV;
+   *out_caps = dev->caps;
+   return 0;
+}
+
+__attribute__((visibility("default")))
 int rn_bridge_shared_surface(const struct rn_uc_shared_surface_req *in, struct rn_uc_shared_surface_resp *out);
 __attribute__((visibility("default")))
 int rn_bridge_shared_surface(const struct rn_uc_shared_surface_req *in, struct rn_uc_shared_surface_resp *out)
@@ -1325,6 +1337,20 @@ int rn_bridge_shared_surface(const struct rn_uc_shared_surface_req *in, struct r
    struct ac_drm_device *dev = last_dev;
    if (!dev || !in || !out)
       return -ENODEV;
+   memset(out, 0, sizeof(*out));
+   return call(dev, RN_UC_SHARED_SURFACE, in, sizeof(*in), out, sizeof(*out));
+}
+
+__attribute__((visibility("default")))
+int rn_bridge_shared_surface_v2(const struct rn_uc_shared_surface_req_v2 *in, struct rn_uc_shared_surface_resp_v2 *out);
+__attribute__((visibility("default")))
+int rn_bridge_shared_surface_v2(const struct rn_uc_shared_surface_req_v2 *in, struct rn_uc_shared_surface_resp_v2 *out)
+{
+   struct ac_drm_device *dev = last_dev;
+   if (!dev || !in || !out)
+      return -ENODEV;
+   if (!(dev->caps & RN_CAP_SHARED_SURFACE))
+      return -ENOTSUP;
    memset(out, 0, sizeof(*out));
    return call(dev, RN_UC_SHARED_SURFACE, in, sizeof(*in), out, sizeof(*out));
 }

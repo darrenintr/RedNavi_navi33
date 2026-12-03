@@ -86,6 +86,34 @@ class QueueHangGateSourceTests(unittest.TestCase):
         importer = self.case("int RedNaviProbe::importNavi33SharedSurfaceBo", "IOReturn RedNaviProbe::exportBo")
         self.assertIn("bos[idx].quarantined", importer)
 
+    def test_shared_surface_v2_enforces_backing_proof_grants_and_owner_teardown(self):
+        surf = self.case("case RN_UC_SHARED_SURFACE:", "case RN_UC_SMU_TELEMETRY:")
+        v2_call = surf.index("handleSharedSurfaceV2(")
+        for guard in ("!gpuOwner->navi33SharedSurfaceEnabled", "current_task() != importTask",
+                      "resolveSharedSurfaceBackingProof("):
+            self.assertLess(surf.index(guard), v2_call)
+
+        imp = self.case("if ((in.address & RN_SHARED_SURFACE_HOST_TAG)",
+                        "if (!gpuOwner->navi33Card || !gpuOwner->navi33HostImportEnabled")
+        grant_call = imp.index("importNavi33SharedSurfaceGrant(")
+        for guard in ("current_task() != importTask", "GrantTable::isGrantToken",
+                      "!gpuOwner->navi33SharedSurfaceEnabled", "sharedGrants->lookup("):
+            self.assertLess(imp.index(guard), grant_call)
+        self.assertIn("sharedGrants->revokeByToken(", imp)
+
+        caps = self.case("case RN_UC_CAPS:", "case RN_UC_BO_EXPORT:")
+        self.assertIn("RN_CAP_SHARED_SURFACE", caps)
+        self.assertIn("navi33SharedSurfaceEnabled", caps)
+
+        grant_impl = self.case("int RedNaviProbe::importNavi33SharedSurfaceGrant",
+                               "IOReturn RedNaviProbe::handleSharedSurface(")
+        self.assertIn("bos[idx].quarantined", grant_impl)
+        self.assertIn("idx != expectedBoIdx", grant_impl)
+
+        close = self.case("void freeAll(bool gpuIdle)", "uint32_t fenceNow()")
+        self.assertIn("sharedGrants->clear()", close)
+        self.assertIn("releaseSharedSurfacesForOwner(ownerTag)", close)
+
     def test_privileged_selectors_enforce_display_and_admin_authority(self):
         bo_create = self.case("case RN_UC_BO_CREATE:", "case RN_UC_BO_IMPORT_HOST:")
         self.assertLess(bo_create.index("scanoutAccessPermitted(this)"), bo_create.index("createScanoutBo("))

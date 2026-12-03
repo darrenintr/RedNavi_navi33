@@ -3,11 +3,25 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //
 // Cross-process GPU-to-GPU IOSurface backing registry.
-// Tracks refcounted device-local VRAM buffer objects keyed by (iosurface_id, plane)
-// alongside the macOS IOSurface seed observed when the GPU producer finished writing.
-// A consumer only imports the VRAM buffer when the current IOSurface seed still
-// matches `publishedSeed`, guaranteeing automatic fallback when any CPU writer
-// mutates the IOSurface afterwards.
+// Tracks refcounted device-local VRAM buffer objects bound to a kernel-verified
+// physical backing-page fingerprint (BackingProof) plus (iosurface_id, plane)
+// and the macOS IOSurface seed observed when the GPU producer finished writing.
+//
+// Security & lifetime invariants:
+//   - Hardened v2 entries are keyed by (iosurface_id, plane, BackingProof), where
+//     BackingProof holds the caller task's live physical page frames sampled across
+//     the IOSurface's host backing allocation. A process that does not possess a
+//     live VM mapping to that IOSurface cannot match the proof, cannot query or
+//     import the VRAM BO, and cannot squat or overwrite another surface's slot.
+//   - Recycled IOSurface IDs with new backing pages never collide with stale entries.
+//   - Owner re-reserve immediately unpublishes the slot so consumers never sample
+//     in-flight or aborted GPU writes before RN_SHARED_SURF_PUBLISH.
+//   - Per-connection import grants bind an unpredictable page-aligned token
+//     (kGrantTag) strictly to the connection that proved possession and to the
+//     entry's monotonic entrySerial; evicted, resized, or quarantined BOs fail closed.
+//   - A consumer only imports the VRAM buffer when the current IOSurface seed still
+//     matches publishedSeed, guaranteeing automatic fallback when any CPU writer
+//     mutates the IOSurface afterwards.
 #include <stdint.h>
 
 namespace rn_navi33 { namespace shared_surface {
@@ -15,10 +29,86 @@ namespace rn_navi33 { namespace shared_surface {
 constexpr uint32_t kCapacity = 128u;
 constexpr uint64_t kMaxTotalVramBytes = 512ull << 20;
 constexpr uint32_t kMaxSingleBytes = 128u << 20;
+constexpr uint32_t kMaxBackingBytes = 256u << 20;
+constexpr uint32_t kMaxBackingSamples = 8u;
+constexpr uint32_t kMaxSlotsPerOwner = 48u;
+constexpr uint64_t kMaxVramBytesPerOwner = 256ull << 20;
+
+constexpr uint32_t kGrantCapacity = 64u;
+constexpr uint64_t kGrantTag = (1ull << 62) | (1ull << 61);
+constexpr uint64_t kGrantNonceMask = ((1ull << 49) - 1ull) << 12;
+
+// Deterministically select up to kMaxBackingSamples strictly increasing,
+// page-aligned byte offsets spanning [0, backingBytes).
+// For surfaces up to 8 pages (32 KiB), every backing page is sampled.
+inline uint32_t selectSampleOffsets(uint64_t backingBytes, uint64_t outOffsets[kMaxBackingSamples]) {
+    if (!backingBytes || (backingBytes & 4095ull) || backingBytes > kMaxBackingBytes || !outOffsets)
+        return 0u;
+    const uint64_t totalPages = backingBytes >> 12;
+    if (!totalPages) return 0u;
+    if (totalPages <= kMaxBackingSamples) {
+        for (uint64_t i = 0; i < totalPages; i++) outOffsets[i] = i << 12;
+        return static_cast<uint32_t>(totalPages);
+    }
+    const uint64_t extra = totalPages - kMaxBackingSamples; // >= 1
+    outOffsets[0] = 0ull;
+    outOffsets[1] = 1ull << 12;
+    outOffsets[2] = (2ull + (extra * 1ull) / 5ull) << 12;
+    outOffsets[3] = (3ull + (extra * 2ull) / 5ull) << 12;
+    outOffsets[4] = (4ull + (extra * 3ull) / 5ull) << 12;
+    outOffsets[5] = (5ull + (extra * 4ull) / 5ull) << 12;
+    outOffsets[6] = (totalPages - 2ull) << 12;
+    outOffsets[7] = (totalPages - 1ull) << 12;
+    return kMaxBackingSamples;
+}
+
+struct BackingProof {
+    uint64_t backingBytes = 0;
+    uint32_t sampleCount = 0;
+    uint32_t reserved = 0;
+    uint64_t physPages[kMaxBackingSamples]{};
+
+    bool valid() const {
+        if (!backingBytes || (backingBytes & 4095ull) || backingBytes > kMaxBackingBytes)
+            return false;
+        const uint64_t totalPages = backingBytes >> 12;
+        const uint32_t expected = totalPages < kMaxBackingSamples
+            ? static_cast<uint32_t>(totalPages)
+            : kMaxBackingSamples;
+        if (!sampleCount || sampleCount != expected) return false;
+        for (uint32_t i = 0; i < sampleCount; i++) {
+            if (!physPages[i] || (physPages[i] & 4095ull)) return false;
+            // Reject duplicate physical frames (prevents vm_remap page-aliasing spoofs).
+            for (uint32_t j = 0; j < i; j++) {
+                if (physPages[i] == physPages[j]) return false;
+            }
+        }
+        return true;
+    }
+
+    bool equals(const BackingProof &other) const {
+        if (!valid() || !other.valid()) return false;
+        if (backingBytes != other.backingBytes || sampleCount != other.sampleCount) return false;
+        for (uint32_t i = 0; i < sampleCount; i++) {
+            if (physPages[i] != other.physPages[i]) return false;
+        }
+        return true;
+    }
+};
+
+struct VerifiedResult {
+    uint32_t boBytes = 0;
+    uint64_t generation = 0;
+    uint64_t entrySerial = 0;
+    int boIdx = -1;
+    bool consumerObserved = false;
+};
 
 struct Entry {
     bool active = false;
     bool published = false;
+    bool verified = false;
+    bool consumerObserved = false;
     uint32_t iosurfaceId = 0;
     uint32_t plane = 0;
     uint32_t format = 0;
@@ -28,9 +118,110 @@ struct Entry {
     uint32_t boBytes = 0;
     uint32_t publishedSeed = 0;
     uint32_t ownerTag = 0;
+    uint32_t lastConsumerTag = 0;
     int boIdx = -1;
+    uint64_t entrySerial = 0;
     uint64_t generation = 0;
     uint64_t lastUse = 0;
+    BackingProof proof{};
+};
+
+struct Grant {
+    bool active = false;
+    uint64_t token = 0;
+    uint64_t entrySerial = 0;
+    uint32_t iosurfaceId = 0;
+    uint32_t plane = 0;
+    uint32_t boBytes = 0;
+    int boIdx = -1;
+    uint64_t lastUse = 0;
+};
+
+class GrantTable {
+public:
+    Grant entries[kGrantCapacity]{};
+    uint64_t clock = 0;
+
+    static constexpr bool isGrantToken(uint64_t addr) {
+        return (addr & kGrantTag) == kGrantTag && (addr & 4095ull) == 0 && (addr & kGrantNonceMask) != 0;
+    }
+
+    static constexpr uint64_t makeGrantToken(uint64_t rawNonce) {
+        const uint64_t shifted = (rawNonce << 12) & kGrantNonceMask;
+        return kGrantTag | (shifted ? shifted : (1ull << 12));
+    }
+
+    // Issue or reuse a per-connection import token bound to (entrySerial, boIdx, boBytes).
+    template <typename NextNonceFn>
+    uint64_t grant(uint64_t entrySerial, uint32_t iosurfaceId, uint32_t plane,
+                   uint32_t boBytes, int boIdx, NextNonceFn &&nextNonce) {
+        if (!entrySerial || !iosurfaceId || !boBytes || (boBytes & 4095u) || boIdx < 0) return 0;
+        int freeSlot = -1;
+        int sameSurfaceSlot = -1;
+        int oldest = 0;
+        for (uint32_t i = 0; i < kGrantCapacity; i++) {
+            Grant &g = entries[i];
+            if (g.active && g.entrySerial == entrySerial && g.iosurfaceId == iosurfaceId &&
+                g.plane == plane && g.boBytes == boBytes && g.boIdx == boIdx) {
+                g.lastUse = ++clock;
+                return g.token;
+            }
+            if (!g.active && freeSlot < 0) freeSlot = static_cast<int>(i);
+            if (g.active && sameSurfaceSlot < 0 && g.iosurfaceId == iosurfaceId && g.plane == plane)
+                sameSurfaceSlot = static_cast<int>(i);
+            if (g.active && (!entries[oldest].active || g.lastUse < entries[oldest].lastUse))
+                oldest = static_cast<int>(i);
+        }
+        const int slot = sameSurfaceSlot >= 0 ? sameSurfaceSlot : (freeSlot >= 0 ? freeSlot : oldest);
+        uint64_t tok = 0;
+        for (uint32_t tries = 0; tries < 8u; tries++) {
+            const uint64_t cand = makeGrantToken(nextNonce());
+            bool dup = false;
+            for (uint32_t i = 0; i < kGrantCapacity; i++) {
+                if (static_cast<int>(i) != slot && entries[i].active && entries[i].token == cand) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) { tok = cand; break; }
+        }
+        if (!tok) return 0;
+        Grant &dst = entries[slot];
+        dst = Grant{};
+        dst.active = true;
+        dst.token = tok;
+        dst.entrySerial = entrySerial;
+        dst.iosurfaceId = iosurfaceId;
+        dst.plane = plane;
+        dst.boBytes = boBytes;
+        dst.boIdx = boIdx;
+        dst.lastUse = ++clock;
+        return tok;
+    }
+
+    const Grant *lookup(uint64_t token, uint64_t requestedBytes) {
+        if (!isGrantToken(token) || !requestedBytes || (requestedBytes & 4095ull)) return nullptr;
+        for (uint32_t i = 0; i < kGrantCapacity; i++) {
+            Grant &g = entries[i];
+            if (g.active && g.token == token && g.boBytes == requestedBytes) {
+                g.lastUse = ++clock;
+                return &g;
+            }
+        }
+        return nullptr;
+    }
+
+    void revokeByToken(uint64_t token) {
+        for (uint32_t i = 0; i < kGrantCapacity; i++) {
+            if (entries[i].active && entries[i].token == token)
+                entries[i] = Grant{};
+        }
+    }
+
+    void clear() {
+        for (uint32_t i = 0; i < kGrantCapacity; i++) entries[i] = Grant{};
+        clock = 0;
+    }
 };
 
 class Table {
@@ -39,6 +230,7 @@ public:
     uint64_t vramBytes = 0;
     uint64_t clock = 0;
     uint64_t nextGeneration = 0;
+    uint64_t nextEntrySerial = 0;
     uint32_t count = 0;
     uint32_t publishes = 0;
     uint32_t hits = 0;
@@ -50,11 +242,24 @@ public:
         return (bytes + 4095u) & ~4095u;
     }
 
+    // Legacy v1 lookup (matches only unverified lab entries; isolated from v2 verified entries).
     int findSlot(uint32_t iosurfaceId, uint32_t plane) const {
         if (!iosurfaceId) return -1;
         for (uint32_t i = 0; i < kCapacity; i++) {
             const Entry &e = entries[i];
-            if (e.active && e.iosurfaceId == iosurfaceId && e.plane == plane)
+            if (e.active && !e.verified && e.iosurfaceId == iosurfaceId && e.plane == plane)
+                return static_cast<int>(i);
+        }
+        return -1;
+    }
+
+    // Hardened v2 lookup: requires exact (iosurfaceId, plane) AND matching BackingProof.
+    int findSlotVerified(uint32_t iosurfaceId, uint32_t plane, const BackingProof &proof) const {
+        if (!iosurfaceId || !proof.valid()) return -1;
+        for (uint32_t i = 0; i < kCapacity; i++) {
+            const Entry &e = entries[i];
+            if (e.active && e.verified && e.iosurfaceId == iosurfaceId && e.plane == plane &&
+                e.proof.equals(proof))
                 return static_cast<int>(i);
         }
         return -1;
@@ -70,6 +275,18 @@ public:
         return best;
     }
 
+    int pickVictimForOwner(uint32_t ownerTag, int skipSlot = -1) const {
+        if (!ownerTag) return -1;
+        int best = -1;
+        for (uint32_t i = 0; i < kCapacity; i++) {
+            if (static_cast<int>(i) == skipSlot || !entries[i].active || entries[i].ownerTag != ownerTag)
+                continue;
+            if (best < 0 || entries[i].lastUse < entries[best].lastUse)
+                best = static_cast<int>(i);
+        }
+        return best;
+    }
+
     int dropSlot(int slot) {
         if (slot < 0 || slot >= static_cast<int>(kCapacity) || !entries[slot].active) return -1;
         const int oldBo = entries[slot].boIdx;
@@ -79,6 +296,224 @@ public:
         return oldBo;
     }
 
+    template <typename FreeFn>
+    uint32_t releaseOwner(uint32_t ownerTag, FreeFn &&freeBo) {
+        if (!ownerTag) return 0u;
+        uint32_t dropped = 0u;
+        for (uint32_t i = 0; i < kCapacity; i++) {
+            if (!entries[i].active) continue;
+            if (entries[i].ownerTag == ownerTag) {
+                const int oldBo = dropSlot(static_cast<int>(i));
+                if (oldBo >= 0) freeBo(oldBo);
+                dropped++;
+            } else if (entries[i].lastConsumerTag == ownerTag) {
+                entries[i].lastConsumerTag = 0u;
+                entries[i].consumerObserved = false;
+            }
+        }
+        return dropped;
+    }
+
+    // Hardened v2 reserve: binds slot to (iosurfaceId, plane, proof) and immediately
+    // unpublishes any previous generation so consumers cannot read in-flight producer writes.
+    template <typename AllocFn, typename FreeFn>
+    bool reserveVerified(uint32_t iosurfaceId, uint32_t plane, uint32_t format, uint32_t width, uint32_t height,
+                         uint32_t payloadBytes, uint32_t ownerTag, const BackingProof &proof,
+                         AllocFn &&allocBo, FreeFn &&freeBo, VerifiedResult *out) {
+        if (!iosurfaceId || plane > 7u || !width || !height || !payloadBytes ||
+            payloadBytes > kMaxSingleBytes || !ownerTag || !proof.valid())
+            return false;
+        const uint32_t needBytes = alignPage(payloadBytes);
+        if (!needBytes || needBytes > kMaxSingleBytes || proof.backingBytes < needBytes)
+            return false;
+
+        int slot = findSlotVerified(iosurfaceId, plane, proof);
+        if (slot >= 0) {
+            Entry &e = entries[slot];
+            if (e.ownerTag != ownerTag) return false;
+            // Re-reserving means the producer is about to overwrite the VRAM BO.
+            // Unpublish immediately so no consumer can sample uncommitted writes.
+            e.published = false;
+            e.generation = 0;
+            if (e.boBytes == needBytes && e.boIdx >= 0) {
+                if (e.width != width || e.height != height || e.format != format || e.payloadBytes != payloadBytes) {
+                    e.width = width;
+                    e.height = height;
+                    e.format = format;
+                    e.payloadBytes = payloadBytes;
+                    e.consumerObserved = false;
+                    e.lastConsumerTag = 0;
+                }
+                e.lastUse = ++clock;
+                if (out) {
+                    out->boBytes = e.boBytes;
+                    out->generation = 0;
+                    out->entrySerial = e.entrySerial;
+                    out->boIdx = e.boIdx;
+                    out->consumerObserved = e.consumerObserved;
+                }
+                return true;
+            }
+            const int oldBo = dropSlot(slot);
+            if (oldBo >= 0) freeBo(oldBo);
+        }
+
+        if (nextEntrySerial == UINT64_MAX) return false;
+
+        // Enforce per-owner slot and VRAM quotas before touching other owners' live entries.
+        uint32_t ownerSlots = 0u;
+        uint64_t ownerVram = 0ull;
+        for (uint32_t i = 0; i < kCapacity; i++) {
+            if (entries[i].active && entries[i].ownerTag == ownerTag) {
+                ownerSlots++;
+                ownerVram += entries[i].boBytes;
+            }
+        }
+        while (ownerSlots >= kMaxSlotsPerOwner || ownerVram + needBytes > kMaxVramBytesPerOwner) {
+            const int victim = pickVictimForOwner(ownerTag);
+            if (victim < 0) return false;
+            ownerVram -= entries[victim].boBytes;
+            ownerSlots--;
+            const int oldBo = dropSlot(victim);
+            evictions++;
+            if (oldBo >= 0) freeBo(oldBo);
+        }
+
+        while (count >= kCapacity || vramBytes + needBytes > kMaxTotalVramBytes) {
+            const int victim = pickVictim(-1);
+            if (victim < 0) return false;
+            const int oldBo = dropSlot(victim);
+            evictions++;
+            if (oldBo >= 0) freeBo(oldBo);
+        }
+
+        int freeSlot = -1;
+        for (uint32_t i = 0; i < kCapacity; i++) {
+            if (!entries[i].active) { freeSlot = static_cast<int>(i); break; }
+        }
+        if (freeSlot < 0) return false;
+
+        int boIdx = allocBo(needBytes);
+        while (boIdx < 0 && count > 0) {
+            int victim = pickVictimForOwner(ownerTag);
+            if (victim < 0) victim = pickVictim(-1);
+            if (victim < 0) break;
+            const int oldBo = dropSlot(victim);
+            evictions++;
+            if (oldBo >= 0) freeBo(oldBo);
+            boIdx = allocBo(needBytes);
+        }
+        if (boIdx < 0) return false;
+
+        Entry &e = entries[freeSlot];
+        e = Entry{};
+        e.active = true;
+        e.published = false;
+        e.verified = true;
+        e.consumerObserved = false;
+        e.iosurfaceId = iosurfaceId;
+        e.plane = plane;
+        e.format = format;
+        e.width = width;
+        e.height = height;
+        e.payloadBytes = payloadBytes;
+        e.boBytes = needBytes;
+        e.publishedSeed = 0;
+        e.ownerTag = ownerTag;
+        e.lastConsumerTag = 0;
+        e.boIdx = boIdx;
+        e.entrySerial = ++nextEntrySerial;
+        e.generation = 0;
+        e.lastUse = ++clock;
+        e.proof = proof;
+        vramBytes += needBytes;
+        count++;
+        if (out) {
+            out->boBytes = needBytes;
+            out->generation = 0;
+            out->entrySerial = e.entrySerial;
+            out->boIdx = boIdx;
+            out->consumerObserved = false;
+        }
+        return true;
+    }
+
+    bool publishVerified(uint32_t iosurfaceId, uint32_t plane, uint32_t format, uint32_t width, uint32_t height,
+                         uint32_t payloadBytes, uint32_t seed, uint32_t ownerTag, const BackingProof &proof,
+                         VerifiedResult *out) {
+        if (!ownerTag || !proof.valid()) return false;
+        const int slot = findSlotVerified(iosurfaceId, plane, proof);
+        if (slot < 0) return false;
+        Entry &e = entries[slot];
+        if (e.ownerTag != ownerTag || e.boIdx < 0 || e.width != width || e.height != height ||
+            e.format != format || e.payloadBytes != payloadBytes)
+            return false;
+        if (nextGeneration == UINT64_MAX) {
+            e.published = false;
+            return false;
+        }
+        e.publishedSeed = seed;
+        e.published = true;
+        e.generation = ++nextGeneration;
+        e.lastUse = ++clock;
+        publishes++;
+        if (out) {
+            out->boBytes = e.boBytes;
+            out->generation = e.generation;
+            out->entrySerial = e.entrySerial;
+            out->boIdx = e.boIdx;
+            out->consumerObserved = e.consumerObserved;
+        }
+        return true;
+    }
+
+    bool queryVerified(uint32_t iosurfaceId, uint32_t plane, uint32_t format, uint32_t width, uint32_t height,
+                       uint32_t payloadBytes, uint32_t currentSeed, uint32_t callerOwnerTag,
+                       const BackingProof &proof, VerifiedResult *out) {
+        if (!callerOwnerTag || !proof.valid()) { misses++; return false; }
+        const int slot = findSlotVerified(iosurfaceId, plane, proof);
+        if (slot < 0) { misses++; return false; }
+        Entry &e = entries[slot];
+        if (!e.published || e.boIdx < 0 || e.width != width || e.height != height ||
+            e.format != format || e.payloadBytes != payloadBytes || e.publishedSeed != currentSeed) {
+            misses++;
+            return false;
+        }
+        if (callerOwnerTag != e.ownerTag) {
+            e.consumerObserved = true;
+            e.lastConsumerTag = callerOwnerTag;
+        }
+        e.lastUse = ++clock;
+        hits++;
+        if (out) {
+            out->boBytes = e.boBytes;
+            out->generation = e.generation;
+            out->entrySerial = e.entrySerial;
+            out->boIdx = e.boIdx;
+            out->consumerObserved = e.consumerObserved;
+        }
+        return true;
+    }
+
+    // Look up a verified v2 entry by its monotonic entrySerial for grant-backed import.
+    int lookupBoBySerial(uint64_t entrySerial, uint32_t iosurfaceId, uint32_t plane,
+                         uint64_t requestedBytes, uint32_t callerOwnerTag) {
+        if (!entrySerial || !iosurfaceId || !callerOwnerTag) return -1;
+        for (uint32_t i = 0; i < kCapacity; i++) {
+            Entry &e = entries[i];
+            if (!e.active || !e.verified || e.entrySerial != entrySerial ||
+                e.iosurfaceId != iosurfaceId || e.plane != plane)
+                continue;
+            if (e.boIdx < 0 || e.boBytes != requestedBytes) return -1;
+            if (!e.published && e.ownerTag != callerOwnerTag) return -1;
+            e.lastUse = ++clock;
+            imports++;
+            return e.boIdx;
+        }
+        return -1;
+    }
+
+    // Legacy v1 lab-only reserve/publish/query/import (numeric-ID keyed, isolated from v2).
     template <typename AllocFn, typename FreeFn>
     bool reserve(uint32_t iosurfaceId, uint32_t plane, uint32_t format, uint32_t width, uint32_t height,
                  uint32_t payloadBytes, uint32_t ownerTag, AllocFn &&allocBo, FreeFn &&freeBo,
@@ -92,14 +527,14 @@ public:
         if (slot >= 0) {
             Entry &e = entries[slot];
             if (e.ownerTag != ownerTag) return false;
+            e.published = false;
+            e.generation = 0;
             if (e.boBytes == needBytes && e.boIdx >= 0) {
                 if (e.width != width || e.height != height || e.format != format || e.payloadBytes != payloadBytes) {
                     e.width = width;
                     e.height = height;
                     e.format = format;
                     e.payloadBytes = payloadBytes;
-                    e.published = false;
-                    e.generation = 0;
                 }
                 e.lastUse = ++clock;
                 if (outBoBytes) *outBoBytes = e.boBytes;
@@ -136,8 +571,10 @@ public:
         if (boIdx < 0) return false;
 
         Entry &e = entries[freeSlot];
+        e = Entry{};
         e.active = true;
         e.published = false;
+        e.verified = false;
         e.iosurfaceId = iosurfaceId;
         e.plane = plane;
         e.format = format;
