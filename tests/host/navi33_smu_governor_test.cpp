@@ -321,6 +321,63 @@ void testInteractiveDesktopWakeupAndHold() {
     assert(dDown.shouldApply && dDown.newTier == 2u && dDown.targetMaxMhz == 1000u && dDown.targetMinMhz == 255u);
 }
 
+void testHeavyMultiClientBurstToHotStepTier() {
+    State s{};
+    Config cfg{};
+    cfg.startEnabled = true;
+    init(s, cfg);
+    recordApplyResult(s, true, 600u, true, 255u);
+
+    // 1. Sustained multi-client 100 Hz burst (20 submits/50ms, 22% busy, cool 60 C):
+    //    tick 1 immediately jumps to 1500 MHz (soft-min 1000), and after kHotUpHoldTicks
+    //    sustained ticks steps cleanly to the first hot tier (2100 MHz, soft-min 1500)
+    //    without jumping to 2900 MHz.
+    Decision d1 = step(s, makeSample(22u, 20u, 20u, 4000u, 60u));
+    assert(d1.shouldApply && d1.newTier == 3u && d1.targetMaxMhz == 1500u && d1.targetMinMhz == 1000u);
+    recordApplyResult(s, true, d1.targetMaxMhz, d1.syncSoftMin, d1.targetMinMhz);
+    for (uint32_t i = 1u; i + 1u < kHotUpHoldTicks; ++i) {
+        Decision dHold = step(s, makeSample(22u, 20u, 20u, 4000u, 60u));
+        assert(!dHold.shouldApply && s.currentTier == 3u);
+    }
+    Decision dBoost = step(s, makeSample(22u, 20u, 20u, 4000u, 60u));
+    assert(dBoost.shouldApply && dBoost.newTier == 4u && dBoost.targetMaxMhz == 2100u && dBoost.targetMinMhz == 1500u);
+    recordApplyResult(s, true, dBoost.targetMaxMhz, dBoost.syncSoftMin, dBoost.targetMinMhz);
+
+    // 2. Holds 2100 MHz steadily while the heavy burst continues and hotspot stays < 75 C.
+    for (uint32_t i = 0u; i < kHotDownHoldTicks + 10u; ++i) {
+        Decision dKeep = step(s, makeSample(22u, 20u, 20u, 4000u, 62u));
+        assert(!dKeep.shouldApply && s.currentTier == 4u && dKeep.targetMaxMhz == 2100u && dKeep.targetMinMhz == 1500u);
+    }
+
+    // 3. Thermal block (>= 75 C) immediately stops holding 2100 MHz and steps down to 1500 MHz
+    //    in kHotDownHoldTicks with soft-min dropped to hwMinMhz (255).
+    for (uint32_t i = 0u; i + 1u < kHotDownHoldTicks; ++i) {
+        Decision dWarm = step(s, makeSample(22u, 20u, 20u, 4000u, 76u));
+        assert(s.currentTier == 4u && dWarm.targetMinMhz == 255u);
+        if (dWarm.shouldApply) recordApplyResult(s, true, dWarm.targetMaxMhz, dWarm.syncSoftMin, dWarm.targetMinMhz);
+    }
+    Decision dCool = step(s, makeSample(22u, 20u, 20u, 4000u, 76u));
+    assert(dCool.shouldApply && dCool.newTier == 3u && dCool.targetMaxMhz == 1500u && dCool.targetMinMhz == 255u);
+    recordApplyResult(s, true, dCool.targetMaxMhz, dCool.syncSoftMin, dCool.targetMinMhz);
+
+    // 4. While warm (>= 75 C), heavyBurst cannot re-enter 2100 MHz.
+    for (uint32_t i = 0u; i < kHotUpHoldTicks + 4u; ++i) {
+        Decision dBlocked = step(s, makeSample(22u, 20u, 20u, 4000u, 76u));
+        assert(!dBlocked.shouldApply && s.currentTier == 3u);
+    }
+
+    // 5. Once cooled back to 60 C and burst stops (submits drops to 4), 2100 MHz exits to 1500 MHz in kHotDownHoldTicks.
+    s.currentTier = 4u;
+    s.appliedMaxMhz = 2100u;
+    s.appliedMinMhz = 1500u;
+    for (uint32_t i = 0u; i + 1u < kHotDownHoldTicks; ++i) {
+        Decision dCalm = step(s, makeSample(22u, 4u, 4u, 1000u, 60u));
+        assert(!dCalm.shouldApply && s.currentTier == 4u);
+    }
+    Decision dStepDown = step(s, makeSample(22u, 4u, 4u, 1000u, 60u));
+    assert(dStepDown.shouldApply && dStepDown.newTier == 3u && dStepDown.targetMaxMhz == 1500u && dStepDown.targetMinMhz == 1000u);
+}
+
 } // namespace
 
 int main() {
@@ -331,5 +388,6 @@ int main() {
     testThermalProtection();
     testNonIrqFallbackAndLiveConfigure();
     testInteractiveDesktopWakeupAndHold();
+    testHeavyMultiClientBurstToHotStepTier();
     return 0;
 }

@@ -89,7 +89,7 @@ typedef int (*rn_bridge_shared_surface_v2_fn)(const struct rn_uc_shared_surface_
 #define RN_VK_IMAGE_CACHE_COUNT 1024
 #define RN_VK_IMAGE_CACHE_BYTES (96u << 20)
 #define RN_VK_IMAGE_CACHE_STAGE_BYTES (48u << 20)
-#define RN_VK_IMAGE_CACHE_HOST_IMPORT_BYTES (384u << 20)
+#define RN_VK_IMAGE_CACHE_HOST_IMPORT_BYTES (512u << 20)
 // The alive check is a kernel call: a scan asks it about at most this many candidates that passed every cheap test.
 #define RN_VK_RECYCLE_LOOKUPS 16
 #define RN_VK_STAGE_POOL_COUNT 24
@@ -406,8 +406,8 @@ static void configure_vk_env(void) {
 // properties) at the long-standing defaults; the ceiling keeps large cards
 // from pinning more than the desktop ever needed. Pressure adaptivity comes
 // from the purge-on-failure path, uniformly.
-#define RN_VK_CACHE_HEAP_FRACTION 18
-#define RN_VK_CACHE_CEILING_BYTES (512u << 20)
+#define RN_VK_CACHE_HEAP_FRACTION 12
+#define RN_VK_CACHE_CEILING_BYTES (768u << 20)
 static size_t rn_vk_cache_budget(const VkPhysicalDeviceMemoryProperties *mp, size_t overrideBytes, int stage) {
     if (overrideBytes) return overrideBytes;
     uint64_t deviceLocal = 0;
@@ -3918,16 +3918,32 @@ static void image_cache_trim_host_bindings(rn_vk *vk) {
     }
 }
 
-static int image_cache_purge_host_bindings(rn_vk *vk) {
+static int image_cache_purge_host_bindings(rn_vk *vk, size_t minFreeBytes) {
     int freedAny = 0;
+    size_t freedBytes = 0;
     for (;;) {
         rn_detached_host_bindings detached[32];
         unsigned dn = 0;
         pthread_mutex_lock(&vk->renderPoolLock);
-        for (unsigned i = 0; i < RN_VK_IMAGE_CACHE_COUNT && dn < 32; i++) {
-            rn_vk_image *idle = vk->imageCache[i];
-            if (!idle || !image_host_binding_bytes(idle)) continue;
-            image_detach_cached_host_bindings_locked(vk, idle, &detached[dn++]);
+        if (minFreeBytes == SIZE_MAX) {
+            for (unsigned i = 0; i < RN_VK_IMAGE_CACHE_COUNT && dn < 32; i++) {
+                rn_vk_image *idle = vk->imageCache[i];
+                if (!idle || !image_host_binding_bytes(idle)) continue;
+                freedBytes += image_detach_cached_host_bindings_locked(vk, idle, &detached[dn++]);
+            }
+        } else {
+            while (freedBytes < minFreeBytes && dn < 32) {
+                unsigned oldestHost = RN_VK_IMAGE_CACHE_COUNT;
+                for (unsigned i = 0; i < RN_VK_IMAGE_CACHE_COUNT; i++) {
+                    rn_vk_image *idle = vk->imageCache[i];
+                    if (!idle || !image_host_binding_bytes(idle)) continue;
+                    if (oldestHost == RN_VK_IMAGE_CACHE_COUNT ||
+                        idle->cacheAge < vk->imageCache[oldestHost]->cacheAge)
+                        oldestHost = i;
+                }
+                if (oldestHost == RN_VK_IMAGE_CACHE_COUNT) break;
+                freedBytes += image_detach_cached_host_bindings_locked(vk, vk->imageCache[oldestHost], &detached[dn++]);
+            }
         }
         pthread_mutex_unlock(&vk->renderPoolLock);
         if (!dn) break;
@@ -3938,6 +3954,7 @@ static int image_cache_purge_host_bindings(rn_vk *vk) {
             if (detached[i].surfaceOwner && detached[i].releaseSurfaceOwner)
                 detached[i].releaseSurfaceOwner(detached[i].surfaceOwner);
         }
+        if (freedBytes >= minFreeBytes) break;
     }
     const int drained = reclaim_drain(vk);
     return freedAny || drained;
@@ -4862,8 +4879,15 @@ rn_vk_buffer *rn_vk_image_host_import(rn_vk *vk, rn_vk_image *img, void *address
     if (!root->hostImport) {
         rn_import_status status = RN_IMPORT_STATUS_INELIGIBLE;
         root->hostImport = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_READ_ONLY, &status);
-        if (!root->hostImport && status == RN_IMPORT_STATUS_TRANSIENT && image_cache_purge_host_bindings(vk))
-            root->hostImport = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_READ_ONLY, &status);
+        if (!root->hostImport && status == RN_IMPORT_STATUS_TRANSIENT) {
+            const size_t targetFree = (bytes <= (SIZE_MAX / 4u) && bytes * 4u > (64u << 20))
+                ? bytes * 4u : (64u << 20);
+            if (image_cache_purge_host_bindings(vk, targetFree))
+                root->hostImport = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_READ_ONLY, &status);
+            if (!root->hostImport && status == RN_IMPORT_STATUS_TRANSIENT &&
+                image_cache_purge_host_bindings(vk, SIZE_MAX))
+                root->hostImport = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_READ_ONLY, &status);
+        }
         root->hostImportAddress = address;
         root->hostImportBytes = bytes;
         root->hostImportRefused = !root->hostImport && status == RN_IMPORT_STATUS_INELIGIBLE;
@@ -4886,8 +4910,15 @@ rn_vk_buffer *rn_vk_image_host_writeback(rn_vk *vk, rn_vk_image *img, void *addr
     if (!root->hostWriteback) {
         rn_import_status status = RN_IMPORT_STATUS_INELIGIBLE;
         root->hostWriteback = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_WRITEBACK, &status);
-        if (!root->hostWriteback && status == RN_IMPORT_STATUS_TRANSIENT && image_cache_purge_host_bindings(vk))
-            root->hostWriteback = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_WRITEBACK, &status);
+        if (!root->hostWriteback && status == RN_IMPORT_STATUS_TRANSIENT) {
+            const size_t targetFree = (bytes <= (SIZE_MAX / 4u) && bytes * 4u > (64u << 20))
+                ? bytes * 4u : (64u << 20);
+            if (image_cache_purge_host_bindings(vk, targetFree))
+                root->hostWriteback = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_WRITEBACK, &status);
+            if (!root->hostWriteback && status == RN_IMPORT_STATUS_TRANSIENT &&
+                image_cache_purge_host_bindings(vk, SIZE_MAX))
+                root->hostWriteback = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_WRITEBACK, &status);
+        }
         root->hostWritebackAddress = address;
         root->hostWritebackBytes = bytes;
         root->hostWritebackRefused = !root->hostWriteback && status == RN_IMPORT_STATUS_INELIGIBLE;

@@ -32,6 +32,8 @@ constexpr uint32_t kHotUpBusyPct = 60u;
 constexpr uint32_t kInteractiveDesktopMhz = 1500u;
 constexpr uint32_t kInteractiveBurstSubmits = 3u;
 constexpr uint32_t kInteractiveBurstBusyPct = 15u;
+constexpr uint32_t kHeavyBurstSubmits = 15u;
+constexpr uint32_t kHeavyBurstBusyPct = 15u;
 constexpr uint32_t kFloorWakeBusyPct = 35u;
 
 // Downward anti-oscillation and hot-zone hysteresis thresholds
@@ -227,6 +229,8 @@ inline Decision step(State &s, const Sample &sample) {
     bool hasCoolTier = false;
     uint32_t desktopTier = 0u;
     bool hasDesktopTier = false;
+    uint32_t hotStepTier = 0u;
+    bool hasHotStepTier = false;
     for (uint32_t t = 0u; t < s.tierCount; ++t) {
         if (s.tiers[t] < kHotTierMhz) {
             highestCoolTier = t;
@@ -236,12 +240,18 @@ inline Decision step(State &s, const Sample &sample) {
                 hasDesktopTier = true;
             }
         } else {
+            if (!hasHotStepTier) {
+                hotStepTier = t;
+                hasHotStepTier = true;
+            }
             break;
         }
     }
 
     const bool interactiveBurst =
         (sample.submits >= kInteractiveBurstSubmits && busyPct >= kInteractiveBurstBusyPct);
+    const bool heavyBurst =
+        (sample.submits >= kHeavyBurstSubmits && busyPct >= kHeavyBurstBusyPct);
     const bool floorWake =
         (currTier == 0u && s.tiers[currTier] < kInteractiveDesktopMhz && busyPct >= kFloorWakeBusyPct);
 
@@ -281,12 +291,19 @@ inline Decision step(State &s, const Sample &sample) {
                 proposedTier < desktopTier) {
                 proposedTier = desktopTier;
             }
+            if (hasHotStepTier && !thermalHotBlocked && heavyBurst &&
+                currTier < hotStepTier && proposedTier < hotStepTier) {
+                proposedTier = hotStepTier;
+            }
         }
 
         // Entering or climbing within hot tiers (>= kHotTierMhz) requires genuine
-        // sustained heavy load (>= kHotUpBusyPct) and thermal headroom (< kThermalHotBlockC).
+        // sustained heavy load (>= kHotUpBusyPct, or sustained multi-client heavy
+        // compositing bursts for the first hot tier) and thermal headroom (< kThermalHotBlockC).
+        const bool allowHeavyHotStep =
+            hasHotStepTier && heavyBurst && proposedTier == hotStepTier && !thermalHotBlocked;
         if (proposedTier > currTier && s.tiers[proposedTier] >= kHotTierMhz &&
-            (busyPct < kHotUpBusyPct || thermalHotBlocked)) {
+            ((busyPct < kHotUpBusyPct && !allowHeavyHotStep) || thermalHotBlocked)) {
             if (hasCoolTier && s.tiers[currTier] < kHotTierMhz && highestCoolTier > currTier) {
                 proposedTier = highestCoolTier;
             } else {
@@ -317,9 +334,12 @@ inline Decision step(State &s, const Sample &sample) {
             } else {
                 s.idleCount = 0u;
                 if (currTier > 0u && s.tiers[currTier] >= kHotTierMhz) {
-                    // Hot tiers exit quickly whenever load drops below kHotDownThresholdPct
-                    // without projected-load blocking, preventing desktop trapping at high power.
-                    if (busyPct <= kHotDownThresholdPct) {
+                    // Hold the first hot tier steadily while sustained multi-client
+                    // 100 Hz compositing bursts persist with thermal headroom;
+                    // otherwise exit hot tiers quickly without projected-load blocking.
+                    if (hasHotStepTier && currTier == hotStepTier && heavyBurst && !thermalHotBlocked) {
+                        s.downHoldCount = 0u;
+                    } else if (busyPct <= kHotDownThresholdPct) {
                         s.downHoldCount++;
                     } else {
                         s.downHoldCount = 0u;

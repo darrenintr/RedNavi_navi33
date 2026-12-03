@@ -1537,8 +1537,8 @@ static void test_cache_budget(void) {
     // Large cards are capped; small cards are floored; explicit overrides win.
     mp.memoryHeaps[0].size = UINT64_C(64) << 30;
     mp.memoryHeaps[1].size = 0;
-    assert(rn_vk_cache_budget(&mp, 0, 0) == (512u << 20));
-    assert(rn_vk_cache_budget(&mp, 0, 1) == (256u << 20));
+    assert(rn_vk_cache_budget(&mp, 0, 0) == RN_VK_CACHE_CEILING_BYTES);
+    assert(rn_vk_cache_budget(&mp, 0, 1) == RN_VK_CACHE_CEILING_BYTES / 2);
     mp.memoryHeaps[0].size = UINT64_C(1) << 30;
     assert(rn_vk_cache_budget(&mp, 0, 0) == RN_VK_IMAGE_CACHE_BYTES);
     assert(rn_vk_cache_budget(&mp, 64u << 20, 0) == (64u << 20));
@@ -3569,6 +3569,29 @@ static void test_host_import_budget_and_transient_retry(void) {
     rn_vk_image_destroy(&svk, upSurf); // 8 MiB + 4 MiB > 10 MiB -> trims older liveSurf (8 MiB), keeps upSurf (4 MiB)
     assert(svk.imageCacheHostImportBytes == (4u << 20));
     assert(liveRefs == 0 && !liveSurf->hostWriteback && upSurf->hostWriteback == rw);
+    assert(image_cache_purge(&svk));
+    assert(svk.imageCacheBytes == 0 && svk.imageCacheStageBytes == 0 && svk.imageCacheHostImportBytes == 0);
+    assert(hostImportBudgetMock.liveBytes == 0);
+
+    // 5. Bounded LRU transient purge frees oldest cold host bindings (>= 64 MiB)
+    //    and preserves newer hot cached bindings instead of wiping the whole cache.
+    svk.cacheBytesLimit = 128u << 20;
+    hostImportBudgetMock.capBytes = 72u << 20;
+    rn_vk_image *coldSurf = cached_surface(0, 16, 96);
+    coldSurf->surfId = 104;
+    rn_vk_image *hotSurf = cached_surface(0, 16, 96);
+    hotSurf->surfId = 105;
+    assert(rn_vk_image_host_writeback(&svk, coldSurf, (void *)(uintptr_t)0x4000000, 64u << 20));
+    assert(rn_vk_image_host_writeback(&svk, hotSurf, (void *)(uintptr_t)0x8000000, 8u << 20));
+    rn_vk_image_destroy(&svk, coldSurf);
+    rn_vk_image_destroy(&svk, hotSurf);
+    assert(svk.imageCacheHostImportBytes == (72u << 20));
+    rn_vk_image *nextSurf = cached_surface(0, 16, 96);
+    nextSurf->surfId = 106;
+    assert(rn_vk_image_host_writeback(&svk, nextSurf, (void *)(uintptr_t)0x9000000, 4u << 20));
+    assert(!coldSurf->hostWriteback && hotSurf->hostWriteback != NULL);
+    assert(svk.imageCacheHostImportBytes == (8u << 20));
+    rn_vk_image_destroy(&svk, nextSurf);
     assert(image_cache_purge(&svk));
     assert(svk.imageCacheBytes == 0 && svk.imageCacheStageBytes == 0 && svk.imageCacheHostImportBytes == 0);
     assert(hostImportBudgetMock.liveBytes == 0);

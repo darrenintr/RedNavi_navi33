@@ -31,13 +31,13 @@ namespace rn_navi33 { namespace shared_surface {
 constexpr uint32_t kCapacity = 512u;
 constexpr uint32_t kInterestCapacity = 1024u;
 constexpr uint32_t kProducerSeenCapacity = 1024u;
-constexpr uint64_t kMaxTotalVramBytes = 1024ull << 20;
+constexpr uint64_t kMaxTotalVramBytes = 2048ull << 20;
 constexpr uint32_t kMaxSingleBytes = 128u << 20;
 constexpr uint32_t kMaxBackingBytes = 256u << 20;
 constexpr uint32_t kMaxBackingSamples = 8u;
-constexpr uint32_t kMaxSlotsPerOwner = 192u;
-constexpr uint64_t kMaxVramBytesPerOwner = 512ull << 20;
-constexpr uint64_t kStaleClockDelta = 32768ull;
+constexpr uint32_t kMaxSlotsPerOwner = 256u;
+constexpr uint64_t kMaxVramBytesPerOwner = 1024ull << 20;
+constexpr uint64_t kStaleClockDelta = 16384ull;
 
 constexpr uint32_t kGrantCapacity = 512u;
 constexpr uint64_t kGrantTag = (1ull << 62) | (1ull << 61);

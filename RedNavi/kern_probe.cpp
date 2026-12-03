@@ -961,8 +961,8 @@ class RedNaviProbe : public IOService {
     bool navi33SharedSurfaceDemandOnly {true};
     bool navi33SharedSurfaceLabEnabled {false};
     uint64_t hostImportBytes {0};
-    uint64_t hostImportBudget {1024ull << 20};            // wired userptr/host-import cap (boot-arg rednavi_host_import_mb)
-    uint64_t boBudget {2048ull << 20};                    // and the most it may be: wired memory is not swappable (boot-arg rednavi_bo_budget_mb)
+    uint64_t hostImportBudget {2048ull << 20};            // wired userptr/host-import cap (boot-arg rednavi_host_import_mb)
+    uint64_t boBudget {4096ull << 20};                    // and the most it may be: wired memory is not swappable (boot-arg rednavi_bo_budget_mb)
     uint32_t boCount {0};
     uint32_t gartNextPage {16};                    // the first pages of the window are used by the boot-time tests
     struct rn_gmc gmcLive {};
@@ -1015,6 +1015,7 @@ class RedNaviProbe : public IOService {
     bool navi33VmEnabled {false};                // the boot-arg rednavi_navi33_vm=1
     bool navi33VmReady {false};                  // the pool is there and the contexts are programmed
     rn_navi33::vm::VmMapped navi33VmMapped;      // the pages a connection has mapped, one counter per virtual VM slot
+    bool navi33VmDirtyInv[rn_navi33::vm::kMaxVms + 1] {}; // slot has flushed VA_MAP PTEs awaiting coalesced TLB invalidation on next submit (under boLock)
     uint32_t navi33VmMapRollbacks {0};           // the mappings that failed and were taken back (checkpoint 0.0.98)
     uint32_t navi33VmMapRollbackPages {0};       // the pages whose entries were taken back
     uint32_t navi33VmMapRollbackTables {0};      // the table pages that went back to the pool (checkpoint 0.0.100)
@@ -1123,6 +1124,7 @@ class RedNaviProbe : public IOService {
     bool irqSleepEnabled {true};                   // sleep in kernel wait queue on GPU EOP (rednavi_irq_sleep, default 1; 0 reverts to hybrid poll)
     bool vmPublishMaps {false};                    // publish IORegistry VM telemetry on every map/unmap (rednavi_vm_publish_maps, default 0)
     bool navi33LazyVmInv {false};                  // opt-in: skip MES TLB invalidate on pure invalid->valid leaf maps (rednavi_navi33_lazy_vm_inv, default 0)
+    bool navi33DeferMapInv {true};                 // defer & coalesce VA_MAP TLB invalidations until SUBMIT (rednavi_navi33_defer_map_inv, default 1)
     static constexpr uint32_t kMaxClients = 64;
     IOAccelRedNaviClient *vmClient[8] {};                 // legacy Navi 32 connection of each VMID
     IOAccelRedNaviClient *vmSlotClient[rn_navi33::vm::kMaxVms + 1] {}; // Navi 33 connection per virtual VM slot
@@ -5454,6 +5456,22 @@ class IOAccelRedNaviClient : public IOUserClient {
     rn_navi33::shared_surface::GrantTable *sharedGrants {nullptr}; // per-connection verified shared-VRAM import grants (guarded by `lock`)
 
     bool clientUsesSharedSync() const { return sharedSyncSlots > 0 || hasForeignFence; }
+    // Temporarily drops the per-client `lock` across blocking XNU page wiring/unwiring
+    // or BackingProof resolution while incrementing `activeWaits` so clientClose() waits
+    // before tearing down the connection. Only valid in selectors with `shareHeld == false`.
+    struct UnlockedOpGuard {
+        IOAccelRedNaviClient *client;
+        explicit UnlockedOpGuard(IOAccelRedNaviClient *c) : client(c) {
+            client->activeWaits++;
+            IOLockUnlock(client->lock);
+        }
+        ~UnlockedOpGuard() {
+            IOLockLock(client->lock);
+            client->activeWaits--;
+            if (client->closing && client->activeWaits == 0)
+                IOLockWakeup(client->lock, &client->activeWaits, false);
+        }
+    };
     void setMapSlot(uint32_t slot, const Map &m) {
         maps[slot] = m;
         if (slot + 1u > mapHighWater) mapHighWater = slot + 1u;
@@ -6367,14 +6385,39 @@ public:
                 const bool scan = in->flags == RN_BO_SCANOUT;
                 if (scan && !gpuOwner->scanoutAccessPermitted(this)) { rc = kIOReturnNotPrivileged; break; }
                 if (!scan && ((in->flags & ~(RN_BO_VRAM | RN_BO_VRAM_VISIBLE)) != 0 || in->flags == (RN_BO_VRAM | RN_BO_VRAM_VISIBLE) || in->size == 0 || in->size > RedNaviProbe::kBoMaxBytes)) break;
+                if (boUsed >= kMaxHandles) { rc = kIOReturnNoResources; break; }
+                int idx = -1;
+                if (!scan && !in->flags) {
+                    const uint32_t reqSize = static_cast<uint32_t>(in->size);
+                    {
+                        UnlockedOpGuard unlock(this);
+                        idx = gpuOwner->createHostBo(reqSize, false, false);   // not in the GART window: the address spaces map it from its page list
+                    }
+                    if (idx < 0) { rc = kIOReturnNoResources; break; }
+                    if (closing) {
+                        {
+                            UnlockedOpGuard unlock(this);
+                            gpuOwner->destroyBo(idx);
+                        }
+                        rc = kIOReturnAborted;
+                        break;
+                    }
+                } else {
+                    idx = scan ? gpuOwner->createScanoutBo(in->pad)
+                               : gpuOwner->createVramBo(static_cast<uint32_t>(in->size), in->flags == RN_BO_VRAM_VISIBLE);
+                    if (scan) gpuOwner->publishLiveScanout();
+                    if (idx < 0) { rc = kIOReturnNoResources; break; }
+                }
                 uint32_t h = 0;
                 while (h < kMaxHandles && boIdx[h] >= 0) h++;
-                if (h == kMaxHandles) { rc = kIOReturnNoResources; break; }
-                const int idx = scan ? gpuOwner->createScanoutBo(in->pad)
-                                : in->flags ? gpuOwner->createVramBo(static_cast<uint32_t>(in->size), in->flags == RN_BO_VRAM_VISIBLE)
-                                          : gpuOwner->createHostBo(static_cast<uint32_t>(in->size), false, false);   // not in the GART window: the address spaces map it from its page list
-                if (scan) gpuOwner->publishLiveScanout();
-                if (idx < 0) { rc = kIOReturnNoResources; break; }
+                if (h == kMaxHandles) {
+                    {
+                        UnlockedOpGuard unlock(this);
+                        gpuOwner->destroyBo(idx);
+                    }
+                    rc = kIOReturnNoResources;
+                    break;
+                }
                 boIdx[h] = idx;
                 boUsed++;
                 rn_uc_bo_info *o = static_cast<rn_uc_bo_info *>(args->structureOutput);
@@ -6459,11 +6502,31 @@ public:
                 constexpr uint64_t userLimit = 1ull << 47;
                 if (!in.address || !in.size || in.size > 64ull * 1024 * 1024 ||
                     ((in.address | in.size) & 4095) || in.address >= userLimit || in.size > userLimit - in.address) break;
+                if (boUsed >= kMaxHandles) { rc = kIOReturnNoResources; break; }
+                int idx = -1;
+                {
+                    UnlockedOpGuard unlock(this);
+                    idx = gpuOwner->importHostBo(importTask, in.address, static_cast<uint32_t>(in.size), true);
+                }
+                if (idx < 0) { rc = kIOReturnNoResources; break; }
+                if (closing) {
+                    {
+                        UnlockedOpGuard unlock(this);
+                        gpuOwner->destroyBo(idx);
+                    }
+                    rc = kIOReturnAborted;
+                    break;
+                }
                 uint32_t h = 0;
                 while (h < kMaxHandles && boIdx[h] >= 0) h++;
-                if (h == kMaxHandles) { rc = kIOReturnNoResources; break; }
-                const int idx = gpuOwner->importHostBo(importTask, in.address, static_cast<uint32_t>(in.size), true);
-                if (idx < 0) { rc = kIOReturnNoResources; break; }
+                if (h == kMaxHandles) {
+                    {
+                        UnlockedOpGuard unlock(this);
+                        gpuOwner->destroyBo(idx);
+                    }
+                    rc = kIOReturnNoResources;
+                    break;
+                }
                 boIdx[h] = idx;
                 boUsed++;
                 auto &out = *static_cast<rn_uc_bo_info *>(args->structureOutput);
@@ -6484,11 +6547,31 @@ public:
                 constexpr uint64_t userLimit = 1ull << 47;
                 if (in.flags || !in.addr || !in.size || in.size > RedNaviProbe::kBoMaxBytes ||
                     ((in.addr | in.size) & 4095) || in.addr >= userLimit || in.size > userLimit - in.addr) break;
+                if (boUsed >= kMaxHandles) { rc = kIOReturnNoResources; break; }
+                int idx = -1;
+                {
+                    UnlockedOpGuard unlock(this);
+                    idx = gpuOwner->importHostBo(importTask, in.addr, static_cast<uint32_t>(in.size), false);
+                }
+                if (idx < 0) { rc = kIOReturnNoResources; break; }
+                if (closing) {
+                    {
+                        UnlockedOpGuard unlock(this);
+                        gpuOwner->destroyBo(idx);
+                    }
+                    rc = kIOReturnAborted;
+                    break;
+                }
                 uint32_t h = 0;
                 while (h < kMaxHandles && boIdx[h] >= 0) h++;
-                if (h == kMaxHandles) { rc = kIOReturnNoResources; break; }
-                const int idx = gpuOwner->importHostBo(importTask, in.addr, static_cast<uint32_t>(in.size), false);
-                if (idx < 0) { rc = kIOReturnNoResources; break; }
+                if (h == kMaxHandles) {
+                    {
+                        UnlockedOpGuard unlock(this);
+                        gpuOwner->destroyBo(idx);
+                    }
+                    rc = kIOReturnNoResources;
+                    break;
+                }
                 boIdx[h] = idx;
                 boUsed++;
                 auto &out = *static_cast<rn_uc_bo_info *>(args->structureOutput);
@@ -6509,10 +6592,14 @@ public:
                 for (uint32_t i = 0; i < scanLimit; i++) {
                     if (maps[i].used && maps[i].handle == handle) unmapsAcked = unmapSlot(i) && unmapsAcked;
                 }
-                if (unmapsAcked) gpuOwner->destroyBo(idx);
-                else gpuOwner->quarantineBo(idx);
                 boIdx[handle - 1] = -1;
                 boUsed--;
+                if (unmapsAcked) {
+                    UnlockedOpGuard unlock(this);
+                    gpuOwner->destroyBo(idx);
+                } else {
+                    gpuOwner->quarantineBo(idx);
+                }
                 rc = unmapsAcked ? kIOReturnSuccess : kIOReturnIOError;
             }
             break;
@@ -7475,8 +7562,12 @@ public:
                 }
                 rn_navi33::shared_surface::BackingProof proof {};
                 const bool requireWritable = in.op != RN_SHARED_SURF_QUERY;
-                rc = gpuOwner->resolveSharedSurfaceBackingProof(
-                    importTask, in.backing_addr, in.backing_bytes, in.bytes, requireWritable, &proof);
+                {
+                    UnlockedOpGuard unlock(this);
+                    rc = gpuOwner->resolveSharedSurfaceBackingProof(
+                        importTask, in.backing_addr, in.backing_bytes, in.bytes, requireWritable, &proof);
+                }
+                if (closing || !sharedGrants) { rc = kIOReturnAborted; break; }
                 if (rc != kIOReturnSuccess) break;
                 rc = gpuOwner->handleSharedSurfaceV2(in, proof, out, ownerTag, sharedGrants);
             } else if (sized(args, sizeof(rn_uc_shared_surface_req), sizeof(rn_uc_shared_surface_resp))) {
@@ -8029,6 +8120,7 @@ bool RedNaviProbe::navi33VmCreate(uint32_t *outSlot) {
     }
     navi33VmFlushWrites();
     navi33VmMux.setRoot(slot, root);
+    navi33VmDirtyInv[slot] = false;
     navi33VmLastSlot = slot;
     navi33VmLastRoot = root;
     navi33VmFail = 0;
@@ -8063,6 +8155,7 @@ bool RedNaviProbe::navi33VmGive(uint32_t slot, bool forceTaint) {
         if (!acked) navi33VmMux.taintHwVmid(boundVmid);
     }
     navi33VmMux.releaseSlot(slot);
+    navi33VmDirtyInv[slot] = false;
     navi33VmTakenCount = 0;             // the tree of the connection goes with it
     navi33VmMapped.clear(slot);         // the connection has nothing mapped any more
     if (acked) {
@@ -8118,6 +8211,15 @@ RedNaviProbe::VmBindStatus RedNaviProbe::navi33VmBindForSubmit(uint32_t slot, ui
         return c && c->gpuIdleLocked();
     });
     if (plan.status == rn_navi33::vm::MuxPlanStatus::AlreadyBound) {
+        if (navi33VmDirtyInv[slot]) {
+            if (!navi33VmInvalidate(plan.hwVmid, navi33VmMux.root(slot))) {
+                navi33VmMux.taintHwVmid(plan.hwVmid);
+                navi33VmFail = 3;
+                publishNavi33Vm();
+                return VmBindStatus::Failed;
+            }
+            navi33VmDirtyInv[slot] = false;
+        }
         navi33VmMux.commitBind(slot, plan.hwVmid);
         *outHwVmid = plan.hwVmid;
         return VmBindStatus::Bound;
@@ -8142,6 +8244,7 @@ RedNaviProbe::VmBindStatus RedNaviProbe::navi33VmBindForSubmit(uint32_t slot, ui
         return VmBindStatus::Failed;
     }
     if (!navi33VmMux.commitBind(slot, plan.hwVmid)) return VmBindStatus::Failed;
+    navi33VmDirtyInv[slot] = false;
     navi33VmLastSlot = slot;
     navi33VmLastRoot = root;
     navi33VmAckOk = inv.ackOk;
@@ -8189,16 +8292,21 @@ bool RedNaviProbe::navi33VmMap(uint32_t slot, int boIdx, uint32_t boPage, uint64
         done += count;
     }
     navi33VmFlushWrites();
-    // If this virtual VM is currently bound to a hardware VMID, invalidate its
-    // TLBs (unless opt-in rednavi_navi33_lazy_vm_inv=1 filled only new leaves).
-    // When unbound (hwVmid == 0), no TLBs hold stale translations for it yet;
-    // navi33VmBindForSubmit will bind and flush before any GPU submission.
+    // If this virtual VM is currently bound to a hardware VMID, defer and coalesce
+    // VA_MAP TLB invalidations until the next RN_UC_SUBMIT (navi33VmBindForSubmit),
+    // matching Linux amdgpu_vm flush-on-submit. Unmaps and rollbacks stay synchronous
+    // so stale translations can never outlive freed pages.
     const uint32_t hwVmid = navi33VmMux.hwVmid(slot);
     const uint64_t root = navi33VmMux.root(slot);
     const bool needInv = hwVmid != 0 && !(navi33LazyVmInv && navi33VmTakenCount == 0);
     bool invOk = done == pages;
-    if (invOk && hwVmid != 0) {
-        if (b.imported || needInv) invOk = navi33VmInvalidate(hwVmid, root);
+    if (invOk && hwVmid != 0 && (b.imported || needInv)) {
+        if (navi33DeferMapInv) {
+            navi33VmDirtyInv[slot] = true;
+        } else {
+            invOk = navi33VmInvalidate(hwVmid, root);
+            if (invOk) navi33VmDirtyInv[slot] = false;
+        }
     }
     if (!invOk) {
         // Remove the partial mapping before reusing any of its tables.
@@ -8206,7 +8314,8 @@ bool RedNaviProbe::navi33VmMap(uint32_t slot, int boIdx, uint32_t boPage, uint64
         navi33VmMapRollbacks++;
         navi33VmMapRollbackPages += done;
         const bool acked = navi33VmRetireTables(slot, hwVmid, navi33VmMapRollbackTables, navi33VmMapRollbackTablesHeld);
-        if (!acked) quarantineBoLocked(boIdx);
+        if (acked) navi33VmDirtyInv[slot] = false;
+        else quarantineBoLocked(boIdx);
     } else {
         navi33VmTakenCount = 0;
         navi33VmMapped.add(slot, pages);
@@ -8250,8 +8359,10 @@ bool RedNaviProbe::navi33VmMapPrt(uint32_t slot, uint64_t vaPage, uint32_t pages
         navi33VmClearEntries(slot, vaPage, done);
         navi33VmMapRollbacks++;
         navi33VmMapRollbackPages += done;
-        navi33VmRetireTables(slot, hwVmid, navi33VmMapRollbackTables, navi33VmMapRollbackTablesHeld);
+        if (navi33VmRetireTables(slot, hwVmid, navi33VmMapRollbackTables, navi33VmMapRollbackTablesHeld))
+            navi33VmDirtyInv[slot] = false;
     } else {
+        navi33VmDirtyInv[slot] = false;
         navi33VmTakenCount = 0;
         navi33VmMapped.add(slot, pages);
         navi33VmLastSlot = slot;
@@ -8269,6 +8380,7 @@ bool RedNaviProbe::navi33VmUnmap(uint32_t slot, uint64_t vaPage, uint32_t pages,
     const uint32_t hwVmid = navi33VmMux.hwVmid(slot);
     const uint32_t heldBefore = navi33VmUnmapTablesHeld;
     const bool acked = navi33VmRetireTables(slot, hwVmid, navi33VmUnmapTables, navi33VmUnmapTablesHeld);
+    if (acked) navi33VmDirtyInv[slot] = false;
     // A stale translation must never outlive any pinned or VRAM backing pages.
     const bool boHeld = !acked && boIdx >= 0 && boIdx < static_cast<int>(kBoCap) && bos && bos[boIdx].size != 0;
     if (boHeld) quarantineBoLocked(boIdx);
@@ -12758,7 +12870,7 @@ bool RedNaviProbe::start(IOService *provider) {
     if (!bos) return false;
     memset(bos, 0, sizeof(RNBo) * kBoCap);
     { uint32_t mb = 0; if (PE_parse_boot_argn("rednavi_bo_budget_mb", &mb, sizeof(mb)) && mb >= 16 && mb <= 8192) boBudget = static_cast<uint64_t>(mb) << 20; }
-    hostImportBudget = (boBudget / 2 > (1024ull << 20)) ? (1024ull << 20) : (boBudget / 2);
+    hostImportBudget = (boBudget / 2 > (2048ull << 20)) ? (2048ull << 20) : (boBudget / 2);
     { uint32_t mb = 0; if (PE_parse_boot_argn("rednavi_host_import_mb", &mb, sizeof(mb)) && mb >= 64 && mb <= 4096) hostImportBudget = static_cast<uint64_t>(mb) << 20; }
     if (hostImportBudget > boBudget) hostImportBudget = boBudget;
     queueLock = IOLockAlloc();
@@ -12777,6 +12889,7 @@ bool RedNaviProbe::start(IOService *provider) {
     { uint32_t v = 1; if (PE_parse_boot_argn("rednavi_fast_wait", &v, sizeof(v))) fastWaitEnabled = (v != 0); }
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_vm_publish_maps", &v, sizeof(v))) vmPublishMaps = (v != 0); }
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_lazy_vm_inv", &v, sizeof(v))) navi33LazyVmInv = (v != 0); }
+    { uint32_t v = 1; if (PE_parse_boot_argn("rednavi_navi33_defer_map_inv", &v, sizeof(v))) navi33DeferMapInv = (v != 0); }
     { uint32_t v = 1; if (PE_parse_boot_argn("rednavi_navi33_vm_direct_pt", &v, sizeof(v))) navi33VmDirectPt = (v != 0); }
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_host_import", &v, sizeof(v))) navi33HostImportEnabled = (v == 1); }
     navi33SharedSurfaceEnabled = navi33HostImportEnabled;
