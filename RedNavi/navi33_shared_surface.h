@@ -29,13 +29,15 @@
 namespace rn_navi33 { namespace shared_surface {
 
 constexpr uint32_t kCapacity = 256u;
-constexpr uint32_t kInterestCapacity = 256u;
-constexpr uint64_t kMaxTotalVramBytes = 1024ull << 20;
+constexpr uint32_t kInterestCapacity = 1024u;
+constexpr uint32_t kProducerSeenCapacity = 512u;
+constexpr uint64_t kMaxTotalVramBytes = 512ull << 20;
 constexpr uint32_t kMaxSingleBytes = 128u << 20;
 constexpr uint32_t kMaxBackingBytes = 256u << 20;
 constexpr uint32_t kMaxBackingSamples = 8u;
-constexpr uint32_t kMaxSlotsPerOwner = 96u;
-constexpr uint64_t kMaxVramBytesPerOwner = 512ull << 20;
+constexpr uint32_t kMaxSlotsPerOwner = 48u;
+constexpr uint64_t kMaxVramBytesPerOwner = 256ull << 20;
+constexpr uint64_t kStaleClockDelta = 4096ull;
 
 constexpr uint32_t kGrantCapacity = 256u;
 constexpr uint64_t kGrantTag = (1ull << 62) | (1ull << 61);
@@ -262,10 +264,19 @@ struct InterestEntry {
     BackingProof proof{};
 };
 
+struct ProducerSeenEntry {
+    bool active = false;
+    uint32_t iosurfaceId = 0;
+    uint32_t plane = 0;
+    uint32_t ownerTag = 0;
+    uint64_t lastUse = 0;
+};
+
 class Table {
 public:
     Entry entries[kCapacity]{};
     InterestEntry interest[kInterestCapacity]{};
+    ProducerSeenEntry producerSeen[kProducerSeenCapacity]{};
     uint64_t vramBytes = 0;
     uint64_t clock = 0;
     uint64_t nextGeneration = 0;
@@ -274,12 +285,79 @@ public:
     uint32_t publishes = 0;
     uint32_t hits = 0;
     uint32_t misses = 0;
+    uint32_t fastQueryMisses = 0;
     uint32_t imports = 0;
     uint32_t evictions = 0;
     uint32_t skippedNoInterest = 0;
 
     static constexpr uint32_t alignPage(uint32_t bytes) {
         return (bytes + 4095u) & ~4095u;
+    }
+
+    void recordProducerSeen(uint32_t iosurfaceId, uint32_t plane, uint32_t ownerTag) {
+        if (!iosurfaceId || !ownerTag) return;
+        int freeSlot = -1;
+        int sameIdSlot = -1;
+        int oldest = 0;
+        for (uint32_t i = 0; i < kProducerSeenCapacity; i++) {
+            ProducerSeenEntry &pe = producerSeen[i];
+            if (pe.active && pe.iosurfaceId == iosurfaceId && pe.plane == plane && pe.ownerTag == ownerTag) {
+                pe.lastUse = ++clock;
+                return;
+            }
+            if (!pe.active && freeSlot < 0) freeSlot = static_cast<int>(i);
+            if (pe.active && sameIdSlot < 0 && pe.iosurfaceId == iosurfaceId && pe.plane == plane)
+                sameIdSlot = static_cast<int>(i);
+            if (pe.active && (!producerSeen[oldest].active || pe.lastUse < producerSeen[oldest].lastUse))
+                oldest = static_cast<int>(i);
+        }
+        const int slot = sameIdSlot >= 0 ? sameIdSlot : (freeSlot >= 0 ? freeSlot : oldest);
+        ProducerSeenEntry &dst = producerSeen[slot];
+        dst = ProducerSeenEntry{};
+        dst.active = true;
+        dst.iosurfaceId = iosurfaceId;
+        dst.plane = plane;
+        dst.ownerTag = ownerTag;
+        dst.lastUse = ++clock;
+    }
+
+    // Fast pre-check (before IOMemoryDescriptor backing-page wiring) for consumer QUERY:
+    // true only if a Metal producer has an active entry or has probed this (iosurfaceId, plane).
+    // CPU-drawn / AppKit / NV12 video surfaces return false in O(1) without wiring host pages
+    // or polluting interest[].
+    bool hasEntryOrProducer(uint32_t iosurfaceId, uint32_t plane) const {
+        if (!iosurfaceId) return false;
+        for (uint32_t i = 0; i < kCapacity; i++) {
+            const Entry &e = entries[i];
+            if (e.active && e.verified && e.iosurfaceId == iosurfaceId && e.plane == plane)
+                return true;
+        }
+        for (uint32_t i = 0; i < kProducerSeenCapacity; i++) {
+            const ProducerSeenEntry &pe = producerSeen[i];
+            if (pe.active && pe.iosurfaceId == iosurfaceId && pe.plane == plane)
+                return true;
+        }
+        return false;
+    }
+
+    // Fast pre-check (before IOMemoryDescriptor backing-page wiring) for producer RESERVE:
+    // true only if this owner already holds a verified slot for (iosurfaceId, plane) or
+    // a distinct consumer has recorded interest in it.
+    bool hasEntryOrInterest(uint32_t iosurfaceId, uint32_t plane, uint32_t producerOwnerTag) const {
+        if (!iosurfaceId || !producerOwnerTag) return false;
+        for (uint32_t i = 0; i < kCapacity; i++) {
+            const Entry &e = entries[i];
+            if (e.active && e.verified && e.ownerTag == producerOwnerTag &&
+                e.iosurfaceId == iosurfaceId && e.plane == plane)
+                return true;
+        }
+        for (uint32_t i = 0; i < kInterestCapacity; i++) {
+            const InterestEntry &ie = interest[i];
+            if (ie.active && ie.iosurfaceId == iosurfaceId && ie.plane == plane &&
+                ie.consumerTag != producerOwnerTag)
+                return true;
+        }
+        return false;
     }
 
     void recordInterest(uint32_t iosurfaceId, uint32_t plane, const BackingProof &proof, uint32_t consumerTag) {
@@ -353,15 +431,17 @@ public:
         return bytes;
     }
 
-    static uint32_t evictionTier(const Entry &e) {
-        // Evict unpublished slots first, then published slots with no confirmed consumer;
-        // protect published slots with an active consumer whose host RAM writeback was skipped.
+    uint32_t evictionTier(const Entry &e) const {
+        // Evict unpublished slots and long-idle stale slots first, then published slots
+        // with no confirmed consumer; protect active consumer-observed slots whose host
+        // RAM writeback was skipped.
         if (!e.published) return 0u;
+        if (clock > e.lastUse && (clock - e.lastUse) > kStaleClockDelta) return 0u;
         if (!e.consumerObserved) return 1u;
         return 2u;
     }
 
-    static bool isBetterVictim(const Entry &cand, const Entry &best) {
+    bool isBetterVictim(const Entry &cand, const Entry &best) const {
         const uint32_t tc = evictionTier(cand);
         const uint32_t tb = evictionTier(best);
         if (tc != tb) return tc < tb;
@@ -423,6 +503,10 @@ public:
         for (uint32_t i = 0; i < kInterestCapacity; i++) {
             if (interest[i].active && interest[i].consumerTag == ownerTag)
                 interest[i] = InterestEntry{};
+        }
+        for (uint32_t i = 0; i < kProducerSeenCapacity; i++) {
+            if (producerSeen[i].active && producerSeen[i].ownerTag == ownerTag)
+                producerSeen[i] = ProducerSeenEntry{};
         }
         return dropped;
     }
@@ -563,6 +647,7 @@ public:
         }
 
         if (requireConsumerInterest && !hasConsumerInterest(iosurfaceId, plane, proof, ownerTag)) {
+            recordProducerSeen(iosurfaceId, plane, ownerTag);
             skippedNoInterest++;
             return false;
         }

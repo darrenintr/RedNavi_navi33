@@ -619,6 +619,13 @@ struct rn_vk_image {
     uint64_t sharedVramGen;
     uint8_t sharedExportSkip;
     uint8_t sharedExportMisses;
+    uint8_t sharedExportHasMissSeed;
+    uint32_t sharedExportLastMissSeed;
+    uint8_t sharedQuerySkip;
+    uint8_t sharedQueryMisses;
+    uint8_t sharedQueryHasMissSeed;
+    uint8_t sharedQueryEverHit;
+    uint32_t sharedQueryLastMissSeed;
     unsigned swizzle[4];                      // canonical VkComponentSwizzle (0s when identity)
     int hasSwizzle;
     atomic_int hostStale;
@@ -4435,6 +4442,13 @@ static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint3
         recycled->sharedVramGen = 0;
         recycled->sharedExportSkip = 0;
         recycled->sharedExportMisses = 0;
+        recycled->sharedExportHasMissSeed = 0;
+        recycled->sharedExportLastMissSeed = 0;
+        recycled->sharedQuerySkip = 0;
+        recycled->sharedQueryMisses = 0;
+        recycled->sharedQueryHasMissSeed = 0;
+        recycled->sharedQueryEverHit = 0;
+        recycled->sharedQueryLastMissSeed = 0;
         recycled->mirrorValid = 0;
         recycled->gpuSeed = 0;
         recycled->gpuSeedValid = 0;
@@ -4924,6 +4938,13 @@ void rn_vk_image_invalidate_host_bindings(rn_vk *vk, rn_vk_image *img) {
     root->sharedVramGen = 0;
     root->sharedExportSkip = 0;
     root->sharedExportMisses = 0;
+    root->sharedExportHasMissSeed = 0;
+    root->sharedExportLastMissSeed = 0;
+    root->sharedQuerySkip = 0;
+    root->sharedQueryMisses = 0;
+    root->sharedQueryHasMissSeed = 0;
+    root->sharedQueryEverHit = 0;
+    root->sharedQueryLastMissSeed = 0;
 }
 int rn_vk_image_host_imported(const rn_vk_image *img) {
     if (!img) return 0;
@@ -5317,30 +5338,81 @@ void rn_vk_image_set_shared_vram_gen(rn_vk_image *img, uint64_t gen) {
     root->sharedVramGen = gen;
 }
 
-int rn_vk_image_shared_export_try_probe(rn_vk_image *img) {
+int rn_vk_image_shared_export_try_probe(rn_vk_image *img, uint32_t seed) {
     if (!img) return 0;
     rn_vk_image *root = img->base ? img->base : img;
+    // Same IOSurface seed means another render pass within the same frame
+    // (e.g., Chromium/Electron multi-pass rendering before Frame 1 is presented).
+    // Skip redundant RESERVE calls without advancing the per-frame miss backoff.
+    if (root->sharedExportHasMissSeed && root->sharedExportLastMissSeed == seed)
+        return 0;
     if (root->sharedExportSkip > 0u) {
         root->sharedExportSkip--;
+        root->sharedExportLastMissSeed = seed;
+        root->sharedExportHasMissSeed = 1u;
         return 0;
     }
     return 1;
 }
 
-void rn_vk_image_shared_export_note_result(rn_vk_image *img, int accepted) {
+void rn_vk_image_shared_export_note_result(rn_vk_image *img, int accepted, uint32_t seed) {
     if (!img) return;
     rn_vk_image *root = img->base ? img->base : img;
     if (accepted) {
         root->sharedExportSkip = 0;
         root->sharedExportMisses = 0;
+        root->sharedExportHasMissSeed = 0;
         return;
     }
-    if (root->sharedExportMisses < 4u) root->sharedExportMisses++;
-    // First miss (Frame 1) retries immediately on Frame 2 so genuine window surfaces
-    // queried by WindowServer promote on Frame 2 with zero delay; internal app tiles
-    // that WindowServer never queries back off 3 -> 7 -> 15 frames.
-    static const uint8_t backoff[5] = {0u, 0u, 3u, 7u, 15u};
+    root->sharedExportLastMissSeed = seed;
+    root->sharedExportHasMissSeed = 1u;
+    if (root->sharedExportMisses < 5u) root->sharedExportMisses++;
+    // Allow Frame 1, Frame 2, and Frame 3 (distinct seeds) to probe immediately so
+    // double/triple-buffered window surfaces promote as soon as WindowServer queries
+    // them; internal offscreen surfaces back off 2 -> 4 -> 8 distinct frames.
+    static const uint8_t backoff[6] = {0u, 0u, 0u, 2u, 4u, 8u};
     root->sharedExportSkip = backoff[root->sharedExportMisses];
+}
+
+int rn_vk_image_shared_query_try_probe(rn_vk_image *img, uint32_t seed, int eager) {
+    if (!img) return 0;
+    rn_vk_image *root = img->base ? img->base : img;
+    // Never re-query the exact same seed that already missed (also eliminates
+    // duplicate QUERY calls across rn_import_segment_dma and syncFromLockedSurface).
+    if (root->sharedQueryHasMissSeed && root->sharedQueryLastMissSeed == seed)
+        return 0;
+    // Surfaces that have ever hit shared VRAM (or when eager mode is enabled) must
+    // always query on every new seed so a producer skipping host writeback is never missed.
+    if (eager || root->sharedQueryEverHit)
+        return 1;
+    if (root->sharedQuerySkip > 0u) {
+        root->sharedQuerySkip--;
+        root->sharedQueryLastMissSeed = seed;
+        root->sharedQueryHasMissSeed = 1u;
+        return 0;
+    }
+    return 1;
+}
+
+void rn_vk_image_shared_query_note_result(rn_vk_image *img, int hit, uint32_t seed) {
+    if (!img) return;
+    rn_vk_image *root = img->base ? img->base : img;
+    if (hit) {
+        root->sharedQueryEverHit = 1u;
+        root->sharedQuerySkip = 0;
+        root->sharedQueryMisses = 0;
+        root->sharedQueryHasMissSeed = 0;
+        return;
+    }
+    root->sharedQueryLastMissSeed = seed;
+    root->sharedQueryHasMissSeed = 1u;
+    if (root->sharedQueryEverHit) return;
+    if (root->sharedQueryMisses < 5u) root->sharedQueryMisses++;
+    // Probe immediately on the first 3 distinct seeds so genuine GPU producer surfaces
+    // register interest and hit on Frame 2/3, then throttle non-GPU/CPU/NV12 surfaces
+    // (3 -> 7 -> 15 distinct frames).
+    static const uint8_t backoff[6] = {0u, 0u, 0u, 3u, 7u, 15u};
+    root->sharedQuerySkip = backoff[root->sharedQueryMisses];
 }
 
 static int encode_scanout_copy(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *root, uint32_t surface) {

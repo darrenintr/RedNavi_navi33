@@ -492,6 +492,53 @@ int main() {
         assert(!demand.hasConsumerInterest(1101, 0, winProof, kOwnerA));
     }
 
+    // Two-sided pre-check handshake (producerSeen / hasEntryOrProducer / hasEntryOrInterest)
+    // and staleness eviction demotion: CPU-only surfaces fast-miss without touching interest[],
+    // while stale idle consumer-observed slots demote to tier 0 after kStaleClockDelta ops.
+    {
+        s::Table hs{};
+        int hBo = 4000;
+        auto hAlloc = [&](uint32_t) -> int { return hBo++; };
+        auto hFree = [&](int) {};
+        const s::BackingProof cpuProof = makeProof(65536ull, 0x900000000ull);
+        const s::BackingProof gpuProof = makeProof(65536ull, 0x910000000ull);
+        s::VerifiedResult vr{};
+
+        // CPU-only surface 2000 was never probed by a Metal producer -> fast QUERY miss.
+        assert(!hs.hasEntryOrProducer(2000, 0));
+        assert(!hs.hasEntryOrInterest(2000, 0, kOwnerA));
+
+        // Metal producer probes surface 2001 on Frame 1 -> skipped, records producerSeen.
+        assert(!hs.hasEntryOrInterest(2001, 0, kOwnerA));
+        assert(!hs.reserveVerified(2001, 0, 80, 128, 128, 65536u, kOwnerA, gpuProof, hAlloc, hFree, &vr, true));
+        assert(hs.hasEntryOrProducer(2001, 0));
+        assert(!hs.hasEntryOrProducer(2000, 0)); // CPU surface still fast-misses!
+
+        // Consumer (WindowServer) now passes pre-check for 2001 -> records verified interest.
+        assert(!hs.queryVerified(2001, 0, 80, 128, 128, 65536u, 1u, kOwnerB, gpuProof, &vr));
+        assert(hs.hasEntryOrInterest(2001, 0, kOwnerA));
+        assert(!hs.hasEntryOrInterest(2001, 0, kOwnerB)); // self-interest does not count
+
+        // Producer Frame 2 passes pre-check and promotes to VRAM.
+        assert(hs.reserveVerified(2001, 0, 80, 128, 128, 65536u, kOwnerA, gpuProof, hAlloc, hFree, &vr, true));
+        assert(hs.publishVerified(2001, 0, 80, 128, 128, 65536u, 2u, kOwnerA, gpuProof, &vr));
+        assert(hs.queryVerified(2001, 0, 80, 128, 128, 65536u, 2u, kOwnerB, gpuProof, &vr));
+        assert(vr.consumerObserved);
+
+        // Fresh consumer-observed slot is tier 2; after advancing clock past kStaleClockDelta
+        // it demotes to tier 0 so idle surfaces do not pin VRAM forever.
+        const int slot2001 = hs.findSlotVerified(2001, 0, gpuProof);
+        assert(slot2001 >= 0);
+        assert(hs.evictionTier(hs.entries[slot2001]) == 2u);
+        hs.clock += s::kStaleClockDelta + 1u;
+        assert(hs.evictionTier(hs.entries[slot2001]) == 0u);
+
+        // Producer teardown clears producerSeen as well as entries.
+        assert(hs.releaseOwner(kOwnerA, hFree) == 1);
+        assert(!hs.hasEntryOrProducer(2001, 0));
+        (void)cpuProof;
+    }
+
     std::puts("Navi33 shared GPU IOSurface registry tests passed");
     return 0;
 }

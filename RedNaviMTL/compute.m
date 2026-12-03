@@ -452,7 +452,9 @@ static rn_vk *rn_vk_shared(void) {
             void *inst = NULL, *pd = NULL, *gipa = NULL;
             rn_vk_vulkan_handles(vk, &inst, &pd, &gipa);
             rn_air_bind_vk_device(inst, pd, gipa, rn_vk_supports_ordered_fetch(vk) ? RN_AIR_VK_ORDERED_COLOR : 0);
-            rn_vt_bridge_install(vk);
+            rn_vk_video_device_info vinfo;
+            if (rn_vk_get_video_device_info(vk, &vinfo) && vinfo.video_codec_ops != 0)
+                rn_vt_bridge_install_lazy(vinfo.video_codec_ops, rn_vk_device_name(vk), rn_vk_shared);
             if (rn_iosurface_lookup_probe()) {
                 atomic_store_explicit(&g_surface_alive_disabled, false, memory_order_release);
                 atomic_store_explicit(&g_surface_alive_verify_budget, 4u, memory_order_release);
@@ -1307,11 +1309,14 @@ static BOOL rn_surface_uses_gpu_writeback(const RedNaviMTLTexture *t, const RNEn
         rn_profile_end("import", "gpu_authoritative", start, 0, unlocked ? 0 : -1);
         return unlocked;
     }
-    if (rn_shared_surface_available() && rn_texture_supports_shared_surface(self)) {
+    if (rn_shared_surface_available() && rn_texture_supports_shared_surface(self) &&
+        rn_vk_image_shared_query_try_probe(img, seed, rn_env_flags()->gpuSharedSurfaceEager)) {
         uint32_t boBytes = 0;
         uint64_t gen = 0;
         uint64_t tok = 0;
-        if (rn_call_shared_surface(YES, RN_SHARED_SURF_QUERY, self, seed, YES, &boBytes, &gen, &tok, NULL)) {
+        const BOOL hit = rn_call_shared_surface(YES, RN_SHARED_SURF_QUERY, self, seed, YES, &boBytes, &gen, &tok, NULL);
+        rn_vk_image_shared_query_note_result(img, hit ? 1 : 0, seed);
+        if (hit) {
             const BOOL unlocked = IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess;
             if (!unlocked || !boBytes || !gen || !tok) {
                 rn_profile_end("import", "shared_vram_sync_failed", start, 0, -1);
@@ -2310,13 +2315,14 @@ static void rn_encode_shared_surface_exports(rn_vk_render_batch *batch, BOOL sha
         }
         if (alreadyScanoutSkipped || prevState == 2) continue;
         if (prevState != 1 || !vramBuf) {
-            if (!rn_vk_image_shared_export_try_probe(t->img)) continue;
+            const uint32_t curSeed = IOSurfaceGetSeed(t->surf);
+            if (!rn_vk_image_shared_export_try_probe(t->img, curSeed)) continue;
             uint32_t boBytes = 0;
             uint64_t tok = 0;
             flags = 0;
             const BOOL reserved = rn_call_shared_surface(sharedSurface, RN_SHARED_SURF_RESERVE, t, 0, NO, &boBytes, NULL, &tok, &flags) &&
                 boBytes && tok;
-            rn_vk_image_shared_export_note_result(t->img, reserved ? 1 : 0);
+            rn_vk_image_shared_export_note_result(t->img, reserved ? 1 : 0, curSeed);
             if (!reserved) continue;
             vramBuf = rn_vk_image_shared_vram(vk, t->img, tok, boBytes);
             if (!vramBuf) continue;
@@ -6815,12 +6821,14 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
                 break;
             }
             // 1. Cross-process GPU-to-GPU shared VRAM import (zero CPU copy, zero GART).
-            if (tryShared) {
+            if (tryShared && rn_vk_image_shared_query_try_probe(texture->img, seed, rn_env_flags()->gpuSharedSurfaceEager)) {
                 uint32_t boBytes = 0;
                 uint64_t gen = 0;
                 uint64_t tok = 0;
-                if (rn_call_shared_surface(sharedSurface, RN_SHARED_SURF_QUERY, texture, seed, YES,
-                                           &boBytes, &gen, &tok, NULL)) {
+                const BOOL hit = rn_call_shared_surface(sharedSurface, RN_SHARED_SURF_QUERY, texture, seed, YES,
+                                                        &boBytes, &gen, &tok, NULL);
+                rn_vk_image_shared_query_note_result(texture->img, hit ? 1 : 0, seed);
+                if (hit) {
                     const BOOL unlocked = IOSurfaceUnlock(texture->surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess;
                     if (!unlocked || !boBytes || !gen || !tok) { ok = NO; break; }
                     int untrusted = 0;
@@ -6942,7 +6950,11 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
                     dma->digestValid[dma->count] = hasDigest ? 1 : 0;
                     dma->bytes += surfaceBytes;
                     dma->count++;
-                    if (writtenInSeg) dmaHasWritten = YES;
+                    // Only block DMA deferral when encodeHostExports could take an IOSurface
+                    // write lock on this same surface while deferredDma still holds the read lock.
+                    if (writtenInSeg && gpuWriteback && rn_surface_uses_gpu_writeback(texture, rn_env_flags()) &&
+                        ![nonRenderWrites containsObject:texture] && ![cpuReads containsObject:texture])
+                        dmaHasWritten = YES;
                     continue;
                 }
             }
@@ -6954,7 +6966,8 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
             BOOL preparedGpuOnly = NO;
             if (gpuExport && ![nonRenderWrites containsObject:texture] && ![cpuReads containsObject:texture] &&
                 rn_texture_supports_shared_surface(texture)) {
-                if (!rn_vk_image_shared_export_try_probe(texture->img)) {
+                const uint32_t curSeed = IOSurfaceGetSeed(texture->surf);
+                if (!rn_vk_image_shared_export_try_probe(texture->img, curSeed)) {
                     texture->sharedReserveState = 2;
                 } else {
                     uint32_t boBytes = 0;
@@ -6962,7 +6975,7 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
                     uint32_t flags = 0;
                     const BOOL reserved = rn_call_shared_surface(sharedSurface, RN_SHARED_SURF_RESERVE, texture, 0, NO,
                                                                  &boBytes, NULL, &tok, &flags) && boBytes && tok;
-                    rn_vk_image_shared_export_note_result(texture->img, reserved ? 1 : 0);
+                    rn_vk_image_shared_export_note_result(texture->img, reserved ? 1 : 0, curSeed);
                     if (reserved) {
                         rn_vk_buffer *vramBuf = rn_vk_image_shared_vram(vk, texture->img, tok, boBytes);
                         if (vramBuf) {
@@ -11737,15 +11750,23 @@ void rn_compute_install(Class k, Class sup) {
             "supportsWritableArrayOfTextures"};
         typedef BOOL (*imp_bool)(id, SEL);
         static int caps_said[sizeof(caps) / sizeof(caps[0])];
+        // Resolve capability answers lazily after rn_gate() so bundle load in
+        // non-admitted or enumeration-only processes never triggers rn_vk_probe().
+        static _Atomic int8_t caps_val[sizeof(caps) / sizeof(caps[0])];
         for (unsigned i = 0; i < sizeof(caps) / sizeof(caps[0]); i++) {
             SEL sc = sel_registerName(caps[i]);
             Method mc = class_getInstanceMethod(sup, sc);
             imp_bool oc = mc ? (imp_bool)method_getImplementation(mc) : NULL;
             const char *nm = caps[i];
-            const BOOL v = rn_caps_answer(nm, NULL) != 0;
             const unsigned index = i;
             class_addMethod(k, sc, imp_implementationWithBlock(^BOOL(id self) {
                 if (!rn_gate()) return oc ? oc(self, sc) : NO;
+                int8_t cached = atomic_load_explicit(&caps_val[index], memory_order_relaxed);
+                if (!cached) {
+                    cached = rn_caps_answer(nm, NULL) != 0 ? 2 : 1;
+                    atomic_store_explicit(&caps_val[index], cached, memory_order_relaxed);
+                }
+                const BOOL v = cached == 2;
                 atomic_fetch_add(&g_cap_queries, 1);
                 if (!caps_said[index]++) rn_log("%s -> %d", nm, v);
                 return v;
@@ -11942,24 +11963,88 @@ void rn_compute_install(Class k, Class sup) {
             "minConstantBufferAlignmentBytes",
             "minBufferNoCopyAlignmentBytes",
             "maxComputeThreadgroupMemoryAlignmentBytes"};
+        // Resolve numeric limits lazily after rn_gate() so bundle load never probes RADV.
+        static _Atomic uint8_t limits_ready[sizeof(limits) / sizeof(limits[0])];
+        static _Atomic uint64_t limits_bits[sizeof(limits) / sizeof(limits[0])];
         for (unsigned i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) {
             SEL sl = sel_registerName(limits[i]);
             Method ml = class_getInstanceMethod(sup, sl);
             if (!ml) continue;
             char rt[8]; method_getReturnType(ml, rt, sizeof(rt));
             typedef uintptr_t (*imp_u)(id, SEL);
+            typedef float (*imp_f)(id, SEL);
+            typedef double (*imp_d)(id, SEL);
             imp_u ol = (imp_u)method_getImplementation(ml);
-            const double v = rn_caps_limit(limits[i], NULL);
+            imp_f olf = (imp_f)method_getImplementation(ml);
+            imp_d old = (imp_d)method_getImplementation(ml);
+            const char *lname = limits[i];
+            const unsigned lidx = i;
             const char *enc = method_getTypeEncoding(ml);
             switch (rt[0]) {
             case 'Q': case 'q': case 'L': case 'l':
-                class_addMethod(k, sl, imp_implementationWithBlock(^uint64_t(id self) { return rn_gate() ? (uint64_t)v : (uint64_t)ol(self, sl); }), enc); break;
+                class_addMethod(k, sl, imp_implementationWithBlock(^uint64_t(id self) {
+                    if (!rn_gate()) return (uint64_t)ol(self, sl);
+                    double v = 0.0;
+                    if (atomic_load_explicit(&limits_ready[lidx], memory_order_acquire)) {
+                        uint64_t bits = atomic_load_explicit(&limits_bits[lidx], memory_order_relaxed);
+                        memcpy(&v, &bits, sizeof(v));
+                    } else {
+                        v = rn_caps_limit(lname, NULL);
+                        uint64_t bits = 0;
+                        memcpy(&bits, &v, sizeof(bits));
+                        atomic_store_explicit(&limits_bits[lidx], bits, memory_order_relaxed);
+                        atomic_store_explicit(&limits_ready[lidx], 1, memory_order_release);
+                    }
+                    return (uint64_t)v;
+                }), enc); break;
             case 'I': case 'i':
-                class_addMethod(k, sl, imp_implementationWithBlock(^uint32_t(id self) { return rn_gate() ? (uint32_t)v : (uint32_t)ol(self, sl); }), enc); break;
+                class_addMethod(k, sl, imp_implementationWithBlock(^uint32_t(id self) {
+                    if (!rn_gate()) return (uint32_t)ol(self, sl);
+                    double v = 0.0;
+                    if (atomic_load_explicit(&limits_ready[lidx], memory_order_acquire)) {
+                        uint64_t bits = atomic_load_explicit(&limits_bits[lidx], memory_order_relaxed);
+                        memcpy(&v, &bits, sizeof(v));
+                    } else {
+                        v = rn_caps_limit(lname, NULL);
+                        uint64_t bits = 0;
+                        memcpy(&bits, &v, sizeof(bits));
+                        atomic_store_explicit(&limits_bits[lidx], bits, memory_order_relaxed);
+                        atomic_store_explicit(&limits_ready[lidx], 1, memory_order_release);
+                    }
+                    return (uint32_t)v;
+                }), enc); break;
             case 'f':
-                class_addMethod(k, sl, imp_implementationWithBlock(^float(id self) { return (float)v; }), enc); break;
+                class_addMethod(k, sl, imp_implementationWithBlock(^float(id self) {
+                    if (!rn_gate()) return olf(self, sl);
+                    double v = 0.0;
+                    if (atomic_load_explicit(&limits_ready[lidx], memory_order_acquire)) {
+                        uint64_t bits = atomic_load_explicit(&limits_bits[lidx], memory_order_relaxed);
+                        memcpy(&v, &bits, sizeof(v));
+                    } else {
+                        v = rn_caps_limit(lname, NULL);
+                        uint64_t bits = 0;
+                        memcpy(&bits, &v, sizeof(bits));
+                        atomic_store_explicit(&limits_bits[lidx], bits, memory_order_relaxed);
+                        atomic_store_explicit(&limits_ready[lidx], 1, memory_order_release);
+                    }
+                    return (float)v;
+                }), enc); break;
             case 'd':
-                class_addMethod(k, sl, imp_implementationWithBlock(^double(id self) { return v; }), enc); break;
+                class_addMethod(k, sl, imp_implementationWithBlock(^double(id self) {
+                    if (!rn_gate()) return old(self, sl);
+                    double v = 0.0;
+                    if (atomic_load_explicit(&limits_ready[lidx], memory_order_acquire)) {
+                        uint64_t bits = atomic_load_explicit(&limits_bits[lidx], memory_order_relaxed);
+                        memcpy(&v, &bits, sizeof(v));
+                    } else {
+                        v = rn_caps_limit(lname, NULL);
+                        uint64_t bits = 0;
+                        memcpy(&bits, &v, sizeof(bits));
+                        atomic_store_explicit(&limits_bits[lidx], bits, memory_order_relaxed);
+                        atomic_store_explicit(&limits_ready[lidx], 1, memory_order_release);
+                    }
+                    return v;
+                }), enc); break;
             default: rn_log("limit %s: return type %c not handled", limits[i], rt[0]); break;
             }
         }

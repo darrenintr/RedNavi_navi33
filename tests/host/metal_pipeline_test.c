@@ -3418,16 +3418,49 @@ static void test_import_mapping_failure_paths(void) {
     assert(shared2);
     rn_vk_image_set_shared_vram_gen(surf, 101);
 
-    // Demand-driven export backoff: Frame 1 miss retries immediately on Frame 2, then
-    // backs off 3 -> 7 -> 15 frames for unobserved internal tiles and resets on accept.
-    assert(rn_vk_image_shared_export_try_probe(surf) == 1);
-    rn_vk_image_shared_export_note_result(surf, 0);
-    assert(rn_vk_image_shared_export_try_probe(surf) == 1); // immediate Frame 2 probe
-    rn_vk_image_shared_export_note_result(surf, 0);
-    for (int i = 0; i < 3; i++) assert(rn_vk_image_shared_export_try_probe(surf) == 0);
-    assert(rn_vk_image_shared_export_try_probe(surf) == 1);
-    rn_vk_image_shared_export_note_result(surf, 1);
-    assert(rn_vk_image_shared_export_try_probe(surf) == 1);
+    // Seed-keyed producer export backoff: multiple render passes at the same seed
+    // skip redundant RESERVE syscalls without advancing backoff; Frames 1..3 probe
+    // immediately on seed change, then back off 2 -> 4 -> 8 frames and reset on accept.
+    assert(rn_vk_image_shared_export_try_probe(surf, 10) == 1);
+    rn_vk_image_shared_export_note_result(surf, 0, 10);
+    // Passes 2..10 within Frame 1 (seed 10) skip without consuming Frame 2's probe!
+    for (int i = 0; i < 9; i++) assert(rn_vk_image_shared_export_try_probe(surf, 10) == 0);
+    assert(rn_vk_image_shared_export_try_probe(surf, 11) == 1); // immediate Frame 2 probe
+    rn_vk_image_shared_export_note_result(surf, 0, 11);
+    assert(rn_vk_image_shared_export_try_probe(surf, 12) == 1); // immediate Frame 3 probe
+    rn_vk_image_shared_export_note_result(surf, 0, 12);
+    // Miss #3 -> skip 2 distinct seeds (13, 14), probe on seed 15.
+    assert(rn_vk_image_shared_export_try_probe(surf, 13) == 0);
+    assert(rn_vk_image_shared_export_try_probe(surf, 13) == 0); // same seed doesn't decrement twice
+    assert(rn_vk_image_shared_export_try_probe(surf, 14) == 0);
+    assert(rn_vk_image_shared_export_try_probe(surf, 15) == 1);
+    rn_vk_image_shared_export_note_result(surf, 1, 15);
+    assert(rn_vk_image_shared_export_try_probe(surf, 15) == 1);
+
+    // Consumer query throttle: first 3 distinct seeds probe immediately, duplicate
+    // same-seed queries skip, CPU-only surfaces back off 3 -> 7 -> 15 seeds, and
+    // once a surface hits shared VRAM (everHit), every new seed always queries.
+    assert(rn_vk_image_shared_query_try_probe(surf, 1, 0) == 1);
+    rn_vk_image_shared_query_note_result(surf, 0, 1);
+    assert(rn_vk_image_shared_query_try_probe(surf, 1, 0) == 0); // duplicate same-seed skip
+    assert(rn_vk_image_shared_query_try_probe(surf, 2, 0) == 1);
+    rn_vk_image_shared_query_note_result(surf, 0, 2);
+    assert(rn_vk_image_shared_query_try_probe(surf, 3, 0) == 1);
+    rn_vk_image_shared_query_note_result(surf, 0, 3);
+    // Miss #3 -> skip 3 distinct seeds (4, 5, 6), probe on seed 7 (and eager overrides skip).
+    assert(rn_vk_image_shared_query_try_probe(surf, 4, 1) == 1);
+    assert(rn_vk_image_shared_query_try_probe(surf, 4, 0) == 0);
+    assert(rn_vk_image_shared_query_try_probe(surf, 4, 0) == 0);
+    assert(rn_vk_image_shared_query_try_probe(surf, 5, 0) == 0);
+    assert(rn_vk_image_shared_query_try_probe(surf, 6, 0) == 0);
+    assert(rn_vk_image_shared_query_try_probe(surf, 7, 0) == 1);
+    rn_vk_image_shared_query_note_result(surf, 1, 7);
+    // After a hit, everHit is latched: consecutive misses never throttle new seeds!
+    for (uint32_t s = 8; s < 16; s++) {
+        assert(rn_vk_image_shared_query_try_probe(surf, s, 0) == 1);
+        rn_vk_image_shared_query_note_result(surf, 0, s);
+        assert(rn_vk_image_shared_query_try_probe(surf, s, 0) == 0);
+    }
 
     surf->allocationBytes = RN_VK_IMAGE_CACHE_BYTES + 4096;
     free(surf->stage);

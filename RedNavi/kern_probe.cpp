@@ -1145,6 +1145,7 @@ class RedNaviProbe : public IOService {
     IOReturn resolveSharedSurfaceBackingProof(task_t task, uint64_t backingAddr, uint64_t backingBytes,
                                               uint32_t payloadBytes, bool requireWritable,
                                               rn_navi33::shared_surface::BackingProof *outProof);
+    bool tryFastSkipSharedSurfaceV2(const rn_uc_shared_surface_req_v2 &req, uint32_t ownerTag);
     uint64_t nextSharedSurfaceNonceLocked(const void *clientPtr, uint32_t ownerTag, uint64_t entrySerial);
     IOReturn handleSharedSurface(const rn_uc_shared_surface_req &req, rn_uc_shared_surface_resp &resp, uint32_t ownerTag);
     IOReturn handleSharedSurfaceV2(const rn_uc_shared_surface_req_v2 &req,
@@ -7381,6 +7382,23 @@ public:
                     rc = kIOReturnBadArgument;
                     break;
                 }
+                if (!in.iosurface_id || in.plane > 7u || !in.bytes ||
+                    in.bytes > rn_navi33::shared_surface::kMaxSingleBytes ||
+                    !in.backing_addr || (in.backing_addr & 4095ull) || in.backing_addr >= (1ull << 47) ||
+                    !in.backing_bytes || (in.backing_bytes & 4095ull) ||
+                    in.backing_bytes > rn_navi33::shared_surface::kMaxBackingBytes ||
+                    in.backing_bytes > (1ull << 47) - in.backing_addr ||
+                    in.backing_bytes < rn_navi33::shared_surface::Table::alignPage(in.bytes)) {
+                    rc = kIOReturnBadArgument;
+                    break;
+                }
+                if (gpuOwner->navi33SharedSurfaceDemandOnly &&
+                    (in.op == RN_SHARED_SURF_QUERY || in.op == RN_SHARED_SURF_RESERVE) &&
+                    gpuOwner->tryFastSkipSharedSurfaceV2(in, ownerTag)) {
+                    out = {};
+                    rc = kIOReturnSuccess;
+                    break;
+                }
                 rn_navi33::shared_surface::BackingProof proof {};
                 const bool requireWritable = in.op != RN_SHARED_SURF_QUERY;
                 rc = gpuOwner->resolveSharedSurfaceBackingProof(
@@ -8512,19 +8530,42 @@ int RedNaviProbe::importHostBo(task_t task, uint64_t address, uint32_t size, boo
 }
 
 void RedNaviProbe::publishNavi33SharedSurfaces() {
-    const char *const n[] = {"entries", "vram_bytes", "publishes", "hits", "misses", "imports", "evictions",
-                             "skipped_no_interest"};
+    const char *const n[] = {"entries", "vram_bytes", "publishes", "hits", "misses", "fast_query_misses",
+                             "imports", "evictions", "skipped_no_interest"};
     const uint32_t v[] = {
         sharedSurfaces.count,
         static_cast<uint32_t>(sharedSurfaces.vramBytes),
         sharedSurfaces.publishes,
         sharedSurfaces.hits,
         sharedSurfaces.misses,
+        sharedSurfaces.fastQueryMisses,
         sharedSurfaces.imports,
         sharedSurfaces.evictions,
         sharedSurfaces.skippedNoInterest
     };
     rnPublish(this, "navi33-shared-surfaces", n, v, sizeof(v) / sizeof(v[0]));
+}
+
+bool RedNaviProbe::tryFastSkipSharedSurfaceV2(const rn_uc_shared_surface_req_v2 &req, uint32_t ownerTag) {
+    if (!ownerTag) return false;
+    RNLockGuard g(boLock);
+    if (req.op == RN_SHARED_SURF_QUERY) {
+        if (sharedSurfaces.hasEntryOrProducer(req.iosurface_id, req.plane)) return false;
+        sharedSurfaces.misses++;
+        sharedSurfaces.fastQueryMisses++;
+        if (sharedSurfaces.fastQueryMisses == 1u || (sharedSurfaces.fastQueryMisses & 1023u) == 0u)
+            publishNavi33SharedSurfaces();
+        return true;
+    }
+    if (req.op == RN_SHARED_SURF_RESERVE) {
+        if (sharedSurfaces.hasEntryOrInterest(req.iosurface_id, req.plane, ownerTag)) return false;
+        sharedSurfaces.recordProducerSeen(req.iosurface_id, req.plane, ownerTag);
+        sharedSurfaces.skippedNoInterest++;
+        if (sharedSurfaces.skippedNoInterest == 1u || (sharedSurfaces.skippedNoInterest & 255u) == 0u)
+            publishNavi33SharedSurfaces();
+        return true;
+    }
+    return false;
 }
 
 IOReturn RedNaviProbe::resolveSharedSurfaceBackingProof(task_t task, uint64_t backingAddr, uint64_t backingBytes,
