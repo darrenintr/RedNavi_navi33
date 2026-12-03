@@ -16,7 +16,7 @@ Status: first-pass source audit, 2026-11-05. **No Navi 33 hardware support is en
 - Destination: [darrenintr/RedNavi](https://github.com/darrenintr/RedNavi), based on upstream [Helemen7/RedNavi](https://github.com/Helemen7/RedNavi) at `d6a8da73bf337d059aa35749d23738de16e1116d`. The original fork and its `Exploration` branch were identical to upstream when this audit began.
 - Donor: [Cobalt64 `feature/navi33-dma-backend`](https://github.com/darrenintr/Cobalt64/tree/e431bd9a0a07d654aea38bb54b57c47e4120c02f) at `e431bd9a0a07d654aea38bb54b57c47e4120c02f` (2026-10-21).
 - DCN donor: [Cobalt64 `feature/navi33-dcn321-native-modeset`](https://github.com/darrenintr/Cobalt64/tree/2f12d46084ce9d1a88b9c8cd629b4c6aef432a9f) at `2f12d46084ce9d1a88b9c8cd629b4c6aef432a9f` (2026-10-17).
-- Source-code licences differ (Cobalt64: MIT; RedNavi: BSD-3-Clause). Follow RedNavi's `CLAUDE.md` policy: **do not paste donor source wholesale**. Use documented hardware facts and Linux amdgpu MIT definitions to implement and test an independent RedNavi backend. Keep attribution and notices where required; do not commit firmware binaries, firmware-derived headers, VBIOS dumps or unredacted EDIDs.
+- Source-code licences differ (Cobalt64: MIT; RedNavi: BSD-3-Clause). Follow RedNavi's [contribution policy](../../CONTRIBUTING.md#licence-and-origin-of-the-code): **do not paste donor source wholesale**. Use documented hardware facts and Linux amdgpu MIT definitions to implement and test an independent RedNavi backend. Keep attribution and notices where required; do not commit firmware binaries, firmware-derived headers, VBIOS dumps or unredacted EDIDs.
 
 ## Evidence, not assumptions
 

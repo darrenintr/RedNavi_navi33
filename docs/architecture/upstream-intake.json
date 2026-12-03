@@ -199,7 +199,7 @@
       "applicability": "The bundle accepts only paired hashes. At load time the driver checks the version and layout, or the paired version and UUID of a legacy build.",
       "dependencies": [],
       "risks": [
-        "ABI v2 struct-layout trap documented in CLAUDE.md: a 32-slot build silently shifts fields; the pre-staging checklist is mandatory before pinning a new hash",
+        "ABI v2 struct layout documented in docs/M6_AIR_TRANSLATOR_LICENCE.md: a 32-slot build silently shifts fields; the pre-staging checklist is mandatory before pinning a new hash",
         "window server sandbox cannot exec llvm-dis, so cache-only operation is a hard requirement"
       ],
       "tests": [
@@ -250,7 +250,7 @@
       "dependencies": [],
       "risks": [
         "licence forbids reverse engineering: the blobs must stay opaque",
-        "committing vendor firmware or generated headers is forbidden (CLAUDE.md)"
+        "committing vendor firmware or firmware-derived headers is forbidden (CONTRIBUTING.md)"
       ],
       "tests": [
         "host.py.navi33_mes_firmware_generator_test",

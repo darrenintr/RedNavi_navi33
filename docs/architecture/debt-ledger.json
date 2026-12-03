@@ -889,7 +889,7 @@
       "category": "policy/security",
       "severity": "P0",
       "evidence": "E1",
-      "historical_evidence": "NAVI33_NATIVE_BOOT_LADDER.md and CLAUDE.md (RLC build admission)",
+      "historical_evidence": "NAVI33_NATIVE_BOOT_LADDER.md and PREVIEW.md (RLC build admission)",
       "workstream": "#18",
       "dependencies": [
         "#9",
