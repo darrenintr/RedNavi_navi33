@@ -29,6 +29,7 @@
 namespace rn_navi33 { namespace shared_surface {
 
 constexpr uint32_t kCapacity = 256u;
+constexpr uint32_t kInterestCapacity = 256u;
 constexpr uint64_t kMaxTotalVramBytes = 1024ull << 20;
 constexpr uint32_t kMaxSingleBytes = 128u << 20;
 constexpr uint32_t kMaxBackingBytes = 256u << 20;
@@ -252,9 +253,19 @@ public:
     }
 };
 
+struct InterestEntry {
+    bool active = false;
+    uint32_t iosurfaceId = 0;
+    uint32_t plane = 0;
+    uint32_t consumerTag = 0;
+    uint64_t lastUse = 0;
+    BackingProof proof{};
+};
+
 class Table {
 public:
     Entry entries[kCapacity]{};
+    InterestEntry interest[kInterestCapacity]{};
     uint64_t vramBytes = 0;
     uint64_t clock = 0;
     uint64_t nextGeneration = 0;
@@ -265,9 +276,50 @@ public:
     uint32_t misses = 0;
     uint32_t imports = 0;
     uint32_t evictions = 0;
+    uint32_t skippedNoInterest = 0;
 
     static constexpr uint32_t alignPage(uint32_t bytes) {
         return (bytes + 4095u) & ~4095u;
+    }
+
+    void recordInterest(uint32_t iosurfaceId, uint32_t plane, const BackingProof &proof, uint32_t consumerTag) {
+        if (!iosurfaceId || !consumerTag || !proof.valid()) return;
+        int freeSlot = -1;
+        int staleIdSlot = -1;
+        int oldest = 0;
+        for (uint32_t i = 0; i < kInterestCapacity; i++) {
+            InterestEntry &ie = interest[i];
+            if (ie.active && ie.iosurfaceId == iosurfaceId && ie.plane == plane && ie.proof.equals(proof)) {
+                ie.consumerTag = consumerTag;
+                ie.lastUse = ++clock;
+                return;
+            }
+            if (!ie.active && freeSlot < 0) freeSlot = static_cast<int>(i);
+            if (ie.active && staleIdSlot < 0 && ie.iosurfaceId == iosurfaceId && ie.plane == plane)
+                staleIdSlot = static_cast<int>(i);
+            if (ie.active && (!interest[oldest].active || ie.lastUse < interest[oldest].lastUse))
+                oldest = static_cast<int>(i);
+        }
+        const int slot = staleIdSlot >= 0 ? staleIdSlot : (freeSlot >= 0 ? freeSlot : oldest);
+        InterestEntry &dst = interest[slot];
+        dst = InterestEntry{};
+        dst.active = true;
+        dst.iosurfaceId = iosurfaceId;
+        dst.plane = plane;
+        dst.consumerTag = consumerTag;
+        dst.lastUse = ++clock;
+        dst.proof = proof;
+    }
+
+    bool hasConsumerInterest(uint32_t iosurfaceId, uint32_t plane, const BackingProof &proof, uint32_t producerOwnerTag) const {
+        if (!iosurfaceId || !producerOwnerTag || !proof.valid()) return false;
+        for (uint32_t i = 0; i < kInterestCapacity; i++) {
+            const InterestEntry &ie = interest[i];
+            if (ie.active && ie.iosurfaceId == iosurfaceId && ie.plane == plane &&
+                ie.consumerTag != producerOwnerTag && ie.proof.equals(proof))
+                return true;
+        }
+        return false;
     }
 
     // Legacy v1 lookup (matches only unverified lab entries; isolated from v2 verified entries).
@@ -368,16 +420,24 @@ public:
                 entries[i].consumerObserved = false;
             }
         }
+        for (uint32_t i = 0; i < kInterestCapacity; i++) {
+            if (interest[i].active && interest[i].consumerTag == ownerTag)
+                interest[i] = InterestEntry{};
+        }
         return dropped;
     }
 
-    // Hardened v2 reserve: binds slot to (iosurfaceId, plane, proof). When re-reserving
-    // an already-published slot with matching shape, lazily allocates a staging BO and
-    // leaves the published BO/seed/generation intact so consumers never miss mid-frame.
+    // Hardened v2 reserve: binds slot to (iosurfaceId, plane, proof). When
+    // requireConsumerInterest is true, new allocations only proceed once a distinct
+    // consumer process has queried the surface (preventing internal app raster tiles
+    // from thrashing the shared VRAM pool). When re-reserving a consumer-observed
+    // published slot with matching shape, lazily allocates a staging BO and keeps
+    // the published BO/seed/generation live so consumers never miss mid-frame.
     template <typename AllocFn, typename FreeFn>
     bool reserveVerified(uint32_t iosurfaceId, uint32_t plane, uint32_t format, uint32_t width, uint32_t height,
                          uint32_t payloadBytes, uint32_t ownerTag, const BackingProof &proof,
-                         AllocFn &&allocBo, FreeFn &&freeBo, VerifiedResult *out) {
+                         AllocFn &&allocBo, FreeFn &&freeBo, VerifiedResult *out,
+                         bool requireConsumerInterest = false) {
         if (!iosurfaceId || plane > 7u || !width || !height || !payloadBytes ||
             payloadBytes > kMaxSingleBytes || !ownerTag || !proof.valid())
             return false;
@@ -392,7 +452,7 @@ public:
             if (e.boBytes == needBytes && e.boIdx >= 0) {
                 const bool sameShape = (e.width == width && e.height == height &&
                                         e.format == format && e.payloadBytes == payloadBytes);
-                if (sameShape && e.published) {
+                if (sameShape && e.published && e.consumerObserved) {
                     // Double-buffered re-reserve: keep e.boIdx published and live for consumers
                     // while routing the producer's next frame into e.stagingBoIdx.
                     e.prevValid = false;
@@ -502,6 +562,10 @@ public:
             if (oldStaging >= 0) freeBo(oldStaging);
         }
 
+        if (requireConsumerInterest && !hasConsumerInterest(iosurfaceId, plane, proof, ownerTag)) {
+            skippedNoInterest++;
+            return false;
+        }
         if (nextEntrySerial == UINT64_MAX) return false;
 
         // Enforce per-owner slot and VRAM quotas before touching other owners' live entries.
@@ -644,6 +708,7 @@ public:
                        uint32_t payloadBytes, uint32_t currentSeed, uint32_t callerOwnerTag,
                        const BackingProof &proof, VerifiedResult *out) {
         if (!callerOwnerTag || !proof.valid()) { misses++; return false; }
+        recordInterest(iosurfaceId, plane, proof, callerOwnerTag);
         const int slot = findSlotVerified(iosurfaceId, plane, proof);
         if (slot < 0) { misses++; return false; }
         Entry &e = entries[slot];

@@ -451,6 +451,47 @@ int main() {
         assert(grantsA.lookup(tok2, 16384u) == nullptr);
     }
 
+    // Demand-driven consumer-interest reservation: internal app tiles never queried by
+    // another process do not allocate VRAM BOs or evict live window surfaces; once a
+    // distinct consumer queries the surface, Frame 2 reserves immediately.
+    {
+        s::Table demand{};
+        int dBo = 3000;
+        int dAllocs = 0;
+        auto dAlloc = [&](uint32_t) -> int { dAllocs++; return dBo++; };
+        auto dFree = [&](int) {};
+        const s::BackingProof tileProof = makeProof(65536ull, 0x700000000ull);
+        const s::BackingProof winProof = makeProof(8294400ull, 0x800000000ull);
+        s::VerifiedResult vr{};
+
+        // Producer tries to reserve an internal tile with requireConsumerInterest=true -> skipped!
+        assert(!demand.reserveVerified(1100, 0, 80, 128, 128, 65536u, kOwnerA, tileProof, dAlloc, dFree, &vr, true));
+        assert(demand.count == 0 && dAllocs == 0 && demand.skippedNoInterest == 1u);
+        // Producer querying its own surface does NOT count as cross-process consumer interest.
+        assert(!demand.queryVerified(1100, 0, 80, 128, 128, 65536u, 1u, kOwnerA, tileProof, &vr));
+        assert(!demand.reserveVerified(1100, 0, 80, 128, 128, 65536u, kOwnerA, tileProof, dAlloc, dFree, &vr, true));
+        assert(demand.count == 0 && dAllocs == 0 && demand.skippedNoInterest == 2u);
+
+        // Distinct consumer (WindowServer = kOwnerB) queries winProof -> misses Frame 1, records interest!
+        assert(!demand.queryVerified(1101, 0, 80, 1920, 1080, 8294400u, 1u, kOwnerB, winProof, &vr));
+        // Frame 2: producer now reserves winProof successfully!
+        assert(demand.reserveVerified(1101, 0, 80, 1920, 1080, 8294400u, kOwnerA, winProof, dAlloc, dFree, &vr, true));
+        assert(demand.count == 1 && dAllocs == 1 && vr.boIdx == 3000 && !vr.consumerObserved);
+        // Before consumer hits QUERY, re-reserving stays single-buffered (no wasted staging BO).
+        assert(demand.publishVerified(1101, 0, 80, 1920, 1080, 8294400u, 2u, kOwnerA, winProof, &vr));
+        assert(demand.reserveVerified(1101, 0, 80, 1920, 1080, 8294400u, kOwnerA, winProof, dAlloc, dFree, &vr, true));
+        assert(dAllocs == 1 && vr.boIdx == 3000);
+        assert(demand.publishVerified(1101, 0, 80, 1920, 1080, 8294400u, 3u, kOwnerA, winProof, &vr));
+        // Consumer hits QUERY -> consumerObserved becomes true -> next reserve double-buffers!
+        assert(demand.queryVerified(1101, 0, 80, 1920, 1080, 8294400u, 3u, kOwnerB, winProof, &vr));
+        assert(vr.consumerObserved);
+        assert(demand.reserveVerified(1101, 0, 80, 1920, 1080, 8294400u, kOwnerA, winProof, dAlloc, dFree, &vr, true));
+        assert(dAllocs == 2 && vr.boIdx == 3001);
+        // Consumer close clears its interest entries so stale interest does not linger.
+        assert(demand.releaseOwner(kOwnerB, dFree) == 0);
+        assert(!demand.hasConsumerInterest(1101, 0, winProof, kOwnerA));
+    }
+
     std::puts("Navi33 shared GPU IOSurface registry tests passed");
     return 0;
 }

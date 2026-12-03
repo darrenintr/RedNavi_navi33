@@ -296,6 +296,9 @@ struct rn_mes_wreg_result {
 // frame was answered and the acknowledge holds the bit of the VMID, 1 when
 // it was not answered, 2 when the card could not be asked at all.
 int rn_navi33_vm_invalidate_probe(struct rn_device *adev, u32 vmid, struct rn_navi33_vm_invalidate_result *out);
+// Fast production invalidation for an already-bound VMID on both GFXHUB (MES) and
+// MMHUB (engine 17 semaphore) without the diagnostic register/event-log probe.
+int rn_navi33_vm_invalidate_fast(struct rn_device *adev, u32 vmid);
 // Points the context of a VMID at its page table in VRAM and drops what the
 // TLBs hold for it. The invalidation goes through the GFX firmware, the way
 // Linux asks for it once the MES runs (gmc_v11_0_flush_gpu_tlb hands the

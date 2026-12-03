@@ -338,7 +338,9 @@ static const RNEnvFlags *rn_env_flags(void) {
         v = getenv("RN_MTL_GPU_WRITEBACK");
         flags.gpuWriteback = !v || strcmp(v, "0") != 0;
         v = getenv("RN_MTL_GPU_WRITEBACK_MIN_BYTES");
-        flags.gpuWritebackMinBytes = (v && *v) ? (size_t)strtoul(v, NULL, 10) : (64u << 10);
+        // Small transient tiles (<= 256 KiB) are faster via cached staging memcpy than
+        // pinning host pages + GPU VM map/unmap + MES TLB invalidation under boLock.
+        flags.gpuWritebackMinBytes = (v && *v) ? (size_t)strtoul(v, NULL, 10) : (256u << 10);
         v = getenv("RN_MTL_SURFACE_LOCK_CACHE");
         flags.surfaceLockCache = !v || strcmp(v, "0") != 0;
         v = getenv("RN_MTL_GPU_BLITS");
@@ -874,6 +876,9 @@ static int rn_pipeline_depth_format(MTLPixelFormat depth, MTLPixelFormat stencil
     atomic_int queued_;                           // command buffers that use this texture (a root, not a view), were committed and have not run yet
     uint32_t scanoutSkipRemaining;
     uint32_t scanoutMissStreak;
+    rn_vk_buffer *sharedReserveBuf;
+    uint32_t sharedReserveFlags;
+    uint8_t sharedReserveState;                   // 0: unprobed, 1: reserved for this segment, 2: declined/backed-off
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLTextureDescriptor *)desc;
 - (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLTextureDescriptor *)desc heap:(id<MTLHeap>)owner
@@ -2291,20 +2296,32 @@ static void rn_encode_shared_surface_exports(rn_vk_render_batch *batch, BOOL sha
     if (!vk) return;
     const BOOL eagerSkip = rn_env_flags()->gpuSharedSurfaceEager;
     for (RedNaviMTLTexture *t in written) {
+        const uint8_t prevState = t->sharedReserveState;
+        rn_vk_buffer *vramBuf = t->sharedReserveBuf;
+        uint32_t flags = t->sharedReserveFlags;
+        t->sharedReserveState = 0;
+        t->sharedReserveBuf = NULL;
+        t->sharedReserveFlags = 0;
         if (!rn_texture_supports_shared_surface(t) || [disallowed containsObject:t] ||
             !rn_vk_render_batch_writes_image(batch, t->img)) continue;
         BOOL alreadyScanoutSkipped = NO;
         for (unsigned i = 0; i < scanoutCount; i++) {
             if (scanCopies[i].texture == t && scanCopies[i].skipWriteback) { alreadyScanoutSkipped = YES; break; }
         }
-        if (alreadyScanoutSkipped) continue;
-        uint32_t boBytes = 0;
-        uint64_t tok = 0;
-        uint32_t flags = 0;
-        if (!rn_call_shared_surface(sharedSurface, RN_SHARED_SURF_RESERVE, t, 0, NO, &boBytes, NULL, &tok, &flags) ||
-            !boBytes || !tok) continue;
-        rn_vk_buffer *vramBuf = rn_vk_image_shared_vram(vk, t->img, tok, boBytes);
-        if (!vramBuf || !rn_vk_render_batch_export_shared(batch, t->img, vramBuf)) continue;
+        if (alreadyScanoutSkipped || prevState == 2) continue;
+        if (prevState != 1 || !vramBuf) {
+            if (!rn_vk_image_shared_export_try_probe(t->img)) continue;
+            uint32_t boBytes = 0;
+            uint64_t tok = 0;
+            flags = 0;
+            const BOOL reserved = rn_call_shared_surface(sharedSurface, RN_SHARED_SURF_RESERVE, t, 0, NO, &boBytes, NULL, &tok, &flags) &&
+                boBytes && tok;
+            rn_vk_image_shared_export_note_result(t->img, reserved ? 1 : 0);
+            if (!reserved) continue;
+            vramBuf = rn_vk_image_shared_vram(vk, t->img, tok, boBytes);
+            if (!vramBuf) continue;
+        }
+        if (!rn_vk_render_batch_export_shared(batch, t->img, vramBuf)) continue;
         // Skip host writeback once the kernel confirms a distinct verified GPU consumer
         // is actively reading this surface from VRAM (or when eager mode is requested).
         // On initial/single-process frames (selftest, screencapture, CPU readers), keep
@@ -6707,6 +6724,9 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
     const BOOL gpuExport = sharedSurface && rn_can_export_shared_surface();
     const BOOL rwImport = rn_env_flags()->iosurfaceRwImport;
     for (RedNaviMTLTexture *texture in surfAll) {
+        texture->sharedReserveState = 0;
+        texture->sharedReserveBuf = NULL;
+        texture->sharedReserveFlags = 0;
         if ([surfRead containsObject:texture]) {
             if (!texture->surf) {
                 if (![texture syncFromSurface]) { ok = NO; break; }
@@ -6934,14 +6954,29 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
             BOOL preparedGpuOnly = NO;
             if (gpuExport && ![nonRenderWrites containsObject:texture] && ![cpuReads containsObject:texture] &&
                 rn_texture_supports_shared_surface(texture)) {
-                uint32_t boBytes = 0;
-                uint64_t tok = 0;
-                uint32_t flags = 0;
-                if (rn_call_shared_surface(sharedSurface, RN_SHARED_SURF_RESERVE, texture, 0, NO,
-                                           &boBytes, NULL, &tok, &flags) && boBytes && tok) {
-                    if (rn_vk_image_shared_vram(vk, texture->img, tok, boBytes) &&
-                        (rn_env_flags()->gpuSharedSurfaceEager || ((flags & RN_SHARED_SURF_FLAG_CONSUMER_ACTIVE) != 0)))
-                        preparedGpuOnly = rn_vk_image_prepare_gpu_target(vk, texture->img) != 0;
+                if (!rn_vk_image_shared_export_try_probe(texture->img)) {
+                    texture->sharedReserveState = 2;
+                } else {
+                    uint32_t boBytes = 0;
+                    uint64_t tok = 0;
+                    uint32_t flags = 0;
+                    const BOOL reserved = rn_call_shared_surface(sharedSurface, RN_SHARED_SURF_RESERVE, texture, 0, NO,
+                                                                 &boBytes, NULL, &tok, &flags) && boBytes && tok;
+                    rn_vk_image_shared_export_note_result(texture->img, reserved ? 1 : 0);
+                    if (reserved) {
+                        rn_vk_buffer *vramBuf = rn_vk_image_shared_vram(vk, texture->img, tok, boBytes);
+                        if (vramBuf) {
+                            texture->sharedReserveBuf = vramBuf;
+                            texture->sharedReserveFlags = flags;
+                            texture->sharedReserveState = 1;
+                            if (rn_env_flags()->gpuSharedSurfaceEager || ((flags & RN_SHARED_SURF_FLAG_CONSUMER_ACTIVE) != 0))
+                                preparedGpuOnly = rn_vk_image_prepare_gpu_target(vk, texture->img) != 0;
+                        } else {
+                            texture->sharedReserveState = 2;
+                        }
+                    } else {
+                        texture->sharedReserveState = 2;
+                    }
                 }
             }
             if (!preparedGpuOnly && rn_surface_uses_gpu_writeback(texture, rn_env_flags()) &&

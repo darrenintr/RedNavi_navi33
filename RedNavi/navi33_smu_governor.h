@@ -82,6 +82,7 @@ struct State {
     uint32_t tierCount = 0u;
     uint32_t currentTier = 0u;
 
+    uint32_t appliedMinMhz = 0u;
     uint32_t appliedMaxMhz = 0u;
     uint32_t lastTargetMhz = 0u;
     uint32_t lastBusyPct = 0u;
@@ -363,24 +364,36 @@ inline Decision step(State &s, const Sample &sample) {
     s.lastHotspotTempC = hotspotC;
     const uint32_t targetMax = s.tiers[nextTier];
     s.lastTargetMhz = targetMax;
+    uint32_t targetMin = s.hwMinMhz;
+    if (!thermalEmergency && !thermalStepDown && !thermalHotBlocked &&
+        nextTier > 0u && targetMax >= kInteractiveDesktopMhz) {
+        // Hold soft-min at the previous tier during active desktop/boost tiers so
+        // SMU DPM does not drop GFXCLK to 255-350 MHz between 100 Hz frames;
+        // returns immediately to hwMinMhz on idle/light tiers or thermal pressure.
+        targetMin = detail::clampU32(s.tiers[nextTier - 1u], s.hwMinMhz, targetMax);
+    }
 
     d.newTier = nextTier;
     d.busyPct = busyPct;
-    d.targetMinMhz = s.hwMinMhz;
+    d.targetMinMhz = targetMin;
     d.targetMaxMhz = targetMax;
-    d.syncSoftMin = !s.softMinSynced;
+    d.syncSoftMin = !s.softMinSynced || (targetMin != s.appliedMinMhz);
     d.shouldApply = d.syncSoftMin || (targetMax != s.appliedMaxMhz);
     return d;
 }
 
 /** Record outcome of an SMU DPM apply call so redundant mailbox traffic is avoided. */
-inline void recordApplyResult(State &s, bool ok, uint32_t appliedMaxMhz, bool syncedSoftMin) {
+inline void recordApplyResult(State &s, bool ok, uint32_t appliedMaxMhz, bool syncedSoftMin,
+                              uint32_t appliedMinMhz = 0u) {
     if (ok) {
         if (s.appliedMaxMhz != 0u && s.appliedMaxMhz != appliedMaxMhz) {
             s.transitions++;
         }
         s.appliedMaxMhz = appliedMaxMhz;
-        if (syncedSoftMin) s.softMinSynced = true;
+        if (syncedSoftMin) {
+            s.softMinSynced = true;
+            s.appliedMinMhz = (appliedMinMhz != 0u) ? appliedMinMhz : s.hwMinMhz;
+        }
     } else {
         s.smuErrors++;
     }

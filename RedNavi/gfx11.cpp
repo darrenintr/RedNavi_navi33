@@ -2477,14 +2477,14 @@ static bool mesSendLate(struct rn_device *adev, void *frame, u32 statusDwordOff,
     }
     if (!frameSent || !querySent) return false;
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    // Poll at 10 us for the first 2 ms so MES VM invalidations complete in
-    // tens of microseconds instead of hitting the 1-2 ms XNU msleep(1) floor,
-    // then fall back to 1 ms sleeps up to the same 2000 ms overall timeout.
-    for (int i = 0; i < 2198; i++) {
+    // Poll at 2 us for the first 200 us, then 10 us up to 2 ms, then 1 ms up to 2 s
+    // so routine MES VM invalidations complete in single-digit microseconds.
+    for (int i = 0; i < 2278; i++) {
         const u32 fence = mesRd32(adev, gMesCtx.ringFenceOff);
         if (gMesMemoryError != rn_mes::Error::Ok) return false;
         if (fence >= seq) break;
-        if (i < 200) udelay(10);
+        if (i < 100) udelay(2);
+        else if (i < 280) udelay(10);
         else msleep(1);
         if (detail) detail->polls = (u32)(i + 1);
     }
@@ -2550,6 +2550,27 @@ int rn_navi33_vm_invalidate_probe(struct rn_device *adev, u32 vmid, struct rn_na
     // The first words of the MES event log: what the firmware wrote down itself.
     for (u32 i = 0; i < 8; i++) out->log[i] = mesRd32(adev, rn_mes::kEventLog + i * 4);
     return (out->sent && out->ackOk) ? 0 : 1;
+}
+
+int rn_navi33_vm_invalidate_fast(struct rn_device *adev, u32 vmid) {
+    if (!adev || vmid < 1u || vmid > 15u) return 2;
+    const u32 reqOffset = rn_navi33_gc_offset(adev, regGCVM_INVALIDATE_ENG17_REQ_BASE_IDX, regGCVM_INVALIDATE_ENG17_REQ);
+    const u32 ackOffset = rn_navi33_gc_offset(adev, regGCVM_INVALIDATE_ENG17_ACK_BASE_IDX, regGCVM_INVALIDATE_ENG17_ACK);
+    union MESAPI__MISC frame;
+    memset(&frame, 0, sizeof(frame));
+    rn_navi33::vm_invalidate::fillFrame(&frame, vmid, reqOffset, ackOffset);
+    u32 status = 0;
+    const bool sent = mesSendLate(adev, &frame, rn_navi33::vm_invalidate::kApiStatusDword, &status, nullptr);
+    const u32 ackAfter = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_ACK);
+    const bool gcOk = sent && ((ackAfter & (1u << vmid)) != 0u);
+    u32 req = 0, ack = 0, sem = 0;
+    const int mmRc = mmhubFlushVmid(adev, vmid, &req, &ack, &sem);
+    gMmhubInvalidate.sent = (sem & 1u) ? 1u : 0u;
+    gMmhubInvalidate.ackOk = (mmRc == 0) ? 1u : 0u;
+    gMmhubInvalidate.ack = ack;
+    gMmhubInvalidate.apiStatus = (mmRc == 0) ? 1u : 0u;
+    gMmhubInvalidate.sem = (ack & MMVM_INVALIDATE_ENG17_ACK__SEMAPHORE_MASK) ? 1u : 0u;
+    return (gcOk && mmRc == 0) ? 0 : 1;
 }
 
 // Asks the GFX firmware to invalidate the TLB of one VMID on the second

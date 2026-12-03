@@ -3418,6 +3418,17 @@ static void test_import_mapping_failure_paths(void) {
     assert(shared2);
     rn_vk_image_set_shared_vram_gen(surf, 101);
 
+    // Demand-driven export backoff: Frame 1 miss retries immediately on Frame 2, then
+    // backs off 3 -> 7 -> 15 frames for unobserved internal tiles and resets on accept.
+    assert(rn_vk_image_shared_export_try_probe(surf) == 1);
+    rn_vk_image_shared_export_note_result(surf, 0);
+    assert(rn_vk_image_shared_export_try_probe(surf) == 1); // immediate Frame 2 probe
+    rn_vk_image_shared_export_note_result(surf, 0);
+    for (int i = 0; i < 3; i++) assert(rn_vk_image_shared_export_try_probe(surf) == 0);
+    assert(rn_vk_image_shared_export_try_probe(surf) == 1);
+    rn_vk_image_shared_export_note_result(surf, 1);
+    assert(rn_vk_image_shared_export_try_probe(surf) == 1);
+
     surf->allocationBytes = RN_VK_IMAGE_CACHE_BYTES + 4096;
     free(surf->stage);
     surf->stage = NULL;

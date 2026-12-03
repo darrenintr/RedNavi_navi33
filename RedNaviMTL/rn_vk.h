@@ -224,6 +224,8 @@ rn_vk_buffer *rn_vk_import_shared_vram(rn_vk *vk, uint64_t token, size_t bytes);
 rn_vk_buffer *rn_vk_image_shared_vram(rn_vk *vk, rn_vk_image *img, uint64_t token, size_t bytes);
 uint64_t rn_vk_image_shared_vram_gen(const rn_vk_image *img);
 void rn_vk_image_set_shared_vram_gen(rn_vk_image *img, uint64_t gen);
+int rn_vk_image_shared_export_try_probe(rn_vk_image *img);
+void rn_vk_image_shared_export_note_result(rn_vk_image *img, int accepted);
 rn_vk_buffer *rn_vk_image_host_import(rn_vk *vk, rn_vk_image *img, void *address, size_t bytes);
 int rn_vk_image_host_import_refused(const rn_vk_image *img);
 rn_vk_buffer *rn_vk_image_host_writeback(rn_vk *vk, rn_vk_image *img, void *address, size_t bytes);

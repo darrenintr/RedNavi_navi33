@@ -958,6 +958,7 @@ class RedNaviProbe : public IOService {
     uint64_t boBytes {0};                                 // host memory wired for buffers now
     bool navi33HostImportEnabled {false};
     bool navi33SharedSurfaceEnabled {false};
+    bool navi33SharedSurfaceDemandOnly {true};
     bool navi33SharedSurfaceLabEnabled {false};
     uint64_t hostImportBytes {0};
     uint64_t hostImportBudget {1024ull << 20};            // wired userptr/host-import cap (boot-arg rednavi_host_import_mb)
@@ -3772,19 +3773,19 @@ void RedNaviProbe::tickNavi33SmuGovernor() {
             const uint32_t hwMin = navi33SmuDpmClocks[rn_navi33::smu_dpm::kClkGfx].minMhz;
             const uint32_t hwMax = navi33SmuDpmClocks[rn_navi33::smu_dpm::kClkGfx].maxMhz;
             const auto res = decision.syncSoftMin
-                ? rn_navi33::smu_dpm::setGfxclkSoftRange(tx, 0u, decision.targetMaxMhz, hwMin, hwMax)
+                ? rn_navi33::smu_dpm::setGfxclkSoftRange(tx, decision.targetMinMhz, decision.targetMaxMhz, hwMin, hwMax)
                 : rn_navi33::smu_dpm::setGfxclkSoftMaxOnly(tx, decision.targetMaxMhz, hwMin, hwMax);
             if (res.smuTimedOut) {
                 navi33SmuTelemetryQuarantined = true;
                 navi33Gov.enabled = false;
-                rn_navi33::smu_governor::recordApplyResult(navi33Gov, false, 0u, decision.syncSoftMin);
+                rn_navi33::smu_governor::recordApplyResult(navi33Gov, false, 0u, decision.syncSoftMin, 0u);
                 changed = true;
             } else {
                 const bool ok = (res.softMaxRc == 0 && (!decision.syncSoftMin || res.softMinRc == 0));
                 if (res.softMaxRc == 0) navi33GfxSoftMaxMhz = res.appliedMaxMhz;
                 if (decision.syncSoftMin && res.softMinRc == 0) navi33GfxSoftMinMhz = res.appliedMinMhz;
                 rn_navi33::smu_governor::recordApplyResult(
-                    navi33Gov, ok, res.appliedMaxMhz, decision.syncSoftMin);
+                    navi33Gov, ok, res.appliedMaxMhz, decision.syncSoftMin, res.appliedMinMhz);
                 changed = ok;
             }
         }
@@ -8077,14 +8078,12 @@ bool RedNaviProbe::navi33VmMap(uint32_t slot, int boIdx, uint32_t boPage, uint64
     // TLBs (unless opt-in rednavi_navi33_lazy_vm_inv=1 filled only new leaves).
     // When unbound (hwVmid == 0), no TLBs hold stale translations for it yet;
     // navi33VmBindForSubmit will bind and flush before any GPU submission.
-    static struct rn_navi33_vm_invalidate_result inv;   // static: the kernel stack is 16 KB
     const uint32_t hwVmid = navi33VmMux.hwVmid(slot);
     const uint64_t root = navi33VmMux.root(slot);
     const bool needInv = hwVmid != 0 && !(navi33LazyVmInv && navi33VmTakenCount == 0);
     bool invOk = done == pages;
     if (invOk && hwVmid != 0) {
-        if (b.imported) invOk = navi33VmInvalidate(hwVmid, root);
-        else if (needInv) invOk = rn_navi33_vm_bind(&gpu, hwVmid, root, &inv) == 0;
+        if (b.imported || needInv) invOk = navi33VmInvalidate(hwVmid, root);
     }
     if (!invOk) {
         // Remove the partial mapping before reusing any of its tables.
@@ -8192,11 +8191,7 @@ void RedNaviProbe::navi33VmClearEntries(uint32_t slot, uint64_t vaPage, uint32_t
 bool RedNaviProbe::navi33VmInvalidate(uint32_t hwVmid, uint64_t rootOff) {
     if (hwVmid == 0) return true;
     if (hwVmid < rn_navi33::vm::kFirstVmid || hwVmid > rn_navi33::vm::kLastVmid || !rootOff) return false;
-    static struct rn_navi33_vm_invalidate_result inv;   // static: the kernel stack is 16 KB
-    if (rn_navi33_vm_bind(&gpu, hwVmid, rootOff, &inv) != 0) return false;
-    u32 mmhub[15] = {0};
-    rn_mmhub_vm_state(&gpu, hwVmid, mmhub);
-    return inv.ackOk != 0 && mmhub[10] != 0;
+    return rn_navi33_vm_invalidate_fast(&gpu, hwVmid) == 0;
 }
 
 // Detach the entries, invalidate both hubs if currently bound, then recycle the
@@ -8517,7 +8512,8 @@ int RedNaviProbe::importHostBo(task_t task, uint64_t address, uint32_t size, boo
 }
 
 void RedNaviProbe::publishNavi33SharedSurfaces() {
-    const char *const n[] = {"entries", "vram_bytes", "publishes", "hits", "misses", "imports", "evictions"};
+    const char *const n[] = {"entries", "vram_bytes", "publishes", "hits", "misses", "imports", "evictions",
+                             "skipped_no_interest"};
     const uint32_t v[] = {
         sharedSurfaces.count,
         static_cast<uint32_t>(sharedSurfaces.vramBytes),
@@ -8525,7 +8521,8 @@ void RedNaviProbe::publishNavi33SharedSurfaces() {
         sharedSurfaces.hits,
         sharedSurfaces.misses,
         sharedSurfaces.imports,
-        sharedSurfaces.evictions
+        sharedSurfaces.evictions,
+        sharedSurfaces.skippedNoInterest
     };
     rnPublish(this, "navi33-shared-surfaces", n, v, sizeof(v) / sizeof(v[0]));
 }
@@ -8617,8 +8614,11 @@ IOReturn RedNaviProbe::handleSharedSurfaceV2(const rn_uc_shared_surface_req_v2 &
         };
         auto freeBo = [this](int idx) { destroyBoLocked(idx); };
         ok = sharedSurfaces.reserveVerified(req.iosurface_id, req.plane, req.format, req.width, req.height,
-                                            req.bytes, ownerTag, proof, allocBo, freeBo, &vr);
+                                            req.bytes, ownerTag, proof, allocBo, freeBo, &vr,
+                                            navi33SharedSurfaceDemandOnly);
         if (ok && ((sharedSurfaces.count <= 8) || ((sharedSurfaces.evictions & 15u) == 1u)))
+            publishNavi33SharedSurfaces();
+        else if (!ok && (sharedSurfaces.skippedNoInterest == 1u || (sharedSurfaces.skippedNoInterest & 255u) == 0u))
             publishNavi33SharedSurfaces();
     } else if (req.op == RN_SHARED_SURF_PUBLISH) {
         ok = sharedSurfaces.publishVerified(req.iosurface_id, req.plane, req.format, req.width, req.height,
@@ -12614,7 +12614,9 @@ bool RedNaviProbe::start(IOService *provider) {
     { uint32_t v = 1; if (PE_parse_boot_argn("rednavi_navi33_vm_direct_pt", &v, sizeof(v))) navi33VmDirectPt = (v != 0); }
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_host_import", &v, sizeof(v))) navi33HostImportEnabled = (v == 1); }
     navi33SharedSurfaceEnabled = navi33HostImportEnabled;
+    navi33SharedSurfaceDemandOnly = true;
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_surface_share", &v, sizeof(v))) navi33SharedSurfaceEnabled = (v == 1); }
+    { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_surface_share_eager", &v, sizeof(v))) navi33SharedSurfaceDemandOnly = (v != 1); }
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_surface_share_lab", &v, sizeof(v))) navi33SharedSurfaceLabEnabled = (v == 1); }
     // The plug-in keys host import on this property rather than on anything about the client: the kernel
     // capability is the boot-arg opt-in on the card that has the import path, and a mapping whose shape or

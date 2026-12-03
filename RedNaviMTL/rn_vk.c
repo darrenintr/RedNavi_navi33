@@ -617,6 +617,8 @@ struct rn_vk_image {
     size_t sharedVramBytes[RN_VK_SHARED_VRAM_SLOTS];
     unsigned sharedVramNext;
     uint64_t sharedVramGen;
+    uint8_t sharedExportSkip;
+    uint8_t sharedExportMisses;
     unsigned swizzle[4];                      // canonical VkComponentSwizzle (0s when identity)
     int hasSwizzle;
     atomic_int hostStale;
@@ -4431,6 +4433,8 @@ static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint3
         recycled->hostWritebackRefused = 0;
         recycled->sharedVramNext = 0;
         recycled->sharedVramGen = 0;
+        recycled->sharedExportSkip = 0;
+        recycled->sharedExportMisses = 0;
         recycled->mirrorValid = 0;
         recycled->gpuSeed = 0;
         recycled->gpuSeedValid = 0;
@@ -4918,6 +4922,8 @@ void rn_vk_image_invalidate_host_bindings(rn_vk *vk, rn_vk_image *img) {
     }
     root->sharedVramNext = 0;
     root->sharedVramGen = 0;
+    root->sharedExportSkip = 0;
+    root->sharedExportMisses = 0;
 }
 int rn_vk_image_host_imported(const rn_vk_image *img) {
     if (!img) return 0;
@@ -5309,6 +5315,32 @@ void rn_vk_image_set_shared_vram_gen(rn_vk_image *img, uint64_t gen) {
     if (!img) return;
     rn_vk_image *root = img->base ? img->base : img;
     root->sharedVramGen = gen;
+}
+
+int rn_vk_image_shared_export_try_probe(rn_vk_image *img) {
+    if (!img) return 0;
+    rn_vk_image *root = img->base ? img->base : img;
+    if (root->sharedExportSkip > 0u) {
+        root->sharedExportSkip--;
+        return 0;
+    }
+    return 1;
+}
+
+void rn_vk_image_shared_export_note_result(rn_vk_image *img, int accepted) {
+    if (!img) return;
+    rn_vk_image *root = img->base ? img->base : img;
+    if (accepted) {
+        root->sharedExportSkip = 0;
+        root->sharedExportMisses = 0;
+        return;
+    }
+    if (root->sharedExportMisses < 4u) root->sharedExportMisses++;
+    // First miss (Frame 1) retries immediately on Frame 2 so genuine window surfaces
+    // queried by WindowServer promote on Frame 2 with zero delay; internal app tiles
+    // that WindowServer never queries back off 3 -> 7 -> 15 frames.
+    static const uint8_t backoff[5] = {0u, 0u, 3u, 7u, 15u};
+    root->sharedExportSkip = backoff[root->sharedExportMisses];
 }
 
 static int encode_scanout_copy(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *root, uint32_t surface) {
