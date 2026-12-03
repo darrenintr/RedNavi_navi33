@@ -1722,15 +1722,27 @@ u32 rn_navi33_irq_drain(struct rn_device *adev, const volatile u32 *ring, const 
         }
         state->entries++;
         switch (client) {
+        case rn_navi33::irq_owner::kDcnClientId: state->cli_dcn++; break; // the DCN display block (0x04)
         case 0x0au: state->cli_gfx++; break;    // the GFX block
         case 0x12u: state->cli_vmc++; break;    // the virtual memory controller
         case 0x14u: state->cli_cp++; break;     // the command processor
         default: state->cli_other++; break;
         }
-        if (rn_navi33::irq_owner::classify(client, src) == rn_navi33::irq_owner::Source::EopInterrupt)
+        switch (rn_navi33::irq_owner::classify(client, src)) {
+        case rn_navi33::irq_owner::Source::EopInterrupt:
             state->eop_entries++;
-        else
+            break;
+        case rn_navi33::irq_owner::Source::DcnOtg0VUpdateNoLock:
+            state->dcn_vupdate_entries++;
+            break;
+        case rn_navi33::irq_owner::Source::DcnOtg0VStartup:
+            state->dcn_vstartup_entries++;
+            break;
+        case rn_navi33::irq_owner::Source::Unknown:
+        default:
             state->other_entries++;
+            break;
+        }
         rptr = (rptr + rn_navi33::irq_owner::kEntryBytes) & mask;
         count++;
         if (count > ringBytes / rn_navi33::irq_owner::kEntryBytes) break;   // a pointer that does not come back: stop

@@ -27,6 +27,7 @@
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
 #include "navi33_fb.h"
+#include "navi33_dcn_vbl_irq.h"
 #include "rn_dcn_scanout.h"
 #include "rn_fb_interrupts.h"
 #include "rn_fb_attr_policy.h"
@@ -70,8 +71,15 @@ class AMDRedNaviFB : public IOFramebuffer {
 
     // Diagnostics, published as the fb-diag property: what WindowServer asks and whether the surface changes.
     IOTimerEventSource *diagTimer {nullptr};
-    IOTimerEventSource *vblTimer {nullptr};                          // the vertical blank as a timer at the display rate while registrations exist (bit 4); every procedure of the snapshot is called, whatever its state
-    volatile uint64_t vblLast {0}, vblPeriod {0};                    // the last tick and the period, as getVBLTime reports them (WindowServer's display link paces on them)
+    IOTimerEventSource *vblTimer {nullptr};                          // fallback / watchdog timer at display rate while registrations exist (bit 4)
+    volatile uint64_t vblLast {0}, vblPeriod {0};                    // mirrored last tick and period; authoritative tear-free reads go through vblTimeSlot
+    rn_navi33::dcn_vbl_irq::TimestampSlot vblTimeSlot {};            // lock-free seqlock for getVBLTime()
+    rn_navi33::dcn_vbl_irq::Watchdog vblWatchdog {};                 // guarded by vblStateLock
+    IOLock *vblStateLock {nullptr};                                  // leaf lock guarding vblWatchdog and writers to vblTimeSlot
+    uint32_t vblHwMode {0};                                          // 0=timer-only, 1=VUPDATE_NO_LOCK, 2=VSTARTUP
+    uint32_t vblHwGateReason {0};
+    bool vblHwRegistered {false};
+    uint64_t vblHwPeriodNs {0};
     uint64_t vblDeadline {0};
     uint32_t vblTicks {0};
     uint32_t vblHardwareSamples {0};
@@ -80,7 +88,166 @@ class AMDRedNaviFB : public IOFramebuffer {
     rn_fb::InterruptTable<IOFBInterruptProc, OSObject *> interrupts;
     IOLock *interruptLock {nullptr};
     uint32_t vblRegistered {0};        // registrations of the vertical blank type; written under interruptLock, read atomically
-    uint32_t vblDeliveries {0};        // procedures the VBL timer called
+    uint32_t vblDeliveries {0};        // procedures called on VBL (hardware IRQ or timer fallback)
+
+    static uint64_t uptimeNs(uint64_t *outAbs = nullptr) {
+        uint64_t abs = 0, ns = 0;
+        clock_get_uptime(&abs);
+        absolutetime_to_nanoseconds(abs, &ns);
+        if (outAbs) *outAbs = abs;
+        return ns;
+    }
+
+    uint64_t nominalVBlankPeriodNs() const {
+        if (vblHwPeriodNs) return vblHwPeriodNs;
+        return 1000000000ull / (fbRefresh ? fbRefresh : 60u);
+    }
+
+    void deliverVBlankCallbacks() {
+        if (!interruptLock) return;
+        typedef rn_fb::InterruptTable<IOFBInterruptProc, OSObject *> FBInterrupts;
+        FBInterrupts::Entry pending[FBInterrupts::kCapacity];
+        IOLockLock(interruptLock);
+        const unsigned deliveries = interrupts.snapshot(kIOFBVBLInterruptType, pending);
+        IOLockUnlock(interruptLock);
+        for (unsigned i = 0; i < deliveries; i++) pending[i].proc(pending[i].target, pending[i].ref);
+        if (deliveries) {
+            __atomic_fetch_add(&vblDeliveries, deliveries, __ATOMIC_RELAXED);
+            const uint32_t ticks = __atomic_add_fetch(&vblTicks, 1u, __ATOMIC_RELAXED);
+            if (ticks == 1 || ticks % 3600 == 0)
+                IOLog("RedNaviFB: vertical blank tick %u (hw_mode=%u)\n", ticks, vblHwMode);
+        }
+    }
+
+    static void hardwareVBlankTrampoline(void *ctx, uint64_t timestampAbs, uint64_t timestampNs, uint64_t periodNs) {
+        if (ctx) static_cast<AMDRedNaviFB *>(ctx)->onHardwareVBlank(timestampAbs, timestampNs, periodNs);
+    }
+
+    // Invoked on RedNaviProbe's navi33IrqWorkLoop when DCN 3.2.1 OTG0 VBlank
+    // arrives via the OSSSYS IH ring. Never acquires fbWorkLoop or sleeps.
+    void onHardwareVBlank(uint64_t timestampAbs, uint64_t timestampNs, uint64_t periodNs) {
+        if (!vblStateLock) return;
+        const uint64_t nominalNs = periodNs ? periodNs : nominalVBlankPeriodNs();
+        uint64_t periodAbs = 0;
+        nanoseconds_to_absolutetime(nominalNs, &periodAbs);
+
+        IOLockLock(vblStateLock);
+        const rn_navi33::dcn_vbl_irq::HwAction act = vblWatchdog.onHardwareVBlank(timestampNs, nominalNs);
+        if (act == rn_navi33::dcn_vbl_irq::HwAction::Deliver) {
+            vblTimeSlot.store(timestampAbs, periodAbs);
+            vblLast = timestampAbs;
+            vblPeriod = periodAbs;
+        }
+        IOLockUnlock(vblStateLock);
+
+        if (act == rn_navi33::dcn_vbl_irq::HwAction::Deliver)
+            deliverVBlankCallbacks();
+    }
+
+    void registerHardwareVBlank(IOService *probe) {
+        if (!probe || !vblStateLock || vblHwRegistered) return;
+        rn_navi33::dcn_vbl_irq::Registration reg{};
+        reg.callback = &AMDRedNaviFB::hardwareVBlankTrampoline;
+        reg.context = this;
+        const IOReturn rc = probe->callPlatformFunction("rednavi-dcn-vbl-register", false, &reg, nullptr, nullptr, nullptr);
+        if (rc != kIOReturnSuccess) return;
+        vblHwRegistered = true;
+        vblHwMode = reg.activeMode;
+        vblHwGateReason = reg.gateReason;
+        if (reg.framePeriodNs) vblHwPeriodNs = reg.framePeriodNs;
+        const uint64_t nowNs = uptimeNs();
+        const uint64_t periodNs = nominalVBlankPeriodNs();
+        IOLockLock(vblStateLock);
+        if (vblHwMode != 0u) vblWatchdog.arm(nowNs, periodNs);
+        else vblWatchdog.disarm(periodNs);
+        IOLockUnlock(vblStateLock);
+        if (vblHwMode != 0u)
+            IOLog("RedNaviFB: hardware DCN OTG0 VBlank IRQ enabled (mode=%u, period=%llu ns)\n",
+                  vblHwMode, (unsigned long long)periodNs);
+    }
+
+    void notifyHardwareVblPower(bool awake) {
+        if (!vblHwRegistered) return;
+        uint32_t activeMode = 0;
+        uint64_t periodNs = 0;
+        if (IOService *probe = getProvider())
+            probe->callPlatformFunction("rednavi-dcn-vbl-power", false,
+                                        awake ? reinterpret_cast<void *>(1) : nullptr,
+                                        &activeMode, &periodNs, nullptr);
+        vblHwMode = activeMode;
+        if (periodNs) vblHwPeriodNs = periodNs;
+        const uint64_t nowNs = uptimeNs();
+        const uint64_t nominalNs = nominalVBlankPeriodNs();
+        if (vblStateLock) {
+            IOLockLock(vblStateLock);
+            if (awake && activeMode != 0u) vblWatchdog.arm(nowNs, nominalNs);
+            else vblWatchdog.disarm(nominalNs);
+            IOLockUnlock(vblStateLock);
+        }
+    }
+
+    void syncHardwareVBlankAfterModeChange(IOService *probe) {
+        if (!vblStateLock) return;
+        uint32_t activeMode = 0;
+        uint64_t periodNs = 0;
+        if (vblHwRegistered && probe) {
+            const bool awake = __atomic_load_n(&vblDisplayAwake, __ATOMIC_RELAXED);
+            probe->callPlatformFunction("rednavi-dcn-vbl-power", false,
+                                        awake ? reinterpret_cast<void *>(1) : nullptr,
+                                        &activeMode, &periodNs, nullptr);
+            vblHwMode = activeMode;
+            vblHwPeriodNs = periodNs;
+        }
+        const uint64_t nowNs = uptimeNs();
+        const uint64_t nominalNs = periodNs ? periodNs : (1000000000ull / (fbRefresh ? fbRefresh : 60u));
+        IOLockLock(vblStateLock);
+        vblWatchdog.onModeChange(nowNs, nominalNs, activeMode != 0u);
+        IOLockUnlock(vblStateLock);
+    }
+
+    void publishVblIrqTelemetry() {
+        if (!vblStateLock) return;
+        rn_navi33::dcn_vbl_irq::Telemetry t{};
+        IOLockLock(vblStateLock);
+        t = vblWatchdog.telemetry();
+        IOLockUnlock(vblStateLock);
+        OSDictionary *d = OSDictionary::withCapacity(20);
+        if (!d) return;
+        auto put32 = [&](const char *k, uint32_t val) {
+            OSNumber *n = OSNumber::withNumber(val, 32);
+            if (n) { d->setObject(k, n); n->release(); }
+        };
+        auto put64 = [&](const char *k, uint64_t val) {
+            OSNumber *n = OSNumber::withNumber(val, 64);
+            if (n) { d->setObject(k, n); n->release(); }
+        };
+        put32("mode", vblHwMode);
+        put32("state", static_cast<uint32_t>(t.state));
+        put32("gate_reason", vblHwGateReason);
+        put32("hw_vbl_irqs", t.hwVblIrqs);
+        put32("hw_vbl_deliveries", t.hwVblDeliveries);
+        put32("timer_fallbacks", t.timerFallbacks);
+        put32("hw_recoveries", t.hwRecoveries);
+        put32("hw_suppressed_overlaps", t.hwSuppressedOverlaps);
+        put64("last_vbl_ns", t.lastVblNs);
+        put64("period_ns", t.periodNs);
+        put64("last_interval_ns", t.lastIntervalNs);
+        put64("min_interval_ns", t.minIntervalNs);
+        put64("max_interval_ns", t.maxIntervalNs);
+        put32("jitter_lt_100us", t.jitterHist[0]);
+        put32("jitter_100_250us", t.jitterHist[1]);
+        put32("jitter_250_500us", t.jitterHist[2]);
+        put32("jitter_500_1000us", t.jitterHist[3]);
+        put32("jitter_1_2ms", t.jitterHist[4]);
+        put32("jitter_ge_2ms", t.jitterHist[5]);
+        setProperty("fb-vbl-irq", d);
+        d->release();
+        if (vblHwRegistered) {
+            if (IOService *probe = getProvider())
+                probe->callPlatformFunction("rednavi-dcn-vbl-publish", false, nullptr, nullptr, nullptr, nullptr);
+        }
+    }
+
     void scheduleVBlank() {
         uint64_t delayNs = 0, periodNs = 1000000000ull / (fbRefresh ? fbRefresh : 60);
         IOService *probe = getProvider();
@@ -98,7 +265,21 @@ class AMDRedNaviFB : public IOFramebuffer {
             nanoseconds_to_absolutetime(2000000ull, &correction);
         }
         vblDeadline = rn_dcn_scanout::nextVBlankDeadline(now, vblDeadline, period, delay, correction);
-        if (vblDeadline && period) { vblLast = vblDeadline - period; vblPeriod = period; }
+        if (vblDeadline && period) {
+            if (vblStateLock) {
+                IOLockLock(vblStateLock);
+                if (!vblWatchdog.isHardwareActive()) {
+                    vblTimeSlot.store(vblDeadline - period, period);
+                    vblLast = vblDeadline - period;
+                    vblPeriod = period;
+                }
+                IOLockUnlock(vblStateLock);
+            } else {
+                vblTimeSlot.store(vblDeadline - period, period);
+                vblLast = vblDeadline - period;
+                vblPeriod = period;
+            }
+        }
         vblTimer->wakeAtTime(vblDeadline);
     }
     IOMemoryMap *diagMap {nullptr};
@@ -343,7 +524,11 @@ class AMDRedNaviFB : public IOFramebuffer {
             IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(scanoutPhys, fbPitch * fbHeight, kIODirectionInOut);
             if (md) { diagMap = md->map(kIOMapInhibitCache); md->release(); }
         }
-        if (vblTimer) { vblDeadline = 0; scheduleVBlank(); }
+        if (vblTimer) {
+            syncHardwareVBlankAfterModeChange(provider);
+            vblDeadline = 0;
+            scheduleVBlank();
+        }
     }
 
     void deliverConnectInterrupt() {
@@ -377,7 +562,8 @@ public:
 
     bool start(IOService *provider) APPLE_KEXT_OVERRIDE {
         if (!interruptLock) interruptLock = IOLockAlloc();
-        if (!interruptLock) {
+        if (!vblStateLock) vblStateLock = IOLockAlloc();
+        if (!interruptLock || !vblStateLock) {
             IOLog("RedNaviFB: no lock for the interrupt table\n");
             return false;
         }
@@ -420,6 +606,18 @@ public:
     }
 
     void stop(IOService *provider) APPLE_KEXT_OVERRIDE {
+        // Unregister and drain any in-flight hardware VBL callback before
+        // removing timers or tearing down framebuffer state (prevents UAF).
+        if (vblHwRegistered) {
+            vblHwRegistered = false;
+            if (IOService *probe = getProvider())
+                probe->callPlatformFunction("rednavi-dcn-vbl-unregister", false, this, nullptr, nullptr, nullptr);
+            if (vblStateLock) {
+                IOLockLock(vblStateLock);
+                vblWatchdog.disarm();
+                IOLockUnlock(vblStateLock);
+            }
+        }
         if (diagTimer) { diagTimer->cancelTimeout(); getWorkLoop()->removeEventSource(diagTimer); diagTimer->release(); diagTimer = nullptr; }
         if (vblTimer) { vblTimer->cancelTimeout(); getWorkLoop()->removeEventSource(vblTimer); vblTimer->release(); vblTimer = nullptr; }
         if (diagMap) { diagMap->release(); diagMap = nullptr; }
@@ -427,6 +625,7 @@ public:
     }
 
     void free() APPLE_KEXT_OVERRIDE {
+        if (vblStateLock) { IOLockFree(vblStateLock); vblStateLock = nullptr; }
         if (interruptLock) { IOLockFree(interruptLock); interruptLock = nullptr; }
         IOFramebuffer::free();
     }
@@ -510,6 +709,8 @@ public:
         // IOFramebuffer.h: call handleEvent on power state changes (WillPowerOff before leaving the maximum state, DidPowerOn after entering it). Mode 1 does it here (the first try: the boot
         // stopped at the splash); mode 2 only notes the state and lets the timer do it.
         pmNote("%u setPowerState(%lu), mode %u", pmCount, ordinal, pmregMode());
+        __atomic_store_n(&vblDisplayAwake, ordinal > 0, __ATOMIC_RELAXED);
+        notifyHardwareVblPower(ordinal > 0);
         if (pmregMode() == 1) {
             if (ordinal > 0) handleEvent(kIOFBNotifyDidPowerOn);
             else handleEvent(kIOFBNotifyWillPowerOff);
@@ -535,6 +736,7 @@ public:
         if (attr == kIOPowerAttribute && value == 0) {
             __atomic_store_n(&vblDisplayAwake, false, __ATOMIC_RELAXED);
             attrState.setPower(false);
+            notifyHardwareVblPower(false);
         }
         if (attr == kIOPowerAttribute && notifyOn() && value == 0 && !(fbExp() & 8)) notePower("WillPowerOff (powr 0)", handleEvent(kIOFBNotifyWillPowerOff));
         const AttrRec *ov = overrideFor(1, attr);
@@ -552,6 +754,8 @@ public:
         if (attr == kIOPowerAttribute && value != 0 && r == kIOReturnSuccess) {
             __atomic_store_n(&vblDisplayAwake, true, __ATOMIC_RELAXED);
             attrState.setPower(true);
+            notifyHardwareVblPower(true);
+            if (vblTimer && vblHwRegistered) { vblDeadline = 0; scheduleVBlank(); }
         }
         record(1, attr, r, value);
         return r;
@@ -692,7 +896,7 @@ public:
                 }
                 self->publishDiag();
                 if (self->vblTimer) {
-                    self->setProperty("rednavi-vbl-callbacks", self->vblTicks, 32);
+                    self->setProperty("rednavi-vbl-callbacks", __atomic_load_n(&self->vblTicks, __ATOMIC_RELAXED), 32);
                     self->setProperty("rednavi-vbl-hardware-samples", self->vblHardwareSamples, 32);
                     uint32_t regs = 0, en = 0;
                     IOLockLock(self->interruptLock);
@@ -701,7 +905,8 @@ public:
                     IOLockUnlock(self->interruptLock);
                     self->setProperty("rednavi-vbl-registrations", regs, 32);
                     self->setProperty("rednavi-vbl-enabled", en, 32);
-                    self->setProperty("rednavi-vbl-deliveries", self->vblDeliveries, 32);
+                    self->setProperty("rednavi-vbl-deliveries", __atomic_load_n(&self->vblDeliveries, __ATOMIC_RELAXED), 32);
+                    self->publishVblIrqTelemetry();
                 }
                 // Power: a framebuffer at power state 0 never tells the accelerator's display machine it is on ("isFramebufferActive" false: the display pipe is inactive and
                 // WindowServer's request for it, client type 4, is refused). A real framebuffer sits at its top state (2). The state is published and, while it is not 2, raised
@@ -733,22 +938,36 @@ public:
                 t->setTimeoutMS(1000);
             });
             if (fbExp() & 16) {
-                vblTimer = IOTimerEventSource::timerEventSource(this, [](OSObject *o, IOTimerEventSource *) {
+                vblTimer = IOTimerEventSource::timerEventSource(this, [](OSObject *o, IOTimerEventSource *t) {
                     AMDRedNaviFB *self = static_cast<AMDRedNaviFB *>(o);
-                    self->scheduleVBlank();
-                    typedef rn_fb::InterruptTable<IOFBInterruptProc, OSObject *> FBInterrupts;
-                    FBInterrupts::Entry pending[FBInterrupts::kCapacity];
-                    IOLockLock(self->interruptLock);
-                    const unsigned deliveries = self->interrupts.snapshot(kIOFBVBLInterruptType, pending);
-                    IOLockUnlock(self->interruptLock);
-                    for (unsigned i = 0; i < deliveries; i++) pending[i].proc(pending[i].target, pending[i].ref);
-                    if (deliveries) {
-                        self->vblDeliveries += deliveries;
-                        const uint32_t ticks = ++self->vblTicks;
-                        if (ticks == 1 || ticks % 3600 == 0) IOLog("RedNaviFB: vertical blank tick %u\n", ticks);
+                    uint64_t nowAbs = 0;
+                    const uint64_t nowNs = uptimeNs(&nowAbs);
+                    const uint64_t nominalNs = self->nominalVBlankPeriodNs();
+                    rn_navi33::dcn_vbl_irq::TimerDecision dec{};
+                    if (self->vblStateLock) {
+                        IOLockLock(self->vblStateLock);
+                        dec = self->vblWatchdog.onTimerTick(nowNs, nominalNs);
+                        IOLockUnlock(self->vblStateLock);
                     }
+                    if (dec.action == rn_navi33::dcn_vbl_irq::TimerAction::DeferWatchdog) {
+                        self->vblDeadline = 0;
+                        uint64_t nextAbs = 0;
+                        nanoseconds_to_absolutetime(dec.nextWatchdogNs, &nextAbs);
+                        if (nextAbs <= nowAbs) {
+                            uint64_t stepAbs = 0;
+                            nanoseconds_to_absolutetime(rn_navi33::dcn_vbl_irq::watchdogTimeoutNs(nominalNs), &stepAbs);
+                            nextAbs = nowAbs + stepAbs;
+                        }
+                        t->wakeAtTime(nextAbs);
+                        return;
+                    }
+                    self->scheduleVBlank();
+                    self->deliverVBlankCallbacks();
                 });
-                if (vblTimer && wl->addEventSource(vblTimer) == kIOReturnSuccess) scheduleVBlank();
+                if (vblTimer && wl->addEventSource(vblTimer) == kIOReturnSuccess) {
+                    registerHardwareVBlank(getProvider());
+                    scheduleVBlank();
+                }
             }
             if (diagTimer && wl->addEventSource(diagTimer) == kIOReturnSuccess) diagTimer->setTimeoutMS(1000);
         }
@@ -776,11 +995,15 @@ public:
         if (interruptRef) *interruptRef = handle;
         return kIOReturnSuccess;
     }
-    // The family's own answer comes from state its vertical blank handler keeps; this driver calls the registered procedure from a timer, so report the timer's own tick and period.
+    // Report the exact hardware VBlank IRQ timestamp and period when DCN VBL IRQ
+    // is active, or the phase-locked timer tick/period during fallback/timer-only
+    // operation. Lock-free seqlock keeps time/delta tear-free across mode changes.
     void getVBLTime(AbsoluteTime *time, AbsoluteTime *delta) APPLE_KEXT_OVERRIDE {
-        if (!(fbExp() & 16) || !vblLast) { IOFramebuffer::getVBLTime(time, delta); return; }
-        if (time) AbsoluteTime_to_scalar(time) = vblLast;
-        if (delta) AbsoluteTime_to_scalar(delta) = vblPeriod;
+        if (!(fbExp() & 16)) { IOFramebuffer::getVBLTime(time, delta); return; }
+        uint64_t last = 0, period = 0;
+        if (!vblTimeSlot.load(&last, &period)) { IOFramebuffer::getVBLTime(time, delta); return; }
+        if (time) AbsoluteTime_to_scalar(time) = last;
+        if (delta) AbsoluteTime_to_scalar(delta) = period;
     }
     IOReturn unregisterInterrupt(void *interruptRef) APPLE_KEXT_OVERRIDE {
         if (!(fbExp() & 16)) return IOFramebuffer::unregisterInterrupt(interruptRef);
@@ -1012,7 +1235,11 @@ public:
         if (diagMap) { diagMap->release(); diagMap = nullptr; }
         IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(scanoutPhys, fbPitch * fbHeight, kIODirectionInOut);
         if (md) { diagMap = md->map(kIOMapInhibitCache); md->release(); }
-        if (vblTimer) { vblDeadline = 0; scheduleVBlank(); }
+        if (vblTimer) {
+            syncHardwareVBlankAfterModeChange(probe);
+            vblDeadline = 0;
+            scheduleVBlank();
+        }
         noteMode(8, mode, depth, curMode, modeCount, 2, 0, kIOReturnSuccess);
         return kIOReturnSuccess;
     }
