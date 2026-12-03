@@ -16,7 +16,7 @@
 #   scripts/rn_rollback.sh processes                    stop the test programs (test_window, ca_renderer_test, mtl_init_harness) on the desktop
 #   scripts/rn_rollback.sh root-help                    the commands that need the desktop's password
 # -n: show what would change and change nothing. A boot-arg change takes effect at the next boot (OpenCore applies the config then); this script does not reboot.
-# Environment: RN_HOST (default helemen7@mac-desktop.lab). The EFI is accepted only if it is internal and its config.plist has the rednavi boot-args (CLAUDE.md: never write to another EFI).
+# Environment: RN_HOST (default helemen7@mac-desktop.lab). The EFI is accepted only if it is internal and its config.plist has the rednavi boot-args.
 set -e
 HOST=${RN_HOST:-helemen7@mac-desktop.lab}
 DRY=0
