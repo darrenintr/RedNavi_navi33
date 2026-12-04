@@ -100,12 +100,14 @@ typedef struct {
 } rn_vk_video_frame_out_t;
 
 // Optional output for callers supplying their own planes. The picture is valid
-// for the duration of the callback. Supply allocation/allocation_bytes for two planes in one host
-// allocation, or NULL/0 for separate planes or unknown allocation bounds. When their layout and
-// the device's host-pointer alignments make a bounded import eligible, one
-// reference to the owner is held until the backend releases the mapping; the
-// backend may still stage the transfer if it declines the import. Otherwise
-// (or without alignment data) the frame is downloaded and copied row by row.
+// for the duration of the callback unless detached with rn_vk_video_picture_detach().
+// Supply allocation/allocation_bytes for two planes in one host allocation, or NULL/0
+// for separate planes or unknown allocation bounds. When their layout and the device's
+// host-pointer alignments make a bounded import eligible, one reference to the owner is
+// held until the backend releases the mapping (which may stay cached across pooled
+// frames until eviction or session destroy); the backend may still stage the transfer
+// if it declines the import. Otherwise (or without alignment data) the frame is
+// downloaded and copied row by row.
 // Eligibility does not imply the buffer is mapped as shared VRAM.
 typedef struct rn_vk_video_picture rn_vk_video_picture_t;
 typedef int (*rn_vk_video_picture_fn)(void *user_ctx, void *frame_opaque,
@@ -115,6 +117,12 @@ int rn_vk_video_transfer_picture(rn_vk_video_picture_t *picture,
                                  const rn_vk_video_frame_out_t *out,
                                  void *allocation, size_t allocation_bytes, void *owner,
                                  void (*retain)(void *), void (*release)(void *));
+// Detach a picture inside picture_output so rn_vk_video_transfer_picture() can run
+// asynchronously on a dedicated transfer queue while decoding the next packet.
+// Release all detached pictures with rn_vk_video_picture_release() before destroying
+// the session.
+rn_vk_video_picture_t *rn_vk_video_picture_detach(rn_vk_video_picture_t *picture);
+void rn_vk_video_picture_release(rn_vk_video_picture_t *picture);
 // Set before submitting packets. Applies to both submission and EOS drain,
 // taking precedence over the legacy plane callback.
 void rn_vk_video_set_picture_output(rn_vk_video_session_t *session,

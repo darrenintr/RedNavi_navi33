@@ -7,8 +7,10 @@
 #include <errno.h>
 #include <unistd.h>
 
-static inline void rn_cv_video_retain(void *owner) { CVPixelBufferRetain(owner); }
-static inline void rn_cv_video_release(void *owner) { CVPixelBufferRelease(owner); }
+static inline void rn_cv_video_retain(void *owner) { CVPixelBufferRetain((CVPixelBufferRef)owner); }
+static inline void rn_cv_video_release(void *owner) { CVPixelBufferRelease((CVPixelBufferRef)owner); }
+static inline void rn_cv_io_retain(void *owner) { CFRetain((CFTypeRef)owner); }
+static inline void rn_cv_io_release(void *owner) { CFRelease((CFTypeRef)owner); }
 
 // Rows of bottom padding that leave room for the page-rounded import of the
 // chroma tail. Only a hint: transfer checks the real surface bounds.
@@ -18,8 +20,10 @@ static inline int rn_cv_video_padding_rows(uint32_t w, uint32_t depth) {
     return pitch ? (int)(2 * (page / pitch + (page % pitch != 0))) : 0;
 }
 
-// av_hwframe_transfer_data waits for the Vulkan download before the CPU
-// mapping is unlocked. The AVBufferRef separately retains the surface owner.
+// Download a decoded picture into a CVPixelBuffer. When backed by an IOSurface,
+// retain the IOSurfaceRef (not the CVPixelBufferRef) as the host-import owner so
+// CVPixelBufferPool can immediately recycle the wrapper while keeping the surface
+// virtual mapping alive for persistent host-import caching.
 static inline int rn_cv_transfer_picture(rn_vk_video_picture_t *picture, CVPixelBufferRef pb,
                                          uint32_t width, uint32_t height, uint32_t depth) {
     if (!pb || (depth != 8 && depth != 10) || CVPixelBufferGetPlaneCount(pb) != 2 ||
@@ -44,8 +48,10 @@ static inline int rn_cv_transfer_picture(rn_vk_video_picture_t *picture, CVPixel
     };
     IOSurfaceRef io = CVPixelBufferGetIOSurface(pb);
     int rc = rn_vk_video_transfer_picture(picture, &out, io ? IOSurfaceGetBaseAddress(io) : NULL,
-                                          io ? IOSurfaceGetAllocSize(io) : 0, pb,
-                                          rn_cv_video_retain, rn_cv_video_release);
+                                          io ? IOSurfaceGetAllocSize(io) : 0,
+                                          io ? (void *)io : (void *)pb,
+                                          io ? rn_cv_io_retain : rn_cv_video_retain,
+                                          io ? rn_cv_io_release : rn_cv_video_release);
     CVReturn unlock = CVPixelBufferUnlockBaseAddress(pb, 0);
     return rc ? rc : (unlock == kCVReturnSuccess ? 0 : -EIO);
 }

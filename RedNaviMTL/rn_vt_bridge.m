@@ -43,6 +43,7 @@ static atomic_uint g_vt_probed_codec_mask = 0;
 static rn_vt_vk_opener_fn g_vt_vk_opener = NULL;
 static const void *g_self_image_hdr = NULL;
 static int g_decode_queue_key = 0;
+static int g_xfer_queue_key = 0;
 
 typedef Boolean (*pfn_VTIsHardwareDecodeSupported)(CMVideoCodecType);
 typedef OSStatus (*pfn_VTDecompressionSessionCreate)(
@@ -109,6 +110,10 @@ static pfn_VTSessionCopySupportedPropertyDictionary orig_VTSessionCopySupportedP
     NSDictionary          *_colorAttachments;
     VTDecompressionOutputCallbackRecord _cbRecord;
     dispatch_queue_t       _decodeQueue;
+    dispatch_queue_t       _xferQueue;
+    dispatch_group_t       _xferGroup;
+    dispatch_semaphore_t   _xferInFlight;
+    atomic_uint            _xferQueued;
     NSMutableArray        *_pendingOutputs;
     atomic_int             _invalidated;
 }
@@ -225,14 +230,14 @@ static RedNaviVTSession *rn_vt_lookup_session(CFTypeRef ref) {
 - (void)dealloc {
     rn_vt_unregister_ptr((uintptr_t)(__bridge void *)self);
     atomic_store(&_invalidated, 1);
-    if (_decodeQueue && dispatch_get_specific(&g_decode_queue_key) != (__bridge void *)self) {
-        dispatch_sync(_decodeQueue, ^{
-            if (_vkSession) {
-                rn_vk_video_session_destroy(_vkSession);
-                _vkSession = NULL;
-            }
-        });
-    } else if (_vkSession) {
+    if (_decodeQueue && dispatch_get_specific(&g_decode_queue_key) != (__bridge void *)self &&
+        dispatch_get_specific(&g_xfer_queue_key) != (__bridge void *)self) {
+        dispatch_sync(_decodeQueue, ^{});
+    }
+    if (_xferGroup && dispatch_get_specific(&g_xfer_queue_key) != (__bridge void *)self) {
+        dispatch_group_wait(_xferGroup, DISPATCH_TIME_FOREVER);
+    }
+    if (_vkSession) {
         rn_vk_video_session_destroy(_vkSession);
         _vkSession = NULL;
     }
@@ -283,7 +288,31 @@ static void rn_vt_deliver(RedNaviVTSession *s,
 static void rn_vt_finish_outputs(RedNaviVTSession *s) {
     NSArray *outputs = s->_pendingOutputs;
     s->_pendingOutputs = nil;
+    if (!outputs.count) return;
+    if (s->_xferQueue && atomic_load_explicit(&s->_xferQueued, memory_order_acquire) > 0) {
+        for (void (^deliver)(void) in outputs) {
+            dispatch_group_enter(s->_xferGroup);
+            atomic_fetch_add_explicit(&s->_xferQueued, 1, memory_order_acq_rel);
+            dispatch_async(s->_xferQueue, ^{
+                if (!atomic_load(&s->_invalidated)) deliver();
+                atomic_fetch_sub_explicit(&s->_xferQueued, 1, memory_order_acq_rel);
+                dispatch_group_leave(s->_xferGroup);
+            });
+        }
+        return;
+    }
     for (void (^deliver)(void) in outputs) deliver();
+}
+
+static void rn_vt_attach_colors(CVPixelBufferRef pb, NSDictionary *colors) {
+    if (!colors.count) return;
+    for (NSString *k in colors) {
+        id v = colors[k];
+        if (v) {
+            CVBufferSetAttachment(pb, (__bridge CFStringRef)k, (__bridge CFTypeRef)v,
+                                  kCVAttachmentMode_ShouldPropagate);
+        }
+    }
 }
 
 static void rn_vt_meta_release(void *frame_opaque) {
@@ -320,6 +349,91 @@ static int rn_vt_emit_picture(void *user_ctx, void *frame_opaque, rn_vk_video_pi
         return 0;
     }
 
+    // Overlap VCN hardware decode of frame N+1 with GPU->IOSurface DMA transfer
+    // of frame N on the dedicated serial transfer queue for async decodes.
+    static int sync_xfer = -1;
+    if (sync_xfer < 0) sync_xfer = getenv("RN_VT_SYNC_TRANSFER") != NULL ? 1 : 0;
+    const BOOL asyncDecode = (meta->baseInfoFlags & kVTDecodeInfo_Asynchronous) != 0;
+    if (asyncDecode && !sync_xfer && s->_xferQueue && s->_xferGroup && s->_xferInFlight) {
+        // Flush any earlier dropped/error outputs onto _xferQueue first to preserve display order.
+        if (s->_pendingOutputs.count) {
+            NSArray *earlier = s->_pendingOutputs;
+            s->_pendingOutputs = [NSMutableArray array];
+            for (void (^deliver)(void) in earlier) {
+                dispatch_group_enter(s->_xferGroup);
+                atomic_fetch_add_explicit(&s->_xferQueued, 1, memory_order_acq_rel);
+                dispatch_async(s->_xferQueue, ^{
+                    if (!atomic_load(&s->_invalidated)) deliver();
+                    atomic_fetch_sub_explicit(&s->_xferQueued, 1, memory_order_acq_rel);
+                    dispatch_group_leave(s->_xferGroup);
+                });
+            }
+        }
+        rn_vk_video_picture_t *detached = rn_vk_video_picture_detach(picture);
+        if (detached) {
+            dispatch_semaphore_wait(s->_xferInFlight, DISPATCH_TIME_FOREVER);
+            if (atomic_load(&s->_invalidated)) {
+                rn_vk_video_picture_release(detached);
+                dispatch_semaphore_signal(s->_xferInFlight);
+                CVPixelBufferRelease(pb);
+                return 0;
+            }
+            VTDecompressionOutputHandler handler = (__bridge VTDecompressionOutputHandler)meta->outputHandler;
+            VTDecompressionOutputCallbackRecord record = s->_cbRecord;
+            CMTime pts = meta->pts, duration = meta->duration;
+            void *ref = meta->sourceFrameRefCon;
+            VTDecodeInfoFlags baseFlags = meta->baseInfoFlags;
+            NSDictionary *colors = s->_colorAttachments;
+            dispatch_group_enter(s->_xferGroup);
+            atomic_fetch_add_explicit(&s->_xferQueued, 1, memory_order_acq_rel);
+            dispatch_async(s->_xferQueue, ^{
+                if (atomic_load(&s->_invalidated)) {
+                    rn_vk_video_picture_release(detached);
+                    dispatch_semaphore_signal(s->_xferInFlight);
+                    CVPixelBufferRelease(pb);
+                    atomic_fetch_sub_explicit(&s->_xferQueued, 1, memory_order_acq_rel);
+                    dispatch_group_leave(s->_xferGroup);
+                    return;
+                }
+                int rc = rn_cv_transfer_picture(detached, pb, width, height, bit_depth);
+                // Release the decoded HW frame and backpressure slot before invoking
+                // the client callback so VCN decode never stalls on callback latency.
+                rn_vk_video_picture_release(detached);
+                dispatch_semaphore_signal(s->_xferInFlight);
+                if (rc < 0) {
+                    CVPixelBufferRelease(pb);
+                    if (!atomic_load(&s->_invalidated)) {
+                        if (handler) handler(kVTVideoDecoderBadDataErr, baseFlags, NULL, pts, duration);
+                        else if (record.decompressionOutputCallback)
+                            record.decompressionOutputCallback(record.decompressionOutputRefCon, ref,
+                                                               kVTVideoDecoderBadDataErr, baseFlags,
+                                                               NULL, pts, duration);
+                    }
+                } else {
+                    rn_vt_attach_colors(pb, colors);
+                    if (!atomic_load(&s->_invalidated)) {
+                        VTDecodeInfoFlags outFlags = baseFlags | kVTDecodeInfo_ImageBufferModifiable;
+                        if (handler) handler(noErr, outFlags, pb, pts, duration);
+                        else if (record.decompressionOutputCallback)
+                            record.decompressionOutputCallback(record.decompressionOutputRefCon, ref,
+                                                               noErr, outFlags, pb, pts, duration);
+                    }
+                    CVPixelBufferRelease(pb);
+                }
+                atomic_fetch_sub_explicit(&s->_xferQueued, 1, memory_order_acq_rel);
+                dispatch_group_leave(s->_xferGroup);
+            });
+            return 0;
+        }
+    }
+
+    // Synchronous decode or non-detachable backend: wait for any prior async
+    // transfers before delivering so frames stay strictly in display order.
+    if (s->_xferGroup && atomic_load_explicit(&s->_xferQueued, memory_order_acquire) > 0 &&
+        dispatch_get_specific(&g_xfer_queue_key) != (__bridge void *)s) {
+        dispatch_group_wait(s->_xferGroup, DISPATCH_TIME_FOREVER);
+    }
+
     int rc = rn_cv_transfer_picture(picture, pb, width, height, bit_depth);
     if (rc < 0) {
         CVPixelBufferRelease(pb);
@@ -327,15 +441,7 @@ static int rn_vt_emit_picture(void *user_ctx, void *frame_opaque, rn_vk_video_pi
         return rc;
     }
 
-    if (s->_colorAttachments.count > 0) {
-        for (NSString *k in s->_colorAttachments) {
-            id v = s->_colorAttachments[k];
-            if (v) {
-                CVBufferSetAttachment(pb, (__bridge CFStringRef)k, (__bridge CFTypeRef)v,
-                                      kCVAttachmentMode_ShouldPropagate);
-            }
-        }
-    }
+    rn_vt_attach_colors(pb, s->_colorAttachments);
 
     rn_vt_deliver(s, meta, noErr, meta->baseInfoFlags | kVTDecodeInfo_ImageBufferModifiable, pb);
     CVPixelBufferRelease(pb);
@@ -766,6 +872,13 @@ static OSStatus hook_VTDecompressionSessionCreate(
         DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
     s->_decodeQueue = dispatch_queue_create("org.rednavi.vt.decode", qattr);
     dispatch_queue_set_specific(s->_decodeQueue, &g_decode_queue_key, (__bridge void *)s, NULL);
+    s->_xferQueue = dispatch_queue_create("org.rednavi.vt.xfer", qattr);
+    dispatch_queue_set_specific(s->_xferQueue, &g_xfer_queue_key, (__bridge void *)s, NULL);
+    s->_xferGroup = dispatch_group_create();
+    // Bound in-flight detached pictures to 2 (FFmpeg allocates extra_hw_frames = 4)
+    // so VCN decode overlaps GPU->IOSurface DMA without starving DPB surfaces.
+    s->_xferInFlight = dispatch_semaphore_create(2);
+    atomic_init(&s->_xferQueued, 0);
     atomic_init(&s->_invalidated, 0);
 
     rn_vt_register_session(s);
@@ -866,6 +979,10 @@ static OSStatus rn_vt_decode_common(RedNaviVTSession *s,
     } else {
         dispatch_sync(s->_decodeQueue, work);
     }
+    if (s->_xferGroup && atomic_load_explicit(&s->_xferQueued, memory_order_acquire) > 0 &&
+        dispatch_get_specific(&g_xfer_queue_key) != (__bridge void *)s) {
+        dispatch_group_wait(s->_xferGroup, DISPATCH_TIME_FOREVER);
+    }
     return status;
 }
 
@@ -905,12 +1022,25 @@ static void hook_VTDecompressionSessionInvalidate(VTDecompressionSessionRef sess
     RedNaviVTSession *s = rn_vt_lookup_session(session);
     if (s) {
         if (atomic_exchange(&s->_invalidated, 1) == 0 && s->_decodeQueue) {
-            if (dispatch_get_specific(&g_decode_queue_key) == (__bridge void *)s) {
+            if (dispatch_get_specific(&g_xfer_queue_key) == (__bridge void *)s) {
+                // Invoked from inside an async output callback on _xferQueue: defer
+                // session destruction onto _decodeQueue after all in-flight transfers finish.
+                dispatch_group_notify(s->_xferGroup, s->_decodeQueue, ^{
+                    if (s->_xferGroup) dispatch_group_wait(s->_xferGroup, DISPATCH_TIME_FOREVER);
+                    if (s->_vkSession) {
+                        rn_vk_video_session_destroy(s->_vkSession);
+                        s->_vkSession = NULL;
+                    }
+                });
+            } else if (dispatch_get_specific(&g_decode_queue_key) == (__bridge void *)s) {
+                if (s->_xferGroup) dispatch_group_wait(s->_xferGroup, DISPATCH_TIME_FOREVER);
                 if (s->_vkSession) {
                     rn_vk_video_session_destroy(s->_vkSession);
                     s->_vkSession = NULL;
                 }
             } else {
+                dispatch_sync(s->_decodeQueue, ^{});
+                if (s->_xferGroup) dispatch_group_wait(s->_xferGroup, DISPATCH_TIME_FOREVER);
                 dispatch_sync(s->_decodeQueue, ^{
                     if (s->_vkSession) {
                         rn_vk_video_session_destroy(s->_vkSession);
@@ -927,9 +1057,11 @@ static void hook_VTDecompressionSessionInvalidate(VTDecompressionSessionRef sess
 static OSStatus hook_VTDecompressionSessionWaitForAsynchronousFrames(VTDecompressionSessionRef session) {
     RedNaviVTSession *s = rn_vt_lookup_session(session);
     if (s) {
+        if (dispatch_get_specific(&g_xfer_queue_key) == (__bridge void *)s) return noErr;
         if (s->_decodeQueue && dispatch_get_specific(&g_decode_queue_key) != (__bridge void *)s) {
             dispatch_sync(s->_decodeQueue, ^{});
         }
+        if (s->_xferGroup) dispatch_group_wait(s->_xferGroup, DISPATCH_TIME_FOREVER);
         return noErr;
     }
     return orig_VTDecompressionSessionWaitForAsynchronousFrames
@@ -941,6 +1073,7 @@ static OSStatus hook_VTDecompressionSessionFinishDelayedFrames(VTDecompressionSe
     RedNaviVTSession *s = rn_vt_lookup_session(session);
     if (s) {
         if (atomic_load(&s->_invalidated) || !s->_vkSession) return kVTInvalidSessionErr;
+        if (dispatch_get_specific(&g_xfer_queue_key) == (__bridge void *)s) return noErr;
         __block OSStatus status = kVTInvalidSessionErr;
         void (^flushWork)(void) = ^{
             if (!atomic_load(&s->_invalidated) && s->_vkSession) {
@@ -954,6 +1087,7 @@ static OSStatus hook_VTDecompressionSessionFinishDelayedFrames(VTDecompressionSe
         } else {
             flushWork();
         }
+        if (s->_xferGroup) dispatch_group_wait(s->_xferGroup, DISPATCH_TIME_FOREVER);
         return status;
     }
     return orig_VTDecompressionSessionFinishDelayedFrames

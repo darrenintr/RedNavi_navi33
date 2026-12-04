@@ -232,6 +232,7 @@ typedef struct {
     AVFrame *(*av_frame_alloc)(void);
     void (*av_frame_free)(AVFrame **frame);
     void (*av_frame_unref)(AVFrame *frame);
+    void (*av_frame_move_ref)(AVFrame *dst, AVFrame *src);
     AVBufferRef *(*av_buffer_create)(uint8_t *data, size_t size,
                                      void (*free)(void *opaque, uint8_t *data),
                                      void *opaque, int flags);
@@ -254,13 +255,27 @@ typedef struct {
     void (*av_packet_unref)(AVPacket *pkt);
 } rn_ff_api_t;
 
+#define RN_VIDEO_HOST_CACHE_MAX    24u
+#define RN_VIDEO_HOST_CACHE_BUDGET (192u * 1024u * 1024u)
+
+typedef struct {
+    uintptr_t       start;
+    size_t          span;
+    void           *owner;
+    void          (*release)(void *);
+    VkBuffer        buf;
+    VkDeviceMemory  mem;
+    uint64_t        last_used;
+    bool            in_use;
+} rn_video_host_entry_t;
+
 struct rn_vk_video_ctx {
     rn_vk_video_caps_t caps;
     rn_ff_api_t        ff;
     AVBufferRef       *hw_dev_ref;
     bool               owns_vk;
 
-    // Owned Vulkan handles when opened via rn_vk_video_open()
+    // Vulkan handles (owned when opened via rn_vk_video_open(), borrowed via open_shared())
     void *vk_lib;
     PFN_vkGetInstanceProcAddr gipa;
     VkInstance        vk_inst;
@@ -277,6 +292,37 @@ struct rn_vk_video_ctx {
     VkPhysicalDeviceVideoMaintenance1FeaturesKHR owned_vm1;
     VkPhysicalDeviceVideoDecodeVP9FeaturesKHR owned_vp9;
     size_t            host_addr_align, host_size_align;
+
+    // Direct persistent-host-import Vulkan transfer dispatch
+    bool              direct_xfer_ready;
+    VkPhysicalDeviceMemoryProperties mem_props;
+    VkQueue           tx_queue;
+    PFN_vkGetDeviceQueue                     vkGetDeviceQueue;
+    PFN_vkCreateCommandPool                  vkCreateCommandPool;
+    PFN_vkDestroyCommandPool                 vkDestroyCommandPool;
+    PFN_vkResetCommandPool                   vkResetCommandPool;
+    PFN_vkAllocateCommandBuffers             vkAllocateCommandBuffers;
+    PFN_vkBeginCommandBuffer                 vkBeginCommandBuffer;
+    PFN_vkEndCommandBuffer                   vkEndCommandBuffer;
+    PFN_vkCmdPipelineBarrier2                vkCmdPipelineBarrier2;
+    PFN_vkCmdCopyImageToBuffer               vkCmdCopyImageToBuffer;
+    PFN_vkCmdCopyBuffer                      vkCmdCopyBuffer;
+    PFN_vkQueueSubmit2                       vkQueueSubmit2;
+    PFN_vkCreateFence                        vkCreateFence;
+    PFN_vkDestroyFence                       vkDestroyFence;
+    PFN_vkWaitForFences                      vkWaitForFences;
+    PFN_vkResetFences                        vkResetFences;
+    PFN_vkWaitSemaphores                     vkWaitSemaphores;
+    PFN_vkCreateBuffer                       vkCreateBuffer;
+    PFN_vkDestroyBuffer                      vkDestroyBuffer;
+    PFN_vkGetBufferMemoryRequirements        vkGetBufferMemoryRequirements;
+    PFN_vkAllocateMemory                     vkAllocateMemory;
+    PFN_vkFreeMemory                         vkFreeMemory;
+    PFN_vkBindBufferMemory                   vkBindBufferMemory;
+    PFN_vkMapMemory                          vkMapMemory;
+    PFN_vkUnmapMemory                        vkUnmapMemory;
+    PFN_vkInvalidateMappedMemoryRanges       vkInvalidateMappedMemoryRanges;
+    PFN_vkGetMemoryHostPointerPropertiesEXT  vkGetMemoryHostPointerPropertiesEXT;
 };
 
 struct rn_vk_video_session {
@@ -292,46 +338,25 @@ struct rn_vk_video_session {
     uint8_t             *pkt_buf;
     size_t               pkt_cap;
 
-    // Persistent HOST_CACHED Vulkan staging download path: avoids per-frame
-    // VK_EXT_external_memory_host USERPTR / VA_MAP / VA_UNMAP churn in FFmpeg.
-    bool                 dl_init_done;
-    bool                 dl_failed;
-    bool                 dl_coherent;
-    bool                 dl_in_flight;
-    VkDevice             dl_dev;
-    uint32_t             dl_qf;
-    VkQueue              dl_queue;
-    VkCommandPool        dl_pool;
-    VkCommandBuffer      dl_cb;
-    VkFence              dl_fence;
-    VkBuffer             dl_buf;
-    VkDeviceMemory       dl_mem;
-    uint8_t             *dl_map;
-    size_t               dl_cap;
-    VkPhysicalDeviceMemoryProperties dl_mem_props;
-    PFN_vkGetDeviceQueue                vkGetDeviceQueue;
-    PFN_vkCreateCommandPool             vkCreateCommandPool;
-    PFN_vkDestroyCommandPool            vkDestroyCommandPool;
-    PFN_vkResetCommandPool              vkResetCommandPool;
-    PFN_vkAllocateCommandBuffers        vkAllocateCommandBuffers;
-    PFN_vkBeginCommandBuffer            vkBeginCommandBuffer;
-    PFN_vkEndCommandBuffer              vkEndCommandBuffer;
-    PFN_vkCreateFence                   vkCreateFence;
-    PFN_vkDestroyFence                  vkDestroyFence;
-    PFN_vkWaitForFences                 vkWaitForFences;
-    PFN_vkResetFences                   vkResetFences;
-    PFN_vkCreateBuffer                  vkCreateBuffer;
-    PFN_vkDestroyBuffer                 vkDestroyBuffer;
-    PFN_vkGetBufferMemoryRequirements   vkGetBufferMemoryRequirements;
-    PFN_vkAllocateMemory                vkAllocateMemory;
-    PFN_vkFreeMemory                    vkFreeMemory;
-    PFN_vkBindBufferMemory              vkBindBufferMemory;
-    PFN_vkMapMemory                     vkMapMemory;
-    PFN_vkUnmapMemory                   vkUnmapMemory;
-    PFN_vkInvalidateMappedMemoryRanges  vkInvalidateMappedMemoryRanges;
-    PFN_vkCmdPipelineBarrier2           vkCmdPipelineBarrier2;
-    PFN_vkCmdCopyImageToBuffer          vkCmdCopyImageToBuffer;
-    PFN_vkQueueSubmit2                  vkQueueSubmit2;
+    // Dedicated transfer state (independent of decode lock for decode/download overlap)
+    pthread_mutex_t       xfer_lock;
+    AVFrame              *xfer_sw_frame;
+    VkCommandPool         xfer_pool;
+    VkCommandBuffer       xfer_cmd;
+    VkFence               xfer_fence;
+    VkBuffer              xfer_bounce_buf;
+    VkDeviceMemory        xfer_bounce_mem;
+    uint8_t              *xfer_bounce_map;
+    size_t                xfer_bounce_size;
+    bool                  xfer_bounce_coherent;
+    bool                  xfer_bounce_failed;
+    bool                  xfer_vk_init;
+    bool                  xfer_vk_failed;
+    rn_video_host_entry_t host_cache[RN_VIDEO_HOST_CACHE_MAX];
+    size_t                host_cache_bytes;
+    uint64_t              host_cache_tick;
+    uint64_t              host_cache_hits;
+    uint64_t              host_cache_misses;
 };
 
 typedef struct {
@@ -439,6 +464,7 @@ static bool rn_load_ffmpeg(rn_ff_api_t *ff, const char *av_dir_override) {
     RN_RESOLVE_AV(ff->lavu, av_frame_alloc);
     RN_RESOLVE_AV(ff->lavu, av_frame_free);
     RN_RESOLVE_AV(ff->lavu, av_frame_unref);
+    RN_RESOLVE_AV(ff->lavu, av_frame_move_ref);
     RN_RESOLVE_AV(ff->lavu, av_buffer_create);
     RN_RESOLVE_AV(ff->lavu, av_buffer_ref);
     RN_RESOLVE_AV(ff->lavu, av_buffer_unref);
@@ -614,11 +640,17 @@ static int rn_init_ff_hwdevice(rn_vk_video_ctx_t *ctx,
         return err;
     }
     ctx->hw_dev_ref = hw_ref;
-#if LIBAVUTIL_VERSION_MAJOR == 60
+    ctx->gipa = (PFN_vkGetInstanceProcAddr)gipa;
+    ctx->vk_inst = (VkInstance)instance;
+    ctx->vk_pd = (VkPhysicalDevice)physical_device;
+    ctx->vk_dev = (VkDevice)device;
+
+    bool has_ext_host = false;
     for (uint32_t i = 0; i < enabled_ext_count; i++) {
         if (strcmp(enabled_exts[i], VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) continue;
+        has_ext_host = true;
         PFN_vkGetPhysicalDeviceProperties2 get = (PFN_vkGetPhysicalDeviceProperties2)
-            ((PFN_vkGetInstanceProcAddr)gipa)((VkInstance)instance, "vkGetPhysicalDeviceProperties2");
+            ctx->gipa(ctx->vk_inst, "vkGetPhysicalDeviceProperties2");
         if (!get) break;
         VkPhysicalDeviceExternalMemoryHostPropertiesEXT host = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT,
@@ -627,7 +659,7 @@ static int rn_init_ff_hwdevice(rn_vk_video_ctx_t *ctx,
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
             .pNext = &host,
         };
-        get((VkPhysicalDevice)physical_device, &props);
+        get(ctx->vk_pd, &props);
         if (host.minImportedHostPointerAlignment <= SIZE_MAX &&
             props.properties.limits.minMemoryMapAlignment <= SIZE_MAX) {
             ctx->host_addr_align = (size_t)host.minImportedHostPointerAlignment;
@@ -635,7 +667,61 @@ static int rn_init_ff_hwdevice(rn_vk_video_ctx_t *ctx,
         }
         break;
     }
-#endif
+
+    const char *direct_env = getenv("RN_VIDEO_DIRECT_DOWNLOAD");
+    const bool want_direct = !(direct_env && direct_env[0] == '0' && direct_env[1] == '\0');
+    if (want_direct && has_ext_host && ctx->host_addr_align > 0 && ctx->host_size_align > 0) {
+        PFN_vkGetDeviceProcAddr gdpa =
+            (PFN_vkGetDeviceProcAddr)ctx->gipa(ctx->vk_inst, "vkGetDeviceProcAddr");
+        PFN_vkGetPhysicalDeviceMemoryProperties getMemProps =
+            (PFN_vkGetPhysicalDeviceMemoryProperties)ctx->gipa(ctx->vk_inst, "vkGetPhysicalDeviceMemoryProperties");
+#define RN_RESOLVE_VK(fn)                                                                      \
+        do {                                                                                   \
+            ctx->fn = (PFN_##fn)(gdpa ? gdpa(ctx->vk_dev, #fn) : NULL);                        \
+            if (!ctx->fn) ctx->fn = (PFN_##fn)ctx->gipa(ctx->vk_inst, #fn);                    \
+        } while (0)
+        RN_RESOLVE_VK(vkGetDeviceQueue);
+        RN_RESOLVE_VK(vkCreateCommandPool);
+        RN_RESOLVE_VK(vkDestroyCommandPool);
+        RN_RESOLVE_VK(vkResetCommandPool);
+        RN_RESOLVE_VK(vkAllocateCommandBuffers);
+        RN_RESOLVE_VK(vkBeginCommandBuffer);
+        RN_RESOLVE_VK(vkEndCommandBuffer);
+        RN_RESOLVE_VK(vkCmdPipelineBarrier2);
+        RN_RESOLVE_VK(vkCmdCopyImageToBuffer);
+        RN_RESOLVE_VK(vkCmdCopyBuffer);
+        RN_RESOLVE_VK(vkQueueSubmit2);
+        RN_RESOLVE_VK(vkCreateFence);
+        RN_RESOLVE_VK(vkDestroyFence);
+        RN_RESOLVE_VK(vkWaitForFences);
+        RN_RESOLVE_VK(vkResetFences);
+        RN_RESOLVE_VK(vkWaitSemaphores);
+        RN_RESOLVE_VK(vkCreateBuffer);
+        RN_RESOLVE_VK(vkDestroyBuffer);
+        RN_RESOLVE_VK(vkGetBufferMemoryRequirements);
+        RN_RESOLVE_VK(vkAllocateMemory);
+        RN_RESOLVE_VK(vkFreeMemory);
+        RN_RESOLVE_VK(vkBindBufferMemory);
+        RN_RESOLVE_VK(vkMapMemory);
+        RN_RESOLVE_VK(vkUnmapMemory);
+        RN_RESOLVE_VK(vkInvalidateMappedMemoryRanges);
+        RN_RESOLVE_VK(vkGetMemoryHostPointerPropertiesEXT);
+#undef RN_RESOLVE_VK
+        if (getMemProps && ctx->vkGetDeviceQueue && ctx->vkCreateCommandPool &&
+            ctx->vkDestroyCommandPool && ctx->vkResetCommandPool && ctx->vkAllocateCommandBuffers &&
+            ctx->vkBeginCommandBuffer && ctx->vkEndCommandBuffer && ctx->vkCmdPipelineBarrier2 &&
+            ctx->vkCmdCopyImageToBuffer && ctx->vkQueueSubmit2 && ctx->vkCreateFence &&
+            ctx->vkDestroyFence && ctx->vkWaitForFences && ctx->vkResetFences &&
+            ctx->vkWaitSemaphores && ctx->vkCreateBuffer && ctx->vkDestroyBuffer &&
+            ctx->vkGetBufferMemoryRequirements && ctx->vkAllocateMemory && ctx->vkFreeMemory &&
+            ctx->vkBindBufferMemory && ctx->vkGetMemoryHostPointerPropertiesEXT) {
+            getMemProps(ctx->vk_pd, &ctx->mem_props);
+            ctx->vkGetDeviceQueue(ctx->vk_dev, (uint32_t)tx_qf, 0, &ctx->tx_queue);
+            if (ctx->tx_queue != VK_NULL_HANDLE) {
+                ctx->direct_xfer_ready = true;
+            }
+        }
+    }
     return 0;
 }
 
@@ -1055,12 +1141,14 @@ int rn_vk_video_session_create(rn_vk_video_ctx_t *ctx, const rn_vk_video_config_
     s->cfg.extradata = NULL;
     s->cfg.extradata_size = 0;
     pthread_mutex_init(&s->lock, NULL);
+    pthread_mutex_init(&s->xfer_lock, NULL);
 
     s->avctx = ctx->ff.avcodec_alloc_context3(codec);
     s->pkt = ctx->ff.av_packet_alloc();
     s->hw_frame = ctx->ff.av_frame_alloc();
     s->sw_frame = ctx->ff.av_frame_alloc();
-    if (!s->avctx || !s->pkt || !s->hw_frame || !s->sw_frame) {
+    s->xfer_sw_frame = ctx->ff.av_frame_alloc();
+    if (!s->avctx || !s->pkt || !s->hw_frame || !s->sw_frame || !s->xfer_sw_frame) {
         rn_vk_video_session_destroy(s);
         return -ENOMEM;
     }
@@ -1068,6 +1156,7 @@ int rn_vk_video_session_create(rn_vk_video_ctx_t *ctx, const rn_vk_video_config_
     s->avctx->width = (int)cfg->width;
     s->avctx->height = (int)cfg->height;
     s->avctx->thread_count = 1;
+    s->avctx->extra_hw_frames = 4;
     s->avctx->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
     s->avctx->get_format = rn_vk_get_format;
     s->avctx->hw_device_ctx = ctx->ff.av_buffer_ref(ctx->hw_dev_ref);
@@ -1097,53 +1186,64 @@ int rn_vk_video_session_create(rn_vk_video_ctx_t *ctx, const rn_vk_video_config_
     return 0;
 }
 
-static void rn_vk_video_dl_release_buffer(rn_vk_video_session_t *s) {
-    if (!s || s->dl_dev == VK_NULL_HANDLE) return;
-    if (s->dl_map && s->dl_mem != VK_NULL_HANDLE && s->vkUnmapMemory) {
-        s->vkUnmapMemory(s->dl_dev, s->dl_mem);
+static void rn_video_host_cache_clear_locked(rn_vk_video_session_t *s) {
+    rn_vk_video_ctx_t *ctx = s->ctx;
+    for (uint32_t i = 0; i < RN_VIDEO_HOST_CACHE_MAX; i++) {
+        rn_video_host_entry_t *e = &s->host_cache[i];
+        if (e->buf != VK_NULL_HANDLE && ctx && ctx->vkDestroyBuffer)
+            ctx->vkDestroyBuffer(ctx->vk_dev, e->buf, NULL);
+        if (e->mem != VK_NULL_HANDLE && ctx && ctx->vkFreeMemory)
+            ctx->vkFreeMemory(ctx->vk_dev, e->mem, NULL);
+        if (e->owner && e->release)
+            e->release(e->owner);
+        memset(e, 0, sizeof(*e));
     }
-    s->dl_map = NULL;
-    if (s->dl_buf != VK_NULL_HANDLE && s->vkDestroyBuffer) {
-        s->vkDestroyBuffer(s->dl_dev, s->dl_buf, NULL);
-    }
-    s->dl_buf = VK_NULL_HANDLE;
-    if (s->dl_mem != VK_NULL_HANDLE && s->vkFreeMemory) {
-        s->vkFreeMemory(s->dl_dev, s->dl_mem, NULL);
-    }
-    s->dl_mem = VK_NULL_HANDLE;
-    s->dl_cap = 0;
-    s->dl_coherent = false;
+    s->host_cache_bytes = 0;
 }
 
-static void rn_vk_video_dl_cleanup(rn_vk_video_session_t *s) {
-    if (!s || s->dl_dev == VK_NULL_HANDLE) return;
-    if (s->dl_in_flight && s->dl_fence != VK_NULL_HANDLE && s->vkWaitForFences) {
-        if (s->vkWaitForFences(s->dl_dev, 1, &s->dl_fence, VK_TRUE, 2000000000ULL) != VK_SUCCESS) {
-            // Do not destroy resources that the GPU may still reference.
-            return;
-        }
-        s->dl_in_flight = false;
+static void rn_video_bounce_free_locked(rn_vk_video_session_t *s) {
+    rn_vk_video_ctx_t *ctx = s->ctx;
+    if (!ctx || ctx->vk_dev == VK_NULL_HANDLE) return;
+    if (s->xfer_bounce_map && s->xfer_bounce_mem != VK_NULL_HANDLE && ctx->vkUnmapMemory)
+        ctx->vkUnmapMemory(ctx->vk_dev, s->xfer_bounce_mem);
+    s->xfer_bounce_map = NULL;
+    if (s->xfer_bounce_buf != VK_NULL_HANDLE && ctx->vkDestroyBuffer)
+        ctx->vkDestroyBuffer(ctx->vk_dev, s->xfer_bounce_buf, NULL);
+    s->xfer_bounce_buf = VK_NULL_HANDLE;
+    if (s->xfer_bounce_mem != VK_NULL_HANDLE && ctx->vkFreeMemory)
+        ctx->vkFreeMemory(ctx->vk_dev, s->xfer_bounce_mem, NULL);
+    s->xfer_bounce_mem = VK_NULL_HANDLE;
+    s->xfer_bounce_size = 0;
+    s->xfer_bounce_coherent = false;
+}
+
+static void rn_video_xfer_cleanup_locked(rn_vk_video_session_t *s) {
+    rn_vk_video_ctx_t *ctx = s->ctx;
+    rn_video_host_cache_clear_locked(s);
+    rn_video_bounce_free_locked(s);
+    if (ctx && ctx->vk_dev != VK_NULL_HANDLE) {
+        if (s->xfer_fence != VK_NULL_HANDLE && ctx->vkDestroyFence)
+            ctx->vkDestroyFence(ctx->vk_dev, s->xfer_fence, NULL);
+        if (s->xfer_pool != VK_NULL_HANDLE && ctx->vkDestroyCommandPool)
+            ctx->vkDestroyCommandPool(ctx->vk_dev, s->xfer_pool, NULL);
     }
-    rn_vk_video_dl_release_buffer(s);
-    if (s->dl_fence != VK_NULL_HANDLE && s->vkDestroyFence) {
-        s->vkDestroyFence(s->dl_dev, s->dl_fence, NULL);
-    }
-    s->dl_fence = VK_NULL_HANDLE;
-    if (s->dl_pool != VK_NULL_HANDLE && s->vkDestroyCommandPool) {
-        s->vkDestroyCommandPool(s->dl_dev, s->dl_pool, NULL);
-    }
-    s->dl_pool = VK_NULL_HANDLE;
-    s->dl_cb = VK_NULL_HANDLE;
-    s->dl_queue = VK_NULL_HANDLE;
-    s->dl_dev = VK_NULL_HANDLE;
-    s->dl_init_done = false;
+    s->xfer_fence = VK_NULL_HANDLE;
+    s->xfer_pool = VK_NULL_HANDLE;
+    s->xfer_cmd = VK_NULL_HANDLE;
+    s->xfer_vk_init = false;
 }
 
 void rn_vk_video_session_destroy(rn_vk_video_session_t *session) {
     if (!session) return;
     rn_vk_video_ctx_t *ctx = session->ctx;
+    pthread_mutex_lock(&session->xfer_lock);
+    rn_video_xfer_cleanup_locked(session);
+    if (ctx && ctx->ff.loaded && session->xfer_sw_frame)
+        ctx->ff.av_frame_free(&session->xfer_sw_frame);
+    pthread_mutex_unlock(&session->xfer_lock);
+    pthread_mutex_destroy(&session->xfer_lock);
+
     pthread_mutex_lock(&session->lock);
-    rn_vk_video_dl_cleanup(session);
     if (ctx && ctx->ff.loaded) {
         if (session->avctx) ctx->ff.avcodec_free_context(&session->avctx);
         if (session->pkt) ctx->ff.av_packet_free(&session->pkt);
@@ -1160,7 +1260,34 @@ void rn_vk_video_session_destroy(rn_vk_video_session_t *session) {
 struct rn_vk_video_picture {
     rn_vk_video_session_t *session;
     enum AVPixelFormat format;
+    AVFrame *frame;
+    bool detached;
 };
+
+rn_vk_video_picture_t *rn_vk_video_picture_detach(rn_vk_video_picture_t *picture) {
+    if (!picture || !picture->session || !picture->frame || picture->detached) return NULL;
+    rn_ff_api_t *ff = &picture->session->ctx->ff;
+    if (!ff->loaded || !ff->av_frame_alloc || !ff->av_frame_move_ref) return NULL;
+    rn_vk_video_picture_t *det = (rn_vk_video_picture_t *)calloc(1, sizeof(*det));
+    if (!det) return NULL;
+    det->frame = ff->av_frame_alloc();
+    if (!det->frame) {
+        free(det);
+        return NULL;
+    }
+    ff->av_frame_move_ref(det->frame, picture->frame);
+    det->session = picture->session;
+    det->format = picture->format;
+    det->detached = true;
+    return det;
+}
+
+void rn_vk_video_picture_release(rn_vk_video_picture_t *picture) {
+    if (!picture || !picture->detached) return;
+    if (picture->session && picture->session->ctx && picture->session->ctx->ff.loaded && picture->frame)
+        picture->session->ctx->ff.av_frame_free(&picture->frame);
+    free(picture);
+}
 
 void rn_vk_video_set_picture_output(rn_vk_video_session_t *session,
                                     rn_vk_video_picture_fn output, void *user_ctx) {
@@ -1187,110 +1314,196 @@ static void rn_copy_plane(uint8_t *dst, size_t dst_stride,
                           const uint8_t *src, size_t src_stride,
                           size_t row_bytes, uint32_t rows);
 
-static bool rn_vk_video_direct_staging_enabled(void) {
-    const char *env = getenv("RN_VIDEO_DIRECT_STAGING");
-    return !(env && strcmp(env, "0") == 0);
-}
-
-static int rn_vk_video_dl_init(rn_vk_video_session_t *s, AVVulkanDeviceContext *vk_hw, uint32_t tx_qf) {
-    if (s->dl_failed) return -ENOTSUP;
-    if (s->dl_init_done && s->dl_dev == vk_hw->act_dev && s->dl_qf == tx_qf) return 0;
-    if (s->dl_init_done) rn_vk_video_dl_cleanup(s);
-    if (!vk_hw->get_proc_addr || vk_hw->inst == VK_NULL_HANDLE ||
-        vk_hw->phys_dev == VK_NULL_HANDLE || vk_hw->act_dev == VK_NULL_HANDLE) {
-        s->dl_failed = true;
+static int rn_video_xfer_init_locked(rn_vk_video_session_t *s) {
+    if (s->xfer_vk_init) return 0;
+    if (s->xfer_vk_failed) return -ENOTSUP;
+    rn_vk_video_ctx_t *ctx = s->ctx;
+    if (!ctx || !ctx->direct_xfer_ready || ctx->vk_dev == VK_NULL_HANDLE || ctx->tx_queue == VK_NULL_HANDLE) {
+        s->xfer_vk_failed = true;
         return -ENOTSUP;
     }
-
-    PFN_vkGetDeviceProcAddr gdpa = (PFN_vkGetDeviceProcAddr)
-        vk_hw->get_proc_addr(vk_hw->inst, "vkGetDeviceProcAddr");
-    PFN_vkGetPhysicalDeviceMemoryProperties get_mem_props = (PFN_vkGetPhysicalDeviceMemoryProperties)
-        vk_hw->get_proc_addr(vk_hw->inst, "vkGetPhysicalDeviceMemoryProperties");
-    if (!gdpa || !get_mem_props) {
-        s->dl_failed = true;
-        return -ENOTSUP;
-    }
-
-    VkDevice dev = vk_hw->act_dev;
-#define RN_LOAD_DEV_PFN(fn)                                                \
-    do {                                                                   \
-        s->fn = (PFN_##fn)gdpa(dev, #fn);                                  \
-        if (!s->fn) {                                                      \
-            s->dl_failed = true;                                           \
-            return -ENOTSUP;                                               \
-        }                                                                  \
-    } while (0)
-
-    RN_LOAD_DEV_PFN(vkGetDeviceQueue);
-    RN_LOAD_DEV_PFN(vkCreateCommandPool);
-    RN_LOAD_DEV_PFN(vkDestroyCommandPool);
-    RN_LOAD_DEV_PFN(vkResetCommandPool);
-    RN_LOAD_DEV_PFN(vkAllocateCommandBuffers);
-    RN_LOAD_DEV_PFN(vkBeginCommandBuffer);
-    RN_LOAD_DEV_PFN(vkEndCommandBuffer);
-    RN_LOAD_DEV_PFN(vkCreateFence);
-    RN_LOAD_DEV_PFN(vkDestroyFence);
-    RN_LOAD_DEV_PFN(vkWaitForFences);
-    RN_LOAD_DEV_PFN(vkResetFences);
-    RN_LOAD_DEV_PFN(vkCreateBuffer);
-    RN_LOAD_DEV_PFN(vkDestroyBuffer);
-    RN_LOAD_DEV_PFN(vkGetBufferMemoryRequirements);
-    RN_LOAD_DEV_PFN(vkAllocateMemory);
-    RN_LOAD_DEV_PFN(vkFreeMemory);
-    RN_LOAD_DEV_PFN(vkBindBufferMemory);
-    RN_LOAD_DEV_PFN(vkMapMemory);
-    RN_LOAD_DEV_PFN(vkUnmapMemory);
-    RN_LOAD_DEV_PFN(vkInvalidateMappedMemoryRanges);
-    RN_LOAD_DEV_PFN(vkCmdPipelineBarrier2);
-    RN_LOAD_DEV_PFN(vkCmdCopyImageToBuffer);
-    RN_LOAD_DEV_PFN(vkQueueSubmit2);
-#undef RN_LOAD_DEV_PFN
-
-    s->dl_dev = dev;
-    s->dl_qf = tx_qf;
-    get_mem_props(vk_hw->phys_dev, &s->dl_mem_props);
-    s->vkGetDeviceQueue(dev, tx_qf, 0, &s->dl_queue);
-
     VkCommandPoolCreateInfo cpci = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
-        .queueFamilyIndex = tx_qf,
+        .queueFamilyIndex = ctx->caps.transfer_queue_family,
     };
-    if (s->vkCreateCommandPool(dev, &cpci, NULL, &s->dl_pool) != VK_SUCCESS) {
-        rn_vk_video_dl_cleanup(s);
-        s->dl_failed = true;
+    if (ctx->vkCreateCommandPool(ctx->vk_dev, &cpci, NULL, &s->xfer_pool) != VK_SUCCESS) {
+        s->xfer_vk_failed = true;
         return -ENOMEM;
     }
-
     VkCommandBufferAllocateInfo cbai = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool = s->dl_pool,
+        .commandPool = s->xfer_pool,
         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
         .commandBufferCount = 1,
     };
-    if (s->vkAllocateCommandBuffers(dev, &cbai, &s->dl_cb) != VK_SUCCESS) {
-        rn_vk_video_dl_cleanup(s);
-        s->dl_failed = true;
+    if (ctx->vkAllocateCommandBuffers(ctx->vk_dev, &cbai, &s->xfer_cmd) != VK_SUCCESS) {
+        rn_video_xfer_cleanup_locked(s);
+        s->xfer_vk_failed = true;
         return -ENOMEM;
     }
-
-    VkFenceCreateInfo fci = {
-        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-    };
-    if (s->vkCreateFence(dev, &fci, NULL, &s->dl_fence) != VK_SUCCESS) {
-        rn_vk_video_dl_cleanup(s);
-        s->dl_failed = true;
+    VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (ctx->vkCreateFence(ctx->vk_dev, &fci, NULL, &s->xfer_fence) != VK_SUCCESS) {
+        rn_video_xfer_cleanup_locked(s);
+        s->xfer_vk_failed = true;
         return -ENOMEM;
     }
-
-    s->dl_init_done = true;
+    s->xfer_vk_init = true;
     return 0;
 }
 
-static int rn_vk_video_dl_ensure_buffer(rn_vk_video_session_t *s, size_t need_bytes) {
-    if (s->dl_buf != VK_NULL_HANDLE && s->dl_map && s->dl_cap >= need_bytes) return 0;
-    rn_vk_video_dl_release_buffer(s);
+static rn_video_host_entry_t *rn_video_host_cache_acquire_locked(
+    rn_vk_video_session_t *s, uintptr_t start, size_t span,
+    void *owner, void (*retain)(void *), void (*release)(void *)) {
+    rn_vk_video_ctx_t *ctx = s->ctx;
+    if (!ctx || !ctx->direct_xfer_ready || !ctx->vkGetMemoryHostPointerPropertiesEXT || !start || !span)
+        return NULL;
+    // Cache hit lookup (pooled IOSurfaceRef virtual mappings stay stable across frames).
+    for (uint32_t i = 0; i < RN_VIDEO_HOST_CACHE_MAX; i++) {
+        rn_video_host_entry_t *e = &s->host_cache[i];
+        if (e->buf != VK_NULL_HANDLE && e->start == start && e->span == span && e->owner == owner) {
+            e->last_used = ++s->host_cache_tick;
+            s->host_cache_hits++;
+            return e;
+        }
+    }
+    s->host_cache_misses++;
 
+    VkMemoryHostPointerPropertiesEXT hprops = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
+    };
+    if (ctx->vkGetMemoryHostPointerPropertiesEXT(
+            ctx->vk_dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+            (void *)start, &hprops) != VK_SUCCESS || !hprops.memoryTypeBits)
+        return NULL;
+
+    VkExternalMemoryBufferCreateInfo embci = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+    };
+    VkBufferCreateInfo bci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .pNext = &embci,
+        .size = (VkDeviceSize)span,
+        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    VkBuffer buf = VK_NULL_HANDLE;
+    if (ctx->vkCreateBuffer(ctx->vk_dev, &bci, NULL, &buf) != VK_SUCCESS)
+        return NULL;
+
+    VkMemoryRequirements mr;
+    ctx->vkGetBufferMemoryRequirements(ctx->vk_dev, buf, &mr);
+    const uint32_t usable_types = mr.memoryTypeBits & hprops.memoryTypeBits;
+    if (!usable_types || mr.size > (VkDeviceSize)span || (mr.alignment && (start % mr.alignment) != 0)) {
+        ctx->vkDestroyBuffer(ctx->vk_dev, buf, NULL);
+        return NULL;
+    }
+    static const VkMemoryPropertyFlags prefs[3] = {
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        0,
+    };
+    int mem_type = -1;
+    for (int p = 0; p < 3 && mem_type < 0; p++) {
+        for (uint32_t i = 0; i < ctx->mem_props.memoryTypeCount; i++) {
+            if ((usable_types & (1u << i)) &&
+                (ctx->mem_props.memoryTypes[i].propertyFlags & prefs[p]) == prefs[p]) {
+                mem_type = (int)i;
+                break;
+            }
+        }
+    }
+    if (mem_type < 0) {
+        ctx->vkDestroyBuffer(ctx->vk_dev, buf, NULL);
+        return NULL;
+    }
+
+    VkImportMemoryHostPointerInfoEXT import_info = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+        .pHostPointer = (void *)start,
+    };
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &import_info,
+        .allocationSize = (VkDeviceSize)span,
+        .memoryTypeIndex = (uint32_t)mem_type,
+    };
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (ctx->vkAllocateMemory(ctx->vk_dev, &mai, NULL, &mem) != VK_SUCCESS) {
+        ctx->vkDestroyBuffer(ctx->vk_dev, buf, NULL);
+        return NULL;
+    }
+    if (ctx->vkBindBufferMemory(ctx->vk_dev, buf, mem, 0) != VK_SUCCESS) {
+        ctx->vkFreeMemory(ctx->vk_dev, mem, NULL);
+        ctx->vkDestroyBuffer(ctx->vk_dev, buf, NULL);
+        return NULL;
+    }
+
+    // Evict LRU entries until a slot is free and cache bytes fit within budget.
+    while (s->host_cache_bytes + span > RN_VIDEO_HOST_CACHE_BUDGET) {
+        int victim = -1;
+        uint64_t oldest = UINT64_MAX;
+        for (uint32_t i = 0; i < RN_VIDEO_HOST_CACHE_MAX; i++) {
+            rn_video_host_entry_t *e = &s->host_cache[i];
+            if (e->buf != VK_NULL_HANDLE && !e->in_use && e->last_used < oldest) {
+                oldest = e->last_used;
+                victim = (int)i;
+            }
+        }
+        if (victim < 0) break;
+        rn_video_host_entry_t *e = &s->host_cache[victim];
+        ctx->vkDestroyBuffer(ctx->vk_dev, e->buf, NULL);
+        ctx->vkFreeMemory(ctx->vk_dev, e->mem, NULL);
+        if (e->owner && e->release) e->release(e->owner);
+        s->host_cache_bytes -= e->span;
+        memset(e, 0, sizeof(*e));
+    }
+    int slot = -1;
+    uint64_t oldest = UINT64_MAX;
+    for (uint32_t i = 0; i < RN_VIDEO_HOST_CACHE_MAX; i++) {
+        if (s->host_cache[i].buf == VK_NULL_HANDLE) { slot = (int)i; break; }
+        if (!s->host_cache[i].in_use && s->host_cache[i].last_used < oldest) {
+            oldest = s->host_cache[i].last_used;
+            slot = (int)i;
+        }
+    }
+    if (slot < 0) {
+        ctx->vkFreeMemory(ctx->vk_dev, mem, NULL);
+        ctx->vkDestroyBuffer(ctx->vk_dev, buf, NULL);
+        return NULL;
+    }
+    rn_video_host_entry_t *e = &s->host_cache[slot];
+    if (e->buf != VK_NULL_HANDLE) {
+        ctx->vkDestroyBuffer(ctx->vk_dev, e->buf, NULL);
+        ctx->vkFreeMemory(ctx->vk_dev, e->mem, NULL);
+        if (e->owner && e->release) e->release(e->owner);
+        s->host_cache_bytes -= e->span;
+        memset(e, 0, sizeof(*e));
+    }
+    retain(owner);
+    e->start = start;
+    e->span = span;
+    e->owner = owner;
+    e->release = release;
+    e->buf = buf;
+    e->mem = mem;
+    e->last_used = ++s->host_cache_tick;
+    s->host_cache_bytes += span;
+    return e;
+}
+
+static int rn_video_bounce_ensure_locked(rn_vk_video_session_t *s, size_t need_bytes) {
+    if (s->xfer_bounce_failed) return -ENOTSUP;
+    if (s->xfer_bounce_buf != VK_NULL_HANDLE && s->xfer_bounce_map && s->xfer_bounce_size >= need_bytes)
+        return 0;
+    rn_vk_video_ctx_t *ctx = s->ctx;
+    if (!ctx || !ctx->vkMapMemory || !ctx->vkUnmapMemory) {
+        s->xfer_bounce_failed = true;
+        return -ENOTSUP;
+    }
+    rn_video_bounce_free_locked(s);
     const size_t alloc_bytes = (need_bytes + 65535u) & ~(size_t)65535u;
     if (alloc_bytes < need_bytes) return -ENOMEM;
 
@@ -1300,16 +1513,12 @@ static int rn_vk_video_dl_ensure_buffer(rn_vk_video_session_t *s, size_t need_by
         .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
     };
-    if (s->vkCreateBuffer(s->dl_dev, &bci, NULL, &s->dl_buf) != VK_SUCCESS) {
-        s->dl_buf = VK_NULL_HANDLE;
+    if (ctx->vkCreateBuffer(ctx->vk_dev, &bci, NULL, &s->xfer_bounce_buf) != VK_SUCCESS) {
+        s->xfer_bounce_buf = VK_NULL_HANDLE;
         return -ENOMEM;
     }
-
     VkMemoryRequirements mr;
-    s->vkGetBufferMemoryRequirements(s->dl_dev, s->dl_buf, &mr);
-
-    // Prefer HOST_VISIBLE | HOST_CACHED | HOST_COHERENT (write-back GTT) so
-    // CPU copies out of the staging buffer run at full cached RAM bandwidth.
+    ctx->vkGetBufferMemoryRequirements(ctx->vk_dev, s->xfer_bounce_buf, &mr);
     static const VkMemoryPropertyFlags prefs[3] = {
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
@@ -1317,118 +1526,124 @@ static int rn_vk_video_dl_ensure_buffer(rn_vk_video_session_t *s, size_t need_by
     };
     int mem_type = -1;
     for (int p = 0; p < 3 && mem_type < 0; p++) {
-        for (uint32_t i = 0; i < s->dl_mem_props.memoryTypeCount; i++) {
+        for (uint32_t i = 0; i < ctx->mem_props.memoryTypeCount; i++) {
             if ((mr.memoryTypeBits & (1u << i)) &&
-                (s->dl_mem_props.memoryTypes[i].propertyFlags & prefs[p]) == prefs[p]) {
+                (ctx->mem_props.memoryTypes[i].propertyFlags & prefs[p]) == prefs[p]) {
                 mem_type = (int)i;
                 break;
             }
         }
     }
     if (mem_type < 0) {
-        rn_vk_video_dl_release_buffer(s);
+        rn_video_bounce_free_locked(s);
+        s->xfer_bounce_failed = true;
         return -ENOTSUP;
     }
-
     VkMemoryAllocateInfo mai = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = mr.size,
         .memoryTypeIndex = (uint32_t)mem_type,
     };
-    if (s->vkAllocateMemory(s->dl_dev, &mai, NULL, &s->dl_mem) != VK_SUCCESS) {
-        s->dl_mem = VK_NULL_HANDLE;
-        rn_vk_video_dl_release_buffer(s);
+    if (ctx->vkAllocateMemory(ctx->vk_dev, &mai, NULL, &s->xfer_bounce_mem) != VK_SUCCESS) {
+        s->xfer_bounce_mem = VK_NULL_HANDLE;
+        rn_video_bounce_free_locked(s);
         return -ENOMEM;
     }
-    if (s->vkBindBufferMemory(s->dl_dev, s->dl_buf, s->dl_mem, 0) != VK_SUCCESS) {
-        rn_vk_video_dl_release_buffer(s);
+    if (ctx->vkBindBufferMemory(ctx->vk_dev, s->xfer_bounce_buf, s->xfer_bounce_mem, 0) != VK_SUCCESS) {
+        rn_video_bounce_free_locked(s);
         return -EIO;
     }
     void *mapped = NULL;
-    if (s->vkMapMemory(s->dl_dev, s->dl_mem, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS || !mapped) {
-        rn_vk_video_dl_release_buffer(s);
+    if (ctx->vkMapMemory(ctx->vk_dev, s->xfer_bounce_mem, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS || !mapped) {
+        rn_video_bounce_free_locked(s);
         return -EIO;
     }
-
-    s->dl_map = (uint8_t *)mapped;
-    s->dl_cap = alloc_bytes;
-    s->dl_coherent = (s->dl_mem_props.memoryTypes[mem_type].propertyFlags &
-                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+    s->xfer_bounce_map = (uint8_t *)mapped;
+    s->xfer_bounce_size = alloc_bytes;
+    s->xfer_bounce_coherent = (ctx->mem_props.memoryTypes[mem_type].propertyFlags &
+                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
     return 0;
 }
 
-static int rn_vk_video_download_direct(rn_vk_video_session_t *s,
-                                       const rn_vk_video_frame_out_t *out,
-                                       unsigned depth) {
-    if (!rn_vk_video_direct_staging_enabled() || s->dl_failed || s->dl_in_flight) return -ENOTSUP;
-    if (!s->hw_frame || !s->hw_frame->hw_frames_ctx || !s->hw_frame->hw_frames_ctx->data ||
-        !s->hw_frame->data[0])
+static int rn_video_copy_hwframe_to_vkbuf_locked(
+    rn_vk_video_session_t *s, AVFrame *hw_frame, uint32_t width, uint32_t height, unsigned depth,
+    VkBuffer dst_buf, size_t y_off, size_t y_pitch, size_t uv_off, size_t uv_pitch) {
+    rn_vk_video_ctx_t *ctx = s->ctx;
+    if (!hw_frame || !hw_frame->hw_frames_ctx || !hw_frame->hw_frames_ctx->data || !hw_frame->data[0])
         return -ENOTSUP;
-    if (s->hw_frame->crop_left || s->hw_frame->crop_top) return -ENOTSUP;
-
-    AVHWFramesContext *hw_frames = (AVHWFramesContext *)s->hw_frame->hw_frames_ctx->data;
+    if (hw_frame->crop_left || hw_frame->crop_top) return -ENOTSUP;
+    AVHWFramesContext *hw_frames = (AVHWFramesContext *)hw_frame->hw_frames_ctx->data;
     AVHWDeviceContext *hw_dev = hw_frames->device_ctx;
     if (!hw_dev || !hw_dev->hwctx || !hw_frames->hwctx) return -ENOTSUP;
-    if (out->width > (uint32_t)hw_frames->width || out->height > (uint32_t)hw_frames->height)
-        return -ENOTSUP;
+    if (width > (uint32_t)hw_frames->width || height > (uint32_t)hw_frames->height) return -ENOTSUP;
 
     AVVulkanDeviceContext *vk_hw = (AVVulkanDeviceContext *)hw_dev->hwctx;
     AVVulkanFramesContext *vk_frames = (AVVulkanFramesContext *)hw_frames->hwctx;
-    AVVkFrame *vkf = (AVVkFrame *)s->hw_frame->data[0];
+    AVVkFrame *vkf = (AVVkFrame *)hw_frame->data[0];
     if (!vk_frames->lock_frame || !vk_frames->unlock_frame) return -ENOTSUP;
     if (vkf->img[0] == VK_NULL_HANDLE || vkf->img[2] != VK_NULL_HANDLE) return -ENOTSUP;
 
-    const uint32_t tx_qf = s->ctx->caps.transfer_queue_family;
+    const size_t bytes = depth == 8 ? 1u : 2u;
+    const uint32_t uv_w = (width + 1u) / 2u;
+    const uint32_t uv_h = (height + 1u) / 2u;
+    if ((y_off % bytes) || (uv_off % (2u * bytes)) || (y_pitch % bytes) || (uv_pitch % (2u * bytes)))
+        return -ENOTSUP;
+
+    const uint32_t tx_qf = ctx->caps.transfer_queue_family;
     const uint32_t nb_imgs = (vkf->img[1] != VK_NULL_HANDLE) ? 2u : 1u;
 
-    int rc = rn_vk_video_dl_init(s, vk_hw, tx_qf);
-    if (rc < 0) return rc;
-
-    const size_t bytes = depth == 8 ? 1u : 2u;
-    const size_t y_row = (size_t)out->width * bytes;
-    const uint32_t uv_w = (out->width + 1u) / 2u;
-    const uint32_t uv_h = (out->height + 1u) / 2u;
-    const size_t uv_row = (size_t)uv_w * 2u * bytes;
-    if (out->y_stride < y_row || out->uv_stride < uv_row) return -EINVAL;
-
-    const size_t y_pitch = (y_row + 255u) & ~(size_t)255u;
-    const size_t uv_pitch = (uv_row + 255u) & ~(size_t)255u;
-    if (y_pitch < y_row || uv_pitch < uv_row) return -EINVAL;
-    if (y_pitch > SIZE_MAX / (size_t)out->height || uv_pitch > SIZE_MAX / (size_t)uv_h) return -EINVAL;
-    const size_t y_bytes = y_pitch * (size_t)out->height;
-    const size_t uv_off = (y_bytes + 4095u) & ~(size_t)4095u;
-    const size_t uv_bytes = uv_pitch * (size_t)uv_h;
-    if (uv_off < y_bytes || uv_off > SIZE_MAX - uv_bytes - 4095u) return -EINVAL;
-    const size_t total_bytes = (uv_off + uv_bytes + 4095u) & ~(size_t)4095u;
-
-    rc = rn_vk_video_dl_ensure_buffer(s, total_bytes);
-    if (rc < 0) return rc;
-
     vk_frames->lock_frame(hw_frames, vkf);
-
+    VkSemaphore pre_wait_sems[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    uint64_t pre_wait_vals[2] = {0, 0};
     for (uint32_t i = 0; i < nb_imgs; i++) {
         if (vkf->sem[i] == VK_NULL_HANDLE || vkf->layout[i] == VK_IMAGE_LAYOUT_UNDEFINED ||
             (vkf->queue_family[i] != VK_QUEUE_FAMILY_IGNORED && vkf->queue_family[i] != tx_qf)) {
             vk_frames->unlock_frame(hw_frames, vkf);
             return -ENOTSUP;
         }
+        pre_wait_sems[i] = vkf->sem[i];
+        pre_wait_vals[i] = vkf->sem_value[i];
     }
 
-    if (s->vkResetFences(s->dl_dev, 1, &s->dl_fence) != VK_SUCCESS ||
-        s->vkResetCommandPool(s->dl_dev, s->dl_pool, 0) != VK_SUCCESS) {
+    // Wait for VCN decode completion outside lock_frame and lock_queue so we never
+    // hold FFmpeg's frame mutex or Vulkan's queue mutex across an in-kernel sync wait.
+    bool pre_waited = false;
+    if (ctx->vkWaitSemaphores) {
+        vk_frames->unlock_frame(hw_frames, vkf);
+        VkSemaphoreWaitInfo wi = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            .semaphoreCount = nb_imgs,
+            .pSemaphores = pre_wait_sems,
+            .pValues = pre_wait_vals,
+        };
+        VkResult wres = ctx->vkWaitSemaphores(ctx->vk_dev, &wi, 2000000000ULL);
+        if (wres != VK_SUCCESS)
+            return wres == VK_TIMEOUT ? -ETIMEDOUT : -EIO;
+        vk_frames->lock_frame(hw_frames, vkf);
+        pre_waited = true;
+        for (uint32_t i = 0; i < nb_imgs; i++) {
+            if (vkf->sem[i] == VK_NULL_HANDLE || vkf->layout[i] == VK_IMAGE_LAYOUT_UNDEFINED ||
+                (vkf->queue_family[i] != VK_QUEUE_FAMILY_IGNORED && vkf->queue_family[i] != tx_qf)) {
+                vk_frames->unlock_frame(hw_frames, vkf);
+                return -ENOTSUP;
+            }
+            if (vkf->sem[i] != pre_wait_sems[i] || vkf->sem_value[i] != pre_wait_vals[i])
+                pre_waited = false;
+        }
+    }
+    if (ctx->vkResetFences(ctx->vk_dev, 1, &s->xfer_fence) != VK_SUCCESS ||
+        ctx->vkResetCommandPool(ctx->vk_dev, s->xfer_pool, 0) != VK_SUCCESS) {
         vk_frames->unlock_frame(hw_frames, vkf);
         return -EIO;
     }
-
     VkCommandBufferBeginInfo cbbi = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
-    if (s->vkBeginCommandBuffer(s->dl_cb, &cbbi) != VK_SUCCESS) {
+    if (ctx->vkBeginCommandBuffer(s->xfer_cmd, &cbbi) != VK_SUCCESS) {
         vk_frames->unlock_frame(hw_frames, vkf);
         return -EIO;
     }
-
     VkImageMemoryBarrier2 img_barriers[2];
     memset(img_barriers, 0, sizeof(img_barriers));
     const bool disjoint_multiplane =
@@ -1436,10 +1651,9 @@ static int rn_vk_video_download_direct(rn_vk_video_session_t *s,
         (((vk_frames->img_flags & VK_IMAGE_CREATE_DISJOINT_BIT) != 0) ||
          (vkf->mem[1] != VK_NULL_HANDLE));
     for (uint32_t i = 0; i < nb_imgs; i++) {
-        VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-        if (disjoint_multiplane) {
-            aspect = VK_IMAGE_ASPECT_PLANE_0_BIT | VK_IMAGE_ASPECT_PLANE_1_BIT;
-        }
+        VkImageAspectFlags aspect = disjoint_multiplane
+            ? (VK_IMAGE_ASPECT_PLANE_0_BIT | VK_IMAGE_ASPECT_PLANE_1_BIT)
+            : VK_IMAGE_ASPECT_COLOR_BIT;
         img_barriers[i] = (VkImageMemoryBarrier2){
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
             .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -1451,13 +1665,7 @@ static int rn_vk_video_download_direct(rn_vk_video_session_t *s,
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .image = vkf->img[i],
-            .subresourceRange = {
-                .aspectMask = aspect,
-                .baseMipLevel = 0,
-                .levelCount = 1,
-                .baseArrayLayer = 0,
-                .layerCount = 1,
-            },
+            .subresourceRange = {aspect, 0, 1, 0, 1},
         };
     }
     VkDependencyInfo dep_pre = {
@@ -1465,23 +1673,21 @@ static int rn_vk_video_download_direct(rn_vk_video_session_t *s,
         .imageMemoryBarrierCount = nb_imgs,
         .pImageMemoryBarriers = img_barriers,
     };
-    s->vkCmdPipelineBarrier2(s->dl_cb, &dep_pre);
+    ctx->vkCmdPipelineBarrier2(s->xfer_cmd, &dep_pre);
 
     VkBufferImageCopy y_copy = {
-        .bufferOffset = 0,
+        .bufferOffset = (VkDeviceSize)y_off,
         .bufferRowLength = (uint32_t)(y_pitch / bytes),
-        .bufferImageHeight = out->height,
+        .bufferImageHeight = height,
         .imageSubresource = {
             .aspectMask = (nb_imgs == 1u) ? VK_IMAGE_ASPECT_PLANE_0_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
-            .mipLevel = 0,
-            .baseArrayLayer = 0,
-            .layerCount = 1,
+            .mipLevel = 0, .baseArrayLayer = 0, .layerCount = 1,
         },
         .imageOffset = {0, 0, 0},
-        .imageExtent = {out->width, out->height, 1},
+        .imageExtent = {width, height, 1},
     };
-    s->vkCmdCopyImageToBuffer(s->dl_cb, vkf->img[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                              s->dl_buf, 1, &y_copy);
+    ctx->vkCmdCopyImageToBuffer(s->xfer_cmd, vkf->img[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                dst_buf, 1, &y_copy);
 
     VkBufferImageCopy uv_copy = {
         .bufferOffset = (VkDeviceSize)uv_off,
@@ -1489,17 +1695,15 @@ static int rn_vk_video_download_direct(rn_vk_video_session_t *s,
         .bufferImageHeight = uv_h,
         .imageSubresource = {
             .aspectMask = (nb_imgs == 1u) ? VK_IMAGE_ASPECT_PLANE_1_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
-            .mipLevel = 0,
-            .baseArrayLayer = 0,
-            .layerCount = 1,
+            .mipLevel = 0, .baseArrayLayer = 0, .layerCount = 1,
         },
         .imageOffset = {0, 0, 0},
         .imageExtent = {uv_w, uv_h, 1},
     };
-    s->vkCmdCopyImageToBuffer(s->dl_cb,
-                              (nb_imgs == 1u) ? vkf->img[0] : vkf->img[1],
-                              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                              s->dl_buf, 1, &uv_copy);
+    ctx->vkCmdCopyImageToBuffer(s->xfer_cmd,
+                                (nb_imgs == 1u) ? vkf->img[0] : vkf->img[1],
+                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                dst_buf, 1, &uv_copy);
 
     VkMemoryBarrier2 host_barrier = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
@@ -1513,15 +1717,14 @@ static int rn_vk_video_download_direct(rn_vk_video_session_t *s,
         .memoryBarrierCount = 1,
         .pMemoryBarriers = &host_barrier,
     };
-    s->vkCmdPipelineBarrier2(s->dl_cb, &dep_post);
+    ctx->vkCmdPipelineBarrier2(s->xfer_cmd, &dep_post);
 
-    if (s->vkEndCommandBuffer(s->dl_cb) != VK_SUCCESS) {
+    if (ctx->vkEndCommandBuffer(s->xfer_cmd) != VK_SUCCESS) {
         vk_frames->unlock_frame(hw_frames, vkf);
         return -EIO;
     }
 
-    VkSemaphoreSubmitInfo waits[2];
-    VkSemaphoreSubmitInfo signals[2];
+    VkSemaphoreSubmitInfo waits[2], signals[2];
     memset(waits, 0, sizeof(waits));
     memset(signals, 0, sizeof(signals));
     for (uint32_t i = 0; i < nb_imgs; i++) {
@@ -1540,12 +1743,12 @@ static int rn_vk_video_download_direct(rn_vk_video_session_t *s,
     }
     VkCommandBufferSubmitInfo cbsi = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-        .commandBuffer = s->dl_cb,
+        .commandBuffer = s->xfer_cmd,
     };
     VkSubmitInfo2 submit = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-        .waitSemaphoreInfoCount = nb_imgs,
-        .pWaitSemaphoreInfos = waits,
+        .waitSemaphoreInfoCount = pre_waited ? 0u : nb_imgs,
+        .pWaitSemaphoreInfos = pre_waited ? NULL : waits,
         .commandBufferInfoCount = 1,
         .pCommandBufferInfos = &cbsi,
         .signalSemaphoreInfoCount = nb_imgs,
@@ -1555,7 +1758,7 @@ static int rn_vk_video_download_direct(rn_vk_video_session_t *s,
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     if (vk_hw->lock_queue) vk_hw->lock_queue(hw_dev, tx_qf, 0);
-    VkResult sub_res = s->vkQueueSubmit2(s->dl_queue, 1, &submit, s->dl_fence);
+    VkResult sub_res = ctx->vkQueueSubmit2(ctx->tx_queue, 1, &submit, s->xfer_fence);
     if (vk_hw->unlock_queue) vk_hw->unlock_queue(hw_dev, tx_qf, 0);
 #pragma clang diagnostic pop
 
@@ -1563,7 +1766,6 @@ static int rn_vk_video_download_direct(rn_vk_video_session_t *s,
         vk_frames->unlock_frame(hw_frames, vkf);
         return -EIO;
     }
-
     for (uint32_t i = 0; i < nb_imgs; i++) {
         vkf->layout[i] = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         vkf->access[i] = VK_ACCESS_TRANSFER_READ_BIT;
@@ -1571,36 +1773,8 @@ static int rn_vk_video_download_direct(rn_vk_video_session_t *s,
     }
     vk_frames->unlock_frame(hw_frames, vkf);
 
-    s->dl_in_flight = true;
-    VkResult wait_res = s->vkWaitForFences(s->dl_dev, 1, &s->dl_fence, VK_TRUE, 5000000000ULL);
-    if (wait_res != VK_SUCCESS) {
-        // Leave dl_in_flight set and disable direct staging on this session to prevent
-        // reusing a staging buffer that the GPU has not confirmed finishing.
-        s->dl_failed = true;
-        return -EIO;
-    }
-    s->dl_in_flight = false;
-
-    if (!s->dl_coherent) {
-        VkMappedMemoryRange range = {
-            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
-            .memory = s->dl_mem,
-            .offset = 0,
-            .size = VK_WHOLE_SIZE,
-        };
-        s->vkInvalidateMappedMemoryRanges(s->dl_dev, 1, &range);
-    }
-
-    if (out->y_stride == y_pitch) {
-        memcpy(out->y_plane, s->dl_map, y_bytes);
-    } else {
-        rn_copy_plane(out->y_plane, out->y_stride, s->dl_map, y_pitch, y_row, out->height);
-    }
-    if (out->uv_stride == uv_pitch) {
-        memcpy(out->uv_plane, s->dl_map + uv_off, uv_bytes);
-    } else {
-        rn_copy_plane(out->uv_plane, out->uv_stride, s->dl_map + uv_off, uv_pitch, uv_row, uv_h);
-    }
+    if (ctx->vkWaitForFences(ctx->vk_dev, 1, &s->xfer_fence, VK_TRUE, 2000000000ULL) != VK_SUCCESS)
+        return -ETIMEDOUT;
     return 0;
 }
 
@@ -1608,12 +1782,13 @@ int rn_vk_video_transfer_picture(rn_vk_video_picture_t *picture,
                                  const rn_vk_video_frame_out_t *out,
                                  void *allocation, size_t allocation_bytes, void *owner,
                                  void (*retain)(void *), void (*release)(void *)) {
-    if (!picture || !out || !owner || !retain || !release) return -EINVAL;
+    if (!picture || !picture->session || !picture->frame || !out || !owner || !retain || !release) return -EINVAL;
     rn_vk_video_session_t *s = picture->session;
-    rn_ff_api_t *ff = &s->ctx->ff;
-    AVFrame *dst = s->sw_frame;
+    rn_vk_video_ctx_t *ctx = s->ctx;
+    rn_ff_api_t *ff = &ctx->ff;
+    AVFrame *hw = picture->frame;
     const unsigned depth = picture->format == AV_PIX_FMT_NV12 ? 8 : 10;
-    if (out->width != (unsigned)s->hw_frame->width || out->height != (unsigned)s->hw_frame->height ||
+    if (out->width != (unsigned)hw->width || out->height != (unsigned)hw->height ||
         out->bit_depth != depth || !out->y_plane || !out->uv_plane) return -EINVAL;
     const size_t bytes = depth == 8 ? 1 : 2;
     const size_t y_row = (size_t)out->width * bytes;
@@ -1626,20 +1801,66 @@ int rn_vk_video_transfer_picture(rn_vk_video_picture_t *picture,
                                       (uintptr_t)out->y_plane, out->y_stride,
                                       (uintptr_t)out->uv_plane, out->uv_stride,
                                       out->width, out->height, depth,
-                                      s->ctx->host_addr_align, s->ctx->host_size_align,
+                                      ctx->host_addr_align, ctx->host_size_align,
                                       &start, &span);
     if (layout < 0) return -EINVAL;
 
-    // Fast path: download into the session's persistent HOST_CACHED Vulkan staging buffer
-    // and memcpy into the locked CVPixelBuffer IOSurface. Eliminates per-frame USERPTR
-    // page wiring, global boLock contention, and MMHUB/GFX TLB flushes during video playback.
-    int direct_rc = rn_vk_video_download_direct(s, out, depth);
-    if (direct_rc == 0) return 0;
+    pthread_mutex_lock(&s->xfer_lock);
+    // Fast path 1: Zero-copy persistent-host-import direct DMA into pooled IOSurface memory.
+    if (layout > 0 && ctx->direct_xfer_ready && rn_video_xfer_init_locked(s) == 0) {
+        rn_video_host_entry_t *entry =
+            rn_video_host_cache_acquire_locked(s, start, span, owner, retain, release);
+        if (entry) {
+            entry->in_use = true;
+            const size_t y_off = (uintptr_t)out->y_plane - start;
+            const size_t uv_off = (uintptr_t)out->uv_plane - start;
+            int drc = rn_video_copy_hwframe_to_vkbuf_locked(
+                s, hw, out->width, out->height, depth,
+                entry->buf, y_off, out->y_stride, uv_off, out->uv_stride);
+            entry->in_use = false;
+            if (drc == 0) {
+                pthread_mutex_unlock(&s->xfer_lock);
+                return 0;
+            }
+        }
+    }
+    // Fast path 2: Persistent HOST_CACHED Vulkan staging download (zero USERPTR/VA_MAP churn).
+    if (ctx->direct_xfer_ready && !s->xfer_bounce_failed && rn_video_xfer_init_locked(s) == 0) {
+        const size_t y_pitch = (y_row + 255u) & ~(size_t)255u;
+        const size_t uv_pitch = (uv_row + 255u) & ~(size_t)255u;
+        const size_t y_bytes = y_pitch * (size_t)out->height;
+        const size_t uv_off = (y_bytes + 4095u) & ~(size_t)4095u;
+        const size_t uv_bytes = uv_pitch * (size_t)uv_rows;
+        const size_t total_bytes = (uv_off + uv_bytes + 4095u) & ~(size_t)4095u;
+        if (y_pitch >= y_row && uv_pitch >= uv_row && total_bytes >= uv_off + uv_bytes &&
+            rn_video_bounce_ensure_locked(s, total_bytes) == 0) {
+            int brc = rn_video_copy_hwframe_to_vkbuf_locked(
+                s, hw, out->width, out->height, depth,
+                s->xfer_bounce_buf, 0, y_pitch, uv_off, uv_pitch);
+            if (brc == 0) {
+                if (!s->xfer_bounce_coherent && ctx->vkInvalidateMappedMemoryRanges) {
+                    VkMappedMemoryRange rng = {
+                        .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+                        .memory = s->xfer_bounce_mem,
+                        .offset = 0,
+                        .size = VK_WHOLE_SIZE,
+                    };
+                    ctx->vkInvalidateMappedMemoryRanges(ctx->vk_dev, 1, &rng);
+                }
+                rn_copy_plane(out->y_plane, out->y_stride, s->xfer_bounce_map, y_pitch, y_row, out->height);
+                rn_copy_plane(out->uv_plane, out->uv_stride, s->xfer_bounce_map + uv_off, uv_pitch, uv_row, uv_rows);
+                pthread_mutex_unlock(&s->xfer_lock);
+                return 0;
+            }
+        }
+    }
 
+    // Fallback: FFmpeg av_hwframe_transfer_data into session's dedicated xfer_sw_frame.
+    AVFrame *dst = s->xfer_sw_frame;
     int rc;
     if (layout == 0) {
         dst->format = picture->format;
-        rc = ff->av_hwframe_transfer_data(dst, s->hw_frame, 0);
+        rc = ff->av_hwframe_transfer_data(dst, hw, 0);
         if (rc >= 0) {
             if (dst->format != (int)picture->format || dst->width != (int)out->width ||
                 dst->height != (int)out->height || !dst->data[0] || !dst->data[1] ||
@@ -1655,6 +1876,7 @@ int rn_vk_video_transfer_picture(rn_vk_video_picture_t *picture,
             }
         }
         ff->av_frame_unref(dst);
+        pthread_mutex_unlock(&s->xfer_lock);
         return rc;
     }
 
@@ -1676,9 +1898,10 @@ int rn_vk_video_transfer_picture(rn_vk_video_picture_t *picture,
         rn_plane_unref(ref, NULL);
         goto done;
     }
-    rc = ff->av_hwframe_transfer_data(dst, s->hw_frame, 0);
+    rc = ff->av_hwframe_transfer_data(dst, hw, 0);
 done:
     ff->av_frame_unref(dst);
+    pthread_mutex_unlock(&s->xfer_lock);
     return rc;
 }
 
@@ -1712,7 +1935,7 @@ static int rn_drain_frames_locked(rn_vk_video_session_t *s,
 
         if (s->picture_output) {
             AVHWFramesContext *frames = (AVHWFramesContext *)s->hw_frame->hw_frames_ctx->data;
-            rn_vk_video_picture_t picture = {s, frames->sw_format};
+            rn_vk_video_picture_t picture = {s, frames->sw_format, s->hw_frame, false};
             unsigned depth = frames->sw_format == AV_PIX_FMT_NV12 ? 8 :
                              frames->sw_format == AV_PIX_FMT_P010LE ? 10 : 0;
             rc = depth ? s->picture_output(s->picture_ctx, opaque, &picture,
@@ -1957,6 +2180,15 @@ int rn_vk_video_transfer_picture(rn_vk_video_picture_t *picture,
                                  void (*retain)(void *), void (*release)(void *)) {
     (void)picture; (void)out; (void)allocation; (void)allocation_bytes; (void)owner; (void)retain; (void)release;
     return -ENOTSUP;
+}
+
+rn_vk_video_picture_t *rn_vk_video_picture_detach(rn_vk_video_picture_t *picture) {
+    (void)picture;
+    return NULL;
+}
+
+void rn_vk_video_picture_release(rn_vk_video_picture_t *picture) {
+    (void)picture;
 }
 
 int rn_vk_video_decode_frame(rn_vk_video_session_t *session,
