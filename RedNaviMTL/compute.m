@@ -301,6 +301,7 @@ typedef struct {
     BOOL gpuBlits;
     BOOL gpuSync;
     BOOL gpuSubmitWait;
+    BOOL sameQueueOverlap;
     BOOL privateVram;
     BOOL iosurfaceWideFormats;
     BOOL iosurfaceRwImport;
@@ -349,6 +350,8 @@ static const RNEnvFlags *rn_env_flags(void) {
         flags.gpuSync = !v || strcmp(v, "0") != 0;
         v = getenv("RN_MTL_GPU_SUBMIT_WAIT");
         flags.gpuSubmitWait = flags.gpuSync && (!v || strcmp(v, "0") != 0);
+        v = getenv("RN_MTL_SAME_QUEUE_OVERLAP");
+        flags.sameQueueOverlap = !v || strcmp(v, "0") != 0;
         v = getenv("RN_MTL_PRIVATE_VRAM");
         flags.privateVram = !v || strcmp(v, "0") != 0;
         v = getenv("RN_MTL_IOSURFACE_WIDE_FORMATS");
@@ -5773,9 +5776,11 @@ static void rn_compile_async(BOOL heavy, void (^work)(void)) {
     NSMutableArray *leadingWaits;
     NSMutableArray *trailingSignals;
     NSUInteger firstWorkIndex, lastWorkIndex;
-    BOOL hasRenderPass, hasTexture, hasCompute, hasFence, deviceDependency, deviceSignal, gpuDependencySafe;
+    BOOL hasRenderPass, hasTexture, hasCompute, hasBlit, hasFence, deviceDependency, deviceSignal, gpuDependencySafe, allBlitsDeviceSafe;
     id<MTLDevice> dependencyDevice;
+    id<MTLCommandQueue> commandQueue;
     BOOL gpuSubmitted;  // Protected by frameCondition.
+    BOOL batchSubmitted;  // Protected by frameCondition: batch accepted on vk->queue.
     NSMutableSet<RNFrameResources *> *gpuPredecessors;
     unsigned gpuEventWaits, gpuFenceWaits;
     atomic_bool gpuFailed;
@@ -5956,8 +5961,39 @@ static BOOL rn_frame_access_conflict(RNFrameResources *pending, NSSet *pendingAc
     return NO;
 }
 
-static BOOL rn_frame_available(RNFrameResources *frame) {
+static BOOL rn_same_queue_conflict_safe(RNFrameResources *pending, NSSet *pendingAccesses,
+                                        RNFrameResources *frame, NSSet *frameAccesses,
+                                        BOOL pendingWrite, BOOL frameWrite, BOOL *sawConflict) {
+    for (id resource in pendingAccesses) {
+        if (![frameAccesses containsObject:resource]) continue;
+        if ([resource isKindOfClass:[RedNaviMTLBuffer class]]) {
+            RedNaviMTLBuffer *buffer = resource;
+            if (!rn_buffer_accesses_conflict(pending, frame, buffer)) continue;
+            *sawConflict = YES;
+            if (!pending->allBlitsDeviceSafe || !frame->allBlitsDeviceSafe) return NO;
+            if (!buffer->b || buffer->userPtr || buffer->heapOwner) return NO;
+            // Private buffers have no CPU mapping (RAW/WAR/WAW all stay on GPU).
+            // Shared/Managed buffers are safe for GPU-to-GPU RAW (frame does not mutate them).
+            if (buffer.storageMode != MTLStorageModePrivate && frameWrite) return NO;
+        } else if ([resource isKindOfClass:[RedNaviMTLTexture class]]) {
+            RedNaviMTLTexture *texture = resource;
+            *sawConflict = YES;
+            if (!pending->allBlitsDeviceSafe || !frame->allBlitsDeviceSafe) return NO;
+            if (texture->storageMode_ != MTLStorageModePrivate || texture->surf || texture->displayScan ||
+                !rn_vk_image_is_device_only(texture->img)) return NO;
+        } else {
+            // IOSurface ID (NSNumber) or unknown resource must wait for full retirement.
+            return NO;
+        }
+    }
+    (void)pendingWrite;
+    return YES;
+}
+
+static BOOL rn_frame_available_ex(RNFrameResources *frame, NSMutableArray<RNFrameResources *> *sameQueueChain) {
     if (synchronousUsers || synchronousWaiters || pendingFrames.count >= RN_VK_FRAME_SLOTS) return NO;
+    const RNEnvFlags *env = rn_env_flags();
+    const BOOL allowSameQueue = env->sameQueueOverlap && !env->logBuffers && frame->commandQueue != nil;
     for (RNFrameResources *pending in pendingFrames) {
         if ([frame->gpuPredecessors containsObject:pending]) {
             // A host access may have allocated staging before we reserved
@@ -5967,15 +6003,29 @@ static BOOL rn_frame_available(RNFrameResources *frame) {
                 (pending->hasTexture && !rn_gpu_dependency_resources(pending))) return NO;
             continue;
         }
-        if (rn_frame_access_conflict(pending, pending->writes, frame, frame->writes) ||
-            rn_frame_access_conflict(pending, pending->writes, frame, frame->reads) ||
-            rn_frame_access_conflict(pending, pending->reads, frame, frame->writes) ||
-            [pending->stagingUploads intersectsSet:frame->reads] ||
+        if ([pending->stagingUploads intersectsSet:frame->reads] ||
             [pending->surfaceReads intersectsSet:frame->surfaceReads]) return NO;
         for (id<MTLHeap> heap in frame->heaps)
             if ([pending->heaps containsObject:heap] && rn_heap_is_aliased(heap)) return NO;
+        if (allowSameQueue && pending->commandQueue == frame->commandQueue &&
+            pending->batchSubmitted && !atomic_load(&pending->gpuFailed)) {
+            BOOL sawConflict = NO;
+            if (!rn_same_queue_conflict_safe(pending, pending->writes, frame, frame->writes, YES, YES, &sawConflict) ||
+                !rn_same_queue_conflict_safe(pending, pending->writes, frame, frame->reads, YES, NO, &sawConflict) ||
+                !rn_same_queue_conflict_safe(pending, pending->reads, frame, frame->writes, NO, YES, &sawConflict))
+                return NO;
+            if (sawConflict && sameQueueChain) [sameQueueChain addObject:pending];
+        } else if (rn_frame_access_conflict(pending, pending->writes, frame, frame->writes) ||
+                   rn_frame_access_conflict(pending, pending->writes, frame, frame->reads) ||
+                   rn_frame_access_conflict(pending, pending->reads, frame, frame->writes)) {
+            return NO;
+        }
     }
     return YES;
+}
+
+static BOOL rn_frame_available(RNFrameResources *frame) {
+    return rn_frame_available_ex(frame, nil);
 }
 
 static void rn_wait_for_texture_idle(RedNaviMTLTexture *texture) {
@@ -6002,10 +6052,19 @@ static void rn_wait_for_texture_idle(RedNaviMTLTexture *texture) {
 }
 
 static RNFrameResources *rn_frame_enter(RNFrameResources *frame) {
+    NSMutableArray<RNFrameResources *> *sameQueueChain = frame ? [NSMutableArray new] : nil;
     [frameCondition lock];
-    while (frame && !frameOverlapDisabled && !rn_frame_available(frame)) [frameCondition wait];
+    while (frame && !frameOverlapDisabled) {
+        [sameQueueChain removeAllObjects];
+        if (rn_frame_available_ex(frame, sameQueueChain)) break;
+        [frameCondition wait];
+    }
     if (frameOverlapDisabled) frame = nil;
     if (frame) {
+        if (sameQueueChain.count) {
+            if (!frame->gpuPredecessors) frame->gpuPredecessors = [NSMutableSet new];
+            for (RNFrameResources *pred in sameQueueChain) [frame->gpuPredecessors addObject:pred];
+        }
         [pendingFrames addObject:frame];
     } else {
         synchronousWaiters++;
@@ -6097,11 +6156,23 @@ static BOOL rn_reserve_direct_dispatch(RNFrameResources *frame, RNDispatch *disp
     return YES;
 }
 
+static BOOL rn_gpu_dependency_frame_blit(RNBlit *blit);
+
+static BOOL rn_frame_all_blits_device_safe(RNFrameResources *frame, RedNaviMTLCommandBuffer *cb) {
+    if (!frame->hasBlit) return YES;
+    for (NSUInteger i = frame->firstWorkIndex; i <= frame->lastWorkIndex; i++) {
+        id work = cb->records[i];
+        if ([work isKindOfClass:[RNBlit class]] && !rn_gpu_dependency_frame_blit(work)) return NO;
+    }
+    return YES;
+}
+
 static RNFrameResources *rn_frame_resources(NSArray *records) {
     const RNEnvFlags *env = rn_env_flags();
     if (frameOverlapDisabled || !records.count || env->dumpPasses || env->disableRenderBatch) return nil;
     const BOOL shaderOverrides = getenv("RN_SPV_OVERRIDE_DIR") != NULL;
     RNFrameResources *frame = [RNFrameResources new];
+    frame->allBlitsDeviceSafe = YES;
     BOOL seenWork = NO, seenTrailingSignal = NO;
     unsigned passCount = 0, dispatchCount = 0;
     BOOL seenBlit = NO;
@@ -6219,6 +6290,7 @@ static RNFrameResources *rn_frame_resources(NSArray *records) {
     if (dispatchCount && (!env->gpuSync || passCount || seenBlit ||
         !(frame->leadingWaits.count || frame->trailingSignals.count))) return nil;
     frame->hasCompute = dispatchCount != 0;
+    frame->hasBlit = seenBlit;
     frame->firstWorkIndex = firstWork;
     frame->lastWorkIndex = lastWork;
     return frame;
@@ -6274,11 +6346,12 @@ static BOOL rn_gpu_dependency_matches(id signal, id wait, id<MTLDevice> device) 
 
 static BOOL rn_gpu_dependency_buffer_blit(RNBlit *blit) {
     if ((blit->kind != 3 && blit->kind != 4) || !rn_blit_can_run_on_gpu(blit) ||
-        !blit->size || ((blit->doff | blit->size) & 3) || blit->db->userPtr || blit->db->heapOwner) return NO;
+        !blit->size || ((blit->doff | blit->size) & 3) || !blit->db || !blit->db->b ||
+        blit->db->userPtr || blit->db->heapOwner) return NO;
     const size_t destLength = rn_vk_buffer_length(blit->db->b);
     if (blit->doff > destLength || blit->size > destLength - blit->doff) return NO;
     if (blit->kind == 4) return YES;
-    if (blit->sb->userPtr || blit->sb->heapOwner || (blit->soff & 3)) return NO;
+    if (!blit->sb || !blit->sb->b || blit->sb->userPtr || blit->sb->heapOwner || (blit->soff & 3)) return NO;
     const size_t sourceLength = rn_vk_buffer_length(blit->sb->b);
     return blit->soff <= sourceLength && blit->size <= sourceLength - blit->soff && !rn_blit_is_overlapping(blit);
 }
@@ -6300,13 +6373,14 @@ static BOOL rn_gpu_dependency_buffer_texture_blit(RNBlit *blit) {
     const BOOL upload = blit->kind == 0;
     RedNaviMTLTexture *texture = upload ? blit->dt : blit->st;
     // This path uses the color layout directly, without block or plane repacking.
-    if (!rn_gpu_dependency_color_subresource(texture) || texture->blockDim != 1) return NO;
+    if (!texture || !texture->img || !rn_gpu_dependency_color_subresource(texture) || texture->blockDim != 1) return NO;
     const MTLOrigin origin = upload ? blit->dorg : blit->so;
     const MTLSize size = blit->sz;
     const NSUInteger level = upload ? blit->destLevel : blit->sourceLevel;
     const NSUInteger slice = upload ? blit->destSlice : blit->sourceSlice;
     if (!rn_blit_region_fits_vk(origin, size, level, slice)) return NO;
     RedNaviMTLBuffer *buffer = upload ? blit->sb : blit->db;
+    if (!buffer || !buffer->b) return NO;
     return rn_vk_buffer_image_copy_can_encode(texture->img, (uint32_t)level, (uint32_t)slice,
         (uint32_t)origin.x, (uint32_t)origin.y, (uint32_t)origin.z,
         (uint32_t)size.width, (uint32_t)size.height, (uint32_t)size.depth,
@@ -6317,7 +6391,7 @@ static BOOL rn_gpu_dependency_buffer_texture_blit(RNBlit *blit) {
 static BOOL rn_gpu_dependency_texture_copy(RNBlit *blit) {
     if (!rn_blit_can_run_on_gpu(blit) || !rn_texture_copy_fits_vk(blit)) return NO;
     RedNaviMTLTexture *src = blit->st, *dst = blit->dt;
-    if (!rn_gpu_dependency_color_subresource(src) || !rn_gpu_dependency_color_subresource(dst) || src->pf != dst->pf) return NO;
+    if (!src || !src->img || !dst || !dst->img || !rn_gpu_dependency_color_subresource(src) || !rn_gpu_dependency_color_subresource(dst) || src->pf != dst->pf) return NO;
     return rn_vk_image_copy_can_encode(src->img, (uint32_t)blit->sourceLevel, (uint32_t)blit->sourceSlice,
         (uint32_t)blit->so.x, (uint32_t)blit->so.y, (uint32_t)blit->so.z,
         dst->img, (uint32_t)blit->destLevel, (uint32_t)blit->destSlice,
@@ -6330,7 +6404,7 @@ static BOOL rn_gpu_dependency_frame_blit(RNBlit *blit) {
     case 0: case 1: return rn_gpu_dependency_buffer_texture_blit(blit);
     case 2: return rn_gpu_dependency_texture_copy(blit);
     case 5:
-        return rn_blit_can_run_on_gpu(blit) && !blit->dt->parent && blit->dt->ttype == MTLTextureType2D &&
+        return rn_blit_can_run_on_gpu(blit) && blit->dt && blit->dt->img && !blit->dt->parent && blit->dt->ttype == MTLTextureType2D &&
             rn_gpu_dependency_color_subresource(blit->dt) &&
             rn_vk_image_mipmaps_can_encode(blit->dt->img);
     default: return rn_gpu_dependency_buffer_blit(blit);
@@ -8304,7 +8378,9 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
             RNFrameResources *frame = self->executionQueue ? rn_frame_resources(self->records) : nil;
             if (frame) {
                 frame->dependencyDevice = self->dev;
+                frame->commandQueue = self->queue;
                 frame->gpuDependencySafe = rn_gpu_dependency_frame(frame, self);
+                frame->allBlitsDeviceSafe = rn_frame_all_blits_device_safe(frame, self);
                 if ((frame->hasFence && !frame->gpuDependencySafe) || (frame->hasCompute && self->presents.count)) frame = nil;
             }
             if (frame && frame->leadingWaits.count && self->st != MTLCommandBufferStatusError) {
@@ -9183,6 +9259,10 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
             int rc = rn_vk_render_batch_submit(renderBatch);
             rn_vk_observe_submits(previous);
             if (!rc) {
+                [frameCondition lock];
+                frame->batchSubmitted = YES;
+                [frameCondition broadcast];
+                [frameCondition unlock];
                 __block RNDmaImport *retiredDma = asyncDma;
                 dispatch_async(frameRetirement, ^{
                     @autoreleasepool {

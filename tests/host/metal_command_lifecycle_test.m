@@ -826,6 +826,85 @@ static void test_reservation(void) {
     srcBuf->b = NULL; dstBuf->b = NULL; srcBuf->userPtr = NULL;
 }
 
+static void test_same_queue_overlap(void) {
+    id<MTLCommandQueue> qA = (id<MTLCommandQueue>)[NSObject new];
+    id<MTLCommandQueue> qB = (id<MTLCommandQueue>)[NSObject new];
+    RedNaviMTLBuffer *privBuf = [RedNaviMTLBuffer new];
+    privBuf->b = (rn_vk_buffer *)(uintptr_t)0x30;
+    privBuf->len = 4096;
+    privBuf->options = MTLResourceStorageModePrivate;
+    RedNaviMTLBuffer *sharedBuf = [RedNaviMTLBuffer new];
+    sharedBuf->b = (rn_vk_buffer *)(uintptr_t)0x40;
+    sharedBuf->len = 4096;
+    sharedBuf->options = MTLResourceStorageModeShared;
+
+    RNFrameResources *producer = [RNFrameResources new];
+    producer->commandQueue = qA;
+    producer->allBlitsDeviceSafe = YES;
+    [producer->writes addObject:privBuf];
+    [producer->writes addObject:sharedBuf];
+    [producer->writes addObject:@900];
+
+    RNFrameResources *privConsumer = [RNFrameResources new];
+    privConsumer->commandQueue = qA;
+    privConsumer->allBlitsDeviceSafe = YES;
+    [privConsumer->writes addObject:privBuf];
+
+    RNFrameResources *otherQueue = [RNFrameResources new];
+    otherQueue->commandQueue = qB;
+    otherQueue->allBlitsDeviceSafe = YES;
+    [otherQueue->reads addObject:privBuf];
+
+    RNFrameResources *unsafeBlit = [RNFrameResources new];
+    unsafeBlit->commandQueue = qA;
+    unsafeBlit->allBlitsDeviceSafe = NO;
+    [unsafeBlit->reads addObject:privBuf];
+
+    RNFrameResources *sharedReader = [RNFrameResources new];
+    sharedReader->commandQueue = qA;
+    sharedReader->allBlitsDeviceSafe = YES;
+    [sharedReader->reads addObject:sharedBuf];
+
+    RNFrameResources *sharedWriter = [RNFrameResources new];
+    sharedWriter->commandQueue = qA;
+    sharedWriter->allBlitsDeviceSafe = YES;
+    [sharedWriter->writes addObject:sharedBuf];
+
+    RNFrameResources *surfReader = [RNFrameResources new];
+    surfReader->commandQueue = qA;
+    surfReader->allBlitsDeviceSafe = YES;
+    [surfReader->reads addObject:@900];
+
+    // Before producer's batch is submitted on vk->queue, same-queue consumers must wait.
+    rn_frame_enter(producer);
+    assert(!rn_frame_available(privConsumer));
+    assert(!rn_frame_available(sharedReader));
+
+    // Once producer is accepted on vk->queue, GPU-only same-queue conflicts overlap.
+    producer->batchSubmitted = YES;
+    assert(rn_frame_available(privConsumer));
+    assert(rn_frame_available(sharedReader));
+    // Cross-queue, unsafe blit fallback, Shared write, and IOSurface conflicts stay serialized.
+    assert(!rn_frame_available(otherQueue));
+    assert(!rn_frame_available(unsafeBlit));
+    assert(!rn_frame_available(sharedWriter));
+    assert(!rn_frame_available(surfReader));
+
+    // A failed producer must not be overlapped.
+    atomic_store(&producer->gpuFailed, true);
+    assert(!rn_frame_available(privConsumer));
+    atomic_store(&producer->gpuFailed, false);
+
+    // Entering a conflicting same-queue consumer records producer in gpuPredecessors.
+    assert(rn_frame_enter(privConsumer) == privConsumer);
+    assert([privConsumer->gpuPredecessors containsObject:producer]);
+
+    rn_frame_leave(privConsumer);
+    rn_frame_leave(producer);
+    privBuf->b = NULL;
+    sharedBuf->b = NULL;
+}
+
 @interface RNMockSurfaceTexture : RedNaviMTLTexture {
 @public
     unsigned imports, exports;
@@ -5033,6 +5112,7 @@ int main(int argc, char **argv, char **envp) {
         test_metal4_timestamp_heap();
 #endif
         test_reservation();
+        test_same_queue_overlap();
         test_texture_idle_and_surface_reads();
         test_event_boundaries();
         test_surface_dma_fallback();
