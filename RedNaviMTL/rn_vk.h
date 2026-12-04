@@ -99,6 +99,9 @@ int rn_vk_buffer_is_private(const rn_vk_buffer *b);
 void *rn_vk_buffer_contents(rn_vk_buffer *b);
 // The length the caller asked for (not the rounded size class of a pooled host buffer behind it); every range check uses it.
 size_t rn_vk_buffer_length(const rn_vk_buffer *b);
+// Keeps an imported host allocation (IOSurface or noCopy backing) mapped until
+// strictly after vkFreeMemory unpins its kernel IOMemoryDescriptor.
+void rn_vk_buffer_set_host_owner(rn_vk_buffer *b, const void *owner, void (*release)(const void *));
 void rn_vk_buffer_destroy(rn_vk *vk, rn_vk_buffer *b);
 int rn_vk_buffer_copy(rn_vk *vk, rn_vk_buffer *src, uint64_t src_off, rn_vk_buffer *dst, uint64_t dst_off, uint64_t size);
 typedef struct { uint64_t size, alignment; } rn_vk_size_alignment;

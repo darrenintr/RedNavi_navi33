@@ -603,13 +603,42 @@ static BOOL rn_mtl4_buffer_addresses_enabled(rn_vk *vk) {
     }
     return self;
 }
+typedef struct {
+    void *ptr;
+    NSUInteger len;
+    void *block;
+} RNNoCopyDeallocCtx;
+
+static void rn_nocopy_dealloc_release(const void *raw) {
+    RNNoCopyDeallocCtx *ctx = (RNNoCopyDeallocCtx *)raw;
+    if (!ctx) return;
+    if (ctx->block) {
+        void (^dealloc)(void *, NSUInteger) = (__bridge_transfer void (^)(void *, NSUInteger))ctx->block;
+        dealloc(ctx->ptr, ctx->len);
+    }
+    free(ctx);
+}
+
 - (void)dealloc {
 #if __has_include(<Metal/MTL4CommandQueue.h>)
     if (publishedAddress) rn_mtl4_remove_address(self);
 #endif
     rn_site_leave(site_);
     // Release the GPU/userptr mapping before calling the caller's deallocator so the pages stay mapped until unpinned.
-    if (b) { rn_vk_buffer_destroy(rn_vk_shared(), b); b = NULL; }
+    if (b) {
+        if (userZeroCopy && userPtr && userDealloc) {
+            RNNoCopyDeallocCtx *ctx = (RNNoCopyDeallocCtx *)calloc(1, sizeof(*ctx));
+            if (ctx) {
+                ctx->ptr = userPtr;
+                ctx->len = len;
+                ctx->block = (__bridge_retained void *)[userDealloc copy];
+                rn_vk_buffer_set_host_owner(b, ctx, rn_nocopy_dealloc_release);
+                userDealloc = nil;
+            }
+        }
+        rn_vk_buffer_destroy(rn_vk_shared(), b);
+        b = NULL;
+    }
     if (trackedNoCopy) {
         @synchronized([RedNaviMTLBuffer class]) {
             [[RedNaviMTLBuffer noCopyBuffers] removeObject:self];

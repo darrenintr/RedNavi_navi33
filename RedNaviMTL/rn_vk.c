@@ -89,14 +89,15 @@ typedef int (*rn_bridge_shared_surface_v2_fn)(const struct rn_uc_shared_surface_
 #define RN_VK_IMAGE_CACHE_COUNT 1024
 #define RN_VK_IMAGE_CACHE_BYTES (96u << 20)
 #define RN_VK_IMAGE_CACHE_STAGE_BYTES (48u << 20)
-#define RN_VK_IMAGE_CACHE_HOST_IMPORT_BYTES (512u << 20)
+#define RN_VK_IMAGE_CACHE_HOST_IMPORT_BYTES (192u << 20)
 // Dynamic automatic idle reclamation TTLs: unused host-import bindings release wired
-// RAM back to the kernel after 15 s, idle staging buffers after 20 s, and idle cached
-// images + empty slabs after 30 s (or aggressively on macOS memory pressure).
-#define RN_VK_IDLE_HOST_IMPORT_TTL_NS (15ULL * 1000000000ULL)
+// RAM back to the kernel after 4 s (letting dead IOSurface VRAM images recycle cleanly),
+// idle staging buffers after 20 s, and idle cached images + empty slabs after 30 s
+// (or aggressively on macOS memory pressure).
+#define RN_VK_IDLE_HOST_IMPORT_TTL_NS (4ULL * 1000000000ULL)
 #define RN_VK_IDLE_STAGE_TTL_NS       (20ULL * 1000000000ULL)
 #define RN_VK_IDLE_IMAGE_TTL_NS       (30ULL * 1000000000ULL)
-#define RN_VK_IDLE_RECLAIM_PERIOD_NS  (10ULL * 1000000000ULL)
+#define RN_VK_IDLE_RECLAIM_PERIOD_NS  (4ULL * 1000000000ULL)
 #define RN_VK_PRESSURE_WARN_IMAGE_TTL_NS (5ULL * 1000000000ULL)
 #define RN_VK_PRESSURE_WARN_HOST_TTL_NS  (2ULL * 1000000000ULL)
 #define RN_VK_PRESSURE_WARN_STAGE_TTL_NS (5ULL * 1000000000ULL)
@@ -572,6 +573,8 @@ struct rn_vk_buffer {
     rn_heap_region region;
     rn_vk_slab *slab;
     rn_heap_region slabRegion;
+    const void *hostOwner;
+    void (*releaseHostOwner)(const void *);
 };
 static size_t buffer_capacity(const rn_vk_buffer *b) { return b->capacity ? b->capacity : b->size; }
 struct rn_vk_image {
@@ -603,6 +606,7 @@ struct rn_vk_image {
     uint32_t surfPlane, dirtyFirst, dirtyEnd; // dirtyEnd == 0 denotes a full upload
     size_t surfPitch;
     const void *surfaceOwner;
+    const void *(*retainSurfaceOwner)(const void *);
     void (*releaseSurfaceOwner)(const void *);
     size_t surfaceOwnerBytes;
     uint64_t cacheAge;
@@ -2891,6 +2895,18 @@ static int upload_cache_purge(rn_vk *vk) {
     return had;
 }
 
+static void buffer_bind_host_owner(rn_vk_buffer *b, const void *owner,
+                                   const void *(*retain)(const void *),
+                                   void (*release)(const void *)) {
+    if (!b || !owner || !release || b->hostOwner) return;
+    b->hostOwner = retain ? retain(owner) : owner;
+    b->releaseHostOwner = release;
+}
+
+void rn_vk_buffer_set_host_owner(rn_vk_buffer *b, const void *owner, void (*release)(const void *)) {
+    buffer_bind_host_owner(b, owner, NULL, release);
+}
+
 static void buffer_destroy_now(rn_vk *vk, rn_vk_buffer *b) {
     if (!b || vk->quarantined) return;
     clear_buffer_needs_zero(vk, b);
@@ -2900,6 +2916,11 @@ static void buffer_destroy_now(rn_vk *vk, rn_vk_buffer *b) {
     if (b->heap) heap_give(b->heap, &b->region);
     if (b->slab) slab_free(vk, b->slab, &b->slabRegion);
     if (b->mem) vk->FreeMemory(vk->dev, b->mem, NULL);
+    if (b->hostOwner && b->releaseHostOwner) {
+        b->releaseHostOwner(b->hostOwner);
+        b->hostOwner = NULL;
+        b->releaseHostOwner = NULL;
+    }
     free(b);
 }
 
@@ -3839,6 +3860,7 @@ static void image_release_surface_owner(rn_vk_image *im) {
     if (!im->surfaceOwner) return;
     im->releaseSurfaceOwner(im->surfaceOwner);
     im->surfaceOwner = NULL;
+    im->retainSurfaceOwner = NULL;
     im->releaseSurfaceOwner = NULL;
     im->surfaceOwnerBytes = 0;
 }
@@ -3870,11 +3892,11 @@ static void image_destroy_now(rn_vk *vk, rn_vk_image *im) {
         if (im->heap) heap_give(im->heap, &im->region);
         if (im->slab) slab_free(vk, im->slab, &im->slabRegion);
         if (im->mem) vk->FreeMemory(vk->dev, im->mem, NULL);
-        if (!stage_pool_put(vk, im->stage)) rn_vk_buffer_destroy(vk, im->stage);
-        rn_vk_buffer_destroy(vk, im->hostImport);
-        rn_vk_buffer_destroy(vk, im->hostWriteback);
+        if (!stage_pool_put(vk, im->stage)) buffer_destroy_now(vk, im->stage);
+        buffer_destroy_now(vk, im->hostImport);
+        buffer_destroy_now(vk, im->hostWriteback);
         for (unsigned i = 0; i < RN_VK_SHARED_VRAM_SLOTS; i++)
-            rn_vk_buffer_destroy(vk, im->sharedVram[i]);
+            buffer_destroy_now(vk, im->sharedVram[i]);
         image_release_surface_owner(im);
     }
     free(im);
@@ -3922,6 +3944,7 @@ typedef struct {
     rn_vk_buffer *hostImport;
     rn_vk_buffer *hostWriteback;
     const void *surfaceOwner;
+    const void *(*retainSurfaceOwner)(const void *);
     void (*releaseSurfaceOwner)(const void *);
 } rn_detached_host_bindings;
 
@@ -3944,13 +3967,44 @@ static size_t image_detach_cached_host_bindings_locked(rn_vk *vk, rn_vk_image *i
     vk->imageCacheHostImportBytes -= freed;
     if (im->surfaceOwner && !im->gpuSeedValid && !im->scanoutSource && !image_has_shared_vram(im)) {
         out->surfaceOwner = im->surfaceOwner;
+        out->retainSurfaceOwner = im->retainSurfaceOwner;
         out->releaseSurfaceOwner = im->releaseSurfaceOwner;
         vk->imageCacheBytes -= im->surfaceOwnerBytes;
         im->surfaceOwner = NULL;
+        im->retainSurfaceOwner = NULL;
         im->releaseSurfaceOwner = NULL;
         im->surfaceOwnerBytes = 0;
     }
     return freed;
+}
+
+static void destroy_detached_host_bindings(rn_vk *vk, const rn_detached_host_bindings *d, int async) {
+    rn_vk_buffer *hi = d->hostImport;
+    rn_vk_buffer *hw = d->hostWriteback;
+    const void *owner = d->surfaceOwner;
+    const void *(*retain)(const void *) = d->retainSurfaceOwner;
+    void (*release)(const void *) = d->releaseSurfaceOwner;
+    if (owner && release) {
+        if (hi && hw && retain) {
+            buffer_bind_host_owner(hi, owner, retain, release);
+            buffer_bind_host_owner(hw, owner, NULL, release);
+            owner = NULL;
+        } else if (hw) {
+            buffer_bind_host_owner(hw, owner, NULL, release);
+            owner = NULL;
+        } else if (hi) {
+            buffer_bind_host_owner(hi, owner, NULL, release);
+            owner = NULL;
+        }
+    }
+    if (async) {
+        buffer_destroy_async(vk, hi);
+        buffer_destroy_async(vk, hw);
+    } else {
+        rn_vk_buffer_destroy(vk, hi);
+        rn_vk_buffer_destroy(vk, hw);
+    }
+    if (owner && release) release(owner);
 }
 
 static void image_cache_trim_host_bindings(rn_vk *vk) {
@@ -3973,12 +4027,8 @@ static void image_cache_trim_host_bindings(rn_vk *vk) {
         }
         pthread_mutex_unlock(&vk->renderPoolLock);
         if (!dn) break;
-        for (unsigned i = 0; i < dn; i++) {
-            buffer_destroy_async(vk, detached[i].hostImport);
-            buffer_destroy_async(vk, detached[i].hostWriteback);
-            if (detached[i].surfaceOwner && detached[i].releaseSurfaceOwner)
-                detached[i].releaseSurfaceOwner(detached[i].surfaceOwner);
-        }
+        for (unsigned i = 0; i < dn; i++)
+            destroy_detached_host_bindings(vk, &detached[i], 1);
     }
 }
 
@@ -4012,12 +4062,8 @@ static int image_cache_purge_host_bindings(rn_vk *vk, size_t minFreeBytes) {
         pthread_mutex_unlock(&vk->renderPoolLock);
         if (!dn) break;
         freedAny = 1;
-        for (unsigned i = 0; i < dn; i++) {
-            rn_vk_buffer_destroy(vk, detached[i].hostImport);
-            rn_vk_buffer_destroy(vk, detached[i].hostWriteback);
-            if (detached[i].surfaceOwner && detached[i].releaseSurfaceOwner)
-                detached[i].releaseSurfaceOwner(detached[i].surfaceOwner);
-        }
+        for (unsigned i = 0; i < dn; i++)
+            destroy_detached_host_bindings(vk, &detached[i], 0);
         if (freedBytes >= minFreeBytes) break;
     }
     const int drained = reclaim_drain(vk);
@@ -4140,12 +4186,8 @@ static int rn_vk_reclaim_idle(rn_vk *vk, uint64_t nowNs, uint64_t imageTtlNs,
             rn_vk_buffer_destroy(vk, st);
             image_destroy(vk, expiredImgs[i]);
         }
-        for (unsigned i = 0; i < hn; i++) {
-            rn_vk_buffer_destroy(vk, expiredHosts[i].hostImport);
-            rn_vk_buffer_destroy(vk, expiredHosts[i].hostWriteback);
-            if (expiredHosts[i].surfaceOwner && expiredHosts[i].releaseSurfaceOwner)
-                expiredHosts[i].releaseSurfaceOwner(expiredHosts[i].surfaceOwner);
-        }
+        for (unsigned i = 0; i < hn; i++)
+            destroy_detached_host_bindings(vk, &expiredHosts[i], 0);
         if (en < 32 && hn < 32) break;
     }
 
@@ -4983,8 +5025,9 @@ int rn_vk_image_host_copy_current(const rn_vk_image *img) {
 }
 void rn_vk_image_bind_surface_owner(rn_vk_image *img, const void *owner, size_t bytes,
                                     const void *(*retain)(const void *), void (*release)(const void *)) {
-    if (!img || img->base || img->surfaceOwner) return;
+    if (!img || img->base || img->surfaceOwner || !owner || !retain || !release) return;
     img->surfaceOwner = retain(owner);
+    img->retainSurfaceOwner = retain;
     img->releaseSurfaceOwner = release;
     img->surfaceOwnerBytes = bytes;
 }
@@ -5060,13 +5103,20 @@ typedef enum { RN_IMPORT_STATUS_OK, RN_IMPORT_STATUS_INELIGIBLE, RN_IMPORT_STATU
 static rn_vk_buffer *import_surface_buffer_status(rn_vk *vk, void *address, size_t bytes, rn_host_import kind,
                                                   rn_import_status *status);
 
+static void image_destroy_host_buffer_async(rn_vk *vk, const rn_vk_image *root, rn_vk_buffer *b) {
+    if (!b) return;
+    if (root && root->surfaceOwner && root->retainSurfaceOwner && root->releaseSurfaceOwner)
+        buffer_bind_host_owner(b, root->surfaceOwner, root->retainSurfaceOwner, root->releaseSurfaceOwner);
+    buffer_destroy_async(vk, b);
+}
+
 rn_vk_buffer *rn_vk_image_host_import(rn_vk *vk, rn_vk_image *img, void *address, size_t bytes) {
     if (!vk || !img || !address || !bytes) return NULL;
     rn_vk_image *root = img->base ? img->base : img;
     // Reuse an active RW writeback binding for the same host range instead of pinning a duplicate BO.
     if (root->hostWriteback && root->hostWritebackAddress == address && root->hostWritebackBytes == bytes) {
         if (root->hostImport) {
-            buffer_destroy_async(vk, root->hostImport);
+            image_destroy_host_buffer_async(vk, root, root->hostImport);
             root->hostImport = NULL;
             root->hostImportAddress = NULL;
             root->hostImportBytes = 0;
@@ -5075,7 +5125,7 @@ rn_vk_buffer *rn_vk_image_host_import(rn_vk *vk, rn_vk_image *img, void *address
     }
     if (root->hostImportRefused) return NULL;
     if (root->hostImport && (root->hostImportAddress != address || root->hostImportBytes != bytes)) {
-        buffer_destroy_async(vk, root->hostImport);
+        image_destroy_host_buffer_async(vk, root, root->hostImport);
         root->hostImport = NULL;
         root->hostImported = 0;
         root->hostDigestValid = 0;
@@ -5108,7 +5158,7 @@ rn_vk_buffer *rn_vk_image_host_writeback(rn_vk *vk, rn_vk_image *img, void *addr
     rn_vk_image *root = img->base ? img->base : img;
     if (root->hostWritebackRefused) return NULL;
     if (root->hostWriteback && (root->hostWritebackAddress != address || root->hostWritebackBytes != bytes)) {
-        buffer_destroy_async(vk, root->hostWriteback);
+        image_destroy_host_buffer_async(vk, root, root->hostWriteback);
         root->hostWriteback = NULL;
     }
     if (!root->hostWriteback) {
@@ -5129,7 +5179,7 @@ rn_vk_buffer *rn_vk_image_host_writeback(rn_vk *vk, rn_vk_image *img, void *addr
         // Release any redundant read-only binding covering the same host range now that RW writeback covers both.
         if (root->hostWriteback && root->hostImport &&
             root->hostImportAddress == address && root->hostImportBytes == bytes) {
-            buffer_destroy_async(vk, root->hostImport);
+            image_destroy_host_buffer_async(vk, root, root->hostImport);
             root->hostImport = NULL;
             root->hostImportAddress = NULL;
             root->hostImportBytes = 0;
@@ -5146,7 +5196,7 @@ void rn_vk_image_invalidate_host_bindings(rn_vk *vk, rn_vk_image *img) {
     if (!vk || !img) return;
     rn_vk_image *root = img->base ? img->base : img;
     if (root->hostImport) {
-        buffer_destroy_async(vk, root->hostImport);
+        image_destroy_host_buffer_async(vk, root, root->hostImport);
         root->hostImport = NULL;
     }
     root->hostImportAddress = NULL;
@@ -5155,7 +5205,7 @@ void rn_vk_image_invalidate_host_bindings(rn_vk *vk, rn_vk_image *img) {
     root->hostImported = 0;
     root->hostDigestValid = 0;
     if (root->hostWriteback) {
-        buffer_destroy_async(vk, root->hostWriteback);
+        image_destroy_host_buffer_async(vk, root, root->hostWriteback);
         root->hostWriteback = NULL;
     }
     root->hostWritebackAddress = NULL;

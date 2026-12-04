@@ -3686,6 +3686,79 @@ static void test_dynamic_idle_reclaim(void) {
     pthread_mutex_destroy(&svk.submitLock);
 }
 
+static int ownerOrderEvents[8];
+static unsigned ownerOrderCount;
+static void order_free_mem(VkDevice dev, VkDeviceMemory mem, const VkAllocationCallbacks *a) {
+    if (ownerOrderCount < 8) ownerOrderEvents[ownerOrderCount++] = 1; // FreeMemory first
+    budget_free_mem(dev, mem, a);
+}
+static void order_release_owner(const void *p) {
+    if (ownerOrderCount < 8) ownerOrderEvents[ownerOrderCount++] = 2; // releaseSurfaceOwner strictly after
+    release_surface_test_owner(p);
+}
+
+static void test_host_owner_unmap_after_free(void) {
+    rn_vk svk;
+    init_slab_mock_vk(&svk);
+    svk.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    svk.GetMemoryHostPointerPropertiesEXT = mock_host_ptr_props;
+    svk.bridgeReadOnlyHostImport = mock_read_only_host_import;
+    svk.AllocateMemory = budget_alloc_mem;
+    svk.FreeMemory = order_free_mem;
+    svk.mp.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    svk.cacheBytesLimit = 16u << 20;
+    memset(&hostImportBudgetMock, 0, sizeof(hostImportBudgetMock));
+    hostImportBudgetMock.capBytes = 64u << 20;
+    ownerOrderCount = 0;
+
+    // 1. Deferred detach while a frame is in flight must keep surfaceOwner alive until
+    //    drain_retired runs vkFreeMemory, then release surfaceOwner strictly afterward.
+    rn_vk_image *im1 = cached_surface(0, 16, 96);
+    im1->surfId = 7201;
+    int owner1 = 0;
+    rn_vk_image_bind_surface_owner(im1, &owner1, 4096, retain_surface_test_owner, order_release_owner);
+    assert(rn_vk_image_host_writeback(&svk, im1, (void *)(uintptr_t)0x4000000, 8u << 20));
+    rn_vk_image_destroy(&svk, im1);
+    assert(owner1 == 1 && hostImportBudgetMock.liveBytes == (8u << 20));
+
+    // Simulate an in-flight GPU submission so rn_vk_buffer_destroy defers to retiredHead.
+    svk.retireSubmitted = 1;
+    svk.retireCompleted = 0;
+    assert(rn_vk_reclaim_idle(&svk, im1->cacheParkNs + RN_VK_IDLE_HOST_IMPORT_TTL_NS + 1ULL,
+                              RN_VK_IDLE_IMAGE_TTL_NS, RN_VK_IDLE_HOST_IMPORT_TTL_NS,
+                              RN_VK_IDLE_STAGE_TTL_NS, 0) == 1);
+    // While still in-flight, neither FreeMemory nor releaseSurfaceOwner may have run yet.
+    assert(owner1 == 1 && hostImportBudgetMock.liveBytes == (8u << 20) && ownerOrderCount == 0);
+
+    // Complete the submission and drain retired buffers: FreeMemory (1) MUST precede releaseSurfaceOwner (2).
+    svk.retireCompleted = 1;
+    drain_retired(&svk);
+    assert(owner1 == 0 && hostImportBudgetMock.liveBytes == 0);
+    assert(ownerOrderCount == 2 && ownerOrderEvents[0] == 1 && ownerOrderEvents[1] == 2);
+
+    // 2. Evicting an image while a frame is in flight must also destroy its hostWriteback
+    //    synchronously inside image_destroy_now before releasing surfaceOwner.
+    ownerOrderCount = 0;
+    rn_vk_image *im2 = cached_surface(0, 16, 96);
+    im2->surfId = 7202;
+    int owner2 = 0;
+    rn_vk_image_bind_surface_owner(im2, &owner2, 4096, retain_surface_test_owner, order_release_owner);
+    assert(rn_vk_image_host_writeback(&svk, im2, (void *)(uintptr_t)0x5000000, 8u << 20));
+    svk.retireSubmitted = 2;
+    svk.retireCompleted = 1;
+    image_destroy_now(&svk, im2);
+    assert(owner2 == 0 && hostImportBudgetMock.liveBytes == 0);
+    assert(ownerOrderCount == 2 && ownerOrderEvents[0] == 1 && ownerOrderEvents[1] == 2);
+
+    // Clean up remaining parked im1 before tearing down svk.
+    svk.retireCompleted = 2;
+    image_cache_purge(&svk);
+    pthread_mutex_destroy(&svk.retireLock);
+    pthread_mutex_destroy(&svk.slabLock);
+    pthread_mutex_destroy(&svk.renderPoolLock);
+    pthread_mutex_destroy(&svk.submitLock);
+}
+
 static int test_all_dead_helper(uint32_t sid) { (void)sid; return 0; }
 
 static void test_stage_pool_sub_mb_and_lazy_zero(void) {
@@ -4267,6 +4340,7 @@ int main(void) {
     test_import_mapping_failure_paths();
     test_host_import_budget_and_transient_retry();
     test_dynamic_idle_reclaim();
+    test_host_owner_unmap_after_free();
     test_stage_pool_sub_mb_and_lazy_zero();
     test_sampler_cache();
     test_batched_host_copy();
