@@ -3928,6 +3928,13 @@ void rn_navi33_gfx_clock_gating(struct rn_device *adev, u32 flags, u32 sdmaInsta
     if (adev->gfxhub_variant != RN_GFXHUB_NAVI33_V3_0 || !validFlags(flags)) return;
     if (sdmaInstances > 2u) sdmaInstances = 2u;
     rn_gc_safe_mode(adev, 1);
+    // The RLC runs the clock gating machine. A card whose RLC does not take the safe mode request is left
+    // as it is: gating clocks that nothing ungates would hang the graphics block.
+    res->safe_mode_acked = (RREG32_SOC15(RN_GC, 0, regRLC_SAFE_MODE) & RLC_SAFE_MODE__CMD_MASK) == 0 ? 1u : 0u;
+    if (!res->safe_mode_acked) {
+        rn_gc_safe_mode(adev, 0);
+        return;
+    }
     grbmSelect(adev, 0, 0, 0, 0);
     Registers before;
     before.mgcgOverride = RREG32_SOC15(RN_GC, 0, regRLC_CGTT_MGCG_OVERRIDE);

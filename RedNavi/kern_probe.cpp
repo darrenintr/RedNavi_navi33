@@ -19555,14 +19555,14 @@ bool RedNaviProbe::start(IOService *provider) {
                             static struct rn_navi33_gfx_cg_result cg;   // static: the kernel stack is 16 KB
                             rn_navi33_gfx_clock_gating(&gpu, gfxCgFlags, 2u, &cg);
                             const char *const cn[] = {
-                                "flags", "applied", "verified", "sdma_instances",
+                                "flags", "applied", "verified", "sdma_instances", "safe_mode_acked",
                                 "mgcg_before", "mgcg_after", "cgcg_before", "cgcg_after",
                                 "wptr_poll_before", "wptr_poll_after", "cp_int_before", "cp_int_after",
                                 "ring0_before", "ring0_after", "ring1_before", "ring1_after",
                                 "sdma0_before", "sdma0_after", "sdma1_before", "sdma1_after",
                                 "grbm_status", "rlc_gpm_stat"};
                             const uint32_t cv[] = {
-                                cg.flags, cg.applied, cg.verified, cg.sdma_instances,
+                                cg.flags, cg.applied, cg.verified, cg.sdma_instances, cg.safe_mode_acked,
                                 cg.mgcg_before, cg.mgcg_after, cg.cgcg_before, cg.cgcg_after,
                                 cg.wptr_poll_before, cg.wptr_poll_after, cg.cp_int_before, cg.cp_int_after,
                                 cg.ring0_before, cg.ring0_after, cg.ring1_before, cg.ring1_after,
@@ -19570,8 +19570,9 @@ bool RedNaviProbe::start(IOService *provider) {
                                 cg.grbm_status, cg.rlc_gpm_stat};
                             static_assert(sizeof(cn) / sizeof(cn[0]) == sizeof(cv) / sizeof(cv[0]), "navi33-gfx-cg layout");
                             rnPublish(this, "navi33-gfx-cg", cn, cv, sizeof(cv) / sizeof(cv[0]));
-                            IOLog("RedNavi: graphics clock gating flags 0x%x verified %u: CGCG 0x%x, override 0x%x, "
-                                  "GRBM_STATUS 0x%x\n", cg.flags, cg.verified, cg.cgcg_after, cg.mgcg_after, cg.grbm_status);
+                            IOLog("RedNavi: graphics clock gating flags 0x%x safe mode %u applied %u verified %u: "
+                                  "CGCG 0x%x, override 0x%x, GRBM_STATUS 0x%x\n", cg.flags, cg.safe_mode_acked, cg.applied,
+                                  cg.verified, cg.cgcg_after, cg.mgcg_after, cg.grbm_status);
                         }
                     }
                     // 7a. The display state of this card (checkpoint

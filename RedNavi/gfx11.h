@@ -339,6 +339,7 @@ bool rn_gfx_enable_eop(struct rn_device *adev);
 // Graphics clock gating and the GUI idle interrupts of GC 11.0.2 (navi33_gfx_cg.h); flags are rn_navi33::gfx_cg::kFlag*.
 struct rn_navi33_gfx_cg_result {
     u32 flags, applied, verified, sdma_instances;
+    u32 safe_mode_acked;                    // the RLC took the safe mode request; nothing is programmed otherwise
     u32 mgcg_before, mgcg_after;            // RLC_CGTT_MGCG_OVERRIDE
     u32 cgcg_before, cgcg_after;            // RLC_CGCG_CGLS_CTRL
     u32 wptr_poll_before, wptr_poll_after;  // CP_RB_WPTR_POLL_CNTL
