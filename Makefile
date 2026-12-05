@@ -381,6 +381,16 @@ $(OUT)/rn_display_rate: tools/rn_display_rate.m
 	@mkdir -p $(OUT)
 	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -fobjc-arc -framework Cocoa -framework CoreVideo -framework IOKit tools/rn_display_rate.m -o $@
 
+# Direct Vulkan (RADV) against RedNaviMTL on the same card (tools/rn_efficiency_bench.m).
+$(OUT)/rn_efficiency_bench: tools/rn_efficiency_bench.m tools/rn_efficiency_bench_spv.h
+	@mkdir -p $(OUT)
+	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -Ibuild/toolchain/vulkan-headers/include -Itools -framework Foundation -framework Metal -framework IOKit tools/rn_efficiency_bench.m -o $@
+
+# Live animation pacing probe: a real window in the logged-in session (tools/rn_anim_pacing.m).
+$(OUT)/rn_anim_pacing: tools/rn_anim_pacing.m
+	@mkdir -p $(OUT)
+	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12 -fobjc-arc -framework Cocoa -framework CoreVideo -framework IOKit -framework IOSurface -framework Metal -framework QuartzCore tools/rn_anim_pacing.m -o $@
+
 $(OUT)/rn_dcn_lab: tools/rn_dcn_lab.c
 	@mkdir -p $(OUT)
 	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -IRedNavi -framework IOKit -framework CoreFoundation tools/rn_dcn_lab.c -o $@
@@ -768,6 +778,10 @@ test:
 	./build/navi33_hang_recovery_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_gfxoff_test.cpp -o build/navi33_gfxoff_test
 	./build/navi33_gfxoff_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_gfx_cg_test.cpp -o build/navi33_gfx_cg_test
+	./build/navi33_gfx_cg_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_present_pacing_test.cpp -o build/navi33_present_pacing_test
+	./build/navi33_present_pacing_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_pm_suspend_test.cpp -o build/navi33_pm_suspend_test
 	./build/navi33_pm_suspend_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn_display_features_test.cpp -o build/navi33_dcn_display_features_test

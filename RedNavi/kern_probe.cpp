@@ -115,6 +115,8 @@
 #include "navi33_sdma_queue.h"
 #include "navi33_hang_recovery.h"
 #include "navi33_gfxoff.h"
+#include "navi33_gfx_cg.h"
+#include "navi33_present_pacing.h"
 #include "navi33_pm_suspend.h"
 #include "splash_1920x1080.h"
 #include "linux_info_navi32.h"
@@ -1433,6 +1435,13 @@ private:
     bool dcnVblModesetActive {false};
     bool dcnVblListenerRegistered {false};
     uint32_t dcnVblIrqs {0};
+    // What the display showed, refresh by refresh (navi33_present_pacing.h). The record is fed by the
+    // vertical blank interrupt under navi33IrqLock; the flip generation is bumped where a flip is written
+    // (under modeLock) and the published copy is read without either lock, so all three are atomics.
+    rn_navi33::present_pacing::State presentPacing {};
+    uint32_t navi33FlipGeneration {0};
+    uint64_t presentPacingPub[8] {};
+    void publishNavi33PresentPacing();
     uint32_t dcnVblAcks {0};
     uint32_t dcnVblRearms {0};
     uint32_t dcnVblDeliveries {0};
@@ -3780,7 +3789,8 @@ void RedNaviProbe::publishNavi33SmuGov() {
     IOLockUnlock(smuTableLock);
     static const char *const keys[] = {
         "enabled", "tier", "busy_pct", "target_mhz",
-        "floor_mhz", "ceil_mhz", "transitions", "smu_errors"
+        "floor_mhz", "ceil_mhz", "transitions", "smu_errors",
+        "thermal_hot_block_c", "thermal_step_down_c", "thermal_emergency_c", "thermal_from_pptable"
     };
     const uint32_t values[] = {
         st.enabled ? 1u : 0u,
@@ -3790,7 +3800,11 @@ void RedNaviProbe::publishNavi33SmuGov() {
         st.floorMhz,
         st.ceilMhz,
         st.transitions,
-        st.smuErrors
+        st.smuErrors,
+        st.thermal.hotBlockC,
+        st.thermal.stepDownC,
+        st.thermal.emergencyC,
+        st.thermal.fromPptable ? 1u : 0u
     };
     rnPublish(this, "navi33-smu-gov", keys, values, sizeof(values) / sizeof(values[0]));
 }
@@ -3819,6 +3833,19 @@ void RedNaviProbe::initNavi33SmuGovernor() {
     cfg.hwMaxMhz = navi33SmuDpmClocks[rn_navi33::smu_dpm::kClkGfx].maxMhz;
     cfg.floorMhz = govMinArg;
     cfg.ceilMhz = govMaxArg;
+    // The thermal thresholds follow the hotspot limit and the fan target of the PPTable of this card when
+    // they were read (110 C and 89 C on the RX 7600). rednavi_navi33_gfx_gov_thermal=0 keeps the fixed
+    // 75/85/92 C of the first governor.
+    {
+        uint32_t thermalArg = 1u;
+        PE_parse_boot_argn("rednavi_navi33_gfx_gov_thermal", &thermalArg, sizeof(thermalArg));
+        IOLockLock(smuTableLock);
+        if (thermalArg != 0u && navi33SmuStaticTablesCached && navi33SmuStaticTables.pptableValid) {
+            cfg.thermal = rn_navi33::smu_governor::deriveThermalLimits(
+                navi33SmuStaticTables.tempLimitHotspotC, navi33SmuStaticTables.fanTargetTempHotspotC);
+        }
+        IOLockUnlock(smuTableLock);
+    }
 
     IOWorkLoop *wl = IOWorkLoop::workLoop();
     if (!wl) return;
@@ -3905,7 +3932,7 @@ void RedNaviProbe::tickNavi33SmuGovernor() {
         const uint32_t curMhz = (navi33Gov.tierCount > 0u && navi33Gov.currentTier < navi33Gov.tierCount)
             ? navi33Gov.tiers[navi33Gov.currentTier] : 0u;
         const uint32_t pollStride = (curMhz >= rn_navi33::smu_governor::kHotTierMhz ||
-                                     govLastHotspotC >= rn_navi33::smu_governor::kThermalHotBlockC)
+                                     govLastHotspotC >= navi33Gov.thermal.hotBlockC)
             ? 10u : (navi33Gov.currentTier > 0u ? 20u : 40u);
         if (modeLock && regs && (++govThermalTick >= pollStride)) {
             govThermalTick = 0u;
@@ -5121,6 +5148,12 @@ uint32_t RedNaviProbe::navi33IrqDrainRing(bool delivered, uint32_t *outEopSeq, u
         if (activeVblDelta != 0u) {
             dcnVblIrqs += activeVblDelta;
             if (outVblCount) *outVblCount = activeVblDelta;
+            rn_navi33::present_pacing::onVblanks(presentPacing,
+                __atomic_load_n(&navi33FlipGeneration, __ATOMIC_RELAXED), activeVblDelta);
+            const uint64_t pub[8] = {presentPacing.vblanks, presentPacing.newFrames, presentPacing.repeat1,
+                                     presentPacing.repeat2, presentPacing.repeat3Plus, presentPacing.idleGaps,
+                                     presentPacing.maxRepeat, presentPacing.hold};
+            for (unsigned i = 0; i < 8; i++) __atomic_store_n(&presentPacingPub[i], pub[i], __ATOMIC_RELAXED);
         }
         if (delivered) {
             navi33IrqInterrupts++;
@@ -10235,6 +10268,7 @@ int RedNaviProbe::presentNavi33(uint32_t surface, bool wait, bool check) {
         wr(flipCtl, rd(flipCtl) & ~kNavi33FlipImmediate);
         wr(addrHi, static_cast<uint32_t>(mc >> 32));
         wr(addr, static_cast<uint32_t>(mc));
+        __atomic_add_fetch(&navi33FlipGeneration, 1u, __ATOMIC_RELAXED);   // a new frame for the next vertical blank
     }
     if (surface && asyncFlipEnabled && !wait && !check) {
         if (!navi33Scan.pendingSurface) navi33Scan.pendingSinceNs = rn_now_ns();
@@ -10715,6 +10749,21 @@ void RedNaviProbe::publishNavi33Scan() {
     };
     static_assert(sizeof(n) / sizeof(n[0]) == sizeof(v) / sizeof(v[0]), "scanout property layout");
     rnPublish(this, "navi33-scan-takeover", n, v, sizeof(v) / sizeof(v[0]));
+    publishNavi33PresentPacing();
+}
+
+// The frames the display showed and the ones it repeated, counted per vertical blank interrupt
+// (navi33_present_pacing.h). Published with the scanout statistics, at most every kScanPublishNs.
+void RedNaviProbe::publishNavi33PresentPacing() {
+    static const char *const keys[8] = {"vblanks", "new_frames", "repeat_1", "repeat_2", "repeat_3_plus",
+                                        "idle_gaps", "max_repeat", "hold"};
+    OSDictionary *d = OSDictionary::withCapacity(10);
+    if (!d) return;
+    for (unsigned i = 0; i < 8; i++) rnPublishOne(d, keys[i], __atomic_load_n(&presentPacingPub[i], __ATOMIC_RELAXED));
+    rnPublishOne(d, "flip_generation", __atomic_load_n(&navi33FlipGeneration, __ATOMIC_RELAXED));
+    rnPublishOne(d, "period_ns", __atomic_load_n(&dcnVblPeriodNs, __ATOMIC_ACQUIRE));
+    setProperty("navi33-present-pacing", d);
+    d->release();
 }
 
 // ---------------------------------------------------------------------------
@@ -19493,6 +19542,37 @@ bool RedNaviProbe::start(IOService *provider) {
                         PE_parse_boot_argn("rednavi_navi33_gfx_irq", &gfxIrq, sizeof(gfxIrq));
                         if (gfxQueueOk && navi33IrqOwner && gfxIrq)
                             navi33GfxIrq = rn_gfx_enable_eop(&gpu);
+                        // Graphics clock gating and the GUI idle interrupts, as Linux sets them in late
+                        // init (navi33_gfx_cg.h). Without them the block never reports idle: GRBM_STATUS
+                        // reads GUI_ACTIVE and CP_BUSY with drained rings and a static screen, and the
+                        // card draws 54 W at the socket doing nothing (RX 7600, 2026-12-05).
+                        // Opt-in: rednavi_navi33_gfx_cg=1 (the flag set a Linux capture of this card
+                        // shows in the registers) or 2 (the set soc21.c gives GC 11.0.2).
+                        uint32_t gfxCgArg = 0;
+                        PE_parse_boot_argn("rednavi_navi33_gfx_cg", &gfxCgArg, sizeof(gfxCgArg));
+                        const uint32_t gfxCgFlags = rn_navi33::gfx_cg::flagsForBootArg(gfxCgArg);
+                        if (gfxQueueOk && gfxCgFlags) {
+                            static struct rn_navi33_gfx_cg_result cg;   // static: the kernel stack is 16 KB
+                            rn_navi33_gfx_clock_gating(&gpu, gfxCgFlags, 2u, &cg);
+                            const char *const cn[] = {
+                                "flags", "applied", "verified", "sdma_instances",
+                                "mgcg_before", "mgcg_after", "cgcg_before", "cgcg_after",
+                                "wptr_poll_before", "wptr_poll_after", "cp_int_before", "cp_int_after",
+                                "ring0_before", "ring0_after", "ring1_before", "ring1_after",
+                                "sdma0_before", "sdma0_after", "sdma1_before", "sdma1_after",
+                                "grbm_status", "rlc_gpm_stat"};
+                            const uint32_t cv[] = {
+                                cg.flags, cg.applied, cg.verified, cg.sdma_instances,
+                                cg.mgcg_before, cg.mgcg_after, cg.cgcg_before, cg.cgcg_after,
+                                cg.wptr_poll_before, cg.wptr_poll_after, cg.cp_int_before, cg.cp_int_after,
+                                cg.ring0_before, cg.ring0_after, cg.ring1_before, cg.ring1_after,
+                                cg.sdma0_before, cg.sdma0_after, cg.sdma1_before, cg.sdma1_after,
+                                cg.grbm_status, cg.rlc_gpm_stat};
+                            static_assert(sizeof(cn) / sizeof(cn[0]) == sizeof(cv) / sizeof(cv[0]), "navi33-gfx-cg layout");
+                            rnPublish(this, "navi33-gfx-cg", cn, cv, sizeof(cv) / sizeof(cv[0]));
+                            IOLog("RedNavi: graphics clock gating flags 0x%x verified %u: CGCG 0x%x, override 0x%x, "
+                                  "GRBM_STATUS 0x%x\n", cg.flags, cg.verified, cg.cgcg_after, cg.mgcg_after, cg.grbm_status);
+                        }
                     }
                     // 7a. The display state of this card (checkpoint
                     //     0.0.104), read only: the registers of the pipe

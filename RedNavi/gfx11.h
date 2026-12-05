@@ -336,6 +336,20 @@ struct rn_gfx_ib { u64 va; u32 dwords; };
 // way (amdgpu_sched_run_job), and it matters: the load flags of the CONTEXT_CONTROL are only set when the VMID changed since the last job, so a
 // job of another client between the preamble and the command stream of a job takes the context away from it, and the frame comes out empty.
 bool rn_gfx_enable_eop(struct rn_device *adev);
+// Graphics clock gating and the GUI idle interrupts of GC 11.0.2 (navi33_gfx_cg.h); flags are rn_navi33::gfx_cg::kFlag*.
+struct rn_navi33_gfx_cg_result {
+    u32 flags, applied, verified, sdma_instances;
+    u32 mgcg_before, mgcg_after;            // RLC_CGTT_MGCG_OVERRIDE
+    u32 cgcg_before, cgcg_after;            // RLC_CGCG_CGLS_CTRL
+    u32 wptr_poll_before, wptr_poll_after;  // CP_RB_WPTR_POLL_CNTL
+    u32 cp_int_before, cp_int_after;        // CP_INT_CNTL
+    u32 ring0_before, ring0_after;          // CP_INT_CNTL_RING0
+    u32 ring1_before, ring1_after;          // CP_INT_CNTL_RING1
+    u32 sdma0_before, sdma0_after;          // SDMA0_RLC_CGCG_CTRL
+    u32 sdma1_before, sdma1_after;          // SDMA1_RLC_CGCG_CTRL
+    u32 grbm_status, rlc_gpm_stat;          // 20 ms after the block left safe mode
+};
+void rn_navi33_gfx_clock_gating(struct rn_device *adev, u32 flags, u32 sdma_instances, struct rn_navi33_gfx_cg_result *res);
 int rn_gfx_submit_chain(struct rn_device *adev, const struct rn_gfx_ib *ibs, u32 count, u64 fence_va, u32 fence_value, u32 vmid, bool interrupt = false);
 void rn_gfx_invalidate_vmid_ctx(u32 vmid);
 int rn_compute_queue_reset(struct rn_device *adev, u32 info[4]);   // see gfx11.cpp; info: [0] failed step, [1] HQD_ACTIVE after the dequeue, [2] api status of the failing frame, [3] HQD_ACTIVE after the re-map

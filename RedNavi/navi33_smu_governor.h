@@ -47,11 +47,48 @@ constexpr uint32_t kIdleFastDownTicks = 20u;
 constexpr uint32_t kHotTierMhz = 1900u;
 constexpr uint32_t kHotUpHoldTicks = 4u;
 
-// Hotspot thermal protection thresholds (degrees C; 0 disables thermal feedback).
+// Hotspot thermal protection thresholds (degrees C; 0 disables thermal feedback). These are the
+// fallback values for a card whose PPTable was not read; they sit far below what the card allows.
 constexpr uint32_t kThermalHotBlockC = 75u;
 constexpr uint32_t kThermalStepDownC = 85u;
 constexpr uint32_t kThermalEmergencyC = 92u;
 constexpr uint32_t kThermalHoldTicks = 10u;
+
+// Margins below the hotspot limit of the PPTable when it is known. The firmware runs the fan
+// towards its own target (89 C on the RX 7600) and throttles at the limit (110 C); a host
+// governor that refuses the upper clocks at 75 C keeps the fan at its minimum and the card at
+// half speed under any sustained load (measured 2026-12-05: 2900 MHz for a few seconds, then
+// 1500 MHz at 80 C with the fan at 15 %). The margins leave the last degrees to the firmware.
+constexpr uint32_t kThermalLimitMinC = 80u;
+constexpr uint32_t kThermalLimitMaxC = 125u;
+constexpr uint32_t kThermalEmergencyMarginC = 5u;
+constexpr uint32_t kThermalStepDownMarginC = 10u;
+constexpr uint32_t kThermalHotBlockMarginC = 15u;
+constexpr uint32_t kThermalFanTargetHeadroomC = 3u;
+
+struct ThermalLimits {
+    uint32_t hotBlockC = kThermalHotBlockC;
+    uint32_t stepDownC = kThermalStepDownC;
+    uint32_t emergencyC = kThermalEmergencyC;
+    bool fromPptable = false;
+};
+
+/** Thermal thresholds from the hotspot limit and the fan target of the PPTable (0: unknown). */
+inline ThermalLimits deriveThermalLimits(uint32_t pptableHotspotLimitC, uint32_t fanTargetHotspotC) {
+    ThermalLimits t{};
+    if (pptableHotspotLimitC < kThermalLimitMinC || pptableHotspotLimitC > kThermalLimitMaxC) return t;
+    t.emergencyC = pptableHotspotLimitC - kThermalEmergencyMarginC;
+    t.stepDownC = pptableHotspotLimitC - kThermalStepDownMarginC;
+    t.hotBlockC = pptableHotspotLimitC - kThermalHotBlockMarginC;
+    // The upper clocks must stay reachable while the fan is still working towards its target.
+    if (fanTargetHotspotC != 0u && fanTargetHotspotC < t.stepDownC &&
+        t.hotBlockC < fanTargetHotspotC + kThermalFanTargetHeadroomC) {
+        t.hotBlockC = fanTargetHotspotC + kThermalFanTargetHeadroomC;
+        if (t.hotBlockC >= t.stepDownC) t.hotBlockC = t.stepDownC - 1u;
+    }
+    t.fromPptable = true;
+    return t;
+}
 
 struct Config {
     bool startEnabled = false;
@@ -59,6 +96,7 @@ struct Config {
     uint32_t hwMaxMhz = kDefaultHwMaxMhz;
     uint32_t floorMhz = kDefaultFloorMhz;
     uint32_t ceilMhz = 0u; // 0 = hwMaxMhz
+    ThermalLimits thermal{};
 };
 
 struct Sample {
@@ -99,6 +137,8 @@ struct State {
     uint32_t thermalHoldCount = 0u;
     uint32_t transitions = 0u;
     uint32_t smuErrors = 0u;
+
+    ThermalLimits thermal{};
 };
 
 struct Decision {
@@ -181,7 +221,21 @@ inline void init(State &s, const Config &cfg) {
     s.lastTargetMhz = s.tiers[s.currentTier];
     s.enabled = cfg.startEnabled;
     s.softMinSynced = false;
+    // Thresholds must be ordered; anything else falls back to the conservative defaults.
+    if (cfg.thermal.hotBlockC != 0u && cfg.thermal.hotBlockC < cfg.thermal.stepDownC &&
+        cfg.thermal.stepDownC < cfg.thermal.emergencyC) {
+        s.thermal = cfg.thermal;
+    }
     s.initialized = true;
+}
+
+/** Replace the thermal thresholds of a running governor (PPTable read after init). */
+inline bool setThermalLimits(State &s, const ThermalLimits &limits) {
+    if (limits.hotBlockC == 0u || limits.hotBlockC >= limits.stepDownC || limits.stepDownC >= limits.emergencyC)
+        return false;
+    s.thermal = limits;
+    s.thermalHoldCount = 0u;
+    return true;
 }
 
 /** Update governor enable state and optionally adjust floor/ceiling MHz (0 keeps existing). */
@@ -256,9 +310,9 @@ inline Decision step(State &s, const Sample &sample) {
         (currTier == 0u && s.tiers[currTier] < kInteractiveDesktopMhz && busyPct >= kFloorWakeBusyPct);
 
     uint32_t nextTier = currTier;
-    const bool thermalEmergency = hotspotC >= kThermalEmergencyC;
-    const bool thermalStepDown = hotspotC >= kThermalStepDownC;
-    const bool thermalHotBlocked = hotspotC >= kThermalHotBlockC;
+    const bool thermalEmergency = hotspotC >= s.thermal.emergencyC;
+    const bool thermalStepDown = hotspotC >= s.thermal.stepDownC;
+    const bool thermalHotBlocked = hotspotC >= s.thermal.hotBlockC;
 
     if (thermalEmergency) {
         s.hotUpHoldCount = 0u;
@@ -299,7 +353,7 @@ inline Decision step(State &s, const Sample &sample) {
 
         // Entering or climbing within hot tiers (>= kHotTierMhz) requires genuine
         // sustained heavy load (>= kHotUpBusyPct, or sustained multi-client heavy
-        // compositing bursts for the first hot tier) and thermal headroom (< kThermalHotBlockC).
+        // compositing bursts for the first hot tier) and thermal headroom (below the hot block threshold).
         const bool allowHeavyHotStep =
             hasHotStepTier && heavyBurst && proposedTier == hotStepTier && !thermalHotBlocked;
         if (proposedTier > currTier && s.tiers[proposedTier] >= kHotTierMhz &&

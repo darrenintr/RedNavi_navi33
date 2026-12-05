@@ -18,6 +18,7 @@
 #include "navi33_irq_owner.h"
 #include "navi33_irq_eop.h"
 #include "navi33_sdma_queue.h"
+#include "navi33_gfx_cg.h"
 
 // The retained gc_regs.h values match the already exercised Navi32 v3_0_3
 // address layout. GC11.0.2 uses gfxhub_v3_0 and the gc_11_0_0 offsets below
@@ -3913,6 +3914,70 @@ static u32 gfxEmitClearState(struct rn_device *adev) {
 void rn_gfx_ring_pointers(struct rn_device *adev, u32 *rptr, u32 *wptr) {
     *rptr = gGfxBlk ? mesRd32(adev, gGfxBlk + 0x1000) : 0;
     *wptr = gGfxBlk ? gGfxWptr : 0;
+}
+
+// gfx_v11_0_update_gfx_clock_gating(true) for GC 11.0.2: coarse grain clock gating and light sleep, the gating
+// overrides the flag set releases, and the GUI idle interrupts on the two graphics pipes, which the bring-up
+// switched off (rn_gfx_constants_init) and nothing switched back on. The values come from navi33_gfx_cg.h; a
+// register is written only when its value changes, inside RLC safe mode as Linux does. Call once the queues
+// are mapped and before a client can submit. res->verified says every register read back as written.
+void rn_navi33_gfx_clock_gating(struct rn_device *adev, u32 flags, u32 sdmaInstances, struct rn_navi33_gfx_cg_result *res) {
+    using namespace rn_navi33::gfx_cg;
+    *res = {};
+    res->flags = flags;
+    if (adev->gfxhub_variant != RN_GFXHUB_NAVI33_V3_0 || !validFlags(flags)) return;
+    if (sdmaInstances > 2u) sdmaInstances = 2u;
+    rn_gc_safe_mode(adev, 1);
+    grbmSelect(adev, 0, 0, 0, 0);
+    Registers before;
+    before.mgcgOverride = RREG32_SOC15(RN_GC, 0, regRLC_CGTT_MGCG_OVERRIDE);
+    before.cgcgCtrl = RREG32_SOC15(RN_GC, 0, regRLC_CGCG_CGLS_CTRL);
+    before.wptrPollCntl = RREG32_SOC15(RN_GC, 0, regCP_RB_WPTR_POLL_CNTL);
+    before.cpIntCntl = RREG32_SOC15(RN_GC, 0, regCP_INT_CNTL);
+    before.cpIntCntlRing0 = RREG32_SOC15(RN_GC, 0, regCP_INT_CNTL_RING0);
+    before.cpIntCntlRing1 = RREG32_SOC15(RN_GC, 0, regCP_INT_CNTL_RING1);
+    if (sdmaInstances > 0u) before.sdma0CgcgCtrl = RREG32_SOC15(RN_GC, 0, regSDMA0_RLC_CGCG_CTRL);
+    if (sdmaInstances > 1u) before.sdma1CgcgCtrl = RREG32_SOC15(RN_GC, 0, regSDMA1_RLC_CGCG_CTRL);
+    const Registers want = enable(before, flags, sdmaInstances);
+    // The order of gfx_v11_0_update_coarse_grain_clock_gating: the overrides, the state machine, the poll
+    // count, the idle interrupts of the block and of the SDMA engines, then the pipes.
+    if (want.mgcgOverride != before.mgcgOverride) WREG32_SOC15(RN_GC, 0, regRLC_CGTT_MGCG_OVERRIDE, want.mgcgOverride);
+    if (want.cgcgCtrl != before.cgcgCtrl) WREG32_SOC15(RN_GC, 0, regRLC_CGCG_CGLS_CTRL, want.cgcgCtrl);
+    if (want.wptrPollCntl != before.wptrPollCntl) WREG32_SOC15(RN_GC, 0, regCP_RB_WPTR_POLL_CNTL, want.wptrPollCntl);
+    if (want.cpIntCntl != before.cpIntCntl) WREG32_SOC15(RN_GC, 0, regCP_INT_CNTL, want.cpIntCntl);
+    if (sdmaInstances > 0u && want.sdma0CgcgCtrl != before.sdma0CgcgCtrl) WREG32_SOC15(RN_GC, 0, regSDMA0_RLC_CGCG_CTRL, want.sdma0CgcgCtrl);
+    if (sdmaInstances > 1u && want.sdma1CgcgCtrl != before.sdma1CgcgCtrl) WREG32_SOC15(RN_GC, 0, regSDMA1_RLC_CGCG_CTRL, want.sdma1CgcgCtrl);
+    if (want.cpIntCntlRing0 != before.cpIntCntlRing0) WREG32_SOC15(RN_GC, 0, regCP_INT_CNTL_RING0, want.cpIntCntlRing0);
+    if (want.cpIntCntlRing1 != before.cpIntCntlRing1) WREG32_SOC15(RN_GC, 0, regCP_INT_CNTL_RING1, want.cpIntCntlRing1);
+    Registers after;
+    after.mgcgOverride = RREG32_SOC15(RN_GC, 0, regRLC_CGTT_MGCG_OVERRIDE);
+    after.cgcgCtrl = RREG32_SOC15(RN_GC, 0, regRLC_CGCG_CGLS_CTRL);
+    after.wptrPollCntl = RREG32_SOC15(RN_GC, 0, regCP_RB_WPTR_POLL_CNTL);
+    after.cpIntCntl = RREG32_SOC15(RN_GC, 0, regCP_INT_CNTL);
+    after.cpIntCntlRing0 = RREG32_SOC15(RN_GC, 0, regCP_INT_CNTL_RING0);
+    after.cpIntCntlRing1 = RREG32_SOC15(RN_GC, 0, regCP_INT_CNTL_RING1);
+    if (sdmaInstances > 0u) after.sdma0CgcgCtrl = RREG32_SOC15(RN_GC, 0, regSDMA0_RLC_CGCG_CTRL);
+    if (sdmaInstances > 1u) after.sdma1CgcgCtrl = RREG32_SOC15(RN_GC, 0, regSDMA1_RLC_CGCG_CTRL);
+    rn_gc_safe_mode(adev, 0);
+    res->applied = 1;
+    res->sdma_instances = sdmaInstances;
+    res->mgcg_before = before.mgcgOverride; res->mgcg_after = after.mgcgOverride;
+    res->cgcg_before = before.cgcgCtrl; res->cgcg_after = after.cgcgCtrl;
+    res->wptr_poll_before = before.wptrPollCntl; res->wptr_poll_after = after.wptrPollCntl;
+    res->cp_int_before = before.cpIntCntl; res->cp_int_after = after.cpIntCntl;
+    res->ring0_before = before.cpIntCntlRing0; res->ring0_after = after.cpIntCntlRing0;
+    res->ring1_before = before.cpIntCntlRing1; res->ring1_after = after.cpIntCntlRing1;
+    res->sdma0_before = before.sdma0CgcgCtrl; res->sdma0_after = after.sdma0CgcgCtrl;
+    res->sdma1_before = before.sdma1CgcgCtrl; res->sdma1_after = after.sdma1CgcgCtrl;
+    res->verified = after.mgcgOverride == want.mgcgOverride && after.cgcgCtrl == want.cgcgCtrl &&
+                    after.wptrPollCntl == want.wptrPollCntl && after.cpIntCntl == want.cpIntCntl &&
+                    after.cpIntCntlRing0 == want.cpIntCntlRing0 && after.cpIntCntlRing1 == want.cpIntCntlRing1 &&
+                    after.sdma0CgcgCtrl == want.sdma0CgcgCtrl && after.sdma1CgcgCtrl == want.sdma1CgcgCtrl;
+    // What the block says about itself once it had time to go idle: GUI_ACTIVE and CP_BUSY of GRBM_STATUS and
+    // the clock status of the RLC. Read only; the caller publishes them.
+    msleep(20);
+    res->grbm_status = rn_rreg32(adev, adev->reg_offset[RN_GC_HWIP][0][0] + 0xda4);
+    res->rlc_gpm_stat = rn_rreg32(adev, adev->reg_offset[RN_GC_HWIP][0][1] + 0x4e6b);
 }
 
 bool rn_gfx_enable_eop(struct rn_device *adev) {

@@ -378,6 +378,70 @@ void testHeavyMultiClientBurstToHotStepTier() {
     assert(dStepDown.shouldApply && dStepDown.newTier == 3u && dStepDown.targetMaxMhz == 1500u && dStepDown.targetMinMhz == 1000u);
 }
 
+// The thermal thresholds follow the PPTable of the card when it was read: the upper clocks stay
+// reachable at the temperatures the firmware runs the fan towards, and the fixed thresholds of the
+// first governor remain the fallback.
+static void testPptableThermalLimits() {
+    // RX 7600: hotspot limit 110 C, fan target 89 C.
+    const ThermalLimits rx7600 = deriveThermalLimits(110u, 89u);
+    assert(rx7600.fromPptable);
+    assert(rx7600.emergencyC == 105u && rx7600.stepDownC == 100u && rx7600.hotBlockC == 95u);
+    assert(rx7600.hotBlockC > 89u);
+
+    // A fan target close to the limit moves the hot block above it, below the step-down threshold.
+    const ThermalLimits tight = deriveThermalLimits(100u, 88u);
+    assert(tight.fromPptable && tight.emergencyC == 95u && tight.stepDownC == 90u && tight.hotBlockC == 89u);
+    const ThermalLimits target = deriveThermalLimits(110u, 94u);
+    assert(target.hotBlockC == 97u && target.stepDownC == 100u);
+
+    // Unknown or implausible limits keep the conservative defaults.
+    const uint32_t badLimits[] = {0u, 60u, 79u, 126u, 400u};
+    for (uint32_t bad : badLimits) {
+        const ThermalLimits fallback = deriveThermalLimits(bad, 89u);
+        assert(!fallback.fromPptable);
+        assert(fallback.hotBlockC == kThermalHotBlockC && fallback.stepDownC == kThermalStepDownC &&
+               fallback.emergencyC == kThermalEmergencyC);
+    }
+    assert(deriveThermalLimits(110u, 0u).hotBlockC == 95u);
+
+    // At 80 C the first governor refused the upper clocks; with the limits of the card it climbs.
+    Config cfg{};
+    cfg.startEnabled = true;
+    cfg.hwMinMhz = 255u;
+    cfg.hwMaxMhz = 2900u;
+    State fixed{};
+    init(fixed, cfg);
+    assert(!fixed.thermal.fromPptable && fixed.thermal.hotBlockC == kThermalHotBlockC);
+    for (uint32_t i = 0u; i < 40u; ++i) step(fixed, makeSample(100u, 20u, 20u, 50000u, 80u));
+    assert(fixed.tiers[fixed.currentTier] < kHotTierMhz);
+
+    cfg.thermal = rx7600;
+    State native{};
+    init(native, cfg);
+    assert(native.thermal.fromPptable && native.thermal.hotBlockC == 95u);
+    for (uint32_t i = 0u; i < 40u; ++i) step(native, makeSample(100u, 20u, 20u, 50000u, 80u));
+    assert(native.tiers[native.currentTier] == 2900u);
+    // It holds the top clock at the fan target and gives way only near the limit of the card.
+    for (uint32_t i = 0u; i < 60u; ++i) step(native, makeSample(100u, 20u, 20u, 50000u, 92u));
+    assert(native.tiers[native.currentTier] == 2900u);
+    for (uint32_t i = 0u; i < kThermalHoldTicks; ++i) step(native, makeSample(100u, 20u, 20u, 50000u, 101u));
+    assert(native.tiers[native.currentTier] < 2900u);
+    const uint32_t beforeEmergency = native.currentTier;
+    step(native, makeSample(100u, 20u, 20u, 50000u, 106u));
+    assert(beforeEmergency == 0u || native.currentTier == beforeEmergency - 1u);
+
+    // Unordered thresholds are refused, at init and on a running governor.
+    Config unordered = cfg;
+    unordered.thermal.hotBlockC = 101u;
+    State refused{};
+    init(refused, unordered);
+    assert(refused.thermal.hotBlockC == kThermalHotBlockC && !refused.thermal.fromPptable);
+    ThermalLimits inverted = rx7600;
+    inverted.stepDownC = inverted.emergencyC;
+    assert(!setThermalLimits(native, inverted) && native.thermal.stepDownC == 100u);
+    assert(setThermalLimits(fixed, rx7600) && fixed.thermal.hotBlockC == 95u && fixed.thermal.fromPptable);
+}
+
 } // namespace
 
 int main() {
@@ -389,5 +453,6 @@ int main() {
     testNonIrqFallbackAndLiveConfigure();
     testInteractiveDesktopWakeupAndHold();
     testHeavyMultiClientBurstToHotStepTier();
+    testPptableThermalLimits();
     return 0;
 }
