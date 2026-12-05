@@ -1985,7 +1985,7 @@ static void test_compute_limits(void) {
     assert(rn_vk_render_batch_dispatch_direct(&batch, &c, NULL, NULL, over, grid, tpt1) == 5);
     assert(rn_vk_render_batch_dispatch_direct(&batch, &dyn, NULL, NULL, fits, grid, tpt2) == 5);
     rn_vk_compute textured = {.nbind = 1, .kinds = {RN_VK_STORAGE_IMAGE}};
-    assert(rn_vk_render_batch_dispatch_direct(&batch, &textured, NULL, NULL, fits, grid, tpt1) == 3);
+    assert(rn_vk_render_batch_dispatch_direct(&batch, &textured, NULL, NULL, fits, grid, tpt1) == 6);
     assert(!batch.count);
     assert(rn_vk_dispatch_threads(&vk, &dyn, NULL, grid, tpt2) == 5);    // ceil(UINT32_MAX / 2) groups: more than the device allows, no wrap
     assert(rn_vk_dispatch_threads(&vk, &dyn, NULL, grid, tpt1) == 5);
@@ -4709,6 +4709,210 @@ static void test_async_record_sync_concurrency(void) {
     pthread_mutex_destroy(&concMock.lock);
 }
 
+static struct {
+    unsigned dispatches, updates, binds, pushes;
+    uint32_t lastPush[4], lastGx, lastGy, lastGz;
+    VkDescriptorSet lastSet;
+    VkBuffer lastSrcBuf, lastDstBuf;
+} pitchExportMock;
+static VkResult pitch_create_dp(VkDevice d, const VkDescriptorPoolCreateInfo *ci, const VkAllocationCallbacks *a, VkDescriptorPool *p) {
+    (void)d; (void)ci; (void)a; *p = (VkDescriptorPool)(uintptr_t)0x9001; return VK_SUCCESS;
+}
+static void pitch_destroy_dp(VkDevice d, VkDescriptorPool p, const VkAllocationCallbacks *a) { (void)d; (void)p; (void)a; }
+static VkResult pitch_alloc_ds(VkDevice d, const VkDescriptorSetAllocateInfo *ai, VkDescriptorSet *sets) {
+    (void)d;
+    for (uint32_t i = 0; i < ai->descriptorSetCount; i++) sets[i] = (VkDescriptorSet)(uintptr_t)(0x9100 + i);
+    return VK_SUCCESS;
+}
+static void pitch_update_ds(VkDevice d, uint32_t nw, const VkWriteDescriptorSet *w, uint32_t nc, const VkCopyDescriptorSet *c) {
+    (void)d; (void)nc; (void)c;
+    pitchExportMock.updates += nw;
+    if (nw >= 2 && w[0].pBufferInfo && w[1].pBufferInfo) {
+        pitchExportMock.lastSrcBuf = w[0].pBufferInfo->buffer;
+        pitchExportMock.lastDstBuf = w[1].pBufferInfo->buffer;
+    }
+}
+static void pitch_bind_pipe(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) { (void)cb; (void)bp; (void)p; pitchExportMock.binds++; }
+static void pitch_bind_ds(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout pl, uint32_t fs, uint32_t sc, const VkDescriptorSet *s, uint32_t dc, const uint32_t *doff) {
+    (void)cb; (void)bp; (void)pl; (void)fs; (void)sc; (void)dc; (void)doff;
+    if (sc && s) pitchExportMock.lastSet = s[0];
+}
+static void pitch_push(VkCommandBuffer cb, VkPipelineLayout pl, VkShaderStageFlags sf, uint32_t off, uint32_t sz, const void *v) {
+    (void)cb; (void)pl; (void)sf; (void)off;
+    pitchExportMock.pushes++;
+    if (sz == sizeof(pitchExportMock.lastPush) && v) memcpy(pitchExportMock.lastPush, v, sz);
+}
+static void pitch_dispatch(VkCommandBuffer cb, uint32_t gx, uint32_t gy, uint32_t gz) {
+    (void)cb;
+    pitchExportMock.dispatches++;
+    pitchExportMock.lastGx = gx; pitchExportMock.lastGy = gy; pitchExportMock.lastGz = gz;
+}
+
+static void test_sim_host_bounce_and_pitched_export(void) {
+    unsetenv("RN_PROFILE_PIPELINE");
+    configure_profile();
+    unsetenv("RN_VK_DIRECT_TRANSFER");
+    configure_vk_env();
+    rn_vk svk;
+    init_slab_mock_vk(&svk);
+    svk.CmdCopyBuffer = bounce_copy_buffer;
+    svk.CmdCopyBufferToImage = bounce_buf_to_img;
+    svk.CmdCopyImageToBuffer = bounce_img_to_buf;
+    svk.CreateDescriptorPool = pitch_create_dp;
+    svk.DestroyDescriptorPool = pitch_destroy_dp;
+    svk.AllocateDescriptorSets = pitch_alloc_ds;
+    svk.UpdateDescriptorSets = pitch_update_ds;
+    svk.CmdBindPipeline = pitch_bind_pipe;
+    svk.CmdBindDescriptorSets = pitch_bind_ds;
+    svk.CmdPushConstants = pitch_push;
+    svk.CmdDispatch = pitch_dispatch;
+    svk.maxComputeGroupCount[0] = 65535;
+    svk.maxComputeGroupCount[1] = 65535;
+    svk.maxComputeGroupCount[2] = 65535;
+    slabMock.reqSize = RN_VK_BOUNCE_BYTES;
+    slabMock.reqAlign = 4096;
+
+    // 1. Host-import cache budget scales with VRAM-derived cacheBytesLimit while preserving small/handbuilt limits.
+    svk.cacheBytesLimit = 0;
+    assert(image_cache_host_import_limit(&svk) == RN_VK_IMAGE_CACHE_HOST_IMPORT_BYTES);
+    svk.cacheBytesLimit = 10u << 20;
+    assert(image_cache_host_import_limit(&svk) == (10u << 20));
+    svk.cacheBytesLimit = 341u << 20;
+    assert(image_cache_host_import_limit(&svk) == (341u << 20) / 3u * 2u);
+    svk.cacheBytesLimit = 512u << 20;
+    assert(image_cache_host_import_limit(&svk) == (256u << 20));
+
+    // 2. Host copy bounce: non-VRAM GART source bounces through vk->bounce; shared VRAM source copies direct.
+    rn_vk_image sim = {.w = 1170, .h = 2532, .d = 1, .layers = 1, .levels = 1, .texel = 4, .format = RN_VK_BGRA8,
+        .img = (VkImage)(uintptr_t)0x6100, .initialized = 1, .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+        .samples = VK_SAMPLE_COUNT_1_BIT, .viewType = VK_IMAGE_VIEW_TYPE_2D};
+    const size_t pitch = 4736;
+    const size_t span = (size_t)(sim.h - 1) * pitch + (size_t)sim.w * sim.texel;
+    rn_vk_buffer hostSrc = {.buf = (VkBuffer)(uintptr_t)0x5100, .size = pitch * sim.h, .externalHost = 1, .inVram = 0};
+    rn_vk_buffer vramSrc = {.buf = (VkBuffer)(uintptr_t)0x5200, .size = pitch * sim.h, .externalHost = 1, .inVram = 1};
+    rn_vk_render_batch batch = {.vk = &svk, .cb = (VkCommandBuffer)(uintptr_t)0x777, .slot = 1};
+    rn_vk_host_copy hc = {.image = &sim, .source = &hostSrc, .pitch = pitch, .offset = 0};
+    memset(&bounceMock, 0, sizeof(bounceMock));
+    assert(batch_encode_host_copies(&batch, &hc, 1) == 1);
+    assert(svk.bounce && bounceMock.bufferCopies == 1 && bounceMock.bufToImg == 1);
+    assert(bounceMock.lastSrc == hostSrc.buf && bounceMock.lastDst == svk.bounce && bounceMock.lastSize == span);
+    assert(bounceMock.imgCopySrc == svk.bounce);
+    free(batch.changed);
+
+    rn_vk_render_batch batchVram = {.vk = &svk, .cb = (VkCommandBuffer)(uintptr_t)0x777, .slot = 1};
+    rn_vk_host_copy vc = {.image = &sim, .source = &vramSrc, .pitch = pitch, .offset = 0};
+    memset(&bounceMock, 0, sizeof(bounceMock));
+    assert(batch_encode_host_copies(&batchVram, &vc, 1) == 1);
+    assert(bounceMock.bufferCopies == 0 && bounceMock.bufToImg == 1 && bounceMock.imgCopySrc == vramSrc.buf);
+    free(batchVram.changed);
+
+    // 3. Pitched host export uses bounce + exportPitcher compute shader with per-slot descriptor sets.
+    rn_vk_compute_variant fakeVar = {.pipe = (VkPipeline)(uintptr_t)0x8300};
+    rn_vk_compute fakePitcher = {.dsl = (VkDescriptorSetLayout)(uintptr_t)0x8100,
+        .pl = (VkPipelineLayout)(uintptr_t)0x8200, .variants = &fakeVar, .nvariants = 1, .variantsCap = 1};
+    svk.exportPitcher = &fakePitcher;
+    svk.exportPitchPool = (VkDescriptorPool)(uintptr_t)0x9001;
+    for (unsigned i = 0; i < (RN_VK_FRAME_SLOTS + 1) * RN_VK_EXPORT_PITCH_SETS_PER_SLOT; i++)
+        svk.exportPitchSets[i] = (VkDescriptorSet)(uintptr_t)(0x9100 + i);
+    rn_vk_buffer wbDst = {.buf = (VkBuffer)(uintptr_t)0x5300, .size = pitch * sim.h + 4096, .externalHost = 1, .inVram = 0};
+    rn_batch_readback rb = {.image = &sim};
+    rn_vk_render_batch expBatch = {.vk = &svk, .cb = (VkCommandBuffer)(uintptr_t)0x777, .slot = 2,
+        .count = 1, .readback = &rb, .readbackCount = 1};
+    memset(&bounceMock, 0, sizeof(bounceMock));
+    memset(&pitchExportMock, 0, sizeof(pitchExportMock));
+    assert(batch_export_image(&expBatch, &sim, &wbDst, pitch, 4096, 1) == 1);
+    assert(bounceMock.imgToBuf == 1 && bounceMock.imgCopyDst == svk.bounce);
+    assert(pitchExportMock.dispatches == 1 && pitchExportMock.lastSrcBuf == svk.bounce && pitchExportMock.lastDstBuf == wbDst.buf);
+    assert(pitchExportMock.lastSet == svk.exportPitchSets[2 * RN_VK_EXPORT_PITCH_SETS_PER_SLOT]);
+    assert(pitchExportMock.lastPush[0] == 1170u && pitchExportMock.lastPush[1] == 1184u &&
+           pitchExportMock.lastPush[2] == 2532u && pitchExportMock.lastPush[3] == 1024u);
+    assert(pitchExportMock.lastGx == ((1170u + 3u) / 4u + 63u) / 64u && pitchExportMock.lastGy == 2532u);
+    // Second pitched export in the same async batch consumes a distinct descriptor set.
+    assert(batch_export_image(&expBatch, &sim, &wbDst, pitch, 4096, 1) == 1);
+    assert(expBatch.exportPitchUsed == 2);
+    assert(pitchExportMock.lastSet == svk.exportPitchSets[2 * RN_VK_EXPORT_PITCH_SETS_PER_SLOT + 1]);
+    // Packed export (pitch == rowBytes) still uses transfer copy without compute dispatch.
+    memset(&bounceMock, 0, sizeof(bounceMock));
+    assert(batch_export_image(&expBatch, &sim, &wbDst, (size_t)sim.w * sim.texel, 0, 1) == 1);
+    assert(bounceMock.bufferCopies == 1 && pitchExportMock.dispatches == 2);
+
+    // 4. Unzeroed staging helper preserves sentinel bytes until cleared and clears gpudirty.
+    uint8_t fakeStageMem[64];
+    memset(fakeStageMem, 0x5A, sizeof(fakeStageMem));
+    rn_vk_buffer fakeStage = {.map = fakeStageMem, .size = sizeof(fakeStageMem)};
+    rn_vk_image staged = {.w = 4, .h = 4, .d = 1, .layers = 1, .levels = 1, .texel = 4,
+        .stage = &fakeStage, .stageNeedsZero = 1, .gpudirty = 1, .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+        .samples = VK_SAMPLE_COUNT_1_BIT};
+    assert(rn_vk_image_staging_unzeroed(&staged) == fakeStageMem);
+    assert(fakeStageMem[0] == 0x5A && atomic_load_explicit(&staged.stageNeedsZero, memory_order_acquire) == 1);
+    rn_vk_image_clear_stage_needs_zero(&staged);
+    assert(atomic_load_explicit(&staged.stageNeedsZero, memory_order_acquire) == 0 && staged.gpudirty == 0);
+
+    svk.exportPitcher = NULL;
+    svk.exportPitchPool = VK_NULL_HANDLE;
+    pthread_mutex_destroy(&svk.retireLock);
+    pthread_mutex_destroy(&svk.slabLock);
+    pthread_mutex_destroy(&svk.renderPoolLock);
+    pthread_mutex_destroy(&svk.submitLock);
+}
+
+typedef struct {
+    rn_vk *vk;
+    rn_vk_image *image;
+    const uint8_t *buf;
+    size_t len;
+    _Atomic int *go;
+    _Atomic unsigned *failures;
+} stage_zero_race_ctx;
+
+static void *stage_zero_race_worker(void *arg) {
+    stage_zero_race_ctx *ctx = arg;
+    while (!atomic_load_explicit(ctx->go, memory_order_acquire)) {}
+    if (!rn_vk_image_ensure_staging_ex(ctx->vk, ctx->image, 1)) {
+        atomic_fetch_add(ctx->failures, 1);
+        return NULL;
+    }
+    for (size_t i = 0; i < ctx->len; i++) {
+        if (ctx->buf[i] != 0) {
+            atomic_fetch_add(ctx->failures, 1);
+            break;
+        }
+    }
+    return NULL;
+}
+
+static void test_stage_needs_zero_concurrency(void) {
+    rn_vk svk;
+    init_slab_mock_vk(&svk);
+    const size_t len = 256u * 1024u;
+    uint8_t *mem = malloc(len);
+    assert(mem);
+    rn_vk_buffer stage = {.map = mem, .size = len};
+    rn_vk_image img = {.w = 256, .h = 256, .d = 1, .layers = 1, .levels = 1, .texel = 4,
+        .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .samples = VK_SAMPLE_COUNT_1_BIT};
+    atomic_store_explicit(&img.stage, &stage, memory_order_release);
+
+    for (unsigned round = 0; round < 32; round++) {
+        memset(mem, 0xA5, len);
+        atomic_store_explicit(&img.stageNeedsZero, 1, memory_order_release);
+        _Atomic int go = 0;
+        _Atomic unsigned failures = 0;
+        stage_zero_race_ctx ctx = {&svk, &img, mem, len, &go, &failures};
+        pthread_t threads[8];
+        for (unsigned t = 0; t < 8; t++)
+            assert(pthread_create(&threads[t], NULL, stage_zero_race_worker, &ctx) == 0);
+        atomic_store_explicit(&go, 1, memory_order_release);
+        for (unsigned t = 0; t < 8; t++) pthread_join(threads[t], NULL);
+        assert(atomic_load(&failures) == 0);
+        assert(atomic_load_explicit(&img.stageNeedsZero, memory_order_acquire) == 0);
+    }
+    free(mem);
+    pthread_mutex_destroy(&svk.retireLock);
+    pthread_mutex_destroy(&svk.slabLock);
+    pthread_mutex_destroy(&svk.renderPoolLock);
+    pthread_mutex_destroy(&svk.submitLock);
+}
+
 int main(void) {
     alarm(15); // a missing wakeup must fail the test in CI
     rn_vk vk = {.QueueSubmit = submit, .WaitForFences = wait_fence,
@@ -4770,6 +4974,8 @@ int main(void) {
     test_heap_agreement();
     test_cache_budget();
     test_bounce_transfer();
+    test_sim_host_bounce_and_pitched_export();
+    test_stage_needs_zero_concurrency();
     test_host_writeback();
     test_fragment_color_location_remap();
     if (!rn_profile_start()) test_addressable_host_import();
