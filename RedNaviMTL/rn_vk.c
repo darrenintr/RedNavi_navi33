@@ -650,7 +650,7 @@ struct rn_vk_slab {
     struct rn_vk_slab *next;
     VkDeviceMemory memory;
     void *map;
-    uint64_t size, used;
+    uint64_t size, used, emptySinceNs;
     uint32_t type, refs;
     int mapped;
     rn_heap_region *first;
@@ -871,7 +871,7 @@ static rn_vk_buffer *rn_vk_heap_synth_buffer(rn_vk *vk, unsigned kind, uint64_t 
 static void seterr(char *err, size_t n, const char *what, long v) { if (err && n) snprintf(err, n, "%s (%ld)", what, v); }
 static int stage_pool_purge(rn_vk *vk);
 static int image_cache_purge(rn_vk *vk);
-static int slab_purge_empty(rn_vk *vk);
+static int slab_purge_empty(rn_vk *vk, uint64_t nowNs, uint64_t ttlNs);
 static int buf_cache_purge(rn_vk *vk);
 static int upload_cache_purge(rn_vk *vk);
 #ifdef __APPLE__
@@ -2658,7 +2658,7 @@ void rn_vk_close(rn_vk *vk) {
     vk->uploadArenaPoolCount = 0;
     batch_pool_clear(vk);
     buf_cache_purge(vk);
-    slab_purge_empty(vk);
+    slab_purge_empty(vk, 0, 0);
     drain_retired(vk);
     stage_pool_purge(vk);
     for (unsigned i = 0; i < RN_VK_RENDER_BATCH_LIMIT; i++)
@@ -3227,19 +3227,20 @@ static void slab_free(rn_vk *vk, rn_vk_slab *slab, rn_heap_region *region) {
                 destroy = 1;
                 break;
             }
-        }
+        } else slab->emptySinceNs = rn_profile_now();
     }
     pthread_mutex_unlock(&vk->slabLock);
     if (destroy && !retire_try_defer(vk, NULL, NULL, slab)) slab_destroy_now(vk, slab);
 }
 
-static int slab_purge_empty(rn_vk *vk) {
+// A zero TTL forces a purge for memory pressure, allocation failure or teardown.
+static int slab_purge_empty(rn_vk *vk, uint64_t nowNs, uint64_t ttlNs) {
     if (!vk->slabInit) return 0;
     rn_vk_slab *dead = NULL;
     pthread_mutex_lock(&vk->slabLock);
     for (rn_vk_slab **link = &vk->slabs; *link;) {
         rn_vk_slab *s = *link;
-        if (s->refs) {
+        if (s->refs || (ttlNs && (nowNs < s->emptySinceNs || nowNs - s->emptySinceNs < ttlNs))) {
             link = &s->next;
             continue;
         }
@@ -5118,7 +5119,7 @@ static int image_cache_purge(rn_vk *vk) {
     const int had_stages = stage_pool_purge(vk);
     const int had_bufs = buf_cache_purge(vk);
     const int had_uploads = upload_cache_purge(vk);
-    const int purged_slabs = slab_purge_empty(vk);
+    const int purged_slabs = slab_purge_empty(vk, 0, 0);
     const int drained = reclaim_drain(vk);
     return had_images || had_stages || had_bufs || had_uploads || purged_slabs || drained;
 }
@@ -5252,7 +5253,7 @@ static int rn_vk_reclaim_idle(rn_vk *vk, uint64_t nowNs, uint64_t imageTtlNs,
         if (buf_cache_purge(vk)) reclaimed = 1;
         if (upload_cache_purge(vk)) reclaimed = 1;
     }
-    if (slab_purge_empty(vk)) reclaimed = 1;
+    if (slab_purge_empty(vk, nowNs, purgeAuxCaches ? 0 : imageTtlNs)) reclaimed = 1;
     return reclaimed;
 }
 

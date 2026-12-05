@@ -1008,6 +1008,31 @@ static void test_slab_suballoc(void) {
     slab_free(&svk, im1.slab, &im1.slabRegion);
     assert(image_cache_purge(&svk) == 1 && slabMock.freedMems == 4);
 
+    // A normal sweep between bursts must not force another 64 MiB allocation.
+    const unsigned before = slabMock.mems;
+    rn_vk_slab *slab;
+    rn_heap_region region;
+    for (unsigned i = 0; i < 8; i++) {
+        assert(slab_alloc(&svk, mr0, 0, 1, &slab, &region));
+        slab_free(&svk, slab, &region);
+        rn_vk_reclaim_idle(&svk, rn_profile_now() + RN_VK_IDLE_RECLAIM_PERIOD_NS,
+                           RN_VK_IDLE_IMAGE_TTL_NS, RN_VK_IDLE_HOST_IMPORT_TTL_NS, RN_VK_IDLE_STAGE_TTL_NS, 0);
+    }
+    fprintf(stderr, "image slab allocations for 8 bursts separated by routine sweeps: %u\n", slabMock.mems - before);
+    assert(slabMock.mems == before + 1 && svk.slabs);
+    assert(rn_vk_reclaim_idle(&svk, rn_profile_now() + RN_VK_IDLE_IMAGE_TTL_NS,
+                              RN_VK_IDLE_IMAGE_TTL_NS, RN_VK_IDLE_HOST_IMPORT_TTL_NS, RN_VK_IDLE_STAGE_TTL_NS, 0));
+    assert(!svk.slabs);
+
+    assert(slab_alloc(&svk, mr0, 0, 1, &slab, &region));
+    rn_vk_reclaim_idle(&svk, rn_profile_now(), RN_VK_PRESSURE_WARN_IMAGE_TTL_NS,
+                       RN_VK_PRESSURE_WARN_HOST_TTL_NS, RN_VK_PRESSURE_WARN_STAGE_TTL_NS, 1);
+    assert(svk.slabs == slab && slab->refs == 1);
+    slab_free(&svk, slab, &region);
+    assert(rn_vk_reclaim_idle(&svk, rn_profile_now(), RN_VK_PRESSURE_WARN_IMAGE_TTL_NS,
+                              RN_VK_PRESSURE_WARN_HOST_TTL_NS, RN_VK_PRESSURE_WARN_STAGE_TTL_NS, 1));
+    assert(!svk.slabs && slabMock.freedMems == slabMock.mems);
+
     pthread_mutex_destroy(&svk.retireLock);
     pthread_mutex_destroy(&svk.slabLock);
     pthread_mutex_destroy(&svk.renderPoolLock);
