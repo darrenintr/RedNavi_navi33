@@ -2869,6 +2869,178 @@ static void test_queued_drawable_presents(void) {
     assert(legacy.status == MTLCommandBufferStatusError && !legacy->presents.count);
 }
 
+@interface RNInlineOrderCommand : RedNaviMTLCommandBuffer {
+@public
+    dispatch_semaphore_t enteredRetire;
+    dispatch_semaphore_t allowRetireFinish;
+    BOOL observedAllowInline;
+    BOOL didRunInline;
+    BOOL addDummyTrailingSignal;
+    pthread_t waiterThread;
+}
+@end
+
+@implementation RNInlineOrderCommand
+- (BOOL)commitBodyWithFrame:(RNFrameResources *)frame {
+    assert(frame != nil && self->st == MTLCommandBufferStatusCommitted);
+    if (addDummyTrailingSignal) {
+        if (!frame->trailingSignals) frame->trailingSignals = [NSMutableArray new];
+        [frame->trailingSignals addObject:[NSObject new]];
+    }
+    [self publishScheduled];
+    [frameCondition lock];
+    frame->batchSubmitted = YES;
+    if (frameWaiters || synchronousWaiters) [frameCondition broadcast];
+    [frameCondition unlock];
+    void (^runRetire)(void) = ^{
+        self->didRunInline = pthread_equal(pthread_self(), self->waiterThread) != 0;
+        if (self->enteredRetire) dispatch_semaphore_signal(self->enteredRetire);
+        if (self->allowRetireFinish) dispatch_semaphore_wait(self->allowRetireFinish, DISPATCH_TIME_FOREVER);
+        [self publishCompletion];
+        rn_frame_leave(frame);
+    };
+    [self scheduleDeferredRetirement:runRetire frame:frame];
+    os_unfair_lock_lock(&self->stateLock);
+    self->observedAllowInline = (self->retireThunk != nil);
+    os_unfair_lock_unlock(&self->stateLock);
+    return YES;
+}
+@end
+
+static RNInlineOrderCommand *rn_make_inline_order_cmd(id<MTLCommandQueue> queue, dispatch_queue_t worker,
+                                                      dispatch_queue_t handlers, RedNaviMTLTexture *tex) {
+    RNInlineOrderCommand *cmd = [[RNInlineOrderCommand alloc] initWithQueue:queue device:nil executionQueue:worker handlers:handlers];
+    RNRenderPass *rp = [RNRenderPass new];
+    rp->nt = 1;
+    rp->tex[0] = tex;
+    rp->store[0] = YES;
+    [cmd->records addObject:rp];
+    return cmd;
+}
+
+static void test_inline_retire_ordering_and_handlers(void) {
+    id<MTLCommandQueue> fakeQueue = (id<MTLCommandQueue>)[NSObject new];
+    dispatch_queue_t worker = dispatch_queue_create("test.inline.exec", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_t handlers = dispatch_queue_create("test.inline.handlers", DISPATCH_QUEUE_SERIAL);
+    RedNaviMTLTexture *texs[4];
+    for (int i = 0; i < 4; i++) {
+        texs[i] = [RedNaviMTLTexture new];
+        texs[i]->storageMode_ = MTLStorageModePrivate;
+    }
+
+    // 1. Callbacks, queued presents, and trailing signals must disable allowInlineRetire.
+    {
+        RNInlineOrderCommand *withCompleted = rn_make_inline_order_cmd(fakeQueue, worker, handlers, texs[0]);
+        withCompleted->waiterThread = pthread_self();
+        [withCompleted addCompletedHandler:^(id<MTLCommandBuffer> cb) { assert(cb.status == MTLCommandBufferStatusCompleted); }];
+        [withCompleted commit];
+        [withCompleted waitUntilCompleted];
+        assert(!withCompleted->observedAllowInline && !withCompleted->didRunInline);
+
+        RNInlineOrderCommand *withScheduled = rn_make_inline_order_cmd(fakeQueue, worker, handlers, texs[0]);
+        withScheduled->waiterThread = pthread_self();
+        [withScheduled addScheduledHandler:^(id<MTLCommandBuffer> cb) { (void)cb; }];
+        [withScheduled commit];
+        [withScheduled waitUntilCompleted];
+        assert(!withScheduled->observedAllowInline && !withScheduled->didRunInline);
+
+        RNInlineOrderCommand *withPresent = rn_make_inline_order_cmd(fakeQueue, worker, handlers, texs[0]);
+        withPresent->waiterThread = pthread_self();
+        [withPresent presentDrawable:[RNRecordingDrawable new]];
+        [withPresent commit];
+        [withPresent waitUntilCompleted];
+        assert(!withPresent->observedAllowInline && !withPresent->didRunInline);
+
+        RNInlineOrderCommand *withSignal = rn_make_inline_order_cmd(fakeQueue, worker, handlers, texs[0]);
+        withSignal->waiterThread = pthread_self();
+        withSignal->addDummyTrailingSignal = YES;
+        [withSignal commit];
+        [withSignal waitUntilCompleted];
+        assert(!withSignal->observedAllowInline && !withSignal->didRunInline);
+    }
+
+    // 2. Deterministic cross-frame FIFO race: Frame 1 retires inline on a waiter thread while
+    // Frame 2 (with a completedHandler) enters frameRetirement behind it. Frame 2 must wait
+    // until Frame 1 publishes completion before running its retirement/completedHandler.
+    {
+        dispatch_semaphore_t gate = dispatch_semaphore_create(0);
+        dispatch_async(frameRetirement, ^{
+            dispatch_semaphore_wait(gate, DISPATCH_TIME_FOREVER);
+        });
+
+        RNInlineOrderCommand *cb1 = rn_make_inline_order_cmd(fakeQueue, worker, handlers, texs[0]);
+        cb1->enteredRetire = dispatch_semaphore_create(0);
+        cb1->allowRetireFinish = dispatch_semaphore_create(0);
+        [cb1 commit];
+        [cb1 waitUntilScheduled];
+        assert(cb1->observedAllowInline);
+
+        dispatch_semaphore_t waiterDone = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            cb1->waiterThread = pthread_self();
+            [cb1 waitUntilCompleted];
+            dispatch_semaphore_signal(waiterDone);
+        });
+        assert(!dispatch_semaphore_wait(cb1->enteredRetire, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
+        assert(cb1->didRunInline && cb1.status == MTLCommandBufferStatusScheduled);
+
+        RNInlineOrderCommand *cb2 = rn_make_inline_order_cmd(fakeQueue, worker, handlers, texs[1]);
+        __block atomic_int cb2HandlerRan = 0;
+        dispatch_semaphore_t cb2Done = dispatch_semaphore_create(0);
+        [cb2 addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+            assert(cb1.status == MTLCommandBufferStatusCompleted);
+            assert(cb.status == MTLCommandBufferStatusCompleted);
+            atomic_store(&cb2HandlerRan, 1);
+            dispatch_semaphore_signal(cb2Done);
+        }];
+        [cb2 commit];
+        [cb2 waitUntilScheduled];
+        assert(!cb2->observedAllowInline);
+
+        // Release frameRetirement gate; cb1's stub must block frameRetirement until cb1 completes.
+        dispatch_semaphore_signal(gate);
+        assert(dispatch_semaphore_wait(cb2Done, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_MSEC)) != 0);
+        assert(atomic_load(&cb2HandlerRan) == 0 && cb2.status != MTLCommandBufferStatusCompleted);
+
+        // Allow cb1 inline retirement to complete; both cb1 and cb2 must now complete in FIFO order.
+        dispatch_semaphore_signal(cb1->allowRetireFinish);
+        assert(!dispatch_semaphore_wait(waiterDone, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
+        assert(!dispatch_semaphore_wait(cb2Done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
+        [cb2 waitUntilCompleted];
+        assert(cb1.status == MTLCommandBufferStatusCompleted && cb2.status == MTLCommandBufferStatusCompleted);
+    }
+
+    // 3. Multi-frame concurrent ordering stress: race Frame 0 inline waitUntilCompleted against
+    // concurrent submissions of Frames 1..3 with handlers on the same queue.
+    for (int round = 0; round < 64; round++) {
+        RNInlineOrderCommand *cbs[4];
+        __block atomic_int completionOrder = 0;
+        for (int i = 0; i < 4; i++) {
+            cbs[i] = rn_make_inline_order_cmd(fakeQueue, worker, handlers, texs[i]);
+            if (i > 0) {
+                RNInlineOrderCommand *prev = cbs[i - 1];
+                const int expectedIdx = i - 1;
+                [cbs[i] addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                    assert(prev.status == MTLCommandBufferStatusCompleted);
+                    assert(cb.status == MTLCommandBufferStatusCompleted);
+                    assert(atomic_fetch_add(&completionOrder, 1) == expectedIdx);
+                }];
+            }
+        }
+        RNInlineOrderCommand *cb0 = cbs[0];
+        [cb0 commit];
+        dispatch_semaphore_t w0 = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [cb0 waitUntilCompleted];
+            dispatch_semaphore_signal(w0);
+        });
+        for (int i = 1; i < 4; i++) [cbs[i] commit];
+        assert(!dispatch_semaphore_wait(w0, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
+        for (int i = 1; i < 4; i++) [cbs[i] waitUntilCompleted];
+        assert(atomic_load(&completionOrder) == 3);
+    }
+}
+
 // A colour input (set 3) must carry the InputAttachmentIndex the plug-in binds it as.
 static size_t rn_test_input_spv(uint32_t *w, BOOL withIndex, uint32_t index) {
     size_t n = 0;
@@ -5155,6 +5327,7 @@ int main(int argc, char **argv, char **envp) {
         test_flat_draw_slab_and_retained_resources();
         test_parallel_fences();
         test_queued_drawable_presents();
+        test_inline_retire_ordering_and_handlers();
         puts("Metal callbacks, frame conflicts, event boundaries, 4K IOSurface damage, gate policy, lazy VT bridge, and IOSurface alive probe: PASS");
     }
     return 0;

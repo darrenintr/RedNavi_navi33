@@ -12,6 +12,9 @@ static kern_return_t reply;
 static struct rn_uc_wait_seq_result fence;
 static unsigned submits;
 static unsigned wait_calls;
+static unsigned query_calls;
+static uint32_t mock_last_query_flags;
+static uint64_t mock_query_point;
 static unsigned transfer_calls;
 static kern_return_t extended_info_result = KERN_SUCCESS;
 static unsigned extended_info_calls, legacy_info_calls;
@@ -65,6 +68,18 @@ static kern_return_t mock_call(mach_port_t connection, uint32_t selector, const 
       assert(wait->count >= 1 && wait->count <= RN_UC_SYNC_MAX);
       wait_calls++;
       if (reply == KERN_SUCCESS) *(struct rn_uc_syncobj_wait_result *)output = (struct rn_uc_syncobj_wait_result){0};
+      return reply;
+   }
+   case RN_UC_SYNCOBJ_QUERY: {
+      const struct rn_uc_syncobj_array *in = input;
+      struct rn_uc_syncobj_array *out = output;
+      assert(input_size == sizeof(*in) && output && output_size && *output_size == sizeof(*out));
+      assert(in->count >= 1 && in->count <= RN_UC_SYNC_MAX);
+      query_calls++;
+      mock_last_query_flags = in->flags;
+      memcpy(out, in, sizeof(*out));
+      for (uint32_t i = 0; i < in->count; i++)
+         out->points[i] = mock_query_point;
       return reply;
    }
    case RN_UC_SYNCOBJ_TRANSFER: {
@@ -546,14 +561,21 @@ int main(void)
       uint64_t gseq = 0;
       submits = 0;
       assert(ac_drm_cs_submit_raw2(&dev1, 1, 0, 3, gchunks, &gseq) == 0 && gseq == 0x80000001u);
-      /* Hardware fence already at 0x80000001: wait and query must succeed with 0 kernel wait calls */
+      /* Hardware fence already at 0x80000001: wait and query must succeed with 0 kernel wait/query calls */
       wait_calls = 0;
+      query_calls = 0;
       assert(dev1.sync.wait(&dev1.sync, &h, 1, 0, RN_UC_SYNCOBJ_WAIT_ALL, &f) == 0 && f == 0 && wait_calls == 0);
       uint64_t qpt = 0;
-      assert(dev1.sync.query(&dev1.sync, &h, &qpt, 1, 0) == 0 && qpt == 1ull);
+      assert(dev1.sync.query(&dev1.sync, &h, &qpt, 1, 0) == 0 && qpt == 1ull && query_calls == 0);
+      /* Non-zero query flags (e.g. DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED) must bypass shadow cache */
+      reply = KERN_SUCCESS;
+      mock_query_point = 0x55aaull;
+      mock_last_query_flags = 0;
+      assert(dev1.sync.query(&dev1.sync, &h, &qpt, 1, 1u) == 0 &&
+             qpt == 0x55aaull && query_calls == 1 && mock_last_query_flags == 1u);
       /* Pending fence with zero timeout must return -ETIME with 0 kernel calls */
       fp[2] = 0x80000000u;
-      assert(dev1.sync.query(&dev1.sync, &h, &qpt, 1, 0) == 0 && qpt == 0ull);
+      assert(dev1.sync.query(&dev1.sync, &h, &qpt, 1, 0) == 0 && qpt == 0ull && query_calls == 1);
       assert(dev1.sync.wait(&dev1.sync, &h, 1, 0, RN_UC_SYNCOBJ_WAIT_ALL, &f) == -1 && errno == ETIME && wait_calls == 0);
       /* Reset invalidates shadow, forcing kernel wait */
       assert(dev1.sync.reset(&dev1.sync, &h, 1) == 0);

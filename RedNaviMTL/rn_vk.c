@@ -228,7 +228,8 @@ struct rn_vk {
     atomic_int deviceFailed;
     int asyncRecording;
     uint32_t unzeroedBuffers;
-    pthread_mutex_t submitLock;                     // serializes the queue and its command pool
+    pthread_mutex_t recordLock;                     // serializes command recording and shared recording scratch; lock order: recordLock -> submitLock -> renderPoolLock / retireLock
+    pthread_mutex_t submitLock;                     // serializes the queue, async slot bookkeeping, and lazy surface realization
     // Serial numbers on this queue, protected by submitLock.
     uint64_t submitted, completed;
     // Timestamp pairs for the first staging readback and optional full render batch.
@@ -268,7 +269,7 @@ struct rn_vk {
     size_t stagePoolBytes;
     unsigned reclaimProbeCursor;
     int closing;
-    struct { rn_vk_image *real, *proxy; } storeProxies[RN_VK_MAX_BINDINGS];   // the stand-ins of the dispatch being recorded (under the submit lock)
+    struct { rn_vk_image *real, *proxy; } storeProxies[RN_VK_MAX_BINDINGS];   // the stand-ins of the dispatch being recorded (protected by recordLock)
     unsigned nStoreProxies;
     atomic_ullong recycledImages, recycledStages;   // cached images and host copies handed to a new surface
     pthread_mutex_t slabLock;
@@ -280,8 +281,10 @@ struct rn_vk {
     uint64_t retireCompleted;
     unsigned submitHolders;
     pthread_t submitOwner;
+    unsigned recordHolders;
+    pthread_t recordOwner;
     rn_vk_retired *retiredHead, *retiredTail;
-    // Reusable scratch arrays for rn_vk_render_pass_attachments (protected by submitLock).
+    // Reusable scratch arrays for rn_vk_render_pass_attachments (protected by recordLock).
     VkDescriptorSetLayout *passLayouts;
     VkDescriptorSet *passAllocSets, *passSets;
     int *passSlotAllocIdx;
@@ -497,6 +500,26 @@ void rn_profile_emit(const char *stage, const char *path, uint64_t duration,
 }
 
 static void drain_retired(rn_vk *vk);
+
+static void lock_record(rn_vk *vk) {
+    pthread_mutex_lock(&vk->recordLock);
+    if (vk->retireInit) {
+        pthread_mutex_lock(&vk->retireLock);
+        vk->recordOwner = pthread_self();
+        vk->recordHolders++;
+        pthread_mutex_unlock(&vk->retireLock);
+    }
+}
+
+static void unlock_record(rn_vk *vk) {
+    if (vk->retireInit) {
+        pthread_mutex_lock(&vk->retireLock);
+        if (vk->recordHolders) vk->recordHolders--;
+        pthread_mutex_unlock(&vk->retireLock);
+    }
+    pthread_mutex_unlock(&vk->recordLock);
+    drain_retired(vk);
+}
 
 static void lock_submit(rn_vk *vk) {
     uint64_t start = rn_profile_start();
@@ -1632,12 +1655,18 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
         return 0;
     }
     if (pthread_mutex_init(&vk->renderPoolLock, NULL)) goto probe_or_inst_fail;
+    if (pthread_mutex_init(&vk->recordLock, NULL)) {
+        pthread_mutex_destroy(&vk->renderPoolLock);
+        goto probe_or_inst_fail;
+    }
     if (pthread_mutex_init(&vk->submitLock, NULL)) {
+        pthread_mutex_destroy(&vk->recordLock);
         pthread_mutex_destroy(&vk->renderPoolLock);
         goto probe_or_inst_fail;
     }
     if (pthread_mutex_init(&vk->slabLock, NULL)) {
         pthread_mutex_destroy(&vk->submitLock);
+        pthread_mutex_destroy(&vk->recordLock);
         pthread_mutex_destroy(&vk->renderPoolLock);
         goto probe_or_inst_fail;
     }
@@ -1645,6 +1674,7 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
     if (pthread_mutex_init(&vk->retireLock, NULL)) {
         pthread_mutex_destroy(&vk->slabLock);
         pthread_mutex_destroy(&vk->submitLock);
+        pthread_mutex_destroy(&vk->recordLock);
         pthread_mutex_destroy(&vk->renderPoolLock);
         goto probe_or_inst_fail;
     }
@@ -2093,6 +2123,7 @@ void rn_vk_close(rn_vk *vk) {
     if (vk->slabInit) pthread_mutex_destroy(&vk->slabLock);
     pthread_mutex_destroy(&vk->renderPoolLock);
     pthread_mutex_destroy(&vk->submitLock);
+    pthread_mutex_destroy(&vk->recordLock);
     free(vk);
 }
 
@@ -2425,12 +2456,15 @@ static int retire_try_defer(rn_vk *vk, rn_vk_buffer *buffer, rn_vk_image *image,
     if (!vk || !vk->retireInit) return 0;
     pthread_mutex_lock(&vk->retireLock);
     const int inFlight = vk->retireSubmitted > vk->retireCompleted;
-    const int otherSubmitting = vk->submitHolders > 0 && !pthread_equal(vk->submitOwner, pthread_self());
-    if (!inFlight && !otherSubmitting) {
+    const pthread_t self = pthread_self();
+    const int otherActive =
+        (vk->submitHolders > 0 && !pthread_equal(vk->submitOwner, self)) ||
+        (vk->recordHolders > 0 && !pthread_equal(vk->recordOwner, self));
+    if (!inFlight && !otherActive) {
         pthread_mutex_unlock(&vk->retireLock);
         return 0;
     }
-    const uint64_t afterSerial = inFlight ? vk->retireSubmitted : (vk->retireSubmitted + 1);
+    const uint64_t afterSerial = otherActive ? (vk->retireSubmitted + 1) : vk->retireSubmitted;
     rn_vk_retired *node = calloc(1, sizeof(*node));
     if (node) {
         node->afterSerial = afterSerial;
@@ -2463,8 +2497,13 @@ static void drain_retired(rn_vk *vk) {
     if (!__atomic_load_n(&vk->retiredHead, __ATOMIC_ACQUIRE)) return;
     rn_vk_retired *ready = NULL, *readyTail = NULL;
     pthread_mutex_lock(&vk->retireLock);
-    if (vk->retiredHead && (vk->submitHolders == 0 || pthread_equal(vk->submitOwner, pthread_self()))) {
-        const int canDrainAll = vk->retireSubmitted == vk->retireCompleted && vk->submitHolders == 0;
+    const pthread_t self = pthread_self();
+    const int noOtherHolder =
+        (vk->submitHolders == 0 || pthread_equal(vk->submitOwner, self)) &&
+        (vk->recordHolders == 0 || pthread_equal(vk->recordOwner, self));
+    if (vk->retiredHead && noOtherHolder) {
+        const int canDrainAll = vk->retireSubmitted == vk->retireCompleted &&
+            vk->submitHolders == 0 && vk->recordHolders == 0;
         rn_vk_retired *prev = NULL, *cur = vk->retiredHead;
         while (cur) {
             rn_vk_retired *next = cur->next;
@@ -5821,8 +5860,15 @@ static rn_vk *g_readback_vk;                                    // the device of
 static void image_readback_now(rn_vk *vk, rn_vk_image *r);
 void *rn_vk_image_staging(rn_vk_image *im) {
     rn_vk_image *r = im->base ? im->base : im;
-    // The readback uses the one command pool and queue: under the submit lock, because this is also reached from threads other than the one that commits (replaceRegion, getBytes).
-    if (r->gpudirty && !r->hostmem && g_readback_vk) { lock_submit(g_readback_vk); if (r->gpudirty) image_readback_now(g_readback_vk, r); unlock_submit(g_readback_vk); }
+    // The readback uses the shared recording scratch and queue: acquire recordLock before submitLock
+    // so readbacks from other threads (replaceRegion, getBytes) serialize against async recording.
+    if (r->gpudirty && !r->hostmem && g_readback_vk) {
+        lock_record(g_readback_vk);
+        lock_submit(g_readback_vk);
+        if (r->gpudirty) image_readback_now(g_readback_vk, r);
+        unlock_submit(g_readback_vk);
+        unlock_record(g_readback_vk);
+    }
     return r->hostmem ? r->hostptr : rn_vk_image_subresource(im, 0, 0, NULL);
 }
 
@@ -6246,6 +6292,7 @@ int rn_vk_image_verify(rn_vk *vk, rn_vk_image *im, size_t *ndiff, size_t *first,
     *ndiff = 0; *first = 0; if (host) *host = NULL; if (card) *card = NULL;
     if (!im || im->base || im->hostmem || !im->stage || !im->img) return 1;
     int rc = 1;
+    lock_record(vk);
     lock_submit(vk);
     if (!im->dirty && !im->gpudirty && im->initialized) {
         const size_t bytes = (size_t)im->w * im->h * im->d * im->texel;
@@ -6280,6 +6327,7 @@ int rn_vk_image_verify(rn_vk *vk, rn_vk_image *im, size_t *ndiff, size_t *first,
         if (tmp) rn_vk_buffer_destroy(vk, tmp);
     }
     unlock_submit(vk);
+    unlock_record(vk);
     return rc;
 }
 
@@ -6686,9 +6734,11 @@ static void store_proxies_prepare(rn_vk *vk, const rn_vk_compute *c, const rn_vk
 
 static int dispatch_regions(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, const void *push, const region *regs, unsigned nregs) {
     store_proxies_prepare(vk, c, args);
+    lock_record(vk);
     lock_submit(vk);
     const int rc = dispatch_regions_locked(vk, c, args, push, regs, nregs);
     unlock_submit(vk);
+    unlock_record(vk);
     return rc;
 }
 
@@ -7389,6 +7439,7 @@ static rn_vk_render_batch *render_batch_begin(rn_vk *vk, int asynchronous) {
     rn_vk_render_batch *batch = batch_alloc(vk);
     if (!batch) return NULL;
     batch->vk = vk;
+    lock_record(vk);
     lock_submit(vk);
     if (vk->deviceFailed) goto fail;
     batch->pool = vk->pool;
@@ -7415,7 +7466,8 @@ static rn_vk_render_batch *render_batch_begin(rn_vk *vk, int asynchronous) {
         batch->cbCached = 1;
     }
     // Release submitLock while recording async batches into this slot's exclusive command pool so
-    // retirement threads do not contend on submitLock during command buffer recording.
+    // retirement threads do not contend on submitLock during command buffer recording. recordLock
+    // stays held to serialize device-wide recording scratch and deferred destruction against sync paths.
     if (asynchronous) unlock_submit(vk);
     if (batch->cb) {
         if (vk->ResetCommandBuffer(batch->cb, 0) != VK_SUCCESS) {
@@ -7452,6 +7504,7 @@ fail:
     vk->asyncRecording = 0;
     const int keep = !vk->closing && !vk->deviceFailed;
     unlock_submit(vk);
+    unlock_record(vk);
     batch_free_or_pool(vk, batch, keep);
     return NULL;
 }
@@ -7499,7 +7552,7 @@ static int submit_render_batch(rn_vk_render_batch *batch) {
     return submit_command(vk, path, batch->cb, batch->fence, &batch->serial) == VK_SUCCESS ? 0 : 2;
 }
 
-static int retire_render_batch(rn_vk_render_batch *batch, int executed, int rc) {
+static int retire_render_batch(rn_vk_render_batch *batch, int executed, int rc, int unlockRecord) {
     rn_vk *vk = batch->vk;
     uint64_t retire = rn_profile_start();
     if (!executed) {
@@ -7566,7 +7619,8 @@ static int retire_render_batch(rn_vk_render_batch *batch, int executed, int rc) 
     const char *path = batch->slot ? "render_async" : "render";
     if (batch->slot) vk->frameSlots &= ~(1u << (batch->slot - 1));
     unlock_submit(vk);
-    // Vulkan object teardown and pool recycling run outside submitLock so queue submissions
+    if (unlockRecord) unlock_record(vk);
+    // Vulkan object teardown and pool recycling run outside recordLock and submitLock so queue submissions
     // on the recording thread never stall waiting on ResetFences / ResetDescriptorPool.
     if (fence) fence_release(vk, fence, reuseFence);
     free(batch->computeZeroed);
@@ -7613,23 +7667,25 @@ static int retire_render_batch(rn_vk_render_batch *batch, int executed, int rc) 
 }
 
 int rn_vk_render_batch_finish(rn_vk_render_batch *batch) {
+    rn_vk *vk = batch->vk;
     int rc = submit_render_batch(batch), executed = 0;
     if (!rc && batch->serial)
-        rc = wait_command(batch->vk, "render", batch->fence, batch->serial, &executed);
+        rc = wait_command(vk, "render", batch->fence, batch->serial, &executed);
     if (executed && batch->gpuSample)
-        profile_gpu_time(batch->vk, "render_gpu_sample", "render", 2, 0);
-    batch->vk->asyncRecording = 0;
+        profile_gpu_time(vk, "render_gpu_sample", "render", 2, 0);
+    vk->asyncRecording = 0;
     if (rc == RN_VK_UNCONFIRMED) {
-        unlock_submit(batch->vk);
+        unlock_submit(vk);
+        unlock_record(vk);
         return rc;
     }
-    return retire_render_batch(batch, executed, rc);
+    return retire_render_batch(batch, executed, rc, 1);
 }
 
 void rn_vk_render_batch_abort(rn_vk_render_batch *batch) {
     if (batch->slot) lock_submit(batch->vk);
     batch->vk->asyncRecording = 0;
-    retire_render_batch(batch, 0, 2);
+    retire_render_batch(batch, 0, 2, 1);
 }
 
 int rn_vk_render_batch_submit(rn_vk_render_batch *batch) {
@@ -7637,12 +7693,13 @@ int rn_vk_render_batch_submit(rn_vk_render_batch *batch) {
     if (batch->indirect) {
         if (batch->slot) lock_submit(vk);
         vk->asyncRecording = 0;
-        return retire_render_batch(batch, 0, 2);
+        return retire_render_batch(batch, 0, 2, 1);
     }
     int rc = submit_render_batch(batch);
     vk->asyncRecording = 0;
-    if (rc) return retire_render_batch(batch, 0, rc);
+    if (rc) return retire_render_batch(batch, 0, rc, 1);
     unlock_submit(vk);
+    unlock_record(vk);
     return 0;
 }
 
@@ -7653,14 +7710,14 @@ int rn_vk_render_batch_retire(rn_vk_render_batch *batch) {
         vk->WaitForFences(vk->dev, 1, &batch->fence, VK_TRUE, submit_timeout_ns) : VK_SUCCESS;
     uint64_t elapsed = start ? rn_profile_now() - start : 0;
     lock_submit(vk);
-    if (!batch->serial) return retire_render_batch(batch, 0, 0);
+    if (!batch->serial) return retire_render_batch(batch, 0, 0, 0);
     int executed;
     int rc = resolve_fence_wait(vk, "render_async", batch->fence, batch->serial, waited, start, elapsed, &executed);
     if (rc == RN_VK_UNCONFIRMED) {
         unlock_submit(vk);
         return rc;
     }
-    return retire_render_batch(batch, executed, rc);
+    return retire_render_batch(batch, executed, rc, 0);
 }
 
 static int batch_record_image_state(rn_vk_render_batch *batch, rn_vk_image *image) {
@@ -8901,11 +8958,16 @@ static uint64_t rn_uptime_raw_ns(void) {
 int rn_vk_sample_timestamps(rn_vk *vk, uint64_t *cpu_ns, uint64_t *gpu_ns) {
     if (!vk || vk->deviceFailed || !vk->timestampValidBits || !vk->CreateQueryPool || !vk->GetQueryPoolResults) return 0;
     uint64_t c0 = rn_uptime_raw_ns();
+    lock_record(vk);
     lock_submit(vk);
     if (!vk->sampleQuery) {
         VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
             .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 1};
-        if (vk->CreateQueryPool(vk->dev, &info, NULL, &vk->sampleQuery) != VK_SUCCESS) { unlock_submit(vk); return 0; }
+        if (vk->CreateQueryPool(vk->dev, &info, NULL, &vk->sampleQuery) != VK_SUCCESS) {
+            unlock_submit(vk);
+            unlock_record(vk);
+            return 0;
+        }
     }
     VkCommandBuffer cb = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
@@ -8937,6 +8999,7 @@ int rn_vk_sample_timestamps(rn_vk *vk, uint64_t *cpu_ns, uint64_t *gpu_ns) {
         vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &cb);
     }
     unlock_submit(vk);
+    unlock_record(vk);
     if (!ok) return 0;
     uint64_t c1 = rn_uptime_raw_ns();
     if (cpu_ns) *cpu_ns = c0 + ((c1 - c0) / 2);
@@ -10411,9 +10474,11 @@ done:
 // Latency of the submit and wait path with no work in the command buffer: what one render pass costs the compositor before the card has done anything. Logs min / average / max over n round trips.
 void rn_vk_latency_probe(rn_vk *vk, unsigned n, double *min_us, double *avg_us, double *max_us) {
     *min_us = *avg_us = *max_us = 0;
+    lock_record(vk);
+    lock_submit(vk);
     VkCommandBuffer cb = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE;
     VkCommandBufferAllocateInfo cba = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = vk->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
-    if (vk->AllocateCommandBuffers(vk->dev, &cba, &cb) != VK_SUCCESS) return;
+    if (vk->AllocateCommandBuffers(vk->dev, &cba, &cb) != VK_SUCCESS) { unlock_submit(vk); unlock_record(vk); return; }
     VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     if (vk->CreateFence(vk->dev, &fci, NULL, &fence) != VK_SUCCESS) goto out;
     double sum = 0, mn = 1e9, mx = 0; unsigned ok = 0;
@@ -10433,6 +10498,8 @@ void rn_vk_latency_probe(rn_vk *vk, unsigned n, double *min_us, double *avg_us, 
 out:
     if (fence) vk->DestroyFence(vk->dev, fence, NULL);
     vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &cb);
+    unlock_submit(vk);
+    unlock_record(vk);
 }
 
 // Bulk transfer time of a 1920 x 1080 BGRA image between host memory and the card (a copy command, not shader accesses): upload = host staging to the image, download = the image to
@@ -10442,6 +10509,8 @@ void rn_vk_bandwidth_probe(rn_vk *vk, int format, unsigned n, double *up_ms, dou
     rn_vk_image *im = rn_vk_image_create(vk, format, 1920, 1080);
     if (!im) return;
     double up = 0, down = 0;
+    lock_record(vk);
+    lock_submit(vk);
     for (unsigned i = 0; i < n; i++) {
         VkCommandBuffer cb = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE;
         VkCommandBufferAllocateInfo cba = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = vk->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
@@ -10466,6 +10535,8 @@ void rn_vk_bandwidth_probe(rn_vk *vk, int format, unsigned n, double *up_ms, dou
         image_readback_now(vk, im);
         down += (double)(rn_profile_now() - t1) / 1e6;
     }
+    unlock_submit(vk);
+    unlock_record(vk);
     *up_ms = up / n; *down_ms = down / n;
     rn_vk_image_destroy(vk, im);
 }
@@ -10497,11 +10568,12 @@ int rn_vk_render_batch_copy_image(rn_vk_render_batch *batch, rn_vk_image *src, r
 
 int rn_vk_image_copy(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst) {
     if (!src || !dst || src->w != dst->w || src->h != dst->h || src->fmt != dst->fmt) return 6;
+    lock_record(vk);
     lock_submit(vk);                             // the command pool and the queue are single: also when the caller is not the committing thread
     g_readback_vk = vk;                          // a copy can be the first thing a process does on the card: the destination must be readable afterwards
     VkCommandBuffer cb = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE; int rc = 2;
     VkCommandBufferAllocateInfo cba = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = vk->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
-    if (vk->AllocateCommandBuffers(vk->dev, &cba, &cb) != VK_SUCCESS) { unlock_submit(vk); return 2; }
+    if (vk->AllocateCommandBuffers(vk->dev, &cba, &cb) != VK_SUCCESS) { unlock_submit(vk); unlock_record(vk); return 2; }
     VkCommandBufferBeginInfo cbb = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     if (vk->BeginCommandBuffer(cb, &cbb) != VK_SUCCESS) goto done;
     record_copy(vk, cb, src, dst);
@@ -10515,6 +10587,7 @@ done:
     if (fence) vk->DestroyFence(vk->dev, fence, NULL);
     vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &cb);
     unlock_submit(vk);
+    unlock_record(vk);
     return rc;
 }
 
@@ -10533,10 +10606,11 @@ static void record_copy_region(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *src, 
 // A rectangle of one image into another of the same format on the card (a blit between surfaces): both stay in GENERAL layout. Submitted and waited for; 0 on success.
 int rn_vk_image_copy_region(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst, uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h) {
     if (!src || !dst || src->fmt != dst->fmt || sx + w > src->w || sy + h > src->h || dx + w > dst->w || dy + h > dst->h) return 6;
+    lock_record(vk);
     lock_submit(vk);
     VkCommandBuffer cb = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE; int rc = 2;
     VkCommandBufferAllocateInfo cba = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = vk->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
-    if (vk->AllocateCommandBuffers(vk->dev, &cba, &cb) != VK_SUCCESS) { unlock_submit(vk); return 2; }
+    if (vk->AllocateCommandBuffers(vk->dev, &cba, &cb) != VK_SUCCESS) { unlock_submit(vk); unlock_record(vk); return 2; }
     VkCommandBufferBeginInfo cbb = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     if (vk->BeginCommandBuffer(cb, &cbb) != VK_SUCCESS) goto done;
     record_copy_region(vk, cb, src, dst, sx, sy, dx, dy, w, h);
@@ -10550,5 +10624,6 @@ done:
     if (fence) vk->DestroyFence(vk->dev, fence, NULL);
     vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &cb);
     unlock_submit(vk);
+    unlock_record(vk);
     return rc;
 }

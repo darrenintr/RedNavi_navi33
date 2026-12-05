@@ -9865,25 +9865,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need, NSUInteger needArgs) 
                         rn_frame_leave(frame);
                     }
                 };
-                BOOL allowInlineRetire = atomic_load_explicit(&g_pendingFrameCount, memory_order_relaxed) == 1u;
-#ifdef RN_MTL_OFFSCREEN_TEST
-                if (getenv("RN_MTL_TEST_RETIRE_DELAY_MS")) allowInlineRetire = NO;
-#endif
-                if (allowInlineRetire) {
-                    os_unfair_lock_lock(&self->stateLock);
-                    self->retireThunk = runRetire;
-                    atomic_store_explicit(&self->retireClaimed, 0u, memory_order_release);
-                    os_unfair_lock_unlock(&self->stateLock);
-                    dispatch_async(frameRetirement, ^{
-                        if (atomic_exchange_explicit(&self->retireClaimed, 1u, memory_order_acq_rel) != 0u) return;
-                        os_unfair_lock_lock(&self->stateLock);
-                        self->retireThunk = nil;
-                        os_unfair_lock_unlock(&self->stateLock);
-                        runRetire();
-                    });
-                } else {
-                    dispatch_async(frameRetirement, runRetire);
-                }
+                [self scheduleDeferredRetirement:runRetire frame:frame];
                 return YES;
             }
             frameOverlapDisabled = true;
@@ -9900,6 +9882,52 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need, NSUInteger needArgs) 
         [self fail:@"the IOSurface read lock could not be released"];
     finishHandoff();
     return NO;
+}
+- (void)scheduleDeferredRetirement:(void (^)(void))runRetire frame:(RNFrameResources *)frame {
+    os_unfair_lock_lock(&self->stateLock);
+    const BOOL hasCallbacksOrPresents =
+        self->scheduled.count != 0 || self->completed.count != 0 ||
+        self->presents.count != 0 || self->scheduledHandlersDone != nil ||
+        self->completedHandlersDone != nil || frame->trailingSignals.count != 0;
+    os_unfair_lock_unlock(&self->stateLock);
+    BOOL allowInlineRetire = !hasCallbacksOrPresents &&
+        atomic_load_explicit(&g_pendingFrameCount, memory_order_acquire) == 1u;
+#ifdef RN_MTL_OFFSCREEN_TEST
+    if (getenv("RN_MTL_TEST_RETIRE_DELAY_MS")) allowInlineRetire = NO;
+#endif
+    if (allowInlineRetire) {
+        os_unfair_lock_lock(&self->stateLock);
+        self->retireThunk = runRetire;
+        atomic_store_explicit(&self->retireClaimed, 0u, memory_order_release);
+        os_unfair_lock_unlock(&self->stateLock);
+        dispatch_async(frameRetirement, ^{
+            if (atomic_exchange_explicit(&self->retireClaimed, 1u, memory_order_acq_rel) != 0u) {
+                // Inline retirement was claimed on waitUntilCompleted; hold this
+                // serial frameRetirement slot until completion is published so
+                // subsequent frames on frameRetirement preserve strict FIFO order.
+                if (!(atomic_load_explicit(&self->stateBits, memory_order_acquire) & 4u)) {
+                    dispatch_group_t g = nil;
+                    os_unfair_lock_lock(&self->stateLock);
+                    if (!(atomic_load_explicit(&self->stateBits, memory_order_relaxed) & 4u)) {
+                        if (!self->completion) {
+                            self->completion = dispatch_group_create();
+                            dispatch_group_enter(self->completion);
+                        }
+                        g = self->completion;
+                    }
+                    os_unfair_lock_unlock(&self->stateLock);
+                    if (g) dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
+                }
+                return;
+            }
+            os_unfair_lock_lock(&self->stateLock);
+            self->retireThunk = nil;
+            os_unfair_lock_unlock(&self->stateLock);
+            runRetire();
+        });
+    } else {
+        dispatch_async(frameRetirement, runRetire);
+    }
 }
 - (void)waitUntilCompleted {
     if (!(atomic_load_explicit(&stateBits, memory_order_acquire) & 4u)) {

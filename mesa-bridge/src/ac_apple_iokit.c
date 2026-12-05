@@ -774,9 +774,9 @@ static int sp_timeline_signal(struct util_sync_provider *p, const uint32_t *hand
 
 static int sp_query(struct util_sync_provider *p, uint32_t *handles, uint64_t *points, uint32_t count, uint32_t flags)
 {
-   (void)flags;                                               /* DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED: the kext answers the signaled value only */
+   /* Bypass the binary shadow cache when query flags are set (e.g. DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED). */
    struct ac_drm_device *dev = PROVIDER_DEV(p);
-   if (count > 0 && dev->fence_page && !sync_trace_enabled()) {
+   if (flags == 0 && count > 0 && dev->fence_page && !sync_trace_enabled()) {
       bool all_tracked = true;
       for (uint32_t i = 0; i < count; i++) {
          const uint32_t h = handles[i];
@@ -797,6 +797,7 @@ static int sp_query(struct util_sync_provider *p, uint32_t *handles, uint64_t *p
       uint32_t n = count - done < RN_UC_SYNC_MAX ? count - done : RN_UC_SYNC_MAX;
       memset(&in, 0, sizeof(in));
       in.count = n;
+      in.flags = flags;
       for (uint32_t i = 0; i < n; i++)
          in.handles[i] = handles[done + i];
       int r = call(dev, RN_UC_SYNCOBJ_QUERY, &in, sizeof(in), &out, sizeof(out));
