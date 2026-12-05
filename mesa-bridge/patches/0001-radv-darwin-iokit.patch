@@ -55,7 +55,7 @@ diff --git a/src/amd/common/apple/ac_apple_iokit.c b/src/amd/common/apple/ac_app
 new file mode 100644
 --- /dev/null
 +++ b/src/amd/common/apple/ac_apple_iokit.c
-@@ -0,0 +1,2216 @@
+@@ -0,0 +1,2457 @@
 +// SPDX-License-Identifier: BSD-3-Clause
 +// Copyright (c) 2026 Helemen7 and RedNavi contributors
 +
@@ -160,8 +160,16 @@ new file mode 100644
 +   const volatile uint32_t *fence_page;                       /* optional read-only RN_UC_MEMORY_FENCE_PAGE mapping (dw0 compute, dw2 gfx) */
 +   mach_vm_address_t fence_page_addr;
 +   mach_vm_size_t fence_page_len;
++   _Atomic uint64_t sync_shadow[4096];                        /* lock-free binary syncobj -> seqno shadow cache for zero-syscall fence_page waits */
 +   struct util_sync_provider sync;
 +};
++
++#define RN_SYNC_SHADOW_CAP 4096u
++#define RN_SHADOW_STATE_SHIFT 32u
++#define RN_SHADOW_STATE_MASK (3ull << RN_SHADOW_STATE_SHIFT)
++#define RN_SHADOW_SIGNALED (1ull << RN_SHADOW_STATE_SHIFT)
++#define RN_SHADOW_BOUND_SEQ (2ull << RN_SHADOW_STATE_SHIFT)
++#define RN_SHADOW_EXPORTED (1ull << 34u)
 +
 +/* The display geometry as the last opened device saw it. RADV opens a device to probe the physical device and closes it again before the logical device exists, but the surface
 + * queries of a swapchain come in between. */
@@ -281,18 +289,102 @@ new file mode 100644
 +
 +static pthread_once_t trace_once = PTHREAD_ONCE_INIT;
 +static bool trace_sync;
++static const char *bridge_dump_dir;
++static bool bridge_dump_after;
++static bool bridge_debug;
++static uint64_t bridge_user_spin_ns;
 +static atomic_uint_least64_t trace_submit_id, trace_wait_id;
 +
 +static void configure_trace(void)
 +{
 +   const char *value = getenv("RN_BRIDGE_TRACE_SYNC");
 +   trace_sync = value && strcmp(value, "1") == 0;
++   const char *dump = getenv("RN_BRIDGE_DUMP");
++   bridge_dump_dir = (dump && *dump) ? dump : NULL;
++   bridge_dump_after = getenv("RN_BRIDGE_DUMP_AFTER") != NULL;
++   bridge_debug = getenv("RN_BRIDGE_DEBUG") != NULL;
++   const char *spin = getenv("RN_BRIDGE_USER_SPIN_US");
++   unsigned long spin_us = 150ul;
++   if (spin && *spin) {
++      char *end = NULL;
++      unsigned long v = strtoul(spin, &end, 10);
++      if (end != spin)
++         spin_us = v > 5000ul ? 5000ul : v;
++   }
++   bridge_user_spin_ns = (uint64_t)spin_us * 1000ull;
 +}
 +
 +static bool sync_trace_enabled(void)
 +{
 +   pthread_once(&trace_once, configure_trace);
 +   return trace_sync;
++}
++
++static inline void rn_cpu_pause(void)
++{
++#if defined(__x86_64__) || defined(__i386__)
++   __builtin_ia32_pause();
++#elif defined(__aarch64__)
++   __asm__ volatile("yield" ::: "memory");
++#else
++   __asm__ volatile("" ::: "memory");
++#endif
++}
++
++static inline void sync_shadow_clear(struct ac_drm_device *dev, uint32_t handle)
++{
++   if (dev && handle < RN_SYNC_SHADOW_CAP)
++      atomic_store_explicit(&dev->sync_shadow[handle], 0ull, memory_order_release);
++}
++
++static inline void sync_shadow_invalidate(struct ac_drm_device *dev, uint32_t handle)
++{
++   if (!dev || handle >= RN_SYNC_SHADOW_CAP)
++      return;
++   uint64_t cur = atomic_load_explicit(&dev->sync_shadow[handle], memory_order_relaxed);
++   while (cur & ~RN_SHADOW_EXPORTED) {
++      if (atomic_compare_exchange_weak_explicit(&dev->sync_shadow[handle], &cur,
++                                                cur & RN_SHADOW_EXPORTED,
++                                                memory_order_acq_rel, memory_order_relaxed))
++         break;
++   }
++}
++
++static inline void sync_shadow_mark_exported(struct ac_drm_device *dev, uint32_t handle)
++{
++   if (!dev || handle >= RN_SYNC_SHADOW_CAP)
++      return;
++   atomic_store_explicit(&dev->sync_shadow[handle], RN_SHADOW_EXPORTED, memory_order_release);
++}
++
++static inline void sync_shadow_set_signaled(struct ac_drm_device *dev, uint32_t handle)
++{
++   if (!dev || handle >= RN_SYNC_SHADOW_CAP)
++      return;
++   uint64_t cur = atomic_load_explicit(&dev->sync_shadow[handle], memory_order_relaxed);
++   for (;;) {
++      if (cur & RN_SHADOW_EXPORTED)
++         return;
++      if (atomic_compare_exchange_weak_explicit(&dev->sync_shadow[handle], &cur,
++                                                RN_SHADOW_SIGNALED,
++                                                memory_order_acq_rel, memory_order_relaxed))
++         return;
++   }
++}
++
++static inline void sync_shadow_bind_seq(struct ac_drm_device *dev, uint32_t handle, uint32_t seq)
++{
++   if (!dev || handle >= RN_SYNC_SHADOW_CAP || !seq)
++      return;
++   uint64_t cur = atomic_load_explicit(&dev->sync_shadow[handle], memory_order_relaxed);
++   for (;;) {
++      if (cur & RN_SHADOW_EXPORTED)
++         return;
++      if (atomic_compare_exchange_weak_explicit(&dev->sync_shadow[handle], &cur,
++                                                RN_SHADOW_BOUND_SEQ | (uint64_t)seq,
++                                                memory_order_acq_rel, memory_order_relaxed))
++         return;
++   }
 +}
 +
 +static int call(struct ac_drm_device *dev, uint32_t selector, const void *in, size_t in_size, void *out, size_t out_size)
@@ -521,6 +613,77 @@ new file mode 100644
 +{
 +   if (n == 0 || n > RN_UC_SYNC_MAX)
 +      return -EINVAL;
++   const bool trace = sync_trace_enabled();
++   /* Zero-syscall fast path for local binary syncobjs backed by the read-only hardware fence page. */
++   if (!points && !trace && dev->fence_page && !(flags & RN_UC_SYNCOBJ_WAIT_AVAILABLE)) {
++      const bool wait_all = (flags & RN_UC_SYNCOBJ_WAIT_ALL) != 0;
++      uint32_t seqs[RN_UC_SYNC_MAX];
++      uint8_t states[RN_UC_SYNC_MAX];
++      bool all_tracked = true;
++      unsigned n_done = 0;
++      uint32_t first_done = UINT32_MAX;
++      for (unsigned i = 0; i < n; i++) {
++         const uint32_t h = handles[i];
++         const uint64_t v = h < RN_SYNC_SHADOW_CAP
++            ? atomic_load_explicit(&dev->sync_shadow[h], memory_order_acquire) : 0ull;
++         const uint64_t st = v & RN_SHADOW_STATE_MASK;
++         if ((v & RN_SHADOW_EXPORTED) || st == 0) {
++            all_tracked = false;
++            states[i] = 0;
++            seqs[i] = 0;
++            continue;
++         }
++         states[i] = (uint8_t)(st >> RN_SHADOW_STATE_SHIFT);
++         seqs[i] = (uint32_t)v;
++         if (st == RN_SHADOW_SIGNALED || fence_seq_done(dev, seqs[i])) {
++            n_done++;
++            if (first_done == UINT32_MAX)
++               first_done = i;
++         }
++      }
++      if (wait_all ? (all_tracked && n_done == n) : (n_done > 0)) {
++         if (first_signaled)
++            *first_signaled = first_done;
++         return 0;
++      }
++      if (all_tracked) {
++         if (deadline_ns <= 0)
++            return -ETIME;
++         const uint64_t start = now_ns();
++         if ((int64_t)start >= deadline_ns)
++            return -ETIME;
++         const uint64_t spin_budget = bridge_user_spin_ns;
++         if (spin_budget) {
++            const uint64_t rem = (uint64_t)deadline_ns - start;
++            const uint64_t spin_until = start + (rem < spin_budget ? rem : spin_budget);
++            for (;;) {
++               for (unsigned iter = 0; iter < 32; iter++) {
++                  rn_cpu_pause();
++                  n_done = 0;
++                  first_done = UINT32_MAX;
++                  for (unsigned i = 0; i < n; i++) {
++                     if (states[i] == 1u || fence_seq_done(dev, seqs[i])) {
++                        n_done++;
++                        if (first_done == UINT32_MAX)
++                           first_done = i;
++                     }
++                  }
++                  if (wait_all ? (n_done == n) : (n_done > 0)) {
++                     if (first_signaled)
++                        *first_signaled = first_done;
++                     return 0;
++                  }
++               }
++               const uint64_t cur = now_ns();
++               if (cur >= spin_until) {
++                  if ((int64_t)cur >= deadline_ns)
++                     return -ETIME;
++                  break;
++               }
++            }
++         }
++      }
++   }
 +   struct rn_uc_syncobj_wait in;
 +   struct rn_uc_syncobj_wait_result out;
 +   for (;;) {
@@ -536,7 +699,6 @@ new file mode 100644
 +         in.handles[i] = handles[i];
 +         in.points[i] = points ? points[i] : 0;
 +      }
-+      const bool trace = sync_trace_enabled();
 +      const uint64_t ticket = trace ? atomic_fetch_add_explicit(&trace_wait_id, 1, memory_order_relaxed) + 1 : 0;
 +      if (trace) {
 +         for (unsigned i = 0; i < n; i++)
@@ -562,18 +724,25 @@ new file mode 100644
 +
 +static int sp_create(struct util_sync_provider *p, uint32_t flags, uint32_t *handle)
 +{
++   struct ac_drm_device *dev = PROVIDER_DEV(p);
 +   struct rn_uc_syncobj_create in = {flags & RN_UC_SYNCOBJ_CREATE_SIGNALED, 0};
 +   struct rn_uc_syncobj_create_result out;
-+   int r = call(PROVIDER_DEV(p), RN_UC_SYNCOBJ_CREATE, &in, sizeof(in), &out, sizeof(out));
-+   if (r == 0)
++   int r = call(dev, RN_UC_SYNCOBJ_CREATE, &in, sizeof(in), &out, sizeof(out));
++   if (r == 0) {
 +      *handle = out.handle;
++      sync_shadow_clear(dev, out.handle);
++      if (flags & RN_UC_SYNCOBJ_CREATE_SIGNALED)
++         sync_shadow_set_signaled(dev, out.handle);
++   }
 +   return r;
 +}
 +
 +static int sp_destroy(struct util_sync_provider *p, uint32_t handle)
 +{
++   struct ac_drm_device *dev = PROVIDER_DEV(p);
++   sync_shadow_clear(dev, handle);
 +   struct rn_uc_syncobj_destroy in = {handle, 0};
-+   return call(PROVIDER_DEV(p), RN_UC_SYNCOBJ_DESTROY, &in, sizeof(in), NULL, 0);
++   return call(dev, RN_UC_SYNCOBJ_DESTROY, &in, sizeof(in), NULL, 0);
 +}
 +
 +static int sync_provider_result(int result);
@@ -584,6 +753,7 @@ new file mode 100644
 +      return -EINVAL;
 +   if (!(dev->caps & RN_CAP_SHARE))
 +      return -ENOSYS;
++   sync_shadow_mark_exported(dev, handle);
 +   struct rn_uc_syncobj_destroy in = {handle, 0};
 +   struct rn_uc_share_token tok;
 +   int r = call(dev, RN_UC_SYNCOBJ_EXPORT, &in, sizeof(in), &tok, sizeof(tok));
@@ -655,17 +825,51 @@ new file mode 100644
 +   return 0;
 +}
 +
-+static int sp_reset(struct util_sync_provider *p, const uint32_t *handles, uint32_t count) { return sp_array(PROVIDER_DEV(p), RN_UC_SYNCOBJ_RESET, handles, NULL, count); }
-+static int sp_signal(struct util_sync_provider *p, const uint32_t *handles, uint32_t count) { return sp_array(PROVIDER_DEV(p), RN_UC_SYNCOBJ_SIGNAL, handles, NULL, count); }
++static int sp_reset(struct util_sync_provider *p, const uint32_t *handles, uint32_t count)
++{
++   struct ac_drm_device *dev = PROVIDER_DEV(p);
++   for (uint32_t i = 0; i < count; i++)
++      sync_shadow_invalidate(dev, handles[i]);
++   return sp_array(dev, RN_UC_SYNCOBJ_RESET, handles, NULL, count);
++}
++static int sp_signal(struct util_sync_provider *p, const uint32_t *handles, uint32_t count)
++{
++   struct ac_drm_device *dev = PROVIDER_DEV(p);
++   int r = sp_array(dev, RN_UC_SYNCOBJ_SIGNAL, handles, NULL, count);
++   if (r == 0) {
++      for (uint32_t i = 0; i < count; i++)
++         sync_shadow_set_signaled(dev, handles[i]);
++   }
++   return r;
++}
 +static int sp_timeline_signal(struct util_sync_provider *p, const uint32_t *handles, uint64_t *points, uint32_t count)
 +{
-+   return sp_array(PROVIDER_DEV(p), RN_UC_SYNCOBJ_SIGNAL, handles, points, count);
++   struct ac_drm_device *dev = PROVIDER_DEV(p);
++   for (uint32_t i = 0; i < count; i++)
++      sync_shadow_invalidate(dev, handles[i]);
++   return sp_array(dev, RN_UC_SYNCOBJ_SIGNAL, handles, points, count);
 +}
 +
 +static int sp_query(struct util_sync_provider *p, uint32_t *handles, uint64_t *points, uint32_t count, uint32_t flags)
 +{
 +   (void)flags;                                               /* DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED: the kext answers the signaled value only */
 +   struct ac_drm_device *dev = PROVIDER_DEV(p);
++   if (count > 0 && dev->fence_page && !sync_trace_enabled()) {
++      bool all_tracked = true;
++      for (uint32_t i = 0; i < count; i++) {
++         const uint32_t h = handles[i];
++         const uint64_t v = h < RN_SYNC_SHADOW_CAP
++            ? atomic_load_explicit(&dev->sync_shadow[h], memory_order_acquire) : 0ull;
++         const uint64_t st = v & RN_SHADOW_STATE_MASK;
++         if ((v & RN_SHADOW_EXPORTED) || st == 0) {
++            all_tracked = false;
++            break;
++         }
++         points[i] = (st == RN_SHADOW_SIGNALED || fence_seq_done(dev, (uint32_t)v)) ? 1ull : 0ull;
++      }
++      if (all_tracked)
++         return 0;
++   }
 +   for (uint32_t done = 0; done < count; done += RN_UC_SYNC_MAX) {
 +      struct rn_uc_syncobj_array in, out;
 +      uint32_t n = count - done < RN_UC_SYNC_MAX ? count - done : RN_UC_SYNC_MAX;
@@ -684,8 +888,10 @@ new file mode 100644
 +
 +static int sp_transfer(struct util_sync_provider *p, uint32_t dst, uint64_t dst_point, uint32_t src, uint64_t src_point, uint32_t flags)
 +{
++   struct ac_drm_device *dev = PROVIDER_DEV(p);
++   sync_shadow_invalidate(dev, dst);
 +   struct rn_uc_syncobj_transfer in = {src, dst, src_point, dst_point, flags, 0};
-+   return call(PROVIDER_DEV(p), RN_UC_SYNCOBJ_TRANSFER, &in, sizeof(in), NULL, 0);
++   return call(dev, RN_UC_SYNCOBJ_TRANSFER, &in, sizeof(in), NULL, 0);
 +}
 +
 +static void dev_release(struct ac_drm_device *dev);
@@ -1850,12 +2056,15 @@ new file mode 100644
 +   }
 +   int r = ac_drm_bo_va_op_raw(dev, bo_handle, offset, size, addr, flags, ops);
 +   if (r == 0 && vm_timeline_syncobj_out) {
++      sync_shadow_invalidate(dev, vm_timeline_syncobj_out);
 +      struct rn_uc_syncobj_array a;
 +      memset(&a, 0, sizeof(a));
 +      a.count = 1;
 +      a.handles[0] = vm_timeline_syncobj_out;
 +      a.points[0] = vm_timeline_point;
 +      r = call(dev, RN_UC_SYNCOBJ_SIGNAL, &a, sizeof(a), NULL, 0);
++      if (r == 0 && vm_timeline_point == 0)
++         sync_shadow_set_signaled(dev, vm_timeline_syncobj_out);
 +   }
 +   return r;
 +}
@@ -1905,8 +2114,22 @@ new file mode 100644
 +   else
 +      deadline = now_ns() + timeout_ns;
 +   if (dev->fence_page && dev->notify_port != MACH_PORT_NULL) {
++      pthread_once(&trace_once, configure_trace);
 +      const uint64_t start = now_ns();
 +      const uint64_t user_wait_cap = 2000000000ull; /* fall through to RN_UC_WAIT_SEQ for kernel validation & hang watchdog */
++      if (bridge_user_spin_ns && !fence_seq_done(dev, (uint32_t)fence_seq_no) && start < deadline) {
++         const uint64_t rem = deadline - start;
++         const uint64_t spin_until = start + (rem < bridge_user_spin_ns ? rem : bridge_user_spin_ns);
++         while (!fence_seq_done(dev, (uint32_t)fence_seq_no)) {
++            for (unsigned iter = 0; iter < 32; iter++) {
++               rn_cpu_pause();
++               if (fence_seq_done(dev, (uint32_t)fence_seq_no))
++                  break;
++            }
++            if (fence_seq_done(dev, (uint32_t)fence_seq_no) || now_ns() >= spin_until)
++               break;
++         }
++      }
 +      while (!fence_seq_done(dev, (uint32_t)fence_seq_no)) {
 +         uint64_t now = now_ns();
 +         if (now >= deadline || now - start >= user_wait_cap)
@@ -1995,8 +2218,10 @@ new file mode 100644
 +   struct rn_uc_syncobj_create_result out;
 +   memset(&out, 0, sizeof(out));
 +   r = call(dev, RN_UC_SYNCOBJ_IMPORT, &tok, sizeof(tok), &out, sizeof(out));
-+   if (r == 0)
++   if (r == 0) {
 +      *handle = out.handle;
++      sync_shadow_mark_exported(dev, out.handle);
++   }
 +   return r;
 +}
 +
@@ -2008,6 +2233,7 @@ new file mode 100644
 +      return -ENOSYS;
 +   if (flags != 0)
 +      return -EINVAL;
++   sync_shadow_mark_exported(dev, syncobj);
 +   struct rn_uc_syncobj_fence_export in = {syncobj, 0, point};
 +   struct rn_uc_fence_ref ref;
 +   memset(&ref, 0, sizeof(ref));
@@ -2032,6 +2258,7 @@ new file mode 100644
 +      return -EINVAL;
 +   if (!(dev->caps & RN_CAP_SHARE))
 +      return -ENOSYS;
++   sync_shadow_mark_exported(dev, syncobj);
 +   struct rn_uc_fence_ref ref;
 +   memset(&ref, 0, sizeof(ref));
 +   if (sync_file_fd == -1) {
@@ -2135,17 +2362,20 @@ new file mode 100644
 +   const unsigned n_out_all = n_out;
 +   if (n_out > RN_UC_SUBMIT_SYNC_MAX)
 +      n_out = RN_UC_SUBMIT_SYNC_MAX;
-+#define RN_BRIDGE_EXTRA_OUT() do { \
++#define RN_BRIDGE_EXTRA_OUT(seq_) do { \
 +      for (unsigned e_ = n_out; e_ < n_out_all; e_++) { \
++         sync_shadow_invalidate(dev, out[e_].handle); \
 +         struct rn_uc_syncobj_transfer t_ = {out[0].handle, out[e_].handle, out[0].point, out[e_].point, 0, 0}; \
 +         int tr_ = call(dev, RN_UC_SYNCOBJ_TRANSFER, &t_, sizeof(t_), NULL, 0); \
 +         if (tr_) return tr_; \
++         if (out[0].point == 0 && out[e_].point == 0) sync_shadow_bind_seq(dev, out[e_].handle, (seq_)); \
 +      } \
 +   } while (0)
 +
++   const bool trace = sync_trace_enabled();
 +   uint32_t last_seq = 0;
-+   if (getenv("RN_BRIDGE_DUMP")) {
-+      dump_maps(dev, getenv("RN_BRIDGE_DUMP"), "");
++   if (bridge_dump_dir) {
++      dump_maps(dev, bridge_dump_dir, "");
 +      for (unsigned i = 0; i < n_ibs; i++)
 +         fprintf(stderr, "rn-bridge: dumped, ib %u at 0x%llx, %u bytes\n", i, (unsigned long long)ibs[i]->va_start, ibs[i]->ib_bytes);
 +   }
@@ -2157,7 +2387,6 @@ new file mode 100644
 +         return -EINVAL;
 +   }
 +
-+   const bool trace = sync_trace_enabled();
 +   const uint64_t batch = trace ? atomic_fetch_add_explicit(&trace_submit_id, 1, memory_order_relaxed) + 1 : 0;
 +
 +   /* The IBs of one job are one job (see RedNavi/rn_uapi.h): the preamble and the command stream go into the ring as one frame, so that no job
@@ -2188,8 +2417,10 @@ new file mode 100644
 +      memcpy(sub.in, in, n_in * sizeof(in[0]));
 +      sub.out_count = n_out;
 +      memcpy(sub.out, out, n_out * sizeof(out[0]));
++      for (unsigned j = 0; j < n_out; j++)
++         sync_shadow_invalidate(dev, out[j].handle);
 +      struct rn_uc_submit_result res;
-+      if (getenv("RN_BRIDGE_DEBUG"))
++      if (bridge_debug)
 +         fprintf(stderr, "rn-bridge: submit a chain of %u IBs, %u waits, %u signals\n", n_ibs, sub.in_count, sub.out_count);
 +      if (trace) {
 +         for (unsigned i = 0; i < n_ibs; i++)
@@ -2210,7 +2441,10 @@ new file mode 100644
 +                    getpid(), dev->info.vmid, now_ns(), batch, i, r ? 0 : res.seq, r);
 +      if (r)
 +         return r;
-+      RN_BRIDGE_EXTRA_OUT();
++      for (unsigned j = 0; j < n_out; j++)
++         if (out[j].point == 0)
++            sync_shadow_bind_seq(dev, out[j].handle, res.seq);
++      RN_BRIDGE_EXTRA_OUT(res.seq);
 +      *seq_no = res.seq;
 +      return 0;
 +   }
@@ -2235,9 +2469,11 @@ new file mode 100644
 +            return -EINVAL;
 +         sub.out_count = n_out;
 +         memcpy(sub.out, out, n_out * sizeof(out[0]));
++         for (unsigned j = 0; j < n_out; j++)
++            sync_shadow_invalidate(dev, out[j].handle);
 +      }
 +      struct rn_uc_submit_result res;
-+      if (getenv("RN_BRIDGE_DEBUG"))
++      if (bridge_debug)
 +         fprintf(stderr, "rn-bridge: submit ib_va 0x%llx, %u dwords, %u waits, %u signals (ib %u of %u)\n", (unsigned long long)sub.ib_va, sub.ib_dwords, sub.in_count, sub.out_count, i + 1, n_ibs);
 +      if (trace) {
 +         const char *ring_name = sub.flags == RN_SUBMIT_GFX ? "gfx"
@@ -2259,15 +2495,20 @@ new file mode 100644
 +      if (r)
 +         return r;
 +      last_seq = res.seq;
++      if (i == n_ibs - 1) {
++         for (unsigned j = 0; j < n_out; j++)
++            if (out[j].point == 0)
++               sync_shadow_bind_seq(dev, out[j].handle, last_seq);
++      }
 +   }
-+   if (getenv("RN_BRIDGE_DUMP") && getenv("RN_BRIDGE_DUMP_AFTER")) {
++   if (bridge_dump_dir && bridge_dump_after) {
 +      /* What the GPU wrote while the command stream ran: the ring of the attributes above all. The fence of the queue cannot be waited for (the kext has no interrupt for it),
 +       * so the wait is a pause. */
 +      struct timespec wait = {0, 300000000};
 +      nanosleep(&wait, NULL);
-+      dump_maps(dev, getenv("RN_BRIDGE_DUMP"), "_after");
++      dump_maps(dev, bridge_dump_dir, "_after");
 +   }
-+   RN_BRIDGE_EXTRA_OUT();
++   RN_BRIDGE_EXTRA_OUT(last_seq);
 +#undef RN_BRIDGE_EXTRA_OUT
 +   *seq_no = last_seq;
 +   return 0;

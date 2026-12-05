@@ -5138,7 +5138,8 @@ void RedNaviProbe::publishNavi33Irq() {
         navi33IrqInterrupts, navi33IrqEop,
         navi33IrqRingEntries,
         navi33IrqLastClient, navi33IrqLastSrc, navi33IrqLastRingId, navi33IrqLastData0,
-        navi33WaitByIrq, navi33WaitTotal,
+        __atomic_load_n(&navi33WaitByIrq, __ATOMIC_RELAXED),
+        __atomic_load_n(&navi33WaitTotal, __ATOMIC_RELAXED),
         navi33IrqState.ih_rb_cntl, navi33IrqState.me_int_cntl,
         navi33IrqState.entries, navi33IrqState.other_entries, navi33IrqState.overflow,
         navi33IrqState.ih_wptr, navi33IrqState.ih_rptr,
@@ -5168,7 +5169,7 @@ void RedNaviProbe::publishNavi33Irq() {
         navi33IrqState.eop_hw_base_lo, navi33IrqState.eop_hw_base_hi,
         navi33IrqState.eop_hw_control,
         navi33IrqState.fault_addr_lo, navi33IrqState.fault_addr_hi, navi33IrqState.fault_status,
-        navi33IrqLastEntryMs, navi33WaitDoneMs
+        navi33IrqLastEntryMs, __atomic_load_n(&navi33WaitDoneMs, __ATOMIC_RELAXED)
     };
     if (navi33IrqLock) IOLockUnlock(navi33IrqLock);
     rnPublish(this, "navi33-irq", n, v, sizeof(v) / sizeof(v[0]));
@@ -6082,14 +6083,15 @@ class IOAccelRedNaviClient : public IOUserClient {
     void recordCompletionWait(bool byEop) {
         if (!gpuOwner->navi33IrqOwner || !gpuOwner->navi33IrqLock) return;
         const uint32_t now = static_cast<uint32_t>(rn_now_ns() / 1000000ull);
+        __atomic_store_n(&gpuOwner->navi33WaitDoneMs, now, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&gpuOwner->navi33WaitTotal, 1u, __ATOMIC_RELAXED);
+        const bool firstEop = byEop && (__atomic_fetch_add(&gpuOwner->navi33WaitByIrq, 1u, __ATOMIC_RELAXED) == 0u);
+        const uint32_t lastPub = __atomic_load_n(&gpuOwner->irqPublishedMs, __ATOMIC_RELAXED);
+        if (!firstEop && static_cast<uint32_t>(now - lastPub) < 1000u) return;
         IOLockLock(gpuOwner->navi33IrqLock);
-        gpuOwner->navi33WaitDoneMs = now;
-        gpuOwner->navi33WaitTotal++;
-        const bool firstEop = byEop && !gpuOwner->navi33WaitByIrq;
-        if (byEop) gpuOwner->navi33WaitByIrq++;
         if (firstEop) rn_navi33_irq_eop_state(&gpuOwner->gpu, &gpuOwner->navi33IrqState);
-        const bool publish = firstEop || now - gpuOwner->irqPublishedMs >= 1000;
-        if (publish) gpuOwner->irqPublishedMs = now;
+        const bool publish = firstEop || static_cast<uint32_t>(now - gpuOwner->irqPublishedMs) >= 1000u;
+        if (publish) __atomic_store_n(&gpuOwner->irqPublishedMs, now, __ATOMIC_RELAXED);
         IOLockUnlock(gpuOwner->navi33IrqLock);
         if (publish) gpuOwner->publishNavi33Irq();
     }
@@ -6661,8 +6663,8 @@ public:
                 o->last_src = gpuOwner->navi33IrqLastSrc;
                 o->last_ring_id = gpuOwner->navi33IrqLastRingId;
                 o->last_data0 = gpuOwner->navi33IrqLastData0;
-                o->waits_by_irq = gpuOwner->navi33WaitByIrq;
-                o->waits_total = gpuOwner->navi33WaitTotal;
+                o->waits_by_irq = __atomic_load_n(&gpuOwner->navi33WaitByIrq, __ATOMIC_RELAXED);
+                o->waits_total = __atomic_load_n(&gpuOwner->navi33WaitTotal, __ATOMIC_RELAXED);
                 o->ih_rb_cntl = gpuOwner->navi33IrqState.ih_rb_cntl;
                 o->me_int_cntl = gpuOwner->navi33IrqState.me_int_cntl;
                 rc = kIOReturnSuccess;
@@ -6928,20 +6930,21 @@ public:
                 if (waitAborted) { rc = kIOReturnAborted; break; }
                 rn_uc_wait_seq_result *o = static_cast<rn_uc_wait_seq_result *>(args->structureOutput);
                 memset(o, 0, sizeof(*o));
-                IOLockLock(gpuOwner->queueLock);
+                const bool needLostRange = !gpuOwner->navi33Card && ring < 2u;
+                if (needLostRange) IOLockLock(gpuOwner->queueLock);
                 o->signaled = fenceWord(ring);
                 o->reached = seqDone(o->signaled, in->seq);
                 if (!o->reached) servedByIrq = 0;
                 o->served_by_irq = servedByIrq;
-                if (!gpuOwner->navi33Card && ring < 2u) {
+                if (needLostRange) {
                     const uint32_t from = ring == 1u ? gfxLostFrom : lostFrom;
                     const uint32_t to = ring == 1u ? gfxLostTo : lostTo;
                     if (o->reached && static_cast<int32_t>(in->seq - from) >= 0 && static_cast<int32_t>(to - in->seq) >= 0) o->status = RN_UC_SEQ_LOST;
+                    IOLockUnlock(gpuOwner->queueLock);
                 }
-                IOLockUnlock(gpuOwner->queueLock);
                 if (timeout) {
                     recordCompletionWait(o->served_by_irq != 0);
-                    rn_gc_safe_mode(&gpuOwner->gpu, 0);
+                    if (!gpuOwner->navi33Card) rn_gc_safe_mode(&gpuOwner->gpu, 0);
                 }
                 rc = watchdogTimedOut && !o->reached ? kIOReturnTimeout : kIOReturnSuccess;
             }
@@ -7012,7 +7015,7 @@ public:
                 memset(o, 0, sizeof(*o));
                 o->reached = *w == in->value;
                 md->release();
-                rn_gc_safe_mode(&gpuOwner->gpu, 0);
+                if (!gpuOwner->navi33Card) rn_gc_safe_mode(&gpuOwner->gpu, 0);
                 rc = kIOReturnSuccess;
             }
             break;
@@ -8157,7 +8160,7 @@ bool RedNaviProbe::navi33VmCreate(uint32_t *outSlot) {
     }
     navi33VmFlushWrites();
     navi33VmMux.setRoot(slot, root);
-    navi33VmDirtyInv[slot] = false;
+    __atomic_store_n(&navi33VmDirtyInv[slot], false, __ATOMIC_RELEASE);
     navi33VmLastSlot = slot;
     navi33VmLastRoot = root;
     navi33VmFail = 0;
@@ -8192,7 +8195,7 @@ bool RedNaviProbe::navi33VmGive(uint32_t slot, bool forceTaint) {
         if (!acked) navi33VmMux.taintHwVmid(boundVmid);
     }
     navi33VmMux.releaseSlot(slot);
-    navi33VmDirtyInv[slot] = false;
+    __atomic_store_n(&navi33VmDirtyInv[slot], false, __ATOMIC_RELEASE);
     navi33VmTakenCount = 0;             // the tree of the connection goes with it
     navi33VmMapped.clear(slot);         // the connection has nothing mapped any more
     if (acked) {
@@ -8255,7 +8258,7 @@ RedNaviProbe::VmBindStatus RedNaviProbe::navi33VmBindForSubmit(uint32_t slot, ui
                 publishNavi33Vm();
                 return VmBindStatus::Failed;
             }
-            navi33VmDirtyInv[slot] = false;
+            __atomic_store_n(&navi33VmDirtyInv[slot], false, __ATOMIC_RELEASE);
         }
         navi33VmMux.commitBind(slot, plan.hwVmid);
         *outHwVmid = plan.hwVmid;
@@ -8281,7 +8284,7 @@ RedNaviProbe::VmBindStatus RedNaviProbe::navi33VmBindForSubmit(uint32_t slot, ui
         return VmBindStatus::Failed;
     }
     if (!navi33VmMux.commitBind(slot, plan.hwVmid)) return VmBindStatus::Failed;
-    navi33VmDirtyInv[slot] = false;
+    __atomic_store_n(&navi33VmDirtyInv[slot], false, __ATOMIC_RELEASE);
     navi33VmLastSlot = slot;
     navi33VmLastRoot = root;
     navi33VmAckOk = inv.ackOk;
@@ -8296,9 +8299,13 @@ RedNaviProbe::VmBindStatus RedNaviProbe::navi33VmBindForSubmit(uint32_t slot, ui
 // queue-submission lock. navi33VmBindForSubmit() still verifies navi33VmDirtyInv[]
 // under queueLock->boLock as a race fallback.
 bool RedNaviProbe::navi33VmFlushDirtyIfBound(uint32_t slot) {
-    RNLockGuard g(boLock);
     if (!navi33Card || !navi33VmEnabled || !navi33VmReady || !navi33NativeReady ||
         slot < rn_navi33::vm::kFirstSlot || slot > rn_navi33::vm::kMaxVms ||
+        !__atomic_load_n(&navi33VmDirtyInv[slot], __ATOMIC_ACQUIRE)) {
+        return true;
+    }
+    RNLockGuard g(boLock);
+    if (!navi33Card || !navi33VmEnabled || !navi33VmReady || !navi33NativeReady ||
         !navi33VmMux.slotActive(slot) || !navi33VmDirtyInv[slot]) {
         return true;
     }
@@ -8312,7 +8319,7 @@ bool RedNaviProbe::navi33VmFlushDirtyIfBound(uint32_t slot) {
         publishNavi33Vm();
         return false;
     }
-    navi33VmDirtyInv[slot] = false;
+    __atomic_store_n(&navi33VmDirtyInv[slot], false, __ATOMIC_RELEASE);
     return true;
 }
 
@@ -8364,10 +8371,10 @@ bool RedNaviProbe::navi33VmMap(uint32_t slot, int boIdx, uint32_t boPage, uint64
     bool invOk = done == pages;
     if (invOk && hwVmid != 0 && (b.imported || needInv)) {
         if (navi33DeferMapInv) {
-            navi33VmDirtyInv[slot] = true;
+            __atomic_store_n(&navi33VmDirtyInv[slot], true, __ATOMIC_RELEASE);
         } else {
             invOk = navi33VmInvalidate(hwVmid, root);
-            if (invOk) navi33VmDirtyInv[slot] = false;
+            if (invOk) __atomic_store_n(&navi33VmDirtyInv[slot], false, __ATOMIC_RELEASE);
         }
     }
     if (!invOk) {
@@ -8376,7 +8383,7 @@ bool RedNaviProbe::navi33VmMap(uint32_t slot, int boIdx, uint32_t boPage, uint64
         navi33VmMapRollbacks++;
         navi33VmMapRollbackPages += done;
         const bool acked = navi33VmRetireTables(slot, hwVmid, navi33VmMapRollbackTables, navi33VmMapRollbackTablesHeld);
-        if (acked) navi33VmDirtyInv[slot] = false;
+        if (acked) __atomic_store_n(&navi33VmDirtyInv[slot], false, __ATOMIC_RELEASE);
         else quarantineBoLocked(boIdx);
     } else {
         navi33VmTakenCount = 0;
@@ -8422,9 +8429,9 @@ bool RedNaviProbe::navi33VmMapPrt(uint32_t slot, uint64_t vaPage, uint32_t pages
         navi33VmMapRollbacks++;
         navi33VmMapRollbackPages += done;
         if (navi33VmRetireTables(slot, hwVmid, navi33VmMapRollbackTables, navi33VmMapRollbackTablesHeld))
-            navi33VmDirtyInv[slot] = false;
+            __atomic_store_n(&navi33VmDirtyInv[slot], false, __ATOMIC_RELEASE);
     } else {
-        navi33VmDirtyInv[slot] = false;
+        __atomic_store_n(&navi33VmDirtyInv[slot], false, __ATOMIC_RELEASE);
         navi33VmTakenCount = 0;
         navi33VmMapped.add(slot, pages);
         navi33VmLastSlot = slot;
@@ -8442,7 +8449,7 @@ bool RedNaviProbe::navi33VmUnmap(uint32_t slot, uint64_t vaPage, uint32_t pages,
     const uint32_t hwVmid = navi33VmMux.hwVmid(slot);
     const uint32_t heldBefore = navi33VmUnmapTablesHeld;
     const bool acked = navi33VmRetireTables(slot, hwVmid, navi33VmUnmapTables, navi33VmUnmapTablesHeld);
-    if (acked) navi33VmDirtyInv[slot] = false;
+    if (acked) __atomic_store_n(&navi33VmDirtyInv[slot], false, __ATOMIC_RELEASE);
     // A stale translation must never outlive any pinned or VRAM backing pages.
     const bool boHeld = !acked && boIdx >= 0 && boIdx < static_cast<int>(kBoCap) && bos && bos[boIdx].size != 0;
     if (boHeld) quarantineBoLocked(boIdx);
