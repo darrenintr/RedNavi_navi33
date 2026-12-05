@@ -1468,6 +1468,80 @@ static void test_gate_policy(void) {
     assert(norm[0] == '\0');
 }
 
+// rn_gate() asks about the arguments of the process the plug-in is loaded into.
+static int chromium_gpu_own_argv_child(void) {
+    return rn_gate_default_chromium_gpu("metal_command_lifecycle_test") ? 0 : 1;
+}
+
+static void test_chromium_gpu_admission(char *executable, char *const envp[]) {
+    const char *const gpu[] = {"Devin Helper", "--type=gpu-process", "--shared-files", NULL};
+    const char *const renderer[] = {"Devin Helper (Renderer)", "--type=renderer", "--shared-files", NULL};
+    const char *const lookalikes[] = {"--type=gpu-process", "--type=gpu-process-foo", "--type=gpu", "-type=gpu-process", NULL};
+
+    // 1. Only the exact argument counts, and argv[0] is not an argument.
+    assert(rn_argv_is_chromium_gpu_process(3, gpu));
+    assert(!rn_argv_is_chromium_gpu_process(3, renderer));
+    assert(!rn_argv_is_chromium_gpu_process(4, lookalikes));
+    assert(!rn_argv_is_chromium_gpu_process(1, gpu));
+    assert(!rn_argv_is_chromium_gpu_process(3, NULL));
+
+    // 2. A GPU process that no list names is a hit of the bundle allowlist, with the packaged file and with the built-in table;
+    //    the other process types of the same application are not.
+    const char *const none = "/nonexistent/rednavi/allowlist.txt";
+    assert(!rn_gate_allowlist_lookup("Devin Helper", none));
+    assert(!rn_gate_allowlist_lookup("Devin Helper", "RedNaviMTL/allowlist.txt"));
+    assert(rn_gate_chromium_gpu_lookup("Devin Helper", none, 3, gpu));
+    assert(rn_gate_chromium_gpu_lookup("Devin Helper", "RedNaviMTL/allowlist.txt", 3, gpu));
+    assert(!rn_gate_chromium_gpu_lookup("Devin Helper (Renderer)", none, 3, renderer));
+    assert(!rn_gate_chromium_gpu_lookup("Devin Helper (Renderer)", "RedNaviMTL/allowlist.txt", 3, renderer));
+    assert(!rn_gate_chromium_gpu_lookup("Devin", none, 1, gpu));
+
+    // 3. The bundle allowlist keeps one helper out of the rule with "!Name", and a malformed one lists nobody.
+    char tmpPath[128];
+    snprintf(tmpPath, sizeof(tmpPath), "/tmp/rednavi_chromium_gpu_test_%d.txt", getpid());
+    FILE *tf = fopen(tmpPath, "w");
+    assert(tf);
+    fputs("WindowServer\n!Devin Helper\n", tf);
+    fclose(tf);
+    assert(!rn_gate_chromium_gpu_lookup("Devin Helper", tmpPath, 3, gpu));
+    assert(rn_gate_chromium_gpu_lookup("MiniMax Code Helper", tmpPath, 3, gpu));
+    tf = fopen(tmpPath, "w");
+    assert(tf);
+    fputs("WindowServer\n!\n", tf);
+    fclose(tf);
+    assert(rn_read_shared_on_state(tmpPath, "MiniMax Code Helper") == RN_SHARED_ON_INVALID);
+    assert(!rn_gate_chromium_gpu_lookup("MiniMax Code Helper", tmpPath, 3, gpu));
+    tf = fopen(tmpPath, "w");
+    assert(tf);
+    fputs("# a list without names\n", tf);
+    fclose(tf);
+    assert(rn_read_shared_on_state(tmpPath, "MiniMax Code Helper") == RN_SHARED_ON_EMPTY);
+    assert(rn_gate_chromium_gpu_lookup("MiniMax Code Helper", tmpPath, 3, gpu));
+    unlink(tmpPath);
+
+    // 4. The hit admits under rednavi_mtl_gate=1 and under the default gate, and every refusal of a listed process refuses it.
+    const BOOL hit = rn_gate_chromium_gpu_lookup("Devin Helper", none, 3, gpu);
+    const BOOL miss = rn_gate_chromium_gpu_lookup("Devin Helper (Renderer)", none, 3, renderer);
+    assert(rn_gate_eval_safe(NO, NO, 1, hit, NO, RN_SHARED_ON_DENIED, RN_SHARED_ON_DENIED));
+    assert(rn_gate_eval_safe(NO, NO, -1, hit, NO, RN_SHARED_ON_MISSING, RN_SHARED_ON_MISSING));
+    assert(!rn_gate_eval_safe(NO, NO, 1, miss, NO, RN_SHARED_ON_DENIED, RN_SHARED_ON_DENIED));
+    assert(!rn_gate_eval_safe(NO, NO, -1, miss, NO, RN_SHARED_ON_MISSING, RN_SHARED_ON_MISSING));
+    assert(!rn_gate_eval_safe(YES, NO, 1, hit, NO, RN_SHARED_ON_MISSING, RN_SHARED_ON_MISSING));      // /Users/Shared/rednavi-off
+    assert(!rn_gate_eval_safe(NO, NO, 0, hit, NO, RN_SHARED_ON_MISSING, RN_SHARED_ON_MISSING));       // rednavi_mtl_gate=0
+    assert(!rn_gate_eval_safe(NO, NO, 1, hit, NO, RN_SHARED_ON_MISSING, RN_SHARED_ON_LISTED));        // /Users/Shared/rednavi-deny
+    assert(!rn_gate_eval_safe(NO, NO, -1, hit, NO, RN_SHARED_ON_EXCLUDED, RN_SHARED_ON_MISSING));     // "!Name" in /Users/Shared/rednavi-on
+    assert(!rn_gate_eval_safe(NO, NO, 1, hit, rn_is_boot_critical_daemon("loginwindow"), RN_SHARED_ON_MISSING, RN_SHARED_ON_MISSING));
+
+    // 5. This process was started without the argument, the child is started with it.
+    assert(!rn_gate_default_chromium_gpu("metal_command_lifecycle_test"));
+    pid_t child;
+    char *const args[] = {executable, "--type=gpu-process", "--chromium-gpu-own-argv", NULL};
+    assert(posix_spawnp(&child, executable, NULL, NULL, args, envp) == 0);
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 typedef struct {
     unsigned count;
     char keys[16][64];
@@ -6321,6 +6395,7 @@ int main(int argc, char **argv, char **envp) {
     if (argc == 7 && !strcmp(argv[1], "--metal-native-dynamic")) return metal_native_dynamic_main(argv[2], argv[3], argv[4], argv[5], argv[6]);
     if (argc == 6 && !strcmp(argv[1], "--metal-icb")) return metal_icb_main(argv[2], argv[3], argv[4], argv[5]);
     if (argc == 3 && !strcmp(argv[1], "--signal-shared-event")) return signal_shared_event_from_child(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "--type=gpu-process") && !strcmp(argv[2], "--chromium-gpu-own-argv")) return chromium_gpu_own_argv_child();
     if (argc >= 2 && !strcmp(argv[1], "--hazard-graph")) {
         if (argc == 3) return hazard_graph_main(argv[2]);
         fprintf(stderr, "usage: %s --hazard-graph DIR\n", argv[0]);
@@ -6429,6 +6504,7 @@ int main(int argc, char **argv, char **envp) {
         test_tier1_metal_features();
         test_dawn_events_and_async_compile();
         test_gate_policy();
+        test_chromium_gpu_admission(argv[0], envp);
         test_sim_env_admission();
         test_aggregate_selector_refusal();
         test_desktop_ui_spi_fixes();

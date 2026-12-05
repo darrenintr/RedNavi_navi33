@@ -18,6 +18,7 @@
 #include <mach/vm_region.h>
 #include <os/lock.h>
 #include <CommonCrypto/CommonDigest.h>
+#include <crt_externs.h>
 #include <dlfcn.h>
 #import <Foundation/Foundation.h>
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"   // protocol methods newer than the deployment target are answered when Metal asks
@@ -129,6 +130,21 @@ static BOOL rn_gate_default_allowlist(const char *name) {
     return rn_gate_allowlist_lookup(name, rn_bundle_allowlist_path());
 }
 
+// Chromium and the applications built on it (Electron, CEF) run their GPU process under a helper name of the application ("Devin Helper", "MiniMax Code Helper"), so a list of names
+// never has them all, and a GPU process that is refused does its work on the CPU (the one of Devin kept a whole core busy, 2026-12-05). The process type argument says what the
+// process is whatever it is called (rn_argv_is_chromium_gpu_process). A match counts as a hit of the bundle allowlist and follows that file: a "!Name" line there keeps one helper
+// out, and a malformed file lists nobody.
+static BOOL rn_gate_chromium_gpu_lookup(const char *name, const char *bundlePath, int argc, const char *const *argv) {
+    if (!rn_argv_is_chromium_gpu_process(argc, argv)) return NO;
+    const rn_shared_on_state file = rn_read_shared_on_state(bundlePath, name);
+    return file != RN_SHARED_ON_EXCLUDED && file != RN_SHARED_ON_INVALID;
+}
+
+// _NSGetArgv() is the argument vector of this process: a read of its own memory, which a sandbox profile cannot refuse the way it refuses a sysctl or a file.
+static BOOL rn_gate_default_chromium_gpu(const char *name) {
+    return rn_gate_chromium_gpu_lookup(name, rn_bundle_allowlist_path(), *_NSGetArgc(), (const char *const *)*_NSGetArgv());
+}
+
 static int rn_ioreg_metal_gate(void) {
     CFMutableDictionaryRef match = IOServiceMatching("RedNaviAccel2");
     if (!match) return -1;
@@ -178,7 +194,9 @@ static BOOL rn_gate(void) {
             }
         }
         if (bootGate < 0) bootGate = rn_ioreg_metal_gate();
-        const BOOL inAllowlist = rn_gate_default_allowlist(name);
+        const BOOL listed = rn_gate_default_allowlist(name);
+        const BOOL chromiumGpu = !listed && rn_gate_default_chromium_gpu(name);
+        const BOOL inAllowlist = listed || chromiumGpu;
         const BOOL bootCritical = rn_is_boot_critical_daemon(name);
         const rn_shared_on_state sharedOn = rn_read_shared_on_state("/Users/Shared/rednavi-on", name);
         const rn_shared_on_state denyFile = rn_read_shared_on_state("/Users/Shared/rednavi-deny", name);
@@ -187,6 +205,8 @@ static BOOL rn_gate(void) {
         else if (bootCritical && !envCompute && sharedOn != RN_SHARED_ON_LISTED)
             rn_log("admission: boot/auth daemon %s excluded by default safety policy", name);
         on = rn_gate_eval_safe(offFilePresent, envCompute, bootGate, inAllowlist, bootCritical, sharedOn, denyFile);
+        if (on && chromiumGpu && !rn_gate_eval_safe(offFilePresent, envCompute, bootGate, NO, bootCritical, sharedOn, denyFile))
+            rn_log("admission: process %s admitted as a Chromium GPU process (--type=gpu-process)", name);
     });
     return on;
 }
