@@ -2618,6 +2618,37 @@ static NSUInteger rn_test_pass_count(RedNaviMTLCommandBuffer *cb) {
     return n;
 }
 
+// Times only the parent's endEncoding; recording and checking stay outside the interval.
+static void bench_parallel_merge(unsigned first, unsigned second) {
+    enum { samples = 101 };
+    uint64_t times[samples];
+    for (int sample = -5; sample < samples; sample++) @autoreleasepool {
+        RedNaviMTLCommandBuffer *cb = rn_test_command_buffer();
+        id<MTLParallelRenderCommandEncoder> parent = [cb parallelRenderCommandEncoderWithDescriptor:rn_test_attachmentless(32, 32)];
+        RedNaviMTLRenderPipelineState *state = [RedNaviMTLRenderPipelineState new];
+        for (unsigned i = 0; i < (second ? 2u : 1u); i++) {
+            id<MTLRenderCommandEncoder> child = [parent renderCommandEncoder];
+            [child setRenderPipelineState:(id)state];
+            for (unsigned j = 0; j < (i ? second : first); j++)
+                [child drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:(i ? first : 0) + j vertexCount:3];
+            [child endEncoding];
+        }
+        uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        [parent endEncoding];
+        uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+        RNRenderPass *pass = cb->records.lastObject;
+        assert(pass && pass->drawCount == first + second);
+        for (unsigned j = 0; j < pass->drawCount; j++) assert(pass->draws[j].vertexStart == j);
+        if (sample >= 0) times[sample] = elapsed;
+    }
+    qsort_b(times, samples, sizeof(*times), ^int(const void *a, const void *b) {
+        uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+        return (x > y) - (x < y);
+    });
+    printf("parallel merge %u+%u draws: p50 %.2f us, p95 %.2f us (%u samples, %zu bytes/draw)\n",
+           first, second, times[50] / 1000.0, times[95] / 1000.0, samples, sizeof(RNDraw));
+}
+
 static void test_parallel_render_encoder(void) {
     RedNaviMTLCommandBuffer *cb = rn_test_command_buffer();
     assert(![cb parallelRenderCommandEncoderWithDescriptor:[MTLRenderPassDescriptor new]]);
@@ -2625,6 +2656,7 @@ static void test_parallel_render_encoder(void) {
 
     id<MTLParallelRenderCommandEncoder> parent = [cb parallelRenderCommandEncoderWithDescriptor:rn_test_attachmentless(32, 32)];
     assert(parent);
+    [[parent renderCommandEncoder] endEncoding];
     RedNaviMTLRenderCommandEncoder *a = (id)[parent renderCommandEncoder];
     RedNaviMTLRenderCommandEncoder *b = (id)[parent renderCommandEncoder];
     assert(a && b && a != b);
@@ -2650,11 +2682,14 @@ static void test_parallel_render_encoder(void) {
     assert(!dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
     assert(rn_test_pass_count(cb) == 0 && cb.status != MTLCommandBufferStatusError);
 
+    RNRenderPass *first = [a renderPass];
+    RNDraw *original = first->draws;
     [parent endEncoding];
     [parent endEncoding];
     assert(cb.status != MTLCommandBufferStatusError && rn_test_pass_count(cb) == 1);
     RNRenderPass *merged = cb->records.lastObject;
     assert([merged isKindOfClass:[RNRenderPass class]] && merged->drawCount == 2);
+    assert(merged->draws == original && !first->draws && first->drawCount == 0 && first->drawCap == 0);
     RNDraw *d0 = &merged->draws[0], *d1 = &merged->draws[1];
     assert(d0 != d1);
     assert(d0->pso == psoA && d0->vertexStart == 7 && d0->vertexCount == 3 && d0->cull == MTLCullModeBack);
@@ -6317,6 +6352,13 @@ static void test_merged_mtl3_bugfix_regressions(void) {
 }
 
 int main(int argc, char **argv, char **envp) {
+    if (argc == 2 && !strcmp(argv[1], "--bench-parallel-merge")) {
+        setenv("RN_VK_DIR", "/nonexistent/rednavi/host-no-icd", 1);
+        bench_parallel_merge(256, 0);
+        bench_parallel_merge(192, 32);
+        bench_parallel_merge(160, 160);
+        return 0;
+    }
     if (argc == 6 && !strcmp(argv[1], "--metal-archive")) return metal_archive_main(argv[2], argv[3], argv[4], argv[5]);
     if (argc == 7 && !strcmp(argv[1], "--metal-native-dynamic")) return metal_native_dynamic_main(argv[2], argv[3], argv[4], argv[5], argv[6]);
     if (argc == 6 && !strcmp(argv[1], "--metal-icb")) return metal_icb_main(argv[2], argv[3], argv[4], argv[5]);

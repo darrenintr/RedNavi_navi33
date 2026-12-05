@@ -6300,11 +6300,26 @@ static void rn_encode_draw_primitives(RedNaviMTLRenderCommandEncoder *__unsafe_u
         } else {
             RNRenderPass *mp = [master renderPass];
             NSMutableArray *postOps = [NSMutableArray new];
-            uint32_t totalExtraDraws = 0;
-            for (RedNaviMTLRenderCommandEncoder *child in children) totalExtraDraws += [child renderPass]->drawCount;
-            if (totalExtraDraws && mp->drawCount + totalExtraDraws > mp->drawCap) {
+            uint32_t total = mp->drawCount;
+            RNRenderPass *first = nil;
+            for (RedNaviMTLRenderCommandEncoder *child in children) {
+                RNRenderPass *cp = [child renderPass];
+                if (cp->drawCount > UINT32_MAX - total) { [cb fail:@"too many draws in parallel render pass"]; return; }
+                total += cp->drawCount;
+                if (!first && cp->drawCount) first = cp;
+            }
+            // The master only needs a contiguous array. If the first nonempty
+            // child already owns one large enough, append later draws in place.
+            if (!mp->draws && first && first->drawCap >= total) {
+                mp->draws = first->draws;
+                mp->drawCap = first->drawCap;
+                mp->drawCount = first->drawCount;
+                first->draws = NULL;
+                first->drawCap = first->drawCount = 0;
+            } else if (total > mp->drawCap) {
                 uint32_t next = mp->drawCap ? mp->drawCap : 16u;
-                while (next < mp->drawCount + totalExtraDraws) next *= 2u;
+                while (next < total && next <= UINT32_MAX / 2u) next *= 2u;
+                if (next < total) next = total;
                 RNDraw *grown = realloc(mp->draws, (size_t)next * sizeof(*grown));
                 if (!grown) { [cb fail:@"out of memory merging parallel draws"]; return; }
                 mp->draws = grown;
