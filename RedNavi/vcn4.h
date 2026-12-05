@@ -91,6 +91,13 @@ int rn_vcn4_dpg_finish(struct rn_device *adev, struct rn_vcn4_ring *ring, struct
 // -ENODEV if inactive, -EINVAL on bad arguments.
 int rn_vcn4_submit_ib(struct rn_device *adev, struct rn_vcn4_ring *ring,
                       u64 ib_va, u32 ib_dwords, u64 fence_gpu_va, u32 fence_seq, u32 vmid);
+// Extended submit allowing hardware VCN_ENC_CMD_TRAP interrupt emission when the OSSSYS IH owner is armed.
+int rn_vcn4_submit_ib_ex(struct rn_device *adev, struct rn_vcn4_ring *ring,
+                         u64 ib_va, u32 ib_dwords, u64 fence_gpu_va, u32 fence_seq, u32 vmid, int emit_trap);
+
+// Soft-reset the VCN 4.0.4 unified queue ring after a hang/timeout (FW_QUEUE_RING_RESET) and re-verify
+// liveness with a fence self-test. Returns 0 when the queue is healthy again.
+int rn_vcn4_soft_reset(struct rn_device *adev, struct rn_vcn4_ring *ring);
 
 // The registers of the VCN for diagnostics: status, power status, VCPU control, read pointer, write pointer, power gate status.
 void rn_vcn4_diag(struct rn_device *adev, u32 out[6]);

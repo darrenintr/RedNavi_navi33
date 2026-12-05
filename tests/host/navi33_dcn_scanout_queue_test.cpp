@@ -92,6 +92,15 @@ static void interleavedDestinations() {
     assert(!queue.alreadyPresented(8, 20, late));
     assert(queue.finish(newer, b, 21, true));
     assert(queue.take(8, 21) == newer);
+
+    // 32-slot LRU keeps actively presented destinations alive across rotating swapchains.
+    rn_dcn_scanout::Queue lru;
+    lru.observe(100);
+    for (uint32_t id = 101; id <= 131; id++) lru.observe(id);
+    assert(lru.knows(100));
+    lru.observe(100); // touch 100 so 101 becomes the LRU victim
+    lru.observe(200);
+    assert(lru.knows(100) && lru.knows(200) && !lru.knows(101));
 }
 
 int main() {

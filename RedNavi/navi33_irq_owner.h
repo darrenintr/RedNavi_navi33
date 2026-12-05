@@ -38,15 +38,32 @@ namespace rn_navi33 { namespace irq_owner {
 constexpr uint32_t kGfxClientId = 0x14u;   // SOC21_IH_CLIENTID_GRBM_CP
 constexpr uint32_t kEopSourceId = 181u;     // GFX_11_0_0__SRCID__CP_EOP_INTERRUPT
 
-// DCN 3.2.1 display client and OTG0 vertical-blank source IDs on SOC21 / Navi 33:
+// SOC21 / GFX11 SDMA 6.0.2 trap and user-fence interrupts (sdma_v6_0.c, irqsrcs_gfx_11_0_0.h).
+constexpr uint32_t kGfxBlockClientId = 0x0au; // SOC21_IH_CLIENTID_GFX
+constexpr uint32_t kSdmaTrapSourceId = 49u;   // GFX_11_0_0__SRCID__SDMA_TRAP (0x31)
+constexpr uint32_t kSdmaFenceSourceId = 67u;  // GFX_11_0_0__SRCID__SDMA_FENCE (0x43)
+
+// SOC21 / VCN 4.0.4 unified queue trap interrupts (soc15_ih_clientid.h, irqsrcs_vcn_4_0.h).
+constexpr uint32_t kVcnClientId = 0x10u;                // SOC21_IH_CLIENTID_VCN
+constexpr uint32_t kVcnTrapSourceId = 114u;             // VCN_4_0__SRCID__UVD_TRAP (0x72)
+constexpr uint32_t kVcnEncGeneralPurposeSourceId = 119u; // VCN_4_0__SRCID__UVD_ENC_GENERAL_PURPOSE (0x77)
+
+// DCN 3.2.1 display client and OTG/HUBP/HPD source IDs on SOC21 / Navi 33:
 // - SOC21_IH_CLIENTID_DCN = 0x04 (alias SOC15_IH_CLIENTID_DCE = 0x04, soc15_ih_clientid.h)
-// - DCN_1_0__SRCID__OTG0_IHC_V_UPDATE_NO_LOCK_INTERRUPT = 0x57 (87, irqsrcs_dcn_1_0.h)
+// - DCN_1_0__SRCID__DC_HPD1_INT..HPD6_INT = 9 (irqsrcs_dcn_1_0.h, ctxId = 0..5)
+// - DCN_1_0__SRCID__HUBP0_FLIP_INTERRUPT..HUBP3 = 0x4F..0x52 (irqsrcs_dcn_1_0.h)
+// - DCN_1_0__SRCID__OTG0..3_IHC_V_UPDATE_NO_LOCK_INTERRUPT = 0x57..0x5A (irqsrcs_dcn_1_0.h)
 //   (primary DCN vblank/latch IRQ in Linux amdgpu_dm_crtc.c / irq_service_dcn32.c)
-// - DCN_1_0__SRCID__DC_D1_OTG_VSTARTUP = 0x3C (60, irqsrcs_dcn_1_0.h)
-//   (alternate OTG0 VSTARTUP vblank IRQ in irq_service_dcn32.c)
+// - DCN_1_0__SRCID__DC_D1..D4_OTG_VSTARTUP = 0x3C..0x3F (irqsrcs_dcn_1_0.h)
+//   (alternate OTG VSTARTUP vblank IRQ in irq_service_dcn32.c)
 constexpr uint32_t kDcnClientId = 0x04u;
+constexpr uint32_t kDcnHpdSourceId = 9u;
+constexpr uint32_t kDcnHubpFlipSourceBase = 0x4Fu;
+constexpr uint32_t kDcnOtgVUpdateNoLockSourceBase = 0x57u;
+constexpr uint32_t kDcnOtgVStartupSourceBase = 0x3Cu;
 constexpr uint32_t kDcnOtg0VUpdateNoLockSourceId = 0x57u;
 constexpr uint32_t kDcnOtg0VStartupSourceId = 0x3Cu;
+constexpr uint32_t kDcnMaxPipes = 4u;
 
 // The entry of the ring is 32 bytes: the client, the source and the ring of
 // the interrupt in the first word, the timestamp in the next three, and the
@@ -194,16 +211,56 @@ enum class Source : uint8_t {
     EopInterrupt,
     DcnOtg0VUpdateNoLock,
     DcnOtg0VStartup,
+    VcnTrap,
+    SdmaTrap,
+    DcnHpd,
+    DcnHubpFlip,
+    DcnOtgPipeVUpdateNoLock,
+    DcnOtgPipeVStartup,
 };
 
 inline Source classify(uint32_t clientId, uint32_t sourceId) {
     if (clientId == kGfxClientId && sourceId == kEopSourceId)
         return Source::EopInterrupt;
-    if (clientId == kDcnClientId && sourceId == kDcnOtg0VUpdateNoLockSourceId)
-        return Source::DcnOtg0VUpdateNoLock;
-    if (clientId == kDcnClientId && sourceId == kDcnOtg0VStartupSourceId)
-        return Source::DcnOtg0VStartup;
+    if (clientId == kVcnClientId &&
+        (sourceId == kVcnEncGeneralPurposeSourceId || sourceId == kVcnTrapSourceId))
+        return Source::VcnTrap;
+    if (clientId == kGfxBlockClientId &&
+        (sourceId == kSdmaTrapSourceId || sourceId == kSdmaFenceSourceId))
+        return Source::SdmaTrap;
+    if (clientId == kDcnClientId) {
+        if (sourceId == kDcnOtg0VUpdateNoLockSourceId)
+            return Source::DcnOtg0VUpdateNoLock;
+        if (sourceId == kDcnOtg0VStartupSourceId)
+            return Source::DcnOtg0VStartup;
+        if (sourceId > kDcnOtgVUpdateNoLockSourceBase &&
+            sourceId < kDcnOtgVUpdateNoLockSourceBase + kDcnMaxPipes)
+            return Source::DcnOtgPipeVUpdateNoLock;
+        if (sourceId > kDcnOtgVStartupSourceBase &&
+            sourceId < kDcnOtgVStartupSourceBase + kDcnMaxPipes)
+            return Source::DcnOtgPipeVStartup;
+        if (sourceId >= kDcnHubpFlipSourceBase &&
+            sourceId < kDcnHubpFlipSourceBase + kDcnMaxPipes)
+            return Source::DcnHubpFlip;
+        if (sourceId == kDcnHpdSourceId)
+            return Source::DcnHpd;
+    }
     return Source::Unknown;
+}
+
+// Extract 0-based DCN pipe index (0..3) for OTG VUPDATE/VSTARTUP or HUBP PFLIP sources; -1 otherwise.
+inline int dcnPipeForSource(uint32_t clientId, uint32_t sourceId) {
+    if (clientId != kDcnClientId) return -1;
+    if (sourceId >= kDcnOtgVUpdateNoLockSourceBase &&
+        sourceId < kDcnOtgVUpdateNoLockSourceBase + kDcnMaxPipes)
+        return static_cast<int>(sourceId - kDcnOtgVUpdateNoLockSourceBase);
+    if (sourceId >= kDcnOtgVStartupSourceBase &&
+        sourceId < kDcnOtgVStartupSourceBase + kDcnMaxPipes)
+        return static_cast<int>(sourceId - kDcnOtgVStartupSourceBase);
+    if (sourceId >= kDcnHubpFlipSourceBase &&
+        sourceId < kDcnHubpFlipSourceBase + kDcnMaxPipes)
+        return static_cast<int>(sourceId - kDcnHubpFlipSourceBase);
+    return -1;
 }
 
 }}  // namespace rn_navi33::irq_owner

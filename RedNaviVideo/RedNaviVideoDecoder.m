@@ -5,6 +5,7 @@
 // plug-in implementation for RedNavi VCN 4.0 hardware video decode.
 
 #import "RedNaviVideoDecoder.h"
+#import "rn_cv_video.h"
 #import <IOSurface/IOSurface.h>
 #include <errno.h>
 #include <string.h>
@@ -12,11 +13,9 @@
 static NSError *rnVideoMakeError(NSInteger code, NSString *reason) {
 #if RN_HAVE_MEDIA_EXTENSION_SDK
     if (@available(macOS 14.0, *)) {
-        if (&MediaExtensionErrorDomain != NULL) {
-            return [NSError errorWithDomain:MediaExtensionErrorDomain
-                                       code:code
-                                   userInfo:@{NSLocalizedDescriptionKey: reason ?: @"RedNavi video decode error"}];
-        }
+        return [NSError errorWithDomain:MediaExtensionErrorDomain
+                                   code:code
+                               userInfo:@{NSLocalizedDescriptionKey: reason ?: @"RedNavi video decode error"}];
     }
 #endif
     return [NSError errorWithDomain:@"org.rednavi.videodecoder"
@@ -34,11 +33,9 @@ static bool rnMapCodecType(CMVideoCodecType codecType, rn_vk_video_codec_t *outC
             if (outCodec) *outCodec = RN_VDEC_HEVC;
             return true;
         case kCMVideoCodecType_VP9:
-        case 'vp09':
             if (outCodec) *outCodec = RN_VDEC_VP9;
             return true;
         case kCMVideoCodecType_AV1:
-        case 'av01':
             if (outCodec) *outCodec = RN_VDEC_AV1;
             return true;
         default:
@@ -46,16 +43,181 @@ static bool rnMapCodecType(CMVideoCodecType codecType, rn_vk_video_codec_t *outC
     }
 }
 
+static NSData * _Nullable rnBuildAvccFromFmt(CMVideoFormatDescriptionRef fmt) {
+    size_t paramCount = 0;
+    int nalLen = 4;
+    if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, 0, NULL, NULL, &paramCount, &nalLen) != noErr ||
+        paramCount < 2)
+        return nil;
+    NSMutableArray<NSData *> *spsList = [NSMutableArray array];
+    NSMutableArray<NSData *> *ppsList = [NSMutableArray array];
+    for (size_t i = 0; i < paramCount; i++) {
+        const uint8_t *ptr = NULL;
+        size_t sz = 0;
+        if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, i, &ptr, &sz, NULL, NULL) == noErr &&
+            ptr && sz > 0) {
+            uint8_t ntype = (uint8_t)(ptr[0] & 0x1fu);
+            NSData *d = [NSData dataWithBytes:ptr length:sz];
+            if (ntype == 7) [spsList addObject:d];
+            else if (ntype == 8) [ppsList addObject:d];
+        }
+    }
+    if (spsList.count == 0 || ppsList.count == 0) return nil;
+    NSData *sps0 = spsList[0];
+    const uint8_t *s0 = (const uint8_t *)sps0.bytes;
+    uint8_t hdr[6] = {
+        0x01,
+        sps0.length > 1 ? s0[1] : 0x64,
+        sps0.length > 2 ? s0[2] : 0x00,
+        sps0.length > 3 ? s0[3] : 0x28,
+        (uint8_t)(0xfcu | (uint8_t)((nalLen >= 1 && nalLen <= 4 ? nalLen - 1 : 3) & 3u)),
+        (uint8_t)(0xe0u | (uint8_t)(MIN(spsList.count, 31u) & 0x1fu)),
+    };
+    NSMutableData *out = [NSMutableData dataWithBytes:hdr length:sizeof(hdr)];
+    for (NSUInteger i = 0; i < MIN(spsList.count, 31u); i++) {
+        NSData *s = spsList[i];
+        uint16_t be = CFSwapInt16HostToBig((uint16_t)s.length);
+        [out appendBytes:&be length:2];
+        [out appendData:s];
+    }
+    uint8_t ppsCnt = (uint8_t)MIN(ppsList.count, 255u);
+    [out appendBytes:&ppsCnt length:1];
+    for (NSUInteger i = 0; i < ppsCnt; i++) {
+        NSData *p = ppsList[i];
+        uint16_t be = CFSwapInt16HostToBig((uint16_t)p.length);
+        [out appendBytes:&be length:2];
+        [out appendData:p];
+    }
+    return out;
+}
+
+static NSData * _Nullable rnBuildHvccFromFmt(CMVideoFormatDescriptionRef fmt) {
+    if (@available(macOS 10.13, *)) {
+        size_t paramCount = 0;
+        int nalLen = 4;
+        if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, 0, NULL, NULL, &paramCount, &nalLen) != noErr ||
+            paramCount < 3)
+            return nil;
+        NSMutableArray<NSData *> *vps = [NSMutableArray array];
+        NSMutableArray<NSData *> *sps = [NSMutableArray array];
+        NSMutableArray<NSData *> *pps = [NSMutableArray array];
+        for (size_t i = 0; i < paramCount; i++) {
+            const uint8_t *ptr = NULL;
+            size_t sz = 0;
+            if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, i, &ptr, &sz, NULL, NULL) == noErr &&
+                ptr && sz > 0) {
+                uint8_t ntype = (uint8_t)((ptr[0] >> 1) & 0x3fu);
+                NSData *d = [NSData dataWithBytes:ptr length:sz];
+                if (ntype == 32) [vps addObject:d];
+                else if (ntype == 33) [sps addObject:d];
+                else if (ntype == 34) [pps addObject:d];
+            }
+        }
+        uint8_t hdr[23];
+        memset(hdr, 0, sizeof(hdr));
+        hdr[0] = 1; hdr[1] = 1; hdr[12] = 93;
+        hdr[21] = (uint8_t)(0xfcu | (uint8_t)((nalLen >= 1 && nalLen <= 4 ? nalLen - 1 : 3) & 3u));
+        hdr[22] = (uint8_t)((vps.count > 0 ? 1 : 0) + (sps.count > 0 ? 1 : 0) + (pps.count > 0 ? 1 : 0));
+        NSMutableData *out = [NSMutableData dataWithBytes:hdr length:sizeof(hdr)];
+        struct { uint8_t type; __unsafe_unretained NSArray<NSData *> *list; } arrays[3] = {
+            {32, vps}, {33, sps}, {34, pps},
+        };
+        for (int a = 0; a < 3; a++) {
+            if (arrays[a].list.count == 0) continue;
+            uint8_t t = (uint8_t)(0x80u | (arrays[a].type & 0x3fu));
+            uint16_t cnt = CFSwapInt16HostToBig((uint16_t)arrays[a].list.count);
+            [out appendBytes:&t length:1];
+            [out appendBytes:&cnt length:2];
+            for (NSData *d in arrays[a].list) {
+                uint16_t be = CFSwapInt16HostToBig((uint16_t)d.length);
+                [out appendBytes:&be length:2];
+                [out appendData:d];
+            }
+        }
+        return out;
+    }
+    return nil;
+}
+
 static NSData * _Nullable rnExtractExtradata(CMVideoFormatDescriptionRef fmtDesc, CMVideoCodecType codecType) {
     if (!fmtDesc) return nil;
     NSDictionary *exts = (__bridge NSDictionary *)CMFormatDescriptionGetExtensions(fmtDesc);
     NSDictionary *atoms = exts[(__bridge NSString *)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms];
-    if (![atoms isKindOfClass:[NSDictionary class]]) return nil;
-    if (codecType == kCMVideoCodecType_H264) return atoms[@"avcC"];
-    if (codecType == kCMVideoCodecType_HEVC || codecType == 'hev1') return atoms[@"hvcC"];
-    if (codecType == kCMVideoCodecType_VP9  || codecType == 'vp09') return atoms[@"vpcC"];
-    if (codecType == kCMVideoCodecType_AV1  || codecType == 'av01') return atoms[@"av1C"];
+    if ([atoms isKindOfClass:[NSDictionary class]]) {
+        if (codecType == kCMVideoCodecType_H264 && [atoms[@"avcC"] isKindOfClass:[NSData class]]) return atoms[@"avcC"];
+        if ((codecType == kCMVideoCodecType_HEVC || codecType == 'hev1') && [atoms[@"hvcC"] isKindOfClass:[NSData class]]) return atoms[@"hvcC"];
+        if ((codecType == kCMVideoCodecType_VP9 || codecType == 'vp09') && [atoms[@"vpcC"] isKindOfClass:[NSData class]]) return atoms[@"vpcC"];
+        if ((codecType == kCMVideoCodecType_AV1 || codecType == 'av01') && [atoms[@"av1C"] isKindOfClass:[NSData class]]) return atoms[@"av1C"];
+    }
+    if (codecType == kCMVideoCodecType_H264) return rnBuildAvccFromFmt(fmtDesc);
+    if (codecType == kCMVideoCodecType_HEVC || codecType == 'hev1') return rnBuildHvccFromFmt(fmtDesc);
     return nil;
+}
+
+static NSDictionary<NSString *, id> *rnExtractColorAttachments(CMVideoFormatDescriptionRef fmtDesc, BOOL *fullRangeOut) {
+    if (!fmtDesc) return @{};
+    NSDictionary *exts = (__bridge NSDictionary *)CMFormatDescriptionGetExtensions(fmtDesc);
+    if (!exts) return @{};
+    NSMutableDictionary<NSString *, id> *out = [NSMutableDictionary dictionary];
+    struct { CFStringRef cmKey; CFStringRef cvKey; } map[] = {
+        {kCMFormatDescriptionExtension_MasteringDisplayColorVolume, kCVImageBufferMasteringDisplayColorVolumeKey},
+        {kCMFormatDescriptionExtension_ContentLightLevelInfo, kCVImageBufferContentLightLevelInfoKey},
+        {kCMFormatDescriptionExtension_CleanAperture, kCVImageBufferCleanApertureKey},
+        {kCMFormatDescriptionExtension_PixelAspectRatio, kCVImageBufferPixelAspectRatioKey},
+        {kCMFormatDescriptionExtension_ColorPrimaries, kCVImageBufferColorPrimariesKey},
+        {kCMFormatDescriptionExtension_TransferFunction, kCVImageBufferTransferFunctionKey},
+        {kCMFormatDescriptionExtension_YCbCrMatrix, kCVImageBufferYCbCrMatrixKey},
+        {kCMFormatDescriptionExtension_ChromaLocationTopField, kCVImageBufferChromaLocationTopFieldKey},
+        {kCMFormatDescriptionExtension_ChromaLocationBottomField, kCVImageBufferChromaLocationBottomFieldKey},
+    };
+    for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
+        id v = exts[(__bridge NSString *)map[i].cmKey];
+        if (v) out[(__bridge NSString *)map[i].cvKey] = v;
+    }
+    if (fullRangeOut) {
+        NSNumber *fr = exts[(__bridge NSString *)kCMFormatDescriptionExtension_FullRangeVideo];
+        *fullRangeOut = [fr isKindOfClass:[NSNumber class]] ? fr.boolValue : NO;
+    }
+    return out;
+}
+
+static uint32_t rnDetectBitDepth(CMVideoFormatDescriptionRef fmtDesc, rn_vk_video_codec_t codec, NSData * _Nullable extradata) {
+    NSDictionary *exts = fmtDesc ? (__bridge NSDictionary *)CMFormatDescriptionGetExtensions(fmtDesc) : nil;
+    NSNumber *bpc = exts[(__bridge NSString *)kCMFormatDescriptionExtension_BitsPerComponent];
+    if ([bpc isKindOfClass:[NSNumber class]] && bpc.unsignedIntValue >= 10u) return 10u;
+
+    const uint8_t *b = (const uint8_t *)extradata.bytes;
+    const size_t n = extradata.length;
+    if (b && n > 0) {
+        if (codec == RN_VDEC_HEVC && n >= 18u) {
+            uint8_t profile = b[1] & 0x1fu;
+            uint8_t lumaDepthMinus8 = b[17] & 0x07u;
+            if (profile == 2u || lumaDepthMinus8 >= 2u) return 10u;
+        } else if (codec == RN_VDEC_AV1 && n >= 4u) {
+            // av1C byte 2: seq_profile[7:5], still_picture[4], reduced_still_picture[3], high_bitdepth[6] in byte 2?
+            // ISO/IEC 14496-12 AV1CodecConfigurationRecord: byte 2 bit 6 is high_bitdepth.
+            if ((b[2] & 0x40u) != 0u) return 10u;
+        } else if (codec == RN_VDEC_VP9 && n >= 8u) {
+            // vpcC FullBox: version(1)+flags(3)+profile(1)+level(1)+bitDepth[7:4]|chroma[3:1]|fullRange[0]
+            uint8_t bitDepth = (b[6] >> 4) & 0x0fu;
+            if (bitDepth >= 10u) return 10u;
+        }
+    }
+
+    id tf = exts[(__bridge NSString *)kCMFormatDescriptionExtension_TransferFunction];
+    if (tf && ([tf isEqual:(__bridge id)kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ] ||
+               [tf isEqual:(__bridge id)kCVImageBufferTransferFunction_ITU_R_2100_HLG])) {
+        return 10u;
+    }
+    return 8u;
+}
+
+static void rnApplyColorAttachments(CVPixelBufferRef pb, NSDictionary<NSString *, id> * _Nullable colors) {
+    if (!pb || !colors.count) return;
+    for (NSString *k in colors) {
+        id v = colors[k];
+        if (v) CVBufferSetAttachment(pb, (__bridge CFStringRef)k, (__bridge CFTypeRef)v, kCVAttachmentMode_ShouldPropagate);
+    }
 }
 
 @implementation RedNaviVideoDecoderCore {
@@ -63,9 +225,15 @@ static NSData * _Nullable rnExtractExtradata(CMVideoFormatDescriptionRef fmtDesc
     rn_vk_video_session_t *_vkSession;
     rn_vk_video_codec_t _rnCodec;
     uint32_t _bitDepth;
+    BOOL _fullRange;
     uint8_t _nalLengthSize;
     NSData *_extradata;
+    NSDictionary<NSString *, id> *_colorAttachments;
 }
+
+@synthesize bitDepth = _bitDepth;
+@synthesize fullRange = _fullRange;
+@synthesize colorAttachments = _colorAttachments;
 
 + (BOOL)supportsCodecType:(CMVideoCodecType)codecType {
     return rnMapCodecType(codecType, NULL);
@@ -78,10 +246,11 @@ static NSData * _Nullable rnExtractExtradata(CMVideoFormatDescriptionRef fmtDesc
     if (ctx) rn_vk_video_close(ctx);
 }
 
-- (nullable instancetype)initWithCodecType:(CMVideoCodecType)codecType
-                         formatDescription:(CMVideoFormatDescriptionRef)formatDescription
-                                     vkDir:(nullable NSString *)vkDir
-                                     error:(NSError * _Nullable * _Nullable)error {
+- (nullable instancetype)initCommonWithCodecType:(CMVideoCodecType)codecType
+                               formatDescription:(CMVideoFormatDescriptionRef)formatDescription
+                                           vkDir:(nullable NSString *)vkDir
+                                    sharedDevice:(const rn_vk_video_shared_device_t * _Nullable)sharedDevice
+                                           error:(NSError * _Nullable * _Nullable)error {
     self = [super init];
     if (!self) return nil;
 
@@ -100,9 +269,10 @@ static NSData * _Nullable rnExtractExtradata(CMVideoFormatDescriptionRef fmtDesc
         _dimensions.width = 1920;
         _dimensions.height = 1080;
     }
-    _bitDepth = 8u;
     _nalLengthSize = (_rnCodec == RN_VDEC_H264 || _rnCodec == RN_VDEC_HEVC) ? 4u : 0u;
     _extradata = [rnExtractExtradata(formatDescription, codecType) copy];
+    _colorAttachments = [rnExtractColorAttachments(formatDescription, &_fullRange) copy];
+    _bitDepth = rnDetectBitDepth(formatDescription, _rnCodec, _extradata);
 
     if (_extradata.length > 0 && (_rnCodec == RN_VDEC_H264 || _rnCodec == RN_VDEC_HEVC)) {
         rn_vk_video_extradata_info_t info;
@@ -114,18 +284,24 @@ static NSData * _Nullable rnExtractExtradata(CMVideoFormatDescriptionRef fmtDesc
 
     rn_vk_video_caps_t caps;
     memset(&caps, 0, sizeof(caps));
-    _vkCtx = rn_vk_video_open(vkDir.UTF8String, &caps);
+    _vkCtx = sharedDevice
+           ? rn_vk_video_open_shared(sharedDevice, vkDir.UTF8String, &caps)
+           : rn_vk_video_open(vkDir.UTF8String, &caps);
     _statusReason = [NSString stringWithUTF8String:caps.status_reason];
     _hardwareQueueReady = NO;
 
     if (_vkCtx && caps.has_video_queue && (caps.codecs_mask & (1u << _rnCodec))) {
+        if (_bitDepth > 8u && !caps.p010_supported[_rnCodec]) {
+            _statusReason = @"10-bit P010 output not supported by hardware codec profile";
+            return self;
+        }
         rn_vk_video_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
         cfg.codec = _rnCodec;
         cfg.width = (uint32_t)_dimensions.width;
         cfg.height = (uint32_t)_dimensions.height;
         cfg.bit_depth = _bitDepth;
-        cfg.max_dpb_slots = 8u;
+        cfg.max_dpb_slots = 16u;
         cfg.nal_length_size = _nalLengthSize;
         cfg.extradata = _extradata.bytes;
         cfg.extradata_size = _extradata.length;
@@ -140,6 +316,20 @@ static NSData * _Nullable rnExtractExtradata(CMVideoFormatDescriptionRef fmtDesc
     return self;
 }
 
+- (nullable instancetype)initWithCodecType:(CMVideoCodecType)codecType
+                         formatDescription:(CMVideoFormatDescriptionRef)formatDescription
+                                     vkDir:(nullable NSString *)vkDir
+                                     error:(NSError * _Nullable * _Nullable)error {
+    return [self initCommonWithCodecType:codecType formatDescription:formatDescription vkDir:vkDir sharedDevice:NULL error:error];
+}
+
+- (nullable instancetype)initWithCodecType:(CMVideoCodecType)codecType
+                         formatDescription:(CMVideoFormatDescriptionRef)formatDescription
+                              sharedDevice:(const rn_vk_video_shared_device_t *)sharedDevice
+                                     error:(NSError * _Nullable * _Nullable)error {
+    return [self initCommonWithCodecType:codecType formatDescription:formatDescription vkDir:nil sharedDevice:sharedDevice error:error];
+}
+
 - (void)dealloc {
     if (_vkSession) {
         rn_vk_video_session_destroy(_vkSession);
@@ -151,14 +341,23 @@ static NSData * _Nullable rnExtractExtradata(CMVideoFormatDescriptionRef fmtDesc
     }
 }
 
+- (OSType)targetPixelFormat {
+    if (_bitDepth > 8u) {
+        return _fullRange ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+                          : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+    }
+    return _fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                      : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+}
+
 - (NSDictionary<NSString *, id> *)recommendedPixelBufferAttributes {
-    OSType pixFmt = (_bitDepth > 8u)
-                  ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-                  : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    OSType pixFmt = [self targetPixelFormat];
+    int padRows = rn_cv_video_padding_rows((uint32_t)_dimensions.width, _bitDepth);
     return @{
         (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(pixFmt),
         (__bridge NSString *)kCVPixelBufferWidthKey: @(_dimensions.width),
         (__bridge NSString *)kCVPixelBufferHeightKey: @(_dimensions.height),
+        (__bridge NSString *)kCVPixelBufferExtendedPixelsBottomKey: @(padRows),
         (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
         (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
     };
@@ -170,9 +369,7 @@ static NSData * _Nullable rnExtractExtradata(CMVideoFormatDescriptionRef fmtDesc
     CVReturn cv = CVPixelBufferCreate(kCFAllocatorDefault,
                                       (size_t)_dimensions.width,
                                       (size_t)_dimensions.height,
-                                      (_bitDepth > 8u)
-                                          ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-                                          : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                      [self targetPixelFormat],
                                       (__bridge CFDictionaryRef)attrs,
                                       &pb);
     if (cv != kCVReturnSuccess || !pb) {
@@ -182,6 +379,7 @@ static NSData * _Nullable rnExtractExtradata(CMVideoFormatDescriptionRef fmtDesc
         }
         return NULL;
     }
+    rnApplyColorAttachments(pb, _colorAttachments);
     return pb;
 }
 
@@ -253,6 +451,7 @@ static NSData * _Nullable rnExtractExtradata(CMVideoFormatDescriptionRef fmtDesc
         }
         return NO;
     }
+    rnApplyColorAttachments(pixelBuffer, _colorAttachments);
     return YES;
 }
 
@@ -346,7 +545,9 @@ static NSData * _Nullable rnExtractExtradata(CMVideoFormatDescriptionRef fmtDesc
 - (NSArray<NSNumber *> *)supportedPixelFormatsOrderedByQuality {
     return @[
         @(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange),
+        @(kCVPixelFormatType_420YpCbCr10BiPlanarFullRange),
         @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+        @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
     ];
 }
 

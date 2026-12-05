@@ -343,6 +343,8 @@ struct DpLink {
     uint32_t dtoModulo {0};
     uint32_t bootPixelClockKhz {0};
     uint16_t width {0}, height {0};
+    uint8_t maxLanes {0};          // DPCD MAX_LANE_COUNT (0 if sink caps not read)
+    uint8_t maxRate {0};           // DPCD MAX_LINK_RATE (0 if sink caps not read)
 };
 
 struct ActiveLink {
@@ -363,6 +365,7 @@ struct ActiveLink {
     bool hdmiLte340Scramble {false};            // HF-VSDB LTE_340Mcsc_scramble
     bool hdmiScdcAllowed {true};                // allow HDMI 2.0 >340 MHz SCDC scrambling
     bool hdmiFrlAllowed {false};                // opt-in HDMI 2.1 FRL via rednavi_navi33_hdmi_frl=1
+    bool dpTrainAllowed {false};                // opt-in DP 1.4 SST link training via rednavi_navi33_dp_train=1
     uint8_t hdmiMaxFrlRate {0};                 // HF-VSDB Max_FRL_Rate (0=none, 1=3x3G .. 6=4x12G)
     uint8_t hdmiForceFrlRate {0};               // optional forced FRL rate (1..6) for testing
     DpLink dp {};
@@ -564,9 +567,14 @@ inline bool modeSupportedOnLink(const ActiveLink &link, const rn_mode &m, uint64
     if (maxSurfaceBytes && surfaceBytes(m.hactive, m.vactive) > maxSurfaceBytes) return false;
     if (dispclk && static_cast<uint64_t>(m.pclk_khz) * 10175ull > static_cast<uint64_t>(dispclk) * 10000ull) return false;
     if (dpSstRoute(link)) {
-        if (m.hactive != link.dp.width || m.vactive != link.dp.height || !dpDtoPhase(link.dp, m.pclk_khz)) return false;
+        if (!dpDtoPhase(link.dp, m.pclk_khz)) return false;
+        if (!link.dpTrainAllowed && (m.hactive != link.dp.width || m.vactive != link.dp.height)) return false;
         // Bits per second in kHz units. Leave 3% of the 8b/10b payload for transport overhead.
-        const uint64_t payload = static_cast<uint64_t>(link.dp.rate) * 27000u * link.dp.lanes * 8u;
+        // When DP link training is opted in and sink max capabilities were read, check against
+        // the sink's maximum supported (rate, lanes) rather than only the boot link parameters.
+        const uint8_t effRate = (link.dpTrainAllowed && link.dp.maxRate > link.dp.rate) ? link.dp.maxRate : link.dp.rate;
+        const uint8_t effLanes = (link.dpTrainAllowed && link.dp.maxLanes > link.dp.lanes) ? link.dp.maxLanes : link.dp.lanes;
+        const uint64_t payload = static_cast<uint64_t>(effRate) * 27000u * effLanes * 8u;
         return static_cast<uint64_t>(m.pclk_khz) * link.dp.bitsPerPixel * 100u <= payload * 97u;
     }
     return tmdsModeFitsLink(link, m.pclk_khz) || selectFrlRateForMode(link, m) != 0u;

@@ -149,6 +149,9 @@ static id<MTLRenderPipelineState> _Nullable rn_mtl4_resolve_render_pipeline(id<M
     RNMetal4ArgumentTable *_tables[2];
     MTLPixelFormat _depthFormat, _stencilFormat;
     BOOL _barrierAfterPass;
+    uint32_t _appliedBufMask[2];
+    uint64_t _appliedTexMask[2];
+    uint16_t _appliedSampMask[2];
 }
 - (instancetype)initWithCommandBuffer:(RNMetal4CommandBuffer *)commandBuffer
                                backing:(id<MTLRenderCommandEncoder>)backing
@@ -233,21 +236,39 @@ NS_ASSUME_NONNULL_BEGIN
                             @"The vertex attribute stride is smaller than its attribute layout");
         }
     }
-    for (NSUInteger i = 0; i < RN_MTL_MAX_BUFFERS; i++) {
+    for (uint32_t m = vertex.bufMask | _appliedBufMask[0]; m; m &= m - 1) {
+        const unsigned i = (unsigned)__builtin_ctz(m);
         if (_pipeline->dynamicVstrideMask & (1u << i))
             [_backing setVertexBuffer:(id)vertex.buffers[i] offset:vertex.offsets[i] attributeStride:vertex.strides[i] atIndex:i];
         else
             [_backing setVertexBuffer:(id)vertex.buffers[i] offset:vertex.offsets[i] atIndex:i];
+    }
+    for (uint32_t m = fragment.bufMask | _appliedBufMask[1]; m; m &= m - 1) {
+        const unsigned i = (unsigned)__builtin_ctz(m);
         [_backing setFragmentBuffer:(id)fragment.buffers[i] offset:fragment.offsets[i] atIndex:i];
     }
-    for (NSUInteger i = 0; i < RN_MTL_MAX_TEXTURES; i++) {
+    for (uint64_t m = vertex.texMask | _appliedTexMask[0]; m; m &= m - 1) {
+        const unsigned i = (unsigned)__builtin_ctzll(m);
         [_backing setVertexTexture:(id)vertex.textures[i] atIndex:i];
+    }
+    for (uint64_t m = fragment.texMask | _appliedTexMask[1]; m; m &= m - 1) {
+        const unsigned i = (unsigned)__builtin_ctzll(m);
         [_backing setFragmentTexture:(id)fragment.textures[i] atIndex:i];
     }
-    for (NSUInteger i = 0; i < RN_MTL_MAX_SAMPLERS; i++) {
+    for (uint32_t m = vertex.sampMask | _appliedSampMask[0]; m; m &= m - 1) {
+        const unsigned i = (unsigned)__builtin_ctz(m);
         [_backing setVertexSamplerState:(id)vertex.samplers[i] atIndex:i];
+    }
+    for (uint32_t m = fragment.sampMask | _appliedSampMask[1]; m; m &= m - 1) {
+        const unsigned i = (unsigned)__builtin_ctz(m);
         [_backing setFragmentSamplerState:(id)fragment.samplers[i] atIndex:i];
     }
+    _appliedBufMask[0] = vertex.bufMask;
+    _appliedBufMask[1] = fragment.bufMask;
+    _appliedTexMask[0] = vertex.texMask;
+    _appliedTexMask[1] = fragment.texMask;
+    _appliedSampMask[0] = vertex.sampMask;
+    _appliedSampMask[1] = fragment.sampMask;
 }
 - (void)drawPrimitives:(MTLPrimitiveType)primitive vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count {
     [self drawPrimitives:primitive vertexStart:start vertexCount:count instanceCount:1 baseInstance:0];

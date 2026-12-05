@@ -27,8 +27,11 @@ NS_ASSUME_NONNULL_BEGIN
 @interface RedNaviVideoDecoderCore : NSObject
 @property (nonatomic, readonly) CMVideoCodecType codecType;
 @property (nonatomic, readonly) CMVideoDimensions dimensions;
+@property (nonatomic, readonly) uint32_t bitDepth;
+@property (nonatomic, readonly) BOOL fullRange;
 @property (nonatomic, readonly) BOOL hardwareQueueReady;
 @property (nonatomic, readonly, copy) NSString *statusReason;
+@property (nonatomic, readonly, copy) NSDictionary<NSString *, id> *colorAttachments;
 
 + (BOOL)supportsCodecType:(CMVideoCodecType)codecType;
 + (void)probeCapabilities:(rn_vk_video_caps_t *)capsOut vkDir:(nullable NSString *)vkDir;
@@ -36,6 +39,11 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable instancetype)initWithCodecType:(CMVideoCodecType)codecType
                          formatDescription:(CMVideoFormatDescriptionRef)formatDescription
                                      vkDir:(nullable NSString *)vkDir
+                                     error:(NSError * _Nullable * _Nullable)error;
+
+- (nullable instancetype)initWithCodecType:(CMVideoCodecType)codecType
+                         formatDescription:(CMVideoFormatDescriptionRef)formatDescription
+                              sharedDevice:(const rn_vk_video_shared_device_t *)sharedDevice
                                      error:(NSError * _Nullable * _Nullable)error;
 
 - (NSDictionary<NSString *, id> *)recommendedPixelBufferAttributes;

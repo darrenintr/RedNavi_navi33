@@ -287,8 +287,14 @@ RN_AIR_NATIVE_LAYOUT_HASH := 09769c1a0bb1fa1efb3dff7c7c1b244aa9048846e706225efa6
 RN_AIR_NATIVE_LAYOUT_SIGNED_HASH := e37d4c54ca2dcb948d1e82ca6a144af21ed57b98a99ff4cef8ba9f8b229526b0
 RN_AIR_NATIVE_LINKED_HASH := 9f8fed85114412af7c4bf8772139396da44e03f41e8bc394ba68597213d8c60a
 RN_AIR_NATIVE_LINKED_SIGNED_HASH := daf8b2e34809442176c91e5b8eca38dd5a9d629fc05b5c8ccf0456190ccfb4d6
+RN_AIR_NATIVE_DYNAMIC_HASH := 037bdf921dce27e08b9fb40e39ba809e5f85454fd730a7eb7d6c57dbdffa77cb
+RN_AIR_NATIVE_DYNAMIC_SIGNED_HASH := a3b26905af1132f22c905bf6235b8bd82de08b0677dca5f483e1424a2914e8dc
+RN_AIR_NATIVE_METAL3_HASH := 44b279f3a8307422aa9786b9ff7902b289c9405fbadb8e317a6f42d78135056b
+RN_AIR_NATIVE_METAL3_SIGNED_HASH := cf1a286a9121e48aee2ae45865b3acd3ce54eb5c5939b5c3aea7f5ecda11c188
 RN_AIR_NATIVE_CASE := "$(RN_AIR_NATIVE_VK13_HASH)"|"$(RN_AIR_NATIVE_SIM_HASH)"|"$(RN_AIR_NATIVE_SIM_SIGNED_HASH)"|"$(RN_AIR_NATIVE_MEMCPY_HASH)"|"$(RN_AIR_NATIVE_MEMCPY_SIGNED_HASH)"|"$(RN_AIR_NATIVE_ROADMAP_HASH)"|"$(RN_AIR_NATIVE_ROADMAP_SIGNED_HASH)"|\
-  "$(RN_AIR_NATIVE_LAYOUT_HASH)"|"$(RN_AIR_NATIVE_LAYOUT_SIGNED_HASH)"|"$(RN_AIR_NATIVE_LINKED_HASH)"|"$(RN_AIR_NATIVE_LINKED_SIGNED_HASH)"
+  "$(RN_AIR_NATIVE_LAYOUT_HASH)"|"$(RN_AIR_NATIVE_LAYOUT_SIGNED_HASH)"|"$(RN_AIR_NATIVE_LINKED_HASH)"|"$(RN_AIR_NATIVE_LINKED_SIGNED_HASH)"|\
+  "$(RN_AIR_NATIVE_DYNAMIC_HASH)"|"$(RN_AIR_NATIVE_DYNAMIC_SIGNED_HASH)"|\
+  "$(RN_AIR_NATIVE_METAL3_HASH)"|"$(RN_AIR_NATIVE_METAL3_SIGNED_HASH)"
 RN_AIR_ALLOWED_HASH ?=
 RN_AIR_LEGACY_FILES := llvm-dis spirv-val libSPIRV-Tools.dylib
 RN_AIR_FILES := librn_air2spirv.dylib libLLVM.dylib
@@ -320,7 +326,7 @@ endif
 endif
 endif
 # The licence of the translator travels with it: the library is LGPL-3.0-or-later, and section 4 of that licence asks for the texts to be there (RedNaviMTL/licenses).
-$(MTLBUNDLE): Makefile $(RN_FFMPEG_LIBS) RedNaviMTL/plugin.m RedNaviMTL/compute.m $(wildcard RedNaviMTL/rn_mtl4*.inc) RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_layout.h $(wildcard RedNaviMTL/*.h) RedNavi/rn_uapi.h $(wildcard RedNaviMTL/licenses/*.txt) RedNaviMTL/Info.plist RedNaviMTL/allowlist.txt $(wildcard $(RN_RADV_DYLIB) $(addprefix $(RN_AIR_DIR)/,$(RN_AIR_FILES) $(RN_AIR_LEGACY_FILES)))
+$(MTLBUNDLE): Makefile $(RN_FFMPEG_LIBS) RedNaviMTL/plugin.m RedNaviMTL/compute.m $(wildcard RedNaviMTL/rn_mtl3*.inc RedNaviMTL/rn_mtl4*.inc RedNaviMTL/rn_vk*.inc) RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_vk_video_encode.c RedNaviVideo/rn_vk_video_encode.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_layout.h $(wildcard RedNaviMTL/*.h) RedNavi/rn_uapi.h $(wildcard RedNaviMTL/licenses/*.txt) RedNaviMTL/Info.plist RedNaviMTL/allowlist.txt $(wildcard $(RN_RADV_DYLIB) $(addprefix $(RN_AIR_DIR)/,$(RN_AIR_FILES) $(RN_AIR_LEGACY_FILES)))
 	@if [ -f "$(RN_AIR_DIR)/librn_air2spirv.dylib" ]; then \
 	  h=$$(/usr/bin/shasum -a 256 "$(RN_AIR_DIR)/librn_air2spirv.dylib" | cut -d' ' -f1); \
 	  case "$$h" in "$(RN_AIR_PREPARED_HASH)"|"$(RN_AIR_ADHOC_HASH)"|"$(RN_AIR_FOR_DARREN_HASH)"|$(RN_AIR_NATIVE_CASE)) ;; \
@@ -329,7 +335,7 @@ $(MTLBUNDLE): Makefile $(RN_FFMPEG_LIBS) RedNaviMTL/plugin.m RedNaviMTL/compute.
 	    *) echo "AIR translator $$h does not match the paired 64-slot build"; exit 1;; esac; \
 	fi
 	@mkdir -p $(MTLBUNDLE)/Contents/MacOS
-	clang -O2 -bundle -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc $(MTL_TEST_FLAGS) $(MTL_VIDEO_CFLAGS) -I/opt/local/include -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo -IRedNaviMTL -framework Foundation -framework Metal -framework IOKit RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c -framework IOSurface -framework ImageIO -framework CoreGraphics -framework VideoToolbox -framework CoreMedia -framework CoreVideo -o $(MTLBUNDLE)/Contents/MacOS/RedNaviMTLDriver
+	clang -O2 -bundle -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc $(MTL_TEST_FLAGS) $(MTL_VIDEO_CFLAGS) -I/opt/local/include -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo -IRedNaviMTL -framework Foundation -framework Metal -framework IOKit RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video_encode.c -framework IOSurface -framework ImageIO -framework CoreGraphics -framework VideoToolbox -framework CoreMedia -framework CoreVideo -lcompression -o $(MTLBUNDLE)/Contents/MacOS/RedNaviMTLDriver
 	cp RedNaviMTL/Info.plist $(MTLBUNDLE)/Contents/Info.plist
 	@if [ "$(RN_MTL_OFFSCREEN_TEST)" = 1 ]; then plutil -replace CFBundleIdentifier -string org.rednavi.RedNaviMTLPreflight $(MTLBUNDLE)/Contents/Info.plist; fi
 	@if [ -f $(RN_RADV_DYLIB) ]; then mkdir -p $(MTLBUNDLE)/Contents/Resources/vk; cp $(RN_RADV_DYLIB) $(MTLBUNDLE)/Contents/Resources/vk/libvulkan_radeon.dylib; $(call SIGN,$(MTLBUNDLE)/Contents/Resources/vk/libvulkan_radeon.dylib); else echo "no RADV at $(RN_RADV_DYLIB): the bundle gets no ICD"; fi
@@ -417,7 +423,7 @@ test-metal-isolated:
 # checked on a machine where the accelerator cannot be deployed (docs/NAVI33_NATIVE_BOOT_LADDER.md, checkpoint 0.0.112).
 # The tools of the AIR translator: what a library of the system holds that the translator covers (air_batch), and the translations of a library put into the cache (air_prewarm), so that a
 # process that may not run the translator (the window server) can use them.
-$(OUT)/air_batch: tools/air_batch.c tools/air_spirv_validate.c tools/air_spirv_validate.h RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.h RedNaviMTL/rn_air_cache.h RedNaviMTL/metallib.h RedNaviMTL/rn_vk.h $(RN_VK_SHADER_HEADERS)
+$(OUT)/air_batch: tools/air_batch.c tools/air_spirv_validate.c tools/air_spirv_validate.h RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c $(wildcard RedNaviMTL/rn_vk*.inc) RedNaviMTL/rn_air.h RedNaviMTL/rn_air_cache.h RedNaviMTL/metallib.h RedNaviMTL/rn_vk.h $(RN_VK_SHADER_HEADERS)
 	@mkdir -p $(OUT)
 	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/vulkan-headers-install/include -IRedNaviMTL tools/air_batch.c tools/air_spirv_validate.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_vk.c -ldl -lpthread -o $@
 
@@ -752,6 +758,22 @@ test:
 	./build/rn_caps_test
 	$(CC) -std=c11 -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include tests/host/rn_image_cache_budget_test.c -pthread -ldl -o build/rn_image_cache_budget_test
 	./build/rn_image_cache_budget_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_sdma_queue_test.cpp -o build/navi33_sdma_queue_test
+	./build/navi33_sdma_queue_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_gpu_client_policy_test.cpp -o build/rn_gpu_client_policy_test
+	./build/rn_gpu_client_policy_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_vm_hugepage_test.cpp -o build/navi33_vm_hugepage_test
+	./build/navi33_vm_hugepage_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_hang_recovery_test.cpp -o build/navi33_hang_recovery_test
+	./build/navi33_hang_recovery_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_gfxoff_test.cpp -o build/navi33_gfxoff_test
+	./build/navi33_gfxoff_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_pm_suspend_test.cpp -o build/navi33_pm_suspend_test
+	./build/navi33_pm_suspend_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn_display_features_test.cpp -o build/navi33_dcn_display_features_test
+	./build/navi33_dcn_display_features_test
+	$(CC) -std=c11 -Wall -Wextra -Werror -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo tests/host/rn_vk_video_encode_test.c RedNaviVideo/rn_vk_video_encode.c -o build/rn_vk_video_encode_test
+	./build/rn_vk_video_encode_test
 
 # Exercise optional firmware call sites without embedding or linking any firmware.
 # The declaration-only fixture is visible exclusively to this syntax check.
@@ -785,7 +807,7 @@ test-metal-descriptor-array: build/metal_descriptor_array_test
 .PHONY: all clean test mtl diag navi33-p4 check-kernel-firmware check-kernel-psp-firmware check-kernel-rlc-autoload test-metal-descriptor-pool
 
 
-build/metal_pipeline_test: tests/host/metal_pipeline_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h $(RN_VK_SHADER_HEADERS) RedNaviMTL/rn_profile.h RedNaviMTL/rn_surface_rows.h
+build/metal_pipeline_test: tests/host/metal_pipeline_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h $(wildcard RedNaviMTL/rn_vk*.inc) $(RN_VK_SHADER_HEADERS) RedNaviMTL/rn_profile.h RedNaviMTL/rn_surface_rows.h
 	@mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include $< -pthread -ldl -o $@
 
@@ -793,10 +815,10 @@ build/metal_pipeline_test: tests/host/metal_pipeline_test.c RedNaviMTL/rn_vk.c R
 test-metal-pipeline: build/metal_pipeline_test
 	python3 tests/host/metal_pipeline_trace_test.py $<
 
-build/metal_command_lifecycle_test: tests/host/metal_command_lifecycle_test.m tests/host/metal_hazard_graph.h tests/host/metal_swiftshader_guard.h mesa-bridge/test/vk_draw_spv.h RedNaviMTL/compute.m $(wildcard RedNaviMTL/rn_mtl4*.inc) RedNaviMTL/rn_admission.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_cv_video.h $(wildcard RedNaviMTL/*.h)
+build/metal_command_lifecycle_test: tests/host/metal_command_lifecycle_test.m tests/host/metal_hazard_graph.h tests/host/metal_swiftshader_guard.h mesa-bridge/test/vk_draw_spv.h RedNaviMTL/compute.m $(wildcard RedNaviMTL/rn_mtl3*.inc RedNaviMTL/rn_mtl4*.inc RedNaviMTL/rn_vk*.inc) RedNaviMTL/rn_admission.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_vk_video_encode.c RedNaviVideo/rn_vk_video_encode.h RedNaviVideo/rn_cv_video.h $(wildcard RedNaviMTL/*.h)
 	@mkdir -p build
-	$(CC) -fobjc-arc $(MTL_VIDEO_CFLAGS) -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo -IRedNaviMTL $< RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c \
-		-framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework CoreGraphics -framework ImageIO -framework VideoToolbox -framework CoreMedia -framework CoreVideo -o $@
+	$(CC) -fobjc-arc $(MTL_VIDEO_CFLAGS) -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo -IRedNaviMTL $< RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video_encode.c \
+		-framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework CoreGraphics -framework ImageIO -framework VideoToolbox -framework CoreMedia -framework CoreVideo -lcompression -o $@
 
 .PHONY: test-metal-command-lifecycle
 test-metal-command-lifecycle: build/metal_command_lifecycle_test
@@ -813,6 +835,15 @@ build/metal_hang_test: tests/host/metal_hang_test.c RedNaviMTL/rn_hang.c RedNavi
 .PHONY: test-metal-hang
 test-metal-hang: build/metal_hang_test
 	./build/metal_hang_test
+
+build/wsi_darwin_metal_test: tests/host/wsi_darwin_metal_test.m mesa-bridge/src/wsi_common_darwin_metal.m mesa-bridge/src/wsi_common_darwin_metal.h
+	@mkdir -p build
+	$(CC) -fobjc-arc -Wall -Wextra -Werror -Imesa-bridge/src tests/host/wsi_darwin_metal_test.m mesa-bridge/src/wsi_common_darwin_metal.m \
+		-framework Foundation -framework QuartzCore -framework IOSurface -o $@
+
+.PHONY: test-wsi-darwin-metal
+test-wsi-darwin-metal: build/wsi_darwin_metal_test
+	./build/wsi_darwin_metal_test
 
 # CoreSimulator translation cache fixture. Runs on macOS without Metal or a GPU driver.
 AIR_SIM_TEST_DIR := build/air-sim-resource-cache-test

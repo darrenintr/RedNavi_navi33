@@ -29,7 +29,7 @@ Evidence levels as in the roadmap: E0 source inspection, E1 host test, E2 softwa
 
 | Query | Answer today | Provenance | Verdict | Ledger |
 | --- | --- | --- | --- | --- |
-| `supportsFamily:` | YES for Mac1 2001, Mac2 2002, Common1..3 3001-3003; Metal3 5001 only with `RN_MTL_ADVERTISE_METAL3=1` | static-unverified | Families are contracts, not facts: each YES claims every feature of that family. Never audited one by one against the implementation. **Every YES here is a claim pending the per-feature rows below.** | ADA-009, matrix rows |
+| `supportsFamily:` | YES for Mac1 2001, Mac2 2002, Common1..3 3001-3003; Metal3 5001 when probe supports descriptor indexing and buffer device address (opt-out `RN_MTL_ADVERTISE_METAL3=0`) | probed + contract | Full Metal 3 pipeline (Argument Buffers Tier 2, function tables, tessellation, mesh/object, ray tracing, sparse textures, VRS, tile shaders, ROG) implemented and staged for E1/E2/E3 verification. | ADA-009, matrix rows |
 | `supportsFeatureSet:` | YES for 10000..10005 except 10002, "as the real Intel GPU answers" | static-mimicry | Same contract problem, and the provenance is another vendor's device. To be replaced by the family audit. | ADA-009 |
 
 ## Render/compute feature capabilities
@@ -57,15 +57,20 @@ YES rows are the ones the truthfulness rule applies to. "Contract test" means a 
 | `supportsRelaxedTextureViewRequirements` | YES | static-verified | texture view cases in preflight | exercised | matrix |
 | `supportsTextureOutOfBoundsReads` | YES | static-unverified | — | needs a boundary case (robustBufferAccess is enabled by RADV) | matrix |
 | `supportsLinearTextureFromSharedBuffer` | YES | static-unverified | — | needs a case | matrix |
-| `supportsPullModelInterpolation` | NO | refusal | — | truthful | — |
-| `supportsSharedTextureHandles` | NO | refusal | — | truthful | — |
+| `supportsPullModelInterpolation` | probed (`VK_KHR_fragment_shader_barycentric`) | probed | — | probe-backed | — |
+| `supportsSharedTextureHandles` | YES | static-verified | `RedNaviMTLSharedTextureHandle` / `newSharedTextureHandle` | implemented | — |
 | `supportsBGR10A2` | YES | static-verified | compositor/scanout formats run BGRA10 in desktop traffic | exercised | matrix |
 | `supportsIndirectDrawAndDispatch` | YES | static-verified | indirect dispatch checked in hw.offscreen.compute (E3) | exercised | matrix |
 | `supportsUnalignedVertexFetch` | YES | static-verified | documented against the GL renderer's repack (2026-11-21) | exercised | matrix |
 | `supportsBufferlessClientStorageTexture` | YES | static-unverified | — | needs a case | matrix |
 | `supportsMemorylessRenderTargets` | NO | refusal | — | truthful (no tile memory on discrete) | — |
-| `supportsRasterOrderGroups`/`supportsTileShaders`/tile anything | NO | refusal | — | truthful | — |
-| `supportsRaytracing*`/`supportsFunctionPointers*`/`supportsDynamicLibraries`/`supportsPrimitiveMotionBlur`/`supportsShaderBarycentricCoordinates`/`supportsWritableArrayOfTextures` | NO | refusal | — | truthful; note MPS-style stitching is separately blocked on translator work (ADA-003) | — |
+| `supportsRasterOrderGroups` | probed (`VK_EXT_fragment_shader_interlock` or `VK_EXT_rasterization_order_attachment_access`) | probed | — | probe-backed interlocked storage-image ROG | — |
+| `supportsTileShaders` | probed (lowered via `rn_air_translate_tile_pipeline` compute pass) | probed | — | probe-backed tile compute lowering | — |
+| `supportsRaytracing*`/`supportsPrimitiveMotionBlur` | probed (`VK_KHR_acceleration_structure` + `VK_KHR_ray_query`) | probed | — | probe-backed hardware RT | — |
+| `supportsFunctionPointers*`/`supportsDynamicLibraries`/`supportsRenderDynamicLibraries` | probed (native `metal2vulkan` 0.2.0 linked functions + function tables) | probed | — | probe-backed | — |
+| `supportsShaderBarycentricCoordinates`/`areBarycentricCoordsSupported` | probed (`VK_KHR_fragment_shader_barycentric`) | probed | — | probe-backed | — |
+| `supportsWritableArrayOfTextures`/`argumentBuffersSupport` | probed (`VK_EXT_descriptor_indexing`, Tier 2 + Set 2 bindless heap) | probed | — | probe-backed | — |
+| `supports32BitMSAA`/`areProgrammableSamplePositionsSupported` | probed (`RGBA32F` 4x / `VK_EXT_sample_locations`) | probed | — | probe-backed | — |
 | `supportsYCBCR*` | NO | refusal | — | truthful today; video output uses plane copies instead | #19 |
 | `isBCTextureCompressionSupported` | probed (BC=1 on RX 7600) | probed | formats cases | correct pattern | — |
 | `supportsMirrorClampToEdgeSamplerMode` | probed | probed | — | correct pattern | — |
@@ -74,8 +79,8 @@ YES rows are the ones the truthfulness rule applies to. "Contract test" means a 
 | `supportsCountingOcclusionQuery` | probed (precise=1) | probed | — | correct pattern | — |
 | `supportsViewportAndScissorArray` | probed (multiViewport=1, maxViewports=16) | probed | — | correct pattern | — |
 | `isDepth24Stencil8PixelFormatSupported` | YES when the probe exists | implemented | depth-stencil-msaa (E3) | The backend uses native D24S8 when available and a D32S8 backing otherwise. The registry keeps the native format fact for routing. | matrix |
-| `supportsSIMDGroup`/`Reduction`/`ShuffleAndFill` | probed AND `RN_MTL_SIMD_GROUP=1` opt-in | probed + experiment gate | — | correct staging: unimplemented translation is refused by default | ADA-003 adjacent |
-| `supportsNativeHardwareFP16` | probed AND `RN_MTL_NATIVE_FP16=1` opt-in | probed + experiment gate | — | same | — |
+| `supportsSIMDGroup`/`Reduction`/`ShuffleAndFill` | probed (default ON; opt-out `RN_MTL_SIMD_GROUP=0`) | probed + killswitch | — | translated via `metal2vulkan` subgroup ops | — |
+| `supportsNativeHardwareFP16` | probed (default ON; opt-out `RN_MTL_NATIVE_FP16=0`) | probed + killswitch | — | translated via `metal2vulkan` native FP16 | — |
 | `supportsCounterSampling:` | YES for stage/draw/dispatch/blit boundaries when timestamps valid | probed | timestamp calibration runs on hardware (E3, rn_vk_sample_timestamps) | partial: occlusion counters not advertised | matrix |
 | `counterSets` | timestamp set only when `timestamp_valid_bits` | probed | — | correct pattern | — |
 

@@ -137,22 +137,46 @@ int main() {
     assert(entries.entries == 3 && entries.eop_entries == 2 && entries.other_entries == 1);
     assert(entries.cli_cp == 2 && entries.cli_other == 1 && entries.cli_dcn == 0);
 
-    // Mixed batch in the same OSSSYS IH ring: DCN 3.2.1 OTG0 VUPDATE_NO_LOCK (0x04 / 0x57),
-    // CP EOP (0x14 / 181), DCN 3.2.1 OTG0 VSTARTUP (0x04 / 0x3C), and an unrelated DCN IV (0x04 / 0x09).
+    // Mixed batch in the same OSSSYS IH ring:
+    //  - DCN 3.2.1 OTG0 VUPDATE_NO_LOCK (0x04 / 0x57)
+    //  - CP EOP (0x14 / 181)
+    //  - DCN 3.2.1 OTG0 VSTARTUP (0x04 / 0x3C)
+    //  - DCN 3.2.1 HPD (0x04 / 0x09, ctxId 2)
+    //  - DCN 3.2.1 HUBP1 flip (0x04 / 0x50)
+    //  - DCN 3.2.1 OTG2 VUPDATE_NO_LOCK (0x04 / 0x59)
+    //  - VCN 4.0.4 unified trap (0x10 / 119)
+    //  - SDMA 6.0.2 trap (0x0A / 49)
+    //  - Unrelated DCN IV (0x04 / 0xFF)
     ring[24] = (rn_navi33::irq_owner::kDcnOtg0VUpdateNoLockSourceId << 8) | rn_navi33::irq_owner::kDcnClientId;
     ring[32] = (rn_navi33::irq_owner::kEopSourceId << 8) | rn_navi33::irq_owner::kGfxClientId;
     ring[40] = (rn_navi33::irq_owner::kDcnOtg0VStartupSourceId << 8) | rn_navi33::irq_owner::kDcnClientId;
-    ring[48] = (0x09u << 8) | rn_navi33::irq_owner::kDcnClientId;
-    gRegisters[ossys + regIH_RB_WPTR] = 224;
-    wptrWord = 224;
-    assert(rn_navi33_irq_drain(&device, ring.data(), &wptrWord, 4096, &entries) == 4);
-    assert(entries.entries == 7);
+    ring[48] = (rn_navi33::irq_owner::kDcnHpdSourceId << 8) | rn_navi33::irq_owner::kDcnClientId;
+    ring[52] = 2u; // HPD ctxId = 2
+    ring[56] = ((rn_navi33::irq_owner::kDcnHubpFlipSourceBase + 1u) << 8) | rn_navi33::irq_owner::kDcnClientId;
+    ring[64] = ((rn_navi33::irq_owner::kDcnOtgVUpdateNoLockSourceBase + 2u) << 8) | rn_navi33::irq_owner::kDcnClientId;
+    ring[72] = (rn_navi33::irq_owner::kVcnEncGeneralPurposeSourceId << 8) | rn_navi33::irq_owner::kVcnClientId;
+    ring[80] = (rn_navi33::irq_owner::kSdmaTrapSourceId << 8) | rn_navi33::irq_owner::kGfxBlockClientId;
+    ring[88] = (0xFFu << 8) | rn_navi33::irq_owner::kDcnClientId;
+    gRegisters[ossys + regIH_RB_WPTR] = 384;
+    wptrWord = 384;
+    assert(rn_navi33_irq_drain(&device, ring.data(), &wptrWord, 4096, &entries) == 9);
+    assert(entries.entries == 12);
     assert(entries.eop_entries == 3);
+    assert(entries.vcn_trap_entries == 1);
+    assert(entries.sdma_trap_entries == 1);
     assert(entries.dcn_vupdate_entries == 1);
     assert(entries.dcn_vstartup_entries == 1);
+    assert(entries.dcn_hpd_entries == 1);
+    assert(entries.dcn_pflip_entries == 1);
+    assert(entries.dcn_pipe_vupdate_entries[0] == 1 && entries.dcn_pipe_vupdate_entries[2] == 1);
+    assert(entries.dcn_pipe_pflip_entries[1] == 1);
+    assert(entries.dcn_hpd_mask == (1u << 2));
+    assert(entries.dcn_vupdate_pipe_mask == ((1u << 0) | (1u << 2)));
+    assert(entries.dcn_vstartup_pipe_mask == (1u << 0));
+    assert(entries.dcn_pflip_pipe_mask == (1u << 1));
     assert(entries.other_entries == 2);
-    assert(entries.cli_cp == 3 && entries.cli_dcn == 3 && entries.cli_other == 1);
-    assert(gRegisters[ossys + regIH_RB_RPTR] == 224);
+    assert(entries.cli_cp == 3 && entries.cli_dcn == 6 && entries.cli_vcn == 1 && entries.cli_gfx == 1 && entries.cli_other == 1);
+    assert(gRegisters[ossys + regIH_RB_RPTR] == 384);
 
     // A card that is not a Navi 33: no owner at all.
     device.gfxhub_variant = RN_GFXHUB_NAVI32_V3_0_3;

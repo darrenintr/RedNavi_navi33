@@ -39,11 +39,24 @@ int main() {
     assert(irq::classify(irq::kGfxClientId, irq::kEopSourceId) == irq::Source::EopInterrupt);
     assert(irq::classify(irq::kDcnClientId, irq::kDcnOtg0VUpdateNoLockSourceId) == irq::Source::DcnOtg0VUpdateNoLock);
     assert(irq::classify(irq::kDcnClientId, irq::kDcnOtg0VStartupSourceId) == irq::Source::DcnOtg0VStartup);
-    // Unrelated DCN sources (HPD = 0x09, HUBP0 flip = 0x4F, OTG1 VUPDATE = 0x58) stay Unknown.
-    assert(irq::classify(irq::kDcnClientId, 0x09u) == irq::Source::Unknown);
-    assert(irq::classify(irq::kDcnClientId, 0x4Fu) == irq::Source::Unknown);
-    assert(irq::classify(irq::kDcnClientId, 0x58u) == irq::Source::Unknown);
-    assert(irq::classify(irq::kDcnClientId, 0x3Du) == irq::Source::Unknown);
+    // Additional routed DCN sources (HPD = 0x09, HUBP0..3 flip = 0x4F..0x52, OTG1..3 VUPDATE = 0x58..0x5A, VSTARTUP = 0x3D..0x3F).
+    assert(irq::classify(irq::kDcnClientId, 0x09u) == irq::Source::DcnHpd);
+    assert(irq::classify(irq::kDcnClientId, 0x4Fu) == irq::Source::DcnHubpFlip);
+    assert(irq::dcnPipeForSource(irq::kDcnClientId, 0x4Fu) == 0);
+    assert(irq::classify(irq::kDcnClientId, 0x58u) == irq::Source::DcnOtgPipeVUpdateNoLock);
+    assert(irq::dcnPipeForSource(irq::kDcnClientId, 0x58u) == 1);
+    assert(irq::classify(irq::kDcnClientId, 0x3Du) == irq::Source::DcnOtgPipeVStartup);
+    assert(irq::dcnPipeForSource(irq::kDcnClientId, 0x3Du) == 1);
+    // Out-of-range / unrelated DCN sources stay Unknown.
+    assert(irq::classify(irq::kDcnClientId, 0x01u) == irq::Source::Unknown);
+    assert(irq::classify(irq::kDcnClientId, 0x40u) == irq::Source::Unknown);
+    assert(irq::classify(irq::kDcnClientId, 0x53u) == irq::Source::Unknown);
+    assert(irq::classify(irq::kDcnClientId, 0x5Bu) == irq::Source::Unknown);
+    // Non-OTG0 DCN sources must not match OTG0 VBlank modes.
+    assert(!matchesMode(irq::kDcnClientId, 0x09u, Mode::VUpdateNoLock));
+    assert(!matchesMode(irq::kDcnClientId, 0x4Fu, Mode::VUpdateNoLock));
+    assert(!matchesMode(irq::kDcnClientId, 0x58u, Mode::VUpdateNoLock));
+    assert(!matchesMode(irq::kDcnClientId, 0x3Du, Mode::VStartup));
     // Wrong client with DCN source IDs stays Unknown.
     assert(irq::classify(irq::kGfxClientId, irq::kDcnOtg0VUpdateNoLockSourceId) == irq::Source::Unknown);
     assert(irq::classify(0x12u, irq::kDcnOtg0VStartupSourceId) == irq::Source::Unknown);

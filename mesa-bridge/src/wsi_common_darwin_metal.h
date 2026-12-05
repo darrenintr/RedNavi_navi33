@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Helemen7 and RedNavi contributors
+//
+// Windowed macOS CAMetalLayer / IOSurface WSI backend for RedNavi RADV
+// (VK_EXT_metal_surface). Allocates page-aligned IOSurface swapchain images
+// suitable for zero-copy import via ac_drm_create_bo_from_user_mem /
+// VK_EXT_external_memory_host and presents directly to CoreAnimation without
+// invoking a recursive Metal device.
+
+#ifndef REDNAVI_WSI_COMMON_DARWIN_METAL_H
+#define REDNAVI_WSI_COMMON_DARWIN_METAL_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Vulkan format constants (matching vulkan_core.h) so the header builds without Vulkan headers.
+enum rn_wsi_vk_format {
+    RN_WSI_VK_FORMAT_R8G8B8A8_UNORM = 37,
+    RN_WSI_VK_FORMAT_R8G8B8A8_SRGB = 43,
+    RN_WSI_VK_FORMAT_B8G8R8A8_UNORM = 44,
+    RN_WSI_VK_FORMAT_B8G8R8A8_SRGB = 50,
+    RN_WSI_VK_FORMAT_A2B10G10R10_UNORM_PACK32 = 64,
+    RN_WSI_VK_FORMAT_R16G16B16A16_SFLOAT = 97,
+};
+
+enum rn_wsi_present_mode {
+    RN_WSI_PRESENT_MODE_IMMEDIATE = 0,
+    RN_WSI_PRESENT_MODE_MAILBOX = 1,
+    RN_WSI_PRESENT_MODE_FIFO = 2,
+};
+
+enum rn_wsi_result {
+    RN_WSI_SUCCESS = 0,
+    RN_WSI_SUBOPTIMAL = 1,
+    RN_WSI_OUT_OF_DATE = -1,
+    RN_WSI_ERROR_INVALID_ARG = -2,
+    RN_WSI_ERROR_OUT_OF_MEMORY = -3,
+    RN_WSI_ERROR_SURFACE_LOST = -4,
+    RN_WSI_ERROR_UNSUPPORTED = -5,
+    RN_WSI_ERROR_TIMEOUT = -6,
+};
+
+struct rn_wsi_metal_surface;
+struct rn_wsi_metal_swapchain;
+
+struct rn_wsi_metal_surface_caps {
+    uint32_t min_image_count;
+    uint32_t max_image_count;
+    uint32_t current_width;
+    uint32_t current_height;
+    uint32_t min_width;
+    uint32_t min_height;
+    uint32_t max_width;
+    uint32_t max_height;
+    uint32_t supported_present_mode_mask; // bit (1u << rn_wsi_present_mode)
+    uint32_t preferred_vk_format;
+    bool display_sync_enabled;
+    bool wants_extended_dynamic_range;
+};
+
+struct rn_wsi_metal_swapchain_desc {
+    uint32_t image_count;     // 2..4 (default 3 if 0)
+    uint32_t width;           // 0 = use surface current width
+    uint32_t height;          // 0 = use surface current height
+    uint32_t vk_format;       // enum rn_wsi_vk_format
+    uint32_t present_mode;    // enum rn_wsi_present_mode
+};
+
+struct rn_wsi_metal_image_info {
+    void *iosurface;          // IOSurfaceRef (borrowed from swapchain)
+    uint32_t iosurface_id;    // IOSurfaceGetID()
+    void *cpu_base;           // page-aligned base address for zero-copy userptr BO import
+    size_t alloc_bytes;       // page-aligned backing byte length
+    uint32_t bytes_per_row;
+    uint32_t width;
+    uint32_t height;
+    uint32_t vk_format;
+    uint32_t pixel_format_4cc;
+};
+
+int rn_wsi_metal_surface_create(const void *ca_metal_layer,
+                                struct rn_wsi_metal_surface **out_surface);
+void rn_wsi_metal_surface_destroy(struct rn_wsi_metal_surface *surface);
+
+int rn_wsi_metal_surface_get_caps(struct rn_wsi_metal_surface *surface,
+                                  struct rn_wsi_metal_surface_caps *out_caps);
+uint32_t rn_wsi_metal_surface_get_formats(struct rn_wsi_metal_surface *surface,
+                                          uint32_t *out_formats,
+                                          uint32_t max_formats);
+
+int rn_wsi_metal_swapchain_create(struct rn_wsi_metal_surface *surface,
+                                  const struct rn_wsi_metal_swapchain_desc *desc,
+                                  struct rn_wsi_metal_swapchain **out_swapchain);
+void rn_wsi_metal_swapchain_destroy(struct rn_wsi_metal_swapchain *swapchain);
+
+uint32_t rn_wsi_metal_swapchain_image_count(const struct rn_wsi_metal_swapchain *swapchain);
+int rn_wsi_metal_swapchain_get_image(const struct rn_wsi_metal_swapchain *swapchain,
+                                     uint32_t index,
+                                     struct rn_wsi_metal_image_info *out_info);
+
+int rn_wsi_metal_swapchain_acquire(struct rn_wsi_metal_swapchain *swapchain,
+                                   uint32_t *out_image_index);
+int rn_wsi_metal_swapchain_present(struct rn_wsi_metal_swapchain *swapchain,
+                                   uint32_t image_index);
+
+uint64_t rn_wsi_metal_swapchain_present_count(const struct rn_wsi_metal_swapchain *swapchain);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // REDNAVI_WSI_COMMON_DARWIN_METAL_H

@@ -269,7 +269,7 @@ inline FlipPlan planFlip(const Device &d, unsigned pipe,
         { plan.error = Error::BadAddress; return plan; }
     if (!s.otgEnabled || !s.clockOn || s.updateLocked || s.flipPending)
         { plan.error = Error::NotReady; return plan; }
-    if (s.pixelFormat != 8u || s.swizzle || s.rotated ||
+    if ((s.pixelFormat != 8u && s.pixelFormat != 10u) || s.swizzle || s.rotated ||
         s.dccEnabled || s.tmzEnabled || !s.viewportWidth ||
         !s.viewportHeight || s.viewportWidth > s.pitchPixels)
         { plan.error = Error::UnsupportedLayout; return plan; }

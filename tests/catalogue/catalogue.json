@@ -1620,6 +1620,7 @@
       "area": "display",
       "kinds": [
         "positive",
+        "negative",
         "boundary"
       ],
       "oracle": "invariant",
@@ -1694,6 +1695,134 @@
       "lane": "host",
       "run": {
         "binary": "build/rn_image_cache_budget_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_sdma_queue",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_sdma_queue_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.rn_gpu_client_policy",
+      "area": "admission",
+      "kinds": [
+        "positive",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/rn_gpu_client_policy_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_vm_hugepage",
+      "area": "memory",
+      "kinds": [
+        "positive",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_vm_hugepage_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_hang_recovery",
+      "area": "sync",
+      "kinds": [
+        "positive",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_hang_recovery_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_gfxoff",
+      "area": "services",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_gfxoff_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_pm_suspend",
+      "area": "services",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_pm_suspend_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_dcn_display_features",
+      "area": "display",
+      "kinds": [
+        "positive",
+        "randomized"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_dcn_display_features_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.rn_vk_video_encode",
+      "area": "video",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/rn_vk_video_encode_test"
       },
       "timeout_seconds": 60,
       "expected": "pass",
@@ -2497,6 +2626,24 @@
       "notes": "CoreSimulator opt-in process-local AIR compute-resource memory cache"
     },
     {
+      "id": "metalhost.wsi-darwin-metal",
+      "area": "display",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "metal-host",
+      "run": {
+        "shell": "make test-wsi-darwin-metal"
+      },
+      "timeout_seconds": 600,
+      "expected": "pass",
+      "classification_basis": "curated",
+      "notes": "Windowed CAMetalLayer/IOSurface WSI swapchain lifecycle and FIFO/MAILBOX/IMMEDIATE presentation"
+    },
+    {
       "id": "swvk.visibility",
       "area": "memory",
       "kinds": [
@@ -2536,6 +2683,23 @@
       "lane": "software-vulkan",
       "run": {
         "software_vulkan": "color-attachment-map"
+      },
+      "timeout_seconds": 180,
+      "expected": "pass",
+      "classification_basis": "curated; section parsed from scripts/test_metal_software_vulkan.sh"
+    },
+    {
+      "id": "swvk.metal-io",
+      "area": "metal-api",
+      "kinds": [
+        "positive",
+        "negative",
+        "concurrency"
+      ],
+      "oracle": "cpu-reference",
+      "lane": "software-vulkan",
+      "run": {
+        "software_vulkan": "metal-io"
       },
       "timeout_seconds": 180,
       "expected": "pass",
@@ -2691,6 +2855,55 @@
       "lane": "software-vulkan",
       "run": {
         "software_vulkan": "metal-fetch"
+      },
+      "timeout_seconds": 180,
+      "expected": "pass",
+      "classification_basis": "curated; section parsed from scripts/test_metal_software_vulkan.sh"
+    },
+    {
+      "id": "swvk.metal-archive",
+      "area": "metal-api",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "cpu-reference",
+      "lane": "software-vulkan",
+      "run": {
+        "software_vulkan": "metal-archive"
+      },
+      "timeout_seconds": 180,
+      "expected": "pass",
+      "classification_basis": "curated; section parsed from scripts/test_metal_software_vulkan.sh"
+    },
+    {
+      "id": "swvk.metal-native-dynamic",
+      "area": "metal-api",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "cpu-reference",
+      "lane": "software-vulkan",
+      "run": {
+        "software_vulkan": "metal-native-dynamic"
+      },
+      "timeout_seconds": 180,
+      "expected": "pass",
+      "classification_basis": "curated; section parsed from scripts/test_metal_software_vulkan.sh"
+    },
+    {
+      "id": "swvk.metal-icb",
+      "area": "metal-api",
+      "kinds": [
+        "positive",
+        "negative",
+        "concurrency"
+      ],
+      "oracle": "cpu-reference",
+      "lane": "software-vulkan",
+      "run": {
+        "software_vulkan": "metal-icb"
       },
       "timeout_seconds": 180,
       "expected": "pass",

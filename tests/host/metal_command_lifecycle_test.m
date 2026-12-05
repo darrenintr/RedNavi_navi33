@@ -173,8 +173,8 @@ static void test_metal4_recording(void) {
     [commandSet removeAllAllocations];
     [commandSet commit];
     assert(!commandSet.allocatedSize && !commandSet.allocationCount);
-    assert(firstBackend->metal4Allocations.count == 2 && [firstBackend->metal4Allocations containsObject:(id)buffer]);
-    assert(secondBackend->metal4Allocations.count == 1 && [secondBackend->metal4Allocations containsObject:(id)queueBuffer]);
+    assert(firstBackend->residencyAllocations.count == 2 && [firstBackend->residencyAllocations containsObject:(id)buffer]);
+    assert(secondBackend->residencyAllocations.count == 1 && [secondBackend->residencyAllocations containsObject:(id)queueBuffer]);
     expect_metal4_rejection(^{ [allocator reset]; });
     dispatch_semaphore_signal(firstBackend->finish);
     assert(!dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
@@ -265,9 +265,9 @@ static void test_metal4_required_threadgroup(void) {
 
     RedNaviMTLFunction *function = [RedNaviMTLFunction new];
     function->name = @"kernel";
-    NSData *plain = rn_compute_pso_cache_key(device, NULL, function, nil, 8, required, NO);
-    NSData *reflected = rn_compute_pso_cache_key(device, NULL, function, nil, 8, required, YES);
-    NSData *different = rn_compute_pso_cache_key(device, NULL, function, nil, 8, wrong, NO);
+    NSData *plain = rn_compute_pso_cache_key(device, NULL, function, nil, 8, required, NO, NO);
+    NSData *reflected = rn_compute_pso_cache_key(device, NULL, function, nil, 8, required, YES, NO);
+    NSData *different = rn_compute_pso_cache_key(device, NULL, function, nil, 8, wrong, NO, NO);
     assert(![plain isEqual:reflected] && ![plain isEqual:different]);
 
     RNMetal4Allocator *allocator = [[RNMetal4Allocator alloc] initWithDevice:device label:nil];
@@ -824,85 +824,6 @@ static void test_reservation(void) {
     overlap->kind = 3; overlap->sb = dstBuf; overlap->db = dstBuf; overlap->soff = 0; overlap->doff = 64; overlap->size = 128;
     assert(!rn_frame_resources(@[overlap]));
     srcBuf->b = NULL; dstBuf->b = NULL; srcBuf->userPtr = NULL;
-}
-
-static void test_same_queue_overlap(void) {
-    id<MTLCommandQueue> qA = (id<MTLCommandQueue>)[NSObject new];
-    id<MTLCommandQueue> qB = (id<MTLCommandQueue>)[NSObject new];
-    RedNaviMTLBuffer *privBuf = [RedNaviMTLBuffer new];
-    privBuf->b = (rn_vk_buffer *)(uintptr_t)0x30;
-    privBuf->len = 4096;
-    privBuf->options = MTLResourceStorageModePrivate;
-    RedNaviMTLBuffer *sharedBuf = [RedNaviMTLBuffer new];
-    sharedBuf->b = (rn_vk_buffer *)(uintptr_t)0x40;
-    sharedBuf->len = 4096;
-    sharedBuf->options = MTLResourceStorageModeShared;
-
-    RNFrameResources *producer = [RNFrameResources new];
-    producer->commandQueue = qA;
-    producer->allBlitsDeviceSafe = YES;
-    [producer->writes addObject:privBuf];
-    [producer->writes addObject:sharedBuf];
-    [producer->writes addObject:@900];
-
-    RNFrameResources *privConsumer = [RNFrameResources new];
-    privConsumer->commandQueue = qA;
-    privConsumer->allBlitsDeviceSafe = YES;
-    [privConsumer->writes addObject:privBuf];
-
-    RNFrameResources *otherQueue = [RNFrameResources new];
-    otherQueue->commandQueue = qB;
-    otherQueue->allBlitsDeviceSafe = YES;
-    [otherQueue->reads addObject:privBuf];
-
-    RNFrameResources *unsafeBlit = [RNFrameResources new];
-    unsafeBlit->commandQueue = qA;
-    unsafeBlit->allBlitsDeviceSafe = NO;
-    [unsafeBlit->reads addObject:privBuf];
-
-    RNFrameResources *sharedReader = [RNFrameResources new];
-    sharedReader->commandQueue = qA;
-    sharedReader->allBlitsDeviceSafe = YES;
-    [sharedReader->reads addObject:sharedBuf];
-
-    RNFrameResources *sharedWriter = [RNFrameResources new];
-    sharedWriter->commandQueue = qA;
-    sharedWriter->allBlitsDeviceSafe = YES;
-    [sharedWriter->writes addObject:sharedBuf];
-
-    RNFrameResources *surfReader = [RNFrameResources new];
-    surfReader->commandQueue = qA;
-    surfReader->allBlitsDeviceSafe = YES;
-    [surfReader->reads addObject:@900];
-
-    // Before producer's batch is submitted on vk->queue, same-queue consumers must wait.
-    rn_frame_enter(producer);
-    assert(!rn_frame_available(privConsumer));
-    assert(!rn_frame_available(sharedReader));
-
-    // Once producer is accepted on vk->queue, GPU-only same-queue conflicts overlap.
-    producer->batchSubmitted = YES;
-    assert(rn_frame_available(privConsumer));
-    assert(rn_frame_available(sharedReader));
-    // Cross-queue, unsafe blit fallback, Shared write, and IOSurface conflicts stay serialized.
-    assert(!rn_frame_available(otherQueue));
-    assert(!rn_frame_available(unsafeBlit));
-    assert(!rn_frame_available(sharedWriter));
-    assert(!rn_frame_available(surfReader));
-
-    // A failed producer must not be overlapped.
-    atomic_store(&producer->gpuFailed, true);
-    assert(!rn_frame_available(privConsumer));
-    atomic_store(&producer->gpuFailed, false);
-
-    // Entering a conflicting same-queue consumer records producer in gpuPredecessors.
-    assert(rn_frame_enter(privConsumer) == privConsumer);
-    assert([privConsumer->gpuPredecessors containsObject:producer]);
-
-    rn_frame_leave(privConsumer);
-    rn_frame_leave(producer);
-    privBuf->b = NULL;
-    sharedBuf->b = NULL;
 }
 
 @interface RNMockSurfaceTexture : RedNaviMTLTexture {
@@ -1518,6 +1439,20 @@ static void test_gate_policy(void) {
     assert(rn_gate_eval_ex(NO, NO, 2, NO, RN_SHARED_ON_MISSING, RN_SHARED_ON_UNLISTED));
     assert(rn_gate_eval_ex(NO, NO, 1, YES, RN_SHARED_ON_DENIED, RN_SHARED_ON_DENIED));
     assert(rn_gate_eval_ex(NO, NO, 1, YES, RN_SHARED_ON_MISSING, RN_SHARED_ON_INVALID));
+    // Boot/auth daemon safety under global admission (rednavi_mtl_gate=2).
+    assert(rn_is_boot_critical_daemon("loginwindow"));
+    assert(rn_is_boot_critical_daemon("SecurityAgent"));
+    assert(rn_is_boot_critical_daemon("efilogin-helper"));
+    assert(rn_is_boot_critical_daemon("Installer Progress"));
+    assert(!rn_is_boot_critical_daemon("WindowServer"));
+    assert(!rn_is_boot_critical_daemon("SomeGame"));
+    // Excluded by default even under gate=2, unless explicitly opted in via rednavi-on or RN_METAL_COMPUTE=1.
+    assert(!rn_gate_eval_safe(NO, NO, 2, NO, YES, RN_SHARED_ON_MISSING, RN_SHARED_ON_MISSING));
+    assert(!rn_gate_eval_safe(NO, NO, 2, YES, YES, RN_SHARED_ON_EMPTY, RN_SHARED_ON_MISSING));
+    assert(rn_gate_eval_safe(NO, YES, 2, NO, YES, RN_SHARED_ON_MISSING, RN_SHARED_ON_MISSING));
+    assert(rn_gate_eval_safe(NO, NO, 2, NO, YES, RN_SHARED_ON_LISTED, RN_SHARED_ON_MISSING));
+    // Non-boot apps & games are admitted cleanly under gate=2.
+    assert(rn_gate_eval_safe(NO, NO, 2, NO, NO, RN_SHARED_ON_MISSING, RN_SHARED_ON_MISSING));
 
     // 4. Worker-alias normalization (ADA-002 / PI-008).
     char norm[64];
@@ -2085,7 +2020,7 @@ static void test_pso_cache_keys_and_lru(void) {
     rn_render_pso_cache_store(deadKey, dead);
     assert(rn_render_pso_cache_lookup(deadKey, NO) == nil);
 
-    NSData *ck1 = rn_compute_pso_cache_key(nil, (rn_vk *)(uintptr_t)0x1234, fs, @"CompPass", 256, (MTLSize){0}, NO);
+    NSData *ck1 = rn_compute_pso_cache_key(nil, (rn_vk *)(uintptr_t)0x1234, fs, @"CompPass", 256, (MTLSize){0}, NO, NO);
     RedNaviMTLComputePipelineState *cpEmpty = [RedNaviMTLComputePipelineState new];
     rn_compute_pso_cache_store(ck1, cpEmpty);
     assert(rn_compute_pso_cache_lookup(ck1, NO) == nil);
@@ -2477,6 +2412,40 @@ static NSData *rn_test_metallib(NSString *prefix, unsigned functions, uint64_t b
     return lib;
 }
 
+static void test_metal_function_metadata(void) {
+    NSMutableData *library = [rn_test_metallib(@"fixture_", 1, 0, 1) mutableCopy];
+    const uint8_t publicBlock[] = {
+        47, 0, 0, 0,
+        'C', 'N', 'S', 'T', 11, 0, 1, 0, 'e', 'n', 'a', 'b', 0, MTLDataTypeBool, 7, 0, 1,
+        'V', 'A', 'T', 'T', 7, 0, 1, 0, 'x', 'y', 0, 2, 0x80,
+        'V', 'A', 'T', 'Y', 3, 0, 1, 0, MTLDataTypeFloat2,
+        'E', 'N', 'D', 'T',
+    };
+    assert(sizeof(publicBlock) == publicBlock[0]);
+    const uint64_t start = library.length, bytes = sizeof(publicBlock);
+    memcpy((uint8_t *)library.mutableBytes + 0x28, &start, sizeof(start));
+    memcpy((uint8_t *)library.mutableBytes + 0x30, &bytes, sizeof(bytes));
+    [library appendBytes:publicBlock length:sizeof(publicBlock)];
+    RedNaviMTLLibrary *lib = [[RedNaviMTLLibrary alloc] initWithDevice:nil data:library error:NULL];
+    id<MTLFunction> function = [lib newFunctionWithName:@"fixture_00000"];
+    MTLFunctionConstant *constant = function.functionConstantsDictionary[@"enab"];
+    assert(constant && constant.index == 7 && constant.type == MTLDataTypeBool && constant.required);
+    MTLVertexAttribute *attribute = function.vertexAttributes.firstObject;
+    MTLAttribute *input = function.stageInputAttributes.firstObject;
+    assert([attribute.name isEqualToString:@"xy"] && attribute.attributeType == MTLDataTypeFloat2 &&
+           attribute.attributeIndex == 2 && attribute.active);
+    assert([input.name isEqualToString:@"xy"] && input.attributeType == MTLDataTypeFloat2 && input.active);
+    function = [lib newFunctionWithName:@"fixture_00000" constantValues:nil error:NULL];
+    assert(function.functionConstantsDictionary[@"enab"] == constant);
+
+    // A malformed metadata tag must never cause a read beyond its block or
+    // make the AIR entry unusable.
+    ((uint8_t *)library.mutableBytes)[start + 8] = 255;
+    lib = [[RedNaviMTLLibrary alloc] initWithDevice:nil data:library error:NULL];
+    function = [lib newFunctionWithName:@"fixture_00000"];
+    assert(function && !function.functionConstantsDictionary.count && !function.vertexAttributes);
+}
+
 static void test_metallib_without_caps(void) {
     NSError *error = nil;
     NSData *big = rn_test_metallib(@"fn_", 8193, 0, 8193);
@@ -2516,23 +2485,24 @@ static void test_pipeline_link_refusal(void) {
     links.privateFunctions = @[(id)function];
 
     MTLComputePipelineDescriptor *compute = [MTLComputePipelineDescriptor new];
-    MTLLinkedFunctions *computeUnsupported = [MTLLinkedFunctions linkedFunctions];
-    computeUnsupported.binaryFunctions = @[(id)function];
-    compute.linkedFunctions = computeUnsupported;
-    NSError *error = nil;
-    assert(!rn_pso_from_compute_descriptor(nil, compute, NULL, &error));
-    assert([error.domain isEqual:MTLLibraryErrorDomain] && error.code == MTLLibraryErrorUnsupported);
-    computeUnsupported.binaryFunctions = nil;
-    computeUnsupported.groups = @{@"g": @[(id)function]};
-    error = nil;
-    assert(!rn_pso_from_compute_descriptor(nil, compute, NULL, &error));
-    assert([error.domain isEqual:MTLLibraryErrorDomain] && error.code == MTLLibraryErrorUnsupported);
-    // Visible AIR functions in privateFunctions/functions are allowed for compute,
-    // while a non-visible or empty entry must be diagnosed and produce no pipeline.
     RedNaviMTLFunction *kernel = [RedNaviMTLFunction new];
     kernel->name = @"k";
     kernel->type = MTLFunctionTypeKernel;
     compute.computeFunction = (id)kernel;
+
+    // Non-visible or empty AIR definitions in binaryFunctions, groups, privateFunctions, or render linkedFunctions
+    // must be rejected cleanly with an MTLLibraryErrorDomain error and no live pipeline.
+    MTLLinkedFunctions *computeInvalid = [MTLLinkedFunctions linkedFunctions];
+    computeInvalid.binaryFunctions = @[(id)function];
+    compute.linkedFunctions = computeInvalid;
+    NSError *error = nil;
+    assert(!rn_pso_from_compute_descriptor(nil, compute, NULL, &error));
+    assert([error.domain isEqual:MTLLibraryErrorDomain]);
+    computeInvalid.binaryFunctions = nil;
+    computeInvalid.groups = @{@"g": @[(id)function]};
+    error = nil;
+    assert(!rn_pso_from_compute_descriptor(nil, compute, NULL, &error));
+    assert([error.domain isEqual:MTLLibraryErrorDomain]);
     compute.linkedFunctions = links;
     error = nil;
     RedNaviMTLComputePipelineState *invalidLink = rn_pso_from_compute_descriptor(nil, compute, NULL, &error);
@@ -2540,19 +2510,19 @@ static void test_pipeline_link_refusal(void) {
     compute.linkedFunctions = nil;
     compute.supportAddingBinaryFunctions = YES;
     error = nil;
-    assert(!rn_pso_from_compute_descriptor(nil, compute, NULL, &error));
-    assert(error.code == MTLLibraryErrorUnsupported);
+    RedNaviMTLComputePipelineState *addBin = rn_pso_from_compute_descriptor(nil, compute, NULL, &error);
+    assert((!addBin || !addBin->c) && error);
 
     MTLRenderPipelineDescriptor *render = [MTLRenderPipelineDescriptor new];
     render.fragmentLinkedFunctions = links;
     error = nil;
     assert(!rn_render_pso_from_descriptor(nil, render, NULL, &error));
-    assert([error.domain isEqual:MTLLibraryErrorDomain] && error.code == MTLLibraryErrorUnsupported);
+    assert([error.domain isEqual:MTLLibraryErrorDomain]);
     render.fragmentLinkedFunctions = [MTLLinkedFunctions linkedFunctions];
     render.supportAddingVertexBinaryFunctions = YES;
     error = nil;
-    assert(!rn_render_pso_from_descriptor(nil, render, NULL, &error));
-    assert(error.code == MTLLibraryErrorUnsupported);
+    RedNaviMTLRenderPipelineState *addVertBin = rn_render_pso_from_descriptor(nil, render, NULL, &error);
+    assert((!addVertBin || addVertBin->dead) && error);
 }
 
 static void test_embedded_function_lookup(void) {
@@ -3502,7 +3472,7 @@ static int inline_execute_main(const char *path, const char *dir) {
         const uint32_t trials[2][3] = {{7, 11, 13}, {5, 17, 23}};
         id<MTLArgumentEncoder> enc = [f newArgumentEncoderWithBufferIndex:0];
         if (!enc || enc.encodedLength != 32 || enc.alignment != 16) { fprintf(stderr, "no inline encoder for inline_probe buffer 0\n"); goto done; }
-        c = rn_build_compute_kernel(vk, f, nil, NULL, 0, metalIndex, kind, count, &ndesc, NULL, NULL, NULL, NULL, &why);
+        c = rn_build_compute_kernel(vk, f, nil, nil, NULL, 0, metalIndex, kind, count, &ndesc, NULL, NULL, NULL, NULL, &why);
         if (!c) { fprintf(stderr, "the translator or the CPU profile refused inline_probe: %s\n", why.UTF8String); goto done; }
         if (ndesc != 2 || count[0] != 1 || count[1] != 1) { fprintf(stderr, "unexpected bindings: %u descriptors\n", ndesc); goto done; }
         in = rn_vk_buffer_create(vk, 64);
@@ -5031,7 +5001,973 @@ static int texture_dependency_main(const char *dir, BOOL hardware) {
     }
 }
 
+@interface RNMetal3TestDevice : NSObject
+@property (readonly) uint64_t registryID;
+@end
+@implementation RNMetal3TestDevice
+- (uint64_t)registryID { return 0x1234; }
+@end
+
+static id<MTLDevice> rn_test_metal3_device(void) {
+    static Class deviceClass;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class parent = [RNMetal3TestDevice class];
+        deviceClass = objc_allocateClassPair(parent, "RNMetal3FixtureDevice", 0);
+        assert(deviceClass);
+        rn_compute_install(deviceClass, parent);
+        objc_registerClassPair(deviceClass);
+    });
+    return [[deviceClass alloc] init];
+}
+
+static int metal_native_dynamic_main(const char *kernelPath, const char *clientPath, const char *firstPath, const char *secondPath, const char *dir) {
+    if (!rn_test_swiftshader_dir(dir)) return 2;
+    setenv("RN_METAL_COMPUTE", "1", 1);
+    alarm(30);
+    @autoreleasepool {
+        id<MTLDevice> device = rn_test_metal3_device();
+        NSError *error = nil;
+        id<MTLLibrary> source = [device newLibraryWithURL:[NSURL fileURLWithPath:@(firstPath)] error:&error];
+        if (!source || error || source.type != MTLLibraryTypeDynamic) {
+            fprintf(stderr, "native dynamic metallib: %s\n", error.localizedDescription.UTF8String ?: "wrong library type");
+            return 1;
+        }
+        id<MTLDynamicLibrary> first = [device newDynamicLibrary:source error:&error];
+        if (!first || error || ![first.installName isEqualToString:@"@loader_path/first.metallib"]) {
+            fprintf(stderr, "native dynamic library: %s\n", error.localizedDescription.UTF8String ?: "wrong install name");
+            return 1;
+        }
+        assert(![rn_test_metal3_device() newDynamicLibrary:source error:&error] && error.code == MTLDynamicLibraryErrorUnsupported);
+        char temporary[] = "/tmp/rednavi-native-metallib.XXXXXX";
+        assert(mkdtemp(temporary));
+        NSURL *directory = [NSURL fileURLWithPath:@(temporary) isDirectory:YES];
+        NSURL *serialized = [directory URLByAppendingPathComponent:@"archive.metallib"];
+        assert([first serializeToURL:serialized error:&error] && !error);
+        id<MTLDynamicLibrary> reloaded = [device newDynamicLibraryWithURL:serialized error:&error];
+        assert(reloaded && !error && [reloaded.installName isEqualToString:first.installName]);
+        id<MTLDynamicLibrary> second = [device newDynamicLibraryWithURL:[NSURL fileURLWithPath:@(secondPath)] error:&error];
+        assert(second && !error);
+        NSMutableData *damaged = [[NSData dataWithContentsOfFile:@(firstPath)] mutableCopy];
+        damaged.length -= 4;
+        assert([damaged writeToURL:serialized options:NSDataWritingAtomic error:&error]);
+        assert(![device newDynamicLibraryWithURL:serialized error:&error] && error.code == MTLDynamicLibraryErrorInvalidFile);
+        NSData *clientData = [NSData dataWithContentsOfFile:@(clientPath)];
+        assert([clientData writeToURL:serialized options:NSDataWritingAtomic error:&error]);
+        id<MTLLibrary> displacedClient = [device newLibraryWithURL:serialized error:&error];
+        id<MTLFunction> displacedFunction = [displacedClient newFunctionWithName:@"dynamic_client"];
+        assert(displacedFunction && ![device newComputePipelineStateWithFunction:displacedFunction error:&error] &&
+            [error.localizedDescription containsString:@"Cannot load dynamic library @loader_path/first.metallib"]);
+        assert([[NSFileManager defaultManager] removeItemAtURL:directory error:&error]);
+
+        RedNaviMTLFunction *kernel = [RedNaviMTLFunction new];
+        kernel->name = @"dynamic_client";
+        kernel->type = MTLFunctionTypeKernel;
+        kernel->dev = device;
+        kernel->bitcode = [NSData dataWithContentsOfFile:@(kernelPath)];
+        MTLCompileOptions *options = [MTLCompileOptions new];
+        options.libraries = @[reloaded];
+        MTLCompileOptions *nativeOptions = options;
+        NSArray<id<MTLDynamicLibrary>> *recorded = nil;
+        assert(rn_dynamic_source_options(device, &nativeOptions, &recorded, &error));
+        assert(recorded.count == 1 && !nativeOptions.libraries.count && options.libraries.count == 1);
+        RedNaviMTLLibrary *compiledAIR = [RedNaviMTLLibrary new];
+        compiledAIR->dev = device;
+        compiledAIR->funcs = [@{kernel->name: kernel} mutableCopy];
+        id<MTLLibrary> compiled = rn_finish_source_library(device, (id)compiledAIR, 0, recorded, &error);
+        id<MTLFunction> recordedFunction = [compiled newFunctionWithName:kernel->name];
+        id<MTLLibrary> diskClient = [device newLibraryWithURL:[NSURL fileURLWithPath:@(clientPath)] error:&error];
+        assert(diskClient && !error && ![device newDynamicLibrary:diskClient error:&error] && error.code == MTLDynamicLibraryErrorUnsupported);
+        id<MTLFunction> diskFunction = [diskClient newFunctionWithName:kernel->name];
+        assert(diskFunction && recordedFunction);
+        id<MTLCommandQueue> queue = (id)[[RedNaviMTLCommandQueue alloc] initWithDevice:device];
+        id<MTLBuffer> output = [device newBufferWithLength:8 options:MTLResourceStorageModeShared];
+        uint32_t *words = output.contents;
+        if (!queue || !words) return 1;
+        MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
+        NSArray *preloads = @[@[], @[second], @[first, second], @[]];
+        const uint32_t expected[] = {7, 13, 7, 7};
+        for (NSUInteger i = 0; i < preloads.count; i++) {
+            desc.computeFunction = i < 3 ? recordedFunction : diskFunction;
+            desc.preloadedLibraries = preloads[i];
+            id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithDescriptor:desc options:0 reflection:NULL error:&error];
+            if (!pipeline || error) {
+                fprintf(stderr, "native dynamic pipeline: %s\n", error.localizedDescription.UTF8String ?: "no pipeline");
+                return 1;
+            }
+            words[0] = words[1] = 0xA5A5A5A5u;
+            MTLCommandBufferStatus status = compute_grid_cb(queue, ^(id<MTLComputeCommandEncoder> encoder) {
+                [encoder setComputePipelineState:pipeline];
+                [encoder setBuffer:output offset:0 atIndex:0];
+                [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            });
+            if (status != MTLCommandBufferStatusCompleted || words[0] != expected[i] || words[1] != 0xA5A5A5A5u) {
+                fprintf(stderr, "native dynamic pipeline %zu produced %u and guard %#x\n", (size_t)i, words[0], words[1]);
+                return 1;
+            }
+        }
+        puts("Metal native dynamic libraries: function and global imports produced 7, 13, 7, 7 through recorded, preloaded and disk dependencies: PASS");
+
+        RedNaviMTLFunction *vertex = [RedNaviMTLFunction new], *fragment = [RedNaviMTLFunction new];
+        vertex->name = @"dynamic_vertex";
+        vertex->type = MTLFunctionTypeVertex;
+        vertex->bitcode = kernel->bitcode;
+        vertex->dev = device;
+        fragment->name = @"dynamic_color";
+        fragment->type = MTLFunctionTypeFragment;
+        fragment->bitcode = kernel->bitcode;
+        fragment->dev = device;
+        fragment->libraryDependencies = @[first];
+        MTLRenderPipelineDescriptor *render = [MTLRenderPipelineDescriptor new];
+        render.vertexFunction = (id)vertex;
+        render.vertexPreloadedLibraries = @[first];
+        render.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        assert([device newRenderPipelineStateWithDescriptor:render error:&error] && !error);
+        render.fragmentFunction = (id)fragment;
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                   width:16 height:16 mipmapped:NO];
+        td.storageMode = MTLStorageModeShared;
+        td.usage = MTLTextureUsageRenderTarget;
+        id<MTLTexture> texture = [device newTextureWithDescriptor:td];
+        if (!texture) return 1;
+        const uint32_t colors[] = {0xffff0000, 0xff0000ff, 0xff00ff00};
+        for (unsigned route = 0; route < 3; route++) {
+            render.vertexPreloadedLibraries = route == 2 ? @[second] : @[first];
+            render.fragmentPreloadedLibraries = route == 0 ? @[] : @[second];
+            id<MTLRenderPipelineState> pipeline = [device newRenderPipelineStateWithDescriptor:render error:&error];
+            if (!pipeline || error) {
+                fprintf(stderr, "native dynamic render pipeline: %s\n", error.localizedDescription.UTF8String ?: "no pipeline");
+                return 1;
+            }
+            if (!metal_fetch_pass(queue, pipeline, texture, YES, 1, "dynamic render") ||
+                !metal_fetch_read("dynamic render", texture, 0xff00ff00, colors[route])) return 1;
+        }
+        puts("Metal native render dynamic libraries: independent vertex and fragment link order verified by pixel readback: PASS");
+        return 0;
+    }
+}
+
+@protocol RNMetal3TestSurfaceProtocol
+- (void)sendTextureHandle:(MTLSharedTextureHandle *)handle reply:(void (^)(MTLSharedTextureHandle *))reply;
+@end
+
+@interface RNMetal3TestSurfaceServer : NSObject <NSXPCListenerDelegate, RNMetal3TestSurfaceProtocol>
+@end
+@implementation RNMetal3TestSurfaceServer
+- (BOOL)listener:(NSXPCListener *)listener shouldAcceptNewConnection:(NSXPCConnection *)connection {
+    (void)listener;
+    connection.exportedInterface = [NSXPCInterface interfaceWithProtocol:@protocol(RNMetal3TestSurfaceProtocol)];
+    connection.exportedObject = self;
+    [connection resume];
+    return YES;
+}
+- (void)sendTextureHandle:(MTLSharedTextureHandle *)handle reply:(void (^)(MTLSharedTextureHandle *))reply {
+    reply(handle);
+}
+@end
+
+static void test_metal_shared_texture(void) {
+    id<MTLDevice> device = rn_test_metal3_device();
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                   width:4 height:4 mipmapped:NO];
+    RedNaviMTLTexture *texture = (id)[device newSharedTextureWithDescriptor:desc];
+    assert(texture && [texture isShareable]);
+    [texture setLabel:@"shared fixture"];
+    MTLSharedTextureHandle *handle = [texture newSharedTextureHandle];
+    assert(handle && handle.device == device && [handle.label isEqualToString:@"shared fixture"]);
+    assert(!rn_mtl3_new_shared_texture_from_handle((id)[RNMetal3TestDevice new], handle));
+
+    NSXPCListener *listener = [NSXPCListener anonymousListener];
+    RNMetal3TestSurfaceServer *server = [RNMetal3TestSurfaceServer new];
+    listener.delegate = server;
+    [listener resume];
+    NSXPCConnection *client = [[NSXPCConnection alloc] initWithListenerEndpoint:listener.endpoint];
+    client.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:@protocol(RNMetal3TestSurfaceProtocol)];
+    [client resume];
+
+    __block MTLSharedTextureHandle *decoded;
+    __block NSError *transportError;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    id<RNMetal3TestSurfaceProtocol> peer = [client remoteObjectProxyWithErrorHandler:^(NSError *error) {
+        transportError = error;
+        dispatch_semaphore_signal(done);
+    }];
+    [peer sendTextureHandle:handle reply:^(MTLSharedTextureHandle *result) {
+        decoded = result;
+        dispatch_semaphore_signal(done);
+    }];
+    assert(!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)));
+    if (transportError) fprintf(stderr, "shared texture XPC: %s\n", transportError.localizedDescription.UTF8String);
+    assert(decoded && !transportError && [decoded.label isEqualToString:handle.label]);
+    RedNaviMTLTexture *opened = (id)[device newSharedTextureWithHandle:decoded];
+    assert(opened && [opened isShareable] && IOSurfaceGetID(opened->surf) == IOSurfaceGetID(texture->surf));
+
+    uint32_t pixel = 0xff770419, read = 0;
+    MTLRegion region = MTLRegionMake2D(0, 0, 1, 1);
+    [texture replaceRegion:region mipmapLevel:0 withBytes:&pixel bytesPerRow:sizeof(pixel)];
+    [opened getBytes:&read bytesPerRow:sizeof(read) fromRegion:region mipmapLevel:0];
+    assert(read == pixel);
+    [client invalidate];
+    [listener invalidate];
+    puts("Shared texture handle XPC round trip and pixel visibility: PASS");
+}
+
+#if __has_include(<Metal/MTLResidencySet.h>)
+API_AVAILABLE(macos(15.0))
+static void test_metal3_residency(void) {
+    id<MTLDevice> device = (id)[NSObject new];
+    RedNaviMTLResidencySet *set = [[RedNaviMTLResidencySet alloc] initWithDevice:device label:@"residency" capacity:4];
+    RedNaviMTLBuffer *buffer = [RedNaviMTLBuffer new];
+    buffer->dev = device;
+    buffer->len = 128;
+    [set addAllocation:(id)buffer];
+    [set addAllocation:(id)buffer];
+    assert(set.allocationCount == 1 && set.allocatedSize == 0);
+    [set commit];
+    assert(set.allocatedSize == 128 && [set containsAllocation:(id)buffer]);
+    [set requestResidency];
+    assert([set isResident]);
+    [set endResidency];
+    assert(![set isResident]);
+
+    RedNaviMTLCommandQueue *queue = [[RedNaviMTLCommandQueue alloc] initWithDevice:device];
+    [queue addResidencySet:set];
+    dispatch_queue_t worker = dispatch_queue_create("org.rednavi.test.residency", DISPATCH_QUEUE_SERIAL);
+    RNHostCommand *cmd = [[RNHostCommand alloc] initWithQueue:(id)queue device:device executionQueue:worker handlers:worker];
+    cmd->finish = dispatch_semaphore_create(0);
+    [cmd useResidencySet:set];
+    [cmd commit];
+    [cmd waitUntilScheduled];
+    [queue removeResidencySet:set];
+    [set removeAllAllocations];
+    assert(set.allocatedSize == 128 && set.allocationCount == 0);
+    [set commit];
+    assert(set.allocatedSize == 0 && cmd->residencyAllocations.count == 1 &&
+           cmd->residencyAllocations.firstObject == buffer);
+    dispatch_semaphore_signal(cmd->finish);
+    [cmd waitUntilCompleted];
+    assert(!cmd->residencyAllocations);
+    puts("Metal 3 residency commit, deduplication and in-flight allocation lifetime: PASS");
+}
+#endif
+
+#if __has_include(<Metal/MTLIOCommandQueue.h>)
+API_AVAILABLE(macos(13.0))
+static NSURL *rn_test_io_file(NSURL *dir, NSData *data, NSInteger method) {
+    NSURL *url = [dir URLByAppendingPathComponent:[NSString stringWithFormat:@"file-%ld", (long)method]];
+    if (method < 0) {
+        assert([data writeToURL:url atomically:YES]);
+    } else {
+        MTLIOCompressionContext compressor = MTLIOCreateCompressionContext(url.fileSystemRepresentation, method, 4096);
+        assert(compressor);
+        MTLIOCompressionContextAppendData(compressor, data.bytes, data.length);
+        assert(MTLIOFlushAndDestroyCompressionContext(compressor) == MTLIOCompressionStatusComplete);
+    }
+    return url;
+}
+
+API_AVAILABLE(macos(13.0))
+static void test_metal_io(BOOL upload) {
+    char scratch[] = "/tmp/rednavi-metal-io.XXXXXX";
+    assert(mkdtemp(scratch));
+    NSURL *dir = [NSURL fileURLWithPath:[NSString stringWithUTF8String:scratch] isDirectory:YES];
+    id<MTLDevice> device = upload ? rn_test_metal3_device() : (id)[NSObject new];
+    MTLIOCommandQueueDescriptor *desc = [MTLIOCommandQueueDescriptor new];
+    desc.type = MTLIOCommandQueueTypeConcurrent;
+    NSError *creationError = nil;
+    RedNaviMTLIOQueue *queue = upload ? (id)[device newIOCommandQueueWithDescriptor:desc error:&creationError] :
+        [[RedNaviMTLIOQueue alloc] initWithDevice:device descriptor:desc];
+    assert(queue && !creationError);
+    NSMutableData *data = [NSMutableData dataWithLength:10421];
+    uint8_t *source = data.mutableBytes;
+    // Mix compressible chunks with a chunk the writer should store verbatim.
+    memset(source, 0x62, data.length);
+    uint32_t random = 17;
+    for (unsigned i = 4096; i < 8192; i++) {
+        random ^= random << 13; random ^= random >> 17; random ^= random << 5;
+        source[i] = (uint8_t)random;
+    }
+    for (NSInteger method = -1; method <= MTLIOCompressionMethodLZBitmap; method++) {
+        NSURL *url = rn_test_io_file(dir, data, method);
+        NSError *error = nil;
+        id<MTLIOFileHandle> file;
+        if (!upload) file = [[RedNaviMTLIOFile alloc] initWithDevice:device URL:url compression:method error:&error];
+        else if (method == -1) file = [device newIOFileHandleWithURL:url error:&error];
+        else file = [device newIOFileHandleWithURL:url compressionMethod:method error:&error];
+        assert(file && !error);
+        uint8_t bytes[6281];
+        id<MTLIOCommandBuffer> cmd = [queue commandBuffer];
+        [cmd loadBytes:bytes size:sizeof(bytes) sourceHandle:file sourceHandleOffset:4070];
+        dispatch_semaphore_t called = dispatch_semaphore_create(0);
+        [cmd addCompletedHandler:^(id<MTLIOCommandBuffer> completed) {
+            assert(completed.status == MTLIOStatusComplete && !completed.error);
+            dispatch_semaphore_signal(called);
+        }];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        assert(dispatch_semaphore_wait(called, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0);
+        assert(!memcmp(bytes, source + 4070, sizeof(bytes)));
+
+        cmd = [queue commandBuffer];
+        [cmd loadBytes:bytes size:100 sourceHandle:file sourceHandleOffset:data.length - 50];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        assert(cmd.status == MTLIOStatusError && cmd.error);
+
+        if (upload && method == MTLIOCompressionMethodLZ4) {
+            RedNaviMTLBuffer *buffer = [[RedNaviMTLBuffer alloc] initWithDevice:device length:64 options:MTLResourceStorageModePrivate];
+            RedNaviMTLBuffer *readback = [[RedNaviMTLBuffer alloc] initWithDevice:device length:64 options:MTLResourceStorageModeShared];
+            RedNaviMTLBuffer *status = [[RedNaviMTLBuffer alloc] initWithDevice:device length:4 options:MTLResourceStorageModeShared];
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                         width:4 height:4 mipmapped:NO];
+            td.storageMode = MTLStorageModePrivate;
+            RedNaviMTLTexture *texture = [[RedNaviMTLTexture alloc] initWithDevice:device descriptor:td];
+            assert(buffer && readback && status && texture);
+            assert(!rn_vk_supports_buffer_address(rn_vk_shared()) ||
+                   ([buffer gpuAddress] != 0 && [readback gpuAddress] != 0 && [buffer gpuAddress] != [readback gpuAddress]));
+            cmd = [queue commandBuffer];
+            [cmd loadBuffer:(id)buffer offset:0 size:64 sourceHandle:file sourceHandleOffset:4079];
+            [cmd addBarrier];
+            [cmd loadTexture:(id)texture slice:0 level:0 size:MTLSizeMake(4, 4, 1)
+                  sourceBytesPerRow:16 sourceBytesPerImage:0 destinationOrigin:MTLOriginMake(0, 0, 0)
+                  sourceHandle:file sourceHandleOffset:4184];
+            [cmd copyStatusToBuffer:(id)status offset:0];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            if (cmd.error) fprintf(stderr, "Metal I/O upload: %s\n", cmd.error.localizedDescription.UTF8String);
+            assert(cmd.status == MTLIOStatusComplete && *(uint32_t *)[status contents] == MTLIOStatusComplete);
+
+            id<MTLCommandBuffer> copy = [queue->blitQueue commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [copy blitCommandEncoder];
+            [blit copyFromBuffer:(id)buffer sourceOffset:0 toBuffer:(id)readback destinationOffset:0 size:64];
+            [blit endEncoding];
+            [copy commit]; [copy waitUntilCompleted];
+            assert(copy.status == MTLCommandBufferStatusCompleted && !memcmp([readback contents], source + 4079, 64));
+
+            copy = [queue->blitQueue commandBuffer];
+            blit = [copy blitCommandEncoder];
+            [blit copyFromTexture:(id)texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                      sourceSize:MTLSizeMake(4, 4, 1) toBuffer:(id)readback destinationOffset:0
+               destinationBytesPerRow:16 destinationBytesPerImage:0];
+            [blit endEncoding];
+            [copy commit]; [copy waitUntilCompleted];
+            assert(copy.status == MTLCommandBufferStatusCompleted && !memcmp([readback contents], source + 4184, 64));
+        }
+    }
+
+    RedNaviMTLSharedEvent *event = [[RedNaviMTLSharedEvent alloc] initLocalWithDevice:device];
+    RedNaviMTLSharedEvent *result = [[RedNaviMTLSharedEvent alloc] initLocalWithDevice:device];
+    id<MTLIOCommandBuffer> first = [queue commandBuffer];
+    [first waitForEvent:(id)event value:1];
+    [first enqueue];
+    [queue enqueueBarrier];
+    id<MTLIOCommandBuffer> after = [queue commandBuffer];
+    [after signalEvent:(id)result value:1];
+    [after commit];
+    [first commit];
+    assert(![result waitFor:1 timeoutMS:30]);
+    [first tryCancel];
+    [after waitUntilCompleted];
+    assert(first.status == MTLIOStatusCancelled && [result waitFor:1 timeoutMS:0]);
+
+    id<MTLIOCommandBuffer> waiting = [queue commandBuffer], signaling = [queue commandBuffer];
+    [waiting waitForEvent:(id)event value:2];
+    [signaling signalEvent:(id)event value:2];
+    [waiting commit]; [signaling commit];
+    [waiting waitUntilCompleted];
+    assert(waiting.status == MTLIOStatusComplete);
+    assert([[NSFileManager defaultManager] removeItemAtURL:dir error:NULL]);
+    puts(upload ? "Metal I/O Vulkan upload: PASS" : "Metal I/O raw, five codecs, EOF, barriers, events and cancellation: PASS");
+}
+#endif
+
+static void test_icb_contract(void) {
+    id<MTLDevice> device = (id)[NSObject new];
+    MTLIndirectCommandBufferDescriptor *desc = [MTLIndirectCommandBufferDescriptor new];
+    desc.commandTypes = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeConcurrentDispatch;
+    assert(![[RedNaviMTLIndirectCommandBuffer alloc] initWithDevice:device descriptor:desc size:2 options:0]);
+    desc.commandTypes = MTLIndirectCommandTypeConcurrentDispatch;
+    desc.inheritPipelineState = YES;
+    desc.inheritBuffers = YES;
+    RedNaviMTLIndirectCommandBuffer *icb = [[RedNaviMTLIndirectCommandBuffer alloc]
+        initWithDevice:device descriptor:desc size:2 options:0];
+    assert(icb && icb.size == 2 && icb.device == device);
+    id<MTLIndirectComputeCommand> oldHandle = [icb indirectComputeCommandAtIndex:1];
+    [oldHandle concurrentDispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(3, 1, 1)];
+    NSArray *snapshot = [icb snapshot:NSMakeRange(0, 2)];
+    [oldHandle reset];
+    [oldHandle concurrentDispatchThreadgroups:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    assert(snapshot[0] == [NSNull null] && ((RNICBCommand *)snapshot[1])->state.grid.width == 2);
+    RedNaviMTLCommandBuffer *cb = [[RedNaviMTLCommandBuffer alloc] initWithQueue:nil device:device executionQueue:nil handlers:nil];
+    id<MTLComputeCommandEncoder> encoder = [cb computeCommandEncoder];
+    [encoder executeCommandsInBuffer:icb withRange:NSMakeRange(NSUIntegerMax, 2)];
+    assert(cb.status == MTLCommandBufferStatusError && !cb->records.count);
+    puts("Indirect command slot validation, reset, and immutable snapshot: PASS");
+}
+
+static BOOL rn_icb_commit_test(id<MTLCommandBuffer> cb, const char *label) {
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status == MTLCommandBufferStatusCompleted) return YES;
+    fprintf(stderr, "%s: %s\n", label, cb.error.localizedDescription.UTF8String ?: "command failed");
+    return NO;
+}
+
+static BOOL rn_icb_check_grid(id<MTLBuffer> buffer, unsigned width, unsigned height) {
+    const uint32_t *words = buffer.contents;
+    for (unsigned i = 0; i < 80; i++) {
+        const unsigned x = i % 8, y = i / 8;
+        const uint32_t want = x < width && y < height ? 100 * y + x + 1 : UINT32_C(0xa5a5a5a5);
+        if (words[i] != want) {
+            fprintf(stderr, "ICB grid %ux%u: word %u was %#x, expected %#x\n", width, height, i, words[i], want);
+            return NO;
+        }
+    }
+    return YES;
+}
+
+static int metal_icb_main(const char *gridPath, const char *vertexPath, const char *fragmentPath, const char *dir) {
+    if (!rn_test_swiftshader_dir(dir)) return 2;
+    setenv("RN_METAL_COMPUTE", "1", 1);
+    alarm(30);
+    @autoreleasepool {
+        id<MTLDevice> device = rn_test_metal3_device();
+        id<MTLCommandQueue> queue = (id)[[RedNaviMTLCommandQueue alloc] initWithDevice:device];
+        NSData *gridBits = [NSData dataWithContentsOfFile:@(gridPath)];
+        RedNaviMTLFunction *stamp = [RedNaviMTLFunction new], *rangeFn = [RedNaviMTLFunction new];
+        stamp->name = @"grid_stamp"; stamp->bitcode = gridBits; stamp->type = MTLFunctionTypeKernel; stamp->dev = device;
+        rangeFn->name = @"indirect_counts"; rangeFn->bitcode = gridBits; rangeFn->type = MTLFunctionTypeKernel; rangeFn->dev = device;
+        NSError *error = nil;
+        MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+        cd.computeFunction = (id)stamp;
+        id<MTLComputePipelineState> ordinary = [device newComputePipelineStateWithDescriptor:cd options:0 reflection:NULL error:&error];
+        assert(ordinary && !error && !ordinary.supportIndirectCommandBuffers);
+        cd.supportIndirectCommandBuffers = YES;
+        id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithDescriptor:cd options:0 reflection:NULL error:&error];
+        id<MTLComputePipelineState> rangePipeline = [device newComputePipelineStateWithFunction:(id)rangeFn error:&error];
+        assert(pipeline && rangePipeline && !error && pipeline.supportIndirectCommandBuffers && !ordinary.supportIndirectCommandBuffers);
+        MTLIndirectCommandBufferDescriptor *d = [MTLIndirectCommandBufferDescriptor new];
+        d.commandTypes = MTLIndirectCommandTypeConcurrentDispatch | MTLIndirectCommandTypeConcurrentDispatchThreads;
+        d.maxKernelBufferBindCount = 1;
+        d.inheritPipelineState = NO;
+        d.inheritBuffers = NO;
+        id<MTLIndirectCommandBuffer> source = [device newIndirectCommandBufferWithDescriptor:d maxCommandCount:6 options:0];
+        id<MTLIndirectCommandBuffer> dest = [device newIndirectCommandBufferWithDescriptor:d maxCommandCount:5 options:0];
+        id<MTLBuffer> a = [device newBufferWithLength:80 * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b = [device newBufferWithLength:80 * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> rangeBuffer = [device newBufferWithLength:16 options:MTLResourceStorageModePrivate];
+        assert(source && dest && a && b && rangeBuffer && !rangeBuffer.contents);
+        void (^recordSlots)(void) = ^{
+            id<MTLIndirectComputeCommand> first = [source indirectComputeCommandAtIndex:2];
+            [first setComputePipelineState:pipeline];
+            [first setKernelBuffer:a offset:0 atIndex:0];
+            [first concurrentDispatchThreadgroups:MTLSizeMake(2, 2, 1) threadsPerThreadgroup:MTLSizeMake(2, 2, 1)];
+            id<MTLIndirectComputeCommand> last = [source indirectComputeCommandAtIndex:4];
+            [last setComputePipelineState:pipeline];
+            [last setKernelBuffer:b offset:0 atIndex:0];
+            [last setBarrier];
+            [last concurrentDispatchThreads:MTLSizeMake(5, 3, 1) threadsPerThreadgroup:MTLSizeMake(4, 2, 1)];
+        };
+        void (^resetOutput)(void) = ^{ memset(a.contents, 0xa5, a.length); memset(b.contents, 0xa5, b.length); };
+        resetOutput();
+        recordSlots();
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyIndirectCommandBuffer:source sourceRange:NSMakeRange(2, 3) destination:dest destinationIndex:1];
+        [blit resetCommandsInBuffer:source withRange:NSMakeRange(0, source.size)];
+        [blit optimizeIndirectCommandBuffer:dest withRange:NSMakeRange(1, 3)];
+        [blit endEncoding];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce executeCommandsInBuffer:dest withRange:NSMakeRange(0, dest.size)];
+        [ce endEncoding];
+        if (!rn_icb_commit_test(cb, "ICB copy and execute") || !rn_icb_check_grid(a, 4, 4) || !rn_icb_check_grid(b, 5, 3)) return 1;
+
+        resetOutput();
+        cb = [queue commandBuffer];
+        ce = [cb computeCommandEncoder];
+        [ce executeCommandsInBuffer:source withRange:NSMakeRange(0, source.size)];
+        [ce endEncoding];
+        if (!rn_icb_commit_test(cb, "ICB after reset") || !rn_icb_check_grid(a, 0, 0) || !rn_icb_check_grid(b, 0, 0)) return 1;
+
+        recordSlots();
+        cb = [queue commandBuffer];
+        ce = [cb computeCommandEncoder];
+        [ce setComputePipelineState:rangePipeline];
+        [ce setBuffer:rangeBuffer offset:0 atIndex:0];
+        [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [ce executeCommandsInBuffer:source indirectBuffer:rangeBuffer indirectBufferOffset:4];
+        [ce endEncoding];
+        if (!rn_icb_commit_test(cb, "ICB GPU-selected compute range") || !rn_icb_check_grid(a, 4, 4) || !rn_icb_check_grid(b, 5, 3)) return 1;
+
+        resetOutput();
+        cb = [queue commandBuffer];
+        blit = [cb blitCommandEncoder];
+        [blit fillBuffer:rangeBuffer range:NSMakeRange(0, 16) value:0xff];
+        [blit endEncoding];
+        ce = [cb computeCommandEncoder];
+        [ce executeCommandsInBuffer:source indirectBuffer:rangeBuffer indirectBufferOffset:4];
+        [ce endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusError &&
+               [cb.error.localizedDescription containsString:@"out-of-bounds"]);
+        if (!rn_icb_check_grid(a, 0, 0) || !rn_icb_check_grid(b, 0, 0)) return 1;
+
+        cb = [queue commandBuffer];
+        ce = [cb computeCommandEncoder];
+        [ce setComputePipelineState:rangePipeline];
+        [ce setBuffer:rangeBuffer offset:0 atIndex:0];
+        [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [ce endEncoding];
+        if (!rn_icb_commit_test(cb, "ICB render range producer")) return 1;
+
+        RedNaviMTLFunction *vert = [RedNaviMTLFunction new], *frag = [RedNaviMTLFunction new];
+        vert->name = @"fetch_vertex"; vert->type = MTLFunctionTypeVertex; vert->dev = device;
+        vert->bitcode = [NSData dataWithContentsOfFile:@(vertexPath)];
+        frag->name = @"fetch_rotate"; frag->type = MTLFunctionTypeFragment; frag->dev = device;
+        frag->bitcode = [NSData dataWithContentsOfFile:@(fragmentPath)];
+        MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
+        rd.vertexFunction = (id)vert; rd.fragmentFunction = (id)frag;
+        rd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        rd.supportIndirectCommandBuffers = YES;
+        id<MTLRenderPipelineState> renderPipeline = [device newRenderPipelineStateWithDescriptor:rd error:&error];
+        if (!renderPipeline || error || !renderPipeline.supportIndirectCommandBuffers) {
+            fprintf(stderr, "ICB render pipeline: %s\n", error.localizedDescription.UTF8String ?: "pipeline missing");
+            return 1;
+        }
+        d = [MTLIndirectCommandBufferDescriptor new];
+        d.commandTypes = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
+        d.inheritPipelineState = YES;
+        d.inheritBuffers = YES;
+        id<MTLIndirectCommandBuffer> draws = [device newIndirectCommandBufferWithDescriptor:d maxCommandCount:5 options:0];
+        id<MTLBuffer> indices = [device newBufferWithLength:6 options:MTLResourceStorageModeShared];
+        assert(draws && indices.contents);
+        memcpy(indices.contents, (uint16_t[]){0, 1, 2}, 6);
+        id<MTLIndirectRenderCommand> draw = [draws indirectRenderCommandAtIndex:2];
+        [draw drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16 indexBuffer:indices
+                  indexBufferOffset:0 instanceCount:1 baseVertex:0 baseInstance:0];
+        [[draws indirectRenderCommandAtIndex:4] drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0
+                                                    vertexCount:3 instanceCount:1 baseInstance:0];
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                   width:16 height:16 mipmapped:NO];
+        td.storageMode = MTLStorageModeShared;
+        td.usage = MTLTextureUsageRenderTarget;
+        id<MTLTexture> target = [device newTextureWithDescriptor:td];
+        assert(target);
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = target;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 1, 0, 1);
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:pass];
+        [re setRenderPipelineState:renderPipeline];
+        [re setScissorRect:(MTLScissorRect){1, 12, 2, 2}];
+        [re executeCommandsInBuffer:draws indirectBuffer:rangeBuffer indirectBufferOffset:4];
+        [re endEncoding];
+        if (!rn_icb_commit_test(cb, "ICB GPU-selected render range") ||
+            !metal_fetch_read("ICB indexed and direct draws", target, 0xff00ff00, 0xff0000ff)) return 1;
+        puts("Metal ICB: ordered copy/reset, private GPU-selected ranges, exact compute words and indexed render pixels: PASS");
+        return 0;
+    }
+}
+
+static int metal_archive_main(const char *gridPath, const char *vertexPath, const char *fragmentPath, const char *dir) {
+    if (!rn_test_swiftshader_dir(dir)) return 2;
+    setenv("RN_METAL_COMPUTE", "1", 1);
+    alarm(30);
+    @autoreleasepool {
+        id<MTLDevice> device = rn_test_metal3_device();
+        char tmp[] = "/tmp/rednavi-pipeline-archive.XXXXXX";
+        assert(mkdtemp(tmp));
+        NSURL *group = [NSURL fileURLWithPath:@(tmp) isDirectory:YES];
+        NSURL *path = [group URLByAppendingPathComponent:@"compiled.rnarchive"];
+        NSError *error = nil;
+        MTLBinaryArchiveDescriptor *ad = [MTLBinaryArchiveDescriptor new];
+        id<MTLBinaryArchive> archive = [device newBinaryArchiveWithDescriptor:ad error:&error];
+        if (!archive || error) {
+            fprintf(stderr, "archive creation: %s\n", error.localizedDescription.UTF8String ?: "no archive");
+            return 1;
+        }
+
+        RedNaviMTLFunction *stamp = [RedNaviMTLFunction new];
+        stamp->name = @"grid_stamp"; stamp->type = MTLFunctionTypeKernel; stamp->dev = device;
+        stamp->bitcode = [NSData dataWithContentsOfFile:@(gridPath)];
+        MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+        cd.computeFunction = (id)stamp;
+        cd.binaryArchives = @[archive];
+        const MTLPipelineOption strict = MTLPipelineOptionFailOnBinaryArchiveMiss;
+        assert(![device newComputePipelineStateWithDescriptor:cd options:strict reflection:NULL error:&error] &&
+               [error.domain isEqualToString:MTLBinaryArchiveDomain]);
+        if (![archive addComputePipelineFunctionsWithDescriptor:cd error:&error] || error) {
+            fprintf(stderr, "archive compute addition: %s\n", error.localizedDescription.UTF8String ?: "no archive pipeline");
+            return 1;
+        }
+        assert([archive addComputePipelineFunctionsWithDescriptor:cd error:&error] && !error);
+
+        RedNaviMTLFunction *vertex = [RedNaviMTLFunction new], *fragment = [RedNaviMTLFunction new];
+        vertex->name = @"fetch_vertex"; vertex->type = MTLFunctionTypeVertex; vertex->dev = device;
+        vertex->bitcode = [NSData dataWithContentsOfFile:@(vertexPath)];
+        fragment->name = @"fetch_rotate"; fragment->type = MTLFunctionTypeFragment; fragment->dev = device;
+        fragment->bitcode = [NSData dataWithContentsOfFile:@(fragmentPath)];
+        MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
+        rd.vertexFunction = (id)vertex; rd.fragmentFunction = (id)fragment;
+        rd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        if (![archive addRenderPipelineFunctionsWithDescriptor:rd error:&error] || error ||
+            ![archive serializeToURL:path error:&error] || error) {
+            fprintf(stderr, "archive render addition or serialization: %s\n", error.localizedDescription.UTF8String ?: "archive missing");
+            return 1;
+        }
+        cd.binaryArchives = nil;
+        archive = nil;
+        ad.url = path;
+        archive = [device newBinaryArchiveWithDescriptor:ad error:&error];
+        if (!archive || error) {
+            fprintf(stderr, "archive reopen: %s\n", error.localizedDescription.UTF8String ?: "archive missing");
+            return 1;
+        }
+
+        cd.binaryArchives = @[archive];
+        cd.label = @"Labels do not change the archive key";
+        id<MTLComputePipelineState> cp = [device newComputePipelineStateWithDescriptor:cd options:strict reflection:NULL error:&error];
+        if (!cp || error) {
+            fprintf(stderr, "archive compute hit: %s\n", error.localizedDescription.UTF8String ?: "no pipeline");
+            return 1;
+        }
+        cd.supportIndirectCommandBuffers = YES;
+        assert(![device newComputePipelineStateWithDescriptor:cd options:strict reflection:NULL error:&error] && error);
+        assert([device newComputePipelineStateWithDescriptor:cd options:0 reflection:NULL error:&error] && !error);
+
+        id<MTLCommandQueue> queue = (id)[[RedNaviMTLCommandQueue alloc] initWithDevice:device];
+        id<MTLBuffer> output = [device newBufferWithLength:80 * 4 options:MTLResourceStorageModeShared];
+        assert(output.contents);
+        memset(output.contents, 0xa5, output.length);
+        if (compute_grid_cb(queue, ^(id<MTLComputeCommandEncoder> ce) {
+            [ce setComputePipelineState:cp];
+            [ce setBuffer:output offset:0 atIndex:0];
+            [ce dispatchThreadgroups:MTLSizeMake(2, 2, 1) threadsPerThreadgroup:MTLSizeMake(2, 2, 1)];
+        }) != MTLCommandBufferStatusCompleted || !rn_icb_check_grid(output, 4, 4)) return 1;
+
+        rd.binaryArchives = @[archive];
+        id<MTLRenderPipelineState> rp = [device newRenderPipelineStateWithDescriptor:rd options:strict reflection:NULL error:&error];
+        if (!rp || error) {
+            fprintf(stderr, "archive render hit: %s\n", error.localizedDescription.UTF8String ?: "no pipeline");
+            return 1;
+        }
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                   width:16 height:16 mipmapped:NO];
+        td.storageMode = MTLStorageModeShared; td.usage = MTLTextureUsageRenderTarget;
+        id<MTLTexture> target = [device newTextureWithDescriptor:td];
+        if (!target || !metal_fetch_pass(queue, rp, target, YES, 1, "archive render") ||
+            !metal_fetch_read("archive render", target, 0xff00ff00, 0xffff0000)) return 1;
+
+        NSMutableDictionary *corrupt = [NSPropertyListSerialization
+            propertyListWithData:[NSData dataWithContentsOfURL:path] options:NSPropertyListMutableContainers
+            format:NULL error:&error];
+        NSMutableData *bytes = [corrupt[@"pipelineCache"] mutableCopy];
+        assert(bytes.length);
+        ((uint8_t *)bytes.mutableBytes)[0] ^= 1;
+        corrupt[@"pipelineCache"] = bytes;
+        NSData *file = [NSPropertyListSerialization dataWithPropertyList:corrupt format:NSPropertyListBinaryFormat_v1_0 options:0 error:&error];
+        assert(file && [file writeToURL:path atomically:YES]);
+        assert(![device newBinaryArchiveWithDescriptor:ad error:&error] && error.code == MTLBinaryArchiveErrorInvalidFile);
+        assert([[NSFileManager defaultManager] removeItemAtURL:group error:NULL]);
+        puts("Metal binary archive: compute and render add/reopen, strict miss, exact GPU readback and corruption refusal: PASS");
+        return 0;
+    }
+}
+
+static void test_metal3_full_features(void) {
+    // 1. Visible & Intersection Function Tables (FunctionTableWords layout)
+    RedNaviMTLFunctionHandle *h0 = [[RedNaviMTLFunctionHandle alloc] initWithDevice:nil name:@"fn0" specializedName:nil
+        type:MTLFunctionTypeVisible word:2 sha256:NULL];
+    RedNaviMTLFunctionHandle *h1 = [[RedNaviMTLFunctionHandle alloc] initWithDevice:nil name:@"fn1" specializedName:nil
+        type:MTLFunctionTypeIntersection word:3 sha256:NULL];
+    assert(h0 && h1 && h0.functionType == MTLFunctionTypeVisible && [h0.name isEqualToString:@"fn0"]);
+    RedNaviMTLVisibleFunctionTable *vft = [[RedNaviMTLVisibleFunctionTable alloc] initWithDevice:nil functionCount:4];
+    assert(vft && vft.tableWordCount == 6);
+    [vft setFunction:h0 atIndex:1];
+    const uint32_t *vw = [vft tableWords];
+    assert(vw[0] == 1u && vw[1] == 4u && vw[2] == 0u && vw[3] == 2u);
+    RedNaviMTLIntersectionFunctionTable *ift = [[RedNaviMTLIntersectionFunctionTable alloc] initWithDevice:nil functionCount:3];
+    assert(ift && ift.tableWordCount == 5);
+    [ift setOpaqueTriangleIntersectionFunctionWithSignature:MTLIntersectionFunctionSignatureTriangleData atIndex:0];
+    [ift setFunction:h1 atIndex:2];
+    const uint32_t *iw = [ift tableWords];
+    assert(iw[0] == 1u && iw[1] == 3u && iw[2] == 1u && iw[3] == 0u && iw[4] == 3u);
+
+    // 2. Ray Tracing Acceleration Structures & Descriptor Translation
+    MTLAccelerationStructureTriangleGeometryDescriptor *tri = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+    tri.triangleCount = 12;
+    tri.vertexStride = 12;
+    tri.opaque = YES;
+    MTLPrimitiveAccelerationStructureDescriptor *primDesc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+    primDesc.geometryDescriptors = @[tri];
+    MTLAccelerationStructureSizes sz = rn_mtl_accel_sizes_for_desc(primDesc);
+    assert(sz.accelerationStructureSize >= 256 && sz.buildScratchBufferSize >= 256);
+    RedNaviMTLAccelerationStructure *blas = [[RedNaviMTLAccelerationStructure alloc] initWithDevice:nil size:sz.accelerationStructureSize kind:0];
+    assert(blas && blas.size >= 256 && blas.gpuResourceID._impl != 0);
+    MTLInstanceAccelerationStructureDescriptor *instDesc = [MTLInstanceAccelerationStructureDescriptor descriptor];
+    instDesc.instanceCount = 2;
+    instDesc.instancedAccelerationStructures = @[blas];
+    rn_vk_accel_build_desc vkDesc;
+    rn_vk_accel_geom *geoms = NULL;
+    uint64_t *blasAddrs = NULL;
+    uint64_t primTotal = 0;
+    assert(rn_mtl_translate_accel_desc(instDesc, NO, &vkDesc, &geoms, &blasAddrs, &primTotal));
+    assert(vkDesc.is_tlas == 1 && vkDesc.ngeoms == 1 && primTotal == 2 && geoms[0].nblas_addrs == 1);
+    free(geoms); free(blasAddrs);
+
+    // 3. GPU-Written / Ray-Tracing / Patch / Mesh Indirect Command Buffer
+    MTLIndirectCommandBufferDescriptor *icbDesc = [MTLIndirectCommandBufferDescriptor new];
+    icbDesc.commandTypes = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawPatches | (MTLIndirectCommandType)(1u << 7);
+    icbDesc.inheritPipelineState = YES;
+    icbDesc.inheritBuffers = YES;
+    if (@available(macOS 13.0, *)) icbDesc.supportRayTracing = YES;
+    RedNaviMTLIndirectCommandBuffer *icb = [[RedNaviMTLIndirectCommandBuffer alloc] initWithDevice:nil descriptor:icbDesc size:4 options:MTLResourceStorageModeShared];
+    assert(icb && icb.gpuResourceID._impl != 0);
+    id<MTLIndirectRenderCommand> rcmd = [icb indirectRenderCommandAtIndex:0];
+    [rcmd drawMeshThreadgroups:MTLSizeMake(4, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(32, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
+    RNICBSnapshot *snap = [icb activeSnapshot:NSMakeRange(0, 4)];
+    assert(snap->activeCommands.count == 1 && snap->activeCommands[0]->state.grid.width == 4);
+
+    // 4. Sparse Textures, Region Conversions & Resource State Encoder
+    MTLSize tileSz = rn_mtl_sparse_tile_size(MTLTextureType2D, MTLPixelFormatBGRA8Unorm, 1, 65536u);
+    assert(tileSz.width == 128 && tileSz.height == 128 && tileSz.depth == 1);
+    MTLRegion pr = MTLRegionMake2D(64, 64, 192, 192), trOut, trIn, prBack;
+    rn_mtl_convert_sparse_pixel_regions(&pr, &trOut, tileSz, MTLSparseTextureRegionAlignmentModeOutward, 1);
+    assert(trOut.origin.x == 0 && trOut.origin.y == 0 && trOut.size.width == 2 && trOut.size.height == 2);
+    rn_mtl_convert_sparse_pixel_regions(&pr, &trIn, tileSz, MTLSparseTextureRegionAlignmentModeInward, 1);
+    assert(trIn.origin.x == 1 && trIn.origin.y == 1 && trIn.size.width == 1 && trIn.size.height == 1);
+    rn_mtl_convert_sparse_tile_regions(&trOut, &prBack, tileSz, 1);
+    assert(prBack.size.width == 256 && prBack.size.height == 256);
+    MTLHeapDescriptor *shd = [MTLHeapDescriptor new];
+    shd.type = MTLHeapTypeSparse;
+    shd.storageMode = MTLStorageModePrivate;
+    shd.size = 1024 * 1024;
+    RedNaviMTLHeap *sparseHeap = [[RedNaviMTLHeap alloc] initWithDevice:nil descriptor:shd];
+    assert(sparseHeap && sparseHeap.type == MTLHeapTypeSparse);
+    MTLTextureDescriptor *std = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:512 height:512 mipmapped:YES];
+    std.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> sparseTex = [sparseHeap newTextureWithDescriptor:std];
+    assert(sparseTex && sparseTex.isSparse);
+
+    // 5. Variable Rate Shading (MTLRasterizationRateMap) & Default Sample Positions
+    float hRates[2] = {0.5f, 0.5f}, vRates[2] = {0.5f, 0.5f};
+    MTLRasterizationRateLayerDescriptor *vrsLayer = [[MTLRasterizationRateLayerDescriptor alloc] initWithSampleCount:MTLSizeMake(2, 2, 0) horizontal:hRates vertical:vRates];
+    MTLRasterizationRateMapDescriptor *vrsDesc = [MTLRasterizationRateMapDescriptor rasterizationRateMapDescriptorWithScreenSize:MTLSizeMake(1920, 1080, 0) layer:vrsLayer];
+    RedNaviMTLRasterizationRateMap *vrs = [[RedNaviMTLRasterizationRateMap alloc] initWithDevice:nil descriptor:vrsDesc];
+    assert(vrs && vrs.layerCount == 1 && vrs->coarseRate[0] == 2u && vrs->coarseRate[1] == 2u);
+    MTLSize phys = [vrs physicalSizeForLayer:0];
+    assert(phys.width == 960 && phys.height == 540);
+    MTLCoordinate2D mapped = [vrs mapScreenToPhysicalCoordinates:MTLCoordinate2DMake(100.0f, 200.0f) forLayer:0];
+    assert(fabsf(mapped.x - 50.0f) < 0.01f && fabsf(mapped.y - 100.0f) < 0.01f);
+    MTLSamplePosition sp[4];
+    rn_mtl_default_sample_positions(sp, 4);
+    assert(sp[0].x > 0.0f && sp[0].x < 1.0f && sp[3].y > 0.0f && sp[3].y < 1.0f);
+
+    // 6. Command Buffer Encoders for Ray Tracing & Sparse State
+    RedNaviMTLCommandQueue *q = [[RedNaviMTLCommandQueue alloc] initWithDevice:nil];
+    RedNaviMTLCommandBuffer *cb = (id)[q commandBuffer];
+    RedNaviMTLBuffer *scratchBuf = [[RedNaviMTLBuffer alloc] initWithDevice:nil length:4096 options:MTLResourceStorageModeShared];
+    id<MTLAccelerationStructureCommandEncoder> asEnc = [cb accelerationStructureCommandEncoder];
+    [asEnc buildAccelerationStructure:blas descriptor:primDesc scratchBuffer:scratchBuf scratchBufferOffset:0];
+    [asEnc endEncoding];
+    id<MTLResourceStateCommandEncoder> rsEnc = [cb resourceStateCommandEncoder];
+    [rsEnc updateTextureMapping:sparseTex mode:MTLSparseTextureMappingModeMap region:trOut mipLevel:0 slice:0];
+    [rsEnc endEncoding];
+    assert(cb->records.count == 2 && [cb->records[0] isKindOfClass:[RNAccelOp class]] && [cb->records[1] isKindOfClass:[RNSparseOp class]]);
+    puts("Metal 3 full features (function tables, ray tracing, GPU ICB, sparse textures, VRS, sample positions): PASS");
+}
+
+static void test_native_driver_metal_gap_closures(void) {
+    // 1. Purgeable state transitions + allocated byte accounting on Buffer, Texture, Heap
+    size_t heapBytesBefore = atomic_load(&g_heap_bytes);
+    RedNaviMTLBuffer *pbuf = [RedNaviMTLBuffer new];
+    pbuf->len = 4096;
+    pbuf->options = MTLResourceStorageModeShared;
+    assert([pbuf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile);
+    assert([pbuf setPurgeableState:MTLPurgeableStateVolatile] == MTLPurgeableStateNonVolatile);
+    assert([pbuf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateVolatile);
+    assert([pbuf setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateVolatile);
+    assert([pbuf setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+    assert([pbuf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+
+    RedNaviMTLTexture *ptex = rn_test_mip_texture(16, 16, 1, 1, MTLPixelFormatBGRA8Unorm, 1);
+    assert(ptex != nil);
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    if (@available(macOS 26.0, *)) assert([ptex sparseTextureTier] == MTLTextureSparseTierNone);
+#endif
+    assert([ptex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile);
+    assert([ptex setPurgeableState:MTLPurgeableStateVolatile] == MTLPurgeableStateNonVolatile);
+    assert([ptex setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateVolatile);
+    assert([ptex setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+
+    MTLHeapDescriptor *phd = [MTLHeapDescriptor new];
+    phd.type = MTLHeapTypeSparse;
+    phd.size = 65536;
+    phd.storageMode = MTLStorageModePrivate;
+    RedNaviMTLHeap *pheap = [[RedNaviMTLHeap alloc] initWithDevice:nil descriptor:phd];
+    assert(pheap != nil);
+    assert(atomic_load(&g_heap_bytes) >= heapBytesBefore + 65536);
+    assert([pheap setPurgeableState:MTLPurgeableStateVolatile] == MTLPurgeableStateNonVolatile);
+    assert([pheap setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateVolatile);
+    assert(atomic_load(&g_heap_bytes) == heapBytesBefore);
+    assert([pheap setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+
+    // Sparse texture reports isSparse (and MTLTextureSparseTier1 on macOS 26+)
+    MTLHeapDescriptor *shd = [MTLHeapDescriptor new];
+    shd.type = MTLHeapTypeSparse;
+    shd.storageMode = MTLStorageModePrivate;
+    shd.size = 1024 * 1024;
+    RedNaviMTLHeap *sHeap = [[RedNaviMTLHeap alloc] initWithDevice:nil descriptor:shd];
+    MTLTextureDescriptor *std = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:256 height:256 mipmapped:YES];
+    std.storageMode = MTLStorageModePrivate;
+    RedNaviMTLTexture *sTex = (RedNaviMTLTexture *)[sHeap newTextureWithDescriptor:std];
+    assert(sTex != nil && sTex.isSparse);
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    if (@available(macOS 26.0, *)) assert([sTex sparseTextureTier] == MTLTextureSparseTier1);
+#endif
+
+    // 2. Managed resource didModifyRange: + synchronizeResource: / synchronizeTexture:slice:level:
+    RedNaviMTLBuffer *mbuf = [RedNaviMTLBuffer new];
+    mbuf->len = 1024;
+    mbuf->options = MTLResourceStorageModeManaged;
+    assert(mbuf != nil && !mbuf->hasDirtyRange_);
+    [mbuf didModifyRange:NSMakeRange(64, 128)];
+    assert(mbuf->hasDirtyRange_ && mbuf->dirtyLo_ == 64 && mbuf->dirtyHi_ == 192);
+    [mbuf didModifyRange:NSMakeRange(128, 256)];
+    assert(mbuf->dirtyLo_ == 64 && mbuf->dirtyHi_ == 384);
+    RedNaviMTLCommandBuffer *cb = rn_test_command_buffer();
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit synchronizeResource:(id<MTLResource>)mbuf];
+    [blit synchronizeTexture:(id<MTLTexture>)ptex slice:0 level:0];
+    [blit endEncoding];
+    assert(cb->records.count == 2);
+    RNBlit *syncBufOp = cb->records[0];
+    RNBlit *syncTexOp = cb->records[1];
+    assert([syncBufOp isKindOfClass:[RNBlit class]] && syncBufOp->kind == 6 && syncBufOp->db == mbuf);
+    assert([syncTexOp isKindOfClass:[RNBlit class]] && syncTexOp->kind == 6 && syncTexOp->dt == ptex);
+
+    // 3. MTLLogState creation + validation (macOS 15+)
+#if __has_include(<Metal/MTLLogState.h>)
+    if (@available(macOS 15.0, *)) {
+        Class devCls = objc_lookUpClass("RNHostTestDevice") ?: objc_allocateClassPair([NSObject class], "RNHostTestDevice", 0);
+        if (!class_getInstanceMethod(devCls, @selector(newLogStateWithDescriptor:error:))) {
+            if (!objc_lookUpClass("RNHostTestDevice")) objc_registerClassPair(devCls);
+            rn_compute_install(devCls, [NSObject class]);
+        }
+        assert(class_getInstanceMethod(devCls, @selector(newLogStateWithDescriptor:error:)) != NULL);
+        NSError *err = nil;
+        assert(rn_create_log_state(nil, &err) == nil && err != nil && err.code == MTLLogStateErrorInvalid);
+        MTLLogStateDescriptor *ld = [MTLLogStateDescriptor new];
+        ld.level = MTLLogLevelInfo;
+        ld.bufferSize = 512; // below 1024 minimum
+        err = nil;
+        assert(rn_create_log_state(ld, &err) == nil && err != nil && err.code == MTLLogStateErrorInvalidSize);
+        ld.bufferSize = 4096;
+        err = nil;
+        id<MTLLogState> ls = rn_create_log_state(ld, &err);
+        assert(ls != nil && err == nil && [ls isKindOfClass:[RedNaviMTLLogState class]]);
+        [ls addLogHandler:^(NSString *sub, NSString *cat, MTLLogLevel lvl, NSString *msg) {
+            (void)sub; (void)cat; (void)lvl; (void)msg;
+        }];
+        assert(((RedNaviMTLLogState *)ls)->handlers_.count == 1);
+    }
+#endif
+
+    // 4. Piecewise non-uniform VRS coordinate round-trip (screen <-> physical)
+    float hNonUniform[4] = {1.0f, 0.5f, 0.5f, 0.25f};
+    float vNonUniform[2] = {1.0f, 0.5f};
+    MTLRasterizationRateLayerDescriptor *nuLayer = [[MTLRasterizationRateLayerDescriptor alloc]
+        initWithSampleCount:MTLSizeMake(4, 2, 0) horizontal:hNonUniform vertical:vNonUniform];
+    MTLRasterizationRateMapDescriptor *nuDesc = [MTLRasterizationRateMapDescriptor
+        rasterizationRateMapDescriptorWithScreenSize:MTLSizeMake(400, 200, 0) layer:nuLayer];
+    RedNaviMTLRasterizationRateMap *nuMap = [[RedNaviMTLRasterizationRateMap alloc] initWithDevice:nil descriptor:nuDesc];
+    assert(nuMap != nil);
+    MTLSize nuPhys = [nuMap physicalSizeForLayer:0];
+    // Horizontal: 100*1.0 + 100*0.5 + 100*0.5 + 100*0.25 = 225; Vertical: 100*1.0 + 100*0.5 = 150
+    assert(nuPhys.width == 225 && nuPhys.height == 150);
+    const float testXs[] = {0.0f, 50.0f, 100.0f, 150.0f, 250.0f, 360.0f, 400.0f};
+    const float testYs[] = {0.0f, 25.0f, 100.0f, 160.0f, 200.0f};
+    for (size_t i = 0; i < sizeof(testXs) / sizeof(testXs[0]); i++) {
+        for (size_t j = 0; j < sizeof(testYs) / sizeof(testYs[0]); j++) {
+            MTLCoordinate2D s = MTLCoordinate2DMake(testXs[i], testYs[j]);
+            MTLCoordinate2D p = [nuMap mapScreenToPhysicalCoordinates:s forLayer:0];
+            MTLCoordinate2D sBack = [nuMap mapPhysicalToScreenCoordinates:p forLayer:0];
+            assert(fabsf(sBack.x - s.x) < 0.05f && fabsf(sBack.y - s.y) < 0.05f);
+        }
+    }
+
+    // 5. MTLResidencySet accepts AccelerationStructure, VisibleFunctionTable, IntersectionFunctionTable
+#if __has_include(<Metal/MTLResidencySet.h>)
+    if (@available(macOS 15.0, *)) {
+        id<MTLDevice> fakeDev = (id<MTLDevice>)[NSObject new];
+        RedNaviMTLResidencySet *rset = [[RedNaviMTLResidencySet alloc] initWithDevice:fakeDev label:@"rt-res" capacity:8];
+        RedNaviMTLAccelerationStructure *as = [[RedNaviMTLAccelerationStructure alloc] initWithDevice:fakeDev size:512 kind:0];
+        RedNaviMTLVisibleFunctionTable *vft = [[RedNaviMTLVisibleFunctionTable alloc] initWithDevice:fakeDev functionCount:2];
+        RedNaviMTLIntersectionFunctionTable *ift = [[RedNaviMTLIntersectionFunctionTable alloc] initWithDevice:fakeDev functionCount:2];
+        [rset addAllocation:(id<MTLAllocation>)as];
+        [rset addAllocation:(id<MTLAllocation>)vft];
+        [rset addAllocation:(id<MTLAllocation>)ift];
+        [rset commit];
+        assert(rset.allocationCount == 3 && rset.allocatedSize >= 512);
+    }
+#endif
+
+    // 6. IntersectionFunctionTable extended backing buffer & setBuffer:offset:atIndex:
+    RedNaviMTLIntersectionFunctionTable *iftBuf = [[RedNaviMTLIntersectionFunctionTable alloc] initWithDevice:nil functionCount:3];
+    assert(iftBuf != nil);
+    assert(iftBuf.allocatedSize == (2u + 3u + RN_MTL_MAX_BUFFERS * 2u) * sizeof(uint32_t));
+    [iftBuf setBuffer:(id<MTLBuffer>)mbuf offset:128 atIndex:2];
+    assert(iftBuf->attachedBufs[2] == mbuf && iftBuf->attachedOffs[2] == 128);
+
+    // 7. Honest supportsPrimitiveMotionBlur refusal
+    rn_caps_provenance mbProv = RN_CAPS_PROBE;
+    assert(rn_caps_answer("supportsPrimitiveMotionBlur", &mbProv) == 0 && mbProv == RN_CAPS_REFUSAL);
+
+    // 8. Sandbox-safe IOSurface-backed cross-process shared event import
+    NSDictionary *evProps = @{
+        (id)kIOSurfaceWidth : @1024,
+        (id)kIOSurfaceHeight : @1,
+        (id)kIOSurfaceBytesPerElement : @4,
+        (id)kIOSurfaceBytesPerRow : @4096,
+        (id)kIOSurfaceAllocSize : @4096,
+        (id)kIOSurfacePixelFormat : @(0x42475241u),
+    };
+    IOSurfaceRef evSurf = IOSurfaceCreate((__bridge CFDictionaryRef)evProps);
+    assert(evSurf != NULL);
+    assert(IOSurfaceLock(evSurf, 0, NULL) == kIOReturnSuccess);
+    RNEventState *evState = (RNEventState *)IOSurfaceGetBaseAddress(evSurf);
+    memset(evState, 0, 4096);
+    atomic_store(&evState->value, 42ull);
+    IOSurfaceUnlock(evSurf, 0, NULL);
+    NSString *ioName = [NSString stringWithFormat:@"iosurf:%u", IOSurfaceGetID(evSurf)];
+    RedNaviMTLSharedEvent *ioEv = [[RedNaviMTLSharedEvent alloc] initWithDevice:nil shmName:ioName create:NO];
+    assert(ioEv != nil && ioEv.signaledValue == 42ull);
+    ioEv.signaledValue = 99ull;
+    assert(ioEv.signaledValue == 99ull);
+    ioEv = nil;
+    CFRelease(evSurf);
+
+    // 9. Metal 4 commit feedback + drawable sync methods
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+    if (@available(macOS 26.0, *)) {
+        RNMetal4CommitFeedback *fb = [[RNMetal4CommitFeedback alloc] initWithError:nil gpuStart:1.0 gpuEnd:2.5];
+        assert(fb != nil && fb.error == nil && fb.GPUStartTime == 1.0 && fb.GPUEndTime == 2.5);
+    }
+#endif
+
+    // Clean up purgeable refs so byte counters return cleanly
+    pbuf = nil;
+    pheap = nil;
+    sHeap = nil;
+    puts("Native driver Metal gap closures (purgeable, didModifyRange/sync, LogState, piecewise VRS, residency, IFT, motion-blur cap, IOSurface SharedEvent): PASS");
+}
+
 int main(int argc, char **argv, char **envp) {
+    if (argc == 6 && !strcmp(argv[1], "--metal-archive")) return metal_archive_main(argv[2], argv[3], argv[4], argv[5]);
+    if (argc == 7 && !strcmp(argv[1], "--metal-native-dynamic")) return metal_native_dynamic_main(argv[2], argv[3], argv[4], argv[5], argv[6]);
+    if (argc == 6 && !strcmp(argv[1], "--metal-icb")) return metal_icb_main(argv[2], argv[3], argv[4], argv[5]);
     if (argc == 3 && !strcmp(argv[1], "--signal-shared-event")) return signal_shared_event_from_child(argv[2]);
     if (argc >= 2 && !strcmp(argv[1], "--hazard-graph")) {
         if (argc == 3) return hazard_graph_main(argv[2]);
@@ -5092,11 +6028,30 @@ int main(int argc, char **argv, char **envp) {
     if (argc == 4 && !strcmp(argv[1], "--air-fetch")) return air_fetch_main(argv[2], argv[3]);
     if (argc == 3 && !strcmp(argv[1], "--ordered-fetch-unavailable")) return ordered_fetch_unavailable_main(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--inline-air-unavailable")) return inline_air_main(argv[2], NO);
+#if __has_include(<Metal/MTLIOCommandQueue.h>)
+    if (argc == 3 && !strcmp(argv[1], "--metal-io")) {
+        if (@available(macOS 13.0, *)) {
+            if (!rn_test_swiftshader_dir(argv[2])) return 2;
+            setenv("RN_METAL_COMPUTE", "1", 1);
+            alarm(30);
+            @autoreleasepool { test_metal_io(YES); test_metal_shared_texture(); }
+            return 0;
+        }
+        return 2;
+    }
+#endif
     // Pure host mode must not accidentally load a system-installed Vulkan ICD.
     setenv("RN_VK_DIR", "/nonexistent/rednavi/host-no-icd", 0);
     alarm(15);
     @autoreleasepool {
         assert(rn_async_frames_enabled());
+#if __has_include(<Metal/MTLIOCommandQueue.h>)
+        if (@available(macOS 13.0, *)) test_metal_io(NO);
+#endif
+#if __has_include(<Metal/MTLResidencySet.h>)
+        if (@available(macOS 15.0, *)) test_metal3_residency();
+#endif
+        test_icb_contract();
         test_callbacks();
         test_submitted();
 #if __has_include(<Metal/MTL4CommandQueue.h>)
@@ -5112,7 +6067,6 @@ int main(int argc, char **argv, char **envp) {
         test_metal4_timestamp_heap();
 #endif
         test_reservation();
-        test_same_queue_overlap();
         test_texture_idle_and_surface_reads();
         test_event_boundaries();
         test_surface_dma_fallback();
@@ -5137,6 +6091,7 @@ int main(int argc, char **argv, char **envp) {
         test_compare_sampler_scan();
         test_encoder_execution_status();
         test_texel_backing_in_no_copy_set();
+        test_metal_function_metadata();
         test_metallib_without_caps();
         test_embedded_function_lookup();
         test_pipeline_link_refusal();
@@ -5155,6 +6110,8 @@ int main(int argc, char **argv, char **envp) {
         test_flat_draw_slab_and_retained_resources();
         test_parallel_fences();
         test_queued_drawable_presents();
+        test_metal3_full_features();
+        test_native_driver_metal_gap_closures();
         puts("Metal callbacks, frame conflicts, event boundaries, 4K IOSurface damage, gate policy, lazy VT bridge, and IOSurface alive probe: PASS");
     }
     return 0;

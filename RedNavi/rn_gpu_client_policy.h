@@ -18,6 +18,22 @@ constexpr bool mayOpen(bool administrator, uint32_t allowAnyone) {
     return administrator || allowAnyone == 1u;
 }
 
+// Safe non-admin admission policy: once device-local VRAM zeroing and per-client
+// VM/privilege isolation are active, standard users may open unprivileged GPU
+// compute/render connections without requiring the legacy rednavi_uc_anyone=1
+// override. Privileged display, scanout, SMU-write, and diagnostic selectors
+// remain strictly gated below.
+constexpr bool mayOpenSafe(bool administrator, uint32_t allowAnyone, bool vramZeroingActive) {
+    return administrator || allowAnyone == 1u || vramZeroingActive;
+}
+
+// Mapping the global boot/diagnostic compute output buffer (RN_UC_MEMORY_COMPUTE_OUT)
+// exposes a single shared page across connections; restrict it to administrators
+// unless explicitly permitted for diagnostics.
+constexpr bool mayMapComputeOut(bool administrator, bool diagOptIn = false) {
+    return administrator || diagOptIn;
+}
+
 // Direct scanout lease acquisition requires a control client and kernel-verified
 // display authority: the task owning the display pipe when registered, or an
 // administrator when no display pipe owner has attached.

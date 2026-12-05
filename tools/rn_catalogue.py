@@ -264,17 +264,20 @@ def run_software_vulkan(cases, logdir, env, only):
         text = log.read()
     # Variants use the same case name with a parenthesized configuration.
     failed = set(re.findall(r"^([A-Za-z0-9_-]+)(?: \([^\n)]*\))?: FAILED\b", text, re.M))
+    skipped = dict(re.findall(r"^([A-Za-z0-9_-]+): SKIPPED \(([^\n]+)\)", text, re.M))
     sections = set(re.findall(r"^== ([A-Za-z0-9_-]+)", text, re.M))
     for c in cases:
         name = c["run"].get("software_vulkan", "")
         if name in failed:
             st = "fail"
+        elif name in skipped:
+            st = "skip"
         elif name in sections:
             st = "pass"
         else:
             st = "skip"
         results[c["id"]] = {"status": st, "duration": None, "log": suitelog,
-                            "note": None if st != "skip" else "section never ran",
+                            "note": None if st != "skip" else skipped.get(name, "section never ran"),
                             "suite_duration": round(suite_dt, 3)}
     return results, rc
 

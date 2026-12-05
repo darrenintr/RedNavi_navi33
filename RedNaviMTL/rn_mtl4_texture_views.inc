@@ -86,14 +86,26 @@ NS_ASSUME_NONNULL_BEGIN
     RNMetal4TextureViewPool *source = (RNMetal4TextureViewPool *)sourcePool;
     @synchronized (_device) {
         NSMutableDictionary<NSNumber *, RedNaviMTLTexture *> *snapshot = [NSMutableDictionary new];
-        for (NSNumber *index in source->views) {
-            const NSUInteger sourceIndex = index.unsignedIntegerValue;
-            if (NSLocationInRange(sourceIndex, sourceRange))
-                snapshot[@(destinationIndex + (sourceIndex - sourceRange.location))] = source->views[index];
+        if (sourceRange.length <= source->views.count) {
+            for (NSUInteger i = 0; i < sourceRange.length; i++) {
+                RedNaviMTLTexture *tex = source->views[@(sourceRange.location + i)];
+                if (tex) snapshot[@(destinationIndex + i)] = tex;
+            }
+        } else {
+            for (NSNumber *index in source->views) {
+                const NSUInteger sourceIndex = index.unsignedIntegerValue;
+                if (NSLocationInRange(sourceIndex, sourceRange))
+                    snapshot[@(destinationIndex + (sourceIndex - sourceRange.location))] = source->views[index];
+            }
         }
-        const NSRange destinationRange = NSMakeRange(destinationIndex, sourceRange.length);
-        for (NSNumber *index in views.allKeys)
-            if (NSLocationInRange(index.unsignedIntegerValue, destinationRange)) [views removeObjectForKey:index];
+        if (sourceRange.length <= views.count) {
+            for (NSUInteger i = 0; i < sourceRange.length; i++)
+                [views removeObjectForKey:@(destinationIndex + i)];
+        } else {
+            const NSRange destinationRange = NSMakeRange(destinationIndex, sourceRange.length);
+            for (NSNumber *index in views.allKeys)
+                if (NSLocationInRange(index.unsignedIntegerValue, destinationRange)) [views removeObjectForKey:index];
+        }
         [views addEntriesFromDictionary:snapshot];
     }
     return (MTLResourceID){_baseResourceID._impl + destinationIndex};

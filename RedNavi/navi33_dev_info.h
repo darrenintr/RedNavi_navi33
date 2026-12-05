@@ -135,9 +135,9 @@ inline bool fillVcnHwIpInfo(drm_amdgpu_info_hw_ip &ip, uint32_t ipType, bool vcn
    return true;
 }
 
-// The video capabilities Linux reports for this card: the decode table is the 192-byte answer to query 0x21
-// in docs/logs/navi33/rx7600-frame121/amdgpu_info_raw.txt, entry by entry. No encode table was captured, so
-// none is claimed: every encode entry stays invalid.
+// The video capabilities Linux reports for Navi 33 (VCN 4.0.4, Linux v6.12 soc21.c
+// vcn_4_0_0_video_codecs_{decode,encode}_array_vcn0; decode also cross-checked against
+// docs/logs/navi33/rx7600-frame121/amdgpu_info_raw.txt query 0x21).
 inline bool fillVcnVideoCaps(drm_amdgpu_info_video_caps &caps, uint32_t capType)
 {
    memset(&caps, 0, sizeof(caps));
@@ -149,7 +149,13 @@ inline bool fillVcnVideoCaps(drm_amdgpu_info_video_caps &caps, uint32_t capType)
       caps.codec_info[AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_AV1]       = {1u, 8192u, 4352u, 0x02200000u, 0u, 0u};
       return true;
    }
-   return capType == AMDGPU_INFO_VIDEO_CAPS_ENCODE;
+   if (capType == AMDGPU_INFO_VIDEO_CAPS_ENCODE) {
+      caps.codec_info[AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_MPEG4_AVC] = {1u, 4096u, 4096u, 0x01000000u, 0u, 0u};
+      caps.codec_info[AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_HEVC]      = {1u, 8192u, 4352u, 0x02200000u, 0u, 0u};
+      caps.codec_info[AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_AV1]       = {1u, 8192u, 4352u, 0x02200000u, 0u, 0u};
+      return true;
+   }
+   return false;
 }
 
 // GB_ADDR_CONFIG, the register RADV reads for this card (the dword at the offset the DRM interface numbers

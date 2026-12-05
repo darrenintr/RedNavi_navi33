@@ -47,7 +47,7 @@ typedef struct rn_caps {
     rn_vk_probe_info probe;       // owned copy of the instance-only probe
     int probe_valid;              // the probe answered cleanly
     int d24s8_native;             // hardware exposes VK_FORMAT_D24_UNORM_S8_UINT (emulated otherwise)
-    rn_caps_entry entries[112];
+    rn_caps_entry entries[160];
     unsigned count;
 } rn_caps;
 

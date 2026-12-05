@@ -23,6 +23,7 @@
 #define PPSMC_MSG_SetToolsDramAddrLow 0x11
 #define PPSMC_MSG_RunDcBtc 0x36
 #define PPSMC_MSG_TransferTableSmu2Dram 0x12
+#define PPSMC_MSG_TransferTableDram2Smu 0x13
 #define PPSMC_MSG_GetMinDpmFreq 0x1D
 #define PPSMC_MSG_GetMaxDpmFreq 0x1E
 #define PPSMC_MSG_GetDpmFreqByIndex 0x1F
@@ -34,6 +35,11 @@
 #define PPSMC_MSG_AllowGfxOff 0x28
 #define PPSMC_MSG_DisallowGfxOff 0x29
 #define PPSMC_MSG_PowerUpVcn 0x2A          // the same number in smu_v13_0_0_ppsmc.h and smu_v13_0_7_ppsmc.h; argument instance << 16
+#define PPSMC_MSG_PowerDownVcn 0x2B
+#define PPSMC_MSG_PrepareMp1ForUnload 0x2E
+#define PPSMC_MSG_Mode1Reset 0x2F
+#define PPSMC_MSG_SetPptLimit 0x32
+#define PPSMC_MSG_GetPptLimit 0x33
 #define PPSMC_MSG_GetRunningSmuFeaturesLow 0xC
 #define PPSMC_MSG_GetRunningSmuFeaturesHigh 0xD
 

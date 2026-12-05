@@ -26,23 +26,65 @@ inline uint64_t mix(uint64_t z) {
     return z ^ (z >> 31);
 }
 
-// The probe's mixer: stirred with whatever entropy is at hand at export time
-// (the clock, the addresses of the kernel objects, a counter) so that the
-// stream of tokens is not a fixed sequence a second process could predict.
+// Hardened 256-bit ChaCha-style ARX sponge mixer for cross-connection share
+// tokens. On x86_64 CPUs with RDRAND, callers also stir hardware entropy via
+// stirHardwareEntropy() alongside kernel PRNG (libkern random()), monotonic
+// timestamps, and object pointers, producing unpredictable 128-bit tokens
+// without adding extra KPI dependencies.
 // next() never returns {0,0}, the "no token" value.
 struct Mixer {
-    uint64_t s[2] = {0x243F6A8885A308D3ull, 0x452821E638D01377ull};
+    uint64_t s[4] = {
+        0x243F6A8885A308D3ull, 0x452821E638D01377ull,
+        0x13198A2E03707344ull, 0xA4093822299F31D0ull,
+    };
+
+    static inline uint64_t rotl64(uint64_t x, unsigned r) {
+        return (x << r) | (x >> (64u - r));
+    }
+
+    void permute() {
+        for (int round = 0; round < 4; ++round) {
+            s[0] += s[1]; s[3] = rotl64(s[3] ^ s[0], 32);
+            s[2] += s[3]; s[1] = rotl64(s[1] ^ s[2], 24);
+            s[0] += s[1]; s[3] = rotl64(s[3] ^ s[0], 16);
+            s[2] += s[3]; s[1] = rotl64(s[1] ^ s[2], 63);
+            const uint64_t t = s[0];
+            s[0] = s[1]; s[1] = s[2]; s[2] = s[3]; s[3] = t;
+        }
+    }
 
     void stir(uint64_t v) {
-        s[0] += v + 0x9E3779B97F4A7C15ull;
-        s[1] = mix(s[1] ^ s[0]);
+        s[0] ^= v;
+        s[1] += v + 0x9E3779B97F4A7C15ull;
+        permute();
+    }
+
+    // Mix hardware RDRAND entropy on x86_64 when supported by CPUID.
+    bool stirHardwareEntropy() {
+#if defined(__x86_64__)
+        uint32_t eax = 1u, ebx = 0u, ecx = 0u, edx = 0u;
+        __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+        if (ecx & (1u << 30)) { // CPUID.01H:ECX.RDRAND[bit 30]
+            bool got = false;
+            for (int w = 0; w < 2; ++w) {
+                uint64_t val = 0;
+                unsigned char ok = 0;
+                for (int tries = 0; tries < 10 && !ok; ++tries) {
+                    __asm__ volatile("rdrand %0; setc %1" : "=r"(val), "=qm"(ok));
+                }
+                if (ok) { stir(val); got = true; }
+            }
+            return got;
+        }
+#endif
+        return false;
     }
 
     Token next() {
         s[0] += 0x9E3779B97F4A7C15ull;
-        const uint64_t z = mix(s[0] ^ s[1]);
-        s[1] = mix(s[1] + z);
-        Token t {z, mix(z ^ s[1])};
+        s[2] ^= 0xBF58476D1CE4E5B9ull;
+        permute();
+        Token t {mix(s[0] ^ s[2]), mix(s[1] ^ s[3])};
         if (!t.lo && !t.hi) t.hi = 1;
         return t;
     }

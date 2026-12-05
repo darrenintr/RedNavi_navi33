@@ -39,6 +39,8 @@ echo "== render-timestamps"
 "$tmp/out/rn_mtl_attachments_test" --render-timestamps "$tmp/vk" || { echo "render-timestamps: FAILED ($?)"; status=1; }
 echo "== color-attachment-map"
 "$tmp/out/rn_mtl_attachments_test" --color-attachment-map "$tmp/vk" || { echo "color-attachment-map: FAILED ($?)"; status=1; }
+echo "== metal-io"
+/usr/bin/perl -e 'alarm 30; exec @ARGV or die $!' ./build/metal_command_lifecycle_test --metal-io "$tmp/vk" || { echo "metal-io: FAILED ($?)"; status=1; }
 echo "== hazard-graph"
 RN_MTL_ASYNC_FRAMES=1 /usr/bin/perl -e 'alarm 30; exec @ARGV or die $!' ./build/metal_command_lifecycle_test --hazard-graph "$tmp/vk" || { echo "hazard-graph: FAILED ($?)"; status=1; }
 echo "== texture-dependency"
@@ -77,6 +79,23 @@ echo "== air-fetch (synthetic AIR through the development translator)"
 RN_MTL_FRAMEBUFFER_FETCH=1 RN_AIR_TRANSLATOR_DIR="$translator" ./build/metal_command_lifecycle_test --air-fetch "$tmp/fetch.bc" "$tmp/vk" || { echo "air-fetch: FAILED ($?)"; status=1; }
 echo "== metal-fetch (synthetic AIR through the plug-in pipeline builder, encoder and readback)"
 RN_MTL_FRAMEBUFFER_FETCH=1 RN_AIR_TRANSLATOR_DIR="$translator" ./build/metal_command_lifecycle_test --metal-fetch "$tmp/fetch_vertex.bc" "$tmp/fetch.bc" "$tmp/vk" || { echo "metal-fetch: FAILED ($?)"; status=1; }
+echo "== metal-archive"
+RN_MTL_FRAMEBUFFER_FETCH=1 RN_AIR_TRANSLATOR_DIR="$translator" ./build/metal_command_lifecycle_test --metal-archive "$tmp/grid.bc" "$tmp/fetch_vertex.bc" "$tmp/fetch.bc" "$tmp/vk" || { echo "metal-archive: FAILED ($?)"; status=1; }
+echo "== metal-native-dynamic"
+if nm -gU "$translator/librn_air2spirv.dylib" | grep -q ' _rn_air_dynamic_library_info_v1$'; then
+  xcrun clang -Wno-override-module -x ir -emit-llvm -c tests/host/metal_dynamic_client.ll -o "$tmp/dynamic-client.bc" || exit 1
+  xcrun clang -Wno-override-module -x ir -emit-llvm -c tests/host/metal_dynamic_export.ll -o "$tmp/dynamic-first.bc" || exit 1
+  sed 's/mul i32 %value, 2/mul i32 %value, 5/' tests/host/metal_dynamic_export.ll > "$tmp/dynamic-second.ll"
+  xcrun clang -Wno-override-module -x ir -emit-llvm -c "$tmp/dynamic-second.ll" -o "$tmp/dynamic-second.bc" || exit 1
+  python3 tests/host/metal_dynamic_metallib.py "$tmp/dynamic-first.bc" "$tmp/first.metallib" @loader_path/first.metallib --universal || exit 1
+  python3 tests/host/metal_dynamic_metallib.py "$tmp/dynamic-second.bc" "$tmp/second.metallib" @loader_path/second.metallib || exit 1
+  python3 tests/host/metal_dynamic_metallib.py "$tmp/dynamic-client.bc" "$tmp/dynamic-client.metallib" dynamic-client.metallib @loader_path/first.metallib || exit 1
+  RN_AIR_TRANSLATOR_DIR="$translator" ./build/metal_command_lifecycle_test --metal-native-dynamic "$tmp/dynamic-client.bc" "$tmp/dynamic-client.metallib" "$tmp/first.metallib" "$tmp/second.metallib" "$tmp/vk" || { echo "metal-native-dynamic: FAILED ($?)"; status=1; }
+else
+  echo "metal-native-dynamic: SKIPPED (translator has no native dynamic library ABI)"
+fi
+echo "== metal-icb"
+RN_MTL_FRAMEBUFFER_FETCH=1 RN_AIR_TRANSLATOR_DIR="$translator" ./build/metal_command_lifecycle_test --metal-icb "$tmp/grid.bc" "$tmp/fetch_vertex.bc" "$tmp/fetch.bc" "$tmp/vk" || { echo "metal-icb: FAILED ($?)"; status=1; }
 echo "== metal-msaa (4x sample id, per-sample fetch and resolve through the plug-in)"
 RN_MTL_FRAMEBUFFER_FETCH=1 RN_AIR_TRANSLATOR_DIR="$translator" ./build/metal_command_lifecycle_test --metal-msaa "$tmp/fetch_vertex.bc" "$tmp/msaa.bc" "$tmp/vk" || { echo "metal-msaa: FAILED ($?)"; status=1; }
 # depth and stencil buffer blits: two fresh processes, with the GPU blit route (direct copies) and without it (the repacking route)

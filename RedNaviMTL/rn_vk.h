@@ -23,6 +23,7 @@ int rn_vk_is_navi33(const rn_vk *vk);
 
 typedef struct {
     char device_name[256];
+    uint32_t vendor_id, device_id;
     uint32_t gpu_core_count;
     uint32_t sample_counts;
     uint32_t max_texel_buffer_elements;
@@ -35,12 +36,32 @@ typedef struct {
     int supports_dynamic_vstride;
     int supports_occlusion_query;
     int supports_multi_viewport;
+    int supports_depth_bounds;
     int supports_ordered_fetch;
     int supports_d24s8;
     int supports_fp16;
     int supports_simd_group;
     int supports_simd_reduction;
     int supports_simd_shuffle;
+    int supports_descriptor_indexing;
+    int supports_buffer_device_address;
+    int supports_pixel_interlock;
+    int supports_barycentric;
+    int supports_tessellation;
+    int supports_mesh_shader;
+    int supports_ray_tracing;
+    int supports_sparse_residency;
+    int supports_shading_rate;
+    int supports_sample_locations;
+    int supports_stencil_export;
+    int supports_atomic_float;
+    int supports_rw_texture_tier2;
+    int supports_32bit_msaa;
+    uint32_t max_uab_samplers;
+    uint32_t max_uab_sampled_images;
+    uint32_t max_custom_sample_positions;
+    uint64_t device_local_memory_bytes;
+    uint64_t max_storage_buffer_range;
     uint32_t video_codec_ops;       // physical capability independent of client policy
     uint32_t max_image_1d, max_image_2d, max_image_3d, max_image_cube, max_image_layers;
     uint32_t max_color_attachments, max_vertex_attributes;
@@ -85,6 +106,16 @@ typedef struct {
 
 // Returns 1 if VCN video decode is enabled on this rn_vk device and fills *out; 0 otherwise.
 int rn_vk_get_video_device_info(const rn_vk *vk, rn_vk_video_device_info *out);
+// Per-archive Vulkan storage. The caller serializes access to each cache
+// while compiling with it or exporting its data.
+typedef struct rn_vk_archive_cache rn_vk_archive_cache;
+rn_vk_archive_cache *rn_vk_archive_cache_open(rn_vk *vk, const void *data, size_t length);
+void rn_vk_archive_cache_close(rn_vk_archive_cache *cache);
+void *rn_vk_archive_cache_data(rn_vk_archive_cache *cache, size_t *length, size_t limit);
+rn_vk_archive_cache *rn_vk_archive_cache_select(rn_vk_archive_cache *cache);
+int rn_vk_archive_cache_active(const rn_vk *vk);
+int rn_vk_archive_prime_compute(rn_vk *vk, rn_vk_compute *pipeline, const uint32_t local[3]);
+
 // Why the last rn_vk_render_pass or rn_vk_dispatch was refused (which check refused it, with the numbers it saw), or an empty string when it was not refused.
 const char *rn_vk_last_error(const rn_vk *vk);
 
@@ -158,6 +189,8 @@ int rn_vk_supports_vertex_divisor(const rn_vk *vk);
 int rn_vk_supports_zero_divisor(const rn_vk *vk);
 int rn_vk_supports_provoking_vertex(const rn_vk *vk);
 int rn_vk_supports_multi_viewport(const rn_vk *vk);
+int rn_vk_supports_depth_bounds(const rn_vk *vk);
+int rn_vk_supports_dynamic_depth_bounds(const rn_vk *vk);
 int rn_vk_supports_occlusion_query(const rn_vk *vk);
 int rn_vk_supports_sampler_reduction_mode(const rn_vk *vk);
 int rn_vk_supports_depth_stencil_resolve(const rn_vk *vk);
@@ -176,6 +209,25 @@ int rn_vk_supports_simd_group(const rn_vk *vk);
 int rn_vk_supports_simd_reduction(const rn_vk *vk);
 int rn_vk_supports_simd_shuffle(const rn_vk *vk);
 int rn_vk_supports_d24s8(const rn_vk *vk);
+int rn_vk_supports_descriptor_indexing(const rn_vk *vk);
+int rn_vk_supports_pixel_interlock(const rn_vk *vk);
+int rn_vk_supports_barycentric(const rn_vk *vk);
+int rn_vk_supports_tessellation(const rn_vk *vk);
+int rn_vk_supports_mesh_shader(const rn_vk *vk);
+int rn_vk_supports_ray_tracing(const rn_vk *vk);
+int rn_vk_supports_sparse_residency(const rn_vk *vk);
+int rn_vk_supports_shading_rate(const rn_vk *vk);
+int rn_vk_supports_sample_locations(const rn_vk *vk);
+int rn_vk_supports_stencil_export(const rn_vk *vk);
+int rn_vk_supports_atomic_float(const rn_vk *vk);
+int rn_vk_supports_depth_clip_enable(const rn_vk *vk);
+int rn_vk_supports_custom_border_color(const rn_vk *vk);
+int rn_vk_supports_subgroup_ext(const rn_vk *vk);
+int rn_vk_supports_rw_texture_tier2(const rn_vk *vk);
+uint64_t rn_vk_device_local_memory_bytes(const rn_vk *vk);
+uint32_t rn_vk_max_uab_samplers(const rn_vk *vk);
+uint32_t rn_vk_max_uab_sampled_images(const rn_vk *vk);
+uint32_t rn_vk_max_custom_sample_positions(const rn_vk *vk);
 uint32_t rn_vk_gpu_core_count(const rn_vk *vk);
 uint32_t rn_vk_max_texel_buffer_elements(const rn_vk *vk);
 float rn_vk_timestamp_period(const rn_vk *vk);
@@ -273,6 +325,19 @@ rn_vk_image *rn_vk_heap_image_create(rn_vk *vk, rn_vk_heap *heap, uint64_t offse
     uint32_t width, uint32_t height, uint32_t depth, uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type type);
 rn_vk_image *rn_vk_heap_image_create_swizzle(rn_vk *vk, rn_vk_heap *heap, uint64_t offset, int format,
     uint32_t width, uint32_t height, uint32_t depth, uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type type, const unsigned swizzle[4]);
+// Sparse textures (MTLHeapTypeSparse + MTLResourceStateCommandEncoder) and VRS granularity.
+void rn_vk_sparse_tile_size(rn_vk *vk, int fmt, rn_vk_image_type type, unsigned samples,
+    uint32_t *out_w, uint32_t *out_h, uint32_t *out_d, uint32_t *out_page_bytes);
+rn_vk_heap *rn_vk_sparse_heap_create(rn_vk *vk, uint64_t size, uint32_t page_size);
+rn_vk_image *rn_vk_image_create_sparse(rn_vk *vk, rn_vk_heap *heap, int fmt, rn_vk_image_type type,
+    uint32_t w, uint32_t h, uint32_t d, uint32_t levels, uint32_t layers, uint32_t samples,
+    uint32_t *out_first_mip_in_tail, uint64_t *out_tail_size);
+int rn_vk_sparse_bind_image(rn_vk *vk, rn_vk_image *im, uint32_t mip, uint32_t slice,
+    uint32_t tx, uint32_t ty, uint32_t tz, uint32_t tw_cnt, uint32_t th_cnt, uint32_t td_cnt, int map);
+int rn_vk_sparse_move_image(rn_vk *vk, rn_vk_image *src, uint32_t src_mip, uint32_t src_slice,
+    uint32_t sx, uint32_t sy, uint32_t sz, rn_vk_image *dst, uint32_t dst_mip, uint32_t dst_slice,
+    uint32_t dx, uint32_t dy, uint32_t dz, uint32_t tw_cnt, uint32_t th_cnt, uint32_t td_cnt);
+void rn_vk_vrs_texel_size(const rn_vk *vk, uint32_t *out_w, uint32_t *out_h);
 uint64_t rn_vk_image_heap_offset(const rn_vk_image *image);
 uint32_t rn_vk_image_levels(const rn_vk_image *image);   // mip count of the image (a view reports its own span)
 uint32_t rn_vk_image_layers(const rn_vk_image *image);   // array layer count (a cube image counts six per cube)
@@ -319,6 +384,7 @@ typedef struct {
     uint32_t compare_enable, compare_op; // VkCompareOp when compare_enable != 0
     float max_anisotropy;                // >1.0 enables anisotropic filtering when supported
     uint32_t reduction_mode;             // 0 weighted average, 1 min, 2 max (VK_EXT_sampler_filter_minmax)
+    float lod_bias;                      // MTLSamplerDescriptor.lodBias (macOS 26 / Metal 4)
 } rn_vk_sampler_desc;
 rn_vk_sampler *rn_vk_sampler_create(rn_vk *vk, const rn_vk_sampler_desc *d);
 void rn_vk_sampler_destroy(rn_vk *vk, rn_vk_sampler *s);
@@ -329,15 +395,57 @@ int rn_vk_supports_mirror_clamp_to_edge(const rn_vk *vk);
 // the AIR translator emits) and a pipeline is built for each local size that is dispatched; without it the module's own local size is used. specialize_local_size 2: the
 // translator's threads-dynamic kernels, which also take 48 bytes of push constants (push_bytes) per dispatch region and are run with rn_vk_dispatch_threads.
 #define RN_VK_MAX_BINDINGS 64
-enum { RN_VK_BUFFER = 0, RN_VK_SAMPLED_IMAGE = 1, RN_VK_STORAGE_IMAGE = 2, RN_VK_SAMPLER = 3, RN_VK_STATIC_SAMPLER = 4, RN_VK_INPUT_ATTACHMENT = 6, RN_VK_UNIFORM_TEXEL_BUFFER = 8, RN_VK_STORAGE_TEXEL_BUFFER = 9, RN_VK_UNIFORM_BUFFER = 10 };    // the numbers of rn_air.h
-// Internal: an array of storage images of one texture, one view per mip level (a STORAGE_IMAGE array in the descriptors); not a kind of rn_air.h.
-enum { RN_VK_STORAGE_MIP_CHAIN = 12 };
+enum {
+    RN_VK_BUFFER = 0,
+    RN_VK_SAMPLED_IMAGE = 1,
+    RN_VK_STORAGE_IMAGE = 2,
+    RN_VK_SAMPLER = 3,
+    RN_VK_STATIC_SAMPLER = 4,
+    RN_VK_INPUT_ATTACHMENT = 6,
+    RN_VK_UNIFORM_TEXEL_BUFFER = 8,
+    RN_VK_STORAGE_TEXEL_BUFFER = 9,
+    RN_VK_UNIFORM_BUFFER = 10,
+    RN_VK_STORAGE_MIP_CHAIN = 12,
+    RN_VK_HANDLE_TABLE = 13,
+    RN_VK_SAMPLER_TABLE = 14,
+    RN_VK_ROOT_TABLE = 15,
+    RN_VK_FUNC_TABLE_DIR = 16,
+    RN_VK_EXEC_STATUS = 17,
+    RN_VK_TESS_FACTORS = 18,
+    RN_VK_IMAGEBLOCK = 19,
+    RN_VK_SHADOW_STENCIL = 20,
+    RN_VK_VISIBLE_FUNC_TABLE = 21,
+    RN_VK_INTERSECTION_FUNC_TABLE = 22,
+    RN_VK_ACCELERATION_STRUCTURE = 23,
+    RN_VK_TILE_ATTACHMENT = 24,
+};
+#define RN_VK_MAX_PUSH_FIELDS 32
+typedef struct {
+    uint32_t kind;    /* RN_PUSH_* from rn_air.h */
+    uint32_t offset;  /* byte offset inside push constants */
+    uint32_t aux;     /* Metal slot index when applicable */
+    uint32_t size;    /* byte size */
+} rn_vk_push_field;
 // count: descriptors of this binding (1 or 0 for a single one): a Metal array of textures, buffers or samplers is one binding
 // whose descriptorCount is the array length; its elements take consecutive Metal indices metal_index..metal_index+count-1 and
 // consecutive rn_vk_arg entries in the args of a dispatch or draw.
-typedef struct { uint32_t binding; uint32_t writable; uint32_t kind; const rn_vk_sampler_desc *sampler; uint32_t count; uint32_t level_count_offset; uint32_t input_attachment_index; } rn_vk_binding;   // sampler: for RN_VK_STATIC_SAMPLER; level_count_offset: push-constant byte offset of the level count of a RN_VK_STORAGE_MIP_CHAIN; input_attachment_index: the colour target a RN_VK_INPUT_ATTACHMENT reads
+typedef struct { uint32_t binding; uint32_t writable; uint32_t kind; const rn_vk_sampler_desc *sampler; uint32_t count; uint32_t level_count_offset; uint32_t input_attachment_index; uint32_t metal_index; } rn_vk_binding;   // sampler: for RN_VK_STATIC_SAMPLER; level_count_offset: push-constant byte offset of the level count of a RN_VK_STORAGE_MIP_CHAIN; input_attachment_index: the colour target a RN_VK_INPUT_ATTACHMENT reads
 rn_vk_compute *rn_vk_compute_create(rn_vk *vk, const uint32_t *spirv, size_t bytes, unsigned nbind, const rn_vk_binding *binds, unsigned push_bytes, int specialize_local_size);
 rn_vk_compute *rn_vk_compute_create_ex(rn_vk *vk, const uint32_t *spirv, size_t bytes, unsigned nbind, const rn_vk_binding *binds, unsigned push_bytes, int specialize_local_size, uint32_t required_subgroup_size, int require_full_subgroups);
+rn_vk_compute *rn_vk_compute_create_full(rn_vk *vk, const uint32_t *spirv, size_t bytes, unsigned nbind, const rn_vk_binding *binds, unsigned push_bytes, int specialize_local_size, uint32_t required_subgroup_size, int require_full_subgroups, int uses_heap, unsigned npush_fields, const rn_vk_push_field *push_fields);
+void rn_vk_compute_set_tile_specs(rn_vk_compute *c, const uint32_t local_spec_ids[4], const uint32_t render_area_spec_ids[2], const uint32_t imageblock_spec_ids[2]);
+void rn_vk_compute_set_tile_runtime(rn_vk_compute *c, uint32_t pass_w, uint32_t pass_h, uint32_t ib_w, uint32_t ib_h);
+
+// Device-global Set 2 bindless descriptor heap (Argument Buffers Tier 2).
+uint64_t rn_vk_heap_register_image(rn_vk *vk, rn_vk_image *img, uint32_t handle_flags);
+void rn_vk_heap_unregister_image(rn_vk *vk, rn_vk_image *img);
+uint64_t rn_vk_heap_register_sampler(rn_vk *vk, rn_vk_sampler *s, uint32_t sampler_word);
+void rn_vk_heap_unregister_sampler(rn_vk *vk, rn_vk_sampler *s);
+uint64_t rn_vk_heap_register_func_table(rn_vk *vk, rn_vk_buffer *buf);
+void rn_vk_heap_unregister_func_table(rn_vk *vk, uint64_t resource_id);
+void rn_vk_heap_image_mark_dirty(rn_vk *vk, rn_vk_image *img);
+void rn_vk_image_mark_gpu_wrote(rn_vk *vk, rn_vk_image *img);
+int rn_vk_image_ensure_gpu(rn_vk *vk, rn_vk_image *img);
 void rn_vk_compute_destroy(rn_vk *vk, rn_vk_compute *c);
 unsigned rn_vk_compute_binding_count(const rn_vk_compute *c);
 // The constant data of a compute module (the blob its SPIR-V reads through a binding of its own): one buffer, owned by c and released with it. Set once; 0 on success, non-zero
@@ -345,9 +453,61 @@ unsigned rn_vk_compute_binding_count(const rn_vk_compute *c);
 rn_vk_buffer *rn_vk_compute_constants(const rn_vk_compute *c);
 int rn_vk_compute_set_constants(rn_vk *vk, rn_vk_compute *c, const void *data, size_t size);
 
+typedef struct rn_vk_accel_struct rn_vk_accel_struct;
+
+typedef struct {
+    uint32_t kind;                                     // 0 triangles, 1 aabb, 2 instances
+    uint32_t opaque;
+    uint32_t no_dup_anyhit;
+    uint32_t prim_count;
+    // Triangles / AABB
+    rn_vk_buffer *vertex_buf;
+    uint64_t vertex_offset;
+    uint32_t vertex_stride;
+    uint32_t vertex_format;                            // MTLAttributeFormat
+    uint32_t max_vertex;
+    rn_vk_buffer *index_buf;
+    uint64_t index_offset;
+    uint32_t index_type;                               // 0 none, 1 uint32, 2 uint16
+    rn_vk_buffer *transform_buf;
+    uint64_t transform_offset;
+    // TLAS instances
+    rn_vk_buffer *instance_buf;
+    uint64_t instance_offset;
+    uint32_t instance_stride;
+    uint32_t instance_has_user_id;
+    const uint64_t *blas_addrs;
+    unsigned nblas_addrs;
+} rn_vk_accel_geom;
+
+typedef struct {
+    uint32_t is_tlas;
+    uint32_t flags;                                    // MTLAccelerationStructureUsage
+    unsigned ngeoms;
+    const rn_vk_accel_geom *geoms;
+} rn_vk_accel_build_desc;
+
+typedef struct {
+    uint64_t accel_size;
+    uint64_t build_scratch_size;
+    uint64_t refit_scratch_size;
+} rn_vk_accel_sizes;
+
+int rn_vk_accel_get_sizes(rn_vk *vk, const rn_vk_accel_build_desc *desc, rn_vk_accel_sizes *out);
+rn_vk_accel_struct *rn_vk_accel_create(rn_vk *vk, uint64_t size, int is_tlas);
+void rn_vk_accel_destroy(rn_vk *vk, rn_vk_accel_struct *as);
+uint64_t rn_vk_accel_gpu_address(const rn_vk_accel_struct *as);
+uint64_t rn_vk_accel_size(const rn_vk_accel_struct *as);
+int rn_vk_accel_build(rn_vk *vk, rn_vk_accel_struct *dst, rn_vk_accel_struct *src_refit,
+                      const rn_vk_accel_build_desc *desc, rn_vk_buffer *scratch, uint64_t scratch_off);
+int rn_vk_accel_copy(rn_vk *vk, rn_vk_accel_struct *src, rn_vk_accel_struct *dst, int compact);
+int rn_vk_accel_write_compacted_size(rn_vk *vk, rn_vk_accel_struct *as, rn_vk_buffer *dst, uint64_t offset, int size32);
+
 // What one descriptor gets in a dispatch or draw: buffer (and the byte offset, covering the buffer from there to its end) for a buffer, image for either image kind, sampler
 // for RN_VK_SAMPLER. Static samplers take nothing. A binding whose rn_vk_binding.count is N>1 consumes N consecutive entries here, one per array element.
-typedef struct { rn_vk_buffer *buffer; uint64_t offset; rn_vk_image *image; rn_vk_sampler *sampler; } rn_vk_arg;
+// When dynamic_range > 0 on a dynamic buffer binding, the descriptor binds [0, dynamic_range) and passes `offset` as a Vulkan dynamic offset.
+typedef struct { rn_vk_buffer *buffer; uint64_t offset; rn_vk_image *image; rn_vk_sampler *sampler; uint32_t dynamic_range; uint32_t _pad; rn_vk_accel_struct *accel; } rn_vk_arg;
+#define RN_VK_UPLOAD_DYN_RANGE 4096u
 
 // Records one dispatch, submits it to the compute queue and waits for it (0 on success). The first synchronous version: a command buffer of the Metal side will batch these.
 // groups: threadgroups per grid; local: threads per threadgroup (used with specialize_local_size, else ignored; NULL: 1,1,1). Vulkan wants a buffer offset to be a multiple of
@@ -407,8 +567,31 @@ typedef struct {
     uint8_t dynamic_vstride;                           // VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE_EXT
     uint8_t attachmentless;                            // 0 color + 0 depth attachments (renderTargetWidth/Height)
     uint8_t dynamic_state;                             // VK_EXT_extended_dynamic_state (+2): topology, cull, front face, depth/stencil dynamic per draw
+    uint8_t depth_bounds_test;                         // non-dynamic fallback: enable depthBoundsTestEnable when device supports depthBounds
     uint32_t vs_required_subgroup_size;                // Vulkan 1.3 subgroupSizeControl: 0 = driver default, else pinned width
     uint32_t fs_required_subgroup_size;                // Vulkan 1.3 subgroupSizeControl: 0 = driver default, else pinned width
+    uint8_t uses_heap;                                 // 1: pipeline reads Set 2 bindless descriptor heap
+    uint32_t vs_push_bytes;                            // vertex push constant range upper bound (0 = none)
+    uint32_t fs_push_bytes;                            // fragment push constant range upper bound (0 = none)
+    unsigned nvs_push_fields;
+    const rn_vk_push_field *vs_push_fields;
+    unsigned nfs_push_fields;
+    const rn_vk_push_field *fs_push_fields;
+    // Tessellation stages (when tcs_bytes && tes_bytes are non-zero).
+    const uint32_t *tcs; size_t tcs_bytes;
+    const uint32_t *tes; size_t tes_bytes;
+    uint32_t patch_control_points;
+    uint32_t tess_push_offset;
+    // Mesh / Object stages (VK_EXT_mesh_shader; when ms_bytes is non-zero).
+    const uint32_t *ts; size_t ts_bytes;
+    const uint32_t *ms; size_t ms_bytes;
+    uint32_t obj_local_spec_ids[4];                    // x, y, z, flat (UINT32_MAX = unused)
+    uint32_t obj_local[3];
+    uint32_t mesh_local_spec_ids[4];                   // x, y, z, flat (UINT32_MAX = unused)
+    uint32_t mesh_local[3];
+    uint8_t unified_set0;                              // 1: all stage bindings live in Set 0
+    uint8_t custom_sample_locations;                   // 1: enable VK_EXT_sample_locations dynamic state
+    uint8_t has_shading_rate;                          // 1: enable VK_KHR_fragment_shading_rate dynamic state
 } rn_vk_render_desc;
 rn_vk_render *rn_vk_render_create(rn_vk *vk, const rn_vk_render_desc *d);   // NULL: RADV refused it
 // Each three-bit field selects the physical slot for the corresponding
@@ -449,6 +632,8 @@ typedef struct {
     int has_blend_color; float blend_color[4];
     int barrier_before;
     float depth_bias[3];                               // constant, slope, clamp
+    uint8_t has_depth_bounds;                          // setDepthTestMinBound:maxBound: active
+    float depth_bounds[2];                             // [minBound, maxBound]
     rn_vk_ds ds;                                       // used when the pipeline and the pass have a depth attachment (upstream)
     rn_vk_buffer *index_buffer; uint64_t index_offset; int index32; int32_t base_vertex;   // indexed draw: vertex_count is the index count
     uint64_t index_length;                            // 0: bind the remaining buffer. Otherwise, bind this bounded range.
@@ -463,11 +648,22 @@ typedef struct {
     uint8_t dyn_cull_mode;                             // VkCullModeFlags: 0 none, 1 front, 2 back
     uint8_t dyn_front_cw;                              // 1: clockwise front face, 0: counter-clockwise
     rn_vk_depth_state dyn_depth;                       // per-draw depth & stencil state when depth attachment is present
+    // Mesh shader draw parameters (when pipe is a mesh pipeline).
+    uint8_t is_mesh;
+    uint32_t mesh_groups[3];
+    // Tessellation draw parameters (when pipe is a tessellation pipeline).
+    uint8_t is_tess;
+    uint32_t tess_factor_offset;
+    uint32_t tess_factor_stride;
+    float tess_factor_scale;
+    uint32_t patch_index_offset;
+    uint32_t patch_index_bound;
+    uint32_t ctrl_pt_index_offset;
 } rn_vk_draw;
 // Consecutive passes in one Metal command buffer share one Vulkan submission.
 // Keep the referenced GPU resources alive through finish, which submits and
 // waits for the host copies before CPU access, a compute dispatch, or an event.
-enum { RN_VK_RENDER_BATCH_LIMIT = 64 };
+enum { RN_VK_RENDER_BATCH_LIMIT = 256 };
 typedef struct rn_vk_render_batch rn_vk_render_batch;
 // Records read-only host-pointer copies at the start of an active render batch.
 // 1 recorded, 0 unavailable (use staging), -1 invalid arguments or allocation failure.
@@ -536,6 +732,9 @@ typedef struct {
     const rn_vk_render_timestamp *timestamps;  // sorted by after_draws
     uint32_t timestamp_count;
     rn_vk_visibility_policy visibility_policy;
+    uint32_t sample_position_count;
+    float sample_positions[16][2];
+    uint32_t shading_rate_size[2];                     // fragment shading rate (1, 2, or 4 per axis; 0 = 1x1)
 } rn_vk_pass_extra;
 int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets, unsigned ntargets,
     const rn_vk_depth_target *depth, const rn_vk_pass_extra *extra, const rn_vk_draw *draws, unsigned ndraws);
@@ -569,10 +768,15 @@ typedef void (*rn_vk_hang_reporter)(void *ctx, const char *path, uint64_t serial
 void rn_vk_set_hang_reporter(rn_vk_hang_reporter reporter, void *ctx);
 int rn_vk_device_failed(rn_vk *vk);
 int rn_vk_device_quarantined(rn_vk *vk);
+int rn_vk_try_recover(rn_vk *vk);
+uint64_t rn_vk_last_gpu_duration_ns(const rn_vk *vk);
 int rn_vk_render_batch_finish(rn_vk_render_batch *batch);
 int rn_vk_compute_uses_buffers_only(const rn_vk_compute *c);
 int rn_vk_render_batch_dispatch_direct(rn_vk_render_batch *batch, rn_vk_compute *c, const rn_vk_arg *args,
     const void *push, const uint32_t groups[3], const uint32_t grid[3], const uint32_t local[3]);
+int rn_vk_render_batch_dispatch_direct_ex(rn_vk_render_batch *batch, rn_vk_compute *c, const rn_vk_arg *args,
+    const void *push, const uint32_t groups[3], const uint32_t grid[3], const uint32_t local[3], int concurrent);
+void rn_vk_render_batch_compute_barrier(rn_vk_render_batch *batch);
 // Append the last operation to a synchronous batch. Finish returns 5 if the
 // GPU rejected the counts, after allowing earlier operations to retire.
 int rn_vk_render_batch_dispatch_indirect(rn_vk_render_batch *batch, rn_vk_compute *c, const rn_vk_arg *args,

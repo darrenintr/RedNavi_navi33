@@ -21,6 +21,7 @@
 #include <IOKit/graphics/IOAccelerator.h>
 #include "../RedNaviAccel/IOGraphicsAccelerator2.h"
 #include "../RedNavi/navi33_vcn_caps_policy.h"
+#include "../RedNavi/navi33_multipipe.h"
 #include "IOAccelEventMachineFast2.h"
 #include "IOAccelDisplayMachine.h"
 #include "IOAccelDisplayPipe.h"
@@ -48,7 +49,29 @@ static IOService *gProv;
 static IOService *gProbe;   // the probe of the card, where the geometry of the scanout is published when the framebuffer is not ours (checkpoint 0.0.113)
 class RedNaviAccel2;
 static class RedNaviDisplayMachine *gMachine;   // the display machine the family was given, for the power-on notification
-static IOFramebuffer *gFb;    // the framebuffer createDisplayPipe was given, retained, for found_framebuffer
+static IOFramebuffer *gFb;    // primary framebuffer (head 0), retained, for found_framebuffer
+static IOFramebuffer *gFbs[rn_navi33::multipipe::kMaxPipes];
+static uint32_t gFbCount;
+static void rnRegisterFramebuffer(IOFramebuffer *fb, unsigned int index) {
+    if (!fb || index >= rn_navi33::multipipe::kMaxPipes) return;
+    for (uint32_t i = 0; i < rn_navi33::multipipe::kMaxPipes; i++) {
+        if (gFbs[i] == fb) return;
+    }
+    fb->retain();
+    if (!gFbs[index]) {
+        gFbs[index] = fb;
+    } else {
+        for (uint32_t i = 0; i < rn_navi33::multipipe::kMaxPipes; i++) {
+            if (!gFbs[i]) { gFbs[i] = fb; break; }
+        }
+    }
+    uint32_t cnt = 0;
+    for (uint32_t i = 0; i < rn_navi33::multipipe::kMaxPipes; i++) {
+        if (gFbs[i]) cnt = i + 1u;
+    }
+    gFbCount = cnt;
+    if (!gFb) gFb = gFbs[0];
+}
 static IOLock *gUpLock;
 static bool gStarted, gUpDone, gRegistered;   // start() finished / the bring-up was scheduled
 static void rnMaybeBringUp();
@@ -647,11 +670,19 @@ IOReturn RedNaviGraphicsControl::vendor_doDeviceAttribute(unsigned int cmd, unsi
         if (!out || !outSize || *outSize != sizeof(RNGpuCaps)) return kIOReturnBadArgument;
         RNGpuCaps *c = reinterpret_cast<RNGpuCaps *>(out);
         memset(c, 0, sizeof(*c));
-        c->portMask = 1ULL << 1;                       // one head, port bit 1 (a head i has bit 1 + i)
-        c->count[0] = c->count[1] = c->count[2] = c->count[3] = 1;
-        c->maxFramebuffers = 1;
+        uint64_t fbPtrs[rn_navi33::multipipe::kMaxPipes] {};
+        uint32_t nFbs = 0;
+        for (uint32_t i = 0; i < rn_navi33::multipipe::kMaxPipes; i++) {
+            if (gFbs[i]) fbPtrs[nFbs++] = reinterpret_cast<uint64_t>(gFbs[i]);
+        }
+        if (nFbs == 0 && gFb) fbPtrs[nFbs++] = reinterpret_cast<uint64_t>(gFb);
+        const auto agdc = rn_navi33::multipipe::buildAgdcCaps(fbPtrs, nFbs);
+        c->portMask = agdc.portMask ? agdc.portMask : (1ULL << 1);
+        for (uint32_t i = 0; i < 4; i++) c->count[i] = agdc.count[i] ? agdc.count[i] : 1u;
+        c->maxFramebuffers = agdc.maxFramebuffers ? agdc.maxFramebuffers : 1u;
         c->pci = reinterpret_cast<uint64_t>(gControlPCI);
-        c->framebuffer[0] = reinterpret_cast<uint64_t>(gFb);
+        for (uint32_t i = 0; i < agdc.maxFramebuffers; i++) c->framebuffer[i] = agdc.framebuffers[i];
+        if (agdc.maxFramebuffers == 0) c->framebuffer[0] = reinterpret_cast<uint64_t>(gFb);
         return kIOReturnSuccess;
     }
     // Command 0x921 (link configuration of one head) and 0x711 (extended capability, type 0x10 = plane scaler): both are what CoreDisplay's display-pipe set-up reads before it builds the
@@ -663,7 +694,8 @@ IOReturn RedNaviGraphicsControl::vendor_doDeviceAttribute(unsigned int cmd, unsi
         if (out != in) memcpy(out, in, want);
         uint8_t *o = reinterpret_cast<uint8_t *>(out);
         uint32_t idx = *reinterpret_cast<uint32_t *>(o);
-        if (idx >= 1) return kIOReturnBadArgument;
+        const uint32_t maxHeads = gFbCount ? gFbCount : 1u;
+        if (idx >= maxHeads) return kIOReturnBadArgument;
         OSData *td = geometryData("fb-timing");
         if (!td || td->getLength() != sizeof(RNModeTiming)) return kIOReturnNotFound;
         const RNModeTiming *m = reinterpret_cast<const RNModeTiming *>(td->getBytesNoCopy());
@@ -870,10 +902,14 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
     if (!geometryNumber("fb-scanout-phys", &phys) || !geometryNumber("fb-pitch", &pitch) || !geometryNumber("fb-height", &height) || !geometryNumber("fb-width", &width)) return 0;
     uint32_t sw = surf->getWidth(), sh = surf->getHeight(), sp = surf->getBytesPerRow(), fmt = surf->getPixelFormat();
     if (say) rnNote("  surface %ux%u pitch %u format %08x; scanout %llux%llu pitch %llu", sw, sh, sp, fmt, width, height, pitch);
+    const bool packed32Fmt = (fmt == 0x42475241u /* 'BGRA' */ ||
+                              fmt == 0x5231306bu /* 'R10k' */ ||
+                              fmt == 0x6c313072u /* 'l10r' */ ||
+                              fmt == 0x77333072u /* 'w30r' */);
     if (!width || width > UINT32_MAX || !height || height > UINT32_MAX || !sw || !sh ||
         pitch < width * 4 || pitch % 4 ||
-        height > (~0ULL / pitch) || fmt != 0x42475241 || sp < static_cast<uint64_t>(sw) * 4 || sp % 4) {
-        if (say) rnNote("  surface is not BGRA with a whole pixel in a row: not copied");
+        height > (~0ULL / pitch) || !packed32Fmt || sp < static_cast<uint64_t>(sw) * 4 || sp % 4) {
+        if (say) rnNote("  surface is not supported 32-bit BGRA/10-bit RGB with a whole pixel in a row: not copied");
         return 0;
     }
     // The part of the surface that is shown: the whole surface when it has the size of the display, the visible rectangle of the
@@ -1185,7 +1221,7 @@ static void rnPublishCaps(IOService *a) {
         a->setProperty("IOGVAHEVCDecode", adv.publishDecode ? kOSBooleanTrue : kOSBooleanFalse);
         a->setProperty("IOGVAXDecode", adv.publishDecode ? kOSBooleanTrue : kOSBooleanFalse);
         a->setProperty("IOGVAProRes", kOSBooleanFalse);
-        a->setProperty("IOGVAHEVCEncode", kOSBooleanFalse);
+        a->setProperty("IOGVAHEVCEncode", adv.publishEncode ? kOSBooleanTrue : kOSBooleanFalse);
         a->setProperty("IOGVAVCN4Ready", adv.vcnReady ? kOSBooleanTrue : kOSBooleanFalse);
         if (adv.publishDecode) {
             if (OSDictionary *hevcCaps = OSDictionary::withCapacity(4)) {
@@ -1201,8 +1237,21 @@ static void rnPublishCaps(IOService *a) {
             a->removeProperty("IOGVAHEVCDecodeCapabilities");
             a->removeProperty("IOAVDHEVCDecodeCapabilities");
         }
-        rnNote("published IOGVA VCN 4.0 decode capabilities (vcnReady=%d publish=%d %ux%u, rednavi_accel2_exp bit 7)",
-               (int)adv.vcnReady, (int)adv.publishDecode, adv.maxDecodeWidth, adv.maxDecodeHeight);
+        if (adv.publishEncode) {
+            if (OSDictionary *encCaps = OSDictionary::withCapacity(4)) {
+                if (OSNumber *mw = OSNumber::withNumber(static_cast<uint64_t>(adv.maxEncodeWidth), 32)) { encCaps->setObject("MaxEncodeWidth", mw); mw->release(); }
+                if (OSNumber *mh = OSNumber::withNumber(static_cast<uint64_t>(adv.maxEncodeHeight), 32)) { encCaps->setObject("MaxEncodeHeight", mh); mh->release(); }
+                if (OSNumber *bd = OSNumber::withNumber(static_cast<uint64_t>(adv.maxBitDepth), 32)) { encCaps->setObject("MaxBitDepth", bd); bd->release(); }
+                if (OSString *vv = OSString::withCString(adv.vcnVersion)) { encCaps->setObject("VCNVersion", vv); vv->release(); }
+                a->setProperty("IOGVAHEVCEncodeCapabilities", encCaps);
+                encCaps->release();
+            }
+        } else {
+            a->removeProperty("IOGVAHEVCEncodeCapabilities");
+        }
+        rnNote("published IOGVA VCN 4.0 capabilities (vcnReady=%d dec=%d %ux%u enc=%d %ux%u, rednavi_accel2_exp bit 7)",
+               (int)adv.vcnReady, (int)adv.publishDecode, adv.maxDecodeWidth, adv.maxDecodeHeight,
+               (int)adv.publishEncode, adv.maxEncodeWidth, adv.maxEncodeHeight);
     }
 }
 
@@ -1230,7 +1279,7 @@ static void rnBringUp(thread_call_param_t, thread_call_param_t) {
             if (!p0) {
                 IOFramebuffer *fb = gFb ? gFb : rnFindFramebuffer();
                 if (fb) {
-                    if (!gFb) { fb->retain(); gFb = fb; }
+                    rnRegisterFramebuffer(fb, 0);
                     gMachine->found_framebuffer(fb);
                     p0 = gMachine->getDisplayPipe(0);
                     rnNote("the framebuffer %p was given to the display machine: pipe %p", (void *)fb, (void *)p0);
@@ -1284,6 +1333,24 @@ static void rnBringUp(thread_call_param_t, thread_call_param_t) {
                     rnNote("after pipe didPowerOn: machine active(0) %d", rnFramebufferActive(gMachine));
                     self->dumpWords("machine after", gMachine, 376);
                     self->dumpWords("pipe after", p, 792);
+                }
+                // Also power-on any additional heads (1..gFbCount-1) when multi-monitor is active.
+                for (uint32_t hi = 1u; hi < gFbCount; hi++) {
+                    if (!gFbs[hi]) continue;
+                    IOAccelDisplayPipe *ph = gMachine->getDisplayPipe(hi);
+                    if (!ph) {
+                        gMachine->found_framebuffer(gFbs[hi]);
+                        ph = gMachine->getDisplayPipe(hi);
+                    }
+                    if (ph) {
+                        gMachine->display_mode_will_change(hi);
+                        gMachine->display_mode_did_change(hi);
+                        gMachine->framebuffer_did_power_on(hi);
+                        void **vth = *reinterpret_cast<void ***>(ph);
+                        reinterpret_cast<void (*)(void *)>(vth[304])(ph);
+                        reinterpret_cast<void (*)(void *)>(vth[292])(ph);
+                        rnNote("multi-pipe head %u brought up (pipe %p)", hi, (void *)ph);
+                    }
                 }
             }
         }
@@ -1544,7 +1611,7 @@ void *RedNaviAccel2::newDisplayPipe() {
 }
 void *RedNaviAccel2::createDisplayPipe(IOFramebuffer *fb, unsigned int index) {
     rnNote("createDisplayPipe(%p %s, %u)", (void *)fb, fb ? fb->getName() : "-", index);
-    if (fb && !gFb) { fb->retain(); gFb = fb; }
+    if (fb) rnRegisterFramebuffer(fb, index);
     void *r = IOGraphicsAccelerator2::createDisplayPipe(fb, index);
     rnNote("createDisplayPipe -> %p", r);
     // The family keeps the pipe in the display machine: the array is at machine+0x88+index*8 and the count of the pipes at

@@ -2230,10 +2230,14 @@ static void test_pooled_buffer_ranges(void) {
     rn_vk_image *in[1], *out[1];
     unsigned nin = 0, nout = 0;
     rn_vk_arg a = {.buffer = &pooled, .offset = 64};
-    assert(fill_writes(&vk, "test", 1, kinds, binds, counts, NULL, &a, (VkDescriptorSet)1, VK_NULL_HANDLE, bi, ii, views, w, in, &nin, out, &nout) == 4);
+    assert(fill_writes(&vk, "test", 1, kinds, binds, counts, NULL, NULL, &a, (VkDescriptorSet)1, VK_NULL_HANDLE, bi, ii, views, w, in, &nin, out, &nout) == 4);
     a.offset = 60;
-    assert(fill_writes(&vk, "test", 1, kinds, binds, counts, NULL, &a, (VkDescriptorSet)1, VK_NULL_HANDLE, bi, ii, views, w, in, &nin, out, &nout) == 0);
+    assert(fill_writes(&vk, "test", 1, kinds, binds, counts, NULL, NULL, &a, (VkDescriptorSet)1, VK_NULL_HANDLE, bi, ii, views, w, in, &nin, out, &nout) == 0);
     assert(bi[0].offset == 60 && bi[0].range == 4);
+    const uint8_t dyn[1] = {1};
+    a.dynamic_range = 4;
+    assert(fill_writes(&vk, "test", 1, kinds, binds, counts, NULL, dyn, &a, (VkDescriptorSet)1, VK_NULL_HANDLE, bi, ii, views, w, in, &nin, out, &nout) == 0);
+    assert(w[0].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC && bi[0].offset == 0 && bi[0].range == 4);
 }
 
 static void test_tier1_vk_features(void) {
@@ -2650,7 +2654,20 @@ static void dyn_set_swm(VkCommandBuffer cb, VkStencilFaceFlags f, uint32_t m) {
     (void)cb; if ((f & VK_STENCIL_FACE_FRONT_BIT) && dynMock.drawIdx < 4) dynMock.stencilWriteMask[dynMock.drawIdx] = m; dynMock.dynCalls++;
 }
 static void dyn_draw(VkCommandBuffer cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
-    (void)cb; (void)vc; (void)ic; (void)fv; (void)fi; dynMock.drawIdx++;
+    (void)cb; (void)vc; (void)ic; (void)fv; (void)fi;
+    const unsigned cur = dynMock.drawIdx++;
+    if (cur + 1 < 4) {
+        dynMock.topo[cur + 1] = dynMock.topo[cur];
+        dynMock.primRestart[cur + 1] = dynMock.primRestart[cur];
+        dynMock.cull[cur + 1] = dynMock.cull[cur];
+        dynMock.face[cur + 1] = dynMock.face[cur];
+        dynMock.depthTest[cur + 1] = dynMock.depthTest[cur];
+        dynMock.depthWrite[cur + 1] = dynMock.depthWrite[cur];
+        dynMock.depthCmp[cur + 1] = dynMock.depthCmp[cur];
+        dynMock.stencilTest[cur + 1] = dynMock.stencilTest[cur];
+        dynMock.stencilCmpMask[cur + 1] = dynMock.stencilCmpMask[cur];
+        dynMock.stencilWriteMask[cur + 1] = dynMock.stencilWriteMask[cur];
+    }
 }
 static int dyn_has_state(VkDynamicState s) {
     for (uint32_t i = 0; i < dynMock.lastDynCount; i++) if (dynMock.lastDynStates[i] == s) return 1;

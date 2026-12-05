@@ -1,8 +1,20 @@
 // rn_caps.c — the capability snapshot (ADA-04 slice 1). See rn_caps.h.
 #include "rn_caps.h"
+#include "rn_air.h"
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+
+// Weak fallback for standalone host tests (rn_caps_test) that do not link rn_air.c.
+// The real plugin links rn_air.c, whose strong rn_air_probe_caps inspects the resolved
+// librn_air2spirv.dylib so Metal 3 shader capabilities never over-advertise an older translator.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((weak)) uint32_t rn_air_probe_caps(const char *dir) {
+    (void)dir;
+    return RN_AIR_CAP_TILE_PIPELINES | RN_AIR_CAP_TESS_PIPELINES | RN_AIR_CAP_MESH_PIPELINES |
+           RN_AIR_CAP_FUNCTION_POINTERS | RN_AIR_CAP_DYNAMIC_LIBRARIES;
+}
+#endif
 
 static rn_caps g_caps;
 static int g_caps_ready;
@@ -39,12 +51,18 @@ static void rn_caps_init(void) {
         fprintf(stderr, "rn_caps: RADV probe not available: %s\n", err);
     }
     const rn_vk_probe_info *p = g_caps.probe_valid ? &g_caps.probe : NULL;
+    const uint32_t air_caps = p ? rn_air_probe_caps(NULL) : 0u;
+    const int has_tile = (air_caps & RN_AIR_CAP_TILE_PIPELINES) != 0;
+    const int has_tess = (air_caps & RN_AIR_CAP_TESS_PIPELINES) != 0;
+    const int has_fn_ptrs = (air_caps & RN_AIR_CAP_FUNCTION_POINTERS) != 0;
+    const int has_dyn_libs = (air_caps & RN_AIR_CAP_DYNAMIC_LIBRARIES) != 0;
     g_caps.d24s8_native = p ? p->supports_d24s8 : 0;
 
     // The probe-backed capabilities compute.m answered through the dynCaps
     // table. Answers are bit-identical to the pre-registry behaviour: every
     // one of them is NO when the probe is not there.
     rn_caps_add("isBCTextureCompressionSupported", p && p->supports_bc, RN_CAPS_PROBE);
+    rn_caps_add("supportsBCTextureCompression", p && p->supports_bc, RN_CAPS_PROBE);
     rn_caps_add("supportsMirrorClampToEdgeSamplerMode", p && p->supports_mirror_clamp_to_edge, RN_CAPS_PROBE);
     rn_caps_add("supportsSamplerReductionMode", p && p->supports_sampler_reduction_mode, RN_CAPS_PROBE);
     rn_caps_add("supportsDynamicAttributeStride", p && p->supports_dynamic_vstride, RN_CAPS_PROBE);
@@ -72,8 +90,9 @@ static void rn_caps_init(void) {
     rn_caps_add("isHeadless", 0, RN_CAPS_STATIC_VERIFIED);
     rn_caps_add("supportsExtendedXR10Formats", 0, RN_CAPS_REFUSAL);
     rn_caps_add("supportsMemorylessRenderTargets", 0, RN_CAPS_REFUSAL);
-    rn_caps_add("supportsRasterOrderGroups", 0, RN_CAPS_REFUSAL);
-    rn_caps_add("supportsTileShaders", 0, RN_CAPS_REFUSAL);
+    rn_caps_add("supportsRasterOrderGroups", p && (p->supports_pixel_interlock || p->supports_ordered_fetch), RN_CAPS_PROBE);
+    rn_caps_add("areRasterOrderGroupsSupported", p && (p->supports_pixel_interlock || p->supports_ordered_fetch), RN_CAPS_PROBE);
+    rn_caps_add("supportsTileShaders", p && has_tile, RN_CAPS_PROBE);
     rn_caps_add("supportsUnalignedVertexFetch", 1, RN_CAPS_STATIC_VERIFIED);
     rn_caps_add("supportsYCBCRFormats12", 0, RN_CAPS_REFUSAL);
     rn_caps_add("supportsYCBCRPackedFormats12", 0, RN_CAPS_REFUSAL);
@@ -97,20 +116,25 @@ static void rn_caps_init(void) {
     rn_caps_add("supportsRelaxedTextureViewRequirements", 1, RN_CAPS_STATIC_VERIFIED);
     rn_caps_add("supportsTextureOutOfBoundsReads", 1, RN_CAPS_STATIC);
     rn_caps_add("supportsLinearTextureFromSharedBuffer", 1, RN_CAPS_STATIC);
-    rn_caps_add("supportsPullModelInterpolation", 0, RN_CAPS_REFUSAL);
-    rn_caps_add("supportsSharedTextureHandles", 0, RN_CAPS_REFUSAL);
+    rn_caps_add("supportsPullModelInterpolation", p && p->supports_barycentric, RN_CAPS_PROBE);
+    rn_caps_add("supportsSharedTextureHandles", 1, RN_CAPS_STATIC_VERIFIED);
     rn_caps_add("supportsBGR10A2", 1, RN_CAPS_STATIC_VERIFIED);
     rn_caps_add("supportsIndirectDrawAndDispatch", 1, RN_CAPS_STATIC_VERIFIED);
-    rn_caps_add("supportsRaytracing", 0, RN_CAPS_REFUSAL);
-    rn_caps_add("supportsRaytracingFromRender", 0, RN_CAPS_REFUSAL);
-    rn_caps_add("supportsFunctionPointers", 0, RN_CAPS_REFUSAL);
-    rn_caps_add("supportsFunctionPointersFromRender", 0, RN_CAPS_REFUSAL);
-    rn_caps_add("supportsDynamicLibraries", 0, RN_CAPS_REFUSAL);
+    rn_caps_add("supportsRaytracing", p && p->supports_ray_tracing, RN_CAPS_PROBE);
+    rn_caps_add("supportsRaytracingFromRender", p && p->supports_ray_tracing, RN_CAPS_PROBE);
+    rn_caps_add("supportsFunctionPointers", p && has_fn_ptrs, RN_CAPS_PROBE);
+    rn_caps_add("supportsFunctionPointersFromRender", p && has_fn_ptrs, RN_CAPS_PROBE);
+    rn_caps_add("supportsDynamicLibraries", p && has_dyn_libs, RN_CAPS_PROBE);
+    rn_caps_add("supportsRenderDynamicLibraries", p && has_dyn_libs, RN_CAPS_PROBE);
     rn_caps_add("supportsBinaryArchives", 0, RN_CAPS_REFUSAL);
     rn_caps_add("supportsBinaryLibraries", 0, RN_CAPS_REFUSAL);
     rn_caps_add("supportsPrimitiveMotionBlur", 0, RN_CAPS_REFUSAL);
-    rn_caps_add("supportsShaderBarycentricCoordinates", 0, RN_CAPS_REFUSAL);
-    rn_caps_add("supportsWritableArrayOfTextures", 0, RN_CAPS_REFUSAL);
+    rn_caps_add("supportsShaderBarycentricCoordinates", p && p->supports_barycentric, RN_CAPS_PROBE);
+    rn_caps_add("areBarycentricCoordsSupported", p && p->supports_barycentric, RN_CAPS_PROBE);
+    rn_caps_add("supportsWritableArrayOfTextures", p && p->supports_descriptor_indexing, RN_CAPS_PROBE);
+    rn_caps_add("supports32BitMSAA", p && p->supports_32bit_msaa, RN_CAPS_PROBE);
+    rn_caps_add("areProgrammableSamplePositionsSupported", p && p->supports_sample_locations, RN_CAPS_PROBE);
+    rn_caps_add("supportsProgrammableSamplePositions", p && p->supports_sample_locations, RN_CAPS_PROBE);
 
     // Physical limits are intersected with the plug-in's existing supported
     // maxima. The binding-model and ABI limits below remain implementation facts.
@@ -127,13 +151,13 @@ static void rn_caps_init(void) {
     rn_caps_add_limit("maxVertexBuffers", 31, RN_CAPS_STATIC);
     rn_caps_add_limit("maxFragmentBuffers", 31, RN_CAPS_STATIC);
     rn_caps_add_limit("maxComputeBuffers", 31, RN_CAPS_STATIC);
-    rn_caps_add_limit("maxTileBuffers", 0, RN_CAPS_STATIC);
+    rn_caps_add_limit("maxTileBuffers", has_tile ? 31 : 0, RN_CAPS_PROBE);
     rn_caps_add_limit("maxFragmentTextures", RN_MTL_MAX_TEXTURES, RN_CAPS_STATIC);
     rn_caps_add_limit("maxComputeTextures", RN_MTL_MAX_TEXTURES, RN_CAPS_STATIC);
-    rn_caps_add_limit("maxTileTextures", 0, RN_CAPS_STATIC);
+    rn_caps_add_limit("maxTileTextures", has_tile ? RN_MTL_MAX_TEXTURES : 0, RN_CAPS_PROBE);
     rn_caps_add_limit("maxFragmentSamplers", 16, RN_CAPS_STATIC);
     rn_caps_add_limit("maxComputeSamplers", 16, RN_CAPS_STATIC);
-    rn_caps_add_limit("maxTileSamplers", 0, RN_CAPS_STATIC);
+    rn_caps_add_limit("maxTileSamplers", has_tile ? 16 : 0, RN_CAPS_PROBE);
     rn_caps_add_bounded_limit("maxVertexAttributes", limits->max_vertex_attributes, 31);
     rn_caps_add_limit("maxComputeAttributes", 31, RN_CAPS_STATIC);
     rn_caps_add_limit("maxInterpolants", 32, RN_CAPS_STATIC);
@@ -149,9 +173,14 @@ static void rn_caps_init(void) {
     rn_caps_add_limit("maxVertexInlineDataSize", 4096, RN_CAPS_STATIC);
     rn_caps_add_limit("maxFragmentInlineDataSize", 4096, RN_CAPS_STATIC);
     rn_caps_add_limit("maxComputeInlineDataSize", 4096, RN_CAPS_STATIC);
-    rn_caps_add_limit("maxTileInlineDataSize", 0, RN_CAPS_STATIC);
-    rn_caps_add_limit("maxCustomSamplePositions", 0, RN_CAPS_STATIC);
-    rn_caps_add_limit("maxTessellationFactor", 0, RN_CAPS_STATIC);
+    rn_caps_add_limit("maxTileInlineDataSize", has_tile ? 4096 : 0, RN_CAPS_PROBE);
+    rn_caps_add_limit("maxCustomSamplePositions", p ? p->max_custom_sample_positions : 0, RN_CAPS_PROBE);
+    rn_caps_add_limit("maxTessellationFactor", (p && p->supports_tessellation && has_tess) ? 64 : 0, RN_CAPS_PROBE);
+    {
+        const uint32_t uabS = (p && p->max_uab_samplers) ? (p->max_uab_samplers > 65536u ? 65536u : p->max_uab_samplers) : (p ? 4096u : 0u);
+        rn_caps_add_limit("maxArgumentBufferSamplerCount", uabS, RN_CAPS_PROBE);
+    }
+    rn_caps_add_limit("recommendedMaxWorkingSetSize", p ? (double)p->device_local_memory_bytes : 0.0, RN_CAPS_PROBE);
     rn_caps_add_limit("linearTextureAlignmentBytes", 256, RN_CAPS_STATIC);
     rn_caps_add_limit("deviceLinearTextureAlignmentBytes", 256, RN_CAPS_STATIC);
     rn_caps_add_limit("deviceLinearReadOnlyTextureAlignmentBytes", 256, RN_CAPS_STATIC);

@@ -35,6 +35,22 @@ static struct rn_uc_fence_ref mock_export_fence = {0x42u, 0x1234u, RN_FENCE_PEND
 static unsigned mock_shared_v2_calls;
 static struct rn_uc_shared_surface_req_v2 mock_last_shared_v2;
 static struct rn_uc_shared_surface_resp_v2 mock_shared_v2_resp;
+static bool mock_memory_info_supported = true;
+static bool mock_reset_state_supported = true;
+static struct rn_uc_reset_state mock_reset_state;
+static uint32_t mock_vram_lost_counter;
+static uint32_t mock_sensor_reply = 55000u;
+static kern_return_t mock_sensor_status = KERN_SUCCESS;
+static struct rn_uc_diag mock_diag;
+static uint64_t mock_syncobj_query_point = 5u;
+static unsigned mock_wait_seq_calls;
+static uint32_t mock_wait_seqs[8];
+static unsigned mock_gfx_submit_calls;
+static uint32_t mock_gfx_submit_ib_counts[8];
+static uint32_t mock_gfx_submit_in_counts[8];
+static uint32_t mock_gfx_submit_out_counts[8];
+static bool mock_relax_gfx_chain_check;
+static bool mock_relax_wait_seq_check;
 
 static kern_return_t mock_call(mach_port_t connection, uint32_t selector, const void *input,
                                size_t input_size, void *output, size_t *output_size)
@@ -88,12 +104,97 @@ static kern_return_t mock_call(mach_port_t connection, uint32_t selector, const 
          memcpy(output, &caps, sizeof(caps));
          return reply;
       }
+      if (req->query == AMDGPU_INFO_MEMORY) {
+         if (!mock_memory_info_supported)
+            return kIOReturnUnsupported;
+         assert(*output_size == sizeof(struct drm_amdgpu_memory_info));
+         struct drm_amdgpu_memory_info mem;
+         memset(&mem, 0, sizeof(mem));
+         mem.vram.total_heap_size = 8ull << 30;
+         mem.vram.usable_heap_size = 7ull << 30;
+         mem.vram.heap_usage = 128ull << 20;
+         mem.vram.max_allocation = 2ull << 30;
+         mem.cpu_accessible_vram.total_heap_size = 256ull << 20;
+         mem.cpu_accessible_vram.usable_heap_size = 256ull << 20;
+         mem.cpu_accessible_vram.heap_usage = 16ull << 20;
+         mem.cpu_accessible_vram.max_allocation = 256ull << 20;
+         mem.gtt.total_heap_size = 4ull << 30;
+         mem.gtt.usable_heap_size = 4ull << 30;
+         mem.gtt.heap_usage = 64ull << 20;
+         mem.gtt.max_allocation = 2ull << 30;
+         memcpy(output, &mem, sizeof(mem));
+         return reply;
+      }
+      if (req->query == AMDGPU_INFO_VRAM_GTT) {
+         assert(*output_size == sizeof(struct drm_amdgpu_info_vram_gtt));
+         struct drm_amdgpu_info_vram_gtt vg = {
+            .vram_size = 8ull << 30,
+            .vram_cpu_accessible_size = 256ull << 20,
+            .gtt_size = 4ull << 30,
+         };
+         memcpy(output, &vg, sizeof(vg));
+         return reply;
+      }
+      if (req->query == AMDGPU_INFO_VRAM_USAGE || req->query == AMDGPU_INFO_VIS_VRAM_USAGE ||
+          req->query == AMDGPU_INFO_GTT_USAGE) {
+         uint64_t u = (req->query == AMDGPU_INFO_VRAM_USAGE) ? (128ull << 20)
+                    : (req->query == AMDGPU_INFO_VIS_VRAM_USAGE) ? (16ull << 20) : (64ull << 20);
+         memcpy(output, &u, sizeof(u));
+         return reply;
+      }
+      if (req->query == AMDGPU_INFO_SENSOR) {
+         if (mock_sensor_status != KERN_SUCCESS)
+            return mock_sensor_status;
+         uint32_t v = (req->sensor_info.type == AMDGPU_INFO_SENSOR_GFX_SCLK) ? 2200u : mock_sensor_reply;
+         assert(*output_size >= sizeof(v));
+         memcpy(output, &v, sizeof(v));
+         return KERN_SUCCESS;
+      }
+      if (req->query == RN_INFO_QUERY_RESET_STATE) {
+         if (!mock_reset_state_supported)
+            return kIOReturnUnsupported;
+         assert(*output_size == sizeof(struct rn_uc_reset_state));
+         memcpy(output, &mock_reset_state, sizeof(mock_reset_state));
+         return KERN_SUCCESS;
+      }
+      if (req->query == AMDGPU_INFO_VRAM_LOST_COUNTER) {
+         assert(*output_size == sizeof(uint32_t));
+         memcpy(output, &mock_vram_lost_counter, sizeof(mock_vram_lost_counter));
+         return KERN_SUCCESS;
+      }
       abort();
+   }
+   case RN_UC_DIAG: {
+      assert(input_size == sizeof(struct rn_uc_diag_req) && output_size && *output_size == sizeof(struct rn_uc_diag));
+      *(struct rn_uc_diag *)output = mock_diag;
+      return reply;
+   }
+   case RN_UC_SYNCOBJ_QUERY: {
+      struct rn_uc_syncobj_array *out = output;
+      const struct rn_uc_syncobj_array *in = input;
+      assert(input_size == sizeof(*in) && output_size && *output_size == sizeof(*out));
+      *out = *in;
+      for (uint32_t i = 0; i < out->count; i++)
+         out->points[i] = mock_syncobj_query_point;
+      return reply;
+   }
+   case RN_UC_SYNCOBJ_SIGNAL:
+   case RN_UC_SYNCOBJ_RESET: {
+      assert(input_size == sizeof(struct rn_uc_syncobj_array));
+      return reply;
+   }
+   case RN_UC_SYNCOBJ_DESTROY: {
+      assert(input_size == sizeof(struct rn_uc_syncobj_destroy));
+      return reply;
    }
    case RN_UC_WAIT_SEQ: {
       const struct rn_uc_wait_seq *wait = input;
       assert(input_size == sizeof(*wait) && *output_size == sizeof(fence));
-      assert((wait->seq == 0x80000007u || wait->seq == 0xc0000001u) && !wait->timeout_ms);
+      if (!mock_relax_wait_seq_check)
+         assert((wait->seq == 0x80000007u || wait->seq == 0xc0000001u) && !wait->timeout_ms);
+      if (mock_wait_seq_calls < ARRAY_SIZE(mock_wait_seqs))
+         mock_wait_seqs[mock_wait_seq_calls] = wait->seq;
+      mock_wait_seq_calls++;
       *(struct rn_uc_wait_seq_result *)output = fence;
       return reply;
    }
@@ -106,8 +207,18 @@ static kern_return_t mock_call(mach_port_t connection, uint32_t selector, const 
          return reply;
       }
       assert(submit->flags == RN_SUBMIT_GFX && submit->ib_dwords == 16);
-      // The chain of a job: the preamble and the command stream are one submit, so that no job of another client can come between them.
-      assert(submit->ib_count == 2 && submit->chain_va[0] == 0x31000 && submit->chain_dwords[0] == 16);
+      if (!mock_relax_gfx_chain_check) {
+         // The chain of a job: the preamble and the command stream are one submit, so that no job of another client can come between them.
+         assert(submit->ib_count == 2 && submit->chain_va[0] == 0x31000 && submit->chain_dwords[0] == 16);
+      } else {
+         assert(submit->ib_count >= 1 && submit->ib_count <= RN_UC_SUBMIT_MAX_IB);
+      }
+      if (mock_gfx_submit_calls < ARRAY_SIZE(mock_gfx_submit_ib_counts)) {
+         mock_gfx_submit_ib_counts[mock_gfx_submit_calls] = submit->ib_count;
+         mock_gfx_submit_in_counts[mock_gfx_submit_calls] = submit->in_count;
+         mock_gfx_submit_out_counts[mock_gfx_submit_calls] = submit->out_count;
+      }
+      mock_gfx_submit_calls++;
       *(struct rn_uc_submit_result *)output = (struct rn_uc_submit_result){0x80000000u | ++submits, 0};
       return reply;
    }
@@ -516,17 +627,130 @@ int main(void)
       last_dev = NULL;
    }
 
+   /* Heap info (AMDGPU_INFO_MEMORY + legacy VRAM_GTT fallback), sensor info, reset state2, multi-ring bo_wait_for_idle,
+    * LAST_SUBMITTED syncobj query, batched va_op_raw2, dynamic >4096 map tracker, and >4 IB GFX chain chunking. */
+   {
+      struct amdgpu_heap_info h = {0};
+      mock_memory_info_supported = true;
+      assert(ac_drm_query_heap_info(&dev1, AMDGPU_GEM_DOMAIN_VRAM, 0, &h) == 0);
+      assert(h.heap_size == (7ull << 30) && h.max_allocation == (2ull << 30) && h.heap_usage == (128ull << 20));
+      assert(ac_drm_query_heap_info(&dev1, AMDGPU_GEM_DOMAIN_VRAM, AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED, &h) == 0);
+      assert(h.heap_size == (256ull << 20) && h.max_allocation == (256ull << 20) && h.heap_usage == (16ull << 20));
+      assert(ac_drm_query_heap_info(&dev1, AMDGPU_GEM_DOMAIN_GTT, 0, &h) == 0);
+      assert(h.heap_size == (4ull << 30) && h.max_allocation == (2ull << 30) && h.heap_usage == (64ull << 20));
+
+      mock_memory_info_supported = false;
+      assert(ac_drm_query_heap_info(&dev1, AMDGPU_GEM_DOMAIN_VRAM, 0, &h) == 0);
+      assert(h.heap_size == (8ull << 30) && h.max_allocation == (8ull << 30));
+      assert(ac_drm_query_heap_info(&dev1, AMDGPU_GEM_DOMAIN_GTT, 0, &h) == 0);
+      assert(h.heap_size == (4ull << 30) && h.max_allocation == (4ull << 30));
+      mock_memory_info_supported = true;
+
+      uint32_t sval = 0;
+      mock_sensor_status = KERN_SUCCESS;
+      assert(ac_drm_query_sensor_info(&dev1, AMDGPU_INFO_SENSOR_GPU_TEMP, sizeof(sval), &sval) == 0 && sval == 55000u);
+      assert(ac_drm_query_sensor_info(&dev1, AMDGPU_INFO_SENSOR_GFX_SCLK, sizeof(sval), &sval) == 0 && sval == 2200u);
+      mock_sensor_status = kIOReturnUnsupported;
+      assert(ac_drm_query_sensor_info(&dev1, AMDGPU_INFO_SENSOR_GPU_TEMP, sizeof(sval), &sval) == -EOPNOTSUPP);
+      mock_sensor_status = KERN_SUCCESS;
+
+      uint64_t rflags = 99;
+      dev1.vram_lost_known = true;
+      dev1.initial_vram_lost = 3u;
+      mock_reset_state_supported = true;
+      mock_reset_state = (struct rn_uc_reset_state){.flags = 0u, .guilty = 0u, .innocent = 0u, .vram_lost = 3u};
+      assert(ac_drm_cs_query_reset_state2(&dev1, 1u, &rflags) == 0 && rflags == 0u);
+      mock_reset_state = (struct rn_uc_reset_state){.flags = 1u, .guilty = 1u, .innocent = 0u, .vram_lost = 4u};
+      assert(ac_drm_cs_query_reset_state2(&dev1, 1u, &rflags) == 0 &&
+             rflags == (AMDGPU_CTX_QUERY2_FLAGS_RESET | AMDGPU_CTX_QUERY2_FLAGS_GUILTY | AMDGPU_CTX_QUERY2_FLAGS_VRAMLOST));
+      mock_reset_state = (struct rn_uc_reset_state){.flags = 2u, .guilty = 0u, .innocent = 1u, .vram_lost = 3u};
+      assert(ac_drm_cs_query_reset_state2(&dev1, 1u, &rflags) == 0 && rflags == AMDGPU_CTX_QUERY2_FLAGS_RESET);
+      mock_reset_state_supported = false;
+      mock_vram_lost_counter = 5u;
+      assert(ac_drm_cs_query_reset_state2(&dev1, 1u, &rflags) == 0 &&
+             rflags == (AMDGPU_CTX_QUERY2_FLAGS_RESET | AMDGPU_CTX_QUERY2_FLAGS_VRAMLOST));
+      mock_reset_state_supported = true;
+
+      /* Multi-IB GFX chain chunking (> RN_UC_SUBMIT_MAX_IB = 4 -> 2 submits: 4 IBs + 2 IBs) + LAST_SUBMITTED tracking */
+      mock_relax_gfx_chain_check = true;
+      mock_gfx_submit_calls = 0;
+      struct drm_amdgpu_cs_chunk_ib big_ibs[6];
+      struct drm_amdgpu_cs_chunk big_chunks[8];
+      for (unsigned i = 0; i < 6; i++) {
+         big_ibs[i] = (struct drm_amdgpu_cs_chunk_ib){.ip_type = AMDGPU_HW_IP_GFX, .va_start = 0x50000 + i * 0x1000, .ib_bytes = 64};
+         big_chunks[i] = (struct drm_amdgpu_cs_chunk){AMDGPU_CHUNK_ID_IB, sizeof(big_ibs[0]) / 4, (uintptr_t)&big_ibs[i]};
+      }
+      struct drm_amdgpu_cs_chunk_syncobj in_so = {11u, 0u, 3u};
+      struct drm_amdgpu_cs_chunk_syncobj out_so = {41u, 0u, 10u};
+      big_chunks[6] = (struct drm_amdgpu_cs_chunk){AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_WAIT, sizeof(in_so) / 4, (uintptr_t)&in_so};
+      big_chunks[7] = (struct drm_amdgpu_cs_chunk){AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_SIGNAL, sizeof(out_so) / 4, (uintptr_t)&out_so};
+      uint64_t big_seq = 0;
+      assert(ac_drm_cs_submit_raw2(&dev1, 10u, 0, 8, big_chunks, &big_seq) == 0);
+      assert(mock_gfx_submit_calls == 2);
+      assert(mock_gfx_submit_ib_counts[0] == 4 && mock_gfx_submit_in_counts[0] == 1 && mock_gfx_submit_out_counts[0] == 0);
+      assert(mock_gfx_submit_ib_counts[1] == 2 && mock_gfx_submit_in_counts[1] == 0 && mock_gfx_submit_out_counts[1] == 1);
+      assert(dev1.last_submitted_seq[1] == (uint32_t)big_seq);
+      mock_relax_gfx_chain_check = false;
+
+      /* DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED returns submitted point (10) while regular query returns kernel point (5) */
+      uint32_t qh = 41u;
+      uint64_t qpt = 0;
+      mock_syncobj_query_point = 5u;
+      assert(ac_drm_cs_syncobj_query2(&dev1, &qh, &qpt, 1, 0) == 0 && qpt == 5u);
+      assert(ac_drm_cs_syncobj_query2(&dev1, &qh, &qpt, 1, DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED) == 0 && qpt == 10u);
+
+      /* ac_drm_bo_va_op_raw2 waits on multiple input syncobjs in a single WAIT_ALL call and tracks output timeline */
+      struct drm_amdgpu_cs_chunk_sem va_in[3] = {{101u}, {102u}, {103u}};
+      wait_calls = 0;
+      assert(ac_drm_bo_va_op_raw2(&dev1, 0, 0, 4096, 0x300000ull, AMDGPU_VM_PAGE_PRT, AMDGPU_VA_OP_MAP,
+                                  42u, 99u, (uintptr_t)va_in, 3u) == 0);
+      assert(wait_calls == 1);
+      uint32_t qh2 = 42u;
+      qpt = 0;
+      assert(ac_drm_cs_syncobj_query2(&dev1, &qh2, &qpt, 1, DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED) == 0 && qpt == 99u);
+
+      /* Multi-ring ac_drm_bo_wait_for_idle waits on compute, GFX, and VCN rings */
+      dev1.last_submitted_seq[0] = 0x00000005u;
+      dev1.last_submitted_seq[1] = 0x80000009u;
+      dev1.last_submitted_seq[2] = 0xc0000004u;
+      mock_diag.seq_submitted = 0x00000005u;
+      mock_diag.seq_signaled = 0x00000004u;
+      mock_relax_wait_seq_check = true;
+      mock_wait_seq_calls = 0;
+      fence = (struct rn_uc_wait_seq_result){1u, 0u, RN_UC_SEQ_DONE, 0u};
+      bool busy = true;
+      assert(ac_drm_bo_wait_for_idle(&dev1, imp1.bo, 0, &busy) == 0 && !busy);
+      assert(mock_wait_seq_calls == 3);
+      assert(mock_wait_seqs[0] == 0x00000005u && mock_wait_seqs[1] == 0x80000009u && mock_wait_seqs[2] == 0xc0000004u);
+      fence.reached = 0u;
+      assert(ac_drm_bo_wait_for_idle(&dev1, imp1.bo, 0, &busy) == 0 && busy);
+      mock_relax_wait_seq_check = false;
+
+      /* Dynamic map tracker grows cleanly past 4096 entries without dropping ranges */
+      for (uint32_t m = 0; m < 4200u; m++)
+         track_map(&dev1, 1u, 0x10000000ull + (uint64_t)m * 4096ull, 0, 4096ull);
+      assert(dev1.nmaps == 4200u && dev1.maps_cap >= 4200u);
+      track_clear_range(&dev1, 0x10000000ull, 4200ull * 4096ull);
+      assert(dev1.nmaps == 0u);
+   }
+
    close((int)bo_fd);
    close(sync_fd);
    close(sf_fd);
    assert(ac_drm_bo_free(&dev2, b1) == 0);
    assert(ac_drm_bo_free(&dev1, imp1.bo) == 0);
    assert(ac_drm_bo_free(&dev1, imp2.bo) == 0);
+   free(dev1.maps);
+   free(dev2.maps);
+   free(dev1.submitted_syncs);
+   free(dev2.submitted_syncs);
+   free(dev.maps);
+   free(dev.submitted_syncs);
    free(dev1.bos);
    free(dev2.bos);
    pthread_mutex_destroy(&dev1.lock);
    pthread_mutex_destroy(&dev2.lock);
 
-   puts("IOKit ABI negotiation, timeout errno, lost fence status, VCN submit/caps, PRT/VA ops, and share tokens: PASS");
+   puts("IOKit ABI negotiation, timeout errno, lost fence status, VCN submit/caps, PRT/VA ops, share tokens, heap/sensor/reset/multi-IB/LAST_SUBMITTED/4200-map: PASS");
    return 0;
 }

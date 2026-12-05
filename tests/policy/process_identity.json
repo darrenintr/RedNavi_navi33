@@ -244,6 +244,28 @@
       "evidence": "E1; metalhost.air-sim-resource-cache exercises SimRenderServer, SimMetalHost, decorated SimMetalHost, non-simulator rejection, RN_AIR_NO_MEMORY_CACHE bypass, concurrency and bounded eviction",
       "match_expected": true,
       "removal_criterion": "Replace process-name scoping with typed cache policy from ADA-20 or generalize compute-resource memory caching to all clients."
+    },
+    {
+      "id": "PI-016",
+      "path": "RedNaviMTL/rn_admission.c",
+      "pattern": "if \\(!strcmp\\(process, kBootCritical\\[i\\]\\)\\) return true;",
+      "processes": [
+        "loginwindow",
+        "SecurityAgent",
+        "efilogin-helper",
+        "Installer Progress"
+      ],
+      "decision": "long-term-exception",
+      "classification": "admission-safety",
+      "correctness_impact": false,
+      "owner": "ADA-20 configuration owner",
+      "rationale": "Global admission (rednavi_mtl_gate=2) excludes macOS boot/auth login daemons by default unless explicitly opted in via /Users/Shared/rednavi-on or RN_METAL_COMPUTE=1 so a GPU fault cannot lock the user out of login.",
+      "tests": [
+        "metalhost.command-lifecycle"
+      ],
+      "evidence": "E1; metalhost.command-lifecycle verifies default exclusion under gate=2 and explicit opt-in override",
+      "match_expected": true,
+      "removal_criterion": "Retain as permanent fail-safe unless superseded by a kernel-enforced authentication-session role bit."
     }
   ]
 }

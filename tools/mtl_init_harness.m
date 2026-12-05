@@ -2246,19 +2246,181 @@ int main(int argc, char **argv) {
                 id<MTLDevice> device = r;
                 BOOL valid = [device supportsTextureSampleCount:1] && ![device supportsTextureSampleCount:0] &&
                     ![device supportsTextureSampleCount:3] && ![device supportsTextureSampleCount:128];
-                const char *unsupported[] = {"supportsSharedTextureHandles"};
-                for (unsigned i = 0; i < sizeof(unsupported) / sizeof(unsupported[0]); i++) {
-                    const SEL selector = sel_registerName(unsupported[i]);
-                    const BOOL correct = [device respondsToSelector:selector] && !((BOOL (*)(id, SEL))objc_msgSend)(device, selector);
-                    printf("%s reports unavailable: %s\n", unsupported[i], correct ? "PASS" : "FAIL");
-                    valid = valid && correct;
+                const char *supported[] = {"supportsSharedTextureHandles", "supportsCountingOcclusionQuery"};
+                for (unsigned i = 0; i < sizeof(supported) / sizeof(supported[0]); i++) {
+                    const SEL selector = sel_registerName(supported[i]);
+                    const BOOL ok = [device respondsToSelector:selector] && ((BOOL (*)(id, SEL))objc_msgSend)(device, selector);
+                    printf("%s reports available: %s\n", supported[i], ok ? "PASS" : "FAIL");
+                    valid = valid && ok;
                 }
-                const SEL occlusion = sel_registerName("supportsCountingOcclusionQuery");
-                const BOOL counting = [device respondsToSelector:occlusion] && ((BOOL (*)(id, SEL))objc_msgSend)(device, occlusion);
-                printf("supportsCountingOcclusionQuery reports available: %s\n", counting ? "PASS" : "FAIL");
-                valid = valid && counting;
                 printf("texture capability checks: %s\n", valid ? "PASS" : "FAIL");
                 return !valid;
+            }
+            if (getenv("RN_METAL3_HW_TEST")) {
+                id<MTLDevice> device = r;
+                int fail = 0;
+                #define M3CHK(label, cond) do { \
+                    BOOL _ok = !!(cond); \
+                    printf("  [%s] %s\n", _ok ? "PASS" : "FAIL", label); \
+                    if (!_ok) fail++; \
+                } while (0)
+                printf("Metal 3 hardware verification on %s\n", device.name.UTF8String);
+                printf("  VRAM recommendedMaxWorkingSetSize = %.2f GiB, maxBufferLength = %.2f MiB\n",
+                       (double)device.recommendedMaxWorkingSetSize / (1024.0 * 1024.0 * 1024.0),
+                       (double)device.maxBufferLength / (1024.0 * 1024.0));
+                M3CHK("MTLGPUFamilyMetal3", [device supportsFamily:MTLGPUFamilyMetal3]);
+                M3CHK("MTLGPUFamilyMac2", [device supportsFamily:MTLGPUFamilyMac2]);
+                M3CHK("argumentBuffersSupport == Tier2", device.argumentBuffersSupport == MTLArgumentBuffersTier2);
+                M3CHK("readWriteTextureSupport == Tier2", device.readWriteTextureSupport == MTLReadWriteTextureTier2);
+                M3CHK("supportsRaytracing", device.supportsRaytracing);
+                M3CHK("supportsRaytracingFromRender", device.supportsRaytracingFromRender);
+                M3CHK("supportsFunctionPointers", device.supportsFunctionPointers);
+                M3CHK("supportsFunctionPointersFromRender", device.supportsFunctionPointersFromRender);
+                M3CHK("supportsDynamicLibraries", device.supportsDynamicLibraries);
+                M3CHK("supportsRenderDynamicLibraries", device.supportsRenderDynamicLibraries);
+                M3CHK("supportsPrimitiveMotionBlur == NO (no VK_NV_ray_tracing_motion_blur on RADV)", !device.supportsPrimitiveMotionBlur);
+                M3CHK("supportsShaderBarycentricCoordinates", device.supportsShaderBarycentricCoordinates);
+                M3CHK("supports32BitMSAA", device.supports32BitMSAA);
+                M3CHK("supportsPullModelInterpolation", device.supportsPullModelInterpolation);
+                M3CHK("supportsBCTextureCompression", device.supportsBCTextureCompression);
+                M3CHK("supportsQueryTextureLOD", device.supportsQueryTextureLOD);
+                M3CHK("discrete GPU flags (!unified, !lowPower, !removable)", !device.hasUnifiedMemory && !device.isLowPower && !device.isRemovable);
+                M3CHK("recommendedMaxWorkingSetSize >= 4 GiB", device.recommendedMaxWorkingSetSize >= (4ull << 30));
+                M3CHK("supportsVertexAmplificationCount:2", [device supportsVertexAmplificationCount:2]);
+                MTLSize stSz = [device sparseTileSizeWithTextureType:MTLTextureType2D pixelFormat:MTLPixelFormatBGRA8Unorm sampleCount:1];
+                printf("  sparseTileSize(2D, BGRA8) = %lux%lux%lu\n", (unsigned long)stSz.width, (unsigned long)stSz.height, (unsigned long)stSz.depth);
+                M3CHK("sparseTileSize non-zero", stSz.width > 0 && stSz.height > 0 && stSz.depth == 1);
+                BOOL vrsCap = [device supportsRasterizationRateMapWithLayerCount:1];
+                BOOL spCap = [device areProgrammableSamplePositionsSupported];
+                BOOL rogCap = [device areRasterOrderGroupsSupported];
+                BOOL tileCap = [device respondsToSelector:sel_registerName("supportsTileShaders")] &&
+                               ((BOOL (*)(id, SEL))objc_msgSend)(device, sel_registerName("supportsTileShaders"));
+                printf("  RX 7600 optional HW caps: VRS=%d, programmableSamplePositions=%d, ROG=%d, tileShaders=%d\n",
+                       vrsCap, spCap, rogCap, tileCap);
+                M3CHK("areRasterOrderGroupsSupported", rogCap);
+
+                id<MTLCommandQueue> q = [device newCommandQueue];
+                M3CHK("newCommandQueue", q != nil);
+
+                // 1. Live RX 7600 Ray Tracing BLAS + TLAS build + compacted size query
+                float verts[9] = {0.f, 0.f, 0.f,  1.f, 0.f, 0.f,  0.f, 1.f, 0.f};
+                id<MTLBuffer> vbuf = [device newBufferWithBytes:verts length:sizeof(verts) options:MTLResourceStorageModeShared];
+                MTLAccelerationStructureTriangleGeometryDescriptor *tri = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+                tri.vertexBuffer = vbuf;
+                tri.vertexStride = 12;
+                tri.triangleCount = 1;
+                tri.opaque = YES;
+                MTLPrimitiveAccelerationStructureDescriptor *primDesc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+                primDesc.geometryDescriptors = @[tri];
+                MTLAccelerationStructureSizes blasSz = [device accelerationStructureSizesWithDescriptor:primDesc];
+                printf("  RX 7600 BLAS sizes: accel=%lu, buildScratch=%lu, refitScratch=%lu\n",
+                       (unsigned long)blasSz.accelerationStructureSize,
+                       (unsigned long)blasSz.buildScratchBufferSize,
+                       (unsigned long)blasSz.refitScratchBufferSize);
+                M3CHK("BLAS sizes > 0", blasSz.accelerationStructureSize > 0 && blasSz.buildScratchBufferSize > 0);
+                id<MTLAccelerationStructure> blas = [device newAccelerationStructureWithSize:blasSz.accelerationStructureSize];
+                id<MTLBuffer> blasScratch = [device newBufferWithLength:blasSz.buildScratchBufferSize options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> compactSizeBuf = [device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+                memset(compactSizeBuf.contents, 0, 16);
+                M3CHK("allocate BLAS + scratch", blas != nil && blasScratch != nil && blas.gpuResourceID._impl != 0);
+
+                MTLAccelerationStructureInstanceDescriptor inst = {0};
+                inst.transformationMatrix.columns[0] = (MTLPackedFloat3){1.f, 0.f, 0.f};
+                inst.transformationMatrix.columns[1] = (MTLPackedFloat3){0.f, 1.f, 0.f};
+                inst.transformationMatrix.columns[2] = (MTLPackedFloat3){0.f, 0.f, 1.f};
+                inst.transformationMatrix.columns[3] = (MTLPackedFloat3){0.f, 0.f, 0.f};
+                inst.mask = 0xff;
+                inst.accelerationStructureIndex = 0;
+                id<MTLBuffer> instBuf = [device newBufferWithBytes:&inst length:sizeof(inst) options:MTLResourceStorageModeShared];
+                MTLInstanceAccelerationStructureDescriptor *instDesc = [MTLInstanceAccelerationStructureDescriptor descriptor];
+                instDesc.instanceDescriptorBuffer = instBuf;
+                instDesc.instanceCount = 1;
+                instDesc.instancedAccelerationStructures = @[blas];
+                MTLAccelerationStructureSizes tlasSz = [device accelerationStructureSizesWithDescriptor:instDesc];
+                printf("  RX 7600 TLAS sizes: accel=%lu, buildScratch=%lu\n",
+                       (unsigned long)tlasSz.accelerationStructureSize, (unsigned long)tlasSz.buildScratchBufferSize);
+                id<MTLAccelerationStructure> tlas = [device newAccelerationStructureWithSize:tlasSz.accelerationStructureSize];
+                id<MTLBuffer> tlasScratch = [device newBufferWithLength:tlasSz.buildScratchBufferSize options:MTLResourceStorageModePrivate];
+                M3CHK("allocate TLAS + scratch", tlas != nil && tlasScratch != nil && tlas.gpuResourceID._impl != 0);
+
+                id<MTLCommandBuffer> rtCb = [q commandBuffer];
+                id<MTLAccelerationStructureCommandEncoder> asEnc = [rtCb accelerationStructureCommandEncoder];
+                M3CHK("accelerationStructureCommandEncoder", asEnc != nil);
+                [asEnc buildAccelerationStructure:blas descriptor:primDesc scratchBuffer:blasScratch scratchBufferOffset:0];
+                [asEnc writeCompactedAccelerationStructureSize:blas toBuffer:compactSizeBuf offset:0 sizeDataType:MTLDataTypeUInt];
+                [asEnc buildAccelerationStructure:tlas descriptor:instDesc scratchBuffer:tlasScratch scratchBufferOffset:0];
+                [asEnc endEncoding];
+                [rtCb commit];
+                [rtCb waitUntilCompleted];
+                uint32_t compactedBytes = *(const uint32_t *)compactSizeBuf.contents;
+                printf("  RX 7600 RT build status=%ld, compactedBytes=%u\n", (long)rtCb.status, compactedBytes);
+                M3CHK("RX 7600 BLAS+TLAS build completed", rtCb.status == MTLCommandBufferStatusCompleted);
+                M3CHK("RX 7600 writeCompactedSize > 0", compactedBytes > 0);
+
+                // 2. Live RX 7600 Sparse Texture Heap + vkQueueBindSparse Map/Unmap
+                MTLHeapDescriptor *shd = [MTLHeapDescriptor new];
+                shd.type = MTLHeapTypeSparse;
+                shd.storageMode = MTLStorageModePrivate;
+                shd.size = 2 * 1024 * 1024;
+                id<MTLHeap> sparseHeap = [device newHeapWithDescriptor:shd];
+                M3CHK("newHeapWithDescriptor(Sparse)", sparseHeap != nil && sparseHeap.type == MTLHeapTypeSparse);
+                MTLTextureDescriptor *std = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:512 height:512 mipmapped:YES];
+                std.storageMode = MTLStorageModePrivate;
+                std.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+                id<MTLTexture> sparseTex = [sparseHeap newTextureWithDescriptor:std];
+                M3CHK("sparseHeap newTextureWithDescriptor", sparseTex != nil && sparseTex.isSparse);
+                id<MTLCommandBuffer> spCb = [q commandBuffer];
+                id<MTLResourceStateCommandEncoder> rsEnc = [spCb resourceStateCommandEncoder];
+                M3CHK("resourceStateCommandEncoder", rsEnc != nil);
+                [rsEnc updateTextureMapping:sparseTex mode:MTLSparseTextureMappingModeMap region:MTLRegionMake2D(0, 0, 2, 2) mipLevel:0 slice:0];
+                [rsEnc updateTextureMapping:sparseTex mode:MTLSparseTextureMappingModeUnmap region:MTLRegionMake2D(0, 0, 2, 2) mipLevel:0 slice:0];
+                [rsEnc endEncoding];
+                [spCb commit];
+                [spCb waitUntilCompleted];
+                printf("  RX 7600 sparse bind status=%ld\n", (long)spCb.status);
+                M3CHK("RX 7600 vkQueueBindSparse completed", spCb.status == MTLCommandBufferStatusCompleted);
+
+                // 3. Live RX 7600 Argument Buffer Tier 2 Encoding (Buffer + Texture + Sampler + AS)
+                MTLArgumentDescriptor *ad0 = [MTLArgumentDescriptor argumentDescriptor];
+                ad0.dataType = MTLDataTypePointer; ad0.index = 0; ad0.access = MTLBindingAccessReadOnly;
+                MTLArgumentDescriptor *ad1 = [MTLArgumentDescriptor argumentDescriptor];
+                ad1.dataType = MTLDataTypeTexture; ad1.index = 1; ad1.textureType = MTLTextureType2D; ad1.access = MTLBindingAccessReadOnly;
+                MTLArgumentDescriptor *ad2 = [MTLArgumentDescriptor argumentDescriptor];
+                ad2.dataType = MTLDataTypeSampler; ad2.index = 2;
+                MTLArgumentDescriptor *ad3 = [MTLArgumentDescriptor argumentDescriptor];
+                ad3.dataType = MTLDataTypeInstanceAccelerationStructure; ad3.index = 3;
+                id<MTLArgumentEncoder> argEnc = [device newArgumentEncoderWithArguments:@[ad0, ad1, ad2, ad3]];
+                M3CHK("newArgumentEncoderWithArguments (Tier 2)", argEnc != nil && argEnc.encodedLength >= 32);
+                id<MTLBuffer> argBuf = [device newBufferWithLength:argEnc.encodedLength options:MTLResourceStorageModeShared];
+                MTLTextureDescriptor *td2 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:16 height:16 mipmapped:NO];
+                id<MTLTexture> tex2 = [device newTextureWithDescriptor:td2];
+                MTLSamplerDescriptor *sd2 = [MTLSamplerDescriptor new];
+                sd2.supportArgumentBuffers = YES;
+                id<MTLSamplerState> samp2 = [device newSamplerStateWithDescriptor:sd2];
+                [argEnc setArgumentBuffer:argBuf offset:0];
+                [argEnc setBuffer:vbuf offset:0 atIndex:0];
+                [argEnc setTexture:tex2 atIndex:1];
+                [argEnc setSamplerState:samp2 atIndex:2];
+                [argEnc setAccelerationStructure:tlas atIndex:3];
+                const uint64_t *argWords = (const uint64_t *)argBuf.contents;
+                printf("  RX 7600 Tier2 ArgBuf encodedLength=%lu, words=[0x%llx, 0x%llx, 0x%llx, 0x%llx]\n",
+                       (unsigned long)argEnc.encodedLength,
+                       (unsigned long long)argWords[0], (unsigned long long)argWords[1],
+                       (unsigned long long)argWords[2], (unsigned long long)argWords[3]);
+                M3CHK("Tier2 ArgBuf non-zero handles (BDA+tex+samp+AS)", argWords[0] != 0 && argWords[1] != 0 && argWords[3] != 0);
+
+                // 4. Live RX 7600 VRS RasterizationRateMap (when supported by hardware)
+                if (vrsCap) {
+                    float hr[2] = {0.5f, 0.5f}, vr[2] = {0.5f, 0.5f};
+                    MTLRasterizationRateLayerDescriptor *layer = [[MTLRasterizationRateLayerDescriptor alloc] initWithSampleCount:MTLSizeMake(2, 2, 0) horizontal:hr vertical:vr];
+                    MTLRasterizationRateMapDescriptor *vdesc = [MTLRasterizationRateMapDescriptor rasterizationRateMapDescriptorWithScreenSize:MTLSizeMake(1920, 1080, 0) layer:layer];
+                    id<MTLRasterizationRateMap> vrm = [device newRasterizationRateMapWithDescriptor:vdesc];
+                    M3CHK("newRasterizationRateMapWithDescriptor", vrm != nil && vrm.layerCount == 1);
+                }
+
+                #undef M3CHK
+                printf("Metal 3 RX 7600 hardware verification: %s (%d failures)\n", fail == 0 ? "PASS" : "FAIL", fail);
+                return fail ? 1 : 0;
             }
             if (getenv("RN_BINDING_RESET_TEST")) {
                 void *h = dlopen(b.executablePath.UTF8String, RTLD_NOLOAD | RTLD_NOW);

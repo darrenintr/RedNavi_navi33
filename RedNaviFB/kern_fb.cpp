@@ -27,6 +27,7 @@
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
 #include "navi33_fb.h"
+#include "navi33_cursor.h"
 #include "navi33_dcn_vbl_irq.h"
 #include "rn_dcn_scanout.h"
 #include "rn_fb_interrupts.h"
@@ -56,7 +57,11 @@ class AMDRedNaviFB : public IOFramebuffer {
     uint32_t fbWidth {1920}, fbHeight {1080}, fbPitch {7680}, fbRefresh {60};   // the mode on the wire
 
     RNFbMode modes[kRNFbMaxModes] {};
+    bool modeHiDpi[kRNFbMaxModes] {};  // true for synthetic 2x HiDPI scaled modes (nominal w/2 x h/2)
     uint32_t modeCount {0};
+    uint32_t pipeIndex {0};            // DCN display pipe index (from provider "fb-pipe-index", default 0)
+    IOIndex curDepth {0};              // 0 = 8-bpc (IO32BitDirectPixels), 1 = 10-bpc (kIO30BitDirectPixels)
+    uint32_t gammaUpdates {0};
     uint32_t ghostTries {0};
     uint32_t pmTries {0};
     bool ghostGone {false};
@@ -287,13 +292,18 @@ class AMDRedNaviFB : public IOFramebuffer {
     uint32_t attrLog[16] {};           // ring of "kind << 28 | low 28 bits of selector"; selectors are fourcc, see attrRaw
     uint32_t attrRaw[16] {};
     uint32_t attrPos {0};
+    bool diagDirty {true};
 
     void note(unsigned kind, uint32_t sel) {
         calls[kind]++;
         attrLog[attrPos & 15] = kind;
         attrRaw[attrPos & 15] = sel;
         attrPos++;
-        publishDiag();
+        // Do not call publishDiag() inline on hot cursor/attribute paths:
+        // setCursorState() fires at 125-1000 Hz on the same IOWorkLoop as
+        // vblTimer, and publishDiag() reads uncached BAR0 pixels and writes
+        // IORegistry. Let the 1 Hz diagTimer publish accumulated counts.
+        diagDirty = true;
     }
 
     // The mode path. CoreDisplay asks the framebuffer for the mode of the display and gets nothing back: its own log
@@ -347,6 +357,7 @@ class AMDRedNaviFB : public IOFramebuffer {
         if (ml) ml->release();
         if (mc) mc->release();
         d->release();
+        diagDirty = false;
     }
 
     static bool readNumber(IOService *svc, const char *key, uint64_t *out) {
@@ -494,6 +505,7 @@ class AMDRedNaviFB : public IOFramebuffer {
         readNumber(provider, "fb-current-mode", &curIndex);
         modeCount = 0;
         curMode = 0;
+        memset(modeHiDpi, 0, sizeof(modeHiDpi));
         OSData *list = OSDynamicCast(OSData, provider->getProperty("fb-modes"));
         if (list) {
             modeCount = static_cast<uint32_t>(list->getLength() / sizeof(RNFbMode));
@@ -504,6 +516,19 @@ class AMDRedNaviFB : public IOFramebuffer {
         if (modeCount == 0) {
             modes[0] = {fbWidth, fbHeight, fbRefresh, 0};
             modeCount = 1;
+        }
+        // Opt-in HiDPI 2x scaled modes (rednavi_fb_hidpi=1): for native modes >= 2560x1440,
+        // append a logical half-resolution mode backed by the same full-resolution scanout.
+        uint32_t hidpiArg = 0;
+        if (PE_parse_boot_argn("rednavi_fb_hidpi", &hidpiArg, sizeof(hidpiArg)) && hidpiArg == 1u) {
+            const uint32_t nativeCount = modeCount;
+            for (uint32_t i = 0; i < nativeCount && modeCount < kRNFbMaxModes; i++) {
+                if (modes[i].w >= 2560u && modes[i].h >= 1440u) {
+                    modes[modeCount] = modes[i];
+                    modeHiDpi[modeCount] = true;
+                    modeCount++;
+                }
+            }
         }
         defaultMode = curMode;
         hasModeTimings = false;
@@ -571,11 +596,14 @@ public:
             IOLog("RedNaviFB: provider has no fb-scanout-phys\n");
             return false;
         }
+        uint64_t pIdx = 0;
+        if (readNumber(provider, "fb-pipe-index", &pIdx) && pIdx < 4u)
+            pipeIndex = static_cast<uint32_t>(pIdx);
         reloadFromProvider(provider);
         removeBootFramebuffer(provider);
         {   // CoreDisplay maps a framebuffer to a GPU pipe by this property (a real AppleIntelFramebuffer has 0 here for its first display; 0xffff for an offline one): without it WindowServer logs
             // "Unable to find display pipe for IOFB service" and its Metal compositor has no destination for the display ("Unsupported sw composite destination").
-            const uint32_t pipe = 0;
+            const uint32_t pipe = pipeIndex;
             OSData *pd = OSData::withBytes(&pipe, sizeof(pipe));
             if (pd) { setProperty("AAPL,DisplayPipe", pd); pd->release(); }
         }
@@ -584,7 +612,7 @@ public:
             uint32_t dep = 0;
             PE_parse_boot_argn("rednavi_fb_dependent", &dep, sizeof(dep));
             if (provider) {    // always, like the reference driver (rednavi_fb_dependent and bit 2 are no longer needed)
-                OSNumber *di = OSNumber::withNumber(static_cast<uint64_t>(0), 32);
+                OSNumber *di = OSNumber::withNumber(static_cast<uint64_t>(pipeIndex), 32);
                 OSNumber *dn = OSNumber::withNumber(provider->getRegistryEntryID(), 64);
                 if (di) { setProperty("IOFBDependentIndex", di); di->release(); }
                 if (dn) { setProperty("IOFBDependentID", dn); dn->release(); }
@@ -625,6 +653,7 @@ public:
     }
 
     void free() APPLE_KEXT_OVERRIDE {
+        if (cursorBuf) { IOFree(cursorBuf, cursorBufBytes); cursorBuf = nullptr; cursorBufBytes = 0; }
         if (vblStateLock) { IOLockFree(vblStateLock); vblStateLock = nullptr; }
         if (interruptLock) { IOLockFree(interruptLock); interruptLock = nullptr; }
         IOFramebuffer::free();
@@ -704,6 +733,20 @@ public:
     static uint32_t pmregMode() { static uint32_t v = 0, rd = 0; if (!rd) { rd = 1; PE_parse_boot_argn("rednavi_fb_pmreg", &v, sizeof(v)); } return v; }
     static bool pmregOn() { return pmregMode() != 0; }
     volatile int32_t pmPending {-1};      // -1 nothing, else the power state setPowerState was asked for, to be announced from the timer (handleEvent from the power thread hung the boot: mode 1)
+    static bool deepColor10Bit() {
+        static uint32_t v = 0, rd = 0;
+        if (!rd) { rd = 1; PE_parse_boot_argn("rednavi_fb_10bit", &v, sizeof(v)); }
+        return v == 1u;
+    }
+
+    void notifyDpmsPower(bool awake) {
+        if (IOService *probe = getProvider()) {
+            probe->callPlatformFunction("rednavi-dcn-dpms", false,
+                                        awake ? reinterpret_cast<void *>(1) : nullptr,
+                                        nullptr, nullptr, nullptr);
+        }
+    }
+
     IOReturn setPowerState(unsigned long ordinal, IOService *device) APPLE_KEXT_OVERRIDE {
         if (!pmregOn()) { pmNote("%u setPowerState(%lu)", pmCount, ordinal); return IOFramebuffer::setPowerState(ordinal, device); }
         // IOFramebuffer.h: call handleEvent on power state changes (WillPowerOff before leaving the maximum state, DidPowerOn after entering it). Mode 1 does it here (the first try: the boot
@@ -711,6 +754,7 @@ public:
         pmNote("%u setPowerState(%lu), mode %u", pmCount, ordinal, pmregMode());
         __atomic_store_n(&vblDisplayAwake, ordinal > 0, __ATOMIC_RELAXED);
         notifyHardwareVblPower(ordinal > 0);
+        notifyDpmsPower(ordinal > 0);
         if (pmregMode() == 1) {
             if (ordinal > 0) handleEvent(kIOFBNotifyDidPowerOn);
             else handleEvent(kIOFBNotifyWillPowerOff);
@@ -737,6 +781,7 @@ public:
             __atomic_store_n(&vblDisplayAwake, false, __ATOMIC_RELAXED);
             attrState.setPower(false);
             notifyHardwareVblPower(false);
+            notifyDpmsPower(false);
         }
         if (attr == kIOPowerAttribute && notifyOn() && value == 0 && !(fbExp() & 8)) notePower("WillPowerOff (powr 0)", handleEvent(kIOFBNotifyWillPowerOff));
         const AttrRec *ov = overrideFor(1, attr);
@@ -754,49 +799,121 @@ public:
         if (attr == kIOPowerAttribute && value != 0 && r == kIOReturnSuccess) {
             __atomic_store_n(&vblDisplayAwake, true, __ATOMIC_RELAXED);
             attrState.setPower(true);
+            notifyDpmsPower(true);
             notifyHardwareVblPower(true);
             if (vblTimer && vblHwRegistered) { vblDeadline = 0; scheduleVBlank(); }
         }
         record(1, attr, r, value);
         return r;
     }
-    // Hardware cursor: the probe publishes cursor-hw when it mapped the cursor image; boot-arg rednavi_hwcursor=0 turns it off. (Ported from upstream 712e22a.)
+    // Hardware cursor: the probe publishes cursor-hw (and cursor-hw-256 for 256x256 HiDPI cursors).
     bool hwCursor() {
         static uint32_t on = 1, read;
         if (!read) { read = 1; uint32_t v; if (PE_parse_boot_argn("rednavi_hwcursor", &v, sizeof(v))) on = v != 0; }
         IOService *probe = getProvider();
         return on && probe && probe->getProperty("cursor-hw") == kOSBooleanTrue;
     }
-    uint32_t *cursorBuf {nullptr};                                   // 64 x 64 ARGB, the layout the probe copies into the cursor surface
+    uint32_t *cursorBuf {nullptr};                                   // up to 256 x 256 ARGB, freed in free()
+    size_t cursorBufBytes {0};
     IOReturn setCursorImage(void *cursorImage) APPLE_KEXT_OVERRIDE {
         note(6, 1);
         IOService *probe = getProvider();
         if (!hwCursor()) return kIOReturnUnsupported;
-        if (!cursorBuf) { cursorBuf = static_cast<uint32_t *>(IOMalloc(64 * 64 * 4)); if (!cursorBuf) return kIOReturnNoMemory; }
-        memset(cursorBuf, 0, 64 * 64 * 4);
+        const bool allow256 = probe && probe->getProperty("cursor-hw-256") == kOSBooleanTrue;
+        const uint32_t maxDim = allow256 ? rn_navi33::cursor::kMaxDimension : 64u;
+        const size_t needBytes = static_cast<size_t>(maxDim) * maxDim * 4u;
+        if (!cursorBuf || cursorBufBytes < needBytes) {
+            if (cursorBuf) { IOFree(cursorBuf, cursorBufBytes); cursorBuf = nullptr; cursorBufBytes = 0; }
+            cursorBuf = static_cast<uint32_t *>(IOMalloc(needBytes));
+            if (!cursorBuf) return kIOReturnNoMemory;
+            cursorBufBytes = needBytes;
+        }
+        memset(cursorBuf, 0, needBytes);
         IOHardwareCursorDescriptor desc;
         memset(&desc, 0, sizeof(desc));
         desc.majorVersion = kHardwareCursorDescriptorMajorVersion;
         desc.minorVersion = kHardwareCursorDescriptorMinorVersion;
-        desc.height = 64; desc.width = 64;
+        desc.height = maxDim; desc.width = maxDim;
         desc.bitDepth = kIO32ARGBPixelFormat;
         IOHardwareCursorInfo info;
         memset(&info, 0, sizeof(info));
         info.majorVersion = kHardwareCursorInfoMajorVersion;
         info.minorVersion = kHardwareCursorInfoMinorVersion;
         info.hardwareCursorData = reinterpret_cast<UInt8 *>(cursorBuf);
-        if (!convertCursorImage(cursorImage, &desc, &info) || info.cursorWidth == 0 || info.cursorHeight == 0 || info.cursorWidth > 64 || info.cursorHeight > 64) {
+        if (!convertCursorImage(cursorImage, &desc, &info) || info.cursorWidth == 0 || info.cursorHeight == 0 || info.cursorWidth > maxDim || info.cursorHeight > maxDim) {
             probe->callPlatformFunction("rednavi-cursor-state", true, nullptr, nullptr, nullptr, nullptr);          // hide the plane, the software cursor takes over
             return kIOReturnUnsupported;
         }
-        // The converter packs the rows with the cursor's own width, the plane reads a pitch of 64 pixels: spread the rows out, last row first so that nothing is overwritten before it is moved.
-        if (info.cursorWidth < 64) {
+        const rn_navi33::cursor::Geometry geom = rn_navi33::cursor::selectGeometry(info.cursorWidth, info.cursorHeight);
+        if (!geom.valid || geom.pitchPixels > maxDim) {
+            probe->callPlatformFunction("rednavi-cursor-state", true, nullptr, nullptr, nullptr, nullptr);
+            return kIOReturnUnsupported;
+        }
+        const uint32_t pitchPx = geom.pitchPixels;
+        // The converter packs rows tightly at info.cursorWidth; spread them out to pitchPx (last row first).
+        if (info.cursorWidth < pitchPx) {
             for (int y = static_cast<int>(info.cursorHeight) - 1; y >= 0; y--) {
-                memmove(cursorBuf + y * 64, cursorBuf + y * info.cursorWidth, info.cursorWidth * 4);
-                memset(cursorBuf + y * 64 + info.cursorWidth, 0, (64 - info.cursorWidth) * 4);
+                memmove(cursorBuf + static_cast<size_t>(y) * pitchPx,
+                        cursorBuf + static_cast<size_t>(y) * info.cursorWidth,
+                        static_cast<size_t>(info.cursorWidth) * 4u);
+                memset(cursorBuf + static_cast<size_t>(y) * pitchPx + info.cursorWidth,
+                       0, static_cast<size_t>(pitchPx - info.cursorWidth) * 4u);
             }
         }
-        return probe->callPlatformFunction("rednavi-cursor-image", true, cursorBuf, reinterpret_cast<void *>(static_cast<uintptr_t>((info.cursorWidth << 16) | info.cursorHeight)), nullptr, nullptr);
+        if (info.cursorHeight < pitchPx) {
+            memset(cursorBuf + static_cast<size_t>(info.cursorHeight) * pitchPx,
+                   0, static_cast<size_t>(pitchPx - info.cursorHeight) * pitchPx * 4u);
+        }
+        return probe->callPlatformFunction("rednavi-cursor-image", true, cursorBuf,
+                                           reinterpret_cast<void *>(static_cast<uintptr_t>((info.cursorWidth << 16) | info.cursorHeight)),
+                                           reinterpret_cast<void *>(static_cast<uintptr_t>(pitchPx)), nullptr);
+    }
+
+    struct GammaTableReq {
+        uint32_t channelCount;
+        uint32_t dataCount;
+        uint32_t dataWidth;
+        const void *data;
+    };
+
+    IOReturn setGammaTable(UInt32 channelCount, UInt32 dataCount,
+                           UInt32 dataWidth, void *data, bool /*syncToVBL*/) APPLE_KEXT_OVERRIDE {
+        note(7, 'gama');
+        if (!data || dataCount < 2u) return kIOReturnBadArgument;
+        IOService *probe = getProvider();
+        if (!probe) return kIOReturnNotReady;
+        GammaTableReq req { channelCount, dataCount, dataWidth, data };
+        const IOReturn r = probe->callPlatformFunction("rednavi-set-gamma", true, &req, nullptr, nullptr, nullptr);
+        if (r == kIOReturnSuccess) {
+            gammaUpdates++;
+            setProperty("fb-gamma-updates", gammaUpdates, 32);
+        }
+        return r;
+    }
+
+    IOReturn setGammaTable(UInt32 channelCount, UInt32 dataCount,
+                           UInt32 dataWidth, void *data) APPLE_KEXT_OVERRIDE {
+        return setGammaTable(channelCount, dataCount, dataWidth, data, true);
+    }
+
+    IOReturn setCLUTWithEntries(IOColorEntry *colors, UInt32 index,
+                                UInt32 numEntries, IOOptionBits options) APPLE_KEXT_OVERRIDE {
+        note(7, 'clut');
+        if (!colors || numEntries == 0u || index + numEntries > 256u) return kIOReturnBadArgument;
+        if (index == 0u && numEntries >= 2u) {
+            const size_t bytes = static_cast<size_t>(numEntries) * 3u * sizeof(uint16_t);
+            uint16_t *tbl = static_cast<uint16_t *>(IOMalloc(bytes));
+            if (!tbl) return kIOReturnNoMemory;
+            for (uint32_t i = 0; i < numEntries; i++) {
+                tbl[i] = colors[i].red;
+                tbl[numEntries + i] = colors[i].green;
+                tbl[2u * numEntries + i] = colors[i].blue;
+            }
+            const IOReturn r = setGammaTable(3u, numEntries, 16u, tbl, (options & kSetCLUTImmediately) == 0u);
+            IOFree(tbl, bytes);
+            return r;
+        }
+        return kIOReturnSuccess;
     }
     IOReturn setCursorState(SInt32 x, SInt32 y, bool visible) APPLE_KEXT_OVERRIDE {
         note(6, 2);
@@ -819,6 +936,7 @@ public:
     }
     IOReturn setAttributeForConnection(IOIndex c, IOSelect attr, uintptr_t value) APPLE_KEXT_OVERRIDE {
         note(3, attr);
+        if (attr == kConnectionPower) notifyDpmsPower(value != 0);
         const AttrRec *ov3 = overrideFor(3, attr);
         IOReturn r = ov3 ? static_cast<IOReturn>(ov3->result) : (fbExp() & 8) && attr == kConnectionPower ? kIOReturnSuccess : IOFramebuffer::setAttributeForConnection(c, attr, value);
         record(3, attr, r, value);
@@ -835,9 +953,9 @@ public:
         if (fbExp() & 8) {      // the answers of the reference driver; the base's for the rest
             switch (attr) {
             case kConnectionColorModesSupported:       *value = 1; record(4, attr, kIOReturnSuccess, *value); return kIOReturnSuccess;
-            case kConnectionColorDepthsSupported:      *value = 2; record(4, attr, kIOReturnSuccess, *value); return kIOReturnSuccess;
-            case kConnectionControllerColorDepth:      *value = 2; record(4, attr, kIOReturnSuccess, *value); return kIOReturnSuccess;
-            case kConnectionControllerDepthsSupported: *value = 2; record(4, attr, kIOReturnSuccess, *value); return kIOReturnSuccess;
+            case kConnectionColorDepthsSupported:      *value = deepColor10Bit() ? 6 : 2; record(4, attr, kIOReturnSuccess, *value); return kIOReturnSuccess;
+            case kConnectionControllerColorDepth:      *value = (curDepth == 1) ? 4 : 2; record(4, attr, kIOReturnSuccess, *value); return kIOReturnSuccess;
+            case kConnectionControllerDepthsSupported: *value = deepColor10Bit() ? 6 : 2; record(4, attr, kIOReturnSuccess, *value); return kIOReturnSuccess;
             case kConnectionColorMode:                 *value = 1; record(4, attr, kIOReturnSuccess, *value); return kIOReturnSuccess;
             case kConnectionCheckEnable:               *value = displayConnected ? 1 : 0; record(4, attr, kIOReturnSuccess, *value); return kIOReturnSuccess;
             case kConnectionDisplayFlags:              *value = 0; record(4, attr, kIOReturnSuccess, *value); return kIOReturnSuccess;
@@ -1043,7 +1161,9 @@ public:
         return getApertureRange(kIOFBSystemAperture);
     }
 
-    const char *getPixelFormats() APPLE_KEXT_OVERRIDE { return IO32BitDirectPixels; }
+    const char *getPixelFormats() APPLE_KEXT_OVERRIDE {
+        return deepColor10Bit() ? (IO32BitDirectPixels "\0" kIO30BitDirectPixels "\0") : IO32BitDirectPixels "\0";
+    }
 
     IOItemCount getDisplayModeCount() APPLE_KEXT_OVERRIDE {
         noteMode(1, modeCount, 0, 0, 0, 0, 0, 0);
@@ -1068,9 +1188,10 @@ public:
             return kIOReturnUnsupportedMode;
         }
         const RNFbMode &m = modes[index];
+        const bool hiDpi = modeHiDpi[index];
         bzero(info, sizeof(*info));
-        info->nominalWidth = m.w;
-        info->nominalHeight = m.h;
+        info->nominalWidth = hiDpi ? (m.w / 2u) : m.w;
+        info->nominalHeight = hiDpi ? (m.h / 2u) : m.h;
         info->refreshRate = m.refresh << 16;
         if (IOService *probe = getProvider()) {
             if (OSData *mt = OSDynamicCast(OSData, probe->getProperty("fb-mode-timings"))) {
@@ -1084,9 +1205,10 @@ public:
                 }
             }
         }
-        info->maxDepthIndex = 0;
+        info->maxDepthIndex = deepColor10Bit() ? 1 : 0;
         info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag |
-                      (index == defaultMode ? kDisplayModeDefaultFlag : 0);
+                      (index == defaultMode ? kDisplayModeDefaultFlag : 0) |
+                      (hiDpi ? kDisplayModeValidForHiResFlag : 0);
         // Experiment (boot-arg rednavi_fb_accbacked=1): a mode the accelerator scans out carries kDisplayModeAcceleratorBackedFlag (IOGraphicsTypes.h); the accelerator's display machine
         // says "framebuffer active" (and its pipe accepts transactions) only for such a mode, if the guess of 2026-11-07 holds. Neither Intel's registry entry nor ours had it.
         static uint32_t accBacked = 0, accRead = 0;
@@ -1159,7 +1281,9 @@ public:
     // ("Failed to obtain mode info from IOFBGetDisplayModeInformation()", 2026-11-17). The mask now has the bit of the
     // one format this driver has (IO32BitDirectPixels is index 0).
     UInt64 getPixelFormatsForDisplayMode(IODisplayModeID mode, IOIndex depth) APPLE_KEXT_OVERRIDE {
-        UInt64 formats = 1ULL;
+        UInt64 formats = 0ULL;
+        if (depth == 0) formats = 1ULL;
+        else if (depth == 1 && deepColor10Bit()) formats = 2ULL;
         noteMode(4, mode, depth, static_cast<uint32_t>(formats), 0, 0, 0, 0);
         return formats;
     }
@@ -1167,31 +1291,40 @@ public:
     IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture,
                                  IOPixelInformation *pi) APPLE_KEXT_OVERRIDE {
         uint32_t index = mode ? static_cast<uint32_t>(mode) - 1 : curMode;
-        if (mode > modeCount || index >= modeCount || depth != 0 || aperture != kIOFBSystemAperture) {
+        const bool depthOk = (depth == 0) || (depth == 1 && deepColor10Bit());
+        if (mode > modeCount || index >= modeCount || !depthOk || aperture != kIOFBSystemAperture) {
             noteMode(5, mode, depth, aperture, 0, 0, 0, kIOReturnUnsupportedMode);
             return kIOReturnUnsupportedMode;
         }
         const RNFbMode &m = modes[index];
         bzero(pi, sizeof(*pi));
-        strlcpy(pi->pixelFormat, IO32BitDirectPixels, sizeof(pi->pixelFormat));
+        if (depth == 1) {
+            strlcpy(pi->pixelFormat, kIO30BitDirectPixels, sizeof(pi->pixelFormat));
+            pi->bitsPerComponent = 10;
+            pi->componentMasks[0] = 0x3ff00000;
+            pi->componentMasks[1] = 0x000ffc00;
+            pi->componentMasks[2] = 0x000003ff;
+        } else {
+            strlcpy(pi->pixelFormat, IO32BitDirectPixels, sizeof(pi->pixelFormat));
+            pi->bitsPerComponent = 8;
+            pi->componentMasks[0] = 0x00ff0000;
+            pi->componentMasks[1] = 0x0000ff00;
+            pi->componentMasks[2] = 0x000000ff;
+        }
         pi->flags = 0;
         pi->pixelType = kIORGBDirectPixels;
         pi->componentCount = 3;
-        pi->bitsPerComponent = 8;
         pi->bitsPerPixel = 32;
         pi->bytesPerRow = pitchBytes(m.w);
         pi->activeWidth = m.w;
         pi->activeHeight = m.h;
-        pi->componentMasks[0] = 0x00ff0000;
-        pi->componentMasks[1] = 0x0000ff00;
-        pi->componentMasks[2] = 0x000000ff;
         noteMode(5, mode, depth, aperture, pi->bitsPerPixel, pi->bytesPerRow, pi->flags, kIOReturnSuccess);
         return kIOReturnSuccess;
     }
 
     IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) APPLE_KEXT_OVERRIDE {
         if (mode) *mode = static_cast<IODisplayModeID>(curMode + 1);
-        if (depth) *depth = 0;
+        if (depth) *depth = curDepth;
         noteMode(6, mode ? *mode : 0, depth ? *depth : 0, modeCount, 0, 0, 0, kIOReturnSuccess);
         return kIOReturnSuccess;
     }
@@ -1207,24 +1340,39 @@ public:
     // then follow its geometry. WindowServer reads the aperture and pixel information again afterwards.
     IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) APPLE_KEXT_OVERRIDE {
         calls[5]++;
-        if (mode < 1 || static_cast<uint32_t>(mode) > modeCount || depth != 0) {
+        const bool depthOk = (depth == 0) || (depth == 1 && deepColor10Bit());
+        if (mode < 1 || static_cast<uint32_t>(mode) > modeCount || !depthOk) {
             noteMode(8, mode, depth, curMode, modeCount, 0, 0, kIOReturnUnsupportedMode);
             return kIOReturnUnsupportedMode;
         }
-        if (static_cast<uint32_t>(mode - 1) == curMode) {
+        IOService *probe = getProvider();
+        if (!probe) return kIOReturnNotReady;
+        const uint32_t targetIdx = static_cast<uint32_t>(mode - 1);
+        const RNFbMode &m = modes[targetIdx];
+        const bool needWireChange = (modes[curMode].probeIndex != m.probeIndex);
+        if (!needWireChange && depth == curDepth) {
+            curMode = targetIdx;
             noteMode(8, mode, depth, curMode, modeCount, 1, 0, kIOReturnSuccess);
             return kIOReturnSuccess;
         }
-        IOService *probe = getProvider();
-        if (!probe) return kIOReturnNotReady;
-        const RNFbMode &m = modes[mode - 1];
-        IOLog("RedNaviFB: mode change to %ux%u@%u\n", m.w, m.h, m.refresh);
-        IOReturn r = probe->callPlatformFunction("rednavi-set-mode", true, reinterpret_cast<void *>(static_cast<uintptr_t>(m.probeIndex)), nullptr, nullptr, nullptr);
-        if (r != kIOReturnSuccess) {
-            IOLog("RedNaviFB: the probe refused the mode change (0x%x)\n", r);
-            return r;
+        if (needWireChange) {
+            IOLog("RedNaviFB: mode change to %ux%u@%u (depth %d%s)\n",
+                  m.w, m.h, m.refresh, static_cast<int>(depth), modeHiDpi[targetIdx] ? ", HiDPI" : "");
+            IOReturn r = probe->callPlatformFunction("rednavi-set-mode", true, reinterpret_cast<void *>(static_cast<uintptr_t>(m.probeIndex)), nullptr, nullptr, nullptr);
+            if (r != kIOReturnSuccess) {
+                IOLog("RedNaviFB: the probe refused the mode change (0x%x)\n", r);
+                return r;
+            }
         }
-        curMode = static_cast<uint32_t>(mode - 1);
+        if (depth != curDepth) {
+            IOReturn dr = probe->callPlatformFunction("rednavi-set-depth", true, reinterpret_cast<void *>(static_cast<uintptr_t>(depth)), nullptr, nullptr, nullptr);
+            if (dr != kIOReturnSuccess) {
+                IOLog("RedNaviFB: the probe refused depth %d (0x%x)\n", static_cast<int>(depth), dr);
+                return dr;
+            }
+            curDepth = depth;
+        }
+        curMode = targetIdx;
         fbWidth = m.w; fbHeight = m.h;
         // The probe republishes the geometry for the new mode (a resolution change moves the surface);
         // take its answers, with the mode list's own numbers as the fallback.

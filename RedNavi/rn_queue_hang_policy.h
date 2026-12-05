@@ -28,10 +28,13 @@ enum class Action : uint8_t {
 
 struct Input {
     Card card = Card::Navi32;
+    bool optInNavi33Reset = false;
 };
 
 inline Action inspect(const Input &i) {
-    return i.card == Card::Navi33 ? Action::ReportTimeout : Action::ResetLegacyQueue;
+    if (i.card == Card::Navi33)
+        return i.optInNavi33Reset ? Action::ResetLegacyQueue : Action::ReportTimeout;
+    return Action::ResetLegacyQueue;
 }
 
 }  // namespace rn_queue_hang

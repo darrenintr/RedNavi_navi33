@@ -11,6 +11,23 @@ Everything below is read directly from the current implementation and ranked fro
 
 2026-11-28 host checks (no RX 7600 execution): `make test-metal-descriptor-array`, `make test-metal-pipeline` and `make test-metal-command-lifecycle` cover fixed texel-buffer descriptor writes, vertex stride overrides, parallel encoding and drawable scheduling. The library tests look up function 8,193 and preserve a named constant after index 128. These checks do not validate rendered pixels.
 
+## Metal 3 follow-up (2026-12-03)
+
+| Area | Implementation and evidence |
+|---|---|
+| Fast resource loading | Serial and concurrent `MTLIOCommandQueue` instances load raw files and the five compression formats produced by Apple's `MTLIOCompressionContext`. File reads and decompression run on the CPU. Uploads use RedNavi's blit path and signal events after the upload retires. Compressed chunks are limited to 64 MiB. The host test covers cross-chunk reads, EOF, ordering, events and cancellation. SwiftShader verifies bytes in a private buffer and texels in a private texture. |
+| Residency | Queue and command-buffer sets snapshot committed buffers, textures and heaps and retain them through submission retirement. RADV allocations remain bound for their lifetime. The host test checks pending versus committed state, deduplication and retention across an in-flight set edit. |
+| Shared textures | Single-sample 2D color textures with one mip use IOSurface-backed storage. Handles carry the surface through secure XPC coding and identify the owning GPU by registry ID. SwiftShader verifies pixel visibility through an anonymous XPC connection in one process. Separate processes and RX 7600 remain unverified. |
+| Indirect command buffers | CPU-recorded indexed and non-indexed draws and compute dispatches run through the existing RADV encoders. Both fixed ranges and ranges written into a private buffer by a preceding GPU pass work on SwiftShader. The test checks command copy/reset ordering, exact output words and pixels, and refusal of an out-of-bounds GPU range. |
+| Binary archives | Compute and render descriptors can populate a dedicated Vulkan pipeline cache. The archive saves descriptor digests, an AIR compiler stamp and checksummed device-specific Vulkan cache data. SwiftShader verifies add, reopen, `failOnBinaryArchiveMiss`, normal fallback compilation, exact output, and refusal of corrupt data. Driver cache hit rates, Apple archive interoperability and variants built on demand remain unverified or outside this format. |
+| Dynamic libraries | The paired AIR compiler resolves native `.metallib` function and global imports in compute, vertex and fragment stages. Explicit preloads are searched before recorded dependencies, and the reader resolves on-disk install names relative to the executable library or the importing library. Serialization preserves the AIR slice for recompilation. SwiftShader verifies exact compute results, vertex and fragment output by pixel readback, and errors for corrupt files and missing dependencies. Apple GPU binaries, source compilation of dependent dynamic libraries, and RX 7600 execution remain unverified or unsupported. |
+| Function metadata | A bounded reader exposes public metallib function constants and vertex attributes. Host fixtures cover specialization lookup and malformed metadata. |
+| Architecture, buffer addresses and render state | Architecture identifies Navi 33 and Navi 32 by PCI ID. Buffer addresses depend on Vulkan buffer device address support. The sampler LOD bias and depth-bounds paths are wired to Vulkan and still need targeted device verification. |
+
+Verification used macOS 15.8.2 on x86-64. Run `make test-metal-command-lifecycle` and `make test-metal-software-vulkan` with the inputs in the [conformance guide](architecture/CONFORMANCE.md). GPU execution in this update used SwiftShader. The RX 7600, RX 7800 XT, and the macOS 26 build still need candidate verification.
+
+The family advertisement remains experimental behind `RN_MTL_ADVERTISE_METAL3=1`. Shader logging requires AIR lowering and a GPU log transport. Shader-visible argument buffers need an agreed layout and lifetime contract. Shader-written indirect command records, mesh and object stages, tessellation, ray tracing, and sparse resources still need their feature-specific validation or implementation below. [Apple Metal Feature Set Tables](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf)
+
 ## Experimental Metal 4 on Navi 33
 
 On macOS 26, `RN_MTL_EXPERIMENTAL_METAL4=1` lets admitted processes use Metal 4 on the RX 7600 RADV device (`1002:7480`). Queues submit asynchronously, retire command buffers in order, and signal or wait on RedNavi events. The supported completion path is a shared event.
@@ -152,13 +169,13 @@ done
 
 ## Tier 4 — Moderate-Light (Metal 3 engines, multithreaded encoding, profiling)
 
-- [ ] **Indirect Command Buffers (`MTLIndirectCommandBuffer`)** — `newIndirectCommandBufferWithDescriptor:`, `executeCommandsInBuffer:`, blit ICB reset/copy/optimize.
+- [ ] **Indirect Command Buffers (`MTLIndirectCommandBuffer`)** — CPU recording, fixed and GPU-selected ranges, and ordered blit copy, reset and optimize are implemented. The software test covers direct and indexed draws and the two compute dispatch forms. A GPU-selected render range is read before its pass. GPU-written command records, compute attribute strides, mesh and tessellation commands, and RX 7600 verification remain open.
 - [x] **Parallel render command encoders** — children record independently; the parent merges draws in child creation order into one render pass. Host-tested, not verified on the RX 7600. A fence dependency between children of the same pass is explicitly refused.
-- [ ] **Dynamic libraries, binary archives, and function pointers** — `newDynamicLibrary:*`, `newBinaryArchiveWithDescriptor:`, `MTLVisibleFunctionTable`, `MTLFunctionDescriptor` `binaryArchives`/`options`/`specializedName`.
+- [ ] **Dynamic libraries, binary archives, and function pointers** — RedNavi-format compute/render archives support lookup and serialization. Dynamic libraries, standalone archived functions, and `MTLVisibleFunctionTable` remain open.
 - [ ] **Tessellation** — `setTessellationFactorBuffer:`, `setTessellationFactorScale:`, `drawPatches:`, `drawIndexedPatches:`, `MTLFunction.patchType` / `patchControlPointCount`, Vulkan `tessellationShader`.
 - [ ] **Mesh & Object shaders** — `MTLMeshRenderPipelineDescriptor`, `setObject*`/`setMesh*`, `drawMeshThreadgroups:`, `drawMeshThreads:`, `VK_EXT_mesh_shader`.
 - [ ] **GPU counters and timestamps** — timestamp counter sets, sample buffers and resolves exist. Command-buffer GPU times still mirror host-side times; counter samples are not proof of calibrated command-buffer execution boundaries.
-- [ ] **Shared texture handles** — `newSharedTextureHandle`, `newSharedTextureWithHandle:`, `isShareable`.
+- [x] **Shared texture handles** — same-GPU IOSurface handles for single-level 2D color textures. Verified through anonymous XPC and pixel readback on SwiftShader. Separate-process and RX 7600 verification are open.
 - [ ] **Command buffer polish** — timed/minimum-duration drawable requests now retain selector and time through successful retirement. `commandBufferWithDescriptor:` keeps `errorOptions`: with `MTLCommandBufferErrorOptionEncoderExecutionStatus` the error of a failed command buffer carries `MTLCommandBufferEncoderInfoErrorKey`, one info per encoder in the order they were made (a parallel encoder is one), with its label, its debug signposts and a state told from where the command buffer first failed: refused while encoding (the open encoder faulted, the rest pending, since nothing ran), failed at a record (that encoder faulted, earlier ones completed or, when their work sat in the same still-open render submission, affected, later ones pending), or failed after the last record (completed, or affected for unconfirmed work). `logs` answers an empty container (no shader validation runs). Evidence: host asserts (`make test-metal-command-lifecycle`) and a failure while running on the CPU ICD (`--compute-grid`: completed, faulted, pending, with the first encoder's writes present and the third's absent). Still open: removing the fixed 10 s / 60 s event and fence timeouts, `logState` shader logging, RX 7600.
 - [ ] **Hang recovery** — recover cleanly from GPU resets instead of permanently quarantining the process's `rn_vk` device after an unconfirmed timeout.
 
@@ -170,9 +187,9 @@ done
 - [ ] **Ray tracing** (`MTLAccelerationStructure`, `MTLIntersectionFunctionTable`, `MTLAccelerationStructureCommandEncoder`, `VK_KHR_acceleration_structure` / `VK_KHR_ray_query`).
 - [ ] **Sparse textures and sparse heaps** (`MTLHeapTypeSparse`, `MTLResourceStateCommandEncoder`, Vulkan `sparseBinding`).
 - [ ] **Variable Rate Shading** (`MTLRasterizationRateMap`).
-- [ ] **Metal 3 Fast Resource Loading (`MTLIOCommandQueue`) and Residency Sets (`MTLResidencySet`)**.
+- [x] **Metal 3 Fast Resource Loading (`MTLIOCommandQueue`) and Residency Sets (`MTLResidencySet`)** — host-tested queue and set contracts. SwiftShader verifies buffer and texture upload. RX 7600 verification is open.
 - [ ] **Multi-GPU remote views** (`newRemoteTextureViewForDevice:`, `newRemoteBufferViewForDevice:`).
-- [ ] **Bookkeeping & diagnostics** — real `setPurgeableState:` eviction, `MTLBuffer` debug markers (`addDebugMarker:range:`), `MTLFunction` metadata (`vertexAttributes`, `stageInputAttributes`, `functionConstantsDictionary`), and the remaining unchecked work. Dynamic metallib tables and function-constant lists now replace the `8192`/`128` caps; real eviction, markers and function metadata are still open.
+- [ ] **Bookkeeping & diagnostics** — real `setPurgeableState:` eviction, `MTLBuffer` debug markers (`addDebugMarker:range:`), `MTLFunction` metadata (`vertexAttributes`, `stageInputAttributes`, `functionConstantsDictionary`), and the remaining unchecked work. Dynamic metallib tables and function-constant lists now replace the `8192`/`128` caps; debug markers are recorded on buffers and public function metadata is read from metallibs. Eviction and debugger integration remain open.
 
 ---
 

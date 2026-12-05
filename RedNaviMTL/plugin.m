@@ -245,12 +245,14 @@ __attribute__((constructor)) static void rn_load(void) {
     rn_log("bundle loaded");
     Class sup = objc_getClass("MTLIOAccelDevice");
     if (!sup) { rn_log("MTLIOAccelDevice not found, falling back to NSObject"); sup = [NSObject class]; }
-    for (Class c = sup; c; c = class_getSuperclass(c)) {
-        char label[160];
-        rn_log("superclass chain: %s (instance size %zu)", class_getName(c), class_getInstanceSize(c));
-        if (c == [NSObject class]) break;
-        snprintf(label, sizeof(label), "instance methods of %s", class_getName(c)); rn_dump_methods(c, label);
-        snprintf(label, sizeof(label), "class methods of %s", class_getName(c)); rn_dump_methods(object_getClass(c), label);
+    if (rn_diag) {
+        for (Class c = sup; c; c = class_getSuperclass(c)) {
+            char label[160];
+            rn_log("superclass chain: %s (instance size %zu)", class_getName(c), class_getInstanceSize(c));
+            if (c == [NSObject class]) break;
+            snprintf(label, sizeof(label), "instance methods of %s", class_getName(c)); rn_dump_methods(c, label);
+            snprintf(label, sizeof(label), "class methods of %s", class_getName(c)); rn_dump_methods(object_getClass(c), label);
+        }
     }
     Class k = objc_allocateClassPair(sup, "RedNaviMTLDevice", 0);
     if (!k) { rn_log("objc_allocateClassPair failed (class exists?)"); return; }

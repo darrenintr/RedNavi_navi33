@@ -91,12 +91,12 @@ ORACLES = {
 AREA_RULES = [
     (r"^rn_uapi_contract_test$|^refresh_patch$|^rn_build_inputs|^rn_ffmpeg_manifest", "abi"),
     (r"^navi33_vm|^rn_va_ranges|^dma_pages|^navi33_gart|^navi33_vram|^navi33_visible_pool|^navi33_allocator|^rn_image_cache", "memory"),
-    (r"^navi33_smu", "services"),
+    (r"^navi33_smu|^navi33_gfxoff|^navi33_pm_suspend", "services"),
     (r"^navi33_irq", "services"),
     (r"^navi33_dcn|^navi33_modeset|^navi33_fb|^rn_fb_interrupts|^mode_regs|^edid|^navi33_vbios_display|^rn_dcn_lab", "display"),
     (r"^navi33_shared_surface|^rn_share", "resource-lifetime"),
-    (r"^navi33_probe_admission|^navi33_xnu_access|^rn_identity_review|^rn_desktop_admission|^rn_pr_evidence|^rn_upstream_intake|^rn_test_admission", "admission"),
-    (r"^rn_queue_hang_policy", "sync"),
+    (r"^navi33_probe_admission|^navi33_xnu_access|^rn_identity_review|^rn_desktop_admission|^rn_pr_evidence|^rn_upstream_intake|^rn_test_admission|^rn_gpu_client_policy", "admission"),
+    (r"^rn_queue_hang_policy|^navi33_hang_recovery", "sync"),
     (r"^rn_vk_video", "video"),
     (r"^compat", "kernel-bringup"),
     (r"^asic|^navi33_m4_asic|^navi33_mmhub302|^navi33_facts|^navi33_dev_info|^navi33_address_spaces", "kernel-bringup"),
@@ -304,6 +304,7 @@ def software_vulkan_cases():
     if not os.path.exists(path):
         return cases
     area_map = [
+        (r"^metal-(?:archive|native-dynamic|icb|io)$", "metal-api"),
         (r"visibility|heap-requirements", "memory"), (r"hazard-graph|texture-dependency", "sync"), (r"surface-cache-owner|shared-publish-failure", "resource-lifetime"),
         (r"inline-execute", "air"), (r"^fetch", "rendering"),
         (r"air-fetch", "air"), (r"metal-fetch", "air"), (r"metal-msaa", "air"),
@@ -327,11 +328,11 @@ def software_vulkan_cases():
         kinds = ["positive"]
         if name == "hazard-graph":
             kinds.extend(("randomized", "concurrency"))
-        if name == "texture-dependency":
+        if name in ("texture-dependency", "metal-io", "metal-icb"):
             kinds.extend(("negative", "concurrency"))
         if name == "shared-publish-failure" or "unavailable" in name or "unreported" in line:
             kinds = ["negative"]
-        if name == "storage-image":
+        if name in ("storage-image", "metal-archive", "metal-native-dynamic"):
             kinds = ["positive", "negative"]
         cases.append({
             "id": "swvk." + name,
@@ -368,6 +369,9 @@ def metal_host_cases():
          "loaded compiler UUID, compute sidecars and prewarmed cache isolation", "make test-air-cache"),
         ("metalhost.air-sim-resource-cache", "air", ["positive", "negative", "concurrency"], "invariant",
          "CoreSimulator opt-in process-local AIR compute-resource memory cache", "make test-air-sim-resource-cache"),
+        ("metalhost.wsi-darwin-metal", "display", ["positive", "negative", "boundary"], "invariant",
+         "Windowed CAMetalLayer/IOSurface WSI swapchain lifecycle and FIFO/MAILBOX/IMMEDIATE presentation",
+         "make test-wsi-darwin-metal"),
     ]
     cases = []
     for cid, area, kinds, oracle, desc, cmd in entries:

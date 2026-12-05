@@ -43,8 +43,22 @@ typedef int (*translate_linked_fn)(const void *, size_t, const char *, const rn_
     const rn_air_tg *, unsigned, const rn_air_linked_function *, unsigned, rn_air_kernel_info *,
     uint32_t **, size_t *, rn_air_compute_resources *, char *, size_t);
 static translate_linked_fn g_translate_compute_linked;
+typedef int (*dynamic_library_info_fn)(const void *, size_t, char *, size_t, char *, size_t);
+static dynamic_library_info_fn g_dynamic_library_info;
+typedef int (*translate_dynamic_fn)(const void *, size_t, const char *, const rn_air_const *, unsigned,
+    const rn_air_tg *, unsigned, const rn_air_linked_function *, unsigned, const rn_air_dynamic_library *, unsigned,
+    rn_air_kernel_info *, uint32_t **, size_t *, rn_air_compute_resources *, char *, size_t);
+static translate_dynamic_fn g_translate_compute_dynamic;
 typedef int (*inline_layout_fn)(const void *, size_t, const char *, const rn_air_const *, unsigned, unsigned, rn_air_inline_layout *, char *, size_t);
 static inline_layout_fn g_inline_layout;
+typedef int (*arg_layout_fn)(const void *, size_t, const char *, const rn_air_const *, unsigned, unsigned, rn_air_arg_layout *, char *, size_t);
+static arg_layout_fn g_arg_layout;
+typedef int (*arg_layout_descs_fn)(const rn_air_arg_desc *, unsigned, rn_air_arg_layout *, char *, size_t);
+static arg_layout_descs_fn g_arg_layout_descs;
+typedef uint32_t (*tex_handle_flags_fn)(uint32_t, uint32_t, uint32_t);
+static tex_handle_flags_fn g_tex_handle_flags;
+typedef uint32_t (*sampler_word_fn)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, float, uint32_t, uint32_t, uint32_t);
+static sampler_word_fn g_sampler_word;
 typedef int (*translate_pair_fn)(
     const void *, size_t, const char *, const rn_air_const *, unsigned,
     const void *, size_t, const char *, const rn_air_const *, unsigned,
@@ -53,6 +67,30 @@ typedef int (*translate_pair_fn)(
     rn_air_kernel_info *, uint32_t **, size_t *,
     char *, size_t);
 static translate_pair_fn g_translate_pair;
+typedef int (*translate_render_dynamic_fn)(
+    const void *, size_t, const char *, const rn_air_const *, unsigned,
+    const void *, size_t, const char *, const rn_air_const *, unsigned,
+    const rn_air_render_state *, const rn_air_dynamic_library *, unsigned, const rn_air_dynamic_library *, unsigned,
+    rn_air_kernel_info *, uint32_t **, size_t *, rn_air_kernel_info *, uint32_t **, size_t *, char *, size_t);
+static translate_render_dynamic_fn g_translate_render_dynamic;
+typedef int (*translate_render_linked_fn)(
+    const void *, size_t, const char *, const rn_air_const *, unsigned,
+    const void *, size_t, const char *, const rn_air_const *, unsigned,
+    const rn_air_render_state *,
+    const rn_air_linked_function *, uint32_t, const rn_air_linked_function *, uint32_t,
+    const rn_air_dynamic_library *, uint32_t, const rn_air_dynamic_library *, uint32_t,
+    rn_air_kernel_info *, uint32_t **, size_t *, rn_air_kernel_info *, uint32_t **, size_t *, char *, size_t);
+static translate_render_linked_fn g_translate_render_linked;
+typedef int (*func_table_handles_fn)(const rn_air_linked_function *, uint32_t, uint32_t *, char *, size_t);
+static func_table_handles_fn g_func_table_handles;
+typedef int (*translate_tess_fn)(const rn_air_stage_input *, const rn_air_stage_input *, const rn_air_render_state *,
+    const rn_air_tess_desc *, rn_air_tess_result *, char *, size_t);
+static translate_tess_fn g_translate_tess;
+typedef int (*translate_mesh_fn)(const rn_air_stage_input *, const rn_air_stage_input *, const rn_air_stage_input *,
+    const rn_air_render_state *, const rn_air_mesh_desc *, rn_air_mesh_result *, char *, size_t);
+static translate_mesh_fn g_translate_mesh;
+typedef int (*translate_tile_fn)(const rn_air_stage_input *, const rn_air_tile_desc *, rn_air_tile_result *, char *, size_t);
+static translate_tile_fn g_translate_tile;
 typedef void (*set_vk_device_fn)(void *, void *, void *);
 static set_vk_device_fn g_set_vk_device;
 typedef uint32_t (*set_vk_features_fn)(void *, void *, void *, uint32_t);
@@ -191,7 +229,13 @@ static int translator_matches_abi(void *lib, void *translate) {
 static void publish_vk_device(void) {
     if (!g_vk_registered) return;
     if (g_set_vk_features) {
-        atomic_store(&g_features_accepted, g_set_vk_features(g_vk_inst, g_vk_pd, g_vk_gipa, g_vk_features) & g_vk_features);
+        uint32_t accepted = g_set_vk_features(g_vk_inst, g_vk_pd, g_vk_gipa, g_vk_features);
+        if (!accepted && (g_vk_features & ~RN_AIR_VK_ORDERED_COLOR)) {
+            // Older pinned translators only know RN_AIR_VK_ORDERED_COLOR and return 0
+            // without freezing their device registration when newer bits are passed.
+            accepted = g_set_vk_features(g_vk_inst, g_vk_pd, g_vk_gipa, g_vk_features & RN_AIR_VK_ORDERED_COLOR);
+        }
+        atomic_store(&g_features_accepted, accepted & g_vk_features);
     } else {
         atomic_store(&g_features_accepted, 0);
         if (g_set_vk_device) g_set_vk_device(g_vk_inst, g_vk_pd, g_vk_gipa);
@@ -283,8 +327,20 @@ static int load_translator(const char *dir, char *err, size_t errlen) {
     g_translate_rp = (translate_rp_fn)dlsym(lib, "rn_air_translate_stage_rp");
     g_translate_compute_resources = (translate_resources_fn)dlsym(lib, "rn_air_translate_compute_resources");
     g_translate_compute_linked = (translate_linked_fn)dlsym(lib, "rn_air_translate_compute_linked_v1");
+    g_dynamic_library_info = (dynamic_library_info_fn)dlsym(lib, "rn_air_dynamic_library_info_v1");
+    g_translate_compute_dynamic = (translate_dynamic_fn)dlsym(lib, "rn_air_translate_compute_dynamic_v1");
     g_translate_pair = (translate_pair_fn)dlsym(lib, "rn_air_translate_render_pair");
+    g_translate_render_dynamic = (translate_render_dynamic_fn)dlsym(lib, "rn_air_translate_render_dynamic_v1");
+    g_translate_render_linked = (translate_render_linked_fn)dlsym(lib, "rn_air_translate_render_linked_v1");
+    g_func_table_handles = (func_table_handles_fn)dlsym(lib, "rn_air_function_table_handles_v1");
+    g_translate_tess = (translate_tess_fn)dlsym(lib, "rn_air_translate_tessellation_pipeline_v1");
+    g_translate_mesh = (translate_mesh_fn)dlsym(lib, "rn_air_translate_mesh_pipeline_v1");
+    g_translate_tile = (translate_tile_fn)dlsym(lib, "rn_air_translate_tile_pipeline_v1");
     g_inline_layout = (inline_layout_fn)dlsym(lib, "rn_air_inline_layout_v1");
+    g_arg_layout = (arg_layout_fn)dlsym(lib, "rn_air_argument_layout_v1");
+    g_arg_layout_descs = (arg_layout_descs_fn)dlsym(lib, "rn_air_argument_layout_from_descs_v1");
+    g_tex_handle_flags = (tex_handle_flags_fn)dlsym(lib, "rn_air_texture_handle_flags_v1");
+    g_sampler_word = (sampler_word_fn)dlsym(lib, "rn_air_sampler_word_v1");
     g_set_vk_device = (set_vk_device_fn)dlsym(lib, "rn_air_set_vk_device");
     g_set_vk_features = (set_vk_features_fn)dlsym(lib, "rn_air_set_vk_device_features_v1");
     publish_vk_device();
@@ -479,6 +535,12 @@ uint64_t rn_air_mix_features(uint64_t h, uint32_t accepted) {
     if (accepted & RN_AIR_VK_ORDERED_COLOR) {
         static const char tag[4] = {'O', 'F', '0', '1'};
         h = rn_air_hash(h, tag, sizeof(tag));
+    }
+    const uint32_t ext = accepted & ~RN_AIR_VK_ORDERED_COLOR;
+    if (ext) {
+        static const char xtag[4] = {'V', 'F', '0', '2'};
+        h = rn_air_hash(h, xtag, sizeof(xtag));
+        h = rn_air_hash(h, &ext, sizeof(ext));
     }
     return h;
 }
@@ -733,7 +795,7 @@ static int tools_ok(const char *dir) {
 
 // The open device's handles and the optional features it enabled. The first registration wins (the translator freezes its device profile on it); later calls are ignored.
 void rn_air_bind_vk_device(void *vk_instance, void *vk_physical_device, void *vk_get_instance_proc_addr, uint32_t features) {
-    if (!vk_instance || !vk_physical_device || !vk_get_instance_proc_addr || (features & ~RN_AIR_VK_ORDERED_COLOR)) return;   // unknown feature bits: nothing is registered
+    if (!vk_instance || !vk_physical_device || !vk_get_instance_proc_addr || (features & ~RN_AIR_VK_ALL_FEATURES)) return;   // unknown feature bits: nothing is registered
     pthread_mutex_lock(&g_load_mu);
     if (!g_vk_registered) {
         g_vk_inst = vk_instance;
@@ -760,6 +822,10 @@ int rn_air_has_ordered_fetch_contract(const char *dir) {
 // Whether the translator accepted the ordered-colour feature for the registered device.
 int rn_air_ordered_fetch_active(void) {
     return (atomic_load(&g_features_accepted) & RN_AIR_VK_ORDERED_COLOR) != 0;
+}
+
+uint32_t rn_air_accepted_vk_features(void) {
+    return atomic_load(&g_features_accepted);
 }
 
 // Whether the translator is there. The library is loaded once and kept: a device that cannot turn a shader into SPIR-V is of no use to a client that draws, and such a client
@@ -793,6 +859,10 @@ int rn_air_available(const char *dir) {
     const int available = ready;
     pthread_mutex_unlock(&mu);
     return available;
+}
+
+uint64_t rn_air_binary_stamp(const char *dir) {
+    return rn_air_available(dir) ? g_translator_stamp : 0;
 }
 
 int rn_air_translate_stage(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
@@ -970,13 +1040,22 @@ int rn_air_translate_compute_resources(const char *dir, const void *bitcode, siz
     return translate_stage_tg(dir, RN_AIR_KERNEL, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, NULL, info, spirv, spirv_bytes, err, errlen, 0, blob);
 }
 
-int rn_air_translate_compute_linked(const char *dir, const void *bitcode, size_t bytes, const char *entry,
+int rn_air_dynamic_library_info(const char *dir, const void *data, size_t size, char *name, size_t namelen, char *err, size_t errlen) {
+    if (load(dir, err, errlen)) return -1;
+    if (!g_dynamic_library_info || !g_translate_compute_dynamic) {
+        snprintf(err, errlen, "the AIR translator does not support native dynamic libraries");
+        return -1;
+    }
+    return g_dynamic_library_info(data, size, name, namelen, err, errlen);
+}
+
+int rn_air_translate_compute_dynamic(const char *dir, const void *bitcode, size_t bytes, const char *entry,
     const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs,
-    const rn_air_linked_function *links, unsigned nlinks, rn_air_kernel_info *info,
+    const rn_air_linked_function *links, unsigned nlinks, const rn_air_dynamic_library *libraries, unsigned nlibraries, rn_air_kernel_info *info,
     uint32_t **spirv, size_t *spirv_bytes, rn_air_compute_resources *blob, char *err, size_t errlen) {
-    if (!nlinks) return rn_air_translate_compute_resources(dir, bitcode, bytes, entry, consts, nconsts,
+    if (!nlinks && !nlibraries) return rn_air_translate_compute_resources(dir, bitcode, bytes, entry, consts, nconsts,
         tgs, ntgs, info, spirv, spirv_bytes, blob, err, errlen);
-    if (!links || !blob || !info || !spirv || !spirv_bytes) {
+    if ((nlinks && !links) || (nlibraries && !libraries) || !blob || !info || !spirv || !spirv_bytes) {
         snprintf(err, errlen, "invalid linked compute translation request");
         return 1;
     }
@@ -984,13 +1063,15 @@ int rn_air_translate_compute_linked(const char *dir, const void *bitcode, size_t
     *spirv = NULL;
     *spirv_bytes = 0;
     if (load(dir, err, errlen)) return 1;
-    if (!g_translate_compute_linked) {
-        snprintf(err, errlen, "the AIR translator library does not support linked compute functions");
+    if (nlibraries ? !g_translate_compute_dynamic : !g_translate_compute_linked) {
+        snprintf(err, errlen, "the AIR translator library does not support this compute link request");
         return 1;
     }
     // A linked pipeline depends on the definitions, aliases and constants in the descriptor.
-    int rc = g_translate_compute_linked(bitcode, bytes, entry, consts, nconsts, tgs, ntgs,
-        links, nlinks, info, spirv, spirv_bytes, blob, err, errlen);
+    int rc = nlibraries ? g_translate_compute_dynamic(bitcode, bytes, entry, consts, nconsts, tgs, ntgs,
+        links, nlinks, libraries, nlibraries, info, spirv, spirv_bytes, blob, err, errlen) :
+        g_translate_compute_linked(bitcode, bytes, entry, consts, nconsts, tgs, ntgs, links, nlinks,
+            info, spirv, spirv_bytes, blob, err, errlen);
     if (!rc && info->binding_count > RN_AIR_MAX_BINDINGS) {
         snprintf(err, errlen, "%s reports %u AIR bindings (capacity %u)", entry, info->binding_count, RN_AIR_MAX_BINDINGS);
         rc = 1;
@@ -1002,6 +1083,14 @@ int rn_air_translate_compute_linked(const char *dir, const void *bitcode, size_t
         resources_clear(blob);
     }
     return rc;
+}
+
+int rn_air_translate_compute_linked(const char *dir, const void *bitcode, size_t bytes, const char *entry,
+    const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs,
+    const rn_air_linked_function *links, unsigned nlinks, rn_air_kernel_info *info,
+    uint32_t **spirv, size_t *spirv_bytes, rn_air_compute_resources *blob, char *err, size_t errlen) {
+    return rn_air_translate_compute_dynamic(dir, bitcode, bytes, entry, consts, nconsts, tgs, ntgs,
+        links, nlinks, NULL, 0, info, spirv, spirv_bytes, blob, err, errlen);
 }
 
 int rn_air_translate_stage_fc(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
@@ -1053,6 +1142,91 @@ int rn_air_get_inline_layout(const char *dir, const void *bitcode, size_t bytes,
     }
     *out = got;
     return 0;
+}
+
+int rn_air_has_argument_layout(const char *dir) {
+    char err[128] = "";
+    if (load(dir, err, sizeof(err))) return 0;
+    return g_arg_layout != NULL && g_arg_layout_descs != NULL;
+}
+
+int rn_air_get_argument_layout(const char *dir, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *fcs, unsigned nfcs, unsigned index, rn_air_arg_layout *out, char *err, size_t errlen) {
+    if (err && errlen) err[0] = 0;
+    if (!out) {
+        if (err && errlen) snprintf(err, errlen, "argument layout has no output buffer");
+        return 1;
+    }
+    memset(out, 0, sizeof(*out));
+    char loadErr[200] = "";
+    if (load(dir, loadErr, sizeof(loadErr))) {
+        if (err && errlen) snprintf(err, errlen, "%s", loadErr);
+        return 1;
+    }
+    if (!g_arg_layout) {
+        if (err && errlen) snprintf(err, errlen, "the AIR translator library has no rn_air_argument_layout_v1");
+        return 1;
+    }
+    if (!bitcode || !bytes || !entry || (nfcs && !fcs)) {
+        if (err && errlen) snprintf(err, errlen, "invalid argument layout request");
+        return 1;
+    }
+    rn_air_arg_layout got;
+    memset(&got, 0, sizeof(got));
+    const int rc = g_arg_layout(bitcode, bytes, entry, fcs, nfcs, index, &got, err, errlen);
+    if (rc) {
+        free(got.tables);
+        free(got.entries);
+        return rc;
+    }
+    *out = got;
+    return 0;
+}
+
+int rn_air_get_argument_layout_from_descs(const char *dir, const rn_air_arg_desc *descs, unsigned count, rn_air_arg_layout *out, char *err, size_t errlen) {
+    if (err && errlen) err[0] = 0;
+    if (!out) {
+        if (err && errlen) snprintf(err, errlen, "argument layout has no output buffer");
+        return 1;
+    }
+    memset(out, 0, sizeof(*out));
+    char loadErr[200] = "";
+    if (load(dir, loadErr, sizeof(loadErr))) {
+        if (err && errlen) snprintf(err, errlen, "%s", loadErr);
+        return 1;
+    }
+    if (!g_arg_layout_descs) {
+        if (err && errlen) snprintf(err, errlen, "the AIR translator library has no rn_air_argument_layout_from_descs_v1");
+        return 1;
+    }
+    if (!descs || !count) {
+        if (err && errlen) snprintf(err, errlen, "invalid argument descriptor list");
+        return 1;
+    }
+    rn_air_arg_layout got;
+    memset(&got, 0, sizeof(got));
+    const int rc = g_arg_layout_descs(descs, count, &got, err, errlen);
+    if (rc) {
+        free(got.tables);
+        free(got.entries);
+        return rc;
+    }
+    *out = got;
+    return 0;
+}
+
+uint32_t rn_air_texture_handle_flags(const char *dir, uint32_t mtl_pixel_format, uint32_t mtl_texture_type, uint32_t swizzle_packed) {
+    char err[128] = "";
+    if (load(dir, err, sizeof(err)) || !g_tex_handle_flags) return 0;
+    return g_tex_handle_flags(mtl_pixel_format, mtl_texture_type, swizzle_packed);
+}
+
+uint32_t rn_air_sampler_word(const char *dir, uint32_t min_filter, uint32_t mag_filter, uint32_t mip_filter,
+    uint32_t addr_s, uint32_t addr_t, uint32_t addr_r, uint32_t pixel_coords, uint32_t border,
+    float lod_min, float lod_max, uint32_t compare_op, uint32_t max_anisotropy, uint32_t reduction) {
+    char err[128] = "";
+    if (load(dir, err, sizeof(err)) || !g_sampler_word) return 0;
+    return g_sampler_word(min_filter, mag_filter, mip_filter, addr_s, addr_t, addr_r, pixel_coords, border,
+        lod_min, lod_max, compare_op, max_anisotropy, reduction);
 }
 
 int rn_air_has_render_pair(const char *dir) {
@@ -1174,6 +1348,172 @@ int rn_air_translate_render_pair(const char *dir,
     return rc;
 }
 
+int rn_air_translate_render_dynamic(const char *dir,
+    const void *vs_bitcode, size_t vs_bytes, const char *vs_entry, const rn_air_const *vs_consts, unsigned vs_nconsts,
+    const void *fs_bitcode, size_t fs_bytes, const char *fs_entry, const rn_air_const *fs_consts, unsigned fs_nconsts,
+    const rn_air_render_state *rs, const rn_air_dynamic_library *vs_libraries, unsigned vs_nlibraries,
+    const rn_air_dynamic_library *fs_libraries, unsigned fs_nlibraries,
+    rn_air_kernel_info *vs_info, uint32_t **vs_spirv, size_t *vs_spirv_bytes,
+    rn_air_kernel_info *fs_info, uint32_t **fs_spirv, size_t *fs_spirv_bytes, char *err, size_t errlen) {
+    *vs_spirv = *fs_spirv = NULL;
+    *vs_spirv_bytes = *fs_spirv_bytes = 0;
+    if (load(dir, err, errlen)) return 1;
+    if (!g_translate_render_dynamic) {
+        snprintf(err, errlen, "the AIR translator does not support render dynamic libraries");
+        return 1;
+    }
+    int status = g_translate_render_dynamic(vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
+        fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts, rs, vs_libraries, vs_nlibraries, fs_libraries, fs_nlibraries,
+        vs_info, vs_spirv, vs_spirv_bytes, fs_info, fs_spirv, fs_spirv_bytes, err, errlen);
+    if (!status && vs_info->binding_count <= RN_AIR_MAX_BINDINGS && fs_info->binding_count <= RN_AIR_MAX_BINDINGS) return 0;
+    if (!status) snprintf(err, errlen, "a render stage reports more than %u AIR bindings", RN_AIR_MAX_BINDINGS);
+    if (*vs_spirv) g_free(*vs_spirv, *vs_spirv_bytes);
+    if (*fs_spirv) g_free(*fs_spirv, *fs_spirv_bytes);
+    *vs_spirv = *fs_spirv = NULL;
+    *vs_spirv_bytes = *fs_spirv_bytes = 0;
+    return 1;
+}
+
+int rn_air_has_render_linked(const char *dir) {
+    char err[64];
+    if (load(dir, err, sizeof(err))) return 0;
+    return g_translate_render_linked != NULL;
+}
+
+int rn_air_translate_render_linked(const char *dir,
+    const void *vs_bitcode, size_t vs_bytes, const char *vs_entry, const rn_air_const *vs_consts, unsigned vs_nconsts,
+    const void *fs_bitcode, size_t fs_bytes, const char *fs_entry, const rn_air_const *fs_consts, unsigned fs_nconsts,
+    const rn_air_render_state *rs,
+    const rn_air_linked_function *vs_links, unsigned vs_nlinks,
+    const rn_air_linked_function *fs_links, unsigned fs_nlinks,
+    const rn_air_dynamic_library *vs_libraries, unsigned vs_nlibraries,
+    const rn_air_dynamic_library *fs_libraries, unsigned fs_nlibraries,
+    rn_air_kernel_info *vs_info, uint32_t **vs_spirv, size_t *vs_spirv_bytes,
+    rn_air_kernel_info *fs_info, uint32_t **fs_spirv, size_t *fs_spirv_bytes, char *err, size_t errlen) {
+    *vs_spirv = *fs_spirv = NULL;
+    *vs_spirv_bytes = *fs_spirv_bytes = 0;
+    if (!vs_nlinks && !fs_nlinks) {
+        return rn_air_translate_render_dynamic(dir, vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
+            fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts, rs,
+            vs_libraries, vs_nlibraries, fs_libraries, fs_nlibraries,
+            vs_info, vs_spirv, vs_spirv_bytes, fs_info, fs_spirv, fs_spirv_bytes, err, errlen);
+    }
+    if (load(dir, err, errlen)) return 1;
+    if (!g_translate_render_linked) {
+        snprintf(err, errlen, "the AIR translator does not support render linked functions");
+        return 1;
+    }
+    int status = g_translate_render_linked(vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
+        fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts, rs,
+        vs_links, vs_nlinks, fs_links, fs_nlinks,
+        vs_libraries, vs_nlibraries, fs_libraries, fs_nlibraries,
+        vs_info, vs_spirv, vs_spirv_bytes, fs_info, fs_spirv, fs_spirv_bytes, err, errlen);
+    if (!status && vs_info->binding_count <= RN_AIR_MAX_BINDINGS &&
+        (!fs_bitcode || fs_info->binding_count <= RN_AIR_MAX_BINDINGS)) return 0;
+    if (!status) snprintf(err, errlen, "a render stage reports more than %u AIR bindings", RN_AIR_MAX_BINDINGS);
+    if (*vs_spirv) g_free(*vs_spirv, *vs_spirv_bytes);
+    if (*fs_spirv) g_free(*fs_spirv, *fs_spirv_bytes);
+    *vs_spirv = *fs_spirv = NULL;
+    *vs_spirv_bytes = *fs_spirv_bytes = 0;
+    return 1;
+}
+
+static int rn_air_same_link(const rn_air_linked_function *a, const rn_air_linked_function *b) {
+    if (a->bytes != b->bytes || a->nconsts != b->nconsts) return 0;
+    if ((a->specialized & RN_AIR_LINK_SPECIALIZED) != (b->specialized & RN_AIR_LINK_SPECIALIZED)) return 0;
+    const char *an = a->name ? a->name : "", *bn = b->name ? b->name : "";
+    const char *aa = a->link_name ? a->link_name : "", *ba = b->link_name ? b->link_name : "";
+    if (strcmp(an, bn) || strcmp(aa, ba)) return 0;
+    if (a->bytes && a->bitcode != b->bitcode && memcmp(a->bitcode, b->bitcode, a->bytes)) return 0;
+    for (uint32_t i = 0; i < a->nconsts; i++) {
+        if (a->consts[i].index != b->consts[i].index || a->consts[i].size != b->consts[i].size) return 0;
+        const char *acn = a->consts[i].name ? a->consts[i].name : "", *bcn = b->consts[i].name ? b->consts[i].name : "";
+        if (strcmp(acn, bcn)) return 0;
+        if (a->consts[i].size && memcmp(a->consts[i].data, b->consts[i].data, a->consts[i].size)) return 0;
+    }
+    return 1;
+}
+
+int rn_air_function_table_handles(const char *dir, const rn_air_linked_function *links, unsigned nlinks,
+    uint32_t *out_words, char *err, size_t errlen) {
+    if (!nlinks) return 0;
+    if (!links || !out_words) {
+        if (err && errlen) snprintf(err, errlen, "invalid function table handle query");
+        return 1;
+    }
+    char lerr[64] = "";
+    if (!load(dir, lerr, sizeof(lerr)) && g_func_table_handles)
+        return g_func_table_handles(links, nlinks, out_words, err, errlen);
+    // Exact local equivalent of m2v::pipeline::table::handles when running without the new translator export.
+    uint32_t next_word = 2;
+    for (unsigned i = 0; i < nlinks; i++) out_words[i] = 0;
+    for (unsigned i = 0; i < nlinks; i++) {
+        if (links[i].specialized & RN_AIR_LINK_PRIVATE) continue;
+        uint32_t word = 0;
+        for (unsigned j = 0; j < i; j++) {
+            if (!(links[j].specialized & RN_AIR_LINK_PRIVATE) && rn_air_same_link(&links[j], &links[i])) {
+                word = out_words[j];
+                break;
+            }
+        }
+        if (!word) word = next_word++;
+        out_words[i] = word;
+    }
+    return 0;
+}
+
+int rn_air_has_tessellation_pipeline(const char *dir) {
+    char err[64];
+    if (load(dir, err, sizeof(err))) return 0;
+    return g_translate_tess != NULL;
+}
+
+int rn_air_translate_tessellation_pipeline(const char *dir, const rn_air_stage_input *vs, const rn_air_stage_input *fs,
+    const rn_air_render_state *rs, const rn_air_tess_desc *tess, rn_air_tess_result *out, char *err, size_t errlen) {
+    if (out) memset(out, 0, sizeof(*out));
+    if (load(dir, err, errlen)) return 1;
+    if (!g_translate_tess) {
+        if (err && errlen) snprintf(err, errlen, "the AIR translator does not support tessellation pipelines");
+        return 1;
+    }
+    return g_translate_tess(vs, fs, rs, tess, out, err, errlen);
+}
+
+int rn_air_has_mesh_pipeline(const char *dir) {
+    char err[64];
+    if (load(dir, err, sizeof(err))) return 0;
+    return g_translate_mesh != NULL;
+}
+
+int rn_air_translate_mesh_pipeline(const char *dir, const rn_air_stage_input *os, const rn_air_stage_input *ms,
+    const rn_air_stage_input *fs, const rn_air_render_state *rs, const rn_air_mesh_desc *mesh,
+    rn_air_mesh_result *out, char *err, size_t errlen) {
+    if (out) memset(out, 0, sizeof(*out));
+    if (load(dir, err, errlen)) return 1;
+    if (!g_translate_mesh) {
+        if (err && errlen) snprintf(err, errlen, "the AIR translator does not support mesh/object pipelines");
+        return 1;
+    }
+    return g_translate_mesh(os, ms, fs, rs, mesh, out, err, errlen);
+}
+
+int rn_air_has_tile_pipeline(const char *dir) {
+    char err[64];
+    if (load(dir, err, sizeof(err))) return 0;
+    return g_translate_tile != NULL;
+}
+
+int rn_air_translate_tile_pipeline(const char *dir, const rn_air_stage_input *tile, const rn_air_tile_desc *desc,
+    rn_air_tile_result *out, char *err, size_t errlen) {
+    if (out) memset(out, 0, sizeof(*out));
+    if (load(dir, err, errlen)) return 1;
+    if (!g_translate_tile) {
+        if (err && errlen) snprintf(err, errlen, "the AIR translator does not support tile render pipelines");
+        return 1;
+    }
+    return g_translate_tile(tile, desc, out, err, errlen);
+}
+
 void rn_air_free(uint32_t *spirv, size_t bytes) {
     if (forget(spirv)) { free(spirv); return; }
     if (g_free) g_free(spirv, bytes);
@@ -1275,6 +1615,81 @@ static uint32_t spirv_count(const uint32_t *spirv, size_t words, uint32_t pointe
 unsigned rn_air_spirv_descriptors(const uint32_t *spirv, size_t bytes, rn_air_descriptor *out, unsigned max) {
     const size_t words = spirv_global_words(spirv, bytes);
     if (!words) return (unsigned)-1;
+    const uint32_t bound = spirv[3];
+    // Fast single-pass O(N) ID-indexed descriptor extraction when bound is reasonable.
+    if (bound > 0 && bound <= 65536u) {
+        typedef struct {
+            uint32_t set, binding, inputIdx, pointee, arrLenId, constVal;
+            uint8_t flags; // bit 0: isPointer, bit 1: isArray, bit 2: isRuntimeArray, bit 3: isConst
+        } spirv_id_info;
+        spirv_id_info *tbl = malloc((size_t)bound * sizeof(*tbl));
+        if (tbl) {
+            for (uint32_t k = 0; k < bound; k++) {
+                tbl[k].set = (uint32_t)-1;
+                tbl[k].binding = (uint32_t)-1;
+                tbl[k].inputIdx = (uint32_t)-1;
+                tbl[k].pointee = 0;
+                tbl[k].arrLenId = 0;
+                tbl[k].constVal = 0;
+                tbl[k].flags = 0;
+            }
+            for (size_t i = 5; i < words;) {
+                const uint32_t word = spirv[i];
+                const unsigned count = word >> 16, op = word & 0xffff;
+                if (!count || i + count > words) break;
+                if (op == RN_SPIRV_OP_DECORATE && count >= 4 && spirv[i + 1] < bound) {
+                    const uint32_t id = spirv[i + 1], dec = spirv[i + 2], val = spirv[i + 3];
+                    if (dec == RN_SPIRV_DECORATION_DESCRIPTOR_SET && tbl[id].set == (uint32_t)-1) tbl[id].set = val;
+                    else if (dec == RN_SPIRV_DECORATION_BINDING && tbl[id].binding == (uint32_t)-1) tbl[id].binding = val;
+                    else if (dec == RN_SPIRV_DECORATION_INPUT_ATTACHMENT_INDEX && tbl[id].inputIdx == (uint32_t)-1) tbl[id].inputIdx = val;
+                } else if (op == RN_SPIRV_OP_TYPE_POINTER && count >= 4 && spirv[i + 1] < bound && !(tbl[spirv[i + 1]].flags & 1u)) {
+                    tbl[spirv[i + 1]].pointee = spirv[i + 3];
+                    tbl[spirv[i + 1]].flags |= 1u;
+                } else if (op == RN_SPIRV_OP_TYPE_ARRAY && count >= 4 && spirv[i + 1] < bound && !(tbl[spirv[i + 1]].flags & 2u)) {
+                    tbl[spirv[i + 1]].arrLenId = spirv[i + 3];
+                    tbl[spirv[i + 1]].flags |= 2u;
+                } else if (op == RN_SPIRV_OP_TYPE_RUNTIME_ARRAY && count >= 3 && spirv[i + 1] < bound) {
+                    tbl[spirv[i + 1]].flags |= 4u;
+                } else if (op == RN_SPIRV_OP_CONSTANT && count >= 4 && spirv[i + 2] < bound && !(tbl[spirv[i + 2]].flags & 8u)) {
+                    tbl[spirv[i + 2]].constVal = spirv[i + 3];
+                    tbl[spirv[i + 2]].flags |= 8u;
+                }
+                i += count;
+            }
+            unsigned n = 0;
+            for (size_t i = 5; i + 3 < words;) {
+                const uint32_t word = spirv[i];
+                const unsigned count = word >> 16;
+                if (!count || i + count > words) break;
+                if ((word & 0xffff) == RN_SPIRV_OP_VARIABLE && count >= 4) {
+                    const uint32_t type = spirv[i + 1], id = spirv[i + 2], sc = spirv[i + 3];
+                    if ((sc == RN_SPIRV_SC_UNIFORM_CONSTANT || sc == RN_SPIRV_SC_UNIFORM || sc == RN_SPIRV_SC_STORAGE_BUFFER) &&
+                        type < bound && id < bound && (tbl[type].flags & 1u) &&
+                        tbl[id].set != (uint32_t)-1 && tbl[id].binding != (uint32_t)-1) {
+                        if (n >= max) { free(tbl); return (unsigned)-1; }
+                        const uint32_t pointee = tbl[type].pointee;
+                        uint32_t descCount = 1;
+                        if (pointee < bound) {
+                            if (tbl[pointee].flags & 2u) {
+                                const uint32_t lid = tbl[pointee].arrLenId;
+                                descCount = (lid < bound && (tbl[lid].flags & 8u)) ? tbl[lid].constVal : 0;
+                            } else if (tbl[pointee].flags & 4u) {
+                                descCount = 0;
+                            }
+                        }
+                        out[n].set = tbl[id].set;
+                        out[n].binding = tbl[id].binding;
+                        out[n].count = descCount;
+                        out[n].input_attachment_index = tbl[id].set == 3 ? tbl[id].inputIdx : (uint32_t)-1;
+                        n++;
+                    }
+                }
+                i += count;
+            }
+            free(tbl);
+            return n;
+        }
+    }
     unsigned n = 0;
     for (size_t i = 5; i + 3 < words;) {
         const uint32_t word = spirv[i];
@@ -1458,4 +1873,36 @@ int rn_air_spirv_binding_name(const uint32_t *spirv, size_t bytes, uint32_t set,
         i += count;
     }
     return 0;
+}
+
+uint32_t rn_air_probe_caps(const char *dir) {
+    uint32_t caps = 0;
+    pthread_mutex_lock(&g_load_mu);
+    if (g_translate) {
+        if (g_translate_tile) caps |= RN_AIR_CAP_TILE_PIPELINES;
+        if (g_translate_tess) caps |= RN_AIR_CAP_TESS_PIPELINES;
+        if (g_translate_mesh) caps |= RN_AIR_CAP_MESH_PIPELINES;
+        if (g_translate_compute_linked && g_func_table_handles) caps |= RN_AIR_CAP_FUNCTION_POINTERS;
+        if (g_dynamic_library_info && g_translate_compute_dynamic) caps |= RN_AIR_CAP_DYNAMIC_LIBRARIES;
+        pthread_mutex_unlock(&g_load_mu);
+        return caps;
+    }
+    pthread_mutex_unlock(&g_load_mu);
+    const char *resolved = air_dir(dir);
+    if (!resolved) return 0;
+    char path[1024];
+    if (snprintf(path, sizeof(path), "%s/librn_air2spirv.dylib", resolved) >= (int)sizeof(path)) return 0;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+    void *lib = dlopen(path, RTLD_LAZY | RTLD_LOCAL | RTLD_FIRST);
+    if (!lib) return 0;
+    if (dlsym(lib, "rn_air_translate_tile_pipeline_v1")) caps |= RN_AIR_CAP_TILE_PIPELINES;
+    if (dlsym(lib, "rn_air_translate_tessellation_pipeline_v1")) caps |= RN_AIR_CAP_TESS_PIPELINES;
+    if (dlsym(lib, "rn_air_translate_mesh_pipeline_v1")) caps |= RN_AIR_CAP_MESH_PIPELINES;
+    if (dlsym(lib, "rn_air_translate_compute_linked_v1") && dlsym(lib, "rn_air_function_table_handles_v1"))
+        caps |= RN_AIR_CAP_FUNCTION_POINTERS;
+    if (dlsym(lib, "rn_air_dynamic_library_info_v1") && dlsym(lib, "rn_air_translate_compute_dynamic_v1"))
+        caps |= RN_AIR_CAP_DYNAMIC_LIBRARIES;
+    dlclose(lib);
+    return caps;
 }

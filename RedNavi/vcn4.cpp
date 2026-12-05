@@ -472,16 +472,18 @@ int rn_vcn4_dpg_finish(struct rn_device *adev, struct rn_vcn4_ring *ring, struct
     return rc;
 }
 
-int rn_vcn4_submit_ib(struct rn_device *adev, struct rn_vcn4_ring *ring,
-                      u64 ib_va, u32 ib_dwords, u64 fence_gpu_va, u32 fence_seq, u32 vmid) {
+int rn_vcn4_submit_ib_ex(struct rn_device *adev, struct rn_vcn4_ring *ring,
+                         u64 ib_va, u32 ib_dwords, u64 fence_gpu_va, u32 fence_seq, u32 vmid, int emit_trap) {
     if (!adev || !ring || !ring->active || !ring->ring_cpu) return -ENODEV;
     if (!ib_va || !ib_dwords || (ib_va & 3ull) || !fence_gpu_va || (fence_gpu_va & 3ull))
         return -EINVAL;
 
-    // No TRAP packet: nothing handles an interrupt of the VCN yet, the waiter reads the fence.
+    // Emit VCN_ENC_CMD_TRAP when the Navi 33 OSSSYS IH owner is active so VCN
+    // fence waiters wake immediately on SOC21_IH_CLIENTID_VCN (0x10 / 0x77)
+    // instead of sleeping on the polling timer.
     u32 pkt[16];
     const u32 ndw = rn_navi33::vcn::buildUnifiedJob(
-        pkt, 16u, vmid, ib_va, ib_dwords, fence_gpu_va, fence_seq, false);
+        pkt, 16u, vmid, ib_va, ib_dwords, fence_gpu_va, fence_seq, emit_trap != 0);
     if (!ndw) return -EINVAL;
 
     if (gVcnLock) IOLockLock(gVcnLock);
@@ -506,6 +508,51 @@ int rn_vcn4_submit_ib(struct rn_device *adev, struct rn_vcn4_ring *ring,
 
     if (gVcnLock) IOLockUnlock(gVcnLock);
     return 0;
+}
+
+int rn_vcn4_submit_ib(struct rn_device *adev, struct rn_vcn4_ring *ring,
+                      u64 ib_va, u32 ib_dwords, u64 fence_gpu_va, u32 fence_seq, u32 vmid) {
+    return rn_vcn4_submit_ib_ex(adev, ring, ib_va, ib_dwords, fence_gpu_va, fence_seq, vmid, 0);
+}
+
+int rn_vcn4_soft_reset(struct rn_device *adev, struct rn_vcn4_ring *ring) {
+    if (!adev || !ring || !ring->ring_cpu || !ring->shared_cpu) return -ENODEV;
+    if (gVcnLock) IOLockLock(gVcnLock);
+    rn_navi33::vcn::FwSharedVcn4 *shared = static_cast<rn_navi33::vcn::FwSharedVcn4 *>(ring->shared_cpu);
+    // Signal FW_QUEUE_RING_RESET, reset ring pointers, and re-arm unified ring.
+    shared->sq.queue_mode |= rn_navi33::vcn::kFwQueueRingReset;
+    __sync_synchronize();
+    WREG32_SOC15(RN_VCN, 0, regVCN_RB_ENABLE,
+                 RREG32_SOC15(RN_VCN, 0, regVCN_RB_ENABLE) & ~VCN_RB_ENABLE__RB1_EN_MASK);
+    WREG32_SOC15(RN_VCN, 0, regUVD_RB_RPTR, 0);
+    WREG32_SOC15(RN_VCN, 0, regUVD_RB_WPTR, 0);
+    ring->wptr = 0;
+    for (u32 i = 0; i < ring->ring_dwords; ++i) ring->ring_cpu[i] = rn_navi33::vcn::kCmdNoOp;
+    __sync_synchronize();
+    WREG32_SOC15(RN_VCN, 0, regVCN_RB_ENABLE,
+                 RREG32_SOC15(RN_VCN, 0, regVCN_RB_ENABLE) | VCN_RB_ENABLE__RB1_EN_MASK);
+    shared->sq.queue_mode &= static_cast<uint8_t>(~rn_navi33::vcn::kFwQueueRingReset);
+    __sync_synchronize();
+    // Verify the VCPU resumes processing via a fence-only test packet.
+    int rc = 0;
+    if (ring->test_fence_cpu && ring->test_fence_gpu_va) {
+        const u32 seq = 0x52535401u;
+        *ring->test_fence_cpu = 0;
+        u32 pkt[8];
+        const u32 ndw = rn_navi33::vcn::buildFenceOnlyTest(pkt, 8u, ring->test_fence_gpu_va, seq);
+        for (u32 i = 0; i < ndw; ++i) vcn4_ring_write_dw(ring, pkt[i]);
+        __sync_synchronize();
+        vcn4_commit_wptr(adev, ring);
+        bool ok = false;
+        for (u32 i = 0; i < 500; ++i) {
+            if (*ring->test_fence_cpu == seq) { ok = true; break; }
+            IOSleep(1);
+        }
+        ring->active = ok ? 1 : 0;
+        rc = ok ? 0 : -ETIMEDOUT;
+    }
+    if (gVcnLock) IOLockUnlock(gVcnLock);
+    return rc;
 }
 
 // The end of vcn_v4_0_stop without its waits for an idle memory interface: the kext is going away, the VCPU

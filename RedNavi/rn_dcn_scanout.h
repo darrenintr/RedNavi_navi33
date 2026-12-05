@@ -16,7 +16,7 @@ public:
     static constexpr unsigned kMaxSlots = 3;
 
 private:
-    static constexpr unsigned kDestinations = 8;
+    static constexpr unsigned kDestinations = 32;
     struct Slot {
         uint32_t id, seed;
         uint64_t token;
@@ -25,7 +25,8 @@ private:
     Slot slots[kMaxSlots] {};
     unsigned count = 2;
     uint32_t known[kDestinations] {};
-    unsigned nextKnown = 0;
+    uint64_t knownTick[kDestinations] {};
+    uint64_t nextKnownTick = 0;
     uint64_t nextToken = 0;
     uint32_t presentedId = 0;
     uint32_t presentedSeed = 0;
@@ -45,9 +46,25 @@ public:
 
     void observe(uint32_t id) {
         if (!id) return;
-        if (knows(id)) return;
-        known[nextKnown] = id;
-        nextKnown = (nextKnown + 1) % kDestinations;
+        unsigned victim = 0;
+        uint64_t oldest = UINT64_MAX;
+        for (unsigned i = 0; i < kDestinations; i++) {
+            if (known[i] == id) {
+                knownTick[i] = ++nextKnownTick;
+                return;
+            }
+            if (known[i] == 0) {
+                known[i] = id;
+                knownTick[i] = ++nextKnownTick;
+                return;
+            }
+            if (knownTick[i] < oldest) {
+                oldest = knownTick[i];
+                victim = i;
+            }
+        }
+        known[victim] = id;
+        knownTick[victim] = ++nextKnownTick;
     }
     bool knows(uint32_t id) const {
         if (id)
@@ -60,7 +77,17 @@ public:
     uint32_t acquire(uint32_t id, uint32_t busy, uint64_t &token) {
         // A new render may change the pixels even if its lease is refused.
         if (presentedId == id) presentedSurface = 0;
-        if (!knows(id)) return 0;
+        bool found = false;
+        if (id) {
+            for (unsigned i = 0; i < kDestinations; i++) {
+                if (known[i] == id) {
+                    knownTick[i] = ++nextKnownTick;
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found) return 0;
         // A completed but superseded frame can be evicted. An in-flight
         // transfer and a surface the display owns are never available for reuse.
         unsigned best = kMaxSlots;
@@ -123,7 +150,8 @@ public:
     void clear() {
         for (Slot &slot : slots) slot = {};
         for (uint32_t &id : known) id = 0;
-        nextKnown = 0;
+        for (uint64_t &t : knownTick) t = 0;
+        nextKnownTick = 0;
         presentedSurface = 0;
     }
 };

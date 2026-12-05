@@ -43,7 +43,57 @@ typedef struct {
     float lod_min, lod_max;
 } rn_air_binding;
 #define RN_AIR_SAMPLER_EXT 0x80000000u
-enum { RN_AIR_BUFFER = 0, RN_AIR_TEXTURE = 1, RN_AIR_STORAGE_IMAGE = 2, RN_AIR_SAMPLER = 3, RN_AIR_STATIC_SAMPLER = 4, RN_AIR_NULL_TEXTURE = 5, RN_AIR_COLOR_INPUT = 6, RN_AIR_THREADGROUP_BUFFER = 7, RN_AIR_UNIFORM_BUFFER = 10 };   // 5: placeholder 1x1 texture; 6: [[color(n)]] framebuffer-fetch input (set 3); 7: [[threadgroup(n)]] buffer (no descriptor); 10: read-only bounded constant uniform buffer (VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+enum {
+    RN_AIR_BUFFER = 0,
+    RN_AIR_TEXTURE = 1,
+    RN_AIR_STORAGE_IMAGE = 2,
+    RN_AIR_SAMPLER = 3,
+    RN_AIR_STATIC_SAMPLER = 4,
+    RN_AIR_NULL_TEXTURE = 5,
+    RN_AIR_COLOR_INPUT = 6,
+    RN_AIR_THREADGROUP_BUFFER = 7,
+    RN_AIR_UNIFORM_BUFFER = 10,
+    RN_AIR_HANDLE_TABLE = 13,
+    RN_AIR_SAMPLER_TABLE = 14,
+    RN_AIR_ROOT_TABLE = 15,
+    RN_AIR_FUNC_TABLE_DIR = 16,
+    RN_AIR_EXEC_STATUS = 17,
+    RN_AIR_TESS_FACTORS = 18,
+    RN_AIR_IMAGEBLOCK = 19,
+    RN_AIR_SHADOW_STENCIL = 20,
+    RN_AIR_VISIBLE_FUNC_TABLE = 21,
+    RN_AIR_INTERSECTION_FUNC_TABLE = 22,
+    RN_AIR_ACCELERATION_STRUCTURE = 23,
+    RN_AIR_TILE_ATTACHMENT = 24,
+    RN_AIR_HEAP_MARKER = 25,
+    RN_AIR_PUSH_FIELD = 26,
+};
+// RN_AIR_PUSH_FIELD sub-kinds carried in rn_air_binding.metal_index (offset in binding, aux in writable, size in dim).
+enum {
+    RN_PUSH_ROOT_TABLE_ADDR = 1,
+    RN_PUSH_EXEC_STATUS_ADDR = 2,
+    RN_PUSH_SLOT_BIND_OFFSET = 3,
+    RN_PUSH_SLOT_GUEST_BASE = 4,
+    RN_PUSH_STAGE_IN_REGION = 5,
+    RN_PUSH_TEXTURE_LEVELS = 6,
+    RN_PUSH_INSTANCE_COUNT = 7,
+    RN_PUSH_TESS_FACTOR_OFFSET = 8,
+    RN_PUSH_TESS_FACTOR_STRIDE = 9,
+    RN_PUSH_TESS_FACTOR_SCALE = 10,
+    RN_PUSH_VIEWPORT_COUNT = 11,
+    RN_PUSH_RT_ARRAY_LENGTH = 12,
+    RN_PUSH_BASE_VERTEX_INSTANCE = 13,
+    RN_PUSH_VERTICES_PER_PRIM = 14,
+    RN_PUSH_PATCH_INDEX_OFFSET = 15,
+    RN_PUSH_PATCH_INDEX_BOUND = 16,
+    RN_PUSH_CTRL_POINT_INDEX_OFFSET = 17,
+    RN_PUSH_AMPLIFICATION_ID = 18,
+    RN_PUSH_AMPLIFICATION_LAYER = 19,
+    RN_PUSH_AMPLIFICATION_VIEWPORT = 20,
+    RN_PUSH_STAGE_IN_STRIDE = 21,
+    RN_PUSH_SHADOW_STENCIL_STATE = 22,
+    RN_PUSH_SHADER_TESTS_STATE = 23,
+};
 
 typedef struct {
     uint32_t binding_count;
@@ -70,15 +120,31 @@ enum { RN_AIR_KERNEL = 0, RN_AIR_VERTEX = 1, RN_AIR_FRAGMENT = 2 };
 // Whether the translator is there: the plug-in loads it from dir (NULL: rn_vk_dir()). A client that draws needs it (every pipeline of a Metal library goes through it), a client that
 // only moves buffers does not.
 int rn_air_available(const char *dir);
+uint64_t rn_air_binary_stamp(const char *dir);
 // Register the plug-in's already-open Vulkan handles before loading/calling the native translator
 // so it queries device capabilities without opening a second RADV probe instance.
 void rn_air_set_vk_device(void *vk_instance, void *vk_physical_device, void *vk_get_instance_proc_addr);
 // The versioned form: `features` says which optional device features the plug-in enabled (RN_AIR_VK_*). The first registration wins; the translator may accept fewer features
-// (rn_air_ordered_fetch_active reports whether it took the ordered colour access). A translator without the optional symbol reports none.
-#define RN_AIR_VK_ORDERED_COLOR 1u
+// (rn_air_ordered_fetch_active / rn_air_accepted_vk_features report what was accepted). A translator without the optional symbol reports none.
+#define RN_AIR_VK_ORDERED_COLOR       (1u << 0)
+#define RN_AIR_VK_DESCRIPTOR_INDEXING (1u << 1)
+#define RN_AIR_VK_PIXEL_INTERLOCK     (1u << 2)
+#define RN_AIR_VK_BARYCENTRIC         (1u << 3)
+#define RN_AIR_VK_TESSELLATION        (1u << 4)
+#define RN_AIR_VK_MESH_SHADER         (1u << 5)
+#define RN_AIR_VK_RAY_TRACING         (1u << 6)
+#define RN_AIR_VK_SPARSE_RESIDENCY    (1u << 7)
+#define RN_AIR_VK_SHADING_RATE        (1u << 8)
+#define RN_AIR_VK_STENCIL_EXPORT      (1u << 9)
+#define RN_AIR_VK_ATOMIC_FLOAT        (1u << 10)
+#define RN_AIR_VK_DEPTH_CLIP_ENABLE   (1u << 11)
+#define RN_AIR_VK_CUSTOM_BORDER_COLOR (1u << 12)
+#define RN_AIR_VK_SUBGROUP_EXT        (1u << 13)
+#define RN_AIR_VK_ALL_FEATURES        ((1u << 14) - 1u)
 void rn_air_bind_vk_device(void *vk_instance, void *vk_physical_device, void *vk_get_instance_proc_addr, uint32_t features);
 int rn_air_has_ordered_fetch_contract(const char *dir);
 int rn_air_ordered_fetch_active(void);
+uint32_t rn_air_accepted_vk_features(void);
 uint64_t rn_air_mix_features(uint64_t hash, uint32_t accepted);   // the cache key tag of accepted features (nothing for none)
 // 0 on success. dir: where to look for librn_air2spirv.dylib (NULL: rn_vk_dir()).
 int rn_air_translate(const char *dir, const void *bitcode, size_t bytes, const char *entry, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen);
@@ -95,6 +161,44 @@ typedef struct { uint32_t index, count; uint64_t offset, stride, size; } rn_air_
 typedef struct { uint64_t length, alignment; uint32_t count, reserved; rn_air_inline_span *spans; } rn_air_inline_layout;
 // Optional extension of the translator (symbol rn_air_inline_layout_v1): a translator without it, a plain buffer, or a layout that carries resources or nests returns nonzero with the reason.
 int rn_air_get_inline_layout(const char *dir, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *fcs, unsigned nfcs, unsigned index, rn_air_inline_layout *out, char *err, size_t errlen);
+// Full Argument Buffers Tier 2 layouts (constants, buffers, textures, samplers, ICBs, PSOs, function tables, acceleration structures, inline structs and nested buffers).
+enum {
+    RN_ARG_CONSTANT = 0,
+    RN_ARG_BUFFER = 1,
+    RN_ARG_TEXTURE = 2,
+    RN_ARG_SAMPLER = 3,
+    RN_ARG_ICB = 4,
+    RN_ARG_COMPUTE_PSO = 5,
+    RN_ARG_RENDER_PSO = 6,
+    RN_ARG_VISIBLE_FUNC_TABLE = 7,
+    RN_ARG_INTERSECTION_FUNC_TABLE = 8,
+    RN_ARG_ACCEL_STRUCT = 9,
+    RN_ARG_DEPTH_STENCIL = 10,
+};
+typedef struct {
+    uint32_t index, count, arg_type;
+    int32_t nested_table;
+    uint64_t offset, stride, size;
+} rn_air_arg_entry;
+typedef struct {
+    uint64_t encoded_length, alignment;
+    uint32_t entry_start, entry_count;
+} rn_air_arg_table;
+typedef struct {
+    uint32_t table_count, entry_count;
+    rn_air_arg_table *tables;
+    rn_air_arg_entry *entries;
+} rn_air_arg_layout;
+typedef struct {
+    uint32_t data_type, index, array_length, constant_block_alignment;
+} rn_air_arg_desc;
+int rn_air_has_argument_layout(const char *dir);
+int rn_air_get_argument_layout(const char *dir, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *fcs, unsigned nfcs, unsigned index, rn_air_arg_layout *out, char *err, size_t errlen);
+int rn_air_get_argument_layout_from_descs(const char *dir, const rn_air_arg_desc *descs, unsigned count, rn_air_arg_layout *out, char *err, size_t errlen);
+uint32_t rn_air_texture_handle_flags(const char *dir, uint32_t mtl_pixel_format, uint32_t mtl_texture_type, uint32_t swizzle_packed);
+uint32_t rn_air_sampler_word(const char *dir, uint32_t min_filter, uint32_t mag_filter, uint32_t mip_filter,
+    uint32_t addr_s, uint32_t addr_t, uint32_t addr_r, uint32_t pixel_coords, uint32_t border,
+    float lod_min, float lod_max, uint32_t compare_op, uint32_t max_anisotropy, uint32_t reduction);
 // rn_air_translate_stage for a function specialized with constants: the module is specialized before it is translated, so what a constant switches off is not in the bindings. A
 // translator library without rn_air_translate_stage_fc fails here when nconsts is not 0.
 int rn_air_translate_stage_fc(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen);
@@ -116,8 +220,14 @@ typedef struct {
 // rn_air_translate_stage_tg for a compute function that also returns its resources in `out` (required; zeroed on entry, and cleared again on failure). A module that
 // needs a resource is refused by a translator library without rn_air_translate_compute_resources. Simulator workers can cache results with resources in memory.
 int rn_air_translate_compute_resources(const char *dir, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, rn_air_compute_resources *out, char *err, size_t errlen);
-// A visible AIR definition supplied by the compute pipeline. `name` names the definition in
+// A visible AIR definition supplied by a compute or render pipeline. `name` names the definition in
 // its module; `link_name` optionally names the symbol it resolves after specialization.
+// `specialized` carries RN_AIR_LINK_* flags (bit 0 = specialized, bit 1 = privateFunctions, bit 2 = binaryFunctions).
+enum {
+    RN_AIR_LINK_SPECIALIZED = 1u << 0,
+    RN_AIR_LINK_PRIVATE = 1u << 1,
+    RN_AIR_LINK_BINARY = 1u << 2,
+};
 typedef struct {
     const void *bitcode;
     size_t bytes;
@@ -125,6 +235,19 @@ typedef struct {
     const rn_air_const *consts;
     uint32_t nconsts, specialized;
 } rn_air_linked_function;
+int rn_air_function_table_handles(const char *dir, const rn_air_linked_function *links, unsigned nlinks,
+    uint32_t *out_words, char *err, size_t errlen);
+#define RN_AIR_MAX_DYNAMIC_LIBRARIES 64
+typedef struct {
+    const void *data;
+    size_t size;
+} rn_air_dynamic_library;
+int rn_air_dynamic_library_info(const char *dir, const void *data, size_t size, char *name, size_t namelen,
+    char *err, size_t errlen);
+int rn_air_translate_compute_dynamic(const char *dir, const void *bitcode, size_t bytes, const char *entry,
+    const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs,
+    const rn_air_linked_function *links, unsigned nlinks, const rn_air_dynamic_library *libraries, unsigned nlibraries,
+    rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, rn_air_compute_resources *out, char *err, size_t errlen);
 int rn_air_translate_compute_linked(const char *dir, const void *bitcode, size_t bytes, const char *entry,
     const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs,
     const rn_air_linked_function *links, unsigned nlinks, rn_air_kernel_info *info,
@@ -183,6 +306,142 @@ int rn_air_translate_render_pair(const char *dir,
     rn_air_kernel_info *vs_info, uint32_t **vs_spirv, size_t *vs_spirv_bytes,
     rn_air_kernel_info *fs_info, uint32_t **fs_spirv, size_t *fs_spirv_bytes,
     char *err, size_t errlen);
+int rn_air_translate_render_dynamic(const char *dir,
+    const void *vs_bitcode, size_t vs_bytes, const char *vs_entry, const rn_air_const *vs_consts, unsigned vs_nconsts,
+    const void *fs_bitcode, size_t fs_bytes, const char *fs_entry, const rn_air_const *fs_consts, unsigned fs_nconsts,
+    const rn_air_render_state *rs, const rn_air_dynamic_library *vs_libraries, unsigned vs_nlibraries,
+    const rn_air_dynamic_library *fs_libraries, unsigned fs_nlibraries,
+    rn_air_kernel_info *vs_info, uint32_t **vs_spirv, size_t *vs_spirv_bytes,
+    rn_air_kernel_info *fs_info, uint32_t **fs_spirv, size_t *fs_spirv_bytes,
+    char *err, size_t errlen);
+int rn_air_has_render_linked(const char *dir);
+int rn_air_translate_render_linked(const char *dir,
+    const void *vs_bitcode, size_t vs_bytes, const char *vs_entry, const rn_air_const *vs_consts, unsigned vs_nconsts,
+    const void *fs_bitcode, size_t fs_bytes, const char *fs_entry, const rn_air_const *fs_consts, unsigned fs_nconsts,
+    const rn_air_render_state *rs,
+    const rn_air_linked_function *vs_links, unsigned vs_nlinks,
+    const rn_air_linked_function *fs_links, unsigned fs_nlinks,
+    const rn_air_dynamic_library *vs_libraries, unsigned vs_nlibraries,
+    const rn_air_dynamic_library *fs_libraries, unsigned fs_nlibraries,
+    rn_air_kernel_info *vs_info, uint32_t **vs_spirv, size_t *vs_spirv_bytes,
+    rn_air_kernel_info *fs_info, uint32_t **fs_spirv, size_t *fs_spirv_bytes,
+    char *err, size_t errlen);
+
+// Unified multi-stage Set 0 stage tag in `metal_index >> RN_AIR_STAGE_SHIFT`:
+// 0 = vertex/eval/kernel, 1 = fragment, 2 = object, 3 = mesh.
+#define RN_AIR_STAGE_SHIFT 16u
+
+typedef struct {
+    const void *bitcode;
+    size_t bytes;
+    const char *entry;
+    const rn_air_const *consts;
+    uint32_t nconsts;
+    const rn_air_linked_function *links;
+    uint32_t nlinks;
+    const rn_air_dynamic_library *libraries;
+    uint32_t nlibraries;
+} rn_air_stage_input;
+
+typedef struct {
+    uint32_t index, format, offset, buffer_index;
+} rn_air_vattr_desc;
+
+typedef struct {
+    uint32_t buffer_index, stride, step_function, step_rate;
+} rn_air_vlayout_desc;
+
+typedef struct {
+    uint32_t max_tessellation_factor;
+    uint32_t partition_mode;
+    uint32_t factor_format;
+    uint32_t factor_step_function;
+    uint32_t output_winding_order;
+    uint32_t control_point_index_type;
+    uint32_t factor_scale_enabled;
+    uint32_t nvattr;
+    const rn_air_vattr_desc *vattrs;
+    uint32_t nvlayout;
+    const rn_air_vlayout_desc *vlayouts;
+} rn_air_tess_desc;
+
+typedef struct {
+    uint32_t *vs_spirv; size_t vs_bytes;
+    uint32_t *tcs_spirv; size_t tcs_bytes;
+    uint32_t *tes_spirv; size_t tes_bytes;
+    uint32_t *fs_spirv; size_t fs_bytes;
+    uint32_t patch_control_points;
+    uint32_t tess_push_offset;
+    uint32_t uses_heap;
+    uint32_t push_bytes;
+    rn_air_kernel_info info;
+} rn_air_tess_result;
+
+typedef struct {
+    uint32_t payload_memory_length;
+    uint32_t max_object_threads;
+    uint32_t max_mesh_threads;
+    uint32_t max_mesh_grid;
+    uint32_t object_multiple_of_width;
+    uint32_t mesh_multiple_of_width;
+    uint32_t req_object_threads[3];
+    uint32_t req_mesh_threads[3];
+} rn_air_mesh_desc;
+
+typedef struct {
+    uint32_t *ts_spirv; size_t ts_bytes;
+    uint32_t *ms_spirv; size_t ms_bytes;
+    uint32_t *fs_spirv; size_t fs_bytes;
+    uint32_t object_thread_execution_width;
+    uint32_t mesh_thread_execution_width;
+    uint32_t max_total_threads_per_object_threadgroup;
+    uint32_t max_total_threads_per_mesh_threadgroup;
+    uint32_t max_total_threadgroups_per_mesh_grid;
+    uint32_t object_local_spec_ids[4];
+    uint32_t mesh_local_spec_ids[4];
+    uint32_t uses_heap;
+    uint32_t push_bytes;
+    rn_air_kernel_info info;
+} rn_air_mesh_result;
+
+typedef struct {
+    uint32_t color_formats[8];
+    uint32_t raster_sample_count;
+    uint32_t threadgroup_size_matches_tile_size;
+    uint32_t max_total_threads_per_threadgroup;
+    uint32_t max_call_stack_depth;
+} rn_air_tile_desc;
+
+typedef struct {
+    uint32_t *spirv; size_t spirv_bytes;
+    uint32_t max_total_threads_per_threadgroup;
+    uint32_t thread_execution_width;
+    uint32_t local_spec_ids[4];
+    uint32_t render_area_spec_ids[2];
+    uint32_t imageblock_spec_ids[2];
+    uint32_t uses_heap;
+    rn_air_kernel_info info;
+} rn_air_tile_result;
+
+int rn_air_has_tessellation_pipeline(const char *dir);
+int rn_air_translate_tessellation_pipeline(const char *dir, const rn_air_stage_input *vs, const rn_air_stage_input *fs,
+    const rn_air_render_state *rs, const rn_air_tess_desc *tess, rn_air_tess_result *out, char *err, size_t errlen);
+int rn_air_has_mesh_pipeline(const char *dir);
+int rn_air_translate_mesh_pipeline(const char *dir, const rn_air_stage_input *os, const rn_air_stage_input *ms,
+    const rn_air_stage_input *fs, const rn_air_render_state *rs, const rn_air_mesh_desc *mesh,
+    rn_air_mesh_result *out, char *err, size_t errlen);
+int rn_air_has_tile_pipeline(const char *dir);
+int rn_air_translate_tile_pipeline(const char *dir, const rn_air_stage_input *tile, const rn_air_tile_desc *desc,
+    rn_air_tile_result *out, char *err, size_t errlen);
+
+// Bitmask of optional Metal 3 shader lowering entry points actually exported by the
+// resolved AIR translator library. Non-mutating: does not bind g_translate or alter env.
+#define RN_AIR_CAP_TILE_PIPELINES    (1u << 0)
+#define RN_AIR_CAP_TESS_PIPELINES    (1u << 1)
+#define RN_AIR_CAP_MESH_PIPELINES    (1u << 2)
+#define RN_AIR_CAP_FUNCTION_POINTERS (1u << 3)
+#define RN_AIR_CAP_DYNAMIC_LIBRARIES (1u << 4)
+uint32_t rn_air_probe_caps(const char *dir);
 // Offline prewarm only. RN_AIR_CACHE_DIR must point to a private staging
 // directory. The caller validates the module before publishing that entry.
 int rn_air_stage_for_prewarm(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen);

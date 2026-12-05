@@ -517,17 +517,28 @@ struct rn_navi33_irq_result {
     u32 me_int_cntl;        // CP_ME1_PIPE0_INT_CNTL
     u32 entries;            // the entries the card wrote since the ring was armed
     u32 eop_entries;        // the end-of-pipe interrupts among them
+    u32 vcn_trap_entries;   // VCN 4.0.4 unified queue trap interrupts (0x10 / 114, 119)
+    u32 sdma_trap_entries;  // SDMA 6.0.2 trap/fence interrupts (0x0A / 49, 67)
     u32 dcn_vupdate_entries; // DCN 3.2.1 OTG0 VUPDATE_NO_LOCK (0x04 / 0x57) interrupts
     u32 dcn_vstartup_entries; // DCN 3.2.1 OTG0 VSTARTUP (0x04 / 0x3C) interrupts
+    u32 dcn_hpd_entries;    // DCN 3.2.1 HPD1..6 (0x04 / 9) interrupts
+    u32 dcn_pflip_entries;  // DCN 3.2.1 HUBP0..3 flip (0x04 / 0x4F..0x52) interrupts
+    u32 dcn_pipe_vupdate_entries[4];  // per-pipe OTG0..3 VUPDATE_NO_LOCK counts
+    u32 dcn_pipe_vstartup_entries[4]; // per-pipe OTG0..3 VSTARTUP counts
+    u32 dcn_pipe_pflip_entries[4];    // per-pipe HUBP0..3 flip counts
+    u32 dcn_hpd_mask;                 // per-drain bitmask of HPD ctxId bits fired
+    u32 dcn_vupdate_pipe_mask;        // per-drain bitmask of OTG pipes 0..3 fired
+    u32 dcn_vstartup_pipe_mask;       // per-drain bitmask of OTG pipes 0..3 fired
+    u32 dcn_pflip_pipe_mask;          // per-drain bitmask of HUBP pipes 0..3 fired
     u32 other_entries;      // the rest
     u32 last_client, last_src, last_ring_id, last_data0;
     u32 overflow;           // the card overran the ring: an entry was lost
     u32 processed;          // the byte pointer of the last entry that was read
     u32 error;
     // What the card wrote: the eight words of the first entry, and how many
-    // entries came from which client (DCN, GFX, VMC, CP, and the rest).
+    // entries came from which client (DCN, GFX, VCN, VMC, CP, and the rest).
     u32 first_words[8];
-    u32 cli_dcn, cli_gfx, cli_vmc, cli_cp, cli_other;
+    u32 cli_dcn, cli_gfx, cli_vcn, cli_vmc, cli_cp, cli_other;
     // What the compute queue wrote into its end-of-pipe buffer: the CP puts
     // the timestamp of every finished job there, and the write pointer says
     // how many it wrote. The first entry lands at the dword the write pointer
@@ -587,6 +598,51 @@ int rn_navi33_irq_eop_state(struct rn_device *adev, struct rn_navi33_irq_result 
 // Returns 0 when the machinery is armed.
 int rn_navi33_irq_eop_arm(struct rn_device *adev, u64 eop_va, volatile u32 *eop_cpu,
                           u32 eop_bytes, struct rn_navi33_irq_result *out);
+
+// Opt-in Navi 33 MES-managed SDMA 6.0.2 legacy queue (queue 0 on engine 0).
+// Workspace layout follows RedNavi/navi33_sdma_queue.h (28 KiB GART-mapped host BO).
+struct rn_navi33_sdma_queue {
+    u64 workspace_gpu_va;
+    volatile u32 *workspace_cpu;
+    u32 workspace_bytes;
+    u32 wptr_dwords;
+    u32 fence_seq;
+    int active;
+};
+
+struct rn_navi33_sdma_result {
+    u32 step;
+    u32 s2a_before, s2a_after;
+    u32 add_ok, add_status;
+    u32 fence_expected, fence_observed;
+    u32 fault_status;
+    int ok;
+};
+
+// Map SDMA 6.0.2 legacy queue 0 via MES ADD_QUEUE (MES_QUEUE_TYPE_SDMA, map_legacy_kq = 1)
+// after steering NBIO S2A_DOORBELL_ENTRY_2_CTRL and programming struct v11_sdma_mqd.
+int rn_navi33_sdma_queue_map(struct rn_device *adev, struct rn_navi33_sdma_queue *q,
+                             struct rn_navi33_sdma_result *res);
+// Unmap SDMA 6.0.2 legacy queue 0 via MES REMOVE_QUEUE on teardown or reset.
+void rn_navi33_sdma_queue_unmap(struct rn_device *adev, struct rn_navi33_sdma_queue *q);
+// Fill `bytes` of device-local VRAM at `vram_offset` with 32-bit `value` using SDMA 6.0 CONST_FILL
+// and wait synchronously for the SDMA fence to retire.
+int rn_navi33_sdma_fill_vram(struct rn_device *adev, struct rn_navi33_sdma_queue *q,
+                             u64 vram_offset, u32 value, u64 bytes, int interrupt);
+// Submit a user VMID-aware SDMA 6.0 IB + fence (+ optional trap IRQ).
+int rn_navi33_sdma_submit_ib(struct rn_device *adev, struct rn_navi33_sdma_queue *q,
+                             u64 ib_va, u32 ib_dwords, u64 fence_va, u32 fence_value,
+                             u32 vmid, int interrupt);
+// Fallback kernel device-local VRAM constant fill via GFX11 PKT3_DMA_DATA on the active compute queue
+// (works even when SDMA is not mapped).
+int rn_navi33_cp_dma_fill_vram(struct rn_device *adev, u64 vram_offset, u32 value, u64 bytes,
+                               u64 scratch_ib_va, volatile u32 *scratch_ib_cpu, u32 scratch_ib_bytes,
+                               u64 fence_va, volatile u32 *fence_cpu, u32 *fence_seq);
+
+// Production Navi 33 hung queue recovery (opt-in via rednavi_navi33_hang_reset=1):
+// sends MES_SCH_API_RESET for the target legacy queue (GFX or Compute), then falls
+// through to REMOVE_QUEUE + MQD/ring rebuild + ADD_QUEUE + liveness test.
+int rn_navi33_mes_reset_queue(struct rn_device *adev, int gfx, u32 info[4]);
 
 #ifdef __cplusplus
 }

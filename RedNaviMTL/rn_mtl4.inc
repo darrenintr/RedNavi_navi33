@@ -135,7 +135,9 @@ NS_ASSUME_NONNULL_BEGIN
     MTLResourceID textureIDs[RN_MTL_MAX_TEXTURES];
     __weak RedNaviMTLSamplerState * _Nullable samplers[RN_MTL_MAX_SAMPLERS];
     NSUInteger offsets[RN_MTL_MAX_BUFFERS];
-    uint32_t strideMask, strides[RN_MTL_MAX_BUFFERS];
+    uint32_t bufMask, strideMask, strides[RN_MTL_MAX_BUFFERS];
+    uint64_t texMask;
+    uint16_t sampMask;
 }
 @property (readonly) id<MTLDevice> device;
 @property (nullable, readonly, nonatomic) NSString *label;
@@ -174,6 +176,8 @@ NS_ASSUME_NONNULL_BEGIN
         rn_mtl4_require(!address || buffer, @"GPU address is outside a live buffer on this device");
         buffers[index] = buffer;
         offsets[index] = offset;
+        if (buffer) bufMask |= 1u << index;
+        else bufMask &= ~(1u << index);
         if (buffer && stride != MTLAttributeStrideStatic) {
             strides[index] = (uint32_t)stride;
             strideMask |= 1u << index;
@@ -189,6 +193,8 @@ NS_ASSUME_NONNULL_BEGIN
         rn_mtl4_lookup_texture(_device, identifier, &known);
         rn_mtl4_require(!identifier._impl || known, @"Texture identifier is invalid for this device");
         textureIDs[index] = identifier;
+        if (identifier._impl) texMask |= 1ull << index;
+        else texMask &= ~(1ull << index);
     }
 }
 - (void)setSamplerState:(MTLResourceID)identifier atIndex:(NSUInteger)index {
@@ -198,6 +204,8 @@ NS_ASSUME_NONNULL_BEGIN
         rn_mtl4_require(!identifier._impl || [sampler isKindOfClass:[RedNaviMTLSamplerState class]],
                         @"Sampler identifier is invalid for this device");
         samplers[index] = sampler;
+        if (sampler) sampMask |= (uint16_t)(1u << index);
+        else sampMask &= (uint16_t)~(1u << index);
     }
 }
 @end
@@ -207,22 +215,41 @@ typedef struct {
     __strong RedNaviMTLTexture * _Nullable textures[RN_MTL_MAX_TEXTURES];
     __strong RedNaviMTLSamplerState * _Nullable samplers[RN_MTL_MAX_SAMPLERS];
     NSUInteger offsets[RN_MTL_MAX_BUFFERS];
-    uint32_t strideMask, strides[RN_MTL_MAX_BUFFERS];
+    uint32_t bufMask, strideMask, strides[RN_MTL_MAX_BUFFERS];
+    uint64_t texMask;
+    uint16_t sampMask;
 } RNMetal4BindingSnapshot;
 
 static void rn_mtl4_snapshot_bindings(RNMetal4ArgumentTable * _Nullable table, RNMetal4BindingSnapshot *snapshot) {
     if (!table) return;
     @synchronized (table.device) {
-        for (NSUInteger i = 0; i < table->bufferCount; i++) {
+        for (uint32_t m = table->bufMask; m; m &= m - 1) {
+            const unsigned i = (unsigned)__builtin_ctz(m);
             RedNaviMTLBuffer *buffer = table->buffers[i];
-            if (buffer && !buffer->aliasable && !buffer->userGone) snapshot->buffers[i] = buffer;
-            snapshot->offsets[i] = table->offsets[i];
-            snapshot->strides[i] = table->strides[i];
+            if (buffer && !buffer->aliasable && !buffer->userGone) {
+                snapshot->buffers[i] = buffer;
+                snapshot->offsets[i] = table->offsets[i];
+                snapshot->strides[i] = table->strides[i];
+                snapshot->bufMask |= 1u << i;
+            }
         }
-        snapshot->strideMask = table->strideMask;
-        for (NSUInteger i = 0; i < table->textureCount; i++)
-            snapshot->textures[i] = rn_mtl4_lookup_texture(table.device, table->textureIDs[i], NULL);
-        for (NSUInteger i = 0; i < table->samplerCount; i++) snapshot->samplers[i] = table->samplers[i];
+        snapshot->strideMask = table->strideMask & snapshot->bufMask;
+        for (uint64_t m = table->texMask; m; m &= m - 1) {
+            const unsigned i = (unsigned)__builtin_ctzll(m);
+            RedNaviMTLTexture *tex = rn_mtl4_lookup_texture(table.device, table->textureIDs[i], NULL);
+            if (tex) {
+                snapshot->textures[i] = tex;
+                snapshot->texMask |= 1ull << i;
+            }
+        }
+        for (uint32_t m = table->sampMask; m; m &= m - 1) {
+            const unsigned i = (unsigned)__builtin_ctz(m);
+            RedNaviMTLSamplerState *samp = table->samplers[i];
+            if (samp) {
+                snapshot->samplers[i] = samp;
+                snapshot->sampMask |= (uint16_t)(1u << i);
+            }
+        }
     }
 }
 
@@ -423,6 +450,9 @@ static BOOL rn_mtl4_texture_on_device(id<MTLTexture> _Nullable texture, id<MTLDe
     RNMetal4ArgumentTable *_arguments;
     RedNaviMTLComputePipelineState *_pipeline;
     MTLStages _stages;
+    uint32_t _appliedBufMask;
+    uint64_t _appliedTexMask;
+    uint16_t _appliedSampMask;
 }
 - (instancetype)initWithCommandBuffer:(RNMetal4CommandBuffer *)commandBuffer
                                backing:(RedNaviMTLCommandBuffer *)backing {
@@ -465,10 +495,21 @@ static BOOL rn_mtl4_texture_on_device(id<MTLTexture> _Nullable texture, id<MTLDe
     // Weak table entries leave lifetime with the caller until encoding retains the resources.
     rn_mtl4_snapshot_bindings(_arguments, &snapshot);
     rn_mtl4_validate_bindings(&snapshot, _pipeline->nbind, _pipeline->kind, _pipeline->metalIndex, _pipeline->count);
-    for (NSUInteger i = 0; i < RN_MTL_MAX_BUFFERS; i++)
+    for (uint32_t m = snapshot.bufMask | _appliedBufMask; m; m &= m - 1) {
+        const unsigned i = (unsigned)__builtin_ctz(m);
         [_compute setBuffer:(id)snapshot.buffers[i] offset:snapshot.offsets[i] atIndex:i];
-    for (NSUInteger i = 0; i < RN_MTL_MAX_TEXTURES; i++) [_compute setTexture:(id)snapshot.textures[i] atIndex:i];
-    for (NSUInteger i = 0; i < RN_MTL_MAX_SAMPLERS; i++) [_compute setSamplerState:(id)snapshot.samplers[i] atIndex:i];
+    }
+    for (uint64_t m = snapshot.texMask | _appliedTexMask; m; m &= m - 1) {
+        const unsigned i = (unsigned)__builtin_ctzll(m);
+        [_compute setTexture:(id)snapshot.textures[i] atIndex:i];
+    }
+    for (uint32_t m = snapshot.sampMask | _appliedSampMask; m; m &= m - 1) {
+        const unsigned i = (unsigned)__builtin_ctz(m);
+        [_compute setSamplerState:(id)snapshot.samplers[i] atIndex:i];
+    }
+    _appliedBufMask = snapshot.bufMask;
+    _appliedTexMask = snapshot.texMask;
+    _appliedSampMask = snapshot.sampMask;
 }
 - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)group {
     [self applyDispatchBindingsForThreadgroup:group];
@@ -749,21 +790,41 @@ NS_ASSUME_NONNULL_BEGIN
 }
 @end
 
+@interface RNMetal4CommitFeedback : NSObject <MTL4CommitFeedback>
+@property (readonly, nullable) NSError *error;
+@property (readonly) CFTimeInterval GPUStartTime;
+@property (readonly) CFTimeInterval GPUEndTime;
+- (instancetype)initWithError:(nullable NSError *)error startTime:(CFTimeInterval)start endTime:(CFTimeInterval)end;
+@end
+
+@implementation RNMetal4CommitFeedback
+- (instancetype)initWithError:(nullable NSError *)error startTime:(CFTimeInterval)start endTime:(CFTimeInterval)end {
+    if ((self = [super init])) {
+        _error = error;
+        _GPUStartTime = start;
+        _GPUEndTime = end;
+    }
+    return self;
+}
+@end
+
 @interface RNMetal4Queue : NSObject <MTL4CommandQueue>
 @property (readonly) id<MTLDevice> device;
 @property (readonly, nullable) NSString *label;
-- (instancetype)initWithDevice:(id<MTLDevice>)device label:(nullable NSString *)label;
+- (instancetype)initWithDevice:(id<MTLDevice>)device label:(nullable NSString *)label feedbackQueue:(nullable dispatch_queue_t)feedbackQueue;
 @end
 
 @implementation RNMetal4Queue {
     dispatch_queue_t _worker;
+    dispatch_queue_t _feedbackQueue;
     NSMutableSet<RNMetal4ResidencySet *> *_residencySets;
     BOOL _failed; // Only touched by the queue worker.
 }
-- (instancetype)initWithDevice:(id<MTLDevice>)device label:(nullable NSString *)label {
+- (instancetype)initWithDevice:(id<MTLDevice>)device label:(nullable NSString *)label feedbackQueue:(nullable dispatch_queue_t)feedbackQueue {
     if ((self = [super init])) {
         _device = device;
         _label = [label copy];
+        _feedbackQueue = feedbackQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
         _residencySets = [NSMutableSet new];
         dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_autorelease_frequency(
             DISPATCH_QUEUE_SERIAL, DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
@@ -799,7 +860,7 @@ NS_ASSUME_NONNULL_BEGIN
             RNMetal4Recording *item = buffer->recording;
             NSMutableSet<id<MTLAllocation>> *allocations = [queueAllocations mutableCopy];
             for (RNMetal4ResidencySet *set in item->residencySets) [allocations addObjectsFromArray:[set committedAllocations]];
-            item->commands->metal4Allocations = allocations.allObjects;
+            item->commands->residencyAllocations = allocations.allObjects;
             [item->residencySets removeAllObjects];
             [batch addObject:item];
             buffer->recording = nil;
@@ -830,9 +891,65 @@ NS_ASSUME_NONNULL_BEGIN
     }
 }
 - (void)commit:(const id<MTL4CommandBuffer> _Nonnull [_Nonnull])commandBuffers count:(NSUInteger)count
-       options:(MTL4CommitOptions *)options {
-    rn_mtl4_require(!options, @"Metal 4 commit feedback is unavailable");
-    [self commit:commandBuffers count:count];
+       options:(nullable MTL4CommitOptions *)options {
+    if (!count) return;
+    NSArray<MTL4CommitFeedbackHandler> *handlers = nil;
+    if (options && [options respondsToSelector:@selector(feedbackHandlers)]) {
+        handlers = [(id)options valueForKey:@"feedbackHandlers"];
+    }
+    @synchronized (_device) {
+        NSMutableOrderedSet<RNMetal4CommandBuffer *> *buffers = [NSMutableOrderedSet orderedSet];
+        for (NSUInteger i = 0; i < count; i++) {
+            id<MTL4CommandBuffer> candidate = commandBuffers[i];
+            rn_mtl4_require([candidate isKindOfClass:[RNMetal4CommandBuffer class]] &&
+                            candidate.device == _device, @"Command buffer belongs to another device");
+            RNMetal4CommandBuffer *buffer = (RNMetal4CommandBuffer *)candidate;
+            rn_mtl4_require(buffer->recording && buffer->recording->sealed && ![buffers containsObject:buffer],
+                            @"Each command buffer must be ended and submitted once");
+            [buffers addObject:buffer];
+        }
+        NSMutableArray<RNMetal4Recording *> *batch = [NSMutableArray arrayWithCapacity:count];
+        NSMutableSet<id<MTLAllocation>> *queueAllocations = [NSMutableSet new];
+        for (RNMetal4ResidencySet *set in _residencySets) [queueAllocations addObjectsFromArray:[set committedAllocations]];
+        for (RNMetal4CommandBuffer *buffer in buffers) {
+            RNMetal4Recording *item = buffer->recording;
+            NSMutableSet<id<MTLAllocation>> *allocations = [queueAllocations mutableCopy];
+            for (RNMetal4ResidencySet *set in item->residencySets) [allocations addObjectsFromArray:[set committedAllocations]];
+            item->commands->residencyAllocations = allocations.allObjects;
+            [item->residencySets removeAllObjects];
+            [batch addObject:item];
+            buffer->recording = nil;
+        }
+        dispatch_async(_worker, ^{
+            CFTimeInterval firstStart = 0.0, lastEnd = 0.0;
+            NSError *firstError = nil;
+            for (RNMetal4Recording *item in batch) {
+                [self execute:item->commands];
+                if (firstStart == 0.0) firstStart = item->commands.GPUStartTime;
+                lastEnd = item->commands.GPUEndTime;
+                if (!firstError && item->commands.error) firstError = item->commands.error;
+            }
+            [batch removeAllObjects];
+            if (handlers.count) {
+                RNMetal4CommitFeedback *fb = [[RNMetal4CommitFeedback alloc] initWithError:firstError
+                                                                                 startTime:firstStart
+                                                                                   endTime:lastEnd];
+                dispatch_async(self->_feedbackQueue, ^{
+                    for (MTL4CommitFeedbackHandler h in handlers) h(fb);
+                });
+            }
+        });
+    }
+}
+- (void)waitForDrawable:(id<MTLDrawable>)drawable {
+    // Drawable acquisition is already synchronized before command recording on our serial queue.
+    (void)drawable;
+}
+- (void)signalDrawable:(id<MTLDrawable>)drawable {
+    if (!drawable) return;
+    dispatch_async(_worker, ^{
+        [drawable present];
+    });
 }
 - (void)enqueueEvent:(id<MTLEvent>)event value:(uint64_t)value wait:(BOOL)wait {
     rn_mtl4_require([event isKindOfClass:[RedNaviMTLSharedEvent class]] && event.device == _device,
@@ -865,27 +982,15 @@ static BOOL rn_mtl4_enabled(NSError * _Nullable * _Nullable error) {
 }
 
 static void rn_mtl4_install(Class cls) {
-    Protocol *allocation = objc_getProtocol("MTLAllocation");
-    if (allocation) {
-        class_addProtocol([RedNaviMTLBuffer class], allocation);
-        class_addProtocol([RedNaviMTLTexture class], allocation);
-        class_addProtocol([RedNaviMTLHeap class], allocation);
-    }
     // The Objective-C new method family hands the caller a retained result.
     class_addMethod(cls, @selector(newMTL4CommandQueue), imp_implementationWithBlock(^uintptr_t(id device) {
         return rn_mtl4_enabled(NULL) ?
-            (uintptr_t)CFBridgingRetain([[RNMetal4Queue alloc] initWithDevice:device label:nil]) : 0;
+            (uintptr_t)CFBridgingRetain([[RNMetal4Queue alloc] initWithDevice:device label:nil feedbackQueue:nil]) : 0;
     }), "@@:");
     class_addMethod(cls, @selector(newMTL4CommandQueueWithDescriptor:error:),
                     imp_implementationWithBlock(^uintptr_t(id device, MTL4CommandQueueDescriptor *descriptor, NSError * _Nullable * _Nullable error) {
         if (!rn_mtl4_enabled(error)) return 0;
-        if (descriptor.feedbackQueue) {
-            if (error) *error = [NSError errorWithDomain:MTLCommandBufferErrorDomain
-                                                   code:MTLCommandBufferErrorInternal
-                                               userInfo:@{NSLocalizedDescriptionKey: @"Metal 4 commit feedback is unavailable"}];
-            return 0;
-        }
-        return (uintptr_t)CFBridgingRetain([[RNMetal4Queue alloc] initWithDevice:device label:descriptor.label]);
+        return (uintptr_t)CFBridgingRetain([[RNMetal4Queue alloc] initWithDevice:device label:descriptor.label feedbackQueue:descriptor.feedbackQueue]);
     }), "@@:@^@");
     class_addMethod(cls, @selector(newCommandAllocator), imp_implementationWithBlock(^uintptr_t(id device) {
         return rn_mtl4_enabled(NULL) ?
@@ -971,12 +1076,6 @@ static void rn_mtl4_install(Class cls) {
             return 0;
         }
         return (uintptr_t)CFBridgingRetain([[RNMetal4Compiler alloc] initWithDevice:device label:descriptor.label]);
-    }), "@@:@^@");
-    class_addMethod(cls, @selector(newResidencySetWithDescriptor:error:),
-                    imp_implementationWithBlock(^uintptr_t(id device, MTLResidencySetDescriptor *descriptor, NSError * _Nullable * _Nullable error) {
-        if (!rn_mtl4_enabled(error)) return 0;
-        return (uintptr_t)CFBridgingRetain([[RNMetal4ResidencySet alloc] initWithDevice:device
-            label:descriptor.label capacity:descriptor.initialCapacity]);
     }), "@@:@^@");
 }
 

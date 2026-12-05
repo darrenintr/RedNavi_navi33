@@ -167,6 +167,20 @@ public:
         }
         return n;
     }
+    // Reclaim all quarantined table pages ONLY after a confirmed hardware queue
+    // reset + global TLB invalidation guarantees no in-flight GPU DMA references them.
+    uint32_t reclaimQuarantined() {
+        uint32_t reclaimed = 0;
+        for (uint32_t p = 0; p < kPoolPages; p++) {
+            if (owner_[p] == kQuarantinedOwner) {
+                owner_[p] = 0;
+                leafEntries_[p] = 0;
+                freePages_++;
+                reclaimed++;
+            }
+        }
+        return reclaimed;
+    }
     // The pages `owner` holds, and the pages that are free.
     uint32_t used(uint32_t owner) const {
         if (owner < kFirstVmid || owner > kMaxOwner) return 0;
@@ -221,6 +235,56 @@ constexpr vm_plan::Entry pteSlot(const vm_plan::Pages &p, uint64_t va) {
 // Linux writes it (amdgpu_vm_pde_update: the address of the next table with
 // bit 0 set).
 constexpr uint64_t directoryEntry(uint64_t nextTable) { return nextTable | 1ull; }
+
+// GFX11 / GMC v11 2 MiB huge-page PDB0 leaf PDE support (Linux amdgpu_vm.h):
+//   AMDGPU_PDE_PTE  = bit 54 (PDE acts directly as a 2 MiB leaf PTE)
+//   AMDGPU_PTE_FRAG = bits 11:7 = 9 (2^9 * 4 KiB = 2 MiB fragment size)
+//   AMDGPU_PTE_PRT  = bit 51 (unbacked sparse/PRT huge range)
+constexpr uint32_t kHugePages = 512u;
+constexpr uint64_t kHugeBytes = static_cast<uint64_t>(kHugePages) * kPage; // 2 MiB
+constexpr uint64_t kPdePteBit = 1ull << 54;
+constexpr uint64_t kPtePrtBit = 1ull << 51;
+constexpr uint64_t kPteLogBit = 1ull << 55;
+constexpr uint64_t kHugeFragBits = 9ull << 7; // AMDGPU_PTE_FRAG(9)
+constexpr uint64_t kHugeAddrMask = 0x0000FFFFFFE00000ull; // bits 47:21 (2 MiB aligned)
+
+constexpr bool isHugePde(uint64_t entry) {
+    return (entry & kPdePteBit) != 0ull;
+}
+
+constexpr bool isHugePrtPde(uint64_t entry) {
+    return isHugePde(entry) && (entry & kPtePrtBit) != 0ull && (entry & 1ull) == 0ull;
+}
+
+constexpr bool canMapHugeVram(uint64_t vaPage, uint32_t remainingPages, uint64_t vramOff) {
+    return (vaPage & (kHugePages - 1u)) == 0ull &&
+           remainingPages >= kHugePages &&
+           (vramOff & (kHugeBytes - 1ull)) == 0ull;
+}
+
+constexpr bool canMapHugePrt(uint64_t vaPage, uint32_t remainingPages) {
+    return (vaPage & (kHugePages - 1u)) == 0ull && remainingPages >= kHugePages;
+}
+
+// 2 MiB local VRAM huge PDE: VALID | EXECUTABLE | READABLE | WRITEABLE | FRAG(9) | PDE_PTE (MTYPE_NC = 0).
+constexpr uint64_t hugeVramPde(uint64_t vramOff) {
+    return (vramOff & kHugeAddrMask) | 0x1ull | 0x10ull | 0x20ull | 0x40ull | kHugeFragBits | kPdePteBit;
+}
+
+// 2 MiB unbacked PRT huge PDE: PRT | LOG | SYSTEM | SNOOPED | FRAG(9) | PDE_PTE (VALID = 0).
+constexpr uint64_t hugePrtPde() {
+    return kPtePrtBit | kPteLogBit | (1ull << 1) | (1ull << 2) | kHugeFragBits | kPdePteBit;
+}
+
+// Expand one 4 KiB child leaf PTE when splitting a 2 MiB huge PDE into a 512-entry PTB.
+constexpr uint64_t splitHugePdeChildPte(uint64_t hugeEntry, uint32_t leafIndex) {
+    if (isHugePrtPde(hugeEntry)) {
+        return kPtePrtBit | kPteLogBit | (1ull << 1) | (1ull << 2);
+    }
+    const uint64_t baseAddr = hugeEntry & kHugeAddrMask;
+    const uint64_t leafAddr = baseAddr + static_cast<uint64_t>(leafIndex & (kHugePages - 1u)) * kPage;
+    return (leafAddr & 0x0000FFFFFFFFF000ull) | (hugeEntry & 0x7full);
+}
 
 // The pages a connection has mapped, one counter per VM slot/VMID. The count
 // goes up when a mapping is made and down again when the mapping is taken
@@ -370,6 +434,16 @@ public:
             hwVmid_[owner] = 0;
         }
         hwOwner_[vmid] = 0;
+    }
+
+    // Clear taint on a hardware VMID ONLY after confirmed queue reset + TLB flush.
+    void untaintHwVmid(uint32_t vmid) {
+        if (vmid < kFirstVmid || vmid > kLastVmid) return;
+        taintedMask_ &= ~(1u << vmid);
+    }
+
+    void untaintAllHwVmids() {
+        taintedMask_ = 0u;
     }
 
     template <typename IsIdleFn>

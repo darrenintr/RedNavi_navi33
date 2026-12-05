@@ -17,6 +17,7 @@
 #include "mmhub_regs.h"
 #include "navi33_irq_owner.h"
 #include "navi33_irq_eop.h"
+#include "navi33_sdma_queue.h"
 
 // The retained gc_regs.h values match the already exercised Navi32 v3_0_3
 // address layout. GC11.0.2 uses gfxhub_v3_0 and the gc_11_0_0 offsets below
@@ -1708,6 +1709,10 @@ u32 rn_navi33_irq_drain(struct rn_device *adev, const volatile u32 *ring, const 
     const u32 mask = ringBytes - 1u;
     u32 rptr = state->processed & mask;
     u32 count = 0;
+    state->dcn_hpd_mask = 0u;
+    state->dcn_vupdate_pipe_mask = 0u;
+    state->dcn_vstartup_pipe_mask = 0u;
+    state->dcn_pflip_pipe_mask = 0u;
     while (rptr != (wptr & mask)) {
         const volatile u32 *entry = ring + (rptr >> 2);
         const u32 dw0 = entry[0];
@@ -1723,20 +1728,55 @@ u32 rn_navi33_irq_drain(struct rn_device *adev, const volatile u32 *ring, const 
         state->entries++;
         switch (client) {
         case rn_navi33::irq_owner::kDcnClientId: state->cli_dcn++; break; // the DCN display block (0x04)
-        case 0x0au: state->cli_gfx++; break;    // the GFX block
+        case rn_navi33::irq_owner::kGfxBlockClientId: state->cli_gfx++; break; // the GFX/SDMA block (0x0A)
+        case rn_navi33::irq_owner::kVcnClientId: state->cli_vcn++; break; // the VCN 4.0.4 block (0x10)
         case 0x12u: state->cli_vmc++; break;    // the virtual memory controller
-        case 0x14u: state->cli_cp++; break;     // the command processor
+        case rn_navi33::irq_owner::kGfxClientId: state->cli_cp++; break; // the command processor (0x14)
         default: state->cli_other++; break;
         }
+        const int dcnPipe = rn_navi33::irq_owner::dcnPipeForSource(client, src);
         switch (rn_navi33::irq_owner::classify(client, src)) {
         case rn_navi33::irq_owner::Source::EopInterrupt:
             state->eop_entries++;
             break;
+        case rn_navi33::irq_owner::Source::VcnTrap:
+            state->vcn_trap_entries++;
+            break;
+        case rn_navi33::irq_owner::Source::SdmaTrap:
+            state->sdma_trap_entries++;
+            break;
         case rn_navi33::irq_owner::Source::DcnOtg0VUpdateNoLock:
             state->dcn_vupdate_entries++;
+            state->dcn_pipe_vupdate_entries[0]++;
+            state->dcn_vupdate_pipe_mask |= 1u;
             break;
         case rn_navi33::irq_owner::Source::DcnOtg0VStartup:
             state->dcn_vstartup_entries++;
+            state->dcn_pipe_vstartup_entries[0]++;
+            state->dcn_vstartup_pipe_mask |= 1u;
+            break;
+        case rn_navi33::irq_owner::Source::DcnOtgPipeVUpdateNoLock:
+            if (dcnPipe >= 0 && dcnPipe < 4) {
+                state->dcn_pipe_vupdate_entries[dcnPipe]++;
+                state->dcn_vupdate_pipe_mask |= (1u << dcnPipe);
+            }
+            break;
+        case rn_navi33::irq_owner::Source::DcnOtgPipeVStartup:
+            if (dcnPipe >= 0 && dcnPipe < 4) {
+                state->dcn_pipe_vstartup_entries[dcnPipe]++;
+                state->dcn_vstartup_pipe_mask |= (1u << dcnPipe);
+            }
+            break;
+        case rn_navi33::irq_owner::Source::DcnHubpFlip:
+            state->dcn_pflip_entries++;
+            if (dcnPipe >= 0 && dcnPipe < 4) {
+                state->dcn_pipe_pflip_entries[dcnPipe]++;
+                state->dcn_pflip_pipe_mask |= (1u << dcnPipe);
+            }
+            break;
+        case rn_navi33::irq_owner::Source::DcnHpd:
+            state->dcn_hpd_entries++;
+            state->dcn_hpd_mask |= (1u << (entry[4] & 7u));
             break;
         case rn_navi33::irq_owner::Source::Unknown:
         default:
@@ -4088,6 +4128,296 @@ out:
     res->fault_lo = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_ADDR_LO32);
     res->fault_hi = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_ADDR_HI32);
     rn_gc_safe_mode(adev, 0);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------- Navi 33 MES SDMA 6.0.2 & CP DMA VRAM zeroing
+static int sdmaRingEmit(struct rn_device *adev, struct rn_navi33_sdma_queue *q, const u32 *pk, u32 n) {
+    using namespace rn_navi33::sdma;
+    if (!adev || !q || !q->workspace_cpu || !gDoorbellBase || !pk || !n || n >= kRingDwords - 16u)
+        return -EINVAL;
+    const u32 mask = kRingDwords - 1u;
+    volatile u32 *ring = q->workspace_cpu;
+    volatile u64 *rptrMem = reinterpret_cast<volatile u64 *>(
+        reinterpret_cast<volatile u8 *>(q->workspace_cpu) + kRptrOffset);
+    volatile u64 *wptrMem = reinterpret_cast<volatile u64 *>(
+        reinterpret_cast<volatile u8 *>(q->workspace_cpu) + kWptrOffset);
+
+    // Pad to 16-dword boundary (sdma_v6_0_ring_funcs.align_mask = 0xf) with SDMA_OP_NOP (0).
+    const u32 pad = (16u - ((q->wptr_dwords + n) & 15u)) & 15u;
+    const u32 total = n + pad;
+    u32 spins = 0;
+    u32 rptrDw = static_cast<u32>(rptrFromBytes(*rptrMem));
+    while (total > mask - ((q->wptr_dwords - rptrDw) & mask)) {
+        if (++spins > 200000u) return -EAGAIN;
+        udelay(10);
+        const u32 now = static_cast<u32>(rptrFromBytes(*rptrMem));
+        if (now != rptrDw) { rptrDw = now; spins = 1u; }
+    }
+    const u32 w = q->wptr_dwords;
+    for (u32 i = 0; i < n; i++) ring[(w + i) & mask] = pk[i];
+    for (u32 i = 0; i < pad; i++) ring[(w + n + i) & mask] = kOpNop;
+    const u32 nextWptr = w + total;
+    const u64 nextBytes = wptrToBytes(nextWptr);
+    *wptrMem = nextBytes;
+    (void)ring[(w + total - 1u) & mask];
+    __sync_synchronize();
+    rn_hdp_flush(adev);
+    *reinterpret_cast<volatile u64 *>(gDoorbellBase + kDoorbellDword * 4u) = nextBytes;
+    q->wptr_dwords = nextWptr;
+    return 0;
+}
+
+int rn_navi33_sdma_queue_map(struct rn_device *adev, struct rn_navi33_sdma_queue *q,
+                             struct rn_navi33_sdma_result *res) {
+    using namespace rn_navi33::sdma;
+    if (res) memset(res, 0, sizeof(*res));
+    if (!adev || !q || !q->workspace_cpu || !q->workspace_gpu_va ||
+        q->workspace_bytes < kTotalWorkspaceBytes || !gMesCtx.valid || !gDoorbellBase ||
+        !gMesMemory.valid() || gMesMemoryError != rn_mes::Error::Ok)
+        return -ENODEV;
+
+    q->active = 0;
+    q->wptr_dwords = 0;
+    q->fence_seq = 0;
+    memset(const_cast<u32 *>(q->workspace_cpu), 0, kTotalWorkspaceBytes);
+
+    if (gSubmitLock) IOLockLock(gSubmitLock);
+    int rc = -EIO;
+    rn_gc_safe_mode(adev, 1);
+
+    // Step 1: Steer NBIO S2A_DOORBELL_ENTRY_2_CTRL to SDMA0 doorbell range (nbio_v4_3_sdma_doorbell_range).
+    const u32 s2aBefore = RREG32_SOC15(RN_NBIO, 0, regS2A_DOORBELL_ENTRY_2_CTRL);
+    const u32 s2aVal = encodeS2aDoorbellEntry2(s2aBefore, true, kDoorbellDword, kDoorbellRangeTotal * 2u);
+    WREG32_SOC15(RN_NBIO, 0, regS2A_DOORBELL_ENTRY_2_CTRL, s2aVal);
+    const u32 s2aAfter = RREG32_SOC15(RN_NBIO, 0, regS2A_DOORBELL_ENTRY_2_CTRL);
+    if (res) { res->step = 1; res->s2a_before = s2aBefore; res->s2a_after = s2aAfter; }
+
+    // Step 2: Populate struct v11_sdma_mqd into GART workspace.
+    {
+        MqdParams mp{};
+        mp.ringGpuVa = q->workspace_gpu_va;
+        mp.ringBytes = kRingBytes;
+        mp.rptrGpuVa = q->workspace_gpu_va + kRptrOffset;
+        mp.wptrGpuVa = q->workspace_gpu_va + kWptrOffset;
+        mp.csaGpuVa = q->workspace_gpu_va + kCsaOffset;
+        mp.fenceGpuVa = q->workspace_gpu_va + kFenceOffset;
+        mp.doorbellDword = kDoorbellDword;
+        const u32 ibCntl = RREG32_SOC15(RN_GC, 0, regSDMA0_QUEUE0_IB_CNTL);
+        mp.ibCntlDefault = (ibCntl != 0xffffffffu) ? (ibCntl | 1u) : 0x00000101u;
+        u32 mqdBuf[64];
+        if (!buildMqd(mqdBuf, 64u, mp)) { rc = -EINVAL; goto out; }
+        volatile u32 *mqdDst = q->workspace_cpu + (kMqdOffset / 4u);
+        for (u32 i = 0; i < 64u; i++) mqdDst[i] = mqdBuf[i];
+        (void)mqdDst[63];
+        __sync_synchronize();
+        if (res) res->step = 2;
+    }
+
+    // Step 3: Map legacy SDMA queue 0 via MES ADD_QUEUE (MES_QUEUE_TYPE_SDMA, map_legacy_kq = 1).
+    {
+        union MESAPI__ADD_QUEUE p;
+        memset(&p, 0, sizeof(p));
+        p.header.type = MES_API_TYPE_SCHEDULER;
+        p.header.opcode = MES_SCH_API_ADD_QUEUE;
+        p.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
+        p.pipe_id = 0;
+        p.queue_id = 0;
+        p.doorbell_offset = kDoorbellDword;
+        p.mqd_addr = q->workspace_gpu_va + kMqdOffset;
+        p.wptr_addr = q->workspace_gpu_va + kWptrOffset;
+        p.queue_type = MES_QUEUE_TYPE_SDMA;
+        p.map_legacy_kq = 1;
+        u32 st = 0;
+        const bool ok = mesSendLate(adev, &p, offsetof(union MESAPI__ADD_QUEUE, api_status) / 4, &st);
+        if (res) { res->step = 3; res->add_ok = ok ? 1u : 0u; res->add_status = st; }
+        if (!ok) goto out;
+    }
+
+    // Step 4: Self-test with a FENCE packet writing 0x5D3A0001 to kFenceOffset.
+    {
+        const u32 magic = 0x5D3A0001u;
+        volatile u32 *fenceCpu = q->workspace_cpu + (kFenceOffset / 4u);
+        *fenceCpu = 0u;
+        u32 pk[8];
+        const u32 n = buildFence(pk, 8u, q->workspace_gpu_va + kFenceOffset, magic, false);
+        if (!n || sdmaRingEmit(adev, q, pk, n) != 0) goto out;
+        u32 obs = 0;
+        for (int i = 0; i < 500; i++) {
+            obs = *fenceCpu;
+            if (obs == magic) break;
+            udelay(100);
+        }
+        if (res) {
+            res->step = 4;
+            res->fence_expected = magic;
+            res->fence_observed = obs;
+            res->fault_status = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_STATUS);
+        }
+        if (obs != magic) goto out;
+    }
+
+    q->active = 1;
+    q->fence_seq = 1u;
+    if (res) res->ok = 1;
+    rc = 0;
+out:
+    rn_gc_safe_mode(adev, 0);
+    if (gSubmitLock) IOLockUnlock(gSubmitLock);
+    return rc;
+}
+
+void rn_navi33_sdma_queue_unmap(struct rn_device *adev, struct rn_navi33_sdma_queue *q) {
+    using namespace rn_navi33::sdma;
+    if (!adev || !q || !q->active) return;
+    if (gSubmitLock) IOLockLock(gSubmitLock);
+    if (gMesCtx.valid && gMesMemory.valid() && gMesMemoryError == rn_mes::Error::Ok) {
+        rn_gc_safe_mode(adev, 1);
+        union MESAPI__REMOVE_QUEUE r;
+        memset(&r, 0, sizeof(r));
+        r.header.type = MES_API_TYPE_SCHEDULER;
+        r.header.opcode = MES_SCH_API_REMOVE_QUEUE;
+        r.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
+        r.doorbell_offset = kDoorbellDword;
+        r.pipe_id = 0;
+        r.queue_id = 0;
+        r.unmap_legacy_queue = 1;
+        r.queue_type = MES_QUEUE_TYPE_SDMA;
+        u32 st = 0;
+        (void)mesSendLate(adev, &r, offsetof(union MESAPI__REMOVE_QUEUE, api_status) / 4, &st);
+        rn_gc_safe_mode(adev, 0);
+    }
+    q->active = 0;
+    if (gSubmitLock) IOLockUnlock(gSubmitLock);
+}
+
+int rn_navi33_sdma_fill_vram(struct rn_device *adev, struct rn_navi33_sdma_queue *q,
+                             u64 vram_offset, u32 value, u64 bytes, int interrupt) {
+    using namespace rn_navi33::sdma;
+    if (!adev || !q || !q->active || !q->workspace_cpu) return -ENODEV;
+    if (!bytes || (vram_offset & 3ull) || (bytes & 3ull)) return -EINVAL;
+    if (gSubmitLock) IOLockLock(gSubmitLock);
+    int rc = 0;
+    {
+        u32 pk[64];
+        const u32 nFill = buildConstFill(pk, 56u, RN_VRAM_MC_BASE + vram_offset, value, bytes);
+        if (!nFill) { rc = -EINVAL; goto out; }
+        const u32 seq = ++q->fence_seq ? q->fence_seq : ++q->fence_seq;
+        const u32 nFence = buildFence(pk + nFill, 64u - nFill,
+                                      q->workspace_gpu_va + kFenceOffset, seq, interrupt != 0);
+        if (!nFence) { rc = -EINVAL; goto out; }
+        volatile u32 *fenceCpu = q->workspace_cpu + (kFenceOffset / 4u);
+        rc = sdmaRingEmit(adev, q, pk, nFill + nFence);
+        if (rc == 0) {
+            const u64 startNs = rn_now_ns();
+            const u64 limitNs = 2000ull * 1000000ull; // up to 2 s for 2 GiB VRAM zeroing
+            while (static_cast<int32_t>(*fenceCpu - seq) < 0) {
+                if (rn_now_ns() - startNs >= limitNs) { rc = -ETIMEDOUT; break; }
+                udelay(50);
+            }
+        }
+    }
+out:
+    if (gSubmitLock) IOLockUnlock(gSubmitLock);
+    return rc;
+}
+
+int rn_navi33_sdma_submit_ib(struct rn_device *adev, struct rn_navi33_sdma_queue *q,
+                             u64 ib_va, u32 ib_dwords, u64 fence_va, u32 fence_value,
+                             u32 vmid, int interrupt) {
+    using namespace rn_navi33::sdma;
+    if (!adev || !q || !q->active || !q->workspace_cpu) return -ENODEV;
+    if (!ib_va || (ib_va & 31ull) || !ib_dwords || !fence_va || (fence_va & 3ull) || vmid > 15u)
+        return -EINVAL;
+    if (gSubmitLock) IOLockLock(gSubmitLock);
+    u32 pk[24];
+    u32 n = 0;
+    const u32 alignNops = ibAlignNops(q->wptr_dwords);
+    for (u32 i = 0; i < alignNops; i++) pk[n++] = kOpNop;
+    const u32 ibN = buildIndirectBuffer(pk + n, 24u - n, vmid, ib_va, ib_dwords,
+                                        q->workspace_gpu_va + kCsaOffset);
+    if (!ibN) { if (gSubmitLock) IOLockUnlock(gSubmitLock); return -EINVAL; }
+    n += ibN;
+    const u32 fnN = buildFence(pk + n, 24u - n, fence_va, fence_value, interrupt != 0);
+    if (!fnN) { if (gSubmitLock) IOLockUnlock(gSubmitLock); return -EINVAL; }
+    n += fnN;
+    const int rc = sdmaRingEmit(adev, q, pk, n);
+    if (gSubmitLock) IOLockUnlock(gSubmitLock);
+    return rc;
+}
+
+int rn_navi33_cp_dma_fill_vram(struct rn_device *adev, u64 vram_offset, u32 value, u64 bytes,
+                               u64 scratch_ib_va, volatile u32 *scratch_ib_cpu, u32 scratch_ib_bytes,
+                               u64 fence_va, volatile u32 *fence_cpu, u32 *fence_seq) {
+    using namespace rn_navi33::sdma;
+    if (!adev || !scratch_ib_va || !scratch_ib_cpu || scratch_ib_bytes < 512u ||
+        !fence_va || !fence_cpu || !fence_seq)
+        return -EINVAL;
+    if (!bytes || (vram_offset & 3ull) || (bytes & 3ull)) return -EINVAL;
+    const u32 maxDw = scratch_ib_bytes / 4u;
+    const u32 ibDw = buildCpDmaFill(const_cast<u32 *>(scratch_ib_cpu), maxDw,
+                                    RN_VRAM_MC_BASE + vram_offset, value, bytes);
+    if (!ibDw) return -EINVAL;
+    (void)scratch_ib_cpu[ibDw - 1u];
+    __sync_synchronize();
+    const u32 seq = (++(*fence_seq) ? *fence_seq : ++(*fence_seq));
+    const int rc = rn_compute_submit_ib(adev, 0, rn_mes::kComputeBlock, rn_mes::kComputeRingBytes,
+                                        scratch_ib_va, ibDw, fence_va, seq, 0u);
+    if (rc != 0) return rc;
+    const u64 startNs = rn_now_ns();
+    const u64 limitNs = 2000ull * 1000000ull;
+    while (static_cast<int32_t>(*fence_cpu - seq) < 0) {
+        if (rn_now_ns() - startNs >= limitNs) return -ETIMEDOUT;
+        udelay(50);
+    }
+    return 0;
+}
+
+int rn_navi33_mes_reset_queue(struct rn_device *adev, int gfx, u32 info[4]) {
+    if (!adev || !info) return -EINVAL;
+    memset(info, 0, 4 * sizeof(u32));
+    if (!gMesCtx.valid || !gMesMemory.valid() || gMesMemoryError != rn_mes::Error::Ok)
+        return -ENODEV;
+    if (gfx && !gGfxBlk) return -ENODEV;
+    if (!gfx && (!gMapped || !gMappedUsesMes)) return -ENODEV;
+
+    // Step 0: Issue official MES v11 MES_SCH_API_RESET before MMIO dequeue/remap,
+    // matching Linux mes_v11_0_reset_legacy_queue / mes_v11_0_reset_hw_queue.
+    {
+        if (gSubmitLock) IOLockLock(gSubmitLock);
+        rn_gc_safe_mode(adev, 1);
+        union MESAPI__RESET rst;
+        memset(&rst, 0, sizeof(rst));
+        rst.header.type = MES_API_TYPE_SCHEDULER;
+        rst.header.opcode = MES_SCH_API_RESET;
+        rst.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
+        if (gfx) {
+            rn_mes::Queue q;
+            if (mesQueue(gGfxBlk, kGfxRingBytes, &q)) {
+                rst.reset_legacy_gfx = 1;
+                rst.queue_type = MES_QUEUE_TYPE_GFX;
+                rst.pipe_id_lp = 0;
+                rst.queue_id_lp = 0;
+                rst.vmid_id_lp = 0;
+                rst.mqd_mc_addr_lp = q.mqd.gpu.value;
+                rst.doorbell_offset_lp = kGfxDoorbell;
+                rst.wptr_addr_lp = q.wptr.gpu.value;
+                u32 st = 0;
+                (void)mesSendLate(adev, &rst, offsetof(union MESAPI__RESET, api_status) / 4, &st);
+            }
+        } else {
+            rst.reset_queue_only = 1;
+            rst.queue_type = MES_QUEUE_TYPE_COMPUTE;
+            rst.doorbell_offset = gMesCtx.doorbell;
+            u32 st = 0;
+            (void)mesSendLate(adev, &rst, offsetof(union MESAPI__RESET, api_status) / 4, &st);
+        }
+        rn_gc_safe_mode(adev, 0);
+        if (gSubmitLock) IOLockUnlock(gSubmitLock);
+    }
+
+    // Complete dequeue, REMOVE_QUEUE (remove_queue_after_reset), MQD/ring rebuild,
+    // ADD_QUEUE, clear state (for GFX), and liveness verification.
+    return gfx ? rn_gfx_queue_reset(adev, info) : rn_compute_queue_reset(adev, info);
 }
 
 // Software teardown only. The device owner must stop queues before releasing

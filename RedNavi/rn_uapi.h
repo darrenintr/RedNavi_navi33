@@ -722,11 +722,23 @@ struct rn_uc_smu_telemetry {
     uint16_t gov_transitions;      // total governor frequency transitions
 };
 
-// Admin-only live GFXCLK soft min/max and governor control (RN_UC_SMU_DPM_SET).
+// Admin-only live GFXCLK soft min/max, governor, and PPT power limit control (RN_UC_SMU_DPM_SET).
 // 0 for min_mhz or max_mhz restores the hardware DPM min/max or keeps existing governor range.
+// With RN_SMU_DPM_SET_PPT_LIMIT, min_mhz carries the requested PPT power cap in Watts.
 #define RN_SMU_DPM_SET_GFX_RANGE   1u
 #define RN_SMU_DPM_SET_GOV_ENABLE  2u
 #define RN_SMU_DPM_SET_GOV_DISABLE 3u
+#define RN_SMU_DPM_SET_PPT_LIMIT   4u
+
+// Additive RN_UC_INFO_QUERY query ID for per-client GPU reset status (AMDGPU_CTX_OP_QUERY_STATE2).
+// Returns struct rn_uc_reset_state (16 bytes) without altering RN_UAPI_VERSION 15 struct sizes.
+#define RN_INFO_QUERY_RESET_STATE  0x524E0001u
+struct rn_uc_reset_state {
+    uint32_t flags;      // 0 none, 1 guilty, 2 innocent, 3 unknown
+    uint32_t guilty;     // cumulative guilty resets for this connection
+    uint32_t innocent;   // cumulative innocent resets for this connection
+    uint32_t vram_lost;  // global device reset/vram-lost generation counter
+};
 
 struct rn_uc_smu_dpm_set_req {
     uint32_t flags;           // RN_SMU_DPM_SET_GFX_RANGE

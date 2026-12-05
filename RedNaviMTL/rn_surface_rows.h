@@ -164,7 +164,6 @@ static rn_surface_digest rn_surface_content_hash_avx2(const uint8_t *src, size_t
         }
         s2 = rn_surface_rotl64(s2 ^ s0, 19) * k2;
         s3 = rn_surface_rotl64(s3 ^ s1, 21) * k3;
-        // Fold row boundary into vector state so row permutations/splits never collide.
         a0 = _mm256_add_epi64(a0, _mm256_permute4x64_epi64(a1, 0x39));
         a2 = _mm256_add_epi64(a2, _mm256_permute4x64_epi64(a3, 0x4e));
     }
@@ -215,9 +214,10 @@ static inline int rn_surface_writeback_compare(const uint8_t *dst, size_t dst_pi
                                                size_t row, size_t rows) {
     if (rows < 3) return 1;
     const size_t mid = rows / 2, last = rows - 1;
-    return memcmp(dst, src, row) == 0 ||
-        memcmp(dst + mid * dst_pitch, src + mid * src_pitch, row) == 0 ||
-        memcmp(dst + last * dst_pitch, src + last * src_pitch, row) == 0;
+    const int eq = (memcmp(dst, src, row) == 0) +
+        (memcmp(dst + mid * dst_pitch, src + mid * src_pitch, row) == 0) +
+        (memcmp(dst + last * dst_pitch, src + last * src_pitch, row) == 0);
+    return eq >= 2;
 }
 
 // Every step-th row is compared (phase picks the residue class this check covers) and the first

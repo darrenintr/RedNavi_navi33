@@ -27,6 +27,7 @@ int main(void) {
     // probe-provenance entry is NO when the probe is not there.
     struct { const char *name; unsigned field; } probeCaps[] = {
         {"isBCTextureCompressionSupported", offsetof(rn_vk_probe_info, supports_bc)},
+        {"supportsBCTextureCompression", offsetof(rn_vk_probe_info, supports_bc)},
         {"supportsMirrorClampToEdgeSamplerMode", offsetof(rn_vk_probe_info, supports_mirror_clamp_to_edge)},
         {"supportsSamplerReductionMode", offsetof(rn_vk_probe_info, supports_sampler_reduction_mode)},
         {"supportsDynamicAttributeStride", offsetof(rn_vk_probe_info, supports_dynamic_vstride)},
@@ -78,11 +79,16 @@ int main(void) {
     assert(strstr(buf, "provenance=probe") || !p);
     free(buf);
 
-    // The migrated static tables answer exactly what compute.m answered before
-    // slice 2 (spot checks across provenance classes).
+    // The migrated static tables and newly probe-backed Metal 3 capabilities.
     assert(rn_caps_answer("isHeadless", &prov) == 0 && prov == RN_CAPS_STATIC_VERIFIED);
     assert(rn_caps_answer("supportsInt64", &prov) == 1 && prov == RN_CAPS_STATIC_VERIFIED);
-    assert(rn_caps_answer("supportsRaytracing", &prov) == 0 && prov == RN_CAPS_REFUSAL);
+    assert(rn_caps_answer("supportsRaytracing", &prov) == (p && p->supports_ray_tracing ? 1 : 0) && prov == RN_CAPS_PROBE);
+    assert(rn_caps_answer("supportsRasterOrderGroups", &prov) == (p && (p->supports_pixel_interlock || p->supports_ordered_fetch) ? 1 : 0) && prov == RN_CAPS_PROBE);
+    assert(rn_caps_answer("supportsTileShaders", &prov) == (p ? 1 : 0) && prov == RN_CAPS_PROBE);
+    assert(rn_caps_answer("supportsFunctionPointers", &prov) == (p ? 1 : 0) && prov == RN_CAPS_PROBE);
+    assert(rn_caps_answer("supportsDynamicLibraries", &prov) == (p ? 1 : 0) && prov == RN_CAPS_PROBE);
+    assert(rn_caps_answer("supportsShaderBarycentricCoordinates", &prov) == (p && p->supports_barycentric ? 1 : 0) && prov == RN_CAPS_PROBE);
+    assert(rn_caps_answer("supportsSharedTextureHandles", &prov) == 1 && prov == RN_CAPS_STATIC_VERIFIED);
     assert(rn_caps_answer("supportsMemorylessRenderTargets", &prov) == 0 && prov == RN_CAPS_REFUSAL);
     assert(rn_caps_answer("supports32BitFloatFiltering", &prov) == 1 && prov == RN_CAPS_STATIC);
     assert(rn_caps_answer("supportsTextureSwizzle", &prov) == 1 && prov == RN_CAPS_STATIC_VERIFIED);
@@ -103,7 +109,11 @@ int main(void) {
     // Implementation-owned limits retain their existing contract.
     assert(rn_caps_limit("maxBufferLength", &prov) == 2147483648.0);
     assert(rn_caps_limit("maxFragmentTextures", &prov) == RN_MTL_MAX_TEXTURES);
-    assert(rn_caps_limit("maxTileBuffers", &prov) == 0);
+    assert(rn_caps_limit("maxTileBuffers", &prov) == (p ? 31 : 0) && prov == RN_CAPS_PROBE);
+    assert(rn_caps_limit("maxTileTextures", &prov) == (p ? RN_MTL_MAX_TEXTURES : 0) && prov == RN_CAPS_PROBE);
+    assert(rn_caps_limit("maxTileSamplers", &prov) == (p ? 16 : 0) && prov == RN_CAPS_PROBE);
+    assert(rn_caps_limit("maxTessellationFactor", &prov) == ((p && p->supports_tessellation) ? 64 : 0) && prov == RN_CAPS_PROBE);
+    assert(rn_caps_limit("maxCustomSamplePositions", &prov) == (p ? p->max_custom_sample_positions : 0) && prov == RN_CAPS_PROBE);
     assert(rn_caps_limit("minConstantBufferAlignmentBytes", &prov) == 32);
     // Limit names are not capabilities and vice versa; unknown limits refuse.
     assert(rn_caps_answer("maxTextureWidth2D", &prov) == 0 && prov == RN_CAPS_REFUSAL);

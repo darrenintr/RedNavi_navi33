@@ -89,16 +89,36 @@ bool rn_process_denied(rn_shared_on_state sharedOn, rn_shared_on_state denyFile)
            denyFile == RN_SHARED_ON_EXCLUDED;
 }
 
-bool rn_gate_eval_ex(bool offFilePresent, bool envCompute, int bootGate, bool inAllowlist,
-                     rn_shared_on_state sharedOn, rn_shared_on_state denyFile) {
+bool rn_is_boot_critical_daemon(const char *process) {
+    if (!process || !*process) return false;
+    static const char *const kBootCritical[] = {
+        "loginwindow",
+        "SecurityAgent",
+        "efilogin-helper",
+        "Installer Progress",
+    };
+    for (size_t i = 0; i < sizeof(kBootCritical) / sizeof(kBootCritical[0]); i++) {
+        if (!strcmp(process, kBootCritical[i])) return true;
+    }
+    return false;
+}
+
+bool rn_gate_eval_safe(bool offFilePresent, bool envCompute, int bootGate, bool inAllowlist,
+                       bool isBootCritical, rn_shared_on_state sharedOn, rn_shared_on_state denyFile) {
     if (offFilePresent) return false;
     if (bootGate == 0) return false;
     if (rn_process_denied(sharedOn, denyFile)) return false;
+    if (isBootCritical && !envCompute && sharedOn != RN_SHARED_ON_LISTED) return false;
     if (bootGate == 2) return true;
     if (envCompute) return true;
     if (bootGate == 1) return inAllowlist || sharedOn == RN_SHARED_ON_LISTED;
     if (inAllowlist) return true;
     return sharedOn == RN_SHARED_ON_EMPTY || sharedOn == RN_SHARED_ON_LISTED;
+}
+
+bool rn_gate_eval_ex(bool offFilePresent, bool envCompute, int bootGate, bool inAllowlist,
+                     rn_shared_on_state sharedOn, rn_shared_on_state denyFile) {
+    return rn_gate_eval_safe(offFilePresent, envCompute, bootGate, inAllowlist, false, sharedOn, denyFile);
 }
 
 bool rn_gate_eval(bool offFilePresent, bool envCompute, int bootGate, bool inAllowlist, rn_shared_on_state sharedOn) {
