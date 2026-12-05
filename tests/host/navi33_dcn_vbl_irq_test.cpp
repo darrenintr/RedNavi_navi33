@@ -298,6 +298,26 @@ int main() {
         assert(wd.telemetry().timerFallbacks == 1u);
     }
 
+    // The probe timestamps the IRQ before waking fence clients. A fallback
+    // timer can deliver on another workloop before that timestamp reaches the FB.
+    {
+        Watchdog wd{};
+        const uint64_t period = 8000000ull;
+        wd.arm(100000000ull, period);
+        assert(wd.onHardwareVBlank(108000000ull, period) == HwAction::Deliver);
+        assert(wd.onTimerTick(128000000ull, period).action == TimerAction::DeliverFallback);
+        assert(wd.onHardwareVBlank(127000000ull, period) == HwAction::SuppressOverlap);
+        assert(wd.state() == WatchdogState::TimerFallback);
+        assert(wd.telemetry().hwRecoveries == 0 && wd.telemetry().hwVblDeliveries == 1);
+        assert(wd.onHardwareVBlank(136000000ull, period) == HwAction::Deliver);
+        assert(wd.onHardwareVBlank(136000000ull, period) == HwAction::SuppressOverlap);
+        assert(wd.telemetry().hwRecoveries == 1 && wd.telemetry().hwVblDeliveries == 2);
+        wd.onModeChange(150000000ull, period, true);
+        assert(wd.onHardwareVBlank(149000000ull, period) != HwAction::Deliver);
+        assert(wd.state() == WatchdogState::WaitingForFirstHw);
+        assert(wd.onHardwareVBlank(158000000ull, period) == HwAction::Deliver);
+    }
+
     std::puts("navi33_dcn_vbl_irq_test: PASS");
     return 0;
 }

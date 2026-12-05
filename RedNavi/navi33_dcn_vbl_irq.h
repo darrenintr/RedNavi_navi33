@@ -419,9 +419,16 @@ public:
     // Record a hardware DCN OTG0 VBlank IRQ arrival.
     HwAction onHardwareVBlank(uint64_t nowNs, uint64_t periodNs) {
         if (!hwArmed_) return HwAction::Ignore;
+        tel_.hwVblIrqs++;
+        // IRQ arrival and timer delivery run on different workloops. Do not
+        // recover the watchdog or publish a timestamp older than its last tick.
+        if (nowNs < armedAtNs_) return HwAction::Ignore;
+        if (lastDeliveredNs_ && nowNs <= lastDeliveredNs_) {
+            tel_.hwSuppressedOverlaps++;
+            return HwAction::SuppressOverlap;
+        }
         const uint64_t normPeriod = normalizePeriodNs(periodNs ? periodNs : tel_.periodNs);
         tel_.periodNs = normPeriod;
-        tel_.hwVblIrqs++;
 
         if (havePrevHwEdge_ && nowNs > lastHwVblNs_) {
             const uint64_t interval = nowNs - lastHwVblNs_;
