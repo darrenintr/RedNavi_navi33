@@ -5007,7 +5007,7 @@ static void test_merged_bugfix_regressions(void) {
         rn_vk svk;
         init_slab_mock_vk(&svk);
         svk.CmdPipelineBarrier = bugfix_pipeline_barrier;
-        svk.CmdCopyBuffer = bounce_copy_buf;
+        svk.CmdCopyBuffer = bounce_copy_buffer;
         svk.CmdCopyBufferToImage = bounce_buf_to_img;
         svk.CmdCopyImageToBuffer = bounce_img_to_buf;
         svk.UpdateDescriptorSets = bugfix_update_ds;
@@ -5073,7 +5073,7 @@ static void test_merged_bugfix_regressions(void) {
         rn_vk_image target = {.w = 64, .h = 64, .d = 1, .layers = 1, .levels = 1, .texel = 4, .format = RN_VK_RGBA8,
             .fmt = VK_FORMAT_R8G8B8A8_UNORM, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .samples = VK_SAMPLE_COUNT_1_BIT,
             .viewType = VK_IMAGE_VIEW_TYPE_2D, .img = (VkImage)(uintptr_t)0x6001, .view = (VkImageView)(uintptr_t)0x6002,
-            .attachView = (VkImageView)(uintptr_t)0x6002, .singleFramebuffer = (VkFramebuffer)(uintptr_t)0x6003, .initialized = 1};
+            .attachView = (VkImageView)(uintptr_t)0x6002, .singleFramebuffer = (VkFramebuffer)(uintptr_t)0x6003, .initialized = 1, .color = 1};
         rn_vk_image other = {.w = 64, .h = 64, .d = 1, .layers = 1, .levels = 1, .texel = 4, .format = RN_VK_RGBA8,
             .fmt = VK_FORMAT_R8G8B8A8_UNORM, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .samples = VK_SAMPLE_COUNT_1_BIT,
             .viewType = VK_IMAGE_VIEW_TYPE_2D, .img = (VkImage)(uintptr_t)0x6011, .view = (VkImageView)(uintptr_t)0x6012,
