@@ -419,6 +419,10 @@ static BOOL rn_iosurface_lookup_probe(void) {
     return alive && gone;
 }
 
+static _Atomic(rn_vk *) g_vk_shared_opened;
+static rn_vk *rn_vk_shared_if_open(void) {
+    return atomic_load_explicit(&g_vk_shared_opened, memory_order_acquire);
+}
 static rn_vk *rn_vk_shared(void) {
     static rn_vk *vk;
     static dispatch_once_t once;
@@ -426,6 +430,7 @@ static rn_vk *rn_vk_shared(void) {
         char err[200] = "";
         vk = rn_vk_open(NULL, err, sizeof(err));
         if (vk) {
+            atomic_store_explicit(&g_vk_shared_opened, vk, memory_order_release);
             void *inst = NULL, *pd = NULL, *gipa = NULL;
             rn_vk_vulkan_handles(vk, &inst, &pd, &gipa);
             rn_air_bind_vk_device(inst, pd, gipa, rn_vk_supports_ordered_fetch(vk) ? RN_AIR_VK_ORDERED_COLOR : 0);
@@ -1273,17 +1278,19 @@ static BOOL rn_surface_uses_gpu_writeback(const RedNaviMTLTexture *t, const RNEn
     }
     rn_vk_image_set_host_imported(img, 0);
     rn_vk_image_clear_gpu_seed(img);
-    if (!rn_vk_image_ensure_staging(rn_vk_shared(), img)) {
+    const BOOL compare = reuse && rn_vk_image_mirror_valid(img);
+    const BOOL coldOverwrite = !compare && !parent && levels == 1 && alen == 1 && d == 1;
+    if (!rn_vk_image_ensure_staging_ex(rn_vk_shared(), img, coldOverwrite ? 0 : 1)) {
         IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
         rn_profile_end("import", "no_staging", start, 0, -1);
         return NO;
     }
     const uint8_t *src = surfPlanar ? IOSurfaceGetBaseAddressOfPlane(surf, surfPlane) : IOSurfaceGetBaseAddress(surf);
     const size_t pitch = surfPitch;
-    uint8_t *dst = rn_vk_image_staging(img);
+    uint8_t *dst = coldOverwrite ? rn_vk_image_staging_unzeroed(img) : rn_vk_image_staging(img);
     const size_t row = w * texel;
     const BOOL readable = dst && src && pitch >= row;
-    const BOOL compare = reuse && rn_vk_image_mirror_valid(img);
+    if (coldOverwrite && !readable) rn_vk_image_ensure_staging(rn_vk_shared(), img);
     const char *path = !reuse ? "reuse_disabled" : compare ? "valid_mirror" : "cold_mirror";
     rn_row_damage damage;
     const BOOL track = compare && rn_surface_damage_enabled();
@@ -1302,6 +1309,7 @@ static BOOL rn_surface_uses_gpu_writeback(const RedNaviMTLTexture *t, const RNEn
     const BOOL compareRows = compare && (!seedMoved || track || !readable ||
         rn_surface_writeback_compare(dst, row, src, pitch, row, h));
     const size_t copied = readable ? rn_copy_surface_pixels(dst, row, src, pitch, row, h, compareRows, path, NO, track ? &damage : NULL) : 0;
+    if (coldOverwrite && readable) rn_vk_image_clear_stage_needs_zero(img);
     if (readable && copied) {
         if (track) rn_vk_surface_host_wrote_rows(img, (uint32_t)damage.first, (uint32_t)damage.end);
         else rn_vk_image_host_wrote(img);
@@ -5567,7 +5575,7 @@ static void rn_compile_async(BOOL heavy, void (^work)(void)) {
     NSMutableArray *leadingWaits;
     NSMutableArray *trailingSignals;
     NSUInteger firstWorkIndex, lastWorkIndex;
-    BOOL hasRenderPass, hasTexture, hasCompute, hasFence, deviceDependency, deviceSignal, gpuDependencySafe;
+    BOOL hasRenderPass, hasTexture, hasCompute, buffersOnlyCompute, hasFence, deviceDependency, deviceSignal, gpuDependencySafe;
     id<MTLDevice> dependencyDevice;
     BOOL gpuSubmitted;  // Protected by frameCondition.
     NSMutableSet<RNFrameResources *> *gpuPredecessors;
@@ -5854,31 +5862,105 @@ static BOOL rn_reserve_buffer_range(RNFrameResources *frame, RedNaviMTLBuffer *b
     return rn_reserve_buffer_span(frame, b, write, exact ? offset : 0, exact ? size : (b ? b->len : 0), exact);
 }
 
-static BOOL rn_reserve_direct_dispatch(RNFrameResources *frame, RNDispatch *dispatch) {
+static BOOL rn_resolve_dispatch_pipeline(rn_vk *vk, RNDispatch *d, rn_vk_compute **outCompute,
+    unsigned *outNbind, const unsigned **outKind, const unsigned **outMetalIndex,
+    const unsigned **outCounts, NSString **outErr);
+
+static BOOL rn_reserve_direct_dispatch(RNFrameResources *frame, RNDispatch *dispatch, BOOL *outBuffersOnly) {
     RedNaviMTLComputePipelineState *pipeline = dispatch->pso;
-    if (!pipeline || dispatch->indirect || pipeline->tgMask || !rn_vk_compute_uses_buffers_only(pipeline->c)) return NO;
+    if (!pipeline || !pipeline->c || dispatch->indirect) return NO;
+    if (!dispatch->tpt.width || !dispatch->tpt.height || !dispatch->tpt.depth ||
+        dispatch->tpt.width > UINT32_MAX || dispatch->tpt.height > UINT32_MAX || dispatch->tpt.depth > UINT32_MAX)
+        return NO;
+    if (pipeline->dyn) {
+        if (dispatch->threads.width > UINT32_MAX || dispatch->threads.height > UINT32_MAX || dispatch->threads.depth > UINT32_MAX)
+            return NO;
+    } else {
+        if (dispatch->groups.width > UINT32_MAX || dispatch->groups.height > UINT32_MAX || dispatch->groups.depth > UINT32_MAX)
+            return NO;
+    }
+    rn_vk *vk = rn_vk_shared_if_open();
+    rn_vk_compute *compute = pipeline->c;
+    unsigned nbind = pipeline->nbind;
+    const unsigned *kinds = pipeline->kind;
+    const unsigned *metalIndex = pipeline->metalIndex;
+    const unsigned *counts = pipeline->count;
+    if (pipeline->tgMask) {
+        if (!vk) return NO;
+        NSString *ignored = nil;
+        if (!rn_resolve_dispatch_pipeline(vk, dispatch, &compute, &nbind, &kinds, &metalIndex, &counts, &ignored))
+            return NO;
+    }
+    if (vk) {
+        const uint32_t local[3] = {(uint32_t)dispatch->tpt.width, (uint32_t)dispatch->tpt.height, (uint32_t)dispatch->tpt.depth};
+        if (!rn_vk_compute_local_size_fits(vk, compute, local)) return NO;
+    }
     // The host synchronization scan also sees bindings left on the encoder
-    // that the current pipeline does not consume.
-    for (unsigned i = 0; i < RN_MTL_MAX_TEXTURES; i++)
-        if (dispatch->texs[i]) return NO;
+    // that the current pipeline does not consume: reserve all bound resources
+    // as reads up front, then add writable buffers and storage images below.
+    BOOL anyTex = NO, anyHeapOrUser = NO;
+    for (unsigned i = 0; i < RN_MTL_MAX_TEXTURES; i++) {
+        RedNaviMTLTexture *tex = dispatch->texs[i];
+        if (!tex) continue;
+        anyTex = YES;
+        if (!rn_reserve_texture(frame, tex, NO)) return NO;
+    }
     for (unsigned i = 0; i < RN_MTL_MAX_BUFFERS; i++) {
         RedNaviMTLBuffer *buffer = dispatch->bufs[i];
-        if (buffer && (buffer->userPtr || buffer->heapOwner)) return NO;
+        if (!buffer) continue;
+        if (buffer->userPtr || buffer->heapOwner) anyHeapOrUser = YES;
+        if (!rn_reserve_buffer(frame, buffer, NO)) return NO;
     }
-    for (unsigned i = 0; i < pipeline->nbind; i++) {
-        const unsigned kind = pipeline->kind[i] & 0xff;
+    const uint64_t storageAlign = vk ? rn_vk_storage_offset_alignment(vk) : 4u;
+    const uint64_t uniformAlign = vk ? rn_vk_uniform_offset_alignment(vk) : 4u;
+    BOOL allBufKinds = YES;
+    for (unsigned i = 0; i < nbind; i++) {
+        const unsigned kind = kinds[i] & 0xff;
         if (kind == RN_MTL_KERNEL_CONSTANTS) continue;
-        if (kind != RN_VK_BUFFER && kind != RN_VK_UNIFORM_BUFFER) return NO;
-        const unsigned start = pipeline->metalIndex[i], count = MAX(pipeline->count[i], 1u);
-        if (start >= RN_MTL_MAX_BUFFERS || count > RN_MTL_MAX_BUFFERS - start) return NO;
-        for (unsigned slot = start; slot < start + count; slot++) {
-            RedNaviMTLBuffer *buffer = dispatch->bufs[slot];
-            if (!buffer || !buffer->b) return NO;
-            // Storage descriptors can write even when a shader override
-            // differs from the translated Metal reflection.
-            if (!rn_reserve_buffer(frame, buffer, kind == RN_VK_BUFFER)) return NO;
+        if (kind == RN_VK_STATIC_SAMPLER) { allBufKinds = NO; continue; }
+        const unsigned start = metalIndex[i], count = MAX(counts[i], 1u);
+        if (kind == RN_VK_BUFFER || kind == RN_VK_UNIFORM_BUFFER) {
+            if (start >= RN_MTL_MAX_BUFFERS || count > RN_MTL_MAX_BUFFERS - start) return NO;
+            const uint64_t align = kind == RN_VK_UNIFORM_BUFFER ? uniformAlign : storageAlign;
+            for (unsigned slot = start; slot < start + count; slot++) {
+                RedNaviMTLBuffer *buffer = dispatch->bufs[slot];
+                if (buffer) {
+                    if (!buffer->b) return NO;
+                    if (align && (dispatch->offs[slot] % align) != 0) return NO;
+                    if (dispatch->offs[slot] >= buffer->len) return NO;
+                    // Storage descriptors can write even when a shader override
+                    // differs from the translated Metal reflection.
+                    if (!rn_reserve_buffer(frame, buffer, kind == RN_VK_BUFFER)) return NO;
+                } else if (!dispatch->bytesAt[slot]) {
+                    return NO;
+                }
+            }
+        } else if (kind == RN_VK_SAMPLED_IMAGE || kind == RN_VK_STORAGE_IMAGE || kind == RN_VK_STORAGE_MIP_CHAIN) {
+            allBufKinds = NO;
+            const unsigned span = kind == RN_VK_STORAGE_MIP_CHAIN ? 1u : count;
+            if (start >= RN_MTL_MAX_TEXTURES || span > RN_MTL_MAX_TEXTURES - start) return NO;
+            const BOOL storage = kind == RN_VK_STORAGE_IMAGE || kind == RN_VK_STORAGE_MIP_CHAIN;
+            for (unsigned slot = start; slot < start + span; slot++) {
+                RedNaviMTLTexture *tex = dispatch->texs[slot];
+                if (!tex || !tex->img || tex->isTexBuffer) return NO;
+                if (storage) {
+                    if (vk && !rn_vk_image_can_store_or_proxy(tex->img)) return NO;
+                    if (!rn_reserve_texture(frame, tex, YES)) return NO;
+                }
+            }
+        } else if (kind == RN_VK_SAMPLER) {
+            allBufKinds = NO;
+            if (start >= RN_MTL_MAX_SAMPLERS || count > RN_MTL_MAX_SAMPLERS - start) return NO;
+            for (unsigned slot = start; slot < start + count; slot++) {
+                if (!dispatch->samps[slot]) return NO;
+            }
+        } else {
+            return NO;
         }
     }
+    if (outBuffersOnly)
+        *outBuffersOnly = !pipeline->tgMask && !anyTex && !anyHeapOrUser && allBufKinds &&
+            (!vk || rn_vk_compute_uses_buffers_only(compute));
     return YES;
 }
 
@@ -5890,6 +5972,7 @@ static RNFrameResources *rn_frame_resources(NSArray *records) {
     BOOL seenWork = NO, seenTrailingSignal = NO;
     unsigned passCount = 0, dispatchCount = 0;
     BOOL seenBlit = NO;
+    BOOL allDispatchesBuffersOnly = YES;
     NSUInteger firstWork = NSNotFound, lastWork = NSNotFound;
     for (NSUInteger idx = 0; idx < records.count; idx++) {
         id record = records[idx];
@@ -5948,14 +6031,18 @@ static RNFrameResources *rn_frame_resources(NSArray *records) {
             continue;
         }
         if ([record isKindOfClass:[RNDispatch class]]) {
-            if (++dispatchCount > RN_VK_RENDER_BATCH_LIMIT || !rn_reserve_direct_dispatch(frame, record)) return nil;
+            BOOL dispatchBuffersOnly = NO;
+            if (++dispatchCount > RN_VK_RENDER_BATCH_LIMIT ||
+                passCount + dispatchCount > RN_VK_RENDER_BATCH_LIMIT ||
+                !rn_reserve_direct_dispatch(frame, record, &dispatchBuffersOnly)) return nil;
+            allDispatchesBuffersOnly &= dispatchBuffersOnly;
             if (!seenWork) { seenWork = YES; firstWork = idx; }
             lastWork = idx;
             continue;
         }
         if (![record isKindOfClass:[RNRenderPass class]]) return nil;
         frame->hasRenderPass = YES;
-        if (++passCount > RN_VK_RENDER_BATCH_LIMIT) return nil;
+        if (++passCount > RN_VK_RENDER_BATCH_LIMIT || passCount + dispatchCount > RN_VK_RENDER_BATCH_LIMIT) return nil;
         RNRenderPass *pass = record;
         if (pass->splitDepthTex || pass->splitStencilTex) return nil;
         if (!rn_reserve_texture(frame, pass->depthTexture, YES) ||
@@ -6001,9 +6088,9 @@ static RNFrameResources *rn_frame_resources(NSArray *records) {
         lastWork = idx;
     }
     if (!seenWork) return nil;
-    if (dispatchCount && (!env->gpuSync || passCount || seenBlit ||
-        !(frame->leadingWaits.count || frame->trailingSignals.count))) return nil;
+    if (dispatchCount && !env->gpuSync) return nil;
     frame->hasCompute = dispatchCount != 0;
+    frame->buffersOnlyCompute = dispatchCount != 0 && !passCount && !seenBlit && allDispatchesBuffersOnly;
     frame->firstWorkIndex = firstWork;
     frame->lastWorkIndex = lastWork;
     return frame;
@@ -6134,7 +6221,8 @@ static BOOL rn_gpu_wait_pair(NSArray *records, NSUInteger signalIndex, id<MTLDev
 static BOOL rn_gpu_dependency_frame(RNFrameResources *frame, RedNaviMTLCommandBuffer *cb) {
     const RNEnvFlags *env = rn_env_flags();
     if (!env->gpuSync || !frame->deviceDependency || cb->presents.count) return NO;
-    if (frame->hasCompute) return YES;
+    if (frame->buffersOnlyCompute) return YES;
+    if (frame->hasCompute) return NO;
     if (frame->hasRenderPass && (env->logBuffers || env->expNullF0 || rn_trace_file_present())) return NO;
     if ((frame->hasTexture || frame->hasRenderPass) && !rn_gpu_dependency_resources(frame)) return NO;
     unsigned renderPasses = 0;
@@ -6452,8 +6540,15 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
         } else if ([rec isKindOfClass:[RNBlit class]]) {
             RNBlit *bl = rec;
             note(bl->st, YES, NO);
-            note(bl->dt, YES, YES);
             const BOOL gpuBlit = rn_blit_can_run_on_gpu(bl) && !rn_blit_is_overlapping(bl);
+            const BOOL fullDestOverwrite = gpuBlit && bl->dt && !bl->dt->parent &&
+                (bl->kind == 0 || bl->kind == 2) && bl->blitOptions == MTLBlitOptionNone &&
+                bl->dt->ttype == MTLTextureType2D && bl->dt->levels == 1 && bl->dt->alen == 1 &&
+                bl->destLevel == 0 && bl->destSlice == 0 &&
+                bl->dorg.x == 0 && bl->dorg.y == 0 && bl->dorg.z == 0 &&
+                bl->sz.width == bl->dt->w && bl->sz.height == bl->dt->h && bl->sz.depth == bl->dt->d &&
+                rn_gpu_dependency_frame_blit(bl);
+            note(bl->dt, !fullDestOverwrite, YES);
             if (!gpuBlit) {
                 if (trackNonRenderWrites && bl->dt) {
                     RedNaviMTLTexture *dest = bl->dt;
@@ -8307,7 +8402,7 @@ static RNPassScratch *rn_pass_scratch_for(NSUInteger need) {
                             if (dw->pso) (void)rn_render_pipeline_for_draw(rp, dw);
                         }
                         lookaheadSlots++;
-                    } else if ([ahead isKindOfClass:[RNDispatch class]] && !frame && rn_dispatch_can_batch_direct(ahead, env)) {
+                    } else if ([ahead isKindOfClass:[RNDispatch class]] && rn_dispatch_can_batch_direct(ahead, env)) {
                         RNDispatch *dp = ahead;
                         rn_vk_compute *vc = NULL;
                         unsigned vnb = 0;
@@ -11609,6 +11704,28 @@ void rn_compute_install(Class k, Class sup) {
         typedef NSUInteger (*imp_align)(id, SEL, NSUInteger);
         imp_align omin = mmin ? (imp_align)method_getImplementation(mmin) : NULL;
         class_addMethod(k, smin, imp_implementationWithBlock(^NSUInteger(id self, NSUInteger pf) { return rn_gate() ? 256 : (omin ? omin(self, smin, pf) : 0); }), mmin ? method_getTypeEncoding(mmin) : "Q24@0:8Q16");
+        SEL smtba = sel_registerName("minimumTextureBufferAlignmentForPixelFormat:");
+        Method mmtba = class_getInstanceMethod(sup, smtba);
+        imp_align omtba = mmtba ? (imp_align)method_getImplementation(mmtba) : NULL;
+        class_addMethod(k, smtba, imp_implementationWithBlock(^NSUInteger(id self, NSUInteger pf) {
+            if (!rn_gate()) return omtba ? omtba(self, smtba, pf) : 0;
+            const int f = rn_vk_format_of((MTLPixelFormat)pf);
+            const NSUInteger tb = f ? rn_vk_format_texel_bytes(f) : 0;
+            if (!tb || rn_vk_format_block_dim(f) != 1) return 0;
+            const rn_vk_probe_info *p = rn_vk_probe_shared();
+            const NSUInteger hw = (p && p->min_texel_buffer_offset_alignment) ? p->min_texel_buffer_offset_alignment : 16u;
+            NSUInteger a = tb, b = hw;
+            while (b) { NSUInteger t = a % b; a = b; b = t; }
+            return (tb / a) * hw;
+        }), mmtba ? method_getTypeEncoding(mmtba) : "Q24@0:8Q16");
+        SEL stgm = sel_registerName("maxThreadgroupMemoryLength");
+        Method mtgm = class_getInstanceMethod(sup, stgm);
+        typedef NSUInteger (*imp_tgm)(id, SEL);
+        imp_tgm otgm = mtgm ? (imp_tgm)method_getImplementation(mtgm) : NULL;
+        const NSUInteger tgMem = (NSUInteger)rn_caps_limit("maxComputeThreadgroupMemory", NULL);
+        class_addMethod(k, stgm, imp_implementationWithBlock(^NSUInteger(id self) {
+            return rn_gate() ? tgMem : (otgm ? otgm(self, stgm) : 0);
+        }), mtgm ? method_getTypeEncoding(mtgm) : "Q16@0:8");
         SEL smtb = sel_registerName("maxTextureBufferWidth");
         Method mmtb = class_getInstanceMethod(sup, smtb);
         typedef NSUInteger (*imp_mtb)(id, SEL);

@@ -4695,6 +4695,108 @@ static int texture_dependency_main(const char *dir, BOOL hardware) {
     }
 }
 
+static void test_async_compute_frame_reservation(void) {
+    // 1. Standalone texture-bearing compute dispatch qualifies for async overlap
+    //    and reserves sampled (read) and storage (write) textures while keeping
+    //    buffersOnlyCompute = NO.
+    RedNaviMTLTexture *srcTex = [RedNaviMTLTexture new];
+    RedNaviMTLTexture *dstTex = [RedNaviMTLTexture new];
+    RedNaviMTLTexture *otherTex = [RedNaviMTLTexture new];
+    srcTex->img = (rn_vk_image *)(uintptr_t)0x10;
+    dstTex->img = (rn_vk_image *)(uintptr_t)0x20;
+    otherTex->img = (rn_vk_image *)(uintptr_t)0x30;
+    srcTex->w = dstTex->w = otherTex->w = 64;
+    srcTex->h = dstTex->h = otherTex->h = 64;
+    srcTex->d = dstTex->d = otherTex->d = 1;
+    srcTex->levels = dstTex->levels = otherTex->levels = 1;
+    srcTex->alen = dstTex->alen = otherTex->alen = 1;
+    srcTex->ttype = dstTex->ttype = otherTex->ttype = MTLTextureType2D;
+
+    RedNaviMTLComputePipelineState *texPso = [RedNaviMTLComputePipelineState new];
+    texPso->c = (rn_vk_compute *)(uintptr_t)0x100;
+    texPso->nbind = 2;
+    texPso->kind[0] = RN_VK_SAMPLED_IMAGE; texPso->metalIndex[0] = 0; texPso->count[0] = 1;
+    texPso->kind[1] = RN_VK_STORAGE_IMAGE; texPso->metalIndex[1] = 1; texPso->count[1] = 1;
+
+    RNDispatch *dp1 = [RNDispatch new];
+    dp1->pso = texPso;
+    dp1->texs[0] = srcTex;
+    dp1->texs[1] = dstTex;
+    dp1->groups = MTLSizeMake(4, 4, 1);
+    dp1->tpt = MTLSizeMake(16, 16, 1);
+
+    RNFrameResources *fTex = rn_frame_resources(@[dp1]);
+    assert(fTex && fTex->hasCompute && !fTex->buffersOnlyCompute && !fTex->hasRenderPass);
+    assert([fTex->reads containsObject:srcTex] && [fTex->writes containsObject:dstTex]);
+
+    // Disjoint texture compute frame can overlap; conflicting read-after-write cannot.
+    RNDispatch *dpDisjoint = [RNDispatch new];
+    dpDisjoint->pso = texPso;
+    dpDisjoint->texs[0] = srcTex;
+    dpDisjoint->texs[1] = otherTex;
+    dpDisjoint->groups = MTLSizeMake(4, 4, 1);
+    dpDisjoint->tpt = MTLSizeMake(16, 16, 1);
+    RNFrameResources *fDisjoint = rn_frame_resources(@[dpDisjoint]);
+    assert(fDisjoint);
+    rn_frame_enter(fTex);
+    assert(rn_frame_available(fDisjoint));
+    RNDispatch *dpConflict = [RNDispatch new];
+    dpConflict->pso = texPso;
+    dpConflict->texs[0] = dstTex;
+    dpConflict->texs[1] = otherTex;
+    dpConflict->groups = MTLSizeMake(4, 4, 1);
+    dpConflict->tpt = MTLSizeMake(16, 16, 1);
+    RNFrameResources *fConflict = rn_frame_resources(@[dpConflict]);
+    assert(fConflict && !rn_frame_available(fConflict));
+    rn_frame_leave(fTex);
+
+    // 2. Combined RNRenderPass + RNDispatch qualifies for async overlap and enforces combined batch limit.
+    RNRenderPass *rp = [RNRenderPass new];
+    rp->nt = 1; rp->tex[0] = srcTex; rp->clear[0] = YES; rp->store[0] = YES;
+    RNFrameResources *fMixed = rn_frame_resources(@[rp, dp1]);
+    assert(fMixed && fMixed->hasRenderPass && fMixed->hasCompute && !fMixed->buffersOnlyCompute);
+    NSMutableArray *tooMany = [NSMutableArray array];
+    for (unsigned i = 0; i < RN_VK_RENDER_BATCH_LIMIT; i++) [tooMany addObject:rp];
+    [tooMany addObject:dp1];
+    assert(!rn_frame_resources(tooMany));
+
+    // 3. Invalid compute dispatch (missing storage texture or misaligned storage offset) falls back to sync.
+    RNDispatch *dpMissing = [RNDispatch new];
+    dpMissing->pso = texPso;
+    dpMissing->texs[0] = srcTex;
+    dpMissing->groups = MTLSizeMake(4, 4, 1);
+    dpMissing->tpt = MTLSizeMake(16, 16, 1);
+    assert(!rn_frame_resources(@[dpMissing]));
+
+    RedNaviMTLComputePipelineState *bufPso = [RedNaviMTLComputePipelineState new];
+    bufPso->c = (rn_vk_compute *)(uintptr_t)0x200;
+    bufPso->nbind = 1;
+    bufPso->kind[0] = RN_VK_BUFFER; bufPso->metalIndex[0] = 0; bufPso->count[0] = 1;
+    RedNaviMTLBuffer *cbuf = [RedNaviMTLBuffer new];
+    cbuf->b = (rn_vk_buffer *)(uintptr_t)0x30; cbuf->len = 4096;
+    RNDispatch *dpMisaligned = [RNDispatch new];
+    dpMisaligned->pso = bufPso;
+    dpMisaligned->bufs[0] = cbuf;
+    dpMisaligned->offs[0] = 2;
+    dpMisaligned->groups = MTLSizeMake(1, 1, 1);
+    dpMisaligned->tpt = MTLSizeMake(1, 1, 1);
+    assert(!rn_frame_resources(@[dpMisaligned]));
+
+    // 4. Buffer-only compute dispatch preserves buffersOnlyCompute = YES.
+    RNDispatch *dpBufOk = [RNDispatch new];
+    dpBufOk->pso = bufPso;
+    dpBufOk->bufs[0] = cbuf;
+    dpBufOk->offs[0] = 0;
+    dpBufOk->groups = MTLSizeMake(1, 1, 1);
+    dpBufOk->tpt = MTLSizeMake(1, 1, 1);
+    RNFrameResources *fBuf = rn_frame_resources(@[dpBufOk]);
+    assert(fBuf && fBuf->hasCompute && fBuf->buffersOnlyCompute);
+
+    srcTex->img = dstTex->img = otherTex->img = NULL;
+    texPso->c = bufPso->c = NULL;
+    cbuf->b = NULL;
+}
+
 int main(int argc, char **argv, char **envp) {
     if (argc == 3 && !strcmp(argv[1], "--signal-shared-event")) return signal_shared_event_from_child(argv[2]);
     if (argc >= 2 && !strcmp(argv[1], "--hazard-graph")) {
@@ -4776,6 +4878,7 @@ int main(int argc, char **argv, char **envp) {
         test_metal4_timestamp_heap();
 #endif
         test_reservation();
+        test_async_compute_frame_reservation();
         test_texture_idle_and_surface_reads();
         test_event_boundaries();
         test_surface_dma_fallback();

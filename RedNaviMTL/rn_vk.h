@@ -26,6 +26,7 @@ typedef struct {
     uint32_t gpu_core_count;
     uint32_t sample_counts;
     uint32_t max_texel_buffer_elements;
+    uint32_t min_texel_buffer_offset_alignment;
     uint32_t timestamp_valid_bits;
     uint32_t subgroup_size;
     uint32_t subgroup_ops;
@@ -200,6 +201,9 @@ rn_vk_image *rn_vk_image_create_surface_plane(rn_vk *vk, int format, uint32_t wi
 rn_vk_image *rn_vk_image_create_surface_plane_swizzle(rn_vk *vk, int format, uint32_t width, uint32_t height,
     uint32_t surface_id, uint32_t plane, size_t pitch, const unsigned swizzle[4]);
 int rn_vk_image_ensure_staging(rn_vk *vk, rn_vk_image *image);
+int rn_vk_image_ensure_staging_ex(rn_vk *vk, rn_vk_image *image, int zero);
+void *rn_vk_image_staging_unzeroed(rn_vk_image *img);
+void rn_vk_image_clear_stage_needs_zero(rn_vk_image *img);
 // Realizes a lazy surface image and its staging buffer for a write-only render target without zeroing or marking it dirty.
 int rn_vk_image_prepare_target(rn_vk *vk, rn_vk_image *image);
 // Realizes a lazy surface image in device-local VRAM without allocating a host GART staging buffer.
@@ -350,6 +354,7 @@ int rn_vk_dispatch_threads(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, c
 uint64_t rn_vk_storage_offset_alignment(const rn_vk *vk);
 // Whether the image can be bound as a storage image (its format, sample count and swizzle allow it).
 int rn_vk_image_can_store(const rn_vk_image *image);
+int rn_vk_image_can_store_or_proxy(const rn_vk_image *image);
 // Prepare a linear stand-in outside submitLock for storage images whose format cannot be stored directly.
 void rn_vk_image_prepare_store_proxy(rn_vk *vk, rn_vk_image *image);
 // The linear stand-ins made so far for kernels that write a texture whose format cannot be a storage image (the sRGB formats).
