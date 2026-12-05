@@ -12,6 +12,9 @@ static kern_return_t reply;
 static struct rn_uc_wait_seq_result fence;
 static unsigned submits;
 static unsigned wait_calls;
+static unsigned query_calls;
+static uint32_t mock_last_query_flags;
+static uint64_t mock_query_point;
 static unsigned transfer_calls;
 static kern_return_t extended_info_result = KERN_SUCCESS;
 static unsigned extended_info_calls, legacy_info_calls;
@@ -83,6 +86,19 @@ static kern_return_t mock_call(mach_port_t connection, uint32_t selector, const 
       if (reply == KERN_SUCCESS) *(struct rn_uc_syncobj_wait_result *)output = (struct rn_uc_syncobj_wait_result){0};
       return reply;
    }
+   case RN_UC_SYNCOBJ_QUERY: {
+      const struct rn_uc_syncobj_array *in = input;
+      struct rn_uc_syncobj_array *out = output;
+      assert(input_size == sizeof(*in) && output && output_size && *output_size == sizeof(*out));
+      assert(in->count >= 1 && in->count <= RN_UC_SYNC_MAX);
+      query_calls++;
+      mock_last_query_flags = in->flags;
+      memcpy(out, in, sizeof(*out));
+      const uint64_t pt = mock_query_point ? mock_query_point : mock_syncobj_query_point;
+      for (uint32_t i = 0; i < in->count; i++)
+         out->points[i] = pt;
+      return reply;
+   }
    case RN_UC_SYNCOBJ_TRANSFER: {
       const struct rn_uc_syncobj_transfer *t = input;
       assert(input_size == sizeof(*t));
@@ -90,6 +106,13 @@ static kern_return_t mock_call(mach_port_t connection, uint32_t selector, const 
       transfer_calls++;
       return reply;
    }
+   case RN_UC_SYNCOBJ_SIGNAL:
+   case RN_UC_SYNCOBJ_RESET:
+      assert(input_size == sizeof(struct rn_uc_syncobj_array));
+      return reply;
+   case RN_UC_SYNCOBJ_DESTROY:
+      assert(input_size == sizeof(struct rn_uc_syncobj_destroy));
+      return reply;
    case RN_UC_INFO_QUERY: {
       const struct drm_amdgpu_info *req = input;
       assert(input_size == sizeof(*req));
@@ -167,24 +190,6 @@ static kern_return_t mock_call(mach_port_t connection, uint32_t selector, const 
    case RN_UC_DIAG: {
       assert(input_size == sizeof(struct rn_uc_diag_req) && output_size && *output_size == sizeof(struct rn_uc_diag));
       *(struct rn_uc_diag *)output = mock_diag;
-      return reply;
-   }
-   case RN_UC_SYNCOBJ_QUERY: {
-      struct rn_uc_syncobj_array *out = output;
-      const struct rn_uc_syncobj_array *in = input;
-      assert(input_size == sizeof(*in) && output_size && *output_size == sizeof(*out));
-      *out = *in;
-      for (uint32_t i = 0; i < out->count; i++)
-         out->points[i] = mock_syncobj_query_point;
-      return reply;
-   }
-   case RN_UC_SYNCOBJ_SIGNAL:
-   case RN_UC_SYNCOBJ_RESET: {
-      assert(input_size == sizeof(struct rn_uc_syncobj_array));
-      return reply;
-   }
-   case RN_UC_SYNCOBJ_DESTROY: {
-      assert(input_size == sizeof(struct rn_uc_syncobj_destroy));
       return reply;
    }
    case RN_UC_WAIT_SEQ: {
@@ -732,6 +737,69 @@ int main(void)
       assert(dev1.nmaps == 4200u && dev1.maps_cap >= 4200u);
       track_clear_range(&dev1, 0x10000000ull, 4200ull * 4096ull);
       assert(dev1.nmaps == 0u);
+   }
+
+   /* Zero-syscall binary syncobj fence_page shadow cache: submit -> wait/query, reset, export, destroy */
+   {
+      const bool saved_trace = trace_sync;
+      trace_sync = false;
+      uint32_t fp[6] = {0, 0, 0x80000001u, 0, 0, 0};
+      dev1.fence_page = fp;
+      dev1.sync.wait = sp_wait;
+      dev1.sync.reset = sp_reset;
+      dev1.sync.query = sp_query;
+      dev1.sync.destroy = sp_destroy;
+      uint32_t h = 7u, f = 99u;
+      struct drm_amdgpu_cs_chunk_ib gib[2] = {
+         {.ip_type = AMDGPU_HW_IP_GFX, .va_start = 0x30000, .ib_bytes = 64},
+         {.ip_type = AMDGPU_HW_IP_GFX, .va_start = 0x31000, .ib_bytes = 64},
+      };
+      struct drm_amdgpu_cs_chunk_sem gout = {.handle = h};
+      struct drm_amdgpu_cs_chunk gchunks[] = {
+         {AMDGPU_CHUNK_ID_IB, sizeof(gib[0]) / 4, (uintptr_t)&gib[0]},
+         {AMDGPU_CHUNK_ID_IB, sizeof(gib[1]) / 4, (uintptr_t)&gib[1]},
+         {AMDGPU_CHUNK_ID_SYNCOBJ_OUT, sizeof(gout) / 4, (uintptr_t)&gout},
+      };
+      uint64_t gseq = 0;
+      submits = 0;
+      assert(ac_drm_cs_submit_raw2(&dev1, 1, 0, 3, gchunks, &gseq) == 0 && gseq == 0x80000001u);
+      /* Hardware fence already at 0x80000001: wait and query must succeed with 0 kernel wait/query calls */
+      wait_calls = 0;
+      query_calls = 0;
+      assert(dev1.sync.wait(&dev1.sync, &h, 1, 0, RN_UC_SYNCOBJ_WAIT_ALL, &f) == 0 && f == 0 && wait_calls == 0);
+      uint64_t qpt = 0;
+      assert(dev1.sync.query(&dev1.sync, &h, &qpt, 1, 0) == 0 && qpt == 1ull && query_calls == 0);
+      /* Non-zero query flags (e.g. DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED) must bypass shadow cache */
+      reply = KERN_SUCCESS;
+      mock_query_point = 0x55aaull;
+      mock_last_query_flags = 0;
+      assert(dev1.sync.query(&dev1.sync, &h, &qpt, 1, 1u) == 0 &&
+             qpt == 0x55aaull && query_calls == 1 && mock_last_query_flags == 1u);
+      /* Pending fence with zero timeout must return -ETIME with 0 kernel calls */
+      fp[2] = 0x80000000u;
+      assert(dev1.sync.query(&dev1.sync, &h, &qpt, 1, 0) == 0 && qpt == 0ull && query_calls == 1);
+      assert(dev1.sync.wait(&dev1.sync, &h, 1, 0, RN_UC_SYNCOBJ_WAIT_ALL, &f) == -1 && errno == ETIME && wait_calls == 0);
+      /* Reset invalidates shadow, forcing kernel wait */
+      assert(dev1.sync.reset(&dev1.sync, &h, 1) == 0);
+      fp[2] = 0x80000001u;
+      reply = KERN_SUCCESS;
+      assert(dev1.sync.wait(&dev1.sync, &h, 1, 0, RN_UC_SYNCOBJ_WAIT_ALL, &f) == 0 && wait_calls == 1);
+      /* Exporting permanently marks handle foreign until destroyed */
+      int exp_fd = -1;
+      assert(ac_drm_cs_syncobj_export_sync_file(&dev1, h, &exp_fd) == 0 && exp_fd >= 0);
+      close(exp_fd);
+      assert(ac_drm_cs_submit_raw2(&dev1, 1, 0, 3, gchunks, &gseq) == 0);
+      fp[2] = (uint32_t)gseq;
+      wait_calls = 0;
+      assert(dev1.sync.wait(&dev1.sync, &h, 1, 0, RN_UC_SYNCOBJ_WAIT_ALL, &f) == 0 && wait_calls == 1);
+      /* Destroy clears exported bit so recycled handle regains fast path */
+      assert(dev1.sync.destroy(&dev1.sync, h) == 0);
+      assert(ac_drm_cs_submit_raw2(&dev1, 1, 0, 3, gchunks, &gseq) == 0);
+      fp[2] = (uint32_t)gseq;
+      wait_calls = 0;
+      assert(dev1.sync.wait(&dev1.sync, &h, 1, 0, RN_UC_SYNCOBJ_WAIT_ALL, &f) == 0 && wait_calls == 0);
+      dev1.fence_page = NULL;
+      trace_sync = saved_trace;
    }
 
    close((int)bo_fd);

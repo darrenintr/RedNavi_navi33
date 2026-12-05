@@ -151,7 +151,7 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
             (RedNaviMTLTexture *__unsafe_unretained *)tArr,
             (RedNaviMTLSamplerState *__unsafe_unretained *)sArr,
             (id __unsafe_unretained const *)aArr,
-            hlArr, lminArr, lmaxArr, &outArgs[aip], temps, NULL);
+            hlArr, lminArr, lmaxArr, &outArgs[aip], temps, NULL, NULL);
         if (why) return why;
         aip += cnt;
     }

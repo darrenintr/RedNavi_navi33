@@ -392,6 +392,7 @@ static void device_loss_vk(rn_vk *vk) {
     vk->BeginCommandBuffer = begin_buffer;
     vk->CreateCommandPool = create_pool;
     vk->DestroyCommandPool = destroy_command_pool;
+    assert(!pthread_mutex_init(&vk->recordLock, NULL));
     assert(!pthread_mutex_init(&vk->submitLock, NULL));
     assert(!pthread_mutex_init(&vk->renderPoolLock, NULL));
     assert(!pthread_mutex_init(&vk->retireLock, NULL));
@@ -466,6 +467,7 @@ static void test_device_loss_reclaim(void) {
     pthread_mutex_destroy(&direct.retireLock);
     pthread_mutex_destroy(&direct.renderPoolLock);
     pthread_mutex_destroy(&direct.submitLock);
+    pthread_mutex_destroy(&direct.recordLock);
 
     rn_vk recovered;
     device_loss_vk(&recovered);
@@ -475,6 +477,7 @@ static void test_device_loss_reclaim(void) {
     pthread_mutex_destroy(&recovered.retireLock);
     pthread_mutex_destroy(&recovered.renderPoolLock);
     pthread_mutex_destroy(&recovered.submitLock);
+    pthread_mutex_destroy(&recovered.recordLock);
     gpu.recovery_result = VK_SUCCESS;
 }
 
@@ -919,6 +922,7 @@ static VkResult slab_alloc_cb(VkDevice dev, const VkCommandBufferAllocateInfo *i
 static void init_slab_mock_vk(rn_vk *svk) {
     memset(svk, 0, sizeof(*svk));
     memset(&slabMock, 0, sizeof(slabMock));
+    assert(!pthread_mutex_init(&svk->recordLock, NULL));
     assert(!pthread_mutex_init(&svk->submitLock, NULL));
     assert(!pthread_mutex_init(&svk->renderPoolLock, NULL));
     assert(!pthread_mutex_init(&svk->slabLock, NULL));
@@ -1008,6 +1012,7 @@ static void test_slab_suballoc(void) {
     pthread_mutex_destroy(&svk.slabLock);
     pthread_mutex_destroy(&svk.renderPoolLock);
     pthread_mutex_destroy(&svk.submitLock);
+    pthread_mutex_destroy(&svk.recordLock);
 }
 
 static int hostPtrPropsFail;
@@ -1071,6 +1076,7 @@ static void test_batched_host_copy(void) {
     pthread_mutex_destroy(&svk.slabLock);
     pthread_mutex_destroy(&svk.renderPoolLock);
     pthread_mutex_destroy(&svk.submitLock);
+    pthread_mutex_destroy(&svk.recordLock);
 }
 
 static void test_render_fixes(void) {
@@ -1179,6 +1185,7 @@ static void test_render_fixes(void) {
     pthread_mutex_destroy(&svk.slabLock);
     pthread_mutex_destroy(&svk.renderPoolLock);
     pthread_mutex_destroy(&svk.submitLock);
+    pthread_mutex_destroy(&svk.recordLock);
 }
 
 typedef struct { rn_vk *vk; rn_vk_buffer *buf; } destroy_work;
@@ -1419,6 +1426,7 @@ static void test_host_writeback(void) {
     pthread_mutex_destroy(&vk.slabLock);
     pthread_mutex_destroy(&vk.renderPoolLock);
     pthread_mutex_destroy(&vk.submitLock);
+    pthread_mutex_destroy(&vk.recordLock);
 }
 
 static void test_heap_agreement(void) {
@@ -1622,6 +1630,7 @@ static void test_bounce_transfer(void) {
     pthread_mutex_destroy(&svk.slabLock);
     pthread_mutex_destroy(&svk.renderPoolLock);
     pthread_mutex_destroy(&svk.submitLock);
+    pthread_mutex_destroy(&svk.recordLock);
 
     // RN_VK_DIRECT_TRANSFER=1: the direct copy is used even for the large image, and no bounce is made.
     setenv("RN_VK_DIRECT_TRANSFER", "1", 1);
@@ -1640,6 +1649,7 @@ static void test_bounce_transfer(void) {
     pthread_mutex_destroy(&svk2.slabLock);
     pthread_mutex_destroy(&svk2.renderPoolLock);
     pthread_mutex_destroy(&svk2.submitLock);
+    pthread_mutex_destroy(&svk2.recordLock);
 
     unsetenv("RN_VK_DIRECT_TRANSFER");
     configure_vk_env();
@@ -1746,6 +1756,7 @@ static void test_ms_patch_and_shared_vram(void) {
     pthread_mutex_destroy(&svk.retireLock);
     pthread_mutex_destroy(&svk.renderPoolLock);
     pthread_mutex_destroy(&svk.submitLock);
+    pthread_mutex_destroy(&svk.recordLock);
 }
 
 static struct {
@@ -1966,6 +1977,7 @@ static void test_compute_limits(void) {
     memcpy(r.local, wrapAxes, 12); r.groups[0] = 1;
     assert(dispatch_regions_locked(&vk, &flatC, NULL, NULL, &r, 1) == 5);
     // a dynamic dispatch checks the whole threadgroup shape and the group counts near UINT32_MAX without executing anything
+    pthread_mutex_init(&vk.recordLock, NULL);
     pthread_mutex_init(&vk.submitLock, NULL);
     rn_vk_compute dyn = {.spec = 1, .dyn = 1, .flat_spec_id = -1};
     const uint32_t grid[3] = {UINT32_MAX, 1, 1}, tpt2[3] = {2, 1, 1}, tpt1[3] = {1, 1, 1}, tooBig[3] = {2048, 1, 1}, tpt10[3] = {1025, 1, 1};
@@ -1982,6 +1994,7 @@ static void test_compute_limits(void) {
     const uint32_t tpt1024[3] = {1024, 1, 1};
     assert(compute_local_fits(&vk, tpt1024, 0));                          // 1024 is the largest the 10-bit field encodes; 1025 never gets there
     pthread_mutex_destroy(&vk.submitLock);
+    pthread_mutex_destroy(&vk.recordLock);
 }
 
 static void test_depth_resolve_modes(void) {
@@ -2610,6 +2623,7 @@ static void test_tier1_vk_features(void) {
     pthread_mutex_destroy(&svk.retireLock);
     pthread_mutex_destroy(&svk.renderPoolLock);
     pthread_mutex_destroy(&svk.submitLock);
+    pthread_mutex_destroy(&svk.recordLock);
 }
 
 static struct {
@@ -2835,6 +2849,7 @@ static void test_dynamic_render_state_and_pipecache(void) {
     pthread_mutex_destroy(&dvk.retireLock);
     pthread_mutex_destroy(&dvk.renderPoolLock);
     pthread_mutex_destroy(&dvk.submitLock);
+    pthread_mutex_destroy(&dvk.recordLock);
 }
 
 static struct {
@@ -2999,6 +3014,7 @@ static void test_depth_swizzle_and_sampled_views(void) {
     pthread_mutex_destroy(&svk.retireLock);
     pthread_mutex_destroy(&svk.renderPoolLock);
     pthread_mutex_destroy(&svk.submitLock);
+    pthread_mutex_destroy(&svk.recordLock);
 }
 
 static size_t arena_req_bytes;
@@ -3080,6 +3096,7 @@ static void test_addressable_buffers(void) {
     pthread_mutex_destroy(&vk.retireLock);
     pthread_mutex_destroy(&vk.renderPoolLock);
     pthread_mutex_destroy(&vk.submitLock);
+    pthread_mutex_destroy(&vk.recordLock);
 }
 
 static void test_render_batch_upload_arena(void) {
@@ -3144,6 +3161,7 @@ static void test_render_batch_upload_arena(void) {
     pthread_mutex_destroy(&svk.retireLock);
     pthread_mutex_destroy(&svk.renderPoolLock);
     pthread_mutex_destroy(&svk.submitLock);
+    pthread_mutex_destroy(&svk.recordLock);
 }
 
 static void test_render_pass_state_dedup(void) {
@@ -3216,6 +3234,7 @@ static void test_render_pass_state_dedup(void) {
     pthread_mutex_destroy(&dvk.retireLock);
     pthread_mutex_destroy(&dvk.renderPoolLock);
     pthread_mutex_destroy(&dvk.submitLock);
+    pthread_mutex_destroy(&dvk.recordLock);
 }
 
 static VkResult test_mock_create_sampler(VkDevice d, const VkSamplerCreateInfo *ci,
@@ -3281,6 +3300,7 @@ static void test_small_buffer_and_upload_cache(void) {
     pthread_mutex_destroy(&svk.slabLock);
     pthread_mutex_destroy(&svk.renderPoolLock);
     pthread_mutex_destroy(&svk.submitLock);
+    pthread_mutex_destroy(&svk.recordLock);
 }
 
 static void test_allocation_failure_paths(void) {
@@ -3367,6 +3387,7 @@ static void test_allocation_failure_paths(void) {
     pthread_mutex_destroy(&svk.slabLock);
     pthread_mutex_destroy(&svk.renderPoolLock);
     pthread_mutex_destroy(&svk.submitLock);
+    pthread_mutex_destroy(&svk.recordLock);
 }
 
 static void test_import_mapping_failure_paths(void) {
@@ -3489,6 +3510,7 @@ static void test_import_mapping_failure_paths(void) {
     pthread_mutex_destroy(&svk.slabLock);
     pthread_mutex_destroy(&svk.renderPoolLock);
     pthread_mutex_destroy(&svk.submitLock);
+    pthread_mutex_destroy(&svk.recordLock);
 }
 
 static struct {
@@ -3617,6 +3639,7 @@ static void test_host_import_budget_and_transient_retry(void) {
     pthread_mutex_destroy(&svk.slabLock);
     pthread_mutex_destroy(&svk.renderPoolLock);
     pthread_mutex_destroy(&svk.submitLock);
+    pthread_mutex_destroy(&svk.recordLock);
 }
 
 static int test_dead_7101_only(uint32_t sid) { return sid != 7101u; }
@@ -3701,6 +3724,7 @@ static void test_dynamic_idle_reclaim(void) {
     pthread_mutex_destroy(&svk.slabLock);
     pthread_mutex_destroy(&svk.renderPoolLock);
     pthread_mutex_destroy(&svk.submitLock);
+    pthread_mutex_destroy(&svk.recordLock);
 }
 
 static int ownerOrderEvents[8];
@@ -3774,6 +3798,7 @@ static void test_host_owner_unmap_after_free(void) {
     pthread_mutex_destroy(&svk.slabLock);
     pthread_mutex_destroy(&svk.renderPoolLock);
     pthread_mutex_destroy(&svk.submitLock);
+    pthread_mutex_destroy(&svk.recordLock);
 }
 
 static int test_all_dead_helper(uint32_t sid) { (void)sid; return 0; }
@@ -3823,6 +3848,7 @@ static void test_stage_pool_sub_mb_and_lazy_zero(void) {
     pthread_mutex_destroy(&svk.slabLock);
     pthread_mutex_destroy(&svk.renderPoolLock);
     pthread_mutex_destroy(&svk.submitLock);
+    pthread_mutex_destroy(&svk.recordLock);
 }
 
 static void test_sampler_cache(void) {
@@ -3852,6 +3878,7 @@ static void test_sampler_cache(void) {
     pthread_mutex_destroy(&svk.slabLock);
     pthread_mutex_destroy(&svk.renderPoolLock);
     pthread_mutex_destroy(&svk.submitLock);
+    pthread_mutex_destroy(&svk.recordLock);
 }
 
 #ifdef __APPLE__
@@ -3919,6 +3946,7 @@ static void test_async_reclaim_drain(void) {
     pthread_mutex_destroy(&vk.retireLock);
     pthread_mutex_destroy(&vk.renderPoolLock);
     pthread_mutex_destroy(&vk.submitLock);
+    pthread_mutex_destroy(&vk.recordLock);
 }
 #endif
 
@@ -4107,6 +4135,7 @@ static void test_bounded_indirect_draw(void) {
     pthread_mutex_destroy(&vk.retireLock);
     pthread_mutex_destroy(&vk.renderPoolLock);
     pthread_mutex_destroy(&vk.submitLock);
+    pthread_mutex_destroy(&vk.recordLock);
 }
 
 static void test_reusable_command_buffer(void) {
@@ -4157,6 +4186,7 @@ static void test_reusable_command_buffer(void) {
     pthread_mutex_destroy(&vk.retireLock);
     pthread_mutex_destroy(&vk.renderPoolLock);
     pthread_mutex_destroy(&vk.submitLock);
+    pthread_mutex_destroy(&vk.recordLock);
 }
 
 static void test_render_pass_descriptor_and_bind_dedup(void) {
@@ -4249,6 +4279,7 @@ static void test_render_pass_descriptor_and_bind_dedup(void) {
     pthread_mutex_destroy(&vk.retireLock);
     pthread_mutex_destroy(&vk.renderPoolLock);
     pthread_mutex_destroy(&vk.submitLock);
+    pthread_mutex_destroy(&vk.recordLock);
 }
 
 static void test_multi_attachment_fb_cache_and_unzeroed_fast_path(void) {
@@ -4308,6 +4339,374 @@ static void test_multi_attachment_fb_cache_and_unzeroed_fast_path(void) {
     pthread_mutex_destroy(&vk.retireLock);
     pthread_mutex_destroy(&vk.renderPoolLock);
     pthread_mutex_destroy(&vk.submitLock);
+    pthread_mutex_destroy(&vk.recordLock);
+}
+
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    int autoComplete;
+    int checkExcl;
+    uint64_t nextPool, nextCb, nextFence, nextQuery, nextBuf, nextMem;
+    uint64_t submitted, signaledSeq;
+    uint64_t fenceSerial[512];
+    atomic_int activeRecorders;
+    atomic_int maxConcurrentRecorders;
+    atomic_int freedMems;
+} concMock;
+
+static void conc_note_recorder_enter(void) {
+    if (!concMock.checkExcl) return;
+    int cur = atomic_fetch_add_explicit(&concMock.activeRecorders, 1, memory_order_acq_rel) + 1;
+    int prev = atomic_load_explicit(&concMock.maxConcurrentRecorders, memory_order_relaxed);
+    while (cur > prev && !atomic_compare_exchange_weak_explicit(&concMock.maxConcurrentRecorders, &prev, cur, memory_order_relaxed, memory_order_relaxed)) {}
+    assert(cur == 1);
+}
+static void conc_note_recorder_leave(void) {
+    if (!concMock.checkExcl) return;
+    int prev = atomic_fetch_sub_explicit(&concMock.activeRecorders, 1, memory_order_acq_rel);
+    assert(prev == 1);
+}
+
+static VkResult conc_create_pool(VkDevice d, const VkCommandPoolCreateInfo *ci, const VkAllocationCallbacks *a, VkCommandPool *p) {
+    (void)d; (void)ci; (void)a;
+    pthread_mutex_lock(&concMock.lock);
+    *p = (VkCommandPool)(uintptr_t)(++concMock.nextPool);
+    pthread_mutex_unlock(&concMock.lock);
+    return VK_SUCCESS;
+}
+static void conc_destroy_pool(VkDevice d, VkCommandPool p, const VkAllocationCallbacks *a) { (void)d; (void)p; (void)a; }
+static VkResult conc_alloc_cb(VkDevice d, const VkCommandBufferAllocateInfo *ai, VkCommandBuffer *cb) {
+    (void)d; (void)ai;
+    pthread_mutex_lock(&concMock.lock);
+    *cb = (VkCommandBuffer)(uintptr_t)(++concMock.nextCb);
+    pthread_mutex_unlock(&concMock.lock);
+    return VK_SUCCESS;
+}
+static void conc_free_cb(VkDevice d, VkCommandPool p, uint32_t c, const VkCommandBuffer *cb) { (void)d; (void)p; (void)c; (void)cb; }
+static VkResult conc_reset_cb(VkCommandBuffer cb, VkCommandBufferResetFlags f) { (void)cb; (void)f; return VK_SUCCESS; }
+static VkResult conc_begin_cb(VkCommandBuffer cb, const VkCommandBufferBeginInfo *bi) {
+    (void)cb; (void)bi;
+    conc_note_recorder_enter();
+    return VK_SUCCESS;
+}
+static VkResult conc_end_cb(VkCommandBuffer cb) {
+    (void)cb;
+    conc_note_recorder_leave();
+    return VK_SUCCESS;
+}
+static VkResult conc_create_fence(VkDevice d, const VkFenceCreateInfo *ci, const VkAllocationCallbacks *a, VkFence *f) {
+    (void)d; (void)ci; (void)a;
+    pthread_mutex_lock(&concMock.lock);
+    uint64_t id = ++concMock.nextFence;
+    concMock.fenceSerial[id & 511u] = 0;
+    *f = (VkFence)(uintptr_t)id;
+    pthread_mutex_unlock(&concMock.lock);
+    return VK_SUCCESS;
+}
+static void conc_destroy_fence(VkDevice d, VkFence f, const VkAllocationCallbacks *a) { (void)d; (void)f; (void)a; }
+static VkResult conc_reset_fences(VkDevice d, uint32_t c, const VkFence *f) { (void)d; (void)c; (void)f; return VK_SUCCESS; }
+static VkResult conc_queue_submit(VkQueue q, uint32_t count, const VkSubmitInfo *si, VkFence f) {
+    (void)q; (void)count; (void)si;
+    pthread_mutex_lock(&concMock.lock);
+    uint64_t seq = ++concMock.submitted;
+    concMock.fenceSerial[(uintptr_t)f & 511u] = seq;
+    pthread_cond_broadcast(&concMock.cond);
+    pthread_mutex_unlock(&concMock.lock);
+    return VK_SUCCESS;
+}
+static VkResult conc_wait_fences(VkDevice d, uint32_t c, const VkFence *f, VkBool32 all, uint64_t timeout) {
+    (void)d; (void)c; (void)all; (void)timeout;
+    pthread_mutex_lock(&concMock.lock);
+    const uint64_t target = concMock.fenceSerial[(uintptr_t)f[0] & 511u];
+    while (!concMock.autoComplete && concMock.signaledSeq < target)
+        pthread_cond_wait(&concMock.cond, &concMock.lock);
+    pthread_mutex_unlock(&concMock.lock);
+    return VK_SUCCESS;
+}
+static void conc_barrier(VkCommandBuffer cb, VkPipelineStageFlags s, VkPipelineStageFlags d, VkDependencyFlags f,
+                         uint32_t mc, const VkMemoryBarrier *mb, uint32_t bc, const VkBufferMemoryBarrier *bb,
+                         uint32_t ic, const VkImageMemoryBarrier *ib) {
+    (void)cb; (void)s; (void)d; (void)f; (void)mc; (void)mb; (void)bc; (void)bb; (void)ic; (void)ib;
+    if (concMock.checkExcl) assert(atomic_load_explicit(&concMock.activeRecorders, memory_order_acquire) == 1);
+}
+static void conc_copy_image(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl,
+                            uint32_t c, const VkImageCopy *r) {
+    (void)cb; (void)s; (void)sl; (void)d; (void)dl; (void)c; (void)r;
+    if (concMock.checkExcl) assert(atomic_load_explicit(&concMock.activeRecorders, memory_order_acquire) == 1);
+}
+static VkResult conc_create_qpool(VkDevice d, const VkQueryPoolCreateInfo *ci, const VkAllocationCallbacks *a, VkQueryPool *qp) {
+    (void)d; (void)ci; (void)a;
+    pthread_mutex_lock(&concMock.lock);
+    *qp = (VkQueryPool)(uintptr_t)(++concMock.nextQuery);
+    pthread_mutex_unlock(&concMock.lock);
+    return VK_SUCCESS;
+}
+static void conc_destroy_qpool(VkDevice d, VkQueryPool qp, const VkAllocationCallbacks *a) { (void)d; (void)qp; (void)a; }
+static void conc_reset_qpool(VkCommandBuffer cb, VkQueryPool qp, uint32_t first, uint32_t count) {
+    (void)cb; (void)qp; (void)first; (void)count;
+    if (concMock.checkExcl) assert(atomic_load_explicit(&concMock.activeRecorders, memory_order_acquire) == 1);
+}
+static void conc_write_ts(VkCommandBuffer cb, VkPipelineStageFlagBits st, VkQueryPool qp, uint32_t q) {
+    (void)cb; (void)st; (void)qp; (void)q;
+    if (concMock.checkExcl) assert(atomic_load_explicit(&concMock.activeRecorders, memory_order_acquire) == 1);
+}
+static VkResult conc_get_qresults(VkDevice d, VkQueryPool qp, uint32_t first, uint32_t count, size_t sz, void *data, VkDeviceSize stride, VkQueryResultFlags flags) {
+    (void)d; (void)qp; (void)first; (void)count; (void)stride; (void)flags;
+    if (sz >= sizeof(uint64_t)) *(uint64_t *)data = 123456ull;
+    return VK_SUCCESS;
+}
+static VkResult conc_create_buf(VkDevice d, const VkBufferCreateInfo *ci, const VkAllocationCallbacks *a, VkBuffer *b) {
+    (void)d; (void)ci; (void)a;
+    pthread_mutex_lock(&concMock.lock);
+    *b = (VkBuffer)(uintptr_t)(++concMock.nextBuf);
+    pthread_mutex_unlock(&concMock.lock);
+    return VK_SUCCESS;
+}
+static void conc_destroy_buf(VkDevice d, VkBuffer b, const VkAllocationCallbacks *a) { (void)d; (void)b; (void)a; }
+static void conc_buf_reqs(VkDevice d, VkBuffer b, VkMemoryRequirements *mr) {
+    (void)d; (void)b;
+    mr->size = RN_VK_BUF_SLAB_MAX + 4096;
+    mr->alignment = 64;
+    mr->memoryTypeBits = 2u;
+}
+static VkResult conc_alloc_mem(VkDevice d, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a, VkDeviceMemory *m) {
+    (void)d; (void)ai; (void)a;
+    pthread_mutex_lock(&concMock.lock);
+    *m = (VkDeviceMemory)(uintptr_t)(++concMock.nextMem);
+    pthread_mutex_unlock(&concMock.lock);
+    return VK_SUCCESS;
+}
+static void conc_free_mem(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) {
+    (void)d; (void)m; (void)a;
+    atomic_fetch_add_explicit(&concMock.freedMems, 1, memory_order_acq_rel);
+}
+static VkResult conc_bind_buf(VkDevice d, VkBuffer b, VkDeviceMemory m, VkDeviceSize o) { (void)d; (void)b; (void)m; (void)o; return VK_SUCCESS; }
+static VkResult conc_map_mem(VkDevice d, VkDeviceMemory m, VkDeviceSize o, VkDeviceSize s, VkMemoryMapFlags f, void **p) {
+    (void)d; (void)m; (void)o; (void)s; (void)f;
+    static uint8_t dummy[64];
+    *p = dummy;
+    return VK_SUCCESS;
+}
+
+typedef struct {
+    rn_vk *vk;
+    pthread_mutex_t qLock;
+    pthread_cond_t qCond;
+    rn_vk_render_batch *ring[32];
+    unsigned head, tail, count;
+    int done;
+    unsigned iters;
+    rn_vk_image *imgA, *imgB;
+} conc_stress_ctx;
+
+static void *conc_async_producer(void *arg) {
+    conc_stress_ctx *ctx = arg;
+    for (unsigned i = 0; i < ctx->iters; i++) {
+        rn_vk_render_batch *b = NULL;
+        while (!(b = rn_vk_render_batch_begin_async(ctx->vk))) sched_yield();
+        assert(b->slot > 0 && ctx->vk->asyncRecording == 1);
+        ctx->vk->nStoreProxies = 0;
+        ctx->vk->sampledBytes = 0;
+        b->opCount = 1;
+        assert(ctx->vk->asyncRecording == 1 && ctx->vk->nStoreProxies == 0);
+        assert(rn_vk_render_batch_submit(b) == 0);
+        pthread_mutex_lock(&ctx->qLock);
+        while (ctx->count == 32) pthread_cond_wait(&ctx->qCond, &ctx->qLock);
+        ctx->ring[ctx->tail] = b;
+        ctx->tail = (ctx->tail + 1u) & 31u;
+        ctx->count++;
+        pthread_cond_signal(&ctx->qCond);
+        pthread_mutex_unlock(&ctx->qLock);
+    }
+    pthread_mutex_lock(&ctx->qLock);
+    ctx->done = 1;
+    pthread_cond_broadcast(&ctx->qCond);
+    pthread_mutex_unlock(&ctx->qLock);
+    return NULL;
+}
+
+static void *conc_sync_contender(void *arg) {
+    conc_stress_ctx *ctx = arg;
+    for (unsigned i = 0; i < ctx->iters; i++) {
+        if ((i % 3u) == 0u) {
+            rn_vk_render_batch *b = rn_vk_render_batch_begin(ctx->vk);
+            assert(b && !b->slot && ctx->vk->asyncRecording == 0);
+            b->opCount = 1;
+            assert(rn_vk_render_batch_finish(b) == 0);
+        } else if ((i % 3u) == 1u) {
+            assert(rn_vk_image_copy(ctx->vk, ctx->imgA, ctx->imgB) == 0);
+        } else {
+            uint64_t cpuNs = 0, gpuNs = 0;
+            assert(rn_vk_sample_timestamps(ctx->vk, &cpuNs, &gpuNs) == 1 && gpuNs == 123456ull);
+        }
+    }
+    return NULL;
+}
+
+static void *conc_async_retiree(void *arg) {
+    conc_stress_ctx *ctx = arg;
+    unsigned retired = 0;
+    for (;;) {
+        pthread_mutex_lock(&ctx->qLock);
+        while (ctx->count == 0 && !ctx->done) pthread_cond_wait(&ctx->qCond, &ctx->qLock);
+        if (ctx->count == 0 && ctx->done) {
+            pthread_mutex_unlock(&ctx->qLock);
+            break;
+        }
+        rn_vk_render_batch *b = ctx->ring[ctx->head];
+        ctx->head = (ctx->head + 1u) & 31u;
+        ctx->count--;
+        pthread_cond_signal(&ctx->qCond);
+        pthread_mutex_unlock(&ctx->qLock);
+        assert(rn_vk_render_batch_retire(b) == 0);
+        retired++;
+    }
+    assert(retired == ctx->iters);
+    return NULL;
+}
+
+static void test_async_record_sync_concurrency(void) {
+    memset(&concMock, 0, sizeof(concMock));
+    assert(!pthread_mutex_init(&concMock.lock, NULL));
+    assert(!pthread_cond_init(&concMock.cond, NULL));
+    rn_vk *savedReadbackVk = g_readback_vk;
+
+    rn_vk vk = {0};
+    assert(!pthread_mutex_init(&vk.recordLock, NULL));
+    assert(!pthread_mutex_init(&vk.submitLock, NULL));
+    assert(!pthread_mutex_init(&vk.renderPoolLock, NULL));
+    assert(!pthread_mutex_init(&vk.slabLock, NULL));
+    assert(!pthread_mutex_init(&vk.retireLock, NULL));
+    vk.slabInit = 1;
+    vk.retireInit = 1;
+    vk.pool = (VkCommandPool)(uintptr_t)0x100;
+    vk.timestampValidBits = 36;
+    vk.timestampMask = (UINT64_C(1) << 36) - 1;
+    vk.mp.memoryTypeCount = 2;
+    vk.mp.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    vk.mp.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    vk.CreateCommandPool = conc_create_pool;
+    vk.DestroyCommandPool = conc_destroy_pool;
+    vk.AllocateCommandBuffers = conc_alloc_cb;
+    vk.FreeCommandBuffers = conc_free_cb;
+    vk.ResetCommandBuffer = conc_reset_cb;
+    vk.BeginCommandBuffer = conc_begin_cb;
+    vk.EndCommandBuffer = conc_end_cb;
+    vk.CreateFence = conc_create_fence;
+    vk.DestroyFence = conc_destroy_fence;
+    vk.ResetFences = conc_reset_fences;
+    vk.QueueSubmit = conc_queue_submit;
+    vk.WaitForFences = conc_wait_fences;
+    vk.CmdPipelineBarrier = conc_barrier;
+    vk.CmdCopyImage = conc_copy_image;
+    vk.CreateQueryPool = conc_create_qpool;
+    vk.DestroyQueryPool = conc_destroy_qpool;
+    vk.CmdResetQueryPool = conc_reset_qpool;
+    vk.CmdWriteTimestamp = conc_write_ts;
+    vk.GetQueryPoolResults = conc_get_qresults;
+    vk.CreateBuffer = conc_create_buf;
+    vk.DestroyBuffer = conc_destroy_buf;
+    vk.GetBufferMemoryRequirements = conc_buf_reqs;
+    vk.AllocateMemory = conc_alloc_mem;
+    vk.FreeMemory = conc_free_mem;
+    vk.BindBufferMemory = conc_bind_buf;
+    vk.MapMemory = conc_map_mem;
+
+    // Phase 1: Async recording holds recordLock while releasing submitLock, and defers
+    // cross-thread resource destruction until unlock_record even when nothing is in flight.
+    rn_vk_buffer *b1 = rn_vk_buffer_create(&vk, RN_VK_BUF_SLAB_MAX + 4096);
+    assert(b1 && b1->mem);
+    b1->noCache = 1;
+    rn_vk_render_batch *ab = rn_vk_render_batch_begin_async(&vk);
+    assert(ab && ab->slot > 0);
+    assert(pthread_mutex_trylock(&vk.recordLock) == EBUSY);
+    assert(pthread_mutex_trylock(&vk.submitLock) == 0);
+    pthread_mutex_unlock(&vk.submitLock);
+    destroy_work dw1 = {.vk = &vk, .buf = b1};
+    pthread_t dt1;
+    assert(!pthread_create(&dt1, NULL, destroy_buf_thread, &dw1));
+    assert(!pthread_join(dt1, NULL));
+    assert(atomic_load(&concMock.freedMems) == 0);
+    rn_vk_render_batch_abort(ab);
+    assert(atomic_load(&concMock.freedMems) == 1);
+
+    // Phase 2: While frame 1 is in flight AND frame 2 is recording asynchronously:
+    //  - retiring frame 1 on another thread succeeds without taking recordLock
+    //  - a resource destroyed while frame 2 is recording stays deferred past frame 1's retirement
+    //    and is freed only after frame 2 finishes.
+    rn_vk_render_batch *f1 = rn_vk_render_batch_begin_async(&vk);
+    assert(f1);
+    f1->opCount = 1;
+    assert(rn_vk_render_batch_submit(f1) == 0);
+
+    rn_vk_render_batch *f2 = rn_vk_render_batch_begin_async(&vk);
+    assert(f2);
+    f2->opCount = 1;
+    rn_vk_buffer *b2 = rn_vk_buffer_create(&vk, RN_VK_BUF_SLAB_MAX + 4096);
+    assert(b2 && b2->mem);
+    b2->noCache = 1;
+    destroy_work dw2 = {.vk = &vk, .buf = b2};
+    pthread_t dt2;
+    assert(!pthread_create(&dt2, NULL, destroy_buf_thread, &dw2));
+    assert(!pthread_join(dt2, NULL));
+    assert(atomic_load(&concMock.freedMems) == 1);
+
+    pthread_mutex_lock(&concMock.lock);
+    concMock.signaledSeq = 1;
+    pthread_cond_broadcast(&concMock.cond);
+    pthread_mutex_unlock(&concMock.lock);
+    retire_work rw1 = {.batch = f1};
+    pthread_t rt1;
+    assert(!pthread_create(&rt1, NULL, retire_frame, &rw1));
+    assert(!pthread_join(rt1, NULL) && rw1.result == 0);
+    assert(atomic_load(&concMock.freedMems) == 1);
+
+    assert(rn_vk_render_batch_submit(f2) == 0);
+    assert(atomic_load(&concMock.freedMems) == 1);
+    pthread_mutex_lock(&concMock.lock);
+    concMock.signaledSeq = 2;
+    pthread_cond_broadcast(&concMock.cond);
+    pthread_mutex_unlock(&concMock.lock);
+    assert(rn_vk_render_batch_retire(f2) == 0);
+    assert(atomic_load(&concMock.freedMems) == 2);
+
+    // Phase 3: Multi-threaded concurrency stress: async recording + concurrent sync paths + concurrent retire.
+    concMock.autoComplete = 1;
+    concMock.checkExcl = 1;
+    rn_vk_image imgA = {.img = (VkImage)(uintptr_t)1, .w = 4, .h = 4, .d = 1, .levels = 1, .layers = 1,
+        .fmt = VK_FORMAT_B8G8R8A8_UNORM, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .initialized = 1};
+    rn_vk_image imgB = {.img = (VkImage)(uintptr_t)2, .w = 4, .h = 4, .d = 1, .levels = 1, .layers = 1,
+        .fmt = VK_FORMAT_B8G8R8A8_UNORM, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .initialized = 1};
+    conc_stress_ctx ctx = {.vk = &vk, .iters = 150, .imgA = &imgA, .imgB = &imgB};
+    assert(!pthread_mutex_init(&ctx.qLock, NULL));
+    assert(!pthread_cond_init(&ctx.qCond, NULL));
+    pthread_t tAsync, tSync, tRetire;
+    assert(!pthread_create(&tAsync, NULL, conc_async_producer, &ctx));
+    assert(!pthread_create(&tSync, NULL, conc_sync_contender, &ctx));
+    assert(!pthread_create(&tRetire, NULL, conc_async_retiree, &ctx));
+    assert(!pthread_join(tAsync, NULL));
+    assert(!pthread_join(tSync, NULL));
+    assert(!pthread_join(tRetire, NULL));
+    assert(atomic_load(&concMock.maxConcurrentRecorders) == 1);
+    assert(atomic_load(&concMock.activeRecorders) == 0);
+    assert(vk.frameSlots == 0 && vk.submitted == vk.completed);
+
+    for (unsigned i = 0; i < vk.batchPoolCount; i++) {
+        free(vk.batchPool[i]->changed);
+        free(vk.batchPool[i]->readback);
+        free(vk.batchPool[i]);
+    }
+    g_readback_vk = savedReadbackVk;
+    pthread_cond_destroy(&ctx.qCond);
+    pthread_mutex_destroy(&ctx.qLock);
+    pthread_mutex_destroy(&vk.retireLock);
+    pthread_mutex_destroy(&vk.slabLock);
+    pthread_mutex_destroy(&vk.renderPoolLock);
+    pthread_mutex_destroy(&vk.submitLock);
+    pthread_mutex_destroy(&vk.recordLock);
+    pthread_cond_destroy(&concMock.cond);
+    pthread_mutex_destroy(&concMock.lock);
 }
 
 int main(void) {
@@ -4327,6 +4726,7 @@ int main(void) {
         vk.timestampMask = (UINT64_C(1) << 36) - 1;
         vk.timestampPeriod = 2.5f;
     }
+    assert(!pthread_mutex_init(&vk.recordLock, NULL));
     assert(!pthread_mutex_init(&vk.submitLock, NULL));
     assert(!pthread_mutex_init(&vk.renderPoolLock, NULL));
     assert(!pthread_mutex_init(&vk.retireLock, NULL));
@@ -4392,10 +4792,12 @@ int main(void) {
     test_reusable_command_buffer();
     test_render_pass_descriptor_and_bind_dedup();
     test_multi_attachment_fb_cache_and_unzeroed_fast_path();
+    test_async_record_sync_concurrency();
     if (!rn_profile_start()) test_bounded_indirect_draw();
     pthread_mutex_destroy(&vk.retireLock);
     pthread_mutex_destroy(&vk.renderPoolLock);
     pthread_mutex_destroy(&vk.submitLock);
+    pthread_mutex_destroy(&vk.recordLock);
     puts("mock frame ring, fence ordering, quarantine, recovery and IOSurface damage: PASS");
     return 0;
 }

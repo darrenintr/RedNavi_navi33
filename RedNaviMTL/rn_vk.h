@@ -505,8 +505,8 @@ int rn_vk_accel_write_compacted_size(rn_vk *vk, rn_vk_accel_struct *as, rn_vk_bu
 
 // What one descriptor gets in a dispatch or draw: buffer (and the byte offset, covering the buffer from there to its end) for a buffer, image for either image kind, sampler
 // for RN_VK_SAMPLER. Static samplers take nothing. A binding whose rn_vk_binding.count is N>1 consumes N consecutive entries here, one per array element.
-// When dynamic_range > 0 on a dynamic buffer binding, the descriptor binds [0, dynamic_range) and passes `offset` as a Vulkan dynamic offset.
-typedef struct { rn_vk_buffer *buffer; uint64_t offset; rn_vk_image *image; rn_vk_sampler *sampler; uint32_t dynamic_range; uint32_t _pad; rn_vk_accel_struct *accel; } rn_vk_arg;
+// When range or dynamic_range > 0 on a dynamic buffer binding, the descriptor binds [0, range) and passes `offset` as a Vulkan dynamic offset.
+typedef struct { rn_vk_buffer *buffer; uint64_t offset; rn_vk_image *image; rn_vk_sampler *sampler; uint64_t range; rn_vk_accel_struct *accel; uint32_t dynamic_range; uint32_t _pad; } rn_vk_arg;
 #define RN_VK_UPLOAD_DYN_RANGE 4096u
 
 // Records one dispatch, submits it to the compute queue and waits for it (0 on success). The first synchronous version: a command buffer of the Metal side will batch these.
@@ -752,7 +752,7 @@ rn_vk_render_batch *rn_vk_render_batch_begin(rn_vk *vk);
 int rn_vk_render_pass(rn_vk_render_batch *batch, const rn_vk_target *targets, unsigned ntargets, const rn_vk_draw *draws, unsigned ndraws);
 int rn_vk_render_pass_attachments(rn_vk_render_batch *batch, const rn_vk_target *targets, unsigned ntargets,
     const rn_vk_depth_target *depth, const rn_vk_draw *draws, unsigned ndraws);
-enum { RN_VK_FRAME_SLOTS = 3, RN_VK_UNCONFIRMED = 7 };
+enum { RN_VK_FRAME_SLOTS = 8, RN_VK_UNCONFIRMED = 7 };
 // Begin and submit on one thread. A successful submit transfers the batch
 // to the caller's retirement worker. Keep all referenced objects alive until
 // retire returns. On UNCONFIRMED, retain them until device/process teardown.
@@ -792,6 +792,10 @@ int rn_vk_image_copy(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst);   // whole 
 int rn_vk_image_copy_region(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst, uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h);
 // Orders earlier GPU writes before subsequent commands on this queue.
 void rn_vk_render_batch_resource_barrier(rn_vk_render_batch *batch);
+// GPU-to-GPU memory barrier within the single queue (omits HOST_BIT / HOST_READ_BIT L2 flush).
+void rn_vk_render_batch_resource_barrier_gpu(rn_vk_render_batch *batch);
+void rn_vk_render_batch_compute_barrier_gpu(rn_vk_render_batch *batch);
+int rn_vk_compute_uses_push_descriptors(const rn_vk_compute *c);
 int rn_vk_resource_barrier(rn_vk *vk);
 
 // The test of tools/mtl_init_harness: the compute shader of mesa-bridge/test/vk_dispatch.comp (v[i] = i * 3 + 7, 64 invocations per group). Prints to stderr, returns 0 when every value is right.

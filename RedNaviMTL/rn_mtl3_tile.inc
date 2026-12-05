@@ -100,7 +100,7 @@
             st ? st->texs : NULL, st ? st->samps : NULL,
             st ? (id __unsafe_unretained const *)st->accels : NULL,
             st ? st->hasSampLod : NULL, st ? st->sampLodMin : NULL, st ? st->sampLodMax : NULL,
-            &av[aip], temps, rn_vk_compute_constants(pso->tileCompute));
+            &av[aip], temps, rn_vk_compute_constants(pso->tileCompute), NULL);
         if (why) { rn_finish_uploads(vk, temps, NO); return why; }
         aip += cnt;
     }
