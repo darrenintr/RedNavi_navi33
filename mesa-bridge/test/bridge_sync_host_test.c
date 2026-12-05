@@ -360,6 +360,21 @@ static void test_client_info(void)
    assert(legacy_info_calls == 3);
 }
 
+struct spin_wake_ctx {
+   struct ac_drm_device *dev;
+   uint32_t handle;
+};
+
+static void *spin_wake_thread(void *arg)
+{
+   struct spin_wake_ctx *c = (struct spin_wake_ctx *)arg;
+   struct timespec ts = {0, 2000000L}; /* 2 ms */
+   nanosleep(&ts, NULL);
+   const uint64_t cur = atomic_load_explicit(&c->dev->sync_shadow[c->handle], memory_order_acquire);
+   sync_shadow_set_signaled_if(c->dev, c->handle, cur);
+   return NULL;
+}
+
 int main(void)
 {
    test_client_info();
@@ -767,8 +782,46 @@ int main(void)
       wait_calls = 0;
       query_calls = 0;
       assert(dev1.sync.wait(&dev1.sync, &h, 1, 0, RN_UC_SYNCOBJ_WAIT_ALL, &f) == 0 && f == 0 && wait_calls == 0);
-      uint64_t qpt = 0;
-      assert(dev1.sync.query(&dev1.sync, &h, &qpt, 1, 0) == 0 && qpt == 1ull && query_calls == 0);
+      uint64_t qpt = 99ull;
+      assert(dev1.sync.query(&dev1.sync, &h, &qpt, 1, 0) == 0 && qpt == 0ull && query_calls == 0);
+      /* WAIT_ANY with an untracked/invalid companion handle must fall through to kernel validation. */
+      {
+         uint32_t pair[2] = {h, 999u};
+         wait_calls = 0;
+         reply = kIOReturnBadArgument;
+         assert(dev1.sync.wait(&dev1.sync, pair, 2, 0, 0, &f) == -1 && errno == EINVAL && wait_calls == 1);
+         reply = KERN_SUCCESS;
+      }
+      /* Generation CAS prevents stale post-submit shadow bind after an intervening reset. */
+      {
+         const uint64_t gen_before = sync_shadow_invalidate(&dev1, h);
+         (void)sync_shadow_invalidate(&dev1, h); /* simulates concurrent sp_reset */
+         sync_shadow_bind_seq_if(&dev1, h, 0x80000001u, gen_before);
+         wait_calls = 0;
+         assert(dev1.sync.wait(&dev1.sync, &h, 1, 0, RN_UC_SYNCOBJ_WAIT_ALL, &f) == 0 && wait_calls == 1);
+         /* Re-bind validly so subsequent checks see tracked state */
+         const uint64_t gen_cur = sync_shadow_invalidate(&dev1, h);
+         sync_shadow_bind_seq_if(&dev1, h, 0x80000001u, gen_cur);
+      }
+      /* Spin loop reloads sync_shadow so a concurrent signal wakes a pending waiter without kernel wait. */
+      {
+         fp[2] = 0x80000000u; /* seq 0x80000001 still pending */
+         const uint64_t saved_spin = bridge_user_spin_ns;
+         bridge_user_spin_ns = 50000000ull; /* 50 ms budget */
+         struct spin_wake_ctx sig_ctx = {&dev1, h};
+         pthread_t sig_thr;
+         wait_calls = 0;
+         reply = kIOReturnTimeout; /* fail if we fell through to kernel wait */
+         assert(pthread_create(&sig_thr, NULL, spin_wake_thread, &sig_ctx) == 0);
+         assert(dev1.sync.wait(&dev1.sync, &h, 1, (int64_t)now_ns() + 100000000ll, RN_UC_SYNCOBJ_WAIT_ALL, &f) == 0 && wait_calls == 0);
+         assert(pthread_join(sig_thr, NULL) == 0);
+         reply = KERN_SUCCESS;
+         /* Restore pending bound seq for the remaining assertions */
+         const uint64_t g2 = sync_shadow_invalidate(&dev1, h);
+         sync_shadow_bind_seq_if(&dev1, h, 0x80000001u, g2);
+         fp[2] = 0x80000001u;
+         bridge_user_spin_ns = saved_spin;
+      }
       /* Non-zero query flags (e.g. DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED) must bypass shadow cache */
       reply = KERN_SUCCESS;
       mock_query_point = 0x55aaull;

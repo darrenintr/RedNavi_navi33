@@ -231,12 +231,13 @@ inline bool buildHwLut(const uint16_t *r, const uint16_t *g, const uint16_t *b,
     const uint32_t xStartF = encodeFloat6e12(kXStart);
     const uint32_t xEndF = encodeFloat6e10(kOne);
     for (uint32_t c = 0u; c < 3u; c++) {
+        const uint64_t yZero = sampleLutQ32(ch[c], count, 0ull);
         const uint64_t y0 = sampleLutQ32(ch[c], count, kXStart);
-        // Linear slope from 0 to xStart = 2^-10 is y0 / 2^-10 = y0 << 10.
-        const uint64_t slope0 = y0 << 10;
+        // Linear slope from 0 to xStart = 2^-10 is (y(2^-10) - y(0)) / 2^-10.
+        const uint64_t slope0 = (y0 > yZero) ? ((y0 - yZero) << 10) : 0ull;
         out->startCntl[c] = xStartF & 0x3ffffu;
         out->startSlope[c] = encodeFloat6e12(slope0) & 0x3ffffu;
-        out->startBase[c] = 0u;
+        out->startBase[c] = encodeFloat6e12(yZero) & 0x3ffffu;
         out->endCntl1[c] = encodeFloat6e12(yEnds[c]) & 0x3ffffu;
         out->endCntl2[c] = xEndF & 0xffffu; // end slope = 0 in bits 31:16
         out->offset[c] = 0u;

@@ -160,9 +160,9 @@ static id rn_mtl3_architecture(void) {
                 class_addMethod(sub, @selector(name), imp_implementationWithBlock(^NSString *(id self) {
                     return objc_getAssociatedObject(self, &nameKey) ?: @"rednavi_amdgpu";
                 }), "@16@0:8");
-                class_addMethod(sub, @selector(copyWithZone:), imp_implementationWithBlock(^id(id self, NSZone *z) {
+                class_addMethod(sub, @selector(copyWithZone:), imp_implementationWithBlock(^uintptr_t(id self, NSZone *z) {
                     (void)z;
-                    return self;
+                    return (uintptr_t)CFBridgingRetain(self);
                 }), "@24@0:8^{_NSZone=}16");
                 objc_registerClassPair(sub);
                 id inst = [[sub alloc] init];

@@ -51,6 +51,7 @@ struct Controller {
     uint32_t savedOtgCntl {0};
     uint32_t savedVtgCntl {0};
     uint32_t savedDpStreamCntl {0};
+    uint8_t savedFrlRate {0};
     bool savedValid {false};
 
     Plan planTransition(bool wantAwake, const Policy &pol) const {

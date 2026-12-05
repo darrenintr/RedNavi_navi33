@@ -88,6 +88,25 @@ static void testGamma() {
     uint16_t oR[4], oG[4], oB[4];
     assert(normalizeMacGammaTable(1u, 4u, 8u, tbl8, oR, oG, oB));
     assert(oR[0] == 0u && oR[3] == 0xffffu && oG[2] == 0xaaaau && oB[1] == 0x5555u);
+
+    // 6. Non-zero black point (lifted dark floor) must encode startBase = y(0) and slope = (y(2^-10)-y(0))<<10.
+    uint16_t liftR[256], liftG[256], liftB[256];
+    for (uint32_t i = 0; i < 256; i++) {
+        // Constant 0.5 -> y(0) = 0.5, y(2^-10) = 0.5, slope = 0.
+        liftR[i] = 32768u;
+        // Lifted linear ramp from 0.25 to 1.0 -> y(0) = 0.25, positive slope < 1.0.
+        liftG[i] = static_cast<uint16_t>(16384u + ((i * (65535u - 16384u)) / 255u));
+        // Zero-anchored linear ramp -> startBase == 0.
+        liftB[i] = idB[i];
+    }
+    HwLut liftLut {};
+    assert(buildHwLut(liftR, liftG, liftB, 256u, &liftLut));
+    assert(!liftLut.bypass);
+    assert(liftLut.startBase[2] != 0u);          // R channel (index 2) lifted to ~0.5
+    assert(liftLut.startSlope[2] == 0u);         // flat constant R has 0 slope
+    assert(liftLut.startBase[1] != 0u);          // G channel (index 1) lifted to ~0.25
+    assert(liftLut.startSlope[1] != 0u);         // G ramp has positive slope
+    assert(liftLut.startBase[0] == 0u);          // B channel (index 0) starts at 0
 }
 
 static void testDpms() {

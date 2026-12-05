@@ -96,7 +96,8 @@ static VkImageViewType rn_sparse_vk_view_type(rn_vk_image_type type) {
 void rn_vk_sparse_tile_size(rn_vk *vk, int fmt, rn_vk_image_type type, unsigned samples,
                             uint32_t *out_w, uint32_t *out_h, uint32_t *out_d, uint32_t *out_page_bytes) {
     uint32_t tw = 128, th = 128, td = 1, pageBytes = 65536;
-    if (out_page_bytes && *out_page_bytes >= 16384u) pageBytes = *out_page_bytes;
+    if (out_page_bytes && *out_page_bytes >= 65536u) pageBytes = *out_page_bytes;
+    int queried = 0;
     if (vk && vk->sparseResidency && vk->GetImageSparseMemoryRequirements) {
         const VkFormat vf = vk_format(fmt);
         if (vf != VK_FORMAT_UNDEFINED) {
@@ -130,6 +131,7 @@ void rn_vk_sparse_tile_size(rn_vk *vk, int fmt, rn_vk_image_type type, unsigned 
                             tw = sreq[i].formatProperties.imageGranularity.width;
                             th = sreq[i].formatProperties.imageGranularity.height;
                             td = sreq[i].formatProperties.imageGranularity.depth;
+                            queried = 1;
                             break;
                         }
                     }
@@ -137,7 +139,8 @@ void rn_vk_sparse_tile_size(rn_vk *vk, int fmt, rn_vk_image_type type, unsigned 
                 vk->DestroyImage(vk->dev, tmp, NULL);
             }
         }
-    } else {
+    }
+    if (!queried) {
         // Fallback standard Metal tile dimensions for a 64 KiB page based on pixel byte size.
         const unsigned bpp = rn_vk_format_texel_bytes(fmt) ? rn_vk_format_texel_bytes(fmt) : 4u;
         if (type == RN_IMAGE_3D) {
@@ -164,9 +167,11 @@ void rn_vk_sparse_tile_size(rn_vk *vk, int fmt, rn_vk_image_type type, unsigned 
 
 rn_vk_heap *rn_vk_sparse_heap_create(rn_vk *vk, uint64_t size, uint32_t page_size) {
     if (!vk || !size) return NULL;
-    if (!page_size) page_size = 65536u;
+    // Hardware sparse image blocks on RADV/GFX11 require at least 64 KiB physical page alignment.
+    if (page_size < 65536u) page_size = 65536u;
     VkMemoryRequirements req;
     if (!heap_buffer_requirements(vk, 1, 0, &req)) return NULL;
+    if (req.alignment > page_size && req.alignment <= (4u << 20)) page_size = (uint32_t)req.alignment;
     const int type = device_local_memory_type(vk, req.memoryTypeBits);
     if (type < 0) return NULL;
     const uint64_t alignedSize = align_up(size, page_size);
@@ -235,10 +240,12 @@ rn_vk_image *rn_vk_image_create_sparse(rn_vk *vk, rn_vk_heap *heap, int fmt, rn_
     rn_vk_image *im = calloc(1, sizeof(*im));
     if (!im) return NULL;
     if (vk->CreateImage(vk->dev, &ici, NULL, &im->img) != VK_SUCCESS) { free(im); return NULL; }
+    const VkImageAspectFlags viewAsp = (asp & VK_IMAGE_ASPECT_COLOR_BIT) ? VK_IMAGE_ASPECT_COLOR_BIT :
+        ((asp & VK_IMAGE_ASPECT_DEPTH_BIT) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT);
     VkImageViewCreateInfo vci = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
         .image = im->img, .viewType = rn_sparse_vk_view_type(type), .format = vf,
-        .subresourceRange = {.aspectMask = asp == VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT,
+        .subresourceRange = {.aspectMask = viewAsp,
             .baseMipLevel = 0, .levelCount = levels, .baseArrayLayer = 0, .layerCount = layers},
     };
     if (vk->CreateImageView(vk->dev, &vci, NULL, &im->view) != VK_SUCCESS) {
@@ -304,9 +311,37 @@ rn_vk_image *rn_vk_image_create_sparse(rn_vk *vk, rn_vk_heap *heap, int fmt, rn_
     return im;
 }
 
+static VkResult rn_sparse_submit_and_wait(rn_vk *vk, const VkBindSparseInfo *bsi) {
+    if (!vk || !vk->QueueBindSparse || vk->quarantined || vk->deviceFailed) return VK_ERROR_DEVICE_LOST;
+    lock_submit(vk);
+    VkFence fence = fence_acquire(vk);
+    VkResult r = fence ? vk->QueueBindSparse(vk->queue, 1, bsi, fence) : VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (r == VK_SUCCESS) {
+        VkResult w = vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, submit_timeout_ns);
+        if (w == VK_TIMEOUT) {
+            w = vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, recovery_timeout_ns);
+        }
+        if (w == VK_SUCCESS) {
+            fence_release(vk, fence, 1);
+        } else {
+            // Leave an unconfirmed fence alive under quarantine so the GPU never hits a destroyed VkFence.
+            vk->deviceFailed = 1;
+            if (w != VK_ERROR_DEVICE_LOST) vk->quarantined = 1;
+            else fence_release(vk, fence, 0);
+            r = w;
+        }
+    } else {
+        if (r == VK_ERROR_DEVICE_LOST) vk->deviceFailed = 1;
+        if (fence) fence_release(vk, fence, 0);
+    }
+    unlock_submit(vk);
+    return r;
+}
+
 int rn_vk_sparse_bind_image(rn_vk *vk, rn_vk_image *im, uint32_t mip, uint32_t slice,
                             uint32_t tx, uint32_t ty, uint32_t tz, uint32_t tw_cnt, uint32_t th_cnt, uint32_t td_cnt, int map) {
     if (!vk || !vk->QueueBindSparse || !im || !im->isSparse || !im->heap || !im->sparseTable) return 1;
+    if (mip >= im->levels || slice >= im->layers) return 1;
     rn_sparse_tile_table *tbl = (rn_sparse_tile_table *)im->sparseTable;
     rn_vk_heap *heap = im->heap;
     const uint32_t pageSz = heap->sparsePageSize ? heap->sparsePageSize : 65536u;
@@ -340,10 +375,7 @@ int rn_vk_sparse_bind_image(rn_vk *vk, rn_vk_image *im, uint32_t mip, uint32_t s
             }
             opBind.memory = heap->memory;
             opBind.memoryOffset = (VkDeviceSize)allocFirst * pageSz;
-        } else if (existingIdx >= 0) {
-            rn_sparse_free_pages(heap, tbl->entries[existingIdx].pageIdx, tbl->entries[existingIdx].pageCount);
-            tbl->entries[existingIdx] = tbl->entries[--tbl->count];
-        } else {
+        } else if (existingIdx < 0) {
             pthread_mutex_unlock(&tbl->lock);
             return 0;
         }
@@ -352,28 +384,24 @@ int rn_vk_sparse_bind_image(rn_vk *vk, rn_vk_image *im, uint32_t mip, uint32_t s
             .sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
             .imageOpaqueBindCount = 1, .pImageOpaqueBinds = &opInfo,
         };
-        lock_submit(vk);
-        VkFence fence = fence_acquire(vk);
-        VkResult r = fence ? vk->QueueBindSparse(vk->queue, 1, &bsi, fence) : VK_ERROR_OUT_OF_HOST_MEMORY;
-        VkResult w = VK_ERROR_UNKNOWN;
+        VkResult r = rn_sparse_submit_and_wait(vk, &bsi);
         if (r == VK_SUCCESS) {
-            w = vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, submit_timeout_ns);
-            if (w != VK_SUCCESS) r = w;
-        }
-        fence_release(vk, fence, r == VK_SUCCESS && w == VK_SUCCESS);
-        unlock_submit(vk);
-        if (r == VK_SUCCESS && map) {
-            if (tbl->count == tbl->cap) {
-                uint32_t ncap = tbl->cap ? tbl->cap * 2u : 64u;
-                rn_sparse_tile_entry *ne = realloc(tbl->entries, ncap * sizeof(*ne));
-                if (ne) { tbl->entries = ne; tbl->cap = ncap; }
+            if (map) {
+                if (tbl->count == tbl->cap) {
+                    uint32_t ncap = tbl->cap ? tbl->cap * 2u : 64u;
+                    rn_sparse_tile_entry *ne = realloc(tbl->entries, ncap * sizeof(*ne));
+                    if (ne) { tbl->entries = ne; tbl->cap = ncap; }
+                }
+                if (tbl->count < tbl->cap) {
+                    tbl->entries[tbl->count++] = (rn_sparse_tile_entry){
+                        .mip = mip, .slice = tailSlice, .pageIdx = allocFirst, .pageCount = pagesNeeded, .isTail = 1,
+                    };
+                }
+            } else if (existingIdx >= 0) {
+                rn_sparse_free_pages(heap, tbl->entries[existingIdx].pageIdx, tbl->entries[existingIdx].pageCount);
+                tbl->entries[existingIdx] = tbl->entries[--tbl->count];
             }
-            if (tbl->count < tbl->cap) {
-                tbl->entries[tbl->count++] = (rn_sparse_tile_entry){
-                    .mip = mip, .slice = tailSlice, .pageIdx = allocFirst, .pageCount = pagesNeeded, .isTail = 1,
-                };
-            }
-        } else if (r != VK_SUCCESS && map) {
+        } else if (map) {
             rn_sparse_free_pages(heap, allocFirst, pagesNeeded);
         }
         pthread_mutex_unlock(&tbl->lock);
@@ -386,15 +414,20 @@ int rn_vk_sparse_bind_image(rn_vk *vk, rn_vk_image *im, uint32_t mip, uint32_t s
     const uint32_t totalTiles = (uint32_t)totalTiles64;
     VkSparseImageMemoryBind *binds = calloc(totalTiles, sizeof(*binds));
     uint32_t *newPages = map ? calloc(totalTiles, sizeof(uint32_t)) : NULL;
-    if (!binds || (map && !newPages)) { free(binds); free(newPages); return 1; }
+    uint32_t *unmapCoords = !map ? calloc(totalTiles * 3u, sizeof(uint32_t)) : NULL;
+    if (!binds || (map && !newPages) || (!map && !unmapCoords)) {
+        free(binds); free(newPages); free(unmapCoords);
+        return 1;
+    }
     uint32_t nbinds = 0;
     const uint32_t mw = im->w >> mip ? im->w >> mip : 1u;
     const uint32_t mh = im->h >> mip ? im->h >> mip : 1u;
     const uint32_t md = im->d >> mip ? im->d >> mip : 1u;
     const VkImageAspectFlags asp = im->sparseAspect ? im->sparseAspect : im->aspect;
+    int allocFailed = 0;
     pthread_mutex_lock(&tbl->lock);
-    for (uint32_t dz = 0; dz < td_cnt; dz++) {
-        for (uint32_t dy = 0; dy < th_cnt; dy++) {
+    for (uint32_t dz = 0; dz < td_cnt && !allocFailed; dz++) {
+        for (uint32_t dy = 0; dy < th_cnt && !allocFailed; dy++) {
             for (uint32_t dx = 0; dx < tw_cnt; dx++) {
                 const uint32_t cx = tx + dx, cy = ty + dy, cz = tz + dz;
                 const uint32_t ox = cx * im->sparseTileW, oy = cy * im->sparseTileH, oz = cz * im->sparseTileD;
@@ -413,7 +446,10 @@ int rn_vk_sparse_bind_image(rn_vk *vk, rn_vk_image *im, uint32_t mip, uint32_t s
                 if (map) {
                     if (found >= 0) continue; // already mapped
                     uint32_t pageIdx = 0;
-                    if (!rn_sparse_alloc_pages(heap, 1, &pageIdx)) continue;
+                    if (!rn_sparse_alloc_pages(heap, 1, &pageIdx)) {
+                        allocFailed = 1;
+                        break;
+                    }
                     newPages[nbinds] = pageIdx;
                     binds[nbinds++] = (VkSparseImageMemoryBind){
                         .subresource = {.aspectMask = asp, .mipLevel = mip, .arrayLayer = slice},
@@ -425,8 +461,9 @@ int rn_vk_sparse_bind_image(rn_vk *vk, rn_vk_image *im, uint32_t mip, uint32_t s
                     };
                 } else {
                     if (found < 0) continue;
-                    rn_sparse_free_pages(heap, tbl->entries[found].pageIdx, tbl->entries[found].pageCount);
-                    tbl->entries[found] = tbl->entries[--tbl->count];
+                    unmapCoords[nbinds * 3u + 0u] = cx;
+                    unmapCoords[nbinds * 3u + 1u] = cy;
+                    unmapCoords[nbinds * 3u + 2u] = cz;
                     binds[nbinds++] = (VkSparseImageMemoryBind){
                         .subresource = {.aspectMask = asp, .mipLevel = mip, .arrayLayer = slice},
                         .offset = {(int32_t)ox, (int32_t)oy, (int32_t)oz},
@@ -440,42 +477,54 @@ int rn_vk_sparse_bind_image(rn_vk *vk, rn_vk_image *im, uint32_t mip, uint32_t s
         }
     }
     VkResult r = VK_SUCCESS;
-    if (nbinds > 0) {
+    if (allocFailed) {
+        for (uint32_t i = 0; i < nbinds; i++) rn_sparse_free_pages(heap, newPages[i], 1);
+        r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    } else if (nbinds > 0) {
         VkSparseImageMemoryBindInfo imgInfo = {.image = im->img, .bindCount = nbinds, .pBinds = binds};
         VkBindSparseInfo bsi = {.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .imageBindCount = 1, .pImageBinds = &imgInfo};
-        lock_submit(vk);
-        VkFence fence = fence_acquire(vk);
-        r = fence ? vk->QueueBindSparse(vk->queue, 1, &bsi, fence) : VK_ERROR_OUT_OF_HOST_MEMORY;
-        VkResult w = VK_ERROR_UNKNOWN;
+        r = rn_sparse_submit_and_wait(vk, &bsi);
         if (r == VK_SUCCESS) {
-            w = vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, submit_timeout_ns);
-            if (w != VK_SUCCESS) r = w;
-        }
-        fence_release(vk, fence, r == VK_SUCCESS && w == VK_SUCCESS);
-        unlock_submit(vk);
-        if (r == VK_SUCCESS && map) {
-            if (tbl->count + nbinds > tbl->cap) {
-                uint32_t ncap = tbl->cap ? tbl->cap * 2u : 64u;
-                while (ncap < tbl->count + nbinds) ncap *= 2u;
-                rn_sparse_tile_entry *ne = realloc(tbl->entries, ncap * sizeof(*ne));
-                if (ne) { tbl->entries = ne; tbl->cap = ncap; }
+            if (map) {
+                if (tbl->count + nbinds > tbl->cap) {
+                    uint32_t ncap = tbl->cap ? tbl->cap * 2u : 64u;
+                    while (ncap < tbl->count + nbinds) ncap *= 2u;
+                    rn_sparse_tile_entry *ne = realloc(tbl->entries, ncap * sizeof(*ne));
+                    if (ne) { tbl->entries = ne; tbl->cap = ncap; }
+                }
+                for (uint32_t i = 0; i < nbinds && tbl->count < tbl->cap; i++) {
+                    tbl->entries[tbl->count++] = (rn_sparse_tile_entry){
+                        .mip = mip, .slice = slice,
+                        .tx = (uint32_t)binds[i].offset.x / im->sparseTileW,
+                        .ty = (uint32_t)binds[i].offset.y / im->sparseTileH,
+                        .tz = (uint32_t)binds[i].offset.z / im->sparseTileD,
+                        .pageIdx = newPages[i], .pageCount = 1, .isTail = 0,
+                    };
+                }
+            } else {
+                for (uint32_t k = 0; k < nbinds; k++) {
+                    const uint32_t cx = unmapCoords[k * 3u + 0u];
+                    const uint32_t cy = unmapCoords[k * 3u + 1u];
+                    const uint32_t cz = unmapCoords[k * 3u + 2u];
+                    for (uint32_t i = 0; i < tbl->count; i++) {
+                        const rn_sparse_tile_entry *e = &tbl->entries[i];
+                        if (!e->isTail && e->mip == mip && e->slice == slice &&
+                            e->tx == cx && e->ty == cy && e->tz == cz) {
+                            rn_sparse_free_pages(heap, e->pageIdx, e->pageCount);
+                            tbl->entries[i] = tbl->entries[--tbl->count];
+                            break;
+                        }
+                    }
+                }
             }
-            for (uint32_t i = 0; i < nbinds && tbl->count < tbl->cap; i++) {
-                tbl->entries[tbl->count++] = (rn_sparse_tile_entry){
-                    .mip = mip, .slice = slice,
-                    .tx = (uint32_t)binds[i].offset.x / im->sparseTileW,
-                    .ty = (uint32_t)binds[i].offset.y / im->sparseTileH,
-                    .tz = (uint32_t)binds[i].offset.z / im->sparseTileD,
-                    .pageIdx = newPages[i], .pageCount = 1, .isTail = 0,
-                };
-            }
-        } else if (r != VK_SUCCESS && map) {
+        } else if (map) {
             for (uint32_t i = 0; i < nbinds; i++) rn_sparse_free_pages(heap, newPages[i], 1);
         }
     }
     pthread_mutex_unlock(&tbl->lock);
     free(binds);
     free(newPages);
+    free(unmapCoords);
     return r == VK_SUCCESS ? 0 : 1;
 }
 
@@ -485,6 +534,10 @@ int rn_vk_sparse_move_image(rn_vk *vk, rn_vk_image *src, uint32_t src_mip, uint3
                             uint32_t dx, uint32_t dy, uint32_t dz, uint32_t tw_cnt, uint32_t th_cnt, uint32_t td_cnt) {
     if (!vk || !vk->QueueBindSparse || !src || !dst || !src->isSparse || !dst->isSparse ||
         !src->heap || !dst->heap || !src->sparseTable || !dst->sparseTable) return 1;
+    if (src_mip >= src->levels || src_slice >= src->layers || dst_mip >= dst->levels || dst_slice >= dst->layers)
+        return 1;
+    if (src == dst && src_mip == dst_mip && src_slice == dst_slice && sx == dx && sy == dy && sz == dz)
+        return 0;
     if (src->heap != dst->heap || src_mip >= src->sparseFirstMipInTail || dst_mip >= dst->sparseFirstMipInTail) {
         // Cross-heap or mip-tail fallback: bind destination and unbind source.
         int rc1 = rn_vk_sparse_bind_image(vk, dst, dst_mip, dst_slice, dx, dy, dz, tw_cnt, th_cnt, td_cnt, 1);
@@ -499,10 +552,17 @@ int rn_vk_sparse_move_image(rn_vk *vk, rn_vk_image *src, uint32_t src_mip, uint3
     const uint32_t pageSz = heap->sparsePageSize ? heap->sparsePageSize : 65536u;
     rn_sparse_tile_table *stbl = (rn_sparse_tile_table *)src->sparseTable;
     rn_sparse_tile_table *dtbl = (rn_sparse_tile_table *)dst->sparseTable;
-    VkSparseImageMemoryBind *srcBinds = calloc(totalTiles, sizeof(*srcBinds));
+
+    typedef struct {
+        uint32_t scx, scy, scz;
+        uint32_t dcx, dcy, dcz;
+        uint32_t pageIdx;
+    } rn_sparse_move_item;
+
+    rn_sparse_move_item *moves = calloc(totalTiles, sizeof(*moves));
+    VkSparseImageMemoryBind *srcBinds = calloc(totalTiles * 2u, sizeof(*srcBinds));
     VkSparseImageMemoryBind *dstBinds = calloc(totalTiles, sizeof(*dstBinds));
-    uint32_t *movedPages = calloc(totalTiles, sizeof(uint32_t));
-    if (!srcBinds || !dstBinds || !movedPages) { free(srcBinds); free(dstBinds); free(movedPages); return 1; }
+    if (!moves || !srcBinds || !dstBinds) { free(moves); free(srcBinds); free(dstBinds); return 1; }
 
     // Canonical lock ordering by pointer address to avoid deadlock when src != dst.
     if (stbl == dtbl) {
@@ -525,6 +585,7 @@ int rn_vk_sparse_move_image(rn_vk *vk, rn_vk_image *src, uint32_t src_mip, uint3
     const VkImageAspectFlags dAsp = dst->sparseAspect ? dst->sparseAspect : dst->aspect;
     uint32_t nmoved = 0;
 
+    // Phase 1: Snapshot all mapped source tiles without mutating stbl/dtbl.
     for (uint32_t oz = 0; oz < td_cnt; oz++) {
         for (uint32_t oy = 0; oy < th_cnt; oy++) {
             for (uint32_t ox = 0; ox < tw_cnt; ox++) {
@@ -542,85 +603,119 @@ int rn_vk_sparse_move_image(rn_vk *vk, rn_vk_image *src, uint32_t src_mip, uint3
                 }
                 if (sIdx < 0) continue; // unmapped source tile -> nothing to move
 
-                const uint32_t pageIdx = stbl->entries[sIdx].pageIdx;
-                // Remove old destination mapping if already mapped (free its old page).
-                for (uint32_t i = 0; i < dtbl->count; i++) {
-                    const rn_sparse_tile_entry *e = &dtbl->entries[i];
-                    if (!e->isTail && e->mip == dst_mip && e->slice == dst_slice &&
-                        e->tx == dcx && e->ty == dcy && e->tz == dcz) {
-                        rn_sparse_free_pages(heap, e->pageIdx, e->pageCount);
-                        dtbl->entries[i] = dtbl->entries[--dtbl->count];
-                        break;
-                    }
-                }
-                // Detach from source table without freeing the physical page.
-                stbl->entries[sIdx] = stbl->entries[--stbl->count];
-
-                const uint32_t sew = (sox + src->sparseTileW <= smw) ? src->sparseTileW : (smw - sox);
-                const uint32_t seh = (soy + src->sparseTileH <= smh) ? src->sparseTileH : (smh - soy);
-                const uint32_t sed = (soz + src->sparseTileD <= smd) ? src->sparseTileD : (smd - soz);
-                const uint32_t dew = (dox + dst->sparseTileW <= dmw) ? dst->sparseTileW : (dmw - dox);
-                const uint32_t deh = (doy + dst->sparseTileH <= dmh) ? dst->sparseTileH : (dmh - doy);
-                const uint32_t ded = (doz + dst->sparseTileD <= dmd) ? dst->sparseTileD : (dmd - doz);
-
-                srcBinds[nmoved] = (VkSparseImageMemoryBind){
-                    .subresource = {.aspectMask = sAsp, .mipLevel = src_mip, .arrayLayer = src_slice},
-                    .offset = {(int32_t)sox, (int32_t)soy, (int32_t)soz},
-                    .extent = {sew, seh, sed},
-                    .memory = VK_NULL_HANDLE, .memoryOffset = 0, .flags = 0,
+                moves[nmoved++] = (rn_sparse_move_item){
+                    .scx = scx, .scy = scy, .scz = scz,
+                    .dcx = dcx, .dcy = dcy, .dcz = dcz,
+                    .pageIdx = stbl->entries[sIdx].pageIdx,
                 };
-                dstBinds[nmoved] = (VkSparseImageMemoryBind){
-                    .subresource = {.aspectMask = dAsp, .mipLevel = dst_mip, .arrayLayer = dst_slice},
-                    .offset = {(int32_t)dox, (int32_t)doy, (int32_t)doz},
-                    .extent = {dew, deh, ded},
-                    .memory = heap->memory, .memoryOffset = (VkDeviceSize)pageIdx * pageSz, .flags = 0,
-                };
-                movedPages[nmoved++] = pageIdx;
             }
         }
     }
 
     VkResult r = VK_SUCCESS;
     if (nmoved > 0) {
-        VkSparseImageMemoryBindInfo imgInfos[2] = {
-            {.image = src->img, .bindCount = nmoved, .pBinds = srcBinds},
-            {.image = dst->img, .bindCount = nmoved, .pBinds = dstBinds},
-        };
-        VkBindSparseInfo bsi = {
-            .sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
-            .imageBindCount = 2, .pImageBinds = imgInfos,
-        };
-        lock_submit(vk);
-        VkFence fence = fence_acquire(vk);
-        r = fence ? vk->QueueBindSparse(vk->queue, 1, &bsi, fence) : VK_ERROR_OUT_OF_HOST_MEMORY;
-        VkResult w = VK_ERROR_UNKNOWN;
-        if (r == VK_SUCCESS) {
-            w = vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, submit_timeout_ns);
-            if (w != VK_SUCCESS) r = w;
-        }
-        fence_release(vk, fence, r == VK_SUCCESS && w == VK_SUCCESS);
-        unlock_submit(vk);
-        if (r == VK_SUCCESS) {
-            if (dtbl->count + nmoved > dtbl->cap) {
-                uint32_t ncap = dtbl->cap ? dtbl->cap * 2u : 64u;
-                while (ncap < dtbl->count + nmoved) ncap *= 2u;
-                rn_sparse_tile_entry *ne = realloc(dtbl->entries, ncap * sizeof(*ne));
-                if (ne) { dtbl->entries = ne; dtbl->cap = ncap; }
+        // Pre-grow destination table before submitting so post-submit commit cannot fail.
+        if (dtbl->count + nmoved > dtbl->cap) {
+            uint32_t ncap = dtbl->cap ? dtbl->cap * 2u : 64u;
+            while (ncap < dtbl->count + nmoved) ncap *= 2u;
+            rn_sparse_tile_entry *ne = realloc(dtbl->entries, ncap * sizeof(*ne));
+            if (!ne) {
+                r = VK_ERROR_OUT_OF_HOST_MEMORY;
+                goto unlock;
             }
-            for (uint32_t i = 0; i < nmoved && dtbl->count < dtbl->cap; i++) {
-                dtbl->entries[dtbl->count++] = (rn_sparse_tile_entry){
-                    .mip = dst_mip, .slice = dst_slice,
-                    .tx = (uint32_t)dstBinds[i].offset.x / dst->sparseTileW,
-                    .ty = (uint32_t)dstBinds[i].offset.y / dst->sparseTileH,
-                    .tz = (uint32_t)dstBinds[i].offset.z / dst->sparseTileD,
-                    .pageIdx = movedPages[i], .pageCount = 1, .isTail = 0,
+            dtbl->entries = ne;
+            dtbl->cap = ncap;
+        }
+        const int sameSubres = (src == dst && src_mip == dst_mip && src_slice == dst_slice);
+        uint32_t nSrcBinds = 0, nDstBinds = 0;
+        for (uint32_t k = 0; k < nmoved; k++) {
+            const rn_sparse_move_item *m = &moves[k];
+            // If src and dst overlap in the same subresource, skip unbinding a source tile that is also a destination tile.
+            int overwrittenByDst = 0;
+            if (sameSubres) {
+                for (uint32_t j = 0; j < nmoved; j++) {
+                    if (moves[j].dcx == m->scx && moves[j].dcy == m->scy && moves[j].dcz == m->scz) {
+                        overwrittenByDst = 1;
+                        break;
+                    }
+                }
+            }
+            if (!overwrittenByDst) {
+                const uint32_t sox = m->scx * src->sparseTileW, soy = m->scy * src->sparseTileH, soz = m->scz * src->sparseTileD;
+                const uint32_t sew = (sox + src->sparseTileW <= smw) ? src->sparseTileW : (smw - sox);
+                const uint32_t seh = (soy + src->sparseTileH <= smh) ? src->sparseTileH : (smh - soy);
+                const uint32_t sed = (soz + src->sparseTileD <= smd) ? src->sparseTileD : (smd - soz);
+                srcBinds[nSrcBinds++] = (VkSparseImageMemoryBind){
+                    .subresource = {.aspectMask = sAsp, .mipLevel = src_mip, .arrayLayer = src_slice},
+                    .offset = {(int32_t)sox, (int32_t)soy, (int32_t)soz},
+                    .extent = {sew, seh, sed},
+                    .memory = VK_NULL_HANDLE, .memoryOffset = 0, .flags = 0,
                 };
             }
+            const uint32_t dox = m->dcx * dst->sparseTileW, doy = m->dcy * dst->sparseTileH, doz = m->dcz * dst->sparseTileD;
+            const uint32_t dew = (dox + dst->sparseTileW <= dmw) ? dst->sparseTileW : (dmw - dox);
+            const uint32_t deh = (doy + dst->sparseTileH <= dmh) ? dst->sparseTileH : (dmh - doy);
+            const uint32_t ded = (doz + dst->sparseTileD <= dmd) ? dst->sparseTileD : (dmd - doz);
+            VkSparseImageMemoryBind dBind = {
+                .subresource = {.aspectMask = dAsp, .mipLevel = dst_mip, .arrayLayer = dst_slice},
+                .offset = {(int32_t)dox, (int32_t)doy, (int32_t)doz},
+                .extent = {dew, deh, ded},
+                .memory = heap->memory, .memoryOffset = (VkDeviceSize)m->pageIdx * pageSz, .flags = 0,
+            };
+            if (src == dst) srcBinds[nSrcBinds++] = dBind;
+            else dstBinds[nDstBinds++] = dBind;
+        }
+        VkSparseImageMemoryBindInfo imgInfos[2];
+        uint32_t nInfos = 0;
+        if (src == dst) {
+            imgInfos[nInfos++] = (VkSparseImageMemoryBindInfo){.image = src->img, .bindCount = nSrcBinds, .pBinds = srcBinds};
         } else {
-            for (uint32_t i = 0; i < nmoved; i++) rn_sparse_free_pages(heap, movedPages[i], 1);
+            if (nSrcBinds) imgInfos[nInfos++] = (VkSparseImageMemoryBindInfo){.image = src->img, .bindCount = nSrcBinds, .pBinds = srcBinds};
+            if (nDstBinds) imgInfos[nInfos++] = (VkSparseImageMemoryBindInfo){.image = dst->img, .bindCount = nDstBinds, .pBinds = dstBinds};
+        }
+        VkBindSparseInfo bsi = {
+            .sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+            .imageBindCount = nInfos, .pImageBinds = imgInfos,
+        };
+        // Phase 2: Submit and wait before mutating tracking tables or freeing overwritten pages.
+        r = rn_sparse_submit_and_wait(vk, &bsi);
+        if (r == VK_SUCCESS) {
+            // Phase 3: Detach moved source entries (preserving pages), free non-source overwritten dst entries, insert new dst entries.
+            for (uint32_t k = 0; k < nmoved; k++) {
+                const rn_sparse_move_item *m = &moves[k];
+                for (uint32_t i = 0; i < stbl->count; i++) {
+                    const rn_sparse_tile_entry *e = &stbl->entries[i];
+                    if (!e->isTail && e->mip == src_mip && e->slice == src_slice &&
+                        e->tx == m->scx && e->ty == m->scy && e->tz == m->scz) {
+                        stbl->entries[i] = stbl->entries[--stbl->count];
+                        break;
+                    }
+                }
+            }
+            for (uint32_t k = 0; k < nmoved; k++) {
+                const rn_sparse_move_item *m = &moves[k];
+                for (uint32_t i = 0; i < dtbl->count; i++) {
+                    const rn_sparse_tile_entry *e = &dtbl->entries[i];
+                    if (!e->isTail && e->mip == dst_mip && e->slice == dst_slice &&
+                        e->tx == m->dcx && e->ty == m->dcy && e->tz == m->dcz) {
+                        rn_sparse_free_pages(heap, e->pageIdx, e->pageCount);
+                        dtbl->entries[i] = dtbl->entries[--dtbl->count];
+                        break;
+                    }
+                }
+            }
+            for (uint32_t k = 0; k < nmoved; k++) {
+                const rn_sparse_move_item *m = &moves[k];
+                dtbl->entries[dtbl->count++] = (rn_sparse_tile_entry){
+                    .mip = dst_mip, .slice = dst_slice,
+                    .tx = m->dcx, .ty = m->dcy, .tz = m->dcz,
+                    .pageIdx = m->pageIdx, .pageCount = 1, .isTail = 0,
+                };
+            }
         }
     }
 
+unlock:
     if (stbl == dtbl) {
         pthread_mutex_unlock(&stbl->lock);
     } else if ((uintptr_t)stbl < (uintptr_t)dtbl) {
@@ -630,9 +725,9 @@ int rn_vk_sparse_move_image(rn_vk *vk, rn_vk_image *src, uint32_t src_mip, uint3
         pthread_mutex_unlock(&stbl->lock);
         pthread_mutex_unlock(&dtbl->lock);
     }
+    free(moves);
     free(srcBinds);
     free(dstBinds);
-    free(movedPages);
     return r == VK_SUCCESS ? 0 : 1;
 }
 

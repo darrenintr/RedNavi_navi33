@@ -80,6 +80,9 @@ static id rn_stitch_descriptor_to_apple(id<MTLDevice> dev, id desc, NSError **er
         return nil;
     }
     id cloned = [desc respondsToSelector:@selector(copyWithZone:)] ? [desc copy] : desc;
+    if ([cloned respondsToSelector:@selector(setBinaryArchives:)]) {
+        [cloned setBinaryArchives:nil];
+    }
     if ([cloned respondsToSelector:@selector(functions)] && [cloned respondsToSelector:@selector(setFunctions:)]) {
         NSArray *origFns = [cloned functions];
         BOOL hasRedNavi = NO;

@@ -4913,6 +4913,235 @@ static void test_stage_needs_zero_concurrency(void) {
     pthread_mutex_destroy(&svk.submitLock);
 }
 
+static struct {
+    unsigned barriers;
+    unsigned renderPassBegins;
+    unsigned destroyedFbs;
+    unsigned updateCalls;
+    VkDescriptorType lastWriteType[2];
+} bugfixMock;
+
+static void bugfix_pipeline_barrier(VkCommandBuffer cb, VkPipelineStageFlags s, VkPipelineStageFlags d,
+                                    VkDependencyFlags f, uint32_t nm, const VkMemoryBarrier *mb,
+                                    uint32_t nb, const VkBufferMemoryBarrier *bb,
+                                    uint32_t ni, const VkImageMemoryBarrier *ib) {
+    (void)cb; (void)s; (void)d; (void)f; (void)nm; (void)mb; (void)nb; (void)bb; (void)ni; (void)ib;
+    bugfixMock.barriers++;
+}
+
+static void bugfix_begin_rp(VkCommandBuffer cb, const VkRenderPassBeginInfo *info, VkSubpassContents c) {
+    (void)cb; (void)info; (void)c;
+    bugfixMock.renderPassBegins++;
+}
+
+static void bugfix_destroy_fb(VkDevice dev, VkFramebuffer fb, const VkAllocationCallbacks *a) {
+    (void)dev; (void)fb; (void)a;
+    bugfixMock.destroyedFbs++;
+}
+
+static void bugfix_update_ds(VkDevice dev, uint32_t nw, const VkWriteDescriptorSet *w, uint32_t nc, const VkCopyDescriptorSet *c) {
+    (void)dev; (void)nc; (void)c;
+    bugfixMock.updateCalls++;
+    for (uint32_t i = 0; i < nw && i < 2; i++) bugfixMock.lastWriteType[i] = w[i].descriptorType;
+}
+
+static void test_merged_bugfix_regressions(void) {
+    // 1. fb_cache_insert must defer evicted VkFramebuffer destruction while recording a batch (>8 passes).
+    {
+        memset(&bugfixMock, 0, sizeof(bugfixMock));
+        rn_vk vk;
+        init_opt_mock_vk(&vk);
+        vk.DestroyFramebuffer = bugfix_destroy_fb;
+        lock_record(&vk);
+        VkRenderPass rp = (VkRenderPass)(uintptr_t)0x3001;
+        rn_vk_image img = {.w = 64, .h = 64, .d = 1, .layers = 1, .levels = 1};
+        const rn_vk_image *imgs[1] = {&img};
+        for (unsigned i = 1; i <= 12; i++) {
+            VkImageView iv = (VkImageView)(uintptr_t)(0x4000 + i);
+            VkFramebuffer fb = (VkFramebuffer)(uintptr_t)(0x5000 + i);
+            assert(fb_cache_insert(&vk, fb, rp, 64, 64, 1, 1, &iv, imgs) == 1);
+        }
+        // None of the 4 evicted framebuffers may be destroyed while recordLock is held.
+        assert(bugfixMock.destroyedFbs == 0);
+        unlock_record(&vk);
+        // Once idle and recordLock is released, drain_retired destroys all 4 evicted framebuffers.
+        assert(bugfixMock.destroyedFbs == 4);
+        fb_cache_clear(&vk);
+        assert(bugfixMock.destroyedFbs == 12);
+        pthread_mutex_destroy(&vk.slabLock);
+        pthread_mutex_destroy(&vk.retireLock);
+        pthread_mutex_destroy(&vk.renderPoolLock);
+        pthread_mutex_destroy(&vk.submitLock);
+        pthread_mutex_destroy(&vk.recordLock);
+    }
+
+    // 2. batch_begin_transfer_op must emit a WAR barrier when op2 writes a resource read by op1.
+    {
+        memset(&bugfixMock, 0, sizeof(bugfixMock));
+        rn_vk vk = {.CmdPipelineBarrier = bugfix_pipeline_barrier};
+        rn_vk_render_batch b = {.vk = &vk, .cb = (VkCommandBuffer)(uintptr_t)0x10};
+        int resA = 0, resB = 0, resC = 0;
+        batch_begin_transfer_op(&b, &resA, &resB);
+        assert(bugfixMock.barriers == 1); // initial entry into transfer stream
+        batch_begin_transfer_op(&b, &resC, &resA); // WAR on resA!
+        assert(bugfixMock.barriers == 2); // must emit transfer-to-transfer barrier
+    }
+
+    // 3. rn_vk_render_batch_compute_barrier_gpu must NOT clear dirtyGfx or dirtyTransfer.
+    {
+        memset(&bugfixMock, 0, sizeof(bugfixMock));
+        rn_vk vk = {.CmdPipelineBarrier = bugfix_pipeline_barrier};
+        rn_vk_render_batch b = {.vk = &vk, .cb = (VkCommandBuffer)(uintptr_t)0x10,
+            .count = 1, .dirtyCompute = 1, .dirtyGfx = 1, .dirtyTransfer = 1, .computeNeedsBarrier = 1};
+        rn_vk_render_batch_compute_barrier_gpu(&b);
+        assert(bugfixMock.barriers == 1);
+        assert(b.dirtyCompute == 0 && b.computeNeedsBarrier == 0);
+        assert(b.dirtyGfx == 1 && b.dirtyTransfer == 1);
+    }
+
+    // 4. batch_export_image must use per-binding descriptor types when shader->dynCount == 1 (isDyn={1,0}).
+    {
+        memset(&bugfixMock, 0, sizeof(bugfixMock));
+        memset(&bounceMock, 0, sizeof(bounceMock));
+        memset(&pitchExportMock, 0, sizeof(pitchExportMock));
+        rn_vk svk;
+        init_slab_mock_vk(&svk);
+        svk.CmdPipelineBarrier = bugfix_pipeline_barrier;
+        svk.CmdCopyBuffer = bounce_copy_buf;
+        svk.CmdCopyBufferToImage = bounce_buf_to_img;
+        svk.CmdCopyImageToBuffer = bounce_img_to_buf;
+        svk.UpdateDescriptorSets = bugfix_update_ds;
+        svk.CmdBindPipeline = pitch_bind_pipe;
+        svk.CmdBindDescriptorSets = pitch_bind_ds;
+        svk.CmdPushConstants = pitch_push;
+        svk.CmdDispatch = pitch_dispatch;
+        svk.maxComputeGroupCount[0] = 65535;
+        svk.maxComputeGroupCount[1] = 65535;
+        svk.maxComputeGroupCount[2] = 65535;
+        slabMock.reqSize = RN_VK_BOUNCE_BYTES;
+        slabMock.reqAlign = 4096;
+        rn_vk_compute_variant v = {.pipe = (VkPipeline)(uintptr_t)0x8300};
+        rn_vk_compute p = {.dsl = (VkDescriptorSetLayout)(uintptr_t)0x8100, .pl = (VkPipelineLayout)(uintptr_t)0x8200,
+            .variants = &v, .nvariants = 1, .variantsCap = 1, .dynCount = 1, .isDyn = {1, 0}};
+        svk.exportPitcher = &p;
+        svk.exportPitchPool = (VkDescriptorPool)(uintptr_t)0x9001;
+        svk.exportPitchSets[0] = (VkDescriptorSet)(uintptr_t)0x9100;
+        rn_vk_image sim = {.w = 1170, .h = 2532, .d = 1, .layers = 1, .levels = 1, .texel = 4, .format = RN_VK_BGRA8,
+            .img = (VkImage)(uintptr_t)0x6100, .initialized = 1, .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+            .samples = VK_SAMPLE_COUNT_1_BIT, .viewType = VK_IMAGE_VIEW_TYPE_2D};
+        const size_t pitch = 4736;
+        rn_vk_buffer wbDst = {.buf = (VkBuffer)(uintptr_t)0x5300, .size = pitch * sim.h, .externalHost = 1, .inVram = 0};
+        rn_batch_readback rb = {.image = &sim};
+        rn_vk_render_batch expBatch = {.vk = &svk, .cb = (VkCommandBuffer)(uintptr_t)0x777, .slot = 0,
+            .count = 1, .readback = &rb, .readbackCount = 1};
+        assert(batch_export_image(&expBatch, &sim, &wbDst, pitch, 0, 1) == 1);
+        assert(bugfixMock.updateCalls == 1);
+        assert(bugfixMock.lastWriteType[0] == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC);
+        assert(bugfixMock.lastWriteType[1] == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+        svk.exportPitcher = NULL;
+        svk.exportPitchPool = VK_NULL_HANDLE;
+        pthread_mutex_destroy(&svk.retireLock);
+        pthread_mutex_destroy(&svk.slabLock);
+        pthread_mutex_destroy(&svk.renderPoolLock);
+        pthread_mutex_destroy(&svk.submitLock);
+    }
+
+    // 5. descCache feedback shortcut must NOT drop pass restart when draw 2 matches draw 0 (not draw 1),
+    //    and set0Stages mismatch must prevent cross-pipeline descriptor reuse.
+    {
+        memset(&batchOptMock, 0, sizeof(batchOptMock));
+        memset(&dsDedupMock, 0, sizeof(dsDedupMock));
+        memset(&bugfixMock, 0, sizeof(bugfixMock));
+        rn_vk vk;
+        init_opt_mock_vk(&vk);
+        vk.CmdBeginRenderPass = bugfix_begin_rp;
+        const uint32_t dummySpv[5] = {0x07230203u, 0x00010000u, 0, 1, 0};
+        const rn_vk_binding vbinds[1] = {{.binding = 0, .kind = RN_VK_UNIFORM_BUFFER, .count = 1}};
+        const rn_vk_binding fbinds[1] = {{.binding = 0, .kind = RN_VK_SAMPLED_IMAGE, .count = 1}};
+        rn_vk_render_desc desc = {
+            .vs = dummySpv, .vs_bytes = sizeof(dummySpv), .fs = dummySpv, .fs_bytes = sizeof(dummySpv),
+            .vbinds = vbinds, .nvbind = 1, .fbinds = fbinds, .nfbind = 1,
+            .ntargets = 1, .target_formats = {RN_VK_RGBA8}, .topology = 3, .samples = 1,
+            .blend = {[0] = {.enabled = 0, .src_rgb = 1, .src_a = 1, .write_mask = 15}},
+        };
+        rn_vk_render *rp = rn_vk_render_create(&vk, &desc);
+        rn_vk_render_desc descUnified = desc;
+        descUnified.unified_set0 = 1;
+        rn_vk_render *rpUnified = rn_vk_render_create(&vk, &descUnified);
+        assert(rp && rpUnified && rp->set0Stages != rpUnified->set0Stages);
+
+        rn_vk_image target = {.w = 64, .h = 64, .d = 1, .layers = 1, .levels = 1, .texel = 4, .format = RN_VK_RGBA8,
+            .fmt = VK_FORMAT_R8G8B8A8_UNORM, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .samples = VK_SAMPLE_COUNT_1_BIT,
+            .viewType = VK_IMAGE_VIEW_TYPE_2D, .img = (VkImage)(uintptr_t)0x6001, .view = (VkImageView)(uintptr_t)0x6002,
+            .attachView = (VkImageView)(uintptr_t)0x6002, .singleFramebuffer = (VkFramebuffer)(uintptr_t)0x6003, .initialized = 1};
+        rn_vk_image other = {.w = 64, .h = 64, .d = 1, .layers = 1, .levels = 1, .texel = 4, .format = RN_VK_RGBA8,
+            .fmt = VK_FORMAT_R8G8B8A8_UNORM, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .samples = VK_SAMPLE_COUNT_1_BIT,
+            .viewType = VK_IMAGE_VIEW_TYPE_2D, .img = (VkImage)(uintptr_t)0x6011, .view = (VkImageView)(uintptr_t)0x6012,
+            .initialized = 1};
+        rn_vk_buffer ub = {.buf = (VkBuffer)(uintptr_t)0x7001, .size = 256};
+        rn_vk_arg va[1] = {{.buffer = &ub, .offset = 0, .range = 64}};
+        rn_vk_arg faSelf[1] = {{.image = &target}};
+        rn_vk_arg faOther[1] = {{.image = &other}};
+        rn_vk_target tg = {.image = &target};
+        // Draw 0: samples target (feedback=1); Draw 1: samples other (feedback=0, restarts after draw 0);
+        // Draw 2: matches draw 0 (samples target -> feedback MUST be 1 and MUST restart render pass!).
+        rn_vk_draw draws[3] = {
+            {.pipe = rp, .vargs = va, .fargs = faSelf, .vertex_count = 3, .instance_count = 1},
+            {.pipe = rp, .vargs = va, .fargs = faOther, .vertex_count = 3, .instance_count = 1},
+            {.pipe = rp, .vargs = va, .fargs = faSelf, .vertex_count = 3, .instance_count = 1},
+        };
+        rn_vk_render_batch *batch = rn_vk_render_batch_begin(&vk);
+        assert(batch);
+        assert(rn_vk_render_pass_ex(batch, &tg, 1, NULL, NULL, draws, 3) == 0);
+        // Initial BeginRenderPass + restart before Draw 1 (prevFeedback) + restart before Draw 2 (feedback) = 3.
+        assert(bugfixMock.renderPassBegins == 3);
+
+        // Cross-pipeline set0Stages mismatch: rp vs rpUnified must allocate distinct set 0 descriptors.
+        batchOptMock.allocSetTotal = 0;
+        rn_vk_draw mixed[2] = {
+            {.pipe = rp, .vargs = va, .fargs = faOther, .vertex_count = 3, .instance_count = 1},
+            {.pipe = rpUnified, .vargs = va, .fargs = faOther, .vertex_count = 3, .instance_count = 1},
+        };
+        assert(rn_vk_render_pass_ex(batch, &tg, 1, NULL, NULL, mixed, 2) == 0);
+        // Set 0: 2 distinct layouts (non-unified vs unified), Set 1: 1 shared fragment set = 3 total allocated sets.
+        assert(batchOptMock.allocSetTotal == 3);
+
+        rn_vk_render_batch_abort(batch);
+        rn_vk_render_destroy(&vk, rp);
+        rn_vk_render_destroy(&vk, rpUnified);
+        fb_cache_clear(&vk);
+        pthread_mutex_destroy(&vk.slabLock);
+        pthread_mutex_destroy(&vk.retireLock);
+        pthread_mutex_destroy(&vk.renderPoolLock);
+        pthread_mutex_destroy(&vk.submitLock);
+        pthread_mutex_destroy(&vk.recordLock);
+    }
+
+    // 6. rn_vk_heap_flush_dirty_images must drain ALL >64 dirty images in one call.
+    {
+        memset(&bugfixMock, 0, sizeof(bugfixMock));
+        rn_vk vk = {.CmdPipelineBarrier = bugfix_pipeline_barrier};
+        rn_vk_bindless *bh = rn_vk_bindless_alloc(&vk);
+        assert(bh);
+        bh->ready = 1;
+        rn_vk_image imgs[100];
+        memset(imgs, 0, sizeof(imgs));
+        for (unsigned i = 0; i < 100; i++) {
+            imgs[i].heapSlot = i + 1;
+            imgs[i].img = (VkImage)(uintptr_t)(0x8000 + i);
+            imgs[i].aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+            imgs[i].levels = 1;
+            imgs[i].layers = 1;
+            rn_vk_heap_image_mark_dirty(&vk, &imgs[i]);
+        }
+        assert(bh->dirtyImgCount == 100);
+        rn_vk_heap_flush_dirty_images(&vk, (VkCommandBuffer)(uintptr_t)0x99);
+        assert(bh->dirtyImgCount == 0);
+        assert(bugfixMock.barriers >= 2); // 64 + 36 in two chunks
+        rn_vk_bindless_destroy(&vk);
+    }
+}
+
 int main(void) {
     alarm(15); // a missing wakeup must fail the test in CI
     rn_vk vk = {.QueueSubmit = submit, .WaitForFences = wait_fence,
@@ -4999,6 +5228,7 @@ int main(void) {
     test_render_pass_descriptor_and_bind_dedup();
     test_multi_attachment_fb_cache_and_unzeroed_fast_path();
     test_async_record_sync_concurrency();
+    test_merged_bugfix_regressions();
     if (!rn_profile_start()) test_bounded_indirect_draw();
     pthread_mutex_destroy(&vk.retireLock);
     pthread_mutex_destroy(&vk.renderPoolLock);

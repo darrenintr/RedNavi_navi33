@@ -10,8 +10,14 @@
 #define RN_HEAP_SMP_ID_BASE       0x00020000ull
 #define RN_HEAP_FT_ID_BASE        0x00030000ull
 #define RN_HEAP_MAX_RESIDENT_BUFS 8192u
+#define RN_HEAP_RESIDENT_RING     8u
 #define RN_HEAP_HEADER_RING       512u
 #define RN_HEAP_HEADER_STRIDE     40u  /* 40 * 32 = 1280 bytes (256-byte aligned) */
+
+typedef struct {
+    uint32_t slot;
+    uint64_t afterSerial;
+} rn_heap_free_slot;
 
 typedef struct {
     uint64_t id;
@@ -47,11 +53,11 @@ struct rn_vk_bindless {
     uint32_t nextImageSlot;
     uint32_t nextSamplerSlot;
     uint32_t nextFuncTableSlot;
-    uint32_t *freeImageSlots;
+    rn_heap_free_slot *freeImageSlots;
     uint32_t freeImageCount, freeImageCap;
-    uint32_t *freeSamplerSlots;
+    rn_heap_free_slot *freeSamplerSlots;
     uint32_t freeSamplerCount, freeSamplerCap;
-    uint32_t *freeFuncTableSlots;
+    rn_heap_free_slot *freeFuncTableSlots;
     uint32_t freeFuncTableCount, freeFuncTableCap;
 
     rn_vk_buffer *handleTableBuf;
@@ -69,7 +75,9 @@ struct rn_vk_bindless {
 
     /* Tracked live addressable buffers for the sorted resident set. */
     rn_vk_buffer **resBufs;
+    rn_heap_root_entry *resScratch;
     uint32_t resCount, resCap, resCoalescedCount;
+    uint32_t resSnapIdx, resSnapCursor;
     int resDirty;
     uint32_t headerCursor;
 
@@ -243,18 +251,54 @@ static void rn_vk_bindless_destroy(rn_vk *vk) {
     free(bh->freeSamplerSlots);
     free(bh->freeFuncTableSlots);
     free(bh->resBufs);
+    free(bh->resScratch);
     free(bh->dirtyImgs);
     pthread_mutex_destroy(&bh->lock);
     free(bh);
 }
 
+static void rn_heap_retire_watermarks(rn_vk *vk, uint64_t *outTarget, uint64_t *outCompleted, int *outIdle) {
+    uint64_t target = 0, completed = 0;
+    int idle = 1;
+    if (vk && vk->retireInit) {
+        pthread_mutex_lock(&vk->retireLock);
+        completed = vk->retireCompleted;
+        const int inFlight = vk->retireSubmitted > vk->retireCompleted;
+        const int anyActive = vk->submitHolders > 0 || vk->recordHolders > 0;
+        idle = !inFlight && !anyActive;
+        target = anyActive ? (vk->retireSubmitted + 1u) : vk->retireSubmitted;
+        pthread_mutex_unlock(&vk->retireLock);
+    }
+    if (outTarget) *outTarget = target;
+    if (outCompleted) *outCompleted = completed;
+    if (outIdle) *outIdle = idle;
+}
+
+static uint32_t rn_heap_pop_free_slot(rn_heap_free_slot *slots, uint32_t *count, uint64_t completed, int idle) {
+    if (!slots || !count || !*count) return 0;
+    for (uint32_t i = 0; i < *count; i++) {
+        if (idle || slots[i].afterSerial <= completed) {
+            const uint32_t slot = slots[i].slot;
+            slots[i] = slots[--(*count)];
+            return slot;
+        }
+    }
+    return 0;
+}
+
 static rn_vk_bindless *rn_vk_bindless_alloc(rn_vk *vk) {
     if (!vk) return NULL;
-    if (vk->bindless) return vk->bindless;
+    rn_vk_bindless *existing = __atomic_load_n(&vk->bindless, __ATOMIC_ACQUIRE);
+    if (existing) return existing;
     rn_vk_bindless *bh = calloc(1, sizeof(*bh));
     if (!bh) return NULL;
     pthread_mutex_init(&bh->lock, NULL);
-    vk->bindless = bh;
+    rn_vk_bindless *expected = NULL;
+    if (!__atomic_compare_exchange_n(&vk->bindless, &expected, bh, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_destroy(&bh->lock);
+        free(bh);
+        return expected;
+    }
     return bh;
 }
 
@@ -356,12 +400,16 @@ static int rn_vk_heap_ensure_locked(rn_vk *vk, rn_vk_bindless *bh) {
     bh->samplerTableBuf = rn_heap_alloc_table_buf(vk, (size_t)smpCap * sizeof(rn_heap_table_entry), 0);
     bh->funcTableDirBuf = rn_heap_alloc_table_buf(vk, (size_t)ftCap * sizeof(rn_heap_table_entry), 0);
     bh->rootTableBuf = rn_heap_alloc_table_buf(
-        vk, (size_t)(RN_HEAP_MAX_RESIDENT_BUFS + RN_HEAP_HEADER_RING * RN_HEAP_HEADER_STRIDE) * sizeof(rn_heap_root_entry), 1);
+        vk,
+        (size_t)(RN_HEAP_RESIDENT_RING * RN_HEAP_MAX_RESIDENT_BUFS + RN_HEAP_HEADER_RING * RN_HEAP_HEADER_STRIDE) *
+            sizeof(rn_heap_root_entry),
+        1);
+    bh->resScratch = calloc(RN_HEAP_MAX_RESIDENT_BUFS, sizeof(rn_heap_root_entry));
     bh->sinkBuf = rn_heap_alloc_table_buf(vk, 4096, 1);
     bh->execStatusBuf = rn_heap_alloc_table_buf(vk, 256, 1);
     bh->neutralBuf = rn_heap_alloc_table_buf(vk, 64, 0);
     if (!bh->handleTableBuf || !bh->samplerTableBuf || !bh->funcTableDirBuf ||
-        !bh->rootTableBuf || !bh->sinkBuf || !bh->execStatusBuf || !bh->neutralBuf)
+        !bh->rootTableBuf || !bh->resScratch || !bh->sinkBuf || !bh->execStatusBuf || !bh->neutralBuf)
         goto fail;
 
     rn_heap_table_entry *ht = (rn_heap_table_entry *)bh->handleTableBuf->map;
@@ -628,36 +676,44 @@ static int rn_vk_heap_prepare_root_table(rn_vk *vk, rn_vk_buffer *const *slotBuf
     pthread_mutex_lock(&bh->lock);
     rn_heap_root_entry *table = (rn_heap_root_entry *)bh->rootTableBuf->map;
     if (bh->resDirty) {
+        rn_heap_root_entry *scratch = bh->resScratch;
         uint32_t n = 0;
         for (uint32_t i = 0; i < bh->resCount && n < RN_HEAP_MAX_RESIDENT_BUFS; i++) {
             rn_vk_buffer *b = bh->resBufs[i];
             if (!b || !b->address || !b->size) continue;
-            table[n++] = (rn_heap_root_entry){b->address, b->address, b->size, 0};
+            scratch[n++] = (rn_heap_root_entry){b->address, b->address, b->size, 0};
         }
-        if (n > 1) qsort(table, n, sizeof(rn_heap_root_entry), rn_heap_root_cmp);
+        if (n > 1) qsort(scratch, n, sizeof(rn_heap_root_entry), rn_heap_root_cmp);
         /* Coalesce overlapping ranges by keeping outermost (m2v invariant). */
         uint32_t outN = 0;
         for (uint32_t i = 0; i < n; i++) {
             if (outN > 0) {
-                rn_heap_root_entry *prev = &table[outN - 1];
+                rn_heap_root_entry *prev = &scratch[outN - 1];
                 const uint64_t prevEnd = prev->guest + prev->size;
-                const uint64_t curEnd = table[i].guest + table[i].size;
-                if (table[i].guest <= prevEnd && curEnd <= prevEnd) continue;
+                const uint64_t curEnd = scratch[i].guest + scratch[i].size;
+                if (scratch[i].guest <= prevEnd && curEnd <= prevEnd) continue;
             }
-            table[outN++] = table[i];
+            scratch[outN++] = scratch[i];
         }
+        /* Publish into a fresh resident snapshot ring slot so in-flight GPU work never sees unsorted data. */
+        const uint32_t snapIdx = (bh->resSnapCursor++) % RN_HEAP_RESIDENT_RING;
+        const uint64_t snapBase = (uint64_t)snapIdx * RN_HEAP_MAX_RESIDENT_BUFS;
+        if (outN) memcpy(&table[snapBase], scratch, (size_t)outN * sizeof(rn_heap_root_entry));
+        bh->resSnapIdx = snapIdx;
         bh->resCoalescedCount = outN;
         bh->resDirty = 0;
     }
     const uint64_t residentN = bh->resCoalescedCount;
+    const uint64_t snapBase = (uint64_t)bh->resSnapIdx * RN_HEAP_MAX_RESIDENT_BUFS;
     const uint32_t ringSlot = (bh->headerCursor++) % RN_HEAP_HEADER_RING;
-    const uint64_t H = (uint64_t)RN_HEAP_MAX_RESIDENT_BUFS + (uint64_t)ringSlot * RN_HEAP_HEADER_STRIDE;
+    const uint64_t H = (uint64_t)(RN_HEAP_RESIDENT_RING * RN_HEAP_MAX_RESIDENT_BUFS) +
+        (uint64_t)ringSlot * RN_HEAP_HEADER_STRIDE;
     rn_heap_root_entry *hdr = &table[H];
     memset(hdr, 0, 34u * sizeof(rn_heap_root_entry));
     hdr[0] = (rn_heap_root_entry){0, 0, 0, 0};
     hdr[1] = (rn_heap_root_entry){
         .host = bh->sinkBuf->address,
-        .guest = (uint64_t)(-(int64_t)H),
+        .guest = (uint64_t)(-(int64_t)(H - snapBase)),
         .size = residentN,
         .bind_offset = 0,
     };
@@ -691,15 +747,18 @@ uint64_t rn_vk_heap_register_image(rn_vk *vk, rn_vk_image *img, uint32_t handle_
         if (root->lazySurface && !root->view) realize_surface(vk, root);
     }
 
+    uint64_t retireCompleted = 0;
+    int retireIdle = 1;
+    rn_heap_retire_watermarks(vk, NULL, &retireCompleted, &retireIdle);
+
     pthread_mutex_lock(&bh->lock);
     if (img->heapSlot) {
         const uint64_t id = RN_HEAP_TEX_ID_BASE + img->heapSlot;
         pthread_mutex_unlock(&bh->lock);
         return id;
     }
-    uint32_t slot = 0;
-    if (bh->freeImageCount) slot = bh->freeImageSlots[--bh->freeImageCount];
-    else if (bh->nextImageSlot < bh->imageCap) slot = bh->nextImageSlot++;
+    uint32_t slot = rn_heap_pop_free_slot(bh->freeImageSlots, &bh->freeImageCount, retireCompleted, retireIdle);
+    if (!slot && bh->nextImageSlot < bh->imageCap) slot = bh->nextImageSlot++;
     if (!slot) {
         pthread_mutex_unlock(&bh->lock);
         return 0;
@@ -822,10 +881,13 @@ void rn_vk_heap_image_mark_dirty(rn_vk *vk, rn_vk_image *img) {
 void rn_vk_heap_unregister_image(rn_vk *vk, rn_vk_image *img) {
     if (!vk || !img || !img->heapSlot || !vk->bindless) return;
     rn_vk_bindless *bh = vk->bindless;
+    uint64_t retireTarget = 0;
+    int retireIdle = 1;
+    rn_heap_retire_watermarks(vk, &retireTarget, NULL, &retireIdle);
     pthread_mutex_lock(&bh->lock);
     const uint32_t slot = img->heapSlot;
     img->heapSlot = 0;
-    if (bh->handleTableBuf && bh->handleTableBuf->map && slot < bh->imageCap) {
+    if (retireIdle && bh->handleTableBuf && bh->handleTableBuf->map && slot < bh->imageCap) {
         rn_heap_table_entry *ht = (rn_heap_table_entry *)bh->handleTableBuf->map;
         ht[slot] = (rn_heap_table_entry){RN_HEAP_TEX_ID_BASE + slot, 0, 0};
     }
@@ -837,10 +899,11 @@ void rn_vk_heap_unregister_image(rn_vk *vk, rn_vk_image *img) {
     }
     if (bh->freeImageCount == bh->freeImageCap) {
         const uint32_t nc = bh->freeImageCap ? bh->freeImageCap * 2u : 64u;
-        uint32_t *grown = realloc(bh->freeImageSlots, (size_t)nc * sizeof(*grown));
+        rn_heap_free_slot *grown = realloc(bh->freeImageSlots, (size_t)nc * sizeof(*grown));
         if (grown) { bh->freeImageSlots = grown; bh->freeImageCap = nc; }
     }
-    if (bh->freeImageCount < bh->freeImageCap) bh->freeImageSlots[bh->freeImageCount++] = slot;
+    if (bh->freeImageCount < bh->freeImageCap)
+        bh->freeImageSlots[bh->freeImageCount++] = (rn_heap_free_slot){slot, retireIdle ? 0ull : retireTarget};
     pthread_mutex_unlock(&bh->lock);
 }
 
@@ -849,15 +912,17 @@ uint64_t rn_vk_heap_register_sampler(rn_vk *vk, rn_vk_sampler *s, uint32_t sampl
     if (s->heapSlot) return RN_HEAP_SMP_ID_BASE + s->heapSlot;
     if (!rn_vk_heap_ensure(vk)) return 0;
     rn_vk_bindless *bh = vk->bindless;
+    uint64_t retireCompleted = 0;
+    int retireIdle = 1;
+    rn_heap_retire_watermarks(vk, NULL, &retireCompleted, &retireIdle);
     pthread_mutex_lock(&bh->lock);
     if (s->heapSlot) {
         const uint64_t id = RN_HEAP_SMP_ID_BASE + s->heapSlot;
         pthread_mutex_unlock(&bh->lock);
         return id;
     }
-    uint32_t slot = 0;
-    if (bh->freeSamplerCount) slot = bh->freeSamplerSlots[--bh->freeSamplerCount];
-    else if (bh->nextSamplerSlot < bh->samplerCap) slot = bh->nextSamplerSlot++;
+    uint32_t slot = rn_heap_pop_free_slot(bh->freeSamplerSlots, &bh->freeSamplerCount, retireCompleted, retireIdle);
+    if (!slot && bh->nextSamplerSlot < bh->samplerCap) slot = bh->nextSamplerSlot++;
     if (!slot) {
         pthread_mutex_unlock(&bh->lock);
         return 0;
@@ -903,29 +968,35 @@ uint64_t rn_vk_heap_register_sampler(rn_vk *vk, rn_vk_sampler *s, uint32_t sampl
 void rn_vk_heap_unregister_sampler(rn_vk *vk, rn_vk_sampler *s) {
     if (!vk || !s || !s->heapSlot || !vk->bindless) return;
     rn_vk_bindless *bh = vk->bindless;
+    uint64_t retireTarget = 0;
+    int retireIdle = 1;
+    rn_heap_retire_watermarks(vk, &retireTarget, NULL, &retireIdle);
     pthread_mutex_lock(&bh->lock);
     const uint32_t slot = s->heapSlot;
     s->heapSlot = 0;
-    if (bh->samplerTableBuf && bh->samplerTableBuf->map && slot < bh->samplerCap) {
+    if (retireIdle && bh->samplerTableBuf && bh->samplerTableBuf->map && slot < bh->samplerCap) {
         rn_heap_table_entry *st = (rn_heap_table_entry *)bh->samplerTableBuf->map;
         st[slot] = (rn_heap_table_entry){RN_HEAP_SMP_ID_BASE + slot, 0, 0};
     }
     if (bh->freeSamplerCount == bh->freeSamplerCap) {
         const uint32_t nc = bh->freeSamplerCap ? bh->freeSamplerCap * 2u : 64u;
-        uint32_t *grown = realloc(bh->freeSamplerSlots, (size_t)nc * sizeof(*grown));
+        rn_heap_free_slot *grown = realloc(bh->freeSamplerSlots, (size_t)nc * sizeof(*grown));
         if (grown) { bh->freeSamplerSlots = grown; bh->freeSamplerCap = nc; }
     }
-    if (bh->freeSamplerCount < bh->freeSamplerCap) bh->freeSamplerSlots[bh->freeSamplerCount++] = slot;
+    if (bh->freeSamplerCount < bh->freeSamplerCap)
+        bh->freeSamplerSlots[bh->freeSamplerCount++] = (rn_heap_free_slot){slot, retireIdle ? 0ull : retireTarget};
     pthread_mutex_unlock(&bh->lock);
 }
 
 uint64_t rn_vk_heap_register_func_table(rn_vk *vk, rn_vk_buffer *buf) {
     if (!vk || !buf || !rn_vk_heap_ensure(vk)) return 0;
     rn_vk_bindless *bh = vk->bindless;
+    uint64_t retireCompleted = 0;
+    int retireIdle = 1;
+    rn_heap_retire_watermarks(vk, NULL, &retireCompleted, &retireIdle);
     pthread_mutex_lock(&bh->lock);
-    uint32_t slot = 0;
-    if (bh->freeFuncTableCount) slot = bh->freeFuncTableSlots[--bh->freeFuncTableCount];
-    else if (bh->nextFuncTableSlot < bh->funcTableCap) slot = bh->nextFuncTableSlot++;
+    uint32_t slot = rn_heap_pop_free_slot(bh->freeFuncTableSlots, &bh->freeFuncTableCount, retireCompleted, retireIdle);
+    if (!slot && bh->nextFuncTableSlot < bh->funcTableCap) slot = bh->nextFuncTableSlot++;
     if (!slot) {
         pthread_mutex_unlock(&bh->lock);
         return 0;
@@ -951,29 +1022,31 @@ void rn_vk_heap_unregister_func_table(rn_vk *vk, uint64_t resource_id) {
     if (!vk || !vk->bindless || resource_id <= RN_HEAP_FT_ID_BASE) return;
     rn_vk_bindless *bh = vk->bindless;
     const uint64_t diff = resource_id - RN_HEAP_FT_ID_BASE;
+    uint64_t retireTarget = 0;
+    int retireIdle = 1;
+    rn_heap_retire_watermarks(vk, &retireTarget, NULL, &retireIdle);
     pthread_mutex_lock(&bh->lock);
     if (diff < bh->funcTableCap) {
         const uint32_t slot = (uint32_t)diff;
-        if (bh->funcTableDirBuf && bh->funcTableDirBuf->map) {
+        if (retireIdle && bh->funcTableDirBuf && bh->funcTableDirBuf->map) {
             rn_heap_table_entry *ft = (rn_heap_table_entry *)bh->funcTableDirBuf->map;
             ft[slot] = (rn_heap_table_entry){RN_HEAP_FT_ID_BASE + slot, 0, 0};
         }
         if (bh->freeFuncTableCount == bh->freeFuncTableCap) {
             const uint32_t nc = bh->freeFuncTableCap ? bh->freeFuncTableCap * 2u : 64u;
-            uint32_t *grown = realloc(bh->freeFuncTableSlots, (size_t)nc * sizeof(*grown));
+            rn_heap_free_slot *grown = realloc(bh->freeFuncTableSlots, (size_t)nc * sizeof(*grown));
             if (grown) { bh->freeFuncTableSlots = grown; bh->freeFuncTableCap = nc; }
         }
-        if (bh->freeFuncTableCount < bh->freeFuncTableCap) bh->freeFuncTableSlots[bh->freeFuncTableCount++] = slot;
+        if (bh->freeFuncTableCount < bh->freeFuncTableCap)
+            bh->freeFuncTableSlots[bh->freeFuncTableCount++] = (rn_heap_free_slot){slot, retireIdle ? 0ull : retireTarget};
     }
     pthread_mutex_unlock(&bh->lock);
 }
 
-/* Flush neutral image layout init and any dirty bindless images onto the active command buffer (caller holds submitLock). */
+/* Flush neutral image layout init and all dirty bindless images onto the active command buffer (caller holds recordLock). */
 static void rn_vk_heap_flush_dirty_images(rn_vk *vk, VkCommandBuffer cb) {
-    rn_vk_bindless *bh = vk ? vk->bindless : NULL;
+    rn_vk_bindless *bh = vk ? __atomic_load_n(&vk->bindless, __ATOMIC_ACQUIRE) : NULL;
     if (!bh || !bh->ready) return;
-    rn_vk_image *batch[64];
-    unsigned n = 0;
     int doNeutral = 0;
     unsigned neutralCount = 0;
     VkImage neutralHandles[16];
@@ -983,9 +1056,6 @@ static void rn_vk_heap_flush_dirty_images(rn_vk *vk, VkCommandBuffer cb) {
         doNeutral = 1;
         neutralCount = bh->neutralImgCount < 16u ? bh->neutralImgCount : 16u;
         for (unsigned i = 0; i < neutralCount; i++) neutralHandles[i] = bh->neutralImgs[i].img;
-    }
-    while (bh->dirtyImgCount > 0 && n < 64u) {
-        batch[n++] = bh->dirtyImgs[--bh->dirtyImgCount];
     }
     pthread_mutex_unlock(&bh->lock);
     if (doNeutral && neutralCount) {
@@ -1008,7 +1078,17 @@ static void rn_vk_heap_flush_dirty_images(rn_vk *vk, VkCommandBuffer cb) {
         vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, neutralCount, bars);
     }
-    if (n) images_in(vk, cb, batch, n);
+    for (;;) {
+        rn_vk_image *batch[64];
+        unsigned n = 0;
+        pthread_mutex_lock(&bh->lock);
+        while (bh->dirtyImgCount > 0 && n < 64u) {
+            batch[n++] = bh->dirtyImgs[--bh->dirtyImgCount];
+        }
+        pthread_mutex_unlock(&bh->lock);
+        if (!n) break;
+        images_in(vk, cb, batch, n);
+    }
 }
 
 /* Mark an image as modified on the GPU (e.g. via bindless storage write) so host readbacks sync it. */

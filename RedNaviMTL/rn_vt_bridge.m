@@ -1339,6 +1339,18 @@ static OSStatus hook_VTCompressionSessionEncodeFrame(
              : kVTInvalidSessionErr;
     }
     if (atomic_load(&s->_invalidated) || !imageBuffer) return kVTInvalidSessionErr;
+    const OSType pf = CVPixelBufferGetPixelFormatType(imageBuffer);
+    uint32_t bd = 0;
+    if (pf == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+        pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+        bd = 8u;
+    } else if (pf == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+               pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) {
+        bd = 10u;
+    } else {
+        return kVTPixelTransferNotSupportedErr;
+    }
+    if (CVPixelBufferGetPlaneCount(imageBuffer) != 2) return kVTPixelTransferNotSupportedErr;
     BOOL forceKey = NO;
     if (frameProperties) {
         CFTypeRef fk = CFDictionaryGetValue(frameProperties, kVTEncodeFrameOptionKey_ForceKeyFrame);
@@ -1346,16 +1358,22 @@ static OSStatus hook_VTCompressionSessionEncodeFrame(
     }
     CVPixelBufferLockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
     __block OSStatus st = noErr;
+    __block CMSampleBufferRef outSbuf = NULL;
+    __block VTCompressionOutputCallback outCb = NULL;
+    __block void *outRef = NULL;
     dispatch_sync(s->_encodeQueue, ^{
-        const OSType pf = CVPixelBufferGetPixelFormatType(imageBuffer);
-        const uint32_t bd = (pf == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
-                             pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) ? 10u : 8u;
+        if (atomic_load(&s->_invalidated)) { st = kVTInvalidSessionErr; return; }
+        if (s->_encSession && s->_cfg.bit_depth != bd) {
+            rn_vk_venc_session_destroy(s->_encSession);
+            s->_encSession = NULL;
+            if (s->_fmtDesc) { CFRelease(s->_fmtDesc); s->_fmtDesc = NULL; }
+        }
         if (!s->_encSession) {
             s->_cfg.bit_depth = bd;
             st = rn_vt_enc_ensure_session(s);
             if (st != noErr) return;
         }
-        if (CVPixelBufferGetPlaneCount(imageBuffer) < 2) { st = kVTPixelTransferNotSupportedErr; return; }
+        if (!s->_fmtDesc) { st = kVTVideoEncoderMalfunctionErr; return; }
         rn_vk_venc_frame_in_t fin;
         memset(&fin, 0, sizeof(fin));
         fin.width = (uint32_t)CVPixelBufferGetWidth(imageBuffer);
@@ -1408,12 +1426,16 @@ static OSStatus hook_VTCompressionSessionEncodeFrame(
                 CFDictionarySetValue(d, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
             }
         }
-        if (infoFlagsOut) *infoFlagsOut = 0;
-        if (s->_outputCallback)
-            s->_outputCallback(s->_outputRefCon, sourceFrameRefCon, noErr, 0, sbuf);
-        CFRelease(sbuf);
+        outSbuf = sbuf;
+        outCb = s->_outputCallback;
+        outRef = s->_outputRefCon;
     });
     CVPixelBufferUnlockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
+    if (st == noErr && outSbuf) {
+        if (infoFlagsOut) *infoFlagsOut = 0;
+        if (outCb) outCb(outRef, sourceFrameRefCon, noErr, 0, outSbuf);
+        CFRelease(outSbuf);
+    }
     return st;
 }
 
@@ -1445,19 +1467,25 @@ static OSStatus hook_VTSessionCopyProperty(VTSessionRef session, CFStringRef pro
     RedNaviVTEncodeSession *enc = rn_vt_lookup_enc_session(session);
     if (enc) {
         if (!propertyKey) return paramErr;
+        if (atomic_load(&enc->_invalidated)) return kVTInvalidSessionErr;
         if (CFEqual(propertyKey, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder)) {
             if (propertyValueOut) *(CFTypeRef *)propertyValueOut = CFRetain(kCFBooleanTrue);
             return noErr;
         }
         if (CFEqual(propertyKey, kVTCompressionPropertyKey_AverageBitRate)) {
             if (propertyValueOut) {
-                int64_t bps = (int64_t)enc->_cfg.target_bitrate_bps;
+                __block int64_t bps = 0;
+                dispatch_sync(enc->_encodeQueue, ^{ bps = (int64_t)enc->_cfg.target_bitrate_bps; });
                 *(CFTypeRef *)propertyValueOut = CFNumberCreate(allocator, kCFNumberSInt64Type, &bps);
             }
             return noErr;
         }
         if (CFEqual(propertyKey, kVTCompressionPropertyKey_RealTime)) {
-            if (propertyValueOut) *(CFTypeRef *)propertyValueOut = CFRetain(enc->_realTime ? kCFBooleanTrue : kCFBooleanFalse);
+            if (propertyValueOut) {
+                __block BOOL rt = NO;
+                dispatch_sync(enc->_encodeQueue, ^{ rt = enc->_realTime; });
+                *(CFTypeRef *)propertyValueOut = CFRetain(rt ? kCFBooleanTrue : kCFBooleanFalse);
+            }
             return noErr;
         }
         return kVTPropertyNotSupportedErr;
@@ -1493,36 +1521,45 @@ static OSStatus hook_VTSessionSetProperty(VTSessionRef session, CFStringRef prop
     RedNaviVTEncodeSession *enc = rn_vt_lookup_enc_session(session);
     if (enc) {
         if (!propertyKey) return paramErr;
+        if (atomic_load(&enc->_invalidated)) return kVTInvalidSessionErr;
         if (CFEqual(propertyKey, kVTCompressionPropertyKey_AverageBitRate) && propertyValue &&
             CFGetTypeID(propertyValue) == CFNumberGetTypeID()) {
             int64_t bps = 0;
             if (CFNumberGetValue((CFNumberRef)propertyValue, kCFNumberSInt64Type, &bps) && bps > 0) {
-                enc->_cfg.target_bitrate_bps = (uint64_t)bps;
-                if (enc->_cfg.max_bitrate_bps < enc->_cfg.target_bitrate_bps)
-                    enc->_cfg.max_bitrate_bps = enc->_cfg.target_bitrate_bps;
+                dispatch_sync(enc->_encodeQueue, ^{
+                    enc->_cfg.target_bitrate_bps = (uint64_t)bps;
+                    if (enc->_cfg.max_bitrate_bps < enc->_cfg.target_bitrate_bps)
+                        enc->_cfg.max_bitrate_bps = enc->_cfg.target_bitrate_bps;
+                });
             }
             return noErr;
         }
         if (CFEqual(propertyKey, kVTCompressionPropertyKey_MaxKeyFrameInterval) && propertyValue &&
             CFGetTypeID(propertyValue) == CFNumberGetTypeID()) {
             int32_t gop = 0;
-            if (CFNumberGetValue((CFNumberRef)propertyValue, kCFNumberSInt32Type, &gop) && gop > 0)
-                enc->_cfg.gop_length = (uint32_t)gop;
+            if (CFNumberGetValue((CFNumberRef)propertyValue, kCFNumberSInt32Type, &gop) && gop > 0) {
+                dispatch_sync(enc->_encodeQueue, ^{ enc->_cfg.gop_length = (uint32_t)gop; });
+            }
             return noErr;
         }
         if (CFEqual(propertyKey, kVTCompressionPropertyKey_ExpectedFrameRate) && propertyValue &&
             CFGetTypeID(propertyValue) == CFNumberGetTypeID()) {
             double fps = 0.0;
             if (CFNumberGetValue((CFNumberRef)propertyValue, kCFNumberDoubleType, &fps) && fps >= 1.0) {
-                enc->_cfg.fps_num = (uint32_t)(fps + 0.5);
-                enc->_cfg.fps_den = 1u;
+                dispatch_sync(enc->_encodeQueue, ^{
+                    enc->_cfg.fps_num = (uint32_t)(fps + 0.5);
+                    enc->_cfg.fps_den = 1u;
+                });
             }
             return noErr;
         }
         if (CFEqual(propertyKey, kVTCompressionPropertyKey_RealTime) && propertyValue &&
             CFGetTypeID(propertyValue) == CFBooleanGetTypeID()) {
-            enc->_realTime = CFBooleanGetValue((CFBooleanRef)propertyValue);
-            enc->_cfg.low_latency = enc->_realTime ? true : false;
+            BOOL rt = CFBooleanGetValue((CFBooleanRef)propertyValue);
+            dispatch_sync(enc->_encodeQueue, ^{
+                enc->_realTime = rt;
+                enc->_cfg.low_latency = rt ? true : false;
+            });
             return noErr;
         }
         return noErr;

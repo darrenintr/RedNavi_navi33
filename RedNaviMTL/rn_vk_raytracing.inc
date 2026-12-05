@@ -30,9 +30,28 @@ static VkBuildAccelerationStructureFlagsKHR rn_accel_build_flags(uint32_t mtlUsa
 
 static int rn_accel_fill_geoms(rn_vk *vk, const rn_vk_accel_build_desc *desc, int forBuild,
         VkAccelerationStructureGeometryKHR *geoms, uint32_t *primCounts,
-        VkAccelerationStructureBuildRangeInfoKHR *ranges, rn_vk_buffer **outInstBuf) {
+        VkAccelerationStructureBuildRangeInfoKHR *ranges, rn_vk_buffer **outInstBuf, rn_vk_buffer **outXformBuf) {
     if (outInstBuf) *outInstBuf = NULL;
+    if (outXformBuf) *outXformBuf = NULL;
     if (!desc || !desc->ngeoms || !desc->geoms) return 0;
+    unsigned xformCount = 0;
+    if (forBuild) {
+        for (unsigned i = 0; i < desc->ngeoms; i++) {
+            if (desc->geoms[i].kind == 0 && desc->geoms[i].transform_buf) xformCount++;
+        }
+    }
+    rn_vk_buffer *xformBuf = NULL;
+    uint8_t *xformDst = NULL;
+    unsigned xformIdx = 0;
+    if (xformCount > 0) {
+        // 64 bytes per matrix guarantees 16-byte VkTransformMatrixKHR alignment for every geometry.
+        xformBuf = rn_vk_buffer_create(vk, (size_t)xformCount * 64u);
+        if (!xformBuf || !xformBuf->address || !(xformDst = (uint8_t *)rn_vk_buffer_contents(xformBuf))) {
+            if (xformBuf) rn_vk_buffer_destroy(vk, xformBuf);
+            return 0;
+        }
+        memset(xformDst, 0, (size_t)xformCount * 64u);
+    }
     for (unsigned i = 0; i < desc->ngeoms; i++) {
         const rn_vk_accel_geom *g = &desc->geoms[i];
         memset(&geoms[i], 0, sizeof(geoms[i]));
@@ -46,19 +65,53 @@ static int rn_accel_fill_geoms(rn_vk *vk, const rn_vk_accel_build_desc *desc, in
             VkAccelerationStructureGeometryTrianglesDataKHR *tri = &geoms[i].geometry.triangles;
             tri->sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
             tri->vertexFormat = rn_accel_vertex_format(g->vertex_format);
-            if (tri->vertexFormat == VK_FORMAT_R16G16B16_SFLOAT) tri->vertexFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
             tri->vertexStride = g->vertex_stride ? g->vertex_stride : 12u;
+            if (tri->vertexFormat == VK_FORMAT_R16G16B16_SFLOAT) {
+                VkFormatProperties fp = {0};
+                if (vk->GetPhysicalDeviceFormatProperties)
+                    vk->GetPhysicalDeviceFormatProperties(vk->pd, VK_FORMAT_R16G16B16_SFLOAT, &fp);
+                if (!(fp.bufferFeatures & VK_FORMAT_FEATURE_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR)) {
+                    // Never alias tightly packed 6-byte Half3 to 8-byte Half4 (OOB read on final vertex).
+                    if (tri->vertexStride < 8u) goto fail;
+                    tri->vertexFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+                }
+            }
             tri->maxVertex = g->max_vertex ? g->max_vertex : (g->prim_count * 3u);
             if (tri->maxVertex > 0) tri->maxVertex -= 1u;
             tri->indexType = g->index_type == 1 ? VK_INDEX_TYPE_UINT32 :
                              g->index_type == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_NONE_KHR;
             if (forBuild) {
-                if (!g->vertex_buf || !g->vertex_buf->address) return 0;
+                if (!g->vertex_buf || !g->vertex_buf->address) goto fail;
                 tri->vertexData.deviceAddress = g->vertex_buf->address + g->vertex_offset;
                 if (tri->indexType != VK_INDEX_TYPE_NONE_KHR && g->index_buf && g->index_buf->address)
                     tri->indexData.deviceAddress = g->index_buf->address + g->index_offset;
-                if (g->transform_buf && g->transform_buf->address)
-                    tri->transformData.deviceAddress = g->transform_buf->address + g->transform_offset;
+                if (g->transform_buf) {
+                    if (g->transform_offset > g->transform_buf->size || 48u > g->transform_buf->size - g->transform_offset)
+                        goto fail;
+                    const uint8_t *tsrc = (const uint8_t *)rn_vk_buffer_contents(g->transform_buf);
+                    rn_vk_buffer *tstaging = NULL;
+                    if (!tsrc) {
+                        tstaging = rn_vk_upload_acquire(vk, 48u);
+                        if (!tstaging || !rn_vk_buffer_copy(vk, g->transform_buf, g->transform_offset, tstaging, 0, 48u)) {
+                            if (tstaging) rn_vk_upload_release(vk, tstaging);
+                            goto fail;
+                        }
+                        tsrc = (const uint8_t *)rn_vk_buffer_contents(tstaging);
+                    } else {
+                        tsrc += g->transform_offset;
+                    }
+                    // Metal MTLPackedFloat4x3 (4 cols x 3 rows, 4-byte aligned) -> Vulkan VkTransformMatrixKHR (3 rows x 4 cols, 16-byte aligned).
+                    float m[12];
+                    memcpy(m, tsrc, 48u);
+                    if (tstaging) rn_vk_upload_release(vk, tstaging);
+                    VkTransformMatrixKHR *tm = (VkTransformMatrixKHR *)(xformDst + (size_t)xformIdx * 64u);
+                    for (int row = 0; row < 3; row++) {
+                        for (int col = 0; col < 4; col++)
+                            tm->matrix[row][col] = m[col * 3 + row];
+                    }
+                    tri->transformData.deviceAddress = xformBuf->address + (uint64_t)xformIdx * 64u;
+                    xformIdx++;
+                }
             }
             primCounts[i] = g->prim_count;
             ranges[i].primitiveCount = g->prim_count;
@@ -69,7 +122,7 @@ static int rn_accel_fill_geoms(rn_vk *vk, const rn_vk_accel_build_desc *desc, in
             ab->sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR;
             ab->stride = g->vertex_stride ? g->vertex_stride : 24u;
             if (forBuild) {
-                if (!g->vertex_buf || !g->vertex_buf->address) return 0;
+                if (!g->vertex_buf || !g->vertex_buf->address) goto fail;
                 ab->data.deviceAddress = g->vertex_buf->address + g->vertex_offset;
             }
             primCounts[i] = g->prim_count;
@@ -83,24 +136,24 @@ static int rn_accel_fill_geoms(rn_vk *vk, const rn_vk_accel_build_desc *desc, in
             primCounts[i] = g->prim_count;
             ranges[i].primitiveCount = g->prim_count;
             if (forBuild && g->prim_count > 0) {
-                if (!g->instance_buf) return 0;
+                if (!g->instance_buf) goto fail;
                 const uint8_t *src = (const uint8_t *)rn_vk_buffer_contents(g->instance_buf);
                 rn_vk_buffer *stagingSrc = NULL;
                 const size_t stride = g->instance_stride ? g->instance_stride :
                     (g->instance_has_user_id == 2 ? 72u : (g->instance_has_user_id ? 68u : 64u));
                 const size_t readBytes = (size_t)g->prim_count * stride;
                 if (!src) {
-                    if (g->instance_offset >= g->instance_buf->size) return 0;
+                    if (g->instance_offset >= g->instance_buf->size) goto fail;
                     const size_t avail = g->instance_buf->size - (size_t)g->instance_offset;
                     const size_t copyLen = readBytes < avail ? readBytes : avail;
                     stagingSrc = rn_vk_upload_acquire(vk, copyLen);
                     if (!stagingSrc || !rn_vk_buffer_copy(vk, g->instance_buf, g->instance_offset, stagingSrc, 0, copyLen)) {
                         if (stagingSrc) rn_vk_upload_release(vk, stagingSrc);
-                        return 0;
+                        goto fail;
                     }
                     src = (const uint8_t *)rn_vk_buffer_contents(stagingSrc);
                 } else {
-                    if (g->instance_offset >= g->instance_buf->size) return 0;
+                    if (g->instance_offset >= g->instance_buf->size) goto fail;
                     src += g->instance_offset;
                 }
                 const size_t srcAvail = stagingSrc ? stagingSrc->size : (g->instance_buf->size - (size_t)g->instance_offset);
@@ -109,7 +162,7 @@ static int rn_accel_fill_geoms(rn_vk *vk, const rn_vk_accel_build_desc *desc, in
                 if (!vkInst || !vkInst->address) {
                     if (vkInst) rn_vk_buffer_destroy(vk, vkInst);
                     if (stagingSrc) rn_vk_upload_release(vk, stagingSrc);
-                    return 0;
+                    goto fail;
                 }
                 VkAccelerationStructureInstanceKHR *dst = (VkAccelerationStructureInstanceKHR *)rn_vk_buffer_contents(vkInst);
                 memset(dst, 0, needBytes);
@@ -154,7 +207,12 @@ static int rn_accel_fill_geoms(rn_vk *vk, const rn_vk_accel_build_desc *desc, in
             }
         }
     }
+    if (outXformBuf) *outXformBuf = xformBuf;
     return 1;
+fail:
+    if (outInstBuf && *outInstBuf) { rn_vk_buffer_destroy(vk, *outInstBuf); *outInstBuf = NULL; }
+    if (xformBuf) rn_vk_buffer_destroy(vk, xformBuf);
+    return 0;
 }
 
 int rn_vk_accel_get_sizes(rn_vk *vk, const rn_vk_accel_build_desc *desc, rn_vk_accel_sizes *out) {
@@ -165,7 +223,7 @@ int rn_vk_accel_get_sizes(rn_vk *vk, const rn_vk_accel_build_desc *desc, rn_vk_a
     uint32_t *primCounts = calloc(desc->ngeoms, sizeof(*primCounts));
     VkAccelerationStructureBuildRangeInfoKHR *ranges = calloc(desc->ngeoms, sizeof(*ranges));
     if (!geoms || !primCounts || !ranges) { free(geoms); free(primCounts); free(ranges); return 1; }
-    int ok = rn_accel_fill_geoms(vk, desc, 0, geoms, primCounts, ranges, NULL);
+    int ok = rn_accel_fill_geoms(vk, desc, 0, geoms, primCounts, ranges, NULL, NULL);
     if (ok) {
         VkAccelerationStructureBuildGeometryInfoKHR bgi = {
             .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
@@ -289,20 +347,26 @@ int rn_vk_accel_build(rn_vk *vk, rn_vk_accel_struct *dst, rn_vk_accel_struct *sr
     uint32_t *primCounts = calloc(desc->ngeoms, sizeof(*primCounts));
     VkAccelerationStructureBuildRangeInfoKHR *ranges = calloc(desc->ngeoms, sizeof(*ranges));
     rn_vk_buffer *instBuf = NULL;
+    rn_vk_buffer *xformBuf = NULL;
     rn_vk_buffer *ownScratch = NULL;
     int rc = 1;
     if (!geoms || !primCounts || !ranges) goto cleanup;
-    if (!rn_accel_fill_geoms(vk, desc, 1, geoms, primCounts, ranges, &instBuf)) goto cleanup;
+    if (!rn_accel_fill_geoms(vk, desc, 1, geoms, primCounts, ranges, &instBuf, &xformBuf)) goto cleanup;
+    rn_vk_accel_sizes sz = {0};
+    uint64_t needScratch = 256u;
+    if (rn_vk_accel_get_sizes(vk, desc, &sz) == 0) {
+        uint64_t q = src_refit ? sz.refit_scratch_size : sz.build_scratch_size;
+        if (q > needScratch) needScratch = q;
+    }
     uint64_t scratchAddr = 0;
-    if (scratch && scratch->address && scratch_off < scratch->size) {
+    if (scratch && scratch->address && scratch_off <= scratch->size &&
+        needScratch <= scratch->size - scratch_off &&
+        ((scratch->address + scratch_off) & 255ull) == 0) {
         scratchAddr = scratch->address + scratch_off;
     } else {
-        rn_vk_accel_sizes sz = {0};
-        if (rn_vk_accel_get_sizes(vk, desc, &sz) == 0) {
-            uint64_t need = src_refit ? sz.refit_scratch_size : sz.build_scratch_size;
-            ownScratch = rn_vk_buffer_create(vk, (size_t)(need < 256u ? 256u : need));
-            if (ownScratch) scratchAddr = ownScratch->address;
-        }
+        ownScratch = rn_vk_buffer_create(vk, (size_t)(needScratch + 256u));
+        if (ownScratch && ownScratch->address)
+            scratchAddr = (ownScratch->address + 255ull) & ~255ull;
     }
     if (!scratchAddr) goto cleanup;
     VkAccelerationStructureBuildGeometryInfoKHR bgi = {
@@ -336,6 +400,7 @@ int rn_vk_accel_build(rn_vk *vk, rn_vk_accel_struct *dst, rn_vk_accel_struct *sr
     unlock_submit(vk);
 cleanup:
     if (instBuf) rn_vk_buffer_destroy(vk, instBuf);
+    if (xformBuf) rn_vk_buffer_destroy(vk, xformBuf);
     if (ownScratch) rn_vk_buffer_destroy(vk, ownScratch);
     free(geoms); free(primCounts); free(ranges);
     return rc;
@@ -368,7 +433,7 @@ int rn_vk_accel_copy(rn_vk *vk, rn_vk_accel_struct *src, rn_vk_accel_struct *dst
 int rn_vk_accel_write_compacted_size(rn_vk *vk, rn_vk_accel_struct *as, rn_vk_buffer *dst, uint64_t offset, int size32) {
     if (!vk || !vk->accelerationStructure || !as || !dst) return 1;
     const size_t need = size32 ? 4u : 8u;
-    if (offset + need > dst->size) return 1;
+    if (offset > dst->size || need > dst->size - offset) return 1;
     uint64_t compacted = as->size;
     if (vk->CmdWriteAccelerationStructuresPropertiesKHR) {
         VkQueryPool qp = VK_NULL_HANDLE;
@@ -378,13 +443,15 @@ int rn_vk_accel_write_compacted_size(rn_vk *vk, rn_vk_accel_struct *as, rn_vk_bu
             .queryCount = 1,
         };
         if (vk->CreateQueryPool(vk->dev, &qci, NULL, &qp) == VK_SUCCESS) {
+            int finishRc = 0;
             lock_submit(vk);
             VkCommandBuffer cb = VK_NULL_HANDLE;
             if (rn_accel_submit_one(vk, &cb)) {
                 vk->CmdResetQueryPool(cb, qp, 0, 1);
                 vk->CmdWriteAccelerationStructuresPropertiesKHR(cb, 1, &as->handle,
                     VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, qp, 0);
-                if (rn_accel_finish_one(vk, cb) == 0) {
+                finishRc = rn_accel_finish_one(vk, cb);
+                if (finishRc == 0) {
                     uint64_t res = 0;
                     if (vk->GetQueryPoolResults(vk->dev, qp, 0, 1, sizeof(res), &res, sizeof(res),
                             VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS && res > 0)
@@ -392,7 +459,8 @@ int rn_vk_accel_write_compacted_size(rn_vk *vk, rn_vk_accel_struct *as, rn_vk_bu
                 }
             }
             unlock_submit(vk);
-            vk->DestroyQueryPool(vk->dev, qp, NULL);
+            if (!vk->quarantined) vk->DestroyQueryPool(vk->dev, qp, NULL);
+            if (finishRc != 0) return 1;
         }
     }
     uint8_t *ptr = (uint8_t *)rn_vk_buffer_contents(dst);

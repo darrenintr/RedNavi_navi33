@@ -396,7 +396,7 @@ static MTLIOStatus rn_io_failed(NSError * _Nullable * _Nullable error, NSString 
 
 @implementation RedNaviMTLIOBuffer {
     RedNaviMTLIOQueue *_queue;
-    BOOL _retained, _sealed, _cancelled;
+    BOOL _retained, _sealed, _cancelled, _groupEntered;
     MTLIOStatus _status;
     NSError *_error;
     dispatch_group_t _finished;
@@ -411,11 +411,18 @@ static MTLIOStatus rn_io_failed(NSError * _Nullable * _Nullable error, NSString 
         _retained = retained;
         _finished = dispatch_group_create();
         dispatch_group_enter(_finished);
+        _groupEntered = YES;
         _operations = [NSMutableArray new];
         _handlers = [NSMutableArray new];
         _statusWrites = [NSMutableArray new];
     }
     return self;
+}
+- (void)dealloc {
+    if (_finished && _groupEntered) {
+        _groupEntered = NO;
+        dispatch_group_leave(_finished);
+    }
 }
 - (MTLIOStatus)status { @synchronized (self) { return _status; } }
 - (nullable NSError *)error { @synchronized (self) { return _error; } }
@@ -765,7 +772,10 @@ static MTLIOStatus rn_io_failed(NSError * _Nullable * _Nullable error, NSString 
         _handlers = nil;
         _operations = nil;
         _statusWrites = nil;
-        dispatch_group_leave(_finished);
+        if (_groupEntered) {
+            _groupEntered = NO;
+            dispatch_group_leave(_finished);
+        }
         return handlers;
     }
 }

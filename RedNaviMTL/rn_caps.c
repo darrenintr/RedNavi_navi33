@@ -12,7 +12,8 @@
 __attribute__((weak)) uint32_t rn_air_probe_caps(const char *dir) {
     (void)dir;
     return RN_AIR_CAP_TILE_PIPELINES | RN_AIR_CAP_TESS_PIPELINES | RN_AIR_CAP_MESH_PIPELINES |
-           RN_AIR_CAP_FUNCTION_POINTERS | RN_AIR_CAP_DYNAMIC_LIBRARIES;
+           RN_AIR_CAP_FUNCTION_POINTERS | RN_AIR_CAP_DYNAMIC_LIBRARIES |
+           RN_AIR_CAP_RENDER_FUNCTION_POINTERS | RN_AIR_CAP_RENDER_DYNAMIC_LIBRARIES;
 }
 #endif
 
@@ -52,10 +53,17 @@ static void rn_caps_init(void) {
     }
     const rn_vk_probe_info *p = g_caps.probe_valid ? &g_caps.probe : NULL;
     const uint32_t air_caps = p ? rn_air_probe_caps(NULL) : 0u;
-    const int has_tile = (air_caps & RN_AIR_CAP_TILE_PIPELINES) != 0;
+    // Tile shaders stay opt-in (RN_MTL_TILE_SHADERS=1) until full in-pass attachment and
+    // QuartzCore SPI semantics (dispatchThreadsPerTile:inRegion:) are implemented; advertising
+    // them unconditionally breaks QuartzCore blurs, shadows, menu bar, and Dock backdrops.
+    const char *tile_env = getenv("RN_MTL_TILE_SHADERS");
+    const int tile_opt_in = tile_env && strcmp(tile_env, "1") == 0;
+    const int has_tile = p && tile_opt_in && (air_caps & RN_AIR_CAP_TILE_PIPELINES) != 0;
     const int has_tess = (air_caps & RN_AIR_CAP_TESS_PIPELINES) != 0;
     const int has_fn_ptrs = (air_caps & RN_AIR_CAP_FUNCTION_POINTERS) != 0;
     const int has_dyn_libs = (air_caps & RN_AIR_CAP_DYNAMIC_LIBRARIES) != 0;
+    const int has_render_fn_ptrs = (air_caps & RN_AIR_CAP_RENDER_FUNCTION_POINTERS) != 0;
+    const int has_render_dyn_libs = (air_caps & RN_AIR_CAP_RENDER_DYNAMIC_LIBRARIES) != 0;
     g_caps.d24s8_native = p ? p->supports_d24s8 : 0;
 
     // The probe-backed capabilities compute.m answered through the dynCaps
@@ -90,9 +98,11 @@ static void rn_caps_init(void) {
     rn_caps_add("isHeadless", 0, RN_CAPS_STATIC_VERIFIED);
     rn_caps_add("supportsExtendedXR10Formats", 0, RN_CAPS_REFUSAL);
     rn_caps_add("supportsMemorylessRenderTargets", 0, RN_CAPS_REFUSAL);
-    rn_caps_add("supportsRasterOrderGroups", p && (p->supports_pixel_interlock || p->supports_ordered_fetch), RN_CAPS_PROBE);
-    rn_caps_add("areRasterOrderGroupsSupported", p && (p->supports_pixel_interlock || p->supports_ordered_fetch), RN_CAPS_PROBE);
-    rn_caps_add("supportsTileShaders", p && has_tile, RN_CAPS_PROBE);
+    // Raster Order Groups require true ordered attachment fetch (VK_EXT_rasterization_order_attachment_access);
+    // VK_EXT_fragment_shader_interlock alone is not backed by storage-image framebuffer fetch in rn_vk.c.
+    rn_caps_add("supportsRasterOrderGroups", p && p->supports_ordered_fetch, RN_CAPS_PROBE);
+    rn_caps_add("areRasterOrderGroupsSupported", p && p->supports_ordered_fetch, RN_CAPS_PROBE);
+    rn_caps_add("supportsTileShaders", has_tile, RN_CAPS_PROBE_GATED);
     rn_caps_add("supportsUnalignedVertexFetch", 1, RN_CAPS_STATIC_VERIFIED);
     rn_caps_add("supportsYCBCRFormats12", 0, RN_CAPS_REFUSAL);
     rn_caps_add("supportsYCBCRPackedFormats12", 0, RN_CAPS_REFUSAL);
@@ -123,9 +133,9 @@ static void rn_caps_init(void) {
     rn_caps_add("supportsRaytracing", p && p->supports_ray_tracing, RN_CAPS_PROBE);
     rn_caps_add("supportsRaytracingFromRender", p && p->supports_ray_tracing, RN_CAPS_PROBE);
     rn_caps_add("supportsFunctionPointers", p && has_fn_ptrs, RN_CAPS_PROBE);
-    rn_caps_add("supportsFunctionPointersFromRender", p && has_fn_ptrs, RN_CAPS_PROBE);
+    rn_caps_add("supportsFunctionPointersFromRender", p && has_render_fn_ptrs, RN_CAPS_PROBE);
     rn_caps_add("supportsDynamicLibraries", p && has_dyn_libs, RN_CAPS_PROBE);
-    rn_caps_add("supportsRenderDynamicLibraries", p && has_dyn_libs, RN_CAPS_PROBE);
+    rn_caps_add("supportsRenderDynamicLibraries", p && has_render_dyn_libs, RN_CAPS_PROBE);
     rn_caps_add("supportsBinaryArchives", 0, RN_CAPS_REFUSAL);
     rn_caps_add("supportsBinaryLibraries", 0, RN_CAPS_REFUSAL);
     rn_caps_add("supportsPrimitiveMotionBlur", 0, RN_CAPS_REFUSAL);
@@ -151,13 +161,13 @@ static void rn_caps_init(void) {
     rn_caps_add_limit("maxVertexBuffers", 31, RN_CAPS_STATIC);
     rn_caps_add_limit("maxFragmentBuffers", 31, RN_CAPS_STATIC);
     rn_caps_add_limit("maxComputeBuffers", 31, RN_CAPS_STATIC);
-    rn_caps_add_limit("maxTileBuffers", has_tile ? 31 : 0, RN_CAPS_PROBE);
+    rn_caps_add_limit("maxTileBuffers", has_tile ? 31 : 0, RN_CAPS_PROBE_GATED);
     rn_caps_add_limit("maxFragmentTextures", RN_MTL_MAX_TEXTURES, RN_CAPS_STATIC);
     rn_caps_add_limit("maxComputeTextures", RN_MTL_MAX_TEXTURES, RN_CAPS_STATIC);
-    rn_caps_add_limit("maxTileTextures", has_tile ? RN_MTL_MAX_TEXTURES : 0, RN_CAPS_PROBE);
+    rn_caps_add_limit("maxTileTextures", has_tile ? RN_MTL_MAX_TEXTURES : 0, RN_CAPS_PROBE_GATED);
     rn_caps_add_limit("maxFragmentSamplers", 16, RN_CAPS_STATIC);
     rn_caps_add_limit("maxComputeSamplers", 16, RN_CAPS_STATIC);
-    rn_caps_add_limit("maxTileSamplers", has_tile ? 16 : 0, RN_CAPS_PROBE);
+    rn_caps_add_limit("maxTileSamplers", has_tile ? 16 : 0, RN_CAPS_PROBE_GATED);
     rn_caps_add_bounded_limit("maxVertexAttributes", limits->max_vertex_attributes, 31);
     rn_caps_add_limit("maxComputeAttributes", 31, RN_CAPS_STATIC);
     rn_caps_add_limit("maxInterpolants", 32, RN_CAPS_STATIC);
@@ -173,7 +183,7 @@ static void rn_caps_init(void) {
     rn_caps_add_limit("maxVertexInlineDataSize", 4096, RN_CAPS_STATIC);
     rn_caps_add_limit("maxFragmentInlineDataSize", 4096, RN_CAPS_STATIC);
     rn_caps_add_limit("maxComputeInlineDataSize", 4096, RN_CAPS_STATIC);
-    rn_caps_add_limit("maxTileInlineDataSize", has_tile ? 4096 : 0, RN_CAPS_PROBE);
+    rn_caps_add_limit("maxTileInlineDataSize", has_tile ? 4096 : 0, RN_CAPS_PROBE_GATED);
     rn_caps_add_limit("maxCustomSamplePositions", p ? p->max_custom_sample_positions : 0, RN_CAPS_PROBE);
     rn_caps_add_limit("maxTessellationFactor", (p && p->supports_tessellation && has_tess) ? 64 : 0, RN_CAPS_PROBE);
     {

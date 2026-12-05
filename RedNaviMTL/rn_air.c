@@ -1876,6 +1876,8 @@ int rn_air_spirv_binding_name(const uint32_t *spirv, size_t bytes, uint32_t set,
 }
 
 uint32_t rn_air_probe_caps(const char *dir) {
+    char err[128] = "";
+    if (load(dir, err, sizeof(err)) != 0) return 0;
     uint32_t caps = 0;
     pthread_mutex_lock(&g_load_mu);
     if (g_translate) {
@@ -1884,25 +1886,9 @@ uint32_t rn_air_probe_caps(const char *dir) {
         if (g_translate_mesh) caps |= RN_AIR_CAP_MESH_PIPELINES;
         if (g_translate_compute_linked && g_func_table_handles) caps |= RN_AIR_CAP_FUNCTION_POINTERS;
         if (g_dynamic_library_info && g_translate_compute_dynamic) caps |= RN_AIR_CAP_DYNAMIC_LIBRARIES;
-        pthread_mutex_unlock(&g_load_mu);
-        return caps;
+        if (g_translate_render_linked && g_func_table_handles) caps |= RN_AIR_CAP_RENDER_FUNCTION_POINTERS;
+        if (g_dynamic_library_info && g_translate_render_dynamic) caps |= RN_AIR_CAP_RENDER_DYNAMIC_LIBRARIES;
     }
     pthread_mutex_unlock(&g_load_mu);
-    const char *resolved = air_dir(dir);
-    if (!resolved) return 0;
-    char path[1024];
-    if (snprintf(path, sizeof(path), "%s/librn_air2spirv.dylib", resolved) >= (int)sizeof(path)) return 0;
-    struct stat st;
-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
-    void *lib = dlopen(path, RTLD_LAZY | RTLD_LOCAL | RTLD_FIRST);
-    if (!lib) return 0;
-    if (dlsym(lib, "rn_air_translate_tile_pipeline_v1")) caps |= RN_AIR_CAP_TILE_PIPELINES;
-    if (dlsym(lib, "rn_air_translate_tessellation_pipeline_v1")) caps |= RN_AIR_CAP_TESS_PIPELINES;
-    if (dlsym(lib, "rn_air_translate_mesh_pipeline_v1")) caps |= RN_AIR_CAP_MESH_PIPELINES;
-    if (dlsym(lib, "rn_air_translate_compute_linked_v1") && dlsym(lib, "rn_air_function_table_handles_v1"))
-        caps |= RN_AIR_CAP_FUNCTION_POINTERS;
-    if (dlsym(lib, "rn_air_dynamic_library_info_v1") && dlsym(lib, "rn_air_translate_compute_dynamic_v1"))
-        caps |= RN_AIR_CAP_DYNAMIC_LIBRARIES;
-    dlclose(lib);
     return caps;
 }

@@ -468,7 +468,7 @@ static id rn_mesh_pso_from_descriptor(id<MTLDevice> dev, MTLMeshRenderPipelineDe
     d->tessFactorBuf = tessFactorBuf;
     d->tessFactorOff = tessFactorOff;
     d->tessFactorStride = tessFactorStride;
-    d->tessFactorScale = tessFactorScale != 0.0f ? tessFactorScale : 1.0f;
+    d->tessFactorScale = tessFactorScale;
     if ([patchIndexBuffer isKindOfClass:[RedNaviMTLBuffer class]]) {
         d->patchIndexBuf = (RedNaviMTLBuffer *)patchIndexBuffer;
         d->patchIndexOff = (uint64_t)patchIndexBufferOffset;
@@ -489,7 +489,7 @@ indirectBufferOffset:(NSUInteger)indirectBufferOffset {
     d->tessFactorBuf = tessFactorBuf;
     d->tessFactorOff = tessFactorOff;
     d->tessFactorStride = tessFactorStride;
-    d->tessFactorScale = tessFactorScale != 0.0f ? tessFactorScale : 1.0f;
+    d->tessFactorScale = tessFactorScale;
     rn_pass_retain(pass, indirectBuffer);
     if ([patchIndexBuffer isKindOfClass:[RedNaviMTLBuffer class]]) {
         d->patchIndexBuf = (RedNaviMTLBuffer *)patchIndexBuffer;
@@ -514,7 +514,7 @@ indirectBufferOffset:(NSUInteger)indirectBufferOffset {
     d->tessFactorBuf = tessFactorBuf;
     d->tessFactorOff = tessFactorOff;
     d->tessFactorStride = tessFactorStride;
-    d->tessFactorScale = tessFactorScale != 0.0f ? tessFactorScale : 1.0f;
+    d->tessFactorScale = tessFactorScale;
     if ([patchIndexBuffer isKindOfClass:[RedNaviMTLBuffer class]]) {
         d->patchIndexBuf = (RedNaviMTLBuffer *)patchIndexBuffer;
         d->patchIndexOff = (uint64_t)patchIndexBufferOffset;
@@ -541,7 +541,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset indirect
     d->tessFactorBuf = tessFactorBuf;
     d->tessFactorOff = tessFactorOff;
     d->tessFactorStride = tessFactorStride;
-    d->tessFactorScale = tessFactorScale != 0.0f ? tessFactorScale : 1.0f;
+    d->tessFactorScale = tessFactorScale;
     rn_pass_retain(pass, indirectBuffer);
     if ([patchIndexBuffer isKindOfClass:[RedNaviMTLBuffer class]]) {
         d->patchIndexBuf = (RedNaviMTLBuffer *)patchIndexBuffer;

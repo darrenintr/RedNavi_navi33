@@ -83,10 +83,19 @@ int main(void) {
     assert(rn_caps_answer("isHeadless", &prov) == 0 && prov == RN_CAPS_STATIC_VERIFIED);
     assert(rn_caps_answer("supportsInt64", &prov) == 1 && prov == RN_CAPS_STATIC_VERIFIED);
     assert(rn_caps_answer("supportsRaytracing", &prov) == (p && p->supports_ray_tracing ? 1 : 0) && prov == RN_CAPS_PROBE);
-    assert(rn_caps_answer("supportsRasterOrderGroups", &prov) == (p && (p->supports_pixel_interlock || p->supports_ordered_fetch) ? 1 : 0) && prov == RN_CAPS_PROBE);
-    assert(rn_caps_answer("supportsTileShaders", &prov) == (p ? 1 : 0) && prov == RN_CAPS_PROBE);
+    assert(rn_caps_answer("supportsRasterOrderGroups", &prov) == (p && p->supports_ordered_fetch ? 1 : 0) && prov == RN_CAPS_PROBE);
+    assert(rn_caps_answer("areRasterOrderGroupsSupported", &prov) == (p && p->supports_ordered_fetch ? 1 : 0) && prov == RN_CAPS_PROBE);
+    {
+        const int wantTile = (p && getenv("RN_MTL_TILE_SHADERS") && strcmp(getenv("RN_MTL_TILE_SHADERS"), "1") == 0) ? 1 : 0;
+        assert(rn_caps_answer("supportsTileShaders", &prov) == wantTile && prov == RN_CAPS_PROBE_GATED);
+        assert(rn_caps_limit("maxTileBuffers", &prov) == (wantTile ? 31 : 0) && prov == RN_CAPS_PROBE_GATED);
+        assert(rn_caps_limit("maxTileTextures", &prov) == (wantTile ? RN_MTL_MAX_TEXTURES : 0) && prov == RN_CAPS_PROBE_GATED);
+        assert(rn_caps_limit("maxTileSamplers", &prov) == (wantTile ? 16 : 0) && prov == RN_CAPS_PROBE_GATED);
+    }
     assert(rn_caps_answer("supportsFunctionPointers", &prov) == (p ? 1 : 0) && prov == RN_CAPS_PROBE);
+    assert(rn_caps_answer("supportsFunctionPointersFromRender", &prov) == (p ? 1 : 0) && prov == RN_CAPS_PROBE);
     assert(rn_caps_answer("supportsDynamicLibraries", &prov) == (p ? 1 : 0) && prov == RN_CAPS_PROBE);
+    assert(rn_caps_answer("supportsRenderDynamicLibraries", &prov) == (p ? 1 : 0) && prov == RN_CAPS_PROBE);
     assert(rn_caps_answer("supportsShaderBarycentricCoordinates", &prov) == (p && p->supports_barycentric ? 1 : 0) && prov == RN_CAPS_PROBE);
     assert(rn_caps_answer("supportsSharedTextureHandles", &prov) == 1 && prov == RN_CAPS_STATIC_VERIFIED);
     assert(rn_caps_answer("supportsMemorylessRenderTargets", &prov) == 0 && prov == RN_CAPS_REFUSAL);
@@ -109,9 +118,6 @@ int main(void) {
     // Implementation-owned limits retain their existing contract.
     assert(rn_caps_limit("maxBufferLength", &prov) == 2147483648.0);
     assert(rn_caps_limit("maxFragmentTextures", &prov) == RN_MTL_MAX_TEXTURES);
-    assert(rn_caps_limit("maxTileBuffers", &prov) == (p ? 31 : 0) && prov == RN_CAPS_PROBE);
-    assert(rn_caps_limit("maxTileTextures", &prov) == (p ? RN_MTL_MAX_TEXTURES : 0) && prov == RN_CAPS_PROBE);
-    assert(rn_caps_limit("maxTileSamplers", &prov) == (p ? 16 : 0) && prov == RN_CAPS_PROBE);
     assert(rn_caps_limit("maxTessellationFactor", &prov) == ((p && p->supports_tessellation) ? 64 : 0) && prov == RN_CAPS_PROBE);
     assert(rn_caps_limit("maxCustomSamplePositions", &prov) == (p ? p->max_custom_sample_positions : 0) && prov == RN_CAPS_PROBE);
     assert(rn_caps_limit("minConstantBufferAlignmentBytes", &prov) == 32);

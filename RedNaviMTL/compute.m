@@ -468,7 +468,8 @@ static rn_vk *rn_vk_shared(void) {
             uint32_t airFlags = 0;
             if (rn_vk_supports_ordered_fetch(vk)) airFlags |= RN_AIR_VK_ORDERED_COLOR;
             if (rn_vk_supports_descriptor_indexing(vk)) airFlags |= RN_AIR_VK_DESCRIPTOR_INDEXING;
-            if (rn_vk_supports_pixel_interlock(vk)) airFlags |= RN_AIR_VK_PIXEL_INTERLOCK;
+            if (rn_vk_supports_pixel_interlock(vk) && rn_vk_supports_ordered_fetch(vk))
+                airFlags |= RN_AIR_VK_PIXEL_INTERLOCK;
             if (rn_vk_supports_barycentric(vk)) airFlags |= RN_AIR_VK_BARYCENTRIC;
             if (rn_vk_supports_tessellation(vk)) airFlags |= RN_AIR_VK_TESSELLATION;
             if (rn_vk_supports_mesh_shader(vk)) airFlags |= RN_AIR_VK_MESH_SHADER;
@@ -2061,8 +2062,8 @@ static BOOL rn_heap_is_aliased(id<MTLHeap> heap) {
         if (@available(macOS 13.0, *)) {
             if ([desc respondsToSelector:@selector(sparsePageSize)]) {
                 NSInteger sp = desc.sparsePageSize;
-                if (sp == 101) pageSz = 16384u;
-                else if (sp == 103) pageSz = 262144u;
+                // RADV / GFX11 sparse tiles require 64 KiB physical alignment; promote 16 KiB requests.
+                if (sp == 103) pageSz = 262144u;
             }
         }
         if (vk) {
@@ -5671,6 +5672,7 @@ static id<MTLRenderPipelineState> _Nullable rn_mtl4_resolve_render_pipeline(id<M
     if ((self = [super init])) {
         cb = c;
         pass = p;
+        tessFactorScale = 1.0f;
         colorAttachmentMapping = RN_VK_COLOR_MAP_IDENTITY;
         const RNEnvFlags *env = rn_env_flags();
         hasDiagLog = env->logBuffers || env->logRewrite || (rn_diag && getenv("RN_LOG_BUFFERS") != NULL);
@@ -6021,7 +6023,7 @@ static inline RNDraw *rn_capture_draw_state(RedNaviMTLRenderCommandEncoder *__un
     d->cull = self->cullMode; d->clockwise = !self->counterClockwise;
     d->depthClamp = self->depthClamp; d->polygonLine = self->polygonLine; d->provokingLast = self->provokingLast;
     d->indexBuf = nil; d->indexOffset = 0; d->indexLength = 0; d->index32 = NO; d->baseVertex = 0;
-    d->indirect = nil; d->indirectOffset = 0;
+    d->indirect = nil; d->indirectOffset = 0; d->requiresIndirectFirstInstance = NO;
     d->visibilityMode = self->visibilityMode; d->visibilityOffset = self->visibilityOffset;
     d->resolvedPipe = NULL;
     d->isTess = NO;
@@ -9581,6 +9583,9 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
         rn_vk_render *r = d->resolvedPipe;
         if (!r) {
             if (prevPipeDraw && prevPipeR && d->pso == prevPipeDraw->pso && d->prim == prevPipeDraw->prim &&
+                d->isMesh == prevPipeDraw->isMesh &&
+                (!d->pso->isMesh || (memcmp(d->objLocal, prevPipeDraw->objLocal, sizeof(d->objLocal)) == 0 &&
+                                     memcmp(d->meshLocal, prevPipeDraw->meshLocal, sizeof(d->meshLocal)) == 0)) &&
                 d->depthClamp == prevPipeDraw->depthClamp && d->polygonLine == prevPipeDraw->polygonLine &&
                 d->provokingLast == prevPipeDraw->provokingLast && d->vstrideMask == prevPipeDraw->vstrideMask &&
                 d->hasDepthBounds == prevPipeDraw->hasDepthBounds &&
@@ -9709,7 +9714,7 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
         out->is_tess = (p->isTess || d->isTess) ? 1 : 0;
         out->tess_factor_offset = (uint32_t)d->tessFactorOff;
         out->tess_factor_stride = d->tessFactorStride;
-        out->tess_factor_scale = d->tessFactorScale != 0.0f ? d->tessFactorScale : 1.0f;
+        out->tess_factor_scale = d->tessFactorScale;
         out->patch_index_offset = (uint32_t)d->patchIndexOff;
         out->patch_index_bound = d->patchIndexBound;
         out->ctrl_pt_index_offset = (uint32_t)d->ctrlPtIndexOff;
@@ -10030,6 +10035,9 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
     // encoded commands are still hot in L1/L2 cache; once all 8 slots are saturated on the GPU,
     // spill cleanly to executionQueue so encoding and recording overlap in parallel.
     if (executionQueue && inlineQueueLock && inlineQueuePending && st != MTLCommandBufferStatusError &&
+        !(errorOptions_ & MTLCommandBufferErrorOptionEncoderExecutionStatus) &&
+        !atomic_load_explicit(&usesIndirectCommands, memory_order_relaxed) &&
+        !presents.count &&
         atomic_load_explicit(inlineQueuePending, memory_order_acquire) == 0 &&
         os_unfair_lock_trylock(inlineQueueLock)) {
         RNFrameResources *preFrame = nil;
@@ -10536,6 +10544,9 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
                             RNDraw *dw = &rp->draws[k];
                             if (!dw->pso) continue;
                             if (prevDw && dw->pso == prevDw->pso && dw->prim == prevDw->prim &&
+                                dw->isMesh == prevDw->isMesh &&
+                                (!dw->pso->isMesh || (memcmp(dw->objLocal, prevDw->objLocal, sizeof(dw->objLocal)) == 0 &&
+                                                      memcmp(dw->meshLocal, prevDw->meshLocal, sizeof(dw->meshLocal)) == 0)) &&
                                 dw->depthClamp == prevDw->depthClamp && dw->polygonLine == prevDw->polygonLine &&
                                 dw->provokingLast == prevDw->provokingLast &&
                                 (dw->nviewports > 1 || dw->nscissors > 1) == (prevDw->nviewports > 1 || prevDw->nscissors > 1) &&
@@ -13328,7 +13339,7 @@ static id rn_render_pso_from_descriptor(id<MTLDevice> dev, MTLRenderPipelineDesc
     rn_vk *vk = rn_vk_shared();
     // The translator is loaded here, before its state is looked at: registering the device only stores the handles.
     const BOOL orderedState = vk && rn_env_flags()->framebufferFetch &&
-        (rn_vk_supports_ordered_fetch(vk) || rn_vk_supports_pixel_interlock(vk)) &&
+        rn_vk_supports_ordered_fetch(vk) &&
         rn_air_has_ordered_fetch_contract(NULL) && rn_air_ordered_fetch_active();
     const BOOL allowAddBinary = desc.supportAddingVertexBinaryFunctions || desc.supportAddingFragmentBinaryFunctions;
     NSData *cacheKey = nil;
@@ -14306,16 +14317,27 @@ void rn_compute_install(Class k, Class sup) {
             (void)self;
             return rn_sparse_page_bytes_for_enum(pageSize);
         }), "Q24@0:8q16");
-        class_addMethod(k, @selector(sparseTileSizeWithTextureType:pixelFormat:sampleCount:),
-            imp_implementationWithBlock(^MTLSize(id self, MTLTextureType tt, MTLPixelFormat pf, NSUInteger sc) {
-                (void)self;
-                return rn_mtl_sparse_tile_size(tt, pf, sc, 65536u);
-            }), "{?=QQQ}40@0:8Q16Q24Q32");
-        class_addMethod(k, sel_registerName("sparseTileSizeWithTextureType:pixelFormat:sampleCount:sparsePageSize:"),
-            imp_implementationWithBlock(^MTLSize(id self, MTLTextureType tt, MTLPixelFormat pf, NSUInteger sc, NSInteger sp) {
-                (void)self;
-                return rn_mtl_sparse_tile_size(tt, pf, sc, rn_sparse_page_bytes_for_enum(sp));
-            }), "{?=QQQ}48@0:8Q16Q24Q32q40");
+        {
+            SEL ssts = @selector(sparseTileSizeWithTextureType:pixelFormat:sampleCount:);
+            Method msts = class_getInstanceMethod(sup, ssts);
+            typedef MTLSize (*imp_sts3)(id, SEL, MTLTextureType, MTLPixelFormat, NSUInteger);
+            imp_sts3 osts = msts ? (imp_sts3)method_getImplementation(msts) : NULL;
+            class_addMethod(k, ssts,
+                imp_implementationWithBlock(^MTLSize(id self, MTLTextureType tt, MTLPixelFormat pf, NSUInteger sc) {
+                    if (!rn_gate()) return osts ? osts(self, ssts, tt, pf, sc) : MTLSizeMake(0, 0, 0);
+                    return rn_mtl_sparse_tile_size(tt, pf, sc, 65536u);
+                }), msts ? method_getTypeEncoding(msts) : "{?=QQQ}40@0:8Q16Q24Q32");
+
+            SEL sstsp = sel_registerName("sparseTileSizeWithTextureType:pixelFormat:sampleCount:sparsePageSize:");
+            Method mstsp = class_getInstanceMethod(sup, sstsp);
+            typedef MTLSize (*imp_sts4)(id, SEL, MTLTextureType, MTLPixelFormat, NSUInteger, NSInteger);
+            imp_sts4 ostsp = mstsp ? (imp_sts4)method_getImplementation(mstsp) : NULL;
+            class_addMethod(k, sstsp,
+                imp_implementationWithBlock(^MTLSize(id self, MTLTextureType tt, MTLPixelFormat pf, NSUInteger sc, NSInteger sp) {
+                    if (!rn_gate()) return ostsp ? ostsp(self, sstsp, tt, pf, sc, sp) : MTLSizeMake(0, 0, 0);
+                    return rn_mtl_sparse_tile_size(tt, pf, sc, rn_sparse_page_bytes_for_enum(sp));
+                }), mstsp ? method_getTypeEncoding(mstsp) : "{?=QQQ}48@0:8Q16Q24Q32q40");
+        }
         class_addMethod(k, @selector(convertSparsePixelRegions:toTileRegions:withTileSize:alignmentMode:numRegions:),
             imp_implementationWithBlock(^void(id self, const MTLRegion *pr, MTLRegion *tr, MTLSize ts, MTLSparseTextureRegionAlignmentMode mode, NSUInteger n) {
                 (void)self;
@@ -14817,9 +14839,10 @@ void rn_compute_install(Class k, Class sup) {
             Method mf = class_getInstanceMethod(sup, sf);
             imp_bool of = mf ? (imp_bool)method_getImplementation(mf) : NULL;
             class_addMethod(k, sf, imp_implementationWithBlock(^BOOL(id self) {
+                if (!rn_gate()) return of ? of(self, sf) : NO;
+                if (!rn_env_flags()->framebufferFetch) return NO;
                 const rn_vk_probe_info *pi = rn_vk_probe_shared();
-                const BOOL hwFetch = rn_vk_probe_supports_ordered_fetch(pi) || (pi && pi->supports_pixel_interlock);
-                return rn_gate() ? (rn_env_flags()->framebufferFetch && hwFetch && rn_air_has_ordered_fetch_contract(NULL)) : (of ? of(self, sf) : NO);
+                return rn_vk_probe_supports_ordered_fetch(pi) && rn_air_has_ordered_fetch_contract(NULL);
             }), mf ? method_getTypeEncoding(mf) : "B16@0:8");
         }
         // Game-critical Metal 2/3 device tiers, VRAM budget, discrete GPU identity, and vertex amplification.
@@ -15037,7 +15060,7 @@ void rn_compute_install(Class k, Class sup) {
         typedef MTLSizeAndAlign (*imp_hb)(id, SEL, NSUInteger, NSUInteger);
         imp_hb ohb = mhb ? (imp_hb)method_getImplementation(mhb) : NULL;
         class_addMethod(k, shb, imp_implementationWithBlock(^MTLSizeAndAlign(id self, NSUInteger len, NSUInteger opt) {
-            if (!rn_gate() && ohb) return ohb(self, shb, len, opt);
+            if (!rn_gate()) return ohb ? ohb(self, shb, len, opt) : (MTLSizeAndAlign){0, 0};
             rn_vk *vk = rn_vk_shared();
             const rn_vk_size_alignment layout = rn_vk_heap_buffer_requirements_ex(vk, len, rn_vk_supports_buffer_address(vk));
             return (MTLSizeAndAlign){layout.size, layout.alignment};
@@ -15085,9 +15108,18 @@ void rn_compute_install(Class k, Class sup) {
         Method mtgm = class_getInstanceMethod(sup, stgm);
         typedef NSUInteger (*imp_tgm)(id, SEL);
         imp_tgm otgm = mtgm ? (imp_tgm)method_getImplementation(mtgm) : NULL;
-        const NSUInteger tgMem = (NSUInteger)rn_caps_limit("maxComputeThreadgroupMemory", NULL);
+        // Resolve lazily after rn_gate() so bundle load in non-admitted/sandboxed processes never probes RADV.
+        static _Atomic uint8_t tgMemReady;
+        static _Atomic NSUInteger tgMemVal;
         class_addMethod(k, stgm, imp_implementationWithBlock(^NSUInteger(id self) {
-            return rn_gate() ? tgMem : (otgm ? otgm(self, stgm) : 0);
+            if (!rn_gate()) return otgm ? otgm(self, stgm) : 0;
+            if (!atomic_load_explicit(&tgMemReady, memory_order_acquire)) {
+                const NSUInteger v = (NSUInteger)rn_caps_limit("maxComputeThreadgroupMemory", NULL);
+                atomic_store_explicit(&tgMemVal, v, memory_order_relaxed);
+                atomic_store_explicit(&tgMemReady, 1, memory_order_release);
+                return v;
+            }
+            return atomic_load_explicit(&tgMemVal, memory_order_relaxed);
         }), mtgm ? method_getTypeEncoding(mtgm) : "Q16@0:8");
         SEL smtb = sel_registerName("maxTextureBufferWidth");
         Method mmtb = class_getInstanceMethod(sup, smtb);

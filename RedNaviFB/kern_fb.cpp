@@ -1355,6 +1355,7 @@ public:
             noteMode(8, mode, depth, curMode, modeCount, 1, 0, kIOReturnSuccess);
             return kIOReturnSuccess;
         }
+        const uint32_t prevProbeIdx = modes[curMode].probeIndex;
         if (needWireChange) {
             IOLog("RedNaviFB: mode change to %ux%u@%u (depth %d%s)\n",
                   m.w, m.h, m.refresh, static_cast<int>(depth), modeHiDpi[targetIdx] ? ", HiDPI" : "");
@@ -1368,6 +1369,21 @@ public:
             IOReturn dr = probe->callPlatformFunction("rednavi-set-depth", true, reinterpret_cast<void *>(static_cast<uintptr_t>(depth)), nullptr, nullptr, nullptr);
             if (dr != kIOReturnSuccess) {
                 IOLog("RedNaviFB: the probe refused depth %d (0x%x)\n", static_cast<int>(depth), dr);
+                if (needWireChange) {
+                    IOReturn rb = probe->callPlatformFunction("rednavi-set-mode", true, reinterpret_cast<void *>(static_cast<uintptr_t>(prevProbeIdx)), nullptr, nullptr, nullptr);
+                    if (rb != kIOReturnSuccess) {
+                        // Rollback failed: sync cached framebuffer geometry to the live new wire mode.
+                        curMode = targetIdx;
+                        fbWidth = m.w; fbHeight = m.h;
+                        uint64_t v;
+                        if (readNumber(probe, "fb-scanout-phys", &v)) scanoutPhys = v;
+                        fbPitch = readNumber(probe, "fb-pitch", &v) ? static_cast<uint32_t>(v) : pitchBytes(m.w);
+                        fbRefresh = readNumber(probe, "fb-refresh", &v) ? static_cast<uint32_t>(v) : m.refresh;
+                        if (diagMap) { diagMap->release(); diagMap = nullptr; }
+                        IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(scanoutPhys, fbPitch * fbHeight, kIODirectionInOut);
+                        if (md) { diagMap = md->map(kIOMapInhibitCache); md->release(); }
+                    }
+                }
                 return dr;
             }
             curDepth = depth;

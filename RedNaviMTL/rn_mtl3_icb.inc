@@ -330,10 +330,14 @@ tessellationFactorBufferInstanceStride:(NSUInteger)instanceStride {
     os_unfair_lock_lock(&_owner->_lock);
     RNICBCommand *cmd = rn_icb_slot_locked(_owner, _index);
     const BOOL barrier = cmd->state.barrier;
+    const uint32_t tgMask = cmd->state.tgMask;
+    uint32_t tgBytes[RN_MTL_MAX_THREADGROUP];
+    memcpy(tgBytes, cmd->state.tgBytes, sizeof(tgBytes));
     cmd->state = (RNICBCommandState){
-        .type = mtype, .barrier = barrier,
+        .type = mtype, .barrier = barrier, .tgMask = tgMask,
         .grid = threadgroupsPerGrid, .local = threadsPerObjectThreadgroup, .meshLocal = threadsPerMeshThreadgroup,
     };
+    memcpy(cmd->state.tgBytes, tgBytes, sizeof(tgBytes));
     _owner->_activeBits[_index >> 6] |= 1ull << (_index & 63u);
     rn_icb_mirror_gpu_slot_locked(_owner, _index, &cmd->state);
     os_unfair_lock_unlock(&_owner->_lock);
@@ -351,10 +355,14 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     os_unfair_lock_lock(&_owner->_lock);
     RNICBCommand *cmd = rn_icb_slot_locked(_owner, _index);
     const BOOL barrier = cmd->state.barrier;
+    const uint32_t tgMask = cmd->state.tgMask;
+    uint32_t tgBytes[RN_MTL_MAX_THREADGROUP];
+    memcpy(tgBytes, cmd->state.tgBytes, sizeof(tgBytes));
     cmd->state = (RNICBCommandState){
-        .type = mtype, .barrier = barrier,
+        .type = mtype, .barrier = barrier, .tgMask = tgMask,
         .grid = tg, .local = threadsPerObjectThreadgroup, .meshLocal = threadsPerMeshThreadgroup,
     };
+    memcpy(cmd->state.tgBytes, tgBytes, sizeof(tgBytes));
     _owner->_activeBits[_index >> 6] |= 1ull << (_index & 63u);
     rn_icb_mirror_gpu_slot_locked(_owner, _index, &cmd->state);
     os_unfair_lock_unlock(&_owner->_lock);
@@ -758,7 +766,7 @@ static RNICBRangeRead * _Nullable rn_icb_dynamic_range(RedNaviMTLCommandBuffer *
     return read;
 }
 
-static NSString * _Nullable rn_icb_apply_draw(RNDraw *draw, RNICBCommand *command,
+static NSString * _Nullable rn_icb_apply_draw(RNRenderPass *pass, RNDraw *draw, RNICBCommand *command,
                                               MTLIndirectCommandBufferDescriptor *desc, id<MTLDevice> dev) {
     RedNaviMTLRenderPipelineState *pso = desc.inheritPipelineState ? draw->pso : command->pipeline;
     if (!pso || !pso->indirectCommands || pso->dev != dev)
@@ -797,6 +805,15 @@ static NSString * _Nullable rn_icb_apply_draw(RNDraw *draw, RNICBCommand *comman
         draw->meshLocal[0] = (uint32_t)(state->meshLocal.width ? state->meshLocal.width : 1);
         draw->meshLocal[1] = (uint32_t)(state->meshLocal.height ? state->meshLocal.height : 1);
         draw->meshLocal[2] = (uint32_t)(state->meshLocal.depth ? state->meshLocal.depth : 1);
+        if (state->tgMask) {
+            RNMeshStageState *ms = draw->meshState ? [draw->meshState snapshotCopy] : [RNMeshStageState new];
+            for (uint32_t m = state->tgMask; m; m &= m - 1) {
+                const unsigned idx = (unsigned)__builtin_ctz(m);
+                if (idx < RN_MTL_MAX_THREADGROUP) ms->objTgLen[idx] = state->tgBytes[idx];
+            }
+            draw->meshState = ms;
+            rn_pass_retain(pass, ms);
+        }
     }
     if (desc.inheritBuffers) return nil;
 
@@ -830,6 +847,34 @@ static NSString * _Nullable rn_icb_apply_draw(RNDraw *draw, RNICBCommand *comman
                 draw->vstrides[i] = stride;
             }
         }
+    }
+    if (draw->isMesh || command->bufMask[2] || command->bufMask[3]) {
+        RNMeshStageState *ms = draw->meshState ? [draw->meshState snapshotCopy] : [RNMeshStageState new];
+        for (unsigned slot = 0; slot < 2; slot++) {
+            const unsigned stage = 2u + slot;
+            for (uint32_t m = ms->bufMask[slot]; m; m &= m - 1) {
+                const unsigned i = (unsigned)__builtin_ctz(m);
+                ms->bufs[slot][i] = nil;
+                ms->offs[slot][i] = 0;
+            }
+            for (uint32_t m = ms->bytesMask[slot]; m; m &= m - 1) {
+                const unsigned i = (unsigned)__builtin_ctz(m);
+                ms->bytesPtr[slot][i] = NULL;
+                ms->bytesLen[slot][i] = 0;
+            }
+            ms->bufMask[slot] = ms->bytesMask[slot] = 0;
+            for (uint32_t m = command->bufMask[stage]; m; m &= m - 1) {
+                const unsigned i = (unsigned)__builtin_ctz(m);
+                RedNaviMTLBuffer *buf = command->bufs[stage][i];
+                if (!buf || !buf->b || buf->aliasable || buf->userGone)
+                    return @"Indirect mesh draw uses an unavailable buffer";
+                ms->bufMask[slot] |= 1u << i;
+                ms->bufs[slot][i] = buf;
+                ms->offs[slot][i] = command->offs[stage][i];
+            }
+        }
+        draw->meshState = ms;
+        rn_pass_retain(pass, ms);
     }
     return nil;
 }
@@ -872,7 +917,7 @@ static NSString * _Nullable rn_icb_expand_pass(RNRenderPass *pass) {
             dst->resolvedPipe = NULL;
             dst->barrierBefore = first ? tmpl.barrierBefore : NO;
             first = NO;
-            NSString *problem = rn_icb_apply_draw(dst, cmd, desc, dev);
+            NSString *problem = rn_icb_apply_draw(pass, dst, cmd, desc, dev);
             if (problem) {
                 free(expanded);
                 return problem;

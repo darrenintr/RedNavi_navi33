@@ -1177,7 +1177,7 @@ class RedNaviProbe : public IOService {
     // The done-ness of a fence that belongs to another connection (a shared syncobj's work): resolved through clients[] by ownerTag.
     bool foreignReached(uint32_t owner, uint32_t seq);
     // The entries of a range of pages in the tree of a VM slot go away, and if bound, the TLBs forget them. The caller holds boLock.
-    void navi33VmClearEntries(uint32_t slot, uint64_t vaPage, uint32_t pages, bool retireEmptyLeaves = false);
+    bool navi33VmClearEntries(uint32_t slot, uint64_t vaPage, uint32_t pages, bool retireEmptyLeaves = false);
     bool navi33VmInvalidate(uint32_t hwVmid, uint64_t rootOff);   // forgets what the TLBs held when hwVmid > 0; false when the firmware did not take the request
     uint64_t navi33VmRead64(uint64_t off);
     void navi33VmWrite64(uint64_t off, uint64_t val);
@@ -1221,6 +1221,8 @@ class RedNaviProbe : public IOService {
     uint64_t navi33SensorCacheNs {0};
     bool navi33PmRegistered {false};
     bool navi33PmSuspendEnabled {false};
+    bool navi33PmStoppedSdma {false};
+    bool navi33PmStoppedVcn {false};
     rn_navi33::pm_suspend::StateMachine navi33PmState {};
     void initPowerManagement(IOService *provider);
     bool drainAllInFlightFences(uint32_t timeoutMs);
@@ -7823,6 +7825,7 @@ public:
                 rn_uc_reset_result *o = static_cast<rn_uc_reset_result *>(args->structureOutput);
                 memset(o, 0, sizeof(*o));
                 if (gpuOwner->navi33Card) {
+                    if (!admin) { rc = kIOReturnNotPrivileged; break; }
                     if (gpuOwner->navi33HangResetEnabled) {
                         const uint32_t targetRing = args->structureInputSize != 0 ? *static_cast<const uint32_t *>(args->structureInput) : 0u;
                         if (targetRing > 2u || (targetRing == 1u && !gpuOwner->gfxQueueOk) || (targetRing == 2u && !gpuOwner->vcnQueueOk)) break;
@@ -7839,7 +7842,6 @@ public:
                         break;
                     }
                     // Legacy safe path without rednavi_navi33_hang_reset=1: admin drained remap only.
-                    if (!admin) { rc = kIOReturnNotPrivileged; break; }
                     o->lost_from = 1u;
                     RNLockGuard q(gpuOwner->queueLock);
                     o->resets = gpuOwner->navi33QueueResets;
@@ -8190,14 +8192,36 @@ int RedNaviProbe::resetNavi33Ring(uint32_t ring, uint32_t info[4]) {
     }
 
     navi33ResetGeneration++;
-    // Untaint HW VMIDs and reclaim quarantined VM page-table pages once hardware is confirmed alive.
-    if (plan.untaintVmids && boLock) {
+    // Untaint HW VMIDs and reclaim quarantined VM page-table pages ONLY when all other rings are idle
+    // and each tainted user VMID has explicitly acknowledged unbind + GFX/MMHUB TLB invalidation.
+    bool otherRingsIdle = true;
+    for (uint32_t i = 0; i < kMaxClients && otherRingsIdle; i++) {
+        IOAccelRedNaviClient *c = clients[i];
+        if (!c || c->fenceIdx < 0) continue;
+        if (ring != 0u && c->seqSubmitted != 0u && !c->reached(c->seqSubmitted)) otherRingsIdle = false;
+        if (ring != 1u && c->gfxSeqSubmitted != 0u && !c->reached(c->gfxSeqSubmitted)) otherRingsIdle = false;
+        if (ring != 2u && c->vcnSeqSubmitted != 0u && !c->reached(c->vcnSeqSubmitted)) otherRingsIdle = false;
+    }
+    if (plan.untaintVmids && otherRingsIdle && boLock) {
         RNLockGuard bg(boLock);
         (void)rn_navi33_gart_flush(&gpu);
-        navi33VmMux.untaintAllHwVmids();
-        const uint32_t reclaimed = navi33VmPoolPages.reclaimQuarantined();
-        if (reclaimed > 0u) {
-            IOLog("RedNavi: hang recovery reclaimed %u quarantined VM table page(s)\n", reclaimed);
+        const uint32_t tainted = navi33VmMux.taintedMask();
+        for (uint32_t vmid = rn_navi33::vm::kFirstVmid; vmid <= rn_navi33::vm::kLastVmid; vmid++) {
+            if (!(tainted & (1u << vmid))) continue;
+            static struct rn_navi33_vm_invalidate_result inv;
+            const int br = rn_navi33_vm_bind(&gpu, vmid, 0, &inv);
+            u32 mmhub[15] = {0};
+            rn_mmhub_vm_state(&gpu, vmid, mmhub);
+            rn_gfx_invalidate_vmid_ctx(vmid);
+            if (br == 0 && inv.ackOk != 0 && mmhub[10] != 0) {
+                navi33VmMux.untaintHwVmid(vmid);
+            }
+        }
+        if (navi33VmMux.taintedMask() == 0u) {
+            const uint32_t reclaimed = navi33VmPoolPages.reclaimQuarantined();
+            if (reclaimed > 0u) {
+                IOLog("RedNavi: hang recovery reclaimed %u quarantined VM table page(s)\n", reclaimed);
+            }
         }
     }
 
@@ -8286,8 +8310,15 @@ IOReturn RedNaviProbe::setPowerState(unsigned long powerStateOrdinal, IOService 
         }
         if (navi33HpdTimer) navi33HpdTimer->cancelTimeout();
         if (plan.stopQueues) {
+            navi33PmStoppedSdma = sdmaQueueOk;
+            navi33PmStoppedVcn = vcnQueueOk;
             if (sdmaQueueOk) { rn_navi33_sdma_queue_unmap(&gpu, &navi33SdmaQueue); sdmaQueueOk = false; }
-            if (vcnQueueOk) { rn_vcn4_stop(&gpu, &vcnRing); vcnQueueOk = false; }
+            if (vcnQueueOk) {
+                // DPG sleeps VCN once drained; avoid asserting BLK_RST via rn_vcn4_stop()
+                // because PSP VCN0_RAM reload is not available after boot-time bringup.
+                vcnRing.active = 0;
+                vcnQueueOk = false;
+            }
         }
         if (plan.allowGfxOff && navi33NativeReady) {
             applyGfxOffAction(rn_navi33::power::GfxOffAction::SendAllow);
@@ -8304,11 +8335,25 @@ IOReturn RedNaviProbe::setPowerState(unsigned long powerStateOrdinal, IOService 
         if (plan.disallowGfxOff && navi33NativeReady) {
             applyGfxOffAction(rn_navi33::power::GfxOffAction::SendDisallow);
         }
+        if (navi33PmStoppedSdma && navi33NativeReady && sdmaWorkspaceIdx >= 0 && navi33SdmaQueue.workspace_cpu) {
+            const int sdmaRc = rn_navi33_sdma_queue_map(&gpu, &navi33SdmaQueue, &navi33SdmaRes);
+            sdmaQueueOk = (sdmaRc == 0 && navi33SdmaRes.ok != 0);
+            navi33PmStoppedSdma = false;
+        }
+        if (navi33PmStoppedVcn && navi33NativeReady) {
+            const int vcnRc = rn_vcn4_soft_reset(&gpu, &vcnRing);
+            vcnQueueOk = (vcnRc == 0 && vcnRing.active != 0);
+            navi33PmStoppedVcn = false;
+        }
+        if (navi33IrqLock) {
+            syncDcnVblIrqHardware(true);
+        }
         if (navi33HpdEnabled && navi33HpdTimer && !isInactive()) {
             navi33HpdTimer->setTimeoutMS(navi33HpdPollMs);
         }
         navi33PmState.completeResume();
-        IOLog("RedNavi: S3 resume complete (count=%u)\n", navi33PmState.resumeCount);
+        IOLog("RedNavi: S3 resume complete (count=%u, sdma=%u, vcn=%u)\n",
+              navi33PmState.resumeCount, static_cast<unsigned>(sdmaQueueOk), static_cast<unsigned>(vcnQueueOk));
         return kIOPMAckImplied;
     }
     return kIOPMAckImplied;
@@ -8939,6 +8984,7 @@ bool RedNaviProbe::navi33VmMap(uint32_t slot, int boIdx, uint32_t boPage, uint64
     // The tables that this mapping takes are remembered, so that a
     // failure can give them back (checkpoint 0.0.100).
     navi33VmTakenCount = 0;
+    const uint32_t splitsBefore = navi33VmHugeSplits;
     const uint32_t reservePages = reserveBypass ? 0u : rn_navi33::vm::kMapReservePages;
     constexpr uint32_t leafEntries = rn_navi33::vm::kLeafEntries;
     uint32_t done = 0;
@@ -8960,23 +9006,28 @@ bool RedNaviProbe::navi33VmMap(uint32_t slot, int boIdx, uint32_t boPage, uint64
         if (!navi33VmPtb(slot, address, true, &ptb, nullptr, reservePages)) break;
         const uint32_t first = address & (leafEntries - 1);
         const uint32_t count = rn_navi33::vm::leafRun(first, pages - done);
+        uint32_t newlyAdded = 0;
         for (uint32_t j = 0; j < count; j++) {
             const uint32_t index = boPage + done + j;
+            const uint64_t pteOff = ptb + static_cast<uint64_t>(first + j) * 8ull;
+            if (navi33VmRead64(pteOff) == 0ull) newlyAdded++;
             const uint64_t pte = vram ? rn_vram_pte(b.vramOff + static_cast<uint64_t>(index) * 4096ull)
                                       : rn_system_pte(b.bus[index], b.importReadOnly);
-            navi33VmWrite64(ptb + static_cast<uint64_t>(first + j) * 8ull, pte);
+            navi33VmWrite64(pteOff, pte);
         }
-        navi33VmPoolPages.addLeafEntries(static_cast<uint32_t>((ptb - navi33VmPool) / 4096ull), count);
+        if (newlyAdded)
+            navi33VmPoolPages.addLeafEntries(static_cast<uint32_t>((ptb - navi33VmPool) / 4096ull), newlyAdded);
         done += count;
     }
     navi33VmFlushWrites();
     // If this virtual VM is currently bound to a hardware VMID, defer and coalesce
     // VA_MAP TLB invalidations until the next RN_UC_SUBMIT (navi33VmBindForSubmit),
-    // matching Linux amdgpu_vm flush-on-submit. Unmaps and rollbacks stay synchronous
-    // so stale translations can never outlive freed pages.
+    // matching Linux amdgpu_vm flush-on-submit. Splitting a huge PDE always requires
+    // TLB invalidation so stale 2 MiB TLB entries cannot outlive the replaced 4 KiB PTEs.
     const uint32_t hwVmid = navi33VmMux.hwVmid(slot);
     const uint64_t root = navi33VmMux.root(slot);
-    const bool needInv = hwVmid != 0 && !(navi33LazyVmInv && navi33VmTakenCount == 0);
+    const bool didSplit = navi33VmHugeSplits != splitsBefore;
+    const bool needInv = hwVmid != 0 && (didSplit || !(navi33LazyVmInv && navi33VmTakenCount == 0));
     bool invOk = done == pages;
     if (invOk && hwVmid != 0 && (b.imported || needInv)) {
         if (navi33DeferMapInv) {
@@ -9034,8 +9085,14 @@ bool RedNaviProbe::navi33VmMapPrt(uint32_t slot, uint64_t vaPage, uint32_t pages
         if (!navi33VmPtb(slot, address, true, &ptb, nullptr, reservePages)) break;
         const uint32_t first = address & (leafEntries - 1);
         const uint32_t count = rn_navi33::vm::leafRun(first, pages - done);
-        for (uint32_t j = 0; j < count; j++) navi33VmWrite64(ptb + static_cast<uint64_t>(first + j) * 8ull, rn_prt_pte());
-        navi33VmPoolPages.addLeafEntries(static_cast<uint32_t>((ptb - navi33VmPool) / 4096ull), count);
+        uint32_t newlyAdded = 0;
+        for (uint32_t j = 0; j < count; j++) {
+            const uint64_t pteOff = ptb + static_cast<uint64_t>(first + j) * 8ull;
+            if (navi33VmRead64(pteOff) == 0ull) newlyAdded++;
+            navi33VmWrite64(pteOff, rn_prt_pte());
+        }
+        if (newlyAdded)
+            navi33VmPoolPages.addLeafEntries(static_cast<uint32_t>((ptb - navi33VmPool) / 4096ull), newlyAdded);
         done += count;
     }
     navi33VmFlushWrites();
@@ -9064,10 +9121,11 @@ bool RedNaviProbe::navi33VmUnmap(uint32_t slot, uint64_t vaPage, uint32_t pages,
     RNLockGuard g(boLock);
     if (slot < rn_navi33::vm::kFirstSlot || slot > rn_navi33::vm::kMaxVms || !navi33VmMux.slotActive(slot)) return true;
     navi33VmTakenCount = 0;
-    navi33VmClearEntries(slot, vaPage, pages, true);
+    const bool clearedOk = navi33VmClearEntries(slot, vaPage, pages, true);
     const uint32_t hwVmid = navi33VmMux.hwVmid(slot);
     const uint32_t heldBefore = navi33VmUnmapTablesHeld;
-    const bool acked = navi33VmRetireTables(slot, hwVmid, navi33VmUnmapTables, navi33VmUnmapTablesHeld);
+    const bool retiredOk = navi33VmRetireTables(slot, hwVmid, navi33VmUnmapTables, navi33VmUnmapTablesHeld);
+    const bool acked = clearedOk && retiredOk;
     if (acked) __atomic_store_n(&navi33VmDirtyInv[slot], false, __ATOMIC_RELEASE);
     // A stale translation must never outlive any pinned or VRAM backing pages.
     const bool boHeld = !acked && boIdx >= 0 && boIdx < static_cast<int>(kBoCap) && bos && bos[boIdx].size != 0;
@@ -9075,15 +9133,18 @@ bool RedNaviProbe::navi33VmUnmap(uint32_t slot, uint64_t vaPage, uint32_t pages,
     // The pages the connection has mapped go down again: the count is what
     // it has mapped now and not what it has mapped since it started
     // (checkpoint 0.0.101).
-    navi33VmMapped.sub(slot, pages);
+    if (clearedOk) navi33VmMapped.sub(slot, pages);
     if (vmPublishMaps || boHeld || navi33VmUnmapTablesHeld != heldBefore) publishNavi33Vm();
     return acked;
 }
 
 // The entries of a range of pages in the tree of a VM slot go away. The caller
-// holds boLock.
-void RedNaviProbe::navi33VmClearEntries(uint32_t slot, uint64_t vaPage, uint32_t pages, bool retireEmptyLeaves) {
+// holds boLock. Returns false if a partial huge-PDE split could not allocate a
+// leaf PTB (leaving the huge PDE intact so unrelated live pages are not wiped;
+// callers must quarantine the unmapped BO).
+bool RedNaviProbe::navi33VmClearEntries(uint32_t slot, uint64_t vaPage, uint32_t pages, bool retireEmptyLeaves) {
     constexpr uint32_t leafEntries = rn_navi33::vm::kLeafEntries;
+    bool allCleared = true;
     for (uint32_t done = 0; done < pages;) {
         const uint64_t address = vaPage + done;
         const uint32_t first = address & (leafEntries - 1);
@@ -9099,13 +9160,19 @@ void RedNaviProbe::navi33VmClearEntries(uint32_t slot, uint64_t vaPage, uint32_t
                 }
                 uint64_t ptb = 0;
                 if (navi33VmSplitHugePdeLocked(slot, pdb0SlotOff, pde, 0u, &ptb)) {
-                    for (uint32_t j = 0; j < count; j++) navi33VmWrite64(ptb + static_cast<uint64_t>(first + j) * 8ull, 0);
+                    uint32_t cleared = 0;
+                    for (uint32_t j = 0; j < count; j++) {
+                        const uint64_t pteOff = ptb + static_cast<uint64_t>(first + j) * 8ull;
+                        if (navi33VmRead64(pteOff) != 0ull) cleared++;
+                        navi33VmWrite64(pteOff, 0);
+                    }
                     const uint32_t page = static_cast<uint32_t>((ptb - navi33VmPool) / 4096ull);
-                    if (navi33VmPoolPages.removeLeafEntries(page, count) && retireEmptyLeaves)
+                    if (cleared && navi33VmPoolPages.removeLeafEntries(page, cleared) && retireEmptyLeaves)
                         navi33VmTaken[navi33VmTakenCount++] = {pdb0SlotOff, page};
                 } else {
-                    // Pool exhausted during partial split: clear the entire huge PDE safely so no stale mapping remains.
-                    navi33VmWrite64(pdb0SlotOff, 0ull);
+                    // Pool exhausted during partial split: do NOT zero the huge PDE and wipe up to 511
+                    // unrelated live pages; report failure so the caller quarantines the unmapped BO.
+                    allCleared = false;
                 }
                 done += count;
                 continue;
@@ -9113,13 +9180,19 @@ void RedNaviProbe::navi33VmClearEntries(uint32_t slot, uint64_t vaPage, uint32_t
         }
         uint64_t ptb = 0, parent = 0;
         if (navi33VmPtb(slot, address, false, &ptb, &parent)) {
-            for (uint32_t j = 0; j < count; j++) navi33VmWrite64(ptb + static_cast<uint64_t>(first + j) * 8ull, 0);
+            uint32_t cleared = 0;
+            for (uint32_t j = 0; j < count; j++) {
+                const uint64_t pteOff = ptb + static_cast<uint64_t>(first + j) * 8ull;
+                if (navi33VmRead64(pteOff) != 0ull) cleared++;
+                navi33VmWrite64(pteOff, 0);
+            }
             const uint32_t page = static_cast<uint32_t>((ptb - navi33VmPool) / 4096ull);
-            if (navi33VmPoolPages.removeLeafEntries(page, count) && retireEmptyLeaves)
+            if (cleared && navi33VmPoolPages.removeLeafEntries(page, cleared) && retireEmptyLeaves)
                 navi33VmTaken[navi33VmTakenCount++] = {parent, page};
         }
         done += count;
     }
+    return allCleared;
 }
 
 // The TLBs of `hwVmid` forget what they held: the context of the VMID is
@@ -11500,23 +11573,9 @@ bool RedNaviProbe::navi33DpTrainLink(uint8_t targetRate, uint8_t targetLanes) {
         if (len) memcpy(tmp, buf, len);
         return navi33DpAux(aux, 0x80u, addr, tmp, len);
     };
-    auto setPhy = [&](uint8_t rate, uint8_t lanes, const uint8_t swing[4], const uint8_t pre[4]) -> bool {
-        (void)swing; (void)pre;
-        static uint8_t cmd[64];
-        ActiveLink tmpLink = navi33Link;
-        const uint32_t symKhz = static_cast<uint32_t>(rate) * 27000u;
-        buildTransmitterCmd(cmd, tmpLink, kTransmitterDisable, 0u);
-        navi33DmubCmd(cmd);
-        buildTransmitterCmd(cmd, tmpLink, kTransmitterEnable, symKhz);
-        cmd[4 + 3] = lanes; // lane count
-        if (!navi33DmubCmd(cmd)) return false;
-        // Update DP_CONFIG lane count (bits 1:0 = lanes - 1).
-        const uint32_t cfg = R2(kRegDpConfig + lo);
-        if (cfg != 0xffffffffu)
-            W2(kRegDpConfig + lo, (cfg & ~3u) | ((lanes - 1u) & 3u));
-        return true;
-    };
-    auto setPat = [&](uint8_t tps) {
+    uint8_t curPhyRate = 0u, curPhyLanes = 0u;
+    uint8_t activeTps = kTpsDisable;
+    auto applyPatHw = [&](uint8_t tps) {
         const uint32_t linkCtl = R2(kRegDpLinkCntl + lo);
         const uint32_t scram = R2(kRegDpDphyScramCntl + lo);
         if (tps == kTpsDisable) {
@@ -11535,7 +11594,36 @@ bool RedNaviProbe::navi33DpTrainLink(uint8_t targetRate, uint8_t targetLanes) {
         else if ((tps & 0x0fu) == 7u) hwPat = kHwPatTps4;
         W2(kRegDpDphyTrainingPatternSel + lo, hwPat);
     };
-    auto delayUs = [&](uint32_t us) { IODelay(us); };
+    auto setPhy = [&](uint8_t rate, uint8_t lanes, const uint8_t swing[4], const uint8_t pre[4]) -> bool {
+        (void)swing; (void)pre;
+        // Only disable/enable the transmitter when link rate or lane count actually changes;
+        // bouncing the PHY on every swing/pre-emphasis iteration drops TPS1/TPS2 lock.
+        if (rate == curPhyRate && lanes == curPhyLanes) return true;
+        static uint8_t cmd[64];
+        ActiveLink tmpLink = navi33Link;
+        const uint32_t symKhz = static_cast<uint32_t>(rate) * 27000u;
+        buildTransmitterCmd(cmd, tmpLink, kTransmitterDisable, 0u);
+        navi33DmubCmd(cmd);
+        buildTransmitterCmd(cmd, tmpLink, kTransmitterEnable, symKhz);
+        cmd[4 + 3] = lanes; // lane count
+        if (!navi33DmubCmd(cmd)) return false;
+        // Update DP_CONFIG lane count (bits 1:0 = lanes - 1).
+        const uint32_t cfg = R2(kRegDpConfig + lo);
+        if (cfg != 0xffffffffu)
+            W2(kRegDpConfig + lo, (cfg & ~3u) | ((lanes - 1u) & 3u));
+        curPhyRate = rate;
+        curPhyLanes = lanes;
+        if (activeTps != kTpsDisable) applyPatHw(activeTps);
+        return true;
+    };
+    auto setPat = [&](uint8_t tps) {
+        activeTps = tps;
+        applyPatHw(tps);
+    };
+    auto delayUs = [&](uint32_t us) {
+        if (us >= 1000u) IOSleep((us + 999u) / 1000u);
+        else IODelay(us);
+    };
 
     const TrainResult res = trainLink(navi33DpCaps, targetRate, targetLanes,
                                       auxRd, auxWr, setPhy, setPat, delayUs);
@@ -12304,8 +12392,12 @@ IOReturn RedNaviProbe::navi33SetModeLive(uint32_t index) {
     if (navi33AudioEnabled && !rn_navi33::modeset::dpSstRoute(navi33Link) && navi33Link.valid) {
         const uint32_t digOff = navi33Link.dig * rn_navi33::dcn_audio::kDigStride;
         const auto acr = rn_navi33::dcn_audio::computeHdmiAcr(m.pclk_khz, navi33AudioSampleRate);
-        wr((b2 + rn_navi33::dcn_audio::kRegHdmiAcr48_0 + digOff) * 4u, rn_navi33::dcn_audio::packAcrReg0(acr.cts));
-        wr((b2 + rn_navi33::dcn_audio::kRegHdmiAcr48_1 + digOff) * 4u, rn_navi33::dcn_audio::packAcrReg1(acr.n));
+        const uint32_t r0 = (acr.acrSelect == 1u) ? rn_navi33::dcn_audio::kRegHdmiAcr32_0
+                          : (acr.acrSelect == 2u ? rn_navi33::dcn_audio::kRegHdmiAcr44_0
+                                                 : rn_navi33::dcn_audio::kRegHdmiAcr48_0);
+        const uint32_t r1 = r0 + 1u;
+        wr((b2 + r0 + digOff) * 4u, rn_navi33::dcn_audio::packAcrReg0(acr.cts));
+        wr((b2 + r1 + digOff) * 4u, rn_navi33::dcn_audio::packAcrReg1(acr.n));
         wr((b2 + rn_navi33::dcn_audio::kRegHdmiAcrPacketControl + digOff) * 4u,
            rn_navi33::dcn_audio::packAcrPacketControl(acr, true));
     }
@@ -12835,6 +12927,7 @@ IOReturn RedNaviProbe::navi33SetDpms(bool awake) {
             W2(reg::kVtg0Control, vtg0 & ~bit::kVtgEnable);
             for (int i = 0; i < 120 && (R2(reg::kOtg0ClockControl) & bit::kOtgBusy); i++) IOSleep(1);
             if (!pol.isDisplayPort) {
+                navi33Dpms.savedFrlRate = navi33FrlActive ? navi33ActiveFrlRate : 0u;
                 if (navi33FrlActive && haveB1 && haveB3) {
                     navi33DisableHdmiFrl(b1, b2, b3);
                 } else {
@@ -12857,18 +12950,44 @@ IOReturn RedNaviProbe::navi33SetDpms(bool awake) {
             if (pol.isDisplayPort) {
                 W2(dpStreamReg, (navi33Dpms.savedDpStreamCntl & bit::kDpStreamConfigMask) | bit::kDpStreamEnable);
                 for (int i = 0; i < 100 && !(R2(dpStreamReg) & bit::kDpStreamActive); i++) IOSleep(1);
+            } else if (navi33Dpms.savedFrlRate > 0u && haveB1 && haveB3) {
+                uint8_t rate = navi33Dpms.savedFrlRate;
+                ok = navi33TrainHdmiFrl(b1, b2, b3, rate, curM.pclk_khz) &&
+                     navi33EnableHdmiFrlStream(b1, b2, b3, curM, rate);
+                if (ok) {
+                    navi33FrlActive = true;
+                    navi33ActiveFrlRate = rate;
+                }
             } else {
-                static uint8_t cmd[64];
-                buildTransmitterCmd(cmd, navi33Link, kTransmitterEnable, curM.pclk_khz);
-                ok = navi33DmubCmd(cmd);
+                const bool hdmi = navi33Link.type == LinkType::Hdmi;
+                const uint8_t tmdsConfig = hdmi ? scdcTmdsConfigByte(navi33Link, curM.pclk_khz) : 0u;
+                if (hdmi && tmdsConfig != 0u) {
+                    const uint32_t hdmiCtrlReg = reg::kDig0HdmiControl + so;
+                    const uint32_t current = R2(hdmiCtrlReg);
+                    if (current != 0xffffffffu && navi33ScdcWriteTmds(navi33Link.ddcLine, tmdsConfig, false)) {
+                        const bool scramble = (tmdsConfig & scdc::kTmdsScramblingEn) != 0u;
+                        const bool highClockRatio = (tmdsConfig & scdc::kTmdsClockRatio40) != 0u;
+                        const uint32_t next = computeHdmiControlReg(current, scramble, highClockRatio);
+                        if (next != current) W2(hdmiCtrlReg, next);
+                    } else {
+                        ok = false;
+                    }
+                }
+                if (ok) {
+                    static uint8_t cmd[64];
+                    buildTransmitterCmd(cmd, navi33Link, kTransmitterEnable, curM.pclk_khz);
+                    ok = navi33DmubCmd(cmd);
+                }
             }
         }
-        W2(reg::kHubp0Cntl, hubpClean | bit::kHubpUnderflowClear);
-        if (plan.restoreCursor && cursorHave) cursorProgram(true);
-        if (plan.restoreGamma && navi33GammaHave && navi33GammaEnabled) navi33ReapplyGammaLocked();
-        if (plan.enableVblIrq) {
-            __atomic_store_n(&dcnVblModesetActive, false, __ATOMIC_RELEASE);
-            syncDcnVblIrqHardware(true);
+        if (ok) {
+            W2(reg::kHubp0Cntl, hubpClean | bit::kHubpUnderflowClear);
+            if (plan.restoreCursor && cursorHave) cursorProgram(true);
+            if (plan.restoreGamma && navi33GammaHave && navi33GammaEnabled) navi33ReapplyGammaLocked();
+            if (plan.enableVblIrq) {
+                __atomic_store_n(&dcnVblModesetActive, false, __ATOMIC_RELEASE);
+                syncDcnVblIrqHardware(true);
+            }
         }
     }
 
@@ -22482,11 +22601,13 @@ void RedNaviProbe::stop(IOService *provider) {
         IOLockFree(notifyLock);
         notifyLock = nullptr;
     }
-    if (navi33IrqLock) { IOLockFree(navi33IrqLock); navi33IrqLock = nullptr; }
     if (navi33PmRegistered) {
         PMstop();
         navi33PmRegistered = false;
     }
+    if (navi33IrqLock) { IOLockFree(navi33IrqLock); navi33IrqLock = nullptr; }
+    if (sdmaQueueOk) { rn_navi33_sdma_queue_unmap(&gpu, &navi33SdmaQueue); sdmaQueueOk = false; }
+    if (vcnQueueOk) { rn_vcn4_stop(&gpu, &vcnRing); vcnQueueOk = false; }
     if (navi33Card) {
         const auto stopPlan = navi33PmState.beginStop(navi33PmSuspendEnabled && navi33NativeReady);
         const bool drained = stopPlan.drainInFlightFences ? drainAllInFlightFences(1000u) : true;
@@ -22497,8 +22618,6 @@ void RedNaviProbe::stop(IOService *provider) {
         navi33PmState.completeStop(drained);
     }
     if (retainDma) rn_mes_forget_workspace();   // this provider's native path; software references only, not GPU quiescence
-    if (sdmaQueueOk) { rn_navi33_sdma_queue_unmap(&gpu, &navi33SdmaQueue); sdmaQueueOk = false; }
-    if (vcnQueueOk) { rn_vcn4_stop(&gpu, &vcnRing); vcnQueueOk = false; }
     if (modeLock) { IOLockFree(modeLock); modeLock = nullptr; }
     if (smuTableLock) { IOLockFree(smuTableLock); smuTableLock = nullptr; }
     if (govStatLock) { IOLockFree(govStatLock); govStatLock = nullptr; }

@@ -231,6 +231,12 @@ static BOOL rn_arg_type_layout(MTLDataType t, uint64_t *size, uint64_t *alignmen
     [self writeU64:val atIndex:index];
 }
 
+- (void)setAccelerationStructures:(const id<MTLAccelerationStructure> __unsafe_unretained [])accelerationStructures withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; i++) {
+        [self setAccelerationStructure:(accelerationStructures ? accelerationStructures[i] : nil) atIndex:range.location + i];
+    }
+}
+
 - (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)visibleFunctionTable atIndex:(NSUInteger)index {
     const uint64_t val = visibleFunctionTable ? [visibleFunctionTable gpuResourceID]._impl : 0;
     [self writeU64:val atIndex:index];
@@ -289,13 +295,20 @@ static id<MTLArgumentEncoder> rn_descriptor_argument_encoder(id<MTLDevice> dev, 
         }
     }
     /* Local fallback implementing Metal's exact descriptor layout rules for all handle + constant types. */
-    NSMutableData *eData = [NSMutableData dataWithLength:descs.count * sizeof(rn_air_arg_entry)];
+    for (id obj in descs) {
+        if (![obj isKindOfClass:[MTLArgumentDescriptor class]]) return nil;
+    }
+    NSArray<MTLArgumentDescriptor *> *sorted = [descs sortedArrayUsingComparator:^NSComparisonResult(MTLArgumentDescriptor *a, MTLArgumentDescriptor *b) {
+        if (a.index < b.index) return NSOrderedAscending;
+        if (a.index > b.index) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    NSMutableData *eData = [NSMutableData dataWithLength:sorted.count * sizeof(rn_air_arg_entry)];
     rn_air_arg_entry *out = (rn_air_arg_entry *)eData.mutableBytes;
     uint64_t end = 0, layoutAlign = 1;
     BOOL prevWasConst = NO;
     NSUInteger n = 0;
-    for (MTLArgumentDescriptor *d in descs) {
-        if (![d isKindOfClass:[MTLArgumentDescriptor class]]) return nil;
+    for (MTLArgumentDescriptor *d in sorted) {
         uint64_t size = 0, align = 0;
         uint32_t argType = 0;
         if (!rn_arg_type_layout(d.dataType, &size, &align, &argType)) return nil;

@@ -2122,6 +2122,8 @@ static bool writeMesComputeMqd(struct rn_device *adev, u64 block, u32 ringBytes,
 // The end-of-pipe buffer of the compute queue, and the fetcher that fills
 // it. Set when the driver arms the machinery.
 static volatile u32 *gNavi33EopCpu = nullptr;
+static u64 gNavi33EopVa = 0;
+static u32 gNavi33EopBytes = 0;
 
 // Arms the end-of-pipe machinery of the compute queue: the buffer the card
 // writes its end-of-pipe entries to, and the fetcher that writes them.
@@ -2175,6 +2177,8 @@ int rn_navi33_irq_eop_arm(struct rn_device *adev, u64 eop_va, volatile u32 *eop_
     out->eop_armed = 1;
     grbmSelect(adev, 0, 0, 0, 0);
     gNavi33EopCpu = eop_cpu;
+    gNavi33EopVa = eop_va;
+    gNavi33EopBytes = eop_bytes;
     // The ring of the interrupt handler is programmed and the machinery of the
     // queue is armed: from here the fence of a job asks for the interrupt.
     gNavi33IrqOwned = true;
@@ -3610,8 +3614,7 @@ static bool mappedQueueAlive(struct rn_device *adev) {
     return false;
 }
 
-static int queueResetPass(struct rn_device *adev, u32 info[4], bool pipeReset) {
-    if (gSubmitLock) IOLockLock(gSubmitLock);                                // no submit while the ring and the wptr are rebuilt
+static int queueResetPassLocked(struct rn_device *adev, u32 info[4], bool pipeReset) {
     int rc = -EIO;
     rn_gc_safe_mode(adev, 1);
     if (pipeReset) mecPipeReset(adev, gMesCtx.pipe);
@@ -3667,25 +3670,36 @@ static int queueResetPass(struct rn_device *adev, u32 info[4], bool pipeReset) {
     info[3] = RREG32_SOC15(RN_GC, 0, regCP_HQD_ACTIVE);
     grbmSelect(adev, 0, 0, 0, 0);
     if (!(info[3] & 1u)) { info[0] = 4; goto out; }
+    // Restore the compute EOP buffer and fetcher state wiped by writeMesComputeMqd().
+    if (gNavi33IrqOwned && gNavi33EopVa && gNavi33EopCpu && gNavi33EopBytes >= 8u) {
+        struct rn_navi33_irq_result eopRe {};
+        (void)rn_navi33_irq_eop_arm(adev, gNavi33EopVa, gNavi33EopCpu, gNavi33EopBytes, &eopRe);
+    }
     if (!mappedQueueAlive(adev)) { info[0] = 5; goto out; }                // mapped and active, and still does not take work
     rc = 0;
 out:
     rn_gc_safe_mode(adev, 0);
-    if (gSubmitLock) IOLockUnlock(gSubmitLock);
+    return rc;
+}
+
+static int rn_compute_queue_reset_locked(struct rn_device *adev, u32 info[4]) {
+    memset(info, 0, 4 * sizeof(u32));
+    if (!gMesCtx.valid || !gMapped || !gMappedUsesMes || !gMesMemory.valid() || gMesMemoryError != rn_mes::Error::Ok) return -ENODEV;
+    int rc = queueResetPassLocked(adev, info, false);
+    if (rc != 0 && info[0] == 5) {                                          // the queue is back but the pipe does not run it: reset the pipe and map again
+        u32 first[4];
+        memcpy(first, info, sizeof(first));
+        rc = queueResetPassLocked(adev, info, true);
+        info[2] = first[0];                                                 // the failure of the first pass is kept for the caller to see
+        if (rc == 0) info[0] = 0;
+    }
     return rc;
 }
 
 int rn_compute_queue_reset(struct rn_device *adev, u32 info[4]) {
-    memset(info, 0, 4 * sizeof(u32));
-    if (!gMesCtx.valid || !gMapped || !gMappedUsesMes || !gMesMemory.valid() || gMesMemoryError != rn_mes::Error::Ok) return -ENODEV;
-    int rc = queueResetPass(adev, info, false);
-    if (rc != 0 && info[0] == 5) {                                          // the queue is back but the pipe does not run it: reset the pipe and map again
-        u32 first[4];
-        memcpy(first, info, sizeof(first));
-        rc = queueResetPass(adev, info, true);
-        info[2] = first[0];                                                 // the failure of the first pass is kept for the caller to see
-        if (rc == 0) info[0] = 0;
-    }
+    if (gSubmitLock) IOLockLock(gSubmitLock);                                // no submit while the ring and the wptr are rebuilt
+    const int rc = rn_compute_queue_reset_locked(adev, info);
+    if (gSubmitLock) IOLockUnlock(gSubmitLock);
     return rc;
 }
 
@@ -3981,10 +3995,9 @@ static bool gfxQueueAlive(struct rn_device *adev) {
 // A hung graphics queue: ask the CP to reset every VMID's work on queue 0 of pipe 0 (mes_v11_0_reset_queue_mmio, the path Linux takes with use_mmio), take the queue out of the
 // MES, and map it again from a fresh MQD with the clear state resent. If the HQD does not leave, the ME and PFP of pipe 0 are reset as well (mes_v11_0_reset_pipe_mmio).
 // info: [0] failed step (0 none), [1] HQD_ACTIVE after the VMID reset, [2] api status of the failing frame, [3] HQD_ACTIVE after the re-map.
-int rn_gfx_queue_reset(struct rn_device *adev, u32 info[4]) {
+static int rn_gfx_queue_reset_locked(struct rn_device *adev, u32 info[4]) {
     memset(info, 0, 4 * sizeof(u32));
     if (!gGfxBlk || !gMesMemory.valid() || gMesMemoryError != rn_mes::Error::Ok) return -ENODEV;
-    if (gSubmitLock) IOLockLock(gSubmitLock);
     int rc = -EIO;
     rn_gc_safe_mode(adev, 1);
     grbmSelect(adev, 0, 0, 0, 0);
@@ -4038,6 +4051,12 @@ int rn_gfx_queue_reset(struct rn_device *adev, u32 info[4]) {
     rc = 0;
 out:
     rn_gc_safe_mode(adev, 0);
+    return rc;
+}
+
+int rn_gfx_queue_reset(struct rn_device *adev, u32 info[4]) {
+    if (gSubmitLock) IOLockLock(gSubmitLock);
+    const int rc = rn_gfx_queue_reset_locked(adev, info);
     if (gSubmitLock) IOLockUnlock(gSubmitLock);
     return rc;
 }
@@ -4254,6 +4273,9 @@ int rn_navi33_sdma_queue_map(struct rn_device *adev, struct rn_navi33_sdma_queue
             res->fault_status = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_STATUS);
         }
         if (obs != magic) goto out;
+        // Re-baseline the fence memory to match q->fence_seq (1) so the first CONST_FILL (seq=2) actually waits.
+        *fenceCpu = 1u;
+        __sync_synchronize();
     }
 
     q->active = 1;
@@ -4380,10 +4402,10 @@ int rn_navi33_mes_reset_queue(struct rn_device *adev, int gfx, u32 info[4]) {
     if (gfx && !gGfxBlk) return -ENODEV;
     if (!gfx && (!gMapped || !gMappedUsesMes)) return -ENODEV;
 
-    // Step 0: Issue official MES v11 MES_SCH_API_RESET before MMIO dequeue/remap,
-    // matching Linux mes_v11_0_reset_legacy_queue / mes_v11_0_reset_hw_queue.
+    // Hold gSubmitLock continuously across MES_SCH_API_RESET and queue teardown/remap
+    // so no concurrent submission can race into the half-reset ring.
+    if (gSubmitLock) IOLockLock(gSubmitLock);
     {
-        if (gSubmitLock) IOLockLock(gSubmitLock);
         rn_gc_safe_mode(adev, 1);
         union MESAPI__RESET rst;
         memset(&rst, 0, sizeof(rst));
@@ -4412,12 +4434,13 @@ int rn_navi33_mes_reset_queue(struct rn_device *adev, int gfx, u32 info[4]) {
             (void)mesSendLate(adev, &rst, offsetof(union MESAPI__RESET, api_status) / 4, &st);
         }
         rn_gc_safe_mode(adev, 0);
-        if (gSubmitLock) IOLockUnlock(gSubmitLock);
     }
 
     // Complete dequeue, REMOVE_QUEUE (remove_queue_after_reset), MQD/ring rebuild,
-    // ADD_QUEUE, clear state (for GFX), and liveness verification.
-    return gfx ? rn_gfx_queue_reset(adev, info) : rn_compute_queue_reset(adev, info);
+    // ADD_QUEUE, clear state (for GFX), and liveness verification while still holding gSubmitLock.
+    const int rc = gfx ? rn_gfx_queue_reset_locked(adev, info) : rn_compute_queue_reset_locked(adev, info);
+    if (gSubmitLock) IOLockUnlock(gSubmitLock);
+    return rc;
 }
 
 // Software teardown only. The device owner must stop queues before releasing

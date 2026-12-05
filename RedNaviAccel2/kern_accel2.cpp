@@ -57,20 +57,23 @@ static void rnRegisterFramebuffer(IOFramebuffer *fb, unsigned int index) {
     for (uint32_t i = 0; i < rn_navi33::multipipe::kMaxPipes; i++) {
         if (gFbs[i] == fb) return;
     }
-    fb->retain();
+    int slot = -1;
     if (!gFbs[index]) {
-        gFbs[index] = fb;
+        slot = static_cast<int>(index);
     } else {
         for (uint32_t i = 0; i < rn_navi33::multipipe::kMaxPipes; i++) {
-            if (!gFbs[i]) { gFbs[i] = fb; break; }
+            if (!gFbs[i]) { slot = static_cast<int>(i); break; }
         }
     }
+    if (slot < 0) return;
+    fb->retain();
+    gFbs[slot] = fb;
     uint32_t cnt = 0;
     for (uint32_t i = 0; i < rn_navi33::multipipe::kMaxPipes; i++) {
         if (gFbs[i]) cnt = i + 1u;
     }
     gFbCount = cnt;
-    if (!gFb) gFb = gFbs[0];
+    if (!gFb) gFb = gFbs[0] ? gFbs[0] : fb;
 }
 static IOLock *gUpLock;
 static bool gStarted, gUpDone, gRegistered;   // start() finished / the bring-up was scheduled
@@ -902,10 +905,12 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
     if (!geometryNumber("fb-scanout-phys", &phys) || !geometryNumber("fb-pitch", &pitch) || !geometryNumber("fb-height", &height) || !geometryNumber("fb-width", &width)) return 0;
     uint32_t sw = surf->getWidth(), sh = surf->getHeight(), sp = surf->getBytesPerRow(), fmt = surf->getPixelFormat();
     if (say) rnNote("  surface %ux%u pitch %u format %08x; scanout %llux%llu pitch %llu", sw, sh, sp, fmt, width, height, pitch);
-    const bool packed32Fmt = (fmt == 0x42475241u /* 'BGRA' */ ||
-                              fmt == 0x5231306bu /* 'R10k' */ ||
-                              fmt == 0x6c313072u /* 'l10r' */ ||
-                              fmt == 0x77333072u /* 'w30r' */);
+    uint64_t depthIdx = 0;
+    (void)geometryNumber("fb-depth-index", &depthIdx);
+    // Only allow raw memcpy when the IOSurface pixel layout matches the active little-endian DCN scanout format.
+    const bool packed32Fmt = (depthIdx == 1u)
+        ? (fmt == 0x6c313072u /* 'l10r' LE ARGB2101010 */)
+        : (fmt == 0x42475241u /* 'BGRA' LE ARGB8888 */);
     if (!width || width > UINT32_MAX || !height || height > UINT32_MAX || !sw || !sh ||
         pitch < width * 4 || pitch % 4 ||
         height > (~0ULL / pitch) || !packed32Fmt || sp < static_cast<uint64_t>(sw) * 4 || sp % 4) {

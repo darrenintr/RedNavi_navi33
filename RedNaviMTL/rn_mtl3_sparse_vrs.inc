@@ -6,7 +6,7 @@
 
 static uint32_t rn_sparse_page_bytes_for_enum(NSInteger sparsePageSize) {
     // MTLSparsePageSize16 = 101, MTLSparsePageSize64 = 102, MTLSparsePageSize256 = 103
-    if (sparsePageSize == 101) return 16384u;
+    // RADV / GFX11 sparse hardware tiles require >= 64 KiB physical granularity.
     if (sparsePageSize == 103) return 262144u;
     return 65536u;
 }

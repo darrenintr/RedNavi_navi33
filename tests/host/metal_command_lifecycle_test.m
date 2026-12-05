@@ -6238,6 +6238,84 @@ static void test_async_compute_frame_reservation(void) {
     cbuf->b = NULL;
 }
 
+static void test_merged_mtl3_bugfix_regressions(void) {
+    // 1. Uncommitted RedNaviMTLIOBuffer must balance dispatch_group_enter on dealloc without crashing.
+#if __has_include(<Metal/MTLIOCommandQueue.h>)
+    if (@available(macOS 13.0, *)) {
+        @autoreleasepool {
+            RedNaviMTLIOBuffer *uncommitted = [[RedNaviMTLIOBuffer alloc] initWithQueue:nil retained:YES];
+            assert(uncommitted != nil);
+            uncommitted = nil;
+        }
+    }
+#endif
+    // 2. RedNaviMTLArchitecture copyWithZone: must return +1 retained object under ARC.
+    if (@available(macOS 14.0, *)) {
+        @autoreleasepool {
+            id arch = rn_mtl3_architecture();
+            if (arch) {
+                id copy1 = [arch copy];
+                id copy2 = [arch copy];
+                assert(copy1 == arch && copy2 == arch);
+                copy1 = nil;
+                copy2 = nil;
+                assert([[arch name] isKindOfClass:[NSString class]]);
+            }
+        }
+    }
+    // 3. Render encoder default tessFactorScale is 1.0f, explicit 0.0f is preserved, tileWidth/tileHeight == 16,
+    //    and recycled RNDraw entries reset requiresIndirectFirstInstance to NO.
+    {
+        RedNaviMTLCommandBuffer *cb = [[RedNaviMTLCommandBuffer alloc] initWithQueue:nil device:nil executionQueue:nil handlers:nil];
+        RNRenderPass *pass1 = [RNRenderPass new];
+        RedNaviMTLRenderCommandEncoder *enc1 = [[RedNaviMTLRenderCommandEncoder alloc] initWithCommandBuffer:cb pass:pass1];
+        assert([enc1 tileWidth] == 16 && [enc1 tileHeight] == 16);
+        assert(enc1->tessFactorScale == 1.0f);
+        RedNaviMTLRenderPipelineState *dummyPso = [RedNaviMTLRenderPipelineState new];
+        enc1->pso = dummyPso;
+        [enc1 drawPatches:3 patchStart:0 patchCount:1 patchIndexBuffer:nil patchIndexBufferOffset:0 instanceCount:1 baseInstance:0];
+        assert(pass1->drawCount == 1 && pass1->draws[0].tessFactorScale == 1.0f);
+        [enc1 setTessellationFactorScale:0.0f];
+        [enc1 drawPatches:3 patchStart:0 patchCount:1 patchIndexBuffer:nil patchIndexBufferOffset:0 instanceCount:1 baseInstance:0];
+        assert(pass1->drawCount == 2 && pass1->draws[1].tessFactorScale == 0.0f);
+        pass1->draws[0].requiresIndirectFirstInstance = YES;
+        pass1 = nil; // returns draw array to g_drawPool
+
+        RNRenderPass *pass2 = [RNRenderPass new];
+        RedNaviMTLRenderCommandEncoder *enc2 = [[RedNaviMTLRenderCommandEncoder alloc] initWithCommandBuffer:cb pass:pass2];
+        enc2->pso = dummyPso;
+        [enc2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        assert(pass2->drawCount == 1 && pass2->draws[0].requiresIndirectFirstInstance == NO);
+    }
+    // 4. Local fallback argument encoder sorts MTLArgumentDescriptors by ascending index.
+    {
+        MTLArgumentDescriptor *d2 = [MTLArgumentDescriptor argumentDescriptor];
+        d2.index = 2;
+        d2.dataType = MTLDataTypeUInt;
+        MTLArgumentDescriptor *d0 = [MTLArgumentDescriptor argumentDescriptor];
+        d0.index = 0;
+        d0.dataType = MTLDataTypeUInt2;
+        id<MTLArgumentEncoder> enc = rn_descriptor_argument_encoder(nil, @[d2, d0]);
+        assert(enc != nil);
+        RedNaviMTLArgumentEncoder *re = (RedNaviMTLArgumentEncoder *)enc;
+        const rn_air_arg_entry *e0 = [re findEntryAtIndex:0 elementOffset:NULL];
+        const rn_air_arg_entry *e2 = [re findEntryAtIndex:2 elementOffset:NULL];
+        assert(e0 && e2 && e0->offset == 0 && e2->offset == 8);
+    }
+    // 5. 3-arg writeCompactedAccelerationStructureSize:toBuffer:offset: defaults to 64-bit MTLDataTypeULong.
+    if (@available(macOS 11.0, *)) {
+        RedNaviMTLCommandBuffer *cb = [[RedNaviMTLCommandBuffer alloc] initWithQueue:nil device:nil executionQueue:nil handlers:nil];
+        RedNaviMTLAccelerationStructureCommandEncoder *ace =
+            [[RedNaviMTLAccelerationStructureCommandEncoder alloc] initWithCommandBuffer:cb];
+        RedNaviMTLAccelerationStructure *as = [RedNaviMTLAccelerationStructure new];
+        RedNaviMTLBuffer *buf = [RedNaviMTLBuffer new];
+        [ace writeCompactedAccelerationStructureSize:(id)as toBuffer:(id)buf offset:0];
+        assert(cb->records.count == 1);
+        RNAccelOp *op = cb->records[0];
+        assert(op->kind == RN_ACCEL_OP_WRITE_COMPACTED_SIZE && op->size32 == NO);
+    }
+}
+
 int main(int argc, char **argv, char **envp) {
     if (argc == 6 && !strcmp(argv[1], "--metal-archive")) return metal_archive_main(argv[2], argv[3], argv[4], argv[5]);
     if (argc == 7 && !strcmp(argv[1], "--metal-native-dynamic")) return metal_native_dynamic_main(argv[2], argv[3], argv[4], argv[5], argv[6]);
@@ -6389,6 +6467,7 @@ int main(int argc, char **argv, char **envp) {
         test_native_driver_metal_gap_closures();
         test_inline_retire_ordering_and_handlers();
         test_async_compute_frame_reservation();
+        test_merged_mtl3_bugfix_regressions();
         puts("Metal callbacks, frame conflicts, event boundaries, 4K IOSurface damage, gate policy, lazy VT bridge, and IOSurface alive probe: PASS");
     }
     return 0;
