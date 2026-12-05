@@ -3,7 +3,7 @@
 
 // Live desktop animation pacing probe for the RedNavi display path.
 //
-// Two workloads, both shown in a real window of the logged-in session:
+// Three windowed workloads and one offscreen workload:
 //
 //   --mode ca     Core Animation animations that the render server evaluates (the application
 //                 commits once and then idles). WindowServer has to compose a new frame on every
@@ -19,11 +19,9 @@
 //                 with no window and no WindowServer. It measures what a frame of that animation
 //                 costs in the plug-in under test (frame time percentiles and the 1% low).
 //
-// Around either workload the probe samples the scanout statistics of the kernel driver
-// (navi33-scan-takeover, navi33-dcn-vbl-irq and, when the kernel publishes it, the exact
-// per-vblank presentation record navi33-present-pacing) and prints the deltas. The kernel
-// histogram counts intervals between flip submissions of WindowServer; the presentation record
-// counts scanned-out frames per vertical blank and is the on-glass truth.
+// The kernel counters are system-wide diagnostics. navi33-present-pacing samples the
+// generation of the last flip *request* at IRQ drain time, not the identity or
+// presentation time of the window's drawable.
 //
 //   make build/Release/rn_anim_pacing
 //   build/Release/rn_anim_pacing --mode ca --seconds 10 [--size 1280x720] [--layers 24] [--blur] [--backdrop]
@@ -34,7 +32,9 @@
 // --paced releases one frame per refresh (RN_ANIM_REFRESH_HZ, 100 by default) instead of rendering
 // back to back, so the card idles between frames as it does under a display link.
 //
-// RN_ANIM_MIN_FPS_1PCT=<n> makes the probe fail when the measured 1% low is below n.
+// RN_ANIM_MIN_FPS_1PCT=<n> requires a 1% low strictly above n, using at least
+// 100 intervals. Metal uses drawable presentation times; offscreen measures only
+// render service time. CA and surface modes have no per-window presentation times.
 #import <Cocoa/Cocoa.h>
 #import <CoreVideo/CoreVideo.h>
 #import <IOKit/IOKitLib.h>
@@ -45,6 +45,8 @@
 #import <objc/runtime.h>
 #include <mach/mach_time.h>
 #include <stdatomic.h>
+
+#include "rn_frame_stats.h"
 
 typedef struct {
     BOOL valid;
@@ -68,6 +70,7 @@ static uint64_t dictU64(NSDictionary *d, NSString *key) {
 
 static KernelSample sampleKernel(void) {
     KernelSample s = {0};
+    s.hostNs = nowNs();
     io_service_t probe = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RedNaviProbe"));
     if (!probe) return s;
     NSDictionary *scan = CFBridgingRelease(IORegistryEntryCreateCFProperty(probe, CFSTR("navi33-scan-takeover"), kCFAllocatorDefault, 0));
@@ -133,27 +136,13 @@ static KernelSample sampleKernelFresh(void) {
     return sampleKernel();
 }
 
-static int compareDouble(const void *a, const void *b) {
-    const double x = *(const double *)a, y = *(const double *)b;
-    return (x > y) - (x < y);
-}
-
-static double percentile(double *sorted, size_t count, double p) {
-    if (!count) return 0;
-    size_t index = (size_t)((count * p + 99.999999) / 100.0);
-    if (index < 1) index = 1;
-    if (index > count) index = count;
-    return sorted[index - 1];
-}
-
-static double reportKernel(KernelSample a, KernelSample b, double refreshHz) {
+static void reportKernel(KernelSample a, KernelSample b) {
     if (!a.valid || !b.valid) {
         printf("kernel: scanout statistics are not published (no RedNaviProbe)\n");
-        return 0;
+        return;
     }
     const double seconds = (double)(b.hostNs - a.hostNs) / 1e9;
     static const char *const names[5] = {"<=10.5 ms", "10.5-12 ms", "12-16.7 ms", "16.7-25 ms", "25-50 ms"};
-    static const double edges[5] = {10.5, 12.0, 16.7, 25.0, 50.0};
     uint64_t h[5], total = 0;
     for (int i = 0; i < 5; i++) { h[i] = b.hist[i] - a.hist[i]; total += h[i]; }
     printf("kernel: %.2f s, %.2f latched flips/s, %.2f vblank irqs/s, %llu submit intervals\n", seconds,
@@ -165,35 +154,12 @@ static double reportKernel(KernelSample a, KernelSample b, double refreshHz) {
            b.reusedFlips - a.reusedFlips, b.asyncFallbacks - a.asyncFallbacks);
     printf("kernel:   GFXCLK governor transitions %llu (now tier %llu, soft max %llu MHz)\n",
            b.govTransitions - a.govTransitions, b.govTier, b.govTargetMhz);
-    double low = 0;
-    if (total) {
-        uint64_t slow = 0;
-        const uint64_t need = total / 100 ? total / 100 : 1;
-        for (int i = 4; i >= 0; i--) {
-            slow += h[i];
-            if (slow >= need) { low = 1000.0 / edges[i]; break; }
-        }
-        printf("kernel:   submit-interval 1%% low is at least %.1f fps (bucket bound)\n", low);
-    }
     if (a.pacingValid && b.pacingValid) {
         const uint64_t vblanks = b.pacingVblanks - a.pacingVblanks, fresh = b.pacingNewFrames - a.pacingNewFrames;
         const uint64_t r1 = b.pacingRepeat1 - a.pacingRepeat1, r2 = b.pacingRepeat2 - a.pacingRepeat2, r3 = b.pacingRepeat3Plus - a.pacingRepeat3Plus;
-        printf("glass:  %llu vblanks, %llu new frames (%.2f fps on glass), frames held 2/3/4+ refreshes: %llu/%llu/%llu, longest hold now %llu\n",
-               vblanks, fresh, (double)fresh / seconds, r1, r2, r3, b.pacingMaxRepeat);
-        if (fresh) {
-            // A frame held for k extra refreshes lasted (k + 1) periods. The 1% low is the rate of the
-            // slowest 1% of the frames shown.
-            const uint64_t need = fresh / 100 ? fresh / 100 : 1;
-            const double period = refreshHz > 0 ? 1000.0 / refreshHz : 0;
-            double glassLow = refreshHz;
-            if (r3 >= need) glassLow = period > 0 ? 1000.0 / (period * 4) : 0;
-            else if (r3 + r2 >= need) glassLow = period > 0 ? 1000.0 / (period * 3) : 0;
-            else if (r3 + r2 + r1 >= need) glassLow = period > 0 ? 1000.0 / (period * 2) : 0;
-            printf("glass:  1%% low %.1f fps at %.2f Hz\n", glassLow, refreshHz);
-            low = glassLow;
-        }
+        printf("kernel: %llu vblanks, %llu flip request generation changes, repeat buckets 1/2/3+: %llu/%llu/%llu, max counted repeat %llu\n",
+               vblanks, fresh, r1, r2, r3, b.pacingMaxRepeat);
     }
-    return low;
 }
 
 static _Atomic uint64_t gLinkCallbacks;
@@ -403,10 +369,11 @@ static int runOffscreen(const char *bundlePath, unsigned width, unsigned height,
     unsigned over100 = 0, over120 = 0;
     for (unsigned i = 0; i < frames; i++) { over100 += frameMs[i] > 10.0; over120 += frameMs[i] > 1000.0 / 120.0; }
     if (paced) printf("offscreen: paced at %.2f Hz, %u frames released more than one period late\n", refreshHz, late);
+    *lowOut = rn_one_percent_low(frameMs, frames);
     printf("offscreen: %ux%u, %u layers, %u frames, %u failed, mean %.2f ms (%.1f fps), p50 %.2f ms, p95 %.2f ms, p99 %.2f ms, max %.2f ms, "
-           "1%% low %.1f fps, over 100/120 fps budget %u/%u\n", width, height, layers, frames, failed, total / frames, 1000.0 * frames / total,
-           percentile(frameMs, frames, 50), percentile(frameMs, frames, 95), p99, frameMs[frames - 1], p99 > 0 ? 1000.0 / p99 : 0, over100, over120);
-    *lowOut = p99 > 0 ? 1000.0 / p99 : 0;
+           "over 100/120 fps budget %u/%u\n", width, height, layers, frames, failed, total / frames, 1000.0 * frames / total,
+           percentile(frameMs, frames, 50), percentile(frameMs, frames, 95), p99, frameMs[frames - 1], over100, over120);
+    if (*lowOut > 0) printf("offscreen: render-time 1%% low %.2f fps (not display FPS)\n", *lowOut);
     free(frameMs);
     return failed ? 1 : 0;
 }
@@ -435,6 +402,16 @@ int main(int argc, char **argv) {
             }
         }
         const BOOL metal = !strcmp(mode, "metal"), software = !strcmp(mode, "surface"), offscreen = !strcmp(mode, "offscreen");
+        const char *minimum = getenv("RN_ANIM_MIN_FPS_1PCT");
+        double target = 0;
+        if (minimum) {
+            char *end;
+            target = strtod(minimum, &end);
+            if (*end || !isfinite(target) || target <= 0) {
+                fprintf(stderr, "RN_ANIM_MIN_FPS_1PCT must be a finite positive FPS\n");
+                return 2;
+            }
+        }
         // A measurement must not be shaped by App Nap or timer coalescing of a background process.
         id activity = getenv("RN_ANIM_NO_ACTIVITY") ? nil :
             [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
@@ -446,18 +423,27 @@ int main(int argc, char **argv) {
                 return 2;
             }
             const char *rate = getenv("RN_ANIM_REFRESH_HZ");
+            char *end;
+            const double hz = rate ? strtod(rate, &end) : 100.0;
+            if ((rate && *end) || !isfinite(hz) || hz < 1 || hz > 1000) {
+                fprintf(stderr, "RN_ANIM_REFRESH_HZ must be between 1 and 1000 Hz\n");
+                return 2;
+            }
             double low = 0;
-            int result = runOffscreen(bundlePath, width, height, layers, frames, rate && atof(rate) > 0 ? atof(rate) : 100.0, paced, &low);
-            const char *required = getenv("RN_ANIM_MIN_FPS_1PCT");
-            if (required && low < atof(required)) {
-                printf("FAIL: 1%% low %.1f fps is below the required %s fps\n", low, required);
+            int result = runOffscreen(bundlePath, width, height, layers, frames, hz, paced, &low);
+            if (minimum && !(low > target)) {
+                printf("FAIL: offscreen render-time 1%% low does not exceed %s fps\n", minimum);
                 result = 1;
             }
             return result;
         }
-        if ((!metal && !software && strcmp(mode, "ca")) || seconds < 1 || seconds > 600 || width < 64 || height < 64 || width > 7680 || height > 4320 || layers > 512) {
+        if ((!metal && !software && strcmp(mode, "ca")) || !isfinite(seconds) || seconds < 1 || seconds > 600 || width < 64 || height < 64 || width > 7680 || height > 4320 || layers > 512) {
             fprintf(stderr, "invalid arguments\n");
             return 2;
+        }
+        if (minimum && !metal) {
+            fprintf(stderr, "FAIL: %s has no per-window presentation timestamps; use --mode metal for a display FPS gate\n", mode);
+            return 1;
         }
 
         [NSApplication sharedApplication];
@@ -465,7 +451,14 @@ int main(int argc, char **argv) {
         [NSApp finishLaunching];
         NSScreen *screen = NSScreen.mainScreen;
         if (!screen) { fprintf(stderr, "no GUI display\n"); return 2; }
-        const double refreshHz = screen.maximumFramesPerSecond;
+        CGDirectDisplayID display = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+        CGDisplayModeRef displayMode = CGDisplayCopyDisplayMode(display);
+        const double refreshHz = displayMode ? CGDisplayModeGetRefreshRate(displayMode) : 0;
+        if (displayMode) CGDisplayModeRelease(displayMode);
+        if (minimum && refreshHz > 0 && refreshHz <= target) {
+            fprintf(stderr, "FAIL: active display mode %.2f Hz cannot exceed %s fps\n", refreshHz, minimum);
+            return 1;
+        }
         const NSRect visible = screen.frame;
         const CGFloat w = MIN((CGFloat)width, visible.size.width), h = MIN((CGFloat)height, visible.size.height);
         // --backdrop: a static opaque window over the whole screen below the test window, so that the
@@ -502,7 +495,7 @@ int main(int argc, char **argv) {
         }
 
         CVDisplayLinkRef link = NULL;
-        if (CVDisplayLinkCreateWithActiveCGDisplays(&link) == kCVReturnSuccess && link) {
+        if (CVDisplayLinkCreateWithCGDisplay(display, &link) == kCVReturnSuccess && link) {
             CVDisplayLinkSetOutputCallback(link, linkCallback, NULL);
             CVDisplayLinkStart(link);
         }
@@ -561,7 +554,7 @@ int main(int argc, char **argv) {
             const double elapsed = (double)(after.hostNs - before.hostNs) / 1e9;
             printf("surface: %u CPU-drawn %zux%zu frames in %.2f s (%.2f fps), %.2f ms of drawing per frame\n", produced, pixelsWide, pixelsHigh,
                    elapsed, elapsed > 0 ? produced / elapsed : 0, produced ? (double)(drawNs - drawBefore) / 1e6 / produced : 0);
-            low = reportKernel(before, after, refreshHz);
+            reportKernel(before, after);
         } else if (!metal) {
             CALayer *host = [CALayer layer];
             host.frame = content.bounds;
@@ -577,7 +570,7 @@ int main(int argc, char **argv) {
             const KernelSample after = sampleKernelFresh();
             const uint64_t linkAfter = atomic_load(&gLinkCallbacks);
             printf("display link: %.2f callbacks/s\n", (double)(linkAfter - linkBefore) / ((double)(after.hostNs - before.hostNs) / 1e9));
-            low = reportKernel(before, after, refreshHz);
+            reportKernel(before, after);
         } else {
             id<MTLDevice> device = deviceFromBundle(bundlePath);
             id<MTLCommandQueue> queue = [device newCommandQueue];
@@ -596,10 +589,12 @@ int main(int argc, char **argv) {
             pump(0.5);
 
             const size_t capacity = (size_t)(seconds * 400) + 1024;
-            double *presented = calloc(capacity, sizeof(double)), *frameMs = calloc(capacity, sizeof(double));
-            __block _Atomic size_t presentedCount = 0;
-            __block size_t frames = 0, failed = 0, nilDrawables = 0;
-            __block BOOL running = YES;
+            NSMutableData *stampStorage = [NSMutableData dataWithLength:capacity * sizeof(double)];
+            double *frameMs = calloc(capacity, sizeof(double));
+            if (!stampStorage || !frameMs) { free(frameMs); return 3; }
+            dispatch_group_t callbacks = dispatch_group_create();
+            __block size_t submitted = 0, intervals = 0, nilDrawables = 0;
+            __block _Atomic size_t failed = 0;
             __block KernelSample before = {0}, after = {0};
             dispatch_semaphore_t done = dispatch_semaphore_create(0);
             const uint64_t warmupNs = 1000000000ull;
@@ -607,12 +602,12 @@ int main(int argc, char **argv) {
                 const uint64_t start = nowNs();
                 BOOL measuring = NO;
                 uint64_t last = 0;
-                while (running) @autoreleasepool {
-                    const uint64_t t = nowNs();
-                    if (!measuring && t - start >= warmupNs) { measuring = YES; before = sampleKernelFresh(); last = 0; }
-                    if (measuring && (double)(t - start - warmupNs) / 1e9 >= seconds) break;
+                for (;;) @autoreleasepool {
+                    uint64_t t = nowNs();
+                    if (!measuring && t - start >= warmupNs) { measuring = YES; before = sampleKernelFresh(); t = nowNs(); }
+                    if (measuring && (double)(t - before.hostNs) / 1e9 >= seconds) break;
                     id<CAMetalDrawable> drawable = [layer nextDrawable];
-                    if (!drawable) { nilDrawables++; continue; }
+                    if (!drawable) { if (measuring) nilDrawables++; continue; }
                     id<MTLCommandBuffer> command = [queue commandBuffer];
                     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
                     const double phase = (double)(t % 2000000000ull) / 2e9;
@@ -621,20 +616,32 @@ int main(int argc, char **argv) {
                     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
                     pass.colorAttachments[0].clearColor = MTLClearColorMake(0.5 + 0.5 * sin(2 * M_PI * phase), 0.25, 0.5 + 0.5 * cos(2 * M_PI * phase), 1);
                     id<MTLRenderCommandEncoder> encoder = [command renderCommandEncoderWithDescriptor:pass];
+                    if (!encoder) { atomic_fetch_add(&failed, 1); break; }
                     [encoder endEncoding];
                     if (measuring) {
-                        [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
-                            const size_t slot = atomic_fetch_add(&presentedCount, 1);
-                            if (slot < capacity) presented[slot] = shown.presentedTime;
+                        const size_t slot = submitted++;
+                        if (slot < capacity) {
+                            dispatch_group_enter(callbacks);
+                            [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+                                // Retain the fixed-size storage even if the bounded drain times out.
+                                @synchronized (stampStorage) {
+                                    ((double *)stampStorage.mutableBytes)[slot] = shown.presentedTime;
+                                }
+                                dispatch_group_leave(callbacks);
+                            }];
+                        }
+                        dispatch_group_enter(callbacks);
+                        [command addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                            if (cb.status != MTLCommandBufferStatusCompleted) atomic_fetch_add(&failed, 1);
+                            dispatch_group_leave(callbacks);
                         }];
                     }
                     [command presentDrawable:drawable];
                     [command commit];
                     [command waitUntilScheduled];
-                    if (command.status == MTLCommandBufferStatusError) failed++;
                     const uint64_t end = nowNs();
                     if (measuring) {
-                        if (last && frames < capacity) frameMs[frames++] = (double)(end - last) / 1e6;
+                        if (last && intervals < capacity) frameMs[intervals++] = (double)(end - last) / 1e6;
                         last = end;
                     }
                 }
@@ -642,50 +649,35 @@ int main(int argc, char **argv) {
                 dispatch_semaphore_signal(done);
             });
             while (dispatch_semaphore_wait(done, DISPATCH_TIME_NOW)) pump(0.05);
-            running = NO;
-            pump(0.5);                                  // late presented handlers
+            const uint64_t deadline = nowNs() + 1000000000ull;
+            while (dispatch_group_wait(callbacks, DISPATCH_TIME_NOW) && nowNs() < deadline) pump(0.01);
+            const BOOL complete = dispatch_group_wait(callbacks, DISPATCH_TIME_NOW) == 0;
 
-            const double elapsed = (double)(after.hostNs - before.hostNs) / 1e9;
-            printf("metal: %zu frames in %.2f s (%.2f fps), %zu failed command buffers, %zu nil drawables\n", frames, elapsed,
-                   elapsed > 0 ? (double)frames / elapsed : 0, failed, nilDrawables);
-            if (frames > 2) {
-                qsort(frameMs, frames, sizeof(double), compareDouble);
-                const double p99 = percentile(frameMs, frames, 99);
-                printf("metal: frame interval p50 %.2f ms, p95 %.2f ms, p99 %.2f ms, max %.2f ms, 1%% low %.1f fps\n",
-                       percentile(frameMs, frames, 50), percentile(frameMs, frames, 95), p99, frameMs[frames - 1], p99 > 0 ? 1000.0 / p99 : 0);
-                low = p99 > 0 ? 1000.0 / p99 : 0;
-            }
-            size_t shown = atomic_load(&presentedCount);
-            if (shown > capacity) shown = capacity;
-            size_t valid = 0;
-            for (size_t i = 0; i < shown; i++) if (presented[i] > 0) presented[valid++] = presented[i];
-            if (valid > 2) {
-                qsort(presented, valid, sizeof(double), compareDouble);
-                size_t intervals = 0;
-                for (size_t i = 1; i < valid; i++) {
-                    const double delta = (presented[i] - presented[i - 1]) * 1000.0;
-                    if (delta > 0) frameMs[intervals++] = delta;
-                }
+            printf("metal: %zu measured submissions, %zu failures, %zu nil drawables\n", submitted, atomic_load(&failed), nilDrawables);
+            if (intervals) {
                 qsort(frameMs, intervals, sizeof(double), compareDouble);
-                const double p99 = percentile(frameMs, intervals, 99);
-                printf("metal: presented-time interval p50 %.2f ms, p95 %.2f ms, p99 %.2f ms, max %.2f ms (%zu intervals), 1%% low %.1f fps\n",
-                       percentile(frameMs, intervals, 50), percentile(frameMs, intervals, 95), p99, intervals ? frameMs[intervals - 1] : 0,
-                       intervals, p99 > 0 ? 1000.0 / p99 : 0);
-            } else {
-                printf("metal: WindowServer reported %zu presented times\n", valid);
+                printf("metal: scheduled interval p50 %.2f ms, p95 %.2f ms, p99 %.2f ms, max %.2f ms\n",
+                       percentile(frameMs, intervals, 50), percentile(frameMs, intervals, 95),
+                       percentile(frameMs, intervals, 99), frameMs[intervals - 1]);
             }
-            const double kernelLow = reportKernel(before, after, refreshHz);
-            if (kernelLow > 0 && (low == 0 || kernelLow < low)) low = kernelLow;
-            if (failed) status = 1;
-            free(presented);
+            if (complete && submitted <= capacity && !atomic_load(&failed) && !nilDrawables) {
+                double *times = stampStorage.mutableBytes;
+                const size_t n = rn_presentation_intervals(times, submitted);
+                if (n) printf("metal: presented interval p50 %.2f ms, p95 %.2f ms, p99 %.2f ms, max %.2f ms (%zu intervals)\n",
+                              percentile(times, n, 50), percentile(times, n, 95), percentile(times, n, 99), times[n - 1], n);
+                low = rn_one_percent_low(times, n);
+            }
+            if (low > 0) printf("metal: drawable presentation 1%% low %.2f fps (slowest 1%% mean interval)\n", low);
+            else printf("metal: drawable presentation 1%% low unavailable (incomplete, invalid or fewer than 100 intervals)\n");
+            reportKernel(before, after);
+            if (atomic_load(&failed)) status = 1;
             free(frameMs);
         }
         if (link) { CVDisplayLinkStop(link); CVDisplayLinkRelease(link); }
         [window orderOut:nil];
         [backdropWindow orderOut:nil];
-        const char *minimum = getenv("RN_ANIM_MIN_FPS_1PCT");
-        if (minimum && low < atof(minimum)) {
-            printf("FAIL: 1%% low %.1f fps is below the required %s fps\n", low, minimum);
+        if (minimum && !(low > target)) {
+            printf("FAIL: drawable presentation 1%% low not established above %s fps\n", minimum);
             status = 1;
         }
         return status;

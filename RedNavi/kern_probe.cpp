@@ -1435,9 +1435,8 @@ private:
     bool dcnVblModesetActive {false};
     bool dcnVblListenerRegistered {false};
     uint32_t dcnVblIrqs {0};
-    // What the display showed, refresh by refresh (navi33_present_pacing.h). The record is fed by the
-    // vertical blank interrupt under navi33IrqLock; the flip generation is bumped where a flip is written
-    // (under modeLock) and the published copy is read without either lock, so all three are atomics.
+    // The IRQ samples the flip request generation under navi33IrqLock.
+    // The generation is bumped under modeLock; the registry copy is diagnostic only.
     rn_navi33::present_pacing::State presentPacing {};
     uint32_t navi33FlipGeneration {0};
     uint64_t presentPacingPub[8] {};
@@ -10752,8 +10751,8 @@ void RedNaviProbe::publishNavi33Scan() {
     publishNavi33PresentPacing();
 }
 
-// The frames the display showed and the ones it repeated, counted per vertical blank interrupt
-// (navi33_present_pacing.h). Published with the scanout statistics, at most every kScanPublishNs.
+// Flip request generation changes sampled by the VBlank IRQ (not latch confirmations).
+// Publish with the scanout statistics, at most every kScanPublishNs on the fast path.
 void RedNaviProbe::publishNavi33PresentPacing() {
     static const char *const keys[8] = {"vblanks", "new_frames", "repeat_1", "repeat_2", "repeat_3_plus",
                                         "idle_gaps", "max_repeat", "hold"};

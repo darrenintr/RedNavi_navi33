@@ -387,7 +387,7 @@ $(OUT)/rn_efficiency_bench: tools/rn_efficiency_bench.m tools/rn_efficiency_benc
 	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -Ibuild/toolchain/vulkan-headers/include -Itools -framework Foundation -framework Metal -framework IOKit tools/rn_efficiency_bench.m -o $@
 
 # Live animation pacing probe: a real window in the logged-in session (tools/rn_anim_pacing.m).
-$(OUT)/rn_anim_pacing: tools/rn_anim_pacing.m
+$(OUT)/rn_anim_pacing: tools/rn_anim_pacing.m tools/rn_frame_stats.h
 	@mkdir -p $(OUT)
 	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12 -fobjc-arc -framework Cocoa -framework CoreVideo -framework IOKit -framework IOSurface -framework Metal -framework QuartzCore tools/rn_anim_pacing.m -o $@
 
@@ -782,6 +782,8 @@ test:
 	./build/navi33_gfx_cg_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_present_pacing_test.cpp -o build/navi33_present_pacing_test
 	./build/navi33_present_pacing_test
+	$(CC) -std=c11 -Wall -Wextra -Werror -Itools tests/host/rn_frame_stats_test.c -o build/rn_frame_stats_test
+	./build/rn_frame_stats_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_pm_suspend_test.cpp -o build/navi33_pm_suspend_test
 	./build/navi33_pm_suspend_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn_display_features_test.cpp -o build/navi33_dcn_display_features_test

@@ -4,28 +4,23 @@
 #ifndef REDNAVI_NAVI33_PRESENT_PACING_H
 #define REDNAVI_NAVI33_PRESENT_PACING_H
 
-// What the display showed, vertical blank by vertical blank: the pure part. The scanout
-// statistics count the intervals between flip submissions, which says when WindowServer asked
-// for a frame, not whether the frame made its refresh: two submissions 13 ms apart on a 100 Hz
-// display may or may not have skipped one. This record is fed once per vertical blank interrupt
-// with the number of flips written so far and counts the refreshes that showed a new frame and
-// the ones that repeated the frame before, so the 1% low of an animation can be read from the
-// glass side. No kernel includes; the probe kext and the host test share it.
+// Flip requests sampled at VBlank IRQ drain time. A register write is not latch
+// confirmation; a batch of IRQs cannot identify which refresh got a new surface.
+// These counters describe submission cadence, not displayed frame intervals.
 
 #include <stdint.h>
 
 namespace rn_navi33 {
 namespace present_pacing {
 
-// A frame repeated for more refreshes than this was not a late frame of an animation: nothing
-// was being drawn (50 ms at 100 Hz, the same bound the submit-interval histogram uses).
+// Longer gaps use a separate bucket; a stall and an idle desktop are indistinguishable.
 constexpr uint32_t kMaxAnimationHold = 5u;
 // Vertical blanks one interrupt may report at once (entries drained late in one batch).
 constexpr uint32_t kMaxBatch = 64u;
 
 struct State {
     uint64_t vblanks = 0u;        // vertical blanks seen
-    uint64_t newFrames = 0u;      // of those, the ones that showed a frame newer than the one before
+    uint64_t newFrames = 0u;      // samples in which the request generation changed
     uint32_t repeat1 = 0u;        // frames that stayed for two refreshes during an animation
     uint32_t repeat2 = 0u;        // three refreshes
     uint32_t repeat3Plus = 0u;    // four to kMaxAnimationHold + 1 refreshes
@@ -65,20 +60,6 @@ inline void onVblanks(State &s, uint32_t flipGeneration, uint32_t count) {
         }
         s.hold = 0u;
     }
-}
-
-/** The 1% low in frames per second of the frames shown between two snapshots, at refreshHz. */
-inline double onePercentLowFps(const State &before, const State &after, double refreshHz) {
-    const uint64_t frames = after.newFrames - before.newFrames;
-    if (frames == 0u || refreshHz <= 0.0) return 0.0;
-    const uint64_t need = frames / 100u ? frames / 100u : 1u;
-    const uint64_t r3 = after.repeat3Plus - before.repeat3Plus;
-    const uint64_t r2 = after.repeat2 - before.repeat2;
-    const uint64_t r1 = after.repeat1 - before.repeat1;
-    if (r3 >= need) return refreshHz / 4.0;
-    if (r3 + r2 >= need) return refreshHz / 3.0;
-    if (r3 + r2 + r1 >= need) return refreshHz / 2.0;
-    return refreshHz;
 }
 
 } // namespace present_pacing
