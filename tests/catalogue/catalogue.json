@@ -1244,6 +1244,7 @@
       "area": "services",
       "kinds": [
         "positive",
+        "negative",
         "boundary"
       ],
       "oracle": "invariant",
@@ -1701,6 +1702,23 @@
       "classification_basis": "name-pattern and source scan"
     },
     {
+      "id": "host.rn_admission",
+      "area": "admission",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/rn_admission_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
       "id": "host.navi33_sdma_queue",
       "area": "kernel-bringup",
       "kinds": [
@@ -1781,6 +1799,37 @@
       "classification_basis": "name-pattern and source scan"
     },
     {
+      "id": "host.navi33_gfx_cg",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_gfx_cg_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.navi33_present_pacing",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_present_pacing_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
       "id": "host.navi33_pm_suspend",
       "area": "services",
       "kinds": [
@@ -1800,6 +1849,7 @@
       "area": "display",
       "kinds": [
         "positive",
+        "boundary",
         "randomized"
       ],
       "oracle": "invariant",

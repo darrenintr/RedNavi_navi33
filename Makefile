@@ -768,6 +768,8 @@ test:
 	./build/rn_caps_test
 	$(CC) -std=c11 -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include tests/host/rn_image_cache_budget_test.c -pthread -ldl -o build/rn_image_cache_budget_test
 	./build/rn_image_cache_budget_test
+	$(CC) -std=c11 -Wall -Wextra -Werror -IRedNaviMTL tests/host/rn_admission_test.c RedNaviMTL/rn_admission.c -o build/rn_admission_test
+	./build/rn_admission_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_sdma_queue_test.cpp -o build/navi33_sdma_queue_test
 	./build/navi33_sdma_queue_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_gpu_client_policy_test.cpp -o build/rn_gpu_client_policy_test

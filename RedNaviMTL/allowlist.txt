@@ -3,6 +3,18 @@
 # Individual processes may be excluded without disabling global Metal via
 # /Users/Shared/rednavi-deny (one process name per line) or "!ProcessName"
 # lines in /Users/Shared/rednavi-on.
+#
+# Chromium GPU process rule: a process that is not named below is admitted as
+# if it were when its own arguments contain exactly "--type=gpu-process".
+# Chromium starts its GPU process with that argument, and the applications
+# built on Chromium (Electron, CEF) run it under helper names of their own
+# ("<App> Helper"), so those need no entry here. Renderer, utility and main
+# browser processes do not carry the argument: the rule does not reach them.
+# The rule is a list hit and nothing more. Whatever refuses a listed process
+# refuses these too: /Users/Shared/rednavi-off, rednavi_mtl_gate=0,
+# /Users/Shared/rednavi-deny, "!ProcessName" in /Users/Shared/rednavi-on and
+# the built-in exclusion of the login and authentication daemons. A
+# "!ProcessName" line in this file keeps that one process out of the rule.
 WindowServer
 Google Chrome
 Google Chrome Helper (GPU)

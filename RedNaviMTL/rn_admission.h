@@ -16,10 +16,14 @@ typedef enum {
 
 typedef void (*rn_env_setter_fn)(const char *key, const char *value, void *ctx);
 
+// How many argv entries rn_argv_is_chromium_gpu_process() reads, argv[0] included.
+#define RN_ARGV_SCAN_MAX 256
+
 rn_shared_on_state rn_read_shared_on_state(const char *path, const char *name);
 int rn_parse_boot_arg_gate(const char *bootargs);
 bool rn_process_denied(rn_shared_on_state sharedOn, rn_shared_on_state denyFile);
 bool rn_is_boot_critical_daemon(const char *process);
+bool rn_argv_is_chromium_gpu_process(int argc, const char *const *argv);
 bool rn_gate_eval_safe(bool offFilePresent, bool envCompute, int bootGate, bool inAllowlist,
                        bool isBootCritical, rn_shared_on_state sharedOn, rn_shared_on_state denyFile);
 bool rn_gate_eval_ex(bool offFilePresent, bool envCompute, int bootGate, bool inAllowlist,

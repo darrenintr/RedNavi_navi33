@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L // glibc exposes O_NOFOLLOW, O_CLOEXEC and fdopen under this feature macro
+#endif
 #include "rn_admission.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -99,6 +102,21 @@ bool rn_is_boot_critical_daemon(const char *process) {
     };
     for (size_t i = 0; i < sizeof(kBootCritical) / sizeof(kBootCritical[0]); i++) {
         if (!strcmp(process, kBootCritical[i])) return true;
+    }
+    return false;
+}
+
+// Chromium starts its GPU process with the argument "--type=gpu-process", and
+// the applications built on Chromium (Electron, CEF) do the same under helper
+// names of their own. The argument tells the role where a list of names
+// cannot. Only the exact argument counts, argv[0] is the executable and never
+// an argument, and the scan ends at the first NULL entry or after
+// RN_ARGV_SCAN_MAX entries.
+bool rn_argv_is_chromium_gpu_process(int argc, const char *const *argv) {
+    if (!argv || argc < 2 || !argv[0]) return false;
+    const int count = argc < RN_ARGV_SCAN_MAX ? argc : RN_ARGV_SCAN_MAX;
+    for (int i = 1; i < count && argv[i]; i++) {
+        if (!strcmp(argv[i], "--type=gpu-process")) return true;
     }
     return false;
 }

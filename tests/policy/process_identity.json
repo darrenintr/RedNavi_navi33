@@ -266,6 +266,26 @@
       "evidence": "E1; metalhost.command-lifecycle verifies default exclusion under gate=2 and explicit opt-in override",
       "match_expected": true,
       "removal_criterion": "Retain as permanent fail-safe unless superseded by a kernel-enforced authentication-session role bit."
+    },
+    {
+      "id": "PI-017",
+      "path": "RedNaviMTL/rn_admission.c",
+      "pattern": "if \\(!strcmp\\(argv\\[i\\], \\\"--type=gpu-process\\\"\\)\\) return true;",
+      "processes": [
+        "Chromium GPU process (--type=gpu-process)"
+      ],
+      "decision": "temporary-exception",
+      "classification": "admission-policy",
+      "correctness_impact": true,
+      "owner": "ADA-20 configuration owner",
+      "rationale": "Chromium, Electron and CEF applications run their GPU process under per-application helper names, so the name list refused every helper nobody had added and that GPU process rendered in software. rn_argv_is_chromium_gpu_process recognizes the role by the exact --type=gpu-process argument in the process's own argv; under rednavi_mtl_gate=1 and the default gate a match counts as a bundle-allowlist hit, below rednavi-off, rednavi_mtl_gate=0, the deny file, !Name exclusions and the boot/auth daemon exclusion.",
+      "tests": [
+        "host.rn_admission",
+        "metalhost.command-lifecycle"
+      ],
+      "evidence": "E1; host.rn_admission and metalhost.command-lifecycle verify the exact-argument match, the bounded scan, the read of the process's own argv and the precedence of every deny path; no RX 7600 run with an installed bundle yet",
+      "match_expected": true,
+      "removal_criterion": "Replace with the typed admission policy of ADA-20 once a client role can be established without executable names or arguments."
     }
   ]
 }
