@@ -1,0 +1,34 @@
+RX 7600 / Tahoe: pre-install check, 2026-12-05
+
+Observed on macOS 26.7.3 (25G342), Darwin 25.6.0, x86_64:
+  PCI 1002:7480, revision 0xcf; BAR resource check passed.
+  One online display, 1920x1080, reported VRAM 7 MB.
+  IORegistry: .Display_boot (IONDRVFramebuffer); no loaded RedNavi kext.
+  MTLCopyAllDevices: 0 devices. MTLCreateSystemDefaultDevice: none.
+
+Build and host checks (not GPU execution):
+  Apple clang 21, MacKernelSDK 3f750085caa17ec3a7880f11c11bf4f48cd6a164.
+  The six x86_64 kexts (all, diag, navi33-p4) and the Metal plug-in built
+  with both the 26.5 and 15.4 SDKs. codesign --verify --strict passed.
+  Both plug-ins loaded in separate user processes on Tahoe (principal class
+  RedNaviMTLDevice); both declare minos 12.0. No Sequoia boot was tested.
+  make test passed in an isolated Git snapshot of the source archive.
+  test-metal-command-lifecycle passed on Tahoe with each SDK, without an ICD.
+
+Install status:
+  No EFI, boot arguments, kernel collection, or system extension was changed.
+  kmutil print-diagnostics resolved the Navi33P4, FB, Accel2 and diagnostic
+  dependencies, but reported invalid ownership and failed authentication on
+  the user-owned, ad-hoc-signed build copies. This was not a successful load.
+  No matching KDK was installed. No independent display or working SSH path
+  was observed and the recovery EFI was not boot-tested.
+  A separate local P4 build includes verified Navi 33 PSP, SMU, GC, SDMA,
+  MES and VCN firmware inputs; DMUB is absent. Both unsafe build switches
+  stayed off. No firmware was uploaded to the GPU. The Metal build lacks the
+  paired RADV ICD and external AIR translator. No scanout or GPU work tested.
+
+To repeat the observations without installing anything (from the repo root):
+  python3 tools/navi33_macos_baseline.py build/tahoe-baseline.json
+  make build/Release/mtl_probe && build/Release/mtl_probe
+  kmutil showloaded --list-only | grep -i rednavi
+  ioreg -r -c IOFramebuffer -d 1

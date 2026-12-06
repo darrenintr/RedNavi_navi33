@@ -26,6 +26,7 @@
 #include "IOAccelDisplayMachine.h"
 #include "IOAccelDisplayPipe.h"
 #include "IOAccelClasses.h"
+#include "scanout_rows.h"
 #include <IOKit/IORangeAllocator.h>
 #include "IOAccelTask.h"
 #include <IOKit/graphics/IOFramebuffer.h>
@@ -34,6 +35,7 @@
 #include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
+#include <libkern/version.h>
 #include <pexpert/pexpert.h>
 #include <kern/thread_call.h>
 #include <kern/clock.h>
@@ -812,6 +814,7 @@ static IOLock *gXferLock;
 static IOMemoryMap *gScanMap;
 static uint64_t gScanMapPhys, gScanMapBytes;
 static uint32_t gXferCount, gPresentedCount, gDirectCount;
+static bool gStreamScanout;
 static void rnPublishCount(const char *name, uint32_t count) {
     if (gSelf) gSelf->setProperty(name, count, 32);
 }
@@ -874,6 +877,14 @@ static void rnPublishDisplayReady() {
     rnNote("rednavi-accel2-display-ready published: a frame reached scanout");
 }
 
+static constexpr uint32_t rnARGB2101010To8888(uint32_t p) {
+    // 'l10r' is full range. Expand A2 and take the high eight bits of each RGB channel.
+    return (p >> 30) * 0x55000000u | ((p >> 6) & 0x00ff0000u) |
+           ((p >> 4) & 0x0000ff00u) | ((p >> 2) & 0x000000ffu);
+}
+static_assert(rnARGB2101010To8888((2u << 30) | (1023u << 20) | (512u << 10) | 3u) == 0xaaff8000u,
+              "l10r to BGRA channel layout");
+
 long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) {
     const uint32_t n = __atomic_add_fetch(&gXferCount, 1, __ATOMIC_RELAXED);
     rnPublishFrameCount("rednavi-accel2-performed", n);
@@ -907,13 +918,14 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
     if (say) rnNote("  surface %ux%u pitch %u format %08x; scanout %llux%llu pitch %llu", sw, sh, sp, fmt, width, height, pitch);
     uint64_t depthIdx = 0;
     (void)geometryNumber("fb-depth-index", &depthIdx);
-    // Only allow raw memcpy when the IOSurface pixel layout matches the active little-endian DCN scanout format.
+    // CoreDisplay can submit a 10-bit desktop even while the scanout stays at depth 0.
+    constexpr uint32_t l10r = 0x6c313072u, bgra = 0x42475241u;
     const bool packed32Fmt = (depthIdx == 1u)
-        ? (fmt == 0x6c313072u /* 'l10r' LE ARGB2101010 */)
-        : (fmt == 0x42475241u /* 'BGRA' LE ARGB8888 */);
+        ? (fmt == l10r) : (fmt == bgra);
+    const bool convert10To8 = depthIdx == 0u && fmt == l10r;
     if (!width || width > UINT32_MAX || !height || height > UINT32_MAX || !sw || !sh ||
         pitch < width * 4 || pitch % 4 ||
-        height > (~0ULL / pitch) || !packed32Fmt || sp < static_cast<uint64_t>(sw) * 4 || sp % 4) {
+        height > (~0ULL / pitch) || (!packed32Fmt && !convert10To8) || sp < static_cast<uint64_t>(sw) * 4 || sp % 4) {
         if (say) rnNote("  surface is not supported 32-bit BGRA/10-bit RGB with a whole pixel in a row: not copied");
         return 0;
     }
@@ -940,7 +952,7 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
     IOService *probe = rnProbeService();
     const bool direct = probe && probe->getProperty("rednavi-dcn-direct-capable");
     bool reused = false;
-    if (direct && sw == width && sh == height) {
+    if (direct && packed32Fmt && sw == width && sh == height) {
         const IOReturn present = probe->callPlatformFunction("rednavi-dcn-present-surface", false,
             reinterpret_cast<void *>(static_cast<uintptr_t>(surf->getSurfaceID())),
             reinterpret_cast<void *>(static_cast<uintptr_t>(surf->getUnlockSeed())), &reused, nullptr);
@@ -971,9 +983,21 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
         const uint8_t *sb = reinterpret_cast<const uint8_t *>(src->getVirtualAddress());
         const size_t rowBytes = width * 4;
         const uint8_t *visible = sb + sy * sp + sx * 4;
+        bool streamed = false;
         if (rw == width && rh == height) {
-            if (sp == rowBytes && pitch == rowBytes) memcpy(dst, visible, rowBytes * height);
-            else for (uint64_t y = 0; y < height; y++) memcpy(dst + y * pitch, visible + y * sp, rowBytes);
+            if (convert10To8) {
+                for (uint64_t y = 0; y < height; y++) {
+                    const uint32_t *s = reinterpret_cast<const uint32_t *>(visible + y * sp);
+                    uint32_t *d = reinterpret_cast<uint32_t *>(dst + y * pitch);
+                    for (uint64_t x = 0; x < width; x++) d[x] = rnARGB2101010To8888(s[x]);
+                }
+            } else {
+                streamed = gStreamScanout && rn_scanout::copyPackedRows(dst, pitch, visible, sp, rowBytes, height);
+                if (!streamed) {
+                    if (sp == rowBytes && pitch == rowBytes) memcpy(dst, visible, rowBytes * height);
+                    else for (uint64_t y = 0; y < height; y++) memcpy(dst + y * pitch, visible + y * sp, rowBytes);
+                }
+            }
         } else {
             // Accumulate the fractional source position to keep the nearest
             // neighbour mapping without dividing for each output pixel.
@@ -984,7 +1008,7 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
                 const uint32_t *s = reinterpret_cast<const uint32_t *>(visible + yy * sp);
                 uint64_t xx = 0, fraction = 0;
                 for (uint64_t x = 0; x < width; x++) {
-                    d[x] = s[xx];
+                    d[x] = convert10To8 ? rnARGB2101010To8888(s[xx]) : s[xx];
                     xx += xStep;
                     fraction += xRemainder;
                     if (fraction >= width) {
@@ -1010,11 +1034,13 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
                 uint64_t y = (static_cast<uint64_t>(i) * 2654435761u) % height, x = (static_cast<uint64_t>(i) * 40503u) % width;
                 const uint64_t yy = sy + y * rh / height, xx = sx + x * rw / width;
                 uint32_t px = *reinterpret_cast<const uint32_t *>(sb + yy * sp + xx * 4);
-                if (px & 0x00ffffff) nz++;
+                if (convert10To8) px = rnARGB2101010To8888(px);
+                if (px & (depthIdx == 1u ? 0x3fffffffu : 0x00ffffffu)) nz++;
                 if (i == 0) v0 = px; else if (i == 1) v1 = px; else if (i == 2) v2 = px;
             }
-            rnNote("  copied; %u of 4096 sampled pixels are not black (first three: %08x %08x %08x)", nz, v0, v1, v2);
-            rnNote("  scanout map %llu us, copy and drain %llu us", mapNs / 1000, copyNs / 1000);
+            rnNote("  copied%s; %u of 4096 sampled pixels are not black (first three: %08x %08x %08x)", convert10To8 ? " l10r -> BGRA" : "", nz, v0, v1, v2);
+            rnNote("  scanout map %llu us, copy and drain %llu us (%s)", mapNs / 1000, copyNs / 1000,
+                   streamed ? "stream" : convert10To8 ? "l10r" : "legacy");
         }
     } else if (say) rnNote("  copy skipped: scanout map %p, surface prepare %x, map %p", (void *)dst, pr, (void *)src);
     if (src) src->release();
@@ -1397,6 +1423,11 @@ static void rnMaybeBringUp() {
 // The family's start() builds everything but does not register the service (the node stayed !registered and Metal saw no device), which the Intel subclass presumably does
 // after it; stage 3 and up do it here.
 bool RedNaviAccel2::start(IOService *provider) {
+    uint32_t stream = 1, pciID = 0;
+    OSData *device = OSDynamicCast(OSData, provider->getProperty("device-id"));
+    if (device && device->getLength() == sizeof(pciID)) memcpy(&pciID, device->getBytesNoCopy(), sizeof(pciID));
+    PE_parse_boot_argn("rednavi_accel2_wc", &stream, sizeof(stream));
+    gStreamScanout = version_major == 25 && pciID == 0x7480 && stream == 1;
     // The probe kext brings the card up inside its own start() (PSP, SMU, GC, the queues) and registers its service at the very end. On the RX 7600 (2026-11-21), with this kext
     // installed, the probe's graphics ring was never executed (gfx-test ok 0, its scratch register never written, the MES graphics queue at step 4, so RADV saw no graphics queue);
     // on the same machine without this kext the same boot gave ok 1 and the queue at step 7. The family's start runs on another thread while the probe is still working on the

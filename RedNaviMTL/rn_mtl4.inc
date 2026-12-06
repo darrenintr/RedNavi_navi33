@@ -660,6 +660,22 @@ destinationBytesPerImage:(NSUInteger)imageBytes options:(MTLBlitOption)options {
     [blit generateMipmapsForTexture:texture];
     _stages |= MTLStageBlit;
 }
+- (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
+    rn_mtl4_require(_owner && _blit, @"Encoder has ended");
+    [_blit resetCommandsInBuffer:buffer withRange:range];
+    _stages |= MTLStageBlit;
+}
+- (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)source sourceRange:(NSRange)range
+                      destination:(id<MTLIndirectCommandBuffer>)destination destinationIndex:(NSUInteger)index {
+    rn_mtl4_require(_owner && _blit, @"Encoder has ended");
+    [_blit copyIndirectCommandBuffer:source sourceRange:range destination:destination destinationIndex:index];
+    _stages |= MTLStageBlit;
+}
+- (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
+    rn_mtl4_require(_owner && _blit, @"Encoder has ended");
+    [_blit optimizeIndirectCommandBuffer:buffer withRange:range];
+    _stages |= MTLStageBlit;
+}
 - (void)endEncoding {
     RNMetal4CommandBuffer *owner = _owner;
     @synchronized (owner.device) {
