@@ -547,6 +547,10 @@ clean:
 # Use HOST_CXX=g++ where Clang is unavailable; native kext builds still use CXX.
 test:
 	@mkdir -p build
+ifeq ($(shell uname -s),Darwin)
+	$(MAKE) build/rn_surface_writers_test
+	./build/rn_surface_writers_test
+endif
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic tests/host/scanout_rows_test.cpp -o build/scanout_rows_test
 	./build/scanout_rows_test
 	$(CC) -std=c11 -Wall -Wextra -Werror -IRedNavi tests/host/rn_uapi_contract_test.c -o build/rn_uapi_contract_test
@@ -838,6 +842,10 @@ check-kernel-psp-firmware:
 # no GPU hardware writes are performed by -fsyntax-only.
 check-kernel-rlc-autoload:
 	$(CXX) $(CXXFLAGS) -DRN_HAVE_NAVI33_MES_FW -DRN_ENABLE_NAVI33_RLC_AUTOLOAD_UNSAFE -Itests/compile -fsyntax-only RedNavi/kern_probe.cpp
+
+build/rn_surface_writers_test: tests/host/rn_surface_writers_test.m RedNaviMTL/rn_surface_writers.h RedNaviMTL/rn_surface_import_alias.h
+	@mkdir -p build
+	$(CC) -O3 -Wall -Wextra -Werror -fobjc-arc -IRedNaviMTL -framework Foundation $< -o $@
 
 # Optional Metal bridge unit test: needs the local Vulkan headers, no GPU.
 build/metal_descriptor_pool_test: tests/host/metal_descriptor_pool_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h $(RN_VK_SHADER_HEADERS) RedNaviMTL/rn_profile.h

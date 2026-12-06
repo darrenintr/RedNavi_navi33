@@ -6924,6 +6924,7 @@ static void rn_compile_async(BOOL heavy, void (^work)(void)) {
 @public
     NSMutableSet *reads, *writes, *heaps;
     NSMutableSet *wholeBufferReads, *wholeBufferWrites;
+    BOOL hasExactBufferReads, hasExactBufferWrites;
     NSMutableSet<RedNaviMTLTexture *> *surfaceReads;
     NSMutableSet<RedNaviMTLTexture *> *surfaceWrites;
     NSMutableSet *stagingUploads;
@@ -6949,8 +6950,6 @@ static void rn_compile_async(BOOL heavy, void (^work)(void)) {
         reads = [NSMutableSet new];
         writes = [NSMutableSet new];
         heaps = [NSMutableSet new];
-        wholeBufferReads = [NSMutableSet new];
-        wholeBufferWrites = [NSMutableSet new];
         surfaceReads = [NSMutableSet new];
         stagingUploads = [NSMutableSet new];
         bufferAccesses = [NSMutableArray new];
@@ -7280,6 +7279,9 @@ static void rn_frame_leave(RNFrameResources *frame) {
     [frameCondition unlock];
 }
 
+#include "rn_surface_writers.h"
+#include "rn_surface_import_alias.h"
+
 static BOOL rn_reserve_texture(RNFrameResources *frame, RedNaviMTLTexture *t, BOOL write) {
     if (!t) return YES;
     while (t->parent) t = t->parent;
@@ -7314,17 +7316,26 @@ static BOOL rn_buffer_range_valid(RedNaviMTLBuffer *b, NSUInteger offset, NSUInt
 static BOOL rn_reserve_buffer_span(RNFrameResources *frame, RedNaviMTLBuffer *b, BOOL write, NSUInteger offset, NSUInteger size, BOOL exact) {
     if (!b) return YES;
     if (b->userPtr && !b->userZeroCopy) return NO;
-    if (!exact) {
+    NSMutableSet *accesses = write ? frame->writes : frame->reads;
+    if (exact) {
+        if (write) frame->hasExactBufferWrites = YES;
+        else frame->hasExactBufferReads = YES;
+    } else if (!(write ? frame->hasExactBufferWrites : frame->hasExactBufferReads)) {
+        // Every buffer in this access set is whole so far. No second set
+        // is needed for the usual draw/dispatch-only frame.
+        if ([accesses containsObject:b]) return YES;
+    } else {
+        // Only mixed whole/range workloads need a separate membership index.
         NSMutableSet *whole = write ? frame->wholeBufferWrites : frame->wholeBufferReads;
+        if (!whole) {
+            whole = [NSMutableSet new];
+            for (RNBufferAccess *prior in frame->bufferAccesses)
+                if (!prior->exact && prior->write == write) [whole addObject:prior->buffer];
+            if (write) frame->wholeBufferWrites = whole;
+            else frame->wholeBufferReads = whole;
+        }
         if ([whole containsObject:b]) return YES;
         [whole addObject:b];
-    }
-    NSMutableSet *accesses = write ? frame->writes : frame->reads;
-    if (!exact && [accesses containsObject:b]) {
-        for (RNBufferAccess *existing in frame->bufferAccesses) {
-            if (existing->buffer == b && existing->write == write && !existing->exact)
-                return YES;
-        }
     }
     [accesses addObject:b];
     if (b->heapOwner) {
@@ -7642,11 +7653,12 @@ static RNFrameResources *rn_frame_resources(NSArray *records) {
     frame->firstWorkIndex = firstWork;
     frame->lastWorkIndex = lastWork;
     // A surface written through one texture and used through another has to pass through its memory in between (RNSurfaceSync): a frame is one segment.
-    for (RedNaviMTLTexture *written in frame->surfaceWrites) {
-        for (RedNaviMTLTexture *other in frame->surfaceWrites)
-            if (other != written && other->surfId == written->surfId && other->surfPlane == written->surfPlane) return nil;
+    if (frame->surfaceWrites.count) {
+        RNSurfaceWriters writers = {0};
+        for (RedNaviMTLTexture *written in frame->surfaceWrites)
+            if (rn_surface_writer_access(&writers, written, YES)) return nil;
         for (RedNaviMTLTexture *other in frame->surfaceReads)
-            if (other != written && other->surfId == written->surfId && other->surfPlane == written->surfPlane) return nil;
+            if (rn_surface_writer_access(&writers, other, NO)) return nil;
     }
     return frame;
 }
@@ -7893,69 +7905,80 @@ static void rn_frame_publish_signal(id record) {
 }
 
 typedef struct {
-    __unsafe_unretained RedNaviMTLTexture *stackTex[32];
-    rn_vk_host_copy stackCopies[32];
-    uint32_t stackSeeds[32];
-    uint64_t stackSharedGen[32];
-    rn_surface_digest stackDigests[32];
-    uint8_t stackDigestValid[32];
-    __unsafe_unretained RedNaviMTLTexture **tex;
+    __unsafe_unretained RedNaviMTLTexture *texture;
+    uint64_t sharedGen;
+    rn_surface_digest digest;
+    uint32_t seed;
+    BOOL digestValid;
+} RNDmaEntry;
+
+enum { RN_DMA_INLINE = 32 };
+typedef struct {
+    RNDmaEntry stackEntries[RN_DMA_INLINE];
+    rn_vk_host_copy stackCopies[RN_DMA_INLINE];
+    RNDmaEntry *entries;
     rn_vk_host_copy *copies;
-    uint32_t *seeds;
-    uint64_t *sharedGen;
-    rn_surface_digest *digests;
-    uint8_t *digestValid;
     unsigned count;
     size_t bytes;
     uint64_t started;
 } RNDmaImport;
 
-static void rn_free_dma_import(RNDmaImport *dma) {
-    if (dma->tex && dma->tex != dma->stackTex) free(dma->tex);
-    if (dma->copies && dma->copies != dma->stackCopies) free(dma->copies);
-    if (dma->seeds && dma->seeds != dma->stackSeeds) free(dma->seeds);
-    if (dma->sharedGen && dma->sharedGen != dma->stackSharedGen) free(dma->sharedGen);
-    if (dma->digests && dma->digests != dma->stackDigests) free(dma->digests);
-    if (dma->digestValid && dma->digestValid != dma->stackDigestValid) free(dma->digestValid);
-    dma->tex = NULL;
+static void rn_reset_dma_import(RNDmaImport *dma) {
+    dma->entries = NULL;
     dma->copies = NULL;
-    dma->seeds = NULL;
-    dma->sharedGen = NULL;
-    dma->digests = NULL;
-    dma->digestValid = NULL;
     dma->count = 0;
     dma->bytes = 0;
+    dma->started = 0;
+}
+
+static void rn_free_dma_import(RNDmaImport *dma) {
+    if (dma->entries != dma->stackEntries) free(dma->entries);
+    rn_reset_dma_import(dma);
+}
+
+// Only actual copies consume slots. On spill, allocate once for the remaining
+// worst case; keep the Vulkan copy descriptors contiguous after the metadata.
+static BOOL rn_append_dma_import(RNDmaImport *dma, size_t limit, RNDmaEntry entry,
+                                 rn_vk_host_copy copy, size_t bytes) {
+    if (dma->count >= limit || dma->count == UINT_MAX) return NO;
+    if (!dma->count) {
+        dma->entries = dma->stackEntries;
+        dma->copies = dma->stackCopies;
+    } else if (dma->count == RN_DMA_INLINE) {
+        _Static_assert(sizeof(RNDmaEntry) % _Alignof(rn_vk_host_copy) == 0, "DMA copy alignment");
+        const size_t stride = sizeof(RNDmaEntry) + sizeof(rn_vk_host_copy);
+        if (limit > SIZE_MAX / stride) return NO;
+        RNDmaEntry *entries = malloc(limit * stride);
+        if (!entries) return NO;
+        rn_vk_host_copy *copies = (rn_vk_host_copy *)(entries + limit);
+        memcpy(entries, dma->stackEntries, sizeof(dma->stackEntries));
+        memcpy(copies, dma->stackCopies, sizeof(dma->stackCopies));
+        dma->entries = entries;
+        dma->copies = copies;
+    }
+    dma->entries[dma->count] = entry;
+    dma->copies[dma->count++] = copy;
+    dma->bytes += bytes;
+    return YES;
 }
 
 static RNDmaImport *rn_move_dma_import(RNDmaImport *src) {
     if (!src || !src->count) return NULL;
-    RNDmaImport *dst = (RNDmaImport *)calloc(1, sizeof(*dst));
+    RNDmaImport *dst = malloc(sizeof(*dst));
     if (!dst) return NULL;
     dst->count = src->count;
     dst->bytes = src->bytes;
     dst->started = src->started;
-    if (src->tex == src->stackTex) {
-        memcpy(dst->stackTex, src->stackTex, src->count * sizeof(*dst->stackTex));
+    if (src->entries == src->stackEntries) {
+        memcpy(dst->stackEntries, src->stackEntries, src->count * sizeof(*dst->stackEntries));
         memcpy(dst->stackCopies, src->stackCopies, src->count * sizeof(*dst->stackCopies));
-        memcpy(dst->stackSeeds, src->stackSeeds, src->count * sizeof(*dst->stackSeeds));
-        memcpy(dst->stackSharedGen, src->stackSharedGen, src->count * sizeof(*dst->stackSharedGen));
-        memcpy(dst->stackDigests, src->stackDigests, src->count * sizeof(*dst->stackDigests));
-        memcpy(dst->stackDigestValid, src->stackDigestValid, src->count * sizeof(*dst->stackDigestValid));
-        dst->tex = dst->stackTex;
+        dst->entries = dst->stackEntries;
         dst->copies = dst->stackCopies;
-        dst->seeds = dst->stackSeeds;
-        dst->sharedGen = dst->stackSharedGen;
-        dst->digests = dst->stackDigests;
-        dst->digestValid = dst->stackDigestValid;
     } else {
-        dst->tex = src->tex;
+        dst->entries = src->entries;
         dst->copies = src->copies;
-        dst->seeds = src->seeds;
-        dst->sharedGen = src->sharedGen;
-        dst->digests = src->digests;
-        dst->digestValid = src->digestValid;
     }
-    memset(src, 0, sizeof(*src));
+    rn_reset_dma_import(src);
     return dst;
 }
 
@@ -7963,15 +7986,16 @@ static BOOL rn_finish_dma_import(RNDmaImport *dma, BOOL succeeded) {
     if (!dma->count) { rn_free_dma_import(dma); return YES; }
     BOOL unlockOk = YES;
     for (unsigned i = 0; i < dma->count; i++) {
-        RedNaviMTLTexture *t = dma->tex[i];
-        const uint64_t sgen = dma->sharedGen ? dma->sharedGen[i] : 0;
+        const RNDmaEntry *entry = &dma->entries[i];
+        RedNaviMTLTexture *t = entry->texture;
+        const uint64_t sgen = entry->sharedGen;
         const BOOL unlocked = sgen ? YES : (IOSurfaceUnlock(t->surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess);
         unlockOk &= unlocked;
         if (succeeded && unlocked) {
             int untrusted = 0;
             unsigned clean = 0;
             (void)rn_vk_image_surface_seed(t->img, NULL, &untrusted, &clean);
-            t->surfSeed = dma->seeds[i];
+            t->surfSeed = entry->seed;
             t->surfSeedValid = YES;
             t->seedUntrusted = untrusted != 0;
             t->seedClean = clean;
@@ -7981,12 +8005,12 @@ static BOOL rn_finish_dma_import(RNDmaImport *dma, BOOL succeeded) {
             } else {
                 rn_vk_image_set_shared_vram_gen(t->img, 0);
                 rn_vk_image_set_host_imported(t->img, 1);
-                if (dma->digestValid && dma->digestValid[i])
-                    rn_vk_image_set_host_digest(t->img, dma->digests[i].lo, dma->digests[i].hi, 1);
+                if (entry->digestValid)
+                    rn_vk_image_set_host_digest(t->img, entry->digest.lo, entry->digest.hi, 1);
                 else
                     rn_vk_image_set_host_digest(t->img, 0, 0, 0);
             }
-            rn_vk_image_set_surface_seed(t->img, dma->seeds[i], 1, untrusted, clean);
+            rn_vk_image_set_surface_seed(t->img, entry->seed, 1, untrusted, clean);
         }
     }
     rn_profile_end("import", "gpu_host_copy", dma->started, dma->bytes, succeeded && unlockOk ? 0 : -1);
@@ -7997,19 +8021,19 @@ static BOOL rn_finish_dma_import(RNDmaImport *dma, BOOL succeeded) {
 static BOOL rn_fallback_dma_import(RNDmaImport *dma) {
     // A published shared-VRAM generation can have stale CPU pixels. Abort
     // the import and release any read locks held by the other entries.
-    for (unsigned i = 0; dma->sharedGen && i < dma->count; i++) {
-        if (dma->sharedGen[i]) {
+    for (unsigned i = 0; i < dma->count; i++) {
+        if (dma->entries[i].sharedGen) {
             rn_finish_dma_import(dma, NO);
             return NO;
         }
     }
     BOOL ok = YES;
     for (unsigned i = 0; i < dma->count; i++)
-        ok &= IOSurfaceUnlock(dma->tex[i]->surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess;
+        ok &= IOSurfaceUnlock(dma->entries[i].texture->surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess;
     rn_profile_end("import", "gpu_host_copy", dma->started, dma->bytes, -1);
     for (unsigned i = 0; ok && i < dma->count; i++) {
-        if (![dma->tex[i] syncFromSurface]) { ok = NO; break; }
-        [dma->tex[i] syncFromBuffer];
+        if (![dma->entries[i].texture syncFromSurface]) { ok = NO; break; }
+        [dma->entries[i].texture syncFromBuffer];
     }
     rn_free_dma_import(dma);
     return ok;
@@ -8060,17 +8084,15 @@ static void rn_tile_scan_textures(id rec, void (^note)(RedNaviMTLTexture *, BOOL
 static void rn_tile_scan_nocopy(id rec, NSMutableSet *out);
 
 // Whether a texture is another texture of an IOSurface that a record before it wrote in this segment.
-static BOOL rn_surface_alias_of(RedNaviMTLTexture *t, NSOrderedSet<RedNaviMTLTexture *> *written) {
+static BOOL rn_surface_alias_of(RedNaviMTLTexture *t, RNSurfaceWriters *written) {
     while (t && t->parent) t = t->parent;
     if (!t || !t->surf) return NO;
-    for (RedNaviMTLTexture *w in written)
-        if (w != t && w->surf && w->surfId == t->surfId && w->surfPlane == t->surfPlane) return YES;
-    return NO;
+    return rn_surface_writer_access(written, t, NO);
 }
 
 // Whether a record uses such a texture. Every texture it has bound counts, read or written: a record that only overwrites the surface gets a boundary
 // it would not need, which costs a copy and not a wrong picture.
-static BOOL rn_record_uses_surface_alias(id rec, NSOrderedSet<RedNaviMTLTexture *> *written) {
+static BOOL rn_record_uses_surface_alias(id rec, RNSurfaceWriters *written) {
     if ([rec isKindOfClass:[RNRenderPass class]]) {
         RNRenderPass *rp = rec;
         for (unsigned i = 0; i < rp->nt; i++)
@@ -8151,6 +8173,8 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
     NSMutableSet<RedNaviMTLTexture *> *nonRenderWrites = nil;
     const BOOL trackCpuReads = hostImportEnabled || gpuShare || rn_env_flags()->skipScanoutSourceReadback;
     const BOOL trackNonRenderWrites = gpuShare || rn_env_flags()->skipScanoutSourceReadback || rn_env_flags()->gpuWriteback;
+    RNSurfaceWriters writers = {0};
+    RNSurfaceWriters *segmentWriters = splitter ? &writers : NULL;
     [surfWritten removeAllObjects];
     [outDisallowSharedExport removeAllObjects];
     void (^note)(RedNaviMTLTexture *, BOOL, BOOL) = ^(RedNaviMTLTexture *t, BOOL read, BOOL written) {
@@ -8162,7 +8186,10 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
             if (!surfRead) surfRead = [NSMutableOrderedSet orderedSet];
             [surfRead addObject:t];
         }
-        if (written) [surfWritten addObject:t];
+        if (written) {
+            [surfWritten addObject:t];
+            if (segmentWriters && t->surf) rn_surface_writer_access(segmentWriters, t, YES);
+        }
     };
     const RNEnvFlags *env = rn_env_flags();
     const BOOL canDefer = deferred && first < records.count &&
@@ -8172,8 +8199,9 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
     for (NSUInteger idx = first; idx < records.count; idx++) {
         id rec = records[idx];
         if (rn_sync_record(rec)) break;
-        if (splitter && surfWritten.count && rn_record_uses_surface_alias(rec, surfWritten)) {
+        if (writers.count && rn_record_uses_surface_alias(rec, &writers)) {
             [splitter insertSurfaceSyncAtIndex:idx];
+            if (rn_profile_start()) rn_profile_emit("segment_split", "iosurface_alias", 0, 0, 0, -1);
             break;
         }
         if ([rec isKindOfClass:[RNRenderPass class]]) {
@@ -8282,28 +8310,9 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
     }
     rn_vk *vk = rn_vk_shared();
     const NSUInteger maxDma = (hostImportEnabled || gpuShare) ? surfRead.count : 0;
-    RNDmaImport localDma = {0};
+    RNDmaImport localDma;
     RNDmaImport *dma = canDefer ? deferred : &localDma;
-    memset(dma, 0, sizeof(*dma));
-    if (maxDma > 32) {
-        dma->tex = (__unsafe_unretained RedNaviMTLTexture **)calloc(maxDma, sizeof(*dma->tex));
-        dma->copies = (rn_vk_host_copy *)calloc(maxDma, sizeof(*dma->copies));
-        dma->seeds = (uint32_t *)calloc(maxDma, sizeof(*dma->seeds));
-        dma->sharedGen = (uint64_t *)calloc(maxDma, sizeof(*dma->sharedGen));
-        dma->digests = (rn_surface_digest *)calloc(maxDma, sizeof(*dma->digests));
-        dma->digestValid = (uint8_t *)calloc(maxDma, sizeof(*dma->digestValid));
-        if (!dma->tex || !dma->copies || !dma->seeds || !dma->sharedGen || !dma->digests || !dma->digestValid) {
-            rn_free_dma_import(dma);
-            return NO;
-        }
-    } else if (maxDma) {
-        dma->tex = dma->stackTex;
-        dma->copies = dma->stackCopies;
-        dma->seeds = dma->stackSeeds;
-        dma->sharedGen = dma->stackSharedGen;
-        dma->digests = dma->stackDigests;
-        dma->digestValid = dma->stackDigestValid;
-    }
+    rn_reset_dma_import(dma);
     BOOL ok = YES;
     BOOL dmaHasWritten = NO;
     unsigned largeAuditsThisSeg = 0;
@@ -8311,6 +8320,7 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
     const BOOL gpuWriteback = rn_env_flags()->gpuWriteback;
     const BOOL gpuExport = sharedSurface && rn_can_export_shared_surface();
     const BOOL rwImport = rn_env_flags()->iosurfaceRwImport;
+    RNSurfaceImportAliases importAliases = {0};
     for (RedNaviMTLTexture *texture in surfAll) {
         texture->sharedReserveState = 0;
         texture->sharedReserveBuf = NULL;
@@ -8322,19 +8332,14 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
                 continue;
             }
             const BOOL writtenInSeg = [surfWritten containsObject:texture];
-            const BOOL readOnlyInSeg = !writtenInSeg && ![cpuReads containsObject:texture];
-            BOOL aliasedInSeg = NO;
-            if (writtenInSeg) {
-                for (RedNaviMTLTexture *other in surfAll)
-                    if (other != texture && other->surf && other->surfId == texture->surfId) { aliasedInSeg = YES; break; }
-            }
+            const BOOL cpuRead = [cpuReads containsObject:texture];
             const size_t surfaceBytes = (size_t)texture->w * texture->h * texture->texel;
             const BOOL alwaysHashDma = surfaceBytes <= RN_DMA_HASH_ALWAYS_BYTES;
             const BOOL needPixelCheck = rn_surface_requires_pixel_check((uint32_t)texture->w, (uint32_t)texture->h);
-            const BOOL tryShared = gpuShare && ![cpuReads containsObject:texture] && rn_texture_supports_shared_surface(texture);
-            const BOOL allowDma = readOnlyInSeg || (rwImport && !aliasedInSeg && ![cpuReads containsObject:texture]);
-            const BOOL useDMA = hostImportEnabled && allowDma && !needPixelCheck &&
-                !rn_vk_image_host_import_refused(texture->img);
+            const BOOL tryShared = gpuShare && !cpuRead && rn_texture_supports_shared_surface(texture);
+            const BOOL useDMA = hostImportEnabled && !needPixelCheck && !cpuRead &&
+                (!writtenInSeg || rwImport) && !rn_vk_image_host_import_refused(texture->img) &&
+                (!writtenInSeg || !rn_import_has_alias(&importAliases, surfAll, texture));
             // Lock-free seed check: avoid an IOSurfaceLock/Unlock and kernel QUERY round-trip when
             // the GPU, previously-imported shared VRAM generation, content-verified host DMA, or
             // host mirror already matches the live IOSurface seed.
@@ -8445,15 +8450,13 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
                         ok = NO;
                         break;
                     }
+                    if (!rn_append_dma_import(dma, maxDma,
+                        (RNDmaEntry){.texture = texture, .sharedGen = gen, .seed = seed},
+                        (rn_vk_host_copy){texture->img, vramBuf, (size_t)texture->w * texture->texel, 0}, surfaceBytes)) {
+                        ok = NO;
+                        break;
+                    }
                     rn_vk_image_clear_gpu_seed(texture->img);
-                    dma->tex[dma->count] = texture;
-                    dma->copies[dma->count] = (rn_vk_host_copy){texture->img, vramBuf, (size_t)texture->w * texture->texel, 0};
-                    dma->seeds[dma->count] = seed;
-                    dma->sharedGen[dma->count] = gen;
-                    dma->digests[dma->count] = (rn_surface_digest){0, 0};
-                    dma->digestValid[dma->count] = 0;
-                    dma->bytes += surfaceBytes;
-                    dma->count++;
                     continue;
                 }
             }
@@ -8549,15 +8552,15 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
                         curDigest = rn_surface_content_hash(planeSrc, texture->surfPitch, rowBytes, texture->h);
                         hasDigest = YES;
                     }
+                    if (!rn_append_dma_import(dma, maxDma,
+                        (RNDmaEntry){.texture = texture, .seed = seed, .digest = curDigest, .digestValid = hasDigest},
+                        (rn_vk_host_copy){texture->img, buf, pitch, offset}, surfaceBytes)) {
+                        // This read lock has not been transferred to the batch.
+                        IOSurfaceUnlock(texture->surf, kIOSurfaceLockReadOnly, NULL);
+                        ok = NO;
+                        break;
+                    }
                     rn_vk_image_clear_gpu_seed(texture->img);
-                    dma->tex[dma->count] = texture;
-                    dma->copies[dma->count] = (rn_vk_host_copy){texture->img, buf, pitch, offset};
-                    dma->seeds[dma->count] = seed;
-                    dma->sharedGen[dma->count] = 0;
-                    dma->digests[dma->count] = curDigest;
-                    dma->digestValid[dma->count] = hasDigest ? 1 : 0;
-                    dma->bytes += surfaceBytes;
-                    dma->count++;
                     // Only block DMA deferral when encodeHostExports could take an IOSurface
                     // write lock on this same surface while deferredDma still holds the read lock.
                     if (writtenInSeg && gpuWriteback && rn_surface_uses_gpu_writeback(texture, rn_env_flags()) &&
@@ -8609,8 +8612,8 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
     }
     if (!ok) {
         for (unsigned i = 0; i < dma->count; i++)
-            if (!dma->sharedGen || !dma->sharedGen[i])
-                IOSurfaceUnlock(dma->tex[i]->surf, kIOSurfaceLockReadOnly, NULL);
+            if (!dma->entries[i].sharedGen)
+                IOSurfaceUnlock(dma->entries[i].texture->surf, kIOSurfaceLockReadOnly, NULL);
         rn_free_dma_import(dma);
         return NO;
     }
@@ -11300,7 +11303,7 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
                                 rn_quarantine_retain_object(target, YES, (size_t)target->w * target->h * target->texel);
                             if (retiredDma) {
                                 for (unsigned i = 0; i < retiredDma->count; i++) {
-                                    RedNaviMTLTexture *t = retiredDma->tex[i];
+                                    RedNaviMTLTexture *t = retiredDma->entries[i].texture;
                                     rn_quarantine_retain_object(t, YES, (size_t)t->w * t->h * t->texel);
                                 }
                                 rn_free_dma_import(retiredDma);
