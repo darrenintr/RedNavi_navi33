@@ -235,7 +235,7 @@ static _Atomic long g_late_candidates, g_late_rewrapped; static _Atomic unsigned
 // The seed of the surfaces. The comparison of every surface against its host copy is the largest cost of the plug-in, and the seed says
 // whether the content of a surface moved. One comparison in RN_SEED_SAMPLE is done even when the fast path would skip it: the audit of the
 // seed keeps running, and a writer that changes the pixels without moving the seed is caught.
-#define RN_SEED_SAMPLE 16
+#define RN_SEED_SAMPLE 128
 static _Atomic unsigned long g_seed_sample;
 #define RN_SEED_WARMUP 8                              // the comparisons of a surface that prove its seed: the fast path waits for them, per surface
 #define RN_DMA_HASH_ALWAYS_BYTES (256u << 10)         // small host-DMA surfaces are cheap to content-hash on every same-seed read
@@ -9219,14 +9219,16 @@ static BOOL rn_texture_has_external_surface(RedNaviMTLTexture *t) {
 // SkyLight calls these before handing a composed surface to CoreDisplay.
 - (void)commitAndWaitUntilSubmitted {
     const BOOL externalHandoff = [self hasExternalHandoff];
-    [self commit];
+    // When we must wait for completion before returning anyway, allow surface
+    // recording/submission inline on the calling thread to avoid a GCD thread hop.
+    [self commitAllowSurfaceInline:externalHandoff];
     // Any command buffer producing an external IOSurface, scanout frame or
     // drawable handoff must complete before the external consumer reads it (ADA-007).
     if (!executionQueue || externalHandoff) [self waitUntilCompleted];
     else [self waitUntilScheduled];
 }
 - (void)commitAndWaitUntilScheduled { [self commit]; [self waitUntilScheduled]; }
-- (void)commitAndWaitUntilCompleted { [self commit]; [self waitUntilCompleted]; }
+- (void)commitAndWaitUntilCompleted { [self commitAllowSurfaceInline:YES]; [self waitUntilCompleted]; }
 // The first version runs everything at commit, so a drawable is presented at the end of commit.
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
     RNEventOp *o = [RNEventOp new]; o->event = (RedNaviMTLSharedEvent *)event; o->value = value; [records addObject:o];
@@ -10268,7 +10270,8 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
 }
 // Private: AppleMetalOpenGLRenderer commits with it (it also keeps the buffer for the renderer's own bookkeeping, which needs nothing here).
 - (void)commitAndHold { [self commit]; }
-- (void)commit {
+- (void)commit { [self commitAllowSurfaceInline:NO]; }
+- (void)commitAllowSurfaceInline:(BOOL)allowSurfaceInline {
     os_unfair_lock_lock(&stateLock);
     if (submitted) {
         os_unfair_lock_unlock(&stateLock);
@@ -10319,7 +10322,7 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
                 if ((frame->hasFence && !frame->gpuDependencySafe) || (frame->hasCompute && self->presents.count)) frame = nil;
             }
             preFrame = frame;
-            if (frame && !frame->leadingWaits.count && !frame->hasSurface && [frameRecording tryLock]) {
+            if (frame && !frame->leadingWaits.count && (allowSurfaceInline || !frame->hasSurface) && [frameRecording tryLock]) {
                 RNFrameResources *entered = rn_frame_try_enter(frame);
                 if (entered) {
                     if (rn_frame_dependency_failed(entered)) [self fail:@"a GPU dependency's producer failed"];
@@ -14523,6 +14526,28 @@ void rn_compute_install(Class k, Class sup) {
     }), rm4 ? method_getTypeEncoding(rm4) : "v40@0:8@16Q24@?32");
     // Mesh / Object render pipeline states (Metal 3, VK_EXT_mesh_shader).
     {
+        SEL rmSync0 = sel_registerName("newRenderPipelineStateWithMeshDescriptor:error:");
+        Method mSync0 = class_getInstanceMethod(sup, rmSync0);
+        imp_desc_err oSync0 = mSync0 ? (imp_desc_err)method_getImplementation(mSync0) : NULL;
+        class_addMethod(k, rmSync0, imp_implementationWithBlock(^uintptr_t(id self, id desc, NSError **error) {
+            if (!rn_gate()) return oSync0 ? oSync0(self, rmSync0, desc, error) : 0;
+            return (uintptr_t)CFBridgingRetain(rn_mesh_pso_from_descriptor((id<MTLDevice>)self, desc, 0, NULL, error));
+        }), mSync0 ? method_getTypeEncoding(mSync0) : "@32@0:8@16^@24");
+
+        SEL rmAsync0 = sel_registerName("newRenderPipelineStateWithMeshDescriptor:completionHandler:");
+        Method mAsync0 = class_getInstanceMethod(sup, rmAsync0);
+        imp_desc_handler oAsync0 = mAsync0 ? (imp_desc_handler)method_getImplementation(mAsync0) : NULL;
+        class_addMethod(k, rmAsync0, imp_implementationWithBlock(^void(id self, id desc, void (^handler)(id, NSError *)) {
+            if (!rn_gate()) { if (oAsync0) oAsync0(self, rmAsync0, desc, (id)handler); return; }
+            id descCopy = [desc copy];
+            void (^handlerCopy)(id, NSError *) = [handler copy];
+            rn_compile_async(YES, ^{
+                NSError *error = nil;
+                id p = rn_mesh_pso_from_descriptor((id<MTLDevice>)self, descCopy, 0, NULL, &error);
+                if (handlerCopy) handlerCopy(p, error);
+            });
+        }), mAsync0 ? method_getTypeEncoding(mAsync0) : "v32@0:8@16@?24");
+
         SEL rmSync = sel_registerName("newRenderPipelineStateWithMeshDescriptor:options:reflection:error:");
         Method mSync = class_getInstanceMethod(sup, rmSync);
         imp_desc_opt_refl_err oSync = mSync ? (imp_desc_opt_refl_err)method_getImplementation(mSync) : NULL;
@@ -15561,6 +15586,29 @@ void rn_compute_install(Class k, Class sup) {
             if (handlerCopy) handlerCopy(p, refl, error);
         });
     }), cm7 ? method_getTypeEncoding(cm7) : "v40@0:8@16Q24@?32");
+    // CoreAnimation (CA::OGL::MetalContext::get_compute_pipeline, e.g. compute_average_luma on macOS 26)
+    // calls the 2-arg SPI selector directly; _MTLDevice forwards it to [self compiler] rather than
+    // newComputePipelineStateWithDescriptor:options:reflection:error:, which returned nil with error=nil.
+    SEL cs10 = sel_registerName("newComputePipelineStateWithDescriptor:error:");
+    Method cm10 = class_getInstanceMethod(sup, cs10);
+    imp_desc_err o10p = cm10 ? (imp_desc_err)method_getImplementation(cm10) : NULL;
+    class_addMethod(k, cs10, imp_implementationWithBlock(^uintptr_t(id self, MTLComputePipelineDescriptor *desc, NSError **error) {
+        if (!rn_gate()) return o10p ? o10p(self, cs10, (id)desc, error) : 0;
+        return (uintptr_t)CFBridgingRetain(rn_archive_compute_pipeline((id<MTLDevice>)self, desc, 0, NULL, error));
+    }), cm10 ? method_getTypeEncoding(cm10) : "@32@0:8@16^@24");
+    SEL cs11 = sel_registerName("newComputePipelineStateWithDescriptor:completionHandler:");
+    Method cm11 = class_getInstanceMethod(sup, cs11);
+    imp_desc_handler o11p = cm11 ? (imp_desc_handler)method_getImplementation(cm11) : NULL;
+    class_addMethod(k, cs11, imp_implementationWithBlock(^void(id self, MTLComputePipelineDescriptor *desc, void (^handler)(id, NSError *)) {
+        if (!rn_gate()) { if (o11p) o11p(self, cs11, (id)desc, (id)handler); return; }
+        MTLComputePipelineDescriptor *descCopy = [desc copy];
+        void (^handlerCopy)(id, NSError *) = [handler copy];
+        rn_compile_async(YES, ^{
+            NSError *error = nil;
+            id p = rn_archive_compute_pipeline((id<MTLDevice>)self, descCopy, 0, NULL, &error);
+            if (handlerCopy) handlerCopy(p, error);
+        });
+    }), cm11 ? method_getTypeEncoding(cm11) : "v32@0:8@16@?24");
     SEL cs8 = sel_registerName("newComputePipelineStateWithDescriptor:options:reflection:error:");
     Method cm8 = class_getInstanceMethod(sup, cs8);
     imp_c_opt_refl_err o8p = cm8 ? (imp_c_opt_refl_err)method_getImplementation(cm8) : NULL;

@@ -1848,6 +1848,48 @@ static void test_desktop_ui_spi_fixes(void) {
     // Even after rn_compute_install attaches rn_add_default_resolver to RedNaviMTLTexture,
     // respondsToSelector:@selector(length) must still answer NO.
     assert(![rootTex respondsToSelector:@selector(length)]);
+
+    // 9. CoreAnimation's 2-arg compute descriptor SPI (e.g. compute_average_luma on macOS 26)
+    //    and mesh descriptor convenience selectors must be installed directly on the device class
+    //    so _MTLDevice does not bypass RedNaviMTL via [self compiler].
+    const char *const descSels[] = {
+        "newComputePipelineStateWithDescriptor:error:",
+        "newComputePipelineStateWithDescriptor:completionHandler:",
+        "newRenderPipelineStateWithMeshDescriptor:error:",
+        "newRenderPipelineStateWithMeshDescriptor:completionHandler:",
+    };
+    for (size_t i = 0; i < sizeof(descSels) / sizeof(descSels[0]); i++) {
+        assert(class_getInstanceMethod(stitchDevCls, sel_registerName(descSels[i])) != NULL);
+    }
+    RedNaviMTLFunction *lumaFn = [RedNaviMTLFunction new];
+    lumaFn->name = @"compute_average_luma";
+    lumaFn->type = MTLFunctionTypeKernel;
+    lumaFn->dev = (id<MTLDevice>)probeDev;
+    MTLComputePipelineDescriptor *lumaDesc = [MTLComputePipelineDescriptor new];
+    lumaDesc.label = @"CA compute_average_luma";
+    lumaDesc.computeFunction = (id<MTLFunction>)lumaFn;
+    NSError *lumaErr = nil;
+    id directLumaPso = rn_archive_compute_pipeline((id<MTLDevice>)probeDev, lumaDesc, 0, NULL, &lumaErr);
+    assert(directLumaPso != nil && [directLumaPso isKindOfClass:[RedNaviMTLComputePipelineState class]]);
+    assert([((id<MTLComputePipelineState>)directLumaPso).label isEqualToString:@"CA compute_average_luma"]);
+    if (rn_gate()) {
+        lumaErr = nil;
+        id lumaPso = ((id (*)(id, SEL, id, NSError **))objc_msgSend)(
+            probeDev, sel_registerName("newComputePipelineStateWithDescriptor:error:"), lumaDesc, &lumaErr);
+        assert(lumaPso != nil && [lumaPso isKindOfClass:[RedNaviMTLComputePipelineState class]]);
+        assert([((id<MTLComputePipelineState>)lumaPso).label isEqualToString:@"CA compute_average_luma"]);
+        dispatch_semaphore_t lumaDone = dispatch_semaphore_create(0);
+        __block id asyncLumaPso = nil;
+        void (^lumaHandler)(id, NSError *) = ^(id pso, NSError *e) {
+            (void)e;
+            asyncLumaPso = pso;
+            dispatch_semaphore_signal(lumaDone);
+        };
+        ((void (*)(id, SEL, id, id))objc_msgSend)(
+            probeDev, sel_registerName("newComputePipelineStateWithDescriptor:completionHandler:"), lumaDesc, lumaHandler);
+        assert(dispatch_semaphore_wait(lumaDone, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+        assert(asyncLumaPso != nil && [asyncLumaPso isKindOfClass:[RedNaviMTLComputePipelineState class]]);
+    }
 }
 
 @interface RNHostFakeGLFunction : NSObject {
