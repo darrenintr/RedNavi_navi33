@@ -870,13 +870,10 @@ NS_ASSUME_NONNULL_BEGIN
             [buffers addObject:buffer];
         }
         NSMutableArray<RNMetal4Recording *> *batch = [NSMutableArray arrayWithCapacity:count];
-        NSMutableSet<id<MTLAllocation>> *queueAllocations = [NSMutableSet new];
-        for (RNMetal4ResidencySet *set in _residencySets) [queueAllocations addObjectsFromArray:[set committedAllocations]];
+        NSArray *queueSnapshots = rn_residency_snapshots(nil, _residencySets);
         for (RNMetal4CommandBuffer *buffer in buffers) {
             RNMetal4Recording *item = buffer->recording;
-            NSMutableSet<id<MTLAllocation>> *allocations = [queueAllocations mutableCopy];
-            for (RNMetal4ResidencySet *set in item->residencySets) [allocations addObjectsFromArray:[set committedAllocations]];
-            item->commands->residencyAllocations = allocations.allObjects;
+            item->commands->residencySnapshots = rn_residency_snapshots(queueSnapshots, item->residencySets);
             [item->residencySets removeAllObjects];
             [batch addObject:item];
             buffer->recording = nil;
@@ -925,13 +922,10 @@ NS_ASSUME_NONNULL_BEGIN
             [buffers addObject:buffer];
         }
         NSMutableArray<RNMetal4Recording *> *batch = [NSMutableArray arrayWithCapacity:count];
-        NSMutableSet<id<MTLAllocation>> *queueAllocations = [NSMutableSet new];
-        for (RNMetal4ResidencySet *set in _residencySets) [queueAllocations addObjectsFromArray:[set committedAllocations]];
+        NSArray *queueSnapshots = rn_residency_snapshots(nil, _residencySets);
         for (RNMetal4CommandBuffer *buffer in buffers) {
             RNMetal4Recording *item = buffer->recording;
-            NSMutableSet<id<MTLAllocation>> *allocations = [queueAllocations mutableCopy];
-            for (RNMetal4ResidencySet *set in item->residencySets) [allocations addObjectsFromArray:[set committedAllocations]];
-            item->commands->residencyAllocations = allocations.allObjects;
+            item->commands->residencySnapshots = rn_residency_snapshots(queueSnapshots, item->residencySets);
             [item->residencySets removeAllObjects];
             [batch addObject:item];
             buffer->recording = nil;

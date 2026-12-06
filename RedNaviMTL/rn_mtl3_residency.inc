@@ -20,7 +20,7 @@ API_AVAILABLE(macos(15.0))
 @property (readonly) id<MTLDevice> device;
 @property (readonly) NSString *label;
 - (instancetype)initWithDevice:(id<MTLDevice>)device label:(NSString *)label capacity:(NSUInteger)capacity;
-- (NSArray<id<MTLAllocation>> *)committedAllocations;
+- (NSArray<NSArray<id<MTLAllocation>> *> *)committedSnapshots;
 - (BOOL)isResident;
 @end
 
@@ -40,7 +40,7 @@ static BOOL rn_mtl3_allocation_belongs_to(id<MTLAllocation> allocation, id<MTLDe
 
 @implementation RedNaviMTLResidencySet {
     NSMutableOrderedSet<id<MTLAllocation>> *_pending;
-    NSArray<id<MTLAllocation>> *_committed;
+    NSArray<NSArray<id<MTLAllocation>> *> *_committedSnapshots;
     uint64_t _allocatedSize;
     BOOL _resident;
 }
@@ -49,15 +49,14 @@ static BOOL rn_mtl3_allocation_belongs_to(id<MTLAllocation> allocation, id<MTLDe
         _device = device;
         _label = [label copy];
         _pending = [NSMutableOrderedSet orderedSetWithCapacity:MIN(capacity, (NSUInteger)65536)];
-        _committed = @[];
     }
     return self;
 }
 - (NSArray<id<MTLAllocation>> *)allAllocations {
-    @synchronized (self) { return _pending.array; }
+    @synchronized (self) { return [_pending.array copy]; }
 }
-- (NSArray<id<MTLAllocation>> *)committedAllocations {
-    @synchronized (self) { return _committed; }
+- (NSArray<NSArray<id<MTLAllocation>> *> *)committedSnapshots {
+    @synchronized (self) { return _committedSnapshots; }
 }
 - (NSUInteger)allocationCount {
     @synchronized (self) { return _pending.count; }
@@ -101,9 +100,10 @@ static BOOL rn_mtl3_allocation_belongs_to(id<MTLAllocation> allocation, id<MTLDe
 }
 - (void)commit {
     @synchronized (self) {
-        _committed = _pending.array;
+        NSArray<id<MTLAllocation>> *members = [_pending.array copy];
+        _committedSnapshots = members.count ? @[members] : nil;
         uint64_t size = 0;
-        for (id<MTLAllocation> allocation in _committed) {
+        for (id<MTLAllocation> allocation in members) {
             if (![allocation isKindOfClass:[RedNaviMTLHeap class]] &&
                 [allocation respondsToSelector:@selector(heap)]) {
                 id<MTLHeap> heap = [(id<MTLResource>)allocation heap];
@@ -130,6 +130,22 @@ static RedNaviMTLResidencySet *rn_mtl3_check_residency_set(id<MTLDevice> device,
     rn_mtl3_require([set isKindOfClass:[RedNaviMTLResidencySet class]] && set.device == device,
                     @"Residency set belongs to another device");
     return (RedNaviMTLResidencySet *)set;
+}
+
+// Submission only needs to retain the allocations, not enumerate them. Keep
+// immutable generations alive, even if the application recommits a set while
+// the command buffer is in flight. Cost depends on sets, not allocations.
+API_AVAILABLE(macos(15.0))
+static NSArray *rn_residency_snapshots(NSArray *base, NSSet<RedNaviMTLResidencySet *> *sets) {
+    if (!sets.count) return base;
+    if (!base && sets.count == 1) return [sets.anyObject committedSnapshots];
+    NSMutableArray *snapshots = [base mutableCopy] ?: [NSMutableArray arrayWithCapacity:sets.count];
+    for (RedNaviMTLResidencySet *set in sets) {
+        NSArray *snapshot = [set committedSnapshots].firstObject;
+        if (snapshot && [snapshots indexOfObjectIdenticalTo:snapshot] == NSNotFound)
+            [snapshots addObject:snapshot];
+    }
+    return snapshots.count ? [snapshots copy] : nil;
 }
 
 #endif

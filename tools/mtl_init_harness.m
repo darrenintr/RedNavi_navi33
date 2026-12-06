@@ -30,6 +30,8 @@
 #include <fcntl.h>
 
 int rn_mtl_color_planes(id<MTLDevice> device, const char *clip);
+int rn_mtl_atlas_bench(id<MTLDevice> device);
+int rn_mtl_residency_bench(id<MTLDevice> device);
 
 static void handler(int sig, siginfo_t *si, void *uc_) {
     ucontext_t *uc = uc_;
@@ -2131,6 +2133,13 @@ static int metal4RenderTest(id<MTLDevice> device, BOOL testDepthStencil, BOOL te
 
 int main(int argc, char **argv) {
     @autoreleasepool {
+        const BOOL atlas = argc == 3 && !strcmp(argv[2], "--atlas-updates");
+        const BOOL residency = argc == 3 && !strcmp(argv[2], "--residency-submit");
+        if ((atlas || residency) && !strcmp(argv[1], "system")) {
+            id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+            printf("system Metal: %s (%s)\n", device.name.UTF8String ?: "none", device ? object_getClassName(device) : "-");
+            return atlas ? rn_mtl_atlas_bench(device) : rn_mtl_residency_bench(device);
+        }
         const char *sdf = getenv("RN_SIM_SDF_FRAGMENT");
         const BOOL mask = getenv("RN_SIM_MASK_PSO") != NULL, astc = getenv("RN_SIM_ASTC_PIXELS") != NULL || getenv("RN_SIM_SRGB_BLUR") != NULL;
         const BOOL simReplay = mask || astc || sdf;
@@ -2163,7 +2172,9 @@ int main(int argc, char **argv) {
             setenv("RN_VK_EAGER_TEXTURE_READBACK", "1", 1);
         NSBundle *b = [NSBundle bundleWithPath:path];
         NSError *e = nil;
-        printf("bundle load: %d\n", [b loadAndReturnError:&e]);
+        const BOOL loaded = [b loadAndReturnError:&e];
+        printf("bundle load: %d\n", loaded);
+        if ((atlas || residency) && !loaded) return 1;
         if (getenv("RN_VK_SELFTEST")) {
             // RADV inside this process, with Metal loaded: the bundle's rn_vk_selftest (RedNaviMTL/rn_vk.c)
             NSString *exe = [b executablePath];
@@ -2192,6 +2203,8 @@ int main(int argc, char **argv) {
         if (r) {
             printf("class %s, conforms to MTLDevice: %d\n", class_getName(object_getClass(r)), [r conformsToProtocol:@protocol(MTLDevice)]);
             printf("name: %s\n", [[r name] UTF8String]);
+            if (atlas) return rn_mtl_atlas_bench(r);
+            if (residency) return rn_mtl_residency_bench(r);
             if (getenv("RN_METAL4_TRANSFER_TEST") || getenv("RN_METAL4_COMPUTE_TEST") ||
                 getenv("RN_METAL4_RENDER_TEST") || getenv("RN_METAL4_DEPTH_STENCIL_TEST") ||
                 getenv("RN_METAL4_TEXTURE_BLIT_TEST") || getenv("RN_METAL4_INDIRECT_DRAW_TEST")) {

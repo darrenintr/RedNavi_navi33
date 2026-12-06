@@ -35,6 +35,25 @@ default boot/auth-daemon restriction. The existing global gate 2 needs no
 per-app variable. Enumeration probes the device; a Vulkan logical device is
 created on first use. Neither mode accelerates a software-only OpenGL renderer.
 
+With gate 1, native apps declaring the Games category (or a game subcategory)
+in `LSApplicationCategoryType` now implicitly request the device. This applies
+to the main game app, not arbitrary child executables. The implicit request
+requires a readable bundle allowlist and honors the same shared-file exclusions
+as an explicit request. Untagged games can still use `RN_METAL_REQUEST=1`.
+
+Web games use the **browser GPU process**, not a per-site Metal permission.
+WebKit's GPU process is already listed. To check Safari without a game server,
+run `open -a Safari tools/webgl2_probe.html` from the checkout. The page
+compiles shaders, draws a triangle and checks a pixel; passing does not prove
+which GPU rendered it. If it fails, check for a driver load denial:
+
+```sh
+/usr/bin/log show --last 5m --style compact --predicate 'process == "com.apple.WebKit.GPU" AND eventMessage CONTAINS "RedNaviMTLDriver" AND eventMessage CONTAINS "sandbox blocked mmap"'
+```
+
+A matching denial occurs before the driver admission code runs. Neither
+gate 2 nor adding game URLs to an allowlist fixes that loader restriction.
+
 Tile shaders are experimental. Leave `RN_MTL_TILE_SHADERS` unset for desktop
 use: QuartzCore uses its non-tile blur path. `RN_MTL_TILE_SHADERS=1` opts an
 individual test process into tile pipelines if the translator provides them.
@@ -47,6 +66,9 @@ for each revision, using the same SwiftShader ICD directory (`DIR` contains
 `libvulkan_radeon.dylib` pointing to `libvk_swiftshader.dylib`). The workload
 validates the output of every frame and reports recording and completion
 p50/p95 separately. It does not measure display presentation or game FPS.
+
+For Metal command submission and partial IOSurface updates, see the
+[checked A/B results and reproduction commands](docs/architecture/metal-performance.md).
 
 ## Credits & Contributors
 - **Helemen7** — Project founder, kernel display architecture, Metal/RADV translation layer.
