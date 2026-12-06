@@ -42,7 +42,7 @@
     X(CreateQueryPool) X(DestroyQueryPool) X(CmdResetQueryPool) X(CmdWriteTimestamp) X(CmdBeginQuery) X(CmdEndQuery) X(CmdCopyQueryPoolResults) X(GetQueryPoolResults) \
     X(CreateImage) X(DestroyImage) X(GetImageMemoryRequirements) X(GetImageSubresourceLayout) X(BindImageMemory) X(CreateImageView) X(DestroyImageView) X(CreateSampler) X(DestroySampler) \
     X(CmdCopyBuffer) X(CmdFillBuffer) X(CmdCopyBufferToImage) X(CmdCopyImageToBuffer) X(CmdCopyImage) X(CmdClearColorImage) X(CmdClearDepthStencilImage) X(CmdResolveImage) X(CmdBlitImage) X(CreateRenderPass) X(CreateRenderPass2) X(DestroyRenderPass) X(CreateFramebuffer) X(DestroyFramebuffer) \
-    X(CreateGraphicsPipelines) X(CmdBeginRenderPass) X(CmdEndRenderPass) X(CmdBeginRenderPass2) X(CmdEndRenderPass2) X(CmdSetViewport) X(CmdSetScissor) X(CmdDraw) X(CmdDrawIndirect) X(CmdDrawIndexedIndirect) X(CmdBindVertexBuffers) X(CmdSetBlendConstants) X(CmdSetStencilReference) X(CmdSetStencilCompareMask) X(CmdSetStencilWriteMask) X(CmdSetDepthBias) X(CmdBindIndexBuffer) X(CmdDrawIndexed)
+    X(CreateGraphicsPipelines) X(CmdBeginRenderPass) X(CmdEndRenderPass) X(CmdBeginRenderPass2) X(CmdEndRenderPass2) X(CmdSetViewport) X(CmdSetScissor) X(CmdDraw) X(CmdDrawIndirect) X(CmdDrawIndexedIndirect) X(CmdBindVertexBuffers) X(CmdSetBlendConstants) X(CmdSetStencilReference) X(CmdSetStencilCompareMask) X(CmdSetStencilWriteMask) X(CmdSetDepthBias) X(CmdSetDepthBounds) X(CmdBindIndexBuffer) X(CmdDrawIndexed)
 
 typedef struct {
     VkDescriptorPool handle;
@@ -133,6 +133,7 @@ struct rn_vk {
     VkBool32 independentBlend;
     VkBool32 textureCompressionBC;
     VkBool32 depthClamp;
+    VkBool32 depthBounds;
     VkBool32 fillModeNonSolid;
     VkBool32 alphaToOne;
     VkBool32 mirrorClampToEdge;
@@ -167,6 +168,7 @@ struct rn_vk {
     uint32_t gpuCoreCount;
     uint32_t timestampValidBits;
     float maxAnisotropy;
+    float maxSamplerLodBias;
     int orderedColorBlend;
     VkBool32 sampleRateShading;               // the core feature is enabled on the device
     uint32_t maxComputeInvocations, maxComputeLocalSize[3], maxComputeGroupCount[3];   // props.limits, for the checks of every dispatch
@@ -289,6 +291,7 @@ struct rn_vk {
     PFN_vkCmdSetDepthTestEnableEXT CmdSetDepthTestEnableEXT;
     PFN_vkCmdSetDepthWriteEnableEXT CmdSetDepthWriteEnableEXT;
     PFN_vkCmdSetDepthCompareOpEXT CmdSetDepthCompareOpEXT;
+    PFN_vkCmdSetDepthBoundsTestEnableEXT CmdSetDepthBoundsTestEnableEXT;
     PFN_vkCmdSetStencilTestEnableEXT CmdSetStencilTestEnableEXT;
     PFN_vkCmdSetStencilOpEXT CmdSetStencilOpEXT;
     PFN_vkCmdSetPrimitiveRestartEnableEXT CmdSetPrimitiveRestartEnableEXT;
@@ -1281,12 +1284,14 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
     want.shaderInt16 = have.shaderInt16;
     want.samplerAnisotropy = have.samplerAnisotropy;
     vk->maxAnisotropy = have.samplerAnisotropy ? props.limits.maxSamplerAnisotropy : 1.0f;
+    vk->maxSamplerLodBias = props.limits.maxSamplerLodBias;
     want.shaderImageGatherExtended = have.shaderImageGatherExtended;
     want.shaderClipDistance = have.shaderClipDistance;
     want.shaderCullDistance = have.shaderCullDistance;
     want.wideLines = have.wideLines;
     want.sampleRateShading = vk->sampleRateShading = have.sampleRateShading;
     want.depthClamp = vk->depthClamp = have.depthClamp;
+    want.depthBounds = vk->depthBounds = have.depthBounds;
     want.fillModeNonSolid = vk->fillModeNonSolid = have.fillModeNonSolid;
     want.alphaToOne = vk->alphaToOne = have.alphaToOne;
     want.multiViewport = vk->multiViewport = have.multiViewport;
@@ -1529,6 +1534,7 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
         probeOut->supports_dynamic_vstride = edsMaybe;
         probeOut->supports_occlusion_query = vk->occlusionQueryPrecise != 0;
         probeOut->supports_multi_viewport = (vk->multiViewport != 0 && edsMaybe) ? 1 : 0;
+        probeOut->supports_depth_bounds = vk->depthBounds != 0;
         if (vk->GetPhysicalDeviceFormatProperties) {
             VkFormatProperties d24p;
             vk->GetPhysicalDeviceFormatProperties(vk->pd, VK_FORMAT_D24_UNORM_S8_UINT, &d24p);
@@ -1827,6 +1833,8 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
         if (!vk->CmdSetDepthWriteEnableEXT) vk->CmdSetDepthWriteEnableEXT = (PFN_vkCmdSetDepthWriteEnableEXT)vk->GetDeviceProcAddr(vk->dev, "vkCmdSetDepthWriteEnable");
         vk->CmdSetDepthCompareOpEXT = (PFN_vkCmdSetDepthCompareOpEXT)vk->GetDeviceProcAddr(vk->dev, "vkCmdSetDepthCompareOpEXT");
         if (!vk->CmdSetDepthCompareOpEXT) vk->CmdSetDepthCompareOpEXT = (PFN_vkCmdSetDepthCompareOpEXT)vk->GetDeviceProcAddr(vk->dev, "vkCmdSetDepthCompareOp");
+        vk->CmdSetDepthBoundsTestEnableEXT = (PFN_vkCmdSetDepthBoundsTestEnableEXT)vk->GetDeviceProcAddr(vk->dev, "vkCmdSetDepthBoundsTestEnableEXT");
+        if (!vk->CmdSetDepthBoundsTestEnableEXT) vk->CmdSetDepthBoundsTestEnableEXT = (PFN_vkCmdSetDepthBoundsTestEnableEXT)vk->GetDeviceProcAddr(vk->dev, "vkCmdSetDepthBoundsTestEnable");
         vk->CmdSetStencilTestEnableEXT = (PFN_vkCmdSetStencilTestEnableEXT)vk->GetDeviceProcAddr(vk->dev, "vkCmdSetStencilTestEnableEXT");
         if (!vk->CmdSetStencilTestEnableEXT) vk->CmdSetStencilTestEnableEXT = (PFN_vkCmdSetStencilTestEnableEXT)vk->GetDeviceProcAddr(vk->dev, "vkCmdSetStencilTestEnable");
         vk->CmdSetStencilOpEXT = (PFN_vkCmdSetStencilOpEXT)vk->GetDeviceProcAddr(vk->dev, "vkCmdSetStencilOpEXT");
@@ -2182,12 +2190,22 @@ static int host_memory_type(rn_vk *vk, uint32_t bits) {
 
 static int image_cache_purge(rn_vk *vk);
 
+static int set_buffer_address(rn_vk *vk, rn_vk_buffer *buffer);
+static int rn_vk_supports_buffer_address_internal(const rn_vk *vk) {
+    return vk && vk->bufferDeviceAddress && vk->GetBufferDeviceAddress;
+}
+
 static VkResult allocate_host_memory(rn_vk *vk, const char *kind, uint64_t size, uint32_t memoryTypeBits,
                                      uint32_t *outType, VkDeviceMemory *outMem) {
     const int mt = host_memory_type(vk, memoryTypeBits);
     if (mt < 0) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    const VkMemoryAllocateFlagsInfo flags = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+        .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+    };
     VkMemoryAllocateInfo mai = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = rn_vk_supports_buffer_address_internal(vk) ? &flags : NULL,
         .allocationSize = size,
         .memoryTypeIndex = (uint32_t)mt,
     };
@@ -2257,8 +2275,13 @@ static int slab_alloc(rn_vk *vk, VkMemoryRequirements mr, int mapped, int recove
         const int mt = device_local_memory_type(vk, mr.memoryTypeBits);
         if (mt < 0) { free(slab); return 0; }
         slab->type = (uint32_t)mt;
+        const VkMemoryAllocateFlagsInfo flags = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+            .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+        };
         const VkMemoryAllocateInfo mai = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = rn_vk_supports_buffer_address_internal(vk) ? &flags : NULL,
             .allocationSize = slabSize,
             .memoryTypeIndex = slab->type,
         };
@@ -2478,7 +2501,9 @@ rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes) {
     if (!b) return NULL;
     b->size = requested;
     b->capacity = bytes;
+    const int addressable = rn_vk_supports_buffer_address_internal(vk);
     VkBufferCreateInfo bci = buffer_info(bytes);
+    if (addressable) bci.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     if (vk->CreateBuffer(vk->dev, &bci, NULL, &b->buf) != VK_SUCCESS) goto fail;
     VkMemoryRequirements mr;
     vk->GetBufferMemoryRequirements(vk->dev, b->buf, &mr);
@@ -2488,6 +2513,7 @@ rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes) {
         if (vk->BindBufferMemory(vk->dev, b->buf, slab->memory, b->slabRegion.offset) != VK_SUCCESS) goto fail;
         b->map = (uint8_t *)slab->map + b->slabRegion.offset;
         b->inVram = (vk->mp.memoryTypes[slab->type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+        if (addressable) (void)set_buffer_address(vk, b);
         return b;
     }
     uint32_t mt = 0;
@@ -2498,6 +2524,7 @@ rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes) {
     if (vk->BindBufferMemory(vk->dev, b->buf, b->mem, 0) != VK_SUCCESS) goto fail;
     if (map_memory(vk, "buffer", b->mem, mr.size, &b->map) != VK_SUCCESS) goto fail;
     b->inVram = (vk->mp.memoryTypes[mt].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+    if (addressable) (void)set_buffer_address(vk, b);
     return b;
 fail:
     rn_vk_buffer_destroy(vk, b);
@@ -2510,7 +2537,9 @@ static rn_vk_buffer *create_private_buffer(rn_vk *vk, size_t bytes, int requireV
     b->size = bytes;
     b->deviceLocal = 1;
     mark_buffer_needs_zero(vk, b);
+    const int addressable = rn_vk_supports_buffer_address_internal(vk);
     VkBufferCreateInfo bci = buffer_info(bytes);
+    if (addressable) bci.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     if (vk->CreateBuffer(vk->dev, &bci, NULL, &b->buf) != VK_SUCCESS) goto fail;
     VkMemoryRequirements mr;
     vk->GetBufferMemoryRequirements(vk->dev, b->buf, &mr);
@@ -2524,11 +2553,17 @@ static rn_vk_buffer *create_private_buffer(rn_vk *vk, size_t bytes, int requireV
         b->slab = slab;
         if (vk->BindBufferMemory(vk->dev, b->buf, slab->memory, b->slabRegion.offset) != VK_SUCCESS) goto fail;
         b->inVram = (vk->mp.memoryTypes[slab->type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+        if (addressable) (void)set_buffer_address(vk, b);
         return b;
     }
     const int mt = device_local_memory_type(vk, mr.memoryTypeBits);
     if (mt < 0) goto fail;
+    const VkMemoryAllocateFlagsInfo flags = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+        .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+    };
     VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = addressable ? &flags : NULL,
         .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)mt};
     VkResult ar = allocate_memory(vk, "private_buffer", &mai, &b->mem);
     if (ar != VK_SUCCESS && !requireVram && image_cache_purge(vk)) ar = allocate_memory(vk, "private_buffer", &mai, &b->mem);
@@ -2540,6 +2575,7 @@ static rn_vk_buffer *create_private_buffer(rn_vk *vk, size_t bytes, int requireV
     }
     if (vk->BindBufferMemory(vk->dev, b->buf, b->mem, 0) != VK_SUCCESS) goto fail;
     b->inVram = (vk->mp.memoryTypes[memoryType].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+    if (addressable) (void)set_buffer_address(vk, b);
     return b;
 fail:
     rn_vk_buffer_destroy(vk, b);
@@ -2909,6 +2945,14 @@ static VkSamplerCreateInfo sampler_info(const rn_vk *vk, const rn_vk_sampler_des
         si.compareEnable = VK_TRUE;
         si.compareOp = (VkCompareOp)d->compare_op;
     }
+    if (!d->pixel_coords && d->lod_bias != 0.0f) {
+        float bias = d->lod_bias;
+        if (vk && vk->maxSamplerLodBias > 0.0f) {
+            if (bias > vk->maxSamplerLodBias) bias = vk->maxSamplerLodBias;
+            if (bias < -vk->maxSamplerLodBias) bias = -vk->maxSamplerLodBias;
+        }
+        si.mipLodBias = bias;
+    }
     if (!d->pixel_coords && vk && vk->maxAnisotropy > 1.0f && d->max_anisotropy > 1.0f) {
         si.anisotropyEnable = VK_TRUE;
         si.maxAnisotropy = d->max_anisotropy > vk->maxAnisotropy ? vk->maxAnisotropy : d->max_anisotropy;
@@ -2936,6 +2980,9 @@ int rn_vk_supports_zero_divisor(const rn_vk *vk) { return vk && vk->vertexZeroDi
 int rn_vk_supports_provoking_vertex(const rn_vk *vk) { return vk && vk->provokingVertexLast != 0; }
 int rn_vk_supports_multi_viewport(const rn_vk *vk) {
     return vk && vk->multiViewport != 0 && vk->eds && vk->CmdSetViewportWithCountEXT && vk->CmdSetScissorWithCountEXT;
+}
+int rn_vk_supports_depth_bounds(const rn_vk *vk) {
+    return vk && vk->depthBounds != 0 && vk->CmdSetDepthBounds != NULL;
 }
 static int occlusion_commands(const rn_vk *vk) {
     return vk && vk->CreateQueryPool && vk->DestroyQueryPool && vk->CmdResetQueryPool && vk->CmdBeginQuery && vk->CmdEndQuery && vk->CmdCopyQueryPoolResults;
@@ -3041,6 +3088,7 @@ static rn_vk_sampler_desc canonical_sampler_desc(const rn_vk_sampler_desc *d) {
     k.compare_op = k.compare_enable ? d->compare_op : 0;
     k.max_anisotropy = d->max_anisotropy <= 1.0f ? 0.0f : d->max_anisotropy;
     k.reduction_mode = d->reduction_mode <= 2 ? d->reduction_mode : 0;
+    k.lod_bias = (k.pixel_coords || d->lod_bias == 0.0f) ? 0.0f : d->lod_bias;
     return k;
 }
 
@@ -6213,6 +6261,8 @@ struct rn_vk_render {
     uint8_t attachmentless;
     uint8_t dynamicState;
     uint8_t dynamicPrimRestart;
+    uint8_t dynamicDepthBounds;
+    uint8_t depthBoundsTest;
     uint8_t topology;
     uint8_t frontClockwise;
     VkCullModeFlags cullMode;
@@ -6471,10 +6521,16 @@ rn_vk_render *rn_vk_render_create(rn_vk *vk, const rn_vk_render_desc *d) {
     VkPipelineDepthStencilStateCreateInfo zs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
         .depthTestEnable = (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0, .depthWriteEnable = d->depth.depth_write != 0,
         .depthCompareOp = d->depth.depth_compare, .stencilTestEnable = d->depth.stencil_test && (aspects & VK_IMAGE_ASPECT_STENCIL_BIT),
-        .front = stencil_state(&d->depth.front), .back = stencil_state(&d->depth.back)};
+        .front = stencil_state(&d->depth.front), .back = stencil_state(&d->depth.back),
+        .minDepthBounds = 0.0f, .maxDepthBounds = 1.0f};
+    r->dynamicDepthBounds = (r->dynamicState && vk->depthBounds && r->depthFormat != VK_FORMAT_UNDEFINED &&
+                             vk->CmdSetDepthBoundsTestEnableEXT && vk->CmdSetDepthBounds) ? 1 : 0;
+    r->depthBoundsTest = (!r->dynamicDepthBounds && d->depth_bounds_test && vk->depthBounds &&
+                          r->depthFormat != VK_FORMAT_UNDEFINED && vk->CmdSetDepthBounds) ? 1 : 0;
+    if (r->depthBoundsTest) zs.depthBoundsTestEnable = VK_TRUE;
     VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
         .flags = r->n_in && vk->orderedFetch ? VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT : 0, .attachmentCount = r->nt, .pAttachments = cba};
-    VkDynamicState dyn[20];
+    VkDynamicState dyn[24];
     uint32_t ndyn = 0;
     if (r->multiViewport) {
         dyn[ndyn++] = VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT_EXT;
@@ -6496,11 +6552,17 @@ rn_vk_render *rn_vk_render_create(rn_vk *vk, const rn_vk_render_desc *d) {
             dyn[ndyn++] = VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT;
             dyn[ndyn++] = VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT;
             dyn[ndyn++] = VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT;
+            if (r->dynamicDepthBounds) {
+                dyn[ndyn++] = VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE_EXT;
+                dyn[ndyn++] = VK_DYNAMIC_STATE_DEPTH_BOUNDS;
+            }
             dyn[ndyn++] = VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE_EXT;
             dyn[ndyn++] = VK_DYNAMIC_STATE_STENCIL_OP_EXT;
             dyn[ndyn++] = VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK;
             dyn[ndyn++] = VK_DYNAMIC_STATE_STENCIL_WRITE_MASK;
         }
+    } else if (r->depthBoundsTest) {
+        dyn[ndyn++] = VK_DYNAMIC_STATE_DEPTH_BOUNDS;
     }
     VkPipelineDynamicStateCreateInfo ds = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
         .dynamicStateCount = ndyn, .pDynamicStates = dyn};
@@ -8782,6 +8844,13 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
             vk_err(vk, "draw %u has %u viewports and %u scissors, which this pipeline cannot use", d, draw->nviewports, draw->nscissors);
             return 5;
         }
+        if (draw->has_depth_bounds && (p->depthAspects & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+            !(draw->depth_bounds[0] == 0.0f && draw->depth_bounds[1] == 1.0f)) {
+            if (!p->dynamicDepthBounds && !p->depthBoundsTest) {
+                vk_err(vk, "draw %u requires Vulkan depthBounds support", d);
+                return 5;
+            }
+        }
         for (unsigned i = 0; i < nt; i++) {
             const VkFormat tf = targets[i].image ? targets[i].image->fmt : VK_FORMAT_UNDEFINED;
             if (p->fmts[i] != tf) {
@@ -9089,14 +9158,14 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
     int queryActive = 0;
     uint32_t queryMode = 0, noccUsed = 0;
     uint64_t queryOff = 0;
-    int pipeValid = 0, dynValid = 0, primRestartValid = 0, depthDynValid = 0, vpValid = 0, blendValid = 0, dsRefValid = 0;
-    int prevDynPipe = 0, prevMultiVp = 0;
+    int pipeValid = 0, dynValid = 0, primRestartValid = 0, depthDynValid = 0, depthBoundsValid = 0, vpValid = 0, blendValid = 0, dsRefValid = 0;
+    int prevDynPipe = 0, prevMultiVp = 0, prevDynDepthBounds = 0;
     VkPipeline lastPipe = VK_NULL_HANDLE;
     unsigned lastPIdx = 0;
     VkBool32 lastPrimRestart = VK_FALSE;
     VkCullModeFlags lastCull = 0;
     VkFrontFace lastFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-    VkBool32 lastDepthTest = VK_FALSE, lastDepthWrite = VK_FALSE, lastStencilTest = VK_FALSE;
+    VkBool32 lastDepthTest = VK_FALSE, lastDepthWrite = VK_FALSE, lastStencilTest = VK_FALSE, lastDepthBoundsEnable = VK_FALSE;
     VkCompareOp lastDepthCmp = VK_COMPARE_OP_ALWAYS;
     rn_vk_depth_state lastDepthState = {0};
     VkViewport lastVp = {0};
@@ -9104,6 +9173,7 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
     float lastBlendColor[4] = {0};
     uint32_t lastStencilRef[2] = {0};
     float lastDepthBias[3] = {0};
+    float lastDepthBounds[2] = {0.0f, 1.0f};
     VkPipelineLayout lastPL = VK_NULL_HANDLE;
     VkDescriptorSet lastSet[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
     uint32_t vbufBoundMask = 0;
@@ -9130,7 +9200,7 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
             vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
                 0, 1, &visible, 0, NULL, 0, NULL);
             vk->CmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
-            pipeValid = dynValid = primRestartValid = depthDynValid = vpValid = blendValid = dsRefValid = 0;
+            pipeValid = dynValid = primRestartValid = depthDynValid = depthBoundsValid = vpValid = blendValid = dsRefValid = 0;
             lastPL = VK_NULL_HANDLE;
             lastSet[0] = lastSet[1] = lastSet[2] = VK_NULL_HANDLE;
             vbufBoundMask = 0;
@@ -9184,10 +9254,12 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
             vk->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, dr->pipe->pipe);
             if (pipeValid) {
                 if (!dr->pipe->dynamicState || !prevDynPipe) dynValid = primRestartValid = depthDynValid = 0;
+                if (dr->pipe->dynamicDepthBounds != prevDynDepthBounds) depthBoundsValid = 0;
                 if (dr->pipe->multiViewport || prevMultiVp) vpValid = 0;
             }
             lastPipe = dr->pipe->pipe;
             prevDynPipe = dr->pipe->dynamicState;
+            prevDynDepthBounds = dr->pipe->dynamicDepthBounds;
             prevMultiVp = dr->pipe->multiViewport;
             pipeValid = 1;
         }
@@ -9352,6 +9424,32 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
                 lastDepthBias[2] = clamp;
             }
             dsRefValid = 1;
+            if (dr->pipe->dynamicDepthBounds) {
+                const VkBool32 hasDepth = (dr->pipe->depthAspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 ? VK_TRUE : VK_FALSE;
+                const VkBool32 wantDB = (hasDepth && dr->has_depth_bounds &&
+                    !(dr->depth_bounds[0] == 0.0f && dr->depth_bounds[1] == 1.0f)) ? VK_TRUE : VK_FALSE;
+                const float minB = wantDB ? dr->depth_bounds[0] : 0.0f;
+                const float maxB = wantDB ? dr->depth_bounds[1] : 1.0f;
+                if (!depthBoundsValid || wantDB != lastDepthBoundsEnable) {
+                    vk->CmdSetDepthBoundsTestEnableEXT(cb, wantDB);
+                    lastDepthBoundsEnable = wantDB;
+                }
+                if (!depthBoundsValid || minB != lastDepthBounds[0] || maxB != lastDepthBounds[1]) {
+                    vk->CmdSetDepthBounds(cb, minB, maxB);
+                    lastDepthBounds[0] = minB;
+                    lastDepthBounds[1] = maxB;
+                }
+                depthBoundsValid = 1;
+            } else if (dr->pipe->depthBoundsTest && vk->CmdSetDepthBounds) {
+                const float minB = dr->has_depth_bounds ? dr->depth_bounds[0] : 0.0f;
+                const float maxB = dr->has_depth_bounds ? dr->depth_bounds[1] : 1.0f;
+                if (!depthBoundsValid || minB != lastDepthBounds[0] || maxB != lastDepthBounds[1]) {
+                    vk->CmdSetDepthBounds(cb, minB, maxB);
+                    lastDepthBounds[0] = minB;
+                    lastDepthBounds[1] = maxB;
+                }
+                depthBoundsValid = 1;
+            }
         }
         for (unsigned i = 0; i < dr->pipe->nvl; i++) {
             const unsigned bind = dr->pipe->vlbind[i];

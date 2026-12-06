@@ -865,12 +865,6 @@ static BOOL rn_mtl4_enabled(NSError * _Nullable * _Nullable error) {
 }
 
 static void rn_mtl4_install(Class cls) {
-    Protocol *allocation = objc_getProtocol("MTLAllocation");
-    if (allocation) {
-        class_addProtocol([RedNaviMTLBuffer class], allocation);
-        class_addProtocol([RedNaviMTLTexture class], allocation);
-        class_addProtocol([RedNaviMTLHeap class], allocation);
-    }
     // The Objective-C new method family hands the caller a retained result.
     class_addMethod(cls, @selector(newMTL4CommandQueue), imp_implementationWithBlock(^uintptr_t(id device) {
         return rn_mtl4_enabled(NULL) ?
@@ -971,12 +965,6 @@ static void rn_mtl4_install(Class cls) {
             return 0;
         }
         return (uintptr_t)CFBridgingRetain([[RNMetal4Compiler alloc] initWithDevice:device label:descriptor.label]);
-    }), "@@:@^@");
-    class_addMethod(cls, @selector(newResidencySetWithDescriptor:error:),
-                    imp_implementationWithBlock(^uintptr_t(id device, MTLResidencySetDescriptor *descriptor, NSError * _Nullable * _Nullable error) {
-        if (!rn_mtl4_enabled(error)) return 0;
-        return (uintptr_t)CFBridgingRetain([[RNMetal4ResidencySet alloc] initWithDevice:device
-            label:descriptor.label capacity:descriptor.initialCapacity]);
     }), "@@:@^@");
 }
 

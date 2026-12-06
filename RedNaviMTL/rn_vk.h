@@ -35,6 +35,7 @@ typedef struct {
     int supports_dynamic_vstride;
     int supports_occlusion_query;
     int supports_multi_viewport;
+    int supports_depth_bounds;
     int supports_ordered_fetch;
     int supports_d24s8;
     int supports_fp16;
@@ -155,6 +156,7 @@ int rn_vk_supports_vertex_divisor(const rn_vk *vk);
 int rn_vk_supports_zero_divisor(const rn_vk *vk);
 int rn_vk_supports_provoking_vertex(const rn_vk *vk);
 int rn_vk_supports_multi_viewport(const rn_vk *vk);
+int rn_vk_supports_depth_bounds(const rn_vk *vk);
 int rn_vk_supports_occlusion_query(const rn_vk *vk);
 int rn_vk_supports_sampler_reduction_mode(const rn_vk *vk);
 int rn_vk_supports_depth_stencil_resolve(const rn_vk *vk);
@@ -306,6 +308,7 @@ typedef struct {
     uint32_t compare_enable, compare_op; // VkCompareOp when compare_enable != 0
     float max_anisotropy;                // >1.0 enables anisotropic filtering when supported
     uint32_t reduction_mode;             // 0 weighted average, 1 min, 2 max (VK_EXT_sampler_filter_minmax)
+    float lod_bias;                      // MTLSamplerDescriptor.lodBias (macOS 26 / Metal 4)
 } rn_vk_sampler_desc;
 rn_vk_sampler *rn_vk_sampler_create(rn_vk *vk, const rn_vk_sampler_desc *d);
 void rn_vk_sampler_destroy(rn_vk *vk, rn_vk_sampler *s);
@@ -394,6 +397,7 @@ typedef struct {
     uint8_t dynamic_vstride;                           // VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE_EXT
     uint8_t attachmentless;                            // 0 color + 0 depth attachments (renderTargetWidth/Height)
     uint8_t dynamic_state;                             // VK_EXT_extended_dynamic_state (+2): topology, cull, front face, depth/stencil dynamic per draw
+    uint8_t depth_bounds_test;                         // non-dynamic fallback: enable depthBoundsTestEnable when device supports depthBounds
     uint32_t vs_required_subgroup_size;                // Vulkan 1.3 subgroupSizeControl: 0 = driver default, else pinned width
     uint32_t fs_required_subgroup_size;                // Vulkan 1.3 subgroupSizeControl: 0 = driver default, else pinned width
 } rn_vk_render_desc;
@@ -436,6 +440,8 @@ typedef struct {
     int has_blend_color; float blend_color[4];
     int barrier_before;
     float depth_bias[3];                               // constant, slope, clamp
+    uint8_t has_depth_bounds;                          // setDepthTestMinBound:maxBound: active
+    float depth_bounds[2];                             // [minBound, maxBound]
     rn_vk_ds ds;                                       // used when the pipeline and the pass have a depth attachment (upstream)
     rn_vk_buffer *index_buffer; uint64_t index_offset; int index32; int32_t base_vertex;   // indexed draw: vertex_count is the index count
     uint64_t index_length;                            // 0: bind the remaining buffer. Otherwise, bind this bounded range.
