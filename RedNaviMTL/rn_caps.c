@@ -198,7 +198,8 @@ static void rn_caps_init(void) {
     rn_caps_add_limit("linearTextureArrayAlignmentSlice", 0, RN_CAPS_STATIC);
     rn_caps_add_limit("iosurfaceTextureAlignmentBytes", 16, RN_CAPS_STATIC);
     rn_caps_add_limit("iosurfaceReadOnlyTextureAlignmentBytes", 16, RN_CAPS_STATIC);
-    rn_caps_add_limit("minConstantBufferAlignmentBytes", 32, RN_CAPS_STATIC);
+    rn_caps_add_limit("minConstantBufferAlignmentBytes",
+        limits->buffer_offset_alignment > 32 ? limits->buffer_offset_alignment : 32, RN_CAPS_PROBE);
     rn_caps_add_limit("minBufferNoCopyAlignmentBytes", 4096, RN_CAPS_STATIC);
     rn_caps_add_limit("maxComputeThreadgroupMemoryAlignmentBytes", 16, RN_CAPS_STATIC);
 

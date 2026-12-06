@@ -15,7 +15,7 @@
 # The file is the configuration of OpenCore on the stick. A copy of it is kept beside it before
 # every change. The change needs a restart of the machine to take effect.
 set -eu
-CFG=${RN_OC_CONFIG:-/Volumes/HACKINTOSH/EFI/OC/config.plist}
+CFG=${RN_OC_CONFIG:-/Volumes/EFI/OC/config.plist}
 KEY='NVRAM.Add.7C436110-AB2A-4BBB-A880-FE41995C9F82.boot-args'
 MODE=${1:-show}
 [ -f "$CFG" ] || { echo "no configuration at $CFG" >&2; exit 1; }

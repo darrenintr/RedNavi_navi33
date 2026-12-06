@@ -1830,6 +1830,21 @@
       "classification_basis": "name-pattern and source scan"
     },
     {
+      "id": "host.rn_frame_stats",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/rn_frame_stats_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
       "id": "host.navi33_pm_suspend",
       "area": "services",
       "kinds": [
@@ -1873,6 +1888,23 @@
       "lane": "host",
       "run": {
         "binary": "build/rn_vk_video_encode_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.rn_air_abi",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "boundary",
+        "concurrency"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/rn_air_abi_test"
       },
       "timeout_seconds": 60,
       "expected": "pass",
@@ -2513,6 +2545,86 @@
       "lane": "host",
       "run": {
         "shell": "python3 -I tests/host/decode_discovery_test.py"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.rn_repo_lint_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p 'rn_repo_lint_test.py'"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.rn_commit_lint_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p 'rn_commit_lint_test.py'"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.rn_air_verify_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p 'rn_air_verify_test.py'"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.rn_kernel_safety_gates_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p 'rn_kernel_safety_gates_test.py'"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.invocation44",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 tools/rn_repo_lint.py --all"
       },
       "timeout_seconds": 120,
       "expected": "pass",
@@ -3487,6 +3599,21 @@
       "lane": "hardware-offscreen",
       "run": {
         "preflight": "texture-pressure"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "curated; invocation parsed from scripts/rn_metal_preflight.sh"
+    },
+    {
+      "id": "hw.offscreen.compositor-shadow",
+      "area": "display",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "pixel-exact",
+      "lane": "hardware-offscreen",
+      "run": {
+        "preflight": "compositor-shadow"
       },
       "timeout_seconds": 120,
       "expected": "pass",

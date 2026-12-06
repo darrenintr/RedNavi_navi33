@@ -194,8 +194,9 @@ static BOOL rn_gate(void) {
             }
         }
         if (bootGate < 0) bootGate = rn_ioreg_metal_gate();
-        const BOOL listed = rn_gate_default_allowlist(name);
-        const BOOL chromiumGpu = !listed && rn_gate_default_chromium_gpu(name);
+        const BOOL needsAllowlist = bootGate != 2 && bootGate != 0;
+        const BOOL listed = needsAllowlist && rn_gate_default_allowlist(name);
+        const BOOL chromiumGpu = needsAllowlist && !listed && rn_gate_default_chromium_gpu(name);
         const BOOL inAllowlist = listed || chromiumGpu;
         const BOOL bootCritical = rn_is_boot_critical_daemon(name);
         const rn_shared_on_state sharedOn = rn_read_shared_on_state("/Users/Shared/rednavi-on", name);
@@ -204,8 +205,9 @@ static BOOL rn_gate(void) {
             rn_log("admission: process %s excluded by per-process denylist", name);
         else if (bootCritical && !envCompute && sharedOn != RN_SHARED_ON_LISTED)
             rn_log("admission: boot/auth daemon %s excluded by default safety policy", name);
-        on = rn_gate_eval_safe(offFilePresent, envCompute, bootGate, inAllowlist, bootCritical, sharedOn, denyFile);
-        if (on && chromiumGpu && !rn_gate_eval_safe(offFilePresent, envCompute, bootGate, NO, bootCritical, sharedOn, denyFile))
+        const char *request = getenv("RN_METAL_REQUEST");
+        on = rn_gate_eval_request(offFilePresent, envCompute, request, bootGate, inAllowlist, bootCritical, sharedOn, denyFile);
+        if (on && chromiumGpu && !rn_gate_eval_request(offFilePresent, envCompute, request, bootGate, NO, bootCritical, sharedOn, denyFile))
             rn_log("admission: process %s admitted as a Chromium GPU process (--type=gpu-process)", name);
     });
     return on;
@@ -13822,6 +13824,7 @@ static id rn_render_pso_from_descriptor(id<MTLDevice> dev, MTLRenderPipelineDesc
 }
 @end
 
+static BOOL rn_archive_requires_hit(MTLPipelineOption options, NSError * _Nullable * _Nullable error);
 #include "rn_mtl3_mesh_tess.inc"
 #include "rn_mtl3_tile.inc"
 
@@ -14298,23 +14301,21 @@ void rn_compute_install(Class k, Class sup) {
         Method mSync = class_getInstanceMethod(sup, rmSync);
         imp_desc_opt_refl_err oSync = mSync ? (imp_desc_opt_refl_err)method_getImplementation(mSync) : NULL;
         class_addMethod(k, rmSync, imp_implementationWithBlock(^uintptr_t(id self, id desc, NSUInteger options, MTLRenderPipelineReflection * __autoreleasing *reflection, NSError **error) {
-            (void)options;
             if (!rn_gate()) return oSync ? oSync(self, rmSync, desc, options, reflection, error) : 0;
-            return (uintptr_t)CFBridgingRetain(rn_mesh_pso_from_descriptor((id<MTLDevice>)self, desc, reflection, error));
+            return (uintptr_t)CFBridgingRetain(rn_mesh_pso_from_descriptor((id<MTLDevice>)self, desc, options, reflection, error));
         }), mSync ? method_getTypeEncoding(mSync) : "@48@0:8@16Q24^@32^@40");
 
         SEL rmAsync = sel_registerName("newRenderPipelineStateWithMeshDescriptor:options:completionHandler:");
         Method mAsync = class_getInstanceMethod(sup, rmAsync);
         imp_desc_opt_handler oAsync = mAsync ? (imp_desc_opt_handler)method_getImplementation(mAsync) : NULL;
         class_addMethod(k, rmAsync, imp_implementationWithBlock(^void(id self, id desc, NSUInteger options, void (^handler)(id, id, NSError *)) {
-            (void)options;
             if (!rn_gate()) { if (oAsync) oAsync(self, rmAsync, desc, options, (id)handler); return; }
             id descCopy = [desc copy];
             void (^handlerCopy)(id, id, NSError *) = [handler copy];
             rn_compile_async(YES, ^{
                 NSError *error = nil;
                 MTLRenderPipelineReflection *refl = nil;
-                id p = rn_mesh_pso_from_descriptor((id<MTLDevice>)self, descCopy, &refl, &error);
+                id p = rn_mesh_pso_from_descriptor((id<MTLDevice>)self, descCopy, options, &refl, &error);
                 if (handlerCopy) handlerCopy(p, refl, error);
             });
         }), mAsync ? method_getTypeEncoding(mAsync) : "v40@0:8@16Q24@?32");

@@ -67,6 +67,8 @@ CHECK_LAYOUT(rn_uc_dcn_acquire, 16, width, 4);
 CHECK_LAYOUT(rn_uc_dcn_lease, 16, surface, 8);
 CHECK_LAYOUT(rn_uc_smu_telemetry_req, 8, pad, 4);
 CHECK_LAYOUT(rn_uc_smu_telemetry, 220, gov_transitions, 218);
+_Static_assert(RN_INFO_QUERY_RESET_STATE == 0x524E0001u, "Reset-state additive query ID");
+CHECK_LAYOUT(rn_uc_reset_state, 16, vram_lost, 12);
 CHECK_LAYOUT(rn_uc_smu_dpm_set_req, 16, min_mhz, 4);
 CHECK_LAYOUT(rn_uc_smu_dpm_set_resp, 32, quarantined, 24);
 

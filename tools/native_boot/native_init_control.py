@@ -1,8 +1,10 @@
 import datetime,hashlib,json,os,plistlib,re,shutil,subprocess,sys
 from pathlib import Path
-ROOT=Path('/Users/darren/RedNavi'); OC=Path('/Volumes/HACKINTOSH/EFI/OC')
+ROOT=Path(os.environ.get('RN_ROOT', Path(__file__).resolve().parents[2]))
+OC=Path(os.environ.get('RN_OC_DIR', '/Volumes/EFI/OC'))
+EFI_VOLUME=os.environ.get('RN_EFI_VOLUME', str(OC.parents[1]))
 GUID='7C436110-AB2A-4BBB-A880-FE41995C9F82'
-UUID='A936280D-83D4-4A49-9091-06C77A0591A8'
+UUID=os.environ.get('RN_EFI_DISK_UUID', '')
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def call(*args):return subprocess.check_output(args,text=True,stderr=subprocess.PIPE)
 def capture(label):
@@ -23,7 +25,8 @@ def capture(label):
   if n in t:print(n,json.dumps(t[n]))
  return report
 def deploy(mode,label,extras=()):
- info=plistlib.loads(subprocess.check_output(['/usr/sbin/diskutil','info','-plist','/Volumes/HACKINTOSH']))
+ assert UUID,'set RN_EFI_DISK_UUID to the target removable EFI disk UUID'
+ info=plistlib.loads(subprocess.check_output(['/usr/sbin/diskutil','info','-plist',EFI_VOLUME]))
  assert info.get('Internal') is False and info.get('DiskUUID')==UUID,'wrong USB identity'
  source=ROOT/'build/Release/RedNaviNavi33P4.kext';target=OC/'Kexts/RedNaviNavi33P4.kext'
  subprocess.run(['/usr/bin/codesign','--verify','--strict',str(source)],check=True)

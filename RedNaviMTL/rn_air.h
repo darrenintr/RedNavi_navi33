@@ -435,14 +435,14 @@ int rn_air_translate_tile_pipeline(const char *dir, const rn_air_stage_input *ti
     rn_air_tile_result *out, char *err, size_t errlen);
 
 // Bitmask of optional Metal 3 shader lowering entry points actually exported by the
-// resolved AIR translator library. Non-mutating: does not bind g_translate or alter env.
-#define RN_AIR_CAP_TILE_PIPELINES            (1u << 0)
-#define RN_AIR_CAP_TESS_PIPELINES            (1u << 1)
-#define RN_AIR_CAP_MESH_PIPELINES            (1u << 2)
-#define RN_AIR_CAP_FUNCTION_POINTERS         (1u << 3)
-#define RN_AIR_CAP_DYNAMIC_LIBRARIES         (1u << 4)
-#define RN_AIR_CAP_RENDER_FUNCTION_POINTERS  (1u << 5)
-#define RN_AIR_CAP_RENDER_DYNAMIC_LIBRARIES  (1u << 6)
+// ABI-validated process translator. This loads the translator, not a GPU device.
+#define RN_AIR_CAP_TILE_PIPELINES    (1u << 0)
+#define RN_AIR_CAP_TESS_PIPELINES    (1u << 1)
+#define RN_AIR_CAP_MESH_PIPELINES    (1u << 2)
+#define RN_AIR_CAP_FUNCTION_POINTERS (1u << 3)
+#define RN_AIR_CAP_DYNAMIC_LIBRARIES (1u << 4)
+#define RN_AIR_CAP_RENDER_FUNCTION_POINTERS (1u << 5)
+#define RN_AIR_CAP_RENDER_DYNAMIC_LIBRARIES (1u << 6)
 uint32_t rn_air_probe_caps(const char *dir);
 // Offline prewarm only. RN_AIR_CACHE_DIR must point to a private staging
 // directory. The caller validates the module before publishing that entry.

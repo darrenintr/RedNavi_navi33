@@ -2138,6 +2138,7 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
         memcpy(probeOut->max_compute_group_size, props.limits.maxComputeWorkGroupSize, sizeof(probeOut->max_compute_group_size));
         probeOut->max_compute_invocations = props.limits.maxComputeWorkGroupInvocations;
         probeOut->max_compute_shared_memory = props.limits.maxComputeSharedMemorySize;
+        probeOut->buffer_offset_alignment = vk->uniformAlign > vk->storageAlign ? vk->uniformAlign : vk->storageAlign;
         if (vk->inst && vk->DestroyInstance) vk->DestroyInstance(vk->inst, NULL);
         if (vk->lib && vk->libOwned) dlclose(vk->lib);
         free(vk);
@@ -10084,6 +10085,9 @@ static inline uint64_t hash_stage_args(const rn_vk *vk, unsigned n, const unsign
                 h = rn_hash_mix64(h, (uint64_t)(uintptr_t)a->sampler);
             } else if (k == RN_VK_ACCELERATION_STRUCTURE) {
                 h = rn_hash_mix64(h, (uint64_t)(uintptr_t)a->accel);
+            } else if (k == RN_VK_TESS_FACTORS || k == RN_VK_VISIBLE_FUNC_TABLE || k == RN_VK_INTERSECTION_FUNC_TABLE) {
+                h = rn_hash_mix64(h, (uint64_t)(uintptr_t)a->buffer);
+                h = rn_hash_mix64(h, a->buffer ? a->offset : 0);
             } else if (k != RN_VK_STATIC_SAMPLER) {
                 h = rn_hash_mix64(h, (uint64_t)(uintptr_t)a->image);
                 h = rn_hash_mix64(h, (uint64_t)(uintptr_t)a->buffer);
@@ -10091,7 +10095,13 @@ static inline uint64_t hash_stage_args(const rn_vk *vk, unsigned n, const unsign
         }
         ai += cnt;
     }
-    return h;
+    // Both descriptor caches mask the low bits. FNV alone leaves aligned
+    // addresses and buffer offsets competing for the same short probe chain.
+    h ^= h >> 33;
+    h *= UINT64_C(0xff51afd7ed558ccd);
+    h ^= h >> 33;
+    h *= UINT64_C(0xc4ceb9fe1a85ec53);
+    return h ^ (h >> 33);
 }
 
 static inline int stage_args_equal(const rn_vk *vk, unsigned n, const unsigned *kinds, const unsigned *counts,
@@ -10118,6 +10128,8 @@ static inline int stage_args_equal(const rn_vk *vk, unsigned n, const unsigned *
                 if (xa->sampler != xb->sampler) return 0;
             } else if (k == RN_VK_ACCELERATION_STRUCTURE) {
                 if (xa->accel != xb->accel) return 0;
+            } else if (k == RN_VK_TESS_FACTORS || k == RN_VK_VISIBLE_FUNC_TABLE || k == RN_VK_INTERSECTION_FUNC_TABLE) {
+                if (xa->buffer != xb->buffer || (xa->buffer && xa->offset != xb->offset)) return 0;
             } else if (k != RN_VK_STATIC_SAMPLER) {
                 if (xa->image != xb->image || xa->buffer != xb->buffer) return 0;
             }
@@ -11603,7 +11615,7 @@ static int grow_scratch(void **ptr, size_t need, size_t elem) {
     return 1;
 }
 
-static int ensure_render_pass_scratch(rn_vk *vk, unsigned nd, size_t totalBindings) {
+static int ensure_render_set_scratch(rn_vk *vk, unsigned nd) {
     const size_t needSets = 3 * (size_t)nd;
     if (needSets > vk->passSetCap) {
         size_t cap = vk->passSetCap ? vk->passSetCap : 32;
@@ -11616,6 +11628,10 @@ static int ensure_render_pass_scratch(rn_vk *vk, unsigned nd, size_t totalBindin
             return 0;
         vk->passSetCap = cap;
     }
+    return 1;
+}
+
+static int ensure_render_write_scratch(rn_vk *vk, size_t totalBindings) {
     const size_t needImgs = 20 + totalBindings;
     if (needImgs > vk->passImgCap) {
         size_t cap = vk->passImgCap ? vk->passImgCap : 64;
@@ -11772,7 +11788,6 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
     const rn_vk_visibility_policy visibilityPolicy = extra ? extra->visibility_policy : RN_VK_VISIBILITY_LEGACY;
     int hasIndirect = 0;
     unsigned noccDraws = 0;
-    size_t totalBindings = 0;
     const rn_vk_render *validatedPipe = NULL;
     for (unsigned d = 0; d < nd; d++) {
         const rn_vk_draw *draw = &draws[d];
@@ -11866,7 +11881,6 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
                 draw->visibility_offset > vb->size || 8u > vb->size - draw->visibility_offset) return 4;
             noccDraws++;
         }
-        for (int s = 0; s < 2; s++) for (unsigned i = 0; i < p->n[s]; i++) totalBindings += p->counts[s][i] ? p->counts[s][i] : 1;
     }
     int rc = 2;
     rn_descriptor_pool descriptors = {0};
@@ -11887,38 +11901,10 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
         }
     }
     const int reduceVisibility = noccGroups && (visibilitySlots < noccGroups || visibilityPolicy == RN_VK_VISIBILITY_ACCUMULATE);
-    if (!ensure_render_pass_scratch(vk, nd, totalBindings)) goto done;
+    if (!ensure_render_set_scratch(vk, nd)) goto done;
     VkDescriptorSetLayout *layouts = vk->passLayouts;
     VkDescriptorSet *allocSets = vk->passAllocSets;
     VkDescriptorSet *sets = vk->passSets;               // per draw: vertex, fragment, input attachments
-    rn_vk_image **in = vk->passIn;
-    rn_vk_image **out = vk->passOut;
-    VkWriteDescriptorSet *w = vk->passWrites;
-    VkDescriptorBufferInfo *bi = vk->passBufInfo;
-    VkDescriptorImageInfo *ii = vk->passImgInfo;
-    rn_vk_image *disc[9];
-    unsigned nin = 0, nout = 0, ndisc = 0, nw = 0, ne = 0;
-    for (unsigned i = 0; i < nt; i++) {
-        if (!targets[i].image) continue;
-        in[nin++] = targets[i].image;
-        if (targets[i].resolve) {
-            in[nin++] = targets[i].resolve;
-            out[nout++] = targets[i].resolve;
-            if (!targets[i].discard) out[nout++] = targets[i].image;
-            else disc[ndisc++] = targets[i].image;
-        } else if (!targets[i].discard) out[nout++] = targets[i].image;
-        else disc[ndisc++] = targets[i].image;
-    }
-    if (depth) {
-        in[nin++] = depth->image;
-        if (depth->resolve) {
-            in[nin++] = depth->resolve;
-            out[nout++] = depth->resolve;
-            if (!depth->discard) out[nout++] = depth->image;
-            else disc[ndisc++] = depth->image;
-        } else if (!depth->discard) out[nout++] = depth->image;
-        else disc[ndisc++] = depth->image;
-    }
     // Deduplicate identical argument sets across the whole pass (ignoring offsets of dynamic buffer bindings)
     // and share one empty descriptor set per pass.
     int *slotAllocIdx = vk->passSlotAllocIdx;
@@ -11927,6 +11913,7 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
     if (nd > 1) memset(descCache, 0, sizeof(descCache));
     int emptyAlloc = -1;
     uint32_t cnt[RN_VK_DESC_TYPE_COUNT] = {0};
+    size_t writeElements = 0;
     unsigned nalloc = 0;
     for (unsigned d = 0; d < nd; d++) {
         const rn_vk_draw *dr = &draws[d];
@@ -11935,6 +11922,8 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
             stageReused[2 * d + s] = 0;
             const int stageEmpty = (s == 0) ? (p->n[0] == 0) : (p->n[1] == p->n_in);
             if (stageEmpty) {
+                // Fragment input attachments still receive their own writes in set 3.
+                writeElements += p->stageArgCount[s];
                 if (emptyAlloc < 0) {
                     emptyAlloc = (int)nalloc;
                     layouts[nalloc++] = p->dsl[s];
@@ -11943,7 +11932,8 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
                 continue;
             }
             const rn_vk_arg *curArgs = s ? dr->fargs : dr->vargs;
-            if (nd > 1 && curArgs && (s == 0 || !p->n_in)) {
+            // A root table receives a fresh ring offset in fill_writes.
+            if (nd > 1 && curArgs && !p->hasRootTable && (s == 0 || !p->n_in)) {
                 uint64_t seed = rn_hash_mix64(14695981039346656037ull, (uint64_t)s);
                 if (s == 0) seed = rn_hash_mix64(seed, (uint64_t)p->set0Stages);
                 const uint64_t h = hash_stage_args(vk, p->n[s], p->kinds[s], p->counts[s], p->isDyn[s], curArgs, seed);
@@ -11986,6 +11976,7 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
                     .pipe = p, .hash = h, .allocIdx = (int)nalloc, .drawIdx = d, .stage = (uint8_t)s, .valid = 1
                 };
             }
+            writeElements += p->stageArgCount[s];
             slotAllocIdx[3 * d + s] = (int)nalloc;
             layouts[nalloc++] = p->dsl[s];
             for (unsigned i = 0; i < p->n[s]; i++) {
@@ -12015,6 +12006,35 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
         cnt[0] += reduceVisibility;
         if (vk->maxDynStorage) cnt[8] += reduceVisibility;
     }
+    // A cache hit reuses the first stage's writes, including descriptor arrays.
+    if (!ensure_render_write_scratch(vk, writeElements)) goto done;
+    rn_vk_image **in = vk->passIn, **out = vk->passOut;
+    VkWriteDescriptorSet *w = vk->passWrites;
+    VkDescriptorBufferInfo *bi = vk->passBufInfo;
+    VkDescriptorImageInfo *ii = vk->passImgInfo;
+    rn_vk_image *disc[9];
+    unsigned nin = 0, nout = 0, ndisc = 0, nw = 0, ne = 0;
+    for (unsigned i = 0; i < nt; i++) {
+        if (!targets[i].image) continue;
+        in[nin++] = targets[i].image;
+        if (targets[i].resolve) {
+            in[nin++] = targets[i].resolve;
+            out[nout++] = targets[i].resolve;
+            if (!targets[i].discard) out[nout++] = targets[i].image;
+            else disc[ndisc++] = targets[i].image;
+        } else if (!targets[i].discard) out[nout++] = targets[i].image;
+        else disc[ndisc++] = targets[i].image;
+    }
+    if (depth) {
+        in[nin++] = depth->image;
+        if (depth->resolve) {
+            in[nin++] = depth->resolve;
+            out[nout++] = depth->resolve;
+            if (!depth->discard) out[nout++] = depth->image;
+            else disc[ndisc++] = depth->image;
+        } else if (!depth->discard) out[nout++] = depth->image;
+        else disc[ndisc++] = depth->image;
+    }
     if (!render_pool_acquire_ex(vk, batch->count, nalloc + reduceVisibility, cnt, &descriptors)) goto done;
     {
         VkDescriptorSetAllocateInfo dsa = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -12034,7 +12054,7 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
             const int fr = fill_writes(vk, s ? "fragment" : "vertex", p->n[s], p->kinds[s], p->binds[s], p->counts[s], p->statics[s], p->isDyn[s], args, sets[3 * d + s], sets[3 * d + 2], bi + ne, ii + ne, vk->passTexelViews + ne, w + nw, in, &nin, out, &nout);
             if (fr) { rc = fr; goto done; }
             nw += p->n[s];
-            for (unsigned i = 0; i < p->n[s]; i++) ne += p->counts[s][i] ? p->counts[s][i] : 1;
+            ne += p->stageArgCount[s];
         }
     }
     if (nw) vk->UpdateDescriptorSets(vk->dev, nw, w, 0, NULL);

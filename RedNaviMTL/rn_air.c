@@ -1042,7 +1042,7 @@ int rn_air_translate_compute_resources(const char *dir, const void *bitcode, siz
 
 int rn_air_dynamic_library_info(const char *dir, const void *data, size_t size, char *name, size_t namelen, char *err, size_t errlen) {
     if (load(dir, err, errlen)) return -1;
-    if (!g_dynamic_library_info || !g_translate_compute_dynamic) {
+    if (!g_dynamic_library_info || (!g_translate_compute_dynamic && !g_translate_render_dynamic)) {
         snprintf(err, errlen, "the AIR translator does not support native dynamic libraries");
         return -1;
     }

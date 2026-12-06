@@ -6,7 +6,6 @@ on:
     paths:
       - 'RedNavi/navi33_scheduler_plugin.h'
       - 'tests/host/navi33_scheduler_plugin_test.cpp'
-      - 'docs/NAVI33_SCHEDULER_PLUGIN.md'
       - '.github/workflows/navi33-scheduler.yml'
 
 jobs:

@@ -84,7 +84,7 @@ boot)
         switches_write false
         # The direct scanout of the card belongs to the switch of the daemon: the boot starts on the software desktop.
         rm -f /Users/Shared/rednavi-dcn-direct
-        cp "$HERE/com.rednavi.gpu-desktop-boot.plist" /Library/LaunchDaemons/com.rednavi.gpu-desktop-boot.plist
+        sed "s|/Users/Shared/RedNavi/scripts|$HERE|g" "$HERE/com.rednavi.gpu-desktop-boot.plist" > /Library/LaunchDaemons/com.rednavi.gpu-desktop-boot.plist
         chown root:wheel /Library/LaunchDaemons/com.rednavi.gpu-desktop-boot.plist
         chmod 644 /Library/LaunchDaemons/com.rednavi.gpu-desktop-boot.plist
         /bin/launchctl bootout system/com.rednavi.gpu-desktop-boot 2>/dev/null || true

@@ -1453,6 +1453,16 @@ static void test_gate_policy(void) {
     assert(rn_gate_eval_safe(NO, NO, 2, NO, YES, RN_SHARED_ON_LISTED, RN_SHARED_ON_MISSING));
     // Non-boot apps & games are admitted cleanly under gate=2.
     assert(rn_gate_eval_safe(NO, NO, 2, NO, NO, RN_SHARED_ON_MISSING, RN_SHARED_ON_MISSING));
+    // An ordinary, unlisted client can request the production device without opening the desktop gate.
+    assert(rn_gate_eval_request(NO, NO, "1", 1, NO, NO, RN_SHARED_ON_UNLISTED, RN_SHARED_ON_MISSING));
+    assert(!rn_gate_eval_request(NO, NO, "0", 1, NO, NO, RN_SHARED_ON_UNLISTED, RN_SHARED_ON_MISSING));
+    assert(!rn_gate_eval_request(NO, NO, "1", 0, NO, NO, RN_SHARED_ON_MISSING, RN_SHARED_ON_MISSING));
+    assert(!rn_gate_eval_request(YES, NO, "1", 1, NO, NO, RN_SHARED_ON_MISSING, RN_SHARED_ON_MISSING));
+    assert(!rn_gate_eval_request(NO, NO, "1", 1, NO, YES, RN_SHARED_ON_MISSING, RN_SHARED_ON_MISSING));
+    assert(!rn_gate_eval_request(NO, NO, "1", 1, NO, NO, RN_SHARED_ON_EXCLUDED, RN_SHARED_ON_MISSING));
+    assert(!rn_gate_eval_request(NO, NO, "1", 1, NO, NO, RN_SHARED_ON_MISSING, RN_SHARED_ON_LISTED));
+    assert(!rn_gate_eval_request(NO, NO, "1", 1, NO, NO, RN_SHARED_ON_DENIED, RN_SHARED_ON_MISSING));
+    assert(!rn_gate_eval_request(NO, NO, "1", 1, NO, NO, RN_SHARED_ON_MISSING, RN_SHARED_ON_INVALID));
 
     // 4. Worker-alias normalization (ADA-002 / PI-008).
     char norm[64];
@@ -5877,6 +5887,15 @@ static int metal_archive_main(const char *gridPath, const char *vertexPath, cons
         cd.computeFunction = (id)stamp;
         cd.binaryArchives = @[archive];
         const MTLPipelineOption strict = MTLPipelineOptionFailOnBinaryArchiveMiss;
+        MTLMeshRenderPipelineDescriptor *mesh = [MTLMeshRenderPipelineDescriptor new];
+        MTLTileRenderPipelineDescriptor *tile = [MTLTileRenderPipelineDescriptor new];
+        mesh.binaryArchives = tile.binaryArchives = @[archive];
+        assert(![device newRenderPipelineStateWithMeshDescriptor:mesh options:strict reflection:NULL error:&error] &&
+            [error.domain isEqualToString:MTLBinaryArchiveDomain]);
+        error = nil;
+        assert(![device newRenderPipelineStateWithTileDescriptor:tile options:strict reflection:NULL error:&error] &&
+            [error.domain isEqualToString:MTLBinaryArchiveDomain]);
+        error = nil;
         assert(![device newComputePipelineStateWithDescriptor:cd options:strict reflection:NULL error:&error] &&
                [error.domain isEqualToString:MTLBinaryArchiveDomain]);
         if (![archive addComputePipelineFunctionsWithDescriptor:cd error:&error] || error) {

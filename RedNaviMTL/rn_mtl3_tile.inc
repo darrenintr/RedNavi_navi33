@@ -124,9 +124,14 @@
 
 static RedNaviMTLRenderPipelineState *rn_tile_pso_from_descriptor(id<MTLDevice> dev, MTLTileRenderPipelineDescriptor *desc,
         MTLPipelineOption opts, MTLRenderPipelineReflection *__autoreleasing *refl, NSError **error) {
-    (void)opts;
     if (error) *error = nil;
     if (refl) *refl = nil;
+    if (rn_archive_requires_hit(opts, error)) return nil;
+    if (!rn_caps_answer("supportsTileShaders", NULL)) {
+        if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported
+            userInfo:@{NSLocalizedDescriptionKey: @"Tile shaders are unavailable on this device"}];
+        return nil;
+    }
     if (!desc || ![desc.tileFunction isKindOfClass:[RedNaviMTLFunction class]]) {
         if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported
             userInfo:@{NSLocalizedDescriptionKey: @"tile render pipeline requires a RedNavi tileFunction"}];

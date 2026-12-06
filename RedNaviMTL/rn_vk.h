@@ -67,6 +67,7 @@ typedef struct {
     uint32_t max_image_1d, max_image_2d, max_image_3d, max_image_cube, max_image_layers;
     uint32_t max_color_attachments, max_vertex_attributes;
     uint32_t max_compute_group_size[3], max_compute_invocations, max_compute_shared_memory;
+    uint64_t buffer_offset_alignment; // Metal constants can lower to uniform or storage descriptors.
 } rn_vk_probe_info;
 
 // Lightweight physical-device capability query: creates a VkInstance and queries

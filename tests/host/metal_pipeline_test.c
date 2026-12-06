@@ -4284,6 +4284,28 @@ static void test_render_pass_descriptor_and_bind_dedup(void) {
     // RN_VK_DRAWSYNC fires for draw 1 and 2, suppressed for restarted draw 3.
     assert(batchOptMock.viBarrierCalls == 2);
 
+    // A ring of static, page-aligned uniform ranges revisited within one pass.
+    // Count actual Vulkan descriptor writes, not hash values or wall-clock time.
+    enum { ranges = 32, drawCount = ranges * 8 };
+    rn_vk_draw *ring = calloc(drawCount, sizeof(*ring));
+    assert(ring);
+    rn_vk_arg offsets[ranges];
+    ubuf.size = ranges * 4096;
+    for (unsigned i = 0; i < ranges; i++)
+        offsets[i] = (rn_vk_arg){.buffer = &ubuf, .offset = i * 4096u};
+    for (unsigned i = 0; i < drawCount; i++) {
+        ring[i] = draws[0];
+        ring[i].vargs = &offsets[i % ranges];
+    }
+    batchOptMock.updateCalls = 0;
+    assert(rn_vk_render_pass_ex(batch, &tg, 1, NULL, NULL, ring, drawCount) == 0);
+    printf("aligned descriptor ring: %u writes for %d draws\n", batchOptMock.updateCalls, drawCount);
+    // The bounded probe chain may occasionally evict a valid entry under ASLR.
+    assert(batchOptMock.updateCalls >= ranges + 1 && batchOptMock.updateCalls < 2 * ranges);
+    printf("aligned descriptor ring: %zu descriptor scratch slots for %d draws\n", vk.passWriteCap, drawCount);
+    assert(vk.passWriteCap < drawCount);
+    free(ring);
+
     // Second pass with 3 draws of empty descriptor sets must allocate only 1 shared empty set total.
     batchOptMock.allocSetTotal = 0;
     batchOptMock.updateCalls = 0;

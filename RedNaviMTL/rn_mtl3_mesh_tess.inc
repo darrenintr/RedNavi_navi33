@@ -273,9 +273,11 @@ static NSString *rn_tess_translate_into_pso(id<MTLDevice> dev, MTLRenderPipeline
 }
 
 static id rn_mesh_pso_from_descriptor(id<MTLDevice> dev, MTLMeshRenderPipelineDescriptor *desc,
-        MTLRenderPipelineReflection * __autoreleasing *reflection, NSError **error) {
+        MTLPipelineOption options, MTLRenderPipelineReflection * __autoreleasing *reflection, NSError **error) {
     if (error) *error = nil;
     if (reflection) *reflection = nil;
+    // Mesh archives cannot be populated yet; a strict miss must not compile.
+    if (rn_archive_requires_hit(options, error)) return nil;
     if (!desc || !desc.meshFunction) {
         if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure
             userInfo:@{NSLocalizedDescriptionKey: @"a mesh render pipeline requires a meshFunction"}];

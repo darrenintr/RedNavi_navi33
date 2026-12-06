@@ -92,9 +92,13 @@ static void translate(const char *dir, unsigned char input, int mode, uint32_t w
 int main(int argc, char **argv) {
     if (argc < 3) return 2;
     if (!strcmp(argv[1], "populate")) {
-        translate(argv[2], 0, plain, argc > 3 ? (uint32_t)atoi(argv[3]) : 2u, 0);
+        const uint32_t marker = argc > 3 ? (uint32_t)atoi(argv[3]) : 2u;
+        assert(rn_air_probe_caps(argv[2]) == (marker == 1 ? RN_AIR_CAP_DYNAMIC_LIBRARIES : RN_AIR_CAP_RENDER_DYNAMIC_LIBRARIES));
+        translate(argv[2], 0, plain, marker, 0);
     } else if (!strcmp(argv[1], "identity") && argc == 4) {
+        assert(rn_air_probe_caps(argv[2]) == RN_AIR_CAP_DYNAMIC_LIBRARIES);
         assert(rn_air_native_multisample(argv[2]));
+        assert(rn_air_probe_caps(argv[3]) == RN_AIR_CAP_DYNAMIC_LIBRARIES);
         translate(argv[3], 0, plain, 1, 0);
         puts("AIR cache uses the loaded compiler's identity");
     } else if (!strcmp(argv[1], "retry") && argc == 4) {
@@ -103,6 +107,7 @@ int main(int argc, char **argv) {
         translate(argv[3], 0, plain, 1, 0);
         puts("AIR availability recovered after a failed translator load");
     } else if (!strcmp(argv[1], "reject-layout")) {
+        assert(rn_air_probe_caps(argv[2]) == 0);
         const unsigned char input = 0;
         rn_air_kernel_info info = {0};
         uint32_t *spirv = NULL;

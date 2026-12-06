@@ -2,7 +2,7 @@
   "phase": "firmware-hardware-verified",
   "label": "055-firmware",
   "mode": 3,
-  "backup": "/Volumes/HACKINTOSH/EFI/OC/native-init-recovery-055-firmware",
+  "backup": "<efi-volume>/EFI/OC/native-init-recovery-055-firmware",
   "version": "0.0.55",
   "boot_args": [
     "agdpmod=pikera",

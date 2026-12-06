@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static unsigned reference_channel(double linear, int srgb) {
     linear = fmax(0, fmin(1, linear));
@@ -116,6 +117,87 @@ static int render_fixture(rn_vk *vk, rn_vk_image *dst, rn_vk_render *pipe, const
 static unsigned pixel_errors(const uint8_t *bgra, const unsigned rgba[4], int tolerance) {
     return abs((int)bgra[2] - (int)rgba[0]) > tolerance || abs((int)bgra[1] - (int)rgba[1]) > tolerance ||
         abs((int)bgra[0] - (int)rgba[2]) > tolerance || abs((int)bgra[3] - (int)rgba[3]) > tolerance;
+}
+
+static double monotonic_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000.0 + t.tv_nsec / 1e6;
+}
+
+static int compare_ms(const void *a, const void *b) {
+    const double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+// Exercise repeated page-aligned parameter ranges. Every range draws its
+// own column, so aliasing two descriptors cannot pass the pixel check.
+static int descriptor_ring(rn_vk *vk) {
+    enum { columns = 32, rows = 4, draws = columns * 8, stride = 4096, warmup = 12, frames = 100 };
+    const rn_vk_binding bindings[] = {{.binding = 0, .kind = RN_VK_SAMPLED_IMAGE},
+        {.binding = 1, .kind = RN_VK_SAMPLED_IMAGE}, {.binding = 2, .kind = RN_VK_BUFFER}};
+    const rn_vk_render_desc desc = {.vs = (const uint32_t *)draw_vert_spv, .vs_bytes = sizeof(draw_vert_spv),
+        .fs = (const uint32_t *)rn_mtl_color_frag_spv, .fs_bytes = sizeof(rn_mtl_color_frag_spv),
+        .fbinds = bindings, .nfbind = 3, .ntargets = 1, .target_formats = {RN_VK_BGRA8},
+        .topology = 3, .blend = {{.write_mask = 15}}};
+    rn_vk_render *pipe = rn_vk_render_create(vk, &desc);
+    rn_vk_image *target = rn_vk_image_create(vk, RN_VK_BGRA8, columns, rows);
+    rn_vk_image *tex = rn_vk_image_create(vk, RN_VK_R8, 1, 1);
+    rn_vk_buffer *buffer = rn_vk_buffer_create(vk, columns * stride);
+    rn_vk_draw *ring = calloc(draws, sizeof(*ring));
+    rn_vk_arg args[columns][3];
+    double record[frames], total[frames];
+    int ok = 0;
+    if (!pipe || !target || !tex || !buffer || !ring) goto done;
+    uint8_t *mapped = rn_vk_buffer_contents(buffer);
+    if (!mapped) goto done;
+    for (unsigned i = 0; i < columns; i++) {
+        args[i][0] = args[i][1] = (rn_vk_arg){.image = tex};
+        args[i][2] = (rn_vk_arg){.buffer = buffer, .offset = i * stride};
+    }
+    for (unsigned i = 0; i < draws; i++)
+        ring[i] = (rn_vk_draw){.pipe = pipe, .fargs = args[i % columns], .vertex_count = 3, .instance_count = 1,
+            .has_viewport = 1, .viewport = {0, -3 * rows, 4 * columns, 4 * rows, 0, 1},
+            .has_scissor = 1, .scissor = {i % columns, 0, 1, rows}};
+    const rn_vk_target color = {.image = target, .clear = 1};
+    for (unsigned f = 0; f < warmup + frames; f++) {
+        const double start = monotonic_ms();
+        for (unsigned i = 0; i < columns; i++)
+            *(shader_params *)(mapped + i * stride) = (shader_params){.overlay = {i * 8 / 255.f, f % 2, 0, 1}};
+        rn_vk_render_batch *batch = rn_vk_render_batch_begin(vk);
+        if (!batch) goto done;
+        const double begin = monotonic_ms();
+        if (rn_vk_render_pass(batch, &color, 1, ring, draws)) {
+            rn_vk_render_batch_abort(batch);
+            goto done;
+        }
+        const double encoded = monotonic_ms();
+        if (rn_vk_render_batch_finish(batch)) goto done;
+        const double end = monotonic_ms();
+        const uint8_t *pixels = rn_vk_image_staging(target);
+        if (!pixels) goto done;
+        for (unsigned px = 0; px < rows * columns; px++) {
+            const unsigned want[] = {(px % columns) * 8, (f % 2) * 255, 0, 255};
+            if (pixel_errors(pixels + px * 4, want, 1)) {
+                fprintf(stderr, "descriptor ring: frame %u pixel %u differs from reference\n", f, px);
+                goto done;
+            }
+        }
+        if (f >= warmup) { record[f - warmup] = encoded - begin; total[f - warmup] = end - start; }
+    }
+    qsort(record, frames, sizeof(*record), compare_ms);
+    qsort(total, frames, sizeof(*total), compare_ms);
+    printf("descriptor ring: %s, %u draws/frame, %u measured, pixels PASS; "
+        "record p50/p95 %.3f/%.3f ms, through completion p50/p95 %.3f/%.3f ms\n",
+        rn_vk_device_name(vk), draws, frames, record[49], record[94], total[49], total[94]);
+    ok = 1;
+done:
+    free(ring);
+    if (buffer) rn_vk_buffer_destroy(vk, buffer);
+    if (tex) rn_vk_image_destroy(vk, tex);
+    if (target) rn_vk_image_destroy(vk, target);
+    if (pipe) rn_vk_render_destroy(vk, pipe);
+    return ok;
 }
 
 static int check_conversion_and_blend(rn_vk *vk) {
@@ -287,16 +369,21 @@ static int check_storage(rn_vk *vk, const char *shader_path) {
 }
 
 int main(int argc, char **argv) {
+    const int ring = argc > 1 && strcmp(argv[1], "--descriptor-ring") == 0;
+    if (ring && (argc != 3 || !*argv[2])) {
+        fprintf(stderr, "usage: %s --descriptor-ring DIR\n", argv[0]);
+        return 2;
+    }
     const int storage = argc > 1 && strcmp(argv[1], "--storage") == 0;
     if (storage && argc != 4) {
         fprintf(stderr, "usage: %s --storage DIR storage.spv\n", argv[0]);
         return 2;
     }
     char error[256];
-    rn_vk *vk = rn_vk_open(storage ? argv[2] : argc > 1 ? argv[1] : NULL, error, sizeof(error));
+    rn_vk *vk = rn_vk_open(storage || ring ? argv[2] : argc > 1 ? argv[1] : NULL, error, sizeof(error));
     if (!vk) { fprintf(stderr, "%s\n", error); return 1; }
-    if (storage) {
-        const int ok = check_storage(vk, argv[3]);
+    if (storage || ring) {
+        const int ok = ring ? descriptor_ring(vk) : check_storage(vk, argv[3]);
         rn_vk_close(vk);
         return !ok;
     }
