@@ -241,6 +241,12 @@ static void test_gate_precedence_from_files(void) {
 }
 
 int main(void) {
+    assert(rn_is_game_category("public.app-category.games"));
+    assert(rn_is_game_category("public.app-category.role-playing-games"));
+    assert(!rn_is_game_category(NULL));
+    assert(!rn_is_game_category("games"));
+    assert(!rn_is_game_category("public.app-category.sports"));
+    assert(!rn_is_game_category("public.app-category.games.helper"));
     test_argv_match();
     test_argv_null_and_empty();
     test_argv_bounds();

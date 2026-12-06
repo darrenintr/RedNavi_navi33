@@ -106,6 +106,20 @@ bool rn_is_boot_critical_daemon(const char *process) {
     return false;
 }
 
+bool rn_is_game_category(const char *category) {
+    static const char prefix[] = "public.app-category.";
+    static const char *const games[] = {
+        "games", "action-games", "adventure-games", "arcade-games", "board-games",
+        "card-games", "casino-games", "dice-games", "educational-games", "family-games",
+        "kids-games", "music-games", "puzzle-games", "racing-games", "role-playing-games",
+        "simulation-games", "sports-games", "strategy-games", "trivia-games", "word-games",
+    };
+    if (!category || strncmp(category, prefix, sizeof(prefix) - 1)) return false;
+    for (size_t i = 0; i < sizeof(games) / sizeof(games[0]); ++i)
+        if (!strcmp(category + sizeof(prefix) - 1, games[i])) return true;
+    return false;
+}
+
 // Chromium starts its GPU process with the argument "--type=gpu-process", and
 // the applications built on Chromium (Electron, CEF) do the same under helper
 // names of their own. The argument tells the role where a list of names

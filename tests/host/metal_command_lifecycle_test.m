@@ -1,6 +1,7 @@
 // Exercise the production Metal lifecycle and IOSurface copy helpers in a host
 // process. The stub body controls queue acceptance without loading an ICD.
 #import "../../RedNaviMTL/compute.m"
+#import <CoreVideo/CoreVideo.h>
 #include "rn_vk_video.h"
 #include "metal_hazard_graph.h"
 #include "metal_swiftshader_guard.h"
@@ -173,8 +174,9 @@ static void test_metal4_recording(void) {
     [commandSet removeAllAllocations];
     [commandSet commit];
     assert(!commandSet.allocatedSize && !commandSet.allocationCount);
-    assert(firstBackend->residencyAllocations.count == 2 && [firstBackend->residencyAllocations containsObject:(id)buffer]);
-    assert(secondBackend->residencyAllocations.count == 1 && [secondBackend->residencyAllocations containsObject:(id)queueBuffer]);
+    assert(firstBackend->residencySnapshots.count == 2 &&
+           [firstBackend->residencySnapshots containsObject:@[buffer]] && [firstBackend->residencySnapshots containsObject:@[queueBuffer]]);
+    assert(secondBackend->residencySnapshots.count == 1 && [secondBackend->residencySnapshots.firstObject isEqual:@[queueBuffer]]);
     expect_metal4_rejection(^{ [allocator reset]; });
     dispatch_semaphore_signal(firstBackend->finish);
     assert(!dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
@@ -3595,6 +3597,38 @@ static void bench_buffer_reservations(unsigned unique, unsigned rounds) {
            unique, rounds, times[50] / 1000.0, times[95] / 1000.0);
 }
 
+static void bench_frame_conflict(unsigned writes, unsigned reads, BOOL shared, BOOL exact) {
+    RNFrameResources *pending = [[RNFrameResources alloc] initFast], *next = [[RNFrameResources alloc] initFast];
+    RedNaviMTLBuffer *last = nil;
+    for (unsigned i = 0; i < writes; i++) {
+        last = rn_test_range_buffer(4096, 0);
+        assert(rn_reserve_buffer_span(pending, last, YES, 0, 256, exact));
+    }
+    for (unsigned i = 0; i < reads; i++) {
+        RedNaviMTLBuffer *b = shared && i + 1 == reads ? last : rn_test_range_buffer(4096, 0);
+        assert(rn_reserve_buffer_span(next, b, NO, 0, 256, exact));
+    }
+    unsigned hits = 0;
+    const unsigned rounds = 8192;
+    uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (unsigned i = 0; i < rounds; i++)
+        hits += rn_frame_access_conflict(pending, pending->writes, next, next->reads);
+    uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+    assert(hits == (shared ? rounds : 0));
+    printf("%u writers x %u readers, %s %s: %.1f ns/check\n", writes, reads, exact ? "range" : "whole",
+           shared ? "hit" : "miss", (double)elapsed / rounds);
+    if (!shared) {
+        start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        for (unsigned i = 0; i < rounds; i++) {
+            BOOL saw = NO;
+            if (!rn_same_queue_conflict_safe(pending, pending->writes, next, next->reads, YES, NO, &saw) || saw) abort();
+        }
+        elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+        printf("%u writers x %u readers, %s same-queue miss: %.1f ns/check\n",
+               writes, reads, exact ? "range" : "whole", (double)elapsed / rounds);
+    }
+}
+
 static RNFrameResources *rn_test_buffer_copy_frame(RedNaviMTLBuffer *src, RedNaviMTLBuffer *dst, NSUInteger soff, NSUInteger doff, NSUInteger size) {
     RNBlit *copy = [RNBlit new];
     copy->kind = 3;
@@ -3695,6 +3729,28 @@ static void test_buffer_range_hazards(void) {
     RNFrameResources *conservative = [RNFrameResources new];
     assert(rn_reserve_buffer(conservative, shared, NO));
     rn_test_frame_pair_availability(write0, conservative, NO);
+    // A whole/range intersection on one queue still needs a GPU predecessor
+    // for a shared-buffer read. A shared-buffer write cannot chain this way.
+    BOOL saw = NO;
+    assert(rn_same_queue_conflict_safe(write0, write0->writes, conservative, conservative->reads, YES, NO, &saw) && saw);
+    saw = NO;
+    assert(!rn_same_queue_conflict_safe(conservative, conservative->reads, write0, write0->writes, NO, YES, &saw));
+    saw = NO;
+    assert(rn_same_queue_conflict_safe(write0, write0->writes, adjacentRead, adjacentRead->reads, YES, NO, &saw) && !saw);
+
+    // Probe the large producer set from the consumer side. Its size must
+    // not change which frame writes the shared buffer, or bridge a range gap.
+    RNFrameResources *many = [[RNFrameResources alloc] initFast];
+    for (unsigned i = 0; i < 16; i++) {
+        RedNaviMTLBuffer *other = rn_test_range_buffer(4096, 0);
+        assert(rn_reserve_buffer(many, other, NO) && rn_reserve_buffer(many, other, YES));
+    }
+    assert(rn_reserve_buffer_range(many, shared, NO, 0, 256));
+    assert(rn_reserve_buffer_range(many, shared, YES, 0, 256));
+    saw = NO;
+    assert(rn_same_queue_conflict_safe(many, many->writes, overlapRead, overlapRead->reads, YES, NO, &saw) && saw);
+    assert(!rn_same_queue_conflict_safe(many, many->reads, overlapWrite, overlapWrite->writes, NO, YES, &saw));
+    rn_test_frame_pair_availability(many, adjacentWrite, YES);
 
     // An out-of-range request fails closed to the whole-object rule. The
     // command will report the invalid range at execution; the planner must not
@@ -5244,9 +5300,80 @@ static int surface_cache_owner_main(const char *dir, BOOL hardware) {
             fprintf(stderr, "surface-cache-owner: rewrapped texture returned different pixels\n");
             return 1;
         }
+        // The seed-only publication never wrote the CPU plane. A partial CPU
+        // update must publish the GPU pixels outside its rectangle as well.
+        want[width + 3] = 0x73489201;
+        [next replaceRegion:MTLRegionMake2D(3, 1, 1, 1) mipmapLevel:0 withBytes:&want[width + 3] bytesPerRow:4];
+        if (IOSurfaceLock(next->surf, kIOSurfaceLockReadOnly, NULL)) return 1;
+        const uint8_t *plane = IOSurfaceGetBaseAddress(next->surf);
+        BOOL matches = plane != NULL;
+        for (unsigned y = 0; matches && y < height; y++)
+            matches = !memcmp(plane + next->surfPitch * y, want + width * y, width * 4);
+        if (IOSurfaceUnlock(next->surf, kIOSurfaceLockReadOnly, NULL) || !matches) {
+            fprintf(stderr, "surface-cache-owner: region write lost GPU-authoritative surrounding pixels\n");
+            return 1;
+        }
         puts("surface-cache-owner: cached GPU authority retained the IOSurface and preserved the rewrapped pixels");
         return 0;
     }
+}
+
+static int video_plane_import_main(const char *dir, BOOL hardware) {
+    if (!(hardware ? offscreen_test_radv_dir(dir) : rn_test_swiftshader_dir(dir))) return 2;
+    const unsigned widths[] = {480, 1280, 1920}, heights[] = {270, 720, 1080};
+    for (unsigned i = 0; i < 3; i++) @autoreleasepool {
+        CVPixelBufferRef pb = NULL;
+        NSDictionary *props = @{(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{}};
+        assert(CVPixelBufferCreate(NULL, widths[i], heights[i], kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                   (__bridge CFDictionaryRef)props, &pb) == kCVReturnSuccess);
+        IOSurfaceRef io = CVPixelBufferGetIOSurface(pb);
+        assert(io && IOSurfaceGetPlaneCount(io) == 2);
+        RNDispatch *op = [RNDispatch new];
+        op->pso = [RedNaviMTLComputePipelineState new];
+        op->pso->nbind = 2;
+        for (unsigned p = 0; p < 2; p++) {
+            MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
+                p ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm width:IOSurfaceGetWidthOfPlane(io,p)
+                height:IOSurfaceGetHeightOfPlane(io,p) mipmapped:NO];
+            op->texs[p] = [[RedNaviMTLTexture alloc] initWithDevice:nil descriptor:desc iosurface:io plane:p];
+            assert(op->texs[p]);
+            op->pso->metalIndex[p] = p;
+            op->pso->kind[p] = RN_VK_SAMPLED_IMAGE;
+        }
+        for (unsigned frame = 0; frame < 3; frame++) {
+            if (frame < 2) {
+                assert(IOSurfaceLock(io, 0, NULL) == kIOReturnSuccess);
+                for (unsigned p = 0; p < 2; p++)
+                    memset(IOSurfaceGetBaseAddressOfPlane(io,p), 17 + p * 100 + frame,
+                           IOSurfaceGetBytesPerRowOfPlane(io,p) * IOSurfaceGetHeightOfPlane(io,p));
+                assert(IOSurfaceUnlock(io, 0, NULL) == kIOReturnSuccess);
+            }
+            assert(rn_import_segment(@[op], 0, nil));
+            for (unsigned p = 0; p < 2; p++) {
+                RedNaviMTLTexture *t = op->texs[p];
+                rn_vk *vk = rn_vk_shared();
+                const size_t row = t->w * t->texel, n = row * t->h;
+                // Inject a denied read on the second frame, then re-import
+                // without a seed change. Never substitute for an unsafe write or OOM.
+                assert(!rn_blank_unreadable_video(t, vk, NO, kIOReturnNotReadable));
+                assert(!rn_blank_unreadable_video(t, vk, YES, kIOReturnNoMemory));
+                if (frame == 1) assert(rn_blank_unreadable_video(t, vk, YES, kIOReturnNotReadable));
+                rn_vk_buffer *out = rn_vk_buffer_create(vk, n);
+                rn_vk_render_batch *batch = rn_vk_render_batch_begin(vk);
+                assert(out && batch && rn_vk_render_batch_copy_image_to_buffer(batch, t->img, 0, 0, 0, 0, 0,
+                       (uint32_t)t->w, (uint32_t)t->h, 1, out, 0, row, n) == 1);
+                assert(!rn_vk_render_batch_finish(batch));
+                const uint8_t *bytes = rn_vk_buffer_contents(out);
+                assert(bytes);
+                const unsigned expected = frame == 1 ? (p ? 128 : 16) : 17 + p * 100 + (frame != 0);
+                for (size_t j = 0; j < n; j++) assert(bytes[j] == expected);
+                rn_vk_buffer_destroy(vk, out);
+            }
+        }
+        CFRelease(pb);
+    }
+    puts("420v: Y and UV imports matched at all three video sizes");
+    return 0;
 }
 
 static int surface_dma_seed_main(const char *dir) {
@@ -5622,6 +5749,9 @@ static void test_metal3_residency(void) {
     assert(set.allocationCount == 1 && set.allocatedSize == 0);
     [set commit];
     assert(set.allocatedSize == 128 && [set containsAllocation:(id)buffer]);
+    NSArray *generation = [set committedSnapshots];
+    [set removeAllocation:(id)buffer]; // Editing pending membership must not edit the committed generation.
+    assert(!set.allocationCount && [generation.firstObject isEqual:@[buffer]] && [set committedSnapshots] == generation);
     [set requestResidency];
     assert([set isResident]);
     [set endResidency];
@@ -5639,11 +5769,11 @@ static void test_metal3_residency(void) {
     [set removeAllAllocations];
     assert(set.allocatedSize == 128 && set.allocationCount == 0);
     [set commit];
-    assert(set.allocatedSize == 0 && cmd->residencyAllocations.count == 1 &&
-           cmd->residencyAllocations.firstObject == buffer);
+    assert(set.allocatedSize == 0 && cmd->residencySnapshots.count == 1 &&
+           [cmd->residencySnapshots.firstObject isEqual:@[buffer]]);
     dispatch_semaphore_signal(cmd->finish);
     [cmd waitUntilCompleted];
-    assert(!cmd->residencyAllocations);
+    assert(!cmd->residencySnapshots);
     puts("Metal 3 residency commit, deduplication and in-flight allocation lifetime: PASS");
 }
 #endif
@@ -6551,6 +6681,22 @@ static void test_merged_mtl3_bugfix_regressions(void) {
 }
 
 int main(int argc, char **argv, char **envp) {
+    if (argc == 3 && (!strcmp(argv[1], "--video-plane-import") || !strcmp(argv[1], "--video-plane-import-radv")))
+        return video_plane_import_main(argv[2], !strcmp(argv[1], "--video-plane-import-radv"));
+    if (argc == 2 && !strcmp(argv[1], "--bench-frame-conflict")) {
+        @autoreleasepool {
+            bench_frame_conflict(1, 1, YES, NO);
+            bench_frame_conflict(128, 1, YES, NO);
+            bench_frame_conflict(128, 1, NO, NO);
+            bench_frame_conflict(1, 128, YES, NO);
+            bench_frame_conflict(128, 1, YES, YES);
+            bench_frame_conflict(128, 1, NO, YES);
+            bench_frame_conflict(1, 128, NO, YES);
+            bench_frame_conflict(1, 1, NO, YES);
+            bench_frame_conflict(128, 128, YES, YES);
+        }
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--bench-pass-retention")) {
         @autoreleasepool {
             exercise_pass_retention(8, 8192, YES);

@@ -406,7 +406,7 @@ $(OUT)/rn_coreimage_test: tools/rn_coreimage_test.m
 	@mkdir -p $(OUT)
 	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -framework Cocoa -framework Metal -framework CoreImage -framework IOKit $(filter %.m,$^) -o $@
 
-$(OUT)/mtl_init_harness: tools/mtl_init_harness.m tools/rn_mtl_color_planes.m mesa-bridge/test/vk_dispatch_spv.h mesa-bridge/test/vk_copy2_spv.h tests/host/metal_hazard_graph.h
+$(OUT)/mtl_init_harness: tools/mtl_init_harness.m tools/rn_mtl_color_planes.m tools/rn_mtl_atlas_bench.m tools/rn_mtl_residency_bench.m mesa-bridge/test/vk_dispatch_spv.h mesa-bridge/test/vk_copy2_spv.h tests/host/metal_hazard_graph.h
 	@mkdir -p $(OUT)
 	clang -O2 -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework CoreVideo -framework CoreMedia -framework AVFoundation $(filter %.m,$^) -o $@
 
