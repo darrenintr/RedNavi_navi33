@@ -4,6 +4,7 @@
 #ifndef RN_COMPILE_ONLY_FIRMWARE
 #error "This header is only for the firmware-enabled syntax check"
 #endif
+#define RN_GC_FW_SOURCE_VERIFIED 1
 
 struct RNGcFw {
     const char *name;

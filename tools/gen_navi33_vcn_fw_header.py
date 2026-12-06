@@ -13,6 +13,10 @@ import argparse
 import hashlib
 from pathlib import Path
 import struct
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from firmware_allowlist import REVIEWED_NAVI33_VCN_SOURCES  # noqa: E402
 
 TARGET_BASENAMES = ("vcn_4_0_0.bin", "vcn_4_0_4.bin")
 MAX_STAGING_BYTES = 1 << 20  # 1 MiB isolated staging ceiling
@@ -67,15 +71,22 @@ def generate(source, target):
         raise ValueError(
             f"unexpected firmware basename {src.name!r}; expected one of {TARGET_BASENAMES}")
     data = src.read_bytes()
-    parsed = parse_vcn_image(data)
     digest = hashlib.sha256(data).hexdigest()
     blob_sha1 = git_blob_sha1(data)
+    reviewed = REVIEWED_NAVI33_VCN_SOURCES[src.name]
+    if digest != reviewed["sha256"] or blob_sha1 != reviewed["git_blob_sha1"]:
+        raise ValueError(
+            f"unreviewed VCN source identity: SHA-256 {digest}, Git blob "
+            f"{blob_sha1}; expected {reviewed['sha256']} and "
+            f"{reviewed['git_blob_sha1']}")
+    parsed = parse_vcn_image(data)
     ucode = parsed["ucode"]
     out = Path(target)
     with out.open("w", encoding="utf-8") as f:
         f.write("// Locally generated from Navi 33 VCN 4.0.0 firmware; DO NOT COMMIT.\n")
         f.write("#pragma once\n")
         f.write("#define RN_NAVI33_VCN_FW_METADATA_V1 1\n")
+        f.write("#define RN_NAVI33_VCN_FW_SOURCE_VERIFIED 1\n")
         f.write("#define kRNNavi33VcnIpMajor 4u\n")
         f.write("#define kRNNavi33VcnIpMinor 0u\n")
         f.write(f"#define kRNNavi33VcnSourceBytes {len(data)}u\n")

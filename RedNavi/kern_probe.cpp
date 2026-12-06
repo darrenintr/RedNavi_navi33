@@ -64,8 +64,8 @@
 // property. tools/linux_dcn_dump.py produces the same list on Linux, so the two states can be diffed.
 //
 // Tenth stage (opt-in, writes to the GPU, rednavi_dmub_load=1 and a build with RedNavi/dmub_fw.h):
-// stops the DMCUB the VBIOS left running, builds the DMUB memory block in VRAM, backdoor-loads the
-// DAL firmware and releases the reset, mirroring dmub_srv_hw_init and the dmub_dcn32_* hooks in amdgpu.
+// stops the DMCUB the VBIOS left running, asks the PSP to authenticate and load the signed image,
+// builds only the data windows in VRAM and releases reset. The unauthenticated backdoor loader is disabled.
 // rednavi_dmub_cmd=1 then sends DMUB_CMD__QUERY_FEATURE_CAPS through inbox1 and reads the reply from
 // the command slot (the mailbox ring is a 8 KiB array of 64 byte commands in the DMUB block).
 // rednavi_dmub_psp=1 first hands the signed image to the PSP (GFX_CMD_ID_LOAD_IP_FW, type DMUB) and
@@ -334,8 +334,6 @@ extern const struct rn_asic kRNAsicNavi33;
 #define kRNHwIdGc             11
 #define kRNDmubGpintStopFw    0x10020000u      // status 1, command DMUB_GPINT__STOP_FW (2)
 #define kRNDmubStopResponse   0xDEADDEADu
-#define kRNDmubCw0Base        0x60000000u
-#define kRNDmubCw1Base        0x61000000u
 #define kRNDmubCw3Base        0x63000000u
 #define kRNDmubCw4Base        0x64000000u
 #define kRNDmubCw5Base        0x65000000u
@@ -5228,6 +5226,10 @@ void RedNaviProbe::loadGcFw() {
         IOLog("RedNavi: GC firmware load not requested (boot-arg rednavi_gc_load=1)\n");
         return;
     }
+#if !defined(RN_GC_FW_SOURCE_VERIFIED) || RN_GC_FW_SOURCE_VERIFIED != 1
+    IOLog("RedNavi: GC firmware load rejected: generated header lacks reviewed source identity\n");
+    return;
+#endif
     uint32_t okCount = 0, failIndex = 0xFFFFFFFFu, failStatus = 0, autoload = 0xFFFFFFFFu;
     for (uint32_t i = 0; i < kRNGcFwCount; i++) {
         const RNGcFw &f = kRNGcFw[i];
@@ -15442,26 +15444,35 @@ void RedNaviProbe::loadDmcub() {
     uint32_t mode = 0;
     PE_parse_boot_argn("rednavi_dmub_mode", &mode, sizeof(mode));
     uint32_t viaPsp = 0;
-    PE_parse_boot_argn("rednavi_dmub_psp", &viaPsp, sizeof(viaPsp));
-    if (viaPsp) {
-        // psp_load_non_psp_fw: stage the signed image in the 1 MB buffer and ask the sOS to load it.
-        for (uint32_t off = 0; off < kRNPspBufSize; off += 4) vramWrite(kRNPspBufVramOffset + off, 0);
-        for (uint32_t off = 0; off < kRNDmubSignedSize; off += 4) {
-            uint32_t v = 0;
-            for (uint32_t k = 0; k < 4 && off + k < kRNDmubSignedSize; k++) v |= static_cast<uint32_t>(kRNDmubSigned[off + k]) << (8 * k);
-            vramWrite(kRNPspBufVramOffset + off, v);
-        }
-        uint64_t mc = kRNVramMcBase + kRNPspBufVramOffset;
-        uint32_t args[4] = {static_cast<uint32_t>(mc), static_cast<uint32_t>(mc >> 32), kRNDmubSignedSize, kRNPspFwTypeDmub};
-        uint32_t resp[4] = {};
-        bool ok = pspSubmit(kRNPspCmdLoadIpFw, args, 4, resp, 4);
-        IOLog("RedNavi: PSP LOAD_IP_FW DMUB (%u bytes): fence %s, status = 0x%08x, fw_addr = 0x%08x%08x\n", kRNDmubSignedSize, ok ? "ok" : "missing", resp[0], resp[3], resp[2]);
-        const char *pn[4] = {"fence_ok", "status", "fw_addr_lo", "fw_addr_hi"};
-        uint32_t pv[4] = {ok, resp[0], resp[2], resp[3]};
-        rnPublish(this, "psp-load-dmub", pn, pv, 4);
-        dmcubSnapshot("dmcub-snap-after-psp");
-        if (!ok || resp[0] != 0) return;
+    if (!PE_parse_boot_argn("rednavi_dmub_psp", &viaPsp, sizeof(viaPsp)) || viaPsp != 1) {
+        IOLog("RedNavi: DMUB load rejected: rednavi_dmub_psp=1 is required; raw loading is disabled\n");
+        return;
     }
+#if !defined(RN_DMUB_FW_PSP_ONLY) || RN_DMUB_FW_PSP_ONLY != 1
+    IOLog("RedNavi: DMUB load rejected: regenerate the PSP-only firmware header\n");
+    return;
+#endif
+    if (!kRNDmubSignedSize || kRNDmubSignedSize > kRNPspBufSize) {
+        IOLog("RedNavi: DMUB load rejected: signed image does not fit the PSP staging buffer\n");
+        return;
+    }
+    // psp_load_non_psp_fw: stage the signed image in the 1 MB buffer and ask the sOS to authenticate and load it.
+    for (uint32_t off = 0; off < kRNPspBufSize; off += 4) vramWrite(kRNPspBufVramOffset + off, 0);
+    for (uint32_t off = 0; off < kRNDmubSignedSize; off += 4) {
+        uint32_t v = 0;
+        for (uint32_t k = 0; k < 4 && off + k < kRNDmubSignedSize; k++) v |= static_cast<uint32_t>(kRNDmubSigned[off + k]) << (8 * k);
+        vramWrite(kRNPspBufVramOffset + off, v);
+    }
+    uint64_t mc = kRNVramMcBase + kRNPspBufVramOffset;
+    uint32_t args[4] = {static_cast<uint32_t>(mc), static_cast<uint32_t>(mc >> 32), kRNDmubSignedSize, kRNPspFwTypeDmub};
+    uint32_t resp[4] = {};
+    bool ok = pspSubmit(kRNPspCmdLoadIpFw, args, 4, resp, 4);
+    IOLog("RedNavi: PSP LOAD_IP_FW DMUB (%u bytes): fence %s, status = 0x%08x, fw_addr = 0x%08x%08x\n", kRNDmubSignedSize, ok ? "ok" : "missing", resp[0], resp[3], resp[2]);
+    const char *pn[4] = {"fence_ok", "status", "fw_addr_lo", "fw_addr_hi"};
+    uint32_t pv[4] = {ok, resp[0], resp[2], resp[3]};
+    rnPublish(this, "psp-load-dmub", pn, pv, 4);
+    dmcubSnapshot("dmcub-snap-after-psp");
+    if (!ok || resp[0] != 0) return;
     uint32_t dmu = 0;
     if (!ipBase(kRNHwIdDmu, &dmu, 2)) { IOLog("RedNavi: DMUB: no DMU base 2\n"); return; }
     if (!vbiosCopy || vbiosCopy->getLength() != kRNDmubVbiosSize) { IOLog("RedNavi: DMUB: VBIOS size does not match the firmware header\n"); return; }
@@ -15486,7 +15497,7 @@ void RedNaviProbe::loadDmcub() {
 
     uint32_t minimal = 0;                       // rednavi_dmub_min=1: after the PSP load, only release the reset
     PE_parse_boot_argn("rednavi_dmub_min", &minimal, sizeof(minimal));
-    if (viaPsp && minimal) {
+    if (minimal) {
         U(RST, 1u << 8, 0);
         U(CNTL, (1u << 16) | (1u << 19), (1u << 16) | (1u << 19));
         U(CNTL2, 1, 0);
@@ -15517,32 +15528,18 @@ void RedNaviProbe::loadDmcub() {
     W(IN_RP, 0); W(IN_WP, 0); W(O1_RP, 0); W(O1_WP, 0); W(O0_RP, 0); W(O0_WP, 0);
     W(S0, 0);
     W(GPINT1, 0);
-    RN_STEP("RedNavi: DMUB step: building the block in VRAM (zeroing %u bytes)\n", kRNDmubBlockSize);
+    RN_STEP("RedNavi: DMUB step: building PSP data windows in VRAM (zeroing %u bytes)\n", kRNDmubBlockSize);
 
-    // Build the memory block (the windows of tools/dmub_layout.py) in VRAM.
+    // Build only the data windows in VRAM. Instructions remain in PSP-owned memory.
     const uint64_t blockOff = kRNDmubBlockVramOff;
     for (uint32_t off = 0; off < kRNDmubBlockSize; off += 4) vramWrite(blockOff + off, 0);
-    for (uint32_t off = 0; off < kRNDmubInstSize; off += 4) {
-        uint32_t v = 0;
-        for (uint32_t k = 0; k < 4 && off + k < kRNDmubInstSize; k++) v |= static_cast<uint32_t>(kRNDmubInst[off + k]) << (8 * k);
-        vramWrite(blockOff + kRNDmubWin_INST_CONST_Off + off, v);
-    }
-    RN_STEP("RedNavi: DMUB step: zeroed, copying code (%u bytes)\n", kRNDmubInstSize);
     const uint8_t *vb = static_cast<const uint8_t *>(vbiosCopy->getBytesNoCopy());
     for (uint32_t off = 0; off < kRNDmubVbiosSize; off += 4) {
         uint32_t v = 0;
         for (uint32_t k = 0; k < 4 && off + k < kRNDmubVbiosSize; k++) v |= static_cast<uint32_t>(vb[off + k]) << (8 * k);
         vramWrite(blockOff + kRNDmubWin_VBIOS_Off + off, v);
     }
-    RN_STEP("RedNavi: DMUB step: copied VBIOS, verifying code\n");
-    uint32_t bad = 0;
-    for (uint32_t off = 0; off < kRNDmubInstSize; off += 4) {
-        uint32_t v = 0;
-        for (uint32_t k = 0; k < 4 && off + k < kRNDmubInstSize; k++) v |= static_cast<uint32_t>(kRNDmubInst[off + k]) << (8 * k);
-        if (vramRead(blockOff + kRNDmubWin_INST_CONST_Off + off) != v) bad++;
-    }
-    IOLog("RedNavi: DMUB: block of %u bytes built at VRAM +0x%llx, %u mismatching code dwords\n", kRNDmubBlockSize, blockOff, bad);
-    if (bad) return;
+    IOLog("RedNavi: DMUB: data block of %u bytes built at VRAM +0x%llx; instructions remain PSP-owned\n", kRNDmubBlockSize, blockOff);
 
     auto addr = [&](uint32_t winOff) -> uint64_t { return mode ? blockOff + winOff : kRNVramMcBase + blockOff + winOff; };
     auto window = [&](uint32_t n, uint64_t offset, uint32_t base, uint32_t top) {
@@ -15551,15 +15548,6 @@ void RedNaviProbe::loadDmcub() {
         W(CWBASE(n), base & ADDR_MASK);
         W(CWTOP(n), (top & ADDR_MASK) | EN);
     };
-
-    // dmub_dcn32_backdoor_load: code and stack windows, addressed as VRAM offsets (fb_base removed).
-    if (!viaPsp) {
-    U(SEC, 1u << 16, 1u << 16);                 // DMCUB_SEC_RESET = 1
-    U(CNTL, 1u << 16, 0);
-    window(0, blockOff + kRNDmubWin_INST_CONST_Off, kRNDmubCw0Base, kRNDmubCw0Base + kRNDmubWin_INST_CONST_Size - 1);
-    window(1, blockOff + kRNDmubWin_STACK_Off, kRNDmubCw1Base, kRNDmubCw1Base + kRNDmubWin_STACK_Size - 1);
-    U(SEC, (1u << 16) | (0xFFu << 8), 0x20u << 8);   // DMCUB_SEC_RESET = 0, DMCUB_MEM_UNIT_ID = 0x20
-    }
 
     RN_STEP("RedNavi: DMUB step: block verified, programming windows\n");
     // dmub_dcn32_enable_dmub_boot_options and setup_windows: VBIOS, mailbox, trace, firmware state.
@@ -24823,10 +24811,14 @@ void RedNaviProbe::navi33TryStartVcn(const rn_navi33::RuntimeReport &check,
 
 #ifdef RN_HAVE_NAVI33_VCN_FW
     in.firmwarePresent = true;
+#if defined(RN_NAVI33_VCN_FW_METADATA_V1) && \
+    defined(RN_NAVI33_VCN_FW_SOURCE_VERIFIED)
+    in.firmwareSourceVerified = RN_NAVI33_VCN_FW_SOURCE_VERIFIED == 1;
     in.firmwareIpMajor = kRNNavi33VcnIpMajor;
     in.firmwareIpMinor = kRNNavi33VcnIpMinor;
     in.firmwareBytes = kRNNavi33VcnUcodeBytes;
     vcnFwVersion = kRNNavi33VcnFwVersion;
+#endif
 #endif
 
     // Only allocate GART buffers when explicitly requested via rednavi_navi33_vcn=1.

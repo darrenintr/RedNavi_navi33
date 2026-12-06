@@ -11,9 +11,19 @@ import sys
 import tempfile
 import time
 
+from firmware_allowlist import (  # noqa: E402
+    FIRMWARE_HEADER_DIGEST_ALLOWLIST,
+    FIRMWARE_HEADER_REQUIRED_MARKERS,
+    declared_source_digests_allowed,
+)
+
 SOURCE_DIGEST = re.compile(
     rb'^(?:#define |static const char )'
     rb'(\w+Source(?:Sha256|GitBlobSha1|Blob))(?:\[\]\s*=)?\s+"([0-9a-fA-F]+)";?\s*$',
+    re.MULTILINE,
+)
+VERIFIED_MARKER = re.compile(
+    rb'^#define\s+(RN_\w+(?:SOURCE_VERIFIED|PSP_ONLY))\s+1\s*$',
     re.MULTILINE,
 )
 
@@ -35,11 +45,23 @@ def manifest(args):
         entry = {"header": path.name, "included": data is not None}
         if data is not None:
             entry["header_sha256"] = hashlib.sha256(data).hexdigest()
-            entry["declared_source_digests"] = {
+            declared = {
                 name.decode(): digest.decode().lower()
                 for name, digest in SOURCE_DIGEST.findall(data)
                 if len(digest) == (64 if name.endswith(b"Sha256") else 40)
             }
+            entry["declared_source_digests"] = declared
+            required_marker = FIRMWARE_HEADER_REQUIRED_MARKERS.get(define)
+            if required_marker is not None:
+                markers = {marker.decode() for marker in VERIFIED_MARKER.findall(data)}
+                if required_marker not in markers:
+                    raise ValueError(
+                        f"{path.name}: missing required {required_marker}=1 policy marker")
+                entry["enforced_policy"] = required_marker
+            if define in FIRMWARE_HEADER_DIGEST_ALLOWLIST:
+                if not declared_source_digests_allowed(define, declared):
+                    raise ValueError(
+                        f"{path.name}: declared source identity is not in the repository allowlist")
         headers[define] = entry
     if enabled - headers.keys():
         raise ValueError("enabled firmware define without a corresponding header")

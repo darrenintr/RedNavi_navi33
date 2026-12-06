@@ -220,17 +220,18 @@
       "license": "LICENSE.amdgpu (binary redistribution only; no reverse engineering or disassembly)",
       "credit": "not vendored; generated headers are git-ignored and never committed",
       "version": {
-        "status": "partially-pinned",
-        "value": "Navi33 GC PFP/ME/MEC/RLC/IMU, MES and SDMA generators check Git blob IDs from beagleboard/mirror-linux-firmware at 2f411c10e4570d03426d3cb095471aa1120114ab. The local VCN 4.0 header matches Linux firmware 20261019, commit a2dcb924f0897368b0b4f305cbf9808cdda90ce0, where vcn_4_0_0.bin and vcn_4_0_4.bin both use Git blob 16a62c5df209f1d28146b17763d09d1124f0e41f and SHA-256 5633a5212d41e1f3932c1e7e630b1f2c8c4d27bc53ce8149c3be75d1d832053c. PSP and SMU checkpoint inputs have file SHA-256 pins in RedNavi/navi33_psp_plan.h and docs/navi33/checkpoints/NAVI33_P7_RUNTIME.md."
+        "status": "pinned-active-paths",
+        "value": "Navi33 GC PFP/ME/MEC/RLC/IMU, MES and SDMA generators check Git blob IDs from beagleboard/mirror-linux-firmware at 2f411c10e4570d03426d3cb095471aa1120114ab; the combined GC generator and build manifest enforce the same complete set. The VCN generator and manifest enforce Linux firmware 20261019, commit a2dcb924f0897368b0b4f305cbf9808cdda90ce0, where vcn_4_0_0.bin and vcn_4_0_4.bin both use Git blob 16a62c5df209f1d28146b17763d09d1124f0e41f and SHA-256 5633a5212d41e1f3932c1e7e630b1f2c8c4d27bc53ce8149c3be75d1d832053c. Unpinned historical Navi32 GC sets fail generation. DMCUB headers are PSP-only and the raw instruction loader is disabled. PSP and SMU checkpoint inputs have file SHA-256 pins in RedNavi/navi33_psp_plan.h and docs/navi33/checkpoints/NAVI33_P7_RUNTIME.md."
       },
       "pin_gap": {
         "owner": "ADA-18",
         "risk": "firmware/interface mismatch with UI-003 is a memory-corruption class failure; different machines can silently run different firmware",
-        "remediation": "Recover upstream source revisions for the remaining P6 PFP, ME, MEC and both MES SHA-256 pins, and for the historical Navi32 inputs. Correlate the selected firmware with the hardware acceptance run. Regenerate older local headers that lack source digests. Signed probe builds record exact header hashes and the source digests declared by the generators."
+        "remediation": "Recover upstream source revisions for the older P6 checkpoint hashes and historical Navi32 inputs before adding them to the active allowlist. Correlate any newly selected firmware with a hardware acceptance run. Regenerate local GC, DMCUB and VCN headers that predate the enforced policy markers. Signed probe builds record exact header hashes and reject declared source identities outside the repository allowlist."
       },
       "local_paths": [
         "RedNavi/navi33_psp_plan.h",
         "tools/navi33_p6_firmware_verify.py",
+        "tools/firmware_allowlist.py",
         "tools/gen_navi33_mes_fw_header.py",
         "tools/gen_navi33_vcn_fw_header.py",
         "tools/gen_gc_fw_header.py",
@@ -244,8 +245,8 @@
         "https://kernel.googlesource.com/pub/scm/linux/kernel/git/firmware/linux-firmware/+/7819871f1ff3d2928e434ee47673700ee500a9c2: exact SHA-256 match for the P7 0.0.22 Navi33 SMU input",
         "https://kernel.googlesource.com/pub/scm/linux/kernel/git/firmware/linux-firmware/+/0a6871b19abf5d6e024b5d208b101ae53e7fa0de: exact SHA-256 match for the P7 Step-5 SMU input"
       ],
-      "minimal_repro": "host.py.navi33_mes_firmware_generator_test validates rejection of mismatched MES inputs; tools/navi33_p6_firmware_verify.py compares local PSP inputs with the P6 manifest",
-      "applicability": "Generation is local. The corresponding stages require their generated headers. The RX 7600 Linux firmware inventory records package file presence and compressed SHA-256 values. The signed build manifest identifies selected headers and their declared source digests.",
+      "minimal_repro": "host.py.gc_firmware_generator_test and host.py.navi33_vcn_firmware_generator_test assert rejection of mutations and unreviewed identities; tools/navi33_p6_firmware_verify.py compares local PSP inputs with the P6 manifest",
+      "applicability": "Generation is local. The corresponding stages require policy-marked generated headers. The RX 7600 Linux firmware inventory records package file presence and compressed SHA-256 values. The signed build manifest identifies selected headers, requires their policy markers and validates GC/VCN source identities against the repository allowlist.",
       "dependencies": [],
       "risks": [
         "licence forbids reverse engineering: the blobs must stay opaque",
@@ -253,6 +254,9 @@
       ],
       "tests": [
         "host.py.navi33_mes_firmware_generator_test",
+        "host.py.gc_firmware_generator_test",
+        "host.py.navi33_vcn_firmware_generator_test",
+        "host.navi33_vcn_firmware_gate",
         "host.py.rn_kext_firmware_manifest_test"
       ],
       "evidence": "E1: generator and incremental build tests in the host lane. Both probe bundles contain the firmware input manifest before signing. E3: verify the loaded stages on the target hardware and retain the corresponding build manifest.",

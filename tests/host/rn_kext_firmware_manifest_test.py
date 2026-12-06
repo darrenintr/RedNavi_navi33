@@ -13,6 +13,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOL = ROOT / "tools/rn_kext_firmware_manifest.py"
+sys.path.insert(0, str(ROOT / "tools"))
+from firmware_allowlist import GC_DECLARED_DIGESTS, VCN_DECLARED_DIGESTS  # noqa: E402
 
 
 class FirmwareManifestTest(unittest.TestCase):
@@ -54,22 +56,16 @@ class FirmwareManifestTest(unittest.TestCase):
         self.assertIn("availability changed", failed.stderr)
         self.assertEqual(result.read_text(), serialized)
 
-    def test_legacy_generators_record_raw_source_digests(self):
+    def test_pinned_gc_and_psp_only_dmub_policies(self):
         gc_header = self.work / "gc_fw.h"
         dmub_header = self.work / "dmub_fw.h"
-        expected_gc = {}
-        sources = {name.capitalize(): f"gc_11_0_3_{name}.bin" for name in ("pfp", "me", "mec", "rlc", "imu", "mes1")}
-        sources.update(Mes="gc_11_0_3_mes_2.bin", Sdma="sdma_6_0_3.bin")
-        for index, (name, filename) in enumerate(sources.items()):
-            data = bytearray(256)
-            struct.pack_into("<I", data, 0, len(data))
-            struct.pack_into("<HH", data, 8, 2, 3 if name == "Rlc" else 0)
-            data[-1] = index
-            (self.work / filename).write_bytes(data)
-            expected_gc[f"kRNGc{name}SourceSha256"] = hashlib.sha256(data).hexdigest()
-        environment = dict(os.environ, GC_FW="11_0_3", SDMA_FW="6_0_3")
-        subprocess.run([sys.executable, str(ROOT / "tools/gen_gc_fw_header.py"), str(self.work), str(gc_header)],
-                       env=environment, check=True, stdout=subprocess.DEVNULL)
+        gc_header.write_text(
+            "#define RN_GC_FW_SOURCE_VERIFIED 1\n" +
+            "".join(
+                f'#define {name} "{digest}"\n'
+                for name, digest in GC_DECLARED_DIGESTS.items()
+            )
+        )
 
         # Synthetic DMCUB header and metadata only, with an empty instruction region.
         dmub_input = self.work / "dcn_fixture.bin"
@@ -86,9 +82,54 @@ class FirmwareManifestTest(unittest.TestCase):
                         "--enabled", "RN_HAVE_GC_FW RN_HAVE_DMUB_FW", f"RN_HAVE_GC_FW={gc_header}",
                         f"RN_HAVE_DMUB_FW={dmub_header}"], check=True)
         headers = json.loads(result.read_text())["headers"]
-        self.assertEqual(headers["RN_HAVE_GC_FW"]["declared_source_digests"], expected_gc)
+        self.assertEqual(headers["RN_HAVE_GC_FW"]["declared_source_digests"], GC_DECLARED_DIGESTS)
+        self.assertEqual(headers["RN_HAVE_GC_FW"]["enforced_policy"], "RN_GC_FW_SOURCE_VERIFIED")
         self.assertEqual(headers["RN_HAVE_DMUB_FW"]["declared_source_digests"],
                          {"kRNDmubFwSourceSha256": hashlib.sha256(data).hexdigest()})
+        self.assertEqual(headers["RN_HAVE_DMUB_FW"]["enforced_policy"], "RN_DMUB_FW_PSP_ONLY")
+
+        dmub_valid = dmub_header.read_text()
+        dmub_header.write_text(dmub_valid.replace("#define RN_DMUB_FW_PSP_ONLY 1\n", ""))
+        failed = subprocess.run([sys.executable, str(TOOL), "--output", str(result),
+                                 "--asic", "Navi 32", "--enabled", "RN_HAVE_GC_FW RN_HAVE_DMUB_FW",
+                                 f"RN_HAVE_GC_FW={gc_header}", f"RN_HAVE_DMUB_FW={dmub_header}"],
+                                capture_output=True, text=True)
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("missing required RN_DMUB_FW_PSP_ONLY=1", failed.stderr)
+        dmub_header.write_text(dmub_valid)
+
+        gc_header.write_text(gc_header.read_text().replace(
+            next(iter(GC_DECLARED_DIGESTS.values())), "0" * 40))
+        failed = subprocess.run([sys.executable, str(TOOL), "--output", str(result),
+                                 "--asic", "Navi 32", "--enabled", "RN_HAVE_GC_FW RN_HAVE_DMUB_FW",
+                                 f"RN_HAVE_GC_FW={gc_header}", f"RN_HAVE_DMUB_FW={dmub_header}"],
+                                capture_output=True, text=True)
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("not in the repository allowlist", failed.stderr)
+
+    def test_vcn_manifest_requires_reviewed_identity(self):
+        header = self.work / "navi33_vcn_fw.h"
+        header.write_text(
+            "#define RN_NAVI33_VCN_FW_SOURCE_VERIFIED 1\n" +
+            "".join(
+                f'static const char {name}[] = "{digest}";\n'
+                for name, digest in VCN_DECLARED_DIGESTS.items()
+            )
+        )
+        result = self.work / "vcn.json"
+        command = [sys.executable, str(TOOL), "--output", str(result),
+                   "--asic", "Navi 33", "--enabled", "RN_HAVE_NAVI33_VCN_FW",
+                   f"RN_HAVE_NAVI33_VCN_FW={header}"]
+        subprocess.run(command, check=True)
+        entry = json.loads(result.read_text())["headers"]["RN_HAVE_NAVI33_VCN_FW"]
+        self.assertEqual(entry["declared_source_digests"], VCN_DECLARED_DIGESTS)
+        self.assertEqual(entry["enforced_policy"], "RN_NAVI33_VCN_FW_SOURCE_VERIFIED")
+
+        header.write_text(header.read_text().replace(
+            VCN_DECLARED_DIGESTS["kRNNavi33VcnSourceSha256"], "f" * 64))
+        failed = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("not in the repository allowlist", failed.stderr)
 
     def test_external_header_changes_rebuild_both_probes(self):
         compiler = self.work / "compiler.py"

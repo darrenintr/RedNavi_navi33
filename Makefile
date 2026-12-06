@@ -84,7 +84,7 @@ all: $(KEXT) $(FBKEXT) $(ACCELKEXT) $(ACCEL2KEXT)
 force-firmware-inputs:
 
 # Recheck optional inputs even when a header was removed or selected outside RedNavi.
-$(RN_FW_MANIFEST): tools/rn_kext_firmware_manifest.py force-firmware-inputs
+$(RN_FW_MANIFEST): tools/rn_kext_firmware_manifest.py tools/firmware_allowlist.py force-firmware-inputs
 	@mkdir -p $(OUT)
 	@$(RN_FW_MANIFEST_CMD) $(foreach artifact,$(RN_FW_DEPENDENTS),--newer-than "$(artifact)")
 
@@ -847,6 +847,10 @@ endif
 	python3 -m unittest discover -s tests/host -p 'navi33_gc_rlc_firmware_generator_test.py'
 	python3 -m unittest discover -s tests/host -p 'navi33_gc_imu_firmware_generator_test.py'
 	python3 -m unittest discover -s tests/host -p 'navi33_mes_firmware_generator_test.py'
+	python3 -m unittest discover -s tests/host -p 'gc_firmware_generator_test.py'
+	python3 -m unittest discover -s tests/host -p 'navi33_vcn_firmware_generator_test.py'
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_vcn_firmware_gate_test.cpp -o build/navi33_vcn_firmware_gate_test
+	./build/navi33_vcn_firmware_gate_test
 	clang++ -std=c++17 -Wall tests/host/asic_test.cpp RedNavi/asic.cpp RedNavi/asic_navi32.cpp RedNavi/asic_navi33.cpp -o build/asic_test
 	./build/asic_test
 	python3 -I tests/host/compare_discovery_test.py

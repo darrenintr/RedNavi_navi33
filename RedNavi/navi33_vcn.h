@@ -196,6 +196,7 @@ enum class Error : uint8_t {
     MmhubNotReady,
     PspNotReady,
     FirmwareMissing,
+    FirmwareSourceUnverified,
     FirmwareInvalid,
     RingAddressInvalid,
     SharedAddressInvalid,
@@ -213,6 +214,7 @@ struct Input {
     bool     pspRingReady = false;
     bool     tmrAccepted = false;
     bool     firmwarePresent = false;
+    bool     firmwareSourceVerified = false;
     uint32_t firmwareIpMajor = 0;
     uint32_t firmwareIpMinor = 0;
     uint64_t firmwareBytes = 0;
@@ -263,6 +265,7 @@ inline Report inspect(const Input &in, uint64_t fwStageGpuVa = 0) {
     if (!in.mmhubReady) { r.error = Error::MmhubNotReady; return r; }
     if (!in.pspRingReady || !in.tmrAccepted) { r.error = Error::PspNotReady; return r; }
     if (!in.firmwarePresent) { r.error = Error::FirmwareMissing; return r; }
+    if (!in.firmwareSourceVerified) { r.error = Error::FirmwareSourceUnverified; return r; }
     if (in.firmwareIpMajor != kExpectedMajor || in.firmwareIpMinor != kExpectedMinor ||
         !in.firmwareBytes || (in.firmwareBytes & 3u) || in.firmwareBytes > kMaxFwBytes) {
         r.error = Error::FirmwareInvalid; return r;

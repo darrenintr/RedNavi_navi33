@@ -1,6 +1,7 @@
 // Compile-only Navi 33 VCN 4.0.0 firmware fixture (no actual firmware bytes).
 #pragma once
 #define RN_NAVI33_VCN_FW_METADATA_V1 1
+#define RN_NAVI33_VCN_FW_SOURCE_VERIFIED 1
 #define kRNNavi33VcnIpMajor 4u
 #define kRNNavi33VcnIpMinor 0u
 #define kRNNavi33VcnSourceBytes 64u
