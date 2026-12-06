@@ -442,6 +442,66 @@ static void testPptableThermalLimits() {
     assert(setThermalLimits(fixed, rx7600) && fixed.thermal.hotBlockC == 95u && fixed.thermal.fromPptable);
 }
 
+static void testSubmitWakeAndThermalOnlyCap() {
+    // 1. Classic mode: needsSubmitWake() is true while capped below 1500 MHz,
+    //    and a wakeBurst sample with >= kInteractiveBurstSubmits immediately
+    //    lifts SoftMax to 1500 MHz even before busyNs accumulates.
+    State s{};
+    Config cfg{};
+    cfg.startEnabled = true;
+    init(s, cfg);
+    s.currentTier = 0u;
+    s.appliedMaxMhz = 300u;
+    s.appliedMinMhz = 255u;
+    s.softMinSynced = true;
+    assert(needsSubmitWake(s));
+
+    // A single 1 Hz cursor blink (1 submit, low busy) must not trigger wakeBurst boost.
+    Sample singleBlink = makeSample(2u, 1u, 1u);
+    singleBlink.wakeBurst = true;
+    Decision dBlink = step(s, singleBlink);
+    assert(!dBlink.shouldApply && s.currentTier == 0u && needsSubmitWake(s));
+
+    // Two submits arriving back-to-back with wakeBurst jump straight to 1500 MHz.
+    Sample burst = makeSample(0u, kInteractiveBurstSubmits, 0u);
+    burst.wakeBurst = true;
+    Decision dWake = step(s, burst);
+    assert(dWake.shouldApply && dWake.newTier == 3u && dWake.targetMaxMhz == 1500u && dWake.targetMinMhz == 1000u);
+    recordApplyResult(s, true, dWake.targetMaxMhz, dWake.syncSoftMin, dWake.targetMinMhz);
+    assert(!needsSubmitWake(s));
+
+    // 2. Thermal-only cap mode (gov=2): SoftMax stays uncapped at ceilMhz (2900 MHz)
+    //    while cool, SoftMin dynamically rises on bursts and drops to hwMinMhz on idle,
+    //    and thermal thresholds still cap/step down SoftMax safely.
+    State u{};
+    Config ucfg{};
+    ucfg.startEnabled = true;
+    ucfg.thermalOnlyCap = true;
+    ucfg.thermal = deriveThermalLimits(110u, 89u);
+    init(u, ucfg);
+    assert(!needsSubmitWake(u));
+    assert(u.lastTargetMhz == 2900u);
+
+    // Idle keeps SoftMax uncapped (2900 MHz) and SoftMin at hwMinMhz (255 MHz).
+    Decision uIdle = step(u, makeSample(0u, 0u, 0u, 0u, 55u));
+    assert(uIdle.shouldApply && uIdle.targetMaxMhz == 2900u && uIdle.targetMinMhz == 255u);
+    recordApplyResult(u, true, uIdle.targetMaxMhz, uIdle.syncSoftMin, uIdle.targetMinMhz);
+
+    // Active 100 Hz burst keeps SoftMax at 2900 MHz and raises SoftMin to 1000 MHz.
+    Decision uBurst = step(u, makeSample(20u, kInteractiveBurstSubmits, kInteractiveBurstSubmits, 2000u, 60u));
+    assert(uBurst.shouldApply && uBurst.targetMaxMhz == 2900u && uBurst.targetMinMhz == 1000u);
+    recordApplyResult(u, true, uBurst.targetMaxMhz, uBurst.syncSoftMin, uBurst.targetMinMhz);
+
+    // Reaching hotBlockC (95 C) caps SoftMax to 1500 MHz and drops SoftMin to 255 MHz.
+    Decision uWarm = step(u, makeSample(90u, 10u, 10u, 10000u, 96u));
+    assert(uWarm.shouldApply && uWarm.targetMaxMhz == 1500u && uWarm.targetMinMhz == 255u);
+    recordApplyResult(u, true, uWarm.targetMaxMhz, uWarm.syncSoftMin, uWarm.targetMinMhz);
+
+    // Emergency (105 C) still steps down below 1500 MHz immediately.
+    Decision uEmerg = step(u, makeSample(90u, 10u, 10u, 10000u, 106u));
+    assert(uEmerg.shouldApply && uEmerg.targetMaxMhz < 1500u && uEmerg.targetMinMhz == 255u);
+}
+
 } // namespace
 
 int main() {
@@ -454,5 +514,6 @@ int main() {
     testInteractiveDesktopWakeupAndHold();
     testHeavyMultiClientBurstToHotStepTier();
     testPptableThermalLimits();
+    testSubmitWakeAndThermalOnlyCap();
     return 0;
 }

@@ -390,9 +390,25 @@ public:
         root_[slot] = 0;
         lastUse_[slot] = 0;
         slotActive_[slot] = false;
+        if (pinnedSlot_ == slot) pinnedSlot_ = 0;
         if (activeCount_ > 0) activeCount_--;
         return prevHw;
     }
+
+    // Pin a high-priority virtual VM slot (e.g., WindowServer / display owner)
+    // so LRU eviction never displaces it while other untainted VMIDs exist.
+    // Pass 0 to clear the pin.
+    void setPinnedSlot(uint32_t slot) {
+        if (slot == 0) {
+            pinnedSlot_ = 0;
+            return;
+        }
+        if (slot >= kFirstSlot && slot <= kMaxVms && slotActive_[slot]) {
+            pinnedSlot_ = slot;
+        }
+    }
+
+    uint32_t pinnedSlot() const { return pinnedSlot_; }
 
     void setRoot(uint32_t slot, uint64_t pdb2) {
         if (slot < kFirstSlot || slot > kMaxVms || !slotActive_[slot]) return;
@@ -459,27 +475,31 @@ public:
             p.hwVmid = cur;
             return p;
         }
-        bool anyUntainted = false;
+        uint32_t untaintedCount = 0;
         for (uint32_t v = kFirstVmid; v <= kLastVmid; v++) {
             if (taintedMask_ & (1u << v)) continue;
-            anyUntainted = true;
+            untaintedCount++;
             if (hwOwner_[v] == 0) {
                 p.status = MuxPlanStatus::FreeVmid;
                 p.hwVmid = v;
                 return p;
             }
         }
-        if (!anyUntainted) {
+        if (!untaintedCount) {
             p.status = MuxPlanStatus::NoHwVmid;
             return p;
         }
         uint32_t victimVmid = 0;
         uint32_t victimSlot = 0;
         uint64_t bestSeq = ~0ull;
+        // Skip the pinned slot (display owner) as long as at least one other
+        // untainted hardware VMID exists, preventing compositor MES TLB thrash.
+        const bool skipPinned = pinnedSlot_ != 0 && pinnedSlot_ != slot && untaintedCount > 1u;
         for (uint32_t v = kFirstVmid; v <= kLastVmid; v++) {
             if (taintedMask_ & (1u << v)) continue;
             const uint32_t owner = hwOwner_[v];
             if (owner < kFirstSlot || owner > kMaxVms || !slotActive_[owner]) continue;
+            if (skipPinned && owner == pinnedSlot_) continue;
             if (!isIdle(owner)) continue;
             if (victimVmid == 0 || lastUse_[owner] < bestSeq) {
                 victimVmid = v;
@@ -533,6 +553,7 @@ public:
         activeCount_ = 0;
         peakCount_ = 0;
         taintedMask_ = 0;
+        pinnedSlot_ = 0;
         binds_ = 0;
         evictions_ = 0;
     }
@@ -553,6 +574,7 @@ private:
     uint32_t activeCount_ {0};
     uint32_t peakCount_ {0};
     uint32_t taintedMask_ {0};
+    uint32_t pinnedSlot_ {0};
     uint64_t binds_ {0};
     uint64_t evictions_ {0};
 };

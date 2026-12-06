@@ -15,7 +15,7 @@
 namespace rn_navi33 {
 namespace smu_governor {
 
-constexpr uint32_t kTickMs = 50u;
+constexpr uint32_t kTickMs = 20u;
 constexpr uint32_t kMaxTiers = 6u;
 constexpr uint32_t kDefaultHwMinMhz = 255u;
 constexpr uint32_t kDefaultHwMaxMhz = 2900u;
@@ -29,30 +29,32 @@ constexpr uint32_t kHotUpBusyPct = 60u;
 
 // Interactive desktop wakeup boost: avoids spending active 100 Hz desktop
 // compositing/scrolling capped at 300-1000 MHz while keeping idle at floor.
+// Scaled for 20 ms ticks (2 submits = 100 Hz; ignores 1 Hz single-frame blink).
 constexpr uint32_t kInteractiveDesktopMhz = 1500u;
-constexpr uint32_t kInteractiveBurstSubmits = 3u;
-constexpr uint32_t kInteractiveBurstBusyPct = 15u;
-constexpr uint32_t kHeavyBurstSubmits = 15u;
+constexpr uint32_t kInteractiveBurstSubmits = 2u;
+constexpr uint32_t kInteractiveBurstBusyPct = 10u;
+constexpr uint32_t kHeavyBurstSubmits = 6u;
 constexpr uint32_t kHeavyBurstBusyPct = 15u;
-constexpr uint32_t kFloorWakeBusyPct = 35u;
+constexpr uint32_t kFloorWakeBusyPct = 20u;
 
 // Downward anti-oscillation and hot-zone hysteresis thresholds
-// (scaled for 50 ms ticks to preserve 0.5-1.5 s wall-clock hysteresis).
+// (scaled for 20 ms ticks to preserve 0.5-1.5 s wall-clock hysteresis
+// while cutting hot-tier entry latency to 40 ms).
 constexpr uint32_t kDownThresholdPct = 36u;
 constexpr uint32_t kDownProjectedMaxPct = 52u;
-constexpr uint32_t kDownHoldTicks = 30u;
+constexpr uint32_t kDownHoldTicks = 75u;
 constexpr uint32_t kHotDownThresholdPct = 45u;
-constexpr uint32_t kHotDownHoldTicks = 10u;
-constexpr uint32_t kIdleFastDownTicks = 20u;
+constexpr uint32_t kHotDownHoldTicks = 25u;
+constexpr uint32_t kIdleFastDownTicks = 50u;
 constexpr uint32_t kHotTierMhz = 1900u;
-constexpr uint32_t kHotUpHoldTicks = 4u;
+constexpr uint32_t kHotUpHoldTicks = 2u;
 
 // Hotspot thermal protection thresholds (degrees C; 0 disables thermal feedback). These are the
 // fallback values for a card whose PPTable was not read; they sit far below what the card allows.
 constexpr uint32_t kThermalHotBlockC = 75u;
 constexpr uint32_t kThermalStepDownC = 85u;
 constexpr uint32_t kThermalEmergencyC = 92u;
-constexpr uint32_t kThermalHoldTicks = 10u;
+constexpr uint32_t kThermalHoldTicks = 25u;
 
 // Margins below the hotspot limit of the PPTable when it is known. The firmware runs the fan
 // towards its own target (89 C on the RX 7600) and throttles at the limit (110 C); a host
@@ -92,6 +94,7 @@ inline ThermalLimits deriveThermalLimits(uint32_t pptableHotspotLimitC, uint32_t
 
 struct Config {
     bool startEnabled = false;
+    bool thermalOnlyCap = false; // keep SoftMax uncapped at ceilMhz unless thermally constrained (gov=2)
     uint32_t hwMinMhz = kDefaultHwMinMhz;
     uint32_t hwMaxMhz = kDefaultHwMaxMhz;
     uint32_t floorMhz = kDefaultFloorMhz;
@@ -106,11 +109,13 @@ struct Sample {
     uint32_t eops = 0u;
     uint64_t submitDwords = 0u;
     uint32_t hotspotTempC = 0u; // 0 = unavailable / ignored
+    bool wakeBurst = false;     // true when woken immediately on burst submit while capped
 };
 
 struct State {
     bool initialized = false;
     bool enabled = false;
+    bool thermalOnlyCap = false;
     bool softMinSynced = false;
 
     uint32_t hwMinMhz = kDefaultHwMinMhz;
@@ -218,7 +223,8 @@ inline void init(State &s, const Config &cfg) {
 
     detail::buildTierTable(s, cfg.floorMhz, cfg.ceilMhz);
     s.currentTier = (s.tierCount > 1u) ? 1u : 0u;
-    s.lastTargetMhz = s.tiers[s.currentTier];
+    s.thermalOnlyCap = cfg.thermalOnlyCap;
+    s.lastTargetMhz = s.thermalOnlyCap ? s.ceilMhz : s.tiers[s.currentTier];
     s.enabled = cfg.startEnabled;
     s.softMinSynced = false;
     // Thresholds must be ordered; anything else falls back to the conservative defaults.
@@ -263,8 +269,14 @@ inline void configure(State &s, bool enable, uint32_t reqFloorMhz, uint32_t reqC
         s.thermalHoldCount = 0u;
         s.softMinSynced = false;
         if (s.currentTier >= s.tierCount) s.currentTier = s.tierCount - 1u;
-        s.lastTargetMhz = s.tiers[s.currentTier];
+        s.lastTargetMhz = s.thermalOnlyCap ? s.ceilMhz : s.tiers[s.currentTier];
     }
+}
+
+/** True when the governor is capping SoftMax below interactive desktop speed and should wake immediately on burst submits. */
+inline bool needsSubmitWake(const State &s) {
+    return s.initialized && s.enabled && !s.thermalOnlyCap && s.tierCount > 1u &&
+        s.currentTier < s.tierCount && s.tiers[s.currentTier] < kInteractiveDesktopMhz;
 }
 
 /** Advance one governor control tick and return whether SMU soft limits should change. */
@@ -303,7 +315,8 @@ inline Decision step(State &s, const Sample &sample) {
     }
 
     const bool interactiveBurst =
-        (sample.submits >= kInteractiveBurstSubmits && busyPct >= kInteractiveBurstBusyPct);
+        (sample.submits >= kInteractiveBurstSubmits &&
+         (busyPct >= kInteractiveBurstBusyPct || sample.wakeBurst));
     const bool heavyBurst =
         (sample.submits >= kHeavyBurstSubmits && busyPct >= kHeavyBurstBusyPct);
     const bool floorWake =
@@ -436,11 +449,19 @@ inline Decision step(State &s, const Sample &sample) {
     s.lastEops = sample.eops;
     s.lastDwords = sample.submitDwords;
     s.lastHotspotTempC = hotspotC;
-    const uint32_t targetMax = s.tiers[nextTier];
+    const uint32_t tierMhz = s.tiers[nextTier];
+    uint32_t targetMax = tierMhz;
+    if (s.thermalOnlyCap) {
+        if (!thermalEmergency && !thermalStepDown && !thermalHotBlocked) {
+            targetMax = s.ceilMhz;
+        } else if (thermalHotBlocked && !thermalStepDown && !thermalEmergency) {
+            targetMax = hasCoolTier ? s.tiers[highestCoolTier] : s.ceilMhz;
+        }
+    }
     s.lastTargetMhz = targetMax;
     uint32_t targetMin = s.hwMinMhz;
     if (!thermalEmergency && !thermalStepDown && !thermalHotBlocked &&
-        nextTier > 0u && targetMax >= kInteractiveDesktopMhz) {
+        nextTier > 0u && tierMhz >= kInteractiveDesktopMhz) {
         // Hold soft-min at the previous tier during active desktop/boost tiers so
         // SMU DPM does not drop GFXCLK to 255-350 MHz between 100 Hz frames;
         // returns immediately to hwMinMhz on idle/light tiers or thermal pressure.

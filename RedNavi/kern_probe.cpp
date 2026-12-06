@@ -1171,6 +1171,7 @@ class RedNaviProbe : public IOService {
     bool navi33VmCreate(uint32_t *slot);         // allocates a virtual VM slot + PDB2 root in VRAM, no HW VMID yet
     bool navi33VmGive(uint32_t slot, bool forceTaint = false);
     VmBindStatus navi33VmBindForSubmit(uint32_t slot, uint32_t *outHwVmid);
+    void navi33VmPinIfDisplayOwner(uint32_t slot, task_t task);
     bool navi33VmFlushDirtyIfBound(uint32_t slot);
     uint32_t navi33VmCurrentHwVmid(uint32_t slot);
     bool navi33VmMap(uint32_t slot, int boIdx, uint32_t boPage, uint64_t vaPage, uint32_t pages, bool reserveBypass = false);
@@ -1200,6 +1201,7 @@ class RedNaviProbe : public IOService {
     bool fastWaitEnabled {true};                   // hybrid us/sub-ms fence wait (rednavi_fast_wait, default 1; 0 reverts to IOSleep(1))
     bool irqSleepEnabled {true};                   // sleep in kernel wait queue on GPU EOP (rednavi_irq_sleep, default 1; 0 reverts to hybrid poll)
     bool vmPublishMaps {false};                    // publish IORegistry VM telemetry on every map/unmap (rednavi_vm_publish_maps, default 0)
+    bool navi33VmPublishDirty {false};             // deferred VM telemetry publish flag set under queueLock, drained outside queueLock
     bool navi33LazyVmInv {false};                  // opt-in: skip MES TLB invalidate on pure invalid->valid leaf maps (rednavi_navi33_lazy_vm_inv, default 0)
     bool navi33DeferMapInv {true};                 // defer & coalesce VA_MAP TLB invalidations until SUBMIT (rednavi_navi33_defer_map_inv, default 1)
     static constexpr uint32_t kMaxClients = 64;
@@ -1525,8 +1527,12 @@ private:
     IOLock *smuTableLock {nullptr};
     IOLock *govStatLock {nullptr};
     IOTimerEventSource *govTimer {nullptr};
+    IOInterruptEventSource *govWakeSrc {nullptr};
     IOWorkLoop *govWorkLoop {nullptr};
     bool govStopping {false};
+    bool govNeedsWake {false};
+    bool govWakeBurstPending {false};
+    uint32_t govVmPublishTick {0};
     bool navi33SmuTelemetryReady {false};
     bool navi33SmuTelemetryQuarantined {false};
     uint32_t navi33SmuVersion {0};
@@ -3755,6 +3761,12 @@ void RedNaviProbe::recordNavi33GovSubmit(uint32_t totalDwords) {
     govPeriodSubmits++;
     govPeriodDwords += totalDwords;
     govLastSubmitNs = nowNs;
+    if (govWakeSrc && !govStopping &&
+        govPeriodSubmits == rn_navi33::smu_governor::kInteractiveBurstSubmits &&
+        __atomic_load_n(&govNeedsWake, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&govWakeBurstPending, true, __ATOMIC_RELEASE);
+        govWakeSrc->interruptOccurred(nullptr, this, 0);
+    }
     gfxAct = navi33GfxOff.acquire();
     IOLockUnlock(govStatLock);
     if (gfxAct != rn_navi33::power::GfxOffAction::None) applyGfxOffAction(gfxAct);
@@ -3827,7 +3839,8 @@ void RedNaviProbe::initNavi33SmuGovernor() {
     }
 
     rn_navi33::smu_governor::Config cfg{};
-    cfg.startEnabled = (govEnableArg == 1u);
+    cfg.startEnabled = (govEnableArg == 1u || govEnableArg == 2u);
+    cfg.thermalOnlyCap = (govEnableArg == 2u);
     cfg.hwMinMhz = navi33SmuDpmClocks[rn_navi33::smu_dpm::kClkGfx].minMhz;
     cfg.hwMaxMhz = navi33SmuDpmClocks[rn_navi33::smu_dpm::kClkGfx].maxMhz;
     cfg.floorMhz = govMinArg;
@@ -3863,19 +3876,36 @@ void RedNaviProbe::initNavi33SmuGovernor() {
         return;
     }
 
+    IOInterruptEventSource *wakeSrc = IOInterruptEventSource::interruptEventSource(
+        this, [](OSObject *owner, IOInterruptEventSource *, int) {
+            RedNaviProbe *self = OSDynamicCast(RedNaviProbe, owner);
+            if (self) self->tickNavi33SmuGovernor();
+        });
+    if (wakeSrc) {
+        if (wl->addEventSource(wakeSrc) == kIOReturnSuccess) {
+            wakeSrc->enable();
+        } else {
+            wakeSrc->release();
+            wakeSrc = nullptr;
+        }
+    }
+
     govWorkLoop = wl;
     govTimer = timer;
     govStopping = false;
 
     IOLockLock(govStatLock);
+    govWakeSrc = wakeSrc;
     govLastTickNs = rn_now_ns();
     IOLockUnlock(govStatLock);
 
     IOLockLock(smuTableLock);
     govThermalTick = 0u;
     govSharedReapTick = 0u;
+    govVmPublishTick = 0u;
     govLastHotspotC = 0u;
     rn_navi33::smu_governor::init(navi33Gov, cfg);
+    __atomic_store_n(&govNeedsWake, rn_navi33::smu_governor::needsSubmitWake(navi33Gov), __ATOMIC_RELEASE);
     const bool startNow = navi33Gov.enabled;
     const uint32_t startFloor = navi33Gov.floorMhz;
     const uint32_t startCeil = navi33Gov.ceilMhz;
@@ -3886,8 +3916,8 @@ void RedNaviProbe::initNavi33SmuGovernor() {
     if (startNow && !govStopping) {
         govTimer->setTimeoutMS(rn_navi33::smu_governor::kTickMs);
     }
-    IOLog("RedNavi: GFXCLK governor init enabled=%u range=%u..%u target=%u\n",
-          startNow ? 1u : 0u, startFloor, startCeil, startTgt);
+    IOLog("RedNavi: GFXCLK governor init enabled=%u thermal_only=%u range=%u..%u target=%u\n",
+          startNow ? 1u : 0u, cfg.thermalOnlyCap ? 1u : 0u, startFloor, startCeil, startTgt);
 }
 
 void RedNaviProbe::tickNavi33SmuGovernor() {
@@ -3918,6 +3948,7 @@ void RedNaviProbe::tickNavi33SmuGovernor() {
     sample.submits = govPeriodSubmits;
     sample.eops = govPeriodEops;
     sample.submitDwords = govPeriodDwords;
+    sample.wakeBurst = __atomic_exchange_n(&govWakeBurstPending, false, __ATOMIC_ACQ_REL);
     govPeriodBusyNs = 0ull;
     govPeriodSubmits = 0u;
     govPeriodEops = 0u;
@@ -3930,9 +3961,9 @@ void RedNaviProbe::tickNavi33SmuGovernor() {
     if (!govStopping && navi33Gov.enabled && !navi33SmuTelemetryQuarantined) {
         const uint32_t curMhz = (navi33Gov.tierCount > 0u && navi33Gov.currentTier < navi33Gov.tierCount)
             ? navi33Gov.tiers[navi33Gov.currentTier] : 0u;
-        const uint32_t pollStride = (curMhz >= rn_navi33::smu_governor::kHotTierMhz ||
+        const uint32_t pollStride = (navi33Gov.thermalOnlyCap || curMhz >= rn_navi33::smu_governor::kHotTierMhz ||
                                      govLastHotspotC >= navi33Gov.thermal.hotBlockC)
-            ? 10u : (navi33Gov.currentTier > 0u ? 20u : 40u);
+            ? 25u : (navi33Gov.currentTier > 0u ? 50u : 100u);
         if (modeLock && regs && (++govThermalTick >= pollStride)) {
             govThermalTick = 0u;
             rn_navi33::smu_telemetry::Transport ttx{};
@@ -3991,12 +4022,21 @@ void RedNaviProbe::tickNavi33SmuGovernor() {
             }
         }
         stillEnabled = navi33Gov.enabled && !navi33SmuTelemetryQuarantined;
+        __atomic_store_n(&govNeedsWake, stillEnabled && rn_navi33::smu_governor::needsSubmitWake(navi33Gov), __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&govNeedsWake, false, __ATOMIC_RELEASE);
     }
     IOLockUnlock(smuTableLock);
 
-    if (!govStopping && (++govSharedReapTick >= 40u)) {
+    if (!govStopping && (++govSharedReapTick >= 100u)) {
         govSharedReapTick = 0u;
         reapIdleNavi33SharedSurfaces();
+    }
+    if (!govStopping && (++govVmPublishTick >= 50u)) {
+        govVmPublishTick = 0u;
+        if (__atomic_exchange_n(&navi33VmPublishDirty, false, __ATOMIC_ACQ_REL)) {
+            publishNavi33VmTelemetry();
+        }
     }
     if (!govStopping && govStatLock && navi33GfxOff.enabled) {
         IOLockLock(govStatLock);
@@ -4052,6 +4092,7 @@ IOReturn RedNaviProbe::setNavi33SmuDpmGfxRange(const rn_uc_smu_dpm_set_req &in,
 
     if (in.flags == RN_SMU_DPM_SET_GOV_DISABLE) {
         navi33Gov.enabled = false;
+        __atomic_store_n(&govNeedsWake, false, __ATOMIC_RELEASE);
         out.applied_min_mhz = navi33GfxSoftMinMhz;
         out.applied_max_mhz = navi33GfxSoftMaxMhz;
         IOLockUnlock(smuTableLock);
@@ -4092,6 +4133,7 @@ IOReturn RedNaviProbe::setNavi33SmuDpmGfxRange(const rn_uc_smu_dpm_set_req &in,
         if (res.softMinRc == 0) navi33GfxSoftMinMhz = res.appliedMinMhz;
         const bool ok = (res.softMinRc == 0 && res.softMaxRc == 0);
         rn_navi33::smu_governor::recordApplyResult(navi33Gov, ok, res.appliedMaxMhz, ok);
+        __atomic_store_n(&govNeedsWake, ok && rn_navi33::smu_governor::needsSubmitWake(navi33Gov), __ATOMIC_RELEASE);
         const uint32_t floorMhz = navi33Gov.floorMhz;
         const uint32_t ceilMhz = navi33Gov.ceilMhz;
         IOLockUnlock(smuTableLock);
@@ -4106,14 +4148,20 @@ IOReturn RedNaviProbe::setNavi33SmuDpmGfxRange(const rn_uc_smu_dpm_set_req &in,
 
     // Manual GFXCLK range overrides and disables the dynamic governor cleanly.
     const bool hadGov = navi33Gov.enabled;
-    if (hadGov) navi33Gov.enabled = false;
+    if (hadGov) {
+        navi33Gov.enabled = false;
+        __atomic_store_n(&govNeedsWake, false, __ATOMIC_RELEASE);
+    }
     const GfxSoftRangeResult res = setGfxclkSoftRange(tx, in.min_mhz, in.max_mhz, hwMin, hwMax);
     out.soft_min_rc = res.softMinRc;
     out.soft_max_rc = res.softMaxRc;
     out.applied_min_mhz = res.appliedMinMhz;
     out.applied_max_mhz = res.appliedMaxMhz;
     if (res.invalidArgs) {
-        if (hadGov) navi33Gov.enabled = true;
+        if (hadGov) {
+            navi33Gov.enabled = true;
+            __atomic_store_n(&govNeedsWake, rn_navi33::smu_governor::needsSubmitWake(navi33Gov), __ATOMIC_RELEASE);
+        }
         IOLockUnlock(smuTableLock);
         return kIOReturnBadArgument;
     }
@@ -5926,6 +5974,7 @@ class IOAccelRedNaviClient : public IOUserClient {
         gpuOwner->vmSlotClient[slot] = this;
         vmSlot = static_cast<int>(slot);
         IOLockUnlock(gpuOwner->queueLock);
+        gpuOwner->navi33VmPinIfDisplayOwner(slot, importTask);
         return true;
     }
     void freeAll(bool gpuIdle) {
@@ -7167,6 +7216,9 @@ public:
                     if (bs == RedNaviProbe::VmBindStatus::Bound) break;
                     if (bs == RedNaviProbe::VmBindStatus::Failed) {
                         IOLockUnlock(gpuOwner->queueLock);
+                        if (__atomic_exchange_n(&gpuOwner->navi33VmPublishDirty, false, __ATOMIC_ACQ_REL)) {
+                            gpuOwner->publishNavi33VmTelemetry();
+                        }
                         bindRc = kIOReturnNoResources;
                         break;
                     }
@@ -7180,11 +7232,8 @@ public:
                     if (wr == kIOReturnTimeout) {
                         IOLockLock(gpuOwner->queueLock);
                         gpuOwner->navi33VmBusyFails++;
-                        {
-                            RNLockGuard g(gpuOwner->boLock);
-                            gpuOwner->publishNavi33Vm();
-                        }
                         IOLockUnlock(gpuOwner->queueLock);
+                        gpuOwner->publishNavi33VmTelemetry();
                         bindRc = kIOReturnBusy;
                         break;
                     }
@@ -8906,8 +8955,16 @@ uint32_t RedNaviProbe::navi33VmCurrentHwVmid(uint32_t slot) {
     return navi33VmMux.hwVmid(slot);
 }
 
+void RedNaviProbe::navi33VmPinIfDisplayOwner(uint32_t slot, task_t task) {
+    if (!navi33Card || !navi33VmReady || !boLock || !task) return;
+    if (__atomic_load_n(&displayRoleTask, __ATOMIC_ACQUIRE) != task) return;
+    RNLockGuard g(boLock);
+    navi33VmMux.setPinnedSlot(slot);
+}
+
 // Ensures virtual VM `slot` holds a bound hardware VMID (1..7) before queue
 // submission. Caller holds queueLock; boLock is taken inside (queueLock -> boLock).
+// Never publishes IORegistry dictionaries while holding queueLock/boLock.
 RedNaviProbe::VmBindStatus RedNaviProbe::navi33VmBindForSubmit(uint32_t slot, uint32_t *outHwVmid) {
     if (!outHwVmid) return VmBindStatus::Failed;
     *outHwVmid = 0;
@@ -8929,7 +8986,7 @@ RedNaviProbe::VmBindStatus RedNaviProbe::navi33VmBindForSubmit(uint32_t slot, ui
             if (!navi33VmInvalidate(plan.hwVmid, navi33VmMux.root(slot))) {
                 navi33VmMux.taintHwVmid(plan.hwVmid);
                 navi33VmFail = 3;
-                publishNavi33Vm();
+                __atomic_store_n(&navi33VmPublishDirty, true, __ATOMIC_RELEASE);
                 return VmBindStatus::Failed;
             }
             __atomic_store_n(&navi33VmDirtyInv[slot], false, __ATOMIC_RELEASE);
@@ -8954,7 +9011,7 @@ RedNaviProbe::VmBindStatus RedNaviProbe::navi33VmBindForSubmit(uint32_t slot, ui
         navi33VmMux.taintHwVmid(plan.hwVmid);
         navi33VmAckOk = inv.ackOk;
         navi33VmFail = 3;
-        publishNavi33Vm();
+        __atomic_store_n(&navi33VmPublishDirty, true, __ATOMIC_RELEASE);
         return VmBindStatus::Failed;
     }
     if (!navi33VmMux.commitBind(slot, plan.hwVmid)) return VmBindStatus::Failed;
@@ -8963,7 +9020,7 @@ RedNaviProbe::VmBindStatus RedNaviProbe::navi33VmBindForSubmit(uint32_t slot, ui
     navi33VmLastRoot = root;
     navi33VmAckOk = inv.ackOk;
     navi33VmFail = 0;
-    publishNavi33Vm();
+    __atomic_store_n(&navi33VmPublishDirty, true, __ATOMIC_RELEASE);
     *outHwVmid = plan.hwVmid;
     return VmBindStatus::Bound;
 }
@@ -10363,8 +10420,25 @@ int RedNaviProbe::present(const IOUserClient *owner, uint32_t surface, bool wait
 
 void RedNaviProbe::setDisplayOwner(task_t task) {
     if (!modeLock) return;
-    RNLockGuard guard(modeLock);
-    displayRoleTask = task;
+    {
+        RNLockGuard guard(modeLock);
+        __atomic_store_n(&displayRoleTask, task, __ATOMIC_RELEASE);
+    }
+    if (navi33Card && navi33VmReady && queueLock && boLock) {
+        RNLockGuard qg(queueLock);
+        RNLockGuard bg(boLock);
+        uint32_t matchSlot = 0;
+        if (task != TASK_NULL) {
+            for (uint32_t s = rn_navi33::vm::kFirstSlot; s <= rn_navi33::vm::kMaxVms; s++) {
+                IOAccelRedNaviClient *c = vmSlotClient[s];
+                if (c && c->importTask == task && navi33VmMux.slotActive(s)) {
+                    matchSlot = s;
+                    break;
+                }
+            }
+        }
+        navi33VmMux.setPinnedSlot(matchSlot);
+    }
 }
 
 bool RedNaviProbe::directScanoutPermittedLocked(const IOAccelRedNaviClient *owner) const {
@@ -22620,6 +22694,22 @@ void RedNaviProbe::stop(IOService *provider) {
     const bool retainDma = gpuLive || navi33NativeReady;
     gpuLive = false;
     govStopping = true;
+    __atomic_store_n(&govNeedsWake, false, __ATOMIC_RELEASE);
+    IOInterruptEventSource *wakeToFree = nullptr;
+    if (govStatLock) {
+        IOLockLock(govStatLock);
+        wakeToFree = govWakeSrc;
+        govWakeSrc = nullptr;
+        IOLockUnlock(govStatLock);
+    } else {
+        wakeToFree = govWakeSrc;
+        govWakeSrc = nullptr;
+    }
+    if (wakeToFree) {
+        wakeToFree->disable();
+        if (govWorkLoop) govWorkLoop->removeEventSource(wakeToFree);
+        wakeToFree->release();
+    }
     if (govTimer) {
         govTimer->cancelTimeout();
         govTimer->disable();

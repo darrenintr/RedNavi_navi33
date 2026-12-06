@@ -227,6 +227,53 @@ static void test_gart_pt_byte_offset(void) {
     assert(!gartPtByteOffset(UINT32_MAX, &off));
 }
 
+static void test_pinned_slot_protection(void) {
+    VmidMux mux;
+    for (uint32_t i = 1; i <= 8; i++) {
+        assert(mux.allocSlot() == i);
+        mux.setRoot(i, 0x400000ull + i * kPage);
+    }
+    auto allIdle = [](uint32_t) { return true; };
+    for (uint32_t i = 1; i <= 7; i++) {
+        const MuxBindPlan p = mux.planBind(i, allIdle);
+        assert(p.status == MuxPlanStatus::FreeVmid);
+        assert(mux.commitBind(i, p.hwVmid));
+    }
+    // Pin slot 1 (oldest LRU): binding slot 8 must skip slot 1 and evict slot 2.
+    mux.setPinnedSlot(1);
+    assert(mux.pinnedSlot() == 1);
+    const MuxBindPlan p8 = mux.planBind(8, allIdle);
+    assert(p8.status == MuxPlanStatus::EvictVmid);
+    assert(p8.evictedSlot == 2);
+    assert(p8.hwVmid == 2);
+    assert(mux.commitBind(8, p8.hwVmid));
+    assert(mux.hwVmid(1) == 1);
+
+    // When all non-pinned VMIDs are GPU-busy and only pinned slot 1 is idle,
+    // planBind must return AllBusy rather than evicting the display owner.
+    bool busy[kMaxVms + 1] = {false};
+    for (uint32_t v = kFirstVmid; v <= kLastVmid; v++) {
+        const uint32_t owner = mux.ownerOfHw(v);
+        if (owner != 1) busy[owner] = true;
+    }
+    auto isIdle = [&busy](uint32_t owner) { return !busy[owner]; };
+    const MuxBindPlan wait = mux.planBind(2, isIdle);
+    assert(wait.status == MuxPlanStatus::AllBusy);
+    assert(mux.hwVmid(1) == 1);
+
+    // If every other HW VMID is tainted (only 1 untainted VMID left), fallback
+    // still allows eviction to prevent permanent starvation.
+    for (uint32_t v = 2; v <= kLastVmid; v++) mux.taintHwVmid(v);
+    const MuxBindPlan lastResort = mux.planBind(2, allIdle);
+    assert(lastResort.status == MuxPlanStatus::EvictVmid);
+    assert(lastResort.hwVmid == 1);
+    assert(lastResort.evictedSlot == 1);
+
+    // Releasing the pinned slot clears the pin automatically.
+    assert(mux.releaseSlot(1) == 1);
+    assert(mux.pinnedSlot() == 0);
+}
+
 } // namespace
 
 int main(void) {
@@ -234,9 +281,10 @@ int main(void) {
     test_lazy_bind_and_lru_eviction();
     test_busy_skips_and_all_busy();
     test_taint_exclusion();
+    test_pinned_slot_protection();
     test_vm_pool_reserve_and_vm_mapped();
     test_vm_pool_direct_offset();
     test_gart_pt_byte_offset();
-    printf("navi33_vm_mux_test: PASS (64 slots / 7 HW VMIDs, LRU, busy wait, taint, reserve, direct_pt)\n");
+    printf("navi33_vm_mux_test: PASS (64 slots / 7 HW VMIDs, LRU, pin, busy wait, taint, reserve, direct_pt)\n");
     return 0;
 }
