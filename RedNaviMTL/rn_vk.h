@@ -344,7 +344,9 @@ int rn_vk_compute_set_constants(rn_vk *vk, rn_vk_compute *c, const void *data, s
 
 // What one descriptor gets in a dispatch or draw: buffer (and the byte offset, covering the buffer from there to its end) for a buffer, image for either image kind, sampler
 // for RN_VK_SAMPLER. Static samplers take nothing. A binding whose rn_vk_binding.count is N>1 consumes N consecutive entries here, one per array element.
-typedef struct { rn_vk_buffer *buffer; uint64_t offset; rn_vk_image *image; rn_vk_sampler *sampler; } rn_vk_arg;
+// When dynamic_range > 0 on a dynamic buffer binding, the descriptor binds [0, dynamic_range) and passes `offset` as a Vulkan dynamic offset.
+typedef struct { rn_vk_buffer *buffer; uint64_t offset; rn_vk_image *image; rn_vk_sampler *sampler; uint32_t dynamic_range; } rn_vk_arg;
+#define RN_VK_UPLOAD_DYN_RANGE 4096u
 
 // Records one dispatch, submits it to the compute queue and waits for it (0 on success). The first synchronous version: a command buffer of the Metal side will batch these.
 // groups: threadgroups per grid; local: threads per threadgroup (used with specialize_local_size, else ignored; NULL: 1,1,1). Vulkan wants a buffer offset to be a multiple of
