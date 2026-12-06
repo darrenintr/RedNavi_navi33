@@ -91,6 +91,21 @@ typedef int (*rn_bridge_shared_surface_v2_fn)(const struct rn_uc_shared_surface_
 #define RN_VK_IMG_SLAB_BYTES (64u << 20)
 #define RN_VK_IMG_SLAB_MAX (16u << 20)
 #define RN_VK_SLAB_KEEP_EMPTY 1u
+// A spare slab is allocated ahead of need on slabQueue once every slab of its kind and memory type is at least half full,
+// so that the sub-allocation that no longer fits finds it ready. The kernel maps new memory under a lock that every
+// submission to the card takes, for a time that grows with the size (0.36 ms per MiB on the RX 7600, 23 ms for a slab
+// of images), whichever thread asks. A spare of images is therefore an eighth of a slab, and it is allocated in a pause
+// between frames (nothing recorded or in flight at RN_VK_SLAB_PREWARM_CALM polls in a row, or after
+// RN_VK_SLAB_PREWARM_POLLS polls). The idle reaper leaves a spare alone until a slab of its kind drops below a quarter
+// or the kind stops allocating; a purge takes it, and no spare is made for RN_VK_SLAB_PREWARM_HOLD_NS after a purge or
+// a failed attempt.
+#define RN_VK_IMG_SPARE_BYTES (8u << 20)
+#define RN_VK_SLAB_PREWARM_FILL 2u
+#define RN_VK_SLAB_SPARE_KEEP_FILL 4u
+#define RN_VK_SLAB_PREWARM_HOLD_NS (30ULL * 1000000000ULL)
+#define RN_VK_SLAB_PREWARM_POLL_US 1000u
+#define RN_VK_SLAB_PREWARM_CALM 3u
+#define RN_VK_SLAB_PREWARM_POLLS 100u
 // The compositor asks for a texture of every surface it draws, every frame. The image of a surface is kept, with its host copy, so that the
 // comparison of an unchanged surface has a baseline and no allocation is made per frame. The bytes cover the working set of the compositor;
 // the staging part is bounded separately, because it is the host memory of the card's GART window.
@@ -249,6 +264,7 @@ struct rn_vk {
     dispatch_queue_t reclaimQueue;             // background serial BO / evicted-image teardown queue
     dispatch_source_t reclaimTimer;            // periodic idle-memory reaper on reclaimQueue
     dispatch_source_t pressureSource;          // macOS memory-pressure listener on reclaimQueue
+    dispatch_queue_t slabQueue;                // serial queue that allocates spare slabs ahead of need, off the rendering threads
 #endif
     int eds;                                   // VK_EXT_extended_dynamic_state is enabled
     int eds2;                                  // VK_EXT_extended_dynamic_state2 is enabled (dynamic primitive restart)
@@ -324,6 +340,11 @@ struct rn_vk {
     pthread_mutex_t slabLock;
     int slabInit;
     rn_vk_slab *slabs;
+    // Spare slabs (protected by slabLock): the memory types of each kind whose spare is on its way, the time of the
+    // last sub-allocation of each kind, and the time before which no spare is made.
+    uint32_t slabPrewarmBusy[2];
+    uint64_t slabUseNs[2];
+    uint64_t slabPrewarmHoldNs;
     pthread_mutex_t retireLock;
     int retireInit;
     uint64_t retireSubmitted;
@@ -466,6 +487,7 @@ static pthread_once_t vk_env_once = PTHREAD_ONCE_INIT;
 static int vk_disable_image_cache;
 static int vk_disable_descriptor_cache;
 static int vk_disable_suballoc;
+static int vk_slab_prewarm;
 static int vk_direct_transfer;
 static int vk_surface_recycle;
 static int vk_force_store_proxy;                        // RN_VK_FORCE_STORE_PROXY: a test device that can store sRGB takes the stand-in path all the same
@@ -480,6 +502,8 @@ static void configure_vk_env(void) {
     vk_disable_image_cache = getenv("RN_VK_DISABLE_IMAGE_CACHE") != NULL;
     vk_disable_descriptor_cache = getenv("RN_VK_DISABLE_DESCRIPTOR_CACHE") != NULL;
     vk_disable_suballoc = getenv("RN_VK_DISABLE_SUBALLOC") != NULL;
+    const char *prewarm = getenv("RN_VK_SLAB_PREWARM");
+    vk_slab_prewarm = !prewarm || strcmp(prewarm, "0") != 0;
     vk_direct_transfer = getenv("RN_VK_DIRECT_TRANSFER") != NULL;
     vk_force_store_proxy = getenv("RN_VK_FORCE_STORE_PROXY") != NULL;
     const char *recycle = getenv("RN_VK_SURFACE_RECYCLE");
@@ -871,7 +895,7 @@ static rn_vk_buffer *rn_vk_heap_synth_buffer(rn_vk *vk, unsigned kind, uint64_t 
 static void seterr(char *err, size_t n, const char *what, long v) { if (err && n) snprintf(err, n, "%s (%ld)", what, v); }
 static int stage_pool_purge(rn_vk *vk);
 static int image_cache_purge(rn_vk *vk);
-static int slab_purge_empty(rn_vk *vk);
+static int slab_purge_empty(rn_vk *vk, uint64_t idleNowNs);
 static int buf_cache_purge(rn_vk *vk);
 static int upload_cache_purge(rn_vk *vk);
 #ifdef __APPLE__
@@ -2525,6 +2549,9 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
     {
         dispatch_queue_attr_t reclaimAttr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
         vk->reclaimQueue = dispatch_queue_create("org.rednavi.vk.reclaim", reclaimAttr);
+        // Not a utility queue: its sleeps would be coalesced for milliseconds and miss the pause between two frames.
+        vk->slabQueue = dispatch_queue_create("org.rednavi.vk.slab",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_DEFAULT, 0));
         if (vk->reclaimQueue) {
             vk->reclaimTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, vk->reclaimQueue);
             if (vk->reclaimTimer) {
@@ -2614,6 +2641,11 @@ void rn_vk_close(rn_vk *vk) {
     if (vk->quarantined || vk->frameSlots) return;
     vk->closing = 1;
 #ifdef __APPLE__
+    if (vk->slabQueue) {
+        dispatch_sync(vk->slabQueue, ^{});
+        dispatch_release(vk->slabQueue);
+        vk->slabQueue = NULL;
+    }
     if (vk->reclaimTimer) {
         dispatch_source_cancel(vk->reclaimTimer);
         dispatch_release(vk->reclaimTimer);
@@ -2658,7 +2690,7 @@ void rn_vk_close(rn_vk *vk) {
     vk->uploadArenaPoolCount = 0;
     batch_pool_clear(vk);
     buf_cache_purge(vk);
-    slab_purge_empty(vk);
+    slab_purge_empty(vk, 0);
     drain_retired(vk);
     stage_pool_purge(vk);
     for (unsigned i = 0; i < RN_VK_RENDER_BATCH_LIMIT; i++)
@@ -3017,6 +3049,111 @@ static int slab_take_locked(rn_vk_slab *slab, uint64_t size, uint64_t align, rn_
     return 0;
 }
 
+static int slab_prewarm_enabled(const rn_vk *vk) {
+#ifdef __APPLE__
+    return vk_slab_prewarm && vk->slabQueue && !vk->closing && !vk->deviceFailed && !vk->quarantined;
+#else
+    (void)vk;
+    return 0;
+#endif
+}
+
+// Whether every slab of this kind and memory type other than `skip` has at least a 1/fill part of its bytes in use (and one exists).
+static int slab_class_busy_locked(const rn_vk *vk, int mapped, uint32_t type, const rn_vk_slab *skip, unsigned fill) {
+    int busy = 0;
+    for (const rn_vk_slab *s = vk->slabs; s; s = s->next) {
+        if (s == skip || s->mapped != mapped || s->type != type) continue;
+        if (s->used < s->size / fill) return 0;
+        busy = 1;
+    }
+    return busy;
+}
+
+static uint64_t slab_spare_bytes(int mapped) { return mapped ? RN_VK_BUF_SLAB_BYTES : RN_VK_IMG_SPARE_BYTES; }
+
+// With slabLock held, after a sub-allocation from `slab`: whether the caller is to start a spare of its kind and memory type.
+static int slab_prewarm_claim_locked(rn_vk *vk, const rn_vk_slab *slab, uint64_t nowNs) {
+    if (!slab_prewarm_enabled(vk) || slab->used < slab->size / RN_VK_SLAB_PREWARM_FILL ||
+        (vk->slabPrewarmBusy[slab->mapped] & (1u << slab->type)) || nowNs < vk->slabPrewarmHoldNs ||
+        !slab_class_busy_locked(vk, slab->mapped, slab->type, NULL, RN_VK_SLAB_PREWARM_FILL))
+        return 0;
+    vk->slabPrewarmBusy[slab->mapped] |= 1u << slab->type;
+    return 1;
+}
+
+#ifdef __APPLE__
+static void slab_destroy_now(rn_vk *vk, rn_vk_slab *slab);
+
+// Whether nothing is being recorded or is in flight; *serial is the number of submissions so far.
+static int slab_prewarm_quiet(rn_vk *vk, uint64_t *serial) {
+    *serial = 0;
+    if (!vk->retireInit) return 1;
+    pthread_mutex_lock(&vk->retireLock);
+    const int quiet = vk->retireSubmitted == vk->retireCompleted && !vk->submitHolders && !vk->recordHolders;
+    *serial = vk->retireSubmitted;
+    pthread_mutex_unlock(&vk->retireLock);
+    return quiet;
+}
+
+// Runs on slabQueue. The allocation is speculative: it never purges a cache to make room, and a slab that is no longer
+// needed when it arrives (the allocating thread made its own, or memory was freed) is given back.
+static void slab_prewarm(rn_vk *vk, int mapped, uint32_t type) {
+    uint64_t lastSerial = 0;
+    unsigned calm = 0;
+    for (unsigned poll = 0; calm < RN_VK_SLAB_PREWARM_CALM && poll < RN_VK_SLAB_PREWARM_POLLS && slab_prewarm_enabled(vk); poll++) {
+        if (poll) usleep(RN_VK_SLAB_PREWARM_POLL_US);
+        uint64_t serial;
+        const int quiet = slab_prewarm_quiet(vk, &serial);
+        calm = !quiet ? 0 : calm && serial == lastSerial ? calm + 1 : 1;
+        lastSerial = serial;
+    }
+    rn_vk_slab *slab = NULL;
+    int failed = 0;
+    pthread_mutex_lock(&vk->slabLock);
+    const int wanted = slab_prewarm_enabled(vk) && slab_class_busy_locked(vk, mapped, type, NULL, RN_VK_SLAB_PREWARM_FILL);
+    pthread_mutex_unlock(&vk->slabLock);
+    if (wanted && (slab = calloc(1, sizeof(*slab)))) {
+        slab->size = slab_spare_bytes(mapped);
+        slab->mapped = mapped;
+        slab->type = type;
+        const char *kind = mapped ? "buffer_slab_prewarm" : "image_slab_prewarm";
+        const VkMemoryAllocateFlagsInfo flags = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+            .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+        };
+        const VkMemoryAllocateInfo mai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = rn_vk_supports_buffer_address(vk) ? &flags : NULL,
+            .allocationSize = slab->size,
+            .memoryTypeIndex = type,
+        };
+        failed = allocate_memory(vk, kind, &mai, &slab->memory) != VK_SUCCESS ||
+            (mapped && map_memory(vk, kind, slab->memory, slab->size, &slab->map) != VK_SUCCESS);
+    }
+    pthread_mutex_lock(&vk->slabLock);
+    vk->slabPrewarmBusy[mapped] &= ~(1u << type);
+    if (failed) vk->slabPrewarmHoldNs = rn_profile_now() + RN_VK_SLAB_PREWARM_HOLD_NS;
+    if (slab && !failed && slab_prewarm_enabled(vk) &&
+        slab_class_busy_locked(vk, mapped, type, NULL, RN_VK_SLAB_PREWARM_FILL)) {
+        // Last in the list: a sub-allocation takes the first slab with room, so the spare is used once the others are full.
+        rn_vk_slab **link = &vk->slabs;
+        while (*link) link = &(*link)->next;
+        *link = slab;
+        slab = NULL;
+    }
+    pthread_mutex_unlock(&vk->slabLock);
+    slab_destroy_now(vk, slab);
+}
+#endif
+
+static void slab_prewarm_async(rn_vk *vk, int mapped, uint32_t type) {
+#ifdef __APPLE__
+    dispatch_async(vk->slabQueue, ^{ slab_prewarm(vk, mapped, type); });
+#else
+    (void)vk; (void)mapped; (void)type;
+#endif
+}
+
 static int slab_alloc(rn_vk *vk, VkMemoryRequirements mr, int mapped, int recover,
     rn_vk_slab **outSlab, rn_heap_region *outRegion) {
     pthread_once(&vk_env_once, configure_vk_env);
@@ -3031,12 +3168,17 @@ static int slab_alloc(rn_vk *vk, VkMemoryRequirements mr, int mapped, int recove
     const uint64_t span = align_up(mr.size, 256);
     if (span == UINT64_MAX || span > slabSize) return 0;
 
+    const uint64_t nowNs = rn_profile_now();
     pthread_mutex_lock(&vk->slabLock);
+    vk->slabUseNs[mapped] = nowNs;
     for (rn_vk_slab *s = vk->slabs; s; s = s->next) {
         if (s->mapped != mapped || !(mr.memoryTypeBits & (1u << s->type))) continue;
         if (slab_take_locked(s, span, align, outRegion)) {
             *outSlab = s;
+            const uint32_t type = s->type;
+            const int prewarm = slab_prewarm_claim_locked(vk, s, nowNs);
             pthread_mutex_unlock(&vk->slabLock);
+            if (prewarm) slab_prewarm_async(vk, mapped, type);
             return 1;
         }
     }
@@ -3233,13 +3375,18 @@ static void slab_free(rn_vk *vk, rn_vk_slab *slab, rn_heap_region *region) {
     if (destroy && !retire_try_defer(vk, NULL, NULL, slab)) slab_destroy_now(vk, slab);
 }
 
-static int slab_purge_empty(rn_vk *vk) {
+// Destroys the empty slabs. The periodic reaper passes its clock and leaves a spare of a kind and memory type whose
+// other slabs are in use and that allocated within the idle TTL; every other caller passes 0 and takes them all.
+static int slab_purge_empty(rn_vk *vk, uint64_t idleNowNs) {
     if (!vk->slabInit) return 0;
     rn_vk_slab *dead = NULL;
     pthread_mutex_lock(&vk->slabLock);
+    const int keepSpare = idleNowNs && slab_prewarm_enabled(vk);
     for (rn_vk_slab **link = &vk->slabs; *link;) {
         rn_vk_slab *s = *link;
-        if (s->refs) {
+        if (s->refs || (keepSpare && s->size <= slab_spare_bytes(s->mapped) &&
+                        vk->slabUseNs[s->mapped] + RN_VK_IDLE_IMAGE_TTL_NS > idleNowNs &&
+                        slab_class_busy_locked(vk, s->mapped, s->type, s, RN_VK_SLAB_SPARE_KEEP_FILL))) {
             link = &s->next;
             continue;
         }
@@ -3247,6 +3394,7 @@ static int slab_purge_empty(rn_vk *vk) {
         s->next = dead;
         dead = s;
     }
+    if (!idleNowNs) vk->slabPrewarmHoldNs = rn_profile_now() + RN_VK_SLAB_PREWARM_HOLD_NS;
     pthread_mutex_unlock(&vk->slabLock);
     int purged = 0;
     while (dead) {
@@ -5118,7 +5266,7 @@ static int image_cache_purge(rn_vk *vk) {
     const int had_stages = stage_pool_purge(vk);
     const int had_bufs = buf_cache_purge(vk);
     const int had_uploads = upload_cache_purge(vk);
-    const int purged_slabs = slab_purge_empty(vk);
+    const int purged_slabs = slab_purge_empty(vk, 0);
     const int drained = reclaim_drain(vk);
     return had_images || had_stages || had_bufs || had_uploads || purged_slabs || drained;
 }
@@ -5252,7 +5400,7 @@ static int rn_vk_reclaim_idle(rn_vk *vk, uint64_t nowNs, uint64_t imageTtlNs,
         if (buf_cache_purge(vk)) reclaimed = 1;
         if (upload_cache_purge(vk)) reclaimed = 1;
     }
-    if (slab_purge_empty(vk)) reclaimed = 1;
+    if (slab_purge_empty(vk, purgeAuxCaches ? 0 : nowNs)) reclaimed = 1;
     return reclaimed;
 }
 
