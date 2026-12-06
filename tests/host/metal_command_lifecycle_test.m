@@ -874,6 +874,42 @@ static void test_scanout_finish_result(void) {
     assert(skipped->exports == 1 && skipped->scanoutSkipRemaining == 0);
 }
 
+static void test_surface_dma_storage(void) {
+    RNMockSurfaceTexture *t = [RNMockSurfaceTexture new];
+    const unsigned lengths[] = {0, 1, RN_DMA_INLINE, RN_DMA_INLINE + 1, 100};
+    for (unsigned k = 0; k < sizeof(lengths) / sizeof(lengths[0]); k++) {
+        RNDmaImport dma = {0};
+        const unsigned n = lengths[k];
+        for (unsigned i = 0; i < n; i++) {
+            RNDmaEntry entry = {.texture = t, .seed = i + 1, .sharedGen = 2 * i,
+                .digest = {i + 5, i + 7}, .digestValid = (BOOL)(i % 2)};
+            rn_vk_host_copy copy = {.pitch = 1024, .offset = i * 64};
+            if (i == RN_DMA_INLINE) {
+                // Reject an impossible spill without losing earlier entries.
+                assert(!rn_append_dma_import(&dma, SIZE_MAX, entry, copy, 64));
+                assert(dma.entries == dma.stackEntries && dma.count == i);
+            }
+            assert(rn_append_dma_import(&dma, 1000, entry, copy, 64));
+            assert((dma.entries == dma.stackEntries) == (i < RN_DMA_INLINE));
+        }
+        RNDmaEntry *original = dma.entries;
+        RNDmaImport *moved = rn_move_dma_import(&dma);
+        assert(!dma.entries && !dma.copies && !dma.bytes && !dma.count);
+        if (!n) { assert(!moved); continue; }
+        assert(moved && moved->count == n && moved->bytes == n * 64);
+        assert(moved->entries == (n > RN_DMA_INLINE ? original : moved->stackEntries));
+        assert((uintptr_t)moved->copies % _Alignof(rn_vk_host_copy) == 0);
+        for (unsigned i = 0; i < n; i++) {
+            RNDmaEntry e = moved->entries[i];
+            assert(e.texture == t && e.seed == i + 1 && e.sharedGen == 2 * i);
+            assert(e.digest.lo == i + 5 && e.digest.hi == i + 7 && e.digestValid == (BOOL)(i % 2));
+            assert(moved->copies[i].pitch == 1024 && moved->copies[i].offset == i * 64);
+        }
+        rn_free_dma_import(moved);
+        free(moved);
+    }
+}
+
 static void test_surface_dma_fallback(void) {
     RNMockSurfaceTexture *cpu = [RNMockSurfaceTexture new];
     RNMockSurfaceTexture *gpu = [RNMockSurfaceTexture new];
@@ -886,25 +922,18 @@ static void test_surface_dma_fallback(void) {
     assert(cpu->surf);
 
     RNDmaImport dma = {0};
-    dma.tex = dma.stackTex;
-    dma.sharedGen = dma.stackSharedGen;
-    dma.count = 1;
-    dma.tex[0] = cpu;
+    assert(rn_append_dma_import(&dma, 1, (RNDmaEntry){.texture = cpu}, (rn_vk_host_copy){0}, 0));
     assert(IOSurfaceLock(cpu->surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess);
     assert(rn_fallback_dma_import(&dma));
-    assert(!dma.count && !dma.tex && cpu->imports == 1);
+    assert(!dma.count && !dma.entries && cpu->imports == 1);
 
     // The shared entry was published without a CPU writeback. A failed copy
     // must abort the whole import even though the other surface is CPU-backed.
-    dma.tex = dma.stackTex;
-    dma.sharedGen = dma.stackSharedGen;
-    dma.count = 2;
-    dma.tex[0] = cpu;
-    dma.tex[1] = gpu;
-    dma.sharedGen[1] = 42;
+    assert(rn_append_dma_import(&dma, 2, (RNDmaEntry){.texture = cpu}, (rn_vk_host_copy){0}, 0));
+    assert(rn_append_dma_import(&dma, 2, (RNDmaEntry){.texture = gpu, .sharedGen = 42}, (rn_vk_host_copy){0}, 0));
     assert(IOSurfaceLock(cpu->surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess);
     assert(!rn_fallback_dma_import(&dma));
-    assert(!dma.count && !dma.tex && !dma.sharedGen);
+    assert(!dma.count && !dma.entries && !dma.copies);
     assert(cpu->imports == 1 && gpu->imports == 0);
 
     // Hardened v2 publish guards: concurrent CPU mutation advancing the seed
@@ -3506,6 +3535,30 @@ static RedNaviMTLBuffer *rn_test_range_buffer(NSUInteger length, uintptr_t tag) 
     return buffer;
 }
 
+// Time only frame construction and whole-buffer reservations (no ICD or GPU).
+static void bench_buffer_reservations(unsigned unique, unsigned rounds) {
+    RedNaviMTLBuffer *buffers[128];
+    assert(unique <= 128);
+    for (unsigned i = 0; i < unique; i++) buffers[i] = rn_test_range_buffer(4096, 0);
+    uint64_t times[101];
+    for (int sample = -5; sample < 101; sample++) @autoreleasepool {
+        uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        RNFrameResources *frame = [[RNFrameResources alloc] initFast];
+        for (unsigned j = 0; j < rounds; j++)
+            for (unsigned i = 0; i < unique; i++)
+                if (!rn_reserve_buffer(frame, buffers[i], NO)) abort();
+        uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+        assert(frame->bufferAccesses.count == unique);
+        if (sample >= 0) times[sample] = elapsed;
+    }
+    qsort_b(times, 101, sizeof(*times), ^int(const void *a, const void *b) {
+        uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+        return (x > y) - (x < y);
+    });
+    printf("%u buffers x %u rounds: p50 %.2f us, p95 %.2f us\n",
+           unique, rounds, times[50] / 1000.0, times[95] / 1000.0);
+}
+
 static RNFrameResources *rn_test_buffer_copy_frame(RedNaviMTLBuffer *src, RedNaviMTLBuffer *dst, NSUInteger soff, NSUInteger doff, NSUInteger size) {
     RNBlit *copy = [RNBlit new];
     copy->kind = 3;
@@ -3573,6 +3626,23 @@ static void test_buffer_range_hazards(void) {
     RNFrameResources *across = rn_test_buffer_fill_frame(shared, 64, 256);
     rn_test_frame_pair_availability(multi, between, YES);
     rn_test_frame_pair_availability(multi, across, NO);
+
+    // A precise read must not absorb a later whole read, nor a whole read a
+    // later whole write. Repeated bindings of the same kind add no hazards.
+    RNFrameResources *mixed = [[RNFrameResources alloc] initFast];
+    assert(rn_reserve_buffer(mixed, sourceA, NO));
+    assert(rn_reserve_buffer_range(mixed, shared, NO, 0, 64));
+    assert(rn_reserve_buffer(mixed, sourceA, NO));
+    assert(mixed->bufferAccesses.count == 2);
+    rn_test_frame_pair_availability(mixed, between, YES);
+    assert(rn_reserve_buffer(mixed, shared, NO));
+    assert(rn_reserve_buffer(mixed, shared, NO));
+    rn_test_frame_pair_availability(mixed, between, NO);
+    rn_test_frame_pair_availability(mixed, adjacentRead, YES);
+    assert(rn_reserve_buffer(mixed, shared, YES));
+    assert(rn_reserve_buffer(mixed, shared, YES));
+    assert(mixed->bufferAccesses.count == 4);
+    rn_test_frame_pair_availability(mixed, adjacentRead, NO);
 
     RNFrameResources *zero = rn_test_buffer_fill_frame(shared, 512, 0);
     rn_test_frame_pair_availability(write0, zero, YES);
@@ -6445,6 +6515,16 @@ static void test_merged_mtl3_bugfix_regressions(void) {
 }
 
 int main(int argc, char **argv, char **envp) {
+    if (argc == 2 && !strcmp(argv[1], "--bench-buffer-reservations")) {
+        @autoreleasepool {
+            bench_buffer_reservations(4, 1);
+            bench_buffer_reservations(64, 1);
+            bench_buffer_reservations(8, 64);
+            bench_buffer_reservations(64, 16);
+            bench_buffer_reservations(128, 16);
+        }
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--bench-parallel-merge")) {
         setenv("RN_VK_DIR", "/nonexistent/rednavi/host-no-icd", 1);
         bench_parallel_merge(256, 0);
@@ -6558,6 +6638,7 @@ int main(int argc, char **argv, char **envp) {
         test_async_compute_frame_reservation();
         test_texture_idle_and_surface_reads();
         test_event_boundaries();
+        test_surface_dma_storage();
         test_surface_dma_fallback();
         test_scanout_finish_result();
         test_iosurface_rows();
