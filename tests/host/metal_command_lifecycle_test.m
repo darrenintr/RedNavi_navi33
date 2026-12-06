@@ -3287,7 +3287,7 @@ static void test_counter_op_import_segment(void) {
     NSMutableOrderedSet *written = [NSMutableOrderedSet new];
     NSMutableSet *disallow = [NSMutableSet new];
     NSMutableSet *reads = [NSMutableSet new];
-    assert(rn_import_segment_dma(@[sampleOp, blit, resolveOp], 0, written, NULL, disallow, reads));
+    assert(rn_import_segment_dma(@[sampleOp, blit, resolveOp], 0, written, NULL, disallow, reads, nil));
 
     RedNaviMTLCommandBuffer *cb = rn_test_command_buffer();
     [cb->records addObject:sampleOp];

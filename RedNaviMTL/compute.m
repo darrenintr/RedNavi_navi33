@@ -3122,6 +3122,14 @@ static void rn_slab_splice(RNByteSlab **dst, RNByteSlab **src) {
 @implementation RNComputeBarrier
 @end
 
+// Ends a segment of the command buffer the way an event or a fence does (rn_sync_record) and does nothing else. It stands between a record that writes
+// an IOSurface through one texture and a later record that uses the same surface through another texture: every texture of a surface has an image of its
+// own, and what one writes reaches the other only through the memory of the surface, which a segment writes at its end and reads at its start.
+@interface RNSurfaceSync : NSObject
+@end
+@implementation RNSurfaceSync
+@end
+
 // One recorded dispatch.
 @interface RNDispatch : NSObject {
 @public
@@ -4546,6 +4554,7 @@ static RNFenceOp *rn_fence_op(id<MTLDevice> device, id<MTLFence> fence, BOOL wai
 - (void)publishScheduled;
 - (void)publishCompletion;
 - (NSSet *)noCopyBuffersUsedFrom:(NSUInteger)index;
+- (void)insertSurfaceSyncAtIndex:(NSUInteger)index;
 @end
 
 #include "rn_mtl3_icb.inc"
@@ -6916,6 +6925,7 @@ static void rn_compile_async(BOOL heavy, void (^work)(void)) {
     NSMutableSet *reads, *writes, *heaps;
     NSMutableSet *wholeBufferReads, *wholeBufferWrites;
     NSMutableSet<RedNaviMTLTexture *> *surfaceReads;
+    NSMutableSet<RedNaviMTLTexture *> *surfaceWrites;
     NSMutableSet *stagingUploads;
     NSMutableArray<RNBufferAccess *> *bufferAccesses;
     NSMutableArray *leadingWaits;
@@ -7284,6 +7294,9 @@ static BOOL rn_reserve_texture(RNFrameResources *frame, RedNaviMTLTexture *t, BO
         if (!write) {
             if (!frame->surfaceReads) frame->surfaceReads = [NSMutableSet new];
             [frame->surfaceReads addObject:t];
+        } else {
+            if (!frame->surfaceWrites) frame->surfaceWrites = [NSMutableSet new];
+            [frame->surfaceWrites addObject:t];
         }
     }
     [accesses addObject:t];
@@ -7628,6 +7641,13 @@ static RNFrameResources *rn_frame_resources(NSArray *records) {
     frame->buffersOnlyCompute = dispatchCount != 0 && !passCount && !seenBlit && allDispatchesBuffersOnly;
     frame->firstWorkIndex = firstWork;
     frame->lastWorkIndex = lastWork;
+    // A surface written through one texture and used through another has to pass through its memory in between (RNSurfaceSync): a frame is one segment.
+    for (RedNaviMTLTexture *written in frame->surfaceWrites) {
+        for (RedNaviMTLTexture *other in frame->surfaceWrites)
+            if (other != written && other->surfId == written->surfId && other->surfPlane == written->surfPlane) return nil;
+        for (RedNaviMTLTexture *other in frame->surfaceReads)
+            if (other != written && other->surfId == written->surfId && other->surfPlane == written->surfPlane) return nil;
+    }
     return frame;
 }
 
@@ -7658,7 +7678,8 @@ static void rn_call_command_handlers(NSArray *handlers, id<MTLCommandBuffer> com
 
 static BOOL rn_sync_record(id record) {
     return [record isKindOfClass:[RNEventOp class]] || [record isKindOfClass:[RNFenceOp class]] ||
-        [record isKindOfClass:[RNICBBlit class]] || [record isKindOfClass:[RNICBRangeRead class]];
+        [record isKindOfClass:[RNICBBlit class]] || [record isKindOfClass:[RNICBRangeRead class]] ||
+        [record isKindOfClass:[RNSurfaceSync class]];
 }
 
 // Resolve CPU slot state after preceding dependencies have retired.
@@ -8038,10 +8059,74 @@ static void rn_mesh_scan_nocopy(id meshStateObj, NSMutableSet *out);
 static void rn_tile_scan_textures(id rec, void (^note)(RedNaviMTLTexture *, BOOL, BOOL));
 static void rn_tile_scan_nocopy(id rec, NSMutableSet *out);
 
+// Whether a texture is another texture of an IOSurface that a record before it wrote in this segment.
+static BOOL rn_surface_alias_of(RedNaviMTLTexture *t, NSOrderedSet<RedNaviMTLTexture *> *written) {
+    while (t && t->parent) t = t->parent;
+    if (!t || !t->surf) return NO;
+    for (RedNaviMTLTexture *w in written)
+        if (w != t && w->surf && w->surfId == t->surfId && w->surfPlane == t->surfPlane) return YES;
+    return NO;
+}
+
+// Whether a record uses such a texture. Every texture it has bound counts, read or written: a record that only overwrites the surface gets a boundary
+// it would not need, which costs a copy and not a wrong picture.
+static BOOL rn_record_uses_surface_alias(id rec, NSOrderedSet<RedNaviMTLTexture *> *written) {
+    if ([rec isKindOfClass:[RNRenderPass class]]) {
+        RNRenderPass *rp = rec;
+        for (unsigned i = 0; i < rp->nt; i++)
+            if (rn_surface_alias_of(rp->tex[i], written) || rn_surface_alias_of(rp->resolve[i], written)) return YES;
+        if (rn_surface_alias_of(rp->depthTexture, written)) return YES;
+        __block BOOL meshAlias = NO;
+        for (uint32_t di = 0; di < rp->drawCount; di++) {
+            const RNDraw *draw = &rp->draws[di];
+            for (unsigned stage = 0; stage < 2; stage++) {
+                if (draw->hasMasks) {
+                    for (uint64_t m = draw->texMask[stage]; m; m &= m - 1)
+                        if (rn_surface_alias_of(draw->texs[stage][__builtin_ctzll(m)], written)) return YES;
+                } else {
+                    for (unsigned i = 0; i < RN_MTL_MAX_TEXTURES; i++)
+                        if (rn_surface_alias_of(draw->texs[stage][i], written)) return YES;
+                }
+            }
+            if (draw->meshState) {
+                rn_mesh_scan_textures(draw->meshState, ^(RedNaviMTLTexture *t, BOOL read, BOOL wrote) {
+                    (void)read; (void)wrote;
+                    if (rn_surface_alias_of(t, written)) meshAlias = YES;
+                });
+                if (meshAlias) return YES;
+            }
+        }
+        return NO;
+    }
+    if ([rec isKindOfClass:[RNBlit class]]) {
+        RNBlit *bl = rec;
+        return rn_surface_alias_of(bl->st, written) || rn_surface_alias_of(bl->dt, written);
+    }
+    if ([rec isKindOfClass:[RNDispatch class]]) {
+        RNDispatch *dp = rec;
+        if (dp->hasMasks) {
+            for (uint64_t m = dp->texMask; m; m &= m - 1)
+                if (rn_surface_alias_of(dp->texs[__builtin_ctzll(m)], written)) return YES;
+        } else {
+            for (unsigned i = 0; i < RN_MTL_MAX_TEXTURES; i++)
+                if (rn_surface_alias_of(dp->texs[i], written)) return YES;
+        }
+        return NO;
+    }
+    __block BOOL alias = NO;
+    rn_tile_scan_textures(rec, ^(RedNaviMTLTexture *t, BOOL read, BOOL wrote) {
+        (void)read; (void)wrote;
+        if (rn_surface_alias_of(t, written)) alias = YES;
+    });
+    return alias;
+}
+
 // Publish its CPU-visible writes before signaling any later dependency.
+// `splitter` (the command buffer when it runs its records in segments, nil for a frame) gets a boundary put in before the first record that uses a
+// surface an earlier record of the segment wrote through another texture (RNSurfaceSync): the segment that is imported here ends there.
 static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableOrderedSet<RedNaviMTLTexture *> *surfWritten,
                                   RNDmaImport *deferred, NSMutableSet<RedNaviMTLTexture *> *outDisallowSharedExport,
-                                  NSMutableSet<RedNaviMTLTexture *> *outSurfaceReads) {
+                                  NSMutableSet<RedNaviMTLTexture *> *outSurfaceReads, RedNaviMTLCommandBuffer *splitter) {
     static BOOL hostImportEnabled;
     static dispatch_once_t hostImportOnce;
     dispatch_once(&hostImportOnce, ^{
@@ -8087,6 +8172,10 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
     for (NSUInteger idx = first; idx < records.count; idx++) {
         id rec = records[idx];
         if (rn_sync_record(rec)) break;
+        if (splitter && surfWritten.count && rn_record_uses_surface_alias(rec, surfWritten)) {
+            [splitter insertSurfaceSyncAtIndex:idx];
+            break;
+        }
         if ([rec isKindOfClass:[RNRenderPass class]]) {
             RNRenderPass *rp = rec;
             for (unsigned i = 0; i < rp->nt; i++) {
@@ -8539,7 +8628,7 @@ static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableO
 }
 
 static BOOL rn_import_segment(NSArray *records, NSUInteger first, NSMutableOrderedSet<RedNaviMTLTexture *> *surfWritten) {
-    return rn_import_segment_dma(records, first, surfWritten, NULL, nil, nil);
+    return rn_import_segment_dma(records, first, surfWritten, NULL, nil, nil, nil);
 }
 
 static BOOL rn_publish_shared_surface(RedNaviMTLTexture * _Nonnull texture, BOOL available) {
@@ -9903,6 +9992,17 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
         st = MTLCommandBufferStatusError;
     }
 }
+// A segment boundary before the record at an index (rn_import_segment_dma). The records from there on move up by one, and with them the ranges of the
+// encoders that made them: the boundary joins the encoder of the record it stands before.
+- (void)insertSurfaceSyncAtIndex:(NSUInteger)index {
+    @synchronized (self) {
+        [records insertObject:[RNSurfaceSync new] atIndex:index];
+        for (RNEncoderInfo *info in encoderInfos) {
+            if (info->first > index) info->first++;
+            if (info->end > index) info->end++;
+        }
+    }
+}
 // The buffers over the caller's memory that this command buffer uses: the ones bound in the dispatches and in the draws, and the ones a blit copies. A buffer that is not in
 // this set is not copied at all: the copy of a buffer of another command buffer may be the copy of memory that is gone.
 - (NSSet *)noCopyBuffersUsedFrom:(NSUInteger)index {
@@ -10285,7 +10385,7 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
     const NSUInteger startIndex = frame ? frame->firstWorkIndex : 0;
     RNDmaImport deferredDma = {0};
     if (!rn_icb_prepare_segment(self, startIndex)) return NO;
-    if (!skipSurfaceScan && !rn_import_segment_dma(records, startIndex, surfWritten, &deferredDma, disallowSharedExport, surfaceReads)) {
+    if (!skipSurfaceScan && !rn_import_segment_dma(records, startIndex, surfWritten, &deferredDma, disallowSharedExport, surfaceReads, frame ? nil : self)) {
         [self fail:@"the IOSurface could not be prepared for GPU use"];
         return NO;
     }
@@ -10490,7 +10590,7 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
                 index--;
                 continue;
             }
-            if (!rn_import_segment_dma(records, index, surfWritten, &deferredDma, disallowSharedExport, surfaceReads)) {
+            if (!rn_import_segment_dma(records, index, surfWritten, &deferredDma, disallowSharedExport, surfaceReads, frame ? nil : self)) {
                 [self fail:@"the IOSurface could not be prepared after the dependency"];
                 break;
             }
@@ -10933,6 +11033,7 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
             if (renderBatch) { [self finishRenderBatch:renderBatch uploads:renderUploads]; renderBatch = NULL; }
             NSString *why = rn_run_blit(rec); if (why) [self fail:why]; continue;
         }
+        if ([rec isKindOfClass:[RNSurfaceSync class]]) continue;   // the segment ended above: its surfaces are written, the next record imports again
         if ([rec isKindOfClass:[RNFenceOp class]]) {
             RNFenceOp *op = rec;
             if (op->barrierOnly) {
