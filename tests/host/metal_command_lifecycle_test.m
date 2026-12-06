@@ -109,7 +109,7 @@ static void test_metal4_recording(void) {
     RNMetal4Allocator *allocator = [[RNMetal4Allocator alloc] initWithDevice:device label:@"test allocator"];
     RNMetal4CommandBuffer *first = [[RNMetal4CommandBuffer alloc] initWithDevice:device];
     RNMetal4CommandBuffer *second = [[RNMetal4CommandBuffer alloc] initWithDevice:device];
-    RNMetal4Queue *queue = [[RNMetal4Queue alloc] initWithDevice:device label:@"test queue"];
+    RNMetal4Queue *queue = [[RNMetal4Queue alloc] initWithDevice:device label:@"test queue" feedbackQueue:nil];
     id<MTL4CommandBuffer> batch[] = {first, second};
 
     [first beginCommandBufferWithAllocator:allocator];
@@ -1927,6 +1927,27 @@ static void test_blit_overlap_and_alignment(void) {
     rn_copy_texture_blocks(vol, vol, 0, 0, 0, 2, 2, 0, 0, 1, 2, 2, 2, 2, 2, 4);
     assert(vol[0] == 0x10 && vol[16] == 0x10 && vol[32] == 0x11);
 
+    // Full rows, but not full slices: only the selected rows may move, even
+    // when writing slice 1 would overwrite the source for the next slice.
+    uint8_t blocks[3][4][2][8], expected[sizeof(blocks)];
+    for (NSUInteger i = 0; i < sizeof(blocks); i++) ((uint8_t *)blocks)[i] = (uint8_t)i;
+    memcpy(expected, blocks, sizeof(blocks));
+    for (unsigned z = 0; z < 2; z++)
+        memcpy(expected + (z + 1) * sizeof(blocks[0]), blocks[z][1], 2 * sizeof(blocks[0][0]));
+    rn_copy_texture_blocks((uint8_t *)blocks, (uint8_t *)blocks, 0, 1, 0, 2, 4, 0, 0, 1, 2, 4, 2, 2, 2, 8);
+    assert(memcmp(blocks, expected, sizeof(blocks)) == 0);
+
+    // Different slice pitches, same row width. Check padding on both sides.
+    uint8_t dst[2][5][2][8];
+    memset(dst, 0xcc, sizeof(dst));
+    rn_copy_texture_blocks((uint8_t *)dst, (uint8_t *)blocks, 0, 1, 0, 2, 4, 0, 2, 0, 2, 5, 2, 2, 2, 8);
+    for (unsigned z = 0; z < 2; z++) {
+        uint8_t want[sizeof(dst[0])];
+        memset(want, 0xcc, sizeof(want));
+        memcpy(want + 2 * sizeof(dst[0][0]), blocks[z][1], 2 * sizeof(dst[0][0]));
+        assert(memcmp(dst[z], want, sizeof(want)) == 0);
+    }
+
     // Region bounds and block-alignment validation (pure host, no ICD open).
     assert(!rn_texture_region_fits(MTLOriginMake(2, 0, 0), MTLSizeMake(4, 1, 1), MTLSizeMake(4, 4, 1)));
     assert(rn_texture_region_fits(MTLOriginMake(0, 0, 0), MTLSizeMake(4, 4, 1), MTLSizeMake(4, 4, 1)));
@@ -2824,6 +2845,21 @@ static void test_parallel_render_encoder(void) {
     [open endEncoding];
     assert(openCb.status == MTLCommandBufferStatusError && openCb.error);
     assert(rn_test_pass_count(openCb) == 0);
+}
+
+static void exercise_pass_retention(unsigned unique, unsigned rounds, BOOL report) {
+    NSMutableString *resources[256];
+    assert(unique > 0 && unique <= 256);
+    // Equal values at distinct addresses must each stay alive for their draw.
+    for (unsigned i = 0; i < unique; ++i) resources[i] = [NSMutableString stringWithString:@"resource"];
+    RNRenderPass *pass = [RNRenderPass new];
+    uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (unsigned r = 0; r < rounds; ++r)
+        for (unsigned i = 0; i < unique; ++i) rn_pass_retain(pass, resources[i]);
+    uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+    assert(pass->retained.count == unique);
+    for (unsigned i = 0; i < unique; ++i) assert(pass->retained[i] == resources[i]);
+    if (report) printf("pass retain: %u resources, %.2f ns/binding\n", unique, (double)elapsed / unique / rounds);
 }
 
 static void test_flat_draw_slab_and_retained_resources(void) {
@@ -6322,7 +6358,7 @@ static void test_native_driver_metal_gap_closures(void) {
     // 9. Metal 4 commit feedback + drawable sync methods
 #if __has_include(<Metal/MTL4CommandQueue.h>)
     if (@available(macOS 26.0, *)) {
-        RNMetal4CommitFeedback *fb = [[RNMetal4CommitFeedback alloc] initWithError:nil gpuStart:1.0 gpuEnd:2.5];
+        RNMetal4CommitFeedback *fb = [[RNMetal4CommitFeedback alloc] initWithError:nil startTime:1.0 endTime:2.5];
         assert(fb != nil && fb.error == nil && fb.GPUStartTime == 1.0 && fb.GPUEndTime == 2.5);
     }
 #endif
@@ -6515,6 +6551,14 @@ static void test_merged_mtl3_bugfix_regressions(void) {
 }
 
 int main(int argc, char **argv, char **envp) {
+    if (argc == 2 && !strcmp(argv[1], "--bench-pass-retention")) {
+        @autoreleasepool {
+            exercise_pass_retention(8, 8192, YES);
+            exercise_pass_retention(64, 8192, YES);
+            exercise_pass_retention(256, 8192, YES);
+        }
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--bench-buffer-reservations")) {
         @autoreleasepool {
             bench_buffer_reservations(4, 1);
@@ -6679,6 +6723,7 @@ int main(int argc, char **argv, char **envp) {
         assert(rn_air_mix_features(1234, 0) == 1234 && rn_air_mix_features(1234, RN_AIR_VK_ORDERED_COLOR) != 1234);   // old keys stay, ordered mode gets its own
         test_parallel_render_encoder();
         test_flat_draw_slab_and_retained_resources();
+        exercise_pass_retention(65, 3, NO);
         test_parallel_fences();
         test_queued_drawable_presents();
         test_metal3_full_features();

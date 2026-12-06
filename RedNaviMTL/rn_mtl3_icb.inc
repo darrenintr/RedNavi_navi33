@@ -174,7 +174,7 @@ static inline void rn_icb_mirror_gpu_slot_locked(RedNaviMTLIndirectCommandBuffer
 - (void)setPipeline:(id)pipeline expectedClass:(Class)cls {
     rn_mtl3_require(!_owner->descriptor.inheritPipelineState, @"ICB inherits its pipeline from the command encoder");
     rn_mtl3_require([pipeline isKindOfClass:cls] && [pipeline device] == _owner.device &&
-                    [pipeline supportIndirectCommandBuffers], @"ICB pipeline must belong to this device and enable indirect commands");
+                    [pipeline supportsIndirectCommandBuffers], @"ICB pipeline must belong to this device and enable indirect commands");
     os_unfair_lock_lock(&_owner->_lock);
     RNICBCommand *cmd = rn_icb_slot_locked(_owner, _index);
     cmd->pipeline = pipeline;

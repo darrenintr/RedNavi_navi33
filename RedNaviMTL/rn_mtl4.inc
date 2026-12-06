@@ -891,7 +891,7 @@ NS_ASSUME_NONNULL_BEGIN
     }
 }
 - (void)commit:(const id<MTL4CommandBuffer> _Nonnull [_Nonnull])commandBuffers count:(NSUInteger)count
-       options:(nullable MTL4CommitOptions *)options {
+       options:(MTL4CommitOptions *)options {
     if (!count) return;
     NSArray<MTL4CommitFeedbackHandler> *handlers = nil;
     if (options && [options respondsToSelector:@selector(feedbackHandlers)]) {

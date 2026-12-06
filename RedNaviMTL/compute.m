@@ -3891,16 +3891,21 @@ static inline void rn_pass_retain(RNRenderPass *pass, id obj) {
     if (!obj) return;
     const void *p = (__bridge const void *)obj;
     if (pass->lastRetained == p) return;
-    for (uint32_t i = 0; i < pass->seenCount; i++) {
-        if (pass->seenPtrs[i] == p) { pass->lastRetained = p; return; }
-    }
-    if (pass->seenCount < 64u) pass->seenPtrs[pass->seenCount++] = p;
-    else {
-        if (!pass->retainedSet) pass->retainedSet = CFSetCreateMutable(kCFAllocatorDefault, 0, NULL);
-        if (pass->retainedSet) {
-            if (CFSetContainsValue(pass->retainedSet, p)) { pass->lastRetained = p; return; }
-            CFSetAddValue(pass->retainedSet, p);
+    if (!pass->retainedSet) {
+        for (uint32_t i = 0; i < pass->seenCount; i++) {
+            if (pass->seenPtrs[i] == p) { pass->lastRetained = p; return; }
         }
+        if (pass->seenCount < 64u) pass->seenPtrs[pass->seenCount++] = p;
+        else {
+            // Promote the whole identity index; retained remains the sole owner.
+            pass->retainedSet = CFSetCreateMutable(kCFAllocatorDefault, 0, NULL);
+            if (pass->retainedSet)
+                for (uint32_t i = 0; i < pass->seenCount; i++) CFSetAddValue(pass->retainedSet, pass->seenPtrs[i]);
+        }
+    }
+    if (pass->retainedSet) {
+        if (CFSetContainsValue(pass->retainedSet, p)) { pass->lastRetained = p; return; }
+        CFSetAddValue(pass->retainedSet, p);
     }
     if (!pass->retained) pass->retained = [[NSMutableArray alloc] initWithCapacity:16];
     [pass->retained addObject:obj];
@@ -5235,8 +5240,24 @@ static void rn_copy_texture_blocks(uint8_t *dp, const uint8_t *sp,
                                    NSUInteger sox, NSUInteger soy, NSUInteger soz, NSUInteger sew, NSUInteger seh,
                                    NSUInteger dox, NSUInteger doy, NSUInteger doz, NSUInteger dew, NSUInteger deh,
                                    NSUInteger bw, NSUInteger bh, NSUInteger depth, NSUInteger texel) {
+    if (!bw || !bh || !depth) return;
     const BOOL sameSubresource = (sp == dp);
     const BOOL reverseZ = sameSubresource && doz > soz;
+    if (sameSubresource && bw == sew && bw == dew) {
+        // A single memmove handles overlapping full rows; slices may still have gaps.
+        const NSUInteger row = bw * texel, bytes = bh * row;
+        const uint8_t *src = sp + (soz * seh + soy) * row;
+        uint8_t *dst = dp + (doz * deh + doy) * row;
+        if (depth == 1 || (bh == seh && bh == deh)) {
+            memmove(dst, src, depth * bytes);
+        } else {
+            for (NSUInteger zi = 0; zi < depth; zi++) {
+                const NSUInteger z = reverseZ ? depth - 1 - zi : zi;
+                memmove(dst + z * deh * row, src + z * seh * row, bytes);
+            }
+        }
+        return;
+    }
     const BOOL reverseY = sameSubresource && doz == soz && doy > soy;
     for (NSUInteger zi = 0; zi < depth; zi++) {
         const NSUInteger z = reverseZ ? (depth - 1 - zi) : zi;
