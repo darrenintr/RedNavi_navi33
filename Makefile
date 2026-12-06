@@ -19,7 +19,8 @@ OUT := build/$(CONFIG)$(RN_OUT_SUFFIX)
 # again where it is installed. RN_SIGN_ID=<identity> signs with a certificate instead (an Apple Development one gives a Team ID, but changes nothing for loading here).
 RN_SIGN_ID ?= -
 # iCloud Drive puts Finder attributes back on files of this folder at any moment, and codesign refuses them: strip and sign again until it takes (a copy made with rsync -a has none).
-SIGN = for i in 1 2 3 4 5; do xattr -cr $(1); codesign -f -s "$(RN_SIGN_ID)" --timestamp=none $(1) 2>/dev/null && break; sleep 1; done; codesign --verify $(1) || { echo "cannot sign $(1)"; exit 1; }
+# Signing changes Contents, not the bundle directory that make compares with its inputs.
+SIGN = for i in 1 2 3 4 5; do xattr -cr $(1); codesign -f -s "$(RN_SIGN_ID)" --timestamp=none $(1) 2>/dev/null && break; sleep 1; done; codesign --verify $(1) || { echo "cannot sign $(1)"; exit 1; }; if [ -d "$(1)" ]; then touch "$(1)" || exit 1; fi
 KEXT := $(OUT)/RedNavi.kext
 FBKEXT := $(OUT)/RedNaviFB.kext
 ACCELKEXT := $(OUT)/RedNaviAccel.kext
@@ -73,7 +74,8 @@ RN_FW_MANIFEST := $(OUT)/.firmware-inputs.json
 RN_FW_MANIFEST_CMD = python3 tools/rn_kext_firmware_manifest.py --output "$(RN_FW_MANIFEST)" \
 	--asic "$(RN_FW_ASIC)" --enabled "$(RN_FW_ENABLED)" $(RN_FW_MANIFEST_FLAGS) $(foreach input,$(RN_FW_INPUTS),"$(input)")
 RN_FW_DEPENDENTS = $(OUT)/kern_probe.o $(OUT)/navi33_p4_kern_probe.o $(KEXT) $(P4KEXT)
-LDFLAGS := $(ARCH) -Xlinker -kext -nostdlib -lkmod -L$(SDK)/Library -lkmodc++ -lcc_kext \
+# Use the compatibility startup objects, not libkmod built for the host SDK.
+LDFLAGS := $(ARCH) -Xlinker -kext -nostdlib -L$(SDK)/Library/x86_64 -L$(SDK)/Library/universal -lkmod -lkmodc++ -lcc_kext \
 	-Xlinker -object_path_lto -Xlinker /dev/null -mmacosx-version-min=12.0
 
 all: $(KEXT) $(FBKEXT) $(ACCELKEXT) $(ACCEL2KEXT)
@@ -222,6 +224,7 @@ diag: $(DIAGKEXT)
 # not released, not injected by CI. Does NOT enable PSP/MES/Metal.
 # Runtime additionally requires rednavi_navi33_unsafe_p4=1 at boot.
 P4KEXT := $(OUT)/RedNaviNavi33P4.kext
+$(KEXT) $(FBKEXT) $(ACCELKEXT) $(ACCEL2KEXT) $(DIAGKEXT) $(P4KEXT): Makefile
 P4_FLAGS := $(OUT)/.navi33-p4-flags
 # Keep debug symbols, but optimize the P4 probe in every configuration.
 # At -O0 its start() frame alone exceeds the 16 KiB x86_64 kernel stack.
@@ -256,6 +259,8 @@ navi33-p4: $(P4KEXT)
 
 # The Metal plug-in stub (user space, docs/M6_ACCELERATOR_STUDY.md) and the program that makes Metal load it.
 MTLBUNDLE := $(OUT)/RedNaviMTLDriver.bundle
+# Validation can throw NSInvalidArgumentException. Release strong references while unwinding.
+MTL_OBJCFLAGS := -fobjc-arc -fobjc-arc-exceptions
 MTL_TEST_FLAGS :=
 ifeq ($(RN_MTL_OFFSCREEN_TEST),1)
 MTLBUNDLE := $(OUT)/Offscreen/RedNaviMTLDriver.bundle
@@ -293,10 +298,13 @@ RN_AIR_NATIVE_DYNAMIC_HASH := 037bdf921dce27e08b9fb40e39ba809e5f85454fd730a7eb7d
 RN_AIR_NATIVE_DYNAMIC_SIGNED_HASH := a3b26905af1132f22c905bf6235b8bd82de08b0677dca5f483e1424a2914e8dc
 RN_AIR_NATIVE_METAL3_HASH := 44b279f3a8307422aa9786b9ff7902b289c9405fbadb8e317a6f42d78135056b
 RN_AIR_NATIVE_METAL3_SIGNED_HASH := cf1a286a9121e48aee2ae45865b3acd3ce54eb5c5939b5c3aea7f5ecda11c188
+# A native source rebuild has a new digest but still supplies the runtime ABI layout.
+# Keep it opt-in and separate from RN_AIR_ALLOWED_HASH (legacy, requires libLLVM).
+RN_AIR_NATIVE_SOURCE_HASH ?=
 RN_AIR_NATIVE_CASE := "$(RN_AIR_NATIVE_VK13_HASH)"|"$(RN_AIR_NATIVE_SIM_HASH)"|"$(RN_AIR_NATIVE_SIM_SIGNED_HASH)"|"$(RN_AIR_NATIVE_MEMCPY_HASH)"|"$(RN_AIR_NATIVE_MEMCPY_SIGNED_HASH)"|"$(RN_AIR_NATIVE_ROADMAP_HASH)"|"$(RN_AIR_NATIVE_ROADMAP_SIGNED_HASH)"|\
   "$(RN_AIR_NATIVE_LAYOUT_HASH)"|"$(RN_AIR_NATIVE_LAYOUT_SIGNED_HASH)"|"$(RN_AIR_NATIVE_LINKED_HASH)"|"$(RN_AIR_NATIVE_LINKED_SIGNED_HASH)"|\
   "$(RN_AIR_NATIVE_DYNAMIC_HASH)"|"$(RN_AIR_NATIVE_DYNAMIC_SIGNED_HASH)"|\
-  "$(RN_AIR_NATIVE_METAL3_HASH)"|"$(RN_AIR_NATIVE_METAL3_SIGNED_HASH)"
+  "$(RN_AIR_NATIVE_METAL3_HASH)"|"$(RN_AIR_NATIVE_METAL3_SIGNED_HASH)"$(if $(RN_AIR_NATIVE_SOURCE_HASH),|"$(RN_AIR_NATIVE_SOURCE_HASH)")
 RN_AIR_ALLOWED_HASH ?=
 RN_AIR_LEGACY_FILES := llvm-dis spirv-val libSPIRV-Tools.dylib
 RN_AIR_FILES := librn_air2spirv.dylib libLLVM.dylib
@@ -328,16 +336,23 @@ endif
 endif
 endif
 # The licence of the translator travels with it: the library is LGPL-3.0-or-later, and section 4 of that licence asks for the texts to be there (RedNaviMTL/licenses).
+ifneq ($(strip $(RN_AIR_NATIVE_SOURCE_HASH)),)
+$(MTLBUNDLE): $(RN_AIR_DIR)/librn_air2spirv.dylib tools/rn_air_verify.py
+endif
 $(MTLBUNDLE): Makefile $(RN_FFMPEG_LIBS) RedNaviMTL/plugin.m RedNaviMTL/compute.m $(wildcard RedNaviMTL/rn_mtl3*.inc RedNaviMTL/rn_mtl4*.inc RedNaviMTL/rn_vk*.inc) RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_vk_video_encode.c RedNaviVideo/rn_vk_video_encode.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_layout.h $(wildcard RedNaviMTL/*.h) RedNavi/rn_uapi.h $(wildcard RedNaviMTL/licenses/*.txt) RedNaviMTL/Info.plist RedNaviMTL/allowlist.txt $(wildcard $(RN_RADV_DYLIB) $(addprefix $(RN_AIR_DIR)/,$(RN_AIR_FILES) $(RN_AIR_LEGACY_FILES)))
 	@if [ -f "$(RN_AIR_DIR)/librn_air2spirv.dylib" ]; then \
 	  h=$$(/usr/bin/shasum -a 256 "$(RN_AIR_DIR)/librn_air2spirv.dylib" | cut -d' ' -f1); \
+	  if [ -n "$(RN_AIR_NATIVE_SOURCE_HASH)" ]; then \
+	    test "$$h" = "$(RN_AIR_NATIVE_SOURCE_HASH)" || { echo "native AIR source build digest mismatch"; exit 1; }; \
+	    python3 tools/rn_air_verify.py "$(RN_AIR_DIR)/librn_air2spirv.dylib" --require-signed || exit 1; \
+	  fi; \
 	  case "$$h" in "$(RN_AIR_PREPARED_HASH)"|"$(RN_AIR_ADHOC_HASH)"|"$(RN_AIR_FOR_DARREN_HASH)"|$(RN_AIR_NATIVE_CASE)) ;; \
 	    "$(RN_AIR_ABI_V2_HASH)"|"$(RN_AIR_ABI_V2_SIGNED_HASH)"|"$(RN_AIR_ALLOWED_HASH)") \
 	      test -f "$(RN_AIR_DIR)/libLLVM.dylib" || { echo "AIR translator needs libLLVM.dylib in $(RN_AIR_DIR)"; exit 1; } ;; \
 	    *) echo "AIR translator $$h does not match the paired 64-slot build"; exit 1;; esac; \
 	fi
 	@mkdir -p $(MTLBUNDLE)/Contents/MacOS
-	clang -O3 -bundle -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc $(MTL_TEST_FLAGS) $(MTL_VIDEO_CFLAGS) -I/opt/local/include -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo -IRedNaviMTL -framework Foundation -framework Metal -framework IOKit RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video_encode.c -framework IOSurface -framework ImageIO -framework CoreGraphics -framework VideoToolbox -framework CoreMedia -framework CoreVideo -lcompression -o $(MTLBUNDLE)/Contents/MacOS/RedNaviMTLDriver
+	clang -O3 -bundle -arch x86_64 -mmacosx-version-min=12.0 $(MTL_OBJCFLAGS) $(MTL_TEST_FLAGS) $(MTL_VIDEO_CFLAGS) -I/opt/local/include -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo -IRedNaviMTL -framework Foundation -framework Metal -framework IOKit RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video_encode.c -framework IOSurface -framework ImageIO -framework CoreGraphics -framework VideoToolbox -framework CoreMedia -framework CoreVideo -lcompression -o $(MTLBUNDLE)/Contents/MacOS/RedNaviMTLDriver
 	cp RedNaviMTL/Info.plist $(MTLBUNDLE)/Contents/Info.plist
 	@if [ "$(RN_MTL_OFFSCREEN_TEST)" = 1 ]; then plutil -replace CFBundleIdentifier -string org.rednavi.RedNaviMTLPreflight $(MTLBUNDLE)/Contents/Info.plist; fi
 	@if [ -f $(RN_RADV_DYLIB) ]; then mkdir -p $(MTLBUNDLE)/Contents/Resources/vk; cp $(RN_RADV_DYLIB) $(MTLBUNDLE)/Contents/Resources/vk/libvulkan_radeon.dylib; $(call SIGN,$(MTLBUNDLE)/Contents/Resources/vk/libvulkan_radeon.dylib); else echo "no RADV at $(RN_RADV_DYLIB): the bundle gets no ICD"; fi
@@ -532,6 +547,8 @@ clean:
 # Use HOST_CXX=g++ where Clang is unavailable; native kext builds still use CXX.
 test:
 	@mkdir -p build
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic tests/host/scanout_rows_test.cpp -o build/scanout_rows_test
+	./build/scanout_rows_test
 	$(CC) -std=c11 -Wall -Wextra -Werror -IRedNavi tests/host/rn_uapi_contract_test.c -o build/rn_uapi_contract_test
 	./build/rn_uapi_contract_test
 	python3 mesa-bridge/refresh_patch.py --check
@@ -849,9 +866,9 @@ build/metal_pipeline_test: tests/host/metal_pipeline_test.c RedNaviMTL/rn_vk.c R
 test-metal-pipeline: build/metal_pipeline_test
 	python3 tests/host/metal_pipeline_trace_test.py $<
 
-build/metal_command_lifecycle_test: tests/host/metal_command_lifecycle_test.m tests/host/metal_hazard_graph.h tests/host/metal_swiftshader_guard.h mesa-bridge/test/vk_draw_spv.h RedNaviMTL/compute.m $(wildcard RedNaviMTL/rn_mtl3*.inc RedNaviMTL/rn_mtl4*.inc RedNaviMTL/rn_vk*.inc) RedNaviMTL/rn_admission.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_vk_video_encode.c RedNaviVideo/rn_vk_video_encode.h RedNaviVideo/rn_cv_video.h $(wildcard RedNaviMTL/*.h)
+build/metal_command_lifecycle_test: tests/host/metal_command_lifecycle_test.m Makefile tests/host/metal_hazard_graph.h tests/host/metal_swiftshader_guard.h mesa-bridge/test/vk_draw_spv.h RedNaviMTL/compute.m $(wildcard RedNaviMTL/rn_mtl3*.inc RedNaviMTL/rn_mtl4*.inc RedNaviMTL/rn_vk*.inc) RedNaviMTL/rn_admission.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_vk_video_encode.c RedNaviVideo/rn_vk_video_encode.h RedNaviVideo/rn_cv_video.h $(wildcard RedNaviMTL/*.h)
 	@mkdir -p build
-	$(CC) -fobjc-arc $(MTL_VIDEO_CFLAGS) -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo -IRedNaviMTL $< RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video_encode.c \
+	$(CC) $(MTL_OBJCFLAGS) $(MTL_VIDEO_CFLAGS) -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo -IRedNaviMTL $< RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video_encode.c \
 		-framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework CoreGraphics -framework ImageIO -framework VideoToolbox -framework CoreMedia -framework CoreVideo -lcompression -o $@
 
 .PHONY: test-metal-command-lifecycle

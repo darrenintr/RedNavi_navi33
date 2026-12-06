@@ -15436,6 +15436,17 @@ void rn_compute_install(Class k, Class sup) {
             if (handlerCopy) handlerCopy(p, refl, error);
         });
     }), cm7 ? method_getTypeEncoding(cm7) : "v40@0:8@16Q24@?32");
+    // Tahoe QuartzCore uses this two-argument SPI for backdrop compute passes.
+    if (@available(macOS 26.0, *)) {
+        SEL shortDesc = sel_registerName("newComputePipelineStateWithDescriptor:error:");
+        Method inherited = class_getInstanceMethod(sup, shortDesc);
+        imp_fn_err original = inherited ? (imp_fn_err)method_getImplementation(inherited) : NULL;
+        class_addMethod(k, shortDesc, imp_implementationWithBlock(^uintptr_t(id self, MTLComputePipelineDescriptor *desc, NSError **error) {
+            if (!rn_gate()) return original ? original(self, shortDesc, desc, error) : 0;
+            RedNaviMTLComputePipelineState *p = rn_archive_compute_pipeline(self, desc, 0, NULL, error);
+            return p && p->c ? (uintptr_t)CFBridgingRetain(p) : 0;
+        }), inherited ? method_getTypeEncoding(inherited) : "@32@0:8@16^@24");
+    }
     SEL cs8 = sel_registerName("newComputePipelineStateWithDescriptor:options:reflection:error:");
     Method cm8 = class_getInstanceMethod(sup, cs8);
     imp_c_opt_refl_err o8p = cm8 ? (imp_c_opt_refl_err)method_getImplementation(cm8) : NULL;

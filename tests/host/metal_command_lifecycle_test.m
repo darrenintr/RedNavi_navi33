@@ -109,7 +109,7 @@ static void test_metal4_recording(void) {
     RNMetal4Allocator *allocator = [[RNMetal4Allocator alloc] initWithDevice:device label:@"test allocator"];
     RNMetal4CommandBuffer *first = [[RNMetal4CommandBuffer alloc] initWithDevice:device];
     RNMetal4CommandBuffer *second = [[RNMetal4CommandBuffer alloc] initWithDevice:device];
-    RNMetal4Queue *queue = [[RNMetal4Queue alloc] initWithDevice:device label:@"test queue"];
+    RNMetal4Queue *queue = [[RNMetal4Queue alloc] initWithDevice:device label:@"test queue" feedbackQueue:nil];
     id<MTL4CommandBuffer> batch[] = {first, second};
 
     [first beginCommandBufferWithAllocator:allocator];
@@ -143,6 +143,20 @@ static void test_metal4_recording(void) {
     [encoder fillBuffer:(id)buffer range:NSMakeRange(4, 8) value:0xa5];
     RNBlit *fill = firstBackend->records.firstObject;
     assert(fill->db == buffer && fill->doff == 4 && fill->size == 8 && fill->value == 0xa5);
+    MTLIndirectCommandBufferDescriptor *icbDesc = [MTLIndirectCommandBufferDescriptor new];
+    icbDesc.commandTypes = MTLIndirectCommandTypeConcurrentDispatch;
+    icbDesc.inheritBuffers = icbDesc.inheritPipelineState = YES;
+    RedNaviMTLIndirectCommandBuffer *icb = [[RedNaviMTLIndirectCommandBuffer alloc]
+        initWithDevice:device descriptor:icbDesc size:3 options:0];
+    [[icb indirectComputeCommandAtIndex:0] concurrentDispatchThreadgroups:MTLSizeMake(5, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [encoder copyIndirectCommandBuffer:icb sourceRange:NSMakeRange(0, 1) destination:icb destinationIndex:2];
+    [encoder resetCommandsInBuffer:icb withRange:NSMakeRange(0, 1)];
+    [encoder optimizeIndirectCommandBuffer:icb withRange:NSMakeRange(2, 1)];
+    assert(firstBackend->records.count == 4 && encoder.stages == MTLStageBlit);
+    assert([icb snapshot:NSMakeRange(2, 1)].firstObject == NSNull.null);
+    for (NSUInteger i = 1; i <= 3; ++i) [(RNICBBlit *)firstBackend->records[i] run];
+    NSArray *slots = [icb snapshot:NSMakeRange(0, 3)];
+    assert(slots[0] == NSNull.null && ((RNICBCommand *)slots[2])->state.grid.width == 5);
     [encoder endEncoding];
     assert(encoder.commandBuffer == nil);
     expect_metal4_rejection(^{ [encoder fillBuffer:(id)buffer range:NSMakeRange(0, 8) value:1]; });
@@ -5438,6 +5452,55 @@ static int metal_native_dynamic_main(const char *kernelPath, const char *clientP
     }
 }
 
+// Load the system's own metallib in place. Exercise QuartzCore's exact selector
+// and verify a nonzero reduction; a placeholder PSO cannot pass this test.
+static int quartzcore_luma_main(const char *path, const char *dir) {
+    if (!rn_test_swiftshader_dir(dir)) return 2;
+    setenv("RN_METAL_COMPUTE", "1", 1);
+    alarm(30);
+    @autoreleasepool {
+        id<MTLDevice> dev = rn_test_metal3_device();
+        NSError *error = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(path)] error:&error];
+        MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
+        desc.computeFunction = [lib newFunctionWithName:@"compute_average_luma"];
+        SEL selector = NSSelectorFromString(@"newComputePipelineStateWithDescriptor:error:");
+        if (!desc.computeFunction || ![dev respondsToSelector:selector]) {
+            fprintf(stderr, "missing luma function or compute descriptor selector\n"); return 1;
+        }
+        typedef uintptr_t (*Build)(id, SEL, MTLComputePipelineDescriptor *, NSError **);
+        id<MTLComputePipelineState> state = CFBridgingRelease((void *)((Build)objc_msgSend)(dev, selector, desc, &error));
+        if (!state || error) { fprintf(stderr, "compute pipeline: %s\n", error.localizedDescription.UTF8String ?: "nil"); return 1; }
+        MTLTextureDescriptor *texDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:2 mipmapped:NO];
+        texDesc.storageMode = MTLStorageModeShared;
+        texDesc.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> texture = [dev newTextureWithDescriptor:texDesc];
+        id<MTLBuffer> out = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+        if (!texture || !out.contents) return 1;
+        uint32_t red[32];
+        for (unsigned i = 0; i < 32; ++i) red[i] = 0xff0000ff;
+        [texture replaceRegion:MTLRegionMake2D(0, 0, 16, 2) mipmapLevel:0 withBytes:red bytesPerRow:64];
+        memset(out.contents, 0, 16);
+        const struct { uint16_t origin[2], bounds[2]; uint32_t iterations, groups; uint8_t stride, level, pad[2]; }
+            uniforms = {{0, 0}, {16, 2}, 1, 1, 1, 0, {0, 0}};
+        id<MTLCommandQueue> q = (id)[[RedNaviMTLCommandQueue alloc] initWithDevice:dev];
+        MTLCommandBufferStatus status = compute_grid_cb(q, ^(id<MTLComputeCommandEncoder> e) {
+            [e setComputePipelineState:state];
+            [e setBytes:&uniforms length:sizeof(uniforms) atIndex:0];
+            [e setTexture:texture atIndex:0];
+            [e setBuffer:out offset:0 atIndex:2];
+            [e setThreadgroupMemoryLength:4 * 16 atIndex:0];
+            [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(2, 2, 1)];
+        });
+        const float *v = out.contents;
+        if (status != MTLCommandBufferStatusCompleted || v[0] != 32 || v[1] != 0 || v[2] != 0 || v[3] != 32) {
+            fprintf(stderr, "luma reduction: status %lu, got {%g,%g,%g,%g}\n", (unsigned long)status, v[0], v[1], v[2], v[3]); return 1;
+        }
+        puts("QuartzCore compute_average_luma: real pipeline and 32-pixel reduction passed (SwiftShader)");
+        return 0;
+    }
+}
+
 @protocol RNMetal3TestSurfaceProtocol
 - (void)sendTextureHandle:(MTLSharedTextureHandle *)handle reply:(void (^)(MTLSharedTextureHandle *))reply;
 @end
@@ -6252,7 +6315,7 @@ static void test_native_driver_metal_gap_closures(void) {
     // 9. Metal 4 commit feedback + drawable sync methods
 #if __has_include(<Metal/MTL4CommandQueue.h>)
     if (@available(macOS 26.0, *)) {
-        RNMetal4CommitFeedback *fb = [[RNMetal4CommitFeedback alloc] initWithError:nil gpuStart:1.0 gpuEnd:2.5];
+        RNMetal4CommitFeedback *fb = [[RNMetal4CommitFeedback alloc] initWithError:nil startTime:1.0 endTime:2.5];
         assert(fb != nil && fb.error == nil && fb.GPUStartTime == 1.0 && fb.GPUEndTime == 2.5);
     }
 #endif
@@ -6454,6 +6517,7 @@ int main(int argc, char **argv, char **envp) {
     }
     if (argc == 6 && !strcmp(argv[1], "--metal-archive")) return metal_archive_main(argv[2], argv[3], argv[4], argv[5]);
     if (argc == 7 && !strcmp(argv[1], "--metal-native-dynamic")) return metal_native_dynamic_main(argv[2], argv[3], argv[4], argv[5], argv[6]);
+    if (argc == 4 && !strcmp(argv[1], "--quartzcore-luma")) return quartzcore_luma_main(argv[2], argv[3]);
     if (argc == 6 && !strcmp(argv[1], "--metal-icb")) return metal_icb_main(argv[2], argv[3], argv[4], argv[5]);
     if (argc == 3 && !strcmp(argv[1], "--signal-shared-event")) return signal_shared_event_from_child(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--type=gpu-process") && !strcmp(argv[2], "--chromium-gpu-own-argv")) return chromium_gpu_own_argv_child();
