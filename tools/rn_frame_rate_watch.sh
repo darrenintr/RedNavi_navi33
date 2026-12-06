@@ -4,6 +4,7 @@
 # anyone at the keyboard: the window server may be restarted at any time and the new one is the one that has to open the
 # display pipe client.
 # usage: sh tools/rn_frame_rate_watch.sh
+ROOT=${RN_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}
 set -u
 LOG=${RN_FR_LOG:-/Users/Shared/rnfb/framerate-watch.log}
 WAIT=${RN_FR_WAIT:-45}      # the window server needs a moment to come up and to open the display pipe
@@ -14,7 +15,7 @@ sleep "$WAIT"
 i=0
 while [ "$i" -lt "$ROUNDS" ]; do
     printf '%s  ' "$(date '+%H:%M:%S')" >> "$LOG"
-    sh /Users/darren/RedNavi/tools/rn_frame_rate.sh 5 >> "$LOG" 2>&1
+    sh "$ROOT/tools/rn_frame_rate.sh" 5 >> "$LOG" 2>&1
     echo "" >> "$LOG"
     i=$((i + 1))
     sleep 5

@@ -123,8 +123,7 @@
       },
       "local_paths": [
         "mesa-bridge/patches/0001-radv-darwin-iokit.patch",
-        "mesa-bridge/Makefile",
-        "docs/M5_MESA_BUILD.md"
+        "mesa-bridge/Makefile"
       ],
       "semantic_purpose": "the Vulkan driver (RADV) the Metal plug-in submits through; built only from the canonical tree /Users/Shared/rednavi-air/mesa-src/mesa-bd830ce2ee",
       "relevant_commits": [
@@ -187,7 +186,9 @@
       },
       "local_paths": [
         "RedNaviMTL/rn_air.c",
-        "docs/M6_AIR_TRANSLATOR_LICENCE.md"
+        "RedNaviMTL/rn_air.h",
+        "tools/rn_air_verify.py",
+        "tests/host/rn_air_abi_test.c"
       ],
       "semantic_purpose": "translates Metal AIR bitcode to SPIR-V; a runtime-loaded component of its own, deliberately not part of this repository",
       "relevant_commits": [
@@ -229,8 +230,6 @@
       },
       "local_paths": [
         "RedNavi/navi33_psp_plan.h",
-        "docs/navi33/checkpoints/NAVI33_P7_RUNTIME.md",
-        "docs/logs/navi33/firmware_inventory.md",
         "tools/navi33_p6_firmware_verify.py",
         "tools/gen_navi33_mes_fw_header.py",
         "tools/gen_navi33_vcn_fw_header.py",

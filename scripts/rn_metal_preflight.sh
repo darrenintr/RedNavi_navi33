@@ -82,6 +82,7 @@ run texture-pressure env RN_CAPTURE_PRESSURE_TEST=1 "$HARNESS" "$BUNDLE"
 for profile in mixed active resize; do
     run "texture-pressure-$profile" env RN_CAPTURE_PRESSURE_TEST=1 RN_CAPTURE_PRESSURE_PROFILE="$profile" "$HARNESS" "$BUNDLE"
 done
+run compositor-shadow env RN_SHADOW_TEST=1 "$OUT/ca_renderer_test" "$BUNDLE" "$LOGS/compositor-shadow.png"
 run compositor env RN_COMPOSITE_FRAMES=360 "$OUT/ca_renderer_test" "$BUNDLE" "$LOGS/compositor.png"
 run compositor-4k env RN_COMPOSITE_FRAMES=120 RN_COMPOSITE_RESOLUTION=3840x2160 "$OUT/ca_renderer_test" "$BUNDLE" "$LOGS/compositor-4k.png"
 run compositor-assets env RN_COMPOSITE_FRAMES=180 RN_COMPOSITE_RESOLUTION=2560x1080 RN_COMPOSITE_ASSET_LAYERS=40 \

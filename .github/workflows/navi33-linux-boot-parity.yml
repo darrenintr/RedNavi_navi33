@@ -5,13 +5,11 @@ on:
     paths:
       - 'RedNavi/navi33_linux_boot_parity.h'
       - 'tests/host/navi33_linux_boot_parity_test.cpp'
-      - 'docs/NAVI33_LINUX_BOOT_PARITY.md'
       - '.github/workflows/navi33-linux-boot-parity.yml'
   pull_request:
     paths:
       - 'RedNavi/navi33_linux_boot_parity.h'
       - 'tests/host/navi33_linux_boot_parity_test.cpp'
-      - 'docs/NAVI33_LINUX_BOOT_PARITY.md'
       - 'RedNavi/kern_probe.cpp'
       - 'Makefile'
       - '.github/workflows/navi33-linux-boot-parity.yml'

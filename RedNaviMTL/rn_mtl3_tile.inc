@@ -111,8 +111,7 @@
     const uint32_t H = passH ? passH : lh;
     const uint32_t groups[3] = {(W + lw - 1u) / lw, (H + lh - 1u) / lh, 1u};
     const uint32_t local[3] = {lw, lh, ld};
-    const uint32_t ibBytes = (st && st->tgMask) ? st->tgBytes[0] : 0u;
-    rn_vk_compute_set_tile_runtime(pso->tileCompute, W, H, lw, ibBytes ? ibBytes : lh);
+    rn_vk_compute_set_tile_runtime(pso->tileCompute, W, H, lw, lh);
     int rc = rn_vk_dispatch(vk, pso->tileCompute, av, NULL, groups, local);
     rn_finish_uploads(vk, temps, rc == 0);
     if (rc == 0) {
@@ -125,9 +124,14 @@
 
 static RedNaviMTLRenderPipelineState *rn_tile_pso_from_descriptor(id<MTLDevice> dev, MTLTileRenderPipelineDescriptor *desc,
         MTLPipelineOption opts, MTLRenderPipelineReflection *__autoreleasing *refl, NSError **error) {
-    (void)opts;
     if (error) *error = nil;
     if (refl) *refl = nil;
+    if (rn_archive_requires_hit(opts, error)) return nil;
+    if (!rn_caps_answer("supportsTileShaders", NULL)) {
+        if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported
+            userInfo:@{NSLocalizedDescriptionKey: @"Tile shaders are unavailable on this device"}];
+        return nil;
+    }
     if (!desc || ![desc.tileFunction isKindOfClass:[RedNaviMTLFunction class]]) {
         if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported
             userInfo:@{NSLocalizedDescriptionKey: @"tile render pipeline requires a RedNavi tileFunction"}];

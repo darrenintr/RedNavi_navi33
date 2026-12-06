@@ -47,6 +47,42 @@ jobs:
       - name: Upstream intake ledger is complete and valid
         run: python3 tools/rn_upstream_intake.py
 
+  repo-hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Repository hygiene, provenance, paths and markdown links
+        run: python3 tools/rn_repo_lint.py --all
+      - name: New source files carry SPDX headers
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ -n "$BASE_REF" ]; then
+            git fetch --no-tags --depth=1 origin "+$BASE_REF:refs/remotes/origin/$BASE_REF"
+            python3 tools/rn_repo_lint.py --diff "origin/$BASE_REF...HEAD"
+          else
+            echo "manual run: no pull-request base; --all check already ran"
+          fi
+
+  commit-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Commit messages follow project style and carry Signed-off-by
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ -n "$BASE_REF" ]; then
+            git fetch --no-tags --depth=1 origin "+$BASE_REF:refs/remotes/origin/$BASE_REF"
+            python3 tools/rn_commit_lint.py --range "origin/$BASE_REF..HEAD" --no-merge
+          else
+            python3 -m unittest discover -s tests/host -p 'rn_commit_lint_test.py'
+          fi
+
   host-linux:
     runs-on: ubuntu-latest
     steps:

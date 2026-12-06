@@ -13,6 +13,15 @@
 
 int rn_air_abi_version(void) { return 3; }
 
+// Export-only fixtures: the capability probe must distinguish the two
+// translator entry points and must not call either one.
+void rn_air_dynamic_library_info_v1(void) { abort(); }
+#if RN_FIXTURE_MARKER == 1
+void rn_air_translate_compute_dynamic_v1(void) { abort(); }
+#else
+void rn_air_translate_render_dynamic_v1(void) { abort(); }
+#endif
+
 #if RN_FIXTURE_MARKER != 4
 int rn_air_abi_layout_v1(rn_air_abi_layout *out, size_t bytes) {
     if (bytes != sizeof(*out)) return 1;

@@ -16,7 +16,7 @@
 # registers as the round, without Metal, without the translator and without
 # Mesa.
 set -u
-ROOT=/Users/darren/RedNavi
+ROOT=${RN_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}
 VARIANT=${1:-novram}
 WORK=${2:-/Users/Shared/rednavi-air/rn-replay}
 LOG=$WORK/sandbox.log

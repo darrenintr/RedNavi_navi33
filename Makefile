@@ -8,7 +8,7 @@ CONFIG := Debug
 OPT := -O0 -g -DDEBUG
 else
 CONFIG := Release
-OPT := -Os
+OPT := -Os -Wframe-larger-than=12288 -Werror=frame-larger-than
 endif
 
 SDK := MacKernelSDK
@@ -174,6 +174,7 @@ $(OUT)/accel_kern_info.o: RedNaviAccel/kern_info.c
 $(ACCELKEXT): $(OUT)/accel_kern_accel.o $(OUT)/accel_kern_info.o RedNaviAccel/Info.plist.in
 	@mkdir -p $(ACCELKEXT)/Contents/MacOS
 	$(CXX) $(LDFLAGS) $(OUT)/accel_kern_accel.o $(OUT)/accel_kern_info.o -o $(ACCELKEXT)/Contents/MacOS/RedNaviAccel
+	@if nm -u $(ACCELKEXT)/Contents/MacOS/RedNaviAccel | grep -E "RedNavi|rn_|kRN|^ *_g[A-Z]" | grep -vE "_g(IO|OS)"; then echo "unresolved RedNavi symbols in the accel kext"; exit 1; fi
 	cp RedNaviAccel/Info.plist.in $(ACCELKEXT)/Contents/Info.plist
 	$(call SIGN,$(ACCELKEXT))
 	@echo "built $(ACCELKEXT)"
@@ -209,6 +210,7 @@ $(OUT)/navi33_diag_info.o: RedNaviDiag/kern_info.c
 $(DIAGKEXT): $(OUT)/navi33_diag.o $(OUT)/navi33_diag_info.o RedNaviDiag/Info.plist.in
 	@mkdir -p $(DIAGKEXT)/Contents/MacOS
 	$(CXX) $(LDFLAGS) $(OUT)/navi33_diag.o $(OUT)/navi33_diag_info.o -o $(DIAGKEXT)/Contents/MacOS/RedNaviNavi33Diag
+	@if nm -u $(DIAGKEXT)/Contents/MacOS/RedNaviNavi33Diag | grep -E "RedNavi|rn_|kRN|^ *_g[A-Z]" | grep -vE "_g(IO|OS)"; then echo "unresolved RedNavi symbols in the diag kext"; exit 1; fi
 	cp RedNaviDiag/Info.plist.in $(DIAGKEXT)/Contents/Info.plist
 	$(call SIGN,$(DIAGKEXT))
 	@echo "built $(DIAGKEXT) (compile only; DO NOT LOAD)"
@@ -756,6 +758,8 @@ test:
 	./build/rn_vk_video_test
 	$(CC) -std=c11 -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include tests/host/rn_caps_test.c -pthread -ldl -o build/rn_caps_test
 	./build/rn_caps_test
+	env -u RN_MTL_TILE_SHADERS ./build/rn_caps_test --interlock-only
+	RN_MTL_TILE_SHADERS=1 ./build/rn_caps_test --interlock-only
 	$(CC) -std=c11 -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include tests/host/rn_image_cache_budget_test.c -pthread -ldl -o build/rn_image_cache_budget_test
 	./build/rn_image_cache_budget_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_sdma_queue_test.cpp -o build/navi33_sdma_queue_test
@@ -774,6 +778,13 @@ test:
 	./build/navi33_dcn_display_features_test
 	$(CC) -std=c11 -Wall -Wextra -Werror -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo tests/host/rn_vk_video_encode_test.c RedNaviVideo/rn_vk_video_encode.c -o build/rn_vk_video_encode_test
 	./build/rn_vk_video_encode_test
+	$(CC) -std=c11 -Wall -Wextra -Werror -IRedNaviMTL tests/host/rn_air_abi_test.c -o build/rn_air_abi_test
+	./build/rn_air_abi_test
+	python3 -m unittest discover -s tests/host -p 'rn_repo_lint_test.py'
+	python3 -m unittest discover -s tests/host -p 'rn_commit_lint_test.py'
+	python3 -m unittest discover -s tests/host -p 'rn_air_verify_test.py'
+	python3 -m unittest discover -s tests/host -p 'rn_kernel_safety_gates_test.py'
+	python3 tools/rn_repo_lint.py --all
 
 # Exercise optional firmware call sites without embedding or linking any firmware.
 # The declaration-only fixture is visible exclusively to this syntax check.

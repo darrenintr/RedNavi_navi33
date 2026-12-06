@@ -24,6 +24,24 @@ static int compare_seconds(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
+// At mid-height of the white layer, the black shadow must fade into the
+// opaque blue backdrop rather than fill (or clear) its rectangular bounds.
+static BOOL shadow_profile_ok(const uint8_t *rgba, unsigned width) {
+    const uint8_t *row = rgba + 4 * 64 * width;
+    const uint8_t *center = row + 4 * 80;
+    const unsigned xs[] = {8, 30, 35, 39};
+    unsigned blue[4];
+    for (unsigned i = 0; i < 4; i++) {
+        const uint8_t *pixel = row + 4 * xs[i];
+        blue[i] = pixel[2];
+        if (pixel[3] != 255) return NO;
+    }
+    printf("shadow profile: blue %u/%u/%u/%u, center RGBA %u/%u/%u/%u\n",
+        blue[0], blue[1], blue[2], blue[3], center[0], center[1], center[2], center[3]);
+    return blue[0] > blue[1] && blue[1] > blue[2] && blue[2] > blue[3] && blue[3] > 0 &&
+        center[0] >= 240 && center[1] >= 240 && center[2] >= 240 && center[3] == 255;
+}
+
 static int benchmark_compositor(CARenderer *renderer, CALayer *root, CALayer *moving,
                                 id<MTLCommandQueue> queue, IOSurfaceRef surface, unsigned frames) {
     const unsigned warmup = 12;
@@ -293,7 +311,9 @@ int main(int argc, char **argv) {
         root.backgroundColor = CGColorCreateGenericRGB(0.1, 0.1, 0.3, 1);
         CALayer *a = [CALayer layer];
         a.frame = CGRectMake(20, 140, 100, 90); a.backgroundColor = CGColorCreateGenericRGB(1, 0.2, 0.2, 1); a.cornerRadius = 14; a.opacity = 0.8f;
-        const char *only = getenv("RN_ONLY");           // RN_ONLY=a (rounded rect), g (gradient), s (shadow square), i (image): draw only those layers
+        const BOOL shadowTest = getenv("RN_SHADOW_TEST") != NULL;
+        if (shadowTest && perfFrames) { fputs("RN_SHADOW_TEST requires the unscaled scene\n", stderr); return 2; }
+        const char *only = shadowTest ? "s" : getenv("RN_ONLY"); // a: rounded rect, g: gradient, s: shadow, i: image
         #define WANT(c) (!only || strchr(only, c))
         if (WANT('a')) [root addSublayer:a];
         CAGradientLayer *g = [CAGradientLayer layer];
@@ -400,6 +420,10 @@ int main(int argc, char **argv) {
         printf("picture: %u distinct colours (up to 64 counted), %u pixels differ from the background and from zero; pixel (30,200) = %u %u %u %u\n", distinct, nonbg, px[(56 * W + 30) * 4], px[(56 * W + 30) * 4 + 1], px[(56 * W + 30) * 4 + 2], px[(56 * W + 30) * 4 + 3]);
         NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:&px pixelsWide:W pixelsHigh:H bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:W * 4 bitsPerPixel:32];
         BOOL wrote = [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:@(argv[2]) atomically:YES];
+        if (shadowTest && !shadow_profile_ok(px, W)) {
+            fputs("shadow profile: FAILED\n", stderr);
+            benchmarkResult = 1;
+        }
         free(px);
         if (!wrote) return 8;
         printf("wrote %s\n", argv[2]);

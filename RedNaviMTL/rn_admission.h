@@ -20,6 +20,8 @@ rn_shared_on_state rn_read_shared_on_state(const char *path, const char *name);
 int rn_parse_boot_arg_gate(const char *bootargs);
 bool rn_process_denied(rn_shared_on_state sharedOn, rn_shared_on_state denyFile);
 bool rn_is_boot_critical_daemon(const char *process);
+bool rn_gate_eval_request(bool offFilePresent, bool envCompute, const char *appRequest, int bootGate, bool inAllowlist,
+                          bool isBootCritical, rn_shared_on_state sharedOn, rn_shared_on_state denyFile);
 bool rn_gate_eval_safe(bool offFilePresent, bool envCompute, int bootGate, bool inAllowlist,
                        bool isBootCritical, rn_shared_on_state sharedOn, rn_shared_on_state denyFile);
 bool rn_gate_eval_ex(bool offFilePresent, bool envCompute, int bootGate, bool inAllowlist,

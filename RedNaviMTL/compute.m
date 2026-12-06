@@ -178,7 +178,7 @@ static BOOL rn_gate(void) {
             }
         }
         if (bootGate < 0) bootGate = rn_ioreg_metal_gate();
-        const BOOL inAllowlist = rn_gate_default_allowlist(name);
+        const BOOL inAllowlist = bootGate != 2 && bootGate != 0 && rn_gate_default_allowlist(name);
         const BOOL bootCritical = rn_is_boot_critical_daemon(name);
         const rn_shared_on_state sharedOn = rn_read_shared_on_state("/Users/Shared/rednavi-on", name);
         const rn_shared_on_state denyFile = rn_read_shared_on_state("/Users/Shared/rednavi-deny", name);
@@ -186,7 +186,8 @@ static BOOL rn_gate(void) {
             rn_log("admission: process %s excluded by per-process denylist", name);
         else if (bootCritical && !envCompute && sharedOn != RN_SHARED_ON_LISTED)
             rn_log("admission: boot/auth daemon %s excluded by default safety policy", name);
-        on = rn_gate_eval_safe(offFilePresent, envCompute, bootGate, inAllowlist, bootCritical, sharedOn, denyFile);
+        on = rn_gate_eval_request(offFilePresent, envCompute, getenv("RN_METAL_REQUEST"), bootGate, inAllowlist,
+            bootCritical, sharedOn, denyFile);
     });
     return on;
 }
@@ -12681,7 +12682,7 @@ static id rn_render_pso_from_descriptor(id<MTLDevice> dev, MTLRenderPipelineDesc
     rn_vk *vk = rn_vk_shared();
     // The translator is loaded here, before its state is looked at: registering the device only stores the handles.
     const BOOL orderedState = vk && rn_env_flags()->framebufferFetch &&
-        (rn_vk_supports_ordered_fetch(vk) || rn_vk_supports_pixel_interlock(vk)) &&
+        rn_vk_supports_ordered_fetch(vk) &&
         rn_air_has_ordered_fetch_contract(NULL) && rn_air_ordered_fetch_active();
     const BOOL allowAddBinary = desc.supportAddingVertexBinaryFunctions || desc.supportAddingFragmentBinaryFunctions;
     NSData *cacheKey = nil;
@@ -13129,6 +13130,7 @@ static id rn_render_pso_from_descriptor(id<MTLDevice> dev, MTLRenderPipelineDesc
 }
 @end
 
+static BOOL rn_archive_requires_hit(MTLPipelineOption options, NSError * _Nullable * _Nullable error);
 #include "rn_mtl3_mesh_tess.inc"
 #include "rn_mtl3_tile.inc"
 
@@ -13605,23 +13607,21 @@ void rn_compute_install(Class k, Class sup) {
         Method mSync = class_getInstanceMethod(sup, rmSync);
         imp_desc_opt_refl_err oSync = mSync ? (imp_desc_opt_refl_err)method_getImplementation(mSync) : NULL;
         class_addMethod(k, rmSync, imp_implementationWithBlock(^uintptr_t(id self, id desc, NSUInteger options, MTLRenderPipelineReflection * __autoreleasing *reflection, NSError **error) {
-            (void)options;
             if (!rn_gate()) return oSync ? oSync(self, rmSync, desc, options, reflection, error) : 0;
-            return (uintptr_t)CFBridgingRetain(rn_mesh_pso_from_descriptor((id<MTLDevice>)self, desc, reflection, error));
+            return (uintptr_t)CFBridgingRetain(rn_mesh_pso_from_descriptor((id<MTLDevice>)self, desc, options, reflection, error));
         }), mSync ? method_getTypeEncoding(mSync) : "@48@0:8@16Q24^@32^@40");
 
         SEL rmAsync = sel_registerName("newRenderPipelineStateWithMeshDescriptor:options:completionHandler:");
         Method mAsync = class_getInstanceMethod(sup, rmAsync);
         imp_desc_opt_handler oAsync = mAsync ? (imp_desc_opt_handler)method_getImplementation(mAsync) : NULL;
         class_addMethod(k, rmAsync, imp_implementationWithBlock(^void(id self, id desc, NSUInteger options, void (^handler)(id, id, NSError *)) {
-            (void)options;
             if (!rn_gate()) { if (oAsync) oAsync(self, rmAsync, desc, options, (id)handler); return; }
             id descCopy = [desc copy];
             void (^handlerCopy)(id, id, NSError *) = [handler copy];
             rn_compile_async(YES, ^{
                 NSError *error = nil;
                 MTLRenderPipelineReflection *refl = nil;
-                id p = rn_mesh_pso_from_descriptor((id<MTLDevice>)self, descCopy, &refl, &error);
+                id p = rn_mesh_pso_from_descriptor((id<MTLDevice>)self, descCopy, options, &refl, &error);
                 if (handlerCopy) handlerCopy(p, refl, error);
             });
         }), mAsync ? method_getTypeEncoding(mAsync) : "v40@0:8@16Q24@?32");
@@ -14170,9 +14170,9 @@ void rn_compute_install(Class k, Class sup) {
             Method mf = class_getInstanceMethod(sup, sf);
             imp_bool of = mf ? (imp_bool)method_getImplementation(mf) : NULL;
             class_addMethod(k, sf, imp_implementationWithBlock(^BOOL(id self) {
-                const rn_vk_probe_info *pi = rn_vk_probe_shared();
-                const BOOL hwFetch = rn_vk_probe_supports_ordered_fetch(pi) || (pi && pi->supports_pixel_interlock);
-                return rn_gate() ? (rn_env_flags()->framebufferFetch && hwFetch && rn_air_has_ordered_fetch_contract(NULL)) : (of ? of(self, sf) : NO);
+                if (!rn_gate()) return of ? of(self, sf) : NO;
+                return rn_env_flags()->framebufferFetch && rn_vk_probe_supports_ordered_fetch(rn_vk_probe_shared()) &&
+                    rn_air_has_ordered_fetch_contract(NULL);
             }), mf ? method_getTypeEncoding(mf) : "B16@0:8");
         }
         // Game-critical Metal 2/3 device tiers, VRAM budget, discrete GPU identity, and vertex amplification.
@@ -14390,7 +14390,7 @@ void rn_compute_install(Class k, Class sup) {
         typedef MTLSizeAndAlign (*imp_hb)(id, SEL, NSUInteger, NSUInteger);
         imp_hb ohb = mhb ? (imp_hb)method_getImplementation(mhb) : NULL;
         class_addMethod(k, shb, imp_implementationWithBlock(^MTLSizeAndAlign(id self, NSUInteger len, NSUInteger opt) {
-            if (!rn_gate() && ohb) return ohb(self, shb, len, opt);
+            if (!rn_gate()) return ohb ? ohb(self, shb, len, opt) : (MTLSizeAndAlign){0};
             rn_vk *vk = rn_vk_shared();
             const rn_vk_size_alignment layout = rn_vk_heap_buffer_requirements_ex(vk, len, rn_vk_supports_buffer_address(vk));
             return (MTLSizeAndAlign){layout.size, layout.alignment};

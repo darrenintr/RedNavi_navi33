@@ -26,7 +26,7 @@ PASS
 exit=0
 
 the Vulkan layer under the Metal plug-in, on this card, without Metal and without the accelerator kext
-the directory: /Users/darren/RedNavi/build/lnx-ref/mesa-bd830ce/build/src/amd/vulkan
+the directory: <repo>/build/lnx-ref/mesa-bd830ce/build/src/amd/vulkan
 
 rn_vk: device AMD Radeon RX 7600 (RADV NAVI33)
 rn_vk_selftest: 0 of 256 values wrong

@@ -37,6 +37,7 @@ static struct rn_uc_shared_surface_req_v2 mock_last_shared_v2;
 static struct rn_uc_shared_surface_resp_v2 mock_shared_v2_resp;
 static bool mock_memory_info_supported = true;
 static bool mock_reset_state_supported = true;
+static size_t mock_reset_state_size = sizeof(struct rn_uc_reset_state);
 static struct rn_uc_reset_state mock_reset_state;
 static uint32_t mock_vram_lost_counter;
 static uint32_t mock_sensor_reply = 55000u;
@@ -154,7 +155,10 @@ static kern_return_t mock_call(mach_port_t connection, uint32_t selector, const 
          if (!mock_reset_state_supported)
             return kIOReturnUnsupported;
          assert(*output_size == sizeof(struct rn_uc_reset_state));
-         memcpy(output, &mock_reset_state, sizeof(mock_reset_state));
+         size_t copy_n = mock_reset_state_size < sizeof(mock_reset_state) ? mock_reset_state_size : sizeof(mock_reset_state);
+         if (copy_n)
+            memcpy(output, &mock_reset_state, copy_n);
+         *output_size = mock_reset_state_size;
          return KERN_SUCCESS;
       }
       if (req->query == AMDGPU_INFO_VRAM_LOST_COUNTER) {
@@ -669,6 +673,17 @@ int main(void)
       mock_vram_lost_counter = 5u;
       assert(ac_drm_cs_query_reset_state2(&dev1, 1u, &rflags) == 0 &&
              rflags == (AMDGPU_CTX_QUERY2_FLAGS_RESET | AMDGPU_CTX_QUERY2_FLAGS_VRAMLOST));
+      /* Exact reply-size enforcement on info_query: short, zero, and oversized replies fail closed. */
+      mock_reset_state_supported = true;
+      struct rn_uc_reset_state rs_probe = {0};
+      mock_reset_state_size = sizeof(rs_probe) - 4u;
+      assert(info_query(&dev1, RN_INFO_QUERY_RESET_STATE, sizeof(rs_probe), &rs_probe, NULL) < 0);
+      mock_reset_state_size = 0u;
+      assert(info_query(&dev1, RN_INFO_QUERY_RESET_STATE, sizeof(rs_probe), &rs_probe, NULL) < 0);
+      mock_reset_state_size = sizeof(rs_probe) + 4u;
+      assert(info_query(&dev1, RN_INFO_QUERY_RESET_STATE, sizeof(rs_probe), &rs_probe, NULL) < 0);
+      mock_reset_state_size = sizeof(rs_probe);
+      assert(info_query(&dev1, RN_INFO_QUERY_RESET_STATE, sizeof(rs_probe), &rs_probe, NULL) == 0);
       mock_reset_state_supported = true;
 
       /* Multi-IB GFX chain chunking (> RN_UC_SUBMIT_MAX_IB = 4 -> 2 submits: 4 IBs + 2 IBs) + LAST_SUBMITTED tracking */

@@ -1,13 +1,25 @@
 // Verify the capability registry's invariants (ADA-04, issue #10). Runs without
 // an ICD: where the probe fails the registry must degrade to truthful NOs, and
 // where it succeeds the answers must agree with the probe facts bit for bit.
-#include "../../RedNaviMTL/rn_vk.c"
-#include "../../RedNaviMTL/rn_caps.c"
 #include <assert.h>
-#include <string.h>
 #include <stdlib.h>
+#include <string.h>
+#include "../../RedNaviMTL/rn_vk.c"
+static int caps_test_probe(const char *, rn_vk_probe_info *, char *, size_t);
+#define rn_vk_probe caps_test_probe
+#include "../../RedNaviMTL/rn_caps.c"
+#undef rn_vk_probe
 
-int main(void) {
+static int fixture;
+static int caps_test_probe(const char *dir, rn_vk_probe_info *out, char *err, size_t len) {
+    if (!fixture) return rn_vk_probe(dir, out, err, len);
+    *out = (rn_vk_probe_info){.device_name = "interlock-only fixture",
+        .supports_pixel_interlock = 1, .buffer_offset_alignment = 256};
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    fixture = argc == 2 && !strcmp(argv[1], "--interlock-only");
     // The snapshot is one per process and stable.
     const rn_caps *a = rn_caps_snapshot();
     const rn_caps *b = rn_caps_snapshot();
@@ -83,8 +95,12 @@ int main(void) {
     assert(rn_caps_answer("isHeadless", &prov) == 0 && prov == RN_CAPS_STATIC_VERIFIED);
     assert(rn_caps_answer("supportsInt64", &prov) == 1 && prov == RN_CAPS_STATIC_VERIFIED);
     assert(rn_caps_answer("supportsRaytracing", &prov) == (p && p->supports_ray_tracing ? 1 : 0) && prov == RN_CAPS_PROBE);
-    assert(rn_caps_answer("supportsRasterOrderGroups", &prov) == (p && (p->supports_pixel_interlock || p->supports_ordered_fetch) ? 1 : 0) && prov == RN_CAPS_PROBE);
-    assert(rn_caps_answer("supportsTileShaders", &prov) == (p ? 1 : 0) && prov == RN_CAPS_PROBE);
+    const int ordered = p && p->supports_ordered_fetch;
+    assert(rn_caps_answer("supportsRasterOrderGroups", &prov) == ordered && prov == RN_CAPS_PROBE);
+    assert(rn_caps_answer("areRasterOrderGroupsSupported", &prov) == ordered && prov == RN_CAPS_PROBE);
+    const char *tile = getenv("RN_MTL_TILE_SHADERS");
+    const int has_tile = p && tile && !strcmp(tile, "1");
+    assert(rn_caps_answer("supportsTileShaders", &prov) == has_tile && prov == RN_CAPS_PROBE_GATED);
     assert(rn_caps_answer("supportsFunctionPointers", &prov) == (p ? 1 : 0) && prov == RN_CAPS_PROBE);
     assert(rn_caps_answer("supportsDynamicLibraries", &prov) == (p ? 1 : 0) && prov == RN_CAPS_PROBE);
     assert(rn_caps_answer("supportsShaderBarycentricCoordinates", &prov) == (p && p->supports_barycentric ? 1 : 0) && prov == RN_CAPS_PROBE);
@@ -109,12 +125,14 @@ int main(void) {
     // Implementation-owned limits retain their existing contract.
     assert(rn_caps_limit("maxBufferLength", &prov) == 2147483648.0);
     assert(rn_caps_limit("maxFragmentTextures", &prov) == RN_MTL_MAX_TEXTURES);
-    assert(rn_caps_limit("maxTileBuffers", &prov) == (p ? 31 : 0) && prov == RN_CAPS_PROBE);
-    assert(rn_caps_limit("maxTileTextures", &prov) == (p ? RN_MTL_MAX_TEXTURES : 0) && prov == RN_CAPS_PROBE);
-    assert(rn_caps_limit("maxTileSamplers", &prov) == (p ? 16 : 0) && prov == RN_CAPS_PROBE);
+    assert(rn_caps_limit("maxTileBuffers", &prov) == (has_tile ? 31 : 0) && prov == RN_CAPS_PROBE_GATED);
+    assert(rn_caps_limit("maxTileTextures", &prov) == (has_tile ? RN_MTL_MAX_TEXTURES : 0) && prov == RN_CAPS_PROBE_GATED);
+    assert(rn_caps_limit("maxTileSamplers", &prov) == (has_tile ? 16 : 0) && prov == RN_CAPS_PROBE_GATED);
+    assert(rn_caps_limit("maxTileInlineDataSize", &prov) == (has_tile ? 4096 : 0) && prov == RN_CAPS_PROBE_GATED);
     assert(rn_caps_limit("maxTessellationFactor", &prov) == ((p && p->supports_tessellation) ? 64 : 0) && prov == RN_CAPS_PROBE);
     assert(rn_caps_limit("maxCustomSamplePositions", &prov) == (p ? p->max_custom_sample_positions : 0) && prov == RN_CAPS_PROBE);
-    assert(rn_caps_limit("minConstantBufferAlignmentBytes", &prov) == 32);
+    assert(rn_caps_limit("minConstantBufferAlignmentBytes", &prov) ==
+        (p && p->buffer_offset_alignment > 32 ? p->buffer_offset_alignment : 32) && prov == RN_CAPS_PROBE);
     // Limit names are not capabilities and vice versa; unknown limits refuse.
     assert(rn_caps_answer("maxTextureWidth2D", &prov) == 0 && prov == RN_CAPS_REFUSAL);
     assert(rn_caps_limit("supportsInt64", &prov) == 0 && prov == RN_CAPS_REFUSAL);
