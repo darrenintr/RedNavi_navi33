@@ -16,7 +16,7 @@ export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
 meson setup out --buildtype=release -Dvulkan-drivers=amd -Dgallium-drivers= \
     -Dllvm=disabled -Dplatforms= -Dglx=disabled -Degl=disabled -Dgbm=disabled \
     -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dvulkan-layers= \
-    -Dvideo-codecs= -Dbuild-tests=false
+    -Dvideo-codecs=all -Dbuild-tests=false
 ninja -C out src/amd/vulkan/libvulkan_radeon.dylib
 ```
 

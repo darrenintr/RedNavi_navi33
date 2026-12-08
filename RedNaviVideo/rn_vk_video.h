@@ -64,10 +64,14 @@ typedef struct {
     void *gipa;
     int   tx_queue_family;
     int   decode_queue_family;
+    int   encode_queue_family;
     uint32_t video_codec_ops;
     const char *const *enabled_dev_extensions;
     uint32_t enabled_dev_extension_count;
     const void *device_features2;
+    void *bridge_caps;                  // int (*)(uint32_t *out_caps)
+    void *bridge_shared_surface_v2;     // int (*)(const struct rn_uc_shared_surface_req_v2 *, struct rn_uc_shared_surface_resp_v2 *)
+    void *bridge_read_only_host_import; // void (*)(const void *cpu, size_t bytes)
 } rn_vk_video_shared_device_t;
 
 rn_vk_video_ctx_t *rn_vk_video_open_shared(const rn_vk_video_shared_device_t *shared,
@@ -84,6 +88,7 @@ typedef struct {
     uint32_t bit_depth;                           // 8 (NV12) or 10 (P010)
     uint32_t max_dpb_slots;
     uint8_t  nal_length_size;                     // 1..4 for AVCC/HVCC length-prefixed frames, 0 = Annex-B
+    bool     decode_order;                        // emit frames immediately in decode order (for MEVideoDecoder)
     const uint8_t *extradata;                     // avcC / hvcC / vpcC / av1C bytes (optional)
     size_t   extradata_size;
 } rn_vk_video_config_t;
@@ -117,6 +122,56 @@ int rn_vk_video_transfer_picture(rn_vk_video_picture_t *picture,
                                  const rn_vk_video_frame_out_t *out,
                                  void *allocation, size_t allocation_bytes, void *owner,
                                  void (*retain)(void *), void (*release)(void *));
+
+// IOSurface descriptor and reservation plan for cross-process planar (NV12/P010)
+// Shared VRAM handoff between VCN 4.0 decode and Metal consumers.
+typedef struct {
+    uint32_t iosurface_id;
+    uint32_t io_y_width;
+    uint32_t io_y_height;
+    uint32_t io_uv_width;
+    uint32_t io_uv_height;
+    void    *base_addr;
+    size_t   alloc_size;
+} rn_vk_video_iosurface_info_t;
+
+typedef struct {
+    int       mode;             // rn_video_shared_mode_t: 0=none, 1=mirror, 2=vram_only
+    uint64_t  backing_bytes;
+    uint32_t  width;
+    uint32_t  height;
+    uint32_t  bit_depth;
+    uint32_t  iosurface_id;
+    uintptr_t base_addr;
+    uint32_t  y_format;
+    uint32_t  y_width;
+    uint32_t  y_height;
+    uint32_t  y_payload_bytes;
+    uint32_t  y_bo_bytes;
+    uint64_t  y_token;
+    uint32_t  uv_format;
+    uint32_t  uv_width;
+    uint32_t  uv_height;
+    uint32_t  uv_payload_bytes;
+    uint32_t  uv_bo_bytes;
+    uint64_t  uv_token;
+} rn_vk_video_shared_plan_t;
+
+int rn_vk_video_picture_shared_vram_ready(const rn_vk_video_picture_t *picture);
+int rn_vk_video_shared_reserve(rn_vk_video_picture_t *picture,
+                               const rn_vk_video_iosurface_info_t *surf,
+                               uint32_t width, uint32_t height, uint32_t bit_depth,
+                               rn_vk_video_shared_plan_t *plan_out);
+int rn_vk_video_copy_shared_vram(rn_vk_video_picture_t *picture,
+                                 const rn_vk_video_shared_plan_t *plan);
+int rn_vk_video_shared_publish(rn_vk_video_picture_t *picture,
+                               const rn_vk_video_shared_plan_t *plan,
+                               uint32_t seed);
+int rn_vk_video_transfer_picture_mirror(rn_vk_video_picture_t *picture,
+                                        const rn_vk_video_frame_out_t *out,
+                                        const rn_vk_video_shared_plan_t *plan,
+                                        void *allocation, size_t allocation_bytes, void *owner,
+                                        void (*retain)(void *), void (*release)(void *));
 // Detach a picture inside picture_output so rn_vk_video_transfer_picture() can run
 // asynchronously on a dedicated transfer queue while decoding the next packet.
 // Release all detached pictures with rn_vk_video_picture_release() before destroying

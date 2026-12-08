@@ -3,6 +3,7 @@
 #import "../../RedNaviMTL/compute.m"
 #import <CoreVideo/CoreVideo.h>
 #include "rn_vk_video.h"
+#include "rn_vk_video_encode.h"
 #include "metal_hazard_graph.h"
 #include "metal_swiftshader_guard.h"
 #include "../../mesa-bridge/test/vk_draw_spv.h"
@@ -1912,6 +1913,56 @@ static void test_desktop_ui_spi_fixes(void) {
         assert(dispatch_semaphore_wait(lumaDone, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
         assert(asyncLumaPso != nil && [asyncLumaPso isKindOfClass:[RedNaviMTLComputePipelineState class]]);
     }
+
+    // 10. Linear buffer/client-memory textures only carry mip level 0; refusing mipmapLevelCount > 1
+    //     matches Metal rules and lets CoreAnimation fall back to newTextureWithDescriptor: +
+    //     replaceRegion: + generateMipmapsForTexture: instead of sampling zeroed mip levels.
+    MTLTextureDescriptor *linearOk = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:108 height:72 mipmapped:NO];
+    MTLTextureDescriptor *linearMip = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:108 height:72 mipmapped:YES];
+    assert(linearMip.mipmapLevelCount == 7);
+    assert(!rn_client_texture_descriptor_supported(nil));
+    assert(rn_client_texture_descriptor_supported(linearOk));
+    assert(!rn_client_texture_descriptor_supported(linearMip));
+    MTLTextureDescriptor *linearArr = [linearOk copy];
+    linearArr.textureType = MTLTextureType2DArray;
+    linearArr.arrayLength = 2;
+    assert(!rn_client_texture_descriptor_supported(linearArr));
+    MTLTextureDescriptor *linear3D = [linearOk copy];
+    linear3D.textureType = MTLTextureType3D;
+    linear3D.depth = 2;
+    assert(!rn_client_texture_descriptor_supported(linear3D));
+    MTLTextureDescriptor *linearMSAA = [linearOk copy];
+    linearMSAA.textureType = MTLTextureType2DMultisample;
+    linearMSAA.sampleCount = 4;
+    assert(!rn_client_texture_descriptor_supported(linearMSAA));
+
+    uint8_t clientBytes[64] = {0};
+    __block int deallocCalls = 0;
+    void (^trackDealloc)(void *, NSUInteger) = ^(void *p, NSUInteger l) { (void)p; (void)l; deallocCalls++; };
+    assert(rn_texture_over_bytes((id<MTLDevice>)probeDev, linearMip, clientBytes, 32768, 0, 432, trackDealloc) == nil);
+    assert(rn_texture_over_bytes((id<MTLDevice>)probeDev, linearArr, clientBytes, 65536, 0, 432, trackDealloc) == nil);
+    assert(rn_texture_over_bytes((id<MTLDevice>)probeDev, linearOk, NULL, 32768, 0, 432, trackDealloc) == nil);
+    assert(deallocCalls == 0);
+
+    RedNaviMTLBuffer *linearBuf = [RedNaviMTLBuffer new];
+    linearBuf->dev = (id<MTLDevice>)probeDev;
+    linearBuf->len = 65536;
+    assert([linearBuf newTextureWithDescriptor:linearMip offset:0 bytesPerRow:432] == nil);
+    assert([linearBuf newTiledTextureWithDescriptor:linearMip offset:0 bytesPerRow:432] == nil);
+    assert([linearBuf newTextureWithDescriptor:linearArr offset:0 bytesPerRow:432] == nil);
+
+    RedNaviMTLTexture *fitTex = [RedNaviMTLTexture new];
+    fitTex->ttype = MTLTextureType2D; fitTex->w = 108; fitTex->h = 72; fitTex->d = 1;
+    fitTex->alen = 1; fitTex->samples = 1; fitTex->levels = 1; fitTex->texel = 4; fitTex->blockDim = 1;
+    assert(rn_client_texture_fits(fitTex, 0, 432, 32768));
+    fitTex->levels = 7;
+    assert(!rn_client_texture_fits(fitTex, 0, 432, 32768));
+    fitTex->levels = 1; fitTex->alen = 2;
+    assert(!rn_client_texture_fits(fitTex, 0, 432, 65536));
+    fitTex->alen = 1; fitTex->d = 2;
+    assert(!rn_client_texture_fits(fitTex, 0, 432, 65536));
+    fitTex->d = 1; fitTex->samples = 4;
+    assert(!rn_client_texture_fits(fitTex, 0, 432, 65536));
 }
 
 @interface RNHostFakeGLFunction : NSObject {
@@ -2084,6 +2135,16 @@ static void test_vt_bridge_lazy_policy(void) {
                       (1u << 31);
     assert(rn_vt_codec_mask_from_vk_ops(allOps) ==
            (RN_VDEC_MASK_H264 | RN_VDEC_MASK_HEVC | RN_VDEC_MASK_VP9 | RN_VDEC_MASK_AV1));
+    assert(rn_vt_encode_codec_mask_from_vk_ops(0) == 0);
+    assert(rn_vt_encode_codec_mask_from_vk_ops(VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR) == RN_VENC_MASK_H264);
+    assert(rn_vt_encode_codec_mask_from_vk_ops(VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR) == RN_VENC_MASK_HEVC);
+    assert(rn_vt_encode_codec_mask_from_vk_ops(VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR) == RN_VENC_MASK_AV1);
+    uint32_t allEncOps = VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR |
+                         VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR |
+                         VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR |
+                         VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR;
+    assert(rn_vt_encode_codec_mask_from_vk_ops(allEncOps) ==
+           (RN_VENC_MASK_H264 | RN_VENC_MASK_HEVC | RN_VENC_MASK_AV1));
 
     // 2. Lazy VT bridge refuses empty ops or NULL opener without patching GOT slots.
     assert(rn_vt_bridge_install_lazy(0, "test", rn_test_stub_vk_opener) == 0);

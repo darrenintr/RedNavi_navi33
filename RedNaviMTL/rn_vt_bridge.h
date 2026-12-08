@@ -20,6 +20,9 @@ typedef rn_vk *(*rn_vt_vk_opener_fn)(void);
 // Convert Vulkan VkVideoCodecOperationFlagsKHR decode bits into RN_VDEC_MASK_* bits.
 uint32_t rn_vt_codec_mask_from_vk_ops(uint32_t video_codec_ops);
 
+// Convert Vulkan VkVideoCodecOperationFlagsKHR encode bits into RN_VENC_MASK_* bits.
+uint32_t rn_vt_encode_codec_mask_from_vk_ops(uint32_t video_codec_ops);
+
 // Arm the VideoToolbox bridge from lightweight physical-device probe metadata without
 // opening a VkDevice yet. Capability queries answer from video_codec_ops and session
 // creation opens the shared VkDevice lazily on demand via opener().

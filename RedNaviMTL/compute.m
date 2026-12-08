@@ -45,6 +45,7 @@
 #include "rn_hang.h"
 #include "rn_surface_rows.h"
 #include "rn_surface_seed.h"
+#include "rn_host_import_share.h"
 #include "rn_air.h"
 #include "rn_ms_patch.h"
 #include "metallib.h"
@@ -1218,6 +1219,7 @@ static void rn_wait_for_texture_idle(RedNaviMTLTexture *texture);
 static MTLSharedTextureHandle *rn_mtl3_shared_texture_handle(RedNaviMTLTexture *texture);
 static BOOL rn_shared_surface_available(void);
 static BOOL rn_texture_supports_shared_surface(const RedNaviMTLTexture *t);
+static BOOL rn_texture_supports_shared_surface_query(const RedNaviMTLTexture *t);
 static BOOL rn_call_shared_surface(BOOL available, uint32_t op, const RedNaviMTLTexture *t, uint32_t seed,
                                    BOOL alreadyLocked, uint32_t *outBoBytes, uint64_t *outGen,
                                    uint64_t *outToken, uint32_t *outFlags);
@@ -1632,15 +1634,18 @@ static BOOL rn_surface_uses_gpu_writeback(const RedNaviMTLTexture *t, const RNEn
     if (allocation > SIZE_MAX - 4095) return NO;
     const size_t mappedAllocation = (allocation + 4095) & ~(size_t)4095;
     const size_t bytes = (planeOffset + tail + row + 4095) & ~(size_t)4095;
-    if (!bytes || bytes > mappedAllocation || bytes > rn_env_flags()->iosurfaceImportMaxBytes) return NO;
+    const size_t importBytes = writable
+        ? ((bytes && bytes <= mappedAllocation && bytes <= rn_env_flags()->iosurfaceImportMaxBytes) ? bytes : 0)
+        : rn_host_import_choose_bytes(surfPlanar ? 1 : 0, bytes, mappedAllocation, rn_env_flags()->iosurfaceImportMaxBytes);
+    if (!importBytes) return NO;
     rn_vk_buffer *hostImport = writable
-        ? rn_vk_image_host_writeback(vk, img, baseAddress, bytes)
-        : rn_vk_image_host_import(vk, img, baseAddress, bytes);
+        ? rn_vk_image_host_writeback(vk, img, baseAddress, importBytes)
+        : rn_vk_image_host_import(vk, img, baseAddress, importBytes);
     if (!hostImport) return NO;
     *outBuf = hostImport;
     *outPitch = pitch;
     *outOffset = planeOffset;
-    *outBytes = bytes;
+    *outBytes = importBytes;
     return YES;
 }
 - (BOOL)syncFromLockedSurfaceWithSeed:(uint32_t)seed start:(uint64_t)start forceAudit:(BOOL)forceAudit {
@@ -1660,7 +1665,7 @@ static BOOL rn_surface_uses_gpu_writeback(const RedNaviMTLTexture *t, const RNEn
         rn_profile_end("import", "gpu_authoritative", start, 0, unlocked ? 0 : -1);
         return unlocked;
     }
-    if (rn_shared_surface_available() && rn_texture_supports_shared_surface(self) &&
+    if (rn_shared_surface_available() && rn_texture_supports_shared_surface_query(self) &&
         rn_vk_image_shared_query_try_probe(img, seed, rn_env_flags()->gpuSharedSurfaceEager)) {
         uint32_t boBytes = 0;
         uint64_t gen = 0;
@@ -1783,7 +1788,7 @@ static BOOL rn_surface_uses_gpu_writeback(const RedNaviMTLTexture *t, const RNEn
             return YES;
         }
         const BOOL reuse = !rn_env_flags()->disableAssetReuse &&
-            !(rn_shared_surface_available() && rn_texture_supports_shared_surface(self));
+            !(rn_shared_surface_available() && rn_texture_supports_shared_surface_query(self));
         if (reuse && rn_vk_image_mirror_valid(img) && !untrusted && clean >= RN_SEED_WARMUP &&
             rn_surface_seed_fast_path_enabled() &&
             rn_surface_seed_wrapper_unchanged(surfSeedValid, surfSeed, seedValid, lastSeed, quickSeed)) {
@@ -2741,6 +2746,15 @@ static BOOL rn_texture_supports_shared_surface(const RedNaviMTLTexture *t) {
          t->pf == MTLPixelFormatRGBA16Float);
 }
 
+static BOOL rn_texture_supports_shared_surface_query(const RedNaviMTLTexture *t) {
+    if (rn_texture_supports_shared_surface(t)) return YES;
+    return t && !t->parent && t->surf && t->surfPlanar && t->surfPlane < 8u &&
+        t->img && t->d == 1 && t->levels == 1 && t->samples == 1 && t->alen <= 1 &&
+        !rn_surface_requires_pixel_check((uint32_t)t->w, (uint32_t)t->h) &&
+        (t->pf == MTLPixelFormatR8Unorm || t->pf == MTLPixelFormatRG8Unorm ||
+         t->pf == MTLPixelFormatR16Unorm || t->pf == MTLPixelFormatRG16Unorm);
+}
+
 static BOOL rn_is_display_role_process(void);
 
 static BOOL rn_can_export_shared_surface(void) {
@@ -2753,7 +2767,10 @@ static BOOL rn_can_export_shared_surface(void) {
 static BOOL rn_call_shared_surface(BOOL available, uint32_t op, const RedNaviMTLTexture *t, uint32_t seed,
                                    BOOL alreadyLocked, uint32_t *outBoBytes, uint64_t *outGen,
                                    uint64_t *outToken, uint32_t *outFlags) {
-    if (!available || !rn_texture_supports_shared_surface(t)) return NO;
+    const BOOL supported = (op == RN_SHARED_SURF_QUERY)
+        ? rn_texture_supports_shared_surface_query(t)
+        : rn_texture_supports_shared_surface(t);
+    if (!available || !supported) return NO;
     const uint64_t bytes64 = (uint64_t)t->w * t->h * t->texel;
     if (!bytes64 || bytes64 > (128u << 20)) return NO;
     uint32_t lockedSeed = seed;
@@ -8809,7 +8826,7 @@ static BOOL rn_import_segment_dma_frame(NSArray *records, NSUInteger first, NSMu
             const size_t surfaceBytes = (size_t)texture->w * texture->h * texture->texel;
             const BOOL alwaysHashDma = surfaceBytes <= RN_DMA_HASH_ALWAYS_BYTES;
             const BOOL needPixelCheck = rn_surface_requires_pixel_check((uint32_t)texture->w, (uint32_t)texture->h);
-            const BOOL tryShared = gpuShare && !cpuRead && rn_texture_supports_shared_surface(texture);
+            const BOOL tryShared = gpuShare && !cpuRead && rn_texture_supports_shared_surface_query(texture);
             const BOOL allowSharedDirect = tryShared && rn_env_flags()->sharedDirectSample &&
                 !writtenInSeg && ![disallowSharedDirect containsObject:texture];
             if (!allowSharedDirect) {
@@ -12043,8 +12060,16 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
 @end
 
 
+static BOOL rn_client_texture_descriptor_supported(MTLTextureDescriptor *desc) {
+    return desc && desc.textureType == MTLTextureType2D &&
+        desc.depth == 1 && desc.arrayLength == 1 &&
+        desc.sampleCount == 1 && desc.mipmapLevelCount == 1;
+}
+
 static BOOL rn_client_texture_fits(RedNaviMTLTexture *texture, NSUInteger offset, NSUInteger pitch, NSUInteger length) {
-    if (texture->blockDim > 1) return NO;
+    if (!texture || texture->ttype != MTLTextureType2D || texture->d != 1 ||
+        texture->alen != 1 || texture->samples != 1 || texture->levels != 1 ||
+        texture->blockDim > 1 || !texture->w || !texture->h) return NO;
     const NSUInteger row = texture->w * texture->texel;
     NSUInteger offsetLastRow;
     return offset <= length && pitch >= row &&
@@ -12053,13 +12078,17 @@ static BOOL rn_client_texture_fits(RedNaviMTLTexture *texture, NSUInteger offset
 }
 
 // Client-storage textures keep their backing buffer and refresh changed rows.
+// Linear buffer/client-memory textures only describe mip level 0; returning nil for
+// mipmapLevelCount > 1 matches Metal linear-texture rules and lets CoreAnimation fall back
+// to newTextureWithDescriptor: + replaceRegion: + generateMipmapsForTexture:.
 @implementation RedNaviMTLBuffer (RNTexture)
 - (id<MTLTexture>)newTiledTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow { return [self newTextureWithDescriptor:desc offset:offset bytesPerRow:bytesPerRow]; }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow {
     static int said;
-    if (said < 12) { said++; rn_log("newTextureWithDescriptor:offset:bytesPerRow: on a buffer of %lu bytes: %lux%lu format %lu type %ld offset %lu bytes per row %lu", (unsigned long)len, (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.pixelFormat, (long)desc.textureType, (unsigned long)offset, (unsigned long)bytesPerRow); }
+    if (said < 12) { said++; rn_log("newTextureWithDescriptor:offset:bytesPerRow: on a buffer of %lu bytes: %lux%lu format %lu type %ld mips %lu offset %lu bytes per row %lu", (unsigned long)len, (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.pixelFormat, (long)desc.textureType, (unsigned long)desc.mipmapLevelCount, (unsigned long)offset, (unsigned long)bytesPerRow); }
     if (desc.textureType == MTLTextureTypeTextureBuffer)
         return (id)[[RedNaviMTLTexture alloc] initTextureBufferWithDevice:dev buffer:self descriptor:desc offset:offset];
+    if (!rn_client_texture_descriptor_supported(desc)) return nil;
     RedNaviMTLTexture *t = [[RedNaviMTLTexture alloc] initWithDevice:dev descriptor:desc];
     if (!t) return nil;
     if (!rn_client_texture_fits(t, offset, bytesPerRow, len)) {
@@ -12077,10 +12106,11 @@ static BOOL rn_client_texture_fits(RedNaviMTLTexture *texture, NSUInteger offset
 // command buffer that uses the texture (the caller may change them between frames) and the caller's deallocator runs when the texture goes.
 static RedNaviMTLTexture *rn_texture_over_bytes(id<MTLDevice> dev, MTLTextureDescriptor *desc, void *bytes, NSUInteger len, NSUInteger off, NSUInteger bpr, void (^dealloc)(void *, NSUInteger)) {
     static int said;
-    if (said < 12) { said++; rn_log("texture over client memory: %lux%lu format %lu, %lu bytes, offset %lu, bytes per row %lu", (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.pixelFormat, (unsigned long)len, (unsigned long)off, (unsigned long)bpr); }
+    if (said < 12) { said++; rn_log("texture over client memory: %lux%lu format %lu mips %lu, %lu bytes, offset %lu, bytes per row %lu", (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.pixelFormat, (unsigned long)desc.mipmapLevelCount, (unsigned long)len, (unsigned long)off, (unsigned long)bpr); }
+    if (!bytes || !rn_client_texture_descriptor_supported(desc)) return nil;
     RedNaviMTLTexture *t = [[RedNaviMTLTexture alloc] initWithDevice:dev descriptor:desc];
     if (!t) return nil;
-    if (!bytes || !rn_client_texture_fits(t, off, bpr, len)) {
+    if (!rn_client_texture_fits(t, off, bpr, len)) {
         rn_log("texture over client memory: %lux%lu with %u bytes per texel does not fit %lu bytes at offset %lu, bytes per row %lu", (unsigned long)t->w, (unsigned long)t->h, t->texel, (unsigned long)len, (unsigned long)off, (unsigned long)bpr);
         return nil;
     }

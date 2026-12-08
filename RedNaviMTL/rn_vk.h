@@ -91,8 +91,8 @@ const char *rn_vk_device_name(const rn_vk *vk);
 // capabilities on the same instance without opening a second RADV probe device.
 void rn_vk_vulkan_handles(const rn_vk *vk, void **instance, void **physical_device, void **gipa);
 
-// Shared Vulkan Video decode device metadata (zero extra hardware VMIDs).
-// Populated when the device was opened with a VK_QUEUE_VIDEO_DECODE_BIT_KHR queue.
+// Shared Vulkan Video decode/encode device metadata (zero extra hardware VMIDs).
+// Populated when the device was opened with a video decode and/or encode queue.
 typedef struct {
     void *instance;                 // VkInstance
     void *physical_device;          // VkPhysicalDevice
@@ -100,13 +100,17 @@ typedef struct {
     void *gipa;                     // PFN_vkGetInstanceProcAddr
     int   tx_queue_family;          // Compute+Transfer queue family dedicated to video transfers
     int   decode_queue_family;      // VK_QUEUE_VIDEO_DECODE_BIT_KHR queue family (-1 if unavailable)
-    uint32_t video_codec_ops;       // VkVideoCodecOperationFlagsKHR bitmask
+    int   encode_queue_family;      // VK_QUEUE_VIDEO_ENCODE_BIT_KHR queue family (-1 if unavailable)
+    uint32_t video_codec_ops;       // VkVideoCodecOperationFlagsKHR bitmask (decode + encode)
     const char *const *enabled_dev_extensions;
     uint32_t enabled_dev_extension_count;
-    const void *device_features2;   // const VkPhysicalDeviceFeatures2 * (with 1.1/1.2/1.3/videoMaint1 chain)
+    const void *device_features2;   // const VkPhysicalDeviceFeatures2 * (with 1.1/1.2/1.3/video features chain)
+    void *bridge_caps;              // int (*)(uint32_t *out_caps)
+    void *bridge_shared_surface_v2; // int (*)(const struct rn_uc_shared_surface_req_v2 *, struct rn_uc_shared_surface_resp_v2 *)
+    void *bridge_read_only_host_import; // void (*)(const void *cpu, size_t bytes)
 } rn_vk_video_device_info;
 
-// Returns 1 if VCN video decode is enabled on this rn_vk device and fills *out; 0 otherwise.
+// Returns 1 if VCN video decode/encode is enabled on this rn_vk device and fills *out; 0 otherwise.
 int rn_vk_get_video_device_info(const rn_vk *vk, rn_vk_video_device_info *out);
 // Per-archive Vulkan storage. The caller serializes access to each cache
 // while compiling with it or exporting its data.

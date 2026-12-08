@@ -135,12 +135,15 @@ int rn_vk_venc_annexb_to_length_prefixed(const uint8_t *src, size_t src_size,
                                          uint8_t *dst, size_t dst_cap,
                                          uint32_t *nalu_count_out);
 
-// Build minimal ISO/IEC 14496-15 avcC or hvcC extradata boxes from an Annex-B
-// parameter-set buffer (e.g. returned by vkGetEncodedVideoSessionParametersKHR).
+// Build minimal ISO/IEC 14496-15 avcC/hvcC or ISO/IEC 14496-12 av1C extradata
+// boxes from hardware-encoded parameter-set headers.
 int rn_vk_venc_build_avcc_from_annexb(const uint8_t *annexb, size_t annexb_size,
                                       uint8_t *avcc_out, size_t avcc_cap);
 int rn_vk_venc_build_hvcc_from_annexb(const uint8_t *annexb, size_t annexb_size,
                                       uint8_t *hvcc_out, size_t hvcc_cap);
+int rn_vk_venc_build_av1c(const uint8_t *seq_obu, size_t seq_obu_size,
+                          uint32_t bit_depth, uint8_t seq_level_idx,
+                          uint8_t *av1c_out, size_t av1c_cap);
 
 // Runtime Vulkan Video encode context & session lifecycle (shares VkDevice with RedNaviMTL).
 rn_vk_venc_ctx_t *rn_vk_venc_open_shared(const rn_vk_video_shared_device_t *shared,
@@ -152,8 +155,9 @@ int rn_vk_venc_session_create(rn_vk_venc_ctx_t *ctx, const rn_vk_venc_config_t *
                               rn_vk_venc_session_t **out_session);
 void rn_vk_venc_session_destroy(rn_vk_venc_session_t *session);
 
-// Fetch hardware-encoded parameter-set headers (Annex-B SPS/PPS or VPS/SPS/PPS).
+// Fetch hardware-encoded parameter-set headers (Annex-B SPS/PPS, VPS/SPS/PPS, or AV1 Sequence Header OBU).
 int rn_vk_venc_get_headers(rn_vk_venc_session_t *session, uint8_t *dst, size_t dst_cap, size_t *out_size);
+uint8_t rn_vk_venc_session_av1_level(const rn_vk_venc_session_t *session);
 
 // Encode a single NV12/P010 frame into Annex-B bitstream output.
 int rn_vk_venc_encode_frame(rn_vk_venc_session_t *session,

@@ -301,6 +301,20 @@ int rn_vk_venc_build_hvcc_from_annexb(const uint8_t *annexb, size_t annexb_size,
     return (int)off;
 }
 
+int rn_vk_venc_build_av1c(const uint8_t *seq_obu, size_t seq_obu_size,
+                          uint32_t bit_depth, uint8_t seq_level_idx,
+                          uint8_t *av1c_out, size_t av1c_cap) {
+    if (!av1c_out) return -EINVAL;
+    if (seq_obu_size > 0u && !seq_obu) return -EINVAL;
+    if (4u + seq_obu_size > av1c_cap) return -ENOSPC;
+    av1c_out[0] = 0x81u; // marker=1, version=1
+    av1c_out[1] = (uint8_t)(seq_level_idx & 0x1fu); // seq_profile=0 (Main), seq_level_idx_0
+    av1c_out[2] = (uint8_t)(((bit_depth == 10u) ? 0x40u : 0x00u) | 0x0cu); // 4:2:0 subsampling_x/y=1
+    av1c_out[3] = 0x00u;
+    if (seq_obu_size > 0u) memcpy(av1c_out + 4u, seq_obu, seq_obu_size);
+    return (int)(4u + seq_obu_size);
+}
+
 // -----------------------------------------------------------------------------
 // Vulkan Video Encode runtime context & session execution
 // -----------------------------------------------------------------------------
@@ -351,6 +365,7 @@ struct rn_vk_venc_ctx {
     PFN_vkUnmapMemory pfnUnmapMem;
     PFN_vkCreateQueryPool pfnCreateQueryPool;
     PFN_vkDestroyQueryPool pfnDestroyQueryPool;
+    PFN_vkResetQueryPool pfnResetQueryPool;
     PFN_vkGetQueryPoolResults pfnGetQueryResults;
     PFN_vkCmdPipelineBarrier pfnCmdBarrier;
     PFN_vkCmdCopyBufferToImage pfnCmdCopyBufToImg;
@@ -365,6 +380,8 @@ struct rn_vk_venc_ctx {
     VkQueue encode_queue;
     VkQueue transfer_queue;
     rn_vk_venc_caps_t caps;
+    uint32_t align_w[RN_VENC_CODEC_COUNT];
+    uint32_t align_h[RN_VENC_CODEC_COUNT];
     StdVideoAV1Level av1_max_level;
     VkVideoEncodeAV1SuperblockSizeFlagsKHR av1_superblock_sizes;
     uint32_t av1_min_q_index;
@@ -375,6 +392,11 @@ struct rn_vk_venc_ctx {
 struct rn_vk_venc_session {
     rn_vk_venc_ctx_t *ctx;
     rn_vk_venc_config_t cfg;
+    uint32_t img_w;
+    uint32_t img_h;
+    uint8_t av1_level_idx;
+    bool separate_tx_queue;
+    bool dpb_slot_active[4];
     rn_vk_venc_rc_mode_t active_rc;
     rn_vk_venc_gop_t gop;
     uint8_t av1_slot_order_hint[4];
@@ -383,6 +405,9 @@ struct rn_vk_venc_session {
     VkVideoSessionParametersKHR params;
     VkDeviceMemory session_mems[8];
     uint32_t session_mem_count;
+    VkCommandPool tx_pool;
+    VkCommandBuffer tx_cmd;
+    VkFence tx_fence;
     VkCommandPool enc_pool;
     VkCommandBuffer enc_cmd;
     VkFence fence;
@@ -403,6 +428,7 @@ struct rn_vk_venc_session {
     void *bs_ptr;
     size_t bs_size;
     bool initialized_coding;
+    bool timed_out;
     uint8_t headers[512];
     size_t headers_size;
 };
@@ -489,13 +515,19 @@ static void probe_codec_profile(rn_vk_venc_ctx_t *c, rn_vk_venc_codec_t codec) {
     c->caps.max_bitrate[codec] = enc_caps.maxBitrate;
     c->caps.nv12_supported[codec] = true;
     c->caps.p010_supported[codec] = (codec != RN_VENC_H264);
+    uint32_t aw = vcaps.pictureAccessGranularity.width ? vcaps.pictureAccessGranularity.width : 1u;
+    uint32_t ah = vcaps.pictureAccessGranularity.height ? vcaps.pictureAccessGranularity.height : 1u;
     if (codec == RN_VENC_AV1) {
         c->av1_max_level = av1_caps.maxLevel;
         c->av1_superblock_sizes = av1_caps.superblockSizes;
         c->av1_min_q_index = av1_caps.minQIndex;
         c->av1_max_q_index = av1_caps.maxQIndex ? av1_caps.maxQIndex : 255u;
         c->av1_std_syntax_flags = av1_caps.stdSyntaxFlags;
+        if (av1_caps.codedPictureAlignment.width > aw) aw = av1_caps.codedPictureAlignment.width;
+        if (av1_caps.codedPictureAlignment.height > ah) ah = av1_caps.codedPictureAlignment.height;
     }
+    c->align_w[codec] = aw;
+    c->align_h[codec] = ah;
 }
 
 rn_vk_venc_ctx_t *rn_vk_venc_open_shared(const rn_vk_video_shared_device_t *shared,
@@ -604,6 +636,7 @@ rn_vk_venc_ctx_t *rn_vk_venc_open_shared(const rn_vk_video_shared_device_t *shar
     LOAD_D(pfnUnmapMem, vkUnmapMemory);
     LOAD_D(pfnCreateQueryPool, vkCreateQueryPool);
     LOAD_D(pfnDestroyQueryPool, vkDestroyQueryPool);
+    LOAD_D(pfnResetQueryPool, vkResetQueryPool);
     LOAD_D(pfnGetQueryResults, vkGetQueryPoolResults);
     LOAD_D(pfnCmdBarrier, vkCmdPipelineBarrier);
     LOAD_D(pfnCmdCopyBufToImg, vkCmdCopyBufferToImage);
@@ -647,6 +680,52 @@ void rn_vk_venc_close(rn_vk_venc_ctx_t *ctx) {
 
 const rn_vk_venc_caps_t *rn_vk_venc_caps(const rn_vk_venc_ctx_t *ctx) {
     return ctx ? &ctx->caps : NULL;
+}
+
+static int alloc_zeroed_video_mem(rn_vk_venc_ctx_t *c, const VkMemoryRequirements *req,
+                                  VkDeviceMemory *mem_out) {
+    // Prefer host-visible VRAM (or coherent GTT) so we can zero-initialize VCN session/DPB
+    // state on platforms whose VRAM allocator does not zero-fill new allocations.
+    int mt = find_mem_type(&c->mem_props, req->memoryTypeBits,
+                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (mt < 0) {
+        mt = find_mem_type(&c->mem_props, req->memoryTypeBits,
+                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    }
+    if (mt < 0)
+        mt = find_mem_type(&c->mem_props, req->memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mt < 0)
+        mt = find_mem_type(&c->mem_props, req->memoryTypeBits, 0);
+    if (mt < 0) return -ENOMEM;
+
+    VkMemoryAllocateInfo mai;
+    memset(&mai, 0, sizeof(mai));
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = req->size;
+    mai.memoryTypeIndex = (uint32_t)mt;
+    if (c->pfnAllocMem(c->device, &mai, NULL, mem_out) != VK_SUCCESS) {
+        // If visible VRAM is full, fall back to coherent host memory (GTT).
+        int gtt_mt = find_mem_type(&c->mem_props, req->memoryTypeBits,
+                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (gtt_mt < 0 || gtt_mt == mt) return -ENOMEM;
+        mt = gtt_mt;
+        mai.memoryTypeIndex = (uint32_t)mt;
+        if (c->pfnAllocMem(c->device, &mai, NULL, mem_out) != VK_SUCCESS) return -ENOMEM;
+    }
+
+    if ((c->mem_props.memoryTypes[mt].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+        c->pfnMapMem && c->pfnUnmapMem) {
+        void *p = NULL;
+        if (c->pfnMapMem(c->device, *mem_out, 0, req->size, 0, &p) == VK_SUCCESS && p) {
+            memset(p, 0, (size_t)req->size);
+            c->pfnUnmapMem(c->device, *mem_out);
+        }
+    }
+    return 0;
 }
 
 static int alloc_host_buffer(rn_vk_venc_ctx_t *c, size_t size, VkBufferUsageFlags usage,
@@ -744,8 +823,11 @@ int rn_vk_venc_session_create(rn_vk_venc_ctx_t *ctx, const rn_vk_venc_config_t *
         prof.pNext = &av1_prof;
         av1_sci.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_SESSION_CREATE_INFO_KHR;
         av1_sci.useMaxLevel = VK_TRUE;
-        av1_sci.maxLevel = (ctx->av1_max_level != 0 && ctx->av1_max_level < STD_VIDEO_AV1_LEVEL_5_1)
-                         ? ctx->av1_max_level : STD_VIDEO_AV1_LEVEL_5_1;
+        const StdVideoAV1Level want_level = (cfg.width > 4096u || cfg.height > 2160u)
+                                          ? STD_VIDEO_AV1_LEVEL_6_1 : STD_VIDEO_AV1_LEVEL_5_1;
+        av1_sci.maxLevel = (ctx->av1_max_level != 0 && ctx->av1_max_level < want_level)
+                         ? ctx->av1_max_level : want_level;
+        s->av1_level_idx = (uint8_t)av1_sci.maxLevel;
         snprintf(std_hdr.extensionName, sizeof(std_hdr.extensionName), "%s",
                  VK_STD_VULKAN_VIDEO_CODEC_AV1_ENCODE_EXTENSION_NAME);
         std_hdr.specVersion = VK_STD_VULKAN_VIDEO_CODEC_AV1_ENCODE_SPEC_VERSION;
@@ -785,16 +867,7 @@ int rn_vk_venc_session_create(rn_vk_venc_ctx_t *ctx, const rn_vk_venc_config_t *
             return -EIO;
         }
         for (uint32_t i = 0; i < mem_cnt; i++) {
-            int mt = find_mem_type(&ctx->mem_props, reqs[i].memoryRequirements.memoryTypeBits,
-                                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-            if (mt < 0) mt = find_mem_type(&ctx->mem_props, reqs[i].memoryRequirements.memoryTypeBits, 0);
-            if (mt < 0) { rn_vk_venc_session_destroy(s); return -ENOMEM; }
-            VkMemoryAllocateInfo mai;
-            memset(&mai, 0, sizeof(mai));
-            mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-            mai.allocationSize = reqs[i].memoryRequirements.size;
-            mai.memoryTypeIndex = (uint32_t)mt;
-            if (ctx->pfnAllocMem(ctx->device, &mai, NULL, &s->session_mems[i]) != VK_SUCCESS) {
+            if (alloc_zeroed_video_mem(ctx, &reqs[i].memoryRequirements, &s->session_mems[i]) != 0) {
                 rn_vk_venc_session_destroy(s);
                 return -ENOMEM;
             }
@@ -1006,7 +1079,9 @@ int rn_vk_venc_session_create(rn_vk_venc_ctx_t *ctx, const rn_vk_venc_config_t *
         }
     }
 
-    // Command pool, command buffer, fence, and encode-feedback query pool.
+    // Command pools, command buffers, fences, and encode-feedback query pool.
+    s->separate_tx_queue = (ctx->caps.transfer_queue_family != ctx->caps.encode_queue_family &&
+                            ctx->transfer_queue != VK_NULL_HANDLE);
     VkCommandPoolCreateInfo cpci;
     memset(&cpci, 0, sizeof(cpci));
     cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -1033,6 +1108,19 @@ int rn_vk_venc_session_create(rn_vk_venc_ctx_t *ctx, const rn_vk_venc_config_t *
         rn_vk_venc_session_destroy(s);
         return -EIO;
     }
+    if (s->separate_tx_queue) {
+        cpci.queueFamilyIndex = ctx->caps.transfer_queue_family;
+        if (ctx->pfnCreateCmdPool(ctx->device, &cpci, NULL, &s->tx_pool) != VK_SUCCESS) {
+            rn_vk_venc_session_destroy(s);
+            return -EIO;
+        }
+        cbai.commandPool = s->tx_pool;
+        if (ctx->pfnAllocCmdBufs(ctx->device, &cbai, &s->tx_cmd) != VK_SUCCESS ||
+            ctx->pfnCreateFence(ctx->device, &fci, NULL, &s->tx_fence) != VK_SUCCESS) {
+            rn_vk_venc_session_destroy(s);
+            return -EIO;
+        }
+    }
 
     VkQueryPoolVideoEncodeFeedbackCreateInfoKHR fb_qci;
     memset(&fb_qci, 0, sizeof(fb_qci));
@@ -1057,8 +1145,15 @@ int rn_vk_venc_session_create(rn_vk_venc_ctx_t *ctx, const rn_vk_venc_config_t *
     prof_list.profileCount = 1u;
     prof_list.pProfiles = &prof;
 
+    const uint32_t aw = ctx->align_w[cfg.codec] ? ctx->align_w[cfg.codec] : 1u;
+    const uint32_t ah = ctx->align_h[cfg.codec] ? ctx->align_h[cfg.codec] : 1u;
+    s->img_w = ((cfg.width + aw - 1u) / aw) * aw;
+    s->img_h = ((cfg.height + ah - 1u) / ah) * ah;
+    if (s->img_w & 1u) s->img_w++;
+    if (s->img_h & 1u) s->img_h++;
+
     const size_t bpp = (cfg.bit_depth == 10u) ? 2u : 1u;
-    s->upload_size = ((size_t)cfg.width * cfg.height * 3u / 2u) * bpp;
+    s->upload_size = ((size_t)s->img_w * s->img_h * 3u / 2u) * bpp;
     s->bs_size = 4u * 1024u * 1024u;
     if (alloc_host_buffer(ctx, s->upload_size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, NULL,
                           &s->upload_buf, &s->upload_mem, &s->upload_ptr) != 0 ||
@@ -1069,21 +1164,28 @@ int rn_vk_venc_session_create(rn_vk_venc_ctx_t *ctx, const rn_vk_venc_config_t *
     }
 
     // Source input image (NV12/P010) and DPB image array.
+    uint32_t src_qfs[2] = { ctx->caps.transfer_queue_family, ctx->caps.encode_queue_family };
     VkImageCreateInfo ici;
     memset(&ici, 0, sizeof(ici));
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ici.pNext = &prof_list;
     ici.imageType = VK_IMAGE_TYPE_2D;
     ici.format = fmt;
-    ici.extent.width = cfg.width;
-    ici.extent.height = cfg.height;
+    ici.extent.width = s->img_w;
+    ici.extent.height = s->img_h;
     ici.extent.depth = 1u;
     ici.mipLevels = 1u;
     ici.arrayLayers = 1u;
     ici.samples = VK_SAMPLE_COUNT_1_BIT;
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
     ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR;
-    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (s->separate_tx_queue) {
+        ici.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        ici.queueFamilyIndexCount = 2u;
+        ici.pQueueFamilyIndices = src_qfs;
+    } else {
+        ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    }
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (ctx->pfnCreateImage(ctx->device, &ici, NULL, &s->src_image) != VK_SUCCESS) {
         rn_vk_venc_session_destroy(s);
@@ -1113,6 +1215,9 @@ int rn_vk_venc_session_create(rn_vk_venc_ctx_t *ctx, const rn_vk_venc_config_t *
         return -EIO;
     }
 
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.queueFamilyIndexCount = 0u;
+    ici.pQueueFamilyIndices = NULL;
     ici.arrayLayers = s->dpb_slots;
     ici.usage = VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR;
     if (ctx->pfnCreateImage(ctx->device, &ici, NULL, &s->dpb_image) != VK_SUCCESS) {
@@ -1120,11 +1225,7 @@ int rn_vk_venc_session_create(rn_vk_venc_ctx_t *ctx, const rn_vk_venc_config_t *
         return -ENOMEM;
     }
     ctx->pfnGetImgMemReqs(ctx->device, s->dpb_image, &ireq);
-    imt = find_mem_type(&ctx->mem_props, ireq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (imt < 0) imt = find_mem_type(&ctx->mem_props, ireq.memoryTypeBits, 0);
-    imai.allocationSize = ireq.size;
-    imai.memoryTypeIndex = (uint32_t)imt;
-    if (imt < 0 || ctx->pfnAllocMem(ctx->device, &imai, NULL, &s->dpb_mem) != VK_SUCCESS ||
+    if (alloc_zeroed_video_mem(ctx, &ireq, &s->dpb_mem) != 0 ||
         ctx->pfnBindImgMem(ctx->device, s->dpb_image, s->dpb_mem, 0) != VK_SUCCESS) {
         rn_vk_venc_session_destroy(s);
         return -ENOMEM;
@@ -1146,7 +1247,12 @@ void rn_vk_venc_session_destroy(rn_vk_venc_session_t *s) {
     if (!s) return;
     rn_vk_venc_ctx_t *c = s->ctx;
     if (c && c->device) {
-        if (c->encode_queue && c->pfnQueueWaitIdle) c->pfnQueueWaitIdle(c->encode_queue);
+        if (!s->timed_out) {
+            if (s->separate_tx_queue && c->transfer_queue && c->pfnQueueWaitIdle)
+                c->pfnQueueWaitIdle(c->transfer_queue);
+            if (c->encode_queue && c->pfnQueueWaitIdle)
+                c->pfnQueueWaitIdle(c->encode_queue);
+        }
         for (uint32_t i = 0; i < 4u; i++) {
             if (s->dpb_views[i] && c->pfnDestroyImageView) c->pfnDestroyImageView(c->device, s->dpb_views[i], NULL);
         }
@@ -1162,6 +1268,8 @@ void rn_vk_venc_session_destroy(rn_vk_venc_session_t *s) {
         if (s->upload_buf && c->pfnDestroyBuffer) c->pfnDestroyBuffer(c->device, s->upload_buf, NULL);
         if (s->upload_mem && c->pfnFreeMem) c->pfnFreeMem(c->device, s->upload_mem, NULL);
         if (s->query_pool && c->pfnDestroyQueryPool) c->pfnDestroyQueryPool(c->device, s->query_pool, NULL);
+        if (s->tx_fence && c->pfnDestroyFence) c->pfnDestroyFence(c->device, s->tx_fence, NULL);
+        if (s->tx_pool && c->pfnDestroyCmdPool) c->pfnDestroyCmdPool(c->device, s->tx_pool, NULL);
         if (s->fence && c->pfnDestroyFence) c->pfnDestroyFence(c->device, s->fence, NULL);
         if (s->enc_pool && c->pfnDestroyCmdPool) c->pfnDestroyCmdPool(c->device, s->enc_pool, NULL);
         if (s->params && c->pfnDestroyParams) c->pfnDestroyParams(c->device, s->params, NULL);
@@ -1184,6 +1292,10 @@ int rn_vk_venc_get_headers(rn_vk_venc_session_t *s, uint8_t *dst, size_t dst_cap
     return 0;
 }
 
+uint8_t rn_vk_venc_session_av1_level(const rn_vk_venc_session_t *s) {
+    return (s && s->av1_level_idx) ? s->av1_level_idx : (uint8_t)STD_VIDEO_AV1_LEVEL_5_1;
+}
+
 int rn_vk_venc_encode_frame(rn_vk_venc_session_t *s,
                             const rn_vk_venc_frame_in_t *in_frame,
                             rn_vk_venc_frame_out_t *out_frame) {
@@ -1195,21 +1307,37 @@ int rn_vk_venc_encode_frame(rn_vk_venc_session_t *s,
 
     rn_vk_venc_ctx_t *c = s->ctx;
     const size_t bpp = (s->cfg.bit_depth == 10u) ? 2u : 1u;
-    const size_t y_row_bytes = (size_t)s->cfg.width * bpp;
-    const size_t uv_h = s->cfg.height / 2u;
+    const size_t src_y_bytes = (size_t)s->cfg.width * bpp;
+    const size_t dst_y_bytes = (size_t)s->img_w * bpp;
+    const size_t src_uv_h = s->cfg.height / 2u;
+    const size_t dst_uv_h = s->img_h / 2u;
     uint8_t *dst_y = (uint8_t *)s->upload_ptr;
-    uint8_t *dst_uv = dst_y + y_row_bytes * s->cfg.height;
-    for (uint32_t y = 0; y < s->cfg.height; y++)
-        memcpy(dst_y + (size_t)y * y_row_bytes, in_frame->y_plane + (size_t)y * in_frame->y_stride, y_row_bytes);
-    for (size_t y = 0; y < uv_h; y++)
-        memcpy(dst_uv + y * y_row_bytes, in_frame->uv_plane + y * in_frame->uv_stride, y_row_bytes);
+    uint8_t *dst_uv = dst_y + dst_y_bytes * s->img_h;
+    for (uint32_t y = 0; y < s->cfg.height; y++) {
+        uint8_t *row = dst_y + (size_t)y * dst_y_bytes;
+        memcpy(row, in_frame->y_plane + (size_t)y * in_frame->y_stride, src_y_bytes);
+        for (uint32_t x = s->cfg.width; x < s->img_w; x++)
+            memcpy(row + (size_t)x * bpp, row + (size_t)(s->cfg.width - 1u) * bpp, bpp);
+    }
+    for (uint32_t y = s->cfg.height; y < s->img_h; y++)
+        memcpy(dst_y + (size_t)y * dst_y_bytes, dst_y + (size_t)(s->cfg.height - 1u) * dst_y_bytes, dst_y_bytes);
+    const size_t uv_pair_bytes = 2u * bpp;
+    for (size_t y = 0; y < src_uv_h; y++) {
+        uint8_t *row = dst_uv + y * dst_y_bytes;
+        memcpy(row, in_frame->uv_plane + y * in_frame->uv_stride, src_y_bytes);
+        for (size_t x = s->cfg.width / 2u; x < s->img_w / 2u; x++)
+            memcpy(row + x * uv_pair_bytes, row + (s->cfg.width / 2u - 1u) * uv_pair_bytes, uv_pair_bytes);
+    }
+    for (size_t y = src_uv_h; y < dst_uv_h; y++)
+        memcpy(dst_uv + y * dst_y_bytes, dst_uv + (src_uv_h - 1u) * dst_y_bytes, dst_y_bytes);
 
     const rn_vk_venc_frame_plan_t plan = rn_vk_venc_gop_next(&s->gop, in_frame->force_keyframe);
 
-    c->pfnResetCmdBuf(s->enc_cmd, 0);
     VkCommandBufferBeginInfo cbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL,
                                      VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL };
-    if (c->pfnBeginCmdBuf(s->enc_cmd, &cbi) != VK_SUCCESS) return -EIO;
+    VkCommandBuffer upload_cmd = s->separate_tx_queue ? s->tx_cmd : s->enc_cmd;
+    c->pfnResetCmdBuf(upload_cmd, 0);
+    if (c->pfnBeginCmdBuf(upload_cmd, &cbi) != VK_SUCCESS) return -EIO;
 
     // Transition src_image UNDEFINED -> TRANSFER_DST, copy Y + UV planes, transition -> VIDEO_ENCODE_SRC.
     VkImageMemoryBarrier bar;
@@ -1224,7 +1352,7 @@ int rn_vk_venc_encode_frame(rn_vk_venc_session_t *s,
     bar.subresourceRange.levelCount = 1u;
     bar.subresourceRange.layerCount = 1u;
     bar.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    c->pfnCmdBarrier(s->enc_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+    c->pfnCmdBarrier(upload_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                      0, 0, NULL, 0, NULL, 1, &bar);
 
     VkBufferImageCopy copies[2];
@@ -1232,20 +1360,35 @@ int rn_vk_venc_encode_frame(rn_vk_venc_session_t *s,
     copies[0].bufferOffset = 0;
     copies[0].imageSubresource.aspectMask = VK_IMAGE_ASPECT_PLANE_0_BIT;
     copies[0].imageSubresource.layerCount = 1u;
-    copies[0].imageExtent = (VkExtent3D){ s->cfg.width, s->cfg.height, 1u };
-    copies[1].bufferOffset = y_row_bytes * s->cfg.height;
+    copies[0].imageExtent = (VkExtent3D){ s->img_w, s->img_h, 1u };
+    copies[1].bufferOffset = dst_y_bytes * s->img_h;
     copies[1].imageSubresource.aspectMask = VK_IMAGE_ASPECT_PLANE_1_BIT;
     copies[1].imageSubresource.layerCount = 1u;
-    copies[1].imageExtent = (VkExtent3D){ s->cfg.width / 2u, s->cfg.height / 2u, 1u };
-    c->pfnCmdCopyBufToImg(s->enc_cmd, s->upload_buf, s->src_image,
+    copies[1].imageExtent = (VkExtent3D){ s->img_w / 2u, s->img_h / 2u, 1u };
+    c->pfnCmdCopyBufToImg(upload_cmd, s->upload_buf, s->src_image,
                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 2u, copies);
 
     bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     bar.newLayout = VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR;
     bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     bar.dstAccessMask = VK_ACCESS_NONE;
-    c->pfnCmdBarrier(s->enc_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+    c->pfnCmdBarrier(upload_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                      0, 0, NULL, 0, NULL, 1, &bar);
+
+    if (s->separate_tx_queue) {
+        if (c->pfnEndCmdBuf(upload_cmd) != VK_SUCCESS) return -EIO;
+        c->pfnResetFences(c->device, 1u, &s->tx_fence);
+        VkSubmitInfo tx_sub;
+        memset(&tx_sub, 0, sizeof(tx_sub));
+        tx_sub.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        tx_sub.commandBufferCount = 1u;
+        tx_sub.pCommandBuffers = &upload_cmd;
+        if (c->pfnQueueSubmit(c->transfer_queue, 1u, &tx_sub, s->tx_fence) != VK_SUCCESS) return -EIO;
+        if (c->pfnWaitForFences(c->device, 1u, &s->tx_fence, VK_TRUE, 5000000000ull) != VK_SUCCESS) return -ETIMEDOUT;
+
+        c->pfnResetCmdBuf(s->enc_cmd, 0);
+        if (c->pfnBeginCmdBuf(s->enc_cmd, &cbi) != VK_SUCCESS) return -EIO;
+    }
 
     if (!s->initialized_coding) {
         VkImageMemoryBarrier dpb_bar = bar;
@@ -1259,7 +1402,8 @@ int rn_vk_venc_encode_frame(rn_vk_venc_session_t *s,
                          0, 0, NULL, 0, NULL, 1, &dpb_bar);
     }
 
-    c->pfnCmdResetQueryPool(s->enc_cmd, s->query_pool, 0u, 1u);
+    if (c->pfnResetQueryPool) c->pfnResetQueryPool(c->device, s->query_pool, 0u, 1u);
+    else c->pfnCmdResetQueryPool(s->enc_cmd, s->query_pool, 0u, 1u);
 
     VkVideoPictureResourceInfoKHR setup_pic;
     memset(&setup_pic, 0, sizeof(setup_pic));
@@ -1289,56 +1433,59 @@ int rn_vk_venc_encode_frame(rn_vk_venc_session_t *s,
         slot_count++;
     }
 
-    VkVideoBeginCodingInfoKHR begin_vid;
-    memset(&begin_vid, 0, sizeof(begin_vid));
-    begin_vid.sType = VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR;
-    begin_vid.videoSession = s->session;
-    begin_vid.videoSessionParameters = s->params;
-    begin_vid.referenceSlotCount = slot_count;
-    begin_vid.pReferenceSlots = slots;
-    c->pfnCmdBeginVideo(s->enc_cmd, &begin_vid);
+    VkVideoReferenceSlotInfoKHR begin_slots[2];
+    memcpy(begin_slots, slots, sizeof(begin_slots));
+    if (plan.setup_slot >= 0 && plan.setup_slot < 4 && !s->dpb_slot_active[plan.setup_slot])
+        begin_slots[0].slotIndex = -1;
+
+    VkVideoEncodeAV1RateControlLayerInfoKHR av1_rc_layer;
+    VkVideoEncodeAV1RateControlInfoKHR av1_rc_info;
+    memset(&av1_rc_layer, 0, sizeof(av1_rc_layer));
+    memset(&av1_rc_info, 0, sizeof(av1_rc_info));
+
+    VkVideoEncodeRateControlLayerInfoKHR rc_layer;
+    memset(&rc_layer, 0, sizeof(rc_layer));
+    rc_layer.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_LAYER_INFO_KHR;
+    rc_layer.averageBitrate = s->cfg.target_bitrate_bps;
+    rc_layer.maxBitrate = s->cfg.max_bitrate_bps;
+    rc_layer.frameRateNumerator = s->cfg.fps_num;
+    rc_layer.frameRateDenominator = s->cfg.fps_den;
+
+    VkVideoEncodeRateControlInfoKHR rc_info;
+    memset(&rc_info, 0, sizeof(rc_info));
+    rc_info.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_INFO_KHR;
+    rc_info.rateControlMode =
+        (s->active_rc == RN_VENC_RC_CBR) ? VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR :
+        (s->active_rc == RN_VENC_RC_VBR) ? VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR :
+        (s->active_rc == RN_VENC_RC_DISABLED) ? VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR :
+        VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DEFAULT_KHR;
+    rc_info.layerCount = (s->active_rc == RN_VENC_RC_CBR || s->active_rc == RN_VENC_RC_VBR) ? 1u : 0u;
+    rc_info.pLayers = rc_info.layerCount ? &rc_layer : NULL;
+    rc_info.virtualBufferSizeInMs = 1000u;
+    rc_info.initialVirtualBufferSizeInMs = 500u;
+
+    if (s->cfg.codec == RN_VENC_AV1) {
+        av1_rc_info.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_RATE_CONTROL_INFO_KHR;
+        av1_rc_info.flags = VK_VIDEO_ENCODE_AV1_RATE_CONTROL_REGULAR_GOP_BIT_KHR |
+                            VK_VIDEO_ENCODE_AV1_RATE_CONTROL_REFERENCE_PATTERN_FLAT_BIT_KHR;
+        av1_rc_info.gopFrameCount = s->cfg.gop_length;
+        av1_rc_info.keyFramePeriod = s->cfg.gop_length;
+        av1_rc_info.consecutiveBipredictiveFrameCount = 0u;
+        av1_rc_info.temporalLayerCount = 1u;
+        rc_info.pNext = &av1_rc_info;
+        if (rc_info.layerCount) {
+            av1_rc_layer.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_RATE_CONTROL_LAYER_INFO_KHR;
+            rc_layer.pNext = &av1_rc_layer;
+        }
+    }
 
     if (!s->initialized_coding) {
-        VkVideoEncodeAV1RateControlLayerInfoKHR av1_rc_layer;
-        VkVideoEncodeAV1RateControlInfoKHR av1_rc_info;
-        memset(&av1_rc_layer, 0, sizeof(av1_rc_layer));
-        memset(&av1_rc_info, 0, sizeof(av1_rc_info));
-
-        VkVideoEncodeRateControlLayerInfoKHR rc_layer;
-        memset(&rc_layer, 0, sizeof(rc_layer));
-        rc_layer.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_LAYER_INFO_KHR;
-        rc_layer.averageBitrate = s->cfg.target_bitrate_bps;
-        rc_layer.maxBitrate = s->cfg.max_bitrate_bps;
-        rc_layer.frameRateNumerator = s->cfg.fps_num;
-        rc_layer.frameRateDenominator = s->cfg.fps_den;
-
-        VkVideoEncodeRateControlInfoKHR rc_info;
-        memset(&rc_info, 0, sizeof(rc_info));
-        rc_info.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_INFO_KHR;
-        rc_info.rateControlMode =
-            (s->active_rc == RN_VENC_RC_CBR) ? VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR :
-            (s->active_rc == RN_VENC_RC_VBR) ? VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR :
-            (s->active_rc == RN_VENC_RC_DISABLED) ? VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR :
-            VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DEFAULT_KHR;
-        rc_info.layerCount = (s->active_rc == RN_VENC_RC_CBR || s->active_rc == RN_VENC_RC_VBR) ? 1u : 0u;
-        rc_info.pLayers = rc_info.layerCount ? &rc_layer : NULL;
-        rc_info.virtualBufferSizeInMs = 1000u;
-        rc_info.initialVirtualBufferSizeInMs = 500u;
-
-        if (s->cfg.codec == RN_VENC_AV1) {
-            av1_rc_info.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_RATE_CONTROL_INFO_KHR;
-            av1_rc_info.flags = VK_VIDEO_ENCODE_AV1_RATE_CONTROL_REGULAR_GOP_BIT_KHR |
-                                VK_VIDEO_ENCODE_AV1_RATE_CONTROL_REFERENCE_PATTERN_FLAT_BIT_KHR;
-            av1_rc_info.gopFrameCount = s->cfg.gop_length;
-            av1_rc_info.keyFramePeriod = s->cfg.gop_length;
-            av1_rc_info.consecutiveBipredictiveFrameCount = 0u;
-            av1_rc_info.temporalLayerCount = 1u;
-            rc_info.pNext = &av1_rc_info;
-            if (rc_info.layerCount) {
-                av1_rc_layer.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_RATE_CONTROL_LAYER_INFO_KHR;
-                rc_layer.pNext = &av1_rc_layer;
-            }
-        }
+        VkVideoBeginCodingInfoKHR init_vid;
+        memset(&init_vid, 0, sizeof(init_vid));
+        init_vid.sType = VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR;
+        init_vid.videoSession = s->session;
+        init_vid.videoSessionParameters = s->params;
+        c->pfnCmdBeginVideo(s->enc_cmd, &init_vid);
 
         VkVideoCodingControlInfoKHR ctl;
         memset(&ctl, 0, sizeof(ctl));
@@ -1346,8 +1493,37 @@ int rn_vk_venc_encode_frame(rn_vk_venc_session_t *s,
         ctl.pNext = &rc_info;
         ctl.flags = VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR | VK_VIDEO_CODING_CONTROL_ENCODE_RATE_CONTROL_BIT_KHR;
         c->pfnCmdControlVideo(s->enc_cmd, &ctl);
+
+        VkVideoEndCodingInfoKHR init_end = { VK_STRUCTURE_TYPE_VIDEO_END_CODING_INFO_KHR, NULL, 0u };
+        c->pfnCmdEndVideo(s->enc_cmd, &init_end);
+        if (c->pfnEndCmdBuf(s->enc_cmd) != VK_SUCCESS) return -EIO;
+
+        c->pfnResetFences(c->device, 1u, &s->fence);
+        VkSubmitInfo init_sub;
+        memset(&init_sub, 0, sizeof(init_sub));
+        init_sub.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        init_sub.commandBufferCount = 1u;
+        init_sub.pCommandBuffers = &s->enc_cmd;
+        if (c->pfnQueueSubmit(c->encode_queue, 1u, &init_sub, s->fence) != VK_SUCCESS) return -EIO;
+        if (c->pfnWaitForFences(c->device, 1u, &s->fence, VK_TRUE, 5000000000ull) != VK_SUCCESS) {
+            s->timed_out = true;
+            return -ETIMEDOUT;
+        }
         s->initialized_coding = true;
+
+        c->pfnResetCmdBuf(s->enc_cmd, 0);
+        if (c->pfnBeginCmdBuf(s->enc_cmd, &cbi) != VK_SUCCESS) return -EIO;
     }
+
+    VkVideoBeginCodingInfoKHR begin_vid;
+    memset(&begin_vid, 0, sizeof(begin_vid));
+    begin_vid.sType = VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR;
+    begin_vid.pNext = (const void *)&rc_info;
+    begin_vid.videoSession = s->session;
+    begin_vid.videoSessionParameters = s->params;
+    begin_vid.referenceSlotCount = slot_count;
+    begin_vid.pReferenceSlots = begin_slots;
+    c->pfnCmdBeginVideo(s->enc_cmd, &begin_vid);
 
     VkVideoEncodeInfoKHR enc_info;
     memset(&enc_info, 0, sizeof(enc_info));
@@ -1364,6 +1540,7 @@ int rn_vk_venc_encode_frame(rn_vk_venc_session_t *s,
 
     // Codec-specific picture/slice info chained onto enc_info.pNext.
     StdVideoEncodeH264ReferenceInfo h264_setup_ref, h264_ref_ref;
+    StdVideoEncodeH264ReferenceListsInfo h264_ref_lists;
     VkVideoEncodeH264DpbSlotInfoKHR h264_setup_dpb, h264_ref_dpb;
     StdVideoEncodeH264SliceHeader h264_slice;
     VkVideoEncodeH264NaluSliceInfoKHR h264_nalu;
@@ -1371,6 +1548,7 @@ int rn_vk_venc_encode_frame(rn_vk_venc_session_t *s,
     VkVideoEncodeH264PictureInfoKHR h264_pic_info;
 
     StdVideoEncodeH265ReferenceInfo h265_setup_ref, h265_ref_ref;
+    StdVideoEncodeH265ReferenceListsInfo h265_ref_lists;
     VkVideoEncodeH265DpbSlotInfoKHR h265_setup_dpb, h265_ref_dpb;
     StdVideoEncodeH265SliceSegmentHeader h265_slice;
     VkVideoEncodeH265NaluSliceSegmentInfoKHR h265_nalu;
@@ -1391,6 +1569,9 @@ int rn_vk_venc_encode_frame(rn_vk_venc_session_t *s,
     if (s->cfg.codec == RN_VENC_H264) {
         memset(&h264_setup_ref, 0, sizeof(h264_setup_ref));
         memset(&h264_ref_ref, 0, sizeof(h264_ref_ref));
+        memset(&h264_ref_lists, 0, sizeof(h264_ref_lists));
+        memset(h264_ref_lists.RefPicList0, 0xFF, sizeof(h264_ref_lists.RefPicList0));
+        memset(h264_ref_lists.RefPicList1, 0xFF, sizeof(h264_ref_lists.RefPicList1));
         memset(&h264_setup_dpb, 0, sizeof(h264_setup_dpb));
         memset(&h264_ref_dpb, 0, sizeof(h264_ref_dpb));
         memset(&h264_slice, 0, sizeof(h264_slice));
@@ -1410,6 +1591,9 @@ int rn_vk_venc_encode_frame(rn_vk_venc_session_t *s,
             h264_ref_dpb.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_DPB_SLOT_INFO_KHR;
             h264_ref_dpb.pStdReferenceInfo = &h264_ref_ref;
             ref_slot_info.pNext = &h264_ref_dpb;
+            h264_ref_lists.num_ref_idx_l0_active_minus1 = 0u;
+            h264_ref_lists.RefPicList0[0] = (uint8_t)plan.ref_slot;
+            h264_pic.pRefLists = &h264_ref_lists;
         }
         h264_slice.slice_type = plan.is_keyframe ? STD_VIDEO_H264_SLICE_TYPE_I : STD_VIDEO_H264_SLICE_TYPE_P;
         h264_nalu.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_NALU_SLICE_INFO_KHR;
@@ -1430,6 +1614,9 @@ int rn_vk_venc_encode_frame(rn_vk_venc_session_t *s,
     } else if (s->cfg.codec == RN_VENC_HEVC) {
         memset(&h265_setup_ref, 0, sizeof(h265_setup_ref));
         memset(&h265_ref_ref, 0, sizeof(h265_ref_ref));
+        memset(&h265_ref_lists, 0, sizeof(h265_ref_lists));
+        memset(h265_ref_lists.RefPicList0, 0xFF, sizeof(h265_ref_lists.RefPicList0));
+        memset(h265_ref_lists.RefPicList1, 0xFF, sizeof(h265_ref_lists.RefPicList1));
         memset(&h265_setup_dpb, 0, sizeof(h265_setup_dpb));
         memset(&h265_ref_dpb, 0, sizeof(h265_ref_dpb));
         memset(&h265_slice, 0, sizeof(h265_slice));
@@ -1447,6 +1634,9 @@ int rn_vk_venc_encode_frame(rn_vk_venc_session_t *s,
             h265_ref_dpb.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_DPB_SLOT_INFO_KHR;
             h265_ref_dpb.pStdReferenceInfo = &h265_ref_ref;
             ref_slot_info.pNext = &h265_ref_dpb;
+            h265_ref_lists.num_ref_idx_l0_active_minus1 = 0u;
+            h265_ref_lists.RefPicList0[0] = (uint8_t)plan.ref_slot;
+            h265_pic.pRefLists = &h265_ref_lists;
         }
         h265_slice.flags.first_slice_segment_in_pic_flag = 1u;
         h265_slice.slice_type = plan.is_keyframe ? STD_VIDEO_H265_SLICE_TYPE_I : STD_VIDEO_H265_SLICE_TYPE_P;
@@ -1512,6 +1702,8 @@ int rn_vk_venc_encode_frame(rn_vk_venc_session_t *s,
         av1_pic.flags.show_frame = 1u;
         av1_pic.flags.showable_frame = 1u;
         av1_pic.flags.reduced_tx_set = 1u;
+        av1_pic.flags.render_and_frame_size_different =
+            (s->img_w != s->cfg.width || s->img_h != s->cfg.height) ? 1u : 0u;
         av1_pic.frame_type = ftype;
         av1_pic.current_frame_id = plan.frame_num;
         av1_pic.order_hint = cur_oh;
@@ -1572,7 +1764,11 @@ int rn_vk_venc_encode_frame(rn_vk_venc_session_t *s,
     sub.commandBufferCount = 1u;
     sub.pCommandBuffers = &s->enc_cmd;
     if (c->pfnQueueSubmit(c->encode_queue, 1u, &sub, s->fence) != VK_SUCCESS) return -EIO;
-    if (c->pfnWaitForFences(c->device, 1u, &s->fence, VK_TRUE, 5000000000ull) != VK_SUCCESS) return -ETIMEDOUT;
+    if (c->pfnWaitForFences(c->device, 1u, &s->fence, VK_TRUE, 5000000000ull) != VK_SUCCESS) {
+        s->timed_out = true;
+        return -ETIMEDOUT;
+    }
+    if (plan.setup_slot >= 0 && plan.setup_slot < 4) s->dpb_slot_active[plan.setup_slot] = true;
 
     struct { uint32_t offset; uint32_t bytes; uint32_t status; } qres = {0, 0, 0};
     if (c->pfnGetQueryResults(c->device, s->query_pool, 0u, 1u, sizeof(qres), &qres, sizeof(qres),

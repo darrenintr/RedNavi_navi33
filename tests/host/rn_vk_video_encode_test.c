@@ -138,6 +138,14 @@ static struct {
     uint32_t last_q_index;
     bool saw_setup_dpb_info;
     bool saw_ref_dpb_info;
+    bool separate_queues;
+    bool saw_concurrent_src;
+    uint32_t tx_submits;
+    uint32_t enc_submits;
+    uint32_t copy_cmds;
+    VkCommandBuffer last_copy_cb;
+    VkCommandBuffer last_enc_cb;
+    uint32_t begin_rc_frames;
     uint8_t *bs_backing;
     uint8_t *upload_backing;
 } g_mock_av1;
@@ -148,6 +156,18 @@ static const uint8_t kMockAv1InterObu[] = { 0x32u, 0x03u, 0x20u, 0x04u, 0x05u };
 
 static void VKAPI_CALL mockGetQueueProps2(VkPhysicalDevice pd, uint32_t *count, VkQueueFamilyProperties2 *props) {
     (void)pd;
+    if (g_mock_av1.separate_queues) {
+        if (!props) { *count = 2u; return; }
+        assert(*count >= 2u);
+        props[0].queueFamilyProperties.queueFlags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+        props[0].queueFamilyProperties.queueCount = 1u;
+        props[1].queueFamilyProperties.queueFlags = VK_QUEUE_VIDEO_ENCODE_BIT_KHR;
+        props[1].queueFamilyProperties.queueCount = 1u;
+        VkQueueFamilyVideoPropertiesKHR *vp = (VkQueueFamilyVideoPropertiesKHR *)props[1].pNext;
+        if (vp && vp->sType == VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR)
+            vp->videoCodecOperations = VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
+        return;
+    }
     if (!props) { *count = 1u; return; }
     assert(*count >= 1u);
     props[0].queueFamilyProperties.queueFlags = VK_QUEUE_VIDEO_ENCODE_BIT_KHR | VK_QUEUE_TRANSFER_BIT;
@@ -194,8 +214,8 @@ static VkResult VKAPI_CALL mockGetVideoCaps(VkPhysicalDevice pd, const VkVideoPr
 }
 
 static void VKAPI_CALL mockGetDeviceQueue(VkDevice dev, uint32_t qf, uint32_t qi, VkQueue *q) {
-    (void)dev; (void)qf; (void)qi;
-    *q = (VkQueue)(uintptr_t)0x1001u;
+    (void)dev; (void)qi;
+    *q = (VkQueue)(uintptr_t)(0x1001u + qf);
 }
 
 static VkResult VKAPI_CALL mockCreateSession(VkDevice dev, const VkVideoSessionCreateInfoKHR *ci,
@@ -264,16 +284,25 @@ static VkResult VKAPI_CALL mockGetEncodedParams(VkDevice d, const VkVideoEncodeS
 }
 
 static VkResult VKAPI_CALL mockCreateCmdPool(VkDevice d, const VkCommandPoolCreateInfo *ci, const VkAllocationCallbacks *a, VkCommandPool *o) {
-    (void)d; (void)ci; (void)a; *o = (VkCommandPool)(uintptr_t)0x4001u; return VK_SUCCESS;
+    (void)d; (void)a; *o = (VkCommandPool)(uintptr_t)(0x4001u + ci->queueFamilyIndex); return VK_SUCCESS;
 }
 static void VKAPI_CALL mockDestroyCmdPool(VkDevice d, VkCommandPool p, const VkAllocationCallbacks *a) { (void)d; (void)p; (void)a; }
 static VkResult VKAPI_CALL mockAllocCmdBufs(VkDevice d, const VkCommandBufferAllocateInfo *ai, VkCommandBuffer *o) {
-    (void)d; (void)ai; *o = (VkCommandBuffer)(uintptr_t)0x4101u; return VK_SUCCESS;
+    (void)d; *o = (VkCommandBuffer)(uintptr_t)(0x4100u + ((uintptr_t)ai->commandPool & 0xffu)); return VK_SUCCESS;
 }
 static VkResult VKAPI_CALL mockResetCmdBuf(VkCommandBuffer cb, VkCommandBufferResetFlags f) { (void)cb; (void)f; return VK_SUCCESS; }
 static VkResult VKAPI_CALL mockBeginCmdBuf(VkCommandBuffer cb, const VkCommandBufferBeginInfo *bi) { (void)cb; (void)bi; return VK_SUCCESS; }
 static VkResult VKAPI_CALL mockEndCmdBuf(VkCommandBuffer cb) { (void)cb; return VK_SUCCESS; }
-static VkResult VKAPI_CALL mockQueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence f) { (void)q; (void)n; (void)s; (void)f; return VK_SUCCESS; }
+static VkResult VKAPI_CALL mockQueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence f) {
+    (void)n; (void)s; (void)f;
+    if (g_mock_av1.separate_queues) {
+        if ((uintptr_t)q == 0x1001u) g_mock_av1.tx_submits++;
+        else if ((uintptr_t)q == 0x1002u) g_mock_av1.enc_submits++;
+    } else {
+        g_mock_av1.enc_submits++;
+    }
+    return VK_SUCCESS;
+}
 static VkResult VKAPI_CALL mockQueueWaitIdle(VkQueue q) { (void)q; return VK_SUCCESS; }
 static VkResult VKAPI_CALL mockCreateFence(VkDevice d, const VkFenceCreateInfo *ci, const VkAllocationCallbacks *a, VkFence *o) {
     (void)d; (void)ci; (void)a; *o = (VkFence)(uintptr_t)0x5001u; return VK_SUCCESS;
@@ -297,7 +326,11 @@ static void VKAPI_CALL mockGetBufMemReqs(VkDevice d, VkBuffer b, VkMemoryRequire
 }
 static VkResult VKAPI_CALL mockBindBufMem(VkDevice d, VkBuffer b, VkDeviceMemory m, VkDeviceSize o) { (void)d; (void)b; (void)m; (void)o; return VK_SUCCESS; }
 static VkResult VKAPI_CALL mockCreateImage(VkDevice d, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *o) {
-    (void)d; (void)ci; (void)a; *o = (VkImage)(uintptr_t)0x7001u; return VK_SUCCESS;
+    (void)d; (void)a;
+    if ((ci->usage & VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR) && ci->sharingMode == VK_SHARING_MODE_CONCURRENT)
+        g_mock_av1.saw_concurrent_src = true;
+    *o = (VkImage)(uintptr_t)0x7001u;
+    return VK_SUCCESS;
 }
 static void VKAPI_CALL mockDestroyImage(VkDevice d, VkImage i, const VkAllocationCallbacks *a) { (void)d; (void)i; (void)a; }
 static void VKAPI_CALL mockGetImgMemReqs(VkDevice d, VkImage i, VkMemoryRequirements *r) {
@@ -355,12 +388,20 @@ static void VKAPI_CALL mockCmdBarrier(VkCommandBuffer cb, VkPipelineStageFlags s
     (void)cb; (void)s; (void)d; (void)f; (void)mc; (void)mb; (void)bc; (void)bb; (void)ic; (void)ib;
 }
 static void VKAPI_CALL mockCmdCopyBufToImg(VkCommandBuffer cb, VkBuffer b, VkImage i, VkImageLayout l, uint32_t c, const VkBufferImageCopy *r) {
-    (void)cb; (void)b; (void)i; (void)l; (void)c; (void)r;
+    (void)b; (void)i; (void)l; (void)c; (void)r;
+    g_mock_av1.copy_cmds++;
+    g_mock_av1.last_copy_cb = cb;
 }
 static void VKAPI_CALL mockCmdResetQueryPool(VkCommandBuffer cb, VkQueryPool qp, uint32_t fq, uint32_t qc) { (void)cb; (void)qp; (void)fq; (void)qc; }
 static void VKAPI_CALL mockCmdBeginQuery(VkCommandBuffer cb, VkQueryPool qp, uint32_t q, VkQueryControlFlags f) { (void)cb; (void)qp; (void)q; (void)f; }
 static void VKAPI_CALL mockCmdEndQuery(VkCommandBuffer cb, VkQueryPool qp, uint32_t q) { (void)cb; (void)qp; (void)q; }
-static void VKAPI_CALL mockCmdBeginVideo(VkCommandBuffer cb, const VkVideoBeginCodingInfoKHR *bi) { (void)cb; (void)bi; }
+static void VKAPI_CALL mockCmdBeginVideo(VkCommandBuffer cb, const VkVideoBeginCodingInfoKHR *bi) {
+    (void)cb;
+    if (bi && bi->pNext &&
+        ((const VkVideoEncodeRateControlInfoKHR *)bi->pNext)->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_INFO_KHR) {
+        g_mock_av1.begin_rc_frames++;
+    }
+}
 static void VKAPI_CALL mockCmdControlVideo(VkCommandBuffer cb, const VkVideoCodingControlInfoKHR *ci) {
     (void)cb;
     const VkVideoEncodeRateControlInfoKHR *rc = (const VkVideoEncodeRateControlInfoKHR *)ci->pNext;
@@ -371,7 +412,7 @@ static void VKAPI_CALL mockCmdControlVideo(VkCommandBuffer cb, const VkVideoCodi
     g_mock_av1.saw_av1_rc_info = true;
 }
 static void VKAPI_CALL mockCmdEncodeVideo(VkCommandBuffer cb, const VkVideoEncodeInfoKHR *ei) {
-    (void)cb;
+    g_mock_av1.last_enc_cb = cb;
     const VkVideoEncodeAV1PictureInfoKHR *pi = (const VkVideoEncodeAV1PictureInfoKHR *)ei->pNext;
     assert(pi && pi->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PICTURE_INFO_KHR);
     assert(pi->pStdPictureInfo != NULL);
@@ -540,7 +581,37 @@ static void testAv1MockSessionAndEncode(void) {
     assert(g_mock_av1.saw_setup_dpb_info && g_mock_av1.saw_ref_dpb_info);
     assert(!fout.is_keyframe && fout.bitstream_size == sizeof(kMockAv1InterObu));
     assert(memcmp(bs_out, kMockAv1InterObu, sizeof(kMockAv1InterObu)) == 0);
+    assert(g_mock_av1.begin_rc_frames == 2u);
 
+    // av1C record builder matches ISO/IEC 14496-12 layout.
+    uint8_t av1c[64] = {0};
+    int av1c_len = rn_vk_venc_build_av1c(hdr, hdr_sz, 10u, rn_vk_venc_session_av1_level(sess), av1c, sizeof(av1c));
+    assert(av1c_len == (int)(4u + hdr_sz));
+    assert(av1c[0] == 0x81u && av1c[1] == (uint8_t)STD_VIDEO_AV1_LEVEL_5_1 && av1c[2] == 0x4cu && av1c[3] == 0x00u);
+    assert(memcmp(av1c + 4u, kMockAv1SeqObu, hdr_sz) == 0);
+
+    free(y_plane);
+    free(uv_plane);
+    rn_vk_venc_session_destroy(sess);
+    rn_vk_venc_close(ctx);
+
+    // Separate transfer (qf=0) and encode (qf=1) queues: upload runs on transfer queue, encode on encode queue.
+    memset(&g_mock_av1, 0, sizeof(g_mock_av1));
+    g_mock_av1.separate_queues = true;
+    ctx = rn_vk_venc_open_shared(&sh, &caps);
+    assert(ctx != NULL && caps.has_encode_queue);
+    assert(caps.transfer_queue_family == 0u && caps.encode_queue_family == 1u);
+    sess = NULL;
+    assert(rn_vk_venc_session_create(ctx, &cfg, &sess) == 0 && sess != NULL);
+    assert(g_mock_av1.saw_concurrent_src);
+    y_plane = (uint8_t *)calloc(256u * 128u, 2u);
+    uv_plane = (uint8_t *)calloc(256u * 64u, 2u);
+    assert(y_plane && uv_plane);
+    fin.y_plane = y_plane;
+    fin.uv_plane = uv_plane;
+    assert(rn_vk_venc_encode_frame(sess, &fin, &fout) == 0);
+    assert(g_mock_av1.tx_submits == 1u && g_mock_av1.enc_submits == 2u);
+    assert(g_mock_av1.copy_cmds == 1u && g_mock_av1.last_copy_cb != g_mock_av1.last_enc_cb);
     free(y_plane);
     free(uv_plane);
     rn_vk_venc_session_destroy(sess);

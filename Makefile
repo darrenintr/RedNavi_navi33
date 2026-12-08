@@ -342,7 +342,7 @@ endif
 ifneq ($(strip $(RN_AIR_NATIVE_SOURCE_HASH)),)
 $(MTLBUNDLE): $(RN_AIR_DIR)/librn_air2spirv.dylib tools/rn_air_verify.py
 endif
-$(MTLBUNDLE): Makefile $(RN_FFMPEG_LIBS) RedNaviMTL/plugin.m RedNaviMTL/compute.m $(wildcard RedNaviMTL/rn_mtl3*.inc RedNaviMTL/rn_mtl4*.inc RedNaviMTL/rn_vk*.inc) RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_vk_video_encode.c RedNaviVideo/rn_vk_video_encode.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_layout.h $(wildcard RedNaviMTL/*.h) RedNavi/rn_uapi.h $(wildcard RedNaviMTL/licenses/*.txt) RedNaviMTL/Info.plist RedNaviMTL/allowlist.txt $(wildcard $(RN_RADV_DYLIB) $(addprefix $(RN_AIR_DIR)/,$(RN_AIR_FILES) $(RN_AIR_LEGACY_FILES)))
+$(MTLBUNDLE): Makefile $(RN_FFMPEG_LIBS) RedNaviMTL/plugin.m RedNaviMTL/compute.m $(wildcard RedNaviMTL/rn_mtl3*.inc RedNaviMTL/rn_mtl4*.inc RedNaviMTL/rn_vk*.inc) RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_vk_video_encode.c RedNaviVideo/rn_vk_video_encode.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_layout.h RedNaviVideo/rn_video_shared_surface.h $(wildcard RedNaviMTL/*.h) RedNavi/rn_uapi.h $(wildcard RedNaviMTL/licenses/*.txt) RedNaviMTL/Info.plist RedNaviMTL/allowlist.txt $(wildcard $(RN_RADV_DYLIB) $(addprefix $(RN_AIR_DIR)/,$(RN_AIR_FILES) $(RN_AIR_LEGACY_FILES)))
 	@if [ -f "$(RN_AIR_DIR)/librn_air2spirv.dylib" ]; then \
 	  h=$$(/usr/bin/shasum -a 256 "$(RN_AIR_DIR)/librn_air2spirv.dylib" | cut -d' ' -f1); \
 	  if [ -n "$(RN_AIR_NATIVE_SOURCE_HASH)" ]; then \
@@ -383,6 +383,32 @@ $(MTLBUNDLE): Makefile $(RN_FFMPEG_LIBS) RedNaviMTL/plugin.m RedNaviMTL/compute.
 	xattr -cr $(MTLBUNDLE)
 	$(call SIGN,$(MTLBUNDLE))
 	@echo "built $(MTLBUNDLE)"
+
+VIDEOAPP := $(OUT)/RedNaviVideoHost.app
+VIDEOAPPEX := $(VIDEOAPP)/Contents/Extensions/RedNaviVideoDecoderExt.appex
+SIGN_ENT = for i in 1 2 3 4 5; do xattr -cr $(1); codesign -f -s "$(RN_SIGN_ID)" --timestamp=none --entitlements $(2) $(1) 2>/dev/null && break; sleep 1; done; codesign --verify $(1) || { echo "cannot sign $(1)"; exit 1; }; if [ -d "$(1)" ]; then touch "$(1)" || exit 1; fi
+
+$(VIDEOAPP): Makefile $(RN_FFMPEG_LIBS) RedNaviVideo/RedNaviVideoHostMain.m RedNaviVideo/RedNaviVideoExtMain.m RedNaviVideo/RedNaviVideoDecoder.m RedNaviVideo/RedNaviVideoDecoder.h RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_layout.h RedNaviVideo/rn_video_shared_surface.h RedNaviVideo/HostApp-Info.plist RedNaviVideo/Extension-Info.plist RedNaviVideo/entitlements.plist $(wildcard $(RN_RADV_DYLIB))
+	@rm -rf $(VIDEOAPP)
+	@mkdir -p $(VIDEOAPP)/Contents/MacOS $(VIDEOAPPEX)/Contents/MacOS $(VIDEOAPPEX)/Contents/Resources/vk
+	clang -O3 -arch x86_64 -mmacosx-version-min=14.0 -fobjc-arc -Wall -Wextra \
+	  -framework Foundation -framework VideoToolbox \
+	  RedNaviVideo/RedNaviVideoHostMain.m -o $(VIDEOAPP)/Contents/MacOS/RedNaviVideoHost
+	cp RedNaviVideo/HostApp-Info.plist $(VIDEOAPP)/Contents/Info.plist
+	clang -O3 -arch x86_64 -mmacosx-version-min=14.0 -fobjc-arc -fapplication-extension -Wall -Wextra $(MTL_VIDEO_CFLAGS) \
+	  -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo \
+	  RedNaviVideo/RedNaviVideoExtMain.m RedNaviVideo/RedNaviVideoDecoder.m RedNaviVideo/rn_vk_video.c \
+	  -framework Foundation -framework ExtensionFoundation -framework MediaExtension -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface \
+	  -o $(VIDEOAPPEX)/Contents/MacOS/RedNaviVideoDecoderExt
+	cp RedNaviVideo/Extension-Info.plist $(VIDEOAPPEX)/Contents/Info.plist
+	@if [ -f $(RN_RADV_DYLIB) ]; then cp $(RN_RADV_DYLIB) $(VIDEOAPPEX)/Contents/Resources/vk/libvulkan_radeon.dylib; $(call SIGN,$(VIDEOAPPEX)/Contents/Resources/vk/libvulkan_radeon.dylib); else echo "no RADV at $(RN_RADV_DYLIB): the MediaExtension gets no ICD"; fi
+	@for path in $(RN_FFMPEG_LIBS); do f=$$(basename "$$path"); \
+	  if [ -f "$(RN_FFMPEG_DIR)/lib/$$f" ]; then cp -L "$(RN_FFMPEG_DIR)/lib/$$f" "$(VIDEOAPPEX)/Contents/Resources/vk/$$f" || exit 1; $(call SIGN,$(VIDEOAPPEX)/Contents/Resources/vk/$$f); fi; \
+	done
+	@sh tools/rn_ffmpeg_manifest.sh "$(RN_FFMPEG_DIR)" $(if $(wildcard $(RN_FFMPEG_DIR)/include/libavcodec/avcodec.h),1,0) "$(VIDEOAPPEX)/Contents/Resources/vk/ffmpeg-manifest.txt"
+	$(call SIGN_ENT,$(VIDEOAPPEX),RedNaviVideo/entitlements.plist)
+	$(call SIGN,$(VIDEOAPP))
+	@echo "built $(VIDEOAPP)"
 
 $(OUT)/mtl_probe: RedNaviMTL/mtl_probe.m
 	@mkdir -p $(OUT)
@@ -602,6 +628,10 @@ endif
 	./build/rn_gfx_prio_test
 	cc -std=c11 -Wall -Wextra -Werror -IRedNaviMTL tests/host/rn_shared_direct_test.c -o build/rn_shared_direct_test
 	./build/rn_shared_direct_test
+	cc -std=c11 -Wall -Wextra -Werror -IRedNaviMTL tests/host/rn_host_import_share_test.c -o build/rn_host_import_share_test
+	./build/rn_host_import_share_test
+	cc -std=c11 -Wall -Wextra -Werror -IRedNaviVideo tests/host/rn_video_shared_surface_test.c -o build/rn_video_shared_surface_test
+	./build/rn_video_shared_surface_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p1_test.cpp -o build/navi33_p1_test
 	./build/navi33_p1_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi -Imesa-bridge/include tests/host/navi33_p2_test.cpp -o build/navi33_p2_test
@@ -888,7 +918,7 @@ test-metal-pipeline: build/metal_pipeline_test
 	python3 tests/host/metal_pipeline_trace_test.py $<
 
 # This harness catches validation exceptions and checks ownership after unwinding.
-build/metal_command_lifecycle_test: tests/host/metal_command_lifecycle_test.m Makefile tests/host/metal_hazard_graph.h tests/host/metal_swiftshader_guard.h mesa-bridge/test/vk_draw_spv.h RedNaviMTL/compute.m $(wildcard RedNaviMTL/rn_mtl3*.inc RedNaviMTL/rn_mtl4*.inc RedNaviMTL/rn_vk*.inc) RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_vk_video_encode.c RedNaviVideo/rn_vk_video_encode.h RedNaviVideo/rn_cv_video.h $(wildcard RedNaviMTL/*.h)
+build/metal_command_lifecycle_test: tests/host/metal_command_lifecycle_test.m Makefile tests/host/metal_hazard_graph.h tests/host/metal_swiftshader_guard.h mesa-bridge/test/vk_draw_spv.h RedNaviMTL/compute.m $(wildcard RedNaviMTL/rn_mtl3*.inc RedNaviMTL/rn_mtl4*.inc RedNaviMTL/rn_vk*.inc) RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_vk_video_encode.c RedNaviVideo/rn_vk_video_encode.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_shared_surface.h $(wildcard RedNaviMTL/*.h)
 	@mkdir -p build
 	$(CC) $(MTL_OBJCFLAGS) $(MTL_VIDEO_CFLAGS) -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo -IRedNaviMTL $< RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video_encode.c \
 		-framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework CoreGraphics -framework ImageIO -framework VideoToolbox -framework CoreMedia -framework CoreVideo -lcompression -o $@
@@ -943,7 +973,7 @@ test-air-sim-resource-cache: $(AIR_SIM_TEST_EXE) $(AIR_SIM_TEST_LIB)
 	RN_AIR_SIM_RESOURCE_CACHE=1 RN_AIR_CACHE_DIR="$$tmp/worker" $(AIR_SIM_TEST_EXE) 'SimMetalHost (iPhone)' 1 "$(abspath $(AIR_SIM_TEST_LIB))"
 
 # MP4 input via AVAssetReader passthrough. Redirect stdout to a raw reference file.
-build/rn_decode_vector: tests/video/rn_decode_vector.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_layout.h $(RN_FFMPEG_LIBS)
+build/rn_decode_vector: tests/video/rn_decode_vector.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_layout.h RedNaviVideo/rn_video_shared_surface.h $(RN_FFMPEG_LIBS)
 	@mkdir -p build
 	clang -fobjc-arc -Wno-deprecated-declarations $(MTL_VIDEO_CFLAGS) -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo \
 	  tests/video/rn_decode_vector.m RedNaviVideo/rn_vk_video.c -framework AVFoundation -framework Foundation -framework CoreMedia -framework CoreVideo -framework IOSurface -o $@

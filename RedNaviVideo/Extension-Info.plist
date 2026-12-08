@@ -18,8 +18,14 @@
 	<string>XPC!</string>
 	<key>CFBundleShortVersionString</key>
 	<string>1.0</string>
+	<key>CFBundleSupportedPlatforms</key>
+	<array>
+		<string>MacOSX</string>
+	</array>
 	<key>CFBundleVersion</key>
 	<string>1.0.0</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
 	<key>EXAppExtensionAttributes</key>
 	<dict>
 		<key>ClassImplementationID</key>
@@ -32,18 +38,6 @@
 		<string>RedNavi AMD VCN 4.0 Hardware Video Decoder</string>
 		<key>CodecInfo</key>
 		<array>
-			<dict>
-				<key>CodecType</key>
-				<string>avc1</string>
-				<key>CodecName</key>
-				<string>H.264 / AVC (RedNavi VCN 4.0)</string>
-			</dict>
-			<dict>
-				<key>CodecType</key>
-				<string>hvc1</string>
-				<key>CodecName</key>
-				<string>HEVC / H.265 (RedNavi VCN 4.0)</string>
-			</dict>
 			<dict>
 				<key>CodecType</key>
 				<string>vp09</string>

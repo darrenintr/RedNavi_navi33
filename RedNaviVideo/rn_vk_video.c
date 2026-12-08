@@ -10,6 +10,8 @@
 
 #include "rn_vk_video.h"
 #include "rn_video_layout.h"
+#include "rn_video_shared_surface.h"
+#include "../RedNavi/rn_uapi.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -255,8 +257,15 @@ typedef struct {
     void (*av_packet_unref)(AVPacket *pkt);
 } rn_ff_api_t;
 
-#define RN_VIDEO_HOST_CACHE_MAX    24u
-#define RN_VIDEO_HOST_CACHE_BUDGET (192u * 1024u * 1024u)
+#define RN_VIDEO_HOST_CACHE_MAX         24u
+#define RN_VIDEO_HOST_CACHE_BUDGET      (192u * 1024u * 1024u)
+#define RN_VIDEO_SHARED_VRAM_CACHE_MAX  64u
+
+typedef int (*rn_video_bridge_caps_fn)(uint32_t *out_caps);
+typedef int (*rn_video_bridge_shared_surface_v2_fn)(
+    const struct rn_uc_shared_surface_req_v2 *req,
+    struct rn_uc_shared_surface_resp_v2 *resp);
+typedef void (*rn_video_bridge_ro_host_import_fn)(const void *cpu, size_t bytes);
 
 typedef struct {
     uintptr_t       start;
@@ -268,6 +277,14 @@ typedef struct {
     uint64_t        last_used;
     bool            in_use;
 } rn_video_host_entry_t;
+
+typedef struct {
+    uint64_t        token;
+    uint32_t        bo_bytes;
+    VkBuffer        buf;
+    VkDeviceMemory  mem;
+    uint64_t        last_used;
+} rn_video_shared_vram_entry_t;
 
 struct rn_vk_video_ctx {
     rn_vk_video_caps_t caps;
@@ -323,6 +340,13 @@ struct rn_vk_video_ctx {
     PFN_vkUnmapMemory                        vkUnmapMemory;
     PFN_vkInvalidateMappedMemoryRanges       vkInvalidateMappedMemoryRanges;
     PFN_vkGetMemoryHostPointerPropertiesEXT  vkGetMemoryHostPointerPropertiesEXT;
+
+    // Optional cross-process planar Shared VRAM bridge (zero extra VMIDs, same IOKit connection)
+    rn_video_bridge_caps_fn                  bridge_caps;
+    rn_video_bridge_shared_surface_v2_fn     bridge_shared_surface_v2;
+    rn_video_bridge_ro_host_import_fn        bridge_ro_host_import;
+    bool                                     shared_surface_ready;
+    bool                                     shared_surface_eager;
 };
 
 struct rn_vk_video_session {
@@ -357,6 +381,8 @@ struct rn_vk_video_session {
     uint64_t              host_cache_tick;
     uint64_t              host_cache_hits;
     uint64_t              host_cache_misses;
+    rn_video_shared_vram_entry_t shared_vram_cache[RN_VIDEO_SHARED_VRAM_CACHE_MAX];
+    uint64_t              shared_vram_tick;
 };
 
 typedef struct {
@@ -626,11 +652,16 @@ static int rn_init_ff_hwdevice(rn_vk_video_ctx_t *ctx,
         .num = 1,
         .flags = (VkQueueFlagBits)(VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT),
     };
+    const uint32_t decode_ops = video_ops & (
+        VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR |
+        VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR |
+        VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR |
+        VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR);
     vk_hw->qf[vk_hw->nb_qf++] = (AVVulkanDeviceQueueFamily){
         .idx = dec_qf,
         .num = 1,
         .flags = VK_QUEUE_VIDEO_DECODE_BIT_KHR,
-        .video_caps = (VkVideoCodecOperationFlagBitsKHR)video_ops,
+        .video_caps = (VkVideoCodecOperationFlagBitsKHR)decode_ops,
     };
 
 
@@ -725,6 +756,24 @@ static int rn_init_ff_hwdevice(rn_vk_video_ctx_t *ctx,
     return 0;
 }
 
+static void rn_video_init_shared_surface(rn_vk_video_ctx_t *ctx,
+                                         void *bridge_caps,
+                                         void *bridge_shared_surface_v2,
+                                         void *bridge_ro_host_import) {
+    if (!ctx || !ctx->direct_xfer_ready) return;
+    const int mode = rn_video_shared_env_mode(getenv("RN_VIDEO_SHARED_SURFACE"),
+                                              getenv("RN_MTL_GPU_SURFACE_SHARE"));
+    if (mode <= 0 || !bridge_caps || !bridge_shared_surface_v2 || !bridge_ro_host_import) return;
+    rn_video_bridge_caps_fn caps_fn = (rn_video_bridge_caps_fn)bridge_caps;
+    uint32_t kcaps = 0;
+    if (caps_fn(&kcaps) != 0 || (kcaps & RN_CAP_SHARED_SURFACE) == 0u) return;
+    ctx->bridge_caps = caps_fn;
+    ctx->bridge_shared_surface_v2 = (rn_video_bridge_shared_surface_v2_fn)bridge_shared_surface_v2;
+    ctx->bridge_ro_host_import = (rn_video_bridge_ro_host_import_fn)bridge_ro_host_import;
+    ctx->shared_surface_ready = true;
+    ctx->shared_surface_eager = (mode == 2);
+}
+
 rn_vk_video_ctx_t *rn_vk_video_open_shared(const rn_vk_video_shared_device_t *shared,
                                            const char *av_dir_override,
                                            rn_vk_video_caps_t *caps_out) {
@@ -782,6 +831,10 @@ rn_vk_video_ctx_t *rn_vk_video_open_shared(const rn_vk_video_shared_device_t *sh
 
     ctx->caps.device_opened = true;
     ctx->caps.has_video_queue = true;
+    rn_video_init_shared_surface(ctx,
+                                 shared->bridge_caps,
+                                 shared->bridge_shared_surface_v2,
+                                 shared->bridge_read_only_host_import);
     rn_probe_video_caps(ctx, shared->instance, shared->physical_device, gipa, shared->video_codec_ops,
                         shared->enabled_dev_extensions, shared->enabled_dev_extension_count);
     snprintf(ctx->caps.status_reason, sizeof(ctx->caps.status_reason), "ok (shared VkDevice)");
@@ -1059,7 +1112,7 @@ rn_vk_video_ctx_t *rn_vk_video_open(const char *vk_dir_override, rn_vk_video_cap
     ctx->vkDestroyDevice =
         (PFN_vkDestroyDevice)ctx->gipa(ctx->vk_inst, "vkDestroyDevice");
 
-    if (!rn_load_ffmpeg(&ctx->ff, NULL)) {
+    if (!rn_load_ffmpeg(&ctx->ff, dir)) {
         snprintf(ctx->caps.status_reason, sizeof(ctx->caps.status_reason),
                  "%s", ctx->ff.load_err);
         if (caps_out) *caps_out = ctx->caps;
@@ -1078,6 +1131,12 @@ rn_vk_video_ctx_t *rn_vk_video_open(const char *vk_dir_override, rn_vk_video_cap
 
     ctx->caps.device_opened = true;
     ctx->caps.has_video_queue = true;
+    if (ctx->vk_lib) {
+        rn_video_init_shared_surface(ctx,
+                                     dlsym(ctx->vk_lib, "rn_bridge_caps"),
+                                     dlsym(ctx->vk_lib, "rn_bridge_shared_surface_v2"),
+                                     dlsym(ctx->vk_lib, "rn_bridge_read_only_host_import"));
+    }
     rn_probe_video_caps(ctx, ctx->vk_inst, ctx->vk_pd, ctx->gipa, vid_ops, ctx->owned_dev_exts, ctx->owned_dev_ext_count);
     snprintf(ctx->caps.status_reason, sizeof(ctx->caps.status_reason), "ok");
     if (caps_out) *caps_out = ctx->caps;
@@ -1158,6 +1217,9 @@ int rn_vk_video_session_create(rn_vk_video_ctx_t *ctx, const rn_vk_video_config_
     s->avctx->thread_count = 1;
     s->avctx->extra_hw_frames = 4;
     s->avctx->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
+    if (cfg->decode_order) {
+        s->avctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    }
     s->avctx->get_format = rn_vk_get_format;
     s->avctx->hw_device_ctx = ctx->ff.av_buffer_ref(ctx->hw_dev_ref);
     if (!s->avctx->hw_device_ctx) {
@@ -1217,9 +1279,22 @@ static void rn_video_bounce_free_locked(rn_vk_video_session_t *s) {
     s->xfer_bounce_coherent = false;
 }
 
+static void rn_video_shared_vram_cache_clear_locked(rn_vk_video_session_t *s) {
+    rn_vk_video_ctx_t *ctx = s->ctx;
+    for (uint32_t i = 0; i < RN_VIDEO_SHARED_VRAM_CACHE_MAX; i++) {
+        rn_video_shared_vram_entry_t *e = &s->shared_vram_cache[i];
+        if (e->buf != VK_NULL_HANDLE && ctx && ctx->vkDestroyBuffer)
+            ctx->vkDestroyBuffer(ctx->vk_dev, e->buf, NULL);
+        if (e->mem != VK_NULL_HANDLE && ctx && ctx->vkFreeMemory)
+            ctx->vkFreeMemory(ctx->vk_dev, e->mem, NULL);
+        memset(e, 0, sizeof(*e));
+    }
+}
+
 static void rn_video_xfer_cleanup_locked(rn_vk_video_session_t *s) {
     rn_vk_video_ctx_t *ctx = s->ctx;
     rn_video_host_cache_clear_locked(s);
+    rn_video_shared_vram_cache_clear_locked(s);
     rn_video_bounce_free_locked(s);
     if (ctx && ctx->vk_dev != VK_NULL_HANDLE) {
         if (s->xfer_fence != VK_NULL_HANDLE && ctx->vkDestroyFence)
@@ -1565,13 +1640,129 @@ static int rn_video_bounce_ensure_locked(rn_vk_video_session_t *s, size_t need_b
     return 0;
 }
 
-static int rn_video_copy_hwframe_to_vkbuf_locked(
+static VkBuffer rn_video_shared_vram_acquire_locked(rn_vk_video_session_t *s,
+                                                    uint64_t token,
+                                                    uint32_t bo_bytes,
+                                                    VkBuffer avoid_buf) {
+    rn_vk_video_ctx_t *ctx = s->ctx;
+    if (!ctx || !ctx->shared_surface_ready || !ctx->bridge_ro_host_import ||
+        !token || !bo_bytes || ((token | (uint64_t)bo_bytes) & 4095ull) != 0ull)
+        return VK_NULL_HANDLE;
+
+    for (uint32_t i = 0; i < RN_VIDEO_SHARED_VRAM_CACHE_MAX; i++) {
+        rn_video_shared_vram_entry_t *e = &s->shared_vram_cache[i];
+        if (e->buf != VK_NULL_HANDLE && e->token == token && e->bo_bytes == bo_bytes) {
+            e->last_used = ++s->shared_vram_tick;
+            return e->buf;
+        }
+    }
+
+    void *token_ptr = (void *)(uintptr_t)token;
+    VkMemoryHostPointerPropertiesEXT hprops = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
+    };
+    if (ctx->vkGetMemoryHostPointerPropertiesEXT(
+            ctx->vk_dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+            token_ptr, &hprops) != VK_SUCCESS || !hprops.memoryTypeBits) {
+        return VK_NULL_HANDLE;
+    }
+
+    VkExternalMemoryBufferCreateInfo ext_buf = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+    };
+    VkBufferCreateInfo bci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .pNext = &ext_buf,
+        .size = (VkDeviceSize)bo_bytes,
+        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    VkBuffer buf = VK_NULL_HANDLE;
+    if (ctx->vkCreateBuffer(ctx->vk_dev, &bci, NULL, &buf) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+
+    VkMemoryRequirements mr;
+    ctx->vkGetBufferMemoryRequirements(ctx->vk_dev, buf, &mr);
+    const uint32_t usable_types = mr.memoryTypeBits & hprops.memoryTypeBits;
+    if (!usable_types || mr.size > (VkDeviceSize)bo_bytes) {
+        ctx->vkDestroyBuffer(ctx->vk_dev, buf, NULL);
+        return VK_NULL_HANDLE;
+    }
+    const uint32_t mem_type = (uint32_t)__builtin_ctz(usable_types);
+
+    VkImportMemoryHostPointerInfoEXT import_info = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+        .pHostPointer = token_ptr,
+    };
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &import_info,
+        .allocationSize = (VkDeviceSize)bo_bytes,
+        .memoryTypeIndex = mem_type,
+    };
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    ctx->bridge_ro_host_import(token_ptr, (size_t)bo_bytes);
+    VkResult ar = ctx->vkAllocateMemory(ctx->vk_dev, &mai, NULL, &mem);
+    ctx->bridge_ro_host_import(NULL, 0);
+    if (ar != VK_SUCCESS) {
+        ctx->vkDestroyBuffer(ctx->vk_dev, buf, NULL);
+        return VK_NULL_HANDLE;
+    }
+    if (ctx->vkBindBufferMemory(ctx->vk_dev, buf, mem, 0) != VK_SUCCESS) {
+        ctx->vkFreeMemory(ctx->vk_dev, mem, NULL);
+        ctx->vkDestroyBuffer(ctx->vk_dev, buf, NULL);
+        return VK_NULL_HANDLE;
+    }
+
+    int slot = -1;
+    uint64_t oldest = UINT64_MAX;
+    for (uint32_t i = 0; i < RN_VIDEO_SHARED_VRAM_CACHE_MAX; i++) {
+        rn_video_shared_vram_entry_t *e = &s->shared_vram_cache[i];
+        if (e->buf == VK_NULL_HANDLE) { slot = (int)i; break; }
+        if (e->buf != avoid_buf && e->last_used < oldest) {
+            oldest = e->last_used;
+            slot = (int)i;
+        }
+    }
+    if (slot < 0) {
+        ctx->vkFreeMemory(ctx->vk_dev, mem, NULL);
+        ctx->vkDestroyBuffer(ctx->vk_dev, buf, NULL);
+        return VK_NULL_HANDLE;
+    }
+    rn_video_shared_vram_entry_t *dst = &s->shared_vram_cache[slot];
+    if (dst->buf != VK_NULL_HANDLE) {
+        ctx->vkDestroyBuffer(ctx->vk_dev, dst->buf, NULL);
+        ctx->vkFreeMemory(ctx->vk_dev, dst->mem, NULL);
+        memset(dst, 0, sizeof(*dst));
+    }
+    dst->token = token;
+    dst->bo_bytes = bo_bytes;
+    dst->buf = buf;
+    dst->mem = mem;
+    dst->last_used = ++s->shared_vram_tick;
+    return buf;
+}
+
+typedef struct {
+    VkBuffer buf;
+    size_t   off;
+    size_t   pitch;
+} rn_video_plane_dst_t;
+
+static int rn_video_copy_hwframe_multi_locked(
     rn_vk_video_session_t *s, AVFrame *hw_frame, uint32_t width, uint32_t height, unsigned depth,
-    VkBuffer dst_buf, size_t y_off, size_t y_pitch, size_t uv_off, size_t uv_pitch) {
+    const rn_video_plane_dst_t *host_y, const rn_video_plane_dst_t *host_uv,
+    const rn_video_plane_dst_t *vram_y, const rn_video_plane_dst_t *vram_uv) {
     rn_vk_video_ctx_t *ctx = s->ctx;
     if (!hw_frame || !hw_frame->hw_frames_ctx || !hw_frame->hw_frames_ctx->data || !hw_frame->data[0])
         return -ENOTSUP;
     if (hw_frame->crop_left || hw_frame->crop_top) return -ENOTSUP;
+    const bool has_host = (host_y && host_uv && host_y->buf != VK_NULL_HANDLE && host_uv->buf != VK_NULL_HANDLE);
+    const bool has_vram = (vram_y && vram_uv && vram_y->buf != VK_NULL_HANDLE && vram_uv->buf != VK_NULL_HANDLE);
+    if (!has_host && !has_vram) return -EINVAL;
+
     AVHWFramesContext *hw_frames = (AVHWFramesContext *)hw_frame->hw_frames_ctx->data;
     AVHWDeviceContext *hw_dev = hw_frames->device_ctx;
     if (!hw_dev || !hw_dev->hwctx || !hw_frames->hwctx) return -ENOTSUP;
@@ -1586,7 +1777,11 @@ static int rn_video_copy_hwframe_to_vkbuf_locked(
     const size_t bytes = depth == 8 ? 1u : 2u;
     const uint32_t uv_w = (width + 1u) / 2u;
     const uint32_t uv_h = (height + 1u) / 2u;
-    if ((y_off % bytes) || (uv_off % (2u * bytes)) || (y_pitch % bytes) || (uv_pitch % (2u * bytes)))
+    if (has_host && ((host_y->off % bytes) || (host_uv->off % (2u * bytes)) ||
+                     (host_y->pitch % bytes) || (host_uv->pitch % (2u * bytes))))
+        return -ENOTSUP;
+    if (has_vram && ((vram_y->off % bytes) || (vram_uv->off % (2u * bytes)) ||
+                     (vram_y->pitch % bytes) || (vram_uv->pitch % (2u * bytes))))
         return -ENOTSUP;
 
     const uint32_t tx_qf = ctx->caps.transfer_queue_family;
@@ -1675,47 +1870,79 @@ static int rn_video_copy_hwframe_to_vkbuf_locked(
     };
     ctx->vkCmdPipelineBarrier2(s->xfer_cmd, &dep_pre);
 
-    VkBufferImageCopy y_copy = {
-        .bufferOffset = (VkDeviceSize)y_off,
-        .bufferRowLength = (uint32_t)(y_pitch / bytes),
-        .bufferImageHeight = height,
-        .imageSubresource = {
-            .aspectMask = (nb_imgs == 1u) ? VK_IMAGE_ASPECT_PLANE_0_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
-            .mipLevel = 0, .baseArrayLayer = 0, .layerCount = 1,
-        },
-        .imageOffset = {0, 0, 0},
-        .imageExtent = {width, height, 1},
-    };
-    ctx->vkCmdCopyImageToBuffer(s->xfer_cmd, vkf->img[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                dst_buf, 1, &y_copy);
+    const VkImage uv_img = (nb_imgs == 1u) ? vkf->img[0] : vkf->img[1];
+    const VkImageAspectFlags y_aspect = (nb_imgs == 1u) ? VK_IMAGE_ASPECT_PLANE_0_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    const VkImageAspectFlags uv_aspect = (nb_imgs == 1u) ? VK_IMAGE_ASPECT_PLANE_1_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
 
-    VkBufferImageCopy uv_copy = {
-        .bufferOffset = (VkDeviceSize)uv_off,
-        .bufferRowLength = (uint32_t)(uv_pitch / (2u * bytes)),
-        .bufferImageHeight = uv_h,
-        .imageSubresource = {
-            .aspectMask = (nb_imgs == 1u) ? VK_IMAGE_ASPECT_PLANE_1_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
-            .mipLevel = 0, .baseArrayLayer = 0, .layerCount = 1,
-        },
-        .imageOffset = {0, 0, 0},
-        .imageExtent = {uv_w, uv_h, 1},
-    };
-    ctx->vkCmdCopyImageToBuffer(s->xfer_cmd,
-                                (nb_imgs == 1u) ? vkf->img[0] : vkf->img[1],
-                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                dst_buf, 1, &uv_copy);
+    if (has_host) {
+        VkBufferImageCopy y_copy = {
+            .bufferOffset = (VkDeviceSize)host_y->off,
+            .bufferRowLength = (uint32_t)(host_y->pitch / bytes),
+            .bufferImageHeight = height,
+            .imageSubresource = {.aspectMask = y_aspect, .mipLevel = 0, .baseArrayLayer = 0, .layerCount = 1},
+            .imageOffset = {0, 0, 0},
+            .imageExtent = {width, height, 1},
+        };
+        ctx->vkCmdCopyImageToBuffer(s->xfer_cmd, vkf->img[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    host_y->buf, 1, &y_copy);
 
-    VkMemoryBarrier2 host_barrier = {
+        VkBufferImageCopy uv_copy = {
+            .bufferOffset = (VkDeviceSize)host_uv->off,
+            .bufferRowLength = (uint32_t)(host_uv->pitch / (2u * bytes)),
+            .bufferImageHeight = uv_h,
+            .imageSubresource = {.aspectMask = uv_aspect, .mipLevel = 0, .baseArrayLayer = 0, .layerCount = 1},
+            .imageOffset = {0, 0, 0},
+            .imageExtent = {uv_w, uv_h, 1},
+        };
+        ctx->vkCmdCopyImageToBuffer(s->xfer_cmd, uv_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    host_uv->buf, 1, &uv_copy);
+    }
+
+    if (has_vram) {
+        VkBufferImageCopy y_copy = {
+            .bufferOffset = (VkDeviceSize)vram_y->off,
+            .bufferRowLength = (uint32_t)(vram_y->pitch / bytes),
+            .bufferImageHeight = height,
+            .imageSubresource = {.aspectMask = y_aspect, .mipLevel = 0, .baseArrayLayer = 0, .layerCount = 1},
+            .imageOffset = {0, 0, 0},
+            .imageExtent = {width, height, 1},
+        };
+        ctx->vkCmdCopyImageToBuffer(s->xfer_cmd, vkf->img[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    vram_y->buf, 1, &y_copy);
+
+        VkBufferImageCopy uv_copy = {
+            .bufferOffset = (VkDeviceSize)vram_uv->off,
+            .bufferRowLength = (uint32_t)(vram_uv->pitch / (2u * bytes)),
+            .bufferImageHeight = uv_h,
+            .imageSubresource = {.aspectMask = uv_aspect, .mipLevel = 0, .baseArrayLayer = 0, .layerCount = 1},
+            .imageOffset = {0, 0, 0},
+            .imageExtent = {uv_w, uv_h, 1},
+        };
+        ctx->vkCmdCopyImageToBuffer(s->xfer_cmd, uv_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    vram_uv->buf, 1, &uv_copy);
+    }
+
+    VkPipelineStageFlags2 dst_stages = 0;
+    VkAccessFlags2 dst_access = 0;
+    if (has_host) {
+        dst_stages |= VK_PIPELINE_STAGE_2_HOST_BIT;
+        dst_access |= VK_ACCESS_2_HOST_READ_BIT;
+    }
+    if (has_vram) {
+        dst_stages |= VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        dst_access |= VK_ACCESS_2_MEMORY_READ_BIT;
+    }
+    VkMemoryBarrier2 post_barrier = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
         .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
         .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-        .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
-        .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+        .dstStageMask = dst_stages,
+        .dstAccessMask = dst_access,
     };
     VkDependencyInfo dep_post = {
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
         .memoryBarrierCount = 1,
-        .pMemoryBarriers = &host_barrier,
+        .pMemoryBarriers = &post_barrier,
     };
     ctx->vkCmdPipelineBarrier2(s->xfer_cmd, &dep_post);
 
@@ -1778,17 +2005,174 @@ static int rn_video_copy_hwframe_to_vkbuf_locked(
     return 0;
 }
 
-int rn_vk_video_transfer_picture(rn_vk_video_picture_t *picture,
-                                 const rn_vk_video_frame_out_t *out,
-                                 void *allocation, size_t allocation_bytes, void *owner,
-                                 void (*retain)(void *), void (*release)(void *)) {
+int rn_vk_video_picture_shared_vram_ready(const rn_vk_video_picture_t *picture) {
+    return picture && picture->session && picture->session->ctx &&
+           picture->session->ctx->shared_surface_ready ? 1 : 0;
+}
+
+int rn_vk_video_shared_reserve(rn_vk_video_picture_t *picture,
+                               const rn_vk_video_iosurface_info_t *surf,
+                               uint32_t width, uint32_t height, uint32_t bit_depth,
+                               rn_vk_video_shared_plan_t *plan_out) {
+    if (plan_out) memset(plan_out, 0, sizeof(*plan_out));
+    if (!picture || !picture->session || !picture->session->ctx || !picture->frame || !surf || !plan_out)
+        return -EINVAL;
+    rn_vk_video_ctx_t *ctx = picture->session->ctx;
+    if (!ctx->shared_surface_ready || !ctx->bridge_shared_surface_v2) return -ENOTSUP;
+    if (!surf->iosurface_id || !surf->base_addr || !surf->alloc_size) return 0;
+
+    uint64_t backing_bytes = 0;
+    rn_video_shared_plane_spec_t planes[2];
+    if (!rn_video_shared_build_planes(width, height, bit_depth,
+                                      surf->io_y_width, surf->io_y_height,
+                                      surf->io_uv_width, surf->io_uv_height,
+                                      (uintptr_t)surf->base_addr, surf->alloc_size,
+                                      &backing_bytes, planes)) {
+        return 0;
+    }
+
+    struct rn_uc_shared_surface_resp_v2 resps[2];
+    int ok[2] = {0, 0};
+    for (int p = 0; p < 2; p++) {
+        memset(&resps[p], 0, sizeof(resps[p]));
+        struct rn_uc_shared_surface_req_v2 req = {
+            .op = RN_SHARED_SURF_RESERVE,
+            .iosurface_id = surf->iosurface_id,
+            .plane = planes[p].plane,
+            .format = planes[p].mtl_format,
+            .width = planes[p].width,
+            .height = planes[p].height,
+            .bytes = planes[p].payload_bytes,
+            .iosurface_seed = 0,
+            .backing_addr = (uint64_t)(uintptr_t)surf->base_addr,
+            .backing_bytes = backing_bytes,
+        };
+        ok[p] = (ctx->bridge_shared_surface_v2(&req, &resps[p]) == 0 &&
+                 resps[p].status != 0 && resps[p].bo_bytes != 0 && resps[p].import_token != 0);
+    }
+
+    const rn_video_shared_mode_t mode = rn_video_shared_decide_mode(
+        ok[0], resps[0].flags, ok[1], resps[1].flags,
+        ctx->shared_surface_eager ? 1 : 0, RN_SHARED_SURF_FLAG_CONSUMER_ACTIVE);
+    if (mode == RN_VIDEO_SHARED_MODE_NONE) return 0;
+
+    plan_out->mode = (int)mode;
+    plan_out->backing_bytes = backing_bytes;
+    plan_out->width = width;
+    plan_out->height = height;
+    plan_out->bit_depth = bit_depth;
+    plan_out->iosurface_id = surf->iosurface_id;
+    plan_out->base_addr = (uintptr_t)surf->base_addr;
+    plan_out->y_format = planes[0].mtl_format;
+    plan_out->y_width = planes[0].width;
+    plan_out->y_height = planes[0].height;
+    plan_out->y_payload_bytes = planes[0].payload_bytes;
+    plan_out->y_bo_bytes = resps[0].bo_bytes;
+    plan_out->y_token = resps[0].import_token;
+    plan_out->uv_format = planes[1].mtl_format;
+    plan_out->uv_width = planes[1].width;
+    plan_out->uv_height = planes[1].height;
+    plan_out->uv_payload_bytes = planes[1].payload_bytes;
+    plan_out->uv_bo_bytes = resps[1].bo_bytes;
+    plan_out->uv_token = resps[1].import_token;
+    return 0;
+}
+
+int rn_vk_video_copy_shared_vram(rn_vk_video_picture_t *picture,
+                                 const rn_vk_video_shared_plan_t *plan) {
+    if (!picture || !picture->session || !picture->frame || !plan ||
+        plan->mode == RN_VIDEO_SHARED_MODE_NONE || !plan->y_token || !plan->uv_token)
+        return -EINVAL;
+    rn_vk_video_session_t *s = picture->session;
+    rn_vk_video_ctx_t *ctx = s->ctx;
+    if (!ctx || !ctx->shared_surface_ready || !ctx->direct_xfer_ready) return -ENOTSUP;
+    const unsigned depth = picture->format == AV_PIX_FMT_NV12 ? 8u : 10u;
+    if (plan->bit_depth != depth || !plan->width || !plan->height) return -EINVAL;
+    const size_t bytes = depth == 8u ? 1u : 2u;
+    const size_t y_row = (size_t)plan->width * bytes;
+    const size_t uv_row = (size_t)plan->uv_width * 2u * bytes;
+
+    pthread_mutex_lock(&s->xfer_lock);
+    if (rn_video_xfer_init_locked(s) != 0) {
+        pthread_mutex_unlock(&s->xfer_lock);
+        return -EIO;
+    }
+    VkBuffer y_buf = rn_video_shared_vram_acquire_locked(s, plan->y_token, plan->y_bo_bytes, VK_NULL_HANDLE);
+    VkBuffer uv_buf = y_buf != VK_NULL_HANDLE
+        ? rn_video_shared_vram_acquire_locked(s, plan->uv_token, plan->uv_bo_bytes, y_buf)
+        : VK_NULL_HANDLE;
+    if (y_buf == VK_NULL_HANDLE || uv_buf == VK_NULL_HANDLE) {
+        pthread_mutex_unlock(&s->xfer_lock);
+        return -EIO;
+    }
+    rn_video_plane_dst_t vy = {y_buf, 0, y_row};
+    rn_video_plane_dst_t vuv = {uv_buf, 0, uv_row};
+    int rc = rn_video_copy_hwframe_multi_locked(s, picture->frame, plan->width, plan->height, depth,
+                                                NULL, NULL, &vy, &vuv);
+    pthread_mutex_unlock(&s->xfer_lock);
+    return rc;
+}
+
+int rn_vk_video_shared_publish(rn_vk_video_picture_t *picture,
+                               const rn_vk_video_shared_plan_t *plan,
+                               uint32_t seed) {
+    if (!picture || !picture->session || !picture->session->ctx || !plan ||
+        plan->mode == RN_VIDEO_SHARED_MODE_NONE || !plan->iosurface_id || !plan->base_addr)
+        return 0;
+    rn_vk_video_ctx_t *ctx = picture->session->ctx;
+    if (!ctx->shared_surface_ready || !ctx->bridge_shared_surface_v2) return 0;
+
+    struct rn_uc_shared_surface_req_v2 reqs[2] = {
+        {
+            .op = RN_SHARED_SURF_PUBLISH,
+            .iosurface_id = plan->iosurface_id,
+            .plane = 0u,
+            .format = plan->y_format,
+            .width = plan->y_width,
+            .height = plan->y_height,
+            .bytes = plan->y_payload_bytes,
+            .iosurface_seed = seed,
+            .backing_addr = (uint64_t)plan->base_addr,
+            .backing_bytes = plan->backing_bytes,
+        },
+        {
+            .op = RN_SHARED_SURF_PUBLISH,
+            .iosurface_id = plan->iosurface_id,
+            .plane = 1u,
+            .format = plan->uv_format,
+            .width = plan->uv_width,
+            .height = plan->uv_height,
+            .bytes = plan->uv_payload_bytes,
+            .iosurface_seed = seed,
+            .backing_addr = (uint64_t)plan->base_addr,
+            .backing_bytes = plan->backing_bytes,
+        },
+    };
+    int ok = 1;
+    for (int p = 0; p < 2; p++) {
+        struct rn_uc_shared_surface_resp_v2 resp;
+        memset(&resp, 0, sizeof(resp));
+        if (ctx->bridge_shared_surface_v2(&reqs[p], &resp) != 0 ||
+            resp.status == 0 || resp.generation == 0) {
+            ok = 0;
+        }
+    }
+    return ok;
+}
+
+static int rn_vk_video_transfer_picture_impl(rn_vk_video_picture_t *picture,
+                                             const rn_vk_video_frame_out_t *out,
+                                             const rn_vk_video_shared_plan_t *mirror_plan,
+                                             void *allocation, size_t allocation_bytes, void *owner,
+                                             void (*retain)(void *), void (*release)(void *)) {
     if (!picture || !picture->session || !picture->frame || !out || !owner || !retain || !release) return -EINVAL;
     rn_vk_video_session_t *s = picture->session;
     rn_vk_video_ctx_t *ctx = s->ctx;
     rn_ff_api_t *ff = &ctx->ff;
     AVFrame *hw = picture->frame;
     const unsigned depth = picture->format == AV_PIX_FMT_NV12 ? 8 : 10;
-    if (out->width != (unsigned)hw->width || out->height != (unsigned)hw->height ||
+    if (!out->width || !out->height ||
+        out->width > (unsigned)hw->width || out->height > (unsigned)hw->height ||
         out->bit_depth != depth || !out->y_plane || !out->uv_plane) return -EINVAL;
     const size_t bytes = depth == 8 ? 1 : 2;
     const size_t y_row = (size_t)out->width * bytes;
@@ -1806,7 +2190,25 @@ int rn_vk_video_transfer_picture(rn_vk_video_picture_t *picture,
     if (layout < 0) return -EINVAL;
 
     pthread_mutex_lock(&s->xfer_lock);
-    // Fast path 1: Zero-copy persistent-host-import direct DMA into pooled IOSurface memory.
+    rn_video_plane_dst_t vy = {VK_NULL_HANDLE, 0, y_row};
+    rn_video_plane_dst_t vuv = {VK_NULL_HANDLE, 0, uv_row};
+    bool has_vram = false;
+    if (mirror_plan && mirror_plan->mode != RN_VIDEO_SHARED_MODE_NONE &&
+        mirror_plan->y_token && mirror_plan->uv_token &&
+        ctx->shared_surface_ready && ctx->direct_xfer_ready &&
+        rn_video_xfer_init_locked(s) == 0) {
+        VkBuffer yb = rn_video_shared_vram_acquire_locked(s, mirror_plan->y_token, mirror_plan->y_bo_bytes, VK_NULL_HANDLE);
+        VkBuffer uvb = yb != VK_NULL_HANDLE
+            ? rn_video_shared_vram_acquire_locked(s, mirror_plan->uv_token, mirror_plan->uv_bo_bytes, yb)
+            : VK_NULL_HANDLE;
+        if (yb != VK_NULL_HANDLE && uvb != VK_NULL_HANDLE) {
+            vy.buf = yb;
+            vuv.buf = uvb;
+            has_vram = true;
+        }
+    }
+    // Fast path 1: Zero-copy persistent-host-import direct DMA into pooled IOSurface memory
+    // (combined with VRAM mirror copy in one submission when mirror_plan is active).
     if (layout > 0 && ctx->direct_xfer_ready && rn_video_xfer_init_locked(s) == 0) {
         rn_video_host_entry_t *entry =
             rn_video_host_cache_acquire_locked(s, start, span, owner, retain, release);
@@ -1814,9 +2216,11 @@ int rn_vk_video_transfer_picture(rn_vk_video_picture_t *picture,
             entry->in_use = true;
             const size_t y_off = (uintptr_t)out->y_plane - start;
             const size_t uv_off = (uintptr_t)out->uv_plane - start;
-            int drc = rn_video_copy_hwframe_to_vkbuf_locked(
+            rn_video_plane_dst_t hy = {entry->buf, y_off, out->y_stride};
+            rn_video_plane_dst_t huv = {entry->buf, uv_off, out->uv_stride};
+            int drc = rn_video_copy_hwframe_multi_locked(
                 s, hw, out->width, out->height, depth,
-                entry->buf, y_off, out->y_stride, uv_off, out->uv_stride);
+                &hy, &huv, has_vram ? &vy : NULL, has_vram ? &vuv : NULL);
             entry->in_use = false;
             if (drc == 0) {
                 pthread_mutex_unlock(&s->xfer_lock);
@@ -1834,9 +2238,11 @@ int rn_vk_video_transfer_picture(rn_vk_video_picture_t *picture,
         const size_t total_bytes = (uv_off + uv_bytes + 4095u) & ~(size_t)4095u;
         if (y_pitch >= y_row && uv_pitch >= uv_row && total_bytes >= uv_off + uv_bytes &&
             rn_video_bounce_ensure_locked(s, total_bytes) == 0) {
-            int brc = rn_video_copy_hwframe_to_vkbuf_locked(
+            rn_video_plane_dst_t hy = {s->xfer_bounce_buf, 0, y_pitch};
+            rn_video_plane_dst_t huv = {s->xfer_bounce_buf, uv_off, uv_pitch};
+            int brc = rn_video_copy_hwframe_multi_locked(
                 s, hw, out->width, out->height, depth,
-                s->xfer_bounce_buf, 0, y_pitch, uv_off, uv_pitch);
+                &hy, &huv, has_vram ? &vy : NULL, has_vram ? &vuv : NULL);
             if (brc == 0) {
                 if (!s->xfer_bounce_coherent && ctx->vkInvalidateMappedMemoryRanges) {
                     VkMappedMemoryRange rng = {
@@ -1854,16 +2260,20 @@ int rn_vk_video_transfer_picture(rn_vk_video_picture_t *picture,
             }
         }
     }
+    if (has_vram) {
+        (void)rn_video_copy_hwframe_multi_locked(s, hw, out->width, out->height, depth,
+                                                 NULL, NULL, &vy, &vuv);
+    }
 
     // Fallback: FFmpeg av_hwframe_transfer_data into session's dedicated xfer_sw_frame.
     AVFrame *dst = s->xfer_sw_frame;
     int rc;
-    if (layout == 0) {
+    if (layout == 0 || out->width != (unsigned)hw->width || out->height != (unsigned)hw->height) {
         dst->format = picture->format;
         rc = ff->av_hwframe_transfer_data(dst, hw, 0);
         if (rc >= 0) {
-            if (dst->format != (int)picture->format || dst->width != (int)out->width ||
-                dst->height != (int)out->height || !dst->data[0] || !dst->data[1] ||
+            if (dst->format != (int)picture->format || dst->width < (int)out->width ||
+                dst->height < (int)out->height || !dst->data[0] || !dst->data[1] ||
                 dst->linesize[0] <= 0 || dst->linesize[1] <= 0 ||
                 (size_t)dst->linesize[0] < y_row || (size_t)dst->linesize[1] < uv_row) {
                 rc = -EIO;
@@ -1903,6 +2313,23 @@ done:
     ff->av_frame_unref(dst);
     pthread_mutex_unlock(&s->xfer_lock);
     return rc;
+}
+
+int rn_vk_video_transfer_picture(rn_vk_video_picture_t *picture,
+                                 const rn_vk_video_frame_out_t *out,
+                                 void *allocation, size_t allocation_bytes, void *owner,
+                                 void (*retain)(void *), void (*release)(void *)) {
+    return rn_vk_video_transfer_picture_impl(picture, out, NULL, allocation, allocation_bytes,
+                                             owner, retain, release);
+}
+
+int rn_vk_video_transfer_picture_mirror(rn_vk_video_picture_t *picture,
+                                        const rn_vk_video_frame_out_t *out,
+                                        const rn_vk_video_shared_plan_t *plan,
+                                        void *allocation, size_t allocation_bytes, void *owner,
+                                        void (*retain)(void *), void (*release)(void *)) {
+    return rn_vk_video_transfer_picture_impl(picture, out, plan, allocation, allocation_bytes,
+                                             owner, retain, release);
 }
 
 static int rn_drain_frames_locked(rn_vk_video_session_t *s,
@@ -2179,6 +2606,42 @@ int rn_vk_video_transfer_picture(rn_vk_video_picture_t *picture,
                                  void *allocation, size_t allocation_bytes, void *owner,
                                  void (*retain)(void *), void (*release)(void *)) {
     (void)picture; (void)out; (void)allocation; (void)allocation_bytes; (void)owner; (void)retain; (void)release;
+    return -ENOTSUP;
+}
+
+int rn_vk_video_picture_shared_vram_ready(const rn_vk_video_picture_t *picture) {
+    (void)picture;
+    return 0;
+}
+
+int rn_vk_video_shared_reserve(rn_vk_video_picture_t *picture,
+                               const rn_vk_video_iosurface_info_t *surf,
+                               uint32_t width, uint32_t height, uint32_t bit_depth,
+                               rn_vk_video_shared_plan_t *plan_out) {
+    (void)picture; (void)surf; (void)width; (void)height; (void)bit_depth;
+    if (plan_out) memset(plan_out, 0, sizeof(*plan_out));
+    return -ENOTSUP;
+}
+
+int rn_vk_video_copy_shared_vram(rn_vk_video_picture_t *picture,
+                                 const rn_vk_video_shared_plan_t *plan) {
+    (void)picture; (void)plan;
+    return -ENOTSUP;
+}
+
+int rn_vk_video_shared_publish(rn_vk_video_picture_t *picture,
+                               const rn_vk_video_shared_plan_t *plan,
+                               uint32_t seed) {
+    (void)picture; (void)plan; (void)seed;
+    return 0;
+}
+
+int rn_vk_video_transfer_picture_mirror(rn_vk_video_picture_t *picture,
+                                        const rn_vk_video_frame_out_t *out,
+                                        const rn_vk_video_shared_plan_t *plan,
+                                        void *allocation, size_t allocation_bytes, void *owner,
+                                        void (*retain)(void *), void (*release)(void *)) {
+    (void)picture; (void)out; (void)plan; (void)allocation; (void)allocation_bytes; (void)owner; (void)retain; (void)release;
     return -ENOTSUP;
 }
 

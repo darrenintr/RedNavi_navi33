@@ -7,6 +7,7 @@
 #endif
 #include "rn_vk.h"
 #include "rn_shared_direct.h"
+#include "rn_host_import_share.h"
 #include "rn_air.h"
 #include "rn_indirect_prepare_spv.h"
 #include "rn_visibility_reduce_spv.h"
@@ -310,6 +311,7 @@ struct rn_vk {
     size_t imageCacheBytes;
     size_t imageCacheStageBytes;
     size_t imageCacheHostImportBytes;
+    rn_host_import_table hostImportTable;
     size_t cacheBytesLimit;     // hardware-derived admission bounds, fixed at device open; 0 in hand-built test instances
     size_t cacheStageLimit;
     uint64_t imageCacheClock;
@@ -392,12 +394,13 @@ struct rn_vk {
         uint32_t blitW, blitH;
         VkFormat blitFmt;
     } scanout[3];
-    // Optional Vulkan Video decode sharing (reuses this single VkDevice / hardware VMID).
+    // Optional Vulkan Video decode/encode sharing (reuses this single VkDevice / hardware VMID).
     int videoEnabled;
     int videoTxFamily;
     int videoDecodeFamily;
+    int videoEncodeFamily;
     uint32_t videoCodecOps;
-    const char *videoDevExts[64];
+    const char *videoDevExts[80];
     uint32_t videoDevExtCount;
     VkPhysicalDeviceFeatures2 videoFeatures2;
     VkPhysicalDeviceVulkan11Features videoFeatures11;
@@ -405,6 +408,7 @@ struct rn_vk {
     VkPhysicalDeviceVulkan13Features videoFeatures13;
     VkPhysicalDeviceVideoMaintenance1FeaturesKHR videoMaint1;
     VkPhysicalDeviceVideoDecodeVP9FeaturesKHR videoVP9;
+    VkPhysicalDeviceVideoEncodeAV1FeaturesKHR videoEncodeAV1;
     // Extension device proc addresses for Mesh, Ray Tracing, VRS, Sample Locations.
     PFN_vkCmdDrawMeshTasksEXT CmdDrawMeshTasksEXT;
     PFN_vkCmdDrawMeshTasksIndirectEXT CmdDrawMeshTasksIndirectEXT;
@@ -687,6 +691,7 @@ struct rn_vk_buffer {
     uint8_t noCache;
     uint8_t noRootTrack;
     uint8_t inVram;
+    uint8_t hostImportShared;
     uint8_t sharedImgTried;
     uint8_t sharedImgInit;
     uint32_t memTypeIndex;
@@ -1394,23 +1399,32 @@ int rn_vk_video_client_allowed(void) {
 static int rn_vk_video_device_supported(rn_vk *vk, uint32_t apiVersion) {
     return apiVersion >= VK_API_VERSION_1_3 && vk->GetPhysicalDeviceQueueFamilyProperties2 &&
         vk->GetPhysicalDeviceFeatures2 && supports_extension(vk, VK_KHR_VIDEO_QUEUE_EXTENSION_NAME) &&
-        supports_extension(vk, VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME);
+        (supports_extension(vk, VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME) ||
+         supports_extension(vk, VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME));
 }
 
 static uint32_t rn_vk_video_extension_ops(rn_vk *vk) {
     uint32_t ops = 0;
-    if (supports_extension(vk, VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME)) ops |= VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
-    if (supports_extension(vk, VK_KHR_VIDEO_DECODE_H265_EXTENSION_NAME)) ops |= VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR;
-    if (supports_extension(vk, VK_KHR_VIDEO_DECODE_AV1_EXTENSION_NAME)) ops |= VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR;
-    if (supports_extension(vk, VK_KHR_VIDEO_DECODE_VP9_EXTENSION_NAME)) ops |= VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
+    if (supports_extension(vk, VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME)) {
+        if (supports_extension(vk, VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME)) ops |= VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
+        if (supports_extension(vk, VK_KHR_VIDEO_DECODE_H265_EXTENSION_NAME)) ops |= VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR;
+        if (supports_extension(vk, VK_KHR_VIDEO_DECODE_AV1_EXTENSION_NAME)) ops |= VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR;
+        if (supports_extension(vk, VK_KHR_VIDEO_DECODE_VP9_EXTENSION_NAME)) ops |= VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
+    }
+    if (supports_extension(vk, VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME)) {
+        if (supports_extension(vk, VK_KHR_VIDEO_ENCODE_H264_EXTENSION_NAME)) ops |= VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR;
+        if (supports_extension(vk, VK_KHR_VIDEO_ENCODE_H265_EXTENSION_NAME)) ops |= VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR;
+        if (supports_extension(vk, VK_KHR_VIDEO_ENCODE_AV1_EXTENSION_NAME)) ops |= VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
+    }
     return ops;
 }
 
-// Both probing and device creation select the same decode family. A transfer
+// Both probing and device creation select the same decode/encode families. A transfer
 // family is optional because the graphics family can service those copies.
-static uint32_t rn_vk_video_queues(rn_vk *vk, uint32_t supportedOps, int *decodeFamily, int *transferFamily) {
-    *decodeFamily = -1;
-    *transferFamily = (int)vk->family;
+static uint32_t rn_vk_video_queues_ex(rn_vk *vk, uint32_t supportedOps, int *decodeFamily, int *encodeFamily, int *transferFamily) {
+    if (decodeFamily) *decodeFamily = -1;
+    if (encodeFamily) *encodeFamily = -1;
+    if (transferFamily) *transferFamily = (int)vk->family;
     if (!supportedOps) return 0;
 
     uint32_t count = 0;
@@ -1426,20 +1440,48 @@ static uint32_t rn_vk_video_queues(rn_vk *vk, uint32_t supportedOps, int *decode
     }
     vk->GetPhysicalDeviceQueueFamilyProperties2(vk->pd, &count, props);
 
+    const uint32_t kDecodeMask =
+        VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR |
+        VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR |
+        VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR |
+        VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
+    const uint32_t kEncodeMask =
+        VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR |
+        VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR |
+        VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
+
+    int decFam = -1, encFam = -1;
+    int txFam = (int)vk->family;
     uint32_t selectedOps = 0;
     const VkQueueFlags transfer = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
     for (uint32_t i = 0; i < count; i++) {
         if (!props[i].queueFamilyProperties.queueCount) continue;
         const VkQueueFlags flags = props[i].queueFamilyProperties.queueFlags;
-        const uint32_t ops = video[i].videoCodecOperations & supportedOps;
-        if (*decodeFamily < 0 && (flags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) && ops) {
-            *decodeFamily = (int)i;
-            selectedOps = ops;
+        if (decFam < 0 && (flags & VK_QUEUE_VIDEO_DECODE_BIT_KHR)) {
+            const uint32_t decOps = video[i].videoCodecOperations & supportedOps & kDecodeMask;
+            if (decOps) {
+                decFam = (int)i;
+                selectedOps |= decOps;
+            }
         }
-        if (*transferFamily == (int)vk->family && i != vk->family && (flags & transfer) == transfer)
-            *transferFamily = (int)i;
+        if (encodeFamily && encFam < 0 && (flags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR)) {
+            const uint32_t encOps = video[i].videoCodecOperations & supportedOps & kEncodeMask;
+            if (encOps) {
+                encFam = (int)i;
+                selectedOps |= encOps;
+            }
+        }
+        if (txFam == (int)vk->family && i != vk->family && (flags & transfer) == transfer)
+            txFam = (int)i;
     }
+    if (decodeFamily) *decodeFamily = decFam;
+    if (encodeFamily) *encodeFamily = encFam;
+    if (transferFamily) *transferFamily = txFam;
     return selectedOps;
+}
+
+static inline __attribute__((unused)) uint32_t rn_vk_video_queues(rn_vk *vk, uint32_t supportedOps, int *decodeFamily, int *transferFamily) {
+    return rn_vk_video_queues_ex(vk, supportedOps, decodeFamily, NULL, transferFamily);
 }
 
 static uint32_t rn_vk_probe_video_decode_ops(rn_vk *vk, uint32_t apiVersion) {
@@ -1449,10 +1491,16 @@ static uint32_t rn_vk_probe_video_decode_ops(rn_vk *vk, uint32_t apiVersion) {
 
     VkPhysicalDeviceVideoDecodeVP9FeaturesKHR qvp9 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_DECODE_VP9_FEATURES_KHR};
+    VkPhysicalDeviceVideoEncodeAV1FeaturesKHR qav1enc = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_ENCODE_AV1_FEATURES_KHR};
     const int vp9Sup = (vidOps & VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR) != 0;
+    const int av1EncSup = (vidOps & VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR) != 0;
+    void *extChain = NULL;
+    if (vp9Sup) { qvp9.pNext = extChain; extChain = &qvp9; }
+    if (av1EncSup) { qav1enc.pNext = extChain; extChain = &qav1enc; }
     VkPhysicalDeviceVulkan13Features q13 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-        .pNext = vp9Sup ? &qvp9 : NULL};
+        .pNext = extChain};
     VkPhysicalDeviceVulkan12Features q12 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
         .pNext = &q13};
@@ -1463,8 +1511,9 @@ static uint32_t rn_vk_probe_video_decode_ops(rn_vk *vk, uint32_t apiVersion) {
     if (!q12.timelineSemaphore || !q13.synchronization2) return 0;
 
     if (!qvp9.videoDecodeVP9) vidOps &= ~VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
-    int decodeFamily, transferFamily;
-    return rn_vk_video_queues(vk, vidOps, &decodeFamily, &transferFamily);
+    if (!qav1enc.videoEncodeAV1) vidOps &= ~VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
+    int decodeFamily, encodeFamily, transferFamily;
+    return rn_vk_video_queues_ex(vk, vidOps, &decodeFamily, &encodeFamily, &transferFamily);
 }
 
 static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_vk **vkOut, char *err, size_t errlen) {
@@ -2245,9 +2294,10 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
     vk->videoEnabled = 0;
     vk->videoTxFamily = -1;
     vk->videoDecodeFamily = -1;
+    vk->videoEncodeFamily = -1;
     vk->videoCodecOps = 0;
-    // Try opening the shared device with Vulkan Video decode queues + Vulkan 1.3 video features
-    // in non-WindowServer processes (browsers, media players, test tools) so video decoding shares
+    // Try opening the shared device with Vulkan Video decode/encode queues + Vulkan 1.3 video features
+    // in non-WindowServer processes (browsers, media players, test tools) so video decode & encode share
     // this single hardware VMID with zero extra VMID cost. On any failure, fall back seamlessly to
     // the Metal-only VkDevice path below.
     {
@@ -2261,15 +2311,26 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
                 VkPhysicalDeviceVulkan11Features q11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &q12};
                 VkPhysicalDeviceFeatures2 qf2Feat = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &q11};
                 const int vp9Sup = (vidOps & VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR) != 0;
+                const int av1EncSup = (vidOps & VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR) != 0;
+                memset(&vk->videoVP9, 0, sizeof(vk->videoVP9));
                 vk->videoVP9.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_DECODE_VP9_FEATURES_KHR;
                 if (vp9Sup) {
                     vk->videoVP9.pNext = q13.pNext;
                     q13.pNext = &vk->videoVP9;
                 }
+                memset(&vk->videoEncodeAV1, 0, sizeof(vk->videoEncodeAV1));
+                vk->videoEncodeAV1.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_ENCODE_AV1_FEATURES_KHR;
+                if (av1EncSup) {
+                    vk->videoEncodeAV1.pNext = q13.pNext;
+                    q13.pNext = &vk->videoEncodeAV1;
+                }
                 vk->GetPhysicalDeviceFeatures2(vk->pd, &qf2Feat);
+                vk->videoVP9.pNext = NULL;
+                vk->videoEncodeAV1.pNext = NULL;
                 if (!vk->videoVP9.videoDecodeVP9) vidOps &= ~VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
-                int vidDecFam, vidTxFam;
-                vidOps = rn_vk_video_queues(vk, vidOps, &vidDecFam, &vidTxFam);
+                if (!vk->videoEncodeAV1.videoEncodeAV1) vidOps &= ~VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
+                int vidDecFam, vidEncFam, vidTxFam;
+                vidOps = rn_vk_video_queues_ex(vk, vidOps, &vidDecFam, &vidEncFam, &vidTxFam);
                 if (vidOps && q12.timelineSemaphore && q13.synchronization2) {
                     vk->videoFeatures11 = want11;
                     vk->videoFeatures11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
@@ -2312,9 +2373,13 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
                     vk->videoFeatures12.pNext = &vk->videoFeatures13;
                     vk->videoFeatures13.pNext = (vm1Sup && vk->videoMaint1.videoMaintenance1) ? &vk->videoMaint1 : NULL;
                     vk->videoMaint1.pNext = NULL;
-                    if (vk->videoVP9.videoDecodeVP9) {
+                    if (vidDecFam >= 0 && (vidOps & VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR) && vk->videoVP9.videoDecodeVP9) {
                         vk->videoVP9.pNext = vk->videoFeatures13.pNext;
                         vk->videoFeatures13.pNext = &vk->videoVP9;
+                    }
+                    if (vidEncFam >= 0 && (vidOps & VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR) && vk->videoEncodeAV1.videoEncodeAV1) {
+                        vk->videoEncodeAV1.pNext = vk->videoFeatures13.pNext;
+                        vk->videoFeatures13.pNext = &vk->videoEncodeAV1;
                     }
 
                     vk->videoFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -2373,21 +2438,34 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
                     unsigned vExtCnt = 0;
                     for (unsigned i = 0; i < enabledExtensionCount && vExtCnt < maxVidExts; i++)
                         vk->videoDevExts[vExtCnt++] = enabledExtensions[i];
-                    static const char *const kVidExts[] = {
-                        VK_KHR_VIDEO_QUEUE_EXTENSION_NAME,
-                        VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME,
-                        VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME,
-                        VK_KHR_VIDEO_DECODE_H265_EXTENSION_NAME,
-                        VK_KHR_VIDEO_DECODE_AV1_EXTENSION_NAME,
-                        VK_KHR_VIDEO_DECODE_VP9_EXTENSION_NAME,
-                        VK_KHR_VIDEO_MAINTENANCE_1_EXTENSION_NAME,
-                    };
-                    for (unsigned i = 0; i < sizeof(kVidExts) / sizeof(kVidExts[0]) && vExtCnt < maxVidExts; i++) {
-                        if (supports_extension(vk, kVidExts[i]))
-                            vk->videoDevExts[vExtCnt++] = kVidExts[i];
+                    if (vExtCnt < maxVidExts)
+                        vk->videoDevExts[vExtCnt++] = VK_KHR_VIDEO_QUEUE_EXTENSION_NAME;
+                    if (vm1Sup && vk->videoMaint1.videoMaintenance1 && vExtCnt < maxVidExts)
+                        vk->videoDevExts[vExtCnt++] = VK_KHR_VIDEO_MAINTENANCE_1_EXTENSION_NAME;
+                    if (vidDecFam >= 0) {
+                        if (vExtCnt < maxVidExts)
+                            vk->videoDevExts[vExtCnt++] = VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME;
+                        if ((vidOps & VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR) && vExtCnt < maxVidExts)
+                            vk->videoDevExts[vExtCnt++] = VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME;
+                        if ((vidOps & VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR) && vExtCnt < maxVidExts)
+                            vk->videoDevExts[vExtCnt++] = VK_KHR_VIDEO_DECODE_H265_EXTENSION_NAME;
+                        if ((vidOps & VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR) && vExtCnt < maxVidExts)
+                            vk->videoDevExts[vExtCnt++] = VK_KHR_VIDEO_DECODE_AV1_EXTENSION_NAME;
+                        if ((vidOps & VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR) && vExtCnt < maxVidExts)
+                            vk->videoDevExts[vExtCnt++] = VK_KHR_VIDEO_DECODE_VP9_EXTENSION_NAME;
+                    }
+                    if (vidEncFam >= 0) {
+                        if (vExtCnt < maxVidExts)
+                            vk->videoDevExts[vExtCnt++] = VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME;
+                        if ((vidOps & VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR) && vExtCnt < maxVidExts)
+                            vk->videoDevExts[vExtCnt++] = VK_KHR_VIDEO_ENCODE_H264_EXTENSION_NAME;
+                        if ((vidOps & VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR) && vExtCnt < maxVidExts)
+                            vk->videoDevExts[vExtCnt++] = VK_KHR_VIDEO_ENCODE_H265_EXTENSION_NAME;
+                        if ((vidOps & VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR) && vExtCnt < maxVidExts)
+                            vk->videoDevExts[vExtCnt++] = VK_KHR_VIDEO_ENCODE_AV1_EXTENSION_NAME;
                     }
 
-                    VkDeviceQueueCreateInfo qcis[3];
+                    VkDeviceQueueCreateInfo qcis[4];
                     unsigned nQcis = 0;
                     qcis[nQcis++] = (VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
                         .queueFamilyIndex = vk->family, .queueCount = 1, .pQueuePriorities = &prio};
@@ -2395,9 +2473,13 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
                         qcis[nQcis++] = (VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
                             .queueFamilyIndex = (uint32_t)vidTxFam, .queueCount = 1, .pQueuePriorities = &prio};
                     }
-                    if (vidDecFam != (int)vk->family && vidDecFam != vidTxFam) {
+                    if (vidDecFam >= 0 && vidDecFam != (int)vk->family && vidDecFam != vidTxFam) {
                         qcis[nQcis++] = (VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
                             .queueFamilyIndex = (uint32_t)vidDecFam, .queueCount = 1, .pQueuePriorities = &prio};
+                    }
+                    if (vidEncFam >= 0 && vidEncFam != (int)vk->family && vidEncFam != vidTxFam && vidEncFam != vidDecFam) {
+                        qcis[nQcis++] = (VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                            .queueFamilyIndex = (uint32_t)vidEncFam, .queueCount = 1, .pQueuePriorities = &prio};
                     }
 
                     VkDeviceCreateInfo vdci = {
@@ -2414,6 +2496,7 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
                         vk->videoEnabled = 1;
                         vk->videoTxFamily = vidTxFam;
                         vk->videoDecodeFamily = vidDecFam;
+                        vk->videoEncodeFamily = vidEncFam;
                         vk->videoCodecOps = vidOps;
                         vk->videoDevExtCount = vExtCnt;
                         vk->eds = core13 ? 1 : (veds.extendedDynamicState ? 1 : 0);
@@ -2951,7 +3034,7 @@ void rn_vk_vulkan_handles(const rn_vk *vk, void **instance, void **physical_devi
     if (gipa) *gipa = vk ? (void *)vk->gipa : NULL;
 }
 int rn_vk_get_video_device_info(const rn_vk *vk, rn_vk_video_device_info *out) {
-    if (!vk || !out || !vk->videoEnabled || vk->videoDecodeFamily < 0) return 0;
+    if (!vk || !out || !vk->videoEnabled || (vk->videoDecodeFamily < 0 && vk->videoEncodeFamily < 0)) return 0;
     memset(out, 0, sizeof(*out));
     out->instance = (void *)vk->inst;
     out->physical_device = (void *)vk->pd;
@@ -2959,10 +3042,14 @@ int rn_vk_get_video_device_info(const rn_vk *vk, rn_vk_video_device_info *out) {
     out->gipa = (void *)vk->gipa;
     out->tx_queue_family = vk->videoTxFamily;
     out->decode_queue_family = vk->videoDecodeFamily;
+    out->encode_queue_family = vk->videoEncodeFamily;
     out->video_codec_ops = vk->videoCodecOps;
     out->enabled_dev_extensions = vk->videoDevExts;
     out->enabled_dev_extension_count = vk->videoDevExtCount;
     out->device_features2 = &vk->videoFeatures2;
+    out->bridge_caps = (void *)vk->bridgeCaps;
+    out->bridge_shared_surface_v2 = (void *)vk->bridgeSharedSurfaceV2;
+    out->bridge_read_only_host_import = (void *)vk->bridgeReadOnlyHostImport;
     return 1;
 }
 const char *rn_vk_last_error(const rn_vk *vk) { return vk ? vk->err : ""; }
@@ -5005,7 +5092,15 @@ static void image_destroy_now(rn_vk *vk, rn_vk_image *im) {
         if (im->slab) slab_free(vk, im->slab, &im->slabRegion);
         if (im->mem) vk->FreeMemory(vk->dev, im->mem, NULL);
         if (!stage_pool_put(vk, im->stage)) buffer_destroy_now(vk, im->stage);
-        buffer_destroy_now(vk, im->hostImport);
+        rn_vk_buffer *hi = im->hostImport;
+        im->hostImport = NULL;
+        if (hi && hi->hostImportShared) {
+            pthread_mutex_lock(&vk->renderPoolLock);
+            const int destroy = rn_host_import_table_release(&vk->hostImportTable, hi, NULL);
+            pthread_mutex_unlock(&vk->renderPoolLock);
+            if (!destroy) hi = NULL;
+        }
+        buffer_destroy_now(vk, hi);
         buffer_destroy_now(vk, im->hostWriteback);
         for (unsigned i = 0; i < RN_VK_SHARED_VRAM_SLOTS; i++)
             buffer_destroy_now(vk, im->sharedVram[i]);
@@ -5052,6 +5147,49 @@ static size_t image_host_binding_bytes(const rn_vk_image *im) {
     return total;
 }
 
+static size_t image_cache_host_enter_locked(rn_vk *vk, const rn_vk_image *im) {
+    if (!im) return 0;
+    size_t delta = 0;
+    if (im->hostImport) {
+        delta += im->hostImport->hostImportShared
+            ? rn_host_import_table_cache_enter(&vk->hostImportTable, im->hostImport, im->hostImport->size)
+            : im->hostImport->size;
+    }
+    if (im->hostWriteback) delta += im->hostWriteback->size;
+    vk->imageCacheHostImportBytes += delta;
+    return delta;
+}
+
+static size_t image_cache_host_leave_locked(rn_vk *vk, const rn_vk_image *im) {
+    if (!im) return 0;
+    size_t delta = 0;
+    if (im->hostImport) {
+        delta += im->hostImport->hostImportShared
+            ? rn_host_import_table_cache_leave(&vk->hostImportTable, im->hostImport, im->hostImport->size)
+            : im->hostImport->size;
+    }
+    if (im->hostWriteback) delta += im->hostWriteback->size;
+    vk->imageCacheHostImportBytes = (vk->imageCacheHostImportBytes >= delta)
+        ? (vk->imageCacheHostImportBytes - delta) : 0;
+    return delta;
+}
+
+static rn_vk_buffer *host_import_release_locked(rn_vk *vk, rn_vk_buffer *b) {
+    if (!b) return NULL;
+    if (!b->hostImportShared) return b;
+    return rn_host_import_table_release(&vk->hostImportTable, b, NULL) ? b : NULL;
+}
+
+static rn_vk_buffer *host_import_release(rn_vk *vk, rn_vk_buffer *b) {
+    if (!b) return NULL;
+    if (!b->hostImportShared) return b;
+    pthread_mutex_lock(&vk->renderPoolLock);
+    rn_vk_buffer *destroy = host_import_release_locked(vk, b);
+    pthread_mutex_unlock(&vk->renderPoolLock);
+    return destroy;
+}
+static void image_destroy_host_buffer_async(rn_vk *vk, const rn_vk_image *root, rn_vk_buffer *b);
+
 typedef struct {
     rn_vk_buffer *hostImport;
     rn_vk_buffer *hostWriteback;
@@ -5062,9 +5200,9 @@ typedef struct {
 
 static size_t image_detach_cached_host_bindings_locked(rn_vk *vk, rn_vk_image *im, rn_detached_host_bindings *out) {
     memset(out, 0, sizeof(*out));
-    const size_t freed = image_host_binding_bytes(im);
-    if (!freed) return 0;
-    out->hostImport = im->hostImport;
+    if (!im || (!im->hostImport && !im->hostWriteback)) return 0;
+    const size_t freed = image_cache_host_leave_locked(vk, im);
+    out->hostImport = host_import_release_locked(vk, im->hostImport);
     out->hostWriteback = im->hostWriteback;
     im->hostImport = NULL;
     im->hostImportAddress = NULL;
@@ -5076,7 +5214,6 @@ static size_t image_detach_cached_host_bindings_locked(rn_vk *vk, rn_vk_image *i
     im->hostWritebackAddress = NULL;
     im->hostWritebackBytes = 0;
     im->hostWritebackRefused = 0;
-    vk->imageCacheHostImportBytes -= freed;
     if (im->surfaceOwner && !im->gpuSeedValid && !im->scanoutSource && !image_has_shared_vram(im)) {
         out->surfaceOwner = im->surfaceOwner;
         out->retainSurfaceOwner = im->retainSurfaceOwner;
@@ -5191,6 +5328,7 @@ static int image_cache_purge(rn_vk *vk) {
     vk->imageCacheBytes = 0;
     vk->imageCacheStageBytes = 0;
     vk->imageCacheHostImportBytes = 0;
+    rn_host_import_table_cache_clear(&vk->hostImportTable);
     pthread_mutex_unlock(&vk->renderPoolLock);
     for (unsigned i = 0; i < RN_VK_IMAGE_CACHE_COUNT; i++) if (idle[i]) image_destroy(vk, idle[i]);
     const int had_stages = stage_pool_purge(vk);
@@ -5252,7 +5390,7 @@ static int rn_vk_reclaim_idle(rn_vk *vk, uint64_t nowNs, uint64_t imageTtlNs,
                     vk->imageCache[slot] = NULL;
                     vk->imageCacheBytes -= image_cache_bytes(idle);
                     if (idle->stage) vk->imageCacheStageBytes -= buffer_capacity(idle->stage);
-                    vk->imageCacheHostImportBytes -= image_host_binding_bytes(idle);
+                    image_cache_host_leave_locked(vk, idle);
                     deadImgs[dn++] = idle;
                 }
             }
@@ -5282,7 +5420,7 @@ static int rn_vk_reclaim_idle(rn_vk *vk, uint64_t nowNs, uint64_t imageTtlNs,
                 vk->imageCache[i] = NULL;
                 vk->imageCacheBytes -= image_cache_bytes(idle);
                 if (idle->stage) vk->imageCacheStageBytes -= buffer_capacity(idle->stage);
-                vk->imageCacheHostImportBytes -= image_host_binding_bytes(idle);
+                image_cache_host_leave_locked(vk, idle);
                 expiredImgs[en++] = idle;
             } else if (ageNs >= hostImportTtlNs && image_host_binding_bytes(idle) > 0) {
                 image_detach_cached_host_bindings_locked(vk, idle, &expiredHosts[hn++]);
@@ -5762,7 +5900,7 @@ static rn_vk_buffer *stage_take_recycled(rn_vk *vk, size_t bytes) {
         vk->imageCache[slot] = NULL;
         vk->imageCacheBytes -= image_cache_bytes(donor);
         vk->imageCacheStageBytes -= buffer_capacity(stage);
-        vk->imageCacheHostImportBytes -= image_host_binding_bytes(donor);
+        image_cache_host_leave_locked(vk, donor);
         atomic_store_explicit(&donor->stage, NULL, memory_order_release);
         atomic_store_explicit(&donor->stageNeedsZero, 0, memory_order_release);
         donor->allocationBytes -= buffer_capacity(stage);
@@ -5800,7 +5938,7 @@ static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint3
             vk->imageCache[i] = NULL;
             vk->imageCacheBytes -= image_cache_bytes(im);
             if (im->stage) vk->imageCacheStageBytes -= buffer_capacity(im->stage);
-            vk->imageCacheHostImportBytes -= image_host_binding_bytes(im);
+            image_cache_host_leave_locked(vk, im);
             __atomic_fetch_add(&rn_vk_imgstat[0], 1, __ATOMIC_RELAXED);
             break;
         }
@@ -5834,13 +5972,13 @@ static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint3
             vk->imageCache[slot] = NULL;
             vk->imageCacheBytes -= image_cache_bytes(recycled);
             if (recycled->stage) vk->imageCacheStageBytes -= buffer_capacity(recycled->stage);
-            vk->imageCacheHostImportBytes -= image_host_binding_bytes(recycled);
+            image_cache_host_leave_locked(vk, recycled);
             atomic_fetch_add(&vk->recycledImages, 1);
         }
         pthread_mutex_unlock(&vk->renderPoolLock);
     }
     if (recycled) {
-        buffer_destroy_async(vk, recycled->hostImport);
+        image_destroy_host_buffer_async(vk, recycled, host_import_release(vk, recycled->hostImport));
         buffer_destroy_async(vk, recycled->hostWriteback);
         for (unsigned i = 0; i < RN_VK_SHARED_VRAM_SLOTS; i++) {
             buffer_destroy_async(vk, recycled->sharedVram[i]);
@@ -6342,7 +6480,7 @@ rn_vk_buffer *rn_vk_image_host_import(rn_vk *vk, rn_vk_image *img, void *address
     // Reuse an active RW writeback binding for the same host range instead of pinning a duplicate BO.
     if (root->hostWriteback && root->hostWritebackAddress == address && root->hostWritebackBytes == bytes) {
         if (root->hostImport) {
-            image_destroy_host_buffer_async(vk, root, root->hostImport);
+            image_destroy_host_buffer_async(vk, root, host_import_release(vk, root->hostImport));
             root->hostImport = NULL;
             root->hostImportAddress = NULL;
             root->hostImportBytes = 0;
@@ -6350,26 +6488,62 @@ rn_vk_buffer *rn_vk_image_host_import(rn_vk *vk, rn_vk_image *img, void *address
         return root->hostWriteback;
     }
     if (root->hostImportRefused) return NULL;
-    if (root->hostImport && (root->hostImportAddress != address || root->hostImportBytes != bytes)) {
-        image_destroy_host_buffer_async(vk, root, root->hostImport);
+    if (root->hostImport && (root->hostImportAddress != address || root->hostImportBytes < bytes)) {
+        image_destroy_host_buffer_async(vk, root, host_import_release(vk, root->hostImport));
         root->hostImport = NULL;
         root->hostImported = 0;
         root->hostDigestValid = 0;
     }
     if (!root->hostImport) {
+        if (root->surfId) {
+            pthread_mutex_lock(&vk->renderPoolLock);
+            rn_vk_buffer *shared = (rn_vk_buffer *)rn_host_import_table_acquire(
+                &vk->hostImportTable, root->surfId, (uintptr_t)address, bytes);
+            pthread_mutex_unlock(&vk->renderPoolLock);
+            if (shared) {
+                root->hostImport = shared;
+                root->hostImportAddress = address;
+                root->hostImportBytes = shared->size;
+                root->hostImportRefused = 0;
+                return root->hostImport;
+            }
+        }
         rn_import_status status = RN_IMPORT_STATUS_INELIGIBLE;
-        root->hostImport = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_READ_ONLY, &status);
-        if (!root->hostImport && status == RN_IMPORT_STATUS_TRANSIENT) {
+        rn_vk_buffer *created = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_READ_ONLY, &status);
+        if (!created && status == RN_IMPORT_STATUS_TRANSIENT) {
             const size_t targetFree = (bytes <= (SIZE_MAX / 4u) && bytes * 4u > (64u << 20))
                 ? bytes * 4u : (64u << 20);
             if (image_cache_purge_host_bindings(vk, targetFree))
-                root->hostImport = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_READ_ONLY, &status);
-            if (!root->hostImport && status == RN_IMPORT_STATUS_TRANSIENT &&
+                created = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_READ_ONLY, &status);
+            if (!created && status == RN_IMPORT_STATUS_TRANSIENT &&
                 image_cache_purge_host_bindings(vk, SIZE_MAX))
-                root->hostImport = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_READ_ONLY, &status);
+                created = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_READ_ONLY, &status);
+        }
+        if (created && root->surfId) {
+            void *existing = NULL;
+            pthread_mutex_lock(&vk->renderPoolLock);
+            const int ins = rn_host_import_table_insert(
+                &vk->hostImportTable, root->surfId, (uintptr_t)address, bytes, created, &existing);
+            if (ins == 1) {
+                created->hostImportShared = 1;
+                root->hostImport = created;
+                root->hostImportBytes = created->size;
+            } else if (ins == 0 && existing) {
+                root->hostImport = (rn_vk_buffer *)existing;
+                root->hostImportBytes = root->hostImport->size;
+            } else {
+                root->hostImport = created;
+                root->hostImportBytes = created->size;
+            }
+            pthread_mutex_unlock(&vk->renderPoolLock);
+            if (ins == 0 && existing) {
+                image_destroy_host_buffer_async(vk, root, created);
+            }
+        } else {
+            root->hostImport = created;
+            root->hostImportBytes = created ? created->size : bytes;
         }
         root->hostImportAddress = address;
-        root->hostImportBytes = bytes;
         root->hostImportRefused = !root->hostImport && status == RN_IMPORT_STATUS_INELIGIBLE;
     }
     return root->hostImport;
@@ -6405,7 +6579,7 @@ rn_vk_buffer *rn_vk_image_host_writeback(rn_vk *vk, rn_vk_image *img, void *addr
         // Release any redundant read-only binding covering the same host range now that RW writeback covers both.
         if (root->hostWriteback && root->hostImport &&
             root->hostImportAddress == address && root->hostImportBytes == bytes) {
-            image_destroy_host_buffer_async(vk, root, root->hostImport);
+            image_destroy_host_buffer_async(vk, root, host_import_release(vk, root->hostImport));
             root->hostImport = NULL;
             root->hostImportAddress = NULL;
             root->hostImportBytes = 0;
@@ -6422,7 +6596,7 @@ void rn_vk_image_invalidate_host_bindings(rn_vk *vk, rn_vk_image *img) {
     if (!vk || !img) return;
     rn_vk_image *root = img->base ? img->base : img;
     if (root->hostImport) {
-        image_destroy_host_buffer_async(vk, root, root->hostImport);
+        image_destroy_host_buffer_async(vk, root, host_import_release(vk, root->hostImport));
         root->hostImport = NULL;
     }
     root->hostImportAddress = NULL;
@@ -6594,7 +6768,7 @@ void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *im) {
         vk->imageCache[victim] = NULL;
         vk->imageCacheBytes -= image_cache_bytes(idle);
         if (idle->stage) vk->imageCacheStageBytes -= buffer_capacity(idle->stage);
-        vk->imageCacheHostImportBytes -= image_host_binding_bytes(idle);
+        image_cache_host_leave_locked(vk, idle);
         evicted[n++] = idle;
     }
     im->cacheAge = ++vk->imageCacheClock;
@@ -6603,7 +6777,7 @@ void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *im) {
     __atomic_fetch_add(&rn_vk_imgstat[2], 1, __ATOMIC_RELAXED);
     vk->imageCacheBytes += cacheBytes;
     vk->imageCacheStageBytes += stageBytes;
-    vk->imageCacheHostImportBytes += image_host_binding_bytes(im);
+    image_cache_host_enter_locked(vk, im);
     const int trimHost = vk->imageCacheHostImportBytes > image_cache_host_import_limit(vk);
     pthread_mutex_unlock(&vk->renderPoolLock);
     for (unsigned i = 0; i < n; i++) image_destroy_async(vk, evicted[i]);
@@ -10144,28 +10318,64 @@ static int batch_encode_host_copies(rn_vk_render_batch *batch, const rn_vk_host_
     vk->CmdPipelineBarrier(batch->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before, 0, NULL, count, barriers);
     if (barriers != stackBarriers) free(barriers);
+    typedef struct {
+        unsigned copyIdx;
+        size_t bounceOffset;
+    } rn_bounce_pending;
+    rn_bounce_pending stackPending[8];
+    rn_bounce_pending *pending = count <= 8 ? stackPending : calloc(count, sizeof(*pending));
+    unsigned pendingCount = 0;
+    size_t bounceCursor = 0;
+    VkBuffer bounce = VK_NULL_HANDLE;
+    int bounceChecked = 0;
     for (unsigned i = 0; i < count; i++) {
         rn_vk_image *root = copies[i].image;
         const size_t rowBytes = (size_t)root->w * root->texel;
         const size_t spanBytes = (size_t)(root->h - 1) * copies[i].pitch + rowBytes;
-        VkBuffer bounce = VK_NULL_HANDLE;
-        if (!copies[i].source->inVram && spanBytes >= RN_VK_BOUNCE_MIN_BYTES &&
-            spanBytes <= RN_VK_BOUNCE_BYTES && (bounce = bounce_buffer(vk)) != VK_NULL_HANDLE) {
-            const VkMemoryBarrier in = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
-                .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
-            vk->CmdPipelineBarrier(batch->cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &in, 0, NULL, 0, NULL);
-            const VkBufferCopy step = {.srcOffset = copies[i].offset, .dstOffset = 0, .size = spanBytes};
+        const int wantBounce = !copies[i].source->inVram && pending != NULL &&
+            spanBytes >= RN_VK_BOUNCE_MIN_BYTES && spanBytes <= RN_VK_BOUNCE_BYTES;
+        if (wantBounce && !bounceChecked) {
+            bounce = bounce_buffer(vk);
+            bounceChecked = 1;
+        }
+        rn_bounce_alloc ba = {0, 0};
+        if (wantBounce && bounce != VK_NULL_HANDLE &&
+            rn_bounce_suballoc(&bounceCursor, spanBytes, RN_VK_BOUNCE_BYTES, &ba)) {
+            int dupRoot = 0;
+            for (unsigned p = 0; p < pendingCount; p++) {
+                if (copies[pending[p].copyIdx].image == root) { dupRoot = 1; break; }
+            }
+            if (pendingCount > 0 && (ba.needs_flush_before || dupRoot)) {
+                const VkMemoryBarrier out = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                    .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
+                vk->CmdPipelineBarrier(batch->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0, 1, &out, 0, NULL, 0, NULL);
+                for (unsigned p = 0; p < pendingCount; p++) {
+                    const rn_vk_host_copy *hc = &copies[pending[p].copyIdx];
+                    rn_vk_image *dstImg = hc->image;
+                    const VkBufferImageCopy copy = {.bufferOffset = pending[p].bounceOffset,
+                        .bufferRowLength = (uint32_t)(hc->pitch / dstImg->texel),
+                        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {dstImg->w, dstImg->h, 1}};
+                    vk->CmdCopyBufferToImage(batch->cb, bounce, dstImg->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+                }
+                pendingCount = 0;
+                if (dupRoot && !ba.needs_flush_before) {
+                    bounceCursor = spanBytes;
+                    ba.offset = 0;
+                }
+            }
+            if (pendingCount == 0) {
+                const VkMemoryBarrier in = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                    .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+                    .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
+                vk->CmdPipelineBarrier(batch->cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &in, 0, NULL, 0, NULL);
+            }
+            const VkBufferCopy step = {.srcOffset = copies[i].offset, .dstOffset = ba.offset, .size = spanBytes};
             vk->CmdCopyBuffer(batch->cb, copies[i].source->buf, bounce, 1, &step);
-            const VkMemoryBarrier out = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
-            vk->CmdPipelineBarrier(batch->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                0, 1, &out, 0, NULL, 0, NULL);
-            const VkBufferImageCopy copy = {.bufferOffset = 0,
-                .bufferRowLength = (uint32_t)(copies[i].pitch / root->texel),
-                .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {root->w, root->h, 1}};
-            vk->CmdCopyBufferToImage(batch->cb, bounce, root->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+            pending[pendingCount].copyIdx = i;
+            pending[pendingCount].bounceOffset = ba.offset;
+            pendingCount++;
         } else {
             const VkBufferImageCopy copy = {.bufferOffset = copies[i].offset,
                 .bufferRowLength = (uint32_t)(copies[i].pitch / root->texel),
@@ -10178,6 +10388,21 @@ static int batch_encode_host_copies(rn_vk_render_batch *batch, const rn_vk_host_
         root->dirtyFirst = 0;
         root->dirtyEnd = 0;
     }
+    if (pendingCount > 0) {
+        const VkMemoryBarrier out = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
+        vk->CmdPipelineBarrier(batch->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 1, &out, 0, NULL, 0, NULL);
+        for (unsigned p = 0; p < pendingCount; p++) {
+            const rn_vk_host_copy *hc = &copies[pending[p].copyIdx];
+            rn_vk_image *dstImg = hc->image;
+            const VkBufferImageCopy copy = {.bufferOffset = pending[p].bounceOffset,
+                .bufferRowLength = (uint32_t)(hc->pitch / dstImg->texel),
+                .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {dstImg->w, dstImg->h, 1}};
+            vk->CmdCopyBufferToImage(batch->cb, bounce, dstImg->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        }
+    }
+    if (pending && pending != stackPending) free(pending);
     const VkMemoryBarrier after = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
         .dstAccessMask = vk->isNavi33 ? kRnVkGpuDstAccessMask : (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT)};

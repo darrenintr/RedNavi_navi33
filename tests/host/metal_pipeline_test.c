@@ -30,33 +30,48 @@ static void mock_video_queue_families(VkPhysicalDevice physical, uint32_t *count
                                       VkQueueFamilyProperties2 *props) {
     (void)physical;
     if (!props) {
-        *count = 3;
+        *count = 5;
         return;
     }
-    assert(*count == 3);
+    assert(*count == 5);
     props[0].queueFamilyProperties = (VkQueueFamilyProperties){
         .queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, .queueCount = 1};
     props[1].queueFamilyProperties = (VkQueueFamilyProperties){
         .queueFlags = VK_QUEUE_VIDEO_DECODE_BIT_KHR, .queueCount = 1};
     props[2].queueFamilyProperties = (VkQueueFamilyProperties){
         .queueFlags = VK_QUEUE_VIDEO_DECODE_BIT_KHR | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, .queueCount = 1};
+    props[3].queueFamilyProperties = (VkQueueFamilyProperties){
+        .queueFlags = VK_QUEUE_VIDEO_ENCODE_BIT_KHR, .queueCount = 1};
+    props[4].queueFamilyProperties = (VkQueueFamilyProperties){
+        .queueFlags = VK_QUEUE_VIDEO_ENCODE_BIT_KHR, .queueCount = 1};
     ((VkQueueFamilyVideoPropertiesKHR *)props[1].pNext)->videoCodecOperations =
         VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
     ((VkQueueFamilyVideoPropertiesKHR *)props[2].pNext)->videoCodecOperations =
         VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
+    ((VkQueueFamilyVideoPropertiesKHR *)props[3].pNext)->videoCodecOperations =
+        VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
+    ((VkQueueFamilyVideoPropertiesKHR *)props[4].pNext)->videoCodecOperations =
+        VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR;
 }
 
 static void test_video_queue_selection(void) {
     rn_vk vk = {.GetPhysicalDeviceQueueFamilyProperties2 = mock_video_queue_families, .family = 0};
-    int decode, transfer;
+    int decode, encode, transfer;
     const uint32_t h264 = VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
     const uint32_t vp9 = VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
+    const uint32_t encAv1 = VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
+    const uint32_t encH264 = VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR;
     assert(rn_vk_video_queues(&vk, h264 | vp9, &decode, &transfer) == vp9);
     assert(decode == 1 && transfer == 2);
     assert(rn_vk_video_queues(&vk, h264, &decode, &transfer) == h264);
     assert(decode == 2 && transfer == 2);
     assert(!rn_vk_video_queues(&vk, 0, &decode, &transfer));
     assert(decode == -1 && transfer == 0);
+    // Decode + encode negotiated together; disabled AV1 encode cannot mask a later encode family.
+    assert(rn_vk_video_queues_ex(&vk, h264 | encAv1 | encH264, &decode, &encode, &transfer) == (h264 | encAv1));
+    assert(decode == 2 && encode == 3 && transfer == 2);
+    assert(rn_vk_video_queues_ex(&vk, h264 | encH264, &decode, &encode, &transfer) == (h264 | encH264));
+    assert(decode == 2 && encode == 4 && transfer == 2);
 }
 
 static unsigned fence_id(VkFence fence) {

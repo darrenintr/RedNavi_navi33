@@ -7,8 +7,24 @@
 #import "RedNaviVideoDecoder.h"
 #import "rn_cv_video.h"
 #import <IOSurface/IOSurface.h>
+#import <os/log.h>
 #include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <string.h>
+
+static os_log_t rnVideoLog(void) {
+    static os_log_t logObj;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        logObj = os_log_create("org.rednavi.video", "mediaextension");
+    });
+    return logObj;
+}
+
+static int64_t rnCMTimeToUs(CMTime t) {
+    return CMTIME_IS_NUMERIC(t) ? CMTimeConvertScale(t, 1000000, kCMTimeRoundingMethod_Default).value : INT64_MIN;
+}
 
 static NSError *rnVideoMakeError(NSInteger code, NSString *reason) {
 #if RN_HAVE_MEDIA_EXTENSION_SDK
@@ -220,8 +236,19 @@ static void rnApplyColorAttachments(CVPixelBufferRef pb, NSDictionary<NSString *
     }
 }
 
+@interface RedNaviVideoDecoderCore ()
+@property (nonatomic, readonly) rn_vk_video_session_t * _Nullable vkSession;
+- (nullable instancetype)initWithCodecType:(CMVideoCodecType)codecType
+                         formatDescription:(CMVideoFormatDescriptionRef)formatDescription
+                           borrowedContext:(rn_vk_video_ctx_t *)borrowedCtx
+                                      caps:(const rn_vk_video_caps_t *)borrowedCaps
+                               decodeOrder:(BOOL)decodeOrder
+                                     error:(NSError * _Nullable * _Nullable)error;
+@end
+
 @implementation RedNaviVideoDecoderCore {
     rn_vk_video_ctx_t *_vkCtx;
+    BOOL _ownsVkCtx;
     rn_vk_video_session_t *_vkSession;
     rn_vk_video_codec_t _rnCodec;
     uint32_t _bitDepth;
@@ -234,6 +261,10 @@ static void rnApplyColorAttachments(CVPixelBufferRef pb, NSDictionary<NSString *
 @synthesize bitDepth = _bitDepth;
 @synthesize fullRange = _fullRange;
 @synthesize colorAttachments = _colorAttachments;
+
+- (rn_vk_video_session_t * _Nullable)vkSession {
+    return _vkSession;
+}
 
 + (BOOL)supportsCodecType:(CMVideoCodecType)codecType {
     return rnMapCodecType(codecType, NULL);
@@ -250,6 +281,9 @@ static void rnApplyColorAttachments(CVPixelBufferRef pb, NSDictionary<NSString *
                                formatDescription:(CMVideoFormatDescriptionRef)formatDescription
                                            vkDir:(nullable NSString *)vkDir
                                     sharedDevice:(const rn_vk_video_shared_device_t * _Nullable)sharedDevice
+                                 borrowedContext:(rn_vk_video_ctx_t * _Nullable)borrowedCtx
+                                    borrowedCaps:(const rn_vk_video_caps_t * _Nullable)borrowedCaps
+                                     decodeOrder:(BOOL)decodeOrder
                                            error:(NSError * _Nullable * _Nullable)error {
     self = [super init];
     if (!self) return nil;
@@ -274,6 +308,15 @@ static void rnApplyColorAttachments(CVPixelBufferRef pb, NSDictionary<NSString *
     _colorAttachments = [rnExtractColorAttachments(formatDescription, &_fullRange) copy];
     _bitDepth = rnDetectBitDepth(formatDescription, _rnCodec, _extradata);
 
+    if (_rnCodec == RN_VDEC_VP9 && _extradata.length >= 12u) {
+        const uint8_t *vp = (const uint8_t *)_extradata.bytes;
+        if (vp[0] == 1u) {
+            uint8_t d = (uint8_t)(vp[6] >> 4);
+            if (d == 8u || d == 10u) _bitDepth = d;
+            if ((vp[6] & 1u) != 0u) _fullRange = YES;
+        }
+    }
+
     if (_extradata.length > 0 && (_rnCodec == RN_VDEC_H264 || _rnCodec == RN_VDEC_HEVC)) {
         rn_vk_video_extradata_info_t info;
         if (rn_vk_video_parse_extradata(_rnCodec, _extradata.bytes, _extradata.length, NULL, 0, &info) == 0 &&
@@ -284,15 +327,31 @@ static void rnApplyColorAttachments(CVPixelBufferRef pb, NSDictionary<NSString *
 
     rn_vk_video_caps_t caps;
     memset(&caps, 0, sizeof(caps));
-    _vkCtx = sharedDevice
-           ? rn_vk_video_open_shared(sharedDevice, vkDir.UTF8String, &caps)
-           : rn_vk_video_open(vkDir.UTF8String, &caps);
+    if (borrowedCtx && borrowedCaps) {
+        _vkCtx = borrowedCtx;
+        _ownsVkCtx = NO;
+        caps = *borrowedCaps;
+    } else {
+        _vkCtx = sharedDevice
+               ? rn_vk_video_open_shared(sharedDevice, vkDir.UTF8String, &caps)
+               : rn_vk_video_open(vkDir.UTF8String, &caps);
+        _ownsVkCtx = YES;
+    }
     _statusReason = [NSString stringWithUTF8String:caps.status_reason];
     _hardwareQueueReady = NO;
 
     if (_vkCtx && caps.has_video_queue && (caps.codecs_mask & (1u << _rnCodec))) {
-        if (_bitDepth > 8u && !caps.p010_supported[_rnCodec]) {
-            _statusReason = @"10-bit P010 output not supported by hardware codec profile";
+        if ((caps.max_width[_rnCodec] > 0 && (uint32_t)_dimensions.width > caps.max_width[_rnCodec]) ||
+            (caps.max_height[_rnCodec] > 0 && (uint32_t)_dimensions.height > caps.max_height[_rnCodec])) {
+            _statusReason = @"Video dimensions exceed VCN 4.0 hardware limits";
+            return self;
+        }
+        BOOL supportsDepth = (_bitDepth == 8u) ? caps.nv12_supported[_rnCodec]
+                                               : (_bitDepth == 10u && caps.p010_supported[_rnCodec]);
+        if (!supportsDepth) {
+            _statusReason = (_bitDepth > 8u)
+                          ? @"10-bit P010 output not supported by hardware codec profile"
+                          : @"8-bit NV12 output not supported by hardware codec profile";
             return self;
         }
         rn_vk_video_config_t cfg;
@@ -301,10 +360,14 @@ static void rnApplyColorAttachments(CVPixelBufferRef pb, NSDictionary<NSString *
         cfg.width = (uint32_t)_dimensions.width;
         cfg.height = (uint32_t)_dimensions.height;
         cfg.bit_depth = _bitDepth;
-        cfg.max_dpb_slots = 16u;
+        cfg.max_dpb_slots = caps.max_dpb_slots[_rnCodec] ? caps.max_dpb_slots[_rnCodec] : 16u;
         cfg.nal_length_size = _nalLengthSize;
-        cfg.extradata = _extradata.bytes;
-        cfg.extradata_size = _extradata.length;
+        cfg.decode_order = decodeOrder ? true : false;
+        // VP9 carries its uncompressed header in each packet; vpcC is container metadata only.
+        if (_rnCodec != RN_VDEC_VP9) {
+            cfg.extradata = _extradata.bytes;
+            cfg.extradata_size = _extradata.length;
+        }
         int rc = rn_vk_video_session_create(_vkCtx, &cfg, &_vkSession);
         if (rc == 0 && _vkSession) {
             _hardwareQueueReady = YES;
@@ -320,14 +383,27 @@ static void rnApplyColorAttachments(CVPixelBufferRef pb, NSDictionary<NSString *
                          formatDescription:(CMVideoFormatDescriptionRef)formatDescription
                                      vkDir:(nullable NSString *)vkDir
                                      error:(NSError * _Nullable * _Nullable)error {
-    return [self initCommonWithCodecType:codecType formatDescription:formatDescription vkDir:vkDir sharedDevice:NULL error:error];
+    return [self initCommonWithCodecType:codecType formatDescription:formatDescription vkDir:vkDir
+                            sharedDevice:NULL borrowedContext:NULL borrowedCaps:NULL decodeOrder:NO error:error];
 }
 
 - (nullable instancetype)initWithCodecType:(CMVideoCodecType)codecType
                          formatDescription:(CMVideoFormatDescriptionRef)formatDescription
                               sharedDevice:(const rn_vk_video_shared_device_t *)sharedDevice
                                      error:(NSError * _Nullable * _Nullable)error {
-    return [self initCommonWithCodecType:codecType formatDescription:formatDescription vkDir:nil sharedDevice:sharedDevice error:error];
+    return [self initCommonWithCodecType:codecType formatDescription:formatDescription vkDir:nil
+                            sharedDevice:sharedDevice borrowedContext:NULL borrowedCaps:NULL decodeOrder:NO error:error];
+}
+
+- (nullable instancetype)initWithCodecType:(CMVideoCodecType)codecType
+                         formatDescription:(CMVideoFormatDescriptionRef)formatDescription
+                           borrowedContext:(rn_vk_video_ctx_t *)borrowedCtx
+                                      caps:(const rn_vk_video_caps_t *)borrowedCaps
+                               decodeOrder:(BOOL)decodeOrder
+                                     error:(NSError * _Nullable * _Nullable)error {
+    return [self initCommonWithCodecType:codecType formatDescription:formatDescription vkDir:nil
+                            sharedDevice:NULL borrowedContext:borrowedCtx borrowedCaps:borrowedCaps
+                             decodeOrder:decodeOrder error:error];
 }
 
 - (void)dealloc {
@@ -335,10 +411,10 @@ static void rnApplyColorAttachments(CVPixelBufferRef pb, NSDictionary<NSString *
         rn_vk_video_session_destroy(_vkSession);
         _vkSession = NULL;
     }
-    if (_vkCtx) {
+    if (_vkCtx && _ownsVkCtx) {
         rn_vk_video_close(_vkCtx);
-        _vkCtx = NULL;
     }
+    _vkCtx = NULL;
 }
 
 - (OSType)targetPixelFormat {
@@ -383,6 +459,23 @@ static void rnApplyColorAttachments(CVPixelBufferRef pb, NSDictionary<NSString *
     return pb;
 }
 
+typedef struct {
+    CVPixelBufferRef targetPb;
+    int gotFrame;
+    int xferRc;
+} RNSyncDecodeCtx;
+
+static int rnSyncEmitPicture(void *userCtx, void *frameOpaque,
+                             rn_vk_video_picture_t *picture,
+                             uint32_t width, uint32_t height, uint32_t depth) {
+    (void)frameOpaque;
+    RNSyncDecodeCtx *ctx = (RNSyncDecodeCtx *)userCtx;
+    if (!ctx || !ctx->targetPb) return -EINVAL;
+    ctx->gotFrame = 1;
+    ctx->xferRc = rn_cv_transfer_picture(picture, ctx->targetPb, width, height, depth);
+    return ctx->xferRc;
+}
+
 - (BOOL)decodeSampleBuffer:(CMSampleBufferRef)sampleBuffer
            intoPixelBuffer:(CVPixelBufferRef)pixelBuffer
                      error:(NSError * _Nullable * _Nullable)error {
@@ -423,31 +516,20 @@ static void rnApplyColorAttachments(CVPixelBufferRef pb, NSDictionary<NSString *
         if (notSync && CFBooleanGetValue(notSync)) isSync = NO;
     }
 
-    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
-    uint64_t ptsNs = CMTIME_IS_NUMERIC(pts) ? (uint64_t)(CMTimeGetSeconds(pts) * 1e9) : 0ull;
+    const int64_t ptsUs = rnCMTimeToUs(CMSampleBufferGetPresentationTimeStamp(sampleBuffer));
+    const int64_t dtsUs = rnCMTimeToUs(CMSampleBufferGetDecodeTimeStamp(sampleBuffer));
 
-    if (CVPixelBufferLockBaseAddress(pixelBuffer, 0) != kCVReturnSuccess) {
-        if (error) *error = rnVideoMakeError(-19324 /* MEErrorInternalFailure */, @"CVPixelBufferLockBaseAddress failed");
-        return NO;
-    }
+    RNSyncDecodeCtx syncCtx = { .targetPb = pixelBuffer, .gotFrame = 0, .xferRc = 0 };
+    rn_vk_video_set_picture_output(_vkSession, rnSyncEmitPicture, &syncCtx);
+    int rc = rn_vk_video_decode_submit_timed(_vkSession, packet.bytes, packet.length,
+                                             isSync, ptsUs, dtsUs, NULL, NULL, NULL, NULL);
+    rn_vk_video_set_picture_output(_vkSession, NULL, NULL);
 
-    rn_vk_video_frame_out_t frameOut;
-    memset(&frameOut, 0, sizeof(frameOut));
-    frameOut.width = (uint32_t)CVPixelBufferGetWidth(pixelBuffer);
-    frameOut.height = (uint32_t)CVPixelBufferGetHeight(pixelBuffer);
-    frameOut.bit_depth = _bitDepth;
-    frameOut.y_plane = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0);
-    frameOut.y_stride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0);
-    frameOut.uv_plane = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1);
-    frameOut.uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1);
-
-    int rc = rn_vk_video_decode_frame(_vkSession, packet.bytes, packet.length, isSync, ptsNs, &frameOut);
-    CVPixelBufferUnlockBaseAddress(pixelBuffer, 0);
-
-    if (rc != 0) {
+    if (rc != 0 || !syncCtx.gotFrame || syncCtx.xferRc != 0) {
+        int errCode = rc != 0 ? rc : (syncCtx.xferRc != 0 ? syncCtx.xferRc : -EAGAIN);
         if (error) {
             *error = rnVideoMakeError(-19324 /* MEErrorInternalFailure */,
-                                      [NSString stringWithFormat:@"rn_vk_video_decode_frame failed (%d)", rc]);
+                                      [NSString stringWithFormat:@"rn_vk_video_decode_submit failed (%d)", errCode]);
         }
         return NO;
     }
@@ -466,10 +548,190 @@ static void rnApplyColorAttachments(CVPixelBufferRef pb, NSDictionary<NSString *
 
 #if RN_HAVE_MEDIA_EXTENSION_SDK
 
-@interface RedNaviMEVideoDecoder ()
+static pthread_mutex_t g_me_vk_lock = PTHREAD_MUTEX_INITIALIZER;
+static rn_vk_video_ctx_t *g_me_vk_ctx = NULL;
+static rn_vk_video_caps_t g_me_vk_caps;
+
+static rn_vk_video_ctx_t *rnMEEnsureSharedContext(rn_vk_video_caps_t *capsOut) {
+    pthread_mutex_lock(&g_me_vk_lock);
+    if (!g_me_vk_ctx) {
+        memset(&g_me_vk_caps, 0, sizeof(g_me_vk_caps));
+        g_me_vk_ctx = rn_vk_video_open(NULL, &g_me_vk_caps);
+        os_log(rnVideoLog(),
+               "MediaExtension VCN open: ctx=%{public}s dev=%{public}s icd=%{public}s codecs=0x%x reason=%{public}s",
+               g_me_vk_ctx ? "ok" : "null",
+               g_me_vk_caps.device_name,
+               g_me_vk_caps.icd_path,
+               g_me_vk_caps.codecs_mask,
+               g_me_vk_caps.status_reason);
+    }
+    if (capsOut) *capsOut = g_me_vk_caps;
+    rn_vk_video_ctx_t *ctx = g_me_vk_ctx;
+    pthread_mutex_unlock(&g_me_vk_lock);
+    return ctx;
+}
+
+typedef void (^RNMECompletionBlock)(CVImageBufferRef _Nullable, MEDecodeFrameStatus, NSError * _Nullable);
+
+static void rnMEDecoderDecrementPending(RedNaviMEVideoDecoder *decoder);
+
+@interface RNMEFrameReq : NSObject {
+@public
+    atomic_flag _completed;
+    BOOL _doNotOutput;
+    RNMECompletionBlock _completion;
+    __weak RedNaviMEVideoDecoder *_decoder;
+}
+- (instancetype)initWithDecoder:(RedNaviMEVideoDecoder *)decoder
+                    doNotOutput:(BOOL)doNotOutput
+                     completion:(RNMECompletionBlock)completion;
+- (void)completeWithImage:(CVImageBufferRef _Nullable)img
+                   status:(MEDecodeFrameStatus)status
+                    error:(NSError * _Nullable)err;
+@end
+
+@implementation RNMEFrameReq
+
+- (instancetype)initWithDecoder:(RedNaviMEVideoDecoder *)decoder
+                    doNotOutput:(BOOL)doNotOutput
+                     completion:(RNMECompletionBlock)completion {
+    self = [super init];
+    if (self) {
+        atomic_flag_clear(&_completed);
+        _doNotOutput = doNotOutput;
+        _completion = [completion copy];
+        _decoder = decoder;
+    }
+    return self;
+}
+
+- (void)completeWithImage:(CVImageBufferRef _Nullable)img
+                   status:(MEDecodeFrameStatus)status
+                    error:(NSError * _Nullable)err {
+    if (atomic_flag_test_and_set(&_completed)) return;
+    RNMECompletionBlock cb = _completion;
+    _completion = nil;
+    RedNaviMEVideoDecoder *dec = _decoder;
+    _decoder = nil;
+    if (dec) rnMEDecoderDecrementPending(dec);
+    if (cb) cb(img, status, err);
+}
+
+- (void)dealloc {
+    [self completeWithImage:NULL status:MEDecodeFrameFrameDropped error:nil];
+}
+
+@end
+
+static void rnMEFrameRelease(void *opaque) {
+    if (opaque) CFRelease(opaque);
+}
+
+@interface RedNaviMEVideoDecoder () {
+@public
+    RedNaviVideoDecoderCore *_core;
+    MEVideoDecoderPixelBufferManager *_pbManager;
+    dispatch_queue_t _decodeQueue;
+    dispatch_queue_t _xferQueue;
+    dispatch_group_t _xferGroup;
+    dispatch_semaphore_t _xferInFlight;
+    atomic_int _pendingFrames;
+    atomic_int _invalidated;
+}
 - (instancetype)initWithCore:(RedNaviVideoDecoderCore *)core
           pixelBufferManager:(MEVideoDecoderPixelBufferManager *)pixelBufferManager;
 @end
+
+static const int kRNMEMaxPendingFrames = 4;
+
+static void rnMEDecoderDecrementPending(RedNaviMEVideoDecoder *decoder) {
+    if (!decoder) return;
+    int prev = atomic_fetch_sub(&decoder->_pendingFrames, 1);
+    if (prev == kRNMEMaxPendingFrames) {
+        [[NSNotificationCenter defaultCenter]
+            postNotificationName:MEVideoDecoderReadyForMoreMediaDataDidChangeNotification
+                          object:decoder];
+    }
+}
+
+static int rnMEEmitPicture(void *userCtx, void *frameOpaque,
+                           rn_vk_video_picture_t *picture,
+                           uint32_t width, uint32_t height, uint32_t depth) {
+    RedNaviMEVideoDecoder *dec = (__bridge RedNaviMEVideoDecoder *)userCtx;
+    RNMEFrameReq *req = (__bridge RNMEFrameReq *)frameOpaque;
+    if (!dec || !req) return 0;
+
+    if (atomic_load(&dec->_invalidated) || req->_doNotOutput) {
+        [req completeWithImage:NULL status:MEDecodeFrameFrameDropped error:nil];
+        return 0;
+    }
+
+    rn_vk_video_picture_t *detached = rn_vk_video_picture_detach(picture);
+    if (detached) {
+        dispatch_semaphore_wait(dec->_xferInFlight, DISPATCH_TIME_FOREVER);
+        dispatch_group_async(dec->_xferGroup, dec->_xferQueue, ^{
+            @autoreleasepool {
+                if (atomic_load(&dec->_invalidated)) {
+                    rn_vk_video_picture_release(detached);
+                    dispatch_semaphore_signal(dec->_xferInFlight);
+                    [req completeWithImage:NULL status:MEDecodeFrameFrameDropped error:nil];
+                    return;
+                }
+                NSError *pbErr = nil;
+                CVPixelBufferRef outPb = dec->_pbManager
+                                       ? [dec->_pbManager createPixelBufferAndReturnError:&pbErr]
+                                       : [dec->_core createIOSurfaceNV12PixelBufferWithError:&pbErr];
+                if (!outPb) {
+                    rn_vk_video_picture_release(detached);
+                    dispatch_semaphore_signal(dec->_xferInFlight);
+                    [req completeWithImage:NULL
+                                    status:MEDecodeFrameNoStatus
+                                     error:(pbErr ?: rnVideoMakeError(MEErrorAllocationFailure, @"PixelBuffer allocation failed"))];
+                    return;
+                }
+                int trc = rn_cv_transfer_picture(detached, outPb, width, height, depth);
+                rn_vk_video_picture_release(detached);
+                dispatch_semaphore_signal(dec->_xferInFlight);
+                if (trc != 0) {
+                    CVPixelBufferRelease(outPb);
+                    [req completeWithImage:NULL
+                                    status:MEDecodeFrameNoStatus
+                                     error:rnVideoMakeError(MEErrorInternalFailure,
+                                                            [NSString stringWithFormat:@"rn_cv_transfer_picture failed (%d)", trc])];
+                    return;
+                }
+                rnApplyColorAttachments(outPb, dec->_core.colorAttachments);
+                [req completeWithImage:outPb status:MEDecodeFrameNoStatus error:nil];
+                CVPixelBufferRelease(outPb);
+            }
+        });
+        return 0;
+    }
+
+    NSError *pbErr = nil;
+    CVPixelBufferRef outPb = dec->_pbManager
+                           ? [dec->_pbManager createPixelBufferAndReturnError:&pbErr]
+                           : [dec->_core createIOSurfaceNV12PixelBufferWithError:&pbErr];
+    if (!outPb) {
+        [req completeWithImage:NULL
+                        status:MEDecodeFrameNoStatus
+                         error:(pbErr ?: rnVideoMakeError(MEErrorAllocationFailure, @"PixelBuffer allocation failed"))];
+        return -ENOMEM;
+    }
+    int trc = rn_cv_transfer_picture(picture, outPb, width, height, depth);
+    if (trc != 0) {
+        CVPixelBufferRelease(outPb);
+        [req completeWithImage:NULL
+                        status:MEDecodeFrameNoStatus
+                         error:rnVideoMakeError(MEErrorInternalFailure,
+                                                [NSString stringWithFormat:@"rn_cv_transfer_picture failed (%d)", trc])];
+        return trc;
+    }
+    rnApplyColorAttachments(outPb, dec->_core.colorAttachments);
+    [req completeWithImage:outPb status:MEDecodeFrameNoStatus error:nil];
+    CVPixelBufferRelease(outPb);
+    return 0;
+}
 
 @implementation RedNaviMEVideoDecoderExtension
 
@@ -483,21 +745,37 @@ static void rnApplyColorAttachments(CVPixelBufferRef pb, NSDictionary<NSString *
                        extensionDecoderPixelBufferManager:(MEVideoDecoderPixelBufferManager *)extensionDecoderPixelBufferManager
                                                     error:(NSError *__autoreleasing  _Nullable * _Nullable)error {
     (void)videoDecoderSpecifications;
+    rn_vk_video_caps_t sharedCaps;
+    rn_vk_video_ctx_t *sharedCtx = rnMEEnsureSharedContext(&sharedCaps);
+    if (!sharedCtx || !sharedCaps.has_video_queue) {
+        NSString *reason = sharedCaps.status_reason[0]
+                         ? [NSString stringWithUTF8String:sharedCaps.status_reason]
+                         : @"VCN 4.0 hardware video queue unavailable";
+        if (error) *error = rnVideoMakeError(MEErrorUnsupportedFeature, reason);
+        return nil;
+    }
+
     NSError *initErr = nil;
     RedNaviVideoDecoderCore *core = [[RedNaviVideoDecoderCore alloc] initWithCodecType:codecType
                                                                      formatDescription:videoFormatDescription
-                                                                                 vkDir:nil
+                                                                       borrowedContext:sharedCtx
+                                                                                  caps:&sharedCaps
+                                                                           decodeOrder:YES
                                                                                  error:&initErr];
     if (!core) {
         if (error) *error = initErr;
         return nil;
     }
     if (!core.hardwareQueueReady) {
-        // Return MEErrorUnsupportedFeature when VCN 4.0 hardware queue is not booted so
-        // VideoToolbox transparently falls back to Apple's software decoder instead of failing playback!
+        os_log(rnVideoLog(), "MediaExtension rejecting codec=0x%08x %dx%d: %{public}s",
+               (unsigned)codecType, core.dimensions.width, core.dimensions.height,
+               core.statusReason.UTF8String);
+        // Return MEErrorUnsupportedFeature so VideoToolbox transparently falls back.
         if (error) *error = rnVideoMakeError(MEErrorUnsupportedFeature, core.statusReason);
         return nil;
     }
+    os_log(rnVideoLog(), "MediaExtension created VCN4 session codec=0x%08x %dx%d %u-bit",
+           (unsigned)codecType, core.dimensions.width, core.dimensions.height, core.bitDepth);
     if (extensionDecoderPixelBufferManager) {
         extensionDecoderPixelBufferManager.pixelBufferAttributes = [core recommendedPixelBufferAttributes];
     }
@@ -507,10 +785,7 @@ static void rnApplyColorAttachments(CVPixelBufferRef pb, NSDictionary<NSString *
 
 @end
 
-@implementation RedNaviMEVideoDecoder {
-    RedNaviVideoDecoderCore *_core;
-    MEVideoDecoderPixelBufferManager *_pbManager;
-}
+@implementation RedNaviMEVideoDecoder
 
 @synthesize recommendedThreadCount = _recommendedThreadCount;
 @synthesize reducedResolution = _reducedResolution;
@@ -522,12 +797,38 @@ static void rnApplyColorAttachments(CVPixelBufferRef pb, NSDictionary<NSString *
         _core = core;
         _pbManager = pixelBufferManager;
         _recommendedThreadCount = 1;
+        dispatch_queue_attr_t qattr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        _decodeQueue = dispatch_queue_create("org.rednavi.me.decode", qattr);
+        _xferQueue = dispatch_queue_create("org.rednavi.me.xfer", qattr);
+        _xferGroup = dispatch_group_create();
+        _xferInFlight = dispatch_semaphore_create(2);
+        atomic_init(&_pendingFrames, 0);
+        atomic_init(&_invalidated, 0);
+        if (_core.vkSession) {
+            rn_vk_video_set_picture_output(_core.vkSession, rnMEEmitPicture, (__bridge void *)self);
+        }
     }
     return self;
 }
 
+- (void)dealloc {
+    atomic_store(&_invalidated, 1);
+    if (_decodeQueue) {
+        dispatch_sync(_decodeQueue, ^{
+            if (_core.vkSession) {
+                (void)rn_vk_video_decode_flush(_core.vkSession, NULL, NULL);
+                rn_vk_video_set_picture_output(_core.vkSession, NULL, NULL);
+            }
+        });
+    }
+    if (_xferGroup) {
+        dispatch_group_wait(_xferGroup, DISPATCH_TIME_FOREVER);
+    }
+}
+
 - (BOOL)isReadyForMoreMediaData {
-    return YES;
+    return atomic_load(&_pendingFrames) < kRNMEMaxPendingFrames;
 }
 
 - (BOOL)producesRAWOutput {
@@ -558,37 +859,83 @@ static void rnApplyColorAttachments(CVPixelBufferRef pb, NSDictionary<NSString *
 - (void)decodeFrameFromSampleBuffer:(CMSampleBufferRef)sampleBuffer
                             options:(MEDecodeFrameOptions *)options
                   completionHandler:(void (^)(CVImageBufferRef _Nullable, MEDecodeFrameStatus, NSError * _Nullable))completionHandler {
-    if (options && options.doNotOutputFrame) {
-        // Still feed reference frames to DPB via a temporary IOSurface buffer when needed, then drop output.
-        NSError *tmpErr = nil;
-        CVPixelBufferRef tmp = [_core createIOSurfaceNV12PixelBufferWithError:&tmpErr];
-        if (tmp) {
-            [_core decodeSampleBuffer:sampleBuffer intoPixelBuffer:tmp error:&tmpErr];
-            CVPixelBufferRelease(tmp);
+    if (!sampleBuffer || !completionHandler) {
+        if (completionHandler) {
+            completionHandler(NULL, MEDecodeFrameNoStatus,
+                              rnVideoMakeError(MEErrorInvalidParameter, @"Null sampleBuffer"));
         }
-        completionHandler(NULL, MEDecodeFrameFrameDropped, tmpErr);
+        return;
+    }
+    if (!_core.hardwareQueueReady || !_core.vkSession || atomic_load(&_invalidated)) {
+        completionHandler(NULL, MEDecodeFrameNoStatus,
+                          rnVideoMakeError(MEErrorUnsupportedFeature,
+                                           _core.statusReason ?: @"VCN 4.0 session inactive"));
         return;
     }
 
-    NSError *pbErr = nil;
-    CVPixelBufferRef outPb = _pbManager
-                           ? [_pbManager createPixelBufferAndReturnError:&pbErr]
-                           : [_core createIOSurfaceNV12PixelBufferWithError:&pbErr];
-    if (!outPb) {
-        completionHandler(NULL, MEDecodeFrameNoStatus, pbErr);
+    CMBlockBufferRef blockBuf = CMSampleBufferGetDataBuffer(sampleBuffer);
+    const size_t totalLen = blockBuf ? CMBlockBufferGetDataLength(blockBuf) : 0;
+    if (!blockBuf || totalLen == 0) {
+        completionHandler(NULL, MEDecodeFrameNoStatus,
+                          rnVideoMakeError(MEErrorNoSamples, @"Empty video sample buffer"));
         return;
     }
 
-    NSError *decErr = nil;
-    BOOL ok = [_core decodeSampleBuffer:sampleBuffer intoPixelBuffer:outPb error:&decErr];
-    if (!ok) {
-        CVPixelBufferRelease(outPb);
-        completionHandler(NULL, MEDecodeFrameNoStatus, decErr);
+    NSMutableData *packet = [NSMutableData dataWithLength:totalLen];
+    if (!packet || CMBlockBufferCopyDataBytes(blockBuf, 0, totalLen, packet.mutableBytes) != kCMBlockBufferNoErr) {
+        completionHandler(NULL, MEDecodeFrameNoStatus,
+                          rnVideoMakeError(MEErrorParsingFailure, @"CMBlockBufferCopyDataBytes failed"));
         return;
     }
 
-    completionHandler(outPb, MEDecodeFrameNoStatus, nil);
-    CVPixelBufferRelease(outPb);
+    BOOL isSync = YES;
+    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+    if (attachments && CFArrayGetCount(attachments) > 0) {
+        CFDictionaryRef dict = (CFDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
+        CFBooleanRef notSync = dict ? (CFBooleanRef)CFDictionaryGetValue(dict, kCMSampleAttachmentKey_NotSync) : NULL;
+        if (notSync && CFBooleanGetValue(notSync)) isSync = NO;
+    }
+
+    const int64_t ptsUs = rnCMTimeToUs(CMSampleBufferGetPresentationTimeStamp(sampleBuffer));
+    const int64_t dtsUs = rnCMTimeToUs(CMSampleBufferGetDecodeTimeStamp(sampleBuffer));
+    const BOOL doNotOutput = options ? options.doNotOutputFrame : NO;
+
+    RNMEFrameReq *req = [[RNMEFrameReq alloc] initWithDecoder:self
+                                                  doNotOutput:doNotOutput
+                                                   completion:completionHandler];
+    if (!req) {
+        completionHandler(NULL, MEDecodeFrameNoStatus,
+                          rnVideoMakeError(MEErrorAllocationFailure, @"Frame request allocation failed"));
+        return;
+    }
+
+    int nextPending = atomic_fetch_add(&_pendingFrames, 1) + 1;
+    if (nextPending == kRNMEMaxPendingFrames) {
+        [[NSNotificationCenter defaultCenter]
+            postNotificationName:MEVideoDecoderReadyForMoreMediaDataDidChangeNotification
+                          object:self];
+    }
+
+    dispatch_async(_decodeQueue, ^{
+        @autoreleasepool {
+            if (atomic_load(&self->_invalidated)) {
+                [req completeWithImage:NULL status:MEDecodeFrameFrameDropped error:nil];
+                return;
+            }
+            void *opaque = (void *)CFBridgingRetain(req);
+            int rc = rn_vk_video_decode_submit_timed(self->_core.vkSession,
+                                                     packet.bytes, packet.length,
+                                                     isSync, ptsUs, dtsUs,
+                                                     opaque, rnMEFrameRelease,
+                                                     NULL, NULL);
+            if (rc != 0) {
+                [req completeWithImage:NULL
+                                status:MEDecodeFrameNoStatus
+                                 error:rnVideoMakeError(MEErrorInternalFailure,
+                                                        [NSString stringWithFormat:@"rn_vk_video_decode_submit_timed failed (%d)", rc])];
+            }
+        }
+    });
 }
 
 @end

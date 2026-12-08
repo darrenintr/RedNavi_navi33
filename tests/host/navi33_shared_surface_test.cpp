@@ -587,6 +587,59 @@ int main() {
         assert(dFreed == 3 && dyn.count == 0u && dyn.vramBytes == 0ull && dyn.reaped == 3u);
     }
 
+    // Bi-planar NV12 (Plane 0 R8Unorm + Plane 1 RG8Unorm) 3-frame VCN4 <-> WindowServer
+    // demand-only handshake with shared BackingProof and zero-gap double-buffered seed bump.
+    {
+        s::Table vid{};
+        int nextVidBo = 7000;
+        int vidFreed = 0;
+        auto vAlloc = [&](uint32_t) -> int { return nextVidBo++; };
+        auto vFree = [&](int) { vidFreed++; };
+        const uint32_t kSurf = 4201u;
+        const uint32_t kYBytes = 1920u * 1080u;
+        const uint32_t kUvBytes = 960u * 540u * 2u;
+        const s::BackingProof ioProof = makeProof(3133440ull, 0xb00000000ull);
+        s::VerifiedResult yRes{}, uvRes{};
+
+        // Frame 1 (demand-only): VCN4 probes RESERVE -> skippedNoInterest, records producerSeen.
+        assert(!vid.reserveVerified(kSurf, 0u, 10u, 1920u, 1080u, kYBytes, kOwnerA, ioProof, vAlloc, vFree, &yRes, true));
+        assert(!vid.reserveVerified(kSurf, 1u, 30u, 960u, 540u, kUvBytes, kOwnerA, ioProof, vAlloc, vFree, &uvRes, true));
+        assert(vid.hasEntryOrProducer(kSurf, 0u) && vid.hasEntryOrProducer(kSurf, 1u));
+        // WindowServer queries Frame 1 (seed=1) -> misses, records interest for both planes.
+        assert(!vid.queryVerified(kSurf, 0u, 10u, 1920u, 1080u, kYBytes, 1u, kOwnerB, ioProof, &yRes));
+        assert(!vid.queryVerified(kSurf, 1u, 30u, 960u, 540u, kUvBytes, 1u, kOwnerB, ioProof, &uvRes));
+
+        // Frame 2 (mirror): VCN4 reserves both planes -> succeeds (consumerObserved still false),
+        // mirrors to host+VRAM, bumps seed to 2, publishes both planes at seed=2.
+        assert(vid.reserveVerified(kSurf, 0u, 10u, 1920u, 1080u, kYBytes, kOwnerA, ioProof, vAlloc, vFree, &yRes, true));
+        assert(vid.reserveVerified(kSurf, 1u, 30u, 960u, 540u, kUvBytes, kOwnerA, ioProof, vAlloc, vFree, &uvRes, true));
+        assert(!yRes.consumerObserved && !uvRes.consumerObserved);
+        assert(vid.publishVerified(kSurf, 0u, 10u, 1920u, 1080u, kYBytes, 2u, kOwnerA, ioProof, &yRes));
+        assert(vid.publishVerified(kSurf, 1u, 30u, 960u, 540u, kUvBytes, 2u, kOwnerA, ioProof, &uvRes));
+        // WindowServer queries Frame 2 (seed=2) -> HIT on both planes, sets consumerObserved=true!
+        assert(vid.queryVerified(kSurf, 0u, 10u, 1920u, 1080u, kYBytes, 2u, kOwnerB, ioProof, &yRes));
+        assert(vid.queryVerified(kSurf, 1u, 30u, 960u, 540u, kUvBytes, 2u, kOwnerB, ioProof, &uvRes));
+        assert(yRes.consumerObserved && uvRes.consumerObserved);
+        const int yBo2 = yRes.boIdx, uvBo2 = uvRes.boIdx;
+
+        // Frame 3 (VRAM-only): VCN4 re-reserves -> gets double-buffered staging BOs with consumerObserved=true,
+        // pre-publishes at seed=3 while seed=2 stays queryable via prevSeed!
+        assert(vid.reserveVerified(kSurf, 0u, 10u, 1920u, 1080u, kYBytes, kOwnerA, ioProof, vAlloc, vFree, &yRes, true));
+        assert(vid.reserveVerified(kSurf, 1u, 30u, 960u, 540u, kUvBytes, kOwnerA, ioProof, vAlloc, vFree, &uvRes, true));
+        assert(yRes.consumerObserved && uvRes.consumerObserved);
+        assert(yRes.boIdx != yBo2 && uvRes.boIdx != uvBo2);
+        const int yBo3 = yRes.boIdx, uvBo3 = uvRes.boIdx;
+        assert(vid.publishVerified(kSurf, 0u, 10u, 1920u, 1080u, kYBytes, 3u, kOwnerA, ioProof, &yRes));
+        assert(vid.publishVerified(kSurf, 1u, 30u, 960u, 540u, kUvBytes, 3u, kOwnerA, ioProof, &uvRes));
+        // Zero-gap handoff: consumer querying seed=2 OR seed=3 both hit their exact plane BOs.
+        assert(vid.queryVerified(kSurf, 0u, 10u, 1920u, 1080u, kYBytes, 2u, kOwnerB, ioProof, &yRes) && yRes.boIdx == yBo2);
+        assert(vid.queryVerified(kSurf, 1u, 30u, 960u, 540u, kUvBytes, 2u, kOwnerB, ioProof, &uvRes) && uvRes.boIdx == uvBo2);
+        assert(vid.queryVerified(kSurf, 0u, 10u, 1920u, 1080u, kYBytes, 3u, kOwnerB, ioProof, &yRes) && yRes.boIdx == yBo3);
+        assert(vid.queryVerified(kSurf, 1u, 30u, 960u, 540u, kUvBytes, 3u, kOwnerB, ioProof, &uvRes) && uvRes.boIdx == uvBo3);
+        // Clean teardown frees all 4 BOs (2 planes x 2 double-buffer slots).
+        assert(vid.releaseOwner(kOwnerA, vFree) == 2u && vidFreed == 4 && vid.count == 0u && vid.vramBytes == 0ull);
+    }
+
     std::puts("Navi33 shared GPU IOSurface registry tests passed");
     return 0;
 }
