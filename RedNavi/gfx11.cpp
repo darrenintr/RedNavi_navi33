@@ -350,6 +350,10 @@ u64 rn_vram_pte(u64 vram_offset) {            // a page of local VRAM at that of
     return (vram_offset & 0x0000FFFFFFFFF000ull) | 0x1ull | 0x10ull | 0x20ull | 0x40ull;
 }
 
+u64 rn_vram_pte_frag(u64 vram_offset, u32 frag) {
+    return rn_vram_pte(vram_offset) | ((static_cast<u64>(frag) & 0x1full) << 7);
+}
+
 u64 rn_prt_pte(void) {                        // the PTE of an unbacked range (Linux AMDGPU_VM_PAGE_PRT; the bit numbers are amdgpu_vm.h's): gmc_v11_0_get_vm_pte sets PRT|SNOOPED|LOG|SYSTEM and clears VALID on top of flags 0, amdgpu_vm_pte_update_flags adds nothing for an entry that already carries PRT (the EXECUTABLE workaround needs VALID and PRT both clear, and the no-retry fixup needs the NORETRY mask), and gmc_v11 has no set_prt. The GPU reads the range as zero and drops writes to it. Read from the Linux sources, never run here.
     return (1ull << 51) | (1ull << 55) | (1ull << 1) | (1ull << 2);
 }
@@ -380,8 +384,10 @@ u64 rn_system_pte(u64 bus, bool read_only) {
 // A page of system memory that a program's data lives in (the IOSurfaces the compositor samples and renders into): the same as above with MTYPE_NC (0), what Linux maps GTT buffers
 // with by default, so the GPU's caches can hold the data (it stays coherent through SNOOPED). With MTYPE_UC every texel fetch is an uncached read over PCIe; measured 2026-11-08, a
 // compositor pass took 3 to 5 ms. The GART (the MES ring, kernel structures) keeps MTYPE_UC.
-u64 rn_system_pte_nc(u64 bus) {
-    return (bus & 0x0000FFFFFFFFF000ull) | 0x1ull | 0x2ull | 0x4ull | 0x10ull | 0x20ull | 0x40ull;
+u64 rn_system_pte_nc(u64 bus, bool read_only) {
+    const u64 executable = 1ull << 4, writable = 1ull << 6;
+    const u64 access = read_only ? 0 : executable | writable;
+    return (bus & 0x0000FFFFFFFFF000ull) | 0x1ull | 0x2ull | 0x4ull | 0x20ull | access;
 }
 
 void rn_gart_map_page(struct rn_device *adev, const struct rn_gmc *gmc, u32 page, u64 bus) {
@@ -1248,6 +1254,7 @@ void rn_gfx_constants_init(struct rn_device *adev) {
     tmp = RREG32_SOC15(RN_GC, 0, regCP_ME_CNTL);
     tmp = REG_SET_FIELD(tmp, CP_ME_CNTL, ME_HALT, 0);
     tmp = REG_SET_FIELD(tmp, CP_ME_CNTL, PFP_HALT, 0);
+    tmp = REG_SET_FIELD(tmp, CP_ME_CNTL, CE_HALT, 0);
     WREG32_SOC15(RN_GC, 0, regCP_ME_CNTL, tmp);
     udelay(50);
 }
@@ -1908,17 +1915,20 @@ void rn_compute_lock_free(void) {
     if (gFlushLock) { IOLockFree(gFlushLock); gFlushLock = nullptr; }
 }
 
-static int computeSubmitLocked(struct rn_device *adev, u64 vaBase, u64 ringOff, u32 ringBytes, u64 ibVa, u32 ibDwords, u64 fenceVa, u32 fenceValue, u32 vmid) {
+static int computeSubmitLocked(struct rn_device *adev, u64 vaBase, u64 ringOff, u32 ringBytes, const struct rn_gfx_ib *ibs, u32 count, u64 fenceVa, u32 fenceValue, u32 vmid) {
     (void)vaBase;
+    if (!ibs || count == 0u || count > 4u) return -EINVAL;
     const u32 mask = ringBytes / 4 - 1;
     const u64 wptrOff = ringOff + 0x1008;
-    u32 pk[24];
+    u32 pk[40];
     u32 n = 0;
     // gfx_v11_0_ring_emit_ib_compute: INDIRECT_BUFFER, address (dword aligned), upper 16 bits, size | VALID | VMID << 24
-    pk[n++] = RN_PACKET3(0x3Fu, 2);
-    pk[n++] = lower_32_bits(ibVa) & 0xfffffffcu;
-    pk[n++] = upper_32_bits(ibVa) & 0xFFFFu;
-    pk[n++] = (1u << 23) | (ibDwords & 0xFFFFFu) | ((vmid & 0xFu) << 24);
+    for (u32 i = 0; i < count; i++) {
+        pk[n++] = RN_PACKET3(0x3Fu, 2);
+        pk[n++] = lower_32_bits(ibs[i].va) & 0xfffffffcu;
+        pk[n++] = upper_32_bits(ibs[i].va) & 0xFFFFu;
+        pk[n++] = (1u << 23) | (ibs[i].dwords & 0xFFFFFu) | ((vmid & 0xFu) << 24);
+    }
     pk[n++] = RN_PACKET3(RN_PACKET3_RELEASE_MEM, 6);
     pk[n++] = (1u << 22) | (1u << 21) | (1u << 13) | (1u << 12) | (3u << 25) | RN_CACHE_FLUSH_AND_INV_TS_EVENT | (5u << 8);
     // DATA_SEL 1: the 32-bit value. INT_SEL: Linux asks for the interrupt in
@@ -1986,11 +1996,16 @@ static int computeSubmitLocked(struct rn_device *adev, u64 vaBase, u64 ringOff, 
     return 0;
 }
 
-int rn_compute_submit_ib(struct rn_device *adev, u64 vaBase, u64 ringOff, u32 ringBytes, u64 ibVa, u32 ibDwords, u64 fenceVa, u32 fenceValue, u32 vmid) {
+int rn_compute_submit_chain(struct rn_device *adev, u64 vaBase, u64 ringOff, u32 ringBytes, const struct rn_gfx_ib *ibs, u32 count, u64 fenceVa, u32 fenceValue, u32 vmid) {
     if (gSubmitLock) IOLockLock(gSubmitLock);                                // slot reservation, packet writes, flush and doorbell are one critical section
-    const int rc = computeSubmitLocked(adev, vaBase, ringOff, ringBytes, ibVa, ibDwords, fenceVa, fenceValue, vmid);
+    const int rc = computeSubmitLocked(adev, vaBase, ringOff, ringBytes, ibs, count, fenceVa, fenceValue, vmid);
     if (gSubmitLock) IOLockUnlock(gSubmitLock);
     return rc;
+}
+
+int rn_compute_submit_ib(struct rn_device *adev, u64 vaBase, u64 ringOff, u32 ringBytes, u64 ibVa, u32 ibDwords, u64 fenceVa, u32 fenceValue, u32 vmid) {
+    const struct rn_gfx_ib one = {ibVa, ibDwords};
+    return rn_compute_submit_chain(adev, vaBase, ringOff, ringBytes, &one, 1u, fenceVa, fenceValue, vmid);
 }
 
 void rn_gc_safe_mode(struct rn_device *adev, int enter) {
@@ -2597,8 +2612,8 @@ int rn_navi33_vm_invalidate_probe(struct rn_device *adev, u32 vmid, struct rn_na
     return (out->sent && out->ackOk) ? 0 : 1;
 }
 
-int rn_navi33_vm_invalidate_fast(struct rn_device *adev, u32 vmid) {
-    if (!adev || vmid < 1u || vmid > 15u) return 2;
+static int rn_navi33_gc_vm_invalidate_fast(struct rn_device *adev, u32 vmid) {
+    if (!adev || vmid > 15u) return 2;
     const u32 reqOffset = rn_navi33_gc_offset(adev, regGCVM_INVALIDATE_ENG17_REQ_BASE_IDX, regGCVM_INVALIDATE_ENG17_REQ);
     const u32 ackOffset = rn_navi33_gc_offset(adev, regGCVM_INVALIDATE_ENG17_ACK_BASE_IDX, regGCVM_INVALIDATE_ENG17_ACK);
     union MESAPI__MISC frame;
@@ -2607,7 +2622,12 @@ int rn_navi33_vm_invalidate_fast(struct rn_device *adev, u32 vmid) {
     u32 status = 0;
     const bool sent = mesSendLate(adev, &frame, rn_navi33::vm_invalidate::kApiStatusDword, &status, nullptr);
     const u32 ackAfter = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_ACK);
-    const bool gcOk = sent && ((ackAfter & (1u << vmid)) != 0u);
+    return (sent && ((ackAfter & (1u << vmid)) != 0u)) ? 0 : 1;
+}
+
+int rn_navi33_vm_invalidate_fast(struct rn_device *adev, u32 vmid) {
+    if (!adev || vmid < 1u || vmid > 15u) return 2;
+    const bool gcOk = rn_navi33_gc_vm_invalidate_fast(adev, vmid) == 0;
     u32 req = 0, ack = 0, sem = 0;
     const int mmRc = mmhubFlushVmid(adev, vmid, &req, &ack, &sem);
     gMmhubInvalidate.sent = (sem & 1u) ? 1u : 0u;
@@ -2676,8 +2696,7 @@ static struct {
 int rn_navi33_gart_flush(struct rn_device *adev) {
     if (!adev) return 2;
     ++gNavi33GartFlush.calls;
-    static struct rn_navi33_vm_invalidate_result inv;   // static: small kernel stack (serialized by caller's boLock)
-    const int gcRc = rn_navi33_vm_invalidate_probe(adev, 0, &inv);
+    const int gcRc = rn_navi33_gc_vm_invalidate_fast(adev, 0);
     const int mmRc = rn_mmhub_gart_flush(adev);
     gNavi33GartFlush.lastGcRc = static_cast<u32>(gcRc);
     gNavi33GartFlush.lastMmRc = static_cast<u32>(mmRc);
@@ -2721,6 +2740,9 @@ int rn_navi33_vm_bind(struct rn_device *adev, u32 vmid, u64 tableVramOffset,
     // write of the command processor, and the command processor reaches memory
     // through the MMHUB, so the MMHUB has to forget the tree as well
     // (checkpoint 0.0.93).
+    if (!out) {
+        return rn_navi33_vm_invalidate_fast(adev, vmid);
+    }
     const int rc = rn_navi33_vm_invalidate_probe(adev, vmid, out);
     rn_navi33_mmhub_vm_invalidate(adev, vmid);
     return rc;
@@ -3927,6 +3949,7 @@ void rn_navi33_gfx_clock_gating(struct rn_device *adev, u32 flags, u32 sdmaInsta
     res->flags = flags;
     if (adev->gfxhub_variant != RN_GFXHUB_NAVI33_V3_0 || !validFlags(flags)) return;
     if (sdmaInstances > 2u) sdmaInstances = 2u;
+    res->grbm_status_before = rn_rreg32(adev, adev->reg_offset[RN_GC_HWIP][0][0] + 0xda4);
     rn_gc_safe_mode(adev, 1);
     // The RLC runs the clock gating machine. A card whose RLC does not take the safe mode request is left
     // as it is: gating clocks that nothing ungates would hang the graphics block.
@@ -3945,9 +3968,12 @@ void rn_navi33_gfx_clock_gating(struct rn_device *adev, u32 flags, u32 sdmaInsta
     before.cpIntCntlRing1 = RREG32_SOC15(RN_GC, 0, regCP_INT_CNTL_RING1);
     if (sdmaInstances > 0u) before.sdma0CgcgCtrl = RREG32_SOC15(RN_GC, 0, regSDMA0_RLC_CGCG_CTRL);
     if (sdmaInstances > 1u) before.sdma1CgcgCtrl = RREG32_SOC15(RN_GC, 0, regSDMA1_RLC_CGCG_CTRL);
+    before.gpmThreadEnable = RREG32_SOC15(RN_GC, 0, regRLC_GPM_THREAD_ENABLE);
     const Registers want = enable(before, flags, sdmaInstances);
-    // The order of gfx_v11_0_update_coarse_grain_clock_gating: the overrides, the state machine, the poll
-    // count, the idle interrupts of the block and of the SDMA engines, then the pipes.
+    // The order of gfx_v11_0_update_coarse_grain_clock_gating: ensure both RLC GPM threads
+    // (THREAD0 + THREAD1 = 0x3) are enabled before the CGCG/CGLS state machine, then the
+    // overrides, the state machine, the poll count, the idle interrupts and the pipes.
+    if (want.gpmThreadEnable != before.gpmThreadEnable) WREG32_SOC15(RN_GC, 0, regRLC_GPM_THREAD_ENABLE, want.gpmThreadEnable);
     if (want.mgcgOverride != before.mgcgOverride) WREG32_SOC15(RN_GC, 0, regRLC_CGTT_MGCG_OVERRIDE, want.mgcgOverride);
     if (want.cgcgCtrl != before.cgcgCtrl) WREG32_SOC15(RN_GC, 0, regRLC_CGCG_CGLS_CTRL, want.cgcgCtrl);
     if (want.wptrPollCntl != before.wptrPollCntl) WREG32_SOC15(RN_GC, 0, regCP_RB_WPTR_POLL_CNTL, want.wptrPollCntl);
@@ -3965,6 +3991,7 @@ void rn_navi33_gfx_clock_gating(struct rn_device *adev, u32 flags, u32 sdmaInsta
     after.cpIntCntlRing1 = RREG32_SOC15(RN_GC, 0, regCP_INT_CNTL_RING1);
     if (sdmaInstances > 0u) after.sdma0CgcgCtrl = RREG32_SOC15(RN_GC, 0, regSDMA0_RLC_CGCG_CTRL);
     if (sdmaInstances > 1u) after.sdma1CgcgCtrl = RREG32_SOC15(RN_GC, 0, regSDMA1_RLC_CGCG_CTRL);
+    after.gpmThreadEnable = RREG32_SOC15(RN_GC, 0, regRLC_GPM_THREAD_ENABLE);
     rn_gc_safe_mode(adev, 0);
     res->applied = 1;
     res->sdma_instances = sdmaInstances;
@@ -3976,15 +4003,28 @@ void rn_navi33_gfx_clock_gating(struct rn_device *adev, u32 flags, u32 sdmaInsta
     res->ring1_before = before.cpIntCntlRing1; res->ring1_after = after.cpIntCntlRing1;
     res->sdma0_before = before.sdma0CgcgCtrl; res->sdma0_after = after.sdma0CgcgCtrl;
     res->sdma1_before = before.sdma1CgcgCtrl; res->sdma1_after = after.sdma1CgcgCtrl;
+    res->gpm_thread_before = before.gpmThreadEnable; res->gpm_thread_after = after.gpmThreadEnable;
+    // GC 11.0.2 implements a single GFX pipe, so CP_INT_CNTL_RING1 reads back 0 even on Linux
+    // (docs/logs/navi33/rx7600-gigabyte/gc_sdma_regs_linux.txt); accept read-as-zero pipe 1.
+    const bool ring1Ok = (after.cpIntCntlRing1 == want.cpIntCntlRing1) ||
+                         (before.cpIntCntlRing1 == 0u && after.cpIntCntlRing1 == 0u);
     res->verified = after.mgcgOverride == want.mgcgOverride && after.cgcgCtrl == want.cgcgCtrl &&
                     after.wptrPollCntl == want.wptrPollCntl && after.cpIntCntl == want.cpIntCntl &&
-                    after.cpIntCntlRing0 == want.cpIntCntlRing0 && after.cpIntCntlRing1 == want.cpIntCntlRing1 &&
-                    after.sdma0CgcgCtrl == want.sdma0CgcgCtrl && after.sdma1CgcgCtrl == want.sdma1CgcgCtrl;
-    // What the block says about itself once it had time to go idle: GUI_ACTIVE and CP_BUSY of GRBM_STATUS and
-    // the clock status of the RLC. Read only; the caller publishes them.
+                    after.cpIntCntlRing0 == want.cpIntCntlRing0 && ring1Ok &&
+                    after.sdma0CgcgCtrl == want.sdma0CgcgCtrl && after.sdma1CgcgCtrl == want.sdma1CgcgCtrl &&
+                    after.gpmThreadEnable == want.gpmThreadEnable;
+    // What the block says about itself once it had time to go idle: GUI_ACTIVE and CP_BUSY of GRBM_STATUS,
+    // RLC clock status, and Linux-compared CP/RLC idle diagnostic registers. Read only; the caller publishes them.
     msleep(20);
     res->grbm_status = rn_rreg32(adev, adev->reg_offset[RN_GC_HWIP][0][0] + 0xda4);
     res->rlc_gpm_stat = rn_rreg32(adev, adev->reg_offset[RN_GC_HWIP][0][1] + 0x4e6b);
+    res->cp_me_cntl = RREG32_SOC15(RN_GC, 0, regCP_ME_CNTL);
+    res->cp_stat = RREG32_SOC15(RN_GC, 0, regCP_STAT);
+    res->rlc_pg_cntl = RREG32_SOC15(RN_GC, 0, regRLC_PG_CNTL);
+    res->cp_pq_status = RREG32_SOC15(RN_GC, 0, regCP_PQ_STATUS);
+    res->cp_debug = RREG32_SOC15(RN_GC, 0, regCP_DEBUG);
+    res->cp_rb_active = RREG32_SOC15(RN_GC, 0, regCP_RB_ACTIVE);
+    res->cp_gfx_hqd_active = RREG32_SOC15(RN_GC, 0, regCP_GFX_HQD_ACTIVE);
 }
 
 bool rn_gfx_enable_eop(struct rn_device *adev) {
@@ -4389,29 +4429,36 @@ int rn_navi33_sdma_fill_vram(struct rn_device *adev, struct rn_navi33_sdma_queue
     using namespace rn_navi33::sdma;
     if (!adev || !q || !q->active || !q->workspace_cpu) return -ENODEV;
     if (!bytes || (vram_offset & 3ull) || (bytes & 3ull)) return -EINVAL;
-    if (gSubmitLock) IOLockLock(gSubmitLock);
+    u32 seq = 0;
+    volatile u32 *fenceCpu = nullptr;
     int rc = 0;
+    if (gSubmitLock) IOLockLock(gSubmitLock);
     {
         u32 pk[64];
         const u32 nFill = buildConstFill(pk, 56u, RN_VRAM_MC_BASE + vram_offset, value, bytes);
-        if (!nFill) { rc = -EINVAL; goto out; }
-        const u32 seq = ++q->fence_seq ? q->fence_seq : ++q->fence_seq;
+        if (!nFill) { rc = -EINVAL; goto out_unlock; }
+        seq = ++q->fence_seq ? q->fence_seq : ++q->fence_seq;
         const u32 nFence = buildFence(pk + nFill, 64u - nFill,
                                       q->workspace_gpu_va + kFenceOffset, seq, interrupt != 0);
-        if (!nFence) { rc = -EINVAL; goto out; }
-        volatile u32 *fenceCpu = q->workspace_cpu + (kFenceOffset / 4u);
+        if (!nFence) { rc = -EINVAL; goto out_unlock; }
+        fenceCpu = q->workspace_cpu + (kFenceOffset / 4u);
         rc = sdmaRingEmit(adev, q, pk, nFill + nFence);
-        if (rc == 0) {
-            const u64 startNs = rn_now_ns();
-            const u64 limitNs = 2000ull * 1000000ull; // up to 2 s for 2 GiB VRAM zeroing
-            while (static_cast<int32_t>(*fenceCpu - seq) < 0) {
-                if (rn_now_ns() - startNs >= limitNs) { rc = -ETIMEDOUT; break; }
-                udelay(50);
-            }
+    }
+out_unlock:
+    if (gSubmitLock) IOLockUnlock(gSubmitLock);
+    if (rc == 0 && fenceCpu) {
+        // Wait for the SDMA fence OUTSIDE gSubmitLock so GFX/Compute submissions
+        // (especially WindowServer 100 Hz compositing) never stall behind VRAM clears.
+        const u64 startNs = rn_now_ns();
+        const u64 limitNs = 2000ull * 1000000ull; // up to 2 s for 2 GiB VRAM zeroing
+        const u64 spinCutoffNs = 500000ull;       // short 500 us spin, then sleep 1 ms
+        while (static_cast<int32_t>(*fenceCpu - seq) < 0) {
+            const u64 elapsed = rn_now_ns() - startNs;
+            if (elapsed >= limitNs) { rc = -ETIMEDOUT; break; }
+            if (elapsed < spinCutoffNs) udelay(10);
+            else msleep(1);
         }
     }
-out:
-    if (gSubmitLock) IOLockUnlock(gSubmitLock);
     return rc;
 }
 

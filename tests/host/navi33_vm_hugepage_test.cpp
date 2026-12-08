@@ -69,6 +69,37 @@ int main() {
     assert(pool.quarantined() == 0u);
     assert(pool.free() == freeStart);
 
+    // 4. Host-RAM 512-bit leaf occupancy bitmap & 64 KiB FRAG(4) eligibility/tracking.
+    assert(canMapFrag64kVram(0x10000ull / kPage, 16u, 0x20000ull) == true);
+    assert(canMapFrag64kVram(0x11000ull / kPage, 16u, 0x20000ull) == false);
+    assert(canMapFrag64kVram(0x10000ull / kPage, 15u, 0x20000ull) == false);
+    assert(canMapFrag64kVram(0x10000ull / kPage, 16u, 0x21000ull) == false);
+    assert(clearPteFrag(0x100000ull | 0x71ull | kFrag64kBits) == (0x100000ull | 0x71ull));
+
+    uint32_t pLeaf = 0;
+    assert(pool.alloc(s1, &pLeaf));
+    assert(pool.markLeafRange(pLeaf, 16u, 16u) == 16u);
+    assert(pool.markLeafRange(pLeaf, 16u, 16u) == 0u); // idempotent on overwrite
+    assert(pool.markLeafRange(pLeaf, 60u, 12u) == 12u); // crosses 64-bit word boundary
+    assert(pool.leafEntryCount(pLeaf) == 28u);
+    assert(pool.isLeafSlotOccupied(pLeaf, 16u) && pool.isLeafSlotOccupied(pLeaf, 71u));
+    assert(!pool.isLeafSlotOccupied(pLeaf, 15u) && !pool.isLeafSlotOccupied(pLeaf, 72u));
+    pool.setFrag64kGroup(pLeaf, 1u);
+    assert(pool.hasFrag64kGroup(pLeaf, 1u));
+    uint32_t cleared = 0;
+    assert(!pool.clearLeafRange(pLeaf, 16u, 8u, &cleared) && cleared == 8u);
+    assert(pool.leafEntryCount(pLeaf) == 20u);
+    assert(!pool.isLeafSlotOccupied(pLeaf, 23u) && pool.isLeafSlotOccupied(pLeaf, 24u));
+    pool.clearFrag64kGroup(pLeaf, 1u);
+    assert(!pool.hasFrag64kGroup(pLeaf, 1u));
+    assert(!pool.clearLeafRange(pLeaf, 24u, 8u, &cleared) && cleared == 8u);
+    assert(pool.clearLeafRange(pLeaf, 60u, 12u, &cleared) && cleared == 12u);
+    assert(pool.leafEntryCount(pLeaf) == 0u);
+    pool.markAllLeafEntries(pLeaf);
+    assert(pool.leafEntryCount(pLeaf) == kLeafEntries);
+    assert(pool.clearLeafRange(pLeaf, 0u, kLeafEntries, &cleared) && cleared == kLeafEntries);
+    assert(pool.releasePage(s1, pLeaf));
+
     std::puts("navi33_vm_hugepage_test: ok");
     return 0;
 }

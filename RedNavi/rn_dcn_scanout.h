@@ -21,6 +21,8 @@ private:
         uint32_t id, seed;
         uint64_t token;
         bool complete;
+        uint32_t fenceOwner;
+        uint32_t fenceSeq;
     };
     Slot slots[kMaxSlots] {};
     unsigned count = 2;
@@ -98,7 +100,7 @@ public:
         if (best == kMaxSlots) return 0;
         token = ++nextToken;
         if (!token) token = ++nextToken;
-        slots[best] = {id, 0, token, false};
+        slots[best] = {id, 0, token, false, 0, 0};
         return best + 1;
     }
 
@@ -109,13 +111,44 @@ public:
         if (success) {
             slot.seed = seed;
             slot.complete = true;
+            slot.fenceOwner = 0;
+            slot.fenceSeq = 0;
         } else {
             slot = {};
         }
         return true;
     }
 
-    uint32_t take(uint32_t id, uint32_t seed) {
+    // Mark a scanout lease as submitted on the GPU with hardware fence
+    // (fenceOwner, fenceSeq). The display may arm a flip for this surface and
+    // latch it once the EOP fence is reached without blocking the compositor.
+    bool finishPending(uint32_t surface, uint64_t token, uint32_t seed,
+                       uint32_t fenceOwner, uint32_t fenceSeq) {
+        if (surface < 1 || surface > count || !token || !fenceOwner || !fenceSeq) return false;
+        Slot &slot = slots[surface - 1];
+        if (slot.token != token || slot.complete) return false;
+        slot.seed = seed;
+        slot.complete = true;
+        slot.fenceOwner = fenceOwner;
+        slot.fenceSeq = fenceSeq;
+        return true;
+    }
+
+    // Returns true and writes (owner, seq) when `surface` holds a pending GPU fence.
+    bool slotFence(uint32_t surface, uint32_t &owner, uint32_t &seq) const {
+        owner = 0;
+        seq = 0;
+        if (surface < 1 || surface > count) return false;
+        const Slot &slot = slots[surface - 1];
+        if (!slot.complete || !slot.fenceSeq) return false;
+        owner = slot.fenceOwner;
+        seq = slot.fenceSeq;
+        return true;
+    }
+
+    uint32_t take(uint32_t id, uint32_t seed, uint32_t *outFenceOwner = nullptr, uint32_t *outFenceSeq = nullptr) {
+        if (outFenceOwner) *outFenceOwner = 0;
+        if (outFenceSeq) *outFenceSeq = 0;
         observe(id);
         if (!id) return 0;
         uint32_t best = 0;
@@ -126,6 +159,8 @@ public:
                 best = i + 1;
         }
         if (best) {
+            if (outFenceOwner) *outFenceOwner = slots[best - 1].fenceOwner;
+            if (outFenceSeq) *outFenceSeq = slots[best - 1].fenceSeq;
             const uint64_t consumed = slots[best - 1].token;
             // CoreDisplay can present another IOSurface out of lease order.
             // Retire only older completed copies of this destination.
@@ -156,14 +191,25 @@ public:
     }
 };
 
+struct ArmedFlip {
+    bool valid = false;
+    uint32_t surface = 0;
+    uint32_t id = 0;
+    uint32_t seed = 0;
+    uint32_t fenceOwner = 0;
+    uint32_t fenceSeq = 0;
+};
+
 // What the display owns, worked out from the registers of the HUBP (Phase 3).
 // inUse is the surface whose address is the earliest in use (0 when it is the
 // system's surface or unknown); pending is the surface last written when the
-// flip of it is not yet confirmed. Returns the busy mask for Queue::acquire.
-inline uint32_t busyMask(uint32_t inUse, uint32_t pending) {
+// flip of it is not yet confirmed; armed is a surface waiting on GPU EOP before
+// its flip address is written. Returns the busy mask for Queue::acquire.
+inline uint32_t busyMask(uint32_t inUse, uint32_t pending, uint32_t armed = 0) {
     uint32_t mask = 0;
     if (inUse) mask |= 1u << inUse;
     if (pending) mask |= 1u << pending;
+    if (armed) mask |= 1u << armed;
     return mask;
 }
 
@@ -171,6 +217,22 @@ inline uint32_t busyMask(uint32_t inUse, uint32_t pending) {
 // Hold only while a reserved scanout surface is still owned by the display.
 inline bool holdLastFrame(bool knownDestination, uint32_t target) {
     return knownDestination && target >= 1 && target <= Queue::kMaxSlots;
+}
+
+// True when the presented IOSurface represents the full display surface
+// (either 1:1 native or full-surface HiDPI scaling with no sub-rectangle crop).
+inline bool isFullSurfaceDirectEligible(uint32_t sw, uint32_t sh,
+                                        uint64_t sx, uint64_t sy, uint64_t rw, uint64_t rh,
+                                        uint64_t dstW, uint64_t dstH) {
+    if (!sw || !sh || !dstW || !dstH) return false;
+    if (sw == dstW && sh == dstH) return true;
+    return sx == 0 && sy == 0 && rw == sw && rh == sh;
+}
+
+// Sanity bounds for RN_UC_DCN_ACQUIRE source IOSurface dimensions when the
+// Metal driver scales or converts on the GPU into the active DCN surface.
+inline bool validAcquireDims(uint32_t w, uint32_t h) {
+    return w >= 64u && h >= 64u && w <= 16384u && h <= 16384u;
 }
 
 class AsyncHealth {

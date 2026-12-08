@@ -12,16 +12,16 @@ constexpr uint64_t kPteValid = 1ull << 0, kPteSystem = 1ull << 1,
                    kPteSnoop = 1ull << 2, kPteExecute = 1ull << 4,
                    kPteRead = 1ull << 5, kPteWrite = 1ull << 6;
 constexpr uint64_t kPteVram = kPteValid | kPteExecute | kPteRead | kPteWrite;
-// The memory type of the entry, in bits 50:48 (navi10_enum.h). A page of
-// host memory carries one (MTYPE_UC is 3, the value the GART of this card
-// uses for host pages), a page of local VRAM carries none (MTYPE_NC).
-constexpr uint64_t kMtypeShift = 48, kMtypeMask = 7ull << 48, kMtypeUc = 3ull;
-// A page of host memory: valid, system, snooped, executable, readable,
-// writeable and uncached. The same bits rn_system_pte() builds in gfx11.cpp,
-// which the GART of this card maps host pages with.
-constexpr uint64_t kPteSystemUc = kPteValid | kPteSystem | kPteSnoop |
-                                 kPteExecute | kPteRead | kPteWrite |
-                                 (kMtypeUc << kMtypeShift);
+// The memory type of the entry, in bits 50:48 (navi10_enum.h). General host
+// data buffers use MTYPE_NC (0) + SNOOPED (matching Linux amdgpu GTT default
+// for GPU L0/L1/L2 caching); GART/fence/explicit UC buffers use MTYPE_UC (3).
+constexpr uint64_t kMtypeShift = 48, kMtypeMask = 7ull << 48,
+                   kMtypeNc = 0ull, kMtypeUc = 3ull;
+// Cached+snooped host memory page (MTYPE_NC = 0, rn_system_pte_nc in gfx11.cpp).
+constexpr uint64_t kPteSystemNc = kPteValid | kPteSystem | kPteSnoop |
+                                  kPteExecute | kPteRead | kPteWrite;
+// Uncached+snooped host memory page (MTYPE_UC = 3, rn_system_pte in gfx11.cpp).
+constexpr uint64_t kPteSystemUc = kPteSystemNc | (kMtypeUc << kMtypeShift);
 constexpr uint64_t kAllowedPteFlags = 0x7full | kMtypeMask;
 constexpr bool kHardwareWritesEnabled = false;
 constexpr unsigned kEntriesPerTable = 512u;
@@ -58,12 +58,12 @@ inline Plan build(uint64_t va, const Pages &p, const Bounds &b, uint64_t flags =
         plan.error = Error::BadBounds; return plan;
     }
     const bool system = (flags & kPteSystem) != 0;
+    const bool snooped = (flags & kPteSnoop) != 0;
     const bool hasMtype = (flags & kMtypeMask) != 0;
     if ((flags & kPteValid) == 0 || (flags & ~kAllowedPteFlags) != 0 ||
-        system != hasMtype) {
-        // A page of host memory and a page of local VRAM are the two forms
-        // this card uses: the first is system and carries a memory type, the
-        // second is neither (rn_system_pte and rn_vram_pte in gfx11.cpp).
+        (system ? (!snooped && !hasMtype) : (snooped || hasMtype))) {
+        // Host memory pages are snooped (MTYPE_NC=0 or MTYPE_UC=3); local VRAM
+        // pages carry neither SNOOPED nor a non-zero MTYPE.
         plan.error = Error::BadFlags; return plan;
     }
     const uint64_t off[5] = {p.pdb2, p.pdb1, p.pdb0, p.ptb, p.data};

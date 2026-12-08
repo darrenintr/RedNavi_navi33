@@ -609,8 +609,10 @@ static int forget(void *p) {
     return found;
 }
 
-// Keep a generous bounded in-process cache of successful translations (512 render pairs).
-#define RN_MEMORY_CACHE_SLOTS 1024
+// Keep a generous bounded in-process hash-indexed cache of successful translations (1024 active entries in 2048 open-addressed slots, <=50% load).
+#define RN_MEMORY_CACHE_SLOTS 2048u
+#define RN_MEMORY_CACHE_MASK  (RN_MEMORY_CACHE_SLOTS - 1u)
+#define RN_MEMORY_CACHE_MAX_LOAD 1024u
 #define RN_MEMORY_CACHE_BYTES (128u << 20)
 typedef struct {
     uint64_t key, last;
@@ -618,11 +620,35 @@ typedef struct {
     uint32_t *words;
     rn_air_kernel_info info;
     rn_air_compute_resources *resources;
+    uint8_t state; // 0 = empty, 1 = occupied, 2 = tombstone
 } rn_memory_entry;
 static rn_memory_entry g_memory_cache[RN_MEMORY_CACHE_SLOTS];
 static size_t g_memory_bytes;
+static size_t g_memory_count;
+static size_t g_memory_tombstones;
 static uint64_t g_memory_clock;
 static pthread_mutex_t g_memory_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static inline unsigned memory_cache_bucket(uint64_t key) {
+    uint64_t x = key ^ (key >> 33);
+    x *= 0xff51afd7ed558ccdull;
+    x ^= x >> 33;
+    return (unsigned)(x & RN_MEMORY_CACHE_MASK);
+}
+
+static void memory_cache_rehash_locked(void) {
+    rn_memory_entry *tmp = calloc(RN_MEMORY_CACHE_SLOTS, sizeof(*tmp));
+    if (!tmp) return;
+    for (unsigned i = 0; i < RN_MEMORY_CACHE_SLOTS; i++) {
+        if (g_memory_cache[i].state != 1) continue;
+        unsigned idx = memory_cache_bucket(g_memory_cache[i].key);
+        while (tmp[idx].state == 1) idx = (idx + 1u) & RN_MEMORY_CACHE_MASK;
+        tmp[idx] = g_memory_cache[i];
+    }
+    memcpy(g_memory_cache, tmp, sizeof(g_memory_cache));
+    free(tmp);
+    g_memory_tombstones = 0;
+}
 
 // Concurrent requests for one specialization share its completed cache
 // entry. Other keys can compile on separate threads.
@@ -641,29 +667,34 @@ static int memory_cache_load(uint64_t key, rn_air_kernel_info *info, uint32_t **
                              rn_air_compute_resources *resources) {
     int ok = 0;
     pthread_mutex_lock(&g_memory_mu);
-    for (unsigned i = 0; i < RN_MEMORY_CACHE_SLOTS; i++) {
-        rn_memory_entry *entry = &g_memory_cache[i];
-        if (!entry->words || entry->key != key || (entry->resources && !resources)) continue;
-        uint32_t *copy = malloc(entry->bytes);
-        const size_t data_bytes = entry->resources ? entry->resources->size : 0;
-        void *data = data_bytes ? malloc(data_bytes) : NULL;
-        if (copy && (!data_bytes || data) && remember(copy)) {
-            memcpy(copy, entry->words, entry->bytes);
-            *spirv = copy;
-            *bytes = entry->bytes;
-            *info = entry->info;
-            if (entry->resources) {
-                *resources = *entry->resources;
-                resources->data = data;
-                if (data_bytes) memcpy(data, entry->resources->data, data_bytes);
+    unsigned idx = memory_cache_bucket(key);
+    for (unsigned step = 0; step < RN_MEMORY_CACHE_SLOTS; step++) {
+        rn_memory_entry *entry = &g_memory_cache[idx];
+        if (entry->state == 0) break;
+        if (entry->state == 1 && entry->key == key) {
+            if (!entry->words || (entry->resources && !resources)) break;
+            uint32_t *copy = malloc(entry->bytes);
+            const size_t data_bytes = entry->resources ? entry->resources->size : 0;
+            void *data = data_bytes ? malloc(data_bytes) : NULL;
+            if (copy && (!data_bytes || data) && remember(copy)) {
+                memcpy(copy, entry->words, entry->bytes);
+                *spirv = copy;
+                *bytes = entry->bytes;
+                *info = entry->info;
+                if (entry->resources) {
+                    *resources = *entry->resources;
+                    resources->data = data;
+                    if (data_bytes) memcpy(data, entry->resources->data, data_bytes);
+                }
+                entry->last = ++g_memory_clock;
+                ok = 1;
+            } else {
+                free(copy);
+                free(data);
             }
-            entry->last = ++g_memory_clock;
-            ok = 1;
-        } else {
-            free(copy);
-            free(data);
+            break;
         }
-        break;
+        idx = (idx + 1u) & RN_MEMORY_CACHE_MASK;
     }
     pthread_mutex_unlock(&g_memory_mu);
     return ok;
@@ -690,34 +721,59 @@ static void memory_cache_store(uint64_t key, const rn_air_kernel_info *info, con
         if (resources->size) memcpy(resource_copy->data, resources->data, resources->size);
     }
     pthread_mutex_lock(&g_memory_mu);
-    rn_memory_entry *slot = NULL;
-    for (unsigned i = 0; i < RN_MEMORY_CACHE_SLOTS; i++) {
-        rn_memory_entry *entry = &g_memory_cache[i];
-        if (!entry->words) slot = entry;
-        else if (entry->key == key) {
+    // Check if key is already present via O(1) hash probe.
+    unsigned idx = memory_cache_bucket(key);
+    for (unsigned step = 0; step < RN_MEMORY_CACHE_SLOTS; step++) {
+        rn_memory_entry *entry = &g_memory_cache[idx];
+        if (entry->state == 0) break;
+        if (entry->state == 1 && entry->key == key) {
             entry->last = ++g_memory_clock;
             pthread_mutex_unlock(&g_memory_mu);
             free(copy);
             free(resource_copy);
             return;
         }
+        idx = (idx + 1u) & RN_MEMORY_CACHE_MASK;
     }
-    while (!slot || g_memory_bytes + bytes + resource_bytes > RN_MEMORY_CACHE_BYTES) {
+    while (g_memory_count >= RN_MEMORY_CACHE_MAX_LOAD || g_memory_bytes + bytes + resource_bytes > RN_MEMORY_CACHE_BYTES) {
         rn_memory_entry *oldest = NULL;
         for (unsigned i = 0; i < RN_MEMORY_CACHE_SLOTS; i++) {
             rn_memory_entry *entry = &g_memory_cache[i];
-            if (entry->words && (!oldest || entry->last < oldest->last)) oldest = entry;
+            if (entry->state == 1 && (!oldest || entry->last < oldest->last)) oldest = entry;
         }
+        if (!oldest) break;
         g_memory_bytes -= oldest->bytes;
         if (oldest->resources) g_memory_bytes -= sizeof(*oldest->resources) + oldest->resources->size;
         free(oldest->resources);
         free(oldest->words);
         oldest->words = NULL;
         oldest->resources = NULL;
-        slot = oldest;
+        oldest->state = 2;
+        g_memory_count--;
+        g_memory_tombstones++;
     }
-    *slot = (rn_memory_entry){key, ++g_memory_clock, bytes, copy, *info, resource_copy};
+    if (g_memory_tombstones > RN_MEMORY_CACHE_SLOTS / 4u)
+        memory_cache_rehash_locked();
+    idx = memory_cache_bucket(key);
+    rn_memory_entry *slot = NULL;
+    for (unsigned step = 0; step < RN_MEMORY_CACHE_SLOTS; step++) {
+        rn_memory_entry *entry = &g_memory_cache[idx];
+        if (entry->state != 1) {
+            if (entry->state == 2) g_memory_tombstones--;
+            slot = entry;
+            break;
+        }
+        idx = (idx + 1u) & RN_MEMORY_CACHE_MASK;
+    }
+    if (!slot) {
+        pthread_mutex_unlock(&g_memory_mu);
+        free(copy);
+        free(resource_copy);
+        return;
+    }
+    *slot = (rn_memory_entry){key, ++g_memory_clock, bytes, copy, *info, resource_copy, 1};
     g_memory_bytes += bytes + resource_bytes;
+    g_memory_count++;
     pthread_mutex_unlock(&g_memory_mu);
 }
 
@@ -1049,6 +1105,33 @@ int rn_air_dynamic_library_info(const char *dir, const void *data, size_t size, 
     return g_dynamic_library_info(data, size, name, namelen, err, errlen);
 }
 
+static uint64_t hash_links_and_libs(uint64_t h, const rn_air_linked_function *links, unsigned nlinks,
+                                    const rn_air_dynamic_library *libs, unsigned nlibs) {
+    h = rn_air_hash(h, &nlinks, sizeof(nlinks));
+    for (unsigned i = 0; i < nlinks; i++) {
+        h = rn_air_hash(h, &links[i].specialized, sizeof(links[i].specialized));
+        const char *nm = links[i].name ? links[i].name : "";
+        const char *ln = links[i].link_name ? links[i].link_name : "";
+        h = rn_air_hash(h, nm, strlen(nm) + 1);
+        h = rn_air_hash(h, ln, strlen(ln) + 1);
+        h = rn_air_hash(h, &links[i].bytes, sizeof(links[i].bytes));
+        if (links[i].bytes && links[i].bitcode) h = rn_air_hash(h, links[i].bitcode, links[i].bytes);
+        h = rn_air_hash(h, &links[i].nconsts, sizeof(links[i].nconsts));
+        for (uint32_t j = 0; j < links[i].nconsts; j++) {
+            h = rn_air_hash(h, &links[i].consts[j].index, sizeof(int32_t));
+            if (links[i].consts[j].name) h = rn_air_hash(h, links[i].consts[j].name, strlen(links[i].consts[j].name) + 1);
+            h = rn_air_hash(h, &links[i].consts[j].size, sizeof(uint32_t));
+            if (links[i].consts[j].size) h = rn_air_hash(h, links[i].consts[j].data, links[i].consts[j].size);
+        }
+    }
+    h = rn_air_hash(h, &nlibs, sizeof(nlibs));
+    for (unsigned i = 0; i < nlibs; i++) {
+        h = rn_air_hash(h, &libs[i].size, sizeof(libs[i].size));
+        if (libs[i].size && libs[i].data) h = rn_air_hash(h, libs[i].data, libs[i].size);
+    }
+    return h;
+}
+
 int rn_air_translate_compute_dynamic(const char *dir, const void *bitcode, size_t bytes, const char *entry,
     const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs,
     const rn_air_linked_function *links, unsigned nlinks, const rn_air_dynamic_library *libraries, unsigned nlibraries, rn_air_kernel_info *info,
@@ -1067,6 +1150,14 @@ int rn_air_translate_compute_dynamic(const char *dir, const void *bitcode, size_
         snprintf(err, errlen, "the AIR translator library does not support this compute link request");
         return 1;
     }
+    const int use_memory_cache = !getenv("RN_AIR_NO_CACHE") && !getenv("RN_AIR_NO_MEMORY_CACHE");
+    uint64_t key = 0;
+    if (use_memory_cache) {
+        key = cache_key(RN_AIR_KERNEL, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, NULL);
+        key = rn_air_hash(key, "CD01", 4);
+        key = hash_links_and_libs(key, links, nlinks, libraries, nlibraries);
+        if (memory_cache_load(key, info, spirv, spirv_bytes, blob)) return 0;
+    }
     // A linked pipeline depends on the definitions, aliases and constants in the descriptor.
     int rc = nlibraries ? g_translate_compute_dynamic(bitcode, bytes, entry, consts, nconsts, tgs, ntgs,
         links, nlinks, libraries, nlibraries, info, spirv, spirv_bytes, blob, err, errlen) :
@@ -1075,6 +1166,9 @@ int rn_air_translate_compute_dynamic(const char *dir, const void *bitcode, size_
     if (!rc && info->binding_count > RN_AIR_MAX_BINDINGS) {
         snprintf(err, errlen, "%s reports %u AIR bindings (capacity %u)", entry, info->binding_count, RN_AIR_MAX_BINDINGS);
         rc = 1;
+    }
+    if (!rc && use_memory_cache) {
+        memory_cache_store(key, info, *spirv, *spirv_bytes, (blob->size || blob->mip_count) ? blob : NULL);
     }
     if (rc) {
         if (*spirv) g_free(*spirv, *spirv_bytes);
@@ -1362,10 +1456,32 @@ int rn_air_translate_render_dynamic(const char *dir,
         snprintf(err, errlen, "the AIR translator does not support render dynamic libraries");
         return 1;
     }
+    const int use_memory_cache = !getenv("RN_AIR_NO_CACHE") && !getenv("RN_AIR_NO_MEMORY_CACHE") && vs_bitcode && fs_bitcode;
+    uint64_t vk = 0, fk = 0;
+    if (use_memory_cache) {
+        uint64_t kbase = render_pair_key(vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
+                                         fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts, rs);
+        kbase = rn_air_hash(kbase, "RD01", 4);
+        kbase = hash_links_and_libs(kbase, NULL, 0, vs_libraries, vs_nlibraries);
+        kbase = hash_links_and_libs(kbase, NULL, 0, fs_libraries, fs_nlibraries);
+        vk = kbase ^ 1ull;
+        fk = kbase ^ 2ull;
+        if (memory_cache_load(vk, vs_info, vs_spirv, vs_spirv_bytes, NULL)) {
+            if (memory_cache_load(fk, fs_info, fs_spirv, fs_spirv_bytes, NULL)) return 0;
+            rn_air_free(*vs_spirv, *vs_spirv_bytes);
+            *vs_spirv = NULL; *vs_spirv_bytes = 0;
+        }
+    }
     int status = g_translate_render_dynamic(vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
         fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts, rs, vs_libraries, vs_nlibraries, fs_libraries, fs_nlibraries,
         vs_info, vs_spirv, vs_spirv_bytes, fs_info, fs_spirv, fs_spirv_bytes, err, errlen);
-    if (!status && vs_info->binding_count <= RN_AIR_MAX_BINDINGS && fs_info->binding_count <= RN_AIR_MAX_BINDINGS) return 0;
+    if (!status && vs_info->binding_count <= RN_AIR_MAX_BINDINGS && fs_info->binding_count <= RN_AIR_MAX_BINDINGS) {
+        if (use_memory_cache) {
+            memory_cache_store(vk, vs_info, *vs_spirv, *vs_spirv_bytes, NULL);
+            memory_cache_store(fk, fs_info, *fs_spirv, *fs_spirv_bytes, NULL);
+        }
+        return 0;
+    }
     if (!status) snprintf(err, errlen, "a render stage reports more than %u AIR bindings", RN_AIR_MAX_BINDINGS);
     if (*vs_spirv) g_free(*vs_spirv, *vs_spirv_bytes);
     if (*fs_spirv) g_free(*fs_spirv, *fs_spirv_bytes);
@@ -1403,13 +1519,37 @@ int rn_air_translate_render_linked(const char *dir,
         snprintf(err, errlen, "the AIR translator does not support render linked functions");
         return 1;
     }
+    const int use_memory_cache = !getenv("RN_AIR_NO_CACHE") && !getenv("RN_AIR_NO_MEMORY_CACHE") && vs_bitcode;
+    uint64_t vk = 0, fk = 0;
+    if (use_memory_cache) {
+        uint64_t kbase = fs_bitcode
+            ? render_pair_key(vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
+                              fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts, rs)
+            : cache_key(RN_AIR_VERTEX, vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts, NULL, 0, rs);
+        kbase = rn_air_hash(kbase, "RL01", 4);
+        kbase = hash_links_and_libs(kbase, vs_links, vs_nlinks, vs_libraries, vs_nlibraries);
+        kbase = hash_links_and_libs(kbase, fs_links, fs_nlinks, fs_libraries, fs_nlibraries);
+        vk = kbase ^ 1ull;
+        fk = kbase ^ 2ull;
+        if (memory_cache_load(vk, vs_info, vs_spirv, vs_spirv_bytes, NULL)) {
+            if (!fs_bitcode || memory_cache_load(fk, fs_info, fs_spirv, fs_spirv_bytes, NULL)) return 0;
+            rn_air_free(*vs_spirv, *vs_spirv_bytes);
+            *vs_spirv = NULL; *vs_spirv_bytes = 0;
+        }
+    }
     int status = g_translate_render_linked(vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
         fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts, rs,
         vs_links, vs_nlinks, fs_links, fs_nlinks,
         vs_libraries, vs_nlibraries, fs_libraries, fs_nlibraries,
         vs_info, vs_spirv, vs_spirv_bytes, fs_info, fs_spirv, fs_spirv_bytes, err, errlen);
     if (!status && vs_info->binding_count <= RN_AIR_MAX_BINDINGS &&
-        (!fs_bitcode || fs_info->binding_count <= RN_AIR_MAX_BINDINGS)) return 0;
+        (!fs_bitcode || fs_info->binding_count <= RN_AIR_MAX_BINDINGS)) {
+        if (use_memory_cache) {
+            memory_cache_store(vk, vs_info, *vs_spirv, *vs_spirv_bytes, NULL);
+            if (fs_bitcode && *fs_spirv) memory_cache_store(fk, fs_info, *fs_spirv, *fs_spirv_bytes, NULL);
+        }
+        return 0;
+    }
     if (!status) snprintf(err, errlen, "a render stage reports more than %u AIR bindings", RN_AIR_MAX_BINDINGS);
     if (*vs_spirv) g_free(*vs_spirv, *vs_spirv_bytes);
     if (*fs_spirv) g_free(*fs_spirv, *fs_spirv_bytes);

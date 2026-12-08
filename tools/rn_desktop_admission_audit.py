@@ -27,13 +27,12 @@ DEFAULT_COMPUTE = os.path.join(ROOT, "RedNaviMTL", "compute.m")
 DEFAULT_REGISTRY = os.path.join(ROOT, "tests", "policy", "process_identity.json")
 
 # Processes that must stay out of the default allowlist until dedicated safety
-# and rendering gates pass (root/auth login surfaces and CoreImage-heavy agents).
+# and rendering gates pass (root/auth login surfaces).
 SAFETY_EXCLUDED_PROCESSES = (
     "loginwindow",
     "SecurityAgent",
     "efilogin-helper",
     "Installer Progress",
-    "WallpaperAgent",
 )
 
 # Tier-1 core macOS desktop UI processes verified against macOS 15.8.2.

@@ -58,6 +58,21 @@ static NSData *make_overlay(void) {
     return d;
 }
 
+// Single-channel glyph mask (bold rounded badge + cross, >35% coverage) used to verify A8/R8 icon compositing graphs.
+static NSData *make_glyph_mask(void) {
+    NSMutableData *d = [NSMutableData dataWithLength:W * H];
+    uint8_t *p = d.mutableBytes;
+    for (unsigned y = 0; y < H; y++)
+        for (unsigned x = 0; x < W; x++) {
+            const double dx = (x - W / 2.0) / (W * 0.42), dy = (y - H / 2.0) / (H * 0.42);
+            const double r = sqrt(dx * dx + dy * dy);
+            const BOOL ring = (r >= 0.45 && r <= 1.0);
+            const BOOL cross = (fabs(dx) < 0.25 && fabs(dy) < 0.85) || (fabs(dy) < 0.25 && fabs(dx) < 0.85);
+            p[y * W + x] = (ring || cross) ? 255 : 0;
+        }
+    return d;
+}
+
 static CIImage *image_of(NSData *bgra, CGColorSpaceRef space) {
     return [CIImage imageWithBitmapData:bgra bytesPerRow:W * 4 size:CGSizeMake(W, H) format:kCIFormatBGRA8 colorSpace:space];
 }
@@ -151,6 +166,23 @@ int main(int argc, char **argv) {
         CIImage *exposure = filtered(@"CIExposureAdjust", @{kCIInputImageKey: source, kCIInputEVKey: @0.6});
         CIImage *controls = filtered(@"CIColorControls", @{kCIInputImageKey: exposure, kCIInputSaturationKey: @0.6, kCIInputContrastKey: @1.1});
         CIImage *blurred = filtered(@"CIGaussianBlur", @{kCIInputImageKey: [source imageByClampingToExtent], kCIInputRadiusKey: @6});
+        NSData *glyphBytes = make_glyph_mask();
+        CIImage *a8Mask = [CIImage imageWithBitmapData:glyphBytes bytesPerRow:W size:CGSizeMake(W, H) format:kCIFormatA8 colorSpace:nil];
+        CGColorSpaceRef gray = CGColorSpaceCreateWithName(kCGColorSpaceGenericGrayGamma2_2);
+        CIImage *r8Mask = [CIImage imageWithBitmapData:glyphBytes bytesPerRow:W size:CGSizeMake(W, H) format:kCIFormatR8 colorSpace:gray];
+        CGColorSpaceRelease(gray);
+        CIImage *whiteFill = [[CIImage imageWithColor:[CIColor colorWithRed:1 green:1 blue:1 alpha:1]] imageByCroppingToRect:frame];
+        CIImage *goldFill = [[CIImage imageWithColor:[CIColor colorWithRed:1 green:0.85 blue:0.2 alpha:1]] imageByCroppingToRect:frame];
+        CIImage *shadowFill = [[CIImage imageWithColor:[CIColor colorWithRed:0 green:0 blue:0 alpha:0.6]] imageByCroppingToRect:frame];
+        CIImage *tintedGlyph = filtered(@"CISourceInCompositing", @{kCIInputImageKey: whiteFill, kCIInputBackgroundImageKey: a8Mask});
+        CIImage *glyphShadow = [filtered(@"CIGaussianBlur", @{
+            kCIInputImageKey: filtered(@"CISourceInCompositing", @{kCIInputImageKey: shadowFill, kCIInputBackgroundImageKey: a8Mask}),
+            kCIInputRadiusKey: @6
+        }) imageByCroppingToRect:frame];
+        CIImage *iconGlyphComp = filtered(@"CISourceOverCompositing", @{
+            kCIInputImageKey: tintedGlyph,
+            kCIInputBackgroundImageKey: filtered(@"CISourceOverCompositing", @{kCIInputImageKey: glyphShadow, kCIInputBackgroundImageKey: source})
+        });
         // name, image, 1 when the filter must change the input
         NSArray<NSArray *> *cases = @[
             @[@"source", source, @0],
@@ -168,6 +200,9 @@ int main(int argc, char **argv) {
             @[@"chain-blur-over-matrix", filtered(@"CIColorMatrix", @{
                 kCIInputImageKey: filtered(@"CISourceOverCompositing", @{kCIInputImageKey: overlay, kCIInputBackgroundImageKey: [blurred imageByCroppingToRect:frame]}),
                 @"inputRVector": [CIVector vectorWithX:0 Y:1 Z:0 W:0], @"inputGVector": [CIVector vectorWithX:0 Y:0 Z:1 W:0], @"inputBVector": [CIVector vectorWithX:1 Y:0 Z:0 W:0]}), @1],
+            @[@"icon-a8-alpha-mask", filtered(@"CIBlendWithAlphaMask", @{kCIInputImageKey: whiteFill, kCIInputBackgroundImageKey: source, kCIInputMaskImageKey: a8Mask}), @1],
+            @[@"icon-r8-luma-mask", filtered(@"CIBlendWithMask", @{kCIInputImageKey: goldFill, kCIInputBackgroundImageKey: source, kCIInputMaskImageKey: r8Mask}), @1],
+            @[@"icon-glyph-shadow-over", iconGlyphComp, @1],
         ];
 
         const char *tol = getenv("RN_CI_TOLERANCE");

@@ -26,7 +26,12 @@ _Static_assert(RN_UC_SMU_TELEMETRY == 37 && RN_UC_SMU_DPM_SET == 38, "SMU select
 _Static_assert(RN_CAP_GPU_CLOCK == 1 && RN_CAP_PRT == 2 && RN_CAP_SHARE == 4 &&
                RN_CAP_SMU_TELEMETRY == 8 && RN_CAP_SMU_DPM_SET == 16 &&
                RN_CAP_DISPLAY_ROLE == 32 && RN_CAP_DISPLAY_ROLE_ENFORCED == 64 &&
-               RN_CAP_SHARED_SURFACE == 128, "Capability bits");
+               RN_CAP_SHARED_SURFACE == 128 && RN_CAP_DCN_ASYNC_FENCE == 256 &&
+               RN_CAP_VA_MTYPE_UC == 512 && RN_CAP_COMPUTE_CHAIN == 1024, "Capability bits");
+_Static_assert(RN_VA_MAP_PRT == 1 && RN_VA_MAP_REPLACE == 2 &&
+               RN_VA_MAP_CLEAR == 4 && RN_VA_MAP_MTYPE_UC == 8, "VA map flags");
+_Static_assert(RN_DCN_FINISH_ABORT == 0 && RN_DCN_FINISH_READY == 1 &&
+               RN_DCN_FINISH_PENDING_GPU == 2, "DCN finish states");
 _Static_assert(RN_SHARED_SURFACE_GRANT_TAG == ((1ull << 62) | (1ull << 61)), "Hardened shared-surface grant tag");
 _Static_assert(RN_SHARED_SURF_FLAG_CONSUMER_ACTIVE == 1, "Shared-surface consumer-active flag");
 _Static_assert(RN_INFO_SCANOUT_THIRD_SLOT == 1, "INFO request flag");

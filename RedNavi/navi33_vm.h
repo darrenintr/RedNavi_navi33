@@ -104,7 +104,7 @@ public:
         for (uint32_t p = 0; p < kPoolPages; p++) {
             if (owner_[p]) continue;
             owner_[p] = static_cast<uint8_t>(owner + 1);
-            leafEntries_[p] = 0;
+            clearPageMeta_(p);
             freePages_--;
             *page = p;
             return true;
@@ -122,6 +122,84 @@ public:
         used -= static_cast<uint16_t>(entries);
         return used == 0;
     }
+    // Host-RAM 512-bit leaf occupancy bitmap: tracks occupied PTE slots without
+    // reading back from write-combined BAR0 on every map/unmap page.
+    uint32_t markLeafRange(uint32_t page, uint32_t first, uint32_t count) {
+        if (page >= kPoolPages || first >= kLeafEntries || !count) return 0u;
+        const uint32_t end = (count > kLeafEntries - first) ? kLeafEntries : (first + count);
+        uint32_t added = 0u;
+        uint32_t cur = first;
+        while (cur < end) {
+            const uint32_t word = cur >> 6;
+            const uint32_t bit = cur & 63u;
+            const uint32_t take = (end - cur) < (64u - bit) ? (end - cur) : (64u - bit);
+            const uint64_t mask = (take == 64u) ? ~0ull : (((1ull << take) - 1ull) << bit);
+            const uint64_t prev = leafOcc_[page][word];
+            const uint64_t newly = mask & ~prev;
+            if (newly) {
+                leafOcc_[page][word] = prev | mask;
+                added += static_cast<uint32_t>(__builtin_popcountll(newly));
+            }
+            cur += take;
+        }
+        if (added) leafEntries_[page] += static_cast<uint16_t>(added);
+        return added;
+    }
+    void markAllLeafEntries(uint32_t page) {
+        if (page >= kPoolPages) return;
+        for (uint32_t w = 0; w < 8u; w++) leafOcc_[page][w] = ~0ull;
+        leafEntries_[page] = static_cast<uint16_t>(kLeafEntries);
+        frag64kMask_[page] = 0u;
+    }
+    bool clearLeafRange(uint32_t page, uint32_t first, uint32_t count, uint32_t *clearedOut = nullptr) {
+        if (clearedOut) *clearedOut = 0u;
+        if (page >= kPoolPages || first >= kLeafEntries || !count) return false;
+        const uint32_t end = (count > kLeafEntries - first) ? kLeafEntries : (first + count);
+        uint32_t cleared = 0u;
+        uint32_t cur = first;
+        while (cur < end) {
+            const uint32_t word = cur >> 6;
+            const uint32_t bit = cur & 63u;
+            const uint32_t take = (end - cur) < (64u - bit) ? (end - cur) : (64u - bit);
+            const uint64_t mask = (take == 64u) ? ~0ull : (((1ull << take) - 1ull) << bit);
+            const uint64_t prev = leafOcc_[page][word];
+            const uint64_t hit = prev & mask;
+            if (hit) {
+                leafOcc_[page][word] = prev & ~mask;
+                cleared += static_cast<uint32_t>(__builtin_popcountll(hit));
+            }
+            cur += take;
+        }
+        if (clearedOut) *clearedOut = cleared;
+        if (!cleared) return false;
+        if (cleared >= leafEntries_[page]) {
+            leafEntries_[page] = 0;
+            frag64kMask_[page] = 0u;
+            return true;
+        }
+        leafEntries_[page] -= static_cast<uint16_t>(cleared);
+        return false;
+    }
+    bool isLeafSlotOccupied(uint32_t page, uint32_t slot) const {
+        if (page >= kPoolPages || slot >= kLeafEntries) return false;
+        return (leafOcc_[page][slot >> 6] & (1ull << (slot & 63u))) != 0ull;
+    }
+    uint16_t leafEntryCount(uint32_t page) const {
+        return page < kPoolPages ? leafEntries_[page] : 0u;
+    }
+    // Tracks which aligned 16-entry (64 KiB) groups in a leaf PTB carry AMDGPU_PTE_FRAG(4).
+    void setFrag64kGroup(uint32_t page, uint32_t group) {
+        if (page < kPoolPages && group < 32u) frag64kMask_[page] |= (1u << group);
+    }
+    void clearFrag64kGroup(uint32_t page, uint32_t group) {
+        if (page < kPoolPages && group < 32u) frag64kMask_[page] &= ~(1u << group);
+    }
+    bool hasFrag64kGroup(uint32_t page, uint32_t group) const {
+        return page < kPoolPages && group < 32u && (frag64kMask_[page] & (1u << group)) != 0u;
+    }
+    uint32_t frag64kMask(uint32_t page) const {
+        return page < kPoolPages ? frag64kMask_[page] : 0u;
+    }
     // One page of `owner` goes back to the pool: the table it held is not
     // in the tree any more (checkpoint 0.0.100). Only the owner of the
     // page may give it back.
@@ -129,7 +207,7 @@ public:
         if (owner < kFirstVmid || owner > kMaxOwner || page >= kPoolPages) return false;
         if (owner_[page] != static_cast<uint8_t>(owner + 1)) return false;
         owner_[page] = 0;
-        leafEntries_[page] = 0;
+        clearPageMeta_(page);
         freePages_++;
         return true;
     }
@@ -140,7 +218,7 @@ public:
         for (uint32_t p = 0; p < kPoolPages; p++) {
             if (owner_[p] == static_cast<uint8_t>(owner + 1)) {
                 owner_[p] = 0;
-                leafEntries_[p] = 0;
+                clearPageMeta_(p);
                 freePages_++;
             }
         }
@@ -154,7 +232,7 @@ public:
         for (uint32_t p = 0; p < kPoolPages; p++) {
             if (owner_[p] == static_cast<uint8_t>(owner + 1)) {
                 owner_[p] = kQuarantinedOwner;
-                leafEntries_[p] = 0;
+                clearPageMeta_(p);
                 held++;
             }
         }
@@ -174,7 +252,7 @@ public:
         for (uint32_t p = 0; p < kPoolPages; p++) {
             if (owner_[p] == kQuarantinedOwner) {
                 owner_[p] = 0;
-                leafEntries_[p] = 0;
+                clearPageMeta_(p);
                 freePages_++;
                 reclaimed++;
             }
@@ -194,13 +272,20 @@ public:
     void reset() {
         for (uint32_t p = 0; p < kPoolPages; p++) {
             owner_[p] = 0;
-            leafEntries_[p] = 0;
+            clearPageMeta_(p);
         }
         freePages_ = kPoolPages;
     }
 private:
+    void clearPageMeta_(uint32_t page) {
+        leafEntries_[page] = 0;
+        frag64kMask_[page] = 0u;
+        for (uint32_t w = 0; w < 8u; w++) leafOcc_[page][w] = 0ull;
+    }
     uint8_t owner_[kPoolPages] {0};
     uint16_t leafEntries_[kPoolPages] {0};
+    uint32_t frag64kMask_[kPoolPages] {0};
+    uint64_t leafOcc_[kPoolPages][8] {};
     uint32_t freePages_ = kPoolPages;
 };
 
@@ -242,11 +327,26 @@ constexpr uint64_t directoryEntry(uint64_t nextTable) { return nextTable | 1ull;
 //   AMDGPU_PTE_PRT  = bit 51 (unbacked sparse/PRT huge range)
 constexpr uint32_t kHugePages = 512u;
 constexpr uint64_t kHugeBytes = static_cast<uint64_t>(kHugePages) * kPage; // 2 MiB
+constexpr uint32_t kFrag64kPages = 16u;
+constexpr uint64_t kFrag64kBytes = static_cast<uint64_t>(kFrag64kPages) * kPage; // 64 KiB
+constexpr uint32_t kFrag64kShift = 4u; // AMDGPU_PTE_FRAG(4): 2^4 * 4 KiB = 64 KiB
+constexpr uint64_t kFragMask = 0x1full << 7;
+constexpr uint64_t kFrag64kBits = static_cast<uint64_t>(kFrag64kShift) << 7;
 constexpr uint64_t kPdePteBit = 1ull << 54;
 constexpr uint64_t kPtePrtBit = 1ull << 51;
 constexpr uint64_t kPteLogBit = 1ull << 55;
 constexpr uint64_t kHugeFragBits = 9ull << 7; // AMDGPU_PTE_FRAG(9)
 constexpr uint64_t kHugeAddrMask = 0x0000FFFFFFE00000ull; // bits 47:21 (2 MiB aligned)
+
+constexpr bool canMapFrag64kVram(uint64_t vaPage, uint32_t remainingPages, uint64_t vramOff) {
+    return (vaPage & (kFrag64kPages - 1u)) == 0ull &&
+           remainingPages >= kFrag64kPages &&
+           (vramOff & (kFrag64kBytes - 1ull)) == 0ull;
+}
+
+constexpr uint64_t clearPteFrag(uint64_t pte) {
+    return pte & ~kFragMask;
+}
 
 constexpr bool isHugePde(uint64_t entry) {
     return (entry & kPdePteBit) != 0ull;

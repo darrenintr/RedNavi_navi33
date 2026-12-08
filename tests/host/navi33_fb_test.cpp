@@ -37,6 +37,10 @@ int main() {
           "without the slot nothing is published");
     check(rn_navi33::fb::decide(true, true, true, false) == rn_navi33::fb::kPublishNoGeometry,
           "without the geometry nothing is published");
+    check(rn_navi33::fb::decide(true, true, true, true, false) == rn_navi33::fb::kPublishProbeNotReady,
+          "while probe start holds PCI arbitration lock nothing is published");
+    check(rn_navi33::fb::decide(true, true, true, true, true) == rn_navi33::fb::kPublishOk,
+          "once probe start completes publishing proceeds");
 
     // The detailed timing of the mode on the wire, from the "fb-timing" bytes of the RX 7600 (CEA 1080p60).
     static const uint8_t wireTiming[32] = {

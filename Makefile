@@ -182,7 +182,7 @@ $(ACCELKEXT): $(OUT)/accel_kern_accel.o $(OUT)/accel_kern_info.o RedNaviAccel/In
 	@echo "built $(ACCELKEXT)"
 
 # RedNaviAccel2 (M6): the same family dependency, but the family's own start() runs (docs/M6_ACCELERATOR_STUDY.md).
-$(OUT)/accel2_kern_accel2.o: RedNaviAccel2/kern_accel2.cpp RedNaviAccel/IOGraphicsAccelerator2.h RedNaviAccel2/stubs.inc $(wildcard RedNaviAccel2/*.h)
+$(OUT)/accel2_kern_accel2.o: RedNaviAccel2/kern_accel2.cpp RedNaviAccel/IOGraphicsAccelerator2.h RedNaviAccel2/stubs.inc RedNavi/rn_accel_perf_stats.h $(wildcard RedNaviAccel2/*.h)
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -579,6 +579,8 @@ endif
 	./build/navi33_facts_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_fb_test.cpp -o build/navi33_fb_test
 	./build/navi33_fb_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNaviAccel2 tests/host/rn_accel2_bringup_test.cpp -o build/rn_accel2_bringup_test
+	./build/rn_accel2_bringup_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_modeset_test.cpp -o build/navi33_modeset_test
 	./build/navi33_modeset_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_vbios_display_test.cpp -o build/navi33_vbios_display_test
@@ -591,6 +593,12 @@ endif
 	./build/rn_dcn_lab_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn_scanout_queue_test.cpp -o build/navi33_dcn_scanout_queue_test
 	./build/navi33_dcn_scanout_queue_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_sync_order_test.cpp -o build/rn_sync_order_test
+	./build/rn_sync_order_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_gfx_prio_test.cpp -o build/rn_gfx_prio_test
+	./build/rn_gfx_prio_test
+	cc -std=c11 -Wall -Wextra -Werror -IRedNaviMTL tests/host/rn_shared_direct_test.c -o build/rn_shared_direct_test
+	./build/rn_shared_direct_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p1_test.cpp -o build/navi33_p1_test
 	./build/navi33_p1_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi -Imesa-bridge/include tests/host/navi33_p2_test.cpp -o build/navi33_p2_test
@@ -812,6 +820,8 @@ endif
 	./build/navi33_gfxoff_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_gfx_cg_test.cpp -o build/navi33_gfx_cg_test
 	./build/navi33_gfx_cg_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_accel_perf_stats_test.cpp -o build/rn_accel_perf_stats_test
+	./build/rn_accel_perf_stats_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_present_pacing_test.cpp -o build/navi33_present_pacing_test
 	./build/navi33_present_pacing_test
 	$(CC) -std=c11 -Wall -Wextra -Werror -Itools tests/host/rn_frame_stats_test.c -o build/rn_frame_stats_test

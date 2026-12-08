@@ -1368,14 +1368,16 @@ static void test_gate_policy(void) {
     // RN_METAL_COMPUTE admits unless rednavi-off or gate=0.
     assert(rn_gate_eval(NO, YES, 1, NO, RN_SHARED_ON_MISSING));
     assert(rn_gate_eval(NO, YES, -1, NO, RN_SHARED_ON_MISSING));
-    // Default (no boot-arg): allowlist admitted; EPERM/ENOENT fail CLOSED for non-allowlisted processes.
+    // Default (no boot-arg): global Metal (same as gate=2), still respecting rednavi-off,
+    // per-process denylist (!Name / rednavi-deny), and boot/auth daemon exclusions.
     assert(rn_gate_eval(NO, NO, -1, YES, RN_SHARED_ON_DENIED));
     assert(rn_gate_eval(NO, NO, -1, YES, RN_SHARED_ON_MISSING));
-    assert(!rn_gate_eval(NO, NO, -1, NO, RN_SHARED_ON_DENIED));
-    assert(!rn_gate_eval(NO, NO, -1, NO, RN_SHARED_ON_MISSING));
-    assert(!rn_gate_eval(NO, NO, -1, NO, RN_SHARED_ON_UNLISTED));
+    assert(rn_gate_eval(NO, NO, -1, NO, RN_SHARED_ON_DENIED));
+    assert(rn_gate_eval(NO, NO, -1, NO, RN_SHARED_ON_MISSING));
+    assert(rn_gate_eval(NO, NO, -1, NO, RN_SHARED_ON_UNLISTED));
     assert(rn_gate_eval(NO, NO, -1, NO, RN_SHARED_ON_LISTED));
     assert(rn_gate_eval(NO, NO, -1, NO, RN_SHARED_ON_EMPTY));
+    assert(!rn_gate_eval_safe(NO, NO, -1, NO, YES, RN_SHARED_ON_MISSING, RN_SHARED_ON_MISSING));
 
     // 3. Single-source allowlist: bundle file is authoritative when openable, compiled fallback when missing.
     char tmpPath[128];
@@ -1397,7 +1399,7 @@ static void test_gate_policy(void) {
     assert(rn_read_shared_on_state(tmpPath, "CustomOnlyApp") == RN_SHARED_ON_INVALID);
     assert(!rn_gate_allowlist_lookup("CustomOnlyApp", tmpPath));
     assert(!rn_gate_allowlist_lookup("WindowServer", tmpPath));
-    assert(!rn_gate_eval(NO, NO, -1, NO, RN_SHARED_ON_INVALID));
+    assert(!rn_gate_eval(NO, NO, 1, NO, RN_SHARED_ON_INVALID));
 
     tf = fopen(tmpPath, "w");
     assert(tf);
@@ -1420,6 +1422,10 @@ static void test_gate_policy(void) {
         "Finder", "Dock", "com.apple.dock.extra", "DockHelper",
         "ControlCenter", "NotificationCenter", "Spotlight",
         "System Settings", "Terminal", "WindowManager",
+        "iconservicesagent", "WallpaperAgent", "WallpaperAerialsExtension",
+        "WallpaperVideoExtension", "WallpaperDynamicExtension",
+        "WallpaperImageExtension", "WallpaperGradientExtension",
+        "NeptuneOneWallpaper",
     };
     for (size_t i = 0; i < sizeof(tier1Ui) / sizeof(tier1Ui[0]); i++) {
         assert(rn_gate_allowlist_lookup(tier1Ui[i], "/nonexistent/rednavi/allowlist.txt"));
@@ -1427,7 +1433,7 @@ static void test_gate_policy(void) {
     }
     const char *const excludedAgents[] = {
         "loginwindow", "SecurityAgent", "efilogin-helper",
-        "Installer Progress", "WallpaperAgent", "screencaptureui",
+        "Installer Progress", "screencaptureui",
     };
     for (size_t i = 0; i < sizeof(excludedAgents) / sizeof(excludedAgents[0]); i++) {
         assert(!rn_gate_allowlist_lookup(excludedAgents[i], "/nonexistent/rednavi/allowlist.txt"));
@@ -1449,14 +1455,16 @@ static void test_gate_policy(void) {
     assert(rn_gate_allowlist_lookup("Terminal", tmpPath));
     unlink(tmpPath);
 
-    // Negation-only rednavi-on must NOT act like an empty file (which admits all under gate=-1).
+    // Negation-only rednavi-on excludes named processes under both gate=1 and global default (-1),
+    // and does not grant unlisted processes access under allowlist mode (gate=1).
     tf = fopen(tmpPath, "w");
     assert(tf);
     fputs("!BadApp\n", tf);
     fclose(tf);
     assert(rn_read_shared_on_state(tmpPath, "BadApp") == RN_SHARED_ON_EXCLUDED);
     assert(rn_read_shared_on_state(tmpPath, "OtherApp") == RN_SHARED_ON_UNLISTED);
-    assert(!rn_gate_eval(NO, NO, -1, NO, rn_read_shared_on_state(tmpPath, "OtherApp")));
+    assert(!rn_gate_eval(NO, NO, -1, NO, rn_read_shared_on_state(tmpPath, "BadApp")));
+    assert(!rn_gate_eval(NO, NO, 1, NO, rn_read_shared_on_state(tmpPath, "OtherApp")));
     assert(rn_gate_eval(NO, NO, -1, YES, rn_read_shared_on_state(tmpPath, "WindowServer")));
     unlink(tmpPath);
 
@@ -1574,13 +1582,13 @@ static void test_chromium_gpu_admission(char *executable, char *const envp[]) {
     assert(rn_gate_chromium_gpu_lookup("MiniMax Code Helper", tmpPath, 3, gpu));
     unlink(tmpPath);
 
-    // 4. The hit admits under rednavi_mtl_gate=1 and under the default gate, and every refusal of a listed process refuses it.
+    // 4. The hit admits under rednavi_mtl_gate=1 and under the global default gate, and every refusal of a listed process refuses it.
     const BOOL hit = rn_gate_chromium_gpu_lookup("Devin Helper", none, 3, gpu);
     const BOOL miss = rn_gate_chromium_gpu_lookup("Devin Helper (Renderer)", none, 3, renderer);
     assert(rn_gate_eval_safe(NO, NO, 1, hit, NO, RN_SHARED_ON_DENIED, RN_SHARED_ON_DENIED));
     assert(rn_gate_eval_safe(NO, NO, -1, hit, NO, RN_SHARED_ON_MISSING, RN_SHARED_ON_MISSING));
     assert(!rn_gate_eval_safe(NO, NO, 1, miss, NO, RN_SHARED_ON_DENIED, RN_SHARED_ON_DENIED));
-    assert(!rn_gate_eval_safe(NO, NO, -1, miss, NO, RN_SHARED_ON_MISSING, RN_SHARED_ON_MISSING));
+    assert(rn_gate_eval_safe(NO, NO, -1, miss, NO, RN_SHARED_ON_MISSING, RN_SHARED_ON_MISSING));
     assert(!rn_gate_eval_safe(YES, NO, 1, hit, NO, RN_SHARED_ON_MISSING, RN_SHARED_ON_MISSING));      // /Users/Shared/rednavi-off
     assert(!rn_gate_eval_safe(NO, NO, 0, hit, NO, RN_SHARED_ON_MISSING, RN_SHARED_ON_MISSING));       // rednavi_mtl_gate=0
     assert(!rn_gate_eval_safe(NO, NO, 1, hit, NO, RN_SHARED_ON_MISSING, RN_SHARED_ON_LISTED));        // /Users/Shared/rednavi-deny

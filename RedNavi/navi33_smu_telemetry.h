@@ -646,6 +646,18 @@ inline bool queryHotspotTempC(const Transport &tx, uint32_t &outHotspotC, bool &
     return true;
 }
 
+/** Lightweight full metrics sample for the governor + Activity Monitor cache: same single
+ *  TransferTableSmu2Dram(kTableSmuMetrics) message, decoding clocks/temps/power/fan from VRAM. */
+inline bool queryGovernorMetrics(const Transport &tx, MetricsSnapshot &out) {
+    out = MetricsSnapshot{};
+    if (!tx.send || !tx.readDword || !tx.driverDramMc) return false;
+    out.metricsRc = detail::transferTableSmu2Dram(tx, kTableSmuMetrics, out.smuTimedOut);
+    if (out.smuTimedOut || out.metricsRc != 0) return false;
+    decodeSmuMetrics(tx, out);
+    out.valid = true;
+    return true;
+}
+
 /** Query ComboPPTable and OverDriveTable read-only baselines. */
 inline StaticTablesSnapshot queryStaticTables(const Transport &tx) {
     StaticTablesSnapshot out{};

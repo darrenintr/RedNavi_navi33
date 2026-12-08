@@ -103,6 +103,32 @@ static void interleavedDestinations() {
     assert(lru.knows(100) && lru.knows(200) && !lru.knows(101));
 }
 
+static void asyncPendingFenceSlots() {
+    rn_dcn_scanout::Queue queue;
+    queue.setCount(3);
+    queue.observe(42);
+    uint64_t t1 = 0, t2 = 0;
+    const uint32_t s1 = queue.acquire(42, 0, t1);
+    assert(s1 == 1);
+    // Reject invalid fence owner/seq.
+    assert(!queue.finishPending(s1, t1, 7, 0, 0x80000001u));
+    assert(!queue.finishPending(s1, t1, 7, 3, 0));
+    // Valid pending GPU fence attaches owner+seq to the completed lease.
+    assert(queue.finishPending(s1, t1, 7, 3, 0x80000005u));
+    uint32_t owner = 0, seq = 0;
+    assert(queue.slotFence(s1, owner, seq) && owner == 3 && seq == 0x80000005u);
+    // Busy mask with armed surface keeps the armed slot protected.
+    const uint32_t s2 = queue.acquire(42, busyMask(0, 0, s1), t2);
+    assert(s2 == 2);
+    assert(queue.finish(s2, t2, 8, true));
+    assert(!queue.slotFence(s2, owner, seq));
+    // Taking s1 returns its attached fence (owner, seq) and clears the slot.
+    owner = seq = 0;
+    assert(queue.take(42, 7, &owner, &seq) == s1);
+    assert(owner == 3 && seq == 0x80000005u);
+    assert(!queue.slotFence(s1, owner, seq));
+}
+
 int main() {
     assert(!rn_dcn_scanout::holdLastFrame(false, 1));
     assert(!rn_dcn_scanout::holdLastFrame(true, 0));
@@ -112,6 +138,7 @@ int main() {
     twoSlots();
     threeSlots();
     interleavedDestinations();
+    asyncPendingFenceSlots();
     rn_dcn_scanout::AsyncHealth health;
     // A few startup misses should not affect the next measurement window.
     for (unsigned i = 0; i < 32; i++) assert(!health.shouldFallBack(i >= 15));
@@ -138,5 +165,17 @@ int main() {
     assert(nextVBlankDeadline(100, 98, 16, 10, 2) == 112);
     assert(nextVBlankDeadline(112, 100, 16, 0, 2) == 128);
     assert(nextVBlankDeadline(120, 100, 16, 0, 2) == 136);
+    using rn_dcn_scanout::isFullSurfaceDirectEligible;
+    using rn_dcn_scanout::validAcquireDims;
+    assert(isFullSurfaceDirectEligible(1920, 1080, 0, 0, 1920, 1080, 1920, 1080));
+    assert(isFullSurfaceDirectEligible(3200, 1800, 0, 0, 3200, 1800, 1920, 1080));
+    assert(!isFullSurfaceDirectEligible(8192, 4320, 0, 0, 1920, 1080, 1920, 1080));
+    assert(!isFullSurfaceDirectEligible(3840, 2160, 100, 0, 3740, 2160, 1920, 1080));
+    assert(!isFullSurfaceDirectEligible(0, 1080, 0, 0, 0, 1080, 1920, 1080));
+    assert(validAcquireDims(1920, 1080));
+    assert(validAcquireDims(3200, 1800));
+    assert(validAcquireDims(7680, 4320));
+    assert(!validAcquireDims(32, 32));
+    assert(!validAcquireDims(20000, 1080));
     std::puts("DCN scanout queue: destination, seed, exclusive slot, GPU completion and stale lease checks passed");
 }

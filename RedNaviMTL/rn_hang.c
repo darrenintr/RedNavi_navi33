@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -19,9 +20,9 @@
 
 struct rn_hang {
     pthread_mutex_t lock;
-    void *current;                             // the records of the command buffer that is in flight
-    uint64_t counter;                          // the number the recorder gives to the command buffers
-    uint64_t current_number;
+    _Atomic(void *) current;                   // the records of the command buffer that is in flight
+    _Atomic uint64_t counter;                  // the number the recorder gives to the command buffers
+    _Atomic uint64_t current_number;
     char state[RN_HANG_STATE_LINES][RN_HANG_STATE_TEXT];
     unsigned nstate;
     unsigned dropped;                          // the lines of the state of the card that did not fit
@@ -86,12 +87,19 @@ static void rn_hang_state_line(char *buf, size_t size, const char *name, const c
 
 // Puts the digest of a submission into the buffer of the recorder. A digest that does not fit is cut and marked.
 static void rn_hang_digest_line(char *buf, size_t size, const char *digest) {
-    const int n = snprintf(buf, size, "%s", digest ? digest : "");
-    if (n < 0) {
+    if (!size) return;
+    if (!digest || !digest[0]) {
         buf[0] = 0;
         return;
     }
-    if ((size_t)n >= size) rn_hang_mark_cut(buf, size);
+    const size_t n = strnlen(digest, size);
+    if (n < size) {
+        memcpy(buf, digest, n + 1);
+        return;
+    }
+    memcpy(buf, digest, size - 1);
+    buf[size - 1] = 0;
+    rn_hang_mark_cut(buf, size);
 }
 
 // Puts the note that says that the file of the dump is not whole into the file. It is the last thing in the file, and it can fail too.
@@ -105,7 +113,8 @@ static int rn_hang_dump_to(rn_hang *h, FILE *f, const struct timespec *ts, int t
     void *records = NULL;
 
     pthread_mutex_lock(&h->lock);
-    records = h->current;
+    records = atomic_load_explicit(&h->current, memory_order_acquire);
+    const uint64_t curNum = atomic_load_explicit(&h->current_number, memory_order_acquire);
     rn_hang_line(f, &failed, "rednavi hang dump\n");
     rn_hang_line(f, &failed, "pid %d\n", (int)getpid());
     if (time_known)
@@ -113,7 +122,7 @@ static int rn_hang_dump_to(rn_hang *h, FILE *f, const struct timespec *ts, int t
     else
         rn_hang_line(f, &failed, "time unknown\n");
     rn_hang_line(f, &failed, "serial %llu\n", (unsigned long long)serial);
-    rn_hang_line(f, &failed, "recorder number %llu\n", (unsigned long long)h->current_number);
+    rn_hang_line(f, &failed, "recorder number %llu\n", (unsigned long long)curNum);
     rn_hang_line(f, &failed, "wait %s\n", wait_path ? wait_path : "-");
     rn_hang_line(f, &failed, "wait result %d\n", wait_result);
     rn_hang_line(f, &failed, "recovery result %d\n", recovered);
@@ -159,25 +168,19 @@ void rn_hang_destroy(rn_hang *h) {
 
 void rn_hang_set_current(rn_hang *h, void *records) {
     if (!h) return;
-    pthread_mutex_lock(&h->lock);
-    h->current = records;
-    h->current_number = ++h->counter;
-    pthread_mutex_unlock(&h->lock);
+    atomic_store_explicit(&h->current, records, memory_order_release);
+    const uint64_t num = atomic_fetch_add_explicit(&h->counter, 1, memory_order_relaxed) + 1;
+    atomic_store_explicit(&h->current_number, num, memory_order_release);
 }
 
 void rn_hang_clear_current(rn_hang *h) {
     if (!h) return;
-    pthread_mutex_lock(&h->lock);
-    h->current = NULL;
-    pthread_mutex_unlock(&h->lock);
+    atomic_store_explicit(&h->current, NULL, memory_order_release);
 }
 
 uint64_t rn_hang_current_number(const rn_hang *h) {
     if (!h) return 0;
-    pthread_mutex_lock((pthread_mutex_t *)&h->lock);
-    const uint64_t number = h->current_number;
-    pthread_mutex_unlock((pthread_mutex_t *)&h->lock);
-    return number;
+    return atomic_load_explicit(&h->current_number, memory_order_acquire);
 }
 
 void rn_hang_clear_state(rn_hang *h) {
@@ -203,9 +206,10 @@ void rn_hang_state(rn_hang *h, const char *name, const char *value) {
 
 void rn_hang_submit(rn_hang *h, const char *digest) {
     if (!h) return;
+    const uint64_t num = atomic_load_explicit(&h->counter, memory_order_acquire);
     pthread_mutex_lock(&h->lock);
     rn_hang_digest_line(h->digests[h->next], RN_HANG_TEXT, digest);
-    h->numbers[h->next] = h->counter;
+    h->numbers[h->next] = num;
     h->next = (h->next + 1) % RN_HANG_HISTORY;
     if (h->count < RN_HANG_HISTORY) h->count++;
     pthread_mutex_unlock(&h->lock);

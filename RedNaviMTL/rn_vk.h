@@ -245,17 +245,29 @@ rn_vk_image *rn_vk_image_create_buffer_view(rn_vk *vk, rn_vk_buffer *buffer, int
 // 2D/2D_ARRAY view of one or more Z slices of a 3D image (for depthPlane render attachments).
 rn_vk_image *rn_vk_image_view_3d_slice(rn_vk *vk, rn_vk_image *image, int format, const unsigned swizzle[4],
     uint32_t level, uint32_t z_slice, uint32_t z_count);
+#define RN_VK_IMG_USAGE_UNKNOWN           0u
+#define RN_VK_IMG_USAGE_SHADER_READ       (1u << 0)
+#define RN_VK_IMG_USAGE_SHADER_WRITE      (1u << 1)
+#define RN_VK_IMG_USAGE_RENDER_TARGET     (1u << 2)
+#define RN_VK_IMG_USAGE_PIXEL_FORMAT_VIEW (1u << 4)
+
 rn_vk_image *rn_vk_image_create_layout(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t depth,
     uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type type);
 rn_vk_image *rn_vk_image_create_layout_swizzle(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t depth,
     uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type type, const unsigned swizzle[4]);
+rn_vk_image *rn_vk_image_create_layout_usage(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t depth,
+    uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type type, const unsigned swizzle[4], uint32_t mtl_usage);
 rn_vk_image *rn_vk_image_create_private_swizzle(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t depth,
     uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type type, const unsigned swizzle[4]);
+rn_vk_image *rn_vk_image_create_private_usage(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t depth,
+    uint32_t samples, uint32_t levels, uint32_t layers, rn_vk_image_type type, const unsigned swizzle[4], uint32_t mtl_usage);
 rn_vk_image *rn_vk_image_create_surface(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t surface_id);
 rn_vk_image *rn_vk_image_create_surface_plane(rn_vk *vk, int format, uint32_t width, uint32_t height,
     uint32_t surface_id, uint32_t plane, size_t pitch);
 rn_vk_image *rn_vk_image_create_surface_plane_swizzle(rn_vk *vk, int format, uint32_t width, uint32_t height,
     uint32_t surface_id, uint32_t plane, size_t pitch, const unsigned swizzle[4]);
+rn_vk_image *rn_vk_image_create_surface_plane_usage(rn_vk *vk, int format, uint32_t width, uint32_t height,
+    uint32_t surface_id, uint32_t plane, size_t pitch, const unsigned swizzle[4], uint32_t mtl_usage);
 int rn_vk_image_ensure_staging(rn_vk *vk, rn_vk_image *image);
 int rn_vk_image_ensure_staging_ex(rn_vk *vk, rn_vk_image *image, int zero);
 void *rn_vk_image_staging_unzeroed(rn_vk_image *img);
@@ -284,6 +296,9 @@ rn_vk_buffer *rn_vk_import_shared_vram(rn_vk *vk, uint64_t token, size_t bytes);
 rn_vk_buffer *rn_vk_image_shared_vram(rn_vk *vk, rn_vk_image *img, uint64_t token, size_t bytes);
 uint64_t rn_vk_image_shared_vram_gen(const rn_vk_image *img);
 void rn_vk_image_set_shared_vram_gen(rn_vk_image *img, uint64_t gen);
+int rn_vk_image_try_bind_shared_direct(rn_vk *vk, rn_vk_image *img, rn_vk_buffer *vramBuf, uint64_t gen);
+void rn_vk_image_clear_shared_direct(rn_vk_image *img);
+int rn_vk_image_is_shared_direct(const rn_vk_image *img);
 int rn_vk_image_shared_export_try_probe(rn_vk_image *img, uint32_t seed);
 void rn_vk_image_shared_export_note_result(rn_vk_image *img, int accepted, uint32_t seed);
 int rn_vk_image_shared_query_try_probe(rn_vk_image *img, uint32_t seed, int eager);
@@ -377,6 +392,7 @@ void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *img);
 // Returns success only after the GPU completed the transfer. The caller owns
 // the slot until release or presentation.
 int rn_vk_scanout_copy(rn_vk *vk, rn_vk_image *img, uint32_t surface);
+int rn_vk_scanout_copy_ex(rn_vk *vk, rn_vk_image *img, uint32_t surface, int target10Bit);
 
 // Sampler state as the translator reports it for a sampler written in the shader (RedNaviMTL/rn_air.h) and as MTLSamplerDescriptor has it.
 typedef struct {
@@ -453,6 +469,7 @@ void rn_vk_image_mark_gpu_wrote(rn_vk *vk, rn_vk_image *img);
 int rn_vk_image_ensure_gpu(rn_vk *vk, rn_vk_image *img);
 void rn_vk_compute_destroy(rn_vk *vk, rn_vk_compute *c);
 unsigned rn_vk_compute_binding_count(const rn_vk_compute *c);
+int rn_vk_compute_binding_writable(const rn_vk_compute *c, unsigned index);
 // The constant data of a compute module (the blob its SPIR-V reads through a binding of its own): one buffer, owned by c and released with it. Set once; 0 on success, non-zero
 // when refused (no data, a size of 0 or over 64 MiB, a buffer already set, or no memory). The bytes beyond size up to the buffer's length are zero.
 rn_vk_buffer *rn_vk_compute_constants(const rn_vk_compute *c);
@@ -615,12 +632,14 @@ void rn_vk_render_destroy(rn_vk *vk, rn_vk_render *r);
 // write, no stencil test (what Metal does when no depth stencil state is set).
 typedef struct { unsigned fail, pass, depth_fail, cmp; uint32_t read_mask, write_mask, ref; } rn_vk_stencil_face;
 typedef struct { int depth_test, depth_write; unsigned depth_cmp; int stencil_test; rn_vk_stencil_face front, back; } rn_vk_ds;
-typedef struct { rn_vk_image *image; int clear; float color[4]; int discard; rn_vk_image *resolve; } rn_vk_target;
+typedef struct { rn_vk_image *image; int clear; float color[4]; int discard; rn_vk_image *resolve; int load_dont_care; } rn_vk_target;
 // depth_resolve_mode / stencil_resolve_mode: 0 sample0, 1 min, 2 max, RN_VK_RESOLVE_NONE: that plane is not resolved (it keeps its content in the destination)
 #define RN_VK_RESOLVE_NONE 3
 typedef struct {
     rn_vk_image *image; int clear_depth, clear_stencil; float depth; uint32_t stencil; int discard;
     rn_vk_image *resolve; uint32_t depth_resolve_mode, stencil_resolve_mode;
+    int load_dont_care_depth, load_dont_care_stencil;
+    int discard_depth, discard_stencil;
 } rn_vk_depth_target;
 #define RN_VK_MAX_VERTEX_BINDINGS 32
 #define RN_VK_MAX_VIEWPORTS 16
@@ -680,6 +699,7 @@ int rn_vk_render_batch_writes_image(const rn_vk_render_batch *batch, const rn_vk
 // Records a copy after the batch's final use of an image it wrote.
 // The caller may publish the reserved scanout slot after finish succeeds.
 int rn_vk_render_batch_scanout(rn_vk_render_batch *batch, rn_vk_image *image, uint32_t surface);
+int rn_vk_render_batch_scanout_ex(rn_vk_render_batch *batch, rn_vk_image *image, uint32_t surface, int target10Bit);
 // Records a full image copy in a batch, using its fence and failure handling.
 int rn_vk_render_batch_copy_image(rn_vk_render_batch *batch, rn_vk_image *src, rn_vk_image *dst);
 // Records GPU-side blit commands directly into an active batch (works for both shared and device-local private resources).

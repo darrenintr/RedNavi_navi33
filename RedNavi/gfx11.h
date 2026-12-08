@@ -106,8 +106,9 @@ void rn_mmhub_flush_stats(u32 out[3]); // failures, last ACK, last semaphore rea
 // zeroes it; rn_gart_map_page then makes page `page` of the window point at a system memory page (bus address as the IOMMU or the
 // physical address gives it: valid, system, snooped, readable, writeable). Do this before rn_gfxhub_enable, which also flushes the TLBs.
 u64 rn_vram_pte(u64 vram_offset);   // the PTE of a page of local VRAM at that offset in VRAM (what the user address spaces map VRAM buffers with)
-u64 rn_system_pte_nc(u64 bus_addr);   // the same with MTYPE_NC, for program data in system memory (userptr buffers)
-u64 rn_system_pte(u64 bus_addr, bool read_only = false);   // the PTE of a page of system memory: VALID, SYSTEM, SNOOPED, readable, writeable, executable, MTYPE_UC (what the GART and the user address spaces map host memory with)
+u64 rn_vram_pte_frag(u64 vram_offset, u32 frag);   // local VRAM PTE with AMDGPU_PTE_FRAG(frag) in bits 11:7 (e.g. frag=4 for 64 KiB)
+u64 rn_system_pte_nc(u64 bus_addr, bool read_only = false);   // system memory PTE with MTYPE_NC (GPU cached + SNOOPED coherent)
+u64 rn_system_pte(u64 bus_addr, bool read_only = false);   // system memory PTE with MTYPE_UC (uncached: GART, fence pages, explicit coherent/UC mappings)
 u64 rn_prt_pte(void);   // the PTE of an unbacked range of a user address space (Linux AMDGPU_VM_PAGE_PRT): the GPU reads it as zero and drops writes to it
 bool rn_gpu_clock_counter(struct rn_device *adev, u64 *out);   // the GPU clock counter AMDGPU_INFO_TIMESTAMP asks for; false when the SMUIO base is not known
 void rn_gart_map_page(struct rn_device *adev, const struct rn_gmc *gmc, u32 page, u64 bus_addr);
@@ -229,10 +230,13 @@ void rn_set_doorbell(volatile void *base, u32 dword_index);
 // Command submission on the compute queue that rn_compute_ring_test programmed (through its doorbell if one is set): appends an
 // INDIRECT_BUFFER packet for the command buffer at ib_va (ib_dwords PM4 dwords) and a RELEASE_MEM that writes fence_value to fence_va
 // (a GPU address, VRAM aperture or GART) when the buffer has executed. The ring is addressed by the running wptr counter, so it wraps.
+struct rn_gfx_ib;
 int rn_compute_lock_init(void);   // allocates the lock rn_compute_submit_ib takes; call before the first submit
 void rn_compute_lock_free(void);
 int rn_compute_submit_ib(struct rn_device *adev, u64 va_base, u64 ring_vram_offset, u32 ring_bytes, u64 ib_va, u32 ib_dwords,
                          u64 fence_va, u32 fence_value, u32 vmid);   // vmid: the VM the IB's addresses are translated in (0: the GART window, 1 to 7: a user VM)
+int rn_compute_submit_chain(struct rn_device *adev, u64 va_base, u64 ring_vram_offset, u32 ring_bytes,
+                            const struct rn_gfx_ib *ibs, u32 count, u64 fence_va, u32 fence_value, u32 vmid);
 // The user VMIDs 1 to 7 (the MES owns 8 to 15): a page table in VRAM each, `depth` directory levels (0: flat) over [start_va, end_va].
 void rn_vm_enable_contexts(struct rn_device *adev, u64 start_va, u64 end_va, u32 depth, u32 first_vmid, u32 last_vmid);   // depth: directory levels above the page table (Linux: 3 over 48 bits)
 int rn_vm_bind(struct rn_device *adev, u32 vmid, u64 table_vram_offset);   // 0 unbinds; flushes the VMID's TLBs
@@ -348,7 +352,12 @@ struct rn_navi33_gfx_cg_result {
     u32 ring1_before, ring1_after;          // CP_INT_CNTL_RING1
     u32 sdma0_before, sdma0_after;          // SDMA0_RLC_CGCG_CTRL
     u32 sdma1_before, sdma1_after;          // SDMA1_RLC_CGCG_CTRL
+    u32 gpm_thread_before, gpm_thread_after; // RLC_GPM_THREAD_ENABLE
+    u32 grbm_status_before;                 // GRBM_STATUS before CG programming
     u32 grbm_status, rlc_gpm_stat;          // 20 ms after the block left safe mode
+    u32 cp_me_cntl, cp_stat, rlc_pg_cntl;   // read-only idle diagnostics (Linux golden comparison)
+    u32 cp_pq_status, cp_debug;
+    u32 cp_rb_active, cp_gfx_hqd_active;
 };
 void rn_navi33_gfx_clock_gating(struct rn_device *adev, u32 flags, u32 sdma_instances, struct rn_navi33_gfx_cg_result *res);
 int rn_gfx_submit_chain(struct rn_device *adev, const struct rn_gfx_ib *ibs, u32 count, u64 fence_va, u32 fence_value, u32 vmid, bool interrupt = false);

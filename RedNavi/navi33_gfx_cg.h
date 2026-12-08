@@ -61,6 +61,10 @@ constexpr uint32_t kWptrPollValue = 0x00900100u;
 constexpr uint32_t kIdleInterrupts = (1u << 18) | (1u << 19) | (1u << 20) | (1u << 21);
 // SDMA0_RLC_CGCG_CTRL and SDMA1_RLC_CGCG_CTRL
 constexpr uint32_t kSdmaCgcgIntEnable = 1u << 1;
+// RLC_GPM_THREAD_ENABLE (gc_11_0_0_sh_mask.h): THREAD0_ENABLE (bit 0) | THREAD1_ENABLE (bit 1)
+constexpr uint32_t kGpmThread0Enable = 1u << 0;
+constexpr uint32_t kGpmThread1Enable = 1u << 1;
+constexpr uint32_t kGpmThreadsEnable = kGpmThread0Enable | kGpmThread1Enable;
 
 struct Registers {
     uint32_t mgcgOverride = 0u;      // RLC_CGTT_MGCG_OVERRIDE
@@ -71,6 +75,7 @@ struct Registers {
     uint32_t cpIntCntlRing1 = 0u;    // CP_INT_CNTL_RING1
     uint32_t sdma0CgcgCtrl = 0u;     // SDMA0_RLC_CGCG_CTRL
     uint32_t sdma1CgcgCtrl = 0u;     // SDMA1_RLC_CGCG_CTRL
+    uint32_t gpmThreadEnable = 0u;   // RLC_GPM_THREAD_ENABLE
 };
 
 constexpr bool validFlags(uint32_t flags) {
@@ -95,6 +100,7 @@ inline Registers enable(const Registers &current, uint32_t flags, uint32_t sdmaI
 
     // gfx_v11_0_update_coarse_grain_clock_gating
     if (flags & (kFlagCgcg | kFlagCgls)) {
+        next.gpmThreadEnable |= kGpmThreadsEnable;
         if (flags & kFlagCgcg) next.mgcgOverride &= ~kOverrideGfxipCgcg;
         if (flags & kFlagCgls) next.mgcgOverride &= ~kOverrideGfxipCgls;
         if (flags & kFlagCgcg) {

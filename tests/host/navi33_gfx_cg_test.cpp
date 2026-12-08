@@ -19,6 +19,7 @@ int main() {
     reset.cpIntCntlRing1 = 0u;
     reset.sdma0CgcgCtrl = 0x00400000u;
     reset.sdma1CgcgCtrl = 0x00400000u;
+    reset.gpmThreadEnable = 0x00000001u;
 
     // The captured flag set reproduces the registers of the Linux capture of this card.
     const Registers captured = enable(reset, kFlagsCaptured, 2u);
@@ -30,6 +31,7 @@ int main() {
     assert(captured.cpIntCntlRing1 == kIdleInterrupts);
     assert(captured.sdma0CgcgCtrl == 0x00400002u);
     assert(captured.sdma1CgcgCtrl == 0x00400002u);
+    assert(captured.gpmThreadEnable == 0x00000003u);
 
     // Without a running SDMA engine its registers are left alone; with one, only the first.
     const Registers noSdma = enable(reset, kFlagsCaptured, 0u);
@@ -42,11 +44,13 @@ int main() {
     const Registers full = enable(reset, kFlagsSoc21, 2u);
     assert(full.mgcgOverride == 0x000600c1u);
     assert(full.cgcgCtrl == captured.cgcgCtrl);
+    assert(full.gpmThreadEnable == 0x00000003u);
 
     // Programming is idempotent, and a threshold already there is replaced, not or-ed.
     const Registers again = enable(captured, kFlagsCaptured, 2u);
     assert(again.mgcgOverride == captured.mgcgOverride && again.cgcgCtrl == captured.cgcgCtrl &&
-           again.cpIntCntlRing0 == captured.cpIntCntlRing0 && again.wptrPollCntl == captured.wptrPollCntl);
+           again.cpIntCntlRing0 == captured.cpIntCntlRing0 && again.wptrPollCntl == captured.wptrPollCntl &&
+           again.gpmThreadEnable == captured.gpmThreadEnable);
     Registers odd = reset;
     odd.cgcgCtrl = 0x07ffffffu;
     assert(enable(odd, kFlagsCaptured, 0u).cgcgCtrl == 0x0000363fu);
@@ -56,12 +60,15 @@ int main() {
     assert(medium.cgcgCtrl == reset.cgcgCtrl && medium.cpIntCntl == reset.cpIntCntl);
     assert(medium.mgcgOverride == (reset.mgcgOverride & ~0x26u));
     assert(medium.cpIntCntlRing0 == (reset.cpIntCntlRing0 | kIdleInterrupts));
+    assert(medium.gpmThreadEnable == reset.gpmThreadEnable);
     const Registers repeater = enable(reset, kFlagRepeaterFgcg, 0u);
     assert(repeater.cpIntCntlRing0 == reset.cpIntCntlRing0 && repeater.mgcgOverride == 0x000605ffu);
+    assert(repeater.gpmThreadEnable == reset.gpmThreadEnable);
 
     // Unknown or empty flag sets change nothing.
     const Registers none = enable(reset, 0u, 2u);
-    assert(none.mgcgOverride == reset.mgcgOverride && none.cgcgCtrl == reset.cgcgCtrl && none.cpIntCntlRing0 == reset.cpIntCntlRing0);
+    assert(none.mgcgOverride == reset.mgcgOverride && none.cgcgCtrl == reset.cgcgCtrl &&
+           none.cpIntCntlRing0 == reset.cpIntCntlRing0 && none.gpmThreadEnable == reset.gpmThreadEnable);
     const Registers bad = enable(reset, 0x40u, 2u);
     assert(bad.mgcgOverride == reset.mgcgOverride && bad.cgcgCtrl == reset.cgcgCtrl);
     assert(!validFlags(0u) && !validFlags(0x40u) && validFlags(kFlagsCaptured) && validFlags(kFlagsSoc21));

@@ -37,8 +37,9 @@ Antigravity
 Antigravity Helper
 Antigravity Helper (GPU)
 
-# macOS core desktop UI (Tier 1 staged rollout; auth/lock/CoreImage-heavy agents
-# such as loginwindow, SecurityAgent, WallpaperAgent, and screencaptureui stay excluded)
+# macOS core desktop UI (Tier 1 staged rollout; auth/boot daemons such as
+# loginwindow, SecurityAgent, efilogin-helper, Installer Progress, and
+# screencaptureui stay excluded)
 Finder
 Dock
 com.apple.dock.extra
@@ -49,6 +50,17 @@ Spotlight
 System Settings
 Terminal
 WindowManager
+iconservicesagent
+WallpaperAgent
+WallpaperAerialsExtension
+WallpaperVideoExtension
+WallpaperDynamicExtension
+WallpaperImageExtension
+WallpaperGradientExtension
+NeptuneOneWallpaper
+
+# Hardware video decode (VCN 4.0 via VideoToolbox XPC)
+VTDecoderXPCService
 
 # CoreSimulator capability discovery and isolated Metal workers
 Xcode

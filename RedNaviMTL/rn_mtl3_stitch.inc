@@ -52,7 +52,20 @@ static id rn_function_to_apple(id<MTLDevice> dev, id fnObj, NSError **error) {
     if (!appleLib) return nil;
     id appleFn = nil;
     if (fn->rawDescriptor && [appleLib respondsToSelector:@selector(newFunctionWithDescriptor:error:)]) {
-        appleFn = [appleLib newFunctionWithDescriptor:fn->rawDescriptor error:error];
+        MTLFunctionDescriptor *descCopy = [fn->rawDescriptor copy];
+        if ([descCopy respondsToSelector:@selector(setBinaryArchives:)]) {
+            descCopy.binaryArchives = nil;
+        }
+#if __has_include(<Metal/MTLLogState.h>)
+        if (@available(macOS 15.0, *)) {
+            if ([descCopy respondsToSelector:@selector(options)] && [descCopy respondsToSelector:@selector(setOptions:)]) {
+                MTLFunctionOptions opts = descCopy.options;
+                opts &= ~(MTLFunctionOptions)MTLFunctionOptionFailOnBinaryArchiveMiss;
+                descCopy.options = opts;
+            }
+        }
+#endif
+        appleFn = [appleLib newFunctionWithDescriptor:descCopy error:error];
     } else if (fn->rawConstantValues) {
         appleFn = [appleLib newFunctionWithName:fn->name constantValues:fn->rawConstantValues error:error];
     } else {

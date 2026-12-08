@@ -124,6 +124,7 @@ struct ac_drm_device {
    const volatile uint32_t *fence_page;                       /* optional read-only RN_UC_MEMORY_FENCE_PAGE mapping (dw0 compute, dw2 gfx) */
    mach_vm_address_t fence_page_addr;
    mach_vm_size_t fence_page_len;
+   uint64_t vis_vram_used;                                    /* tracked RN_BO_VRAM_VISIBLE allocations to keep headroom for scanout/small BOs */
    _Atomic uint64_t sync_shadow[4096];                        /* lock-free binary syncobj -> seqno shadow cache for zero-syscall fence_page waits */
    struct util_sync_provider sync;
 };
@@ -1450,8 +1451,22 @@ int ac_drm_bo_alloc(ac_drm_device *dev, struct amdgpu_bo_alloc_request *req, ac_
     * to read. The device-local pool is for NO_CPU_ACCESS buffers, the visible part for what asks for VRAM alone. */
    const int cpu_may_map = !(req->flags & AMDGPU_GEM_CREATE_NO_CPU_ACCESS) || (req->flags & AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED);
    ensure_bridge_env();
+   /* Prioritize 220 MiB CPU-visible VRAM for small/medium write-combined (USWC) shader/upload
+    * slabs when headroom remains (>= 64 MiB reserved for scanout and explicit VRAM allocations). */
+   static int vis_uswc_mode = -1;
+   if (vis_uswc_mode < 0) {
+      const char *v = getenv("RN_BRIDGE_VIS_USWC");
+      vis_uswc_mode = (!v || strcmp(v, "0") != 0) ? 1 : 0;
+   }
+   const uint64_t vis_reserve = 64ull << 20;
+   const uint64_t vis_used = __atomic_load_n(&dev->vis_vram_used, __ATOMIC_RELAXED);
+   const int want_vis_uswc = vis_uswc_mode && cpu_may_map &&
+                             (req->flags & AMDGPU_GEM_CREATE_CPU_GTT_USWC) &&
+                             req->alloc_size <= (4ull << 20) &&
+                             dev->info.vram_vis_bytes > vis_reserve + (32ull << 20) &&
+                             vis_used + req->alloc_size <= dev->info.vram_vis_bytes - vis_reserve;
    const int want_vram = (req->preferred_heap & AMDGPU_GEM_DOMAIN_VRAM) && !bridge_no_vram &&
-                         !(cpu_may_map && (req->preferred_heap & AMDGPU_GEM_DOMAIN_GTT) && !bridge_vram_first);
+                         (!(cpu_may_map && (req->preferred_heap & AMDGPU_GEM_DOMAIN_GTT) && !bridge_vram_first) || want_vis_uswc);
    const int allow_gtt = (req->preferred_heap & AMDGPU_GEM_DOMAIN_GTT) || !(req->preferred_heap & AMDGPU_GEM_DOMAIN_VRAM) || !want_vram;
    struct rn_uc_bo_info out;
    int r = -ENOMEM;
@@ -1478,6 +1493,8 @@ int ac_drm_bo_alloc(ac_drm_device *dev, struct amdgpu_bo_alloc_request *req, ac_
    b->handle = out.handle;
    b->size = out.size;
    b->placement = out.flags;
+   if (b->placement == RN_BO_VRAM_VISIBLE)
+      __atomic_fetch_add(&dev->vis_vram_used, b->size, __ATOMIC_RELAXED);
    if (bridge_debug_enabled())
       fprintf(stderr, "rn-bridge: bo %u, %llu bytes, domain 0x%x flags 0x%llx -> placement %u\n", b->handle, (unsigned long long)out.size, req->preferred_heap, (unsigned long long)req->flags, b->placement);
    pthread_mutex_lock(&dev->lock);
@@ -1496,6 +1513,8 @@ int ac_drm_bo_free(ac_drm_device *dev, ac_drm_bo bo)
       ac_drm_bo_cpu_unmap(dev, bo);
    struct rn_uc_bo_free f = {b->handle, 0};
    int r = call(dev, RN_UC_BO_FREE, &f, sizeof(f), NULL, 0);
+   if (b->placement == RN_BO_VRAM_VISIBLE)
+      __atomic_fetch_sub(&dev->vis_vram_used, b->size, __ATOMIC_RELAXED);
    pthread_mutex_lock(&dev->lock);
    dev->bos[b->handle] = NULL;
    pthread_mutex_unlock(&dev->lock);
@@ -1603,6 +1622,8 @@ int ac_drm_bo_import(ac_drm_device *dev, enum amdgpu_bo_handle_type type, uint32
    b->handle = res.bo.handle;
    b->size = res.bo.size;
    b->placement = res.bo.flags;
+   if (b->placement == RN_BO_VRAM_VISIBLE)
+      __atomic_fetch_add(&dev->vis_vram_used, b->size, __ATOMIC_RELAXED);
    b->meta = res.meta;
    b->exported = true;
    pthread_mutex_lock(&dev->lock);
@@ -1901,6 +1922,51 @@ int ac_drm_bo_wait_for_idle(ac_drm_device *dev, ac_drm_bo bo, uint64_t timeout_n
    seqs[2] = dev->last_submitted_seq[2];
    pthread_mutex_unlock(&dev->lock);
 
+   /* Fast path for local non-exported BOs when fence_page is mapped: skip RN_UC_DIAG and
+    * return immediately when all local rings have retired on the hardware fence page. */
+   if (dev->fence_page && (!bo.abo || !bo.abo->exported)) {
+      uint32_t wait_ips[3];
+      uint32_t wait_seqs[3];
+      unsigned nwaits = 0;
+      if (seqs[0] != 0u && !fence_seq_done(dev, seqs[0])) {
+         wait_ips[nwaits] = AMDGPU_HW_IP_COMPUTE;
+         wait_seqs[nwaits++] = seqs[0];
+      }
+      if (seqs[1] != 0u && !fence_seq_done(dev, seqs[1])) {
+         wait_ips[nwaits] = AMDGPU_HW_IP_GFX;
+         wait_seqs[nwaits++] = seqs[1];
+      }
+      if (seqs[2] != 0u && !fence_seq_done(dev, seqs[2])) {
+         wait_ips[nwaits] = AMDGPU_HW_IP_VCN_DEC;
+         wait_seqs[nwaits++] = seqs[2];
+      }
+      if (!nwaits) {
+         *busy = false;
+         return 0;
+      }
+      for (unsigned i = 0; i < nwaits; i++) {
+         uint64_t rem_ns;
+         if (deadline == UINT64_MAX) {
+            rem_ns = AMDGPU_TIMEOUT_INFINITE;
+         } else {
+            uint64_t now = now_ns();
+            rem_ns = deadline > now ? deadline - now : 0;
+         }
+         uint32_t expired = 0;
+         int wr = ac_drm_cs_query_fence_status(dev, 0, wait_ips[i], 0, 0, wait_seqs[i], rem_ns, 0, &expired);
+         if (wr) {
+            *busy = true;
+            return wr;
+         }
+         if (!expired) {
+            *busy = true;
+            return 0;
+         }
+      }
+      *busy = false;
+      return 0;
+   }
+
    struct rn_uc_diag_req req = {0, 0};
    struct rn_uc_diag d;
    memset(&d, 0, sizeof(d));
@@ -2137,13 +2203,16 @@ static void dump_maps(struct ac_drm_device *dev, const char *dir, const char *su
 
 int ac_drm_bo_va_op_raw(ac_drm_device *dev, uint32_t bo_handle, uint64_t offset, uint64_t size, uint64_t addr, uint64_t flags, uint32_t ops)
 {
+   const uint32_t uc_flag =
+      ((dev->caps & RN_CAP_VA_MTYPE_UC) &&
+       ((flags & AMDGPU_VM_MTYPE_MASK) == AMDGPU_VM_MTYPE_UC))
+         ? RN_VA_MAP_MTYPE_UC : 0u;
    if (!(dev->caps & RN_CAP_PRT)) {
-      (void)flags;
       /* No buffer: a sparse (PRT) range. The kext has no page-fault-as-zero mapping, so the range is only reserved in the VA manager; touching it faults. Nothing to map or unmap. */
       if (bo_handle == 0 && (ops == AMDGPU_VA_OP_MAP || ops == AMDGPU_VA_OP_REPLACE || ops == AMDGPU_VA_OP_UNMAP || ops == AMDGPU_VA_OP_CLEAR))
          return 0;
       struct rn_uc_va_unmap un = {addr, size};
-      struct rn_uc_va_map map = {bo_handle, 0, addr, offset, size};
+      struct rn_uc_va_map map = {bo_handle, uc_flag, addr, offset, size};
       int r;
       switch (ops) {
       case AMDGPU_VA_OP_MAP:
@@ -2182,6 +2251,7 @@ int ac_drm_bo_va_op_raw(ac_drm_device *dev, uint32_t bo_handle, uint64_t offset,
       }
       if (prt)
          return -EINVAL;
+      map.flags = uc_flag;
       r = call(dev, RN_UC_VA_MAP, &map, sizeof(map), NULL, 0);
       if (!r) track_map(dev, bo_handle, addr, offset, size);
       else if (bridge_debug_enabled())
@@ -2198,7 +2268,7 @@ int ac_drm_bo_va_op_raw(ac_drm_device *dev, uint32_t bo_handle, uint64_t offset,
       }
       if (prt)
          return -EINVAL;
-      map.flags = RN_VA_MAP_REPLACE;
+      map.flags = RN_VA_MAP_REPLACE | uc_flag;
       r = call(dev, RN_UC_VA_MAP, &map, sizeof(map), NULL, 0);
       if (!r) {
          track_clear_range(dev, addr, size);
@@ -2330,6 +2400,10 @@ int ac_drm_cs_query_fence_status(ac_drm_device *dev, uint32_t ctx_id, uint32_t i
       deadline = timeout_ns;
    else
       deadline = now_ns() + timeout_ns;
+   if (dev->fence_page && fence_seq_done(dev, (uint32_t)fence_seq_no) && !sync_trace_enabled()) {
+      *expired = 1;
+      return 0;
+   }
    if (dev->fence_page && dev->notify_port != MACH_PORT_NULL) {
       ensure_bridge_env();
       const uint64_t start = now_ns();
@@ -2360,6 +2434,10 @@ int ac_drm_cs_query_fence_status(ac_drm_device *dev, uint32_t ctx_id, uint32_t i
             rem_ms = 10u;
          wait_notify_port(dev, (uint32_t)rem_ms);
       }
+      if (fence_seq_done(dev, (uint32_t)fence_seq_no) && !sync_trace_enabled()) {
+         *expired = 1;
+         return 0;
+      }
       if (fence_seq_done(dev, (uint32_t)fence_seq_no) || now_ns() >= deadline) {
          struct rn_uc_wait_seq in = {(uint32_t)fence_seq_no, 0};
          struct rn_uc_wait_seq_result out;
@@ -2380,7 +2458,7 @@ int ac_drm_cs_query_fence_status(ac_drm_device *dev, uint32_t ctx_id, uint32_t i
    }
    for (;;) {
       uint64_t now = now_ns();
-      uint64_t rel_ms = deadline > now ? (deadline - now) / 1000000 : 0;
+      uint64_t rel_ms = deadline > now ? ((deadline - now) + 999999ull) / 1000000ull : 0;
       if (rel_ms > RN_WAIT_SLICE_MS)
          rel_ms = RN_WAIT_SLICE_MS;
       struct rn_uc_wait_seq in = {(uint32_t)fence_seq_no, (uint32_t)rel_ms};
@@ -2627,14 +2705,19 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_
     * of another client can come between them. Sent one by one, a job of another client came between the two, and the command stream then ran
     * under the context of the other client: the ring carries a CONTEXT_CONTROL per job, and its load flags are only set when the VMID changed
     * since the last job. The frame came out empty (252 frames of the concurrent run, the two that had such a job between them, both empty).
-    * The graphics queue takes the whole chain in one submit; the compute queue takes one IB per submit, as before. */
+    * The graphics queue takes the whole chain in one submit; the compute queue also chains up to RN_UC_SUBMIT_MAX_IB when RN_CAP_COMPUTE_CHAIN is set. */
    bool gfxChain = ibs[0]->ip_type == AMDGPU_HW_IP_GFX;
    for (unsigned i = 1; i < n_ibs && gfxChain; i++)
       if (ibs[i]->ip_type != AMDGPU_HW_IP_GFX)
          gfxChain = false;
-   if (gfxChain) {
+   bool computeChain = !gfxChain && (dev->caps & RN_CAP_COMPUTE_CHAIN) && ibs[0]->ip_type == AMDGPU_HW_IP_COMPUTE;
+   for (unsigned i = 1; i < n_ibs && computeChain; i++)
+      if (ibs[i]->ip_type != AMDGPU_HW_IP_COMPUTE)
+         computeChain = false;
+   if (gfxChain || computeChain) {
       if (n_in > RN_UC_SUBMIT_SYNC_MAX || n_out > RN_UC_SUBMIT_SYNC_MAX)
          return -EINVAL;
+      const uint32_t chainFlags = gfxChain ? RN_SUBMIT_GFX : 0u;
       for (unsigned base = 0; base < n_ibs; base += RN_UC_SUBMIT_MAX_IB) {
          const unsigned chunk_n = (n_ibs - base < RN_UC_SUBMIT_MAX_IB) ? (n_ibs - base) : RN_UC_SUBMIT_MAX_IB;
          const bool is_first = (base == 0);
@@ -2643,7 +2726,7 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_
          memset(&sub, 0, sizeof(sub));
          sub.ib_va = ibs[base]->va_start;
          sub.ib_dwords = ibs[base]->ib_bytes / 4;
-         sub.flags = RN_SUBMIT_GFX;
+         sub.flags = chainFlags;
          sub.ib_count = chunk_n;
          for (unsigned i = 1; i < chunk_n; i++) {
             sub.chain_va[i - 1] = ibs[base + i]->va_start;
@@ -2662,13 +2745,14 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_
          }
          struct rn_uc_submit_result res;
          if (bridge_debug_enabled())
-            fprintf(stderr, "rn-bridge: submit a chain of %u IBs (%u..%u of %u), %u waits, %u signals\n",
-                    chunk_n, base, base + chunk_n - 1, n_ibs, sub.in_count, sub.out_count);
+            fprintf(stderr, "rn-bridge: submit a %s chain of %u IBs (%u..%u of %u), %u waits, %u signals\n",
+                    gfxChain ? "gfx" : "compute", chunk_n, base, base + chunk_n - 1, n_ibs, sub.in_count, sub.out_count);
          if (trace) {
             for (unsigned i = 0; i < chunk_n; i++)
                fprintf(stderr, "rn_bridge stage=ib_begin pid=%d vmid=%u mono_ns=%" PRIu64
-                       " batch=%" PRIu64 " ctx=%u ib=%u count=%u ring=gfx va=0x%" PRIx64 " dwords=%u flags=0x%x\n",
+                       " batch=%" PRIu64 " ctx=%u ib=%u count=%u ring=%s va=0x%" PRIx64 " dwords=%u flags=0x%x\n",
                        getpid(), dev->info.vmid, now_ns(), batch, ctx_id, base + i, n_ibs,
+                       gfxChain ? "gfx" : "compute",
                        i ? sub.chain_va[i - 1] : sub.ib_va, i ? sub.chain_dwords[i - 1] : sub.ib_dwords, ibs[base + i]->flags);
             for (unsigned j = 0; j < sub.out_count; j++)
                fprintf(stderr, "rn_bridge stage=ib_signal pid=%d vmid=%u mono_ns=%" PRIu64
@@ -2684,7 +2768,7 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_
          if (r)
             return r;
          last_seq = res.seq;
-         record_submit_ring_seq(dev, RN_SUBMIT_GFX, res.seq);
+         record_submit_ring_seq(dev, chainFlags, res.seq);
          if (is_last) {
             for (unsigned j = 0; j < n_out; j++)
                if (out[j].point == 0)

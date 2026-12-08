@@ -147,7 +147,7 @@ static VkResult read_queries(VkDevice dev, VkQueryPool pool, uint32_t first, uin
 }
 static void copy_to_buffer(VkCommandBuffer cb, VkImage image, VkImageLayout layout, VkBuffer buffer,
                            uint32_t count, const VkBufferImageCopy *copies) {
-    assert(cb && image && buffer && layout == VK_IMAGE_LAYOUT_GENERAL && count == 2);
+    assert(cb && image && buffer && layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && count == 2);
     assert(copies[0].imageExtent.width == 3 && copies[1].imageExtent.width == 1);
 }
 
@@ -483,7 +483,7 @@ static void test_device_loss_reclaim(void) {
 
 static void copy_from_buffer(VkCommandBuffer cb, VkBuffer buffer, VkImage image, VkImageLayout layout,
                              uint32_t count, const VkBufferImageCopy *copies) {
-    assert(cb && image && buffer && layout == VK_IMAGE_LAYOUT_GENERAL && count == 1);
+    assert(cb && image && buffer && layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && count == 1);
     assert(copies[0].bufferOffset == 36 && copies[0].imageOffset.y == 3 && copies[0].imageExtent.height == 2);
 }
 
@@ -1319,7 +1319,7 @@ static void bounce_img_to_buf(VkCommandBuffer cb, VkImage img, VkImageLayout lay
 
 static void writeback_img_to_buf(VkCommandBuffer cb, VkImage img, VkImageLayout layout, VkBuffer dst,
                                  uint32_t count, const VkBufferImageCopy *copies) {
-    assert(cb && img && dst && layout == VK_IMAGE_LAYOUT_GENERAL && count == 1);
+    assert(cb && img && dst && layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && count == 1);
     assert(copies->bufferOffset == 4096 && copies->bufferRowLength == 80);
     assert(copies->imageExtent.width == 64 && copies->imageExtent.height == 8);
     slabMock.copies++;
@@ -2542,8 +2542,7 @@ static void test_tier1_vk_features(void) {
     rn_vk_render_destroy(&svk, onFetch);
     fd.nfbind = 0; fd.fbinds = NULL;
     rn_vk_render *onPlain = rn_vk_render_create(&svk, &fd);
-    assert(onPlain && onPlain->n_in == 0 && tier1Mock.lastInputCount == 3 && tier1Mock.lastInputRef[0] == 0 &&
-           tier1Mock.lastInputRef[1] == VK_ATTACHMENT_UNUSED && tier1Mock.lastInputRef[2] == 1);
+    assert(onPlain && onPlain->n_in == 0 && !onPlain->fetchPass && tier1Mock.lastInputCount == 0);
     rn_vk_render_destroy(&svk, onPlain);
     fd.nfbind = 1; fd.fbinds = &finput;
     finput.input_attachment_index = 1;                                            // the hole
@@ -2578,7 +2577,7 @@ static void test_tier1_vk_features(void) {
     rn_vk_render_destroy(&svk, orderedFetch);
     fd.nfbind = 0; fd.fbinds = NULL;
     rn_vk_render *orderedPlain = rn_vk_render_create(&svk, &fd);
-    assert(orderedPlain && tier1Mock.lastSubpassFlags == VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT && tier1Mock.lastBlendFlags == 0);
+    assert(orderedPlain && !orderedPlain->fetchPass && tier1Mock.lastSubpassFlags == 0 && tier1Mock.lastBlendFlags == 0);
     rn_vk_render_destroy(&svk, orderedPlain);
     svk.fetchInputLimit = 0;                                                      // no gate: the feature is not used even when the device has it
     assert(!rn_vk_supports_ordered_fetch(&svk));
@@ -5003,7 +5002,8 @@ static void test_merged_bugfix_regressions(void) {
         VkRenderPass rp = (VkRenderPass)(uintptr_t)0x3001;
         rn_vk_image img = {.w = 64, .h = 64, .d = 1, .layers = 1, .levels = 1};
         const rn_vk_image *imgs[1] = {&img};
-        for (unsigned i = 1; i <= 12; i++) {
+        const unsigned totalFbs = RN_VK_FB_CACHE_SLOTS + 4;
+        for (unsigned i = 1; i <= totalFbs; i++) {
             VkImageView iv = (VkImageView)(uintptr_t)(0x4000 + i);
             VkFramebuffer fb = (VkFramebuffer)(uintptr_t)(0x5000 + i);
             assert(fb_cache_insert(&vk, fb, rp, 64, 64, 1, 1, &iv, imgs) == 1);
@@ -5014,7 +5014,7 @@ static void test_merged_bugfix_regressions(void) {
         // Once idle and recordLock is released, drain_retired destroys all 4 evicted framebuffers.
         assert(bugfixMock.destroyedFbs == 4);
         fb_cache_clear(&vk);
-        assert(bugfixMock.destroyedFbs == 12);
+        assert(bugfixMock.destroyedFbs == totalFbs);
         pthread_mutex_destroy(&vk.slabLock);
         pthread_mutex_destroy(&vk.retireLock);
         pthread_mutex_destroy(&vk.renderPoolLock);

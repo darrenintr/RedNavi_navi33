@@ -153,8 +153,8 @@ static void test_gate_precedence(void) {
     static const int gates[] = {-1, 1, 2};
     const size_t gateCount = sizeof(gates) / sizeof(gates[0]);
 
-    // The allowlist gate (rednavi_mtl_gate=1) and the default gate admit the GPU process
-    // under any name, also where a sandbox hides the files of /Users/Shared.
+    // Global admission is the default when rednavi_mtl_gate is unset (-1) or 2;
+    // rednavi_mtl_gate=1 restricts admission to the allowlist + Chromium GPU rule.
     assert(gate(false, false, 1, "Devin Helper", 3, gpu, missing, missing));
     assert(gate(false, false, -1, "Devin Helper", 3, gpu, missing, missing));
     assert(gate(false, false, 1, "Devin Helper", 3, gpu, RN_SHARED_ON_DENIED, RN_SHARED_ON_DENIED));
@@ -163,11 +163,12 @@ static void test_gate_precedence(void) {
     assert(gate(false, false, -1, "Devin Helper", 3, gpu, RN_SHARED_ON_UNLISTED, RN_SHARED_ON_UNLISTED));
     assert(gate(false, false, 1, "Some Other App Helper (GPU)", 3, gpu, missing, missing));
 
-    // The other processes of the same application stay where they were.
+    // Under allowlist mode (rednavi_mtl_gate=1) non-GPU processes stay excluded;
+    // under the global default (-1) they are admitted unless excluded by denylist/boot-critical policy.
     assert(!gate(false, false, 1, "Devin Helper (Renderer)", 3, renderer, missing, missing));
-    assert(!gate(false, false, -1, "Devin Helper (Renderer)", 3, renderer, missing, missing));
+    assert(gate(false, false, -1, "Devin Helper (Renderer)", 3, renderer, missing, missing));
     assert(!gate(false, false, 1, "Devin", 1, browser, missing, missing));
-    assert(!gate(false, false, -1, "Devin", 1, browser, missing, missing));
+    assert(gate(false, false, -1, "Devin", 1, browser, missing, missing));
 
     for (size_t i = 0; i < gateCount; i++) {
         const int bootGate = gates[i];

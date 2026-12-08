@@ -101,7 +101,7 @@ public:
     virtual void * newVidMemory() = 0;   // slot 333
     virtual void * newResource() = 0;   // slot 334
     virtual void newCommandDescriptor();   // slot 335
-    virtual void newStatistics();   // slot 336
+    virtual void * newStatistics();   // slot 336
     virtual void * newMemoryMap() = 0;   // slot 337
     virtual void getMaxResourceSize();   // slot 338
     virtual void newRemoteMemory();   // slot 339

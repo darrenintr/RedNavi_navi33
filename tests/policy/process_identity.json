@@ -213,7 +213,16 @@
         "Spotlight",
         "System Settings",
         "Terminal",
-        "WindowManager"
+        "WindowManager",
+        "iconservicesagent",
+        "WallpaperAgent",
+        "WallpaperAerialsExtension",
+        "WallpaperVideoExtension",
+        "WallpaperDynamicExtension",
+        "WallpaperImageExtension",
+        "WallpaperGradientExtension",
+        "NeptuneOneWallpaper",
+        "VTDecoderXPCService"
       ],
       "decision": "temporary-exception",
       "classification": "admission-policy",

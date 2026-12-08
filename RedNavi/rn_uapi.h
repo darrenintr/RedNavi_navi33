@@ -118,6 +118,9 @@ struct rn_uc_info {
 #define RN_CAP_DISPLAY_ROLE 32u // caller holds kernel-verified display-scanout lease authority
 #define RN_CAP_DISPLAY_ROLE_ENFORCED 64u // kernel enforces RN_CAP_DISPLAY_ROLE on RN_UC_DCN_ACQUIRE/FINISH
 #define RN_CAP_SHARED_SURFACE 128u // RN_UC_SHARED_SURFACE v2 (backing-proof verified cross-process VRAM sharing)
+#define RN_CAP_DCN_ASYNC_FENCE 256u // RN_UC_DCN_FINISH accepts RN_DCN_FINISH_PENDING_GPU (EOP-armed async flip)
+#define RN_CAP_VA_MTYPE_UC 512u    // RN_UC_VA_MAP honors RN_VA_MAP_MTYPE_UC (default host GTT is MTYPE_NC)
+#define RN_CAP_COMPUTE_CHAIN 1024u // RN_UC_SUBMIT accepts ib_count 1..RN_UC_SUBMIT_MAX_IB on compute queue
 
 struct rn_uc_caps {
     uint32_t caps;            // bitmask of RN_CAP_*
@@ -177,6 +180,10 @@ struct rn_uc_dcn_lease {
     uint64_t token;
     uint32_t surface, reserved;
 };
+// rn_uc_dcn_finish.ready values
+#define RN_DCN_FINISH_ABORT       0u   // release failed transfer without presenting
+#define RN_DCN_FINISH_READY       1u   // GPU copy is already complete; presentable immediately
+#define RN_DCN_FINISH_PENDING_GPU 2u   // GPU copy submitted to GFX ring; kernel arms flip on caller's GFX fence EOP
 struct rn_uc_dcn_finish {
     uint64_t token;
     uint32_t surface, seed, ready, reserved;
@@ -298,9 +305,10 @@ struct rn_uc_va_map {
 //   RN_VA_MAP_REPLACE whatever is mapped inside [va, va+size) is removed first (mappings that straddle the range are trimmed or split), then this mapping is made
 //   RN_VA_MAP_CLEAR   handle 0, offset 0, alone: only the removal
 // Valid combinations are PRT, REPLACE, PRT|REPLACE and CLEAR.
-#define RN_VA_MAP_PRT     1u
-#define RN_VA_MAP_REPLACE 2u
-#define RN_VA_MAP_CLEAR   4u
+#define RN_VA_MAP_PRT      1u
+#define RN_VA_MAP_REPLACE  2u
+#define RN_VA_MAP_CLEAR    4u
+#define RN_VA_MAP_MTYPE_UC 8u      // map host/GTT BO pages uncached (AMDGPU_VM_MTYPE_UC) instead of default MTYPE_NC
 
 struct rn_uc_va_unmap {
     uint64_t va;               // exactly the va and size of one mapping

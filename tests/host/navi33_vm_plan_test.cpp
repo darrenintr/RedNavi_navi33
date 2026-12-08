@@ -72,6 +72,11 @@ int main() {
     assert(plan.writes[3].value == systemPte);
     assert(plan.writes[3].slot == 180);
 
+    // Cached+snooped host memory (MTYPE_NC = 0) is also valid for general GTT buffers.
+    const Plan ncPlan = build(kOutput, kPages, bounds(), kPteSystemNc);
+    assert(ncPlan.error == Error::Ok);
+    assert(ncPlan.writes[3].value == (kBus | kPteSystemNc));
+
     // A page of local VRAM: no system bit, no memory type, and the entry
     // carries the offset of the page in VRAM.
     Pages vramPages = kPages;

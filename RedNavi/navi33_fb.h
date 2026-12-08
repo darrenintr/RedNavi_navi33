@@ -90,12 +90,14 @@ enum PublishReason : uint32_t {
     kPublishNotAsked = 2,    // the operator did not ask for it (boot-arg rednavi_navi33_fb=1)
     kPublishNoSlot = 3,      // the framebuffer slot of the card is not ours: the framebuffer of the system would be there as well
     kPublishNoGeometry = 4,  // the geometry of the scanout is not known yet
+    kPublishProbeNotReady = 5, // probe start() still holds PCI arbitration lock / bring-up not finished
 };
 
 // Whether the framebuffer of this card may be published, and why not when it may not.
-inline PublishReason decide(bool navi33Card, bool asked, bool slotTaken, bool geometryKnown) {
+inline PublishReason decide(bool navi33Card, bool asked, bool slotTaken, bool geometryKnown, bool probeReady = true) {
     if (!navi33Card) return kPublishNotNavi33;
     if (!asked) return kPublishNotAsked;
+    if (!probeReady) return kPublishProbeNotReady;
     if (!slotTaken) return kPublishNoSlot;
     if (!geometryKnown) return kPublishNoGeometry;
     return kPublishOk;

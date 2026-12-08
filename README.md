@@ -18,10 +18,18 @@ Native macOS graphics driver for AMD **Navi 33 (Radeon RX 7600, `1002:7480`)** a
 sh scripts/bootstrap.sh && make && make navi33-p4 && make test
 ```
 
-## On-demand Metal
+## Metal admission (global by default)
 
-With this Metal bundle installed, an unlisted app can request the device for
-one launch without changing `rednavi_mtl_gate=1` or editing a process list:
+Global Metal admission is enabled by default (`rednavi_mtl_gate=2` or unset).
+Boot/auth daemons (`loginwindow`, `SecurityAgent`, `efilogin-helper`,
+`Installer Progress`) remain excluded by default unless explicitly opted in.
+Individual processes can be excluded without rebooting via `/Users/Shared/rednavi-deny`
+(one process name per line) or `!ProcessName` lines in `/Users/Shared/rednavi-on`;
+`/Users/Shared/rednavi-off` or `rednavi_mtl_gate=0` disables Metal globally.
+
+To restrict Metal to the packaged allowlist, set `rednavi_mtl_gate=1`. Under
+`rednavi_mtl_gate=1`, an unlisted app can still request the device for one
+launch without changing boot-args or editing a process list:
 
 ```sh
 RN_METAL_REQUEST=1 "/path/to/App.app/Contents/MacOS/App"

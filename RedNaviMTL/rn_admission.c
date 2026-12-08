@@ -141,7 +141,7 @@ bool rn_gate_eval_request(bool offFilePresent, bool envCompute, const char *appR
     if (bootGate == 0) return false;
     if (rn_process_denied(sharedOn, denyFile)) return false;
     if (isBootCritical && !envCompute && sharedOn != RN_SHARED_ON_LISTED) return false;
-    if (bootGate == 2) return true;
+    if (bootGate == 2 || bootGate < 0) return true;
     if (envCompute) return true;
     // A normal client may request Metal at launch, without the raw-SPIR-V
     // test override. Do not extend admission if its exclusion files cannot be read.
@@ -149,8 +149,7 @@ bool rn_gate_eval_request(bool offFilePresent, bool envCompute, const char *appR
         sharedOn != RN_SHARED_ON_DENIED && sharedOn != RN_SHARED_ON_INVALID &&
         denyFile != RN_SHARED_ON_DENIED && denyFile != RN_SHARED_ON_INVALID) return true;
     if (bootGate == 1) return inAllowlist || sharedOn == RN_SHARED_ON_LISTED;
-    if (inAllowlist) return true;
-    return sharedOn == RN_SHARED_ON_EMPTY || sharedOn == RN_SHARED_ON_LISTED;
+    return false;
 }
 
 bool rn_gate_eval_safe(bool offFilePresent, bool envCompute, int bootGate, bool inAllowlist,
