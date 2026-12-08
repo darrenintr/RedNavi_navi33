@@ -855,6 +855,8 @@ struct rn_vk_compute {
     int hasMipViews;
     int usesHeap;
     int hasRootTable;
+    int hasDispatchRegion;
+    uint32_t dispatchRegionOffset;
     unsigned npushFields;
     rn_vk_push_field pushFields[RN_VK_MAX_PUSH_FIELDS];
 };
@@ -4282,11 +4284,36 @@ rn_vk_compute *rn_vk_compute_create_full(rn_vk *vk, const uint32_t *spirv, size_
     if (!c) return NULL;
     c->nbind = nbind; c->push = push_bytes; c->spec = specialize_local_size != 0; c->dyn = specialize_local_size == 2;
     c->usesHeap = uses_heap != 0;
+    int explicitDispatchRegion = 0;
+    int hasFieldIn0_16 = 0;
+    int hasFieldIn0_32 = 0;
+    int hasFieldIn16_48 = 0;
     if (npush_fields && push_fields) {
         c->npushFields = npush_fields < RN_VK_MAX_PUSH_FIELDS ? npush_fields : RN_VK_MAX_PUSH_FIELDS;
         memcpy(c->pushFields, push_fields, c->npushFields * sizeof(rn_vk_push_field));
-        for (unsigned i = 0; i < c->npushFields; i++)
+        for (unsigned i = 0; i < c->npushFields; i++) {
+            const uint32_t off = c->pushFields[i].offset;
+            const uint64_t end = (uint64_t)off + (uint64_t)c->pushFields[i].size;
             if (c->pushFields[i].kind == RN_PUSH_ROOT_TABLE_ADDR) c->hasRootTable = 1;
+            if (c->pushFields[i].kind == RN_PUSH_DISPATCH_REGION &&
+                c->pushFields[i].size == 32u && (off % 4u) == 0u && off <= 96u) {
+                explicitDispatchRegion = 1;
+                c->hasDispatchRegion = 1;
+                c->dispatchRegionOffset = off;
+            }
+            if (off < 16u && end > 0u) hasFieldIn0_16 = 1;
+            if (off < 32u && end > 0u) hasFieldIn0_32 = 1;
+            if (off < 48u && end > 16u) hasFieldIn16_48 = 1;
+        }
+    }
+    if (!explicitDispatchRegion && c->dyn) {
+        if (c->push >= 32u && !hasFieldIn0_32) {
+            c->hasDispatchRegion = 1;
+            c->dispatchRegionOffset = 0u;
+        } else if (c->push >= 48u && hasFieldIn0_16 && !hasFieldIn16_48) {
+            c->hasDispatchRegion = 1;
+            c->dispatchRegionOffset = 16u;
+        }
     }
     c->flat_spec_id = spirv_flat_workgroup_spec_id(spirv, bytes);
     c->required_subgroup_size = required_subgroup_size;
@@ -8538,9 +8565,12 @@ static int compute_thread_regions(rn_vk *vk, const rn_vk_compute *c, const uint3
         if (!nonempty) continue;
         if (c->push == 32 || c->hasMipViews || c->npushFields) {
             // Native metal2vulkan 0.2.0 DispatchRegion: uvec4[2] = {gbase.xyz, packed_L, threads.xyz, flags}.
-            r.pc[0] = gbase[0]; r.pc[1] = gbase[1]; r.pc[2] = gbase[2];
-            r.pc[3] = ((tpt[0] - 1u) & 0x3ffu) | (((tpt[1] - 1u) & 0x3ffu) << 10) | (((tpt[2] - 1u) & 0x3ffu) << 20);
-            r.pc[4] = threads[0]; r.pc[5] = threads[1]; r.pc[6] = threads[2]; r.pc[7] = 0;
+            if (c->hasDispatchRegion && c->dispatchRegionOffset + 32u <= sizeof(r.pc)) {
+                const uint32_t w = c->dispatchRegionOffset / 4u;
+                r.pc[w + 0] = gbase[0]; r.pc[w + 1] = gbase[1]; r.pc[w + 2] = gbase[2];
+                r.pc[w + 3] = ((tpt[0] - 1u) & 0x3ffu) | (((tpt[1] - 1u) & 0x3ffu) << 10) | (((tpt[2] - 1u) & 0x3ffu) << 20);
+                r.pc[w + 4] = threads[0]; r.pc[w + 5] = threads[1]; r.pc[w + 6] = threads[2]; r.pc[w + 7] = 0;
+            }
         } else {
             memcpy(&r.pc[0], threads, 12); memcpy(&r.pc[3], tbase, 12); memcpy(&r.pc[6], gbase, 12); memcpy(&r.pc[9], tgg, 12);
         }
