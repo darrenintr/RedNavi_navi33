@@ -10,8 +10,8 @@
 #define RN_HEAP_SMP_ID_BASE       0x00020000ull
 #define RN_HEAP_FT_ID_BASE        0x00030000ull
 #define RN_HEAP_MAX_RESIDENT_BUFS 8192u
-#define RN_HEAP_RESIDENT_RING     8u
-#define RN_HEAP_HEADER_RING       512u
+#define RN_HEAP_RESIDENT_RING     16u
+#define RN_HEAP_HEADER_RING       2048u
 #define RN_HEAP_HEADER_STRIDE     40u  /* 40 * 32 = 1280 bytes (256-byte aligned) */
 
 typedef struct {

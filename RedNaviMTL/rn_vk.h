@@ -619,6 +619,7 @@ typedef struct {
     uint8_t unified_set0;                              // 1: all stage bindings live in Set 0
     uint8_t custom_sample_locations;                   // 1: enable VK_EXT_sample_locations dynamic state
     uint8_t has_shading_rate;                          // 1: enable VK_KHR_fragment_shading_rate dynamic state
+    uint8_t ignore_depth;                              // 1: render pass has depth attachment, but logical Metal PSO omitted depth/stencil
 } rn_vk_render_desc;
 rn_vk_render *rn_vk_render_create(rn_vk *vk, const rn_vk_render_desc *d);   // NULL: RADV refused it
 // Each three-bit field selects the physical slot for the corresponding
@@ -628,6 +629,7 @@ rn_vk_render *rn_vk_render_create(rn_vk *vk, const rn_vk_render_desc *d);   // N
 typedef struct {
     uint32_t mapping, count;
     int formats[8];
+    int depth_stencil_format;                          // 0: keep logical PSO depth format; non-zero: pass depth format for no-depth PSO
 } rn_vk_color_layout;
 rn_vk_render *rn_vk_render_create_mapped(rn_vk *vk, const rn_vk_render_desc *logical, const rn_vk_color_layout *layout);
 void rn_vk_render_destroy(rn_vk *vk, rn_vk_render *r);

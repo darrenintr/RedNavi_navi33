@@ -112,7 +112,7 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
             continue;
         }
         uint32_t bMask = 0, byMask = 0, aMask = 0;
-        uint64_t tMask = 0;
+        rn_tex_mask tMask = 0;
         uint16_t sMask = 0;
         RedNaviMTLBuffer *const *bArr = NULL;
         const uint64_t *oArr = NULL;
@@ -587,7 +587,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset indirect
     RNMeshStageState *ms = [self ensureMeshState];
     if (t) rn_pass_retain(pass, t);
     ms->texs[0][i] = (RedNaviMTLTexture *)t;
-    if (t) ms->texMask[0] |= (1ull << i); else ms->texMask[0] &= ~(1ull << i);
+    if (t) ms->texMask[0] |= RN_TM_BIT(i); else ms->texMask[0] &= ~RN_TM_BIT(i);
 }
 - (void)setObjectTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r {
     for (NSUInteger i = 0; i < r.length; i++) [self setObjectTexture:(t ? t[i] : nil) atIndex:r.location + i];
@@ -651,7 +651,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset indirect
     RNMeshStageState *ms = [self ensureMeshState];
     if (t) rn_pass_retain(pass, t);
     ms->texs[1][i] = (RedNaviMTLTexture *)t;
-    if (t) ms->texMask[1] |= (1ull << i); else ms->texMask[1] &= ~(1ull << i);
+    if (t) ms->texMask[1] |= RN_TM_BIT(i); else ms->texMask[1] &= ~RN_TM_BIT(i);
 }
 - (void)setMeshTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r {
     for (NSUInteger i = 0; i < r.length; i++) [self setMeshTexture:(t ? t[i] : nil) atIndex:r.location + i];
@@ -760,8 +760,8 @@ static void rn_mesh_scan_textures(id meshStateObj, void (^note)(RedNaviMTLTextur
     if (!meshStateObj || !note) return;
     RNMeshStageState *ms = (RNMeshStageState *)meshStateObj;
     for (unsigned s = 0; s < 2; s++) {
-        for (uint64_t m = ms->texMask[s]; m; m &= m - 1) {
-            const unsigned slot = (unsigned)__builtin_ctzll(m);
+        for (rn_tex_mask m = ms->texMask[s]; m; ) {
+            const unsigned slot = rn_tm_pop(&m);
             if (ms->texs[s][slot]) note(ms->texs[s][slot], YES, NO);
         }
     }
@@ -775,8 +775,8 @@ static void rn_mesh_scan_nocopy(id meshStateObj, NSMutableSet *out) {
             const unsigned slot = (unsigned)__builtin_ctz(m);
             if (ms->bufs[s][slot]) [out addObject:ms->bufs[s][slot]];
         }
-        for (uint64_t m = ms->texMask[s]; m; m &= m - 1) {
-            const unsigned slot = (unsigned)__builtin_ctzll(m);
+        for (rn_tex_mask m = ms->texMask[s]; m; ) {
+            const unsigned slot = rn_tm_pop(&m);
             rn_note_texel_backing(out, ms->texs[s][slot]);
         }
     }

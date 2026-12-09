@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Helemen7 and RedNavi contributors
 //
-// Host test for windowed macOS CAMetalLayer / IOSurface WSI backend.
+// Host test for windowed macOS CAMetalLayer / NSView / IOSurface WSI backend.
 
 #import "../../mesa-bridge/src/wsi_common_darwin_metal.h"
 
@@ -14,14 +14,24 @@
 #import <stdio.h>
 #import <string.h>
 
+@interface RNFakeNSView : NSObject
+@property (nonatomic, assign) BOOL wantsLayer;
+@property (nonatomic, strong) CALayer *layer;
+@property (nonatomic, assign) CGRect bounds;
+@end
+
+@implementation RNFakeNSView
+@end
+
 int main(void)
 {
     @autoreleasepool {
-        // 1. Reject invalid arguments and non-CAMetalLayer objects.
+        // 1. Reject invalid arguments and non-CAMetalLayer objects on strict surface_create.
         struct rn_wsi_metal_surface *surf = NULL;
         assert(rn_wsi_metal_surface_create(NULL, &surf) == RN_WSI_ERROR_INVALID_ARG);
         NSObject *notLayer = [[NSObject alloc] init];
         assert(rn_wsi_metal_surface_create((__bridge const void *)notLayer, &surf) == RN_WSI_ERROR_INVALID_ARG);
+        assert(rn_wsi_metal_surface_create_from_view((__bridge const void *)notLayer, &surf) == RN_WSI_ERROR_INVALID_ARG);
 
         // 2. Create surface over a real CAMetalLayer with HiDPI bounds + drawableSize.
         CAMetalLayer *layer = [CAMetalLayer layer];
@@ -47,18 +57,22 @@ int main(void)
 
         uint32_t formats[8] = {0};
         uint32_t nfmt = rn_wsi_metal_surface_get_formats(surf, formats, 8);
-        assert(nfmt == 6u);
+        assert(nfmt == 7u);
         assert(formats[0] == RN_WSI_VK_FORMAT_B8G8R8A8_UNORM);
         assert(formats[4] == RN_WSI_VK_FORMAT_A2B10G10R10_UNORM_PACK32);
         assert(formats[5] == RN_WSI_VK_FORMAT_R16G16B16A16_SFLOAT);
+        assert(formats[6] == RN_WSI_VK_FORMAT_A2R10G10B10_UNORM_PACK32);
 
-        // 3. Create triple-buffered BGRA8 swapchain and verify zero-copy IOSurface backing properties.
+        // 3. Create triple-buffered BGRA8 swapchain and verify 256B-pitch, 4K-page-aligned IOSurfaces.
         struct rn_wsi_metal_swapchain_desc desc = {
             .image_count = 3u,
             .width = 0u,
             .height = 0u,
             .vk_format = RN_WSI_VK_FORMAT_B8G8R8A8_UNORM,
             .present_mode = RN_WSI_PRESENT_MODE_FIFO,
+            .color_space = RN_WSI_COLOR_SPACE_SRGB_NONLINEAR,
+            .opaque = true,
+            .disable_fifo_pace = true,
         };
         struct rn_wsi_metal_swapchain *sc = NULL;
         assert(rn_wsi_metal_swapchain_create(surf, &desc, &sc) == RN_WSI_SUCCESS);
@@ -72,9 +86,12 @@ int main(void)
             assert(imgs[i].cpu_base != NULL);
             assert((((uintptr_t)imgs[i].cpu_base) & 4095u) == 0u);
             assert((imgs[i].alloc_bytes & 4095u) == 0u);
-            assert((imgs[i].bytes_per_row & 63u) == 0u);
+            assert((imgs[i].bytes_per_row & 255u) == 0u);
             assert(imgs[i].width == 640u && imgs[i].height == 360u);
             assert(imgs[i].pixel_format_4cc == 'BGRA');
+            CFTypeRef cs = IOSurfaceCopyValue((IOSurfaceRef)imgs[i].iosurface, CFSTR("IOSurfaceColorSpace"));
+            assert(cs != NULL && CFEqual(cs, CFSTR("kCGColorSpaceSRGB")));
+            CFRelease(cs);
         }
         assert(imgs[0].iosurface_id != imgs[1].iosurface_id);
         assert(imgs[1].iosurface_id != imgs[2].iosurface_id);
@@ -85,6 +102,7 @@ int main(void)
         assert(rn_wsi_metal_swapchain_acquire(sc, &idx1) == RN_WSI_SUCCESS && idx1 == 1u);
         assert(rn_wsi_metal_swapchain_acquire(sc, &idx2) == RN_WSI_SUCCESS && idx2 == 2u);
         assert(rn_wsi_metal_swapchain_acquire(sc, &idx3) == RN_WSI_ERROR_TIMEOUT);
+        assert(rn_wsi_metal_swapchain_acquire_ex(sc, 1000000ull, &idx3) == RN_WSI_ERROR_TIMEOUT);
 
         // Write a sentinel pixel into image 0 and present it.
         ((uint32_t *)imgs[idx0].cpu_base)[0] = 0xFF112233u;
@@ -95,44 +113,95 @@ int main(void)
         // Double-present of an unacquired image must be rejected.
         assert(rn_wsi_metal_swapchain_present(sc, idx0) == RN_WSI_ERROR_INVALID_ARG);
 
-        // Re-acquire gets image 0 back cleanly.
+        // Re-acquire gets image 0 back cleanly (only unacquired slot).
+        assert(rn_wsi_metal_swapchain_acquire(sc, &idx3) == RN_WSI_SUCCESS && idx3 == 0u);
+        // Release image without presenting, then confirm it can be re-acquired.
+        assert(rn_wsi_metal_swapchain_release_image(sc, idx3) == RN_WSI_SUCCESS);
+        assert(rn_wsi_metal_swapchain_release_image(sc, idx3) == RN_WSI_ERROR_INVALID_ARG);
         assert(rn_wsi_metal_swapchain_acquire(sc, &idx3) == RN_WSI_SUCCESS && idx3 == 0u);
         assert(rn_wsi_metal_swapchain_present(sc, idx1) == RN_WSI_SUCCESS);
         assert(rn_wsi_metal_swapchain_present(sc, idx2) == RN_WSI_SUCCESS);
         assert(rn_wsi_metal_swapchain_present(sc, idx3) == RN_WSI_SUCCESS);
         assert(rn_wsi_metal_swapchain_present_count(sc) == 4ull);
 
-        // 5. Resize layer -> acquire reports RN_WSI_SUBOPTIMAL -> recreate swapchain cleanly.
+        // Displayed-image protection: idx3 (0) is currently displayed; next acquire must prefer 1 or 2.
+        uint32_t nextIdx = 99;
+        assert(rn_wsi_metal_swapchain_acquire(sc, &nextIdx) == RN_WSI_SUCCESS);
+        assert(nextIdx != idx3);
+        // Test present_copy fallback path.
+        uint32_t *scratch = (uint32_t *)calloc((size_t)640 * 360, sizeof(uint32_t));
+        assert(scratch != NULL);
+        scratch[0] = 0xFFAABBCCu;
+        assert(rn_wsi_metal_swapchain_present_copy(sc, nextIdx, scratch, 640u * 4u) == RN_WSI_SUCCESS);
+        assert(((uint32_t *)imgs[nextIdx].cpu_base)[0] == 0xFFAABBCCu);
+        free(scratch);
+
+        // Dynamic present mode switch (VK_EXT_swapchain_maintenance1).
+        assert(rn_wsi_metal_swapchain_set_present_mode(sc, RN_WSI_PRESENT_MODE_IMMEDIATE) == RN_WSI_SUCCESS);
+        assert(layer.displaySyncEnabled == NO);
+        assert(rn_wsi_metal_swapchain_set_present_mode(sc, RN_WSI_PRESENT_MODE_FIFO) == RN_WSI_SUCCESS);
+        assert(layer.displaySyncEnabled == YES);
+
+        // 5. Resize layer -> acquire reports RN_WSI_SUBOPTIMAL; minimize to 0x0 -> RN_WSI_OUT_OF_DATE.
         layer.drawableSize = CGSizeMake(1280, 720);
         uint32_t resized_idx = 99;
         assert(rn_wsi_metal_swapchain_acquire(sc, &resized_idx) == RN_WSI_SUBOPTIMAL);
         assert(rn_wsi_metal_swapchain_present(sc, resized_idx) == RN_WSI_SUBOPTIMAL);
+        layer.drawableSize = CGSizeMake(0, 0);
+        layer.bounds = CGRectMake(0, 0, 0, 0);
+        assert(rn_wsi_metal_swapchain_acquire(sc, &resized_idx) == RN_WSI_OUT_OF_DATE);
+        layer.bounds = CGRectMake(0, 0, 640, 360);
+        layer.drawableSize = CGSizeMake(1280, 720);
         rn_wsi_metal_swapchain_destroy(sc);
         sc = NULL;
 
-        // 6. Verify 16-bit HDR (RGBA16F) + IMMEDIATE present mode disables displaySyncEnabled.
+        // 6. Verify 16-bit HDR (RGBA16F) + HDR10 PQ colorspace + IMMEDIATE present mode.
         desc.image_count = 2u;
         desc.vk_format = RN_WSI_VK_FORMAT_R16G16B16A16_SFLOAT;
+        desc.color_space = RN_WSI_COLOR_SPACE_HDR10_ST2084;
         desc.present_mode = RN_WSI_PRESENT_MODE_IMMEDIATE;
         assert(rn_wsi_metal_swapchain_create(surf, &desc, &sc) == RN_WSI_SUCCESS);
         assert(layer.displaySyncEnabled == NO);
+        assert(layer.wantsExtendedDynamicRangeContent == YES);
         struct rn_wsi_metal_image_info hdr_img;
         assert(rn_wsi_metal_swapchain_get_image(sc, 0, &hdr_img) == RN_WSI_SUCCESS);
         assert(hdr_img.width == 1280u && hdr_img.height == 720u);
         assert(hdr_img.pixel_format_4cc == 'RGhA');
-        assert(hdr_img.bytes_per_row >= 1280u * 8u);
+        assert(hdr_img.bytes_per_row >= 1280u * 8u && (hdr_img.bytes_per_row & 255u) == 0u);
+        CFTypeRef hdr_cs = IOSurfaceCopyValue((IOSurfaceRef)hdr_img.iosurface, CFSTR("IOSurfaceColorSpace"));
+        assert(hdr_cs != NULL && CFEqual(hdr_cs, CFSTR("kCGColorSpaceITUR_2100_PQ")));
+        CFRelease(hdr_cs);
         rn_wsi_metal_swapchain_destroy(sc);
 
-        // 7. Verify 10-bit RGB10A2 swapchain.
+        // 7. Verify 10-bit RGB10A2 and BGR10A2 swapchains with odd height (854x481 page-aligned).
+        desc.width = 854u;
+        desc.height = 481u;
         desc.vk_format = RN_WSI_VK_FORMAT_A2B10G10R10_UNORM_PACK32;
         assert(rn_wsi_metal_swapchain_create(surf, &desc, &sc) == RN_WSI_SUCCESS);
         struct rn_wsi_metal_image_info deep_img;
         assert(rn_wsi_metal_swapchain_get_image(sc, 0, &deep_img) == RN_WSI_SUCCESS);
         assert(deep_img.pixel_format_4cc == 'l10r');
+        assert((deep_img.bytes_per_row & 255u) == 0u);
+        assert((deep_img.alloc_bytes & 4095u) == 0u);
+        rn_wsi_metal_swapchain_destroy(sc);
+
+        desc.vk_format = RN_WSI_VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+        assert(rn_wsi_metal_swapchain_create(surf, &desc, &sc) == RN_WSI_SUCCESS);
         rn_wsi_metal_swapchain_destroy(sc);
 
         rn_wsi_metal_surface_destroy(surf);
         assert(layer.sublayers.count == 0u);
+
+        // 8. Verify NSView-style surface creation (VK_MVK_macos_surface path).
+        RNFakeNSView *fakeView = [[RNFakeNSView alloc] init];
+        fakeView.bounds = CGRectMake(0, 0, 854, 480);
+        struct rn_wsi_metal_surface *viewSurf = NULL;
+        assert(rn_wsi_metal_surface_create_from_view((__bridge const void *)fakeView, &viewSurf) == RN_WSI_SUCCESS);
+        assert(fakeView.wantsLayer == YES && fakeView.layer != nil);
+        struct rn_wsi_metal_surface_caps vcaps;
+        assert(rn_wsi_metal_surface_get_caps(viewSurf, &vcaps) == RN_WSI_SUCCESS);
+        assert(vcaps.current_width == 854u && vcaps.current_height == 480u);
+        rn_wsi_metal_surface_destroy(viewSurf);
     }
 
     puts("wsi_darwin_metal_test: PASS");

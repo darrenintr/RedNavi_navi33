@@ -9406,7 +9406,7 @@ rn_vk_render *rn_vk_render_create(rn_vk *vk, const rn_vk_render_desc *d) {
     r->topology = (uint8_t)(d->topology < 5 ? d->topology : 3);
     r->cullMode = d->cull_mode;
     r->frontClockwise = d->front_clockwise ? 1 : 0;
-    r->depthAspects = image_aspect(d->depth_stencil_format);
+    r->depthAspects = d->ignore_depth ? 0 : image_aspect(d->depth_stencil_format);
     r->defaultDepth = d->depth;
     uint32_t count[7] = {0, 0, 0, 0, 0, 0, 0};
     VkShaderModuleCreateInfo sm = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -9652,7 +9652,7 @@ rn_vk_render *rn_vk_render_create(rn_vk *vk, const rn_vk_render_desc *d) {
     };
     VkPipelineViewportStateCreateInfo vp = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
         .viewportCount = r->multiViewport ? 0u : 1u, .scissorCount = r->multiViewport ? 0u : 1u};
-    const VkImageAspectFlags aspects = image_aspect(d->depth_stencil_format);
+    const VkImageAspectFlags aspects = d->ignore_depth ? 0 : image_aspect(d->depth_stencil_format);
     VkPipelineRasterizationProvokingVertexStateCreateInfoEXT provInfo = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT,
         .provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT
@@ -9685,7 +9685,8 @@ rn_vk_render *rn_vk_render_create(rn_vk *vk, const rn_vk_render_desc *d) {
         .alphaToCoverageEnable = d->alpha_to_coverage ? VK_TRUE : VK_FALSE,
         .alphaToOneEnable = (d->alpha_to_one && vk->alphaToOne) ? VK_TRUE : VK_FALSE};
     VkPipelineDepthStencilStateCreateInfo zs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
-        .depthTestEnable = (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0, .depthWriteEnable = d->depth.depth_write != 0,
+        .depthTestEnable = (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0,
+        .depthWriteEnable = ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 && d->depth.depth_write != 0),
         .depthCompareOp = d->depth.depth_compare, .stencilTestEnable = d->depth.stencil_test && (aspects & VK_IMAGE_ASPECT_STENCIL_BIT),
         .front = stencil_state(&d->depth.front), .back = stencil_state(&d->depth.back),
         .minDepthBounds = 0.0f, .maxDepthBounds = 1.0f};
@@ -9858,6 +9859,18 @@ rn_vk_render *rn_vk_render_create_mapped(rn_vk *vk, const rn_vk_render_desc *log
             return NULL;
         }
         desc.fs = code;
+    }
+    if (layout->depth_stencil_format) {
+        if (!desc.depth_stencil_format) {
+            desc.depth_stencil_format = layout->depth_stencil_format;
+            desc.ignore_depth = 1;
+            desc.depth = (rn_vk_depth_state){.depth_compare = 7};
+        } else if (desc.depth_stencil_format != layout->depth_stencil_format) {
+            vk_err(vk, "pipeline depth format %d does not match pass depth format %d",
+                   desc.depth_stencil_format, layout->depth_stencil_format);
+            free(code);
+            return NULL;
+        }
     }
     rn_vk_render *pipeline = rn_vk_render_create(vk, &desc);
     free(code);

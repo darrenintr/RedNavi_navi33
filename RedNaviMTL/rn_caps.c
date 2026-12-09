@@ -42,6 +42,8 @@ static void rn_caps_add_bounded_limit(const char *name, uint32_t hardware_limit,
     rn_caps_add_limit(name, effective, RN_CAPS_PROBE);
 }
 
+static void rn_caps_dump_snapshot(const rn_caps *c, FILE *out);
+
 static void rn_caps_init(void) {
     memset(&g_caps, 0, sizeof(g_caps));
     char err[200] = "";
@@ -162,9 +164,11 @@ static void rn_caps_init(void) {
     rn_caps_add_limit("maxFragmentBuffers", 31, RN_CAPS_STATIC);
     rn_caps_add_limit("maxComputeBuffers", 31, RN_CAPS_STATIC);
     rn_caps_add_limit("maxTileBuffers", has_tile ? 31 : 0, RN_CAPS_PROBE_GATED);
+    rn_caps_add_limit("maxVertexTextures", RN_MTL_MAX_TEXTURES, RN_CAPS_STATIC);
     rn_caps_add_limit("maxFragmentTextures", RN_MTL_MAX_TEXTURES, RN_CAPS_STATIC);
     rn_caps_add_limit("maxComputeTextures", RN_MTL_MAX_TEXTURES, RN_CAPS_STATIC);
     rn_caps_add_limit("maxTileTextures", has_tile ? RN_MTL_MAX_TEXTURES : 0, RN_CAPS_PROBE_GATED);
+    rn_caps_add_limit("maxVertexSamplers", 16, RN_CAPS_STATIC);
     rn_caps_add_limit("maxFragmentSamplers", 16, RN_CAPS_STATIC);
     rn_caps_add_limit("maxComputeSamplers", 16, RN_CAPS_STATIC);
     rn_caps_add_limit("maxTileSamplers", has_tile ? 16 : 0, RN_CAPS_PROBE_GATED);
@@ -204,7 +208,7 @@ static void rn_caps_init(void) {
     rn_caps_add_limit("maxComputeThreadgroupMemoryAlignmentBytes", 16, RN_CAPS_STATIC);
 
     g_caps_ready = 1;
-    if (getenv("RN_CAPS_DUMP")) rn_caps_dump(stderr);
+    if (getenv("RN_CAPS_DUMP")) rn_caps_dump_snapshot(&g_caps, stderr);
 }
 
 const rn_caps *rn_caps_snapshot(void) {
@@ -253,8 +257,7 @@ const char *rn_caps_provenance_name(rn_caps_provenance prov) {
     return "?";
 }
 
-void rn_caps_dump(FILE *out) {
-    const rn_caps *c = rn_caps_snapshot();
+static void rn_caps_dump_snapshot(const rn_caps *c, FILE *out) {
     fprintf(out, "rn_caps probe_valid=%d device=%s d24s8_native=%d\n",
         c->probe_valid, c->probe_valid ? c->probe.device_name : "-", c->d24s8_native);
     for (unsigned i = 0; i < c->count; i++)
@@ -264,4 +267,8 @@ void rn_caps_dump(FILE *out) {
         else
             fprintf(out, "rn_caps name=%s answer=%d provenance=%s\n",
                 c->entries[i].name, c->entries[i].answer, rn_caps_provenance_name(c->entries[i].prov));
+}
+
+void rn_caps_dump(FILE *out) {
+    rn_caps_dump_snapshot(rn_caps_snapshot(), out);
 }

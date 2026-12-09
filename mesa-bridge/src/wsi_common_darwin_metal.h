@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Helemen7 and RedNavi contributors
 //
-// Windowed macOS CAMetalLayer / IOSurface WSI backend for RedNavi RADV
-// (VK_EXT_metal_surface). Allocates page-aligned IOSurface swapchain images
-// suitable for zero-copy import via ac_drm_create_bo_from_user_mem /
-// VK_EXT_external_memory_host and presents directly to CoreAnimation without
-// invoking a recursive Metal device.
+// Windowed macOS CAMetalLayer / NSView / IOSurface WSI backend for RedNavi RADV
+// (VK_EXT_metal_surface and VK_MVK_macos_surface). Allocates page-aligned,
+// 256-byte-pitch IOSurface swapchain images suitable for zero-copy import via
+// ac_drm_create_bo_from_user_mem / VK_EXT_external_memory_host and presents
+// directly to CoreAnimation without invoking a recursive Metal device.
 
 #ifndef REDNAVI_WSI_COMMON_DARWIN_METAL_H
 #define REDNAVI_WSI_COMMON_DARWIN_METAL_H
@@ -24,8 +24,25 @@ enum rn_wsi_vk_format {
     RN_WSI_VK_FORMAT_R8G8B8A8_SRGB = 43,
     RN_WSI_VK_FORMAT_B8G8R8A8_UNORM = 44,
     RN_WSI_VK_FORMAT_B8G8R8A8_SRGB = 50,
+    RN_WSI_VK_FORMAT_A2R10G10B10_UNORM_PACK32 = 58,
     RN_WSI_VK_FORMAT_A2B10G10R10_UNORM_PACK32 = 64,
     RN_WSI_VK_FORMAT_R16G16B16A16_SFLOAT = 97,
+};
+
+// Vulkan VkColorSpaceKHR constants (matching vulkan_core.h).
+enum rn_wsi_color_space {
+    RN_WSI_COLOR_SPACE_SRGB_NONLINEAR = 0,
+    RN_WSI_COLOR_SPACE_DISPLAY_P3_NONLINEAR = 1000104001,
+    RN_WSI_COLOR_SPACE_EXTENDED_SRGB_LINEAR = 1000104002,
+    RN_WSI_COLOR_SPACE_DISPLAY_P3_LINEAR = 1000104003,
+    RN_WSI_COLOR_SPACE_DCI_P3_NONLINEAR = 1000104004,
+    RN_WSI_COLOR_SPACE_BT709_NONLINEAR = 1000104006,
+    RN_WSI_COLOR_SPACE_BT2020_LINEAR = 1000104007,
+    RN_WSI_COLOR_SPACE_HDR10_ST2084 = 1000104008,
+    RN_WSI_COLOR_SPACE_HDR10_HLG = 1000104010,
+    RN_WSI_COLOR_SPACE_ADOBERGB_NONLINEAR = 1000104012,
+    RN_WSI_COLOR_SPACE_PASS_THROUGH = 1000104013,
+    RN_WSI_COLOR_SPACE_EXTENDED_SRGB_NONLINEAR = 1000104014,
 };
 
 enum rn_wsi_present_mode {
@@ -69,6 +86,9 @@ struct rn_wsi_metal_swapchain_desc {
     uint32_t height;          // 0 = use surface current height
     uint32_t vk_format;       // enum rn_wsi_vk_format
     uint32_t present_mode;    // enum rn_wsi_present_mode
+    uint32_t color_space;     // enum rn_wsi_color_space (0 = sRGB nonlinear)
+    bool opaque;              // opaque compositing hint for CoreAnimation
+    bool disable_fifo_pace;   // true skips refresh-rate sleep in FIFO mode
 };
 
 struct rn_wsi_metal_image_info {
@@ -76,15 +96,21 @@ struct rn_wsi_metal_image_info {
     uint32_t iosurface_id;    // IOSurfaceGetID()
     void *cpu_base;           // page-aligned base address for zero-copy userptr BO import
     size_t alloc_bytes;       // page-aligned backing byte length
-    uint32_t bytes_per_row;
+    uint32_t bytes_per_row;   // 256-byte aligned row pitch
     uint32_t width;
     uint32_t height;
     uint32_t vk_format;
     uint32_t pixel_format_4cc;
 };
 
+const void *rn_wsi_metal_layer_from_view(const void *ns_view);
+const void *rn_wsi_metal_layer_from_view(const void *ns_view);
 int rn_wsi_metal_surface_create(const void *ca_metal_layer,
                                 struct rn_wsi_metal_surface **out_surface);
+const void *rn_wsi_metal_layer_from_view(const void *ns_view);
+int rn_wsi_metal_surface_create_from_view(const void *ns_view,
+                                          struct rn_wsi_metal_surface **out_surface);
+const void *rn_wsi_metal_layer_from_view(const void *ns_view);
 void rn_wsi_metal_surface_destroy(struct rn_wsi_metal_surface *surface);
 
 int rn_wsi_metal_surface_get_caps(struct rn_wsi_metal_surface *surface,
@@ -105,8 +131,27 @@ int rn_wsi_metal_swapchain_get_image(const struct rn_wsi_metal_swapchain *swapch
 
 int rn_wsi_metal_swapchain_acquire(struct rn_wsi_metal_swapchain *swapchain,
                                    uint32_t *out_image_index);
+int rn_wsi_metal_swapchain_acquire_ex(struct rn_wsi_metal_swapchain *swapchain,
+                                      uint64_t timeout_ns,
+                                      uint32_t *out_image_index);
+int rn_wsi_metal_swapchain_release_image(struct rn_wsi_metal_swapchain *swapchain,
+                                         uint32_t image_index);
+int rn_wsi_metal_swapchain_set_present_mode(struct rn_wsi_metal_swapchain *swapchain,
+                                            uint32_t present_mode);
 int rn_wsi_metal_swapchain_present(struct rn_wsi_metal_swapchain *swapchain,
                                    uint32_t image_index);
+int rn_wsi_metal_swapchain_present_copy(struct rn_wsi_metal_swapchain *swapchain,
+                                        uint32_t image_index,
+                                        const void *src_pixels,
+                                        uint32_t src_row_pitch);
+int rn_wsi_metal_swapchain_present_copy(struct rn_wsi_metal_swapchain *swapchain,
+                                        uint32_t image_index,
+                                        const void *src_pixels,
+                                        uint32_t src_bytes_per_row);
+int rn_wsi_metal_swapchain_present_copy(struct rn_wsi_metal_swapchain *swapchain,
+                                        uint32_t image_index,
+                                        const void *src_pixels,
+                                        uint32_t src_row_pitch);
 
 uint64_t rn_wsi_metal_swapchain_present_count(const struct rn_wsi_metal_swapchain *swapchain);
 

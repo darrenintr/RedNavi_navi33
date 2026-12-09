@@ -136,7 +136,7 @@ NS_ASSUME_NONNULL_BEGIN
     __weak RedNaviMTLSamplerState * _Nullable samplers[RN_MTL_MAX_SAMPLERS];
     NSUInteger offsets[RN_MTL_MAX_BUFFERS];
     uint32_t bufMask, strideMask, strides[RN_MTL_MAX_BUFFERS];
-    uint64_t texMask;
+    rn_tex_mask texMask;
     uint16_t sampMask;
 }
 @property (readonly) id<MTLDevice> device;
@@ -193,8 +193,8 @@ NS_ASSUME_NONNULL_BEGIN
         rn_mtl4_lookup_texture(_device, identifier, &known);
         rn_mtl4_require(!identifier._impl || known, @"Texture identifier is invalid for this device");
         textureIDs[index] = identifier;
-        if (identifier._impl) texMask |= 1ull << index;
-        else texMask &= ~(1ull << index);
+        if (identifier._impl) texMask |= RN_TM_BIT(index);
+        else texMask &= ~RN_TM_BIT(index);
     }
 }
 - (void)setSamplerState:(MTLResourceID)identifier atIndex:(NSUInteger)index {
@@ -216,7 +216,7 @@ typedef struct {
     __strong RedNaviMTLSamplerState * _Nullable samplers[RN_MTL_MAX_SAMPLERS];
     NSUInteger offsets[RN_MTL_MAX_BUFFERS];
     uint32_t bufMask, strideMask, strides[RN_MTL_MAX_BUFFERS];
-    uint64_t texMask;
+    rn_tex_mask texMask;
     uint16_t sampMask;
 } RNMetal4BindingSnapshot;
 
@@ -234,12 +234,12 @@ static void rn_mtl4_snapshot_bindings(RNMetal4ArgumentTable * _Nullable table, R
             }
         }
         snapshot->strideMask = table->strideMask & snapshot->bufMask;
-        for (uint64_t m = table->texMask; m; m &= m - 1) {
-            const unsigned i = (unsigned)__builtin_ctzll(m);
+        for (rn_tex_mask m = table->texMask; m; ) {
+            const unsigned i = rn_tm_pop(&m);
             RedNaviMTLTexture *tex = rn_mtl4_lookup_texture(table.device, table->textureIDs[i], NULL);
             if (tex) {
                 snapshot->textures[i] = tex;
-                snapshot->texMask |= 1ull << i;
+                snapshot->texMask |= RN_TM_BIT(i);
             }
         }
         for (uint32_t m = table->sampMask; m; m &= m - 1) {
@@ -451,7 +451,7 @@ static BOOL rn_mtl4_texture_on_device(id<MTLTexture> _Nullable texture, id<MTLDe
     RedNaviMTLComputePipelineState *_pipeline;
     MTLStages _stages;
     uint32_t _appliedBufMask;
-    uint64_t _appliedTexMask;
+    rn_tex_mask _appliedTexMask;
     uint16_t _appliedSampMask;
 }
 - (instancetype)initWithCommandBuffer:(RNMetal4CommandBuffer *)commandBuffer
@@ -499,8 +499,8 @@ static BOOL rn_mtl4_texture_on_device(id<MTLTexture> _Nullable texture, id<MTLDe
         const unsigned i = (unsigned)__builtin_ctz(m);
         [_compute setBuffer:(id)snapshot.buffers[i] offset:snapshot.offsets[i] atIndex:i];
     }
-    for (uint64_t m = snapshot.texMask | _appliedTexMask; m; m &= m - 1) {
-        const unsigned i = (unsigned)__builtin_ctzll(m);
+    for (rn_tex_mask m = snapshot.texMask | _appliedTexMask; m; ) {
+        const unsigned i = rn_tm_pop(&m);
         [_compute setTexture:(id)snapshot.textures[i] atIndex:i];
     }
     for (uint32_t m = snapshot.sampMask | _appliedSampMask; m; m &= m - 1) {

@@ -251,7 +251,23 @@ static _Atomic unsigned long g_seed_sample;
 #define RN_SEED_WARMUP 8                              // the comparisons of a surface that prove its seed: the fast path waits for them, per surface
 #define RN_DMA_HASH_ALWAYS_BYTES (256u << 10)         // small host-DMA surfaces are cheap to content-hash on every same-seed read
 #define RN_MTL_MAX_BUFFERS 32
-#define RN_MTL_MAX_TEXTURES 64
+#ifndef RN_MTL_MAX_TEXTURES
+#define RN_MTL_MAX_TEXTURES 128
+#endif
+typedef unsigned __int128 rn_tex_mask;
+#define RN_TM_BIT(i) ((rn_tex_mask)1 << (unsigned)(i))
+static inline unsigned rn_tm_pop(rn_tex_mask *m) {
+    uint64_t lo = (uint64_t)*m;
+    if (lo) {
+        unsigned idx = (unsigned)__builtin_ctzll(lo);
+        *m &= ~RN_TM_BIT(idx);
+        return idx;
+    }
+    uint64_t hi = (uint64_t)(*m >> 64);
+    unsigned idx = 64u + (unsigned)__builtin_ctzll(hi);
+    *m &= ~RN_TM_BIT(idx);
+    return idx;
+}
 #define RN_MTL_MAX_SAMPLERS 16
 #define RN_MTL_MAX_THREADGROUP 32
 #define RN_MTL_MAX_FC 128
@@ -2365,7 +2381,7 @@ static BOOL rn_heap_is_aliased(id<MTLHeap> heap) {
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTLHeapDescriptor *)desc {
     if (!(self = [super init])) return nil;
-    if (!desc.size || desc.cpuCacheMode != MTLCPUCacheModeDefaultCache ||
+    if (!desc.size || (desc.cpuCacheMode != MTLCPUCacheModeDefaultCache && desc.cpuCacheMode != MTLCPUCacheModeWriteCombined) ||
         (desc.storageMode != MTLStorageModeShared && desc.storageMode != MTLStorageModePrivate)) return nil;
     if (desc.type == MTLHeapTypeSparse && desc.storageMode != MTLStorageModePrivate) return nil;
     SEL protection = @selector(protectionOptions);
@@ -3216,7 +3232,7 @@ typedef struct {
 } RNUploadCache;
 
 static NSString *rn_bind_args(rn_vk *vk, rn_vk_render_batch *batch, unsigned n, const unsigned *kind, const unsigned *mi, const unsigned *counts,
-                              uint32_t bufMask, uint32_t bytesMask, uint64_t texMask, uint16_t sampMask, uint32_t accelMask,
+                              uint32_t bufMask, uint32_t bytesMask, rn_tex_mask texMask, uint16_t sampMask, uint32_t accelMask,
                               RedNaviMTLBuffer *__unsafe_unretained const *bufs, const uint64_t *offs, const void *const *bytesPtr, const uint32_t *bytesLen,
                               RedNaviMTLTexture *__unsafe_unretained const *texs, RedNaviMTLSamplerState *__unsafe_unretained const *samps,
                               id __unsafe_unretained const *accels,
@@ -3489,7 +3505,7 @@ static void rn_slab_splice(RNByteSlab **dst, RNByteSlab **src) {
 @public
     RedNaviMTLComputePipelineState *pso;
     uint32_t bufMask, bytesMask, tgMask, accelMask;
-    uint64_t texMask;
+    rn_tex_mask texMask;
     uint16_t sampMask;
     BOOL hasMasks;
     BOOL concurrent;
@@ -3905,7 +3921,7 @@ typedef struct {
 @interface RNMeshStageState : NSObject {
 @public
     uint32_t bufMask[2], bytesMask[2];
-    uint64_t texMask[2];
+    rn_tex_mask texMask[2];
     uint16_t sampMask[2];
     uint32_t accelMask[2];
     __unsafe_unretained RedNaviMTLBuffer *bufs[2][RN_MTL_MAX_BUFFERS];
@@ -3955,7 +3971,7 @@ typedef struct RNDraw {
     NSUInteger icbSlot;
     BOOL hasMasks;
     uint32_t bufMask[2], bytesMask[2], vstrideMask, accelMask[2];
-    uint64_t texMask[2];
+    rn_tex_mask texMask[2];
     uint16_t sampMask[2];
     __unsafe_unretained RedNaviMTLBuffer *bufs[2][RN_MTL_MAX_BUFFERS];
     uint64_t offs[2][RN_MTL_MAX_BUFFERS];
@@ -4041,6 +4057,17 @@ typedef struct RNDraw {
 - (id<MTLDevice>)device { return dev; }
 - (NSString *)label { return label_; }
 - (void)setLabel:(NSString *)l { label_ = [l copy]; }
+// SPI queried by AppleMetalOpenGLRenderer to determine whether a depth/stencil attachment is read or written.
+- (BOOL)readsDepth {
+    return ds.depth_test &&
+           ds.depth_cmp != (unsigned)MTLCompareFunctionAlways &&
+           ds.depth_cmp != (unsigned)MTLCompareFunctionNever;
+}
+- (BOOL)writesDepth { return ds.depth_write != 0; }
+- (BOOL)readsStencil { return ds.stencil_test != 0; }
+- (BOOL)writesStencil {
+    return ds.stencil_test != 0 && (ds.front.write_mask != 0 || ds.back.write_mask != 0);
+}
 @end
 
 static rn_vk_stencil_state rn_stencil_state(MTLStencilDescriptor *desc) {
@@ -4228,12 +4255,25 @@ static rn_vk_render *rn_render_pipeline_for_draw(RNRenderPass *__unsafe_unretain
     for (unsigned i = 0; !dynamicStride && i < pipeline->nvlayout; i++)
         dynamicStride = (draw->vstrideMask & (1u << pipeline->vlayout[i].binding)) != 0;
     const BOOL mapped = (draw->colorAttachmentMapping & RN_DRAW_MAPPED_COLORS) != 0;
+    const int passDepthFmt = pass->depthTexture ? rn_vk_format_of(pass->depthTexture->pf) : 0;
+    BOOL compatLayout = mapped;
+    if (!compatLayout && !pipeline->isMesh && !pipeline->attachmentless &&
+        (pass->nt > pipeline->nt || (passDepthFmt != 0 && pipeline->depthFormat == 0))) {
+        BOOL ok = (pass->nt >= pipeline->nt);
+        for (unsigned i = 0; ok && i < pipeline->nt; i++) {
+            const int pf = pass->tex[i] ? rn_vk_format_of(pass->tex[i]->pf) : 0;
+            if (pipeline->tfmt[i] && pipeline->tfmt[i] != pf) ok = NO;
+        }
+        compatLayout = ok;
+    }
     rn_vk_color_layout colors = {0};
-    if (mapped) {
-        colors.mapping = draw->colorAttachmentMapping & RN_VK_COLOR_MAP_MASK;
+    if (compatLayout) {
+        colors.mapping = mapped ? (draw->colorAttachmentMapping & RN_VK_COLOR_MAP_MASK) : RN_VK_COLOR_MAP_IDENTITY;
         colors.count = pass->nt;
         for (unsigned i = 0; i < pass->nt; i++)
             if (pass->tex[i]) colors.formats[i] = rn_vk_format_of(pass->tex[i]->pf);
+        if (passDepthFmt && !pipeline->depthFormat)
+            colors.depth_stencil_format = passDepthFmt;
     }
     if (pipeline->isMesh) return rn_mesh_render_for_draw(pipeline, draw, mapped ? &colors : NULL);
     const BOOL useSampleLocs = pass->samplePositionCount > 0;
@@ -4243,7 +4283,7 @@ static rn_vk_render *rn_render_pipeline_for_draw(RNRenderPass *__unsafe_unretain
         multiViewport:draw->nviewports > 1 || draw->nscissors > 1 dynamicVstride:dynamicStride
         depthBoundsTest:draw->hasDepthBounds && !(draw->depthBounds[0] == 0.0f && draw->depthBounds[1] == 1.0f)
         customSampleLocs:useSampleLocs hasShadingRate:useVrs
-        depth:&draw->depth colors:mapped ? &colors : NULL];
+        depth:&draw->depth colors:compatLayout ? &colors : NULL];
 }
 
 static inline void rn_pass_retain(RNRenderPass *__unsafe_unretained pass, id __unsafe_unretained obj) {
@@ -4346,7 +4386,7 @@ static inline RNDraw *rn_pass_append_draw(RNRenderPass *__unsafe_unretained pass
     RedNaviMTLCommandBuffer *cb;
     RedNaviMTLComputePipelineState *pso;
     uint32_t bufMask, bytesMask, tgMask, accelMask;
-    uint64_t texMask;
+    rn_tex_mask texMask;
     uint16_t sampMask;
     RedNaviMTLBuffer *bufs[RN_MTL_MAX_BUFFERS];
     uint64_t offs[RN_MTL_MAX_BUFFERS];
@@ -5023,7 +5063,7 @@ static void rn_encoder_use_heap(RedNaviMTLCommandBuffer *cb, id<MTLHeap> heap);
 - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
     if (index < RN_MTL_MAX_TEXTURES) {
         texs[index] = (RedNaviMTLTexture *)texture;
-        if (texture) texMask |= (1ull << index); else texMask &= ~(1ull << index);
+        if (texture) texMask |= RN_TM_BIT(index); else texMask &= ~RN_TM_BIT(index);
     }
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
@@ -5118,8 +5158,8 @@ static inline void rn_capture_dispatch_state(RedNaviMTLComputeCommandEncoder *__
             d->bytesLen[i] = self->bytesLen[i];
         }
     }
-    for (uint64_t m = self->texMask; m; m &= m - 1) {
-        const unsigned i = (unsigned)__builtin_ctzll(m);
+    for (rn_tex_mask m = self->texMask; m; ) {
+        const unsigned i = rn_tm_pop(&m);
         d->texs[i] = self->texs[i];
     }
     for (uint16_t m = self->sampMask; m; m &= m - 1) {
@@ -5888,10 +5928,24 @@ static MTLSize rn_copy_mip_extent(id<MTLTexture> t, NSUInteger level) {
     const NSUInteger levels = MIN(sourceLevels - sl, destLevels - dl), slices = MIN(rn_texture_slice_count(src), rn_texture_slice_count(dst));
     [self copyFromTexture:src sourceSlice:0 sourceLevel:sl toTexture:dst destinationSlice:0 destinationLevel:dl sliceCount:slices levelCount:levels];
 }
+static MTLPixelFormat rn_linear_equiv_format(MTLPixelFormat pf) {
+    switch (pf) {
+    case MTLPixelFormatR8Unorm_sRGB: return MTLPixelFormatR8Unorm;
+    case MTLPixelFormatRG8Unorm_sRGB: return MTLPixelFormatRG8Unorm;
+    case MTLPixelFormatRGBA8Unorm_sRGB: return MTLPixelFormatRGBA8Unorm;
+    case MTLPixelFormatBGRA8Unorm_sRGB: return MTLPixelFormatBGRA8Unorm;
+    case MTLPixelFormatBC1_RGBA_sRGB: return MTLPixelFormatBC1_RGBA;
+    case MTLPixelFormatBC2_RGBA_sRGB: return MTLPixelFormatBC2_RGBA;
+    case MTLPixelFormatBC3_RGBA_sRGB: return MTLPixelFormatBC3_RGBA;
+    case MTLPixelFormatBC7_RGBAUnorm_sRGB: return MTLPixelFormatBC7_RGBAUnorm;
+    default: return pf;
+    }
+}
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl toTexture:(id<MTLTexture>)dst destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl sliceCount:(NSUInteger)n levelCount:(NSUInteger)lc {
     // every pair is checked before any record is appended: a bad request leaves no partial sequence
     const NSUInteger sourceSlices = rn_texture_slice_count(src), destSlices = rn_texture_slice_count(dst);
-    if (src.pixelFormat != dst.pixelFormat || src.sampleCount != dst.sampleCount) { [cb fail:@"blit: the textures differ in pixel format or sample count"]; return; }
+    const BOOL fmtOk = (rn_linear_equiv_format(src.pixelFormat) == rn_linear_equiv_format(dst.pixelFormat));
+    if (!fmtOk || src.sampleCount != dst.sampleCount) { [cb fail:@"blit: the textures differ in pixel format or sample count"]; return; }
     if (ss > sourceSlices || n > sourceSlices - ss || ds > destSlices || n > destSlices - ds ||
         sl > src.mipmapLevelCount || lc > src.mipmapLevelCount - sl || dl > dst.mipmapLevelCount || lc > dst.mipmapLevelCount - dl) {
         [cb fail:@"blit: the slice or mip range is outside a texture"];
@@ -6035,7 +6089,7 @@ static uint32_t rn_depth_resolve_mode(MTLMultisampleDepthResolveFilter f);
     RNMeshStageState *meshState;
     RNTileStageState *tileState;
     uint32_t bufMask[2], bytesMask[2], vstrideMask, accelMask[2];
-    uint64_t texMask[2];
+    rn_tex_mask texMask[2];
     uint16_t sampMask[2];
     RedNaviMTLBuffer *bufs[2][RN_MTL_MAX_BUFFERS];
     uint64_t offs[2][RN_MTL_MAX_BUFFERS];
@@ -6316,8 +6370,8 @@ static inline void rn_render_bind_bytes(RedNaviMTLRenderCommandEncoder *__unsafe
     }
     if (++stageBindGen[1] == 0) stageBindGen[1] = 1u;
 }
-- (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { if (i < RN_MTL_MAX_TEXTURES && t != texs[0][i]) { if (t) rn_pass_retain(pass, t); texs[0][i] = (RedNaviMTLTexture *)t; if (t) texMask[0] |= (1ull << i); else texMask[0] &= ~(1ull << i); if (++stageBindGen[0] == 0) stageBindGen[0] = 1u; if (++resourceGen == 0) resourceGen = 1u; } }
-- (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { if (i < RN_MTL_MAX_TEXTURES && t != texs[1][i]) { if (t) rn_pass_retain(pass, t); texs[1][i] = (RedNaviMTLTexture *)t; if (t) texMask[1] |= (1ull << i); else texMask[1] &= ~(1ull << i); if (++stageBindGen[1] == 0) stageBindGen[1] = 1u; if (++resourceGen == 0) resourceGen = 1u; } }
+- (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { if (i < RN_MTL_MAX_TEXTURES && t != texs[0][i]) { if (t) rn_pass_retain(pass, t); texs[0][i] = (RedNaviMTLTexture *)t; if (t) texMask[0] |= RN_TM_BIT(i); else texMask[0] &= ~RN_TM_BIT(i); if (++stageBindGen[0] == 0) stageBindGen[0] = 1u; if (++resourceGen == 0) resourceGen = 1u; } }
+- (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { if (i < RN_MTL_MAX_TEXTURES && t != texs[1][i]) { if (t) rn_pass_retain(pass, t); texs[1][i] = (RedNaviMTLTexture *)t; if (t) texMask[1] |= RN_TM_BIT(i); else texMask[1] &= ~RN_TM_BIT(i); if (++stageBindGen[1] == 0) stageBindGen[1] = 1u; if (++resourceGen == 0) resourceGen = 1u; } }
 - (void)setVertexTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self setVertexTexture:t[i] atIndex:r.location + i]; }
 - (void)setFragmentTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self setFragmentTexture:t[i] atIndex:r.location + i]; }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { if (i < RN_MTL_MAX_SAMPLERS && (s != samps[0][i] || hasSampLod[0][i])) { if (s && s != samps[0][i]) rn_pass_retain(pass, s); samps[0][i] = (RedNaviMTLSamplerState *)s; hasSampLod[0][i] = NO; if (s) sampMask[0] |= (1u << i); else sampMask[0] &= ~(1u << i); if (++stageBindGen[0] == 0) stageBindGen[0] = 1u; } }
@@ -6474,7 +6528,7 @@ static inline RNDraw *rn_capture_draw_state(RedNaviMTLRenderCommandEncoder *__un
     for (int s = 0; s < 2; s++) {
         for (uint32_t m = self->bufMask[s]; m; m &= m - 1) { const unsigned i = (unsigned)__builtin_ctz(m); d->bufs[s][i] = self->bufs[s][i]; d->offs[s][i] = self->offs[s][i]; }
         for (uint32_t m = self->bytesMask[s]; m; m &= m - 1) { const unsigned i = (unsigned)__builtin_ctz(m); d->bytesPtr[s][i] = self->bytesPtr[s][i]; d->bytesLen[s][i] = self->bytesLen[s][i]; }
-        for (uint64_t m = self->texMask[s]; m; m &= m - 1) { const unsigned i = (unsigned)__builtin_ctzll(m); d->texs[s][i] = self->texs[s][i]; }
+        for (rn_tex_mask m = self->texMask[s]; m; ) { const unsigned i = rn_tm_pop(&m); d->texs[s][i] = self->texs[s][i]; }
         for (uint32_t m = self->accelMask[s]; m; m &= m - 1) { const unsigned i = (unsigned)__builtin_ctz(m); d->accels[s][i] = self->accels[s][i]; }
         for (uint16_t m = self->sampMask[s]; m; m &= m - 1) {
             const unsigned i = (unsigned)__builtin_ctz(m);
@@ -6524,6 +6578,7 @@ static void rn_encode_draw_primitives(RedNaviMTLRenderCommandEncoder *__unsafe_u
                                       MTLPrimitiveType type, NSUInteger start, NSUInteger count,
                                       NSUInteger instances, NSUInteger base) {
     if (!self->pso) { rn_log("draw without a render pipeline state"); return; }
+    if (!instances) return;
     RNDraw *d = rn_capture_draw_state(self);
     if (!d) return;
     d->prim = (unsigned)type; d->vertexStart = (unsigned)start; d->vertexCount = (unsigned)count; d->instanceCount = (unsigned)instances; d->baseInstance = (unsigned)base;
@@ -6582,6 +6637,7 @@ static void rn_encode_draw_primitives(RedNaviMTLRenderCommandEncoder *__unsafe_u
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)count indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)offset
                 instanceCount:(NSUInteger)instances baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)base {
     if (!pso) { rn_log("indexed draw without a render pipeline state"); return; }
+    if (!instances || !count) return;
     rn_encode_draw_primitives(self, type, 0, count, instances, base);
     RNDraw *d = pass->drawCount ? &pass->draws[pass->drawCount - 1] : NULL;
     if (!d) return;
@@ -7941,8 +7997,8 @@ static BOOL rn_reserve_direct_dispatch(RNFrameResources *frame, RNDispatch *disp
             if (buffer->userPtr || buffer->heapOwner) anyHeapOrUser = YES;
             if (!rn_reserve_buffer(frame, buffer, NO)) return NO;
         }
-        for (uint64_t m = dispatch->texMask; m; m &= m - 1) {
-            RedNaviMTLTexture *__unsafe_unretained tex = dispatch->texs[(unsigned)__builtin_ctzll(m)];
+        for (rn_tex_mask m = dispatch->texMask; m; ) {
+            RedNaviMTLTexture *__unsafe_unretained tex = dispatch->texs[rn_tm_pop(&m)];
             if (!tex) continue;
             anyTex = YES;
             if (tex->isTexBuffer) {
@@ -8147,8 +8203,8 @@ static RNFrameResources *rn_frame_resources(NSArray *records) {
             RedNaviMTLRenderPipelineState *__unsafe_unretained pipeline = draw->pso;
             for (unsigned stage = 0; stage < 2; stage++) {
                 if (draw->hasMasks) {
-                    for (uint64_t m = draw->texMask[stage]; m; m &= m - 1) {
-                        RedNaviMTLTexture *__unsafe_unretained t = draw->texs[stage][__builtin_ctzll(m)];
+                    for (rn_tex_mask m = draw->texMask[stage]; m; ) {
+                        RedNaviMTLTexture *__unsafe_unretained t = draw->texs[stage][rn_tm_pop(&m)];
                         if (t && t != lastReadTex) {
                             if (!rn_reserve_texture(frame, t, NO)) return nil;
                             lastReadTex = t;
@@ -8650,8 +8706,8 @@ static BOOL rn_record_uses_surface_alias(id rec, RNSurfaceWriters *written) {
             const RNDraw *draw = &rp->draws[di];
             for (unsigned stage = 0; stage < 2; stage++) {
                 if (draw->hasMasks) {
-                    for (uint64_t m = draw->texMask[stage]; m; m &= m - 1)
-                        if (rn_surface_alias_of(draw->texs[stage][__builtin_ctzll(m)], written)) return YES;
+                    for (rn_tex_mask m = draw->texMask[stage]; m; )
+                        if (rn_surface_alias_of(draw->texs[stage][rn_tm_pop(&m)], written)) return YES;
                 } else {
                     for (unsigned i = 0; i < RN_MTL_MAX_TEXTURES; i++)
                         if (rn_surface_alias_of(draw->texs[stage][i], written)) return YES;
@@ -8674,8 +8730,8 @@ static BOOL rn_record_uses_surface_alias(id rec, RNSurfaceWriters *written) {
     if ([rec isKindOfClass:[RNDispatch class]]) {
         RNDispatch *dp = rec;
         if (dp->hasMasks) {
-            for (uint64_t m = dp->texMask; m; m &= m - 1)
-                if (rn_surface_alias_of(dp->texs[__builtin_ctzll(m)], written)) return YES;
+            for (rn_tex_mask m = dp->texMask; m; )
+                if (rn_surface_alias_of(dp->texs[rn_tm_pop(&m)], written)) return YES;
         } else {
             for (unsigned i = 0; i < RN_MTL_MAX_TEXTURES; i++)
                 if (rn_surface_alias_of(dp->texs[i], written)) return YES;
@@ -10790,7 +10846,7 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
                 if (dw->hasMasks) {
                     for (int s = 0; s < 2; s++) {
                         for (uint32_t m = dw->bufMask[s]; m; m &= m - 1) [out addObject:dw->bufs[s][(unsigned)__builtin_ctz(m)]];
-                        for (uint64_t m = dw->texMask[s]; m; m &= m - 1) rn_note_texel_backing(out, dw->texs[s][(unsigned)__builtin_ctzll(m)]);
+                        for (rn_tex_mask m = dw->texMask[s]; m; ) rn_note_texel_backing(out, dw->texs[s][rn_tm_pop(&m)]);
                     }
                 } else {
                     for (int s = 0; s < 2; s++) for (int i = 0; i < RN_MTL_MAX_BUFFERS; i++) if (dw->bufs[s][i]) [out addObject:dw->bufs[s][i]];
@@ -10813,7 +10869,7 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
             RNDispatch *d = rec;
             if (d->hasMasks) {
                 for (uint32_t m = d->bufMask; m; m &= m - 1) [out addObject:d->bufs[(unsigned)__builtin_ctz(m)]];
-                for (uint64_t m = d->texMask; m; m &= m - 1) rn_note_texel_backing(out, d->texs[(unsigned)__builtin_ctzll(m)]);
+                for (rn_tex_mask m = d->texMask; m; ) rn_note_texel_backing(out, d->texs[rn_tm_pop(&m)]);
             } else {
                 for (int i = 0; i < RN_MTL_MAX_BUFFERS; i++) if (d->bufs[i]) [out addObject:d->bufs[i]];
                 for (int i = 0; i < RN_MTL_MAX_TEXTURES; i++) rn_note_texel_backing(out, d->texs[i]);
@@ -12754,9 +12810,17 @@ static RedNaviMTLFunction *rn_gl_function(id f, id<MTLDevice> dev, NSString **wh
     free(layout.spans);
     return (id)encoder;
 }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static MTLArgument *rn_make_argbuf_reflection(NSUInteger bufferIndex, NSUInteger alignment, NSUInteger encodedLength);
+#pragma clang diagnostic pop
+
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)bufferIndex reflection:(MTLAutoreleasedArgument *)reflection {
-    if (reflection) { *reflection = nil; return nil; }
-    return [self newArgumentEncoderWithBufferIndex:bufferIndex];
+    id<MTLArgumentEncoder> enc = [self newArgumentEncoderWithBufferIndex:bufferIndex];
+    if (reflection) {
+        *reflection = enc ? rn_make_argbuf_reflection(bufferIndex, enc.alignment ? enc.alignment : 16, enc.encodedLength) : nil;
+    }
+    return enc;
 }
 // AppleMetalOpenGLRenderer builds its GL shader functions through this function-level SPI on this macOS (2026-11-22, RX 7600; on the
 // run of 2026-11-21 it used -newFunctionWithGLCoreIR: instead). Without it the renderer gets nil for both stages and every draw is skipped.
@@ -13292,6 +13356,22 @@ static int rn_patch_ms_if_needed(uint32_t stageSet, uint32_t msTexMask, const rn
 - (BOOL)isDepthTexture { return isDepth_; }
 - (NSUInteger)arrayLength { return arrayLen_; }
 @end
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static MTLArgument *rn_make_argbuf_reflection(NSUInteger bufferIndex, NSUInteger alignment, NSUInteger encodedLength) {
+    RedNaviMTLBinding *arg = [RedNaviMTLBinding new];
+    arg->name_ = [NSString stringWithFormat:@"buffer(%lu)", (unsigned long)bufferIndex];
+    arg->type_ = (MTLBindingType)MTLArgumentTypeBuffer;
+    arg->access_ = MTLBindingAccessReadOnly;
+    arg->index_ = bufferIndex;
+    arg->align_ = alignment;
+    arg->dataSize_ = encodedLength;
+    arg->dataType_ = MTLDataTypeStruct;
+    arg->arrayLen_ = 1;
+    return arg;
+}
+#pragma clang diagnostic pop
 
 @interface RedNaviMTLRenderPipelineReflection : MTLRenderPipelineReflection {
 @public
@@ -15907,11 +15987,20 @@ void rn_compute_install(Class k, Class sup) {
 
             SEL sWss = @selector(recommendedMaxWorkingSetSize);
             Method mWss = class_getInstanceMethod(sup, sWss);
-            class_addMethod(k, sWss, imp_implementationWithBlock(^uint64_t(id self) {
+            uint64_t (^vramBytesBlock)(id) = ^uint64_t(id self) {
                 (void)self;
                 const rn_vk_probe_info *pi = rn_gate() ? rn_vk_probe_shared() : NULL;
                 return (pi && pi->device_local_memory_bytes) ? pi->device_local_memory_bytes : (4ull << 30);
-            }), mWss ? method_getTypeEncoding(mWss) : "Q16@0:8");
+            };
+            class_addMethod(k, sWss, imp_implementationWithBlock(vramBytesBlock), mWss ? method_getTypeEncoding(mWss) : "Q16@0:8");
+
+            SEL sDed = sel_registerName("dedicatedMemorySize");
+            Method mDed = class_getInstanceMethod(sup, sDed);
+            class_addMethod(k, sDed, imp_implementationWithBlock(vramBytesBlock), mDed ? method_getTypeEncoding(mDed) : "Q16@0:8");
+
+            SEL sMaxWss = sel_registerName("maxWorkingSetSize");
+            Method mMaxWss = class_getInstanceMethod(sup, sMaxWss);
+            class_addMethod(k, sMaxWss, imp_implementationWithBlock(vramBytesBlock), mMaxWss ? method_getTypeEncoding(mMaxWss) : "Q16@0:8");
 
             SEL sCur = @selector(currentAllocatedSize);
             Method mCur = class_getInstanceMethod(sup, sCur);
@@ -15941,9 +16030,7 @@ void rn_compute_install(Class k, Class sup) {
             Method mVamp = class_getInstanceMethod(sup, sVamp);
             class_addMethod(k, sVamp, imp_implementationWithBlock(^BOOL(id self, NSUInteger count) {
                 (void)self;
-                if (count == 1) return YES;
-                const rn_vk_probe_info *pi = rn_gate() ? rn_vk_probe_shared() : NULL;
-                return count == 2 && pi && pi->supports_multi_viewport;
+                return count == 1;
             }), mVamp ? method_getTypeEncoding(mVamp) : "B24@0:8Q16");
         }
         SEL sampleCount = @selector(supportsTextureSampleCount:);
@@ -15974,9 +16061,11 @@ void rn_compute_install(Class k, Class sup) {
             "maxFragmentBuffers",
             "maxComputeBuffers",
             "maxTileBuffers",
+            "maxVertexTextures",
             "maxFragmentTextures",
             "maxComputeTextures",
             "maxTileTextures",
+            "maxVertexSamplers",
             "maxFragmentSamplers",
             "maxComputeSamplers",
             "maxTileSamplers",

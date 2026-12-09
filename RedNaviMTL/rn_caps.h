@@ -40,7 +40,7 @@ typedef struct rn_caps_entry {
 // The plug-in binding-model constant: the most textures of one kind a pipeline
 // binds. Contract choice of the binding model, not a hardware count.
 #ifndef RN_MTL_MAX_TEXTURES
-#define RN_MTL_MAX_TEXTURES 64
+#define RN_MTL_MAX_TEXTURES 128
 #endif
 
 typedef struct rn_caps {

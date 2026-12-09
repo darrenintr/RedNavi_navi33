@@ -1269,14 +1269,26 @@ static void test_tier1_metal_features(void) {
     RNRenderPass *recordedPass = cb->records.lastObject;
     assert(recordedPass && recordedPass->nt == 3 && recordedPass->tex[0] == nil && recordedPass->tex[1] == nil && recordedPass->tex[2] == t2);
 
-    // 5. Encoder supports up to RN_MTL_MAX_TEXTURES (64) texture slots.
+    // 5. Encoder supports up to RN_MTL_MAX_TEXTURES (128) texture slots.
     RedNaviMTLRenderCommandEncoder *re = [[RedNaviMTLRenderCommandEncoder alloc] initWithCommandBuffer:cb pass:recordedPass];
     RedNaviMTLRenderPipelineState *pso = [RedNaviMTLRenderPipelineState new];
     [re setRenderPipelineState:(id<MTLRenderPipelineState>)pso];
     [re setFragmentTexture:(id<MTLTexture>)t2 atIndex:63];
+    [re setFragmentTexture:(id<MTLTexture>)t2 atIndex:RN_MTL_MAX_TEXTURES - 1];
     [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     RNDraw *lastDraw = recordedPass->drawCount ? &recordedPass->draws[recordedPass->drawCount - 1] : NULL;
-    assert(lastDraw && lastDraw->texs[1][63] == t2);
+    assert(lastDraw && lastDraw->texs[1][63] == t2 && lastDraw->texs[1][RN_MTL_MAX_TEXTURES - 1] == t2);
+
+    // 5b. RedNaviMTLDepthStencilState SPI getters used by AppleMetalOpenGLRenderer.
+    RedNaviMTLDepthStencilState *dsLess = [RedNaviMTLDepthStencilState new];
+    dsLess->ds.depth_test = 1; dsLess->ds.depth_write = 1; dsLess->ds.depth_cmp = (unsigned)MTLCompareFunctionLess;
+    assert([dsLess readsDepth] && [dsLess writesDepth] && ![dsLess readsStencil] && ![dsLess writesStencil]);
+    RedNaviMTLDepthStencilState *dsAlwaysWrite = [RedNaviMTLDepthStencilState new];
+    dsAlwaysWrite->ds.depth_test = 1; dsAlwaysWrite->ds.depth_write = 1; dsAlwaysWrite->ds.depth_cmp = (unsigned)MTLCompareFunctionAlways;
+    assert(![dsAlwaysWrite readsDepth] && [dsAlwaysWrite writesDepth]);
+    RedNaviMTLDepthStencilState *dsStencil = [RedNaviMTLDepthStencilState new];
+    dsStencil->ds.stencil_test = 1; dsStencil->ds.front.write_mask = 0xffu;
+    assert([dsStencil readsStencil] && [dsStencil writesStencil]);
 
     // 6. Block-compressed texture allocatedSize and client-texture rejection.
     RedNaviMTLTexture *bcTex = [RedNaviMTLTexture new];
@@ -2546,6 +2558,12 @@ static void test_whole_level_copies(void) {
     [e copyFromTexture:(id)rn_test_mip_texture(4, 4, 3, 1, MTLPixelFormatBGRA8Unorm, 1) toTexture:(id)rn_test_mip_texture(8, 8, 4, 1, MTLPixelFormatBGRA8Unorm, 1)];
     first = cb->records[0];
     assert(records(cb) == 3 && first->sourceLevel == 0 && first->destLevel == 1);
+    // sRGB <-> linear pairs of the same pixel format are valid Metal whole-level copies.
+    cb = rn_test_command_buffer();
+    e = (id)[cb blitCommandEncoder];
+    [e copyFromTexture:(id)rn_test_mip_texture(8, 8, 2, 1, MTLPixelFormatBGRA8Unorm, 1) sourceSlice:0 sourceLevel:0
+             toTexture:(id)rn_test_mip_texture(8, 8, 2, 1, MTLPixelFormatBGRA8Unorm_sRGB, 1) destinationSlice:0 destinationLevel:0 sliceCount:1 levelCount:2];
+    assert(records(cb) == 2 && cb.status != MTLCommandBufferStatusError);
     // refusals append nothing: no mip of the right size, another pixel format, another sample count, a range outside a texture, differing mips
     void (^refused)(void (^)(id<MTLBlitCommandEncoder>)) = ^(void (^body)(id<MTLBlitCommandEncoder>)) {
         RedNaviMTLCommandBuffer *c = rn_test_command_buffer();
@@ -2568,7 +2586,7 @@ static void test_whole_level_copies(void) {
 
 static void test_slot_ranges(void) {
     const unsigned kind[3] = {RN_VK_BUFFER, RN_VK_UNIFORM_TEXEL_BUFFER, RN_VK_SAMPLER};
-    unsigned mi[3] = {30, 18, 0}, counts[3] = {2, 46, 16};
+    unsigned mi[3] = {30, RN_MTL_MAX_TEXTURES - 46, 0}, counts[3] = {2, 46, 16};
     assert(!rn_slot_ranges(3, kind, mi, counts));                          // 64 elements, every span ends exactly at its limit
     counts[2] = 17;
     assert(rn_slot_ranges(3, kind, mi, counts) != nil);                    // 65 elements, and 17 samplers
@@ -2576,18 +2594,18 @@ static void test_slot_ranges(void) {
     assert(rn_slot_ranges(3, kind, mi, counts) != nil);                    // zero count
     counts[0] = 2; mi[0] = 31;
     assert(rn_slot_ranges(3, kind, mi, counts) != nil);                    // buffers 31..32
-    mi[0] = 30; mi[1] = 19;
-    assert(rn_slot_ranges(3, kind, mi, counts) != nil);                    // textures 19..64
-    mi[1] = 18; mi[2] = 1;
+    mi[0] = 30; mi[1] = RN_MTL_MAX_TEXTURES - 45;
+    assert(rn_slot_ranges(3, kind, mi, counts) != nil);                    // textures exceed RN_MTL_MAX_TEXTURES
+    mi[1] = RN_MTL_MAX_TEXTURES - 46; mi[2] = 1;
     assert(rn_slot_ranges(3, kind, mi, counts) != nil);                    // samplers 1..16
     mi[2] = 0; mi[0] = UINT_MAX;
     assert(rn_slot_ranges(3, kind, mi, counts) != nil);
     mi[0] = 30;
     assert(rn_slot_ranges(RN_VK_MAX_BINDINGS + 1, kind, mi, counts) != nil);
     const unsigned oneKind[1] = {RN_VK_STORAGE_MIP_CHAIN};
-    unsigned oneMi[1] = {63}, oneCount[1] = {8};
+    unsigned oneMi[1] = {RN_MTL_MAX_TEXTURES - 1}, oneCount[1] = {8};
     assert(!rn_slot_ranges(1, oneKind, oneMi, oneCount));                  // a mip chain takes one slot, not its level count
-    oneMi[0] = 64;
+    oneMi[0] = RN_MTL_MAX_TEXTURES;
     assert(rn_slot_ranges(1, oneKind, oneMi, oneCount) != nil);
     const unsigned freeKinds[4] = {RN_VK_STATIC_SAMPLER, RN_AIR_NULL_TEXTURE | (1u << 8), RN_AIR_COLOR_INPUT, RN_MTL_KERNEL_CONSTANTS};
     const unsigned freeMi[4] = {99, 99, 99, 99}, freeCounts[4] = {1, 1, 1, 1};
