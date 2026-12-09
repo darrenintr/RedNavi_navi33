@@ -63,10 +63,15 @@ class QueueHangGateSourceTests(unittest.TestCase):
         foreign = self.case("bool RedNaviProbe::foreignReached", "void RedNaviProbe::releaseAllSharedSurfaces")
         self.assertIn("return !navi33Card;", foreign)
 
-    def test_explicit_navi33_reset_requires_a_drained_compute_queue(self):
+    def test_explicit_reset_requires_admin_and_navi33_requires_drain(self):
         block = self.case("case RN_UC_QUEUE_RESET:", "case RN_UC_DIAG:")
+        admin = block.index("if (!admin) { rc = kIOReturnNotPrivileged; break; }")
+        self.assertLess(admin, block.index("const bool gfx"))
+        self.assertLess(admin, block.index("if (gpuOwner->navi33Card)"))
+        self.assertLess(admin, block.index("resetGfxQueue(info)"))
+        self.assertLess(admin, block.index("resetQueue(info)"))
         reset = block.index("rn_navi33_mes_reset(")
-        for guard in ("!admin", "RN_UC_RESET_UNSUPPORTED", "navi33UnconfirmedDmaOnClose",
+        for guard in ("RN_UC_RESET_UNSUPPORTED", "navi33UnconfirmedDmaOnClose",
                       "client->reached(client->seqSubmitted)", "if (!drained)"):
             self.assertLess(block.index(guard), reset)
         self.assertLess(reset, block.index("resetQueue("))

@@ -7852,12 +7852,12 @@ public:
         }
         case RN_UC_QUEUE_RESET:
             if ((sized(args, 0, sizeof(rn_uc_reset_result)) || sized(args, sizeof(uint32_t), sizeof(rn_uc_reset_result))) && !controlOnly) {
+                if (!admin) { rc = kIOReturnNotPrivileged; break; }
                 const bool gfx = args->structureInputSize != 0 && *static_cast<const uint32_t *>(args->structureInput) == 1;   // the optional input names the queue: 1 graphics, otherwise compute
                 if (gfx && !gpuOwner->gfxQueueOk) break;
                 rn_uc_reset_result *o = static_cast<rn_uc_reset_result *>(args->structureOutput);
                 memset(o, 0, sizeof(*o));
                 if (gpuOwner->navi33Card) {
-                    if (!admin) { rc = kIOReturnNotPrivileged; break; }
                     if (gpuOwner->navi33HangResetEnabled) {
                         const uint32_t targetRing = args->structureInputSize != 0 ? *static_cast<const uint32_t *>(args->structureInput) : 0u;
                         if (targetRing > 2u || (targetRing == 1u && !gpuOwner->gfxQueueOk) || (targetRing == 2u && !gpuOwner->vcnQueueOk)) break;
