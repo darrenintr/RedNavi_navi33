@@ -5963,8 +5963,8 @@ void RedNaviProbe::publishNavi33DcnVblIrq() {
 
 // The door from user space (docs/COMPAT.md, "The user client", interface in rn_uapi.h): buffers in host memory that the GPU reaches
 // through the GART, a way to hand the compute queue a command buffer, and a fence wait. Every buffer belongs to the connection that
-// created it and goes away with it; command buffers and fences must lie inside the connection's own buffers. The caller is still trusted
-// with the whole GPU (one shared address space): it needs administrator privilege unless boot-arg rednavi_uc_anyone=1 is set.
+// created it and goes away with it; command buffers and fences must lie inside the connection's own buffers. On Navi 33, non-admin work
+// clients additionally require a private VM; only administrators may use the trusted shared VMID 0 path.
 // A wait for the GPU polls: the first 2 ms in 20 us steps (a frame's fence is usually done within a few hundred microseconds; IOSleep(1) alone made every wait cost a millisecond or more,
 // several per frame), then in 1 ms sleeps as before. `ms` counts only the sleeps.
 #define RN_WAIT_STEP(spins, ms) do { if ((spins) < 100) { IODelay(20); (spins)++; } else { IOSleep(1); (ms)++; } } while (0)
@@ -7487,6 +7487,14 @@ public:
             if (sized(args, sizeof(rn_uc_submit), sizeof(rn_uc_submit_result)) && !controlOnly) {
                 if (!gpuOwner->navi33PmState.canAcceptSubmit()) { rc = kIOReturnNotReady; break; }
                 if (dmaStalled && !gpuIdleLocked()) { rc = kIOReturnBusy; break; }
+                // Caller-authored packets contain addresses the driver does not
+                // parse. A non-admin Navi 33 client must never reach an engine
+                // through VMID 0's global GART address space.
+                if (gpuOwner->navi33Card &&
+                    !rn_gpu_client::mayUseNavi33Work(admin, vmCapable())) {
+                    rc = kIOReturnNotPrivileged;
+                    break;
+                }
                 const rn_uc_submit *in = static_cast<const rn_uc_submit *>(args->structureInput);
                 const bool gfx = (in->flags & RN_SUBMIT_GFX) != 0;
                 const bool vcn = (in->flags & RN_SUBMIT_VCN) != 0;
@@ -7668,6 +7676,16 @@ public:
                 if (bindRc != kIOReturnSuccess) {
                     if (trackDispWaiting) __atomic_sub_fetch(&gpuOwner->displayGfxWaiting, 1u, __ATOMIC_ACQ_REL);
                     rc = bindRc;
+                    break;
+                }
+                // Keep the invariant at the final sink boundary as well: even
+                // if VM setup or binding changes, non-admin work never carries
+                // the global VMID 0 into a hardware queue.
+                if (gpuOwner->navi33Card &&
+                    !rn_gpu_client::mayUseNavi33Work(admin, submitVmid != 0)) {
+                    IOLockUnlock(gpuOwner->queueLock);
+                    if (trackDispWaiting) __atomic_sub_fetch(&gpuOwner->displayGfxWaiting, 1u, __ATOMIC_ACQ_REL);
+                    rc = kIOReturnNotPrivileged;
                     break;
                 }
                 uint32_t seq = ((seqSubmitted + 1) & 0x3fffffffu) ? ((seqSubmitted + 1) & 0x3fffffffu) : 1;
@@ -9026,7 +9044,12 @@ IOReturn RedNaviProbe::openGpuUserClient(const BridgeUserClientOpen &req, bool b
     const bool administrator = IOUserClient::clientHasPrivilege(req.securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
     uint32_t anyone = 0;
     if (!PE_parse_boot_argn("rednavi_uc_anyone", &anyone, sizeof(anyone))) anyone = 0;
-    if (!rn_gpu_client::mayOpenSafe(administrator, anyone, navi33Card && navi33VramZeroEnabled))
+    const bool admitted = rn_gpu_client::mayOpenSafe(
+        administrator, anyone, navi33Card && navi33VramZeroEnabled);
+    const bool isolatedWork = kind != rn_gpu_client::Kind::Work || !navi33Card ||
+        rn_gpu_client::mayUseNavi33Work(
+            administrator, navi33VmEnabled && navi33VmReady);
+    if (!admitted || !isolatedWork)
         return kIOReturnNotPrivileged;
 
     IOAccelRedNaviClient *c = OSTypeAlloc(IOAccelRedNaviClient);

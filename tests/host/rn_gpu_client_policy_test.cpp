@@ -20,6 +20,12 @@ int main() {
     assert(mayOpenSafe(false, 1u, false));
     assert(mayOpenSafe(false, 0u, true));
 
+    // Navi 33 work access: true means a ready or bound private VM; false means
+    // isolation is unavailable or the final submission would use VMID 0.
+    assert(mayUseNavi33Work(true, false));
+    assert(mayUseNavi33Work(false, true));
+    assert(!mayUseNavi33Work(false, false));
+
     // Global compute-out diagnostic mapping restricted to admin unless explicitly opted in.
     assert(mayMapComputeOut(true, false));
     assert(!mayMapComputeOut(false, false));

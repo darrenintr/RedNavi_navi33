@@ -27,6 +27,13 @@ constexpr bool mayOpenSafe(bool administrator, uint32_t allowAnyone, bool vramZe
     return administrator || allowAnyone == 1u || vramZeroingActive;
 }
 
+// Navi 33 work clients can submit caller-authored GPU addresses. Non-admin
+// clients therefore require the per-client VM subsystem; administrators retain
+// the legacy VMID 0 path for trusted bring-up and diagnostics.
+constexpr bool mayUseNavi33Work(bool administrator, bool isolated) {
+    return administrator || isolated;
+}
+
 // Mapping the global boot/diagnostic compute output buffer (RN_UC_MEMORY_COMPUTE_OUT)
 // exposes a single shared page across connections; restrict it to administrators
 // unless explicitly permitted for diagnostics.
