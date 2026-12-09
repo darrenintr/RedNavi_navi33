@@ -95,23 +95,56 @@ static void testBitstreamConversion(void) {
     assert(avcc_stream[3] == 5u && avcc_stream[4] == 0x67u);
     assert(avcc_stream[12] == 4u && avcc_stream[13] == 0x68u);
 
+    // VCL-only conversion strips SPS/PPS so CMSampleBuffer payload matches Apple VideoToolbox.
+    uint8_t avcc_vcl[128] = {0};
+    uint32_t vcl_nalus = 0;
+    int vcl_len = rn_vk_venc_annexb_to_length_prefixed_vcl(h264_annexb, sizeof(h264_annexb),
+                                                           RN_VENC_H264, avcc_vcl, sizeof(avcc_vcl), &vcl_nalus);
+    assert(vcl_len == 4 + 4 && vcl_nalus == 1u);
+    assert(avcc_vcl[3] == 4u && avcc_vcl[4] == 0x65u);
+
+    const uint8_t *h264_ps[4] = {0};
+    size_t h264_ps_lens[4] = {0};
+    assert(rn_vk_venc_extract_param_sets(RN_VENC_H264, h264_annexb, sizeof(h264_annexb),
+                                         h264_ps, h264_ps_lens, 4u) == 2);
+    assert(h264_ps_lens[0] == 5u && h264_ps[0][0] == 0x67u);
+    assert(h264_ps_lens[1] == 4u && h264_ps[1][0] == 0x68u);
+
     uint8_t avcc_box[64] = {0};
     int box_len = rn_vk_venc_build_avcc_from_annexb(h264_annexb, sizeof(h264_annexb),
                                                     avcc_box, sizeof(avcc_box));
     assert(box_len == 7 + (2 + 5) + (2 + 4));
     assert(avcc_box[0] == 0x01u && avcc_box[1] == 0x64u && avcc_box[4] == 0xffu);
 
-    // Annex-B HEVC VPS (32 -> 0x40) + SPS (33 -> 0x42) + PPS (34 -> 0x44).
+    // Annex-B HEVC VPS (32 -> 0x40) + SPS (33 -> 0x42) + PPS (34 -> 0x44) + IDR_W_RADL (19 -> 0x26).
     const uint8_t hevc_annexb[] = {
         0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01,
         0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01,
         0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xc0, 0xf2,
+        0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xaf, 0x01,
     };
+    uint8_t hvcc_vcl[128] = {0};
+    uint32_t hevc_vcl_nalus = 0;
+    int hevc_vcl_len = rn_vk_venc_annexb_to_length_prefixed_vcl(hevc_annexb, sizeof(hevc_annexb),
+                                                                RN_VENC_HEVC, hvcc_vcl, sizeof(hvcc_vcl), &hevc_vcl_nalus);
+    assert(hevc_vcl_len == 4 + 4 && hevc_vcl_nalus == 1u);
+    assert(hvcc_vcl[3] == 4u && ((hvcc_vcl[4] >> 1) & 0x3fu) == 19u);
+
+    const uint8_t *hevc_ps[6] = {0};
+    size_t hevc_ps_lens[6] = {0};
+    assert(rn_vk_venc_extract_param_sets(RN_VENC_HEVC, hevc_annexb, sizeof(hevc_annexb),
+                                         hevc_ps, hevc_ps_lens, 6u) == 3);
+    assert(((hevc_ps[0][0] >> 1) & 0x3fu) == 32u);
+    assert(((hevc_ps[1][0] >> 1) & 0x3fu) == 33u);
+    assert(((hevc_ps[2][0] >> 1) & 0x3fu) == 34u);
+
     uint8_t hvcc_box[128] = {0};
     int hlen = rn_vk_venc_build_hvcc_from_annexb(hevc_annexb, sizeof(hevc_annexb),
                                                  hvcc_box, sizeof(hvcc_box));
     assert(hlen == 23 + 3 * (3 + 2 + 4));
-    assert(hvcc_box[0] == 1u && hvcc_box[21] == 0xffu && hvcc_box[22] == 3u);
+    assert(hvcc_box[0] == 1u && hvcc_box[13] == 0xf0u && hvcc_box[15] == 0xfcu);
+    assert(hvcc_box[16] == 0xfdu && hvcc_box[17] == 0xf8u && hvcc_box[18] == 0xf8u);
+    assert(hvcc_box[21] == 0xffu && hvcc_box[22] == 3u);
 }
 
 static void testInvalidSharedDevice(void) {
@@ -146,6 +179,25 @@ static struct {
     VkCommandBuffer last_copy_cb;
     VkCommandBuffer last_enc_cb;
     uint32_t begin_rc_frames;
+    uint32_t rc_control_calls;
+    uint64_t last_rc_avg_bps;
+    uint64_t last_rc_max_bps;
+    uint32_t last_rc_fps_num;
+    uint32_t last_rc_gop;
+    VkVideoCodecOperationFlagsKHR mock_codec_ops;
+    VkVideoCodecOperationFlagBitsKHR active_codec_op;
+    bool saw_h265_params;
+    uint8_t h265_ctb_diff;
+    uint8_t h265_tb_diff;
+    uint8_t h265_max_merge_cand;
+    uint8_t h265_pic_output_flag;
+    bool h265_had_rps;
+    uint16_t h265_rps_delta_minus1;
+    bool saw_h264_params;
+    uint32_t h264_last_frame_num;
+    uint32_t h264_last_ref_frame_num;
+    int32_t h264_last_poc;
+    uint8_t h264_last_idr_flag;
     uint8_t *bs_backing;
     uint8_t *upload_backing;
 } g_mock_av1;
@@ -153,9 +205,22 @@ static struct {
 static const uint8_t kMockAv1SeqObu[] = { 0x0au, 0x05u, 0x00u, 0x00u, 0x00u, 0x24u, 0xc6u };
 static const uint8_t kMockAv1KeyObu[] = { 0x32u, 0x04u, 0x10u, 0x01u, 0x02u, 0x03u };
 static const uint8_t kMockAv1InterObu[] = { 0x32u, 0x03u, 0x20u, 0x04u, 0x05u };
+static const uint8_t kMockHevcHdr[] = {
+    0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01,
+    0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01,
+    0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xc0, 0xf2,
+};
+static const uint8_t kMockHevcSlice[] = { 0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xaf, 0x01 };
+static const uint8_t kMockH264Hdr[] = {
+    0x00, 0x00, 0x00, 0x01, 0x67, 0x4d, 0x00, 0x33,
+    0x00, 0x00, 0x00, 0x01, 0x68, 0xee, 0x3c, 0x80,
+};
+static const uint8_t kMockH264Slice[] = { 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21 };
 
 static void VKAPI_CALL mockGetQueueProps2(VkPhysicalDevice pd, uint32_t *count, VkQueueFamilyProperties2 *props) {
     (void)pd;
+    const VkVideoCodecOperationFlagsKHR ops = g_mock_av1.mock_codec_ops
+        ? g_mock_av1.mock_codec_ops : VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
     if (g_mock_av1.separate_queues) {
         if (!props) { *count = 2u; return; }
         assert(*count >= 2u);
@@ -165,7 +230,7 @@ static void VKAPI_CALL mockGetQueueProps2(VkPhysicalDevice pd, uint32_t *count, 
         props[1].queueFamilyProperties.queueCount = 1u;
         VkQueueFamilyVideoPropertiesKHR *vp = (VkQueueFamilyVideoPropertiesKHR *)props[1].pNext;
         if (vp && vp->sType == VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR)
-            vp->videoCodecOperations = VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
+            vp->videoCodecOperations = ops;
         return;
     }
     if (!props) { *count = 1u; return; }
@@ -174,7 +239,7 @@ static void VKAPI_CALL mockGetQueueProps2(VkPhysicalDevice pd, uint32_t *count, 
     props[0].queueFamilyProperties.queueCount = 1u;
     VkQueueFamilyVideoPropertiesKHR *vp = (VkQueueFamilyVideoPropertiesKHR *)props[0].pNext;
     if (vp && vp->sType == VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR) {
-        vp->videoCodecOperations = VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
+        vp->videoCodecOperations = ops;
     }
 }
 
@@ -191,23 +256,44 @@ static void VKAPI_CALL mockGetMemProps(VkPhysicalDevice pd, VkPhysicalDeviceMemo
 static VkResult VKAPI_CALL mockGetVideoCaps(VkPhysicalDevice pd, const VkVideoProfileInfoKHR *prof,
                                             VkVideoCapabilitiesKHR *caps) {
     (void)pd;
-    if (prof->videoCodecOperation != VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR)
+    const VkVideoCodecOperationFlagsKHR ops = g_mock_av1.mock_codec_ops
+        ? g_mock_av1.mock_codec_ops : VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
+    if (!(ops & prof->videoCodecOperation))
         return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
-    caps->maxCodedExtent.width = 4096u;
-    caps->maxCodedExtent.height = 2160u;
-    caps->maxDpbSlots = 4u;
+    caps->maxCodedExtent.width = (prof->videoCodecOperation == VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR) ? 4096u : 8192u;
+    caps->maxCodedExtent.height = (prof->videoCodecOperation == VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR) ? 4096u : 4352u;
+    caps->maxDpbSlots = 17u;
+    caps->pictureAccessGranularity.width = (prof->videoCodecOperation == VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR) ? 16u : 64u;
+    caps->pictureAccessGranularity.height = 16u;
     VkVideoEncodeCapabilitiesKHR *ec = (VkVideoEncodeCapabilitiesKHR *)caps->pNext;
     if (ec && ec->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR) {
         ec->rateControlModes = VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR |
                                VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR |
                                VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR;
         ec->maxBitrate = 100000000u;
-        VkVideoEncodeAV1CapabilitiesKHR *ac = (VkVideoEncodeAV1CapabilitiesKHR *)ec->pNext;
-        if (ac && ac->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_CAPABILITIES_KHR) {
-            ac->maxLevel = STD_VIDEO_AV1_LEVEL_5_1;
-            ac->superblockSizes = VK_VIDEO_ENCODE_AV1_SUPERBLOCK_SIZE_64_BIT_KHR;
-            ac->minQIndex = 12u;
-            ac->maxQIndex = 240u;
+        if (prof->videoCodecOperation == VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR) {
+            VkVideoEncodeAV1CapabilitiesKHR *ac = (VkVideoEncodeAV1CapabilitiesKHR *)ec->pNext;
+            if (ac && ac->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_CAPABILITIES_KHR) {
+                ac->maxLevel = STD_VIDEO_AV1_LEVEL_5_1;
+                ac->superblockSizes = VK_VIDEO_ENCODE_AV1_SUPERBLOCK_SIZE_64_BIT_KHR;
+                ac->minQIndex = 12u;
+                ac->maxQIndex = 240u;
+            }
+        } else if (prof->videoCodecOperation == VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR) {
+            VkVideoEncodeH265CapabilitiesKHR *hc = (VkVideoEncodeH265CapabilitiesKHR *)ec->pNext;
+            if (hc && hc->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_CAPABILITIES_KHR) {
+                hc->maxLevelIdc = STD_VIDEO_H265_LEVEL_IDC_5_1;
+                hc->ctbSizes = VK_VIDEO_ENCODE_H265_CTB_SIZE_64_BIT_KHR;
+                hc->transformBlockSizes = VK_VIDEO_ENCODE_H265_TRANSFORM_BLOCK_SIZE_4_BIT_KHR |
+                                          VK_VIDEO_ENCODE_H265_TRANSFORM_BLOCK_SIZE_8_BIT_KHR |
+                                          VK_VIDEO_ENCODE_H265_TRANSFORM_BLOCK_SIZE_16_BIT_KHR |
+                                          VK_VIDEO_ENCODE_H265_TRANSFORM_BLOCK_SIZE_32_BIT_KHR;
+            }
+        } else if (prof->videoCodecOperation == VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR) {
+            VkVideoEncodeH264CapabilitiesKHR *hc = (VkVideoEncodeH264CapabilitiesKHR *)ec->pNext;
+            if (hc && hc->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_CAPABILITIES_KHR) {
+                hc->maxLevelIdc = STD_VIDEO_H264_LEVEL_IDC_5_1;
+            }
         }
     }
     return VK_SUCCESS;
@@ -221,15 +307,18 @@ static void VKAPI_CALL mockGetDeviceQueue(VkDevice dev, uint32_t qf, uint32_t qi
 static VkResult VKAPI_CALL mockCreateSession(VkDevice dev, const VkVideoSessionCreateInfoKHR *ci,
                                              const VkAllocationCallbacks *ac, VkVideoSessionKHR *out) {
     (void)dev; (void)ac;
-    assert(ci->pVideoProfile && ci->pVideoProfile->videoCodecOperation == VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR);
-    const VkVideoEncodeAV1ProfileInfoKHR *ap = (const VkVideoEncodeAV1ProfileInfoKHR *)ci->pVideoProfile->pNext;
-    assert(ap && ap->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PROFILE_INFO_KHR);
-    assert(ap->stdProfile == STD_VIDEO_AV1_PROFILE_MAIN);
-    g_mock_av1.saw_av1_profile = true;
-    const VkVideoEncodeAV1SessionCreateInfoKHR *asci = (const VkVideoEncodeAV1SessionCreateInfoKHR *)ci->pNext;
-    assert(asci && asci->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_SESSION_CREATE_INFO_KHR);
-    assert(asci->useMaxLevel == VK_TRUE && asci->maxLevel == STD_VIDEO_AV1_LEVEL_5_1);
-    g_mock_av1.saw_av1_session_ci = true;
+    assert(ci->pVideoProfile != NULL);
+    g_mock_av1.active_codec_op = ci->pVideoProfile->videoCodecOperation;
+    if (ci->pVideoProfile->videoCodecOperation == VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR) {
+        const VkVideoEncodeAV1ProfileInfoKHR *ap = (const VkVideoEncodeAV1ProfileInfoKHR *)ci->pVideoProfile->pNext;
+        assert(ap && ap->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PROFILE_INFO_KHR);
+        assert(ap->stdProfile == STD_VIDEO_AV1_PROFILE_MAIN);
+        g_mock_av1.saw_av1_profile = true;
+        const VkVideoEncodeAV1SessionCreateInfoKHR *asci = (const VkVideoEncodeAV1SessionCreateInfoKHR *)ci->pNext;
+        assert(asci && asci->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_SESSION_CREATE_INFO_KHR);
+        assert(asci->useMaxLevel == VK_TRUE && asci->maxLevel == STD_VIDEO_AV1_LEVEL_5_1);
+        g_mock_av1.saw_av1_session_ci = true;
+    }
     *out = (VkVideoSessionKHR)(uintptr_t)0x2001u;
     return VK_SUCCESS;
 }
@@ -254,16 +343,44 @@ static VkResult VKAPI_CALL mockBindSessionMem(VkDevice d, VkVideoSessionKHR s, u
 static VkResult VKAPI_CALL mockCreateParams(VkDevice d, const VkVideoSessionParametersCreateInfoKHR *ci,
                                             const VkAllocationCallbacks *a, VkVideoSessionParametersKHR *out) {
     (void)d; (void)a;
-    const VkVideoEncodeAV1SessionParametersCreateInfoKHR *apci =
-        (const VkVideoEncodeAV1SessionParametersCreateInfoKHR *)ci->pNext;
-    assert(apci && apci->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR);
-    assert(apci->pStdSequenceHeader != NULL);
-    assert(apci->pStdSequenceHeader->seq_profile == STD_VIDEO_AV1_PROFILE_MAIN);
-    assert(apci->pStdSequenceHeader->max_frame_width_minus_1 == 255u);
-    assert(apci->pStdSequenceHeader->max_frame_height_minus_1 == 127u);
-    assert(apci->pStdSequenceHeader->pColorConfig != NULL && apci->pStdSequenceHeader->pColorConfig->BitDepth == 10u);
-    assert(apci->stdOperatingPointCount == 1u && apci->pStdOperatingPoints != NULL);
-    g_mock_av1.saw_av1_params_ci = true;
+    if (g_mock_av1.active_codec_op == VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR) {
+        const VkVideoEncodeAV1SessionParametersCreateInfoKHR *apci =
+            (const VkVideoEncodeAV1SessionParametersCreateInfoKHR *)ci->pNext;
+        assert(apci && apci->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR);
+        assert(apci->pStdSequenceHeader != NULL);
+        assert(apci->pStdSequenceHeader->seq_profile == STD_VIDEO_AV1_PROFILE_MAIN);
+        assert(apci->pStdSequenceHeader->max_frame_width_minus_1 == 255u);
+        assert(apci->pStdSequenceHeader->max_frame_height_minus_1 == 127u);
+        assert(apci->pStdSequenceHeader->pColorConfig != NULL && apci->pStdSequenceHeader->pColorConfig->BitDepth == 10u);
+        assert(apci->stdOperatingPointCount == 1u && apci->pStdOperatingPoints != NULL);
+        g_mock_av1.saw_av1_params_ci = true;
+    } else if (g_mock_av1.active_codec_op == VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR) {
+        const VkVideoEncodeH265SessionParametersCreateInfoKHR *hpci =
+            (const VkVideoEncodeH265SessionParametersCreateInfoKHR *)ci->pNext;
+        assert(hpci && hpci->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_SESSION_PARAMETERS_CREATE_INFO_KHR);
+        assert(hpci->pParametersAddInfo && hpci->pParametersAddInfo->stdSPSCount == 1u &&
+               hpci->pParametersAddInfo->stdPPSCount == 1u && hpci->pParametersAddInfo->stdVPSCount == 1u);
+        const StdVideoH265SequenceParameterSet *sps = hpci->pParametersAddInfo->pStdSPSs;
+        const StdVideoH265PictureParameterSet *pps = hpci->pParametersAddInfo->pStdPPSs;
+        assert(sps->pProfileTierLevel && sps->pProfileTierLevel->flags.general_progressive_source_flag == 1u);
+        assert(sps->pDecPicBufMgr && sps->pDecPicBufMgr->max_num_reorder_pics[0] == 0u);
+        assert(sps->max_transform_hierarchy_depth_inter == 4u && sps->max_transform_hierarchy_depth_intra == 4u);
+        assert(pps->flags.cu_qp_delta_enabled_flag == 1u && pps->flags.deblocking_filter_control_present_flag == 1u);
+        g_mock_av1.h265_ctb_diff = sps->log2_diff_max_min_luma_coding_block_size;
+        g_mock_av1.h265_tb_diff = sps->log2_diff_max_min_luma_transform_block_size;
+        g_mock_av1.saw_h265_params = true;
+    } else if (g_mock_av1.active_codec_op == VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR) {
+        const VkVideoEncodeH264SessionParametersCreateInfoKHR *hpci =
+            (const VkVideoEncodeH264SessionParametersCreateInfoKHR *)ci->pNext;
+        assert(hpci && hpci->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_SESSION_PARAMETERS_CREATE_INFO_KHR);
+        assert(hpci->pParametersAddInfo && hpci->pParametersAddInfo->stdSPSCount == 1u);
+        const StdVideoH264SequenceParameterSet *sps = hpci->pParametersAddInfo->pStdSPSs;
+        assert(sps->log2_max_frame_num_minus4 == 4u && sps->log2_max_pic_order_cnt_lsb_minus4 == 4u);
+        assert(sps->flags.vui_parameters_present_flag == 1u && sps->pSequenceParameterSetVui != NULL);
+        assert(sps->pSequenceParameterSetVui->max_num_reorder_frames == 0u);
+        assert(sps->pSequenceParameterSetVui->max_dec_frame_buffering == 1u);
+        g_mock_av1.saw_h264_params = true;
+    }
     *out = (VkVideoSessionParametersKHR)(uintptr_t)0x3001u;
     return VK_SUCCESS;
 }
@@ -277,9 +394,16 @@ static VkResult VKAPI_CALL mockGetEncodedParams(VkDevice d, const VkVideoEncodeS
                                                 size_t *sz, void *data) {
     (void)d; (void)fb;
     assert(gi && gi->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_SESSION_PARAMETERS_GET_INFO_KHR);
-    assert(*sz >= sizeof(kMockAv1SeqObu));
-    memcpy(data, kMockAv1SeqObu, sizeof(kMockAv1SeqObu));
-    *sz = sizeof(kMockAv1SeqObu);
+    const uint8_t *src = kMockAv1SeqObu;
+    size_t slen = sizeof(kMockAv1SeqObu);
+    if (g_mock_av1.active_codec_op == VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR) {
+        src = kMockHevcHdr; slen = sizeof(kMockHevcHdr);
+    } else if (g_mock_av1.active_codec_op == VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR) {
+        src = kMockH264Hdr; slen = sizeof(kMockH264Hdr);
+    }
+    assert(*sz >= slen);
+    memcpy(data, src, slen);
+    *sz = slen;
     return VK_SUCCESS;
 }
 
@@ -374,8 +498,13 @@ static VkResult VKAPI_CALL mockGetQueryResults(VkDevice d, VkQueryPool qp, uint3
     assert(ds >= 12u);
     uint32_t *out = (uint32_t *)data;
     const uint8_t *payload = (g_mock_av1.last_frame_type == STD_VIDEO_AV1_FRAME_TYPE_KEY) ? kMockAv1KeyObu : kMockAv1InterObu;
-    const uint32_t plen = (g_mock_av1.last_frame_type == STD_VIDEO_AV1_FRAME_TYPE_KEY)
-                        ? (uint32_t)sizeof(kMockAv1KeyObu) : (uint32_t)sizeof(kMockAv1InterObu);
+    uint32_t plen = (g_mock_av1.last_frame_type == STD_VIDEO_AV1_FRAME_TYPE_KEY)
+                  ? (uint32_t)sizeof(kMockAv1KeyObu) : (uint32_t)sizeof(kMockAv1InterObu);
+    if (g_mock_av1.active_codec_op == VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR) {
+        payload = kMockHevcSlice; plen = (uint32_t)sizeof(kMockHevcSlice);
+    } else if (g_mock_av1.active_codec_op == VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR) {
+        payload = kMockH264Slice; plen = (uint32_t)sizeof(kMockH264Slice);
+    }
     memcpy(g_mock_av1.bs_backing, payload, plen);
     out[0] = 0u;
     out[1] = plen;
@@ -406,29 +535,74 @@ static void VKAPI_CALL mockCmdControlVideo(VkCommandBuffer cb, const VkVideoCodi
     (void)cb;
     const VkVideoEncodeRateControlInfoKHR *rc = (const VkVideoEncodeRateControlInfoKHR *)ci->pNext;
     assert(rc && rc->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_INFO_KHR);
-    const VkVideoEncodeAV1RateControlInfoKHR *arc = (const VkVideoEncodeAV1RateControlInfoKHR *)rc->pNext;
-    assert(arc && arc->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_RATE_CONTROL_INFO_KHR);
-    assert(arc->gopFrameCount == 4u && arc->keyFramePeriod == 4u && arc->temporalLayerCount == 1u);
-    g_mock_av1.saw_av1_rc_info = true;
+    g_mock_av1.rc_control_calls++;
+    if (rc->layerCount > 0u && rc->pLayers) {
+        g_mock_av1.last_rc_avg_bps = rc->pLayers[0].averageBitrate;
+        g_mock_av1.last_rc_max_bps = rc->pLayers[0].maxBitrate;
+        g_mock_av1.last_rc_fps_num = rc->pLayers[0].frameRateNumerator;
+    }
+    if (g_mock_av1.active_codec_op == VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR) {
+        const VkVideoEncodeAV1RateControlInfoKHR *arc = (const VkVideoEncodeAV1RateControlInfoKHR *)rc->pNext;
+        assert(arc && arc->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_RATE_CONTROL_INFO_KHR);
+        assert(arc->gopFrameCount == 4u && arc->keyFramePeriod == 4u && arc->temporalLayerCount == 1u);
+        g_mock_av1.last_rc_gop = arc->gopFrameCount;
+        g_mock_av1.saw_av1_rc_info = true;
+    } else if (g_mock_av1.active_codec_op == VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR) {
+        const VkVideoEncodeH265RateControlInfoKHR *hrc = (const VkVideoEncodeH265RateControlInfoKHR *)rc->pNext;
+        assert(hrc && hrc->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_RATE_CONTROL_INFO_KHR);
+        assert(hrc->subLayerCount == 1u);
+        g_mock_av1.last_rc_gop = hrc->gopFrameCount;
+    } else if (g_mock_av1.active_codec_op == VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR) {
+        const VkVideoEncodeH264RateControlInfoKHR *hrc = (const VkVideoEncodeH264RateControlInfoKHR *)rc->pNext;
+        assert(hrc && hrc->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_RATE_CONTROL_INFO_KHR);
+        assert(hrc->temporalLayerCount == 1u);
+        g_mock_av1.last_rc_gop = hrc->gopFrameCount;
+    }
 }
 static void VKAPI_CALL mockCmdEncodeVideo(VkCommandBuffer cb, const VkVideoEncodeInfoKHR *ei) {
     g_mock_av1.last_enc_cb = cb;
-    const VkVideoEncodeAV1PictureInfoKHR *pi = (const VkVideoEncodeAV1PictureInfoKHR *)ei->pNext;
-    assert(pi && pi->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PICTURE_INFO_KHR);
-    assert(pi->pStdPictureInfo != NULL);
     g_mock_av1.encoded_frames++;
-    g_mock_av1.last_frame_type = pi->pStdPictureInfo->frame_type;
-    g_mock_av1.last_pred_mode = pi->predictionMode;
-    g_mock_av1.last_ref0_slot = pi->referenceNameSlotIndices[0];
-    g_mock_av1.last_order_hint = pi->pStdPictureInfo->order_hint;
-    g_mock_av1.last_refresh_flags = pi->pStdPictureInfo->refresh_frame_flags;
-    g_mock_av1.last_q_index = pi->constantQIndex;
-    g_mock_av1.saw_setup_dpb_info = (ei->pSetupReferenceSlot && ei->pSetupReferenceSlot->pNext &&
-        ((const VkVideoEncodeAV1DpbSlotInfoKHR *)ei->pSetupReferenceSlot->pNext)->sType ==
-        VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_DPB_SLOT_INFO_KHR);
-    g_mock_av1.saw_ref_dpb_info = (ei->referenceSlotCount > 0u && ei->pReferenceSlots && ei->pReferenceSlots[0].pNext &&
-        ((const VkVideoEncodeAV1DpbSlotInfoKHR *)ei->pReferenceSlots[0].pNext)->sType ==
-        VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_DPB_SLOT_INFO_KHR);
+    if (g_mock_av1.active_codec_op == VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR) {
+        const VkVideoEncodeAV1PictureInfoKHR *pi = (const VkVideoEncodeAV1PictureInfoKHR *)ei->pNext;
+        assert(pi && pi->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PICTURE_INFO_KHR);
+        assert(pi->pStdPictureInfo != NULL);
+        g_mock_av1.last_frame_type = pi->pStdPictureInfo->frame_type;
+        g_mock_av1.last_pred_mode = pi->predictionMode;
+        g_mock_av1.last_ref0_slot = pi->referenceNameSlotIndices[0];
+        g_mock_av1.last_order_hint = pi->pStdPictureInfo->order_hint;
+        g_mock_av1.last_refresh_flags = pi->pStdPictureInfo->refresh_frame_flags;
+        g_mock_av1.last_q_index = pi->constantQIndex;
+        g_mock_av1.saw_setup_dpb_info = (ei->pSetupReferenceSlot && ei->pSetupReferenceSlot->pNext &&
+            ((const VkVideoEncodeAV1DpbSlotInfoKHR *)ei->pSetupReferenceSlot->pNext)->sType ==
+            VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_DPB_SLOT_INFO_KHR);
+        g_mock_av1.saw_ref_dpb_info = (ei->referenceSlotCount > 0u && ei->pReferenceSlots && ei->pReferenceSlots[0].pNext &&
+            ((const VkVideoEncodeAV1DpbSlotInfoKHR *)ei->pReferenceSlots[0].pNext)->sType ==
+            VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_DPB_SLOT_INFO_KHR);
+    } else if (g_mock_av1.active_codec_op == VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR) {
+        const VkVideoEncodeH265PictureInfoKHR *pi = (const VkVideoEncodeH265PictureInfoKHR *)ei->pNext;
+        assert(pi && pi->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_PICTURE_INFO_KHR);
+        assert(pi->pStdPictureInfo && pi->naluSliceSegmentEntryCount == 1u &&
+               pi->pNaluSliceSegmentEntries && pi->pNaluSliceSegmentEntries[0].pStdSliceSegmentHeader);
+        g_mock_av1.h265_max_merge_cand = pi->pNaluSliceSegmentEntries[0].pStdSliceSegmentHeader->MaxNumMergeCand;
+        g_mock_av1.h265_pic_output_flag = pi->pStdPictureInfo->flags.pic_output_flag;
+        g_mock_av1.h265_had_rps = (pi->pStdPictureInfo->pShortTermRefPicSet != NULL);
+        g_mock_av1.h265_rps_delta_minus1 = g_mock_av1.h265_had_rps
+            ? pi->pStdPictureInfo->pShortTermRefPicSet->delta_poc_s0_minus1[0] : 0u;
+    } else if (g_mock_av1.active_codec_op == VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR) {
+        const VkVideoEncodeH264PictureInfoKHR *pi = (const VkVideoEncodeH264PictureInfoKHR *)ei->pNext;
+        assert(pi && pi->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_PICTURE_INFO_KHR);
+        assert(pi->pStdPictureInfo != NULL);
+        g_mock_av1.h264_last_frame_num = pi->pStdPictureInfo->frame_num;
+        g_mock_av1.h264_last_poc = pi->pStdPictureInfo->PicOrderCnt;
+        g_mock_av1.h264_last_idr_flag = pi->pStdPictureInfo->flags.IdrPicFlag;
+        g_mock_av1.h264_last_ref_frame_num = 0u;
+        if (ei->referenceSlotCount > 0u && ei->pReferenceSlots && ei->pReferenceSlots[0].pNext) {
+            const VkVideoEncodeH264DpbSlotInfoKHR *rd =
+                (const VkVideoEncodeH264DpbSlotInfoKHR *)ei->pReferenceSlots[0].pNext;
+            assert(rd->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_DPB_SLOT_INFO_KHR && rd->pStdReferenceInfo);
+            g_mock_av1.h264_last_ref_frame_num = rd->pStdReferenceInfo->FrameNum;
+        }
+    }
 }
 static void VKAPI_CALL mockCmdEndVideo(VkCommandBuffer cb, const VkVideoEndCodingInfoKHR *ei) { (void)cb; (void)ei; }
 
@@ -618,12 +792,118 @@ static void testAv1MockSessionAndEncode(void) {
     rn_vk_venc_close(ctx);
 }
 
+static void testHevcAndH264MockEncode(void) {
+    static const char *const exts[] = {
+        VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME,
+        VK_KHR_VIDEO_ENCODE_H264_EXTENSION_NAME,
+        VK_KHR_VIDEO_ENCODE_H265_EXTENSION_NAME,
+    };
+    rn_vk_video_shared_device_t sh;
+    memset(&sh, 0, sizeof(sh));
+    sh.instance = (void *)(uintptr_t)0x1u;
+    sh.physical_device = (void *)(uintptr_t)0x2u;
+    sh.device = (void *)(uintptr_t)0x3u;
+    sh.gipa = (void *)(uintptr_t)mockGetInstProc;
+    sh.tx_queue_family = 0;
+    sh.enabled_dev_extensions = exts;
+    sh.enabled_dev_extension_count = 3u;
+
+    memset(&g_mock_av1, 0, sizeof(g_mock_av1));
+    g_mock_av1.mock_codec_ops = VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR |
+                                VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR;
+
+    rn_vk_venc_caps_t caps;
+    rn_vk_venc_ctx_t *ctx = rn_vk_venc_open_shared(&sh, &caps);
+    assert(ctx != NULL && caps.has_encode_queue);
+    assert((caps.codecs_mask & RN_VENC_MASK_H264) != 0u);
+    assert((caps.codecs_mask & RN_VENC_MASK_HEVC) != 0u);
+
+    // 1. HEVC: verify 64x64 CTB, 32x32 MaxTB, MaxNumMergeCand=5, P-frame RPS, and live RC update.
+    rn_vk_venc_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.codec = RN_VENC_HEVC;
+    cfg.width = 256u;
+    cfg.height = 128u;
+    cfg.bit_depth = 8u;
+    cfg.fps_num = 60u;
+    cfg.fps_den = 1u;
+    cfg.gop_length = 60u;
+    cfg.rc_mode = RN_VENC_RC_VBR;
+    cfg.target_bitrate_bps = 8000000ull;
+    cfg.max_bitrate_bps = 12000000ull;
+    cfg.low_latency = true;
+
+    rn_vk_venc_session_t *sess = NULL;
+    assert(rn_vk_venc_session_create(ctx, &cfg, &sess) == 0 && sess != NULL);
+    assert(g_mock_av1.saw_h265_params && g_mock_av1.h265_ctb_diff == 3u && g_mock_av1.h265_tb_diff == 3u);
+
+    uint8_t *y_plane = (uint8_t *)calloc(256u * 128u, 1u);
+    uint8_t *uv_plane = (uint8_t *)calloc(256u * 64u, 1u);
+    assert(y_plane && uv_plane);
+    uint8_t bs_out[256] = {0};
+
+    rn_vk_venc_frame_in_t fin;
+    memset(&fin, 0, sizeof(fin));
+    fin.width = 256u; fin.height = 128u; fin.bit_depth = 8u;
+    fin.y_plane = y_plane; fin.y_stride = 256u;
+    fin.uv_plane = uv_plane; fin.uv_stride = 256u;
+
+    rn_vk_venc_frame_out_t fout;
+    memset(&fout, 0, sizeof(fout));
+    fout.bitstream = bs_out;
+    fout.bitstream_cap = sizeof(bs_out);
+
+    // Frame 0 (IDR)
+    assert(rn_vk_venc_encode_frame(sess, &fin, &fout) == 0);
+    assert(fout.is_keyframe && g_mock_av1.h265_max_merge_cand == 5u && g_mock_av1.h265_pic_output_flag == 1u);
+    assert(!g_mock_av1.h265_had_rps && g_mock_av1.rc_control_calls == 1u);
+
+    // Frame 1 (P): must attach short-term RPS with delta_poc = 2 (delta_minus1 = 1).
+    assert(rn_vk_venc_encode_frame(sess, &fin, &fout) == 0);
+    assert(!fout.is_keyframe && g_mock_av1.h265_max_merge_cand == 5u && g_mock_av1.h265_pic_output_flag == 1u);
+    assert(g_mock_av1.h265_had_rps && g_mock_av1.h265_rps_delta_minus1 == 1u);
+    assert(g_mock_av1.rc_control_calls == 1u);
+
+    // Dynamic rate control update -> next frame must issue vkCmdControlVideoCodingKHR.
+    assert(rn_vk_venc_update_rate_control(sess, 4000000ull, 6000000ull, 30u, 1u, 120u) == 0);
+    assert(rn_vk_venc_encode_frame(sess, &fin, &fout) == 0);
+    assert(g_mock_av1.rc_control_calls == 2u);
+    assert(g_mock_av1.last_rc_avg_bps == 4000000ull && g_mock_av1.last_rc_max_bps == 6000000ull);
+    assert(g_mock_av1.last_rc_fps_num == 30u && g_mock_av1.last_rc_gop == 120u);
+    rn_vk_venc_session_destroy(sess);
+
+    // 2. H.264: verify SPS VUI/MaxFrameNum=256 and clean frame_num wrap past 256 P-frames.
+    cfg.codec = RN_VENC_H264;
+    cfg.gop_length = 300u;
+    sess = NULL;
+    assert(rn_vk_venc_session_create(ctx, &cfg, &sess) == 0 && sess != NULL);
+    assert(g_mock_av1.saw_h264_params);
+    for (uint32_t i = 0; i < 260u; i++) {
+        assert(rn_vk_venc_encode_frame(sess, &fin, &fout) == 0);
+        if (i == 0u) {
+            assert(fout.is_keyframe && g_mock_av1.h264_last_idr_flag == 1u && g_mock_av1.h264_last_frame_num == 0u);
+        } else if (i == 255u) {
+            assert(!fout.is_keyframe && g_mock_av1.h264_last_frame_num == 255u && g_mock_av1.h264_last_ref_frame_num == 254u);
+        } else if (i == 256u) {
+            assert(!fout.is_keyframe && g_mock_av1.h264_last_idr_flag == 0u);
+            assert(g_mock_av1.h264_last_frame_num == 0u && g_mock_av1.h264_last_ref_frame_num == 255u);
+            assert(g_mock_av1.h264_last_poc == 512);
+        }
+    }
+
+    free(y_plane);
+    free(uv_plane);
+    rn_vk_venc_session_destroy(sess);
+    rn_vk_venc_close(ctx);
+}
+
 int main(void) {
     testConfigValidation();
     testGopAndRateControl();
     testBitstreamConversion();
     testInvalidSharedDevice();
     testAv1MockSessionAndEncode();
+    testHevcAndH264MockEncode();
     printf("rn_vk_video_encode_test: PASS\n");
     return 0;
 }

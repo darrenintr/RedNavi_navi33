@@ -135,6 +135,22 @@ int rn_vk_venc_annexb_to_length_prefixed(const uint8_t *src, size_t src_size,
                                          uint8_t *dst, size_t dst_cap,
                                          uint32_t *nalu_count_out);
 
+// Convert an Annex-B encoded bitstream into 4-byte length-prefixed AVCC/HVCC NALUs
+// while stripping out-of-band parameter sets (H.264 SPS/PPS, HEVC VPS/SPS/PPS) that
+// already live in CMVideoFormatDescription (matching Apple VideoToolbox CMSampleBuffer).
+// Returns bytes written or negative errno.
+int rn_vk_venc_annexb_to_length_prefixed_vcl(const uint8_t *src, size_t src_size,
+                                             rn_vk_venc_codec_t codec,
+                                             uint8_t *dst, size_t dst_cap,
+                                             uint32_t *nalu_count_out);
+
+// Extract raw parameter-set NALU pointers/lengths (H.264 SPS/PPS, HEVC VPS/SPS/PPS)
+// from an Annex-B header buffer. Returns count written or negative errno.
+int rn_vk_venc_extract_param_sets(rn_vk_venc_codec_t codec,
+                                  const uint8_t *annexb, size_t annexb_size,
+                                  const uint8_t **ptrs_out, size_t *lens_out,
+                                  size_t max_sets);
+
 // Build minimal ISO/IEC 14496-15 avcC/hvcC or ISO/IEC 14496-12 av1C extradata
 // boxes from hardware-encoded parameter-set headers.
 int rn_vk_venc_build_avcc_from_annexb(const uint8_t *annexb, size_t annexb_size,
@@ -154,6 +170,15 @@ const rn_vk_venc_caps_t *rn_vk_venc_caps(const rn_vk_venc_ctx_t *ctx);
 int rn_vk_venc_session_create(rn_vk_venc_ctx_t *ctx, const rn_vk_venc_config_t *cfg,
                               rn_vk_venc_session_t **out_session);
 void rn_vk_venc_session_destroy(rn_vk_venc_session_t *session);
+
+// Dynamically update rate control, frame rate, and/or GOP length on an active session.
+// Zero values leave the corresponding parameter unchanged.
+int rn_vk_venc_update_rate_control(rn_vk_venc_session_t *session,
+                                   uint64_t target_bitrate_bps,
+                                   uint64_t max_bitrate_bps,
+                                   uint32_t fps_num,
+                                   uint32_t fps_den,
+                                   uint32_t gop_length);
 
 // Fetch hardware-encoded parameter-set headers (Annex-B SPS/PPS, VPS/SPS/PPS, or AV1 Sequence Header OBU).
 int rn_vk_venc_get_headers(rn_vk_venc_session_t *session, uint8_t *dst, size_t dst_cap, size_t *out_size);
