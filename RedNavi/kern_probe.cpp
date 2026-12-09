@@ -5975,11 +5975,13 @@ class IOAccelRedNaviClient : public IOUserClient {
     RedNaviProbe *gpuOwner {nullptr};
     IOLock *lock {nullptr};
     uint32_t activeWaits {0};                      // threads currently waiting with `lock` released
+    uint32_t activeSubmits {0};                    // RN_UC_SUBMIT calls that may have dropped `lock` before enqueue
     bool closing {false};                          // set by clientClose() under `lock`; waiters abort and wake clientClose
     bool dmaStalled {false};                       // watchdog saw no progress; require real retirement before changing mappings
     uint8_t waitEvent {0};                         // sleep channel for bounded waits and close/signal wakeups
     int *boIdx {nullptr};                          // handle - 1 -> index in the probe's buffer table, -1 for a free handle
     uint64_t *boVramCharged {nullptr};             // bitset (kMaxHandles/64): handle charged against clientPid VRAM in BO_CREATE
+    uint32_t *boGeneration {nullptr};              // changes whenever a handle slot is assigned or cleared; rejects reuse while a caller waits
     uint32_t boUsed {0};
     task_t importTask {nullptr};
     bool admin {false};                            // the opener is an administrator (the laboratory switch asks for it whatever rednavi_uc_anyone says)
@@ -6044,6 +6046,11 @@ class IOAccelRedNaviClient : public IOUserClient {
                 IOLockWakeup(client->lock, &client->activeWaits, false);
         }
     };
+    struct ActiveSubmitGuard {
+        IOAccelRedNaviClient *client;
+        explicit ActiveSubmitGuard(IOAccelRedNaviClient *c) : client(c) { client->activeSubmits++; }
+        ~ActiveSubmitGuard() { client->activeSubmits--; }
+    };
     void setMapSlot(uint32_t slot, const Map &m) {
         maps[slot] = m;
         if (slot + 1u > mapHighWater) mapHighWater = slot + 1u;
@@ -6069,6 +6076,14 @@ class IOAccelRedNaviClient : public IOUserClient {
         const uint64_t bit = 1ull << (h & 63u);
         if (charged) boVramCharged[h >> 6] |= bit;
         else boVramCharged[h >> 6] &= ~bit;
+    }
+    void setBoHandle(uint32_t slot, int idx) {
+        boIdx[slot] = idx;
+        if (++boGeneration[slot] == 0) boGeneration[slot] = 1;
+    }
+    void clearBoHandle(uint32_t slot) {
+        boIdx[slot] = -1;
+        if (++boGeneration[slot] == 0) boGeneration[slot] = 1;
     }
     // A program's address of `size` bytes as the 48 bits the page table is built over: the lower half as it is, the upper half only in canonical form (bits 63:47 all
     // set) with the high bits dropped, as Linux does in the GEM_VA ioctl (AMDGPU_GMC_HOLE_MASK). A range does not cross the hole: it stays in its half.
@@ -6232,7 +6247,7 @@ class IOAccelRedNaviClient : public IOUserClient {
                 setBoChargedVram(i, false);
                 if (teardown.quarantineBos) gpuOwner->quarantineBo(b);
                 else gpuOwner->destroyBo(b);
-                boIdx[i] = -1;
+                clearBoHandle(i);
             }
         }
         if (freedVram > 0ull && clientPid > 0) {
@@ -6889,6 +6904,23 @@ class IOAccelRedNaviClient : public IOUserClient {
         return kIOReturnSuccess;
     }
 
+    // Caller holds `lock`. A destructive BO/VA operation waits for all queued
+    // work to retire. If another submit has dropped `lock` before enqueue, the
+    // caller must retry after that submit either queues or aborts; otherwise its
+    // unlisted data BO mappings could disappear before the pending IB is sent.
+    IOReturn waitForMappingRetirementLocked() {
+        const uint64_t startNs = rn_now_ns();
+        const uint32_t timeoutMs = gpuOwner->hangMs ? gpuOwner->hangMs : 5000u;
+        const uint64_t timeoutNs = static_cast<uint64_t>(timeoutMs) * 1000000ull;
+        for (;;) {
+            if (activeSubmits != 0) return kIOReturnBusy;
+            if (rn_client_teardown::mayChangeMappings(gpuIdleLocked())) return kIOReturnSuccess;
+            const IOReturn wr = waitStep(startNs, timeoutNs);
+            if (wr == kIOReturnTimeout) return kIOReturnBusy;
+            if (wr != kIOReturnSuccess) return wr;
+        }
+    }
+
     // Waits for one (object, point): until work is attached (when `forSubmit`, else an object nothing was ever attached to is an error), then until it is done.
     // `shareHeld` says the caller holds the probe's shareLock (the SUBMIT selector does, when rednavi_share=1).
     IOReturn syncWaitOne(uint32_t handle, uint64_t point, uint32_t timeoutMs, bool forSubmit, bool availableOnly, bool shareHeld = false) {
@@ -6955,18 +6987,20 @@ public:
         lock = IOLockAlloc();
         boIdx = static_cast<int *>(IOMalloc(sizeof(int) * kMaxHandles));
         boVramCharged = static_cast<uint64_t *>(IOMalloc(sizeof(uint64_t) * (kMaxHandles / 64)));
+        boGeneration = static_cast<uint32_t *>(IOMalloc(sizeof(uint32_t) * kMaxHandles));
         maps = static_cast<Map *>(IOMalloc(sizeof(Map) * kMaxMaps));
         sync = static_cast<Syncobj *>(IOMalloc(sizeof(Syncobj) * kMaxSync));
         sharedGrants = static_cast<rn_navi33::shared_surface::GrantTable *>(IOMalloc(sizeof(*sharedGrants)));
         if (boIdx) for (uint32_t i = 0; i < kMaxHandles; i++) boIdx[i] = -1;
         if (boVramCharged) memset(boVramCharged, 0, sizeof(uint64_t) * (kMaxHandles / 64));
+        if (boGeneration) memset(boGeneration, 0, sizeof(uint32_t) * kMaxHandles);
         if (maps) memset(maps, 0, sizeof(Map) * kMaxMaps);
         if (sync) memset(sync, 0, sizeof(Syncobj) * kMaxSync);
         if (sharedGrants) {
             memset(sharedGrants, 0, sizeof(*sharedGrants));
             sharedGrants->clear();
         }
-        if (!gpuOwner || !lock || !boIdx || !boVramCharged || !maps || !sync || !sharedGrants) return false;
+        if (!gpuOwner || !lock || !boIdx || !boVramCharged || !boGeneration || !maps || !sync || !sharedGrants) return false;
         // A nonzero tag of this connection among the probe's owners: the work a shared syncobj waits for is found by it when another
         // connection asks. Taken under queueLock, the lock vmClient is registered under.
         IOLockLock(gpuOwner->queueLock);
@@ -7004,12 +7038,13 @@ public:
     }
     void free() APPLE_KEXT_OVERRIDE {
         if (gpuOwner) gpuOwner->clearFenceNotify(this);
-        if (lock && gpuOwner && boIdx && maps && (clientRegIdx >= 0 || vmSlot > 0 || boUsed || fenceIdx >= 0))
+        if (lock && gpuOwner && boIdx && boGeneration && maps && (clientRegIdx >= 0 || vmSlot > 0 || boUsed || fenceIdx >= 0))
             freeAll(gpuIdleLocked());                                   // also cover failed start or close bypass
         if (retainedOwner && gpuOwner) { gpuOwner->release(); gpuOwner = nullptr; retainedOwner = false; }
         if (lock) { IOLockFree(lock); lock = nullptr; }
         if (boIdx) { IOFree(boIdx, sizeof(int) * kMaxHandles); boIdx = nullptr; }
         if (boVramCharged) { IOFree(boVramCharged, sizeof(uint64_t) * (kMaxHandles / 64)); boVramCharged = nullptr; }
+        if (boGeneration) { IOFree(boGeneration, sizeof(uint32_t) * kMaxHandles); boGeneration = nullptr; }
         if (maps) { IOFree(maps, sizeof(Map) * kMaxMaps); maps = nullptr; }
         if (sync) { IOFree(sync, sizeof(Syncobj) * kMaxSync); sync = nullptr; }
         if (sharedGrants) { IOFree(sharedGrants, sizeof(*sharedGrants)); sharedGrants = nullptr; }
@@ -7220,7 +7255,7 @@ public:
                     rc = kIOReturnNoResources;
                     break;
                 }
-                boIdx[h] = idx;
+                setBoHandle(h, idx);
                 boUsed++;
                 const bool chargedVram = gpuOwner->bos[idx].dom != 0;
                 setBoChargedVram(h, chargedVram);
@@ -7267,7 +7302,7 @@ public:
                             rc = kIOReturnNoResources;
                             break;
                         }
-                        boIdx[h] = idx;
+                        setBoHandle(h, idx);
                         setBoChargedVram(h, false);
                         boUsed++;
                         auto &out = *static_cast<rn_uc_bo_info *>(args->structureOutput);
@@ -7290,7 +7325,7 @@ public:
                     const uint32_t plane = static_cast<uint32_t>((in.address >> 44) & 0xffu);
                     const int idx = gpuOwner->importNavi33SharedSurfaceBo(surfId, plane, in.size, ownerTag);
                     if (idx < 0) { rc = kIOReturnNoResources; break; }
-                    boIdx[h] = idx;
+                    setBoHandle(h, idx);
                     setBoChargedVram(h, false);
                     boUsed++;
                     auto &out = *static_cast<rn_uc_bo_info *>(args->structureOutput);
@@ -7338,7 +7373,7 @@ public:
                     rc = kIOReturnNoResources;
                     break;
                 }
-                boIdx[h] = idx;
+                setBoHandle(h, idx);
                 setBoChargedVram(h, false);
                 boUsed++;
                 auto &out = *static_cast<rn_uc_bo_info *>(args->structureOutput);
@@ -7384,7 +7419,7 @@ public:
                     rc = kIOReturnNoResources;
                     break;
                 }
-                boIdx[h] = idx;
+                setBoHandle(h, idx);
                 setBoChargedVram(h, false);
                 boUsed++;
                 auto &out = *static_cast<rn_uc_bo_info *>(args->structureOutput);
@@ -7399,7 +7434,10 @@ public:
                 const uint32_t handle = static_cast<const rn_uc_bo_free *>(args->structureInput)->handle;
                 const int idx = boOf(handle);
                 if (idx < 0) break;
-                if (dmaStalled && !gpuIdleLocked()) { rc = kIOReturnBusy; break; }
+                const uint32_t generation = boGeneration[handle - 1];
+                const IOReturn retirementRc = waitForMappingRetirementLocked();
+                if (retirementRc != kIOReturnSuccess) { rc = retirementRc; break; }
+                if (boOf(handle) != idx || boGeneration[handle - 1] != generation) { rc = kIOReturnAborted; break; }
                 bool unmapsAcked = true;
                 const uint32_t scanLimit = mapHighWater;
                 for (uint32_t i = 0; i < scanLimit; i++) {
@@ -7407,7 +7445,7 @@ public:
                 }
                 const bool chargedVram = boChargedVram(handle - 1);
                 setBoChargedVram(handle - 1, false);
-                boIdx[handle - 1] = -1;
+                clearBoHandle(handle - 1);
                 boUsed--;
                 if (chargedVram && gpuOwner->bos && gpuOwner->bos[idx].dom != 0 && clientPid > 0) {
                     gpuOwner->recordNavi33PidVramDelta(clientPid, clientCreator,
@@ -7485,6 +7523,7 @@ public:
             break;
         case RN_UC_SUBMIT:
             if (sized(args, sizeof(rn_uc_submit), sizeof(rn_uc_submit_result)) && !controlOnly) {
+                ActiveSubmitGuard activeSubmit(this);
                 if (!gpuOwner->navi33PmState.canAcceptSubmit()) { rc = kIOReturnNotReady; break; }
                 if (dmaStalled && !gpuIdleLocked()) { rc = kIOReturnBusy; break; }
                 const rn_uc_submit *in = static_cast<const rn_uc_submit *>(args->structureInput);
@@ -7961,9 +8000,25 @@ public:
                         idx = boOf(in->handle);
                         if (idx < 0 || in->offset > gpuOwner->bos[idx].size || in->size > gpuOwner->bos[idx].size - in->offset) break;
                     }
+                    const uint32_t generation = (!wantPrt && !isClear) ? boGeneration[in->handle - 1] : 0;
                     const rn_va::Range R {va, in->size};
                     if (wantReplace || isClear) {
-                        if (dmaStalled && !gpuIdleLocked()) { rc = kIOReturnBusy; break; }
+                        bool removesMapping = false;
+                        for (uint32_t i = 0; i < mapHighWater; i++) {
+                            if (maps[i].used && rn_va::cut({maps[i].va, maps[i].size}, R).overlaps) {
+                                removesMapping = true;
+                                break;
+                            }
+                        }
+                        if (removesMapping) {
+                            const IOReturn retirementRc = waitForMappingRetirementLocked();
+                            if (retirementRc != kIOReturnSuccess) { rc = retirementRc; break; }
+                            if (!wantPrt && !isClear &&
+                                (boOf(in->handle) != idx || boGeneration[in->handle - 1] != generation)) {
+                                rc = kIOReturnAborted;
+                                break;
+                            }
+                        }
                         // The removal pass: what of each mapping R covers goes, the rest stays (trimmed or split). Before anything
                         // is touched, count that the table has room: a mapping R sits strictly inside needs one more slot for its
                         // tail, and the new mapping needs one more unless this is a clear.
@@ -8032,10 +8087,17 @@ public:
             break;
         case RN_UC_VA_UNMAP:
             if (sized(args, sizeof(rn_uc_va_unmap), 0)) {
-                if (dmaStalled && !gpuIdleLocked()) { rc = kIOReturnBusy; break; }
                 const rn_uc_va_unmap *in = static_cast<const rn_uc_va_unmap *>(args->structureInput);
                 uint64_t va = 0;
                 if (in->size == 0 || ((in->va | in->size) & 4095) || (in->size >> 12) > 0xffffffffull || !canonical(in->va, in->size, &va)) break;
+                bool mapped = false;
+                for (uint32_t i = 0; i < mapHighWater; i++) {
+                    if (maps[i].used && maps[i].va == va && maps[i].size == in->size) { mapped = true; break; }
+                }
+                if (!mapped) break;
+                const IOReturn retirementRc = waitForMappingRetirementLocked();
+                if (retirementRc != kIOReturnSuccess) { rc = retirementRc; break; }
+                rc = kIOReturnAborted;
                 for (uint32_t i = 0; i < mapHighWater; i++) {
                     if (maps[i].used && maps[i].va == va && maps[i].size == in->size) {
                         rc = unmapSlot(i) ? kIOReturnSuccess : kIOReturnIOError;
@@ -8251,7 +8313,7 @@ public:
                 uint32_t h = 0;
                 while (h < kMaxHandles && boIdx[h] >= 0) h++;
                 if (h == kMaxHandles) { gpuOwner->destroyBo(idx); rc = kIOReturnNoResources; break; }
-                boIdx[h] = idx;
+                setBoHandle(h, idx);
                 setBoChargedVram(h, false);
                 boUsed++;
                 auto &out = *static_cast<rn_uc_bo_import_result *>(args->structureOutput);

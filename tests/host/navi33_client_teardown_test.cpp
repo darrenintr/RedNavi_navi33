@@ -9,11 +9,13 @@ int main() {
     // Clean close: GPU idle and both unmap and VM teardown acknowledged.
     const auto clean = rn_client_teardown::decide(true, true, true);
     assert(!clean.quarantineBos && !clean.holdVmTables && !clean.taintHwVmid);
+    assert(rn_client_teardown::mayChangeMappings(true));
     assert(rn_client_teardown::mayReleaseBo(true, true, true));
 
     // Close with DMA still in flight: quarantine BOs, hold VM tables, taint VMID.
     const auto busy = rn_client_teardown::decide(false, true, true);
     assert(busy.quarantineBos && busy.holdVmTables && busy.taintHwVmid);
+    assert(!rn_client_teardown::mayChangeMappings(false));
     assert(!rn_client_teardown::mayReleaseBo(false, true, true));
 
     // GPU idle but unmap TLB invalidation failed: quarantine BOs and hold tables.

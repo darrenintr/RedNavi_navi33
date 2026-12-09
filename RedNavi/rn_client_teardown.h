@@ -15,6 +15,12 @@ struct Decision {
     bool taintHwVmid;
 };
 
+// Removing or replacing a mapping is safe only after every sequence submitted
+// by the owning client has retired. Additive mappings do not use this gate.
+constexpr bool mayChangeMappings(bool gpuIdle) {
+    return gpuIdle;
+}
+
 // Decide whether a closing client's BOs and VM page tables can be safely
 // returned to their pools or must be quarantined against live DMA.
 constexpr Decision decide(bool gpuIdleAtClose, bool unmapsAcked, bool vmGiveAcked) {
@@ -31,7 +37,7 @@ constexpr Decision decide(bool gpuIdleAtClose, bool unmapsAcked, bool vmGiveAcke
 // only when the owning client is GPU-idle and all relevant TLB/GART flushes
 // have been acknowledged by the hardware.
 constexpr bool mayReleaseBo(bool gpuIdle, bool vmInvalidationAcked, bool gartFlushAcked) {
-    return gpuIdle && vmInvalidationAcked && gartFlushAcked;
+    return mayChangeMappings(gpuIdle) && vmInvalidationAcked && gartFlushAcked;
 }
 
 } // namespace rn_client_teardown
