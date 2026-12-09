@@ -107,8 +107,13 @@ static int g_legacy_prepared_only;
 static int g_native_abi_version;
 static uint64_t g_translator_stamp;                     // immutable after load; zero means no disk cache
 
+typedef struct {
+    char path[1024];
+    uid_t owner;
+} rn_cache_dir;
+
 static int tools_ok(const char *dir);
-static void resolve_cache_dirs(const char **out_write, const char **out_read);
+static void resolve_cache_dirs(const rn_cache_dir **out_write, const rn_cache_dir **out_read);
 
 static int g_caller_cache_only;
 static pthread_once_t g_env_once = PTHREAD_ONCE_INIT;
@@ -307,12 +312,12 @@ static int load_translator(const char *dir, char *err, size_t errlen) {
     setenv("NVMTL_NO_BINDLESS_ALL", "1", 1);
     g_legacy_prepared_only = cache_only && !g_native_translator;
     if (g_legacy_prepared_only) {
-        const char *wdir = NULL, *rdir = NULL;
+        const rn_cache_dir *wdir = NULL, *rdir = NULL;
         resolve_cache_dirs(&wdir, &rdir);
-        const char *cdir = rdir ? rdir : wdir;
+        const rn_cache_dir *cdir = rdir ? rdir : wdir;
         if (cdir && !getenv("RN_AIR_LL_DIR")) {
             char ll_dir[1200];
-            snprintf(ll_dir, sizeof(ll_dir), "%s/" RN_AIR_LL_SUBDIR, cdir);
+            snprintf(ll_dir, sizeof(ll_dir), "%s/" RN_AIR_LL_SUBDIR, cdir->path);
             setenv("RN_AIR_LL_DIR", ll_dir, 0);
         }
         const char *ll_dir = getenv("RN_AIR_LL_DIR");
@@ -411,7 +416,8 @@ static void log_compositor_specialization(const char *entry, const rn_air_const 
 // ---------------------------------------------------------------------------------------------------------------------------------- translation cache
 // Translating one function takes seconds (QuartzCore asks for a hundred specializations when WindowServer starts), so the result is kept on disk, keyed by a hash of everything that
 // goes into it: the translator library (size and time), the stage, the entry, the bitcode and the function constants. Only successes are kept. The directory is the one
-// RN_AIR_CACHE_DIR names, or the shared one, or the user's own cache directory (confstr), mode 0700. It is used only if nobody else can write it: SPIR-V from there goes to the GPU.
+// RN_AIR_CACHE_DIR names, or the shared one, or the user's own cache directory (confstr), mode 0700. It is used only if its owner is trusted and nobody else can write it:
+// SPIR-V from there goes to the GPU. The shared cache must be provisioned and populated by root; private caches belong to the process euid.
 // RN_AIR_NO_CACHE=1 turns it off.
 #define RN_CACHE_MAGIC 0x31434e52u            // "RNC1"
 typedef struct { uint32_t magic; uint32_t info_size; uint64_t spirv_bytes; uint64_t key; } rn_cache_head;
@@ -422,55 +428,84 @@ typedef struct { uint32_t magic; uint32_t info_size; uint64_t spirv_bytes; uint6
 //   which survives reboots and is owned exclusively by geteuid()).
 // - read_dir: optional read-only fallback (/Users/Shared/rednavi-air-cache) when write_dir is a
 //   per-user or daemon-private directory, so prewarmed translations remain visible.
-static int ensure_private_cache_dir(const char *path) {
-    struct stat st;
-    if (mkdir(path, 0700) && errno != EEXIST) return 0;
-    return lstat(path, &st) == 0 && S_ISDIR(st.st_mode) &&
-           st.st_uid == geteuid() && !(st.st_mode & 022) && access(path, W_OK) == 0;
+static int open_safe_cache_path(const char *path, struct stat *st) {
+    const int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return -1;
+    if (fstat(fd, st) != 0 || !S_ISDIR(st->st_mode) || (st->st_mode & 022) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
 }
 
-static void resolve_cache_dirs(const char **out_write, const char **out_read) {
-    static char write_dir[1024];
-    static char read_dir[1024];
+static int set_cache_dir(rn_cache_dir *out, const char *path, int shared) {
+    struct stat st;
+    const int fd = open_safe_cache_path(path, &st);
+    if (fd < 0) return 0;
+    close(fd);
+    rn_cache_dir candidate = {.owner = st.st_uid};
+    if ((shared && candidate.owner != 0) ||
+        (!shared && candidate.owner != 0 && candidate.owner != geteuid()) ||
+        strlcpy(candidate.path, path, sizeof(candidate.path)) >= sizeof(candidate.path)) return 0;
+    *out = candidate;
+    return 1;
+}
+
+static int open_cache_dir(const rn_cache_dir *dir) {
+    struct stat st;
+    const int fd = open_safe_cache_path(dir->path, &st);
+    if (fd >= 0 && st.st_uid == dir->owner && (dir->owner == 0 || dir->owner == geteuid())) return fd;
+    if (fd >= 0) close(fd);
+    return -1;
+}
+
+static int ensure_private_cache_dir(rn_cache_dir *out, const char *path) {
+    rn_cache_dir candidate;
+    if (mkdir(path, 0700) && errno != EEXIST) return 0;
+    if (!set_cache_dir(&candidate, path, 0) || candidate.owner != geteuid() || access(path, W_OK) != 0) return 0;
+    *out = candidate;
+    return 1;
+}
+
+static void resolve_cache_dirs(const rn_cache_dir **out_write, const rn_cache_dir **out_read) {
+    static rn_cache_dir write_dir;
+    static rn_cache_dir read_dir;
     static int state;
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&mu);
     if (!state) {
         state = -1;
-        write_dir[0] = '\0';
-        read_dir[0] = '\0';
+        write_dir.path[0] = '\0';
+        read_dir.path[0] = '\0';
         if (!getenv("RN_AIR_NO_CACHE")) {
             const char *named = getenv("RN_AIR_CACHE_DIR");
-            struct stat st;
             if (named && *named) {                  // the directory the caller names
-                snprintf(write_dir, sizeof(write_dir), "%s", named);
-                mkdir(write_dir, 0755);
-                if (stat(write_dir, &st) == 0 && S_ISDIR(st.st_mode) && !(st.st_mode & 022)) state = 1;
-                else write_dir[0] = '\0';
+                mkdir(named, 0755);
+                if (set_cache_dir(&write_dir, named, !strcmp(named, RN_AIR_SHARED_CACHE))) state = 1;
+                else write_dir.path[0] = '\0';
             } else {
-                const int shared_safe = stat(RN_AIR_SHARED_CACHE, &st) == 0 && S_ISDIR(st.st_mode) && !(st.st_mode & 022);
-                if (shared_safe && access(RN_AIR_SHARED_CACHE, W_OK) == 0) {
-                    snprintf(write_dir, sizeof(write_dir), "%s", RN_AIR_SHARED_CACHE);
+                rn_cache_dir shared;
+                const int shared_safe = set_cache_dir(&shared, RN_AIR_SHARED_CACHE, 1);
+                if (shared_safe && access(shared.path, W_OK) == 0) {
+                    write_dir = shared;
                     state = 1;
                 } else {
-                    if (shared_safe && access(RN_AIR_SHARED_CACHE, R_OK) == 0)
-                        snprintf(read_dir, sizeof(read_dir), "%s", RN_AIR_SHARED_CACHE);
+                    if (shared_safe && access(shared.path, R_OK) == 0) read_dir = shared;
                     char base[900], cand[1024];
+                    int have_private = 0;
                     if (confstr(_CS_DARWIN_USER_CACHE_DIR, base, sizeof(base)) && base[0] &&
-                        snprintf(cand, sizeof(cand), "%sorg.rednavi.metal", base) < (int)sizeof(cand) &&
-                        ensure_private_cache_dir(cand)) {
-                        strlcpy(write_dir, cand, sizeof(write_dir));
-                    } else if (snprintf(cand, sizeof(cand), "/private/var/tmp/rednavi-air-cache-%d", (int)geteuid()) < (int)sizeof(cand) &&
-                               ensure_private_cache_dir(cand)) {
-                        strlcpy(write_dir, cand, sizeof(write_dir));
-                    }
-                    if (write_dir[0] || read_dir[0]) state = 1;
+                        snprintf(cand, sizeof(cand), "%sorg.rednavi.metal", base) < (int)sizeof(cand))
+                        have_private = ensure_private_cache_dir(&write_dir, cand);
+                    if (!have_private &&
+                        snprintf(cand, sizeof(cand), "/private/var/tmp/rednavi-air-cache-%d", (int)geteuid()) < (int)sizeof(cand))
+                        have_private = ensure_private_cache_dir(&write_dir, cand);
+                    if (write_dir.path[0] || read_dir.path[0]) state = 1;
                 }
             }
         }
     }
-    const char *w = (state > 0 && write_dir[0]) ? write_dir : NULL;
-    const char *r = (state > 0 && read_dir[0]) ? read_dir : NULL;
+    const rn_cache_dir *w = (state > 0 && write_dir.path[0]) ? &write_dir : NULL;
+    const rn_cache_dir *r = (state > 0 && read_dir.path[0]) ? &read_dir : NULL;
     pthread_mutex_unlock(&mu);
     if (out_write) *out_write = w;
     if (out_read) *out_read = r;
@@ -487,16 +522,17 @@ static const char *const RN_AIR_NEEDED[] = {
 // Whether the shared cache holds the texts of the libraries the compositor asks for: the marker is written by the tools that made them (tools/air_prewarm.c, tools/air_ll_cache.c),
 // one line per library and per kind of cache. A process that cannot translate anything itself (the window server cannot run llvm-dis) may use the cache, but only when it holds them all.
 static int cache_ready(void) {
-    const char *wdir = NULL, *rdir = NULL;
+    const rn_cache_dir *wdir = NULL, *rdir = NULL;
     resolve_cache_dirs(&wdir, &rdir);
-    const char *cdir = rdir ? rdir : wdir;
+    const rn_cache_dir *cdir = rdir ? rdir : wdir;
     if (!cdir) return 0;
-    char path[1200];
-    snprintf(path, sizeof(path), "%s/ready", cdir);
-    const int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    const int dfd = open_cache_dir(cdir);
+    if (dfd < 0) return 0;
+    const int fd = openat(dfd, "ready", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    close(dfd);
     if (fd < 0) return 0;
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (st.st_mode & 022) != 0) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != cdir->owner || (st.st_mode & 022) != 0) {
         close(fd);
         return 0;
     }
@@ -721,13 +757,16 @@ static void memory_cache_store(uint64_t key, const rn_air_kernel_info *info, con
     pthread_mutex_unlock(&g_memory_mu);
 }
 
-static int cache_load(const char *cdir, uint64_t key, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes) {
-    char path[1200];
-    snprintf(path, sizeof(path), "%s/%016llx.spv", cdir, (unsigned long long)key);
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+static int cache_load(const rn_cache_dir *cdir, uint64_t key, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes) {
+    char entry[32];
+    snprintf(entry, sizeof(entry), "%016llx.spv", (unsigned long long)key);
+    const int dfd = open_cache_dir(cdir);
+    if (dfd < 0) return 0;
+    int fd = openat(dfd, entry, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    close(dfd);
     if (fd < 0) return 0;
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (st.st_mode & 022) != 0) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != cdir->owner || (st.st_mode & 022) != 0) {
         close(fd);
         return 0;
     }
@@ -745,16 +784,19 @@ static int cache_load(const char *cdir, uint64_t key, rn_air_kernel_info *info, 
     return 1;
 }
 
-static void cache_store(const char *cdir, uint64_t key, const rn_air_kernel_info *info, const uint32_t *spirv, size_t spirv_bytes) {
-    char path[1200], tmp[1260];
-    snprintf(path, sizeof(path), "%s/%016llx.spv", cdir, (unsigned long long)key);
-    snprintf(tmp, sizeof(tmp), "%s.%d.%p", path, (int)getpid(), (void *)&path);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);   // the window server reads the cache of another user
-    if (fd < 0) return;
+static void cache_store(const rn_cache_dir *cdir, uint64_t key, const rn_air_kernel_info *info, const uint32_t *spirv, size_t spirv_bytes) {
+    char entry[32], tmp[96];
+    snprintf(entry, sizeof(entry), "%016llx.spv", (unsigned long long)key);
+    snprintf(tmp, sizeof(tmp), "%s.%d.%p", entry, (int)getpid(), (void *)&entry);
+    const int dfd = open_cache_dir(cdir);
+    if (dfd < 0) return;
+    int fd = openat(dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);   // the window server reads the cache of another user
+    if (fd < 0) { close(dfd); return; }
     rn_cache_head h = {RN_CACHE_MAGIC, (uint32_t)sizeof(*info), spirv_bytes, key};
     int ok = write(fd, &h, sizeof(h)) == (ssize_t)sizeof(h) && write(fd, info, sizeof(*info)) == (ssize_t)sizeof(*info) && write(fd, spirv, spirv_bytes) == (ssize_t)spirv_bytes;
     close(fd);
-    if (ok) rename(tmp, path); else unlink(tmp);
+    if (!ok || renameat(dfd, tmp, dfd, entry) != 0) unlinkat(dfd, tmp, 0);
+    close(dfd);
 }
 
 // Whether the translator can work in this process. The upstream translator runs llvm-dis and spirv-val as child processes, and the sandbox of the window server forbids
@@ -926,7 +968,7 @@ static int translate_stage_tg(const char *dir, int stage, const void *bitcode, s
     // The constants are recorded before the cache is looked at: a specialization that comes from the cache is
     // a specialization that is used, and the ones the cache was filled with are the ones that matter.
     log_compositor_specialization(entry, consts, nconsts);
-    const char *wdir = NULL, *rdir = NULL;
+    const rn_cache_dir *wdir = NULL, *rdir = NULL;
     if (g_translator_stamp) resolve_cache_dirs(&wdir, &rdir);
     const int use_memory_cache = !getenv("RN_AIR_NO_CACHE") && !getenv("RN_AIR_NO_MEMORY_CACHE");
     const int cache_resources = blob && g_translate_compute_resources && simulator_resource_cache_enabled();
@@ -1274,7 +1316,7 @@ int rn_air_translate_render_pair(const char *dir,
     }
     log_compositor_specialization(vs_entry, vs_consts, vs_nconsts);
     log_compositor_specialization(fs_entry, fs_consts, fs_nconsts);
-    const char *wdir = NULL, *rdir = NULL;
+    const rn_cache_dir *wdir = NULL, *rdir = NULL;
     if (g_translator_stamp) resolve_cache_dirs(&wdir, &rdir);
     const int use_memory_cache = !getenv("RN_AIR_NO_CACHE") && !getenv("RN_AIR_NO_MEMORY_CACHE");
     uint64_t kbase = 0, vk = 0, fk = 0;
@@ -1289,7 +1331,7 @@ int rn_air_translate_render_pair(const char *dir,
             rn_air_free(*vs_spirv, *vs_spirv_bytes);
             *vs_spirv = NULL; *vs_spirv_bytes = 0;
         }
-        const char *dirs[2] = {wdir, rdir};
+        const rn_cache_dir *dirs[2] = {wdir, rdir};
         for (int di = 0; di < 2; di++) {
             if (!dirs[di]) continue;
             if (cache_load(dirs[di], vk, vs_info, vs_spirv, vs_spirv_bytes)) {

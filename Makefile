@@ -481,6 +481,9 @@ test-air-cache: $(OUT)/air_cache_test $(OUT)/air-cache-fixture-1/librn_air2spirv
 	  RN_AIR_CACHE_DIR="$$cache/nocache" RN_AIR_NO_CACHE=1 "$<" nocache "$(abspath $(OUT)/air-cache-fixture-1)"; \
 	  RN_AIR_CACHE_DIR="$$cache/speclog" "$<" spec-log "$(abspath $(OUT)/air-cache-fixture-1)"; \
 	  RN_AIR_CACHE_DIR="$$cache/untrusted" "$<" untrusted-cache "$(abspath $(OUT)/air-cache-fixture-1)"; \
+	  RN_AIR_CACHE_DIR="$$cache/root-target" "$<" populate "$(abspath $(OUT)/air-cache-fixture-1)" 1; \
+	  ln -s "$$cache/root-target" "$$cache/root-link"; \
+	  RN_AIR_CACHE_DIR="$$cache/root-link" "$<" untrusted-root "$(abspath $(OUT)/air-cache-fixture-1)"; \
 	  RN_AIR_CACHE_DIR="$$cache/identity" "$<" reject-layout "$(abspath $(OUT)/air-cache-fixture-3)"; \
 	  RN_AIR_CACHE_DIR="$$cache/identity" "$<" reject-layout "$(abspath $(OUT)/air-cache-fixture-4)"; \
 	  RN_AIR_CACHE_DIR="$$cache/identity" "$<" retry "$$cache/missing" "$(abspath $(OUT)/air-cache-fixture-1)"

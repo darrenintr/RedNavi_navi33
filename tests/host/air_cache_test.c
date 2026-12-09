@@ -225,6 +225,19 @@ int main(int argc, char **argv) {
         struct stat st;
         assert(lstat(spvPath, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 022) == 0);
         puts("AIR cache refuses symlinks and writable entries and regenerates safely");
+    } else if (!strcmp(argv[1], "untrusted-root")) {
+        // A cache-root symlink must not expose an otherwise valid entry when live translation is unavailable.
+        assert(setenv("RN_AIR_NO_MEMORY_CACHE", "1", 1) == 0);
+        assert(setenv("RN_AIR_TEST_DENY_STAGE_TRANSLATION", "1", 1) == 0);
+        const unsigned char input = 0;
+        rn_air_kernel_info info = {0};
+        uint32_t *spirv = NULL;
+        size_t bytes = 0;
+        char error[256] = "";
+        assert(rn_air_translate_stage(argv[2], RN_AIR_KERNEL, &input, 1, "cache_fixture",
+            &info, &spirv, &bytes, error, sizeof(error)) != 0);
+        assert(!spirv && !bytes);
+        puts("AIR cache refuses a symlinked cache root");
     } else return 2;
     return 0;
 }
