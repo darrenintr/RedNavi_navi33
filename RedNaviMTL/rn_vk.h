@@ -636,7 +636,7 @@ void rn_vk_render_destroy(rn_vk *vk, rn_vk_render *r);
 // write, no stencil test (what Metal does when no depth stencil state is set).
 typedef struct { unsigned fail, pass, depth_fail, cmp; uint32_t read_mask, write_mask, ref; } rn_vk_stencil_face;
 typedef struct { int depth_test, depth_write; unsigned depth_cmp; int stencil_test; rn_vk_stencil_face front, back; } rn_vk_ds;
-typedef struct { rn_vk_image *image; int clear; float color[4]; int discard; rn_vk_image *resolve; int load_dont_care; } rn_vk_target;
+typedef struct { rn_vk_image *image; int clear; float color[4]; int discard; rn_vk_image *resolve; int load_dont_care; uint32_t area_w, area_h; } rn_vk_target;
 // depth_resolve_mode / stencil_resolve_mode: 0 sample0, 1 min, 2 max, RN_VK_RESOLVE_NONE: that plane is not resolved (it keeps its content in the destination)
 #define RN_VK_RESOLVE_NONE 3
 typedef struct {
@@ -765,6 +765,7 @@ typedef struct {
     uint32_t sample_position_count;
     float sample_positions[16][2];
     uint32_t shading_rate_size[2];                     // fragment shading rate (1, 2, or 4 per axis; 0 = 1x1)
+    uint32_t render_area_w, render_area_h;             // MTLRenderPassDescriptor.renderTargetWidth/Height when smaller than attachments (0 = full)
 } rn_vk_pass_extra;
 int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets, unsigned ntargets,
     const rn_vk_depth_target *depth, const rn_vk_pass_extra *extra, const rn_vk_draw *draws, unsigned ndraws);

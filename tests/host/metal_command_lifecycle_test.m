@@ -6854,6 +6854,68 @@ static void test_merged_mtl3_bugfix_regressions(void) {
     }
 }
 
+static void test_vm_cache_and_render_area_descriptor(void) {
+    // 1. rn_range_live() caches verified VM regions, respects RO vs RW, and invalidates cleanly.
+    const size_t page = 4096;
+    void *mem = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(mem != MAP_FAILED);
+    rn_range_cache_invalidate(mem, page);
+    assert(rn_range_live(mem, page, true));
+    assert(rn_vm_region_cache_lookup(&g_vm_region_cache, (uintptr_t)mem, page, 1,
+        rn_profile_now(), RN_VM_REGION_CACHE_TTL_NS) == 1);
+    rn_range_cache_invalidate(mem, page);
+    assert(rn_vm_region_cache_lookup(&g_vm_region_cache, (uintptr_t)mem, page, 1,
+        rn_profile_now(), RN_VM_REGION_CACHE_TTL_NS) == 0);
+    assert(mprotect(mem, page, PROT_READ) == 0);
+    assert(rn_range_live(mem, page, false));
+    assert(!rn_range_live(mem, page, true));
+    assert(rn_vm_region_cache_lookup(&g_vm_region_cache, (uintptr_t)mem, page, 1,
+        rn_profile_now(), RN_VM_REGION_CACHE_TTL_NS) == 0);
+    assert(munmap(mem, page) == 0);
+    assert(!rn_range_live(mem, page, false));
+
+    // 2. MTLRenderPassDescriptor.renderTargetWidth/Height clamps RNRenderPass.areaW/areaH only when smaller.
+    RedNaviMTLTexture *color = [RedNaviMTLTexture new];
+    color->w = 64; color->h = 48; color->d = 1; color->levels = 1; color->alen = 1;
+    color->samples = 1; color->texel = 4; color->blockDim = 1; color->pf = MTLPixelFormatBGRA8Unorm;
+    color->usage_ = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+
+    RedNaviMTLCommandBuffer *cb = rn_test_command_buffer();
+    MTLRenderPassDescriptor *rpdDefault = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpdDefault.colorAttachments[0].texture = (id<MTLTexture>)color;
+    rpdDefault.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rpdDefault.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc0 = [cb renderCommandEncoderWithDescriptor:rpdDefault];
+    assert(enc0 != nil);
+    [enc0 endEncoding];
+    RNRenderPass *rp0 = cb->records.lastObject;
+    assert(rp0 && rp0->areaW == 0 && rp0->areaH == 0);
+
+    MTLRenderPassDescriptor *rpdSmall = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpdSmall.colorAttachments[0].texture = (id<MTLTexture>)color;
+    rpdSmall.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rpdSmall.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rpdSmall.renderTargetWidth = 20;
+    rpdSmall.renderTargetHeight = 30;
+    id<MTLRenderCommandEncoder> enc1 = [cb renderCommandEncoderWithDescriptor:rpdSmall];
+    assert(enc1 != nil);
+    [enc1 endEncoding];
+    RNRenderPass *rp1 = cb->records.lastObject;
+    assert(rp1 && rp1->areaW == 20 && rp1->areaH == 30);
+
+    MTLRenderPassDescriptor *rpdWidthOnly = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpdWidthOnly.colorAttachments[0].texture = (id<MTLTexture>)color;
+    rpdWidthOnly.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rpdWidthOnly.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rpdWidthOnly.renderTargetWidth = 20;
+    rpdWidthOnly.renderTargetHeight = 48;
+    id<MTLRenderCommandEncoder> enc2 = [cb renderCommandEncoderWithDescriptor:rpdWidthOnly];
+    assert(enc2 != nil);
+    [enc2 endEncoding];
+    RNRenderPass *rp2 = cb->records.lastObject;
+    assert(rp2 && rp2->areaW == 20 && rp2->areaH == 0);
+}
+
 int main(int argc, char **argv, char **envp) {
     if (argc == 3 && (!strcmp(argv[1], "--video-plane-import") || !strcmp(argv[1], "--video-plane-import-radv")))
         return video_plane_import_main(argv[2], !strcmp(argv[1], "--video-plane-import-radv"));
@@ -7052,6 +7114,7 @@ int main(int argc, char **argv, char **envp) {
         test_inline_retire_ordering_and_handlers();
         test_async_compute_frame_reservation();
         test_merged_mtl3_bugfix_regressions();
+        test_vm_cache_and_render_area_descriptor();
         puts("Metal callbacks, frame conflicts, event boundaries, 4K IOSurface damage, gate policy, lazy VT bridge, and IOSurface alive probe: PASS");
     }
     return 0;

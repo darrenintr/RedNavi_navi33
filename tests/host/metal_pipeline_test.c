@@ -987,12 +987,13 @@ static void test_slab_suballoc(void) {
     assert(b0->slabRegion.offset == 0 && b1->slabRegion.offset == 128 * 1024 && b2->slabRegion.offset == 256 * 1024);
     assert((uint8_t *)b1->map == (uint8_t *)b0->map + 128 * 1024);
 
-    // Oversized buffers (> RN_VK_BUF_SLAB_MAX) bypass the slab pool cleanly.
+    // Oversized buffers (> RN_VK_BUF_SLAB_MAX) bypass the slab pool and park in bigBufCache until purged.
     slabMock.reqSize = RN_VK_BUF_SLAB_MAX + 4096;
     rn_vk_buffer *big = rn_vk_buffer_create(&svk, RN_VK_BUF_SLAB_MAX + 4096);
     assert(big && !big->slab && slabMock.mems == 2 && slabMock.lastAllocType == 1);
     rn_vk_buffer_destroy(&svk, big);
-    assert(slabMock.freedMems == 1);
+    assert(svk.bigBufCacheCount == 1 && slabMock.freedMems == 0);
+    assert(big_buf_cache_purge(&svk) == 1 && svk.bigBufCacheCount == 0 && slabMock.freedMems == 1);
 
     // Fill slab #1 and spill into slab #2, then verify empty-slab retention keeps at most 1 idle slab.
     slabMock.reqSize = RN_VK_BUF_SLAB_MAX;
@@ -1256,10 +1257,10 @@ static void test_deferred_destroy_while_in_flight(rn_vk *vk) {
     vk->mp.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
     vk->mp.memoryTypes[2].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
-    // Create a non-slab buffer and a non-cached image so destroying them calls vkFreeMemory directly.
-    slabMock.reqSize = RN_VK_BUF_SLAB_MAX + 4096;
+    // Create an uncacheable buffer (> RN_BIG_BUF_CACHE_MAX_BYTES) and a non-cached image so destroying them calls vkFreeMemory directly.
+    slabMock.reqSize = RN_BIG_BUF_CACHE_MAX_BYTES + 4096;
     slabMock.reqAlign = 256;
-    rn_vk_buffer *buf = rn_vk_buffer_create(vk, RN_VK_BUF_SLAB_MAX + 4096);
+    rn_vk_buffer *buf = rn_vk_buffer_create(vk, RN_BIG_BUF_CACHE_MAX_BYTES + 4096);
     assert(buf && buf->mem && slabMock.mems == 1 && slabMock.freedMems == 0);
 
     rn_vk_image *im = calloc(1, sizeof(*im));
@@ -1294,7 +1295,7 @@ static void test_deferred_destroy_while_in_flight(rn_vk *vk) {
     // Also verify a second thread destroying a buffer while this thread holds
     // submitLock (recording a synchronous frame before QueueSubmit) defers
     // vkFreeMemory until unlock_submit completes.
-    rn_vk_buffer *syncBuf = rn_vk_buffer_create(vk, RN_VK_BUF_SLAB_MAX + 4096);
+    rn_vk_buffer *syncBuf = rn_vk_buffer_create(vk, RN_BIG_BUF_CACHE_MAX_BYTES + 4096);
     assert(syncBuf && syncBuf->mem && slabMock.freedMems == 2);
     lock_submit(vk);
     destroy_work dw = {.vk = vk, .buf = syncBuf};
@@ -3952,8 +3953,8 @@ static void test_async_reclaim_drain(void) {
     assert(smallBuf && smallBuf->map && !smallBuf->externalHost && !smallBuf->deviceLocal && smallBuf->mem);
     const unsigned memsAfterSmall = slabMock.mems;
 
-    slabMock.reqSize = RN_VK_BUF_SLAB_MAX + 4096;
-    rn_vk_buffer *largeBuf = rn_vk_buffer_create(&vk, RN_VK_BUF_SLAB_MAX + 4096);
+    slabMock.reqSize = RN_BIG_BUF_CACHE_MAX_BYTES + 4096;
+    rn_vk_buffer *largeBuf = rn_vk_buffer_create(&vk, RN_BIG_BUF_CACHE_MAX_BYTES + 4096);
     assert(largeBuf && largeBuf->mem && slabMock.mems == memsAfterSmall + 1 && slabMock.freedMems == 0);
 
     rn_vk_render_batch *batch = record_frame(&vk);
@@ -5204,6 +5205,403 @@ static void test_merged_bugfix_regressions(void) {
     }
 }
 
+static void test_big_buf_cache_and_img_mem_pool(void) {
+    // 1. 1/8 power-of-two size-class rounding.
+    assert(size_class_eighth(0) == 0);
+    assert(size_class_eighth(1024) == 1024);
+    assert(size_class_eighth(1u << 20) == (1u << 20));
+    assert(size_class_eighth((1u << 20) + 1u) == (1u << 20) + (128u << 10));
+    assert(size_class_eighth(1000u << 10) == (1u << 20));
+    assert(size_class_eighth(20u << 20) == (20u << 20));
+    assert(size_class_eighth((19u << 20) + (512u << 10)) == (20u << 20));
+
+    rn_vk svk;
+    init_slab_mock_vk(&svk);
+    svk.DestroyImage = heap_destroy_img;
+    svk.DestroyImageView = heap_destroy_view;
+
+    // 2. Large host buffer pooling (> 512 KiB .. 64 MiB): reuse across same 1/8 bucket zeroes contents.
+    slabMock.reqSize = 1u << 20;
+    slabMock.reqAlign = 256;
+    rn_vk_buffer *b1 = rn_vk_buffer_create(&svk, 1u << 20);
+    assert(b1 && !b1->slab && b1->capacity == (1u << 20) && slabMock.mems == 1);
+    memset(b1->map, 0xA5, 4096);
+    rn_vk_buffer_destroy(&svk, b1);
+    assert(svk.bigBufCacheCount == 1 && slabMock.freedMems == 0);
+
+    // 1000 KiB rounds to 1024 KiB -> hits bigBufCache with 0 new AllocateMemory and zeroes buffer.
+    rn_vk_buffer *b2 = rn_vk_buffer_create(&svk, 1000u << 10);
+    assert(b2 == b1 && b2->size == (1000u << 10) && slabMock.mems == 1 && svk.bigBufCacheCount == 0);
+    assert(((const uint8_t *)b2->map)[0] == 0 && ((const uint8_t *)b2->map)[4095] == 0);
+
+    // Destroy again and verify TTL expiry via rn_vk_reclaim_idle().
+    rn_vk_buffer_destroy(&svk, b2);
+    assert(svk.bigBufCacheCount == 1 && slabMock.freedMems == 0);
+    rn_vk_reclaim_idle(&svk, rn_profile_now() + RN_VK_IDLE_STAGE_TTL_NS + 1000ull,
+        RN_VK_IDLE_IMAGE_TTL_NS, RN_VK_IDLE_HOST_IMPORT_TTL_NS, RN_VK_IDLE_STAGE_TTL_NS, 0);
+    assert(svk.bigBufCacheCount == 0 && slabMock.freedMems == 1);
+
+    // 3. Standalone (> RN_VK_IMG_SLAB_MAX) image VkDeviceMemory pooling via imgMemPool.
+    const unsigned memsBeforeImg = slabMock.mems;
+    const unsigned freedBeforeImg = slabMock.freedMems;
+    rn_vk_image *imA = calloc(1, sizeof(*imA));
+    assert(imA);
+    imA->img = (VkImage)(uintptr_t)0x1101;
+    imA->fmt = VK_FORMAT_B8G8R8A8_UNORM;
+    imA->viewType = VK_IMAGE_VIEW_TYPE_2D;
+    imA->aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    imA->levels = 1;
+    imA->layers = 1;
+    VkMemoryRequirements mr20 = {.size = 20u << 20, .alignment = 65536, .memoryTypeBits = 0x5};
+    assert(prepare_image_storage(&svk, imA, mr20, NULL, 0));
+    assert(!imA->slab && imA->mem && imA->memSize == (20u << 20) && slabMock.mems == memsBeforeImg + 1);
+    const VkDeviceMemory savedMem = imA->mem;
+    image_destroy_now(&svk, imA);
+    assert(svk.imgMemPoolCount == 1 && slabMock.freedMems == freedBeforeImg);
+
+    // 19.5 MiB rounds to 20 MiB -> reuses cached VkDeviceMemory without AllocateMemory.
+    rn_vk_image *imB = calloc(1, sizeof(*imB));
+    assert(imB);
+    imB->img = (VkImage)(uintptr_t)0x1102;
+    imB->fmt = VK_FORMAT_B8G8R8A8_UNORM;
+    imB->viewType = VK_IMAGE_VIEW_TYPE_2D;
+    imB->aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    imB->levels = 1;
+    imB->layers = 1;
+    VkMemoryRequirements mr195 = {.size = (19u << 20) + (512u << 10), .alignment = 65536, .memoryTypeBits = 0x5};
+    assert(prepare_image_storage(&svk, imB, mr195, NULL, 0));
+    assert(imB->mem == savedMem && slabMock.mems == memsBeforeImg + 1 && svk.imgMemPoolCount == 0);
+    image_destroy_now(&svk, imB);
+    assert(svk.imgMemPoolCount == 1 && slabMock.freedMems == freedBeforeImg);
+
+    // image_cache_purge frees pooled standalone image memory.
+    assert(image_cache_purge(&svk) >= 1 && svk.imgMemPoolCount == 0 && slabMock.freedMems == freedBeforeImg + 1);
+    memset(&heapImgMock, 0, sizeof(heapImgMock));
+
+    pthread_mutex_destroy(&svk.retireLock);
+    pthread_mutex_destroy(&svk.slabLock);
+    pthread_mutex_destroy(&svk.renderPoolLock);
+    pthread_mutex_destroy(&svk.submitLock);
+    pthread_mutex_destroy(&svk.recordLock);
+}
+
+static struct {
+    unsigned beginRpCalls, clearColorCalls, clearDepthCalls, clearAttCalls, copyImgCalls, drawCalls;
+    VkRect2D lastRenderArea;
+    VkFramebuffer lastBeginFb;
+    VkViewport lastViewport;
+    VkRect2D lastScissor;
+    VkClearRect lastClearRect;
+    VkImageAspectFlags lastClearAspect;
+    VkImage lastCopySrc, lastCopyDst;
+    VkExtent3D lastCopyExtent;
+    unsigned fbCount;
+    VkImageView lastFbAttachments[4];
+    unsigned undefDiscardTargets;
+    VkImage trackedTargetImg;
+} raMock;
+
+static void ra_begin_rp(VkCommandBuffer cb, const VkRenderPassBeginInfo *bi, VkSubpassContents c) {
+    (void)cb; (void)c;
+    raMock.beginRpCalls++;
+    raMock.lastRenderArea = bi->renderArea;
+    raMock.lastBeginFb = bi->framebuffer;
+}
+static void ra_end_rp(VkCommandBuffer cb) { (void)cb; }
+static void ra_set_vp(VkCommandBuffer cb, uint32_t f, uint32_t c, const VkViewport *vp) {
+    (void)cb; (void)f;
+    if (c && vp) raMock.lastViewport = vp[0];
+}
+static void ra_set_sc(VkCommandBuffer cb, uint32_t f, uint32_t c, const VkRect2D *sc) {
+    (void)cb; (void)f;
+    if (c && sc) raMock.lastScissor = sc[0];
+}
+static void ra_clear_color(VkCommandBuffer cb, VkImage img, VkImageLayout l, const VkClearColorValue *v, uint32_t c, const VkImageSubresourceRange *r) {
+    (void)cb; (void)img; (void)l; (void)v; (void)c; (void)r;
+    raMock.clearColorCalls++;
+}
+static void ra_clear_depth(VkCommandBuffer cb, VkImage img, VkImageLayout l, const VkClearDepthStencilValue *v, uint32_t c, const VkImageSubresourceRange *r) {
+    (void)cb; (void)img; (void)l; (void)v; (void)c; (void)r;
+    raMock.clearDepthCalls++;
+}
+static void ra_clear_attachments(VkCommandBuffer cb, uint32_t ac, const VkClearAttachment *atts, uint32_t rc, const VkClearRect *rects) {
+    (void)cb;
+    raMock.clearAttCalls++;
+    if (ac && atts) raMock.lastClearAspect = atts[0].aspectMask;
+    if (rc && rects) raMock.lastClearRect = rects[0];
+}
+static void ra_copy_image(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl, uint32_t c, const VkImageCopy *r) {
+    (void)cb; (void)sl; (void)dl;
+    raMock.copyImgCalls++;
+    raMock.lastCopySrc = s;
+    raMock.lastCopyDst = d;
+    if (c && r) raMock.lastCopyExtent = r[0].extent;
+}
+static void ra_draw(VkCommandBuffer cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
+    (void)cb; (void)vc; (void)ic; (void)fv; (void)fi;
+    raMock.drawCalls++;
+}
+static void ra_barrier(VkCommandBuffer cb, VkPipelineStageFlags s, VkPipelineStageFlags d, VkDependencyFlags f,
+                       uint32_t mc, const VkMemoryBarrier *mb, uint32_t bc, const VkBufferMemoryBarrier *bb,
+                       uint32_t ic, const VkImageMemoryBarrier *ib) {
+    (void)cb; (void)s; (void)d; (void)f; (void)mc; (void)mb; (void)bc; (void)bb;
+    for (uint32_t i = 0; i < ic; i++) {
+        if (raMock.trackedTargetImg && ib[i].image == raMock.trackedTargetImg &&
+            ib[i].oldLayout == VK_IMAGE_LAYOUT_UNDEFINED)
+            raMock.undefDiscardTargets++;
+    }
+}
+static VkResult ra_create_fb(VkDevice d, const VkFramebufferCreateInfo *info, const VkAllocationCallbacks *a, VkFramebuffer *o) {
+    (void)d; (void)a;
+    raMock.fbCount++;
+    for (uint32_t i = 0; i < info->attachmentCount && i < 4; i++)
+        raMock.lastFbAttachments[i] = info->pAttachments[i];
+    *o = (VkFramebuffer)(uintptr_t)(0xB000u + raMock.fbCount);
+    return VK_SUCCESS;
+}
+
+static void test_render_area_and_clear_sample_scratch(void) {
+    memset(&raMock, 0, sizeof(raMock));
+    memset(&slabMock, 0, sizeof(slabMock));
+    memset(&heapImgMock, 0, sizeof(heapImgMock));
+    rn_vk vk;
+    init_opt_mock_vk(&vk);
+    vk.mp.memoryTypeCount = 3;
+    vk.mp.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    vk.mp.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    vk.mp.memoryTypes[2].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    vk.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    vk.GetPhysicalDeviceFormatProperties = heap_fmt_props;
+    vk.GetPhysicalDeviceImageFormatProperties = heap_img_fmt_props;
+    vk.CreateImage = heap_create_img;
+    vk.DestroyImage = heap_destroy_img;
+    vk.GetImageMemoryRequirements = slab_img_reqs;
+    vk.AllocateMemory = slab_alloc_mem;
+    vk.FreeMemory = slab_free_mem;
+    vk.BindImageMemory = slab_bind_img;
+    vk.CreateImageView = slab_create_view;
+    vk.DestroyImageView = heap_destroy_view;
+    vk.CreateFramebuffer = ra_create_fb;
+    vk.CmdBeginRenderPass = ra_begin_rp;
+    vk.CmdEndRenderPass = ra_end_rp;
+    vk.CmdSetViewport = ra_set_vp;
+    vk.CmdSetScissor = ra_set_sc;
+    vk.CmdClearColorImage = ra_clear_color;
+    vk.CmdClearDepthStencilImage = ra_clear_depth;
+    vk.CmdClearAttachments = ra_clear_attachments;
+    vk.CmdCopyImage = ra_copy_image;
+    vk.CmdPipelineBarrier = ra_barrier;
+    vk.CmdDraw = ra_draw;
+    slabMock.reqSize = 64 * 64 * 4;
+    slabMock.reqAlign = 4096;
+
+    // 1. Empty clear pass (nd == 0) with smaller render area preserves outside pixels on color and depth.
+    rn_vk_image rt = {.img = (VkImage)(uintptr_t)0xD001, .view = (VkImageView)(uintptr_t)0xE001,
+        .format = RN_VK_RGBA8, .fmt = VK_FORMAT_R8G8B8A8_UNORM, .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D, .w = 64, .h = 64, .d = 1, .levels = 1, .layers = 1,
+        .texel = 4, .samples = VK_SAMPLE_COUNT_1_BIT, .color = 1, .initialized = 1,
+        .layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    rn_vk_image dp = {.img = (VkImage)(uintptr_t)0xD002, .view = (VkImageView)(uintptr_t)0xE002,
+        .format = RN_VK_DEPTH32, .fmt = VK_FORMAT_D32_SFLOAT, .aspect = VK_IMAGE_ASPECT_DEPTH_BIT,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D, .w = 64, .h = 64, .d = 1, .levels = 1, .layers = 1,
+        .texel = 4, .samples = VK_SAMPLE_COUNT_1_BIT, .initialized = 1,
+        .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    raMock.trackedTargetImg = rt.img;
+    rn_vk_target emptyTg = {.image = &rt, .clear = 1, .color = {1, 0, 0, 1}, .area_w = 16, .area_h = 20};
+    rn_vk_depth_target emptyDp = {.image = &dp, .clear_depth = 1, .depth = 1.0f};
+    rn_vk_render_batch *b = rn_vk_render_batch_begin(&vk);
+    assert(b && rn_vk_render_pass_ex(b, &emptyTg, 1, &emptyDp, NULL, NULL, 0) == 0);
+    assert(raMock.clearColorCalls == 0 && raMock.clearDepthCalls == 0);
+    assert(raMock.beginRpCalls == 2 && raMock.clearAttCalls == 1);
+    assert(raMock.lastClearAspect == VK_IMAGE_ASPECT_DEPTH_BIT);
+    assert(raMock.lastClearRect.rect.extent.width == 16 && raMock.lastClearRect.rect.extent.height == 20);
+    assert(raMock.undefDiscardTargets == 0);
+    rn_vk_render_batch_abort(b);
+
+    // 2. Render pass (nd > 0) with extra.render_area_w/h clamps renderArea, default viewport/scissor, and suppresses discOld.
+    const uint32_t dummySpv[5] = {0x07230203u, 0x00010000u, 0, 1, 0};
+    rn_vk_render_desc pdesc = {
+        .vs = dummySpv, .vs_bytes = sizeof(dummySpv), .fs = dummySpv, .fs_bytes = sizeof(dummySpv),
+        .ntargets = 1, .target_formats = {RN_VK_RGBA8}, .topology = 3, .samples = 1,
+        .blend = {[0] = {.write_mask = 15}},
+    };
+    rn_vk_render *rpPlain = rn_vk_render_create(&vk, &pdesc);
+    assert(rpPlain);
+    rt.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    raMock.beginRpCalls = 0;
+    raMock.undefDiscardTargets = 0;
+    rn_vk_target tgPartial = {.image = &rt, .clear = 1, .color = {0, 1, 0, 1}};
+    rn_vk_pass_extra exPartial = {.render_area_w = 24, .render_area_h = 30};
+    rn_vk_draw drPlain = {.pipe = rpPlain, .vertex_count = 3, .instance_count = 1};
+    b = rn_vk_render_batch_begin(&vk);
+    assert(b && rn_vk_render_pass_ex(b, &tgPartial, 1, NULL, &exPartial, &drPlain, 1) == 0);
+    assert(raMock.beginRpCalls == 1 && raMock.lastRenderArea.extent.width == 24 && raMock.lastRenderArea.extent.height == 30);
+    assert(raMock.lastViewport.width == 24.0f && raMock.lastViewport.height == -30.0f && raMock.lastViewport.y == 30.0f);
+    assert(raMock.lastScissor.extent.width == 24 && raMock.lastScissor.extent.height == 30);
+    assert(raMock.undefDiscardTargets == 0);
+    rn_vk_render_batch_abort(b);
+
+    // 3. Clear-and-sample same color target: redirects attachment to cached clrScratch and copies back [0..AW, 0..AH).
+    rn_vk_binding fbind = {.binding = 0, .kind = RN_VK_SAMPLED_IMAGE, .count = 1};
+    rn_vk_render_desc sdesc = pdesc;
+    sdesc.nfbind = 1;
+    sdesc.fbinds = &fbind;
+    rn_vk_render *rpSample = rn_vk_render_create(&vk, &sdesc);
+    assert(rpSample);
+    rn_vk_arg farg = {.image = &rt};
+    rn_vk_draw drSample = {.pipe = rpSample, .fargs = &farg, .vertex_count = 3, .instance_count = 1};
+    rt.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    raMock.copyImgCalls = 0;
+    raMock.undefDiscardTargets = 0;
+    b = rn_vk_render_batch_begin(&vk);
+    assert(b && rn_vk_render_pass_ex(b, &tgPartial, 1, NULL, &exPartial, &drSample, 1) == 0);
+    assert(vk.clrScratch[0] != NULL);
+    rn_vk_image *scratch0 = vk.clrScratch[0];
+    assert(raMock.lastFbAttachments[0] == scratch0->view && raMock.lastFbAttachments[0] != rt.view);
+    assert(raMock.copyImgCalls == 1 && raMock.lastCopySrc == scratch0->img && raMock.lastCopyDst == rt.img);
+    assert(raMock.lastCopyExtent.width == 24 && raMock.lastCopyExtent.height == 30 && raMock.lastCopyExtent.depth == 1);
+    assert(raMock.undefDiscardTargets == 0);
+    rn_vk_render_batch_abort(b);
+
+    // Second pass with full area reuses the same clrScratch[0] and copies full 64x64 extent.
+    const unsigned imgsAfterFirst = heapImgMock.created;
+    raMock.copyImgCalls = 0;
+    b = rn_vk_render_batch_begin(&vk);
+    assert(b && rn_vk_render_pass_ex(b, &tgPartial, 1, NULL, NULL, &drSample, 1) == 0);
+    assert(vk.clrScratch[0] == scratch0 && heapImgMock.created == imgsAfterFirst);
+    assert(raMock.copyImgCalls == 1 && raMock.lastCopyExtent.width == 64 && raMock.lastCopyExtent.height == 64);
+    rn_vk_render_batch_abort(b);
+
+    // Discarded cleared+sampled target skips post-pass CmdCopyImage.
+    rn_vk_target tgDiscard = tgPartial;
+    tgDiscard.discard = 1;
+    raMock.copyImgCalls = 0;
+    b = rn_vk_render_batch_begin(&vk);
+    assert(b && rn_vk_render_pass_ex(b, &tgDiscard, 1, NULL, NULL, &drSample, 1) == 0);
+    assert(raMock.copyImgCalls == 0);
+    rn_vk_render_batch_abort(b);
+
+    // 4. Uninitialized target in partialArea pass gets full zero-clear once so stale slab VRAM cannot leak outside renderArea.
+    rn_vk_image rtUninit = {.img = (VkImage)(uintptr_t)0xD003, .view = (VkImageView)(uintptr_t)0xE003,
+        .format = RN_VK_RGBA8, .fmt = VK_FORMAT_R8G8B8A8_UNORM, .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D, .w = 64, .h = 64, .d = 1, .levels = 1, .layers = 1,
+        .texel = 4, .samples = VK_SAMPLE_COUNT_1_BIT, .color = 1, .initialized = 0,
+        .layout = VK_IMAGE_LAYOUT_UNDEFINED};
+    rn_vk_target tgUninit = {.image = &rtUninit, .clear = 1, .color = {0, 0, 1, 1}};
+    raMock.clearColorCalls = 0;
+    b = rn_vk_render_batch_begin(&vk);
+    assert(b && rn_vk_render_pass_ex(b, &tgUninit, 1, NULL, &exPartial, &drPlain, 1) == 0);
+    assert(raMock.clearColorCalls == 1 && rtUninit.initialized == 1);
+    rn_vk_render_batch_abort(b);
+
+    // 5. Uninitialized cleared+sampled target must NOT redirect to clrScratch (would sample stale slab VRAM).
+    rtUninit.initialized = 0;
+    rtUninit.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    rn_vk_arg fargUninit = {.image = &rtUninit};
+    rn_vk_draw drSampleUninit = {.pipe = rpSample, .fargs = &fargUninit, .vertex_count = 3, .instance_count = 1};
+    raMock.copyImgCalls = 0;
+    b = rn_vk_render_batch_begin(&vk);
+    assert(b && rn_vk_render_pass_ex(b, &tgUninit, 1, NULL, NULL, &drSampleUninit, 1) == 0);
+    assert(raMock.copyImgCalls == 0);
+    rn_vk_render_batch_abort(b);
+
+    // 6. Multi-draw pass with barrier_before sampling the same target skips clrScratch so draw 1 observes draw 0's output.
+    rn_vk_draw drBarrierPair[2] = {drSample, drSample};
+    drBarrierPair[1].barrier_before = 1;
+    raMock.copyImgCalls = 0;
+    b = rn_vk_render_batch_begin(&vk);
+    assert(b && rn_vk_render_pass_ex(b, &tgPartial, 1, NULL, NULL, drBarrierPair, 2) == 0);
+    assert(raMock.copyImgCalls == 0);
+    rn_vk_render_batch_abort(b);
+
+    // 7. Uninitialized private target opened with MTLLoadActionLoad (even full area) gets zero-cleared once.
+    rtUninit.initialized = 0;
+    rtUninit.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    rn_vk_target tgLoadUninit = {.image = &rtUninit, .clear = 0, .load_dont_care = 0};
+    raMock.clearColorCalls = 0;
+    b = rn_vk_render_batch_begin(&vk);
+    assert(b && rn_vk_render_pass_ex(b, &tgLoadUninit, 1, NULL, NULL, &drPlain, 1) == 0);
+    assert(raMock.clearColorCalls == 1 && rtUninit.initialized == 1);
+    rn_vk_render_batch_abort(b);
+
+    // 8. Uninitialized non-target sampled private texture gets zero-cleared once before sampling.
+    rn_vk_image sampledUninit = {.img = (VkImage)(uintptr_t)0xD004, .view = (VkImageView)(uintptr_t)0xE004,
+        .format = RN_VK_RGBA8, .fmt = VK_FORMAT_R8G8B8A8_UNORM, .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D, .w = 64, .h = 64, .d = 1, .levels = 1, .layers = 1,
+        .texel = 4, .samples = VK_SAMPLE_COUNT_1_BIT, .color = 1, .initialized = 0,
+        .layout = VK_IMAGE_LAYOUT_UNDEFINED};
+    rn_vk_arg fargSampledUninit = {.image = &sampledUninit};
+    rn_vk_draw drReadUninit = {.pipe = rpSample, .fargs = &fargSampledUninit, .vertex_count = 3, .instance_count = 1};
+    raMock.clearColorCalls = 0;
+    b = rn_vk_render_batch_begin(&vk);
+    assert(b && rn_vk_render_pass_ex(b, &tgPartial, 1, NULL, NULL, &drReadUninit, 1) == 0);
+    assert(raMock.clearColorCalls == 1 && sampledUninit.initialized == 1);
+    rn_vk_render_batch_abort(b);
+
+    // 9. Partial renderArea clamps explicit scissor rects to [0..AW, 0..AH).
+    rn_vk_draw drBigScissor = drPlain;
+    drBigScissor.has_scissor = 1;
+    drBigScissor.scissor[0] = 10; drBigScissor.scissor[1] = 12;
+    drBigScissor.scissor[2] = 64; drBigScissor.scissor[3] = 64;
+    b = rn_vk_render_batch_begin(&vk);
+    assert(b && rn_vk_render_pass_ex(b, &tgPartial, 1, NULL, &exPartial, &drBigScissor, 1) == 0);
+    assert(raMock.lastScissor.offset.x == 10 && raMock.lastScissor.offset.y == 12);
+    assert(raMock.lastScissor.extent.width == 14 && raMock.lastScissor.extent.height == 18);
+    rn_vk_render_batch_abort(b);
+
+    // 10. Non-surface (surfId == 0) private image hitting vk->imageCache must reset initialized/layout/hostStale/gpudirty
+    //     so stale VRAM from a dead texture is never treated as live content by partialArea or clrScratch.
+    vk.cacheBytesLimit = 16u << 20;
+    vk.cacheStageLimit = 16u << 20;
+    rn_vk_image *priv1 = rn_vk_image_create_private_swizzle(&vk, RN_VK_RGBA8, 64, 64, 1, 1, 1, 1, RN_IMAGE_2D, NULL);
+    assert(priv1 && !priv1->stage);
+    priv1->initialized = 1;
+    priv1->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    priv1->gpudirty = 1;
+    atomic_store_explicit(&priv1->hostStale, 1, memory_order_release);
+    rn_vk_image_destroy(&vk, priv1);
+    rn_vk_image *priv2 = rn_vk_image_create_private_swizzle(&vk, RN_VK_RGBA8, 64, 64, 1, 1, 1, 1, RN_IMAGE_2D, NULL);
+    assert(priv2 == priv1);
+    assert(priv2->initialized == 0 && priv2->layout == VK_IMAGE_LAYOUT_UNDEFINED);
+    assert(priv2->gpudirty == 0 && atomic_load_explicit(&priv2->hostStale, memory_order_acquire) == 0);
+    rn_vk_target tgPriv = {.image = priv2, .clear = 1, .color = {0, 0, 0, 0}};
+    rn_vk_arg fargPriv = {.image = priv2};
+    rn_vk_draw drSamplePriv = {.pipe = rpSample, .fargs = &fargPriv, .vertex_count = 3, .instance_count = 1};
+    raMock.copyImgCalls = 0;
+    raMock.clearColorCalls = 0;
+    b = rn_vk_render_batch_begin(&vk);
+    assert(b && rn_vk_render_pass_ex(b, &tgPriv, 1, NULL, &exPartial, &drSamplePriv, 1) == 0);
+    assert(raMock.copyImgCalls == 0 && raMock.clearColorCalls == 1 && priv2->initialized == 1);
+    rn_vk_render_batch_abort(b);
+    image_destroy_now(&vk, priv2);
+    for (unsigned i = 0; i < RN_VK_IMAGE_CACHE_COUNT; i++) {
+        if (vk.imageCache[i]) { image_destroy_now(&vk, vk.imageCache[i]); vk.imageCache[i] = NULL; }
+    }
+
+    if (rtUninit.singleFramebuffer) vk.DestroyFramebuffer(vk.dev, rtUninit.singleFramebuffer, NULL);
+    for (unsigned i = 0; i < 8; i++) {
+        if (vk.clrScratch[i]) {
+            image_destroy_now(&vk, vk.clrScratch[i]);
+            vk.clrScratch[i] = NULL;
+        }
+    }
+    if (rt.clearFramebuffer) vk.DestroyFramebuffer(vk.dev, rt.clearFramebuffer, NULL);
+    if (rt.clearPass) vk.DestroyRenderPass(vk.dev, rt.clearPass, NULL);
+    if (rt.singleFramebuffer) vk.DestroyFramebuffer(vk.dev, rt.singleFramebuffer, NULL);
+    if (dp.clearFramebuffer) vk.DestroyFramebuffer(vk.dev, dp.clearFramebuffer, NULL);
+    if (dp.clearPass) vk.DestroyRenderPass(vk.dev, dp.clearPass, NULL);
+    rn_vk_render_destroy(&vk, rpPlain);
+    rn_vk_render_destroy(&vk, rpSample);
+    fb_cache_clear(&vk);
+    slab_purge_empty(&vk, 0, 0);
+    img_mem_pool_purge(&vk);
+    pthread_mutex_destroy(&vk.slabLock);
+    pthread_mutex_destroy(&vk.retireLock);
+    pthread_mutex_destroy(&vk.renderPoolLock);
+    pthread_mutex_destroy(&vk.submitLock);
+    pthread_mutex_destroy(&vk.recordLock);
+}
+
 int main(void) {
     alarm(15); // a missing wakeup must fail the test in CI
     rn_vk vk = {.QueueSubmit = submit, .WaitForFences = wait_fence,
@@ -5247,6 +5645,8 @@ int main(void) {
     test_damage_upload(&vk);
     test_surface_cache(&vk);
     test_slab_suballoc();
+    test_big_buf_cache_and_img_mem_pool();
+    if (!rn_profile_start()) test_render_area_and_clear_sample_scratch();
     test_small_buffer_and_upload_cache();
     test_allocation_failure_paths();
     test_import_mapping_failure_paths();

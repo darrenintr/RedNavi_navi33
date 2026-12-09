@@ -44,6 +44,7 @@
 #include "rn_vt_bridge.h"
 #include "rn_hang.h"
 #include "rn_surface_rows.h"
+#include "rn_vm_region_cache.h"
 #include "rn_surface_seed.h"
 #include "rn_host_import_share.h"
 #include "rn_air.h"
@@ -261,8 +262,44 @@ static rn_hang *g_hang;                            // the recorder of a hang, on
 // window server's compositor does that with the client storage of an image, and the copy of that memory took the window server down on the RX 7800 XT (a SIGSEGV and a SIGBUS in
 // the copy, docs/M6_DISPLAY_ACCEL.md). The copy is made only into memory that is still mapped, and the range is walked region by region: a range that is only half there is
 // not there.
+// mach_vm_region walks the task's VM map entries on every commit; cache verified single-region mappings for 200 ms (opt-out via /Users/Shared/rednavi-safecopy or
+// RN_MTL_NO_VM_REGION_CACHE=1).
+static rn_vm_region_cache g_vm_region_cache;
+static os_unfair_lock g_vm_region_cache_lock = OS_UNFAIR_LOCK_INIT;
+
+static bool rn_vm_region_cache_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *off = getenv("RN_MTL_NO_VM_REGION_CACHE");
+        if ((off && strcmp(off, "0") != 0) || access("/Users/Shared/rednavi-safecopy", F_OK) == 0) {
+            enabled = 0;
+        } else {
+            enabled = 1;
+        }
+    }
+    return enabled != 0;
+}
+
+static void rn_range_cache_invalidate(const void *addr, size_t len) {
+    if (!addr || !len || !rn_vm_region_cache_enabled()) return;
+    os_unfair_lock_lock(&g_vm_region_cache_lock);
+    rn_vm_region_cache_invalidate(&g_vm_region_cache, (uintptr_t)addr, len);
+    os_unfair_lock_unlock(&g_vm_region_cache_lock);
+}
+
 static bool rn_range_live(const void *addr, size_t len, bool needWrite) {
     if (!addr || !len) return false;
+    const uintptr_t baseAddr = (uintptr_t)addr;
+    if (len > UINTPTR_MAX - baseAddr) return false;
+    const bool useCache = rn_vm_region_cache_enabled();
+    uint64_t nowNs = 0;
+    if (useCache) {
+        nowNs = rn_profile_now();
+        os_unfair_lock_lock(&g_vm_region_cache_lock);
+        const int hit = rn_vm_region_cache_lookup(&g_vm_region_cache, baseAddr, len, needWrite ? 1 : 0, nowNs, RN_VM_REGION_CACHE_TTL_NS);
+        os_unfair_lock_unlock(&g_vm_region_cache_lock);
+        if (hit) return true;
+    }
     mach_vm_address_t a = (mach_vm_address_t)addr;
     mach_vm_size_t left = len;
     while (left) {
@@ -271,12 +308,22 @@ static bool rn_range_live(const void *addr, size_t len, bool needWrite) {
         vm_region_basic_info_data_64_t info;
         mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
         mach_port_t name = MACH_PORT_NULL;
-        if (mach_vm_region(mach_task_self(), &start, &size, (vm_region_flavor_t)VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &name) != KERN_SUCCESS) return false;
+        if (mach_vm_region(mach_task_self(), &start, &size, (vm_region_flavor_t)VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &name) != KERN_SUCCESS) {
+            if (useCache) rn_range_cache_invalidate(addr, len);
+            return false;
+        }
         // The kernel answers with the region that holds the address, and with the next one when the address is in a hole between two regions: the address must lie inside
         // the region it answered with, or there is nothing there.
-        if (start > a) return false;
-        if (!(info.protection & VM_PROT_READ)) return false;
-        if (needWrite && !(info.protection & VM_PROT_WRITE)) return false;
+        if (start > a || !size || !(info.protection & VM_PROT_READ) || (needWrite && !(info.protection & VM_PROT_WRITE))) {
+            if (useCache) rn_range_cache_invalidate(addr, len);
+            return false;
+        }
+        if (useCache && size <= (mach_vm_size_t)(UINTPTR_MAX - (uintptr_t)start)) {
+            uint32_t prot = RN_VM_PROT_READ_BIT | ((info.protection & VM_PROT_WRITE) ? RN_VM_PROT_WRITE_BIT : 0u);
+            os_unfair_lock_lock(&g_vm_region_cache_lock);
+            rn_vm_region_cache_insert(&g_vm_region_cache, (uintptr_t)start, (uintptr_t)(start + size), prot, nowNs);
+            os_unfair_lock_unlock(&g_vm_region_cache_lock);
+        }
         mach_vm_size_t covered = size - (a - start);
         if (covered > left) covered = left;
         a += covered;
@@ -781,6 +828,7 @@ static void rn_nocopy_dealloc_release(const void *raw) {
             }
         }
     }
+    if (userPtr) rn_range_cache_invalidate(userPtr, len);
     if (userPtr && userDealloc) userDealloc(userPtr, len);
 }
 + (NSHashTable *)noCopyBuffers { static NSHashTable *t; static dispatch_once_t o; dispatch_once(&o, ^{ t = [NSHashTable weakObjectsHashTable]; }); return t; }
@@ -910,6 +958,7 @@ static void rn_nocopy_dealloc_release(const void *raw) {
             atomic_fetch_sub_explicit(&g_nocopy_active, 1, memory_order_release);
         }
     }
+    if (userPtr) rn_range_cache_invalidate(userPtr, len);
     userPtr = NULL;
     userDealloc = nil;
 }
@@ -1521,7 +1570,7 @@ static BOOL rn_slice_rows(RedNaviMTLTexture *t, NSUInteger slice, MTLOrigin *o) 
 #if __has_include(<Metal/MTL4CommandQueue.h>)
     if (publishedResourceID) rn_mtl4_remove_resource(dev, publishedResourceID);
 #endif
-    rn_site_leave(site_); if (srcDealloc) srcDealloc(srcBase, srcLen); if (counted_) { const unsigned bd = blockDim ? blockDim : 1; const unsigned long byteEst = ((unsigned long)(w + bd - 1) / bd) * ((unsigned long)(h + bd - 1) / bd) * self->d * texel; atomic_fetch_sub(&g_tex_live, 1); atomic_fetch_sub(&g_tex_bytes, byteEst); } if (img) rn_vk_image_destroy(rn_vk_shared(), img); if (surf) CFRelease(surf);
+    rn_site_leave(site_); if (srcBase) rn_range_cache_invalidate(srcBase, srcLen); if (srcDealloc) srcDealloc(srcBase, srcLen); if (counted_) { const unsigned bd = blockDim ? blockDim : 1; const unsigned long byteEst = ((unsigned long)(w + bd - 1) / bd) * ((unsigned long)(h + bd - 1) / bd) * self->d * texel; atomic_fetch_sub(&g_tex_live, 1); atomic_fetch_sub(&g_tex_bytes, byteEst); } if (img) rn_vk_image_destroy(rn_vk_shared(), img); if (surf) CFRelease(surf);
 }
 // IOSurface textures use a packed staging copy by default. The optional host
 // import below reads aligned, read-only surfaces directly through a GPU copy.
@@ -1924,8 +1973,8 @@ static BOOL rn_surface_uses_gpu_writeback(const RedNaviMTLTexture *t, const RNEn
     // host copy before every command buffer that uses the texture. When the GPU never writes the image the
     // host copy can stand in for it: rows that still match are neither copied nor uploaded again.
     const BOOL reuse = srcBuf
-        ? (usage_ & MTLTextureUsageShaderRead) && !(usage_ & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) &&
-            !rn_env_flags()->disableAssetReuse
+        ? srcSynced && (usage_ & MTLTextureUsageShaderRead) && !(usage_ & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) &&
+            rn_vk_image_host_copy_current(img) && !rn_env_flags()->disableAssetReuse
         : srcSynced && levels == 1 && !(usage_ & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) &&
             rn_vk_image_host_copy_current(img) && !rn_env_flags()->disableAssetReuse;
     // A big client-memory texture is usually a window backing store that does not change: every step-th row is
@@ -1946,7 +1995,7 @@ static BOOL rn_surface_uses_gpu_writeback(const RedNaviMTLTexture *t, const RNEn
                 size_t y = first + (p >= rem ? p - rem : RN_CLIENT_SAMPLE_STEP - (rem - p));
                 for (; y < end; y += RN_CLIENT_SAMPLE_STEP) {
                     if (atomic_load_explicit(&diff, memory_order_relaxed)) return;
-                    if (memcmp(dst + y * rowBytes, src + y * srcBpr, rowBytes) != 0) {
+                    if (rn_surface_bytes_differ(dst + y * rowBytes, src + y * srcBpr, rowBytes)) {
                         atomic_store_explicit(&diff, 1, memory_order_relaxed);
                         return;
                     }
@@ -2140,6 +2189,9 @@ static BOOL rn_whole_view(RedNaviMTLTexture *t, MTLTextureType type, NSRange lev
 - (MTLTextureSwizzleChannels)swizzle { return swz; }
 - (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
 - (MTLResourceID)gpuResourceID {
+    RedNaviMTLTexture *syncRoot = self;
+    while (syncRoot->parent) syncRoot = syncRoot->parent;
+    if (!syncRoot->isTexBuffer && (syncRoot->srcBuf || syncRoot->srcRaw) && !syncRoot->srcSynced) [syncRoot syncFromBuffer];
     rn_vk *vk = rn_vk_shared();
     if (vk && img && rn_vk_supports_descriptor_indexing(vk)) {
         const uint32_t swzPacked =
@@ -2208,6 +2260,13 @@ static BOOL rn_whole_view(RedNaviMTLTexture *t, MTLTextureType type, NSRange lev
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi {
     rn_wait_for_texture_idle(self);
     if (![self syncFromSurface]) return;
+    // A buffer-backed linear texture defers its initial copy from srcBuf until first use:
+    // if replaceRegion only overwrites part of it, pull the surrounding texels from srcBuf first.
+    if (!isTexBuffer && (srcBuf || srcRaw) && !srcSynced &&
+        (region.origin.x || region.origin.y || region.origin.z ||
+         region.size.width < w || region.size.height < h || region.size.depth < d)) {
+        [self syncFromBuffer];
+    }
     MTLSize extent;
     uint8_t *dst = [self subresource:level slice:slice extent:&extent];
     if (!dst || !rn_texture_region_fits(region.origin, region.size, extent)) return;
@@ -2222,6 +2281,24 @@ static BOOL rn_whole_view(RedNaviMTLTexture *t, MTLTextureType type, NSRange lev
         for (NSUInteger y = 0; y < bh; y++)
             memcpy(dst + (((region.origin.z + z) * eh + oy + y) * ew + ox) * texel,
                 (const uint8_t *)bytes + z * bpi + y * bpr, bw * texel);
+    if (!isTexBuffer && srcBuf && !parent && !level && !slice && blockDim == 1 && region.size.depth == 1) {
+        uint8_t *bufBase = (uint8_t *)[(id<MTLBuffer>)srcBuf contents];
+        if (bufBase) {
+            uint8_t *bufDst = bufBase + srcOff;
+            const size_t span = (bh ? (oy + bh - 1) * srcBpr : 0) + (ox + bw) * texel;
+            if (!srcBuf->userPtr || rn_range_live(bufDst, span, true)) {
+                for (NSUInteger y = 0; y < bh; y++)
+                    memcpy(bufDst + (oy + y) * srcBpr + ox * texel,
+                        (const uint8_t *)bytes + y * bpr, bw * texel);
+                if (srcBuf->cpuShadow && bh && bw) {
+                    const NSUInteger lo = srcOff + oy * srcBpr + ox * texel;
+                    const NSUInteger hi = srcOff + (oy + bh - 1) * srcBpr + (ox + bw) * texel;
+                    [(id<MTLBuffer>)srcBuf didModifyRange:NSMakeRange(lo, hi - lo)];
+                }
+            }
+        }
+        srcSynced = YES;
+    }
     // A GPU-only publication can leave the CPU plane stale outside this
     // rectangle. Only patch a root whose packed mirror came from that plane.
     const BOOL partial = surf && !parent && !level && !slice && blockDim == 1 && surfSeedValid &&
@@ -4091,6 +4168,7 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
     rn_vk_visibility_policy visibilityPolicy;
     BOOL supportsColorAttachmentMapping;
     uint32_t attachmentlessW, attachmentlessH, attachmentlessSamples;
+    uint32_t areaW, areaH;                           // renderTargetWidth/Height when smaller than attachments (0 = full attachment)
     RNDraw *draws;
     uint32_t drawCount, drawCap;
     RNByteSlab *byteSlabs;
@@ -8681,14 +8759,15 @@ static BOOL rn_import_segment_dma_frame(NSArray *records, NSUInteger first, NSMu
         }
         if ([rec isKindOfClass:[RNRenderPass class]]) {
             RNRenderPass *rp = rec;
+            const BOOL partialArea = (rp->areaW != 0 || rp->areaH != 0);
             for (unsigned i = 0; i < rp->nt; i++) {
-                const BOOL loaded = !rp->clear[i] && !rp->dontCare[i];
+                const BOOL loaded = partialArea || (!rp->clear[i] && !rp->dontCare[i]);
                 note(rp->tex[i], loaded, rp->store[i]);
                 note(rp->resolve[i], NO, YES);
                 disallowDirect(rp->tex[i]);
                 disallowDirect(rp->resolve[i]);
             }
-            note(rp->depthTexture, rp->depthLoad, !rp->depth.discard);
+            note(rp->depthTexture, rp->depthLoad || partialArea, !rp->depth.discard);
             disallowDirect(rp->depthTexture);
             for (uint32_t di = 0; di < rp->drawCount; di++) {
                 const RNDraw *draw = &rp->draws[di];
@@ -8786,6 +8865,15 @@ static BOOL rn_import_segment_dma_frame(NSArray *records, NSUInteger first, NSMu
                 note(t, read, written);
                 disallowDirect(t);
             });
+        }
+    }
+    if (splitter && splitter->usedResources.count) {
+        for (id res in splitter->usedResources) {
+            if (![res isKindOfClass:[RedNaviMTLTexture class]]) continue;
+            RedNaviMTLTexture *t = (RedNaviMTLTexture *)res;
+            const BOOL isWrite = splitter->usedWriteTextures && [splitter->usedWriteTextures containsObject:t];
+            note(t, YES, isWrite);
+            if (isWrite) disallowDirect(t);
         }
     }
     [outSurfaceReads removeAllObjects];
@@ -10049,6 +10137,17 @@ static NSString *rn_final_store_problem(RNRenderPass *pass) {
         rp->depthValue = rp->depth.depth;
         rp->stencilValue = rp->depth.stencil;
     }
+    if ((rp->nt || rp->depthTexture) && (d.renderTargetWidth > 0 || d.renderTargetHeight > 0)) {
+        RedNaviMTLTexture *anchor = nil;
+        for (unsigned i = 0; i < rp->nt && !anchor; i++) anchor = rp->tex[i];
+        if (!anchor) anchor = rp->depthTexture;
+        if (anchor) {
+            if (d.renderTargetWidth > 0 && d.renderTargetWidth < anchor->w)
+                rp->areaW = (uint32_t)d.renderTargetWidth;
+            if (d.renderTargetHeight > 0 && d.renderTargetHeight < anchor->h)
+                rp->areaH = (uint32_t)d.renderTargetHeight;
+        }
+    }
     NSUInteger npos = [d respondsToSelector:@selector(getSamplePositions:count:)] ? [d getSamplePositions:NULL count:0] : 0;
     rp->hasCustomPositions = (npos != 0);
     if (npos > 0 && npos <= 16) {
@@ -10498,7 +10597,15 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
             rp->vrsRateMap ? rp->vrsRateMap->coarseRate[0] : 1u,
             rp->vrsRateMap ? rp->vrsRateMap->coarseRate[1] : 1u,
         },
+        .render_area_w = rp->areaW,
+        .render_area_h = rp->areaH,
     };
+    if (rp->areaW || rp->areaH) {
+        for (unsigned i = 0; i < rp->nt; i++) {
+            tg[i].area_w = rp->areaW;
+            tg[i].area_h = rp->areaH;
+        }
+    }
     if (rp->samplePositionCount)
         memcpy(extra.sample_positions, rp->samplePositions, sizeof(extra.sample_positions));
     int rc = bad ? -1 : rn_vk_render_pass_ex(batch, tg, rp->nt, rp->depthTexture ? &rp->depth : NULL, &extra, dr, (unsigned)ndr);
@@ -12096,7 +12203,7 @@ static BOOL rn_client_texture_fits(RedNaviMTLTexture *texture, NSUInteger offset
         return nil;
     }
     t->srcBuf = self; t->srcOff = offset; t->srcBpr = bytesPerRow;
-    [t syncFromBuffer];
+    // Defer the initial buffer->staging copy until GPU use, getBytes:, or a partial replaceRegion:.
     return (id)t;
 }
 @end

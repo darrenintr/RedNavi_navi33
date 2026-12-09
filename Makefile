@@ -630,6 +630,10 @@ endif
 	./build/rn_shared_direct_test
 	cc -std=c11 -Wall -Wextra -Werror -IRedNaviMTL tests/host/rn_host_import_share_test.c -o build/rn_host_import_share_test
 	./build/rn_host_import_share_test
+	cc -std=c11 -Wall -Wextra -Werror -IRedNaviMTL tests/host/rn_vm_region_cache_test.c -o build/rn_vm_region_cache_test
+	./build/rn_vm_region_cache_test
+	cc -std=c11 -Wall -Wextra -Werror -IRedNaviMTL tests/host/rn_surface_rows_test.c -o build/rn_surface_rows_test
+	./build/rn_surface_rows_test
 	cc -std=c11 -Wall -Wextra -Werror -IRedNaviVideo tests/host/rn_video_shared_surface_test.c -o build/rn_video_shared_surface_test
 	./build/rn_video_shared_surface_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p1_test.cpp -o build/navi33_p1_test

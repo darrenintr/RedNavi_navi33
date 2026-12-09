@@ -187,8 +187,7 @@ static rn_surface_digest rn_surface_content_hash_avx2(const uint8_t *src, size_t
 // 128-bit content digest over only the active `row` payload bytes of each row,
 // skipping row padding `[row, pitch)`. Used to verify whether an IOSurface's
 // pixels changed when its seed remained equal during host-DMA warmup and audits.
-static inline rn_surface_digest rn_surface_content_hash(const uint8_t *src, size_t pitch,
-                                                        size_t row, size_t rows) {
+static inline int rn_surface_cpu_has_avx2(void) {
 #if RN_SURFACE_HASH_CAN_AVX2
     static int avx2State = -1;
     int useAvx2 = avx2State;
@@ -196,9 +195,90 @@ static inline rn_surface_digest rn_surface_content_hash(const uint8_t *src, size
         useAvx2 = __builtin_cpu_supports("avx2") ? 1 : 0;
         avx2State = useAvx2;
     }
-    if (useAvx2) return rn_surface_content_hash_avx2(src, pitch, row, rows);
+    return useAvx2;
+#else
+    return 0;
+#endif
+}
+
+static inline rn_surface_digest rn_surface_content_hash(const uint8_t *src, size_t pitch,
+                                                        size_t row, size_t rows) {
+#if RN_SURFACE_HASH_CAN_AVX2
+    if (rn_surface_cpu_has_avx2()) return rn_surface_content_hash_avx2(src, pitch, row, rows);
 #endif
     return rn_surface_content_hash_scalar(src, pitch, row, rows);
+}
+
+static inline int rn_surface_bytes_differ_sse2(const uint8_t *a, const uint8_t *b, size_t n) {
+#if defined(__SSE2__)
+    while (n >= 64) {
+        __m128i e0 = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(a + 0)),
+                                    _mm_loadu_si128((const __m128i *)(b + 0)));
+        __m128i e1 = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(a + 16)),
+                                    _mm_loadu_si128((const __m128i *)(b + 16)));
+        __m128i e2 = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(a + 32)),
+                                    _mm_loadu_si128((const __m128i *)(b + 32)));
+        __m128i e3 = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(a + 48)),
+                                    _mm_loadu_si128((const __m128i *)(b + 48)));
+        if (_mm_movemask_epi8(_mm_and_si128(_mm_and_si128(e0, e1), _mm_and_si128(e2, e3))) != 0xffff)
+            return 1;
+        a += 64;
+        b += 64;
+        n -= 64;
+    }
+    while (n >= 16) {
+        __m128i eq = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)a),
+                                    _mm_loadu_si128((const __m128i *)b));
+        if (_mm_movemask_epi8(eq) != 0xffff) return 1;
+        a += 16;
+        b += 16;
+        n -= 16;
+    }
+#endif
+    return n ? memcmp(a, b, n) != 0 : 0;
+}
+
+#if RN_SURFACE_HASH_CAN_AVX2
+__attribute__((noinline, target("avx2")))
+static int rn_surface_bytes_differ_avx2(const uint8_t *a, const uint8_t *b, size_t n) {
+    while (n >= 128) {
+        __m256i e0 = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(a + 0)),
+                                       _mm256_loadu_si256((const __m256i *)(b + 0)));
+        __m256i e1 = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(a + 32)),
+                                       _mm256_loadu_si256((const __m256i *)(b + 32)));
+        __m256i e2 = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(a + 64)),
+                                       _mm256_loadu_si256((const __m256i *)(b + 64)));
+        __m256i e3 = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(a + 96)),
+                                       _mm256_loadu_si256((const __m256i *)(b + 96)));
+        __m256i all = _mm256_and_si256(_mm256_and_si256(e0, e1), _mm256_and_si256(e2, e3));
+        if (_mm256_movemask_epi8(all) != -1) return 1;
+        a += 128;
+        b += 128;
+        n -= 128;
+    }
+    while (n >= 32) {
+        __m256i eq = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)a),
+                                       _mm256_loadu_si256((const __m256i *)b));
+        if (_mm256_movemask_epi8(eq) != -1) return 1;
+        a += 32;
+        b += 32;
+        n -= 32;
+    }
+    return rn_surface_bytes_differ_sse2(a, b, n);
+}
+#endif
+
+// Fast equality test (returns 1 if any byte differs, 0 if identical). Uses
+// AVX2 (128B/step) when available, SSE2 (64B/step) otherwise, and stops at
+// the first differing vector without scanning the remainder of the row.
+static inline int rn_surface_bytes_differ(const void *pa, const void *pb, size_t n) {
+    if (!n || pa == pb) return 0;
+    const uint8_t *a = (const uint8_t *)pa;
+    const uint8_t *b = (const uint8_t *)pb;
+#if RN_SURFACE_HASH_CAN_AVX2
+    if (n >= 32 && rn_surface_cpu_has_avx2()) return rn_surface_bytes_differ_avx2(a, b, n);
+#endif
+    return rn_surface_bytes_differ_sse2(a, b, n);
 }
 
 typedef struct {
@@ -214,9 +294,9 @@ static inline int rn_surface_writeback_compare(const uint8_t *dst, size_t dst_pi
                                                size_t row, size_t rows) {
     if (rows < 3) return 1;
     const size_t mid = rows / 2, last = rows - 1;
-    const int eq = (memcmp(dst, src, row) == 0) +
-        (memcmp(dst + mid * dst_pitch, src + mid * src_pitch, row) == 0) +
-        (memcmp(dst + last * dst_pitch, src + last * src_pitch, row) == 0);
+    const int eq = (!rn_surface_bytes_differ(dst, src, row)) +
+        (!rn_surface_bytes_differ(dst + mid * dst_pitch, src + mid * src_pitch, row)) +
+        (!rn_surface_bytes_differ(dst + last * dst_pitch, src + last * src_pitch, row));
     return eq >= 2;
 }
 
@@ -227,29 +307,49 @@ static inline int rn_rows_sample_equal(const uint8_t *dst, size_t dst_pitch, con
                                        size_t src_pitch, size_t row, size_t rows, unsigned step, unsigned phase) {
     if (!step) step = 1;
     for (size_t y = phase % step; y < rows; y += step)
-        if (memcmp(dst + y * dst_pitch, src + y * src_pitch, row) != 0) return 0;
+        if (rn_surface_bytes_differ(dst + y * dst_pitch, src + y * src_pitch, row)) return 0;
     return 1;
 }
 
-// A packed span is compared/copied as a unit. For padded images each row
-// is independent. The return value counts the bytes actually copied.
+// Packed images without damage-range tracking scan row by row with SIMD until
+// the first differing row and copy the remaining suffix in one contiguous
+// memcpy. Padded or damage-tracked images compare and copy each row
+// independently so [damage->first, damage->end) stays exact.
 static inline size_t rn_copy_texture_rows(uint8_t *dst, size_t dst_pitch, const uint8_t *src,
                                           size_t src_pitch, size_t row, size_t rows, int compare,
                                           rn_row_times *times, rn_row_damage *damage) {
     if (damage) *damage = (rn_row_damage){rows, 0};
+    if (!row || !rows) return 0;
     if (!damage && src_pitch == row && dst_pitch == row) {
-        row *= rows;
-        rows = 1;
+        if (!compare) {
+            const uint64_t start = times ? rn_profile_now() : 0;
+            const size_t total = row * rows;
+            memcpy(dst, src, total);
+            if (times) times->copy_ns += rn_profile_now() - start;
+            return total;
+        }
+        for (size_t y = 0; y < rows; y++) {
+            const uint64_t cstart = times ? rn_profile_now() : 0;
+            const int differs = rn_surface_bytes_differ(dst + y * row, src + y * row, row);
+            if (times) times->compare_ns += rn_profile_now() - cstart;
+            if (!differs) continue;
+            const size_t tail = (rows - y) * row;
+            const uint64_t mstart = times ? rn_profile_now() : 0;
+            memcpy(dst + y * row, src + y * row, tail);
+            if (times) times->copy_ns += rn_profile_now() - mstart;
+            return tail;
+        }
+        return 0;
     }
     size_t copied = 0;
     for (size_t y = 0; y < rows; y++) {
         if (compare) {
-            uint64_t start = times ? rn_profile_now() : 0;
-            int equal = memcmp(dst + y * dst_pitch, src + y * src_pitch, row) == 0;
+            const uint64_t start = times ? rn_profile_now() : 0;
+            const int differs = rn_surface_bytes_differ(dst + y * dst_pitch, src + y * src_pitch, row);
             if (times) times->compare_ns += rn_profile_now() - start;
-            if (equal) continue;
+            if (!differs) continue;
         }
-        uint64_t start = times ? rn_profile_now() : 0;
+        const uint64_t start = times ? rn_profile_now() : 0;
         memcpy(dst + y * dst_pitch, src + y * src_pitch, row);
         if (times) times->copy_ns += rn_profile_now() - start;
         copied += row;
