@@ -67,6 +67,22 @@ rn_shared_on_state rn_read_shared_on_state(const char *path, const char *name) {
     return any ? RN_SHARED_ON_UNLISTED : RN_SHARED_ON_EMPTY;
 }
 
+// A shared marker is an authorization control, not merely a pathname. Open it
+// without following links and validate the opened object so replacement between
+// pathname checks cannot turn an unprivileged file into an accepted marker.
+bool rn_authorized_marker_file(const char *path, uid_t expected_uid, struct stat *metadata) {
+    if (!path || !*path) return false;
+    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return false;
+    struct stat st;
+    const bool authorized = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+                            st.st_uid == expected_uid &&
+                            (st.st_mode & (S_IWGRP | S_IWOTH)) == 0;
+    if (authorized && metadata) *metadata = st;
+    close(fd);
+    return authorized;
+}
+
 int rn_parse_boot_arg_gate(const char *bootargs) {
     if (!bootargs) return -1;
     static const char kPrefix[] = "rednavi_mtl_gate=";

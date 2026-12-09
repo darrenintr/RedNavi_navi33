@@ -2,6 +2,7 @@
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 
 typedef enum {
@@ -20,6 +21,7 @@ typedef void (*rn_env_setter_fn)(const char *key, const char *value, void *ctx);
 #define RN_ARGV_SCAN_MAX 256
 
 rn_shared_on_state rn_read_shared_on_state(const char *path, const char *name);
+bool rn_authorized_marker_file(const char *path, uid_t expected_uid, struct stat *metadata);
 int rn_parse_boot_arg_gate(const char *bootargs);
 bool rn_process_denied(rn_shared_on_state sharedOn, rn_shared_on_state denyFile);
 bool rn_is_boot_critical_daemon(const char *process);

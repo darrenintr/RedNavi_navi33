@@ -7,10 +7,12 @@
 #include "rn_admission.h"
 
 #include <assert.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define GPU_ARG "--type=gpu-process"
@@ -204,6 +206,41 @@ static void write_file(const char *path, const char *text) {
     assert(fclose(f) == 0);
 }
 
+static void test_authorized_marker_file(void) {
+    char dir[96], marker[128], link[128];
+    snprintf(dir, sizeof(dir), "/tmp/rednavi_marker_test_%ld", (long)getpid());
+    snprintf(marker, sizeof(marker), "%s/marker", dir);
+    snprintf(link, sizeof(link), "%s/link", dir);
+    assert(mkdir(dir, 0700) == 0);
+
+    const uid_t owner = geteuid();
+    const uid_t other = owner == 0 ? 1 : 0;
+    struct stat metadata;
+    assert(!rn_authorized_marker_file(marker, owner, NULL));
+
+    const int fd = open(marker, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    assert(fd >= 0 && close(fd) == 0);
+    assert(rn_authorized_marker_file(marker, owner, &metadata));
+    assert(S_ISREG(metadata.st_mode) && metadata.st_uid == owner);
+    assert(!rn_authorized_marker_file(marker, other, NULL));
+
+    assert(chmod(marker, 0644) == 0);
+    assert(rn_authorized_marker_file(marker, owner, NULL));
+    assert(chmod(marker, 0660) == 0);
+    assert(!rn_authorized_marker_file(marker, owner, NULL));
+    assert(chmod(marker, 0602) == 0);
+    assert(!rn_authorized_marker_file(marker, owner, NULL));
+    assert(chmod(marker, 0600) == 0);
+
+    assert(symlink(marker, link) == 0);
+    assert(!rn_authorized_marker_file(link, owner, NULL));
+    assert(!rn_authorized_marker_file(dir, owner, NULL));
+
+    assert(unlink(link) == 0);
+    assert(unlink(marker) == 0);
+    assert(rmdir(dir) == 0);
+}
+
 // The same precedence with the two files of /Users/Shared as the parser reads them.
 static void test_gate_precedence_from_files(void) {
     const char *const gpu[] = {"Devin Helper", GPU_ARG, "--shared-files", NULL};
@@ -252,6 +289,7 @@ int main(void) {
     test_argv_bounds();
     test_gate_precedence();
     test_gate_precedence_from_files();
+    test_authorized_marker_file();
     printf("rn_admission_test: PASS\n");
     return 0;
 }

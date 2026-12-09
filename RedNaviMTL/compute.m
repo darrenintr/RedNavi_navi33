@@ -29,6 +29,7 @@
 #include <IOSurface/IOSurfaceRef.h>
 #include <IOKit/IOKitLib.h>
 #include <ImageIO/ImageIO.h>                    // RN_DUMP_PASSES
+#include <errno.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -51,7 +52,7 @@
 #include "../RedNavi/rn_uapi.h"
 
 extern void rn_log(const char *fmt, ...);
-extern int rn_diag;                      // diagnostics on (plugin.m): /Users/Shared/rednavi-log, or a test process
+extern int rn_diag;                      // diagnostics on (plugin.m): authorized /Users/Shared/rednavi-log, or a test process
 
 // Which processes get the plug-in's queues, textures and the rest. Until now only the ones started with RN_METAL_COMPUTE in their environment, so WindowServer kept its software
 // compositor. The environment variable still works (except when rednavi_mtl_gate=0 or rednavi-off forces off); the files /Users/Shared/rednavi-on and
@@ -439,16 +440,102 @@ static const RNEnvFlags *rn_env_flags(void) {
     return &flags;
 }
 
+static void rn_remove_legacy_capture_files(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        static const char *const stems[] = {"rednavi-trace", "rednavi-scan"};
+        char path[96];
+        for (size_t s = 0; s < sizeof(stems) / sizeof(stems[0]); s++) {
+            for (unsigned i = 0; i < 8; i++) {
+                snprintf(path, sizeof(path), "/private/var/tmp/%s-%u.png", stems[s], i);
+                unlink(path);
+            }
+        }
+        // Older pass dumps contain many variable names, so revoke traversal of
+        // the legacy tree when this process owns it instead of guessing entries.
+        const int fd = open("/private/var/tmp/rnpass", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY);
+        if (fd >= 0) {
+            struct stat st;
+            if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid())
+                fchmod(fd, 0700);
+            close(fd);
+        }
+    });
+}
+
+__attribute__((constructor)) static void rn_capture_cleanup_init(void) {
+    rn_remove_legacy_capture_files();
+}
+
+static BOOL rn_private_capture_directory(const char *path) {
+    if (mkdir(path, 0700) != 0 && errno != EEXIST) return NO;
+    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY);
+    if (fd < 0) return NO;
+    struct stat st;
+    BOOL valid = fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid();
+    if (valid) valid = fchmod(fd, 0700) == 0;
+    close(fd);
+    return valid;
+}
+
+static BOOL rn_private_capture_root(char *path, size_t capacity) {
+    const int n = snprintf(path, capacity, "/private/var/tmp/rednavi-capture-%u", (unsigned)geteuid());
+    return n > 0 && (size_t)n < capacity && rn_private_capture_directory(path);
+}
+
+// ImageIO's URL writer cannot provide O_EXCL or a caller-selected descriptor.
+// Encode first, then create a random private file and write the finalized PNG.
+static BOOL rn_write_private_capture_png(CGImageRef image, const char *stem, char *path, size_t capacity) {
+    if (!image || !stem || !path || !capacity) return NO;
+    CFMutableDataRef png = CFDataCreateMutable(NULL, 0);
+    if (!png) return NO;
+    CGImageDestinationRef destination = CGImageDestinationCreateWithData(png, CFSTR("public.png"), 1, NULL);
+    BOOL encoded = NO;
+    if (destination) {
+        CGImageDestinationAddImage(destination, image, NULL);
+        encoded = CGImageDestinationFinalize(destination);
+        CFRelease(destination);
+    }
+    if (!encoded) { CFRelease(png); return NO; }
+
+    char directory[96];
+    const int n = rn_private_capture_root(directory, sizeof(directory))
+        ? snprintf(path, capacity, "%s/%s-XXXXXX.png", directory, stem) : -1;
+    if (n <= 0 || (size_t)n >= capacity) { CFRelease(png); return NO; }
+    const int fd = mkstemps(path, 4);
+    if (fd < 0) { CFRelease(png); return NO; }
+
+    BOOL written = fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 && fchmod(fd, 0600) == 0;
+    const CFIndex length = CFDataGetLength(png);
+    const UInt8 *bytes = CFDataGetBytePtr(png);
+    if (length <= 0 || !bytes) written = NO;
+    CFIndex offset = 0;
+    while (written && offset < length) {
+        const CFIndex remaining = length - offset;
+        const size_t chunk = (size_t)(remaining > (1 << 20) ? (1 << 20) : remaining);
+        const ssize_t count = write(fd, bytes + offset, chunk);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) { written = NO; break; }
+        offset += count;
+    }
+    if (close(fd) != 0) written = NO;
+    CFRelease(png);
+    if (!written) unlink(path);
+    return written;
+}
+
 static BOOL rn_trace_file_present(void) {
     static atomic_ullong lastCheck;
     static atomic_bool present;
+    rn_remove_legacy_capture_files();
     const unsigned long long now = rn_profile_now();
     unsigned long long prev = atomic_load_explicit(&lastCheck, memory_order_relaxed);
     if (prev && now - prev < 1000000000ull)
         return atomic_load_explicit(&present, memory_order_relaxed);
     if (atomic_compare_exchange_strong(&lastCheck, &prev, now)) {
-        struct stat tst;
-        atomic_store_explicit(&present, stat("/Users/Shared/rednavi-trace", &tst) == 0, memory_order_relaxed);
+        atomic_store_explicit(&present,
+                              rn_authorized_marker_file("/Users/Shared/rednavi-trace", 0, NULL),
+                              memory_order_relaxed);
     }
     return atomic_load_explicit(&present, memory_order_relaxed);
 }
@@ -6512,8 +6599,8 @@ static void rn_commit_stats(uint64_t ticks) {
     os_unfair_lock_unlock(&lock);
 }
 
-// Pass-by-pass capture (touch /Users/Shared/rednavi-passdump-arm: each touch makes one capture per process): every render pass of the next frame
-// that has a target of 48 pixels or more on both sides is written as /private/var/tmp/rnpass/<n>_<w>x<h>.png (its first target as the card has it after the pass, read back through the host
+// Pass-by-pass capture (an administrator updates /Users/Shared/rednavi-passdump-arm to make one capture per process): every render pass of the next frame
+// that has a target of 48 pixels or more on both sides is written below the process owner's private capture directory (its first target as the card has it after the pass, read back through the host
 // copy), with a line in index.txt (shaders of the first and last draw, formats, load and store, count of NaN and Inf texels of a 16-bit float target; those texels are drawn magenta and cyan).
 // The next 80 passes, in the order they ran (a window that redraws, like Activity Monitor with its graphs, gives its own passes, then the final pass into the scanout).
 static int g_pd_left; static unsigned g_pd_seq;
@@ -6525,7 +6612,7 @@ static float rn_half(uint16_t h) {
     if (!e) f = ldexpf((float)m, -24); else if (e == 31) f = m ? NAN : INFINITY; else f = ldexpf((float)(m | 1024), (int)e - 25);
     return (h & 0x8000) ? -f : f;
 }
-static char g_pd_dir[64];
+static char g_pd_dir[128];
 // Called by rn_vk once the batch has run: the target of pass <seq> after draw <draw>, as <dir>/snap_<seq>_d<draw>.png.
 static void rn_snap_write(unsigned seq, unsigned draw, uint32_t w, uint32_t h, const uint8_t *bgra) {
     if (!g_pd_dir[0]) return;
@@ -6533,16 +6620,16 @@ static void rn_snap_write(unsigned seq, unsigned draw, uint32_t w, uint32_t h, c
     if (!px) return;
     for (size_t i = 0; i < (size_t)w * h; i++) { px[i * 4] = bgra[i * 4 + 2]; px[i * 4 + 1] = bgra[i * 4 + 1]; px[i * 4 + 2] = bgra[i * 4]; px[i * 4 + 3] = 255; }
     if (w == h && w <= 256) {   // a shadow pass: the target with its alpha, as the card has it after this draw
-        char rp_[128]; snprintf(rp_, sizeof(rp_), "%s/snap_%03u_d%03u_%ux%u.raw", g_pd_dir, seq, draw, w, h);
-        FILE *rf = fopen(rp_, "wb"); if (rf) { fwrite(bgra, 4, (size_t)w * h, rf); fclose(rf); chmod(rp_, 0644); }
+        char rp_[256]; snprintf(rp_, sizeof(rp_), "%s/snap_%03u_d%03u_%ux%u.raw", g_pd_dir, seq, draw, w, h);
+        FILE *rf = fopen(rp_, "wb"); if (rf) { fwrite(bgra, 4, (size_t)w * h, rf); fclose(rf); chmod(rp_, 0600); }
     }
-    char path[128]; snprintf(path, sizeof(path), "%s/snap_%03u_d%03u.png", g_pd_dir, seq, draw);
+    char path[256]; snprintf(path, sizeof(path), "%s/snap_%03u_d%03u.png", g_pd_dir, seq, draw);
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGDataProviderRef dp = CGDataProviderCreateWithData(NULL, px, (size_t)w * h * 4, NULL);
     CGImageRef im = CGImageCreate(w, h, 8, 32, (size_t)w * 4, cs, kCGImageAlphaNoneSkipLast | kCGBitmapByteOrderDefault, dp, NULL, false, kCGRenderingIntentDefault);
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, strlen(path), false);
     CGImageDestinationRef dst = im ? CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1, NULL) : NULL;
-    if (dst) { CGImageDestinationAddImage(dst, im, NULL); CGImageDestinationFinalize(dst); CFRelease(dst); chmod(path, 0644); }
+    if (dst) { CGImageDestinationAddImage(dst, im, NULL); CGImageDestinationFinalize(dst); CFRelease(dst); chmod(path, 0600); }
     CFRelease(url); if (im) CGImageRelease(im); CGDataProviderRelease(dp); CGColorSpaceRelease(cs);
     free(px);
 }
@@ -6567,46 +6654,47 @@ static void rn_tex_pair_png(unsigned seq, unsigned draw, uint32_t w, uint32_t h,
             }
         }
     }
-    char path[128]; snprintf(path, sizeof(path), "%s/tex_%03u_d%03u.png", g_pd_dir, seq, draw);
+    char path[256]; snprintf(path, sizeof(path), "%s/tex_%03u_d%03u.png", g_pd_dir, seq, draw);
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGDataProviderRef dp = CGDataProviderCreateWithData(NULL, px, W * H * 4, NULL);
     CGImageRef im = CGImageCreate(W, H, 8, 32, W * 4, cs, kCGImageAlphaNoneSkipLast | kCGBitmapByteOrderDefault, dp, NULL, false, kCGRenderingIntentDefault);
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, strlen(path), false);
     CGImageDestinationRef dst = im ? CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1, NULL) : NULL;
-    if (dst) { CGImageDestinationAddImage(dst, im, NULL); CGImageDestinationFinalize(dst); CFRelease(dst); chmod(path, 0644); }
+    if (dst) { CGImageDestinationAddImage(dst, im, NULL); CGImageDestinationFinalize(dst); CFRelease(dst); chmod(path, 0600); }
     CFRelease(url); if (im) CGImageRelease(im); CGDataProviderRelease(dp); CGColorSpaceRelease(cs);
     free(px);
 }
 static int g_pd_small = 400;        // passes of small targets that may still be dumped (they do not count against g_pd_left)
+static BOOL rn_passdump_prepare_directory(void) {
+    if (g_pd_dir[0]) return YES;
+    char root[96], pattern[128];
+    if (!rn_private_capture_root(root, sizeof(root))) return NO;
+    const int n = snprintf(pattern, sizeof(pattern), "%s/pass-%d-XXXXXX", root, (int)getpid());
+    if (n <= 0 || (size_t)n >= sizeof(pattern) || !mkdtemp(pattern)) return NO;
+    if (!rn_private_capture_directory(pattern)) { rmdir(pattern); return NO; }
+    strlcpy(g_pd_dir, pattern, sizeof(g_pd_dir));
+    g_pd_seq = 0;
+    rn_vk_snap_hook = rn_snap_write;
+    return YES;
+}
 static BOOL rn_passdump_on(void) {
-    // /Users/Shared/rednavi-passdump-live: while the file exists the budgets are refilled whenever they run out, so a long gesture (dragging a window, 60 frames a second) is captured whole.
-    // The captures are large (a few MB a frame): create the file, do the gesture for a few seconds, remove it.
+    // A root-owned /Users/Shared/rednavi-passdump-live regular file refills the budgets whenever they run out, so a long gesture is captured whole.
     if (!rn_diag) return NO;                // a stat every 20 ms of passes otherwise
     static struct timespec lastLive; struct timespec nowt; clock_gettime(CLOCK_MONOTONIC, &nowt);
     if (g_pd_left <= 0 && (nowt.tv_sec - lastLive.tv_sec) * 1000 + (nowt.tv_nsec - lastLive.tv_nsec) / 1000000 >= 20) {
         lastLive = nowt;
-        struct stat lst;
-        if (stat("/Users/Shared/rednavi-passdump-live", &lst) == 0) {
-            if (!g_pd_dir[0]) {
-                mkdir("/private/var/tmp/rnpass", 0755); chmod("/private/var/tmp/rnpass", 0755);
-                snprintf(g_pd_dir, sizeof(g_pd_dir), "/private/var/tmp/rnpass/%d", (int)getpid());
-                mkdir(g_pd_dir, 0755); chmod(g_pd_dir, 0755);
-                g_pd_seq = 0; rn_vk_snap_hook = rn_snap_write;
-            }
+        if (rn_authorized_marker_file("/Users/Shared/rednavi-passdump-live", 0, NULL) &&
+            rn_passdump_prepare_directory()) {
             g_pd_left = 240; g_pd_small = 400;
         }
     }
     if (g_pd_left > 0) return YES;
-    // A touch of the file arms one capture: the file's modification time is compared with the one this process last acted on (WindowServer runs as _windowserver and cannot remove
-    // a file of the user in /Users/Shared). Each process writes into its own directory, /private/var/tmp/rnpass/<pid>.
+    // The authorized marker's descriptor metadata arms one capture when its modification time changes.
     static time_t seen; struct stat st;
-    if (stat("/Users/Shared/rednavi-passdump-arm", &st) != 0 || st.st_mtime == seen) return NO;
+    if (!rn_authorized_marker_file("/Users/Shared/rednavi-passdump-arm", 0, &st) || st.st_mtime == seen) return NO;
+    if (!rn_passdump_prepare_directory()) return NO;
     seen = st.st_mtime;
-    mkdir("/private/var/tmp/rnpass", 0755); chmod("/private/var/tmp/rnpass", 0755);
-    snprintf(g_pd_dir, sizeof(g_pd_dir), "/private/var/tmp/rnpass/%d", (int)getpid());
-    mkdir(g_pd_dir, 0755); chmod(g_pd_dir, 0755);
     g_pd_left = 240; g_pd_small = 400; g_pd_seq = 0;
-    rn_vk_snap_hook = rn_snap_write;
     return YES;
 }
 static void rn_passdump(RNRenderPass *rp, rn_vk_image *img, NSUInteger nd) {
@@ -6634,24 +6722,24 @@ static void rn_passdump(RNRenderPass *rp, rn_vk_image *img, NSUInteger nd) {
     } else if (pf == MTLPixelFormatR8Unorm) {
         for (size_t i = 0; i < n; i++) { px[4*i] = px[4*i+1] = px[4*i+2] = src[i]; px[4*i+3] = 255; }
     } else ok = NO;
-    char path[96]; snprintf(path, sizeof(path), "%s/%03u_%lux%lu.png", g_pd_dir, g_pd_seq, (unsigned long)t->w, (unsigned long)t->h);
+    char path[256]; snprintf(path, sizeof(path), "%s/%03u_%lux%lu.png", g_pd_dir, g_pd_seq, (unsigned long)t->w, (unsigned long)t->h);
     if (ok) {
         CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
         CGDataProviderRef dp = CGDataProviderCreateWithData(NULL, px, n * 4, NULL);
         CGImageRef im = CGImageCreate(t->w, t->h, 8, 32, t->w * 4, cs, kCGImageAlphaNoneSkipLast | kCGBitmapByteOrderDefault, dp, NULL, false, kCGRenderingIntentDefault);
         CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, strlen(path), false);
         CGImageDestinationRef dst = im ? CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1, NULL) : NULL;
-        if (dst) { CGImageDestinationAddImage(dst, im, NULL); CGImageDestinationFinalize(dst); CFRelease(dst); chmod(path, 0644); }
+        if (dst) { CGImageDestinationAddImage(dst, im, NULL); CGImageDestinationFinalize(dst); CFRelease(dst); chmod(path, 0600); }
         CFRelease(url); if (im) CGImageRelease(im); CGDataProviderRelease(dp); CGColorSpaceRelease(cs);
     }
     if (t->w == t->h && t->w >= 93 && t->w <= 256 && (pf == MTLPixelFormatBGRA8Unorm || pf == MTLPixelFormatBGRA8Unorm_sRGB || pf == MTLPixelFormatRGBA8Unorm)) {   // the shadow shapes: the PNG drops the alpha, so the target as the card has it
-        char rpth[112]; snprintf(rpth, sizeof(rpth), "%s/%03u_%lux%lu_target.raw", g_pd_dir, g_pd_seq, (unsigned long)t->w, (unsigned long)t->h);
-        FILE *rf = fopen(rpth, "wb"); if (rf) { fwrite(src, 4, n, rf); fclose(rf); chmod(rpth, 0644); }
+        char rpth[256]; snprintf(rpth, sizeof(rpth), "%s/%03u_%lux%lu_target.raw", g_pd_dir, g_pd_seq, (unsigned long)t->w, (unsigned long)t->h);
+        FILE *rf = fopen(rpth, "wb"); if (rf) { fwrite(src, 4, n, rf); fclose(rf); chmod(rpth, 0600); }
     }
     if (ok && t->surf && (pf == MTLPixelFormatBGRA8Unorm || pf == MTLPixelFormatBGRA8Unorm_sRGB)) rn_cmpdump(t->surf, t->w, t->h, px, g_pd_seq);
     free(px);
     RNDraw *d0 = nd ? &rp->draws[0] : NULL, *d1 = nd ? &rp->draws[nd - 1] : NULL;
-    char ipath[96]; snprintf(ipath, sizeof(ipath), "%s/index.txt", g_pd_dir);
+    char ipath[256]; snprintf(ipath, sizeof(ipath), "%s/index.txt", g_pd_dir);
     FILE *f = fopen(ipath, "a");
     if (f) {
         fprintf(f, "%03u %lux%lu pf %lu %s: %lu draws, first %s + %s, last %s + %s, blend %d, targets %u, clear %d store %d, surf %u%s%s\n", g_pd_seq, (unsigned long)t->w, (unsigned long)t->h, (unsigned long)pf, ok ? "png" : "FORMAT NOT DUMPED", (unsigned long)nd,
@@ -6659,10 +6747,10 @@ static void rn_passdump(RNRenderPass *rp, rn_vk_image *img, NSUInteger nd) {
                 d1 && d1->pso && d1->pso->names[0] ? d1->pso->names[0].UTF8String : "-", d1 && d1->pso && d1->pso->names[1] ? d1->pso->names[1].UTF8String : "-",
                 d0 && d0->pso ? d0->pso->blend[0].enabled : 0, rp->nt, rp->clear[0], rp->store[0], t->surf ? (unsigned)IOSurfaceGetID(t->surf) : 0u, nan ? " NaN" : "", inf ? " Inf" : "");
         if (nan || inf) fprintf(f, "    %lu NaN texels, %lu Inf texels\n", nan, inf);
-        fclose(f); chmod(ipath, 0644);
+        fclose(f); chmod(ipath, 0600);
     }
     {   // every draw of the pass: shaders, the rectangle it covers (viewport and scissor), blend, and the textures it samples (size, format, IOSurface), as <n>_draws.txt
-        char dpath[112]; snprintf(dpath, sizeof(dpath), "%s/%03u_draws.txt", g_pd_dir, g_pd_seq);
+        char dpath[256]; snprintf(dpath, sizeof(dpath), "%s/%03u_draws.txt", g_pd_dir, g_pd_seq);
         FILE *df = fopen(dpath, "w");
         if (df) {
             for (NSUInteger k = 0; k < nd; k++) {
@@ -6682,7 +6770,7 @@ static void rn_passdump(RNRenderPass *rp, rn_vk_image *img, NSUInteger nd) {
                 if (d->pso && (shadowDraw || (d->pso->variant[1] && ([d->pso->variant[1] containsString:@"fc_image_function0=0a"] || [d->pso->variant[1] containsString:@"fc_image_function0=0b"] || [d->pso->variant[1] containsString:@"fc_image_function0=a"])))) {
                     // the analytic (border and disc) draws, whole, for an offline replay: <n>_d<k>.bin = u32 magic RND1, u32 vertices, u32 instances, u32 blend, i32 x0 y0 x1 y1, u32 target w h, u32 buffers,
                     // then per buffer u32 stage, u32 index, u32 length, the bytes (at most 32 KB), then per stage (vertex, fragment) u32 count and per binding u32 binding, kind, Metal index, then the vertex attributes and layouts; and the two SPIR-V modules of the pipeline as <n>_d<k>_v.spv and _f.spv
-                    char bpath[128]; snprintf(bpath, sizeof(bpath), "%s/%03u_d%lu.bin", g_pd_dir, g_pd_seq, (unsigned long)k);
+                    char bpath[256]; snprintf(bpath, sizeof(bpath), "%s/%03u_d%lu.bin", g_pd_dir, g_pd_seq, (unsigned long)k);
                     FILE *bf = fopen(bpath, "w");
                     if (bf) {
                         uint32_t nb = 0, hdr[12] = {0x31444e52u, (uint32_t)d->vertexCount, (uint32_t)d->instanceCount, (uint32_t)(d->pso->blend[0].enabled), (uint32_t)x0, (uint32_t)y0, (uint32_t)x1, (uint32_t)y1, (uint32_t)t->w, (uint32_t)t->h, 0, 0};
@@ -6719,11 +6807,11 @@ static void rn_passdump(RNRenderPass *rp, rn_vk_image *img, NSUInteger nd) {
                             ix[4] = (uint32_t)ilen; fwrite(ix, 4, 5, bf);
                             if (ilen) fwrite(ib + d->indexOffset, 1, ilen, bf);
                         }
-                        fclose(bf); chmod(bpath, 0644);
+                        fclose(bf); chmod(bpath, 0600);
                     }
                     for (int s2 = 0; s2 < 2; s2++) if (d->pso->spv[s2]) {
-                        char sp[128]; snprintf(sp, sizeof(sp), "%s/%03u_d%lu_%c.spv", g_pd_dir, g_pd_seq, (unsigned long)k, s2 ? 'f' : 'v');
-                        [d->pso->spv[s2] writeToFile:[NSString stringWithUTF8String:sp] atomically:NO]; chmod(sp, 0644);
+                        char sp[256]; snprintf(sp, sizeof(sp), "%s/%03u_d%lu_%c.spv", g_pd_dir, g_pd_seq, (unsigned long)k, s2 ? 'f' : 'v');
+                        [d->pso->spv[s2] writeToFile:[NSString stringWithUTF8String:sp] atomically:NO]; chmod(sp, 0600);
                     }
                     // the textures the draw binds, as raw bytes (at most 1 MB each): <n>_d<k>_t<stage><index>_<w>x<h>_pf<format>.raw is the host copy the card is given (w * h * texel bytes) and, for a texture over an
                     // IOSurface, ..._surf.raw is the surface's own bytes (rows are the surface's pitch apart: the pitch is in the name). Compare the two to see whether the upload changed anything.
@@ -6734,12 +6822,12 @@ static void rn_passdump(RNRenderPass *rp, rn_vk_image *img, NSUInteger nd) {
                         const size_t nbt = (size_t)tx->w * tx->h * tx->texel;
                         if (!nbt || nbt > (1u << 20)) continue;
                         const uint8_t *hp = rn_vk_image_staging(tx->img);
-                        char tp[192]; snprintf(tp, sizeof(tp), "%s/%03u_d%lu_t%c%d_%lux%lu_pf%lu.raw", g_pd_dir, g_pd_seq, (unsigned long)k, st ? 'f' : 'v', i, (unsigned long)tx->w, (unsigned long)tx->h, (unsigned long)tx->pf);
-                        if (hp) { FILE *tf = fopen(tp, "w"); if (tf) { fwrite(hp, 1, nbt, tf); fclose(tf); chmod(tp, 0644); } }
+                        char tp[256]; snprintf(tp, sizeof(tp), "%s/%03u_d%lu_t%c%d_%lux%lu_pf%lu.raw", g_pd_dir, g_pd_seq, (unsigned long)k, st ? 'f' : 'v', i, (unsigned long)tx->w, (unsigned long)tx->h, (unsigned long)tx->pf);
+                        if (hp) { FILE *tf = fopen(tp, "w"); if (tf) { fwrite(hp, 1, nbt, tf); fclose(tf); chmod(tp, 0600); } }
                         if (tx->surf && IOSurfaceGetPlaneCount(tx->surf) == 0 && IOSurfaceLock(tx->surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
                             const size_t pitch = IOSurfaceGetBytesPerRow(tx->surf), sh = IOSurfaceGetHeight(tx->surf);
                             snprintf(tp, sizeof(tp), "%s/%03u_d%lu_t%c%d_%lux%lu_pf%lu_pitch%lu_surf.raw", g_pd_dir, g_pd_seq, (unsigned long)k, st ? 'f' : 'v', i, (unsigned long)tx->w, (unsigned long)tx->h, (unsigned long)tx->pf, (unsigned long)pitch);
-                            if (pitch * sh <= (1u << 20)) { FILE *tf = fopen(tp, "w"); if (tf) { fwrite(IOSurfaceGetBaseAddress(tx->surf), 1, pitch * sh, tf); fclose(tf); chmod(tp, 0644); } }
+                            if (pitch * sh <= (1u << 20)) { FILE *tf = fopen(tp, "w"); if (tf) { fwrite(IOSurfaceGetBaseAddress(tx->surf), 1, pitch * sh, tf); fclose(tf); chmod(tp, 0600); } }
                             IOSurfaceUnlock(tx->surf, kIOSurfaceLockReadOnly, NULL);
                         }
                     }
@@ -6757,12 +6845,12 @@ static void rn_passdump(RNRenderPass *rp, rn_vk_image *img, NSUInteger nd) {
                     }
                 }
             }
-            fclose(df); chmod(dpath, 0644);
+            fclose(df); chmod(dpath, 0600);
         }
     }
     {   // textures the pass sampled, read back from the card and compared with the host copy they came from: <dir>/verify.txt (mismatches, and one summary line per pass)
         RedNaviMTLTexture *seen[96]; unsigned ns = 0, checked = 0, bad = 0, skipped = 0;
-        char vpath[112]; snprintf(vpath, sizeof(vpath), "%s/verify.txt", g_pd_dir);
+        char vpath[256]; snprintf(vpath, sizeof(vpath), "%s/verify.txt", g_pd_dir);
         FILE *vf = fopen(vpath, "a");
         for (NSUInteger k = 0; k < nd && vf; k++) {
             RNDraw *d = &rp->draws[k];
@@ -6815,7 +6903,7 @@ static void rn_passdump(RNRenderPass *rp, rn_vk_image *img, NSUInteger nd) {
                 free(hc); free(cc);
             }
         }
-        if (vf) { fprintf(vf, "pass %03u: %u textures, %u compared, %u differ, %u not compared\n", g_pd_seq, ns, checked, bad, skipped); fclose(vf); chmod(vpath, 0644); }
+        if (vf) { fprintf(vf, "pass %03u: %u textures, %u compared, %u differ, %u not compared\n", g_pd_seq, ns, checked, bad, skipped); fclose(vf); chmod(vpath, 0600); }
     }
     g_pd_seq++; g_pd_left--;
 }
@@ -6834,13 +6922,13 @@ static void rn_srcdump(IOSurfaceRef surf, const uint8_t *src, size_t pitch, size
     // Window-sized sources (over 0.6 M pixels: an app window) have a budget of their own, 24 per process, so the ring surfaces of full-screen size cannot use up the 60.
     const BOOL big = w * h > 600000;
     if ((big ? doneBig < 24 : done < 60) && w * h <= 9000000) {
-        char path[112]; snprintf(path, sizeof(path), "%s/src_%u_%02u_p%03u.png", g_pd_dir, (unsigned)IOSurfaceGetID(surf), big ? 100 + doneBig++ : done++, g_pd_seq);
+        char path[256]; snprintf(path, sizeof(path), "%s/src_%u_%02u_p%03u.png", g_pd_dir, (unsigned)IOSurfaceGetID(surf), big ? 100 + doneBig++ : done++, g_pd_seq);
         CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
         CGDataProviderRef dp = CGDataProviderCreateWithData(NULL, px, w * h * 4, NULL);
         CGImageRef im = CGImageCreate(w, h, 8, 32, w * 4, cs, kCGImageAlphaNoneSkipLast | kCGBitmapByteOrderDefault, dp, NULL, false, kCGRenderingIntentDefault);
         CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, strlen(path), false);
         CGImageDestinationRef dst = im ? CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1, NULL) : NULL;
-        if (dst) { CGImageDestinationAddImage(dst, im, NULL); CGImageDestinationFinalize(dst); CFRelease(dst); chmod(path, 0644); }
+        if (dst) { CGImageDestinationAddImage(dst, im, NULL); CGImageDestinationFinalize(dst); CFRelease(dst); chmod(path, 0600); }
         CFRelease(url); if (im) CGImageRelease(im); CGDataProviderRelease(dp); CGColorSpaceRelease(cs);
     }
     // keep the surface's bytes (RGBA, rows packed) for rn_cmpdump: the cache holds the last source of up to 8 surfaces
@@ -6892,27 +6980,28 @@ static void rn_cmpdump_body(IOSurfaceRef surf, size_t w, size_t h, const uint8_t
         if (rowDiff) { if (firstRow < 0) firstRow = (long)y; lastRow = (long)y; }
         if (rowDiff * 2 > w) { bandRows++; runLen++; if (runLen > maxRun) maxRun = runLen; } else runLen = 0;
     }
-    char path[128]; snprintf(path, sizeof(path), "%s/cmp_%u_p%03u.png", g_pd_dir, id, seq);
+    char path[256]; snprintf(path, sizeof(path), "%s/cmp_%u_p%03u.png", g_pd_dir, id, seq);
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGDataProviderRef dp = CGDataProviderCreateWithData(NULL, out, ow * h * 4, NULL);
     CGImageRef im = CGImageCreate(ow, h, 8, 32, ow * 4, cs, kCGImageAlphaNoneSkipLast | kCGBitmapByteOrderDefault, dp, NULL, false, kCGRenderingIntentDefault);
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, strlen(path), false);
     CGImageDestinationRef dst = im ? CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1, NULL) : NULL;
-    if (dst) { CGImageDestinationAddImage(dst, im, NULL); CGImageDestinationFinalize(dst); CFRelease(dst); chmod(path, 0644); }
+    if (dst) { CGImageDestinationAddImage(dst, im, NULL); CGImageDestinationFinalize(dst); CFRelease(dst); chmod(path, 0600); }
     CFRelease(url); if (im) CGImageRelease(im); CGDataProviderRelease(dp); CGColorSpaceRelease(cs);
     free(out);
-    char cpath[112]; snprintf(cpath, sizeof(cpath), "%s/cmp.txt", g_pd_dir);
+    char cpath[256]; snprintf(cpath, sizeof(cpath), "%s/cmp.txt", g_pd_dir);
     FILE *f = fopen(cpath, "a");
     if (f) {
         fprintf(f, "surf %u pass %03u %lux%lu (source pitch %lu bytes, packed %lu): %lu texels differ, rows %ld..%ld, %lu rows differ over more than half their width (longest run %lu)\n",
                 id, seq, (unsigned long)w, (unsigned long)h, (unsigned long)g_src_cache[slot].pitch, (unsigned long)(w * 4), diff, firstRow, lastRow, bandRows, maxRun);
-        fclose(f); chmod(cpath, 0644);
+        fclose(f); chmod(cpath, 0600);
     }
 }
 
-// Trace aid (only with /Users/Shared/rednavi-trace): the picture a big render pass left in its IOSurface, as /private/var/tmp/rednavi-trace-<n>.png, at most one every three seconds.
+// Trace aid (only with an authorized /Users/Shared/rednavi-trace marker): the picture a big render pass left in its IOSurface,
+// as a random 0600 PNG below the process owner's private 0700 capture directory, at most one every three seconds.
 static void rn_trace_dump(RedNaviMTLTexture *t, unsigned draws) {
-    static uint64_t last; static unsigned seq;
+    static uint64_t last;
     const uint64_t now = mach_absolute_time();
     static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
     if (last && (now - last) * tb.numer / tb.denom < 3000000000ull) return;
@@ -6924,12 +7013,10 @@ static void rn_trace_dump(RedNaviMTLTexture *t, unsigned draws) {
     CGContextRef cg = CGBitmapContextCreate(IOSurfaceGetBaseAddress(t->surf), t->w, t->h, 8, pitch, cs, kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little);
     CGImageRef img = cg ? CGBitmapContextCreateImage(cg) : NULL;
     if (img) {
-        char path[128]; snprintf(path, sizeof(path), "/private/var/tmp/rednavi-trace-%u.png", seq++ % 8);
-        CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, strlen(path), false);
-        CGImageDestinationRef dst = CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1, NULL);
-        if (dst) { CGImageDestinationAddImage(dst, img, NULL); CGImageDestinationFinalize(dst); CFRelease(dst); chmod(path, 0644); }
-        CFRelease(url); CGImageRelease(img);
-        rn_log("trace: wrote %s (%lux%lu, %u draws)", path, (unsigned long)t->w, (unsigned long)t->h, draws);
+        char path[160];
+        if (rn_write_private_capture_png(img, "trace", path, sizeof(path)))
+            rn_log("trace: wrote %s (%lux%lu, %u draws)", path, (unsigned long)t->w, (unsigned long)t->h, draws);
+        CGImageRelease(img);
     }
     if (cg) CGContextRelease(cg);
     CGColorSpaceRelease(cs);
@@ -8857,12 +8944,12 @@ static rn_vk_image *rn_scanout_image(rn_vk *vk, size_t w, size_t h) {
 }
 // The card's own copy of a CoreDisplay scanout surface (device memory), one per IOSurface and not per texture: CoreDisplay makes a new MTLTexture over the same ring surface
 // for each frame and draws only the changed part into it, so the contents have to outlive the texture object.
-// Glitch locator (with /Users/Shared/rednavi-scandump): the last passes into display surfaces, one record per draw (shaders, the rectangle it covers, what it samples), kept in a ring.
+// Glitch locator (with an authorized /Users/Shared/rednavi-scandump): the last passes into display surfaces, one record per draw (shaders, the rectangle it covers, what it samples), kept in a ring.
 // When the dump of a finished frame has a block of pure green (what a texture of zeros looks like through a YCbCr conversion, or what uninitialised memory often is), the draws of the
 // ring that cover that point are written to the log: either the draw that produced it is named, or nothing recent drew there (the pixels were never redrawn).
 typedef struct { uint64_t seq; char vs[48], fs[48]; int x0, y0, x1, y1; unsigned ntex; unsigned tw[3], th[3], tpf[3], tsurf[3]; unsigned instances, vertices; int blend; } RNDrawRec;
 static RNDrawRec g_drawring[512]; static unsigned g_drawhead; static uint64_t g_passseq;
-static BOOL rn_locator_on(void) { static int on = -1; if (on < 0) on = access("/Users/Shared/rednavi-scandump", F_OK) == 0; return on; }
+static BOOL rn_locator_on(void) { static int on = -1; if (on < 0) on = rn_authorized_marker_file("/Users/Shared/rednavi-scandump", 0, NULL); return on; }
 static void rn_locator_note(RNRenderPass *rp, RedNaviMTLTexture *rt) {
     if (!rn_locator_on() || !rt) return;
     const uint64_t seq = ++g_passseq;
@@ -8901,11 +8988,12 @@ static void rn_locator_find(const uint8_t *px, size_t w, size_t h) {
             if (!shown) rn_log("locator:   no draw of the last %u covers it (never redrawn)", MIN(g_drawhead, 512u));
         }
 }
-// Trace aid (only with /Users/Shared/rednavi-scandump): the finished frame as the card rendered it (the card copy of the surface, read back with a GPU transfer into host memory;
-// reading the display's own VRAM surface through the BAR takes seconds) as /private/var/tmp/rednavi-scan-<n>.png, one every two seconds, eight files in rotation.
+// Trace aid (only with an authorized /Users/Shared/rednavi-scandump marker): the finished frame as the card rendered it (the card copy of the surface, read back with a GPU transfer into host memory;
+// reading the display's own VRAM surface through the BAR takes seconds) as a random private PNG, at most one every two seconds.
 static void rn_scan_dump(rn_vk_image *src, size_t w, size_t h) {
-    static uint64_t last; static unsigned seq; static int on = -1;
-    if (on < 0) on = access("/Users/Shared/rednavi-scandump", F_OK) == 0;
+    static uint64_t last; static int on = -1;
+    rn_remove_legacy_capture_files();
+    if (on < 0) on = rn_authorized_marker_file("/Users/Shared/rednavi-scandump", 0, NULL);
     if (!on || !src) return;
     static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
     const uint64_t now = mach_absolute_time();
@@ -8920,11 +9008,9 @@ static void rn_scan_dump(rn_vk_image *src, size_t w, size_t h) {
     CGContextRef cg = CGBitmapContextCreate(copy, w, h, 8, pitch, cs, kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little);
     CGImageRef img = cg ? CGBitmapContextCreateImage(cg) : NULL;
     if (img) {
-        char path[128]; snprintf(path, sizeof(path), "/private/var/tmp/rednavi-scan-%u.png", seq++ % 8);
-        CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, strlen(path), false);
-        CGImageDestinationRef dst = CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1, NULL);
-        if (dst) { CGImageDestinationAddImage(dst, img, NULL); CGImageDestinationFinalize(dst); CFRelease(dst); chmod(path, 0644); }
-        CFRelease(url); CGImageRelease(img);
+        char path[160];
+        rn_write_private_capture_png(img, "scan", path, sizeof(path));
+        CGImageRelease(img);
     }
     if (cg) CGContextRelease(cg);
     CGColorSpaceRelease(cs);
@@ -9751,9 +9837,9 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
             if (props) CFRelease(props);
         }
     }
-    // /Users/Shared/rednavi-logdraws (looked at on every pass, so it can be made and removed while the client runs): the draws of the passes into display surfaces, with their buffers
+    // An authorized /Users/Shared/rednavi-logdraws marker enables draw and buffer logging for passes into display surfaces.
     BOOL logPass = NO;
-    if (direct) { static _Atomic unsigned budget; struct stat lst; if (rn_diag && stat("/Users/Shared/rednavi-logdraws", &lst) == 0) { if (atomic_fetch_add(&budget, 1) < 400) { logPass = YES; rn_log("logdraws: pass into IOSurface %u, %lu draws, clear %d", rp->tex[0]->surf ? (unsigned)IOSurfaceGetID(rp->tex[0]->surf) : (rp->tex[0]->parent && rp->tex[0]->parent->surf ? (unsigned)IOSurfaceGetID(rp->tex[0]->parent->surf) : 0u), (unsigned long)nd, rp->clear[0]); } } else atomic_store(&budget, 0); }
+    if (direct) { static _Atomic unsigned budget; if (rn_diag && rn_authorized_marker_file("/Users/Shared/rednavi-logdraws", 0, NULL)) { if (atomic_fetch_add(&budget, 1) < 400) { logPass = YES; rn_log("logdraws: pass into IOSurface %u, %lu draws, clear %d", rp->tex[0]->surf ? (unsigned)IOSurfaceGetID(rp->tex[0]->surf) : (rp->tex[0]->parent && rp->tex[0]->parent->surf ? (unsigned)IOSurfaceGetID(rp->tex[0]->parent->surf) : 0u), (unsigned long)nd, rp->clear[0]); } } else atomic_store(&budget, 0); }
     NSString *bad = (dr && argArena && vbs) ? nil : @"out of memory";
     const NSUInteger timestampCount = rp->timestamps.count;
     rn_vk_render_timestamp *timestamps = timestampCount && timestampCount <= UINT32_MAX
@@ -10531,7 +10617,7 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
     const uint64_t imported = profile ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
     // Trace dumps can allocate staging and read the target on the CPU.
     const BOOL allowTrace = !(frame && ((frame->hasRenderPass && frame->gpuDependencySafe) || !frame->hasRenderPass));
-    {   // /Users/Shared/rednavi-trace: what each command buffer draws (a client such as WindowServer has no environment to set)
+    {   // Authorized /Users/Shared/rednavi-trace: what each command buffer draws (a client such as WindowServer has no environment to set)
         if (allowTrace && rn_trace_file_present())
             for (id rec in records) {
                 if ([rec isKindOfClass:[RNRenderPass class]]) {
