@@ -20,6 +20,12 @@ meson setup out --buildtype=release -Dvulkan-drivers=amd -Dgallium-drivers= \
 ninja -C out src/amd/vulkan/libvulkan_radeon.dylib
 ```
 
+To enable direct macOS Vulkan WSI (`VK_EXT_metal_surface` / `VK_MVK_macos_surface`)
+with zero-copy IOSurface userptr blit and async present pipelining, also apply
+`0002-radv-darwin-metal-wsi.patch`, copy `mesa-bridge/src/wsi_common_darwin_metal.{h,m}`
+into `src/vulkan/wsi/`, and configure Meson with `-Dplatforms=macos` instead of
+`-Dplatforms=`.
+
 Build tools include Python 3.10+ with Mako, packaging and PyYAML, Meson,
 Ninja, pkg-config and `glslangValidator`. Static zstd avoids a runtime
 dependency on a package-manager directory. If pkgconf and zstd share a

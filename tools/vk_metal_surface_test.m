@@ -230,22 +230,40 @@ static int run_swapchain_pass(
         CHECK(queuePresent(queue, &pi));
 
         if (f == nframes - 1 && rootLayer && rootLayer.sublayers.count > 0) {
-            id contents = rootLayer.sublayers.lastObject.contents;
+            // Wait for GPU work and async WSI present worker to commit the final IOSurface.
+            CHECK(queueWaitIdle(queue));
+            id contents = nil;
+            int diff = 9999;
+            uint8_t px[4] = {0, 0, 0, 0};
+            size_t surfW = 0, surfH = 0, surfBpr = 0;
+            for (int spin = 0; spin < 200; spin++) {
+                contents = rootLayer.sublayers.lastObject.contents;
+                if (contents && CFGetTypeID((__bridge CFTypeRef)contents) == IOSurfaceGetTypeID()) {
+                    IOSurfaceRef surf = (__bridge IOSurfaceRef)contents;
+                    IOSurfaceLock(surf, kIOSurfaceLockReadOnly | kIOSurfaceLockAvoidSync, NULL);
+                    const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddress(surf);
+                    surfW = IOSurfaceGetWidth(surf);
+                    surfH = IOSurfaceGetHeight(surf);
+                    surfBpr = IOSurfaceGetBytesPerRow(surf);
+                    if (base && surfW >= wantW && surfH >= wantH) {
+                        const uint8_t *mid = base + (wantH / 2) * surfBpr + (wantW / 2) * 4;
+                        memcpy(px, mid, 4);
+                        diff = abs((int)px[0] - (int)expectB) + abs((int)px[1] - (int)expectG) + abs((int)px[2] - (int)expectR);
+                    }
+                    IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly | kIOSurfaceLockAvoidSync, NULL);
+                    if (diff <= 3 && px[3] >= 250)
+                        break;
+                }
+                usleep(500);
+            }
             if (!contents || CFGetTypeID((__bridge CFTypeRef)contents) != IOSurfaceGetTypeID()) {
                 fprintf(stderr, "[%s] FAIL: presented sublayer has no IOSurface contents\n", label);
                 badPixels++;
             } else {
-                IOSurfaceRef surf = (__bridge IOSurfaceRef)contents;
-                IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL);
-                const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddress(surf);
-                const size_t bpr = IOSurfaceGetBytesPerRow(surf);
-                const uint8_t *mid = base + (wantH / 2) * bpr + (wantW / 2) * 4;
-                int diff = abs((int)mid[0] - (int)expectB) + abs((int)mid[1] - (int)expectG) + abs((int)mid[2] - (int)expectR);
                 printf("[%s] presented IOSurface %zux%zu bpr=%zu center BGRA=(%u,%u,%u,%u) want=(%u,%u,%u,255)\n",
-                       label, IOSurfaceGetWidth(surf), IOSurfaceGetHeight(surf), bpr,
-                       mid[0], mid[1], mid[2], mid[3], expectB, expectG, expectR);
-                if (diff > 3 || mid[3] < 250) badPixels++;
-                IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+                       label, surfW, surfH, surfBpr,
+                       px[0], px[1], px[2], px[3], expectB, expectG, expectR);
+                if (diff > 3 || px[3] < 250) badPixels++;
             }
         }
     }

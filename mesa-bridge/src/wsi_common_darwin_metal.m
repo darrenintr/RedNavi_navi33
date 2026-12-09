@@ -51,6 +51,8 @@ struct rn_wsi_metal_surface {
     uint32_t last_drawable_h;
     uint32_t last_extent_w;
     uint32_t last_extent_h;
+    CGRect last_present_frame;
+    CGFloat last_present_scale;
 };
 
 struct rn_wsi_metal_image {
@@ -292,6 +294,8 @@ static int create_surface_for_layer(CALayer *root, CAMetalLayer *metal,
     [root addSublayer:sub];
     [CATransaction commit];
     s->present_layer = RN_WSI_RETAIN(sub);
+    s->last_present_frame = sub.frame;
+    s->last_present_scale = sub.contentsScale;
 
     uint32_t w = 0u, h = 0u;
     query_surface_extent(s, &w, &h);
@@ -681,7 +685,7 @@ static int swapchain_check_extent(struct rn_wsi_metal_swapchain *sc)
 static uint32_t find_available_image(const struct rn_wsi_metal_swapchain *sc)
 {
     const bool avoid_displayed =
-        (sc->image_count >= 3u && sc->present_mode != RN_WSI_PRESENT_MODE_IMMEDIATE && sc->displayed_index >= 0);
+        (sc->image_count >= 3u && sc->displayed_index >= 0);
     if (avoid_displayed) {
         for (uint32_t n = 0; n < sc->image_count; n++) {
             uint32_t idx = (sc->next_acquire + n) % sc->image_count;
@@ -848,17 +852,28 @@ int rn_wsi_metal_swapchain_present(struct rn_wsi_metal_swapchain *swapchain,
         // composites the IOSurface directly without mutating CAMetalLayer.contents or
         // invoking Metal device recursion.
         CALayer *target = swapchain->surface->present_layer;
+        const CGRect root_bounds = root.bounds;
+        const CGFloat root_scale = root.contentsScale > 0.0 ? root.contentsScale : 1.0;
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         if (target) {
-            target.frame = root.bounds;
-            target.contentsScale = root.contentsScale > 0.0 ? root.contentsScale : 1.0;
+            if (!CGRectEqualToRect(swapchain->surface->last_present_frame, root_bounds)) {
+                target.frame = root_bounds;
+                swapchain->surface->last_present_frame = root_bounds;
+            }
+            if (swapchain->surface->last_present_scale != root_scale) {
+                target.contentsScale = root_scale;
+                swapchain->surface->last_present_scale = root_scale;
+            }
             target.contents = RN_WSI_BRIDGE_ID(img->surface);
         }
         [CATransaction commit];
         [CATransaction flush];
 
-        if (IOSurfaceLock(img->surface, 0, NULL) == kIOReturnSuccess) {
+        // Relock with kIOSurfaceLockAvoidSync so we preserve the zero-copy CPU/GPU
+        // backing address without stalling on WindowServer compositing the frame we
+        // just handed off.
+        if (IOSurfaceLock(img->surface, kIOSurfaceLockAvoidSync, NULL) == kIOReturnSuccess) {
             img->locked = true;
             img->cpu_base = IOSurfaceGetBaseAddress(img->surface);
         }
@@ -911,6 +926,20 @@ int rn_wsi_metal_swapchain_present_copy(struct rn_wsi_metal_swapchain *swapchain
         pthread_mutex_unlock(&swapchain->lock);
     }
     return rn_wsi_metal_swapchain_present(swapchain, image_index);
+}
+
+int rn_wsi_metal_swapchain_check_extent(struct rn_wsi_metal_swapchain *swapchain)
+{
+    if (!swapchain)
+        return RN_WSI_ERROR_INVALID_ARG;
+    pthread_mutex_lock(&swapchain->lock);
+    if (!swapchain->surface || !swapchain->surface->root_layer) {
+        pthread_mutex_unlock(&swapchain->lock);
+        return RN_WSI_ERROR_SURFACE_LOST;
+    }
+    const int ext_status = swapchain_check_extent(swapchain);
+    pthread_mutex_unlock(&swapchain->lock);
+    return ext_status;
 }
 
 uint64_t rn_wsi_metal_swapchain_present_count(const struct rn_wsi_metal_swapchain *swapchain)

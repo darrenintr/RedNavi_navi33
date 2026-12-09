@@ -104,13 +104,10 @@ struct rn_wsi_metal_image_info {
 };
 
 const void *rn_wsi_metal_layer_from_view(const void *ns_view);
-const void *rn_wsi_metal_layer_from_view(const void *ns_view);
 int rn_wsi_metal_surface_create(const void *ca_metal_layer,
                                 struct rn_wsi_metal_surface **out_surface);
-const void *rn_wsi_metal_layer_from_view(const void *ns_view);
 int rn_wsi_metal_surface_create_from_view(const void *ns_view,
                                           struct rn_wsi_metal_surface **out_surface);
-const void *rn_wsi_metal_layer_from_view(const void *ns_view);
 void rn_wsi_metal_surface_destroy(struct rn_wsi_metal_surface *surface);
 
 int rn_wsi_metal_surface_get_caps(struct rn_wsi_metal_surface *surface,
@@ -144,14 +141,7 @@ int rn_wsi_metal_swapchain_present_copy(struct rn_wsi_metal_swapchain *swapchain
                                         uint32_t image_index,
                                         const void *src_pixels,
                                         uint32_t src_row_pitch);
-int rn_wsi_metal_swapchain_present_copy(struct rn_wsi_metal_swapchain *swapchain,
-                                        uint32_t image_index,
-                                        const void *src_pixels,
-                                        uint32_t src_bytes_per_row);
-int rn_wsi_metal_swapchain_present_copy(struct rn_wsi_metal_swapchain *swapchain,
-                                        uint32_t image_index,
-                                        const void *src_pixels,
-                                        uint32_t src_row_pitch);
+int rn_wsi_metal_swapchain_check_extent(struct rn_wsi_metal_swapchain *swapchain);
 
 uint64_t rn_wsi_metal_swapchain_present_count(const struct rn_wsi_metal_swapchain *swapchain);
 
