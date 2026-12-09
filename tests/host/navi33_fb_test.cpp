@@ -21,6 +21,18 @@ static void check(bool ok, const char *what) {
 int main() {
     using rn_navi33::fb::Mode;
 
+    uint32_t pitchBytes = 0, surfaceBytes = 0;
+    check(rn_navi33::fb::linearScanoutLayout(1920, 1080, &pitchBytes, &surfaceBytes) &&
+          pitchBytes == 7680 && surfaceBytes == 8294400,
+          "a normal linear scanout keeps its pitch and page-rounded span");
+    check(!rn_navi33::fb::linearScanoutLayout(0, 1080, &pitchBytes, &surfaceBytes),
+          "a zero scanout pitch is refused");
+    check(!rn_navi33::fb::linearScanoutLayout(UINT32_MAX, 1, &pitchBytes, &surfaceBytes),
+          "a scanout row that overflows is refused");
+    check(!rn_navi33::fb::linearScanoutLayout(UINT32_MAX / 4u, UINT32_MAX,
+                                               &pitchBytes, &surfaceBytes),
+          "a scanout surface beyond the published 32-bit span is refused");
+
     check(sizeof(Mode) == 16, "a mode is sixteen bytes");
     check(offsetof(Mode, w) == 0, "the width comes first");
     check(offsetof(Mode, h) == 4, "the height comes second");

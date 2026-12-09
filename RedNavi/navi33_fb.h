@@ -13,6 +13,23 @@
 namespace rn_navi33 {
 namespace fb {
 
+// The byte span of a linear 32-bit scanout, rounded to the page-sized span
+// the probe publishes. Device-provided pitch and height must not wrap either
+// the row size, the multiplication, or the 32-bit LiveSurface representation.
+inline bool linearScanoutLayout(uint32_t pitchPixels, uint32_t height,
+                                uint32_t *pitchBytes, uint32_t *surfaceBytes) {
+    if (!pitchPixels || !height || !pitchBytes || !surfaceBytes ||
+        pitchPixels > UINT32_MAX / 4u)
+        return false;
+    const uint64_t row = static_cast<uint64_t>(pitchPixels) * 4u;
+    if (height > (UINT64_MAX - 4095u) / row) return false;
+    const uint64_t rounded = (row * height + 4095u) & ~4095ull;
+    if (!rounded || rounded > UINT32_MAX) return false;
+    *pitchBytes = static_cast<uint32_t>(row);
+    *surfaceBytes = static_cast<uint32_t>(rounded);
+    return true;
+}
+
 // One mode of the mode list, as the framebuffer kext reads it: the size of the picture, its refresh rate in
 // hertz, and the index of the mode in the list of the probe (that index is what a mode change asks for).
 struct Mode {

@@ -751,6 +751,8 @@ class RedNaviProbe : public IOService {
         bool timingAgrees {false};
     };
     LiveTiming liveTiming;
+    bool navi33ScanoutRange(uint64_t off, uint64_t bytes) const;
+    IODeviceMemory *copyScanoutMemory(bool wholeAperture = false);
     void publishScanoutGeometry();
     void publishNavi33Framebuffer();   // the properties the framebuffer kext matches on (checkpoint 0.0.117)
     rn_mode navi33RnMode(const LiveTiming *timing = nullptr) const;   // the timing of the head as struct rn_mode of edid.h
@@ -1093,6 +1095,7 @@ class RedNaviProbe : public IOService {
     uint64_t navi33LedgerOffset {0};               // the tables of the driver, in VRAM
     uint64_t navi33LedgerBytes {0};
     IODeviceMemory *navi33Aperture {nullptr};      // BAR0: the window the CPU reaches
+    rn_navi33::address::Geometry navi33Geometry {}; // independently checked MMHUB/GFX VRAM geometry
     uint32_t navi33MmhubFaultClears {0};             // how often the fault status of the second memory hub was cleared (checkpoint 0.0.96)
     // Why a buffer of VRAM could not be made (checkpoint 0.0.99). The code
     // says which step refused, the size says how big the request was, and
@@ -2321,6 +2324,41 @@ struct RNLockGuard {
     ~RNLockGuard() { if (l) IOLockUnlock(l); }
 };
 
+// A live Navi33 surface is usable by the CPU only when the same complete
+// span belongs to the independently verified MMHUB VRAM window and BAR0.
+bool RedNaviProbe::navi33ScanoutRange(uint64_t off, uint64_t bytes) const {
+    return navi33Aperture && navi33Geometry.verified &&
+        navi33Geometry.mcStart.value == kRNVramMcBase &&
+        rn_navi33::address::validSpan(off, bytes, navi33Geometry.usableVramBytes) &&
+        rn_navi33::address::validSpan(off, bytes, navi33Geometry.cpuVisibleBytes) &&
+        rn_navi33::address::validSpan(off, bytes,
+                                     static_cast<uint64_t>(navi33Aperture->getLength()));
+}
+
+// Hand consumers a child of the PCI BAR resource, never a descriptor made
+// from a numeric host physical address. The returned descriptor is retained.
+IODeviceMemory *RedNaviProbe::copyScanoutMemory(bool wholeAperture) {
+    IODeviceMemory *aperture = navi33Card ? navi33Aperture : bar0Mem;
+    uint64_t off = 0, bytes = 0;
+    if (!aperture) return nullptr;
+    if (navi33Card) {
+        if (!liveSurface.valid ||
+            !navi33ScanoutRange(liveSurface.off, liveSurface.bytes))
+            return nullptr;
+        off = wholeAperture ? 0 : liveSurface.off;
+        bytes = wholeAperture ? navi33Geometry.cpuVisibleBytes : liveSurface.bytes;
+    } else {
+        if (!fbReady) return nullptr;
+        off = wholeAperture ? 0 : kRNScanoutVramOff;
+        bytes = wholeAperture ? static_cast<uint64_t>(aperture->getLength()) :
+            static_cast<uint64_t>(selPitch) * 4u * selMode.vactive;
+    }
+    if (!rn_navi33::address::validSpan(off, bytes,
+                                       static_cast<uint64_t>(aperture->getLength())))
+        return nullptr;
+    return IODeviceMemory::withSubRange(aperture, off, bytes);
+}
+
 // The Device and Reader of the display engine for the DCN snapshots (checkpoint 0.0.118): the DMU base of the
 // discovery table fills the device, the register window of the probe fills the reader. False when the table has
 // no DMU base 2.
@@ -2438,16 +2476,22 @@ void RedNaviProbe::navi33DcnState() {
     // The surface the pipe scans out (checkpoint 0.0.105). The address is the one the hardware reads and the picture the system draws is in
     // it, so a program that writes into it puts its picture on the screen. Only a plain XRGB8888 surface, without swizzle, without DCC
     // and without rotation, is one a program can write into the way it reads it back.
-    if (s.surfaceMcAddress >= kRNVramMcBase && s.pixelFormat == 8u && !s.swizzle && !s.rotated && !s.dccEnabled && !s.tmzEnabled &&
-        s.viewportWidth && s.viewportHeight && s.pitchPixels >= s.viewportWidth) {
-        const uint64_t off = s.surfaceMcAddress - kRNVramMcBase;
-        const uint64_t bytes = (static_cast<uint64_t>(s.pitchPixels) * 4 * s.viewportHeight + 4095) & ~4095ull;
-        liveSurface.valid = true;
-        liveSurface.off = off;
-        liveSurface.width = s.viewportWidth;
-        liveSurface.height = s.viewportHeight;
-        liveSurface.pitchBytes = s.pitchPixels * 4;
-        liveSurface.bytes = static_cast<uint32_t>(bytes);
+    liveSurface = {};
+    uint32_t pitchBytes = 0, surfaceBytes = 0;
+    if (s.pixelFormat == 8u && !s.swizzle && !s.rotated && !s.dccEnabled && !s.tmzEnabled &&
+        s.viewportWidth && s.viewportHeight && s.pitchPixels >= s.viewportWidth &&
+        rn_navi33::fb::linearScanoutLayout(s.pitchPixels, s.viewportHeight,
+                                           &pitchBytes, &surfaceBytes)) {
+        const auto off = rn_navi33::address::fromMc(
+            navi33Geometry, rn_navi33::address::GpuMc(s.surfaceMcAddress), surfaceBytes);
+        if (off.ok() && navi33ScanoutRange(off.address.value, surfaceBytes)) {
+            liveSurface.valid = true;
+            liveSurface.off = off.address.value;
+            liveSurface.width = s.viewportWidth;
+            liveSurface.height = s.viewportHeight;
+            liveSurface.pitchBytes = pitchBytes;
+            liveSurface.bytes = surfaceBytes;
+        }
     }
     // The scan source of this card (checkpoint 0.0.107). The hardware says which surface it has in use, and that is
     // the address the display follows. When it is the surface the system draws into, the display can be given away.
@@ -4346,6 +4390,7 @@ void RedNaviProbe::publishFramebuffer() {
     }
     IODeviceMemory *bar0 = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNVramBar * 4);
     if (!bar0) { IOLog("RedNavi: framebuffer: no BAR0\n"); return; }
+    bar0Mem = bar0;
     uint64_t phys = static_cast<uint64_t>(bar0->getPhysicalAddress());
     uint64_t len = static_cast<uint64_t>(bar0->getLength());
     IOLog("RedNavi: framebuffer: BAR0 phys 0x%llx, %llu MB\n", phys, len >> 20);
@@ -4370,7 +4415,6 @@ void RedNaviProbe::publishFramebuffer() {
     setProperty("fb-pitch", selPitch * 4, 32);
     setProperty("fb-refresh", selMode.refresh_hz, 32);
     { OSData *t = OSData::withBytes(&selMode, sizeof(selMode)); if (t) { setProperty("fb-timing", t); t->release(); } }   // struct rn_mode of the mode in use: the graphics control answers (command 0x921) read it
-    setProperty("fb-scanout-phys", phys + kRNScanoutVramOff, 64);
     if (kRNCursorVramOff + kRNCursorVramSize <= len) {                          // the hardware cursor image, mapped write-combine
         cursorMd = IODeviceMemory::withSubRange(bar0, kRNCursorVramOff, kRNCursorVramSize);
         cursorMap = cursorMd ? cursorMd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
@@ -4823,6 +4867,13 @@ IOReturn RedNaviProbe::callPlatformFunction(const OSSymbol *name, bool waitForFu
                            static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)) & 0xFFFF,
                            static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p3)));
     if (name && name->isEqualTo("rednavi-cursor-state")) return cursorState(static_cast<int32_t>(reinterpret_cast<intptr_t>(p1)), static_cast<int32_t>(reinterpret_cast<intptr_t>(p2)), p3 != nullptr);
+    if (name && name->isEqualTo("rednavi-copy-scanout-memory")) {
+        if (!p1) return kIOReturnBadArgument;
+        RNLockGuard guard(modeLock);
+        IODeviceMemory **out = static_cast<IODeviceMemory **>(p1);
+        *out = copyScanoutMemory(p2 != nullptr);
+        return *out ? kIOReturnSuccess : kIOReturnNotReady;
+    }
     if (name && name->isEqualTo("rednavi-fb-ready")) { publishNavi33Framebuffer(); return kIOReturnSuccess; }
     if (name && name->isEqualTo("rednavi-set-mode")) return setModeLive(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)));
     if (name && name->isEqualTo("rednavi-set-gamma"))
@@ -11668,13 +11719,9 @@ void RedNaviProbe::publishLiveScanout() {
     rnPublish(this, "navi33-live-scanout", n, v, sizeof(v) / sizeof(v[0]));
 }
 
-// The geometry of the scanout, in the properties the accelerator kext reads (checkpoint 0.0.113). The accelerator asks the
-// framebuffer's provider for fb-scanout-phys, fb-pitch, fb-height and fb-timing: the physical address of the surface the
-// display scans, the row pitch, the number of rows and the timing of the head. On the RX 7800 XT the probe publishes these
-// because it drives its own framebuffer from RedNaviFB and knows where it put it; here the surface belongs to the system of
-// the day and its place in the VRAM is read from the registers of the display engine, not chosen, so the probe has to
-// publish them from what it read. The physical address is the address of the aperture of the VRAM plus the offset of the
-// surface in it, which is not the fixed place the other card uses.
+// The geometry of the scanout, in the properties the accelerator kext reads (checkpoint 0.0.113). The numeric properties
+// describe pixels only. Consumers obtain the memory itself through rednavi-copy-scanout-memory, which returns a validated
+// child descriptor of BAR0 instead of publishing a host physical address.
 // The timing of the head in the layout of struct rn_mode of RedNavi/edid.h (checkpoint 0.0.118): the framebuffer's
 // provider for the timing reads it as raw bytes, and the lab retime publishes the same fill.
 rn_mode RedNaviProbe::navi33RnMode(const LiveTiming *src) const {
@@ -11699,11 +11746,14 @@ rn_mode RedNaviProbe::navi33RnMode(const LiveTiming *src) const {
 
 void RedNaviProbe::publishScanoutGeometry() {
     if (!liveSurface.valid || !liveTiming.valid || !navi33Aperture) return;
-    const uint64_t phys = static_cast<uint64_t>(navi33Aperture->getPhysicalAddress()) + liveSurface.off;
+    if (!navi33ScanoutRange(liveSurface.off, liveSurface.bytes)) {
+        liveSurface.valid = false;
+        removeProperty("rednavi-dcn-direct-capable");
+        return;
+    }
     setProperty("fb-width", liveSurface.width, 32);
     setProperty("fb-height", liveSurface.height, 32);
     setProperty("fb-pitch", liveSurface.pitchBytes, 32);
-    setProperty("fb-scanout-phys", phys, 64);
     if (liveScanoutEnabled && navi33Scan.known && navi33Scan.ownCount >= 2)
         setProperty("rednavi-dcn-direct-capable", kOSBooleanTrue);
     // The timing of the head, in the layout of struct rn_mode of RedNavi/edid.h: the accelerator reads it as raw bytes and
@@ -11721,8 +11771,8 @@ void RedNaviProbe::publishScanoutGeometry() {
             IOLog("RedNavi: framebuffer: no mapping for the cursor image, the software cursor stays\n");
         }
     }
-    IOLog("RedNavi: the geometry of the scanout: physical 0x%llx, %ux%u, pitch %u bytes, %ux%u@%u, %u kHz\n",
-          (unsigned long long)phys, liveSurface.width, liveSurface.height, liveSurface.pitchBytes,
+    IOLog("RedNavi: the geometry of the scanout: BAR0 offset 0x%llx, %ux%u, pitch %u bytes, %ux%u@%u, %u kHz\n",
+          (unsigned long long)liveSurface.off, liveSurface.width, liveSurface.height, liveSurface.pitchBytes,
           liveTiming.hactive, liveTiming.vactive, m.refresh_hz, liveTiming.pclkKhz);
     publishNavi33Framebuffer();
 }
@@ -13517,7 +13567,9 @@ IOReturn RedNaviProbe::navi33SetModeLive(uint32_t index) {
     const uint8_t prevFrlRate = navi33FrlActive ? navi33ActiveFrlRate : 0u;
     const bool resChange = m.hactive != liveSurface.width || m.vactive != liveSurface.height;
     const uint64_t target = resChange ? navi33Surf0Off : liveSurface.off;
-    if (rn_navi33::modeset::surfaceBytes(m.hactive, m.vactive) > navi33SlotCapacityBytes)
+    const uint64_t targetBytes = rn_navi33::modeset::surfaceBytes(m.hactive, m.vactive);
+    if (targetBytes > UINT32_MAX || targetBytes > navi33SlotCapacityBytes ||
+        !navi33ScanoutRange(target, targetBytes))
         return kIOReturnUnsupportedMode;
     // A flip still pending would be overwritten by the surface writes below; settle it.
     uint32_t b2 = 0;
@@ -13576,7 +13628,7 @@ IOReturn RedNaviProbe::navi33SetModeLive(uint32_t index) {
         liveSurface.width = m.hactive;
         liveSurface.height = m.vactive;
         liveSurface.pitchBytes = rn_navi33::modeset::pitchPixels(m.hactive) * 4u;
-        liveSurface.bytes = static_cast<uint32_t>(rn_navi33::modeset::surfaceBytes(m.hactive, m.vactive));
+        liveSurface.bytes = static_cast<uint32_t>(targetBytes);
         if (navi33Scan.ownCount) navi33Scan.ownBytes = liveSurface.bytes;
         navi33Scan.savedMc = kRNVramMcBase + target;
         navi33Scan.inuseMc = navi33Scan.savedMc;
@@ -14005,7 +14057,9 @@ void RedNaviProbe::navi33HandleHpdEvent(uint8_t hpdSel, rn_navi33::modeset::HpdE
                         const rn_mode &m = navi33ModeTimings[pickIdx];
                         const bool resChange = (m.hactive != liveSurface.width || m.vactive != liveSurface.height);
                         const uint64_t targetOff = resChange ? navi33Surf0Off : liveSurface.off;
-                        if (surfaceBytes(m.hactive, m.vactive) <= navi33SlotCapacityBytes) {
+                        const uint64_t targetBytes = surfaceBytes(m.hactive, m.vactive);
+                        if (targetBytes <= UINT32_MAX && targetBytes <= navi33SlotCapacityBytes &&
+                            navi33ScanoutRange(targetOff, targetBytes)) {
                             int flipStatus = refreshNavi33Flip(b2);
                             for (int t = 0; t < 50 && flipStatus == kScanPending; t++) {
                                 IOSleep(1);
@@ -14023,7 +14077,7 @@ void RedNaviProbe::navi33HandleHpdEvent(uint8_t hpdSel, rn_navi33::modeset::HpdE
                                     liveSurface.width = m.hactive;
                                     liveSurface.height = m.vactive;
                                     liveSurface.pitchBytes = pitchPixels(m.hactive) * 4u;
-                                    liveSurface.bytes = static_cast<uint32_t>(surfaceBytes(m.hactive, m.vactive));
+                                    liveSurface.bytes = static_cast<uint32_t>(targetBytes);
                                     if (navi33Scan.ownCount) navi33Scan.ownBytes = liveSurface.bytes;
                                     navi33Scan.savedMc = kRNVramMcBase + targetOff;
                                     navi33Scan.inuseMc = navi33Scan.savedMc;
@@ -16133,6 +16187,8 @@ void RedNaviProbe::navi33StartMemoryAndP6(Navi33StartCtx &s) {
                     // mismatches instead of silently treating them as equal.
                     const auto geometry = rn_navi33::address::makeGeometry(
                         memory, gfxFbOffsetRaw, s.gfxFbOffsetRead);
+                    navi33Geometry = geometry.ok() ? geometry.geometry :
+                        rn_navi33::address::Geometry{};
                     p6MemoryVerified = memory.valid() && geometry.ok();
                     setProperty("navi33-memory-window-verified", memory.valid());
                     setProperty("navi33-address-geometry-verified", geometry.ok());

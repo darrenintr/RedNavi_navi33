@@ -53,7 +53,7 @@ static uint32_t fbExp() {
 class AMDRedNaviFB : public IOFramebuffer {
     OSDeclareDefaultStructors(AMDRedNaviFB)
 
-    uint64_t scanoutPhys {0};          // CPU physical address of the surface (BAR0 + offset)
+    IODeviceMemory *scanoutMemory {nullptr}; // validated child descriptor of the provider's BAR0 resource
     uint32_t fbWidth {1920}, fbHeight {1080}, fbPitch {7680}, fbRefresh {60};   // the mode on the wire
 
     RNFbMode modes[kRNFbMaxModes] {};
@@ -375,6 +375,34 @@ class AMDRedNaviFB : public IOFramebuffer {
         return true;
     }
 
+    static IODeviceMemory *copyScanoutMemory(IOService *provider, bool wholeAperture = false) {
+        if (!provider) return nullptr;
+        IODeviceMemory *memory = nullptr;
+        const IOReturn r = provider->callPlatformFunction(
+            "rednavi-copy-scanout-memory", true, &memory,
+            wholeAperture ? reinterpret_cast<void *>(1) : nullptr, nullptr, nullptr);
+        if (r != kIOReturnSuccess) {
+            if (memory) memory->release();
+            return nullptr;
+        }
+        return memory;
+    }
+
+    bool refreshScanoutMemory(IOService *provider) {
+        IODeviceMemory *next = copyScanoutMemory(provider);
+        if (diagMap) { diagMap->release(); diagMap = nullptr; }
+        if (scanoutMemory) { scanoutMemory->release(); scanoutMemory = nullptr; }
+        scanoutMemory = next;
+        if (!scanoutMemory || !fbPitch || !fbHeight ||
+            fbHeight > UINT64_MAX / fbPitch ||
+            static_cast<uint64_t>(fbPitch) * fbHeight > scanoutMemory->getLength()) {
+            if (scanoutMemory) { scanoutMemory->release(); scanoutMemory = nullptr; }
+            return false;
+        }
+        diagMap = scanoutMemory->map(kIOMapInhibitCache);
+        return true;
+    }
+
     // The firmware's framebuffer (GOP/VESA) sits on the same PCI device as an IONDRVFramebuffer. Left alone, macOS lists it as
     // a second display, makes it the main one and puts the desktop on it, where the monitor does not show it.
     // Returns how many it asked to terminate. The boot framebuffer is registered a little after this kext starts, so the timer
@@ -502,7 +530,6 @@ class AMDRedNaviFB : public IOFramebuffer {
     void reloadFromProvider(IOService *provider) {
         if (!provider) return;
         uint64_t v = 0;
-        if (readNumber(provider, "fb-scanout-phys", &v)) scanoutPhys = v;
         if (readNumber(provider, "fb-width", &v)) fbWidth = static_cast<uint32_t>(v);
         if (readNumber(provider, "fb-height", &v)) fbHeight = static_cast<uint32_t>(v);
         if (readNumber(provider, "fb-pitch", &v)) fbPitch = static_cast<uint32_t>(v);
@@ -552,11 +579,7 @@ class AMDRedNaviFB : public IOFramebuffer {
                 }
             }
         }
-        if (diagMap) { diagMap->release(); diagMap = nullptr; }
-        if (scanoutPhys && fbPitch && fbHeight) {
-            IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(scanoutPhys, fbPitch * fbHeight, kIODirectionInOut);
-            if (md) { diagMap = md->map(kIOMapInhibitCache); md->release(); }
-        }
+        refreshScanoutMemory(provider);
         if (vblTimer) {
             syncHardwareVBlankAfterModeChange(provider);
             vblDeadline = 0;
@@ -600,14 +623,14 @@ public:
             IOLog("RedNaviFB: no lock for the interrupt table\n");
             return false;
         }
-        if (!readNumber(provider, "fb-scanout-phys", &scanoutPhys)) {
-            IOLog("RedNaviFB: provider has no fb-scanout-phys\n");
-            return false;
-        }
         uint64_t pIdx = 0;
         if (readNumber(provider, "fb-pipe-index", &pIdx) && pIdx < 4u)
             pipeIndex = static_cast<uint32_t>(pIdx);
         reloadFromProvider(provider);
+        if (!scanoutMemory) {
+            IOLog("RedNaviFB: provider has no validated scanout descriptor\n");
+            return false;
+        }
         removeBootFramebuffer(provider);
         {   // CoreDisplay maps a framebuffer to a GPU pipe by this property (a real AppleIntelFramebuffer has 0 here for its first display; 0xffff for an offline one): without it WindowServer logs
             // "Unable to find display pipe for IOFB service" and its Metal compositor has no destination for the display ("Unsupported sw composite destination").
@@ -657,6 +680,7 @@ public:
         if (diagTimer) { diagTimer->cancelTimeout(); getWorkLoop()->removeEventSource(diagTimer); diagTimer->release(); diagTimer = nullptr; }
         if (vblTimer) { vblTimer->cancelTimeout(); getWorkLoop()->removeEventSource(vblTimer); vblTimer->release(); vblTimer = nullptr; }
         if (diagMap) { diagMap->release(); diagMap = nullptr; }
+        if (scanoutMemory) { scanoutMemory->release(); scanoutMemory = nullptr; }
         IOFramebuffer::stop(provider);
     }
 
@@ -1135,7 +1159,7 @@ public:
             if (diagTimer && wl->addEventSource(diagTimer) == kIOReturnSuccess) diagTimer->setTimeoutMS(1000);
         }
         publishDiag();
-        IOLog("RedNaviFB: enabled, %ux%u at physical 0x%llx\n", fbWidth, fbHeight, scanoutPhys);
+        IOLog("RedNaviFB: enabled, %ux%u from validated BAR0 scanout memory\n", fbWidth, fbHeight);
         return kIOReturnSuccess;
     }
 
@@ -1192,14 +1216,14 @@ public:
         calls[0]++;
         publishDiag();
         if (aperture != kIOFBSystemAperture) return nullptr;
-        IODeviceMemory *m = IODeviceMemory::withRange(scanoutPhys, static_cast<IOPhysicalLength>(fbPitch) * fbHeight);
+        IODeviceMemory *m = copyScanoutMemory(getProvider());
         if (m) m->setTag(kIOMapWriteCombineCache);    // VRAM through the BAR: write-combined, never plain cached
         return m;
     }
 
     IODeviceMemory *getVRAMRange() APPLE_KEXT_OVERRIDE {
         if (fbExp() & 32) {      // the reference returns the whole BAR that holds the scanout, not the sub-range of it (the 256 MB the machine maps; the scanout sits at the start of the visible VRAM)
-            IODeviceMemory *m = IODeviceMemory::withRange(scanoutPhys & ~0x0fffffffULL, 0x10000000);
+            IODeviceMemory *m = copyScanoutMemory(getProvider(), true);
             if (m) m->setTag(kIOMapWriteCombineCache);
             return m;
         }
@@ -1424,12 +1448,9 @@ public:
                         curMode = targetIdx;
                         fbWidth = m.w; fbHeight = m.h;
                         uint64_t v;
-                        if (readNumber(probe, "fb-scanout-phys", &v)) scanoutPhys = v;
                         fbPitch = readNumber(probe, "fb-pitch", &v) ? static_cast<uint32_t>(v) : pitchBytes(m.w);
                         fbRefresh = readNumber(probe, "fb-refresh", &v) ? static_cast<uint32_t>(v) : m.refresh;
-                        if (diagMap) { diagMap->release(); diagMap = nullptr; }
-                        IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(scanoutPhys, fbPitch * fbHeight, kIODirectionInOut);
-                        if (md) { diagMap = md->map(kIOMapInhibitCache); md->release(); }
+                        refreshScanoutMemory(probe);
                     }
                 }
                 return dr;
@@ -1441,12 +1462,9 @@ public:
         // The probe republishes the geometry for the new mode (a resolution change moves the surface);
         // take its answers, with the mode list's own numbers as the fallback.
         uint64_t v;
-        if (readNumber(probe, "fb-scanout-phys", &v)) scanoutPhys = v;
         fbPitch = readNumber(probe, "fb-pitch", &v) ? static_cast<uint32_t>(v) : pitchBytes(m.w);
         fbRefresh = readNumber(probe, "fb-refresh", &v) ? static_cast<uint32_t>(v) : m.refresh;
-        if (diagMap) { diagMap->release(); diagMap = nullptr; }
-        IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(scanoutPhys, fbPitch * fbHeight, kIODirectionInOut);
-        if (md) { diagMap = md->map(kIOMapInhibitCache); md->release(); }
+        if (!refreshScanoutMemory(probe)) return kIOReturnNotReady;
         if (vblTimer) {
             syncHardwareVBlankAfterModeChange(probe);
             vblDeadline = 0;

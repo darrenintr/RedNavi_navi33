@@ -31,6 +31,11 @@ static void geometryTests() {
     assert(g.geometry.pteBase.value == 0); // FB_OFFSET != FB_LOCATION
     auto m=toMc(g.geometry,VramOffset(0x123000),0x1000,0x1000);
     assert(m.ok() && m.address.value==w.fbStart+0x123000);
+    auto o=fromMc(g.geometry,GpuMc(w.fbStart+0x123000),0x1000);
+    assert(o.ok() && o.address.value==0x123000);
+    assert(fromMc(g.geometry,GpuMc(w.fbStart-1),1).error==Error::OutsideVram);
+    assert(fromMc(g.geometry,GpuMc(w.fbStart+w.fbBytes-4096),4096).ok());
+    assert(fromMc(g.geometry,GpuMc(w.fbStart+w.fbBytes-4095),4096).error==Error::OutsideVram);
     auto p=toPtePhysical(g.geometry,VramOffset(0x123000),0x1000);
     assert(p.ok() && p.address.value==0x123000);
     assert(m.address.value!=p.address.value);
@@ -46,6 +51,8 @@ static void geometryTests() {
     a.independentlyVerified=true;
     auto cpu=vramToCpu(g.geometry,a,VramOffset(0x123000),4096);
     assert(cpu.ok() && cpu.address.value==a.cpuBase.value+0x123000);
+    assert(vramToCpu(g.geometry,a,VramOffset((256ull<<20)-4096),4096).ok());
+    assert(vramToCpu(g.geometry,a,VramOffset((256ull<<20)-4095),4096).error==Error::OutsideBar);
     assert(vramToCpu(g.geometry,a,VramOffset(256ull<<20),4096).error==Error::OutsideBar);
     a.bar0VramStart=VramOffset(64ull<<20);
     assert(vramToCpu(g.geometry,a,VramOffset(0x123000),4096).error==Error::OutsideBar);

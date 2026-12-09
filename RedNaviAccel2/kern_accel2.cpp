@@ -994,6 +994,21 @@ static bool geometryNumber(const char *key, uint64_t *out) {
     return true;
 }
 
+// The probe retains and validates the PCI BAR resource. Consumers receive a
+// child IODeviceMemory descriptor, never a numeric host physical range.
+static IODeviceMemory *copyScanoutMemory() {
+    IOService *where[2] = {gFb ? gFb->getProvider() : nullptr, rnProbeService()};
+    for (unsigned i = 0; i < 2; i++) {
+        if (!where[i] || (i && where[i] == where[0])) continue;
+        IODeviceMemory *memory = nullptr;
+        const IOReturn r = where[i]->callPlatformFunction(
+            "rednavi-copy-scanout-memory", true, &memory, nullptr, nullptr, nullptr);
+        if (r == kIOReturnSuccess && memory) return memory;
+        if (memory) memory->release();
+    }
+    return nullptr;
+}
+
 static OSData *geometryData(const char *key) {
     OSObject *value = nullptr;
     if (!geometryProperty(key, &value)) return nullptr;
@@ -1143,20 +1158,31 @@ long RedNaviDisplayPipe::initFramebufferResource(unsigned int index, IOAccelReso
     PE_parse_boot_argn("rednavi_accel2_pipe_nores", &nores, sizeof(nores));
     rnNote("RedNaviDisplayPipe::initFramebufferResource(%u, %p), %s", index, (void *)res, nores ? "no resource registered" : "scanout memory");
     if (nores) return 0;
-    // The scanout the probe published (physical address, pitch and height of the live mode) is read from the framebuffer's provider, or from the probe of the card.
-    uint64_t phys = 0, pitch = 0, height = 0;
-    if (!geometryNumber("fb-scanout-phys", &phys) || !geometryNumber("fb-pitch", &pitch) || !geometryNumber("fb-height", &height) || !phys || !pitch || !height) {
-        rnNote("initFramebufferResource: no usable scanout (phys %llx, pitch %llu, height %llu): NULL", phys, pitch, height);
+    // Pixel geometry remains in registry properties; memory comes from the
+    // probe as a BAR0 child descriptor validated for the current mode.
+    uint64_t pitch = 0, height = 0;
+    if (!geometryNumber("fb-pitch", &pitch) || !geometryNumber("fb-height", &height) ||
+        !pitch || !height || height > UINT64_MAX / pitch) {
+        rnNote("initFramebufferResource: no usable scanout (pitch %llu, height %llu): NULL", pitch, height);
         return 0;
     }
     uint64_t bytes = pitch * height;
+    IODeviceMemory *scanout = copyScanoutMemory();
+    if (!scanout || bytes > scanout->getLength()) {
+        rnNote("initFramebufferResource: scanout descriptor does not contain %llu bytes", bytes);
+        if (scanout) scanout->release();
+        return 0;
+    }
+    const uint64_t phys = static_cast<uint64_t>(scanout->getPhysicalAddress());
+    if (!phys) { scanout->release(); return 0; }
     RedNaviScanoutMemory *m = OSTypeAlloc(RedNaviScanoutMemory);
-    if (!m) return 0;
+    if (!m) { scanout->release(); return 0; }
     m->init(static_cast<IOGraphicsAccelerator2 *>(gSelf), nullptr, res, bytes, nullptr);
     uint8_t *b = reinterpret_cast<uint8_t *>(m);
     rnNote("scanout memory %p after init: +0x40 %llx, +0xc0 %llx, +0xc8 %llx", (void *)m, *reinterpret_cast<uint64_t *>(b + 0x40), *reinterpret_cast<uint64_t *>(b + 0xc0), *reinterpret_cast<uint64_t *>(b + 0xc8));
     *reinterpret_cast<uint64_t *>(b + 0x40) = bytes;
     *reinterpret_cast<uint64_t *>(b + 0xc8) = phys;
+    scanout->release();
     rnNote("scanout memory: physical %llx, %llu bytes (pitch %llu x height %llu)", phys, bytes, pitch, height);
     gScanout[gScanoutNext] = m; gScanoutNext = (gScanoutNext + 1) % kScanoutRing; if (gScanoutCount < kScanoutRing) gScanoutCount++;
     return reinterpret_cast<long>(m);
@@ -1170,6 +1196,7 @@ long RedNaviDisplayPipe::destroyFramebufferResource(unsigned int index, IOAccelR
 // write-combined BAR stores must drain before the family retires it.
 static IOLock *gXferLock;
 static IOMemoryMap *gScanMap;
+static IODeviceMemory *gScanMemory;
 static uint64_t gScanMapPhys, gScanMapBytes;
 static uint32_t gXferCount, gPresentedCount, gDirectCount;
 static bool gStreamScanout;
@@ -1181,14 +1208,36 @@ static void rnPublishFrameCount(const char *name, uint32_t count) {
     // Bound registry writes while retaining sub-second resolution at desktop rates.
     if (count == 1 || count % 8 == 0) rnPublishCount(name, count);
 }
-static uint8_t *scanoutCPU(uint64_t phys, uint64_t bytes) {    // caller holds gXferLock
-    if (gScanMap && (gScanMapPhys != phys || gScanMapBytes != bytes)) { gScanMap->release(); gScanMap = nullptr; }
+static void dropScanoutMap() {                                 // caller holds gXferLock
+    if (gScanMap) { gScanMap->release(); gScanMap = nullptr; }
+    if (gScanMemory) { gScanMemory->release(); gScanMemory = nullptr; }
+    gScanMapPhys = 0;
+    gScanMapBytes = 0;
+}
+static uint8_t *scanoutCPU(uint64_t bytes) {                    // caller holds gXferLock
+    IODeviceMemory *memory = copyScanoutMemory();
+    if (!memory || !bytes || bytes > memory->getLength()) {
+        if (memory) memory->release();
+        dropScanoutMap();
+        return nullptr;
+    }
+    const uint64_t phys = static_cast<uint64_t>(memory->getPhysicalAddress());
+    const uint64_t descriptorBytes = static_cast<uint64_t>(memory->getLength());
+    if (!phys) {
+        memory->release();
+        dropScanoutMap();
+        return nullptr;
+    }
+    if (gScanMap && (gScanMapPhys != phys || gScanMapBytes != descriptorBytes))
+        dropScanoutMap();
     if (!gScanMap) {
-        IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(phys, bytes, kIODirectionInOut);
-        if (!md) return nullptr;
-        gScanMap = md->map(kIOMapWriteCombineCache);
-        md->release();
-        gScanMapPhys = phys; gScanMapBytes = bytes;
+        gScanMemory = memory;
+        gScanMap = memory->map(kIOMapWriteCombineCache);
+        if (!gScanMap) { dropScanoutMap(); return nullptr; }
+        gScanMapPhys = phys;
+        gScanMapBytes = descriptorBytes;
+    } else {
+        memory->release();
     }
     return gScanMap ? reinterpret_cast<uint8_t *>(gScanMap->getVirtualAddress()) : nullptr;
 }
@@ -1269,8 +1318,8 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
             return 0;
         }
     }
-    uint64_t phys = 0, pitch = 0, height = 0, width = 0;
-    if (!geometryNumber("fb-scanout-phys", &phys) || !geometryNumber("fb-pitch", &pitch) || !geometryNumber("fb-height", &height) || !geometryNumber("fb-width", &width)) return 0;
+    uint64_t pitch = 0, height = 0, width = 0;
+    if (!geometryNumber("fb-pitch", &pitch) || !geometryNumber("fb-height", &height) || !geometryNumber("fb-width", &width)) return 0;
     uint32_t sw = surf->getWidth(), sh = surf->getHeight(), sp = surf->getBytesPerRow(), fmt = surf->getPixelFormat();
     if (say) rnNote("  surface %ux%u pitch %u format %08x; scanout %llux%llu pitch %llu", sw, sh, sp, fmt, width, height, pitch);
     uint64_t depthIdx = 0;
@@ -1332,7 +1381,7 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
     }
     uint64_t mapStart = 0;
     if (say) clock_get_uptime(&mapStart);
-    uint8_t *dst = phys ? scanoutCPU(phys, pitch * height) : nullptr;
+    uint8_t *dst = scanoutCPU(pitch * height);
     IOReturn pr = md->prepare();
     IOMemoryMap *src = pr == kIOReturnSuccess ? md->map(kIOMapReadOnly) : nullptr;
     if (dst && src && src->getLength() >= static_cast<uint64_t>(sp) * sh) {
@@ -2251,5 +2300,10 @@ bool RedNaviAccel2::configureDevice(IOPCIDevice *pci) {
 
 bool RedNaviAccel2::teardownDevice(IOPCIDevice *pci) {
     rnNote("teardownDevice(%s)", pci ? pci->getName() : "?");
+    if (gXferLock) {
+        IOLockLock(gXferLock);
+        dropScanoutMap();
+        IOLockUnlock(gXferLock);
+    }
     return gStage >= 2;
 }

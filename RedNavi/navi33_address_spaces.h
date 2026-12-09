@@ -100,6 +100,16 @@ inline Result<GpuMcTag> toMc(const Geometry& g, VramOffset off,
         return {Error::OutsideVram, {}};
     return {Error::Ok, GpuMc(g.mcStart.value + off.value)};
 }
+inline Result<VramOffsetTag> fromMc(const Geometry& g, GpuMc mc,
+                                    uint64_t bytes) {
+    if (!g.verified) return {};
+    if (mc.value < g.mcStart.value)
+        return {Error::OutsideVram, {}};
+    const uint64_t off = mc.value - g.mcStart.value;
+    if (!validSpan(off, bytes, g.usableVramBytes))
+        return {Error::OutsideVram, {}};
+    return {Error::Ok, VramOffset(off)};
+}
 inline Result<GpuPteTag> toPtePhysical(const Geometry& g, VramOffset off,
                                       uint64_t bytes, uint64_t align = 4096) {
     if (!g.verified) return {};
