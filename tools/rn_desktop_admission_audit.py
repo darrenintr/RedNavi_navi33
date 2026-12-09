@@ -341,7 +341,7 @@ Stage 1 — Single-process opt-in smoke test (under rednavi_mtl_gate=1):
     4) ControlCenter + NotificationCenter + Spotlight + System Settings
                            (AppKit + QuartzCore + SwiftUI/RenderBox)
   After launching/relaunching each process:
-    - Inspect /private/var/tmp/rednavi-metal-501.log for:
+    - Inspect `log stream --level debug --predicate 'subsystem == "org.rednavi.metal"'` for:
         * zero "rn_stub ... audited=0" hits
         * zero unexpected "failed" / "refused" / "quarantine" messages
     - Inspect ioreg -rn RedNaviProbe for healthy VMID/GART headroom:

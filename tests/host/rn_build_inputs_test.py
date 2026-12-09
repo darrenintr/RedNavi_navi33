@@ -240,6 +240,22 @@ class DiagnosticAndDeferredBoundariesTest(unittest.TestCase):
         self.assertIsNotNone(m)
         self.assertNotRegex(m.group(1), r"(?:strcmp|strncmp|strcasecmp)\s*\(\s*(?:name|getprogname)")
 
+    def test_plugin_file_logging_is_private_and_nonblocking(self):
+        src = read("RedNaviMTL/plugin.m")
+        log = re.search(r"void rn_log\([^)]*\)\s*\{(.*?)\n\}", src, re.S)
+        opener = re.search(r"static int rn_open_log_file\([^)]*\)\s*\{(.*?)\n\}", src, re.S)
+        self.assertIsNotNone(log)
+        self.assertIsNotNone(opener)
+        self.assertNotIn('access("/Users/Shared/rednavi-log"', log.group(1))
+        self.assertNotIn("/private/var/tmp/rednavi-metal", src)
+        self.assertIn('getenv("RN_METAL_COMPUTE")', log.group(1))
+        self.assertIn('getenv("RN_LOG_FILE")', log.group(1))
+        for flag in ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC"):
+            self.assertIn(flag, opener.group(1))
+        self.assertIn("S_ISREG(st.st_mode)", opener.group(1))
+        self.assertIn("st.st_uid != owner", opener.group(1))
+        self.assertIn("fchmod(fd, S_IRUSR | S_IWUSR)", opener.group(1))
+
 
 if __name__ == "__main__":
     unittest.main()

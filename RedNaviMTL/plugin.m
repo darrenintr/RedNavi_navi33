@@ -13,7 +13,7 @@
 //  - while one of those runs, the IOKit calls of the thread are written down too (IOServiceOpen with the class of the service and the connection type, IOConnectCall*
 //    with selector, sizes, first words of the structure out and the IOReturn, IOConnectMapMemory64, IOConnectSetNotificationPort): they are interposed with dyld's
 //    __interpose section. Whether dyld applies the section of a bundle loaded with dlopen is not certain; if no IOKit line shows up, it does not.
-// Log: /tmp/rednavi-metal-<uid>.log (append, one line per event, mode 0666 so that the files of other processes of the same user can be appended to).
+// Test-process log: /tmp/rednavi-metal-<uid>.log (append, one line per event, private to that user).
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #include <os/log.h>
@@ -35,7 +35,8 @@ static void rn_sim_env_apply(const char *key, const char *value, void *ctx) {
 
 // The log goes to the unified log (subsystem org.rednavi.metal, category plugin: `log stream --predicate 'subsystem == "org.rednavi.metal"'`), which every process can write, WindowServer
 // and the other system daemons included. The long lists of selectors and capability answers a device is asked for go in at debug level (not kept unless asked). A process that was started
-// for testing (RN_METAL_COMPUTE or RN_LOG_FILE in its environment) also appends to /tmp/rednavi-metal-<uid>.log, which the test tools read.
+// for testing (RN_METAL_COMPUTE or RN_LOG_FILE in its environment) also appends to /tmp/rednavi-metal-<uid>.log, which the test tools read. The shared diagnostics marker
+// enables unified logging only; it must not make a system daemon open a path another local user can precreate.
 // Diagnostics (the log, the commit statistics, the creation sites, the trace switches) cost time on every frame, so they are off unless /Users/Shared/rednavi-log exists when the
 // plug-in loads, or the process was started for testing (RN_METAL_COMPUTE, RN_LOG_FILE or RN_DIAG in its environment). Without them rn_log returns at once.
 // The XPC services of CoreSimulator (SimRenderServer, SimMetalHost) are started by launchd with a fixed environment, so the RN_* switches cannot reach them the way they reach a
@@ -51,6 +52,18 @@ int rn_diag;
 __attribute__((constructor)) static void rn_diag_init(void) {
     rn_diag = access("/Users/Shared/rednavi-log", F_OK) == 0 || getenv("RN_METAL_COMPUTE") != NULL || getenv("RN_LOG_FILE") != NULL || getenv("RN_DIAG") != NULL;
 }
+
+static int rn_open_log_file(const char *path, uid_t owner) {
+    int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != owner || fchmod(fd, S_IRUSR | S_IWUSR) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
 void rn_log(const char *fmt, ...) {
     if (!rn_diag) return;
     static char name[64];
@@ -68,22 +81,18 @@ void rn_log(const char *fmt, ...) {
                        !strncmp(text, "isFramebuffer", 13) || !strncmp(text, "function requested", 18) || !strncmp(text, "unimplemented", 13);
     if (chatty) os_log_debug(log, "%{public}s", text); else os_log(log, "%{public}s", text);
     static int to_file = -1;
-    static int var_tmp;      // /Users/Shared/rednavi-log: system daemons such as WindowServer log to /private/var/tmp as well (readable over ssh; the unified log needs root)
-    if (to_file < 0) { var_tmp = access("/Users/Shared/rednavi-log", F_OK) == 0; to_file = var_tmp || getenv("RN_METAL_COMPUTE") != NULL || getenv("RN_LOG_FILE") != NULL; }
-    if (!to_file || (chatty && var_tmp)) return;     // the per-call chatter would be most of the file and a file write each
+    if (to_file < 0) to_file = getenv("RN_METAL_COMPUTE") != NULL || getenv("RN_LOG_FILE") != NULL;
+    if (!to_file) return;
     char line[1100];
     struct timeval tv;
     gettimeofday(&tv, NULL);
     int n = snprintf(line, sizeof(line), "%ld.%03d pid %d %s: %s\n", (long)tv.tv_sec, (int)(tv.tv_usec / 1000), getpid(), name, text);
     if (n >= (int)sizeof(line)) n = sizeof(line) - 1;
     char path[64];
-    snprintf(path, sizeof(path), var_tmp ? "/private/var/tmp/rednavi-metal-%d.log" : "/tmp/rednavi-metal-%d.log", (int)getuid());   // one file per user: a file made by a root process cannot be appended to by the others
+    uid_t uid = getuid();
+    snprintf(path, sizeof(path), "/tmp/rednavi-metal-%d.log", (int)uid);
     static int fd = -1;                                    // the file is kept open: opening and closing it for every line costs more than the line itself
-    if (fd < 0) {
-        mode_t old = umask(0);
-        fd = open(path, O_WRONLY | O_APPEND | O_CREAT, 0666);
-        umask(old);
-    }
+    if (fd < 0) fd = rn_open_log_file(path, uid);
     if (fd >= 0 && write(fd, line, n) < 0) { close(fd); fd = -1; }   // the file was removed or the disk is full: open it again the next time
 }
 

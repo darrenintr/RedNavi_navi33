@@ -80,6 +80,9 @@ class DesktopAdmissionAuditTest(unittest.TestCase):
         self.assertIn("/Users/Shared/rednavi-on", text)
         self.assertIn("/Users/Shared/rednavi-off", text)
         self.assertIn("rednavi_mtl_gate=2", text)
+        self.assertIn('log stream --level debug', text)
+        self.assertIn('subsystem == "org.rednavi.metal"', text)
+        self.assertNotIn("/private/var/tmp/rednavi-metal", text)
 
 
 if __name__ == "__main__":
