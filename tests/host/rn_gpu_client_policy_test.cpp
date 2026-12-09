@@ -14,11 +14,13 @@ int main() {
     assert(mayOpen(false, 1u));
     assert(!mayOpen(false, 2u));
 
-    // Safe non-admin admission: allowed automatically once device-local VRAM zeroing is active.
+    // Safe non-admin admission: the legacy override cannot bypass device-local VRAM zeroing.
     assert(mayOpenSafe(true, 0u, false));
     assert(!mayOpenSafe(false, 0u, false));
-    assert(mayOpenSafe(false, 1u, false));
+    assert(!mayOpenSafe(false, 1u, false));
+    assert(!mayOpenSafe(false, 2u, false));
     assert(mayOpenSafe(false, 0u, true));
+    assert(mayOpenSafe(false, 1u, true));
 
     // Global compute-out diagnostic mapping restricted to admin unless explicitly opted in.
     assert(mayMapComputeOut(true, false));

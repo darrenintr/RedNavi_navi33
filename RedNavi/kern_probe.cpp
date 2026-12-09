@@ -725,6 +725,7 @@ class RedNaviProbe : public IOService {
     static constexpr uint64_t kNavi33GartFirstPage = RNNativeComputeDma::kOutPage + 1u;   // the first page the pool hands out
     IODeviceMemory *bar0Mem {nullptr};                    // the PCI aperture of VRAM (BAR0), whose first visPool.. bytes the CPU reaches
     int createVramBo(uint64_t size, bool visible);
+    int stageVramBoForClearLocked(uint64_t size);         // reserves a device-local BO as quarantined until its kernel clear fence retires
     bool fbReady {false};                          // the display surface exists (rednavi_fb=1)
     rn_navi33::fb::PublishReason fbPublishReason {rn_navi33::fb::kPublishOk};   // why it is not published, read from outside the kernel
     // The surface the display of this card scans out now (checkpoint 0.0.105): the picture the system draws into, at the address the
@@ -5693,7 +5694,7 @@ bool RedNaviProbe::setupNavi33SdmaQueue() {
 }
 
 bool RedNaviProbe::zeroNavi33VramRange(uint64_t vramOff, uint64_t bytes) {
-    if (!navi33Card || !navi33VramZeroEnabled || !bytes) return true;
+    if (!navi33Card || !navi33VramZeroEnabled || !bytes) return false;
     int rc = -ENODEV;
     if (sdmaQueueOk) {
         // SDMA6 has its own hardware ring serialized internally under gSubmitLock for
@@ -8213,7 +8214,8 @@ public:
                     }
                 }
                 if (gpuOwner->navi33Card && gpuOwner->navi33SharedSurfaceEnabled &&
-                    gpuOwner->navi33NativeReady && gpuOwner->navi33VramPoolReady && vmCapable())
+                    gpuOwner->navi33NativeReady && gpuOwner->navi33VramPoolReady &&
+                    gpuOwner->navi33VramZeroEnabled && vmCapable())
                     o->caps |= RN_CAP_SHARED_SURFACE;
                 if (gpuOwner->navi33Card && vmCapable())
                     o->caps |= RN_CAP_VA_MTYPE_UC;
@@ -8503,7 +8505,8 @@ public:
                 // resolving physical backing page frames from the caller's own importTask VM
                 // space and binding per-connection import grants to the entry's serial.
                 if (!gpuOwner->navi33Card || !gpuOwner->navi33SharedSurfaceEnabled ||
-                    !gpuOwner->navi33NativeReady || !gpuOwner->navi33VramPoolReady || !vmCapable()) {
+                    !gpuOwner->navi33NativeReady || !gpuOwner->navi33VramPoolReady ||
+                    !gpuOwner->navi33VramZeroEnabled || !vmCapable()) {
                     rc = kIOReturnUnsupported;
                     break;
                 }
@@ -10459,77 +10462,129 @@ uint64_t RedNaviProbe::nextSharedSurfaceNonceLocked(const void *clientPtr, uint3
     return tok.lo ^ tok.hi;
 }
 
+int RedNaviProbe::stageVramBoForClearLocked(uint64_t size) {
+    if (!bos || !navi33Card || !navi33VramZeroEnabled || !size || (size & 4095ull)) return -1;
+    int slot = -1;
+    for (uint32_t i = 0; i < boCount; i++) {
+        if (!bos[i].size) { slot = static_cast<int>(i); break; }
+    }
+    if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
+    if (slot < 0) return -1;
+    uint64_t off = 0;
+    bool allocOk = false;                      // keep main's 2 MiB / 64 KiB placement for shared surfaces
+    if (size >= rn_navi33::vm::kHugeBytes)
+        allocOk = devPool.allocAligned(size, rn_navi33::vm::kHugePages, &off);
+    if (!allocOk && size >= rn_navi33::vm::kFrag64kBytes)
+        allocOk = devPool.allocAligned(size, rn_navi33::vm::kFrag64kPages, &off);
+    if (!allocOk)
+        allocOk = devPool.alloc(size, &off);
+    if (!allocOk) return -1;
+    if (static_cast<uint32_t>(slot) == boCount) boCount++;
+    bos[slot] = {nullptr, nullptr, 0, size, nullptr, false, nullptr, off, RN_BO_VRAM};
+    bos[slot].quarantined = true;
+    bos[slot].navi33 = true;
+    return slot;
+}
+
 IOReturn RedNaviProbe::handleSharedSurfaceV2(const rn_uc_shared_surface_req_v2 &req,
                                              const rn_navi33::shared_surface::BackingProof &proof,
                                              rn_uc_shared_surface_resp_v2 &resp, uint32_t ownerTag,
                                              rn_navi33::shared_surface::GrantTable *grants) {
-    if (!navi33Card || !navi33SharedSurfaceEnabled || !navi33NativeReady || !navi33VramPoolReady)
+    if (!navi33Card || !navi33SharedSurfaceEnabled || !navi33NativeReady ||
+        !navi33VramPoolReady || !navi33VramZeroEnabled)
         return kIOReturnUnsupported;
     if (!grants || !ownerTag || !proof.valid()) return kIOReturnNotPermitted;
-    RNLockGuard g(boLock);
     const uint64_t nowNs = rn_now_ns();
     rn_navi33::shared_surface::VerifiedResult vr {};
     bool ok = false;
-    if (req.op == RN_SHARED_SURF_RESERVE) {
-        auto allocBo = [this](uint32_t needBytes) -> int {
-            if (!bos) return -1;
-            int slot = -1;
-            for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
-            if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
-            if (slot < 0) return -1;
-            uint64_t off = 0;
-            bool allocOk = false;
-            if (needBytes >= rn_navi33::vm::kHugeBytes)
-                allocOk = devPool.allocAligned(needBytes, rn_navi33::vm::kHugePages, &off);
-            if (!allocOk && needBytes >= rn_navi33::vm::kFrag64kBytes)
-                allocOk = devPool.allocAligned(needBytes, rn_navi33::vm::kFrag64kPages, &off);
-            if (!allocOk)
-                allocOk = devPool.alloc(needBytes, &off);
-            if (!allocOk) return -1;
-            if (static_cast<uint32_t>(slot) == boCount) boCount++;
-            bos[slot] = {nullptr, nullptr, 0, needBytes, nullptr, false, nullptr, off, RN_BO_VRAM};
-            bos[slot].navi33 = true;
-            return slot;
-        };
-        auto freeBo = [this](int idx) { destroyBoLocked(idx); };
-        ok = sharedSurfaces.reserveVerified(req.iosurface_id, req.plane, req.format, req.width, req.height,
-                                            req.bytes, ownerTag, proof, allocBo, freeBo, &vr,
-                                            navi33SharedSurfaceDemandOnly, nowNs);
-        if (ok && ((sharedSurfaces.count <= 8) || ((sharedSurfaces.evictions & 15u) == 1u)))
-            publishNavi33SharedSurfaces();
-        else if (!ok && (sharedSurfaces.skippedNoInterest == 1u || (sharedSurfaces.skippedNoInterest & 255u) == 0u))
-            publishNavi33SharedSurfaces();
-    } else if (req.op == RN_SHARED_SURF_PUBLISH) {
-        ok = sharedSurfaces.publishVerified(req.iosurface_id, req.plane, req.format, req.width, req.height,
-                                            req.bytes, req.iosurface_seed, ownerTag, proof, &vr, nowNs);
-        if (ok && (sharedSurfaces.publishes <= 4 || (sharedSurfaces.publishes & 255u) == 0))
-            publishNavi33SharedSurfaces();
-    } else if (req.op == RN_SHARED_SURF_QUERY) {
-        ok = sharedSurfaces.queryVerified(req.iosurface_id, req.plane, req.format, req.width, req.height,
-                                          req.bytes, req.iosurface_seed, ownerTag, proof, &vr, nowNs);
-        if (ok && (sharedSurfaces.hits <= 4 || (sharedSurfaces.hits & 255u) == 0))
-            publishNavi33SharedSurfaces();
-    } else {
-        return kIOReturnBadArgument;
+    int pendingClearIdx = -1;
+    uint64_t pendingClearOff = 0;
+    uint64_t pendingClearBytes = 0;
+    auto grantResultLocked = [&]() -> IOReturn {
+        const uint64_t token = grants->grant(
+            vr.entrySerial, req.iosurface_id, req.plane, vr.boBytes, vr.boIdx,
+            [this, grants, ownerTag, &vr]() { return nextSharedSurfaceNonceLocked(grants, ownerTag, vr.entrySerial); });
+        if (!token) {
+            resp = {};
+            return kIOReturnNoResources;
+        }
+        resp.status = 1u;
+        resp.bo_bytes = vr.boBytes;
+        resp.generation = vr.generation;
+        resp.import_token = token;
+        resp.flags = vr.consumerObserved ? RN_SHARED_SURF_FLAG_CONSUMER_ACTIVE : 0u;
+        resp.pad = 0u;
+        return kIOReturnSuccess;
+    };
+    {
+        RNLockGuard g(boLock);
+        if (req.op == RN_SHARED_SURF_RESERVE) {
+            auto allocBo = [this, &pendingClearIdx](uint32_t needBytes) -> int {
+                const int idx = stageVramBoForClearLocked(needBytes);
+                if (idx >= 0) pendingClearIdx = idx;
+                return idx;
+            };
+            auto freeBo = [this](int idx) { destroyBoLocked(idx); };
+            ok = sharedSurfaces.reserveVerified(req.iosurface_id, req.plane, req.format, req.width, req.height,
+                                                req.bytes, ownerTag, proof, allocBo, freeBo, &vr,
+                                                navi33SharedSurfaceDemandOnly, nowNs);
+            if (ok && ((sharedSurfaces.count <= 8) || ((sharedSurfaces.evictions & 15u) == 1u)))
+                publishNavi33SharedSurfaces();
+            else if (!ok && (sharedSurfaces.skippedNoInterest == 1u || (sharedSurfaces.skippedNoInterest & 255u) == 0u))
+                publishNavi33SharedSurfaces();
+        } else if (req.op == RN_SHARED_SURF_PUBLISH) {
+            ok = sharedSurfaces.publishVerified(req.iosurface_id, req.plane, req.format, req.width, req.height,
+                                                req.bytes, req.iosurface_seed, ownerTag, proof, &vr, nowNs);
+            if (ok && (sharedSurfaces.publishes <= 4 || (sharedSurfaces.publishes & 255u) == 0))
+                publishNavi33SharedSurfaces();
+        } else if (req.op == RN_SHARED_SURF_QUERY) {
+            ok = sharedSurfaces.queryVerified(req.iosurface_id, req.plane, req.format, req.width, req.height,
+                                              req.bytes, req.iosurface_seed, ownerTag, proof, &vr, nowNs);
+            if (ok && (sharedSurfaces.hits <= 4 || (sharedSurfaces.hits & 255u) == 0))
+                publishNavi33SharedSurfaces();
+        } else {
+            return kIOReturnBadArgument;
+        }
+        if (!ok) {
+            resp = {};
+            return kIOReturnSuccess;
+        }
+        if (pendingClearIdx < 0) return grantResultLocked();
+        pendingClearOff = bos[pendingClearIdx].vramOff;
+        pendingClearBytes = bos[pendingClearIdx].size;
     }
-    if (!ok) {
+
+    // The pending BO is present in the table but quarantined, so imports reject
+    // it while boLock is dropped to avoid nesting it with queueLock.
+    const bool cleared = zeroNavi33VramRange(pendingClearOff, pendingClearBytes);
+    RNLockGuard g(boLock);
+    const bool pendingValid = bos && pendingClearIdx >= 0 && pendingClearIdx < static_cast<int>(kBoCap) &&
+        bos[pendingClearIdx].size == pendingClearBytes && bos[pendingClearIdx].vramOff == pendingClearOff &&
+        bos[pendingClearIdx].dom == RN_BO_VRAM && bos[pendingClearIdx].quarantined;
+    bool stillLinked = false;
+    for (uint32_t i = 0; i < rn_navi33::shared_surface::kCapacity; i++) {
+        const auto &e = sharedSurfaces.entries[i];
+        if (e.active && e.entrySerial == vr.entrySerial &&
+            (e.boIdx == pendingClearIdx || e.stagingBoIdx == pendingClearIdx)) {
+            stillLinked = true;
+            break;
+        }
+    }
+    if (!pendingValid || !cleared) {
+        if (pendingValid && stillLinked) {
+            bos[pendingClearIdx].quarantined = false;
+            quarantineBoLocked(pendingClearIdx);
+        }
         resp = {};
         return kIOReturnSuccess;
     }
-    const uint64_t token = grants->grant(
-        vr.entrySerial, req.iosurface_id, req.plane, vr.boBytes, vr.boIdx,
-        [this, grants, ownerTag, &vr]() { return nextSharedSurfaceNonceLocked(grants, ownerTag, vr.entrySerial); });
-    if (!token) {
+    bos[pendingClearIdx].quarantined = false;
+    if (!stillLinked) {
+        destroyBoLocked(pendingClearIdx);
         resp = {};
-        return kIOReturnNoResources;
+        return kIOReturnSuccess;
     }
-    resp.status = 1u;
-    resp.bo_bytes = vr.boBytes;
-    resp.generation = vr.generation;
-    resp.import_token = token;
-    resp.flags = vr.consumerObserved ? RN_SHARED_SURF_FLAG_CONSUMER_ACTIVE : 0u;
-    resp.pad = 0u;
-    return kIOReturnSuccess;
+    return grantResultLocked();
 }
 
 IOReturn RedNaviProbe::handleSharedSurfaceReleaseV2(uint32_t iosurfaceId, uint32_t ownerTag,
@@ -10560,49 +10615,72 @@ int RedNaviProbe::importNavi33SharedSurfaceGrant(uint64_t entrySerial, uint32_t 
 }
 
 IOReturn RedNaviProbe::handleSharedSurface(const rn_uc_shared_surface_req &req, rn_uc_shared_surface_resp &resp, uint32_t ownerTag) {
-    if (!navi33Card || !navi33NativeReady || !navi33VramPoolReady) return kIOReturnUnsupported;
-    RNLockGuard g(boLock);
+    if (!navi33Card || !navi33NativeReady || !navi33VramPoolReady || !navi33VramZeroEnabled)
+        return kIOReturnUnsupported;
     uint32_t boBytesOut = 0;
     uint64_t genOut = 0;
     bool ok = false;
-    if (req.op == RN_SHARED_SURF_RESERVE) {
-        auto allocBo = [this](uint32_t needBytes) -> int {
-            if (!bos) return -1;
-            int slot = -1;
-            for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
-            if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
-            if (slot < 0) return -1;
-            uint64_t off = 0;
-            bool allocOk = false;
-            if (needBytes >= rn_navi33::vm::kHugeBytes)
-                allocOk = devPool.allocAligned(needBytes, rn_navi33::vm::kHugePages, &off);
-            if (!allocOk && needBytes >= rn_navi33::vm::kFrag64kBytes)
-                allocOk = devPool.allocAligned(needBytes, rn_navi33::vm::kFrag64kPages, &off);
-            if (!allocOk)
-                allocOk = devPool.alloc(needBytes, &off);
-            if (!allocOk) return -1;
-            if (static_cast<uint32_t>(slot) == boCount) boCount++;
-            bos[slot] = {nullptr, nullptr, 0, needBytes, nullptr, false, nullptr, off, RN_BO_VRAM};
-            bos[slot].navi33 = true;
-            return slot;
-        };
-        auto freeBo = [this](int idx) { destroyBoLocked(idx); };
-        ok = sharedSurfaces.reserve(req.iosurface_id, req.plane, req.format, req.width, req.height,
-                                    req.bytes, ownerTag, allocBo, freeBo, &boBytesOut, &genOut);
-        if (ok && ((sharedSurfaces.count <= 8) || ((sharedSurfaces.evictions & 15u) == 1u)))
-            publishNavi33SharedSurfaces();
-    } else if (req.op == RN_SHARED_SURF_PUBLISH) {
-        ok = sharedSurfaces.publish(req.iosurface_id, req.plane, req.format, req.width, req.height,
-                                    req.bytes, req.iosurface_seed, ownerTag, &boBytesOut, &genOut);
-        if (ok && (sharedSurfaces.publishes <= 4 || (sharedSurfaces.publishes & 255u) == 0))
-            publishNavi33SharedSurfaces();
-    } else if (req.op == RN_SHARED_SURF_QUERY) {
-        ok = sharedSurfaces.query(req.iosurface_id, req.plane, req.format, req.width, req.height,
-                                  req.bytes, req.iosurface_seed, &boBytesOut, &genOut);
-        if (ok && (sharedSurfaces.hits <= 4 || (sharedSurfaces.hits & 255u) == 0))
-            publishNavi33SharedSurfaces();
-    } else {
-        return kIOReturnBadArgument;
+    int pendingClearIdx = -1;
+    uint64_t pendingClearOff = 0;
+    uint64_t pendingClearBytes = 0;
+    {
+        RNLockGuard g(boLock);
+        if (req.op == RN_SHARED_SURF_RESERVE) {
+            auto allocBo = [this, &pendingClearIdx](uint32_t needBytes) -> int {
+                const int idx = stageVramBoForClearLocked(needBytes);
+                if (idx >= 0) pendingClearIdx = idx;
+                return idx;
+            };
+            auto freeBo = [this](int idx) { destroyBoLocked(idx); };
+            ok = sharedSurfaces.reserve(req.iosurface_id, req.plane, req.format, req.width, req.height,
+                                        req.bytes, ownerTag, allocBo, freeBo, &boBytesOut, &genOut);
+            if (ok && ((sharedSurfaces.count <= 8) || ((sharedSurfaces.evictions & 15u) == 1u)))
+                publishNavi33SharedSurfaces();
+        } else if (req.op == RN_SHARED_SURF_PUBLISH) {
+            ok = sharedSurfaces.publish(req.iosurface_id, req.plane, req.format, req.width, req.height,
+                                        req.bytes, req.iosurface_seed, ownerTag, &boBytesOut, &genOut);
+            if (ok && (sharedSurfaces.publishes <= 4 || (sharedSurfaces.publishes & 255u) == 0))
+                publishNavi33SharedSurfaces();
+        } else if (req.op == RN_SHARED_SURF_QUERY) {
+            ok = sharedSurfaces.query(req.iosurface_id, req.plane, req.format, req.width, req.height,
+                                      req.bytes, req.iosurface_seed, &boBytesOut, &genOut);
+            if (ok && (sharedSurfaces.hits <= 4 || (sharedSurfaces.hits & 255u) == 0))
+                publishNavi33SharedSurfaces();
+        } else {
+            return kIOReturnBadArgument;
+        }
+        if (ok && pendingClearIdx >= 0) {
+            pendingClearOff = bos[pendingClearIdx].vramOff;
+            pendingClearBytes = bos[pendingClearIdx].size;
+        }
+    }
+    if (ok && pendingClearIdx >= 0) {
+        const bool cleared = zeroNavi33VramRange(pendingClearOff, pendingClearBytes);
+        RNLockGuard g(boLock);
+        const bool pendingValid = bos && pendingClearIdx < static_cast<int>(kBoCap) &&
+            bos[pendingClearIdx].size == pendingClearBytes && bos[pendingClearIdx].vramOff == pendingClearOff &&
+            bos[pendingClearIdx].dom == RN_BO_VRAM && bos[pendingClearIdx].quarantined;
+        bool stillLinked = false;
+        for (uint32_t i = 0; i < rn_navi33::shared_surface::kCapacity; i++) {
+            const auto &e = sharedSurfaces.entries[i];
+            if (e.active && (e.boIdx == pendingClearIdx || e.stagingBoIdx == pendingClearIdx)) {
+                stillLinked = true;
+                break;
+            }
+        }
+        if (!pendingValid || !cleared) {
+            if (pendingValid && stillLinked) {
+                bos[pendingClearIdx].quarantined = false;
+                quarantineBoLocked(pendingClearIdx);
+            }
+            ok = false;
+        } else {
+            bos[pendingClearIdx].quarantined = false;
+            if (!stillLinked) {
+                destroyBoLocked(pendingClearIdx);
+                ok = false;
+            }
+        }
     }
     resp.status = ok ? 1u : 0u;
     resp.bo_bytes = ok ? boBytesOut : 0u;
@@ -10971,8 +11049,8 @@ void RedNaviProbe::logGpuHangSnapshot(uint32_t ring, uint32_t seq, uint32_t fenc
           hwVmid, dg[4], dg[6], dg[5], mm[3], mm[5], mm[4], stalls, compResets, gfxResets);
 }
 
-// A buffer in VRAM, from the device-local pool or, for `visible`, from the part of the aperture the CPU can reach. A visible buffer is cleared through the aperture; a device-local
-// one is not (nothing but the GPU can write it: rn_uapi.h). Every step that can refuse says which one it was (checkpoint 0.0.99).
+// A buffer in VRAM, from the device-local pool or, for `visible`, from the part of the aperture the CPU can reach. A visible buffer is cleared through the aperture. On Navi 33,
+// a device-local buffer is cleared by a kernel queue and is not published until its fence retires. Every step that can refuse says which one it was (checkpoint 0.0.99).
 int RedNaviProbe::createVramBo(uint64_t size, bool visible) {
     RNLockGuard g(boLock);
     int slot = -1;
@@ -11027,7 +11105,9 @@ int RedNaviProbe::createVramBo(uint64_t size, bool visible) {
         const bool cleared = zeroNavi33VramRange(off, size);
         IOLockLock(boLock);
         if (!cleared) {
-            pool.release(off, size);
+            // The clear may have reached hardware even though its fence did not.
+            // Keep the range out of devPool so neither stale contents nor a late
+            // clear can affect a later owner.
             vramBoRefused(kVramBoNoMapping, size, &pool);
             return -1;
         }
