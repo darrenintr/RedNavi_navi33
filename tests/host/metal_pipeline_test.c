@@ -4333,6 +4333,26 @@ static void test_render_pass_descriptor_and_bind_dedup(void) {
     assert(rn_vk_render_pass_ex(batch, &tg, 1, NULL, NULL, emptyDraws, 3) == 0);
     assert(batchOptMock.allocSetTotal == 1 && batchOptMock.updateCalls == 0 && batchOptMock.bindDsCalls == 1);
 
+    // Lazy descCache flush + return-to-A dedup: A, A, B, A must still allocate only 3 sets (1 V + 2 F).
+    batchOptMock.allocSetTotal = 0;
+    batchOptMock.updateCalls = 0;
+    batchOptMock.bindDsCalls = 0;
+    batchOptMock.bindVbCalls = 0;
+    rn_vk_draw abaDraws[4] = {draws[0], draws[1], draws[2], draws[0]};
+    assert(rn_vk_render_pass_ex(batch, &tg, 1, NULL, NULL, abaDraws, 4) == 0);
+    assert(batchOptMock.allocSetTotal == 3 && batchOptMock.updateCalls == 3);
+    // Draw 0 binds V+F, draw 1 skipped, draw 2 binds F(tex1), draw 3 binds F(tex0); no pass restart.
+    assert(batchOptMock.bindDsCalls == 3 && batchOptMock.bindVbCalls == 1);
+
+    // Target-sampling feedback on a later draw must still trigger passHasFeedback and split the pass.
+    rn_vk_arg fargsFeedback[1] = {{.image = &rt}};
+    rn_vk_draw fbDraws[2] = {draws[0], draws[0]};
+    fbDraws[1].fargs = fargsFeedback;
+    batchOptMock.bindDsCalls = 0;
+    batchOptMock.bindVbCalls = 0;
+    assert(rn_vk_render_pass_ex(batch, &tg, 1, NULL, NULL, fbDraws, 2) == 0);
+    assert(batchOptMock.bindVbCalls == 2 && batchOptMock.bindDsCalls == 2);
+
     rn_vk_render_batch_abort(batch);
     rn_vk_render_destroy(&vk, rp);
     rn_vk_render_destroy(&vk, rpEmpty);
@@ -4752,6 +4772,26 @@ static void test_async_record_sync_concurrency(void) {
     assert(!pthread_join(tRetire, NULL));
     assert(atomic_load(&concMock.maxConcurrentRecorders) == 1);
     assert(atomic_load(&concMock.activeRecorders) == 0);
+    assert(vk.frameSlots == 0 && vk.submitted == vk.completed);
+
+    // Phase 4: Async begin/abort and async success-path retire must not contend on submitLock.
+    rn_vk_render_batch *f3 = rn_vk_render_batch_begin_async(&vk);
+    assert(f3 && f3->slot > 0);
+    f3->opCount = 1;
+    assert(rn_vk_render_batch_submit(f3) == 0);
+    const uint64_t f3Serial = f3->serial;
+    // Hold submitLock on this thread (simulating an in-flight QueueSubmit) while another
+    // thread retires f3 and this thread opens+aborts a concurrent async batch.
+    pthread_mutex_lock(&vk.submitLock);
+    rn_vk_render_batch *f4 = rn_vk_render_batch_begin_async(&vk);
+    assert(f4 && f4->slot > 0 && f4->slot != f3->slot);
+    rn_vk_render_batch_abort(f4);
+    retire_work rw3 = {.batch = f3};
+    pthread_t rt3;
+    assert(!pthread_create(&rt3, NULL, retire_frame, &rw3));
+    assert(!pthread_join(rt3, NULL) && rw3.result == 0);
+    assert(__atomic_load_n(&vk.completed, __ATOMIC_ACQUIRE) >= f3Serial);
+    pthread_mutex_unlock(&vk.submitLock);
     assert(vk.frameSlots == 0 && vk.submitted == vk.completed);
 
     for (unsigned i = 0; i < vk.batchPoolCount; i++) {

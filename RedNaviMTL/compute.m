@@ -389,6 +389,7 @@ typedef struct {
     BOOL logDraws;
     BOOL logBuffers;
     BOOL logRewrite;
+    BOOL logArrays;
     BOOL disableAssetReuse;
     BOOL surfaceDamage;
     BOOL gpuWriteback;
@@ -431,6 +432,7 @@ static const RNEnvFlags *rn_env_flags(void) {
         flags.logDraws = getenv("RN_LOG_DRAWS") != NULL;
         flags.logBuffers = getenv("RN_LOG_BUFFERS") != NULL;
         flags.logRewrite = getenv("RN_LOG_REWRITE") != NULL;
+        flags.logArrays = getenv("RN_LOG_ARRAYS") != NULL;
         flags.disableAssetReuse = getenv("RN_DISABLE_ASSET_REUSE") != NULL;
         v = getenv("RN_MTL_SURFACE_DAMAGE");
         flags.surfaceDamage = !v || strcmp(v, "0") != 0;
@@ -756,7 +758,6 @@ static BOOL rn_mtl4_requested(void) {
         void *ptr = cpuShadow ? rn_vk_buffer_contents(cpuShadow) : rn_vk_buffer_contents(b);
         if (ptr) { memset(ptr, 0, l ? l : 1); implicitZeroDone = !wantPrivate && !cpuShadow; }
         if (rn_env_flags()->logBuffers) rn_log("new buffer %p: %lu bytes, options 0x%lx, contents %p", self, (unsigned long)l, (unsigned long)o, ptr);
-        if ((rn_diag && getenv("RN_LOG_BUFFERS"))) rn_log("new buffer %p: %lu bytes, options 0x%lx, contents %p", self, (unsigned long)l, (unsigned long)o, ptr);
     }
     return self;
 }
@@ -3206,10 +3207,10 @@ static void rn_note_texel_backing(NSMutableSet *buffers, RedNaviMTLTexture *text
 static rn_vk_accel_struct *rn_accel_vk_handle(id obj);
 
 typedef struct {
-    const void *ptr[4];
-    uint32_t len[4];
-    rn_vk_buffer *buf[4];
-    uint64_t off[4];
+    const void *ptr[8];
+    uint32_t len[8];
+    rn_vk_buffer *buf[8];
+    uint64_t off[8];
     unsigned count;
     unsigned next;
 } RNUploadCache;
@@ -3272,7 +3273,7 @@ static NSString *rn_bind_args(rn_vk *vk, rn_vk_render_batch *batch, unsigned n, 
                         if (!rn_vk_render_batch_upload(batch, src, blen, al, &av[ai].buffer, &av[ai].offset))
                             return @"no memory for constant data";
                         if (uploadCache && blen <= 128u) {
-                            const unsigned slot = uploadCache->count < 4u ? uploadCache->count++ : (uploadCache->next++ & 3u);
+                            const unsigned slot = uploadCache->count < 8u ? uploadCache->count++ : (uploadCache->next++ & 7u);
                             uploadCache->ptr[slot] = src;
                             uploadCache->len[slot] = blen;
                             uploadCache->buf[slot] = av[ai].buffer;
@@ -3396,29 +3397,34 @@ static os_unfair_lock g_slabPoolLock = OS_UNFAIR_LOCK_INIT;
 static RNByteSlab *g_slabPool[64];
 static unsigned g_slabPoolCount;
 
-static void *rn_slab_alloc(RNByteSlab **head, const void *src, size_t len, size_t align) {
+static RNByteSlab *rn_slab_alloc_grow(RNByteSlab **head, size_t n, size_t align) {
+    size_t cap = n + align;
+    if (cap < 16384) cap = 16384;
+    RNByteSlab *fresh = NULL;
+    if (cap == 16384) {
+        os_unfair_lock_lock(&g_slabPoolLock);
+        if (g_slabPoolCount) fresh = g_slabPool[--g_slabPoolCount];
+        os_unfair_lock_unlock(&g_slabPoolLock);
+    }
+    if (!fresh) {
+        fresh = malloc(sizeof(*fresh) + cap);
+        if (!fresh) return NULL;
+        fresh->cap = cap;
+    }
+    fresh->used = 0;
+    fresh->next = *head;
+    *head = fresh;
+    return fresh;
+}
+
+static inline void *rn_slab_alloc(RNByteSlab **head, const void *src, size_t len, size_t align) {
     if (!align || (align & (align - 1))) align = 16;
     const size_t n = len ? len : 1;
     RNByteSlab *cur = *head;
     size_t off = cur ? rn_slab_aligned_off(cur, align) : 0;
-    if (!cur || off > cur->cap || n > cur->cap - off) {
-        size_t cap = n + align;
-        if (cap < 16384) cap = 16384;
-        RNByteSlab *fresh = NULL;
-        if (cap == 16384) {
-            os_unfair_lock_lock(&g_slabPoolLock);
-            if (g_slabPoolCount) fresh = g_slabPool[--g_slabPoolCount];
-            os_unfair_lock_unlock(&g_slabPoolLock);
-        }
-        if (!fresh) {
-            fresh = malloc(sizeof(*fresh) + cap);
-            if (!fresh) return NULL;
-            fresh->cap = cap;
-        }
-        fresh->used = 0;
-        fresh->next = cur;
-        *head = fresh;
-        cur = fresh;
+    if (__builtin_expect(!cur || off > cur->cap || n > cur->cap - off, 0)) {
+        cur = rn_slab_alloc_grow(head, n, align);
+        if (!cur) return NULL;
         off = rn_slab_aligned_off(cur, align);
     }
     void *dst = cur->data + off;
@@ -3998,6 +4004,8 @@ typedef struct RNDraw {
     uint64_t tessFactorOff, patchIndexOff, ctrlPtIndexOff;
     uint32_t tessFactorStride, patchIndexBound;
     float tessFactorScale;
+    uint32_t stageBindGen[2];
+    uint32_t resourceGen;
     // Mesh/Object draw state.
     BOOL isMesh;
     uint32_t meshGroups[3], objLocal[3], meshLocal[3];
@@ -4181,6 +4189,8 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
     NSMutableArray<RNRenderTimestamp *> *timestamps;
     NSMutableArray *icbRangeReads;
     BOOL hasICBDraws;
+    BOOL singlePsoValid;
+    __unsafe_unretained RedNaviMTLRenderPipelineState *singlePso;
 }
 @end
 typedef struct {
@@ -4212,7 +4222,7 @@ static unsigned g_drawPoolCount;
 static rn_vk_render *rn_mesh_render_for_draw(RedNaviMTLRenderPipelineState *p, const RNDraw *d,
         const rn_vk_color_layout *colors);
 
-static rn_vk_render *rn_render_pipeline_for_draw(RNRenderPass *pass, const RNDraw *draw) {
+static rn_vk_render *rn_render_pipeline_for_draw(RNRenderPass *__unsafe_unretained pass, const RNDraw *draw) {
     RedNaviMTLRenderPipelineState *__unsafe_unretained pipeline = draw->pso;
     BOOL dynamicStride = pipeline->dynamicVstride;
     for (unsigned i = 0; !dynamicStride && i < pipeline->nvlayout; i++)
@@ -4236,7 +4246,7 @@ static rn_vk_render *rn_render_pipeline_for_draw(RNRenderPass *pass, const RNDra
         depth:&draw->depth colors:mapped ? &colors : NULL];
 }
 
-static inline void rn_pass_retain(RNRenderPass *pass, id obj) {
+static inline void rn_pass_retain(RNRenderPass *__unsafe_unretained pass, id __unsafe_unretained obj) {
     if (!obj) return;
     const void *p = (__bridge const void *)obj;
     if (pass->lastRetained == p) return;
@@ -4261,7 +4271,7 @@ static inline void rn_pass_retain(RNRenderPass *pass, id obj) {
     pass->lastRetained = p;
 }
 
-static inline RNDraw *rn_pass_append_draw(RNRenderPass *pass) {
+static inline RNDraw *rn_pass_append_draw(RNRenderPass *__unsafe_unretained pass) {
     if (pass->drawCount == pass->drawCap) {
         if (!pass->draws) {
             RNDraw *pooled = NULL;
@@ -5276,7 +5286,8 @@ static void rn_digest_records(id records, char *out, size_t len) {
     for (id rec in records) {
         if (![rec isKindOfClass:[RNRenderPass class]]) continue;
         RNRenderPass *rp = rec;
-        for (uint32_t di = 0; di < rp->drawCount; di++) {
+        const uint32_t digestCount = (rp->singlePsoValid && rp->drawCount) ? 1u : rp->drawCount;
+        for (uint32_t di = 0; di < digestCount; di++) {
             const RNDraw *dw = &rp->draws[di];
             if (dw->pso == lastPso && used) continue;
             lastPso = dw->pso;
@@ -5697,7 +5708,7 @@ static NSString *rn_run_blit(RNBlit *b) {
             else rn_vk_buffer_destroy(vk, stage);
             if (!ok) return @"blit: private buffer staging write failed";
         }
-        if (rn_diag && getenv("RN_LOG_ARRAYS") && t->ttype == MTLTextureType2DArray && rawBuf) rn_log("blit kind %d: 2D array %lux%lux%lu, region %lux%lux%lu at (%lu,%lu,%lu), buffer %p offset %lu bpr %lu, first bytes %08x", b->kind, (unsigned long)t->w, (unsigned long)t->h, (unsigned long)t->d, (unsigned long)b->sz.width, (unsigned long)b->sz.height, (unsigned long)b->sz.depth, (unsigned long)o.x, (unsigned long)o.y, (unsigned long)o.z, (__bridge void *)bf, (unsigned long)off, (unsigned long)bpr, *(const uint32_t *)(rawBuf + off + 6 * bpr + 8));
+        if (rn_diag && rn_env_flags()->logArrays && t->ttype == MTLTextureType2DArray && rawBuf) rn_log("blit kind %d: 2D array %lux%lux%lu, region %lux%lux%lu at (%lu,%lu,%lu), buffer %p offset %lu bpr %lu, first bytes %08x", b->kind, (unsigned long)t->w, (unsigned long)t->h, (unsigned long)t->d, (unsigned long)b->sz.width, (unsigned long)b->sz.height, (unsigned long)b->sz.depth, (unsigned long)o.x, (unsigned long)o.y, (unsigned long)o.z, (__bridge void *)bf, (unsigned long)off, (unsigned long)bpr, *(const uint32_t *)(rawBuf + off + 6 * bpr + 8));
         if (b->kind == 0) rn_vk_image_host_wrote(t->img);
         return nil;
     }
@@ -6063,6 +6074,8 @@ static uint32_t rn_depth_resolve_mode(MTLMultisampleDepthResolveFilter f);
     NSMutableArray *vertexSnapshots;                 // the snapshots of the vertex data of this encoder's draws (diagnostics)
     unsigned drawNo;
     BOOL hasDiagLog;
+    uint32_t stageBindGen[2];
+    uint32_t resourceGen;
 @package
     RNEncoderInfo *info;                             // with the command buffer's encoder execution status option (the master of a parallel encoder holds it, not the children)
     BOOL parallelChild;                              // a child of a parallel render encoder: ending it publishes nothing to the command buffer
@@ -6104,7 +6117,10 @@ static id<MTLRenderPipelineState> _Nullable rn_mtl4_resolve_render_pipeline(id<M
         tessFactorScale = 1.0f;
         colorAttachmentMapping = RN_VK_COLOR_MAP_IDENTITY;
         const RNEnvFlags *env = rn_env_flags();
-        hasDiagLog = env->logBuffers || env->logRewrite || (rn_diag && getenv("RN_LOG_BUFFERS") != NULL);
+        hasDiagLog = env->logBuffers || env->logRewrite;
+        stageBindGen[0] = 1u;
+        stageBindGen[1] = 1u;
+        resourceGen = 1u;
     }
     return self;
 }
@@ -6145,12 +6161,16 @@ static id<MTLRenderPipelineState> _Nullable rn_mtl4_resolve_render_pipeline(id<M
 #endif
         pso = (RedNaviMTLRenderPipelineState *)state;
         rn_pass_retain(pass, state);
+        if (++resourceGen == 0) resourceGen = 1u;
     }
 }
 - (void)bindBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o index:(NSUInteger)i stage:(int)st {
     if (rn_env_flags()->logBuffers) rn_log("trace: set%sBuffer %p off %lu idx %lu", st ? "Fragment" : "Vertex", b, (unsigned long)o, (unsigned long)i);
     if (i < RN_MTL_MAX_BUFFERS) {
-        if (b && b != bufs[st][i]) rn_pass_retain(pass, b);
+        if (b != bufs[st][i]) {
+            if (b) rn_pass_retain(pass, b);
+            if (++resourceGen == 0) resourceGen = 1u;
+        }
         bufs[st][i] = (RedNaviMTLBuffer *)b;
         offs[st][i] = o;
         bytesPtr[st][i] = NULL;
@@ -6158,28 +6178,48 @@ static id<MTLRenderPipelineState> _Nullable rn_mtl4_resolve_render_pipeline(id<M
         if (b) bufMask[st] |= (1u << i); else bufMask[st] &= ~(1u << i);
         bytesMask[st] &= ~(1u << i);
         if (st == 0) vstrideMask &= ~(1u << i);
+        if (++stageBindGen[st] == 0) stageBindGen[st] = 1u;
     }
 }
 static inline void rn_render_bind_bytes(RedNaviMTLRenderCommandEncoder *__unsafe_unretained self,
                                         const void *bytes, NSUInteger len, NSUInteger i, int st) {
     if (i >= RN_MTL_MAX_BUFFERS) return;
     // Reuse the immutable pass slab pointer when consecutive draws push identical inline bytes.
-    if (bytes && len > 0 && len <= 128u && self->bytesPtr[st][i] &&
-        self->bytesLen[st][i] == (uint32_t)len && memcmp(self->bytesPtr[st][i], bytes, len) == 0) {
-        if (self->bufs[st][i]) self->bufs[st][i] = nil;
-        self->bytesMask[st] |= (1u << i);
-        self->bufMask[st] &= ~(1u << i);
-        if (st == 0) self->vstrideMask &= ~(1u << i);
-        return;
+    const void *prev = self->bytesPtr[st][i];
+    if (bytes && len > 0 && len <= 128u && prev && self->bytesLen[st][i] == (uint32_t)len) {
+        BOOL same = NO;
+        if (len >= 4u) {
+            uint32_t a, b;
+            memcpy(&a, prev, 4u);
+            memcpy(&b, bytes, 4u);
+            if (a == b && (len == 4u || memcmp((const uint8_t *)prev + 4u, (const uint8_t *)bytes + 4u, len - 4u) == 0))
+                same = YES;
+        } else if (memcmp(prev, bytes, len) == 0) {
+            same = YES;
+        }
+        if (same) {
+            if (self->bufs[st][i]) {
+                self->bufs[st][i] = nil;
+                if (++self->resourceGen == 0) self->resourceGen = 1u;
+            }
+            self->bytesMask[st] |= (1u << i);
+            self->bufMask[st] &= ~(1u << i);
+            if (st == 0) self->vstrideMask &= ~(1u << i);
+            return;
+        }
     }
     void *copy = rn_slab_alloc(&self->pass->byteSlabs, bytes, len, 16);
     if (!copy) { [self->cb fail:@"out of memory for inline bytes"]; return; }
     self->bytesPtr[st][i] = copy;
     self->bytesLen[st][i] = (uint32_t)len;
-    if (self->bufs[st][i]) self->bufs[st][i] = nil;
+    if (self->bufs[st][i]) {
+        self->bufs[st][i] = nil;
+        if (++self->resourceGen == 0) self->resourceGen = 1u;
+    }
     self->bytesMask[st] |= (1u << i);
     self->bufMask[st] &= ~(1u << i);
     if (st == 0) self->vstrideMask &= ~(1u << i);
+    if (++self->stageBindGen[st] == 0) self->stageBindGen[st] = 1u;
 }
 - (void)bindBytes:(const void *)bytes length:(NSUInteger)len index:(NSUInteger)i stage:(int)st {
     rn_render_bind_bytes(self, bytes, len, i, st);
@@ -6196,7 +6236,7 @@ static inline void rn_render_bind_bytes(RedNaviMTLRenderCommandEncoder *__unsafe
     for (NSUInteger i = 0; i < range.length; i++)
         [self setVertexBuffer:buffers[i] offset:offsets[i] attributeStride:strides ? strides[i] : MTLAttributeStrideStatic atIndex:range.location + i];
 }
-- (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index { if (rn_env_flags()->logBuffers) rn_log("trace: setVertexBufferOffset off %lu idx %lu", (unsigned long)offset, (unsigned long)index); if (index < RN_MTL_MAX_BUFFERS) offs[0][index] = offset; }
+- (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index { if (rn_env_flags()->logBuffers) rn_log("trace: setVertexBufferOffset off %lu idx %lu", (unsigned long)offset, (unsigned long)index); if (index < RN_MTL_MAX_BUFFERS && offs[0][index] != offset) { offs[0][index] = offset; if (++stageBindGen[0] == 0) stageBindGen[0] = 1u; } }
 - (void)setVertexBufferOffset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
     [self setVertexBufferOffset:offset atIndex:index];
     if (index < RN_MTL_MAX_BUFFERS && stride != MTLAttributeStrideStatic) { vstrides[index] = (uint32_t)stride; vstrideMask |= (1u << index); }
@@ -6210,7 +6250,7 @@ static inline void rn_render_bind_bytes(RedNaviMTLRenderCommandEncoder *__unsafe
 - (void)setFragmentBuffers:(const id<MTLBuffer> __unsafe_unretained [])buffers offsets:(const NSUInteger [])offsets withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; i++) [self bindBuffer:buffers[i] offset:offsets[i] index:range.location + i stage:1];
 }
-- (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index { if (rn_env_flags()->logBuffers) rn_log("trace: setFragmentBufferOffset off %lu idx %lu", (unsigned long)offset, (unsigned long)index); if (index < RN_MTL_MAX_BUFFERS) offs[1][index] = offset; }
+- (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index { if (rn_env_flags()->logBuffers) rn_log("trace: setFragmentBufferOffset off %lu idx %lu", (unsigned long)offset, (unsigned long)index); if (index < RN_MTL_MAX_BUFFERS && offs[1][index] != offset) { offs[1][index] = offset; if (++stageBindGen[1] == 0) stageBindGen[1] = 1u; } }
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index { rn_render_bind_bytes(self, bytes, length, index, 1); }
 - (void)setVertexVisibleFunctionTable:(id<MTLVisibleFunctionTable>)functionTable atBufferIndex:(NSUInteger)bufferIndex {
     id<MTLBuffer> buf = [functionTable isKindOfClass:[RedNaviMTLVisibleFunctionTable class]]
@@ -6262,6 +6302,7 @@ static inline void rn_render_bind_bytes(RedNaviMTLRenderCommandEncoder *__unsafe
         accels[0][bufferIndex] = nil;
         accelMask[0] &= ~(1u << bufferIndex);
     }
+    if (++stageBindGen[0] == 0) stageBindGen[0] = 1u;
 }
 - (void)setFragmentAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure atBufferIndex:(NSUInteger)bufferIndex {
     if (bufferIndex >= RN_MTL_MAX_BUFFERS) return;
@@ -6273,20 +6314,21 @@ static inline void rn_render_bind_bytes(RedNaviMTLRenderCommandEncoder *__unsafe
         accels[1][bufferIndex] = nil;
         accelMask[1] &= ~(1u << bufferIndex);
     }
+    if (++stageBindGen[1] == 0) stageBindGen[1] = 1u;
 }
-- (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { if (i < RN_MTL_MAX_TEXTURES) { if (t && t != texs[0][i]) rn_pass_retain(pass, t); texs[0][i] = (RedNaviMTLTexture *)t; if (t) texMask[0] |= (1ull << i); else texMask[0] &= ~(1ull << i); } }
-- (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { if (i < RN_MTL_MAX_TEXTURES) { if (t && t != texs[1][i]) rn_pass_retain(pass, t); texs[1][i] = (RedNaviMTLTexture *)t; if (t) texMask[1] |= (1ull << i); else texMask[1] &= ~(1ull << i); } }
+- (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { if (i < RN_MTL_MAX_TEXTURES && t != texs[0][i]) { if (t) rn_pass_retain(pass, t); texs[0][i] = (RedNaviMTLTexture *)t; if (t) texMask[0] |= (1ull << i); else texMask[0] &= ~(1ull << i); if (++stageBindGen[0] == 0) stageBindGen[0] = 1u; if (++resourceGen == 0) resourceGen = 1u; } }
+- (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { if (i < RN_MTL_MAX_TEXTURES && t != texs[1][i]) { if (t) rn_pass_retain(pass, t); texs[1][i] = (RedNaviMTLTexture *)t; if (t) texMask[1] |= (1ull << i); else texMask[1] &= ~(1ull << i); if (++stageBindGen[1] == 0) stageBindGen[1] = 1u; if (++resourceGen == 0) resourceGen = 1u; } }
 - (void)setVertexTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self setVertexTexture:t[i] atIndex:r.location + i]; }
 - (void)setFragmentTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self setFragmentTexture:t[i] atIndex:r.location + i]; }
-- (void)setVertexSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { if (i < RN_MTL_MAX_SAMPLERS) { if (s && s != samps[0][i]) rn_pass_retain(pass, s); samps[0][i] = (RedNaviMTLSamplerState *)s; hasSampLod[0][i] = NO; if (s) sampMask[0] |= (1u << i); else sampMask[0] &= ~(1u << i); } }
-- (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { if (i < RN_MTL_MAX_SAMPLERS) { if (s && s != samps[1][i]) rn_pass_retain(pass, s); samps[1][i] = (RedNaviMTLSamplerState *)s; hasSampLod[1][i] = NO; if (s) sampMask[1] |= (1u << i); else sampMask[1] &= ~(1u << i); } }
+- (void)setVertexSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { if (i < RN_MTL_MAX_SAMPLERS && (s != samps[0][i] || hasSampLod[0][i])) { if (s && s != samps[0][i]) rn_pass_retain(pass, s); samps[0][i] = (RedNaviMTLSamplerState *)s; hasSampLod[0][i] = NO; if (s) sampMask[0] |= (1u << i); else sampMask[0] &= ~(1u << i); if (++stageBindGen[0] == 0) stageBindGen[0] = 1u; } }
+- (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { if (i < RN_MTL_MAX_SAMPLERS && (s != samps[1][i] || hasSampLod[1][i])) { if (s && s != samps[1][i]) rn_pass_retain(pass, s); samps[1][i] = (RedNaviMTLSamplerState *)s; hasSampLod[1][i] = NO; if (s) sampMask[1] |= (1u << i); else sampMask[1] &= ~(1u << i); if (++stageBindGen[1] == 0) stageBindGen[1] = 1u; } }
 - (void)setVertexSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s withRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self setVertexSamplerState:s[i] atIndex:r.location + i]; }
 - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s withRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self setFragmentSamplerState:s[i] atIndex:r.location + i]; }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)lodMin lodMaxClamp:(float)lodMax atIndex:(NSUInteger)i {
-    if (i < RN_MTL_MAX_SAMPLERS) { if (s && s != samps[0][i]) rn_pass_retain(pass, s); samps[0][i] = (RedNaviMTLSamplerState *)s; hasSampLod[0][i] = YES; sampLodMin[0][i] = lodMin; sampLodMax[0][i] = lodMax; if (s) sampMask[0] |= (1u << i); else sampMask[0] &= ~(1u << i); }
+    if (i < RN_MTL_MAX_SAMPLERS) { if (s && s != samps[0][i]) rn_pass_retain(pass, s); samps[0][i] = (RedNaviMTLSamplerState *)s; hasSampLod[0][i] = YES; sampLodMin[0][i] = lodMin; sampLodMax[0][i] = lodMax; if (s) sampMask[0] |= (1u << i); else sampMask[0] &= ~(1u << i); if (++stageBindGen[0] == 0) stageBindGen[0] = 1u; }
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)lodMin lodMaxClamp:(float)lodMax atIndex:(NSUInteger)i {
-    if (i < RN_MTL_MAX_SAMPLERS) { if (s && s != samps[1][i]) rn_pass_retain(pass, s); samps[1][i] = (RedNaviMTLSamplerState *)s; hasSampLod[1][i] = YES; sampLodMin[1][i] = lodMin; sampLodMax[1][i] = lodMax; if (s) sampMask[1] |= (1u << i); else sampMask[1] &= ~(1u << i); }
+    if (i < RN_MTL_MAX_SAMPLERS) { if (s && s != samps[1][i]) rn_pass_retain(pass, s); samps[1][i] = (RedNaviMTLSamplerState *)s; hasSampLod[1][i] = YES; sampLodMin[1][i] = lodMin; sampLodMax[1][i] = lodMax; if (s) sampMask[1] |= (1u << i); else sampMask[1] &= ~(1u << i); if (++stageBindGen[1] == 0) stageBindGen[1] = 1u; }
 }
 - (void)setVertexSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s lodMinClamps:(const float [])lodMin lodMaxClamps:(const float [])lodMax withRange:(NSRange)r {
     for (NSUInteger i = 0; i < r.length; i++) [self setVertexSamplerState:s[i] lodMinClamp:lodMin ? lodMin[i] : 0.0f lodMaxClamp:lodMax ? lodMax[i] : 1000.0f atIndex:r.location + i];
@@ -6411,6 +6453,15 @@ static inline RNDraw *rn_capture_draw_state(RedNaviMTLRenderCommandEncoder *__un
     d->barrierBefore = self->barrierBeforeDraw;
     self->barrierBeforeDraw = NO;
     d->pso = self->pso;
+    if (self->pass->drawCount == 1u) {
+        self->pass->singlePso = self->pso;
+        self->pass->singlePsoValid = !self->parallelChild;
+    } else if (self->pass->singlePsoValid && self->pass->singlePso != self->pso) {
+        self->pass->singlePsoValid = NO;
+    }
+    d->stageBindGen[0] = self->parallelChild ? 0u : self->stageBindGen[0];
+    d->stageBindGen[1] = self->parallelChild ? 0u : self->stageBindGen[1];
+    d->resourceGen = self->parallelChild ? 0u : self->resourceGen;
     d->hasMasks = YES;
     d->bufMask[0] = self->bufMask[0]; d->bufMask[1] = self->bufMask[1];
     d->bytesMask[0] = self->bytesMask[0]; d->bytesMask[1] = self->bytesMask[1];
@@ -6486,7 +6537,7 @@ static void rn_encode_draw_primitives(RedNaviMTLRenderCommandEncoder *__unsafe_u
             }
             rn_log("  encode: draw #%u binds:%s", self->drawNo - 1, bl);
         }
-        if (rn_env_flags()->logRewrite || (rn_diag && getenv("RN_LOG_BUFFERS"))) {                                 // does anything rewrite the vertex data of the earlier draws while the rest is encoded?
+        if (rn_env_flags()->logRewrite || (rn_diag && rn_env_flags()->logBuffers)) {                                 // does anything rewrite the vertex data of the earlier draws while the rest is encoded?
             if (!self->vertexSnapshots) self->vertexSnapshots = [NSMutableArray new];
             for (NSMutableDictionary *sn in self->vertexSnapshots) {
                 RedNaviMTLBuffer *sb = sn[@"buf"];
@@ -6517,7 +6568,7 @@ static void rn_encode_draw_primitives(RedNaviMTLRenderCommandEncoder *__unsafe_u
             }
             rn_log("  encode: draw #%u binds:%s", self->drawNo - 1, bl);
         }
-        if ((rn_diag && getenv("RN_LOG_BUFFERS")) && ((d->bufMask[0] >> 1) & 1u) && d->bufs[0][1] && d->bufs[0][1]->b && rn_vk_buffer_contents(d->bufs[0][1]->b)) {                // the same bytes as at run time, to tell whether the arena is rewritten in between
+        if ((rn_diag && rn_env_flags()->logBuffers) && ((d->bufMask[0] >> 1) & 1u) && d->bufs[0][1] && d->bufs[0][1]->b && rn_vk_buffer_contents(d->bufs[0][1]->b)) {                // the same bytes as at run time, to tell whether the arena is rewritten in between
             const uint8_t *bp = (const uint8_t *)rn_vk_buffer_contents(d->bufs[0][1]->b) + d->offs[0][1];
             const NSUInteger dumpLen = MIN((NSUInteger)32, d->bufs[0][1]->len - d->offs[0][1]);
             char hx[100] = ""; for (NSUInteger j = 0; j < dumpLen; j++) snprintf(hx + 2 * j, 4, "%02x", bp[j]);
@@ -6761,6 +6812,7 @@ static void rn_encode_draw_primitives(RedNaviMTLRenderCommandEncoder *__unsafe_u
                     memcpy(mp->draws + mp->drawCount, cp->draws, (size_t)cp->drawCount * sizeof(*mp->draws));
                     mp->drawCount += cp->drawCount;
                 }
+                mp->singlePsoValid = NO;
                 if (cp->hasICBDraws) mp->hasICBDraws = YES;
                 rn_slab_splice(&mp->byteSlabs, &cp->byteSlabs);
                 if (cp->retained.count) {
@@ -7767,7 +7819,7 @@ static void rn_frame_leave(RNFrameResources *frame) {
 #include "rn_surface_writers.h"
 #include "rn_surface_import_alias.h"
 
-static BOOL rn_reserve_texture(RNFrameResources *frame, RedNaviMTLTexture *t, BOOL write) {
+static BOOL rn_reserve_texture(RNFrameResources *__unsafe_unretained frame, RedNaviMTLTexture *__unsafe_unretained t, BOOL write) {
     if (!t) return YES;
     while (t->parent) t = t->parent;
     if (t->srcBuf || t->srcRaw) return NO;
@@ -7798,7 +7850,7 @@ static BOOL rn_buffer_range_valid(RedNaviMTLBuffer *b, NSUInteger offset, NSUInt
     return b && offset <= b->len && size <= b->len - offset;
 }
 
-static BOOL rn_reserve_buffer_span(RNFrameResources *frame, RedNaviMTLBuffer *b, BOOL write, NSUInteger offset, NSUInteger size, BOOL exact) {
+static BOOL rn_reserve_buffer_span(RNFrameResources *__unsafe_unretained frame, RedNaviMTLBuffer *__unsafe_unretained b, BOOL write, NSUInteger offset, NSUInteger size, BOOL exact) {
     if (!b) return YES;
     if (b->userPtr && !b->userZeroCopy) return NO;
     NSMutableSet *accesses = write ? frame->writes : frame->reads;
@@ -7838,7 +7890,7 @@ static BOOL rn_reserve_buffer_span(RNFrameResources *frame, RedNaviMTLBuffer *b,
     return YES;
 }
 
-static BOOL rn_reserve_buffer(RNFrameResources *frame, RedNaviMTLBuffer *b, BOOL write) {
+static BOOL rn_reserve_buffer(RNFrameResources *__unsafe_unretained frame, RedNaviMTLBuffer *__unsafe_unretained b, BOOL write) {
     return rn_reserve_buffer_span(frame, b, write, 0, b ? b->len : 0, NO);
 }
 
@@ -8080,6 +8132,7 @@ static RNFrameResources *rn_frame_resources(NSArray *records) {
             if (!rn_reserve_texture(frame, pass->tex[i], YES) || !rn_reserve_texture(frame, pass->resolve[i], YES)) return nil;
         RedNaviMTLTexture *__unsafe_unretained lastReadTex = nil;
         RedNaviMTLBuffer *__unsafe_unretained lastReadBuf = nil;
+        uint32_t lastResGen = 0;
         for (uint32_t di = 0; di < pass->drawCount; di++) {
             const RNDraw *draw = &pass->draws[di];
             if (draw->indexBuf && draw->indexBuf != lastReadBuf) {
@@ -8090,6 +8143,7 @@ static RNFrameResources *rn_frame_resources(NSArray *records) {
                 if (!rn_reserve_buffer(frame, draw->indirect, NO)) return nil;
                 lastReadBuf = draw->indirect;
             }
+            if (draw->resourceGen && draw->resourceGen == lastResGen && !draw->isTess && !draw->isMesh) continue;
             RedNaviMTLRenderPipelineState *__unsafe_unretained pipeline = draw->pso;
             for (unsigned stage = 0; stage < 2; stage++) {
                 if (draw->hasMasks) {
@@ -8129,6 +8183,7 @@ static RNFrameResources *rn_frame_resources(NSArray *records) {
                     }
                 }
             }
+            if (!draw->isTess && !draw->isMesh) lastResGen = draw->resourceGen;
         }
         if (!seenWork) { seenWork = YES; firstWork = idx; }
         lastWork = idx;
@@ -10012,7 +10067,6 @@ static NSString *rn_final_store_problem(RNRenderPass *pass) {
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
     if (rn_env_flags()->logBuffers) rn_log("render pass encoder on command buffer %p, thread %p", self, (void *)pthread_self());
     const NSUInteger layers = MAX(1, d.renderTargetArrayLength);
-    if ((rn_diag && getenv("RN_LOG_BUFFERS"))) rn_log("render pass encoder on command buffer %p, thread %p", self, (void *)pthread_self());
     RNRenderPass *rp = [RNRenderPass new];
     if ([d.visibilityResultBuffer isKindOfClass:[RedNaviMTLBuffer class]])
         rp->visibilityBuffer = (RedNaviMTLBuffer *)d.visibilityResultBuffer;
@@ -10260,25 +10314,33 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
     const NSUInteger na = nd ? nd : 1;               // a pass without draws still runs: its clears are done
     // Tightly pack per-draw descriptor args into one contiguous arena so high-draw passes stay in L1/L2 cache.
     NSUInteger needArgs = 1;
-    RedNaviMTLRenderPipelineState *__unsafe_unretained cntPso = nil;
-    unsigned cntPerDraw = 0;
-    for (NSUInteger k = 0; k < nd; k++) {
-        RedNaviMTLRenderPipelineState *__unsafe_unretained p = rp->draws[k].pso;
-        if (!p) continue;
-        if (p != cntPso) {
-            cntPso = p;
-            cntPerDraw = 0;
-            for (int s = 0; s < 2; s++)
-                for (unsigned i = 0; i < p->n[s]; i++)
-                    cntPerDraw += p->count[s][i] ? p->count[s][i] : 1u;
+    if (rp->singlePsoValid && rp->singlePso && nd) {
+        RedNaviMTLRenderPipelineState *__unsafe_unretained p = rp->singlePso;
+        unsigned cntPerDraw = 0;
+        for (int s = 0; s < 2; s++)
+            for (unsigned i = 0; i < p->n[s]; i++)
+                cntPerDraw += p->count[s][i] ? p->count[s][i] : 1u;
+        needArgs += (NSUInteger)cntPerDraw * nd;
+    } else {
+        RedNaviMTLRenderPipelineState *__unsafe_unretained cntPso = nil;
+        unsigned cntPerDraw = 0;
+        for (NSUInteger k = 0; k < nd; k++) {
+            RedNaviMTLRenderPipelineState *__unsafe_unretained p = rp->draws[k].pso;
+            if (!p) continue;
+            if (p != cntPso) {
+                cntPso = p;
+                cntPerDraw = 0;
+                for (int s = 0; s < 2; s++)
+                    for (unsigned i = 0; i < p->n[s]; i++)
+                        cntPerDraw += p->count[s][i] ? p->count[s][i] : 1u;
+            }
+            needArgs += cntPerDraw;
         }
-        needArgs += cntPerDraw;
     }
     RNPassScratch *scratch = rn_pass_scratch_for(na, needArgs);
     rn_vk_draw *dr = scratch ? scratch->dr : NULL;
     rn_vk_arg *argArena = scratch ? scratch->argArena : NULL;
     rn_vk_vbuf (*vbs)[RN_VK_MAX_VERTEX_BINDINGS] = scratch ? scratch->vbs : NULL;
-    if (rn_diag && getenv("RN_MAX_DRAWS") && nd > (NSUInteger)atoi(getenv("RN_MAX_DRAWS"))) nd = (NSUInteger)atoi(getenv("RN_MAX_DRAWS"));   // debugging: only the first n draws of every pass
     {   // /Users/Shared/rednavi-probe-display: what the render passes into display-sized surfaces are (which one CoreDisplay's final pass is), the first few of each kind
         static unsigned said; struct stat pst;
         if (said < 14 && rp->tex[0] && rp->tex[0]->surf && rp->tex[0]->w == 1920 && rp->tex[0]->h == 1080 && rn_diag && stat("/Users/Shared/rednavi-probe-display", &pst) == 0) {
@@ -10312,6 +10374,10 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
     rn_vk_render *prevPipeR = NULL;
     RedNaviMTLRenderPipelineState *__unsafe_unretained argCountPso = nil;
     unsigned vArgCount = 0, fArgCount = 0;
+    BOOL pHasAttachInput = NO;
+    RedNaviMTLRenderPipelineState *__unsafe_unretained prevStagePso[2] = {nil, nil};
+    uint32_t prevStageGen[2] = {0, 0};
+    rn_vk_arg *prevStageArgs[2] = {NULL, NULL};
     NSUInteger argPos = 0;
     RNUploadCache uploadCache = {0};
     for (NSUInteger k = 0; k < nd && !bad; k++) {
@@ -10342,7 +10408,7 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
                 rn_log("  %c buffer %d (offset %lu, %lu bytes left, %s): %s", st ? 'f' : 'v', i, (unsigned long)d->offs[st][i], (unsigned long)len, ((d->bufMask[st] >> i) & 1u) && d->bufs[st][i] ? "buffer" : "setBytes", hx);
             }
         }
-        if (logPass || (rn_diag && getenv("RN_LOG_DRAWS"))) {
+        if (logPass || (rn_diag && env->logDraws)) {
             char tb[400] = ""; int o = 0;
             RedNaviMTLTexture *target = rp->tex[0];
             for (int st = 0; st < 2; st++) for (int i = 0; i < RN_MTL_SLOTS; i++) if (((d->texMask[st] >> i) & 1ull) && d->texs[st][i] && o < 380) {
@@ -10354,7 +10420,7 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
             for (unsigned q = 0; q < p->nvattr && vo < 180; q++) vo += snprintf(vl + vo, sizeof(vl) - vo, " a%u=b%u+%u/f%u", p->vattr[q].location, p->vattr[q].binding, p->vattr[q].offset, p->vattr[q].format);
             for (unsigned q = 0; q < p->nvlayout && vo < 180; q++) vo += snprintf(vl + vo, sizeof(vl) - vo, " b%u:%u%s", p->vlayout[q].binding, p->vlayout[q].stride, p->vlayout[q].per_instance ? "i" : "v");
             rn_log("draw %lu: base instance %u, vertex input:%s", (unsigned long)k, d->baseInstance, vl);
-            if (getenv("RN_LOG_ARRAYS") && (d->texMask[0] & 1ull) && d->texs[0][0] && d->texs[0][0]->texel == 4) {      // debugging: the first texels of vertex texture 0
+            if (env->logArrays && (d->texMask[0] & 1ull) && d->texs[0][0] && d->texs[0][0]->texel == 4) {      // debugging: the first texels of vertex texture 0
                 const uint32_t *tv = (const uint32_t *)rn_vk_image_staging(d->texs[0][0]->img); char tx[300] = ""; int to = 0;
                 for (unsigned q = 0; q < 24 && q < d->texs[0][0]->w * d->texs[0][0]->h && to < 280; q++) to += snprintf(tx + to, sizeof(tx) - to, " %x", tv[q]);
                 rn_log("draw %lu: vertex texture 0 (%lux%lu type %ld):%s", (unsigned long)k, (unsigned long)d->texs[0][0]->w, (unsigned long)d->texs[0][0]->h, (long)d->texs[0][0]->ttype, tx);
@@ -10368,7 +10434,7 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
             for (unsigned j = 0; j < d->vertexCount && j < 12 && io < 180; j++) { unsigned v = isz == 4 ? ((const uint32_t *)ip)[j] : ((const uint16_t *)ip)[j]; io += snprintf(ix + io, sizeof(ix) - io, " %u", v); }
             rn_log("  indices (%s, offset %llu, buffer %lu bytes):%s", d->index32 ? "uint32" : "uint16", (unsigned long long)d->indexOffset, (unsigned long)d->indexBuf->len, ix);
         }
-        if (logPass || (rn_diag && getenv("RN_LOG_BUFFERS"))) {                       // debugging: what is bound at every buffer index, with the first bytes
+        if (logPass || (rn_diag && env->logBuffers)) {                       // debugging: what is bound at every buffer index, with the first bytes
             for (int st = 0; st < 2; st++) for (int i = 0; i < RN_MTL_SLOTS; i++) {
                 const uint8_t *bp = NULL; NSUInteger len = 0;
                 if (((d->bufMask[st] >> i) & 1u) && d->bufs[st][i]) { const uint8_t *raw = rn_vk_buffer_contents(d->bufs[st][i]->b); if (raw) { bp = raw + d->offs[st][i]; len = d->bufs[st][i]->len - d->offs[st][i]; } }
@@ -10416,27 +10482,42 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
             argCountPso = p;
             vArgCount = 0;
             fArgCount = 0;
+            pHasAttachInput = NO;
             for (unsigned i = 0; i < p->n[0]; i++) vArgCount += p->count[0][i] ? p->count[0][i] : 1u;
-            for (unsigned i = 0; i < p->n[1]; i++) fArgCount += p->count[1][i] ? p->count[1][i] : 1u;
+            for (unsigned i = 0; i < p->n[1]; i++) {
+                fArgCount += p->count[1][i] ? p->count[1][i] : 1u;
+                const unsigned fk = p->kind[1][i] & 0xff;
+                if (fk == RN_AIR_COLOR_INPUT || fk == RN_VK_TILE_ATTACHMENT) pHasAttachInput = YES;
+            }
         }
-        rn_vk_arg *vArgs = argArena + argPos;
-        rn_vk_arg *fArgs = vArgs + vArgCount;
+        const BOOL reuseV = !p->isTess && !p->isMesh && d->stageBindGen[0] != 0u &&
+            p == prevStagePso[0] && d->stageBindGen[0] == prevStageGen[0] && prevStageArgs[0] != NULL;
+        const BOOL reuseF = !p->isTess && !p->isMesh && !pHasAttachInput && d->stageBindGen[1] != 0u &&
+            p == prevStagePso[1] && d->stageBindGen[1] == prevStageGen[1] && prevStageArgs[1] != NULL;
+        const unsigned vAlloc = reuseV ? 0u : vArgCount;
+        const unsigned fAlloc = reuseF ? 0u : fArgCount;
+        rn_vk_arg *vArgs = reuseV ? prevStageArgs[0] : (argArena + argPos);
+        rn_vk_arg *fArgs = reuseF ? prevStageArgs[1] : (argArena + argPos + vAlloc);
         NSString *why = nil;
         if (p->isTess || p->isMesh) {
             why = rn_bind_unified_set0(vk, batch, p, d, tg, rp->nt, vArgs, temps);
         } else {
-            why = rn_bind_args(vk, batch, p->n[0], p->kind[0], p->mi[0], p->count[0],
-                d->bufMask[0], d->bytesMask[0], d->texMask[0], d->sampMask[0], d->accelMask[0],
-                d->bufs[0], d->offs[0], d->bytesPtr[0], d->bytesLen[0], d->texs[0], d->samps[0],
-                (id __unsafe_unretained const *)d->accels[0],
-                d->hasSampLod[0], d->sampLodMin[0], d->sampLodMax[0], vArgs, temps, NULL, &uploadCache);
-            if (!why) why = rn_bind_args(vk, batch, p->n[1], p->kind[1], p->mi[1], p->count[1],
-                d->bufMask[1], d->bytesMask[1], d->texMask[1], d->sampMask[1], d->accelMask[1],
-                d->bufs[1], d->offs[1], d->bytesPtr[1], d->bytesLen[1], d->texs[1], d->samps[1],
-                (id __unsafe_unretained const *)d->accels[1],
-                d->hasSampLod[1], d->sampLodMin[1], d->sampLodMax[1], fArgs, temps, NULL, &uploadCache);
+            if (!reuseV) {
+                why = rn_bind_args(vk, batch, p->n[0], p->kind[0], p->mi[0], p->count[0],
+                    d->bufMask[0], d->bytesMask[0], d->texMask[0], d->sampMask[0], d->accelMask[0],
+                    d->bufs[0], d->offs[0], d->bytesPtr[0], d->bytesLen[0], d->texs[0], d->samps[0],
+                    (id __unsafe_unretained const *)d->accels[0],
+                    d->hasSampLod[0], d->sampLodMin[0], d->sampLodMax[0], vArgs, temps, NULL, &uploadCache);
+            }
+            if (!why && !reuseF) {
+                why = rn_bind_args(vk, batch, p->n[1], p->kind[1], p->mi[1], p->count[1],
+                    d->bufMask[1], d->bytesMask[1], d->texMask[1], d->sampMask[1], d->accelMask[1],
+                    d->bufs[1], d->offs[1], d->bytesPtr[1], d->bytesLen[1], d->texs[1], d->samps[1],
+                    (id __unsafe_unretained const *)d->accels[1],
+                    d->hasSampLod[1], d->sampLodMin[1], d->sampLodMax[1], fArgs, temps, NULL, &uploadCache);
+            }
         }
-        for (unsigned i = 0, aip = 0; !why && i < p->n[1]; aip += p->count[1][i] ? p->count[1][i] : 1, i++) { // [[color(n)]] inputs read the pass's render target n; `fArgs` is per element
+        if (pHasAttachInput) for (unsigned i = 0, aip = 0; !why && i < p->n[1]; aip += p->count[1][i] ? p->count[1][i] : 1, i++) { // [[color(n)]] inputs read the pass's render target n; `fArgs` is per element
             const unsigned fk = p->kind[1][i] & 0xff;
             if (fk == RN_AIR_COLOR_INPUT) {
                 const unsigned m = p->mi[1][i];
@@ -10488,7 +10569,15 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
         out->vbufs = vbs[ndr];
         out->vargs = vArgs;
         out->fargs = fArgs;
-        argPos += (NSUInteger)vArgCount + fArgCount;
+        argPos += (NSUInteger)vAlloc + fAlloc;
+        if (!p->isTess && !p->isMesh) {
+            if (d->stageBindGen[0]) { prevStagePso[0] = p; prevStageGen[0] = d->stageBindGen[0]; prevStageArgs[0] = vArgs; }
+            if (d->stageBindGen[1] && !pHasAttachInput) { prevStagePso[1] = p; prevStageGen[1] = d->stageBindGen[1]; prevStageArgs[1] = fArgs; }
+        } else {
+            prevStagePso[0] = prevStagePso[1] = nil;
+            prevStageGen[0] = prevStageGen[1] = 0;
+            prevStageArgs[0] = prevStageArgs[1] = NULL;
+        }
         out->has_blend_color = d->hasBlendColor;
         out->has_viewport = d->hasViewport;
         out->has_scissor = d->hasScissor;
@@ -11126,7 +11215,6 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
     }
     if (env->logBuffers) {
         unsigned dumped = 0;
-    if ((rn_diag && getenv("RN_LOG_BUFFERS")))
         for (id rec in records) if ([rec isKindOfClass:[RNRenderPass class]]) {
             RNRenderPass *rp = rec;
             for (uint32_t di = 0; di < rp->drawCount; di++) {
@@ -12018,6 +12106,41 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
                 frame->batchSubmitted = YES;
                 if (frameWaiters || synchronousWaiters) [frameCondition broadcast];
                 [frameCondition unlock];
+                const BOOL simpleRetire = !asyncDma && !asyncExportTex.count && !renderUploads.count &&
+                    !surfWritten.count && !self->legacyFrame && !scanoutCount && !noCopy.count &&
+                    !self->presents.count && !allowTrace;
+                if (simpleRetire) {
+                    // Fast retirement closure for pure GPU batches: avoids heap-copying
+                    // finishHandoff/finishHostExports and __block forwarding structs per CB.
+                    void (^runRetire)(void) = ^{
+                        @autoreleasepool {
+#ifdef RN_MTL_OFFSCREEN_TEST
+                            const char *delay = getenv("RN_MTL_TEST_RETIRE_DELAY_MS");
+                            if (delay) usleep((useconds_t)MIN(strtoul(delay, NULL, 10), 1000ul) * 1000u);
+#endif
+                            const int result = rn_vk_render_batch_retire(renderBatch);
+                            if (result) {
+                                frameOverlapDisabled = true;
+                                [self fail:[NSString stringWithFormat:@"render submission failed (%d)", result]];
+                            }
+                            if (!result && rn_frame_dependency_failed(frame)) [self fail:@"a GPU dependency's producer failed"];
+                            if (result == RN_VK_UNCONFIRMED || rn_vk_device_quarantined(vk)) {
+                                if (self->st != MTLCommandBufferStatusError) [self fail:@"GPU completion could not be confirmed"];
+                                rn_quarantine_retain_object(self, NO, 0);
+                            }
+                            atomic_store(&frame->gpuFailed, self->st == MTLCommandBufferStatusError);
+                            if (!atomic_load(&frame->gpuFailed))
+                                for (id signal in frame->trailingSignals) rn_frame_publish_signal(signal);
+                            frame->gpuPredecessors = nil;
+                            self->kernelEndTime_ = rn_now_sec();
+                            self->gpuEndTime_ = self->kernelEndTime_;
+                            [self publishCompletion];
+                            rn_frame_leave(frame);
+                        }
+                    };
+                    [self scheduleDeferredRetirement:runRetire frame:frame];
+                    return YES;
+                }
                 __block RNDmaImport *retiredDma = asyncDma;
                 void (^runRetire)(void) = ^{
                     @autoreleasepool {

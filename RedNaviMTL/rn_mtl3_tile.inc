@@ -405,6 +405,8 @@ static RedNaviMTLRenderPipelineState *rn_tile_pso_from_descriptor(id<MTLDevice> 
         pre->retainedSet = pass->retainedSet;
         pre->timestamps = pass->timestamps;
         pre->hasICBDraws = pass->hasICBDraws;
+        pre->singlePsoValid = pass->singlePsoValid;
+        pre->singlePso = pass->singlePso;
         // Reset pass to continue loading after the tile dispatch (preserve depth & stencil across split).
         pass->clearDepth = pass->clearStencil = NO;
         pass->depth.clear_depth = pass->depth.clear_stencil = 0;
@@ -419,6 +421,8 @@ static RedNaviMTLRenderPipelineState *rn_tile_pso_from_descriptor(id<MTLDevice> 
         pass->lastRetained = NULL;
         pass->timestamps = nil;
         pass->hasICBDraws = NO;
+        pass->singlePsoValid = NO;
+        pass->singlePso = nil;
         if (pass->icbRangeReads) { [cb->records addObjectsFromArray:pass->icbRangeReads]; pass->icbRangeReads = nil; }
         [cb->records addObject:pre];
     }

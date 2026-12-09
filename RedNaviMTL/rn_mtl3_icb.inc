@@ -920,6 +920,8 @@ static NSString * _Nullable rn_icb_expand_pass(RNRenderPass *pass) {
             dst->icb = nil;
             dst->icbSlot = 0;
             dst->resolvedPipe = NULL;
+            dst->stageBindGen[0] = dst->stageBindGen[1] = 0;
+            dst->resourceGen = 0;
             dst->barrierBefore = first ? tmpl.barrierBefore : NO;
             first = NO;
             NSString *problem = rn_icb_apply_draw(pass, dst, cmd, desc, dev);
@@ -935,6 +937,8 @@ static NSString * _Nullable rn_icb_expand_pass(RNRenderPass *pass) {
     pass->drawCount = out;
     pass->drawCap = total;
     pass->hasICBDraws = NO;
+    pass->singlePsoValid = NO;
+    pass->singlePso = nil;
     return nil;
 }
 

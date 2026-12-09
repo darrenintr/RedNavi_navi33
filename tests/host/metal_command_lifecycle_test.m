@@ -6916,6 +6916,95 @@ static void test_vm_cache_and_render_area_descriptor(void) {
     assert(rp2 && rp2->areaW == 20 && rp2->areaH == 0);
 }
 
+static void test_draw_stage_and_resource_generations(void) {
+    RedNaviMTLTexture *color = [RedNaviMTLTexture new];
+    color->w = 64; color->h = 64; color->d = 1; color->levels = 1; color->alen = 1;
+    color->samples = 1; color->texel = 4; color->blockDim = 1; color->pf = MTLPixelFormatBGRA8Unorm;
+    color->storageMode_ = MTLStorageModePrivate;
+    color->usage_ = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+
+    RedNaviMTLTexture *texA = [RedNaviMTLTexture new];
+    texA->w = 16; texA->h = 16; texA->d = 1; texA->levels = 1; texA->alen = 1;
+    texA->samples = 1; texA->texel = 4; texA->blockDim = 1; texA->pf = MTLPixelFormatRGBA8Unorm;
+    texA->storageMode_ = MTLStorageModePrivate;
+
+    RedNaviMTLTexture *texB = [RedNaviMTLTexture new];
+    texB->w = 16; texB->h = 16; texB->d = 1; texB->levels = 1; texB->alen = 1;
+    texB->samples = 1; texB->texel = 4; texB->blockDim = 1; texB->pf = MTLPixelFormatRGBA8Unorm;
+    texB->storageMode_ = MTLStorageModePrivate;
+
+    RedNaviMTLBuffer *bufA = [RedNaviMTLBuffer new];
+    bufA->len = 4096;
+    RedNaviMTLBuffer *bufB = [RedNaviMTLBuffer new];
+    bufB->len = 4096;
+
+    RedNaviMTLRenderPipelineState *psoA = [RedNaviMTLRenderPipelineState new];
+    RedNaviMTLRenderPipelineState *psoB = [RedNaviMTLRenderPipelineState new];
+
+    RedNaviMTLCommandBuffer *cb = rn_test_command_buffer();
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = (id<MTLTexture>)color;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    assert(enc != nil);
+
+    uint32_t v0[4] = {1, 2, 3, 4}, v1[4] = {5, 6, 7, 8}, f0[4] = {9, 10, 11, 12};
+    [enc setRenderPipelineState:(id<MTLRenderPipelineState>)psoA];
+    [enc setVertexBuffer:(id<MTLBuffer>)bufA offset:0 atIndex:1];
+    [enc setFragmentTexture:(id<MTLTexture>)texA atIndex:0];
+    [enc setVertexBytes:v0 length:sizeof(v0) atIndex:0];
+    [enc setFragmentBytes:f0 length:sizeof(f0) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+
+    // Identical fragment bytes + changing vertex bytes + vertex buffer offset change:
+    // stageBindGen[0] advances, stageBindGen[1] and resourceGen stay unchanged.
+    [enc setVertexBytes:v1 length:sizeof(v1) atIndex:0];
+    [enc setFragmentBytes:f0 length:sizeof(f0) atIndex:0];
+    [enc setVertexBufferOffset:256 atIndex:1];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+
+    // Changing fragment texture advances stageBindGen[1] and resourceGen.
+    [enc setFragmentTexture:(id<MTLTexture>)texB atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+
+    // Changing vertex buffer + pipeline advances resourceGen and invalidates singlePsoValid.
+    [enc setVertexBuffer:(id<MTLBuffer>)bufB offset:0 atIndex:1];
+    [enc setRenderPipelineState:(id<MTLRenderPipelineState>)psoB];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    [enc endEncoding];
+
+    RNRenderPass *rp = cb->records.lastObject;
+    assert(rp && rp->drawCount == 4);
+    assert(!rp->singlePsoValid);
+    assert(rp->draws[0].stageBindGen[0] != 0 && rp->draws[0].stageBindGen[1] != 0 && rp->draws[0].resourceGen != 0);
+    assert(rp->draws[1].stageBindGen[0] != rp->draws[0].stageBindGen[0]);
+    assert(rp->draws[1].stageBindGen[1] == rp->draws[0].stageBindGen[1]);
+    assert(rp->draws[1].resourceGen == rp->draws[0].resourceGen);
+    assert(rp->draws[2].stageBindGen[1] != rp->draws[1].stageBindGen[1]);
+    assert(rp->draws[2].resourceGen != rp->draws[1].resourceGen);
+    assert(rp->draws[3].stageBindGen[0] != rp->draws[2].stageBindGen[0]);
+    assert(rp->draws[3].resourceGen != rp->draws[2].resourceGen);
+
+    RNFrameResources *frame = rn_frame_resources(cb->records);
+    assert(frame != nil);
+    assert([frame->writes containsObject:color]);
+    assert([frame->reads containsObject:bufA] && [frame->reads containsObject:bufB]);
+    assert([frame->reads containsObject:texA] && [frame->reads containsObject:texB]);
+
+    // Single-PSO pass must preserve singlePsoValid == YES and singlePso == psoA.
+    RedNaviMTLCommandBuffer *cb2 = rn_test_command_buffer();
+    id<MTLRenderCommandEncoder> enc2 = [cb2 renderCommandEncoderWithDescriptor:rpd];
+    [enc2 setRenderPipelineState:(id<MTLRenderPipelineState>)psoA];
+    [enc2 setVertexBytes:v0 length:sizeof(v0) atIndex:0];
+    [enc2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc2 setVertexBytes:v1 length:sizeof(v1) atIndex:0];
+    [enc2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc2 endEncoding];
+    RNRenderPass *rpSingle = cb2->records.lastObject;
+    assert(rpSingle && rpSingle->drawCount == 2 && rpSingle->singlePsoValid && rpSingle->singlePso == psoA);
+}
+
 int main(int argc, char **argv, char **envp) {
     if (argc == 3 && (!strcmp(argv[1], "--video-plane-import") || !strcmp(argv[1], "--video-plane-import-radv")))
         return video_plane_import_main(argv[2], !strcmp(argv[1], "--video-plane-import-radv"));
@@ -7115,6 +7204,7 @@ int main(int argc, char **argv, char **envp) {
         test_async_compute_frame_reservation();
         test_merged_mtl3_bugfix_regressions();
         test_vm_cache_and_render_area_descriptor();
+        test_draw_stage_and_resource_generations();
         puts("Metal callbacks, frame conflicts, event boundaries, 4K IOSurface damage, gate policy, lazy VT bridge, and IOSurface alive probe: PASS");
     }
     return 0;
