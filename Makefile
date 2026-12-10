@@ -345,7 +345,19 @@ endif
 ifneq ($(strip $(RN_AIR_NATIVE_SOURCE_HASH)),)
 $(MTLBUNDLE): $(RN_AIR_DIR)/librn_air2spirv.dylib tools/rn_air_verify.py
 endif
-$(MTLBUNDLE): Makefile $(RN_FFMPEG_LIBS) RedNaviMTL/plugin.m RedNaviMTL/compute.m $(wildcard RedNaviMTL/rn_mtl3*.inc RedNaviMTL/rn_mtl4*.inc RedNaviMTL/rn_vk*.inc) RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_vk_video_encode.c RedNaviVideo/rn_vk_video_encode.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_layout.h RedNaviVideo/rn_video_shared_surface.h $(wildcard RedNaviMTL/*.h) RedNavi/rn_uapi.h $(wildcard RedNaviMTL/licenses/*.txt) RedNaviMTL/Info.plist RedNaviMTL/allowlist.txt $(wildcard $(RN_RADV_DYLIB) $(addprefix $(RN_AIR_DIR)/,$(RN_AIR_FILES) $(RN_AIR_LEGACY_FILES)))
+$(OUT)/libvulkan.1.dylib: mesa-bridge/tools/rn_vk_loader_shim.c mesa-bridge/tools/rn_vk_loader_exports.inc
+	@mkdir -p $(OUT) $(OUT)/vk
+	clang -std=c11 -O2 -Wall -Wextra -Werror -dynamiclib -arch x86_64 -mmacosx-version-min=12.0 -fvisibility=hidden \
+		-install_name @rpath/libvulkan.1.dylib -Ibuild/toolchain/vulkan-headers/include \
+		mesa-bridge/tools/rn_vk_loader_shim.c -o $@
+	$(call SIGN,$@)
+	cp $@ $(OUT)/vk/libvulkan.1.dylib
+	$(call SIGN,$(OUT)/vk/libvulkan.1.dylib)
+
+.PHONY: vk-loader-shim
+vk-loader-shim: $(OUT)/libvulkan.1.dylib
+
+$(MTLBUNDLE): Makefile $(OUT)/libvulkan.1.dylib $(RN_FFMPEG_LIBS) RedNaviMTL/plugin.m RedNaviMTL/compute.m $(wildcard RedNaviMTL/rn_mtl3*.inc RedNaviMTL/rn_mtl4*.inc RedNaviMTL/rn_vk*.inc) RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_vk_video_encode.c RedNaviVideo/rn_vk_video_encode.h RedNaviVideo/rn_venc_csc_spv.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_layout.h RedNaviVideo/rn_video_shared_surface.h $(wildcard RedNaviMTL/*.h) RedNavi/rn_uapi.h $(wildcard RedNaviMTL/licenses/*.txt) RedNaviMTL/Info.plist RedNaviMTL/allowlist.txt $(wildcard $(RN_RADV_DYLIB) $(addprefix $(RN_AIR_DIR)/,$(RN_AIR_FILES) $(RN_AIR_LEGACY_FILES)))
 	@if [ -f "$(RN_AIR_DIR)/librn_air2spirv.dylib" ]; then \
 	  h=$$(/usr/bin/shasum -a 256 "$(RN_AIR_DIR)/librn_air2spirv.dylib" | cut -d' ' -f1); \
 	  if [ -n "$(RN_AIR_NATIVE_SOURCE_HASH)" ]; then \
@@ -362,6 +374,7 @@ $(MTLBUNDLE): Makefile $(RN_FFMPEG_LIBS) RedNaviMTL/plugin.m RedNaviMTL/compute.
 	cp RedNaviMTL/Info.plist $(MTLBUNDLE)/Contents/Info.plist
 	@if [ "$(RN_MTL_OFFSCREEN_TEST)" = 1 ]; then plutil -replace CFBundleIdentifier -string org.rednavi.RedNaviMTLPreflight $(MTLBUNDLE)/Contents/Info.plist; fi
 	@if [ -f $(RN_RADV_DYLIB) ]; then mkdir -p $(MTLBUNDLE)/Contents/Resources/vk; cp $(RN_RADV_DYLIB) $(MTLBUNDLE)/Contents/Resources/vk/libvulkan_radeon.dylib; $(call SIGN,$(MTLBUNDLE)/Contents/Resources/vk/libvulkan_radeon.dylib); else echo "no RADV at $(RN_RADV_DYLIB): the bundle gets no ICD"; fi
+	@if [ -f $(OUT)/libvulkan.1.dylib ]; then mkdir -p $(MTLBUNDLE)/Contents/Resources/vk; cp $(OUT)/libvulkan.1.dylib $(MTLBUNDLE)/Contents/Resources/vk/libvulkan.1.dylib; $(call SIGN,$(MTLBUNDLE)/Contents/Resources/vk/libvulkan.1.dylib); fi
 	@mkdir -p $(MTLBUNDLE)/Contents/Resources/vk
 	@set -e; files="$(RN_AIR_FILES)"; mode="none"; \
 	if [ -f "$(RN_AIR_DIR)/librn_air2spirv.dylib" ]; then \
@@ -872,6 +885,11 @@ endif
 	./build/navi33_dcn_display_features_test
 	$(CC) -std=c11 -Wall -Wextra -Werror -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo tests/host/rn_vk_video_encode_test.c RedNaviVideo/rn_vk_video_encode.c -o build/rn_vk_video_encode_test
 	./build/rn_vk_video_encode_test
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -dynamiclib -fvisibility=hidden -Ibuild/toolchain/vulkan-headers/include mesa-bridge/tools/rn_vk_loader_shim.c -o build/libvulkan.1.test.dylib
+	@for sym in _vkCreateInstance _vkCreateDevice _vkQueueSubmit2 _vkCmdBeginRendering _vkCopyMemoryToImage _vkCmdPushDescriptorSet _vkCreateMetalSurfaceEXT _vkCreateMacOSSurfaceMVK _vkCreateSwapchainKHR; do \
+		nm -gU build/libvulkan.1.test.dylib | grep -q " $$sym$$" || { echo "missing loader shim export $$sym"; exit 1; }; \
+	done
+	@rm -f build/libvulkan.1.test.dylib
 	$(CC) -std=c11 -Wall -Wextra -Werror -IRedNaviMTL tests/host/rn_air_abi_test.c -o build/rn_air_abi_test
 	./build/rn_air_abi_test
 	python3 -m unittest discover -s tests/host -p 'rn_repo_lint_test.py'
@@ -925,7 +943,7 @@ test-metal-pipeline: build/metal_pipeline_test
 	python3 tests/host/metal_pipeline_trace_test.py $<
 
 # This harness catches validation exceptions and checks ownership after unwinding.
-build/metal_command_lifecycle_test: tests/host/metal_command_lifecycle_test.m Makefile tests/host/metal_hazard_graph.h tests/host/metal_swiftshader_guard.h mesa-bridge/test/vk_draw_spv.h RedNaviMTL/compute.m $(wildcard RedNaviMTL/rn_mtl3*.inc RedNaviMTL/rn_mtl4*.inc RedNaviMTL/rn_vk*.inc) RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_vk_video_encode.c RedNaviVideo/rn_vk_video_encode.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_shared_surface.h $(wildcard RedNaviMTL/*.h)
+build/metal_command_lifecycle_test: tests/host/metal_command_lifecycle_test.m Makefile tests/host/metal_hazard_graph.h tests/host/metal_swiftshader_guard.h mesa-bridge/test/vk_draw_spv.h RedNaviMTL/compute.m $(wildcard RedNaviMTL/rn_mtl3*.inc RedNaviMTL/rn_mtl4*.inc RedNaviMTL/rn_vk*.inc) RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_vk_video_encode.c RedNaviVideo/rn_vk_video_encode.h RedNaviVideo/rn_venc_csc_spv.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_shared_surface.h $(wildcard RedNaviMTL/*.h)
 	@mkdir -p build
 	$(CC) $(MTL_OBJCFLAGS) $(MTL_VIDEO_CFLAGS) -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo -IRedNaviMTL $< RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video_encode.c \
 		-framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework CoreGraphics -framework ImageIO -framework VideoToolbox -framework CoreMedia -framework CoreVideo -lcompression -o $@

@@ -11,13 +11,27 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <assert.h>
+#import <dlfcn.h>
 #import <stdio.h>
 #import <string.h>
+
+@interface RNFakeNSScreen : NSObject
+@property (nonatomic, copy) NSDictionary *deviceDescription;
+@end
+@implementation RNFakeNSScreen
+@end
+
+@interface RNFakeNSWindow : NSObject
+@property (nonatomic, strong) RNFakeNSScreen *screen;
+@end
+@implementation RNFakeNSWindow
+@end
 
 @interface RNFakeNSView : NSObject
 @property (nonatomic, assign) BOOL wantsLayer;
 @property (nonatomic, strong) CALayer *layer;
 @property (nonatomic, assign) CGRect bounds;
+@property (nonatomic, strong) RNFakeNSWindow *window;
 @end
 
 @implementation RNFakeNSView
@@ -259,6 +273,65 @@ int main(void)
         }
         rn_wsi_metal_swapchain_destroy(concSc);
         rn_wsi_metal_surface_destroy(viewSurf);
+
+        // 10. Verify per-window CGDirectDisplayID resolution, CVDisplayLink lifecycle,
+        //     bounded wait_vsync, and MAILBOX frame drop tracking.
+        typedef uint32_t (*cg_main_fn)(void);
+        cg_main_fn cgMain = (cg_main_fn)dlsym(RTLD_DEFAULT, "CGMainDisplayID");
+        const uint32_t mainDisp = cgMain ? cgMain() : 0u;
+        const uint32_t kFakeDisp = 0x524e3031u;
+
+        RNFakeNSScreen *fakeScreen = [[RNFakeNSScreen alloc] init];
+        fakeScreen.deviceDescription = @{ @"NSScreenNumber": @(kFakeDisp) };
+        RNFakeNSWindow *fakeWin = [[RNFakeNSWindow alloc] init];
+        fakeWin.screen = fakeScreen;
+        RNFakeNSView *dispView = [[RNFakeNSView alloc] init];
+        dispView.bounds = CGRectMake(0, 0, 640, 360);
+        dispView.window = fakeWin;
+        CAMetalLayer *dispLayer = [CAMetalLayer layer];
+        dispLayer.bounds = dispView.bounds;
+        dispLayer.delegate = (id<CALayerDelegate>)dispView;
+        dispView.layer = dispLayer;
+        dispView.wantsLayer = YES;
+
+        struct rn_wsi_metal_surface *dispSurf = NULL;
+        assert(rn_wsi_metal_surface_create((__bridge const void *)dispLayer, &dispSurf) == RN_WSI_SUCCESS);
+        struct rn_wsi_metal_swapchain_desc vsDesc = {
+            .width = 640,
+            .height = 360,
+            .image_count = 3,
+            .vk_format = RN_WSI_VK_FORMAT_B8G8R8A8_UNORM,
+            .color_space = RN_WSI_COLOR_SPACE_SRGB_NONLINEAR,
+            .present_mode = RN_WSI_PRESENT_MODE_MAILBOX,
+            .disable_fifo_pace = false,
+        };
+        struct rn_wsi_metal_swapchain *vsSc = NULL;
+        assert(rn_wsi_metal_swapchain_create(dispSurf, &vsDesc, &vsSc) == RN_WSI_SUCCESS);
+        assert(rn_wsi_metal_swapchain_display_id(vsSc) == kFakeDisp);
+        rn_wsi_metal_swapchain_destroy(vsSc);
+
+        // Now point the fake window at the real main display (when available) and test live CVDisplayLink + MAILBOX drop.
+        fakeScreen.deviceDescription = @{ @"NSScreenNumber": @(mainDisp) };
+        assert(rn_wsi_metal_swapchain_create(dispSurf, &vsDesc, &vsSc) == RN_WSI_SUCCESS);
+        assert(rn_wsi_metal_swapchain_display_id(vsSc) == mainDisp);
+        // Bounded VSync wait must never hang (whether CVDisplayLink fires or falls back).
+        assert(rn_wsi_metal_swapchain_wait_vsync(vsSc) == RN_WSI_SUCCESS);
+        // Simulate MAILBOX supersede: acquire 2 images, drop first, present second.
+        uint32_t m0 = 99, m1 = 99;
+        assert(rn_wsi_metal_swapchain_acquire(vsSc, &m0) == RN_WSI_SUCCESS);
+        assert(rn_wsi_metal_swapchain_acquire(vsSc, &m1) == RN_WSI_SUCCESS);
+        assert(rn_wsi_metal_swapchain_release_image(vsSc, m0) == RN_WSI_SUCCESS);
+        rn_wsi_metal_swapchain_record_drop(vsSc);
+        assert(rn_wsi_metal_swapchain_dropped_count(vsSc) == 1ull);
+        assert(rn_wsi_metal_swapchain_present(vsSc, m1) == RN_WSI_SUCCESS);
+        assert(rn_wsi_metal_swapchain_present_count(vsSc) == 1ull);
+        // Switching to IMMEDIATE stops CVDisplayLink cleanly.
+        assert(rn_wsi_metal_swapchain_set_present_mode(vsSc, RN_WSI_PRESENT_MODE_IMMEDIATE) == RN_WSI_SUCCESS);
+        assert(!rn_wsi_metal_swapchain_vsync_active(vsSc));
+        // Switching back to FIFO re-enables VSync and destroys cleanly with no deadlock.
+        assert(rn_wsi_metal_swapchain_set_present_mode(vsSc, RN_WSI_PRESENT_MODE_FIFO) == RN_WSI_SUCCESS);
+        rn_wsi_metal_swapchain_destroy(vsSc);
+        rn_wsi_metal_surface_destroy(dispSurf);
     }
 
     puts("wsi_darwin_metal_test: PASS");

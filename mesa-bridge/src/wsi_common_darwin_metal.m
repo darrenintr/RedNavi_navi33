@@ -69,6 +69,15 @@ struct rn_wsi_metal_swapchain {
     struct rn_wsi_metal_surface *surface;
     pthread_mutex_t lock;
     pthread_cond_t avail_cond;
+    pthread_mutex_t vblank_lock;
+    pthread_cond_t vblank_cond;
+    void *display_link;
+    uint32_t display_id;
+    uint64_t vblank_seq;
+    uint64_t last_presented_vblank;
+    uint64_t last_vblank_ns;
+    bool vblank_active;
+    bool vblank_stopping;
     uint32_t width;
     uint32_t height;
     uint32_t vk_format;
@@ -80,6 +89,7 @@ struct rn_wsi_metal_swapchain {
     uint32_t next_acquire;
     int displayed_index;
     uint64_t present_count;
+    uint64_t dropped_count;
     uint64_t last_present_ns;
     uint64_t refresh_period_ns;
     bool disable_fifo_pace;
@@ -98,30 +108,205 @@ static uint64_t rn_wsi_now_ns(void)
     return clock_gettime_nsec_np(CLOCK_MONOTONIC);
 }
 
-static uint64_t rn_wsi_query_refresh_period_ns(void)
+// Dynamically loaded CoreVideo CVDisplayLink API (avoids forcing extra Mesa link flags).
+typedef struct {
+    int64_t timeValue;
+    int32_t timeScale;
+    int32_t flags;
+} rn_cv_time_t;
+
+typedef int32_t (*rn_cv_dl_cb_t)(void *displayLink, const void *inNow, const void *inOutputTime,
+                                 uint64_t flagsIn, uint64_t *flagsOut, void *userInfo);
+typedef int32_t (*rn_cv_dl_create_fn)(uint32_t displayID, void **outLink);
+typedef int32_t (*rn_cv_dl_set_disp_fn)(void *link, uint32_t displayID);
+typedef int32_t (*rn_cv_dl_set_cb_fn)(void *link, rn_cv_dl_cb_t cb, void *userInfo);
+typedef int32_t (*rn_cv_dl_start_fn)(void *link);
+typedef int32_t (*rn_cv_dl_stop_fn)(void *link);
+typedef void (*rn_cv_dl_release_fn)(void *link);
+typedef rn_cv_time_t (*rn_cv_dl_period_fn)(void *link);
+
+static pthread_once_t g_cv_once = PTHREAD_ONCE_INIT;
+static struct {
+    rn_cv_dl_create_fn create_with_cg;
+    rn_cv_dl_set_disp_fn set_cg_display;
+    rn_cv_dl_set_cb_fn set_callback;
+    rn_cv_dl_start_fn start;
+    rn_cv_dl_stop_fn stop;
+    rn_cv_dl_release_fn release;
+    rn_cv_dl_period_fn nominal_period;
+    bool loaded;
+} g_cv;
+
+static void rn_wsi_load_corevideo(void)
+{
+    void *h = dlopen("/System/Library/Frameworks/CoreVideo.framework/CoreVideo", RTLD_LAZY | RTLD_LOCAL);
+    if (!h)
+        h = RTLD_DEFAULT;
+    g_cv.create_with_cg = (rn_cv_dl_create_fn)dlsym(h, "CVDisplayLinkCreateWithCGDisplay");
+    g_cv.set_cg_display = (rn_cv_dl_set_disp_fn)dlsym(h, "CVDisplayLinkSetCurrentCGDisplay");
+    g_cv.set_callback = (rn_cv_dl_set_cb_fn)dlsym(h, "CVDisplayLinkSetOutputCallback");
+    g_cv.start = (rn_cv_dl_start_fn)dlsym(h, "CVDisplayLinkStart");
+    g_cv.stop = (rn_cv_dl_stop_fn)dlsym(h, "CVDisplayLinkStop");
+    g_cv.release = (rn_cv_dl_release_fn)dlsym(h, "CVDisplayLinkRelease");
+    g_cv.nominal_period = (rn_cv_dl_period_fn)dlsym(h, "CVDisplayLinkGetNominalOutputVideoRefreshPeriod");
+    g_cv.loaded = (g_cv.create_with_cg && g_cv.set_callback && g_cv.start && g_cv.stop && g_cv.release);
+}
+
+static uint32_t rn_wsi_main_display_id(void)
+{
+    typedef uint32_t (*cg_main_display_fn)(void);
+    cg_main_display_fn main_display = (cg_main_display_fn)dlsym(RTLD_DEFAULT, "CGMainDisplayID");
+    return main_display ? main_display() : 0u;
+}
+
+static uint32_t rn_wsi_resolve_display_id(CALayer *root_layer)
+{
+    if (root_layer) {
+        id del = root_layer.delegate;
+        if (del && [del respondsToSelector:@selector(window)]) {
+            id win = ((id (*)(id, SEL))objc_msgSend)(del, @selector(window));
+            if (win && [win respondsToSelector:@selector(screen)]) {
+                id scr = ((id (*)(id, SEL))objc_msgSend)(win, @selector(screen));
+                if (scr && [scr respondsToSelector:@selector(deviceDescription)]) {
+                    NSDictionary *dd = ((NSDictionary * (*)(id, SEL))objc_msgSend)(scr, @selector(deviceDescription));
+                    id num = dd ? dd[@"NSScreenNumber"] : nil;
+                    if (num && [num respondsToSelector:@selector(unsignedIntValue)]) {
+                        uint32_t did = ((uint32_t (*)(id, SEL))objc_msgSend)(num, @selector(unsignedIntValue));
+                        if (did != 0u)
+                            return did;
+                    }
+                }
+            }
+        }
+    }
+    return rn_wsi_main_display_id();
+}
+
+static uint64_t rn_wsi_query_refresh_period_ns(uint32_t display_id, void *display_link)
 {
     const char *env = getenv("RN_WSI_NO_FIFO_PACE");
     if (env && strcmp(env, "0") != 0)
         return 0ull;
-    typedef uint32_t (*cg_main_display_fn)(void);
     typedef void *(*cg_copy_mode_fn)(uint32_t);
     typedef double (*cg_mode_hz_fn)(void *);
     typedef void (*cg_mode_release_fn)(void *);
-    cg_main_display_fn main_display = (cg_main_display_fn)dlsym(RTLD_DEFAULT, "CGMainDisplayID");
     cg_copy_mode_fn copy_mode = (cg_copy_mode_fn)dlsym(RTLD_DEFAULT, "CGDisplayCopyDisplayMode");
     cg_mode_hz_fn mode_hz = (cg_mode_hz_fn)dlsym(RTLD_DEFAULT, "CGDisplayModeGetRefreshRate");
     cg_mode_release_fn mode_release = (cg_mode_release_fn)dlsym(RTLD_DEFAULT, "CGDisplayModeRelease");
     double hz = 0.0;
-    if (main_display && copy_mode && mode_hz && mode_release) {
-        void *mode = copy_mode(main_display());
+    const uint32_t did = display_id ? display_id : rn_wsi_main_display_id();
+    if (did != 0u && copy_mode && mode_hz && mode_release) {
+        void *mode = copy_mode(did);
         if (mode) {
             hz = mode_hz(mode);
             mode_release(mode);
         }
     }
+    if ((hz < 24.0 || hz > 480.0) && display_link && g_cv.nominal_period) {
+        rn_cv_time_t pt = g_cv.nominal_period(display_link);
+        if (pt.timeValue > 0 && pt.timeScale > 0 && !(pt.flags & 1)) {
+            hz = (double)pt.timeScale / (double)pt.timeValue;
+        }
+    }
     if (hz < 24.0 || hz > 480.0)
         hz = 60.0;
     return (uint64_t)(1000000000.0 / hz);
+}
+
+static int32_t rn_wsi_vblank_callback(void *displayLink, const void *inNow, const void *inOutputTime,
+                                      uint64_t flagsIn, uint64_t *flagsOut, void *userInfo)
+{
+    (void)displayLink;
+    (void)inNow;
+    (void)inOutputTime;
+    (void)flagsIn;
+    (void)flagsOut;
+    struct rn_wsi_metal_swapchain *sc = (struct rn_wsi_metal_swapchain *)userInfo;
+    if (!sc)
+        return 0;
+    pthread_mutex_lock(&sc->vblank_lock);
+    sc->vblank_seq++;
+    sc->last_vblank_ns = rn_wsi_now_ns();
+    pthread_cond_broadcast(&sc->vblank_cond);
+    pthread_mutex_unlock(&sc->vblank_lock);
+    return 0;
+}
+
+static void rn_wsi_stop_display_link(struct rn_wsi_metal_swapchain *sc)
+{
+    if (!sc)
+        return;
+    pthread_mutex_lock(&sc->vblank_lock);
+    void *link = sc->display_link;
+    sc->display_link = NULL;
+    sc->vblank_active = false;
+    sc->vblank_stopping = true;
+    pthread_cond_broadcast(&sc->vblank_cond);
+    pthread_mutex_unlock(&sc->vblank_lock);
+    if (link) {
+        if (g_cv.stop)
+            g_cv.stop(link);
+        if (g_cv.release)
+            g_cv.release(link);
+    }
+}
+
+static void rn_wsi_sync_display_link(struct rn_wsi_metal_swapchain *sc, uint32_t display_id, bool want_vsync)
+{
+    if (!sc)
+        return;
+    const char *env = getenv("RN_WSI_NO_FIFO_PACE");
+    if (env && strcmp(env, "0") != 0)
+        want_vsync = false;
+    if (sc->disable_fifo_pace)
+        want_vsync = false;
+
+    if (!want_vsync) {
+        rn_wsi_stop_display_link(sc);
+        return;
+    }
+
+    pthread_once(&g_cv_once, rn_wsi_load_corevideo);
+    if (!g_cv.loaded || display_id == 0u)
+        return;
+
+    pthread_mutex_lock(&sc->vblank_lock);
+    void *existing = sc->display_link;
+    const uint32_t cur_id = sc->display_id;
+    pthread_mutex_unlock(&sc->vblank_lock);
+
+    if (existing) {
+        if (cur_id != display_id && g_cv.set_cg_display) {
+            if (g_cv.set_cg_display(existing, display_id) == 0) {
+                pthread_mutex_lock(&sc->vblank_lock);
+                sc->display_id = display_id;
+                pthread_mutex_unlock(&sc->vblank_lock);
+            }
+        }
+        return;
+    }
+
+    void *link = NULL;
+    if (g_cv.create_with_cg(display_id, &link) != 0 || !link)
+        return;
+    if (g_cv.set_callback(link, rn_wsi_vblank_callback, sc) != 0) {
+        g_cv.release(link);
+        return;
+    }
+    pthread_mutex_lock(&sc->vblank_lock);
+    sc->vblank_stopping = false;
+    sc->display_link = link;
+    sc->display_id = display_id;
+    pthread_mutex_unlock(&sc->vblank_lock);
+
+    if (g_cv.start(link) != 0) {
+        rn_wsi_stop_display_link(sc);
+        return;
+    }
+    pthread_mutex_lock(&sc->vblank_lock);
+    if (sc->display_link == link && !sc->vblank_stopping)
+        sc->vblank_active = true;
+    pthread_mutex_unlock(&sc->vblank_lock);
 }
 
 static void rn_wsi_layer_set_edr(CALayer *layer, BOOL enable)
@@ -559,6 +744,8 @@ int rn_wsi_metal_swapchain_create(struct rn_wsi_metal_surface *surface,
 
     pthread_mutex_init(&sc->lock, NULL);
     pthread_cond_init(&sc->avail_cond, NULL);
+    pthread_mutex_init(&sc->vblank_lock, NULL);
+    pthread_cond_init(&sc->vblank_cond, NULL);
     sc->surface = surface;
     sc->width = width;
     sc->height = height;
@@ -570,7 +757,16 @@ int rn_wsi_metal_swapchain_create(struct rn_wsi_metal_surface *surface,
     sc->image_count = image_count;
     sc->displayed_index = -1;
     sc->disable_fifo_pace = desc->disable_fifo_pace;
-    sc->refresh_period_ns = desc->disable_fifo_pace ? 0ull : rn_wsi_query_refresh_period_ns();
+
+    pthread_mutex_lock(&surface->lock);
+    sc->display_id = rn_wsi_resolve_display_id(surface->root_layer);
+    pthread_mutex_unlock(&surface->lock);
+    const bool want_vsync =
+        (desc->present_mode == RN_WSI_PRESENT_MODE_FIFO || desc->present_mode == RN_WSI_PRESENT_MODE_MAILBOX);
+    rn_wsi_sync_display_link(sc, sc->display_id, want_vsync);
+    sc->refresh_period_ns = desc->disable_fifo_pace
+                                ? 0ull
+                                : rn_wsi_query_refresh_period_ns(sc->display_id, sc->display_link);
 
     @autoreleasepool {
         bool wants_edr = false;
@@ -586,7 +782,10 @@ int rn_wsi_metal_swapchain_create(struct rn_wsi_metal_surface *surface,
         for (uint32_t i = 0; i < image_count; i++) {
             IOSurfaceRef surf = IOSurfaceCreate(RN_WSI_BRIDGE_CFDICT(props));
             if (!surf) {
+                rn_wsi_stop_display_link(sc);
                 release_swapchain_images(sc);
+                pthread_cond_destroy(&sc->vblank_cond);
+                pthread_mutex_destroy(&sc->vblank_lock);
                 pthread_cond_destroy(&sc->avail_cond);
                 pthread_mutex_destroy(&sc->lock);
                 free(sc);
@@ -596,7 +795,10 @@ int rn_wsi_metal_swapchain_create(struct rn_wsi_metal_surface *surface,
                 IOSurfaceSetValue(surf, CFSTR("IOSurfaceColorSpace"), cs_name);
             if (IOSurfaceLock(surf, 0, NULL) != kIOReturnSuccess) {
                 CFRelease(surf);
+                rn_wsi_stop_display_link(sc);
                 release_swapchain_images(sc);
+                pthread_cond_destroy(&sc->vblank_cond);
+                pthread_mutex_destroy(&sc->vblank_lock);
                 pthread_cond_destroy(&sc->avail_cond);
                 pthread_mutex_destroy(&sc->lock);
                 free(sc);
@@ -607,7 +809,10 @@ int rn_wsi_metal_swapchain_create(struct rn_wsi_metal_surface *surface,
             if (!base || (((uintptr_t)base) & 4095u) != 0u || actual_alloc < alloc_bytes) {
                 IOSurfaceUnlock(surf, 0, NULL);
                 CFRelease(surf);
+                rn_wsi_stop_display_link(sc);
                 release_swapchain_images(sc);
+                pthread_cond_destroy(&sc->vblank_cond);
+                pthread_mutex_destroy(&sc->vblank_lock);
                 pthread_cond_destroy(&sc->avail_cond);
                 pthread_mutex_destroy(&sc->lock);
                 free(sc);
@@ -650,6 +855,7 @@ void rn_wsi_metal_swapchain_destroy(struct rn_wsi_metal_swapchain *swapchain)
 {
     if (!swapchain)
         return;
+    rn_wsi_stop_display_link(swapchain);
     pthread_mutex_lock(&swapchain->lock);
     while (swapchain->presenting_count > 0u)
         pthread_cond_wait(&swapchain->avail_cond, &swapchain->lock);
@@ -669,6 +875,8 @@ void rn_wsi_metal_swapchain_destroy(struct rn_wsi_metal_swapchain *swapchain)
     release_swapchain_images(swapchain);
     pthread_cond_broadcast(&swapchain->avail_cond);
     pthread_mutex_unlock(&swapchain->lock);
+    pthread_cond_destroy(&swapchain->vblank_cond);
+    pthread_mutex_destroy(&swapchain->vblank_lock);
     pthread_cond_destroy(&swapchain->avail_cond);
     pthread_mutex_destroy(&swapchain->lock);
     free(swapchain);
@@ -811,6 +1019,7 @@ int rn_wsi_metal_swapchain_set_present_mode(struct rn_wsi_metal_swapchain *swapc
 {
     if (!swapchain || present_mode > RN_WSI_PRESENT_MODE_FIFO)
         return RN_WSI_ERROR_INVALID_ARG;
+    uint32_t did = 0u;
     pthread_mutex_lock(&swapchain->lock);
     swapchain->present_mode = present_mode;
     if (swapchain->surface) {
@@ -819,9 +1028,96 @@ int rn_wsi_metal_swapchain_set_present_mode(struct rn_wsi_metal_swapchain *swapc
             swapchain->surface->metal_layer.displaySyncEnabled =
                 (present_mode == RN_WSI_PRESENT_MODE_FIFO);
         }
+        did = rn_wsi_resolve_display_id(swapchain->surface->root_layer);
         pthread_mutex_unlock(&swapchain->surface->lock);
     }
+    const bool want_vsync =
+        (present_mode == RN_WSI_PRESENT_MODE_FIFO || present_mode == RN_WSI_PRESENT_MODE_MAILBOX);
     pthread_mutex_unlock(&swapchain->lock);
+
+    rn_wsi_sync_display_link(swapchain, did ? did : swapchain->display_id, want_vsync);
+    if (want_vsync && !swapchain->disable_fifo_pace) {
+        uint64_t period = rn_wsi_query_refresh_period_ns(did ? did : swapchain->display_id,
+                                                         swapchain->display_link);
+        pthread_mutex_lock(&swapchain->lock);
+        swapchain->refresh_period_ns = period;
+        pthread_mutex_unlock(&swapchain->lock);
+    }
+    return RN_WSI_SUCCESS;
+}
+
+int rn_wsi_metal_swapchain_wait_vsync(struct rn_wsi_metal_swapchain *swapchain)
+{
+    if (!swapchain)
+        return RN_WSI_ERROR_INVALID_ARG;
+    if (swapchain->disable_fifo_pace || swapchain->refresh_period_ns == 0ull)
+        return RN_WSI_SUCCESS;
+
+    // Periodically check whether the window migrated to another display (e.g. 60Hz -> 144Hz).
+    if (swapchain->surface && (swapchain->present_count % 30ull) == 0ull) {
+        pthread_mutex_lock(&swapchain->surface->lock);
+        const uint32_t new_did = rn_wsi_resolve_display_id(swapchain->surface->root_layer);
+        pthread_mutex_unlock(&swapchain->surface->lock);
+        if (new_did != 0u && new_did != swapchain->display_id) {
+            rn_wsi_sync_display_link(swapchain, new_did, true);
+            const uint64_t new_period = rn_wsi_query_refresh_period_ns(new_did, swapchain->display_link);
+            pthread_mutex_lock(&swapchain->lock);
+            swapchain->refresh_period_ns = new_period;
+            pthread_mutex_unlock(&swapchain->lock);
+        }
+    }
+
+    const uint64_t period = swapchain->refresh_period_ns;
+    // Prefer true CoreVideo CVDisplayLink VBlank synchronization with bounded timeout.
+    pthread_mutex_lock(&swapchain->vblank_lock);
+    if (swapchain->vblank_active && !swapchain->vblank_stopping) {
+        const uint64_t target_seq = swapchain->last_presented_vblank;
+        if (swapchain->vblank_seq <= target_seq) {
+            uint64_t bound_ns = period * 2ull;
+            if (bound_ns < 40000000ull)
+                bound_ns = 40000000ull;
+            if (bound_ns > 100000000ull)
+                bound_ns = 100000000ull;
+            struct timespec dl;
+            clock_gettime(CLOCK_REALTIME, &dl);
+            dl.tv_sec += (time_t)(bound_ns / 1000000000ull);
+            dl.tv_nsec += (long)(bound_ns % 1000000000ull);
+            if (dl.tv_nsec >= 1000000000L) {
+                dl.tv_sec += 1;
+                dl.tv_nsec -= 1000000000L;
+            }
+            while (swapchain->vblank_seq <= target_seq &&
+                   swapchain->vblank_active && !swapchain->vblank_stopping) {
+                if (pthread_cond_timedwait(&swapchain->vblank_cond, &swapchain->vblank_lock, &dl) == ETIMEDOUT)
+                    break;
+            }
+        }
+        const bool got_vblank = (swapchain->vblank_seq > target_seq);
+        if (got_vblank)
+            swapchain->last_presented_vblank = swapchain->vblank_seq;
+        pthread_mutex_unlock(&swapchain->vblank_lock);
+        if (got_vblank)
+            return RN_WSI_SUCCESS;
+    } else {
+        pthread_mutex_unlock(&swapchain->vblank_lock);
+    }
+
+    // Fallback: monotonic refresh-interval pacing when display is headless/asleep.
+    const uint64_t last_ns = swapchain->last_present_ns;
+    if (period > 0ull && last_ns > 0ull) {
+        const uint64_t now = rn_wsi_now_ns();
+        const uint64_t target = last_ns + period;
+        if (target > now) {
+            uint64_t delta = target - now;
+            if (delta > period)
+                delta = period;
+            struct timespec ts = {
+                .tv_sec = (time_t)(delta / 1000000000ull),
+                .tv_nsec = (long)(delta % 1000000000ull),
+            };
+            nanosleep(&ts, NULL);
+        }
+    }
     return RN_WSI_SUCCESS;
 }
 
@@ -838,29 +1134,19 @@ int rn_wsi_metal_swapchain_present(struct rn_wsi_metal_swapchain *swapchain,
             pthread_mutex_unlock(&swapchain->lock);
             return RN_WSI_ERROR_INVALID_ARG;
         }
-        // Pace FIFO presentation to display refresh interval without holding surface lock.
+        // Pace FIFO presentation to per-display CVDisplayLink VBlank (with monotonic fallback)
+        // outside swapchain->lock so concurrent acquire/release never stalls.
         if (swapchain->present_mode == RN_WSI_PRESENT_MODE_FIFO &&
             !swapchain->disable_fifo_pace &&
             swapchain->refresh_period_ns > 0ull &&
             swapchain->last_present_ns > 0ull) {
-            const uint64_t now = rn_wsi_now_ns();
-            const uint64_t target = swapchain->last_present_ns + swapchain->refresh_period_ns;
-            if (target > now) {
-                uint64_t delta = target - now;
-                if (delta > swapchain->refresh_period_ns)
-                    delta = swapchain->refresh_period_ns;
-                struct timespec ts = {
-                    .tv_sec = (time_t)(delta / 1000000000ull),
-                    .tv_nsec = (long)(delta % 1000000000ull),
-                };
+            pthread_mutex_unlock(&swapchain->lock);
+            (void)rn_wsi_metal_swapchain_wait_vsync(swapchain);
+            pthread_mutex_lock(&swapchain->lock);
+            img = &swapchain->images[image_index];
+            if (!img->surface || !img->acquired) {
                 pthread_mutex_unlock(&swapchain->lock);
-                nanosleep(&ts, NULL);
-                pthread_mutex_lock(&swapchain->lock);
-                img = &swapchain->images[image_index];
-                if (!img->surface || !img->acquired) {
-                    pthread_mutex_unlock(&swapchain->lock);
-                    return RN_WSI_ERROR_INVALID_ARG;
-                }
+                return RN_WSI_ERROR_INVALID_ARG;
             }
         }
 
@@ -1004,7 +1290,31 @@ int rn_wsi_metal_swapchain_check_extent(struct rn_wsi_metal_swapchain *swapchain
     return ext_status;
 }
 
+void rn_wsi_metal_swapchain_record_drop(struct rn_wsi_metal_swapchain *swapchain)
+{
+    if (!swapchain)
+        return;
+    pthread_mutex_lock(&swapchain->lock);
+    swapchain->dropped_count++;
+    pthread_mutex_unlock(&swapchain->lock);
+}
+
 uint64_t rn_wsi_metal_swapchain_present_count(const struct rn_wsi_metal_swapchain *swapchain)
 {
     return swapchain ? swapchain->present_count : 0ull;
+}
+
+uint64_t rn_wsi_metal_swapchain_dropped_count(const struct rn_wsi_metal_swapchain *swapchain)
+{
+    return swapchain ? swapchain->dropped_count : 0ull;
+}
+
+uint32_t rn_wsi_metal_swapchain_display_id(const struct rn_wsi_metal_swapchain *swapchain)
+{
+    return swapchain ? swapchain->display_id : 0u;
+}
+
+bool rn_wsi_metal_swapchain_vsync_active(const struct rn_wsi_metal_swapchain *swapchain)
+{
+    return swapchain ? swapchain->vblank_active : false;
 }

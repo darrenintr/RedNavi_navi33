@@ -7,7 +7,6 @@
 // separate Vulkan SDK loader, while emulating the Khronos loader's
 // VK_KHR_portability_enumeration stripping that macOS Vulkan apps expect.
 
-#define VK_NO_PROTOTYPES 1
 #define VK_USE_PLATFORM_METAL_EXT 1
 #define VK_USE_PLATFORM_MACOS_MVK 1
 #include <vulkan/vulkan.h>
@@ -15,6 +14,7 @@
 #include <dlfcn.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +34,8 @@ static pthread_once_t g_icd_once = PTHREAD_ONCE_INIT;
 static void *g_icd_lib = NULL;
 static PFN_vkGetInstanceProcAddr g_icd_gipa = NULL;
 static PFN_vkGetDeviceProcAddr g_icd_gdpa = NULL;
+static _Atomic(VkInstance) g_last_instance = VK_NULL_HANDLE;
+static _Atomic(VkDevice) g_last_device = VK_NULL_HANDLE;
 static int g_debug = 0;
 
 static void try_open_icd(const char *path)
@@ -229,8 +231,10 @@ vkCreateInstance(const VkInstanceCreateInfo *pCreateInfo, const VkAllocationCall
 
     VkResult r = fn(&ci, pAllocator, pInstance);
     free(filtered);
-    if (r == VK_SUCCESS && *pInstance && !g_icd_gdpa) {
-        g_icd_gdpa = (PFN_vkGetDeviceProcAddr)gipa(*pInstance, "vkGetDeviceProcAddr");
+    if (r == VK_SUCCESS && *pInstance) {
+        atomic_store_explicit(&g_last_instance, *pInstance, memory_order_release);
+        if (!g_icd_gdpa)
+            g_icd_gdpa = (PFN_vkGetDeviceProcAddr)gipa(*pInstance, "vkGetDeviceProcAddr");
     }
     return r;
 }
@@ -276,20 +280,59 @@ vkGetInstanceProcAddr(VkInstance instance, const char *pName)
     return gipa(instance, pName);
 }
 
+static PFN_vkVoidFunction rn_shim_resolve_inst(VkInstance instance, const char *name)
+{
+    VkInstance eff = instance ? instance : atomic_load_explicit(&g_last_instance, memory_order_acquire);
+    PFN_vkVoidFunction fn = vkGetInstanceProcAddr(eff, name);
+    if (!fn && eff != VK_NULL_HANDLE)
+        fn = vkGetInstanceProcAddr(VK_NULL_HANDLE, name);
+    return fn;
+}
+
+static PFN_vkVoidFunction rn_shim_resolve_dev(VkDevice device, const char *name)
+{
+    VkDevice eff = device ? device : atomic_load_explicit(&g_last_device, memory_order_acquire);
+    PFN_vkVoidFunction fn = eff ? vkGetDeviceProcAddr(eff, name) : NULL;
+    if (!fn)
+        fn = rn_shim_resolve_inst(VK_NULL_HANDLE, name);
+    return fn;
+}
+
 // Direct C symbol exports for statically-linked callers (e.g. -lvulkan).
 __attribute__((visibility("default")))
 VKAPI_ATTR void VKAPI_CALL
 vkDestroyInstance(VkInstance instance, const VkAllocationCallbacks *pAllocator)
 {
-    PFN_vkDestroyInstance fn = (PFN_vkDestroyInstance)vkGetInstanceProcAddr(instance, "vkDestroyInstance");
+    PFN_vkDestroyInstance fn = (PFN_vkDestroyInstance)rn_shim_resolve_inst(instance, "vkDestroyInstance");
     if (fn) fn(instance, pAllocator);
+    VkInstance expected = instance;
+    atomic_compare_exchange_strong_explicit(&g_last_instance, &expected, VK_NULL_HANDLE,
+                                            memory_order_acq_rel, memory_order_relaxed);
 }
 
 __attribute__((visibility("default")))
 VKAPI_ATTR VkResult VKAPI_CALL
-vkEnumeratePhysicalDevices(VkInstance instance, uint32_t *pPhysicalDeviceCount, VkPhysicalDevice *pPhysicalDevices)
+vkCreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCreateInfo,
+               const VkAllocationCallbacks *pAllocator, VkDevice *pDevice)
 {
-    PFN_vkEnumeratePhysicalDevices fn =
-        (PFN_vkEnumeratePhysicalDevices)vkGetInstanceProcAddr(instance, "vkEnumeratePhysicalDevices");
-    return fn ? fn(instance, pPhysicalDeviceCount, pPhysicalDevices) : VK_ERROR_INITIALIZATION_FAILED;
+    PFN_vkCreateDevice fn = (PFN_vkCreateDevice)rn_shim_resolve_inst(VK_NULL_HANDLE, "vkCreateDevice");
+    if (!fn)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult r = fn(physicalDevice, pCreateInfo, pAllocator, pDevice);
+    if (r == VK_SUCCESS && pDevice && *pDevice)
+        atomic_store_explicit(&g_last_device, *pDevice, memory_order_release);
+    return r;
 }
+
+__attribute__((visibility("default")))
+VKAPI_ATTR void VKAPI_CALL
+vkDestroyDevice(VkDevice device, const VkAllocationCallbacks *pAllocator)
+{
+    PFN_vkDestroyDevice fn = (PFN_vkDestroyDevice)rn_shim_resolve_dev(device, "vkDestroyDevice");
+    if (fn) fn(device, pAllocator);
+    VkDevice expected = device;
+    atomic_compare_exchange_strong_explicit(&g_last_device, &expected, VK_NULL_HANDLE,
+                                            memory_order_acq_rel, memory_order_relaxed);
+}
+
+#include "rn_vk_loader_exports.inc"

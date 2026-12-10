@@ -45,6 +45,18 @@ static void testConfigValidation(void) {
     in.width = 1921;
     in.height = 1080;
     assert(rn_vk_venc_validate_config(&in, &out) == -EINVAL);
+
+    // B-frame / frame reordering normalization.
+    memset(&in, 0, sizeof(in));
+    in.codec = RN_VENC_H264;
+    in.width = 1920; in.height = 1080;
+    in.allow_frame_reordering = true;
+    in.max_b_frames = 5u; // clamped to 2
+    assert(rn_vk_venc_validate_config(&in, &out) == 0);
+    assert(out.allow_frame_reordering && out.max_b_frames == 2u);
+    in.low_latency = true; // forces B-frames off
+    assert(rn_vk_venc_validate_config(&in, &out) == 0);
+    assert(!out.allow_frame_reordering && out.max_b_frames == 0u);
 }
 
 static void testGopAndRateControl(void) {
@@ -198,6 +210,24 @@ static struct {
     uint32_t h264_last_ref_frame_num;
     int32_t h264_last_poc;
     uint8_t h264_last_idr_flag;
+    StdVideoH264PictureType h264_last_pic_type;
+    uint8_t h264_last_is_ref;
+    uint8_t h264_last_l1_slot;
+    StdVideoH265PictureType h265_last_pic_type;
+    uint8_t h265_rps_num_neg;
+    uint8_t h265_rps_num_pos;
+    uint16_t h265_rps_pos_delta_minus1;
+    int32_t av1_last_golden_slot;
+    int32_t av1_last_bwdref_slot;
+    bool enable_csc_and_sem;
+    bool enable_host_import;
+    uint32_t sem_creates;
+    uint32_t sem_wait_submits;
+    uint32_t csc_dispatches;
+    uint32_t host_import_allocs;
+    uint32_t last_csc_pc[6];
+    uint8_t *bs_slots[2];
+    uint32_t bs_slot_count;
     uint8_t *bs_backing;
     uint8_t *upload_backing;
 } g_mock_av1;
@@ -325,6 +355,9 @@ static VkResult VKAPI_CALL mockCreateSession(VkDevice dev, const VkVideoSessionC
 
 static void VKAPI_CALL mockDestroySession(VkDevice d, VkVideoSessionKHR s, const VkAllocationCallbacks *a) {
     (void)d; (void)s; (void)a;
+    g_mock_av1.bs_slots[0] = NULL;
+    g_mock_av1.bs_slots[1] = NULL;
+    g_mock_av1.bs_slot_count = 0u;
 }
 
 static VkResult VKAPI_CALL mockGetSessionMemReqs(VkDevice d, VkVideoSessionKHR s, uint32_t *cnt,
@@ -363,7 +396,7 @@ static VkResult VKAPI_CALL mockCreateParams(VkDevice d, const VkVideoSessionPara
         const StdVideoH265SequenceParameterSet *sps = hpci->pParametersAddInfo->pStdSPSs;
         const StdVideoH265PictureParameterSet *pps = hpci->pParametersAddInfo->pStdPPSs;
         assert(sps->pProfileTierLevel && sps->pProfileTierLevel->flags.general_progressive_source_flag == 1u);
-        assert(sps->pDecPicBufMgr && sps->pDecPicBufMgr->max_num_reorder_pics[0] == 0u);
+        assert(sps->pDecPicBufMgr != NULL);
         assert(sps->max_transform_hierarchy_depth_inter == 4u && sps->max_transform_hierarchy_depth_intra == 4u);
         assert(pps->flags.cu_qp_delta_enabled_flag == 1u && pps->flags.deblocking_filter_control_present_flag == 1u);
         g_mock_av1.h265_ctb_diff = sps->log2_diff_max_min_luma_coding_block_size;
@@ -377,8 +410,6 @@ static VkResult VKAPI_CALL mockCreateParams(VkDevice d, const VkVideoSessionPara
         const StdVideoH264SequenceParameterSet *sps = hpci->pParametersAddInfo->pStdSPSs;
         assert(sps->log2_max_frame_num_minus4 == 4u && sps->log2_max_pic_order_cnt_lsb_minus4 == 4u);
         assert(sps->flags.vui_parameters_present_flag == 1u && sps->pSequenceParameterSetVui != NULL);
-        assert(sps->pSequenceParameterSetVui->max_num_reorder_frames == 0u);
-        assert(sps->pSequenceParameterSetVui->max_dec_frame_buffering == 1u);
         g_mock_av1.saw_h264_params = true;
     }
     *out = (VkVideoSessionParametersKHR)(uintptr_t)0x3001u;
@@ -418,13 +449,60 @@ static VkResult VKAPI_CALL mockResetCmdBuf(VkCommandBuffer cb, VkCommandBufferRe
 static VkResult VKAPI_CALL mockBeginCmdBuf(VkCommandBuffer cb, const VkCommandBufferBeginInfo *bi) { (void)cb; (void)bi; return VK_SUCCESS; }
 static VkResult VKAPI_CALL mockEndCmdBuf(VkCommandBuffer cb) { (void)cb; return VK_SUCCESS; }
 static VkResult VKAPI_CALL mockQueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence f) {
-    (void)n; (void)s; (void)f;
+    (void)n; (void)f;
+    if (s && s->waitSemaphoreCount > 0u) g_mock_av1.sem_wait_submits++;
     if (g_mock_av1.separate_queues) {
         if ((uintptr_t)q == 0x1001u) g_mock_av1.tx_submits++;
         else if ((uintptr_t)q == 0x1002u) g_mock_av1.enc_submits++;
     } else {
         g_mock_av1.enc_submits++;
     }
+    return VK_SUCCESS;
+}
+static VkResult VKAPI_CALL mockCreateSemaphore(VkDevice d, const VkSemaphoreCreateInfo *ci, const VkAllocationCallbacks *a, VkSemaphore *o) {
+    (void)d; (void)ci; (void)a; g_mock_av1.sem_creates++; *o = (VkSemaphore)(uintptr_t)(0x5500u + g_mock_av1.sem_creates); return VK_SUCCESS;
+}
+static void VKAPI_CALL mockDestroySemaphore(VkDevice d, VkSemaphore s, const VkAllocationCallbacks *a) { (void)d; (void)s; (void)a; }
+static VkResult VKAPI_CALL mockCreateShaderModule(VkDevice d, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *o) {
+    (void)d; (void)a; assert(ci->codeSize >= 20u && ci->pCode[0] == 0x07230203u); *o = (VkShaderModule)(uintptr_t)0xa001u; return VK_SUCCESS;
+}
+static void VKAPI_CALL mockDestroyShaderModule(VkDevice d, VkShaderModule m, const VkAllocationCallbacks *a) { (void)d; (void)m; (void)a; }
+static VkResult VKAPI_CALL mockCreateDsl(VkDevice d, const VkDescriptorSetLayoutCreateInfo *ci, const VkAllocationCallbacks *a, VkDescriptorSetLayout *o) {
+    (void)d; (void)ci; (void)a; *o = (VkDescriptorSetLayout)(uintptr_t)0xa002u; return VK_SUCCESS;
+}
+static void VKAPI_CALL mockDestroyDsl(VkDevice d, VkDescriptorSetLayout l, const VkAllocationCallbacks *a) { (void)d; (void)l; (void)a; }
+static VkResult VKAPI_CALL mockCreatePipeLayout(VkDevice d, const VkPipelineLayoutCreateInfo *ci, const VkAllocationCallbacks *a, VkPipelineLayout *o) {
+    (void)d; (void)ci; (void)a; *o = (VkPipelineLayout)(uintptr_t)0xa003u; return VK_SUCCESS;
+}
+static void VKAPI_CALL mockDestroyPipeLayout(VkDevice d, VkPipelineLayout l, const VkAllocationCallbacks *a) { (void)d; (void)l; (void)a; }
+static VkResult VKAPI_CALL mockCreateComputePipes(VkDevice d, VkPipelineCache pc, uint32_t cnt, const VkComputePipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *o) {
+    (void)d; (void)pc; (void)cnt; (void)ci; (void)a; *o = (VkPipeline)(uintptr_t)0xa004u; return VK_SUCCESS;
+}
+static void VKAPI_CALL mockDestroyPipeline(VkDevice d, VkPipeline p, const VkAllocationCallbacks *a) { (void)d; (void)p; (void)a; }
+static VkResult VKAPI_CALL mockCreateDescPool(VkDevice d, const VkDescriptorPoolCreateInfo *ci, const VkAllocationCallbacks *a, VkDescriptorPool *o) {
+    (void)d; (void)ci; (void)a; *o = (VkDescriptorPool)(uintptr_t)0xa005u; return VK_SUCCESS;
+}
+static void VKAPI_CALL mockDestroyDescPool(VkDevice d, VkDescriptorPool p, const VkAllocationCallbacks *a) { (void)d; (void)p; (void)a; }
+static VkResult VKAPI_CALL mockAllocDescSets(VkDevice d, const VkDescriptorSetAllocateInfo *ai, VkDescriptorSet *o) {
+    (void)d; (void)ai; *o = (VkDescriptorSet)(uintptr_t)0xa006u; return VK_SUCCESS;
+}
+static void VKAPI_CALL mockUpdateDescSets(VkDevice d, uint32_t wc, const VkWriteDescriptorSet *w, uint32_t cc, const VkCopyDescriptorSet *c) {
+    (void)d; (void)wc; (void)w; (void)cc; (void)c;
+}
+static void VKAPI_CALL mockCmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) { (void)cb; (void)bp; (void)p; }
+static void VKAPI_CALL mockCmdBindDescSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout l, uint32_t fs, uint32_t sc, const VkDescriptorSet *ds, uint32_t doc, const uint32_t *doff) {
+    (void)cb; (void)bp; (void)l; (void)fs; (void)sc; (void)ds; (void)doc; (void)doff;
+}
+static void VKAPI_CALL mockCmdPushConstants(VkCommandBuffer cb, VkPipelineLayout l, VkShaderStageFlags sf, uint32_t off, uint32_t sz, const void *vals) {
+    (void)cb; (void)l; (void)sf; (void)off;
+    if (sz == sizeof(g_mock_av1.last_csc_pc)) memcpy(g_mock_av1.last_csc_pc, vals, sz);
+}
+static void VKAPI_CALL mockCmdDispatch(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) {
+    (void)cb; assert(x > 0u && y > 0u && z == 1u); g_mock_av1.csc_dispatches++;
+}
+static VkResult VKAPI_CALL mockGetMemHostPtrProps(VkDevice d, VkExternalMemoryHandleTypeFlagBits ht, const void *ptr, VkMemoryHostPointerPropertiesEXT *props) {
+    (void)d; (void)ht; (void)ptr;
+    props->memoryTypeBits = 0x2u;
     return VK_SUCCESS;
 }
 static VkResult VKAPI_CALL mockQueueWaitIdle(VkQueue q) { (void)q; return VK_SUCCESS; }
@@ -438,13 +516,18 @@ static VkResult VKAPI_CALL mockWaitForFences(VkDevice d, uint32_t n, const VkFen
 static VkResult VKAPI_CALL mockResetFences(VkDevice d, uint32_t n, const VkFence *f) { (void)d; (void)n; (void)f; return VK_SUCCESS; }
 static VkResult VKAPI_CALL mockCreateBuffer(VkDevice d, const VkBufferCreateInfo *ci, const VkAllocationCallbacks *a, VkBuffer *o) {
     (void)d; (void)a;
-    *o = (VkBuffer)(uintptr_t)((ci->usage & VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR) ? 0x6002u : 0x6001u);
+    if (ci->usage & VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR) *o = (VkBuffer)(uintptr_t)0x6002u;
+    else if (ci->pNext && ((const VkExternalMemoryBufferCreateInfo *)ci->pNext)->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO)
+        *o = (VkBuffer)(uintptr_t)0x6003u;
+    else *o = (VkBuffer)(uintptr_t)0x6001u;
     return VK_SUCCESS;
 }
 static void VKAPI_CALL mockDestroyBuffer(VkDevice d, VkBuffer b, const VkAllocationCallbacks *a) { (void)d; (void)b; (void)a; }
 static void VKAPI_CALL mockGetBufMemReqs(VkDevice d, VkBuffer b, VkMemoryRequirements *r) {
     (void)d;
-    r->size = ((uintptr_t)b == 0x6002u) ? (4u * 1024u * 1024u) : (256u * 128u * 3u);
+    if ((uintptr_t)b == 0x6002u) r->size = 4u * 1024u * 1024u;
+    else if ((uintptr_t)b == 0x6003u) r->size = 256u * 128u * 4u;
+    else r->size = 256u * 128u * 4u;
     r->alignment = 256u;
     r->memoryTypeBits = 0x3u;
 }
@@ -467,6 +550,11 @@ static VkResult VKAPI_CALL mockCreateImageView(VkDevice d, const VkImageViewCrea
 static void VKAPI_CALL mockDestroyImageView(VkDevice d, VkImageView v, const VkAllocationCallbacks *a) { (void)d; (void)v; (void)a; }
 static VkResult VKAPI_CALL mockAllocMem(VkDevice d, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a, VkDeviceMemory *o) {
     (void)d; (void)a;
+    if (ai->pNext && ((const VkImportMemoryHostPointerInfoEXT *)ai->pNext)->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT) {
+        g_mock_av1.host_import_allocs++;
+        *o = (VkDeviceMemory)(uintptr_t)0x8002u;
+        return VK_SUCCESS;
+    }
     if (ai->memoryTypeIndex == 1u) {
         void *p = calloc(1, (size_t)ai->allocationSize);
         assert(p != NULL);
@@ -478,13 +566,17 @@ static VkResult VKAPI_CALL mockAllocMem(VkDevice d, const VkMemoryAllocateInfo *
 }
 static void VKAPI_CALL mockFreeMem(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) {
     (void)d; (void)a;
-    if ((uintptr_t)m != 0x8001u && m != VK_NULL_HANDLE) free((void *)(uintptr_t)m);
+    if ((uintptr_t)m != 0x8001u && (uintptr_t)m != 0x8002u && m != VK_NULL_HANDLE) free((void *)(uintptr_t)m);
 }
 static VkResult VKAPI_CALL mockMapMem(VkDevice d, VkDeviceMemory m, VkDeviceSize off, VkDeviceSize sz, VkMemoryMapFlags f, void **pp) {
     (void)d; (void)off; (void)f;
     *pp = (void *)(uintptr_t)m;
-    if (sz == 4u * 1024u * 1024u) g_mock_av1.bs_backing = (uint8_t *)*pp;
-    else g_mock_av1.upload_backing = (uint8_t *)*pp;
+    if (sz == 4u * 1024u * 1024u) {
+        g_mock_av1.bs_backing = (uint8_t *)*pp;
+        if (g_mock_av1.bs_slot_count < 2u) g_mock_av1.bs_slots[g_mock_av1.bs_slot_count++] = (uint8_t *)*pp;
+    } else {
+        g_mock_av1.upload_backing = (uint8_t *)*pp;
+    }
     return VK_SUCCESS;
 }
 static void VKAPI_CALL mockUnmapMem(VkDevice d, VkDeviceMemory m) { (void)d; (void)m; }
@@ -494,7 +586,7 @@ static VkResult VKAPI_CALL mockCreateQueryPool(VkDevice d, const VkQueryPoolCrea
 static void VKAPI_CALL mockDestroyQueryPool(VkDevice d, VkQueryPool qp, const VkAllocationCallbacks *a) { (void)d; (void)qp; (void)a; }
 static VkResult VKAPI_CALL mockGetQueryResults(VkDevice d, VkQueryPool qp, uint32_t fq, uint32_t qc,
                                                size_t ds, void *data, VkDeviceSize st, VkQueryResultFlags f) {
-    (void)d; (void)qp; (void)fq; (void)qc; (void)st; (void)f;
+    (void)d; (void)qp; (void)qc; (void)st; (void)f;
     assert(ds >= 12u);
     uint32_t *out = (uint32_t *)data;
     const uint8_t *payload = (g_mock_av1.last_frame_type == STD_VIDEO_AV1_FRAME_TYPE_KEY) ? kMockAv1KeyObu : kMockAv1InterObu;
@@ -505,7 +597,8 @@ static VkResult VKAPI_CALL mockGetQueryResults(VkDevice d, VkQueryPool qp, uint3
     } else if (g_mock_av1.active_codec_op == VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR) {
         payload = kMockH264Slice; plen = (uint32_t)sizeof(kMockH264Slice);
     }
-    memcpy(g_mock_av1.bs_backing, payload, plen);
+    uint8_t *dst_bs = (fq < 2u && g_mock_av1.bs_slots[fq]) ? g_mock_av1.bs_slots[fq] : g_mock_av1.bs_backing;
+    memcpy(dst_bs, payload, plen);
     out[0] = 0u;
     out[1] = plen;
     out[2] = 1u;
@@ -569,6 +662,8 @@ static void VKAPI_CALL mockCmdEncodeVideo(VkCommandBuffer cb, const VkVideoEncod
         g_mock_av1.last_frame_type = pi->pStdPictureInfo->frame_type;
         g_mock_av1.last_pred_mode = pi->predictionMode;
         g_mock_av1.last_ref0_slot = pi->referenceNameSlotIndices[0];
+        g_mock_av1.av1_last_golden_slot = pi->referenceNameSlotIndices[3];
+        g_mock_av1.av1_last_bwdref_slot = pi->referenceNameSlotIndices[4];
         g_mock_av1.last_order_hint = pi->pStdPictureInfo->order_hint;
         g_mock_av1.last_refresh_flags = pi->pStdPictureInfo->refresh_frame_flags;
         g_mock_av1.last_q_index = pi->constantQIndex;
@@ -583,11 +678,16 @@ static void VKAPI_CALL mockCmdEncodeVideo(VkCommandBuffer cb, const VkVideoEncod
         assert(pi && pi->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_PICTURE_INFO_KHR);
         assert(pi->pStdPictureInfo && pi->naluSliceSegmentEntryCount == 1u &&
                pi->pNaluSliceSegmentEntries && pi->pNaluSliceSegmentEntries[0].pStdSliceSegmentHeader);
+        g_mock_av1.h265_last_pic_type = pi->pStdPictureInfo->pic_type;
         g_mock_av1.h265_max_merge_cand = pi->pNaluSliceSegmentEntries[0].pStdSliceSegmentHeader->MaxNumMergeCand;
         g_mock_av1.h265_pic_output_flag = pi->pStdPictureInfo->flags.pic_output_flag;
         g_mock_av1.h265_had_rps = (pi->pStdPictureInfo->pShortTermRefPicSet != NULL);
+        g_mock_av1.h265_rps_num_neg = g_mock_av1.h265_had_rps ? pi->pStdPictureInfo->pShortTermRefPicSet->num_negative_pics : 0u;
+        g_mock_av1.h265_rps_num_pos = g_mock_av1.h265_had_rps ? pi->pStdPictureInfo->pShortTermRefPicSet->num_positive_pics : 0u;
         g_mock_av1.h265_rps_delta_minus1 = g_mock_av1.h265_had_rps
             ? pi->pStdPictureInfo->pShortTermRefPicSet->delta_poc_s0_minus1[0] : 0u;
+        g_mock_av1.h265_rps_pos_delta_minus1 = (g_mock_av1.h265_had_rps && g_mock_av1.h265_rps_num_pos > 0u)
+            ? pi->pStdPictureInfo->pShortTermRefPicSet->delta_poc_s1_minus1[0] : 0u;
     } else if (g_mock_av1.active_codec_op == VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR) {
         const VkVideoEncodeH264PictureInfoKHR *pi = (const VkVideoEncodeH264PictureInfoKHR *)ei->pNext;
         assert(pi && pi->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_PICTURE_INFO_KHR);
@@ -595,6 +695,9 @@ static void VKAPI_CALL mockCmdEncodeVideo(VkCommandBuffer cb, const VkVideoEncod
         g_mock_av1.h264_last_frame_num = pi->pStdPictureInfo->frame_num;
         g_mock_av1.h264_last_poc = pi->pStdPictureInfo->PicOrderCnt;
         g_mock_av1.h264_last_idr_flag = pi->pStdPictureInfo->flags.IdrPicFlag;
+        g_mock_av1.h264_last_pic_type = pi->pStdPictureInfo->primary_pic_type;
+        g_mock_av1.h264_last_is_ref = pi->pStdPictureInfo->flags.is_reference;
+        g_mock_av1.h264_last_l1_slot = pi->pStdPictureInfo->pRefLists ? pi->pStdPictureInfo->pRefLists->RefPicList1[0] : 0xFFu;
         g_mock_av1.h264_last_ref_frame_num = 0u;
         if (ei->referenceSlotCount > 0u && ei->pReferenceSlots && ei->pReferenceSlots[0].pNext) {
             const VkVideoEncodeH264DpbSlotInfoKHR *rd =
@@ -665,6 +768,28 @@ static PFN_vkVoidFunction VKAPI_CALL mockGetDevProc(VkDevice dev, const char *na
     if (strcmp(name, "vkCmdControlVideoCodingKHR") == 0) return (PFN_vkVoidFunction)mockCmdControlVideo;
     if (strcmp(name, "vkCmdEncodeVideoKHR") == 0) return (PFN_vkVoidFunction)mockCmdEncodeVideo;
     if (strcmp(name, "vkCmdEndVideoCodingKHR") == 0) return (PFN_vkVoidFunction)mockCmdEndVideo;
+    if (g_mock_av1.enable_csc_and_sem) {
+        if (strcmp(name, "vkCreateSemaphore") == 0) return (PFN_vkVoidFunction)mockCreateSemaphore;
+        if (strcmp(name, "vkDestroySemaphore") == 0) return (PFN_vkVoidFunction)mockDestroySemaphore;
+        if (strcmp(name, "vkCreateShaderModule") == 0) return (PFN_vkVoidFunction)mockCreateShaderModule;
+        if (strcmp(name, "vkDestroyShaderModule") == 0) return (PFN_vkVoidFunction)mockDestroyShaderModule;
+        if (strcmp(name, "vkCreateDescriptorSetLayout") == 0) return (PFN_vkVoidFunction)mockCreateDsl;
+        if (strcmp(name, "vkDestroyDescriptorSetLayout") == 0) return (PFN_vkVoidFunction)mockDestroyDsl;
+        if (strcmp(name, "vkCreatePipelineLayout") == 0) return (PFN_vkVoidFunction)mockCreatePipeLayout;
+        if (strcmp(name, "vkDestroyPipelineLayout") == 0) return (PFN_vkVoidFunction)mockDestroyPipeLayout;
+        if (strcmp(name, "vkCreateComputePipelines") == 0) return (PFN_vkVoidFunction)mockCreateComputePipes;
+        if (strcmp(name, "vkDestroyPipeline") == 0) return (PFN_vkVoidFunction)mockDestroyPipeline;
+        if (strcmp(name, "vkCreateDescriptorPool") == 0) return (PFN_vkVoidFunction)mockCreateDescPool;
+        if (strcmp(name, "vkDestroyDescriptorPool") == 0) return (PFN_vkVoidFunction)mockDestroyDescPool;
+        if (strcmp(name, "vkAllocateDescriptorSets") == 0) return (PFN_vkVoidFunction)mockAllocDescSets;
+        if (strcmp(name, "vkUpdateDescriptorSets") == 0) return (PFN_vkVoidFunction)mockUpdateDescSets;
+        if (strcmp(name, "vkCmdBindPipeline") == 0) return (PFN_vkVoidFunction)mockCmdBindPipeline;
+        if (strcmp(name, "vkCmdBindDescriptorSets") == 0) return (PFN_vkVoidFunction)mockCmdBindDescSets;
+        if (strcmp(name, "vkCmdPushConstants") == 0) return (PFN_vkVoidFunction)mockCmdPushConstants;
+        if (strcmp(name, "vkCmdDispatch") == 0) return (PFN_vkVoidFunction)mockCmdDispatch;
+    }
+    if (g_mock_av1.enable_host_import && strcmp(name, "vkGetMemoryHostPointerPropertiesEXT") == 0)
+        return (PFN_vkVoidFunction)mockGetMemHostPtrProps;
     return NULL;
 }
 
@@ -897,6 +1022,178 @@ static void testHevcAndH264MockEncode(void) {
     rn_vk_venc_close(ctx);
 }
 
+static void testBFramesMultiRefAndGpuCsc(void) {
+    // 1. Pure B-frame + multi-ref GOP planner (I B B P B B P).
+    rn_vk_venc_gop_t gop;
+    rn_vk_venc_gop_init_ex(&gop, 12u, 4u, 2u);
+    rn_vk_venc_frame_plan_t plans[4];
+    assert(rn_vk_venc_gop_plan_minigop(&gop, 0u, false, plans, 4u) == 1u);
+    assert(plans[0].frame_type == RN_VENC_FRAME_IDR && plans[0].setup_slot == 0 && plans[0].poc == 0 && plans[0].is_reference);
+
+    assert(rn_vk_venc_gop_plan_minigop(&gop, 2u, false, plans, 4u) == 3u);
+    // Anchor P coded first (disp=3, poc=6, fnum=1, setup=1, L0=0)
+    assert(plans[0].frame_type == RN_VENC_FRAME_P && plans[0].display_order == 3u && plans[0].poc == 6 &&
+           plans[0].frame_num == 1u && plans[0].setup_slot == 1 && plans[0].ref_slot == 0 && plans[0].is_reference);
+    // B0 (disp=1, poc=2, fnum=2, non-ref, L0=0, L1=1) and B1 (disp=2, poc=4, fnum=2, non-ref, L0=0, L1=1)
+    assert(plans[1].frame_type == RN_VENC_FRAME_B && !plans[1].is_reference && plans[1].setup_slot == -1 &&
+           plans[1].poc == 2 && plans[1].frame_num == 2u && plans[1].ref_slot == 0 && plans[1].ref_l1_slot == 1);
+    assert(plans[2].frame_type == RN_VENC_FRAME_B && !plans[2].is_reference && plans[2].setup_slot == -1 &&
+           plans[2].poc == 4 && plans[2].frame_num == 2u && plans[2].ref_slot == 0 && plans[2].ref_l1_slot == 1);
+
+    // Next mini-GOP: anchor P2 -> slot 2 (L0=1, golden=0 retained!)
+    assert(rn_vk_venc_gop_plan_minigop(&gop, 2u, false, plans, 4u) == 3u);
+    assert(plans[0].frame_type == RN_VENC_FRAME_P && plans[0].setup_slot == 2 &&
+           plans[0].ref_slot == 1 && plans[0].golden_slot == 0 && plans[0].frame_num == 2u);
+    assert(plans[1].frame_type == RN_VENC_FRAME_B && plans[1].ref_slot == 1 && plans[1].ref_l1_slot == 2);
+
+    // 2. Mock HEVC B-frame reordering + EOS drain + strictly monotonic DTS <= PTS.
+    static const char *const exts[] = {
+        VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME,
+        VK_KHR_VIDEO_ENCODE_H264_EXTENSION_NAME,
+        VK_KHR_VIDEO_ENCODE_H265_EXTENSION_NAME,
+        VK_KHR_VIDEO_ENCODE_AV1_EXTENSION_NAME,
+        VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
+    };
+    rn_vk_video_shared_device_t sh;
+    memset(&sh, 0, sizeof(sh));
+    sh.instance = (void *)(uintptr_t)0x1u;
+    sh.physical_device = (void *)(uintptr_t)0x2u;
+    sh.device = (void *)(uintptr_t)0x3u;
+    sh.gipa = (void *)(uintptr_t)mockGetInstProc;
+    sh.tx_queue_family = 0;
+    sh.enabled_dev_extensions = exts;
+    sh.enabled_dev_extension_count = 5u;
+
+    memset(&g_mock_av1, 0, sizeof(g_mock_av1));
+    g_mock_av1.separate_queues = true;
+    g_mock_av1.enable_csc_and_sem = true;
+    g_mock_av1.enable_host_import = true;
+    g_mock_av1.mock_codec_ops = VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR |
+                                VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR |
+                                VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
+
+    rn_vk_venc_caps_t caps;
+    rn_vk_venc_ctx_t *ctx = rn_vk_venc_open_shared(&sh, &caps);
+    assert(ctx && caps.gpu_csc_supported && caps.host_import_supported && caps.bframes_supported);
+
+    rn_vk_venc_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.codec = RN_VENC_HEVC;
+    cfg.width = 256u; cfg.height = 128u; cfg.bit_depth = 8u;
+    cfg.gop_length = 12u; cfg.rc_mode = RN_VENC_RC_VBR;
+    cfg.allow_frame_reordering = true;
+    cfg.max_b_frames = 2u;
+
+    rn_vk_venc_session_t *sess = NULL;
+    assert(rn_vk_venc_session_create(ctx, &cfg, &sess) == 0 && sess != NULL);
+    assert(rn_vk_venc_session_uses_gpu_csc(sess));
+
+    uint8_t *y_plane = (uint8_t *)calloc(256u * 128u, 1u);
+    uint8_t *uv_plane = (uint8_t *)calloc(256u * 64u, 1u);
+    uint8_t bs_out[256] = {0};
+    rn_vk_venc_frame_in_t fin;
+    memset(&fin, 0, sizeof(fin));
+    fin.width = 256u; fin.height = 128u; fin.bit_depth = 8u;
+    fin.y_plane = y_plane; fin.y_stride = 256u;
+    fin.uv_plane = uv_plane; fin.uv_stride = 256u;
+
+    rn_vk_venc_frame_out_t fout;
+    memset(&fout, 0, sizeof(fout));
+    fout.bitstream = bs_out; fout.bitstream_cap = sizeof(bs_out);
+
+    int64_t prev_dts = -100000;
+    uint32_t total_out = 0;
+    uint32_t saw_b = 0;
+    // Submit 6 frames (PTS = 0, 100, 200, 300, 400, 500) -> 0=IDR, [1=B,2=B,3=P], [4=B,5=P on flush]
+    for (int i = 0; i < 6; i++) {
+        fin.pts = (int64_t)i * 100;
+        assert(rn_vk_venc_encode_frame(sess, &fin, &fout) == 0);
+        if (fout.bitstream_size > 0u) {
+            assert(fout.dts <= fout.pts && fout.dts > prev_dts);
+            prev_dts = fout.dts;
+            if (fout.frame_type == RN_VENC_FRAME_B) {
+                saw_b++;
+                assert(g_mock_av1.h265_last_pic_type == STD_VIDEO_H265_PICTURE_TYPE_B);
+                assert(g_mock_av1.h265_rps_num_neg == 1u && g_mock_av1.h265_rps_num_pos == 1u);
+            }
+            total_out++;
+        }
+        while (rn_vk_venc_flush_next(sess, false, &fout) == 1) {
+            assert(fout.bitstream_size > 0u && fout.dts <= fout.pts && fout.dts > prev_dts);
+            prev_dts = fout.dts;
+            if (fout.frame_type == RN_VENC_FRAME_B) {
+                saw_b++;
+                assert(g_mock_av1.h265_last_pic_type == STD_VIDEO_H265_PICTURE_TYPE_B);
+                assert(g_mock_av1.h265_rps_num_neg == 1u && g_mock_av1.h265_rps_num_pos == 1u);
+            }
+            total_out++;
+        }
+    }
+    while (rn_vk_venc_flush_next(sess, true, &fout) == 1) {
+        assert(fout.bitstream_size > 0u && fout.dts <= fout.pts && fout.dts > prev_dts);
+        prev_dts = fout.dts;
+        if (fout.frame_type == RN_VENC_FRAME_B) saw_b++;
+        total_out++;
+    }
+    assert(total_out == 6u && saw_b == 3u);
+    assert(g_mock_av1.sem_wait_submits >= 5u); // GPU-side semaphore chaining active!
+    rn_vk_venc_session_destroy(sess);
+
+    // 3. Mock 2-slot pipelined async submit + flush & GPU CSC zero-copy host import + staging fallback.
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.codec = RN_VENC_H264;
+    cfg.width = 256u; cfg.height = 128u; cfg.bit_depth = 8u;
+    cfg.gop_length = 30u; cfg.rc_mode = RN_VENC_RC_VBR;
+    g_mock_av1.bs_slot_count = 0u;
+    g_mock_av1.csc_dispatches = 0u;
+    g_mock_av1.host_import_allocs = 0u;
+    assert(rn_vk_venc_session_create(ctx, &cfg, &sess) == 0 && sess != NULL);
+
+    // 3a. 2-slot async pipeline (submit 3 frames -> 3rd reaps 1st; flush_next reaps 2nd and 3rd).
+    fin.pts = 10;
+    assert(rn_vk_venc_submit_frame_async(sess, &fin, &fout) == 0);
+    fin.pts = 20;
+    assert(rn_vk_venc_submit_frame_async(sess, &fin, &fout) == 0);
+    fin.pts = 30;
+    assert(rn_vk_venc_submit_frame_async(sess, &fin, &fout) == 1);
+    assert(fout.pts == 10 && fout.is_keyframe && fout.bitstream_size > 0u);
+    assert(rn_vk_venc_flush_next(sess, false, &fout) == 1 && fout.pts == 20 && !fout.is_keyframe);
+    assert(rn_vk_venc_flush_next(sess, false, &fout) == 1 && fout.pts == 30 && !fout.is_keyframe);
+    assert(rn_vk_venc_flush_next(sess, false, &fout) == 0);
+
+    // 3b. Zero-copy RGB host import (4096-byte page-aligned pointer) -> GPU CSC compute dispatch.
+    void *aligned_rgb = NULL;
+    assert(posix_memalign(&aligned_rgb, 4096u, 256u * 128u * 4u + 4096u) == 0 && aligned_rgb != NULL);
+    memset(aligned_rgb, 0x7f, 256u * 128u * 4u + 4096u);
+    rn_vk_venc_rgb_frame_in_t rgbin;
+    memset(&rgbin, 0, sizeof(rgbin));
+    rgbin.width = 256u; rgbin.height = 128u;
+    rgbin.format = RN_VENC_RGB_BGRA8;
+    rgbin.rgb_plane = (const uint8_t *)aligned_rgb;
+    rgbin.rgb_stride = 256u * 4u;
+    rgbin.rgb_alloc_size = 256u * 128u * 4u;
+    rgbin.pts = 40;
+    assert(rn_vk_venc_encode_frame_rgb(sess, &rgbin, &fout) == 0 && fout.bitstream_size > 0u);
+    assert(g_mock_av1.csc_dispatches == 1u && g_mock_av1.host_import_allocs == 1u);
+    assert(g_mock_av1.last_csc_pc[0] == 256u && g_mock_av1.last_csc_pc[1] == 128u && g_mock_av1.last_csc_pc[5] == 0u);
+
+    // 3c. Unaligned RGB pointer -> falls back to mapped RGB staging buffer, still uses GPU CSC.
+    rgbin.format = RN_VENC_RGB_ARGB8;
+    rgbin.bt601 = true;
+    rgbin.rgb_plane = ((const uint8_t *)aligned_rgb) + 64u;
+    rgbin.rgb_alloc_size = 0u;
+    rgbin.pts = 50;
+    assert(rn_vk_venc_encode_frame_rgb(sess, &rgbin, &fout) == 0 && fout.bitstream_size > 0u);
+    assert(g_mock_av1.csc_dispatches == 2u && g_mock_av1.host_import_allocs == 1u);
+    assert(g_mock_av1.last_csc_pc[5] == (1u | 4u)); // is_argb | is_bt601
+
+    free(aligned_rgb);
+    free(y_plane);
+    free(uv_plane);
+    rn_vk_venc_session_destroy(sess);
+    rn_vk_venc_close(ctx);
+}
+
 int main(void) {
     testConfigValidation();
     testGopAndRateControl();
@@ -904,6 +1201,7 @@ int main(void) {
     testInvalidSharedDevice();
     testAv1MockSessionAndEncode();
     testHevcAndH264MockEncode();
+    testBFramesMultiRefAndGpuCsc();
     printf("rn_vk_video_encode_test: PASS\n");
     return 0;
 }

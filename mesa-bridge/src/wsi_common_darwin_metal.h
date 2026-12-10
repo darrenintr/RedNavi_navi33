@@ -142,8 +142,13 @@ int rn_wsi_metal_swapchain_present_copy(struct rn_wsi_metal_swapchain *swapchain
                                         const void *src_pixels,
                                         uint32_t src_row_pitch);
 int rn_wsi_metal_swapchain_check_extent(struct rn_wsi_metal_swapchain *swapchain);
+int rn_wsi_metal_swapchain_wait_vsync(struct rn_wsi_metal_swapchain *swapchain);
+void rn_wsi_metal_swapchain_record_drop(struct rn_wsi_metal_swapchain *swapchain);
 
 uint64_t rn_wsi_metal_swapchain_present_count(const struct rn_wsi_metal_swapchain *swapchain);
+uint64_t rn_wsi_metal_swapchain_dropped_count(const struct rn_wsi_metal_swapchain *swapchain);
+uint32_t rn_wsi_metal_swapchain_display_id(const struct rn_wsi_metal_swapchain *swapchain);
+bool rn_wsi_metal_swapchain_vsync_active(const struct rn_wsi_metal_swapchain *swapchain);
 
 #ifdef __cplusplus
 }

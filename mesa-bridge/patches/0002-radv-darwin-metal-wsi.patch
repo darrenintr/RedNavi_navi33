@@ -1,5 +1,5 @@
 diff --git a/src/amd/vulkan/radv_instance.c b/src/amd/vulkan/radv_instance.c
-index cc0104c..94e2aca 100644
+index 66190a5..94e2aca 100644
 --- a/src/amd/vulkan/radv_instance.c
 +++ b/src/amd/vulkan/radv_instance.c
 @@ -225,6 +225,12 @@ static const struct vk_instance_extension_table radv_instance_extensions_support
@@ -15,6 +15,18 @@ index cc0104c..94e2aca 100644
  #ifndef VK_USE_PLATFORM_WIN32_KHR
     .EXT_headless_surface = true,
  #endif
+@@ -320,7 +326,11 @@ radv_CreateInstance(const VkInstanceCreateInfo *pCreateInfo, const VkAllocationC
+          fprintf(stderr, "radv: Failed to open log file: %s.\n", filename);
+    }
+ 
++#ifdef __APPLE__
++   instance->vk.physical_devices.enumerate = radv_apple_enumerate_physical_devices;
++#else
+    instance->vk.physical_devices.try_create_for_drm = create_drm_physical_device;
++#endif
+    instance->vk.physical_devices.destroy = radv_physical_device_destroy;
+ 
+    if (RADV_DEBUG(instance, STARTUP))
 diff --git a/src/vulkan/meson.build b/src/vulkan/meson.build
 index c4945c5..776b8f0 100644
 --- a/src/vulkan/meson.build
@@ -51,7 +63,7 @@ index f39caca..548c1ee 100644
    )
  endif
 diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
-index d66abb1..10a8243 100644
+index e7e077f..10a8243 100644
 --- a/src/vulkan/wsi/wsi_common.c
 +++ b/src/vulkan/wsi/wsi_common.c
 @@ -2911,7 +2911,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
@@ -75,17 +87,19 @@ index d66abb1..10a8243 100644
     result = chain->wsi->MapMemory(chain->device, image->blit.memory,
                                    0, VK_WHOLE_SIZE, 0, &image->cpu_map);
     if (result != VK_SUCCESS)
-@@ -3655,7 +3660,7 @@ wsi_configure_cpu_image(const struct wsi_swapchain *chain,
+@@ -3654,8 +3659,8 @@ wsi_configure_cpu_image(const struct wsi_swapchain *chain,
+ 
     if (chain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
        wsi_configure_buffer_image(chain, pCreateInfo,
-                                  params->stride_align ? params->stride_align : 1,
+-                                 1 /* stride_align */,
 -                                 1 /* size_align */,
++                                 params->stride_align ? params->stride_align : 1,
 +                                 params->alloc_shm ? 4096 : 1 /* size_align */,
                                   info);
  
        info->select_blit_dst_memory_type = wsi_select_host_memory_type;
 diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
-index b1e3f2e..b68f6ec 100644
+index b1e3f2e..7ec32d2 100644
 --- a/src/vulkan/wsi/wsi_common_metal.c
 +++ b/src/vulkan/wsi/wsi_common_metal.c
 @@ -15,11 +15,66 @@
@@ -226,12 +240,13 @@ index b1e3f2e..b68f6ec 100644
  struct wsi_metal_swapchain {
     struct wsi_swapchain base;
  
-@@ -360,6 +434,19 @@ struct wsi_metal_swapchain {
+@@ -360,6 +434,20 @@ struct wsi_metal_swapchain {
  
     struct wsi_metal_layer_blit_context *blit_context;
     struct wsi_metal_present_info *present_info;
 +   struct rn_wsi_metal_surface *rn_surface;
 +   struct rn_wsi_metal_swapchain *rn_swapchain;
++   VkPresentModeKHR rn_present_mode;
 +   bool rn_userptr_active;
 +   bool rn_async_active;
 +   bool rn_async_stop;
@@ -246,7 +261,7 @@ index b1e3f2e..b68f6ec 100644
  
     uint32_t current_image_index;
  
-@@ -594,6 +681,12 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+@@ -594,6 +682,12 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
  {
     struct wsi_metal_swapchain *chain =
        (struct wsi_metal_swapchain *)wsi_chain;
@@ -259,7 +274,7 @@ index b1e3f2e..b68f6ec 100644
     struct timespec start_time, end_time;
     struct timespec rel_timeout;
  
-@@ -639,6 +732,10 @@ wsi_metal_swapchain_release_images(struct wsi_swapchain *wsi_chain,
+@@ -639,6 +733,10 @@ wsi_metal_swapchain_release_images(struct wsi_swapchain *wsi_chain,
                                  wsi->queue_family_count;
  
     for (uint32_t idx = 0; idx < count; idx++) {
@@ -270,18 +285,27 @@ index b1e3f2e..b68f6ec 100644
        struct wsi_metal_image *image = &chain->images[indices[idx]];
  
        if (!wsi->sw) {
-@@ -666,6 +763,10 @@ wsi_metal_swapchain_set_present_mode(struct wsi_swapchain *wsi_chain,
+@@ -666,6 +764,19 @@ wsi_metal_swapchain_set_present_mode(struct wsi_swapchain *wsi_chain,
                                       VkPresentModeKHR mode)
  {
     struct wsi_metal_swapchain *chain = (struct wsi_metal_swapchain *)wsi_chain;
 +   if (wsi_chain->wsi->sw && chain->rn_swapchain) {
++      if (chain->rn_async_active) {
++         mtx_lock(&chain->rn_async_mtx);
++         chain->rn_present_mode = mode;
++         cnd_signal(&chain->rn_async_cond);
++         mtx_unlock(&chain->rn_async_mtx);
++      } else {
++         chain->rn_present_mode = mode;
++      }
++      chain->base.present_mode = mode;
 +      rn_wsi_metal_swapchain_set_present_mode(chain->rn_swapchain, rn_present_mode_from_vk(mode));
 +      return;
 +   }
     const bool immediate_mode = mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
     wsi_metal_layer_set_immediate(chain->surface->pLayer, immediate_mode);
  }
-@@ -685,6 +786,54 @@ wsi_metal_present_complete(void *present_info_ptr, uint64_t present_id)
+@@ -685,6 +796,71 @@ wsi_metal_present_complete(void *present_info_ptr, uint64_t present_id)
     wsi_metal_release_present_info(present_info);
  }
  
@@ -290,6 +314,7 @@ index b1e3f2e..b68f6ec 100644
 +{
 +   struct wsi_metal_swapchain *chain = (struct wsi_metal_swapchain *)arg;
 +   const struct wsi_device *wsi = chain->base.wsi;
++   bool presented_any = false;
 +
 +   for (;;) {
 +      mtx_lock(&chain->rn_async_mtx);
@@ -298,6 +323,21 @@ index b1e3f2e..b68f6ec 100644
 +      if (chain->rn_async_count == 0 && chain->rn_async_stop) {
 +         mtx_unlock(&chain->rn_async_mtx);
 +         break;
++      }
++      if (chain->rn_present_mode == VK_PRESENT_MODE_MAILBOX_KHR && presented_any) {
++         /* In MAILBOX mode, pace on CVDisplayLink VBlank BEFORE dequeuing so we
++          * present the freshest frame queued during the interval and drop stale ones. */
++         mtx_unlock(&chain->rn_async_mtx);
++         rn_wsi_metal_swapchain_wait_vsync(chain->rn_swapchain);
++         mtx_lock(&chain->rn_async_mtx);
++         if (chain->rn_async_count == 0 && chain->rn_async_stop) {
++            mtx_unlock(&chain->rn_async_mtx);
++            break;
++         }
++         if (chain->rn_async_count == 0) {
++            mtx_unlock(&chain->rn_async_mtx);
++            continue;
++         }
 +      }
 +      struct wsi_metal_async_item item = chain->rn_async_queue[chain->rn_async_head];
 +      chain->rn_async_head = (chain->rn_async_head + 1u) % WSI_METAL_ASYNC_QUEUE_CAP;
@@ -319,6 +359,7 @@ index b1e3f2e..b68f6ec 100644
 +                                                  image->base.cpu_map,
 +                                                  image->base.row_pitches[0]);
 +      }
++      presented_any = true;
 +
 +      mtx_lock(&chain->rn_async_mtx);
 +      chain->rn_async_last_status = st;
@@ -336,15 +377,31 @@ index b1e3f2e..b68f6ec 100644
  static VkResult
  wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
                                       uint32_t image_index,
-@@ -698,6 +847,42 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+@@ -698,6 +874,72 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
  
     struct wsi_metal_image *image = &chain->images[image_index];
  
 +   if (wsi_chain->wsi->sw && chain->rn_swapchain) {
 +      if (chain->rn_async_active) {
++         struct wsi_metal_async_item dropped[WSI_METAL_ASYNC_QUEUE_CAP];
++         uint32_t dropped_count = 0u;
++
 +         mtx_lock(&chain->rn_async_mtx);
-+         while (chain->rn_async_count >= WSI_METAL_ASYNC_QUEUE_CAP)
-+            cnd_wait(&chain->rn_async_cond, &chain->rn_async_mtx);
++         if (chain->rn_present_mode == VK_PRESENT_MODE_MAILBOX_KHR &&
++             chain->rn_async_count > 0u) {
++            /* True MAILBOX semantics: replace any queued unpresented frame(s) with
++             * this newer frame and release superseded images immediately after GPU fence. */
++            while (chain->rn_async_count > 0u && dropped_count < WSI_METAL_ASYNC_QUEUE_CAP) {
++               dropped[dropped_count++] = chain->rn_async_queue[chain->rn_async_head];
++               chain->rn_async_head = (chain->rn_async_head + 1u) % WSI_METAL_ASYNC_QUEUE_CAP;
++               chain->rn_async_count--;
++            }
++            chain->rn_async_head = 0u;
++            chain->rn_async_tail = 0u;
++         } else {
++            while (chain->rn_async_count >= WSI_METAL_ASYNC_QUEUE_CAP)
++               cnd_wait(&chain->rn_async_cond, &chain->rn_async_mtx);
++         }
 +         chain->rn_async_queue[chain->rn_async_tail] = (struct wsi_metal_async_item){
 +            .image_index = image_index,
 +            .present_id = present_id,
@@ -354,6 +411,20 @@ index b1e3f2e..b68f6ec 100644
 +         int prev_st = chain->rn_async_last_status;
 +         cnd_signal(&chain->rn_async_cond);
 +         mtx_unlock(&chain->rn_async_mtx);
++
++         const struct wsi_device *wsi = wsi_chain->wsi;
++         for (uint32_t d = 0u; d < dropped_count; d++) {
++            VkFence dfence = chain->base.fences ? chain->base.fences[dropped[d].image_index] : VK_NULL_HANDLE;
++            if (dfence != VK_NULL_HANDLE) {
++               wsi->WaitForFences(chain->base.device, 1, &dfence, true, ~0ull);
++            }
++            rn_wsi_metal_swapchain_release_image(chain->rn_swapchain, dropped[d].image_index);
++            rn_wsi_metal_swapchain_record_drop(chain->rn_swapchain);
++            if (dropped[d].present_id && wsi_chain->present_wait_enabled) {
++               wsi_metal_retain_present_info(chain->present_info);
++               wsi_metal_present_complete(chain->present_info, dropped[d].present_id);
++            }
++         }
 +
 +         int ext_st = rn_wsi_metal_swapchain_check_extent(chain->rn_swapchain);
 +         if (ext_st != RN_WSI_SUCCESS)
@@ -379,7 +450,7 @@ index b1e3f2e..b68f6ec 100644
     if (present_id && wsi_chain->present_wait_enabled) {
        wsi_metal_retain_present_info(chain->present_info);
        wsi_metal_layer_add_presented_handler(
-@@ -845,6 +1030,19 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+@@ -845,6 +1087,19 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
     struct wsi_metal_swapchain *chain =
        (struct wsi_metal_swapchain *)wsi_chain;
  
@@ -399,7 +470,7 @@ index b1e3f2e..b68f6ec 100644
     for (uint32_t i = 0; i < chain->base.image_count; i++) {
        struct wsi_metal_image *image = &chain->images[i];
        if (image->drawable) {
-@@ -856,7 +1054,16 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+@@ -856,7 +1111,16 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
           wsi_metal_destroy_image(chain, image);
     }
  
@@ -417,7 +488,7 @@ index b1e3f2e..b68f6ec 100644
        wsi_destroy_metal_layer_blit_context(chain->blit_context);
  
     wsi_metal_release_present_info(chain->present_info);
-@@ -899,30 +1106,57 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+@@ -899,30 +1163,57 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
      * be blitting to the drawable, which means rendering, we can
      * set the framebuffer only usage.
      */
@@ -491,17 +562,18 @@ index b1e3f2e..b68f6ec 100644
     };
     struct wsi_base_image_params metal_params = {
        .image_type = WSI_IMAGE_TYPE_METAL,
-@@ -948,6 +1182,9 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+@@ -948,6 +1239,10 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
     chain->extent = pCreateInfo->imageExtent;
     chain->vk_format = pCreateInfo->imageFormat;
     chain->surface = metal_surface;
 +   chain->rn_surface = rn_surf;
 +   chain->rn_swapchain = rn_sc;
++   chain->rn_present_mode = chain->base.present_mode;
 +   chain->rn_userptr_active = false;
     chain->current_image_index = 0;
     chain->opaque_composition = opaque_composition;
  
-@@ -957,25 +1194,64 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+@@ -957,25 +1252,64 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
        goto fail_present_info;
     }
  
@@ -570,7 +642,7 @@ index b1e3f2e..b68f6ec 100644
  
     *swapchain_out = &chain->base;
  
-@@ -991,6 +1267,8 @@ fail_present_info:
+@@ -991,6 +1325,8 @@ fail_present_info:
     wsi_swapchain_finish(&chain->base);
  
  fail_chain_alloc:
@@ -579,7 +651,7 @@ index b1e3f2e..b68f6ec 100644
     vk_free(pAllocator, chain);
  
     return result;
-@@ -1068,6 +1346,34 @@ wsi_CreateMetalSurfaceEXT(
+@@ -1068,6 +1404,34 @@ wsi_CreateMetalSurfaceEXT(
     return VK_SUCCESS;
  }
  
@@ -644,10 +716,20 @@ index 6308d70..3a5ad3e 100644
      * so we roll our own based on the spec. */
     struct mastering_display_color_volume color_volume = {
 diff --git a/src/vulkan/wsi/wsi_common_private.h b/src/vulkan/wsi/wsi_common_private.h
-index 6805723..131182d 100644
+index 58b592a..131182d 100644
 --- a/src/vulkan/wsi/wsi_common_private.h
 +++ b/src/vulkan/wsi/wsi_common_private.h
-@@ -241,6 +241,7 @@ struct wsi_swapchain {
+@@ -59,6 +59,9 @@ struct wsi_cpu_image_params {
+    struct wsi_base_image_params base;
+ 
+    uint8_t *(*alloc_shm)(struct wsi_image *image, unsigned size);
++
++   /* Row pitch alignment of the buffer images in bytes (0: 1) */
++   uint32_t stride_align;
+ };
+ 
+ struct wsi_drm_image_params {
+@@ -238,6 +241,7 @@ struct wsi_swapchain {
      */
     VkSemaphore present_id_timeline;
     bool present_wait_enabled;
