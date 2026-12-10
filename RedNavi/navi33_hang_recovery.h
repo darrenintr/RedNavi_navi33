@@ -71,6 +71,48 @@ inline ResetPlan planReset(QueueKind kind, bool optInHangReset, bool mesAvailabl
     return p;
 }
 
+// SMU 13.0.7 ASIC reset message IDs (upstream smu_v13_0_7_ppsmc.h / RedNavi/smu13.h).
+constexpr uint32_t kSmuMsgEnterBaco = 0x15u;
+constexpr uint32_t kSmuMsgExitBaco = 0x16u;
+constexpr uint32_t kSmuMsgMode1Reset = 0x2Fu;
+
+enum class AsicResetMethod : uint8_t {
+    None = 0,
+    Mode1 = 1,
+    Baco = 2,
+};
+
+struct AsicResetPlan {
+    bool allowed = false;
+    AsicResetMethod method = AsicResetMethod::None;
+    bool requiresReinit = false;
+    uint32_t smuEnterMsg = 0u;
+    uint32_t smuExitMsg = 0u;
+    uint32_t settleDelayMs = 0u;
+};
+
+// Opt-in full ASIC fallback reset (rednavi_navi33_asic_reset=1) when MES queue
+// reset fails to unstick the GPU. Prefers Mode1 unless BACO is explicitly chosen.
+inline AsicResetPlan planAsicFallback(bool optInAsicReset, bool mesFailed,
+                                      bool smuReady, bool preferBaco) {
+    AsicResetPlan p{};
+    if (!optInAsicReset || !mesFailed || !smuReady) return p;
+    p.allowed = true;
+    p.requiresReinit = true;
+    if (preferBaco) {
+        p.method = AsicResetMethod::Baco;
+        p.smuEnterMsg = kSmuMsgEnterBaco;
+        p.smuExitMsg = kSmuMsgExitBaco;
+        p.settleDelayMs = 20u;
+    } else {
+        p.method = AsicResetMethod::Mode1;
+        p.smuEnterMsg = kSmuMsgMode1Reset;
+        p.smuExitMsg = 0u;
+        p.settleDelayMs = 500u; // Mode1 reset PCIe settle per amdgpu_asic_reset
+    }
+    return p;
+}
+
 // Per-client reset status bookkeeping across Compute/GFX/VCN/SDMA resets.
 struct ClientResetState {
     uint32_t guiltyCount = 0u;

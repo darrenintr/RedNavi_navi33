@@ -337,6 +337,116 @@ static void testMultipipeVrrAudioAnd10Bit() {
     surf.ownedVramEnd = 0x8010000000ull; surf.pitchPixels = 1920; surf.height = 1080;
     surf.independentlyPinned = true;
     assert(rn_navi33::dcn321::planFlip(dev, 0, snap, surf).error == rn_navi33::dcn321::Error::Ok);
+
+    // 5. True 10-bit wire output encoder (FMT + HDMI DeepColor/GCP + DP MSA MISC0).
+    {
+        using namespace rn_navi33::modeset;
+        const auto dc10 = computeDeepColorRegs(true, bit::kFmtSpatialDitherEn, 0u, 0u, 0u, 0x20000000u);
+        assert(dc10.is10Bit && dc10.surfacePixelFormat == 10u);
+        assert((dc10.fmtBitDepthControl & bit::kFmtTruncateEn) != 0u);
+        assert((dc10.fmtBitDepthControl & bit::kFmtTruncateDepthMask) == bit::kFmtTruncateDepth10bpc);
+        assert((dc10.fmtBitDepthControl & bit::kFmtSpatialDitherEn) == 0u);
+        assert((dc10.hdmiControl & bit::kHdmiDeepColorEnable) != 0u);
+        assert((dc10.hdmiControl & bit::kHdmiDeepColorDepthMask) == bit::kHdmiDeepColorDepth30);
+        assert((dc10.hdmiVbiPacketControl & (bit::kHdmiGcSend | bit::kHdmiGcCont)) == (bit::kHdmiGcSend | bit::kHdmiGcCont));
+        assert((dc10.hdmiGc & bit::kHdmiGcDefaultPhase) != 0u);
+        assert((dc10.dpMsaColorimetry & bit::kDpMsaMisc0BpcMask) == bit::kDpMsaMisc0Bpc10);
+
+        const auto dc8 = computeDeepColorRegs(false, dc10.fmtBitDepthControl, dc10.hdmiControl,
+                                              dc10.hdmiVbiPacketControl, dc10.hdmiGc, dc10.dpMsaColorimetry);
+        assert(!dc8.is10Bit && dc8.surfacePixelFormat == 8u);
+        assert((dc8.fmtBitDepthControl & bit::kFmtTruncateDepthMask) == bit::kFmtTruncateDepth8bpc);
+        assert((dc8.hdmiControl & bit::kHdmiDeepColorEnable) == 0u);
+        assert((dc8.hdmiVbiPacketControl & (bit::kHdmiGcSend | bit::kHdmiGcCont)) == 0u);
+        assert((dc8.dpMsaColorimetry & bit::kDpMsaMisc0BpcMask) == bit::kDpMsaMisc0Bpc8);
+    }
+
+    // 6. Complete HDMI Audio InfoFrame, Azalia ELD indirect writes, and DisplayPort SST audio.
+    {
+        using namespace rn_navi33::dcn_audio;
+        const auto aif2 = buildAudioInfoFrame(2u, 0x00u, 0u);
+        assert(((0x84u + 0x01u + 0x0au + 0x01u + 0x00u + aif2.checksum) & 0xffu) == 0u);
+        assert(((aif2.info0 >> 8) & 7u) == 1u); // CC=1 (2 channels)
+        const auto aif8 = buildAudioInfoFrame(8u, 0x13u, 0u);
+        assert(((0x84u + 0x01u + 0x0au + 0x07u + 0x13u + aif8.checksum) & 0xffu) == 0u);
+        assert((packAudioPacketControl2(2u) & kAfmtAudioChannelEnableMask) == (0x03u << 8));
+        assert((packAudioPacketControl2(2u) & kAfmtAudioLayoutSelect) == 0u);
+        assert((packAudioPacketControl2(8u) & kAfmtAudioChannelEnableMask) == (0xffu << 8));
+        assert((packAudioPacketControl2(8u) & kAfmtAudioLayoutSelect) != 0u);
+
+        const auto dpEn = computeDpAudioRegs(0x00100000u, 2u, 0x01u, true);
+        assert(dpEn.enabled);
+        assert((dpEn.dpSecCntl & (kDpSecStreamEnable | kDpSecAudioMask | 0x00100000u)) ==
+               (kDpSecStreamEnable | kDpSecAudioMask | 0x00100000u));
+        assert(dpEn.dpSecAudN == kDpSecAudNDefault);
+        assert(dpEn.dpSecTimestamp == kDpSecTimestampModeProgrammable);
+        const auto dpDis = computeDpAudioRegs(dpEn.dpSecCntl, 2u, 0x01u, false);
+        assert(!dpDis.enabled);
+        assert((dpDis.dpSecCntl & kDpSecAudioMask) == 0u);
+        assert((dpDis.dpSecCntl & 0x00100000u) == 0x00100000u); // preserves GSP0 enable
+
+        uint32_t azWrites = 0u;
+        uint32_t lastIdx = 0u, lastDat = 0u;
+        const uint32_t written = writeAzaliaEld(0u, eld, eldLen, [&](uint32_t reg, uint32_t val) {
+            if (reg == kRegAzaliaEndpointIndex) lastIdx = val;
+            if (reg == kRegAzaliaEndpointData) { lastDat = val; azWrites++; }
+        });
+        assert(written == eldLen && azWrites == eldLen && lastIdx == kAzaliaRegEldData);
+        assert((lastDat >> 8) == eldLen - 1u && (lastDat & 0xffu) == eld[eldLen - 1u]);
+    }
+
+    // 7. VRR FreeSync SPD InfoFrame, HDMI 2.1 VRR EMP (VTEM), VPG GSP write, and DPCD 0x0007/0x0107.
+    {
+        using namespace rn_navi33::dcn_vrr;
+        const auto spd = buildFreeSyncSpdInfoFrame(vrr, true);
+        assert(spd.valid && spd.hb[0] == 0x83u && spd.sb[1] == 0x1au && spd.sb[2] == 0x00u && spd.sb[3] == 0x00u);
+        assert(spd.sb[6] == 0x07u && spd.sb[7] == 40u && spd.sb[8] == 120u);
+        uint32_t spdSum = spd.hb[0] + spd.hb[1] + spd.hb[2];
+        for (uint32_t i = 0u; i <= 8u; i++) spdSum += spd.sb[i];
+        assert((spdSum & 0xffu) == 0u);
+
+        const auto emp = buildHdmiVrrEmp(true, 120u, 8u);
+        assert(emp.valid && emp.hb[0] == 0x7fu && emp.hb[1] == 0xc0u);
+        assert(emp.sb[2] == 0x01u && emp.sb[4] == 0x01u && emp.sb[6] == 0x04u);
+        assert(emp.sb[7] == 0x01u && emp.sb[8] == 8u && emp.sb[10] == 120u);
+
+        assert(dpcdAdaptiveSyncSupported(0x40u));
+        assert(!dpcdAdaptiveSyncSupported(0x01u));
+        assert(dpcdDownspreadCtrlForVrr(0x10u, true) == 0x90u);
+        assert(dpcdDownspreadCtrlForVrr(0x90u, false) == 0x10u);
+
+        uint32_t accessIdx = 0xffu, updateMask = 0u, dataCount = 0u;
+        writeVpgGenericPacket(1u, 2u, emp,
+                              [](uint32_t) -> uint32_t { return 0u; },
+                              [&](uint32_t reg, uint32_t val) {
+                                  if (reg == kRegVpgGenericPacketAccessCtrl + kDigStride) accessIdx = val;
+                                  if (reg == kRegVpgGenericPacketData + kDigStride) dataCount++;
+                                  if (reg == kRegVpgGspFrameUpdateCtrl + kDigStride) updateMask = val;
+                              });
+        assert(accessIdx == 2u * kVpgPacketDwords);
+        assert(dataCount == 9u);
+        assert(updateMask == (1u << 2));
+    }
+
+    // 8. Multi-pipe secondary head config builder.
+    {
+        using namespace rn_navi33::multipipe;
+        Topology topo {};
+        topo.activeCount = 2u;
+        topo.pipes[0].active = true; topo.pipes[0].pipeIndex = 0; topo.pipes[0].scanoutVramOffset = slots[0]; topo.pipes[0].scanoutSlotBytes = perSlot;
+        topo.pipes[1].active = true; topo.pipes[1].pipeIndex = 1; topo.pipes[1].dig = 2; topo.pipes[1].fe = 1;
+        topo.pipes[1].scanoutVramOffset = slots[1]; topo.pipes[1].scanoutSlotBytes = perSlot;
+        assert(resolvePipe(topo, 1u) == &topo.pipes[1]);
+        assert(resolvePipe(topo, 2u) == nullptr);
+        assert(!buildSecondaryHeadConfig(topo, 0u, 0xe0000000ull, 1920, 1080, 7680, 60).valid);
+        const auto h1 = buildSecondaryHeadConfig(topo, 1u, 0xe0000000ull, 2560, 1440, 10240, 144);
+        assert(h1.valid && h1.pipeIndex == 1 && h1.dig == 2 && h1.fe == 1);
+        assert(h1.scanoutPhys == 0xe0000000ull + slots[1]);
+        assert(h1.width == 2560u && h1.height == 1440u && h1.refreshHz == 144u);
+        topo.pipes[1].width = 3840; topo.pipes[1].height = 2160; topo.pipes[1].refreshHz = 120;
+        const auto h1Own = buildSecondaryHeadConfig(topo, 1u, 0xe0000000ull, 2560, 1440, 10240, 144);
+        assert(h1Own.valid && h1Own.width == 3840u && h1Own.height == 2160u && h1Own.refreshHz == 120u);
+    }
 }
 
 int main() {

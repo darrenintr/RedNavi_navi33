@@ -152,20 +152,27 @@ constexpr uint32_t kHpd0Control = 0x1f16u;
 constexpr uint32_t kHpdStride = 0x0008u;
 constexpr uint32_t kDcGpioHpdY = 0x28f7u;
 
+// Segment 2: FMT (OPP) bit-depth / dithering (dcn_3_2_1_offset.h)
+constexpr uint32_t kFmtBitDepthControl[4] = {0x1841u, 0x189bu, 0x18f5u, 0x194fu};
+
 // Segment 2: DIG. The stream encoder (front end) in use is DIG0; the link encoder (back end) is DIG0 + n * stride.
 constexpr uint32_t kDigStride = 0x0100u;
 constexpr uint32_t kDig0FeCntl = 0x208bu;
 constexpr uint32_t kDig0ClockPattern = 0x208eu;
 constexpr uint32_t kDig0FifoCtrl0 = 0x2091u;
 constexpr uint32_t kDig0HdmiControl = 0x2094u;
+constexpr uint32_t kDig0HdmiVbiPacketControl = 0x2098u;
+constexpr uint32_t kDig0HdmiGc = 0x209eu;
 constexpr uint32_t kDig0BeCntl = 0x20b1u;
 constexpr uint32_t kDig0BeEnCntl = 0x20b2u;
 constexpr uint32_t kDig0TmdsCntl = 0x20d8u;
 constexpr uint32_t kDp0LinkCntl = 0x2108u;
 constexpr uint32_t kDp0PixelFormat = 0x2109u;
+constexpr uint32_t kDp0MsaColorimetry = 0x210au;
 constexpr uint32_t kDp0Config = 0x210bu;
 constexpr uint32_t kDp0StreamCntl = 0x210cu;
 constexpr uint32_t kDp0SteerFifo = 0x210du;
+constexpr uint32_t kDp0MsaMisc = 0x210eu;
 constexpr uint32_t kDp0VidTiming = 0x2110u;
 constexpr uint32_t kDp0VidN = 0x2111u;
 constexpr uint32_t kDp0VidM = 0x2112u;
@@ -289,6 +296,25 @@ constexpr uint32_t kHdmiDataScrambleEn = 1u << 1;
 constexpr uint32_t kHdmiClockChannelRate = 1u << 2;
 constexpr uint32_t kHdmiNoExtraNullPacket = 1u << 3;
 constexpr uint32_t kHdmiPacketGenVersion = 1u << 4;
+constexpr uint32_t kHdmiDeepColorEnable = 1u << 24;
+constexpr uint32_t kHdmiDeepColorDepthMask = 3u << 28;
+constexpr uint32_t kHdmiDeepColorDepth24 = 0u << 28;
+constexpr uint32_t kHdmiDeepColorDepth30 = 1u << 28;
+// DIGn_HDMI_VBI_PACKET_CONTROL / DIGn_HDMI_GC
+constexpr uint32_t kHdmiGcSend = 1u << 4;
+constexpr uint32_t kHdmiGcCont = 1u << 5;
+constexpr uint32_t kHdmiGcDefaultPhase = 1u << 4;
+// FMTn_FMT_BIT_DEPTH_CONTROL (dcn_3_2_1_sh_mask.h)
+constexpr uint32_t kFmtTruncateEn = 1u << 0;
+constexpr uint32_t kFmtTruncateDepthMask = 3u << 4;
+constexpr uint32_t kFmtTruncateDepth8bpc = 1u << 4;
+constexpr uint32_t kFmtTruncateDepth10bpc = 2u << 4;
+constexpr uint32_t kFmtSpatialDitherEn = 1u << 8;
+// DPn_DP_MSA_COLORIMETRY (DP 1.4 Table 2-96 MISC0 bits 7:5 in DP_MSA_MISC0[31:24])
+constexpr uint32_t kDpMsaMisc0Shift = 24u;
+constexpr uint32_t kDpMsaMisc0BpcMask = 0x7u << (24u + 5u);
+constexpr uint32_t kDpMsaMisc0Bpc8 = 0x1u << (24u + 5u);
+constexpr uint32_t kDpMsaMisc0Bpc10 = 0x2u << (24u + 5u);
 // HPDn_DC_HPD_INT_STATUS / HPDn_DC_HPD_CONTROL
 constexpr uint32_t kHpdSense = 1u << 1;
 constexpr uint32_t kHpdSenseDelayed = 1u << 4;
@@ -1169,6 +1195,51 @@ enum class Reason : uint32_t {
     NoDpLink = 12,        // the DP link does not have a supported trained configuration
     NoDpClock = 13,       // the boot scanout does not use the supported DP DTO and SDR stream
 };
+
+// Pure DCN 3.2.1 10-bit wire output register values (OPP FMT + HDMI GCP/DeepColor + DP MSA MISC0).
+struct DeepColorRegs {
+    bool is10Bit {false};
+    uint32_t surfacePixelFormat {8u}; // 8 = ARGB8888, 10 = ARGB2101010
+    uint32_t fmtBitDepthControl {0u};
+    uint32_t hdmiControl {0u};
+    uint32_t hdmiVbiPacketControl {0u};
+    uint32_t hdmiGc {0u};
+    uint32_t dpMsaColorimetry {0u};
+};
+
+inline DeepColorRegs computeDeepColorRegs(bool enable10Bit,
+                                          uint32_t curFmtBitDepth,
+                                          uint32_t curHdmiControl,
+                                          uint32_t curHdmiVbiPacketControl,
+                                          uint32_t curHdmiGc,
+                                          uint32_t curDpMsaColorimetry) {
+    DeepColorRegs r {};
+    r.is10Bit = enable10Bit;
+    r.surfacePixelFormat = enable10Bit ? 10u : 8u;
+
+    // FMT: keep clean truncation at target bpc (disable spatial/temporal dither when 10bpc).
+    uint32_t fmt = curFmtBitDepth & ~(bit::kFmtTruncateEn | bit::kFmtTruncateDepthMask |
+                                      bit::kFmtSpatialDitherEn | (1u << 16));
+    fmt |= bit::kFmtTruncateEn | (enable10Bit ? bit::kFmtTruncateDepth10bpc : bit::kFmtTruncateDepth8bpc);
+    r.fmtBitDepthControl = fmt;
+
+    // HDMI: enable 30-bit Deep Color + General Control Packet (GCP) for 10bpc; clear for 8bpc.
+    uint32_t hc = curHdmiControl & ~(bit::kHdmiDeepColorEnable | bit::kHdmiDeepColorDepthMask);
+    if (enable10Bit) hc |= bit::kHdmiDeepColorEnable | bit::kHdmiDeepColorDepth30;
+    else hc |= bit::kHdmiDeepColorDepth24;
+    r.hdmiControl = hc;
+
+    uint32_t vbi = curHdmiVbiPacketControl;
+    if (enable10Bit) vbi |= bit::kHdmiGcSend | bit::kHdmiGcCont;
+    else vbi &= ~(bit::kHdmiGcSend | bit::kHdmiGcCont);
+    r.hdmiVbiPacketControl = vbi;
+    r.hdmiGc = enable10Bit ? (curHdmiGc | bit::kHdmiGcDefaultPhase) : (curHdmiGc & ~bit::kHdmiGcDefaultPhase);
+
+    // DisplayPort MSA MISC0 bits 7:5: 001 = 8bpc, 010 = 10bpc.
+    r.dpMsaColorimetry = (curDpMsaColorimetry & ~bit::kDpMsaMisc0BpcMask) |
+                         (enable10Bit ? bit::kDpMsaMisc0Bpc10 : bit::kDpMsaMisc0Bpc8);
+    return r;
+}
 
 } // namespace modeset
 } // namespace rn_navi33

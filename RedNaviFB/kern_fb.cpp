@@ -113,14 +113,22 @@ class AMDRedNaviFB : public IOFramebuffer {
         typedef rn_fb::InterruptTable<IOFBInterruptProc, OSObject *> FBInterrupts;
         FBInterrupts::Entry pending[FBInterrupts::kCapacity];
         IOLockLock(interruptLock);
-        const unsigned deliveries = interrupts.snapshot(kIOFBVBLInterruptType, pending);
+        const unsigned count = interrupts.snapshot(kIOFBVBLInterruptType, pending);
         IOLockUnlock(interruptLock);
-        for (unsigned i = 0; i < deliveries; i++) pending[i].proc(pending[i].target, pending[i].ref);
+        // Bit 6 (64) opts into honouring setInterruptState(kDisabledInterruptState) on VBL entries;
+        // default keeps delivering all registrations so IOAccelDisplayPipe stays at full refresh.
+        const bool honorState = (fbExp() & 64u) != 0u;
+        unsigned deliveries = 0u;
+        for (unsigned i = 0; i < count; i++) {
+            if (honorState && !pending[i].enabled) continue;
+            pending[i].proc(pending[i].target, pending[i].ref);
+            deliveries++;
+        }
         if (deliveries) {
             __atomic_fetch_add(&vblDeliveries, deliveries, __ATOMIC_RELAXED);
             const uint32_t ticks = __atomic_add_fetch(&vblTicks, 1u, __ATOMIC_RELAXED);
             if (ticks == 1 || ticks % 3600 == 0)
-                IOLog("RedNaviFB: vertical blank tick %u (hw_mode=%u)\n", ticks, vblHwMode);
+                IOLog("RedNaviFB: vertical blank tick %u (hw_mode=%u, pipe=%u)\n", ticks, vblHwMode, pipeIndex);
         }
     }
 
@@ -727,8 +735,27 @@ public:
     }
     unsigned long initialPowerStateForDomainState(IOPMPowerFlags f) APPLE_KEXT_OVERRIDE { unsigned long r = IOFramebuffer::initialPowerStateForDomainState(f); pmNote("%u initialPowerStateForDomainState(0x%lx) -> %lu", pmCount, (unsigned long)f, r); return r; }
     unsigned long powerStateForDomainState(IOPMPowerFlags f) APPLE_KEXT_OVERRIDE { unsigned long r = IOFramebuffer::powerStateForDomainState(f); pmNote("%u powerStateForDomainState(0x%lx) -> %lu", pmCount, (unsigned long)f, r); return r; }
-    IOReturn powerStateWillChangeTo(IOPMPowerFlags c, unsigned long o, IOService *w) APPLE_KEXT_OVERRIDE { IOReturn r = 0; /* base derefs its controller (null here, CR2 0x120): panic */ pmNote("%u powerStateWillChangeTo(0x%lx, %lu) -> %d", pmCount, (unsigned long)c, o, (int)r); return r; }
-    IOReturn powerStateDidChangeTo(IOPMPowerFlags c, unsigned long o, IOService *w) APPLE_KEXT_OVERRIDE { IOReturn r = 0; /* same: base needs the controller */ pmNote("%u powerStateDidChangeTo(0x%lx, %lu) -> %d", pmCount, (unsigned long)c, o, (int)r); return r; }
+    IOReturn powerStateWillChangeTo(IOPMPowerFlags c, unsigned long o, IOService *w) APPLE_KEXT_OVERRIDE {
+        // NEVER call IOFramebuffer::powerStateWillChangeTo: base derefs its controller (null here, CR2 0x120) and panics.
+        if (o == 0ul) {
+            __atomic_store_n(&vblDisplayAwake, false, __ATOMIC_RELAXED);
+            notifyHardwareVblPower(false);
+            notifyDpmsPower(false);
+        }
+        pmNote("%u powerStateWillChangeTo(0x%lx, %lu) -> 0", pmCount, (unsigned long)c, o);
+        return kIOPMAckImplied;
+    }
+    IOReturn powerStateDidChangeTo(IOPMPowerFlags c, unsigned long o, IOService *w) APPLE_KEXT_OVERRIDE {
+        // NEVER call IOFramebuffer::powerStateDidChangeTo: base derefs its controller (null here, CR2 0x120) and panics.
+        if (o > 0ul) {
+            __atomic_store_n(&vblDisplayAwake, true, __ATOMIC_RELAXED);
+            notifyDpmsPower(true);
+            notifyHardwareVblPower(true);
+            if (vblTimer) { vblDeadline = 0; scheduleVBlank(); }
+        }
+        pmNote("%u powerStateDidChangeTo(0x%lx, %lu) -> 0", pmCount, (unsigned long)c, o);
+        return kIOPMAckImplied;
+    }
 
     static uint32_t pmregMode() { static uint32_t v = 0, rd = 0; if (!rd) { rd = 1; PE_parse_boot_argn("rednavi_fb_pmreg", &v, sizeof(v)); } return v; }
     static bool pmregOn() { return pmregMode() != 0; }
@@ -739,11 +766,14 @@ public:
         return v == 1u;
     }
 
+    bool vrrEnabled {false};
+
     void notifyDpmsPower(bool awake) {
         if (IOService *probe = getProvider()) {
             probe->callPlatformFunction("rednavi-dcn-dpms", false,
                                         awake ? reinterpret_cast<void *>(1) : nullptr,
-                                        nullptr, nullptr, nullptr);
+                                        reinterpret_cast<void *>(static_cast<uintptr_t>(pipeIndex)),
+                                        nullptr, nullptr);
         }
     }
 
@@ -787,6 +817,18 @@ public:
         const AttrRec *ov = overrideFor(1, attr);
         IOReturn r;
         if (ov) r = static_cast<IOReturn>(ov->result);
+        else if (attr == 'vrr ') {
+            IOService *probe = getProvider();
+            r = probe ? probe->callPlatformFunction("rednavi-set-vrr", true,
+                                                    value ? reinterpret_cast<void *>(1) : nullptr,
+                                                    reinterpret_cast<void *>(static_cast<uintptr_t>(pipeIndex)),
+                                                    nullptr, nullptr)
+                      : kIOReturnNotReady;
+            if (r == kIOReturnSuccess) {
+                vrrEnabled = (value != 0);
+                setProperty("fb-vrr-enabled", vrrEnabled ? 1u : 0u, 32);
+            }
+        }
         else if ((fbExp() & 8) && attr == kIOWindowServerActiveAttribute)
             r = attrState.setWindowServerActive(value) ? kIOReturnSuccess : kIOReturnBadArgument;
         else if ((fbExp() & 8) && attr == kIOPowerAttribute) {                                             // power: the base first, then the event, and the base's "unsupported" is success
@@ -883,7 +925,9 @@ public:
         IOService *probe = getProvider();
         if (!probe) return kIOReturnNotReady;
         GammaTableReq req { channelCount, dataCount, dataWidth, data };
-        const IOReturn r = probe->callPlatformFunction("rednavi-set-gamma", true, &req, nullptr, nullptr, nullptr);
+        const IOReturn r = probe->callPlatformFunction("rednavi-set-gamma", true, &req,
+                                                       reinterpret_cast<void *>(static_cast<uintptr_t>(pipeIndex)),
+                                                       nullptr, nullptr);
         if (r == kIOReturnSuccess) {
             gammaUpdates++;
             setProperty("fb-gamma-updates", gammaUpdates, 32);
@@ -925,6 +969,7 @@ public:
         const AttrRec *ov = overrideFor(2, attr);
         IOReturn r;
         if (!ov && attr == kIOHardwareCursorAttribute) { if (value) *value = hwCursor() ? 1 : 0; r = kIOReturnSuccess; }
+        else if (!ov && attr == 'vrr ') { if (value) *value = vrrEnabled ? 1 : 0; r = kIOReturnSuccess; }
         else if (ov) { if (value) *value = static_cast<uintptr_t>(ov->value); r = static_cast<IOReturn>(ov->result); }
         else if ((fbExp() & 8) && attr == kIOWindowServerActiveAttribute) {
             if (value) *value = attrState.windowServerActiveValue();
@@ -1258,7 +1303,7 @@ public:
             v.verticalSyncConfig = dt.vSyncPositive ? kIOSyncPositivePolarity : 0;
             v.numLinks = 1;
             v.pixelEncoding = kIOPixelEncodingRGB444;
-            v.bitsPerColorComponent = kIOBitsPerColorComponent8;
+            v.bitsPerColorComponent = (curDepth == 1 && deepColor10Bit()) ? kIOBitsPerColorComponent10 : kIOBitsPerColorComponent8;
             v.colorimetry = kIOColorimetryNativeRGB;
             v.dynamicRange = 1;
         }
@@ -1366,7 +1411,10 @@ public:
             }
         }
         if (depth != curDepth) {
-            IOReturn dr = probe->callPlatformFunction("rednavi-set-depth", true, reinterpret_cast<void *>(static_cast<uintptr_t>(depth)), nullptr, nullptr, nullptr);
+            IOReturn dr = probe->callPlatformFunction("rednavi-set-depth", true,
+                                                      reinterpret_cast<void *>(static_cast<uintptr_t>(depth)),
+                                                      reinterpret_cast<void *>(static_cast<uintptr_t>(pipeIndex)),
+                                                      nullptr, nullptr);
             if (dr != kIOReturnSuccess) {
                 IOLog("RedNaviFB: the probe refused depth %d (0x%x)\n", static_cast<int>(depth), dr);
                 if (needWireChange) {

@@ -20,9 +20,16 @@ constexpr uint32_t kDigStride = 0x0100u;
 constexpr uint32_t kMaxSads = 8u;
 constexpr uint32_t kMaxEldBytes = 84u;
 
-// DMU segment 2 DIG0 audio register dword offsets (+ dig * kDigStride).
+// DMU segment 2 DIG0 / AFMT0 / DP0 audio register dword offsets (+ dig * kDigStride).
+constexpr uint32_t kRegAfmtVbiPacketControl = 0x2074u;
+constexpr uint32_t kRegAfmtAudioPacketControl2 = 0x2075u;
+constexpr uint32_t kRegAfmtAudioInfo0 = 0x2076u;
+constexpr uint32_t kRegAfmtAudioInfo1 = 0x2077u;
+constexpr uint32_t kRegAfmtAudioPacketControl = 0x2082u;
+constexpr uint32_t kRegAfmtInfoframeControl0 = 0x2083u;
 constexpr uint32_t kRegHdmiAudioPacketControl = 0x2096u;
 constexpr uint32_t kRegHdmiAcrPacketControl = 0x2097u;
+constexpr uint32_t kRegHdmiInfoframeControl0 = 0x2099u;
 constexpr uint32_t kRegHdmiAcr32_0 = 0x20a8u;
 constexpr uint32_t kRegHdmiAcr32_1 = 0x20a9u;
 constexpr uint32_t kRegHdmiAcr44_0 = 0x20aau;
@@ -30,10 +37,46 @@ constexpr uint32_t kRegHdmiAcr44_1 = 0x20abu;
 constexpr uint32_t kRegHdmiAcr48_0 = 0x20acu;
 constexpr uint32_t kRegHdmiAcr48_1 = 0x20adu;
 constexpr uint32_t kRegAfmtCntl = 0x20b0u;
+constexpr uint32_t kRegDpSecCntl = 0x212bu;
+constexpr uint32_t kRegDpSecAudN = 0x2131u;
+constexpr uint32_t kRegDpSecTimestamp = 0x2135u;
+// DMU segment 2 Azalia F0 Codec Endpoint indirect index/data (endpoint 0 + ep * 0x20).
+constexpr uint32_t kRegAzaliaEndpointIndex = 0x0386u;
+constexpr uint32_t kRegAzaliaEndpointData = 0x0387u;
+constexpr uint32_t kAzaliaEndpointStride = 0x20u;
+constexpr uint32_t kAzaliaRegEldData = 0x24u;
 
 // DIGn_AFMT_CNTL bits.
 constexpr uint32_t kAfmtAudioClockEn = 1u << 0;
 constexpr uint32_t kAfmtAudioClockOn = 1u << 8;
+
+// AFMTn_AFMT_AUDIO_PACKET_CONTROL bits.
+constexpr uint32_t kAfmtAudioSampleSend = 1u << 0;
+constexpr uint32_t kAfmtResetFifoWhenDis = 1u << 11;
+
+// AFMTn_AFMT_AUDIO_PACKET_CONTROL2 bits.
+constexpr uint32_t kAfmtAudioLayoutOvrd = 1u << 0;
+constexpr uint32_t kAfmtAudioLayoutSelect = 1u << 1;
+constexpr uint32_t kAfmtAudioChannelEnableShift = 8u;
+constexpr uint32_t kAfmtAudioChannelEnableMask = 0xff00u;
+
+// AFMTn_AFMT_INFOFRAME_CONTROL0 bits.
+constexpr uint32_t kAfmtAudioInfoSource = 1u << 6;
+constexpr uint32_t kAfmtAudioInfoUpdate = 1u << 7;
+
+// DIGn_HDMI_INFOFRAME_CONTROL0 bits.
+constexpr uint32_t kHdmiAudioInfoSend = 1u << 4;
+constexpr uint32_t kHdmiAudioInfoCont = 1u << 5;
+
+// DPn_DP_SEC_CNTL bits (dcn_3_2_1_sh_mask.h).
+constexpr uint32_t kDpSecStreamEnable = 1u << 0;
+constexpr uint32_t kDpSecAspEnable = 1u << 4;
+constexpr uint32_t kDpSecAtpEnable = 1u << 8;
+constexpr uint32_t kDpSecAipEnable = 1u << 12;
+constexpr uint32_t kDpSecAcmEnable = 1u << 16;
+constexpr uint32_t kDpSecAudioMask = kDpSecAspEnable | kDpSecAtpEnable | kDpSecAipEnable;
+constexpr uint32_t kDpSecAudNDefault = 0x008000u; // DP 1.4 spec standard Naud = 32768
+constexpr uint32_t kDpSecTimestampModeProgrammable = 1u << 0;
 
 // DIGn_HDMI_ACR_PACKET_CONTROL bits.
 constexpr uint32_t kAcrSend = 1u << 0;
@@ -185,6 +228,94 @@ inline uint32_t packAcrPacketControl(const AcrParams &acr, bool enable) {
     if (!enable) return 0u;
     return kAcrSend | kAcrCont | kAcrAutoSend | kAcrSourceSw |
            ((acr.acrSelect & 3u) << kAcrSelectShift);
+}
+
+// Pack CTA-861 Audio InfoFrame (HB0=0x84, HB1=0x01, HB2=0x0A) into DCN 3.2.1
+// AFMT_AUDIO_INFO0 / AFMT_AUDIO_INFO1 registers (dcn_3_2_1_sh_mask.h).
+struct AudioInfoFrameRegs {
+    uint32_t info0 {0};
+    uint32_t info1 {0};
+    uint8_t checksum {0};
+};
+
+inline AudioInfoFrameRegs buildAudioInfoFrame(uint8_t channels, uint8_t speakerAllocation,
+                                              uint8_t codingType = 0u) {
+    AudioInfoFrameRegs r {};
+    const uint8_t ch = (channels >= 2u && channels <= 8u) ? channels : 2u;
+    const uint8_t cc = static_cast<uint8_t>(ch - 1u); // CTA-861 Table 17: 1=2ch .. 7=8ch
+    const uint8_t ct = static_cast<uint8_t>(codingType & 0x0fu); // 0=refer to stream header
+    const uint8_t ca = (ch <= 2u && speakerAllocation == 0u) ? 0x00u : speakerAllocation;
+    const uint8_t pb1 = static_cast<uint8_t>((static_cast<uint32_t>(ct) << 4) | (cc & 0x07u));
+    const uint8_t pb4 = ca;
+    // CTA-861 checksum: (0x84 + 0x01 + 0x0A + pb1 + pb4 + checksum) mod 256 == 0.
+    const uint32_t sum = 0x84u + 0x01u + 0x0au + pb1 + pb4;
+    r.checksum = static_cast<uint8_t>((0x100u - (sum & 0xffu)) & 0xffu);
+    r.info0 = static_cast<uint32_t>(r.checksum) |
+              (static_cast<uint32_t>(cc & 0x07u) << 8) |
+              (static_cast<uint32_t>(ct & 0x0fu) << 11);
+    r.info1 = static_cast<uint32_t>(ca);
+    return r;
+}
+
+// Pack AFMT_AUDIO_PACKET_CONTROL2 channel-enable mask and multi-channel layout bit.
+inline uint32_t packAudioPacketControl2(uint8_t channels) {
+    const uint8_t ch = (channels >= 2u && channels <= 8u) ? channels : 2u;
+    const uint32_t chMask = ((1u << ch) - 1u) & 0xffu;
+    uint32_t v = (chMask << kAfmtAudioChannelEnableShift);
+    if (ch > 2u) v |= kAfmtAudioLayoutOvrd | kAfmtAudioLayoutSelect;
+    return v;
+}
+
+// Complete DisplayPort SST audio register configuration (AFMT + DP_SEC_CNTL).
+struct DpAudioRegs {
+    bool enabled {false};
+    uint32_t dpSecCntl {0};
+    uint32_t dpSecAudN {0};
+    uint32_t dpSecTimestamp {0};
+    uint32_t afmtPacketControl {0};
+    uint32_t afmtPacketControl2 {0};
+    uint32_t afmtInfo0 {0};
+    uint32_t afmtInfo1 {0};
+    uint32_t afmtInfoframeControl0 {0};
+};
+
+inline DpAudioRegs computeDpAudioRegs(uint32_t curDpSecCntl, uint8_t channels,
+                                      uint8_t speakerAllocation, bool enable) {
+    DpAudioRegs r {};
+    r.enabled = enable;
+    if (!enable) {
+        r.dpSecCntl = curDpSecCntl & ~kDpSecAudioMask;
+        r.afmtPacketControl = kAfmtResetFifoWhenDis;
+        return r;
+    }
+    const AudioInfoFrameRegs info = buildAudioInfoFrame(channels, speakerAllocation, 0u);
+    r.dpSecCntl = (curDpSecCntl & ~kDpSecAcmEnable) | kDpSecStreamEnable | kDpSecAudioMask;
+    r.dpSecAudN = kDpSecAudNDefault;
+    r.dpSecTimestamp = kDpSecTimestampModeProgrammable;
+    r.afmtPacketControl = kAfmtAudioSampleSend | kAfmtResetFifoWhenDis;
+    r.afmtPacketControl2 = packAudioPacketControl2(channels);
+    r.afmtInfo0 = info.info0;
+    r.afmtInfo1 = info.info1;
+    r.afmtInfoframeControl0 = kAfmtAudioInfoSource | kAfmtAudioInfoUpdate;
+    return r;
+}
+
+// Write an ELD buffer to the Azalia F0 Codec Endpoint indirect ELD register via
+// caller-supplied segment-2 register writer.
+template <typename WriteFn>
+inline uint32_t writeAzaliaEld(uint32_t endpointIndex, const uint8_t *eld, uint32_t eldLen,
+                               WriteFn &&wr2) {
+    if (!eld || eldLen == 0u || endpointIndex >= 6u) return 0u;
+    const uint32_t clamped = eldLen > kMaxEldBytes ? kMaxEldBytes : eldLen;
+    const uint32_t idxReg = kRegAzaliaEndpointIndex + endpointIndex * kAzaliaEndpointStride;
+    const uint32_t datReg = kRegAzaliaEndpointData + endpointIndex * kAzaliaEndpointStride;
+    // Azalia ELD indirect write: select ELD data register index, write 1 byte per write
+    // with byte-index packed in bits [15:8] and byte value in bits [7:0].
+    for (uint32_t i = 0u; i < clamped; i++) {
+        wr2(idxReg, kAzaliaRegEldData);
+        wr2(datReg, (i << 8) | static_cast<uint32_t>(eld[i]));
+    }
+    return clamped;
 }
 
 } // namespace dcn_audio

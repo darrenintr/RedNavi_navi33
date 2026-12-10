@@ -49,6 +49,18 @@ int main() {
     }
     assert(sg.permanentlyWedged && !sg.canAttempt(100ull * StormGuard::kCooldownNs));
 
+    // 5. Opt-in Mode1 / BACO ASIC fallback reset planning when MES reset fails.
+    assert(!planAsicFallback(false, true, true, false).allowed);
+    assert(!planAsicFallback(true, false, true, false).allowed);
+    assert(!planAsicFallback(true, true, false, false).allowed);
+    const AsicResetPlan m1 = planAsicFallback(true, true, true, false);
+    assert(m1.allowed && m1.method == AsicResetMethod::Mode1 && m1.requiresReinit &&
+           m1.smuEnterMsg == kSmuMsgMode1Reset && m1.smuExitMsg == 0u && m1.settleDelayMs == 500u);
+    const AsicResetPlan baco = planAsicFallback(true, true, true, true);
+    assert(baco.allowed && baco.method == AsicResetMethod::Baco && baco.requiresReinit &&
+           baco.smuEnterMsg == kSmuMsgEnterBaco && baco.smuExitMsg == kSmuMsgExitBaco &&
+           baco.settleDelayMs == 20u);
+
     std::puts("navi33_hang_recovery_test: ok");
     return 0;
 }

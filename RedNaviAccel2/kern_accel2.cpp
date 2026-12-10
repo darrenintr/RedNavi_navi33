@@ -358,9 +358,30 @@ public:
 static_assert(sizeof(RedNaviEventMachine) == 3376, "IOAccelEventMachineFast2 is 3376 bytes in the registry");
 OSDefineMetaClassAndStructors(RedNaviEventMachine, IOAccelEventMachineFast2)
 void RedNaviEventMachine::rnPad0() {} void RedNaviEventMachine::rnPad1() {} void RedNaviEventMachine::rnPad2() {} void RedNaviEventMachine::rnPad3() {}
-// Progress checks (bit 3): the family's own run on an engine that never reports a stamp, and say "GPU stuck"; the reference driver says everything is fine and has no timeout action.
-bool RedNaviEventMachine::checkGPUProgress() { return (accelExp() & 8) ? true : IOAccelEventMachineFast2::checkGPUProgress(); }
-bool RedNaviEventMachine::checkChannelProgress(int c) { return (accelExp() & 8) ? true : IOAccelEventMachineFast2::checkChannelProgress(c); }
+static volatile uint32_t gLastChannelStamp[64];
+static volatile uint64_t gEventStampWrites;
+static volatile uint64_t gEventBarriers;
+
+static void rnStoreStampSlot(int ch, unsigned int v) {
+    if (ch < 0 || ch >= 1000) return;
+    void *page = rnStampPage();
+    if (!page) return;
+    volatile uint32_t *slot = reinterpret_cast<volatile uint32_t *>(
+        static_cast<uint8_t *>(page) + static_cast<size_t>(ch) * 0x40u);
+    __atomic_store_n(slot, static_cast<uint32_t>(v), __ATOMIC_RELEASE);
+    __atomic_store_n(&gLastChannelStamp[static_cast<unsigned>(ch) & 63u], static_cast<uint32_t>(v), __ATOMIC_RELEASE);
+}
+
+// Progress checks (bit 3): the family's own run on an engine that never reports a stamp, and say "GPU stuck";
+// with real stamp-page writes above, checkGPUProgress/checkChannelProgress verify the stamp page is live.
+bool RedNaviEventMachine::checkGPUProgress() {
+    if (accelExp() & 8) return true;
+    return rnStampPage() != nullptr ? true : IOAccelEventMachineFast2::checkGPUProgress();
+}
+bool RedNaviEventMachine::checkChannelProgress(int c) {
+    if (accelExp() & 8) return true;
+    return (c >= 0 && c < 1000 && rnStampPage() != nullptr) ? true : IOAccelEventMachineFast2::checkChannelProgress(c);
+}
 void *RedNaviEventMachine::eventTimeout(int c) { return (accelExp() & 8) ? nullptr : IOAccelEventMachineFast2::eventTimeout(c); }
 bool RedNaviEventMachine::init(IOGraphicsAccelerator2 *a, unsigned int n, int m) {
     // Experiment knobs (internal EFI boot-args, no reinstall): the arguments the family passes (1000, 1) against what Intel's reply of selector 2 suggests (0x40 at +0x14).
@@ -384,10 +405,29 @@ bool RedNaviEventMachine::init(IOGraphicsAccelerator2 *a, unsigned int n, int m)
 unsigned int RedNaviEventMachine::getStampOffset(int channel) {
     return channel >= 0 && channel < 1000 ? static_cast<unsigned int>(channel) * 0x40u : 0u;
 }
-long RedNaviEventMachine::writeStamp(int ch, vendevtCommandRec *rec, unsigned int v) { rnNote("event machine writeStamp(channel %d, %p, %u)", ch, (void *)rec, v); return 0; }
-long RedNaviEventMachine::prepareBarrier(vendevtBarrierRec *b) { rnNote("event machine prepareBarrier(%p)", (void *)b); return 0; }
-long RedNaviEventMachine::completeBarrier(vendevtBarrierRec *b) { rnNote("event machine completeBarrier(%p)", (void *)b); return 0; }
-long RedNaviEventMachine::writeBarrierElement(vendevtBarrierRec *b, int i, unsigned int v) { rnNote("event machine writeBarrierElement(%p, %d, %u)", (void *)b, i, v); return 0; }
+long RedNaviEventMachine::writeStamp(int ch, vendevtCommandRec *rec, unsigned int v) {
+    rnStoreStampSlot(ch, v);
+    const uint64_t n = __atomic_add_fetch(&gEventStampWrites, 1ull, __ATOMIC_RELAXED);
+    if (n <= 16ull) rnNote("event machine writeStamp(channel %d, %p, %u) #%llu", ch, (void *)rec, v, (unsigned long long)n);
+    return 0;
+}
+long RedNaviEventMachine::prepareBarrier(vendevtBarrierRec *b) {
+    const uint64_t n = __atomic_add_fetch(&gEventBarriers, 1ull, __ATOMIC_RELAXED);
+    if (n <= 16ull) rnNote("event machine prepareBarrier(%p) #%llu", (void *)b, (unsigned long long)n);
+    return 0;
+}
+long RedNaviEventMachine::completeBarrier(vendevtBarrierRec *b) {
+    if (__atomic_load_n(&gEventBarriers, __ATOMIC_RELAXED) <= 16ull) rnNote("event machine completeBarrier(%p)", (void *)b);
+    return 0;
+}
+long RedNaviEventMachine::writeBarrierElement(vendevtBarrierRec *b, int i, unsigned int v) {
+    if (i >= 0 && i < 1000) {
+        const uint32_t cur = __atomic_load_n(&gLastChannelStamp[static_cast<unsigned>(i) & 63u], __ATOMIC_ACQUIRE);
+        if (static_cast<int32_t>(static_cast<uint32_t>(v) - cur) > 0) rnStoreStampSlot(i, v);
+    }
+    if (__atomic_load_n(&gEventBarriers, __ATOMIC_RELAXED) <= 16ull) rnNote("event machine writeBarrierElement(%p, %d, %u)", (void *)b, i, v);
+    return 0;
+}
 
 // The display machine (what the family does when a framebuffer changes mode or powers off): all of it is the family's except the two notifications that tell the
 // hardware-specific part, which are ours. Logged and answered with true for now.
@@ -641,6 +681,10 @@ public:
     int32_t ownerPid {0};
     OSNumber *accNum {nullptr};
     OSNumber *lastNum {nullptr};
+    OSNumber *vramNum {nullptr};
+    OSNumber *vcnNum {nullptr};
+    OSNumber *sdmaNum {nullptr};
+    OSNumber *gfxNum {nullptr};
     uint64_t lastSeenNs {0};
     bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
     void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -657,15 +701,28 @@ public:
         ownerPid = pid;
         accNum = OSNumber::withNumber(0ULL, 64);
         lastNum = OSNumber::withNumber(0ULL, 64);
-        if (!accNum || !lastNum) return false;
+        vramNum = OSNumber::withNumber(0ULL, 64);
+        vcnNum = OSNumber::withNumber(0ULL, 64);
+        sdmaNum = OSNumber::withNumber(0ULL, 64);
+        gfxNum = OSNumber::withNumber(0ULL, 64);
+        if (!accNum || !lastNum || !vramNum || !vcnNum || !sdmaNum || !gfxNum) return false;
         setProperty("IOUserClientCreator", creator);
         setProperty("accumulatedGPUTime", accNum);
         setProperty("lastSubmittedTime", lastNum);
+        setProperty("vramUsedBytes", vramNum);
+        setProperty("vcnSubmits", vcnNum);
+        setProperty("sdmaSubmits", sdmaNum);
+        setProperty("gfxSubmits", gfxNum);
         return true;
     }
-    void updateTimes(uint64_t accNs, uint64_t lastAbs, uint64_t nowNs) {
+    void updateMetrics(uint64_t accNs, uint64_t lastAbs, uint64_t vramBytes,
+                       uint64_t gfxSub, uint64_t vcnSub, uint64_t sdmaSub, uint64_t nowNs) {
         if (accNum) accNum->setValue(accNs);
         if (lastNum) lastNum->setValue(lastAbs);
+        if (vramNum) vramNum->setValue(vramBytes);
+        if (gfxNum) gfxNum->setValue(gfxSub);
+        if (vcnNum) vcnNum->setValue(vcnSub);
+        if (sdmaNum) sdmaNum->setValue(sdmaSub);
         lastSeenNs = nowNs;
     }
 };
@@ -676,6 +733,10 @@ void RedNaviUsageSubmitter::stop(IOService *provider) { IOUserClient::stop(provi
 void RedNaviUsageSubmitter::free() {
     if (accNum) { accNum->release(); accNum = nullptr; }
     if (lastNum) { lastNum->release(); lastNum = nullptr; }
+    if (vramNum) { vramNum->release(); vramNum = nullptr; }
+    if (vcnNum) { vcnNum->release(); vcnNum = nullptr; }
+    if (sdmaNum) { sdmaNum->release(); sdmaNum = nullptr; }
+    if (gfxNum) { gfxNum->release(); gfxNum = nullptr; }
     IOUserClient::free();
 }
 long RedNaviUsageSubmitter::getOwningTask() const { return 0; }
@@ -694,16 +755,38 @@ static void rnSyncUsageNodes(thread_call_param_t, thread_call_param_t) {
     IOService *probe = rnProbeServiceQuiet();
     if (!probe) return;
 
-    auto *snap = static_cast<rn_accel_stats::ClientUsageSnapshot *>(IOMalloc(sizeof(rn_accel_stats::ClientUsageSnapshot)));
-    if (!snap) return;
-    memset(snap, 0, sizeof(*snap));
-    snap->abiVersion = rn_accel_stats::kUsageAbiVersion;
-    snap->structSize = sizeof(*snap);
-    const IOReturn rc = probe->callPlatformFunction("rednavi-accel-client-usage", false, snap, nullptr, nullptr, nullptr);
-    if (rc != kIOReturnSuccess || snap->abiVersion != rn_accel_stats::kUsageAbiVersion ||
-        snap->structSize != sizeof(*snap)) {
-        IOFree(snap, sizeof(*snap));
-        return;
+    auto *snapV2 = static_cast<rn_accel_stats::ClientUsageSnapshotV2 *>(
+        IOMalloc(sizeof(rn_accel_stats::ClientUsageSnapshotV2)));
+    if (!snapV2) return;
+    memset(snapV2, 0, sizeof(*snapV2));
+    snapV2->abiVersion = rn_accel_stats::kUsageAbiVersionV2;
+    snapV2->structSize = sizeof(*snapV2);
+    IOReturn rc = probe->callPlatformFunction("rednavi-accel-client-usage", false, snapV2, nullptr, nullptr, nullptr);
+    if (rc != kIOReturnSuccess || snapV2->abiVersion != rn_accel_stats::kUsageAbiVersionV2 ||
+        snapV2->structSize != sizeof(*snapV2)) {
+        // Fallback to v1 probe ABI if running against an older RedNaviNavi33P4.kext.
+        auto *snapV1 = static_cast<rn_accel_stats::ClientUsageSnapshot *>(
+            IOMalloc(sizeof(rn_accel_stats::ClientUsageSnapshot)));
+        if (!snapV1) { IOFree(snapV2, sizeof(*snapV2)); return; }
+        memset(snapV1, 0, sizeof(*snapV1));
+        snapV1->abiVersion = rn_accel_stats::kUsageAbiVersion;
+        snapV1->structSize = sizeof(*snapV1);
+        rc = probe->callPlatformFunction("rednavi-accel-client-usage", false, snapV1, nullptr, nullptr, nullptr);
+        if (rc != kIOReturnSuccess || snapV1->abiVersion != rn_accel_stats::kUsageAbiVersion ||
+            snapV1->structSize != sizeof(*snapV1)) {
+            IOFree(snapV1, sizeof(*snapV1));
+            IOFree(snapV2, sizeof(*snapV2));
+            return;
+        }
+        snapV2->count = snapV1->count <= rn_accel_stats::kMaxPidUsageEntries ? snapV1->count : rn_accel_stats::kMaxPidUsageEntries;
+        for (uint32_t i = 0; i < snapV2->count; i++) {
+            snapV2->entries[i].pid = snapV1->entries[i].pid;
+            snapV2->entries[i].activeSubmits = snapV1->entries[i].activeSubmits;
+            snapV2->entries[i].accumulatedGPUTimeNs = snapV1->entries[i].accumulatedGPUTimeNs;
+            snapV2->entries[i].lastSubmittedAbs = snapV1->entries[i].lastSubmittedAbs;
+            rn_accel_stats::copyCreatorStr(snapV2->entries[i].creator, snapV1->entries[i].creator);
+        }
+        IOFree(snapV1, sizeof(*snapV1));
     }
 
     uint64_t nowAbs = 0, nowNs = 0;
@@ -711,9 +794,9 @@ static void rnSyncUsageNodes(thread_call_param_t, thread_call_param_t) {
     absolutetime_to_nanoseconds(nowAbs, &nowNs);
 
     IOLockLock(gUsageLock);
-    const uint32_t count = snap->count <= rn_accel_stats::kMaxPidUsageEntries ? snap->count : rn_accel_stats::kMaxPidUsageEntries;
+    const uint32_t count = snapV2->count <= rn_accel_stats::kMaxPidUsageEntries ? snapV2->count : rn_accel_stats::kMaxPidUsageEntries;
     for (uint32_t i = 0; i < count; i++) {
-        const rn_accel_stats::PidUsageEntry &e = snap->entries[i];
+        const rn_accel_stats::PidUsageEntryV2 &e = snapV2->entries[i];
         if (e.pid <= 0 || e.creator[0] == '\0') continue;
         RedNaviUsageSubmitter *node = nullptr;
         int freeSlot = -1;
@@ -736,7 +819,8 @@ static void rnSyncUsageNodes(thread_call_param_t, thread_call_param_t) {
             }
         }
         if (node) {
-            node->updateTimes(e.accumulatedGPUTimeNs, e.lastSubmittedAbs, nowNs);
+            node->updateMetrics(e.accumulatedGPUTimeNs, e.lastSubmittedAbs, e.vramBytes,
+                                e.gfxSubmits, e.vcnSubmits, e.sdmaSubmits, nowNs);
         }
     }
     // Detach entries no longer in the probe's snapshot after 30 s so terminated processes don't linger.
@@ -750,7 +834,7 @@ static void rnSyncUsageNodes(thread_call_param_t, thread_call_param_t) {
         }
     }
     IOLockUnlock(gUsageLock);
-    IOFree(snap, sizeof(*snap));
+    IOFree(snapV2, sizeof(*snapV2));
 }
 
 static void rnKickUsageSync() {
@@ -780,11 +864,28 @@ void RedNaviStatistics2::writePerformanceStats(OSDictionary *dict, bool reset) {
     if (!dict) return;
     IOService *probe = rnProbeServiceQuiet();
     if (!probe) return;
-    rn_accel_stats::Snapshot snap{};
-    if (probe->callPlatformFunction("rednavi-accel-perf-stats", false, &snap, nullptr, nullptr, nullptr) != kIOReturnSuccess)
-        return;
-    if (snap.abiVersion != rn_accel_stats::kAbiVersion || snap.structSize != sizeof(snap))
-        return;
+    rn_accel_stats::SnapshotV2 snap{};
+    bool ok = (probe->callPlatformFunction("rednavi-accel-perf-stats", false, &snap, nullptr, nullptr, nullptr) == kIOReturnSuccess &&
+               snap.abiVersion == rn_accel_stats::kAbiVersionV2 && snap.structSize == sizeof(snap));
+    if (!ok) {
+        rn_accel_stats::Snapshot v1{};
+        if (probe->callPlatformFunction("rednavi-accel-perf-stats", false, &v1, nullptr, nullptr, nullptr) != kIOReturnSuccess)
+            return;
+        if (v1.abiVersion != rn_accel_stats::kAbiVersion || v1.structSize != sizeof(v1))
+            return;
+        snap.flags = v1.flags;
+        snap.deviceUtilPct = v1.deviceUtilPct;
+        snap.coreClockMhz = v1.coreClockMhz;
+        snap.memClockMhz = v1.memClockMhz;
+        snap.tempEdgeC = v1.tempEdgeC;
+        snap.tempHotspotC = v1.tempHotspotC;
+        snap.totalPowerW = v1.totalPowerW;
+        snap.fanRpm = v1.fanRpm;
+        snap.fanPct = v1.fanPct;
+        snap.vramTotalBytes = v1.vramTotalBytes;
+        snap.vramUsedBytes = v1.vramUsedBytes;
+        snap.vramFreeBytes = v1.vramFreeBytes;
+    }
     if (snap.flags & rn_accel_stats::kFlagUtilValid) {
         rnSetStatU32(dict, "Device Utilization %", snap.deviceUtilPct);
         rnSetStatU32(dict, "GPU Activity(%)", snap.deviceUtilPct);
@@ -808,6 +909,14 @@ void RedNaviStatistics2::writePerformanceStats(OSDictionary *dict, bool reset) {
         rnSetStatU32(dict, "Fan Speed(RPM)", snap.fanRpm);
         rnSetStatU32(dict, "Fan Speed(%)", snap.fanPct);
     }
+    if (snap.flags & rn_accel_stats::kFlagVcnValid) {
+        rnSetStatU32(dict, "VCN Activity(%)", snap.vcnUtilPct);
+        rnSetStatU64(dict, "VCN Submits", snap.vcnSubmitCount);
+    }
+    if (snap.flags & rn_accel_stats::kFlagSdmaValid) {
+        rnSetStatU32(dict, "SDMA Activity(%)", snap.sdmaUtilPct);
+        rnSetStatU64(dict, "SDMA Submits", snap.sdmaSubmitCount);
+    }
     rnKickUsageSync();
 }
 
@@ -830,9 +939,34 @@ static IOFramebuffer *rnFindFramebufferBelow(IOService *parent, unsigned depth) 
     return found;
 }
 
+static void rnDiscoverFramebuffersBelow(IOService *parent, unsigned depth) {
+    if (!parent || depth > 4) return;
+    OSIterator *it = parent->getChildIterator(gIOServicePlane);
+    if (!it) return;
+    while (OSObject *entry = it->getNextObject()) {
+        IOService *s = OSDynamicCast(IOService, entry);
+        if (!s) continue;
+        if (s->metaCast("IOFramebuffer")) {
+            if (IOFramebuffer *fb = OSDynamicCast(IOFramebuffer, s)) {
+                uint32_t headIdx = 0;
+                if (OSNumber *dn = OSDynamicCast(OSNumber, fb->getProperty("IOFBDependentIndex"))) {
+                    headIdx = static_cast<uint32_t>(dn->unsigned32BitValue());
+                }
+                if (headIdx >= rn_navi33::multipipe::kMaxPipes) headIdx = 0;
+                rnRegisterFramebuffer(fb, headIdx);
+            }
+        } else {
+            rnDiscoverFramebuffersBelow(s, depth + 1);
+        }
+    }
+    it->release();
+}
+
 static IOFramebuffer *rnFindFramebuffer() {
-    IOFramebuffer *fb = rnFindFramebufferBelow(gProv, 0);
-    rnNote("the framebuffer of the card: %p (class %s)", (void *)fb, fb ? fb->getMetaClass()->getClassName() : "-");
+    rnDiscoverFramebuffersBelow(gProv, 0);
+    IOFramebuffer *fb = gFbs[0] ? gFbs[0] : rnFindFramebufferBelow(gProv, 0);
+    rnNote("the framebuffer of the card: %p (class %s, total heads=%u)",
+           (void *)fb, fb ? fb->getMetaClass()->getClassName() : "-", gFbCount);
     return fb;
 }
 

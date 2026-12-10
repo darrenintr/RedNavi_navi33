@@ -14,6 +14,7 @@
 namespace rn_accel_stats {
 
 constexpr uint32_t kAbiVersion = 1u;
+constexpr uint32_t kAbiVersionV2 = 2u;
 
 constexpr uint32_t kFlagUtilValid    = 1u << 0;
 constexpr uint32_t kFlagVramValid    = 1u << 1;
@@ -21,6 +22,8 @@ constexpr uint32_t kFlagClocksValid  = 1u << 2;
 constexpr uint32_t kFlagThermalValid = 1u << 3;
 constexpr uint32_t kFlagPowerValid   = 1u << 4;
 constexpr uint32_t kFlagFanValid     = 1u << 5;
+constexpr uint32_t kFlagVcnValid     = 1u << 6;
+constexpr uint32_t kFlagSdmaValid    = 1u << 7;
 
 // POD snapshot exchanged over IOService::callPlatformFunction("rednavi-accel-perf-stats", ...).
 struct Snapshot {
@@ -39,6 +42,29 @@ struct Snapshot {
     uint64_t vramTotalBytes = 0ull;
     uint64_t vramUsedBytes = 0ull;
     uint64_t vramFreeBytes = 0ull;
+};
+
+// Extended v2 snapshot (backwards-compatible with v1 probe/accel2 mismatch via abiVersion/structSize).
+struct SnapshotV2 {
+    uint32_t abiVersion = kAbiVersionV2;
+    uint32_t structSize = sizeof(SnapshotV2);
+    uint32_t flags = 0u;
+    uint32_t deviceUtilPct = 0u;
+    uint32_t coreClockMhz = 0u;
+    uint32_t memClockMhz = 0u;
+    uint32_t tempEdgeC = 0u;
+    uint32_t tempHotspotC = 0u;
+    uint32_t totalPowerW = 0u;
+    uint32_t fanRpm = 0u;
+    uint32_t fanPct = 0u;
+    uint32_t vcnUtilPct = 0u;       // 0..100 VCN4 video engine utilization
+    uint64_t vramTotalBytes = 0ull;
+    uint64_t vramUsedBytes = 0ull;
+    uint64_t vramFreeBytes = 0ull;
+    uint32_t sdmaUtilPct = 0u;      // 0..100 SDMA6 copy engine utilization
+    uint32_t reserved2 = 0u;
+    uint64_t vcnSubmitCount = 0ull;
+    uint64_t sdmaSubmitCount = 0ull;
 };
 
 // Lightweight cached SMU scalar telemetry copied under a short spin/mutex lock so
@@ -165,10 +191,47 @@ inline void fillSnapshot(Snapshot &out,
     }
 }
 
+// Populate extended v2 snapshot with VCN4 and SDMA6 engine utilization + submit counts.
+inline void fillSnapshotV2(SnapshotV2 &out,
+                           uint32_t utilPct, bool utilValid,
+                           uint64_t totalVramBytes, uint64_t freeVramBytes,
+                           const SensorCache &sensors,
+                           uint32_t vcnUtilPct, bool vcnValid, uint64_t vcnSubmits,
+                           uint32_t sdmaUtilPct, bool sdmaValid, uint64_t sdmaSubmits) {
+    Snapshot v1{};
+    fillSnapshot(v1, utilPct, utilValid, totalVramBytes, freeVramBytes, sensors);
+    out = SnapshotV2{};
+    out.abiVersion = kAbiVersionV2;
+    out.structSize = sizeof(SnapshotV2);
+    out.flags = v1.flags;
+    out.deviceUtilPct = v1.deviceUtilPct;
+    out.coreClockMhz = v1.coreClockMhz;
+    out.memClockMhz = v1.memClockMhz;
+    out.tempEdgeC = v1.tempEdgeC;
+    out.tempHotspotC = v1.tempHotspotC;
+    out.totalPowerW = v1.totalPowerW;
+    out.fanRpm = v1.fanRpm;
+    out.fanPct = v1.fanPct;
+    out.vramTotalBytes = v1.vramTotalBytes;
+    out.vramUsedBytes = v1.vramUsedBytes;
+    out.vramFreeBytes = v1.vramFreeBytes;
+    if (vcnValid) {
+        out.vcnUtilPct = (vcnUtilPct > 100u) ? 100u : vcnUtilPct;
+        out.vcnSubmitCount = vcnSubmits;
+        out.flags |= kFlagVcnValid;
+    }
+    if (sdmaValid) {
+        out.sdmaUtilPct = (sdmaUtilPct > 100u) ? 100u : sdmaUtilPct;
+        out.sdmaSubmitCount = sdmaSubmits;
+        out.flags |= kFlagSdmaValid;
+    }
+}
+
 // Per-process GPU time accounting shared over "rednavi-accel-client-usage" so RedNaviAccel2
 // can publish IOAccelSubmitter2 properties ("accumulatedGPUTime", "lastSubmittedTime") for
 // Activity Monitor's per-process "% GPU" and "GPU Time" columns via SafeEjectGPU.
 constexpr uint32_t kUsageAbiVersion = 1u;
+constexpr uint32_t kUsageAbiVersionV2 = 2u;
 constexpr uint32_t kMaxPidUsageEntries = 64u;
 constexpr uint32_t kUsageCreatorBytes = 64u;
 
@@ -186,6 +249,27 @@ struct ClientUsageSnapshot {
     uint32_t count = 0u;
     uint32_t reserved = 0u;
     PidUsageEntry entries[kMaxPidUsageEntries]{};
+};
+
+// Extended v2 per-PID entry adding per-process VRAM bytes and VCN/SDMA/GFX submit counts.
+struct PidUsageEntryV2 {
+    int32_t pid = 0;
+    uint32_t activeSubmits = 0u;
+    uint64_t accumulatedGPUTimeNs = 0ull;
+    uint64_t lastSubmittedAbs = 0ull;
+    uint64_t vramBytes = 0ull;
+    uint64_t gfxSubmits = 0ull;
+    uint64_t vcnSubmits = 0ull;
+    uint64_t sdmaSubmits = 0ull;
+    char creator[kUsageCreatorBytes]{};
+};
+
+struct ClientUsageSnapshotV2 {
+    uint32_t abiVersion = kUsageAbiVersionV2;
+    uint32_t structSize = sizeof(ClientUsageSnapshotV2);
+    uint32_t count = 0u;
+    uint32_t reserved = 0u;
+    PidUsageEntryV2 entries[kMaxPidUsageEntries]{};
 };
 
 // Parse PID from IOKit's "IOUserClientCreator" format: "pid 201, WindowServer".
@@ -222,11 +306,19 @@ struct PidUsageTable {
     static constexpr uint64_t kStaleDrainNs = 1500000000ull;
 
     PidUsageEntry entries[kMaxPidUsageEntries]{};
+    uint64_t vramBytes[kMaxPidUsageEntries]{};
+    uint64_t gfxSubmits[kMaxPidUsageEntries]{};
+    uint64_t vcnSubmits[kMaxPidUsageEntries]{};
+    uint64_t sdmaSubmits[kMaxPidUsageEntries]{};
     int32_t fifoPids[kFifoCap]{};
     uint32_t fifoHead = 0u;
     uint32_t fifoCount = 0u;
     uint64_t lastAccountNs = 0ull;
     uint64_t lastActivityNs = 0ull;
+    uint64_t totalVcnSubmits = 0ull;
+    uint64_t totalSdmaSubmits = 0ull;
+    uint64_t lastVcnSubmitNs = 0ull;
+    uint64_t lastSdmaSubmitNs = 0ull;
 
     inline int32_t findSlot(int32_t pid) const {
         for (uint32_t i = 0u; i < kMaxPidUsageEntries; ++i) {
@@ -257,8 +349,44 @@ struct PidUsageTable {
         if (evict < 0) return -1;
         entries[evict] = PidUsageEntry{};
         entries[evict].pid = pid;
+        vramBytes[evict] = 0ull;
+        gfxSubmits[evict] = 0ull;
+        vcnSubmits[evict] = 0ull;
+        sdmaSubmits[evict] = 0ull;
         if (creator && creator[0]) copyCreatorStr(entries[evict].creator, creator);
         return evict;
+    }
+
+    // Track per-PID VRAM delta (+bytes on alloc, -bytes on free) clamped at 0.
+    inline void adjustVram(int32_t pid, const char *creator, int64_t deltaBytes) {
+        if (pid <= 0 || deltaBytes == 0) return;
+        const int32_t slot = deltaBytes > 0 ? ensureSlot(pid, creator) : findSlot(pid);
+        if (slot < 0) return;
+        if (deltaBytes > 0) {
+            vramBytes[slot] += static_cast<uint64_t>(deltaBytes);
+        } else {
+            const uint64_t sub = static_cast<uint64_t>(-deltaBytes);
+            vramBytes[slot] = (sub >= vramBytes[slot]) ? 0ull : (vramBytes[slot] - sub);
+        }
+    }
+
+    // Track engine-specific submit count (ring: 0=compute, 1=gfx, 2=vcn, 3=sdma).
+    inline void onEngineSubmit(int32_t pid, const char *creator, uint32_t ring,
+                               uint64_t nowNs, uint64_t nowAbs) {
+        if (ring == 2u) {
+            totalVcnSubmits++;
+            lastVcnSubmitNs = nowNs;
+        } else if (ring == 3u) {
+            totalSdmaSubmits++;
+            lastSdmaSubmitNs = nowNs;
+        }
+        if (pid <= 0) return;
+        const int32_t slot = ensureSlot(pid, creator);
+        if (slot < 0) return;
+        entries[slot].lastSubmittedAbs = nowAbs;
+        if (ring == 2u) vcnSubmits[slot]++;
+        else if (ring == 3u) sdmaSubmits[slot]++;
+        else gfxSubmits[slot]++;
     }
 
     inline void creditHead(uint64_t nowNs) {
@@ -334,6 +462,30 @@ struct PidUsageTable {
             if (e.pid <= 0 || e.creator[0] == '\0') continue;
             if (e.accumulatedGPUTimeNs == 0ull && e.lastSubmittedAbs == 0ull) continue;
             out.entries[n++] = e;
+        }
+        out.count = n;
+    }
+
+    inline void exportSnapshotV2(ClientUsageSnapshotV2 &out) const {
+        out = ClientUsageSnapshotV2{};
+        out.abiVersion = kUsageAbiVersionV2;
+        out.structSize = sizeof(ClientUsageSnapshotV2);
+        uint32_t n = 0u;
+        for (uint32_t i = 0u; i < kMaxPidUsageEntries && n < kMaxPidUsageEntries; ++i) {
+            const PidUsageEntry &e = entries[i];
+            if (e.pid <= 0 || e.creator[0] == '\0') continue;
+            if (e.accumulatedGPUTimeNs == 0ull && e.lastSubmittedAbs == 0ull && vramBytes[i] == 0ull)
+                continue;
+            PidUsageEntryV2 &dst = out.entries[n++];
+            dst.pid = e.pid;
+            dst.activeSubmits = e.activeSubmits;
+            dst.accumulatedGPUTimeNs = e.accumulatedGPUTimeNs;
+            dst.lastSubmittedAbs = e.lastSubmittedAbs;
+            dst.vramBytes = vramBytes[i];
+            dst.gfxSubmits = gfxSubmits[i];
+            dst.vcnSubmits = vcnSubmits[i];
+            dst.sdmaSubmits = sdmaSubmits[i];
+            copyCreatorStr(dst.creator, e.creator);
         }
         out.count = n;
     }

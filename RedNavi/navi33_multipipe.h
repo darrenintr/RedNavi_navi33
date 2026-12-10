@@ -84,6 +84,55 @@ inline AgdcCapsFields buildAgdcCaps(const uint64_t *fbPtrs, uint32_t fbCount) {
     return c;
 }
 
+// Per-head configuration published on secondary display head nubs when
+// multi-pipe mode (rednavi_navi33_multipipe=1) is enabled.
+struct HeadConfig {
+    bool valid {false};
+    uint8_t pipeIndex {0};
+    uint8_t dig {0};
+    uint8_t fe {0};
+    uint8_t hpdSel {0};
+    uint8_t digMode {0};
+    uint32_t width {0};
+    uint32_t height {0};
+    uint32_t pitchBytes {0};
+    uint32_t refreshHz {60};
+    uint64_t scanoutPhys {0};
+    uint64_t scanoutSlotBytes {0};
+};
+
+// Resolve a requested pipe index (0..3) to an active pipe descriptor in `topo`,
+// or nullptr if out of range / inactive.
+inline const PipeDescriptor *resolvePipe(const Topology &topo, uint32_t pipeIndex) {
+    if (pipeIndex >= kMaxPipes) return nullptr;
+    if (!topo.pipes[pipeIndex].active) return nullptr;
+    return &topo.pipes[pipeIndex];
+}
+
+// Build a HeadConfig for secondary display pipe `pipeIndex` (1..3) given BAR0 base.
+inline HeadConfig buildSecondaryHeadConfig(const Topology &topo, uint32_t pipeIndex,
+                                           uint64_t bar0Phys, uint32_t fallbackWidth,
+                                           uint32_t fallbackHeight, uint32_t fallbackPitchBytes,
+                                           uint32_t fallbackRefreshHz) {
+    HeadConfig hc {};
+    if (pipeIndex == 0u || pipeIndex >= kMaxPipes || !bar0Phys) return hc;
+    const PipeDescriptor *pd = resolvePipe(topo, pipeIndex);
+    if (!pd || pd->scanoutSlotBytes < kSlotAlignBytes) return hc;
+    hc.valid = true;
+    hc.pipeIndex = pd->pipeIndex;
+    hc.dig = pd->dig;
+    hc.fe = pd->fe;
+    hc.hpdSel = pd->hpdSel;
+    hc.digMode = pd->digMode;
+    hc.width = pd->width ? pd->width : fallbackWidth;
+    hc.height = pd->height ? pd->height : fallbackHeight;
+    hc.pitchBytes = pd->pitchBytes ? pd->pitchBytes : fallbackPitchBytes;
+    hc.refreshHz = (pd->width && pd->refreshHz) ? pd->refreshHz : (fallbackRefreshHz ? fallbackRefreshHz : 60u);
+    hc.scanoutPhys = bar0Phys + pd->scanoutVramOffset;
+    hc.scanoutSlotBytes = pd->scanoutSlotBytes;
+    return hc;
+}
+
 } // namespace multipipe
 } // namespace rn_navi33
 

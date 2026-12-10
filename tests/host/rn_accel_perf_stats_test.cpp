@@ -149,6 +149,32 @@ int main() {
     pt.exportSnapshot(u);
     assert(u.count == kMaxPidUsageEntries);
 
+    // 11. Extended v2 snapshot (VCN4 + SDMA6 utilization/submit counts) & per-PID VRAM/engine metrics.
+    SnapshotV2 snap2{};
+    fillSnapshotV2(snap2, 65u, true, 8ull << 30, 5ull << 30, sc, 130u, true, 42ull, 25u, true, 99ull);
+    assert(snap2.abiVersion == kAbiVersionV2 && snap2.structSize == sizeof(SnapshotV2));
+    assert((snap2.flags & (kFlagVcnValid | kFlagSdmaValid)) == (kFlagVcnValid | kFlagSdmaValid));
+    assert(snap2.vcnUtilPct == 100u && snap2.vcnSubmitCount == 42ull);
+    assert(snap2.sdmaUtilPct == 25u && snap2.sdmaSubmitCount == 99ull);
+
+    PidUsageTable pt2{};
+    pt2.adjustVram(303, "pid 303, VideoApp", 16ll << 20);
+    pt2.adjustVram(303, "pid 303, VideoApp", -(4ll << 20));
+    pt2.onEngineSubmit(303, "pid 303, VideoApp", 2u, 1000ull, 1000ull); // VCN
+    pt2.onEngineSubmit(303, "pid 303, VideoApp", 3u, 2000ull, 2000ull); // SDMA
+    pt2.onEngineSubmit(303, "pid 303, VideoApp", 1u, 3000ull, 3000ull); // GFX
+    assert(pt2.totalVcnSubmits == 1ull && pt2.totalSdmaSubmits == 1ull);
+    ClientUsageSnapshotV2 u2{};
+    pt2.exportSnapshotV2(u2);
+    assert(u2.abiVersion == kUsageAbiVersionV2 && u2.structSize == sizeof(ClientUsageSnapshotV2));
+    assert(u2.count == 1u);
+    assert(u2.entries[0].pid == 303 && u2.entries[0].vramBytes == (12ull << 20));
+    assert(u2.entries[0].vcnSubmits == 1ull && u2.entries[0].sdmaSubmits == 1ull && u2.entries[0].gfxSubmits == 1ull);
+    // VRAM subtraction clamps cleanly at 0 without underflow.
+    pt2.adjustVram(303, "pid 303, VideoApp", -(64ll << 20));
+    pt2.exportSnapshotV2(u2);
+    assert(u2.entries[0].vramBytes == 0ull);
+
     std::puts("rn_accel_perf_stats_test: PASS");
     return 0;
 }

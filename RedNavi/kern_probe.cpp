@@ -865,6 +865,8 @@ class RedNaviProbe : public IOService {
     rn_navi33::dp_train::SinkCaps navi33DpCaps {};
     bool navi33DpCapsValid {false};
     rn_navi33::multipipe::Topology navi33Topology {};
+    bool navi33MultipipeEnabled {false};           // opt-in: rednavi_navi33_multipipe=1
+    IOService *navi33HeadNubs[rn_navi33::multipipe::kMaxPipes] {};
     rn_navi33::dcn_gamma::HwLut navi33GammaLut {};
     bool navi33GammaHave {false};
     bool navi33GammaEnabled {false};
@@ -912,13 +914,18 @@ class RedNaviProbe : public IOService {
     bool navi33DpReadLink(uint8_t aux, uint8_t &rate, uint8_t &lanes);
     bool navi33DpLinkHealthy();
     bool navi33DpTrainLink(uint8_t targetRate, uint8_t targetLanes);
-    IOReturn navi33SetGamma(const GammaTableRequest *req);
-    void navi33ReapplyGammaLocked();
-    IOReturn navi33SetDpms(bool awake);
-    IOReturn navi33SetDepth(uint32_t depthIndex);
-    IOReturn navi33SetVrr(bool enable);
-    IOReturn navi33ConfigureAudio(uint32_t sampleRateHz, bool enable);
+    IOReturn navi33SetGamma(const GammaTableRequest *req, uint32_t pipeIndex = 0u);
+    void navi33ReapplyGammaLocked(uint32_t pipeIndex = 0u);
+    IOReturn navi33SetDpms(bool awake, uint32_t pipeIndex = 0u);
+    IOReturn navi33SetDepth(uint32_t depthIndex, uint32_t pipeIndex = 0u);
+    void navi33ReapplyDepthLocked(uint32_t pipeIndex = 0u);
+    IOReturn navi33SetVrr(bool enable, uint32_t pipeIndex = 0u);
+    void navi33ProgramVrrLocked(bool enable, uint32_t pipeIndex = 0u);
+    IOReturn navi33ConfigureAudio(uint32_t sampleRateHz, bool enable, uint32_t pipeIndex = 0u);
+    void navi33ProgramAudioLocked(uint32_t sampleRateHz, bool enable, uint32_t pipeIndex = 0u);
     void navi33PublishMultipipe();
+    void navi33SpawnSecondaryHeads();
+    void navi33DestroySecondaryHeads();
     void navi33ParseEdidExtendedCaps();
     rn_navi33::modeset::Reason navi33PrepareDp(uint32_t b1, uint32_t b2);
     rn_navi33::modeset::Reason navi33ReadTmdsEdid(uint32_t b2);
@@ -1242,6 +1249,9 @@ class RedNaviProbe : public IOService {
     int resetGfxQueue(uint32_t info[4]);           // the same for the graphics queue
     int resetNavi33Ring(uint32_t ring, uint32_t info[4]); // opt-in Navi 33 Compute/GFX/VCN hang recovery (queueLock held)
     bool navi33HangResetEnabled {false};           // opt-in: rednavi_navi33_hang_reset=1
+    bool navi33AsicResetEnabled {false};           // opt-in: rednavi_navi33_asic_reset=1 (Mode1) / =2 (BACO)
+    bool navi33AsicResetPreferBaco {false};
+    uint32_t navi33AsicResets {0};
     rn_navi33::hang_recovery::StormGuard navi33HangStorm {};
     uint64_t navi33ResetGeneration {0};
     uint32_t vcnQueueResets {0};
@@ -1558,10 +1568,12 @@ private:
     __attribute__((noinline)) void tickNavi33SmuGovernor();
     __attribute__((noinline)) void publishNavi33SmuGov();
     void recordNavi33GovSubmit(uint32_t totalDwords, int32_t clientPid = 0, const char *clientCreator = nullptr);
+    void recordNavi33EngineSubmit(uint32_t ring, int32_t clientPid, const char *clientCreator);
+    void recordNavi33PidVramDelta(int32_t clientPid, const char *clientCreator, int64_t deltaBytes);
     void recordNavi33GovEop(uint32_t eopDelta);
     void updateNavi33PerfSensors(const rn_navi33::smu_telemetry::MetricsSnapshot &m, uint64_t nowNs);
-    IOReturn fillAccelPerfStats(rn_accel_stats::Snapshot *out);
-    IOReturn fillAccelClientUsage(rn_accel_stats::ClientUsageSnapshot *out);
+    IOReturn fillAccelPerfStats(void *out);
+    IOReturn fillAccelClientUsage(void *out);
     rn_accel_stats::UtilWindow navi33UtilWindow {};
     rn_accel_stats::SensorCache navi33PerfSensors {};
     rn_accel_stats::PidUsageTable navi33PidUsage {};
@@ -3895,14 +3907,38 @@ void RedNaviProbe::updateNavi33PerfSensors(const rn_navi33::smu_telemetry::Metri
     IOLockUnlock(govStatLock);
 }
 
-IOReturn RedNaviProbe::fillAccelPerfStats(rn_accel_stats::Snapshot *out) {
-    if (!out || out->abiVersion != rn_accel_stats::kAbiVersion ||
-        out->structSize != sizeof(rn_accel_stats::Snapshot)) {
-        return kIOReturnBadArgument;
-    }
+void RedNaviProbe::recordNavi33EngineSubmit(uint32_t ring, int32_t clientPid, const char *clientCreator) {
+    if (!govStatLock) return;
+    const uint64_t nowNs = rn_now_ns();
+    uint64_t nowAbs = 0ull;
+    clock_get_uptime(&nowAbs);
+    IOLockLock(govStatLock);
+    navi33PidUsage.onEngineSubmit(clientPid, clientCreator, ring, nowNs, nowAbs);
+    IOLockUnlock(govStatLock);
+}
+
+void RedNaviProbe::recordNavi33PidVramDelta(int32_t clientPid, const char *clientCreator, int64_t deltaBytes) {
+    if (!govStatLock || clientPid <= 0 || deltaBytes == 0) return;
+    IOLockLock(govStatLock);
+    navi33PidUsage.adjustVram(clientPid, clientCreator, deltaBytes);
+    IOLockUnlock(govStatLock);
+}
+
+IOReturn RedNaviProbe::fillAccelPerfStats(void *rawOut) {
+    if (!rawOut) return kIOReturnBadArgument;
+    const auto *hdr = static_cast<const rn_accel_stats::Snapshot *>(rawOut);
+    const bool isV1 = (hdr->abiVersion == rn_accel_stats::kAbiVersion &&
+                       hdr->structSize == sizeof(rn_accel_stats::Snapshot));
+    const bool isV2 = (hdr->abiVersion == rn_accel_stats::kAbiVersionV2 &&
+                       hdr->structSize == sizeof(rn_accel_stats::SnapshotV2));
+    if (!isV1 && !isV2) return kIOReturnBadArgument;
     const uint64_t nowNs = rn_now_ns();
     uint32_t utilPct = 0u;
     bool utilValid = false;
+    uint32_t vcnUtilPct = 0u;
+    uint32_t sdmaUtilPct = 0u;
+    uint64_t vcnSubmits = 0ull;
+    uint64_t sdmaSubmits = 0ull;
     rn_accel_stats::SensorCache sensors{};
     if (govStatLock) {
         IOLockLock(govStatLock);
@@ -3913,6 +3949,16 @@ IOReturn RedNaviProbe::fillAccelPerfStats(rn_accel_stats::Snapshot *out) {
             // Governor timer may be off (gov=0): report instantaneous submit/EOP busy state cleanly.
             utilPct = (govInFlight > 0u) ? 100u : 0u;
             utilValid = true;
+        }
+        vcnSubmits = navi33PidUsage.totalVcnSubmits;
+        sdmaSubmits = navi33PidUsage.totalSdmaSubmits;
+        if (navi33PidUsage.lastVcnSubmitNs > 0ull && nowNs >= navi33PidUsage.lastVcnSubmitNs &&
+            (nowNs - navi33PidUsage.lastVcnSubmitNs) < 1000000000ull) {
+            vcnUtilPct = 100u;
+        }
+        if (navi33PidUsage.lastSdmaSubmitNs > 0ull && nowNs >= navi33PidUsage.lastSdmaSubmitNs &&
+            (nowNs - navi33PidUsage.lastSdmaSubmitNs) < 1000000000ull) {
+            sdmaUtilPct = 100u;
         }
         sensors = navi33PerfSensors;
         IOLockUnlock(govStatLock);
@@ -3925,23 +3971,36 @@ IOReturn RedNaviProbe::fillAccelPerfStats(rn_accel_stats::Snapshot *out) {
         freeVramBytes = (devPool.freePages + visPool.freePages) * 4096ull;
         IOLockUnlock(boLock);
     }
-    rn_accel_stats::fillSnapshot(*out, utilPct, utilValid, totalVramBytes, freeVramBytes, sensors);
+    if (isV2) {
+        rn_accel_stats::fillSnapshotV2(*static_cast<rn_accel_stats::SnapshotV2 *>(rawOut),
+                                       utilPct, utilValid, totalVramBytes, freeVramBytes, sensors,
+                                       vcnUtilPct, vcnQueueOk, vcnSubmits,
+                                       sdmaUtilPct, sdmaQueueOk, sdmaSubmits);
+    } else {
+        rn_accel_stats::fillSnapshot(*static_cast<rn_accel_stats::Snapshot *>(rawOut),
+                                     utilPct, utilValid, totalVramBytes, freeVramBytes, sensors);
+    }
     return kIOReturnSuccess;
 }
 
-IOReturn RedNaviProbe::fillAccelClientUsage(rn_accel_stats::ClientUsageSnapshot *out) {
-    if (!out || out->abiVersion != rn_accel_stats::kUsageAbiVersion ||
-        out->structSize != sizeof(rn_accel_stats::ClientUsageSnapshot)) {
-        return kIOReturnBadArgument;
-    }
+IOReturn RedNaviProbe::fillAccelClientUsage(void *rawOut) {
+    if (!rawOut) return kIOReturnBadArgument;
+    const auto *hdr = static_cast<const rn_accel_stats::ClientUsageSnapshot *>(rawOut);
+    const bool isV1 = (hdr->abiVersion == rn_accel_stats::kUsageAbiVersion &&
+                       hdr->structSize == sizeof(rn_accel_stats::ClientUsageSnapshot));
+    const bool isV2 = (hdr->abiVersion == rn_accel_stats::kUsageAbiVersionV2 &&
+                       hdr->structSize == sizeof(rn_accel_stats::ClientUsageSnapshotV2));
+    if (!isV1 && !isV2) return kIOReturnBadArgument;
     if (!govStatLock) {
-        out->count = 0u;
+        if (isV2) static_cast<rn_accel_stats::ClientUsageSnapshotV2 *>(rawOut)->count = 0u;
+        else static_cast<rn_accel_stats::ClientUsageSnapshot *>(rawOut)->count = 0u;
         return kIOReturnSuccess;
     }
     const uint64_t nowNs = rn_now_ns();
     IOLockLock(govStatLock);
     navi33PidUsage.onTick(nowNs);
-    navi33PidUsage.exportSnapshot(*out);
+    if (isV2) navi33PidUsage.exportSnapshotV2(*static_cast<rn_accel_stats::ClientUsageSnapshotV2 *>(rawOut));
+    else navi33PidUsage.exportSnapshot(*static_cast<rn_accel_stats::ClientUsageSnapshot *>(rawOut));
     IOLockUnlock(govStatLock);
     return kIOReturnSuccess;
 }
@@ -4813,12 +4872,19 @@ IOReturn RedNaviProbe::callPlatformFunction(const OSSymbol *name, bool waitForFu
     if (name && name->isEqualTo("rednavi-cursor-state")) return cursorState(static_cast<int32_t>(reinterpret_cast<intptr_t>(p1)), static_cast<int32_t>(reinterpret_cast<intptr_t>(p2)), p3 != nullptr);
     if (name && name->isEqualTo("rednavi-fb-ready")) { publishNavi33Framebuffer(); return kIOReturnSuccess; }
     if (name && name->isEqualTo("rednavi-set-mode")) return setModeLive(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)));
-    if (name && name->isEqualTo("rednavi-set-gamma")) return navi33SetGamma(static_cast<const GammaTableRequest *>(p1));
-    if (name && name->isEqualTo("rednavi-dcn-dpms")) return navi33SetDpms(p1 != nullptr);
-    if (name && name->isEqualTo("rednavi-set-depth")) return navi33SetDepth(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)));
-    if (name && name->isEqualTo("rednavi-set-vrr")) return navi33SetVrr(p1 != nullptr);
+    if (name && name->isEqualTo("rednavi-set-gamma"))
+        return navi33SetGamma(static_cast<const GammaTableRequest *>(p1),
+                              static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)));
+    if (name && name->isEqualTo("rednavi-dcn-dpms"))
+        return navi33SetDpms(p1 != nullptr, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)));
+    if (name && name->isEqualTo("rednavi-set-depth"))
+        return navi33SetDepth(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)),
+                              static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)));
+    if (name && name->isEqualTo("rednavi-set-vrr"))
+        return navi33SetVrr(p1 != nullptr, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)));
     if (name && name->isEqualTo("rednavi-audio-config"))
-        return navi33ConfigureAudio(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)), p2 != nullptr);
+        return navi33ConfigureAudio(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)), p2 != nullptr,
+                                    static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p3)));
     if (name && name->isEqualTo("rednavi-dcn-present-surface"))
         return presentDirectScanout(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)),
                                     static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)), static_cast<bool *>(p3));
@@ -4854,9 +4920,9 @@ IOReturn RedNaviProbe::callPlatformFunction(const OSSymbol *name, bool waitForFu
         return kIOReturnSuccess;
     }
     if (name && name->isEqualTo("rednavi-accel-perf-stats") && p1)
-        return fillAccelPerfStats(static_cast<rn_accel_stats::Snapshot *>(p1));
+        return fillAccelPerfStats(p1);
     if (name && name->isEqualTo("rednavi-accel-client-usage") && p1)
-        return fillAccelClientUsage(static_cast<rn_accel_stats::ClientUsageSnapshot *>(p1));
+        return fillAccelClientUsage(p1);
     return IOService::callPlatformFunction(name, waitForFunction, p1, p2, p3, p4);
 }
 
@@ -6194,12 +6260,18 @@ class IOAccelRedNaviClient : public IOUserClient {
             IOLog("RedNavi: client close with unconfirmed DMA/TLB flush (idle=%d unmap=%d vm=%d); quarantining client BOs\n",
                   gpuIdle ? 1 : 0, allUnmapsAcked ? 1 : 0, vmGiveAcked ? 1 : 0);
         }
+        uint64_t freedVram = 0ull;
         for (uint32_t i = 0; i < kMaxHandles; i++) {
             if (boIdx[i] >= 0) {
-                if (teardown.quarantineBos) gpuOwner->quarantineBo(boIdx[i]);
-                else gpuOwner->destroyBo(boIdx[i]);
+                const int b = boIdx[i];
+                if (gpuOwner->bos && gpuOwner->bos[b].dom != 0) freedVram += gpuOwner->bos[b].size;
+                if (teardown.quarantineBos) gpuOwner->quarantineBo(b);
+                else gpuOwner->destroyBo(b);
                 boIdx[i] = -1;
             }
+        }
+        if (freedVram > 0ull && clientPid > 0) {
+            gpuOwner->recordNavi33PidVramDelta(clientPid, clientCreator, -static_cast<int64_t>(freedVram));
         }
         boUsed = 0;
         if (sharedGrants) sharedGrants->clear();
@@ -7106,6 +7178,11 @@ public:
                 }
                 boIdx[h] = idx;
                 boUsed++;
+                if (gpuOwner->bos[idx].dom != 0) {
+                    if (clientPid <= 0) captureClientCreator();
+                    gpuOwner->recordNavi33PidVramDelta(clientPid, clientCreator,
+                                                       static_cast<int64_t>(gpuOwner->bos[idx].size));
+                }
                 rn_uc_bo_info *o = static_cast<rn_uc_bo_info *>(args->structureOutput);
                 memset(o, 0, sizeof(*o));
                 o->handle = h + 1;
@@ -7280,6 +7357,10 @@ public:
                 }
                 boIdx[handle - 1] = -1;
                 boUsed--;
+                if (gpuOwner->bos && gpuOwner->bos[idx].dom != 0 && clientPid > 0) {
+                    gpuOwner->recordNavi33PidVramDelta(clientPid, clientCreator,
+                                                       -static_cast<int64_t>(gpuOwner->bos[idx].size));
+                }
                 if (unmapsAcked) {
                     UnlockedOpGuard unlock(this);
                     gpuOwner->destroyBo(idx);
@@ -7588,11 +7669,15 @@ public:
                     __atomic_store_n(&gpuOwner->lastDisplayGfxSubmitNs, rn_now_ns(), __ATOMIC_RELEASE);
                     __atomic_add_fetch(&gpuOwner->gfxPrioDisplaySubmits, 1u, __ATOMIC_RELAXED);
                 }
-                if (r == 0 && !vcn && gpuOwner->navi33Card) {
-                    uint32_t totalDwords = 0u;
-                    for (uint32_t i = 0u; i < ibCount; i++) totalDwords += chain[i].dwords;
+                if (r == 0 && gpuOwner->navi33Card) {
                     if (clientPid <= 0) captureClientCreator();
-                    gpuOwner->recordNavi33GovSubmit(totalDwords, clientPid, clientCreator);
+                    const uint32_t ringId = sdma ? 3u : (vcn ? 2u : (gfx ? 1u : 0u));
+                    gpuOwner->recordNavi33EngineSubmit(ringId, clientPid, clientCreator);
+                    if (!vcn) {
+                        uint32_t totalDwords = 0u;
+                        for (uint32_t i = 0u; i < ibCount; i++) totalDwords += chain[i].dwords;
+                        gpuOwner->recordNavi33GovSubmit(totalDwords, clientPid, clientCreator);
+                    }
                 }
                 if (r == 0) {
                     bool touchedSharedOut = false;
@@ -8600,8 +8685,37 @@ int RedNaviProbe::resetNavi33Ring(uint32_t ring, uint32_t info[4]) {
     navi33HangStorm.recordOutcome(rr == 0, rn_now_ns());
     if (rr != 0) {
         if (ring == 0u && navi33HangStorm.permanentlyWedged) navi33MesResetFailed = true;
-        publishNavi33QueueStall(0);
-        return rr;
+        // Opt-in full ASIC fallback reset (rednavi_navi33_asic_reset=1 Mode1 / =2 BACO)
+        // when MES queue reset fails on Compute/GFX.
+        const AsicResetPlan asicPlan = planAsicFallback(
+            navi33AsicResetEnabled, plan.useMesReset,
+            navi33SmuTelemetryReady || navi33NativeReady, navi33AsicResetPreferBaco);
+        if (asicPlan.allowed) {
+            IOLog("RedNavi: MES reset failed (rc=%d), invoking opt-in %s ASIC reset\n",
+                  rr, asicPlan.method == AsicResetMethod::Baco ? "BACO" : "Mode1");
+            uint32_t smuOut = 0, smuResp = 0;
+            int ar = rn_smu13_send(&gpu, asicPlan.smuEnterMsg, 0u, &smuOut, &smuResp, 1000000u);
+            if (ar == 0 && asicPlan.settleDelayMs > 0u) IOSleep(asicPlan.settleDelayMs);
+            if (ar == 0 && asicPlan.smuExitMsg != 0u) {
+                ar = rn_smu13_send(&gpu, asicPlan.smuExitMsg, 0u, &smuOut, &smuResp, 1000000u);
+                if (ar == 0) IOSleep(20u);
+            }
+            if (pci) { pci->setMemoryEnable(true); pci->setBusMasterEnable(true); }
+            if (ar == 0) {
+                (void)rn_navi33_gart_flush(&gpu);
+                navi33AsicResets++;
+                navi33MesResetFailed = false;
+                navi33HangStorm.recordOutcome(true, rn_now_ns());
+                setProperty("navi33-asic-resets", navi33AsicResets, 32);
+                rr = 0;
+            } else {
+                IOLog("RedNavi: opt-in ASIC fallback reset failed (rc=%d, smuResp=0x%x)\n", ar, smuResp);
+            }
+        }
+        if (rr != 0) {
+            publishNavi33QueueStall(0);
+            return rr;
+        }
     }
 
     navi33ResetGeneration++;
@@ -8735,6 +8849,12 @@ IOReturn RedNaviProbe::setPowerState(unsigned long powerStateOrdinal, IOService 
                 vcnQueueOk = false;
             }
         }
+        if (plan.writeScratchSentinel && navi33NativeReady && rn_gc) {
+            uint32_t gc1 = 0;
+            if (ipBase(kRNHwIdGc, &gc1, 1)) {
+                wr((gc1 + regSCRATCH_REG0) * 4u, kPmScratchSentinel);
+            }
+        }
         if (plan.allowGfxOff && navi33NativeReady) {
             applyGfxOffAction(rn_navi33::power::GfxOffAction::SendAllow);
         }
@@ -8744,11 +8864,28 @@ IOReturn RedNaviProbe::setPowerState(unsigned long powerStateOrdinal, IOService 
         return kIOPMAckImplied;
     }
     if (powerStateOrdinal == kPowerStateOn) {
-        const TransitionPlan plan = navi33PmState.beginResume();
-        if (!plan.acceptTransition) return kIOPMAckImplied;
         if (pci) { pci->setMemoryEnable(true); pci->setBusMasterEnable(true); }
+        bool hwLostPower = false;
+        if (navi33PmState.phase == Phase::Suspended && navi33NativeReady) {
+            // Wake GC from GFXOFF before sampling scratch sentinel so DarkWake reads live state.
+            applyGfxOffAction(rn_navi33::power::GfxOffAction::SendDisallow);
+            uint32_t gc1 = 0;
+            if (rn_gc && ipBase(kRNHwIdGc, &gc1, 1)) {
+                const uint32_t scratchVal = rd((gc1 + regSCRATCH_REG0) * 4u);
+                hwLostPower = detectPowerLoss(scratchVal);
+            }
+        }
+        const TransitionPlan plan = navi33PmState.beginResume(hwLostPower);
+        if (!plan.acceptTransition) return kIOPMAckImplied;
         if (plan.disallowGfxOff && navi33NativeReady) {
             applyGfxOffAction(rn_navi33::power::GfxOffAction::SendDisallow);
+        }
+        if (plan.rebindGartAndVm && navi33NativeReady && boLock) {
+            RNLockGuard bg(boLock);
+            (void)rn_navi33_gart_flush(&gpu);
+            for (uint32_t vmid = rn_navi33::vm::kFirstVmid; vmid <= rn_navi33::vm::kLastVmid; vmid++) {
+                rn_gfx_invalidate_vmid_ctx(vmid);
+            }
         }
         if (navi33PmStoppedSdma && navi33NativeReady && sdmaWorkspaceIdx >= 0 && navi33SdmaQueue.workspace_cpu) {
             const int sdmaRc = rn_navi33_sdma_queue_map(&gpu, &navi33SdmaQueue, &navi33SdmaRes);
@@ -8760,6 +8897,17 @@ IOReturn RedNaviProbe::setPowerState(unsigned long powerStateOrdinal, IOService 
             vcnQueueOk = (vcnRc == 0 && vcnRing.active != 0);
             navi33PmStoppedVcn = false;
         }
+        if (plan.restoreDisplayState && modeLock) {
+            if (navi33Dpms.isAsleep()) (void)navi33SetDpms(true, 0u);
+            RNLockGuard mg(modeLock);
+            if (cursorHave) cursorProgram(true);
+            if (navi33GammaHave && navi33GammaEnabled) navi33ReapplyGammaLocked(0u);
+            if (navi33DepthIndex != 0u) navi33ReapplyDepthLocked(0u);
+            if (plan.restoreDisplayAudioVrr) {
+                if (navi33VrrEnabled && navi33VrrCaps.supported) navi33ProgramVrrLocked(true, 0u);
+                if (navi33AudioEnabled) navi33ProgramAudioLocked(navi33AudioSampleRate, true, 0u);
+            }
+        }
         if (navi33IrqLock) {
             syncDcnVblIrqHardware(true);
         }
@@ -8767,7 +8915,15 @@ IOReturn RedNaviProbe::setPowerState(unsigned long powerStateOrdinal, IOService 
             navi33HpdTimer->setTimeoutMS(navi33HpdPollMs);
         }
         navi33PmState.completeResume();
-        IOLog("RedNavi: S3 resume complete (count=%u, sdma=%u, vcn=%u)\n",
+        const char *const pn[] = {"suspends", "resumes", "shallow_resumes", "cold_resumes",
+                                  "last_resume_kind", "unclean_drains"};
+        const uint32_t pv[] = {navi33PmState.suspendCount, navi33PmState.resumeCount,
+                               navi33PmState.shallowResumeCount, navi33PmState.coldResumeCount,
+                               static_cast<uint32_t>(navi33PmState.lastResumeKind),
+                               navi33PmState.uncleanDrains};
+        rnPublish(this, "navi33-pm", pn, pv, sizeof(pv) / sizeof(pv[0]));
+        IOLog("RedNavi: S3 resume complete (kind=%s, count=%u, sdma=%u, vcn=%u)\n",
+              plan.resumeKind == ResumeKind::ColdPowerLoss ? "cold" : "darkwake",
               navi33PmState.resumeCount, static_cast<unsigned>(sdmaQueueOk), static_cast<unsigned>(vcnQueueOk));
         return kIOPMAckImplied;
     }
@@ -11377,6 +11533,7 @@ void RedNaviProbe::publishNavi33Framebuffer() {
     // Re-trigger matching outside fbPublishLock so AMDRedNaviFB always attaches regardless of race order.
     if (newlyPublished) {
         registerService();
+        if (navi33MultipipeEnabled) navi33SpawnSecondaryHeads();
     }
 }
 
@@ -12145,6 +12302,98 @@ void RedNaviProbe::navi33PublishMultipipe() {
     }
     setProperty("navi33-multipipe", d);
     d->release();
+}
+
+// Secondary display head nub spawned ONLY when rednavi_navi33_multipipe=1 and >1
+// live DCN pipes are discovered. Allows a separate AMDRedNaviFB instance per head
+// while forwarding platform functions to the parent RedNaviProbe with its pipe index.
+class RedNaviDisplayHead : public IOService {
+    OSDeclareDefaultStructors(RedNaviDisplayHead)
+public:
+    RedNaviProbe *owner {nullptr};
+    uint32_t headPipe {0};
+
+    IOReturn callPlatformFunction(const OSSymbol *name, bool waitForFunction,
+                                  void *p1, void *p2, void *p3, void *p4) APPLE_KEXT_OVERRIDE {
+        if (!owner || !name) return IOService::callPlatformFunction(name, waitForFunction, p1, p2, p3, p4);
+        IOService *svc = static_cast<IOService *>(owner);
+        void *pipePtr = reinterpret_cast<void *>(static_cast<uintptr_t>(headPipe));
+        if (name->isEqualTo("rednavi-set-gamma") ||
+            name->isEqualTo("rednavi-dcn-dpms") ||
+            name->isEqualTo("rednavi-set-depth") ||
+            name->isEqualTo("rednavi-set-vrr")) {
+            return svc->callPlatformFunction(name, waitForFunction, p1, pipePtr, p3, p4);
+        }
+        if (name->isEqualTo("rednavi-audio-config")) {
+            return svc->callPlatformFunction(name, waitForFunction, p1, p2, pipePtr, p4);
+        }
+        return svc->callPlatformFunction(name, waitForFunction, p1, p2, p3, p4);
+    }
+};
+OSDefineMetaClassAndStructors(RedNaviDisplayHead, IOService)
+
+void RedNaviProbe::navi33SpawnSecondaryHeads() {
+    if (!navi33MultipipeEnabled || !pci || navi33Topology.activeCount <= 1u) return;
+    IODeviceMemory *bar0 = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNVramBar * 4u);
+    if (!bar0) return;
+    const uint64_t bar0Phys = bar0->getPhysicalAddress();
+    uint32_t spawned = 0u;
+    for (uint32_t p = 1u; p < rn_navi33::multipipe::kMaxPipes; p++) {
+        if (navi33HeadNubs[p]) continue;
+        const auto hc = rn_navi33::multipipe::buildSecondaryHeadConfig(
+            navi33Topology, p, bar0Phys,
+            liveSurface.width ? liveSurface.width : 1920u,
+            liveSurface.height ? liveSurface.height : 1080u,
+            liveSurface.pitchBytes ? liveSurface.pitchBytes : (1920u * 4u),
+            liveTiming.refreshHz ? liveTiming.refreshHz : 60u);
+        if (!hc.valid) continue;
+        RedNaviDisplayHead *head = OSTypeAlloc(RedNaviDisplayHead);
+        if (!head) continue;
+        if (!head->init()) { head->release(); continue; }
+        head->owner = this;
+        head->headPipe = p;
+        char headName[32];
+        snprintf(headName, sizeof(headName), "RedNaviDisplayHead@%u", p);
+        head->setName(headName);
+        head->setProperty("fb-pipe-index", static_cast<uint64_t>(p), 32);
+        head->setProperty("fb-scanout-phys", hc.scanoutPhys, 64);
+        head->setProperty("fb-width", static_cast<uint64_t>(hc.width), 32);
+        head->setProperty("fb-height", static_cast<uint64_t>(hc.height), 32);
+        head->setProperty("fb-pitch", static_cast<uint64_t>(hc.pitchBytes), 32);
+        head->setProperty("fb-refresh", static_cast<uint64_t>(hc.refreshHz), 32);
+        const rn_navi33::fb::Mode m1[1] = {{hc.width, hc.height, hc.refreshHz, 0}};
+        if (OSData *md = OSData::withBytes(m1, sizeof(m1))) {
+            head->setProperty("fb-modes", md);
+            md->release();
+        }
+        head->setProperty("fb-current-mode", static_cast<uint64_t>(0), 32);
+        head->setProperty("rednavi-fb-ready", kOSBooleanTrue);
+        if (head->attach(this)) {
+            navi33HeadNubs[p] = head;
+            head->registerService();
+            spawned++;
+            IOLog("RedNavi: spawned secondary display head pipe %u (DIG%u, %ux%u@%u, phys 0x%llx)\n",
+                  p, hc.dig, hc.width, hc.height, hc.refreshHz,
+                  static_cast<unsigned long long>(hc.scanoutPhys));
+        } else {
+            head->release();
+        }
+    }
+    setProperty("navi33-multipipe-heads-spawned", spawned, 32);
+}
+
+void RedNaviProbe::navi33DestroySecondaryHeads() {
+    for (uint32_t p = 0u; p < rn_navi33::multipipe::kMaxPipes; p++) {
+        IOService *head = navi33HeadNubs[p];
+        if (!head) continue;
+        navi33HeadNubs[p] = nullptr;
+        if (RedNaviDisplayHead *dh = OSDynamicCast(RedNaviDisplayHead, head)) {
+            dh->owner = nullptr;
+        }
+        if (!head->isInactive()) head->terminate();
+        head->detach(this);
+        head->release();
+    }
 }
 
 bool RedNaviProbe::navi33DpAux(uint32_t eng, uint32_t action, uint32_t address, uint8_t *data, uint32_t len,
@@ -13101,24 +13350,13 @@ IOReturn RedNaviProbe::navi33SetModeLive(uint32_t index) {
     publishLiveScanout();
     publishNavi33ScanMaybe(true);
     if (cursorHave) cursorProgram(true);
-    if (navi33GammaHave && navi33GammaEnabled) navi33ReapplyGammaLocked();
+    if (navi33GammaHave && navi33GammaEnabled) navi33ReapplyGammaLocked(0u);
+    if (navi33DepthIndex != 0u) navi33ReapplyDepthLocked(0u);
     if (navi33VrrEnabled && navi33VrrCaps.supported) {
-        const auto drr = rn_navi33::dcn_vrr::computeDrrRegs(m, navi33VrrCaps, true);
-        wr((b2 + rn_navi33::dcn_vrr::kOtgVTotalMin[0]) * 4u, drr.vTotalMinReg);
-        wr((b2 + rn_navi33::dcn_vrr::kOtgVTotalMax[0]) * 4u, drr.vTotalMaxReg);
-        wr((b2 + rn_navi33::dcn_vrr::kOtgVTotalControl[0]) * 4u, drr.vTotalControlReg);
+        navi33ProgramVrrLocked(true, 0u);
     }
-    if (navi33AudioEnabled && !rn_navi33::modeset::dpSstRoute(navi33Link) && navi33Link.valid) {
-        const uint32_t digOff = navi33Link.dig * rn_navi33::dcn_audio::kDigStride;
-        const auto acr = rn_navi33::dcn_audio::computeHdmiAcr(m.pclk_khz, navi33AudioSampleRate);
-        const uint32_t r0 = (acr.acrSelect == 1u) ? rn_navi33::dcn_audio::kRegHdmiAcr32_0
-                          : (acr.acrSelect == 2u ? rn_navi33::dcn_audio::kRegHdmiAcr44_0
-                                                 : rn_navi33::dcn_audio::kRegHdmiAcr48_0);
-        const uint32_t r1 = r0 + 1u;
-        wr((b2 + r0 + digOff) * 4u, rn_navi33::dcn_audio::packAcrReg0(acr.cts));
-        wr((b2 + r1 + digOff) * 4u, rn_navi33::dcn_audio::packAcrReg1(acr.n));
-        wr((b2 + rn_navi33::dcn_audio::kRegHdmiAcrPacketControl + digOff) * 4u,
-           rn_navi33::dcn_audio::packAcrPacketControl(acr, true));
+    if (navi33AudioEnabled && navi33Link.valid) {
+        navi33ProgramAudioLocked(navi33AudioSampleRate, true, 0u);
     }
     __atomic_store_n(&dcnVblModesetActive, false, __ATOMIC_RELEASE);
     syncDcnVblIrqHardware(true);
@@ -13200,11 +13438,27 @@ void RedNaviProbe::navi33NotifyFbHpd() {
     OSObject *obj = nullptr;
     while ((obj = kids->getNextObject())) {
         IOService *child = OSDynamicCast(IOService, obj);
-        if (!child || !child->metaCast("AMDRedNaviFB")) continue;
-        child->callPlatformFunction("rednavi-hpd-changed", false,
-                                    reinterpret_cast<void *>(static_cast<uintptr_t>(navi33HpdGen)),
-                                    reinterpret_cast<void *>(static_cast<uintptr_t>(navi33HpdConnected ? 1u : 0u)),
-                                    nullptr, nullptr);
+        if (!child) continue;
+        if (child->metaCast("AMDRedNaviFB")) {
+            child->callPlatformFunction("rednavi-hpd-changed", false,
+                                        reinterpret_cast<void *>(static_cast<uintptr_t>(navi33HpdGen)),
+                                        reinterpret_cast<void *>(static_cast<uintptr_t>(navi33HpdConnected ? 1u : 0u)),
+                                        nullptr, nullptr);
+        } else if (child->metaCast("RedNaviDisplayHead")) {
+            OSIterator *sub = child->getChildIterator(gIOServicePlane);
+            if (sub) {
+                while (OSObject *so = sub->getNextObject()) {
+                    IOService *fb = OSDynamicCast(IOService, so);
+                    if (fb && fb->metaCast("AMDRedNaviFB")) {
+                        fb->callPlatformFunction("rednavi-hpd-changed", false,
+                                                 reinterpret_cast<void *>(static_cast<uintptr_t>(navi33HpdGen)),
+                                                 reinterpret_cast<void *>(static_cast<uintptr_t>(navi33HpdConnected ? 1u : 0u)),
+                                                 nullptr, nullptr);
+                    }
+                }
+                sub->release();
+            }
+        }
     }
     kids->release();
 }
@@ -13349,6 +13603,7 @@ void RedNaviProbe::navi33HandleHpdEvent(uint8_t hpdSel, rn_navi33::modeset::HpdE
                     navi33GuardSet("armed-hpd-dp");
                     uint8_t rate = 0, lanes = 0;
                     bool dpOk = navi33DpReadLink(targetLink.dp.aux, rate, lanes);
+                    bool dpRetrained = false;
                     if (!dpOk && navi33Link.dpTrainAllowed && navi33DpCapsValid) {
                         uint8_t wantRate = navi33Link.dp.rate ? navi33Link.dp.rate : navi33DpCaps.maxLinkRate;
                         uint8_t wantLanes = navi33Link.dp.lanes ? navi33Link.dp.lanes : navi33DpCaps.maxLaneCount;
@@ -13356,6 +13611,7 @@ void RedNaviProbe::navi33HandleHpdEvent(uint8_t hpdSel, rn_navi33::modeset::HpdE
                             rate = navi33Link.dp.rate;
                             lanes = navi33Link.dp.lanes;
                             dpOk = true;
+                            dpRetrained = true;
                         }
                     }
                     if (dpOk) {
@@ -13368,7 +13624,69 @@ void RedNaviProbe::navi33HandleHpdEvent(uint8_t hpdSel, rn_navi33::modeset::HpdE
                                 d->release();
                             }
                             navi33ParseEdidExtendedCaps();
+                            const uint32_t prevW = liveSurface.width;
+                            const uint32_t prevH = liveSurface.height;
+                            const uint32_t prevRefresh = liveTiming.refreshHz;
                             navi33BuildModeList();
+                            uint32_t pickIdx = 0u;
+                            bool exactMatch = false;
+                            for (uint32_t i = 0; i < navi33ModeCount; i++) {
+                                if (navi33ModeTimings[i].hactive == prevW &&
+                                    navi33ModeTimings[i].vactive == prevH &&
+                                    navi33ModeTimings[i].refresh_hz == prevRefresh) {
+                                    pickIdx = i;
+                                    exactMatch = true;
+                                    break;
+                                }
+                            }
+                            if ((dpRetrained || !exactMatch) && navi33Baseline.valid && liveSurface.valid &&
+                                navi33ModeCount > 0u && haveB2) {
+                                const rn_mode &m = navi33ModeTimings[pickIdx];
+                                const bool resChange = (m.hactive != liveSurface.width || m.vactive != liveSurface.height);
+                                const uint64_t targetOff = resChange ? navi33Surf0Off : liveSurface.off;
+                                if (surfaceBytes(m.hactive, m.vactive) <= navi33SlotCapacityBytes) {
+                                    static LiveTiming dpMeas;
+                                    __atomic_store_n(&dcnVblModesetActive, true, __ATOMIC_RELEASE);
+                                    syncDcnVblIrqHardware(false);
+                                    if (navi33ProgramMode(m, targetOff, &dpMeas, resChange, false)) {
+                                        navi33CurModeIdx = pickIdx;
+                                        liveTiming = dpMeas;
+                                        __atomic_store_n(&dcnVblPeriodNs, liveTiming.framePeriodNs, __ATOMIC_RELEASE);
+                                        if (resChange) {
+                                            liveSurface.off = targetOff;
+                                            liveSurface.width = m.hactive;
+                                            liveSurface.height = m.vactive;
+                                            liveSurface.pitchBytes = pitchPixels(m.hactive) * 4u;
+                                            liveSurface.bytes = static_cast<uint32_t>(surfaceBytes(m.hactive, m.vactive));
+                                            if (navi33Scan.ownCount) navi33Scan.ownBytes = liveSurface.bytes;
+                                            navi33Scan.savedMc = kRNVramMcBase + targetOff;
+                                            navi33Scan.inuseMc = navi33Scan.savedMc;
+                                            navi33Scan.earliestMc = navi33Scan.savedMc;
+                                            navi33Scan.pendingSurface = 0;
+                                            navi33Scan.pendingSinceNs = 0;
+                                            navi33Scan.held = 0;
+                                            frontSurface = 0;
+                                            gpuFrameOwner = nullptr;
+                                            clearArmedFlipLocked();
+                                            clearDirectSurfaceFencesLocked();
+                                            directScanout.clear();
+                                            directScanout.setCount(navi33Scan.ownCount);
+                                        }
+                                        publishScanoutGeometry();
+                                        setProperty("fb-refresh", liveTiming.refreshHz, 32);
+                                        publishLiveScanout();
+                                        publishNavi33ScanMaybe(true);
+                                        if (cursorHave) cursorProgram(true);
+                                        if (navi33GammaHave && navi33GammaEnabled) navi33ReapplyGammaLocked(0u);
+                                        if (navi33DepthIndex != 0u) navi33ReapplyDepthLocked(0u);
+                                        if (navi33VrrEnabled && navi33VrrCaps.supported) navi33ProgramVrrLocked(true, 0u);
+                                        if (navi33AudioEnabled) navi33ProgramAudioLocked(navi33AudioSampleRate, true, 0u);
+                                    }
+                                    __atomic_store_n(&dcnVblModesetActive, false, __ATOMIC_RELEASE);
+                                    syncDcnVblIrqHardware(true);
+                                    publishNavi33DcnVblIrq();
+                                }
+                            }
                             navi33PublishFbModes();
                         }
                     }
@@ -13478,7 +13796,10 @@ void RedNaviProbe::navi33HandleHpdEvent(uint8_t hpdSel, rn_navi33::modeset::HpdE
                                 publishLiveScanout();
                                 publishNavi33ScanMaybe(true);
                                 if (cursorHave) cursorProgram(true);
-                                if (navi33GammaHave && navi33GammaEnabled) navi33ReapplyGammaLocked();
+                                if (navi33GammaHave && navi33GammaEnabled) navi33ReapplyGammaLocked(0u);
+                                if (navi33DepthIndex != 0u) navi33ReapplyDepthLocked(0u);
+                                if (navi33VrrEnabled && navi33VrrCaps.supported) navi33ProgramVrrLocked(true, 0u);
+                                if (navi33AudioEnabled) navi33ProgramAudioLocked(navi33AudioSampleRate, true, 0u);
                             }
                             __atomic_store_n(&dcnVblModesetActive, false, __ATOMIC_RELEASE);
                             syncDcnVblIrqHardware(true);
@@ -13530,19 +13851,21 @@ void RedNaviProbe::navi33ParseEdidExtendedCaps() {
     }
 }
 
-void RedNaviProbe::navi33ReapplyGammaLocked() {
+void RedNaviProbe::navi33ReapplyGammaLocked(uint32_t pipeIndex) {
     uint32_t b3 = 0;
+    const uint32_t pipe = pipeIndex < rn_navi33::dcn_gamma::kMaxPipes ? pipeIndex : 0u;
     if (!navi33Card || !liveSurface.valid || !ipBase(kRNHwIdDmu, &b3, 3)) return;
     auto rd3 = [&](uint32_t d) { return rd((b3 + d) * 4u); };
     auto wr3 = [&](uint32_t d, uint32_t v) { wr((b3 + d) * 4u, v); };
     auto delayUs = [&](uint32_t us) { IODelay(us); };
-    rn_navi33::dcn_gamma::programPipeOgam(0u, navi33GammaLut, rd3, wr3, delayUs);
+    rn_navi33::dcn_gamma::programPipeOgam(pipe, navi33GammaLut, rd3, wr3, delayUs);
 }
 
-IOReturn RedNaviProbe::navi33SetGamma(const GammaTableRequest *req) {
+IOReturn RedNaviProbe::navi33SetGamma(const GammaTableRequest *req, uint32_t pipeIndex) {
     if (!req || !req->data || !modeLock) return kIOReturnBadArgument;
     if (req->dataCount < 2u || req->dataCount > rn_navi33::dcn_gamma::kMaxInputEntries)
         return kIOReturnBadArgument;
+    const uint32_t pipe = pipeIndex < rn_navi33::dcn_gamma::kMaxPipes ? pipeIndex : 0u;
     uint32_t gammaArg = 0u;
     PE_parse_boot_argn("rednavi_navi33_gamma", &gammaArg, sizeof(gammaArg));
     navi33GammaEnabled = (gammaArg == 1u);
@@ -13573,18 +13896,19 @@ IOReturn RedNaviProbe::navi33SetGamma(const GammaTableRequest *req) {
             auto rd3 = [&](uint32_t d) { return rd((b3 + d) * 4u); };
             auto wr3 = [&](uint32_t d, uint32_t v) { wr((b3 + d) * 4u, v); };
             auto delayUs = [&](uint32_t us) { IODelay(us); };
-            hwApplied = rn_navi33::dcn_gamma::programPipeOgam(0u, navi33GammaLut, rd3, wr3, delayUs);
+            hwApplied = rn_navi33::dcn_gamma::programPipeOgam(pipe, navi33GammaLut, rd3, wr3, delayUs);
         }
     }
-    const char *const gn[] = {"opt_in", "applied", "bypass", "rgb_equal", "points"};
+    const char *const gn[] = {"opt_in", "applied", "bypass", "rgb_equal", "points", "pipe"};
     const uint32_t gv[] = {navi33GammaEnabled ? 1u : 0u, hwApplied ? 1u : 0u,
                            navi33GammaLut.bypass ? 1u : 0u, navi33GammaLut.rgbEqual ? 1u : 0u,
-                           navi33GammaLut.pointCount};
+                           navi33GammaLut.pointCount, pipe};
     rnPublish(this, "navi33-gamma", gn, gv, sizeof(gv) / sizeof(gv[0]));
     return kIOReturnSuccess;
 }
 
-IOReturn RedNaviProbe::navi33SetDpms(bool awake) {
+IOReturn RedNaviProbe::navi33SetDpms(bool awake, uint32_t pipeIndex) {
+    (void)pipeIndex;
     using namespace rn_navi33::modeset;
     using namespace rn_navi33::dcn_dpms;
     if (!modeLock) return kIOReturnNotReady;
@@ -13704,7 +14028,10 @@ IOReturn RedNaviProbe::navi33SetDpms(bool awake) {
         if (ok) {
             W2(reg::kHubp0Cntl, hubpClean | bit::kHubpUnderflowClear);
             if (plan.restoreCursor && cursorHave) cursorProgram(true);
-            if (plan.restoreGamma && navi33GammaHave && navi33GammaEnabled) navi33ReapplyGammaLocked();
+            if (plan.restoreGamma && navi33GammaHave && navi33GammaEnabled) navi33ReapplyGammaLocked(0u);
+            if (navi33DepthIndex != 0u) navi33ReapplyDepthLocked(0u);
+            if (navi33VrrEnabled && navi33VrrCaps.supported) navi33ProgramVrrLocked(true, 0u);
+            if (navi33AudioEnabled) navi33ProgramAudioLocked(navi33AudioSampleRate, true, 0u);
             if (plan.enableVblIrq) {
                 __atomic_store_n(&dcnVblModesetActive, false, __ATOMIC_RELEASE);
                 syncDcnVblIrqHardware(true);
@@ -13720,7 +14047,57 @@ IOReturn RedNaviProbe::navi33SetDpms(bool awake) {
     return ok ? kIOReturnSuccess : kIOReturnIOError;
 }
 
-IOReturn RedNaviProbe::navi33SetDepth(uint32_t depthIndex) {
+void RedNaviProbe::navi33ReapplyDepthLocked(uint32_t pipeIndex) {
+    using namespace rn_navi33::modeset;
+    uint32_t b2 = 0;
+    const uint32_t pipe = pipeIndex < rn_navi33::dcn321::kPipes ? pipeIndex : 0u;
+    if (!navi33Card || !liveSurface.valid || !ipBase(kRNHwIdDmu, &b2, 2)) return;
+    const bool enable10Bit = (navi33DepthIndex == 1u);
+    auto R2 = [&](uint32_t d) { return rd((b2 + d) * 4u); };
+    auto W2 = [&](uint32_t d, uint32_t v) { wr((b2 + d) * 4u, v); };
+
+    const uint32_t surfReg = rn_navi33::dcn321::kHubpSurface[pipe];
+    const uint32_t curSurf = R2(surfReg);
+    if (curSurf == 0xffffffffu) return;
+
+    const auto *pd = rn_navi33::multipipe::resolvePipe(navi33Topology, pipe);
+    const uint32_t fe = pd ? pd->fe : (navi33Link.valid ? navi33Link.fe : 0u);
+    const bool isDp = pd ? (pd->digMode == 0u) : dpSstRoute(navi33Link);
+    const uint32_t so = (fe < 5u ? fe : 0u) * reg::kDigStride;
+
+    const uint32_t fmtReg = reg::kFmtBitDepthControl[pipe];
+    const uint32_t curFmt = R2(fmtReg);
+    const uint32_t curHdmiCtrl = isDp ? 0u : R2(reg::kDig0HdmiControl + so);
+    const uint32_t curHdmiVbi = isDp ? 0u : R2(reg::kDig0HdmiVbiPacketControl + so);
+    const uint32_t curHdmiGc = isDp ? 0u : R2(reg::kDig0HdmiGc + so);
+    const uint32_t curDpMsa = isDp ? R2(reg::kDp0MsaColorimetry + so) : 0u;
+
+    const DeepColorRegs dc = computeDeepColorRegs(
+        enable10Bit,
+        curFmt != 0xffffffffu ? curFmt : 0u,
+        curHdmiCtrl != 0xffffffffu ? curHdmiCtrl : 0u,
+        curHdmiVbi != 0xffffffffu ? curHdmiVbi : 0u,
+        curHdmiGc != 0xffffffffu ? curHdmiGc : 0u,
+        curDpMsa != 0xffffffffu ? curDpMsa : 0u);
+
+    // 1. HUBP primary surface format (8 = ARGB8888, 10 = ARGB2101010).
+    W2(surfReg, (curSurf & ~0x7fu) | dc.surfacePixelFormat);
+    // 2. OPP/FMT bit-depth truncation / dithering control.
+    if (curFmt != 0xffffffffu) W2(fmtReg, dc.fmtBitDepthControl);
+    // 3. Wire transport metadata: DP MSA MISC0 or HDMI 30-bit Deep Color + GCP.
+    if (isDp) {
+        if (curDpMsa != 0xffffffffu) W2(reg::kDp0MsaColorimetry + so, dc.dpMsaColorimetry);
+    } else if (navi33Link.valid) {
+        if (curHdmiCtrl != 0xffffffffu) W2(reg::kDig0HdmiControl + so, dc.hdmiControl);
+        if (curHdmiGc != 0xffffffffu) W2(reg::kDig0HdmiGc + so, dc.hdmiGc);
+        if (curHdmiVbi != 0xffffffffu) W2(reg::kDig0HdmiVbiPacketControl + so, dc.hdmiVbiPacketControl);
+    }
+    const char *const dn[] = {"depth_index", "bpc", "pipe", "is_dp"};
+    const uint32_t dv[] = {navi33DepthIndex, enable10Bit ? 10u : 8u, pipe, isDp ? 1u : 0u};
+    rnPublish(this, "navi33-deep-color", dn, dv, sizeof(dv) / sizeof(dv[0]));
+}
+
+IOReturn RedNaviProbe::navi33SetDepth(uint32_t depthIndex, uint32_t pipeIndex) {
     if (!modeLock) return kIOReturnNotReady;
     if (depthIndex > 1u) return kIOReturnUnsupportedMode;
     uint32_t arg10 = 0u, fb10 = 0u;
@@ -13730,18 +14107,77 @@ IOReturn RedNaviProbe::navi33SetDepth(uint32_t depthIndex) {
     RNLockGuard guard(modeLock);
     uint32_t b2 = 0;
     if (!navi33Card || !liveSurface.valid || !ipBase(kRNHwIdDmu, &b2, 2)) return kIOReturnNotReady;
-    const uint32_t surfOff = (b2 + rn_navi33::dcn321::kHubpSurface[0]) * 4u;
-    const uint32_t cur = rd(surfOff);
-    if (cur == 0xffffffffu) return kIOReturnIOError;
-    // DCN 3.2.1 DCSURF_SURFACE_CONFIG: SURFACE_PIXEL_FORMAT bits 6:0 (8 = ARGB8888, 10 = ARGB2101010).
-    const uint32_t targetFmt = (depthIndex == 1u) ? 10u : 8u;
-    wr(surfOff, (cur & ~0x7fu) | targetFmt);
+    const uint32_t pipe = pipeIndex < rn_navi33::dcn321::kPipes ? pipeIndex : 0u;
+    if (rd((b2 + rn_navi33::dcn321::kHubpSurface[pipe]) * 4u) == 0xffffffffu) return kIOReturnIOError;
     navi33DepthIndex = depthIndex;
+    navi33ReapplyDepthLocked(pipe);
     setProperty("fb-depth-index", depthIndex, 32);
     return kIOReturnSuccess;
 }
 
-IOReturn RedNaviProbe::navi33SetVrr(bool enable) {
+void RedNaviProbe::navi33ProgramVrrLocked(bool enable, uint32_t pipeIndex) {
+    using namespace rn_navi33::dcn_vrr;
+    uint32_t b2 = 0;
+    const uint32_t pipe = pipeIndex < kMaxPipes ? pipeIndex : 0u;
+    if (!navi33Card || !liveSurface.valid || !ipBase(kRNHwIdDmu, &b2, 2)) return;
+    auto R2 = [&](uint32_t d) { return rd((b2 + d) * 4u); };
+    auto W2 = [&](uint32_t d, uint32_t v) { wr((b2 + d) * 4u, v); };
+
+    const rn_mode m = navi33RnMode();
+    const auto drr = computeDrrRegs(m, navi33VrrCaps, enable);
+    W2(kOtgVTotalMin[pipe], drr.vTotalMinReg);
+    W2(kOtgVTotalMax[pipe], drr.vTotalMaxReg);
+    W2(kOtgVTotalControl[pipe], drr.vTotalControlReg);
+
+    const auto *pd = rn_navi33::multipipe::resolvePipe(navi33Topology, pipe);
+    const uint32_t fe = pd ? pd->fe : (navi33Link.valid ? navi33Link.fe : 0u);
+    const bool isDp = pd ? (pd->digMode == 0u) : rn_navi33::modeset::dpSstRoute(navi33Link);
+    const uint32_t feOff = (fe < 5u ? fe : 0u) * kDigStride;
+
+    if (isDp && navi33Link.valid) {
+        // 1. Toggle DPCD 0x0107 IGNORE_MSA_TIMING_PARAM if sink DPCD 0x0007 advertises support.
+        uint8_t dpcd0007 = 0u, dpcd0107 = 0u;
+        if (navi33DpAux(navi33Link.dp.aux, 0x90u, kDpcdDownspreadCaps, &dpcd0007, 1u) &&
+            dpcdAdaptiveSyncSupported(dpcd0007)) {
+            if (navi33DpAux(navi33Link.dp.aux, 0x90u, kDpcdDownspreadCtrl, &dpcd0107, 1u)) {
+                uint8_t next = dpcdDownspreadCtrlForVrr(dpcd0107, drr.enabled);
+                if (next != dpcd0107) {
+                    (void)navi33DpAux(navi33Link.dp.aux, 0x80u, kDpcdDownspreadCtrl, &next, 1u);
+                }
+            }
+        }
+        // 2. Program AMD FreeSync SPD InfoFrame into VPG GSP slot 0 and toggle DP_SEC_CNTL GSP0.
+        const GenericPacket spd = buildFreeSyncSpdInfoFrame(navi33VrrCaps, drr.enabled);
+        writeVpgGenericPacket(fe, 0u, spd, R2, W2);
+        const uint32_t sec = R2(kRegDpSecCntl + feOff);
+        if (sec != 0xffffffffu) {
+            W2(kRegDpSecCntl + feOff, drr.enabled
+                ? (sec | kDpSecStreamEnable | kDpSecGsp0Enable)
+                : (sec & ~kDpSecGsp0Enable));
+        }
+    } else if (navi33Link.valid) {
+        // HDMI: send HDMI 2.1 VRR EMP (VTEM) when HF-VSDB is present, else FreeSync SPD InfoFrame.
+        const GenericPacket pkt = navi33VrrCaps.fromHdmiHfVsdb
+            ? buildHdmiVrrEmp(drr.enabled, static_cast<uint16_t>(m.refresh_hz ? m.refresh_hz : 60u),
+                              static_cast<uint8_t>(m.vfp > 255u ? 255u : m.vfp))
+            : buildFreeSyncSpdInfoFrame(navi33VrrCaps, drr.enabled);
+        writeVpgGenericPacket(fe, 0u, pkt, R2, W2);
+        const uint32_t gpc0 = R2(kRegHdmiGenericPacketControl0 + feOff);
+        if (gpc0 != 0xffffffffu) {
+            W2(kRegHdmiGenericPacketControl0 + feOff, drr.enabled
+                ? (gpc0 | kHdmiGeneric0Send | kHdmiGeneric0Cont)
+                : (gpc0 & ~(kHdmiGeneric0Send | kHdmiGeneric0Cont)));
+        }
+    }
+
+    navi33VrrEnabled = drr.enabled;
+    const char *const vn[] = {"supported", "min_hz", "max_hz", "vtotal_min", "vtotal_max", "enabled", "pipe"};
+    const uint32_t vv[] = {navi33VrrCaps.supported ? 1u : 0u, navi33VrrCaps.minHz, navi33VrrCaps.maxHz,
+                           drr.vTotalMinReg, drr.vTotalMaxReg, navi33VrrEnabled ? 1u : 0u, pipe};
+    rnPublish(this, "navi33-vrr", vn, vv, sizeof(vv) / sizeof(vv[0]));
+}
+
+IOReturn RedNaviProbe::navi33SetVrr(bool enable, uint32_t pipeIndex) {
     if (!modeLock) return kIOReturnNotReady;
     uint32_t vrrArg = 0u;
     PE_parse_boot_argn("rednavi_navi33_vrr", &vrrArg, sizeof(vrrArg));
@@ -13749,21 +14185,107 @@ IOReturn RedNaviProbe::navi33SetVrr(bool enable) {
     RNLockGuard guard(modeLock);
     uint32_t b2 = 0;
     if (!navi33Card || !liveSurface.valid || !ipBase(kRNHwIdDmu, &b2, 2)) return kIOReturnNotReady;
-    const rn_mode m = navi33RnMode();
-    const auto drr = rn_navi33::dcn_vrr::computeDrrRegs(m, navi33VrrCaps, enable);
-    wr((b2 + rn_navi33::dcn_vrr::kOtgVTotalMin[0]) * 4u, drr.vTotalMinReg);
-    wr((b2 + rn_navi33::dcn_vrr::kOtgVTotalMax[0]) * 4u, drr.vTotalMaxReg);
-    wr((b2 + rn_navi33::dcn_vrr::kOtgVTotalControl[0]) * 4u, drr.vTotalControlReg);
-    navi33VrrEnabled = drr.enabled;
-    const char *const vn[] = {"supported", "min_hz", "max_hz", "vtotal_min", "vtotal_max", "enabled"};
-    const uint32_t vv[] = {navi33VrrCaps.supported ? 1u : 0u, navi33VrrCaps.minHz, navi33VrrCaps.maxHz,
-                           drr.vTotalMinReg, drr.vTotalMaxReg, navi33VrrEnabled ? 1u : 0u};
-    rnPublish(this, "navi33-vrr", vn, vv, sizeof(vv) / sizeof(vv[0]));
+    navi33ProgramVrrLocked(enable, pipeIndex);
     return kIOReturnSuccess;
 }
 
-IOReturn RedNaviProbe::navi33ConfigureAudio(uint32_t sampleRateHz, bool enable) {
+void RedNaviProbe::navi33ProgramAudioLocked(uint32_t sampleRateHz, bool enable, uint32_t pipeIndex) {
     using namespace rn_navi33::dcn_audio;
+    uint32_t b2 = 0;
+    if (!navi33Card || !navi33Link.valid || !ipBase(kRNHwIdDmu, &b2, 2)) return;
+    if (!sampleRateHz) sampleRateHz = 48000u;
+    const auto *pd = rn_navi33::multipipe::resolvePipe(navi33Topology, pipeIndex);
+    const uint32_t dig = pd ? pd->dig : navi33Link.dig;
+    const uint32_t fe = pd ? pd->fe : navi33Link.fe;
+    const bool isDp = pd ? (pd->digMode == 0u) : rn_navi33::modeset::dpSstRoute(navi33Link);
+    if (dig >= kMaxDigs || fe >= kMaxDigs) return;
+
+    const uint32_t digOff = dig * kDigStride;
+    const uint32_t feOff = fe * kDigStride;
+    auto R2 = [&](uint32_t d) { return rd((b2 + d) * 4u); };
+    auto W2 = [&](uint32_t d, uint32_t v) { wr((b2 + d) * 4u, v); };
+    const uint32_t afmt = R2(kRegAfmtCntl + digOff);
+    if (afmt == 0xffffffffu) return;
+
+    uint8_t channels = 2u;
+    for (uint32_t i = 0u; i < navi33AudioCaps.sadCount; i++) {
+        if (navi33AudioCaps.sads[i].formatCode() == 1u &&
+            navi33AudioCaps.sads[i].maxChannels() > channels) {
+            channels = navi33AudioCaps.sads[i].maxChannels();
+        }
+    }
+    const uint8_t speakerAlloc = navi33AudioCaps.speakerAllocation ? navi33AudioCaps.speakerAllocation : 0x01u;
+
+    if (!enable) {
+        if (isDp) {
+            const uint32_t curSec = R2(kRegDpSecCntl + feOff);
+            if (curSec != 0xffffffffu) {
+                const auto dpAud = computeDpAudioRegs(curSec, channels, speakerAlloc, false);
+                W2(kRegDpSecCntl + feOff, dpAud.dpSecCntl);
+                W2(kRegAfmtAudioPacketControl + feOff, dpAud.afmtPacketControl);
+            }
+        } else {
+            const uint32_t curIf = R2(kRegHdmiInfoframeControl0 + feOff);
+            if (curIf != 0xffffffffu) {
+                W2(kRegHdmiInfoframeControl0 + feOff, curIf & ~(kHdmiAudioInfoSend | kHdmiAudioInfoCont));
+            }
+            W2(kRegHdmiAcrPacketControl + digOff, 0u);
+            W2(kRegAfmtAudioPacketControl + feOff, kAfmtResetFifoWhenDis);
+        }
+        W2(kRegAfmtCntl + digOff, afmt & ~kAfmtAudioClockEn);
+        navi33AudioEnabled = false;
+    } else {
+        // Upload fresh CTA-861 ELD to the Azalia codec endpoint so macOS/HDA sees sink audio caps.
+        uint8_t eld[kMaxEldBytes] {};
+        const uint32_t eldLen = buildEld(navi33AudioCaps, edidInfo.name, edidInfo.manufacturer,
+                                         edidInfo.product, isDp, eld);
+        if (eldLen > 0u) {
+            (void)writeAzaliaEld(dig, eld, eldLen, W2);
+        }
+
+        W2(kRegAfmtCntl + digOff, afmt | kAfmtAudioClockEn);
+        for (int i = 0; i < 20 && !(R2(kRegAfmtCntl + digOff) & kAfmtAudioClockOn); i++) IODelay(100);
+
+        if (isDp) {
+            const uint32_t curSec = R2(kRegDpSecCntl + feOff);
+            const auto dpAud = computeDpAudioRegs(curSec != 0xffffffffu ? curSec : 0u,
+                                                  channels, speakerAlloc, true);
+            W2(kRegAfmtAudioPacketControl2 + feOff, dpAud.afmtPacketControl2);
+            W2(kRegAfmtAudioInfo0 + feOff, dpAud.afmtInfo0);
+            W2(kRegAfmtAudioInfo1 + feOff, dpAud.afmtInfo1);
+            W2(kRegAfmtInfoframeControl0 + feOff, dpAud.afmtInfoframeControl0);
+            W2(kRegAfmtAudioPacketControl + feOff, dpAud.afmtPacketControl);
+            W2(kRegDpSecAudN + feOff, dpAud.dpSecAudN);
+            W2(kRegDpSecTimestamp + feOff, dpAud.dpSecTimestamp);
+            W2(kRegDpSecCntl + feOff, dpAud.dpSecCntl);
+        } else {
+            const rn_mode m = navi33RnMode();
+            const AcrParams acr = computeHdmiAcr(m.pclk_khz, sampleRateHz);
+            const uint32_t r0 = (acr.acrSelect == 1u) ? kRegHdmiAcr32_0
+                              : (acr.acrSelect == 2u ? kRegHdmiAcr44_0 : kRegHdmiAcr48_0);
+            const uint32_t r1 = r0 + 1u;
+            W2(r0 + digOff, packAcrReg0(acr.cts));
+            W2(r1 + digOff, packAcrReg1(acr.n));
+            W2(kRegHdmiAudioPacketControl + digOff, (R2(kRegHdmiAudioPacketControl + digOff) & ~0x30u) | 0x10u);
+            W2(kRegHdmiAcrPacketControl + digOff, packAcrPacketControl(acr, true));
+            const AudioInfoFrameRegs info = buildAudioInfoFrame(channels, speakerAlloc, 0u);
+            W2(kRegAfmtAudioPacketControl2 + feOff, packAudioPacketControl2(channels));
+            W2(kRegAfmtAudioInfo0 + feOff, info.info0);
+            W2(kRegAfmtAudioInfo1 + feOff, info.info1);
+            W2(kRegAfmtInfoframeControl0 + feOff, kAfmtAudioInfoSource | kAfmtAudioInfoUpdate);
+            W2(kRegAfmtAudioPacketControl + feOff, kAfmtAudioSampleSend | kAfmtResetFifoWhenDis);
+            const uint32_t curIf = R2(kRegHdmiInfoframeControl0 + feOff);
+            if (curIf != 0xffffffffu) {
+                W2(kRegHdmiInfoframeControl0 + feOff, curIf | kHdmiAudioInfoSend | kHdmiAudioInfoCont);
+            }
+        }
+        navi33AudioSampleRate = sampleRateHz;
+        navi33AudioEnabled = true;
+    }
+    navi33ParseEdidExtendedCaps();
+}
+
+IOReturn RedNaviProbe::navi33ConfigureAudio(uint32_t sampleRateHz, bool enable, uint32_t pipeIndex) {
     if (!modeLock) return kIOReturnNotReady;
     uint32_t audioArg = 0u;
     PE_parse_boot_argn("rednavi_navi33_audio", &audioArg, sizeof(audioArg));
@@ -13772,33 +14294,7 @@ IOReturn RedNaviProbe::navi33ConfigureAudio(uint32_t sampleRateHz, bool enable) 
     RNLockGuard guard(modeLock);
     uint32_t b2 = 0;
     if (!navi33Card || !navi33Link.valid || !ipBase(kRNHwIdDmu, &b2, 2)) return kIOReturnNotReady;
-    const uint32_t digOff = navi33Link.dig * kDigStride;
-    auto R2 = [&](uint32_t d) { return rd((b2 + d) * 4u); };
-    auto W2 = [&](uint32_t d, uint32_t v) { wr((b2 + d) * 4u, v); };
-    const uint32_t afmt = R2(kRegAfmtCntl + digOff);
-    if (afmt == 0xffffffffu) return kIOReturnIOError;
-
-    if (!enable) {
-        W2(kRegHdmiAcrPacketControl + digOff, 0u);
-        W2(kRegAfmtCntl + digOff, afmt & ~kAfmtAudioClockEn);
-        navi33AudioEnabled = false;
-    } else {
-        W2(kRegAfmtCntl + digOff, afmt | kAfmtAudioClockEn);
-        for (int i = 0; i < 20 && !(R2(kRegAfmtCntl + digOff) & kAfmtAudioClockOn); i++) IODelay(100);
-        if (!rn_navi33::modeset::dpSstRoute(navi33Link)) {
-            const rn_mode m = navi33RnMode();
-            const AcrParams acr = computeHdmiAcr(m.pclk_khz, sampleRateHz);
-            const uint32_t r0 = (acr.acrSelect == 1u) ? kRegHdmiAcr32_0 : (acr.acrSelect == 2u ? kRegHdmiAcr44_0 : kRegHdmiAcr48_0);
-            const uint32_t r1 = r0 + 1u;
-            W2(r0 + digOff, packAcrReg0(acr.cts));
-            W2(r1 + digOff, packAcrReg1(acr.n));
-            W2(kRegHdmiAudioPacketControl + digOff, (R2(kRegHdmiAudioPacketControl + digOff) & ~0x30u) | 0x10u);
-            W2(kRegHdmiAcrPacketControl + digOff, packAcrPacketControl(acr, true));
-        }
-        navi33AudioSampleRate = sampleRateHz;
-        navi33AudioEnabled = true;
-    }
-    navi33ParseEdidExtendedCaps();
+    navi33ProgramAudioLocked(sampleRateHz, enable, pipeIndex);
     return kIOReturnSuccess;
 }
 
@@ -14989,6 +15485,8 @@ bool RedNaviProbe::start(IOService *provider) {
     { uint32_t v = 1; if (PE_parse_boot_argn("rednavi_navi33_huge_pde", &v, sizeof(v))) navi33HugePdeEnabled = (v != 0); }
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_sys_uc", &v, sizeof(v))) navi33SysUncached = (v == 1); }
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_hang_reset", &v, sizeof(v))) navi33HangResetEnabled = (v == 1); }
+    { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_asic_reset", &v, sizeof(v))) { navi33AsicResetEnabled = (v == 1 || v == 2); navi33AsicResetPreferBaco = (v == 2); } }
+    { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_multipipe", &v, sizeof(v))) navi33MultipipeEnabled = (v == 1); }
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_gfxoff", &v, sizeof(v))) navi33GfxOff.init(v == 1); }
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_pm_suspend", &v, sizeof(v))) navi33PmSuspendEnabled = (v == 1); }
     rn_compute_lock_init();
@@ -23408,6 +23906,7 @@ void RedNaviProbe::stop(IOService *provider) {
         IOLockFree(notifyLock);
         notifyLock = nullptr;
     }
+    navi33DestroySecondaryHeads();
     if (navi33PmRegistered) {
         PMstop();
         navi33PmRegistered = false;

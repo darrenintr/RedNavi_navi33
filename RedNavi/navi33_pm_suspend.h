@@ -15,6 +15,10 @@ constexpr unsigned long kPowerStateOff   = 0ul; // S3 sleep / device D3
 constexpr unsigned long kPowerStateOn    = 1ul; // Active D0
 constexpr unsigned long kPowerStateCount = 2ul;
 
+// Sentinel written to GC SCRATCH_REG0 on suspend so resume can distinguish
+// DarkWake / shallow D0-retained sleep from true S3 cold power loss.
+constexpr uint32_t kPmScratchSentinel = 0x524e504du; // "RNPM"
+
 enum class Phase : uint8_t {
     Awake = 0,
     Suspending,
@@ -24,6 +28,16 @@ enum class Phase : uint8_t {
     Stopped,
 };
 
+enum class ResumeKind : uint8_t {
+    None = 0,
+    DarkWakeShallow,
+    ColdPowerLoss,
+};
+
+inline bool detectPowerLoss(uint32_t scratchReadback) {
+    return scratchReadback != kPmScratchSentinel;
+}
+
 struct TransitionPlan {
     bool acceptTransition = false;
     bool blockNewSubmits = false;
@@ -32,16 +46,24 @@ struct TransitionPlan {
     bool stopQueues = false;
     bool allowGfxOff = false;
     bool sendPrepareMp1Unload = false;
+    bool writeScratchSentinel = false;
     bool disallowGfxOff = false;
+    bool reinitAsic = false;
+    bool rebindGartAndVm = false;
     bool restoreDisplayState = false;
+    bool restoreDisplayAudioVrr = false;
     bool resumeSubmits = false;
+    ResumeKind resumeKind = ResumeKind::None;
 };
 
 struct StateMachine {
     Phase phase = Phase::Awake;
     uint32_t suspendCount = 0u;
     uint32_t resumeCount = 0u;
+    uint32_t shallowResumeCount = 0u;
+    uint32_t coldResumeCount = 0u;
     uint32_t uncleanDrains = 0u;
+    ResumeKind lastResumeKind = ResumeKind::None;
 
     bool canAcceptSubmit() const {
         return phase == Phase::Awake;
@@ -56,6 +78,7 @@ struct StateMachine {
         p.drainInFlightFences = true;
         p.disableDisplayIrqs = true;
         p.stopQueues = true;
+        p.writeScratchSentinel = true;
         p.allowGfxOff = true;
         return p;
     }
@@ -67,21 +90,32 @@ struct StateMachine {
         suspendCount++;
     }
 
-    TransitionPlan beginResume() {
+    TransitionPlan beginResume(bool hwLostPower) {
         TransitionPlan p{};
         if (phase != Phase::Suspended) return p;
         phase = Phase::Resuming;
         p.acceptTransition = true;
         p.disallowGfxOff = true;
+        p.reinitAsic = hwLostPower;
+        p.rebindGartAndVm = hwLostPower;
         p.restoreDisplayState = true;
+        p.restoreDisplayAudioVrr = true;
         p.resumeSubmits = true;
+        p.resumeKind = hwLostPower ? ResumeKind::ColdPowerLoss : ResumeKind::DarkWakeShallow;
+        lastResumeKind = p.resumeKind;
         return p;
+    }
+
+    TransitionPlan beginResume() {
+        return beginResume(false);
     }
 
     void completeResume() {
         if (phase != Phase::Resuming) return;
         phase = Phase::Awake;
         resumeCount++;
+        if (lastResumeKind == ResumeKind::ColdPowerLoss) coldResumeCount++;
+        else shallowResumeCount++;
     }
 
     TransitionPlan beginStop(bool sendMp1Unload) {
