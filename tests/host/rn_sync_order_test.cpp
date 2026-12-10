@@ -12,7 +12,9 @@ using namespace rn_sync_order;
 
 void testRingDecoding() {
     assert(seqRing(1u) == kRingCompute);
-    assert(seqRing(0x7fffffffu) == kRingCompute);
+    assert(seqRing(0x3fffffffu) == kRingCompute);
+    assert(seqRing(0x40000001u) == kRingSdma);
+    assert(seqRing(0x7fffffffu) == kRingSdma);
     assert(seqRing(0x80000001u) == kRingGfx);
     assert(seqRing(0xbfffffffu) == kRingGfx);
     assert(seqRing(0xc0000001u) == kRingVcn);
@@ -29,11 +31,15 @@ void testBinaryDecisions() {
 
     // Same-ring attached -> SameRingOrdered (zero CPU wait).
     assert(decideBinaryWait(false, 7u, kRingCompute) == SubmitWaitAction::SameRingOrdered);
+    assert(decideBinaryWait(false, 0x40000005u, kRingSdma) == SubmitWaitAction::SameRingOrdered);
     assert(decideBinaryWait(false, 0x80000009u, kRingGfx) == SubmitWaitAction::SameRingOrdered);
     assert(decideBinaryWait(false, 0xc0000003u, kRingVcn) == SubmitWaitAction::SameRingOrdered);
 
     // Cross-ring attached -> WaitForCompletion (must wait on CPU).
     assert(decideBinaryWait(false, 0x80000009u, kRingCompute) == SubmitWaitAction::WaitForCompletion);
+    assert(decideBinaryWait(false, 0x40000005u, kRingCompute) == SubmitWaitAction::WaitForCompletion);
+    assert(decideBinaryWait(false, 0x40000005u, kRingGfx) == SubmitWaitAction::WaitForCompletion);
+    assert(decideBinaryWait(false, 0x80000009u, kRingSdma) == SubmitWaitAction::WaitForCompletion);
     assert(decideBinaryWait(false, 7u, kRingGfx) == SubmitWaitAction::WaitForCompletion);
     assert(decideBinaryWait(false, 0xc0000003u, kRingGfx) == SubmitWaitAction::WaitForCompletion);
     assert(decideBinaryWait(false, 0x80000009u, kRingVcn) == SubmitWaitAction::WaitForCompletion);

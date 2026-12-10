@@ -98,17 +98,27 @@ inline void fillHwIpInfo(drm_amdgpu_info_hw_ip &ip, uint32_t rings)
    ip.ip_discovery_version = kIpDiscoveryVersion;
 }
 
-// The firmware versions Mesa asks for: the ME, the PFP and the MEC (and VCN when the opt-in VCN 4.0.4
-// unified queue is active). Firmware not known here is refused rather than answered with Navi 32 values.
-inline constexpr uint32_t kVcnIpDiscoveryVersion = 0x00040004u; // VCN 4.0.4 (UVD_HWID 12 on RX 7600)
-inline constexpr uint32_t kVcnFwVersion = 0x09118037u;          // Linux RX 7600 capture: DEC 9, ENC 1.24, rev 55
+// The firmware versions Mesa asks for: the ME, the PFP and the MEC (plus VCN when the opt-in VCN 4.0.4
+// unified queue is active, and SDMA when opt-in user SDMA 6.0.2 is active). Firmware not known here is
+// refused rather than answered with Navi 32 values.
+inline constexpr uint32_t kVcnIpDiscoveryVersion  = 0x00040004u; // VCN 4.0.4 (UVD_HWID 12 on RX 7600)
+inline constexpr uint32_t kVcnFwVersion           = 0x09118037u; // Linux RX 7600 capture: DEC 9, ENC 1.24, rev 55
+inline constexpr uint32_t kSdmaIpDiscoveryVersion = 0x00060002u; // SDMA 6.0.2 (Linux RX 7600 capture)
+inline constexpr uint32_t kSdmaFwVersion          = 24u;         // Linux RX 7600 capture: 0x18
+inline constexpr uint32_t kSdmaFwFeature          = 60u;         // Linux RX 7600 capture: 0x3c
 
-inline bool firmwareVersion(uint32_t type, uint32_t &version, uint32_t &feature, bool includeVcn = false)
+inline bool firmwareVersion(uint32_t type, uint32_t &version, uint32_t &feature,
+                            bool includeVcn = false, bool includeSdma = false)
 {
    switch (type) {
    case AMDGPU_INFO_FW_GFX_ME: version = 2390; feature = 29; return true;
    case AMDGPU_INFO_FW_GFX_PFP: version = 2530; feature = 29; return true;
    case AMDGPU_INFO_FW_GFX_MEC: version = 2600; feature = 29; return true;
+   case AMDGPU_INFO_FW_SDMA:
+      if (!includeSdma) return false;
+      version = kSdmaFwVersion;
+      feature = kSdmaFwFeature;
+      return true;
    case AMDGPU_INFO_FW_VCN:
       if (!includeVcn) return false;
       version = kVcnFwVersion;
@@ -116,6 +126,20 @@ inline bool firmwareVersion(uint32_t type, uint32_t &version, uint32_t &feature,
       return true;
    default: return false;
    }
+}
+
+// SDMA 6.0.2 HW IP info matching the Linux RX 7600 capture (docs/logs/navi33/rx7600-frame121/amdgpu_info_raw.txt).
+// Exposes ring 0 (available_rings = 1) when opt-in user SDMA is active.
+inline void fillSdmaHwIpInfo(drm_amdgpu_info_hw_ip &ip, bool sdmaReady)
+{
+   memset(&ip, 0, sizeof(ip));
+   ip.hw_ip_version_major = 6;
+   ip.hw_ip_version_minor = 0;
+   ip.capabilities_flags = 0;
+   ip.ib_start_alignment = 256;
+   ip.ib_size_alignment = 4;
+   ip.available_rings = sdmaReady ? 1u : 0u;
+   ip.ip_discovery_version = kSdmaIpDiscoveryVersion;
 }
 
 // VCN 4.0.4 HW IP info matching the Linux RX 7600 capture (docs/logs/navi33/rx7600-frame121/amdgpu_info_raw.txt).

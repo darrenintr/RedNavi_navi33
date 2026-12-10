@@ -236,6 +236,12 @@ int rn_vk_supports_depth_clip_enable(const rn_vk *vk);
 int rn_vk_supports_custom_border_color(const rn_vk *vk);
 int rn_vk_supports_subgroup_ext(const rn_vk *vk);
 int rn_vk_supports_rw_texture_tier2(const rn_vk *vk);
+int rn_vk_supports_timeline_semaphore(const rn_vk *vk);
+int rn_vk_supports_queue_submit2(const rn_vk *vk);
+uint64_t rn_vk_submitted_serial(const rn_vk *vk);
+uint64_t rn_vk_completed_serial(const rn_vk *vk);
+// Wait for a previously submitted queue serial using the Vulkan 1.2 timeline semaphore (0 = reached, 1 = timeout/error).
+int rn_vk_wait_timeline_serial(rn_vk *vk, uint64_t serial, uint64_t timeout_ns);
 uint64_t rn_vk_device_local_memory_bytes(const rn_vk *vk);
 uint32_t rn_vk_max_uab_samplers(const rn_vk *vk);
 uint32_t rn_vk_max_uab_sampled_images(const rn_vk *vk);
@@ -365,8 +371,15 @@ rn_vk_heap *rn_vk_sparse_heap_create(rn_vk *vk, uint64_t size, uint32_t page_siz
 rn_vk_image *rn_vk_image_create_sparse(rn_vk *vk, rn_vk_heap *heap, int fmt, rn_vk_image_type type,
     uint32_t w, uint32_t h, uint32_t d, uint32_t levels, uint32_t layers, uint32_t samples,
     uint32_t *out_first_mip_in_tail, uint64_t *out_tail_size);
+typedef struct {
+    uint32_t mip, slice;
+    uint32_t tx, ty, tz;
+    uint32_t tw_cnt, th_cnt, td_cnt;
+} rn_vk_sparse_region;
 int rn_vk_sparse_bind_image(rn_vk *vk, rn_vk_image *im, uint32_t mip, uint32_t slice,
     uint32_t tx, uint32_t ty, uint32_t tz, uint32_t tw_cnt, uint32_t th_cnt, uint32_t td_cnt, int map);
+// Batch multiple sparse map/unmap regions for an image into a single vkQueueBindSparse submission.
+int rn_vk_sparse_bind_batch(rn_vk *vk, rn_vk_image *im, const rn_vk_sparse_region *regions, uint32_t count, int map);
 int rn_vk_sparse_move_image(rn_vk *vk, rn_vk_image *src, uint32_t src_mip, uint32_t src_slice,
     uint32_t sx, uint32_t sy, uint32_t sz, rn_vk_image *dst, uint32_t dst_mip, uint32_t dst_slice,
     uint32_t dx, uint32_t dy, uint32_t dz, uint32_t tw_cnt, uint32_t th_cnt, uint32_t td_cnt);
@@ -537,6 +550,14 @@ int rn_vk_accel_build(rn_vk *vk, rn_vk_accel_struct *dst, rn_vk_accel_struct *sr
                       const rn_vk_accel_build_desc *desc, rn_vk_buffer *scratch, uint64_t scratch_off);
 int rn_vk_accel_copy(rn_vk *vk, rn_vk_accel_struct *src, rn_vk_accel_struct *dst, int compact);
 int rn_vk_accel_write_compacted_size(rn_vk *vk, rn_vk_accel_struct *as, rn_vk_buffer *dst, uint64_t offset, int size32);
+// Batched acceleration-structure command buffer: records multiple consecutive builds/copies/queries into one submit.
+typedef struct rn_vk_accel_batch rn_vk_accel_batch;
+rn_vk_accel_batch *rn_vk_accel_batch_begin(rn_vk *vk);
+int rn_vk_accel_batch_build(rn_vk_accel_batch *batch, rn_vk_accel_struct *dst, rn_vk_accel_struct *src_refit,
+                            const rn_vk_accel_build_desc *desc, rn_vk_buffer *scratch, uint64_t scratch_off);
+int rn_vk_accel_batch_copy(rn_vk_accel_batch *batch, rn_vk_accel_struct *src, rn_vk_accel_struct *dst, int compact);
+int rn_vk_accel_batch_write_compacted_size(rn_vk_accel_batch *batch, rn_vk_accel_struct *as, rn_vk_buffer *dst, uint64_t offset, int size32);
+int rn_vk_accel_batch_finish(rn_vk_accel_batch *batch, int commit);
 
 // What one descriptor gets in a dispatch or draw: buffer (and the byte offset, covering the buffer from there to its end) for a buffer, image for either image kind, sampler
 // for RN_VK_SAMPLER. Static samplers take nothing. A binding whose rn_vk_binding.count is N>1 consumes N consecutive entries here, one per array element.

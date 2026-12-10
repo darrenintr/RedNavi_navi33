@@ -42,10 +42,12 @@ struct ResetPlan {
     bool allowed = false;
     bool useMesReset = false;      // MES_SCH_API_RESET before REMOVE_QUEUE
     bool useVcnSoftReset = false;  // VCN4 FW_QUEUE_RING_RESET
+    bool useSdmaReset = false;     // MES REMOVE_QUEUE + MQD rebuild + ADD_QUEUE for SDMA 6.0.2
     bool untaintVmids = false;     // untaint HW VMIDs + reclaim quarantined PT pages once verified alive
 };
 
-inline ResetPlan planReset(QueueKind kind, bool optInHangReset, bool mesAvailable, bool vcnAvailable) {
+inline ResetPlan planReset(QueueKind kind, bool optInHangReset, bool mesAvailable,
+                           bool vcnAvailable, bool sdmaAvailable = false) {
     ResetPlan p{};
     if (!optInHangReset) return p;
     if (kind == QueueKind::Vcn) {
@@ -53,6 +55,13 @@ inline ResetPlan planReset(QueueKind kind, bool optInHangReset, bool mesAvailabl
         p.allowed = true;
         p.useVcnSoftReset = true;
         p.untaintVmids = false;
+        return p;
+    }
+    if (kind == QueueKind::Sdma) {
+        if (!mesAvailable || !sdmaAvailable) return p;
+        p.allowed = true;
+        p.useSdmaReset = true;
+        p.untaintVmids = true;
         return p;
     }
     if (!mesAvailable) return p;

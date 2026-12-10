@@ -1245,6 +1245,7 @@ class RedNaviProbe : public IOService {
     rn_navi33::hang_recovery::StormGuard navi33HangStorm {};
     uint64_t navi33ResetGeneration {0};
     uint32_t vcnQueueResets {0};
+    uint32_t sdmaQueueResets {0};
     // SMU backoff recovery, refcounted idle GFXOFF (rednavi_navi33_gfxoff=1), and S3 PM (rednavi_navi33_pm_suspend=1).
     rn_navi33::power::SmuBackoff navi33SmuBackoff {};
     rn_navi33::power::GfxOffController navi33GfxOff {};
@@ -1434,9 +1435,11 @@ private:
                                 uint32_t *outVblCount = nullptr, uint32_t *outHpdMask = nullptr);
     bool setupNavi33IrqOwner();
     void publishNavi33Irq();
-    // Opt-in Navi 33 MES SDMA 6.0.2 legacy queue (rednavi_navi33_sdma=1) and
+    // Opt-in Navi 33 MES SDMA 6.0.2 legacy queue (rednavi_navi33_sdma=1),
+    // optional user-submittable transfer queue (rednavi_navi33_sdma_user=1), and
     // device-local VRAM zeroing (rednavi_vram_zero=1 or auto with SDMA).
     bool sdmaQueueOk {false};
+    bool sdmaUserEnabled {false};
     int sdmaWorkspaceIdx {-1};
     struct rn_navi33_sdma_queue navi33SdmaQueue {};
     struct rn_navi33_sdma_result navi33SdmaRes {};
@@ -5627,9 +5630,11 @@ void RedNaviProbe::publishNavi33Sdma() {
 
 bool RedNaviProbe::setupNavi33SdmaQueue() {
     if (!navi33Card || !navi33NativeReady) return false;
-    uint32_t sdmaArg = 0, zeroArg = 0;
-    const bool wantSdma = PE_parse_boot_argn("rednavi_navi33_sdma", &sdmaArg, sizeof(sdmaArg)) && sdmaArg == 1u;
+    uint32_t sdmaArg = 0, sdmaUserArg = 0, zeroArg = 0;
+    const bool wantSdmaUser = PE_parse_boot_argn("rednavi_navi33_sdma_user", &sdmaUserArg, sizeof(sdmaUserArg)) && sdmaUserArg == 1u;
+    const bool wantSdma = wantSdmaUser || (PE_parse_boot_argn("rednavi_navi33_sdma", &sdmaArg, sizeof(sdmaArg)) && sdmaArg == 1u);
     const bool wantZero = PE_parse_boot_argn("rednavi_vram_zero", &zeroArg, sizeof(zeroArg)) && zeroArg == 1u;
+    sdmaUserEnabled = wantSdmaUser;
     if (wantSdma) {
         const int idx = createNavi33HostBo(rn_navi33::sdma::kTotalWorkspaceBytes);
         if (idx >= 0) {
@@ -5967,13 +5972,15 @@ class IOAccelRedNaviClient : public IOUserClient {
     int clientRegIdx {-1};                         // index in gpuOwner->clients[], or -1
     uint32_t ownerTag {0};                         // this connection's tag in the probe's owner counter: the work a shared syncobj waits for is found by it (0: none yet)
     int fenceIdx {-1};                             // the context's fence: a kernel-owned page, the GPU writes the sequence number of each finished submit to its first dword
-    uint32_t seqSubmitted {0};                     // the compute queue's counter (bit 31 clear)
-    uint32_t gfxSeqSubmitted {0};                  // the graphics queue's: bit 31 set, bit 30 clear (0x80000000)
+    uint32_t seqSubmitted {0};                     // the compute queue's counter (bits 31:30 == 00)
+    uint32_t gfxSeqSubmitted {0};                  // the graphics queue's: bits 31:30 == 10 (0x80000000)
     uint64_t lastGfxSubmitEpoch {0};               // monotonic epoch under queueLock of the latest GFX submit on this client
-    uint32_t vcnSeqSubmitted {0};                  // the VCN unified queue's: bits 31:30 set (0xc0000000)
+    uint32_t vcnSeqSubmitted {0};                  // the VCN unified queue's: bits 31:30 == 11 (0xc0000000)
+    uint32_t sdmaSeqSubmitted {0};                 // the SDMA transfer queue's: bits 31:30 == 01 (0x40000000)
     uint32_t lostFrom {1}, lostTo {0};             // sequence numbers dropped by the last queue reset (none when lostFrom > lostTo)
-    uint32_t gfxLostFrom {1}, gfxLostTo {0};       // the same for the graphics queue (numbers with bit 31 set)
-    uint32_t vcnLostFrom {1}, vcnLostTo {0};       // the same for the VCN unified queue (bits 31:30 set)
+    uint32_t gfxLostFrom {1}, gfxLostTo {0};       // the same for the graphics queue (numbers with 0x80000000)
+    uint32_t vcnLostFrom {1}, vcnLostTo {0};       // the same for the VCN unified queue (numbers with 0xc0000000)
+    uint32_t sdmaLostFrom {1}, sdmaLostTo {0};     // the same for the SDMA queue (numbers with 0x40000000)
     rn_navi33::hang_recovery::ClientResetState resetState {};
     bool controlOnly {false};                      // RN_UC_TYPE_CONTROL: metadata/scanout client without VMID or GART fence page
     bool retainedOwner {false};                    // true when attached to RedNaviAccel2 with a retained RedNaviProbe gpuOwner
@@ -6085,10 +6092,13 @@ class IOAccelRedNaviClient : public IOUserClient {
     bool vcnBusyLocked() const {
         return vcnSeqSubmitted != 0 && (fenceIdx < 0 || !reached(vcnSeqSubmitted));
     }
+    bool sdmaBusyLocked() const {
+        return sdmaSeqSubmitted != 0 && (fenceIdx < 0 || !reached(sdmaSeqSubmitted));
+    }
     bool gpuIdleLocked() const {
         return (seqSubmitted == 0 || (fenceIdx >= 0 && reached(seqSubmitted))) &&
                (gfxSeqSubmitted == 0 || (fenceIdx >= 0 && reached(gfxSeqSubmitted))) &&
-               !vcnBusyLocked();
+               !vcnBusyLocked() && !sdmaBusyLocked();
     }
     bool vmCapable() const {
         return !controlOnly && (!gpuOwner->navi33Card || (gpuOwner->navi33VmEnabled && gpuOwner->navi33VmReady));
@@ -6204,20 +6214,18 @@ class IOAccelRedNaviClient : public IOUserClient {
     uint32_t fenceNow() const {
         return fenceIdx >= 0 ? *reinterpret_cast<volatile uint32_t *>(gpuOwner->bos[fenceIdx].md->getBytesNoCopy()) : 0;
     }
-    // Queue tag decoding:
-    //   bit 31 == 0              -> ring 0 (compute, 31-bit wrap, fence dword 0)
-    //   bit 31 == 1, bit 30 == 0 -> ring 1 (graphics, 30-bit wrap, fence dword 2)
-    //   bit 31 == 1, bit 30 == 1 -> ring 2 (VCN 4.0 unified, 30-bit wrap, fence dword 4)
+    // Queue tag decoding (top 2 bits, 30-bit monotonic counter per ring):
+    //   bits 31:30 == 00 -> ring 0 (compute, 30-bit wrap, fence dword 0)
+    //   bits 31:30 == 01 -> ring 3 (SDMA 6.0.2, 30-bit wrap, fence dword 6)
+    //   bits 31:30 == 10 -> ring 1 (graphics, 30-bit wrap, fence dword 2)
+    //   bits 31:30 == 11 -> ring 2 (VCN 4.0 unified, 30-bit wrap, fence dword 4)
     static uint32_t seqRing(uint32_t seq) {
-        if ((seq & 0x80000000u) == 0u) return 0u;
-        return (seq & 0x40000000u) ? 2u : 1u;
+        return rn_sync_order::seqRing(seq);
     }
     uint32_t fenceWord(uint32_t ring) const {
         return fenceIdx >= 0 ? *reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(gpuOwner->bos[fenceIdx].md->getBytesNoCopy()) + ring * 8) : 0;
     }
     static bool seqDone(uint32_t fenceValue, uint32_t seq) {
-        if ((seq & 0x80000000u) == 0u)
-            return ((fenceValue - seq) & 0x7fffffffu) < 0x40000000u;
         return ((fenceValue - seq) & 0x3fffffffu) < 0x20000000u;
     }
     bool reached(uint32_t seq) const { return seqDone(fenceWord(seqRing(seq)), seq); }
@@ -6397,10 +6405,12 @@ class IOAccelRedNaviClient : public IOUserClient {
             }
             return kIOReturnSuccess;
         }
-        case AMDGPU_INFO_HW_IP_COUNT: {                                      // only what the kext can submit to: one compute queue, optional gfx and opt-in VCN 4.0.4
+        case AMDGPU_INFO_HW_IP_COUNT: {                                      // only what the kext can submit to: compute, optional gfx, opt-in VCN 4.0.4 and SDMA 6.0.2
             uint32_t v = 0;
             if (r->query_hw_ip.type == AMDGPU_HW_IP_COMPUTE) v = 1;
             else if (r->query_hw_ip.type == AMDGPU_HW_IP_GFX && gpuOwner->gfxQueueOk) v = 1;
+            else if (gpuOwner->navi33Card && gpuOwner->sdmaUserEnabled && gpuOwner->sdmaQueueOk &&
+                     r->query_hw_ip.type == AMDGPU_HW_IP_DMA) v = 1;
             else if (gpuOwner->navi33Card && gpuOwner->vcnQueueOk &&
                      (r->query_hw_ip.type == AMDGPU_HW_IP_VCN_DEC ||
                       r->query_hw_ip.type == AMDGPU_HW_IP_VCN_ENC ||
@@ -6415,6 +6425,10 @@ class IOAccelRedNaviClient : public IOUserClient {
                 drm_amdgpu_info_hw_ip h;
                 if (gpuOwner->vcnQueueOk &&
                     rn_navi33::fillVcnHwIpInfo(h, r->query_hw_ip.type, true)) {
+                    memcpy(ip, &h, sizeof(h));
+                } else if (r->query_hw_ip.type == AMDGPU_HW_IP_DMA &&
+                           gpuOwner->sdmaUserEnabled && gpuOwner->sdmaQueueOk) {
+                    rn_navi33::fillSdmaHwIpInfo(h, true);
                     memcpy(ip, &h, sizeof(h));
                 } else {
                     // The IP version of this card (GC 11.0.2), not the one of the other card.
@@ -6443,7 +6457,9 @@ class IOAccelRedNaviClient : public IOUserClient {
                 // The firmware versions of this card. The ones that are not known here are refused:
                 // the numbers of the other card would be worse than no answer.
                 uint32_t version = 0, feature = 0;
-                if (!rn_navi33::firmwareVersion(r->query_fw.fw_type, version, feature, gpuOwner->vcnQueueOk))
+                if (!rn_navi33::firmwareVersion(r->query_fw.fw_type, version, feature,
+                                                gpuOwner->vcnQueueOk,
+                                                gpuOwner->sdmaUserEnabled && gpuOwner->sdmaQueueOk))
                     return kIOReturnBadArgument;
                 if (r->query_fw.fw_type == AMDGPU_INFO_FW_VCN && gpuOwner->vcnFwVersion)
                     version = gpuOwner->vcnFwVersion;
@@ -7341,21 +7357,24 @@ public:
                 const rn_uc_submit *in = static_cast<const rn_uc_submit *>(args->structureInput);
                 const bool gfx = (in->flags & RN_SUBMIT_GFX) != 0;
                 const bool vcn = (in->flags & RN_SUBMIT_VCN) != 0;
+                const bool sdma = (in->flags & RN_SUBMIT_SDMA) != 0;
+                const uint32_t flagCount = (gfx ? 1u : 0u) + (vcn ? 1u : 0u) + (sdma ? 1u : 0u);
                 // The chain of the job: the preamble and the command stream are one job, so that no job of another client can come between them. The
                 // load flags of the CONTEXT_CONTROL are only set when the VMID changed since the last job, so a job of another client between the two
                 // took the context away from the command stream, and the frame came out empty (rn_uapi.h).
                 const uint32_t ibCount = in->ib_count ? in->ib_count : 1;
                 struct rn_gfx_ib chain[RN_UC_SUBMIT_MAX_IB];
-                bool badIb = (in->flags & ~(RN_SUBMIT_GFX | RN_SUBMIT_VCN)) != 0 || (gfx && vcn) ||
+                bool badIb = (in->flags & ~(RN_SUBMIT_GFX | RN_SUBMIT_VCN | RN_SUBMIT_SDMA)) != 0 || flagCount > 1u ||
                              (gfx && !gpuOwner->gfxQueueOk) || (vcn && !gpuOwner->vcnQueueOk) ||
+                             (sdma && (!gpuOwner->navi33Card || !gpuOwner->sdmaUserEnabled || !gpuOwner->sdmaQueueOk)) ||
                              ibCount > RN_UC_SUBMIT_MAX_IB ||
-                             (!gfx && (vcn || !gpuOwner->navi33Card) && ibCount != 1);
+                             (!gfx && (vcn || sdma || !gpuOwner->navi33Card) && ibCount != 1);
                 const bool useVm = !gpuOwner->navi33Card || gpuOwner->navi33VmEnabled;
                 for (uint32_t i = 0; i < ibCount && !badIb; i++) {
                     const uint64_t va = i ? in->chain_va[i - 1] : in->ib_va;
                     const uint32_t dwords = i ? in->chain_dwords[i - 1] : in->ib_dwords;
                     uint64_t ibVa = 0;
-                    if (dwords == 0 || dwords > 0xFFFFF || (va & 3) || !canonical(va, dwords * 4ull, &ibVa) ||
+                    if (dwords == 0 || dwords > 0xFFFFF || (va & 3) || (sdma && (va & 31ull)) || !canonical(va, dwords * 4ull, &ibVa) ||
                         // The command buffer of a connection with a virtual VM is
                         // in that address space: the bound hardware VMID travels in
                         // the indirect buffer packet and the CP fetches through it.
@@ -7374,8 +7393,9 @@ public:
                 for (uint32_t i = 0; i < in->in_count; i++) if (!findSync(in->in[i].handle)) badSync = true;
                 for (uint32_t i = 0; i < in->out_count; i++) { Syncobj *o = findSync(in->out[i].handle); if (!o || !canAttach(*o, in->out[i].point)) badSync = true; }
                 if (badSync) break;
-                const uint32_t targetRing = vcn ? rn_sync_order::kRingVcn
-                                                : (gfx ? rn_sync_order::kRingGfx : rn_sync_order::kRingCompute);
+                const uint32_t targetRing = sdma ? rn_sync_order::kRingSdma
+                                          : vcn ? rn_sync_order::kRingVcn
+                                          : (gfx ? rn_sync_order::kRingGfx : rn_sync_order::kRingCompute);
                 bool releasedLockForWait = false;
                 IOReturn waitRc = kIOReturnSuccess;                                 // the objects this work waits for, before anything goes to the ring
                 for (uint32_t i = 0; i < in->in_count && waitRc == kIOReturnSuccess; i++)
@@ -7462,7 +7482,7 @@ public:
                 if (trackDispWaiting) __atomic_add_fetch(&gpuOwner->displayGfxWaiting, 1u, __ATOMIC_ACQ_REL);
                 for (;;) {
                     IOLockLock(gpuOwner->queueLock);
-                    if (gpuOwner->navi33Card && !gfx && !vcn && gpuOwner->navi33MesResetFailed) {
+                    if (gpuOwner->navi33Card && !gfx && !vcn && !sdma && gpuOwner->navi33MesResetFailed) {
                         IOLockUnlock(gpuOwner->queueLock);
                         bindRc = kIOReturnNotReady;
                         break;
@@ -7517,25 +7537,31 @@ public:
                     rc = bindRc;
                     break;
                 }
-                uint32_t seq = ((seqSubmitted + 1) & 0x7fffffffu) ? ((seqSubmitted + 1) & 0x7fffffffu) : 1;
+                uint32_t seq = ((seqSubmitted + 1) & 0x3fffffffu) ? ((seqSubmitted + 1) & 0x3fffffffu) : 1;
                 if (gfx) {
                     const uint32_t next = ((gfxSeqSubmitted + 1) & 0x3fffffffu) ? ((gfxSeqSubmitted + 1) & 0x3fffffffu) : 1;
                     seq = next | 0x80000000u;
                 } else if (vcn) {
                     const uint32_t next = ((vcnSeqSubmitted + 1) & 0x3fffffffu) ? ((vcnSeqSubmitted + 1) & 0x3fffffffu) : 1;
                     seq = next | 0xc0000000u;
+                } else if (sdma) {
+                    const uint32_t next = ((sdmaSeqSubmitted + 1) & 0x3fffffffu) ? ((sdmaSeqSubmitted + 1) & 0x3fffffffu) : 1;
+                    seq = next | 0x40000000u;
                 }
                 // The graphics block stays awake until the wait returns. Navi 33 asked the
                 // SMU to disallow GFXOFF at boot, so it does not need this.
                 if (!gpuOwner->navi33Card) rn_gc_safe_mode(&gpuOwner->gpu, 1);
-                int r = vcn ? rn_vcn4_submit_ib_ex(&gpuOwner->gpu, &gpuOwner->vcnRing, chain[0].va, chain[0].dwords,
-                                                   gpuOwner->bos[fenceIdx].gpuVa + 16, seq, submitVmid,
-                                                   gpuOwner->navi33IrqOwner ? 1 : 0)
-                            : gfx ? rn_gfx_submit_chain(&gpuOwner->gpu, chain, ibCount, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, submitVmid, gpuOwner->navi33GfxIrq)
-                            : gpuOwner->navi33Card
-                                ? rn_compute_submit_chain(&gpuOwner->gpu, 0, rn_mes::kComputeBlock, rn_mes::kComputeRingBytes, chain, ibCount, gpuOwner->bos[fenceIdx].gpuVa, seq, submitVmid)
-                                : rn_compute_submit_ib(&gpuOwner->gpu, kRNVramMcBase, gpuOwner->computeRingOff, 4096, chain[0].va, chain[0].dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, submitVmid);
-                if (r == -EAGAIN && !gfx && !vcn && !gpuOwner->navi33Card) {         // the ring stayed full for about 2 s: the queue is not draining, it is stuck
+                int r = sdma ? rn_navi33_sdma_submit_ib(&gpuOwner->gpu, &gpuOwner->navi33SdmaQueue, chain[0].va, chain[0].dwords,
+                                                        gpuOwner->bos[fenceIdx].gpuVa + 24, seq, submitVmid,
+                                                        gpuOwner->navi33IrqOwner ? 1 : 0)
+                             : vcn ? rn_vcn4_submit_ib_ex(&gpuOwner->gpu, &gpuOwner->vcnRing, chain[0].va, chain[0].dwords,
+                                                          gpuOwner->bos[fenceIdx].gpuVa + 16, seq, submitVmid,
+                                                          gpuOwner->navi33IrqOwner ? 1 : 0)
+                             : gfx ? rn_gfx_submit_chain(&gpuOwner->gpu, chain, ibCount, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, submitVmid, gpuOwner->navi33GfxIrq)
+                             : gpuOwner->navi33Card
+                                 ? rn_compute_submit_chain(&gpuOwner->gpu, 0, rn_mes::kComputeBlock, rn_mes::kComputeRingBytes, chain, ibCount, gpuOwner->bos[fenceIdx].gpuVa, seq, submitVmid)
+                                 : rn_compute_submit_ib(&gpuOwner->gpu, kRNVramMcBase, gpuOwner->computeRingOff, 4096, chain[0].va, chain[0].dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, submitVmid);
+                if (r == -EAGAIN && !gfx && !vcn && !sdma && !gpuOwner->navi33Card) {         // the ring stayed full for about 2 s: the queue is not draining, it is stuck
                     uint32_t info[4];
                     const int rr = gpuOwner->resetQueue(info);
                     IOLog("RedNavi: ring full and not draining, queue reset: %d (step %u)\n", rr, info[0]);
@@ -7548,7 +7574,8 @@ public:
                     if (rr == 0) r = rn_gfx_submit_chain(&gpuOwner->gpu, chain, ibCount, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, submitVmid, gpuOwner->navi33GfxIrq);
                 }
                 if (r == 0) {
-                    if (vcn) vcnSeqSubmitted = seq;
+                    if (sdma) sdmaSeqSubmitted = seq;
+                    else if (vcn) vcnSeqSubmitted = seq;
                     else if (gfx) {
                         gfxSeqSubmitted = seq;
                         lastGfxSubmitEpoch = ++gpuOwner->gfxSubmitEpoch;
@@ -7592,16 +7619,18 @@ public:
             if (sized(args, sizeof(rn_uc_wait_seq), sizeof(rn_uc_wait_seq_result)) && !controlOnly) {
                 const rn_uc_wait_seq *in = static_cast<const rn_uc_wait_seq *>(args->structureInput);
                 const uint32_t ring = seqRing(in->seq);
-                const uint32_t submitted = ring == 2u ? vcnSeqSubmitted : (ring == 1u ? gfxSeqSubmitted : seqSubmitted);
-                const uint32_t seqMask = ring == 0u ? 0x7fffffffu : 0x3fffffffu;
-                const uint32_t seqHalf = ring == 0u ? 0x40000000u : 0x20000000u;
+                const uint32_t submitted = ring == 3u ? sdmaSeqSubmitted
+                                         : ring == 2u ? vcnSeqSubmitted
+                                         : (ring == 1u ? gfxSeqSubmitted : seqSubmitted);
+                const uint32_t seqMask = 0x3fffffffu;
+                const uint32_t seqHalf = 0x20000000u;
                 if (!submitted || (in->seq & seqMask) == 0 || ((submitted - in->seq) & seqMask) >= seqHalf || fenceIdx < 0) break;   // never submitted
                 const uint32_t timeout = in->timeout_ms > 10000 ? 10000 : in->timeout_ms;
                 const uint64_t timeoutNs = static_cast<uint64_t>(timeout) * 1000000ull;
                 const uint64_t startNs = rn_now_ns();
                 const uint32_t fence0 = fenceWord(ring);
                 const bool irqWait = gpuOwner->navi33IrqOwner &&
-                                     (ring == 0u || ring == 2u || (ring == 1u && gpuOwner->navi33GfxIrq));
+                                     (ring == 0u || ring == 2u || ring == 3u || (ring == 1u && gpuOwner->navi33GfxIrq));
                 const rn_navi33::irq_owner::WaitPlan plan = rn_navi33::irq_owner::waitPlan(irqWait, gpuOwner->navi33IrqPlatform);
                 CompletionWait irq = completionWait(irqWait && plan.watchPlatform);
                 uint32_t servedByIrq = 0;
@@ -7646,15 +7675,15 @@ public:
                 if (waitAborted) { rc = kIOReturnAborted; break; }
                 rn_uc_wait_seq_result *o = static_cast<rn_uc_wait_seq_result *>(args->structureOutput);
                 memset(o, 0, sizeof(*o));
-                const bool needLostRange = (!gpuOwner->navi33Card || gpuOwner->navi33HangResetEnabled) && ring <= 2u;
+                const bool needLostRange = (!gpuOwner->navi33Card || gpuOwner->navi33HangResetEnabled) && ring <= 3u;
                 if (needLostRange) IOLockLock(gpuOwner->queueLock);
                 o->signaled = fenceWord(ring);
                 o->reached = seqDone(o->signaled, in->seq);
                 if (!o->reached) servedByIrq = 0;
                 o->served_by_irq = servedByIrq;
                 if (needLostRange) {
-                    const uint32_t from = ring == 2u ? vcnLostFrom : (ring == 1u ? gfxLostFrom : lostFrom);
-                    const uint32_t to = ring == 2u ? vcnLostTo : (ring == 1u ? gfxLostTo : lostTo);
+                    const uint32_t from = ring == 3u ? sdmaLostFrom : (ring == 2u ? vcnLostFrom : (ring == 1u ? gfxLostFrom : lostFrom));
+                    const uint32_t to = ring == 3u ? sdmaLostTo : (ring == 2u ? vcnLostTo : (ring == 1u ? gfxLostTo : lostTo));
                     if (o->reached && static_cast<int32_t>(in->seq - from) >= 0 && static_cast<int32_t>(to - in->seq) >= 0) o->status = RN_UC_SEQ_LOST;
                     IOLockUnlock(gpuOwner->queueLock);
                 }
@@ -8036,6 +8065,8 @@ public:
                     o->caps |= RN_CAP_VA_MTYPE_UC;
                 if (gpuOwner->navi33Card)
                     o->caps |= RN_CAP_COMPUTE_CHAIN;
+                if (gpuOwner->navi33Card && gpuOwner->sdmaUserEnabled && gpuOwner->sdmaQueueOk && vmCapable())
+                    o->caps |= RN_CAP_SDMA;
                 rc = kIOReturnSuccess;
             }
             break;
@@ -8191,15 +8222,22 @@ public:
                     if (!admin) { rc = kIOReturnNotPrivileged; break; }
                     if (gpuOwner->navi33HangResetEnabled) {
                         const uint32_t targetRing = args->structureInputSize != 0 ? *static_cast<const uint32_t *>(args->structureInput) : 0u;
-                        if (targetRing > 2u || (targetRing == 1u && !gpuOwner->gfxQueueOk) || (targetRing == 2u && !gpuOwner->vcnQueueOk)) break;
+                        if (targetRing > 3u || (targetRing == 1u && !gpuOwner->gfxQueueOk) ||
+                            (targetRing == 2u && !gpuOwner->vcnQueueOk) ||
+                            (targetRing == 3u && !(gpuOwner->sdmaUserEnabled && gpuOwner->sdmaQueueOk))) break;
                         uint32_t info[4]{};
                         IOLockLock(gpuOwner->queueLock);
                         const int rr = gpuOwner->resetNavi33Ring(targetRing, info);
                         o->status = rr == 0 ? 0u : (info[0] ? info[0] : 0xffu);
-                        o->resets = targetRing == 2u ? gpuOwner->vcnQueueResets
+                        o->resets = targetRing == 3u ? gpuOwner->sdmaQueueResets
+                                  : targetRing == 2u ? gpuOwner->vcnQueueResets
                                   : (targetRing == 1u ? gpuOwner->gfxQueueResets : gpuOwner->navi33QueueResets);
-                        o->lost_from = targetRing == 2u ? vcnLostFrom : (targetRing == 1u ? gfxLostFrom : lostFrom);
-                        o->lost_to = targetRing == 2u ? vcnLostTo : (targetRing == 1u ? gfxLostTo : lostTo);
+                        o->lost_from = targetRing == 3u ? sdmaLostFrom
+                                     : targetRing == 2u ? vcnLostFrom
+                                     : (targetRing == 1u ? gfxLostFrom : lostFrom);
+                        o->lost_to = targetRing == 3u ? sdmaLostTo
+                                   : targetRing == 2u ? vcnLostTo
+                                   : (targetRing == 1u ? gfxLostTo : lostTo);
                         IOLockUnlock(gpuOwner->queueLock);
                         rc = kIOReturnSuccess;
                         break;
@@ -8520,8 +8558,10 @@ int RedNaviProbe::resetGfxQueue(uint32_t info[4]) {
 int RedNaviProbe::resetNavi33Ring(uint32_t ring, uint32_t info[4]) {
     memset(info, 0, 4 * sizeof(uint32_t));
     using namespace rn_navi33::hang_recovery;
-    const QueueKind kind = (ring == 2u) ? QueueKind::Vcn : (ring == 1u ? QueueKind::Gfx : QueueKind::Compute);
-    const ResetPlan plan = planReset(kind, navi33HangResetEnabled, navi33NativeReady, vcnQueueOk);
+    const QueueKind kind = (ring == 3u) ? QueueKind::Sdma
+                         : (ring == 2u) ? QueueKind::Vcn
+                         : (ring == 1u ? QueueKind::Gfx : QueueKind::Compute);
+    const ResetPlan plan = planReset(kind, navi33HangResetEnabled, navi33NativeReady, vcnQueueOk, sdmaQueueOk);
     if (!plan.allowed) { info[0] = RN_UC_RESET_UNSUPPORTED; return -ENOTSUP; }
     const uint64_t nowNs = rn_now_ns();
     if (!navi33HangStorm.canAttempt(nowNs)) { info[0] = 0xfdu; return -EBUSY; }
@@ -8532,7 +8572,9 @@ int RedNaviProbe::resetNavi33Ring(uint32_t ring, uint32_t info[4]) {
         IOAccelRedNaviClient *c = clients[i];
         if (!c || c->fenceIdx < 0) continue;
         before[i] = c->fenceWord(ring);
-        const uint32_t sub = ring == 2u ? c->vcnSeqSubmitted : (ring == 1u ? c->gfxSeqSubmitted : c->seqSubmitted);
+        const uint32_t sub = ring == 3u ? c->sdmaSeqSubmitted
+                           : ring == 2u ? c->vcnSeqSubmitted
+                           : (ring == 1u ? c->gfxSeqSubmitted : c->seqSubmitted);
         inFlight[i] = (sub != 0u) && !c->reached(sub);
     }
 
@@ -8540,6 +8582,14 @@ int RedNaviProbe::resetNavi33Ring(uint32_t ring, uint32_t info[4]) {
     if (plan.useVcnSoftReset) {
         rr = rn_vcn4_soft_reset(&gpu, &vcnRing);
         if (rr == 0) vcnQueueResets++;
+    } else if (plan.useSdmaReset) {
+        if (sdmaWorkspaceIdx >= 0 && navi33SdmaQueue.workspace_cpu) {
+            rn_navi33_sdma_queue_unmap(&gpu, &navi33SdmaQueue);
+            rr = rn_navi33_sdma_queue_map(&gpu, &navi33SdmaQueue, &navi33SdmaRes);
+            sdmaQueueOk = (rr == 0 && navi33SdmaRes.ok != 0);
+            if (sdmaQueueOk) { sdmaQueueResets++; rr = 0; }
+            else { info[0] = navi33SdmaRes.step ? navi33SdmaRes.step : 0xfe; if (rr == 0) rr = -EIO; }
+        }
     } else if (plan.useMesReset) {
         rr = rn_navi33_mes_reset_queue(&gpu, ring == 1u ? 1 : 0, info);
         if (rr == 0) {
@@ -8564,6 +8614,7 @@ int RedNaviProbe::resetNavi33Ring(uint32_t ring, uint32_t info[4]) {
         if (ring != 0u && c->seqSubmitted != 0u && !c->reached(c->seqSubmitted)) otherRingsIdle = false;
         if (ring != 1u && c->gfxSeqSubmitted != 0u && !c->reached(c->gfxSeqSubmitted)) otherRingsIdle = false;
         if (ring != 2u && c->vcnSeqSubmitted != 0u && !c->reached(c->vcnSeqSubmitted)) otherRingsIdle = false;
+        if (ring != 3u && c->sdmaSeqSubmitted != 0u && !c->reached(c->sdmaSeqSubmitted)) otherRingsIdle = false;
     }
     if (plan.untaintVmids && otherRingsIdle && boLock) {
         RNLockGuard bg(boLock);
@@ -8594,7 +8645,11 @@ int RedNaviProbe::resetNavi33Ring(uint32_t ring, uint32_t info[4]) {
         if (c->fenceIdx < 0 || !bos[c->fenceIdx].md) continue;
         uint8_t *fp = static_cast<uint8_t *>(bos[c->fenceIdx].md->getBytesNoCopy());
         if (!fp) continue;
-        if (ring == 2u) {
+        if (ring == 3u) {
+            c->sdmaLostFrom = ((before[i] + 1u) & 0x3fffffffu) | 0x40000000u;
+            c->sdmaLostTo = c->sdmaSeqSubmitted;
+            *reinterpret_cast<volatile uint32_t *>(fp + 24) = c->sdmaSeqSubmitted;
+        } else if (ring == 2u) {
             c->vcnLostFrom = ((before[i] + 1u) & 0x3fffffffu) | 0xc0000000u;
             c->vcnLostTo = c->vcnSeqSubmitted;
             *reinterpret_cast<volatile uint32_t *>(fp + 16) = c->vcnSeqSubmitted;
@@ -8603,7 +8658,7 @@ int RedNaviProbe::resetNavi33Ring(uint32_t ring, uint32_t info[4]) {
             c->gfxLostTo = c->gfxSeqSubmitted;
             *reinterpret_cast<volatile uint32_t *>(fp + 8) = c->gfxSeqSubmitted;
         } else {
-            c->lostFrom = (before[i] + 1u) & 0x7fffffffu;
+            c->lostFrom = (before[i] + 1u) & 0x3fffffffu;
             c->lostTo = c->seqSubmitted;
             *reinterpret_cast<volatile uint32_t *>(fp) = c->seqSubmitted;
         }

@@ -121,6 +121,7 @@ struct rn_uc_info {
 #define RN_CAP_DCN_ASYNC_FENCE 256u // RN_UC_DCN_FINISH accepts RN_DCN_FINISH_PENDING_GPU (EOP-armed async flip)
 #define RN_CAP_VA_MTYPE_UC 512u    // RN_UC_VA_MAP honors RN_VA_MAP_MTYPE_UC (default host GTT is MTYPE_NC)
 #define RN_CAP_COMPUTE_CHAIN 1024u // RN_UC_SUBMIT accepts ib_count 1..RN_UC_SUBMIT_MAX_IB on compute queue
+#define RN_CAP_SDMA 2048u          // RN_UC_SUBMIT accepts RN_SUBMIT_SDMA on SDMA 6.0.2 ring 0 (opt-in via rednavi_navi33_sdma_user=1)
 
 struct rn_uc_caps {
     uint32_t caps;            // bitmask of RN_CAP_*
@@ -150,7 +151,7 @@ struct rn_uc_caps {
 // not a handle of the connection: the driver owns it and every connection may
 // map it.
 #define RN_UC_MEMORY_COMPUTE_OUT 0x8000u
-// Read-only mapping of this connection's 4 KB fence page (dword 0 compute, dword 2 graphics, dword 4 VCN).
+// Read-only mapping of this connection's 4 KB fence page (dword 0 compute, dword 2 graphics, dword 4 VCN, dword 6 SDMA).
 #define RN_UC_MEMORY_FENCE_PAGE  0x8001u
 // Notification port type for IOConnectSetNotificationPort: wakes on GPU EOP / queue completion.
 #define RN_UC_NOTIFY_FENCE       0u
@@ -393,12 +394,14 @@ typedef struct drm_amdgpu_cs_chunk_syncobj_ref rn_uc_sync_ref;
 
 #define RN_UC_SUBMIT_SYNC_MAX 8
 // rn_uc_submit.flags:
-//   0             compute queue (sequence numbers have bit 31 clear, fence at dword 0)
-//   RN_SUBMIT_GFX graphics queue (sequence numbers carry 0x80000000, bit 30 clear, fence at dword 2)
-//   RN_SUBMIT_VCN VCN 4.0 unified video queue (sequence numbers carry 0xc0000000, fence at dword 4; opt-in via rednavi_navi33_vcn=1)
+//   0              compute queue (bits 31:30 == 00, fence at dword 0)
+//   RN_SUBMIT_GFX  graphics queue (bits 31:30 == 10 / 0x80000000, fence at dword 2)
+//   RN_SUBMIT_VCN  VCN 4.0 unified video queue (bits 31:30 == 11 / 0xc0000000, fence at dword 4; opt-in via rednavi_navi33_vcn=1)
+//   RN_SUBMIT_SDMA SDMA 6.0.2 transfer queue (bits 31:30 == 01 / 0x40000000, fence at dword 6; opt-in via rednavi_navi33_sdma_user=1)
 // Work on different queues is not ordered: wait for the sequence number (or a syncobj it signals) before depending on it.
-#define RN_SUBMIT_GFX 1u
-#define RN_SUBMIT_VCN 2u
+#define RN_SUBMIT_GFX  1u
+#define RN_SUBMIT_VCN  2u
+#define RN_SUBMIT_SDMA 4u
 
 // The IBs of one job. On Linux the preamble and the command stream are one job: amdgpu_sched_run_job writes every IB of the chain into the
 // ring under one lock, so that nothing of another client can come between them. Here they are one job too: one frame, one CONTEXT_CONTROL

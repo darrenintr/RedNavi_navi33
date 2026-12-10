@@ -147,11 +147,22 @@ static void rn_mtl_default_sample_positions(MTLSamplePosition *positions, NSUInt
         if (numMappings > avail) numMappings = (uint32_t)avail;
         const MTLMapIndirectArguments *args = (const MTLMapIndirectArguments *)(raw + 4u);
         NSString *err = nil;
-        for (uint32_t i = 0; i < numMappings; i++) {
-            int rc = rn_vk_sparse_bind_image(vk, texture->img, args[i].mipMapLevel, args[i].sliceId,
-                args[i].regionOriginX, args[i].regionOriginY, args[i].regionOriginZ,
-                args[i].regionSizeWidth, args[i].regionSizeHeight, args[i].regionSizeDepth, map);
-            if (rc) { err = @"Sparse texture indirect mapping failed"; break; }
+        if (numMappings > 0) {
+            rn_vk_sparse_region *regs = calloc(numMappings, sizeof(*regs));
+            if (!regs) {
+                err = @"Out of memory batching indirect sparse mappings";
+            } else {
+                for (uint32_t i = 0; i < numMappings; i++) {
+                    regs[i] = (rn_vk_sparse_region){
+                        .mip = args[i].mipMapLevel, .slice = args[i].sliceId,
+                        .tx = args[i].regionOriginX, .ty = args[i].regionOriginY, .tz = args[i].regionOriginZ,
+                        .tw_cnt = args[i].regionSizeWidth, .th_cnt = args[i].regionSizeHeight, .td_cnt = args[i].regionSizeDepth,
+                    };
+                }
+                if (rn_vk_sparse_bind_batch(vk, texture->img, regs, numMappings, map))
+                    err = @"Sparse texture indirect mapping failed";
+                free(regs);
+            }
         }
         if (staging) rn_vk_buffer_destroy(vk, staging);
         return err;

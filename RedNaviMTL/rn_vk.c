@@ -43,7 +43,7 @@
     X(CreateComputePipelines) X(DestroyPipeline) \
     X(CreateDescriptorPool) X(DestroyDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) X(CreateCommandPool) \
     X(DestroyCommandPool) X(AllocateCommandBuffers) X(FreeCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) X(ResetCommandBuffer) X(CmdBindPipeline) X(CmdBindDescriptorSets) \
-    X(CmdPushConstants) X(CmdDispatch) X(CmdDispatchIndirect) X(CmdPipelineBarrier) X(CreateFence) X(DestroyFence) X(ResetFences) X(WaitForFences) X(QueueSubmit) X(ResetDescriptorPool) \
+    X(CmdPushConstants) X(CmdDispatch) X(CmdDispatchIndirect) X(CmdPipelineBarrier) X(CreateFence) X(DestroyFence) X(ResetFences) X(WaitForFences) X(CreateSemaphore) X(DestroySemaphore) X(QueueSubmit) X(ResetDescriptorPool) \
     X(CreateQueryPool) X(DestroyQueryPool) X(CmdResetQueryPool) X(CmdWriteTimestamp) X(CmdBeginQuery) X(CmdEndQuery) X(CmdCopyQueryPoolResults) X(GetQueryPoolResults) \
     X(CreateImage) X(DestroyImage) X(GetImageMemoryRequirements) X(GetImageSubresourceLayout) X(BindImageMemory) X(CreateImageView) X(DestroyImageView) X(CreateSampler) X(DestroySampler) \
     X(GetImageSparseMemoryRequirements) X(QueueBindSparse) \
@@ -271,6 +271,9 @@ struct rn_vk {
     int dynamicRenderingLocalRead;             // Vulkan 1.4 dynamicRenderingLocalRead / VK_KHR_dynamic_rendering_local_read
     int dynamicRenderingUnusedAttachments;     // VK_EXT_dynamic_rendering_unused_attachments available
     int sync2;                                 // Vulkan 1.3 synchronization2 / vkCmdPipelineBarrier2 available
+    int queueSubmit2;                          // Vulkan 1.3 vkQueueSubmit2 available
+    int timelineSemaphore;                     // Vulkan 1.2 timelineSemaphore available
+    VkSemaphore submitTimeline;                // monotonic GPU submission timeline (value == submitted serial)
     int hostimport;                            // the device has VK_EXT_external_memory_host: host memory (an IOSurface's) can back an image
     int pushDescriptor;                        // VK_KHR_push_descriptor enabled
     uint32_t maxPushDescriptors;
@@ -423,6 +426,10 @@ struct rn_vk {
     PFN_vkCmdSetRenderingAttachmentLocations CmdSetRenderingAttachmentLocations;
     PFN_vkCmdSetRenderingInputAttachmentIndices CmdSetRenderingInputAttachmentIndices;
     PFN_vkCmdPipelineBarrier2 CmdPipelineBarrier2;
+    PFN_vkQueueSubmit2 QueueSubmit2;
+    PFN_vkWaitSemaphores WaitSemaphores;
+    PFN_vkSignalSemaphore SignalSemaphore;
+    PFN_vkGetSemaphoreCounterValue GetSemaphoreCounterValue;
     PFN_vkGetCalibratedTimestampsKHR GetCalibratedTimestamps;
     atomic_int calibratedTimestampsFailed;
     PFN_vkCmdPushDescriptorSetKHR CmdPushDescriptorSetKHR;
@@ -2122,6 +2129,8 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
         want12.vulkanMemoryModel = layer.vulkanMemoryModel;
         want12.vulkanMemoryModelDeviceScope = layer.vulkanMemoryModel ? layer.vulkanMemoryModelDeviceScope : 0;
         want12.shaderSubgroupExtendedTypes = layer.shaderSubgroupExtendedTypes;
+        const char *noTl = getenv("RN_VK_NO_TIMELINE_SEMAPHORE");
+        want12.timelineSemaphore = (!noTl || strcmp(noTl, "1") != 0) ? layer.timelineSemaphore : VK_FALSE;
     }
     vk->descriptorIndexing = (want12.descriptorIndexing && want12.runtimeDescriptorArray &&
         want12.descriptorBindingPartiallyBound && want12.descriptorBindingSampledImageUpdateAfterBind &&
@@ -2133,7 +2142,7 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
         want12.scalarBlockLayout || want12.storageBuffer8BitAccess || want12.drawIndirectCount || want12.hostQueryReset ||
         want12.uniformAndStorageBuffer8BitAccess || want12.storagePushConstant8 || want12.shaderBufferInt64Atomics ||
         want12.shaderSharedInt64Atomics || want12.bufferDeviceAddress || want12.vulkanMemoryModel ||
-        want12.vulkanMemoryModelDeviceScope || want12.shaderSubgroupExtendedTypes;
+        want12.vulkanMemoryModelDeviceScope || want12.shaderSubgroupExtendedTypes || want12.timelineSemaphore;
     VkPhysicalDeviceVulkan13Features want13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     if (core13) {
         want13.robustImageAccess = layer13.robustImageAccess;
@@ -2823,6 +2832,37 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
             if (!vk->CmdPipelineBarrier2)
                 vk->CmdPipelineBarrier2 = (PFN_vkCmdPipelineBarrier2)vk->GetDeviceProcAddr(vk->dev, "vkCmdPipelineBarrier2KHR");
             vk->sync2 = vk->CmdPipelineBarrier2 != NULL;
+            vk->QueueSubmit2 = (PFN_vkQueueSubmit2)vk->GetDeviceProcAddr(vk->dev, "vkQueueSubmit2");
+            if (!vk->QueueSubmit2)
+                vk->QueueSubmit2 = (PFN_vkQueueSubmit2)vk->GetDeviceProcAddr(vk->dev, "vkQueueSubmit2KHR");
+            vk->queueSubmit2 = (vk->sync2 && vk->QueueSubmit2 != NULL) ? 1 : 0;
+        }
+    }
+    if (devHasFeatureChain && core12 && want12.timelineSemaphore) {
+        vk->WaitSemaphores = (PFN_vkWaitSemaphores)vk->GetDeviceProcAddr(vk->dev, "vkWaitSemaphores");
+        if (!vk->WaitSemaphores)
+            vk->WaitSemaphores = (PFN_vkWaitSemaphores)vk->GetDeviceProcAddr(vk->dev, "vkWaitSemaphoresKHR");
+        vk->SignalSemaphore = (PFN_vkSignalSemaphore)vk->GetDeviceProcAddr(vk->dev, "vkSignalSemaphore");
+        if (!vk->SignalSemaphore)
+            vk->SignalSemaphore = (PFN_vkSignalSemaphore)vk->GetDeviceProcAddr(vk->dev, "vkSignalSemaphoreKHR");
+        vk->GetSemaphoreCounterValue = (PFN_vkGetSemaphoreCounterValue)vk->GetDeviceProcAddr(vk->dev, "vkGetSemaphoreCounterValue");
+        if (!vk->GetSemaphoreCounterValue)
+            vk->GetSemaphoreCounterValue = (PFN_vkGetSemaphoreCounterValue)vk->GetDeviceProcAddr(vk->dev, "vkGetSemaphoreCounterValueKHR");
+        if (vk->CreateSemaphore && vk->DestroySemaphore && vk->WaitSemaphores && vk->GetSemaphoreCounterValue) {
+            VkSemaphoreTypeCreateInfo stci = {
+                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+                .initialValue = 0,
+            };
+            VkSemaphoreCreateInfo sci = {
+                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+                .pNext = &stci,
+            };
+            if (vk->CreateSemaphore(vk->dev, &sci, NULL, &vk->submitTimeline) == VK_SUCCESS) {
+                vk->timelineSemaphore = 1;
+            } else {
+                vk->submitTimeline = VK_NULL_HANDLE;
+            }
         }
     }
     if (vk->meshShader) {
@@ -3047,6 +3087,10 @@ void rn_vk_close(rn_vk *vk) {
     for (unsigned i = 0; i < vk->fenceCacheCount; i++)
         if (vk->fenceCache[i]) vk->DestroyFence(vk->dev, vk->fenceCache[i], NULL);
     vk->fenceCacheCount = 0;
+    if (vk->submitTimeline && vk->DestroySemaphore) {
+        vk->DestroySemaphore(vk->dev, vk->submitTimeline, NULL);
+        vk->submitTimeline = VK_NULL_HANDLE;
+    }
     sampler_cache_clear(vk);
     rn_vk_bindless_destroy(vk);
     pipecache_close(vk);
@@ -4529,6 +4573,41 @@ int rn_vk_supports_atomic_float(const rn_vk *vk) { return vk && vk->atomicFloat 
 int rn_vk_supports_depth_clip_enable(const rn_vk *vk) { return vk && vk->depthClipEnable != 0; }
 int rn_vk_supports_custom_border_color(const rn_vk *vk) { return vk && vk->customBorderColor != 0; }
 int rn_vk_supports_subgroup_ext(const rn_vk *vk) { return vk && vk->subgroupExt != 0; }
+int rn_vk_supports_timeline_semaphore(const rn_vk *vk) { return vk && vk->timelineSemaphore != 0 && vk->submitTimeline != VK_NULL_HANDLE; }
+int rn_vk_supports_queue_submit2(const rn_vk *vk) { return vk && vk->queueSubmit2 != 0 && vk->QueueSubmit2 != NULL; }
+uint64_t rn_vk_submitted_serial(const rn_vk *vk) { return vk ? __atomic_load_n(&vk->submitted, __ATOMIC_ACQUIRE) : 0; }
+uint64_t rn_vk_completed_serial(const rn_vk *vk) { return vk ? __atomic_load_n(&vk->completed, __ATOMIC_ACQUIRE) : 0; }
+int rn_vk_wait_timeline_serial(rn_vk *vk, uint64_t serial, uint64_t timeout_ns) {
+    if (!vk) return 1;
+    if (serial == 0) return 0;
+    if (__atomic_load_n(&vk->completed, __ATOMIC_ACQUIRE) >= serial) return 0;
+    if (!vk->timelineSemaphore || vk->submitTimeline == VK_NULL_HANDLE ||
+        !vk->GetSemaphoreCounterValue || !vk->WaitSemaphores)
+        return 1;
+    if (atomic_load_explicit(&vk->deviceFailed, memory_order_acquire) ||
+        atomic_load_explicit(&vk->quarantined, memory_order_acquire))
+        return 1;
+    uint64_t val = 0;
+    if (vk->GetSemaphoreCounterValue(vk->dev, vk->submitTimeline, &val) == VK_SUCCESS && val >= serial) {
+        uint64_t cur = __atomic_load_n(&vk->completed, __ATOMIC_ACQUIRE);
+        while (val > cur && !__atomic_compare_exchange_n(&vk->completed, &cur, val, 1, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
+        return 0;
+    }
+    VkSemaphoreWaitInfo wi = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+        .semaphoreCount = 1,
+        .pSemaphores = &vk->submitTimeline,
+        .pValues = &serial,
+    };
+    VkResult wr = vk->WaitSemaphores(vk->dev, &wi, timeout_ns);
+    if (wr == VK_SUCCESS) {
+        uint64_t cur = __atomic_load_n(&vk->completed, __ATOMIC_ACQUIRE);
+        while (serial > cur && !__atomic_compare_exchange_n(&vk->completed, &cur, serial, 1, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
+        return 0;
+    }
+    if (wr == VK_ERROR_DEVICE_LOST) atomic_store_explicit(&vk->deviceFailed, 1, memory_order_release);
+    return 1;
+}
 int rn_vk_supports_rw_texture_tier2(const rn_vk *vk) { return vk && vk->rwTextureTier2 != 0; }
 uint64_t rn_vk_device_local_memory_bytes(const rn_vk *vk) { return vk ? vk->deviceLocalMemoryBytes : 0; }
 uint32_t rn_vk_max_uab_samplers(const rn_vk *vk) { return vk ? vk->maxUabSamplers : 0; }
@@ -9006,19 +9085,42 @@ int rn_vk_try_recover(rn_vk *vk) {
 
 static VkResult submit_command(rn_vk *vk, const char *path, VkCommandBuffer cb,
                                VkFence fence, uint64_t *serial) {
-    VkSubmitInfo info = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1,
-                         .pCommandBuffers = &cb};
     const uint64_t prevSub = __atomic_load_n(&vk->submitted, __ATOMIC_RELAXED);
+    const uint64_t nextSub = prevSub + 1;
     if (vk->retireInit) {
         pthread_mutex_lock(&vk->retireLock);
-        vk->retireSubmitted = prevSub + 1;
+        vk->retireSubmitted = nextSub;
         pthread_mutex_unlock(&vk->retireLock);
     }
     uint64_t start = rn_profile_start();
-    VkResult result = vk->QueueSubmit(vk->queue, 1, &info, fence);
+    VkResult result;
+    if (vk->queueSubmit2 && vk->QueueSubmit2) {
+        VkCommandBufferSubmitInfo cbi = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+            .commandBuffer = cb,
+        };
+        VkSemaphoreSubmitInfo sig = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            .semaphore = vk->submitTimeline,
+            .value = nextSub,
+            .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        };
+        VkSubmitInfo2 si2 = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+            .commandBufferInfoCount = 1,
+            .pCommandBufferInfos = &cbi,
+            .signalSemaphoreInfoCount = (vk->timelineSemaphore && vk->submitTimeline != VK_NULL_HANDLE) ? 1u : 0u,
+            .pSignalSemaphoreInfos = (vk->timelineSemaphore && vk->submitTimeline != VK_NULL_HANDLE) ? &sig : NULL,
+        };
+        result = vk->QueueSubmit2(vk->queue, 1, &si2, fence);
+    } else {
+        VkSubmitInfo info = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1,
+                             .pCommandBuffers = &cb};
+        result = vk->QueueSubmit(vk->queue, 1, &info, fence);
+    }
     uint64_t curSub = prevSub;
     if (result == VK_SUCCESS) {
-        curSub = prevSub + 1;
+        curSub = nextSub;
         __atomic_store_n(&vk->submitted, curSub, __ATOMIC_RELEASE);
         *serial = curSub;
         if (submitObserver.accepted) submitObserver.accepted(submitObserver.context);

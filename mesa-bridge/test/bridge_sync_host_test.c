@@ -221,6 +221,11 @@ static kern_return_t mock_call(mach_port_t connection, uint32_t selector, const 
          *(struct rn_uc_submit_result *)output = (struct rn_uc_submit_result){0xc0000000u | ++submits, 0};
          return reply;
       }
+      if (submit->flags == RN_SUBMIT_SDMA) {
+         assert(submit->ib_dwords == 16 && (submit->ib_va & 31ull) == 0);
+         *(struct rn_uc_submit_result *)output = (struct rn_uc_submit_result){0x40000000u | ++submits, 0};
+         return reply;
+      }
       assert(submit->flags == RN_SUBMIT_GFX && submit->ib_dwords == 16);
       if (!mock_relax_gfx_chain_check) {
          // The chain of a job: the preamble and the command stream are one submit, so that no job of another client can come between them.
@@ -969,6 +974,77 @@ int main(void)
       assert(dev1.sync.timeline_wait(&dev1.sync, &th2, &pt, 1, 0, RN_UC_SYNCOBJ_WAIT_ALL, &first) == 0 && wait_calls == 1);
       assert(dev1.sync.destroy(&dev1.sync, th2) == 0);
 
+      dev1.fence_page = NULL;
+      trace_sync = saved_trace;
+   }
+
+   /* SDMA6 submit (ring 3, 0x40000000, fence dword 6) + per-BO ac_drm_bo_wait_for_idle via AMDGPU_CHUNK_ID_BO_HANDLES */
+   {
+      const bool saved_trace = trace_sync;
+      trace_sync = false;
+      uint32_t fp[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+      dev1.fence_page = fp;
+      memset(dev1.last_submitted_seq, 0, sizeof(dev1.last_submitted_seq));
+      memset(dev1.untracked_seq, 0, sizeof(dev1.untracked_seq));
+      struct amdgpu_bo_alloc_request areq = {.alloc_size = 4096, .preferred_heap = AMDGPU_GEM_DOMAIN_GTT, .flags = 0};
+      ac_drm_bo boA = {0}, boB = {0}, boAlways = {0};
+      assert(ac_drm_bo_alloc(&dev1, &areq, &boA) == 0);
+      assert(ac_drm_bo_alloc(&dev1, &areq, &boB) == 0);
+      areq.flags = AMDGPU_GEM_CREATE_VM_ALWAYS_VALID;
+      assert(ac_drm_bo_alloc(&dev1, &areq, &boAlways) == 0);
+      assert(!boA.abo->vm_always_valid && !boB.abo->vm_always_valid && boAlways.abo->vm_always_valid);
+
+      /* Submit an SDMA IB referencing ONLY boA via AMDGPU_CHUNK_ID_BO_HANDLES -> seq 0x40000001. */
+      struct drm_amdgpu_cs_chunk_ib dib = {.ip_type = AMDGPU_HW_IP_DMA, .va_start = 0x60000, .ib_bytes = 64};
+      struct drm_amdgpu_bo_list_entry bl_entry = {.bo_handle = boA.abo->handle, .bo_priority = 0};
+      struct drm_amdgpu_bo_list_in bl_in = {
+         .operation = ~0u, .list_handle = ~0u, .bo_number = 1u,
+         .bo_info_size = sizeof(bl_entry), .bo_info_ptr = (uint64_t)(uintptr_t)&bl_entry,
+      };
+      struct drm_amdgpu_cs_chunk dchunks[] = {
+         {AMDGPU_CHUNK_ID_IB, sizeof(dib) / 4, (uintptr_t)&dib},
+         {AMDGPU_CHUNK_ID_BO_HANDLES, sizeof(bl_in) / 4, (uintptr_t)&bl_in},
+      };
+      uint64_t dseq = 0;
+      submits = 0;
+      assert(ac_drm_cs_submit_raw2(&dev1, 1, 0, 2, dchunks, &dseq) == 0 && dseq == 0x40000001u);
+      assert(dev1.last_submitted_seq[3] == 0x40000001u && dev1.untracked_seq[3] == 0u);
+
+      /* While SDMA seq 0x40000001 is still in flight:
+       *   - boB (not in BO_HANDLES) is immediately idle with 0 wait syscalls!
+       *   - boA IS busy (timeout=0 -> 1 wait_seq call returning not reached).
+       *   - boAlways (VM_ALWAYS_VALID) IS busy because every CS implicitly fences it. */
+      bool busy = true;
+      mock_relax_wait_seq_check = true;
+      mock_wait_seq_calls = 0;
+      assert(ac_drm_bo_wait_for_idle(&dev1, boB, 0, &busy) == 0 && !busy && mock_wait_seq_calls == 0);
+      fence = (struct rn_uc_wait_seq_result){0u, 0x40000000u, RN_UC_SEQ_DONE, 0u};
+      assert(ac_drm_bo_wait_for_idle(&dev1, boA, 0, &busy) == 0 && busy && mock_wait_seq_calls == 1 && mock_wait_seqs[0] == 0x40000001u);
+      mock_wait_seq_calls = 0;
+      assert(ac_drm_bo_wait_for_idle(&dev1, boAlways, 0, &busy) == 0 && busy && mock_wait_seq_calls == 1 && mock_wait_seqs[0] == 0x40000001u);
+
+      /* Once SDMA fence dword 6 reaches 0x40000001: boA and boAlways both become idle with 0 wait syscalls! */
+      fp[6] = 0x40000001u;
+      mock_wait_seq_calls = 0;
+      assert(ac_drm_bo_wait_for_idle(&dev1, boA, 0, &busy) == 0 && !busy && mock_wait_seq_calls == 0);
+      assert(ac_drm_bo_wait_for_idle(&dev1, boAlways, 0, &busy) == 0 && !busy && mock_wait_seq_calls == 0);
+
+      /* Untracked submit (no AMDGPU_CHUNK_ID_BO_HANDLES) conservatively fences boB as well. */
+      struct drm_amdgpu_cs_chunk untracked[] = {
+         {AMDGPU_CHUNK_ID_IB, sizeof(dib) / 4, (uintptr_t)&dib},
+      };
+      assert(ac_drm_cs_submit_raw2(&dev1, 1, 0, 1, untracked, &dseq) == 0 && dseq == 0x40000002u);
+      assert(dev1.untracked_seq[3] == 0x40000002u);
+      mock_wait_seq_calls = 0;
+      assert(ac_drm_bo_wait_for_idle(&dev1, boB, 0, &busy) == 0 && busy && mock_wait_seq_calls == 1 && mock_wait_seqs[0] == 0x40000002u);
+      fp[6] = 0x40000002u;
+      mock_wait_seq_calls = 0;
+      assert(ac_drm_bo_wait_for_idle(&dev1, boB, 0, &busy) == 0 && !busy && mock_wait_seq_calls == 0);
+
+      mock_relax_wait_seq_check = false;
+      assert(ac_drm_bo_free(&dev1, boA) == 0);
+      assert(ac_drm_bo_free(&dev1, boB) == 0);
+      assert(ac_drm_bo_free(&dev1, boAlways) == 0);
       dev1.fence_page = NULL;
       trace_sync = saved_trace;
    }

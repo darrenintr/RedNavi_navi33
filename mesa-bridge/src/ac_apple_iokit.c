@@ -74,6 +74,8 @@ struct amdgpu_bo {
    mach_vm_size_t cpu_len;
    struct rn_uc_bo_metadata meta;                             /* the metadata last pushed to the kext; meta.valid says it is set */
    bool exported;                                             /* a share token was handed out for this buffer (RN_CAP_SHARE) */
+   bool vm_always_valid;                                      /* AMDGPU_GEM_CREATE_VM_ALWAYS_VALID: implicitly fenced by every CS on this VM */
+   _Atomic uint32_t last_seq[4];                              /* last submitted seq touching this BO per ring: 0=compute, 1=gfx, 2=vcn, 3=sdma */
 };
 
 struct vamgr_seg {
@@ -109,7 +111,8 @@ struct ac_drm_device {
    uint32_t nmaps, maps_cap;
    struct rn_sync_submitted *submitted_syncs;                 /* last submitted timeline signal point per syncobj handle */
    uint32_t nsubmitted_syncs, submitted_syncs_cap;
-   uint32_t last_submitted_seq[3];                            /* last submitted seq per ring: 0=compute, 1=gfx, 2=vcn */
+   uint32_t last_submitted_seq[4];                            /* last submitted seq per ring: 0=compute, 1=gfx, 2=vcn, 3=sdma */
+   uint32_t untracked_seq[4];                                 /* last seq per ring from submits without AMDGPU_CHUNK_ID_BO_HANDLES */
    uint32_t initial_vram_lost;                                /* AMDGPU_INFO_VRAM_LOST_COUNTER at device init */
    bool vram_lost_known;
    int refs;                                                  /* the device and every clone of its sync provider (vk_device keeps one past the winsys) */
@@ -183,14 +186,27 @@ static uint64_t now_ns(void)
    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+static inline uint32_t seq_ring(uint32_t seq)
+{
+   const uint32_t tag = seq >> 30u;
+   if (tag == 0u) return 0u;
+   if (tag == 1u) return 3u;
+   return tag == 2u ? 1u : 2u;
+}
+
+static inline uint32_t seq_newer(uint32_t a, uint32_t b)
+{
+   if (a == 0u) return b;
+   if (b == 0u) return a;
+   return (((a - b) & 0x3fffffffu) < 0x20000000u) ? a : b;
+}
+
 static bool fence_seq_done(const struct ac_drm_device *dev, uint32_t seq)
 {
    if (!dev || !dev->fence_page)
       return false;
-   const uint32_t ring = (seq & 0x80000000u) ? ((seq & 0x40000000u) ? 2u : 1u) : 0u;
+   const uint32_t ring = seq_ring(seq);
    const uint32_t cur = dev->fence_page[ring * 2u];
-   if (ring == 0u)
-      return ((cur - seq) & 0x7fffffffu) < 0x40000000u;
    return ((cur - seq) & 0x3fffffffu) < 0x20000000u;
 }
 
@@ -1778,6 +1794,7 @@ int ac_drm_bo_alloc(ac_drm_device *dev, struct amdgpu_bo_alloc_request *req, ac_
    b->handle = out.handle;
    b->size = out.size;
    b->placement = out.flags;
+   b->vm_always_valid = (req->flags & AMDGPU_GEM_CREATE_VM_ALWAYS_VALID) != 0;
    if (b->placement == RN_BO_VRAM_VISIBLE)
       __atomic_fetch_add(&dev->vis_vram_used, b->size, __ATOMIC_RELAXED);
    if (bridge_debug_enabled())
@@ -2193,37 +2210,39 @@ int ac_drm_bo_query_info(ac_drm_device *dev, uint32_t bo_handle, struct amdgpu_b
    return 0;
 }
 
-/* Wait across all active rings (compute, graphics, VCN) so a buffer last touched on GFX or VCN is genuinely idle. */
+/* Per-BO idle check across active rings (compute, graphics, VCN, SDMA): non-exported,
+ * explicitly-listed BOs wait only on rings that actually touched them (plus any untracked submits). */
 int ac_drm_bo_wait_for_idle(ac_drm_device *dev, ac_drm_bo bo, uint64_t timeout_ns, bool *busy)
 {
-   (void)bo;
    if (!dev || !busy)
       return -EINVAL;
+   static const uint32_t ring_ips[4] = {
+      AMDGPU_HW_IP_COMPUTE, AMDGPU_HW_IP_GFX, AMDGPU_HW_IP_VCN_DEC, AMDGPU_HW_IP_DMA
+   };
    const uint64_t deadline = timeout_ns == AMDGPU_TIMEOUT_INFINITE ? UINT64_MAX : now_ns() + timeout_ns;
-   uint32_t seqs[3];
+   uint32_t seqs[4];
+   const bool per_bo = bo.abo && !bo.abo->vm_always_valid && !bo.abo->exported;
    pthread_mutex_lock(&dev->lock);
-   seqs[0] = dev->last_submitted_seq[0];
-   seqs[1] = dev->last_submitted_seq[1];
-   seqs[2] = dev->last_submitted_seq[2];
+   if (per_bo) {
+      for (unsigned r = 0; r < 4; r++)
+         seqs[r] = seq_newer(atomic_load_explicit(&bo.abo->last_seq[r], memory_order_acquire), dev->untracked_seq[r]);
+   } else {
+      for (unsigned r = 0; r < 4; r++)
+         seqs[r] = dev->last_submitted_seq[r];
+   }
    pthread_mutex_unlock(&dev->lock);
 
    /* Fast path for local non-exported BOs when fence_page is mapped: skip RN_UC_DIAG and
-    * return immediately when all local rings have retired on the hardware fence page. */
+    * return immediately when all relevant rings for this BO have retired on the hardware fence page. */
    if (dev->fence_page && (!bo.abo || !bo.abo->exported)) {
-      uint32_t wait_ips[3];
-      uint32_t wait_seqs[3];
+      uint32_t wait_ips[4];
+      uint32_t wait_seqs[4];
       unsigned nwaits = 0;
-      if (seqs[0] != 0u && !fence_seq_done(dev, seqs[0])) {
-         wait_ips[nwaits] = AMDGPU_HW_IP_COMPUTE;
-         wait_seqs[nwaits++] = seqs[0];
-      }
-      if (seqs[1] != 0u && !fence_seq_done(dev, seqs[1])) {
-         wait_ips[nwaits] = AMDGPU_HW_IP_GFX;
-         wait_seqs[nwaits++] = seqs[1];
-      }
-      if (seqs[2] != 0u && !fence_seq_done(dev, seqs[2])) {
-         wait_ips[nwaits] = AMDGPU_HW_IP_VCN_DEC;
-         wait_seqs[nwaits++] = seqs[2];
+      for (unsigned r = 0; r < 4; r++) {
+         if (seqs[r] != 0u && !fence_seq_done(dev, seqs[r])) {
+            wait_ips[nwaits] = ring_ips[r];
+            wait_seqs[nwaits++] = seqs[r];
+         }
       }
       if (!nwaits) {
          *busy = false;
@@ -2259,24 +2278,22 @@ int ac_drm_bo_wait_for_idle(ac_drm_device *dev, ac_drm_bo bo, uint64_t timeout_n
    if (r)
       return r;
 
-   uint32_t wait_ips[4];
-   uint32_t wait_seqs[4];
+   uint32_t wait_ips[5];
+   uint32_t wait_seqs[5];
    unsigned nwaits = 0;
-   if (d.seq_submitted != d.seq_signaled && (int32_t)(d.seq_signaled - d.seq_submitted) < 0) {
+   if (!per_bo && d.seq_submitted != d.seq_signaled && (int32_t)(d.seq_signaled - d.seq_submitted) < 0) {
       wait_ips[nwaits] = AMDGPU_HW_IP_COMPUTE;
       wait_seqs[nwaits++] = d.seq_submitted;
    }
-   if (seqs[0] != 0 && seqs[0] != d.seq_submitted && seqs[0] != d.seq_signaled) {
+   if (seqs[0] != 0 && (per_bo || (seqs[0] != d.seq_submitted && seqs[0] != d.seq_signaled))) {
       wait_ips[nwaits] = AMDGPU_HW_IP_COMPUTE;
       wait_seqs[nwaits++] = seqs[0];
    }
-   if (seqs[1] != 0) {
-      wait_ips[nwaits] = AMDGPU_HW_IP_GFX;
-      wait_seqs[nwaits++] = seqs[1];
-   }
-   if (seqs[2] != 0) {
-      wait_ips[nwaits] = AMDGPU_HW_IP_VCN_DEC;
-      wait_seqs[nwaits++] = seqs[2];
+   for (unsigned ring = 1; ring < 4; ring++) {
+      if (seqs[ring] != 0) {
+         wait_ips[nwaits] = ring_ips[ring];
+         wait_seqs[nwaits++] = seqs[ring];
+      }
    }
 
    for (unsigned i = 0; i < nwaits; i++) {
@@ -2680,7 +2697,8 @@ int ac_drm_cs_query_fence_status(ac_drm_device *dev, uint32_t ctx_id, uint32_t i
 {
    (void)ctx_id; (void)ip_instance; (void)ring;
    const bool valid_ip = ip_type == AMDGPU_HW_IP_COMPUTE || ip_type == AMDGPU_HW_IP_GFX ||
-                         ip_type == AMDGPU_HW_IP_VCN_ENC || ip_type == AMDGPU_HW_IP_VCN_DEC;
+                         ip_type == AMDGPU_HW_IP_VCN_ENC || ip_type == AMDGPU_HW_IP_VCN_DEC ||
+                         ip_type == AMDGPU_HW_IP_DMA;
    if (!valid_ip || fence_seq_no == 0 || fence_seq_no > 0xffffffffull)   /* the queue is in bits 31:30 of the number */
       return -EINVAL;
    uint64_t deadline;                                          /* libdrm: relative unless AMDGPU_QUERY_FENCE_TIMEOUT_IS_ABSOLUTE, AMDGPU_TIMEOUT_INFINITE for ever */
@@ -2863,12 +2881,27 @@ void ac_drm_cs_chunk_fence_info_to_data(uint32_t bo_handle, uint64_t offset, str
    data->fence_data.offset = offset * sizeof(uint64_t);
 }
 
-static void record_submit_ring_seq(struct ac_drm_device *dev, uint32_t submit_flags, uint32_t seq)
+static void record_submit_ring_seq(struct ac_drm_device *dev, uint32_t submit_flags, uint32_t seq,
+                                   const struct drm_amdgpu_bo_list_in *bo_list)
 {
-   const unsigned ring = (submit_flags & RN_SUBMIT_GFX) ? 1u
+   const unsigned ring = (submit_flags & RN_SUBMIT_SDMA) ? 3u
+                       : (submit_flags & RN_SUBMIT_GFX) ? 1u
                        : ((submit_flags & RN_SUBMIT_VCN) ? 2u : 0u);
    pthread_mutex_lock(&dev->lock);
    dev->last_submitted_seq[ring] = seq;
+   if (bo_list && bo_list->bo_info_size >= sizeof(struct drm_amdgpu_bo_list_entry) &&
+       (bo_list->bo_number == 0u || bo_list->bo_info_ptr != 0ull)) {
+      const uint8_t *entries = (const uint8_t *)(uintptr_t)bo_list->bo_info_ptr;
+      for (uint32_t k = 0; k < bo_list->bo_number; k++) {
+         const struct drm_amdgpu_bo_list_entry *e =
+            (const struct drm_amdgpu_bo_list_entry *)(entries + (size_t)k * bo_list->bo_info_size);
+         const uint32_t h = e->bo_handle;
+         if (dev->bos && h > 0u && h < dev->nbos && dev->bos[h])
+            atomic_store_explicit(&dev->bos[h]->last_seq[ring], seq, memory_order_release);
+      }
+   } else {
+      dev->untracked_seq[ring] = seq;
+   }
    pthread_mutex_unlock(&dev->lock);
 }
 
@@ -2884,6 +2917,7 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_
 {
    (void)bo_list_handle;
    const struct drm_amdgpu_cs_chunk_ib *ibs[64];
+   const struct drm_amdgpu_bo_list_in *bo_list = NULL;
    unsigned n_ibs = 0, n_in = 0, n_out = 0;
    /* A video decode job waits for and signals every reference picture in the DPB, which can exceed RN_UC_SUBMIT_SYNC_MAX.
     * Excess waits are drained via RN_UC_SYNCOBJ_WAIT before submission; excess signals take the first output's fence via RN_UC_SYNCOBJ_TRANSFER. */
@@ -2899,8 +2933,11 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_
             return -EINVAL;
          ibs[n_ibs++] = data;
          break;
-      case AMDGPU_CHUNK_ID_FENCE:
       case AMDGPU_CHUNK_ID_BO_HANDLES:
+         if (data && (size_t)c->length_dw * 4u >= sizeof(struct drm_amdgpu_bo_list_in))
+            bo_list = (const struct drm_amdgpu_bo_list_in *)data;
+         break;
+      case AMDGPU_CHUNK_ID_FENCE:
       case AMDGPU_CHUNK_ID_CP_GFX_SHADOW:
          break;
       case AMDGPU_CHUNK_ID_DEPENDENCIES:
@@ -2984,7 +3021,8 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_
    for (unsigned i = 0; i < n_ibs; i++) {
       const uint32_t t = ibs[i]->ip_type;
       const bool ok_ip = t == AMDGPU_HW_IP_COMPUTE || t == AMDGPU_HW_IP_GFX ||
-                         t == AMDGPU_HW_IP_VCN_ENC || t == AMDGPU_HW_IP_VCN_DEC;
+                         t == AMDGPU_HW_IP_VCN_ENC || t == AMDGPU_HW_IP_VCN_DEC ||
+                         t == AMDGPU_HW_IP_DMA;
       if (!ok_ip || ibs[i]->ib_bytes == 0 || (ibs[i]->ib_bytes & 3))
          return -EINVAL;
    }
@@ -3069,7 +3107,7 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_
             return r;
          }
          last_seq = res.seq;
-         record_submit_ring_seq(dev, chainFlags, res.seq);
+         record_submit_ring_seq(dev, chainFlags, res.seq, bo_list);
          if (is_last) {
             for (unsigned j = 0; j < n_out; j++) {
                if (out[j].point == 0)
@@ -3093,6 +3131,7 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_
       sub.ib_dwords = ibs[i]->ib_bytes / 4;
       sub.flags = ibs[i]->ip_type == AMDGPU_HW_IP_GFX ? RN_SUBMIT_GFX
                 : (ibs[i]->ip_type == AMDGPU_HW_IP_VCN_ENC || ibs[i]->ip_type == AMDGPU_HW_IP_VCN_DEC) ? RN_SUBMIT_VCN
+                : ibs[i]->ip_type == AMDGPU_HW_IP_DMA ? RN_SUBMIT_SDMA
                 : 0u;
       if (i == 0) {
          if (n_in > RN_UC_SUBMIT_SYNC_MAX)
@@ -3120,7 +3159,8 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_
          fprintf(stderr, "rn-bridge: submit ib_va 0x%llx, %u dwords, %u waits, %u signals (ib %u of %u)\n", (unsigned long long)sub.ib_va, sub.ib_dwords, sub.in_count, sub.out_count, i + 1, n_ibs);
       if (trace) {
          const char *ring_name = sub.flags == RN_SUBMIT_GFX ? "gfx"
-                               : sub.flags == RN_SUBMIT_VCN ? "vcn" : "compute";
+                               : sub.flags == RN_SUBMIT_VCN ? "vcn"
+                               : sub.flags == RN_SUBMIT_SDMA ? "sdma" : "compute";
          fprintf(stderr, "rn_bridge stage=ib_begin pid=%d vmid=%u mono_ns=%" PRIu64
                  " batch=%" PRIu64 " ctx=%u ib=%u count=%u ring=%s va=0x%" PRIx64 " dwords=%u flags=0x%x\n",
                  getpid(), dev->info.vmid, now_ns(), batch, ctx_id, i, n_ibs, ring_name,
@@ -3143,7 +3183,7 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_
          return r;
       }
       last_seq = res.seq;
-      record_submit_ring_seq(dev, sub.flags, res.seq);
+      record_submit_ring_seq(dev, sub.flags, res.seq, bo_list);
       if (i == n_ibs - 1) {
          for (unsigned j = 0; j < n_out; j++) {
             if (out[j].point == 0)

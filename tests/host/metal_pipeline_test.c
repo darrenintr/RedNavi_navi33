@@ -6336,6 +6336,184 @@ static void test_phase3a_sync2_barriers_and_gfx_push_descriptors(void) {
     pthread_mutex_destroy(&svk.recordLock);
 }
 
+// Milestone 1 tests: vkQueueSubmit2 + timelineSemaphore, batched RT AS + vkCmdCopyQueryPoolResults,
+// and O(1) hashed batched sparse binds.
+static struct {
+    unsigned submit2Calls;
+    uint64_t lastSignalVal;
+    uint64_t counterVal;
+    unsigned getCounterCalls;
+    unsigned waitSemCalls;
+    uint64_t lastWaitVal;
+    unsigned buildAsCalls;
+    unsigned copyQueryCalls;
+    unsigned createPoolCalls;
+    unsigned destroyPoolCalls;
+    unsigned queueBindSparseCalls;
+    unsigned totalImgBinds;
+    unsigned totalOpaqueBinds;
+} m1Mock;
+
+static VkResult m1_queue_submit2(VkQueue q, uint32_t count, const VkSubmitInfo2 *infos, VkFence f) {
+    (void)q; (void)f;
+    m1Mock.submit2Calls += count;
+    if (count && infos && infos[0].signalSemaphoreInfoCount && infos[0].pSignalSemaphoreInfos)
+        m1Mock.lastSignalVal = infos[0].pSignalSemaphoreInfos[0].value;
+    return VK_SUCCESS;
+}
+static VkResult m1_get_sem_val(VkDevice dev, VkSemaphore sem, uint64_t *val) {
+    (void)dev; (void)sem;
+    m1Mock.getCounterCalls++;
+    *val = m1Mock.counterVal;
+    return VK_SUCCESS;
+}
+static VkResult m1_wait_sems(VkDevice dev, const VkSemaphoreWaitInfo *info, uint64_t timeout) {
+    (void)dev; (void)timeout;
+    m1Mock.waitSemCalls++;
+    if (info && info->semaphoreCount && info->pValues) {
+        m1Mock.lastWaitVal = info->pValues[0];
+        if (m1Mock.counterVal < m1Mock.lastWaitVal) m1Mock.counterVal = m1Mock.lastWaitVal;
+    }
+    return VK_SUCCESS;
+}
+static VkResult m1_create_cmd_pool(VkDevice dev, const VkCommandPoolCreateInfo *info, const VkAllocationCallbacks *a, VkCommandPool *p) {
+    (void)dev; (void)info; (void)a;
+    m1Mock.createPoolCalls++;
+    *p = (VkCommandPool)(uintptr_t)(0x800 + m1Mock.createPoolCalls);
+    return VK_SUCCESS;
+}
+static void m1_destroy_cmd_pool(VkDevice dev, VkCommandPool p, const VkAllocationCallbacks *a) {
+    (void)dev; (void)p; (void)a;
+    m1Mock.destroyPoolCalls++;
+}
+static VkResult m1_create_query_pool(VkDevice dev, const VkQueryPoolCreateInfo *info, const VkAllocationCallbacks *a, VkQueryPool *qp) {
+    (void)dev; (void)info; (void)a;
+    *qp = (VkQueryPool)(uintptr_t)0x901;
+    return VK_SUCCESS;
+}
+static void m1_destroy_query_pool(VkDevice dev, VkQueryPool qp, const VkAllocationCallbacks *a) { (void)dev; (void)qp; (void)a; }
+static void m1_cmd_reset_qp(VkCommandBuffer cb, VkQueryPool qp, uint32_t first, uint32_t count) { (void)cb; (void)qp; (void)first; (void)count; }
+static void m1_cmd_write_as_props(VkCommandBuffer cb, uint32_t n, const VkAccelerationStructureKHR *as, VkQueryType qt, VkQueryPool qp, uint32_t q) {
+    (void)cb; (void)n; (void)as; (void)qt; (void)qp; (void)q;
+}
+static void m1_cmd_copy_qp_results(VkCommandBuffer cb, VkQueryPool qp, uint32_t first, uint32_t count,
+                                   VkBuffer dst, VkDeviceSize off, VkDeviceSize stride, VkQueryResultFlags flags) {
+    (void)cb; (void)qp; (void)first; (void)count; (void)dst; (void)off; (void)stride; (void)flags;
+    m1Mock.copyQueryCalls++;
+}
+static void m1_cmd_build_as(VkCommandBuffer cb, uint32_t count, const VkAccelerationStructureBuildGeometryInfoKHR *infos,
+                            const VkAccelerationStructureBuildRangeInfoKHR *const *ranges) {
+    (void)cb; (void)infos; (void)ranges;
+    m1Mock.buildAsCalls += count;
+}
+static void m1_cmd_barrier2(VkCommandBuffer cb, const VkDependencyInfo *dep) { (void)cb; (void)dep; }
+static VkResult m1_queue_bind_sparse(VkQueue q, uint32_t count, const VkBindSparseInfo *infos, VkFence f) {
+    (void)q; (void)f;
+    m1Mock.queueBindSparseCalls++;
+    for (uint32_t i = 0; i < count; i++) {
+        for (uint32_t j = 0; j < infos[i].imageBindCount; j++)
+            m1Mock.totalImgBinds += infos[i].pImageBinds[j].bindCount;
+        for (uint32_t j = 0; j < infos[i].imageOpaqueBindCount; j++)
+            m1Mock.totalOpaqueBinds += infos[i].pImageOpaqueBinds[j].bindCount;
+    }
+    return VK_SUCCESS;
+}
+
+static void test_m1_timeline_rt_batch_and_sparse_hash(void) {
+    rn_vk svk;
+    init_slab_mock_vk(&svk);
+    memset(&m1Mock, 0, sizeof(m1Mock));
+    svk.queueSubmit2 = 1;
+    svk.timelineSemaphore = 1;
+    svk.submitTimeline = (VkSemaphore)(uintptr_t)0x777;
+    svk.QueueSubmit2 = m1_queue_submit2;
+    svk.GetSemaphoreCounterValue = m1_get_sem_val;
+    svk.WaitSemaphores = m1_wait_sems;
+    svk.CreateCommandPool = m1_create_cmd_pool;
+    svk.DestroyCommandPool = m1_destroy_cmd_pool;
+    svk.CreateQueryPool = m1_create_query_pool;
+    svk.DestroyQueryPool = m1_destroy_query_pool;
+    svk.CmdResetQueryPool = m1_cmd_reset_qp;
+    svk.CmdCopyQueryPoolResults = m1_cmd_copy_qp_results;
+    svk.CmdWriteAccelerationStructuresPropertiesKHR = m1_cmd_write_as_props;
+    svk.CmdBuildAccelerationStructuresKHR = m1_cmd_build_as;
+    svk.CmdPipelineBarrier2 = m1_cmd_barrier2;
+    svk.sync2 = 1;
+    svk.accelerationStructure = 1;
+    svk.QueueBindSparse = m1_queue_bind_sparse;
+    svk.sparseBinding = 1;
+    svk.sparseResidency = 1;
+
+    // 1. vkQueueSubmit2 + timelineSemaphore monotonic serials & fast wait paths.
+    assert(rn_vk_supports_timeline_semaphore(&svk) && rn_vk_supports_queue_submit2(&svk));
+    uint64_t ser = 0;
+    lock_submit(&svk);
+    assert(submit_command(&svk, "m1", (VkCommandBuffer)(uintptr_t)1, (VkFence)(uintptr_t)1, &ser) == VK_SUCCESS && ser == 1);
+    assert(submit_command(&svk, "m1", (VkCommandBuffer)(uintptr_t)1, (VkFence)(uintptr_t)1, &ser) == VK_SUCCESS && ser == 2);
+    unlock_submit(&svk);
+    assert(m1Mock.submit2Calls == 2 && m1Mock.lastSignalVal == 2 && rn_vk_submitted_serial(&svk) == 2);
+    // Hardware already reached 2: GetSemaphoreCounterValue fast-path avoids WaitSemaphores.
+    m1Mock.counterVal = 2;
+    assert(rn_vk_wait_timeline_serial(&svk, 2, 1000000) == 0);
+    assert(m1Mock.getCounterCalls == 1 && m1Mock.waitSemCalls == 0 && rn_vk_completed_serial(&svk) == 2);
+    // Already completed <= completedSerial: zero Vulkan calls at all!
+    assert(rn_vk_wait_timeline_serial(&svk, 1, 1000000) == 0 && m1Mock.getCounterCalls == 1);
+    // Submit #3 (pending): WaitSemaphores is called once for value 3.
+    lock_submit(&svk);
+    assert(submit_command(&svk, "m1", (VkCommandBuffer)(uintptr_t)1, (VkFence)(uintptr_t)1, &ser) == VK_SUCCESS && ser == 3);
+    unlock_submit(&svk);
+    assert(rn_vk_wait_timeline_serial(&svk, 3, 1000000) == 0 && m1Mock.waitSemCalls == 1 && m1Mock.lastWaitVal == 3);
+
+    // 2. Batched RT AS: 2 writes + GPU-direct vkCmdCopyQueryPoolResults share ONE transient pool and ONE submit!
+    rn_vk_accel_struct as0 = {.handle = (VkAccelerationStructureKHR)(uintptr_t)0x1001, .deviceAddress = 0x10000, .size = 4096};
+    rn_vk_accel_struct as1 = {.handle = (VkAccelerationStructureKHR)(uintptr_t)0x1002, .deviceAddress = 0x20000, .size = 4096};
+    rn_vk_buffer dstBuf = {.buf = (VkBuffer)(uintptr_t)0x2001, .size = 64};
+    unsigned prevSubmits = m1Mock.submit2Calls;
+    rn_vk_accel_batch *ab = rn_vk_accel_batch_begin(&svk);
+    assert(ab && m1Mock.createPoolCalls == 1);
+    assert(rn_vk_accel_batch_write_compacted_size(ab, &as0, &dstBuf, 0, 0) == 0);
+    assert(rn_vk_accel_batch_write_compacted_size(ab, &as1, &dstBuf, 8, 1) == 0);
+    assert(m1Mock.submit2Calls == prevSubmits); // nothing submitted yet!
+    assert(rn_vk_accel_batch_finish(ab, 1) == 0);
+    assert(m1Mock.submit2Calls == prevSubmits + 1 && m1Mock.copyQueryCalls == 2 && m1Mock.destroyPoolCalls == 1);
+
+    // 3. O(1) hashed sparse tile table + rn_vk_sparse_bind_batch combines 64 tile binds + mip tail into ONE QueueBindSparse!
+    rn_vk_heap *sheap = rn_vk_sparse_heap_create(&svk, 16u * 1024u * 1024u, 65536u);
+    assert(sheap);
+    rn_sparse_tile_table *stbl = calloc(1, sizeof(*stbl));
+    assert(stbl && !pthread_mutex_init(&stbl->lock, NULL));
+    rn_vk_image sim = {.img = (VkImage)(uintptr_t)0x3001, .isSparse = 1, .heap = sheap, .sparseTable = stbl,
+                       .w = 1024, .h = 1024, .d = 1, .levels = 4, .layers = 1,
+                       .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .sparseAspect = VK_IMAGE_ASPECT_COLOR_BIT,
+                       .sparseTileW = 64, .sparseTileH = 64, .sparseTileD = 1,
+                       .sparseFirstMipInTail = 3, .sparseTailSize = 65536, .sparseSingleMipTail = 1};
+    rn_vk_sparse_region regs[65];
+    for (unsigned i = 0; i < 64; i++) {
+        regs[i] = (rn_vk_sparse_region){.mip = 0, .slice = 0, .tx = i % 16, .ty = i / 16, .tz = 0,
+                                        .tw_cnt = 1, .th_cnt = 1, .td_cnt = 1};
+    }
+    regs[64] = (rn_vk_sparse_region){.mip = 3, .slice = 0, .tx = 0, .ty = 0, .tz = 0,
+                                     .tw_cnt = 1, .th_cnt = 1, .td_cnt = 1};
+    assert(rn_vk_sparse_bind_batch(&svk, &sim, regs, 65, 1) == 0);
+    assert(m1Mock.queueBindSparseCalls == 1 && m1Mock.totalImgBinds == 64 && m1Mock.totalOpaqueBinds == 1);
+    assert(stbl->count == 65 && stbl->hashCap >= 128);
+    // Unmap a subset and verify O(1) hash lookup removes them cleanly.
+    assert(rn_vk_sparse_bind_batch(&svk, &sim, regs, 16, 0) == 0);
+    assert(m1Mock.queueBindSparseCalls == 2 && stbl->count == 49);
+    // Re-bind all 65 -> 16 newly mapped + 49 already mapped = 65 total, zero duplicates.
+    assert(rn_vk_sparse_bind_batch(&svk, &sim, regs, 65, 1) == 0);
+    assert(stbl->count == 65);
+    rn_sparse_image_cleanup(&sim);
+    assert(!sim.sparseTable);
+    rn_vk_heap_destroy(&svk, sheap);
+
+    pthread_mutex_destroy(&svk.slabLock);
+    pthread_mutex_destroy(&svk.retireLock);
+    pthread_mutex_destroy(&svk.renderPoolLock);
+    pthread_mutex_destroy(&svk.submitLock);
+    pthread_mutex_destroy(&svk.recordLock);
+}
+
 int main(void) {
     alarm(15); // a missing wakeup must fail the test in CI
     rn_vk vk = {.QueueSubmit = submit, .WaitForFences = wait_fence,
@@ -6429,6 +6607,7 @@ int main(void) {
     test_phase2a_eds3_and_patch_cp_dynamic_state();
     test_phase2b_dynamic_rendering_resolve_and_local_read();
     test_phase3a_sync2_barriers_and_gfx_push_descriptors();
+    test_m1_timeline_rt_batch_and_sparse_hash();
     if (!rn_profile_start()) test_bounded_indirect_draw();
     pthread_mutex_destroy(&vk.retireLock);
     pthread_mutex_destroy(&vk.renderPoolLock);

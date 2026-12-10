@@ -19,8 +19,11 @@ int main() {
     const ResetPlan cp = planReset(QueueKind::Compute, true, true, false);
     assert(cp.allowed && cp.useMesReset && cp.untaintVmids && !cp.useVcnSoftReset);
     const ResetPlan vp = planReset(QueueKind::Vcn, true, true, true);
-    assert(vp.allowed && vp.useVcnSoftReset && !vp.useMesReset && !vp.untaintVmids);
+    assert(vp.allowed && vp.useVcnSoftReset && !vp.useMesReset && !vp.useSdmaReset && !vp.untaintVmids);
     assert(!planReset(QueueKind::Vcn, true, true, false).allowed);
+    const ResetPlan sp = planReset(QueueKind::Sdma, true, true, false, true);
+    assert(sp.allowed && sp.useSdmaReset && !sp.useMesReset && !sp.useVcnSoftReset && sp.untaintVmids);
+    assert(!planReset(QueueKind::Sdma, true, true, false, false).allowed);
 
     // 3. Per-client guilty/innocent reset accounting & consume semantics.
     ClientResetState c{};

@@ -8361,7 +8361,8 @@ static void rn_call_command_handlers(NSArray *handlers, id<MTLCommandBuffer> com
 }
 
 static BOOL rn_sync_record(id record) {
-    return [record isKindOfClass:[RNEventOp class]] || [record isKindOfClass:[RNFenceOp class]] ||
+    if ([record isKindOfClass:[RNFenceOp class]]) return !((RNFenceOp *)record)->barrierOnly;
+    return [record isKindOfClass:[RNEventOp class]] ||
         [record isKindOfClass:[RNICBBlit class]] || [record isKindOfClass:[RNICBRangeRead class]] ||
         [record isKindOfClass:[RNSurfaceSync class]];
 }
@@ -11598,7 +11599,8 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
         const BOOL render = [rec isKindOfClass:[RNRenderPass class]];
         const BOOL gpuBlit = [rec isKindOfClass:[RNBlit class]] && rn_blit_can_run_on_gpu(rec);
         const BOOL counterOp = [rec isKindOfClass:[RNCounterOp class]];
-        RNDispatch *dispatch = !render && !gpuBlit && !counterOp && !syncRecord &&
+        const BOOL barrierOnlyOp = [rec isKindOfClass:[RNFenceOp class]] && ((RNFenceOp *)rec)->barrierOnly;
+        RNDispatch *dispatch = !render && !gpuBlit && !counterOp && !barrierOnlyOp && !syncRecord &&
             [rec isKindOfClass:[RNDispatch class]] ? rec : nil;
         const BOOL batchDirect = dispatch && ((frame && frame->hasCompute) ||
             (!frame && rn_dispatch_can_batch_direct(dispatch, env)));
@@ -11606,7 +11608,7 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
         // binding may allocate stand-ins and has to run outside submitLock.
         const BOOL batchIndirect = renderBatch && dispatch && dispatch->indirect && dispatch->pso->c &&
             !dispatch->pso->tgMask && !deferredDma.count && rn_vk_compute_can_batch_indirect(dispatch->pso->c);
-        if (renderBatch && !render && !gpuBlit && !counterOp && !batchIndirect && !batchDirect) {
+        if (renderBatch && !render && !gpuBlit && !counterOp && !barrierOnlyOp && !batchIndirect && !batchDirect) {
             if (syncRecord && st != MTLCommandBufferStatusError)
                 rn_encode_shared_surface_exports(renderBatch, sharedSurface, surfWritten, scanout.copies, scanoutCount, disallowSharedExport, &sharedExported, &sharedMirrorExported);
             finishSegmentBatch(renderBatch, renderUploads, syncRecord && st != MTLCommandBufferStatusError, syncRecord ? rec : nil);
@@ -11639,14 +11641,15 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
             noCopy = nil;
             importSegment = YES;
         }
-        if (render || gpuBlit || counterOp || batchDirect) {
+        if (render || gpuBlit || counterOp || barrierOnlyOp || batchDirect) {
             if (!renderBatch) {
                 // Pre-warm render pipelines, compute threadgroup variants, and storage stand-ins outside submitLock.
                 unsigned lookaheadSlots = 0, lookaheadRecords = 0;
                 for (NSUInteger j = index; j < records.count && lookaheadSlots < batchLimit && lookaheadRecords < 4096; j++, lookaheadRecords++) {
                     id ahead = records[j];
                     if (rn_sync_record(ahead)) break;
-                    if ([ahead isKindOfClass:[RNComputeBarrier class]]) continue;
+                    if ([ahead isKindOfClass:[RNComputeBarrier class]] ||
+                        ([ahead isKindOfClass:[RNFenceOp class]] && ((RNFenceOp *)ahead)->barrierOnly)) continue;
                     if ([ahead isKindOfClass:[RNRenderPass class]]) {
                         RNRenderPass *rp = ahead;
                         const NSUInteger cap = MIN((NSUInteger)rp->drawCount, env->maxDraws);
@@ -11822,6 +11825,23 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
                             asyncExportTex = encodeHostExports(renderBatch, &asyncExportStart);
                         break;
                     }
+                    finishSegmentBatch(renderBatch, renderUploads, st != MTLCommandBufferStatusError, next);
+                    renderBatch = NULL;
+                    if (deferredDma.count && !rn_finish_dma_import(&deferredDma, st != MTLCommandBufferStatusError))
+                        [self fail:@"the IOSurface read lock could not be released"];
+                }
+                continue;
+            }
+            if (barrierOnlyOp) {
+                rn_vk_render_batch_resource_barrier_gpu(renderBatch);
+                id next = index + 1 < records.count ? records[index + 1] : nil;
+                const BOOL endOfSeg = rec == lastRecord || rn_sync_record(next);
+                if (frame && (rec == lastRecord || st == MTLCommandBufferStatusError)) {
+                    if (rec == lastRecord && st != MTLCommandBufferStatusError)
+                        asyncExportTex = encodeHostExports(renderBatch, &asyncExportStart);
+                    break;
+                }
+                if (endOfSeg) {
                     finishSegmentBatch(renderBatch, renderUploads, st != MTLCommandBufferStatusError, next);
                     renderBatch = NULL;
                     if (deferredDma.count && !rn_finish_dma_import(&deferredDma, st != MTLCommandBufferStatusError))
@@ -12061,12 +12081,63 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
         }
         if ([rec isKindOfClass:[RNAccelOp class]]) {
             [RedNaviMTLBuffer flushDirtyManagedSync:vk];
-            NSString *reason = [(RNAccelOp *)rec runOnDevice:vk];
-            if (reason) [self fail:reason];
+            NSUInteger endIdx = index;
+            while (endIdx + 1 < records.count && [records[endIdx + 1] isKindOfClass:[RNAccelOp class]])
+                endIdx++;
+            if (endIdx == index) {
+                NSString *reason = [(RNAccelOp *)rec runOnDevice:vk];
+                if (reason) [self fail:reason];
+            } else {
+                rn_vk_accel_batch *ab = rn_vk_accel_batch_begin(vk);
+                if (!ab) {
+                    [self fail:@"Could not begin acceleration structure batch"];
+                } else {
+                    NSString *reason = nil;
+                    for (NSUInteger k = index; k <= endIdx && !reason; k++)
+                        reason = [(RNAccelOp *)records[k] encodeIntoBatch:ab device:vk];
+                    int frc = rn_vk_accel_batch_finish(ab, reason == nil);
+                    if (reason) [self fail:reason];
+                    else if (frc) [self fail:@"Batched acceleration structure submission failed"];
+                }
+                index = endIdx;
+            }
             continue;
         }
         if ([rec isKindOfClass:[RNSparseOp class]]) {
-            NSString *reason = [(RNSparseOp *)rec runOnDevice:vk];
+            RNSparseOp *firstOp = rec;
+            if (!firstOp->dstTexture && !firstOp->indirectBuf && firstOp->texture && firstOp->texture->img && firstOp->texture->isSparse_) {
+                NSUInteger endIdx = index;
+                while (endIdx + 1 < records.count && [records[endIdx + 1] isKindOfClass:[RNSparseOp class]]) {
+                    RNSparseOp *nextOp = records[endIdx + 1];
+                    if (nextOp->dstTexture || nextOp->indirectBuf ||
+                        nextOp->texture != firstOp->texture || nextOp->mode != firstOp->mode)
+                        break;
+                    endIdx++;
+                }
+                if (endIdx > index) {
+                    const uint32_t nregs = (uint32_t)(endIdx - index + 1);
+                    rn_vk_sparse_region *regs = calloc(nregs, sizeof(*regs));
+                    if (!regs) {
+                        [self fail:@"Out of memory batching sparse texture mappings"];
+                    } else {
+                        for (uint32_t k = 0; k < nregs; k++) {
+                            RNSparseOp *op = records[index + k];
+                            regs[k] = (rn_vk_sparse_region){
+                                .mip = (uint32_t)op->mipLevel, .slice = (uint32_t)op->slice,
+                                .tx = (uint32_t)op->region.origin.x, .ty = (uint32_t)op->region.origin.y, .tz = (uint32_t)op->region.origin.z,
+                                .tw_cnt = (uint32_t)op->region.size.width, .th_cnt = (uint32_t)op->region.size.height, .td_cnt = (uint32_t)op->region.size.depth,
+                            };
+                        }
+                        const int map = (firstOp->mode == MTLSparseTextureMappingModeMap) ? 1 : 0;
+                        if (rn_vk_sparse_bind_batch(vk, firstOp->texture->img, regs, nregs, map))
+                            [self fail:@"Batched sparse texture mapping failed"];
+                        free(regs);
+                    }
+                    index = endIdx;
+                    continue;
+                }
+            }
+            NSString *reason = [firstOp runOnDevice:vk];
             if (reason) [self fail:reason];
             continue;
         }

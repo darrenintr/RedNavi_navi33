@@ -6,9 +6,9 @@
 
 // Pure host-testable input syncobj wait policy for RN_UC_SUBMIT.
 //
-// Each hardware engine (ring 0 compute, ring 1 graphics, ring 2 VCN unified)
-// has a single strict FIFO ring whose submissions terminate with a full cache
-// flush + invalidate RELEASE_MEM (or engine completion fence). When an input
+// Each hardware engine (ring 0 compute, ring 1 graphics, ring 2 VCN unified,
+// ring 3 SDMA) has a single strict FIFO ring whose submissions terminate with a
+// full cache flush + invalidate RELEASE_MEM (or engine completion fence). When an input
 // syncobj is already attached to work on the exact same target ring, the GPU
 // FIFO enforces ordering without blocking the submitting CPU thread.
 // Unsubmitted points must still wait for submission (forSubmit/availOnly), and
@@ -22,6 +22,7 @@ namespace rn_sync_order {
 constexpr uint32_t kRingCompute = 0u;
 constexpr uint32_t kRingGfx     = 1u;
 constexpr uint32_t kRingVcn     = 2u;
+constexpr uint32_t kRingSdma    = 3u;
 
 enum class SubmitWaitAction : uint8_t {
     Done = 0,            // already signaled/completed; no wait needed
@@ -36,8 +37,10 @@ struct PendingEntry {
 };
 
 inline uint32_t seqRing(uint32_t seq) {
-    if ((seq & 0x80000000u) == 0u) return kRingCompute;
-    return (seq & 0x40000000u) ? kRingVcn : kRingGfx;
+    const uint32_t tag = seq >> 30u;
+    if (tag == 0u) return kRingCompute;
+    if (tag == 1u) return kRingSdma;
+    return tag == 2u ? kRingGfx : kRingVcn;
 }
 
 inline SubmitWaitAction decideBinaryWait(bool done, uint32_t binSeq, uint32_t targetRing) {

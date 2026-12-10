@@ -464,12 +464,13 @@ typedef enum {
     uint64_t sizeOffset;
     BOOL size32;
 }
+- (NSString *)encodeIntoBatch:(rn_vk_accel_batch *)batch device:(rn_vk *)vk;
 - (NSString *)runOnDevice:(rn_vk *)vk;
 @end
 
 @implementation RNAccelOp
-- (NSString *)runOnDevice:(rn_vk *)vk {
-    if (!vk || !rn_vk_supports_ray_tracing(vk))
+- (NSString *)encodeIntoBatch:(rn_vk_accel_batch *)batch device:(rn_vk *)vk {
+    if (!batch || !vk || !rn_vk_supports_ray_tracing(vk))
         return @"Hardware ray tracing is unavailable on this Vulkan device";
     switch (kind) {
     case RN_ACCEL_OP_BUILD:
@@ -481,7 +482,7 @@ typedef enum {
             return @"Unsupported acceleration structure descriptor";
         rn_vk_accel_struct *dstAs = [dst ensureCreatedForKind:vkDesc.is_tlas ? 1 : 0];
         rn_vk_accel_struct *srcAs = (kind == RN_ACCEL_OP_REFIT && src) ? [src ensureCreatedForKind:vkDesc.is_tlas ? 1 : 0] : NULL;
-        int rc = dstAs ? rn_vk_accel_build(vk, dstAs, srcAs, &vkDesc, scratch ? scratch->b : NULL, scratchOffset) : 1;
+        int rc = dstAs ? rn_vk_accel_batch_build(batch, dstAs, srcAs, &vkDesc, scratch ? scratch->b : NULL, scratchOffset) : 1;
         free(geoms);
         free(blasAddrs);
         return rc == 0 ? nil : @"Acceleration structure build failed";
@@ -491,16 +492,26 @@ typedef enum {
         if (!src || !src->as || !dst) return @"Invalid acceleration structure copy operands";
         rn_vk_accel_struct *dstAs = [dst ensureCreatedForKind:src->kindFlag];
         if (!dstAs) return @"Could not create destination acceleration structure";
-        int rc = rn_vk_accel_copy(vk, src->as, dstAs, kind == RN_ACCEL_OP_COMPACT ? 1 : 0);
+        int rc = rn_vk_accel_batch_copy(batch, src->as, dstAs, kind == RN_ACCEL_OP_COMPACT ? 1 : 0);
         return rc == 0 ? nil : @"Acceleration structure copy failed";
     }
     case RN_ACCEL_OP_WRITE_COMPACTED_SIZE: {
         if (!src || !src->as || !sizeBuf || !sizeBuf->b) return @"Invalid compacted size query operands";
-        int rc = rn_vk_accel_write_compacted_size(vk, src->as, sizeBuf->b, sizeOffset, size32 ? 1 : 0);
+        int rc = rn_vk_accel_batch_write_compacted_size(batch, src->as, sizeBuf->b, sizeOffset, size32 ? 1 : 0);
         return rc == 0 ? nil : @"Writing compacted acceleration structure size failed";
     }
     }
     return nil;
+}
+- (NSString *)runOnDevice:(rn_vk *)vk {
+    if (!vk || !rn_vk_supports_ray_tracing(vk))
+        return @"Hardware ray tracing is unavailable on this Vulkan device";
+    rn_vk_accel_batch *batch = rn_vk_accel_batch_begin(vk);
+    if (!batch) return @"Could not begin acceleration structure batch";
+    NSString *err = [self encodeIntoBatch:batch device:vk];
+    int frc = rn_vk_accel_batch_finish(batch, err == nil);
+    if (err) return err;
+    return frc == 0 ? nil : @"Acceleration structure submission failed";
 }
 @end
 

@@ -287,36 +287,58 @@ void rn_vk_accel_destroy(rn_vk *vk, rn_vk_accel_struct *as) {
 uint64_t rn_vk_accel_gpu_address(const rn_vk_accel_struct *as) { return as ? as->deviceAddress : 0; }
 uint64_t rn_vk_accel_size(const rn_vk_accel_struct *as) { return as ? as->size : 0; }
 
-static int rn_accel_submit_one(rn_vk *vk, VkCommandBuffer *outCb) {
-    if (!vk || !vk->pool || vk->quarantined) return 0;
-    VkCommandBufferAllocateInfo ai = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool = vk->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
-    };
-    VkCommandBuffer cb = VK_NULL_HANDLE;
-    if (vk->AllocateCommandBuffers(vk->dev, &ai, &cb) != VK_SUCCESS) return 0;
-    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-    if (vk->BeginCommandBuffer(cb, &bi) != VK_SUCCESS) {
-        vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &cb);
-        return 0;
+struct rn_vk_accel_batch {
+    rn_vk *vk;
+    VkCommandPool pool;
+    VkCommandBuffer cb;
+    uint32_t opCount;
+    rn_vk_buffer **tempBufs;
+    uint32_t tempBufCount, tempBufCap;
+    VkQueryPool *tempQueries;
+    uint32_t tempQueryCount, tempQueryCap;
+    int preBarrierDone;
+};
+
+static int rn_accel_batch_defer_buf(rn_vk_accel_batch *b, rn_vk_buffer *buf) {
+    if (!buf) return 1;
+    if (b->tempBufCount == b->tempBufCap) {
+        const uint32_t ncap = b->tempBufCap ? b->tempBufCap * 2u : 16u;
+        rn_vk_buffer **nb = realloc(b->tempBufs, ncap * sizeof(*nb));
+        if (!nb) return 0;
+        b->tempBufs = nb;
+        b->tempBufCap = ncap;
     }
-    *outCb = cb;
+    b->tempBufs[b->tempBufCount++] = buf;
     return 1;
 }
 
-static int rn_accel_finish_one(rn_vk *vk, VkCommandBuffer cb) {
+static int rn_accel_batch_defer_query(rn_vk_accel_batch *b, VkQueryPool qp) {
+    if (!qp) return 1;
+    if (b->tempQueryCount == b->tempQueryCap) {
+        const uint32_t ncap = b->tempQueryCap ? b->tempQueryCap * 2u : 8u;
+        VkQueryPool *nq = realloc(b->tempQueries, ncap * sizeof(*nq));
+        if (!nq) return 0;
+        b->tempQueries = nq;
+        b->tempQueryCap = ncap;
+    }
+    b->tempQueries[b->tempQueryCount++] = qp;
+    return 1;
+}
+
+static int rn_accel_finish_pool(rn_vk *vk, VkCommandPool pool, VkCommandBuffer cb) {
     if (vk->EndCommandBuffer(cb) != VK_SUCCESS) {
-        vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &cb);
+        vk->DestroyCommandPool(vk->dev, pool, NULL);
         return 1;
     }
-    VkFence fence = VK_NULL_HANDLE;
-    VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    if (vk->CreateFence(vk->dev, &fci, NULL, &fence) != VK_SUCCESS) {
-        vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &cb);
+    lock_submit(vk);
+    VkFence fence = fence_acquire(vk);
+    if (fence == VK_NULL_HANDLE) {
+        unlock_submit(vk);
+        vk->DestroyCommandPool(vk->dev, pool, NULL);
         return 1;
     }
-    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
-    VkResult sr = vk->QueueSubmit(vk->queue, 1, &si, fence);
+    uint64_t serial = 0;
+    VkResult sr = submit_command(vk, "accel", cb, fence, &serial);
     VkResult wr = VK_SUCCESS;
     if (sr == VK_SUCCESS) {
         wr = vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, submit_timeout_ns);
@@ -330,19 +352,58 @@ static int rn_accel_finish_one(rn_vk *vk, VkCommandBuffer cb) {
                 sr = wr;
             }
         }
-    } else if (sr == VK_ERROR_DEVICE_LOST) {
-        vk->deviceFailed = 1;
+        if (wr == VK_SUCCESS && serial)
+            advance_completed_serial(vk, serial);
     }
     if (wr == VK_SUCCESS) {
-        vk->DestroyFence(vk->dev, fence, NULL);
-        vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &cb);
+        fence_release(vk, fence, sr == VK_SUCCESS);
+    } else if (sr != VK_SUCCESS && wr == VK_ERROR_DEVICE_LOST) {
+        fence_release(vk, fence, 0);
+    }
+    unlock_submit(vk);
+    if (wr == VK_SUCCESS) {
+        vk->DestroyCommandPool(vk->dev, pool, NULL);
     }
     return sr == VK_SUCCESS ? 0 : 1;
 }
 
-int rn_vk_accel_build(rn_vk *vk, rn_vk_accel_struct *dst, rn_vk_accel_struct *src_refit,
-                      const rn_vk_accel_build_desc *desc, rn_vk_buffer *scratch, uint64_t scratch_off) {
-    if (!vk || !vk->accelerationStructure || !vk->CmdBuildAccelerationStructuresKHR || !dst || !desc || !desc->ngeoms) return 1;
+rn_vk_accel_batch *rn_vk_accel_batch_begin(rn_vk *vk) {
+    if (!vk || !vk->accelerationStructure || !vk->CmdBuildAccelerationStructuresKHR ||
+        atomic_load_explicit(&vk->quarantined, memory_order_acquire))
+        return NULL;
+    rn_vk_accel_batch *b = calloc(1, sizeof(*b));
+    if (!b) return NULL;
+    b->vk = vk;
+    VkCommandPoolCreateInfo cpci = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
+        .queueFamilyIndex = vk->family,
+    };
+    if (vk->CreateCommandPool(vk->dev, &cpci, NULL, &b->pool) != VK_SUCCESS) {
+        free(b);
+        return NULL;
+    }
+    VkCommandBufferAllocateInfo ai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = b->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
+    };
+    VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    if (vk->AllocateCommandBuffers(vk->dev, &ai, &b->cb) != VK_SUCCESS ||
+        vk->BeginCommandBuffer(b->cb, &bi) != VK_SUCCESS) {
+        vk->DestroyCommandPool(vk->dev, b->pool, NULL);
+        free(b);
+        return NULL;
+    }
+    return b;
+}
+
+int rn_vk_accel_batch_build(rn_vk_accel_batch *batch, rn_vk_accel_struct *dst, rn_vk_accel_struct *src_refit,
+                            const rn_vk_accel_build_desc *desc, rn_vk_buffer *scratch, uint64_t scratch_off) {
+    if (!batch || !batch->vk || !dst || !desc || !desc->ngeoms) return 1;
+    rn_vk *vk = batch->vk;
     VkAccelerationStructureGeometryKHR *geoms = calloc(desc->ngeoms, sizeof(*geoms));
     uint32_t *primCounts = calloc(desc->ngeoms, sizeof(*primCounts));
     VkAccelerationStructureBuildRangeInfoKHR *ranges = calloc(desc->ngeoms, sizeof(*ranges));
@@ -369,6 +430,21 @@ int rn_vk_accel_build(rn_vk *vk, rn_vk_accel_struct *dst, rn_vk_accel_struct *sr
             scratchAddr = (ownScratch->address + 255ull) & ~255ull;
     }
     if (!scratchAddr) goto cleanup;
+    if (!batch->preBarrierDone) {
+        rn_cmd_mem_barrier2(vk, batch->cb,
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+            VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_HOST_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+            VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT, 0);
+        batch->preBarrierDone = 1;
+    } else {
+        // Order scratch reuse and BLAS->TLAS dependencies between batched AS ops.
+        rn_cmd_mem_barrier2(vk, batch->cb,
+            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+            VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR | VK_ACCESS_2_MEMORY_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+            VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR | VK_ACCESS_2_MEMORY_READ_BIT, 0);
+    }
     VkAccelerationStructureBuildGeometryInfoKHR bgi = {
         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
         .type = desc->is_tlas ? VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR : VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
@@ -381,23 +457,12 @@ int rn_vk_accel_build(rn_vk *vk, rn_vk_accel_struct *dst, rn_vk_accel_struct *sr
         .scratchData = {.deviceAddress = scratchAddr},
     };
     const VkAccelerationStructureBuildRangeInfoKHR *pRange = ranges;
-    lock_submit(vk);
-    VkCommandBuffer cb = VK_NULL_HANDLE;
-    if (rn_accel_submit_one(vk, &cb)) {
-        rn_cmd_mem_barrier2(vk, cb,
-            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
-            VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_HOST_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-            VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT, 0);
-        vk->CmdBuildAccelerationStructuresKHR(cb, 1, &bgi, &pRange);
-        rn_cmd_mem_barrier2(vk, cb,
-            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-            VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
-            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT, 0);
-        rc = rn_accel_finish_one(vk, cb);
-    }
-    unlock_submit(vk);
+    vk->CmdBuildAccelerationStructuresKHR(batch->cb, 1, &bgi, &pRange);
+    batch->opCount++;
+    if (instBuf && rn_accel_batch_defer_buf(batch, instBuf)) instBuf = NULL;
+    if (xformBuf && rn_accel_batch_defer_buf(batch, xformBuf)) xformBuf = NULL;
+    if (ownScratch && rn_accel_batch_defer_buf(batch, ownScratch)) ownScratch = NULL;
+    rc = 0;
 cleanup:
     if (instBuf) rn_vk_buffer_destroy(vk, instBuf);
     if (xformBuf) rn_vk_buffer_destroy(vk, xformBuf);
@@ -406,36 +471,33 @@ cleanup:
     return rc;
 }
 
-int rn_vk_accel_copy(rn_vk *vk, rn_vk_accel_struct *src, rn_vk_accel_struct *dst, int compact) {
-    if (!vk || !vk->accelerationStructure || !vk->CmdCopyAccelerationStructureKHR || !src || !dst) return 1;
+int rn_vk_accel_batch_copy(rn_vk_accel_batch *batch, rn_vk_accel_struct *src, rn_vk_accel_struct *dst, int compact) {
+    if (!batch || !batch->vk || !batch->vk->CmdCopyAccelerationStructureKHR || !src || !dst) return 1;
+    rn_vk *vk = batch->vk;
+    if (batch->opCount) {
+        rn_cmd_mem_barrier2(vk, batch->cb,
+            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+            VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+            VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR, 0);
+    }
     VkCopyAccelerationStructureInfoKHR ci = {
         .sType = VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR,
         .src = src->handle,
         .dst = dst->handle,
         .mode = compact ? VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR : VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR,
     };
-    int rc = 1;
-    lock_submit(vk);
-    VkCommandBuffer cb = VK_NULL_HANDLE;
-    if (rn_accel_submit_one(vk, &cb)) {
-        vk->CmdCopyAccelerationStructureKHR(cb, &ci);
-        rn_cmd_mem_barrier2(vk, cb,
-            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-            VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
-            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT, 0);
-        rc = rn_accel_finish_one(vk, cb);
-    }
-    unlock_submit(vk);
-    return rc;
+    vk->CmdCopyAccelerationStructureKHR(batch->cb, &ci);
+    batch->opCount++;
+    return 0;
 }
 
-int rn_vk_accel_write_compacted_size(rn_vk *vk, rn_vk_accel_struct *as, rn_vk_buffer *dst, uint64_t offset, int size32) {
-    if (!vk || !vk->accelerationStructure || !as || !dst) return 1;
+int rn_vk_accel_batch_write_compacted_size(rn_vk_accel_batch *batch, rn_vk_accel_struct *as, rn_vk_buffer *dst, uint64_t offset, int size32) {
+    if (!batch || !batch->vk || !as || !dst || !dst->buf) return 1;
+    rn_vk *vk = batch->vk;
     const size_t need = size32 ? 4u : 8u;
-    if (offset > dst->size || need > dst->size - offset) return 1;
-    uint64_t compacted = as->size;
-    if (vk->CmdWriteAccelerationStructuresPropertiesKHR) {
+    if (offset > dst->size || need > dst->size - offset || (offset & 3ull)) return 1;
+    if (vk->CmdWriteAccelerationStructuresPropertiesKHR && vk->CmdCopyQueryPoolResults && vk->CreateQueryPool) {
         VkQueryPool qp = VK_NULL_HANDLE;
         VkQueryPoolCreateInfo qci = {
             .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
@@ -443,39 +505,87 @@ int rn_vk_accel_write_compacted_size(rn_vk *vk, rn_vk_accel_struct *as, rn_vk_bu
             .queryCount = 1,
         };
         if (vk->CreateQueryPool(vk->dev, &qci, NULL, &qp) == VK_SUCCESS) {
-            int finishRc = 0;
-            lock_submit(vk);
-            VkCommandBuffer cb = VK_NULL_HANDLE;
-            if (rn_accel_submit_one(vk, &cb)) {
-                vk->CmdResetQueryPool(cb, qp, 0, 1);
-                vk->CmdWriteAccelerationStructuresPropertiesKHR(cb, 1, &as->handle,
-                    VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, qp, 0);
-                finishRc = rn_accel_finish_one(vk, cb);
-                if (finishRc == 0) {
-                    uint64_t res = 0;
-                    if (vk->GetQueryPoolResults(vk->dev, qp, 0, 1, sizeof(res), &res, sizeof(res),
-                            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS && res > 0)
-                        compacted = res;
-                }
+            if (!rn_accel_batch_defer_query(batch, qp)) {
+                vk->DestroyQueryPool(vk->dev, qp, NULL);
+                return 1;
             }
-            unlock_submit(vk);
-            if (!vk->quarantined) vk->DestroyQueryPool(vk->dev, qp, NULL);
-            if (finishRc != 0) return 1;
+            if (batch->opCount) {
+                rn_cmd_mem_barrier2(vk, batch->cb,
+                    VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                    VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                    VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                    VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR, 0);
+            }
+            vk->CmdResetQueryPool(batch->cb, qp, 0, 1);
+            vk->CmdWriteAccelerationStructuresPropertiesKHR(batch->cb, 1, &as->handle,
+                VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, qp, 0);
+            vk->CmdCopyQueryPoolResults(batch->cb, qp, 0, 1, dst->buf, offset, need,
+                (size32 ? 0u : VK_QUERY_RESULT_64_BIT) | VK_QUERY_RESULT_WAIT_BIT);
+            batch->opCount++;
+            return 0;
         }
     }
+    // Fallback when query copy is unavailable: write uncompacted size via CmdFillBuffer/CmdUpdateBuffer-equivalent staging.
     uint8_t *ptr = (uint8_t *)rn_vk_buffer_contents(dst);
     if (ptr) {
-        if (size32) { uint32_t v = (uint32_t)compacted; memcpy(ptr + offset, &v, 4); }
-        else memcpy(ptr + offset, &compacted, 8);
+        if (size32) { uint32_t v = (uint32_t)as->size; memcpy(ptr + offset, &v, 4); }
+        else { uint64_t v = as->size; memcpy(ptr + offset, &v, 8); }
         return 0;
     }
-    rn_vk_buffer *staging = rn_vk_upload_acquire(vk, need);
-    if (!staging) return 1;
-    uint8_t *sp = (uint8_t *)rn_vk_buffer_contents(staging);
-    if (!sp) { rn_vk_upload_release(vk, staging); return 1; }
-    if (size32) { uint32_t v = (uint32_t)compacted; memcpy(sp, &v, 4); }
-    else memcpy(sp, &compacted, 8);
-    int copied = rn_vk_buffer_copy(vk, staging, 0, dst, offset, need);
-    rn_vk_upload_release(vk, staging);
-    return copied ? 0 : 1;
+    return 1;
+}
+
+int rn_vk_accel_batch_finish(rn_vk_accel_batch *batch, int commit) {
+    if (!batch) return 1;
+    rn_vk *vk = batch->vk;
+    int rc = 0;
+    if (commit && batch->opCount > 0) {
+        rn_cmd_mem_barrier2(vk, batch->cb,
+            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_2_COPY_BIT,
+            VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+            VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT |
+            VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_HOST_READ_BIT, 0);
+        rc = rn_accel_finish_pool(vk, batch->pool, batch->cb);
+    } else {
+        vk->EndCommandBuffer(batch->cb);
+        vk->DestroyCommandPool(vk->dev, batch->pool, NULL);
+    }
+    const int quarantined = atomic_load_explicit(&vk->quarantined, memory_order_acquire);
+    if (!quarantined) {
+        for (uint32_t i = 0; i < batch->tempQueryCount; i++)
+            if (batch->tempQueries[i]) vk->DestroyQueryPool(vk->dev, batch->tempQueries[i], NULL);
+        for (uint32_t i = 0; i < batch->tempBufCount; i++)
+            if (batch->tempBufs[i]) rn_vk_buffer_destroy(vk, batch->tempBufs[i]);
+    }
+    free(batch->tempQueries);
+    free(batch->tempBufs);
+    free(batch);
+    return rc;
+}
+
+int rn_vk_accel_build(rn_vk *vk, rn_vk_accel_struct *dst, rn_vk_accel_struct *src_refit,
+                      const rn_vk_accel_build_desc *desc, rn_vk_buffer *scratch, uint64_t scratch_off) {
+    rn_vk_accel_batch *b = rn_vk_accel_batch_begin(vk);
+    if (!b) return 1;
+    int rc = rn_vk_accel_batch_build(b, dst, src_refit, desc, scratch, scratch_off);
+    int frc = rn_vk_accel_batch_finish(b, rc == 0);
+    return (rc || frc) ? 1 : 0;
+}
+
+int rn_vk_accel_copy(rn_vk *vk, rn_vk_accel_struct *src, rn_vk_accel_struct *dst, int compact) {
+    rn_vk_accel_batch *b = rn_vk_accel_batch_begin(vk);
+    if (!b) return 1;
+    int rc = rn_vk_accel_batch_copy(b, src, dst, compact);
+    int frc = rn_vk_accel_batch_finish(b, rc == 0);
+    return (rc || frc) ? 1 : 0;
+}
+
+int rn_vk_accel_write_compacted_size(rn_vk *vk, rn_vk_accel_struct *as, rn_vk_buffer *dst, uint64_t offset, int size32) {
+    if (!vk || !vk->accelerationStructure || !as || !dst) return 1;
+    rn_vk_accel_batch *b = rn_vk_accel_batch_begin(vk);
+    if (!b) return 1;
+    int rc = rn_vk_accel_batch_write_compacted_size(b, as, dst, offset, size32);
+    int frc = rn_vk_accel_batch_finish(b, rc == 0);
+    return (rc || frc) ? 1 : 0;
 }
