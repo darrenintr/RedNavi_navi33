@@ -83,8 +83,15 @@ struct rn_wsi_metal_swapchain {
     uint64_t last_present_ns;
     uint64_t refresh_period_ns;
     bool disable_fifo_pace;
+    uint32_t presenting_count;
     struct rn_wsi_metal_image images[RN_WSI_MAX_IMAGES];
 };
+
+static inline bool rn_rect_eq(CGRect a, CGRect b)
+{
+    return a.origin.x == b.origin.x && a.origin.y == b.origin.y &&
+           a.size.width == b.size.width && a.size.height == b.size.height;
+}
 
 static uint64_t rn_wsi_now_ns(void)
 {
@@ -622,6 +629,8 @@ void rn_wsi_metal_swapchain_destroy(struct rn_wsi_metal_swapchain *swapchain)
     if (!swapchain)
         return;
     pthread_mutex_lock(&swapchain->lock);
+    while (swapchain->presenting_count > 0u)
+        pthread_cond_wait(&swapchain->avail_cond, &swapchain->lock);
     if (swapchain->surface) {
         pthread_mutex_lock(&swapchain->surface->lock);
         if (swapchain->surface->present_layer) {
@@ -832,67 +841,97 @@ int rn_wsi_metal_swapchain_present(struct rn_wsi_metal_swapchain *swapchain,
             }
         }
 
-        pthread_mutex_lock(&swapchain->surface->lock);
-        CALayer *root = swapchain->surface->root_layer;
-        if (!root) {
-            pthread_mutex_unlock(&swapchain->surface->lock);
-            pthread_mutex_unlock(&swapchain->lock);
-            return RN_WSI_ERROR_SURFACE_LOST;
-        }
+        // Snapshot the exclusive acquired IOSurface and release swapchain->lock so
+        // concurrent vkAcquireNextImageKHR / check_extent calls never stall behind
+        // IOSurfaceUnlock, CoreAnimation transaction flush, or IOSurfaceLock.
+        IOSurfaceRef surf = img->surface;
+        CFRetain(surf);
+        const bool was_locked = img->locked;
+        img->locked = false;
+        struct rn_wsi_metal_surface *wsi_surface = swapchain->surface;
+        const uint32_t sc_w = swapchain->width;
+        const uint32_t sc_h = swapchain->height;
+        swapchain->presenting_count++;
+        pthread_mutex_unlock(&swapchain->lock);
 
         // Briefly unlock/relock so IOSurface seed increments for WindowServer damage tracking
         // while keeping the zero-copy CPU/GPU backing address stable across frames.
         uint32_t seed = 0u;
-        if (img->locked) {
-            IOSurfaceUnlock(img->surface, 0, &seed);
-            img->locked = false;
+        if (was_locked) {
+            IOSurfaceUnlock(surf, 0, &seed);
         }
 
-        // Present zero-copy via our managed CoreAnimation sublayer so CoreAnimation
-        // composites the IOSurface directly without mutating CAMetalLayer.contents or
-        // invoking Metal device recursion.
-        CALayer *target = swapchain->surface->present_layer;
-        const CGRect root_bounds = root.bounds;
-        const CGFloat root_scale = root.contentsScale > 0.0 ? root.contentsScale : 1.0;
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        if (target) {
-            if (!CGRectEqualToRect(swapchain->surface->last_present_frame, root_bounds)) {
-                target.frame = root_bounds;
-                swapchain->surface->last_present_frame = root_bounds;
+        int ext_status = RN_WSI_SUCCESS;
+        bool surface_lost = false;
+        if (!wsi_surface) {
+            surface_lost = true;
+        } else {
+            pthread_mutex_lock(&wsi_surface->lock);
+            CALayer *root = wsi_surface->root_layer;
+            if (!root) {
+                surface_lost = true;
+            } else {
+                // Present zero-copy via our managed CoreAnimation sublayer so CoreAnimation
+                // composites the IOSurface directly without mutating CAMetalLayer.contents or
+                // invoking Metal device recursion.
+                CALayer *target = wsi_surface->present_layer;
+                const CGRect root_bounds = root.bounds;
+                const CGFloat root_scale = root.contentsScale > 0.0 ? root.contentsScale : 1.0;
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                if (target) {
+                    if (!rn_rect_eq(wsi_surface->last_present_frame, root_bounds)) {
+                        target.frame = root_bounds;
+                        wsi_surface->last_present_frame = root_bounds;
+                    }
+                    if (wsi_surface->last_present_scale != root_scale) {
+                        target.contentsScale = root_scale;
+                        wsi_surface->last_present_scale = root_scale;
+                    }
+                    target.contents = RN_WSI_BRIDGE_ID(surf);
+                }
+                [CATransaction commit];
+
+                uint32_t lw = 0u, lh = 0u;
+                query_surface_extent(wsi_surface, &lw, &lh);
+                ext_status =
+                    (lw == 0u || lh == 0u)
+                        ? (wsi_surface->had_nonzero_extent ? RN_WSI_OUT_OF_DATE : RN_WSI_SUCCESS)
+                        : ((lw == sc_w && lh == sc_h) ? RN_WSI_SUCCESS : RN_WSI_SUBOPTIMAL);
             }
-            if (swapchain->surface->last_present_scale != root_scale) {
-                target.contentsScale = root_scale;
-                swapchain->surface->last_present_scale = root_scale;
-            }
-            target.contents = RN_WSI_BRIDGE_ID(img->surface);
+            pthread_mutex_unlock(&wsi_surface->lock);
         }
-        [CATransaction commit];
-        [CATransaction flush];
 
-        // Relock with kIOSurfaceLockAvoidSync so we preserve the zero-copy CPU/GPU
-        // backing address without stalling on WindowServer compositing the frame we
-        // just handed off.
-        if (IOSurfaceLock(img->surface, kIOSurfaceLockAvoidSync, NULL) == kIOReturnSuccess) {
-            img->locked = true;
-            img->cpu_base = IOSurfaceGetBaseAddress(img->surface);
+        if (!surface_lost) {
+            // Flush this thread's CATransaction outside both locks.
+            [CATransaction flush];
         }
-        img->acquired = false;
-        swapchain->displayed_index = (int)image_index;
-        swapchain->present_count++;
-        swapchain->last_present_ns = rn_wsi_now_ns();
-        pthread_cond_signal(&swapchain->avail_cond);
 
-        uint32_t lw = 0u, lh = 0u;
-        query_surface_extent(swapchain->surface, &lw, &lh);
-        const int ext_status =
-            (lw == 0u || lh == 0u)
-                ? (swapchain->surface->had_nonzero_extent ? RN_WSI_OUT_OF_DATE : RN_WSI_SUCCESS)
-                : ((lw == swapchain->width && lh == swapchain->height) ? RN_WSI_SUCCESS : RN_WSI_SUBOPTIMAL);
+        // Relock with kIOSurfaceLockAvoidSync outside both locks so we preserve the
+        // zero-copy CPU/GPU backing address without stalling acquire or WindowServer.
+        bool relocked = false;
+        void *new_base = NULL;
+        if (IOSurfaceLock(surf, kIOSurfaceLockAvoidSync, NULL) == kIOReturnSuccess) {
+            relocked = true;
+            new_base = IOSurfaceGetBaseAddress(surf);
+        }
+        CFRelease(surf);
 
-        pthread_mutex_unlock(&swapchain->surface->lock);
+        pthread_mutex_lock(&swapchain->lock);
+        img = &swapchain->images[image_index];
+        img->locked = relocked;
+        if (relocked)
+            img->cpu_base = new_base;
+        if (!surface_lost) {
+            img->acquired = false;
+            swapchain->displayed_index = (int)image_index;
+            swapchain->present_count++;
+            swapchain->last_present_ns = rn_wsi_now_ns();
+        }
+        swapchain->presenting_count--;
+        pthread_cond_broadcast(&swapchain->avail_cond);
         pthread_mutex_unlock(&swapchain->lock);
-        return ext_status;
+        return surface_lost ? RN_WSI_ERROR_SURFACE_LOST : ext_status;
     }
 }
 

@@ -356,7 +356,7 @@ static void rn_encoder_use_resource(RedNaviMTLCommandBuffer *cb, id<MTLResource>
         RedNaviMTLTexture *tex = (RedNaviMTLTexture *)res;
         if (tex->img) {
             rn_vk *vk = rn_vk_shared();
-            [tex syncFromSurface];
+            if (tex->surf) [tex syncFromSurface];
             if (vk) rn_vk_heap_image_mark_dirty(vk, tex->img);
         }
         if (usage & MTLResourceUsageWrite) {

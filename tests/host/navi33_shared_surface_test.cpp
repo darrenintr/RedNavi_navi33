@@ -317,8 +317,10 @@ int main() {
 
         // Seed mismatch (CPU mutated surface to seed 8) -> automatic miss!
         assert(!vt.queryVerified(310, 0, 80, 1920, 1080, 8294400u, 8u, kWindowServer, proofChrome, &vr));
-        // Format/dimension mismatch -> automatic miss!
-        assert(!vt.queryVerified(310, 0, 81, 1920, 1080, 8294400u, 7u, kWindowServer, proofChrome, &vr));
+        // Companion sRGB view format (81 = BGRA8Unorm_sRGB) matches BGRA8Unorm (80);
+        // incompatible format (70 = RGBA8Unorm) or dimension mismatch -> automatic miss!
+        assert(vt.queryVerified(310, 0, 81, 1920, 1080, 8294400u, 7u, kWindowServer, proofChrome, &vr));
+        assert(!vt.queryVerified(310, 0, 70, 1920, 1080, 8294400u, 7u, kWindowServer, proofChrome, &vr));
         assert(!vt.queryVerified(310, 0, 80, 1920, 1079, 8294400u, 7u, kWindowServer, proofChrome, &vr));
 
         // Double-buffered mid-frame isolation: when Chrome re-reserves Frame 2 on the
@@ -525,13 +527,15 @@ int main() {
         assert(hs.queryVerified(2001, 0, 80, 128, 128, 65536u, 2u, kOwnerB, gpuProof, &vr));
         assert(vr.consumerObserved);
 
-        // Fresh consumer-observed slot is tier 2; after advancing clock past kStaleClockDelta
-        // it demotes to tier 0 so idle surfaces do not pin VRAM forever.
+        // Fresh consumer-observed slot is tier 3; after advancing clock past kStaleClockDelta
+        // it demotes to tier 2 (still strictly above tier 0 unpublished / stale host-mirrored
+        // and tier 1 fresh host-mirrored slots) so live GPU-only windows never fall back to
+        // stale host RAM unless the pool is genuinely exhausted.
         const int slot2001 = hs.findSlotVerified(2001, 0, gpuProof);
         assert(slot2001 >= 0);
-        assert(hs.evictionTier(hs.entries[slot2001]) == 2u);
+        assert(hs.evictionTier(hs.entries[slot2001]) == 3u);
         hs.clock += s::kStaleClockDelta + 1u;
-        assert(hs.evictionTier(hs.entries[slot2001]) == 0u);
+        assert(hs.evictionTier(hs.entries[slot2001]) == 2u);
 
         // Producer teardown clears producerSeen as well as entries.
         assert(hs.releaseOwner(kOwnerA, hFree) == 1);
@@ -559,32 +563,47 @@ int main() {
         auto dFree = [&](int) { dFreed++; };
         const s::BackingProof p1 = makeProof(65536ull, 0xa00000000ull);
         const s::BackingProof p2 = makeProof(65536ull, 0xa10000000ull);
+        const s::BackingProof p3 = makeProof(65536ull, 0xa20000000ull);
         s::VerifiedResult vr{};
         const uint64_t t0 = 100000000000ull;
 
-        // Published double-buffered slot (surface 3001) + unpublished slot (surface 3002).
+        // VRAM-authoritative double-buffered slot (surface 3001) + unpublished slot (surface 3002)
+        // + host-mirrored published slot (surface 3003, no consumer writeback skip).
         assert(dyn.reserveVerified(3001, 0, 80, 128, 128, 65536u, kOwnerA, p1, dAlloc, dFree, &vr, false, t0));
         assert(dyn.publishVerified(3001, 0, 80, 128, 128, 65536u, 1u, kOwnerA, p1, &vr, t0));
         assert(dyn.queryVerified(3001, 0, 80, 128, 128, 65536u, 1u, kOwnerB, p1, &vr, t0));
-        // Second reserve creates double-buffer staging BO; publish promotes and keeps prev BO.
+        // Second reserve creates double-buffer staging BO with consumerObserved=true; publish marks vramAuthoritative.
         assert(dyn.reserveVerified(3001, 0, 80, 128, 128, 65536u, kOwnerA, p1, dAlloc, dFree, &vr, false, t0));
         assert(dyn.publishVerified(3001, 0, 80, 128, 128, 65536u, 2u, kOwnerA, p1, &vr, t0));
         assert(dyn.reserveVerified(3002, 0, 80, 128, 128, 65536u, kOwnerA, p2, dAlloc, dFree, &vr, false, t0));
-        assert(dyn.count == 2u && dyn.vramBytes == 65536ull * 3ull);
+        assert(dyn.reserveVerified(3003, 0, 80, 128, 128, 65536u, kOwnerA, p3, dAlloc, dFree, &vr, false, t0));
+        assert(dyn.publishVerified(3003, 0, 80, 128, 128, 65536u, 1u, kOwnerA, p3, &vr, t0));
+        assert(dyn.count == 3u && dyn.vramBytes == 65536ull * 4ull);
 
-        // At t0 + 4s: extra staging BO of 3001 shrinks back to pool; primary 3001 and 3002 stay alive.
+        // At t0 + 4s: extra staging BO of 3001 shrinks back to pool; primary 3001, 3002, and 3003 stay alive.
         assert(dyn.reapIdle(t0 + s::kIdleStagingTtlNs, dFree) == 1u);
-        assert(dFreed == 1 && dyn.count == 2u && dyn.vramBytes == 65536ull * 2ull);
+        assert(dFreed == 1 && dyn.count == 3u && dyn.vramBytes == 65536ull * 3ull);
         assert(dyn.queryVerified(3001, 0, 80, 128, 128, 65536u, 2u, kOwnerB, p1, &vr, t0)); // primary still hits!
 
-        // At t0 + 5s: unpublished slot 3002 is reaped; published 3001 stays alive.
+        // At t0 + 5s: unpublished slot 3002 is reaped; published 3001 and 3003 stay alive.
         assert(dyn.reapIdle(t0 + s::kIdleUnpublishedTtlNs, dFree) == 1u);
-        assert(dFreed == 2 && dyn.count == 1u && dyn.vramBytes == 65536ull);
+        assert(dFreed == 2 && dyn.count == 2u && dyn.vramBytes == 65536ull * 2ull);
         assert(dyn.findSlotVerified(3002, 0, p2) < 0);
 
-        // At t0 + 15s: idle published slot 3001 is reaped; VRAM returns cleanly to 0.
+        // At t0 + 15s: host-mirrored published slot 3003 is reaped, while VRAM-authoritative
+        // slot 3001 MUST survive so static on-screen UI (e.g., menu bar clock) never falls back
+        // to stale CPU RAM after 15s idle — even across 60s+ or after consumer disconnect.
         assert(dyn.reapIdle(t0 + s::kIdlePublishedTtlNs, dFree) == 1u);
-        assert(dFreed == 3 && dyn.count == 0u && dyn.vramBytes == 0ull && dyn.reaped == 3u);
+        assert(dFreed == 3 && dyn.count == 1u && dyn.vramBytes == 65536ull && dyn.reaped == 3u);
+        assert(dyn.findSlotVerified(3003, 0, p3) < 0);
+        assert(dyn.reapIdle(t0 + 60000000000ull, dFree) == 0u);
+        assert(dyn.queryVerified(3001, 0, 80, 128, 128, 65536u, 2u, kOwnerB, p1, &vr, t0));
+        // Even if consumer disconnects (clearing consumerObserved), vramAuthoritative still protects 3001.
+        assert(dyn.releaseOwner(kOwnerB, dFree) == 0u);
+        assert(dyn.reapIdle(t0 + 90000000000ull, dFree) == 0u);
+        assert(dyn.count == 1u && dyn.vramBytes == 65536ull);
+        // Producer teardown reclaims the remaining authoritative BO cleanly.
+        assert(dyn.releaseOwner(kOwnerA, dFree) == 1u && dFreed == 4 && dyn.count == 0u && dyn.vramBytes == 0ull);
     }
 
     // Bi-planar NV12 (Plane 0 R8Unorm + Plane 1 RG8Unorm) 3-frame VCN4 <-> WindowServer
@@ -638,6 +657,42 @@ int main() {
         assert(vid.queryVerified(kSurf, 1u, 30u, 960u, 540u, kUvBytes, 3u, kOwnerB, ioProof, &uvRes) && uvRes.boIdx == uvBo3);
         // Clean teardown frees all 4 BOs (2 planes x 2 double-buffer slots).
         assert(vid.releaseOwner(kOwnerA, vFree) == 2u && vidFreed == 4 && vid.count == 0u && vid.vramBytes == 0ull);
+    }
+
+    // Companion UNORM <-> sRGB format compatibility (BGRA8 80<->81, RGBA8 70<->71):
+    // QuartzCore CA::CG::fill_image and WindowServer often wrap the same IOSurface with
+    // the companion linear/sRGB MTLPixelFormat; query/publish/re-reserve must match instead
+    // of missing and falling back to stale host CPU RAM.
+    {
+        s::Table fmtTbl{};
+        int nextFmtBo = 8000;
+        int fmtFreed = 0;
+        auto fAlloc = [&](uint32_t) -> int { return nextFmtBo++; };
+        auto fFree = [&](int) { fmtFreed++; };
+        const s::BackingProof pfBgra = makeProof(65536ull, 0xc00000000ull);
+        const s::BackingProof pfRgba = makeProof(65536ull, 0xc10000000ull);
+        s::VerifiedResult vr{};
+
+        assert(fmtTbl.reserveVerified(5001u, 0u, 80u, 128u, 128u, 65536u, kOwnerA, pfBgra, fAlloc, fFree, &vr));
+        assert(fmtTbl.publishVerified(5001u, 0u, 80u, 128u, 128u, 65536u, 1u, kOwnerA, pfBgra, &vr));
+        // Consumer querying BGRA8Unorm_sRGB (81) hits BGRA8Unorm (80) entry; incompatible formats still miss.
+        assert(fmtTbl.queryVerified(5001u, 0u, 81u, 128u, 128u, 65536u, 1u, kOwnerB, pfBgra, &vr));
+        assert(vr.consumerObserved);
+        assert(!fmtTbl.queryVerified(5001u, 0u, 70u, 128u, 128u, 65536u, 1u, kOwnerB, pfBgra, &vr));
+        assert(!fmtTbl.queryVerified(5001u, 0u, 94u, 128u, 128u, 65536u, 1u, kOwnerB, pfBgra, &vr));
+        // Producer re-reserving/publishing with companion sRGB (81) preserves double-buffering and consumerObserved.
+        const int bo1 = vr.boIdx;
+        assert(fmtTbl.reserveVerified(5001u, 0u, 81u, 128u, 128u, 65536u, kOwnerA, pfBgra, fAlloc, fFree, &vr));
+        assert(vr.consumerObserved && vr.boIdx != bo1);
+        assert(fmtTbl.publishVerified(5001u, 0u, 81u, 128u, 128u, 65536u, 2u, kOwnerA, pfBgra, &vr));
+        assert(fmtTbl.queryVerified(5001u, 0u, 80u, 128u, 128u, 65536u, 2u, kOwnerB, pfBgra, &vr));
+
+        // RGBA8Unorm_sRGB (71) <-> RGBA8Unorm (70) companion pair.
+        assert(fmtTbl.reserveVerified(5002u, 0u, 71u, 128u, 128u, 65536u, kOwnerA, pfRgba, fAlloc, fFree, &vr));
+        assert(fmtTbl.publishVerified(5002u, 0u, 71u, 128u, 128u, 65536u, 1u, kOwnerA, pfRgba, &vr));
+        assert(fmtTbl.queryVerified(5002u, 0u, 70u, 128u, 128u, 65536u, 1u, kOwnerB, pfRgba, &vr));
+        assert(!fmtTbl.queryVerified(5002u, 0u, 80u, 128u, 128u, 65536u, 1u, kOwnerB, pfRgba, &vr));
+        assert(fmtTbl.releaseOwner(kOwnerA, fFree) == 2u && fmtFreed == 3);
     }
 
     std::puts("Navi33 shared GPU IOSurface registry tests passed");

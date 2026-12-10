@@ -8,6 +8,7 @@ static rn_vk_render *rn_mesh_render_for_draw(RedNaviMTLRenderPipelineState *p, c
         const rn_vk_color_layout *colors) {
     rn_vk *vk = rn_vk_shared();
     if (!vk || p->dead || !p->isMesh) return NULL;
+    const BOOL dynRenderState = rn_vk_supports_dynamic_render_state(vk) != 0;
     uint32_t objL[3] = {
         d->objLocal[0] ? d->objLocal[0] : 1u,
         d->objLocal[1] ? d->objLocal[1] : 1u,
@@ -18,6 +19,12 @@ static rn_vk_render *rn_mesh_render_for_draw(RedNaviMTLRenderPipelineState *p, c
         d->meshLocal[1] ? d->meshLocal[1] : 1u,
         d->meshLocal[2] ? d->meshLocal[2] : 1u,
     };
+    const uint32_t keyCull = dynRenderState ? 0u : (uint32_t)d->cull;
+    const uint32_t keyCw = dynRenderState ? 1u : (d->clockwise ? 1u : 0u);
+    const uint32_t keyDclamp = (dynRenderState && rn_vk_supports_dynamic_depth_clamp(vk)) ? 0u : (d->depthClamp ? 1u : 0u);
+    const uint32_t keyPline = (dynRenderState && rn_vk_supports_dynamic_polygon_mode(vk)) ? 0u : (d->polygonLine ? 1u : 0u);
+    rn_vk_depth_state keyDepth = {.depth_compare = MTLCompareFunctionAlways};
+    if (!dynRenderState && p->depthFormat) keyDepth = d->depth;
     struct {
         uint32_t obj[3], mesh[3];
         uint32_t cull, cw, dclamp, pline, mvp, map, cnt;
@@ -26,12 +33,12 @@ static rn_vk_render *rn_mesh_render_for_draw(RedNaviMTLRenderPipelineState *p, c
     } k = {
         .obj = {objL[0], objL[1], objL[2]},
         .mesh = {meshL[0], meshL[1], meshL[2]},
-        .cull = d->cull, .cw = d->clockwise ? 1u : 0u,
-        .dclamp = d->depthClamp ? 1u : 0u, .pline = d->polygonLine ? 1u : 0u,
+        .cull = keyCull, .cw = keyCw,
+        .dclamp = keyDclamp, .pline = keyPline,
         .mvp = (d->nviewports > 1 || d->nscissors > 1) ? 1u : 0u,
         .map = colors ? colors->mapping : RN_VK_COLOR_MAP_IDENTITY,
         .cnt = colors ? colors->count : 0u,
-        .ds = d->depth,
+        .ds = keyDepth,
     };
     if (colors) memcpy(k.fmts, colors->formats, sizeof(k.fmts));
     NSData *keyData = [NSData dataWithBytes:&k length:sizeof(k)];
@@ -46,17 +53,17 @@ static rn_vk_render *rn_mesh_render_for_draw(RedNaviMTLRenderPipelineState *p, c
         desc.nvbind = p->n[0]; desc.vbinds = p->binds[0];
         desc.nfbind = p->n[1]; desc.fbinds = p->binds[1];
         desc.ntargets = p->nt;
-        desc.cull_mode = d->cull; desc.front_clockwise = d->clockwise;
+        desc.cull_mode = keyCull; desc.front_clockwise = keyCw ? 1 : 0;
         desc.samples = p->samples; desc.depth_stencil_format = p->depthFormat;
-        desc.depth = d->depth; desc.depth_format = p->dfmt;
-        desc.depth_clamp = d->depthClamp ? 1 : 0;
-        desc.polygon_line = d->polygonLine ? 1 : 0;
+        desc.depth = keyDepth; desc.depth_format = p->dfmt;
+        desc.depth_clamp = keyDclamp ? 1 : 0;
+        desc.polygon_line = keyPline ? 1 : 0;
         desc.alpha_to_coverage = p->alphaToCoverage ? 1 : 0;
         desc.alpha_to_one = p->alphaToOne ? 1 : 0;
         desc.rasterizer_discard = p->rasterizerDiscard ? 1 : 0;
         desc.multi_viewport = k.mvp ? 1 : 0;
         desc.attachmentless = p->attachmentless ? 1 : 0;
-        desc.dynamic_state = rn_vk_supports_dynamic_render_state(vk) ? 1 : 0;
+        desc.dynamic_state = dynRenderState ? 1 : 0;
         desc.uses_heap = p->usesHeap ? 1 : 0;
         desc.vs_push_bytes = p->stagePushBytes[0];
         desc.fs_push_bytes = p->stagePushBytes[1];
@@ -458,11 +465,11 @@ static id rn_mesh_pso_from_descriptor(id<MTLDevice> dev, MTLMeshRenderPipelineDe
 - (void)drawPatches:(NSUInteger)numberOfPatchControlPoints patchStart:(NSUInteger)patchStart patchCount:(NSUInteger)patchCount
    patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
       instanceCount:(NSUInteger)instanceCount baseInstance:(NSUInteger)baseInstance {
-    (void)numberOfPatchControlPoints;
     if (!pso || !patchCount || !instanceCount) return;
     RNDraw *d = [self captureDrawState];
     if (!d) return;
     d->isTess = YES;
+    d->patchControlPoints = (uint8_t)(numberOfPatchControlPoints <= 32 ? numberOfPatchControlPoints : 32);
     d->vertexStart = (unsigned)patchStart;
     d->vertexCount = (unsigned)patchCount;
     d->instanceCount = (unsigned)instanceCount;
@@ -481,11 +488,11 @@ static id rn_mesh_pso_from_descriptor(id<MTLDevice> dev, MTLMeshRenderPipelineDe
 - (void)drawPatches:(NSUInteger)numberOfPatchControlPoints patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
 patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset indirectBuffer:(id<MTLBuffer>)indirectBuffer
 indirectBufferOffset:(NSUInteger)indirectBufferOffset {
-    (void)numberOfPatchControlPoints;
     if (!pso || ![indirectBuffer isKindOfClass:[RedNaviMTLBuffer class]]) return;
     RNDraw *d = [self captureDrawState];
     if (!d) return;
     d->isTess = YES;
+    d->patchControlPoints = (uint8_t)(numberOfPatchControlPoints <= 32 ? numberOfPatchControlPoints : 32);
     d->indirect = (RedNaviMTLBuffer *)indirectBuffer;
     d->indirectOffset = indirectBufferOffset;
     d->tessFactorBuf = tessFactorBuf;
@@ -504,11 +511,11 @@ indirectBufferOffset:(NSUInteger)indirectBufferOffset {
           patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
    controlPointIndexBuffer:(id<MTLBuffer>)controlPointIndexBuffer controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
              instanceCount:(NSUInteger)instanceCount baseInstance:(NSUInteger)baseInstance {
-    (void)numberOfPatchControlPoints;
     if (!pso || !patchCount || !instanceCount) return;
     RNDraw *d = [self captureDrawState];
     if (!d) return;
     d->isTess = YES;
+    d->patchControlPoints = (uint8_t)(numberOfPatchControlPoints <= 32 ? numberOfPatchControlPoints : 32);
     d->vertexStart = (unsigned)patchStart;
     d->vertexCount = (unsigned)patchCount;
     d->instanceCount = (unsigned)instanceCount;
@@ -533,11 +540,11 @@ indirectBufferOffset:(NSUInteger)indirectBufferOffset {
     patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset controlPointIndexBuffer:(id<MTLBuffer>)controlPointIndexBuffer
 controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset indirectBuffer:(id<MTLBuffer>)indirectBuffer
       indirectBufferOffset:(NSUInteger)indirectBufferOffset {
-    (void)numberOfPatchControlPoints;
     if (!pso || ![indirectBuffer isKindOfClass:[RedNaviMTLBuffer class]]) return;
     RNDraw *d = [self captureDrawState];
     if (!d) return;
     d->isTess = YES;
+    d->patchControlPoints = (uint8_t)(numberOfPatchControlPoints <= 32 ? numberOfPatchControlPoints : 32);
     d->indirect = (RedNaviMTLBuffer *)indirectBuffer;
     d->indirectOffset = indirectBufferOffset;
     d->tessFactorBuf = tessFactorBuf;

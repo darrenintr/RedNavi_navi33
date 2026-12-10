@@ -30,9 +30,10 @@ static inline int rn_surface_seed_fast_path_enabled(void) {
 }
 
 // WindowServer's menu bar strips can change pixels at the same IOSurface seed.
-// They are cheap to compare on each read, including at doubled resolution.
+// They are cheap to compare on each read, including at doubled/Tahoe HiDPI
+// resolutions up to 96 px tall.
 static inline int rn_surface_requires_pixel_check(uint32_t width, uint32_t height) {
-    return width >= 256 && height != 0 && height <= 48;
+    return width >= 256 && height != 0 && height <= 96;
 }
 
 // The seed of the surface is the seed of the last sync: when it did not move,

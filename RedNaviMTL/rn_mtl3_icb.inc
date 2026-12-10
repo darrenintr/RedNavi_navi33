@@ -108,6 +108,7 @@ typedef struct {
     RNICBSnapshot *_cachedSnapshot;
     MTLPurgeableState _purgeable;
     RedNaviMTLBuffer *_gpuRecordBuf;
+    BOOL _gpuAddressExposed;
 }
 @property (readonly, nullable) id<MTLDevice> device;
 @property (readonly) NSUInteger size;
@@ -510,7 +511,10 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 - (NSUInteger)heapOffset { return 0; }
 - (NSUInteger)allocatedSize { return _gpuRecordBuf ? _gpuRecordBuf.length : _size * sizeof(RNICBGpuSlot); }
 - (MTLResourceID)gpuResourceID {
+    os_unfair_lock_lock(&_lock);
+    _gpuAddressExposed = YES;
     uint64_t addr = _gpuRecordBuf ? _gpuRecordBuf.gpuAddress : (uint64_t)(uintptr_t)self;
+    os_unfair_lock_unlock(&_lock);
     return (MTLResourceID){addr};
 }
 - (BOOL)isAliasable { return NO; }
@@ -546,7 +550,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 }
 - (RNICBSnapshot *)activeSnapshot:(NSRange)range {
     os_unfair_lock_lock(&_lock);
-    if (!_gpuRecordBuf && _cachedSnapshot && _cachedSnapshot->generation == _generation &&
+    const BOOL canCache = !_gpuAddressExposed || !_gpuRecordBuf;
+    if (canCache && _cachedSnapshot && _cachedSnapshot->generation == _generation &&
         NSEqualRanges(_cachedSnapshot->range, range)) {
         RNICBSnapshot *hit = _cachedSnapshot;
         os_unfair_lock_unlock(&_lock);
@@ -554,31 +559,52 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     }
     NSMutableArray<RNICBCommand *> *active = [NSMutableArray new];
     if (range.length) {
-        const RNICBGpuSlot *gpuSlots = (_gpuRecordBuf && _gpuRecordBuf.contents) ? (const RNICBGpuSlot *)_gpuRecordBuf.contents : NULL;
         const NSUInteger first = range.location, end = range.location + range.length;
-        for (NSUInteger idx = first; idx < end; idx++) {
-            RNICBCommand *value = _slots[idx];
-            if (value && value->state.type) {
-                [active addObject:[value copy]];
-            } else if (gpuSlots && gpuSlots[idx].commandType != 0) {
-                // Materialize GPU-written command slot from the BDA-backed ICB storage.
-                const RNICBGpuSlot *g = &gpuSlots[idx];
-                if ((descriptor.commandTypes & (MTLIndirectCommandType)g->commandType) != 0) {
-                    RNICBCommand *mc = [RNICBCommand new];
-                    mc->state.type = (MTLIndirectCommandType)g->commandType;
-                    mc->state.primitive = g->primitive;
-                    mc->state.count = g->count;
-                    mc->state.instances = g->instances ? g->instances : 1u;
-                    mc->state.start = g->start;
-                    mc->state.baseVertex = g->baseVertex;
-                    mc->state.baseInstance = g->baseInstance;
-                    mc->state.index32 = (g->flags & 1u) != 0;
-                    mc->state.barrier = (g->flags & 2u) != 0;
-                    mc->state.grid = MTLSizeMake(g->grid[0], g->grid[1], g->grid[2]);
-                    mc->state.local = MTLSizeMake(g->local[0], g->local[1], g->local[2]);
-                    mc->state.meshLocal = MTLSizeMake(g->meshLocal[0], g->meshLocal[1], 1);
-                    mc->state.patchControlPoints = g->grid[0];
-                    [active addObject:mc];
+        if (canCache) {
+            const NSUInteger firstWord = first >> 6;
+            const NSUInteger lastWord = (end - 1u) >> 6;
+            for (NSUInteger wi = firstWord; wi <= lastWord && wi < _activeWords; wi++) {
+                uint64_t word = _activeBits[wi];
+                if (!word) continue;
+                if (wi == firstWord && (first & 63u))
+                    word &= (~0ull) << (first & 63u);
+                if (wi == lastWord && (end & 63u))
+                    word &= (1ull << (end & 63u)) - 1ull;
+                while (word) {
+                    const unsigned bit = (unsigned)__builtin_ctzll(word);
+                    word &= word - 1ull;
+                    const NSUInteger idx = (wi << 6) + bit;
+                    RNICBCommand *value = _slots[idx];
+                    if (value && value->state.type)
+                        [active addObject:[value copy]];
+                }
+            }
+        } else {
+            const RNICBGpuSlot *gpuSlots = (_gpuRecordBuf && _gpuRecordBuf.contents) ? (const RNICBGpuSlot *)_gpuRecordBuf.contents : NULL;
+            for (NSUInteger idx = first; idx < end; idx++) {
+                RNICBCommand *value = _slots[idx];
+                if (value && value->state.type) {
+                    [active addObject:[value copy]];
+                } else if (gpuSlots && gpuSlots[idx].commandType != 0) {
+                    // Materialize GPU-written command slot from the BDA-backed ICB storage.
+                    const RNICBGpuSlot *g = &gpuSlots[idx];
+                    if ((descriptor.commandTypes & (MTLIndirectCommandType)g->commandType) != 0) {
+                        RNICBCommand *mc = [RNICBCommand new];
+                        mc->state.type = (MTLIndirectCommandType)g->commandType;
+                        mc->state.primitive = g->primitive;
+                        mc->state.count = g->count;
+                        mc->state.instances = g->instances ? g->instances : 1u;
+                        mc->state.start = g->start;
+                        mc->state.baseVertex = g->baseVertex;
+                        mc->state.baseInstance = g->baseInstance;
+                        mc->state.index32 = (g->flags & 1u) != 0;
+                        mc->state.barrier = (g->flags & 2u) != 0;
+                        mc->state.grid = MTLSizeMake(g->grid[0], g->grid[1], g->grid[2]);
+                        mc->state.local = MTLSizeMake(g->local[0], g->local[1], g->local[2]);
+                        mc->state.meshLocal = MTLSizeMake(g->meshLocal[0], g->meshLocal[1], 1);
+                        mc->state.patchControlPoints = g->grid[0];
+                        [active addObject:mc];
+                    }
                 }
             }
         }
@@ -587,7 +613,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     snap->generation = _generation;
     snap->range = range;
     snap->activeCommands = active;
-    _cachedSnapshot = snap;
+    if (canCache) _cachedSnapshot = snap;
     os_unfair_lock_unlock(&_lock);
     return snap;
 }

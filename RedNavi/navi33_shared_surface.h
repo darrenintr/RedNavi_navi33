@@ -119,6 +119,8 @@ struct Entry {
     bool published = false;
     bool verified = false;
     bool consumerObserved = false;
+    bool pendingVramOnly = false;
+    bool vramAuthoritative = false;
     bool stagingInFlight = false;
     bool prevValid = false;
     uint32_t iosurfaceId = 0;
@@ -315,11 +317,27 @@ public:
         maxVramBytesPerOwner = ((target * 3ull) / 4ull) & ~4095ull;
     }
 
+    static bool isVramAuthoritative(const Entry &e) {
+        return e.published && (e.vramAuthoritative || e.consumerObserved);
+    }
+
+    // UNORM and sRGB companion MTLPixelFormats share identical 4-byte texel layout
+    // (BGRA8Unorm=80 <-> BGRA8Unorm_sRGB=81, RGBA8Unorm=70 <-> RGBA8Unorm_sRGB=71).
+    // Consumers (e.g., QuartzCore CA::CG::fill_image or WindowServer color-matched
+    // compositing) frequently wrap the same IOSurface with the companion view format.
+    static bool formatsCompatible(uint32_t a, uint32_t b) {
+        if (a == b) return true;
+        return (a == 80u && b == 81u) || (a == 81u && b == 80u) ||
+               (a == 70u && b == 71u) || (a == 71u && b == 70u);
+    }
+
     // Automatically reclaim idle VRAM back to the device-local pool:
     //   - Unpublished slots idle >= kIdleUnpublishedTtlNs (5s) are dropped.
-    //   - Published slots idle >= kIdlePublishedTtlNs (15s) are dropped.
-    //   - Published double-buffered slots idle >= kIdleStagingTtlNs (4s) release
-    //     their extra staging BO while keeping the published primary BO live.
+    //   - Host-mirrored published slots idle >= kIdlePublishedTtlNs (15s) are dropped.
+    //   - VRAM-authoritative / consumer-observed published slots (whose producer
+    //     skipped host CPU writeback) keep their primary BO alive across idle
+    //     periods (e.g., menu bar clocks or static windows) while shrinking their
+    //     extra double-buffer staging BO after kIdleStagingTtlNs (4s).
     template <typename FreeFn>
     uint32_t reapIdle(uint64_t nowNs, FreeFn &&freeBo) {
         if (!nowNs || !count) return 0u;
@@ -329,7 +347,7 @@ public:
             if (!e.active || !e.lastUseNs || nowNs <= e.lastUseNs) continue;
             const uint64_t ageNs = nowNs - e.lastUseNs;
             if ((!e.published && ageNs >= kIdleUnpublishedTtlNs) ||
-                (e.published && ageNs >= kIdlePublishedTtlNs)) {
+                (e.published && !isVramAuthoritative(e) && ageNs >= kIdlePublishedTtlNs)) {
                 int oldStaging = -1;
                 const int oldBo = dropSlot(static_cast<int>(i), &oldStaging);
                 reaped++;
@@ -488,13 +506,15 @@ public:
     }
 
     uint32_t evictionTier(const Entry &e) const {
-        // Evict unpublished slots and long-idle stale slots first, then published slots
-        // with no confirmed consumer; protect active consumer-observed slots whose host
-        // RAM writeback was skipped.
+        // Evict unpublished and stale host-mirrored slots first, then active
+        // host-mirrored slots. Protect VRAM-authoritative / consumer-observed
+        // slots (whose host RAM writeback was skipped) strictly above all
+        // host-mirrored slots so idle windows never fall back to stale host RAM
+        // unless the pool is genuinely exhausted.
         if (!e.published) return 0u;
-        if (clock > e.lastUse && (clock - e.lastUse) > kStaleClockDelta) return 0u;
-        if (!e.consumerObserved) return 1u;
-        return 2u;
+        const bool stale = clock > e.lastUse && (clock - e.lastUse) > kStaleClockDelta;
+        if (!isVramAuthoritative(e)) return stale ? 0u : 1u;
+        return stale ? 2u : 3u;
     }
 
     bool isBetterVictim(const Entry &cand, const Entry &best) const {
@@ -591,7 +611,7 @@ public:
             if (e.ownerTag != ownerTag) return false;
             if (e.boBytes == needBytes && e.boIdx >= 0) {
                 const bool sameShape = (e.width == width && e.height == height &&
-                                        e.format == format && e.payloadBytes == payloadBytes);
+                                        formatsCompatible(e.format, format) && e.payloadBytes == payloadBytes);
                 if (sameShape && e.published && e.consumerObserved) {
                     // Double-buffered re-reserve: keep e.boIdx published and live for consumers
                     // while routing the producer's next frame into e.stagingBoIdx.
@@ -641,6 +661,7 @@ public:
                     }
                     if (e.stagingBoIdx >= 0) {
                         e.stagingInFlight = true;
+                        e.pendingVramOnly = true;
                         e.lastUse = ++clock;
                         if (nowNs) e.lastUseNs = nowNs;
                         if (out) {
@@ -658,6 +679,8 @@ public:
                     e.generation = 0;
                     e.stagingInFlight = false;
                     e.prevValid = false;
+                    e.pendingVramOnly = e.consumerObserved;
+                    e.vramAuthoritative = false;
                     e.lastUse = ++clock;
                     if (nowNs) e.lastUseNs = nowNs;
                     if (out) {
@@ -674,6 +697,7 @@ public:
                 e.generation = 0;
                 e.stagingInFlight = false;
                 e.prevValid = false;
+                e.vramAuthoritative = false;
                 if (!sameShape) {
                     if (e.stagingBoIdx >= 0) {
                         const int oldStaging = e.stagingBoIdx;
@@ -688,6 +712,7 @@ public:
                     e.consumerObserved = false;
                     e.lastConsumerTag = 0;
                 }
+                e.pendingVramOnly = e.consumerObserved;
                 e.lastUse = ++clock;
                 if (nowNs) e.lastUseNs = nowNs;
                 if (out) {
@@ -815,7 +840,7 @@ public:
         if (slot < 0) return false;
         Entry &e = entries[slot];
         if (e.ownerTag != ownerTag || e.boIdx < 0 || e.width != width || e.height != height ||
-            e.format != format || e.payloadBytes != payloadBytes)
+            !formatsCompatible(e.format, format) || e.payloadBytes != payloadBytes)
             return false;
         if (nextGeneration == UINT64_MAX) {
             e.published = false;
@@ -841,6 +866,7 @@ public:
         }
         e.publishedSeed = seed;
         e.published = true;
+        e.vramAuthoritative = e.pendingVramOnly;
         e.generation = ++nextGeneration;
         e.lastUse = ++clock;
         if (nowNs) e.lastUseNs = nowNs;
@@ -864,7 +890,7 @@ public:
         if (slot < 0) { misses++; return false; }
         Entry &e = entries[slot];
         if (!e.published || e.boIdx < 0 || e.width != width || e.height != height ||
-            e.format != format || e.payloadBytes != payloadBytes) {
+            !formatsCompatible(e.format, format) || e.payloadBytes != payloadBytes) {
             misses++;
             return false;
         }
@@ -1039,6 +1065,7 @@ public:
         }
         e.publishedSeed = seed;
         e.published = true;
+        e.vramAuthoritative = e.pendingVramOnly;
         e.generation = ++nextGeneration;
         e.lastUse = ++clock;
         publishes++;
@@ -1053,7 +1080,7 @@ public:
         if (slot < 0) { misses++; return false; }
         Entry &e = entries[slot];
         if (!e.published || e.boIdx < 0 || e.width != width || e.height != height ||
-            e.format != format || e.payloadBytes != payloadBytes || e.publishedSeed != currentSeed) {
+            !formatsCompatible(e.format, format) || e.payloadBytes != payloadBytes || e.publishedSeed != currentSeed) {
             misses++;
             return false;
         }

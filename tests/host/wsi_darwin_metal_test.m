@@ -201,6 +201,26 @@ int main(void)
         struct rn_wsi_metal_surface_caps vcaps;
         assert(rn_wsi_metal_surface_get_caps(viewSurf, &vcaps) == RN_WSI_SUCCESS);
         assert(vcaps.current_width == 854u && vcaps.current_height == 480u);
+        // 9. Verify split-lock concurrent acquire + present on triple-buffered swapchain.
+        struct rn_wsi_metal_swapchain *concSc = NULL;
+        struct rn_wsi_metal_swapchain_desc concDesc = {
+            .width = 854,
+            .height = 480,
+            .image_count = 3,
+            .vk_format = RN_WSI_VK_FORMAT_B8G8R8A8_UNORM,
+            .color_space = RN_WSI_COLOR_SPACE_SRGB_NONLINEAR,
+            .present_mode = RN_WSI_PRESENT_MODE_IMMEDIATE,
+        };
+        assert(rn_wsi_metal_swapchain_create(viewSurf, &concDesc, &concSc) == RN_WSI_SUCCESS);
+        for (int iter = 0; iter < 12; iter++) {
+            uint32_t a = UINT32_MAX, b = UINT32_MAX;
+            assert(rn_wsi_metal_swapchain_acquire_ex(concSc, 100000000ull, &a) == RN_WSI_SUCCESS);
+            assert(rn_wsi_metal_swapchain_acquire_ex(concSc, 100000000ull, &b) == RN_WSI_SUCCESS);
+            assert(a != b);
+            assert(rn_wsi_metal_swapchain_present(concSc, a) == RN_WSI_SUCCESS);
+            assert(rn_wsi_metal_swapchain_present(concSc, b) == RN_WSI_SUCCESS);
+        }
+        rn_wsi_metal_swapchain_destroy(concSc);
         rn_wsi_metal_surface_destroy(viewSurf);
     }
 

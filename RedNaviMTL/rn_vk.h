@@ -210,6 +210,12 @@ uint32_t rn_vk_max_vertex_stride(const rn_vk *vk);
 unsigned rn_vk_vertex_format_size(unsigned format);
 int rn_vk_supports_dynamic_render_state(const rn_vk *vk);
 int rn_vk_supports_dynamic_prim_restart(const rn_vk *vk);
+int rn_vk_supports_dynamic_depth_clamp(const rn_vk *vk);
+int rn_vk_supports_dynamic_polygon_mode(const rn_vk *vk);
+int rn_vk_supports_dynamic_provoking_vertex(const rn_vk *vk);
+int rn_vk_supports_dynamic_patch_control_points(const rn_vk *vk);
+int rn_vk_supports_dynamic_rendering(const rn_vk *vk);
+int rn_vk_supports_dynamic_rendering_local_read(const rn_vk *vk);
 int rn_vk_supports_fp16(const rn_vk *vk);
 int rn_vk_supports_simd_group(const rn_vk *vk);
 int rn_vk_supports_simd_reduction(const rn_vk *vk);
@@ -303,10 +309,13 @@ void rn_vk_image_set_shared_vram_gen(rn_vk_image *img, uint64_t gen);
 int rn_vk_image_try_bind_shared_direct(rn_vk *vk, rn_vk_image *img, rn_vk_buffer *vramBuf, uint64_t gen);
 void rn_vk_image_clear_shared_direct(rn_vk_image *img);
 int rn_vk_image_is_shared_direct(const rn_vk_image *img);
+rn_vk_buffer *rn_vk_image_shared_direct_buf(const rn_vk_image *img, uint64_t *outGen);
 int rn_vk_image_shared_export_try_probe(rn_vk_image *img, uint32_t seed);
 void rn_vk_image_shared_export_note_result(rn_vk_image *img, int accepted, uint32_t seed);
 int rn_vk_image_shared_query_try_probe(rn_vk_image *img, uint32_t seed, int eager);
 void rn_vk_image_shared_query_note_result(rn_vk_image *img, int hit, uint32_t seed);
+void rn_vk_shared_surface_note_known(rn_vk *vk, uint32_t surfId);
+int rn_vk_shared_surface_is_known(const rn_vk *vk, uint32_t surfId);
 rn_vk_buffer *rn_vk_image_host_import(rn_vk *vk, rn_vk_image *img, void *address, size_t bytes);
 int rn_vk_image_host_import_refused(const rn_vk_image *img);
 rn_vk_buffer *rn_vk_image_host_writeback(rn_vk *vk, rn_vk_image *img, void *address, size_t bytes);
@@ -678,6 +687,10 @@ typedef struct {
     uint8_t dyn_topology;                              // 0 points, 1 lines, 2 line strip, 3 triangles, 4 triangle strip
     uint8_t dyn_cull_mode;                             // VkCullModeFlags: 0 none, 1 front, 2 back
     uint8_t dyn_front_cw;                              // 1: clockwise front face, 0: counter-clockwise
+    uint8_t dyn_depth_clamp;                           // 1: depth clamp enabled (EDS3)
+    uint8_t dyn_polygon_line;                          // 1: wireframe polygon mode, 0: solid fill (EDS3)
+    uint8_t dyn_provoking_last;                        // 1: last provoking vertex, 0: first (EDS3)
+    uint8_t dyn_patch_control_points;                  // dynamic patch control points (EDS2, 0 = pipeline default)
     rn_vk_depth_state dyn_depth;                       // per-draw depth & stencil state when depth attachment is present
     // Mesh shader draw parameters (when pipe is a mesh pipeline).
     uint8_t is_mesh;

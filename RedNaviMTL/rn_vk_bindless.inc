@@ -846,13 +846,16 @@ uint64_t rn_vk_heap_register_image(rn_vk *vk, rn_vk_image *img, uint32_t handle_
     img->heapSlot = slot;
 
     /* Track newly registered image so its layout transitions to GENERAL before any heap use. */
-    if (!img->isBufferView) {
+    if (!img->isBufferView && !img->heapDirtyQueued) {
         if (bh->dirtyImgCount == bh->dirtyImgCap) {
             const uint32_t nc = bh->dirtyImgCap ? bh->dirtyImgCap * 2u : 64u;
             rn_vk_image **grown = realloc(bh->dirtyImgs, (size_t)nc * sizeof(*grown));
             if (grown) { bh->dirtyImgs = grown; bh->dirtyImgCap = nc; }
         }
-        if (bh->dirtyImgCount < bh->dirtyImgCap) bh->dirtyImgs[bh->dirtyImgCount++] = img;
+        if (bh->dirtyImgCount < bh->dirtyImgCap) {
+            bh->dirtyImgs[bh->dirtyImgCount++] = img;
+            img->heapDirtyQueued = 1;
+        }
     }
 
     pthread_mutex_unlock(&bh->lock);
@@ -863,17 +866,16 @@ void rn_vk_heap_image_mark_dirty(rn_vk *vk, rn_vk_image *img) {
     if (!vk || !img || !img->heapSlot || !vk->bindless || img->isBufferView) return;
     rn_vk_bindless *bh = vk->bindless;
     pthread_mutex_lock(&bh->lock);
-    int present = 0;
-    for (uint32_t i = 0; i < bh->dirtyImgCount; i++) {
-        if (bh->dirtyImgs[i] == img) { present = 1; break; }
-    }
-    if (!present) {
+    if (!img->heapDirtyQueued) {
         if (bh->dirtyImgCount == bh->dirtyImgCap) {
             const uint32_t nc = bh->dirtyImgCap ? bh->dirtyImgCap * 2u : 64u;
             rn_vk_image **grown = realloc(bh->dirtyImgs, (size_t)nc * sizeof(*grown));
             if (grown) { bh->dirtyImgs = grown; bh->dirtyImgCap = nc; }
         }
-        if (bh->dirtyImgCount < bh->dirtyImgCap) bh->dirtyImgs[bh->dirtyImgCount++] = img;
+        if (bh->dirtyImgCount < bh->dirtyImgCap) {
+            bh->dirtyImgs[bh->dirtyImgCount++] = img;
+            img->heapDirtyQueued = 1;
+        }
     }
     pthread_mutex_unlock(&bh->lock);
 }
@@ -891,11 +893,14 @@ void rn_vk_heap_unregister_image(rn_vk *vk, rn_vk_image *img) {
         rn_heap_table_entry *ht = (rn_heap_table_entry *)bh->handleTableBuf->map;
         ht[slot] = (rn_heap_table_entry){RN_HEAP_TEX_ID_BASE + slot, 0, 0};
     }
-    for (uint32_t i = 0; i < bh->dirtyImgCount; i++) {
-        if (bh->dirtyImgs[i] == img) {
-            bh->dirtyImgs[i] = bh->dirtyImgs[--bh->dirtyImgCount];
-            break;
+    if (img->heapDirtyQueued) {
+        for (uint32_t i = 0; i < bh->dirtyImgCount; i++) {
+            if (bh->dirtyImgs[i] == img) {
+                bh->dirtyImgs[i] = bh->dirtyImgs[--bh->dirtyImgCount];
+                break;
+            }
         }
+        img->heapDirtyQueued = 0;
     }
     if (bh->freeImageCount == bh->freeImageCap) {
         const uint32_t nc = bh->freeImageCap ? bh->freeImageCap * 2u : 64u;
@@ -1044,10 +1049,11 @@ void rn_vk_heap_unregister_func_table(rn_vk *vk, uint64_t resource_id) {
 }
 
 /* Flush neutral image layout init and all dirty bindless images onto the active command buffer (caller holds recordLock). */
-static void rn_vk_heap_flush_dirty_images(rn_vk *vk, VkCommandBuffer cb) {
+static int rn_vk_heap_flush_dirty_images(rn_vk *vk, VkCommandBuffer cb) {
     rn_vk_bindless *bh = vk ? __atomic_load_n(&vk->bindless, __ATOMIC_ACQUIRE) : NULL;
-    if (!bh || !bh->ready) return;
+    if (!bh || !bh->ready) return 0;
     int doNeutral = 0;
+    int didWork = 0;
     unsigned neutralCount = 0;
     VkImage neutralHandles[16];
     pthread_mutex_lock(&bh->lock);
@@ -1057,6 +1063,7 @@ static void rn_vk_heap_flush_dirty_images(rn_vk *vk, VkCommandBuffer cb) {
         neutralCount = bh->neutralImgCount < 16u ? bh->neutralImgCount : 16u;
         for (unsigned i = 0; i < neutralCount; i++) neutralHandles[i] = bh->neutralImgs[i].img;
     }
+    const int hasDirty = bh->dirtyImgCount > 0;
     pthread_mutex_unlock(&bh->lock);
     if (doNeutral && neutralCount) {
         VkImageMemoryBarrier bars[16];
@@ -1077,18 +1084,31 @@ static void rn_vk_heap_flush_dirty_images(rn_vk *vk, VkCommandBuffer cb) {
         }
         vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, neutralCount, bars);
+        didWork = 1;
     }
+    if (!hasDirty) return didWork;
     for (;;) {
         rn_vk_image *batch[64];
         unsigned n = 0;
         pthread_mutex_lock(&bh->lock);
         while (bh->dirtyImgCount > 0 && n < 64u) {
-            batch[n++] = bh->dirtyImgs[--bh->dirtyImgCount];
+            rn_vk_image *im = bh->dirtyImgs[--bh->dirtyImgCount];
+            im->heapDirtyQueued = 0;
+            batch[n++] = im;
         }
         pthread_mutex_unlock(&bh->lock);
         if (!n) break;
-        images_in(vk, cb, batch, n);
+        if (images_in(vk, cb, batch, n)) didWork = 1;
+        for (unsigned i = 0; i < n; i++) {
+            rn_vk_image *root = batch[i]->base ? batch[i]->base : batch[i];
+            if (root->img && root->initialized && root->layout != VK_IMAGE_LAYOUT_GENERAL &&
+                !(root->sharedDirectBuf && root->sharedDirectBuf->sharedImg)) {
+                image_transition(vk, cb, root, VK_IMAGE_LAYOUT_GENERAL, 0);
+                didWork = 1;
+            }
+        }
     }
+    return didWork;
 }
 
 /* Mark an image as modified on the GPU (e.g. via bindless storage write) so host readbacks sync it. */

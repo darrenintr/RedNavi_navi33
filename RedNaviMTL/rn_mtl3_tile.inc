@@ -8,7 +8,7 @@
 @interface RNTileStageState : NSObject {
 @public
     uint32_t bufMask, bytesMask, accelMask, tgMask;
-    uint64_t texMask;
+    rn_tex_mask texMask;
     uint16_t sampMask;
     RedNaviMTLBuffer *bufs[RN_MTL_MAX_BUFFERS];
     uint64_t offs[RN_MTL_MAX_BUFFERS];
@@ -39,8 +39,8 @@
         const unsigned i = (unsigned)__builtin_ctz(m);
         c->bytesPtr[i] = bytesPtr[i]; c->bytesLen[i] = bytesLen[i];
     }
-    for (uint64_t m = texMask; m; m &= m - 1) {
-        const unsigned i = (unsigned)__builtin_ctzll(m);
+    for (rn_tex_mask m = texMask; m; ) {
+        const unsigned i = rn_tm_pop(&m);
         c->texs[i] = texs[i];
     }
     for (uint16_t m = sampMask; m; m &= m - 1) {
@@ -289,8 +289,8 @@ static RedNaviMTLRenderPipelineState *rn_tile_pso_from_descriptor(id<MTLDevice> 
     if (index >= RN_MTL_MAX_TEXTURES) return;
     RNTileStageState *ts = [self ensureTileState];
     ts->texs[index] = [texture isKindOfClass:[RedNaviMTLTexture class]] ? (RedNaviMTLTexture *)texture : nil;
-    if (ts->texs[index]) ts->texMask |= 1ull << index;
-    else ts->texMask &= ~(1ull << index);
+    if (ts->texs[index]) ts->texMask |= RN_TM_BIT(index);
+    else ts->texMask &= ~RN_TM_BIT(index);
 }
 - (void)setTileTextures:(const id<MTLTexture> __unsafe_unretained [])textures withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; i++)
@@ -449,8 +449,8 @@ static void rn_tile_scan_textures(id rec, void (^note)(RedNaviMTLTexture *, BOOL
     for (unsigned i = 0; i < td->nt && i < 8; i++)
         if (td->colorTex[i]) note(td->colorTex[i], YES, YES);
     if (td->state) {
-        for (uint64_t m = td->state->texMask; m; m &= m - 1) {
-            const unsigned slot = (unsigned)__builtin_ctzll(m);
+        for (rn_tex_mask m = td->state->texMask; m; ) {
+            const unsigned slot = rn_tm_pop(&m);
             if (td->state->texs[slot]) note(td->state->texs[slot], YES, NO);
         }
     }
@@ -464,8 +464,8 @@ static void rn_tile_scan_nocopy(id rec, NSMutableSet *out) {
         const unsigned slot = (unsigned)__builtin_ctz(m);
         if (td->state->bufs[slot]) [out addObject:td->state->bufs[slot]];
     }
-    for (uint64_t m = td->state->texMask; m; m &= m - 1) {
-        const unsigned slot = (unsigned)__builtin_ctzll(m);
+    for (rn_tex_mask m = td->state->texMask; m; ) {
+        const unsigned slot = rn_tm_pop(&m);
         rn_note_texel_backing(out, td->state->texs[slot]);
     }
 }

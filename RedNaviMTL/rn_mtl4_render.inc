@@ -150,7 +150,7 @@ static id<MTLRenderPipelineState> _Nullable rn_mtl4_resolve_render_pipeline(id<M
     MTLPixelFormat _depthFormat, _stencilFormat;
     BOOL _barrierAfterPass;
     uint32_t _appliedBufMask[2];
-    uint64_t _appliedTexMask[2];
+    rn_tex_mask _appliedTexMask[2];
     uint16_t _appliedSampMask[2];
 }
 - (instancetype)initWithCommandBuffer:(RNMetal4CommandBuffer *)commandBuffer
@@ -247,12 +247,12 @@ NS_ASSUME_NONNULL_BEGIN
         const unsigned i = (unsigned)__builtin_ctz(m);
         [_backing setFragmentBuffer:(id)fragment.buffers[i] offset:fragment.offsets[i] atIndex:i];
     }
-    for (uint64_t m = vertex.texMask | _appliedTexMask[0]; m; m &= m - 1) {
-        const unsigned i = (unsigned)__builtin_ctzll(m);
+    for (rn_tex_mask m = vertex.texMask | _appliedTexMask[0]; m; ) {
+        const unsigned i = rn_tm_pop(&m);
         [_backing setVertexTexture:(id)vertex.textures[i] atIndex:i];
     }
-    for (uint64_t m = fragment.texMask | _appliedTexMask[1]; m; m &= m - 1) {
-        const unsigned i = (unsigned)__builtin_ctzll(m);
+    for (rn_tex_mask m = fragment.texMask | _appliedTexMask[1]; m; ) {
+        const unsigned i = rn_tm_pop(&m);
         [_backing setFragmentTexture:(id)fragment.textures[i] atIndex:i];
     }
     for (uint32_t m = vertex.sampMask | _appliedSampMask[0]; m; m &= m - 1) {

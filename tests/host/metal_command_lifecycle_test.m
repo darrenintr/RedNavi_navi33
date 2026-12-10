@@ -787,6 +787,51 @@ static void test_submitted(void) {
     dispatch_semaphore_signal(handoff->finish);
     assert(!dispatch_semaphore_wait(handoffDone, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
     assert(handoff.status == MTLCommandBufferStatusCompleted);
+
+    // ADA-007: QuartzCore CA::CG::AccelQueue::flush_renderer calls [cb commit]
+    // followed by [cb waitUntilScheduled] before handing the front IOSurface to
+    // WindowServer. External IOSurface handoffs must also block waitUntilScheduled
+    // until Completed (unless handed off via fence-aware DCN async scanout).
+    RNHostCommand *schedHandoff = [[RNHostCommand alloc] initWithQueue:nil device:nil executionQueue:worker handlers:worker];
+    schedHandoff->allowFrame = YES;
+    [schedHandoff->records addObject:rp];
+    assert([schedHandoff hasExternalHandoff]);
+    schedHandoff->finish = dispatch_semaphore_create(0);
+    dispatch_semaphore_t schedHandoffDone = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        [schedHandoff commit];
+        [schedHandoff waitUntilScheduled];
+        dispatch_semaphore_signal(schedHandoffDone);
+    });
+    assert(dispatch_semaphore_wait(schedHandoffDone, dispatch_time(DISPATCH_TIME_NOW, 80 * NSEC_PER_MSEC)) != 0);
+    dispatch_semaphore_signal(schedHandoff->finish);
+    assert(!dispatch_semaphore_wait(schedHandoffDone, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
+    assert(schedHandoff.status == MTLCommandBufferStatusCompleted);
+
+    // Fence-aware DCN async scanout handoff still returns at Scheduled on waitUntilScheduled.
+    RNHostCommand *dcnAsync = [[RNHostCommand alloc] initWithQueue:nil device:nil executionQueue:worker handlers:worker];
+    dcnAsync->allowFrame = YES;
+    [dcnAsync->records addObject:rp];
+    atomic_store_explicit(&dcnAsync->asyncScanoutHandedOff, 1u, memory_order_release);
+    dcnAsync->finish = dispatch_semaphore_create(0);
+    dispatch_semaphore_t dcnDone = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        [dcnAsync commit];
+        [dcnAsync waitUntilScheduled];
+        dispatch_semaphore_signal(dcnDone);
+    });
+    assert(!dispatch_semaphore_wait(dcnDone, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
+    assert(dcnAsync.status == MTLCommandBufferStatusScheduled);
+    dispatch_semaphore_signal(dcnAsync->finish);
+    [dcnAsync waitUntilCompleted];
+    assert(dcnAsync.status == MTLCommandBufferStatusCompleted);
+
+    // Canonical shared-surface format collapses UNORM/sRGB companions so older kernels match too.
+    assert(rn_shared_surface_canonical_format(MTLPixelFormatBGRA8Unorm) == MTLPixelFormatBGRA8Unorm);
+    assert(rn_shared_surface_canonical_format(MTLPixelFormatBGRA8Unorm_sRGB) == MTLPixelFormatBGRA8Unorm);
+    assert(rn_shared_surface_canonical_format(MTLPixelFormatRGBA8Unorm) == MTLPixelFormatRGBA8Unorm);
+    assert(rn_shared_surface_canonical_format(MTLPixelFormatRGBA8Unorm_sRGB) == MTLPixelFormatRGBA8Unorm);
+    assert(rn_shared_surface_canonical_format(MTLPixelFormatBGR10A2Unorm) == MTLPixelFormatBGR10A2Unorm);
     CFRelease(surf);
     surfTex->surf = NULL;
 }
@@ -991,6 +1036,19 @@ static void test_surface_dma_fallback(void) {
     rn_publish_shared_surface_at_seed(pub, NO);
     assert(IOSurfaceGetSeed(pub->surf) == mutatedSeed);
     assert(pub->exports == 0);
+
+    // Small UI surfaces (<= RN_DMA_HASH_ALWAYS_BYTES) keep host CPU writeback intact
+    // unless eager mode is explicitly forced; large surfaces skip writeback once a
+    // distinct verified consumer is active.
+    assert(!rn_shared_surface_allows_skip_writeback(pub, 0u, NO));
+    assert(!rn_shared_surface_allows_skip_writeback(pub, RN_SHARED_SURF_FLAG_CONSUMER_ACTIVE, NO));
+    assert(rn_shared_surface_allows_skip_writeback(pub, 0u, YES));
+    RNMockSurfaceTexture *bigPub = [RNMockSurfaceTexture new];
+    bigPub->w = 1920;
+    bigPub->h = 1080;
+    bigPub->texel = 4;
+    assert(!rn_shared_surface_allows_skip_writeback(bigPub, 0u, NO));
+    assert(rn_shared_surface_allows_skip_writeback(bigPub, RN_SHARED_SURF_FLAG_CONSUMER_ACTIVE, NO));
 }
 
 static void test_event_boundaries(void) {
@@ -7023,6 +7081,52 @@ static void test_draw_stage_and_resource_generations(void) {
     assert(rpSingle && rpSingle->drawCount == 2 && rpSingle->singlePsoValid && rpSingle->singlePso == psoA);
 }
 
+static void test_phase1_icb_tile_and_mtl4_regressions(void) {
+    // 1. CPU-only ICB hits _cachedSnapshot via _activeBits even when _gpuRecordBuf exists,
+    //    and drops back to fresh GPU-slot scan once gpuResourceID is exposed.
+    {
+        MTLIndirectCommandBufferDescriptor *desc = [MTLIndirectCommandBufferDescriptor new];
+        desc.commandTypes = MTLIndirectCommandTypeDraw;
+        desc.inheritPipelineState = YES;
+        desc.inheritBuffers = YES;
+        RedNaviMTLIndirectCommandBuffer *icb =
+            [[RedNaviMTLIndirectCommandBuffer alloc] initWithDevice:nil descriptor:desc size:256 options:MTLResourceStorageModeShared];
+        assert(icb != nil);
+        // Simulate a GPU-backed ICB buffer even in pure host mode without a Vulkan ICD.
+        icb->_gpuRecordBuf = [RedNaviMTLBuffer new];
+        id<MTLIndirectRenderCommand> cmd = [icb indirectRenderCommandAtIndex:130];
+        [cmd drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:1 baseInstance:0];
+        RNICBSnapshot *s1 = [icb activeSnapshot:NSMakeRange(0, 256)];
+        RNICBSnapshot *s2 = [icb activeSnapshot:NSMakeRange(0, 256)];
+        assert(s1 == s2 && s1->activeCommands.count == 1 && s1->activeCommands[0]->state.count == 3);
+        (void)[icb gpuResourceID];
+        assert(icb->_gpuAddressExposed == YES);
+        RNICBSnapshot *s3 = [icb activeSnapshot:NSMakeRange(0, 256)];
+        assert(s3 != s1 && s3->activeCommands.count == 1);
+        icb->_gpuRecordBuf = nil;
+    }
+    // 2. Tile stage 128-texture mask supports slots >= 64 without truncation/UB.
+    {
+        RedNaviMTLCommandBuffer *cb = [[RedNaviMTLCommandBuffer alloc] initWithQueue:nil device:nil executionQueue:nil handlers:nil];
+        RNRenderPass *pass = [RNRenderPass new];
+        RedNaviMTLRenderCommandEncoder *enc = [[RedNaviMTLRenderCommandEncoder alloc] initWithCommandBuffer:cb pass:pass];
+        RedNaviMTLTexture *hiTex = [RedNaviMTLTexture new];
+        [enc setTileTexture:(id)hiTex atIndex:127];
+        assert(enc->tileState != nil);
+        assert((enc->tileState->texMask & RN_TM_BIT(127)) != 0);
+        RNTileStageState *copy = [enc->tileState snapshotCopy];
+        assert(copy->texs[127] == hiTex && (copy->texMask & RN_TM_BIT(127)) != 0);
+        RNTileDispatch *td = [RNTileDispatch new];
+        td->state = copy;
+        __block unsigned seenHi = 0;
+        rn_tile_scan_textures(td, ^(RedNaviMTLTexture *t, BOOL rd, BOOL wr) {
+            (void)rd; (void)wr;
+            if (t == hiTex) seenHi++;
+        });
+        assert(seenHi == 1);
+    }
+}
+
 int main(int argc, char **argv, char **envp) {
     if (argc == 3 && (!strcmp(argv[1], "--video-plane-import") || !strcmp(argv[1], "--video-plane-import-radv")))
         return video_plane_import_main(argv[2], !strcmp(argv[1], "--video-plane-import-radv"));
@@ -7223,6 +7327,7 @@ int main(int argc, char **argv, char **envp) {
         test_merged_mtl3_bugfix_regressions();
         test_vm_cache_and_render_area_descriptor();
         test_draw_stage_and_resource_generations();
+        test_phase1_icb_tile_and_mtl4_regressions();
         puts("Metal callbacks, frame conflicts, event boundaries, 4K IOSurface damage, gate policy, lazy VT bridge, and IOSurface alive probe: PASS");
     }
     return 0;

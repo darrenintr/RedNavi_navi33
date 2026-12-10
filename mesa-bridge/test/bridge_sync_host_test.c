@@ -107,6 +107,12 @@ static kern_return_t mock_call(mach_port_t connection, uint32_t selector, const 
       transfer_calls++;
       return reply;
    }
+   case RN_UC_SYNCOBJ_CREATE: {
+      assert(input_size == sizeof(struct rn_uc_syncobj_create) && output && output_size && *output_size == sizeof(struct rn_uc_syncobj_create_result));
+      static uint32_t next_sync = 120u;
+      *(struct rn_uc_syncobj_create_result *)output = (struct rn_uc_syncobj_create_result){next_sync++, 0};
+      return reply;
+   }
    case RN_UC_SYNCOBJ_SIGNAL:
    case RN_UC_SYNCOBJ_RESET:
       assert(input_size == sizeof(struct rn_uc_syncobj_array));
@@ -870,6 +876,103 @@ int main(void)
       trace_sync = saved_trace;
    }
 
+   /* Zero-syscall timeline syncobj fence_page shadow cache: create -> CPU signal -> multi-frame GPU submits -> query/wait -> export -> recycle */
+   {
+      const bool saved_trace = trace_sync;
+      trace_sync = false;
+      uint32_t fp[6] = {0, 0, 0x80000000u, 0, 0, 0};
+      dev1.fence_page = fp;
+      dev1.sync.create = sp_create;
+      dev1.sync.destroy = sp_destroy;
+      dev1.sync.wait = sp_wait;
+      dev1.sync.timeline_wait = sp_timeline_wait;
+      dev1.sync.timeline_signal = sp_timeline_signal;
+      dev1.sync.query = sp_query;
+      dev1.sync.reset = sp_reset;
+
+      uint32_t th = 0, first = 99u;
+      assert(dev1.sync.create(&dev1.sync, 0, &th) == 0 && th > 0 && th < RN_SYNC_SHADOW_CAP);
+
+      /* CPU timeline signal to point 5 -> zero-syscall query(5), wait(5), kernel fallback for unsubmitted wait(6). */
+      uint64_t pt = 5ull, qpt = 0ull;
+      assert(dev1.sync.timeline_signal(&dev1.sync, &th, &pt, 1) == 0);
+      query_calls = 0;
+      wait_calls = 0;
+      assert(dev1.sync.query(&dev1.sync, &th, &qpt, 1, 0) == 0 && qpt == 5ull && query_calls == 0);
+      assert(dev1.sync.timeline_wait(&dev1.sync, &th, &pt, 1, 0, RN_UC_SYNCOBJ_WAIT_ALL, &first) == 0 && first == 0 && wait_calls == 0);
+      uint64_t future_pt = 6ull;
+      reply = kIOReturnBadArgument;
+      assert(dev1.sync.timeline_wait(&dev1.sync, &th, &future_pt, 1, 0, RN_UC_SYNCOBJ_WAIT_ALL, &first) == -1 && errno == EINVAL && wait_calls == 1);
+      reply = KERN_SUCCESS;
+
+      /* Submit 3 triple-buffered GFX frames signaling timeline points 6, 7, 8 (seqs 0x80000001..3). */
+      struct drm_amdgpu_cs_chunk_ib gib[2] = {
+         {.ip_type = AMDGPU_HW_IP_GFX, .va_start = 0x30000, .ib_bytes = 64},
+         {.ip_type = AMDGPU_HW_IP_GFX, .va_start = 0x31000, .ib_bytes = 64},
+      };
+      submits = 0;
+      for (uint64_t p = 6ull; p <= 8ull; p++) {
+         struct drm_amdgpu_cs_chunk_syncobj tout = {.handle = th, .flags = 0, .point = p};
+         struct drm_amdgpu_cs_chunk tchunks[] = {
+            {AMDGPU_CHUNK_ID_IB, sizeof(gib[0]) / 4, (uintptr_t)&gib[0]},
+            {AMDGPU_CHUNK_ID_IB, sizeof(gib[1]) / 4, (uintptr_t)&gib[1]},
+            {AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_SIGNAL, sizeof(tout) / 4, (uintptr_t)&tout},
+         };
+         uint64_t seq = 0;
+         assert(ac_drm_cs_submit_raw2(&dev1, 1, 0, 3, tchunks, &seq) == 0 && seq == (0x80000000u | (uint32_t)(p - 5ull)));
+      }
+      /* While all 3 GPU frames are pending: query returns 5, wait(5) succeeds, wait(6) returns ETIME — all with 0 syscalls! */
+      query_calls = 0;
+      wait_calls = 0;
+      assert(dev1.sync.query(&dev1.sync, &th, &qpt, 1, 0) == 0 && qpt == 5ull && query_calls == 0);
+      pt = 5ull;
+      assert(dev1.sync.timeline_wait(&dev1.sync, &th, &pt, 1, 0, RN_UC_SYNCOBJ_WAIT_ALL, &first) == 0 && wait_calls == 0);
+      pt = 6ull;
+      assert(dev1.sync.timeline_wait(&dev1.sync, &th, &pt, 1, 0, RN_UC_SYNCOBJ_WAIT_ALL, &first) == -1 && errno == ETIME && wait_calls == 0);
+
+      /* Frame 1 retires (seq 0x80000001): query returns 6, wait(6) succeeds, wait(7) returns ETIME — 0 syscalls! */
+      fp[2] = 0x80000001u;
+      assert(dev1.sync.query(&dev1.sync, &th, &qpt, 1, 0) == 0 && qpt == 6ull && query_calls == 0);
+      pt = 6ull;
+      assert(dev1.sync.timeline_wait(&dev1.sync, &th, &pt, 1, 0, RN_UC_SYNCOBJ_WAIT_ALL, &first) == 0 && wait_calls == 0);
+      pt = 7ull;
+      assert(dev1.sync.timeline_wait(&dev1.sync, &th, &pt, 1, 0, RN_UC_SYNCOBJ_WAIT_ALL, &first) == -1 && errno == ETIME && wait_calls == 0);
+
+      /* Frames 2 & 3 retire (seq 0x80000003): query returns 8, wait(8) succeeds — 0 syscalls! */
+      fp[2] = 0x80000003u;
+      assert(dev1.sync.query(&dev1.sync, &th, &qpt, 1, 0) == 0 && qpt == 8ull && query_calls == 0);
+      pt = 8ull;
+      assert(dev1.sync.timeline_wait(&dev1.sync, &th, &pt, 1, 0, RN_UC_SYNCOBJ_WAIT_ALL, &first) == 0 && wait_calls == 0);
+
+      /* Export permanently disables timeline shadow until destroyed. */
+      int tfd = -1;
+      assert(ac_drm_cs_syncobj_export_sync_file2(&dev1, th, 8ull, 0, &tfd) == 0 && tfd >= 0);
+      close(tfd);
+      wait_calls = 0;
+      assert(dev1.sync.timeline_wait(&dev1.sync, &th, &pt, 1, 0, RN_UC_SYNCOBJ_WAIT_ALL, &first) == 0 && wait_calls == 1);
+      assert(dev1.sync.destroy(&dev1.sync, th) == 0);
+
+      /* Non-monotonic timeline submit safely drops shadow tracking and falls back to kernel. */
+      uint32_t th2 = 0;
+      assert(dev1.sync.create(&dev1.sync, 0, &th2) == 0);
+      pt = 10ull;
+      assert(dev1.sync.timeline_signal(&dev1.sync, &th2, &pt, 1) == 0);
+      struct drm_amdgpu_cs_chunk_syncobj bad_out = {.handle = th2, .flags = 0, .point = 9ull};
+      struct drm_amdgpu_cs_chunk bad_chunks[] = {
+         {AMDGPU_CHUNK_ID_IB, sizeof(gib[0]) / 4, (uintptr_t)&gib[0]},
+         {AMDGPU_CHUNK_ID_IB, sizeof(gib[1]) / 4, (uintptr_t)&gib[1]},
+         {AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_SIGNAL, sizeof(bad_out) / 4, (uintptr_t)&bad_out},
+      };
+      uint64_t seq = 0;
+      assert(ac_drm_cs_submit_raw2(&dev1, 1, 0, 3, bad_chunks, &seq) == 0);
+      wait_calls = 0;
+      assert(dev1.sync.timeline_wait(&dev1.sync, &th2, &pt, 1, 0, RN_UC_SYNCOBJ_WAIT_ALL, &first) == 0 && wait_calls == 1);
+      assert(dev1.sync.destroy(&dev1.sync, th2) == 0);
+
+      dev1.fence_page = NULL;
+      trace_sync = saved_trace;
+   }
+
    close((int)bo_fd);
    close(sync_fd);
    close(sf_fd);
@@ -880,6 +983,9 @@ int main(void)
    free(dev2.maps);
    free(dev1.submitted_syncs);
    free(dev2.submitted_syncs);
+   free(atomic_load_explicit(&dev1.tl_shadow, memory_order_relaxed));
+   free(atomic_load_explicit(&dev2.tl_shadow, memory_order_relaxed));
+   free(atomic_load_explicit(&dev.tl_shadow, memory_order_relaxed));
    free(dev.maps);
    free(dev.submitted_syncs);
    free(dev1.bos);
