@@ -2317,6 +2317,16 @@ static BOOL rn_whole_view(RedNaviMTLTexture *t, MTLTextureType type, NSRange lev
 }
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi {
     rn_wait_for_texture_idle(self);
+    if (!surf && !srcBuf && !srcRaw && !isTexBuffer && img && rn_vk_image_is_host_transfer(img)) {
+        rn_vk *vk = rn_vk_shared();
+        if (rn_vk_image_host_copy_to_image(vk, img, (uint32_t)level, (uint32_t)slice,
+                (uint32_t)region.origin.x, (uint32_t)region.origin.y, (uint32_t)region.origin.z,
+                (uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)region.size.depth,
+                bytes, bpr, bpi)) {
+            rn_vk_heap_image_mark_dirty(vk, img);
+            return;
+        }
+    }
     if (![self syncFromSurface]) return;
     // A buffer-backed linear texture defers its initial copy from srcBuf until first use:
     // if replaceRegion only overwrites part of it, pull the surrounding texels from srcBuf first.
@@ -2374,6 +2384,15 @@ static BOOL rn_whole_view(RedNaviMTLTexture *t, MTLTextureType type, NSRange lev
 }
 - (void)getBytes:(void *)out bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
     rn_wait_for_texture_idle(self);
+    if (!surf && !srcBuf && !srcRaw && !isTexBuffer && img && rn_vk_image_is_host_transfer(img)) {
+        rn_vk *vk = rn_vk_shared();
+        if (rn_vk_image_host_copy_from_image(vk, img, (uint32_t)level, (uint32_t)slice,
+                (uint32_t)region.origin.x, (uint32_t)region.origin.y, (uint32_t)region.origin.z,
+                (uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)region.size.depth,
+                out, bpr, bpi)) {
+            return;
+        }
+    }
     if (![self syncFromSurface]) return;
     [self syncFromBuffer];
     MTLSize extent;
@@ -10888,6 +10907,7 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
             rp->vrsRateMap ? rp->vrsRateMap->coarseRate[0] : 1u,
             rp->vrsRateMap ? rp->vrsRateMap->coarseRate[1] : 1u,
         },
+        .shading_rate_image = rp->vrsRateMap ? rp->vrsRateMap->vrsImage : NULL,
         .render_area_w = rp->areaW,
         .render_area_h = rp->areaH,
     };

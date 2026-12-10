@@ -879,3 +879,118 @@ void rn_vk_vrs_texel_size(const rn_vk *vk, uint32_t *out_w, uint32_t *out_h) {
     if (out_w) *out_w = w;
     if (out_h) *out_h = h;
 }
+
+static int rn_vk_format_supports_host_transfer(rn_vk *vk, VkFormat fmt);
+
+rn_vk_image *rn_vk_vrs_image_create(rn_vk *vk, uint32_t tile_w, uint32_t tile_h, uint32_t layers, const uint8_t *rates) {
+    if (!vk || vk->deviceFailed || !vk->attachmentShadingRate || !tile_w || !tile_h || !layers || !rates)
+        return NULL;
+    VkFormatProperties fp;
+    vk->GetPhysicalDeviceFormatProperties(vk->pd, VK_FORMAT_R8_UINT, &fp);
+    if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR))
+        return NULL;
+    const size_t totalBytes = (size_t)tile_w * (size_t)tile_h * (size_t)layers;
+    if (!totalBytes || totalBytes > (16u << 20)) return NULL;
+
+    rn_vk_image *im = calloc(1, sizeof(*im));
+    if (!im) return NULL;
+    im->format = RN_VK_R8U;
+    im->fmt = VK_FORMAT_R8_UINT;
+    im->aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    im->samples = VK_SAMPLE_COUNT_1_BIT;
+    im->viewType = layers > 1u ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+    im->w = tile_w;
+    im->h = tile_h;
+    im->d = 1u;
+    im->levels = 1u;
+    im->layers = layers;
+    im->texel = 1u;
+    im->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    im->deferReadback = 1;
+
+    int tryHostTransfer = vk->hostImageCopy && vk->CopyMemoryToImage && vk->TransitionImageLayout &&
+        rn_vk_format_supports_host_transfer(vk, VK_FORMAT_R8_UINT);
+    VkImageCreateInfo ici = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R8_UINT,
+        .extent = {tile_w, tile_h, 1u},
+        .mipLevels = 1u,
+        .arrayLayers = layers,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                 (tryHostTransfer ? VK_IMAGE_USAGE_HOST_TRANSFER_BIT : 0u),
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    if (vk->CreateImage(vk->dev, &ici, NULL, &im->img) != VK_SUCCESS) {
+        if (!tryHostTransfer) goto fail;
+        tryHostTransfer = 0;
+        ici.usage = VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if (vk->CreateImage(vk->dev, &ici, NULL, &im->img) != VK_SUCCESS) goto fail;
+    }
+    im->hostTransfer = tryHostTransfer ? 1u : 0u;
+    VkMemoryRequirements mr;
+    vk->GetImageMemoryRequirements(vk->dev, im->img, &mr);
+    im->allocationBytes = mr.size;
+    if (!prepare_image_storage(vk, im, mr, NULL, 0)) {
+        if (tryHostTransfer) {
+            vk->DestroyImage(vk->dev, im->img, NULL);
+            im->img = VK_NULL_HANDLE;
+            im->hostTransfer = 0;
+            tryHostTransfer = 0;
+            ici.usage = VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            if (vk->CreateImage(vk->dev, &ici, NULL, &im->img) != VK_SUCCESS) goto fail;
+            vk->GetImageMemoryRequirements(vk->dev, im->img, &mr);
+            im->allocationBytes = mr.size;
+            if (!prepare_image_storage(vk, im, mr, NULL, 0)) goto fail;
+        } else {
+            goto fail;
+        }
+    }
+    if (im->hostTransfer) {
+        VkHostImageLayoutTransitionInfo tr = {
+            .sType = VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO,
+            .image = im->img,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers},
+        };
+        VkMemoryToImageCopy reg = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY,
+            .pHostPointer = rates,
+            .memoryRowLength = 0,
+            .memoryImageHeight = 0,
+            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers},
+            .imageOffset = {0, 0, 0},
+            .imageExtent = {tile_w, tile_h, 1u},
+        };
+        VkCopyMemoryToImageInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO,
+            .dstImage = im->img,
+            .dstImageLayout = VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR,
+            .regionCount = 1u,
+            .pRegions = &reg,
+        };
+        if (vk->TransitionImageLayout(vk->dev, 1u, &tr) == VK_SUCCESS &&
+            vk->CopyMemoryToImage(vk->dev, &ci) == VK_SUCCESS) {
+            im->layout = VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR;
+            im->initialized = 1;
+            im->dirty = 0;
+            return im;
+        }
+        im->hostTransfer = 0;
+    }
+    rn_vk_buffer *stage = rn_vk_buffer_create(vk, totalBytes);
+    if (!stage) goto fail;
+    memcpy(rn_vk_buffer_contents(stage), rates, totalBytes);
+    atomic_store_explicit(&im->stage, stage, memory_order_release);
+    im->allocationBytes += buffer_capacity(stage);
+    im->dirty = 1;
+    im->initialized = 0;
+    return im;
+fail:
+    image_destroy(vk, im);
+    return NULL;
+}

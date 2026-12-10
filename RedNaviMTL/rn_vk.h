@@ -238,6 +238,10 @@ int rn_vk_supports_subgroup_ext(const rn_vk *vk);
 int rn_vk_supports_rw_texture_tier2(const rn_vk *vk);
 int rn_vk_supports_timeline_semaphore(const rn_vk *vk);
 int rn_vk_supports_queue_submit2(const rn_vk *vk);
+int rn_vk_supports_host_image_copy(const rn_vk *vk);
+int rn_vk_supports_attachment_shading_rate(const rn_vk *vk);
+int rn_vk_supports_gpl(const rn_vk *vk);
+int rn_vk_supports_descriptor_buffer(const rn_vk *vk);
 uint64_t rn_vk_submitted_serial(const rn_vk *vk);
 uint64_t rn_vk_completed_serial(const rn_vk *vk);
 // Wait for a previously submitted queue serial using the Vulkan 1.2 timeline semaphore (0 = reached, 1 = timeout/error).
@@ -384,6 +388,16 @@ int rn_vk_sparse_move_image(rn_vk *vk, rn_vk_image *src, uint32_t src_mip, uint3
     uint32_t sx, uint32_t sy, uint32_t sz, rn_vk_image *dst, uint32_t dst_mip, uint32_t dst_slice,
     uint32_t dx, uint32_t dy, uint32_t dz, uint32_t tw_cnt, uint32_t th_cnt, uint32_t td_cnt);
 void rn_vk_vrs_texel_size(const rn_vk *vk, uint32_t *out_w, uint32_t *out_h);
+// Create a VK_FORMAT_R8_UINT per-tile fragment shading rate attachment image (rates: tile_w * tile_h * layers bytes, Vulkan FSR encoding: (log2(w)<<2)|log2(h)).
+rn_vk_image *rn_vk_vrs_image_create(rn_vk *vk, uint32_t tile_w, uint32_t tile_h, uint32_t layers, const uint8_t *rates);
+// Direct host-to-image / image-to-host copy via Vulkan 1.4 hostImageCopy (VK_EXT_host_image_copy).
+int rn_vk_image_is_host_transfer(const rn_vk_image *img);
+int rn_vk_image_host_copy_to_image(rn_vk *vk, rn_vk_image *img, uint32_t level, uint32_t slice,
+    uint32_t ox, uint32_t oy, uint32_t oz, uint32_t w, uint32_t h, uint32_t d,
+    const void *src, size_t bpr, size_t bpi);
+int rn_vk_image_host_copy_from_image(rn_vk *vk, rn_vk_image *img, uint32_t level, uint32_t slice,
+    uint32_t ox, uint32_t oy, uint32_t oz, uint32_t w, uint32_t h, uint32_t d,
+    void *dst, size_t bpr, size_t bpi);
 uint64_t rn_vk_image_heap_offset(const rn_vk_image *image);
 uint32_t rn_vk_image_levels(const rn_vk_image *image);   // mip count of the image (a view reports its own span)
 uint32_t rn_vk_image_layers(const rn_vk_image *image);   // array layer count (a cube image counts six per cube)
@@ -801,6 +815,7 @@ typedef struct {
     uint32_t sample_position_count;
     float sample_positions[16][2];
     uint32_t shading_rate_size[2];                     // fragment shading rate (1, 2, or 4 per axis; 0 = 1x1)
+    rn_vk_image *shading_rate_image;                   // optional per-tile R8_UINT VRS attachment image (VK_KHR_fragment_shading_rate)
     uint32_t render_area_w, render_area_h;             // MTLRenderPassDescriptor.renderTargetWidth/Height when smaller than attachments (0 = full)
 } rn_vk_pass_extra;
 int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets, unsigned ntargets,

@@ -276,6 +276,7 @@ typedef struct {
     NSUInteger layerCount_;
     RNVrsLayer *layers_;
     uint32_t coarseRate[2]; // effective hardware fragment shading rate (1, 2, or 4 per axis)
+    rn_vk_image *vrsImage;  // optional per-tile VK_FORMAT_R8_UINT shading rate attachment
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLRasterizationRateMapDescriptor *)desc;
 @end
@@ -344,9 +345,58 @@ static uint32_t rn_vrs_rate_from_quality(float q) {
     }
     coarseRate[0] = rn_vrs_rate_from_quality(minH);
     coarseRate[1] = rn_vrs_rate_from_quality(minV);
+    rn_vk *vk = rn_vk_shared();
+    if (rn_vk_supports_attachment_shading_rate(vk) && gw && gh) {
+        const uint32_t tileW = (uint32_t)((screenSize_.width + gw - 1) / gw);
+        const uint32_t tileH = (uint32_t)((screenSize_.height + gh - 1) / gh);
+        const size_t totalTiles = (size_t)tileW * (size_t)tileH * (size_t)layerCount_;
+        if (tileW && tileH && totalTiles && totalTiles <= (4u << 20)) {
+            uint8_t *rates = (uint8_t *)malloc(totalTiles);
+            if (rates) {
+                int anyNonUniform = 0;
+                uint8_t firstCode = 0;
+                for (NSUInteger li = 0; li < layerCount_; li++) {
+                    const RNVrsLayer *L = &layers_[li];
+                    uint8_t *dstLayer = rates + li * (size_t)tileW * (size_t)tileH;
+                    for (uint32_t ty = 0; ty < tileH; ty++) {
+                        float qv = L->avgV;
+                        if (L->vert && L->sampleH) {
+                            uint32_t sy = (uint32_t)(((uint64_t)(ty * 2u + 1u) * L->sampleH) / (2ull * tileH));
+                            if (sy >= L->sampleH) sy = L->sampleH - 1u;
+                            qv = L->vert[sy];
+                        }
+                        const uint32_t ry = rn_vrs_rate_from_quality(qv);
+                        const uint8_t yCode = (ry >= 4u) ? 2u : ((ry >= 2u) ? 1u : 0u);
+                        for (uint32_t tx = 0; tx < tileW; tx++) {
+                            float qh = L->avgH;
+                            if (L->horiz && L->sampleW) {
+                                uint32_t sx = (uint32_t)(((uint64_t)(tx * 2u + 1u) * L->sampleW) / (2ull * tileW));
+                                if (sx >= L->sampleW) sx = L->sampleW - 1u;
+                                qh = L->horiz[sx];
+                            }
+                            const uint32_t rx = rn_vrs_rate_from_quality(qh);
+                            const uint8_t xCode = (rx >= 4u) ? 2u : ((rx >= 2u) ? 1u : 0u);
+                            const uint8_t code = (uint8_t)((xCode << 2) | yCode);
+                            dstLayer[(size_t)ty * tileW + tx] = code;
+                            if (li == 0 && ty == 0 && tx == 0) firstCode = code;
+                            else if (code != firstCode) anyNonUniform = 1;
+                        }
+                    }
+                }
+                if (anyNonUniform || firstCode != 0u) {
+                    vrsImage = rn_vk_vrs_image_create(vk, tileW, tileH, (uint32_t)layerCount_, rates);
+                }
+                free(rates);
+            }
+        }
+    }
     return self;
 }
 - (void)dealloc {
+    if (vrsImage) {
+        rn_vk_image_destroy(rn_vk_shared(), vrsImage);
+        vrsImage = NULL;
+    }
     if (layers_) {
         for (NSUInteger i = 0; i < layerCount_; i++) {
             free(layers_[i].horiz);

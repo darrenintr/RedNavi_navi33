@@ -6514,6 +6514,372 @@ static void test_m1_timeline_rt_batch_and_sparse_hash(void) {
     pthread_mutex_destroy(&svk.recordLock);
 }
 
+static struct {
+    unsigned fmtProps2Calls;
+    unsigned transitionCalls;
+    unsigned copyMemToImgCalls;
+    unsigned copyImgToMemCalls;
+    uint8_t imgPixels[4096];
+    VkImageLayout lastTransitionNew;
+    unsigned gplPreCreateCalls;
+    unsigned gplFragCreateCalls;
+    unsigned gplLinkCreateCalls;
+    unsigned monoCreateCalls;
+    unsigned getDescCalls;
+    unsigned bindDescBufCalls;
+    unsigned setDescOffCalls;
+    unsigned allocDescSetCalls;
+    unsigned updateDescSetCalls;
+    VkRenderingFragmentShadingRateAttachmentInfoKHR lastVrsAtt;
+    int sawVrsAtt;
+    VkExtent2D lastFsrSize;
+    VkFragmentShadingRateCombinerOpKHR lastFsrComb[2];
+    unsigned setFsrCalls;
+    VkDeviceSize lastBoundBufs[2];
+    VkDeviceSize lastSetOffs[2];
+    uint32_t lastSetCount;
+} m2Mock;
+
+static void m2_fmt_props2(VkPhysicalDevice pd, VkFormat fmt, VkFormatProperties2 *p2) {
+    (void)pd; (void)fmt;
+    m2Mock.fmtProps2Calls++;
+    p2->formatProperties.optimalTilingFeatures =
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+    for (VkBaseOutStructure *s = (VkBaseOutStructure *)p2->pNext; s; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3) {
+            ((VkFormatProperties3 *)s)->optimalTilingFeatures =
+                VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+                VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
+        }
+    }
+}
+static VkResult m2_transition_layout(VkDevice dev, uint32_t cnt, const VkHostImageLayoutTransitionInfo *tr) {
+    (void)dev;
+    m2Mock.transitionCalls += cnt;
+    if (cnt) m2Mock.lastTransitionNew = tr[cnt - 1].newLayout;
+    return VK_SUCCESS;
+}
+static VkResult m2_copy_mem_to_img(VkDevice dev, const VkCopyMemoryToImageInfo *ci) {
+    (void)dev;
+    m2Mock.copyMemToImgCalls++;
+    const VkMemoryToImageCopy *r = &ci->pRegions[0];
+    const size_t n = (size_t)r->imageExtent.width * r->imageExtent.height * 4u;
+    if (n <= sizeof(m2Mock.imgPixels) && r->pHostPointer)
+        memcpy(m2Mock.imgPixels, r->pHostPointer, n);
+    return VK_SUCCESS;
+}
+static VkResult m2_copy_img_to_mem(VkDevice dev, const VkCopyImageToMemoryInfo *ci) {
+    (void)dev;
+    m2Mock.copyImgToMemCalls++;
+    const VkImageToMemoryCopy *r = &ci->pRegions[0];
+    const size_t n = (size_t)r->imageExtent.width * r->imageExtent.height * 4u;
+    if (n <= sizeof(m2Mock.imgPixels) && r->pHostPointer)
+        memcpy(r->pHostPointer, m2Mock.imgPixels, n);
+    return VK_SUCCESS;
+}
+static VkResult m2_create_gfx_pipes(VkDevice dev, VkPipelineCache pc, uint32_t cnt,
+                                    const VkGraphicsPipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *out) {
+    (void)dev; (void)pc; (void)a;
+    static uintptr_t nextPipe = 0x9000;
+    for (uint32_t i = 0; i < cnt; i++) {
+        int isPre = 0, isFrag = 0, isViOrFo = 0, isLink = 0;
+        for (const VkBaseInStructure *s = (const VkBaseInStructure *)ci[i].pNext; s; s = s->pNext) {
+            if (s->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT) {
+                const VkGraphicsPipelineLibraryCreateInfoEXT *gi = (const VkGraphicsPipelineLibraryCreateInfoEXT *)s;
+                if (gi->flags & VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT) isPre = 1;
+                if (gi->flags & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) isFrag = 1;
+                if (gi->flags & (VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT |
+                                 VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT)) isViOrFo = 1;
+            } else if (s->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) {
+                isLink = 1;
+            }
+        }
+        if (isPre) m2Mock.gplPreCreateCalls++;
+        else if (isFrag) m2Mock.gplFragCreateCalls++;
+        else if (isLink) m2Mock.gplLinkCreateCalls++;
+        else if (!isViOrFo) m2Mock.monoCreateCalls++;
+        out[i] = (VkPipeline)(uintptr_t)(++nextPipe);
+    }
+    return VK_SUCCESS;
+}
+static void m2_get_dsl_size(VkDevice dev, VkDescriptorSetLayout dsl, VkDeviceSize *sz) {
+    (void)dev; (void)dsl;
+    *sz = 128u;
+}
+static void m2_get_dsl_bind_off(VkDevice dev, VkDescriptorSetLayout dsl, uint32_t binding, VkDeviceSize *off) {
+    (void)dev; (void)dsl;
+    *off = (VkDeviceSize)binding * 32u;
+}
+static void m2_get_desc(VkDevice dev, const VkDescriptorGetInfoEXT *info, size_t sz, void *dst) {
+    (void)dev;
+    m2Mock.getDescCalls++;
+    memset(dst, (int)(0xA0 + (info->type & 0x1F)), sz);
+    if (info->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && info->data.pStorageBuffer && sz >= 8)
+        memcpy(dst, &info->data.pStorageBuffer->address, 8);
+}
+static void m2_cmd_bind_desc_bufs(VkCommandBuffer cb, uint32_t cnt, const VkDescriptorBufferBindingInfoEXT *infos) {
+    (void)cb;
+    m2Mock.bindDescBufCalls++;
+    for (uint32_t i = 0; i < cnt && i < 2; i++) m2Mock.lastBoundBufs[i] = infos[i].address;
+}
+static void m2_cmd_set_desc_offs(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout pl,
+                                 uint32_t firstSet, uint32_t setCnt, const uint32_t *bufIdxs, const VkDeviceSize *offs) {
+    (void)cb; (void)bp; (void)pl; (void)bufIdxs;
+    m2Mock.setDescOffCalls++;
+    m2Mock.lastSetCount = setCnt;
+    for (uint32_t i = 0; i < setCnt && firstSet + i < 2; i++) m2Mock.lastSetOffs[firstSet + i] = offs[i];
+}
+static VkResult m2_alloc_desc_sets(VkDevice dev, const VkDescriptorSetAllocateInfo *ai, VkDescriptorSet *sets) {
+    (void)dev; (void)ai; (void)sets;
+    m2Mock.allocDescSetCalls++;
+    return VK_SUCCESS;
+}
+static void m2_update_desc_sets(VkDevice dev, uint32_t wc, const VkWriteDescriptorSet *w, uint32_t cc, const VkCopyDescriptorSet *c) {
+    (void)dev; (void)w; (void)cc; (void)c;
+    m2Mock.updateDescSetCalls += wc;
+}
+static void m2_cmd_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *ri) {
+    (void)cb;
+    for (const VkBaseInStructure *s = (const VkBaseInStructure *)ri->pNext; s; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR) {
+            m2Mock.lastVrsAtt = *(const VkRenderingFragmentShadingRateAttachmentInfoKHR *)s;
+            m2Mock.sawVrsAtt = 1;
+        }
+    }
+}
+static void m2_cmd_set_fsr(VkCommandBuffer cb, const VkExtent2D *sz, const VkFragmentShadingRateCombinerOpKHR comb[2]) {
+    (void)cb;
+    m2Mock.setFsrCalls++;
+    m2Mock.lastFsrSize = *sz;
+    m2Mock.lastFsrComb[0] = comb[0];
+    m2Mock.lastFsrComb[1] = comb[1];
+}
+static VkDeviceAddress m2_get_bda(VkDevice dev, const VkBufferDeviceAddressInfo *info) {
+    (void)dev;
+    return 0x10000000ull + (uint64_t)(uintptr_t)info->buffer * 4096ull;
+}
+static VkResult m2_map_mem(VkDevice dev, VkDeviceMemory mem, VkDeviceSize off, VkDeviceSize sz, VkMemoryMapFlags fl, void **pp) {
+    (void)dev; (void)mem; (void)off; (void)fl;
+    const size_t n = (sz == 0 || sz == VK_WHOLE_SIZE || sz > (8u << 20))
+        ? (size_t)((RN_VK_FRAME_SLOTS + 1u) * RN_VK_DESCBUF_SLOT_BYTES) : (size_t)sz;
+    *pp = calloc(1, n);
+    return *pp ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+static void m2_free_mem_noop(VkDevice dev, VkDeviceMemory mem, const VkAllocationCallbacks *a) {
+    (void)dev; (void)mem; (void)a;
+}
+static void m2_noop_end_rendering(VkCommandBuffer cb) { (void)cb; }
+static void m2_noop_bind_pipe(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) { (void)cb; (void)bp; (void)p; }
+static void m2_noop_viewport(VkCommandBuffer cb, uint32_t f, uint32_t c, const VkViewport *v) { (void)cb; (void)f; (void)c; (void)v; }
+static void m2_noop_scissor(VkCommandBuffer cb, uint32_t f, uint32_t c, const VkRect2D *s) { (void)cb; (void)f; (void)c; (void)s; }
+static void m2_noop_blend(VkCommandBuffer cb, const float c[4]) { (void)cb; (void)c; }
+static void m2_noop_stencil(VkCommandBuffer cb, VkStencilFaceFlags f, uint32_t r) { (void)cb; (void)f; (void)r; }
+static void m2_noop_bias(VkCommandBuffer cb, float a, float b, float c) { (void)cb; (void)a; (void)b; (void)c; }
+static void m2_noop_draw(VkCommandBuffer cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) { (void)cb; (void)vc; (void)ic; (void)fv; (void)fi; }
+static VkResult m2_create_sm(VkDevice d, const VkShaderModuleCreateInfo *i, const VkAllocationCallbacks *a, VkShaderModule *o) { (void)d; (void)i; (void)a; static uintptr_t n = 1; *o = (VkShaderModule)(++n); return VK_SUCCESS; }
+static void m2_destroy_sm(VkDevice d, VkShaderModule m, const VkAllocationCallbacks *a) { (void)d; (void)m; (void)a; }
+static VkResult m2_create_dsl(VkDevice d, const VkDescriptorSetLayoutCreateInfo *i, const VkAllocationCallbacks *a, VkDescriptorSetLayout *o) { (void)d; (void)i; (void)a; static uintptr_t n = 1; *o = (VkDescriptorSetLayout)(++n); return VK_SUCCESS; }
+static void m2_destroy_dsl(VkDevice d, VkDescriptorSetLayout m, const VkAllocationCallbacks *a) { (void)d; (void)m; (void)a; }
+static VkResult m2_create_pl(VkDevice d, const VkPipelineLayoutCreateInfo *i, const VkAllocationCallbacks *a, VkPipelineLayout *o) { (void)d; (void)i; (void)a; static uintptr_t n = 1; *o = (VkPipelineLayout)(++n); return VK_SUCCESS; }
+static void m2_destroy_pl(VkDevice d, VkPipelineLayout m, const VkAllocationCallbacks *a) { (void)d; (void)m; (void)a; }
+static void m2_destroy_pipe(VkDevice d, VkPipeline p, const VkAllocationCallbacks *a) { (void)d; (void)p; (void)a; }
+static VkResult m2_create_sampler(VkDevice d, const VkSamplerCreateInfo *i, const VkAllocationCallbacks *a, VkSampler *o) { (void)d; (void)i; (void)a; static uintptr_t n = 1; *o = (VkSampler)(++n); return VK_SUCCESS; }
+static void m2_destroy_sampler(VkDevice d, VkSampler s, const VkAllocationCallbacks *a) { (void)d; (void)s; (void)a; }
+static VkResult m2_create_img(VkDevice d, const VkImageCreateInfo *i, const VkAllocationCallbacks *a, VkImage *o) { (void)d; (void)i; (void)a; static uintptr_t n = 1; *o = (VkImage)(++n); return VK_SUCCESS; }
+static void m2_destroy_img(VkDevice d, VkImage im, const VkAllocationCallbacks *a) { (void)d; (void)im; (void)a; }
+static void m2_destroy_img_view(VkDevice d, VkImageView iv, const VkAllocationCallbacks *a) { (void)d; (void)iv; (void)a; }
+static void m2_cmd_copy_img_to_buf(VkCommandBuffer cb, VkImage im, VkImageLayout l, VkBuffer b, uint32_t rc, const VkBufferImageCopy *r) { (void)cb; (void)im; (void)l; (void)b; (void)rc; (void)r; }
+static void m2_get_img_mr(VkDevice d, VkImage img, VkMemoryRequirements *mr) { (void)d; (void)img; mr->size = 4096; mr->alignment = 256; mr->memoryTypeBits = 3u; }
+static void m2_get_buf_mr(VkDevice d, VkBuffer buf, VkMemoryRequirements *mr) { (void)d; (void)buf; mr->size = (RN_VK_FRAME_SLOTS + 1u) * RN_VK_DESCBUF_SLOT_BYTES; mr->alignment = 256; mr->memoryTypeBits = 2u; }
+static VkResult m2_img_fmt_props(VkPhysicalDevice pd, VkFormat f, VkImageType t, VkImageTiling ti, VkImageUsageFlags u, VkImageCreateFlags fl, VkImageFormatProperties *out) {
+    (void)pd; (void)f; (void)t; (void)ti; (void)u; (void)fl;
+    *out = (VkImageFormatProperties){.maxExtent = {8192, 8192, 256}, .maxMipLevels = 14, .maxArrayLayers = 256, .sampleCounts = VK_SAMPLE_COUNT_1_BIT};
+    return VK_SUCCESS;
+}
+static void m2_fmt_props(VkPhysicalDevice pd, VkFormat f, VkFormatProperties *fp) {
+    (void)pd; (void)f;
+    fp->optimalTilingFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+        VK_FORMAT_FEATURE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+}
+
+static void test_m2_host_copy_vrs_gpl_and_descbuf(void) {
+    rn_vk svk;
+    init_slab_mock_vk(&svk);
+    memset(&m2Mock, 0, sizeof(m2Mock));
+    svk.slabInit = 0;
+    svk.apiVersion = VK_API_VERSION_1_4;
+    svk.isNavi33 = 1;
+    svk.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    svk.storageAlign = 16;
+    svk.uniformAlign = 16;
+    svk.dynamicRendering = 1;
+    svk.hostImageCopy = 1;
+    svk.gpl = 1;
+    svk.gplFastLinking = 1;
+    svk.bufferDeviceAddress = 1;
+    svk.descriptorBuffer = 1;
+    svk.descBufOffsetAlign = 16;
+    svk.descBufSizes.sampler = 16;
+    svk.descBufSizes.sampledImage = 32;
+    svk.descBufSizes.storageImage = 32;
+    svk.descBufSizes.uniformBuffer = 16;
+    svk.descBufSizes.storageBuffer = 16;
+    svk.descBufSizes.uniformTexelBuffer = 16;
+    svk.descBufSizes.storageTexelBuffer = 16;
+    svk.descBufSizes.accelStruct = 16;
+    svk.attachmentShadingRate = 1;
+    svk.pipelineShadingRate = 1;
+    svk.shadingRate = 1;
+    svk.vrsTexelWidth = 8;
+    svk.vrsTexelHeight = 8;
+    svk.mp.memoryTypeCount = 2;
+    svk.mp.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    svk.mp.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    svk.GetPhysicalDeviceFormatProperties = m2_fmt_props;
+    svk.GetPhysicalDeviceFormatProperties2 = m2_fmt_props2;
+    svk.GetPhysicalDeviceImageFormatProperties = m2_img_fmt_props;
+    svk.GetImageMemoryRequirements = m2_get_img_mr;
+    svk.GetBufferMemoryRequirements = m2_get_buf_mr;
+    svk.GetBufferDeviceAddress = m2_get_bda;
+    svk.MapMemory = m2_map_mem;
+    svk.FreeMemory = m2_free_mem_noop;
+    svk.CopyMemoryToImage = m2_copy_mem_to_img;
+    svk.CopyImageToMemory = m2_copy_img_to_mem;
+    svk.TransitionImageLayout = m2_transition_layout;
+    svk.CreateShaderModule = m2_create_sm;
+    svk.DestroyShaderModule = m2_destroy_sm;
+    svk.CreateDescriptorSetLayout = m2_create_dsl;
+    svk.DestroyDescriptorSetLayout = m2_destroy_dsl;
+    svk.CreatePipelineLayout = m2_create_pl;
+    svk.DestroyPipelineLayout = m2_destroy_pl;
+    svk.CreateGraphicsPipelines = m2_create_gfx_pipes;
+    svk.DestroyPipeline = m2_destroy_pipe;
+    svk.CreateSampler = m2_create_sampler;
+    svk.DestroySampler = m2_destroy_sampler;
+    svk.CreateImage = m2_create_img;
+    svk.DestroyImage = m2_destroy_img;
+    svk.DestroyImageView = m2_destroy_img_view;
+    svk.CmdCopyImageToBuffer = m2_cmd_copy_img_to_buf;
+    svk.GetDescriptorSetLayoutSizeEXT = m2_get_dsl_size;
+    svk.GetDescriptorSetLayoutBindingOffsetEXT = m2_get_dsl_bind_off;
+    svk.GetDescriptorEXT = m2_get_desc;
+    svk.CmdBindDescriptorBuffersEXT = m2_cmd_bind_desc_bufs;
+    svk.CmdSetDescriptorBufferOffsetsEXT = m2_cmd_set_desc_offs;
+    svk.AllocateDescriptorSets = m2_alloc_desc_sets;
+    svk.UpdateDescriptorSets = m2_update_desc_sets;
+    svk.CmdBeginRendering = m2_cmd_begin_rendering;
+    svk.CmdEndRendering = m2_noop_end_rendering;
+    svk.CmdSetFragmentShadingRateKHR = m2_cmd_set_fsr;
+    svk.CmdBindPipeline = m2_noop_bind_pipe;
+    svk.CmdSetViewport = m2_noop_viewport;
+    svk.CmdSetScissor = m2_noop_scissor;
+    svk.CmdSetBlendConstants = m2_noop_blend;
+    svk.CmdSetStencilReference = m2_noop_stencil;
+    svk.CmdSetDepthBias = m2_noop_bias;
+    svk.CmdDraw = m2_noop_draw;
+
+    assert(rn_vk_supports_host_image_copy(&svk) && rn_vk_supports_attachment_shading_rate(&svk));
+    assert(rn_vk_supports_gpl(&svk) && rn_vk_supports_descriptor_buffer(&svk));
+
+    // 1. VK_EXT_host_image_copy: sampled-only color texture skips staging buffer & copies directly via CPU.
+    rn_vk_image *tex = rn_vk_image_create_layout_usage(&svk, RN_VK_RGBA8, 8, 8, 1, 1, 1, 1, RN_IMAGE_2D, NULL, RN_VK_IMG_USAGE_SHADER_READ);
+    assert(tex && rn_vk_image_is_host_transfer(tex) && tex->stage == NULL);
+    uint8_t srcPx[256], dstPx[256];
+    for (unsigned i = 0; i < sizeof(srcPx); i++) srcPx[i] = (uint8_t)(i ^ 0x5Au);
+    assert(rn_vk_image_host_copy_to_image(&svk, tex, 0, 0, 0, 0, 0, 8, 8, 1, srcPx, 32, 0) == 1);
+    assert(m2Mock.transitionCalls == 1 && m2Mock.lastTransitionNew == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    assert(m2Mock.copyMemToImgCalls == 1 && tex->initialized == 1 && tex->dirty == 0);
+    memset(dstPx, 0, sizeof(dstPx));
+    assert(rn_vk_image_host_copy_from_image(&svk, tex, 0, 0, 0, 0, 0, 8, 8, 1, dstPx, 32, 0) == 1);
+    assert(m2Mock.copyImgToMemCalls == 1 && memcmp(srcPx, dstPx, sizeof(srcPx)) == 0);
+    // Render target texture must NOT use hostTransfer (retains VRAM + DCC).
+    rn_vk_image *rt = rn_vk_image_create_layout_usage(&svk, RN_VK_RGBA8, 8, 8, 1, 1, 1, 1, RN_IMAGE_2D, NULL,
+        RN_VK_IMG_USAGE_RENDER_TARGET | RN_VK_IMG_USAGE_SHADER_READ);
+    assert(rt && !rn_vk_image_is_host_transfer(rt));
+
+    // 2. VK_EXT_graphics_pipeline_library (GPL): 2nd PSO sharing VS+FS hits BOTH shader libraries & fast-links!
+    static const uint32_t fakeVs[6] = {0x07230203u, 0x00010000u, 0, 1, 0, 0x1111u};
+    static const uint32_t fakeFs[6] = {0x07230203u, 0x00010000u, 0, 1, 0, 0x2222u};
+    static const rn_vk_binding vbinds[1] = {{.binding = 0, .kind = RN_VK_BUFFER, .count = 1}};
+    static const rn_vk_binding fbinds[2] = {
+        {.binding = 0, .kind = RN_VK_SAMPLED_IMAGE, .count = 1},
+        {.binding = 1, .kind = RN_VK_SAMPLER, .count = 1},
+    };
+    rn_vk_render_desc rd = {
+        .vs = fakeVs, .vs_bytes = sizeof(fakeVs), .fs = fakeFs, .fs_bytes = sizeof(fakeFs),
+        .nvbind = 1, .vbinds = vbinds, .nfbind = 2, .fbinds = fbinds,
+        .ntargets = 1, .target_formats = {RN_VK_RGBA8}, .samples = 1, .topology = 3,
+    };
+    rn_vk_render *p1 = rn_vk_render_create(&svk, &rd);
+    assert(p1 && p1->useDescBuf == 1);
+    assert(m2Mock.gplPreCreateCalls == 1 && m2Mock.gplFragCreateCalls == 1 && m2Mock.gplLinkCreateCalls == 1 && m2Mock.monoCreateCalls == 0);
+    // Second pipeline with different blend state reuses BOTH cached GPL libraries (0 extra shader builds!).
+    rd.blend[0].enabled = 1;
+    rn_vk_render *p2 = rn_vk_render_create(&svk, &rd);
+    assert(p2 && p2->useDescBuf == 1);
+    assert(m2Mock.gplPreCreateCalls == 1 && m2Mock.gplFragCreateCalls == 1 && m2Mock.gplLinkCreateCalls == 2);
+
+    // 3. VK_EXT_descriptor_buffer: 2 draws with identical args emit 1 BindDescriptorBuffersEXT, 1 SetOffsets, 0 Allocate/UpdateDescriptorSets!
+    rn_vk_buffer vbuf = {.buf = (VkBuffer)(uintptr_t)0x401, .size = 256, .address = 0x55550000ull};
+    rn_vk_sampler smp = {.s = (VkSampler)(uintptr_t)0x501};
+    rn_vk_arg vargs[1] = {{.buffer = &vbuf, .offset = 0, .range = 256}};
+    rn_vk_arg fargs[2] = {{.image = tex}, {.sampler = &smp}};
+    rn_vk_target tgt = {.image = rt, .clear = 1};
+    rn_vk_draw draws[2] = {
+        {.pipe = p1, .vargs = vargs, .fargs = fargs, .vertex_count = 3, .instance_count = 1},
+        {.pipe = p1, .vargs = vargs, .fargs = fargs, .vertex_count = 3, .instance_count = 1},
+    };
+    rn_vk_render_batch *b = rn_vk_render_batch_begin(&svk);
+    assert(b);
+    assert(rn_vk_render_pass_ex(b, &tgt, 1, NULL, NULL, draws, 2) == 0);
+    assert(rn_vk_render_batch_finish(b) == 0);
+    assert(m2Mock.allocDescSetCalls == 0 && m2Mock.updateDescSetCalls == 0);
+    assert(m2Mock.bindDescBufCalls == 1 && m2Mock.setDescOffCalls == 1 && m2Mock.lastSetCount == 2);
+    assert(smp.descReady == 1);
+
+    // 4. Per-tile VRS attachment: rn_vk_vrs_image_create + VkRenderingFragmentShadingRateAttachmentInfoKHR + {KEEP, REPLACE}.
+    uint8_t vrsRates[4] = {0x00, 0x05, 0x05, 0x0A};
+    rn_vk_image *vrsImg = rn_vk_vrs_image_create(&svk, 2, 2, 1, vrsRates);
+    assert(vrsImg && vrsImg->hostTransfer == 1 && vrsImg->layout == VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR);
+    rd.has_shading_rate = 1;
+    rn_vk_render *pVrs = rn_vk_render_create(&svk, &rd);
+    assert(pVrs && pVrs->hasAttachmentShadingRate == 1);
+    rn_vk_draw vrsDraw = {.pipe = pVrs, .vargs = vargs, .fargs = fargs, .vertex_count = 3, .instance_count = 1};
+    rn_vk_pass_extra vrsExtra = {.shading_rate_size = {2, 2}, .shading_rate_image = vrsImg};
+    b = rn_vk_render_batch_begin(&svk);
+    assert(b);
+    assert(rn_vk_render_pass_ex(b, &tgt, 1, NULL, &vrsExtra, &vrsDraw, 1) == 0);
+    assert(rn_vk_render_batch_finish(b) == 0);
+    assert(m2Mock.sawVrsAtt == 1 && m2Mock.lastVrsAtt.imageView == vrsImg->view);
+    assert(m2Mock.lastVrsAtt.imageLayout == VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR);
+    assert(m2Mock.lastVrsAtt.shadingRateAttachmentTexelSize.width == 8 && m2Mock.lastVrsAtt.shadingRateAttachmentTexelSize.height == 8);
+    assert(m2Mock.setFsrCalls == 1 && m2Mock.lastFsrComb[0] == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR &&
+           m2Mock.lastFsrComb[1] == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR);
+
+    rn_vk_render_destroy(&svk, p1);
+    rn_vk_render_destroy(&svk, p2);
+    rn_vk_render_destroy(&svk, pVrs);
+    rn_vk_image_destroy(&svk, vrsImg);
+    rn_vk_image_destroy(&svk, tex);
+    rn_vk_image_destroy(&svk, rt);
+    image_cache_purge(&svk);
+    rn_vk_gpl_cleanup(&svk);
+    if (svk.descBufRing) free(svk.descBufRing->map);
+    rn_vk_descbuf_cleanup(&svk);
+    free(svk.passLayouts); free(svk.passAllocSets); free(svk.passSets);
+    free(svk.passSlotAllocIdx); free(svk.passStageReused); free(svk.passPushOff);
+    free(svk.passDbAddr); free(svk.passDbOff);
+    free(svk.passIn); free(svk.passOut); free(svk.passWrites);
+    free(svk.passBufInfo); free(svk.passImgInfo); free(svk.passTexelViews);
+    pthread_mutex_destroy(&svk.slabLock);
+    pthread_mutex_destroy(&svk.retireLock);
+    pthread_mutex_destroy(&svk.renderPoolLock);
+    pthread_mutex_destroy(&svk.submitLock);
+    pthread_mutex_destroy(&svk.recordLock);
+}
+
 int main(void) {
     alarm(15); // a missing wakeup must fail the test in CI
     rn_vk vk = {.QueueSubmit = submit, .WaitForFences = wait_fence,
@@ -6608,6 +6974,7 @@ int main(void) {
     test_phase2b_dynamic_rendering_resolve_and_local_read();
     test_phase3a_sync2_barriers_and_gfx_push_descriptors();
     test_m1_timeline_rt_batch_and_sparse_hash();
+    test_m2_host_copy_vrs_gpl_and_descbuf();
     if (!rn_profile_start()) test_bounded_indirect_draw();
     pthread_mutex_destroy(&vk.retireLock);
     pthread_mutex_destroy(&vk.renderPoolLock);
