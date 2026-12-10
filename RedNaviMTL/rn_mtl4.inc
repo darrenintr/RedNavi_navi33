@@ -87,13 +87,27 @@ static RedNaviMTLBuffer * _Nullable rn_mtl4_resolve_address(id<MTLDevice> device
 }
 
 static uint64_t rn_mtl4_reserve_resource_ids(NSUInteger count) {
-    static atomic_uint_fast64_t next = 1;
+    // Keep Metal 4 synthetic/view-pool IDs above bit 32 so they never collide with
+    // Set 2 bindless heap IDs (RN_HEAP_TEX_ID_BASE=0x10000 / SMP=0x20000 / FT=0x30000).
+    static atomic_uint_fast64_t next = 0x100000000ull;
     uint_fast64_t base = atomic_load_explicit(&next, memory_order_relaxed);
     while (count && count <= NSNotFound - base) {
         if (atomic_compare_exchange_weak_explicit(&next, &base, base + count, memory_order_relaxed, memory_order_relaxed))
             return base;
     }
     return 0;
+}
+
+static MTLResourceID rn_mtl4_publish_resource_id(id<MTLDevice> device, id resource, uint64_t *identifier, uint64_t fixedId) {
+    if (!fixedId || fixedId >= NSNotFound) return (MTLResourceID){0};
+    @synchronized (device) {
+        RNMetal4AddressSpace *space = rn_mtl4_address_space(device);
+        if (*identifier && *identifier != fixedId)
+            [space->resources removeObjectForKey:@(*identifier)];
+        *identifier = fixedId;
+        [space->resources setObject:resource forKey:@(fixedId)];
+        return (MTLResourceID){fixedId};
+    }
 }
 
 static MTLResourceID rn_mtl4_publish_resource(id<MTLDevice> device, id resource, uint64_t *identifier) {

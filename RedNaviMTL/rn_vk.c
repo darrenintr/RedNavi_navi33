@@ -2143,6 +2143,7 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
         want13.subgroupSizeControl = layer13.subgroupSizeControl;
         want13.computeFullSubgroups = layer13.subgroupSizeControl ? layer13.computeFullSubgroups : 0;
         want13.maintenance4 = layer13.maintenance4;
+        want13.pipelineCreationCacheControl = layer13.pipelineCreationCacheControl;
         want13.synchronization2 = layer13.synchronization2;
         want13.dynamicRendering = allowDynRender ? layer13.dynamicRendering : VK_FALSE;
     }
@@ -2151,7 +2152,7 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
     const int any13 = want13.robustImageAccess || want13.shaderZeroInitializeWorkgroupMemory ||
         want13.shaderDemoteToHelperInvocation || want13.shaderTerminateInvocation ||
         want13.subgroupSizeControl || want13.computeFullSubgroups || want13.maintenance4 ||
-        want13.synchronization2 || want13.dynamicRendering;
+        want13.pipelineCreationCacheControl || want13.synchronization2 || want13.dynamicRendering;
     VkPhysicalDeviceVulkan14Features want14 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES};
     if (core14) {
         want14.maintenance5 = (want.robustBufferAccess && layer14.maintenance5) ? VK_TRUE : VK_FALSE;
@@ -10748,11 +10749,9 @@ rn_vk_render_batch *rn_vk_render_batch_begin_async(rn_vk *vk) { return render_ba
 static void batch_flush_atomic_mirrors(rn_vk_render_batch *batch) {
     if (!batch || !batch->activeAtomicCount) return;
     rn_vk *vk = batch->vk;
-    const VkMemoryBarrier toXfer = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
-    vk->CmdPipelineBarrier(batch->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &toXfer, 0, NULL, 0, NULL);
+    rn_cmd_mem_barrier2(vk, batch->cb,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT, 0);
     for (unsigned i = 0; i < batch->activeAtomicCount; i++) {
         rn_vk_buffer *original = batch->activeAtomicBufs[i];
         const uint64_t off = batch->activeAtomicOff[i];
@@ -10761,11 +10760,10 @@ static void batch_flush_atomic_mirrors(rn_vk_render_batch *batch) {
         const VkBufferCopy copy = {.srcOffset = off, .dstOffset = off, .size = len};
         vk->CmdCopyBuffer(batch->cb, original->atomicMirror->buf, original->buf, 1, &copy);
     }
-    const VkMemoryBarrier after = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT};
-    vk->CmdPipelineBarrier(batch->cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
-        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &after, 0, NULL, 0, NULL);
+    rn_cmd_mem_barrier2(vk, batch->cb,
+        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+        VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_HOST_READ_BIT, 0);
     batch->activeAtomicCount = 0;
     batch->dirtyTransfer = 1;
     batch->dirtyCompute = 0;
@@ -13107,11 +13105,10 @@ int rn_vk_render_batch_resolve_counters(rn_vk_render_batch *batch, rn_vk_counter
     batch_flush_transfer_stream(batch);
     ensure_buffer_zeroed(vk, batch->cb, dst);
     vk->CmdCopyQueryPoolResults(batch->cb, pool->qp, first, count, dst->buf, dst_offset, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-    VkMemoryBarrier after = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
-    vk->CmdPipelineBarrier(batch->cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
-        VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &after, 0, NULL, 0, NULL);
+    rn_cmd_mem_barrier2(vk, batch->cb,
+        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, 0);
     batch->opCount++;
     return 1;
 }
@@ -13620,26 +13617,27 @@ static int resolve_depth_stencil(rn_vk_render_batch *batch, const rn_vk_depth_ta
         vk->DestroyRenderPass(vk->dev, rp, NULL);
         return 0;
     }
-    VkMemoryBarrier pre = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
-    vk->CmdPipelineBarrier(batch->cb,
-        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-        0, 1, &pre, 0, NULL, 0, NULL);
+    rn_cmd_mem_barrier2(vk, batch->cb,
+        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+        VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, 0);
     VkRenderPassBeginInfo rbi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp,
         .framebuffer = fb, .renderArea = {{0, 0}, {src->w, src->h}}};
     VkSubpassBeginInfo sbi = {.sType = VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO, .contents = VK_SUBPASS_CONTENTS_INLINE};
     VkSubpassEndInfo sei = {.sType = VK_STRUCTURE_TYPE_SUBPASS_END_INFO};
     vk->CmdBeginRenderPass2(batch->cb, &rbi, &sbi);
     vk->CmdEndRenderPass2(batch->cb, &sei);
-    VkMemoryBarrier post = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
-    vk->CmdPipelineBarrier(batch->cb,
-        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-        VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-        0, 1, &post, 0, NULL, 0, NULL);
+    rn_cmd_mem_barrier2(vk, batch->cb,
+        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT |
+        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, 0);
     batch->passes[batch->count].resolvePass = rp;
     batch->passes[batch->count].resolveFramebuffer = fb;
     return 1;
@@ -14032,23 +14030,36 @@ static void write_render_timestamps(rn_vk *vk, VkCommandBuffer cb, VkQueryPool p
 
 static void resolve_render_timestamps(rn_vk *vk, VkCommandBuffer cb, VkQueryPool pool,
     const rn_vk_render_timestamp *timestamps, uint32_t count) {
-    const VkMemoryBarrier toCopy = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
-    vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-        0, 1, &toCopy, 0, NULL, 0, NULL);
+    rn_cmd_mem_barrier2(vk, cb,
+        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+        VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_HOST_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, 0);
     for (uint32_t i = 0; i < count; i++) {
         const rn_vk_render_timestamp *ts = &timestamps[i];
-        // Repeated writes to the same heap entry preserve the last sample.
-        const int last = i + 1 == count;
-        const VkPipelineStageFlags next = last
-            ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT;
-        const VkMemoryBarrier after = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .dstAccessMask = last ? VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT
-                                 : VK_ACCESS_TRANSFER_WRITE_BIT};
         vk->CmdCopyQueryPoolResults(cb, pool, i, 1, ts->buffer->buf, ts->offset, 8,
             VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-        vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, next, 0, 1, &after, 0, NULL, 0, NULL);
+        // Repeated writes to the same heap entry preserve the last sample;
+        // emit an intra-loop copy-to-copy barrier only when a later copy overlaps this slot.
+        if (i + 1 < count) {
+            int overlapsLater = 0;
+            for (uint32_t j = i + 1; j < count; j++) {
+                if (timestamps[j].buffer == ts->buffer && timestamps[j].offset == ts->offset) {
+                    overlapsLater = 1;
+                    break;
+                }
+            }
+            if (overlapsLater) {
+                rn_cmd_mem_barrier2(vk, cb,
+                    VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, 0);
+            }
+        }
+    }
+    if (count) {
+        rn_cmd_mem_barrier2(vk, cb,
+            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+            VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_HOST_READ_BIT, 0);
     }
 }
 
@@ -14546,10 +14557,12 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
     VkDescriptorImageInfo *ii = vk->passImgInfo;
     rn_vk_image *disc[9];
     unsigned nin = 0, nout = 0, ndisc = 0, nw = 0, ne = 0;
+    int hasAnyResolve = 0;
     for (unsigned i = 0; i < nt; i++) {
         if (!targets[i].image) continue;
         in[nin++] = targets[i].image;
         if (targets[i].resolve) {
+            hasAnyResolve = 1;
             in[nin++] = targets[i].resolve;
             out[nout++] = targets[i].resolve;
             if (!targets[i].discard) out[nout++] = targets[i].image;
@@ -14560,6 +14573,7 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
     if (depth) {
         in[nin++] = depth->image;
         if (depth->resolve) {
+            hasAnyResolve = 1;
             in[nin++] = depth->resolve;
             out[nout++] = depth->resolve;
             if (!depth->discard) out[nout++] = depth->image;
@@ -14680,7 +14694,7 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
     }
     if (passHasFeedback && nd > 1) passHasRestart = 1;
     int resolveSampled = 0;
-    if (p0->useDynamicRendering && nin > targetInEnd) {
+    if (p0->useDynamicRendering && hasAnyResolve && nin > targetInEnd) {
         for (unsigned i = targetInEnd; i < nin && !resolveSampled; i++) {
             const rn_vk_image *r = in[i]->base ? in[i]->base : in[i];
             for (unsigned t = 0; t < nt; t++) {
@@ -14774,17 +14788,21 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
         }
     }
     VkRenderingAttachmentInfo dynBeginColors[8], dynResumeColors[8];
-    VkRenderingAttachmentInfo dynBeginDepth = {0}, dynResumeDepth = {0};
-    VkRenderingAttachmentInfo dynBeginStencil = {0}, dynResumeStencil = {0};
-    VkRenderingInfo dynBeginInfo = {0}, dynResumeInfo = {0};
+    VkRenderingAttachmentInfo dynBeginDepth, dynResumeDepth;
+    VkRenderingAttachmentInfo dynBeginStencil, dynResumeStencil;
+    VkRenderingInfo dynBeginInfo, dynResumeInfo;
     VkResolveModeFlagBits dynDepthResMode = VK_RESOLVE_MODE_NONE, dynStencilResMode = VK_RESOLVE_MODE_NONE;
     int inlineColorResolveDone = 0, inlineDepthResolveDone = 0;
     if (anyDynRender) {
         const int allowStoreDc = !passHasRestart;
+        const int needResumeInfo = passHasRestart;
         for (unsigned i = 0; i < nt; i++) {
-            dynBeginColors[i] = (VkRenderingAttachmentInfo){.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-            dynResumeColors[i] = (VkRenderingAttachmentInfo){.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-            if (!passTargets[i].image) continue;
+            if (!passTargets[i].image) {
+                dynBeginColors[i] = (VkRenderingAttachmentInfo){.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+                if (needResumeInfo)
+                    dynResumeColors[i] = (VkRenderingAttachmentInfo){.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+                continue;
+            }
             VkImageView av = image_attachment_view(vk, passTargets[i].image);
             if (!av) goto done;
             VkClearValue cv = {0};
@@ -14814,13 +14832,15 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
                 .storeOp = cStore,
                 .clearValue = cv,
             };
-            dynResumeColors[i] = (VkRenderingAttachmentInfo){
-                .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-                .imageView = av,
-                .imageLayout = colorAttachLayout,
-                .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
-                .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-            };
+            if (needResumeInfo) {
+                dynResumeColors[i] = (VkRenderingAttachmentInfo){
+                    .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                    .imageView = av,
+                    .imageLayout = colorAttachLayout,
+                    .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+                    .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                };
+            }
         }
         int dynHasDepth = 0, dynHasStencil = 0;
         if (depth && depth->image) {
@@ -14854,13 +14874,15 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
                     .storeOp = dStore,
                     .clearValue = dcv,
                 };
-                dynResumeDepth = (VkRenderingAttachmentInfo){
-                    .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-                    .imageView = dav,
-                    .imageLayout = depthAttachLayout,
-                    .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
-                    .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-                };
+                if (needResumeInfo) {
+                    dynResumeDepth = (VkRenderingAttachmentInfo){
+                        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                        .imageView = dav,
+                        .imageLayout = depthAttachLayout,
+                        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+                        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                    };
+                }
             }
             if (fmt_has_stencil(depth->image->fmt)) {
                 dynHasStencil = 1;
@@ -14881,13 +14903,15 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
                     .storeOp = sStore,
                     .clearValue = dcv,
                 };
-                dynResumeStencil = (VkRenderingAttachmentInfo){
-                    .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-                    .imageView = dav,
-                    .imageLayout = depthAttachLayout,
-                    .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
-                    .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-                };
+                if (needResumeInfo) {
+                    dynResumeStencil = (VkRenderingAttachmentInfo){
+                        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                        .imageView = dav,
+                        .imageLayout = depthAttachLayout,
+                        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+                        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                    };
+                }
             }
         }
         dynBeginInfo = (VkRenderingInfo){
@@ -14899,15 +14923,17 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
             .pDepthAttachment = dynHasDepth ? &dynBeginDepth : NULL,
             .pStencilAttachment = dynHasStencil ? &dynBeginStencil : NULL,
         };
-        dynResumeInfo = (VkRenderingInfo){
-            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-            .renderArea = {{0, 0}, {AW, AH}},
-            .layerCount = layers ? layers : 1u,
-            .colorAttachmentCount = nt,
-            .pColorAttachments = nt ? dynResumeColors : NULL,
-            .pDepthAttachment = dynHasDepth ? &dynResumeDepth : NULL,
-            .pStencilAttachment = dynHasStencil ? &dynResumeStencil : NULL,
-        };
+        if (needResumeInfo) {
+            dynResumeInfo = (VkRenderingInfo){
+                .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                .renderArea = {{0, 0}, {AW, AH}},
+                .layerCount = layers ? layers : 1u,
+                .colorAttachmentCount = nt,
+                .pColorAttachments = nt ? dynResumeColors : NULL,
+                .pDepthAttachment = dynHasDepth ? &dynResumeDepth : NULL,
+                .pStencilAttachment = dynHasStencil ? &dynResumeStencil : NULL,
+            };
+        }
     }
     rn_vk_image *uninitInputs[32];
     unsigned nUninitInputs = 0;
@@ -15874,12 +15900,10 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
         for (unsigned i = 0; i < nt; i++)
             if (clrScr[i] && !targets[i].discard) { needCopyBack = 1; break; }
         if (needCopyBack) {
-            VkMemoryBarrier toCopy = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
-            vk->CmdPipelineBarrier(cb,
-                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &toCopy, 0, NULL, 0, NULL);
+            rn_cmd_mem_barrier2(vk, cb,
+                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT, 0);
             rn_img_barrier_batch copyBarriers = {0};
             for (unsigned i = 0; i < nt; i++) {
                 if (!clrScr[i] || targets[i].discard) continue;
@@ -15898,12 +15922,10 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
                 vk->CmdCopyImage(cb, clrScr[i]->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                     dst->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rgn);
             }
-            VkMemoryBarrier fromCopy = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT};
-            vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
-                0, 1, &fromCopy, 0, NULL, 0, NULL);
+            rn_cmd_mem_barrier2(vk, cb,
+                VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+                VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_HOST_READ_BIT, 0);
         }
     }
     if (noccUsed != noccGroups) {
@@ -16045,14 +16067,18 @@ void *rn_vk_symbol(rn_vk *vk, const char *name) { return vk && vk->lib ? dlsym(v
 static void record_copy(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *src, rn_vk_image *dst) {
     rn_vk_image *both[2] = {src, dst};
     images_in(vk, cb, both, 2);
-    VkMemoryBarrier toCopy = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
-                              .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
-    vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &toCopy, 0, NULL, 0, NULL);
+    rn_cmd_mem_barrier2(vk, cb,
+        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+        VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_HOST_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT, 0);
     VkImageCopy rg = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {src->w, src->h, 1}};
     vk->CmdCopyImage(cb, src->img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
     images_mark_gpu(&dst, 1);                    // the destination's host copy is older than the image now: without the mark a later host access worked on the old pixels and uploaded them again
-    VkMemoryBarrier done_ = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT};
-    vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &done_, 0, NULL, 0, NULL);
+    rn_cmd_mem_barrier2(vk, cb,
+        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+        VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT, 0);
 }
 int rn_vk_render_batch_copy_image(rn_vk_render_batch *batch, rn_vk_image *src, rn_vk_image *dst) {
     if (!src || !dst || src->w != dst->w || src->h != dst->h || src->fmt != dst->fmt ||
@@ -16090,14 +16116,18 @@ done:
 static void record_copy_region(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *src, rn_vk_image *dst, uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h) {
     rn_vk_image *both[2] = {src, dst};
     images_in(vk, cb, both, 2);
-    VkMemoryBarrier toCopy = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
-                              .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
-    vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &toCopy, 0, NULL, 0, NULL);
+    rn_cmd_mem_barrier2(vk, cb,
+        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+        VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_HOST_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT, 0);
     VkImageCopy rg = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffset = {(int32_t)sx, (int32_t)sy, 0}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffset = {(int32_t)dx, (int32_t)dy, 0}, .extent = {w, h, 1}};
     vk->CmdCopyImage(cb, src->img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
     images_mark_gpu(&dst, 1);
-    VkMemoryBarrier done_ = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT};
-    vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &done_, 0, NULL, 0, NULL);
+    rn_cmd_mem_barrier2(vk, cb,
+        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+        VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT, 0);
 }
 // A rectangle of one image into another of the same format on the card (a blit between surfaces): both stay in GENERAL layout. Submitted and waited for; 0 on success.
 int rn_vk_image_copy_region(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst, uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h) {

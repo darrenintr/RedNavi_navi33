@@ -57,11 +57,10 @@ int main(void)
 
         uint32_t formats[8] = {0};
         uint32_t nfmt = rn_wsi_metal_surface_get_formats(surf, formats, 8);
-        assert(nfmt == 7u);
+        assert(nfmt == 6u);
         assert(formats[0] == RN_WSI_VK_FORMAT_B8G8R8A8_UNORM);
-        assert(formats[4] == RN_WSI_VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+        assert(formats[4] == RN_WSI_VK_FORMAT_A2R10G10B10_UNORM_PACK32);
         assert(formats[5] == RN_WSI_VK_FORMAT_R16G16B16A16_SFLOAT);
-        assert(formats[6] == RN_WSI_VK_FORMAT_A2R10G10B10_UNORM_PACK32);
 
         // 3. Create triple-buffered BGRA8 swapchain and verify 256B-pitch, 4K-page-aligned IOSurfaces.
         struct rn_wsi_metal_swapchain_desc desc = {
@@ -163,6 +162,15 @@ int main(void)
         assert(rn_wsi_metal_swapchain_create(surf, &desc, &sc) == RN_WSI_SUCCESS);
         assert(layer.displaySyncEnabled == NO);
         assert(layer.wantsExtendedDynamicRangeContent == YES);
+        CALayer *presentLayer = layer.sublayers.firstObject;
+        assert(presentLayer != nil);
+#if defined(__MAC_26_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_26_0
+        if (@available(macOS 26.0, *)) {
+            if ([presentLayer respondsToSelector:@selector(preferredDynamicRange)]) {
+                assert([presentLayer.preferredDynamicRange isEqualToString:CADynamicRangeHigh]);
+            }
+        }
+#endif
         struct rn_wsi_metal_image_info hdr_img;
         assert(rn_wsi_metal_swapchain_get_image(sc, 0, &hdr_img) == RN_WSI_SUCCESS);
         assert(hdr_img.width == 1280u && hdr_img.height == 720u);
@@ -172,12 +180,32 @@ int main(void)
         assert(hdr_cs != NULL && CFEqual(hdr_cs, CFSTR("kCGColorSpaceITUR_2100_PQ")));
         CFRelease(hdr_cs);
         rn_wsi_metal_swapchain_destroy(sc);
+#if defined(__MAC_26_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_26_0
+        if (@available(macOS 26.0, *)) {
+            if ([presentLayer respondsToSelector:@selector(preferredDynamicRange)]) {
+                assert([presentLayer.preferredDynamicRange isEqualToString:CADynamicRangeStandard]);
+            }
+        }
+#endif
 
-        // 7. Verify 10-bit RGB10A2 and BGR10A2 swapchains with odd height (854x481 page-aligned).
+        // 7. Verify 10-bit A2B10G10R10 is rejected (no native LE ABGR10 IOSurface 4cc -> avoids R/B swap)
+        //    and A2R10G10B10 succeeds with 'l10r', odd height (854x481 page-aligned), and HDR10 EDR.
         desc.width = 854u;
         desc.height = 481u;
         desc.vk_format = RN_WSI_VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        assert(rn_wsi_metal_swapchain_create(surf, &desc, &sc) == RN_WSI_ERROR_UNSUPPORTED);
+
+        desc.vk_format = RN_WSI_VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+        desc.color_space = RN_WSI_COLOR_SPACE_HDR10_ST2084;
         assert(rn_wsi_metal_swapchain_create(surf, &desc, &sc) == RN_WSI_SUCCESS);
+        assert(layer.wantsExtendedDynamicRangeContent == YES);
+#if defined(__MAC_26_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_26_0
+        if (@available(macOS 26.0, *)) {
+            if ([presentLayer respondsToSelector:@selector(preferredDynamicRange)]) {
+                assert([presentLayer.preferredDynamicRange isEqualToString:CADynamicRangeHigh]);
+            }
+        }
+#endif
         struct rn_wsi_metal_image_info deep_img;
         assert(rn_wsi_metal_swapchain_get_image(sc, 0, &deep_img) == RN_WSI_SUCCESS);
         assert(deep_img.pixel_format_4cc == 'l10r');
@@ -185,8 +213,17 @@ int main(void)
         assert((deep_img.alloc_bytes & 4095u) == 0u);
         rn_wsi_metal_swapchain_destroy(sc);
 
-        desc.vk_format = RN_WSI_VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+        // 7b. Verify DCI 4K FP16 HDR swapchain (4096x2160x8 = 67.5 MiB > 64 MiB) allocates cleanly within 256 MiB cap.
+        desc.width = 4096u;
+        desc.height = 2160u;
+        desc.image_count = 2u;
+        desc.vk_format = RN_WSI_VK_FORMAT_R16G16B16A16_SFLOAT;
+        desc.color_space = RN_WSI_COLOR_SPACE_EXTENDED_SRGB_LINEAR;
         assert(rn_wsi_metal_swapchain_create(surf, &desc, &sc) == RN_WSI_SUCCESS);
+        struct rn_wsi_metal_image_info hdr4k_img;
+        assert(rn_wsi_metal_swapchain_get_image(sc, 0, &hdr4k_img) == RN_WSI_SUCCESS);
+        assert(hdr4k_img.alloc_bytes >= 4096u * 2160u * 8u);
+        assert(hdr4k_img.alloc_bytes > (64u << 20));
         rn_wsi_metal_swapchain_destroy(sc);
 
         rn_wsi_metal_surface_destroy(surf);

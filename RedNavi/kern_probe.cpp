@@ -15252,11 +15252,29 @@ bool RedNaviProbe::start(IOService *provider) {
                 const uint64_t barPhys = aperture ?
                     aperture->getPhysicalSegment(0, nullptr,
                                                  kIOMemoryMapperNone) : 0ull;
+                const uint64_t discoveryOffset = vramMbytes ?
+                    ((static_cast<uint64_t>(vramMbytes) << 20) - kRNDiscoveryTmrOffset) : 0ull;
+                uint64_t consoleEndEstimate = 0;
+                if (consoleRead && barPhys && (consoleInfo.v_baseAddr & 1ull)) {
+                    const uint64_t cPhys = static_cast<uint64_t>(consoleInfo.v_baseAddr) & ~1ull;
+                    const uint64_t cRow = static_cast<uint64_t>(consoleInfo.v_rowBytes);
+                    const uint32_t cHeight = static_cast<uint32_t>(consoleInfo.v_height);
+                    if (cPhys >= barPhys && cRow && cHeight && cRow <= (UINT64_MAX - 128u) / cHeight) {
+                        const uint64_t cOff = cPhys - barPhys;
+                        const uint64_t cBytes = cRow * cHeight + 128u;
+                        if (cOff <= bar0Bytes && cBytes <= bar0Bytes - cOff)
+                            consoleEndEstimate = cOff + cBytes;
+                    }
+                }
+                const uint64_t sysVisibleBytes = stageGeometry.ok() ?
+                    rn_navi33::vram_pool::systemVisibleAperture(
+                        stageGeometry.geometry.cpuVisibleBytes,
+                        discoveryOffset,
+                        consoleEndEstimate) : 0ull;
                 rn_navi33::vram_reservation::Input reserveInput{};
                 reserveInput.barPhys = barPhys;
                 reserveInput.barBytes = bar0Bytes;
-                reserveInput.cpuVisibleBytes =
-                    stageGeometry.ok() ? stageGeometry.geometry.cpuVisibleBytes : 0ull;
+                reserveInput.cpuVisibleBytes = sysVisibleBytes;
                 if (consoleRead) {
                     reserveInput.consoleRawAddress =
                         static_cast<uint64_t>(consoleInfo.v_baseAddr);
@@ -15355,8 +15373,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 // table of the GART (checkpoint 0.0.88), not a range above
                 // the window: a write outside the owned range is not
                 // allowed.
-                navi33CpuVisible =
-                    stageGeometry.ok() ? stageGeometry.geometry.cpuVisibleBytes : 0ull;
+                navi33CpuVisible = sysVisibleBytes;
                 ledgerInput.cpuVisibleBytes = navi33CpuVisible;
                 ledgerInput.console = {
                     reservePlan.console.offset, reservePlan.console.bytes
@@ -15437,13 +15454,12 @@ bool RedNaviProbe::start(IOService *provider) {
                 poolInput.geometryVerified = stageGeometry.ok();
                 if (stageGeometry.ok()) {
                     poolInput.usableVramBytes = stageGeometry.geometry.usableVramBytes;
-                    poolInput.cpuVisibleBytes = stageGeometry.geometry.cpuVisibleBytes;
+                    poolInput.cpuVisibleBytes = sysVisibleBytes;
                 }
                 // The table of the discovery is where this driver read it
                 // from at this boot (the signature matched): the memsize
                 // register minus DISCOVERY_TMR_OFFSET.
-                poolInput.discoveryOffset = vramMbytes ?
-                    ((static_cast<uint64_t>(vramMbytes) << 20) - kRNDiscoveryTmrOffset) : 0ull;
+                poolInput.discoveryOffset = discoveryOffset;
                 const auto poolPlan = rn_navi33::vram_pool::inspect(poolInput);
                 navi33VramPoolBase = poolPlan.base;
                 navi33VramPoolBytes = poolPlan.bytes;
@@ -15604,8 +15620,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 if (stageGeometry.ok()) {
                     gartInput.fbStart = stageGeometry.geometry.mcStart.value;
                     gartInput.fbBytes = stageGeometry.geometry.usableVramBytes;
-                    gartInput.cpuVisibleBytes =
-                        stageGeometry.geometry.cpuVisibleBytes;
+                    gartInput.cpuVisibleBytes = sysVisibleBytes;
                 }
                 if (reservePlan.candidateNonOverlapping) {
                     gartInput.pageTable = {
@@ -16238,8 +16253,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 p72TmrInput.allocatorQuiescent = carve.quiescent;
                 p72TmrInput.tmrBytes = p71TmrBytes;
                 if (stageGeometry.ok()) {
-                    p72TmrInput.cpuVisibleBytes =
-                        stageGeometry.geometry.cpuVisibleBytes;
+                    p72TmrInput.cpuVisibleBytes = sysVisibleBytes;
                     p72TmrInput.mcStart =
                         stageGeometry.geometry.mcStart.value;
                     // Linux amdgpu_gmc_vram_pa() translates VRAM MC to

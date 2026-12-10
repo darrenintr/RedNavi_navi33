@@ -1001,8 +1001,8 @@ static NSString * _Nullable rn_icb_expand_compute_batch(RNICBComputeBatch *batch
             dispatch->threads = grid;
         }
         dispatch->texMask = tmpl->texMask;
-        for (uint64_t m = tmpl->texMask; m; m &= m - 1) {
-            const unsigned i = (unsigned)__builtin_ctzll(m);
+        for (rn_tex_mask m = tmpl->texMask; m; ) {
+            const unsigned i = rn_tm_pop(&m);
             dispatch->texs[i] = tmpl->texs[i];
         }
         dispatch->sampMask = tmpl->sampMask;

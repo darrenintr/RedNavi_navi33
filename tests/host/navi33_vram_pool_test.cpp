@@ -110,6 +110,41 @@ int main() {
         assert(inspect(in).error == Error::NoDeviceLocalRange);
     }
 
+    // Resizable BAR (ReBAR): when BIOS exposes all 8 GiB through BAR0,
+    // systemVisibleAperture caps the system/reservation window to 256 MiB
+    // (or above a high boot console) so GART/VM reservations stay strictly
+    // below IP discovery and the device-local VRAM pool still gets ~7.73 GiB.
+    {
+        // Standard 256 MiB BAR0 is returned untouched.
+        assert(systemVisibleAperture(kVisible, kDiscovery, 16ull << 20) == kVisible);
+        assert(systemVisibleAperture(128ull << 20, kDiscovery, 16ull << 20) == (128ull << 20));
+
+        // Full 8 GiB ReBAR (cpuVisibleBytes == usableVramBytes == 8176 MiB).
+        const uint64_t rebarSysVis = systemVisibleAperture(kUsable, kDiscovery, 16ull << 20);
+        assert(rebarSysVis == kDefaultSystemVisibleWindow);
+        Input in = input();
+        in.cpuVisibleBytes = rebarSysVis;
+        const Report r = inspect(in);
+        assert(r.error == Error::Ok && r.mayHandOut);
+        assert(r.base == kDefaultSystemVisibleWindow);
+        assert(r.bytes == kDiscovery - kDefaultSystemVisibleWindow);
+        assert(r.bytes > (1ull << 30));
+
+        // Partial 512 MiB ReBAR also caps to 256 MiB when console sits low.
+        assert(systemVisibleAperture(512ull << 20, kDiscovery, 32ull << 20) == kDefaultSystemVisibleWindow);
+
+        // High boot console under full ReBAR expands the system window to leave
+        // 32 MiB headroom (2 MiB aligned), still staying strictly below discovery.
+        const uint64_t highConsoleVis = systemVisibleAperture(kUsable, kDiscovery, 300ull << 20);
+        assert(highConsoleVis == (332ull << 20));
+        assert(highConsoleVis < kDiscovery);
+        Input hiIn = input();
+        hiIn.cpuVisibleBytes = highConsoleVis;
+        const Report hr = inspect(hiIn);
+        assert(hr.error == Error::Ok && hr.base == (332ull << 20));
+        assert(hr.base + hr.bytes == kDiscovery);
+    }
+
     printf("navi33 vram pool: ok\n");
     return 0;
 }

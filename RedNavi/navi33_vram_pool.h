@@ -30,6 +30,36 @@
 namespace rn_navi33 { namespace vram_pool {
 
 constexpr uint64_t kPage = 4096ull;
+// Standard 256 MiB low CPU-visible system aperture used for boot console,
+// firmware, visPool, user VMID page-table trees, and the VMID0 GART table.
+// When PCIe Resizable BAR exposes all of VRAM (e.g. 8 GiB BAR0), cap the
+// system-visible reservation window here (unless the boot console extends
+// further) so GART/VM reservations stay inside [0, 256 MiB) away from IP
+// discovery and the device-local VRAM pool still gets [window, discovery).
+constexpr uint64_t kDefaultSystemVisibleWindow = 256ull << 20;
+constexpr uint64_t kSystemVisibleAlign = 2ull << 20;
+constexpr uint64_t kSystemVisibleHeadroom = 32ull << 20;
+
+inline uint64_t systemVisibleAperture(uint64_t cpuVisibleBytes,
+                                      uint64_t discoveryOffset,
+                                      uint64_t consoleEnd = 0) {
+    if (cpuVisibleBytes <= kDefaultSystemVisibleWindow)
+        return cpuVisibleBytes;
+    uint64_t cap = kDefaultSystemVisibleWindow;
+    if (consoleEnd > 0 && consoleEnd <= UINT64_MAX - kSystemVisibleHeadroom - kSystemVisibleAlign) {
+        const uint64_t need =
+            (consoleEnd + kSystemVisibleHeadroom + kSystemVisibleAlign - 1ull) &
+            ~(kSystemVisibleAlign - 1ull);
+        if (need > cap) cap = need;
+    }
+    if (cap > cpuVisibleBytes) cap = cpuVisibleBytes;
+    if (discoveryOffset > kSystemVisibleAlign) {
+        const uint64_t maxBeforeDiscovery =
+            (discoveryOffset - 1ull) & ~(kSystemVisibleAlign - 1ull);
+        if (cap > maxBeforeDiscovery) cap = maxBeforeDiscovery;
+    }
+    return cap;
+}
 
 enum class Error : uint8_t {
     Ok = 0,

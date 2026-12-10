@@ -663,6 +663,7 @@ static atomic_uint g_managed_dirty;
 static uint64_t rn_mtl4_publish_address(RedNaviMTLBuffer *buffer, uint64_t address);
 static void rn_mtl4_remove_address(RedNaviMTLBuffer *buffer);
 static MTLResourceID rn_mtl4_publish_resource(id<MTLDevice> device, id resource, uint64_t *identifier);
+static MTLResourceID rn_mtl4_publish_resource_id(id<MTLDevice> device, id resource, uint64_t *identifier, uint64_t fixedId);
 static void rn_mtl4_remove_resource(id<MTLDevice> device, uint64_t identifier);
 
 static BOOL rn_mtl4_requested(void) {
@@ -2252,7 +2253,13 @@ static BOOL rn_whole_view(RedNaviMTLTexture *t, MTLTextureType type, NSRange lev
              (((uint32_t)swz.blue & 0xffu) << 16) | (((uint32_t)swz.alpha & 0xffu) << 24));
         const uint32_t flags = rn_air_texture_handle_flags(NULL, (uint32_t)pf, (uint32_t)ttype, swzPacked);
         const uint64_t rid = rn_vk_heap_register_image(vk, img, flags);
-        if (rid) return (MTLResourceID){rid};
+        if (rid) {
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+            if (rn_mtl4_requested() && rn_vk_is_navi33(vk))
+                rn_mtl4_publish_resource_id(dev, self, &publishedResourceID, rid);
+#endif
+            return (MTLResourceID){rid};
+        }
     }
 #if __has_include(<Metal/MTL4CommandQueue.h>)
     if (rn_mtl4_requested() && rn_vk_is_navi33(vk))
@@ -2547,7 +2554,13 @@ enum { RN_SAMPLER_USE_UNKNOWN = 0, RN_SAMPLER_USE_PLAIN = 1, RN_SAMPLER_USE_COMP
             desc.compare_op, (uint32_t)(desc.max_anisotropy > 1.0f ? desc.max_anisotropy : 1.0f),
             desc.reduction_mode);
         const uint64_t rid = rn_vk_heap_register_sampler(vk, s, word);
-        if (rid) return (MTLResourceID){rid};
+        if (rid) {
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+            if (rn_mtl4_requested() && rn_vk_is_navi33(vk))
+                rn_mtl4_publish_resource_id(dev, self, &publishedResourceID, rid);
+#endif
+            return (MTLResourceID){rid};
+        }
     }
 #if __has_include(<Metal/MTL4CommandQueue.h>)
     if (rn_mtl4_requested() && rn_vk_is_navi33(vk))
@@ -10778,7 +10791,12 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
         out->dyn_depth_clamp = d->depthClamp ? 1 : 0;
         out->dyn_polygon_line = d->polygonLine ? 1 : 0;
         out->dyn_provoking_last = d->provokingLast ? 1 : 0;
-        out->dyn_patch_control_points = d->patchControlPoints;
+        // Metal tessellation shaders translated by rn-air2spirv always compile TCS with
+        // Vulkan IA patch_control_points = 1 (one dummy vertex per patch matching
+        // vkCmdDraw(patchCount)), while Metal's numberOfPatchControlPoints travels in the
+        // tessellation push constant. Keep dyn_patch_control_points = 0 so Vulkan IA stays
+        // at pipe->patchControlPoints instead of dividing patchCount by numberOfPatchControlPoints.
+        out->dyn_patch_control_points = 0;
         out->dyn_depth = d->depth;
         out->is_mesh = (p->isMesh || d->isMesh) ? 1 : 0;
         out->mesh_groups[0] = d->meshGroups[0];

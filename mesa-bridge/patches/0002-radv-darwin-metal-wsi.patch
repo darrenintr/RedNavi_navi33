@@ -85,7 +85,7 @@ index d66abb1..10a8243 100644
  
        info->select_blit_dst_memory_type = wsi_select_host_memory_type;
 diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
-index b1e3f2e..2044aae 100644
+index b1e3f2e..b68f6ec 100644
 --- a/src/vulkan/wsi/wsi_common_metal.c
 +++ b/src/vulkan/wsi/wsi_common_metal.c
 @@ -15,11 +15,66 @@
@@ -141,7 +141,7 @@ index b1e3f2e..2044aae 100644
 +rn_metal_alloc_shm(struct wsi_image *image, unsigned size)
 +{
 +   (void)image;
-+   if (!rn_metal_alloc_sc || size == 0u || (size & 4095u) != 0u || size > (64u << 20))
++   if (!rn_metal_alloc_sc || size == 0u || (size & 4095u) != 0u || size > (256u << 20))
 +      return NULL;
 +   struct rn_wsi_metal_image_info info;
 +   if (rn_wsi_metal_swapchain_get_image(rn_metal_alloc_sc, rn_metal_alloc_index, &info) != RN_WSI_SUCCESS)
@@ -194,7 +194,25 @@ index b1e3f2e..2044aae 100644
     VK_FORMAT_R16G16B16A16_SFLOAT,
     VK_FORMAT_A2R10G10B10_UNORM_PACK32,
     VK_FORMAT_A2B10G10R10_UNORM_PACK32,
-@@ -350,6 +413,13 @@ struct wsi_metal_present_info {
+@@ -257,6 +320,8 @@ wsi_metal_surface_get_formats(VkIcdSurfaceBase *icd_surface,
+          : 1u;
+ 
+    for (unsigned i = 0; i < ARRAY_SIZE(sorted_formats); i++) {
++      if (wsi_device->sw && sorted_formats[i] == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
++         continue;
+       for (unsigned j = 0; j < color_space_count; j++) {
+          vk_outarray_append_typed(VkSurfaceFormatKHR, &out, f) {
+             f->format = sorted_formats[i];
+@@ -286,6 +351,8 @@ wsi_metal_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
+          : 1u;
+ 
+    for (unsigned i = 0; i < ARRAY_SIZE(sorted_formats); i++) {
++      if (wsi_device->sw && sorted_formats[i] == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
++         continue;
+       for (unsigned j = 0; j < color_space_count; j++) {
+          vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, f) {
+             assert(f->sType == VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR);
+@@ -350,6 +417,13 @@ struct wsi_metal_present_info {
     uint64_t present_id;
  };
  
@@ -208,7 +226,7 @@ index b1e3f2e..2044aae 100644
  struct wsi_metal_swapchain {
     struct wsi_swapchain base;
  
-@@ -360,6 +430,19 @@ struct wsi_metal_swapchain {
+@@ -360,6 +434,19 @@ struct wsi_metal_swapchain {
  
     struct wsi_metal_layer_blit_context *blit_context;
     struct wsi_metal_present_info *present_info;
@@ -228,7 +246,7 @@ index b1e3f2e..2044aae 100644
  
     uint32_t current_image_index;
  
-@@ -594,6 +677,12 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+@@ -594,6 +681,12 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
  {
     struct wsi_metal_swapchain *chain =
        (struct wsi_metal_swapchain *)wsi_chain;
@@ -241,7 +259,7 @@ index b1e3f2e..2044aae 100644
     struct timespec start_time, end_time;
     struct timespec rel_timeout;
  
-@@ -639,6 +728,10 @@ wsi_metal_swapchain_release_images(struct wsi_swapchain *wsi_chain,
+@@ -639,6 +732,10 @@ wsi_metal_swapchain_release_images(struct wsi_swapchain *wsi_chain,
                                  wsi->queue_family_count;
  
     for (uint32_t idx = 0; idx < count; idx++) {
@@ -252,7 +270,7 @@ index b1e3f2e..2044aae 100644
        struct wsi_metal_image *image = &chain->images[indices[idx]];
  
        if (!wsi->sw) {
-@@ -666,6 +759,10 @@ wsi_metal_swapchain_set_present_mode(struct wsi_swapchain *wsi_chain,
+@@ -666,6 +763,10 @@ wsi_metal_swapchain_set_present_mode(struct wsi_swapchain *wsi_chain,
                                       VkPresentModeKHR mode)
  {
     struct wsi_metal_swapchain *chain = (struct wsi_metal_swapchain *)wsi_chain;
@@ -263,7 +281,7 @@ index b1e3f2e..2044aae 100644
     const bool immediate_mode = mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
     wsi_metal_layer_set_immediate(chain->surface->pLayer, immediate_mode);
  }
-@@ -685,6 +782,54 @@ wsi_metal_present_complete(void *present_info_ptr, uint64_t present_id)
+@@ -685,6 +786,54 @@ wsi_metal_present_complete(void *present_info_ptr, uint64_t present_id)
     wsi_metal_release_present_info(present_info);
  }
  
@@ -318,7 +336,7 @@ index b1e3f2e..2044aae 100644
  static VkResult
  wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
                                       uint32_t image_index,
-@@ -698,6 +843,42 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+@@ -698,6 +847,42 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
  
     struct wsi_metal_image *image = &chain->images[image_index];
  
@@ -361,7 +379,7 @@ index b1e3f2e..2044aae 100644
     if (present_id && wsi_chain->present_wait_enabled) {
        wsi_metal_retain_present_info(chain->present_info);
        wsi_metal_layer_add_presented_handler(
-@@ -845,6 +1026,19 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+@@ -845,6 +1030,19 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
     struct wsi_metal_swapchain *chain =
        (struct wsi_metal_swapchain *)wsi_chain;
  
@@ -381,7 +399,7 @@ index b1e3f2e..2044aae 100644
     for (uint32_t i = 0; i < chain->base.image_count; i++) {
        struct wsi_metal_image *image = &chain->images[i];
        if (image->drawable) {
-@@ -856,7 +1050,16 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+@@ -856,7 +1054,16 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
           wsi_metal_destroy_image(chain, image);
     }
  
@@ -399,7 +417,7 @@ index b1e3f2e..2044aae 100644
        wsi_destroy_metal_layer_blit_context(chain->blit_context);
  
     wsi_metal_release_present_info(chain->present_info);
-@@ -899,30 +1102,57 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+@@ -899,30 +1106,57 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
      * be blitting to the drawable, which means rendering, we can
      * set the framebuffer only usage.
      */
@@ -473,7 +491,7 @@ index b1e3f2e..2044aae 100644
     };
     struct wsi_base_image_params metal_params = {
        .image_type = WSI_IMAGE_TYPE_METAL,
-@@ -948,6 +1178,9 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+@@ -948,6 +1182,9 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
     chain->extent = pCreateInfo->imageExtent;
     chain->vk_format = pCreateInfo->imageFormat;
     chain->surface = metal_surface;
@@ -483,7 +501,7 @@ index b1e3f2e..2044aae 100644
     chain->current_image_index = 0;
     chain->opaque_composition = opaque_composition;
  
-@@ -957,25 +1190,64 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+@@ -957,25 +1194,64 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
        goto fail_present_info;
     }
  
@@ -552,7 +570,7 @@ index b1e3f2e..2044aae 100644
  
     *swapchain_out = &chain->base;
  
-@@ -991,6 +1263,8 @@ fail_present_info:
+@@ -991,6 +1267,8 @@ fail_present_info:
     wsi_swapchain_finish(&chain->base);
  
  fail_chain_alloc:
@@ -561,7 +579,7 @@ index b1e3f2e..2044aae 100644
     vk_free(pAllocator, chain);
  
     return result;
-@@ -1068,6 +1342,34 @@ wsi_CreateMetalSurfaceEXT(
+@@ -1068,6 +1346,34 @@ wsi_CreateMetalSurfaceEXT(
     return VK_SUCCESS;
  }
  

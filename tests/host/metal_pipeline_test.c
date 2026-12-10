@@ -5913,8 +5913,25 @@ static void test_phase2a_eds3_and_patch_cp_dynamic_state(void) {
     assert(p2a_poly_calls == 2 && p2a_last_poly == VK_POLYGON_MODE_LINE);
     assert(p2a_prov_calls == 2 && p2a_last_prov == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
     assert(p2a_cp_calls == 2 && p2a_last_cp == 4u);
-
     rn_vk_render_batch_abort(batch);
+
+    // Metal tessellation pipelines translated by rn-air2spirv compile with IA patch_control_points = 1
+    // and pass dyn_patch_control_points = 0 so Vulkan IA stays at 1 (matching vkCmdDraw(patchCount)).
+    p2a_cp_calls = 0; p2a_last_cp = 0;
+    rn_vk_render_desc rdesc1 = rdesc;
+    rdesc1.patch_control_points = 1;
+    rn_vk_render *rp1 = rn_vk_render_create(&svk, &rdesc1);
+    assert(rp1 && rp1->dynamicPatchControlPoints && rp1->patchControlPoints == 1u);
+    const rn_vk_draw draws1[2] = {
+        {.pipe = rp1, .vertex_count = 4, .instance_count = 1, .has_dyn_state = 1, .dyn_patch_control_points = 0},
+        {.pipe = rp1, .vertex_count = 4, .instance_count = 1, .has_dyn_state = 1, .dyn_patch_control_points = 0},
+    };
+    rn_vk_render_batch *batch1 = rn_vk_render_batch_begin(&svk);
+    assert(batch1 && rn_vk_render_pass_ex(batch1, &tg, 1, NULL, NULL, draws1, 2) == 0);
+    assert(p2a_cp_calls == 1 && p2a_last_cp == 1u);
+    rn_vk_render_batch_abort(batch1);
+    rn_vk_render_destroy(&svk, rp1);
+
     rn_vk_render_destroy(&svk, rp);
     pthread_mutex_destroy(&svk.slabLock);
     pthread_mutex_destroy(&svk.retireLock);

@@ -124,6 +124,25 @@ static uint64_t rn_wsi_query_refresh_period_ns(void)
     return (uint64_t)(1000000000.0 / hz);
 }
 
+static void rn_wsi_layer_set_edr(CALayer *layer, BOOL enable)
+{
+    if (!layer)
+        return;
+#if defined(__MAC_26_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_26_0
+    if (@available(macOS 26.0, *)) {
+        if ([layer respondsToSelector:@selector(setPreferredDynamicRange:)]) {
+            layer.preferredDynamicRange = enable ? CADynamicRangeHigh : CADynamicRangeStandard;
+        }
+    }
+#endif
+    if ([layer respondsToSelector:@selector(setWantsExtendedDynamicRangeContent:)]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        layer.wantsExtendedDynamicRangeContent = enable;
+#pragma clang diagnostic pop
+    }
+}
+
 static bool format_to_iosurface(uint32_t vk_format, uint32_t *out_4cc, uint32_t *out_bpp)
 {
     switch (vk_format) {
@@ -138,7 +157,6 @@ static bool format_to_iosurface(uint32_t vk_format, uint32_t *out_4cc, uint32_t 
         *out_bpp = 4u;
         return true;
     case RN_WSI_VK_FORMAT_A2R10G10B10_UNORM_PACK32:
-    case RN_WSI_VK_FORMAT_A2B10G10R10_UNORM_PACK32:
         *out_4cc = 'l10r';
         *out_bpp = 4u;
         return true;
@@ -467,9 +485,8 @@ uint32_t rn_wsi_metal_surface_get_formats(struct rn_wsi_metal_surface *surface,
         RN_WSI_VK_FORMAT_B8G8R8A8_SRGB,
         RN_WSI_VK_FORMAT_R8G8B8A8_UNORM,
         RN_WSI_VK_FORMAT_R8G8B8A8_SRGB,
-        RN_WSI_VK_FORMAT_A2B10G10R10_UNORM_PACK32,
-        RN_WSI_VK_FORMAT_R16G16B16A16_SFLOAT,
         RN_WSI_VK_FORMAT_A2R10G10B10_UNORM_PACK32,
+        RN_WSI_VK_FORMAT_R16G16B16A16_SFLOAT,
     };
     const uint32_t count = (uint32_t)(sizeof(kFormats) / sizeof(kFormats[0]));
     (void)surface;
@@ -606,15 +623,20 @@ int rn_wsi_metal_swapchain_create(struct rn_wsi_metal_surface *surface,
             sc->images[i].acquired = false;
         }
         pthread_mutex_lock(&surface->lock);
+        const BOOL edr_enable =
+            (wants_edr &&
+             (vk_format == RN_WSI_VK_FORMAT_R16G16B16A16_SFLOAT ||
+              vk_format == RN_WSI_VK_FORMAT_A2R10G10B10_UNORM_PACK32))
+                ? YES : NO;
         if (surface->metal_layer) {
             surface->metal_layer.displaySyncEnabled = (desc->present_mode == RN_WSI_PRESENT_MODE_FIFO);
-            surface->metal_layer.wantsExtendedDynamicRangeContent =
-                (wants_edr && vk_format == RN_WSI_VK_FORMAT_R16G16B16A16_SFLOAT) ? YES : NO;
+            surface->metal_layer.wantsExtendedDynamicRangeContent = edr_enable;
         }
         if (surface->present_layer) {
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
             surface->present_layer.opaque = desc->opaque ? YES : surface->root_layer.opaque;
+            rn_wsi_layer_set_edr(surface->present_layer, edr_enable);
             [CATransaction commit];
         }
         pthread_mutex_unlock(&surface->lock);
@@ -638,6 +660,7 @@ void rn_wsi_metal_swapchain_destroy(struct rn_wsi_metal_swapchain *swapchain)
                 [CATransaction begin];
                 [CATransaction setDisableActions:YES];
                 swapchain->surface->present_layer.contents = nil;
+                rn_wsi_layer_set_edr(swapchain->surface->present_layer, NO);
                 [CATransaction commit];
             }
         }
