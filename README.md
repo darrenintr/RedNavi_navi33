@@ -78,6 +78,27 @@ p50/p95 separately. It does not measure display presentation or game FPS.
 For Metal command submission and partial IOSurface updates, see the
 [checked A/B results and reproduction commands](docs/architecture/metal-performance.md).
 
+## Hardware video decode
+
+Every process that loads the Metal plug-in (WindowServer excepted) registers
+the VCN 4.0 decoders for H.264, HEVC, VP9 and AV1 with VideoToolbox itself,
+flagged as hardware and rated above the software decoders. A
+`VTDecompressionSession` created in that process then gets VCN from
+VideoToolbox's own decoder choice, whichever framework creates it
+(AVAssetReader decoding H.264 and HEVC was checked on the RX 7600). A client
+that turns hardware decoding off, or a stream VCN cannot decode (4:2:2, 4:4:4,
+H.264 High 10, sizes above the limits), gets the software decoder as before.
+Calls made directly by non-system binaries keep going through the GOT bridge
+in `rn_vt_bridge.m`. The choice happens in the client: `VTDecoderXPCService`
+builds the decoder its client picked, so a sandboxed client that cannot load
+the plug-in keeps the system decoder. Safari is one: its GPU process may not
+map `/Library/GPUBundles`, plays YouTube's VP9 with WebKit's own software
+decoder, and hands H.264 to the system's software decoder. Set
+`RN_VT_DECODER_REGISTER=0` in a process, or create
+`/Users/Shared/rednavi-vt-decoder-off` (unsandboxed processes only), to keep
+VideoToolbox's own choice. `make test-vt-decoder` compares the VCN decoder
+against the software decoder bit for bit on the card.
+
 ## Credits & Contributors
 - **Helemen7** — Project founder, kernel display architecture, Metal/RADV translation layer.
 - **Frame121** — Navi 33 (RX 7600) Linux IP-discovery capture, directory layout parsing, and test evidence.

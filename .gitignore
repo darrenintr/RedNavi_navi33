@@ -45,3 +45,6 @@ RedNavi/navi33_vcn_fw.h
 # Scratch output of image generation, not part of the driver.
 spiderman-poster/
 
+
+# weekend upstream test workspace (contains vendor firmware, never commit)
+weekend-test/

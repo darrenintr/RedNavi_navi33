@@ -648,6 +648,16 @@ BOOL rn_compute_usable(void) {
     return YES;
 }
 
+// Registers the VCN decoders with VideoToolbox in the calling process right away. A Metal client gets the same
+// registration on its own (asynchronously, see rn_vt_schedule_decoder_registration); this entry is for a host that
+// loads the driver itself and wants the decoders before its first session. Returns the RN_VDEC_MASK_* bits.
+__attribute__((visibility("default"))) uint32_t RedNaviVTRegisterDecoders(void) {
+    if (!rn_gate()) return 0;
+    const rn_vk_probe_info *probe = rn_vk_probe_shared();
+    if (!probe || !probe->video_codec_ops) return 0;
+    return rn_vt_register_decoders(probe->video_codec_ops, rn_vk_shared);
+}
+
 #pragma clang diagnostic ignored "-Wprotocol"
 #pragma clang diagnostic ignored "-Wincomplete-implementation"
 

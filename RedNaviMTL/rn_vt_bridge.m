@@ -25,11 +25,91 @@
 #include <os/lock.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <vulkan/vulkan.h>
 
 extern void rn_log(const char *fmt, ...);
+
+// -----------------------------------------------------------------------------
+// VideoToolbox decoder plug-in interface
+// -----------------------------------------------------------------------------
+// VideoToolbox exports the functions a decoder plug-in uses (CMDerivedObjectCreate, VTDecoderSession*) but ships no
+// header for them. These declarations follow the layout VideoToolbox reads on macOS x86_64: the class version is 32
+// bits and the class tables are packed to 4 bytes, so every function pointer after the version sits at offset 4 + 8n.
+// VideoToolbox calls finishDelayedFrames only from version 2 of the decoder class on (seen in
+// VTDecompressionSessionFinishDelayedFrames on macOS 26), and forwards a session property to copyProperty only when
+// copySupportedPropertyDictionary lists it.
+typedef struct OpaqueCMBaseObject *RNCMBaseObjectRef;
+typedef struct OpaqueCMBaseClass *RNCMBaseClassID;
+typedef struct OpaqueVTVideoDecoder *RNVTVideoDecoderRef;
+typedef struct OpaqueVTVideoDecoderSession *RNVTVideoDecoderSession;
+typedef struct OpaqueVTVideoDecoderFrame *RNVTVideoDecoderFrame;
+
+#pragma pack(push, 4)
+typedef struct {
+    uint32_t version;
+    size_t derivedStorageSize;
+    Boolean (*equal)(RNCMBaseObjectRef, RNCMBaseObjectRef);
+    OSStatus (*invalidate)(RNCMBaseObjectRef);
+    void (*finalize)(RNCMBaseObjectRef);
+    CFStringRef (*copyDebugDescription)(RNCMBaseObjectRef);
+    OSStatus (*copyProperty)(RNCMBaseObjectRef, CFStringRef, CFAllocatorRef, void *);
+    OSStatus (*setProperty)(RNCMBaseObjectRef, CFStringRef, CFTypeRef);
+    OSStatus (*notificationBarrier)(RNCMBaseObjectRef);
+    const void *protocolTable;
+} RNCMBaseClass;
+
+typedef struct {
+    uint32_t version;
+    OSStatus (*startSession)(RNVTVideoDecoderRef, RNVTVideoDecoderSession, CMVideoFormatDescriptionRef);
+    OSStatus (*decodeFrame)(RNVTVideoDecoderRef, RNVTVideoDecoderFrame, CMSampleBufferRef, VTDecodeFrameFlags,
+                            VTDecodeInfoFlags *);
+    OSStatus (*copySupportedPropertyDictionary)(RNVTVideoDecoderRef, CFDictionaryRef *);
+    OSStatus (*setProperties)(RNVTVideoDecoderRef, CFDictionaryRef);
+    OSStatus (*copySerializableProperties)(RNVTVideoDecoderRef, CFAllocatorRef, CFDictionaryRef *);
+    Boolean (*canAcceptFormatDescription)(RNVTVideoDecoderRef, CMFormatDescriptionRef);
+    OSStatus (*finishDelayedFrames)(RNVTVideoDecoderRef);
+    void *tileEntryPoints[3];
+} RNVTVideoDecoderClass;
+// A class table is defined behind 4 bytes of padding in an 8-byte aligned object, so that its function pointers
+// (at offsets 4 + 8n of the table) are 8-byte aligned and dyld can rebase them.
+typedef struct {
+    uint32_t pad;
+    RNCMBaseClass table;
+} RNCMBaseClassStorage;
+
+typedef struct {
+    uint32_t pad;
+    RNVTVideoDecoderClass table;
+} RNVTVideoDecoderClassStorage;
+#pragma pack(pop)
+
+_Static_assert(offsetof(RNCMBaseClass, derivedStorageSize) == 4 && offsetof(RNCMBaseClass, copyProperty) == 44,
+               "CMBaseClass layout of macOS x86_64");
+_Static_assert(offsetof(RNVTVideoDecoderClass, canAcceptFormatDescription) == 44 &&
+               offsetof(RNVTVideoDecoderClass, finishDelayedFrames) == 52,
+               "VTVideoDecoderClass layout of macOS x86_64");
+
+typedef struct {
+    const void *reserved;
+    const RNCMBaseClass *baseClass;
+} RNCMBaseVTable;
+
+typedef struct {
+    RNCMBaseVTable base;
+    const RNVTVideoDecoderClass *videoDecoderClass;
+} RNVTVideoDecoderVTable;
+
+extern RNCMBaseClassID VTVideoDecoderGetClassID(void);
+extern OSStatus CMDerivedObjectCreate(CFAllocatorRef, const RNCMBaseVTable *, RNCMBaseClassID, RNCMBaseObjectRef *);
+extern void *CMBaseObjectGetDerivedStorage(RNCMBaseObjectRef);
+extern OSStatus VTDecoderSessionEmitDecodedFrame(RNVTVideoDecoderSession, RNVTVideoDecoderFrame, OSStatus,
+                                                 VTDecodeInfoFlags, CVImageBufferRef);
+extern OSStatus VTDecoderSessionSetPixelBufferAttributes(RNVTVideoDecoderSession, CFDictionaryRef);
+extern CVPixelBufferPoolRef VTDecoderSessionGetPixelBufferPool(RNVTVideoDecoderSession);
+extern CFDictionaryRef VTDecoderSessionGetDestinationPixelBufferAttributes(RNVTVideoDecoderSession);
 
 // -----------------------------------------------------------------------------
 // Global bridge state & original VideoToolbox function pointers
@@ -123,6 +203,20 @@ static pfn_VTCopySupportedPropertyDictionaryForEncoder orig_VTCopySupportedPrope
 @implementation RNVTWeakBox
 @end
 
+// A sample the decoder has seen since the last sync sample. A flush resets the backend's references, and the
+// next non-sync sample can only be decoded after these have been decoded again.
+@interface RNVTRetainedSample : NSObject {
+@public
+    NSData  *data;
+    int64_t  pts;
+    int64_t  dts;
+    BOOL     sync;
+}
+@end
+
+@implementation RNVTRetainedSample
+@end
+
 @interface RedNaviVTSession : NSObject {
 @public
     rn_vk_video_session_t *_vkSession;
@@ -148,6 +242,16 @@ static pfn_VTCopySupportedPropertyDictionaryForEncoder orig_VTCopySupportedPrope
     atomic_uint            _xferQueued;
     NSMutableArray        *_pendingOutputs;
     atomic_int             _invalidated;
+    atomic_int             _undelivered;       // frames handed to the backend whose output has not been emitted yet
+    void                  *_vtDecoderSession;   // the VTVideoDecoderSession of an instance VideoToolbox created, NULL for a hooked session
+    uint32_t               _vtPoolW;
+    uint32_t               _vtPoolH;
+    uint32_t               _vtPoolBitDepth;
+    BOOL                   _vtPoolUnusable;
+    NSMutableArray<RNVTRetainedSample *> *_sinceSync;
+    size_t                 _sinceSyncBytes;
+    BOOL                   _sinceSyncLost;      // more than the limit: a reset backend waits for the next sync sample
+    BOOL                   _needsReplay;        // a flush reset the backend; _sinceSync goes in again before a non-sync sample
 }
 @end
 
@@ -196,7 +300,50 @@ static RedNaviVTSession *rn_vt_lookup_session(CFTypeRef ref) {
     return found;
 }
 
+static OSType rn_vt_pixel_format(uint32_t depth, BOOL full);
+
+static NSDictionary *rn_vt_output_attributes(uint32_t w, uint32_t h, uint32_t bd, BOOL fullRange) {
+    return @{
+        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(rn_vt_pixel_format(bd > 8 ? 10u : 8u, fullRange)),
+        (__bridge NSString *)kCVPixelBufferWidthKey: @(w),
+        (__bridge NSString *)kCVPixelBufferHeightKey: @(h),
+        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+        (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
+        (__bridge NSString *)kCVPixelBufferExtendedPixelsBottomKey: @(rn_cv_video_padding_rows(w, bd)),
+    };
+}
+
 @implementation RedNaviVTSession
+
+// An instance that VideoToolbox created takes its buffers from the pool of its decoder session, as the system
+// decoders do, so that VideoToolbox (and the client of VTDecoderXPCService) tracks the buffers it hands on. The
+// session joins these attributes with the client's; a buffer that does not keep the planes the transfer writes
+// sends the session back to its own pool.
+- (CVPixelBufferRef)acquireSessionPixelBufferWidth:(uint32_t)w height:(uint32_t)h bitDepth:(uint32_t)bd {
+    if (_vtPoolUnusable) return NULL;
+    if (_vtPoolW != w || _vtPoolH != h || _vtPoolBitDepth != bd) {
+        if (VTDecoderSessionSetPixelBufferAttributes((RNVTVideoDecoderSession)_vtDecoderSession,
+                (__bridge CFDictionaryRef)rn_vt_output_attributes(w, h, bd, _fullRange)) != noErr) {
+            _vtPoolUnusable = YES;
+            return NULL;
+        }
+        _vtPoolW = w;
+        _vtPoolH = h;
+        _vtPoolBitDepth = bd;
+    }
+    CVPixelBufferPoolRef pool = VTDecoderSessionGetPixelBufferPool((RNVTVideoDecoderSession)_vtDecoderSession);
+    CVPixelBufferRef pb = NULL;
+    if (!pool || CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb) != kCVReturnSuccess || !pb)
+        return NULL;
+    if (CVPixelBufferGetPixelFormatType(pb) != rn_vt_pixel_format(bd > 8 ? 10u : 8u, _fullRange) ||
+        CVPixelBufferGetWidth(pb) != w || CVPixelBufferGetHeight(pb) != h || !CVPixelBufferGetIOSurface(pb)) {
+        CVPixelBufferRelease(pb);
+        _vtPoolUnusable = YES;
+        rn_log("rn_vt_bridge: decoder session pool does not give %ux%u %u-bit IOSurface buffers, using own pool", w, h, bd);
+        return NULL;
+    }
+    return pb;
+}
 
 - (void)destroyPool {
     if (_pbPool) {
@@ -209,24 +356,14 @@ static RedNaviVTSession *rn_vt_lookup_session(CFTypeRef ref) {
 }
 
 - (CVPixelBufferRef)acquirePixelBufferWidth:(uint32_t)w height:(uint32_t)h bitDepth:(uint32_t)bd {
+    if (_vtDecoderSession) {
+        CVPixelBufferRef pb = [self acquireSessionPixelBufferWidth:w height:h bitDepth:bd];
+        if (pb) return pb;
+    }
     if (!_pbPool || _poolW != w || _poolH != h || _poolBitDepth != bd) {
         [self destroyPool];
-        OSType fmt;
-        if (bd > 8) {
-            fmt = _fullRange ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
-                             : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
-        } else {
-            fmt = _fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-                             : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-        }
-        NSDictionary *pbAttrs = @{
-            (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(fmt),
-            (__bridge NSString *)kCVPixelBufferWidthKey: @(w),
-            (__bridge NSString *)kCVPixelBufferHeightKey: @(h),
-            (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
-            (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
-            (__bridge NSString *)kCVPixelBufferExtendedPixelsBottomKey: @(rn_cv_video_padding_rows(w, bd)),
-        };
+        const OSType fmt = rn_vt_pixel_format(bd > 8 ? 10u : 8u, _fullRange);
+        NSDictionary *pbAttrs = rn_vt_output_attributes(w, h, bd, _fullRange);
         // Hold enough buffers for B-frame reordering, browser video compositor queues,
         // and WindowServer CoreAnimation presentation so IOSurfaces recycle smoothly
         // without reallocating and busting host-import mappings.
@@ -347,12 +484,20 @@ static void rn_vt_attach_colors(CVPixelBufferRef pb, NSDictionary *colors) {
     }
 }
 
+static void rn_vt_meta_emitted(rn_vt_frame_meta_t *meta) {
+    if (meta->emitted) return;
+    meta->emitted = YES;
+    if (meta->session) atomic_fetch_sub_explicit(&meta->session->_undelivered, 1, memory_order_acq_rel);
+}
+
 static void rn_vt_meta_release(void *frame_opaque) {
     rn_vt_frame_meta_t *meta = (rn_vt_frame_meta_t *)frame_opaque;
     if (!meta || atomic_fetch_sub(&meta->refs, 1) != 1) return;
     RedNaviVTSession *s = meta->session;
-    if (!meta->emitted && s && !atomic_load(&s->_invalidated)) {
-        rn_vt_deliver(s, meta, noErr, meta->baseInfoFlags | kVTDecodeInfo_FrameDropped, NULL);
+    if (!meta->emitted) {
+        if (s && !atomic_load(&s->_invalidated))
+            rn_vt_deliver(s, meta, noErr, meta->baseInfoFlags | kVTDecodeInfo_FrameDropped, NULL);
+        rn_vt_meta_emitted(meta);
     }
     if (meta->outputHandler) {
         _Block_release(meta->outputHandler);
@@ -369,7 +514,7 @@ static int rn_vt_emit_picture(void *user_ctx, void *frame_opaque, rn_vk_video_pi
     RedNaviVTSession *s = meta->session;
     if (!s || meta->emitted || atomic_load(&s->_invalidated)) return 0;
 
-    meta->emitted = YES;
+    rn_vt_meta_emitted(meta);
     if (meta->doNotDisplay) {
         rn_vt_deliver(s, meta, noErr, meta->baseInfoFlags | kVTDecodeInfo_FrameDropped, NULL);
         return 0;
@@ -874,44 +1019,21 @@ static Boolean hook_VTIsHardwareDecodeSupported(CMVideoCodecType codecType) {
     return orig_VTIsHardwareDecodeSupported ? orig_VTIsHardwareDecodeSupported(codecType) : false;
 }
 
-static OSStatus hook_VTDecompressionSessionCreate(
-    CFAllocatorRef allocator,
-    CMVideoFormatDescriptionRef videoFormatDescription,
-    CFDictionaryRef videoDecoderSpecification,
-    CFDictionaryRef destinationImageBufferAttributes,
-    const VTDecompressionOutputCallbackRecord *outputCallback,
-    VTDecompressionSessionRef *decompressionSessionOut) {
+// A hardware VCN session for the format, or nil when VCN cannot decode it and a software decoder has to.
+// anyDestination: the decoder session of VideoToolbox converts its decoder's output to what the client asked
+// for, so an instance VideoToolbox created does not have to match the destination attributes itself.
+static RedNaviVTSession *rn_vt_session_new(CMVideoFormatDescriptionRef videoFormatDescription,
+                                           CFDictionaryRef destinationImageBufferAttributes,
+                                           BOOL anyDestination) {
     rn_vk_video_codec_t rnCodec;
-    if (!atomic_load(&g_vt_bridge_on) || !videoFormatDescription || !decompressionSessionOut) {
-        return orig_VTDecompressionSessionCreate
-             ? orig_VTDecompressionSessionCreate(allocator, videoFormatDescription, videoDecoderSpecification,
-                                                 destinationImageBufferAttributes, outputCallback,
-                                                 decompressionSessionOut)
-             : kVTCouldNotFindVideoDecoderErr;
-    }
-
-    if (videoDecoderSpecification) {
-        CFTypeRef enHw = CFDictionaryGetValue(videoDecoderSpecification,
-                                              kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder);
-        if (enHw && CFGetTypeID(enHw) == CFBooleanGetTypeID() && !CFBooleanGetValue((CFBooleanRef)enHw)) {
-            return orig_VTDecompressionSessionCreate(allocator, videoFormatDescription, videoDecoderSpecification,
-                                                     destinationImageBufferAttributes, outputCallback,
-                                                     decompressionSessionOut);
-        }
-    }
-
     CMVideoCodecType codecType = CMFormatDescriptionGetMediaSubType(videoFormatDescription);
     if (!rn_vt_map_codec(codecType, &rnCodec) || !(rn_vt_current_codec_mask() & (1u << rnCodec))) {
-        return orig_VTDecompressionSessionCreate(allocator, videoFormatDescription, videoDecoderSpecification,
-                                                 destinationImageBufferAttributes, outputCallback,
-                                                 decompressionSessionOut);
+        return nil;
     }
 
     rn_vk_video_ctx_t *vctx = rn_vt_ensure_ctx();
     if (!vctx || !(g_vt_caps.codecs_mask & (1u << rnCodec))) {
-        return orig_VTDecompressionSessionCreate(allocator, videoFormatDescription, videoDecoderSpecification,
-                                                 destinationImageBufferAttributes, outputCallback,
-                                                 decompressionSessionOut);
+        return nil;
     }
 
     uint32_t bitDepth = 8u;
@@ -920,9 +1042,7 @@ static OSStatus hook_VTDecompressionSessionCreate(
     if (dims.width <= 0 || dims.height <= 0 ||
         (uint32_t)dims.width > g_vt_caps.max_width[rnCodec] ||
         (uint32_t)dims.height > g_vt_caps.max_height[rnCodec]) {
-        return orig_VTDecompressionSessionCreate(allocator, videoFormatDescription, videoDecoderSpecification,
-                                                 destinationImageBufferAttributes, outputCallback,
-                                                 decompressionSessionOut);
+        return nil;
     }
 
     NSData *extradata = rn_vt_extract_extradata(videoFormatDescription, codecType);
@@ -977,14 +1097,15 @@ static OSStatus hook_VTDecompressionSessionCreate(
     BOOL outFullRange = fullRange;
     BOOL supportsDepth = bitDepth == 8 ? g_vt_caps.nv12_supported[rnCodec] :
                          bitDepth == 10 && g_vt_caps.p010_supported[rnCodec];
-    if (!chroma420 || !supportsDepth ||
-        !rn_vt_select_decode_pixel_format(destinationImageBufferAttributes, bitDepth, fullRange,
-                                          &pixelFormat, &outFullRange)) {
-        return orig_VTDecompressionSessionCreate(allocator, videoFormatDescription, videoDecoderSpecification,
-                                                 destinationImageBufferAttributes, outputCallback,
-                                                 decompressionSessionOut);
+    if (!chroma420 || !supportsDepth) return nil;
+    if (rn_vt_select_decode_pixel_format(destinationImageBufferAttributes, bitDepth, fullRange,
+                                         &pixelFormat, &outFullRange)) {
+        fullRange = outFullRange;
+    } else if (anyDestination) {
+        pixelFormat = rn_vt_pixel_format(bitDepth, fullRange);
+    } else {
+        return nil;
     }
-    fullRange = outFullRange;
 
     rn_vk_video_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -1006,9 +1127,7 @@ static OSStatus hook_VTDecompressionSessionCreate(
     if (rc != 0 || !vkSess) {
         rn_log("rn_vt_bridge: session create failed (%d) for 0x%08x %dx%d, falling back",
                rc, (unsigned)codecType, dims.width, dims.height);
-        return orig_VTDecompressionSessionCreate(allocator, videoFormatDescription, videoDecoderSpecification,
-                                                 destinationImageBufferAttributes, outputCallback,
-                                                 decompressionSessionOut);
+        return nil;
     }
 
     RedNaviVTSession *s = [[RedNaviVTSession alloc] init];
@@ -1024,11 +1143,6 @@ static OSStatus hook_VTDecompressionSessionCreate(
     s->_realTime = YES;
     s->_colorAttachments = colors;
     s->_pixelFormat = pixelFormat;
-    if (outputCallback) {
-        s->_cbRecord = *outputCallback;
-    } else {
-        memset(&s->_cbRecord, 0, sizeof(s->_cbRecord));
-    }
     dispatch_queue_attr_t qattr = dispatch_queue_attr_make_with_qos_class(
         DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
     s->_decodeQueue = dispatch_queue_create("org.rednavi.vt.decode", qattr);
@@ -1041,20 +1155,107 @@ static OSStatus hook_VTDecompressionSessionCreate(
     s->_xferInFlight = dispatch_semaphore_create(2);
     atomic_init(&s->_xferQueued, 0);
     atomic_init(&s->_invalidated, 0);
-
-    rn_vt_register_session(s);
-    *decompressionSessionOut = (__bridge_retained VTDecompressionSessionRef)s;
+    atomic_init(&s->_undelivered, 0);
+    s->_sinceSync = [NSMutableArray array];
     rn_log("rn_vt_bridge: created hardware VCN session %p codec=0x%08x %dx%d %u-bit",
            s, (unsigned)codecType, dims.width, dims.height, bitDepth);
+    return s;
+}
+
+static OSStatus hook_VTDecompressionSessionCreate(
+    CFAllocatorRef allocator,
+    CMVideoFormatDescriptionRef videoFormatDescription,
+    CFDictionaryRef videoDecoderSpecification,
+    CFDictionaryRef destinationImageBufferAttributes,
+    const VTDecompressionOutputCallbackRecord *outputCallback,
+    VTDecompressionSessionRef *decompressionSessionOut) {
+    if (!atomic_load(&g_vt_bridge_on) || !videoFormatDescription || !decompressionSessionOut) {
+        return orig_VTDecompressionSessionCreate
+             ? orig_VTDecompressionSessionCreate(allocator, videoFormatDescription, videoDecoderSpecification,
+                                                 destinationImageBufferAttributes, outputCallback,
+                                                 decompressionSessionOut)
+             : kVTCouldNotFindVideoDecoderErr;
+    }
+
+    if (videoDecoderSpecification) {
+        CFTypeRef enHw = CFDictionaryGetValue(videoDecoderSpecification,
+                                              kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder);
+        if (enHw && CFGetTypeID(enHw) == CFBooleanGetTypeID() && !CFBooleanGetValue((CFBooleanRef)enHw)) {
+            return orig_VTDecompressionSessionCreate(allocator, videoFormatDescription, videoDecoderSpecification,
+                                                     destinationImageBufferAttributes, outputCallback,
+                                                     decompressionSessionOut);
+        }
+    }
+
+    RedNaviVTSession *s = rn_vt_session_new(videoFormatDescription, destinationImageBufferAttributes, NO);
+    if (!s) {
+        return orig_VTDecompressionSessionCreate(allocator, videoFormatDescription, videoDecoderSpecification,
+                                                 destinationImageBufferAttributes, outputCallback,
+                                                 decompressionSessionOut);
+    }
+    if (outputCallback) {
+        s->_cbRecord = *outputCallback;
+    } else {
+        memset(&s->_cbRecord, 0, sizeof(s->_cbRecord));
+    }
+    rn_vt_register_session(s);
+    *decompressionSessionOut = (__bridge_retained VTDecompressionSessionRef)s;
     return noErr;
 }
 
+// The samples since the last sync sample are kept so that a flush does not cost the references of the frames
+// still to come: VideoToolbox finishes the delayed frames of a decoder in every WaitForAsynchronousFrames, and the
+// backend can only give those out by draining and resetting. Beyond the limits the decoder waits for the next
+// sync sample instead.
+#define RN_VT_RETAIN_MAX_SAMPLES 1200u
+#define RN_VT_RETAIN_MAX_BYTES ((size_t)128 << 20)
+
+// Runs on the session's serial decode queue.
+static void rn_vt_retain_sample(RedNaviVTSession *s, const void *data, size_t len, BOOL sync, int64_t pts, int64_t dts) {
+    if (sync) {
+        [s->_sinceSync removeAllObjects];
+        s->_sinceSyncBytes = 0;
+        s->_sinceSyncLost = NO;
+    }
+    if (s->_sinceSyncLost) return;
+    if (s->_sinceSync.count >= RN_VT_RETAIN_MAX_SAMPLES || s->_sinceSyncBytes + len > RN_VT_RETAIN_MAX_BYTES) {
+        [s->_sinceSync removeAllObjects];
+        s->_sinceSyncBytes = 0;
+        s->_sinceSyncLost = YES;
+        return;
+    }
+    RNVTRetainedSample *r = [[RNVTRetainedSample alloc] init];
+    r->data = [NSData dataWithBytes:data length:len];
+    r->pts = pts;
+    r->dts = dts;
+    r->sync = sync;
+    [s->_sinceSync addObject:r];
+    s->_sinceSyncBytes += len;
+}
+
+// Runs on the session's serial decode queue before a sample is decoded. Only a non-sync sample after a flush needs
+// the references back; a sync sample (a seek, the re-enqueue of a browser) starts over without the replay. The
+// replayed pictures carry no frame of the client and are not transferred.
+static void rn_vt_replay_if_needed(RedNaviVTSession *s, BOOL sync) {
+    if (!s->_needsReplay) return;
+    s->_needsReplay = NO;
+    if (sync || s->_sinceSyncLost) return;
+    for (RNVTRetainedSample *r in s->_sinceSync) {
+        rn_vk_video_decode_submit_timed(s->_vkSession, (const uint8_t *)r->data.bytes, r->data.length, r->sync,
+                                        r->pts, r->dts, NULL, NULL, NULL, NULL);
+    }
+}
+
+// outQueued: set when the frame was handed to the decoder, which then emits it exactly once (decoded, dropped or
+// with an error). A decoder instance of VideoToolbox must not also return an error for such a frame.
 static OSStatus rn_vt_decode_common(RedNaviVTSession *s,
                                     CMSampleBufferRef sampleBuffer,
                                     VTDecodeFrameFlags decodeFlags,
                                     void *sourceFrameRefCon,
                                     VTDecodeInfoFlags *infoFlagsOut,
-                                    VTDecompressionOutputHandler outputHandler) {
+                                    VTDecompressionOutputHandler outputHandler,
+                                    BOOL *outQueued) {
+    if (outQueued) *outQueued = NO;
     if (!s || !sampleBuffer) return paramErr;
     if (atomic_load(&s->_invalidated) || !s->_vkSession) return kVTInvalidSessionErr;
 
@@ -1093,6 +1294,8 @@ static OSStatus rn_vt_decode_common(RedNaviVTSession *s,
     meta->doNotDisplay = doNotOutput;
     meta->emitted = NO;
     meta->outputHandler = outputHandler ? _Block_copy((__bridge const void *)outputHandler) : NULL;
+    atomic_fetch_add_explicit(&s->_undelivered, 1, memory_order_acq_rel);
+    if (outQueued) *outQueued = YES;
 
     __block OSStatus status = noErr;
     void (^work)(void) = ^{
@@ -1112,6 +1315,8 @@ static OSStatus rn_vt_decode_common(RedNaviVTSession *s,
         }
         s->_pendingOutputs = [NSMutableArray array];
         if (data) {
+            rn_vt_replay_if_needed(s, isSync);
+            rn_vt_retain_sample(s, data, totalLen, isSync, ptsUs, dtsUs);
             atomic_fetch_add(&meta->refs, 1);
             int rc = rn_vk_video_decode_submit_timed(s->_vkSession, (const uint8_t *)data, totalLen,
                                                      isSync, ptsUs, dtsUs, meta, rn_vt_meta_release,
@@ -1119,7 +1324,7 @@ static OSStatus rn_vt_decode_common(RedNaviVTSession *s,
             if (rc < 0) status = kVTVideoDecoderBadDataErr;
         } else status = kVTVideoDecoderBadDataErr;
         if (status && !meta->emitted) {
-            meta->emitted = YES;
+            rn_vt_meta_emitted(meta);
             rn_vt_deliver(s, meta, status, meta->baseInfoFlags, NULL);
         }
         rn_vt_meta_release(meta);
@@ -1155,7 +1360,7 @@ static OSStatus hook_VTDecompressionSessionDecodeFrame(
     VTDecodeInfoFlags *infoFlagsOut) {
     RedNaviVTSession *s = rn_vt_lookup_session(session);
     if (s) {
-        return rn_vt_decode_common(s, sampleBuffer, decodeFlags, sourceFrameRefCon, infoFlagsOut, nil);
+        return rn_vt_decode_common(s, sampleBuffer, decodeFlags, sourceFrameRefCon, infoFlagsOut, nil, NULL);
     }
     return orig_VTDecompressionSessionDecodeFrame
          ? orig_VTDecompressionSessionDecodeFrame(session, sampleBuffer, decodeFlags,
@@ -1171,7 +1376,7 @@ static OSStatus hook_VTDecompressionSessionDecodeFrameWithOutputHandler(
     VTDecompressionOutputHandler outputHandler) {
     RedNaviVTSession *s = rn_vt_lookup_session(session);
     if (s) {
-        return rn_vt_decode_common(s, sampleBuffer, decodeFlags, NULL, infoFlagsOut, outputHandler);
+        return rn_vt_decode_common(s, sampleBuffer, decodeFlags, NULL, infoFlagsOut, outputHandler, NULL);
     }
     return orig_VTDecompressionSessionDecodeFrameWithOutputHandler
          ? orig_VTDecompressionSessionDecodeFrameWithOutputHandler(session, sampleBuffer, decodeFlags,
@@ -1179,37 +1384,41 @@ static OSStatus hook_VTDecompressionSessionDecodeFrameWithOutputHandler(
          : kVTInvalidSessionErr;
 }
 
-static void hook_VTDecompressionSessionInvalidate(VTDecompressionSessionRef session) {
-    RedNaviVTSession *s = rn_vt_lookup_session(session);
-    if (s) {
-        if (atomic_exchange(&s->_invalidated, 1) == 0 && s->_decodeQueue) {
-            if (dispatch_get_specific(&g_xfer_queue_key) == (__bridge void *)s) {
-                // Invoked from inside an async output callback on _xferQueue: defer
-                // session destruction onto _decodeQueue after all in-flight transfers finish.
-                dispatch_group_notify(s->_xferGroup, s->_decodeQueue, ^{
-                    if (s->_xferGroup) dispatch_group_wait(s->_xferGroup, DISPATCH_TIME_FOREVER);
-                    if (s->_vkSession) {
-                        rn_vk_video_session_destroy(s->_vkSession);
-                        s->_vkSession = NULL;
-                    }
-                });
-            } else if (dispatch_get_specific(&g_decode_queue_key) == (__bridge void *)s) {
+static void rn_vt_session_invalidate(RedNaviVTSession *s) {
+    if (atomic_exchange(&s->_invalidated, 1) == 0 && s->_decodeQueue) {
+        if (dispatch_get_specific(&g_xfer_queue_key) == (__bridge void *)s) {
+            // Invoked from inside an async output callback on _xferQueue: defer
+            // session destruction onto _decodeQueue after all in-flight transfers finish.
+            dispatch_group_notify(s->_xferGroup, s->_decodeQueue, ^{
                 if (s->_xferGroup) dispatch_group_wait(s->_xferGroup, DISPATCH_TIME_FOREVER);
                 if (s->_vkSession) {
                     rn_vk_video_session_destroy(s->_vkSession);
                     s->_vkSession = NULL;
                 }
-            } else {
-                dispatch_sync(s->_decodeQueue, ^{});
-                if (s->_xferGroup) dispatch_group_wait(s->_xferGroup, DISPATCH_TIME_FOREVER);
-                dispatch_sync(s->_decodeQueue, ^{
-                    if (s->_vkSession) {
-                        rn_vk_video_session_destroy(s->_vkSession);
-                        s->_vkSession = NULL;
-                    }
-                });
+            });
+        } else if (dispatch_get_specific(&g_decode_queue_key) == (__bridge void *)s) {
+            if (s->_xferGroup) dispatch_group_wait(s->_xferGroup, DISPATCH_TIME_FOREVER);
+            if (s->_vkSession) {
+                rn_vk_video_session_destroy(s->_vkSession);
+                s->_vkSession = NULL;
             }
+        } else {
+            dispatch_sync(s->_decodeQueue, ^{});
+            if (s->_xferGroup) dispatch_group_wait(s->_xferGroup, DISPATCH_TIME_FOREVER);
+            dispatch_sync(s->_decodeQueue, ^{
+                if (s->_vkSession) {
+                    rn_vk_video_session_destroy(s->_vkSession);
+                    s->_vkSession = NULL;
+                }
+            });
         }
+    }
+}
+
+static void hook_VTDecompressionSessionInvalidate(VTDecompressionSessionRef session) {
+    RedNaviVTSession *s = rn_vt_lookup_session(session);
+    if (s) {
+        rn_vt_session_invalidate(s);
         return;
     }
     if (orig_VTDecompressionSessionInvalidate) orig_VTDecompressionSessionInvalidate(session);
@@ -1230,27 +1439,36 @@ static OSStatus hook_VTDecompressionSessionWaitForAsynchronousFrames(VTDecompres
          : kVTInvalidSessionErr;
 }
 
+static OSStatus rn_vt_session_finish_delayed(RedNaviVTSession *s) {
+    if (atomic_load(&s->_invalidated) || !s->_vkSession) return kVTInvalidSessionErr;
+    if (dispatch_get_specific(&g_xfer_queue_key) == (__bridge void *)s) return noErr;
+    __block OSStatus status = kVTInvalidSessionErr;
+    void (^flushWork)(void) = ^{
+        if (!atomic_load(&s->_invalidated) && s->_vkSession) {
+            // Nothing held back (a stream without reordering): nothing to drain, and the references stay.
+            if (atomic_load_explicit(&s->_undelivered, memory_order_acquire) == 0) {
+                status = noErr;
+                return;
+            }
+            s->_pendingOutputs = [NSMutableArray array];
+            status = rn_vk_video_decode_flush(s->_vkSession, NULL, NULL) < 0 ? kVTVideoDecoderBadDataErr : noErr;
+            // The drain resets the backend's references; the next non-sync sample brings them back.
+            s->_needsReplay = YES;
+            rn_vt_finish_outputs(s);
+        }
+    };
+    if (s->_decodeQueue && dispatch_get_specific(&g_decode_queue_key) != (__bridge void *)s) {
+        dispatch_sync(s->_decodeQueue, flushWork);
+    } else {
+        flushWork();
+    }
+    if (s->_xferGroup) dispatch_group_wait(s->_xferGroup, DISPATCH_TIME_FOREVER);
+    return status;
+}
+
 static OSStatus hook_VTDecompressionSessionFinishDelayedFrames(VTDecompressionSessionRef session) {
     RedNaviVTSession *s = rn_vt_lookup_session(session);
-    if (s) {
-        if (atomic_load(&s->_invalidated) || !s->_vkSession) return kVTInvalidSessionErr;
-        if (dispatch_get_specific(&g_xfer_queue_key) == (__bridge void *)s) return noErr;
-        __block OSStatus status = kVTInvalidSessionErr;
-        void (^flushWork)(void) = ^{
-            if (!atomic_load(&s->_invalidated) && s->_vkSession) {
-                s->_pendingOutputs = [NSMutableArray array];
-                status = rn_vk_video_decode_flush(s->_vkSession, NULL, NULL) < 0 ? kVTVideoDecoderBadDataErr : noErr;
-                rn_vt_finish_outputs(s);
-            }
-        };
-        if (s->_decodeQueue && dispatch_get_specific(&g_decode_queue_key) != (__bridge void *)s) {
-            dispatch_sync(s->_decodeQueue, flushWork);
-        } else {
-            flushWork();
-        }
-        if (s->_xferGroup) dispatch_group_wait(s->_xferGroup, DISPATCH_TIME_FOREVER);
-        return status;
-    }
+    if (s) return rn_vt_session_finish_delayed(s);
     return orig_VTDecompressionSessionFinishDelayedFrames
          ? orig_VTDecompressionSessionFinishDelayedFrames(session)
          : kVTInvalidSessionErr;
@@ -1267,6 +1485,255 @@ static Boolean hook_VTDecompressionSessionCanAcceptFormatDescription(
     return orig_VTDecompressionSessionCanAcceptFormatDescription
          ? orig_VTDecompressionSessionCanAcceptFormatDescription(session, newFormatDesc)
          : false;
+}
+
+// -----------------------------------------------------------------------------
+// VCN decoder registered with VideoToolbox
+// -----------------------------------------------------------------------------
+// The GOT rebinding above reaches only the calls that non-system images make. AVFoundation (AVPlayer, AVAssetReader,
+// AVSampleBufferDisplayLayer) calls VideoToolbox from system frameworks, so its decoding never meets the hooks. A
+// decoder registered with VideoToolbox takes part in VideoToolbox's own choice instead: flagged as hardware and rated
+// above the software decoders (AppleH264SW rates 200), it is what a session created in this process gets, and a
+// client that turns hardware decoding off still gets the software one. When an instance cannot start (a profile VCN
+// lacks, a size above its limits, no device), VideoToolbox drops it and uses the next decoder.
+// The choice is made in the client process: VTDecoderXPCService builds the decoder its client picked, so a client
+// that cannot load this driver (the GPU process of Safari) keeps the system decoder even though the service
+// registers these too.
+#define RN_VT_DECODER_RATING 500
+
+typedef struct {
+    CFTypeRef session;          // RedNaviVTSession, retained from startSession until finalize
+} rn_vt_decoder_storage;
+
+static RedNaviVTSession *rn_vt_decoder_session(RNVTVideoDecoderRef decoder) {
+    rn_vt_decoder_storage *st = (rn_vt_decoder_storage *)CMBaseObjectGetDerivedStorage((RNCMBaseObjectRef)decoder);
+    return st && st->session ? (__bridge RedNaviVTSession *)st->session : nil;
+}
+
+static void rn_vt_decoder_output(void *decoderSession, void *frame, OSStatus status, VTDecodeInfoFlags infoFlags,
+                                 CVImageBufferRef imageBuffer, CMTime pts, CMTime duration) {
+    (void)pts;
+    (void)duration;
+    VTDecoderSessionEmitDecodedFrame((RNVTVideoDecoderSession)decoderSession, (RNVTVideoDecoderFrame)frame, status,
+                                     infoFlags & (kVTDecodeInfo_FrameDropped | kVTDecodeInfo_ImageBufferModifiable),
+                                     imageBuffer);
+}
+
+static OSStatus rn_vt_decoder_invalidate(RNCMBaseObjectRef object) {
+    RedNaviVTSession *s = rn_vt_decoder_session((RNVTVideoDecoderRef)object);
+    if (s) rn_vt_session_invalidate(s);
+    return noErr;
+}
+
+static void rn_vt_decoder_finalize(RNCMBaseObjectRef object) {
+    rn_vt_decoder_storage *st = (rn_vt_decoder_storage *)CMBaseObjectGetDerivedStorage(object);
+    if (!st || !st->session) return;
+    rn_vt_session_invalidate((__bridge RedNaviVTSession *)st->session);
+    CFRelease(st->session);
+    st->session = NULL;
+}
+
+static CFStringRef rn_vt_decoder_copy_debug_description(RNCMBaseObjectRef object) {
+    return CFStringCreateWithFormat(kCFAllocatorDefault, NULL, CFSTR("<RedNavi VCN 4.0 decoder %p>"), object);
+}
+
+static OSStatus rn_vt_decoder_copy_property(RNCMBaseObjectRef object, CFStringRef key, CFAllocatorRef allocator,
+                                            void *valueOut) {
+    (void)allocator;
+    if (!key || !valueOut) return paramErr;
+    if (CFEqual(key, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder)) {
+        *(CFTypeRef *)valueOut = CFRetain(kCFBooleanTrue);
+        return noErr;
+    }
+    RedNaviVTSession *s = rn_vt_decoder_session((RNVTVideoDecoderRef)object);
+    if (s && CFEqual(key, kVTDecompressionPropertyKey_RealTime)) {
+        *(CFTypeRef *)valueOut = CFRetain(s->_realTime ? kCFBooleanTrue : kCFBooleanFalse);
+        return noErr;
+    }
+    return kVTPropertyNotSupportedErr;
+}
+
+static OSStatus rn_vt_decoder_set_property(RNCMBaseObjectRef object, CFStringRef key, CFTypeRef value) {
+    if (!key) return paramErr;
+    RedNaviVTSession *s = rn_vt_decoder_session((RNVTVideoDecoderRef)object);
+    if (CFEqual(key, kVTDecompressionPropertyKey_RealTime)) {
+        if (s && value && CFGetTypeID(value) == CFBooleanGetTypeID()) s->_realTime = CFBooleanGetValue((CFBooleanRef)value);
+        return noErr;
+    }
+    return kVTPropertyNotSupportedErr;
+}
+
+static OSStatus rn_vt_decoder_copy_supported_properties(RNVTVideoDecoderRef decoder, CFDictionaryRef *dictionaryOut) {
+    (void)decoder;
+    if (!dictionaryOut) return paramErr;
+    NSDictionary *readOnly = @{
+        (__bridge NSString *)kVTPropertyTypeKey: (__bridge NSString *)kVTPropertyType_Boolean,
+        (__bridge NSString *)kVTPropertyReadWriteStatusKey: (__bridge NSString *)kVTPropertyReadWriteStatus_ReadOnly,
+        (__bridge NSString *)kVTPropertyShouldBeSerializedKey: @NO,
+    };
+    NSDictionary *readWrite = @{
+        (__bridge NSString *)kVTPropertyTypeKey: (__bridge NSString *)kVTPropertyType_Boolean,
+        (__bridge NSString *)kVTPropertyReadWriteStatusKey: (__bridge NSString *)kVTPropertyReadWriteStatus_ReadWrite,
+        (__bridge NSString *)kVTPropertyShouldBeSerializedKey: @NO,
+    };
+    *dictionaryOut = (__bridge_retained CFDictionaryRef)@{
+        (__bridge NSString *)kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder: readOnly,
+        (__bridge NSString *)kVTDecompressionPropertyKey_RealTime: readWrite,
+    };
+    return noErr;
+}
+
+static OSStatus rn_vt_decoder_start_session(RNVTVideoDecoderRef decoder, RNVTVideoDecoderSession decoderSession,
+                                            CMVideoFormatDescriptionRef formatDescription) {
+    rn_vt_decoder_storage *st = (rn_vt_decoder_storage *)CMBaseObjectGetDerivedStorage((RNCMBaseObjectRef)decoder);
+    if (!st || !decoderSession || !formatDescription) return paramErr;
+    if (st->session) return kVTParameterErr;
+    RedNaviVTSession *s = rn_vt_session_new(formatDescription,
+                                            VTDecoderSessionGetDestinationPixelBufferAttributes(decoderSession), YES);
+    if (!s) return kVTCouldNotFindVideoDecoderErr;
+    s->_vtDecoderSession = decoderSession;
+    s->_cbRecord.decompressionOutputCallback = rn_vt_decoder_output;
+    s->_cbRecord.decompressionOutputRefCon = decoderSession;
+    st->session = CFBridgingRetain(s);
+    return noErr;
+}
+
+static OSStatus rn_vt_decoder_decode_frame(RNVTVideoDecoderRef decoder, RNVTVideoDecoderFrame frame,
+                                           CMSampleBufferRef sampleBuffer, VTDecodeFrameFlags flags,
+                                           VTDecodeInfoFlags *infoFlagsOut) {
+    RedNaviVTSession *s = rn_vt_decoder_session(decoder);
+    if (!s) return kVTInvalidSessionErr;
+    BOOL queued = NO;
+    const OSStatus status = rn_vt_decode_common(s, sampleBuffer, flags, frame, infoFlagsOut, nil, &queued);
+    return queued ? noErr : status;
+}
+
+static Boolean rn_vt_decoder_can_accept(RNVTVideoDecoderRef decoder, CMFormatDescriptionRef formatDescription) {
+    RedNaviVTSession *s = rn_vt_decoder_session(decoder);
+    return s && formatDescription &&
+           CMFormatDescriptionEqual((__bridge CMFormatDescriptionRef)s->_formatDescription, formatDescription);
+}
+
+static OSStatus rn_vt_decoder_finish_delayed(RNVTVideoDecoderRef decoder) {
+    RedNaviVTSession *s = rn_vt_decoder_session(decoder);
+    return s ? rn_vt_session_finish_delayed(s) : kVTInvalidSessionErr;
+}
+
+static const RNCMBaseClassStorage kRNVTDecoderBaseClass __attribute__((aligned(8))) = {
+    .table = {
+        .version = 1,
+        .derivedStorageSize = sizeof(rn_vt_decoder_storage),
+        .invalidate = rn_vt_decoder_invalidate,
+        .finalize = rn_vt_decoder_finalize,
+        .copyDebugDescription = rn_vt_decoder_copy_debug_description,
+        .copyProperty = rn_vt_decoder_copy_property,
+        .setProperty = rn_vt_decoder_set_property,
+    },
+};
+
+static const RNVTVideoDecoderClassStorage kRNVTDecoderClass __attribute__((aligned(8))) = {
+    .table = {
+        .version = 2,
+        .startSession = rn_vt_decoder_start_session,
+        .decodeFrame = rn_vt_decoder_decode_frame,
+        .copySupportedPropertyDictionary = rn_vt_decoder_copy_supported_properties,
+        .canAcceptFormatDescription = rn_vt_decoder_can_accept,
+        .finishDelayedFrames = rn_vt_decoder_finish_delayed,
+    },
+};
+
+static const RNVTVideoDecoderVTable kRNVTDecoderVTable = {
+    .base = {.reserved = NULL, .baseClass = &kRNVTDecoderBaseClass.table},
+    .videoDecoderClass = &kRNVTDecoderClass.table,
+};
+
+// The factory opens the shared device (lazily, as the hooked path does); without it the instance is refused and
+// VideoToolbox moves on to the software decoder.
+static OSStatus rn_vt_decoder_create_instance(FourCharCode codecType, CFAllocatorRef allocator,
+                                              RNVTVideoDecoderRef *instanceOut) {
+    if (!instanceOut) return paramErr;
+    *instanceOut = NULL;
+    rn_vk_video_codec_t codec;
+    if (!rn_vt_map_codec(codecType, &codec) || !(rn_vt_current_codec_mask() & (1u << codec)) || !rn_vt_ensure_ctx() ||
+        !(g_vt_caps.codecs_mask & (1u << codec)))
+        return kVTCouldNotFindVideoDecoderErr;
+    RNCMBaseObjectRef object = NULL;
+    const OSStatus status = CMDerivedObjectCreate(allocator, &kRNVTDecoderVTable.base, VTVideoDecoderGetClassID(), &object);
+    if (status != noErr || !object) {
+        if (object) CFRelease(object);
+        return status != noErr ? status : kVTAllocationFailedErr;
+    }
+    *instanceOut = (RNVTVideoDecoderRef)object;
+    return noErr;
+}
+
+static BOOL rn_vt_decoder_registration_disabled(void) {
+    const char *flag = getenv("RN_VT_DECODER_REGISTER");
+    return rn_vt_bridge_disabled() || (flag && strcmp(flag, "0") == 0) ||
+           access("/Users/Shared/rednavi-vt-decoder-off", F_OK) == 0;
+}
+
+static uint32_t rn_vt_register_decoders_now(void) {
+    typedef OSStatus (*register_fn)(FourCharCode, CFDictionaryRef,
+                                    OSStatus (*)(FourCharCode, CFAllocatorRef, RNVTVideoDecoderRef *));
+    static const struct {
+        CMVideoCodecType type;
+        rn_vk_video_codec_t codec;
+    } kCodecs[] = {
+        {kCMVideoCodecType_H264, RN_VDEC_H264},
+        {kCMVideoCodecType_HEVC, RN_VDEC_HEVC},
+        {'hev1', RN_VDEC_HEVC},
+        {kCMVideoCodecType_VP9, RN_VDEC_VP9},
+        {kCMVideoCodecType_AV1, RN_VDEC_AV1},
+    };
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static BOOL registered[sizeof(kCodecs) / sizeof(kCodecs[0])];
+    static uint32_t registeredMask;
+    if (rn_vt_decoder_registration_disabled()) return 0;
+    register_fn reg = (register_fn)dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo");
+    if (!reg) return 0;
+    // The keys of a CMClassImplementations entry. VideoToolbox reads the rating and the hardware flag of a
+    // registered decoder at the top level of this dictionary, not from CMMatchingInfo.
+    NSDictionary *info = @{
+        @"CMClassImplementationID": @"org.rednavi.videotoolbox.videodecoder.vcn4",
+        @"CMClassImplementationName": @"RedNavi VCN 4.0 Video Decoder",
+        @"VTIsHardwareAccelerated": @YES,
+        @"VTRating": @RN_VT_DECODER_RATING,
+    };
+    pthread_mutex_lock(&lock);
+    const uint32_t mask = rn_vt_current_codec_mask();
+    const uint32_t before = registeredMask;
+    for (size_t i = 0; i < sizeof(kCodecs) / sizeof(kCodecs[0]); i++) {
+        if (registered[i] || !(mask & (1u << kCodecs[i].codec))) continue;
+        const OSStatus st = reg(kCodecs[i].type, (__bridge CFDictionaryRef)info, rn_vt_decoder_create_instance);
+        if (st == noErr) {
+            registered[i] = YES;
+            registeredMask |= 1u << kCodecs[i].codec;
+        } else {
+            rn_log("rn_vt_bridge: VTRegisterVideoDecoderWithInfo('%c%c%c%c') -> %d",
+                   (char)(kCodecs[i].type >> 24), (char)(kCodecs[i].type >> 16), (char)(kCodecs[i].type >> 8),
+                   (char)kCodecs[i].type, (int)st);
+        }
+    }
+    const uint32_t result = registeredMask;
+    pthread_mutex_unlock(&lock);
+    if (result != before)
+        rn_log("rn_vt_bridge: VCN decoders registered with VideoToolbox in %s (codecs=0x%x)", getprogname(), result);
+    return result;
+}
+
+// Metal loads this driver while VideoToolbox builds its decoder registry (VTCopyRenderIDArrayForIORegistryKey
+// enumerates the Metal devices for the IORegistry dependencies of the plug-ins), and a registration made from inside
+// that build would re-enter it. The registration therefore runs on its own queue once the build has returned. A
+// session that VideoToolbox already set up before then keeps its decoder; the ones after it get VCN.
+static void rn_vt_schedule_decoder_registration(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (rn_vt_decoder_registration_disabled()) return;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            rn_vt_register_decoders_now();
+        });
+    });
 }
 
 // -----------------------------------------------------------------------------
@@ -2657,7 +3124,7 @@ static void rn_vt_install_hooks_once(void) {
     });
 }
 
-int rn_vt_bridge_install_lazy(uint32_t video_codec_ops, const char *device_name, rn_vt_vk_opener_fn opener) {
+static int rn_vt_bridge_arm(uint32_t video_codec_ops, rn_vt_vk_opener_fn opener) {
     if (rn_vt_bridge_disabled() || !opener) return 0;
     const uint32_t decMask = rn_vt_codec_mask_from_vk_ops(video_codec_ops);
     const uint32_t encMask = rn_vt_encode_disabled() ? 0u : rn_vt_encode_codec_mask_from_vk_ops(video_codec_ops);
@@ -2668,8 +3135,16 @@ int rn_vt_bridge_install_lazy(uint32_t video_codec_ops, const char *device_name,
     atomic_store_explicit(&g_vt_probed_codec_mask, decMask, memory_order_release);
     atomic_store_explicit(&g_vt_probed_enc_codec_mask, encMask, memory_order_release);
     pthread_mutex_unlock(&g_vt_init_lock);
+    return 1;
+}
+
+int rn_vt_bridge_install_lazy(uint32_t video_codec_ops, const char *device_name, rn_vt_vk_opener_fn opener) {
+    if (!rn_vt_bridge_arm(video_codec_ops, opener)) return 0;
+    const uint32_t decMask = rn_vt_codec_mask_from_vk_ops(video_codec_ops);
+    const uint32_t encMask = rn_vt_encode_disabled() ? 0u : rn_vt_encode_codec_mask_from_vk_ops(video_codec_ops);
 
     rn_vt_install_hooks_once();
+    if (decMask) rn_vt_schedule_decoder_registration();
 
     static dispatch_once_t log_once;
     dispatch_once(&log_once, ^{
@@ -2689,4 +3164,9 @@ int rn_vt_bridge_install(rn_vk *vk) {
 
 int rn_vt_bridge_active(void) {
     return atomic_load(&g_vt_bridge_on) && !atomic_load_explicit(&g_vt_ctx_failed, memory_order_acquire);
+}
+
+uint32_t rn_vt_register_decoders(uint32_t video_codec_ops, rn_vt_vk_opener_fn opener) {
+    if (!rn_vt_bridge_arm(video_codec_ops, opener)) return 0;
+    return rn_vt_register_decoders_now();
 }

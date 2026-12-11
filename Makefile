@@ -997,6 +997,15 @@ test-air-sim-resource-cache: $(AIR_SIM_TEST_EXE) $(AIR_SIM_TEST_LIB)
 	RN_AIR_SIM_RESOURCE_CACHE=1 RN_AIR_CACHE_DIR="$$tmp/render" $(AIR_SIM_TEST_EXE) SimRenderServer 1 "$(abspath $(AIR_SIM_TEST_LIB))"; \
 	RN_AIR_SIM_RESOURCE_CACHE=1 RN_AIR_CACHE_DIR="$$tmp/worker" $(AIR_SIM_TEST_EXE) 'SimMetalHost (iPhone)' 1 "$(abspath $(AIR_SIM_TEST_LIB))"
 
+# The VCN decoder registered with VideoToolbox, on the card: hardware sessions against the software decoder.
+build/rn_vt_decoder_test: tests/video/rn_vt_decoder_test.m Makefile
+	@mkdir -p build
+	clang -fobjc-arc -Wall -Wextra -o $@ $< -framework Foundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOKit
+
+.PHONY: test-vt-decoder
+test-vt-decoder: $(MTLBUNDLE) build/rn_vt_decoder_test
+	build/rn_vt_decoder_test "$(MTLBUNDLE)"
+
 # MP4 input via AVAssetReader passthrough. Redirect stdout to a raw reference file.
 build/rn_decode_vector: tests/video/rn_decode_vector.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_layout.h RedNaviVideo/rn_video_shared_surface.h $(RN_FFMPEG_LIBS)
 	@mkdir -p build

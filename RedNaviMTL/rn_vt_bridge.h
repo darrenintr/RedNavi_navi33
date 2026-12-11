@@ -38,6 +38,11 @@ int rn_vt_bridge_install(rn_vk *vk);
 // Returns non-zero if the VideoToolbox bridge is installed and active.
 int rn_vt_bridge_active(void);
 
+// Register the VCN decoders with VideoToolbox in this process now, without the GOT rebinding, so that sessions
+// created from system frameworks (AVFoundation, WebKit, VTDecoderXPCService) pick them. rn_vt_bridge_install_lazy
+// schedules the same registration on its own. Returns the RN_VDEC_MASK_* bits registered.
+uint32_t rn_vt_register_decoders(uint32_t video_codec_ops, rn_vt_vk_opener_fn opener);
+
 #ifdef __cplusplus
 }
 #endif
