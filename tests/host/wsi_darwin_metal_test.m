@@ -37,6 +37,92 @@
 @implementation RNFakeNSView
 @end
 
+// Mock shared-VRAM bridge state for deterministic unit testing of RN_UC_SHARED_SURFACE v2.
+struct mock_shared_req_v2 {
+    uint32_t op;
+    uint32_t iosurface_id;
+    uint32_t plane;
+    uint32_t format;
+    uint32_t width;
+    uint32_t height;
+    uint32_t bytes;
+    uint32_t iosurface_seed;
+    uint64_t backing_addr;
+    uint64_t backing_bytes;
+};
+
+struct mock_shared_resp_v2 {
+    uint32_t status;
+    uint32_t bo_bytes;
+    uint64_t generation;
+    uint64_t import_token;
+    uint32_t flags;
+    uint32_t pad;
+};
+
+static struct {
+    uint32_t caps;
+    int reserve_calls;
+    int publish_calls;
+    int allow_reserve;
+    uint32_t last_reserve_fmt;
+    uint32_t last_reserve_bytes;
+    uint32_t last_publish_seed;
+    uint32_t last_publish_sid;
+    uint64_t last_publish_addr;
+    const void *last_ro_ptr;
+    size_t last_ro_bytes;
+} g_mock_shared;
+
+static CALayer *g_mock_check_layer_before_commit = nil;
+static id g_mock_layer_contents_at_publish = nil;
+
+static int mock_bridge_caps(uint32_t *out_caps)
+{
+    *out_caps = g_mock_shared.caps;
+    return 0;
+}
+
+static int mock_shared_surface_v2(const void *req_ptr, void *resp_ptr)
+{
+    const struct mock_shared_req_v2 *req = (const struct mock_shared_req_v2 *)req_ptr;
+    struct mock_shared_resp_v2 *resp = (struct mock_shared_resp_v2 *)resp_ptr;
+    memset(resp, 0, sizeof(*resp));
+    if (req->op == 1u) { // RN_SHARED_SURF_RESERVE
+        g_mock_shared.reserve_calls++;
+        g_mock_shared.last_reserve_fmt = req->format;
+        g_mock_shared.last_reserve_bytes = req->bytes;
+        if (!g_mock_shared.allow_reserve)
+            return 0;
+        resp->status = 1u;
+        resp->bo_bytes = (req->bytes + 4095u) & ~4095u;
+        resp->import_token = (1ull << 62) | (1ull << 61) | ((uint64_t)req->iosurface_id << 12);
+        resp->flags = 1u; // RN_SHARED_SURF_FLAG_CONSUMER_ACTIVE
+        return 0;
+    }
+    if (req->op == 2u) { // RN_SHARED_SURF_PUBLISH
+        g_mock_shared.publish_calls++;
+        g_mock_shared.last_publish_seed = req->iosurface_seed;
+        g_mock_shared.last_publish_sid = req->iosurface_id;
+        g_mock_shared.last_publish_addr = req->backing_addr;
+        if (g_mock_check_layer_before_commit)
+            g_mock_layer_contents_at_publish = g_mock_check_layer_before_commit.contents;
+        resp->status = 1u;
+        resp->bo_bytes = (req->bytes + 4095u) & ~4095u;
+        resp->generation = (uint64_t)g_mock_shared.publish_calls;
+        resp->import_token = (1ull << 62) | (1ull << 61) | ((uint64_t)req->iosurface_id << 12);
+        resp->flags = 1u;
+        return 0;
+    }
+    return -1;
+}
+
+static void mock_ro_host_import(const void *cpu, size_t bytes)
+{
+    g_mock_shared.last_ro_ptr = cpu;
+    g_mock_shared.last_ro_bytes = bytes;
+}
+
 int main(void)
 {
     @autoreleasepool {
@@ -332,6 +418,109 @@ int main(void)
         assert(rn_wsi_metal_swapchain_set_present_mode(vsSc, RN_WSI_PRESENT_MODE_FIFO) == RN_WSI_SUCCESS);
         rn_wsi_metal_swapchain_destroy(vsSc);
         rn_wsi_metal_surface_destroy(dispSurf);
+
+        // 11. Verify GPU-to-GPU shared VRAM handshake (RN_UC_SHARED_SURFACE v2):
+        //     - reserve -> begin/end host import -> present_ex(publish=true) publishes
+        //       under the bumped IOSurface seed BEFORE CoreAnimation layer.contents updates.
+        //     - tiny surfaces (<= 256 KiB) and menu-bar strips (w >= 256, h <= 96) stay host-RAM.
+        //     - RN_WSI_SHARED_VRAM=0 cleanly opts out.
+        memset(&g_mock_shared, 0, sizeof(g_mock_shared));
+        g_mock_shared.caps = 128u; // RN_CAP_SHARED_SURFACE
+        g_mock_shared.allow_reserve = 0; // simulate frame 0 before WindowServer interest
+        const struct rn_wsi_shared_surface_ops mockOps = {
+            .bridge_caps = mock_bridge_caps,
+            .shared_surface_v2 = mock_shared_surface_v2,
+            .read_only_host_import = mock_ro_host_import,
+        };
+        rn_wsi_metal_set_shared_surface_ops(&mockOps);
+
+        CAMetalLayer *svLayer = [CAMetalLayer layer];
+        svLayer.bounds = CGRectMake(0, 0, 640, 360);
+        svLayer.contentsScale = 1.0;
+        svLayer.drawableSize = CGSizeMake(640, 360);
+        struct rn_wsi_metal_surface *svSurf = NULL;
+        assert(rn_wsi_metal_surface_create((__bridge const void *)svLayer, &svSurf) == RN_WSI_SUCCESS);
+        struct rn_wsi_metal_swapchain_desc svDesc = {
+            .image_count = 3u,
+            .width = 640u,
+            .height = 360u,
+            .vk_format = RN_WSI_VK_FORMAT_B8G8R8A8_SRGB,
+            .present_mode = RN_WSI_PRESENT_MODE_IMMEDIATE,
+            .color_space = RN_WSI_COLOR_SPACE_SRGB_NONLINEAR,
+            .disable_fifo_pace = true,
+        };
+        struct rn_wsi_metal_swapchain *svSc = NULL;
+        assert(rn_wsi_metal_swapchain_create(svSurf, &svDesc, &svSc) == RN_WSI_SUCCESS);
+        assert(rn_wsi_metal_swapchain_shared_vram_supported(svSc));
+
+        // Frame 0: kernel reports no consumer interest yet -> reserve returns false cleanly.
+        uint32_t svIdx = 99;
+        assert(rn_wsi_metal_swapchain_acquire(svSc, &svIdx) == RN_WSI_SUCCESS);
+        struct rn_wsi_shared_vram_reservation svRes;
+        assert(!rn_wsi_metal_swapchain_shared_vram_reserve(svSc, svIdx, &svRes));
+        assert(g_mock_shared.reserve_calls == 1);
+        assert(g_mock_shared.last_reserve_fmt == (uint32_t)MTLPixelFormatBGRA8Unorm); // canonical BGRA8
+        assert(g_mock_shared.last_reserve_bytes == 640u * 360u * 4u);
+        assert(rn_wsi_metal_swapchain_present_ex(svSc, svIdx, false) == RN_WSI_SUCCESS);
+        assert(rn_wsi_metal_swapchain_shared_vram_present_count(svSc) == 0ull);
+
+        // Frame 1+: consumer interest recorded -> reserve succeeds, publish runs BEFORE layer update!
+        g_mock_shared.allow_reserve = 1;
+        uint32_t svIdx1 = 99;
+        assert(rn_wsi_metal_swapchain_acquire(svSc, &svIdx1) == RN_WSI_SUCCESS);
+        assert(rn_wsi_metal_swapchain_shared_vram_reserve(svSc, svIdx1, &svRes));
+        assert(svRes.consumer_active);
+        assert(svRes.bo_bytes == ((640u * 360u * 4u + 4095u) & ~4095u));
+        assert((svRes.import_token & 4095ull) == 0ull);
+        rn_wsi_metal_begin_shared_vram_import(svRes.import_token, svRes.bo_bytes);
+        assert((uintptr_t)g_mock_shared.last_ro_ptr == (uintptr_t)svRes.import_token);
+        assert(g_mock_shared.last_ro_bytes == svRes.bo_bytes);
+        rn_wsi_metal_end_shared_vram_import();
+        assert(g_mock_shared.last_ro_ptr == NULL && g_mock_shared.last_ro_bytes == 0u);
+
+        struct rn_wsi_metal_image_info svImg1;
+        assert(rn_wsi_metal_swapchain_get_image(svSc, svIdx1, &svImg1) == RN_WSI_SUCCESS);
+        const uint32_t seedBefore = IOSurfaceGetSeed((IOSurfaceRef)svImg1.iosurface);
+        g_mock_check_layer_before_commit = svLayer.sublayers.firstObject;
+        g_mock_layer_contents_at_publish = nil;
+        assert(rn_wsi_metal_swapchain_present_ex(svSc, svIdx1, true) == RN_WSI_SUCCESS);
+        assert(g_mock_shared.publish_calls == 1);
+        assert(g_mock_shared.last_publish_sid == svImg1.iosurface_id);
+        assert(g_mock_shared.last_publish_seed != seedBefore);
+        assert(g_mock_shared.last_publish_seed == IOSurfaceGetSeed((IOSurfaceRef)svImg1.iosurface));
+        assert((g_mock_shared.last_publish_addr & 4095ull) == 0ull);
+        // Publish MUST have executed BEFORE target.contents switched to svImg1.iosurface.
+        assert(g_mock_layer_contents_at_publish != (__bridge id)svImg1.iosurface);
+        assert(svLayer.sublayers.firstObject.contents == (__bridge id)svImg1.iosurface);
+        assert(rn_wsi_metal_swapchain_shared_vram_present_count(svSc) == 1ull);
+        g_mock_check_layer_before_commit = nil;
+        g_mock_layer_contents_at_publish = nil;
+        rn_wsi_metal_swapchain_destroy(svSc);
+
+        // Tiny surface (<= 256 KiB) and menu-bar strip (1024x96) must stay host-RAM.
+        svDesc.width = 128u;
+        svDesc.height = 128u;
+        assert(rn_wsi_metal_swapchain_create(svSurf, &svDesc, &svSc) == RN_WSI_SUCCESS);
+        assert(!rn_wsi_metal_swapchain_shared_vram_supported(svSc));
+        rn_wsi_metal_swapchain_destroy(svSc);
+
+        svDesc.width = 1024u;
+        svDesc.height = 96u;
+        assert(rn_wsi_metal_swapchain_create(svSurf, &svDesc, &svSc) == RN_WSI_SUCCESS);
+        assert(!rn_wsi_metal_swapchain_shared_vram_supported(svSc));
+        rn_wsi_metal_swapchain_destroy(svSc);
+
+        // RN_WSI_SHARED_VRAM=0 opt-out.
+        setenv("RN_WSI_SHARED_VRAM", "0", 1);
+        svDesc.width = 640u;
+        svDesc.height = 360u;
+        assert(rn_wsi_metal_swapchain_create(svSurf, &svDesc, &svSc) == RN_WSI_SUCCESS);
+        assert(!rn_wsi_metal_swapchain_shared_vram_supported(svSc));
+        rn_wsi_metal_swapchain_destroy(svSc);
+        unsetenv("RN_WSI_SHARED_VRAM");
+
+        rn_wsi_metal_surface_destroy(svSurf);
+        rn_wsi_metal_set_shared_surface_ops(NULL);
     }
 
     puts("wsi_darwin_metal_test: PASS");

@@ -37,6 +37,122 @@
 #define RN_WSI_MAX_IMAGES 4u
 #define RN_WSI_MAX_DIM 16384u
 #define RN_WSI_STRIDE_ALIGN 256ull
+#define RN_WSI_SHARED_VRAM_MIN_BYTES (256ull * 1024ull)
+#define RN_WSI_SHARED_VRAM_MAX_BYTES (128ull << 20)
+#define RN_WSI_CAP_SHARED_SURFACE 128u
+#define RN_WSI_SHARED_SURF_RESERVE 1u
+#define RN_WSI_SHARED_SURF_PUBLISH 2u
+#define RN_WSI_SHARED_SURF_FLAG_CONSUMER_ACTIVE 1u
+
+// Exact wire-compatible mirror of struct rn_uc_shared_surface_{req,resp}_v2 in RedNavi/rn_uapi.h.
+struct rn_wsi_shared_surface_req_v2 {
+    uint32_t op;
+    uint32_t iosurface_id;
+    uint32_t plane;
+    uint32_t format;
+    uint32_t width;
+    uint32_t height;
+    uint32_t bytes;
+    uint32_t iosurface_seed;
+    uint64_t backing_addr;
+    uint64_t backing_bytes;
+};
+
+struct rn_wsi_shared_surface_resp_v2 {
+    uint32_t status;
+    uint32_t bo_bytes;
+    uint64_t generation;
+    uint64_t import_token;
+    uint32_t flags;
+    uint32_t pad;
+};
+
+_Static_assert(sizeof(struct rn_wsi_shared_surface_req_v2) == 48u, "shared_surface_req_v2 ABI mismatch");
+_Static_assert(sizeof(struct rn_wsi_shared_surface_resp_v2) == 32u, "shared_surface_resp_v2 ABI mismatch");
+
+typedef int (*rn_wsi_bridge_caps_fn)(uint32_t *out_caps);
+typedef int (*rn_wsi_bridge_shared_v2_fn)(const void *req_v2, void *resp_v2);
+typedef void (*rn_wsi_bridge_ro_import_fn)(const void *cpu, size_t bytes);
+
+static pthread_mutex_t g_shared_ops_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool g_shared_ops_resolved = false;
+static bool g_shared_ops_overridden = false;
+static struct rn_wsi_shared_surface_ops g_shared_ops = {0};
+
+static void *rn_wsi_dlsym_self(const char *sym)
+{
+    void *p = NULL;
+    Dl_info info;
+    if (dladdr((const void *)&rn_wsi_dlsym_self, &info) && info.dli_fname) {
+        void *self_h = dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_LOCAL);
+        if (self_h) {
+            p = dlsym(self_h, sym);
+            dlclose(self_h);
+        }
+    }
+    if (!p)
+        p = dlsym(RTLD_SELF, sym);
+    if (!p)
+        p = dlsym(RTLD_DEFAULT, sym);
+    return p;
+}
+
+static struct rn_wsi_shared_surface_ops rn_wsi_get_shared_ops(void)
+{
+    pthread_mutex_lock(&g_shared_ops_lock);
+    if (!g_shared_ops_overridden && !g_shared_ops_resolved) {
+        g_shared_ops.bridge_caps =
+            (rn_wsi_bridge_caps_fn)rn_wsi_dlsym_self("rn_bridge_caps");
+        g_shared_ops.shared_surface_v2 =
+            (rn_wsi_bridge_shared_v2_fn)rn_wsi_dlsym_self("rn_bridge_shared_surface_v2");
+        g_shared_ops.read_only_host_import =
+            (rn_wsi_bridge_ro_import_fn)rn_wsi_dlsym_self("rn_bridge_read_only_host_import");
+        g_shared_ops_resolved = true;
+    }
+    struct rn_wsi_shared_surface_ops copy = g_shared_ops;
+    pthread_mutex_unlock(&g_shared_ops_lock);
+    return copy;
+}
+
+void rn_wsi_metal_set_shared_surface_ops(const struct rn_wsi_shared_surface_ops *ops)
+{
+    pthread_mutex_lock(&g_shared_ops_lock);
+    if (ops) {
+        g_shared_ops = *ops;
+        g_shared_ops_overridden = true;
+        g_shared_ops_resolved = true;
+    } else {
+        memset(&g_shared_ops, 0, sizeof(g_shared_ops));
+        g_shared_ops_overridden = false;
+        g_shared_ops_resolved = false;
+    }
+    pthread_mutex_unlock(&g_shared_ops_lock);
+}
+
+static uint32_t vk_format_to_canonical_mtl_format(uint32_t vk_format)
+{
+    // Matches rn_shared_surface_canonical_format() in RedNaviMTL/compute.m.
+    switch (vk_format) {
+    case RN_WSI_VK_FORMAT_B8G8R8A8_UNORM:
+    case RN_WSI_VK_FORMAT_B8G8R8A8_SRGB:
+        return (uint32_t)MTLPixelFormatBGRA8Unorm;
+    case RN_WSI_VK_FORMAT_R8G8B8A8_UNORM:
+    case RN_WSI_VK_FORMAT_R8G8B8A8_SRGB:
+        return (uint32_t)MTLPixelFormatRGBA8Unorm;
+    case RN_WSI_VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+        return (uint32_t)MTLPixelFormatBGR10A2Unorm;
+    case RN_WSI_VK_FORMAT_R16G16B16A16_SFLOAT:
+        return (uint32_t)MTLPixelFormatRGBA16Float;
+    default:
+        return 0u;
+    }
+}
+
+static bool rn_wsi_shared_vram_env_enabled(void)
+{
+    const char *env = getenv("RN_WSI_SHARED_VRAM");
+    return !(env && strcmp(env, "0") == 0);
+}
 
 struct rn_wsi_metal_surface {
     RN_WSI_STRONG CALayer *root_layer;        // CAMetalLayer (or NSView's backing CALayer)
@@ -89,10 +205,14 @@ struct rn_wsi_metal_swapchain {
     uint32_t next_acquire;
     int displayed_index;
     uint64_t present_count;
+    uint64_t shared_vram_present_count;
     uint64_t dropped_count;
     uint64_t last_present_ns;
     uint64_t refresh_period_ns;
     bool disable_fifo_pace;
+    bool shared_vram_eligible;
+    uint32_t shared_vram_mtl_format;
+    uint32_t shared_vram_payload_bytes;
     uint32_t presenting_count;
     struct rn_wsi_metal_image images[RN_WSI_MAX_IMAGES];
 };
@@ -758,6 +878,22 @@ int rn_wsi_metal_swapchain_create(struct rn_wsi_metal_surface *surface,
     sc->displayed_index = -1;
     sc->disable_fifo_pace = desc->disable_fifo_pace;
 
+    const uint64_t payload_bytes64 = (uint64_t)width * (uint64_t)height * (uint64_t)bpp;
+    const uint32_t mtl_fmt = vk_format_to_canonical_mtl_format(vk_format);
+    const bool is_menubar_strip = (width >= 256u && height > 0u && height <= 96u);
+    if (rn_wsi_shared_vram_env_enabled() && mtl_fmt != 0u && !is_menubar_strip &&
+        payload_bytes64 > RN_WSI_SHARED_VRAM_MIN_BYTES &&
+        payload_bytes64 <= RN_WSI_SHARED_VRAM_MAX_BYTES) {
+        struct rn_wsi_shared_surface_ops sops = rn_wsi_get_shared_ops();
+        uint32_t caps_bits = 0u;
+        if (sops.bridge_caps && sops.shared_surface_v2 && sops.read_only_host_import &&
+            sops.bridge_caps(&caps_bits) == 0 && (caps_bits & RN_WSI_CAP_SHARED_SURFACE) != 0u) {
+            sc->shared_vram_eligible = true;
+            sc->shared_vram_mtl_format = mtl_fmt;
+            sc->shared_vram_payload_bytes = (uint32_t)payload_bytes64;
+        }
+    }
+
     pthread_mutex_lock(&surface->lock);
     sc->display_id = rn_wsi_resolve_display_id(surface->root_layer);
     pthread_mutex_unlock(&surface->lock);
@@ -1121,8 +1257,81 @@ int rn_wsi_metal_swapchain_wait_vsync(struct rn_wsi_metal_swapchain *swapchain)
     return RN_WSI_SUCCESS;
 }
 
-int rn_wsi_metal_swapchain_present(struct rn_wsi_metal_swapchain *swapchain,
-                                   uint32_t image_index)
+bool rn_wsi_metal_swapchain_shared_vram_supported(const struct rn_wsi_metal_swapchain *swapchain)
+{
+    return swapchain ? swapchain->shared_vram_eligible : false;
+}
+
+bool rn_wsi_metal_swapchain_shared_vram_reserve(struct rn_wsi_metal_swapchain *swapchain,
+                                                uint32_t image_index,
+                                                struct rn_wsi_shared_vram_reservation *out_res)
+{
+    if (!swapchain || !out_res || image_index >= swapchain->image_count)
+        return false;
+    memset(out_res, 0, sizeof(*out_res));
+    if (!swapchain->shared_vram_eligible || !rn_wsi_shared_vram_env_enabled())
+        return false;
+
+    struct rn_wsi_shared_surface_ops sops = rn_wsi_get_shared_ops();
+    if (!sops.shared_surface_v2 || !sops.read_only_host_import)
+        return false;
+
+    pthread_mutex_lock(&swapchain->lock);
+    struct rn_wsi_metal_image *img = &swapchain->images[image_index];
+    if (!img->surface || !img->cpu_base || !img->locked ||
+        (((uintptr_t)img->cpu_base) & 4095u) != 0u ||
+        img->alloc_bytes < (((uint64_t)swapchain->shared_vram_payload_bytes + 4095ull) & ~4095ull)) {
+        pthread_mutex_unlock(&swapchain->lock);
+        return false;
+    }
+    const struct rn_wsi_shared_surface_req_v2 req = {
+        .op = RN_WSI_SHARED_SURF_RESERVE,
+        .iosurface_id = img->surface_id,
+        .plane = 0u,
+        .format = swapchain->shared_vram_mtl_format,
+        .width = swapchain->width,
+        .height = swapchain->height,
+        .bytes = swapchain->shared_vram_payload_bytes,
+        .iosurface_seed = 0u,
+        .backing_addr = (uint64_t)(uintptr_t)img->cpu_base,
+        .backing_bytes = (uint64_t)img->alloc_bytes,
+    };
+    IOSurfaceRef surf = img->surface;
+    CFRetain(surf);
+    pthread_mutex_unlock(&swapchain->lock);
+
+    struct rn_wsi_shared_surface_resp_v2 resp;
+    memset(&resp, 0, sizeof(resp));
+    const int rc = sops.shared_surface_v2(&req, &resp);
+    CFRelease(surf);
+    if (rc != 0 || resp.status == 0u || !resp.bo_bytes || !resp.import_token ||
+        (resp.bo_bytes & 4095u) != 0u || (resp.import_token & 4095ull) != 0ull)
+        return false;
+
+    out_res->import_token = resp.import_token;
+    out_res->bo_bytes = resp.bo_bytes;
+    out_res->flags = resp.flags;
+    out_res->consumer_active = (resp.flags & RN_WSI_SHARED_SURF_FLAG_CONSUMER_ACTIVE) != 0u;
+    return true;
+}
+
+void rn_wsi_metal_begin_shared_vram_import(uint64_t import_token, uint32_t bo_bytes)
+{
+    struct rn_wsi_shared_surface_ops sops = rn_wsi_get_shared_ops();
+    if (sops.read_only_host_import)
+        sops.read_only_host_import((const void *)(uintptr_t)import_token, (size_t)bo_bytes);
+}
+
+void rn_wsi_metal_end_shared_vram_import(void)
+{
+    struct rn_wsi_shared_surface_ops sops = rn_wsi_get_shared_ops();
+    if (sops.read_only_host_import)
+        sops.read_only_host_import(NULL, 0u);
+}
+
+int rn_wsi_metal_swapchain_present_ex(struct rn_wsi_metal_swapchain *swapchain,
+                                      uint32_t image_index,
+                                      bool publish_shared_vram)
 {
     if (!swapchain || image_index >= swapchain->image_count)
         return RN_WSI_ERROR_INVALID_ARG;
@@ -1152,22 +1361,62 @@ int rn_wsi_metal_swapchain_present(struct rn_wsi_metal_swapchain *swapchain,
 
         // Snapshot the exclusive acquired IOSurface and release swapchain->lock so
         // concurrent vkAcquireNextImageKHR / check_extent calls never stall behind
-        // IOSurfaceUnlock, CoreAnimation transaction flush, or IOSurfaceLock.
+        // IOSurfaceUnlock, shared-VRAM publish, CoreAnimation flush, or IOSurfaceLock.
         IOSurfaceRef surf = img->surface;
         CFRetain(surf);
+        const uint32_t surface_id = img->surface_id;
+        const size_t surf_alloc_bytes = img->alloc_bytes;
         const bool was_locked = img->locked;
         img->locked = false;
         struct rn_wsi_metal_surface *wsi_surface = swapchain->surface;
         const uint32_t sc_w = swapchain->width;
         const uint32_t sc_h = swapchain->height;
+        const bool do_shared_publish = publish_shared_vram && swapchain->shared_vram_eligible;
+        const uint32_t shared_mtl_fmt = swapchain->shared_vram_mtl_format;
+        const uint32_t shared_payload_bytes = swapchain->shared_vram_payload_bytes;
         swapchain->presenting_count++;
         pthread_mutex_unlock(&swapchain->lock);
 
-        // Briefly unlock/relock so IOSurface seed increments for WindowServer damage tracking
-        // while keeping the zero-copy CPU/GPU backing address stable across frames.
+        // Unlock so IOSurface seed increments for WindowServer damage tracking.
         uint32_t seed = 0u;
         if (was_locked) {
             IOSurfaceUnlock(surf, 0, &seed);
+        }
+
+        // When publishing a GPU-to-GPU shared VRAM surface, relock with AvoidSync FIRST
+        // (keeping the newly bumped seed intact and backing pages wired for BackingProof)
+        // and publish to the kernel registry BEFORE committing CoreAnimation, so
+        // WindowServer's RN_SHARED_SURF_QUERY hits in VRAM on the very first composite.
+        bool relocked = false;
+        void *new_base = NULL;
+        bool shared_published = false;
+        if (do_shared_publish) {
+            uint32_t lock_seed = seed;
+            if (IOSurfaceLock(surf, kIOSurfaceLockAvoidSync, &lock_seed) == kIOReturnSuccess) {
+                relocked = true;
+                new_base = IOSurfaceGetBaseAddress(surf);
+                if (new_base && (((uintptr_t)new_base) & 4095u) == 0u) {
+                    struct rn_wsi_shared_surface_ops sops = rn_wsi_get_shared_ops();
+                    if (sops.shared_surface_v2) {
+                        const struct rn_wsi_shared_surface_req_v2 preq = {
+                            .op = RN_WSI_SHARED_SURF_PUBLISH,
+                            .iosurface_id = surface_id,
+                            .plane = 0u,
+                            .format = shared_mtl_fmt,
+                            .width = sc_w,
+                            .height = sc_h,
+                            .bytes = shared_payload_bytes,
+                            .iosurface_seed = lock_seed,
+                            .backing_addr = (uint64_t)(uintptr_t)new_base,
+                            .backing_bytes = (uint64_t)surf_alloc_bytes,
+                        };
+                        struct rn_wsi_shared_surface_resp_v2 presp;
+                        memset(&presp, 0, sizeof(presp));
+                        if (sops.shared_surface_v2(&preq, &presp) == 0 && presp.status != 0u)
+                            shared_published = true;
+                    }
+                }
+            }
         }
 
         int ext_status = RN_WSI_SUCCESS;
@@ -1216,13 +1465,13 @@ int rn_wsi_metal_swapchain_present(struct rn_wsi_metal_swapchain *swapchain,
             [CATransaction flush];
         }
 
-        // Relock with kIOSurfaceLockAvoidSync outside both locks so we preserve the
-        // zero-copy CPU/GPU backing address without stalling acquire or WindowServer.
-        bool relocked = false;
-        void *new_base = NULL;
-        if (IOSurfaceLock(surf, kIOSurfaceLockAvoidSync, NULL) == kIOReturnSuccess) {
-            relocked = true;
-            new_base = IOSurfaceGetBaseAddress(surf);
+        // For non-shared presents, relock with kIOSurfaceLockAvoidSync outside both locks
+        // to preserve the zero-copy CPU/GPU backing address without stalling acquire or WindowServer.
+        if (!relocked) {
+            if (IOSurfaceLock(surf, kIOSurfaceLockAvoidSync, NULL) == kIOReturnSuccess) {
+                relocked = true;
+                new_base = IOSurfaceGetBaseAddress(surf);
+            }
         }
         CFRelease(surf);
 
@@ -1235,6 +1484,8 @@ int rn_wsi_metal_swapchain_present(struct rn_wsi_metal_swapchain *swapchain,
             img->acquired = false;
             swapchain->displayed_index = (int)image_index;
             swapchain->present_count++;
+            if (shared_published)
+                swapchain->shared_vram_present_count++;
             swapchain->last_present_ns = rn_wsi_now_ns();
         }
         swapchain->presenting_count--;
@@ -1242,6 +1493,12 @@ int rn_wsi_metal_swapchain_present(struct rn_wsi_metal_swapchain *swapchain,
         pthread_mutex_unlock(&swapchain->lock);
         return surface_lost ? RN_WSI_ERROR_SURFACE_LOST : ext_status;
     }
+}
+
+int rn_wsi_metal_swapchain_present(struct rn_wsi_metal_swapchain *swapchain,
+                                   uint32_t image_index)
+{
+    return rn_wsi_metal_swapchain_present_ex(swapchain, image_index, false);
 }
 
 int rn_wsi_metal_swapchain_present_copy(struct rn_wsi_metal_swapchain *swapchain,
@@ -1302,6 +1559,11 @@ void rn_wsi_metal_swapchain_record_drop(struct rn_wsi_metal_swapchain *swapchain
 uint64_t rn_wsi_metal_swapchain_present_count(const struct rn_wsi_metal_swapchain *swapchain)
 {
     return swapchain ? swapchain->present_count : 0ull;
+}
+
+uint64_t rn_wsi_metal_swapchain_shared_vram_present_count(const struct rn_wsi_metal_swapchain *swapchain)
+{
+    return swapchain ? swapchain->shared_vram_present_count : 0ull;
 }
 
 uint64_t rn_wsi_metal_swapchain_dropped_count(const struct rn_wsi_metal_swapchain *swapchain)

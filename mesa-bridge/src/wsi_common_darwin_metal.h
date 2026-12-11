@@ -137,6 +137,9 @@ int rn_wsi_metal_swapchain_set_present_mode(struct rn_wsi_metal_swapchain *swapc
                                             uint32_t present_mode);
 int rn_wsi_metal_swapchain_present(struct rn_wsi_metal_swapchain *swapchain,
                                    uint32_t image_index);
+int rn_wsi_metal_swapchain_present_ex(struct rn_wsi_metal_swapchain *swapchain,
+                                      uint32_t image_index,
+                                      bool publish_shared_vram);
 int rn_wsi_metal_swapchain_present_copy(struct rn_wsi_metal_swapchain *swapchain,
                                         uint32_t image_index,
                                         const void *src_pixels,
@@ -145,7 +148,34 @@ int rn_wsi_metal_swapchain_check_extent(struct rn_wsi_metal_swapchain *swapchain
 int rn_wsi_metal_swapchain_wait_vsync(struct rn_wsi_metal_swapchain *swapchain);
 void rn_wsi_metal_swapchain_record_drop(struct rn_wsi_metal_swapchain *swapchain);
 
+// Cross-process GPU-to-GPU shared VRAM surface handshake (RN_UC_SHARED_SURFACE v2).
+// Returns true and outputs a page-aligned per-connection VRAM grant token when the
+// kernel confirms a verified GPU consumer (e.g. WindowServer RedNaviMTL) is observing
+// this swapchain IOSurface; returns false to keep the zero-copy host-RAM userptr path.
+struct rn_wsi_shared_vram_reservation {
+    uint64_t import_token;
+    uint32_t bo_bytes;
+    uint32_t flags;
+    bool consumer_active;
+};
+
+bool rn_wsi_metal_swapchain_shared_vram_supported(const struct rn_wsi_metal_swapchain *swapchain);
+bool rn_wsi_metal_swapchain_shared_vram_reserve(struct rn_wsi_metal_swapchain *swapchain,
+                                                uint32_t image_index,
+                                                struct rn_wsi_shared_vram_reservation *out_res);
+void rn_wsi_metal_begin_shared_vram_import(uint64_t import_token, uint32_t bo_bytes);
+void rn_wsi_metal_end_shared_vram_import(void);
+
+// Optional test/override hooks for shared-VRAM bridge calls (NULL restores dlsym defaults).
+struct rn_wsi_shared_surface_ops {
+    int (*bridge_caps)(uint32_t *out_caps);
+    int (*shared_surface_v2)(const void *req_v2, void *resp_v2);
+    void (*read_only_host_import)(const void *cpu, size_t bytes);
+};
+void rn_wsi_metal_set_shared_surface_ops(const struct rn_wsi_shared_surface_ops *ops);
+
 uint64_t rn_wsi_metal_swapchain_present_count(const struct rn_wsi_metal_swapchain *swapchain);
+uint64_t rn_wsi_metal_swapchain_shared_vram_present_count(const struct rn_wsi_metal_swapchain *swapchain);
 uint64_t rn_wsi_metal_swapchain_dropped_count(const struct rn_wsi_metal_swapchain *swapchain);
 uint32_t rn_wsi_metal_swapchain_display_id(const struct rn_wsi_metal_swapchain *swapchain);
 bool rn_wsi_metal_swapchain_vsync_active(const struct rn_wsi_metal_swapchain *swapchain);

@@ -89,8 +89,11 @@ resolve_loader() {
     local cand
     for cand in \
         "$LOADER" \
+        "/usr/local/lib/libvulkan.1.dylib" \
+        "$HOME/lib/libvulkan.1.dylib" \
         "$REPO_ROOT/build/Release/libvulkan.1.dylib" \
         "$REPO_ROOT/build/game/libvulkan.1.dylib" \
+        "/Library/Application Support/RedNavi/vk/libvulkan.1.dylib" \
         "/Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/vk/libvulkan.1.dylib"
     do
         if [ -n "$cand" ] && [ -f "$cand" ]; then
@@ -105,8 +108,10 @@ resolve_icd() {
     local cand
     for cand in \
         "$ICD" \
-        "/Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/vk/libvulkan_radeon.dylib" \
+        "/Library/Application Support/RedNavi/vk/libvulkan_radeon.dylib" \
+        "$HOME/Library/Application Support/RedNavi/vk/libvulkan_radeon.dylib" \
         "$REPO_ROOT/build/Release/vk/libvulkan_radeon.dylib" \
+        "/Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/vk/libvulkan_radeon.dylib" \
         "${MESA_RADV_BUILD:-}/out-wsi/src/amd/vulkan/libvulkan_radeon.dylib" \
         "$HOME/mesa-radv-build/out-wsi/src/amd/vulkan/libvulkan_radeon.dylib" \
         "$REPO_ROOT/build/game/libvulkan_radeon.dylib"

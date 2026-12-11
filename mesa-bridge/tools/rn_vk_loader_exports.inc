@@ -107,36 +107,6 @@ vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice physicalDevice, VkPhysicalD
 }
 
 __attribute__((visibility("default")))
-VKAPI_ATTR VkResult VKAPI_CALL
-vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice, const char* pLayerName, uint32_t* pPropertyCount, VkExtensionProperties* pProperties)
-{
-    static _Atomic(PFN_vkEnumerateDeviceExtensionProperties) s_fn;
-    PFN_vkEnumerateDeviceExtensionProperties fn = atomic_load_explicit(&s_fn, memory_order_relaxed);
-    if (!fn) {
-        fn = (PFN_vkEnumerateDeviceExtensionProperties)rn_shim_resolve_inst(VK_NULL_HANDLE, "vkEnumerateDeviceExtensionProperties");
-        if (fn)
-            atomic_store_explicit(&s_fn, fn, memory_order_relaxed);
-    }
-    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
-    return fn(physicalDevice, pLayerName, pPropertyCount, pProperties);
-}
-
-__attribute__((visibility("default")))
-VKAPI_ATTR VkResult VKAPI_CALL
-vkEnumerateDeviceLayerProperties(VkPhysicalDevice physicalDevice, uint32_t* pPropertyCount, VkLayerProperties* pProperties)
-{
-    static _Atomic(PFN_vkEnumerateDeviceLayerProperties) s_fn;
-    PFN_vkEnumerateDeviceLayerProperties fn = atomic_load_explicit(&s_fn, memory_order_relaxed);
-    if (!fn) {
-        fn = (PFN_vkEnumerateDeviceLayerProperties)rn_shim_resolve_inst(VK_NULL_HANDLE, "vkEnumerateDeviceLayerProperties");
-        if (fn)
-            atomic_store_explicit(&s_fn, fn, memory_order_relaxed);
-    }
-    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
-    return fn(physicalDevice, pPropertyCount, pProperties);
-}
-
-__attribute__((visibility("default")))
 VKAPI_ATTR void VKAPI_CALL
 vkGetDeviceQueue(VkDevice device, uint32_t queueFamilyIndex, uint32_t queueIndex, VkQueue* pQueue)
 {
@@ -3473,4 +3443,238 @@ vkCreateMacOSSurfaceMVK(VkInstance instance, const VkMacOSSurfaceCreateInfoMVK* 
     }
     if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
     return fn(instance, pCreateInfo, pAllocator, pSurface);
+}
+
+// --- VK_KHR_get_surface_capabilities2 / VK_KHR_present_wait / VK_EXT_swapchain_maintenance1 ---
+__attribute__((visibility("default")))
+VKAPI_ATTR VkResult VKAPI_CALL
+vkGetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceSurfaceInfo2KHR* pSurfaceInfo, VkSurfaceCapabilities2KHR* pSurfaceCapabilities)
+{
+    static _Atomic(PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR) s_fn;
+    PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR fn = atomic_load_explicit(&s_fn, memory_order_relaxed);
+    if (!fn) {
+        fn = (PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR)rn_shim_resolve_inst(VK_NULL_HANDLE, "vkGetPhysicalDeviceSurfaceCapabilities2KHR");
+        if (fn)
+            atomic_store_explicit(&s_fn, fn, memory_order_relaxed);
+    }
+    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
+    return fn(physicalDevice, pSurfaceInfo, pSurfaceCapabilities);
+}
+
+__attribute__((visibility("default")))
+VKAPI_ATTR VkResult VKAPI_CALL
+vkGetPhysicalDeviceSurfaceFormats2KHR(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceSurfaceInfo2KHR* pSurfaceInfo, uint32_t* pSurfaceFormatCount, VkSurfaceFormat2KHR* pSurfaceFormats)
+{
+    static _Atomic(PFN_vkGetPhysicalDeviceSurfaceFormats2KHR) s_fn;
+    PFN_vkGetPhysicalDeviceSurfaceFormats2KHR fn = atomic_load_explicit(&s_fn, memory_order_relaxed);
+    if (!fn) {
+        fn = (PFN_vkGetPhysicalDeviceSurfaceFormats2KHR)rn_shim_resolve_inst(VK_NULL_HANDLE, "vkGetPhysicalDeviceSurfaceFormats2KHR");
+        if (fn)
+            atomic_store_explicit(&s_fn, fn, memory_order_relaxed);
+    }
+    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
+    return fn(physicalDevice, pSurfaceInfo, pSurfaceFormatCount, pSurfaceFormats);
+}
+
+__attribute__((visibility("default")))
+VKAPI_ATTR VkResult VKAPI_CALL
+vkGetSwapchainStatusKHR(VkDevice device, VkSwapchainKHR swapchain)
+{
+    static _Atomic(PFN_vkGetSwapchainStatusKHR) s_fn;
+    PFN_vkGetSwapchainStatusKHR fn = atomic_load_explicit(&s_fn, memory_order_relaxed);
+    if (!fn) {
+        fn = (PFN_vkGetSwapchainStatusKHR)rn_shim_resolve_dev(device, "vkGetSwapchainStatusKHR");
+        if (fn)
+            atomic_store_explicit(&s_fn, fn, memory_order_relaxed);
+    }
+    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
+    return fn(device, swapchain);
+}
+
+__attribute__((visibility("default")))
+VKAPI_ATTR VkResult VKAPI_CALL
+vkWaitForPresentKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t presentId, uint64_t timeout)
+{
+    static _Atomic(PFN_vkWaitForPresentKHR) s_fn;
+    PFN_vkWaitForPresentKHR fn = atomic_load_explicit(&s_fn, memory_order_relaxed);
+    if (!fn) {
+        fn = (PFN_vkWaitForPresentKHR)rn_shim_resolve_dev(device, "vkWaitForPresentKHR");
+        if (fn)
+            atomic_store_explicit(&s_fn, fn, memory_order_relaxed);
+    }
+    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
+    return fn(device, swapchain, presentId, timeout);
+}
+
+__attribute__((visibility("default")))
+VKAPI_ATTR VkResult VKAPI_CALL
+vkReleaseSwapchainImagesEXT(VkDevice device, const VkReleaseSwapchainImagesInfoKHR* pReleaseInfo)
+{
+    static _Atomic(PFN_vkReleaseSwapchainImagesEXT) s_fn;
+    PFN_vkReleaseSwapchainImagesEXT fn = atomic_load_explicit(&s_fn, memory_order_relaxed);
+    if (!fn) {
+        fn = (PFN_vkReleaseSwapchainImagesEXT)rn_shim_resolve_dev(device, "vkReleaseSwapchainImagesEXT");
+        if (fn)
+            atomic_store_explicit(&s_fn, fn, memory_order_relaxed);
+    }
+    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
+    return fn(device, pReleaseInfo);
+}
+
+// --- VK_EXT_debug_utils ---
+__attribute__((visibility("default")))
+VKAPI_ATTR VkResult VKAPI_CALL
+vkCreateDebugUtilsMessengerEXT(VkInstance instance, const VkDebugUtilsMessengerCreateInfoEXT* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkDebugUtilsMessengerEXT* pMessenger)
+{
+    static _Atomic(PFN_vkCreateDebugUtilsMessengerEXT) s_fn;
+    PFN_vkCreateDebugUtilsMessengerEXT fn = atomic_load_explicit(&s_fn, memory_order_relaxed);
+    if (!fn) {
+        fn = (PFN_vkCreateDebugUtilsMessengerEXT)rn_shim_resolve_inst(instance, "vkCreateDebugUtilsMessengerEXT");
+        if (fn)
+            atomic_store_explicit(&s_fn, fn, memory_order_relaxed);
+    }
+    if (!fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    return fn(instance, pCreateInfo, pAllocator, pMessenger);
+}
+
+__attribute__((visibility("default")))
+VKAPI_ATTR void VKAPI_CALL
+vkDestroyDebugUtilsMessengerEXT(VkInstance instance, VkDebugUtilsMessengerEXT messenger, const VkAllocationCallbacks* pAllocator)
+{
+    static _Atomic(PFN_vkDestroyDebugUtilsMessengerEXT) s_fn;
+    PFN_vkDestroyDebugUtilsMessengerEXT fn = atomic_load_explicit(&s_fn, memory_order_relaxed);
+    if (!fn) {
+        fn = (PFN_vkDestroyDebugUtilsMessengerEXT)rn_shim_resolve_inst(instance, "vkDestroyDebugUtilsMessengerEXT");
+        if (fn)
+            atomic_store_explicit(&s_fn, fn, memory_order_relaxed);
+    }
+    if (fn) fn(instance, messenger, pAllocator);
+}
+
+__attribute__((visibility("default")))
+VKAPI_ATTR void VKAPI_CALL
+vkSubmitDebugUtilsMessageEXT(VkInstance instance, VkDebugUtilsMessageSeverityFlagBitsEXT messageSeverity, VkDebugUtilsMessageTypeFlagsEXT messageTypes, const VkDebugUtilsMessengerCallbackDataEXT* pCallbackData)
+{
+    static _Atomic(PFN_vkSubmitDebugUtilsMessageEXT) s_fn;
+    PFN_vkSubmitDebugUtilsMessageEXT fn = atomic_load_explicit(&s_fn, memory_order_relaxed);
+    if (!fn) {
+        fn = (PFN_vkSubmitDebugUtilsMessageEXT)rn_shim_resolve_inst(instance, "vkSubmitDebugUtilsMessageEXT");
+        if (fn)
+            atomic_store_explicit(&s_fn, fn, memory_order_relaxed);
+    }
+    if (fn) fn(instance, messageSeverity, messageTypes, pCallbackData);
+}
+
+__attribute__((visibility("default")))
+VKAPI_ATTR VkResult VKAPI_CALL
+vkSetDebugUtilsObjectNameEXT(VkDevice device, const VkDebugUtilsObjectNameInfoEXT* pNameInfo)
+{
+    static _Atomic(PFN_vkSetDebugUtilsObjectNameEXT) s_fn;
+    PFN_vkSetDebugUtilsObjectNameEXT fn = atomic_load_explicit(&s_fn, memory_order_relaxed);
+    if (!fn) {
+        fn = (PFN_vkSetDebugUtilsObjectNameEXT)rn_shim_resolve_dev(device, "vkSetDebugUtilsObjectNameEXT");
+        if (fn)
+            atomic_store_explicit(&s_fn, fn, memory_order_relaxed);
+    }
+    if (!fn) return VK_SUCCESS;
+    return fn(device, pNameInfo);
+}
+
+__attribute__((visibility("default")))
+VKAPI_ATTR VkResult VKAPI_CALL
+vkSetDebugUtilsObjectTagEXT(VkDevice device, const VkDebugUtilsObjectTagInfoEXT* pTagInfo)
+{
+    static _Atomic(PFN_vkSetDebugUtilsObjectTagEXT) s_fn;
+    PFN_vkSetDebugUtilsObjectTagEXT fn = atomic_load_explicit(&s_fn, memory_order_relaxed);
+    if (!fn) {
+        fn = (PFN_vkSetDebugUtilsObjectTagEXT)rn_shim_resolve_dev(device, "vkSetDebugUtilsObjectTagEXT");
+        if (fn)
+            atomic_store_explicit(&s_fn, fn, memory_order_relaxed);
+    }
+    if (!fn) return VK_SUCCESS;
+    return fn(device, pTagInfo);
+}
+
+__attribute__((visibility("default")))
+VKAPI_ATTR void VKAPI_CALL
+vkQueueBeginDebugUtilsLabelEXT(VkQueue queue, const VkDebugUtilsLabelEXT* pLabelInfo)
+{
+    static _Atomic(PFN_vkQueueBeginDebugUtilsLabelEXT) s_fn;
+    PFN_vkQueueBeginDebugUtilsLabelEXT fn = atomic_load_explicit(&s_fn, memory_order_relaxed);
+    if (!fn) {
+        fn = (PFN_vkQueueBeginDebugUtilsLabelEXT)rn_shim_resolve_dev(VK_NULL_HANDLE, "vkQueueBeginDebugUtilsLabelEXT");
+        if (fn)
+            atomic_store_explicit(&s_fn, fn, memory_order_relaxed);
+    }
+    if (fn) fn(queue, pLabelInfo);
+}
+
+__attribute__((visibility("default")))
+VKAPI_ATTR void VKAPI_CALL
+vkQueueEndDebugUtilsLabelEXT(VkQueue queue)
+{
+    static _Atomic(PFN_vkQueueEndDebugUtilsLabelEXT) s_fn;
+    PFN_vkQueueEndDebugUtilsLabelEXT fn = atomic_load_explicit(&s_fn, memory_order_relaxed);
+    if (!fn) {
+        fn = (PFN_vkQueueEndDebugUtilsLabelEXT)rn_shim_resolve_dev(VK_NULL_HANDLE, "vkQueueEndDebugUtilsLabelEXT");
+        if (fn)
+            atomic_store_explicit(&s_fn, fn, memory_order_relaxed);
+    }
+    if (fn) fn(queue);
+}
+
+__attribute__((visibility("default")))
+VKAPI_ATTR void VKAPI_CALL
+vkQueueInsertDebugUtilsLabelEXT(VkQueue queue, const VkDebugUtilsLabelEXT* pLabelInfo)
+{
+    static _Atomic(PFN_vkQueueInsertDebugUtilsLabelEXT) s_fn;
+    PFN_vkQueueInsertDebugUtilsLabelEXT fn = atomic_load_explicit(&s_fn, memory_order_relaxed);
+    if (!fn) {
+        fn = (PFN_vkQueueInsertDebugUtilsLabelEXT)rn_shim_resolve_dev(VK_NULL_HANDLE, "vkQueueInsertDebugUtilsLabelEXT");
+        if (fn)
+            atomic_store_explicit(&s_fn, fn, memory_order_relaxed);
+    }
+    if (fn) fn(queue, pLabelInfo);
+}
+
+__attribute__((visibility("default")))
+VKAPI_ATTR void VKAPI_CALL
+vkCmdBeginDebugUtilsLabelEXT(VkCommandBuffer commandBuffer, const VkDebugUtilsLabelEXT* pLabelInfo)
+{
+    static _Atomic(PFN_vkCmdBeginDebugUtilsLabelEXT) s_fn;
+    PFN_vkCmdBeginDebugUtilsLabelEXT fn = atomic_load_explicit(&s_fn, memory_order_relaxed);
+    if (!fn) {
+        fn = (PFN_vkCmdBeginDebugUtilsLabelEXT)rn_shim_resolve_dev(VK_NULL_HANDLE, "vkCmdBeginDebugUtilsLabelEXT");
+        if (fn)
+            atomic_store_explicit(&s_fn, fn, memory_order_relaxed);
+    }
+    if (fn) fn(commandBuffer, pLabelInfo);
+}
+
+__attribute__((visibility("default")))
+VKAPI_ATTR void VKAPI_CALL
+vkCmdEndDebugUtilsLabelEXT(VkCommandBuffer commandBuffer)
+{
+    static _Atomic(PFN_vkCmdEndDebugUtilsLabelEXT) s_fn;
+    PFN_vkCmdEndDebugUtilsLabelEXT fn = atomic_load_explicit(&s_fn, memory_order_relaxed);
+    if (!fn) {
+        fn = (PFN_vkCmdEndDebugUtilsLabelEXT)rn_shim_resolve_dev(VK_NULL_HANDLE, "vkCmdEndDebugUtilsLabelEXT");
+        if (fn)
+            atomic_store_explicit(&s_fn, fn, memory_order_relaxed);
+    }
+    if (fn) fn(commandBuffer);
+}
+
+__attribute__((visibility("default")))
+VKAPI_ATTR void VKAPI_CALL
+vkCmdInsertDebugUtilsLabelEXT(VkCommandBuffer commandBuffer, const VkDebugUtilsLabelEXT* pLabelInfo)
+{
+    static _Atomic(PFN_vkCmdInsertDebugUtilsLabelEXT) s_fn;
+    PFN_vkCmdInsertDebugUtilsLabelEXT fn = atomic_load_explicit(&s_fn, memory_order_relaxed);
+    if (!fn) {
+        fn = (PFN_vkCmdInsertDebugUtilsLabelEXT)rn_shim_resolve_dev(VK_NULL_HANDLE, "vkCmdInsertDebugUtilsLabelEXT");
+        if (fn)
+            atomic_store_explicit(&s_fn, fn, memory_order_relaxed);
+    }
+    if (fn) fn(commandBuffer, pLabelInfo);
 }

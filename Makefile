@@ -973,6 +973,48 @@ build/wsi_darwin_metal_test: tests/host/wsi_darwin_metal_test.m mesa-bridge/src/
 test-wsi-darwin-metal: build/wsi_darwin_metal_test
 	./build/wsi_darwin_metal_test
 
+build/vk_loader_mock_icd.dylib: tests/host/vk_loader_mock_icd.c
+	@mkdir -p build
+	clang -std=c11 -O2 -Wall -Wextra -Werror -dynamiclib -arch x86_64 -mmacosx-version-min=12.0 -fvisibility=hidden \
+		-DMOCK_KIND=0 -Ibuild/toolchain/vulkan-headers/include $< -o $@
+	$(call SIGN,$@)
+
+build/vk_loader_mock_fallback.dylib: tests/host/vk_loader_mock_icd.c
+	@mkdir -p build
+	clang -std=c11 -O2 -Wall -Wextra -Werror -dynamiclib -arch x86_64 -mmacosx-version-min=12.0 -fvisibility=hidden \
+		-DMOCK_KIND=1 -Ibuild/toolchain/vulkan-headers/include $< -o $@
+	$(call SIGN,$@)
+
+build/vk_loader_shim_test: tests/host/vk_loader_shim_test.c
+	@mkdir -p build
+	clang -std=c11 -O2 -Wall -Wextra -Werror -arch x86_64 -mmacosx-version-min=12.0 \
+		-Ibuild/toolchain/vulkan-headers/include $< -ldl -o $@
+
+.PHONY: test-vk-loader-shim
+test-vk-loader-shim: $(OUT)/libvulkan.1.dylib build/vk_loader_mock_icd.dylib build/vk_loader_mock_fallback.dylib build/vk_loader_shim_test
+	./build/vk_loader_shim_test "$(abspath $(OUT)/libvulkan.1.dylib)" "$(abspath build/vk_loader_mock_icd.dylib)" "$(abspath build/vk_loader_mock_fallback.dylib)"
+
+.PHONY: vk-global-status vk-global-install vk-global-install-user vk-global-uninstall vk-global-probe
+vk-global-status:
+	bash scripts/rn_vulkan_global.sh status
+
+vk-global-install: $(OUT)/libvulkan.1.dylib
+	bash scripts/rn_vulkan_global.sh install --loader "$(abspath $(OUT)/libvulkan.1.dylib)"
+
+vk-global-install-user: $(OUT)/libvulkan.1.dylib
+	bash scripts/rn_vulkan_global.sh install --user --loader "$(abspath $(OUT)/libvulkan.1.dylib)"
+
+vk-global-uninstall:
+	bash scripts/rn_vulkan_global.sh uninstall
+
+build/vk_global_passthrough_probe: tools/vk_global_passthrough_probe.m
+	@mkdir -p build
+	clang -O2 -Wall -Wextra -fobjc-arc -arch x86_64 -mmacosx-version-min=12.0 \
+		-Ibuild/toolchain/vulkan-headers/include $< -framework Cocoa -framework QuartzCore -ldl -o $@
+
+vk-global-probe: build/vk_global_passthrough_probe
+	./build/vk_global_passthrough_probe
+
 # CoreSimulator translation cache fixture. Runs on macOS without Metal or a GPU driver.
 AIR_SIM_TEST_DIR := build/air-sim-resource-cache-test
 AIR_SIM_TEST_LIB := $(AIR_SIM_TEST_DIR)/librn_air2spirv.dylib
