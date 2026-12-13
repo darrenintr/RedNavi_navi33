@@ -37,5 +37,61 @@ inline Action inspect(const Input &i) {
     return Action::ResetLegacyQueue;
 }
 
+// Snapshot of the first unfinished GPU work item observed during a syncobj wait.
+struct PendingWork {
+    uint32_t ring = 0u;
+    uint32_t seq = 0u;
+    uint32_t owner = 0u;
+    uint32_t fence = 0u;
+    bool hasWork = false;
+    bool hasFence = false;  // true when `fence` is directly read from the local fence page
+};
+
+// Tracks whether a syncobj wait has made zero GPU fence progress for at least `hangMs`
+// across a single long wait OR consecutive retries on the same pending work (e.g. an 8s
+// submit wait followed by a 1s recovery wait). Pure policy: no locks, no allocation.
+struct SyncStallTracker {
+    uint32_t ring = 0u;
+    uint32_t seq = 0u;
+    uint32_t owner = 0u;
+    uint32_t fence = 0u;
+    uint64_t sinceNs = 0u;
+    bool active = false;
+    bool reported = false;
+
+    void reset() {
+        ring = seq = owner = fence = 0u;
+        sinceNs = 0u;
+        active = false;
+        reported = false;
+    }
+
+    bool checkStalled(const PendingWork &w, uint64_t nowNs, uint32_t hangMs) {
+        if (!w.hasWork || hangMs == 0u) {
+            reset();
+            return false;
+        }
+        const bool same = active && ring == w.ring && seq == w.seq &&
+                          owner == w.owner && (!w.hasFence || fence == w.fence);
+        if (!same) {
+            ring = w.ring;
+            seq = w.seq;
+            owner = w.owner;
+            fence = w.fence;
+            sinceNs = nowNs;
+            active = true;
+            reported = false;
+            return false;
+        }
+        if (reported) return false;
+        const uint64_t elapsedMs = nowNs >= sinceNs ? (nowNs - sinceNs) / 1000000ull : 0ull;
+        if (elapsedMs >= hangMs) {
+            reported = true;
+            return true;
+        }
+        return false;
+    }
+};
+
 }  // namespace rn_queue_hang
 #endif

@@ -134,6 +134,27 @@ class QueueHangGateSourceTests(unittest.TestCase):
         va_unmap = self.case("case RN_UC_VA_UNMAP:", "case RN_UC_INFO_QUERY:")
         self.assertLess(va_unmap.index("dmaStalled && !gpuIdleLocked()"), va_unmap.index("unmapSlot("))
 
+    def test_syncobj_wait_hooks_hang_snapshot_and_policy_gated_reset(self):
+        wait = self.case("case RN_UC_SYNCOBJ_WAIT:", "case RN_UC_SYNCOBJ_RESET:")
+        self.assertIn("checkSyncobjWaitHang(", wait)
+        self.assertIn("syncStall.reset();", wait)
+
+        helper = self.case("IOReturn checkSyncobjWaitHang(", "void wakeWaiters()")
+        self.assertIn("logGpuHangSnapshot(", helper)
+        self.assertIn("rn_queue_hang::inspect", helper)
+        branch = helper[helper.index("Action::ReportTimeout"):helper.index("uint32_t info[4]")]
+        self.assertIn("dmaStalled = true;", branch)
+        self.assertIn("publishNavi33QueueStall(", branch)
+        self.assertIn("resetNavi33Ring(", helper)
+
+        mtl = (ROOT / "RedNaviMTL/compute.m").read_text(encoding="utf-8")
+        report_start = mtl.index("static void rn_hang_report(")
+        report_end = mtl.index("static rn_vk_image *rn_display_vram_get", report_start)
+        report = mtl[report_start:report_end]
+        self.assertIn('"/private/var/tmp"', report)
+        self.assertIn("os_log_fault(", report)
+        self.assertIn("rn_hang_summary(", report)
+
     def test_policy_header_has_no_driver_dependency(self):
         text = POLICY.read_text(encoding="utf-8")
         for forbidden in ("IOKit", "IOService", "kern_probe", "gfx11.h"):

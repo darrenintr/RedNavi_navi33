@@ -9,6 +9,49 @@ int main() {
     assert(inspect({}) == Action::ResetLegacyQueue);
     // A timeout establishes neither DMA quiescence nor that work was dropped.
     assert(inspect({Card::Navi33}) == Action::ReportTimeout);
+    assert(inspect({Card::Navi33, true}) == Action::ResetLegacyQueue);
+
+    // SyncStallTracker: tracks stuck RN_UC_SYNCOBJ_WAIT fences across wait slices (e.g. 8s + 1s).
+    {
+        SyncStallTracker st{};
+        const uint64_t t0 = 10000000000ull;
+        const PendingWork none{};
+        assert(!st.checkStalled(none, t0, 8000u));
+        assert(!st.active);
+
+        PendingWork w{};
+        w.ring = 1u;
+        w.seq = 0x80000005u;
+        w.owner = 7u;
+        w.fence = 0x80000004u;
+        w.hasWork = true;
+        w.hasFence = true;
+
+        // First observation arms the timer.
+        assert(!st.checkStalled(w, t0, 8000u));
+        assert(st.active && !st.reported);
+
+        // 7999 ms into the first 8s vkWaitForFences slice: still below hangMs, stays armed.
+        assert(!st.checkStalled(w, t0 + 7999000000ull, 8000u));
+        assert(st.active && !st.reported);
+
+        // Next call (recovery_wait) crosses 8000 ms on the same (ring, seq, owner, fence): fires once.
+        assert(st.checkStalled(w, t0 + 8000000000ull, 8000u));
+        assert(st.reported);
+
+        // Subsequent polls on the exact same wedged fence do not re-fire.
+        assert(!st.checkStalled(w, t0 + 9000000000ull, 8000u));
+
+        // If the hardware fence advances, progress resets the stall window.
+        w.fence = 0x80000005u;
+        assert(!st.checkStalled(w, t0 + 9001000000ull, 8000u));
+        assert(st.active && !st.reported);
+
+        // Explicit reset after queue recovery allows a later hang to trigger again.
+        st.reset();
+        assert(!st.checkStalled(w, t0 + 10000000000ull, 8000u));
+        assert(st.checkStalled(w, t0 + 18000000000ull, 8000u));
+    }
 
     // Hybrid fence wait policy (rn_wait_policy.h):
     // 1. Zero timeout always returns DoneTimeout immediately.

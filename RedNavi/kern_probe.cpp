@@ -1239,6 +1239,8 @@ class RedNaviProbe : public IOService {
     void navi33GartFlushWrites();
     u32 navi33RunMarker(uint64_t gpu_va, void *cpu);   // the diagnostic dispatch into a buffer the caller names
     void publishNavi33QueueStall(uint32_t seq);        // the counters of the queues that stopped making progress, as a property
+    uint64_t lastHangLogNs {0};                      // rate-limit GPU hang diagnostic IOLog snapshots (queueLock)
+    void logGpuHangSnapshot(uint32_t ring, uint32_t seq, uint32_t fence, int32_t pid, const char *creator, const char *source);
     struct DetachedBoResources {
         IOBufferMemoryDescriptor *md {nullptr};
         IOMemoryDescriptor *imported {nullptr};
@@ -2484,7 +2486,7 @@ void RedNaviProbe::navi33DcnState() {
     // Surfaces of our own (two, or three in Phase 3), sized for the largest supported EDID resolution that fits
     // comfortably in the visible VRAM pool, so live resolution switches never overflow a scanout slot.
     if (liveScanoutEnabled && liveSurface.valid && navi33VisiblePoolReady) {
-        uint32_t asyncFlip = 0;
+        uint32_t asyncFlip = 1;
         PE_parse_boot_argn("rednavi_dcn_async_flip", &asyncFlip, sizeof(asyncFlip));
         uint32_t wantSlots = asyncFlip ? rn_dcn_scanout::Queue::kMaxSlots : 2;
         PE_parse_boot_argn("rednavi_dcn_slots", &wantSlots, sizeof(wantSlots));
@@ -3962,7 +3964,7 @@ void RedNaviProbe::initNavi33SmuGovernor() {
         return;
     }
 
-    uint32_t govEnableArg = 0u;
+    uint32_t govEnableArg = 1u;
     uint32_t govMinArg = rn_navi33::smu_governor::kDefaultFloorMhz;
     uint32_t govMaxArg = 0u;
     uint32_t staticGfxMaxArg = 0u;
@@ -6000,6 +6002,7 @@ class IOAccelRedNaviClient : public IOUserClient {
     uint32_t vcnLostFrom {1}, vcnLostTo {0};       // the same for the VCN unified queue (numbers with 0xc0000000)
     uint32_t sdmaLostFrom {1}, sdmaLostTo {0};     // the same for the SDMA queue (numbers with 0x40000000)
     rn_navi33::hang_recovery::ClientResetState resetState {};
+    rn_queue_hang::SyncStallTracker syncStall {};   // tracks stuck RN_UC_SYNCOBJ_WAIT fences across wait slices (guarded by `lock`)
     bool controlOnly {false};                      // RN_UC_TYPE_CONTROL: metadata/scanout client without VMID or GART fence page
     bool retainedOwner {false};                    // true when attached to RedNaviAccel2 with a retained RedNaviProbe gpuOwner
     int32_t clientPid {0};                         // parsed from IOUserClientCreator for per-process Activity Monitor GPU accounting
@@ -6700,6 +6703,82 @@ class IOAccelRedNaviClient : public IOUserClient {
             }
         }
         return false;
+    }
+
+    __attribute__((noinline))
+    rn_queue_hang::PendingWork findPendingSyncWork(const uint32_t *handles, const uint64_t *points, uint32_t count) {
+        rn_queue_hang::PendingWork best{};
+        for (uint32_t i = 0; i < count; i++) {
+            Syncobj *s = findSync(handles[i]);
+            if (!s) continue;
+            const uint64_t pt = points ? points[i] : 0;
+            if (isDone(*s, pt)) continue;
+            uint32_t seq = 0, owner = 0;
+            if (pt == 0) {
+                seq = s->binSeq;
+                owner = s->binOwner;
+            } else {
+                for (uint32_t k = 0; k < s->npend; k++) {
+                    if (s->pend[k].point >= pt && !workDone(s->pend[k].owner, s->pend[k].seq)) {
+                        seq = s->pend[k].seq;
+                        owner = s->pend[k].owner;
+                        break;
+                    }
+                }
+            }
+            if (seq == 0) continue;
+            const uint32_t r = seqRing(seq);
+            const bool local = (owner == 0 || owner == ownerTag);
+            rn_queue_hang::PendingWork cand{};
+            cand.ring = r;
+            cand.seq = seq;
+            cand.owner = local ? ownerTag : owner;
+            cand.fence = local ? fenceWord(r) : 0u;
+            cand.hasWork = true;
+            cand.hasFence = local;
+            if (local) return cand;
+            if (!best.hasWork) best = cand;
+        }
+        return best;
+    }
+
+    // Detects a wedged GPU ring during RN_UC_SYNCOBJ_WAIT (the path RADV vkWaitForFences uses),
+    // logs a live hardware snapshot into IOLog/IORegistry, and invokes ring reset when permitted
+    // by rn_queue_hang::inspect(). Kept noinline so externalMethod() stays within the 2048 B stack cap.
+    __attribute__((noinline))
+    IOReturn checkSyncobjWaitHang(const uint32_t *handles, const uint64_t *points, uint32_t count, bool *didReset) {
+        *didReset = false;
+        const rn_queue_hang::PendingWork pending = findPendingSyncWork(handles, points, count);
+        if (!syncStall.checkStalled(pending, rn_now_ns(), gpuOwner->hangMs)) return kIOReturnSuccess;
+        captureClientCreator();
+        gpuOwner->logGpuHangSnapshot(pending.ring, pending.seq, pending.fence, clientPid, clientCreator, "syncobj_wait");
+        const auto action = rn_queue_hang::inspect({
+            gpuOwner->navi33Card ? rn_queue_hang::Card::Navi33 : rn_queue_hang::Card::Navi32,
+            gpuOwner->navi33HangResetEnabled
+        });
+        if (action == rn_queue_hang::Action::ReportTimeout) {
+            dmaStalled = true;
+            RNLockGuard q(gpuOwner->queueLock);
+            gpuOwner->navi33QueueStalls++;
+            gpuOwner->publishNavi33QueueStall(pending.seq);
+            return kIOReturnTimeout;
+        }
+        uint32_t info[4] {};
+        IOLockLock(gpuOwner->queueLock);
+        const int rr = gpuOwner->navi33Card
+            ? gpuOwner->resetNavi33Ring(pending.ring, info)
+            : (pending.ring == 1u ? gpuOwner->resetGfxQueue(info)
+               : (pending.ring == 0u ? gpuOwner->resetQueue(info) : -ENOTSUP));
+        IOLockUnlock(gpuOwner->queueLock);
+        IOLog("RedNavi: syncobj wait ring %u hung (pid=%d seq=0x%x), reset: %d (step %u)\n",
+              pending.ring, clientPid, pending.seq, rr, info[0]);
+        if (rr == 0) {
+            syncStall.reset();
+            *didReset = true;
+            return kIOReturnSuccess;
+        }
+        dmaStalled = true;
+        return kIOReturnTimeout;
     }
 
     void wakeWaiters() {
@@ -7707,6 +7786,8 @@ public:
                     const uint64_t elapsedMs = curNs >= startNs ? (curNs - startNs) / 1000000ull : 0;
                     if (!hangChecked && elapsedMs >= gpuOwner->hangMs && fenceWord(ring) == fence0) {            // no progress for the whole hang time: the queue is stuck
                         hangChecked = true;
+                        captureClientCreator();
+                        gpuOwner->logGpuHangSnapshot(ring, in->seq, fence0, clientPid, clientCreator, "wait_seq");
                         const auto action = rn_queue_hang::inspect({
                             gpuOwner->navi33Card ? rn_queue_hang::Card::Navi33 : rn_queue_hang::Card::Navi32,
                             gpuOwner->navi33HangResetEnabled
@@ -8018,6 +8099,7 @@ public:
                     }
                     if (bad || noWork) { rc = kIOReturnBadArgument; break; }       // as drm_syncobj_array_wait_timeout: an object nothing was ever attached to is an error unless the caller waits for a submit
                     if (all ? nDone == in->count : nDone > 0) {
+                        syncStall.reset();
                         rn_uc_syncobj_wait_result *o = static_cast<rn_uc_syncobj_wait_result *>(args->structureOutput);
                         memset(o, 0, sizeof(*o));
                         o->first_signaled = first == 0xffffffffu ? 0 : first;
@@ -8025,11 +8107,25 @@ public:
                         rc = kIOReturnSuccess;
                         break;
                     }
+                    if (!availOnly && timeoutNs > 0) {
+                        bool didReset = false;
+                        const IOReturn hr = checkSyncobjWaitHang(in->handles, in->points, in->count, &didReset);
+                        if (hr == kIOReturnTimeout) { rc = kIOReturnTimeout; break; }
+                        if (didReset) continue;
+                    }
                     if (forSubmit && irq.armed && !syncsIrqCapable(in->handles, in->points, in->count, false, availOnly))
                         irq.armed = false;
                     const bool noSpin = !irq.armed && syncsWaitVcn(in->handles, in->points, in->count);
                     const IOReturn wr = waitStep(startNs, timeoutNs, &irq, shareHeld, noSpin);
-                    if (wr != kIOReturnSuccess) { rc = wr; break; }
+                    if (wr != kIOReturnSuccess) {
+                        if (wr == kIOReturnTimeout && !availOnly && timeoutNs > 0) {
+                            bool didReset = false;
+                            const IOReturn hr = checkSyncobjWaitHang(in->handles, in->points, in->count, &didReset);
+                            if (hr == kIOReturnSuccess && didReset) continue;
+                        }
+                        rc = wr;
+                        break;
+                    }
                 }
             }
             break;
@@ -10832,6 +10928,47 @@ void RedNaviProbe::publishNavi33QueueStall(uint32_t seq) {
     const char *const names[] = {"stalls", "lost", "seq", "mes_resets", "refused_resets"};
     const uint32_t vals[] = {navi33QueueStalls, navi33QueueLost, seq, navi33QueueResets, navi33ResetRefused};
     rnPublish(this, "navi33-queue-stall", names, vals, 5);
+}
+
+// Emits a rate-limited GPU hardware register snapshot into IOLog (and refreshes MMHUB/GFXHUB VM
+// fault properties) when a client wait detects a stalled ring, so post-reboot unified logs preserve
+// CP_STAT, ring pointers, and VM fault addresses even if userspace is sandboxed.
+__attribute__((noinline))
+void RedNaviProbe::logGpuHangSnapshot(uint32_t ring, uint32_t seq, uint32_t fence, int32_t pid,
+                                      const char *creator, const char *source) {
+    const bool live = navi33Card ? navi33NativeReady : gpuLive;
+    if (!live || !queueLock) return;
+    const uint64_t nowNs = rn_now_ns();
+    u32 dg[11] {};
+    u32 mm[15] {};
+    u32 gfxRptr = 0, gfxWptr = 0;
+    uint32_t hwVmid = 0;
+    uint32_t stalls = 0, compResets = 0, gfxResets = 0;
+    bool shouldLog = false;
+    IOLockLock(queueLock);
+    if (lastHangLogNs == 0 || nowNs < lastHangLogNs || (nowNs - lastHangLogNs) >= 2000000000ull) {
+        lastHangLogNs = nowNs;
+        shouldLog = true;
+        rn_compute_diag(&gpu, dg);
+        rn_gfx_ring_pointers(&gpu, &gfxRptr, &gfxWptr);
+        if (navi33Card) {
+            hwVmid = navi33VmMux.hwVmid(navi33VmLastSlot);
+            if (hwVmid >= rn_navi33::vm::kFirstVmid && hwVmid <= rn_navi33::vm::kLastVmid) {
+                rn_mmhub_vm_state(&gpu, hwVmid, mm);
+            }
+        }
+        stalls = navi33QueueStalls;
+        compResets = navi33Card ? navi33QueueResets : queueResets;
+        gfxResets = gfxQueueResets;
+    }
+    IOLockUnlock(queueLock);
+    if (!shouldLog) return;
+    if (navi33Card) publishNavi33MmhubVm();
+    IOLog("RedNavi: GPU hang (%s) ring=%u pid=%d (%s) seq=0x%x fence=0x%x cp_stat=0x%x grbm=0x%x rlc_gpm=0x%x gfx_rptr=0x%x gfx_wptr=0x%x comp_rptr=0x%x comp_wptr=0x%x comp_active=0x%x\n",
+          source ? source : "?", ring, pid, (creator && creator[0]) ? creator : "?",
+          seq, fence, dg[3], dg[9], dg[10], gfxRptr, gfxWptr, dg[0], dg[1], dg[2]);
+    IOLog("RedNavi: GPU hang faults vmid=%u gc_fault=0x%x@0x%x:%08x mm_fault=0x%x@0x%x:%08x stalls=%u resets=%u gfx_resets=%u\n",
+          hwVmid, dg[4], dg[6], dg[5], mm[3], mm[5], mm[4], stalls, compResets, gfxResets);
 }
 
 // A buffer in VRAM, from the device-local pool or, for `visible`, from the part of the aperture the CPU can reach. A visible buffer is cleared through the aperture; a device-local
@@ -15496,13 +15633,12 @@ bool RedNaviProbe::start(IOService *provider) {
     // This is not a runtime safety certification even in an opt-in build.
     const uint16_t vendorId = pci->configRead16(kIOPCIConfigVendorID);
     const uint16_t deviceId = pci->configRead16(kIOPCIConfigDeviceID);
-    uint32_t nativeSmuArg = 0;
+    uint32_t nativeSmuArg = 5u;
     // Checkpoint 5 is the last step of the ladder: it adds the GFXHUB, the
     // RS64 entry points, the MES and one bounded dispatch to checkpoint 4.
-    // The range has to include it, or the whole native path stays off and
-    // the ladder silently stops at checkpoint 4.
+    // Defaults to 5 on admitted Navi 33 (rnsmu=0 disables, rnsmu=1..5 selects rung).
+    PE_parse_boot_argn("rnsmu", &nativeSmuArg, sizeof(nativeSmuArg));
     const bool nativeInitRequested = vendorId == 0x1002u && deviceId == 0x7480u &&
-        PE_parse_boot_argn("rnsmu", &nativeSmuArg, sizeof(nativeSmuArg)) &&
         nativeSmuArg >= 1u && nativeSmuArg <= 5u;
     navi33Card = vendorId == 0x1002u && deviceId == 0x7480u;
     // The user VM of the connections (checkpoint 0.0.88). It is read here,
@@ -15565,9 +15701,8 @@ bool RedNaviProbe::start(IOService *provider) {
     { uint32_t mb = 0; if (PE_parse_boot_argn("rednavi_host_import_mb", &mb, sizeof(mb)) && mb >= 64 && mb <= 4096) hostImportBudget = static_cast<uint64_t>(mb) << 20; }
     if (hostImportBudget > boBudget) hostImportBudget = boBudget;
     queueLock = IOLockAlloc();
-    // The cross-connection sharing objects exist only when rednavi_share=1: with the arg absent no code path
-    // takes shareLock and the shared tables stay empty, so behaviour is exactly the single-connection one.
-    { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_share", &v, sizeof(v))) shareEnabled = (v == 1); }
+    // Cross-connection sharing defaults on for admitted Navi 33 (rednavi_share=0 disables); Navi 32 stays opt-in.
+    { uint32_t v = navi33Card ? 1u : 0u; PE_parse_boot_argn("rednavi_share", &v, sizeof(v)); shareEnabled = (v == 1u); }
     if (shareEnabled) {
         shareLock = IOLockAlloc();
         syncShare = static_cast<RNSyncShare *>(IOMalloc(sizeof(RNSyncShare) * kMaxSyncShare));
@@ -15582,7 +15717,7 @@ bool RedNaviProbe::start(IOService *provider) {
     { uint32_t v = 1; if (PE_parse_boot_argn("rednavi_navi33_lazy_vm_inv", &v, sizeof(v))) navi33LazyVmInv = (v != 0); }
     { uint32_t v = 1; if (PE_parse_boot_argn("rednavi_navi33_defer_map_inv", &v, sizeof(v))) navi33DeferMapInv = (v != 0); }
     { uint32_t v = 1; if (PE_parse_boot_argn("rednavi_navi33_vm_direct_pt", &v, sizeof(v))) navi33VmDirectPt = (v != 0); }
-    { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_host_import", &v, sizeof(v))) navi33HostImportEnabled = (v == 1); }
+    { uint32_t v = navi33Card ? 1u : 0u; PE_parse_boot_argn("rednavi_host_import", &v, sizeof(v)); navi33HostImportEnabled = (v == 1u); }
     navi33SharedSurfaceEnabled = navi33HostImportEnabled;
     navi33SharedSurfaceDemandOnly = true;
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_surface_share", &v, sizeof(v))) navi33SharedSurfaceEnabled = (v == 1); }
@@ -15593,8 +15728,8 @@ bool RedNaviProbe::start(IOService *provider) {
     // access does not fit is refused per import either way.
     if (navi33Card && navi33HostImportEnabled) setProperty("rednavi-host-import", kOSBooleanTrue);
     if (navi33Card && navi33SharedSurfaceEnabled) setProperty("rednavi-shared-surface", kOSBooleanTrue);
-    { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_gpu_clock", &v, sizeof(v))) gpuClockEnabled = (v == 1); }
-    { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_prt", &v, sizeof(v))) navi33PrtEnabled = (v == 1); }
+    { uint32_t v = navi33Card ? 1u : 0u; PE_parse_boot_argn("rednavi_navi33_gpu_clock", &v, sizeof(v)); gpuClockEnabled = (v == 1u); }
+    { uint32_t v = navi33Card ? 1u : 0u; PE_parse_boot_argn("rednavi_navi33_prt", &v, sizeof(v)); navi33PrtEnabled = (v == 1u); }
     { uint32_t v = 1; if (PE_parse_boot_argn("rednavi_navi33_huge_pde", &v, sizeof(v))) navi33HugePdeEnabled = (v != 0); }
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_sys_uc", &v, sizeof(v))) navi33SysUncached = (v == 1); }
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_hang_reset", &v, sizeof(v))) navi33HangResetEnabled = (v == 1); }
@@ -16327,10 +16462,10 @@ void RedNaviProbe::navi33StartMemoryAndP6(Navi33StartCtx &s) {
                 // nothing is handed out here: this only says where the pool
                 // would be. The allocator is built from it when the native
                 // path is up.
-                uint32_t vramPoolArg = 0;
-                navi33VramPoolEnabled =
-                    PE_parse_boot_argn("rednavi_navi33_vram_pool", &vramPoolArg,
-                                       sizeof(vramPoolArg)) && vramPoolArg == 1u;
+                uint32_t vramPoolArg = 1u;
+                PE_parse_boot_argn("rednavi_navi33_vram_pool", &vramPoolArg,
+                                   sizeof(vramPoolArg));
+                navi33VramPoolEnabled = (vramPoolArg == 1u);
                 rn_navi33::vram_pool::Input poolInput{};
                 poolInput.requested = navi33VramPoolEnabled;
                 poolInput.geometryVerified = stageGeometry.ok();
@@ -16426,12 +16561,12 @@ void RedNaviProbe::navi33StartMemoryAndP6(Navi33StartCtx &s) {
     [this, &s]() __attribute__((noinline)) {
         const auto &gate = s.gate;
         const auto &stageGeometry = s.stageGeometry;
-                uint32_t dmaOwnerArg = 0;
+                uint32_t dmaOwnerArg = 1u;
+                PE_parse_boot_argn("rednavi_navi33_dma_owner_probe",
+                                   &dmaOwnerArg, sizeof(dmaOwnerArg));
                 const bool dmaOwnerRequested =
                     gate.status == rn_navi33::p6_psp::Status::NeedsVerifiedFirmware &&
                     stageGeometry.ok() &&
-                    PE_parse_boot_argn("rednavi_navi33_dma_owner_probe",
-                                       &dmaOwnerArg, sizeof(dmaOwnerArg)) &&
                     dmaOwnerArg == 1u;
                 uint32_t dmaMappingError = 0;
                 const bool dmaOwnerPrepared =
@@ -20999,7 +21134,7 @@ void RedNaviProbe::navi33StartNativeCompute(Navi33StartCtx &s, RNNativeInitGuard
                     bool gfxHubReady = false;
                     bool workspaceReady = false;
                     bool doorbellReady = false;
-                    uint32_t mesStep = 0;
+                    uint32_t mesStep = 5u;
                     PE_parse_boot_argn("rednavi_navi33_native_mes_step",
                                        &mesStep, sizeof(mesStep));
                     if (mesStep > 5u) mesStep = 5u;
@@ -21500,7 +21635,7 @@ void RedNaviProbe::navi33StartNativeCompute(Navi33StartCtx &s, RNNativeInitGuard
                         // card draws 54 W at the socket doing nothing (RX 7600, 2026-12-05).
                         // Opt-in: rednavi_navi33_gfx_cg=1 (the flag set a Linux capture of this card
                         // shows in the registers) or 2 (the set soc21.c gives GC 11.0.2).
-                        uint32_t gfxCgArg = 0;
+                        uint32_t gfxCgArg = 1u;
                         PE_parse_boot_argn("rednavi_navi33_gfx_cg", &gfxCgArg, sizeof(gfxCgArg));
                         const uint32_t gfxCgFlags = rn_navi33::gfx_cg::flagsForBootArg(gfxCgArg);
                         if (gfxQueueOk && gfxCgFlags) {
@@ -24668,8 +24803,9 @@ void RedNaviProbe::navi33TryStartVcn(const rn_navi33::RuntimeReport &check,
                                      uint64_t p71RingGpuVa, uint64_t p71CmdGpuVa,
                                      uint64_t p71FenceGpuVa, uint64_t stageGpuVa,
                                      uint64_t gartStart, uint64_t gartEnd) {
-    uint32_t vcnArg = 0u;
-    const bool requested = PE_parse_boot_argn("rednavi_navi33_vcn", &vcnArg, sizeof(vcnArg)) && vcnArg == 1u;
+    uint32_t vcnArg = 1u;
+    PE_parse_boot_argn("rednavi_navi33_vcn", &vcnArg, sizeof(vcnArg));
+    const bool requested = (vcnArg == 1u);
 
     rn_navi33::vcn::Input in{};
     in.requested = requested;

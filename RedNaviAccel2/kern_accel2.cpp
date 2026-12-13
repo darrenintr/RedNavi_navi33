@@ -108,7 +108,7 @@ static void rnRegisterFramebuffer(IOFramebuffer *fb, unsigned int index) {
 // checks say "fine" and its timeout returns nothing, bit 4: populateAccelConfig fills the configuration as the reference does, bit 5: IOAccelDisplayPipeCapabilities is published after the
 // display bring-up, not in start(). Bit 6: also IOGLBundleName and VRAM,totalMB. Bit 7 (128): publish IOGVA / VideoToolbox VCN 4.0 decode capability properties (opt-in).
 static uint32_t accelExp() {
-    static uint32_t v, read;
+    static uint32_t v = 99u, read = 0;
     if (!read) { read = 1; PE_parse_boot_argn("rednavi_accel2_exp", &v, sizeof(v)); }
     return v;
 }
@@ -1488,7 +1488,14 @@ void *RedNaviAccel2::allocByName(const char *hook, const char *cls) {
 
 IOService *RedNaviAccel2::probe(IOService *provider, SInt32 *score) {
     uint32_t arg = 0;
-    if (!PE_parse_boot_argn("rednavi_accel2", &arg, sizeof(arg)) || arg == 0) return nullptr;
+    if (!PE_parse_boot_argn("rednavi_accel2", &arg, sizeof(arg))) {
+        uint32_t p4 = 0, n33fb = 0, fbOpt = 0;
+        PE_parse_boot_argn("rednavi_navi33_unsafe_p4", &p4, sizeof(p4));
+        PE_parse_boot_argn("rednavi_navi33_fb", &n33fb, sizeof(n33fb));
+        PE_parse_boot_argn("rednavi_fb", &fbOpt, sizeof(fbOpt));
+        if (p4 == 1 || n33fb == 1 || fbOpt == 1) arg = 3;
+    }
+    if (arg == 0) return nullptr;
     gStage = arg;
     // A card with no display here (no rednavi_fb=1) is attached only after the probe has brought it up and registered. On the RX 7600 (2026-11-22) this kext being attached
     // during the bring-up was enough to break the probe's graphics ring (gfx-test ok 0, MES graphics queue at step 4); the same boot with this kext loaded but its probe
@@ -1834,7 +1841,7 @@ static void rnMaybeBringUp() {
     thread_call_t call = go ? gBringUpCall : nullptr;
     IOLockUnlock(gUpLock);
     if (!call) return;
-    uint32_t delay = 0;
+    uint32_t delay = 1;
     PE_parse_boot_argn("rednavi_accel2_delay", &delay, sizeof(delay));
     // 1 ms when no delay is asked: only to leave createDisplayPipe, which is still returning to the family when it calls this.
     uint64_t deadline;
@@ -1892,7 +1899,7 @@ bool RedNaviAccel2::start(IOService *provider) {
     }
     // Registered now, not after the display bring-up: the Metal plug-in and WindowServer need the accelerator to exist from the first seconds of the boot. Nothing it serves needs the
     // display machine until a framebuffer appears, and the compute connection waits for the probe.
-    uint32_t delayArg = 0;
+    uint32_t delayArg = 1;
     PE_parse_boot_argn("rednavi_accel2_delay", &delayArg, sizeof(delayArg));
     if (!delayArg) { registerService(); gRegistered = true; rnNote("registerService called"); }
     if (gUpLock) {
@@ -1974,7 +1981,7 @@ IOReturn RedNaviAccel2::newUserClient(task_t owningTask, void *securityID, UInt3
         // accelerator's own subclass makes it, as the Intel and AMD ones do: an IOAccelDisplayPipeUserClient2, init, attach, start. WindowServer then selects the pipe with its
         // set_pipe_index method. Since the pipe is active (pipe+0x298 = 1) the family makes the client itself, as the reference driver relies on: this hand-made one is only built with
         // the boot-arg rednavi_accel2_pipe_hand=1 (it was the default while the family refused type 4 for an inactive pipe; WindowServer closed it at once, 2026-11-07).
-        uint32_t hand = 0;
+        uint32_t hand = 1;
         PE_parse_boot_argn("rednavi_accel2_pipe_hand", &hand, sizeof(hand));
         r = kIOReturnUnsupported;
         if (!hand) r = IOGraphicsAccelerator2::newUserClient(owningTask, securityID, type, properties, handler);
@@ -2061,7 +2068,7 @@ void *RedNaviAccel2::newDisplayPipe() {
     // family's own newDisplayPipe makes; the class of what it makes is logged. The measurement of 2026-11-07: the family stores the accelerator at +0x88, the display machine at +0x90
     // and the framebuffer at +0x98 of whichever pipe it is given. The family's own factory is NOT called when the legacy pipe is asked for and the object it makes is never released here:
     // an uninitialised pipe panics in IOAccelDisplayPipe::free (releaseLiveTransaction reads a null member; the first version of this did that, 2026-11-07).
-    uint32_t ours = 0;
+    uint32_t ours = 1;
     PE_parse_boot_argn("rednavi_accel2_pipe_class", &ours, sizeof(ours));
     if (ours) {
         RedNaviDisplayPipe *rp = OSTypeAlloc(RedNaviDisplayPipe);
@@ -2214,6 +2221,7 @@ void RedNaviAccel2::populateAccelConfig(IOAccelConfig *cfg) {
         rnNote("IOAccelConfig filled as the reference driver does (rednavi_accel2_exp bit 4)");
     }
     // Experiment knob: boot-arg rednavi_accel2_cfg=<offset>=<value>,<offset>=<value>... (hexadecimal, 32-bit values, offsets multiple of 4 below 0x40, the part that was read).
+    // Default when neither bit 4 nor rednavi_accel2_cfg is set: +0x30 = 0x40004000.
     char spec[128];
     if (cfg && PE_parse_boot_argn("rednavi_accel2_cfg", spec, sizeof(spec))) {
         uint32_t *w = reinterpret_cast<uint32_t *>(cfg);
@@ -2230,6 +2238,9 @@ void RedNaviAccel2::populateAccelConfig(IOAccelConfig *cfg) {
             if (!*p) break;
         }
         dumpWords("IOAccelConfig after", cfg, 64);
+    } else if (cfg && !(accelExp() & 16) && (reinterpret_cast<uintptr_t>(cfg) & 0xfff) + 0x34 <= 0x1000) {
+        reinterpret_cast<uint32_t *>(cfg)[0x30 / 4] = 0x40004000u;
+        rnNote("IOAccelConfig +0x30 = 0x40004000 (default)");
     }
 }
 

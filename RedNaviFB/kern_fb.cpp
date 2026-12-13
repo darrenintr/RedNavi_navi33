@@ -44,7 +44,7 @@ typedef rn_navi33::fb::Mode RNFbMode;
 // driver ('wsrv' 1, power through handleEvent, colour and display attributes of the connection), bit 4: vertical blank interrupts with a timer synchronized to DCN when available, bit 5: getVRAMRange gives the
 // whole aperture and setApertureEnable succeeds.
 static uint32_t fbExp() {
-    static uint32_t v, read;
+    static uint32_t v = 24u, read = 0;
     if (!read) { read = 1; PE_parse_boot_argn("rednavi_fb_exp", &v, sizeof(v)); }
     return v;
 }
