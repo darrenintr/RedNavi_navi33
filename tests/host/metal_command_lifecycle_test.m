@@ -3976,6 +3976,8 @@ static RedNaviMTLBuffer *rn_test_range_buffer(NSUInteger length, uintptr_t tag) 
     return buffer;
 }
 
+#include "metal_nocopy_scatter_test.h"
+
 static void test_blit_run_boundaries(void) {
     RedNaviMTLBuffer *src = rn_test_range_buffer(128, 0x8510), *dst = rn_test_range_buffer(128, 0x8520);
     RedNaviMTLCommandBuffer *cb = rn_test_command_buffer();
@@ -9449,6 +9451,7 @@ int main(int argc, char **argv, char **envp) {
         test_sync_dependency_contract();
         test_frame_hazard_matrix();
         test_blit_run_boundaries();
+        test_imported_nocopy_scatter();
         test_buffer_range_hazards();
         test_buffer_reservation_lifetime();
         test_large_buffer_range_hazards();

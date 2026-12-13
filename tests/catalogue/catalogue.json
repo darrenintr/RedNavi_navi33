@@ -2814,6 +2814,22 @@
       "classification_basis": "python invocation of the make test recipe, verbatim"
     },
     {
+      "id": "host.py.wsi_mailbox_test",
+      "area": "sync",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 tests/host/wsi_mailbox_test.py"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
       "id": "metalhost.pipeline-trace",
       "area": "metal-api",
       "kinds": [

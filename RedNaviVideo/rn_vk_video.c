@@ -23,6 +23,8 @@
 #include <unistd.h>
 
 #if defined(RN_HAVE_FFMPEG_HEADERS) && RN_HAVE_FFMPEG_HEADERS
+#include "rn_video_xfer_profile.h"
+#include <time.h>
 #include <vulkan/vulkan.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/buffer.h>
@@ -365,6 +367,7 @@ struct rn_vk_video_session {
 
     // Dedicated transfer state (independent of decode lock for decode/download overlap)
     pthread_mutex_t       xfer_lock;
+    rn_video_xfer_profile_t *xfer_profile;
     AVFrame              *xfer_sw_frame;
     VkCommandPool         xfer_pool;
     VkCommandBuffer       xfer_cmd;
@@ -388,6 +391,51 @@ struct rn_vk_video_session {
     uint32_t              shared_surf_ids[256];
     uint32_t              shared_surf_id_count;
 };
+
+// RN_PROFILE_VIDEO_XFER=1: per-session host wall times, not GPU timestamps.
+// No clocks by default, no printing or sorting while a transfer is in flight.
+static inline uint64_t rn_video_xfer_now(const rn_vk_video_session_t *s) {
+    if (!s->xfer_profile) return 0;
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static inline void rn_video_xfer_mark(rn_vk_video_session_t *s, enum rn_video_stage stage,
+                                      uint64_t begin, int failed) {
+    if (!begin) return;
+    uint64_t end = rn_video_xfer_now(s);
+    if (end >= begin) rn_video_metric_record(&s->xfer_profile->stage[stage], end - begin, failed);
+}
+
+static void rn_video_xfer_report(rn_vk_video_session_t *s) {
+    if (!s->xfer_profile) return;
+    static const char *const stages[RN_VIDEO_STAGE_COUNT] = {
+        [RN_VIDEO_RESERVE_LOCK] = "reserve_lock", [RN_VIDEO_XFER_LOCK] = "xfer_lock",
+        [RN_VIDEO_DECODE_WAIT] = "decode_wait", [RN_VIDEO_QUEUE_SUBMIT] = "queue_submit",
+        [RN_VIDEO_FENCE_WAIT] = "fence_wait", [RN_VIDEO_CPU_COPY] = "cpu_copy",
+        [RN_VIDEO_FFMPEG_XFER] = "ffmpeg_xfer", [RN_VIDEO_PUBLISH] = "publish"
+    };
+    static _Atomic unsigned next_session;
+    unsigned id = atomic_fetch_add_explicit(&next_session, 1, memory_order_relaxed);
+    for (unsigned i = 0; i < RN_VIDEO_STAGE_COUNT; i++) {
+        rn_video_metric_summary_t r = rn_video_metric_summary(&s->xfer_profile->stage[i]);
+        if (!r.samples) continue;
+        fprintf(stderr, "rn_video_xfer session=%u width=%u height=%u stage=%s count=%llu "
+                        "errors=%llu samples=%u p50_ns=%llu p95_ns=%llu p99_ns=%llu\n",
+                id, s->cfg.width, s->cfg.height, stages[i],
+                (unsigned long long)r.count, (unsigned long long)r.errors, r.samples,
+                (unsigned long long)r.p50, (unsigned long long)r.p95, (unsigned long long)r.p99);
+    }
+    free(s->xfer_profile);
+}
+
+// The lock still owns the shared command pool, fence, staging and caches.
+static inline void rn_video_xfer_lock(rn_vk_video_session_t *s, enum rn_video_stage stage) {
+    uint64_t begin = rn_video_xfer_now(s);
+    pthread_mutex_lock(&s->xfer_lock);
+    rn_video_xfer_mark(s, stage, begin, 0);
+}
 
 typedef struct {
     void                         *frame_opaque;
@@ -1205,6 +1253,7 @@ int rn_vk_video_session_create(rn_vk_video_ctx_t *ctx, const rn_vk_video_config_
     s->cfg.extradata_size = 0;
     pthread_mutex_init(&s->lock, NULL);
     pthread_mutex_init(&s->xfer_lock, NULL);
+    s->xfer_profile = rn_video_xfer_profile_create(getenv("RN_PROFILE_VIDEO_XFER"));
 
     s->avctx = ctx->ff.avcodec_alloc_context3(codec);
     s->pkt = ctx->ff.av_packet_alloc();
@@ -1365,6 +1414,7 @@ void rn_vk_video_session_destroy(rn_vk_video_session_t *session) {
     session->pkt_buf = NULL;
     pthread_mutex_unlock(&session->lock);
     pthread_mutex_destroy(&session->lock);
+    rn_video_xfer_report(session);
     free(session);
 }
 
@@ -1420,10 +1470,6 @@ static void rn_plane_unref(void *opaque, uint8_t *data) {
     ref->release(ref->owner);
     free(ref);
 }
-
-static void rn_copy_plane(uint8_t *dst, size_t dst_stride,
-                          const uint8_t *src, size_t src_stride,
-                          size_t row_bytes, uint32_t rows);
 
 static int rn_video_xfer_init_locked(rn_vk_video_session_t *s) {
     if (s->xfer_vk_init) return 0;
@@ -1873,7 +1919,9 @@ static int rn_video_copy_hwframe_multi_locked(
             .pSemaphores = pre_wait_sems,
             .pValues = pre_wait_vals,
         };
+        const uint64_t decode_begin = rn_video_xfer_now(s);
         VkResult wres = ctx->vkWaitSemaphores(ctx->vk_dev, &wi, 2000000000ULL);
+        rn_video_xfer_mark(s, RN_VIDEO_DECODE_WAIT, decode_begin, wres != VK_SUCCESS);
         if (wres != VK_SUCCESS)
             return wres == VK_TIMEOUT ? -ETIMEDOUT : -EIO;
         vk_frames->lock_frame(hw_frames, vkf);
@@ -2044,12 +2092,14 @@ static int rn_video_copy_hwframe_multi_locked(
         .pSignalSemaphoreInfos = signals,
     };
 
+    const uint64_t submit_begin = rn_video_xfer_now(s);
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     if (vk_hw->lock_queue) vk_hw->lock_queue(hw_dev, tx_qf, 0);
     VkResult sub_res = ctx->vkQueueSubmit2(ctx->tx_queue, 1, &submit, s->xfer_fence);
     if (vk_hw->unlock_queue) vk_hw->unlock_queue(hw_dev, tx_qf, 0);
 #pragma clang diagnostic pop
+    rn_video_xfer_mark(s, RN_VIDEO_QUEUE_SUBMIT, submit_begin, sub_res != VK_SUCCESS);
 
     if (sub_res != VK_SUCCESS) {
         vk_frames->unlock_frame(hw_frames, vkf);
@@ -2062,7 +2112,10 @@ static int rn_video_copy_hwframe_multi_locked(
     }
     vk_frames->unlock_frame(hw_frames, vkf);
 
-    if (ctx->vkWaitForFences(ctx->vk_dev, 1, &s->xfer_fence, VK_TRUE, 2000000000ULL) != VK_SUCCESS)
+    const uint64_t fence_begin = rn_video_xfer_now(s);
+    VkResult fence_res = ctx->vkWaitForFences(ctx->vk_dev, 1, &s->xfer_fence, VK_TRUE, 2000000000ULL);
+    rn_video_xfer_mark(s, RN_VIDEO_FENCE_WAIT, fence_begin, fence_res != VK_SUCCESS);
+    if (fence_res != VK_SUCCESS)
         return -ETIMEDOUT;
     return 0;
 }
@@ -2113,7 +2166,7 @@ int rn_vk_video_shared_reserve(rn_vk_video_picture_t *picture,
                  resps[p].status != 0 && resps[p].bo_bytes != 0 && resps[p].import_token != 0);
     }
     if (ok[0] || ok[1]) {
-        pthread_mutex_lock(&picture->session->xfer_lock);
+        rn_video_xfer_lock(picture->session, RN_VIDEO_RESERVE_LOCK);
         rn_video_track_shared_surface_locked(picture->session, surf->iosurface_id);
         pthread_mutex_unlock(&picture->session->xfer_lock);
     }
@@ -2159,7 +2212,7 @@ int rn_vk_video_copy_shared_vram(rn_vk_video_picture_t *picture,
     const size_t y_row = (size_t)plan->width * bytes;
     const size_t uv_row = (size_t)plan->uv_width * 2u * bytes;
 
-    pthread_mutex_lock(&s->xfer_lock);
+    rn_video_xfer_lock(s, RN_VIDEO_XFER_LOCK);
     if (rn_video_xfer_init_locked(s) != 0) {
         pthread_mutex_unlock(&s->xfer_lock);
         return -EIO;
@@ -2215,6 +2268,7 @@ int rn_vk_video_shared_publish(rn_vk_video_picture_t *picture,
             .backing_bytes = plan->backing_bytes,
         },
     };
+    const uint64_t publish_begin = rn_video_xfer_now(picture->session);
     int ok = 1;
     for (int p = 0; p < 2; p++) {
         struct rn_uc_shared_surface_resp_v2 resp;
@@ -2224,6 +2278,7 @@ int rn_vk_video_shared_publish(rn_vk_video_picture_t *picture,
             ok = 0;
         }
     }
+    rn_video_xfer_mark(picture->session, RN_VIDEO_PUBLISH, publish_begin, !ok);
     return ok;
 }
 
@@ -2256,7 +2311,7 @@ static int rn_vk_video_transfer_picture_impl(rn_vk_video_picture_t *picture,
                                       &start, &span);
     if (layout < 0) return -EINVAL;
 
-    pthread_mutex_lock(&s->xfer_lock);
+    rn_video_xfer_lock(s, RN_VIDEO_XFER_LOCK);
     rn_video_plane_dst_t vy = {VK_NULL_HANDLE, 0, y_row};
     rn_video_plane_dst_t vuv = {VK_NULL_HANDLE, 0, uv_row};
     bool has_vram = false;
@@ -2320,8 +2375,10 @@ static int rn_vk_video_transfer_picture_impl(rn_vk_video_picture_t *picture,
                     };
                     ctx->vkInvalidateMappedMemoryRanges(ctx->vk_dev, 1, &rng);
                 }
-                rn_copy_plane(out->y_plane, out->y_stride, s->xfer_bounce_map, y_pitch, y_row, out->height);
-                rn_copy_plane(out->uv_plane, out->uv_stride, s->xfer_bounce_map + uv_off, uv_pitch, uv_row, uv_rows);
+                const uint64_t copy_begin = rn_video_xfer_now(s);
+                rn_video_copy_plane(out->y_plane, out->y_stride, s->xfer_bounce_map, y_pitch, y_row, out->height);
+                rn_video_copy_plane(out->uv_plane, out->uv_stride, s->xfer_bounce_map + uv_off, uv_pitch, uv_row, uv_rows);
+                rn_video_xfer_mark(s, RN_VIDEO_CPU_COPY, copy_begin, 0);
                 pthread_mutex_unlock(&s->xfer_lock);
                 return 0;
             }
@@ -2335,9 +2392,12 @@ static int rn_vk_video_transfer_picture_impl(rn_vk_video_picture_t *picture,
     // Fallback: FFmpeg av_hwframe_transfer_data into session's dedicated xfer_sw_frame.
     AVFrame *dst = s->xfer_sw_frame;
     int rc;
+    uint64_t ff_begin;
     if (layout == 0 || out->width != (unsigned)hw->width || out->height != (unsigned)hw->height) {
         dst->format = picture->format;
+        ff_begin = rn_video_xfer_now(s);
         rc = ff->av_hwframe_transfer_data(dst, hw, 0);
+        rn_video_xfer_mark(s, RN_VIDEO_FFMPEG_XFER, ff_begin, rc < 0);
         if (rc >= 0) {
             if (dst->format != (int)picture->format || dst->width < (int)out->width ||
                 dst->height < (int)out->height || !dst->data[0] || !dst->data[1] ||
@@ -2345,10 +2405,12 @@ static int rn_vk_video_transfer_picture_impl(rn_vk_video_picture_t *picture,
                 (size_t)dst->linesize[0] < y_row || (size_t)dst->linesize[1] < uv_row) {
                 rc = -EIO;
             } else {
-                rn_copy_plane(out->y_plane, out->y_stride, dst->data[0], (size_t)dst->linesize[0],
-                              y_row, out->height);
-                rn_copy_plane(out->uv_plane, out->uv_stride, dst->data[1], (size_t)dst->linesize[1],
-                              uv_row, uv_rows);
+                const uint64_t copy_begin = rn_video_xfer_now(s);
+                rn_video_copy_plane(out->y_plane, out->y_stride, dst->data[0], (size_t)dst->linesize[0],
+                                    y_row, out->height);
+                rn_video_copy_plane(out->uv_plane, out->uv_stride, dst->data[1], (size_t)dst->linesize[1],
+                                    uv_row, uv_rows);
+                rn_video_xfer_mark(s, RN_VIDEO_CPU_COPY, copy_begin, 0);
                 rc = 0;
             }
         }
@@ -2375,7 +2437,9 @@ static int rn_vk_video_transfer_picture_impl(rn_vk_video_picture_t *picture,
         rn_plane_unref(ref, NULL);
         goto done;
     }
+    ff_begin = rn_video_xfer_now(s);
     rc = ff->av_hwframe_transfer_data(dst, hw, 0);
+    rn_video_xfer_mark(s, RN_VIDEO_FFMPEG_XFER, ff_begin, rc < 0);
 done:
     ff->av_frame_unref(dst);
     pthread_mutex_unlock(&s->xfer_lock);
@@ -2572,14 +2636,6 @@ typedef struct {
     int                      got_frame;
 } rn_copy_frame_ctx_t;
 
-static void rn_copy_plane(uint8_t *dst, size_t dst_stride,
-                          const uint8_t *src, size_t src_stride,
-                          size_t row_bytes, uint32_t rows) {
-    for (uint32_t r = 0; r < rows; r++) {
-        memcpy(dst + (size_t)r * dst_stride, src + (size_t)r * src_stride, row_bytes);
-    }
-}
-
 static void rn_copy_frame_cb(void *user_ctx, void *frame_opaque,
                              uint32_t width, uint32_t height, uint32_t bit_depth,
                              const uint8_t *y_plane, size_t y_stride,
@@ -2594,10 +2650,10 @@ static void rn_copy_frame_cb(void *user_ctx, void *frame_opaque,
     size_t row_bytes = (size_t)copy_w * bpp;
 
     if (out->y_plane && out->y_stride >= row_bytes) {
-        rn_copy_plane(out->y_plane, out->y_stride, y_plane, y_stride, row_bytes, copy_h);
+        rn_video_copy_plane(out->y_plane, out->y_stride, y_plane, y_stride, row_bytes, copy_h);
     }
     if (out->uv_plane && out->uv_stride >= row_bytes) {
-        rn_copy_plane(out->uv_plane, out->uv_stride, uv_plane, uv_stride, row_bytes, (copy_h + 1u) / 2u);
+        rn_video_copy_plane(out->uv_plane, out->uv_stride, uv_plane, uv_stride, row_bytes, (copy_h + 1u) / 2u);
     }
     out->width = copy_w;
     out->height = copy_h;

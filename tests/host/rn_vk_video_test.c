@@ -3,6 +3,7 @@
 
 #include "rn_vk_video.h"
 #include "rn_video_layout.h"
+#include "rn_video_xfer_profile.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -170,12 +171,67 @@ static void test_import_span(void) {
     assert(rn_video_import_span(0, 0, y, 128, uv, 128, 5, 4, 10, 4096, 64, &start, &span) == 0);
 }
 
+static void test_plane_copy(void) {
+    uint8_t src[64], dst[64], expected[64];
+    for (unsigned i = 0; i < sizeof(src); i++) src[i] = (uint8_t)(i + 1);
+    // Includes odd-width P010 (Y=10, UV=12), different pitches and a tail
+    // with no padding. Compare every destination byte, including guards.
+    const size_t paths[][4] = {
+        {10, 10, 10, 4}, {12, 12, 12, 2}, {5, 8, 5, 3}, {8, 5, 5, 3},
+        {12, 12, 10, 4}, {13, 16, 12, 3}, {16, 16, 16, 4}, {5, 5, 5, 0}
+    };
+    for (size_t k = 0; k < sizeof(paths) / sizeof(paths[0]); k++) {
+        const size_t *p = paths[k];
+        memset(dst, 0xa5, sizeof(dst));
+        memset(expected, 0xa5, sizeof(expected));
+        for (size_t i = 0; i < p[3]; i++)
+            memcpy(expected + i * p[0], src + i * p[1], p[2]);
+        rn_video_copy_plane(dst, p[0], src, p[1], p[2], (uint32_t)p[3]);
+        assert(!memcmp(dst, expected, sizeof(dst)));
+    }
+    // Adjacent non-overlapping rows, but the whole ranges alias: retain
+    // the original row-wise order, not a single overlapping memcpy.
+    memcpy(dst, src, sizeof(dst));
+    rn_video_copy_plane(dst + 4, 4, dst, 4, 4, 3);
+    for (size_t i = 0; i < 16; i++) assert(dst[i] == src[i % 4]);
+    assert(!memcmp(dst + 16, src + 16, sizeof(dst) - 16));
+    // Partially overlapping rows in the same allocation must also be safe.
+    memcpy(dst, src, sizeof(dst));
+    memcpy(expected, src, sizeof(expected));
+    for (size_t i = 0; i < 3; i++) memcpy(expected + 1 + i * 8, src + i * 8, 5);
+    rn_video_copy_plane(dst + 1, 8, dst, 8, 5, 3);
+    assert(!memcmp(dst, expected, sizeof(dst)));
+}
+
+static void test_xfer_profile(void) {
+    assert(!rn_video_xfer_profile_create(NULL));
+    assert(!rn_video_xfer_profile_create(""));
+    assert(!rn_video_xfer_profile_create("0"));
+    assert(!rn_video_xfer_profile_create("10"));
+    rn_video_xfer_profile_t *p = rn_video_xfer_profile_create("1");
+    assert(p);
+    rn_video_metric_t *m = &p->stage[RN_VIDEO_FENCE_WAIT];
+    assert(rn_video_metric_summary(m).samples == 0);
+    rn_video_metric_record(m, UINT64_MAX, 1);
+    rn_video_metric_summary_t r = rn_video_metric_summary(m);
+    assert(r.samples == 1 && r.p95 == UINT64_MAX && r.errors == 1);
+    for (unsigned i = RN_VIDEO_XFER_SAMPLES; i > 0; i--)
+        rn_video_metric_record(m, i, 0);
+    r = rn_video_metric_summary(m);
+    assert(r.count == 257 && r.samples == 256 && r.errors == 1);
+    assert(r.p50 == 128 && r.p95 == 244 && r.p99 == 254);
+    assert(rn_video_metric_summary(&p->stage[RN_VIDEO_XFER_LOCK]).count == 0);
+    free(p);
+}
+
 int main(void) {
+    test_plane_copy();
+    test_xfer_profile();
     test_import_span();
     test_h264_avcc_parse();
     test_hevc_hvcc_parse();
     test_av1_av1c_parse();
     test_length_prefixed_to_annexb();
-    printf("rn_vk_video_test: all bitstream tests passed\n");
+    printf("rn_vk_video_test: bitstream, layout, plane copy and transfer timing tests passed\n");
     return 0;
 }

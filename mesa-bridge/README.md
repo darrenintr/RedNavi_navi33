@@ -26,6 +26,18 @@ with zero-copy IOSurface userptr blit and async present pipelining, also apply
 into `src/vulkan/wsi/`, and configure Meson with `-Dplatforms=macos` instead of
 `-Dplatforms=`.
 
+For a controlled A/B on the rebuilt ICD, `RN_WSI_DEFER_MAILBOX=1` opts in to
+retiring superseded MAILBOX images on the existing present worker. It requires
+async present and excludes swapchains with present-wait enabled. The default
+(unset) keeps the original submit-thread wait. Compare submit **and** acquire
+p99, frame age and drops; a faster submit alone can hide a later stall.
+After 40 consecutive 50 ms MAILBOX fence timeouts, acquire/present callers
+are notified that the swapchain is out of date. This is not a teardown deadline:
+the worker retains outstanding images and destruction can still wait for the
+GPU to finish or report device loss. Non-device-loss errors retire the chain
+and retry the wait with backoff. Run `python3 tests/host/wsi_mailbox_test.py`.
+They do not measure live GPU latency or replace the Mesa build.
+
 Build tools include Python 3.10+ with Mako, packaging and PyYAML, Meson,
 Ninja, pkg-config and `glslangValidator`. Static zstd avoids a runtime
 dependency on a package-manager directory. If pkgconf and zstd share a

@@ -90,7 +90,7 @@ ORACLES = {
 # kinds accumulate from every matching rule plus the source scan below.
 AREA_RULES = [
     (r"^rn_vm_region_cache|^rn_host_import_share", "memory"),
-    (r"^rn_sync_order|^rn_gfx_prio", "sync"),
+    (r"^rn_sync_order|^rn_gfx_prio|^wsi_mailbox_test$", "sync"),
     (r"^scanout_rows|^rn_surface_rows", "display"),
     (r"^rn_surface_writers", "resource-lifetime"),
     (r"^rn_video_shared_surface", "video"),

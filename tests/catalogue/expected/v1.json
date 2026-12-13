@@ -392,6 +392,9 @@
     "host.py.decode_discovery_test": {
       "status": "pass"
     },
+    "host.py.wsi_mailbox_test": {
+      "status": "pass"
+    },
     "metalhost.pipeline-trace": {
       "status": "pass"
     },

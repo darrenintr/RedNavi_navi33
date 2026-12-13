@@ -10290,7 +10290,13 @@ static BOOL rn_gpu_dependency_frame(RNFrameResources *frame, RedNaviMTLCommandBu
     return YES;
 }
 
+#include "rn_nocopy_scatter.h"
+
 static RNFrameResources * _Nullable rn_prepare_frame(RedNaviMTLCommandBuffer * _Nonnull cb) {
+    // Keep a dense scatter off the inline submitter. The queue worker still
+    // enters the synchronous drain and rechecks every mapping before copying.
+    RNImportScatter plan;
+    if (rn_import_scatter_candidate(cb, &plan)) return nil;
     RNFrameResources *frame = rn_frame_resources(cb->records);
     if (!frame) return nil;
     frame->dependencyDevice = cb->dev;
@@ -13435,7 +13441,17 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
     };
     BOOL importSegment = NO;
     RNUploadCache computeUploadCache = {0};
-    for (NSUInteger index = startIndex; index < records.count; index++) {
+    NSUInteger firstRecord = startIndex;
+    if (!frame && !startIndex && noCopy && st != MTLCommandBufferStatusError) {
+        RNImportScatter plan;
+        if (rn_import_scatter_candidate(self, &plan)) {
+            const int handled = rn_run_import_scatter(records, &plan);
+            if (handled < 0) [self fail:@"blit: imported scatter mapping changed or transfer failed"];
+            // On a partial write, report failure instead of replaying the GPU path.
+            if (handled) firstRecord = records.count;
+        }
+    }
+    for (NSUInteger index = firstRecord; index < records.count; index++) {
         id rec = records[index];
         // for the encoder states of a failure: the record being run, and the first record of a render submission left open by the records before it
         execPhase = 2; execIndex = index;
@@ -15945,6 +15961,7 @@ static NSData *rn_read_pipeline_file(NSURL * _Nullable url, NSUInteger limit, NS
 
 #include "rn_mtl3_dynamic.inc"
 #include "rn_mtl3_stitch.inc"
+#include "rn_pso_flight.h"
 
 // In-process pipeline state cache so repeated animations/effects sharing identical shader & descriptor state
 // reuse the compiled RedNaviMTL*PipelineState without re-running AIR translation, SPIR-V validation, or Vulkan PSO creation.
@@ -16166,6 +16183,7 @@ static RedNaviMTLComputePipelineState * _Nullable rn_pso_from_function_opts(id<M
     }
     const BOOL collectReflection = embeddedReflection || reflection != NULL;
     NSData *cacheKey = nil;
+    dispatch_block_t flightEnd __attribute__((cleanup(rn_pso_flight_finish))) = nil;
     if (!why && !hasLinks && !supportAddingBinaryFunctions && !nativeDynamicModules.count && !rn_vk_archive_cache_active(vk) && rn_pso_cache_enabled()) {
         const uint64_t start = rn_profile_start();
         cacheKey = rn_compute_pso_cache_key(dev, vk, f, label, clampedMaxThreads, required, embeddedReflection, indirectCommands);
@@ -16180,6 +16198,10 @@ static RedNaviMTLComputePipelineState * _Nullable rn_pso_from_function_opts(id<M
             return hit;
         }
         rn_profile_end("pipeline", "compute_pso_miss", start, 0, 0);
+        if (!collectReflection && !dynamic && rn_pso_flight_retry(cacheKey, YES, start, &flightEnd)) {
+            hit = rn_compute_pso_cache_lookup(cacheKey, NO);
+            if (hit) return hit;
+        }
     }
     if (!why) {
         unsigned metalIndex[RN_VK_MAX_BINDINGS], kind[RN_VK_MAX_BINDINGS], count[RN_VK_MAX_BINDINGS], n = 0, localSize[3] = {0};
@@ -16651,6 +16673,7 @@ static id rn_render_pso_from_descriptor(id<MTLDevice> dev, MTLRenderPipelineDesc
         rn_air_has_ordered_fetch_contract(NULL) && rn_air_ordered_fetch_active();
     const BOOL allowAddBinary = desc.supportAddingVertexBinaryFunctions || desc.supportAddingFragmentBinaryFunctions;
     NSData *cacheKey = nil;
+    dispatch_block_t flightEnd __attribute__((cleanup(rn_pso_flight_finish))) = nil;
     if (!dynamic && !hasLinks && !allowAddBinary && rn_pso_cache_enabled() && vk && fn[0] && !rn_vk_archive_cache_active(vk)) {
         const uint64_t start = rn_profile_start();
         cacheKey = rn_render_pso_cache_key(dev, vk, desc, fn[0], fn[1]);
@@ -16666,6 +16689,10 @@ static id rn_render_pso_from_descriptor(id<MTLDevice> dev, MTLRenderPipelineDesc
             return hit;
         }
         rn_profile_end("pipeline", "render_pso_miss", start, 0, 0);
+        if (!reflection && rn_pso_flight_retry(cacheKey, NO, start, &flightEnd)) {
+            hit = rn_render_pso_cache_lookup(cacheKey, NO);
+            if (hit) return hit;
+        }
     }
     const uint64_t buildStart = rn_profile_start();
     RedNaviMTLRenderPipelineState *p = [RedNaviMTLRenderPipelineState new];

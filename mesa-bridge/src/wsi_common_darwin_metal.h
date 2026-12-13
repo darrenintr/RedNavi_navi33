@@ -131,6 +131,8 @@ int rn_wsi_metal_swapchain_acquire(struct rn_wsi_metal_swapchain *swapchain,
 int rn_wsi_metal_swapchain_acquire_ex(struct rn_wsi_metal_swapchain *swapchain,
                                       uint64_t timeout_ns,
                                       uint32_t *out_image_index);
+// Retire after an asynchronous fence failure. Wake all waiters without freeing GPU-owned slots.
+void rn_wsi_metal_swapchain_abort_acquire(struct rn_wsi_metal_swapchain *swapchain);
 int rn_wsi_metal_swapchain_release_image(struct rn_wsi_metal_swapchain *swapchain,
                                          uint32_t image_index);
 int rn_wsi_metal_swapchain_set_present_mode(struct rn_wsi_metal_swapchain *swapchain,

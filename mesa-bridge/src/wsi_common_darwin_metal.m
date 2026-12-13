@@ -185,6 +185,7 @@ struct rn_wsi_metal_swapchain {
     struct rn_wsi_metal_surface *surface;
     pthread_mutex_t lock;
     pthread_cond_t avail_cond;
+    bool acquire_aborted;
     pthread_mutex_t vblank_lock;
     pthread_cond_t vblank_cond;
     void *display_link;
@@ -1077,6 +1078,16 @@ static uint32_t find_available_image(const struct rn_wsi_metal_swapchain *sc)
     return UINT32_MAX;
 }
 
+void rn_wsi_metal_swapchain_abort_acquire(struct rn_wsi_metal_swapchain *swapchain)
+{
+    if (!swapchain)
+        return;
+    pthread_mutex_lock(&swapchain->lock);
+    swapchain->acquire_aborted = true;
+    pthread_cond_broadcast(&swapchain->avail_cond);
+    pthread_mutex_unlock(&swapchain->lock);
+}
+
 int rn_wsi_metal_swapchain_acquire_ex(struct rn_wsi_metal_swapchain *swapchain,
                                       uint64_t timeout_ns,
                                       uint32_t *out_image_index)
@@ -1084,6 +1095,10 @@ int rn_wsi_metal_swapchain_acquire_ex(struct rn_wsi_metal_swapchain *swapchain,
     if (!swapchain || !out_image_index)
         return RN_WSI_ERROR_INVALID_ARG;
     pthread_mutex_lock(&swapchain->lock);
+    if (swapchain->acquire_aborted) {
+        pthread_mutex_unlock(&swapchain->lock);
+        return RN_WSI_OUT_OF_DATE;
+    }
     if (!swapchain->surface || !swapchain->surface->root_layer) {
         pthread_mutex_unlock(&swapchain->lock);
         return RN_WSI_ERROR_SURFACE_LOST;
@@ -1112,6 +1127,10 @@ int rn_wsi_metal_swapchain_acquire_ex(struct rn_wsi_metal_swapchain *swapchain,
             int rc = (timeout_ns == UINT64_MAX)
                          ? pthread_cond_wait(&swapchain->avail_cond, &swapchain->lock)
                          : pthread_cond_timedwait(&swapchain->avail_cond, &swapchain->lock, &deadline);
+            if (swapchain->acquire_aborted) {
+                pthread_mutex_unlock(&swapchain->lock);
+                return RN_WSI_OUT_OF_DATE;
+            }
             chosen = find_available_image(swapchain);
             if (rc == ETIMEDOUT || (rc != 0 && chosen == UINT32_MAX))
                 break;

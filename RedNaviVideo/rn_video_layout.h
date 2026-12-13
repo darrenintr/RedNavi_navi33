@@ -10,6 +10,26 @@
 #include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
+
+// Callers validate the active rows and own both planes. Only bulk-copy
+// disjoint, tightly packed planes. Never touch padding or the next plane.
+static inline void rn_video_copy_plane(uint8_t *dst, size_t dst_stride,
+                                       const uint8_t *src, size_t src_stride,
+                                       size_t row_bytes, uint32_t rows) {
+    if (!rows || !row_bytes || (dst == src && dst_stride == src_stride)) return;
+    if (dst_stride == row_bytes && src_stride == row_bytes) {
+        size_t bytes;
+        if (__builtin_mul_overflow(row_bytes, (size_t)rows, &bytes)) return;
+        uintptr_t d = (uintptr_t)dst, s = (uintptr_t)src;
+        if ((d > s ? d - s : s - d) >= bytes) {
+            memcpy(dst, src, bytes);
+            return;
+        }
+    }
+    for (uint32_t r = 0; r < rows; r++)
+        memmove(dst + (size_t)r * dst_stride, src + (size_t)r * src_stride, row_bytes);
+}
 
 // Return -EINVAL for unusable output, 0 for a valid CPU copy, 1 for a bounded import.
 // base/capacity describe the allocation holding both planes (0/0 when unknown).

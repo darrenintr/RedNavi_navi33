@@ -299,3 +299,36 @@ swapchain with `RN_WSI_SHARED_VRAM` unset and `RN_WSI_SHARED_VRAM=0`. Count
 successful shared publications, userptr presents, actual CPU copies, drops and
 present latencies. A non-shared present need not copy pixels. Neither the
 offscreen matrix nor the host WSI test measures display presentation.
+
+### Isolating scatter, pipeline, video and MAILBOX changes
+
+These are experiments, not new benchmark results. Run `make test` and, on
+macOS with the local headers, `make test-metal-command-lifecycle
+test-metal-pipeline test-metal-hang` first. The host checks use simulated
+imports, synthetic pipeline requests and a mock WSI scheduler, not a live GPU.
+
+On a recovery-ready bench, record the loaded kext UUIDs, bundle/translator/ICD
+hashes, effective settings, display mode and capture state. Use fresh processes
+in A/B/B/A order; change one switch at a time. Measure without tracing, then
+repeat with tracing for attribution. Do not compare different capture states.
+
+- **Imported scatter** (default off): run `mtl_init_harness <offscreen-bundle>
+  --no-copy-transfers` directly with `RN_VK_DIR` set to the paired ICD directory,
+  `RN_PERF_EXPECT_DEVICE='RX 7600'` and `RN_METAL_COMPUTE=1`. Compare unset vs
+  `RN_MTL_NOCOPY_SCATTER=1`. The Python matrix strips inherited `RN_` variables.
+  Verify `nocopy/import_scatter` in a separate `RN_PROFILE_PIPELINE=1` trace;
+  compare gapped and shuffled completion times, adjacent and large-copy controls,
+  and the full-buffer checks. A staged transfer is not an imported scatter.
+- **PSO** (default off): observe `*_pso_duplicate` in a cold-start trace before
+  enabling `RN_MTL_PSO_SINGLE_FLIGHT=1`. Check build counts, `*_pso_join`
+  timeouts, first-frame p95 and warm hits. The 200 ms join limit permits
+  fallback compilation; it is not a promised first-frame latency.
+- **Video**: the tightly packed CPU plane copy is automatic. Compare builds
+  on the same clips and output layout. `RN_PROFILE_VIDEO_XFER=1` enables
+  session-end CPU timing only (counts over the session; percentiles from
+  up to 256 recent samples per stage). Check the CPU copy occurs, not just
+  direct DMA. Verify both planes, dropped frames and post-session VRAM usage.
+- **Direct Vulkan MAILBOX**: see the [Mesa bridge instructions](../../mesa-bridge/README.md).
+  Test `RN_WSI_DEFER_MAILBOX=1` only on the rebuilt ICD, with async present
+  and without present-wait. Compare acquire as well as present p99 and frame age;
+  moving a stall from one API call to the next is not a win.
