@@ -298,6 +298,11 @@ inline void copyCreatorStr(char dst[kUsageCreatorBytes], const char *src) {
     dst[i] = '\0';
 }
 
+inline void zeroStructBytes(void *dst, uint32_t bytes) {
+    auto *p = static_cast<uint8_t *>(dst);
+    for (uint32_t i = 0u; i < bytes; ++i) p[i] = 0u;
+}
+
 // Fixed-capacity FIFO-attributed per-PID GPU execution timer (zero heap allocation).
 // Credits GPU busy intervals sequentially to the head-of-FIFO in-flight PID, matching
 // FIFO ring execution order and self-healing on missed EOPs after kStaleDrainNs.
@@ -453,7 +458,8 @@ struct PidUsageTable {
     }
 
     inline void exportSnapshot(ClientUsageSnapshot &out) const {
-        out = ClientUsageSnapshot{};
+        // Clear in place: value-initializing a ~5.6 KB temporary on the 16 KB XNU kernel stack wastes stack headroom.
+        zeroStructBytes(&out, static_cast<uint32_t>(sizeof(ClientUsageSnapshot)));
         out.abiVersion = kUsageAbiVersion;
         out.structSize = sizeof(ClientUsageSnapshot);
         uint32_t n = 0u;
@@ -467,7 +473,8 @@ struct PidUsageTable {
     }
 
     inline void exportSnapshotV2(ClientUsageSnapshotV2 &out) const {
-        out = ClientUsageSnapshotV2{};
+        // Clear in place: ClientUsageSnapshotV2 is ~7.7 KB and must never materialize as a kernel-stack temporary.
+        zeroStructBytes(&out, static_cast<uint32_t>(sizeof(ClientUsageSnapshotV2)));
         out.abiVersion = kUsageAbiVersionV2;
         out.structSize = sizeof(ClientUsageSnapshotV2);
         uint32_t n = 0u;

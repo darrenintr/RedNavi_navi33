@@ -43,6 +43,7 @@ constexpr uint64_t kStaleClockDelta = 16384ull;
 constexpr uint64_t kIdleStagingTtlNs = 4000000000ull;       // shrink extra double-buffer staging BO after 4s idle
 constexpr uint64_t kIdleUnpublishedTtlNs = 5000000000ull;   // reap unpublished reserve after 5s idle
 constexpr uint64_t kIdlePublishedTtlNs = 15000000000ull;    // reap closed/offscreen published slot after 15s idle
+constexpr uint64_t kIdleVideoAuthoritativeTtlNs = 60000000000ull; // reap idle planar video slots after 60s even if VRAM-authoritative
 
 constexpr uint32_t kGrantCapacity = 512u;
 constexpr uint64_t kGrantTag = (1ull << 62) | (1ull << 61);
@@ -257,6 +258,14 @@ public:
         }
     }
 
+    void revokeBySurface(uint32_t iosurfaceId) {
+        if (!iosurfaceId) return;
+        for (uint32_t i = 0; i < kGrantCapacity; i++) {
+            if (entries[i].active && entries[i].iosurfaceId == iosurfaceId)
+                entries[i] = Grant{};
+        }
+    }
+
     void clear() {
         for (uint32_t i = 0; i < kGrantCapacity; i++) entries[i] = Grant{};
         clock = 0;
@@ -321,6 +330,14 @@ public:
         return e.published && (e.vramAuthoritative || e.consumerObserved);
     }
 
+    // Planar Y/UV video surfaces (NV12/P010: R8Unorm=10, R16Unorm=20, RG8Unorm=30,
+    // RG16Unorm=60, or any secondary plane > 0) come from finite CVPixelBufferPools
+    // whose IOSurfaces are destroyed when a clip or decode session ends.
+    static bool isPlanarVideoEntry(const Entry &e) {
+        return e.plane > 0u || e.format == 10u || e.format == 20u ||
+               e.format == 30u || e.format == 60u;
+    }
+
     // UNORM and sRGB companion MTLPixelFormats share identical 4-byte texel layout
     // (BGRA8Unorm=80 <-> BGRA8Unorm_sRGB=81, RGBA8Unorm=70 <-> RGBA8Unorm_sRGB=71).
     // Consumers (e.g., QuartzCore CA::CG::fill_image or WindowServer color-matched
@@ -347,7 +364,8 @@ public:
             if (!e.active || !e.lastUseNs || nowNs <= e.lastUseNs) continue;
             const uint64_t ageNs = nowNs - e.lastUseNs;
             if ((!e.published && ageNs >= kIdleUnpublishedTtlNs) ||
-                (e.published && !isVramAuthoritative(e) && ageNs >= kIdlePublishedTtlNs)) {
+                (e.published && !isVramAuthoritative(e) && ageNs >= kIdlePublishedTtlNs) ||
+                (e.published && isPlanarVideoEntry(e) && ageNs >= kIdleVideoAuthoritativeTtlNs)) {
                 int oldStaging = -1;
                 const int oldBo = dropSlot(static_cast<int>(i), &oldStaging);
                 reaped++;
@@ -508,12 +526,13 @@ public:
     uint32_t evictionTier(const Entry &e) const {
         // Evict unpublished and stale host-mirrored slots first, then active
         // host-mirrored slots. Protect VRAM-authoritative / consumer-observed
-        // slots (whose host RAM writeback was skipped) strictly above all
-        // host-mirrored slots so idle windows never fall back to stale host RAM
-        // unless the pool is genuinely exhausted.
+        // desktop windows strictly above host-mirrored and planar video slots so
+        // idle windows never fall back to stale host RAM while transient video
+        // pool frames yield before desktop windows under pool pressure.
         if (!e.published) return 0u;
         const bool stale = clock > e.lastUse && (clock - e.lastUse) > kStaleClockDelta;
         if (!isVramAuthoritative(e)) return stale ? 0u : 1u;
+        if (isPlanarVideoEntry(e)) return stale ? 1u : 2u;
         return stale ? 2u : 3u;
     }
 
@@ -583,6 +602,32 @@ public:
         for (uint32_t i = 0; i < kProducerSeenCapacity; i++) {
             if (producerSeen[i].active && producerSeen[i].ownerTag == ownerTag)
                 producerSeen[i] = ProducerSeenEntry{};
+        }
+        return dropped;
+    }
+
+    // Explicitly release all verified slots for `iosurfaceId` owned by `ownerTag`
+    // (e.g., when a video decode session closes and its CVPixelBufferPool is torn down).
+    // Strictly checks `e.ownerTag == ownerTag` so a connection can only drop its own slots.
+    template <typename FreeFn>
+    uint32_t releaseSurface(uint32_t iosurfaceId, uint32_t ownerTag, FreeFn &&freeBo) {
+        if (!iosurfaceId || !ownerTag) return 0u;
+        uint32_t dropped = 0u;
+        for (uint32_t i = 0; i < kCapacity; i++) {
+            if (!entries[i].active || !entries[i].verified) continue;
+            if (entries[i].iosurfaceId == iosurfaceId && entries[i].ownerTag == ownerTag) {
+                int oldStaging = -1;
+                const int oldBo = dropSlot(static_cast<int>(i), &oldStaging);
+                if (oldBo >= 0) freeBo(oldBo);
+                if (oldStaging >= 0) freeBo(oldStaging);
+                dropped++;
+            }
+        }
+        for (uint32_t i = 0; i < kProducerSeenCapacity; i++) {
+            if (producerSeen[i].active && producerSeen[i].iosurfaceId == iosurfaceId &&
+                producerSeen[i].ownerTag == ownerTag) {
+                producerSeen[i] = ProducerSeenEntry{};
+            }
         }
         return dropped;
     }

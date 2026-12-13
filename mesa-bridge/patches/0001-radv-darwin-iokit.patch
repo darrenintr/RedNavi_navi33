@@ -3532,7 +3532,7 @@ diff --git a/src/amd/common/apple/rn_uapi.h b/src/amd/common/apple/rn_uapi.h
 new file mode 100644
 --- /dev/null
 +++ b/src/amd/common/apple/rn_uapi.h
-@@ -0,0 +1,772 @@
+@@ -0,0 +1,773 @@
 +// SPDX-License-Identifier: BSD-3-Clause
 +// Copyright (c) 2026 Helemen7 and RedNavi contributors
 +
@@ -4093,6 +4093,7 @@ new file mode 100644
 +    RN_SHARED_SURF_QUERY   = 0u,
 +    RN_SHARED_SURF_RESERVE = 1u,
 +    RN_SHARED_SURF_PUBLISH = 2u,
++    RN_SHARED_SURF_RELEASE = 3u,
 +};
 +
 +// rn_uc_shared_surface_resp_v2.flags

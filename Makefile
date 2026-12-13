@@ -8,7 +8,7 @@ CONFIG := Debug
 OPT := -O0 -g -DDEBUG
 else
 CONFIG := Release
-OPT := -Os -Wframe-larger-than=12288 -Werror=frame-larger-than
+OPT := -Os -Wframe-larger-than=2048 -Werror=frame-larger-than
 endif
 
 SDK := MacKernelSDK
@@ -228,7 +228,7 @@ $(KEXT) $(FBKEXT) $(ACCELKEXT) $(ACCEL2KEXT) $(DIAGKEXT) $(P4KEXT): Makefile
 P4_FLAGS := $(OUT)/.navi33-p4-flags
 # Keep debug symbols, but optimize the P4 probe in every configuration.
 # At -O0 its start() frame alone exceeds the 16 KiB x86_64 kernel stack.
-P4_PROBE_FLAGS := -Os -Wframe-larger-than=12288 -Werror=frame-larger-than
+P4_PROBE_FLAGS := -Os -Wframe-larger-than=2048 -Werror=frame-larger-than
 .PHONY: force-navi33-p4-flags
 force-navi33-p4-flags:
 

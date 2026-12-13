@@ -558,6 +558,7 @@ enum {
     RN_SHARED_SURF_QUERY   = 0u,
     RN_SHARED_SURF_RESERVE = 1u,
     RN_SHARED_SURF_PUBLISH = 2u,
+    RN_SHARED_SURF_RELEASE = 3u,
 };
 
 // rn_uc_shared_surface_resp_v2.flags

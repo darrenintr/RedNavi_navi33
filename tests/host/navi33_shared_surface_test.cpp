@@ -695,6 +695,87 @@ int main() {
         assert(fmtTbl.releaseOwner(kOwnerA, fFree) == 2u && fmtFreed == 3);
     }
 
+    // Explicit per-surface release (RN_SHARED_SURF_RELEASE), grant revocation, planar video
+    // eviction tier priority, and idle planar-video reaping after kIdleVideoAuthoritativeTtlNs:
+    // prevents long-lived video producers (e.g. WallpaperAerialsExtension) from saturating
+    // kCapacity across clip transitions while still protecting static BGRA desktop windows.
+    {
+        s::Table rel{};
+        s::GrantTable grants{};
+        int nextRelBo = 9000;
+        int relFreed = 0;
+        auto rAlloc = [&](uint32_t) -> int { return nextRelBo++; };
+        auto rFree = [&](int) { relFreed++; };
+        uint64_t nonce = 100u;
+        auto nextNonce = [&]() { return ++nonce; };
+
+        const s::BackingProof pfVid1 = makeProof(131072ull, 0xd00000000ull);
+        const s::BackingProof pfVid2 = makeProof(131072ull, 0xd10000000ull);
+        const s::BackingProof pfDesk = makeProof(65536ull, 0xd20000000ull);
+        s::VerifiedResult vr{};
+        const uint64_t t0 = 500000000000ull;
+
+        // Owner A publishes bi-planar P010 video surface 6001 (R16Unorm=20, RG16Unorm=60)
+        // and surface 6002 (NV12 R8Unorm=10, RG8Unorm=30), plus desktop BGRA surface 6003 (80).
+        assert(rel.reserveVerified(6001u, 0u, 20u, 256u, 128u, 65536u, kOwnerA, pfVid1, rAlloc, rFree, &vr, false, t0));
+        assert(rel.publishVerified(6001u, 0u, 20u, 256u, 128u, 65536u, 1u, kOwnerA, pfVid1, &vr, t0));
+        assert(rel.queryVerified(6001u, 0u, 20u, 256u, 128u, 65536u, 1u, kOwnerB, pfVid1, &vr, t0));
+        const uint64_t gTok0 = grants.grant(vr.entrySerial, 6001u, 0u, vr.boBytes, vr.boIdx, nextNonce);
+        assert(gTok0 != 0 && grants.lookup(gTok0, vr.boBytes) != nullptr);
+
+        assert(rel.reserveVerified(6001u, 1u, 60u, 128u, 64u, 32768u, kOwnerA, pfVid1, rAlloc, rFree, &vr, false, t0));
+        assert(rel.publishVerified(6001u, 1u, 60u, 128u, 64u, 32768u, 1u, kOwnerA, pfVid1, &vr, t0));
+        assert(rel.queryVerified(6001u, 1u, 60u, 128u, 64u, 32768u, 1u, kOwnerB, pfVid1, &vr, t0));
+        const uint64_t gTok1 = grants.grant(vr.entrySerial, 6001u, 1u, vr.boBytes, vr.boIdx, nextNonce);
+        assert(gTok1 != 0 && grants.lookup(gTok1, vr.boBytes) != nullptr);
+
+        assert(rel.reserveVerified(6002u, 0u, 10u, 256u, 128u, 32768u, kOwnerA, pfVid2, rAlloc, rFree, &vr, false, t0));
+        assert(rel.publishVerified(6002u, 0u, 10u, 256u, 128u, 32768u, 1u, kOwnerA, pfVid2, &vr, t0));
+        assert(rel.queryVerified(6002u, 0u, 10u, 256u, 128u, 32768u, 1u, kOwnerB, pfVid2, &vr, t0));
+
+        assert(rel.reserveVerified(6003u, 0u, 80u, 128u, 128u, 65536u, kOwnerA, pfDesk, rAlloc, rFree, &vr, false, t0));
+        assert(rel.publishVerified(6003u, 0u, 80u, 128u, 128u, 65536u, 1u, kOwnerA, pfDesk, &vr, t0));
+        assert(rel.queryVerified(6003u, 0u, 80u, 128u, 128u, 65536u, 1u, kOwnerB, pfDesk, &vr, t0));
+        const uint64_t gTokDesk = grants.grant(vr.entrySerial, 6003u, 0u, vr.boBytes, vr.boIdx, nextNonce);
+        assert(gTokDesk != 0);
+
+        // Eviction tier: planar video VRAM-authoritative (tier 2) yields before live desktop BGRA (tier 3).
+        const int sVid2 = rel.findSlotVerified(6002u, 0u, pfVid2);
+        const int sDesk = rel.findSlotVerified(6003u, 0u, pfDesk);
+        assert(sVid2 >= 0 && sDesk >= 0);
+        assert(s::Table::isPlanarVideoEntry(rel.entries[sVid2]));
+        assert(!s::Table::isPlanarVideoEntry(rel.entries[sDesk]));
+        assert(rel.evictionTier(rel.entries[sVid2]) < rel.evictionTier(rel.entries[sDesk]));
+        assert(rel.evictionTier(rel.entries[sDesk]) == 3u);
+
+        // Non-owner cannot release Owner A's surface 6001.
+        assert(rel.releaseSurface(6001u, kOwnerB, rFree) == 0u);
+        assert(rel.count == 4u && relFreed == 0);
+
+        // Owner A explicitly releases surface 6001 -> both planes dropped immediately; 6002 and 6003 intact.
+        grants.revokeBySurface(6001u);
+        assert(grants.lookup(gTok0, 65536u) == nullptr);
+        assert(grants.lookup(gTok1, 32768u) == nullptr);
+        assert(grants.lookup(gTokDesk, 65536u) != nullptr);
+        assert(rel.releaseSurface(6001u, kOwnerA, rFree) == 2u);
+        assert(relFreed == 2 && rel.count == 2u);
+        assert(rel.findSlotVerified(6001u, 0u, pfVid1) < 0);
+        assert(rel.findSlotVerified(6001u, 1u, pfVid1) < 0);
+        assert(rel.findSlotVerified(6002u, 0u, pfVid2) >= 0);
+        assert(rel.findSlotVerified(6003u, 0u, pfDesk) >= 0);
+
+        // Idle reaping: before 60s both 6002 (planar video) and 6003 (BGRA desktop) survive.
+        assert(rel.reapIdle(t0 + s::kIdlePublishedTtlNs, rFree) == 0u);
+        assert(rel.count == 2u);
+        // At kIdleVideoAuthoritativeTtlNs (60s): leaked planar video 6002 is reaped, while
+        // static BGRA desktop window 6003 remains protected.
+        assert(rel.reapIdle(t0 + s::kIdleVideoAuthoritativeTtlNs, rFree) == 1u);
+        assert(relFreed == 3 && rel.count == 1u);
+        assert(rel.findSlotVerified(6002u, 0u, pfVid2) < 0);
+        assert(rel.findSlotVerified(6003u, 0u, pfDesk) >= 0);
+        assert(rel.releaseOwner(kOwnerA, rFree) == 1u && relFreed == 4 && rel.count == 0u && rel.vramBytes == 0ull);
+    }
+
     std::puts("Navi33 shared GPU IOSurface registry tests passed");
     return 0;
 }

@@ -101,6 +101,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include "gfx11.h"
 #include "rn_dma_pages.h"
+#include "rn_vram_pool.h"
 #include "navi33_native_compute_dma.h"
 #include "rn_uapi.h"
 #include "rn_va_ranges.h"
@@ -712,79 +713,8 @@ class RedNaviProbe : public IOService {
     // A VRAM buffer has no md/dma/bus: vramOff is its offset in VRAM (physically contiguous, 4 KB aligned), dom is RN_BO_VRAM or RN_BO_VRAM_VISIBLE, and a visible one has vmd, the
     // sub-range of the PCI aperture it occupies, which is what the caller maps. A slot is free when size is 0.
     struct RNBo { IOBufferMemoryDescriptor *md; IODMACommand *dma; uint64_t gpuVa; uint64_t size; uint64_t *bus; bool gart; IOMemoryDescriptor *vmd; uint64_t vramOff; uint32_t dom; bool fixed; bool quarantined; bool navi33; IOMemoryDescriptor *imported; uint32_t extraRefs; bool importReadOnly; };
-    // VRAM that no one else in the kext uses, handed out in 4 KB pages by first fit from a sorted list of free ranges that merge when they touch. A range allocator, not a buddy
-    // system: buffers come in any size up to 1 GB, a buddy system would round a 640 MB buffer up to 1 GB, and the list stays short because a buffer's neighbours are merged on free.
-    struct VramPool {
-        struct Seg { uint64_t first, pages; };
-        static constexpr uint32_t kMax = 2048;
-        Seg seg[kMax];
-        uint32_t n {0};
-        uint64_t totalPages {0}, freePages {0};
-        void init(uint64_t base, uint64_t bytes) { n = 1; seg[0] = {base / 4096, bytes / 4096}; totalPages = freePages = bytes / 4096; }
-        void add(uint64_t base, uint64_t bytes) { if (n < kMax) { seg[n++] = {base / 4096, bytes / 4096}; totalPages += bytes / 4096; freePages += bytes / 4096; } }
-        bool alloc(uint64_t bytes, uint64_t *off) {
-            const uint64_t pages = bytes / 4096;
-            for (uint32_t i = 0; i < n; i++) {
-                if (seg[i].pages < pages) continue;
-                *off = seg[i].first * 4096;
-                seg[i].first += pages; seg[i].pages -= pages;
-                if (seg[i].pages == 0) { for (uint32_t k = i + 1; k < n; k++) seg[k - 1] = seg[k]; n--; }
-                freePages -= pages;
-                return true;
-            }
-            return false;
-        }
-        bool allocAligned(uint64_t bytes, uint64_t alignPages, uint64_t *off) {
-            if (alignPages <= 1ull || (alignPages & (alignPages - 1ull)) != 0ull)
-                return alloc(bytes, off);
-            const uint64_t pages = bytes / 4096;
-            const uint64_t mask = alignPages - 1ull;
-            for (uint32_t i = 0; i < n; i++) {
-                const uint64_t alignedFirst = (seg[i].first + mask) & ~mask;
-                const uint64_t lead = alignedFirst - seg[i].first;
-                if (seg[i].pages < lead + pages) continue;
-                const uint64_t tail = seg[i].pages - lead - pages;
-                if (lead > 0 && tail > 0 && n >= kMax) continue;
-                *off = alignedFirst * 4096;
-                if (lead == 0 && tail == 0) {
-                    for (uint32_t k = i + 1; k < n; k++) seg[k - 1] = seg[k];
-                    n--;
-                } else if (lead == 0) {
-                    seg[i].first = alignedFirst + pages;
-                    seg[i].pages = tail;
-                } else if (tail == 0) {
-                    seg[i].pages = lead;
-                } else {
-                    for (uint32_t k = n; k > i + 1; k--) seg[k] = seg[k - 1];
-                    seg[i].pages = lead;
-                    seg[i + 1] = {alignedFirst + pages, tail};
-                    n++;
-                }
-                freePages -= pages;
-                return true;
-            }
-            return alloc(bytes, off);
-        }
-        // The largest run of free pages: what a request that does not fit
-        // can be told about.
-        uint64_t largestPages() const {
-            uint64_t best = 0;
-            for (uint32_t i = 0; i < n; i++) if (seg[i].pages > best) best = seg[i].pages;
-            return best;
-        }
-        void release(uint64_t off, uint64_t bytes) {
-            const uint64_t first = off / 4096, pages = bytes / 4096;
-            uint32_t i = 0;
-            while (i < n && seg[i].first < first) i++;
-            const bool joinPrev = i > 0 && seg[i - 1].first + seg[i - 1].pages == first;
-            const bool joinNext = i < n && first + pages == seg[i].first;
-            if (joinPrev && joinNext) { seg[i - 1].pages += pages + seg[i].pages; for (uint32_t k = i + 1; k < n; k++) seg[k - 1] = seg[k]; n--; }
-            else if (joinPrev) seg[i - 1].pages += pages;
-            else if (joinNext) { seg[i].first = first; seg[i].pages += pages; }
-            else if (n < kMax) { for (uint32_t k = n; k > i; k--) seg[k] = seg[k - 1]; seg[i] = {first, pages}; n++; }
-            freePages += pages;                               // (a full list loses the range's address space, never its accounting)
-        }
-    };
+    // VRAM that no one else in the kext uses, handed out in 4 KB pages by first fit from a sorted list of free ranges that merge when they touch.
+    using VramPool = rn_vram_pool::Pool;
     VramPool devPool, visPool;
     // The pages of the Navi 33 GART window: the same range allocator as the
     // VRAM pools, over the pages above the ones the native path owns. A
@@ -1186,7 +1116,12 @@ class RedNaviProbe : public IOService {
     uint32_t vramBoLastSize {0};           // the size of the last request, in bytes
     uint32_t vramBoLastLargest {0};        // the largest free run of the pool, in MiB (a pool of 8 GB does not fit in 32 bits of bytes)
     uint32_t vramBoLastFree {0};           // the free bytes of the pool, in MiB
+    uint32_t hostAllocFails {0};
+    uint32_t hostImportFails {0};
+    uint32_t vmUnmapInvFails {0};
     void publishVramBo();
+    void publishNavi33BoStatsLocked();
+    void recordHostBoFail(bool isImport, const char *reason, uint64_t size);
     void vramBoRefused(uint32_t reason, uint64_t size, const VramPool *pool);
     void publishNavi33VramPool();
     void publishNavi33VisiblePool();
@@ -1291,6 +1226,8 @@ class RedNaviProbe : public IOService {
                                    const rn_navi33::shared_surface::BackingProof &proof,
                                    rn_uc_shared_surface_resp_v2 &resp, uint32_t ownerTag,
                                    rn_navi33::shared_surface::GrantTable *grants);
+    IOReturn handleSharedSurfaceReleaseV2(uint32_t iosurfaceId, uint32_t ownerTag,
+                                          rn_navi33::shared_surface::GrantTable *grants);
     void publishNavi33SharedSurfaces();
     void reapIdleNavi33SharedSurfaces();
     void releaseSharedSurfacesForOwner(uint32_t ownerTag);
@@ -1682,6 +1619,20 @@ private:
                            uint64_t p71RingGpuVa, uint64_t p71CmdGpuVa,
                            uint64_t p71FenceGpuVa, uint64_t stageGpuVa,
                            uint64_t gartStart, uint64_t gartEnd);
+
+    // Outlined Navi 33 bring-up stages so start() stays well within the 16 KB XNU kernel stack.
+    struct Navi33StartCtx;
+    bool navi33ReadBar(uint32_t base, uint32_t dword, uint32_t *out);
+    bool startNavi33(RNNativeInitGuard &nativeInit, bool nativeInitRequested,
+                     uint32_t nativeSmuArg) __attribute__((noinline));
+    void navi33StartDiscoveryAndP736(Navi33StartCtx &s) __attribute__((noinline));
+    void navi33StartMemoryAndP6(Navi33StartCtx &s) __attribute__((noinline));
+    void navi33StartP7GartAndPsp(Navi33StartCtx &s, RNNativeInitGuard &nativeInit) __attribute__((noinline));
+    void navi33StartP7PrefixFw(Navi33StartCtx &s) __attribute__((noinline));
+    void navi33StartNativeRlc(Navi33StartCtx &s, RNNativeInitGuard &nativeInit) __attribute__((noinline));
+    void navi33StartNativeCompute(Navi33StartCtx &s, RNNativeInitGuard &nativeInit) __attribute__((noinline));
+    void navi33StartP7TailFw(Navi33StartCtx &s) __attribute__((noinline));
+    void navi33StartP7DiagTail(Navi33StartCtx &s) __attribute__((noinline));
 
 public:
     bool start(IOService *provider) override;
@@ -6026,6 +5977,7 @@ class IOAccelRedNaviClient : public IOUserClient {
     bool dmaStalled {false};                       // watchdog saw no progress; require real retirement before changing mappings
     uint8_t waitEvent {0};                         // sleep channel for bounded waits and close/signal wakeups
     int *boIdx {nullptr};                          // handle - 1 -> index in the probe's buffer table, -1 for a free handle
+    uint64_t *boVramCharged {nullptr};             // bitset (kMaxHandles/64): handle charged against clientPid VRAM in BO_CREATE
     uint32_t boUsed {0};
     task_t importTask {nullptr};
     bool admin {false};                            // the opener is an administrator (the laboratory switch asks for it whatever rednavi_uc_anyone says)
@@ -6105,6 +6057,15 @@ class IOAccelRedNaviClient : public IOUserClient {
     int boOf(uint32_t handle) const {
         if (handle == 0 || handle > kMaxHandles) return -1;
         return boIdx[handle - 1];
+    }
+    bool boChargedVram(uint32_t h) const {
+        return boVramCharged && h < kMaxHandles && ((boVramCharged[h >> 6] >> (h & 63u)) & 1ull) != 0ull;
+    }
+    void setBoChargedVram(uint32_t h, bool charged) {
+        if (!boVramCharged || h >= kMaxHandles) return;
+        const uint64_t bit = 1ull << (h & 63u);
+        if (charged) boVramCharged[h >> 6] |= bit;
+        else boVramCharged[h >> 6] &= ~bit;
     }
     // A program's address of `size` bytes as the 48 bits the page table is built over: the lower half as it is, the upper half only in canonical form (bits 63:47 all
     // set) with the high bits dropped, as Linux does in the GEM_VA ioctl (AMDGPU_GMC_HOLE_MASK). A range does not cross the hole: it stays in its half.
@@ -6264,7 +6225,8 @@ class IOAccelRedNaviClient : public IOUserClient {
         for (uint32_t i = 0; i < kMaxHandles; i++) {
             if (boIdx[i] >= 0) {
                 const int b = boIdx[i];
-                if (gpuOwner->bos && gpuOwner->bos[b].dom != 0) freedVram += gpuOwner->bos[b].size;
+                if (boChargedVram(i) && gpuOwner->bos && gpuOwner->bos[b].dom != 0) freedVram += gpuOwner->bos[b].size;
+                setBoChargedVram(i, false);
                 if (teardown.quarantineBos) gpuOwner->quarantineBo(b);
                 else gpuOwner->destroyBo(b);
                 boIdx[i] = -1;
@@ -6913,17 +6875,19 @@ public:
         if (!gpuOwner) gpuOwner = OSDynamicCast(RedNaviProbe, provider);
         lock = IOLockAlloc();
         boIdx = static_cast<int *>(IOMalloc(sizeof(int) * kMaxHandles));
+        boVramCharged = static_cast<uint64_t *>(IOMalloc(sizeof(uint64_t) * (kMaxHandles / 64)));
         maps = static_cast<Map *>(IOMalloc(sizeof(Map) * kMaxMaps));
         sync = static_cast<Syncobj *>(IOMalloc(sizeof(Syncobj) * kMaxSync));
         sharedGrants = static_cast<rn_navi33::shared_surface::GrantTable *>(IOMalloc(sizeof(*sharedGrants)));
         if (boIdx) for (uint32_t i = 0; i < kMaxHandles; i++) boIdx[i] = -1;
+        if (boVramCharged) memset(boVramCharged, 0, sizeof(uint64_t) * (kMaxHandles / 64));
         if (maps) memset(maps, 0, sizeof(Map) * kMaxMaps);
         if (sync) memset(sync, 0, sizeof(Syncobj) * kMaxSync);
         if (sharedGrants) {
             memset(sharedGrants, 0, sizeof(*sharedGrants));
             sharedGrants->clear();
         }
-        if (!gpuOwner || !lock || !boIdx || !maps || !sync || !sharedGrants) return false;
+        if (!gpuOwner || !lock || !boIdx || !boVramCharged || !maps || !sync || !sharedGrants) return false;
         // A nonzero tag of this connection among the probe's owners: the work a shared syncobj waits for is found by it when another
         // connection asks. Taken under queueLock, the lock vmClient is registered under.
         IOLockLock(gpuOwner->queueLock);
@@ -6966,6 +6930,7 @@ public:
         if (retainedOwner && gpuOwner) { gpuOwner->release(); gpuOwner = nullptr; retainedOwner = false; }
         if (lock) { IOLockFree(lock); lock = nullptr; }
         if (boIdx) { IOFree(boIdx, sizeof(int) * kMaxHandles); boIdx = nullptr; }
+        if (boVramCharged) { IOFree(boVramCharged, sizeof(uint64_t) * (kMaxHandles / 64)); boVramCharged = nullptr; }
         if (maps) { IOFree(maps, sizeof(Map) * kMaxMaps); maps = nullptr; }
         if (sync) { IOFree(sync, sizeof(Syncobj) * kMaxSync); sync = nullptr; }
         if (sharedGrants) { IOFree(sharedGrants, sizeof(*sharedGrants)); sharedGrants = nullptr; }
@@ -7178,7 +7143,9 @@ public:
                 }
                 boIdx[h] = idx;
                 boUsed++;
-                if (gpuOwner->bos[idx].dom != 0) {
+                const bool chargedVram = gpuOwner->bos[idx].dom != 0;
+                setBoChargedVram(h, chargedVram);
+                if (chargedVram) {
                     if (clientPid <= 0) captureClientCreator();
                     gpuOwner->recordNavi33PidVramDelta(clientPid, clientCreator,
                                                        static_cast<int64_t>(gpuOwner->bos[idx].size));
@@ -7222,6 +7189,7 @@ public:
                             break;
                         }
                         boIdx[h] = idx;
+                        setBoChargedVram(h, false);
                         boUsed++;
                         auto &out = *static_cast<rn_uc_bo_info *>(args->structureOutput);
                         out = {};
@@ -7244,6 +7212,7 @@ public:
                     const int idx = gpuOwner->importNavi33SharedSurfaceBo(surfId, plane, in.size, ownerTag);
                     if (idx < 0) { rc = kIOReturnNoResources; break; }
                     boIdx[h] = idx;
+                    setBoChargedVram(h, false);
                     boUsed++;
                     auto &out = *static_cast<rn_uc_bo_info *>(args->structureOutput);
                     out = {};
@@ -7291,6 +7260,7 @@ public:
                     break;
                 }
                 boIdx[h] = idx;
+                setBoChargedVram(h, false);
                 boUsed++;
                 auto &out = *static_cast<rn_uc_bo_info *>(args->structureOutput);
                 out = {};
@@ -7336,6 +7306,7 @@ public:
                     break;
                 }
                 boIdx[h] = idx;
+                setBoChargedVram(h, false);
                 boUsed++;
                 auto &out = *static_cast<rn_uc_bo_info *>(args->structureOutput);
                 out = {};
@@ -7355,9 +7326,11 @@ public:
                 for (uint32_t i = 0; i < scanLimit; i++) {
                     if (maps[i].used && maps[i].handle == handle) unmapsAcked = unmapSlot(i) && unmapsAcked;
                 }
+                const bool chargedVram = boChargedVram(handle - 1);
+                setBoChargedVram(handle - 1, false);
                 boIdx[handle - 1] = -1;
                 boUsed--;
-                if (gpuOwner->bos && gpuOwner->bos[idx].dom != 0 && clientPid > 0) {
+                if (chargedVram && gpuOwner->bos && gpuOwner->bos[idx].dom != 0 && clientPid > 0) {
                     gpuOwner->recordNavi33PidVramDelta(clientPid, clientCreator,
                                                        -static_cast<int64_t>(gpuOwner->bos[idx].size));
                 }
@@ -8183,6 +8156,7 @@ public:
                 while (h < kMaxHandles && boIdx[h] >= 0) h++;
                 if (h == kMaxHandles) { gpuOwner->destroyBo(idx); rc = kIOReturnNoResources; break; }
                 boIdx[h] = idx;
+                setBoChargedVram(h, false);
                 boUsed++;
                 auto &out = *static_cast<rn_uc_bo_import_result *>(args->structureOutput);
                 memset(&out, 0, sizeof(out));
@@ -8444,6 +8418,12 @@ public:
                 const auto &in = *static_cast<const rn_uc_shared_surface_req_v2 *>(args->structureInput);
                 auto &out = *static_cast<rn_uc_shared_surface_resp_v2 *>(args->structureOutput);
                 out = {};
+                if (in.op == RN_SHARED_SURF_RELEASE) {
+                    if (!in.iosurface_id) { rc = kIOReturnBadArgument; break; }
+                    rc = gpuOwner->handleSharedSurfaceReleaseV2(in.iosurface_id, ownerTag, sharedGrants);
+                    if (rc == kIOReturnSuccess) out.status = 1u;
+                    break;
+                }
                 if (in.op != RN_SHARED_SURF_QUERY && in.op != RN_SHARED_SURF_RESERVE &&
                     in.op != RN_SHARED_SURF_PUBLISH) {
                     rc = kIOReturnBadArgument;
@@ -9762,6 +9742,14 @@ bool RedNaviProbe::navi33VmUnmap(uint32_t slot, uint64_t vaPage, uint32_t pages,
     // it has mapped now and not what it has mapped since it started
     // (checkpoint 0.0.101).
     if (clearedOk) navi33VmMapped.sub(slot, pages);
+    if (!acked) {
+        const uint32_t n = ++vmUnmapInvFails;
+        if (n <= 4u || (n & (n - 1u)) == 0u) {
+            IOLog("RedNavi: navi33VmUnmap failed (#%u, slot=%u hwVmid=%u clear=%d retire=%d bo=%d held=%d)\n",
+                  n, slot, hwVmid, clearedOk ? 1 : 0, retiredOk ? 1 : 0, boIdx, boHeld ? 1 : 0);
+            publishNavi33BoStatsLocked();
+        }
+    }
     if (vmPublishMaps || boHeld || navi33VmUnmapTablesHeld != heldBefore) publishNavi33Vm();
     return acked;
 }
@@ -10020,16 +10008,73 @@ void RedNaviProbe::publishVramBo() {
     rnPublish(this, "vram-bo", n, v, sizeof(v) / sizeof(v[0]));
 }
 
+void RedNaviProbe::publishNavi33BoStatsLocked() {
+    static const char *const n[] = {
+        "bo_count", "bo_cap", "bo_bytes_mib", "bo_budget_mib",
+        "host_import_mib", "host_import_budget_mib",
+        "host_alloc_fails", "host_import_fails", "vm_unmap_inv_fails",
+        "dev_pool_segs", "dev_pool_free_mib", "dev_pool_dropped_pages"
+    };
+    const uint32_t v[] = {
+        boCount,
+        kBoCap,
+        static_cast<uint32_t>(boBytes >> 20),
+        static_cast<uint32_t>(boBudget >> 20),
+        static_cast<uint32_t>(hostImportBytes >> 20),
+        static_cast<uint32_t>(hostImportBudget >> 20),
+        hostAllocFails,
+        hostImportFails,
+        vmUnmapInvFails,
+        devPool.n,
+        static_cast<uint32_t>(devPool.freePages >> 8),
+        devPool.droppedPages > 0xffffffffull ? 0xffffffffu : static_cast<uint32_t>(devPool.droppedPages)
+    };
+    rnPublish(this, "navi33-bo-stats", n, v, sizeof(v) / sizeof(v[0]));
+}
+
+void RedNaviProbe::recordHostBoFail(bool isImport, const char *reason, uint64_t size) {
+    uint32_t n = 0;
+    uint32_t curCount = 0;
+    uint64_t curBoMib = 0, curBudgetMib = 0, curImpMib = 0, curImpBudgetMib = 0;
+    bool shouldLog = false;
+    {
+        RNLockGuard g(boLock);
+        n = isImport ? ++hostImportFails : ++hostAllocFails;
+        shouldLog = (n <= 4u || (n & (n - 1u)) == 0u);
+        if (shouldLog) {
+            curCount = boCount;
+            curBoMib = boBytes >> 20;
+            curBudgetMib = boBudget >> 20;
+            curImpMib = hostImportBytes >> 20;
+            curImpBudgetMib = hostImportBudget >> 20;
+            publishNavi33BoStatsLocked();
+        }
+    }
+    if (shouldLog) {
+        IOLog("RedNavi: %s failed (#%u reason=%s size=%llu boCount=%u/%u boMiB=%llu/%llu impMiB=%llu/%llu)\n",
+              isImport ? "importHostBo" : "createNavi33HostBo",
+              n, reason ? reason : "?", (uint64_t)size,
+              curCount, kBoCap, curBoMib, curBudgetMib, curImpMib, curImpBudgetMib);
+    }
+}
+
 // A buffer of VRAM was refused: the step is counted, the size of the
 // request and the room of the pool are kept, and the property is published
 // at once, so that a program that got nothing can be looked at afterwards.
 void RedNaviProbe::vramBoRefused(uint32_t reason, uint64_t size, const VramPool *pool) {
-    if (reason < kVramBoReasons) vramBoFail[reason]++;
+    uint32_t n = 0;
+    if (reason < kVramBoReasons) n = ++vramBoFail[reason];
     vramBoLastReason = reason;
     vramBoLastSize = size > 0xffffffffull ? 0xffffffffu : static_cast<uint32_t>(size);
     vramBoLastLargest = pool ? static_cast<uint32_t>(pool->largestPages() / 256ull) : 0;    // pages to MiB
     vramBoLastFree = pool ? static_cast<uint32_t>(pool->freePages / 256ull) : 0;
     publishVramBo();
+    if (n <= 4u || (n & (n - 1u)) == 0u) {
+        IOLog("RedNavi: createVramBo refused (#%u reason=%u size=%llu largestMiB=%u freeMiB=%u segs=%u boCount=%u/%u)\n",
+              n, reason, (uint64_t)size, vramBoLastLargest, vramBoLastFree,
+              pool ? pool->n : 0u, boCount, kBoCap);
+        publishNavi33BoStatsLocked();
+    }
 }
 
 
@@ -10117,21 +10162,41 @@ int RedNaviProbe::createHostBo(uint64_t size, bool writeCombine, bool gart) {
 // boot path does not need one for the queue memory).
 // Pinned user pages have no GART address or driver-provided CPU mapping.
 int RedNaviProbe::importHostBo(task_t task, uint64_t address, uint64_t size, bool readOnly) {
-    if (!size || (size & 4095ull) || size > kBoMaxBytes) return -1;
+    if (!size || (size & 4095ull) || size > kBoMaxBytes) {
+        recordHostBoFail(true, "bad_size", size);
+        return -1;
+    }
+    const char *failReason = "unknown";
     // Pre-check budgets and slot availability briefly under boLock, then drop boLock
     // across XNU VM page wiring and DMA scatter-gather so other processes (such as
     // WindowServer shared-surface queries and BO ops) are never stalled on page faults.
     {
         RNLockGuard guard(boLock);
-        if (!bos || boBytes + size > boBudget || hostImportBytes + size > hostImportBudget) return -1;
-        uint32_t slot = 0;
-        while (slot < boCount && bos[slot].size) slot++;
-        if (slot == kBoCap) return -1;
+        if (!bos) { failReason = "no_bos"; }
+        else if (boBytes + size > boBudget) { failReason = "bo_budget"; }
+        else if (hostImportBytes + size > hostImportBudget) { failReason = "import_budget"; }
+        else {
+            uint32_t slot = 0;
+            while (slot < boCount && bos[slot].size) slot++;
+            if (slot == kBoCap) failReason = "no_slot";
+            else failReason = nullptr;
+        }
+    }
+    if (failReason) {
+        recordHostBoFail(true, failReason, size);
+        return -1;
     }
     const IODirection direction = readOnly ? kIODirectionOut : kIODirectionInOut;
     IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(address, size, direction, task);
-    if (!md) return -1;
-    if (md->prepare(direction) != kIOReturnSuccess) { md->release(); return -1; }
+    if (!md) {
+        recordHostBoFail(true, "md_alloc", size);
+        return -1;
+    }
+    if (md->prepare(direction) != kIOReturnSuccess) {
+        md->release();
+        recordHostBoFail(true, "md_prepare", size);
+        return -1;
+    }
     IODMACommand *dma = IODMACommand::withSpecification(kIODMACommandOutputHost64, rn_dma::kGmc11DmaAddressBits,
         0, IODMACommand::kMapped, 0, 4096, nullptr, nullptr);
     const uint32_t pages = static_cast<uint32_t>(size / 4096ull);
@@ -10150,6 +10215,9 @@ int RedNaviProbe::importHostBo(task_t task, uint64_t address, uint64_t size, boo
                 *count = dmaCount;
                 return status == kIOReturnSuccess;
             }).ok();
+        if (!ready) failReason = "dma_pages";
+    } else {
+        failReason = !bus ? "bus_alloc" : "dma_setmd";
     }
     if (ready) {
         RNLockGuard guard(boLock);
@@ -10166,6 +10234,9 @@ int RedNaviProbe::importHostBo(task_t task, uint64_t address, uint64_t size, boo
                 hostImportBytes += size;
                 return static_cast<int>(slot);
             }
+            failReason = "race_no_slot";
+        } else {
+            failReason = "race_budget";
         }
     }
     if (bus) IOFree(bus, busBytes);
@@ -10176,6 +10247,7 @@ int RedNaviProbe::importHostBo(task_t task, uint64_t address, uint64_t size, boo
     }
     md->complete(direction);
     md->release();
+    recordHostBoFail(true, failReason, size);
     return -1;
 }
 
@@ -10361,6 +10433,19 @@ IOReturn RedNaviProbe::handleSharedSurfaceV2(const rn_uc_shared_surface_req_v2 &
     resp.import_token = token;
     resp.flags = vr.consumerObserved ? RN_SHARED_SURF_FLAG_CONSUMER_ACTIVE : 0u;
     resp.pad = 0u;
+    return kIOReturnSuccess;
+}
+
+IOReturn RedNaviProbe::handleSharedSurfaceReleaseV2(uint32_t iosurfaceId, uint32_t ownerTag,
+                                                    rn_navi33::shared_surface::GrantTable *grants) {
+    if (!navi33Card || !navi33SharedSurfaceEnabled || !navi33NativeReady || !navi33VramPoolReady)
+        return kIOReturnUnsupported;
+    if (!grants || !ownerTag || !iosurfaceId) return kIOReturnBadArgument;
+    grants->revokeBySurface(iosurfaceId);
+    RNLockGuard g(boLock);
+    const uint32_t dropped = sharedSurfaces.releaseSurface(
+        iosurfaceId, ownerTag, [this](int idx) { destroyBoLocked(idx); });
+    if (dropped) publishNavi33SharedSurfaces();
     return kIOReturnSuccess;
 }
 
@@ -10581,34 +10666,54 @@ bool RedNaviProbe::ensureNavi33BoGartMapped(int idx) {
 }
 
 int RedNaviProbe::createNavi33HostBo(uint64_t size, bool needGart) {
-    if (!navi33Card || !navi33NativeReady || size == 0 || size > kBoMaxBytes) return -1;
+    if (!navi33Card || !navi33NativeReady || size == 0 || size > kBoMaxBytes) {
+        recordHostBoFail(false, "bad_state_or_size", size);
+        return -1;
+    }
     size = (size + 4095ull) & ~4095ull;
     const uint32_t pages = static_cast<uint32_t>(size / 4096ull);
+    const char *failReason = nullptr;
     {
         RNLockGuard g(boLock);
-        if (!navi33Card || !navi33NativeReady || !bos || boBytes + size > boBudget) return -1;
-        int slot = -1;
-        for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
-        if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
-        if (slot < 0) return -1;
+        if (!navi33Card || !navi33NativeReady || !bos) failReason = "no_bos";
+        else if (boBytes + size > boBudget) failReason = "bo_budget";
+        else {
+            int slot = -1;
+            for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
+            if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
+            if (slot < 0) failReason = "no_slot";
+        }
+    }
+    if (failReason) {
+        recordHostBoFail(false, failReason, size);
+        return -1;
     }
     // Allocate, zero, and scatter-gather outside boLock so large host BO allocations
     // never block WindowServer or other clients on global boLock.
     IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, size, 4096);
-    if (!md) return -1;
+    if (!md) {
+        recordHostBoFail(false, "md_alloc", size);
+        return -1;
+    }
     void *cpu = md->getBytesNoCopy();
-    if (!cpu) { md->release(); return -1; }
+    if (!cpu) {
+        md->release();
+        recordHostBoFail(false, "md_cpu", size);
+        return -1;
+    }
     memset(cpu, 0, size);
     IODMACommand *dma = IODMACommand::withSpecification(kIODMACommandOutputHost64, rn_dma::kGmc11DmaAddressBits, 0, IODMACommand::kMapped, 0, 4096, nullptr, 0);
     if (!dma || dma->setMemoryDescriptor(md) != kIOReturnSuccess) {
         if (dma) dma->release();
         md->release();
+        recordHostBoFail(false, "dma_setmd", size);
         return -1;
     }
     uint64_t *bus = static_cast<uint64_t *>(IOMalloc(sizeof(uint64_t) * pages));
     if (!bus) {
         dma->complete(); dma->clearMemoryDescriptor(); dma->release();
         md->release();
+        recordHostBoFail(false, "bus_alloc", size);
         return -1;
     }
     const rn_dma::Result mapping = rn_dma::collectPages<IODMACommand::Segment64>(bus, pages, size,
@@ -10624,8 +10729,10 @@ int RedNaviProbe::createNavi33HostBo(uint64_t size, bool needGart) {
         IOFree(bus, sizeof(uint64_t) * pages);
         dma->complete(); dma->clearMemoryDescriptor(); dma->release();
         md->release();
+        recordHostBoFail(false, "dma_pages", size);
         return -1;
     }
+    failReason = "race_budget_or_gart";
     {
         RNLockGuard g(boLock);
         if (navi33Card && navi33NativeReady && bos && boBytes + size <= boBudget) {
@@ -10684,15 +10791,21 @@ int RedNaviProbe::createNavi33HostBo(uint64_t size, bool needGart) {
                     publishNavi33GartPool();
                     return idx;
                 }
+                failReason = "gart_pte_verify";
                 for (uint32_t p = 0; p < pages; p++) navi33GartWritePte(firstPage + p, 0);
                 navi33GartFlushWrites();
                 navi33GartPool.release(pageOff, size);
+            } else if (slot < 0) {
+                failReason = "race_no_slot";
+            } else {
+                failReason = "gart_pool_full";
             }
         }
     }
     IOFree(bus, sizeof(uint64_t) * pages);
     dma->complete(); dma->clearMemoryDescriptor(); dma->release();
     md->release();
+    recordHostBoFail(false, failReason, size);
     return -1;
 }
 
@@ -15522,14 +15635,227 @@ bool RedNaviProbe::start(IOService *provider) {
     if (asic) rn_gc_select(asic->gc);
     publishAsic();
     if (pci->configRead16(kIOPCIConfigVendorID) == 0x1002 && deviceId == 0x7480) {
-        const rn_navi33::RuntimeReport check =
+        return startNavi33(nativeInit, nativeInitRequested, nativeSmuArg);
+    }
+    // Other non-Navi32 devices retain the legacy diagnostic behaviour.
+    // Navi33 has already taken its own validation path above.
+    if (deviceId != 0x747E) {
+        IOLog("RedNavi: device 0x%04x is not a Navi 32: discovery diagnostic only\n", deviceId);
+        registerService();
+        return true;
+    }
+    if (!asic) {
+        IOLog("RedNavi: device 0x%04x with %u MB of VRAM is not in the ASIC table, read-only: IP discovery and VBIOS only\n",
+              pci->configRead16(kIOPCIConfigDeviceID), vramMbytes);
+        dumpVbios();
+        registerService();
+        return true;
+    }
+    // System Information reads the GPU name and VRAM size from these properties of the PCI node. Published for every known board, before the read-only and
+    // RX 7600 ladder paths return: on the RX 7600 they were never set and System Information showed the 7 MB of the firmware framebuffer and no chipset.
+    {
+        uint32_t vramMb = board->vram_mb;
+        OSData *m = OSData::withBytes(board->model, static_cast<unsigned int>(strlen(board->model) + 1));
+        OSData *v = OSData::withBytes(&vramMb, sizeof(vramMb));
+        if (m) { pci->setProperty("model", m); m->release(); }
+        if (v) { pci->setProperty("VRAM,totalMB", v); v->release(); }
+    }
+
+    // IP bases cannot be resolved until the copied discovery table exists.
+    for (uint32_t i = 0; i < 4; i++)
+        ipBase(kRNHwIdGc, &gpu.reg_offset[RN_GC_HWIP][0][i], i);
+    ipBase(kRNHwIdMp1, &gpu.reg_offset[RN_MP1_HWIP][0][0]);
+    dumpVbios();
+    dumpRegs(kRNMailboxRegs, sizeof(kRNMailboxRegs) / sizeof(kRNMailboxRegs[0]), "mailbox-regs");
+    if (asic == &kRNAsicNavi33) dumpRegs(kRNMmhubRegs302, sizeof(kRNMmhubRegs302) / sizeof(kRNMmhubRegs302[0]), "mmhub-regs");
+    else dumpRegs(kRNMmhubRegs, sizeof(kRNMmhubRegs) / sizeof(kRNMmhubRegs[0]), "mmhub-regs");
+    dumpRegs(kRNDmcubRegs, sizeof(kRNDmcubRegs) / sizeof(kRNDmcubRegs[0]), "dmcub-regs");
+    dumpRegs(kRNHpdRegs, sizeof(kRNHpdRegs) / sizeof(kRNHpdRegs[0]), "hpd-regs");
+    smuProbe("smu-info-early", false);   // registers only, before any stage that writes to the card
+    dmcubSnapshot("dmcub-snap-boot");
+    loadPspChain();
+    if (createPspRing()) {
+        sendPspBootCfgGet();
+        sendPspLoadToc();
+        sendPspSetupTmr();
+        loadSmuFw();
+        loadGcFw();
+    }
+    loadDmcub();
+    dpInit();
+    probeAux();
+    selectMode();
+    dpTrain();
+    dcnReplay();
+    dcnDump();
+    smuProbe("smu-info", true);          // messages, once the PSP and the display are up
+    {
+        struct rn_device *adev = &gpu;
+        const char *hn[3] = {"c2pmsg_90", "sdma_version", "ms_uptime"};
+        uint32_t hv[3] = {RREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_90), rd(0x1295 * 4), 0};
+        rnPublish(this, "after-smu-probe", hn, hv, 3);
+    }
+    sdmaTest();
+    publishFramebuffer();
+    registerService();
+    return true;
+}
+
+struct RedNaviProbe::Navi33StartCtx {
+    static void *operator new(size_t sz) noexcept { return IOMalloc(sz); }
+    static void operator delete(void *p, size_t sz) noexcept { if (p) IOFree(p, sz); }
+
+    bool nativeInitRequested {false};
+    uint32_t nativeSmuArg {0u};
+    rn_navi33::RuntimeReport check {};
+
+    uint32_t fbBase {0u}, fbTop {0u}, fbOffset {0u};
+    uint64_t bar0Bytes {0ull};
+    bool mmhubRead {false};
+    bool p6MemoryVerified {false};
+    uint32_t gfxFbOffsetRaw {0u};
+    bool gfxFbOffsetRead {false};
+    uint32_t pspInit {0u}, pspSos {0u}, smuResp {0u};
+    bool pspRead {false}, smuRead {false};
+    rn_navi33::p6_psp::Report gate {};
+    rn_navi33::p6_boot::Evidence bootEvidence {};
+    rn_navi33::p6_boot::Report bootFirmware {};
+    rn_navi33::address::GeometryResult stageGeometry {};
+    uint64_t discoveryOffset {0ull};
+    uint64_t sysVisibleBytes {0ull};
+    rn_navi33::vram_reservation::Plan reservePlan {};
+    rn_navi33::vram_ledger::Report ledger {};
+    rn_navi33::allocator_carve::Report carve {};
+    rn_navi33::fw_pri_owner::Report dmaOwner {};
+    rn_navi33::gart_owner::Plan gartPlan {};
+    bool firmwareDigestTrusted {false};
+
+    uint32_t p7StepArg {0u};
+    rn_navi33::p7_runtime::Input p7Input {};
+    rn_navi33::p7_runtime::Report p7Gate {};
+    rn_navi33::p7_runtime::Report p7AfterPsp {};
+    struct rn_gmc p7Gmc {};
+    bool p7GartReady {false};
+    bool p7PspOk {false};
+    uint32_t p7SosAfter {0u};
+
+    bool p73PmfwPresent {false};
+    bool p73PmfwMetadataVerified {false};
+    bool p73PmfwDigestTrusted {false};
+    bool p73PmfwTargetVerified {false};
+    bool p73PmfwTargetMatch {false};
+    uint32_t p73PmfwTargetRevision {0u};
+    uint32_t p73HardwareMp1Revision {0u};
+    uint32_t p73PmfwVersion {0u};
+    uint32_t p73PmfwBytes {0u};
+    uint64_t p73StageGpuVa {0ull};
+    uint32_t p73MappingError {0u};
+    bool p73StagePrepared {false};
+    bool p73StageMapped {false};
+    bool p73StagePteVerified {false};
+    uint32_t p73BadPte {0xffffffffu};
+    bool p73FenceOk {false};
+    bool p73PmfwAccepted {false};
+
+    uint32_t p71MappingError {0u};
+    bool p71RuntimeMapped {false};
+    bool p71RingCreated {false};
+    bool p71TocAccepted {false};
+    uint32_t p71TocStatus {0xffffffffu};
+    uint32_t p71TmrBytes {0u};
+    uint64_t p71RingGpuVa {0ull};
+    uint64_t p71CmdGpuVa {0ull};
+    uint64_t p71FenceGpuVa {0ull};
+
+    bool p713StageOptIn {false};
+    rn_navi33::p713_stage_expand::Input p713StageInput {};
+    rn_navi33::p713_stage_expand::Report p713StagePlan {};
+    uint64_t p713StageAllocBytes {0ull};
+
+    rn_navi33::p7_tmr::Input p72TmrInput {};
+    rn_navi33::p7_tmr::Report p72Tmr {};
+    rn_navi33::p7_postpsp::Input postInput {};
+    rn_navi33::p7_postpsp::Report postTmrGate {};
+
+    bool p74FenceOk {false};
+    bool p74ResponseValid {false};
+    bool p74Accepted {false};
+    uint32_t p74TransportError {0u};
+    bool p74Quarantined {false};
+    uint32_t p74FenceExpected {0u};
+    uint32_t p74FenceObserved {0u};
+
+    rn_navi33::p75_sdma::Input p75Input {};
+    rn_navi33::p76_sdma::Input p76Input {};
+    rn_navi33::p77_gc_pfp::Input p77Input {};
+    rn_navi33::p78_gc_pfp_p0::Input p78Input {};
+    rn_navi33::p79_gc_pfp_p1::Input p79Input {};
+    rn_navi33::p710_gc_me::Input p710Input {};
+    rn_navi33::p711_gc_me_p0::Input p711Input {};
+    rn_navi33::p712_gc_me_p1::Input p712Input {};
+    rn_navi33::p713_gc_mec::Input p713Input {};
+    rn_navi33::p714_gc_mec_p0::Input p714Input {};
+    rn_navi33::p715_gc_mec_p1::Input p715Input {};
+    rn_navi33::p716_gc_mec_p2::Input p716Input {};
+    rn_navi33::p717_gc_mec_p3::Input p717Input {};
+    rn_navi33::p718_rlc_g::Input p718Input {};
+    rn_navi33::p719_imu_i::Input p719Input {};
+    rn_navi33::p720_imu_d::Input p720Input {};
+    rn_navi33::p721_mes_sched_code::Input p721Input {};
+    rn_navi33::p722_mes_sched_data::Input p722Input {};
+    rn_navi33::p723_mes_kiq_code::Input p723Input {};
+    rn_navi33::p724_mes_kiq_data::Input p724Input {};
+
+    struct StepStatus {
+        bool fenceOk {false};
+        bool responseValid {false};
+        bool accepted {false};
+        uint32_t transportError {0u};
+        bool quarantined {false};
+        uint32_t wptrAfter {0u};
+        uint32_t rptrFinal {0u};
+        uint32_t fenceExpected {0u};
+        uint32_t fenceObserved {0u};
+        uint32_t fwVersion {0u};
+    };
+    StepStatus step[25] {};
+
+    struct rn_navi33_compute_boot computeBoot {};
+    struct rn_gart_flush_result gfxFlushResult {};
+    struct rn_gart_flush_result gfxFlushRetryResult {};
+    struct rn_gfxhub_state gfxHubState {};
+
+    rn_navi33::p725_rlc_autoload::Input p725Input {};
+    uint32_t p725Mp1Base {0u};
+    bool p725Mp1Found {false};
+    rn_navi33::rlc_readonly_preflight::Input p725PreInput {};
+    rn_navi33::rlc_readonly_preflight::Report p725Preflight {};
+    bool p726ExactNavi33 {false};
+    uint64_t p727ElapsedNs {0ull};
+    uint32_t p727MonotonicChecks {0u};
+    bool p727DeadlineExpired {false};
+    bool p727ClockRegressed {false};
+    bool p727GlobalAttemptClaimAcquired {false};
+    bool p725BootComplete {false};
+};
+
+bool RedNaviProbe::navi33ReadBar(uint32_t base, uint32_t dword, uint32_t *out) {
+    uint32_t byteOff = 0;
+    if (!rn_navi33::checkedBarDword(base, dword, regs->getLength(), &byteOff))
+        return false;
+    *out = rd(byteOff);
+    return true;
+}
+
+void RedNaviProbe::navi33StartDiscoveryAndP736(Navi33StartCtx &s) {
+        s.check =
             rn_navi33::inspectRuntimeDiscovery(0x1002, 0x7480,
                 disc ? static_cast<const uint8_t *>(disc->getBytesNoCopy()) : nullptr,
                 disc ? disc->getLength() : 0);
-        setProperty("navi33-discovery-error", static_cast<uint64_t>(check.error), 32);
-        setProperty("navi33-blocks-found", static_cast<uint64_t>(check.blocksFound), 32);
-        setProperty("navi33-binary-header-major", static_cast<uint64_t>(check.binaryMajor), 32);
-        setProperty("navi33-ip-table-version", static_cast<uint64_t>(check.tableVersion), 32);
+        setProperty("navi33-discovery-error", static_cast<uint64_t>(s.check.error), 32);
+        setProperty("navi33-blocks-found", static_cast<uint64_t>(s.check.blocksFound), 32);
+        setProperty("navi33-binary-header-major", static_cast<uint64_t>(s.check.binaryMajor), 32);
+        setProperty("navi33-ip-table-version", static_cast<uint64_t>(s.check.tableVersion), 32);
 
         // P7.36: opt-in ONLY. Prepare an address plan from the validated
         // discovery image; never infer SMU ownership from this preflight.
@@ -15541,19 +15867,19 @@ bool RedNaviProbe::start(IOService *provider) {
             PE_parse_boot_argn("rednavi_navi33_p736_response_read",
                                &p736RawOptIn, sizeof(p736RawOptIn)) &&
             p736RawOptIn == 1u;
-        p736Config.exactNavi33 = check.eligibleForComputeBringup();
+        p736Config.exactNavi33 = s.check.eligibleForComputeBringup();
         p736Config.mp1Is13_0_7 =
-            check.observed.smu.major == 13u &&
-            check.observed.smu.minor == 0u &&
-            check.observed.smu.revision == 7u;
+            s.check.observed.smu.major == 13u &&
+            s.check.observed.smu.minor == 0u &&
+            s.check.observed.smu.revision == 7u;
         p736Config.directBar5MappingReady =
             regs && regs->getVirtualAddress() != 0u;
         p736Config.bar5MappedBytes =
             regs ? regs->getLength() : 0ull;
         p736Config.mp1BaseDword =
-            check.eligibleForComputeBringup() &&
-            rn_navi33::hasComputeRegisterBases(check)
-            ? check.bases.mp1.dwords[0] : 0u;
+            s.check.eligibleForComputeBringup() &&
+            rn_navi33::hasComputeRegisterBases(s.check)
+            ? s.check.bases.mp1.dwords[0] : 0u;
         p736ConfigError = rn_navi33::p736_response_sampler::configure(
             p736ResponseSampler, p736Config);
         setProperty("navi33-p7-mp1-response-monitor-requested",
@@ -15603,22 +15929,12 @@ bool RedNaviProbe::start(IOService *provider) {
             IOLog("RedNavi: P7.37 explicitly armed for four extra "
                   "C2PMSG_66/82 direct reads per Kext image; "
                   "NO commands and NO writer attribution\n");
-        if (check.eligibleForComputeBringup()) {
-            // Explicitly select the gfx1102 M4 flavor without using the
-            // Navi32 firmware, GART, MES or queue start path.
-            const auto m4Profile = rn_navi33::m4::forNavi33(check);
-            if (m4Profile.valid()) {
-                gpu.gfxhub_variant = RN_GFXHUB_NAVI33_V3_0;
-                setProperty("navi33-m4-selected-gfxhub", static_cast<uint64_t>(m4Profile.gfxhub), 32);
-                setProperty("navi33-m4-selected-mmhub", static_cast<uint64_t>(m4Profile.mmhub), 32);
-                setProperty("navi33-m4-gpu-writes-enabled", false);
-            }
-            IOLog("RedNavi: Navi33 GC11.0.2 / SDMA6.0.2 / PSP13.0.7 / SMU13.0.7 / DCN3.2.1 / MMHUB3.0.2 verified from device IP Discovery\n");
-            setProperty("navi33-identity-verified", true);
-            // Populate genuine gfx1102 segment bases before any future SOC15
-            // register writes. Every source is the validated device table.
-            if (rn_navi33::hasComputeRegisterBases(check)) {
-                const auto &ips = check.bases;
+}
+
+void RedNaviProbe::navi33StartMemoryAndP6(Navi33StartCtx &s) {
+    [this, &s]() __attribute__((noinline)) {
+                const auto &check = s.check;
+                const auto &ips = s.check.bases;
                 for (uint32_t i = 0; i < 4; ++i) gpu.reg_offset[RN_GC_HWIP][0][i] = ips.gc.dwords[i];
                 for (uint32_t i = 0; i < ips.mmhub.count && i < RN_MAX_SEG; ++i)
                     gpu.reg_offset[RN_MMHUB_HWIP][0][i] = ips.mmhub.dwords[i];
@@ -15649,30 +15965,23 @@ bool RedNaviProbe::start(IOService *provider) {
                 // P5 reads Navi33 MMHUB 3.0.2 FB_LOCATION_BASE/TOP/OFFSET.
                 // Register offsets come from mmhub_3_0_2_offset.h, not MMHUB 3.0.0.
                 // PSP/SMU mailbox status is reported separately. These are live GPU reads.
-                auto readBar = [&](uint32_t base, uint32_t dword, uint32_t *out) -> bool {
-                    uint32_t byteOff = 0;
-                    if (!rn_navi33::checkedBarDword(base, dword, regs->getLength(), &byteOff))
-                        return false;
-                    *out = rd(byteOff);
-                    return true;
-                };
-                uint32_t fbBase = 0, fbTop = 0, fbOffset = 0;
+                uint32_t &fbBase = s.fbBase, &fbTop = s.fbTop, &fbOffset = s.fbOffset;
                 IODeviceMemory *aperture = pci->getDeviceMemoryWithRegister(
                     kIOPCIConfigBaseAddress0 + kRNVramBar * 4);
                 navi33Aperture = aperture;   // the window the CPU reaches (checkpoint 0.0.95)
-                const uint64_t bar0Bytes = aperture ? aperture->getLength() : 0;
-                const bool mmhubRead =
-                    readBar(ips.mmhub.dwords[0], rn_navi33::mmhub_v3_0_2::kFbLocationBaseDword, &fbBase) &&
-                    readBar(ips.mmhub.dwords[0], rn_navi33::mmhub_v3_0_2::kFbLocationTopDword, &fbTop) &&
-                    readBar(ips.mmhub.dwords[0], rn_navi33::mmhub_v3_0_2::kFbOffsetDword, &fbOffset);
-                bool p6MemoryVerified = false;
-                uint32_t gfxFbOffsetRaw = 0;
-                const bool gfxFbOffsetRead = readBar(
+                s.bar0Bytes = aperture ? aperture->getLength() : 0;
+                s.mmhubRead =
+                    navi33ReadBar(ips.mmhub.dwords[0], rn_navi33::mmhub_v3_0_2::kFbLocationBaseDword, &fbBase) &&
+                    navi33ReadBar(ips.mmhub.dwords[0], rn_navi33::mmhub_v3_0_2::kFbLocationTopDword, &fbTop) &&
+                    navi33ReadBar(ips.mmhub.dwords[0], rn_navi33::mmhub_v3_0_2::kFbOffsetDword, &fbOffset);
+                bool &p6MemoryVerified = s.p6MemoryVerified;
+                uint32_t &gfxFbOffsetRaw = s.gfxFbOffsetRaw;
+                s.gfxFbOffsetRead = navi33ReadBar(
                     ips.gc.dwords[0], regGCMC_VM_FB_OFFSET, &gfxFbOffsetRaw);
-                if (mmhubRead) {
+                if (s.mmhubRead) {
                     const auto memory = rn_navi33::makeMemoryWindow(
-                        fbBase, fbTop, fbOffset, vramMbytes, bar0Bytes);
-                    const char *mn[] = {"fb_base_raw", "fb_top_raw", "fb_offset_raw",
+                        fbBase, fbTop, fbOffset, vramMbytes, s.bar0Bytes);
+                    static const char *const mn[] = {"fb_base_raw", "fb_top_raw", "fb_offset_raw",
                         "fb_start_lo", "fb_start_hi", "fb_end_lo", "fb_end_hi",
                         "vram_mib", "bar0_mib", "preflight_error"};
                     const uint32_t mv[] = {fbBase, fbTop, fbOffset,
@@ -15680,7 +15989,7 @@ bool RedNaviProbe::start(IOService *provider) {
                         static_cast<uint32_t>(memory.fbStart >> 32),
                         static_cast<uint32_t>(memory.fbEnd),
                         static_cast<uint32_t>(memory.fbEnd >> 32),
-                        vramMbytes, static_cast<uint32_t>(bar0Bytes >> 20),
+                        vramMbytes, static_cast<uint32_t>(s.bar0Bytes >> 20),
                         static_cast<uint32_t>(memory.error)};
                     rnPublish(this, "navi33-memory-preflight", mn, mv, 10);
                     // Linux gmc_v11_0_vram_gtt_location derives the
@@ -15688,11 +15997,11 @@ bool RedNaviProbe::start(IOService *provider) {
                     // FB_LOCATION_BASE MC address. Read both hubs and reject
                     // mismatches instead of silently treating them as equal.
                     const auto geometry = rn_navi33::address::makeGeometry(
-                        memory, gfxFbOffsetRaw, gfxFbOffsetRead);
+                        memory, gfxFbOffsetRaw, s.gfxFbOffsetRead);
                     p6MemoryVerified = memory.valid() && geometry.ok();
                     setProperty("navi33-memory-window-verified", memory.valid());
                     setProperty("navi33-address-geometry-verified", geometry.ok());
-                    const char *const an[] = {
+                    static const char *const an[] = {
                         "error", "gfx_fb_offset_raw", "mmhub_fb_offset_raw",
                         "gfx_read_ok", "mc_start_lo", "mc_start_hi",
                         "pte_phys_lo", "pte_phys_hi", "usable_mib", "cpu_visible_mib"
@@ -15701,7 +16010,7 @@ bool RedNaviProbe::start(IOService *provider) {
                     const uint64_t physical = geometry.ok() ? geometry.geometry.pteBase.value : 0ull;
                     const uint32_t av[] = {
                         static_cast<uint32_t>(geometry.error), gfxFbOffsetRaw,
-                        fbOffset, static_cast<uint32_t>(gfxFbOffsetRead),
+                        fbOffset, static_cast<uint32_t>(s.gfxFbOffsetRead),
                         static_cast<uint32_t>(mc), static_cast<uint32_t>(mc >> 32),
                         static_cast<uint32_t>(physical), static_cast<uint32_t>(physical >> 32),
                         static_cast<uint32_t>(memory.fbBytes >> 20),
@@ -15714,7 +16023,7 @@ bool RedNaviProbe::start(IOService *provider) {
                         setProperty("navi33-fb-start", memory.fbStart, 64);
                         setProperty("navi33-fb-end", memory.fbEnd, 64);
                         IOLog("RedNavi: Navi33 FB window 0x%llx..0x%llx VRAM %u MiB BAR0 %llu MiB\n",
-                              memory.fbStart, memory.fbEnd, vramMbytes, bar0Bytes >> 20);
+                              memory.fbStart, memory.fbEnd, vramMbytes, s.bar0Bytes >> 20);
                     } else {
                         IOLog("RedNavi: Navi33 memory preflight error %u\n",
                               static_cast<unsigned>(memory.error));
@@ -15724,32 +16033,37 @@ bool RedNaviProbe::start(IOService *provider) {
                     setProperty("navi33-memory-window-verified", false);
                 }
 
-                uint32_t pspInit = 0, pspSos = 0, smuResp = 0;
-                const bool pspRead =
-                    readBar(ips.mp0.dwords[0], 0x061, &pspInit) &&
-                    readBar(ips.mp0.dwords[0], 0x091, &pspSos);
-                const bool smuRead = readBar(ips.mp1.dwords[0], 0x29a, &smuResp);
-                const char *pn[] = {"psp_ifwi_ready", "psp_sos_alive",
+    }();
+    [this, &s]() __attribute__((noinline)) {
+        const auto &check = s.check;
+        const auto &ips = s.check.bases;
+        const bool p6MemoryVerified = s.p6MemoryVerified;
+                uint32_t &pspInit = s.pspInit, &pspSos = s.pspSos, &smuResp = s.smuResp;
+                s.pspRead =
+                    navi33ReadBar(ips.mp0.dwords[0], 0x061, &pspInit) &&
+                    navi33ReadBar(ips.mp0.dwords[0], 0x091, &pspSos);
+                s.smuRead = navi33ReadBar(ips.mp1.dwords[0], 0x29a, &smuResp);
+                static const char *const pn[] = {"psp_ifwi_ready", "psp_sos_alive",
                                     "smu_response", "psp_read_ok", "smu_read_ok"};
                 const uint32_t pv[] = {pspInit, pspSos, smuResp,
-                                       static_cast<uint32_t>(pspRead),
-                                       static_cast<uint32_t>(smuRead)};
+                                       static_cast<uint32_t>(s.pspRead),
+                                       static_cast<uint32_t>(s.smuRead)};
                 rnPublish(this, "navi33-firmware-preflight", pn, pv, 5);
                 // P6.1 is a fail-closed readiness report, not a PSP loader.
                 // In particular, SOS-alive is not proof of ring ownership.
                 const rn_navi33::p6_psp::Evidence evidence{
                     check.eligibleForComputeBringup(), true, p6MemoryVerified,
-                    pspRead, pspInit, pspSos
+                    s.pspRead, pspInit, pspSos
                 };
-                const auto gate = rn_navi33::p6_psp::inspect(evidence);
-                const char *const p6names[] = {"status", "ifwi_ready",
+                s.gate = rn_navi33::p6_psp::inspect(evidence);
+                static const char *const p6names[] = {"status", "ifwi_ready",
                     "sos_alive", "firmware_required", "may_issue_psp_commands"};
                 const uint32_t p6values[] = {
-                    static_cast<uint32_t>(gate.status),
-                    static_cast<uint32_t>(gate.ifwiReady),
-                    static_cast<uint32_t>(gate.secureOsAlive),
-                    static_cast<uint32_t>(gate.firmwareRequired),
-                    static_cast<uint32_t>(gate.mayIssuePspCommands)
+                    static_cast<uint32_t>(s.gate.status),
+                    static_cast<uint32_t>(s.gate.ifwiReady),
+                    static_cast<uint32_t>(s.gate.secureOsAlive),
+                    static_cast<uint32_t>(s.gate.firmwareRequired),
+                    static_cast<uint32_t>(s.gate.mayIssuePspCommands)
                 };
                 rnPublish(this, "navi33-p6-psp-preflight", p6names,
                           p6values, sizeof(p6values) / sizeof(p6values[0]));
@@ -15757,7 +16071,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 // P6.2: validate locally generated PSP13.0.7 firmware metadata,
                 // then run the staging/ownership contract. This path performs
                 // NO firmware copy, VRAM reservation, ring creation or PSP MMIO.
-                rn_navi33::p6_boot::Evidence bootEvidence{};
+                auto &bootEvidence = s.bootEvidence; bootEvidence = {};
 #if defined(RN_HAVE_PSP_FW) && defined(RN_PSP_FW_METADATA_V1)
                 bootEvidence.major = static_cast<uint8_t>(kRNPspTargetMajor);
                 bootEvidence.minor = static_cast<uint8_t>(kRNPspTargetMinor);
@@ -15769,30 +16083,38 @@ bool RedNaviProbe::start(IOService *provider) {
                 bootEvidence.componentMask = kRNPspComponentMask;
                 bootEvidence.maxComponentBytes = kRNPspMaxComponentBytes;
 #endif
-                const auto bootFirmware = rn_navi33::p6_boot::inspect(bootEvidence);
-                const char *const bfn[] = {
+                s.bootFirmware = rn_navi33::p6_boot::inspect(bootEvidence);
+                static const char *const bfn[] = {
                     "error", "metadata_verified", "target_major", "target_minor",
                     "target_revision", "source_bytes", "component_mask",
                     "required_mask", "max_component_bytes", "stage_bytes",
                     "may_load_psp"
                 };
                 const uint32_t bfv[] = {
-                    static_cast<uint32_t>(bootFirmware.error),
-                    static_cast<uint32_t>(bootFirmware.metadataVerified),
+                    static_cast<uint32_t>(s.bootFirmware.error),
+                    static_cast<uint32_t>(s.bootFirmware.metadataVerified),
                     bootEvidence.major, bootEvidence.minor, bootEvidence.revision,
                     bootEvidence.sourceBytes, bootEvidence.componentMask,
-                    bootFirmware.requiredMask, bootEvidence.maxComponentBytes,
-                    bootFirmware.stageBytes,
-                    static_cast<uint32_t>(bootFirmware.mayLoadPsp)
+                    s.bootFirmware.requiredMask, bootEvidence.maxComponentBytes,
+                    s.bootFirmware.stageBytes,
+                    static_cast<uint32_t>(s.bootFirmware.mayLoadPsp)
                 };
                 rnPublish(this, "navi33-p6-boot-firmware", bfn, bfv,
                           sizeof(bfv) / sizeof(bfv[0]));
 
+    }();
+    [this, &s]() __attribute__((noinline)) {
+        const bool mmhubRead = s.mmhubRead;
+        const uint32_t fbBase = s.fbBase, fbTop = s.fbTop, fbOffset = s.fbOffset;
+        const uint64_t bar0Bytes = s.bar0Bytes;
+        const uint32_t gfxFbOffsetRaw = s.gfxFbOffsetRaw;
+        const bool gfxFbOffsetRead = s.gfxFbOffsetRead;
+        IODeviceMemory *aperture = navi33Aperture;
                 const auto stageMemory = mmhubRead ?
                     rn_navi33::makeMemoryWindow(fbBase, fbTop, fbOffset,
                                                 vramMbytes, bar0Bytes) :
                     rn_navi33::MemoryWindow{};
-                const auto stageGeometry = rn_navi33::address::makeGeometry(
+                s.stageGeometry = rn_navi33::address::makeGeometry(
                     stageMemory, gfxFbOffsetRaw, gfxFbOffsetRead);
 
                 // P6.4b read-only boot-framebuffer evidence. PE_current_console()
@@ -15805,7 +16127,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 const uint64_t barPhys = aperture ?
                     aperture->getPhysicalSegment(0, nullptr,
                                                  kIOMemoryMapperNone) : 0ull;
-                const uint64_t discoveryOffset = vramMbytes ?
+                s.discoveryOffset = vramMbytes ?
                     ((static_cast<uint64_t>(vramMbytes) << 20) - kRNDiscoveryTmrOffset) : 0ull;
                 uint64_t consoleEndEstimate = 0;
                 if (consoleRead && barPhys && (consoleInfo.v_baseAddr & 1ull)) {
@@ -15819,15 +16141,15 @@ bool RedNaviProbe::start(IOService *provider) {
                             consoleEndEstimate = cOff + cBytes;
                     }
                 }
-                const uint64_t sysVisibleBytes = stageGeometry.ok() ?
+                s.sysVisibleBytes = s.stageGeometry.ok() ?
                     rn_navi33::vram_pool::systemVisibleAperture(
-                        stageGeometry.geometry.cpuVisibleBytes,
-                        discoveryOffset,
+                        s.stageGeometry.geometry.cpuVisibleBytes,
+                        s.discoveryOffset,
                         consoleEndEstimate) : 0ull;
                 rn_navi33::vram_reservation::Input reserveInput{};
                 reserveInput.barPhys = barPhys;
                 reserveInput.barBytes = bar0Bytes;
-                reserveInput.cpuVisibleBytes = sysVisibleBytes;
+                reserveInput.cpuVisibleBytes = s.sysVisibleBytes;
                 if (consoleRead) {
                     reserveInput.consoleRawAddress =
                         static_cast<uint64_t>(consoleInfo.v_baseAddr);
@@ -15836,21 +16158,21 @@ bool RedNaviProbe::start(IOService *provider) {
                     reserveInput.consoleHeight =
                         static_cast<uint32_t>(consoleInfo.v_height);
                 }
-                const auto reservePlan =
+                s.reservePlan =
                     rn_navi33::vram_reservation::inspect(reserveInput);
                 // The owners of the window the CPU reaches, for the pool of
                 // the visible VRAM (checkpoint 0.0.95): the console of the
                 // card and the tables of the driver, which the reservation
                 // has just placed.
-                navi33ConsoleOffset = reservePlan.console.offset;
-                navi33ConsoleBytes = reservePlan.console.bytes;
-                navi33LedgerOffset = reservePlan.vmTrees.offset;
+                navi33ConsoleOffset = s.reservePlan.console.offset;
+                navi33ConsoleBytes = s.reservePlan.console.bytes;
+                navi33LedgerOffset = s.reservePlan.vmTrees.offset;
                 navi33LedgerBytes =
-                    reserveInput.cpuVisibleBytes > reservePlan.vmTrees.offset
-                        ? reserveInput.cpuVisibleBytes - reservePlan.vmTrees.offset
+                    reserveInput.cpuVisibleBytes > s.reservePlan.vmTrees.offset
+                        ? reserveInput.cpuVisibleBytes - s.reservePlan.vmTrees.offset
                         : 0ull;
 
-                const char *const fbn[] = {
+                static const char *const fbn[] = {
                     "error", "console_read", "bar_phys_lo", "bar_phys_hi",
                     "bar_bytes", "console_raw_lo", "console_raw_hi",
                     "console_phys_lo", "console_phys_hi",
@@ -15859,42 +16181,42 @@ bool RedNaviProbe::start(IOService *provider) {
                     "console_bytes", "inside_bar"
                 };
                 const uint32_t fbv[] = {
-                    static_cast<uint32_t>(reservePlan.error),
+                    static_cast<uint32_t>(s.reservePlan.error),
                     static_cast<uint32_t>(consoleRead),
                     static_cast<uint32_t>(barPhys),
                     static_cast<uint32_t>(barPhys >> 32),
                     static_cast<uint32_t>(bar0Bytes),
                     static_cast<uint32_t>(reserveInput.consoleRawAddress),
                     static_cast<uint32_t>(reserveInput.consoleRawAddress >> 32),
-                    static_cast<uint32_t>(reservePlan.consolePhys),
-                    static_cast<uint32_t>(reservePlan.consolePhys >> 32),
-                    static_cast<uint32_t>(reservePlan.consolePhysicalEncoded),
+                    static_cast<uint32_t>(s.reservePlan.consolePhys),
+                    static_cast<uint32_t>(s.reservePlan.consolePhys >> 32),
+                    static_cast<uint32_t>(s.reservePlan.consolePhysicalEncoded),
                     static_cast<uint32_t>(reserveInput.consoleRowBytes),
                     static_cast<uint32_t>(consoleInfo.v_width),
                     static_cast<uint32_t>(consoleInfo.v_height),
                     static_cast<uint32_t>(consoleInfo.v_depth),
-                    static_cast<uint32_t>(reservePlan.console.offset),
-                    static_cast<uint32_t>(reservePlan.console.offset >> 32),
-                    static_cast<uint32_t>(reservePlan.consoleBytes),
-                    static_cast<uint32_t>(reservePlan.consoleInsideBar)
+                    static_cast<uint32_t>(s.reservePlan.console.offset),
+                    static_cast<uint32_t>(s.reservePlan.console.offset >> 32),
+                    static_cast<uint32_t>(s.reservePlan.consoleBytes),
+                    static_cast<uint32_t>(s.reservePlan.consoleInsideBar)
                 };
                 rnPublish(this, "navi33-boot-framebuffer", fbn, fbv,
                           sizeof(fbv) / sizeof(fbv[0]));
 
-                const char *const vrn[] = {
+                static const char *const vrn[] = {
                     "error", "page_table_offset", "page_table_bytes",
                     "scratch_offset", "dummy_offset", "candidate_nonoverlap",
                     "reservation_owned", "may_write_vram"
                 };
                 const uint32_t vrv[] = {
-                    static_cast<uint32_t>(reservePlan.error),
-                    static_cast<uint32_t>(reservePlan.pageTable.offset),
-                    static_cast<uint32_t>(reservePlan.pageTable.bytes),
-                    static_cast<uint32_t>(reservePlan.scratch.offset),
-                    static_cast<uint32_t>(reservePlan.dummy.offset),
-                    static_cast<uint32_t>(reservePlan.candidateNonOverlapping),
-                    static_cast<uint32_t>(reservePlan.reservationOwned),
-                    static_cast<uint32_t>(reservePlan.mayWriteVram)
+                    static_cast<uint32_t>(s.reservePlan.error),
+                    static_cast<uint32_t>(s.reservePlan.pageTable.offset),
+                    static_cast<uint32_t>(s.reservePlan.pageTable.bytes),
+                    static_cast<uint32_t>(s.reservePlan.scratch.offset),
+                    static_cast<uint32_t>(s.reservePlan.dummy.offset),
+                    static_cast<uint32_t>(s.reservePlan.candidateNonOverlapping),
+                    static_cast<uint32_t>(s.reservePlan.reservationOwned),
+                    static_cast<uint32_t>(s.reservePlan.mayWriteVram)
                 };
                 rnPublish(this, "navi33-vram-reservation-candidate", vrn, vrv,
                           sizeof(vrv) / sizeof(vrv[0]));
@@ -15902,6 +16224,13 @@ bool RedNaviProbe::start(IOService *provider) {
                 // P6.5: software-only ownership ledger. This claims the
                 // candidate inside RedNavi's bookkeeping, but does not touch
                 // VRAM or authorize any GART/PTE operation.
+    }();
+    [this, &s]() __attribute__((noinline)) {
+        const auto &stageGeometry = s.stageGeometry;
+        const auto &reservePlan = s.reservePlan;
+        const uint64_t sysVisibleBytes = s.sysVisibleBytes;
+        const uint64_t discoveryOffset = s.discoveryOffset;
+        const bool nativeInitRequested = s.nativeInitRequested;
                 uint32_t vramOwnerArg = 0;
                 const bool vramOwnerRequested =
                     stageGeometry.ok() &&
@@ -15909,9 +16238,9 @@ bool RedNaviProbe::start(IOService *provider) {
                     PE_parse_boot_argn("rednavi_navi33_vram_owner_probe",
                                        &vramOwnerArg, sizeof(vramOwnerArg)) &&
                     vramOwnerArg == 1u;
-                // The ledger also runs when the ladder of the user VM is
+                // The s.ledger also runs when the ladder of the user VM is
                 // on: the pool of the table pages of the VMIDs has to be a
-                // range the ledger owns (checkpoint 0.0.88).
+                // range the s.ledger owns (checkpoint 0.0.88).
                 const bool ledgerRequested = vramOwnerRequested || navi33VmEnabled;
                 rn_navi33::vram_ledger::Input ledgerInput{};
                 ledgerInput.requested = ledgerRequested;
@@ -15922,7 +16251,7 @@ bool RedNaviProbe::start(IOService *provider) {
                     reservePlan.consolePhysicalEncoded;
                 ledgerInput.allocatorInactive = !gpuLive && !vmReady;
                 // The window the CPU reaches. The pool of the table pages of
-                // the user VMIDs is the range the ledger owns below the page
+                // the user VMIDs is the range the s.ledger owns below the page
                 // table of the GART (checkpoint 0.0.88), not a range above
                 // the window: a write outside the owned range is not
                 // allowed.
@@ -15943,10 +16272,10 @@ bool RedNaviProbe::start(IOService *provider) {
                 ledgerInput.vmTrees = {
                     reservePlan.vmTrees.offset, reservePlan.vmTrees.bytes
                 };
-                const auto ledger =
+                s.ledger =
                     rn_navi33::vram_ledger::inspect(ledgerInput);
 
-                if (ledger.ledgerOwned) {
+                if (s.ledger.ledgerOwned) {
                     navi33VramLedgerOwned = true;
                     navi33VramPtOffset = reservePlan.pageTable.offset;
                     navi33VramScratchOffset = reservePlan.scratch.offset;
@@ -15960,7 +16289,7 @@ bool RedNaviProbe::start(IOService *provider) {
                     navi33VramVmTreesOffset = 0;
                 }
 
-                const char *const vln[] = {
+                static const char *const vln[] = {
                     "error", "requested", "geometry_verified",
                     "console_verified", "allocator_inactive",
                     "page_table_offset", "page_table_bytes",
@@ -15971,7 +16300,7 @@ bool RedNaviProbe::start(IOService *provider) {
                     "vm_trees_offset", "vm_enabled"
                 };
                 const uint32_t vlv[] = {
-                    static_cast<uint32_t>(ledger.error),
+                    static_cast<uint32_t>(s.ledger.error),
                     static_cast<uint32_t>(ledgerRequested),
                     static_cast<uint32_t>(ledgerInput.geometryVerified),
                     static_cast<uint32_t>(ledgerInput.consoleVerified),
@@ -15980,16 +16309,16 @@ bool RedNaviProbe::start(IOService *provider) {
                     static_cast<uint32_t>(reservePlan.pageTable.bytes),
                     static_cast<uint32_t>(navi33VramScratchOffset),
                     static_cast<uint32_t>(navi33VramDummyOffset),
-                    static_cast<uint32_t>(ledger.reservedBytes),
-                    static_cast<uint32_t>(ledger.reserved.offset),
+                    static_cast<uint32_t>(s.ledger.reservedBytes),
+                    static_cast<uint32_t>(s.ledger.reserved.offset),
                     static_cast<uint32_t>(navi33VramLedgerOwned),
-                    static_cast<uint32_t>(ledger.allocatorCarveRequired),
-                    static_cast<uint32_t>(ledger.mayWriteVram),
-                    static_cast<uint32_t>(ledger.mayInstallGartPtes),
+                    static_cast<uint32_t>(s.ledger.allocatorCarveRequired),
+                    static_cast<uint32_t>(s.ledger.mayWriteVram),
+                    static_cast<uint32_t>(s.ledger.mayInstallGartPtes),
                     static_cast<uint32_t>(navi33VramVmTreesOffset),
                     static_cast<uint32_t>(navi33VmEnabled)
                 };
-                rnPublish(this, "navi33-vram-reservation-ledger", vln, vlv,
+                rnPublish(this, "navi33-vram-reservation-s.ledger", vln, vlv,
                           sizeof(vlv) / sizeof(vlv[0]));
 
                 // Checkpoint 0.0.91: the pool of local VRAM the card hands
@@ -16020,7 +16349,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 navi33VramPoolError = static_cast<uint32_t>(poolPlan.error);
                 publishNavi33VramPool();
 
-                // P6.6: software-only allocator carve + runtime quiescence
+                // P6.6: software-only allocator s.carve + runtime quiescence
                 // audit. This models removal of the owned tail range from the
                 // future visible-VRAM allocator, but does NOT mutate visPool.
                 uint32_t carveArg = 0;
@@ -16039,20 +16368,20 @@ bool RedNaviProbe::start(IOService *provider) {
                 carveInput.rednaviFramebufferReady = fbReady;
                 carveInput.boCount = boCount;
                 carveInput.vmidUsed = vmidUsed;
-                // The whole range the ledger owns, from the pool of the
+                // The whole range the s.ledger owns, from the pool of the
                 // table pages of the user VMIDs to the end of the page
                 // table of the GART. It starts below the two probe pages,
                 // not at them: the range has to end at the top of the
                 // visible window, and a range that starts one mebibyte too
                 // high runs past it (0.0.89).
                 carveInput.reservation = {
-                    ledger.reserved.offset,
-                    ledger.reserved.bytes
+                    s.ledger.reserved.offset,
+                    s.ledger.reserved.bytes
                 };
-                const auto carve =
+                s.carve =
                     rn_navi33::allocator_carve::inspect(carveInput);
 
-                const char *const can[] = {
+                static const char *const can[] = {
                     "error", "requested", "ledger_owned", "quiescent",
                     "gpu_live", "vm_ready", "gfx_queue_ok", "fb_ready",
                     "bo_count", "vmid_used", "pool_start", "pool_bytes",
@@ -16062,10 +16391,10 @@ bool RedNaviProbe::start(IOService *provider) {
                     "carve_verified", "may_mutate_allocator", "may_write_vram"
                 };
                 const uint32_t cav[] = {
-                    static_cast<uint32_t>(carve.error),
+                    static_cast<uint32_t>(s.carve.error),
                     static_cast<uint32_t>(carveRequested),
                     static_cast<uint32_t>(navi33VramLedgerOwned),
-                    static_cast<uint32_t>(carve.quiescent),
+                    static_cast<uint32_t>(s.carve.quiescent),
                     static_cast<uint32_t>(gpuLive),
                     static_cast<uint32_t>(vmReady),
                     static_cast<uint32_t>(gfxQueueOk),
@@ -16076,23 +16405,27 @@ bool RedNaviProbe::start(IOService *provider) {
                     static_cast<uint32_t>(carveInput.pool.bytes),
                     static_cast<uint32_t>(carveInput.reservation.offset),
                     static_cast<uint32_t>(carveInput.reservation.bytes),
-                    carve.beforePages,
-                    carve.reservedPages,
-                    carve.afterPages,
-                    static_cast<uint32_t>(carve.left.offset),
-                    static_cast<uint32_t>(carve.left.bytes),
-                    static_cast<uint32_t>(carve.right.offset),
-                    static_cast<uint32_t>(carve.right.bytes),
-                    static_cast<uint32_t>(carve.carveVerified),
-                    static_cast<uint32_t>(carve.mayMutateAllocator),
-                    static_cast<uint32_t>(carve.mayWriteVram)
+                    s.carve.beforePages,
+                    s.carve.reservedPages,
+                    s.carve.afterPages,
+                    static_cast<uint32_t>(s.carve.left.offset),
+                    static_cast<uint32_t>(s.carve.left.bytes),
+                    static_cast<uint32_t>(s.carve.right.offset),
+                    static_cast<uint32_t>(s.carve.right.bytes),
+                    static_cast<uint32_t>(s.carve.carveVerified),
+                    static_cast<uint32_t>(s.carve.mayMutateAllocator),
+                    static_cast<uint32_t>(s.carve.mayWriteVram)
                 };
-                rnPublish(this, "navi33-p6-allocator-carve", can, cav,
+                rnPublish(this, "navi33-p6-allocator-s.carve", can, cav,
                           sizeof(cav) / sizeof(cav[0]));
 
                 // P6.4 ownership-only probe. Opt-in allocation of Linux's 1 MiB
                 // PSP fw_pri host backing. IOKit may create/retain DMA IOVAs,
                 // but this path NEVER writes a GPU GART PTE or hub register.
+    }();
+    [this, &s]() __attribute__((noinline)) {
+        const auto &gate = s.gate;
+        const auto &stageGeometry = s.stageGeometry;
                 uint32_t dmaOwnerArg = 0;
                 const bool dmaOwnerRequested =
                     gate.status == rn_navi33::p6_psp::Status::NeedsVerifiedFirmware &&
@@ -16111,12 +16444,12 @@ bool RedNaviProbe::start(IOService *provider) {
                     navi33FwPriBytes,
                     navi33FwPriPageCount
                 };
-                const auto dmaOwner =
+                s.dmaOwner =
                     rn_navi33::fw_pri_owner::inspect(dmaOwnerInput);
 
                 uint64_t dmaFirst = 0, dmaLast = 0, dmaMin = 0, dmaMax = 0;
                 bool dmaContiguous = false;
-                if (dmaOwner.ownerVerified && navi33FwPriPages &&
+                if (s.dmaOwner.ownerVerified && navi33FwPriPages &&
                     navi33FwPriPageCount) {
                     dmaFirst = navi33FwPriPages[0];
                     dmaLast = navi33FwPriPages[navi33FwPriPageCount - 1u];
@@ -16130,7 +16463,7 @@ bool RedNaviProbe::start(IOService *provider) {
                             dmaContiguous = false;
                     }
                 }
-                const char *const don[] = {
+                static const char *const don[] = {
                     "error", "requested", "buffer_allocated", "dma_prepared",
                     "pages_verified", "mapping_error", "bytes", "page_count",
                     "address_bits", "first_iova_lo", "first_iova_hi",
@@ -16140,7 +16473,7 @@ bool RedNaviProbe::start(IOService *provider) {
                     "gpu_mapped", "may_install_gart_ptes"
                 };
                 const uint32_t dov[] = {
-                    static_cast<uint32_t>(dmaOwner.error),
+                    static_cast<uint32_t>(s.dmaOwner.error),
                     static_cast<uint32_t>(dmaOwnerRequested),
                     static_cast<uint32_t>(navi33FwPriBuf != nullptr),
                     static_cast<uint32_t>(navi33FwPriDma != nullptr &&
@@ -16159,9 +16492,9 @@ bool RedNaviProbe::start(IOService *provider) {
                     static_cast<uint32_t>(dmaMax),
                     static_cast<uint32_t>(dmaMax >> 32),
                     static_cast<uint32_t>(dmaContiguous),
-                    static_cast<uint32_t>(dmaOwner.ownerVerified),
+                    static_cast<uint32_t>(s.dmaOwner.ownerVerified),
                     0u,
-                    static_cast<uint32_t>(dmaOwner.mayInstallGartPtes)
+                    static_cast<uint32_t>(s.dmaOwner.mayInstallGartPtes)
                 };
                 rnPublish(this, "navi33-fw-pri-dma-owner", don, dov,
                           sizeof(dov) / sizeof(dov[0]));
@@ -16169,6 +16502,15 @@ bool RedNaviProbe::start(IOService *provider) {
                 // P6.3/P6.4 GART plan. The DMA owner above is real software
                 // ownership; VRAM page-table ownership remains deliberately
                 // absent, so this still cannot authorize GART programming.
+    }();
+    [this, &s]() __attribute__((noinline)) {
+        const auto &stageGeometry = s.stageGeometry;
+        const uint64_t sysVisibleBytes = s.sysVisibleBytes;
+        const auto &reservePlan = s.reservePlan;
+        const auto &dmaOwner = s.dmaOwner;
+        const auto &gate = s.gate;
+        const auto &bootFirmware = s.bootFirmware;
+        const auto &bootEvidence = s.bootEvidence;
                 rn_navi33::gart_owner::Input gartInput{};
                 if (stageGeometry.ok()) {
                     gartInput.fbStart = stageGeometry.geometry.mcStart.value;
@@ -16195,8 +16537,8 @@ bool RedNaviProbe::start(IOService *provider) {
                 gartInput.dmaPageCount = navi33FwPriPageCount;
                 gartInput.dmaMappingRetained = dmaOwner.ownerVerified;
                 gartInput.dmaPagesVerified = dmaOwner.ownerVerified;
-                const auto gartPlan = rn_navi33::gart_owner::inspect(gartInput);
-                const char *const gon[] = {
+                s.gartPlan = rn_navi33::gart_owner::inspect(gartInput);
+                static const char *const gon[] = {
                     "error", "gart_start_lo", "gart_start_hi",
                     "gart_end_lo", "gart_end_hi", "gart_mib",
                     "page_table_bytes", "reservation_candidate",
@@ -16204,19 +16546,19 @@ bool RedNaviProbe::start(IOService *provider) {
                     "ownership_verified", "may_program_gart"
                 };
                 const uint32_t gov[] = {
-                    static_cast<uint32_t>(gartPlan.error),
-                    static_cast<uint32_t>(gartPlan.gartStart),
-                    static_cast<uint32_t>(gartPlan.gartStart >> 32),
-                    static_cast<uint32_t>(gartPlan.gartEnd),
-                    static_cast<uint32_t>(gartPlan.gartEnd >> 32),
+                    static_cast<uint32_t>(s.gartPlan.error),
+                    static_cast<uint32_t>(s.gartPlan.gartStart),
+                    static_cast<uint32_t>(s.gartPlan.gartStart >> 32),
+                    static_cast<uint32_t>(s.gartPlan.gartEnd),
+                    static_cast<uint32_t>(s.gartPlan.gartEnd >> 32),
                     static_cast<uint32_t>(gartInput.gartBytes >> 20),
-                    static_cast<uint32_t>(gartPlan.pageTableBytes),
+                    static_cast<uint32_t>(s.gartPlan.pageTableBytes),
                     static_cast<uint32_t>(reservePlan.candidateNonOverlapping),
                     static_cast<uint32_t>(reservePlan.pageTable.offset),
                     static_cast<uint32_t>(navi33VramLedgerOwned),
                     static_cast<uint32_t>(dmaOwner.ownerVerified),
-                    static_cast<uint32_t>(gartPlan.ownershipVerified),
-                    static_cast<uint32_t>(gartPlan.mayProgramGart)
+                    static_cast<uint32_t>(s.gartPlan.ownershipVerified),
+                    static_cast<uint32_t>(s.gartPlan.mayProgramGart)
                 };
                 rnPublish(this, "navi33-gart-owner-plan", gon, gov,
                           sizeof(gov) / sizeof(gov[0]));
@@ -16231,7 +16573,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 // given an independently sourced expected SHA-256 and the
                 // input matched it exactly. Merely embedding its own digest
                 // is not provenance proof.
-                bool firmwareDigestTrusted = false;
+                bool &firmwareDigestTrusted = s.firmwareDigestTrusted;
 #if defined(RN_HAVE_PSP_FW) && defined(RN_PSP_FW_DIGEST_TRUSTED)
                 firmwareDigestTrusted = RN_PSP_FW_DIGEST_TRUSTED == 1;
 #endif
@@ -16239,16 +16581,16 @@ bool RedNaviProbe::start(IOService *provider) {
                 stageInput.firmwareMetadataVerified = bootFirmware.metadataVerified;
                 stageInput.maxFirmwareComponentBytes =
                     bootEvidence.maxComponentBytes;
-                stageInput.gartOwnershipVerified = gartPlan.ownershipVerified;
-                stageInput.gartStart = gartPlan.gartStart;
-                stageInput.gartEnd = gartPlan.gartEnd;
-                stageInput.fwPriGpuVa = gartPlan.fwPriGpuAddress;
+                stageInput.gartOwnershipVerified = s.gartPlan.ownershipVerified;
+                stageInput.gartStart = s.gartPlan.gartStart;
+                stageInput.gartEnd = s.gartPlan.gartEnd;
+                stageInput.fwPriGpuVa = s.gartPlan.fwPriGpuAddress;
                 stageInput.fwPriBytes = rn_navi33::p6_boot::kStageBytes;
                 stageInput.dmaMappingRetained = dmaOwner.ownerVerified;
                 stageInput.dmaPagesVerified = dmaOwner.ownerVerified;
                 stageInput.dmaBytes = navi33FwPriBytes;
                 const auto stage = rn_navi33::p6_staging::validate(stageInput);
-                const char *const stn[] = {
+                static const char *const stn[] = {
                     "error", "p6_ready", "firmware_metadata_verified",
                     "firmware_digest_trusted", "gart_owner", "dma_owner",
                     "fw_pri_lo", "fw_pri_hi", "stage_bytes",
@@ -16270,15 +16612,23 @@ bool RedNaviProbe::start(IOService *provider) {
                 rnPublish(this, "navi33-p6-staging", stn, stv,
                           sizeof(stv) / sizeof(stv[0]));
 
-                // P7: first real Navi33 takeover path. It stays behind the
-                // existing unsafe-P4 build/runtime admission plus a separate
-                // numbered execution step. Step 1 installs only the owned
-                // VMID0/GART mapping; step 2 may additionally hand the
-                // independently verified PSP13.0.7 components to the
-                // bootloader. Step 3 is only a render-pipeline admission
-                // signal here; MES/graphics queues remain a later explicit
-                // hardware checkpoint.
-                uint32_t p7StepArg = 0;
+    }();
+}
+
+void RedNaviProbe::navi33StartP7GartAndPsp(Navi33StartCtx &s, RNNativeInitGuard &nativeInit) {
+    [this, &s]() __attribute__((noinline)) {
+        const bool nativeInitRequested = s.nativeInitRequested;
+        const uint32_t nativeSmuArg = s.nativeSmuArg;
+        const auto &check = s.check;
+        const bool p6MemoryVerified = s.p6MemoryVerified;
+        const auto &stageGeometry = s.stageGeometry;
+        const auto &carve = s.carve;
+        const auto &dmaOwner = s.dmaOwner;
+        const auto &gartPlan = s.gartPlan;
+        const auto &bootFirmware = s.bootFirmware;
+        const bool firmwareDigestTrusted = s.firmwareDigestTrusted;
+        const auto &gate = s.gate;
+                uint32_t &p7StepArg = s.p7StepArg;
                 PE_parse_boot_argn("rednavi_navi33_p7_step",
                                    &p7StepArg, sizeof(p7StepArg));
                 p7StepArg =
@@ -16293,7 +16643,7 @@ bool RedNaviProbe::start(IOService *provider) {
                                 nativeSmuArg == 2u ? 6u :
                                 nativeSmuArg == 3u ? 26u : 19u;
 
-                rn_navi33::p7_runtime::Input p7Input{};
+                auto &p7Input = s.p7Input; p7Input = {};
                 p7Input.step = p7StepArg;
                 p7Input.identityVerified = check.eligibleForComputeBringup();
                 p7Input.memoryVerified = p6MemoryVerified && stageGeometry.ok();
@@ -16305,15 +16655,15 @@ bool RedNaviProbe::start(IOService *provider) {
                 p7Input.firmwareMetadataVerified = bootFirmware.metadataVerified;
                 p7Input.firmwareDigestTrusted = firmwareDigestTrusted;
                 p7Input.secureOsAlive = gate.secureOsAlive;
-                auto p7Gate = rn_navi33::p7_runtime::inspect(p7Input);
+                s.p7Gate = rn_navi33::p7_runtime::inspect(p7Input);
 
-                bool p7GartReady = false;
+                bool &p7GartReady = s.p7GartReady;
                 bool p7PteVerified = false;
                 int32_t p7FlushRc = -1;
                 uint32_t p7BadPte = 0xffffffffu;
-                struct rn_gmc p7Gmc{};
+                auto &p7Gmc = s.p7Gmc; p7Gmc = {};
 
-                if (p7Gate.mayProgramGart) {
+                if (s.p7Gate.mayProgramGart) {
                     p7Gmc.fb_start = stageGeometry.geometry.mcStart.value;
                     p7Gmc.fb_end = p7Gmc.fb_start +
                         stageGeometry.geometry.usableVramBytes - 1u;
@@ -16364,7 +16714,7 @@ bool RedNaviProbe::start(IOService *provider) {
 
                 uint32_t p7MmhubFlushStats[3] = {};
                 rn_mmhub_flush_stats(p7MmhubFlushStats);
-                const char *const p7gn[] = {
+                static const char *const p7gn[] = {
                     "step", "gate_error", "may_program_gart",
                     "pte_verified", "bad_pte", "flush_rc", "gart_ready",
                     "flush_hub", "gfxhub_deferred", "mmhub_flush_failures",
@@ -16373,8 +16723,8 @@ bool RedNaviProbe::start(IOService *provider) {
                     "fw_pri_hi", "pt_offset"
                 };
                 const uint32_t p7gv[] = {
-                    p7StepArg, static_cast<uint32_t>(p7Gate.error),
-                    static_cast<uint32_t>(p7Gate.mayProgramGart),
+                    p7StepArg, static_cast<uint32_t>(s.p7Gate.error),
+                    static_cast<uint32_t>(s.p7Gate.mayProgramGart),
                     static_cast<uint32_t>(p7PteVerified), p7BadPte,
                     static_cast<uint32_t>(p7FlushRc),
                     static_cast<uint32_t>(p7GartReady),
@@ -16389,6 +16739,20 @@ bool RedNaviProbe::start(IOService *provider) {
                 rnPublish(this, "navi33-p7-gart-runtime", p7gn, p7gv,
                           sizeof(p7gv) / sizeof(p7gv[0]));
 
+    }();
+    [this, &s]() __attribute__((noinline)) {
+        const bool nativeInitRequested = s.nativeInitRequested;
+        const uint32_t nativeSmuArg = s.nativeSmuArg;
+        const uint32_t p7StepArg = s.p7StepArg;
+        const auto &check = s.check;
+        const auto &gate = s.gate;
+        const auto &bootFirmware = s.bootFirmware;
+        const bool firmwareDigestTrusted = s.firmwareDigestTrusted;
+        const auto &gartPlan = s.gartPlan;
+        const uint32_t pspSos = s.pspSos;
+        auto &p7Input = s.p7Input;
+        const auto &p7Gate = s.p7Gate;
+        const bool p7GartReady = s.p7GartReady;
                 uint32_t p7ChainDone = 0;
                 uint32_t p7ChainTotal = 0;
                 uint32_t p7ChainTarget = 0;
@@ -16402,8 +16766,8 @@ bool RedNaviProbe::start(IOService *provider) {
                 uint32_t p7LastC36 = 0;
                 uint32_t p7LastC58 = 0;
                 uint32_t p7LastC81 = pspSos;
-                uint32_t p7SosAfter = pspSos;
-                bool p7PspOk = false;
+                uint32_t &p7SosAfter = s.p7SosAfter; p7SosAfter = pspSos;
+                bool &p7PspOk = s.p7PspOk;
 #if defined(RN_HAVE_PSP_FW)
                 p7ChainTotal = static_cast<uint32_t>(
                     sizeof(kRNPspChain) / sizeof(kRNPspChain[0]));
@@ -16534,7 +16898,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 }
 #endif
 
-                const char *const p7pn[] = {
+                static const char *const p7pn[] = {
                     "step", "firmware_metadata_verified",
                     "firmware_digest_trusted", "gart_ready",
                     "may_issue_psp_bootloader",
@@ -16571,22 +16935,22 @@ bool RedNaviProbe::start(IOService *provider) {
                 // MES blindly: the next checkpoint must additionally prove
                 // GC/MES firmware and queue workspace ownership.
                 p7Input.secureOsAlive = p7SosAfter != 0;
-                const auto p7AfterPsp =
+                s.p7AfterPsp =
                     rn_navi33::p7_runtime::inspect(p7Input);
                 // P7.3 metadata and PMFW staging ownership are prepared
                 // before the PSP GPCOM ring is created. Linux constructs
                 // firmware.fw_buf before PSP hw_init and does not mutate the
                 // active VMID0 mapping between LOAD_TOC and LOAD_IP_FW.
-                bool p73PmfwPresent = false;
-                bool p73PmfwMetadataVerified = false;
-                bool p73PmfwDigestTrusted = false;
-                bool p73PmfwTargetVerified = false;
-                bool p73PmfwTargetMatch = false;
-                uint32_t p73PmfwTargetRevision = 0;
-                uint32_t p73HardwareMp1Revision =
+                bool &p73PmfwPresent = s.p73PmfwPresent;
+                bool &p73PmfwMetadataVerified = s.p73PmfwMetadataVerified;
+                bool &p73PmfwDigestTrusted = s.p73PmfwDigestTrusted;
+                bool &p73PmfwTargetVerified = s.p73PmfwTargetVerified;
+                bool &p73PmfwTargetMatch = s.p73PmfwTargetMatch;
+                uint32_t &p73PmfwTargetRevision = s.p73PmfwTargetRevision;
+                s.p73HardwareMp1Revision =
                     static_cast<uint32_t>(check.observed.smu.revision);
-                uint32_t p73PmfwVersion = 0;
-                uint32_t p73PmfwBytes = 0;
+                uint32_t &p73PmfwVersion = s.p73PmfwVersion;
+                uint32_t &p73PmfwBytes = s.p73PmfwBytes;
 #if defined(RN_HAVE_SMU_FW)
                 p73PmfwPresent = true;
 #if defined(RN_SMU_FW_METADATA_V2)
@@ -16606,31 +16970,19 @@ bool RedNaviProbe::start(IOService *provider) {
                 p73PmfwBytes = kRNSmuFwSize;
 #endif
 #endif
-                const uint64_t p73StageGpuVa =
+                s.p73StageGpuVa =
                     gartPlan.gartStart +
                     static_cast<uint64_t>(
                         rn_navi33::p7_pmfw::kStageFirstPage) * 4096ull;
-                uint32_t p73MappingError = 0;
-                bool p73StagePrepared = false;
-                bool p73StageMapped = false;
-                bool p73StagePteVerified = false;
-                uint32_t p73BadPte = 0xffffffffu;
-
-                uint32_t p71MappingError = 0;
-                bool p71RuntimeMapped = false;
-                bool p71RingCreated = false;
-                bool p71TocAccepted = false;
-                uint32_t p71TocStatus = 0xffffffffu;
-                uint32_t p71TmrBytes = 0;
-                const uint64_t p71RingGpuVa =
+                s.p71RingGpuVa =
                     gartPlan.gartStart +
                     static_cast<uint64_t>(
                         rn_navi33::p7_postpsp::kRingPage) * 4096ull;
-                const uint64_t p71CmdGpuVa =
+                s.p71CmdGpuVa =
                     gartPlan.gartStart +
                     static_cast<uint64_t>(
                         rn_navi33::p7_postpsp::kCmdPage) * 4096ull;
-                const uint64_t p71FenceGpuVa =
+                s.p71FenceGpuVa =
                     gartPlan.gartStart +
                     static_cast<uint64_t>(
                         rn_navi33::p7_postpsp::kFencePage) * 4096ull;
@@ -16641,15 +16993,15 @@ bool RedNaviProbe::start(IOService *provider) {
                 // BEFORE the first PSP GPCOM command and GART flush.
                 // No command is authorized by this stage expansion alone.
                 uint32_t p713StageArgRaw = 0u;
-                const bool p713StageOptIn =
+                s.p713StageOptIn =
                     (nativeInitRequested && nativeSmuArg >= 3u) ||
                     (PE_parse_boot_argn(
                         "rednavi_navi33_p713_stage_expand",
                         &p713StageArgRaw, sizeof(p713StageArgRaw)) &&
                     p713StageArgRaw == 1u);
-                rn_navi33::p713_stage_expand::Input p713StageInput{};
+                auto &p713StageInput = s.p713StageInput; p713StageInput = {};
                 p713StageInput.requested = p7StepArg >= 15u;
-                p713StageInput.explicitOptIn = p713StageOptIn;
+                p713StageInput.explicitOptIn = s.p713StageOptIn;
                 p713StageInput.identityVerified =
                     check.eligibleForComputeBringup() &&
                     check.observed.gc.major == 11u &&
@@ -16672,18 +17024,46 @@ bool RedNaviProbe::start(IOService *provider) {
                 p713StageInput.firmwareBytes =
                     kRNNavi33GcMecCodeBytes;
 #endif
-                const auto p713StagePlan =
+                s.p713StagePlan =
                     rn_navi33::p713_stage_expand::inspect(
                         p713StageInput);
-                const uint64_t p713StageAllocBytes =
-                    p713StagePlan.mayExpand ?
-                    p713StagePlan.targetStageBytes :
+                s.p713StageAllocBytes =
+                    s.p713StagePlan.mayExpand ?
+                    s.p713StagePlan.targetStageBytes :
                     static_cast<uint64_t>(p73PmfwBytes);
 
                 // Step 3's first executable checkpoint: prove that the sOS
                 // can consume a GPCOM ring backed by retained host DMA through
                 // the same VMID0/GART we just validated. Stop after LOAD_TOC;
                 // TMR ownership is a separate checkpoint.
+    }();
+    [this, &s]() __attribute__((noinline)) {
+        const uint32_t p7StepArg = s.p7StepArg;
+        const auto &p7AfterPsp = s.p7AfterPsp;
+        const bool p7GartReady = s.p7GartReady;
+        const bool p7PspOk = s.p7PspOk;
+        auto &p7Gmc = s.p7Gmc;
+        const auto &gartPlan = s.gartPlan;
+        uint32_t &p71MappingError = s.p71MappingError;
+        bool &p71RuntimeMapped = s.p71RuntimeMapped;
+        bool &p71RingCreated = s.p71RingCreated;
+        bool &p71TocAccepted = s.p71TocAccepted;
+        uint32_t &p71TocStatus = s.p71TocStatus;
+        uint32_t &p71TmrBytes = s.p71TmrBytes;
+        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
+        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
+        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
+        const bool p73PmfwPresent = s.p73PmfwPresent;
+        const bool p73PmfwMetadataVerified = s.p73PmfwMetadataVerified;
+        const bool p73PmfwDigestTrusted = s.p73PmfwDigestTrusted;
+        const bool p73PmfwTargetVerified = s.p73PmfwTargetVerified;
+        const bool p73PmfwTargetMatch = s.p73PmfwTargetMatch;
+        const uint64_t p713StageAllocBytes = s.p713StageAllocBytes;
+        uint32_t &p73MappingError = s.p73MappingError;
+        bool &p73StagePrepared = s.p73StagePrepared;
+        bool &p73StageMapped = s.p73StageMapped;
+        bool &p73StagePteVerified = s.p73StagePteVerified;
+        uint32_t &p73BadPte = s.p73BadPte;
                 if (p7StepArg >= 3u && p7AfterPsp.mayStartQueues &&
                     p7GartReady && p7PspOk &&
                     prepareNavi33PspRuntimeDma(&p71MappingError)) {
@@ -16799,7 +17179,17 @@ bool RedNaviProbe::start(IOService *provider) {
                 // claim a naturally aligned TMR inside RedNavi's verified
                 // CPU-visible VRAM tail.  No PMFW, SETUP_TMR, or other PSP
                 // command is issued at this stage.
-                rn_navi33::p7_tmr::Input p72TmrInput{};
+    }();
+    [this, &s]() __attribute__((noinline)) {
+        const uint32_t p7StepArg = s.p7StepArg;
+        const bool p71TocAccepted = s.p71TocAccepted;
+        const uint32_t p71TmrBytes = s.p71TmrBytes;
+        const auto &carve = s.carve;
+        const auto &stageGeometry = s.stageGeometry;
+        const uint64_t sysVisibleBytes = s.sysVisibleBytes;
+        const auto &reservePlan = s.reservePlan;
+        const auto &ledger = s.ledger;
+                auto &p72TmrInput = s.p72TmrInput; p72TmrInput = {};
                 p72TmrInput.requested = p7StepArg >= 4u;
                 p72TmrInput.tocAccepted = p71TocAccepted;
                 p72TmrInput.allocatorCarveVerified = carve.carveVerified;
@@ -16823,10 +17213,10 @@ bool RedNaviProbe::start(IOService *provider) {
                 p72TmrInput.priorReservation = {
                     ledger.reserved.offset, ledger.reserved.bytes
                 };
-                const auto p72Tmr =
+                s.p72Tmr =
                     rn_navi33::p7_tmr::inspect(p72TmrInput);
 
-                const char *const p72n[] = {
+                static const char *const p72n[] = {
                     "step", "error", "requested", "toc_accepted",
                     "carve_verified", "allocator_quiescent", "tmr_bytes",
                     "offset_lo", "offset_hi", "mc_lo", "mc_hi",
@@ -16836,7 +17226,7 @@ bool RedNaviProbe::start(IOService *provider) {
                     "may_issue_setup_tmr"
                 };
                 const uint32_t p72v[] = {
-                    p7StepArg, static_cast<uint32_t>(p72Tmr.error),
+                    p7StepArg, static_cast<uint32_t>(s.p72Tmr.error),
                     static_cast<uint32_t>(p72TmrInput.requested),
                     static_cast<uint32_t>(p72TmrInput.tocAccepted),
                     static_cast<uint32_t>(
@@ -16844,19 +17234,19 @@ bool RedNaviProbe::start(IOService *provider) {
                     static_cast<uint32_t>(
                         p72TmrInput.allocatorQuiescent),
                     static_cast<uint32_t>(p72TmrInput.tmrBytes),
-                    static_cast<uint32_t>(p72Tmr.candidate.offset),
+                    static_cast<uint32_t>(s.p72Tmr.candidate.offset),
                     static_cast<uint32_t>(
-                        p72Tmr.candidate.offset >> 32),
-                    static_cast<uint32_t>(p72Tmr.mc),
-                    static_cast<uint32_t>(p72Tmr.mc >> 32),
-                    static_cast<uint32_t>(p72Tmr.pa),
-                    static_cast<uint32_t>(p72Tmr.pa >> 32),
-                    static_cast<uint32_t>(p72Tmr.naturalAligned),
-                    static_cast<uint32_t>(p72Tmr.insideVisibleVram),
-                    static_cast<uint32_t>(p72Tmr.noOverlap),
-                    static_cast<uint32_t>(p72Tmr.ownershipVerified),
-                    static_cast<uint32_t>(p72Tmr.mayWriteVram),
-                    static_cast<uint32_t>(p72Tmr.mayIssueSetupTmr)
+                        s.p72Tmr.candidate.offset >> 32),
+                    static_cast<uint32_t>(s.p72Tmr.mc),
+                    static_cast<uint32_t>(s.p72Tmr.mc >> 32),
+                    static_cast<uint32_t>(s.p72Tmr.pa),
+                    static_cast<uint32_t>(s.p72Tmr.pa >> 32),
+                    static_cast<uint32_t>(s.p72Tmr.naturalAligned),
+                    static_cast<uint32_t>(s.p72Tmr.insideVisibleVram),
+                    static_cast<uint32_t>(s.p72Tmr.noOverlap),
+                    static_cast<uint32_t>(s.p72Tmr.ownershipVerified),
+                    static_cast<uint32_t>(s.p72Tmr.mayWriteVram),
+                    static_cast<uint32_t>(s.p72Tmr.mayIssueSetupTmr)
                 };
                 rnPublish(this, "navi33-p7-tmr-plan",
                           p72n, p72v, sizeof(p72v) / sizeof(p72v[0]));
@@ -16865,6 +17255,33 @@ bool RedNaviProbe::start(IOService *provider) {
                 // PMFW before SETUP_TMR on MP0 13.0.7. The firmware staging
                 // was already mapped before ring creation above, so no GART
                 // mutation occurs between LOAD_TOC and LOAD_IP_FW.
+    }();
+    [this, &s]() __attribute__((noinline)) {
+        const uint32_t p7StepArg = s.p7StepArg;
+        const bool p7PspOk = s.p7PspOk;
+        const bool p71RingCreated = s.p71RingCreated;
+        const bool p71RuntimeMapped = s.p71RuntimeMapped;
+        const bool p71TocAccepted = s.p71TocAccepted;
+        const auto &p72Tmr = s.p72Tmr;
+        const bool p73PmfwPresent = s.p73PmfwPresent;
+        const bool p73PmfwMetadataVerified = s.p73PmfwMetadataVerified;
+        const bool p73PmfwDigestTrusted = s.p73PmfwDigestTrusted;
+        const bool p73PmfwTargetVerified = s.p73PmfwTargetVerified;
+        const bool p73PmfwTargetMatch = s.p73PmfwTargetMatch;
+        const uint32_t p73PmfwTargetRevision = s.p73PmfwTargetRevision;
+        const uint32_t p73HardwareMp1Revision = s.p73HardwareMp1Revision;
+        const uint32_t p73PmfwVersion = s.p73PmfwVersion;
+        const uint32_t p73PmfwBytes = s.p73PmfwBytes;
+        const uint32_t smuResp = s.smuResp;
+        const bool p73StagePrepared = s.p73StagePrepared;
+        const bool p73StageMapped = s.p73StageMapped;
+        const bool p73StagePteVerified = s.p73StagePteVerified;
+        const uint32_t p73BadPte = s.p73BadPte;
+        const uint32_t p73MappingError = s.p73MappingError;
+        const uint64_t p73StageGpuVa = s.p73StageGpuVa;
+        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
+        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
+        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
                 rn_navi33::p7_pmfw::Input p73Input{};
                 p73Input.requested = p7StepArg >= 5u;
                 p73Input.pspReady =
@@ -16884,8 +17301,8 @@ bool RedNaviProbe::start(IOService *provider) {
                 const auto p73Gate =
                     rn_navi33::p7_pmfw::inspect(p73Input);
 
-                bool p73FenceOk = false;
-                bool p73PmfwAccepted = false;
+                bool &p73FenceOk = s.p73FenceOk;
+                bool &p73PmfwAccepted = s.p73PmfwAccepted;
                 uint32_t p73Status = 0xffffffffu;
                 uint32_t p73FwAddrLo = 0;
                 uint32_t p73FwAddrHi = 0;
@@ -16943,7 +17360,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 }
 #endif
 
-                const char *const p73n[] = {
+                static const char *const p73n[] = {
                     "step", "error", "requested", "psp_ready",
                     "toc_accepted", "tmr_ownership_verified",
                     "firmware_present", "metadata_verified",
@@ -17009,6 +17426,12 @@ bool RedNaviProbe::start(IOService *provider) {
                           p73n, p73v,
                           sizeof(p73v) / sizeof(p73v[0]));
 
+    }();
+    [this, &s, &nativeInit]() __attribute__((noinline)) {
+        const bool nativeInitRequested = s.nativeInitRequested;
+        const uint32_t p7StepArg = s.p7StepArg;
+        const auto &check = s.check;
+        const bool p73PmfwAccepted = s.p73PmfwAccepted;
                 if (nativeInitRequested) {
                     namespace fw = rn_navi33::mp1_fwflags_smn_probe;
                     rn_smu13_version_result versionResult{};
@@ -17059,7 +17482,7 @@ bool RedNaviProbe::start(IOService *provider) {
                             }
                         }
                     }
-                    const char *const names[] = {
+                    static const char *const names[] = {
                         "requested", "bootstrap_step", "blocker", "transport_rc",
                         "provider_arbitration_held", "provider_open_by_rednavi",
                         "no_foreign_clients_at_acquire", "pmfw_accepted",
@@ -17105,7 +17528,30 @@ bool RedNaviProbe::start(IOService *provider) {
                     }
                 }
 
-                rn_navi33::p7_postpsp::Input postInput{};
+    }();
+    [this, &s]() __attribute__((noinline)) {
+        const bool nativeInitRequested = s.nativeInitRequested;
+        const uint32_t nativeSmuArg = s.nativeSmuArg;
+        const uint32_t p7StepArg = s.p7StepArg;
+        const auto &check = s.check;
+        const uint32_t p7SosAfter = s.p7SosAfter;
+        const bool p7GartReady = s.p7GartReady;
+        const bool p7PspOk = s.p7PspOk;
+        const auto &gartPlan = s.gartPlan;
+        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
+        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
+        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
+        const bool p71RingCreated = s.p71RingCreated;
+        const bool p71RuntimeMapped = s.p71RuntimeMapped;
+        const bool p71TocAccepted = s.p71TocAccepted;
+        const uint32_t p71TmrBytes = s.p71TmrBytes;
+        const auto &p72Tmr = s.p72Tmr;
+        const auto &p72TmrInput = s.p72TmrInput;
+        const auto &stageGeometry = s.stageGeometry;
+        const bool p73PmfwAccepted = s.p73PmfwAccepted;
+        const bool p73FenceOk = s.p73FenceOk;
+        const auto &carve = s.carve;
+                auto &postInput = s.postInput; postInput = {};
                 postInput.pspAlive = p7SosAfter != 0;
                 postInput.gartReady = p7GartReady;
                 postInput.runtimeDmaOwner =
@@ -17177,19 +17623,19 @@ bool RedNaviProbe::start(IOService *provider) {
                     rn_navi33::p74_tmr::inspect(p74Input);
 
                 bool p74Submitted = false;
-                bool p74ResponseValid = false;
-                bool p74FenceOk = false;
-                bool p74Accepted = false;
+                bool &p74ResponseValid = s.p74ResponseValid;
+                bool &p74FenceOk = s.p74FenceOk;
+                bool &p74Accepted = s.p74Accepted;
                 uint32_t p74Status = 0xffffffffu;
-                uint32_t p74TransportError = 0u;
-                bool p74Quarantined = p7SubmitTransportQuarantined;
+                uint32_t &p74TransportError = s.p74TransportError;
+                bool &p74Quarantined = s.p74Quarantined; p74Quarantined = p7SubmitTransportQuarantined;
                 uint32_t p74WptrBefore = 0u;
                 uint32_t p74WptrAfter = 0u;
                 uint32_t p74RptrBefore = 0u;
                 uint32_t p74RptrFinal = 0u;
                 uint32_t p74FenceBefore = 0u;
-                uint32_t p74FenceExpected = 0u;
-                uint32_t p74FenceObserved = 0u;
+                uint32_t &p74FenceExpected = s.p74FenceExpected;
+                uint32_t &p74FenceObserved = s.p74FenceObserved;
                 uint32_t p74FencePolls = 0u;
 
                 if (p74Gate.mayIssue &&
@@ -17232,7 +17678,7 @@ bool RedNaviProbe::start(IOService *provider) {
                     p74TransportError = 10u;
                 }
 
-                const char *const p74Names[] = {
+                static const char *const p74Names[] = {
                     "step", "requested", "explicit_opt_in", "gate_error",
                     "may_issue", "command_id", "tmr_size",
                     "tmr_mc_lo", "tmr_mc_hi", "tmr_pa_lo", "tmr_pa_hi",
@@ -17271,13 +17717,36 @@ bool RedNaviProbe::start(IOService *provider) {
                           sizeof(p74Values) / sizeof(p74Values[0]));
 
                 postInput.tmrAccepted = p74Accepted;
-                const auto postTmrGate =
+                s.postTmrGate =
                     rn_navi33::p7_postpsp::inspect(postInput);
 
-                // P7.5: single additional PSP LOAD_IP_FW command. The first
-                // Navi33 SDMA6.0.2 Context Thread is loaded into TMR, but
-                // NO SDMA/GC/MES hardware engine is started. This reuses
-                // already-mapped PMFW stage only after completed fence 3.
+    }();
+}
+
+void RedNaviProbe::navi33StartP7PrefixFw(Navi33StartCtx &s) {
+    [this, &s]() __attribute__((noinline)) {
+        const bool nativeInitRequested = s.nativeInitRequested;
+        const uint32_t nativeSmuArg = s.nativeSmuArg;
+        const uint32_t p7StepArg = s.p7StepArg;
+        const auto &check = s.check;
+        const auto &gartPlan = s.gartPlan;
+        const bool p7PspOk = s.p7PspOk;
+        const bool p71RingCreated = s.p71RingCreated;
+        const bool p71RuntimeMapped = s.p71RuntimeMapped;
+        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
+        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
+        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
+        const bool p73StageMapped = s.p73StageMapped;
+        const bool p73StagePteVerified = s.p73StagePteVerified;
+        const uint64_t p73StageGpuVa = s.p73StageGpuVa;
+        const bool p74Accepted = s.p74Accepted;
+        const bool p74FenceOk = s.p74FenceOk;
+        const bool p74ResponseValid = s.p74ResponseValid;
+        const uint32_t p74TransportError = s.p74TransportError;
+        const bool p74Quarantined = s.p74Quarantined;
+        const uint32_t p74FenceExpected = s.p74FenceExpected;
+        const uint32_t p74FenceObserved = s.p74FenceObserved;
+        const auto &postTmrGate = s.postTmrGate;
                 uint32_t p75OptInRaw = 0u;
                 const bool p75OptIn =
                     (nativeInitRequested && nativeSmuArg >= 3u) ||
@@ -17285,7 +17754,7 @@ bool RedNaviProbe::start(IOService *provider) {
                         &p75OptInRaw, sizeof(p75OptInRaw)) &&
                     p75OptInRaw == 1u);
 
-                rn_navi33::p75_sdma::Input p75Input{};
+                auto &p75Input = s.p75Input; p75Input = {};
                 p75Input.requested = p7StepArg >= 7u;
                 p75Input.explicitOptIn = p75OptIn;
                 p75Input.identityVerified =
@@ -17403,7 +17872,7 @@ bool RedNaviProbe::start(IOService *provider) {
                     p75TransportError = 10u;
                 }
 #endif
-                const char *const p75Names[] = {
+                static const char *const p75Names[] = {
                     "step", "gate_error", "requested", "explicit_opt_in",
                     "may_load", "firmware_present", "metadata_verified",
                     "source_verified", "observed_ip_revision",
@@ -17454,11 +17923,27 @@ bool RedNaviProbe::start(IOService *provider) {
                 rnPublish(this, "navi33-p7-sdma-runtime",
                           p75Names, p75Values,
                           sizeof(p75Values) / sizeof(p75Values[0]));
-                // P7.6 SDMA6.0.2 Control Thread (TH1) PSP checkpoint.
-                // Step 8 is observation-only unless a *new* independent
-                // boot arg explicitly authorizes the fifth PSP command.
-                // The prerequisite TH0 must have returned a valid fence 4,
-                // PSP status 0, and matching Navi33 firmware source.
+        s.step[5] = {p75FenceOk, p75ResponseValid, p75Accepted, p75TransportError, p75Quarantined, p75WptrAfter, p75RptrFinal, p75FenceExpected, p75FenceObserved, p75FwVersion};
+    }();
+
+    [this, &s]() __attribute__((noinline)) {
+        const bool nativeInitRequested = s.nativeInitRequested;
+        const uint32_t nativeSmuArg = s.nativeSmuArg;
+        const uint32_t p7StepArg = s.p7StepArg;
+        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
+        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
+        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
+        const bool p74Accepted = s.p74Accepted;
+        auto &postInput = s.postInput;
+        const auto &p75Input = s.p75Input;
+        const bool p75Accepted = s.step[5].accepted;
+        const bool p75FenceOk = s.step[5].fenceOk;
+        const bool p75ResponseValid = s.step[5].responseValid;
+        const uint32_t p75TransportError = s.step[5].transportError;
+        const bool p75Quarantined = s.step[5].quarantined;
+        const uint32_t p75FenceExpected = s.step[5].fenceExpected;
+        const uint32_t p75FenceObserved = s.step[5].fenceObserved;
+        const uint32_t p75FwVersion = s.step[5].fwVersion;
                 uint32_t p76OptInRaw = 0u;
                 const bool p76OptIn =
                     (nativeInitRequested && nativeSmuArg >= 3u) ||
@@ -17466,7 +17951,7 @@ bool RedNaviProbe::start(IOService *provider) {
                         "rednavi_navi33_p76_sdma_th1",
                         &p76OptInRaw, sizeof(p76OptInRaw)) &&
                     p76OptInRaw == 1u);
-                rn_navi33::p76_sdma::Input p76Input{};
+                auto &p76Input = s.p76Input; p76Input = {};
                 p76Input.requested = p7StepArg >= 8u;
                 p76Input.explicitOptIn = p76OptIn;
                 p76Input.identityVerified = p75Input.identityVerified;
@@ -17581,7 +18066,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 }
 #endif
 
-                const char *const p76Names[] = {
+                static const char *const p76Names[] = {
                     "step", "gate_error", "requested", "explicit_opt_in",
                     "may_load", "firmware_present", "metadata_verified",
                     "source_verified", "observed_ip_revision",
@@ -17639,11 +18124,28 @@ bool RedNaviProbe::start(IOService *provider) {
                 // This flag means the two SDMA microcode threads were
                 // accepted by PSP, NOT that SDMA rings or engines are live.
                 postInput.sdmaFirmwareLoaded = p75Accepted && p76Accepted;
-                // P7.7 GC11.0.2 RS64 PFP (instruction segment only).
-                // This is the sixth independent PSP GPCOM checkpoint.
-                // The previously verified SDMA TH0 + TH1 must both be
-                // accepted at fence 5 before changing the shared DMA stage.
-                // A separate boot arg is required even with Step 9.
+        s.step[6] = {p76FenceOk, p76ResponseValid, p76Accepted, p76TransportError, p76Quarantined, p76WptrAfter, p76RptrFinal, p76FenceExpected, p76FenceObserved, 0u};
+    }();
+
+    [this, &s]() __attribute__((noinline)) {
+        const bool nativeInitRequested = s.nativeInitRequested;
+        const uint32_t nativeSmuArg = s.nativeSmuArg;
+        const uint32_t p7StepArg = s.p7StepArg;
+        const auto &check = s.check;
+        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
+        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
+        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
+        const bool p74Accepted = s.p74Accepted;
+        const auto &p75Input = s.p75Input;
+        const bool p75Accepted = s.step[5].accepted;
+        const auto &p76Input = s.p76Input;
+        const bool p76Accepted = s.step[6].accepted;
+        const bool p76FenceOk = s.step[6].fenceOk;
+        const bool p76ResponseValid = s.step[6].responseValid;
+        const uint32_t p76TransportError = s.step[6].transportError;
+        const bool p76Quarantined = s.step[6].quarantined;
+        const uint32_t p76FenceExpected = s.step[6].fenceExpected;
+        const uint32_t p76FenceObserved = s.step[6].fenceObserved;
                 uint32_t p77OptInRaw = 0u;
                 const bool p77OptIn =
                     (nativeInitRequested && nativeSmuArg >= 3u) ||
@@ -17651,7 +18153,7 @@ bool RedNaviProbe::start(IOService *provider) {
                         "rednavi_navi33_p77_gc_pfp",
                         &p77OptInRaw, sizeof(p77OptInRaw)) &&
                     p77OptInRaw == 1u);
-                rn_navi33::p77_gc_pfp::Input p77Input{};
+                auto &p77Input = s.p77Input; p77Input = {};
                 p77Input.requested = p7StepArg >= 9u;
                 p77Input.explicitOptIn = p77OptIn;
                 p77Input.identityVerified = p75Input.identityVerified;
@@ -17765,7 +18267,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 }
 #endif
 
-                const char *const p77Names[] = {
+                static const char *const p77Names[] = {
                     "step", "gate_error", "requested", "explicit_opt_in",
                     "may_load", "firmware_present", "metadata_verified",
                     "source_verified", "observed_gc_revision",
@@ -17822,12 +18324,26 @@ bool RedNaviProbe::start(IOService *provider) {
                           p77Names, p77Values,
                           sizeof(p77Values) / sizeof(p77Values[0]));
 
-                // RS64 PFP instruction (fence=6) is a useful checkpoint,
-                // but does not by itself complete GC firmware loading.
-                // P7.8: RS64 PFP P0_STACK is the same GFX2.0 data block
-                // that Linux later repeats as P1_STACK, with a different
-                // PSP type. Load only P0 now, never run any graphics queue.
-                // An explicit opt-in is required in addition to Step 10.
+        s.step[7] = {p77FenceOk, p77ResponseValid, p77Accepted, p77TransportError, p77Quarantined, p77WptrAfter, p77RptrFinal, p77FenceExpected, p77FenceObserved, p77FwVersion};
+    }();
+
+    [this, &s]() __attribute__((noinline)) {
+        const bool nativeInitRequested = s.nativeInitRequested;
+        const uint32_t nativeSmuArg = s.nativeSmuArg;
+        const uint32_t p7StepArg = s.p7StepArg;
+        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
+        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
+        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
+        const bool p74Accepted = s.p74Accepted;
+        const auto &p77Input = s.p77Input;
+        const bool p77Accepted = s.step[7].accepted;
+        const bool p77FenceOk = s.step[7].fenceOk;
+        const bool p77ResponseValid = s.step[7].responseValid;
+        const uint32_t p77TransportError = s.step[7].transportError;
+        const bool p77Quarantined = s.step[7].quarantined;
+        const uint32_t p77FenceExpected = s.step[7].fenceExpected;
+        const uint32_t p77FenceObserved = s.step[7].fenceObserved;
+        const uint32_t p77FwVersion = s.step[7].fwVersion;
                 uint32_t p78OptInRaw = 0u;
                 const bool p78OptIn =
                     (nativeInitRequested && nativeSmuArg >= 3u) ||
@@ -17835,7 +18351,7 @@ bool RedNaviProbe::start(IOService *provider) {
                         "rednavi_navi33_p78_pfp_p0",
                         &p78OptInRaw, sizeof(p78OptInRaw)) &&
                     p78OptInRaw == 1u);
-                rn_navi33::p78_gc_pfp_p0::Input p78Input{};
+                auto &p78Input = s.p78Input; p78Input = {};
                 p78Input.requested = p7StepArg >= 10u;
                 p78Input.explicitOptIn = p78OptIn;
                 p78Input.identityVerified = p77Input.identityVerified;
@@ -17944,7 +18460,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 }
 #endif
 
-                const char *const p78Names[] = {
+                static const char *const p78Names[] = {
                     "step", "gate_error", "requested", "explicit_opt_in",
                     "may_load", "firmware_present", "metadata_verified",
                     "source_verified", "observed_gc_revision",
@@ -18001,11 +18517,27 @@ bool RedNaviProbe::start(IOService *provider) {
                 rnPublish(this, "navi33-p7-gc-pfp-p0-runtime",
                           p78Names, p78Values,
                           sizeof(p78Values) / sizeof(p78Values[0]));
-                // P7.9: GC11.0.2 RS64 PFP P1_STACK uses the same
-                // GFX2.0 data slice as PSP-accepted P0_STACK,
-                // but requires a separate type=91 PSP command at fence8.
-                // No engines or graphics queues run at Step 11.
-                // Independent explicit boot arg after seventh fence.
+        s.step[8] = {p78FenceOk, p78ResponseValid, p78Accepted, p78TransportError, p78Quarantined, p78WptrAfter, p78RptrFinal, p78FenceExpected, p78FenceObserved, 0u};
+    }();
+
+    [this, &s]() __attribute__((noinline)) {
+        const bool nativeInitRequested = s.nativeInitRequested;
+        const uint32_t nativeSmuArg = s.nativeSmuArg;
+        const uint32_t p7StepArg = s.p7StepArg;
+        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
+        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
+        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
+        const bool p74Accepted = s.p74Accepted;
+        const bool p77Accepted = s.step[7].accepted;
+        const uint32_t p77FwVersion = s.step[7].fwVersion;
+        const auto &p78Input = s.p78Input;
+        const bool p78Accepted = s.step[8].accepted;
+        const bool p78FenceOk = s.step[8].fenceOk;
+        const bool p78ResponseValid = s.step[8].responseValid;
+        const uint32_t p78TransportError = s.step[8].transportError;
+        const bool p78Quarantined = s.step[8].quarantined;
+        const uint32_t p78FenceExpected = s.step[8].fenceExpected;
+        const uint32_t p78FenceObserved = s.step[8].fenceObserved;
                 uint32_t p79OptInRaw = 0u;
                 const bool p79OptIn =
                     (nativeInitRequested && nativeSmuArg >= 3u) ||
@@ -18013,7 +18545,7 @@ bool RedNaviProbe::start(IOService *provider) {
                         "rednavi_navi33_p79_pfp_p1",
                         &p79OptInRaw, sizeof(p79OptInRaw)) &&
                     p79OptInRaw == 1u);
-                rn_navi33::p79_gc_pfp_p1::Input p79Input{};
+                auto &p79Input = s.p79Input; p79Input = {};
                 p79Input.requested = p7StepArg >= 11u;
                 p79Input.explicitOptIn = p79OptIn;
                 p79Input.identityVerified = p78Input.identityVerified;
@@ -18124,7 +18656,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 }
 #endif
 
-                const char *const p79Names[] = {
+                static const char *const p79Names[] = {
                     "step", "gate_error", "requested", "explicit_opt_in",
                     "may_load", "firmware_present", "metadata_verified",
                     "source_verified", "observed_gc_revision",
@@ -18182,10 +18714,27 @@ bool RedNaviProbe::start(IOService *provider) {
                 rnPublish(this, "navi33-p7-gc-pfp-p1-runtime",
                           p79Names, p79Values,
                           sizeof(p79Values) / sizeof(p79Values[0]));
-                // P7.10: GC11.0.2 RS64 ME *instruction* firmware.
-                // Ninth PSP LOAD_IP_FW is independently gated at Step 12.
-                // Prerequisites: PFP code, P0/P1 stacks, and fence=8.
-                // Do not stage ME data/stack or start any GC/MES queue.
+        s.step[9] = {p79FenceOk, p79ResponseValid, p79Accepted, p79TransportError, p79Quarantined, p79WptrAfter, p79RptrFinal, p79FenceExpected, p79FenceObserved, 0u};
+    }();
+
+    [this, &s]() __attribute__((noinline)) {
+        const bool nativeInitRequested = s.nativeInitRequested;
+        const uint32_t nativeSmuArg = s.nativeSmuArg;
+        const uint32_t p7StepArg = s.p7StepArg;
+        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
+        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
+        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
+        const bool p74Accepted = s.p74Accepted;
+        const bool p77Accepted = s.step[7].accepted;
+        const bool p78Accepted = s.step[8].accepted;
+        const auto &p79Input = s.p79Input;
+        const bool p79Accepted = s.step[9].accepted;
+        const bool p79FenceOk = s.step[9].fenceOk;
+        const bool p79ResponseValid = s.step[9].responseValid;
+        const uint32_t p79TransportError = s.step[9].transportError;
+        const bool p79Quarantined = s.step[9].quarantined;
+        const uint32_t p79FenceExpected = s.step[9].fenceExpected;
+        const uint32_t p79FenceObserved = s.step[9].fenceObserved;
                 uint32_t p710OptInRaw = 0u;
                 const bool p710OptIn =
                     (nativeInitRequested && nativeSmuArg >= 3u) ||
@@ -18193,7 +18742,7 @@ bool RedNaviProbe::start(IOService *provider) {
                         "rednavi_navi33_p710_gc_me",
                         &p710OptInRaw, sizeof(p710OptInRaw)) &&
                     p710OptInRaw == 1u);
-                rn_navi33::p710_gc_me::Input p710Input{};
+                auto &p710Input = s.p710Input; p710Input = {};
                 p710Input.requested = p7StepArg >= 12u;
                 p710Input.explicitOptIn = p710OptIn;
                 p710Input.identityVerified = p79Input.identityVerified;
@@ -18308,7 +18857,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 }
 #endif
 
-                const char *const p710Names[] = {
+                static const char *const p710Names[] = {
                     "step", "gate_error", "requested", "explicit_opt_in",
                     "may_load", "firmware_present", "metadata_verified",
                     "source_verified", "observed_gc_revision",
@@ -18368,10 +18917,29 @@ bool RedNaviProbe::start(IOService *provider) {
                 rnPublish(this, "navi33-p7-gc-me-runtime",
                           p710Names, p710Values,
                           sizeof(p710Values) / sizeof(p710Values[0]));
-                // P7.11: GC11.0.2 RS64 ME P0_STACK data firmware.
-                // Tenth PSP LOAD_IP_FW, type=92, follows confirmed
-                // ME code acceptance at fence 9. P1, MEC, RLC, MES,
-                // and all graphics engine/queue starts remain disabled.
+        s.step[10] = {p710FenceOk, p710ResponseValid, p710Accepted, p710TransportError, p710Quarantined, p710WptrAfter, p710RptrFinal, p710FenceExpected, p710FenceObserved, p710FwVersion};
+    }();
+
+    [this, &s]() __attribute__((noinline)) {
+        const bool nativeInitRequested = s.nativeInitRequested;
+        const uint32_t nativeSmuArg = s.nativeSmuArg;
+        const uint32_t p7StepArg = s.p7StepArg;
+        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
+        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
+        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
+        const bool p74Accepted = s.p74Accepted;
+        const bool p77Accepted = s.step[7].accepted;
+        const bool p78Accepted = s.step[8].accepted;
+        const bool p79Accepted = s.step[9].accepted;
+        const auto &p710Input = s.p710Input;
+        const bool p710Accepted = s.step[10].accepted;
+        const bool p710FenceOk = s.step[10].fenceOk;
+        const bool p710ResponseValid = s.step[10].responseValid;
+        const uint32_t p710TransportError = s.step[10].transportError;
+        const bool p710Quarantined = s.step[10].quarantined;
+        const uint32_t p710FenceExpected = s.step[10].fenceExpected;
+        const uint32_t p710FenceObserved = s.step[10].fenceObserved;
+        const uint32_t p710FwVersion = s.step[10].fwVersion;
                 uint32_t p711OptInRaw = 0u;
                 const bool p711OptIn =
                     (nativeInitRequested && nativeSmuArg >= 3u) ||
@@ -18379,7 +18947,7 @@ bool RedNaviProbe::start(IOService *provider) {
                         "rednavi_navi33_p711_gc_me_p0",
                         &p711OptInRaw, sizeof(p711OptInRaw)) &&
                     p711OptInRaw == 1u);
-                rn_navi33::p711_gc_me_p0::Input p711Input{};
+                auto &p711Input = s.p711Input; p711Input = {};
                 p711Input.requested = p7StepArg >= 13u;
                 p711Input.explicitOptIn = p711OptIn;
                 p711Input.identityVerified = p710Input.identityVerified;
@@ -18494,7 +19062,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 }
 #endif
 
-                const char *const p711Names[] = {
+                static const char *const p711Names[] = {
                     "step", "gate_error", "requested", "explicit_opt_in",
                     "may_load", "firmware_present", "metadata_verified",
                     "source_verified", "observed_gc_revision",
@@ -18555,11 +19123,30 @@ bool RedNaviProbe::start(IOService *provider) {
                 rnPublish(this, "navi33-p7-gc-me-p0-runtime",
                           p711Names, p711Values,
                           sizeof(p711Values) / sizeof(p711Values[0]));
-                // P7.12: GC11.0.2 RS64 ME P1_STACK data firmware.
-                // Independent eleventh PSP LOAD_IP_FW, type=93, only
-                // after ME P0 accepted at PSP fence 10. Reuse precisely
-                // the same pinned ME data segment, not ME code.
-                // No MEC/RLC/MES or graphics engine/queue startup.
+        s.step[11] = {p711FenceOk, p711ResponseValid, p711Accepted, p711TransportError, p711Quarantined, p711WptrAfter, p711RptrFinal, p711FenceExpected, p711FenceObserved, p711FwVersion};
+    }();
+
+    [this, &s]() __attribute__((noinline)) {
+        const bool nativeInitRequested = s.nativeInitRequested;
+        const uint32_t nativeSmuArg = s.nativeSmuArg;
+        const uint32_t p7StepArg = s.p7StepArg;
+        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
+        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
+        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
+        const bool p74Accepted = s.p74Accepted;
+        const bool p77Accepted = s.step[7].accepted;
+        const bool p78Accepted = s.step[8].accepted;
+        const bool p79Accepted = s.step[9].accepted;
+        const bool p710Accepted = s.step[10].accepted;
+        const auto &p711Input = s.p711Input;
+        const bool p711Accepted = s.step[11].accepted;
+        const bool p711FenceOk = s.step[11].fenceOk;
+        const bool p711ResponseValid = s.step[11].responseValid;
+        const uint32_t p711TransportError = s.step[11].transportError;
+        const bool p711Quarantined = s.step[11].quarantined;
+        const uint32_t p711FenceExpected = s.step[11].fenceExpected;
+        const uint32_t p711FenceObserved = s.step[11].fenceObserved;
+        const uint32_t p711FwVersion = s.step[11].fwVersion;
                 uint32_t p712OptInRaw = 0u;
                 const bool p712OptIn =
                     (nativeInitRequested && nativeSmuArg >= 3u) ||
@@ -18567,7 +19154,7 @@ bool RedNaviProbe::start(IOService *provider) {
                         "rednavi_navi33_p712_gc_me_p1",
                         &p712OptInRaw, sizeof(p712OptInRaw)) &&
                     p712OptInRaw == 1u);
-                rn_navi33::p712_gc_me_p1::Input p712Input{};
+                auto &p712Input = s.p712Input; p712Input = {};
                 p712Input.requested = p7StepArg >= 14u;
                 p712Input.explicitOptIn = p712OptIn;
                 p712Input.identityVerified = p711Input.identityVerified;
@@ -18684,7 +19271,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 }
 #endif
 
-                const char *const p712Names[] = {
+                static const char *const p712Names[] = {
                     "step", "gate_error", "requested", "explicit_opt_in",
                     "may_load", "firmware_present", "metadata_verified",
                     "source_verified", "observed_gc_revision",
@@ -18746,11 +19333,36 @@ bool RedNaviProbe::start(IOService *provider) {
                 rnPublish(this, "navi33-p7-gc-me-p1-runtime",
                           p712Names, p712Values,
                           sizeof(p712Values) / sizeof(p712Values[0]));
-                // P7.13: GC11.0.2 RS64 MEC instruction microcode.
-                // Separate twelfth PSP LOAD_IP_FW, type=89, only after
-                // ME P1 accepted at fence 11 AND stage expanded to
-                // 66 mapped pages with explicit separate opt-in.
-                // MEC data stacks, RLC, MES and queues remain off.
+        s.step[12] = {p712FenceOk, p712ResponseValid, p712Accepted, p712TransportError, p712Quarantined, p712WptrAfter, p712RptrFinal, p712FenceExpected, p712FenceObserved, p712FwVersion};
+    }();
+
+    [this, &s]() __attribute__((noinline)) {
+        const bool nativeInitRequested = s.nativeInitRequested;
+        const uint32_t nativeSmuArg = s.nativeSmuArg;
+        const uint32_t p7StepArg = s.p7StepArg;
+        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
+        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
+        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
+        const bool p73StagePrepared = s.p73StagePrepared;
+        const bool p73StageMapped = s.p73StageMapped;
+        const bool p73StagePteVerified = s.p73StagePteVerified;
+        const bool p713StageOptIn = s.p713StageOptIn;
+        const auto &p713StageInput = s.p713StageInput;
+        const auto &p713StagePlan = s.p713StagePlan;
+        const bool p74Accepted = s.p74Accepted;
+        const bool p77Accepted = s.step[7].accepted;
+        const bool p78Accepted = s.step[8].accepted;
+        const bool p79Accepted = s.step[9].accepted;
+        const bool p710Accepted = s.step[10].accepted;
+        const bool p711Accepted = s.step[11].accepted;
+        const auto &p712Input = s.p712Input;
+        const bool p712Accepted = s.step[12].accepted;
+        const bool p712FenceOk = s.step[12].fenceOk;
+        const bool p712ResponseValid = s.step[12].responseValid;
+        const uint32_t p712TransportError = s.step[12].transportError;
+        const bool p712Quarantined = s.step[12].quarantined;
+        const uint32_t p712FenceExpected = s.step[12].fenceExpected;
+        const uint32_t p712FenceObserved = s.step[12].fenceObserved;
                 uint32_t p713OptInRaw = 0u;
                 const bool p713OptIn =
                     (nativeInitRequested && nativeSmuArg >= 3u) ||
@@ -18758,7 +19370,7 @@ bool RedNaviProbe::start(IOService *provider) {
                         "rednavi_navi33_p713_gc_mec",
                         &p713OptInRaw, sizeof(p713OptInRaw)) &&
                     p713OptInRaw == 1u);
-                rn_navi33::p713_gc_mec::Input p713Input{};
+                auto &p713Input = s.p713Input; p713Input = {};
                 p713Input.requested = p7StepArg >= 15u;
                 p713Input.explicitOptIn = p713OptIn;
                 p713Input.identityVerified = p712Input.identityVerified;
@@ -18881,7 +19493,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 }
 #endif
 
-                const char *const p713Names[] = {
+                static const char *const p713Names[] = {
                     "step", "gate_error", "requested", "explicit_opt_in",
                     "may_load", "firmware_present", "metadata_verified",
                     "source_verified", "observed_gc_revision",
@@ -18949,11 +19561,37 @@ bool RedNaviProbe::start(IOService *provider) {
                 rnPublish(this, "navi33-p7-gc-mec-runtime",
                           p713Names, p713Values,
                           sizeof(p713Values) / sizeof(p713Values[0]));
-                // P7.14: GC11.0.2 RS64 MEC P0_STACK data microcode.
-                // Linux uses the 139264-byte GFX v2.0 data segment
-                // from the same pinned MEC image already accepted
-                // as Code at fence12. This is the thirteenth PSP
-                // LOAD_IP_FW(type=94); no MEC engine/queue startup.
+        s.step[13] = {p713FenceOk, p713ResponseValid, p713Accepted, p713TransportError, p713Quarantined, p713WptrAfter, p713RptrFinal, p713FenceExpected, p713FenceObserved, p713FwVersion};
+    }();
+
+    [this, &s]() __attribute__((noinline)) {
+        const bool nativeInitRequested = s.nativeInitRequested;
+        const uint32_t nativeSmuArg = s.nativeSmuArg;
+        const uint32_t p7StepArg = s.p7StepArg;
+        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
+        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
+        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
+        const bool p73StagePrepared = s.p73StagePrepared;
+        const bool p73StageMapped = s.p73StageMapped;
+        const bool p73StagePteVerified = s.p73StagePteVerified;
+        const bool p713StageOptIn = s.p713StageOptIn;
+        const auto &p713StagePlan = s.p713StagePlan;
+        const bool p74Accepted = s.p74Accepted;
+        const bool p77Accepted = s.step[7].accepted;
+        const bool p78Accepted = s.step[8].accepted;
+        const bool p79Accepted = s.step[9].accepted;
+        const bool p710Accepted = s.step[10].accepted;
+        const bool p711Accepted = s.step[11].accepted;
+        const bool p712Accepted = s.step[12].accepted;
+        const auto &p713Input = s.p713Input;
+        const bool p713Accepted = s.step[13].accepted;
+        const bool p713FenceOk = s.step[13].fenceOk;
+        const bool p713ResponseValid = s.step[13].responseValid;
+        const uint32_t p713TransportError = s.step[13].transportError;
+        const bool p713Quarantined = s.step[13].quarantined;
+        const uint32_t p713FenceExpected = s.step[13].fenceExpected;
+        const uint32_t p713FenceObserved = s.step[13].fenceObserved;
+        const uint32_t p713FwVersion = s.step[13].fwVersion;
                 uint32_t p714OptInRaw = 0u;
                 const bool p714OptIn =
                     (nativeInitRequested && nativeSmuArg >= 3u) ||
@@ -18961,7 +19599,7 @@ bool RedNaviProbe::start(IOService *provider) {
                         "rednavi_navi33_p714_mec_p0",
                         &p714OptInRaw, sizeof(p714OptInRaw)) &&
                     p714OptInRaw == 1u);
-                rn_navi33::p714_gc_mec_p0::Input p714Input{};
+                auto &p714Input = s.p714Input; p714Input = {};
                 p714Input.requested = p7StepArg >= 16u;
                 p714Input.explicitOptIn = p714OptIn;
                 p714Input.identityVerified = p713Input.identityVerified;
@@ -19085,7 +19723,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 }
 #endif
 
-                const char *const p714Names[] = {
+                static const char *const p714Names[] = {
                     "step", "gate_error", "requested", "explicit_opt_in",
                     "may_load", "firmware_present", "metadata_verified",
                     "source_verified", "observed_gc_revision",
@@ -19154,11 +19792,38 @@ bool RedNaviProbe::start(IOService *provider) {
                 rnPublish(this, "navi33-p7-gc-mec-p0-runtime",
                           p714Names, p714Values,
                           sizeof(p714Values) / sizeof(p714Values[0]));
-                // P7.15: GC11.0.2 RS64 MEC P1_STACK data microcode.
-                // Linux uses the SAME 139264B pinned MEC GFX v2.0 data
-                // segment for P0 and P1. Different PSP types (94 vs 95).
-                // This fourteenth PSP LOAD_IP_FW(type95) requires prior
-                // P0 accepted at fence13. No engine/queue startup.
+        s.step[14] = {p714FenceOk, p714ResponseValid, p714Accepted, p714TransportError, p714Quarantined, p714WptrAfter, p714RptrFinal, p714FenceExpected, p714FenceObserved, p714FwVersion};
+    }();
+
+    [this, &s]() __attribute__((noinline)) {
+        const bool nativeInitRequested = s.nativeInitRequested;
+        const uint32_t nativeSmuArg = s.nativeSmuArg;
+        const uint32_t p7StepArg = s.p7StepArg;
+        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
+        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
+        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
+        const bool p73StagePrepared = s.p73StagePrepared;
+        const bool p73StageMapped = s.p73StageMapped;
+        const bool p73StagePteVerified = s.p73StagePteVerified;
+        const bool p713StageOptIn = s.p713StageOptIn;
+        const auto &p713StagePlan = s.p713StagePlan;
+        const bool p74Accepted = s.p74Accepted;
+        const bool p77Accepted = s.step[7].accepted;
+        const bool p78Accepted = s.step[8].accepted;
+        const bool p79Accepted = s.step[9].accepted;
+        const bool p710Accepted = s.step[10].accepted;
+        const bool p711Accepted = s.step[11].accepted;
+        const bool p712Accepted = s.step[12].accepted;
+        const bool p713Accepted = s.step[13].accepted;
+        const auto &p714Input = s.p714Input;
+        const bool p714Accepted = s.step[14].accepted;
+        const bool p714FenceOk = s.step[14].fenceOk;
+        const bool p714ResponseValid = s.step[14].responseValid;
+        const uint32_t p714TransportError = s.step[14].transportError;
+        const bool p714Quarantined = s.step[14].quarantined;
+        const uint32_t p714FenceExpected = s.step[14].fenceExpected;
+        const uint32_t p714FenceObserved = s.step[14].fenceObserved;
+        const uint32_t p714FwVersion = s.step[14].fwVersion;
                 uint32_t p715OptInRaw = 0u;
                 const bool p715OptIn =
                     (nativeInitRequested && nativeSmuArg >= 3u) ||
@@ -19166,7 +19831,7 @@ bool RedNaviProbe::start(IOService *provider) {
                         "rednavi_navi33_p715_mec_p1",
                         &p715OptInRaw, sizeof(p715OptInRaw)) &&
                     p715OptInRaw == 1u);
-                rn_navi33::p715_gc_mec_p1::Input p715Input{};
+                auto &p715Input = s.p715Input; p715Input = {};
                 p715Input.requested = p7StepArg >= 17u;
                 p715Input.explicitOptIn = p715OptIn;
                 p715Input.identityVerified = p714Input.identityVerified;
@@ -19291,7 +19956,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 }
 #endif
 
-                const char *const p715Names[] = {
+                static const char *const p715Names[] = {
                     "step", "gate_error", "requested", "explicit_opt_in",
                     "may_load", "firmware_present", "metadata_verified",
                     "source_verified", "observed_gc_revision",
@@ -19362,11 +20027,38 @@ bool RedNaviProbe::start(IOService *provider) {
                 rnPublish(this, "navi33-p7-gc-mec-p1-runtime",
                           p715Names, p715Values,
                           sizeof(p715Values) / sizeof(p715Values[0]));
-                // P7.16: GC11.0.2 RS64 MEC P2_STACK data microcode.
-                // Linux uses the SAME 139264B pinned MEC GFX v2.0 data
-                // segment for P1 and P2. Distinct PSP types (95 vs 96).
-                // This fifteenth PSP LOAD_IP_FW(type96) requires prior
-                // P1 accepted at fence14. No engine/queue startup.
+        s.step[15] = {p715FenceOk, p715ResponseValid, p715Accepted, p715TransportError, p715Quarantined, p715WptrAfter, p715RptrFinal, p715FenceExpected, p715FenceObserved, p715FwVersion};
+    }();
+
+    [this, &s]() __attribute__((noinline)) {
+        const bool nativeInitRequested = s.nativeInitRequested;
+        const uint32_t nativeSmuArg = s.nativeSmuArg;
+        const uint32_t p7StepArg = s.p7StepArg;
+        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
+        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
+        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
+        const bool p73StagePrepared = s.p73StagePrepared;
+        const bool p73StageMapped = s.p73StageMapped;
+        const bool p73StagePteVerified = s.p73StagePteVerified;
+        const bool p713StageOptIn = s.p713StageOptIn;
+        const auto &p713StagePlan = s.p713StagePlan;
+        const bool p74Accepted = s.p74Accepted;
+        const bool p77Accepted = s.step[7].accepted;
+        const bool p78Accepted = s.step[8].accepted;
+        const bool p79Accepted = s.step[9].accepted;
+        const bool p710Accepted = s.step[10].accepted;
+        const bool p711Accepted = s.step[11].accepted;
+        const bool p712Accepted = s.step[12].accepted;
+        const bool p713Accepted = s.step[13].accepted;
+        const auto &p715Input = s.p715Input;
+        const bool p715Accepted = s.step[15].accepted;
+        const bool p715FenceOk = s.step[15].fenceOk;
+        const bool p715ResponseValid = s.step[15].responseValid;
+        const uint32_t p715TransportError = s.step[15].transportError;
+        const bool p715Quarantined = s.step[15].quarantined;
+        const uint32_t p715FenceExpected = s.step[15].fenceExpected;
+        const uint32_t p715FenceObserved = s.step[15].fenceObserved;
+        const uint32_t p715FwVersion = s.step[15].fwVersion;
                 uint32_t p716OptInRaw = 0u;
                 const bool p716OptIn =
                     (nativeInitRequested && nativeSmuArg >= 3u) ||
@@ -19374,7 +20066,7 @@ bool RedNaviProbe::start(IOService *provider) {
                         "rednavi_navi33_p716_mec_p2",
                         &p716OptInRaw, sizeof(p716OptInRaw)) &&
                     p716OptInRaw == 1u);
-                rn_navi33::p716_gc_mec_p2::Input p716Input{};
+                auto &p716Input = s.p716Input; p716Input = {};
                 p716Input.requested = p7StepArg >= 18u;
                 p716Input.explicitOptIn = p716OptIn;
                 p716Input.identityVerified = p715Input.identityVerified;
@@ -19499,7 +20191,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 }
 #endif
 
-                const char *const p716Names[] = {
+                static const char *const p716Names[] = {
                     "step", "gate_error", "requested", "explicit_opt_in",
                     "may_load", "firmware_present", "metadata_verified",
                     "source_verified", "observed_gc_revision",
@@ -19570,11 +20262,38 @@ bool RedNaviProbe::start(IOService *provider) {
                 rnPublish(this, "navi33-p7-gc-mec-p2-runtime",
                           p716Names, p716Values,
                           sizeof(p716Values) / sizeof(p716Values[0]));
-                // P7.17: GC11.0.2 RS64 MEC P3_STACK data microcode.
-                // Linux uses the SAME 139264B pinned MEC GFX v2.0 data
-                // segment for P2 and P3. Distinct PSP types (96 vs 97).
-                // This sixteenth PSP LOAD_IP_FW(type97) requires prior
-                // P2 accepted at fence15. No engine/queue startup.
+        s.step[16] = {p716FenceOk, p716ResponseValid, p716Accepted, p716TransportError, p716Quarantined, p716WptrAfter, p716RptrFinal, p716FenceExpected, p716FenceObserved, p716FwVersion};
+    }();
+
+    [this, &s]() __attribute__((noinline)) {
+        const bool nativeInitRequested = s.nativeInitRequested;
+        const uint32_t nativeSmuArg = s.nativeSmuArg;
+        const uint32_t p7StepArg = s.p7StepArg;
+        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
+        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
+        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
+        const bool p73StagePrepared = s.p73StagePrepared;
+        const bool p73StageMapped = s.p73StageMapped;
+        const bool p73StagePteVerified = s.p73StagePteVerified;
+        const bool p713StageOptIn = s.p713StageOptIn;
+        const auto &p713StagePlan = s.p713StagePlan;
+        const bool p74Accepted = s.p74Accepted;
+        const bool p77Accepted = s.step[7].accepted;
+        const bool p78Accepted = s.step[8].accepted;
+        const bool p79Accepted = s.step[9].accepted;
+        const bool p710Accepted = s.step[10].accepted;
+        const bool p711Accepted = s.step[11].accepted;
+        const bool p712Accepted = s.step[12].accepted;
+        const bool p713Accepted = s.step[13].accepted;
+        const auto &p716Input = s.p716Input;
+        const bool p716Accepted = s.step[16].accepted;
+        const bool p716FenceOk = s.step[16].fenceOk;
+        const bool p716ResponseValid = s.step[16].responseValid;
+        const uint32_t p716TransportError = s.step[16].transportError;
+        const bool p716Quarantined = s.step[16].quarantined;
+        const uint32_t p716FenceExpected = s.step[16].fenceExpected;
+        const uint32_t p716FenceObserved = s.step[16].fenceObserved;
+        const uint32_t p716FwVersion = s.step[16].fwVersion;
                 uint32_t p717OptInRaw = 0u;
                 const bool p717OptIn =
                     (nativeInitRequested && nativeSmuArg >= 3u) ||
@@ -19582,7 +20301,7 @@ bool RedNaviProbe::start(IOService *provider) {
                         "rednavi_navi33_p717_mec_p3",
                         &p717OptInRaw, sizeof(p717OptInRaw)) &&
                     p717OptInRaw == 1u);
-                rn_navi33::p717_gc_mec_p3::Input p717Input{};
+                auto &p717Input = s.p717Input; p717Input = {};
                 p717Input.requested = p7StepArg >= 19u;
                 p717Input.explicitOptIn = p717OptIn;
                 p717Input.identityVerified = p716Input.identityVerified;
@@ -19707,7 +20426,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 }
 #endif
 
-                const char *const p717Names[] = {
+                static const char *const p717Names[] = {
                     "step", "gate_error", "requested", "explicit_opt_in",
                     "may_load", "firmware_present", "metadata_verified",
                     "source_verified", "observed_gc_revision",
@@ -19779,11 +20498,39 @@ bool RedNaviProbe::start(IOService *provider) {
                           p717Names, p717Values,
                           sizeof(p717Values) / sizeof(p717Values[0]));
 
-                // Native checkpoint 4 uses the Linux ucode-id order after
-                // the common MEC-P3 prefix. The old numbered diagnostic
-                // tail below remains disabled (p7StepArg=19); none of its
-                // fixed fences or acceptance flags describe these replies.
-                if (nativeInitRequested && nativeSmuArg >= 4u) {
+        s.step[17] = {p717FenceOk, p717ResponseValid, p717Accepted, p717TransportError, p717Quarantined, p717WptrAfter, p717RptrFinal, p717FenceExpected, p717FenceObserved, p717FwVersion};
+    }();
+}
+
+void RedNaviProbe::navi33StartNativeRlc(Navi33StartCtx &ctx, RNNativeInitGuard &nativeInit) {
+    const uint32_t nativeSmuArg = ctx.nativeSmuArg;
+    const auto &check = ctx.check;
+    const bool p73PmfwAccepted = ctx.p73PmfwAccepted;
+    const bool p74Accepted = ctx.p74Accepted;
+    const auto &p717Input = ctx.p717Input;
+    const uint32_t p717FenceExpected = ctx.step[17].fenceExpected;
+    const uint32_t p717FenceObserved = ctx.step[17].fenceObserved;
+    const auto &p713StagePlan = ctx.p713StagePlan;
+    const bool p73StagePrepared = ctx.p73StagePrepared;
+    const bool p73StageMapped = ctx.p73StageMapped;
+    const bool p73StagePteVerified = ctx.p73StagePteVerified;
+    const uint64_t p73StageGpuVa = ctx.p73StageGpuVa;
+    const uint64_t p71RingGpuVa = ctx.p71RingGpuVa;
+    const uint64_t p71CmdGpuVa = ctx.p71CmdGpuVa;
+    const uint64_t p71FenceGpuVa = ctx.p71FenceGpuVa;
+    const bool p75Accepted = ctx.step[5].accepted;
+    const bool p76Accepted = ctx.step[6].accepted;
+    const bool p77Accepted = ctx.step[7].accepted;
+    const bool p78Accepted = ctx.step[8].accepted;
+    const bool p79Accepted = ctx.step[9].accepted;
+    const bool p710Accepted = ctx.step[10].accepted;
+    const bool p711Accepted = ctx.step[11].accepted;
+    const bool p712Accepted = ctx.step[12].accepted;
+    const bool p713Accepted = ctx.step[13].accepted;
+    const bool p714Accepted = ctx.step[14].accepted;
+    const bool p715Accepted = ctx.step[15].accepted;
+    const bool p716Accepted = ctx.step[16].accepted;
+    const bool p717Accepted = ctx.step[17].accepted;
                     namespace rlc = rn_navi33::rlc_readonly_preflight;
                     // blocker: 0 ready, 1 not requested, 2 ownership,
                     // 3 SMU handshake, 4 firmware metadata, 5 prefix,
@@ -19851,7 +20598,7 @@ bool RedNaviProbe::start(IOService *provider) {
                     };
                     const auto publishCommand = [&](const char *name,
                                                      const NativePspResult &r) {
-                        const char *const names[] = {
+                        static const char *const names[] = {
                             "command_id", "fw_type", "firmware_bytes",
                             "submitted", "response_valid", "status", "fence_ok",
                             "fence_before", "fence_expected", "fence_observed",
@@ -19893,7 +20640,7 @@ bool RedNaviProbe::start(IOService *provider) {
                     // amdgpu_ucode.h / amdgpu_rlc.c v6.12: nonempty
                     // supplements are PSP images too. RLC_G is LAST, and
                     // psp_load_non_psp_fw starts autoload immediately after it.
-                    const NativeImage images[] = {
+                    static const NativeImage images[] = {
                         {"navi33-native-fw-mes-sched-code", kRNNavi33MesSchedCodeFw, kRNNavi33MesSchedCodeBytes, 33u, sizeof(kRNNavi33MesSchedCodeFw)},
                         {"navi33-native-fw-mes-sched-data", kRNNavi33MesSchedDataFw, kRNNavi33MesSchedDataBytes, 34u, sizeof(kRNNavi33MesSchedDataFw)},
                         {"navi33-native-fw-mes-kiq-code", kRNNavi33MesKiqCodeFw, kRNNavi33MesKiqCodeBytes, 81u, sizeof(kRNNavi33MesKiqCodeFw)},
@@ -20137,7 +20884,7 @@ bool RedNaviProbe::start(IOService *provider) {
                     }
                     nativeRlc.transportQuarantined =
                         nativeRlc.transportQuarantined || p7SubmitTransportQuarantined;
-                    const char *const names[] = {
+                    static const char *const names[] = {
                         "checkpoint", "blocker", "provider_arbitration_held",
                         "smu_handshake_verified", "prefix_accepted",
                         "firmware_metadata_verified", "stage_owned",
@@ -20184,7 +20931,7 @@ bool RedNaviProbe::start(IOService *provider) {
                     // was at fixed points of the wait. A boot that still does
                     // not boot the RLC has to say so with evidence.
                     {
-                        const char *const sn[] = {
+                        static const char *const sn[] = {
                             "performed", "steps", "timed_out",
                             "drv_hi_rc", "drv_hi_resp", "drv_lo_rc", "drv_lo_resp",
                             "tool_hi_rc", "tool_hi_resp", "tool_lo_rc", "tool_lo_resp",
@@ -20218,30 +20965,34 @@ bool RedNaviProbe::start(IOService *provider) {
                           nativeRlc.autoloadAck, nativeRlc.gfxoffRc,
                           nativeRlc.gfxoffResponse, nativeRlc.cpStat,
                           nativeRlc.bootloadStatus, nativeRlc.bootComplete);
-                }
+}
 
-                // Native checkpoint 5: the GC, the MES and one bounded
-                // dispatch. The order is the one the project's own policy
-                // demands (navi33_gc_queue_bringup.h): the RLC must have
-                // booted, then the GFXHUB, then the RS64 entry points, then
-                // the GC constants, then the MES, then owned queue memory,
-                // then the doorbell, then a GPU-produced fence. Every step
-                // below is gated on what THIS boot observed; a PSP
-                // acknowledgement is never taken for a running engine.
-                if (nativeInitRequested && nativeSmuArg >= 5u) {
+void RedNaviProbe::navi33StartNativeCompute(Navi33StartCtx &s, RNNativeInitGuard &nativeInit) {
+    const uint32_t nativeSmuArg = s.nativeSmuArg;
+    const auto &check = s.check;
+    const auto &p7Gmc = s.p7Gmc;
+    const bool p7PspOk = s.p7PspOk;
+    const bool p71RingCreated = s.p71RingCreated;
+    const bool p71RuntimeMapped = s.p71RuntimeMapped;
+    const bool p74Accepted = s.p74Accepted;
+    const uint64_t p71RingGpuVa = s.p71RingGpuVa;
+    const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
+    const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
+    const uint64_t p73StageGpuVa = s.p73StageGpuVa;
+    const auto &gartPlan = s.gartPlan;
                     namespace bringup = rn_navi33::gc_queue_bringup;
                     bringup::Input bringupInput{};
                     bringupInput.rlcBootComplete = nativeRlc.bootComplete;
                     static struct rn_navi33_compute_result computeResult;
-                    struct rn_navi33_compute_boot boot {};
+                    auto &boot = s.computeBoot; boot = {};
                     uint32_t blocker = 0;
                     uint32_t mappingError = 0xffffffffu;
                     uint32_t badPte = 0xffffffffu;
                     uint32_t doorbellLengthKb = 0;
                     uint32_t gfxFlushRc = -1;
-                    struct rn_gart_flush_result gfxFlushResult {};
-                    struct rn_gart_flush_result gfxFlushRetryResult {};
-                    struct rn_gfxhub_state gfxHubState {};
+                    auto &gfxFlushResult = s.gfxFlushResult; gfxFlushResult = {};
+                    auto &gfxFlushRetryResult = s.gfxFlushRetryResult; gfxFlushRetryResult = {};
+                    auto &gfxHubState = s.gfxHubState; gfxHubState = {};
                     uint32_t gfxFlushRetryRc = -1;
                     uint32_t cpHaltUs = 0xffffffffu;
                     uint32_t cpStatAfterHalt = 0xffffffffu;
@@ -20379,7 +21130,7 @@ bool RedNaviProbe::start(IOService *provider) {
                                 doorbellLengthKb = static_cast<uint32_t>(
                                     nativeDoorbellMap->getLength() >> 10);
                                 bringupInput.doorbellMapped = true;
-                                const char *const dbn[7] = {"aper_en_before", "s2a0_before",
+                                static const char *const dbn[7] = {"aper_en_before", "s2a0_before",
                                                            "s2a3_before", "aper_en_after",
                                                            "s2a0_after", "s2a3_after",
                                                            "length_kb"};
@@ -20439,7 +21190,7 @@ bool RedNaviProbe::start(IOService *provider) {
                             nativeComputeDma.outGpuVa, nativeComputeDma.outCpu,
                             [](void *ctx, uint32_t step) {
                                 RedNaviProbe *self = static_cast<RedNaviProbe *>(ctx);
-                                const char *pn[1] = {"about_to_run"};
+                                static const char *const pn[1] = {"about_to_run"};
                                 uint32_t pv[1] = {step};
                                 rnPublish(self, "navi33-native-compute-progress",
                                           pn, pv, 1);
@@ -20536,6 +21287,7 @@ bool RedNaviProbe::start(IOService *provider) {
                     publishNavi33VramPool();
                     // The counters of the buffers of VRAM, so that the property is there from the boot and not only after a refusal (checkpoint 0.0.99).
                     publishVramBo();
+                    publishNavi33BoStatsLocked();
                     // The interrupt owner of the compute queue (checkpoint 0.0.74). The card raises the end-of-pipe interrupt of the
                     // compute pipe when the queue has finished a job; the driver owns that interrupt only when the boot asked for it.
                     setupNavi33IrqOwner();
@@ -20548,7 +21300,9 @@ bool RedNaviProbe::start(IOService *provider) {
                     bringupInput.scratchGpuFenceCompleted =
                         computeResult.verified != 0;
                     const bringup::Report report = bringup::inspect(bringupInput);
-                    const char *const cn[] = {
+                    [this, &s, &report, nativeSmuArg, blocker, rlcBooted, gfxHubReady, workspaceReady, doorbellReady, doorbellLengthKb, mappingError, badPte, gfxFlushRc, mesStep]() __attribute__((noinline)) {
+                        const auto &gfxFlushResult = s.gfxFlushResult;
+                    static const char *const cn[] = {
                         "checkpoint", "blocker", "policy_blocker", "may_start_queue",
                         "may_expose_queue", "rlc_booted", "gfxhub_ready",
                         "workspace_ready", "doorbell_ready", "doorbell_length_kb",
@@ -20607,6 +21361,7 @@ bool RedNaviProbe::start(IOService *provider) {
                     };
                     rnPublish(this, "navi33-native-compute", cn, cv,
                               sizeof(cv) / sizeof(cv[0]));
+                    }();
 
                     // The user VM of the connections (checkpoint 0.0.88): the
                     // pool of the table pages is the range the VRAM ledger
@@ -20691,13 +21446,14 @@ bool RedNaviProbe::start(IOService *provider) {
                         rn_gfx_queue_map(&gpu, &gfxResult,
                             [](void *ctx, uint32_t step) {
                                 RedNaviProbe *self = static_cast<RedNaviProbe *>(ctx);
-                                const char *const pn[1] = {"about_to_run"};
+                                static const char *const pn[1] = {"about_to_run"};
                                 const uint32_t pv[1] = {step};
                                 rnPublish(self, "navi33-gfx-queue-progress", pn, pv, 1);
                                 IOLog("RedNavi: Navi 33 graphics queue step %u\n", step);
                                 IOSleep(100);
                             }, this);
-                        const char *const gn[] = {
+                    [this]() __attribute__((noinline)) {
+                        static const char *const gn[] = {
                             "block", "step", "add_status", "add_ok",
                             "hqd_active_before", "hqd_active", "hqd_cntl",
                             "hqd_base", "mqd_base", "doorbell_ctl", "rptr",
@@ -20722,6 +21478,7 @@ bool RedNaviProbe::start(IOService *provider) {
                         };
                         rnPublish(this, "navi33-gfx-queue", gn, gv,
                                   sizeof(gv) / sizeof(gv[0]));
+                    }();
                         if (gfxResult.step >= 7) {
                             uint32_t prioArg = 1u;
                             PE_parse_boot_argn("rednavi_gfx_prio", &prioArg, sizeof(prioArg));
@@ -20749,7 +21506,8 @@ bool RedNaviProbe::start(IOService *provider) {
                         if (gfxQueueOk && gfxCgFlags) {
                             static struct rn_navi33_gfx_cg_result cg;   // static: the kernel stack is 16 KB
                             rn_navi33_gfx_clock_gating(&gpu, gfxCgFlags, 2u, &cg);
-                            const char *const cn[] = {
+                    [this]() __attribute__((noinline)) {
+                            static const char *const cn[] = {
                                 "flags", "applied", "verified", "sdma_instances", "safe_mode_acked",
                                 "mgcg_before", "mgcg_after", "cgcg_before", "cgcg_after",
                                 "wptr_poll_before", "wptr_poll_after", "cp_int_before", "cp_int_after",
@@ -20771,6 +21529,7 @@ bool RedNaviProbe::start(IOService *provider) {
                                 cg.cp_pq_status, cg.cp_debug, cg.cp_rb_active, cg.cp_gfx_hqd_active};
                             static_assert(sizeof(cn) / sizeof(cn[0]) == sizeof(cv) / sizeof(cv[0]), "navi33-gfx-cg layout");
                             rnPublish(this, "navi33-gfx-cg", cn, cv, sizeof(cv) / sizeof(cv[0]));
+                    }();
                             IOLog("RedNavi: graphics clock gating flags 0x%x safe mode %u applied %u verified %u: "
                                   "GPM 0x%x->0x%x, CGCG 0x%x, override 0x%x, CP_ME_CNTL 0x%x, GRBM_STATUS 0x%x->0x%x\n",
                                   cg.flags, cg.safe_mode_acked, cg.applied, cg.verified,
@@ -20826,7 +21585,7 @@ bool RedNaviProbe::start(IOService *provider) {
 
                     // The buffer the GPU computed into, and what it left
                     // there: a user process maps this buffer and reads it.
-                    const char *const ubn[] = {
+                    static const char *const ubn[] = {
                         "gpu_va_lo", "gpu_va_hi", "page", "bytes", "mapped",
                         "value", "verified"
                     };
@@ -20852,7 +21611,8 @@ bool RedNaviProbe::start(IOService *provider) {
                     // whether the image the PSP loaded is running at all.
                     // The state the card was in before the MES was touched
                     // is in the same property.
-                    const char *const mn[] = {
+                    [this]() __attribute__((noinline)) {
+                    static const char *const mn[] = {
                         "mes_step", "mes_workspace_error", "mes_cntl",
                         "mes_p0_pc", "mes_p0_pc10", "mes_p1_pc",
                         "mes_p1_pc10", "mes_fw_ver0", "mes_fw_ver1",
@@ -21010,6 +21770,7 @@ bool RedNaviProbe::start(IOService *provider) {
                     };
                     rnPublish(this, "navi33-native-mes", mn, mv,
                               sizeof(mv) / sizeof(mv[0]));
+                    }();
                     IOLog("RedNavi: native compute blocker=%u policy=%u "
                           "step=%u error=%u verified=%u fence=0x%x output=0x%x\n",
                           blocker, static_cast<unsigned>(report.blocker),
@@ -21021,9 +21782,13 @@ bool RedNaviProbe::start(IOService *provider) {
                     // missing acknowledge can be told apart from a request
                     // that never reached the engine. The MMHUB numbers are
                     // the same measurement on the hub that does answer.
+                    [this, &s, nativeGartFlush, cpHaltUs, cpStatAfterHalt, gfxFlushRetryRc]() __attribute__((noinline)) {
+                        const auto &gfxFlushResult = s.gfxFlushResult;
+                        const auto &gfxFlushRetryResult = s.gfxFlushRetryResult;
+                        const auto &gfxHubState = s.gfxHubState;
                     u32 mmhubStats[3] = {0, 0, 0};
                     rn_mmhub_flush_stats(mmhubStats);
-                    const char *const gn[] = {
+                    static const char *const gn[] = {
                         "gfxhub_req_written", "gfxhub_req_readback",
                         "gfxhub_ack_before", "gfxhub_ack_last",
                         "gfxhub_sem_before", "gfxhub_sem_after",
@@ -21071,7 +21836,7 @@ bool RedNaviProbe::start(IOService *provider) {
                     // The invalidation over time: the command processor, the
                     // acknowledge and the engine semaphore, sampled every
                     // 100 ms while the request was waiting.
-                    const char *const tn[] = {
+                    static const char *const tn[] = {
                         "sample_count",
                         "cp_stat_0", "cp_stat_1", "cp_stat_2", "cp_stat_3",
                         "cp_stat_4", "cp_stat_5", "cp_stat_6", "cp_stat_7",
@@ -21109,16 +21874,44 @@ bool RedNaviProbe::start(IOService *provider) {
                     };
                     rnPublish(this, "navi33-native-gfxhub-trail", tn, tv,
                               sizeof(tv) / sizeof(tv[0]));
+                    }();
 
                     // Opt-in VCN 4.0.4 unified video queue bring-up (rednavi_navi33_vcn=1).
                     // Runs in its own method to keep start()'s kernel stack frame bounded.
                     navi33TryStartVcn(check, p7PspOk && p71RingCreated && p71RuntimeMapped,
                                       p74Accepted, p71RingGpuVa, p71CmdGpuVa, p71FenceGpuVa,
                                       p73StageGpuVa, gartPlan.gartStart, gartPlan.gartEnd);
-                }
+}
 
-                // P7.18: RLC-G PSP LOAD_IP_FW type8 after MEC P3 fence16.
-                // This loads RLC code but does NOT start RLC, IMU or GC.
+void RedNaviProbe::navi33StartP7TailFw(Navi33StartCtx &s) {
+    [this, &s]() __attribute__((noinline)) {
+        const bool nativeInitRequested = s.nativeInitRequested;
+        const uint32_t nativeSmuArg = s.nativeSmuArg;
+        const uint32_t p7StepArg = s.p7StepArg;
+        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
+        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
+        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
+        const bool p73StagePrepared = s.p73StagePrepared;
+        const bool p73StageMapped = s.p73StageMapped;
+        const bool p73StagePteVerified = s.p73StagePteVerified;
+        const bool p713StageOptIn = s.p713StageOptIn;
+        const auto &p713StagePlan = s.p713StagePlan;
+        const bool p74Accepted = s.p74Accepted;
+        const bool p77Accepted = s.step[7].accepted;
+        const bool p78Accepted = s.step[8].accepted;
+        const bool p79Accepted = s.step[9].accepted;
+        const bool p710Accepted = s.step[10].accepted;
+        const bool p711Accepted = s.step[11].accepted;
+        const bool p712Accepted = s.step[12].accepted;
+        const bool p713Accepted = s.step[13].accepted;
+        const auto &p717Input = s.p717Input;
+        const bool p717Accepted = s.step[17].accepted;
+        const bool p717FenceOk = s.step[17].fenceOk;
+        const bool p717ResponseValid = s.step[17].responseValid;
+        const uint32_t p717TransportError = s.step[17].transportError;
+        const bool p717Quarantined = s.step[17].quarantined;
+        const uint32_t p717FenceExpected = s.step[17].fenceExpected;
+        const uint32_t p717FenceObserved = s.step[17].fenceObserved;
                 uint32_t p718OptInRaw = 0u;
                 const bool p718OptIn =
                     (nativeInitRequested && nativeSmuArg >= 3u) ||
@@ -21126,7 +21919,7 @@ bool RedNaviProbe::start(IOService *provider) {
                         "rednavi_navi33_p718_rlc_g",
                         &p718OptInRaw, sizeof(p718OptInRaw)) &&
                     p718OptInRaw == 1u);
-                rn_navi33::p718_rlc_g::Input p718Input{};
+                auto &p718Input = s.p718Input; p718Input = {};
                 p718Input.requested = p7StepArg >= 20u;
                 p718Input.explicitOptIn = p718OptIn;
                 p718Input.identityVerified = p717Input.identityVerified;
@@ -21251,7 +22044,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 }
 #endif
 
-                const char *const p718Names[] = {
+                static const char *const p718Names[] = {
                     "step", "gate_error", "requested", "explicit_opt_in",
                     "may_load", "firmware_present", "metadata_verified",
                     "source_verified", "observed_gc_revision",
@@ -21322,8 +22115,37 @@ bool RedNaviProbe::start(IOService *provider) {
                 rnPublish(this, "navi33-p7-gc-rlc-g-runtime",
                           p718Names, p718Values,
                           sizeof(p718Values) / sizeof(p718Values[0]));
-                // P7.19: IMU_I PSP LOAD_IP_FW type 68
-                // after RLC_G fence 17. No IMU execution.
+        s.step[18] = {p718FenceOk, p718ResponseValid, p718Accepted, p718TransportError, p718Quarantined, p718WptrAfter, p718RptrFinal, p718FenceExpected, p718FenceObserved, p718FwVersion};
+    }();
+
+    [this, &s]() __attribute__((noinline)) {
+        const bool nativeInitRequested = s.nativeInitRequested;
+        const uint32_t nativeSmuArg = s.nativeSmuArg;
+        const uint32_t p7StepArg = s.p7StepArg;
+        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
+        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
+        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
+        const bool p73StagePrepared = s.p73StagePrepared;
+        const bool p73StageMapped = s.p73StageMapped;
+        const bool p73StagePteVerified = s.p73StagePteVerified;
+        const bool p713StageOptIn = s.p713StageOptIn;
+        const auto &p713StagePlan = s.p713StagePlan;
+        const bool p74Accepted = s.p74Accepted;
+        const bool p77Accepted = s.step[7].accepted;
+        const bool p78Accepted = s.step[8].accepted;
+        const bool p79Accepted = s.step[9].accepted;
+        const bool p710Accepted = s.step[10].accepted;
+        const bool p711Accepted = s.step[11].accepted;
+        const bool p712Accepted = s.step[12].accepted;
+        const bool p713Accepted = s.step[13].accepted;
+        const auto &p718Input = s.p718Input;
+        const bool p718Accepted = s.step[18].accepted;
+        const bool p718FenceOk = s.step[18].fenceOk;
+        const bool p718ResponseValid = s.step[18].responseValid;
+        const uint32_t p718TransportError = s.step[18].transportError;
+        const bool p718Quarantined = s.step[18].quarantined;
+        const uint32_t p718FenceExpected = s.step[18].fenceExpected;
+        const uint32_t p718FenceObserved = s.step[18].fenceObserved;
                 uint32_t p719OptInRaw = 0u;
                 const bool p719OptIn =
                     (nativeInitRequested && nativeSmuArg >= 3u) ||
@@ -21331,7 +22153,7 @@ bool RedNaviProbe::start(IOService *provider) {
                         "rednavi_navi33_p719_imu_i",
                         &p719OptInRaw, sizeof(p719OptInRaw)) &&
                     p719OptInRaw == 1u);
-                rn_navi33::p719_imu_i::Input p719Input{};
+                auto &p719Input = s.p719Input; p719Input = {};
                 p719Input.requested = p7StepArg >= 21u;
                 p719Input.explicitOptIn = p719OptIn;
                 p719Input.identityVerified = p718Input.identityVerified;
@@ -21457,7 +22279,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 }
 #endif
 
-                const char *const p719Names[] = {
+                static const char *const p719Names[] = {
                     "step", "gate_error", "requested", "explicit_opt_in",
                     "may_load", "firmware_present", "metadata_verified",
                     "source_verified", "observed_gc_revision",
@@ -21528,8 +22350,37 @@ bool RedNaviProbe::start(IOService *provider) {
                 rnPublish(this, "navi33-p7-gc-imu-i-runtime",
                           p719Names, p719Values,
                           sizeof(p719Values) / sizeof(p719Values[0]));
-                // P7.20: IMU_D PSP LOAD_IP_FW type 69
-                // after IMU_I fence 18. No IMU execution.
+        s.step[19] = {p719FenceOk, p719ResponseValid, p719Accepted, p719TransportError, p719Quarantined, p719WptrAfter, p719RptrFinal, p719FenceExpected, p719FenceObserved, p719FwVersion};
+    }();
+
+    [this, &s]() __attribute__((noinline)) {
+        const bool nativeInitRequested = s.nativeInitRequested;
+        const uint32_t nativeSmuArg = s.nativeSmuArg;
+        const uint32_t p7StepArg = s.p7StepArg;
+        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
+        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
+        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
+        const bool p73StagePrepared = s.p73StagePrepared;
+        const bool p73StageMapped = s.p73StageMapped;
+        const bool p73StagePteVerified = s.p73StagePteVerified;
+        const bool p713StageOptIn = s.p713StageOptIn;
+        const auto &p713StagePlan = s.p713StagePlan;
+        const bool p74Accepted = s.p74Accepted;
+        const bool p77Accepted = s.step[7].accepted;
+        const bool p78Accepted = s.step[8].accepted;
+        const bool p79Accepted = s.step[9].accepted;
+        const bool p710Accepted = s.step[10].accepted;
+        const bool p711Accepted = s.step[11].accepted;
+        const bool p712Accepted = s.step[12].accepted;
+        const bool p713Accepted = s.step[13].accepted;
+        const auto &p719Input = s.p719Input;
+        const bool p719Accepted = s.step[19].accepted;
+        const bool p719FenceOk = s.step[19].fenceOk;
+        const bool p719ResponseValid = s.step[19].responseValid;
+        const uint32_t p719TransportError = s.step[19].transportError;
+        const bool p719Quarantined = s.step[19].quarantined;
+        const uint32_t p719FenceExpected = s.step[19].fenceExpected;
+        const uint32_t p719FenceObserved = s.step[19].fenceObserved;
                 uint32_t p720OptInRaw = 0u;
                 const bool p720OptIn =
                     (nativeInitRequested && nativeSmuArg >= 3u) ||
@@ -21537,7 +22388,7 @@ bool RedNaviProbe::start(IOService *provider) {
                         "rednavi_navi33_p720_imu_d",
                         &p720OptInRaw, sizeof(p720OptInRaw)) &&
                     p720OptInRaw == 1u);
-                rn_navi33::p720_imu_d::Input p720Input{};
+                auto &p720Input = s.p720Input; p720Input = {};
                 p720Input.requested = p7StepArg >= 22u;
                 p720Input.explicitOptIn = p720OptIn;
                 p720Input.identityVerified = p719Input.identityVerified;
@@ -21663,7 +22514,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 }
 #endif
 
-                const char *const p720Names[] = {
+                static const char *const p720Names[] = {
                     "step", "gate_error", "requested", "explicit_opt_in",
                     "may_load", "firmware_present", "metadata_verified",
                     "source_verified", "observed_gc_revision",
@@ -21734,8 +22585,37 @@ bool RedNaviProbe::start(IOService *provider) {
                 rnPublish(this, "navi33-p7-gc-imu-d-runtime",
                           p720Names, p720Values,
                           sizeof(p720Values) / sizeof(p720Values[0]));
-                // P7.21: Linux GC11 MES mes_sched_code PSP type 33.
-                // Stages MES firmware only; does not start GC or queues.
+        s.step[20] = {p720FenceOk, p720ResponseValid, p720Accepted, p720TransportError, p720Quarantined, p720WptrAfter, p720RptrFinal, p720FenceExpected, p720FenceObserved, p720FwVersion};
+    }();
+
+    [this, &s]() __attribute__((noinline)) {
+        const bool nativeInitRequested = s.nativeInitRequested;
+        const uint32_t nativeSmuArg = s.nativeSmuArg;
+        const uint32_t p7StepArg = s.p7StepArg;
+        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
+        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
+        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
+        const bool p73StagePrepared = s.p73StagePrepared;
+        const bool p73StageMapped = s.p73StageMapped;
+        const bool p73StagePteVerified = s.p73StagePteVerified;
+        const bool p713StageOptIn = s.p713StageOptIn;
+        const auto &p713StagePlan = s.p713StagePlan;
+        const bool p74Accepted = s.p74Accepted;
+        const bool p77Accepted = s.step[7].accepted;
+        const bool p78Accepted = s.step[8].accepted;
+        const bool p79Accepted = s.step[9].accepted;
+        const bool p710Accepted = s.step[10].accepted;
+        const bool p711Accepted = s.step[11].accepted;
+        const bool p712Accepted = s.step[12].accepted;
+        const bool p713Accepted = s.step[13].accepted;
+        const auto &p720Input = s.p720Input;
+        const bool p720Accepted = s.step[20].accepted;
+        const bool p720FenceOk = s.step[20].fenceOk;
+        const bool p720ResponseValid = s.step[20].responseValid;
+        const uint32_t p720TransportError = s.step[20].transportError;
+        const bool p720Quarantined = s.step[20].quarantined;
+        const uint32_t p720FenceExpected = s.step[20].fenceExpected;
+        const uint32_t p720FenceObserved = s.step[20].fenceObserved;
                 uint32_t p721OptInRaw = 0u;
                 const bool p721OptIn =
                     (nativeInitRequested && nativeSmuArg >= 3u) ||
@@ -21743,7 +22623,7 @@ bool RedNaviProbe::start(IOService *provider) {
                         "rednavi_navi33_p721_mes_sched_code",
                         &p721OptInRaw, sizeof(p721OptInRaw)) &&
                     p721OptInRaw == 1u);
-                rn_navi33::p721_mes_sched_code::Input p721Input{};
+                auto &p721Input = s.p721Input; p721Input = {};
                 p721Input.requested = p7StepArg >= 23u;
                 p721Input.explicitOptIn = p721OptIn;
                 p721Input.identityVerified = p720Input.identityVerified;
@@ -21870,7 +22750,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 }
 #endif
 
-                const char *const p721Names[] = {
+                static const char *const p721Names[] = {
                     "step", "gate_error", "requested", "explicit_opt_in",
                     "may_load", "firmware_present", "metadata_verified",
                     "source_verified", "observed_gc_revision",
@@ -21942,8 +22822,37 @@ bool RedNaviProbe::start(IOService *provider) {
                           p721Names, p721Values,
                           sizeof(p721Values) / sizeof(p721Values[0]));
 
-                // P7.22: Linux GC11 MES mes_sched_data PSP type 34.
-                // Stages MES firmware only; does not start GC or queues.
+        s.step[21] = {p721FenceOk, p721ResponseValid, p721Accepted, p721TransportError, p721Quarantined, p721WptrAfter, p721RptrFinal, p721FenceExpected, p721FenceObserved, p721FwVersion};
+    }();
+
+    [this, &s]() __attribute__((noinline)) {
+        const bool nativeInitRequested = s.nativeInitRequested;
+        const uint32_t nativeSmuArg = s.nativeSmuArg;
+        const uint32_t p7StepArg = s.p7StepArg;
+        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
+        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
+        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
+        const bool p73StagePrepared = s.p73StagePrepared;
+        const bool p73StageMapped = s.p73StageMapped;
+        const bool p73StagePteVerified = s.p73StagePteVerified;
+        const bool p713StageOptIn = s.p713StageOptIn;
+        const auto &p713StagePlan = s.p713StagePlan;
+        const bool p74Accepted = s.p74Accepted;
+        const bool p77Accepted = s.step[7].accepted;
+        const bool p78Accepted = s.step[8].accepted;
+        const bool p79Accepted = s.step[9].accepted;
+        const bool p710Accepted = s.step[10].accepted;
+        const bool p711Accepted = s.step[11].accepted;
+        const bool p712Accepted = s.step[12].accepted;
+        const bool p713Accepted = s.step[13].accepted;
+        const auto &p721Input = s.p721Input;
+        const bool p721Accepted = s.step[21].accepted;
+        const bool p721FenceOk = s.step[21].fenceOk;
+        const bool p721ResponseValid = s.step[21].responseValid;
+        const uint32_t p721TransportError = s.step[21].transportError;
+        const bool p721Quarantined = s.step[21].quarantined;
+        const uint32_t p721FenceExpected = s.step[21].fenceExpected;
+        const uint32_t p721FenceObserved = s.step[21].fenceObserved;
                 uint32_t p722OptInRaw = 0u;
                 const bool p722OptIn =
                     (nativeInitRequested && nativeSmuArg >= 3u) ||
@@ -21951,7 +22860,7 @@ bool RedNaviProbe::start(IOService *provider) {
                         "rednavi_navi33_p722_mes_sched_data",
                         &p722OptInRaw, sizeof(p722OptInRaw)) &&
                     p722OptInRaw == 1u);
-                rn_navi33::p722_mes_sched_data::Input p722Input{};
+                auto &p722Input = s.p722Input; p722Input = {};
                 p722Input.requested = p7StepArg >= 24u;
                 p722Input.explicitOptIn = p722OptIn;
                 p722Input.identityVerified = p721Input.identityVerified;
@@ -22078,7 +22987,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 }
 #endif
 
-                const char *const p722Names[] = {
+                static const char *const p722Names[] = {
                     "step", "gate_error", "requested", "explicit_opt_in",
                     "may_load", "firmware_present", "metadata_verified",
                     "source_verified", "observed_gc_revision",
@@ -22150,8 +23059,37 @@ bool RedNaviProbe::start(IOService *provider) {
                           p722Names, p722Values,
                           sizeof(p722Values) / sizeof(p722Values[0]));
 
-                // P7.23: Linux GC11 MES mes_kiq_code PSP type 81.
-                // Stages MES firmware only; does not start GC or queues.
+        s.step[22] = {p722FenceOk, p722ResponseValid, p722Accepted, p722TransportError, p722Quarantined, p722WptrAfter, p722RptrFinal, p722FenceExpected, p722FenceObserved, p722FwVersion};
+    }();
+
+    [this, &s]() __attribute__((noinline)) {
+        const bool nativeInitRequested = s.nativeInitRequested;
+        const uint32_t nativeSmuArg = s.nativeSmuArg;
+        const uint32_t p7StepArg = s.p7StepArg;
+        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
+        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
+        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
+        const bool p73StagePrepared = s.p73StagePrepared;
+        const bool p73StageMapped = s.p73StageMapped;
+        const bool p73StagePteVerified = s.p73StagePteVerified;
+        const bool p713StageOptIn = s.p713StageOptIn;
+        const auto &p713StagePlan = s.p713StagePlan;
+        const bool p74Accepted = s.p74Accepted;
+        const bool p77Accepted = s.step[7].accepted;
+        const bool p78Accepted = s.step[8].accepted;
+        const bool p79Accepted = s.step[9].accepted;
+        const bool p710Accepted = s.step[10].accepted;
+        const bool p711Accepted = s.step[11].accepted;
+        const bool p712Accepted = s.step[12].accepted;
+        const bool p713Accepted = s.step[13].accepted;
+        const auto &p722Input = s.p722Input;
+        const bool p722Accepted = s.step[22].accepted;
+        const bool p722FenceOk = s.step[22].fenceOk;
+        const bool p722ResponseValid = s.step[22].responseValid;
+        const uint32_t p722TransportError = s.step[22].transportError;
+        const bool p722Quarantined = s.step[22].quarantined;
+        const uint32_t p722FenceExpected = s.step[22].fenceExpected;
+        const uint32_t p722FenceObserved = s.step[22].fenceObserved;
                 uint32_t p723OptInRaw = 0u;
                 const bool p723OptIn =
                     (nativeInitRequested && nativeSmuArg >= 3u) ||
@@ -22159,7 +23097,7 @@ bool RedNaviProbe::start(IOService *provider) {
                         "rednavi_navi33_p723_mes_kiq_code",
                         &p723OptInRaw, sizeof(p723OptInRaw)) &&
                     p723OptInRaw == 1u);
-                rn_navi33::p723_mes_kiq_code::Input p723Input{};
+                auto &p723Input = s.p723Input; p723Input = {};
                 p723Input.requested = p7StepArg >= 25u;
                 p723Input.explicitOptIn = p723OptIn;
                 p723Input.identityVerified = p722Input.identityVerified;
@@ -22286,7 +23224,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 }
 #endif
 
-                const char *const p723Names[] = {
+                static const char *const p723Names[] = {
                     "step", "gate_error", "requested", "explicit_opt_in",
                     "may_load", "firmware_present", "metadata_verified",
                     "source_verified", "observed_gc_revision",
@@ -22358,8 +23296,37 @@ bool RedNaviProbe::start(IOService *provider) {
                           p723Names, p723Values,
                           sizeof(p723Values) / sizeof(p723Values[0]));
 
-                // P7.24: Linux GC11 MES mes_kiq_data PSP type 82.
-                // Stages MES firmware only; does not start GC or queues.
+        s.step[23] = {p723FenceOk, p723ResponseValid, p723Accepted, p723TransportError, p723Quarantined, p723WptrAfter, p723RptrFinal, p723FenceExpected, p723FenceObserved, p723FwVersion};
+    }();
+
+    [this, &s]() __attribute__((noinline)) {
+        const bool nativeInitRequested = s.nativeInitRequested;
+        const uint32_t nativeSmuArg = s.nativeSmuArg;
+        const uint32_t p7StepArg = s.p7StepArg;
+        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
+        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
+        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
+        const bool p73StagePrepared = s.p73StagePrepared;
+        const bool p73StageMapped = s.p73StageMapped;
+        const bool p73StagePteVerified = s.p73StagePteVerified;
+        const bool p713StageOptIn = s.p713StageOptIn;
+        const auto &p713StagePlan = s.p713StagePlan;
+        const bool p74Accepted = s.p74Accepted;
+        const bool p77Accepted = s.step[7].accepted;
+        const bool p78Accepted = s.step[8].accepted;
+        const bool p79Accepted = s.step[9].accepted;
+        const bool p710Accepted = s.step[10].accepted;
+        const bool p711Accepted = s.step[11].accepted;
+        const bool p712Accepted = s.step[12].accepted;
+        const bool p713Accepted = s.step[13].accepted;
+        const auto &p723Input = s.p723Input;
+        const bool p723Accepted = s.step[23].accepted;
+        const bool p723FenceOk = s.step[23].fenceOk;
+        const bool p723ResponseValid = s.step[23].responseValid;
+        const uint32_t p723TransportError = s.step[23].transportError;
+        const bool p723Quarantined = s.step[23].quarantined;
+        const uint32_t p723FenceExpected = s.step[23].fenceExpected;
+        const uint32_t p723FenceObserved = s.step[23].fenceObserved;
                 uint32_t p724OptInRaw = 0u;
                 const bool p724OptIn =
                     (nativeInitRequested && nativeSmuArg >= 3u) ||
@@ -22367,7 +23334,7 @@ bool RedNaviProbe::start(IOService *provider) {
                         "rednavi_navi33_p724_mes_kiq_data",
                         &p724OptInRaw, sizeof(p724OptInRaw)) &&
                     p724OptInRaw == 1u);
-                rn_navi33::p724_mes_kiq_data::Input p724Input{};
+                auto &p724Input = s.p724Input; p724Input = {};
                 p724Input.requested = p7StepArg >= 26u;
                 p724Input.explicitOptIn = p724OptIn;
                 p724Input.identityVerified = p723Input.identityVerified;
@@ -22494,7 +23461,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 }
 #endif
 
-                const char *const p724Names[] = {
+                static const char *const p724Names[] = {
                     "step", "gate_error", "requested", "explicit_opt_in",
                     "may_load", "firmware_present", "metadata_verified",
                     "source_verified", "observed_gc_revision",
@@ -22565,18 +23532,57 @@ bool RedNaviProbe::start(IOService *provider) {
                 rnPublish(this, "navi33-p7-mes-kiq-data-runtime",
                           p724Names, p724Values,
                           sizeof(p724Values) / sizeof(p724Values[0]));
-                // P7.25: the first command capable of starting the
-                // RLC/IMU engines, NOT a firmware-fence-only checkpoint.
-                // Explicit firmware and ring prerequisites; actual PSP
-                // hardware command additionally requires a compile-time
-                // unsafe gate and a separately consented boot argument.
+        s.step[24] = {p724FenceOk, p724ResponseValid, p724Accepted, p724TransportError, p724Quarantined, p724WptrAfter, p724RptrFinal, p724FenceExpected, p724FenceObserved, p724FwVersion};
+    }();
+}
+
+void RedNaviProbe::navi33StartP7DiagTail(Navi33StartCtx &s) {
+    [this, &s]() __attribute__((noinline)) {
+        const uint32_t p7StepArg = s.p7StepArg;
+        const auto &p724Input = s.p724Input;
+        const bool p73PmfwAccepted = s.p73PmfwAccepted;
+        const bool p74Accepted = s.p74Accepted;
+        const bool p75Accepted = s.step[5].accepted;
+        const bool p76Accepted = s.step[6].accepted;
+        const bool p77Accepted = s.step[7].accepted;
+        const bool p78Accepted = s.step[8].accepted;
+        const bool p79Accepted = s.step[9].accepted;
+        const bool p710Accepted = s.step[10].accepted;
+        const bool p711Accepted = s.step[11].accepted;
+        const bool p712Accepted = s.step[12].accepted;
+        const bool p713Accepted = s.step[13].accepted;
+        const bool p714Accepted = s.step[14].accepted;
+        const bool p715Accepted = s.step[15].accepted;
+        const bool p716Accepted = s.step[16].accepted;
+        const bool p717Accepted = s.step[17].accepted;
+        const bool p718Accepted = s.step[18].accepted;
+        const bool p719Accepted = s.step[19].accepted;
+        const bool p720Accepted = s.step[20].accepted;
+        const bool p721Accepted = s.step[21].accepted;
+        const bool p722Accepted = s.step[22].accepted;
+        const bool p723Accepted = s.step[23].accepted;
+        const bool p724Accepted = s.step[24].accepted;
+        const uint32_t p718FenceExpected = s.step[18].fenceExpected;
+        const uint32_t p719FenceExpected = s.step[19].fenceExpected;
+        const uint32_t p720FenceExpected = s.step[20].fenceExpected;
+        const uint32_t p721FenceExpected = s.step[21].fenceExpected;
+        const uint32_t p722FenceExpected = s.step[22].fenceExpected;
+        const uint32_t p723FenceExpected = s.step[23].fenceExpected;
+        const uint32_t p724FenceExpected = s.step[24].fenceExpected;
+        const uint32_t p724FenceObserved = s.step[24].fenceObserved;
+        const bool p724FenceOk = s.step[24].fenceOk;
+        const bool p724ResponseValid = s.step[24].responseValid;
+        const uint32_t p724TransportError = s.step[24].transportError;
+        const bool p724Quarantined = s.step[24].quarantined;
+        const uint32_t p724WptrAfter = s.step[24].wptrAfter;
+        const uint32_t p724RptrFinal = s.step[24].rptrFinal;
                 uint32_t p725OptInRaw = 0u;
                 const bool p725OptIn =
                     PE_parse_boot_argn(
                         "rednavi_navi33_p725_rlc_autoload",
                         &p725OptInRaw, sizeof(p725OptInRaw)) &&
                     p725OptInRaw == 1u;
-                rn_navi33::p725_rlc_autoload::Input p725Input{};
+                auto &p725Input = s.p725Input; p725Input = {};
                 p725Input.requested = p7StepArg >= 27u;
                 p725Input.explicitOptIn = p725OptIn;
                 p725Input.asicVerified = p724Input.identityVerified;
@@ -22618,17 +23624,17 @@ bool RedNaviProbe::start(IOService *provider) {
                 // Neither a stale SMU response=1 nor PSP firmware acceptance
                 // can authorize the first engine-starting PSP command.
                 uint32_t p725Gc0Base = 0u, p725Gc1Base = 0u;
-                uint32_t p725Mp1Base = 0u;
+                uint32_t &p725Mp1Base = s.p725Mp1Base;
                 const bool p725Gc0Found =
                     ipBase(kRNHwIdGc, &p725Gc0Base, 0);
                 const bool p725Gc1Found =
                     ipBase(kRNHwIdGc, &p725Gc1Base, 1);
-                const bool p725Mp1Found =
+                s.p725Mp1Found =
                     ipBase(kRNHwIdMp1, &p725Mp1Base, 0);
-                rn_navi33::rlc_readonly_preflight::Input p725PreInput{};
+                auto &p725PreInput = s.p725PreInput; p725PreInput = {};
                 p725PreInput.requested = p7StepArg >= 27u;
                 p725PreInput.basesDiscovered =
-                    p725Gc0Found && p725Gc1Found && p725Mp1Found;
+                    p725Gc0Found && p725Gc1Found && s.p725Mp1Found;
                 p725PreInput.gc0Base = p725Gc0Base;
                 p725PreInput.gc1Base = p725Gc1Base;
                 p725PreInput.mp1Base = p725Mp1Base;
@@ -22651,23 +23657,23 @@ bool RedNaviProbe::start(IOService *provider) {
                 if (p725PreInput.requested &&
                     p725AddressPlan.gcAddressesValid && p724Accepted) {
                     p725PreInput.gcSamplesRead =
-                        readBar(p725Gc0Base,
+                        navi33ReadBar(p725Gc0Base,
                             rn_navi33::rlc_readonly_preflight::kCpStatDword,
                             &p725PreInput.cpStat) &&
-                        readBar(p725Gc1Base,
+                        navi33ReadBar(p725Gc1Base,
                             rn_navi33::rlc_readonly_preflight::kRlcBootloadDword,
                             &p725PreInput.rlcBootloadStatus) &&
-                        readBar(p725Gc1Base,
+                        navi33ReadBar(p725Gc1Base,
                             rn_navi33::rlc_readonly_preflight::kImuScratchDword,
                             &p725PreInput.imuScratch0);
-                    p725PreInput.smuMailboxRead = readBar(p725Mp1Base,
+                    p725PreInput.smuMailboxRead = navi33ReadBar(p725Mp1Base,
                         rn_navi33::rlc_readonly_preflight::kSmuResponseDword,
                         &p725PreInput.smuResponse);
                 }
-                const auto p725Preflight =
+                s.p725Preflight =
                     rn_navi33::rlc_readonly_preflight::inspect(p725PreInput);
-                p725Input.readOnlyPreflightPassed = p725Preflight.mayAutoload;
-                const char *const p725PreNames[] = {
+                p725Input.readOnlyPreflightPassed = s.p725Preflight.mayAutoload;
+                static const char *const p725PreNames[] = {
                     "step", "blocker", "requested",
                     "gc0_base_dword", "gc1_base_dword", "mp1_base_dword",
                     "bar5_bytes_lo", "bar5_bytes_hi",
@@ -22684,39 +23690,42 @@ bool RedNaviProbe::start(IOService *provider) {
                     "may_autoload"
                 };
                 const uint32_t p725PreValues[] = {
-                    p7StepArg, static_cast<uint32_t>(p725Preflight.error),
+                    p7StepArg, static_cast<uint32_t>(s.p725Preflight.error),
                     static_cast<uint32_t>(p725PreInput.requested),
                     p725Gc0Base, p725Gc1Base, p725Mp1Base,
                     static_cast<uint32_t>(p725PreInput.bar5Bytes),
                     static_cast<uint32_t>(p725PreInput.bar5Bytes >> 32),
-                    static_cast<uint32_t>(p725Preflight.gcAddressesValid),
-                    static_cast<uint32_t>(p725Preflight.gcSnapshotReadable),
-                    p725Preflight.cpStatByteOffset,
-                    p725Preflight.rlcBootloadByteOffset,
-                    p725Preflight.imuScratchByteOffset,
-                    p725Preflight.smuResponseByteOffset,
+                    static_cast<uint32_t>(s.p725Preflight.gcAddressesValid),
+                    static_cast<uint32_t>(s.p725Preflight.gcSnapshotReadable),
+                    s.p725Preflight.cpStatByteOffset,
+                    s.p725Preflight.rlcBootloadByteOffset,
+                    s.p725Preflight.imuScratchByteOffset,
+                    s.p725Preflight.smuResponseByteOffset,
                     p725PreInput.cpStat, p725PreInput.rlcBootloadStatus,
                     p725PreInput.imuScratch0, p725PreInput.smuResponse,
-                    static_cast<uint32_t>(p725Preflight.pmfwAccepted),
-                    static_cast<uint32_t>(p725Preflight.smuMailboxReadable),
-                    static_cast<uint32_t>(p725Preflight.smuHandshakeVerified),
-                    static_cast<uint32_t>(p725Preflight.linuxFirmwareOrder),
+                    static_cast<uint32_t>(s.p725Preflight.pmfwAccepted),
+                    static_cast<uint32_t>(s.p725Preflight.smuMailboxReadable),
+                    static_cast<uint32_t>(s.p725Preflight.smuHandshakeVerified),
+                    static_cast<uint32_t>(s.p725Preflight.linuxFirmwareOrder),
                     p718FenceExpected, p719FenceExpected, p720FenceExpected,
                     p721FenceExpected, p722FenceExpected,
                     p723FenceExpected, p724FenceExpected,
-                    static_cast<uint32_t>(p725Preflight.mayAutoload)
+                    static_cast<uint32_t>(s.p725Preflight.mayAutoload)
                 };
                 rnPublish(this, "navi33-p7-rlc-preflight",
                     p725PreNames, p725PreValues,
                     sizeof(p725PreValues) / sizeof(p725PreValues[0]));
 
-                // Opt-in MP1 firmware-flags SMN read. Unlike the
-                // BAR5 C2PMSG mailbox, this uses NBIF RSMU index/data.
-                // Index selection is an MMIO WRITE, so it is OFF by
-                // default, even though the target firmware flag is
-                // read-only. This is NOT an SMU GetSmuVersion message,
-                // does not enable autoload, and does not claim a live
-                // SMU command/response handshake.
+    }();
+    [this, &s]() __attribute__((noinline)) {
+        const uint32_t p7StepArg = s.p7StepArg;
+        const auto &check = s.check;
+        const auto &p724Input = s.p724Input;
+        const uint32_t p73HardwareMp1Revision = s.p73HardwareMp1Revision;
+        const bool p73PmfwAccepted = s.p73PmfwAccepted;
+        const bool p724Accepted = s.step[24].accepted;
+        const uint32_t p724FenceExpected = s.step[24].fenceExpected;
+        const uint32_t p724FenceObserved = s.step[24].fenceObserved;
                 uint32_t p726OptInArg = 0u;
                 const bool p726OptInLongPresent =
                     PE_parse_boot_argn(
@@ -22798,7 +23807,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 const bool p726ValueValid =
                     rn_navi33::mp1_fwflags_smn_probe::
                         validTranscript(p726Trace);
-                const char *const p726Names[] = {
+                static const char *const p726Names[] = {
                     "step", "requested", "explicit_opt_in",
                     "pf0_explicit_opt_in", "gate_error", "may_probe",
                     "nbif_found", "nbif_base_dword",
@@ -22865,13 +23874,19 @@ bool RedNaviProbe::start(IOService *provider) {
                     p726Names, p726Values,
                     sizeof(p726Values) / sizeof(p726Values[0]));
 
-                // P7.27: prepare a bounded one-shot SMU GetSmuVersion
-                // transcript. No hardware mailbox lease has yet been
-                // proven. Merely owning the IOPCIDevice, mapping BAR5,
-                // or reading response=1 is NOT such a lease. Fail
-                // closed on real hardware even if unsafe build and
-                // explicit opt-in are enabled. P7.25 RLC gates remain
-                // independent and must not consume this synthetic plan.
+        s.p726ExactNavi33 = p726Input.exactNavi33;
+    }();
+    [this, &s]() __attribute__((noinline)) {
+        const uint32_t p7StepArg = s.p7StepArg;
+        const auto &check = s.check;
+        const uint32_t p725Mp1Base = s.p725Mp1Base;
+        const bool p725Mp1Found = s.p725Mp1Found;
+        const auto &p724Input = s.p724Input;
+        const bool p73PmfwAccepted = s.p73PmfwAccepted;
+        const uint32_t p724FenceExpected = s.step[24].fenceExpected;
+        const uint32_t p724FenceObserved = s.step[24].fenceObserved;
+        const auto &p725Input = s.p725Input;
+        const auto &p725PreInput = s.p725PreInput;
                 namespace p727a = rn_navi33::smu_mailbox_admission;
                 namespace p727r = rn_navi33::smu_mailbox_roundtrip;
                 uint32_t p727OptInRaw = 0u;
@@ -22895,7 +23910,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 p727Input.requested = p7StepArg >= 27u;
                 p727Input.explicitOptIn = p727OptIn;
                 p727Input.unsafeBuildEnabled = p727UnsafeBuild;
-                p727Input.exactNavi33 = p726Input.exactNavi33;
+                p727Input.exactNavi33 = s.p726ExactNavi33;
                 p727Input.mp1Major = check.observed.smu.major;
                 p727Input.mp1Minor = check.observed.smu.minor;
                 p727Input.mp1Revision = check.observed.smu.revision;
@@ -22931,7 +23946,7 @@ bool RedNaviProbe::start(IOService *provider) {
                     []() { return rn_now_ns(); });
                 mutex_unlock(&gpu.smu_msg_lock);
                 mutex_unlock(rn_smu_host_coordinator());
-                const char *const p727Names[] = {
+                static const char *const p727Names[] = {
                     "step", "requested", "explicit_opt_in",
                     "unsafe_build_enabled", "mailbox_lease_held",
                     "admission_error", "may_submit",
@@ -22983,13 +23998,14 @@ bool RedNaviProbe::start(IOService *provider) {
                     p727Names, p727Values,
                     sizeof(p727Values) / sizeof(p727Values[0]));
 
-                // P7.28: read-only PCI provider ownership snapshot. A
-                // matching sibling (e.g. AMDSupport or Display_boot)
-                // is NOT proof that it has IOPCIDevice::open() ownership.
-                // Conversely, no open owner observed at this instant is
-                // NOT proof of exclusive SMU mailbox access. This audit
-                // never calls pci->open/close, never alters the PCI
-                // command register, and cannot admit P7.27 writes.
+        s.p727ElapsedNs = p727Roundtrip.elapsedNanoseconds;
+        s.p727MonotonicChecks = p727Roundtrip.monotonicChecks;
+        s.p727DeadlineExpired = p727Roundtrip.deadlineExpired;
+        s.p727ClockRegressed = p727Roundtrip.clockRegressed;
+        s.p727GlobalAttemptClaimAcquired = p727Roundtrip.globalAttemptClaimAcquired;
+    }();
+    [this, &s]() __attribute__((noinline)) {
+        const uint32_t p7StepArg = s.p7StepArg;
                 namespace p728 = rn_navi33::smu_provider_owner_audit;
                 p728::Input p728Input{};
                 p728Input.requested = p7StepArg >= 27u;
@@ -23019,7 +24035,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 // No RedNavi-wide SMU transaction mutex or foreign
                 // writer exclusion is established by this audit.
                 const auto p728Owner = p728::inspect(p728Input);
-                const char *const p728Names[] = {
+                static const char *const p728Names[] = {
                     "step", "requested", "provider_open_by_any",
                     "provider_open_by_rednavi", "provider_state",
                     "other_open_owner_observed", "own_open_observed",
@@ -23056,9 +24072,11 @@ bool RedNaviProbe::start(IOService *provider) {
                     p728Names, p728Values,
                     sizeof(p728Values) / sizeof(p728Values[0]));
 
-                // P7.29: build-time sender coverage and runtime mutex
-                // snapshot only. This does NOT imply a hardware lease.
-                const char *const p729Names[] = {
+    }();
+    [this, &s]() __attribute__((noinline)) {
+        namespace p727r = rn_navi33::smu_mailbox_roundtrip;
+        const uint32_t p7StepArg = s.p7StepArg;
+                static const char *const p729Names[] = {
                     "step", "host_mutex_initialized",
                     "host_mutex_locked_at_snapshot",
                     "legacy_sender_mutex_guarded",
@@ -23078,8 +24096,8 @@ bool RedNaviProbe::start(IOService *provider) {
                 // P7.30 reports only software safeguards. This is not
                 // external GPU/firmware mailbox ownership evidence.
                 const uint64_t p730ElapsedNs =
-                    p727Roundtrip.elapsedNanoseconds;
-                const char *const p730Names[] = {
+                    s.p727ElapsedNs;
+                static const char *const p730Names[] = {
                     "step", "session_scope_service_instance",
                     "session_consumed", "session_quarantined",
                     "session_verified", "deadline_ns_lo", "deadline_ns_hi",
@@ -23100,9 +24118,9 @@ bool RedNaviProbe::start(IOService *provider) {
                         p727r::kDeadlineNanoseconds >> 32),
                     static_cast<uint32_t>(p730ElapsedNs & 0xffffffffull),
                     static_cast<uint32_t>(p730ElapsedNs >> 32),
-                    p727Roundtrip.monotonicChecks,
-                    static_cast<uint32_t>(p727Roundtrip.deadlineExpired),
-                    static_cast<uint32_t>(p727Roundtrip.clockRegressed),
+                    s.p727MonotonicChecks,
+                    static_cast<uint32_t>(s.p727DeadlineExpired),
+                    static_cast<uint32_t>(s.p727ClockRegressed),
                     1u, 1u, 0u
                 };
                 rnPublish(this, "navi33-p7-smu-transaction-guard",
@@ -23113,7 +24131,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 // No new hardware operations or mailbox admission.
                 // This never implies security against other Kexts,
                 // independent GPU functions, or PMFW/PSP actors.
-                const char *const p731Names[] = {
+                static const char *const p731Names[] = {
                     "step", "one_slot_all_navi33_in_kext",
                     "survives_service_reprobe", "survives_kext_reload",
                     "attempt_slot_claimed",
@@ -23129,7 +24147,7 @@ bool RedNaviProbe::start(IOService *provider) {
                         rn_navi33::smu_lifetime_latch::isClaimed(
                             gNavi33SmuKextImageAttemptClaim)),
                     static_cast<uint32_t>(
-                        p727Roundtrip.globalAttemptClaimAcquired),
+                        s.p727GlobalAttemptClaimAcquired),
                     static_cast<uint32_t>(p730SmuSession.consumed),
                     1u, 0u, 0u
                 };
@@ -23137,6 +24155,14 @@ bool RedNaviProbe::start(IOService *provider) {
                     p731Names, p731Values,
                     sizeof(p731Values) / sizeof(p731Values[0]));
 
+    }();
+    [this, &s]() __attribute__((noinline)) {
+        const uint32_t p7StepArg = s.p7StepArg;
+        const auto &p725Input = s.p725Input;
+        const auto &p725Preflight = s.p725Preflight;
+        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
+        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
+        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
                 const auto p725Gate =
                     rn_navi33::p725_rlc_autoload::inspect(p725Input);
 
@@ -23148,7 +24174,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 bool p725Submitted = false;
                 bool p725ResponseValid = false;
                 bool p725Accepted = false;
-                bool p725BootComplete = false;
+                bool &p725BootComplete = s.p725BootComplete;
                 uint32_t p725Status = 0xffffffffu;
                 uint32_t p725TransportError = 0u;
                 bool p725Quarantined = p7SubmitTransportQuarantined;
@@ -23227,7 +24253,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 }
 #endif
 
-                const char *const p725Names[] = {
+                static const char *const p725Names[] = {
                     "step", "gate_error", "requested", "explicit_opt_in",
                     "unsafe_build_enabled", "may_autoload",
                     "psp_ready", "tmr_accepted", "pmfw_accepted",
@@ -23293,8 +24319,44 @@ bool RedNaviProbe::start(IOService *provider) {
                           p725Names, p725Values,
                           sizeof(p725Values) / sizeof(p725Values[0]));
 
-                // Do not confuse PSP firmware acceptance with started GC
-                // and running MES. These facts ONLY affect diagnostics.
+    }();
+    [this, &s]() __attribute__((noinline)) {
+        const uint32_t p7StepArg = s.p7StepArg;
+        const auto &check = s.check;
+        const bool p6MemoryVerified = s.p6MemoryVerified;
+        const bool pspRead = s.pspRead;
+        const auto &gate = s.gate;
+        const uint32_t pspInit = s.pspInit;
+        const uint32_t pspSos = s.pspSos;
+        const uint32_t smuResp = s.smuResp;
+        auto &postInput = s.postInput;
+        const auto &p725Input = s.p725Input;
+        const auto &p725Preflight = s.p725Preflight;
+        const bool p725BootComplete = s.p725BootComplete;
+        const bool p73PmfwAccepted = s.p73PmfwAccepted;
+        const bool p718Accepted = s.step[18].accepted;
+        const bool p719Accepted = s.step[19].accepted;
+        const bool p720Accepted = s.step[20].accepted;
+        const bool p721Accepted = s.step[21].accepted;
+        const bool p722Accepted = s.step[22].accepted;
+        const bool p723Accepted = s.step[23].accepted;
+        const bool p724Accepted = s.step[24].accepted;
+        const auto &p713StageInput = s.p713StageInput;
+        const bool p713StageOptIn = s.p713StageOptIn;
+        const auto &p713StagePlan = s.p713StagePlan;
+        const bool p73StagePrepared = s.p73StagePrepared;
+        const bool p73StageMapped = s.p73StageMapped;
+        const bool p73StagePteVerified = s.p73StagePteVerified;
+        const uint32_t p71MappingError = s.p71MappingError;
+        const bool p71RuntimeMapped = s.p71RuntimeMapped;
+        const bool p71RingCreated = s.p71RingCreated;
+        const bool p71TocAccepted = s.p71TocAccepted;
+        const uint32_t p71TocStatus = s.p71TocStatus;
+        const uint32_t p71TmrBytes = s.p71TmrBytes;
+        const auto &p7AfterPsp = s.p7AfterPsp;
+        const bool p7GartReady = s.p7GartReady;
+        const bool p7PspOk = s.p7PspOk;
+        const uint32_t p7SosAfter = s.p7SosAfter;
                 postInput.gcFirmwareLoaded =
                     p725Input.pfpMeMecAccepted &&
                     p718Accepted && p719Accepted && p720Accepted &&
@@ -23319,7 +24381,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 // PSP accepted and RLC bootload bit became set.
                 const auto gcQueueGate =
                     rn_navi33::gc_queue_bringup::inspect(gcQueueInput);
-                const char *const gcQueueNames[] = {
+                static const char *const gcQueueNames[] = {
                     "step", "blocker", "rlc_bootload_complete",
                     "gfxhub_initialized", "rs64_configured",
                     "gc_registers_initialized",
@@ -23358,7 +24420,7 @@ bool RedNaviProbe::start(IOService *provider) {
 
                 // Dedicated preflight telemetry makes it possible to
                 // prove mapping expansion separately from PSP command.
-                const char *const p713StageNames[] = {
+                static const char *const p713StageNames[] = {
                     "step", "requested", "explicit_opt_in",
                     "plan_error", "may_expand", "default_bytes",
                     "target_bytes", "actual_bytes", "actual_pages",
@@ -23389,7 +24451,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 const auto postGate =
                     rn_navi33::p7_postpsp::inspect(postInput);
 
-                const char *const p71n[] = {
+                static const char *const p71n[] = {
                     "step", "mapping_error", "runtime_dma_prepared",
                     "runtime_mapped", "ring_created", "toc_accepted",
                     "toc_status", "tmr_bytes", "post_gate_error",
@@ -23413,7 +24475,7 @@ bool RedNaviProbe::start(IOService *provider) {
                 rnPublish(this, "navi33-p7-postpsp-runtime",
                           p71n, p71v, sizeof(p71v) / sizeof(p71v[0]));
 
-                const char *const p7rn[] = {
+                static const char *const p7rn[] = {
                     "step", "gate_error", "gart_ready", "psp_ready",
                     "sos_alive", "post_psp_error",
                     "may_start_queues", "mes_started",
@@ -23440,7 +24502,7 @@ bool RedNaviProbe::start(IOService *provider) {
                     pspRead, gate.ifwiReady, gate.secureOsAlive
                 };
                 const auto linuxPreflight = rn_navi33::linux_boot::inspect(linuxSnapshot);
-                const char *const linuxNames[] = {
+                static const char *const linuxNames[] = {
                     "blocker", "observation_mask", "hardware_init_allowed"
                 };
                 const uint32_t linuxValues[] = {
@@ -23457,97 +24519,78 @@ bool RedNaviProbe::start(IOService *provider) {
                       static_cast<unsigned>(gate.status));
                 IOLog("RedNavi: Navi33 initial PSP snapshot: IFWI=0x%08x sOS=0x%08x SMU=0x%08x\n",
                       pspInit, pspSos, smuResp);
-            } else {
-                IOLog("RedNavi: Navi33 discovery valid but required GC/MMHUB/NBIO/OSSSYS IP bases missing\n");
-                setProperty("navi33-ip-bases-ready", false);
-            }
-        } else {
-            IOLog("RedNavi: Navi33 IP Discovery not validated (error %u, %u blocks); blocking compute initialization\n",
-                  static_cast<unsigned>(check.error), static_cast<unsigned>(check.blocksFound));
-            setProperty("navi33-identity-verified", false);
-        }
-        // A failed identity can be inspected in IORegistry. No Navi32 PSP,
-        // GC, SDMA, DCN, framebuffer or Metal acceleration runs on Navi33.
-        // End the initialization window before publishing or scheduling
-        // work that could wait on another driver's attach/start.
-        publishCardIdentity();
-        nativeInit.release();
-        __atomic_store_n(&navi33StartComplete, true, __ATOMIC_RELEASE);
-        registerService();
-        // Capture real host-open state after matching has settled, not
-        // inside start() as P7.28 did. Does not grant any mailbox lease.
-        scheduleNavi33LateOwnerAudit();
-        if (navi33GovDeferred) {
-            navi33GovDeferred = false;
-            initNavi33SmuGovernor();
-        }
-        // The framebuffer of the card is published now that the probe is in the registry: the
-        // class that takes the slot of the card attaches at its own time, and the platform
-        // function that asks the probe to publish only reaches it once it is registered.
-        publishNavi33Framebuffer();
-        return true;
-    }
-    // Other non-Navi32 devices retain the legacy diagnostic behaviour.
-    // Navi33 has already taken its own validation path above.
-    if (deviceId != 0x747E) {
-        IOLog("RedNavi: device 0x%04x is not a Navi 32: discovery diagnostic only\n", deviceId);
-        registerService();
-        return true;
-    }
-    if (!asic) {
-        IOLog("RedNavi: device 0x%04x with %u MB of VRAM is not in the ASIC table, read-only: IP discovery and VBIOS only\n",
-              pci->configRead16(kIOPCIConfigDeviceID), vramMbytes);
-        dumpVbios();
-        registerService();
-        return true;
-    }
-    // System Information reads the GPU name and VRAM size from these properties of the PCI node. Published for every known board, before the read-only and
-    // RX 7600 ladder paths return: on the RX 7600 they were never set and System Information showed the 7 MB of the firmware framebuffer and no chipset.
-    {
-        uint32_t vramMb = board->vram_mb;
-        OSData *m = OSData::withBytes(board->model, static_cast<unsigned int>(strlen(board->model) + 1));
-        OSData *v = OSData::withBytes(&vramMb, sizeof(vramMb));
-        if (m) { pci->setProperty("model", m); m->release(); }
-        if (v) { pci->setProperty("VRAM,totalMB", v); v->release(); }
-    }
+    }();
+}
 
-    // IP bases cannot be resolved until the copied discovery table exists.
-    for (uint32_t i = 0; i < 4; i++)
-        ipBase(kRNHwIdGc, &gpu.reg_offset[RN_GC_HWIP][0][i], i);
-    ipBase(kRNHwIdMp1, &gpu.reg_offset[RN_MP1_HWIP][0][0]);
-    dumpVbios();
-    dumpRegs(kRNMailboxRegs, sizeof(kRNMailboxRegs) / sizeof(kRNMailboxRegs[0]), "mailbox-regs");
-    if (asic == &kRNAsicNavi33) dumpRegs(kRNMmhubRegs302, sizeof(kRNMmhubRegs302) / sizeof(kRNMmhubRegs302[0]), "mmhub-regs");
-    else dumpRegs(kRNMmhubRegs, sizeof(kRNMmhubRegs) / sizeof(kRNMmhubRegs[0]), "mmhub-regs");
-    dumpRegs(kRNDmcubRegs, sizeof(kRNDmcubRegs) / sizeof(kRNDmcubRegs[0]), "dmcub-regs");
-    dumpRegs(kRNHpdRegs, sizeof(kRNHpdRegs) / sizeof(kRNHpdRegs[0]), "hpd-regs");
-    smuProbe("smu-info-early", false);   // registers only, before any stage that writes to the card
-    dmcubSnapshot("dmcub-snap-boot");
-    loadPspChain();
-    if (createPspRing()) {
-        sendPspBootCfgGet();
-        sendPspLoadToc();
-        sendPspSetupTmr();
-        loadSmuFw();
-        loadGcFw();
+bool RedNaviProbe::startNavi33(RNNativeInitGuard &nativeInit, bool nativeInitRequested, uint32_t nativeSmuArg) {
+    auto *ctxPtr = new Navi33StartCtx();
+    if (!ctxPtr) {
+        IOLog("RedNavi: failed to allocate Navi33 bring-up context\n");
+        nativeInit.release();
+        registerService();
+        return false;
     }
-    loadDmcub();
-    dpInit();
-    probeAux();
-    selectMode();
-    dpTrain();
-    dcnReplay();
-    dcnDump();
-    smuProbe("smu-info", true);          // messages, once the PSP and the display are up
-    {
-        struct rn_device *adev = &gpu;
-        const char *hn[3] = {"c2pmsg_90", "sdma_version", "ms_uptime"};
-        uint32_t hv[3] = {RREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_90), rd(0x1295 * 4), 0};
-        rnPublish(this, "after-smu-probe", hn, hv, 3);
+    struct CtxGuard {
+        Navi33StartCtx *p;
+        ~CtxGuard() { delete p; }
+    } ctxGuard{ctxPtr};
+    Navi33StartCtx &s = *ctxPtr;
+    s.nativeInitRequested = nativeInitRequested;
+    s.nativeSmuArg = nativeSmuArg;
+
+    navi33StartDiscoveryAndP736(s);
+    if (s.check.eligibleForComputeBringup()) {
+        // Explicitly select the gfx1102 M4 flavor without using the
+        // Navi32 firmware, GART, MES or queue start path.
+        const auto m4Profile = rn_navi33::m4::forNavi33(s.check);
+        if (m4Profile.valid()) {
+            gpu.gfxhub_variant = RN_GFXHUB_NAVI33_V3_0;
+            setProperty("navi33-m4-selected-gfxhub", static_cast<uint64_t>(m4Profile.gfxhub), 32);
+            setProperty("navi33-m4-selected-mmhub", static_cast<uint64_t>(m4Profile.mmhub), 32);
+            setProperty("navi33-m4-gpu-writes-enabled", false);
+        }
+        IOLog("RedNavi: Navi33 GC11.0.2 / SDMA6.0.2 / PSP13.0.7 / SMU13.0.7 / DCN3.2.1 / MMHUB3.0.2 verified from device IP Discovery\n");
+        setProperty("navi33-identity-verified", true);
+        // Populate genuine gfx1102 segment bases before any future SOC15
+        // register writes. Every source is the validated device table.
+        if (rn_navi33::hasComputeRegisterBases(s.check)) {
+            navi33StartMemoryAndP6(s);
+            navi33StartP7GartAndPsp(s, nativeInit);
+            navi33StartP7PrefixFw(s);
+            if (s.nativeInitRequested && s.nativeSmuArg >= 4u)
+                navi33StartNativeRlc(s, nativeInit);
+            if (s.nativeInitRequested && s.nativeSmuArg >= 5u)
+                navi33StartNativeCompute(s, nativeInit);
+            navi33StartP7TailFw(s);
+            navi33StartP7DiagTail(s);
+        } else {
+            IOLog("RedNavi: Navi33 discovery valid but required GC/MMHUB/NBIO/OSSSYS IP bases missing\n");
+            setProperty("navi33-ip-bases-ready", false);
+        }
+    } else {
+        IOLog("RedNavi: Navi33 IP Discovery not validated (error %u, %u blocks); blocking compute initialization\n",
+              static_cast<unsigned>(s.check.error), static_cast<unsigned>(s.check.blocksFound));
+        setProperty("navi33-identity-verified", false);
     }
-    sdmaTest();
-    publishFramebuffer();
+    // A failed identity can be inspected in IORegistry. No Navi32 PSP,
+    // GC, SDMA, DCN, framebuffer or Metal acceleration runs on Navi33.
+    // End the initialization window before publishing or scheduling
+    // work that could wait on another driver's attach/start.
+    publishCardIdentity();
+    nativeInit.release();
+    __atomic_store_n(&navi33StartComplete, true, __ATOMIC_RELEASE);
     registerService();
+    // Capture real host-open state after matching has settled, not
+    // inside start() as P7.28 did. Does not grant any mailbox lease.
+    scheduleNavi33LateOwnerAudit();
+    if (navi33GovDeferred) {
+        navi33GovDeferred = false;
+        initNavi33SmuGovernor();
+    }
+    // The framebuffer of the card is published now that the probe is in the registry: the
+    // class that takes the slot of the card attaches at its own time, and the platform
+    // function that asks the probe to publish only reaches it once it is registered.
+    publishNavi33Framebuffer();
     return true;
 }
 

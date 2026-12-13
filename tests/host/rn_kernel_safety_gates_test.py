@@ -59,7 +59,12 @@ class KernelSafetyGatesTest(unittest.TestCase):
 
     def test_makefile_enforces_kernel_stack_and_unresolved_symbols(self):
         mk = read("Makefile")
-        self.assertIn("-Wframe-larger-than=12288 -Werror=frame-larger-than", mk)
+        # XNU x86_64 kernel stacks are 16 KiB; keep single-frame cap <= 2048 B so deep
+        # IOLog/os_log/kqueue wakeup paths cannot double-fault into the guard page.
+        self.assertIn("-Wframe-larger-than=2048 -Werror=frame-larger-than", mk)
+        limits = [int(v) for v in re.findall(r"-Wframe-larger-than=(\d+)", mk)]
+        self.assertTrue(limits and all(v <= 2048 for v in limits),
+                        "kernel stack frame cap must stay <= 2048 B: %r" % (limits,))
         for binary in (
             "$(KEXT)/Contents/MacOS/RedNavi",
             "$(FBKEXT)/Contents/MacOS/RedNaviFB",

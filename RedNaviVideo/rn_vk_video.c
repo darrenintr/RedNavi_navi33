@@ -383,6 +383,8 @@ struct rn_vk_video_session {
     uint64_t              host_cache_misses;
     rn_video_shared_vram_entry_t shared_vram_cache[RN_VIDEO_SHARED_VRAM_CACHE_MAX];
     uint64_t              shared_vram_tick;
+    uint32_t              shared_surf_ids[256];
+    uint32_t              shared_surf_id_count;
 };
 
 typedef struct {
@@ -1291,10 +1293,41 @@ static void rn_video_shared_vram_cache_clear_locked(rn_vk_video_session_t *s) {
     }
 }
 
+static void rn_video_shared_surfaces_release_locked(rn_vk_video_session_t *s) {
+    rn_vk_video_ctx_t *ctx = s->ctx;
+    if (!ctx || !ctx->shared_surface_ready || !ctx->bridge_shared_surface_v2) {
+        s->shared_surf_id_count = 0;
+        return;
+    }
+    for (uint32_t i = 0; i < s->shared_surf_id_count; i++) {
+        const uint32_t sid = s->shared_surf_ids[i];
+        if (!sid) continue;
+        struct rn_uc_shared_surface_req_v2 req = {
+            .op = RN_SHARED_SURF_RELEASE,
+            .iosurface_id = sid,
+        };
+        struct rn_uc_shared_surface_resp_v2 resp;
+        memset(&resp, 0, sizeof(resp));
+        (void)ctx->bridge_shared_surface_v2(&req, &resp);
+    }
+    s->shared_surf_id_count = 0;
+}
+
+static void rn_video_track_shared_surface_locked(rn_vk_video_session_t *s, uint32_t iosurface_id) {
+    if (!s || !iosurface_id) return;
+    for (uint32_t i = 0; i < s->shared_surf_id_count; i++) {
+        if (s->shared_surf_ids[i] == iosurface_id) return;
+    }
+    if (s->shared_surf_id_count < (uint32_t)(sizeof(s->shared_surf_ids) / sizeof(s->shared_surf_ids[0]))) {
+        s->shared_surf_ids[s->shared_surf_id_count++] = iosurface_id;
+    }
+}
+
 static void rn_video_xfer_cleanup_locked(rn_vk_video_session_t *s) {
     rn_vk_video_ctx_t *ctx = s->ctx;
     rn_video_host_cache_clear_locked(s);
     rn_video_shared_vram_cache_clear_locked(s);
+    rn_video_shared_surfaces_release_locked(s);
     rn_video_bounce_free_locked(s);
     if (ctx && ctx->vk_dev != VK_NULL_HANDLE) {
         if (s->xfer_fence != VK_NULL_HANDLE && ctx->vkDestroyFence)
@@ -1494,29 +1527,8 @@ static rn_video_host_entry_t *rn_video_host_cache_acquire_locked(
         return NULL;
     }
 
-    VkImportMemoryHostPointerInfoEXT import_info = {
-        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
-        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
-        .pHostPointer = (void *)start,
-    };
-    VkMemoryAllocateInfo mai = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .pNext = &import_info,
-        .allocationSize = (VkDeviceSize)span,
-        .memoryTypeIndex = (uint32_t)mem_type,
-    };
-    VkDeviceMemory mem = VK_NULL_HANDLE;
-    if (ctx->vkAllocateMemory(ctx->vk_dev, &mai, NULL, &mem) != VK_SUCCESS) {
-        ctx->vkDestroyBuffer(ctx->vk_dev, buf, NULL);
-        return NULL;
-    }
-    if (ctx->vkBindBufferMemory(ctx->vk_dev, buf, mem, 0) != VK_SUCCESS) {
-        ctx->vkFreeMemory(ctx->vk_dev, mem, NULL);
-        ctx->vkDestroyBuffer(ctx->vk_dev, buf, NULL);
-        return NULL;
-    }
-
-    // Evict LRU entries until a slot is free and cache bytes fit within budget.
+    // Evict LRU entries BEFORE vkAllocateMemory so transient pinned host memory
+    // never spikes over RN_VIDEO_HOST_CACHE_BUDGET or exhausts the global import cap.
     while (s->host_cache_bytes + span > RN_VIDEO_HOST_CACHE_BUDGET) {
         int victim = -1;
         uint64_t oldest = UINT64_MAX;
@@ -1545,7 +1557,6 @@ static rn_video_host_entry_t *rn_video_host_cache_acquire_locked(
         }
     }
     if (slot < 0) {
-        ctx->vkFreeMemory(ctx->vk_dev, mem, NULL);
         ctx->vkDestroyBuffer(ctx->vk_dev, buf, NULL);
         return NULL;
     }
@@ -1557,6 +1568,29 @@ static rn_video_host_entry_t *rn_video_host_cache_acquire_locked(
         s->host_cache_bytes -= e->span;
         memset(e, 0, sizeof(*e));
     }
+
+    VkImportMemoryHostPointerInfoEXT import_info = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+        .pHostPointer = (void *)start,
+    };
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &import_info,
+        .allocationSize = (VkDeviceSize)span,
+        .memoryTypeIndex = (uint32_t)mem_type,
+    };
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (ctx->vkAllocateMemory(ctx->vk_dev, &mai, NULL, &mem) != VK_SUCCESS) {
+        ctx->vkDestroyBuffer(ctx->vk_dev, buf, NULL);
+        return NULL;
+    }
+    if (ctx->vkBindBufferMemory(ctx->vk_dev, buf, mem, 0) != VK_SUCCESS) {
+        ctx->vkFreeMemory(ctx->vk_dev, mem, NULL);
+        ctx->vkDestroyBuffer(ctx->vk_dev, buf, NULL);
+        return NULL;
+    }
+
     retain(owner);
     e->start = start;
     e->span = span;
@@ -1691,6 +1725,27 @@ static VkBuffer rn_video_shared_vram_acquire_locked(rn_vk_video_session_t *s,
     }
     const uint32_t mem_type = (uint32_t)__builtin_ctz(usable_types);
 
+    int slot = -1;
+    uint64_t oldest = UINT64_MAX;
+    for (uint32_t i = 0; i < RN_VIDEO_SHARED_VRAM_CACHE_MAX; i++) {
+        rn_video_shared_vram_entry_t *e = &s->shared_vram_cache[i];
+        if (e->buf == VK_NULL_HANDLE) { slot = (int)i; break; }
+        if (e->buf != avoid_buf && e->last_used < oldest) {
+            oldest = e->last_used;
+            slot = (int)i;
+        }
+    }
+    if (slot < 0) {
+        ctx->vkDestroyBuffer(ctx->vk_dev, buf, NULL);
+        return VK_NULL_HANDLE;
+    }
+    rn_video_shared_vram_entry_t *dst = &s->shared_vram_cache[slot];
+    if (dst->buf != VK_NULL_HANDLE) {
+        ctx->vkDestroyBuffer(ctx->vk_dev, dst->buf, NULL);
+        ctx->vkFreeMemory(ctx->vk_dev, dst->mem, NULL);
+        memset(dst, 0, sizeof(*dst));
+    }
+
     VkImportMemoryHostPointerInfoEXT import_info = {
         .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
@@ -1716,27 +1771,6 @@ static VkBuffer rn_video_shared_vram_acquire_locked(rn_vk_video_session_t *s,
         return VK_NULL_HANDLE;
     }
 
-    int slot = -1;
-    uint64_t oldest = UINT64_MAX;
-    for (uint32_t i = 0; i < RN_VIDEO_SHARED_VRAM_CACHE_MAX; i++) {
-        rn_video_shared_vram_entry_t *e = &s->shared_vram_cache[i];
-        if (e->buf == VK_NULL_HANDLE) { slot = (int)i; break; }
-        if (e->buf != avoid_buf && e->last_used < oldest) {
-            oldest = e->last_used;
-            slot = (int)i;
-        }
-    }
-    if (slot < 0) {
-        ctx->vkFreeMemory(ctx->vk_dev, mem, NULL);
-        ctx->vkDestroyBuffer(ctx->vk_dev, buf, NULL);
-        return VK_NULL_HANDLE;
-    }
-    rn_video_shared_vram_entry_t *dst = &s->shared_vram_cache[slot];
-    if (dst->buf != VK_NULL_HANDLE) {
-        ctx->vkDestroyBuffer(ctx->vk_dev, dst->buf, NULL);
-        ctx->vkFreeMemory(ctx->vk_dev, dst->mem, NULL);
-        memset(dst, 0, sizeof(*dst));
-    }
     dst->token = token;
     dst->bo_bytes = bo_bytes;
     dst->buf = buf;
@@ -2049,6 +2083,11 @@ int rn_vk_video_shared_reserve(rn_vk_video_picture_t *picture,
         };
         ok[p] = (ctx->bridge_shared_surface_v2(&req, &resps[p]) == 0 &&
                  resps[p].status != 0 && resps[p].bo_bytes != 0 && resps[p].import_token != 0);
+    }
+    if (ok[0] || ok[1]) {
+        pthread_mutex_lock(&picture->session->xfer_lock);
+        rn_video_track_shared_surface_locked(picture->session, surf->iosurface_id);
+        pthread_mutex_unlock(&picture->session->xfer_lock);
     }
 
     const rn_video_shared_mode_t mode = rn_video_shared_decide_mode(
